@@ -32,12 +32,11 @@ use brokk_bifrost_core::hash::{HashMap, HashSet};
 
 use crate::graph_support::{RustCargoRouteError, RustFactSource};
 
-use crate::declarations::rust_package_name_with;
 use crate::imports::{RustImportBindingName, RustVisibility};
 use crate::lexical_scope::RustCfgCondition;
 use crate::usage::{
     Domain, ModuleKey, RustImportExtent, RustPathIdentity, RustSymbolIdentity, RustSymbolNamespace,
-    direct_import_scope_for_module_with, rust_file_is_actual_crate_root_with,
+    direct_import_scope_for_module_with_identity, rust_file_is_actual_crate_root_with,
 };
 use brokk_bifrost_core::analyzer::rust_facts::{
     RustExportFact, RustImportTargetFact, RustUsageFacts,
@@ -66,6 +65,8 @@ pub struct RustImportBinding {
     /// Whether this extern-crate binding imports exported macros into the
     /// owning crate's macro-use prelude.
     pub is_macro_use: bool,
+    /// Possible `#[macro_use]` scope for an `extern crate` binding (#14875).
+    pub macro_use_scope: brokk_bifrost_core::analyzer::rust_facts::RustExternMacroUseScope,
     pub visibility: RustVisibility,
     /// The `#[cfg(...)]` predicate the `use` was written under.
     pub cfg_condition: RustCfgCondition,
@@ -99,6 +100,8 @@ pub struct RustDeclarationFacts {
     /// order. Two declarations can share one identity (a `#[cfg]`-duplicated
     /// item, say), so the value is a list rather than a single domain.
     pub domains: Vec<(RustSymbolIdentity, Vec<Domain>)>,
+    // Each identity in domains belongs to this file and occurs exactly once.
+    pub(crate) domains_by_module_name: HashMap<ModuleKey, DeclarationDomainsByNamespace>,
     /// Identity -> the `#[cfg(...)]` predicate each declaration of it was
     /// written under, grouped the same way. This is what lets a reference see
     /// a `#[cfg(not(x))]` local declaration and a `#[cfg(x)]` import of the
@@ -113,6 +116,25 @@ pub struct RustDeclarationFacts {
     /// still have positional alignment after declarations without a domain
     /// are filtered out.
     pub domain_cfg_occurrences: Vec<(RustSymbolIdentity, Vec<(Domain, RustCfgCondition)>)>,
+}
+
+pub(crate) type DeclarationDomainsByNamespace =
+    HashMap<RustSymbolNamespace, HashMap<String, usize>>;
+
+impl RustDeclarationFacts {
+    pub(crate) fn domains_at_name(
+        &self,
+        module: &ModuleKey,
+        namespace: RustSymbolNamespace,
+        name: &str,
+    ) -> Option<&(RustSymbolIdentity, Vec<Domain>)> {
+        let index = *self
+            .domains_by_module_name
+            .get(module)?
+            .get(&namespace)?
+            .get(name)?;
+        Some(&self.domains[index])
+    }
 }
 
 impl brokk_bifrost_core::retention_budget::SelfCharged for RustDeclarationFacts {
@@ -145,31 +167,51 @@ pub fn rust_declaration_facts(
     let mut ordered_cfg_conditions = Vec::new();
     let mut ordered_domain_cfg_occurrences = Vec::new();
     let is_actual_crate_root = rust_file_is_actual_crate_root_with(analyzer, file)?;
+    let physical_path = RustPathIdentity::of_with(analyzer.crate_naming_caches(), file);
+    let parents = if declarations.is_empty() {
+        None
+    } else {
+        match analyzer.structural_parents_in_file(file, declarations, keep_going) {
+            Ok(parents) => parents,
+            Err(RustCargoRouteError::Cancelled) => return Ok(None),
+            Err(error) => return Err(error),
+        }
+    };
     for declaration in declarations {
         if !keep_going() {
             return Ok(None);
         }
+        let mounted_path =
+            declaration
+                .rust_placement_crate_root()
+                .map(|crate_root| RustPathIdentity {
+                    package: declaration.package_name().to_owned(),
+                    crate_root_package: crate_root.display_native(
+                        brokk_bifrost_core::analyzer::Language::Rust,
+                        brokk_bifrost_core::analyzer::fq_name::segment_interner(),
+                    ),
+                });
+        let path = mounted_path.as_ref().unwrap_or(&physical_path);
+        let module_key =
+            |package: &str| ModuleKey::with_crate_root(&path.crate_root_package, package);
         let (owner, declared_module) = if declaration.is_module() {
-            let declared =
-                ModuleKey::new_with(analyzer.crate_naming_caches(), file, &declaration.fq_name());
-            let owner = declared.parent().unwrap_or_else(|| {
-                ModuleKey::new_with(
-                    analyzer.crate_naming_caches(),
-                    file,
-                    &rust_package_name_with(analyzer.crate_naming_caches(), file),
-                )
-            });
+            let declared = module_key(&declaration.fq_name());
+            let owner = declared
+                .parent()
+                .unwrap_or_else(|| module_key(&path.package));
             (owner, Some(declared))
         } else {
-            let owner = match analyzer.structural_parent_of(declaration) {
-                None => ModuleKey::new_with(
-                    analyzer.crate_naming_caches(),
-                    file,
-                    &rust_package_name_with(analyzer.crate_naming_caches(), file),
-                ),
-                Some(parent) if parent.is_module() => {
-                    ModuleKey::new_with(analyzer.crate_naming_caches(), file, &parent.fq_name())
+            let fallback;
+            let parent = match &parents {
+                Some(parents) if declaration.source() == file => parents.get(declaration),
+                _ => {
+                    fallback = analyzer.structural_parent_of(declaration);
+                    fallback.as_ref()
                 }
+            };
+            let owner = match parent {
+                None => module_key(&path.package),
+                Some(parent) if parent.is_module() => module_key(&parent.fq_name()),
                 Some(_) => continue,
             };
             (owner, None)
@@ -178,7 +220,7 @@ pub fn rust_declaration_facts(
             continue;
         };
         let declaration_properties = properties
-            .get(declaration)
+            .get(&declaration.physical_declaration_key())
             .ok_or(RustCargoRouteError::Unavailable)?;
         let identity = RustSymbolIdentity {
             file: file.clone(),
@@ -191,6 +233,15 @@ pub fn rust_declaration_facts(
             .push((declaration.clone(), identity.clone()));
         let macro_export = namespace == RustSymbolNamespace::Macro
             && crate::graph_support::is_rust_macro_export_declaration(analyzer, declaration)?;
+        let owner_package = owner.package();
+        let domain_for = |visibility: &RustVisibility| {
+            direct_import_scope_for_module_with_identity(
+                &owner_package,
+                visibility.clone(),
+                mounted_path.is_none() && is_actual_crate_root,
+                path,
+            )
+        };
         let mut has_value_constructor = false;
         for property in declaration_properties {
             if !keep_going() {
@@ -200,13 +251,7 @@ pub fn rust_declaration_facts(
             let declaration_domain = if macro_export {
                 Some(Domain::Public)
             } else {
-                direct_import_scope_for_module_with(
-                    analyzer.crate_naming_caches(),
-                    file,
-                    &owner.package(),
-                    property.visibility.clone(),
-                    is_actual_crate_root,
-                )
+                domain_for(&property.visibility)
             };
             let Some(domain) = declaration_domain else {
                 continue;
@@ -226,15 +271,7 @@ pub fn rust_declaration_facts(
                 let constructor_domain = std::iter::once(&property.visibility)
                     .chain(constructor.field_visibilities.iter())
                     .chain(constructor.non_exhaustive.then_some(&RustVisibility::Crate))
-                    .map(|visibility| {
-                        direct_import_scope_for_module_with(
-                            analyzer.crate_naming_caches(),
-                            file,
-                            &owner.package(),
-                            visibility.clone(),
-                            is_actual_crate_root,
-                        )
-                    })
+                    .map(domain_for)
                     .try_fold(Domain::Public, |effective, domain| {
                         effective.intersect(&domain?)
                     });
@@ -266,6 +303,19 @@ pub fn rust_declaration_facts(
     else {
         return Ok(None);
     };
+    for (index, (identity, _)) in domains.iter().enumerate() {
+        if !keep_going() {
+            return Ok(None);
+        }
+        let previous = facts
+            .domains_by_module_name
+            .entry(identity.module.clone())
+            .or_default()
+            .entry(identity.namespace)
+            .or_default()
+            .insert(identity.name.clone(), index);
+        debug_assert!(previous.is_none());
+    }
     facts.domains = domains;
     facts.cfg_conditions = cfg_conditions;
     let ordered_domain_cfg_occurrences = ordered_domain_cfg_occurrences
@@ -544,6 +594,12 @@ impl<'a> RustUsageQueries<'a> {
         Ok(self.live_files(self.analyzer.rust_import_target_blobs(module_path)?))
     }
 
+    pub(crate) fn files_importing_from_parent(
+        &self,
+    ) -> Result<Vec<ProjectFile>, RustCargoRouteError> {
+        Ok(self.live_files(self.analyzer.rust_parent_import_target_blobs()?))
+    }
+
     /// Live files whose structured imports can name `component` as a module.
     ///
     /// This covers named namespace imports and module paths ending in the
@@ -658,6 +714,7 @@ fn binding_from_fact(
         local_name,
         is_extern_crate: target.is_extern_crate,
         is_macro_use: target.is_macro_use,
+        macro_use_scope: target.macro_use_scope.clone(),
         visibility: target.visibility.clone(),
         cfg_condition: target.cfg_condition.clone(),
         importer_module: ModuleKey::with_crate_root(crate_root_package, &owner_module),

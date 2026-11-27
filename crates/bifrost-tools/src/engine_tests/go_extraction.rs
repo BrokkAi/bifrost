@@ -253,6 +253,7 @@ pub mod go_extraction_tests {
             config.go.dependency_discovery.mode = GoDependencyDiscoveryMode::CuratedPackEvidence;
             config.go.dependency_discovery.go_executable = Some(project.root().join("missing-go"));
             let request = SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
@@ -358,6 +359,7 @@ pub mod go_extraction_tests {
             let previous_inventory = inventory();
             let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
             let request = SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
@@ -1320,6 +1322,7 @@ func caller() { _, _ = missing.Open("book.xlsx") }
                     )),
                     boundaries: vec![
                         CallDispatchBoundaryKind::External {
+                            from_import_boundary: false,
                             callee_text: Some("os.Open".into()),
                             normalized_static_owner: None,
                             external_callee_identity: None,
@@ -1403,6 +1406,7 @@ func caller(t *testing.T) { t.Fatal("stop") }
                     1,
                 )),
                 boundaries: vec![CallDispatchBoundaryKind::External {
+                    from_import_boundary: false,
                     callee_text: Some("testing.T.Fatal".into()),
                     normalized_static_owner: None,
                     external_callee_identity: None,
@@ -1500,6 +1504,7 @@ func caller() { model.Binary(model.Pair()) }
                         2,
                     )),
                     boundaries: vec![CallDispatchBoundaryKind::External {
+                        from_import_boundary: false,
                         callee_text: Some("example.com/model.Binary".into()),
                         normalized_static_owner: None,
                         external_callee_identity: None,
@@ -1722,6 +1727,7 @@ func caller() {
             }))
             .expect("serialize Go declaration fixture");
             let request = SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
@@ -1824,6 +1830,7 @@ func caller() {
                 assert_eq!(
                     lookup.boundaries,
                     vec![CallDispatchBoundaryKind::External {
+                        from_import_boundary: true,
                         callee_text: Some("os.Open".into()),
                         normalized_static_owner: None,
                         external_callee_identity: Some(ResolverOwnedExternalCalleeIdentity::new(
@@ -2109,6 +2116,7 @@ func caller(idleTicker *time.Ticker) { idleTicker.Stop() }
                 assert_eq!(
                     lookup.boundaries,
                     vec![CallDispatchBoundaryKind::External {
+                        from_import_boundary: true,
                         callee_text: Some(expected_target.into()),
                         normalized_static_owner: None,
                         external_callee_identity: Some(ResolverOwnedExternalCalleeIdentity::new(
@@ -2172,6 +2180,7 @@ func caller() { Open() }
             assert_eq!(
                 lookup.boundaries,
                 vec![CallDispatchBoundaryKind::External {
+                    from_import_boundary: true,
                     callee_text: None,
                     normalized_static_owner: None,
                     external_callee_identity: None,
@@ -2507,6 +2516,7 @@ func caller() {
                 assert_eq!(
                     exact.boundaries,
                     vec![CallDispatchBoundaryKind::External {
+                        from_import_boundary: true,
                         callee_text: Some(canonical.into()),
                         normalized_static_owner: None,
                         external_callee_identity: Some(ResolverOwnedExternalCalleeIdentity::new(
@@ -2956,6 +2966,7 @@ func caller() { _, _ = os.Open("book.xlsx") }
         fn activate_go_context_with(workspace: &WorkspaceAnalyzer, config: &AnalyzerConfig) {
             let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
             let activation = SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
@@ -4749,7 +4760,7 @@ func caller() { _, _ = os.Open("book.xlsx") }
                            (SELECT rel_path FROM resolution_unit_summary_members AS members
                             WHERE members.summary_id = versions.summary_id ORDER BY rel_path)),
                         hex(summaries.summary_digest), hex(summaries.output_digest), summaries.complete,
-                        (SELECT group_concat(hex(dependency_unit_key) || '=' || hex(consumed_output_digest) || '=' || boundary, ' ')
+                        (SELECT group_concat(hex(dependency_unit_key) || '=' || hex(consumed_interface_digest) || '=' || boundary, ' ')
                          FROM (SELECT * FROM resolution_unit_summary_dependencies AS deps
                                WHERE deps.summary_id = versions.summary_id ORDER BY dependency_ordinal)),
                         (SELECT group_concat(gap_kind || ':' || subject || ':' || json(detail), ' | ')
@@ -5338,8 +5349,38 @@ func main() { api.Public() }
 
             // At a later revision, cleanup closes earlier intervals instead of deleting
             // them, leaving old readers valid and the other profile untouched.
-            let mut withdrawal = next.clone();
-            withdrawal.revision += 1;
+            let withdrawal = reopened.execute_selection_publication({
+                let next = next.clone();
+                move |conn| {
+                    let tx = conn.transaction().unwrap();
+                    let revision = next.revision + 1;
+                    tx.execute(
+                        "INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,'go',?2,?3)",
+                        rusqlite::params![
+                            next.workspace_id.as_str(),
+                            next.generation.get(),
+                            revision
+                        ],
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        tx.execute(
+                            "UPDATE workspace_heads SET revision=?3
+                         WHERE workspace_id=?1 AND lang='go' AND generation=?2 AND revision=?4",
+                            rusqlite::params![
+                                next.workspace_id.as_str(),
+                                next.generation.get(),
+                                revision,
+                                next.revision
+                            ],
+                        )
+                        .unwrap(),
+                        1
+                    );
+                    tx.commit().unwrap();
+                    WorkspaceSnapshotId { revision, ..next }
+                }
+            });
             let context = reopened.selected_go_context(&next, &tool).unwrap().unwrap();
             let cancelled = CancellationToken::new();
             cancelled.cancel();
@@ -5767,8 +5808,14 @@ func main() { api.Public() }
                 .set_language(&tree_sitter_go::LANGUAGE.into())
                 .expect("configure Go parser");
             let tree = parser.parse(source, None).expect("parse Go method fixture");
-            let facts = brokk_bifrost_go::declarations::parse_go_file(&file, source, &tree)
-                .resolution_facts;
+            let facts = brokk_bifrost_go::declarations::parse_go_file_with_package_name(
+                &file,
+                source,
+                &tree,
+                "p".to_owned(),
+                "p".to_owned(),
+            )
+            .resolution_facts;
             assert_eq!(facts.deferred_member_owners.len(), 1);
 
             let lowered =
@@ -6798,10 +6845,16 @@ type Item struct{ Decoy bool }
                 // #14245 keeps admission-count validation local to its row and
                 // removes the selected-resolution admission count TEMP view:
                 // -1 cold-open statement and decoded schema row in both profiles.
+                // #11173 removes the obsolete rust_crate_exports_reachable
+                // TEMP view from shared revisioned-view setup: one fewer
+                // cold-open statement and schema row in both profiles (-2 total
+                // from base 9afe8f7d8c's (311, 268) / (308, 265)).
+                // #11173 adds the base and disk-only Rust root-route coverage views
+                // to the shared setup: two cold-open statements and schema rows.
                 let cold_open = if cfg!(debug_assertions) {
-                    (310, 267)
+                    (311, 268)
                 } else {
-                    (307, 264)
+                    (308, 265)
                 };
                 // #8166: the batch candidate-path memo serves repeated
                 // RESOLUTION_PATHS_BY_KEY_SQL hydration within one point
@@ -8188,6 +8241,7 @@ type Item struct{ Decoy bool }
                 let workspace = project.workspace_analyzer(AnalyzerConfig::default());
                 let cancellation = CancellationToken::new();
                 let activation = SemanticModelActivationRequest {
+                    release_selection: Default::default(),
                     host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                     approximate_standard_libraries: Vec::new(),
                     bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
@@ -11446,7 +11500,7 @@ func use() { provider.Rewrites.ReadFile() }
                 store
                     .go_source_inventory_membership_unchanged(
                         &next,
-                        inventory.context_id,
+                        &inventory,
                         fixture.project.root(),
                         &["provider/item.go".to_owned()],
                         &CancellationToken::new()
@@ -12979,6 +13033,7 @@ func use() { provider.Rewrites.ReadFile() }
             let active = match resolve_active_semantic_models(
                 &catalog,
                 &SemanticModelActivationRequest {
+                    release_selection: Default::default(),
                     host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                     approximate_standard_libraries: Vec::new(),
                     bifrost_version: semver::Version::new(0, 12, 0),
@@ -14874,6 +14929,7 @@ func caller() { db.Open() }
                             status: Some(DefinitionLookupStatus::UnresolvableImportBoundary),
                             boundary: Some(BoundaryStatus::ExternalIndexed),
                             boundaries: vec![CallDispatchBoundaryKind::External {
+                                from_import_boundary: false,
                                 callee_text: Some("example.com/driver.Open".into()),
                                 normalized_static_owner: None,
                                 external_callee_identity: None,
@@ -14973,6 +15029,7 @@ func caller(t *testing.T) { t.Fatal("stop") }
                 status: Some(DefinitionLookupStatus::UnresolvableImportBoundary),
                 boundary: Some(BoundaryStatus::ExternalIndexed),
                 boundaries: vec![CallDispatchBoundaryKind::External {
+            from_import_boundary: false,
                     callee_text: Some("testing.T.Fatal".into()),
                     normalized_static_owner: None,
                     external_callee_identity: None,

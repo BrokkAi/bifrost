@@ -131,6 +131,19 @@ fn formal_parameter_slots_for_owner_with_nodes_bounded<'tree>(
     };
     let declarations =
         parameter_declarations_for_owner_with_step(language, owner, source, &mut scope_step)?;
+    if language == Language::Rust {
+        let mut has_cfg_formal = declarations.iter().any(|declaration| {
+            brokk_bifrost_rust::syntax::node_has_cfg_attribute(declaration.declaration, source)
+        });
+        if !has_cfg_formal && let Some(parameters) = owner.child_by_field_name("parameters") {
+            has_cfg_formal = brokk_bifrost_rust::syntax::rust_parameter_list_has_cfg_attribute(
+                parameters, source,
+            );
+        }
+        if has_cfg_formal {
+            return None;
+        }
+    }
 
     let mut slots: Vec<(FormalParameterSlot, Node<'tree>)> = Vec::new();
     for declaration in declarations {
@@ -1275,6 +1288,9 @@ fn parameter_declarations_with_step<'tree>(
             return None;
         }
         if node != root && is_parameter_owner(language, node.kind()) {
+            continue;
+        }
+        if language == Language::Rust && matches!(node.kind(), "attributes" | "attribute_item") {
             continue;
         }
 
@@ -2748,7 +2764,7 @@ fn is_parameter_owner(language: Language, kind: &str) -> bool {
                 | "method_definition"
         ),
         Language::Python => kind == "function_definition",
-        Language::Rust => kind == "function_item",
+        Language::Rust => matches!(kind, "function_item" | "function_signature_item"),
         Language::Php => matches!(kind, "function_definition" | "method_declaration"),
         Language::Scala => matches!(
             kind,
@@ -3058,7 +3074,7 @@ fn is_local_declaration(language: Language, kind: &str) -> bool {
     }
 }
 
-pub use crate::analyzer::resolution::lexical_definition::LexicalDefinition;
+pub use brokk_bifrost_store_api::lexical_definition::LexicalDefinition;
 
 #[cfg(test)]
 mod tests {

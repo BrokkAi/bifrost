@@ -462,28 +462,28 @@ impl<T: RustSelectedAccessPolicy> SelectedDeclarationAccessSource for T {
 // Seek the blob's materialized placements before scanning its dependency
 // closure. Driving from graph used to repeat all module alignment per crate.
 pub(crate) const PLACEMENTS: &str =
-    "SELECT placement.topology_id, placement.container_path, json(context.cfg_atoms)
+    "SELECT placement.summary_id, placement.container_path, json(context.cfg_atoms)
 FROM selected_rust_container_placements AS placement
 CROSS JOIN selected_rust_unit_closure AS graph
-  ON graph.root_unit_key=?1 AND graph.topology_id=placement.topology_id
+  ON graph.root_unit_key=?1 AND graph.summary_id=placement.summary_id
 CROSS JOIN main.rust_resolution_unit_summary_contexts AS context
   ON context.summary_id=graph.summary_id
 WHERE placement.placement_blob=?2 AND placement.module_declaration IS ?3";
 
 /// The module placements of a blob in the crate being resolved only, with the
 /// same columns as [`PLACEMENTS`]. See `reference_placements`.
-pub(super) const REFERENCE_PLACEMENTS: &str = "SELECT placement.topology_id,
+pub(super) const REFERENCE_PLACEMENTS: &str = "SELECT placement.summary_id,
  placement.container_path, json(context.cfg_atoms)
 FROM selected_rust_container_placements AS placement
 CROSS JOIN selected_rust_unit_summaries AS unit
-  ON unit.topology_id=placement.topology_id
+  ON unit.summary_id=placement.summary_id
 CROSS JOIN main.rust_resolution_unit_summary_contexts AS context
   ON context.summary_id=unit.summary_id
 WHERE unit.unit_key=?1 AND placement.placement_blob=?2
   AND placement.module_declaration IS ?3";
 
 pub(super) const MEMBERSHIPS: &str =
-    "SELECT graph.topology_id, json(context.cfg_atoms), context.target_kind
+    "SELECT graph.summary_id, json(context.cfg_atoms), context.target_kind
 FROM selected_rust_unit_closure AS graph
 CROSS JOIN main.rust_resolution_unit_summary_contexts AS context
   ON context.summary_id=graph.summary_id
@@ -499,7 +499,7 @@ pub(super) const VISIBILITY: &str = "SELECT CASE WHEN ?5='public' THEN 1
  FROM selected_rust_unit_summaries AS unit
  CROSS JOIN main.rust_unit_summary_containers AS container
   ON container.summary_id=unit.summary_id
- WHERE unit.topology_id=?3 AND container.module_path=?4";
+ WHERE unit.summary_id=?3 AND container.module_path=?4";
 
 type CratePlacement = (i64, String, BTreeSet<String>);
 type CrateMembership = (i64, BTreeSet<String>, String);

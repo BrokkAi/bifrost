@@ -397,6 +397,11 @@ fn admit_pattern(
         ExternalRoute::LocalDefinition(_) | ExternalRoute::Rejected => {
             return Ok(reject("constructor identity unresolved", reads));
         }
+        ExternalRoute::Unproven => {
+            return Ok(SelectedTupleBinding::Unavailable(
+                SelectedBindingUnavailable::ExternalRootUnproven,
+            ));
+        }
         ExternalRoute::Unavailable => return Ok(route_unavailable(request, false)),
     };
     if let Some(formal) = formal {
@@ -420,6 +425,11 @@ fn admit_pattern(
                 ExternalRoute::Selected(route) => Some(route),
                 ExternalRoute::LocalDefinition(_) => None,
                 ExternalRoute::Rejected => None,
+                ExternalRoute::Unproven => {
+                    return Ok(SelectedTupleBinding::Unavailable(
+                        SelectedBindingUnavailable::ExternalRootUnproven,
+                    ));
+                }
                 ExternalRoute::Unavailable => return Ok(route_unavailable(request, true)),
             };
         if reads.formal_constructor.is_none() {
@@ -522,13 +532,68 @@ fn admit_pattern(
     else {
         return Ok(reject("tuple field is not public and in bounds", reads));
     };
-    // A field's positional identity does not depend on knowing T. Never
-    // publish an unsubstituted generic parameter as the binder's concrete type.
-    let mut unselected_argument = false;
+    // A field's positional identity does not depend on knowing T, but when the
+    // field's declared type carries generic parameters (e.g. `Query<T>(T)`),
+    // instantiate them from the selected formal's written type arguments
+    // (`Query<String>` -> `T = String`). Never publish an unsubstituted
+    // generic parameter or an unknown type as the binder's concrete type (#12805).
+    let mut has_type_parameter = false;
+    let mut has_unknown = false;
     brokk_bifrost_semantic::analyzer::semantic::common::visit_type_refs([r#type], |part| {
-        unselected_argument |= matches!(part, TypeRef::TypeParameter { .. } | TypeRef::Unknown);
+        has_type_parameter |= matches!(part, TypeRef::TypeParameter { .. });
+        has_unknown |= matches!(part, TypeRef::Unknown);
     });
-    let field_type = if unselected_argument {
+    let field_type = if has_type_parameter {
+        if let Some(formal_node) = formal {
+            if request.cancellation.is_cancelled() {
+                return Ok(SelectedTupleBinding::Unavailable(
+                    SelectedBindingUnavailable::Cancelled,
+                ));
+            }
+            if let Some(proof) = super::std_types::RustTypeProof::new(analyzer) {
+                let proof = proof.with_cancellation(request.cancellation);
+                match proof.substitute_tuple_field_from_formal(
+                    &file,
+                    &source,
+                    tree,
+                    formal_node,
+                    overlay,
+                    snapshot.active_models(),
+                    &symbol,
+                    &owner,
+                    r#type,
+                ) {
+                    super::std_types::TupleFieldTypeResolution::Resolved(substituted) => {
+                        substituted
+                    }
+                    super::std_types::TupleFieldTypeResolution::Cancelled => {
+                        return Ok(SelectedTupleBinding::Unavailable(
+                            SelectedBindingUnavailable::Cancelled,
+                        ));
+                    }
+                    super::std_types::TupleFieldTypeResolution::FixedLimit => {
+                        return Ok(SelectedTupleBinding::Unavailable(
+                            SelectedBindingUnavailable::ExternalLimitExceeded(
+                                "generic tuple field substitution limit",
+                            ),
+                        ));
+                    }
+                    super::std_types::TupleFieldTypeResolution::BudgetExhausted => {
+                        return Ok(SelectedTupleBinding::Unavailable(
+                            SelectedBindingUnavailable::ExternalLimitExceeded(
+                                "generic tuple field substitution budget",
+                            ),
+                        ));
+                    }
+                    super::std_types::TupleFieldTypeResolution::ContentUnknown => TypeRef::Unknown,
+                }
+            } else {
+                TypeRef::Unknown
+            }
+        } else {
+            TypeRef::Unknown
+        }
+    } else if has_unknown {
         TypeRef::Unknown
     } else {
         r#type.clone()
@@ -756,5 +821,349 @@ mod tests {
             ),
             ImportHop::Direct
         ));
+    }
+
+    #[test]
+    fn admit_selected_tuple_binding_geometric_defaults_and_budget_stops_return_unavailable() {
+        use brokk_bifrost_analysis::analyzer::languages::{
+            SelectedBindingUnavailable, SelectedTupleBinding,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic::{SemanticBudget, SemanticRequest};
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
+            CatalogOptions, SemanticPackCatalog, SessionPackSource, SessionPackSourceKind,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::{
+            SemanticModelActivationEvidence, SemanticModelActivationRequest,
+            SemanticModelRuntimeLimits, SemanticModelRuntimeOutcome,
+            acquire_active_semantic_models,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            CatalogCoordinate, CompilerOptions, SourceFormat, compile_source,
+        };
+        use brokk_bifrost_core::analyzer::{Language, ProjectFile};
+        use brokk_bifrost_core::cancellation::CancellationToken;
+
+        let source = "fn blowup(holder::Blowup(x): holder::Blowup<u8>) { let _ = x; }\n\
+                      fn simple(holder::Query(y): holder::Query<u8>) { let _ = y; }\n\
+                      fn func_field(holder::Callback(f): holder::Callback<u8>) { let _ = f; }\n";
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", source)
+            .build();
+        let (workspace, _analyzer) =
+            crate::analyzer::rust::test_support::certified_analyzer(project.root());
+        let file = ProjectFile::new(project.root().to_path_buf(), "src/lib.rs");
+
+        let mut type_params = vec!["T0".to_owned()];
+        let mut type_param_kinds = vec!["type".to_owned()];
+        let mut defaults: Vec<serde_json::Value> = vec![serde_json::Value::Null];
+        for i in 1..=20 {
+            let prev = format!("T{}", i - 1);
+            type_params.push(format!("T{i}"));
+            type_param_kinds.push("type".to_owned());
+            defaults.push(serde_json::json!({
+                "kind": "type",
+                "type": {
+                    "kind": "tuple",
+                    "elements": [
+                        {"kind": "type_parameter", "name": prev},
+                        {"kind": "type_parameter", "name": prev}
+                    ]
+                }
+            }));
+        }
+        let callback_type = serde_json::json!({
+            "id": "type.fixture.holder-callback",
+            "name": "holder.Callback",
+            "type_kind": "struct",
+            "visibility": "public",
+            "type_parameters": ["T"],
+            "type_parameter_kinds": ["type"],
+            "tuple_fields": {
+                "arity": 1,
+                "fields": [{
+                    "kind": "public",
+                    "ordinal": 0,
+                    "id": "member.fixture.holder-callback-0",
+                    "type": {
+                        "kind": "function",
+                        "parameters": [
+                            {"name": "arg", "type": {"kind": "type_parameter", "name": "T"}}
+                        ],
+                        "result": {"kind": "type_parameter", "name": "T"}
+                    }
+                }]
+            },
+            "locator": {"kind": "artifact", "path": "holder.json", "symbol": "holder.Callback"}
+        });
+        let pack = serde_json::json!({
+            "schema_version": 45,
+            "pack_id": "fixture.pa-geometric-defaults",
+            "version": "1.0.0",
+            "producer": {"name": "test", "version": "1.0.0"},
+            "language": "rust",
+            "ecosystem": "cargo",
+            "compatibility": {"toolchains": []},
+            "provenance": {"source": "test-only pattern_admission geometric defaults"},
+            "license": "NOASSERTION",
+            "completeness": "complete",
+            "safety": {"generated_code_only": false, "review_required": false},
+            "shards": [{
+                "id": "fixture.declarations",
+                "activation": [{"package": {"name": "app"}}],
+                "payload": {
+                    "kind": "declaration_facts",
+                    "types": [
+                        {
+                            "id": "holder",
+                            "name": "holder",
+                            "type_kind": "module",
+                            "visibility": "public",
+                            "locator": {"kind": "artifact", "path": "holder.json", "symbol": "holder"}
+                        },
+                        {
+                            "id": "type.fixture.holder-blowup",
+                            "name": "holder.Blowup",
+                            "type_kind": "struct",
+                            "visibility": "public",
+                            "type_parameters": type_params,
+                            "type_parameter_kinds": type_param_kinds,
+                            "type_parameter_defaults": defaults,
+                            "tuple_fields": {
+                                "arity": 1,
+                                "fields": [{"kind": "public", "ordinal": 0, "id": "member.fixture.holder-blowup-0", "type": {"kind": "type_parameter", "name": "T20"}}]
+                            },
+                            "locator": {"kind": "artifact", "path": "holder.json", "symbol": "holder.Blowup"}
+                        },
+                        {
+                            "id": "type.fixture.holder-query",
+                            "name": "holder.Query",
+                            "type_kind": "struct",
+                            "visibility": "public",
+                            "type_parameters": ["T"],
+                            "type_parameter_kinds": ["type"],
+                            "tuple_fields": {
+                                "arity": 1,
+                                "fields": [{"kind": "public", "ordinal": 0, "id": "member.fixture.holder-query-0", "type": {"kind": "type_parameter", "name": "T"}}]
+                            },
+                            "locator": {"kind": "artifact", "path": "holder.json", "symbol": "holder.Query"}
+                        },
+                        callback_type
+                    ],
+                    "members": [
+                        {
+                            "id": "member.fixture.holder-blowup-0",
+                            "owner": "type.fixture.holder-blowup",
+                            "name": "0",
+                            "member_kind": "field",
+                            "visibility": "public",
+                            "locator": {"kind": "artifact", "path": "holder.json", "symbol": "holder.Blowup.0"}
+                        },
+                        {
+                            "id": "member.fixture.holder-query-0",
+                            "owner": "type.fixture.holder-query",
+                            "name": "0",
+                            "member_kind": "field",
+                            "visibility": "public",
+                            "locator": {"kind": "artifact", "path": "holder.json", "symbol": "holder.Query.0"}
+                        },
+                        {
+                            "id": "member.fixture.holder-callback-0",
+                            "owner": "type.fixture.holder-callback",
+                            "name": "0",
+                            "member_kind": "field",
+                            "visibility": "public",
+                            "locator": {"kind": "artifact", "path": "holder.json", "symbol": "holder.Callback.0"}
+                        }
+                    ],
+                    "relations": []
+                }
+            }]
+        });
+
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let compiled = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&pack).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        catalog
+            .register_compiled_pack(
+                &compiled,
+                &SessionPackSource {
+                    kind: SessionPackSourceKind::EphemeralWorkspace,
+                    source_id: "test-only pattern_admission geometric defaults".into(),
+                },
+            )
+            .unwrap();
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation:
+                brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
+            bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            approximate_standard_libraries: Vec::new(),
+            evidence: vec![SemanticModelActivationEvidence {
+                language: "rust".into(),
+                ecosystem: "cargo".into(),
+                package: Some(CatalogCoordinate {
+                    name: "app".into(),
+                    version: Some(semver::Version::new(0, 1, 0)),
+                }),
+                module: None,
+                toolchain: None,
+                target: None,
+                configuration: None,
+                production_input_digest: None,
+                verified_raw_artifacts: Vec::new(),
+            }],
+            controls: Vec::new(),
+            limits: SemanticModelRuntimeLimits::default(),
+        };
+        let SemanticModelRuntimeOutcome::Ready { snapshot, .. } = acquire_active_semantic_models(
+            workspace.analyzer(),
+            &catalog,
+            None,
+            &request,
+            &CancellationToken::new(),
+        ) else {
+            panic!("pattern_admission geometric default pack must activate");
+        };
+
+        let artifact = {
+            let token = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            workspace
+                .materialize_program_semantics(
+                    &file,
+                    &mut SemanticRequest::new(&mut budget, &token),
+                )
+                .unwrap()
+                .available_value()
+                .unwrap()
+                .clone()
+        };
+        let make_proc_and_candidate = |fn_name: &str| {
+            let id = artifact
+                .procedures()
+                .iter()
+                .find(|proc| proc.locator().declaration().last_segment_name() == Some(fn_name))
+                .expect("function procedure")
+                .id();
+            let procedure = artifact.procedure_handle(id).expect("procedure handle");
+            let candidate = procedure
+                .semantics()
+                .guarded_pattern_projections()
+                .first()
+                .expect("guarded pattern projection")
+                .clone();
+            (procedure, candidate)
+        };
+
+        let (blowup_proc, blowup_cand) = make_proc_and_candidate("blowup");
+        let (query_proc, query_cand) = make_proc_and_candidate("simple");
+        let (callback_proc, callback_cand) = make_proc_and_candidate("func_field");
+
+        // 1. Geometric defaults -> Unavailable(ExternalLimitExceeded), NEVER Admitted(Unknown).
+        {
+            let token = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let mut req = SemanticRequest::new(&mut budget, &token);
+            let outcome = super::admit_selected_tuple_binding(
+                &workspace,
+                &blowup_proc,
+                &blowup_cand,
+                Some(&snapshot),
+                &mut req,
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    SelectedTupleBinding::Unavailable(
+                        SelectedBindingUnavailable::ExternalLimitExceeded(
+                            "generic tuple field substitution limit"
+                        )
+                    )
+                ),
+                "geometric defaults must return ExternalLimitExceeded, not Admitted(Unknown): {outcome:?}"
+            );
+        }
+
+        // 2. Soft-deadline-expired token -> Unavailable(ExternalLimitExceeded budget).
+        {
+            let expired =
+                CancellationToken::default().with_soft_deadline(std::time::Instant::now());
+            let mut budget = SemanticBudget::default();
+            let mut req = SemanticRequest::new(&mut budget, &expired);
+            let outcome = super::admit_selected_tuple_binding(
+                &workspace,
+                &query_proc,
+                &query_cand,
+                Some(&snapshot),
+                &mut req,
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    SelectedTupleBinding::Unavailable(
+                        SelectedBindingUnavailable::ExternalLimitExceeded(
+                            "generic tuple field substitution budget"
+                        )
+                    )
+                ),
+                "expired deadline must return ExternalLimitExceeded budget: {outcome:?}"
+            );
+        }
+
+        // 3. Cancelled token -> Unavailable(Cancelled).
+        {
+            let cancelled = CancellationToken::default();
+            cancelled.cancel();
+            let mut budget = SemanticBudget::default();
+            let mut req = SemanticRequest::new(&mut budget, &cancelled);
+            let outcome = super::admit_selected_tuple_binding(
+                &workspace,
+                &query_proc,
+                &query_cand,
+                Some(&snapshot),
+                &mut req,
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    SelectedTupleBinding::Unavailable(SelectedBindingUnavailable::Cancelled)
+                ),
+                "cancelled token must return Unavailable(Cancelled): {outcome:?}"
+            );
+        }
+
+        // 4. Unsupported substitution shape (`TypeRef::Function`, e.g. `fn(T) -> T`)
+        //    preserves admitted binding identity with `TypeRef::Unknown` instead of
+        //    falsely reporting a fixed-limit stop.
+        {
+            let token = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let mut req = SemanticRequest::new(&mut budget, &token);
+            let outcome = super::admit_selected_tuple_binding(
+                &workspace,
+                &callback_proc,
+                &callback_cand,
+                Some(&snapshot),
+                &mut req,
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    outcome,
+                    SelectedTupleBinding::Admitted(ref binding)
+                        if binding.field_id == "member.fixture.holder-callback-0"
+                            && binding.field_type
+                                == brokk_bifrost_analysis::analyzer::semantic_model::TypeRef::Unknown
+                ),
+                "unsupported TypeRef::Function shape must preserve admission with TypeRef::Unknown: {outcome:?}"
+            );
+        }
     }
 }

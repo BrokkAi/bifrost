@@ -15,14 +15,78 @@ use crate::query::{
     AssignmentRelationKind, CodeQueryPlan, CodeQueryPlanSource, QueryPathScope, QueryStep,
 };
 
-/// Report unsupported relation coverage once for the selected source scope.
+/// Immutable capability obligations for each authored step. The diagnostics
+/// are prototypes with local paths; execution supplies the consuming path.
+#[derive(Default)]
+pub(super) struct CapabilityObligations {
+    by_branch: BTreeMap<Vec<usize>, BTreeMap<usize, Vec<CodeQueryDiagnostic>>>,
+}
+
+impl CapabilityObligations {
+    pub(super) fn install(
+        &self,
+        plan_prefix: &[usize],
+        branch: &[usize],
+        step: usize,
+        diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    ) {
+        let obligations = if plan_prefix.is_empty() {
+            self.by_branch.get(branch)
+        } else {
+            self.by_branch.get(&[plan_prefix, branch].concat())
+        };
+        if let Some(gaps) = obligations.and_then(|steps| steps.get(&step)) {
+            diagnostics.extend(gaps.iter().cloned());
+        }
+    }
+
+    /// Reachability predates authored source and sink paths for its ordinary
+    /// diagnostics. Rebase only these canonical preflight diagnostics, using
+    /// normal diagnostic identity with the path temporarily removed.
+    pub(super) fn prefix_child(&self, child: usize, diagnostics: &mut [CodeQueryDiagnostic]) {
+        if self.by_branch.is_empty() {
+            return;
+        }
+        for diagnostic in diagnostics {
+            if diagnostic.code != CodeQueryDiagnosticCode::UnsupportedStructuralFeature {
+                continue;
+            }
+            let mut branch = std::mem::take(&mut diagnostic.branch);
+            if self
+                .by_branch
+                .values()
+                .flat_map(|steps| steps.values().flatten())
+                .any(|gap| gap == diagnostic)
+            {
+                branch.insert(0, child);
+            }
+            diagnostic.branch = branch;
+        }
+    }
+
+    /// Publish coverage for authored steps that no accepted attempt ran.
+    /// These gaps are display-only so a skipped branch cannot affect another
+    /// operand's completeness or undo a proven empty result.
+    pub(super) fn publish_residual(&self, diagnostics: &mut Vec<CodeQueryDiagnostic>) {
+        for (branch, steps) in &self.by_branch {
+            for gap in steps.values().flatten() {
+                let mut gap = gap.clone();
+                gap.branch.clone_from(branch);
+                if !diagnostics.contains(&gap) {
+                    diagnostics.push(gap);
+                }
+            }
+        }
+    }
+}
+
+/// Check unsupported relation coverage once for the selected source scope.
 pub(super) fn preflight(
     plan: &CodeQueryPlan,
     files: &[ProjectFile],
     analyzer: &dyn IAnalyzer,
     workspace: Option<&WorkspaceAnalyzer>,
-    diagnostics: &mut Vec<CodeQueryDiagnostic>,
-) {
+) -> CapabilityObligations {
     // Even a narrowed seed unit consumes the whole selected dialect inventory.
     // Reuse the request's existing single-flight index/authority so an overlay
     // receipt is built once per evaluation, then replayed into every consuming
@@ -38,8 +102,9 @@ pub(super) fn preflight(
         languages.dedup();
         analyzer.record_read(analyzer.workspace_scope_read_key(&languages));
     }
-    let mut reported = BTreeSet::new();
-    preflight_plan(plan, files, workspace, &mut reported, diagnostics);
+    let mut obligations = CapabilityObligations::default();
+    preflight_plan(plan, files, workspace, &mut Vec::new(), &mut obligations);
+    obligations
 }
 
 /// Only these steps need dialect coverage before any seed produces rows.
@@ -68,18 +133,20 @@ fn preflight_plan(
     plan: &CodeQueryPlan,
     files: &[ProjectFile],
     workspace: Option<&WorkspaceAnalyzer>,
-    reported: &mut BTreeSet<(Language, String)>,
-    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    branch: &mut Vec<usize>,
+    obligations: &mut CapabilityObligations,
 ) {
     let dialects = source_dialects(&plan.source, files);
-    for step in &plan.steps {
+    for (index, step) in plan.steps.iter().enumerate() {
+        let mut reported = BTreeSet::new();
+        let mut diagnostics = Vec::new();
         match step {
             QueryStep::StatementFacts(kind) => {
                 for dialect in &dialects {
                     if !statement_facts::supports_kind(dialect.language(), *kind) {
                         report_unsupported(
-                            reported,
-                            diagnostics,
+                            &mut reported,
+                            &mut diagnostics,
                             dialect.language(),
                             format!("statement fact `{}`", kind.label()),
                         );
@@ -96,8 +163,8 @@ fn preflight_plan(
                     for relation in &requested {
                         if !assignment_relations::supports_relation(*dialect, *relation) {
                             report_unsupported(
-                                reported,
-                                diagnostics,
+                                &mut reported,
+                                &mut diagnostics,
                                 dialect.language(),
                                 format!("assignment relation `{}`", relation.label()),
                             );
@@ -112,8 +179,8 @@ fn preflight_plan(
                     for relation in requested {
                         if !branch_relations::supports_relation(dialect.language(), relation) {
                             report_unsupported(
-                                reported,
-                                diagnostics,
+                                &mut reported,
+                                &mut diagnostics,
                                 dialect.language(),
                                 format!("branch relation `{}`", relation.label()),
                             );
@@ -125,8 +192,8 @@ fn preflight_plan(
                 for dialect in &dialects {
                     if !failure_handler_state::supports_language(dialect.language()) {
                         report_unsupported(
-                            reported,
-                            diagnostics,
+                            &mut reported,
+                            &mut diagnostics,
                             dialect.language(),
                             "failure-handler state relation".to_owned(),
                         );
@@ -137,8 +204,8 @@ fn preflight_plan(
                 for dialect in &dialects {
                     if !effects::nilness_supports_dialect(*dialect) {
                         report_unsupported(
-                            reported,
-                            diagnostics,
+                            &mut reported,
+                            &mut diagnostics,
                             dialect.language(),
                             "nilness operations".to_owned(),
                         );
@@ -165,8 +232,8 @@ fn preflight_plan(
                         .unwrap_or(CapabilitySupport::Unsupported);
                     if !support.is_complete() {
                         report_unsupported(
-                            reported,
-                            diagnostics,
+                            &mut reported,
+                            &mut diagnostics,
                             dialect.language(),
                             "switch coverage".to_owned(),
                         );
@@ -180,10 +247,19 @@ fn preflight_plan(
             QueryStep::LoopRelations => {}
             _ => {}
         }
+        if !diagnostics.is_empty() {
+            obligations
+                .by_branch
+                .entry(branch.clone())
+                .or_default()
+                .insert(index, diagnostics);
+        }
     }
 
-    for child in plan.source.child_plans() {
-        preflight_plan(child, files, workspace, reported, diagnostics);
+    for (index, child) in plan.source.child_plans().into_iter().enumerate() {
+        branch.push(index);
+        preflight_plan(child, files, workspace, branch, obligations);
+        branch.pop();
     }
 }
 
@@ -197,6 +273,8 @@ fn report_unsupported(
         return;
     }
     diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,

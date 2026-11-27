@@ -51,10 +51,19 @@ pub(crate) mod tests {
     use brokk_bifrost_core::cancellation::CancellationToken;
 
     fn procedure_and_snapshot(source: &str, name: &str) -> (ProcedureHandle, ValueFlowSnapshot) {
-        let project = InlineTestProject::with_language(Language::Rust)
-            .file("lib.rs", source)
+        procedure_and_snapshot_in(Language::Rust, "lib.rs", source, name)
+    }
+
+    fn procedure_and_snapshot_in(
+        language: Language,
+        path: &str,
+        source: &str,
+        name: &str,
+    ) -> (ProcedureHandle, ValueFlowSnapshot) {
+        let project = InlineTestProject::with_language(language)
+            .file(path, source)
             .build();
-        let file = project.file("lib.rs");
+        let file = project.file(path);
         let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
         let cancellation = CancellationToken::default();
         let mut materialization_budget = SemanticBudget::default();
@@ -167,6 +176,150 @@ pub(crate) mod tests {
     fn partial_flows(source: &str, name: &str) -> ProcedurePartialFlows {
         let (procedure, snapshot) = procedure_and_snapshot(source, name);
         compute_partial_flows(&procedure, &snapshot)
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15472: retiring local carriers must preserve eager flow rows across control, capture and storage boundaries"
+    )]
+    fn producer_carrier_lifetime_preserves_complete_eager_output() {
+        use brokk_bifrost_analysis::analyzer::semantic::partial_flow::fixpoint::compare_producer_partial_flows;
+        use std::fmt::Write;
+
+        // Each of the six diamonds adds independent crossed-call classes.
+        let mut wide = String::from(
+            "fn h(v: u32) -> u32 { v } fn run(x: u32, mask: u32) -> u32 { let retained = h(x);",
+        );
+        for branch in 0..6 {
+            write!(
+                wide,
+                "if mask & (1 << {branch}) != 0 {{ h(0); }} else {{ h(1); }}"
+            )
+            .unwrap();
+        }
+        wide.push_str("retained }");
+        let mut switch = String::from(
+            "fn h(v: u32) -> u32 { v } fn run(x: u32, label: u32) -> u32 { let retained = h(x); match h(label) {",
+        );
+        for label in 0..24 {
+            write!(switch, "{label} => h({label}),").unwrap();
+        }
+        switch.push_str("_ => h(label) }; retained }");
+        let cases = [
+            (
+                "wide successor fan-out",
+                Language::Rust,
+                "lib.rs",
+                switch.as_str(),
+            ),
+            (
+                "loop and diamond",
+                Language::Rust,
+                "lib.rs",
+                "fn h(v: u32) -> u32 { v } fn run(x: u32, mut n: u32) -> u32 { let retained = h(x); while n > 0 { if n == 1 { return retained; } h(n); n -= 1; } h(retained) }",
+            ),
+            (
+                "closure capture",
+                Language::Rust,
+                "lib.rs",
+                "fn h(v: u32) -> u32 { v } fn run(x: u32) -> u32 { let retained = h(x); let closure = || retained; h(0); closure() }",
+            ),
+            (
+                "return output and aliased abstract location",
+                Language::Rust,
+                "lib.rs",
+                "struct State { value: u32 } fn h(v: u32) -> u32 { v } fn run(state: &mut State, x: u32) -> u32 { let retained = h(x); let alias = &mut *state; alias.value = retained; h(0); alias.value }",
+            ),
+            (
+                "await and return",
+                Language::Rust,
+                "lib.rs",
+                "async fn h(v: u32) -> u32 { v } async fn run(x: u32) -> u32 { let retained = h(x).await; h(0).await; retained }",
+            ),
+            (
+                "yield and return",
+                Language::JavaScript,
+                "a.js",
+                "function h(v) { return v; } function* run(x) { const saved = h(x); yield h(0); return saved; }",
+            ),
+            (
+                "live through exception and late exit ports",
+                Language::JavaScript,
+                "a.js",
+                "function h(v) { return v; } function run(x, flag) { const saved = h(x); try { if (flag) h(flag); } catch (e) { throw saved; } return saved; }",
+            ),
+            (
+                "widened crossed classes",
+                Language::Rust,
+                "lib.rs",
+                wide.as_str(),
+            ),
+        ];
+        for (case, language, path, source) in cases {
+            let (procedure, snapshot) = procedure_and_snapshot_in(language, path, source, "run");
+            let [(reference, _), (actual, _)] =
+                compare_producer_partial_flows(&procedure, &snapshot, usize::MAX);
+            assert_eq!(reference.outcome, PartialFlowOutcome::Complete, "{case}");
+            assert!(!reference.flows.is_empty(), "{case}");
+            if case == "widened crossed classes" {
+                assert!(
+                    reference
+                        .flows
+                        .iter()
+                        .any(|flow| { flow.crossed.iter().any(|calls| calls.len() > 6) }),
+                    "an exact comparison must include a widened path class"
+                );
+            }
+            assert_eq!(actual, reference, "{case}");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15472: a call chain carried dead local facts quadratically and delayed a cold production query"
+    )]
+    fn producer_carrier_lifetime_scales_and_preserves_a_truncated_prefix() {
+        use brokk_bifrost_analysis::analyzer::semantic::partial_flow::fixpoint::compare_producer_partial_flows;
+        use std::fmt::Write;
+
+        let mut previous_visits = None;
+        for calls in [325, 650, 1300] {
+            let mut source = String::from(
+                "fn h(a: usize, b: usize) -> usize { a.wrapping_add(b) } fn run() -> usize { let mut v0 = 1;",
+            );
+            for n in 1..=calls {
+                writeln!(source, "v0 = h(v0, {n});").unwrap();
+            }
+            source.push_str("v0 + h(v0, 0) }");
+            let (procedure, snapshot) = procedure_and_snapshot(&source, "run");
+            let [(reference, eager_visits), (actual, visits)] =
+                compare_producer_partial_flows(&procedure, &snapshot, usize::MAX);
+            assert!(matches!(
+                reference.outcome,
+                PartialFlowOutcome::Complete | PartialFlowOutcome::Truncated
+            ));
+            assert_eq!(actual, reference, "{calls} calls");
+            assert!(
+                visits * 4 < eager_visits,
+                "{calls} calls: {visits} / {eager_visits}"
+            );
+            if let Some(previous) = previous_visits {
+                assert!(
+                    visits * 10 <= previous * 22,
+                    "{calls} calls: {visits} / {previous}"
+                );
+            }
+            previous_visits = Some(visits);
+            if calls == 1300 {
+                let [(stopped, _), (within_budget, _)] = compare_producer_partial_flows(
+                    &procedure,
+                    &snapshot,
+                    (visits + eager_visits) / 2,
+                );
+                assert_eq!(stopped.outcome, PartialFlowOutcome::ExceededBudget);
+                assert_eq!(within_budget, reference);
+            }
+        }
     }
 
     #[test]

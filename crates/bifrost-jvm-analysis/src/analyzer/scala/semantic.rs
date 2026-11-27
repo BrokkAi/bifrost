@@ -229,7 +229,7 @@ impl ScalaSemanticLowerer {
     fn new(analyzer: &ScalaAnalyzer) -> Self {
         let snapshot = analyzer.active_semantic_model_snapshot();
         let dependencies =
-            brokk_bifrost_analysis::analyzer::semantic::lowering::semantic_model_dependency_fingerprint(
+            brokk_bifrost_analysis::analyzer::semantic::lowering::semantic_model_overlay_dependency_fingerprint(
                 snapshot.as_deref(),
                 b"scala-semantic-model-set-v1\0",
             );
@@ -244,7 +244,7 @@ impl ScalaSemanticLowerer {
 pub(super) fn policy_lowering_identity(
     models: Option<&brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot>,
 ) -> SemanticAdapterIdentity {
-    policy_lowering_identity_for_dependencies(
+    lowering_identity_for_dependencies(
         brokk_bifrost_analysis::analyzer::semantic::lowering::semantic_model_dependency_fingerprint(
             models,
             b"scala-semantic-model-set-v1\0",
@@ -252,7 +252,7 @@ pub(super) fn policy_lowering_identity(
     )
 }
 
-fn policy_lowering_identity_for_dependencies(
+fn lowering_identity_for_dependencies(
     dependencies: DependencyFingerprint,
 ) -> SemanticAdapterIdentity {
     SemanticAdapterIdentity::for_adapter(
@@ -265,7 +265,7 @@ fn policy_lowering_identity_for_dependencies(
 
 impl ProgramSemanticsLowerer for ScalaSemanticLowerer {
     fn identity(&self) -> SemanticAdapterIdentity {
-        policy_lowering_identity_for_dependencies(self.dependencies)
+        lowering_identity_for_dependencies(self.dependencies)
     }
 
     fn capabilities(&self) -> SemanticCapabilities {

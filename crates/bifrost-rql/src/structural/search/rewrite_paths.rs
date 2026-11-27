@@ -42,7 +42,12 @@ const REWRITE_PATH_ID_DOMAIN: &[u8] = b"bifrost.code_query.rewrite_path.v1";
 /// reported, so one file is derived once and one reason is reported once.
 #[derive(Default)]
 pub(super) struct RewritePathTraversalCache {
+    pub(super) reporting: RewritePathReportingState,
     files: CaptureScopedMemo<HashMap<ProjectFile, Arc<FileRewritePaths>>>,
+}
+
+#[derive(Default)]
+pub(super) struct RewritePathReportingState {
     reported: HashSet<(String, &'static str)>,
 }
 
@@ -81,13 +86,19 @@ impl RewritePathTraversalCache {
     ) {
         for reason in completeness.reasons() {
             let (code, detail, cause) = classify_reason(reason);
-            if !self.reported.insert((subject.to_string(), detail)) {
+            if !self
+                .reporting
+                .reported
+                .insert((subject.to_string(), detail))
+            {
                 continue;
             }
             let uncovered = uncovered_domains(completeness);
             diagnostics.push(super::QueryExecutionState::diagnostic(
                 analyzer,
                 CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                    origin_paths: super::DiagnosticOriginPaths::Global,
+                    ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
                     call_relation_facts: None,

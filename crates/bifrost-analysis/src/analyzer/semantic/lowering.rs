@@ -5,8 +5,10 @@
 //! topology, and uncertainty; the session owns dense IDs, exact provenance,
 //! common call rows, and batch-level budget/cancellation semantics.
 
-use crate::analyzer::semantic::DependencyFingerprint;
+use crate::analyzer::semantic::{DependencyFingerprint, LengthDelimitedDigest};
 pub use brokk_bifrost_semantic::analyzer::semantic::lowering::*;
+/// Static pack identity for policy unit keys. Artifact receipts verify any
+/// workspace-derived overlay input a unit consumes during lowering.
 #[doc(hidden)]
 pub fn semantic_model_dependency_fingerprint(
     snapshot: Option<&crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>,
@@ -18,6 +20,29 @@ pub fn semantic_model_dependency_fingerprint(
     let mut identity = domain.to_vec();
     identity.extend_from_slice(snapshot.active_models().active_model_set_hash().as_bytes());
     DependencyFingerprint::hash_bytes(&identity)
+}
+
+/// Dependency identity for file artifacts whose lowerer consumes the overlay.
+#[doc(hidden)]
+pub fn semantic_model_overlay_dependency_fingerprint(
+    snapshot: Option<&crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>,
+    domain: &[u8],
+) -> DependencyFingerprint {
+    let Some(snapshot) = snapshot else {
+        return semantic_model_dependency_fingerprint(None, domain);
+    };
+    // Scala and C++ lower against the published overlay. The pack set may
+    // stay fixed while generator output changes in a different file.
+    let mut identity = LengthDelimitedDigest::new(domain);
+    identity.push(snapshot.active_models().active_model_set_hash().as_bytes());
+    match snapshot.semantic_model_overlay() {
+        Some(overlay) => match overlay.generated_output_digest() {
+            Some(output) => identity.push(output.as_bytes()),
+            None => identity.push(b"empty-generated-output"),
+        },
+        None => identity.push(b"unpublished-overlay"),
+    }
+    DependencyFingerprint::from_digest(identity.finish())
 }
 
 /// Collect children associated with one structured tree-sitter field.
@@ -839,6 +864,8 @@ pub(crate) mod tests {
 
     #[test]
     fn occurrence_allocation_is_span_local_and_deterministic() {
+        use crate::analyzer::semantic::{ContentIdentity, StructuralNodeIdentity};
+
         let cancellation = CancellationToken::default();
         let mut start =
             ProcedureLoweringSession::start(parts(), &SemanticBudget::default(), &cancellation)
@@ -847,6 +874,34 @@ pub(crate) mod tests {
         assert_eq!(start.session.next_source_occurrence(10, 20), 0);
         assert_eq!(start.session.next_source_occurrence(10, 20), 1);
         assert_eq!(start.session.next_source_occurrence(11, 20), 0);
+
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .expect("Rust grammar");
+        let tree = parser.parse("fn fixture() {}", None).expect("source");
+        let node = tree.root_node();
+        let range = node.byte_range();
+        let original = start.session.metadata(start.entry).expect("entry source");
+        assert_eq!(
+            start.session.next_source_occurrence(range.start, range.end),
+            0
+        );
+        start
+            .session
+            .record_node_point_source(
+                &mut start.builder,
+                node,
+                start.entry,
+                StructuralNodeIdentity::new(ContentIdentity::hash_bytes(b"source"), 0),
+            )
+            .expect("source alias");
+        assert_eq!(start.session.metadata(start.entry).unwrap(), original);
+        assert_eq!(
+            start.session.next_source_occurrence(range.start, range.end),
+            1,
+            "a source alias must not renumber a later real execution"
+        );
     }
 
     #[test]

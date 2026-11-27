@@ -99,6 +99,7 @@ mod exact_evidence_tests {
         let request = prepared
             .compose_activation_request(
                 crate::analyzer::semantic_model::SemanticModelActivationRequest {
+                    release_selection: Default::default(),
                     host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                     approximate_standard_libraries: Vec::new(),
                     bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),

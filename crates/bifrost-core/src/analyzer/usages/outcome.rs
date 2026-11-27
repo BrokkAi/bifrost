@@ -7,12 +7,27 @@ use std::collections::BTreeSet;
 #[derive(Debug, Clone)]
 pub enum GraphUsageOutcome {
     Resolved(FuzzyResult),
+    ResolvedWithAdvisories {
+        result: FuzzyResult,
+        advisories: Vec<UsageAnalysisDiagnostic>,
+    },
     FallbackSafe(UsageAnalysisDiagnostic),
     #[allow(dead_code)]
     TerminalFailure(UsageAnalysisDiagnostic),
 }
 
 impl GraphUsageOutcome {
+    pub fn resolved_with_advisories(
+        result: FuzzyResult,
+        advisories: Vec<UsageAnalysisDiagnostic>,
+    ) -> Self {
+        if advisories.is_empty() {
+            Self::Resolved(result)
+        } else {
+            Self::ResolvedWithAdvisories { result, advisories }
+        }
+    }
+
     pub fn fallback_safe(
         fq_name: impl Into<String>,
         reason: GraphFailureReason,
@@ -31,14 +46,24 @@ impl GraphUsageOutcome {
     }
 
     pub fn into_fuzzy_result(self) -> FuzzyResult {
+        self.into_result_and_advisories().0
+    }
+
+    pub fn into_result_and_advisories(self) -> (FuzzyResult, Vec<UsageAnalysisDiagnostic>) {
         match self {
-            GraphUsageOutcome::Resolved(result) => result,
+            GraphUsageOutcome::Resolved(result) => (result, Vec::new()),
+            GraphUsageOutcome::ResolvedWithAdvisories { result, advisories } => {
+                (result, advisories)
+            }
             GraphUsageOutcome::FallbackSafe(diagnostic)
-            | GraphUsageOutcome::TerminalFailure(diagnostic) => FuzzyResult::Failure {
-                fq_name: diagnostic.fq_name,
-                reason_kind: diagnostic.reason_kind,
-                reason: diagnostic.reason,
-            },
+            | GraphUsageOutcome::TerminalFailure(diagnostic) => (
+                FuzzyResult::Failure {
+                    fq_name: diagnostic.fq_name,
+                    reason_kind: diagnostic.reason_kind,
+                    reason: diagnostic.reason,
+                },
+                Vec::new(),
+            ),
         }
     }
 }

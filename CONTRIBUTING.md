@@ -57,7 +57,7 @@ Run the core Rust checks before submitting a change:
 cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo machete
-BIFROST_OPEN_PACKS_DISABLE="${BIFROST_OPEN_PACKS_DISABLE-1}" uv run --python 3.12 -- cargo test --features python
+BIFROST_OPEN_PACKS_DISABLE="${BIFROST_OPEN_PACKS_DISABLE-1}" cargo test
 ```
 
 `cargo machete` is the unused-dependency gate that CI's lint job runs; install
@@ -73,10 +73,9 @@ listing the manifest path relative to that file's directory (for example
 Do not edit a fixture manifest to satisfy machete when a golden records its
 bytes.
 
-Bifrost's default feature set is empty. Include the `python` feature when
-running the Python-facing Rust test suite. Run Rust tests that
-enable the `python` feature through uv so PyO3 uses the project's Python 3.12
-environment rather than whichever system interpreter happens to be on `PATH`.
+The default Rust build and test commands select the facade. Workspace-wide
+commands also include `brokk-bifrost-python-ext`, so set
+`PYO3_PYTHON="$(uv python find 3.12)"` for those commands.
 
 Python:
 
@@ -101,7 +100,10 @@ separate public API commitments.
 
 ## Python Development
 
-For repo-local development without installing the package, `SearchToolsClient(..., library_path=...)` can load a built debug library such as `target/debug/libbrokk_bifrost.so`.
+For repo-local development on Linux, build the native library with
+`PYO3_PYTHON="$(uv python find 3.12)" cargo build -p brokk-bifrost-python-ext --features extension-module`.
+`SearchToolsClient(..., library_path=...)` can load
+`target/debug/libbrokk_bifrost_python_ext.so` directly.
 
 The Python `query_code` result dataclasses, enums, and decoders are generated
 from the Rust serialization contract. After changing a serializable result
@@ -170,9 +172,12 @@ the way to be a cherry-pick of a commit on `master` newer than the base, or the
 one metadata commit. Commits are compared file by file: each file a cherry-pick
 changes must have the same `git patch-id --stable` as that `master` commit's
 change to the file, and a cherry-pick carries every file of its `master`
-commit. The one exception is the merge queue's own "Apply rustfmt" commit,
-which formats every file of a batch, including files from changes the RC
-lacks: a cherry-pick of it may carry only the files the RC has
+commit. The exceptions are two kinds of commit the merge queue makes for a
+whole batch, including files from changes the RC lacks: its "Apply rustfmt"
+commit, which formats every file of the batch, and a commit of its that
+changes only golden `expected.txt` files under `tests/fixtures/golden/`, which
+re-blesses every golden the batch moves. A cherry-pick of either may carry
+only the files the RC needs
 (`git show <master-commit> -- <paths> | git apply --index`), and the verifier
 lists the files it left out. Part of any other commit could drop a salt or
 epoch bump while keeping the change it pays for. A merge commit, a second
@@ -204,11 +209,17 @@ the RC is judged by runs at its own commit, not by the state of `master`.
 There is no permanent release-ready branch, campaign registry, or promotion
 controller.
 
-`Release gate` (`.github/workflows/release-gate.yml`) runs on `master` every 8
-hours when `master` has moved, on every push to a `candidate/v*-rc` (or legacy `dave/v*-rc`) branch, and on
-demand through `workflow_dispatch`. It runs the whole workspace with
-`--cfg scheduled_tests` on Windows/x86, Linux/ARM64 and macOS/ARM64, the
-cadenced Python, extension and plugin legs, the
+`Release gate` (`.github/workflows/release-gate.yml`) runs on `master` daily at
+08:23 UTC, on every push to a `candidate/v*-rc` (or legacy `dave/v*-rc`)
+branch, and on demand through `workflow_dispatch`. It runs the whole workspace
+with `--cfg scheduled_tests` on Windows/x86 and macOS/ARM64, the cadenced
+Python, extension and plugin legs, and, on daily runs only, calls
+`.github/workflows/nightly.yml` as an internal reusable workflow for the full
+Linux x86-64 suite, Python policy integration and property stress. Linux/ARM64
+Rust build/tests and Python tests run weekly in
+`.github/workflows/weekly-linux-arm64.yml` on Sundays at 12:43 UTC; they are
+not part of release-gate qualification, including on RC pushes and manual gate
+runs. The gate also runs the
 licenses-and-crates assurance job (which also packages the exact crate
 archives), the open-core `classification` check, and the `release preflight`
 jobs, which rehearse the release harness on Linux/x86 against locally built
@@ -547,10 +558,11 @@ the dependency graph: `brokk-bifrost-core`, then the language crates
 `brokk-bifrost-cpp`, `brokk-bifrost-csharp`, `brokk-bifrost-go`,
 `brokk-bifrost-js-ts`, `brokk-bifrost-jvm`, `brokk-bifrost-php`,
 `brokk-bifrost-python`, `brokk-bifrost-ruby` and `brokk-bifrost-rust` (which may
-run in parallel), then `brokk-bifrost-semantic`, then `brokk-bifrost-store`,
+run in parallel), then `brokk-bifrost-semantic`, `brokk-bifrost-store-api`,
+then `brokk-bifrost-store`,
 then `brokk-bifrost-analysis`,
 then `brokk-bifrost-jvm-analysis`, `brokk-bifrost-go-analysis`, `brokk-bifrost-cpp-analysis`, `brokk-bifrost-csharp-analysis`, `brokk-bifrost-php-analysis`, `brokk-bifrost-python-analysis`, `brokk-bifrost-ruby-analysis`, `brokk-bifrost-rust-analysis`, `brokk-bifrost-js-ts-analysis` and `brokk-bifrost-flow` in parallel, then
-`brokk-bifrost-tools`, then `brokk-bifrost-rql`, then `brokk-bifrost-policy`,
+`brokk-bifrost-tools` and `brokk-bifrost-rql` in parallel, then `brokk-bifrost-policy`,
 then `brokk-bifrost-runtime` and `brokk-bifrost-semantic-packs` in parallel,
 then MCP and LSP (which may run in parallel), and the
 stable `brokk-bifrost` facade last. Each publication waits for crates.io to
@@ -573,19 +585,20 @@ This table is the expected crates.io publication set for the workspace.
 | `brokk-bifrost-ruby` | `crates/bifrost-ruby/Cargo.toml` | 2 |
 | `brokk-bifrost-rust` | `crates/bifrost-rust/Cargo.toml` | 2 |
 | `brokk-bifrost-semantic` | `crates/bifrost-semantic/Cargo.toml` | 3 |
-| `brokk-bifrost-store` | `crates/bifrost-store/Cargo.toml` | 4 |
-| `brokk-bifrost-analysis` | `crates/bifrost-analysis/Cargo.toml` | 5 |
-| `brokk-bifrost-go-analysis` | `crates/bifrost-go-analysis/Cargo.toml` | 6 |
-| `brokk-bifrost-csharp-analysis` | `crates/bifrost-csharp-analysis/Cargo.toml` | 6 |
-| `brokk-bifrost-jvm-analysis` | `crates/bifrost-jvm-analysis/Cargo.toml` | 6 |
-| `brokk-bifrost-php-analysis` | `crates/bifrost-php-analysis/Cargo.toml` | 6 |
-| `brokk-bifrost-cpp-analysis` | `crates/bifrost-cpp-analysis/Cargo.toml` | 6 |
-| `brokk-bifrost-python-analysis` | `crates/bifrost-python-analysis/Cargo.toml` | 6 |
-| `brokk-bifrost-ruby-analysis` | `crates/bifrost-ruby-analysis/Cargo.toml` | 6 |
-| `brokk-bifrost-js-ts-analysis` | `crates/bifrost-js-ts-analysis/Cargo.toml` | 6 |
-| `brokk-bifrost-rust-analysis` | `crates/bifrost-rust-analysis/Cargo.toml` | 6 |
-| `brokk-bifrost-tools` | `crates/bifrost-tools/Cargo.toml` | 7 |
-| `brokk-bifrost-flow` | `crates/bifrost-flow/Cargo.toml` | 6 |
+| `brokk-bifrost-store-api` | `crates/bifrost-store-api/Cargo.toml` | 4 |
+| `brokk-bifrost-store` | `crates/bifrost-store/Cargo.toml` | 5 |
+| `brokk-bifrost-analysis` | `crates/bifrost-analysis/Cargo.toml` | 6 |
+| `brokk-bifrost-go-analysis` | `crates/bifrost-go-analysis/Cargo.toml` | 7 |
+| `brokk-bifrost-csharp-analysis` | `crates/bifrost-csharp-analysis/Cargo.toml` | 7 |
+| `brokk-bifrost-jvm-analysis` | `crates/bifrost-jvm-analysis/Cargo.toml` | 7 |
+| `brokk-bifrost-php-analysis` | `crates/bifrost-php-analysis/Cargo.toml` | 7 |
+| `brokk-bifrost-cpp-analysis` | `crates/bifrost-cpp-analysis/Cargo.toml` | 7 |
+| `brokk-bifrost-python-analysis` | `crates/bifrost-python-analysis/Cargo.toml` | 7 |
+| `brokk-bifrost-ruby-analysis` | `crates/bifrost-ruby-analysis/Cargo.toml` | 7 |
+| `brokk-bifrost-js-ts-analysis` | `crates/bifrost-js-ts-analysis/Cargo.toml` | 7 |
+| `brokk-bifrost-rust-analysis` | `crates/bifrost-rust-analysis/Cargo.toml` | 7 |
+| `brokk-bifrost-tools` | `crates/bifrost-tools/Cargo.toml` | 8 |
+| `brokk-bifrost-flow` | `crates/bifrost-flow/Cargo.toml` | 7 |
 | `brokk-bifrost-rql` | `crates/bifrost-rql/Cargo.toml` | 8 |
 | `brokk-bifrost-semantic-packs` | `crates/bifrost-semantic-packs/Cargo.toml` | 10 |
 | `brokk-bifrost-policy` | `crates/bifrost-policy/Cargo.toml` | 9 |

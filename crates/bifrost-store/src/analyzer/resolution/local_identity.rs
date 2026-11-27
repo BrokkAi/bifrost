@@ -2859,6 +2859,11 @@ pub trait ResolutionIdentityTranslation {
             Reason::OverlayFrontierUnknown(id) => {
                 Reason::OverlayFrontierUnknown(self.semantic(*id))
             }
+            Reason::InactiveCfgTarget(id) => Reason::InactiveCfgTarget(self.semantic(*id)),
+            Reason::StoredGap { semantic, origin } => Reason::StoredGap {
+                semantic: self.semantic(*semantic),
+                origin: *origin,
+            },
             Reason::UnmountedFile { fragment } => Reason::UnmountedFile {
                 fragment: self.fragment(*fragment),
             },

@@ -40,6 +40,7 @@ fn bind_fields(listener: TcpListener, mode: Mode) {
     let find = |name: &str| {
         properties
             .keys()
+            .map(brokk_bifrost_core::analyzer::PhysicalDeclarationKey::as_unit)
             .find(|unit| unit.kind() == CodeUnitType::Field && unit.identifier() == name)
             .cloned()
             .unwrap_or_else(|| panic!("missing Field {name} in {properties:?}"))
@@ -52,13 +53,19 @@ fn bind_fields(listener: TcpListener, mode: Mode) {
     let ready_owner = rust
         .structural_parent_of(&ready)
         .expect("enum variant has its structural owner");
-    assert_eq!(properties[&io][0].kind, RustDeclarationKind::Field);
-    assert_eq!(properties[&ready][0].kind, RustDeclarationKind::EnumVariant);
+    assert_eq!(
+        properties[&io.physical_declaration_key()][0].kind,
+        RustDeclarationKind::Field
+    );
+    assert_eq!(
+        properties[&ready.physical_declaration_key()][0].kind,
+        RustDeclarationKind::EnumVariant
+    );
 
     // Source properties classify their own unit. Owner rows are not part of
     // this query's input and may be absent from the canonical unit map.
-    properties.remove(&io_owner);
-    properties.remove(&ready_owner);
+    properties.remove(&io_owner.physical_declaration_key());
+    properties.remove(&ready_owner.physical_declaration_key());
     let key = (generation, oid, file);
     let properties = Arc::new(properties);
     let bytes = super::weight_declaration_source_properties(&key, &properties) as usize;

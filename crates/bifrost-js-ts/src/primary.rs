@@ -1252,6 +1252,11 @@ mod tests {
     fn deeply_nested_loop_primary_capture_stays_linear() {
         // Same AST shape and depth as the production #2369 analyzer fixture;
         // this focused gate also exercises the coordinated structural capture.
+        // Linearity is guarded by the root suite's
+        // `deeply_nested_javascript_extraction_is_linear`, which compares the
+        // CPU time of two depths through this same capture in one run. A
+        // wall-clock ceiling here measured the host instead (#14777), and a
+        // capture that never finishes is still caught by the harness timeout.
         let mut source = String::from("let counter = 0;\n");
         for level in 0..16_000 {
             source.push_str("for (let i = 0; i < 1; i++) ");
@@ -1260,7 +1265,6 @@ mod tests {
             }
         }
         source.push_str("counter++;\n");
-        let started = std::time::Instant::now();
         let parsed = parse(&source, "js");
         let facts = parsed.source_facts.as_ref().expect("primary facts");
         assert!(
@@ -1279,6 +1283,5 @@ mod tests {
                 .count(),
             16_000
         );
-        assert!(started.elapsed() < std::time::Duration::from_secs(60));
     }
 }

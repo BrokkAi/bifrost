@@ -46,6 +46,8 @@ pub(super) fn cpp_class_fact_expansions(
             Ok(matches) => matches,
             Err(incompleteness) => {
                 diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -206,9 +208,7 @@ fn resolved_multiple_inheritance(
     rows: &CppClassFactRows,
     cancellation: Option<&CancellationToken>,
 ) -> Result<bool, Incompleteness> {
-    use brokk_bifrost_cpp::graph_support::CppSource;
     use brokk_bifrost_cpp::hierarchy::cpp_resolve_base_type;
-    use brokk_bifrost_cpp_analysis::analyzer::CppAnalyzer;
 
     let stopped = || {
         Incompleteness::Operational(if cancellation.is_some_and(|token| token.is_cancelled()) {
@@ -222,9 +222,10 @@ fn resolved_multiple_inheritance(
     let Some(class) = rows.classes.iter().find(|class| class.range == range) else {
         return Ok(false);
     };
-    let cpp = crate::analyzer::resolve_analyzer::<CppAnalyzer>(analyzer).ok_or_else(stopped)?;
-    let visible =
-        CppSource::visible_type_units_while(cpp, &seed.file, &keep_going).ok_or_else(stopped)?;
+    let cpp = analyzer.cpp_source().ok_or_else(stopped)?;
+    let visible = cpp
+        .visible_type_units_while(&seed.file, &keep_going)
+        .ok_or_else(stopped)?;
     let unit = visible
         .iter()
         .find(|unit| unit.source() == &seed.file && analyzer.ranges(unit).contains(&range))

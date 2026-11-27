@@ -171,7 +171,10 @@ pub fn write_policy_human<W: Write>(
         write_run_diagnostics(&mut output, run)?;
         write_run_obligations(&mut output, run, options.detail())?;
         write_subject_verdicts(&mut output, run)?;
-        if !run.completion().is_exhaustive() || run.diagnostics_truncated() {
+        if !run.completion().is_exhaustive()
+            || run.diagnostics_truncated()
+            || scope_requires_complete_notice(run.scope())
+        {
             let rule = report
                 .rules()
                 .iter()
@@ -183,7 +186,11 @@ pub fn write_policy_human<W: Write>(
                 .ok_or(PolicyRenderError::InvalidCanonicalReport {
                     detail: "policy run has no matching rule descriptor",
                 })?;
-            write_run_completion(&mut output, run, rule.name())?;
+            if !run.completion().is_exhaustive() || run.diagnostics_truncated() {
+                write_run_completion(&mut output, run, rule.name())?;
+            } else {
+                write_complete_run_scope(&mut output, run, rule.name())?;
+            }
         }
     }
     if !report_has_analysis_warnings(report) {
@@ -257,6 +264,15 @@ fn report_analysis_complete(report: &PolicyReportDocument) -> bool {
         && !report.diagnostics_truncated()
 }
 
+fn scope_requires_complete_notice(scope: Option<&PolicyRunScope>) -> bool {
+    matches!(
+        scope,
+        Some(scope)
+            if scope.kind() == PolicyRunScopeKind::SelectedRoots
+                || scope.is_resident_workspace_fallback()
+    )
+}
+
 fn report_has_analysis_warnings(report: &PolicyReportDocument) -> bool {
     report.rules().iter().any(rule_has_schema_inference)
         || !report.diagnostics().is_empty()
@@ -265,7 +281,8 @@ fn report_has_analysis_warnings(report: &PolicyReportDocument) -> bool {
             !run.diagnostics().is_empty()
                 || run.diagnostics_truncated()
                 || (!matches!(run.completion(), PolicyRunCompletion::NotRun { .. })
-                    && !run.completion().is_exhaustive())
+                    && (!run.completion().is_exhaustive()
+                        || scope_requires_complete_notice(run.scope())))
                 || !run.obligations().is_empty()
                 || run.obligations_truncated()
         })
@@ -354,6 +371,17 @@ fn write_concise_report<W: Write>(
             writeln!(
                 output,
                 "  Incomplete coverage: zero findings does not establish that the code is safe."
+            )
+            .map_err(map_io_error)?;
+        } else if report.runs().iter().any(|run| {
+            matches!(
+                run.scope(),
+                Some(scope) if scope.kind() == PolicyRunScopeKind::SelectedRoots
+            )
+        }) {
+            writeln!(
+                output,
+                "  Selected-roots coverage: zero findings applies only to the reported positive seed files, not unselected roots."
             )
             .map_err(map_io_error)?;
         }
@@ -556,7 +584,7 @@ fn write_concise_report<W: Write>(
                 writeln!(output).map_err(map_io_error)?;
             }
         }
-        if !run.completion().is_exhaustive() {
+        if !run.completion().is_exhaustive() || scope_requires_complete_notice(run.scope()) {
             warning_count = warning_count.saturating_add(1);
             write!(
                 output,
@@ -565,6 +593,11 @@ fn write_concise_report<W: Write>(
             )
             .map_err(map_io_error)?;
             write_completion_state(output, run)?;
+            if scope_requires_complete_notice(run.scope())
+                && let Some(scope) = run.scope()
+            {
+                write_run_scope(output, scope)?;
+            }
             writeln!(output).map_err(map_io_error)?;
         }
         if run.diagnostics_truncated() {
@@ -3915,9 +3948,37 @@ fn write_run_completion<W: Write>(
     }
 }
 
-/// The scope a run states beside its completion: a range-scoped
-/// run names the procedure ranges it examined, so an empty result is not read as
-/// absence elsewhere, and every reason the run stayed wider than requested.
+fn write_complete_run_scope<W: Write>(
+    output: &mut BoundedWriter<W>,
+    run: &PolicyRun,
+    policy_name: &str,
+) -> Result<(), PolicyRenderError> {
+    write!(
+        output,
+        "policy {} ({}): ",
+        escape_terminal_text(run.policy_id().as_str()),
+        escape_terminal_text(policy_name),
+    )
+    .map_err(map_io_error)?;
+    write_completion_state(output, run)?;
+    if let Some(engine) = run.engine() {
+        write!(
+            output,
+            "; engine: {}",
+            escape_terminal_text(&engine.render())
+        )
+        .map_err(map_io_error)?;
+    }
+    if let Some(scope) = run.scope() {
+        write_run_scope(output, scope)?;
+    }
+    writeln!(output).map_err(map_io_error)
+}
+
+/// The scope a run states beside its completion: a range-scoped run names the
+/// procedure ranges it examined, a selected-roots run names its exact positive
+/// seed files, and a workspace run states any resident-fallback attribution and
+/// widening reasons.
 fn write_run_scope<W: Write>(
     output: &mut BoundedWriter<W>,
     scope: &PolicyRunScope,
@@ -3928,7 +3989,22 @@ fn write_run_scope<W: Write>(
             "; range-scoped: {} procedures examined",
             scope.examined_procedures().len()
         ),
-        PolicyRunScopeKind::Workspace => write!(output, "; scope: workspace"),
+        PolicyRunScopeKind::Workspace => {
+            if scope.is_resident_workspace_fallback() {
+                write!(output, "; scope: workspace (resident fallback)")
+            } else {
+                write!(output, "; scope: workspace")
+            }
+        }
+        PolicyRunScopeKind::SelectedRoots => {
+            let seed_files = scope.seed_files();
+            write!(
+                output,
+                "; selected-roots: {} seed file{}",
+                seed_files.len(),
+                plural_suffix(seed_files.len()),
+            )
+        }
     }
     .map_err(map_io_error)?;
     for procedure in scope.examined_procedures() {
@@ -3943,6 +4019,9 @@ fn write_run_scope<W: Write>(
             span.end()
         )
         .map_err(map_io_error)?;
+    }
+    for seed_file in scope.seed_files() {
+        write!(output, "; {}", escape_terminal_text(seed_file.as_str())).map_err(map_io_error)?;
     }
     for reason in scope.widened() {
         write!(output, "; widened: {}", escape_terminal_text(reason)).map_err(map_io_error)?;

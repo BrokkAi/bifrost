@@ -1,9 +1,7 @@
 //! A selected Python class's declared bases and ordered ancestry, requested of
 //! the shared fact-resolution driver without a member lookup. Python supplies
 //! only its base and C3 policies; the driver owns the walk and the merge.
-use super::native_units::{
-    HierarchyCrosswalkCache, SelectedNativeDefinition, SelectedNativeDefinitions,
-};
+use super::native_units::{SelectedNativeDefinition, SelectedNativeDefinitions};
 use super::python_demand::selected_external_imports;
 use super::python_members::{PYTHON_C3, PYTHON_HIERARCHY};
 use super::*;
@@ -629,25 +627,22 @@ impl SelectedResolutionOperation<'_, '_> {
             session,
             cancellation,
             |operation, provider, _, _, _, external_imports, _, _| {
-                let mut crosswalks = HierarchyCrosswalkCache::default();
                 let mut direct = |unit: &CodeUnit| {
-                    let definition = match self.selected_hierarchy_definition_cached(
-                        unit,
-                        &mut crosswalks,
-                        cancellation,
-                        session,
-                    )? {
-                        LocatedSemantic::Found(definition) => definition,
-                        LocatedSemantic::Missing => return Ok(PythonHierarchyRead::Unavailable),
-                        LocatedSemantic::Cancelled => {
-                            return Ok(PythonHierarchyRead::Stopped {
-                                stop: crate::analyzer::resolution::HierarchyStop::Cancelled(
-                                    cancelled_completion(),
-                                ),
-                                hierarchy: None,
-                            });
-                        }
-                    };
+                    let definition =
+                        match self.selected_hierarchy_definition(unit, cancellation, session)? {
+                            LocatedSemantic::Found(definition) => definition,
+                            LocatedSemantic::Missing => {
+                                return Ok(PythonHierarchyRead::Unavailable);
+                            }
+                            LocatedSemantic::Cancelled => {
+                                return Ok(PythonHierarchyRead::Stopped {
+                                    stop: crate::analyzer::resolution::HierarchyStop::Cancelled(
+                                        cancelled_completion(),
+                                    ),
+                                    hierarchy: None,
+                                });
+                            }
+                        };
                     self.hierarchy_in_operation(
                         operation,
                         provider,

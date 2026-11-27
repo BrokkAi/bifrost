@@ -273,7 +273,8 @@ pub const CATALOG_SCHEMA_VERSION: i64 = db::CURRENT_CATALOG_VERSION;
 // unchanged source jar produces a different set of static forwarders and
 // different forwarder ids.
 // #12385: class-file methods retain declared type-parameter bounds.
-pub const GENERATED_PRODUCTION_CACHE_VERSION: u32 = 93;
+// #14450: Rust rustdoc productions emit inherent_impl_self_arguments and inherent_impl_bounds.
+pub const GENERATED_PRODUCTION_CACHE_VERSION: u32 = 94;
 pub const SEMANTIC_PACK_CACHE_ROOT_ENV: &str = "BIFROST_SEMANTIC_PACK_CACHE_ROOT";
 
 /// Resolve the generated catalog used when no explicit catalog is configured.
@@ -876,6 +877,8 @@ pub struct CatalogPackInventory {
     pub manifest_content_sha256: String,
     pub manifest_semantic_sha256: String,
     pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_hint: Option<String>,
     pub pack_id: String,
     pub pack_version: String,
     pub producer: crate::analyzer::semantic_model::Producer,
@@ -900,6 +903,7 @@ pub fn inventory_pack(manifest: &CompiledPackManifest, state: String) -> Catalog
     CatalogPackInventory {
         manifest_content_sha256: manifest.content_sha256.clone(),
         manifest_semantic_sha256: manifest.semantic_sha256.clone(),
+        recovery_hint: (state == "quarantined").then(|| QUARANTINE_RECOVERY_HINT.to_owned()),
         state,
         pack_id: manifest.pack_id.clone(),
         pack_version: manifest.version.clone(),
@@ -939,7 +943,7 @@ pub struct CatalogGcOutcome {
     pub pruned_expired_leases: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum CatalogMiss {
     IndexReconciliationRequired {
         manifest_digest: String,
@@ -948,6 +952,10 @@ pub enum CatalogMiss {
     NotFound,
     Quarantined {
         reason: String,
+        source: Arc<CatalogError>,
+    },
+    RetryableLoad {
+        source: Arc<CatalogError>,
     },
     Incompatible {
         reason: String,
@@ -1105,6 +1113,47 @@ pub struct DurableSelectorRow {
     pub origin: crate::analyzer::semantic_model::model::SemanticPackOrigin,
 }
 
+/// Proof obtained by validating complete artifact bytes, never catalog metadata
+/// or an operational failure. Only this witness authorizes quarantine (#14415).
+#[derive(Debug)]
+pub struct ContentDefect {
+    source: crate::analyzer::semantic_model::artifact::ArtifactError,
+}
+
+impl ContentDefect {
+    /// Recover the original cause when object verification has not established
+    /// ownership by the publication being inspected; that context grants no
+    /// content-verdict authority for the requested pack.
+    pub fn into_source(self) -> crate::analyzer::semantic_model::artifact::ArtifactError {
+        self.source
+    }
+
+    pub fn reason(&self) -> &'static str {
+        use crate::analyzer::semantic_model::artifact::ArtifactError;
+        match self.source {
+            ArtifactError::DigestMismatch(_) => "content_digest_mismatch",
+            _ => "content_decode_failure",
+        }
+    }
+}
+
+impl fmt::Display for ContentDefect {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.source.fmt(formatter)
+    }
+}
+
+impl std::error::Error for ContentDefect {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Available on every surface that reports a quarantine. Substitute the actual
+/// catalog path when rendering a host command.
+pub const QUARANTINE_RECOVERY_HINT: &str =
+    "Inspect recovery with: bifrost-semantic-pack repair-quarantine CATALOG --dry-run";
+
 #[derive(Debug)]
 pub enum CatalogError {
     Io {
@@ -1116,7 +1165,27 @@ pub enum CatalogError {
         source: rusqlite::Error,
     },
     Artifact(String),
+    Decode(crate::analyzer::semantic_model::artifact::ArtifactError),
+    ContentDefect(ContentDefect),
+    LoadAndCleanup {
+        load: Box<CatalogError>,
+        cleanup: Box<CatalogError>,
+        operation: &'static str,
+    },
     Integrity(String),
+    /// Complete bytes were not admitted: this is operational, but a verified
+    /// replacement or regeneration can repair the known size inconsistency.
+    StoredObjectSizeMismatch {
+        expected: u64,
+        observed_at_least: u64,
+    },
+    /// A verified manifest and the committed catalog snapshot disagree about
+    /// publication completeness. This is a cache miss with a regeneration path,
+    /// never content-defect or quarantine authority.
+    IncompletePublication {
+        missing_manifest_object: bool,
+        missing_shards: Vec<String>,
+    },
     StaleGeneratedSelector {
         producer: crate::analyzer::semantic_model::Producer,
     },
@@ -1148,6 +1217,46 @@ pub enum CatalogError {
 }
 
 impl CatalogError {
+    /// The caller must have obtained complete bytes before invoking a decoder.
+    /// A refusal to decode is not evidence of invalid content.
+    pub fn artifact(source: crate::analyzer::semantic_model::artifact::ArtifactError) -> Self {
+        use crate::analyzer::semantic_model::artifact::ArtifactError;
+        match &source {
+            // serde_json's Syntax category also contains its recursion limit.
+            // Its public typed API cannot distinguish that resource refusal,
+            // so keep Syntax and IO unknown rather than inspect error strings.
+            ArtifactError::InvalidJson(error) if !error.is_data() && !error.is_eof() => {
+                Self::Decode(source)
+            }
+            ArtifactError::Decompression(error)
+                if !matches!(
+                    error.kind(),
+                    std::io::ErrorKind::InvalidData
+                        | std::io::ErrorKind::InvalidInput
+                        | std::io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                Self::Decode(source)
+            }
+            ArtifactError::LimitExceeded(_)
+            | ArtifactError::ValidationRefusal(_)
+            | ArtifactError::Allocation(_)
+            | ArtifactError::UnsupportedVersion(_) => Self::Decode(source),
+            ArtifactError::InvalidJson(_)
+            | ArtifactError::ContractV1LifecycleClaims
+            | ArtifactError::NonCanonical
+            | ArtifactError::InvalidDescriptor(_)
+            | ArtifactError::SizeMismatch { .. }
+            | ArtifactError::DeclaredRawSizeExceeded { .. }
+            | ArtifactError::DigestMismatch(_)
+            | ArtifactError::SemanticValidation(_)
+            | ArtifactError::Decompression(_)
+            | ArtifactError::TrailingCompressedData => {
+                Self::ContentDefect(ContentDefect { source })
+            }
+        }
+    }
+
     #[doc(hidden)]
     pub fn io(operation: &'static str, source: std::io::Error) -> Self {
         Self::Io { operation, source }
@@ -1182,6 +1291,29 @@ impl fmt::Display for CatalogError {
             Self::Io { operation, source } => write!(formatter, "{operation}: {source}"),
             Self::Sqlite { operation, source } => write!(formatter, "{operation}: {source}"),
             Self::Artifact(message) | Self::Integrity(message) => formatter.write_str(message),
+            Self::StoredObjectSizeMismatch {
+                expected,
+                observed_at_least,
+            } => write!(
+                formatter,
+                "catalog object exceeds recorded size {expected}: observed at least {observed_at_least} bytes"
+            ),
+            Self::IncompletePublication {
+                missing_manifest_object,
+                missing_shards,
+            } => write!(
+                formatter,
+                "generated publication is incomplete (manifest object missing: {missing_manifest_object}, missing shards or objects: {missing_shards:?})"
+            ),
+            Self::Decode(source) => source.fmt(formatter),
+            Self::ContentDefect(source) => source.fmt(formatter),
+            Self::LoadAndCleanup {
+                load,
+                cleanup,
+                operation,
+            } => {
+                write!(formatter, "{load}; {operation}: {cleanup}")
+            }
             Self::SelectorOriginMismatch {
                 origin,
                 diagnostics,
@@ -1226,7 +1358,18 @@ impl fmt::Display for CatalogError {
     }
 }
 
-impl std::error::Error for CatalogError {}
+impl std::error::Error for CatalogError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Sqlite { source, .. } => Some(source),
+            Self::Decode(source) => Some(source),
+            Self::ContentDefect(source) => Some(source),
+            Self::LoadAndCleanup { load, .. } => Some(load),
+            _ => None,
+        }
+    }
+}
 
 /// Decoded manifests of one catalog, keyed by their content digest.
 ///
@@ -1270,7 +1413,9 @@ pub const DECODED_MANIFEST_MEMO_BYTES: usize = 32 * 1024 * 1024;
 // 14 (#13500): locator and carried-source paths must be exactly canonical; an
 // empty, "." or ".." component is rejected.
 // #10572: validate the class-finality schema boundary.
-pub const SHARD_VALIDATION_VERSION: u32 = 15;
+// #14450: reject inherent_impl_self_arguments on non-callable members and non-nominal owners.
+// #12805: validate value_semantics.storage_exclusivity schema, language, owner, and parameter-kind constraints.
+pub const SHARD_VALIDATION_VERSION: u32 = 17;
 
 #[doc(hidden)]
 pub fn decode_limits_digest(limits: &DecodeLimits) -> String {
@@ -1382,6 +1527,25 @@ pub fn record_shard_validation(
         )
         .map_err(|error| CatalogError::sqlite("record shard validation", error))?;
     Ok(())
+}
+
+/// What a semantic-pack catalog contains, independent of which handle reads
+/// it. Two handles on one catalog with equal in-memory state are equal; a
+/// different catalog, a write by any connection or process, or different
+/// session packs, rejections or recovery state make it differ. Activation
+/// reuse keys on this, never on a handle's instance number (#14705).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[doc(hidden)]
+pub struct SemanticPackCatalogContentIdentity {
+    /// The random id the catalog database got when first opened for writing.
+    pub catalog_id: String,
+    /// `catalog_semantic_state.mutation_epoch`, moved by triggers on every
+    /// content table.
+    pub mutation_epoch: u64,
+    /// SHA-256 over the handle's in-memory state that is not in SQL: the
+    /// registered session packs, the rejected manifests and the generated
+    /// objects awaiting recovery.
+    pub handle_state: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1508,6 +1672,21 @@ pub fn durable_selector_rows_on(
     query: &SemanticPackSelectorQuery,
     max_rows: usize,
 ) -> Result<Vec<DurableSelectorRow>, CatalogError> {
+    durable_selector_rows_on_for_release(
+        connection,
+        query,
+        max_rows,
+        &crate::analyzer::semantic_model::runtime::SemanticModelReleaseSelection::Unscoped,
+    )
+}
+
+#[doc(hidden)]
+pub fn durable_selector_rows_on_for_release(
+    connection: &Connection,
+    query: &SemanticPackSelectorQuery,
+    max_rows: usize,
+    release_selection: &crate::analyzer::semantic_model::runtime::SemanticModelReleaseSelection,
+) -> Result<Vec<DurableSelectorRow>, CatalogError> {
     let supported_schema_versions = SEMANTIC_MODEL_SUPPORTED_SCHEMA_VERSIONS
         .iter()
         .map(u32::to_string)
@@ -1538,6 +1717,213 @@ pub fn durable_selector_rows_on(
     // language revision follows it. The Rust producer check stays authoritative.
     let obsolete_producer_sql = "(instr(origin.producer_version, '+') = 0 OR
         instr('.' || substr(origin.producer_version, instr(origin.producer_version, '+') + 1) || '.', ?13) = 0)";
+    let allow_explicit_acquisition = query.package.is_some()
+        || query.module.is_some()
+        || query.toolchain.is_some()
+        || query.production_input_digest.is_some();
+    let (release_filter_sql, selected_release_json) = match release_selection {
+        crate::analyzer::semantic_model::runtime::SemanticModelReleaseSelection::Unscoped => {
+            ("", None)
+        }
+        crate::analyzer::semantic_model::runtime::SemanticModelReleaseSelection::Selected(
+            entries,
+        ) => {
+            let acquired_prefix =
+                crate::analyzer::semantic_model::runtime::ACQUIRED_RELEASE_SOURCE_PREFIX;
+            let acquired_generated_prefix =
+                crate::analyzer::semantic_model::runtime::ACQUIRED_RELEASE_GENERATED_SOURCE_PREFIX;
+            debug_assert_eq!(acquired_prefix.len(), 17);
+            debug_assert_eq!(acquired_generated_prefix.len(), 27);
+            if entries.is_empty() {
+                let sql = if allow_explicit_acquisition {
+                    "AND (
+                       (source.source_kind != 'pre_shipped' AND source.source_kind != 'generated')
+                       OR (source.source_kind = 'pre_shipped'
+                           AND (substr(source.source_id, 1, 17) = 'acquired-release:'
+                                OR substr(source.source_id, 1, 27) = 'acquired-release-generated:')
+                           AND ((?3 IS NOT NULL AND s.package_name = ?3)
+                                OR (?4 IS NOT NULL AND s.module_name = ?4)
+                                OR (?5 IS NOT NULL AND s.toolchain_name = ?5)
+                                OR (?12 IS NOT NULL AND s.production_input_digest = ?12)))
+                       OR (source.source_kind = 'generated'
+                           AND (
+                             NOT EXISTS(
+                               SELECT 1 FROM catalog_sources AS rel
+                               WHERE rel.manifest_digest = p.manifest_digest
+                                 AND rel.source_kind = 'pre_shipped'
+                             )
+                             OR EXISTS(
+                               SELECT 1 FROM catalog_sources AS inst
+                               WHERE inst.manifest_digest = p.manifest_digest
+                                 AND (inst.source_kind = 'installed'
+                                      OR (inst.source_kind = 'generated'
+                                          AND inst.source_id = 'local-' || source.source_id))
+                             )
+                             OR (EXISTS(
+                               SELECT 1 FROM catalog_sources AS acq
+                               WHERE acq.manifest_digest = p.manifest_digest
+                                 AND acq.source_kind = 'pre_shipped'
+                                 AND substr(acq.source_id, 1, 27) = 'acquired-release-generated:'
+                             ) AND ((?3 IS NOT NULL AND s.package_name = ?3)
+                                    OR (?4 IS NOT NULL AND s.module_name = ?4)
+                                    OR (?5 IS NOT NULL AND s.toolchain_name = ?5)
+                                    OR (?12 IS NOT NULL AND s.production_input_digest = ?12)))
+                           ))
+                     )"
+                } else {
+                    "AND (
+                       (source.source_kind != 'pre_shipped' AND source.source_kind != 'generated')
+                       OR (source.source_kind = 'generated'
+                           AND (
+                             NOT EXISTS(
+                               SELECT 1 FROM catalog_sources AS rel
+                               WHERE rel.manifest_digest = p.manifest_digest
+                                 AND rel.source_kind = 'pre_shipped'
+                             )
+                             OR EXISTS(
+                               SELECT 1 FROM catalog_sources AS inst
+                               WHERE inst.manifest_digest = p.manifest_digest
+                                 AND (inst.source_kind = 'installed'
+                                      OR (inst.source_kind = 'generated'
+                                          AND inst.source_id = 'local-' || source.source_id))
+                             )
+                           ))
+                     )"
+                };
+                (sql, None)
+            } else {
+                let mut rows = entries
+                    .iter()
+                    .map(|entry| {
+                        (
+                            entry.pack_id.as_str(),
+                            entry.pack_version.as_str(),
+                            entry.manifest_digest.as_str(),
+                            entry.source_kind.as_str(),
+                            entry.source_id.as_str(),
+                            entry.generated_production_digest.as_deref(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                rows.sort_unstable();
+                rows.dedup();
+                let json = serde_json::to_string(&rows)
+                    .map_err(|error| CatalogError::Integrity(error.to_string()))?;
+                let sql = if allow_explicit_acquisition {
+                    "AND (
+                       (source.source_kind != 'pre_shipped' AND source.source_kind != 'generated')
+                       OR (source.source_kind = 'pre_shipped'
+                           AND (
+                             ((substr(source.source_id, 1, 17) = 'acquired-release:'
+                               OR substr(source.source_id, 1, 27) = 'acquired-release-generated:')
+                              AND ((?3 IS NOT NULL AND s.package_name = ?3)
+                                   OR (?4 IS NOT NULL AND s.module_name = ?4)
+                                   OR (?5 IS NOT NULL AND s.toolchain_name = ?5)
+                                   OR (?12 IS NOT NULL AND s.production_input_digest = ?12))
+                              AND NOT EXISTS(
+                                SELECT 1 FROM json_each(?14) AS selected_release
+                                WHERE json_extract(selected_release.value, '$[0]') = p.pack_id
+                              ))
+                             OR EXISTS(
+                               SELECT 1 FROM json_each(?14) AS selected_release
+                               WHERE json_extract(selected_release.value, '$[0]') = p.pack_id
+                                 AND json_extract(selected_release.value, '$[1]') = p.pack_version
+                                 AND json_extract(selected_release.value, '$[2]') = p.manifest_digest
+                                 AND json_extract(selected_release.value, '$[3]') = source.source_kind
+                                 AND json_extract(selected_release.value, '$[4]') = source.source_id
+                             )
+                           ))
+                       OR (source.source_kind = 'generated'
+                           AND (
+                             NOT EXISTS(
+                               SELECT 1 FROM catalog_sources AS rel
+                               WHERE rel.manifest_digest = p.manifest_digest
+                                 AND rel.source_kind = 'pre_shipped'
+                             )
+                             OR EXISTS(
+                               SELECT 1 FROM catalog_sources AS inst
+                               WHERE inst.manifest_digest = p.manifest_digest
+                                 AND (inst.source_kind = 'installed'
+                                      OR (inst.source_kind = 'generated'
+                                          AND inst.source_id = 'local-' || source.source_id))
+                             )
+                             OR (EXISTS(
+                               SELECT 1 FROM catalog_sources AS acq
+                               WHERE acq.manifest_digest = p.manifest_digest
+                                 AND acq.source_kind = 'pre_shipped'
+                                 AND substr(acq.source_id, 1, 27) = 'acquired-release-generated:'
+                             ) AND ((?3 IS NOT NULL AND s.package_name = ?3)
+                                    OR (?4 IS NOT NULL AND s.module_name = ?4)
+                                    OR (?5 IS NOT NULL AND s.toolchain_name = ?5)
+                                    OR (?12 IS NOT NULL AND s.production_input_digest = ?12))
+                               AND NOT EXISTS(
+                               SELECT 1 FROM json_each(?14) AS selected_release
+                               WHERE json_extract(selected_release.value, '$[0]') = p.pack_id
+                             ))
+                             OR EXISTS(
+                               SELECT 1 FROM json_each(?14) AS selected_release
+                               WHERE json_extract(selected_release.value, '$[0]') = p.pack_id
+                                 AND json_extract(selected_release.value, '$[1]') = p.pack_version
+                                 AND json_extract(selected_release.value, '$[2]') = p.manifest_digest
+                                 AND json_extract(selected_release.value, '$[5]') IS NOT NULL
+                                 AND source.source_id = 'production:' || json_extract(selected_release.value, '$[5]')
+                             )
+                           ))
+                     )"
+                } else {
+                    "AND (
+                       (source.source_kind != 'pre_shipped' AND source.source_kind != 'generated')
+                       OR (source.source_kind = 'pre_shipped'
+                           AND EXISTS(
+                             SELECT 1 FROM json_each(?14) AS selected_release
+                             WHERE json_extract(selected_release.value, '$[0]') = p.pack_id
+                               AND json_extract(selected_release.value, '$[1]') = p.pack_version
+                               AND json_extract(selected_release.value, '$[2]') = p.manifest_digest
+                               AND json_extract(selected_release.value, '$[3]') = source.source_kind
+                               AND json_extract(selected_release.value, '$[4]') = source.source_id
+                           ))
+                       OR (source.source_kind = 'generated'
+                           AND (
+                             NOT EXISTS(
+                               SELECT 1 FROM catalog_sources AS rel
+                               WHERE rel.manifest_digest = p.manifest_digest
+                                 AND rel.source_kind = 'pre_shipped'
+                             )
+                             OR EXISTS(
+                               SELECT 1 FROM catalog_sources AS inst
+                               WHERE inst.manifest_digest = p.manifest_digest
+                                 AND (inst.source_kind = 'installed'
+                                      OR (inst.source_kind = 'generated'
+                                          AND inst.source_id = 'local-' || source.source_id))
+                             )
+                             OR EXISTS(
+                               SELECT 1 FROM json_each(?14) AS selected_release
+                               WHERE json_extract(selected_release.value, '$[0]') = p.pack_id
+                                 AND json_extract(selected_release.value, '$[1]') = p.pack_version
+                                 AND json_extract(selected_release.value, '$[2]') = p.manifest_digest
+                                 AND json_extract(selected_release.value, '$[5]') IS NOT NULL
+                                 AND source.source_id = 'production:' || json_extract(selected_release.value, '$[5]')
+                             )
+                           ))
+                     )"
+                };
+                (sql, Some(json))
+            }
+        }
+    };
+    // A current generated production is exact output for one generation
+    // identity: its pinned input digest folds the producer, its adapter version
+    // and production schema, the evidence and the artifact bytes. Only a query
+    // carrying that digest can activate it, so every other query (the broad
+    // language pass, a coordinate-only dependency row) never sees it: it is not
+    // loaded, not touched as used, and not charged to the candidate budget
+    // (#14780). Obsolete generated rows stay visible so an applicable
+    // dependency still reports StaleGeneratedSelector, and an unpinned one,
+    // which no producer writes, stays visible to fail as SelectorOriginMismatch.
+    // The generated cache version is checked for the manifest's origin, not
+    // only for its `generated` source: a release-generated manifest is also
+    // reachable through its pre-shipped source, and an obsolete cache version
+    // must not reach activation that way.
     let candidate_sql = format!(
         "SELECT p.manifest_digest, ps.shard_id,
                 ps.descriptor_json, s.selector_json,
@@ -1558,7 +1944,11 @@ pub fn durable_selector_rows_on(
           AND source.source_id = 'production:' || generated.production_digest
          WHERE p.state = 'verified'
            AND p.schema_version IN ({supported_schema_versions})
+           AND NOT (source.source_kind = 'generated' AND substr(source.source_id, 1, 17) = 'local-production:')
            AND (generated.production_digest IS NULL OR generated.generated_cache_version = ?10)
+           AND (NOT EXISTS(SELECT 1 FROM catalog_generated_productions AS origin WHERE origin.manifest_digest = p.manifest_digest)
+             OR EXISTS(SELECT 1 FROM catalog_generated_productions AS origin WHERE origin.manifest_digest = p.manifest_digest AND origin.generated_cache_version = ?10))
+           {release_filter_sql}
            AND p.language = ?1
            AND p.ecosystem = ?2
            AND (?3 IS NULL OR s.package_name IS NULL OR s.package_name = ?3)
@@ -1603,9 +1993,9 @@ pub fn durable_selector_rows_on(
              OR NOT json_valid(s.selector_json)
              OR s.production_input_digest IS NOT NULL
            )
-           AND (?12 IS NULL OR s.production_input_digest IS NULL OR s.production_input_digest = ?12
-             OR EXISTS(SELECT 1 FROM catalog_generated_productions AS origin WHERE origin.manifest_digest=p.manifest_digest AND (s.artifact_sha256 IS NOT NULL OR {obsolete_producer_sql}))
-             OR (s.production_input_digest IS NOT NULL AND NOT EXISTS(SELECT 1 FROM catalog_generated_productions AS origin WHERE origin.manifest_digest=p.manifest_digest)))
+           AND (NOT EXISTS(SELECT 1 FROM catalog_generated_productions AS origin WHERE origin.manifest_digest=p.manifest_digest)
+             OR s.production_input_digest = ?12 OR s.production_input_digest IS NULL
+             OR EXISTS(SELECT 1 FROM catalog_generated_productions AS origin WHERE origin.manifest_digest=p.manifest_digest AND (s.artifact_sha256 IS NOT NULL OR {obsolete_producer_sql})))
          ORDER BY obsolete_generated, p.manifest_digest, ps.shard_id,
                   source.source_kind, source.source_id, s.selector_ordinal
          LIMIT ?9"
@@ -1613,62 +2003,104 @@ pub fn durable_selector_rows_on(
     let mut statement = connection
         .prepare(&candidate_sql)
         .map_err(|error| CatalogError::sqlite("prepare candidate lookup", error))?;
-    let rows = statement
-        .query_map(
-            params![
-                &query.language,
-                &query.ecosystem,
-                query
-                    .package
-                    .as_ref()
-                    .map(|coordinate| coordinate.name.as_str()),
-                query
-                    .module
-                    .as_ref()
-                    .map(|coordinate| coordinate.name.as_str()),
-                query
-                    .toolchain
-                    .as_ref()
-                    .map(|coordinate| coordinate.name.as_str()),
-                query.target.as_deref(),
-                query.configuration.as_deref(),
-                query.artifact_sha256.as_deref(),
-                i64::try_from(max_rows).unwrap_or(i64::MAX),
-                GENERATED_PRODUCTION_CACHE_VERSION,
-                serde_json::to_string(
-                    &query
-                        .verified_raw_artifacts
-                        .iter()
-                        .map(|slot| lower_hex_string(&slot.sha256))
-                        .collect::<Vec<_>>()
-                )
-                .map_err(|e| CatalogError::Integrity(e.to_string()))?,
-                query.production_input_digest,
-                format!(
-                    ".{}.",
-                    crate::analyzer::semantic_model::model::dependency_production_revision()
-                ),
-            ],
-            |row| {
-                Ok(DurableSelectorRow {
-                    manifest_digest: row.get::<_, String>(0)?,
-                    shard_id: row.get::<_, String>(1)?,
-                    descriptor_json: row.get::<_, Vec<u8>>(2)?,
-                    selector_json: row.get::<_, Vec<u8>>(3)?,
-                    source_kind: row.get::<_, String>(4)?,
-                    source_id: row.get::<_, String>(5)?,
-                    origin: if row.get::<_, bool>(6)? {
-                        crate::analyzer::semantic_model::model::SemanticPackOrigin::Generated
-                    } else {
-                        crate::analyzer::semantic_model::model::SemanticPackOrigin::Authored
-                    },
-                })
+    let verified_raw_artifacts_json = serde_json::to_string(
+        &query
+            .verified_raw_artifacts
+            .iter()
+            .map(|slot| lower_hex_string(&slot.sha256))
+            .collect::<Vec<_>>(),
+    )
+    .map_err(|e| CatalogError::Integrity(e.to_string()))?;
+    let dependency_revision_pattern = format!(
+        ".{}.",
+        crate::analyzer::semantic_model::model::dependency_production_revision()
+    );
+    let max_rows_i64 = i64::try_from(max_rows).unwrap_or(i64::MAX);
+    let read_row = |row: &rusqlite::Row<'_>| {
+        Ok(DurableSelectorRow {
+            manifest_digest: row.get::<_, String>(0)?,
+            shard_id: row.get::<_, String>(1)?,
+            descriptor_json: row.get::<_, Vec<u8>>(2)?,
+            selector_json: row.get::<_, Vec<u8>>(3)?,
+            source_kind: row.get::<_, String>(4)?,
+            source_id: row.get::<_, String>(5)?,
+            origin: if row.get::<_, bool>(6)? {
+                crate::analyzer::semantic_model::model::SemanticPackOrigin::Generated
+            } else {
+                crate::analyzer::semantic_model::model::SemanticPackOrigin::Authored
             },
-        )
-        .map_err(|error| CatalogError::sqlite("query candidates", error))?;
+        })
+    };
     let mut durable_rows = Vec::new();
-    for row in rows {
-        durable_rows.push(row.map_err(|error| CatalogError::sqlite("read candidate row", error))?);
+    if let Some(selected_release_json) = selected_release_json {
+        let rows = statement
+            .query_map(
+                params![
+                    &query.language,
+                    &query.ecosystem,
+                    query
+                        .package
+                        .as_ref()
+                        .map(|coordinate| coordinate.name.as_str()),
+                    query
+                        .module
+                        .as_ref()
+                        .map(|coordinate| coordinate.name.as_str()),
+                    query
+                        .toolchain
+                        .as_ref()
+                        .map(|coordinate| coordinate.name.as_str()),
+                    query.target.as_deref(),
+                    query.configuration.as_deref(),
+                    query.artifact_sha256.as_deref(),
+                    max_rows_i64,
+                    GENERATED_PRODUCTION_CACHE_VERSION,
+                    &verified_raw_artifacts_json,
+                    &query.production_input_digest,
+                    &dependency_revision_pattern,
+                    &selected_release_json,
+                ],
+                read_row,
+            )
+            .map_err(|error| CatalogError::sqlite("query candidates", error))?;
+        for row in rows {
+            durable_rows
+                .push(row.map_err(|error| CatalogError::sqlite("read candidate row", error))?);
+        }
+    } else {
+        let rows = statement
+            .query_map(
+                params![
+                    &query.language,
+                    &query.ecosystem,
+                    query
+                        .package
+                        .as_ref()
+                        .map(|coordinate| coordinate.name.as_str()),
+                    query
+                        .module
+                        .as_ref()
+                        .map(|coordinate| coordinate.name.as_str()),
+                    query
+                        .toolchain
+                        .as_ref()
+                        .map(|coordinate| coordinate.name.as_str()),
+                    query.target.as_deref(),
+                    query.configuration.as_deref(),
+                    query.artifact_sha256.as_deref(),
+                    max_rows_i64,
+                    GENERATED_PRODUCTION_CACHE_VERSION,
+                    &verified_raw_artifacts_json,
+                    &query.production_input_digest,
+                    &dependency_revision_pattern,
+                ],
+                read_row,
+            )
+            .map_err(|error| CatalogError::sqlite("query candidates", error))?;
+        for row in rows {
+            durable_rows
+                .push(row.map_err(|error| CatalogError::sqlite("read candidate row", error))?);
+        }
     }
     Ok(durable_rows)
 }
@@ -1695,7 +2127,7 @@ pub fn validate_pack_with_census(
         &pack.manifest_bytes,
         limits,
     )
-    .map_err(|error| CatalogError::Artifact(error.to_string()))?;
+    .map_err(CatalogError::artifact)?;
     if manifest != pack.manifest {
         return Err(CatalogError::Integrity(
             "compiled pack manifest value does not match its bytes".to_owned(),
@@ -1708,8 +2140,7 @@ pub fn validate_pack_with_census(
     }
     // One inventory validation covers every shard below; validating per shard
     // re-walked every record id of the manifest once per shard (#3101).
-    validate_manifest_inventory(&manifest)
-        .map_err(|error| CatalogError::Artifact(error.to_string()))?;
+    validate_manifest_inventory(&manifest).map_err(CatalogError::artifact)?;
 
     let mut census = crate::analyzer::semantic_model::validate::ValidationCensus::default();
     let mut shards = Vec::with_capacity(pack.shards.len());
@@ -1733,7 +2164,7 @@ pub fn validate_pack_with_census(
         }
         let (decoded, shard_census) =
             crate::analyzer::semantic_model::artifact::decode_validated_shard_for_manifest_with_census(&manifest, descriptor, &artifact.bytes, limits)
-                .map_err(|error| CatalogError::Artifact(error.to_string()))?;
+                .map_err(CatalogError::artifact)?;
         census.merge(shard_census);
         let selectors = decoded.activation.clone();
         let mut diagnostics = Vec::new();
@@ -1783,13 +2214,31 @@ pub fn validate_pack_with_census(
         })
         .map(AsRef::as_ref)
         .collect::<Vec<_>>();
+    let members = shards
+        .iter()
+        .flat_map(|shard| match shard.decoded.payload() {
+            crate::analyzer::semantic_model::artifact::CompiledPayload::DeclarationFacts {
+                members,
+                ..
+            } => members.as_slice(),
+            _ => &[],
+        })
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>();
     if let Some(diagnostic) =
         crate::analyzer::semantic_model::validate::validate_alias_target_types(&types)
             .or_else(|| crate::analyzer::semantic_model::validate::validate_alias_cycles(&types))
+            .or_else(|| {
+                crate::analyzer::semantic_model::validate::validate_inherent_impl_headers_across_shards(
+                    &types, &members,
+                )
+            })
     {
-        return Err(CatalogError::Integrity(format!(
-            "compiled pack alias targets: {diagnostic:?}"
-        )));
+        return Err(CatalogError::artifact(
+            crate::analyzer::semantic_model::artifact::ArtifactError::SemanticValidation(vec![
+                diagnostic,
+            ]),
+        ));
     }
     if manifest.language == "python" {
         let authored = crate::analyzer::semantic_model::artifact::authored_pack_from_decoded_shards(
@@ -1799,9 +2248,11 @@ pub fn validate_pack_with_census(
         let diagnostics =
             crate::analyzer::semantic_model::validate::validate_csmi_profile_evidence(&authored);
         if !diagnostics.is_empty() {
-            return Err(CatalogError::Integrity(format!(
-                "Python compiled pack has inconsistent full-pack evidence: {diagnostics:?}"
-            )));
+            return Err(CatalogError::artifact(
+                crate::analyzer::semantic_model::artifact::ArtifactError::SemanticValidation(
+                    diagnostics,
+                ),
+            ));
         }
     }
     Ok((ValidatedPack { manifest, shards }, census))
@@ -1818,6 +2269,76 @@ pub fn semantic_mutation_epoch(connection: &Connection) -> Result<u64, CatalogEr
         .map_err(|error| CatalogError::sqlite("read semantic catalog mutation epoch", error))
 }
 
+/// Check whether a verified generated production row in `connection` is
+/// admissible under `release_selection` (#14481).
+///
+/// Startup-release-installed generated aliases (`release-generated:...` plus
+/// synthetic `generated:production:<digest>`) are excluded once the active
+/// release omits them, while genuinely local (`generated` only), `installed`,
+/// and independently acquired (`acquired-release-generated:...`) productions
+/// remain admissible unless `pack_id` is owned by a different entry in the
+/// active startup release.
+#[doc(hidden)]
+pub fn generated_production_admitted_for_release(
+    connection: &Connection,
+    manifest_digest: &str,
+    pack_id: &str,
+    pack_version: &str,
+    production_digest: &str,
+    release_selection: &crate::analyzer::semantic_model::runtime::SemanticModelReleaseSelection,
+) -> Result<bool, CatalogError> {
+    if !release_selection.is_scoped() {
+        return Ok(true);
+    }
+    let mut statement = connection
+        .prepare(
+            "SELECT source_kind, source_id
+             FROM catalog_sources
+             WHERE manifest_digest = ?1",
+        )
+        .map_err(|error| {
+            CatalogError::sqlite("prepare generated production source scope check", error)
+        })?;
+    let local_marker_source_id = format!("local-production:{production_digest}");
+    let mut has_any_pre_shipped = false;
+    let mut has_installed = false;
+    let mut has_local_generated = false;
+    let mut has_acquired_generated = false;
+    let rows = statement
+        .query_map([manifest_digest], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(|error| CatalogError::sqlite("query generated production sources", error))?;
+    for row in rows {
+        let (source_kind, source_id) =
+            row.map_err(|error| CatalogError::sqlite("read generated production source", error))?;
+        if source_kind == "installed" {
+            has_installed = true;
+        } else if source_kind == "generated" && source_id == local_marker_source_id {
+            has_local_generated = true;
+        } else if source_kind == crate::analyzer::semantic_model::runtime::PRE_SHIPPED_SOURCE_KIND {
+            has_any_pre_shipped = true;
+            if source_id.starts_with(
+                crate::analyzer::semantic_model::runtime::ACQUIRED_RELEASE_GENERATED_SOURCE_PREFIX,
+            ) {
+                has_acquired_generated = true;
+            }
+        }
+    }
+    if !has_any_pre_shipped || has_installed || has_local_generated {
+        return Ok(true);
+    }
+    if has_acquired_generated && !release_selection.owns_pack_id(pack_id) {
+        return Ok(true);
+    }
+    Ok(release_selection.admits_startup_generated_alias(
+        pack_id,
+        pack_version,
+        manifest_digest,
+        &format!("production:{production_digest}"),
+    ))
+}
+
 #[doc(hidden)]
 pub fn acquisition_request_satisfied(
     root: &Path,
@@ -1825,12 +2346,29 @@ pub fn acquisition_request_satisfied(
     limits: &DecodeLimits,
     request: &AcquisitionReceiptRequest,
 ) -> Result<bool, CatalogError> {
+    acquisition_request_satisfied_for_release(
+        root,
+        connection,
+        limits,
+        request,
+        &crate::analyzer::semantic_model::runtime::SemanticModelReleaseSelection::Unscoped,
+    )
+}
+
+#[doc(hidden)]
+pub fn acquisition_request_satisfied_for_release(
+    root: &Path,
+    connection: &Connection,
+    limits: &DecodeLimits,
+    request: &AcquisitionReceiptRequest,
+    release_selection: &crate::analyzer::semantic_model::runtime::SemanticModelReleaseSelection,
+) -> Result<bool, CatalogError> {
     match request {
         AcquisitionReceiptRequest::GeneratedProduction(key) => {
             let row = connection
                 .query_row(
                     "SELECT gp.input_digest, gp.producer_name, gp.producer_version,
-                            gp.schema_version, gp.manifest_digest
+                            gp.schema_version, gp.manifest_digest, p.pack_id, p.pack_version
                      FROM catalog_generated_productions AS gp
                      JOIN catalog_packs AS p ON p.manifest_digest = gp.manifest_digest
                      JOIN catalog_sources AS source
@@ -1846,6 +2384,8 @@ pub fn acquisition_request_satisfied(
                             row.get::<_, String>(2)?,
                             row.get::<_, u32>(3)?,
                             row.get::<_, String>(4)?,
+                            row.get::<_, String>(5)?,
+                            row.get::<_, String>(6)?,
                         ))
                     },
                 )
@@ -1853,9 +2393,21 @@ pub fn acquisition_request_satisfied(
                 .map_err(|error| {
                     CatalogError::sqlite("lookup receipt generated production", error)
                 })?;
-            let Some((input, producer, producer_version, schema, digest)) = row else {
+            let Some((input, producer, producer_version, schema, digest, pack_id, pack_version)) =
+                row
+            else {
                 return Ok(false);
             };
+            if !generated_production_admitted_for_release(
+                connection,
+                &digest,
+                &pack_id,
+                &pack_version,
+                key.production_digest(),
+                release_selection,
+            )? {
+                return Ok(false);
+            }
             let stored_key =
                 match GeneratedProductionKey::new(input, producer, producer_version, schema) {
                     Ok(key) => key,
@@ -1878,7 +2430,12 @@ pub fn acquisition_request_satisfied(
         AcquisitionReceiptRequest::DeclaredPack(query) => {
             assert!(query_has_exact_coordinate(query));
             let mut manifests = HashMap::<String, Option<Arc<CompiledPackManifest>>>::new();
-            for row in durable_selector_rows_on(connection, query, usize::MAX)? {
+            for row in durable_selector_rows_on_for_release(
+                connection,
+                query,
+                usize::MAX,
+                release_selection,
+            )? {
                 let manifest = match manifests
                     .entry(row.manifest_digest.clone())
                     .or_insert_with(|| {
@@ -1963,7 +2520,11 @@ pub fn read_available_manifest_on(
 ) -> Result<Option<Vec<u8>>, CatalogError> {
     match read_manifest_on(root, connection, manifest_digest) {
         Ok(bytes) => Ok(bytes),
-        Err(CatalogError::Integrity(_)) => Ok(None),
+        Err(
+            CatalogError::Integrity(_)
+            | CatalogError::ContentDefect(_)
+            | CatalogError::StoredObjectSizeMismatch { .. },
+        ) => Ok(None),
         Err(CatalogError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
             Ok(None)
         }
@@ -2046,7 +2607,11 @@ pub fn receipt_object_is_valid(
 ) -> Result<bool, CatalogError> {
     match storage::verify_existing(root, relative_path, digest, stored_size) {
         Ok(()) => Ok(true),
-        Err(CatalogError::Integrity(_)) => Ok(false),
+        Err(
+            CatalogError::Integrity(_)
+            | CatalogError::ContentDefect(_)
+            | CatalogError::StoredObjectSizeMismatch { .. },
+        ) => Ok(false),
         Err(CatalogError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
             Ok(false)
         }

@@ -250,6 +250,8 @@
 13216-no-scope-allowance
 12964-impl-anonymous-owners
 13216-control-relations-work-telemetry
+# A pinned Rust release other than the pack's binds the standard library approximately, and approximate standard libraries no longer make discovery incomplete.
+13869-rust-stdlib-other-release-approximate
 13444-holder-call-interference
 13146-pattern-binder-types
 14133-jdk-member-type-absence
@@ -272,12 +274,15 @@
 14073-global-operational-family-open
 14068-selector-semantic-projection
 14156-procedure-scoped-flow
+13133-csharp-open-membership-proof
 11296-java-family-closure
 9431-lifecycle-coverage-covered
 13211-slice-b-struct-literal-property-events
 14120-field-slot-owned-admission
 14297-exact-artifact-selector-proof
 12734-trait-nomination-completeness
+12450-certified-gap-origin
+13019-literal-producers
 14210-bound-endpoint-dedupe-and-baseline-meeting-skip
 14295-call-binding-selection-call-span
 14259-java-method-result-cast-coverage
@@ -288,11 +293,130 @@
 13539-taint-cause-inventory
 # Taint barrier refinement dropped Store-write interior hops, so evaluated findings on Store-mediated paths with barriers were missing.
 14275-store-write-barrier-observation
+13871-inert-drop-memo-source-grant
 12159-closure-signatures
 # A Java constructor's reviewed fresh-allocation summary now makes its typestate subject fresh, so unrelated unmodeled calls no longer abstain it.
 14542-constructor-fresh-result
+# Python call bindings to a callable two packs declare now bind the one pack that certifies its callable family, so persisted policy units holding the old conflicting binding must miss.
+14548-certified-cross-pack-callable
 # Java ++/-- field writes now count as writes for java/non-final-immutable-field and are located by field_writes_of, so findings and rows change for unchanged source.
 14563-java-update-expression-writes
 14581-python-lock-model-activation
 # A relational assertion row whose filter explicitly selects an undecided label is now may evidence, so treat-may-as-finding publishes it as possible instead of definite.
 14547-undecided-selections-possible
+14450-rust-inherent-impl-bounds
+14762-extern-activation-type-namespace
+# Policies whose seed scope held a source file refused by admission (StructuralLine, ProofRejected, Budget) reported complete with no gap; they now report one source_admission_refused gap per refused file.
+14646-refused-source-coverage-gap
+14240-scoped-rust-source-membership
+# The committed-tree delta dropped include fragments the base adopted, untracked include candidates and ignore-rule drift, so diff runs reused units and HEAD evaluations computed without those paths; they now count as changes or leave the delta incomplete.
+14737-base-adopted-fragments
+13639-call-observation-boundaries
+# java/non-final-immutable-field now checks writes from other files (++/-- and assignments) through budgeted usage facets before reporting a non-private field, so findings change for unchanged source.
+14640-java-cross-file-field-writes
+# Rust use-import bindings now honor the imported namespace; RQL branch and assignment relations consume raw point answers whose recorded reads are only index probes, so reused units would not miss.
+14873-import-binding-namespace
+# Rust declarations in include!() and #[path] files take their placed module path; native point probes record only name-index reads whose rows keep the old spelling, so a reused unit holding the projected callee name or ID would not miss without this token.
+14928-include-fqn
+14199-native-call-producer-causes
+# #13502: Rust pointer write accesses (#13483), guarded primitive layout (#14334), folded raw-address macros and reference conversions (#13439, #4318) and ownership base-only siblings (#11532).
+13502-pointer-write-access-lowering
+# A same-named macro in a crate outside the site's Cargo dependency closure no longer enters the standard-macro proof, so an admission that the unbounded propagation left Unknown can now be Standard for unchanged source.
+14196-macro-root-pruning
+# Content-derived RQL rows (call shapes and their derived rows, receiver, dispatch, overload, applicability, member-selection, literal, points-to and field-write rows) are keyed by the file they came from, so byte-identical files no longer merge; policy units and evaluation rows built on the old keys are retired (#15052).
+15052-call-site-path-identity
+# Resident selected_roots run_policy: eligible policies evaluate only selected positive roots (selected-roots scope), C++ include-claimed fragments join the selected seed domain, and selected-run completion/coverage gaps change, so policy units and diff-base answers for unchanged source can differ.
+13095-s2-resident-selected-roots
+# Nested Rust proof queries that were refused or Unavailable now answer and record their reads; a stored incomplete unit whose input keys still match would otherwise replay where a fresh build answers.
+14842-rust-proof-read-frame
+14961-topology-completeness
+# call-sites-from now returns calls written inside the declaration's nested closures (with enclosing-closure provenance), and call-reachability treats them as may-reach edges, so RQL relation answers and policies built on them change for unchanged source.
+15034-closure-call-sites
+# Policy unit runs and scope-narrowed runs now enumerate adopted C++ include fragments as structural seeds, as whole runs do; their findings change for unchanged source.
+14695-adopted-fragment-seeds
+# Unions whose row-local suffix outputs file-keyed declarations, occurrences, bindings, call sites or Python rule facts now slice by seed file and publish policy units; before they were evaluated whole (#15033).
+15033-union-suffix-lowering
+# A positional Rust definition through a cfg-unknown name (direct or via a glob re-export) is now incomplete instead of a complete miss; units record only name-index reads whose rows keep the same spelling, so reused units would not miss.
+15024-glob-cfg-gap
+14922-generator-overlay-carry
+11187-foreign-topology-coordinates-symbolic
+11173-m6b-summary-frontier
+# call-input over Rust call-sites-from now binds outgoing actuals to formals, so Rust policies selecting call inputs see rows for unchanged source.
+15017-rust-outgoing-call-input-binding
+# Rust log-macro admission now reads target-specific Cargo dependencies with target activation and unit kinds; policy units read these macro-dispatch results and their keys do not fold the ICFG pair.
+15016-target-dependency-source-value
+12820-m2-s1-recorded-closure
+15120-rust-ufcs-receiver-binding
+15152-rust-inactive-cfg-callers
+# Rust unmodeled external-crate calls now project structured import witnesses to External(Some) and report SemanticAnalysisPartial on External(None).
+14989-rust-external-call-completeness
+14196-rust-listing-omission-attribution
+14196-rust-scoped-partial-units
+14196-textual-macro-scope-filter
+15244-request-memory-budget
+# Union suffixes over #15052 file-keyed CallShape/CallEffect/CallBinding/CallArgument/LiteralOccurrence rows now slice into BySeedUnion policy units (#15246).
+15246-union-call-shape-and-resident-local
+# File-keyed value-local Except subtrahend gaps withhold difference rows per file rather than globally (#15246).
+15246-except-per-file-exclusion
+# Scoped Intersect runs now evaluate all branches for diagnostics when branch 0 is empty (#15246).
+15246-file-local-set-trees
+14196-non-rs-module-absence-probes
+15250-where-filtered-contributors
+15324-union-except-representative-guard
+# Rust external-import roots are now classified through the active model pack (PackDeclared vs ExternalDeclaredUnindexed instead of Complete([])), so persisted policy units whose recorded scope reads remain unchanged would otherwise replay stale answers (#13601).
+13601-external-import-boundary
+14160-scoped-inventory-decisions
+# Relational assertions with proven strictly value-local bindings and file-isolating keys now track coverage, unknown inputs, and finding capability evidence per file (#15246).
+15246-relational-per-file-coverage
+# Presence-only single-binding relational assertions persist optional diagnostic origin_paths on policy-unit row products and filter per-finding evidence.capability by origin_paths (#15246).
+15246-relational-option-iii-origin-paths
+# Consumer-side Rust schema-45 bound discharge changes modeled receiver/result types consumed by value_type_barriers -> std_types::guard_stability without a procedure_dispatch recorded read (#14617, #15332).
+14617-rust-schema45-bound-discharge
+15280-memory-budget-followups
+15244-pipeline-row-arc-sharing
+# A positional Rust definition through a cross-crate glob re-export of a cfg-unknown item (or a relative pub(in ...) restricted cfg-unknown item / damaged access_domain) now reports exact incompleteness instead of a complete miss (#15082).
+15082-cross-crate-glob-cfg-gap
+15312-except-operand-dedup-isolation
+# Rust function_type parameter labels stop emitting spurious OccurrenceRole::Binder rows and unsupported_type_syntax gaps consumed by policy occurrence/resolution queries (#13210, #13019 step 3a).
+13019-fn-type-labels
+15315-per-operand-capabilities-and-solver-replay
+15246-stage2b-bounded-reachability
+15151-flow-procedure-artifact-rebind
+15379-binding-seed-membership-proof
+# Relocated Rust type aliases now resolve their RHS in the selected Cargo module, changing hierarchy/descendant answers consumed by policy units for unchanged inputs (#15122).
+15122-placement-alias-and-store-failure
+14968-reaching-files-detached-incomplete
+# Placed inline-module Rust declarations derive their impl-children owner module_path from enclosing module scopes instead of package_tail_segments, moving withheld cross-file children answers to complete for unchanged inputs (#15424).
+15424-rust-impl-children-inline-module
+15414-control-reaches-endpoint-demand
+# Composed taint consumes opt-in G3 admitted-pattern relation deltas (whole_value.field[k] -> binder) with atomic Values-gap discharge (#10213).
+10213-compose-admitted-pattern-delta
+# Rust A3 member-selection shortcut drops spurious unresolved-trait-impl sub-entries when overlay has zero candidates and A1 removes redundant external-call probe leak (#13024 PR 1a).
+13024-pr1a-member-selection-shortcut
+# Pointer-safety closures select the Rust ownership procedure interpretation consistently across roots, callees, lexical children, and recursive self-calls (#15452).
+15452-pointer-closure-ownership-selection
+# Owned-carrier storage_exclusivity hooks, generic tuple-pattern substitution, destructured call-conversion typing, and authoritative scoped drop-review provenance (#12805 PR 1).
+12805-owned-string-contains-guard
+# Unsaved Rust overlays that change module routes (mod, #[path], include!, inline mod, cfg, item macros) invalidate affected saved Cargo placements instead of serving stale complete answers (#15109).
+15109-overlay-module-route-placement
+15442-rust-macro-targeted-origin-routes
+# Rust star (glob) import tokens no longer steal sibling named imports' external boundary paths or external type import routes (#15447).
+15447-glob-boundary-import-names
+# Multi-hop unavailable foreign Rust globs preserve explicit per-name shadowing and damaged access_domain preserves intact witness namespace (#15292).
+15292-conditional-binding-followups
+13019-3b-match-call-arg
+# call-sites-from and call-sites-to now share canonical site identity and merge producer-specific evidence commutatively, so union/intersect/except over call_site and call-input rows match the same call across directions (#15124).
+15124-call-site-value-site-identity
+# Block-local Rust imports shadowing parent aliases now resolve uniquely instead of mixing parent fallback into Ambiguous, changing Rust resolution answers consumed by policy units for unchanged inputs (#15551).
+15551-block-local-extern-shadowing
+# Go workspace_facts provider reads are held to checkout, GOROOT/src and GOMODCACHE capabilities: a repository-selected local replace outside the checkout is refused, never certified, and replayed provider names are reauthorized (#15530).
+15530-contained-go-provider-reads
+# Unbound Rust callable receivers on external unindexed crate types stay excluded and incomplete rather than matching local methods by name (#15441).
+15441-rust-callers-external-receiver
+# Unseeded Rust path heads bound by an ancestor glob import, bare roots declared locally in their own namespace, and heads naming a dependency of another Cargo target kind of the same package answer complete instead of an external open boundary for unchanged inputs (#15518).
+15518-rust-unseeded-head-scope
+13019-3c-bool-logical-ops
+# Propagate non-generic `ExternalDeclaredUnindexed` types from Rust `Fn*` closure bounds and preserve field types across `&self.field` initializers (#15458).
+15458-rust-closure-fn-once-field-borrow
+15455-own-trait-endpoint-tie-break
+14549-unavailable-taint-identity-not-run

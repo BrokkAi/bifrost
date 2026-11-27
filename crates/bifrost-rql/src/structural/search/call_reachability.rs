@@ -123,10 +123,11 @@ impl CallPathProjection<'_, '_> {
             let mut causes = result
                 .diagnostics
                 .iter()
-                .filter_map(|diagnostic| {
+                .flat_map(|diagnostic| {
                     super::relations::map_call_relation_diagnostic("unknown", diagnostic.clone())
-                        .incompleteness
-                        .execution_cause()
+                        .incompleteness_inventory()
+                        .filter_map(Incompleteness::execution_cause)
+                        .collect::<Vec<_>>()
                 })
                 .collect::<Vec<_>>();
             if result.cancelled {
@@ -281,7 +282,7 @@ impl CallPathProjection<'_, '_> {
             // its shared dependencies once under that endpoint demand.
             // Every certified edge remains available in both passes.
             if self.reached.is_some() || !self.selected_sinks.contains(analyzer, &site) {
-                certified.insert(site_key(&site.0), site);
+                certified.insert(site_key(&site.0), *site);
                 continue;
             }
             let Some(call_location) =
@@ -300,6 +301,19 @@ impl CallPathProjection<'_, '_> {
                         .add_gap(CallPathGap::MissingExpansionProvenance);
                     break;
                 };
+                let via_closure = match edge.7 {
+                    Some(closure) => {
+                        let Some(location) =
+                            location(analyzer, &edge.0.file, closure.range, self.coordinates)
+                        else {
+                            self.evidence
+                                .add_gap(CallPathGap::MissingExpansionProvenance);
+                            break;
+                        };
+                        Some(location)
+                    }
+                    None => None,
+                };
                 edges.push(CallPathEdge {
                     caller: edge.0.caller.declaration_id().to_string(),
                     call_site: edge_location,
@@ -309,16 +323,31 @@ impl CallPathProjection<'_, '_> {
                         .as_ref()
                         .and_then(|target| target.static_proof)
                         .expect("only certified edges enter the predecessor arena"),
+                    via_closure,
                 });
             }
             if edges.len() != prefix.len() {
                 continue;
             }
+            let via_closure = match site.7 {
+                Some(closure) => {
+                    let Some(location) =
+                        location(analyzer, &site.0.file, closure.range, self.coordinates)
+                    else {
+                        self.evidence
+                            .add_gap(CallPathGap::MissingExpansionProvenance);
+                        continue;
+                    };
+                    Some(location)
+                }
+                None => None,
+            };
             edges.push(CallPathEdge {
                 caller: owner.unit.declaration_id().to_string(),
                 call_site: call_location,
                 static_target: target,
                 proof,
+                via_closure,
             });
             for source in &self.sources {
                 if budget.pipeline_rows >= limits.max_pipeline_rows
@@ -353,11 +382,11 @@ impl CallPathProjection<'_, '_> {
                 budget.retained_evidence_bytes = retained;
                 self.candidate_bytes = self.candidate_bytes.saturating_add(bytes);
                 self.candidates.push(CallPathCandidate {
-                    site: site.clone(),
+                    site: *site.clone(),
                     path: certificate.paths.into_iter().next().expect("one candidate"),
                 });
             }
-            certified.insert(site_key(&site.0), site);
+            certified.insert(site_key(&site.0), *site);
         }
         if self.evidence.truncated {
             analyzer.mark_execution_dependent();
@@ -382,6 +411,7 @@ fn lift_projection_advisories(
                     .any(|branch| branch.starts_with(&diagnostic.branch)))
         {
             diagnostic.branch.clear();
+            diagnostic.ambiguity_sites.clear();
         }
     }
 }
@@ -391,6 +421,7 @@ type SelectedSiteKey = (String, usize, usize, Option<String>);
 struct SinkSelection {
     endpoints: SelectionEndpoints,
     truncated: bool,
+    has_withholding: bool,
     diagnostics: std::ops::Range<usize>,
     receipt: Option<(
         Arc<[crate::analyzer::read_ledger::ReadKey]>,
@@ -526,6 +557,7 @@ impl SinkSelection {
 fn select_sinks(
     token: QueryToken<'_>,
     sinks: &CodeQueryPlan,
+    authored_path: &[usize],
     reached: Arc<super::reached_sinks::ReachedSinkSites>,
     state: &mut QueryExecutionState<'_>,
     limits: CodeQueryExecutionLimits,
@@ -543,9 +575,14 @@ fn select_sinks(
         })
     {
         diagnostics.extend(product.result.diagnostics.clone());
+        if let Some(obligations) = state.capability_obligations {
+            obligations.prefix_child(1, &mut diagnostics[sink_diagnostic_start..]);
+        }
+        let incomplete = product.result.completion != CodeQueryCompletion::Complete;
         return SinkSelection {
             endpoints: SelectionEndpoints::Shared(Arc::clone(product)),
-            truncated: product.result.completion != CodeQueryCompletion::Complete,
+            truncated: incomplete,
+            has_withholding: incomplete && units::plan_contains_difference(sinks),
             diagnostics: sink_diagnostic_start..diagnostics.len(),
             receipt: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -570,7 +607,15 @@ fn select_sinks(
             reached.as_ref().map_or(0, |sites| sites.len())
         )
     });
-    let selected = execute_sink_plan(token, sinks, reached, state, limits, diagnostics);
+    let selected = execute_sink_plan(
+        token,
+        sinks,
+        authored_path,
+        reached,
+        state,
+        limits,
+        diagnostics,
+    );
     brokk_bifrost_core::profiling::note_with(|| {
         format!(
             "call_reachability.sink_evaluation pipeline_rows={} selected_rows={} truncated={}",
@@ -607,6 +652,7 @@ fn select_sinks(
     SinkSelection {
         endpoints: SelectionEndpoints::Owned(endpoints),
         truncated: selected.is_truncated(),
+        has_withholding: !selected.withholding.is_empty(),
         diagnostics: sink_diagnostic_start..diagnostics.len(),
         receipt,
         #[cfg(any(test, feature = "test-support"))]
@@ -617,6 +663,7 @@ fn select_sinks(
 fn execute_sink_plan(
     token: QueryToken<'_>,
     sinks: &CodeQueryPlan,
+    authored_path: &[usize],
     reached: Option<Arc<super::reached_sinks::ReachedSinkSites>>,
     state: &mut QueryExecutionState<'_>,
     limits: CodeQueryExecutionLimits,
@@ -642,27 +689,41 @@ fn execute_sink_plan(
         .scope
         .workspace_files()
         .map_or_else(|| state.analyzer.analyzed_files(), <[ProjectFile]>::to_vec);
-    let sink_languages = sink_files.iter().map(language_for_file).collect();
+    let sink_languages = super::ScannedLanguages::of(&sink_files, None);
     let old_languages = std::mem::replace(&mut state.scanned_languages, sink_languages);
-    let old_seed_cache = std::mem::take(&mut state.seed_cache);
+    state.evict_seed_cache();
     let old_outputs = std::mem::replace(&mut state.step_outputs, vec![0; physical.node_count()]);
     let old_profile = state.profile.take();
     let old_parallel = state.parallel_seed_budget.take();
     let old_anchors = state.call_cache.owned_call_anchors.take();
-    let result = execute_plan(
-        &physical,
-        token,
-        physical.root(),
-        state,
-        limits,
-        None,
-        diagnostics,
-        &mut None,
-    );
+    let old_prefix_len = state.authored_plan_prefix.len();
+    // Lowering restarts the local paths at the sink root. In the outer query
+    // the sink is authored as child 1 of this reachability operator.
+    state.authored_plan_prefix.extend_from_slice(authored_path);
+    state.authored_plan_prefix.push(1);
+    let mut sink_diagnostics = Vec::new();
+    let result = {
+        let mut scoped = state.enter_isolated_reporting_scope();
+        execute_plan(
+            &physical,
+            token,
+            physical.root(),
+            &mut scoped,
+            limits,
+            None,
+            &mut sink_diagnostics,
+            &mut None,
+        )
+    };
+    if let Some(obligations) = state.capability_obligations {
+        obligations.prefix_child(1, &mut sink_diagnostics);
+    }
+    diagnostics.extend(sink_diagnostics);
+    state.authored_plan_prefix.truncate(old_prefix_len);
     state.scope = old_scope;
     state.sink_demand = old_demand;
     state.scanned_languages = old_languages;
-    state.seed_cache = old_seed_cache;
+    state.evict_seed_cache();
     state.step_outputs = old_outputs;
     state.profile = old_profile;
     state.parallel_seed_budget = old_parallel;
@@ -763,6 +824,7 @@ pub(super) fn execute(
     token: QueryToken<'_>,
     sources: PlanExecution,
     sinks: &CodeQueryPlan,
+    authored_path: &[usize],
     depth: Option<std::num::NonZeroUsize>,
     state: &mut QueryExecutionState<'_>,
     limits: CodeQueryExecutionLimits,
@@ -775,6 +837,8 @@ pub(super) fn execute(
     let mut declarations = HashMap::default();
     let mut coordinates = PipelineRenderCache::default();
     let mut truncated = sources.is_truncated();
+    let source_withholding = !sources.withholding.is_empty();
+    let mut source_reservation = sources.reservation;
     for row in sources.rows {
         let Some((root, source)) = source_root(
             state.analyzer,
@@ -808,6 +872,7 @@ pub(super) fn execute(
                 Vec::new(),
             ));
             truncated = true;
+            source_reservation.release(row.tracked_bytes);
             continue;
         };
         let key = (
@@ -829,6 +894,7 @@ pub(super) fn execute(
         lift_projection_advisories(diagnostics, &[], true);
     }
     let mut rows = Vec::new();
+    let mut reservation = MemoryReservation::new(state.memory_budget.clone());
     // First inventory the reachable sites without allocating source-by-sink
     // path certificates. The second pass uses the same cached relations and
     // predecessor order to construct certificates only for demanded matches.
@@ -836,6 +902,7 @@ pub(super) fn execute(
     let inventory_selection = SinkSelection {
         endpoints: SelectionEndpoints::Owned(Vec::new()),
         truncated: false,
+        has_withholding: false,
         diagnostics: diagnostics.len()..diagnostics.len(),
         receipt: None,
         #[cfg(any(test, feature = "test-support"))]
@@ -943,8 +1010,17 @@ pub(super) fn execute(
     });
     let inventory_bytes = reached.retained_bytes();
     let reached = Arc::new(reached);
-    let mut sink_selection = (!grouped.is_empty())
-        .then(|| select_sinks(token, sinks, reached, state, limits, diagnostics));
+    let mut sink_selection = (!grouped.is_empty()).then(|| {
+        select_sinks(
+            token,
+            sinks,
+            authored_path,
+            reached,
+            state,
+            limits,
+            diagnostics,
+        )
+    });
     state.budget.retained_evidence_bytes = state
         .budget
         .retained_evidence_bytes
@@ -1212,34 +1288,161 @@ pub(super) fn execute(
         debug_assert!(evidence.validate());
         let mut expansion = pipeline_expansion(PipelineValue::Declaration(root));
         expansion.call_path_evidence = Some(evidence);
+        let source_bytes = row.tracked_bytes;
         row.value = expansion.value;
         row.call_path_evidence = expansion.call_path_evidence;
+        refresh_pipeline_row_bytes(&mut row);
+        let retained = source_bytes.min(row.tracked_bytes);
+        let extra = row.tracked_bytes - retained;
+        let charge =
+            reserve_query_bytes(&mut state.seed_cache, &mut reservation, extra).and_then(|()| {
+                let transfer = retry_after_seed_eviction(&mut state.seed_cache, || {
+                    source_reservation.move_charge_to(retained, &mut reservation)
+                });
+                if transfer.is_err() {
+                    reservation.release(extra);
+                }
+                transfer
+            });
+        if let Err(exceeded) = charge {
+            push_memory_budget_diagnostic(diagnostics, exceeded, "call_reachability");
+            state.mark_execution_dependent();
+            truncated = true;
+            break;
+        }
+        source_reservation.release(source_bytes - retained);
         rows.push(row);
     }
     state.budget.retained_evidence_bytes = state
         .budget
         .retained_evidence_bytes
         .saturating_sub(membership_bytes);
+    let sink_withholding = sink_selection
+        .as_ref()
+        .is_some_and(|selection| selection.has_withholding);
     drop(sink_selection);
+    drop(source_reservation);
+    let mut execution = PlanExecution::new(rows, truncated, reservation);
+    execution.withholding.has_unmapped_withheld_rows = source_withholding || sink_withholding;
     if let Some(cap) = terminal_cap
-        && rows.len() > cap
+        && execution.rows.len() > cap
     {
-        rows.truncate(cap);
-        truncated = true;
+        execution.truncate_rows(cap);
+        execution.mark_truncated();
     }
     if state
         .cancellation
         .is_some_and(CancellationToken::is_cancelled)
     {
-        PlanExecution::cancelled(rows)
-    } else {
-        PlanExecution::new(rows, truncated)
+        execution.mark_cancelled();
     }
+    execution
 }
 
 #[cfg(test)]
 mod selector_uncertainty_tests {
     use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: path coverage lost provider causes beside a budget stop before normalization"
+    )]
+    fn call_path_keeps_every_call_producer_cause() {
+        use brokk_bifrost_analysis::analyzer::QueryReadIncomplete as Read;
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::{
+            CallRelationDiagnosticPayload as Payload, CallRelationFailure,
+        };
+        let owner =
+            brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1024 * 1024);
+        let relation = CallRelationResult {
+            diagnostics: vec![
+                CallRelationDiagnostic::analysis_failed(
+                    Payload::Failure {
+                        reason: CallRelationFailure::Upstream {
+                            kind: "native_call_resolution_incomplete".into(),
+                        },
+                    },
+                    "caller".into(),
+                    "native_call_resolution_incomplete".into(),
+                )
+                .with_read_causes(
+                    vec![
+                        Read::ProofStopped {
+                            reason: "receiver limit",
+                            cause: Some(DiagnosticExecutionCause::Budget),
+                        },
+                        Read::SemanticEvidenceUnavailable("unclassified provider gap".into()),
+                    ],
+                    &owner,
+                ),
+            ],
+            ..Default::default()
+        };
+        let file = ProjectFile::new(std::env::temp_dir(), "causes.rs");
+        let root = DeclarationValue::new(
+            CodeUnit::new(
+                file,
+                crate::analyzer::CodeUnitType::Function,
+                "caller",
+                "caller",
+            ),
+            Range {
+                start_byte: 0,
+                end_byte: 1,
+                start_line: 1,
+                end_line: 1,
+            },
+        );
+        let root_location = CallPathLocation {
+            rel_path: "causes.rs".into(),
+            byte_span: 0..1,
+            display_range: CodeQueryRange {
+                start_line: 1,
+                start_column: 1,
+                end_line: 1,
+                end_column: 2,
+            },
+        };
+        let mut semantic = None;
+        let selection = SinkSelection {
+            endpoints: SelectionEndpoints::Owned(Vec::new()),
+            truncated: false,
+            has_withholding: false,
+            diagnostics: 0..0,
+            receipt: None,
+            probe: None,
+        };
+        let mut coordinates = PipelineRenderCache::default();
+        let mut projection = CallPathProjection {
+            sources: Vec::new(),
+            root,
+            root_location,
+            semantic: &mut semantic,
+            selected_sinks: &selection,
+            reached: None,
+            candidates: Vec::new(),
+            evidence: CallPathEvidence {
+                paths: Vec::new(),
+                coverage: CallPathCoverage::Complete,
+                operational_causes: Vec::new(),
+                truncated: false,
+            },
+            candidate_bytes: 0,
+            coordinates: &mut coordinates,
+        };
+        projection.observe_relation(&relation, false);
+        assert_eq!(
+            projection.evidence.operational_causes,
+            [
+                DiagnosticExecutionCause::Budget,
+                DiagnosticExecutionCause::Provider
+            ]
+        );
+        assert_eq!(
+            projection.evidence.coverage,
+            CallPathCoverage::Incomplete(vec![CallPathGap::RelationIncomplete])
+        );
+    }
 
     fn stopped_source_inventory(
         max_fact_nodes: usize,
@@ -1263,6 +1466,7 @@ mod selector_uncertainty_tests {
         let selection = SinkSelection {
             endpoints: SelectionEndpoints::Owned(Vec::new()),
             truncated: false,
+            has_withholding: false,
             diagnostics: 0..0,
             receipt: None,
             probe: None,
@@ -1382,6 +1586,7 @@ mod selector_uncertainty_tests {
                 call_site: location,
                 static_target: "sink".into(),
                 proof: StaticCallProof::DirectDeclaration,
+                via_closure: None,
             }],
         }];
         let mut evidence = CallPathEvidence {
@@ -1487,6 +1692,8 @@ mod selector_uncertainty_tests {
     fn selected_sink_branch_advisories_survive_root_projection() {
         let diagnostic = |branch, impact| {
             CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,

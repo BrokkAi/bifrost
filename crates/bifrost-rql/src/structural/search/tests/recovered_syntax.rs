@@ -177,3 +177,123 @@ fn a_recovered_gap_names_its_file_until_a_later_operator_crosses_files() {
             .all(Option::is_none)
     );
 }
+
+#[test]
+#[hardwon("#15246: recovered syntax in one exclusion file erased definite URL rows in another")]
+fn except_keeps_urls_outside_the_recovered_file() {
+    let project = InlineTestProject::new()
+        .file("good.rs", r#"fn good() { let url = "http://example.com"; }"#)
+        .file("broken.rs", r#"fn broken() { let url = "http://broken.example"; safe("https://example.org"); let x = @; }"#)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let seed = r#"(language rust (string_literal (value/regex "^http://")))"#;
+    let right = format!(r#"(inside (call :callee "safe") {seed})"#);
+    for (subtrahend, expected) in [
+        (right.clone(), vec![project.file("good.rs")]),
+        (format!("(intersect {right} {right})"), vec![]),
+    ] {
+        let query = CodeQuery::from_sexp(&format!("(except {seed} {subtrahend})")).unwrap();
+        let detailed = execute_code_query_detailed(
+            workspace.analyzer(),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+        );
+        assert_eq!(
+            detailed.result.completion(),
+            CodeQueryCompletion::Incomplete {
+                codes: vec![CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete],
+            },
+            "{subtrahend}: {detailed:#?}"
+        );
+        assert!(
+            detailed
+                .result
+                .diagnostics
+                .iter()
+                .any(|gap| gap.branch().first() == Some(&1) && gap.message().contains("broken.rs"))
+        );
+        assert_eq!(
+            detailed
+                .evidence
+                .iter()
+                .map(|row| row.file.clone())
+                .collect::<Vec<_>>(),
+            expected,
+            "{subtrahend}: {detailed:#?}"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#15246: an audited AST-local step erased recovery gaps' file attribution")]
+fn except_preserves_recovery_file_through_identical_operands() {
+    let project = InlineTestProject::new()
+        .file("good.py", "def good(x):\n    return x == x\n")
+        .file("broken.py", "def broken(x):\n    return x == @\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let lhs = r#"(where "good.py" (identical-operands (language python (comparison))))"#;
+    let rhs = r#"(where "broken.py" (identical-operands (language python (comparison))))"#;
+    let execute = |source: &str| {
+        let query = CodeQuery::from_sexp(source).unwrap();
+        execute_code_query_detailed(
+            workspace.analyzer(),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+        )
+    };
+    let right = execute(rhs);
+    assert!(
+        right.result.diagnostics.iter().any(|gap| {
+            gap.code() == CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete
+                && gap.withheld_rows_path() == Some("broken.py")
+        }),
+        "{right:#?}"
+    );
+    let difference = execute(&format!("(except {lhs} {rhs})"));
+    assert_eq!(difference.evidence.len(), 1, "{difference:#?}");
+    assert_eq!(difference.evidence[0].file, project.file("good.py"));
+}
+
+#[test]
+#[hardwon(
+    "#15246: a scoped intersection with an empty first branch hid recovery in another branch"
+)]
+fn scoped_intersect_reports_recovery_after_empty_first_branch() {
+    let project = InlineTestProject::with_language(Language::Kotlin)
+        .file(
+            "selected.kt",
+            "fun f(c: Boolean): Boolean {\n    if c return true else return false\n}\n",
+        )
+        .file("outside.kt", "fun outside(): Int = 1\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let selected = [project.file("selected.kt")];
+    let universe = workspace.analyzer().analyzed_files();
+    let query = CodeQuery::from_sexp(
+        r#"(language kotlin (intersect (where "outside.kt" (function)) (if)))"#,
+    )
+    .unwrap();
+    let result = execute_code_query_detailed_eager_index_in_scope(
+        workspace.analyzer(),
+        &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+        CodeQueryExecutionScope::for_seed_files(&selected, &universe),
+    )
+    .result;
+    assert!(result.results.is_empty(), "{result:?}");
+    assert_eq!(
+        result.completion(),
+        CodeQueryCompletion::Incomplete {
+            codes: vec![CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete],
+        },
+        "{result:?}"
+    );
+    assert!(result.diagnostics.iter().any(|diagnostic| {
+        diagnostic.branch() == [1] && diagnostic.message().contains("selected.kt")
+    }));
+}

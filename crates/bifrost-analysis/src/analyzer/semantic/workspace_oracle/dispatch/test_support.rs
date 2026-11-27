@@ -211,18 +211,84 @@ pub fn assert_declared_binding_shortcut_is_skipped(language: Language, name: &st
 #[doc(hidden)]
 pub fn inert_drop_query_proofs(
     workspace: &WorkspaceAnalyzer,
-) -> Vec<Arc<dyn std::any::Any + Send + Sync>> {
-    let Some(slots) = workspace.analyzer().owned_lookup_memo() else {
+) -> Vec<brokk_bifrost_core::retention_budget::Retained<impl Send + Sync>> {
+    let Some(region) = inert_drop_query_region(workspace) else {
         return Vec::new();
     };
-    let Some(memo) = slots.memo::<InertDropQueryMemo>() else {
-        return Vec::new();
-    };
-    memo.entries
-        .lock()
-        .expect("inert Drop query memo poisoned")
-        .values()
-        .cloned()
-        .map(|proof| proof as Arc<dyn std::any::Any + Send + Sync>)
+    region
+        .keys_for_test()
+        .iter()
+        .filter_map(|key| region.get(key))
         .collect()
+}
+
+/// Evict the request's proof entries through the ordinary region eviction path.
+pub fn evict_inert_drop_query_proofs(workspace: &WorkspaceAnalyzer) {
+    if let Some(region) = inert_drop_query_region(workspace) {
+        region.evict_all_for_test();
+    }
+}
+
+fn inert_drop_query_region(workspace: &WorkspaceAnalyzer) -> Option<InertDropQueryEntries> {
+    use crate::analyzer::i_analyzer::{
+        current_outer_request, current_request_cache_domain, in_quiet_read_verification,
+    };
+    use brokk_bifrost_core::analyzer::outer_request::RequestEntryKey;
+
+    if current_request_cache_domain().is_some() || in_quiet_read_verification() {
+        return None;
+    }
+    let memo = current_outer_request()?
+        .resource_if_present::<RequestInertDropQueryMemo>(&RequestEntryKey::InertDropQueryMemo)?;
+    let analyzer = workspace.analyzer();
+    let registry = analyzer.owned_lookup_memo()?;
+    let analyzer_id = analyzer.request_memo_owner_id();
+    let regions = memo
+        .regions
+        .lock()
+        .expect("request inert Drop memo poisoned");
+    regions
+        .as_ref()?
+        .iter()
+        .find(|(owner, id, _)| owner.ptr_eq(registry.owner()) && *id == analyzer_id)
+        .map(|(_, _, region)| region.clone())
+}
+
+thread_local! {
+    static INERT_DROP_ADMISSION_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run a publication just after a warm proof's dependencies have been restored.
+#[doc(hidden)]
+pub fn with_inert_drop_admission_hook_for_test<T>(
+    hook: impl FnOnce() + 'static,
+    read: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            INERT_DROP_ADMISSION_HOOK.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+    INERT_DROP_ADMISSION_HOOK.with(|slot| {
+        assert!(slot.borrow_mut().replace(Box::new(hook)).is_none());
+    });
+    let _reset = Reset;
+    let result = read();
+    INERT_DROP_ADMISSION_HOOK.with(|slot| {
+        assert!(
+            slot.borrow().is_none(),
+            "warm Drop proof never restored dependencies"
+        );
+    });
+    result
+}
+
+pub(super) fn run_inert_drop_admission_hook() {
+    if let Some(hook) = INERT_DROP_ADMISSION_HOOK.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
 }

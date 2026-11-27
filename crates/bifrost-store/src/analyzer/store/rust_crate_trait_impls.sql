@@ -6,9 +6,9 @@
 --
 -- The content address is the identity of each end. Each end also carries the
 -- crate key, module path and name where its declaration is named (a half whose
--- chase reaches more than one placement has no declaration row), as the chase in
--- `rust_crate_trait_impl_declarations.sql` reached them, so a reader that
--- consumes another unit's summary reads the declaring unit's export by name.
+-- chase reaches more than one placement has no declaration row). The staged
+-- Rust impl chase records them while it reaches each declaration, so a reader
+-- consuming another unit's summary can read the declaring export by name.
 INSERT INTO cr_trait_impls
 SELECT * FROM (
 SELECT subject.declaration_blob_id, subject.declaration_site, subject.rel_path,

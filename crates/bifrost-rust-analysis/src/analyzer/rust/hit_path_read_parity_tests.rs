@@ -155,6 +155,7 @@ fn rust_walk_caches_and_route_memo_record_the_reads_their_fills_recorded() {
             "rust.walk.origin_routes",
             "rust.walk.macro_scope_edges",
             "rust.walk.macro_visible_ranges",
+            "rust.walk.macro_escape_kind",
         ];
         let counters: Vec<_> = names.iter().map(|name| walk_hits(name)).collect();
         let evidence: Vec<(&str, &dyn Fn() -> u64)> = names
@@ -192,6 +193,9 @@ fn rust_walk_caches_and_route_memo_record_the_reads_their_fills_recorded() {
                     walks
                         .macro_visible_ranges_of(declaration)
                         .expect("macro visible ranges");
+                    walks
+                        .macro_escape_kind(declaration)
+                        .expect("macro escape kind");
                 }
             },
         );

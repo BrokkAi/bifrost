@@ -526,13 +526,15 @@ fn reject_unclassified_completions(
             && reasons.iter().any(|reason| {
                 matches!(
                     reason,
-                    ResolutionIncompleteReason::Unclassified(_)
+                    ResolutionIncompleteReason::StoredGap { .. }
+                        | ResolutionIncompleteReason::Unclassified(_)
                         | ResolutionIncompleteReason::OverlayFrontierUnknown(_)
+                        | ResolutionIncompleteReason::InactiveCfgTarget(_)
                 )
             })
         {
             return Err(super::StoreError::new(
-                "reader-local Unclassified completion cannot be persisted",
+                "reader-local Unclassified or StoredGap completion cannot be persisted",
             ));
         }
     }
@@ -543,8 +545,10 @@ fn reject_unclassified_completions(
         if path.lexical_choices().iter().any(|record| {
             matches!(
                 record.reason,
-                ResolutionIncompleteReason::Unclassified(_)
+                ResolutionIncompleteReason::StoredGap { .. }
+                    | ResolutionIncompleteReason::Unclassified(_)
                     | ResolutionIncompleteReason::OverlayFrontierUnknown(_)
+                    | ResolutionIncompleteReason::InactiveCfgTarget(_)
             )
         }) {
             return Err(super::StoreError::new(
@@ -3255,9 +3259,11 @@ fn serialized_completion_reason(
     keys: &ResolutionLocalKeys,
 ) -> Box<[PreparedResolutionValue]> {
     match reason {
-        ResolutionIncompleteReason::Unclassified(_)
-        | ResolutionIncompleteReason::OverlayFrontierUnknown(_) => {
-            unreachable!("Unclassified is rejected at the preparation entry point")
+        ResolutionIncompleteReason::StoredGap { .. }
+        | ResolutionIncompleteReason::Unclassified(_)
+        | ResolutionIncompleteReason::OverlayFrontierUnknown(_)
+        | ResolutionIncompleteReason::InactiveCfgTarget(_) => {
+            unreachable!("reader-local completion is rejected at the preparation entry point")
         }
         ResolutionIncompleteReason::Cancelled => {
             panic!("operation-local cancellation is not persistable completion evidence")

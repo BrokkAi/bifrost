@@ -14,7 +14,6 @@ use crate::analyzer::semantic_model::model::CallableValuesFamily;
 use crate::analyzer::semantic_model::validate::is_canonical_relative_path;
 use crate::analyzer::store::SemanticPackActivationSourceKind;
 use brokk_bifrost_semantic::analyzer::semantic_model::catalog::*;
-use brokk_bifrost_semantic::analyzer::semantic_model::dependency::JvmDependencyGap;
 use brokk_bifrost_semantic::analyzer::semantic_model::runtime::FamilyOpen;
 use rusqlite::Connection;
 use rusqlite::params;
@@ -1082,85 +1081,12 @@ pub struct CatalogRuntimeSourceReader {
     pub _ephemeral_root: Option<Arc<TempDir>>,
 }
 
-/// One statement's column names and values, released from the reader lock.
-#[derive(Debug)]
-pub struct OwnedCatalogRows {
-    pub columns: Vec<String>,
-    pub rows: Vec<Vec<rusqlite::types::Value>>,
-}
+pub use brokk_bifrost_store_api::model_catalog::{
+    CatalogParam, CatalogRowError, CatalogRowReader, CatalogValue, CatalogValueType,
+    OwnedCatalogColumn, OwnedCatalogRow, OwnedCatalogRows,
+};
 
-pub struct OwnedCatalogRow<'a> {
-    columns: &'a [String],
-    values: &'a [rusqlite::types::Value],
-}
-
-pub trait OwnedCatalogColumn {
-    fn position(self, columns: &[String]) -> rusqlite::Result<usize>;
-}
-
-impl OwnedCatalogColumn for usize {
-    fn position(self, columns: &[String]) -> rusqlite::Result<usize> {
-        if self < columns.len() {
-            Ok(self)
-        } else {
-            Err(rusqlite::Error::InvalidColumnIndex(self))
-        }
-    }
-}
-
-impl OwnedCatalogColumn for &str {
-    fn position(self, columns: &[String]) -> rusqlite::Result<usize> {
-        columns
-            .iter()
-            .position(|column| column == self)
-            .ok_or_else(|| rusqlite::Error::InvalidColumnName(self.to_owned()))
-    }
-}
-
-impl<'a> OwnedCatalogRow<'a> {
-    pub fn column_index(&self, name: &str) -> rusqlite::Result<usize> {
-        name.position(self.columns)
-    }
-
-    pub fn get<I: OwnedCatalogColumn, T: rusqlite::types::FromSql>(
-        &self,
-        index: I,
-    ) -> rusqlite::Result<T> {
-        let index = index.position(self.columns)?;
-        let value = rusqlite::types::ValueRef::from(&self.values[index]);
-        T::column_result(value).map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(index, value.data_type(), Box::new(error))
-        })
-    }
-}
-
-impl OwnedCatalogRows {
-    pub fn iter(&self) -> impl Iterator<Item = OwnedCatalogRow<'_>> {
-        self.rows.iter().map(|values| OwnedCatalogRow {
-            columns: &self.columns,
-            values,
-        })
-    }
-}
-
-/// Bindings use names because catalog questions are shared by both readers.
-pub trait CatalogRowReader: Send + Sync {
-    /// Unknown dependency content admitted for this request, with closed causes.
-    fn jvm_dependency_gaps(&self) -> &[JvmDependencyGap] {
-        &[]
-    }
-
-    fn owned_rows(
-        &self,
-        statement: &str,
-        bindings: &[(&str, &dyn rusqlite::ToSql)],
-        cancellation: &CancellationToken,
-    ) -> Result<OwnedCatalogRows, CatalogError>;
-}
-
-/// Identity of the catalog rows visible to one JVM request reader.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ReaderBinding(pub [u8; 32]);
+pub use brokk_bifrost_store_api::model_catalog::ReaderBinding;
 
 #[derive(Clone)]
 pub struct RequestRowReader {
@@ -1182,7 +1108,22 @@ pub trait RequestRowReaderSource: std::fmt::Debug + Send + Sync {
     /// external projections have nothing to publish.
     fn publish_activation(
         &self,
+        activation: &crate::analyzer::store::active_models::ResolvedActiveSemanticModels,
+        cancellation: &CancellationToken,
+    ) -> Result<(), CatalogError> {
+        self.publish_activation_with_diagnostics(
+            activation,
+            &activation.report.publication_diagnostics,
+            cancellation,
+        )
+    }
+
+    /// A retained activation can be published by a different snapshot. Give
+    /// that attempt its own diagnostic sink, independent of the model backing.
+    fn publish_activation_with_diagnostics(
+        &self,
         _activation: &crate::analyzer::store::active_models::ResolvedActiveSemanticModels,
+        _diagnostics: &crate::analyzer::store::active_models::PublicationDiagnostics,
         _cancellation: &CancellationToken,
     ) -> Result<(), CatalogError> {
         Ok(())
@@ -1268,12 +1209,32 @@ impl RequestRowReaderSource for ActivationRowReaderSource {
 }
 
 impl CatalogRowReader for CatalogRuntimeSourceReader {
+    fn row_error(
+        &self,
+        operation: &'static str,
+        error: brokk_bifrost_store_api::model_catalog::CatalogRowError,
+    ) -> brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError {
+        crate::analyzer::store::model_catalog::catalog_row_error(operation, error)
+    }
+
     fn owned_rows(
         &self,
         statement: &str,
-        bindings: &[(&str, &dyn rusqlite::ToSql)],
+        bindings: &[(
+            &str,
+            brokk_bifrost_store_api::model_catalog::CatalogParam<'_>,
+        )],
         cancellation: &CancellationToken,
     ) -> Result<OwnedCatalogRows, CatalogError> {
+        let sql_values = bindings
+            .iter()
+            .map(|(_, value)| CatalogSqlParam(*value))
+            .collect::<Vec<_>>();
+        let bindings = bindings
+            .iter()
+            .zip(&sql_values)
+            .map(|((name, _), value)| (*name, value as &dyn rusqlite::ToSql))
+            .collect::<Vec<_>>();
         let connection = self
             .connection
             .lock()
@@ -1287,7 +1248,7 @@ impl CatalogRowReader for CatalogRuntimeSourceReader {
             .map(|name| (*name).to_owned())
             .collect::<Vec<_>>();
         let mut cursor = query
-            .query(bindings)
+            .query(bindings.as_slice())
             .map_err(|error| CatalogError::sqlite("query semantic scalar question", error))?;
         let mut rows = Vec::new();
         while let Some(row) = cursor
@@ -1299,7 +1260,7 @@ impl CatalogRowReader for CatalogRuntimeSourceReader {
             }
             let mut values = Vec::with_capacity(columns.len());
             for index in 0..columns.len() {
-                values.push(row.get(index).map_err(|error| {
+                values.push(row.get(index).map(catalog_value).map_err(|error| {
                     CatalogError::sqlite("read semantic scalar question", error)
                 })?);
             }
@@ -1348,8 +1309,8 @@ static UNCANCELLED_QUESTION: std::sync::LazyLock<CancellationToken> =
 
 /// Decoding shared by every catalog row reader, so the activation and a
 /// request's pinned reader answer one statement identically.
-impl dyn CatalogRowReader + '_ {
-    pub fn payload_family_presence(
+pub trait CatalogRowReaderStoreExt: CatalogRowReader {
+    fn payload_family_presence(
         &self,
         identity: super::active_models::CatalogShardRowIdentity,
         family: brokk_bifrost_semantic::analyzer::semantic_model::catalog::rows::SemanticPayloadFamily,
@@ -1360,94 +1321,46 @@ impl dyn CatalogRowReader + '_ {
         };
         let rows = self.owned_rows(
             statements::PAYLOAD_FAMILY_PRESENCE,
-            rusqlite::named_params! { ":source_db": source, ":shard_key": identity.shard_key,
+            brokk_bifrost_store_api::catalog_params! { ":source_db": source, ":shard_key": identity.shard_key,
             ":family": family.as_str() },
             &UNCANCELLED_QUESTION,
         )?;
         rows.iter()
             .next()
-            .ok_or(rusqlite::Error::QueryReturnedNoRows)
+            .ok_or(CatalogRowError::QueryReturnedNoRows)
             .and_then(|row| row.get(0))
-            .map_err(|error| CatalogError::sqlite("read semantic payload family presence", error))
+            .map_err(|error| self.row_error("read semantic payload family presence", error))
     }
     /// Decode the result of one named product statement. Nothing is retained
     /// across questions. Source database is part of every physical row identity.
-    pub fn raw_records<T: serde::de::DeserializeOwned>(
+    fn raw_records<T: serde::de::DeserializeOwned>(
         &self,
         statement: &str,
-        bindings: &[(&str, &dyn rusqlite::ToSql)],
+        bindings: &[(&str, CatalogParam<'_>)],
         shards: &[Arc<super::active_models::ActiveSemanticModelShard>],
     ) -> Result<Vec<CatalogRawRecord<T>>, CatalogError> {
         self.raw_rows(statement, bindings, shards, |row| {
             let json: String = row.get("record_json")?;
             serde_json::from_str(&json).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
+                CatalogRowError::conversion(
                     row.column_index("record_json")
                         .expect("record column exists"),
-                    rusqlite::types::Type::Text,
+                    "record_json",
+                    CatalogValueType::Text,
                     Box::new(error),
                 )
             })
         })
     }
 
-    /// Request-local scalar projections which do not publish record handles.
-    pub fn scalar_question<T>(
-        &self,
-        statement: &str,
-        bindings: &[(&str, &dyn rusqlite::ToSql)],
-        mut read: impl FnMut(&OwnedCatalogRow<'_>) -> rusqlite::Result<T>,
-    ) -> Result<Vec<T>, CatalogError> {
-        self.owned_rows(statement, bindings, &UNCANCELLED_QUESTION)?
-            .iter()
-            .map(|row| {
-                read(&row)
-                    .map_err(|error| CatalogError::sqlite("read semantic scalar question", error))
-            })
-            .collect()
-    }
-
-    /// Visit one statement's rows after the reader has released them, so the
-    /// visitor never runs under a reader lock. The reader observes
-    /// `cancellation` between rows; a read the caller cancelled visits nothing,
-    /// and the caller observes its own token afterwards.
-    pub fn visit_owned_rows(
-        &self,
-        statement: &str,
-        bindings: &[(&str, &dyn rusqlite::ToSql)],
-        cancellation: Option<&CancellationToken>,
-        mut visit: impl FnMut(&OwnedCatalogRow<'_>) -> rusqlite::Result<bool>,
-    ) -> Result<(), CatalogError> {
-        let rows = match self.owned_rows(
-            statement,
-            bindings,
-            cancellation.unwrap_or(&UNCANCELLED_QUESTION),
-        ) {
-            Err(CatalogError::Cancelled)
-                if cancellation.is_some_and(CancellationToken::is_cancelled) =>
-            {
-                return Ok(());
-            }
-            rows => rows?,
-        };
-        for row in rows.iter() {
-            if !visit(&row)
-                .map_err(|error| CatalogError::sqlite("read semantic scalar question", error))?
-            {
-                break;
-            }
-        }
-        Ok(())
-    }
-
     /// Column-only questions (relations, names and payload projections) use the
     /// same active-set/metadata join without inventing persisted JSON records.
-    pub fn raw_rows<T>(
+    fn raw_rows<T>(
         &self,
         statement: &str,
-        bindings: &[(&str, &dyn rusqlite::ToSql)],
+        bindings: &[(&str, CatalogParam<'_>)],
         shards: &[Arc<super::active_models::ActiveSemanticModelShard>],
-        decode: impl Fn(&OwnedCatalogRow<'_>) -> rusqlite::Result<T>,
+        decode: impl Fn(&OwnedCatalogRow<'_>) -> Result<T, CatalogRowError>,
     ) -> Result<Vec<CatalogRawRecord<T>>, CatalogError> {
         use super::active_models::CatalogShardDatabase;
         self.owned_rows(statement, bindings, &UNCANCELLED_QUESTION)?
@@ -1473,15 +1386,15 @@ impl dyn CatalogRowReader + '_ {
                     shard: Arc::clone(&shard.metadata),
                 })
             })
-            .map(|record: rusqlite::Result<_>| {
-                record.map_err(|error| CatalogError::sqlite("read raw semantic record", error))
+            .map(|record: Result<_, CatalogRowError>| {
+                record.map_err(|error| self.row_error("read raw semantic record", error))
             })
             .collect()
     }
 
     /// Follow same-shard callees with indexed ID questions. Missing IDs remain
     /// absent, and the visited set terminates cycles without loading the shard.
-    pub fn procedure_summary_family<'a>(
+    fn procedure_summary_family<'a>(
         &self,
         shard: &Arc<super::active_models::ActiveSemanticModelShard>,
         roots: impl IntoIterator<Item = &'a str>,
@@ -1506,7 +1419,7 @@ impl dyn CatalogRowReader + '_ {
             }
             let records = self.raw_records::<crate::analyzer::semantic_model::CompiledProcedureSummary>(
                 statements::SUMMARY_BY_ID,
-                rusqlite::named_params! { ":source_db": source, ":shard_key": identity.shard_key, ":id": id },
+                brokk_bifrost_store_api::catalog_params! { ":source_db": source, ":shard_key": identity.shard_key, ":id": id },
                 std::slice::from_ref(shard),
             )?;
             for record in records {
@@ -1529,7 +1442,7 @@ impl dyn CatalogRowReader + '_ {
     /// The first pair is only a fast comparison. The schema does not prove
     /// first (model_id, id) uniqueness across shards: the full-sequence tie-break
     /// is required and must not be removed as redundant.
-    pub fn procedure_summary_shard_order(
+    fn procedure_summary_shard_order(
         &self,
         selected: &Arc<super::active_models::ActiveSemanticModelShard>,
         shards: &[Arc<super::active_models::ActiveSemanticModelShard>],
@@ -1579,27 +1492,29 @@ impl dyn CatalogRowReader + '_ {
         };
         self.owned_rows(
             statement,
-            rusqlite::named_params! { ":source_db": source, ":shard_key": identity.shard_key },
+            brokk_bifrost_store_api::catalog_params! { ":source_db": source, ":shard_key": identity.shard_key },
             &UNCANCELLED_QUESTION,
         )?
         .iter()
         .map(|row| {
             row.get("model_id")
                 .and_then(|model_id| Ok((model_id, row.get("record_id")?)))
-                .map_err(|error| CatalogError::sqlite("read summary shard order", error))
+                .map_err(|error| self.row_error("read summary shard order", error))
         })
         .collect()
     }
 
     /// Exact payload presence, including present-empty payloads, from the marker.
-    pub fn callable_values_presence(
+    fn callable_values_presence(
         &self,
         identity: super::active_models::CatalogShardRowIdentity,
     ) -> Result<bool, CatalogError> {
-        (self as &dyn CatalogRowReader).payload_family_presence(identity,
+        self.payload_family_presence(identity,
             brokk_bifrost_semantic::analyzer::semantic_model::catalog::rows::SemanticPayloadFamily::CallableValues)
     }
 }
+
+impl<T: CatalogRowReader + ?Sized> CatalogRowReaderStoreExt for T {}
 
 /// Callable-value and Go source reads run several bounded statements on the
 /// activation's own connection. They are not JVM row reads, so they stay on
@@ -2738,5 +2653,135 @@ impl brokk_bifrost_core::retention_budget::RetainedBytes for PreparedPinnedReade
     fn retained_bytes(&self) -> usize {
         // Two attached databases each use SQLite's default 2 MiB page cache.
         4 * 1024 * 1024 + std::mem::size_of::<Self>()
+    }
+}
+
+/// Reconstruct SQLite's decoding error only at a database boundary.
+pub fn catalog_row_error(operation: &'static str, error: CatalogRowError) -> CatalogError {
+    use brokk_bifrost_store_api::model_catalog::CatalogValueError;
+    let error = match error {
+        CatalogRowError::InvalidColumnIndex(index) => rusqlite::Error::InvalidColumnIndex(index),
+        CatalogRowError::InvalidColumnName(name) => rusqlite::Error::InvalidColumnName(name),
+        CatalogRowError::QueryReturnedNoRows => rusqlite::Error::QueryReturnedNoRows,
+        CatalogRowError::Binding(source) => rusqlite::Error::ToSqlConversionFailure(source),
+        CatalogRowError::Conversion {
+            index,
+            storage_class,
+            source,
+            ..
+        } => {
+            let source: Box<dyn std::error::Error + Send + Sync> = match source
+                .downcast::<CatalogValueError>()
+            {
+                Ok(source) => Box::new(match *source {
+                    CatalogValueError::InvalidType => rusqlite::types::FromSqlError::InvalidType,
+                    CatalogValueError::OutOfRange(value) => {
+                        rusqlite::types::FromSqlError::OutOfRange(value)
+                    }
+                }),
+                Err(source) => source,
+            };
+            let kind = match storage_class {
+                CatalogValueType::Null => rusqlite::types::Type::Null,
+                CatalogValueType::Integer => rusqlite::types::Type::Integer,
+                CatalogValueType::Real => rusqlite::types::Type::Real,
+                CatalogValueType::Text => rusqlite::types::Type::Text,
+                CatalogValueType::Blob => rusqlite::types::Type::Blob,
+            };
+            rusqlite::Error::FromSqlConversionFailure(index, kind, source)
+        }
+    };
+    CatalogError::sqlite(operation, error)
+}
+
+pub fn catalog_value(value: rusqlite::types::Value) -> CatalogValue {
+    match value {
+        rusqlite::types::Value::Null => CatalogValue::Null,
+        rusqlite::types::Value::Integer(value) => CatalogValue::Integer(value),
+        rusqlite::types::Value::Real(value) => CatalogValue::Real(value),
+        rusqlite::types::Value::Text(value) => CatalogValue::Text(value),
+        rusqlite::types::Value::Blob(value) => CatalogValue::Blob(value),
+    }
+}
+
+pub struct CatalogSqlParam<'a>(pub CatalogParam<'a>);
+impl rusqlite::ToSql for CatalogSqlParam<'_> {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        use rusqlite::types::{ToSqlOutput, ValueRef};
+        Ok(ToSqlOutput::Borrowed(match self.0 {
+            CatalogParam::Null => ValueRef::Null,
+            CatalogParam::Integer(value) => ValueRef::Integer(value),
+            CatalogParam::Real(value) => ValueRef::Real(value),
+            CatalogParam::Text(value) => ValueRef::Text(value.as_bytes()),
+            CatalogParam::Blob(value) => ValueRef::Blob(value),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod catalog_value_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn sql_value_and_error_boundary_preserves_storage_classes_and_sources() {
+        let connection = Connection::open_in_memory().unwrap();
+        let inputs = [
+            CatalogParam::Null,
+            CatalogParam::Integer(i64::MAX),
+            CatalogParam::Real(1.5),
+            CatalogParam::Text("text"),
+            CatalogParam::Blob(&[1, 2]),
+        ];
+        let mut query = connection.prepare("SELECT ?1 AS value").unwrap();
+        for input in inputs {
+            let values = query
+                .query_row([CatalogSqlParam(input)], |row| {
+                    Ok(OwnedCatalogRows {
+                        columns: vec!["value".into()],
+                        rows: vec![vec![catalog_value(row.get(0)?)]],
+                    })
+                })
+                .unwrap();
+            let row = values.iter().next().unwrap();
+            let actual = row.get::<_, CatalogValue>(0).unwrap();
+            let expected = match input {
+                CatalogParam::Null => CatalogValue::Null,
+                CatalogParam::Integer(v) => CatalogValue::Integer(v),
+                CatalogParam::Real(v) => CatalogValue::Real(v),
+                CatalogParam::Text(v) => CatalogValue::Text(v.to_owned()),
+                CatalogParam::Blob(v) => CatalogValue::Blob(v.to_vec()),
+            };
+            assert_eq!(actual, expected);
+            let read = row.get::<_, i32>("value");
+            if let Err(error) = read {
+                let CatalogError::Sqlite { source: actual, .. } =
+                    catalog_row_error("boundary", error)
+                else {
+                    unreachable!()
+                };
+                let (expected_kind, expected_source) = query
+                    .query_row([CatalogSqlParam(input)], |row| {
+                        let value = row.get_ref(0)?;
+                        Ok((
+                            value.data_type(),
+                            <i32 as rusqlite::types::FromSql>::column_result(value)
+                                .unwrap_err()
+                                .to_string(),
+                        ))
+                    })
+                    .unwrap();
+                let rusqlite::Error::FromSqlConversionFailure(index, kind, source) = actual else {
+                    unreachable!()
+                };
+                assert_eq!(index, 0);
+                assert_eq!(kind, expected_kind);
+                assert_eq!(source.to_string(), expected_source);
+                assert!(
+                    source
+                        .downcast_ref::<rusqlite::types::FromSqlError>()
+                        .is_some()
+                );
+            }
+        }
     }
 }

@@ -128,7 +128,7 @@ mod python_tests {
                 .callable_returns
                 .is_empty()
         );
-        store.conn.execute(|conn| {
+        store.conn.execute_fixture(|conn| {
         assert!(conn.execute("UPDATE source_python_manifests SET logical_rows=logical_rows",[]).is_err());
         assert!(conn.execute("UPDATE blob_meta SET python_source_version=NULL",[]).is_err());
         conn.execute_batch("DROP TRIGGER source_python_manifests_no_delete_after_seal; DELETE FROM source_python_manifests;")?;

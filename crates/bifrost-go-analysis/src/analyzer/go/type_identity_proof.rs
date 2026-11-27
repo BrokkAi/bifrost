@@ -94,7 +94,7 @@ pub fn go_native_error_result_obligation(
     }
 
     let scope = AnalyzerQueryScope::new(analyzer);
-    let (imports, _dot_imports) = go.definition_import_namespaces(scope.token(), target.source());
+    let namespaces = go.definition_import_namespaces(scope.token(), target.source());
     let mut remaining_shadow_steps = go_shadow_step_limit(&source);
     let shadowed =
         go_name_shadowed_at_with_scope(root, &source, result_type.start_byte(), "error", || {
@@ -104,7 +104,8 @@ pub fn go_native_error_result_obligation(
         })
         .unwrap_or(true);
     if shadowed
-        || imports.contains_key("error")
+        || !namespaces.unavailable_targets.is_empty()
+        || namespaces.aliases.contains_key("error")
         || !go.workspace_declaration_identities_authoritative()
         || !go
             .go_package_of(target.source())
@@ -372,8 +373,11 @@ pub(crate) fn go_predeclared_type_name_is_exact_bounded(
         return None;
     }
     let scope = AnalyzerQueryScope::new(analyzer);
-    let (imports, dot_imports) = go.definition_import_namespaces(scope.token(), file);
-    if !dot_imports.is_empty() || imports.contains_key(name) {
+    let namespaces = go.definition_import_namespaces(scope.token(), file);
+    if !namespaces.unavailable_targets.is_empty() {
+        return None;
+    }
+    if !namespaces.dot_imports.is_empty() || namespaces.aliases.contains_key(name) {
         return Some(false);
     }
     match go_name_shadowed_at_with_scope(root, source, type_node.start_byte(), name, &mut step) {

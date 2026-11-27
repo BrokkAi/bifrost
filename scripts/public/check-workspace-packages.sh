@@ -188,9 +188,9 @@ require_archive_file brokk-bifrost schemas/workspace-packs-v1.schema.json
 root_archive=$(archive_for brokk-bifrost)
 root_files="$temporary/root-files.txt"
 tar -tzf "$root_archive" | sed 's@^[^/]*/@@' > "$root_files"
-if grep -Eq '^(tests/.*[.]rs|tests/common/|python_tests/|[.]agents/|[.]github/|docs/|benchmark/)' "$root_files"; then
+if grep -Eq '^(tests/.*[.]rs|tests/common/|python_tests/|bifrost_searchtools/|pyproject[.]toml$|[.]agents/|[.]github/|docs/|benchmark/)' "$root_files"; then
   echo "Facade archive contains repository-only content:" >&2
-  grep -E '^(tests/.*[.]rs|tests/common/|python_tests/|[.]agents/|[.]github/|docs/|benchmark/)' "$root_files" >&2
+  grep -E '^(tests/.*[.]rs|tests/common/|python_tests/|bifrost_searchtools/|pyproject[.]toml$|[.]agents/|[.]github/|docs/|benchmark/)' "$root_files" >&2
   exit 1
 fi
 
@@ -218,9 +218,6 @@ publish = false
 
 [dependencies]
 brokk-bifrost = { path = "$unpacked/brokk-bifrost-$version" }
-
-[features]
-full = ["brokk-bifrost/python"]
 
 [patch.crates-io]
 $consumer_patches
@@ -279,8 +276,6 @@ if (retired.length > 0) {
 }
 EOF
 CARGO_TARGET_DIR="$consumer_target" cargo run --quiet --locked --manifest-path "$consumer/Cargo.toml"
-PYO3_PYTHON="${PYO3_PYTHON:-python3}" CARGO_TARGET_DIR="$consumer_target" \
-  cargo check --quiet --manifest-path "$consumer/Cargo.toml" --features full
 
 readonly analysis_consumer="$temporary/analysis-consumer"
 mkdir -p "$analysis_consumer/src"

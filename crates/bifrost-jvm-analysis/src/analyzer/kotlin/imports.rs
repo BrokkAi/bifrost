@@ -90,7 +90,7 @@ impl KotlinFileDependencyIndex {
                         .insert(file.clone());
                 }
             }
-            for (owner, children) in &state.children {
+            for (owner, children) in state.children.iter() {
                 if !owner.is_class() {
                     continue;
                 }

@@ -315,7 +315,7 @@ function classifyPath(path) {
   if (isPluginPath(path)) {
     return { components: PLUGIN_COMPONENTS, reason: "agent-plugin surface" };
   }
-  if (path === "src/python_module.rs") {
+  if (path.startsWith("crates/bifrost-python-ext/")) {
     return {
       components: PYTHON_BINDING_COMPONENTS,
       reason: "Rust-backed Python binding surface",

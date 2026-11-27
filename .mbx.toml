@@ -1,3 +1,8 @@
 [linker]
-# mbx fetches the pinned Linux linker. Set MBX_LINKER=system on other hosts.
+# mbx fetches the pinned fallback linker. Set MBX_LINKER=system on non-Linux hosts.
 default = "mold@2.42.1"
+
+[linker.profiles.dev]
+# Bundled LLD avoids mold's synthetic $got symbols in large debug binaries.
+x86_64-unknown-linux-gnu = "rust-lld"
+aarch64-unknown-linux-gnu = "rust-lld"

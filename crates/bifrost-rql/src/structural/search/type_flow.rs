@@ -188,7 +188,37 @@ struct FieldSlotCacheKey {
 enum CachedTypeFlowAnalysis {
     Owned(QueryRootProduct),
     FindingFreeRows(Arc<[ClassSetRowValue]>),
-    Failed,
+    Failed(Arc<TypeFlowRootRefusal>),
+}
+
+#[derive(Debug)]
+struct TypeFlowRootRefusal {
+    diagnostic: CodeQueryDiagnostic,
+    producer: Option<RootProducerEvidence>,
+}
+
+/// Carry only reportable evidence from a product that failed admission.
+#[derive(Debug)]
+struct RootProducerEvidence {
+    failure: Option<(CodeQueryDiagnosticCode, String)>,
+    complete: bool,
+    incomplete_evidence: RootIncompleteEvidence,
+    semantic_budget_exhausted: bool,
+}
+
+impl RootProducerEvidence {
+    fn from_product(product: &TypeFlowRootProduct) -> Option<Self> {
+        let incomplete = !product.complete || product.semantic_budget_exhausted;
+        if product.failure.is_none() && !incomplete {
+            return None;
+        }
+        Some(Self {
+            failure: product.failure.clone(),
+            complete: product.complete,
+            incomplete_evidence: product.incomplete_evidence.clone(),
+            semantic_budget_exhausted: product.semantic_budget_exhausted,
+        })
+    }
 }
 
 /// A query's admission ends independently of any other owner of the output.
@@ -745,7 +775,7 @@ pub(super) struct TypeFlowQueryState {
     refinements: ProcedureRefinements,
     provider_stats_baseline: ValueFlowCacheStatsSnapshot,
     cache: HashMap<TypeFlowCacheKey, CachedTypeFlowAnalysis>,
-    field_slots: HashMap<FieldSlotCacheKey, Option<QueryFieldSlots>>,
+    field_slots: HashMap<FieldSlotCacheKey, Result<QueryFieldSlots, Arc<CodeQueryDiagnostic>>>,
     witness_projection_cache: HashMap<
         AbsentMemberWitnessProjectionKey,
         (
@@ -1072,7 +1102,7 @@ impl TypeFlowQueryState {
         let rows = match result {
             CachedTypeFlowAnalysis::Owned(result) => result.product.projected_rows.clone(),
             CachedTypeFlowAnalysis::FindingFreeRows(rows) => rows.to_vec(),
-            CachedTypeFlowAnalysis::Failed => {
+            CachedTypeFlowAnalysis::Failed(_) => {
                 unreachable!("failed type-flow cache entries return None")
             }
         };
@@ -1280,7 +1310,7 @@ impl TypeFlowQueryState {
         let result = match result {
             CachedTypeFlowAnalysis::Owned(result) => result.product,
             CachedTypeFlowAnalysis::FindingFreeRows(_) => return Vec::new(),
-            CachedTypeFlowAnalysis::Failed => {
+            CachedTypeFlowAnalysis::Failed(_) => {
                 unreachable!("failed type-flow cache entries return None")
             }
         };
@@ -1316,10 +1346,13 @@ impl TypeFlowQueryState {
                 max_steps,
                 max_bytes,
             };
-            if let Some((cached, reads)) = self.witness_projection_cache.get(&key) {
-                crate::analyzer::i_analyzer::replay_query_reads(workspace.analyzer(), reads);
+            if let Some((cached, reads)) = self.witness_projection_cache.get(&key).cloned() {
+                crate::analyzer::i_analyzer::replay_query_reads(workspace.analyzer(), &reads);
                 if let Some(row) = cached {
-                    rows.push(row.clone());
+                    self.report_witness_projection(root, &row.public);
+                    rows.push(row);
+                } else {
+                    self.report_witness_omission();
                 }
                 continue;
             }
@@ -1328,10 +1361,14 @@ impl TypeFlowQueryState {
                 .max_witnesses
                 .saturating_sub(usize::try_from(self.work.witnesses).unwrap_or(usize::MAX));
             if remaining_witnesses == 0 {
-                // Cache the omission as well as the row. A repeated pipeline
-                // branch must not inflate the omitted count or diagnostics
-                // after this aggregate cap has already been observed.
-                self.record_witness_budget(1);
+                // Count this omitted row once. Every consumer still needs
+                // the completeness evidence from the cached projection.
+                record_omitted_witnesses(
+                    &mut self.work.witness_truncated,
+                    &mut self.work.omitted_witnesses,
+                    1,
+                );
+                self.report_witness_omission();
                 self.witness_projection_cache
                     .insert(key, (None, Arc::default()));
                 continue;
@@ -1380,12 +1417,8 @@ impl TypeFlowQueryState {
                 );
                 continue;
             };
-            if let Err(error) = &root.witness {
-                self.record_witness_unavailable(error);
-            }
-            if public.truncated {
-                self.record_witness_truncated(public.omitted_steps_lower_bound);
-            }
+            self.work.witness_truncated |= public.truncated;
+            self.report_witness_projection(root, &public);
             self.work.witnesses = self.work.witnesses.saturating_add(1);
             self.work.witness_steps = self
                 .work
@@ -1407,44 +1440,42 @@ impl TypeFlowQueryState {
         rows
     }
 
-    fn record_witness_budget(&mut self, omitted_lower_bound: usize) {
-        record_omitted_witnesses(
-            &mut self.work.witness_truncated,
-            &mut self.work.omitted_witnesses,
-            omitted_lower_bound,
-        );
+    fn report_witness_omission(&mut self) {
         push_deduplicated_diagnostic(
             &mut self.diagnostics,
             CodeQueryDiagnosticCode::TypeFlowWitnessTruncated,
             Incompleteness::Operational(DerivationExecutionCause::Budget),
-            format!(
-                "absent-member witness projection omitted at least {omitted_lower_bound} witness(es)"
-            ),
+            "absent-member witness projection omitted at least 1 witness(es)".to_string(),
         );
     }
 
-    fn record_witness_truncated(&mut self, omitted_lower_bound: usize) {
-        self.work.witness_truncated = true;
-        push_deduplicated_diagnostic(
-            &mut self.diagnostics,
-            CodeQueryDiagnosticCode::TypeFlowWitnessTruncated,
-            Incompleteness::Operational(DerivationExecutionCause::Budget),
-            format!(
-                "absent-member witness projection omitted at least {omitted_lower_bound} step(s)"
-            ),
-        );
-    }
-
-    fn record_witness_unavailable(&mut self, error: &SummaryWitnessError) {
-        push_deduplicated_diagnostic(
-            &mut self.diagnostics,
-            CodeQueryDiagnosticCode::TypeFlowWitnessUnavailable,
-            Incompleteness::Operational(DerivationExecutionCause::Provider),
-            format!(
-                "absent-member witness unavailable: {}",
-                bounded_reason(&error.to_string())
-            ),
-        );
+    fn report_witness_projection(
+        &mut self,
+        root: &AbsentMemberRootEvidence,
+        public: &CodeQueryAbsentMemberWitness,
+    ) {
+        if let Err(error) = &root.witness {
+            push_deduplicated_diagnostic(
+                &mut self.diagnostics,
+                CodeQueryDiagnosticCode::TypeFlowWitnessUnavailable,
+                Incompleteness::Operational(DerivationExecutionCause::Provider),
+                format!(
+                    "absent-member witness unavailable: {}",
+                    bounded_reason(&error.to_string())
+                ),
+            );
+        }
+        if public.truncated {
+            push_deduplicated_diagnostic(
+                &mut self.diagnostics,
+                CodeQueryDiagnosticCode::TypeFlowWitnessTruncated,
+                Incompleteness::Operational(DerivationExecutionCause::Budget),
+                format!(
+                    "absent-member witness projection omitted at least {} step(s)",
+                    public.omitted_steps_lower_bound
+                ),
+            );
+        }
     }
 
     /// This root's type-flow result: this query's cached result, the persisted
@@ -1502,32 +1533,18 @@ impl TypeFlowQueryState {
                 // capture health when served from this query's local cache.
                 self.cache.remove(&cache_key);
             }
-            Some(CachedTypeFlowAnalysis::Failed) => {
-                workspace.analyzer().record_unattributed_read();
-                self.work.cache_hits = self.work.cache_hits.saturating_add(1);
+            Some(CachedTypeFlowAnalysis::Failed(refusal)) => {
+                self.replay_root_refusal(workspace, procedure, &refusal);
                 return None;
             }
-            Some(CachedTypeFlowAnalysis::Owned(result)) if result.product.failure.is_some() => {
-                crate::analyzer::replay_query_read_receipt(
-                    workspace.analyzer(),
-                    result.product.reads.iter().cloned(),
-                    result.product.channels,
-                );
-                self.work.cache_hits = self.work.cache_hits.saturating_add(1);
-                return None;
+            Some(CachedTypeFlowAnalysis::Owned(result)) => {
+                return self.replay_owned_root(workspace, procedure, result);
             }
             Some(result) => {
                 if matches!(result, CachedTypeFlowAnalysis::FindingFreeRows(_)) {
                     // These legacy projections carry no read receipt. Refuse
                     // reuse rather than publish a capture without their inputs.
                     workspace.analyzer().record_unattributed_read();
-                }
-                if let CachedTypeFlowAnalysis::Owned(owned) = &result {
-                    crate::analyzer::replay_query_read_receipt(
-                        workspace.analyzer(),
-                        owned.product.reads.iter().cloned(),
-                        owned.product.channels,
-                    );
                 }
                 self.work.cache_hits = self.work.cache_hits.saturating_add(1);
                 return Some(result);
@@ -1610,13 +1627,13 @@ impl TypeFlowQueryState {
                             self.work.root_result_persistence_misses.saturating_add(1);
                     }
                     Err(_) if cancellation.is_cancelled() => {
-                        push_deduplicated_diagnostic(
-                            &mut self.diagnostics,
+                        let refusal = self.root_refusal(
                             CodeQueryDiagnosticCode::Cancelled,
-                            Incompleteness::Operational(DerivationExecutionCause::Cancelled),
+                            DerivationExecutionCause::Cancelled,
                             "class-set root-result hydration was cancelled".to_string(),
+                            None,
                         );
-                        self.cache.insert(cache_key, CachedTypeFlowAnalysis::Failed);
+                        self.cache.insert(cache_key, refusal);
                         return None;
                     }
                     Err(_) => {
@@ -1676,21 +1693,10 @@ impl TypeFlowQueryState {
         };
         match self.cache.get(&cache_key).cloned() {
             Some(CachedTypeFlowAnalysis::Owned(result)) => {
-                crate::analyzer::replay_query_read_receipt(
-                    workspace.analyzer(),
-                    result.product.reads.iter().cloned(),
-                    result.product.channels,
-                );
-                self.work.cache_hits = self.work.cache_hits.saturating_add(1);
-                return result
-                    .product
-                    .failure
-                    .is_none()
-                    .then_some(CachedTypeFlowAnalysis::Owned(result));
+                return self.replay_owned_root(workspace, procedure, result);
             }
-            Some(CachedTypeFlowAnalysis::Failed) => {
-                workspace.analyzer().record_unattributed_read();
-                self.work.cache_hits = self.work.cache_hits.saturating_add(1);
+            Some(CachedTypeFlowAnalysis::Failed(refusal)) => {
+                self.replay_root_refusal(workspace, procedure, &refusal);
                 return None;
             }
             Some(CachedTypeFlowAnalysis::FindingFreeRows(_)) | None => {}
@@ -1802,7 +1808,7 @@ impl TypeFlowQueryState {
                 provider_behavior,
             };
             let query_field_slots = match self.field_slots.get(&field_slot_key).cloned() {
-                Some(Some(index)) => {
+                Some(Ok(index)) => {
                     crate::analyzer::replay_query_read_receipt(
                         workspace.analyzer(),
                         std::iter::empty(),
@@ -1810,7 +1816,11 @@ impl TypeFlowQueryState {
                     );
                     index
                 }
-                Some(None) => {
+                Some(Err(diagnostic)) => {
+                    super::replay_solver_diagnostics(
+                        &mut self.diagnostics,
+                        std::slice::from_ref(diagnostic.as_ref()),
+                    );
                     workspace.analyzer().record_unattributed_read();
                     return None;
                 }
@@ -1892,36 +1902,11 @@ impl TypeFlowQueryState {
                                     self.work.field_slot_publications.saturating_add(1);
                             }
                             let index = acquired.index;
-                            for refusal in index.source_refusals() {
-                                push_deduplicated_diagnostic(
-                                    &mut self.diagnostics,
-                                    CodeQueryDiagnosticCode::SemanticProviderFailed,
-                                    Incompleteness::Operational(DerivationExecutionCause::Provider),
-                                    refusal.to_string(),
-                                );
-                            }
-                            if index.semantic_budget_exhausted() {
-                                self.semantic_budget_exhausted = true;
-                                let detail = index.semantic_budget_exhaustion().map_or_else(
-                                    || "bounded adapter class resolution".to_string(),
-                                    |exhaustion| exhaustion.to_string(),
-                                );
-                                push_deduplicated_diagnostic(
-                                    &mut self.diagnostics,
-                                    CodeQueryDiagnosticCode::SemanticBudgetExhausted,
-                                    Incompleteness::Operational(DerivationExecutionCause::Budget),
-                                    format!(
-                                        "class-set field index exceeded its semantic budget: {}",
-                                        detail
-                                    ),
-                                );
-                            }
                             let cached = QueryFieldSlots {
                                 index,
                                 channels: receipt.channels,
                             };
-                            self.field_slots
-                                .insert(field_slot_key.clone(), Some(cached.clone()));
+                            self.field_slots.insert(field_slot_key, Ok(cached.clone()));
                             cached
                         }
                         Err(error) => {
@@ -1930,18 +1915,51 @@ impl TypeFlowQueryState {
                             } else {
                                 CodeQueryDiagnosticCode::SemanticProviderFailed
                             };
-                            push_deduplicated_diagnostic(
-                                &mut self.diagnostics,
+                            let diagnostic = incomplete_diagnostic(
                                 code,
                                 Incompleteness::Operational(DerivationExecutionCause::Provider),
+                                "workspace",
                                 format!("class-set field index failed: {error}"),
+                                Vec::new(),
                             );
-                            self.field_slots.insert(field_slot_key, None);
+                            super::replay_solver_diagnostics(
+                                &mut self.diagnostics,
+                                std::slice::from_ref(&diagnostic),
+                            );
+                            self.field_slots
+                                .insert(field_slot_key, Err(Arc::new(diagnostic)));
                             return None;
                         }
                     }
                 }
             };
+            for refusal in query_field_slots.index.source_refusals() {
+                push_deduplicated_diagnostic(
+                    &mut self.diagnostics,
+                    CodeQueryDiagnosticCode::SemanticProviderFailed,
+                    Incompleteness::Operational(DerivationExecutionCause::Provider),
+                    refusal.to_string(),
+                );
+            }
+            if query_field_slots.index.semantic_budget_exhausted() {
+                self.semantic_budget_exhausted = true;
+                let detail = query_field_slots
+                    .index
+                    .semantic_budget_exhaustion()
+                    .map_or_else(
+                        || "bounded adapter class resolution".to_string(),
+                        |exhaustion| exhaustion.to_string(),
+                    );
+                push_deduplicated_diagnostic(
+                    &mut self.diagnostics,
+                    CodeQueryDiagnosticCode::SemanticBudgetExhausted,
+                    Incompleteness::Operational(DerivationExecutionCause::Budget),
+                    format!(
+                        "class-set field index exceeded its semantic budget: {}",
+                        detail
+                    ),
+                );
+            }
             Some((
                 adapter,
                 provider_behavior,
@@ -2037,6 +2055,8 @@ impl TypeFlowQueryState {
                             self.diagnostics
                                 .push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
                                     // This recovered-cache advisory refused no call site.
+                                    origin_paths: super::DiagnosticOriginPaths::Global,
+                                    ambiguity_sites: Vec::new(),
                                     has_non_utf8_refusal: false,
                                     refusal_sites: Default::default(),
                                     call_relation_facts: None,
@@ -2088,16 +2108,15 @@ impl TypeFlowQueryState {
                                 solves: 0,
                                 ..TypeFlowRootProduct::work_for(&result)
                             });
-                            push_deduplicated_diagnostic(
-                                &mut self.diagnostics,
+                            let refusal = self.root_refusal(
                                 CodeQueryDiagnosticCode::Cancelled,
-                                Incompleteness::Operational(DerivationExecutionCause::Cancelled),
+                                DerivationExecutionCause::Cancelled,
                                 "class-set root-result publication was cancelled".to_string(),
+                                None,
                             );
                             child_budget.release_resident();
                             semantic_budget.absorb_root_work(child_budget);
-                            self.cache
-                                .insert(cache_key.clone(), CachedTypeFlowAnalysis::Failed);
+                            self.cache.insert(cache_key.clone(), refusal);
                             return None;
                         }
                     }
@@ -2234,31 +2253,10 @@ impl TypeFlowQueryState {
                     .saturating_add(product.semantic_work);
             }
         }
-        if let Some((code, message)) = &product.failure {
-            // A root that never reached a plan carries no exhausted lanes; its
-            // budget stop is reported here with its operational cause.
-            let cause = if product.semantic_budget_exhausted {
-                self.semantic_budget_exhausted = true;
-                DerivationExecutionCause::Budget
-            } else {
-                DerivationExecutionCause::Provider
-            };
-            push_deduplicated_diagnostic(
-                &mut self.diagnostics,
-                *code,
-                Incompleteness::Operational(cause),
-                message.clone(),
-            );
-        } else {
-            if product.semantic_budget_exhausted {
-                self.semantic_budget_exhausted = true;
-                self.record_semantic_exhausted_root(procedure, &product.incomplete_evidence);
-            }
-            if !product.complete {
-                self.work.incomplete_roots = self.work.incomplete_roots.saturating_add(1);
-                self.record_incomplete_root(procedure, &product.incomplete_evidence);
-            }
+        if product.failure.is_none() && !product.complete {
+            self.work.incomplete_roots = self.work.incomplete_roots.saturating_add(1);
         }
+        self.report_root_outcome(procedure, &product);
         let before = budget.replay_snapshot();
         let census = product.census();
         brokk_bifrost_core::profiling::note_with(|| {
@@ -2271,13 +2269,13 @@ impl TypeFlowQueryState {
         });
         if let Err(exceeded) = budget.admit(census) {
             self.semantic_budget_exhausted = true;
-            push_deduplicated_diagnostic(
-                &mut self.diagnostics,
+            let refusal = self.root_refusal(
                 CodeQueryDiagnosticCode::SemanticBudgetExhausted,
-                Incompleteness::Operational(DerivationExecutionCause::Budget),
+                DerivationExecutionCause::Budget,
                 format!("class-set root product admission failed: {exceeded}"),
+                RootProducerEvidence::from_product(&product),
             );
-            self.cache.insert(key, CachedTypeFlowAnalysis::Failed);
+            self.cache.insert(key, refusal);
             return None;
         }
         let owner = Arc::new(());
@@ -2293,6 +2291,116 @@ impl TypeFlowQueryState {
         });
         self.cache.insert(key, cached.clone());
         (!failed).then_some(cached)
+    }
+
+    fn replay_owned_root(
+        &mut self,
+        workspace: &WorkspaceAnalyzer,
+        procedure: &SemanticProcedureValue,
+        result: QueryRootProduct,
+    ) -> Option<CachedTypeFlowAnalysis> {
+        crate::analyzer::replay_query_read_receipt(
+            workspace.analyzer(),
+            result.product.reads.iter().cloned(),
+            result.product.channels,
+        );
+        self.work.cache_hits = self.work.cache_hits.saturating_add(1);
+        self.report_root_outcome(procedure, &result.product);
+        result
+            .product
+            .failure
+            .is_none()
+            .then_some(CachedTypeFlowAnalysis::Owned(result))
+    }
+
+    fn report_root_outcome(
+        &mut self,
+        procedure: &SemanticProcedureValue,
+        product: &TypeFlowRootProduct,
+    ) {
+        self.report_root_evidence(
+            procedure,
+            product.failure.as_ref(),
+            product.complete,
+            &product.incomplete_evidence,
+            product.semantic_budget_exhausted,
+        );
+    }
+
+    fn report_root_evidence(
+        &mut self,
+        procedure: &SemanticProcedureValue,
+        failure: Option<&(CodeQueryDiagnosticCode, String)>,
+        complete: bool,
+        incomplete_evidence: &RootIncompleteEvidence,
+        semantic_budget_exhausted: bool,
+    ) {
+        self.semantic_budget_exhausted |= semantic_budget_exhausted;
+        if let Some((code, message)) = failure {
+            // A root that never reached a plan carries no exhausted lanes.
+            let cause = if semantic_budget_exhausted {
+                DerivationExecutionCause::Budget
+            } else {
+                DerivationExecutionCause::Provider
+            };
+            push_deduplicated_diagnostic(
+                &mut self.diagnostics,
+                *code,
+                Incompleteness::Operational(cause),
+                message.clone(),
+            );
+        } else {
+            if semantic_budget_exhausted {
+                self.record_semantic_exhausted_root(procedure, incomplete_evidence);
+            }
+            if !complete {
+                self.record_incomplete_root(procedure, incomplete_evidence);
+            }
+        }
+    }
+
+    fn replay_root_refusal(
+        &mut self,
+        workspace: &WorkspaceAnalyzer,
+        procedure: &SemanticProcedureValue,
+        refusal: &TypeFlowRootRefusal,
+    ) {
+        if let Some(producer) = &refusal.producer {
+            self.report_root_evidence(
+                procedure,
+                producer.failure.as_ref(),
+                producer.complete,
+                &producer.incomplete_evidence,
+                producer.semantic_budget_exhausted,
+            );
+        }
+        super::replay_solver_diagnostics(
+            &mut self.diagnostics,
+            std::slice::from_ref(&refusal.diagnostic),
+        );
+        workspace.analyzer().record_unattributed_read();
+        self.work.cache_hits = self.work.cache_hits.saturating_add(1);
+    }
+
+    fn root_refusal(
+        &mut self,
+        code: CodeQueryDiagnosticCode,
+        cause: DerivationExecutionCause,
+        message: String,
+        producer: Option<RootProducerEvidence>,
+    ) -> CachedTypeFlowAnalysis {
+        let diagnostic = incomplete_diagnostic(
+            code,
+            Incompleteness::Operational(cause),
+            "workspace",
+            message,
+            Vec::new(),
+        );
+        super::replay_solver_diagnostics(&mut self.diagnostics, std::slice::from_ref(&diagnostic));
+        CachedTypeFlowAnalysis::Failed(Arc::new(TypeFlowRootRefusal {
+            diagnostic,
+            producer,
+        }))
     }
 
     fn acquire_root_memo(
@@ -3798,6 +3906,7 @@ mod tests {
                     | LookupQuestion::RustPlacedDeclaration { .. }
                     | LookupQuestion::RustDropSubject { .. }
                     | LookupQuestion::RustDropInventory { .. }
+                    | LookupQuestion::RustDeclarationPlacementTopology
                     | LookupQuestion::CertifiedDefinition { .. }
                     | LookupQuestion::ExternalSelection { .. }
                     | LookupQuestion::StoredSemanticIrPublication(..) => false,
@@ -4875,6 +4984,241 @@ mod tests {
         }
 
         #[test]
+        #[hardwon("#15315: a type-flow root hit must replay an incomplete owned solver result")]
+        fn type_flow_same_root_hit_replays_the_owned_solver_gap() {
+            let project = InlineTestProject::with_language(Language::Python)
+                .file(
+                    "roots.py",
+                    "class Item:\n    pass\n\ndef first():\n    return Item().missing\n",
+                )
+                .build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            let procedure = root(&workspace, &project, "first");
+            let mut state = TypeFlowQueryState::default();
+            state.allotment.solver.reached_states = 1;
+            let mut budget = SemanticBudget::default();
+            for expected_hits in [0, 1] {
+                let outcome = state.solve_live(
+                    &workspace,
+                    &procedure,
+                    &mut budget,
+                    CodeQueryValueFlowLimits::default(),
+                    &CancellationToken::default(),
+                    workspace.analyzer().active_semantic_model_snapshot(),
+                );
+                let Some(CachedTypeFlowAnalysis::Owned(outcome)) = outcome else {
+                    panic!(
+                        "expected retained partial root: {:?}",
+                        state.take_diagnostics()
+                    );
+                };
+                assert!(!outcome.product.complete);
+                let diagnostics = state.take_diagnostics();
+                assert!(
+                    diagnostics.iter().any(|gap| {
+                        gap.code == CodeQueryDiagnosticCode::SemanticAnalysisPartial
+                            && !gap.exhausted_roots.is_empty()
+                    }),
+                    "{diagnostics:#?}"
+                );
+                assert_eq!(state.work().solves, 1);
+                assert_eq!(state.work().cache_hits, expected_hits);
+            }
+        }
+
+        #[test]
+        #[hardwon(
+            "#15315: admission refusal must retain a distinct producer diagnostic on root hits"
+        )]
+        fn type_flow_failed_admission_replays_both_diagnostics_in_each_consumer() {
+            use super::super::{RootExhaustedLane, RootIncompleteEvidence, RootProductSource};
+            use crate::analyzer::semantic::SemanticProcedureReference;
+            use brokk_bifrost_flow::type_flow::TypeFlowRootPersistenceRejection;
+
+            let project = InlineTestProject::with_language(Language::Python)
+                .file(
+                    "roots.py",
+                    "class Item:\n    pass\n\ndef first():\n    return Item().missing\n",
+                )
+                .build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            let procedure = root(&workspace, &project, "first");
+            let mut state = TypeFlowQueryState::default();
+            let mut budget = SemanticBudget::default();
+            let cancellation = CancellationToken::default();
+            let models = workspace.analyzer().active_semantic_model_snapshot();
+            assert!(matches!(
+                state.solve_live(
+                    &workspace,
+                    &procedure,
+                    &mut budget,
+                    CodeQueryValueFlowLimits::default(),
+                    &cancellation,
+                    models.clone(),
+                ),
+                Some(CachedTypeFlowAnalysis::Owned(_))
+            ));
+            assert_eq!(state.work().solves, 1);
+            let key = state
+                .cache
+                .keys()
+                .next()
+                .expect("actual root cache key")
+                .clone();
+            state.cache.remove(&key);
+            state.take_diagnostics();
+
+            let producer = "controlled class-set producer failure";
+            let mut product = Arc::new(TypeFlowRootProduct {
+                root: SemanticProcedureReference::of(&procedure.handle),
+                failure: Some((
+                    CodeQueryDiagnosticCode::SemanticProviderFailed,
+                    producer.into(),
+                )),
+                projected_rows: Vec::new(),
+                class_sets: Vec::new(),
+                findings: Vec::new(),
+                complete: false,
+                semantic_budget_exhausted: false,
+                incomplete_evidence: RootIncompleteEvidence::default(),
+                persistence_status: TypeFlowRootPersistenceStatus::Ineligible(
+                    TypeFlowRootPersistenceRejection::ProviderFailure,
+                ),
+                work: Default::default(),
+                solver_work: Default::default(),
+                semantic_work: Default::default(),
+                reads: Vec::new(),
+                channels: Default::default(),
+            });
+            let mut limits = SemanticWork::default_limits();
+            limits.owned_text_bytes = product.census().owned_text_bytes - 1;
+            let mut refused = SemanticBudget::new(limits).unwrap();
+            assert!(
+                state
+                    .apply_product(
+                        &workspace,
+                        key.clone(),
+                        &procedure,
+                        Arc::clone(&product),
+                        &mut refused,
+                        RootProductSource::Solved,
+                    )
+                    .is_none()
+            );
+
+            let assert_both = |diagnostics: Vec<crate::structural::CodeQueryDiagnostic>| {
+                assert!(
+                    diagnostics.iter().any(|gap| {
+                        gap.code == CodeQueryDiagnosticCode::SemanticBudgetExhausted
+                            && gap.message.contains("root product admission failed")
+                    }),
+                    "{diagnostics:#?}"
+                );
+                assert!(
+                    diagnostics.iter().any(|gap| {
+                        gap.code == CodeQueryDiagnosticCode::SemanticProviderFailed
+                            && gap.message.contains(producer)
+                    }),
+                    "{diagnostics:#?}"
+                );
+            };
+            assert_both(state.take_diagnostics());
+            assert!(
+                state
+                    .solve_live(
+                        &workspace,
+                        &procedure,
+                        &mut budget,
+                        CodeQueryValueFlowLimits::default(),
+                        &cancellation,
+                        models.clone(),
+                    )
+                    .is_none()
+            );
+            assert_eq!(state.work().cache_hits, 1);
+            assert_both(state.take_diagnostics());
+            assert!(
+                state
+                    .solve(
+                        &workspace,
+                        &procedure,
+                        &mut budget,
+                        CodeQueryValueFlowLimits::default(),
+                        &cancellation,
+                        models.clone(),
+                    )
+                    .is_none()
+            );
+            assert_eq!(state.work().cache_hits, 2);
+            assert_eq!(state.work().solves, 1);
+            assert_both(state.take_diagnostics());
+            // The refusal also preserves evidence that materializes only
+            // when take_diagnostics drains the per-root accumulator.
+            let partial = Arc::get_mut(&mut product).expect("refusal does not retain a product");
+            partial.failure = None;
+            let mut solver = SolverBudget::new(SolverWork {
+                reached_states: 1,
+                ..SolverWork::default_limits()
+            });
+            let exhausted = solver
+                .charge(SolverWork {
+                    reached_states: 2,
+                    ..SolverWork::default()
+                })
+                .unwrap_err();
+            partial
+                .incomplete_evidence
+                .lanes
+                .push(RootExhaustedLane::Solver(exhausted));
+            limits.owned_text_bytes = product.census().owned_text_bytes - 1;
+            let mut refused = SemanticBudget::new(limits).unwrap();
+            assert!(
+                state
+                    .apply_product(
+                        &workspace,
+                        key,
+                        &procedure,
+                        product,
+                        &mut refused,
+                        RootProductSource::Solved,
+                    )
+                    .is_none()
+            );
+            let reports_both = |diagnostics: Vec<crate::structural::CodeQueryDiagnostic>| {
+                assert!(
+                    diagnostics.iter().any(|gap| {
+                        gap.code == CodeQueryDiagnosticCode::SemanticAnalysisPartial
+                            && !gap.exhausted_roots.is_empty()
+                    }),
+                    "{diagnostics:#?}"
+                );
+                assert!(
+                    diagnostics.iter().any(|gap| {
+                        gap.code == CodeQueryDiagnosticCode::SemanticBudgetExhausted
+                            && gap.message.contains("root product admission failed")
+                    }),
+                    "{diagnostics:#?}"
+                );
+            };
+            reports_both(state.take_diagnostics());
+            assert!(
+                state
+                    .solve_live(
+                        &workspace,
+                        &procedure,
+                        &mut budget,
+                        CodeQueryValueFlowLimits::default(),
+                        &cancellation,
+                        models,
+                    )
+                    .is_none()
+            );
+            assert_eq!(state.work().cache_hits, 3);
+            assert_eq!(state.work().solves, 1);
+            reports_both(state.take_diagnostics());
+        }
+
+        #[test]
         #[hardwon(
             "#2445: query root cache hits must replay inputs or refuse receipt-free projections"
         )]
@@ -5642,7 +5986,7 @@ mod tests {
                     result.product
                 }
                 Some(CachedTypeFlowAnalysis::FindingFreeRows(_))
-                | Some(CachedTypeFlowAnalysis::Failed) => {
+                | Some(CachedTypeFlowAnalysis::Failed(_)) => {
                     panic!("a healthy live fixture solve must return its owned evidence")
                 }
                 None => {
@@ -5671,7 +6015,7 @@ mod tests {
                             Arc::clone(&result.product)
                         }
                         CachedTypeFlowAnalysis::FindingFreeRows(_)
-                        | CachedTypeFlowAnalysis::Failed => {
+                        | CachedTypeFlowAnalysis::Failed(_) => {
                             panic!("the query must retain its own typed failed root evidence")
                         }
                     }
@@ -5747,7 +6091,7 @@ mod tests {
                 assert!(Arc::ptr_eq(&result.product, &product_b));
                 assert!(!Arc::ptr_eq(&result.product, &failed_product));
             }
-            CachedTypeFlowAnalysis::FindingFreeRows(_) | CachedTypeFlowAnalysis::Failed => {
+            CachedTypeFlowAnalysis::FindingFreeRows(_) | CachedTypeFlowAnalysis::Failed(_) => {
                 panic!("B must own its freshly solved healthy evidence")
             }
         }
@@ -6118,6 +6462,9 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15312: consumed witness projection diagnostics disappeared on a memo hit"
+    )]
     fn absent_member_witness_projection_cache_reuses_exact_requests_only() {
         let (project, workspace, root) = witness_workspace();
         let retained = solve_witness(
@@ -6191,6 +6538,10 @@ mod tests {
         assert_eq!(full_request.len(), 1);
         assert!(!full_request[0].public.steps.is_empty());
         assert_eq!(request_state.work().witnesses, 2);
+        assert_diagnostic(
+            &mut request_state,
+            CodeQueryDiagnosticCode::TypeFlowWitnessTruncated,
+        );
         let zero_bytes_again = request_state.absent_member_witnesses(
             &workspace,
             &request_finding,
@@ -6244,7 +6595,10 @@ mod tests {
         assert_eq!(repeated_distinct.len(), 1);
         assert_eq!(distinct_state.work().witnesses, 1);
         assert_eq!(distinct_state.work().omitted_witnesses, 1);
-        assert!(distinct_state.take_diagnostics().is_empty());
+        assert_diagnostic(
+            &mut distinct_state,
+            CodeQueryDiagnosticCode::TypeFlowWitnessTruncated,
+        );
     }
 
     #[test]

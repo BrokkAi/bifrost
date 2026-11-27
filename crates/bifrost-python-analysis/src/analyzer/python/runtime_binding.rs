@@ -1909,6 +1909,7 @@ verified_raw_artifacts: (Some(RAW_SHA256.to_owned())).into_iter().map(|sha256: S
             .expect("validated fixture registers");
         let evidence = exact_evidence();
         let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),

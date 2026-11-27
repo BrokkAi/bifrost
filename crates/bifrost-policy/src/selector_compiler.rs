@@ -1,4 +1,5 @@
 use brokk_bifrost_analysis::analyzer::store::cache_budget::RetainedHeap;
+use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range as ByteRange;
@@ -33,7 +34,7 @@ use brokk_bifrost_analysis::analyzer::structural::OccurrenceRole;
 use brokk_bifrost_analysis::analyzer::usages::call_relations::CallTargetOutcomeCache;
 use brokk_bifrost_analysis::analyzer::usages::effects::EffectCoverage;
 use brokk_bifrost_analysis::analyzer::{
-    ProjectFile, Range, ReadKey, ReadLedger, WorkspaceAnalyzer,
+    Language, ProjectFile, Range, ReadKey, ReadLedger, WorkspaceAnalyzer,
 };
 use brokk_bifrost_analysis::path_utils::rel_path_string;
 use brokk_bifrost_rql::PlanWidenDetail;
@@ -45,7 +46,8 @@ use brokk_bifrost_rql::structural::search::{
     UnitExecutionResult, UnitRowItemTerminal,
     execute_code_query_selector_rows as execute_code_query_detailed_eager_index_workspace_with_semantic_receipt,
     execute_code_query_selector_rows_with_row_family_session as execute_code_query_detailed_eager_index_workspace_with_semantic_receipt_and_row_family_session,
-    execute_code_query_selector_unit, merge_unit_rows_in_scope, plan_seed_files,
+    execute_code_query_selector_unit, merge_unit_rows_in_scope, plan_refused_source_gaps,
+    plan_seed_files,
 };
 use brokk_bifrost_rql::structural::search::{
     SelectorQueryResult as CodeQueryResult, SelectorResultItem as CodeQueryResultItem,
@@ -1786,6 +1788,15 @@ fn usable_taint_row(
                 && value.port_id.is_some()
                 && evidence.decorated_parameter.is_some()
         }
+        // C# can prove a precise field-write endpoint even when compilation
+        // membership is open (#13133). The row identifies that assignment and
+        // member independently of the rest of the query.
+        CodeQueryResultValue::FieldWriteValue { value } => {
+            value.language == Language::CSharp.config_label()
+                && value.proof == "precise"
+                && value.completeness == "complete"
+                && value.coverage == "exhaustive"
+        }
         CodeQueryResultValue::RuntimeKeyedReadValue { value } => {
             !value.terminal && evidence.runtime_keyed_read.is_some()
         }
@@ -2343,6 +2354,7 @@ pub(super) struct PolicySelectorSession<'a> {
     /// answer over the whole workspace, because those answers are what make a
     /// finding in an unedited file change.
     execution_scope: CodeQueryExecutionScope<'a>,
+    memory_budget: Arc<ExecutionMemoryBudget>,
     /// Exact Rust call-target outcomes shared by selector scans in this
     /// compilation. The cache is bounded by the files and call sites the
     /// compilation actually queries and is dropped with the session.
@@ -2467,6 +2479,7 @@ impl<'a> PolicySelectorSession<'a> {
             .max(workspace.project_file_count());
         let call_target_outcomes =
             CallTargetOutcomeCache::for_policy_compilation(workspace.analyzer());
+        let memory_budget = crate::evaluator::policy_memory_budget(query_limits.max_pipeline_bytes);
         Self {
             #[cfg(all(test, feature = "test-support"))]
             binding_candidate_probe: Default::default(),
@@ -2481,7 +2494,10 @@ impl<'a> PolicySelectorSession<'a> {
             max_selector_results,
             cancellation,
             refusal_subject_limit: execution_scope.refusal_subject_limit(),
-            execution_scope: execution_scope.with_depth_bound_status(false),
+            execution_scope: execution_scope
+                .with_execution_memory_budget(Arc::clone(&memory_budget))
+                .with_depth_bound_status(false),
+            memory_budget,
             call_target_outcomes,
             units: None,
             semantic_budget: SemanticBudget::new(semantic_resident_limits(query_limits.semantic))
@@ -2930,7 +2946,7 @@ impl<'a> PolicySelectorSession<'a> {
         if let Err(error) = crate::locator::resolve_query_locators(
             &mut bound_query,
             &mut Vec::new(),
-            crate::locator::LocatorResolution::Analyzer(self.workspace.analyzer()),
+            crate::locator::LocatorResolution::analyzer_only(self.workspace.analyzer()),
         ) {
             if !crate::locator::is_qualified_locator_code(error.diagnostic.code) {
                 return Err(PolicySelectorSessionError::Provider(error.to_string()));
@@ -3224,7 +3240,7 @@ impl<'a> PolicySelectorSession<'a> {
             if let Err(error) = crate::locator::resolve_query_locators(
                 &mut query,
                 &mut Vec::new(),
-                crate::locator::LocatorResolution::Analyzer(self.workspace.analyzer()),
+                crate::locator::LocatorResolution::analyzer_only(self.workspace.analyzer()),
             ) {
                 if !crate::locator::is_qualified_locator_code(error.diagnostic.code) {
                     return Err(PolicySelectorSessionError::Provider(error.to_string()));
@@ -3297,13 +3313,15 @@ impl<'a> PolicySelectorSession<'a> {
         incremental: &'a PolicyIncrementalContext<'a>,
         budget: &'a crate::budget::PolicyBudget,
     ) {
-        self.units = Some(SelectorUnits::new(
+        let mut units = SelectorUnits::new(
             policy,
             incremental,
             budget,
             self.workspace,
             &self.flow_state,
-        ));
+        );
+        units.reuse = units.reuse.with_memory_budget(self.memory_budget.clone());
+        self.units = Some(units);
     }
 
     /// The keys this compile decided about and what it did with them.
@@ -3445,6 +3463,7 @@ impl<'a> PolicySelectorSession<'a> {
         go_method_value_specs: &[GoBoundMethodValueSeedSpec],
     ) -> Result<Vec<PolicySelectedSite>, PolicySelectorSessionError> {
         self.selector_scans = self.selector_scans.saturating_add(1);
+        self.refuse_refused_source_scope(selector, query)?;
         let seed_files = units.enumerate(query, selector.path.as_str())?;
         let set_source = matches!(query.plan.source, CodeQueryPlanSource::Set { .. });
         let mut products = Vec::with_capacity(seed_files.len());
@@ -3452,12 +3471,13 @@ impl<'a> PolicySelectorSession<'a> {
         let mut withheld = false;
         for (index, file) in seed_files.iter().enumerate() {
             let rows = match units.published(index)? {
-                Some(product) => {
+                Some(mut product) => {
                     // The unit's own execution moved the compile's shared
                     // semantic ledgers, and reusing it must move them the same
                     // way or the next unit would run under an allowance no
                     // whole compile would have given it.
-                    self.charge_stored_selector_work(&product)?;
+                    self.charge_stored_selector_work(&mut product)?;
+                    units.attempt.reused();
                     if !set_source {
                         selected.extend(units.sites(&product)?);
                     }
@@ -3512,6 +3532,7 @@ impl<'a> PolicySelectorSession<'a> {
         undecided: &mut Vec<UndecidedCandidate>,
     ) -> Result<Vec<PolicySelectedSite>, PolicySelectorSessionError> {
         self.selector_scans = self.selector_scans.saturating_add(1);
+        self.refuse_refused_source_scope(selector, query)?;
         let seed_files = units.enumerate(query, selector.path.as_str())?;
         let set_source = matches!(query.plan.source, CodeQueryPlanSource::Set { .. });
         assert!(!set_source, "only acquisition subjects withhold units");
@@ -3520,8 +3541,9 @@ impl<'a> PolicySelectorSession<'a> {
         let mut withheld = false;
         for (index, file) in seed_files.iter().enumerate() {
             let rows = match units.published(index)? {
-                Some(product) => {
-                    self.charge_stored_selector_work(&product)?;
+                Some(mut product) => {
+                    self.charge_stored_selector_work(&mut product)?;
+                    units.attempt.reused();
                     selected.extend(units.sites(&product)?);
                     product.rows
                 }
@@ -3570,6 +3592,70 @@ impl<'a> PolicySelectorSession<'a> {
         )
     }
 
+    /// Refuse a sliced selector whose scope holds a source that admission
+    /// refused (#14646), exactly as `selected_sites` refuses the whole
+    /// execution, which reports those files as `source_admission_refused`.
+    /// The units never see the refusal: it is a workspace inventory (see
+    /// `plan_refused_source_gaps`), so the coordinator refuses before keying
+    /// any unit.
+    fn refuse_refused_source_scope(
+        &self,
+        selector: &ResolvedPolicySelector,
+        query: &CodeQuery,
+    ) -> Result<(), PolicySelectorSessionError> {
+        let gaps = plan_refused_source_gaps(
+            self.workspace.analyzer(),
+            &query.plan,
+            |_| true,
+            Some(self.cancellation),
+        );
+        if gaps.diagnostics.is_empty() && !gaps.cancelled {
+            return Ok(());
+        }
+        let gaps = gaps.diagnostics;
+        // The whole execution observes an expired deadline before it reports
+        // coverage; the refusal must not record an expired selector as a
+        // finished, merely incomplete one.
+        if self.cancellation.is_cancelled() {
+            self.workspace.analyzer().mark_execution_dependent();
+            return Err(PolicySelectorSessionError::Incomplete {
+                reuse: ReuseVerdict::ExecutionDependent(ExecutionCause::Other),
+                completion: CodeQueryCompletion::Cancelled,
+                detail: format!("selector `{}` was cancelled", selector.path),
+            });
+        }
+        // Bounded like every selector refusal detail: whole items within the
+        // report's prose limit, with exact omitted counts beyond it. The items
+        // format lazily, so many refusals cost no workspace-sized string.
+        struct Gap<'a>(&'a brokk_bifrost_rql::structural::CodeQueryDiagnostic);
+        impl std::fmt::Debug for Gap<'_> {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(formatter, "{}: {}", self.0.code.as_str(), self.0.message)
+            }
+        }
+        struct Gaps<'a>(&'a [brokk_bifrost_rql::structural::CodeQueryDiagnostic]);
+        impl std::fmt::Display for Gaps<'_> {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                for (index, gap) in self.0.iter().enumerate() {
+                    if index > 0 {
+                        formatter.write_str("; ")?;
+                    }
+                    write!(formatter, "{:?}", Gap(gap))?;
+                }
+                Ok(())
+            }
+        }
+        Err(PolicySelectorSessionError::Incomplete {
+            reuse: ReuseVerdict::Content,
+            completion: brokk_bifrost_rql::structural::code_query_completion(false, &gaps),
+            detail: brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                format_args!("`{}` ({})", selector.path, Gaps(&gaps)),
+                format_args!("`{}`", selector.path),
+                gaps.iter().map(Gap),
+            ),
+        })
+    }
+
     /// Merge one sliced compile's units into the vector a whole execution
     /// would have produced, and project the sites of a set-source compile.
     #[allow(clippy::too_many_arguments)]
@@ -3588,7 +3674,9 @@ impl<'a> PolicySelectorSession<'a> {
         let merged = merge_unit_rows_in_scope(
             query,
             products,
-            CodeQueryExecutionScope::whole_workspace().with_depth_bound_status(false),
+            CodeQueryExecutionScope::whole_workspace()
+                .with_execution_memory_budget(self.memory_budget.clone())
+                .with_depth_bound_status(false),
         );
         // Every cumulative cap the whole execution enforces, summed over the
         // units. Reaching one means the whole execution might have truncated
@@ -3664,21 +3752,25 @@ impl<'a> PolicySelectorSession<'a> {
         Ok(selected)
     }
 
-    /// Run one seed file's execution of one selector, and read its sites.
-    fn execute_selector_unit(
-        &mut self,
+    /// Execute only the selector RQL unit and keep its large result boxed so
+    /// unoptimized (`dev`) frames do not duplicate `SelectorUnitExecution` or
+    /// retain post-processing locals on the 2 MiB test-thread stack while the
+    /// query recurses into resolution and SQLite.
+    #[inline(never)]
+    fn run_selector_unit_query(
+        &self,
         units: &SelectorUnits<'_>,
         selector: &ResolvedPolicySelector,
         query: &CodeQuery,
         file: &ProjectFile,
-        go_method_value_specs: &[GoBoundMethodValueSeedSpec],
-    ) -> Result<SelectorUnitRun, PolicySelectorSessionError> {
-        let query_limits = self.remaining_query_limits()?;
+        query_limits: CodeQueryExecutionLimits,
+    ) -> (
+        Box<brokk_bifrost_rql::structural::SelectorUnitExecution>,
+        Option<Vec<ReadKey>>,
+        std::time::Duration,
+    ) {
         let artifact_leases = self.artifact_leases.snapshot();
-        let semantic_before = self.semantic_budget.replay_snapshot();
-        let refusals_before = self.semantic_budget.refusal_count();
-        let execution_before = self.semantic_execution_budget.work();
-        let (executed, mut reads, elapsed, _) = recompute_unit_judged(
+        let (executed, reads, elapsed, _) = recompute_unit_judged(
             self.workspace.analyzer(),
             Some(self.cancellation),
             || {
@@ -3690,7 +3782,7 @@ impl<'a> PolicySelectorSession<'a> {
                 )
             },
             || {
-                let executed = execute_code_query_selector_unit(
+                let executed = Box::new(execute_code_query_selector_unit(
                     self.workspace,
                     &self.flow_state,
                     query,
@@ -3704,14 +3796,64 @@ impl<'a> PolicySelectorSession<'a> {
                         std::slice::from_ref(file),
                         &units.workspace_files,
                     )
+                    .with_execution_memory_budget(Arc::clone(&self.memory_budget))
                     .with_refusal_subject_limit(self.refusal_subject_limit)
                     .with_depth_bound_status(false)
                     .with_optional_shared_call_target_outcomes(self.call_target_outcomes.as_ref()),
-                );
+                ));
                 let verdict = executed.detailed.reuse;
                 (executed, verdict)
             },
         );
+        (executed, reads, elapsed)
+    }
+
+    /// Run one seed file's execution of one selector, and read its sites.
+    fn execute_selector_unit(
+        &mut self,
+        units: &SelectorUnits<'_>,
+        selector: &ResolvedPolicySelector,
+        query: &CodeQuery,
+        file: &ProjectFile,
+        go_method_value_specs: &[GoBoundMethodValueSeedSpec],
+    ) -> Result<SelectorUnitRun, PolicySelectorSessionError> {
+        let query_limits = self.remaining_query_limits()?;
+        let semantic_before = self.semantic_budget.replay_snapshot();
+        let refusals_before = self.semantic_budget.refusal_count();
+        let execution_before = self.semantic_execution_budget.work();
+        let (executed, reads, elapsed) =
+            self.run_selector_unit_query(units, selector, query, file, query_limits);
+        self.finish_selector_unit(
+            units,
+            selector,
+            query,
+            file,
+            go_method_value_specs,
+            semantic_before,
+            refusals_before,
+            execution_before,
+            executed,
+            reads,
+            elapsed,
+        )
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn finish_selector_unit(
+        &mut self,
+        units: &SelectorUnits<'_>,
+        selector: &ResolvedPolicySelector,
+        query: &CodeQuery,
+        file: &ProjectFile,
+        go_method_value_specs: &[GoBoundMethodValueSeedSpec],
+        semantic_before: brokk_bifrost_analysis::analyzer::semantic::SemanticBudgetReplaySnapshot,
+        refusals_before: usize,
+        execution_before: brokk_bifrost_analysis::analyzer::semantic::SemanticExecutionWork,
+        executed: Box<brokk_bifrost_rql::structural::SelectorUnitExecution>,
+        mut reads: Option<Vec<ReadKey>>,
+        elapsed: std::time::Duration,
+    ) -> Result<SelectorUnitRun, PolicySelectorSessionError> {
         units.reuse.record_recompute(elapsed);
         let mut detailed = executed.detailed;
         let mut rows = executed.unit;
@@ -3732,6 +3874,8 @@ impl<'a> PolicySelectorSession<'a> {
         // A unit that did not complete is not a partition of a complete
         // execution, whatever it selected.
         if !complete {
+            drop(detailed);
+            rows.release_selector_detail_charge();
             return Ok(SelectorUnitRun::Incomplete(Box::new(rows)));
         }
         // The allocations this unit retained cannot be reproduced from a
@@ -3742,6 +3886,7 @@ impl<'a> PolicySelectorSession<'a> {
             .is_some_and(|charge| !charge.is_empty());
         let set_source = matches!(query.plan.source, CodeQueryPlanSource::Set { .. });
         let (mut sites, artifact_charge) = if set_source {
+            drop(detailed);
             (Vec::new(), artifact_charge)
         } else {
             self.selected_sites(
@@ -3756,6 +3901,7 @@ impl<'a> PolicySelectorSession<'a> {
                 },
             )?
         };
+        rows.release_selector_detail_charge();
         if let Some(artifact_charge) = artifact_charge {
             let retained_before = self.artifact_leases.len();
             self.apply_artifact_charge(
@@ -3997,8 +4143,26 @@ impl<'a> PolicySelectorSession<'a> {
     /// semantic lane, which can only widen more often, never less.
     fn charge_stored_selector_work(
         &mut self,
-        product: &SelectorProduct,
+        product: &mut SelectorProduct,
     ) -> Result<(), PolicySelectorSessionError> {
+        if !super::unit_execution::unit_byte_grant_fits(
+            &self.memory_budget,
+            self.query_limits.max_pipeline_bytes,
+            product.rows.budgeted_work.peak_tracked_bytes,
+        ) {
+            return Err(PolicySelectorSessionError::Widen(
+                WidenReason::MergedLimitReached,
+            ));
+        }
+        if product.rows.memory_reservation.is_none() {
+            product.rows.memory_reservation = Some(
+                super::unit_execution::reserve_unit_rows(
+                    &product.rows.rows,
+                    self.memory_budget.clone(),
+                )
+                .map_err(PolicySelectorSessionError::Widen)?,
+            );
+        }
         if self
             .semantic_budget
             .replay_product(product.semantic)
@@ -4138,6 +4302,7 @@ impl<'a> PolicySelectorSession<'a> {
         use candidate_enumeration::{
             CompleteStructuralCandidateEnumeration, WhitelistedCallSelector,
         };
+        let scope = scope.with_execution_memory_budget(Arc::clone(&self.memory_budget));
         let Some(selector) = WhitelistedCallSelector::check(query) else {
             return Ok(None);
         };
@@ -4252,7 +4417,7 @@ impl<'a> PolicySelectorSession<'a> {
             &self.semantic_budget,
             &self.semantic_execution_budget,
             artifact_leases,
-            scope.with_refusal_subject_limit(self.refusal_subject_limit).with_depth_bound_status(false).with_optional_shared_call_target_outcomes(self.call_target_outcomes.as_ref()),
+            scope.with_execution_memory_budget(Arc::clone(&self.memory_budget)).with_refusal_subject_limit(self.refusal_subject_limit).with_depth_bound_status(false).with_optional_shared_call_target_outcomes(self.call_target_outcomes.as_ref()),
             &mut self.row_family_session,
         );
         let semantic_receipt = detailed.take_semantic_receipt();
@@ -5700,6 +5865,7 @@ impl<'a> PolicySelectorSession<'a> {
             max_call_scanned_files: self.query_limits.max_call_scanned_files,
             max_call_scanned_source_bytes: self.query_limits.max_call_scanned_source_bytes,
             max_pipeline_rows: self.query_limits.max_pipeline_rows,
+            max_pipeline_bytes: self.query_limits.max_pipeline_bytes,
             semantic,
             typestate: self.query_limits.typestate,
             value_flow: self.query_limits.value_flow,
@@ -6515,7 +6681,8 @@ impl<'a> SelectorUnits<'a> {
         let selector = StableDigest::sha256(selector_path);
         self.current = Vec::with_capacity(seed_files.len());
         for file in &seed_files {
-            let language = language_for_file(file);
+            let language =
+                brokk_bifrost_analysis::analyzer::languages::analyzed_file_language(file);
             let rel_path = rel_path_string(file);
             let Some(blob) = self.incremental.changed().head_blob(language, &rel_path) else {
                 // Without the blob this path resolves to there is no content
@@ -6554,7 +6721,6 @@ impl<'a> SelectorUnits<'a> {
             .map_err(PolicySelectorSessionError::Widen)?
         {
             Some(product) => {
-                self.attempt.reused();
                 // One key names one product shape; anything else is a store
                 // that answered a different question.
                 let product = product
@@ -6632,6 +6798,7 @@ impl<'a> SelectorUnits<'a> {
             self.current[index].clone(),
             PolicyUnitProduct::Selector(Box::new(executed.product.clone())),
             reads,
+            None,
         );
     }
 
@@ -8355,6 +8522,7 @@ mod tests {
             &catalog,
             None,
             &SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
@@ -8399,7 +8567,7 @@ mod tests {
         crate::locator::resolve_query_locators(
             &mut query,
             &mut Vec::new(),
-            crate::locator::LocatorResolution::Analyzer(workspace.analyzer()),
+            crate::locator::LocatorResolution::analyzer_only(workspace.analyzer()),
         )
         .unwrap();
         let mut default_session = PolicySelectorSession::new(
@@ -9093,6 +9261,67 @@ mod tests {
             "the rows keep their own proof"
         );
         drop(enclosing);
+    }
+
+    #[test]
+    #[hardwon("#15244: persisted selector replay bypassed the execution peak byte grant")]
+    fn stored_selector_unit_checks_peak_before_charging_its_rows() {
+        let (_directory, workspace) = one_file_workspace();
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let cancellation = CancellationToken::default();
+        let query = CodeQuery::from_sexp("(language go (function))").unwrap();
+        let limits = PolicyBudget::default().query_limits();
+        let rows = brokk_bifrost_rql::structural::search::execute_code_query_unit_only_in_scope(
+            workspace.analyzer(),
+            &flow,
+            Some(&workspace),
+            &query,
+            limits,
+            None,
+            CodeQueryExecutionScope::whole_workspace(),
+        );
+        assert_eq!(rows.rows.len(), 3);
+        let peak = rows.budgeted_work.peak_tracked_bytes;
+        assert!(peak > 0);
+        let persisted = serde_json::to_string(&SelectorProduct {
+            rows,
+            sites: Vec::new(),
+            semantic: Default::default(),
+            materialized_files: 0,
+            traversal_steps: 0,
+        })
+        .unwrap();
+
+        for grant in [peak - 1, peak] {
+            let mut session = PolicySelectorSession::new(
+                &workspace,
+                &flow,
+                "taint",
+                CodeQueryExecutionLimits {
+                    max_pipeline_bytes: grant,
+                    ..limits
+                },
+                16,
+                &cancellation,
+                CodeQueryExecutionScope::whole_workspace(),
+            );
+            let mut product: SelectorProduct = serde_json::from_str(&persisted).unwrap();
+            assert_eq!(product.rows.budgeted_work.peak_tracked_bytes, peak);
+            let admitted = session.charge_stored_selector_work(&mut product);
+            if grant < peak {
+                assert!(matches!(
+                    admitted,
+                    Err(PolicySelectorSessionError::Widen(
+                        WidenReason::MergedLimitReached
+                    ))
+                ));
+                assert!(product.rows.memory_reservation.is_none());
+                assert_eq!(session.memory_budget.local_live_bytes(), 0);
+            } else {
+                admitted.unwrap();
+                assert!(product.rows.memory_reservation.is_some());
+            }
+        }
     }
 
     #[test]
@@ -9807,6 +10036,7 @@ func inspect(item resource, callback callbacks, unknown unknownpkg.Resource) {
             &catalog,
             None,
             &SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: env!("CARGO_PKG_VERSION")

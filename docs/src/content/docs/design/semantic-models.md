@@ -339,7 +339,11 @@ known plain pin first matches target-free packs strictly, retaining exact versio
 evidence. Target-bound packs require a configured Cargo `build.target` or a full
 toolchain name with a known host suffix for exact activation. Approximate fallback
 for a known pin is limited to an otherwise matching selector with a missing
-target; version or explicit target mismatches remain refused. The analyzer's own build target is not toolchain evidence.
+target; an explicit target mismatch remains refused. A readable toolchain file
+that pins a release other than the pack's (another stable, beta or nightly, or
+a floating channel) binds the pack approximately, adds no dependency row and
+reports complete discovery; an unreadable file, an unknown host suffix, a legacy
+`rust-toolchain` file or a `path` toolchain stays refused. The analyzer's own build target is not toolchain evidence.
 Multiple configured targets cannot share exact target-bound activation in one
 workspace-wide overlay. A single explicit target is exact when it equals the
 known host, or when a census of all indexed Rust units proves there are no host
@@ -356,14 +360,25 @@ Exact identity reflects the acquired workspace, ancestor and Cargo-home layers,
 including canonically contained includes. User build-process overrides remain
 unobserved; server environment facts do not establish the caller's build shell.
 Shared activation chooses the newest available `bifrost.rust-stdlib`
-pack by semantic pack version, retaining engine compatibility and review
-controls. It records `approximate` in activation provenance and policy runs
-publish an advisory naming the selected pack and version. This does not supply
-an observed compiler version or artifact digest, or certify a complete exact
-dependency boundary. Approximate activation never certifies exact callable-family
-completeness or verified generated origin. The existing distributed approximate
-artifact hold remains in effect. A declared toolchain pin that
-does not match a pack never falls back to approximate activation.
+pack by semantic pack version, retaining engine compatibility, verified
+first-party host approval, and workspace review controls. An unapproved
+review-required standard-library pack named by an approximate expectation stays
+dormant and reports `ReviewRequired`, never `Missing`, while unrequested
+language-wide optional packs remain silent. Selection records `approximate` and
+its typed approximation reasons (`StdlibReleaseDiffers` for another pinned
+release, distinct from `ToolchainVersionUnknown` and exact activation) in
+activation provenance, and both activation explanations and policy advisories
+name the workspace's pinned release and the selected pack's extraction release.
+Activation is complete for an approximate standard-library expectation only
+when the requested pack is actually selected; a declared matching expectation
+can still satisfy completeness through strict target-free selection. This does
+not supply an observed compiler version or artifact digest, or certify a
+complete exact dependency boundary. Approximate activation never certifies exact
+callable-family completeness or verified generated origin. Declared standard
+crate roots (`std`, `core`, `alloc`), selected prelude/derive boundaries, and
+bounded raw Cargo declaration aliases keep their boundary identity without
+relying on discovery truncation. The existing distributed approximate artifact
+hold remains in effect.
 
 A rustdoc document names other documents' items by ID, and an ID with no
 declaration mapping projects to Unknown rather than binding by spelling.
@@ -409,7 +424,7 @@ A change to the workspace's file set is allowed only when no added or removed pa
 
 An ecosystem that cannot be verified is rediscovered on its own, without touching the evidence or active models of the ecosystems that were carried. Discovery that reads process output or walks an external cache cannot be verified, nor can discovery that reported a diagnostic.
 
-Incompleteness that the recorded inputs determine is carried with its truncated flag, so the warm answer equals the cold one. An approximate standard library chosen because no toolchain is pinned is one example: the recorded absent toolchain files pin it.
+Incompleteness that the recorded inputs determine is carried with its truncated flag, so the warm answer equals the cold one. An approximate standard library does not make discovery incomplete, so it adds no truncation of its own; the recorded toolchain probes still pin the expectation.
 
 When a language's own reconcile has already run discovery for an update, activation consumes that captured result instead of running discovery again.
 

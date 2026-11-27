@@ -1664,6 +1664,7 @@ fn prepare_python(
     .map_err(|error| format!("build staged Python workspace: {error}"))?;
 
     let request = SemanticModelActivationRequest {
+        release_selection: Default::default(),
         host_activation:
             brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
         approximate_standard_libraries: Vec::new(),
@@ -2476,6 +2477,7 @@ fn prepare_java(
         activated_pack_ids.push(pack.pack_id);
     }
     let request = SemanticModelActivationRequest {
+        release_selection: Default::default(),
         host_activation:
             brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
         approximate_standard_libraries: Vec::new(),
@@ -3407,6 +3409,7 @@ mod tests {
                 .expect("build ephemeral workspace");
         let cancellation = CancellationToken::new();
         let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),

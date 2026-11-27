@@ -1984,6 +1984,103 @@ fn replay_occurrence(
     }
 }
 
+#[brokk_bifrost_test_macros::hardwon(
+    "#15052: replay must retain row-file identity for group and anti-join keys"
+)]
+#[test]
+fn replay_keeps_row_file_scoped_group_and_anti_join_keys_separate() {
+    use crate::relational::*;
+    let mut plan = replay_ir_plan(IrJoinKind::Anti);
+    // Join and group on Occurrence.ast_id, which is naturally RowFile-scoped.
+    let IrRelationOp::Join { on, .. } = &mut plan.relations[2].op else {
+        panic!("join")
+    };
+    *on = vec![IrEquiKey {
+        left: IrColumn::new("read", "ast_id"),
+        right: IrColumn::new("other", "ast_id"),
+    }];
+    let agg_outputs: Vec<_> = {
+        let IrRelationOp::Group { by, aggregates, .. } = &mut plan.relations[3].op else {
+            panic!("group")
+        };
+        *by = vec![IrColumn::new("read", "ast_id")];
+        aggregates.iter().map(|agg| agg.output.clone()).collect()
+    };
+    let key_field = plan.relations[2]
+        .schema
+        .field(&IrColumn::new("read", "ast_id"))
+        .expect("ast_id field")
+        .clone();
+    let agg_fields: Vec<_> = plan.relations[3]
+        .schema
+        .fields()
+        .iter()
+        .filter(|field| agg_outputs.contains(&field.column))
+        .cloned()
+        .collect();
+    plan.relations[3].schema =
+        IrSchema::new(std::iter::once(key_field).chain(agg_fields).collect());
+    validate_plan_ir(&plan).unwrap();
+
+    // Candidate in a.py has ast_id="same". The right anti-join source returns a
+    // row with the same ast_id in b.py (plus incomplete right coverage); b.py
+    // must NOT match a.py's anti-join or trigger the anti-join coverage override.
+    // The peer source returns both a.py and b.py with ast_id="same"; group
+    // replay must keep only a.py's peer (count=1, not 2).
+    let replay = replay_candidate_ir(
+        &plan,
+        ReplayInput {
+            rows: vec![replay_occurrence("a.py", "same", "value_reference")],
+            coverage: RelationCoverage::exhaustive(),
+        },
+        &[0],
+        &mut |binding, _| {
+            if binding.as_str() == "read" {
+                Ok(ReplayInput {
+                    rows: vec![
+                        replay_occurrence("a.py", "same", "value_reference"),
+                        replay_occurrence("b.py", "same", "value_reference"),
+                    ],
+                    coverage: RelationCoverage::exhaustive(),
+                })
+            } else {
+                Ok(ReplayInput {
+                    rows: vec![replay_occurrence("b.py", "same", "declaration_name")],
+                    coverage: RelationCoverage::incomplete(vec![
+                        PolicyIncompleteReason::CapabilityIncomplete,
+                    ]),
+                })
+            }
+        },
+        None,
+    )
+    .unwrap();
+    let anti = replay
+        .observations
+        .iter()
+        .find(|observation| observation.label == "anti_join")
+        .expect("anti_join observation");
+    assert_eq!(
+        anti.outcome,
+        ExplanationOutcome::Unknown,
+        "b.py right row must not satisfy a.py's anti-join: {anti:#?}"
+    );
+    assert!(
+        anti.actual.contains("matching row absent")
+            && anti.actual.contains("candidate output retained"),
+        "{anti:#?}"
+    );
+    let group = replay
+        .observations
+        .iter()
+        .find(|observation| observation.label.starts_with("group:"))
+        .expect("group observation");
+    assert!(
+        group.actual.contains("aggregate Some(Integer(1))"),
+        "group replay must not pool b.py's row into a.py's group: {group:#?}"
+    );
+}
+
 #[test]
 fn why_not_ir_replays_each_join_kind_and_absence_coverage() {
     use crate::relational::*;

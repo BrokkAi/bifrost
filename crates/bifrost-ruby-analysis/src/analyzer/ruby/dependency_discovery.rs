@@ -9,16 +9,18 @@ use brokk_bifrost_core::analyzer::canonical_hash::is_lower_sha256;
 use brokk_bifrost_analysis::analyzer::dependency_support::cancelled_dependency_evidence_diagnostic;
 
 use brokk_bifrost_analysis::analyzer::dependency_support::dependency_diagnostic as diagnostic;
+use brokk_bifrost_analysis::analyzer::dependency_support::recorded_reads_diagnostic;
 
 use brokk_bifrost_analysis::analyzer::dependency_support::dependency_provenance_entry as provenance_entry;
 
 use brokk_bifrost_analysis::analyzer::dependency_support::{
     declare_external_discovery_reads_complete, read_external_evidence_file_with_budget,
-    refuse_external_discovery_reads, report_external_discovery_read,
+    refuse_external_discovery_reads, report_external_discovery_read, report_path_observation,
 };
 
 use brokk_bifrost_analysis::analyzer::semantic_model::{
-    ExternalDiscoveryRead, UnverifiableDiscoveryRead,
+    ExternalDiscoveryRead, PathObservationOp, UnverifiableDiscoveryRead, canonicalize_observation,
+    stat_observation,
 };
 
 use brokk_bifrost_analysis::analyzer::dependency_support::require_non_empty_evidence_field;
@@ -289,7 +291,10 @@ fn bundler_lock_activation_rows(
     let mut rows = Vec::new();
     for (gem, versions) in by_gem {
         if versions.len() > 1 {
-            diagnostics.push(diagnostic(
+            // Recorded reads: decided solely from selected Gemfile.lock/gems.locked
+            // project snapshots; any prior gem's vendored archive probe records its
+            // own external reads or refuses carry.
+            diagnostics.push(recorded_reads_diagnostic(
                 "ruby.lockfile.ambiguous_activation",
                 None,
                 format!(
@@ -520,7 +525,13 @@ fn vendored_gem_archive(
                     ),
                 ));
             }
-            let canonical = path.canonicalize().map_err(|error| {
+            let canonical = path.canonicalize();
+            report_path_observation(
+                &path,
+                PathObservationOp::Canonicalize,
+                &canonicalize_observation(&canonical),
+            );
+            let canonical = canonical.map_err(|error| {
                 diagnostic(
                     "ruby.vendored.archive",
                     Some(&path),
@@ -541,31 +552,6 @@ fn vendored_gem_archive(
     Ok(None)
 }
 
-/// The Ruby discovery diagnostics that are a function of the reads discovery
-/// records, so a discovery reporting only these can carry (#13517). An
-/// allow-list: every other kind refuses.
-///
-/// These are the kinds `resolve_evidence` returns before it touches the
-/// approved archive roots or any gem archive: pure checks of the configured
-/// evidence, and checks of the `Gemfile.lock` bytes read through
-/// `read_external_evidence_file_with_budget` (a file read with its content
-/// digest). Every later kind (`gem_not_locked`, the source and checksum
-/// mismatches, `duplicate_gem`, and `empty_field`, which a later per-gem check
-/// also uses) is reached only after `canonicalize` and `is_dir` calls on the
-/// archive roots that record nothing, so it is not a function of recorded
-/// reads. The archive root and gem archive kinds probe the filesystem directly.
-pub(crate) fn diagnostic_follows_recorded_reads(code: &str) -> bool {
-    matches!(
-        code,
-        "ruby.evidence.missing_archive_roots"
-            | "ruby.evidence.invalid_lockfile_digest"
-            | "ruby.evidence.lockfile_digest_mismatch"
-            | "ruby.evidence.lockfile_encoding"
-            | "ruby.evidence.platform_not_locked"
-            | "ruby.evidence.ruby_version_mismatch"
-    )
-}
-
 fn resolve_evidence(
     evidence: &RubyDependencyApiEvidence,
     limits: &DependencyPackLimits,
@@ -575,14 +561,16 @@ fn resolve_evidence(
     require_non_empty("ruby_version", &evidence.ruby_version)?;
     require_non_empty("platform", &evidence.platform)?;
     if !is_lower_sha256(&evidence.lockfile_sha256) {
-        return Err(diagnostic(
+        // Recorded reads: a check of the configured evidence alone, which carry compares.
+        return Err(recorded_reads_diagnostic(
             "ruby.evidence.invalid_lockfile_digest",
             Some(&evidence.lockfile_path),
             "Ruby dependency evidence lockfile digest must be lowercase SHA-256",
         ));
     }
     if evidence.approved_archive_roots.is_empty() {
-        return Err(diagnostic(
+        // Recorded reads: a check of the configured evidence alone, which carry compares.
+        return Err(recorded_reads_diagnostic(
             "ruby.evidence.missing_archive_roots",
             None,
             "Ruby dependency evidence must declare at least one approved archive root",
@@ -597,7 +585,9 @@ fn resolve_evidence(
         cancellation,
     )?;
     if lockfile.sha256() != evidence.lockfile_sha256 {
-        return Err(diagnostic(
+        // Recorded reads: decided from the configured evidence and the Gemfile.lock bytes
+        // read_external_evidence_file_with_budget recorded with their digest.
+        return Err(recorded_reads_diagnostic(
             "ruby.evidence.lockfile_digest_mismatch",
             Some(&evidence.lockfile_path),
             format!(
@@ -608,7 +598,9 @@ fn resolve_evidence(
         ));
     }
     let lockfile_source = std::str::from_utf8(lockfile.bytes()).map_err(|_| {
-        diagnostic(
+        // Recorded reads: decided from the configured evidence and the Gemfile.lock bytes
+        // read_external_evidence_file_with_budget recorded with their digest.
+        recorded_reads_diagnostic(
             "ruby.evidence.lockfile_encoding",
             Some(&evidence.lockfile_path),
             "Gemfile.lock must be valid UTF-8",
@@ -618,7 +610,9 @@ fn resolve_evidence(
     if !parsed_lockfile.platforms.iter().any(|platform| {
         *platform == evidence.platform || (*platform == "ruby" && evidence.platform == "ruby")
     }) {
-        return Err(diagnostic(
+        // Recorded reads: decided from the configured evidence and the Gemfile.lock bytes
+        // read_external_evidence_file_with_budget recorded with their digest.
+        return Err(recorded_reads_diagnostic(
             "ruby.evidence.platform_not_locked",
             Some(&evidence.lockfile_path),
             format!(
@@ -635,7 +629,9 @@ fn resolve_evidence(
                 .strip_prefix(configured)
                 .is_some_and(|suffix| suffix.starts_with('p'))
         {
-            return Err(diagnostic(
+            // Recorded reads: decided from the configured evidence and the Gemfile.lock bytes
+            // read_external_evidence_file_with_budget recorded with their digest.
+            return Err(recorded_reads_diagnostic(
                 "ruby.evidence.ruby_version_mismatch",
                 Some(&evidence.lockfile_path),
                 format!(
@@ -646,11 +642,20 @@ fn resolve_evidence(
         }
     }
 
+    // Record every approved archive-root canonicalization and directory stat so
+    // a carried discovery invalidates if an approved root disappears or changes
+    // kind. Diagnostics emitted from here on remain `Unrecorded`.
     let approved_roots = evidence
         .approved_archive_roots
         .iter()
         .map(|root| {
-            root.canonicalize().map_err(|error| {
+            let canonical = root.canonicalize();
+            report_path_observation(
+                root,
+                PathObservationOp::Canonicalize,
+                &canonicalize_observation(&canonical),
+            );
+            canonical.map_err(|error| {
                 diagnostic(
                     "ruby.evidence.archive_root",
                     Some(root),
@@ -666,7 +671,15 @@ fn resolve_evidence(
     {
         refuse_external_discovery_reads();
     }
-    if approved_roots.iter().any(|root| !root.is_dir()) {
+    let mut all_dirs = true;
+    for root in &approved_roots {
+        let metadata = std::fs::metadata(root);
+        report_path_observation(root, PathObservationOp::Stat, &stat_observation(&metadata));
+        if !metadata.is_ok_and(|metadata| metadata.is_dir()) {
+            all_dirs = false;
+        }
+    }
+    if !all_dirs {
         return Err(diagnostic(
             "ruby.evidence.archive_root_not_directory",
             None,
@@ -699,7 +712,13 @@ fn resolve_evidence(
             ));
         }
 
-        let canonical_archive = gem.gem_archive_path.canonicalize().map_err(|error| {
+        let canonical_archive = gem.gem_archive_path.canonicalize();
+        report_path_observation(
+            &gem.gem_archive_path,
+            PathObservationOp::Canonicalize,
+            &canonicalize_observation(&canonical_archive),
+        );
+        let canonical_archive = canonical_archive.map_err(|error| {
             diagnostic(
                 "ruby.evidence.gem_archive",
                 Some(&gem.gem_archive_path),
@@ -927,29 +946,70 @@ mod tests {
     use brokk_bifrost_core::analyzer::project::TestProject;
 
     #[test]
-    fn only_kinds_decided_before_the_archive_probes_follow_recorded_reads() {
-        for code in [
-            "ruby.evidence.missing_archive_roots",
-            "ruby.evidence.invalid_lockfile_digest",
-            "ruby.evidence.lockfile_digest_mismatch",
-            "ruby.evidence.lockfile_encoding",
-            "ruby.evidence.platform_not_locked",
-            "ruby.evidence.ruby_version_mismatch",
-        ] {
-            assert!(diagnostic_follows_recorded_reads(code), "{code}");
-        }
-        for code in [
-            "ruby.evidence.archive_root",
-            "ruby.evidence.archive_root_not_directory",
-            "ruby.evidence.gem_archive",
-            "ruby.evidence.gem_archive_not_file",
-            "ruby.evidence.gem_archive_outside_roots",
-            "ruby.evidence.gem_not_locked",
-            "ruby.evidence.empty_field",
-            "ruby.evidence.cancelled",
-            "a.kind.nobody.listed",
-        ] {
-            assert!(!diagnostic_follows_recorded_reads(code), "{code}");
+    fn only_diagnostics_decided_before_the_archive_probes_follow_recorded_reads() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::DiagnosticBasis;
+
+        type Edit = fn(&mut EvidenceFixture);
+        let cases: [(&str, DiagnosticBasis, Edit); 7] = [
+            (
+                "ruby.evidence.invalid_lockfile_digest",
+                DiagnosticBasis::RecordedReads,
+                |fixture| fixture.evidence().lockfile_sha256 = "not-a-digest".to_owned(),
+            ),
+            (
+                "ruby.evidence.missing_archive_roots",
+                DiagnosticBasis::RecordedReads,
+                |fixture| fixture.evidence().approved_archive_roots.clear(),
+            ),
+            (
+                "ruby.evidence.lockfile_digest_mismatch",
+                DiagnosticBasis::RecordedReads,
+                |fixture| fixture.evidence().lockfile_sha256 = "0".repeat(64),
+            ),
+            (
+                "ruby.evidence.lockfile_encoding",
+                DiagnosticBasis::RecordedReads,
+                |fixture| {
+                    let bytes = b"GEM\n\xff\n";
+                    fs::write(fixture.project.root().join("Gemfile.lock"), bytes).unwrap();
+                    fixture.evidence().lockfile_sha256 = sha256_hex(bytes);
+                },
+            ),
+            (
+                "ruby.evidence.platform_not_locked",
+                DiagnosticBasis::RecordedReads,
+                |fixture| fixture.evidence().platform = "x86_64-linux".to_owned(),
+            ),
+            (
+                "ruby.evidence.ruby_version_mismatch",
+                DiagnosticBasis::RecordedReads,
+                |fixture| fixture.evidence().ruby_version = "3.3.0".to_owned(),
+            ),
+            // Post-canonicalize archive-root diagnostics intentionally remain Unrecorded.
+            (
+                "ruby.evidence.archive_root",
+                DiagnosticBasis::Unrecorded,
+                |fixture| {
+                    fixture.evidence().approved_archive_roots =
+                        vec![PathBuf::from("vendor/missing")]
+                },
+            ),
+        ];
+        for (code, basis, edit) in cases {
+            let mut fixture = EvidenceFixture::new();
+            edit(&mut fixture);
+            let outcome = resolve_ruby_semantic_pack_dependencies(
+                &fixture.config,
+                &fixture.project,
+                &DependencyPackLimits::default(),
+                None,
+            );
+            let reported = outcome
+                .diagnostics
+                .iter()
+                .map(|diagnostic| (diagnostic.code.as_str(), diagnostic.basis()))
+                .collect::<Vec<_>>();
+            assert_eq!(reported, [(code, basis)], "{code}");
         }
     }
 
@@ -972,7 +1032,9 @@ mod tests {
         let (outcome, reads) = capture_external_discovery_reads(discover);
         assert!(outcome.complete, "{:?}", outcome.diagnostics);
         assert!(reads.complete);
-        assert_eq!(reads.keys.len(), 2);
+        // Lockfile File, approved archive root Canonicalize + Stat, and gem archive
+        // Canonicalize + File.
+        assert_eq!(reads.keys.len(), 5);
         assert!(reads.keys.iter().all(|key| key.still_matches()));
         fs::write(&fixture.archive, b"changed gem bytes").unwrap();
         assert!(reads.keys.iter().any(|key| !key.still_matches()));
@@ -1105,6 +1167,10 @@ mod tests {
     }
 
     impl EvidenceFixture {
+        fn evidence(&mut self) -> &mut RubyDependencyApiEvidence {
+            &mut self.config.dependency_api_evidence[0]
+        }
+
         fn new() -> Self {
             let temp = tempfile::tempdir().unwrap();
             // The reader refuses evidence keyed by a non-canonical path; on

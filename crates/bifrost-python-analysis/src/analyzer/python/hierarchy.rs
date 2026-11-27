@@ -177,9 +177,18 @@ impl PythonAnalyzer {
         self.hierarchy_stop_for_test = stop;
     }
 
+    /// Entries in this epoch's direct-ancestor memo, across model views.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn direct_ancestor_memo_entries_for_test(&self) -> u64 {
+        self.memos().direct_ancestors.account(|memo| {
+            memo.run_pending_tasks();
+            usize::try_from(memo.entry_count()).expect("entry count fits usize")
+        }) as u64
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn descendant_memo_entries_for_test(&self) -> u64 {
-        self.direct_descendant_index.read(
+        self.memos().direct_descendant_index.read(
             &memo_attribution(self),
             |(memo, _)| {
                 memo.run_pending_tasks();
@@ -1233,7 +1242,16 @@ impl brokk_bifrost_core::analyzer::capabilities::HierarchyQuery for PythonHierar
     }
 }
 
-pub(crate) fn weight_direct_ancestors(_key: &CodeUnit, value: &Arc<DirectAncestors>) -> u32 {
+/// A class, the identity of the models its ancestors were resolved with, and
+/// the project generation they were read at (a live overlay advances it on an
+/// edit without a new analyzer or epoch).
+pub(crate) type AncestorKey = (
+    CodeUnit,
+    Option<brokk_bifrost_analysis::analyzer::semantic::StableDigest>,
+    u64,
+);
+
+pub(crate) fn weight_direct_ancestors(_key: &AncestorKey, value: &Arc<DirectAncestors>) -> u32 {
     let units = |units: &[CodeUnit]| {
         units
             .iter()
@@ -1577,10 +1595,21 @@ impl TypeHierarchyProvider for PythonAnalyzer {
     }
 
     fn get_direct_ancestors(&self, code_unit: &CodeUnit) -> HierarchyAnswer {
+        // The epoch first, then the models, pinned for the fill (#14951). A
+        // request with no nameable model view computes without the memo.
+        let memos = self.memos();
+        let Ok(view) = brokk_bifrost_analysis::analyzer::i_analyzer::pin_request_model_view(self)
+        else {
+            return self.native_direct_ancestors(code_unit).to_answer();
+        };
         let ancestors = super::read_memo(
             self,
-            &self.direct_ancestors,
-            code_unit.clone(),
+            &memos.direct_ancestors,
+            (
+                code_unit.clone(),
+                view.identity(),
+                self.inner.project().analysis_generation(),
+            ),
             || Arc::new(self.native_direct_ancestors(code_unit)),
             weight_direct_ancestors,
         );
@@ -1600,21 +1629,63 @@ impl TypeHierarchyProvider for PythonAnalyzer {
         code_unit: &CodeUnit,
         scope: &DescendantIndexScope<'_>,
     ) -> Result<HierarchyAnswer, brokk_bifrost_core::analyzer::capabilities::Cancelled> {
-        self.direct_descendant_index.read(
+        // Certify the answer with the digest of the same bundle's index
+        // (#14817) for the same model view (#14951): the epoch first, then
+        // the models, read once.
+        // A cancelled request is not served from the memo: the native build it
+        // would run reports the cancellation, and a warm covered index would
+        // hide it (#14951). A cancelled scope keeps the shared query's
+        // `Err(Cancelled)`, which callers tell apart from unavailability.
+        if !scope.cancellation().is_cancelled()
+            && self
+                .active_query_cancellation()
+                .is_some_and(|cancellation| cancellation.is_cancelled())
+        {
+            self.record_query_incomplete(
+                brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadIncomplete::Cancelled,
+            );
+            brokk_bifrost_analysis::analyzer::record_descendant_query_failure(self);
+            return Ok(HierarchyAnswer {
+                open: vec![
+                    brokk_bifrost_core::analyzer::capabilities::HierarchyOpenReason::DescendantIndexUnavailable,
+                ],
+                ..HierarchyAnswer::complete(Vec::new())
+            });
+        }
+        // The view stays pinned for the fill; a request with no nameable
+        // model view computes without the memo.
+        let memos = self.memos();
+        let Ok(view) = brokk_bifrost_analysis::analyzer::i_analyzer::pin_request_model_view(self)
+        else {
+            return brokk_bifrost_analysis::analyzer::common::complete_descendant_query(
+                self,
+                scope,
+                code_unit,
+                &brokk_bifrost_analysis::analyzer::common::new_replayable_descendant_memo(),
+                || build_direct_descendant_index(self, self, scope),
+                |_| {},
+            );
+        };
+        let descendant_view = (view.identity(), self.inner.project().analysis_generation());
+        memos.direct_descendant_index.read(
             &super::memo_attribution(self),
             |(memo, _)| {
-                brokk_bifrost_analysis::analyzer::common::complete_descendant_query(
+                brokk_bifrost_analysis::analyzer::common::complete_covered_descendant_query(
                     self,
                     scope,
                     code_unit,
                     memo,
+                    (scope.variant(), descendant_view),
                     || build_direct_descendant_index(self, self, scope),
                     |_| {},
+                    Some(|index: &brokk_bifrost_core::analyzer::capabilities::DirectDescendantIndex| {
+                        self.descendants_covering_read(index, scope.cancellation())
+                    }),
                 )
             },
             |answer| {
                 if answer.as_ref().is_ok_and(|answer| answer.is_complete()) {
-                    self.descendants_authority_digest()
+                    self.descendants_authority_digest_in(&memos, descendant_view)
                         .map_or(super::AuthorityInputs::Unnamed, super::whole_fact)
                 } else {
                     // A stopped build has no answer to certify. Do not start
@@ -1677,27 +1748,38 @@ mod secondary_stop_tests {
         let scope = DescendantIndexScope::whole_workspace(&cancellation);
         let read = |session: &ResolutionSession| {
             let _request = AnalyzerQueryScope::capturing_read_incompleteness(&python);
-            python.direct_descendant_index.read(
+            let models =
+                brokk_bifrost_analysis::analyzer::i_analyzer::request_model_input_identity(&python);
+            python.memos().direct_descendant_index.read(
                 &super::super::memo_attribution(&python),
                 |(memo, _)| {
-                    let entry = read_replayable_query_cache(memo, &scope.variant(), || {
-                        replayable_descendant_fill(&python, &scope, || {
-                            python.record_hierarchy_stop(hierarchy_stop_reason(
-                                hierarchy.projection.stop.as_ref().unwrap(),
-                            ));
-                            build_direct_descendant_index_from_candidates(
-                                vec![base.clone(), child.clone()],
-                                |unit| {
-                                    Some(if unit == child {
-                                        python.ancestors_of(unit, &hierarchy, session).to_answer()
-                                    } else {
-                                        HierarchyAnswer::complete(Vec::new())
-                                    })
-                                },
-                                &|| true,
-                            )
-                        })
-                    });
+                    let entry = read_replayable_query_cache(
+                        memo,
+                        &(
+                            scope.variant(),
+                            (models, python.inner.project().analysis_generation()),
+                        ),
+                        || {
+                            replayable_descendant_fill(&python, &scope, || {
+                                python.record_hierarchy_stop(hierarchy_stop_reason(
+                                    hierarchy.projection.stop.as_ref().unwrap(),
+                                ));
+                                build_direct_descendant_index_from_candidates(
+                                    vec![base.clone(), child.clone()],
+                                    |unit| {
+                                        Some(if unit == child {
+                                            python
+                                                .ancestors_of(unit, &hierarchy, session)
+                                                .to_answer()
+                                        } else {
+                                            HierarchyAnswer::complete(Vec::new())
+                                        })
+                                    },
+                                    &|| true,
+                                )
+                            })
+                        },
+                    );
                     let answer = entry
                         .replay()
                         .as_ref()
@@ -1741,6 +1823,298 @@ mod secondary_stop_tests {
                 .iter()
                 .all(|reason| !reason.is_execution_dependent()),
             "{reasons:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod memo_generation_tests {
+    use super::*;
+    use brokk_bifrost_core::analyzer::CodeUnitIndex;
+    use brokk_bifrost_core::analyzer::project::{TestProject, advance_analyzer_input_epoch};
+
+    #[test]
+    fn an_in_place_input_change_rebuilds_the_descendant_memo_once() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("model.py"),
+            "class Base:\n    pass\n\nclass Child(Base):\n    pass\n",
+        )
+        .unwrap();
+        let python = PythonAnalyzer::from_project(TestProject::new(temp.path(), Language::Python));
+        python
+            .prepare_native_environment_for_test(&CancellationToken::new())
+            .unwrap();
+        let base = python
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| unit.short_name() == "Base")
+            .unwrap();
+
+        let first = format!("{:?}", python.get_direct_descendants(&base));
+        assert_eq!(python.descendant_memo_entries_for_test(), 1);
+        let _ = python.get_direct_descendants(&base);
+        assert_eq!(
+            python.descendant_memo_entries_for_test(),
+            1,
+            "a warm read reuses it"
+        );
+
+        // What a runtime provider install, a model publication or a withdrawn
+        // source does on a live analyzer (#14817).
+        advance_analyzer_input_epoch();
+        assert_eq!(
+            python.descendant_memo_entries_for_test(),
+            0,
+            "the advanced generation starts from an empty memo bundle"
+        );
+        assert_eq!(format!("{:?}", python.get_direct_descendants(&base)), first);
+        assert_eq!(python.descendant_memo_entries_for_test(), 1);
+    }
+}
+
+#[cfg(test)]
+mod crosswalk_reuse_tests {
+    use super::*;
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::hierarchy_crosswalk_builds_for_test;
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store;
+    use brokk_bifrost_analysis::analyzer::{
+        AnalyzerQueryScope, WorkspaceAnalyzer, capture_query_reads,
+    };
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#14616: every class question re-projected its file's whole hierarchy crosswalk")]
+    fn one_crosswalk_build_per_mount_per_request() {
+        let mut models = String::from("class Base:\n    pass\n\n");
+        for index in 0..12 {
+            models.push_str(&format!("class Child{index}(Base):\n    pass\n\n"));
+        }
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file("src/pkg/__init__.py", "")
+            .file("src/pkg/models.py", &models)
+            .file(
+                "src/pkg/other.py",
+                "from pkg.models import Base\n\nclass Left(Base):\n    pass\n\nclass Right(Left):\n    pass\n",
+            )
+            .build();
+        let directory = tempfile::tempdir().unwrap();
+        let store = AnalyzerStore::open_persistent(&directory.path().join("workspace.db")).unwrap();
+        let context = store_context_from_store(fixture.project_dyn().as_ref(), store, false);
+        let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+            fixture.project_dyn(),
+            Default::default(),
+            context,
+        )
+        .unwrap();
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let mut classes = python
+            .get_all_declarations()
+            .into_iter()
+            .filter(CodeUnit::is_class)
+            .collect::<Vec<_>>();
+        classes.sort_by_key(CodeUnit::fq_name);
+        assert_eq!(classes.len(), 15, "{classes:?}");
+        let ask = |class: &CodeUnit| {
+            capture_query_reads(python, || {
+                format!("{:?}", python.class_hierarchy(class, None))
+            })
+        };
+
+        // Each question outside a request builds its own operation's crosswalk.
+        let isolated = classes.iter().map(&ask).collect::<Vec<_>>();
+        for (answer, _) in &isolated {
+            assert!(answer.contains("outcome: Complete"), "{answer}");
+        }
+
+        let before = hierarchy_crosswalk_builds_for_test();
+        let shared = {
+            let _request = AnalyzerQueryScope::new(python);
+            classes.iter().map(&ask).collect::<Vec<_>>()
+        };
+        // One build per mount however many classes the request asks about.
+        assert_eq!(hierarchy_crosswalk_builds_for_test() - before, 2);
+        for ((isolated, isolated_reads), (shared, shared_reads)) in isolated.iter().zip(&shared) {
+            assert_eq!(isolated, shared);
+            // A restored crosswalk replays the reads of the build that made it.
+            assert_eq!(isolated_reads.keys(), shared_reads.keys(), "{shared}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod decorated_class_scale_tests {
+    use super::*;
+    use brokk_bifrost_analysis::analyzer::store::python_binding_rows::full_reads_on_this_thread_for_test;
+    use brokk_bifrost_core::analyzer::CodeUnitIndex;
+    use brokk_bifrost_core::analyzer::project::TestProject;
+    use brokk_bifrost_test_macros::hardwon;
+    use std::fmt::Write as _;
+
+    /// Whole-file binding-row reads made while building the descendant index
+    /// of a module with `classes` decorated classes.
+    fn binding_row_reads_for_decorated_module(classes: usize) -> usize {
+        let mut source =
+            String::from("from dataclasses import dataclass\n\n\nclass Base:\n    pass\n\n");
+        for index in 0..classes {
+            write!(
+                source,
+                "\n@dataclass(frozen=True)\nclass Derived{index}(Base):\n    value: int = {index}\n\n"
+            )
+            .expect("write to a String");
+        }
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("model.py"), source).unwrap();
+        let python = PythonAnalyzer::from_project(TestProject::new(temp.path(), Language::Python));
+        let cancellation = CancellationToken::new();
+        python
+            .prepare_native_environment_for_test(&cancellation)
+            .unwrap();
+        let base = python
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| unit.short_name() == "Base")
+            .expect("fixture declares Base");
+        let before = full_reads_on_this_thread_for_test();
+        let answer = python.get_direct_descendants(&base);
+        let reads = full_reads_on_this_thread_for_test() - before;
+        assert_eq!(
+            answer.edges.len(),
+            classes,
+            "every decorated subclass is a direct descendant: {answer:?}"
+        );
+        reads
+    }
+
+    #[test]
+    #[hardwon(
+        "#14615: every decorated class re-read its whole file's binding rows, so a file's decorated classes cost time quadratic in its size"
+    )]
+    fn decorated_classes_read_binding_rows_once_per_file() {
+        let small = binding_row_reads_for_decorated_module(8);
+        let large = binding_row_reads_for_decorated_module(16);
+        assert!(small >= 1, "the decorator proof reads binding rows");
+        assert_eq!(
+            small, large,
+            "binding-row reads do not grow with the number of decorated classes: {small} for 8, {large} for 16"
+        );
+    }
+}
+
+#[cfg(test)]
+mod overlay_clone_tests {
+    use super::*;
+    use brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer;
+    use brokk_bifrost_analysis::analyzer::resolve_analyzer;
+    use brokk_bifrost_core::analyzer::CodeUnitIndex;
+    use brokk_bifrost_core::analyzer::project::OverlayProject;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14951: an overlay clone shared the disk analyzer's descendant memo and answered the disk edges"
+    )]
+    fn an_overlay_clone_does_not_reuse_the_disk_hierarchy() {
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+            .file(
+                "model.py",
+                "class Base:\n    pass\n\n\nclass Other:\n    pass\n\n\nclass Child(Base):\n    pass\n",
+            )
+            .build();
+        let disk =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fixture.project_dyn(), Default::default())
+                .unwrap();
+        let answer = |workspace: &WorkspaceAnalyzer, class: &str| {
+            let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+            let unit = python
+                .get_all_declarations()
+                .into_iter()
+                .find(|unit| unit.short_name() == class)
+                .unwrap();
+            let answer = python.get_direct_descendants(&unit);
+            let mut edges: Vec<_> = answer
+                .edges
+                .iter()
+                .map(|unit| unit.short_name().to_owned())
+                .collect();
+            edges.sort();
+            (answer.is_complete(), edges)
+        };
+        let disk_answer = (true, vec!["Child".to_owned()]);
+        assert_eq!(answer(&disk, "Base"), disk_answer);
+
+        // The overlay moves Child under Other. The clone's own source view is
+        // not the disk's, so it must not answer the disk's complete edge.
+        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
+        assert!(overlay.set(
+            fixture.file("model.py").abs_path(),
+            "class Base:\n    pass\n\n\nclass Other:\n    pass\n\n\nclass Child(Other):\n    pass\n"
+                .to_owned(),
+        ));
+        let clone = disk.clone_with_project(Arc::new(overlay.snapshot()));
+        assert_ne!(
+            answer(&clone, "Base"),
+            disk_answer,
+            "the overlay clone answered the disk analyzer's descendant edge"
+        );
+        assert_eq!(
+            answer(&disk, "Base"),
+            disk_answer,
+            "the disk analyzer keeps its own answer"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14951: a live overlay edit kept the descendant index of the previous generation"
+    )]
+    fn a_live_overlay_edit_does_not_reuse_the_previous_hierarchy() {
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+            .file(
+                "model.py",
+                "class Base:\n    pass\n\n\nclass Other:\n    pass\n\n\nclass Child(Base):\n    pass\n",
+            )
+            .build();
+        let live = Arc::new(OverlayProject::new(fixture.project_dyn()));
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::clone(&live) as Arc<dyn brokk_bifrost_core::analyzer::project::Project>,
+            Default::default(),
+        )
+        .unwrap();
+        let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+        let base = python
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| unit.short_name() == "Base")
+            .unwrap();
+        let answer = || {
+            let answer = python.get_direct_descendants(&base);
+            let edges: Vec<_> = answer
+                .edges
+                .iter()
+                .map(|unit| unit.short_name().to_owned())
+                .collect();
+            (answer.is_complete(), edges)
+        };
+        let before = (true, vec!["Child".to_owned()]);
+        assert_eq!(answer(), before);
+        let generation = live.analysis_generation();
+        assert!(live.set(
+            fixture.file("model.py").abs_path(),
+            "class Base:\n    pass\n\n\nclass Other:\n    pass\n\n\nclass Child(Other):\n    pass\n"
+                .to_owned(),
+        ));
+        assert_ne!(
+            live.analysis_generation(),
+            generation,
+            "the edit advances the generation"
+        );
+        assert_ne!(
+            answer(),
+            before,
+            "the edited analyzer answered the previous generation's edge"
         );
     }
 }

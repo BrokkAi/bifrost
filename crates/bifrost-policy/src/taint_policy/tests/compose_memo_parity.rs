@@ -753,7 +753,8 @@ fn returned_member_certainty_and_reason_survive_dispatch_memo_hit() {
 
     // Inline synthetic declarations keep this source-owned test independent
     // of private root fixtures. A complete factory describes no return content;
-    // the reader nevertheless projects a member of that return.
+    // the reader nevertheless projects a member of that return across a path
+    // from `source()` to `unwrap()` that crosses `factory`.
     let locator = |symbol: &str| json!({"kind":"artifact", "path":"fixture.rs", "symbol":symbol});
     let types: Vec<_> = [
         ("std", "module"),
@@ -807,6 +808,7 @@ fn returned_member_certainty_and_reason_survive_dispatch_memo_hit() {
     ]});
     let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
     let mut activation = SemanticModelActivationRequest {
+        release_selection: Default::default(),
         host_activation:
             brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
         approximate_standard_libraries: Vec::new(),
@@ -860,7 +862,7 @@ fn returned_member_certainty_and_reason_survive_dispatch_memo_hit() {
     }
     let project = InlineTestProject::with_language(Language::Rust)
         .file("Cargo.toml", "[package]\nname=\"memo-return\"\nversion=\"0.1.0\"\nedition=\"2021\"\n")
-        .file("src/lib.rs", "use std::memo_fixture::Api;\npub fn run() { sink(Api::factory().unwrap().0); }\nfn sink(value:u64) {}\n")
+        .file("src/lib.rs", "use std::memo_fixture::{Api, Outcome};\nfn source() -> Outcome { Api::factory() }\npub fn run(c: bool) { let t = source(); let mut out = Api::factory(); if c { out = t; } sink(out.unwrap().0); }\nfn sink(value:u64) {}\n")
         .build();
     let workspace = project.workspace_analyzer(AnalyzerConfig::default());
     let SemanticModelRuntimeOutcome::Ready { snapshot, .. } = acquire_active_semantic_models(
@@ -878,7 +880,6 @@ fn returned_member_certainty_and_reason_survive_dispatch_memo_hit() {
             ":schema-version 1\n      :id",
             ":schema-version 2\n      :id",
         )
-        .replace("\"source\"", "\"factory\"")
         .replace(
             ":bind return-value :labels [attacker-controlled])",
             r#":bind return-value :labels [attacker-controlled])

@@ -99,7 +99,7 @@ mod shared { use crate::private_first::*; use crate::a::*; pub fn probe(_: T) { 
          FROM rust_crate_exports export JOIN rust_crate_topologies owner USING(topology_id)
          JOIN rust_crate_topologies target ON target.crate_key=export.target_crate_key ORDER BY 1",
         "SELECT json_array(module_path,binder_scope,namespace,bound_name,target_module_path,target_name) FROM rust_crate_imports ORDER BY 1",
-        "SELECT json_array(module_path,path_key,target_module_path,target_name) FROM rust_crate_root_references ORDER BY 1",
+        "SELECT json_array(module_path,route_key,target_module_path,target_name) FROM rust_placement_root_routes ORDER BY 1",
         "SELECT json_array(gap_kind,subject,json(detail)) FROM rust_crate_gaps ORDER BY 1",
     ] {
         output.extend(conn.prepare(sql).unwrap().query_map([], |row| row.get::<_,String>(0))

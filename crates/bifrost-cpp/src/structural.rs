@@ -1055,6 +1055,49 @@ fn namespace_name_node<'tree>(namespace: Node<'tree>) -> Option<Node<'tree>> {
     Some(current)
 }
 
+/// Collect every bound identifier of a C/C++ `init_declarator` in source order,
+/// handling both ordinary declarators and C++17 `structured_binding_declarator`
+/// (including `const auto& [a, b] = expr` wrapped in `reference_declarator`).
+fn add_cpp_init_declarator_names(sink: &mut RoleSink<'_>, declarator: Node<'_>) {
+    let mut current = declarator;
+    loop {
+        match current.kind() {
+            "structured_binding_declarator" => {
+                let mut cursor = current.walk();
+                for child in current
+                    .named_children(&mut cursor)
+                    .filter(|child| !child.is_extra() && child.kind() == "identifier")
+                {
+                    sink.add_name(child);
+                }
+                return;
+            }
+            "function_declarator"
+            | "pointer_declarator"
+            | "pointer_type_declarator"
+            | "macro_modifier_declarator"
+            | "variadic_declarator"
+            | "array_declarator"
+            | "init_declarator" => {
+                let Some(inner) = current.child_by_field_name("declarator") else {
+                    break;
+                };
+                current = inner;
+            }
+            "attributed_declarator" | "reference_declarator" | "parenthesized_declarator" => {
+                let Some(inner) = first_named_child(current) else {
+                    break;
+                };
+                current = inner;
+            }
+            _ => break,
+        }
+    }
+    if let Some(name) = declarator_name_node(declarator) {
+        sink.add_name(name);
+    }
+}
+
 pub fn declarator_name_node<'tree>(declarator: Node<'tree>) -> Option<Node<'tree>> {
     let mut current = declarator;
     loop {
@@ -1545,6 +1588,18 @@ impl StructuralSpec for CppStructuralSpec {
         }
     }
 
+    fn secondary_kind(
+        &self,
+        node: Node<'_>,
+        primary_kind: NormalizedKind,
+    ) -> Option<NormalizedKind> {
+        // A C/C++ `init_declarator` keeps primary kind `Assignment` for
+        // `:left`/`:right` queries and also satisfies `Declaration` (#15165).
+        // Pure `assignment_expression` nodes stay `Assignment` alone.
+        (primary_kind == NormalizedKind::Assignment && node.kind() == "init_declarator")
+            .then_some(NormalizedKind::Declaration)
+    }
+
     fn supports_kind(&self, kind: NormalizedKind) -> bool {
         matches!(
             kind,
@@ -1753,9 +1808,7 @@ impl StructuralSpec for CppStructuralSpec {
                             declarator,
                             declarator_name_node,
                         );
-                        if let Some(name) = declarator_name_node(declarator) {
-                            sink.set_name(name);
-                        }
+                        add_cpp_init_declarator_names(sink, declarator);
                     }
                     if let Some(value) = node.child_by_field_name("value") {
                         attach_role_with_derived_name(
@@ -2656,7 +2709,7 @@ const char *mixed = R"(\u0041)" "\u0042";
         for (_, node, kind) in extractions {
             CPP_STRUCTURAL_SPEC.extract(node, kind, &mut sink);
         }
-        let (_, _, occurrences, _, stop) = sink.into_parts();
+        let (_, _, _, occurrences, _, stop) = sink.into_parts();
         assert_eq!(stop, None);
 
         let roles_at = |needle: &str| {

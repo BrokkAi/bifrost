@@ -369,7 +369,10 @@ impl CancellationToken {
         passed
     }
 
-    fn soft_deadline_passed_unrecorded(&self) -> bool {
+    /// Check admission to an optional cache without recording a stop in the
+    /// enclosing request. Work that actually stops uses soft_deadline_passed.
+    #[doc(hidden)]
+    pub fn soft_deadline_passed_unrecorded(&self) -> bool {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(remaining) = &self.soft_deadline_after_checks {
             let previous = remaining

@@ -459,8 +459,9 @@ impl JavaAnalyzer {
         // below follows artifact intermediates, but an unresolved workspace
         // supertype still records the independent semantic evidence gap as well
         // as the hierarchy's typed incomplete status.
-        let external =
-            self.external_declarations(analyzer.semantic_model_overlay_read().published());
+        let external = self.external_declarations(
+            crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
+        );
         external.record_all_gaps(&crate::analyzer::jvm::external::QueryGapRecorder::new(self));
         let descendants = self.external_root_descendants(
             analyzer,
@@ -648,7 +649,7 @@ impl JavaAnalyzer {
     ) -> Option<Box<str>> {
         let scope = AnalyzerQueryScope::new(self);
         let token = scope.token();
-        let packs = analyzer.semantic_model_overlay_read().published();
+        let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer);
         let mut seen = brokk_bifrost_core::hash::HashSet::default();
         hierarchy
             .unmatched_supertypes
@@ -680,9 +681,7 @@ impl JavaAnalyzer {
     fn supertype_identity(
         &self,
         token: QueryToken<'_>,
-        packs: &Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: &crate::analyzer::jvm::external::ConsumedJvmModels,
         descendant: &CodeUnit,
         raw: &str,
     ) -> Option<String> {
@@ -756,7 +755,7 @@ impl JavaAnalyzer {
                 };
             }
         };
-        let packs = analyzer.semantic_model_overlay_read().published();
+        let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer);
         let external = self.external_declarations(packs.clone());
         let recorder = crate::analyzer::jvm::external::QueryGapRecorder::new(self);
         let scope = AnalyzerQueryScope::new(self);
@@ -1208,9 +1207,12 @@ impl JavaMemberFamilyTypeReader<'_, '_> {
                 {
                     return MemberFamilyParameterType::Nominal(imported);
                 }
-                if let Some(resolved) =
-                    java.resolve_type_name_with_external(token, None, file, &name)
-                {
+                if let Some(resolved) = java.resolve_type_name_with_external(
+                    token,
+                    crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
+                    file,
+                    &name,
+                ) {
                     return MemberFamilyParameterType::Nominal(match resolved {
                         JavaTypeResolution::Source(unit) => unit.fq_name().to_string(),
                         JavaTypeResolution::External(ty) => ty.fqn().to_owned(),
@@ -1562,6 +1564,7 @@ mod tests {
                     )
                     .expect("register declarations");
                 let request = SemanticModelActivationRequest {
+                    release_selection: Default::default(),
                     host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                     approximate_standard_libraries: Vec::new(),
                     bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))

@@ -11,8 +11,20 @@ pub struct GoFamilyInterface {
     pub name: String,
     pub(crate) package_id: i64,
     pub(crate) methods: Vec<SemanticId>,
+    /// The interface declares the queried name itself, rather than reaching
+    /// the family only through its embedding clause.
+    pub(crate) declares_target: bool,
     #[doc(hidden)]
     pub outcome: GoMethodSatisfaction,
+}
+
+impl GoFamilyInterface {
+    /// Whether this interface has a known route to the queried method: it
+    /// declares the name itself, or a resolved embedding promoted it.
+    #[doc(hidden)]
+    pub fn has_known_target_route(&self) -> bool {
+        self.declares_target || !self.methods.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -120,6 +132,7 @@ impl SelectedResolutionOperation<'_, '_> {
                         row.get::<_, String>(4)?,
                         target.identifier()
                     ),
+                    row.get::<_, bool>(5)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -220,7 +233,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     if outcome == GoMethodSatisfaction::DoesNotSatisfy {
                         return None;
                     }
-                    let (_, package_id, name) = interfaces
+                    let (_, package_id, name, declares_target) = interfaces
                         .iter()
                         .find(|interface| interface.0 == owner)
                         .expect("checked interface belongs to the selected inventory");
@@ -229,6 +242,7 @@ impl SelectedResolutionOperation<'_, '_> {
                         name: name.clone(),
                         package_id: *package_id,
                         methods,
+                        declares_target: *declares_target,
                         outcome,
                     })
                 },
@@ -278,7 +292,9 @@ pub(crate) static GO_INTERVAL_GO_METHOD_FAMILY_1_SQL: std::sync::LazyLock<String
                  WHERE sibling.blob_id=wrapper.blob_id AND sibling.type_id=wrapper.type_id AND sibling.ordinal=1)
              )
              SELECT DISTINCT mount.mount_ordinal,definition.semantic_key,package.package_id,
-                    package.tool_import_path,declaration.name
+                    package.tool_import_path,declaration.name,
+                    EXISTS (SELECT 1 FROM main.source_go_callables AS method INDEXED BY source_go_callables_by_owner
+                     WHERE method.blob_id=declaration.blob_id AND method.owner_type_id=declaration.type_id AND method.name=?2)
              FROM temp.selected_resolution_mounts AS mount
              CROSS JOIN ({}) AS file ON file.file_version_id=coalesce(mount.file_version_id,
                (SELECT placement.file_version_id FROM temp.selected_go_transient_placements AS placement

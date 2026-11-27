@@ -3,7 +3,6 @@
 use super::python_class_hierarchy::{HierarchyDecision, hierarchy_premise};
 use super::python_rule_facts::named_children;
 use super::*;
-use crate::analyzer::semantic::ContentIdentity;
 use crate::analyzer::usages::get_definition::{
     DefinitionLookupRequest, ResolvedValueIdentityKind, resolve_value_identity_with_source,
 };
@@ -41,26 +40,20 @@ pub(super) fn receiver_evidence(
     }
 
     let owner = analyzer.parent_of(&declaration.unit);
-    let source = analyzer.get_source(
-        &CodeUnit::file_scope(declaration.unit.source().clone()),
-        false,
-    );
-    let (Some(owner), Some(source)) = (owner.filter(CodeUnit::is_class), source) else {
+    let python_source = environment_cache.python_source_file(analyzer, declaration.unit.source());
+    let (Some(owner), Some(python_source)) = (owner.filter(CodeUnit::is_class), python_source)
+    else {
         return PythonMethodReceiverEvidence::default();
     };
-    let Ok(tree) = environment_cache.python_syntax_tree_for(
-        analyzer,
-        declaration.unit.source(),
-        ContentIdentity::hash_bytes(source.as_bytes()),
-        &source,
-    ) else {
+    let source = python_source.text();
+    let Ok(tree) = python_source.complete_tree() else {
         return PythonMethodReceiverEvidence {
             kind: Some("unknown"),
             ..PythonMethodReceiverEvidence::default()
         };
     };
     let Some(function) = super::python_rule_facts::python_definition_node(
-        &tree,
+        tree,
         &declaration.unit,
         &declaration.range,
     ) else {
@@ -72,7 +65,7 @@ pub(super) fn receiver_evidence(
     let Some(class) = analyzer
         .ranges(&owner)
         .into_iter()
-        .find_map(|range| super::python_rule_facts::python_definition_node(&tree, &owner, &range))
+        .find_map(|range| super::python_rule_facts::python_definition_node(tree, &owner, &range))
     else {
         return PythonMethodReceiverEvidence {
             kind: Some("unknown"),
@@ -91,15 +84,15 @@ pub(super) fn receiver_evidence(
 
     let name = function
         .child_by_field_name("name")
-        .and_then(|node| super::python_rule_facts::node_text(&source, node));
+        .and_then(|node| super::python_rule_facts::node_text(source, node));
     let Some(name) = name else {
         return PythonMethodReceiverEvidence {
             kind: Some("unknown"),
             ..PythonMethodReceiverEvidence::default()
         };
     };
-    let has_static_decorator = has_plain_name_decorator(function, &source, "staticmethod");
-    let has_class_decorator = has_plain_name_decorator(function, &source, "classmethod");
+    let has_static_decorator = has_plain_name_decorator(function, source, "staticmethod");
+    let has_class_decorator = has_plain_name_decorator(function, source, "classmethod");
     let assigned_kind = assigned_descriptor_kind(
         analyzer,
         environment_cache,
@@ -108,7 +101,7 @@ pub(super) fn receiver_evidence(
             function,
             class_body: body,
             name,
-            source: &source,
+            source,
         },
         cancellation,
         diagnostics,
@@ -130,12 +123,12 @@ pub(super) fn receiver_evidence(
         environment_cache,
         &owner,
         class,
-        &source,
+        source,
         cancellation,
         diagnostics,
     );
     let used_in_class_body =
-        class_body_uses_function(analyzer, &declaration.unit, body, &source, cancellation);
+        class_body_uses_function(analyzer, &declaration.unit, body, source, cancellation);
     let has_any_arguments = function
         .child_by_field_name("parameters")
         .is_some_and(|parameters| {

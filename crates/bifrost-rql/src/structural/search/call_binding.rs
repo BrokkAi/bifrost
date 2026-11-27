@@ -791,6 +791,8 @@ enum ModelCallBinding {
 /// and anything it selects stay incomplete.
 fn possible_family_binding_diagnostic(file: &ProjectFile) -> CodeQueryDiagnostic {
     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::single_file(file),
+        ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
@@ -2420,6 +2422,8 @@ mod authored_override_residual_tests {
                     end_byte: offset + 1,
                 };
                 let diagnostic = CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                    origin_paths: DiagnosticOriginPaths::Global,
+                    ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
                     call_relation_facts: None,
@@ -2526,6 +2530,7 @@ mod authored_override_residual_tests {
                 unnamed_boundaries: vec![DispatchBoundaryClass::Unresolved],
             }],
             unnamed_boundaries: vec![DispatchBoundaryClass::Unresolved],
+            has_unnamed_external_import_boundary: false,
         };
         for status in [DispatchStatus::Unknown, DispatchStatus::Unproven] {
             let mut answer = answer(status);
@@ -2613,9 +2618,7 @@ impl CallBindingValue {
 
 /// Keep full UTF-8 evidence until the consumer renders its bounded report.
 /// Query-local keys exist only in bounded executions, whose incomplete
-/// selector units cannot publish. Pipeline rows have a count budget, not a
-/// retained-byte charge (pipeline.rs, call-binding row expansion loop); this
-/// attribution adds no separate admission charge. Native non-UTF-8 sites only
+/// selector units cannot publish. Pipeline row admission is separate from refusal-subject attribution. Native non-UTF-8 sites only
 /// contribute a flag, never a count or a lossy source location.
 fn push_refusal_subject(
     mut diagnostic: CodeQueryDiagnostic,
@@ -2956,6 +2959,8 @@ pub(super) fn call_binding_expansions(
                 pack_id = provenance.as_ref().map(|value| value.pack_id.clone());
                 semantic_model_provenance = provenance;
                 diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::single_file(&file),
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -3196,6 +3201,8 @@ pub(super) fn call_binding_expansions(
                 target_origin = incomplete_provenance.as_ref().map(|_| "semantic_model");
                 semantic_model_provenance = incomplete_provenance;
                 diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                    origin_paths: DiagnosticOriginPaths::single_file(&file),
+                    ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
                     call_relation_facts: None,
@@ -3259,6 +3266,8 @@ pub(super) fn call_binding_expansions(
                 target_origin = incomplete_provenance.as_ref().map(|_| "semantic_model");
                 semantic_model_provenance = incomplete_provenance;
                 diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                    origin_paths: DiagnosticOriginPaths::single_file(&file),
+                    ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
                     call_relation_facts: None,
@@ -3309,33 +3318,43 @@ pub(super) fn call_binding_expansions(
         && let Some(signature) = crate::analyzer::languages::language_support(identity.language())
             .and_then(|support| support.intrinsic_external_signature(identity))
     {
-        let written_receiver = shape.report.outcome.receiver_range.is_some();
+        let written_receiver = shape.report.outcome.call_kind != CallKind::Function
+            && shape.report.outcome.receiver_range.is_some();
         // A path call (`Clone::clone(&value)`) writes the receiver as its
-        // first argument; a method call writes it before the dot.
-        let receiver_slot = signature.receiver && !written_receiver;
-        let slots = (0..signature.parameters + usize::from(receiver_slot))
-            .map(|_| FormalParameterSlot {
-                names: Vec::new(),
-                // An intrinsic signature has no source parameter range; the
-                // call range keeps any row addressable, as for model records.
+        // first positional argument; a method call writes it before the dot.
+        let path_receiver =
+            signature.receiver && shape.report.outcome.call_kind == CallKind::Function;
+        let mut slots = Vec::with_capacity(signature.parameters + usize::from(path_receiver));
+        if path_receiver {
+            slots.push(FormalParameterSlot {
+                names: vec!["self".to_owned()],
                 declaration_range: shape.report.outcome.range,
-                receiver: false,
+                receiver: true,
                 variadic: None,
                 passing_mode: FormalParameterPassingMode::PositionalOnly,
                 default_range: None,
-            })
-            .collect();
+            });
+        }
+        slots.extend((0..signature.parameters).map(|_| FormalParameterSlot {
+            names: Vec::new(),
+            // An intrinsic signature has no source parameter range; the
+            // call range keeps any row addressable, as for model records.
+            declaration_range: shape.report.outcome.range,
+            receiver: false,
+            variadic: None,
+            passing_mode: FormalParameterPassingMode::PositionalOnly,
+            default_range: None,
+        }));
         target = CallBindingTarget::ResolvedExternal {
             layout: FormalParameterLayout {
                 slots,
                 python_binding: None,
             },
-            receiver: model_receiver_binding(
-                signature.receiver && written_receiver,
-                false,
-                false,
-                shape,
-            ),
+            receiver: if path_receiver {
+                CallReceiverBinding::FirstPositionalActual
+            } else {
+                model_receiver_binding(signature.receiver && written_receiver, false, false, shape)
+            },
         };
         let mut digest = LengthDelimitedDigest::new(b"bifrost.code_query.intrinsic_signature.v1");
         digest.push(identity.language().config_label().as_bytes());
@@ -3448,6 +3467,8 @@ pub(super) fn call_binding_expansions(
                 Some(NativeInvocationOutcome::NoApplicable | NativeInvocationOutcome::Ambiguous)
             );
             diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::single_file(&file),
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -3477,6 +3498,8 @@ pub(super) fn call_binding_expansions(
             Some(NativeInvocationOutcome::Unproven(_)) | None
         ) {
             diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::single_file(&file),
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -3675,6 +3698,8 @@ pub(super) fn call_binding_expansions(
     let mut report = call_binding_report(analyzer, &file, &shape.report, target, cancellation);
     if let Some(original_gap) = native_resolution_gap.as_ref() {
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::single_file(&file),
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -3696,6 +3721,8 @@ pub(super) fn call_binding_expansions(
     }
     if let Some(original_reasons) = incomplete_callee_diagnostics.as_ref() {
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            origin_paths: DiagnosticOriginPaths::single_file(&file),
+            ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
             call_relation_facts: None,
@@ -3928,6 +3955,8 @@ pub(super) fn call_binding_expansions(
                 super::QueryExecutionState::diagnostic(
                     analyzer,
                     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                        origin_paths: DiagnosticOriginPaths::single_file(&file),
+                        ambiguity_sites: Vec::new(),
                         has_non_utf8_refusal: false,
                         refusal_sites: if refusal_subject_limit.is_some() {
                             std::collections::BTreeSet::from([shape.report.outcome.site_id.clone()])
@@ -3968,6 +3997,8 @@ pub(super) fn call_binding_expansions(
                 super::QueryExecutionState::diagnostic(
                     analyzer,
                     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                        origin_paths: DiagnosticOriginPaths::single_file(&file),
+                        ambiguity_sites: Vec::new(),
                         has_non_utf8_refusal: false,
                         refusal_sites: if refusal_subject_limit.is_some() {
                             std::collections::BTreeSet::from([shape.report.outcome.site_id.clone()])
@@ -4348,6 +4379,14 @@ fn receiver_binding(
         return Some(CallReceiverBinding::Implicit {
             declared_first_ordinary,
         });
+    }
+    let formal_language = crate::analyzer::common::language_for_file(formal_owner.source());
+    if crate::analyzer::usages::call_binding::function_call_binds_first_actual_as_receiver(
+        formal_language,
+        outcome.call_kind == CallKind::Function,
+        layout,
+    ) {
+        return Some(CallReceiverBinding::FirstPositionalActual);
     }
     let Some(range) = outcome.receiver_range else {
         return Some(CallReceiverBinding::Absent);

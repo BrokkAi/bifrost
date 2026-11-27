@@ -4459,8 +4459,18 @@
             }
           ]
         },
+        "inherent_impl_bounds": {
+          "description": "Generic trait bounds declared on the Rust inherent impl block that\ndeclares this member. `None` means not recorded (unknown); `Some([])`\nproves the impl block declares no generic trait bounds; `Some(bounds)`\nis the complete list of predicates on the impl header and its `where`\nclause, written over the impl parameters bound in\n[`Self::inherent_impl_self_arguments`].",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/GenericTraitBound"
+          }
+        },
         "inherent_impl_self_arguments": {
-          "description": "The type arguments of the Rust inherent impl block that declares this\nmember, one per type parameter of the owner and in the owner's order.\n`impl<R: Read> ZipArchive<R>` records `[type_parameter R]`;\n`impl Partial<u8>` records `[named u8]`. A parameter of the impl block\nis a `type_parameter`, whatever its bounds; every other argument is a\nspecialization. Absence means the producer did not record the impl\nblock, never that the impl applies to every instantiation.\n\nA call whose receiver arguments are unknown selects an inherent member\nonly when every same-named inherent member of the owner records\npairwise distinct impl parameters here.",
+          "description": "The type arguments of the Rust inherent impl block that declares this\nmember, one per type parameter of the owner and in the owner's order.\n`impl<R: Read> ZipArchive<R>` records `[type_parameter R]`;\n`impl Partial<u8>` records `[named u8]`. A parameter of the impl block\nis a `type_parameter`, whatever its bounds; every other argument is a\nspecialization. Absence means the producer did not record the impl\nblock, never that the impl applies to every instantiation.\n\nSelecting an inherent member of a generic owner also requires proving\nits [`Self::inherent_impl_bounds`]; when receiver arguments are unknown,\nevery same-named inherent member must record pairwise distinct impl\nparameters here with no non-`maybe` bounds.",
           "type": [
             "array",
             "null"

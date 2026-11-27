@@ -3300,7 +3300,7 @@ fn java_resolve_type_with_selected_jdk(
     let selected = java.selected_jdk_artifact_for_file(analyzer, file);
     java.resolve_type_name_outcome_at(
         token,
-        analyzer.semantic_model_overlay_read().published(),
+        crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
         file,
         name,
         selected
@@ -3322,7 +3322,7 @@ fn java_resolve_member_with_selected_jdk(
     let selected = java.selected_jdk_artifact_for_file(analyzer, file);
     java.resolve_member_name_at(
         token,
-        analyzer.semantic_model_overlay_read().published(),
+        crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
         file,
         name,
         selected
@@ -3345,7 +3345,7 @@ fn java_resolve_member_of_resolved_owner(
 ) -> Option<crate::analyzer::jvm::external::JvmExternalMember> {
     let selected = java.selected_jdk_artifact_for_file(analyzer, file);
     java.resolve_member_of_hit(
-        analyzer.semantic_model_overlay_read().published(),
+        crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
         file,
         owner,
         member_name,
@@ -3736,7 +3736,9 @@ fn java_external_call_return_type_fqn(
         call,
         chain_budget,
     )?;
-    let external = java.external_declarations(analyzer.semantic_model_overlay_read().published());
+    let external = java.external_declarations(
+        crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
+    );
     // A type a member signature of a witness-backed owner names derives a
     // witness: its members and member types are JDK too.
     let derived = |fqn: &str| {
@@ -3810,13 +3812,15 @@ fn java_external_invocation_member(
     )?;
     let member = session.query_optional_row(|| {
         if let Some(witness) = owner.witness.as_ref() {
-            java.external_declarations(analyzer.semantic_model_overlay_read().published())
-                .resolve_member_of_unshadowed_owner(
-                    &crate::analyzer::jvm::external::QueryGapRecorder::new(java),
-                    witness,
-                    member_name,
-                    &java.package_name_of(file).unwrap_or_default(),
-                )
+            java.external_declarations(crate::analyzer::jvm::external::ConsumedJvmModels::read(
+                analyzer,
+            ))
+            .resolve_member_of_unshadowed_owner(
+                &crate::analyzer::jvm::external::QueryGapRecorder::new(java),
+                witness,
+                member_name,
+                &java.package_name_of(file).unwrap_or_default(),
+            )
         } else {
             java_resolve_member_with_selected_jdk(
                 analyzer,
@@ -3872,13 +3876,15 @@ pub(crate) fn java_external_field_type(
     )?;
     let member = session.query_optional_row(|| {
         if let Some(witness) = owner.witness.as_ref() {
-            java.external_declarations(java.semantic_model_overlay_read().published())
-                .resolve_member_of_unshadowed_owner(
-                    &crate::analyzer::jvm::external::QueryGapRecorder::new(java),
-                    witness,
-                    field,
-                    &java.package_name_of(file).unwrap_or_default(),
-                )
+            java.external_declarations(crate::analyzer::jvm::external::ConsumedJvmModels::read(
+                java,
+            ))
+            .resolve_member_of_unshadowed_owner(
+                &crate::analyzer::jvm::external::QueryGapRecorder::new(java),
+                witness,
+                field,
+                &java.package_name_of(file).unwrap_or_default(),
+            )
         } else {
             java_resolve_member_with_selected_jdk(
                 java,
@@ -3956,7 +3962,9 @@ pub(crate) fn java_external_signature_type_witness(
         JAVA_CHAINED_RECEIVER_LIMIT,
     )?;
     owner.witness.as_ref()?.signature_type(
-        &java.external_declarations(java.semantic_model_overlay_read().published()),
+        &java.external_declarations(crate::analyzer::jvm::external::ConsumedJvmModels::read(
+            java,
+        )),
         &member,
         type_ref,
     )
@@ -4009,10 +4017,7 @@ fn java_selected_external_invocation_return_type(
         })?;
     Some(
         crate::analyzer::jvm::external::normalize_jvm_model_type_ref(
-            analyzer
-                .semantic_model_overlay_read()
-                .published()
-                .as_deref(),
+            crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer).as_deref(),
             returned,
         ),
     )
@@ -6575,7 +6580,9 @@ impl<'a, 's, 'q> SessionMemberTypeEnv<'a, 's, 'q> {
             session,
             token,
             external: LazyExternal::deferred(move || {
-                java.external_declarations(analyzer.semantic_model_overlay_read().published())
+                java.external_declarations(crate::analyzer::jvm::external::ConsumedJvmModels::read(
+                    analyzer,
+                ))
             }),
             site: None,
         }
@@ -6685,7 +6692,7 @@ impl WorkspaceMemberTypeEnv for SessionMemberTypeEnv<'_, '_, '_> {
         resolve_java_direct_external_supertypes(
             self.java,
             self.token,
-            self.analyzer.semantic_model_overlay_read().published(),
+            crate::analyzer::jvm::external::ConsumedJvmModels::read(self.analyzer),
             None,
             unit,
             implicit_supertype_at_site(self.java, unit, self.site),
@@ -6872,7 +6879,7 @@ fn java_type_name_is_ambiguous(
     !matches!(
         java.resolve_type_name_outcome_at(
             token,
-            analyzer.semantic_model_overlay_read().published(),
+            crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
             file,
             &name,
             selected
@@ -9416,6 +9423,7 @@ mod tests {
             &catalog,
             None,
             &SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),

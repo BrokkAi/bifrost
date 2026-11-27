@@ -1230,7 +1230,9 @@ mod tests {
     /// and the client was told only that the tool had used its budget. The
     /// wait now polls under the request's token, so the answer names the lock
     /// and its path. The test asserts that contract only. It sets no wall-clock
-    /// bound, because the time to reach the lock depends on host load.
+    /// bound, because the time to reach the lock depends on host load; it
+    /// cancels from the wait's own phase instead, so cancellation arrives while
+    /// the request is provably waiting for the lock.
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#3170: Exercises cancellation through a held analyzer-cache lock and checks the bounded diagnostic names the lock path"
@@ -1262,8 +1264,22 @@ mod tests {
         )
         .expect("lock");
 
-        let cancellation =
-            CancellationToken::default().with_timeout(std::time::Duration::from_millis(300));
+        // A wall-clock budget cannot prove the request reached the lock: on a
+        // loaded host diff preparation can consume the whole budget first, and
+        // the request then reports cancellation from an earlier phase (issue
+        // #15181). This token has no deadline, so the sink is the only thing
+        // that can cancel it, and the sink fires only once the wait publishes
+        // the phase that names the lock.
+        let observed_lock_phase = Arc::new(std::sync::Mutex::new(None::<String>));
+        let cancellation = CancellationToken::default();
+        let wait_cancellation = cancellation.clone();
+        let observed = Arc::clone(&observed_lock_phase);
+        let cancellation = cancellation.with_phase_sink(move |phase| {
+            if phase.starts_with("waiting for the analyzer cache build lock") {
+                *observed.lock().expect("the lock wait phase") = Some(phase.to_string());
+                wait_cancellation.cancel();
+            }
+        });
         let error = blast_radius_at_root(
             root,
             Some(workspace.analyzer()),
@@ -1279,6 +1295,15 @@ mod tests {
             error.contains("analyzer cache build lock")
                 && error.contains(&db_path.display().to_string()),
             "the error must name the lock and its path: {error}"
+        );
+        let lock_phase = observed_lock_phase
+            .lock()
+            .expect("the lock wait phase")
+            .clone()
+            .expect("the request must publish the phase of its wait for the held build lock");
+        assert!(
+            lock_phase.contains(&db_path.display().to_string()),
+            "the wait's phase must name the lock file: {lock_phase}"
         );
     }
 

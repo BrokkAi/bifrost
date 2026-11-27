@@ -1,15 +1,15 @@
 //! Query-private, demanded site projection. Raw file facts never leave a window.
 
 use super::*;
+use brokk_bifrost_analysis::program_point_selection::node_site_value_ref;
+use brokk_bifrost_analysis::site_context::{
+    self, SiteAdmission, SiteAdmissionRefusal, SiteRoleRef, SiteRoleView, SiteValueRef,
+    SiteValueView, UnknownValueCauseRef,
+};
 use brokk_bifrost_core::admitted_text::AdmittedText;
 use brokk_bifrost_core::allocation_size::allocation_size;
 use brokk_bifrost_core::retention_budget::{
     ENTRY_OVERHEAD_BYTES, RetentionBudget, SharedBackingLease,
-};
-use brokk_bifrost_tools::program_point_selection::node_site_value_ref;
-use brokk_bifrost_tools::site_context::{
-    self, SiteAdmission, SiteAdmissionRefusal, SiteRoleRef, SiteRoleView, SiteValueRef,
-    SiteValueView, UnknownValueCauseRef,
 };
 
 pub(super) type PresentationRefusal = SiteAdmissionRefusal;

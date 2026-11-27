@@ -282,6 +282,32 @@ pub fn callee_spine_step(kind: &str) -> Option<CalleeSpineStep> {
     }
 }
 
+/// Collect every bound target name of a Ruby assignment in source order,
+/// traversing `left_assignment_list`, `destructured_left_assignment`, and
+/// `rest_assignment` while skipping unnamed element targets and bare `*`.
+fn add_ruby_assignment_names(sink: &mut RoleSink<'_>, target: Node<'_>) {
+    let mut stack = vec![target];
+    while let Some(current) = stack.pop() {
+        let current = expression_target_node(current);
+        match current.kind() {
+            "left_assignment_list" | "destructured_left_assignment" | "rest_assignment" => {
+                let mut cursor = current.walk();
+                let mut children: Vec<_> = current
+                    .named_children(&mut cursor)
+                    .filter(|child| !child.is_extra())
+                    .collect();
+                children.reverse();
+                stack.extend(children);
+            }
+            _ => {
+                if let Some(name) = expression_name_node(current) {
+                    sink.add_name(name);
+                }
+            }
+        }
+    }
+}
+
 fn expression_name_node<'tree>(expression: Node<'tree>) -> Option<Node<'tree>> {
     let mut current = expression_target_node(expression);
     loop {
@@ -1204,9 +1230,7 @@ impl StructuralSpec for RubyStructuralSpec {
                 if let Some(left) = node.child_by_field_name("left") {
                     let left = expression_target_node(left);
                     attach_role_with_derived_name(sink, Role::Left, left, expression_name_node);
-                    if let Some(name) = expression_name_node(left) {
-                        sink.set_name(name);
-                    }
+                    add_ruby_assignment_names(sink, left);
                 }
                 if let Some(right) = node.child_by_field_name("right") {
                     let right = expression_target_node(right);

@@ -37,19 +37,7 @@ use brokk_bifrost_core::analyzer::query_token::QueryToken;
 
 use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
 
-/// The native C/C++ obligation proof for one resolved callable and result
-/// port. `Open` is retained by the query surface so missing declaration or
-/// return-type evidence cannot become a clean absence claim.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CppNativeObligationProof {
-    Obligation(NativeResultObligation),
-    /// A nodiscard base declaration supplies the virtual-family contract. The
-    /// RQL dispatcher may still leave a virtual site open because it cannot
-    /// name every override; the base contract is enough for that family.
-    BaseContract(NativeResultObligation),
-    NoObligation,
-    Open(&'static str),
-}
+pub use brokk_bifrost_core::analyzer::cpp_facts::CppNativeObligationProof;
 
 struct CppNativeProof<'a> {
     cpp: &'a CppAnalyzer,

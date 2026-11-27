@@ -288,6 +288,7 @@ impl JsTsSourceStorage for AnalyzerStore {
                         "invalid JS/TS export row {ordinal}/{occurrence:?}/{import:?}"
                     )));
                 }
+                validate_export_columns(kind, &name, &local_name, &import)?;
                 let kind = match kind {
                     0 => JsTsExportKind::Local {
                         local_name: required(local_name, "local export name")?,
@@ -649,6 +650,14 @@ impl JsTsSourceStorage for AnalyzerStore {
                     .map(|value| source_import(value, "JS/TS component"))
                     .transpose()?;
                 let component_name: Option<String> = row.get(11)?;
+                if let Some(kind) = component_kind {
+                    validate_component_columns(
+                        kind,
+                        &component_type,
+                        &component_import,
+                        &component_name,
+                    )?;
+                }
                 let component_props = match component_kind {
                     None => {
                         if component_type.is_some()
@@ -1071,5 +1080,151 @@ impl<A: LanguageAdapter> CanonicalJsTsSourceFacts for TreeSitterAnalyzer<A> {
         let facts = Arc::new(facts);
         cache.insert(cache_key, Arc::clone(&facts));
         Some(facts)
+    }
+}
+
+/// The column-presence CHECKs of `source_js_ts_exports`: `name` and
+/// `local_name` are NULL or non-empty, kinds 0 and 1 carry no import, and kinds
+/// 2 to 4 carry no local name. Any other combination is a corrupt row.
+fn validate_export_columns<I: std::fmt::Debug>(
+    kind: i64,
+    name: &Option<String>,
+    local_name: &Option<String>,
+    import: &Option<I>,
+) -> Result<()> {
+    if name.as_deref().is_some_and(str::is_empty)
+        || local_name.as_deref().is_some_and(str::is_empty)
+        || (matches!(kind, 0 | 1) && import.is_some())
+        || (matches!(kind, 2..=4) && local_name.is_some())
+    {
+        return Err(StoreError::corrupt(format!(
+            "invalid JS/TS export columns for kind {kind}: name {name:?}, local_name {local_name:?}, import {import:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// The compound CHECK on `source_js_ts_declarations.component_kind`: which of
+/// the component type, import and name columns a kind carries; all others are
+/// NULL, and a component name is non-empty.
+fn validate_component_columns<T: std::fmt::Debug, I: std::fmt::Debug>(
+    kind: i64,
+    component_type: &Option<T>,
+    component_import: &Option<I>,
+    component_name: &Option<String>,
+) -> Result<()> {
+    let (type_present, import_present, name_present) = match kind {
+        0 | 3 => (true, false, false),
+        1 => (false, false, true),
+        2 => (false, true, false),
+        // An out-of-vocabulary kind is rejected where the kind is decoded.
+        _ => return Ok(()),
+    };
+    if component_type.is_some() != type_present
+        || component_import.is_some() != import_present
+        || component_name.is_some() != name_present
+        || component_name.as_deref().is_some_and(str::is_empty)
+    {
+        return Err(StoreError::corrupt(format!(
+            "invalid JS/TS component columns for kind {kind}: type {component_type:?}, import {component_import:?}, name {component_name:?}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod persisted_column_shape_tests {
+    use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15587: JS/TS export and component rows that break their column-presence CHECKs were decoded instead of failing closed"
+    )]
+    fn corrupt_export_and_component_shapes_fail_closed_through_the_schema_rows() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+            .unwrap();
+        // (kind, name, local_name, import): valid rows first, then each broken shape.
+        for (ordinal, (kind, name, local_name, import)) in [
+            (0, Some("a"), Some("a"), None),
+            (2, Some("b"), None, Some(0)),
+            (0, Some("a"), Some("a"), Some(0)),
+            (1, Some("a"), None, Some(0)),
+            (3, Some("a"), Some("a"), Some(0)),
+            (0, Some(""), Some("a"), None),
+            (1, Some("a"), Some(""), None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO source_js_ts_exports(blob_id, ordinal, occurrence_id, name, kind, local_name, import_id, is_esm) VALUES(1, ?1, 0, ?2, ?3, ?4, ?5, 1)",
+                rusqlite::params![ordinal as i64, name, kind, local_name, import],
+            )
+            .unwrap();
+        }
+        // (component_kind, component_type_id, component_import_id, component_name)
+        for (ordinal, (kind, type_id, import, name)) in [
+            (0, Some(0), None, None),
+            (1, None, None, Some("n")),
+            (0, None, None, None),
+            (0, Some(0), Some(0), None),
+            (1, None, None, Some("")),
+            (2, Some(0), Some(0), None),
+            (3, Some(0), None, Some("n")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO source_js_ts_declarations(blob_id, ordinal, declaration_id, is_interface, is_global, is_callable, component_kind, component_type_id, component_import_id, component_name) VALUES(1, ?1, ?1, 0, 0, 0, ?2, ?3, ?4, ?5)",
+                rusqlite::params![ordinal as i64, kind, type_id, import, name],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("PRAGMA ignore_check_constraints=OFF")
+            .unwrap();
+
+        let exports = conn
+            .prepare("SELECT kind, name, local_name, import_id FROM source_js_ts_exports ORDER BY ordinal")
+            .unwrap()
+            .query_map([], |row| {
+                Ok(validate_export_columns(
+                    row.get(0)?,
+                    &row.get::<_, Option<String>>(1)?,
+                    &row.get::<_, Option<String>>(2)?,
+                    &row.get::<_, Option<i64>>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(exports[..2].iter().all(|result| result.is_ok()));
+        for (index, result) in exports.iter().enumerate().skip(2) {
+            let error = result.as_ref().unwrap_err();
+            assert!(error.is_corrupt(), "export {index}: {error:?}");
+        }
+
+        let components = conn
+            .prepare("SELECT component_kind, component_type_id, component_import_id, component_name FROM source_js_ts_declarations ORDER BY ordinal")
+            .unwrap()
+            .query_map([], |row| {
+                Ok(validate_component_columns(
+                    row.get(0)?,
+                    &row.get::<_, Option<i64>>(1)?,
+                    &row.get::<_, Option<i64>>(2)?,
+                    &row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(components[..2].iter().all(|result| result.is_ok()));
+        for (index, result) in components.iter().enumerate().skip(2) {
+            let error = result.as_ref().unwrap_err();
+            assert!(error.is_corrupt(), "component {index}: {error:?}");
+        }
     }
 }

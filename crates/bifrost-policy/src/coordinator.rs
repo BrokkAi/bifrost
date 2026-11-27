@@ -14,6 +14,7 @@ use brokk_bifrost_analysis::analyzer::reuse_verdict::{
     Admitted, ReuseVerdict, SelectionView, admit,
 };
 use brokk_bifrost_analysis::analyzer::{EvaluationExecution, join_evaluation_verdict};
+use brokk_bifrost_core::execution_memory_budget::{ExecutionMemoryBudget, RequestMemoryBudget};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -56,14 +57,17 @@ use brokk_bifrost_analysis::analyzer::{
 };
 use brokk_bifrost_analysis::path_normalization::NormalizePath;
 use brokk_bifrost_analysis::path_utils::rel_path_string;
-use brokk_bifrost_analysis::schema_version::SchemaVersionOrigin;
-use brokk_bifrost_analysis::workspace_document::WorkspaceRoot;
-use brokk_bifrost_rql::structural::CodeQueryExecutionLimits;
-use brokk_bifrost_rql::structural::identifier_typos::IdentifierTypoTable;
-use brokk_bifrost_rql::structural::search::CodeQueryExecutionScope;
-use brokk_bifrost_tools::diff_analysis::{
+use brokk_bifrost_analysis::revision_input::{
     RevisionExport, RevisionSubtree, RevisionWorkspace, changed_buffer_ranges, export_revision,
     resolve_revision_subtree, worktree_paths_match_head, worktree_tracked_content_is_tree,
+};
+use brokk_bifrost_analysis::schema_version::SchemaVersionOrigin;
+use brokk_bifrost_analysis::workspace_document::WorkspaceRoot;
+use brokk_bifrost_rql::structural::identifier_typos::IdentifierTypoTable;
+use brokk_bifrost_rql::structural::search::CodeQueryExecutionScope;
+use brokk_bifrost_rql::structural::{
+    CodeQueryDiagnostic, CodeQueryExecutionLimits, DiagnosticLanguageFamily,
+    plan_option_iii_snapshot_diagnostics,
 };
 
 use super::budget::{PolicySourceCensus, effective_grant};
@@ -76,18 +80,22 @@ use super::baseline::{
 use super::builtin::{BuiltInPolicySelectionRecord, BuiltInRejection, BuiltInRejectionNotice};
 use super::catalog::{CatalogRegistryLimits, TaintCatalogRegistry};
 use super::definition::{
-    FindingSeverity, PolicyCategoryId, PolicyId, RqlpDocument, UnknownVerdict,
+    FindingSeverity, PolicyAnalysis, PolicyCategoryId, PolicyId, RqlpDocument, UnknownVerdict,
 };
 use super::evaluator::{
-    DefaultPolicyEvaluator, PolicyEvaluationContext, PolicyEvaluator,
-    policy_supports_execution_scope, policy_uses_only_file_facts,
+    BoundedForwardReachabilityPlan, BoundedReachabilityEvalOutcome, DefaultPolicyEvaluator,
+    PolicyEvaluationContext, PolicyEvaluator, RelationalResidentMode,
+    ResidentSelectedRootsEligibility, ResidentSelectedRootsFallbackReason,
+    classify_resident_selected_roots_eligibility, policy_supports_execution_scope,
+    policy_uses_only_file_facts, prepared_relational_policy_bindings, resident_file_language,
+    resident_selected_root_gaps, worst_case_bounded_fallback_scope,
 };
 use super::finding::{FindingDiffDisposition, PolicyFindingDiff};
 use super::finding::{
     PolicyDiagnostic, PolicyDiagnosticCode, PolicyDiagnosticImpact, PolicyDiagnosticSeverity,
     PolicyFailureReason, PolicyFinding, PolicyIncompleteReason, PolicyRun, PolicyRunCompletion,
-    PolicyRunScope, PolicySelectionProvenance, PolicyWorkMetric, PolicyWorkReport, PolicyWorkUnit,
-    UnavailablePolicyCapability,
+    PolicyRunScope, PolicyRunScopeKind, PolicySelectionProvenance, PolicyWorkMetric,
+    PolicyWorkReport, PolicyWorkUnit, UnavailablePolicyCapability,
 };
 use super::finding_identity::{FindingIdentityStability, PolicyFindingId};
 use super::loading::{PolicyDocumentLoadError, read_rqlp_document};
@@ -270,17 +278,21 @@ impl TryFrom<BTreeMap<String, u64>> for PolicyCostHints {
     }
 }
 
-/// Caller-owned evaluation deadlines for single policies, in milliseconds.
+/// Caller-owned deadlines for single policies, in milliseconds.
 ///
-/// A policy's deadline starts when its evaluation starts. When it passes, that
-/// policy ends inconclusive with `rule_deadline_exceeded` and the rest of the
-/// batch goes on; a policy without an entry runs until the batch deadline.
+/// A policy's deadline is the time the batch may spend working on that policy:
+/// preparing it (a taint policy's compile and the flow batches it takes part
+/// in) and evaluating it. The clock runs only while the policy is being
+/// worked on, so time it waits for a pool worker is not counted. When the
+/// allowance is spent, that policy ends inconclusive with
+/// `rule_deadline_exceeded` and the rest of the batch goes on; a policy
+/// without an entry runs until the batch deadline.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize)]
 #[serde(try_from = "BTreeMap<String, u64>")]
 pub struct PolicyDeadlines(BTreeMap<String, u64>);
 
 impl PolicyDeadlines {
-    fn of(&self, policy_id: &PolicyId) -> Option<Duration> {
+    pub(crate) fn of(&self, policy_id: &PolicyId) -> Option<Duration> {
         self.0
             .get(policy_id.as_str())
             .copied()
@@ -376,6 +388,11 @@ pub struct PolicyEvaluationOptions {
     builtin_pack_rejections: Vec<BuiltInRejectionNotice>,
     /// The changed range the runs are scoped to.
     range: PolicyRangeRequest,
+    /// Resident selected seed roots, distinct from authored
+    /// `PolicyScopeDocument` root exclusions and changed-range requests.
+    /// `None` means absent (whole workspace); `Some(vec![])` means present-empty
+    /// (zero seed roots for eligible policies).
+    resident_selected_roots: Option<Vec<WorkspaceRelativePath>>,
     /// The known identifier misspellings the active rules packs supply. Part
     /// of every unit key, so a different table never reuses a stale answer.
     identifier_typos: Option<Arc<IdentifierTypoTable>>,
@@ -436,6 +453,7 @@ impl PolicyEvaluationOptions {
             builtin_selection: None,
             builtin_pack_rejections: Vec::new(),
             range: PolicyRangeRequest::Workspace,
+            resident_selected_roots: None,
             identifier_typos: None,
             warm_base: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -648,6 +666,31 @@ impl PolicyEvaluationOptions {
     pub const fn range(&self) -> &PolicyRangeRequest {
         &self.range
     }
+
+    /// Restrict eligible queries' seed files to `seed_files`, including each
+    /// operand of an eligible file-local set. The resident analyzer,
+    /// dependencies, and workspace preparation see the whole workspace.
+    ///
+    /// Canonicalizes `seed_files` into sorted, deduplicated order. Passing an
+    /// empty iterator sets `Some(&[])`, which is distinct from an absent
+    /// selection (`None`). Authored policy-scope root exclusions still apply.
+    /// Cannot be combined with `diff_base` or changed-range requests.
+    pub fn with_resident_selected_roots(
+        mut self,
+        seed_files: impl IntoIterator<Item = WorkspaceRelativePath>,
+    ) -> Self {
+        let mut roots: Vec<WorkspaceRelativePath> = seed_files.into_iter().collect();
+        roots.sort();
+        roots.dedup();
+        self.resident_selected_roots = Some(roots);
+        self
+    }
+
+    /// Selected workspace-relative seed roots for a resident
+    /// evaluation, or `None` when no resident selection was requested.
+    pub fn resident_selected_roots(&self) -> Option<&[WorkspaceRelativePath]> {
+        self.resident_selected_roots.as_deref()
+    }
 }
 
 /// Complete canonical report plus the already precedence-resolved CLI status.
@@ -831,16 +874,35 @@ impl PolicyBatchOutcome {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolicyCoordinatorErrorKind {
+    Other,
+    InternalDispatchMismatch,
+}
+
 #[derive(Debug)]
 pub struct PolicyCoordinatorError {
+    kind: PolicyCoordinatorErrorKind,
     message: String,
 }
 
 impl PolicyCoordinatorError {
     fn new(message: impl Into<String>) -> Self {
         Self {
+            kind: PolicyCoordinatorErrorKind::Other,
             message: message.into(),
         }
+    }
+
+    fn internal_dispatch_mismatch(message: impl Into<String>) -> Self {
+        Self {
+            kind: PolicyCoordinatorErrorKind::InternalDispatchMismatch,
+            message: format!("internal_dispatch_mismatch: {}", message.into()),
+        }
+    }
+
+    pub const fn kind(&self) -> PolicyCoordinatorErrorKind {
+        self.kind
     }
 }
 
@@ -942,6 +1004,7 @@ enum InputOutcome {
     Pending(PreparedPolicy),
     Diagnostic(PolicyReportDiagnostic),
     Runnable(PolicyId),
+    NotRun(PolicyId),
 }
 
 // Primary diagnostics collectively name every duplicate source. Keep only a
@@ -965,7 +1028,7 @@ pub fn evaluate_policy_files(
         root.as_ref(),
         policy_files,
         options,
-        PolicyBatchBudget::default(),
+        PolicyBatchBudget::from_process_defaults(),
         PolicyRegistryLimits::default(),
         retention_budget,
     )
@@ -984,7 +1047,7 @@ pub fn evaluate_policy_files_with_analyzer(
     cancellation: Option<&CancellationToken>,
     retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
 ) -> Result<PolicyBatchOutcome, PolicyCoordinatorError> {
-    let batch_budget = PolicyBatchBudget::default();
+    let batch_budget = PolicyBatchBudget::from_process_defaults();
     if policy_files.is_empty() {
         return Err(PolicyCoordinatorError::new(
             "policy evaluation requires at least one policy file",
@@ -1025,7 +1088,7 @@ pub fn evaluate_policy_inputs(
         root.as_ref(),
         policy_inputs,
         options,
-        PolicyBatchBudget::default(),
+        PolicyBatchBudget::from_process_defaults(),
         PolicyRegistryLimits::default(),
         PolicyWorkspaceSource::Root,
         None,
@@ -1051,7 +1114,7 @@ pub fn evaluate_policy_inputs_with_host_activation_context(
         root.as_ref(),
         policy_inputs,
         options,
-        PolicyBatchBudget::default(),
+        PolicyBatchBudget::from_process_defaults(),
         PolicyRegistryLimits::default(),
         PolicyWorkspaceSource::RootWithHost(host),
         None,
@@ -1077,7 +1140,7 @@ pub fn evaluate_policy_inputs_with_analyzer(
         root.as_ref(),
         policy_inputs,
         options,
-        PolicyBatchBudget::default(),
+        PolicyBatchBudget::from_process_defaults(),
         PolicyRegistryLimits::default(),
         PolicyWorkspaceSource::Supplied(workspace),
         Some(flow_state),
@@ -1117,7 +1180,7 @@ pub fn evaluate_policy_inputs_for_host_session(
         root.as_ref(),
         policy_inputs,
         options,
-        PolicyBatchBudget::default(),
+        PolicyBatchBudget::from_process_defaults(),
         PolicyRegistryLimits::default(),
         PolicyWorkspaceSource::HostSession(session),
         None,
@@ -1146,7 +1209,7 @@ pub fn evaluate_policy_inputs_with_analyzer_and_host_activation(
         root.as_ref(),
         policy_inputs,
         options,
-        PolicyBatchBudget::default(),
+        PolicyBatchBudget::from_process_defaults(),
         PolicyRegistryLimits::default(),
         PolicyWorkspaceSource::Supplied(workspace),
         Some(flow_state),
@@ -1209,7 +1272,7 @@ pub fn evaluate_policy_inputs_with_analyzer_and_semantic_models(
         root.as_ref(),
         policy_inputs,
         options,
-        PolicyBatchBudget::default(),
+        PolicyBatchBudget::from_process_defaults(),
         PolicyRegistryLimits::default(),
         PolicyWorkspaceSource::Supplied(workspace),
         Some(flow_state),
@@ -1372,7 +1435,7 @@ pub fn suppression_preflight_failure_outcome(
         ))
     })?;
     report.replace_execution(complete_execution);
-    let batch_budget = PolicyBatchBudget::default();
+    let batch_budget = PolicyBatchBudget::from_process_defaults();
     assert!(
         report.retained_size() <= batch_budget.max_retained_report_bytes(),
         "suppression preflight report must fit the policy report budget"
@@ -1405,7 +1468,7 @@ pub fn workspace_snapshot_deadline_outcome_with_preflight(
     )?;
     deadline_before_evaluation_outcome(
         options,
-        PolicyBatchBudget::default(),
+        PolicyBatchBudget::from_process_defaults(),
         None,
         None,
         suppression_preflight.outcome().sources.clone(),
@@ -1736,7 +1799,7 @@ fn evaluate_policy_inputs_with_analyzer_and_suppression_preflight_impl(
             "policy evaluation requires at least one policy input",
         ));
     }
-    let batch_budget = PolicyBatchBudget::default();
+    let batch_budget = PolicyBatchBudget::from_process_defaults();
     if policy_inputs.len() > batch_budget.max_policies() {
         return Err(PolicyCoordinatorError::new(format!(
             "policy evaluation accepts at most {} policy inputs",
@@ -1924,6 +1987,25 @@ pub(crate) fn activate_owned_policy_workspace(
     config: Option<&WorkspacePacksConfig>,
     cancellation: &CancellationToken,
 ) -> Result<Option<WorkspacePacksActivation>, WorkspaceActivationError> {
+    // On a host session's workspace whose session registered its Full
+    // activation, run that same activation with the session's sources, so the
+    // two share one key and one retained activation (#14705). Otherwise
+    // activate on our own, as before.
+    if let Some(activation) =
+        brokk_bifrost_analysis::analyzer::packs_document::activate_registered_workspace_sources(
+            workspace,
+            &AnalyzerConfig::default(),
+            root,
+            config,
+            Some(root),
+            std::sync::Arc::new(
+                brokk_bifrost_analysis::analyzer::packs_document::PassThroughCurrentness,
+            ),
+            cancellation,
+        )
+    {
+        return activation;
+    }
     activate_workspace_semantic_sources(
         workspace,
         &AnalyzerConfig::default(),
@@ -2088,6 +2170,73 @@ pub const ENGINE_POLICY_CAPABILITIES: &[&str] = &[
 enum PolicyCapabilityAvailability {
     Available,
     Unavailable { reason: String },
+}
+
+/// The identities a taint policy cannot bind in this workspace when every
+/// selector of its source role (sources and entry points) or of its sink role
+/// names a qualified locator that no active model or declaration provides
+/// (a zero or inactive-model answer).
+///
+/// Taint endpoint selectors defer their locators past registration, so a
+/// missing identity used to surface only at compile time, as a failed run
+/// (`endpoint_role_unresolved`). Such a policy can find no flow at all, the
+/// same as a match policy whose locator fails at registration, so it is
+/// reported as not run with the same unavailable-locator capabilities
+/// (#15470). A role with one selector that resolves, or fails for another
+/// reason (an ambiguous, partial or incomplete locator, which leaves flows
+/// possible), still compiles and reports its own gaps.
+fn unavailable_taint_endpoint_identities(
+    policy: &LoadedPolicy,
+    spec: &crate::resolved::ResolvedTaintPolicySpec,
+    analyzer: &dyn IAnalyzer,
+) -> Vec<UnavailablePolicyCapability> {
+    let selectors = policy
+        .resolved_selectors()
+        .iter()
+        .map(|selector| (&selector.path, selector))
+        .collect::<HashMap<_, _>>();
+    let unavailable = |path: &crate::definition::PolicySelectorPath| {
+        let (_, query) = selectors.get(path)?.as_query()?;
+        let mut query = query.clone();
+        match crate::locator::resolve_query_locators(
+            &mut query,
+            &mut Vec::new(),
+            crate::locator::LocatorResolution::analyzer_only(analyzer),
+        ) {
+            Err(error)
+                if crate::locator::is_absent_identity_locator_code(error.diagnostic.code) =>
+            {
+                Some(UnavailablePolicyCapability {
+                    label: error.diagnostic.code.to_owned(),
+                    reason: error.diagnostic.message.clone(),
+                })
+            }
+            _ => None,
+        }
+    };
+    let role = |paths: Vec<&crate::definition::PolicySelectorPath>| {
+        if paths.is_empty() {
+            return None;
+        }
+        paths
+            .into_iter()
+            .map(unavailable)
+            .collect::<Option<Vec<_>>>()
+    };
+    let sources = role(
+        spec.sources
+            .iter()
+            .chain(&spec.entry_points)
+            .map(|source| &source.definition.selector_path)
+            .collect(),
+    );
+    let sinks = role(
+        spec.sinks
+            .iter()
+            .map(|sink| &sink.definition.selector_path)
+            .collect(),
+    );
+    sources.into_iter().chain(sinks).flatten().collect()
 }
 
 fn policy_capability_availability(
@@ -2480,7 +2629,8 @@ fn pack_activation_review(
         .flat_map(|expectation| match &expectation.selection {
             StandardLibraryPackSelection::Declared { dependency_ids } => dependency_ids.as_slice(),
             StandardLibraryPackSelection::NotSelected { .. }
-            | StandardLibraryPackSelection::Unpinned => &[],
+            | StandardLibraryPackSelection::Unpinned
+            | StandardLibraryPackSelection::PinnedOtherRelease { .. } => &[],
         })
         .map(String::as_str)
         .collect::<HashSet<_>>();
@@ -2652,6 +2802,16 @@ fn workspace_activation_diagnostic(
         WorkspaceActivationError::ShippedModels(error) => report_diagnostic(
             PolicyReportDiagnosticCode::PackActivationFailed,
             format!("failed to activate shipped semantic models: {error}"),
+            None,
+            None,
+            Vec::new(),
+            crate::RelatedLocationOmissions::Known(0),
+        ),
+        // A refused re-entry fails the request closed, like a failed catalog.
+        WorkspaceActivationError::Reentry { .. }
+        | WorkspaceActivationError::CurrentnessUnknown(_) => report_diagnostic(
+            PolicyReportDiagnosticCode::PackActivationFailed,
+            format!("failed to activate workspace packs: {error}"),
             None,
             None,
             Vec::new(),
@@ -2858,7 +3018,9 @@ fn record_standard_library_packs(
                 StandardLibraryPackSelection::NotSelected { reason } => {
                     (PolicyPackDecisionStatus::Rejected, reason.clone())
                 }
-                StandardLibraryPackSelection::Declared { .. } | StandardLibraryPackSelection::Unpinned
+                StandardLibraryPackSelection::Declared { .. }
+                | StandardLibraryPackSelection::Unpinned
+                | StandardLibraryPackSelection::PinnedOtherRelease { .. }
                     if runtime_decided.contains(expectation.pack_id) =>
                 {
                     continue;
@@ -2866,6 +3028,10 @@ fn record_standard_library_packs(
                 StandardLibraryPackSelection::Unpinned => (
                     PolicyPackDecisionStatus::Missing,
                     "the project's toolchain is unpinned; no installed standard-library pack is available for approximate activation. Install a Bifrost-packs release with `bifrost install-semantic-packs`".to_owned(),
+                ),
+                StandardLibraryPackSelection::PinnedOtherRelease { channel } => (
+                    PolicyPackDecisionStatus::Missing,
+                    format!("the workspace pins release {channel}; no installed standard-library pack is available for approximate activation. Install a Bifrost-packs release with `bifrost install-semantic-packs`"),
                 ),
                 StandardLibraryPackSelection::Declared { dependency_ids } => {
                     let assumed = ecosystem.discovery.dependencies.iter().any(|dependency| {
@@ -3192,6 +3358,665 @@ impl PolicyProgress {
     }
 }
 
+/// Per-policy dispatch decision for a resident selected-roots request.
+#[derive(Debug)]
+enum ResidentPolicyDispatch {
+    /// Positive starting roots are restricted to the authored domain
+    /// intersected with `S`.
+    /// `seed_files` holds only actual `ProjectFile`s present in
+    /// `workspace.analyzer().analyzed_files()`; paths excluded by authored
+    /// `PolicyScopeDocument::excludes_root` are neither roots nor gaps.
+    SelectedRoots {
+        scope: PolicyRunScope,
+        seed_files: Vec<ProjectFile>,
+        unindexed_paths: Vec<WorkspaceRelativePath>,
+        /// One diagnostic list per prepared binding, when Option III supplies
+        /// the workspace census omitted by restricted query execution.
+        snapshot_diagnostics: Option<Vec<Vec<CodeQueryDiagnostic>>>,
+    },
+    BoundedForwardReachability {
+        scope: PolicyRunScope,
+        seed_files: Vec<ProjectFile>,
+        unindexed_paths: Vec<WorkspaceRelativePath>,
+        allowed_workspace_files: Vec<ProjectFile>,
+        plan: BoundedForwardReachabilityPlan,
+    },
+    /// Policy keeps its original authored domain (`U` or authored `scoped_files`)
+    /// with typed resident-fallback attribution.
+    WholeFallback(PolicyRunScope),
+}
+
+impl ResidentPolicyDispatch {
+    const fn scope(&self) -> &PolicyRunScope {
+        match self {
+            Self::SelectedRoots { scope, .. }
+            | Self::BoundedForwardReachability { scope, .. }
+            | Self::WholeFallback(scope) => scope,
+        }
+    }
+
+    const fn uses_selected_roots(&self) -> bool {
+        matches!(
+            self,
+            Self::SelectedRoots { .. } | Self::BoundedForwardReachability { .. }
+        )
+    }
+}
+
+/// Pre-validated resident selected-roots execution plan for one policy batch.
+struct ResidentSelectionBatch {
+    project_root: PathBuf,
+    active_languages: BTreeSet<Language>,
+    unindexed_source_languages: HashMap<WorkspaceRelativePath, BTreeSet<Language>>,
+    workspace_all_rel_paths: Option<HashSet<WorkspaceRelativePath>>,
+    dispatch_by_policy: HashMap<PolicyId, ResidentPolicyDispatch>,
+    /// Analyzed roots before applying any policy's authored exclusions.
+    selected_workspace_files: Vec<ProjectFile>,
+}
+
+/// Read the resident listing and per-language indexed inventory certificates.
+fn resident_option_iii_snapshot_complete(
+    workspace: &WorkspaceAnalyzer,
+    families: &BTreeSet<DiagnosticLanguageFamily>,
+) -> bool {
+    use brokk_bifrost_analysis::analyzer::languages::omission_hides_source;
+    use brokk_bifrost_analysis::analyzer::semantic_model::runtime::SemanticModelOverlayRead;
+
+    let analyzer = workspace.analyzer();
+    let Ok((_, omissions)) = analyzer.generation_membership().listing() else {
+        return false;
+    };
+    if matches!(
+        analyzer.semantic_model_overlay_read(),
+        SemanticModelOverlayRead::Pending(_)
+    ) {
+        return false;
+    }
+    let providers = analyzer.structural_fact_providers();
+    let active_languages = analyzer.languages();
+    if families.iter().any(|family| {
+        !providers
+            .iter()
+            .any(|provider| family.matches_language(provider.structural_language()))
+    }) {
+        return false;
+    }
+    let overlays = analyzer.project().overlay_content();
+    for language in Language::ANALYZABLE {
+        if !DiagnosticLanguageFamily::of_language(language).is_some_and(|f| families.contains(&f)) {
+            continue;
+        }
+        if omissions
+            .iter()
+            .any(|omission| omission_hides_source(language, omission))
+        {
+            return false;
+        }
+        if let Some(provider) = providers
+            .iter()
+            .find(|p| p.structural_language() == language)
+        {
+            // Indexed completeness also requires successful listing/source
+            // synchronization. A source overlay withdraws the listing proof
+            // even if the overlay itself was indexed.
+            if !provider.structural_inventory_complete()
+                || overlays.as_ref().is_some_and(|overlays| {
+                    overlays.entries().iter().any(|(file, _)| {
+                        language_for_file(file) == language || provider.structural_claims_file(file)
+                    })
+                })
+            {
+                return false;
+            }
+        } else if active_languages.contains(&language) {
+            return false;
+        }
+    }
+    if families.contains(&DiagnosticLanguageFamily::CSharp) {
+        let WorkspaceAnalyzer::Multi(multi) = workspace else {
+            return false;
+        };
+        let Some(delegate) = multi.delegates().get(&Language::CSharp) else {
+            return false;
+        };
+        let csharp = delegate.analyzer();
+        if !csharp
+            .selected_workspace_snapshots_for_reads()
+            .is_some_and(|snapshots| snapshots.get("csharp").is_some())
+        {
+            return false;
+        }
+        // C# query entry verifies its selected generation's decision
+        // certificate (cached by the adapter, including for ephemeral stores).
+        let scope = AnalyzerQueryScope::for_advisory_read(csharp);
+        if scope.store_error().is_some() || scope.read_completion().is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+impl ResidentSelectionBatch {
+    #[allow(clippy::too_many_arguments)]
+    fn build<'a>(
+        selected_paths: &[WorkspaceRelativePath],
+        root: &Path,
+        workspace: Option<&WorkspaceAnalyzer>,
+        workspace_files: &[ProjectFile],
+        scope_document: Option<&PolicyScopeDocument>,
+        policy_categories: &HashMap<PolicyId, PolicyCategoryId>,
+        runnable_policies: impl IntoIterator<Item = &'a LoadedPolicy>,
+        per_policy_budget: &PolicyBudget,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Self, PolicyCoordinatorError> {
+        let project_root = workspace
+            .map(|workspace| workspace.analyzer().project().root().to_path_buf())
+            .unwrap_or_else(|| root.to_path_buf());
+        let active_languages = workspace
+            .map(|workspace| workspace.analyzer().languages())
+            .unwrap_or_default();
+        let workspace_by_rel: HashMap<&Path, &ProjectFile> = workspace_files
+            .iter()
+            .map(|file| (file.rel_path(), file))
+            .collect();
+        // The authored-exclusion audit counts the requested roster, including a
+        // selected source the analyzer refused at admission: an exclusion that
+        // removes it still changed the run.
+        let selected_workspace_files = if scope_document.is_some() {
+            selected_paths
+                .iter()
+                .map(|path| {
+                    workspace_by_rel
+                        .get(path.as_path())
+                        .map(|file| (*file).clone())
+                        .unwrap_or_else(|| ProjectFile::new(&project_root, path.as_path()))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut dispatch_entries = Vec::new();
+        let mut all_unindexed_paths = HashSet::<WorkspaceRelativePath>::new();
+        let mut workspace_has_nonportable_native_path = None;
+        let mut all_files = None;
+        let mut refused_sources = None;
+        let mut option_iii_workspace_paths = None;
+        let mut option_iii_snapshot_completeness = HashMap::new();
+        let uncancelled = CancellationToken::new();
+        let cancellation = cancellation.unwrap_or(&uncancelled);
+        'policies: for policy in runnable_policies {
+            let policy_id = policy.definition().metadata.id.clone();
+            let is_relational = matches!(
+                &policy.definition().analysis,
+                PolicyAnalysis::Assertion { spec } if spec.relational.is_some()
+            );
+            let prepared = is_relational
+                .then(|| prepared_relational_policy_bindings(policy))
+                .flatten();
+            let mut eligibility = if is_relational {
+                match prepared.as_ref().map(|prepared| prepared.mode) {
+                    Some(
+                        RelationalResidentMode::StrictlyValueLocal
+                        | RelationalResidentMode::PresenceOnlyOptionIii,
+                    ) => ResidentSelectedRootsEligibility::Eligible,
+                    _ => ResidentSelectedRootsEligibility::WholeFallback(
+                        ResidentSelectedRootsFallbackReason::RelationalAssertion,
+                    ),
+                }
+            } else {
+                classify_resident_selected_roots_eligibility(policy)
+            };
+            // The whole census includes unindexed templates and refused
+            // sources. A lossy native path cannot authorize file attribution.
+            if is_relational && eligibility == ResidentSelectedRootsEligibility::Eligible {
+                let nonportable =
+                    workspace_has_nonportable_native_path.get_or_insert_with(|| {
+                        use brokk_bifrost_core::analyzer::query_batch::{
+                            KnownNonIndexedReason, SourceAdmissionRefusalCode,
+                        };
+
+                        let files = all_files.get_or_insert_with(|| {
+                            workspace.and_then(|workspace| {
+                                brokk_bifrost_rql::structural::workspace_template_listing(
+                                    Some(workspace),
+                                    workspace.analyzer(),
+                                )
+                                .ok()
+                            })
+                        });
+                        let refusals = refused_sources.get_or_insert_with(|| {
+                            workspace
+                                .map(|workspace| workspace.analyzer().known_refused_sources())
+                                .unwrap_or_default()
+                        });
+                        workspace_files.iter().any(|file| {
+                            WorkspaceRelativePath::try_from_path(file.rel_path()).is_err()
+                        }) || files.as_ref().map_or(workspace.is_some(), |files| {
+                            files.iter().any(|file| {
+                                let is_embedded_template = file
+                                    .rel_path()
+                                    .extension()
+                                    .and_then(|ext| ext.to_str())
+                                    .is_some_and(|ext| {
+                                        let lower = ext.to_ascii_lowercase();
+                                        Language::ANALYZABLE.iter().any(|language| {
+                                            language
+                                                .reference_only_sibling_extensions()
+                                                .contains(&lower.as_str())
+                                        })
+                                    });
+                                is_embedded_template
+                                    && WorkspaceRelativePath::try_from_path(file.rel_path())
+                                        .is_err()
+                            })
+                        }) || refusals.iter().any(|(_, source)| {
+                            !matches!(
+                                source.reason(),
+                                KnownNonIndexedReason::SourceAdmissionRefused {
+                                    code: SourceAdmissionRefusalCode::Binary,
+                                    ..
+                                }
+                            ) && WorkspaceRelativePath::try_from_path(source.path()).is_err()
+                        })
+                    });
+                if *nonportable {
+                    eligibility = ResidentSelectedRootsEligibility::WholeFallback(
+                        ResidentSelectedRootsFallbackReason::RelationalAssertion,
+                    );
+                }
+            }
+            match eligibility {
+                eligibility @ (ResidentSelectedRootsEligibility::Eligible
+                | ResidentSelectedRootsEligibility::BoundedForwardReachability(_)) => {
+                    let categories = policy_categories
+                        .get(&policy_id)
+                        .map(std::slice::from_ref)
+                        .unwrap_or_default();
+                    let mut effective_paths = Vec::new();
+                    let mut seed_files = Vec::new();
+                    let mut unindexed_paths = Vec::new();
+                    for path in selected_paths {
+                        if scope_document.is_some_and(|doc| {
+                            doc.excludes_root(path.as_str(), &policy_id, categories)
+                        }) {
+                            continue;
+                        }
+                        effective_paths.push(path.clone());
+                        if let Some(file) = workspace_by_rel.get(path.as_path()) {
+                            seed_files.push((*file).clone());
+                        } else {
+                            unindexed_paths.push(path.clone());
+                        }
+                    }
+                    let snapshot_diagnostics = if let Some(prepared) = prepared.as_ref()
+                        && prepared.mode == RelationalResidentMode::PresenceOnlyOptionIii
+                    {
+                        let mut snapshots = || {
+                            let workspace = workspace?;
+                            let analyzer = workspace.analyzer();
+                            let mut families = BTreeSet::new();
+                            for path in &effective_paths {
+                                let file = ProjectFile::new(&project_root, path.as_path());
+                                let refusal_language = refused_sources
+                                    .as_ref()
+                                    .into_iter()
+                                    .flatten()
+                                    .find(|(_, source)| source.path() == file.rel_path())
+                                    .map(|(language, _)| *language);
+                                if let Some(language) = refusal_language
+                                    .or_else(|| resident_file_language(analyzer, &file))
+                                {
+                                    families
+                                        .insert(DiagnosticLanguageFamily::of_language(language)?);
+                                } else if workspace_by_rel.contains_key(path.as_path()) {
+                                    return None;
+                                }
+                            }
+                            if !*option_iii_snapshot_completeness
+                                .entry(families.clone())
+                                .or_insert_with(|| {
+                                    resident_option_iii_snapshot_complete(workspace, &families)
+                                })
+                            {
+                                return None;
+                            }
+                            let all_paths = option_iii_workspace_paths.get_or_insert_with(|| {
+                                all_files.as_ref().and_then(Option::as_ref).map(|files| {
+                                    files
+                                        .iter()
+                                        .filter_map(|file| {
+                                            WorkspaceRelativePath::try_from_path(file.rel_path())
+                                                .ok()
+                                        })
+                                        .collect::<HashSet<_>>()
+                                })
+                            });
+                            // The restricted executor's seed roster contains only
+                            // analyzed files. A requested refusal or embedded
+                            // template is still absent from that executor's census.
+                            let selected_files = seed_files
+                                .iter()
+                                .map(ProjectFile::rel_path)
+                                .collect::<HashSet<_>>();
+                            prepared
+                                .queries
+                                .iter()
+                                .map(|query| {
+                                    plan_option_iii_snapshot_diagnostics(
+                                        analyzer,
+                                        &query.plan,
+                                        all_paths.as_ref(),
+                                        &families,
+                                        |path| {
+                                            selected_files.contains(Path::new(path))
+                                                || scope_document.is_some_and(|doc| {
+                                                    doc.excludes_root(path, &policy_id, categories)
+                                                })
+                                        },
+                                        cancellation,
+                                    )
+                                })
+                                .collect::<Option<Vec<_>>>()
+                        };
+                        let Some(diagnostics) = snapshots() else {
+                            let reason =
+                                ResidentSelectedRootsFallbackReason::RelationalSnapshotIncomplete;
+                            let scope = PolicyRunScope::resident_workspace_fallback(vec![
+                                reason.description(),
+                            ]);
+                            dispatch_entries
+                                .push((policy_id, ResidentPolicyDispatch::WholeFallback(scope)));
+                            continue 'policies;
+                        };
+                        Some(diagnostics)
+                    } else {
+                        None
+                    };
+                    all_unindexed_paths.extend(unindexed_paths.iter().cloned());
+                    let scope =
+                        PolicyRunScope::try_selected_roots(effective_paths, per_policy_budget)
+                            .map_err(|error| {
+                                PolicyCoordinatorError::new(format!(
+                                    "failed to reserve resident selected-roots scope: {error}"
+                                ))
+                            })?;
+                    let dispatch =
+                        if let ResidentSelectedRootsEligibility::BoundedForwardReachability(plan) =
+                            eligibility
+                        {
+                            let allowed_workspace_files = workspace_files
+                                .iter()
+                                .filter(|file| language_for_file(file) == Language::Rust)
+                                .filter(|file| {
+                                    !scope_document.is_some_and(|doc| {
+                                        doc.excludes_root(
+                                            &rel_path_string(file),
+                                            &policy_id,
+                                            categories,
+                                        )
+                                    })
+                                })
+                                .cloned()
+                                .collect();
+                            ResidentPolicyDispatch::BoundedForwardReachability {
+                                scope,
+                                seed_files,
+                                unindexed_paths,
+                                allowed_workspace_files,
+                                plan,
+                            }
+                        } else {
+                            ResidentPolicyDispatch::SelectedRoots {
+                                scope,
+                                seed_files,
+                                unindexed_paths,
+                                snapshot_diagnostics,
+                            }
+                        };
+                    dispatch_entries.push((policy_id, dispatch));
+                }
+                ResidentSelectedRootsEligibility::WholeFallback(reason) => {
+                    let scope =
+                        PolicyRunScope::resident_workspace_fallback(vec![reason.description()]);
+                    dispatch_entries
+                        .push((policy_id, ResidentPolicyDispatch::WholeFallback(scope)));
+                }
+            }
+        }
+
+        // Preserve language ownership even for roots with no analyzed seed.
+        // Read each delegate's refusal evidence once for the selection, then
+        // retain only paths that survived at least one policy's authored scope.
+        let unindexed_files = all_unindexed_paths
+            .into_iter()
+            .map(|path| (ProjectFile::new(&project_root, path.as_path()), path))
+            .collect::<HashMap<_, _>>();
+        let mut unindexed_source_languages: HashMap<_, BTreeSet<_>> = HashMap::new();
+        if !unindexed_files.is_empty()
+            && let Some(WorkspaceAnalyzer::Multi(analyzer)) = workspace
+        {
+            for (&language, delegate) in analyzer.delegates() {
+                let analyzer = delegate.analyzer();
+                let providers = analyzer.structural_fact_providers();
+                for (file, path) in &unindexed_files {
+                    if analyzer.owns_source_file(file)
+                        || providers
+                            .iter()
+                            .any(|provider| provider.structural_claims_file(file))
+                    {
+                        unindexed_source_languages
+                            .entry(path.clone())
+                            .or_default()
+                            .insert(language);
+                    }
+                }
+                for index in analyzer.workspace_fact_indexes() {
+                    let language = index.fact_index_language();
+                    let refusals = index.refused_source_blobs().map_err(|error| {
+                        PolicyCoordinatorError::new(format!(
+                            "failed to read selected-root source-admission refusals for {}: {error}",
+                            language.config_label()
+                        ))
+                    })?;
+                    for (file, _) in refusals {
+                        if let Some(path) = unindexed_files.get(&file) {
+                            unindexed_source_languages
+                                .entry(path.clone())
+                                .or_default()
+                                .insert(language);
+                        }
+                    }
+                }
+            }
+        }
+
+        let workspace_all_rel_paths = if !unindexed_files.is_empty() {
+            workspace.and_then(|workspace| {
+                brokk_bifrost_rql::structural::workspace_template_listing(
+                    Some(workspace),
+                    workspace.analyzer(),
+                )
+                .ok()
+                .map(|files| {
+                    files
+                        .iter()
+                        .filter_map(|file| {
+                            WorkspaceRelativePath::try_from_path(file.rel_path()).ok()
+                        })
+                        .collect()
+                })
+            })
+        } else {
+            None
+        };
+
+        let dispatch_by_policy = dispatch_entries.into_iter().collect();
+
+        Ok(Self {
+            project_root,
+            active_languages,
+            unindexed_source_languages,
+            workspace_all_rel_paths,
+            dispatch_by_policy,
+            selected_workspace_files,
+        })
+    }
+
+    #[cfg(all(test, unix))]
+    fn dispatch(&self, policy_id: &PolicyId) -> Option<&ResidentPolicyDispatch> {
+        self.dispatch_by_policy.get(policy_id)
+    }
+
+    fn require_dispatch(
+        &self,
+        policy_id: &PolicyId,
+    ) -> Result<&ResidentPolicyDispatch, PolicyCoordinatorError> {
+        self.dispatch_by_policy.get(policy_id).ok_or_else(|| {
+            PolicyCoordinatorError::internal_dispatch_mismatch(format!(
+                "runnable policy `{policy_id}` has no resident selected-roots dispatch scope"
+            ))
+        })
+    }
+
+    fn is_selected_roots(&self, policy_id: &PolicyId) -> bool {
+        self.dispatch_by_policy
+            .get(policy_id)
+            .is_some_and(ResidentPolicyDispatch::uses_selected_roots)
+    }
+}
+
+fn reserve_resident_selection_scopes(
+    batch_budget: PolicyBatchBudget,
+    report_evaluation: &PolicyReportEvaluationContext,
+    inputs: &[InputOutcome],
+    registry: &PolicyRegistry,
+    selection: &ResidentSelectionBatch,
+    not_run_runs: &HashMap<PolicyId, PolicyRun>,
+) -> Result<(), PolicyCoordinatorError> {
+    let mut builder = PolicyReportBuilder::new_with_suppression_audit(
+        batch_budget,
+        inputs.len(),
+        report_evaluation.clone(),
+        Vec::new(),
+        Vec::new(),
+    )
+    .map_err(|error| {
+        PolicyCoordinatorError::new(format!(
+            "failed to reserve resident selected-roots scope in batch budget: {error}"
+        ))
+    })?;
+    for input in inputs {
+        match input {
+            InputOutcome::Diagnostic(diagnostic) => {
+                builder
+                    .register_primary_diagnostic(diagnostic.clone())
+                    .map_err(|error| {
+                        PolicyCoordinatorError::new(format!(
+                            "failed to reserve resident selected-roots scope in batch budget: {error}"
+                        ))
+                    })?;
+            }
+            InputOutcome::NotRun(id) => {
+                let policy = registry
+                    .policies()
+                    .find(|policy| &policy.definition().metadata.id == id)
+                    .ok_or_else(|| {
+                        PolicyCoordinatorError::internal_dispatch_mismatch(format!(
+                            "not-run policy `{id}` is missing from the registry"
+                        ))
+                    })?;
+                let run = not_run_runs.get(id).ok_or_else(|| {
+                    PolicyCoordinatorError::internal_dispatch_mismatch(format!(
+                        "not-run policy `{id}` has no preconstructed not-run outcome"
+                    ))
+                })?;
+                builder
+                    .register_policy(PolicyRuleDescriptor::from_loaded(policy), run.clone())
+                    .map_err(|error| {
+                        PolicyCoordinatorError::new(format!(
+                            "failed to reserve resident not-run policy `{id}` in batch budget: {error}"
+                        ))
+                    })?;
+            }
+            InputOutcome::Runnable(id) => {
+                let policy = registry
+                    .policies()
+                    .find(|policy| &policy.definition().metadata.id == id)
+                    .ok_or_else(|| {
+                        PolicyCoordinatorError::internal_dispatch_mismatch(format!(
+                            "runnable policy `{id}` is missing from the registry"
+                        ))
+                    })?;
+                let dispatch = selection.require_dispatch(id)?;
+                let mut scope = dispatch.scope();
+                let fallback_scope;
+                if matches!(
+                    dispatch,
+                    ResidentPolicyDispatch::BoundedForwardReachability { .. }
+                ) {
+                    fallback_scope = worst_case_bounded_fallback_scope();
+                    if retained_extra(&fallback_scope) > retained_extra(scope) {
+                        scope = &fallback_scope;
+                    }
+                }
+                builder
+                    .reserve_mandatory_policy_scope(policy, scope)
+                    .map_err(|error| {
+                        PolicyCoordinatorError::new(format!(
+                            "failed to reserve resident selected-roots scope in batch budget: {error}"
+                        ))
+                    })?;
+            }
+            InputOutcome::Pending(_) => {
+                return Err(PolicyCoordinatorError::internal_dispatch_mismatch(
+                    "policy input remained unresolved before resident scope reservation",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The files a scope document admits for one policy it narrows.
+pub(crate) struct ScopedPolicyFiles {
+    /// The admitted analyzed files, which the policy's seeds enumerate.
+    seeds: Vec<ProjectFile>,
+    /// The admitted source files that admission refused. No seed scan sees
+    /// them, so the evaluation reports each as a coverage gap (#14646).
+    refused_sources: Vec<String>,
+    /// The admitted embedded-template files (reference-only sibling
+    /// extensions such as `.erb`), which no adapter reads; the evaluation
+    /// reports each as unsearched, as a whole run does (#11370).
+    template_files: Vec<ProjectFile>,
+}
+
+fn record_peak_tracked_bytes(
+    run: &mut PolicyRun,
+    budget: &ExecutionMemoryBudget,
+) -> Result<(), PolicyCoordinatorError> {
+    const NAME: &str = "evaluation.peak_tracked_bytes";
+    if run
+        .work()
+        .metrics()
+        .iter()
+        .any(|metric| metric.name() == NAME)
+    {
+        return Ok(());
+    }
+    let metric = PolicyWorkMetric::try_new(
+        NAME,
+        PolicyWorkUnit::Bytes,
+        budget.local_peak_bytes() as u64,
+    )
+    .map_err(|error| {
+        PolicyCoordinatorError::new(format!("invalid execution memory metric: {error}"))
+    })?;
+    run.work_mut().try_push_metric(metric).map_err(|error| {
+        PolicyCoordinatorError::new(format!("failed to record execution memory: {error}"))
+    })
+}
+
 /// Evaluate exactly one runnable policy.
 ///
 /// The call touches shared immutable state and the thread-safe reuse context
@@ -3209,9 +4034,11 @@ fn evaluate_policy_once(
     root_memo: &brokk_bifrost_rql::TypeFlowRootMemo,
     cancellation: Option<&CancellationToken>,
     head_incremental: Option<&PolicyIncrementalContext<'_>>,
-    scoped_files: &HashMap<PolicyId, Vec<ProjectFile>>,
+    scoped_files: &HashMap<PolicyId, ScopedPolicyFiles>,
+    resident_selection: Option<&ResidentSelectionBatch>,
     workspace_files: &[ProjectFile],
     per_policy_budget: PolicyBudget,
+    request_memory_budget: Option<Arc<RequestMemoryBudget>>,
     options: &PolicyEvaluationOptions,
     workspace_has_analyzable_files: bool,
     range: &ChangedRangeResolution,
@@ -3224,15 +4051,38 @@ fn evaluate_policy_once(
     let started_after_batch_deadline = policy_deadline_reached(cancellation)?;
     // A child token: the policy's own deadline cancels this evaluation alone,
     // while the batch's deadline and explicit cancellation still reach it.
+    // Preparation already spent part of the allowance.
     let policy_cancellation = options.policy_deadlines.of(&policy_id).map(|deadline| {
+        let prepared = taint
+            .preparation_elapsed
+            .get(&policy_id)
+            .copied()
+            .unwrap_or_default();
         cancellation
             .map_or_else(CancellationToken::new, CancellationToken::child)
-            .with_timeout(deadline)
+            .with_timeout(deadline.saturating_sub(prepared))
     });
-    let mut evaluation_budget = per_policy_budget;
-    if scoped_files.contains_key(&policy_id)
-        && let Some(incremental) = head_incremental
-    {
+    let resident_dispatch = resident_selection
+        .map(|selection| selection.require_dispatch(&policy_id))
+        .transpose()?;
+    let resident_scope = resident_dispatch.map(ResidentPolicyDispatch::scope);
+    let resident_selected =
+        resident_dispatch.is_some_and(ResidentPolicyDispatch::uses_selected_roots);
+    // Reserve the scope, rule descriptor and incomplete-reason allowance
+    // before retaining the run's findings and diagnostics.
+    let budget_for_scope = |scope: &PolicyRunScope| {
+        let reserved = retained_extra(scope)
+            .saturating_add(PolicyRuleDescriptor::from_loaded(policy).retained_size())
+            .saturating_add(super::report::PER_POLICY_INCOMPLETE_REASON_ALLOWANCE);
+        per_policy_budget.with_remaining_report_bytes(
+            per_policy_budget
+                .max_retained_report_bytes()
+                .saturating_sub(reserved),
+        )
+    };
+    let mut evaluation_budget = resident_scope.map_or(per_policy_budget, budget_for_scope);
+    let disable_whole_units = scoped_files.contains_key(&policy_id) || resident_selected;
+    if disable_whole_units && let Some(incremental) = head_incremental {
         incremental.record_run(PolicyIncrementalRun::whole_family(policy_id.clone()));
     }
     let context = PolicyEvaluationContext {
@@ -3249,8 +4099,9 @@ fn evaluate_policy_once(
         cancellation: policy_cancellation.as_ref().or(cancellation),
         cvss_overlays: &[],
         organizational_risk: &[],
-        // Scoped evaluations do not publish or replay whole-domain units.
-        incremental: if scoped_files.contains_key(&policy_id) {
+        // Scoped and resident selected-root evaluations do not publish or
+        // replay whole-domain policy output units.
+        incremental: if disable_whole_units {
             None
         } else {
             head_incremental
@@ -3260,6 +4111,19 @@ fn evaluate_policy_once(
     crate::phase_cpu::reset();
     let policy_started = Instant::now();
 
+    let mut fallback_scope = None;
+    let policy_memory_budget = taint
+        .memory_by_policy
+        .get(&policy_id)
+        .cloned()
+        .unwrap_or_else(|| {
+            ExecutionMemoryBudget::new(
+                per_policy_budget.max_pipeline_bytes(),
+                request_memory_budget,
+            )
+        });
+    let _memory_scope =
+        super::evaluator::PolicyMemoryScope::install(Arc::clone(&policy_memory_budget));
     let evaluated = {
         let _scope = brokk_bifrost_analysis::profiling::scope_with(|| {
             format!(
@@ -3267,14 +4131,56 @@ fn evaluate_policy_once(
                 policy.definition().metadata.id.as_str()
             )
         });
-        match scoped_files.get(&policy_id) {
-            Some(selected) => evaluator.evaluate_in_scope(
+        let evaluate_authored_scope = |budget: &mut PolicyBudget| match scoped_files.get(&policy_id)
+        {
+            Some(scoped) => evaluator.evaluate_in_scope(
+                policy,
+                &context,
+                budget,
+                CodeQueryExecutionScope::for_seed_files(&scoped.seeds, workspace_files)
+                    .with_execution_memory_budget(Arc::clone(&policy_memory_budget))
+                    .with_scoped_refused_sources(&scoped.refused_sources)
+                    .with_scoped_template_files(&scoped.template_files),
+            ),
+            None => evaluator.evaluate(policy, &context, budget),
+        };
+        match resident_dispatch {
+            Some(ResidentPolicyDispatch::SelectedRoots {
+                seed_files,
+                snapshot_diagnostics,
+                ..
+            }) => evaluator.evaluate_resident_selected_roots(
                 policy,
                 &context,
                 &mut evaluation_budget,
-                CodeQueryExecutionScope::for_seed_files(selected, workspace_files),
+                seed_files,
+                workspace_files,
+                snapshot_diagnostics.as_deref(),
             ),
-            None => evaluator.evaluate(policy, &context, &mut evaluation_budget),
+            Some(ResidentPolicyDispatch::BoundedForwardReachability {
+                seed_files,
+                allowed_workspace_files,
+                plan,
+                ..
+            }) => match evaluator.evaluate_bounded_forward_reachability(
+                policy,
+                &context,
+                &mut evaluation_budget,
+                *plan,
+                seed_files,
+                workspace_files,
+                allowed_workspace_files,
+            ) {
+                Ok(BoundedReachabilityEvalOutcome::Scoped(run)) => Ok(*run),
+                Ok(BoundedReachabilityEvalOutcome::Fallback { reason }) => {
+                    let scope = PolicyRunScope::resident_workspace_fallback(vec![reason]);
+                    evaluation_budget = budget_for_scope(&scope);
+                    fallback_scope = Some(scope);
+                    evaluate_authored_scope(&mut evaluation_budget)
+                }
+                Err(error) => Err(error),
+            },
+            _ => evaluate_authored_scope(&mut evaluation_budget),
         }
     };
     let elapsed = policy_started.elapsed();
@@ -3283,6 +4189,7 @@ fn evaluate_policy_once(
         Err(error) => failed_evaluation_run(policy, error.to_string(), &evaluation_budget)?,
     };
     if options.policy_timings() {
+        record_peak_tracked_bytes(&mut run, &policy_memory_budget)?;
         let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         let metric = PolicyWorkMetric::try_new(
             EVALUATION_ELAPSED_METRIC,
@@ -3421,6 +4328,35 @@ fn evaluate_policy_once(
     if policy_reads_incomplete_pack_data(policy, options) {
         run.mark_inconclusive(PolicyIncompleteReason::CapabilityIncomplete);
     }
+    let gaps = match (
+        resident_dispatch,
+        resident_selection,
+        fallback_scope.is_none(),
+    ) {
+        (
+            Some(
+                ResidentPolicyDispatch::SelectedRoots {
+                    unindexed_paths, ..
+                }
+                | ResidentPolicyDispatch::BoundedForwardReachability {
+                    unindexed_paths, ..
+                },
+            ),
+            Some(selection),
+            true,
+        ) => resident_selected_root_gaps(
+            policy,
+            unindexed_paths,
+            &selection.project_root,
+            &selection.active_languages,
+            &selection.unindexed_source_languages,
+            selection.workspace_all_rel_paths.as_ref(),
+        ),
+        _ => Vec::new(),
+    };
+    for gap in &gaps {
+        run.mark_inconclusive(gap.reason);
+    }
     let batch_deadline_reached = policy_deadline_reached(cancellation)?;
     let stopped = matches!(
         run.completion(),
@@ -3471,6 +4407,26 @@ fn evaluate_policy_once(
                 "failed to apply the declared unknown-result verdict: {error}"
             ))
         })?;
+    // The verdict occupies its actual diagnostic slot and bytes before
+    // optional per-root details compete for the remaining space.
+    if !gaps.is_empty() {
+        run.retain_selected_root_diagnostics(
+            gaps.into_iter().map(|gap| {
+                PolicyDiagnostic::new_bounded(
+                    PolicyDiagnosticCode::CodeQuery {
+                        code: gap
+                            .code
+                            .try_into()
+                            .expect("selected-root gap code is registered"),
+                    },
+                    PolicyDiagnosticSeverity::Warning,
+                    PolicyDiagnosticImpact::RunIncomplete,
+                    gap.message,
+                )
+            }),
+            &evaluation_budget,
+        );
+    }
     // A fail-closed run gates exactly as a finding at the policy's own severity
     // would, so the threshold is read from the same option the findings are.
     let fail_closed = run.unknown_verdict() == Some(UnknownVerdict::FailClosed)
@@ -3480,10 +4436,20 @@ fn evaluate_policy_once(
                 &policy.definition().metadata.severity,
                 None,
             ));
-    let run = record_unscoped_range(run, range);
-    // Serialized only when a host listens: a caller may ask to stream
-    // without supplying the progress token that delivery needs.
-    if options.stream_runs
+    let run = match fallback_scope.as_ref().or(resident_scope) {
+        Some(scope) => run
+            .try_with_scope(Some(scope.clone()), &per_policy_budget)
+            .map_err(|error| {
+                PolicyCoordinatorError::new(format!(
+                    "failed to attach resident policy run scope: {error}"
+                ))
+            })?,
+        None => record_unscoped_range(run, range),
+    };
+    // Resident selected-roots batches publish only their final report.
+    // Other batches serialize evaluations here only when a host listens.
+    if resident_selection.is_none()
+        && options.stream_runs
         && let Some(cancellation) = cancellation
         && cancellation.delivers_results()
     {
@@ -3550,10 +4516,52 @@ impl<'a> BatchClock<'a> {
     }
 }
 
+/// The releases workspaces pin that differ from the installed standard-library
+/// pack's release, by language label (#13869).
+fn pinned_other_releases(
+    activation: Option<&WorkspacePacksActivation>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut releases = BTreeMap::<String, BTreeSet<String>>::new();
+    for ecosystem in activation
+        .into_iter()
+        .flat_map(|activation| &activation.outcome.ecosystems)
+    {
+        for expectation in ecosystem.discovery.standard_library_pack_expectations() {
+            if let Some(channel) = expectation.pinned_other_release() {
+                releases
+                    .entry(expectation.language.config_label().to_owned())
+                    .or_default()
+                    .insert(channel.to_owned());
+            }
+        }
+    }
+    releases
+}
+
+/// The toolchain releases the selected approximate packs were extracted from,
+/// by language label.
+fn approximate_pack_releases(
+    shards: &[std::sync::Arc<
+        brokk_bifrost_analysis::analyzer::store::active_models::ActiveSemanticModelShard,
+    >],
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut releases = BTreeMap::<String, BTreeSet<String>>::new();
+    for shard in shards.iter().filter(|shard| shard.approximate()) {
+        if let Some(release) = shard.manifest.rust_toolchain_release() {
+            releases
+                .entry(shard.manifest.language.clone())
+                .or_default()
+                .insert(release.to_owned());
+        }
+    }
+    releases
+}
+
 fn approximate_dependency_advisories(
     shards: &[std::sync::Arc<
         brokk_bifrost_analysis::analyzer::store::active_models::ActiveSemanticModelShard,
     >],
+    pinned_releases: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<BTreeSet<String>, PolicyCoordinatorError> {
     let mut dependency_advisories = BTreeSet::new();
     for shard in shards.iter().filter(|shard| shard.approximate()) {
@@ -3569,8 +4577,18 @@ fn approximate_dependency_advisories(
                         "selected shared Rust assumption has no Rust version",
                     )
                 })?;
+            let basis = match pinned_releases
+                .get("rust")
+                .filter(|releases| !releases.is_empty())
+            {
+                Some(releases) => format!(
+                    "the workspace pins release {}",
+                    releases.iter().cloned().collect::<Vec<_>>().join(", ")
+                ),
+                None => "the project's toolchain is unpinned".to_owned(),
+            };
             dependency_advisories.insert(format!(
-                "ADVISORY: selected {}@{}; the project's toolchain is unpinned; assumed Rust toolchain {version} from the selected standard library",
+                "ADVISORY: selected {}@{}; {basis}; assumed Rust toolchain {version} from the selected standard library",
                 shard.manifest.pack_id, shard.manifest.version,
             ));
         }
@@ -3618,12 +4636,21 @@ fn evaluate_prepared_policy_inputs(
     let execution = Arc::new(EvaluationExecution::default());
     let _execution = execution.install();
     let _product_entry = brokk_bifrost_analysis::analyzer::enter_product_entry();
+    if options.resident_selected_roots().is_some()
+        && (options.diff_base().is_some() || *options.range() != PolicyRangeRequest::Workspace)
+    {
+        return Err(PolicyCoordinatorError::new(
+            "resident selected roots cannot be combined with diff_base or changed-range requests",
+        ));
+    }
     let registration_started = Instant::now();
     let requested_policy_ids = inputs
         .iter()
         .filter_map(|input| match input {
             InputOutcome::Pending(prepared) => Some(prepared.policy_id.clone()),
-            InputOutcome::Runnable(policy_id) => Some(policy_id.clone()),
+            InputOutcome::Runnable(policy_id) | InputOutcome::NotRun(policy_id) => {
+                Some(policy_id.clone())
+            }
             InputOutcome::Diagnostic(_) => None,
         })
         .collect::<Vec<_>>();
@@ -3642,7 +4669,9 @@ fn evaluate_prepared_policy_inputs(
                     required_capabilities: prepared.required_capabilities.clone(),
                     selection_provenance: prepared.selection_provenance,
                 }),
-                InputOutcome::Runnable(_) | InputOutcome::Diagnostic(_) => None,
+                InputOutcome::Runnable(_)
+                | InputOutcome::NotRun(_)
+                | InputOutcome::Diagnostic(_) => None,
             })
             .collect::<Vec<_>>()
     } else {
@@ -3982,8 +5011,14 @@ fn evaluate_prepared_policy_inputs(
                 ) {
                     Ok(activation) => Some(activation),
                     Err(error) => {
-                        let failed_configured_catalog =
-                            matches!(&error, WorkspaceActivationError::Catalog(_));
+                        // A refused re-entry fails the request closed, as a
+                        // failed catalog does (#14705).
+                        let failed_configured_catalog = matches!(
+                            &error,
+                            WorkspaceActivationError::Catalog(_)
+                                | WorkspaceActivationError::Reentry { .. }
+                                | WorkspaceActivationError::CurrentnessUnknown(_)
+                        );
                         if failed_configured_catalog {
                             workspace_activation_failure = Some(error.to_string());
                         }
@@ -4065,7 +5100,9 @@ fn evaluate_prepared_policy_inputs(
             InputOutcome::Pending(prepared) => {
                 Some((index, prepared.policy_id.clone(), prepared.source.clone()))
             }
-            InputOutcome::Diagnostic(_) | InputOutcome::Runnable(_) => None,
+            InputOutcome::Diagnostic(_) | InputOutcome::Runnable(_) | InputOutcome::NotRun(_) => {
+                None
+            }
         })
         .collect::<Vec<_>>();
     pending_indexes
@@ -4074,6 +5111,12 @@ fn evaluate_prepared_policy_inputs(
     let mut input_by_policy_id = HashMap::new();
     let mut selected_policy_metadata = HashMap::new();
     let mut unavailable_locators = HashMap::new();
+    // Strictly request-scoped memo for qualified-locator resolution across the
+    // policies in this single registration pass; backed by the owner's
+    // retention budget and explicitly dropped before evaluation begins.
+    let registration_locator_memo = crate::locator::RegistrationLocatorMemo::new(
+        workspace.map_or(retention_budget, WorkspaceAnalyzer::retention_budget),
+    );
     for (input_index, _, source) in pending_indexes {
         if policy_deadline_reached(cancellation)? {
             return deadline_before_evaluation_outcome(
@@ -4103,10 +5146,11 @@ fn evaluate_prepared_policy_inputs(
             });
             match workspace {
                 Some(workspace) => registry
-                    .register_policy_bytes_with_analyzer(
+                    .register_policy_bytes_with_analyzer_and_memo(
                         prepared.source.clone(),
                         prepared.bytes.as_bytes(),
                         workspace.analyzer(),
+                        &registration_locator_memo,
                     )
                     .map(|policy| policy.definition().metadata.id.clone()),
                 None => registry
@@ -4181,6 +5225,7 @@ fn evaluate_prepared_policy_inputs(
             }
         }
     }
+    drop(registration_locator_memo);
 
     if options.require_explicit_schema_versions() {
         for policy in registry.policies() {
@@ -4205,7 +5250,9 @@ fn evaluate_prepared_policy_inputs(
         .iter()
         .filter_map(|input| match input {
             InputOutcome::Runnable(policy_id) => Some(policy_id.clone()),
-            InputOutcome::Pending(_) | InputOutcome::Diagnostic(_) => None,
+            InputOutcome::Pending(_) | InputOutcome::Diagnostic(_) | InputOutcome::NotRun(_) => {
+                None
+            }
         })
         .collect::<HashSet<_>>();
 
@@ -4324,6 +5371,13 @@ fn evaluate_prepared_policy_inputs(
                     }
                 }),
         );
+        if let (Some(workspace), Some(spec)) = (workspace, policy.resolved_taint()) {
+            unavailable_capabilities.extend(unavailable_taint_endpoint_identities(
+                policy,
+                spec,
+                workspace.analyzer(),
+            ));
+        }
         if unavailable_capabilities.is_empty() {
             continue;
         }
@@ -4354,6 +5408,25 @@ fn evaluate_prepared_policy_inputs(
         not_run_runs.insert(policy_id.clone(), run);
         runnable_ids.remove(policy_id);
     }
+    if !not_run_runs.is_empty() {
+        for input in &mut inputs {
+            if let InputOutcome::Runnable(policy_id) = input
+                && not_run_runs.contains_key(policy_id)
+            {
+                *input = InputOutcome::NotRun(policy_id.clone());
+            }
+        }
+    }
+    debug_assert_eq!(
+        inputs
+            .iter()
+            .filter_map(|input| match input {
+                InputOutcome::Runnable(policy_id) => Some(policy_id.clone()),
+                _ => None,
+            })
+            .collect::<HashSet<_>>(),
+        runnable_ids
+    );
     let evaluation_policy_ids = registry
         .policies()
         .filter(|policy| runnable_ids.contains(&policy.definition().metadata.id))
@@ -4387,7 +5460,21 @@ fn evaluate_prepared_policy_inputs(
     let head_snapshot = (options.incremental() && supplied_incremental.is_none())
         .then(|| workspace.and_then(workspace_snapshot))
         .flatten();
-    let unit_store = head_snapshot.map(|_| BatchUnitStore::of(workspace));
+    let request_memory_budget = Some(
+        supplied_incremental
+            .and_then(|incremental| {
+                incremental
+                    .store()
+                    .lock()
+                    .expect("policy-unit store mutex poisoned")
+                    .request_memory_budget()
+            })
+            .unwrap_or_else(|| {
+                RequestMemoryBudget::new(batch_budget.max_request_execution_bytes())
+            }),
+    );
+    let unit_store =
+        head_snapshot.map(|_| BatchUnitStore::of(workspace, request_memory_budget.clone()));
     let mut runs = not_run_runs;
     let owned_flow_state = supplied_flow_state
         .is_none()
@@ -4543,6 +5630,8 @@ fn evaluate_prepared_policy_inputs(
     // warning the author can read rather than as a failed run.
     if let Some(active) = activation_for_report.and_then(usable_active_semantic_models) {
         let shards = active.shards();
+        let pinned_releases = pinned_other_releases(activation_for_report);
+        let pack_releases = approximate_pack_releases(&shards);
         let packs = shards
             .iter()
             .filter(|shard| {
@@ -4569,12 +5658,29 @@ fn evaluate_prepared_policy_inputs(
         }
         for (language, packs) in packs_by_language {
             let packs = packs.join(", ");
-            let cause = match language.as_str() {
-                "go" => {
-                    "no Go toolchain was observed, so the go.mod `go` lines selected it and std facts are approximate; run with the go command on PATH for exact std facts"
+            let pinned = pinned_releases
+                .get(language.as_str())
+                .filter(|releases| !releases.is_empty())
+                .map(|releases| releases.iter().cloned().collect::<Vec<_>>().join(", "));
+            let cause = match (language.as_str(), pinned) {
+                ("go", _) => {
+                    "no Go toolchain was observed, so the go.mod `go` lines selected it and std facts are approximate; run with the go command on PATH for exact std facts".to_owned()
                 }
-                _ => {
-                    "the project's toolchain is unpinned, so std facts are approximate; pin a toolchain channel in rust-toolchain.toml for exact std facts"
+                (_, Some(pinned)) => match pack_releases.get(language.as_str()) {
+                    Some(releases) if releases.contains(&pinned) => format!(
+                        "the workspace pins release {pinned}; the selected packs name extraction releases {}, including that pin, but exact toolchain identity is not established, so std facts are approximate",
+                        releases.iter().cloned().collect::<Vec<_>>().join(", ")
+                    ),
+                    Some(releases) => format!(
+                        "the workspace pins release {pinned}, but the selected pack was extracted from release {}, so std facts are approximate until a pack for the pinned release exists",
+                        releases.iter().cloned().collect::<Vec<_>>().join(", ")
+                    ),
+                    None => format!(
+                        "the workspace pins release {pinned}; the selected pack does not identify one extraction release, so std facts are approximate"
+                    ),
+                },
+                (_, None) => {
+                    "the project's toolchain is unpinned, so std facts are approximate; pin a toolchain channel in rust-toolchain.toml for exact std facts".to_owned()
                 }
             };
             secondary_diagnostics.push(
@@ -4594,7 +5700,7 @@ fn evaluate_prepared_policy_inputs(
                 })?,
             );
         }
-        let dependency_advisories = approximate_dependency_advisories(&shards)?;
+        let dependency_advisories = approximate_dependency_advisories(&shards, &pinned_releases)?;
         for message in dependency_advisories {
             secondary_diagnostics.push(
                 PolicyReportDiagnostic::try_new(
@@ -4646,26 +5752,55 @@ fn evaluate_prepared_policy_inputs(
     let workspace_files = workspace
         .map(|workspace| workspace.analyzer().analyzed_files())
         .unwrap_or_default();
+    // The source files admission refused, which a scope document admits or
+    // excludes like any other file. Binary refusals are not source and never
+    // become coverage gaps, so they narrow nothing. Read only when a document
+    // can exclude anything.
+    let refused_sources = match (workspace, scope_document.as_ref()) {
+        (Some(workspace), Some(_)) => {
+            use brokk_bifrost_core::analyzer::query_batch::{
+                KnownNonIndexedReason, SourceAdmissionRefusalCode,
+            };
+            let root = workspace.analyzer().project().root();
+            workspace
+                .analyzer()
+                .known_refused_sources()
+                .into_iter()
+                .filter(|(_, refused)| {
+                    !matches!(
+                        refused.reason(),
+                        KnownNonIndexedReason::SourceAdmissionRefused {
+                            code: SourceAdmissionRefusalCode::Binary,
+                            ..
+                        }
+                    )
+                })
+                .map(|(_, refused)| rel_path_string(&ProjectFile::new(root, refused.path())))
+                .collect::<Vec<_>>()
+        }
+        _ => Vec::new(),
+    };
     // A source that cannot honor scope (configuration facts, dependency
     // evidence, Taint, Flow, Typestate) may read project files the analyzer
     // never parses, such as a JSON configuration file, so its exclusion test
     // runs over every project file rather than only the analyzed ones.
     let project_files = match (workspace, scope_document.as_ref()) {
         (Some(workspace), Some(_)) => Some(
-            workspace
-                .analyzer()
-                .project()
-                .all_files_shared()
-                .map_err(|error| {
-                    PolicyCoordinatorError::new(format!(
-                        "failed to list project files for policy scope: {error}"
-                    ))
-                })?,
+            brokk_bifrost_rql::structural::workspace_template_listing(
+                Some(workspace),
+                workspace.analyzer(),
+            )
+            .map_err(|error| {
+                PolicyCoordinatorError::new(format!(
+                    "failed to list project files for policy scope: {error}"
+                ))
+            })?,
         ),
         _ => None,
     };
     let scoped_files = registry
         .policies()
+        .filter(|policy| runnable_ids.contains(&policy.definition().metadata.id))
         .filter_map(|policy| {
             let id = &policy.definition().metadata.id;
             let document = scope_document.as_ref()?;
@@ -4678,6 +5813,11 @@ fn evaluate_prepared_policy_inputs(
                 .filter(|file| !document.excludes_root(&rel_path_string(file), id, categories))
                 .cloned()
                 .collect::<Vec<_>>();
+            let admitted_refused_sources = refused_sources
+                .iter()
+                .filter(|path| !document.excludes_root(path, id, categories))
+                .cloned()
+                .collect::<Vec<_>>();
             // A policy is scoped only when an exclusion removes a file it can
             // read. When nothing is removed, evaluating whole and honoring the
             // scope are the same evaluation, so a source that cannot honor
@@ -4687,10 +5827,144 @@ fn evaluate_prepared_policy_inputs(
                     .iter()
                     .flat_map(|files| files.iter())
                     .any(|file| document.excludes_root(&rel_path_string(file), id, categories));
-            (selected.len() != workspace_files.len() || unsupported_scope)
-                .then(|| (id.clone(), selected))
+            // Excluding a refused source narrows the policy too, but only when
+            // the file lies in one of its own selectors' seed scopes: there a
+            // whole evaluation would report the excluded file as a gap.
+            // Narrowing for an unrelated refusal would trade the whole
+            // evaluation for restricted seeds without changing the domain.
+            // One gap pass per selector, limited to the excluded refused files.
+            let excluded_refused_sources = refused_sources
+                .iter()
+                .filter(|path| document.excludes_root(path, id, categories))
+                .map(String::as_str)
+                .collect::<HashSet<_>>();
+            let excludes_own_refused_source = !excluded_refused_sources.is_empty()
+                && workspace.is_some_and(|workspace| {
+                    policy
+                        .resolved_selectors()
+                        .iter()
+                        .filter_map(|selector| selector.as_query().map(|(_, query)| query))
+                        .any(|query| {
+                            {
+                                // A cancelled pass narrows: the run is stopping, and
+                                // a narrowed run never reports an excluded file.
+                                let gaps = brokk_bifrost_rql::structural::plan_refused_source_gaps(
+                                    workspace.analyzer(),
+                                    &query.plan,
+                                    |path| excluded_refused_sources.contains(path),
+                                    cancellation,
+                                );
+                                gaps.cancelled || !gaps.paths.is_empty()
+                            }
+                        })
+                });
+            let excludes_own_template = project_files.as_ref().is_some_and(|files| {
+                let excluded_templates = files
+                    .iter()
+                    .filter(|file| {
+                        let extension = file
+                            .rel_path()
+                            .extension()
+                            .and_then(|extension| extension.to_str())
+                            .map(str::to_ascii_lowercase);
+                        extension.is_some_and(|extension| {
+                            Language::ANALYZABLE.iter().any(|language| {
+                                language
+                                    .reference_only_sibling_extensions()
+                                    .contains(&extension.as_str())
+                            })
+                        }) && document.excludes_root(&rel_path_string(file), id, categories)
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                !excluded_templates.is_empty()
+                    && policy
+                        .resolved_selectors()
+                        .iter()
+                        .filter_map(|selector| selector.as_query().map(|(_, query)| query))
+                        .any(|query| {
+                            brokk_bifrost_rql::structural::plan_unanalyzed_embedding_diagnostics(
+                                &query.plan,
+                                &excluded_templates,
+                                |_| true,
+                                false,
+                                cancellation,
+                            )
+                            .is_none_or(|diagnostics| !diagnostics.is_empty())
+                        })
+            });
+            (selected.len() != workspace_files.len()
+                || excludes_own_refused_source
+                || excludes_own_template
+                || unsupported_scope)
+                .then(|| {
+                    (
+                        id.clone(),
+                        ScopedPolicyFiles {
+                            seeds: selected,
+                            refused_sources: admitted_refused_sources,
+                            template_files: project_files
+                                .iter()
+                                .flat_map(|files| files.iter())
+                                .filter(|file| {
+                                    let extension = file
+                                        .rel_path()
+                                        .extension()
+                                        .and_then(|extension| extension.to_str())
+                                        .map(str::to_ascii_lowercase);
+                                    extension.is_some_and(|extension| {
+                                        Language::ANALYZABLE.iter().any(|language| {
+                                            language
+                                                .reference_only_sibling_extensions()
+                                                .contains(&extension.as_str())
+                                        })
+                                    }) && !document.excludes_root(
+                                        &rel_path_string(file),
+                                        id,
+                                        categories,
+                                    )
+                                })
+                                .cloned()
+                                .collect(),
+                        },
+                    )
+                })
         })
-        .collect::<HashMap<PolicyId, Vec<ProjectFile>>>();
+        .collect::<HashMap<PolicyId, ScopedPolicyFiles>>();
+    let resident_selection = match options.resident_selected_roots() {
+        Some(selected_paths) => Some(ResidentSelectionBatch::build(
+            selected_paths,
+            root,
+            workspace,
+            &workspace_files,
+            scope_document.as_ref(),
+            &policy_categories,
+            registry
+                .policies()
+                .filter(|policy| runnable_ids.contains(&policy.definition().metadata.id)),
+            &per_policy_budget,
+            cancellation,
+        )?),
+        None => None,
+    };
+    let report_evaluation = PolicyReportEvaluationContext::new(
+        options.evaluation_date(),
+        suppression_sources.clone(),
+        options.scope(),
+        scope_document_state,
+    )
+    .with_builtin_selection(options.builtin_selection.clone())
+    .with_budget(budget_telemetry);
+    if let Some(selection) = &resident_selection {
+        reserve_resident_selection_scopes(
+            batch_budget,
+            &report_evaluation,
+            &inputs,
+            &registry,
+            selection,
+            &runs,
+        )?;
+    }
     let evaluation_started = Instant::now();
     let mut diff_base_elapsed = std::time::Duration::ZERO;
     let preparation_before_diff = preparation_started.elapsed();
@@ -4915,6 +6189,8 @@ fn evaluate_prepared_policy_inputs(
             active_semantic_model_snapshot,
             cancellation,
             &per_policy_budget,
+            request_memory_budget.as_ref(),
+            &options.policy_deadlines,
             changed_files,
             head_incremental,
             #[cfg(any(test, feature = "test-support"))]
@@ -4965,7 +6241,12 @@ fn evaluate_prepared_policy_inputs(
             registry
                 .policies()
                 .filter(|policy| runnable_ids.contains(&policy.definition().metadata.id))
-                .filter(|policy| !scoped_files.contains_key(&policy.definition().metadata.id)),
+                .filter(|policy| !scoped_files.contains_key(&policy.definition().metadata.id))
+                .filter(|policy| {
+                    !resident_selection.as_ref().is_some_and(|selection| {
+                        selection.is_selected_roots(&policy.definition().metadata.id)
+                    })
+                }),
             &per_policy_budget,
         )
     });
@@ -5014,6 +6295,12 @@ fn evaluate_prepared_policy_inputs(
         let mut evaluations = Vec::with_capacity(runnable_policies.len());
         for policy in runnable_policies.iter().copied() {
             batch_clock.observe(PolicyExecutionStage::PolicyEvaluation)?;
+            let policy_id = &policy.definition().metadata.id;
+            let acceptance_hint = acceptance_hints.get(policy_id).ok_or_else(|| {
+                PolicyCoordinatorError::internal_dispatch_mismatch(format!(
+                    "runnable policy `{policy_id}` has no acceptance hint"
+                ))
+            })?;
             evaluations.push(evaluate_policy_once(
                 policy,
                 &evaluator,
@@ -5024,12 +6311,14 @@ fn evaluate_prepared_policy_inputs(
                 cancellation,
                 head_incremental,
                 &scoped_files,
+                resident_selection.as_ref(),
                 &workspace_files,
                 per_policy_budget,
+                request_memory_budget.clone(),
                 options,
                 workspace_has_analyzable_files,
                 &range,
-                &acceptance_hints[&policy.definition().metadata.id],
+                acceptance_hint,
             )?);
         }
         evaluations
@@ -5061,9 +6350,9 @@ fn evaluate_prepared_policy_inputs(
                                 Arc::clone(request),
                             )
                         });
-                (
-                    index,
-                    evaluate_policy_once(
+                let policy_id = &policy.definition().metadata.id;
+                let evaluation = match acceptance_hints.get(policy_id) {
+                    Some(acceptance_hint) => evaluate_policy_once(
                         policy,
                         &evaluator,
                         &taint,
@@ -5073,14 +6362,20 @@ fn evaluate_prepared_policy_inputs(
                         cancellation,
                         head_incremental,
                         &scoped_files,
+                        resident_selection.as_ref(),
                         &workspace_files,
                         per_policy_budget,
+                        request_memory_budget.clone(),
                         options,
                         workspace_has_analyzable_files,
                         &range,
-                        &acceptance_hints[&policy.definition().metadata.id],
+                        acceptance_hint,
                     ),
-                )
+                    None => Err(PolicyCoordinatorError::internal_dispatch_mismatch(format!(
+                        "runnable policy `{policy_id}` has no acceptance hint"
+                    ))),
+                };
+                (index, evaluation)
             });
         results.sort_unstable_by_key(|(index, _)| *index);
         // The first failure in policy order is the one the batch reports, so a
@@ -5161,7 +6456,9 @@ fn evaluate_prepared_policy_inputs(
             && batch_clock.deadline().is_none()
         {
             store.flush();
-            published_snapshot = head_snapshot;
+            if options.resident_selected_roots().is_none() {
+                published_snapshot = head_snapshot;
+            }
             if let Some(publication) = diff_baseline
                 .as_ref()
                 .and_then(|outcome| outcome.publication.as_ref())
@@ -5258,14 +6555,41 @@ fn evaluate_prepared_policy_inputs(
                                 .get(id)
                                 .map(std::slice::from_ref)
                                 .unwrap_or_default();
-                            workspace_files
+                            let selected_roots = resident_selection.as_ref().filter(|_| {
+                                runs.get(id)
+                                    .and_then(PolicyRun::scope)
+                                    .is_some_and(|scope| {
+                                        scope.kind()
+                                            == super::finding::PolicyRunScopeKind::SelectedRoots
+                                    })
+                            });
+                            let analyzed_roots: &[ProjectFile] = selected_roots
+                                .map_or(workspace_files.as_slice(), |selection| {
+                                    selection.selected_workspace_files.as_slice()
+                                });
+                            let analyzed = analyzed_roots
                                 .iter()
                                 .filter(|file| {
                                     review
                                         .entry()
                                         .matches(&rel_path_string(file), id, categories)
                                 })
-                                .count() as u64
+                                .count();
+                            // A refused source is a root too, counted like an
+                            // analyzed file: before language and query filters.
+                            // A resident selected-roots run counts its requested
+                            // roster instead, which already holds refused selected
+                            // sources; the whole-domain list would add roots outside
+                            // the selection.
+                            let refused = if selected_roots.is_some() {
+                                0
+                            } else {
+                                refused_sources
+                                    .iter()
+                                    .filter(|path| review.entry().matches(path, id, categories))
+                                    .count()
+                            };
+                            (analyzed + refused) as u64
                         })
                         .sum();
                     review.set_excluded_root_files(count);
@@ -5274,28 +6598,14 @@ fn evaluate_prepared_policy_inputs(
             }
             None => Vec::new(),
         };
-        let evaluation = PolicyReportEvaluationContext::new(
-            options.evaluation_date(),
-            suppression_sources,
-            options.scope(),
-            scope_document_state,
-        )
-        .with_builtin_selection(options.builtin_selection.clone())
-        .with_budget(budget_telemetry);
-        let mut builder = match PolicyReportBuilder::new_with_suppression_audit(
-            batch_budget,
-            inputs.len(),
-            evaluation.clone(),
-            suppression_reviews,
-            scope_reviews,
-        ) {
-            Ok(builder) => builder,
-            Err(PolicyReportBuilderError::SuppressionAuditPreflightExceeded { .. }) => {
-                for finding in runs.values_mut().flat_map(|run| run.findings_mut()) {
-                    finding.clear_suppression();
-                    finding.clear_scope();
-                }
-                secondary_diagnostics.push(report_diagnostic(
+        let rollback_audits = |runs: &mut HashMap<PolicyId, PolicyRun>,
+                               diagnostics: &mut Vec<PolicyReportDiagnostic>|
+         -> Result<(), PolicyCoordinatorError> {
+            for finding in runs.values_mut().flat_map(|run| run.findings_mut()) {
+                finding.clear_suppression();
+                finding.clear_scope();
+            }
+            diagnostics.push(report_diagnostic(
                 PolicyReportDiagnosticCode::SuppressionAuditRetentionExceeded,
                 format!(
                     "suppression and scope audits exceed the report retention budget; finding acceptance was rolled back, but execution root exclusions remain in effect under {} for policies {:?}",
@@ -5317,71 +6627,8 @@ fn evaluate_prepared_policy_inputs(
                 Vec::new(),
                 crate::RelatedLocationOmissions::Known(0),
             )?);
-                PolicyReportBuilder::new_with_suppression_audit(
-                    batch_budget,
-                    inputs.len(),
-                    evaluation,
-                    Vec::new(),
-                    Vec::new(),
-                )
-                .map_err(|error| {
-                    PolicyCoordinatorError::new(format!(
-                        "policy report preflight failed after disabling suppressions: {error}"
-                    ))
-                })?
-            }
-            Err(error) => {
-                return Err(PolicyCoordinatorError::new(format!(
-                    "policy report preflight failed: {error}"
-                )));
-            }
+            Ok(())
         };
-        // The baseline claims only findings that suppressions and scope left
-        // unclaimed, so it joins after the builder preflight settled those
-        // attachments (a preflight rollback clears them, and the baseline must
-        // see the final claim state).
-        let baseline_review = match baseline_document.as_ref() {
-            Some(document) => {
-                let entries = apply_policy_baseline(document, &registry, &mut runs)?;
-                Some(PolicyBaselineReview::new(
-                    options.baseline().source().relative_path(),
-                    document,
-                    entries,
-                ))
-            }
-            None => None,
-        };
-        let threshold_exceeded = fail_closed_gate
-            || runs.values().flat_map(PolicyRun::findings).any(|finding| {
-                !finding.is_accepted()
-                && options.fail_on().matches(finding.severity())
-                // Keep exact diff decisions for qualified policies when a
-                // different policy lacks complete base evidence. Findings
-                // without a decision retain the ordinary full gate.
-                && finding.diff().is_none_or(|diff| {
-                    diff.disposition() == FindingDiffDisposition::New
-                })
-            });
-        if let Some(review) = diff_review {
-            builder.set_diff(review).map_err(|error| {
-                PolicyCoordinatorError::new(format!(
-                    "failed to retain the policy diff review: {error}"
-                ))
-            })?;
-        }
-        for policy_id in diff_base_policy_unqualified {
-            if let Some(run) = runs.get(&policy_id) {
-                for finding in run.findings() {
-                    if finding.diff().is_none() {
-                        continue;
-                    }
-                    return Err(PolicyCoordinatorError::new(format!(
-                        "unqualified diff-base policy {policy_id} unexpectedly has a finding diff decision for {}",
-                        finding.id()
-                    )));
-                }
-            }
-        }
         // Every diff-base run reports what it reused, including the run that
         // reused nothing. The section is charged to the report's retention budget
         // like the diff review, so a section present in one mode and absent in the
@@ -5414,75 +6661,300 @@ fn evaluate_prepared_policy_inputs(
                 )
             }
         });
-        if let Some(review) = incremental_review.clone() {
-            builder.set_incremental(review).map_err(|error| {
-                PolicyCoordinatorError::new(format!(
-                    "failed to retain the incremental reuse review: {error}"
-                ))
-            })?;
-        }
-        if let Some(review) = packs_review {
-            builder.set_packs(review).map_err(|error| {
-                PolicyCoordinatorError::new(format!(
-                    "failed to retain the pack-activation review: {error}"
-                ))
-            })?;
-        }
-        if let Some(review) = inline_review {
-            builder.set_inline_suppressions(review).map_err(|error| {
-                PolicyCoordinatorError::new(format!(
-                    "failed to retain the inline suppression review: {error}"
-                ))
-            })?;
-        }
-        if let Some(review) = baseline_review {
-            builder.set_baseline(review).map_err(|error| {
-                PolicyCoordinatorError::new(format!(
-                    "failed to retain the policy baseline review: {error}"
-                ))
-            })?;
-        }
-        let mut retained_findings = Vec::new();
-        for input in inputs {
-            batch_clock.observe(PolicyExecutionStage::ReportConstruction)?;
-            match input {
-                InputOutcome::Diagnostic(diagnostic) => builder
-                    .register_primary_diagnostic(diagnostic)
-                    .map_err(|error| {
-                        PolicyCoordinatorError::new(format!(
-                            "failed to reserve a policy diagnostic skeleton: {error}"
+        let baseline_review =
+            |runs: &mut HashMap<PolicyId, PolicyRun>| -> Result<_, PolicyCoordinatorError> {
+                baseline_document
+                    .as_ref()
+                    .map(|document| {
+                        let entries = apply_policy_baseline(document, &registry, runs)?;
+                        Ok(PolicyBaselineReview::new(
+                            options.baseline().source().relative_path(),
+                            document,
+                            entries,
                         ))
-                    })?,
-                InputOutcome::Runnable(policy_id) => {
-                    let policy = registry
-                        .policies()
-                        .find(|policy| policy.definition().metadata.id == policy_id)
-                        .ok_or_else(|| {
-                            PolicyCoordinatorError::new(format!(
-                                "runnable policy `{policy_id}` is missing from the registry"
-                            ))
-                        })?;
-                    let mut run = runs.remove(&policy_id).ok_or_else(|| {
-                        PolicyCoordinatorError::new(format!(
-                            "runnable policy `{policy_id}` has no evaluation outcome"
-                        ))
-                    })?;
-                    retained_findings.push(run.take_findings());
-                    builder
-                        .register_policy(PolicyRuleDescriptor::from_loaded(policy), run)
-                        .map_err(|error| {
-                            PolicyCoordinatorError::new(format!(
-                                "failed to reserve a policy run skeleton: {error}"
-                            ))
-                        })?;
+                    })
+                    .transpose()
+            };
+        let mut builder = if resident_selection.is_some() {
+            let mut audits = Some((suppression_reviews, scope_reviews));
+            let mut inline_review = inline_review;
+            let mut keep_baseline = baseline_document.is_some();
+            loop {
+                let (suppressions, scope) = audits.clone().unwrap_or_default();
+                let baseline_review = if keep_baseline {
+                    baseline_review(&mut runs)?
+                } else {
+                    None
+                };
+                enum ResidentAdmissionError {
+                    Builder(PolicyReportBuilderError),
+                    Coordinator(PolicyCoordinatorError),
                 }
-                InputOutcome::Pending(_) => {
-                    return Err(PolicyCoordinatorError::new(
-                        "internal policy coordinator input remained unresolved",
-                    ));
+                impl From<PolicyReportBuilderError> for ResidentAdmissionError {
+                    fn from(error: PolicyReportBuilderError) -> Self {
+                        Self::Builder(error)
+                    }
+                }
+                impl From<PolicyCoordinatorError> for ResidentAdmissionError {
+                    fn from(error: PolicyCoordinatorError) -> Self {
+                        Self::Coordinator(error)
+                    }
+                }
+                let attempt = || -> Result<PolicyReportBuilder, ResidentAdmissionError> {
+                    let mut builder = PolicyReportBuilder::new_resident_admission(
+                        batch_budget,
+                        inputs.len(),
+                        report_evaluation.clone(),
+                        suppressions,
+                        scope,
+                    )?;
+                    if let Some(review) = packs_review.clone() {
+                        builder.set_packs(review)?;
+                    }
+                    if let Some(review) = inline_review.clone() {
+                        builder.set_inline_suppressions(review)?;
+                    }
+                    if let Some(review) = baseline_review {
+                        builder.set_baseline(review)?;
+                    }
+                    for input in &inputs {
+                        match input {
+                            InputOutcome::Diagnostic(diagnostic) => {
+                                builder.register_resident_primary_diagnostic(diagnostic.clone())?
+                            }
+                            InputOutcome::Runnable(id) | InputOutcome::NotRun(id) => {
+                                let policy = registry
+                                    .policies()
+                                    .find(|policy| &policy.definition().metadata.id == id)
+                                    .ok_or_else(|| {
+                                        PolicyCoordinatorError::internal_dispatch_mismatch(format!(
+                                            "policy `{id}` is missing from the registry"
+                                        ))
+                                    })?;
+                                let run = runs.get_mut(id).ok_or_else(|| {
+                                    PolicyCoordinatorError::internal_dispatch_mismatch(format!(
+                                        "policy `{id}` has no evaluation outcome"
+                                    ))
+                                })?;
+                                builder.register_resident_policy(
+                                    PolicyRuleDescriptor::from_loaded(policy),
+                                    run.report_skeleton(),
+                                )?;
+                            }
+                            InputOutcome::Pending(_) => {
+                                return Err(PolicyCoordinatorError::internal_dispatch_mismatch(
+                                    "policy input remained unresolved during resident report admission",
+                                )
+                                .into());
+                            }
+                        }
+                    }
+                    builder.fit_resident_finding_metadata(&runs)?;
+                    Ok(builder)
+                };
+                match attempt() {
+                    Ok(builder) => break builder,
+                    Err(ResidentAdmissionError::Coordinator(error)) => {
+                        return Err(error);
+                    }
+                    Err(ResidentAdmissionError::Builder(
+                        error @ (PolicyReportBuilderError::SuppressionAuditPreflightExceeded {
+                            ..
+                        }
+                        | PolicyReportBuilderError::BatchRetentionExceeded { .. }),
+                    )) => {
+                        // Retry only a retention refusal. Clear tentative baseline joins
+                        // before recomputing them against the surviving acceptance audits.
+                        for finding in runs.values_mut().flat_map(PolicyRun::findings_mut) {
+                            finding.clear_baseline();
+                        }
+                        if audits.take().is_some_and(|(suppressions, scope)| {
+                            !suppressions.is_empty() || !scope.is_empty()
+                        }) {
+                            rollback_audits(&mut runs, &mut secondary_diagnostics)?;
+                            for finding in runs.values_mut().flat_map(PolicyRun::findings_mut) {
+                                finding.clear_inline_suppression();
+                            }
+                            inline_review = super::inline_suppression::apply_inline_suppressions(
+                                options.inline_suppressions(),
+                                &inline_scan,
+                                &mut runs,
+                            );
+                        } else if inline_review.take().is_some() {
+                            for finding in runs.values_mut().flat_map(PolicyRun::findings_mut) {
+                                finding.clear_inline_suppression();
+                            }
+                            secondary_diagnostics.push(report_diagnostic(
+                                PolicyReportDiagnosticCode::SuppressionAuditRetentionExceeded,
+                                "inline suppression audit exceeded the report retention budget; its acceptance was rolled back",
+                                None, None, Vec::new(), crate::RelatedLocationOmissions::Known(0),
+                            )?);
+                        } else if keep_baseline {
+                            keep_baseline = false;
+                            secondary_diagnostics.push(report_diagnostic(
+                                PolicyReportDiagnosticCode::BaselineAuditRetentionExceeded,
+                                "baseline audit exceeded the report retention budget; its acceptance was rolled back",
+                                None, None, Vec::new(), crate::RelatedLocationOmissions::Known(0),
+                            )?);
+                        } else {
+                            return Err(PolicyCoordinatorError::new(format!(
+                                "failed to admit resident policy report: {error}"
+                            )));
+                        }
+                    }
+                    Err(ResidentAdmissionError::Builder(error)) => {
+                        return Err(PolicyCoordinatorError::new(format!(
+                            "failed to admit resident policy report: {error}"
+                        )));
+                    }
                 }
             }
-        }
+        } else {
+            let evaluation = report_evaluation;
+            let mut builder = match PolicyReportBuilder::new_with_suppression_audit(
+                batch_budget,
+                inputs.len(),
+                evaluation.clone(),
+                suppression_reviews,
+                scope_reviews,
+            ) {
+                Ok(builder) => builder,
+                Err(PolicyReportBuilderError::SuppressionAuditPreflightExceeded { .. }) => {
+                    rollback_audits(&mut runs, &mut secondary_diagnostics)?;
+                    PolicyReportBuilder::new_with_suppression_audit(
+                        batch_budget,
+                        inputs.len(),
+                        evaluation,
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                    .map_err(|error| {
+                        PolicyCoordinatorError::new(format!(
+                            "policy report preflight failed after disabling suppressions: {error}"
+                        ))
+                    })?
+                }
+                Err(error) => {
+                    return Err(PolicyCoordinatorError::new(format!(
+                        "policy report preflight failed: {error}"
+                    )));
+                }
+            };
+            // The baseline claims only findings that suppressions and scope left
+            // unclaimed, so it joins after the builder preflight settled those
+            // attachments (a preflight rollback clears them, and the baseline must
+            // see the final claim state).
+            let baseline_review = baseline_review(&mut runs)?;
+            if let Some(review) = diff_review {
+                builder.set_diff(review).map_err(|error| {
+                    PolicyCoordinatorError::new(format!(
+                        "failed to retain the policy diff review: {error}"
+                    ))
+                })?;
+            }
+            for policy_id in diff_base_policy_unqualified {
+                if let Some(run) = runs.get(&policy_id) {
+                    for finding in run.findings() {
+                        if finding.diff().is_none() {
+                            continue;
+                        }
+                        return Err(PolicyCoordinatorError::new(format!(
+                            "unqualified diff-base policy {policy_id} unexpectedly has a finding diff decision for {}",
+                            finding.id()
+                        )));
+                    }
+                }
+            }
+            if let Some(review) = incremental_review.clone() {
+                builder.set_incremental(review).map_err(|error| {
+                    PolicyCoordinatorError::new(format!(
+                        "failed to retain the incremental reuse review: {error}"
+                    ))
+                })?;
+            }
+            if let Some(review) = packs_review {
+                builder.set_packs(review).map_err(|error| {
+                    PolicyCoordinatorError::new(format!(
+                        "failed to retain the pack-activation review: {error}"
+                    ))
+                })?;
+            }
+            if let Some(review) = inline_review {
+                builder.set_inline_suppressions(review).map_err(|error| {
+                    PolicyCoordinatorError::new(format!(
+                        "failed to retain the inline suppression review: {error}"
+                    ))
+                })?;
+            }
+            if let Some(review) = baseline_review {
+                builder.set_baseline(review).map_err(|error| {
+                    PolicyCoordinatorError::new(format!(
+                        "failed to retain the policy baseline review: {error}"
+                    ))
+                })?;
+            }
+            builder
+        };
+        let threshold_exceeded = fail_closed_gate
+            || runs.values().flat_map(PolicyRun::findings).any(|finding| {
+                !finding.is_accepted()
+                && options.fail_on().matches(finding.severity())
+                // Keep exact diff decisions for qualified policies when a
+                // different policy lacks complete base evidence. Findings
+                // without a decision retain the ordinary full gate.
+                && finding.diff().is_none_or(|diff| {
+                    diff.disposition() == FindingDiffDisposition::New
+                })
+            });
+        let retained_findings = if resident_selection.is_none() {
+            let mut retained_findings = Vec::new();
+            for input in inputs {
+                batch_clock.observe(PolicyExecutionStage::ReportConstruction)?;
+                match input {
+                    InputOutcome::Diagnostic(diagnostic) => builder
+                        .register_primary_diagnostic(diagnostic)
+                        .map_err(|error| {
+                            PolicyCoordinatorError::new(format!(
+                                "failed to reserve a policy diagnostic skeleton: {error}"
+                            ))
+                        })?,
+                    InputOutcome::Runnable(policy_id) | InputOutcome::NotRun(policy_id) => {
+                        let policy = registry
+                            .policies()
+                            .find(|policy| policy.definition().metadata.id == policy_id)
+                            .ok_or_else(|| {
+                                PolicyCoordinatorError::internal_dispatch_mismatch(format!(
+                                    "policy `{policy_id}` is missing from the registry"
+                                ))
+                            })?;
+                        let mut run = runs.remove(&policy_id).ok_or_else(|| {
+                            PolicyCoordinatorError::internal_dispatch_mismatch(format!(
+                                "policy `{policy_id}` has no evaluation outcome"
+                            ))
+                        })?;
+                        retained_findings.push(run.take_findings());
+                        builder
+                            .register_policy(PolicyRuleDescriptor::from_loaded(policy), run)
+                            .map_err(|error| {
+                                PolicyCoordinatorError::new(format!(
+                                    "failed to reserve a policy run skeleton: {error}"
+                                ))
+                            })?;
+                    }
+                    InputOutcome::Pending(_) => {
+                        return Err(PolicyCoordinatorError::internal_dispatch_mismatch(
+                            "internal policy coordinator input remained unresolved",
+                        ));
+                    }
+                }
+            }
+
+            retained_findings
+        } else {
+            runs.into_values()
+                .map(|mut run| run.take_findings())
+                .collect()
+        };
 
         let omitted_findings =
             builder
@@ -5729,14 +7201,17 @@ enum BatchUnitStore {
 }
 
 impl BatchUnitStore {
-    fn of(workspace: Option<&WorkspaceAnalyzer>) -> Self {
+    fn of(
+        workspace: Option<&WorkspaceAnalyzer>,
+        request: Option<Arc<RequestMemoryBudget>>,
+    ) -> Self {
         let persisted = workspace
             .filter(|workspace| workspace.persisted_store_path().is_some())
             .and_then(WorkspaceAnalyzer::store);
         match persisted {
-            Some(store) => {
-                Self::Persisted(Mutex::new(PersistedPolicyUnitStore::new(Arc::clone(store))))
-            }
+            Some(store) => Self::Persisted(Mutex::new(
+                PersistedPolicyUnitStore::with_request_budget(Arc::clone(store), request),
+            )),
             None => Self::Memory(Mutex::new(InMemoryPolicyUnitStore::new())),
         }
     }
@@ -5857,7 +7332,10 @@ pub(crate) fn base_evaluation_key_under_icfg_domains(
     // Final v7 retires pre-#13175 partial-discovery base evaluations above master v6.
     // #13696: v8 retires rendered taint resolver-boundary diagnostics that printed the workspace mount digest.
     // #13775: v9 retires rendered typestate and selected-property diagnostics that printed the workspace mount digest.
-    let mut engine = b"bifrost-policy-evaluation-key:engine:v9".to_vec();
+    // #14773: v10 retires UNION assertion evaluations from before branch-local undecided selection validation.
+    // #14451: v11 (above master v10) retires base evaluations whose findings rested on a Drop or Copy absence that the per-crate extern-prelude premise now withholds.
+    // #13869: v12 (above master v11) retires base evaluations that reported a refused or unpinned Rust std as partial discovery.
+    let mut engine = b"bifrost-policy-evaluation-key:engine:v12".to_vec();
     for part in [
         inputs.epoch().as_bytes().as_slice(),
         icfg_domains.0,
@@ -6288,6 +7766,11 @@ fn resolve_changed_range(
                     .into_iter()
                     .filter(|file| {
                         let path = rel_path_string(file);
+                        // Keyed by extension: the range feeds semantic sink
+                        // binding, which does not materialize an adopted include
+                        // fragment (validate_semantic_file checks the extension
+                        // language), so a fragment would abort the compile
+                        // rather than add sinks (#14695).
                         changed_paths.contains(&(language_for_file(file), path.as_str()))
                     })
                     .map(|file| {
@@ -6742,6 +8225,11 @@ fn head_evaluation_publication(
 ) -> Option<Admitted<PolicyEvaluationRow>> {
     let base_options = PolicyEvaluationOptions::new(options.evaluation_date());
     if *options.range() != PolicyRangeRequest::Workspace
+        || options.resident_selected_roots().is_some()
+        || report.runs().iter().any(|run| {
+            run.scope()
+                .is_some_and(|scope| scope.kind() == PolicyRunScopeKind::SelectedRoots)
+        })
         || options.suppressions() != base_options.suppressions()
         || options.baseline() != base_options.baseline()
         || report.execution().termination().is_some()
@@ -7020,6 +8508,9 @@ fn exhaustive_run_identities<'a>(
         if !run.completion().is_exhaustive()
             || run.diagnostics_truncated()
             || run.obligations_truncated()
+            || run
+                .scope()
+                .is_some_and(|scope| scope.kind() == PolicyRunScopeKind::SelectedRoots)
         {
             continue;
         }
@@ -7361,7 +8852,7 @@ fn apply_policy_suppressions(
     evaluation_date: PolicyEvaluationDate,
     registry: &PolicyRegistry,
     workspace: Option<&WorkspaceAnalyzer>,
-    scoped_files: &HashMap<PolicyId, Vec<ProjectFile>>,
+    scoped_files: &HashMap<PolicyId, ScopedPolicyFiles>,
     runs: &mut HashMap<PolicyId, PolicyRun>,
 ) -> Result<Vec<PolicySuppressionReview>, PolicyCoordinatorError> {
     let policy_hashes = registry
@@ -7419,7 +8910,14 @@ fn apply_policy_suppressions(
                     // Findings can anchor outside their analysis root. If any
                     // roots were excluded for this policy, absence at a retained
                     // path does not prove that an old finding was resolved.
-                    if analyzed.contains(path) && !scoped_files.contains_key(record.policy_id()) {
+                    let run_is_selected_roots = runs.get(record.policy_id()).is_some_and(|run| {
+                        run.scope()
+                            .is_some_and(|scope| scope.kind() == PolicyRunScopeKind::SelectedRoots)
+                    });
+                    if analyzed.contains(path)
+                        && !scoped_files.contains_key(record.policy_id())
+                        && !run_is_selected_roots
+                    {
                         let candidates =
                             runs.get(record.policy_id()).map_or_else(Vec::new, |run| {
                                 rekey_candidates(run, path, &claimed_identities)
@@ -7583,7 +9081,13 @@ fn apply_policy_baseline(
             .enumerate()
             .map(|(index, finding)| (finding.id(), index))
             .collect::<HashMap<_, _>>();
-        let exhaustive = run.completion().is_exhaustive();
+        // A baseline record carries opaque IDs without paths. A selected run
+        // can accept an observed match, but cannot locate an unmatched ID in
+        // its seed roster to prove absence.
+        let exhaustive = run.completion().is_exhaustive()
+            && !run
+                .scope()
+                .is_some_and(|scope| scope.kind() == PolicyRunScopeKind::SelectedRoots);
         for finding_id in record.finding_ids() {
             let match_state = match index_by_id.get(finding_id) {
                 Some(&index) if record.candidate_matches(&run.findings()[index]) => {
@@ -8534,6 +10038,10 @@ pub fn assert_acceptance_hint_superset_for_test(
 }
 
 #[cfg(test)]
+#[path = "coordinator_resident_selected_roots_tests.rs"]
+mod resident_selected_roots_tests;
+
+#[cfg(test)]
 mod tests {
     use crate::PolicyRunScopeKind;
     use brokk_bifrost_test_macros::hardwon;
@@ -8560,6 +10068,233 @@ mod tests {
         PRIVATE_POLICY_SUPPRESSION_PATH,
     };
     use crate::write_policy_json;
+
+    #[test]
+    fn t5_session_release_coverage_matches_whole_release_active_set_and_policy_findings() {
+        use brokk_bifrost_analysis::analyzer::packs_document::{
+            ReleaseCoverage, WorkspaceActivationSources,
+            activate_workspace_semantic_sources_in_catalog, release_coverage,
+            shipped_model_evidence,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            HostActivationContext, SemanticPackCatalog,
+        };
+        use std::collections::BTreeSet;
+
+        let project = InlineTestProject::new()
+            .with_git()
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"t5_coverage_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file(
+                "src/lib.rs",
+                "pub fn rust_target() {}\npub fn rust_caller() { rust_target(); }\n",
+            )
+            .file(
+                "src/Main.java",
+                "public class Main {\n    public static void javaTarget() {}\n    public static void main(String[] args) { javaTarget(); }\n}\n",
+            )
+            .file(
+                "policies/rust.rqlp",
+                r#"(policy :id "test.t5.rust" :name "T5 Rust" :message "Observed rust target" :severity warning :analysis (analysis :type match :selector (rql (language rust (function :name "rust_target")))))"#,
+            )
+            .file(
+                "policies/java.rqlp",
+                r#"(policy :id "test.t5.java" :name "T5 Java" :message "Observed java target" :severity warning :analysis (analysis :type match :selector (rql (language java (method :name "javaTarget")))))"#,
+            )
+            .build();
+
+        let make_pack = |pack_id: &str, language: &str, ecosystem: &str, type_name: &str| {
+            let model = json!({
+                "schema_version": 2,
+                "pack_id": pack_id,
+                "version": "1.0.0",
+                "producer": {"name": "test-only", "version": "1.0.0"},
+                "language": language,
+                "ecosystem": ecosystem,
+                "compatibility": {"bifrost": "*"},
+                "provenance": {"source": "test-only T5 coverage fixture"},
+                "license": "NOASSERTION",
+                "completeness": "complete",
+                "safety": {"generated_code_only": false, "review_required": false},
+                "shards": [{
+                    "id": "main",
+                    "activation": [{}],
+                    "payload": {
+                        "kind": "declaration_facts",
+                        "types": [{
+                            "id": format!("test.t5.{}", type_name.to_ascii_lowercase()),
+                            "name": format!("test.t5.{type_name}"),
+                            "type_kind": "struct",
+                            "visibility": "public",
+                            "locator": {
+                                "kind": "artifact",
+                                "path": "fixture.json",
+                                "symbol": format!("test.t5.{type_name}")
+                            }
+                        }],
+                        "members": [],
+                        "relations": []
+                    }
+                }]
+            });
+            compile_source(
+                SourceFormat::Json,
+                &serde_json::to_vec(&model).unwrap(),
+                &CompilerOptions::default(),
+            )
+            .unwrap()
+        };
+
+        let fixture_packs = [
+            (
+                "rust",
+                "cargo",
+                make_pack("test.t5.rust", "rust", "cargo", "RustMarker"),
+            ),
+            (
+                "java",
+                "maven",
+                make_pack("test.t5.java", "java", "maven", "JavaMarker"),
+            ),
+            (
+                "python",
+                "pypi",
+                make_pack("test.t5.python", "python", "pypi", "PythonMarker"),
+            ),
+        ];
+
+        let budget = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+        let host = HostActivationContext::library_none();
+        let inputs = [
+            PolicyEvaluationInput::workspace_file("policies/rust.rqlp"),
+            PolicyEvaluationInput::workspace_file("policies/java.rqlp"),
+        ];
+        let options = evaluation_options();
+
+        let probe_workspace = WorkspaceAnalyzer::build_persisted(
+            Arc::new(owned_policy_project(project.root()).unwrap()),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let languages = probe_workspace.analyzer().languages();
+        let evidence = shipped_model_evidence(&probe_workspace);
+        let scoped = release_coverage(&languages, None, &evidence);
+        assert_ne!(
+            scoped,
+            ReleaseCoverage::WholeRelease,
+            "session coverage for a Rust+Java workspace must be scoped"
+        );
+        assert!(scoped.covers_entry("rust", "cargo"));
+        assert!(scoped.covers_entry("java", "maven"));
+        assert!(!scoped.covers_entry("python", "pypi"));
+        drop(probe_workspace);
+
+        let run_with_coverage = |coverage: &ReleaseCoverage| {
+            let workspace = WorkspaceAnalyzer::build_persisted(
+                Arc::new(owned_policy_project(project.root()).unwrap()),
+                AnalyzerConfig::default(),
+            )
+            .unwrap();
+            workspace
+                .bind_host_activation_context(Arc::clone(&host))
+                .unwrap();
+
+            let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+            for (language, ecosystem, compiled) in &fixture_packs {
+                if coverage.covers_entry(language, ecosystem) {
+                    catalog
+                        .register_session_pack(
+                            compiled,
+                            &SessionPackSource {
+                                kind: SessionPackSourceKind::Embedded,
+                                source_id: format!("test-only t5 {language}"),
+                            },
+                        )
+                        .unwrap();
+                }
+            }
+
+            let activation = activate_workspace_semantic_sources_in_catalog(
+                &workspace,
+                &AnalyzerConfig::default(),
+                &catalog,
+                WorkspaceActivationSources {
+                    catalog_root: project.root(),
+                    workspace_model_root: None,
+                    config: None,
+                    intrinsic_shipped_models: false,
+                },
+                &evidence,
+                &CancellationToken::default(),
+            )
+            .unwrap()
+            .expect("fixture workspace must produce an activation");
+
+            let active = usable_active_semantic_models(&activation)
+                .expect("expected usable active semantic models");
+            let digests = active
+                .shards()
+                .iter()
+                .map(|shard| shard.manifest.content_sha256.clone())
+                .collect::<BTreeSet<_>>();
+
+            let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+            let result = evaluate_policy_inputs_with_analyzer(
+                project.root(),
+                &inputs,
+                &workspace,
+                &flow,
+                &options,
+                None,
+                &budget,
+            )
+            .unwrap();
+            let runs = result.report().runs();
+            assert_eq!(
+                runs.len(),
+                2,
+                "expected 2 policy runs, diagnostics: {:?}",
+                result.report().diagnostics()
+            );
+            let findings = runs
+                .iter()
+                .flat_map(|run| run.findings().iter().cloned())
+                .collect::<Vec<_>>();
+            let completions = runs
+                .iter()
+                .map(|run| run.completion().clone())
+                .collect::<Vec<_>>();
+            (digests, findings, completions)
+        };
+
+        let (scoped_digests, scoped_findings, scoped_completion) = run_with_coverage(&scoped);
+        let (whole_digests, whole_findings, whole_completion) =
+            run_with_coverage(&ReleaseCoverage::WholeRelease);
+
+        assert!(
+            !scoped_digests.is_empty(),
+            "expected active semantic packs for Rust+Java fixture"
+        );
+        assert_eq!(
+            scoped_digests, whole_digests,
+            "session coverage and WholeRelease must resolve the exact same active manifest digests"
+        );
+        assert_eq!(
+            scoped_findings.len(),
+            2,
+            "expected findings for both rust_target and javaTarget: {scoped_findings:?}"
+        );
+        assert_eq!(
+            scoped_findings, whole_findings,
+            "session coverage and WholeRelease must produce identical policy findings"
+        );
+        assert_eq!(
+            scoped_completion, whole_completion,
+            "session coverage and WholeRelease must produce identical completion status"
+        );
+    }
     #[test]
     #[expect(
         clippy::disallowed_methods,
@@ -8655,6 +10390,7 @@ mod tests {
                 let workspace = build(host);
                 if with_models {
                     let request = SemanticModelActivationRequest {
+                        release_selection: Default::default(),
                         host_activation: Arc::clone(host),
                         bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
                         approximate_standard_libraries: Vec::new(),
@@ -9160,7 +10896,7 @@ mod tests {
                 metadata: Arc::new(metadata),
                 decoded: None,
             });
-            let messages = approximate_dependency_advisories(&[shard]).unwrap();
+            let messages = approximate_dependency_advisories(&[shard], &BTreeMap::new()).unwrap();
             assert_eq!(messages.len(), if assumed { 2 } else { 1 }, "{messages:?}");
             assert!(
                 messages.iter().any(|message| message.contains(
@@ -9355,7 +11091,7 @@ mod tests {
             AnalyzerConfig::default(),
         )
         .unwrap();
-        let store = BatchUnitStore::of(Some(&workspace));
+        let store = BatchUnitStore::of(Some(&workspace), None);
         let catalogs = Arc::new(
             TaintCatalogRegistry::new_for_workspace(
                 root.path().to_path_buf(),
@@ -9567,6 +11303,323 @@ mod tests {
     }
 
     #[test]
+    #[hardwon(
+        "#14830: review found a cancelled call-reachability query reported complete with findings missing"
+    )]
+    fn a_rerun_after_any_cancellation_point_matches_an_uncancelled_run() {
+        // Many files, so a cancellation can land between units of one policy.
+        let make_workspace = || {
+            let workspace = tempfile::tempdir().expect("workspace directory");
+            for index in 0..24 {
+                fs::write(
+                    workspace.path().join(format!("unit_{index}.ts")),
+                    format!(
+                        "function target() {{}}\nfunction resource() {{ return {index}; }}\nfunction use_{index}() {{ const r = resource(); return r; }}\n"
+                    ),
+                )
+                .expect("source fixture");
+            }
+            workspace
+        };
+        let sources = [
+            PolicyEvaluationInput::embedded(
+                PolicySourceIdentity::new("policies/match.rqlp"),
+                match_policy("test.match", "Match"),
+            ),
+            PolicyEvaluationInput::embedded(
+                PolicySourceIdentity::new("policies/typestate.rqlp"),
+                crate::test_support::typestate_policy_source("test.typestate", "Typestate"),
+            ),
+            PolicyEvaluationInput::embedded(
+                PolicySourceIdentity::new("policies/reach.rqlp"),
+                r#"(policy
+  :schema-version 1
+  :id "test.reach"
+  :name "Reach"
+  :message "Reaches resource"
+  :severity warning
+  :analysis
+    (analysis
+      :type match
+      :selector
+        (rql :schema-version 1
+          (call-reachability
+            :sources (language typescript (function :name/regex "^use_"))
+            :sinks (language typescript (call :callee (name/regex "^resource$")))))))"#
+                    .to_string(),
+            ),
+        ];
+        let budget = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+        // Each policy's answer, with the workspace's own path removed.
+        let answers = |outcome: &PolicyBatchOutcome, root: &std::path::Path| {
+            let answers = outcome
+                .report()
+                .runs()
+                .iter()
+                .map(|run| {
+                    serde_json::json!({
+                        "policy": run.policy_id().as_str(),
+                        "completion": run.completion(),
+                        "findings": run.findings(),
+                    })
+                })
+                .collect::<Vec<_>>();
+            serde_json::to_string(&answers)
+                .expect("answers serialize")
+                .replace(&root.display().to_string(), "<root>")
+        };
+        let reference_workspace = make_workspace();
+        let reference = evaluate_policy_inputs(
+            reference_workspace.path(),
+            &sources,
+            &evaluation_options(),
+            &Default::default(),
+            &budget,
+        )
+        .expect("uncancelled run");
+        // Each complete policy's findings, for checking a cancelled run's
+        // complete claims against the uncancelled answer.
+        let complete_findings = |outcome: &PolicyBatchOutcome, root: &std::path::Path| {
+            outcome
+                .report()
+                .runs()
+                .iter()
+                .filter(|run| run.completion() == &PolicyRunCompletion::Complete)
+                .map(|run| {
+                    (
+                        run.policy_id().as_str().to_string(),
+                        serde_json::to_string(run.findings())
+                            .expect("findings serialize")
+                            .replace(&root.display().to_string(), "<root>"),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        let reference_complete = complete_findings(&reference, reference_workspace.path());
+        // The reachability policy must have an answer the cut runs can lose.
+        assert!(
+            reference_complete
+                .get("test.reach")
+                .is_some_and(|findings| findings != "[]"),
+            "the uncancelled reachability run is complete with findings: {reference_complete:?}"
+        );
+        let reference = answers(&reference, reference_workspace.path());
+
+        let mut cancelled_runs = 0;
+        let mut reach_stopped_by_deadline = false;
+        for checks in (0..20).map(|shift| 1usize << shift) {
+            let workspace = make_workspace();
+            // A deadline, not a client cancellation: a run that reaches its
+            // deadline still reports, and that report is what is stored.
+            let token = CancellationToken::timeout_after_checks_for_test(checks);
+            let first = evaluate_policy_inputs(
+                workspace.path(),
+                &sources,
+                &evaluation_options(),
+                &token,
+                &budget,
+            )
+            .expect("a run that reaches its deadline still reports");
+            // A stopped run may leave a policy incomplete, never complete with
+            // a different answer.
+            for (policy, findings) in complete_findings(&first, workspace.path()) {
+                assert_eq!(
+                    Some(&findings),
+                    reference_complete.get(&policy),
+                    "{policy} reported complete after a cancellation at check {checks}"
+                );
+            }
+            reach_stopped_by_deadline |= first.report().runs().iter().any(|run| {
+                run.policy_id().as_str() == "test.reach"
+                    && matches!(
+                        run.completion(),
+                        PolicyRunCompletion::Inconclusive { reasons, .. }
+                            if reasons.contains(&PolicyIncompleteReason::DeadlineExceeded)
+                    )
+            });
+            let rerun = evaluate_policy_inputs(
+                workspace.path(),
+                &sources,
+                &evaluation_options(),
+                &Default::default(),
+                &budget,
+            )
+            .expect("rerun");
+            // Whatever the first run stored, the rerun's answers are those of
+            // a run that was never cancelled.
+            assert_eq!(
+                answers(&rerun, workspace.path()),
+                reference,
+                "rerun after a cancellation at check {checks}"
+            );
+            if !token.is_timed_out() {
+                break;
+            }
+            cancelled_runs += 1;
+        }
+        assert!(cancelled_runs > 0, "the sweep must cancel at least one run");
+        assert!(
+            reach_stopped_by_deadline,
+            "some cut run must report the reachability policy as stopped by its deadline"
+        );
+
+        // A per-policy deadline stops one policy while the batch goes on, so
+        // the coordinator publishes the staged units of the others. Their
+        // reuse on the rerun must still give the uncancelled answers.
+        let mut reused_after_a_stop = false;
+        for policy in ["test.match", "test.typestate", "test.reach"] {
+            for deadline_ms in [0, 2, 20] {
+                let workspace = make_workspace();
+                let deadlines =
+                    PolicyDeadlines(BTreeMap::from([(policy.to_string(), deadline_ms)]));
+                let first = evaluate_policy_inputs(
+                    workspace.path(),
+                    &sources,
+                    &evaluation_options().with_policy_deadlines(deadlines),
+                    &Default::default(),
+                    &budget,
+                )
+                .expect("a run with a policy deadline reports");
+                for (complete, findings) in complete_findings(&first, workspace.path()) {
+                    assert_eq!(
+                        Some(&findings),
+                        reference_complete.get(&complete),
+                        "{complete} reported complete with {policy} stopped at {deadline_ms} ms"
+                    );
+                }
+                let rerun = evaluate_policy_inputs(
+                    workspace.path(),
+                    &sources,
+                    &evaluation_options(),
+                    &Default::default(),
+                    &budget,
+                )
+                .expect("rerun");
+                assert_eq!(
+                    answers(&rerun, workspace.path()),
+                    reference,
+                    "rerun after {policy} stopped at {deadline_ms} ms"
+                );
+                let review = rerun.incremental().expect("reuse review");
+                reused_after_a_stop |= review.policies().iter().any(|run| run.units_reused > 0);
+            }
+        }
+        assert!(
+            reused_after_a_stop,
+            "the sweep must reuse units a stopped batch published"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14718: an assertion run refused over incomplete subject rows dropped every subject unit, so each request recomputed them all"
+    )]
+    fn an_assertion_run_refused_over_incomplete_subjects_replays_from_its_subject_units() {
+        let workspace = tempfile::tempdir().expect("workspace directory");
+        fs::write(
+            workspace.path().join("load.py"),
+            "def load(cursor, ids):\n    for i in ids:\n        cursor.execute(\"select\", (i,))\n",
+        )
+        .expect("subject file");
+        fs::write(
+            workspace.path().join("total.py"),
+            "def total(xs):\n    t = 0\n    for x in xs:\n        t += x\n    return t\n",
+        )
+        .expect("subject-free file");
+        // A syntax error leaves this file's subject rows incomplete, which is
+        // deterministic: the same bytes refuse the same way on every run.
+        fs::write(
+            workspace.path().join("broken.py"),
+            "def broken(cursor, ids):\n    for i in ids\n        cursor.execute(\"x\")\n",
+        )
+        .expect("unparsable file");
+        let source = PolicyEvaluationInput::embedded(
+            PolicySourceIdentity::new("policies/db-in-loop.rqlp"),
+            r#"(policy
+  :schema-version 1
+  :id "test.db-in-loop"
+  :name "Database call inside a loop"
+  :message "Review the repeated call"
+  :severity note
+  :analysis
+    (analysis
+      :type assertion
+      :subject
+        (rql
+          :schema-version 1
+          (language python
+            (inside-decl (loop :capture "region") (call :receiver (name "cursor") :callee (name "execute") :capture "smell"))))
+      :asserts [
+        (assert-origin-shape :id small-literal-iterable :at "region" :anchor "smell"
+                             :role value_reference :shape collection-literal :max-elements 8)
+      ]))"#
+                .to_owned(),
+        );
+        let policy = PolicyId::new("test.db-in-loop").unwrap();
+        let run = || {
+            evaluate_policy_inputs(
+                workspace.path(),
+                std::slice::from_ref(&source),
+                &evaluation_options(),
+                &Default::default(),
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            )
+            .expect("policy run")
+        };
+        // The answer without the reuse measurements, which differ by design.
+        let answer = |outcome: &PolicyBatchOutcome| {
+            let mut report: serde_json::Value =
+                serde_json::from_slice(&canonical_report_bytes(outcome)).expect("report JSON");
+            report
+                .as_object_mut()
+                .expect("report object")
+                .remove("incremental");
+            for run in report["runs"].as_array_mut().expect("runs") {
+                run.as_object_mut().expect("run object").remove("work");
+            }
+            report
+        };
+
+        let cold = run();
+        let cold_run = &cold.report().runs()[0];
+        assert!(
+            matches!(
+                cold_run.completion(),
+                PolicyRunCompletion::Inconclusive { .. }
+            ),
+            "the unparsable file leaves the subjects incomplete: {:?}",
+            cold_run.completion()
+        );
+        let cold_units = cold
+            .incremental()
+            .expect("reuse review")
+            .policy(&policy)
+            .cloned();
+        let cold_units = cold_units.expect("cold policy review");
+        // One subject unit per file and no assert unit: the run refused before
+        // asserting, so this is the refusal path, not an inconclusive assert.
+        assert_eq!(cold_units.units_total, 3, "{cold_units:?}");
+
+        let warm = run();
+        let warm_units = warm
+            .incremental()
+            .expect("reuse review")
+            .policy(&policy)
+            .cloned();
+        let warm_units = warm_units.expect("warm policy review");
+        assert_eq!(
+            (warm_units.units_reused, warm_units.units_recomputed),
+            (cold_units.units_total, 0),
+            "every exhaustive subject unit of the refused run is replayed: {warm_units:?}"
+        );
+        assert_eq!(
+            answer(&warm),
+            answer(&cold),
+            "the replayed refusal is the cold refusal, causes included"
+        );
+    }
+
+    #[test]
     fn a_timed_out_policy_leaves_the_other_policies_units_published() {
         let workspace = tempfile::tempdir().expect("workspace directory");
         fs::write(workspace.path().join("app.ts"), "function target() {}\n")
@@ -9615,6 +11668,252 @@ mod tests {
             rerun.report().runs()[0].completion(),
             &PolicyRunCompletion::Complete
         );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14590: broad policies over 2,520 units failed prefetch with too many SQL variables and never reused"
+    )]
+    fn broad_policy_over_2520_units_publishes_and_reuses_with_identical_answers() {
+        const FILE_COUNT: usize = 2_600;
+        let workspace = tempfile::tempdir().expect("workspace directory");
+        for index in 0..FILE_COUNT {
+            let body = if matches!(index, 0 | 1_300 | 2_599) {
+                "function target() {}\n"
+            } else {
+                "function ok() {}\n"
+            };
+            fs::write(workspace.path().join(format!("file_{index:04}.ts")), body)
+                .expect("source fixture");
+        }
+        let policy_id = PolicyId::new("test.broad-reuse").unwrap();
+        let sources = [PolicyEvaluationInput::embedded(
+            PolicySourceIdentity::new("policies/broad-reuse.rqlp"),
+            r#"(policy
+  :schema-version 1
+  :id "test.broad-reuse"
+  :name "Broad reuse"
+  :message "Avoid target"
+  :severity warning
+  :analysis
+    (analysis
+      :type match
+      :selector
+        (rql :schema-version 1
+          (language typescript (function :name/regex "^target$")))))"#
+                .to_string(),
+        )];
+        let budget = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+
+        let first = evaluate_policy_inputs(
+            workspace.path(),
+            &sources,
+            &evaluation_options(),
+            &Default::default(),
+            &budget,
+        )
+        .expect("first run over >2,520 units");
+        let first_review = first.incremental().expect("first run incremental review");
+        let first_inc = first_review
+            .policy(&policy_id)
+            .expect("first run policy review");
+        assert_eq!(first_inc.widen_reason, None, "{first_inc:?}");
+        assert!(
+            first_inc.units_total > 2_520,
+            "test must exceed the ~2,520-unit SQL variable threshold: {first_inc:?}"
+        );
+        assert_eq!(
+            first_inc.units_recomputed, first_inc.units_total,
+            "{first_inc:?}"
+        );
+        assert_eq!(first_inc.units_reused, 0, "{first_inc:?}");
+        assert_eq!(
+            first.report().runs()[0].completion(),
+            &PolicyRunCompletion::Complete
+        );
+        assert_eq!(first.report().runs()[0].findings().len(), 3);
+
+        let second = evaluate_policy_inputs(
+            workspace.path(),
+            &sources,
+            &evaluation_options(),
+            &Default::default(),
+            &budget,
+        )
+        .expect("second run over >2,520 units");
+        let second_review = second.incremental().expect("second run incremental review");
+        let second_inc = second_review
+            .policy(&policy_id)
+            .expect("second run policy review");
+        assert_eq!(second_inc.widen_reason, None, "{second_inc:?}");
+        assert_eq!(
+            second_inc.units_total, first_inc.units_total,
+            "{second_inc:?}"
+        );
+        assert_eq!(
+            second_inc.units_reused, first_inc.units_total,
+            "{second_inc:?}"
+        );
+        assert_eq!(second_inc.units_recomputed, 0, "{second_inc:?}");
+        assert_eq!(
+            second.report().runs()[0].completion(),
+            first.report().runs()[0].completion()
+        );
+        assert_eq!(
+            second.report().runs()[0].findings(),
+            first.report().runs()[0].findings()
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#15244: persisted policy grants without both execution-memory caps cannot prove replay admission"
+    )]
+    fn replay_rejects_grants_missing_execution_memory_caps() {
+        let batch = PolicyBatchBudget::default();
+        let registry = PolicyRegistryLimits::default();
+        let census = PolicySourceCensus {
+            bytes: 4096,
+            files: 1,
+        };
+        let evidence = replay_evidence(effective_grant(batch, census), registry, census);
+        assert!(replay_grant_admits(Some(&evidence), true, batch, registry));
+        for cap in [
+            "batch.max_request_execution_bytes",
+            "query.max_pipeline_bytes",
+        ] {
+            let mut old_caps = effective_grant(batch, census).replay_caps(registry);
+            assert!(old_caps.remove(cap).is_some());
+            let old = PolicyReplayEvidence {
+                effective_grant: serde_json::to_string(&old_caps).unwrap(),
+                ..evidence.clone()
+            };
+            for complete in [true, false] {
+                assert!(
+                    !replay_grant_admits(Some(&old), complete, batch, registry),
+                    "{cap}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#15244: a runaway policy must stop at its own cap while concurrent policies share a bounded request"
+    )]
+    fn concurrent_policy_evaluation_respects_memory_caps() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..128 {
+            fs::write(
+                root.path().join(format!("target_{index}.py")),
+                "def target():\n    return 1\n",
+            )
+            .unwrap();
+        }
+        fs::write(root.path().join("small.py"), "def small():\n    return 1\n").unwrap();
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(FilesystemProject::new(root.path()).unwrap()),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let policy_budget = PolicyBudget::builder()
+            .with_max_pipeline_bytes(16 * 1024)
+            .build()
+            .unwrap();
+        let batch = PolicyBatchBudget::builder()
+            .with_max_request_execution_bytes(8 * policy_budget.max_pipeline_bytes())
+            .with_per_policy(policy_budget)
+            .unwrap()
+            .build()
+            .unwrap();
+        let request = RequestMemoryBudget::new(batch.max_request_execution_bytes());
+        let mut registry = PolicyRegistry::new_without_workspace(
+            Arc::new(TaintCatalogRegistry::new_without_workspace(
+                CatalogRegistryLimits::default(),
+            )),
+            PolicyRegistryLimits::default(),
+        );
+        for index in 0..8 {
+            let source = match_policy(&format!("test.memory-{index}"), "Memory")
+                .replace("language typescript", "language python");
+            let source = if index == 0 {
+                source
+            } else {
+                source.replace("\"target\"", "\"small\"")
+            };
+            registry
+                .register_policy_bytes_with_analyzer(
+                    PolicySourceIdentity::new(format!("policies/{index}.rqlp")),
+                    source.as_bytes(),
+                    workspace.analyzer(),
+                )
+                .unwrap();
+        }
+        let policies = registry.policies().collect::<Vec<_>>();
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let root_memo = brokk_bifrost_rql::TypeFlowRootMemo::default();
+        let taint = ProductionTaintPolicyEvaluator::default();
+        let evaluator = DefaultPolicyEvaluator::new();
+        let workspace_files = workspace.analyzer().analyzed_files();
+        let options = evaluation_options().with_policy_timings(true);
+        let retention = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+        let inline = super::super::inline_suppression::InlineDirectiveScan::new(
+            options.inline_suppressions(),
+            Some(&workspace),
+            &retention,
+        );
+        let barrier = std::sync::Barrier::new(policies.len());
+        let evaluations = super::super::parallel::map_bounded(8, &policies, |policy| {
+            let hint = crate::AcceptanceHint::new(
+                &policy.definition().metadata.id,
+                None,
+                None,
+                None,
+                &[],
+                &inline,
+            );
+            barrier.wait();
+            evaluate_policy_once(
+                policy,
+                &evaluator,
+                &taint,
+                Some(&workspace),
+                &flow,
+                &root_memo,
+                None,
+                None,
+                &HashMap::new(),
+                None,
+                &workspace_files,
+                *batch.per_policy(),
+                Some(request.clone()),
+                &options,
+                true,
+                &ChangedRangeResolution::Unrequested,
+                &hint,
+            )
+            .unwrap()
+        });
+        for (index, evaluated) in evaluations.iter().enumerate() {
+            let run = &evaluated.run;
+            let peak = run
+                .work()
+                .metrics()
+                .iter()
+                .find(|metric| metric.name() == "evaluation.peak_tracked_bytes")
+                .expect("every run records its peak");
+            assert_eq!(peak.unit(), PolicyWorkUnit::Bytes);
+            assert!(peak.value() > 0 && peak.value() <= policy_budget.max_pipeline_bytes() as u64);
+            if index == 0 {
+                assert!(!run.completion().is_complete(), "{run:?}");
+            } else {
+                assert!(run.completion().is_complete(), "{run:?}");
+                assert_eq!(run.findings().len(), 1);
+            }
+        }
+        assert!(request.peak_bytes() > 0);
+        assert!(request.peak_bytes() <= batch.max_request_execution_bytes());
+        assert_eq!(request.live_bytes(), 0);
     }
 
     #[test]
@@ -9699,6 +11998,14 @@ mod tests {
         )
         .expect("hinted parallel policy evaluation");
         assert_eq!(serial_bytes, canonical_report_bytes(&hinted));
+        assert!(
+            !serial.report().runs().iter().any(|run| run
+                .work()
+                .metrics()
+                .iter()
+                .any(|metric| metric.name() == "evaluation.peak_tracked_bytes")),
+            "canonical reports without --policy-timings must omit schedule-dependent peak_tracked_bytes"
+        );
         assert_eq!(serial.exit_status(), hinted.exit_status());
 
         match prior {
@@ -9718,7 +12025,7 @@ mod tests {
         );
         assert_eq!(
             serial_bytes, parallel_bytes,
-            "the parallel report must match the serial report byte for byte"
+            "only execution peak telemetry may vary with scheduling"
         );
     }
 
@@ -9871,29 +12178,34 @@ mod tests {
     fn failed_dependency_preparation_retains_its_reason_in_the_pack_review() {
         use brokk_bifrost_analysis::analyzer::DependencyPackEcosystemOutcome;
         use brokk_bifrost_analysis::analyzer::semantic_model::{
-            DependencyDiscoveryOutcome, DependencyPackDiagnostic, DependencyPackPreparationOutcome,
+            DependencyDiscoveryOutcome, DependencyPackDiagnostic, DependencyPackDiagnosticFields,
+            DependencyPackPreparationOutcome,
         };
 
         let activation = WorkspacePacksActivation {
             ecosystems: vec![DependencyPackEcosystem::Jvm],
             workspace_models: Vec::new(),
             registration_evidence: Vec::new(),
+            release_selection: Default::default(),
             outcome: DependencyPackActivationOutcome {
                 ecosystems: vec![DependencyPackEcosystemOutcome {
                     ecosystem: DependencyPackEcosystem::Jvm,
                     discovery: DependencyDiscoveryOutcome::complete(Vec::new()),
                     preparation: Some(DependencyPackPreparationOutcome {
+                        jdk_alias_outcomes: Default::default(),
                         failures: Vec::new(),
                         packs: Vec::new(),
                         installed_packs: Vec::new(),
                         evidence: Vec::new(),
-                        diagnostics: vec![DependencyPackDiagnostic {
-                            severity: DependencyPackDiagnosticSeverity::Error,
-                            code: "catalog.install".to_owned(),
-                            dependency_id: Some("jdk:21.0.8".to_owned()),
-                            location: None,
-                            message: "generated artifact failed validation".to_owned(),
-                        }],
+                        diagnostics: vec![DependencyPackDiagnostic::new(
+                            DependencyPackDiagnosticFields {
+                                severity: DependencyPackDiagnosticSeverity::Error,
+                                code: "catalog.install".to_owned(),
+                                dependency_id: Some("jdk:21.0.8".to_owned()),
+                                location: None,
+                                message: "generated artifact failed validation".to_owned(),
+                            },
+                        )],
                         suppressed_diagnostics: Default::default(),
                         complete: false,
                         cancelled: false,
@@ -9932,7 +12244,8 @@ mod tests {
     fn standard_library_expectations_name_their_pack_with_the_preparation_verdict() {
         use brokk_bifrost_analysis::analyzer::DependencyPackEcosystemOutcome;
         use brokk_bifrost_analysis::analyzer::semantic_model::{
-            DependencyDiscoveryOutcome, DependencyPackDiagnostic, DependencyPackPreparationOutcome,
+            DependencyDiscoveryOutcome, DependencyPackDiagnostic, DependencyPackDiagnosticFields,
+            DependencyPackPreparationOutcome,
         };
 
         fn ecosystem(
@@ -9946,6 +12259,7 @@ mod tests {
                 ecosystem,
                 discovery,
                 preparation: Some(DependencyPackPreparationOutcome {
+                    jdk_alias_outcomes: Default::default(),
                     failures: Vec::new(),
                     packs: Vec::new(),
                     installed_packs: Vec::new(),
@@ -9959,13 +12273,13 @@ mod tests {
             }
         }
         fn error(code: &str, dependency_id: &str, message: &str) -> DependencyPackDiagnostic {
-            DependencyPackDiagnostic {
+            DependencyPackDiagnostic::new(DependencyPackDiagnosticFields {
                 severity: DependencyPackDiagnosticSeverity::Error,
                 code: code.to_owned(),
                 dependency_id: Some(dependency_id.to_owned()),
                 location: None,
                 message: message.to_owned(),
-            }
+            })
         }
 
         let rust = StandardLibraryPackExpectation::declared(
@@ -9982,6 +12296,7 @@ mod tests {
             ],
             workspace_models: Vec::new(),
             registration_evidence: Vec::new(),
+            release_selection: Default::default(),
             outcome: DependencyPackActivationOutcome {
                 ecosystems: vec![
                     ecosystem(
@@ -10261,6 +12576,7 @@ mod tests {
             &catalog,
             None,
             &SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: env!("CARGO_PKG_VERSION")
@@ -10294,6 +12610,7 @@ mod tests {
                 ecosystems: Vec::new(),
                 workspace_models: Vec::new(),
                 registration_evidence: Vec::new(),
+                release_selection: Default::default(),
                 outcome: DependencyPackActivationOutcome {
                     ecosystems: Vec::new(),
                     runtime: Some(runtime),
@@ -10423,6 +12740,119 @@ pub fn run() {
                 .all(|procedure| procedure.path() == "src/a.rs")
         );
         assert!(scope.widened().is_empty());
+    }
+
+    #[test]
+    #[hardwon(
+        "#14721: taint preparation ran outside every rule deadline, so one rule spent minutes there"
+    )]
+    fn a_taint_policys_deadline_covers_its_preparation() {
+        const SOURCE: &str = r#"fn source() -> String {
+    String::new()
+}
+
+fn sink(text: String) -> usize {
+    text.len()
+}
+
+pub fn run() {
+    let raw = source();
+    sink(raw);
+}
+"#;
+        const POLICY: &str = r#"(policy
+  :schema-version 1
+  :id "test.prepared"
+  :name "Prepared"
+  :message "tainted data reached sink"
+  :severity warning
+  :analysis (analysis
+    :type taint
+    :mode may
+    :call-modeling (call-modeling :unmodeled optimistic)
+    :sources (endpoint-set :entries [
+      (source :id raw-input :display-name "raw input" :categories [input.user]
+        :selector (rql :schema-version 1
+          (language rust (call :callee (name "source"))))
+        :bind return-value :labels [attacker-controlled])])
+    :sinks (endpoint-set :entries [
+      (sink :id sink :display-name "sink" :categories [data.sensitive]
+        :selector (rql :schema-version 1
+          (language rust (call :callee (name "sink"))))
+        :dangerous-operand (argument :index 0)
+        :accepts [attacker-controlled])])))
+"#;
+        let workspace = tempfile::tempdir().expect("workspace directory");
+        fs::create_dir_all(workspace.path().join("src")).expect("source directory");
+        fs::write(workspace.path().join("src/lib.rs"), SOURCE).expect("crate root");
+        write_policy(workspace.path(), "policies/prepared.rqlp", POLICY);
+        let paths = [PathBuf::from("policies/prepared.rqlp")];
+        let policy_id = PolicyId::new("test.prepared").unwrap();
+        // Unit reuse off: each run prepares and evaluates the policy itself.
+        let evaluate = |deadline_ms: Option<u64>| {
+            let deadlines = PolicyDeadlines(
+                deadline_ms
+                    .map(|deadline| (policy_id.as_str().to_string(), deadline))
+                    .into_iter()
+                    .collect(),
+            );
+            evaluate_policy_files_with_limits(
+                workspace.path(),
+                &paths,
+                &evaluation_options()
+                    .with_incremental(false)
+                    .with_policy_deadlines(deadlines),
+                PolicyBatchBudget::default(),
+                PolicyRegistryLimits::default(),
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            )
+            .expect("a policy deadline still yields a report")
+        };
+
+        // All of a taint policy's work on this file happens in preparation:
+        // binding the endpoints and solving the flow. An allowance that
+        // preparation does not use up leaves the run as it was.
+        for allowance in [None, Some(600_000)] {
+            let outcome = evaluate(allowance);
+            let run = &outcome.report().runs()[0];
+            assert_eq!(
+                run.completion(),
+                &PolicyRunCompletion::Complete,
+                "{allowance:?}"
+            );
+            assert_eq!(run.findings().len(), 1, "{allowance:?}");
+            assert!(
+                outcome
+                    .report()
+                    .execution()
+                    .timed_out_policy_ids()
+                    .is_empty()
+            );
+        }
+
+        // A zero deadline has passed before preparation's first cancellation
+        // check, which the public map refuses as a request. Preparation must
+        // stop there: the flow is neither bound nor solved, and the policy
+        // ends on its own deadline while the batch itself goes on.
+        let outcome = evaluate(Some(0));
+        let run = &outcome.report().runs()[0];
+        assert!(
+            matches!(
+                run.completion(),
+                PolicyRunCompletion::Inconclusive { reasons, .. }
+                    if reasons == &[PolicyIncompleteReason::RuleDeadlineExceeded]
+            ),
+            "{:?}",
+            run.completion()
+        );
+        assert!(run.findings().is_empty(), "{:?}", run.findings());
+        let execution = outcome.report().execution();
+        assert_eq!(execution.termination(), None);
+        assert_eq!(
+            execution.timed_out_policy_ids(),
+            std::slice::from_ref(&policy_id)
+        );
+        assert_eq!(outcome.exit_status(), POLICY_EXIT_UNRELIABLE);
     }
 
     fn match_policy(policy_id: &str, name: &str) -> String {
@@ -10685,6 +13115,7 @@ pub fn run() {
                 ecosystems: Vec::new(),
                 workspace_models: Vec::new(),
                 registration_evidence: Vec::new(),
+                release_selection: Default::default(),
                 outcome: DependencyPackActivationOutcome {
                     ecosystems: Vec::new(),
                     runtime,
@@ -12764,7 +15195,7 @@ pub fn run() {
             AnalyzerConfig::default(),
         )
         .unwrap();
-        let store = BatchUnitStore::of(Some(&workspace));
+        let store = BatchUnitStore::of(Some(&workspace), None);
         let catalogs = Arc::new(
             TaintCatalogRegistry::new_for_workspace(
                 root.path().to_path_buf(),
@@ -13364,7 +15795,7 @@ pub fn run() {
         // Even after inventory/execution recover, the failed census cannot
         // certify a smaller grant on a recovered policy result.
         let changed = ChangedFacts::between(&mixed, &mixed);
-        let mixed_units = BatchUnitStore::of(Some(&mixed));
+        let mixed_units = BatchUnitStore::of(Some(&mixed), None);
         let mixed_incremental = PolicyIncrementalContext::new(
             mixed_units.units(),
             &mixed,
@@ -13932,6 +16363,9 @@ pub fn run() {
     #[hardwon(
         "d0ce89824e27: a warm policy request rebuilt and reprojected the host analyzer although its configuration was unchanged"
     )]
+    #[hardwon(
+        "#15187: a fresh fixture root left the generation listing's racy ignore-input receipt to expire and re-list the worktree"
+    )]
     fn host_policy_requests_reuse_the_default_analyzer_and_diff_base_configuration() {
         // Capture the existing production profiling scopes in an isolated
         // process: timing is read once, and other tests must not share its flag.
@@ -13951,8 +16385,27 @@ pub fn run() {
             .expect("profile host policy requests");
             let stderr = String::from_utf8(output.stderr).expect("UTF-8 profile");
             assert!(output.status.success(), "{stderr}");
+            // A lockfile with no packages leaves the dependencies unchanged.
+            // Discovery must run again, because the lockfile is an external
+            // input it reads; the equal finalized key then republishes the
+            // snapshot instead of acquiring it again (#14705 Tier 2).
+            for request in ["external_seed", "external_edit"] {
+                let trace = stderr
+                    .split_once(&format!("HOST_CONFIG_BEGIN {request}\n"))
+                    .expect("activation request begins")
+                    .1
+                    .split_once(&format!("HOST_CONFIG_END {request}\n"))
+                    .expect("activation request ends")
+                    .0;
+                assert!(
+                    trace.contains("semantic_pack.discover[npm]")
+                        && trace.contains("NOTE semantic_pack.reuse tier=2")
+                        && !trace.contains("semantic_pack.publish_overlay"),
+                    "{request}: {trace}"
+                );
+            }
             for request in [
-                "external_edit",
+                "external_dependency",
                 "pack_install",
                 "python_cold",
                 "python_warm",
@@ -13969,7 +16422,8 @@ pub fn run() {
                     "{request}: {trace}"
                 );
                 assert!(
-                    trace.contains("semantic_pack.publish_overlay"),
+                    trace.contains("semantic_pack.publish_overlay")
+                        && !trace.contains("NOTE semantic_pack.reuse tier="),
                     "{request}: {trace}"
                 );
             }
@@ -14018,24 +16472,44 @@ pub fn run() {
             }
             return;
         }
-        let workspace = tempfile::tempdir().expect("workspace");
-        init_git_workspace(workspace.path());
-        fs::write(
-            workspace.path().join("app.ts"),
-            "export function target() {}\n",
-        )
-        .expect("source fixture");
+        let temp = tempfile::tempdir().expect("workspace");
+        let workspace = temp.path().join("workspace");
+        fs::create_dir(&workspace).expect("workspace root");
+        init_git_workspace(&workspace);
+        fs::write(workspace.join("app.ts"), "export function target() {}\n")
+            .expect("source fixture");
         write_policy(
-            workspace.path(),
+            &workspace,
             "policies/diff.rqlp",
             &match_policy("test.diff", "Diff test"),
         );
-        commit_everything(workspace.path(), "base");
+        commit_everything(&workspace, "base");
+        // The fixture and its commit are newer than the listing capture's
+        // two-second racy cutoff. Create the default workspace-local store
+        // first and age the whole fixture out of that window, so the host
+        // build's generation listing gets a certified ignore-input receipt. A
+        // racy receipt is reusable only while it is still inside the window;
+        // a request delayed by load would otherwise re-list to rebuild the
+        // matcher (#15187, the same class as #15183).
+        fs::create_dir_all(
+            workspace
+                .join(brokk_bifrost_core::gitblob::PROJECT_DIR_NAME)
+                .join(brokk_bifrost_core::gitblob::CACHE_SUBDIR_NAME),
+        )
+        .expect("default workspace-local store directory");
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&workspace);
+        let aged_root =
+            brokk_bifrost_core::content_digest::stat_identity(&workspace).expect("root stat");
 
         let project: Arc<dyn Project> =
-            Arc::new(FilesystemProject::new(workspace.path()).expect("host project"));
+            Arc::new(FilesystemProject::new(workspace.as_path()).expect("host project"));
         let host = WorkspaceAnalyzer::build_persisted(project, AnalyzerConfig::default())
             .expect("default host analyzer");
+        assert_eq!(
+            brokk_bifrost_core::content_digest::stat_identity(&workspace).expect("root stat"),
+            aged_root,
+            "building the host must not move the aged workspace root"
+        );
         let inputs = [PolicyEvaluationInput::workspace_file(PathBuf::from(
             "policies/diff.rqlp",
         ))];
@@ -14045,7 +16519,7 @@ pub fn run() {
         let evaluate_host = |request: &str, host: &WorkspaceAnalyzer| {
             eprintln!("HOST_CONFIG_BEGIN {request}");
             let outcome = evaluate_policy_inputs_for_host_session(
-                workspace.path(),
+                &workspace,
                 &inputs,
                 host,
                 &options,
@@ -14072,30 +16546,55 @@ pub fn run() {
             &published,
             &host.analyzer().active_semantic_model_snapshot().unwrap()
         ));
-        assert_eq!(canonical_report_bytes(&cold), canonical_report_bytes(&warm));
+        assert_eq!(canonical_report_bytes(&cold), canonical_report_bytes(&warm),);
 
         // The unchanged warm case above keeps the original fixture. Now create
         // an externally observed lockfile, activate it, then edit its bytes.
         fs::write(
-            workspace.path().join("package-lock.json"),
+            workspace.join("package-lock.json"),
             r#"{"lockfileVersion":3,"packages":{}}"#,
         )
         .expect("seed external npm lockfile");
         evaluate_host("external_seed", &host);
         let seeded = host.analyzer().active_semantic_model_snapshot().unwrap();
-        assert!(!Arc::ptr_eq(&published, &seeded));
+        // Rediscovered, with the same dependencies, so the same snapshot.
+        assert!(Arc::ptr_eq(&published, &seeded));
 
         // This is the same host generation and configuration. Npm also reads
         // the lockfile directly as an external input, so changing only its
         // bytes must invalidate reuse even though the selected source is fixed.
         fs::write(
-            workspace.path().join("package-lock.json"),
+            workspace.join("package-lock.json"),
             r#"{"name":"changed","lockfileVersion":3,"packages":{}}"#,
         )
         .expect("edit externally observed lockfile");
         evaluate_host("external_edit", &host);
         let after_edit = host.analyzer().active_semantic_model_snapshot().unwrap();
-        assert!(!Arc::ptr_eq(&seeded, &after_edit));
+        assert!(Arc::ptr_eq(&seeded, &after_edit));
+
+        // Control: a lockfile edit that adds an installed package changes the
+        // dependency set Npm discovery reports, so the finalized key differs
+        // and a new overlay is built.
+        let package = workspace.join("node_modules/left-pad");
+        fs::create_dir_all(&package).expect("installed package directory");
+        fs::write(
+            package.join("package.json"),
+            r#"{"name":"left-pad","version":"1.3.0","types":"index.d.ts"}"#,
+        )
+        .expect("installed package manifest");
+        fs::write(
+            package.join("index.d.ts"),
+            "export declare function leftPad(value: string): string;\n",
+        )
+        .expect("installed package declarations");
+        fs::write(
+            workspace.join("package-lock.json"),
+            r#"{"name":"changed","lockfileVersion":3,"packages":{"node_modules/left-pad":{"version":"1.3.0"}}}"#,
+        )
+        .expect("add a package to the externally observed lockfile");
+        evaluate_host("external_dependency", &host);
+        let after_dependency = host.analyzer().active_semantic_model_snapshot().unwrap();
+        assert!(!Arc::ptr_eq(&after_edit, &after_dependency));
 
         // A second connection's install changes data_version on the catalog
         // retained by the host. It must invalidate activation without rebuilding
@@ -14105,9 +16604,8 @@ pub fn run() {
             open_default_semantic_pack_catalog,
         };
         let (_, pack) = brokk_bifrost_analysis::analyzer::semantic_model::catalog::go_extraction_support_22::install_fixture();
-        let catalog =
-            open_default_semantic_pack_catalog(workspace.path(), CatalogOptions::default())
-                .expect("second connection to host registry");
+        let catalog = open_default_semantic_pack_catalog(&workspace, CatalogOptions::default())
+            .expect("second connection to host registry");
         catalog
             .install(
                 &pack,
@@ -14129,7 +16627,7 @@ pub fn run() {
             drop(catalog);
             fs::remove_dir_all(&registry).expect("clear the catalog while host is alive");
             let replacement =
-                open_default_semantic_pack_catalog(workspace.path(), CatalogOptions::default())
+                open_default_semantic_pack_catalog(&workspace, CatalogOptions::default())
                     .expect("replacement catalog at the same configured path");
             replacement
                 .install(
@@ -14152,9 +16650,9 @@ pub fn run() {
         let python = brokk_bifrost_analysis::analyzer::packs_document::parse_workspace_packs_config(
             r#"{"schema_version":1,"ecosystems":["npm"],"python_runtime_environments":[{"source_root":".","artifacts":[]}]}"#,
         ).expect("Python runtime binding config");
-        fs::write(workspace.path().join("runtime.py"), "value = 1\n").expect("Python source");
+        fs::write(workspace.join("runtime.py"), "value = 1\n").expect("Python source");
         let python_host = WorkspaceAnalyzer::build_persisted(
-            Arc::new(FilesystemProject::new(workspace.path()).expect("Python host project")),
+            Arc::new(FilesystemProject::new(workspace.as_path()).expect("Python host project")),
             AnalyzerConfig::default(),
         )
         .expect("Python runtime host");
@@ -14162,7 +16660,7 @@ pub fn run() {
         for request in ["python_cold", "python_warm"] {
             eprintln!("HOST_CONFIG_BEGIN {request}");
             let activation = activate_owned_policy_workspace(
-                workspace.path(),
+                &workspace,
                 &python_host,
                 Some(&python),
                 &CancellationToken::default(),
@@ -14185,7 +16683,7 @@ pub fn run() {
             .with_fail_on(PolicyFailOn::Warning)
             .with_diff_base("HEAD".to_string());
         let outcome = evaluate_policy_inputs_with_analyzer(
-            workspace.path(),
+            &workspace,
             &[PolicyEvaluationInput::workspace_file(PathBuf::from(
                 "policies/diff.rqlp",
             ))],
@@ -14210,10 +16708,10 @@ pub fn run() {
 
         // That run's base came from this function, which takes its
         // configuration from the head workspace rather than choosing one.
-        let export = export_revision(workspace.path(), "HEAD").expect("export the base revision");
+        let export = export_revision(&workspace, "HEAD").expect("export the base revision");
         let (base, base_config) = build_diff_base_workspace(
             &export,
-            workspace.path(),
+            &workspace,
             &host,
             &CancellationToken::default(),
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
@@ -14277,6 +16775,7 @@ pub fn run() {
             )
             .unwrap();
         let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
             approximate_standard_libraries: Vec::new(),
@@ -14591,6 +17090,7 @@ pub fn run() {
         )));
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
         let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             bifrost_version: "0.0.0".parse().unwrap(),
             approximate_standard_libraries: Vec::new(),
@@ -15849,6 +18349,7 @@ class Other { void exec(String[] value) {} }
             )
             .unwrap();
         let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),

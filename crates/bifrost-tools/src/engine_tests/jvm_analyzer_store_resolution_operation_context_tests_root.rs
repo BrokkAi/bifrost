@@ -818,7 +818,7 @@ mod context_path_tests {
         use brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace;
         for owner in ["java.lang.Record", "java.lang.annotation.Annotation"] {
             let fixture = crate::selection_fixture_support::JvmSelectionFixture::new(1);
-            fixture.store.conn.execute(move |connection| {
+            fixture.store.conn.execute_fixture(move |connection| {
                 for provider in ["left", "right"] {
                     connection.execute("INSERT INTO jvm_external_provider_publications(provider_id,semantic_sha256,source_identity,projection_identity,publication_state) VALUES(?1,?1,'fixture',zeroblob(32),'uncertified')", [provider]).unwrap();
                     connection
@@ -956,7 +956,7 @@ mod context_path_tests {
         };
 
         let fixture = crate::selection_fixture_support::JvmSelectionFixture::new(1);
-        fixture.store.conn.execute(|connection| {
+        fixture.store.conn.execute_fixture(|connection| {
             connection.execute("INSERT INTO jvm_external_provider_publications(provider_id,semantic_sha256,source_identity,projection_identity,publication_state) VALUES('selected-string','fixture','fixture',zeroblob(32),'uncertified')", []).unwrap();
             connection.execute(
                 "INSERT INTO jvm_external_owners(provider_id,owner_fqn,callables_complete,values_complete,types_complete,supertypes_complete) VALUES ('selected-string', 'java.lang.String', 0, 0, 0, 0)",

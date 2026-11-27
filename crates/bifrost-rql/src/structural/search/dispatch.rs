@@ -237,6 +237,7 @@ pub(super) struct DispatchSiteAnswer {
     /// claim can discharge (#2371), while `truncated` and `external` without a
     /// locator name nothing any content can address.
     pub(super) unnamed_boundaries: Vec<DispatchBoundaryClass>,
+    pub(super) has_unnamed_external_import_boundary: bool,
 }
 
 impl DispatchSiteAnswer {
@@ -260,6 +261,7 @@ impl DispatchSiteAnswer {
             // An interrupted dispatch published no boundary set at all, so it
             // states no residual either; the interruption is the reason.
             unnamed_boundaries: Vec::new(),
+            has_unnamed_external_import_boundary: false,
         }
     }
 
@@ -439,6 +441,9 @@ pub(super) fn dispatch_expansions_for_input(
         return vec![pipeline_expansion(PipelineValue::DispatchOutcome(
             Box::new(site),
         ))];
+    }
+    if site.answer.has_unnamed_external_import_boundary {
+        semantic.push_unnamed_external_boundary_diagnostic(file);
     }
     (0..site.answer.arms.len())
         .map(|ordinal| {

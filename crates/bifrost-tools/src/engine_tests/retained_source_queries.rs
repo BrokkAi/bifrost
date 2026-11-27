@@ -489,6 +489,10 @@ impl StoreLanguageAdapter for CancellablePython {
     {
         self.delegate.source_fact_storage()
     }
+    // Python module units belong to path hydration, not the code_units table.
+    fn should_persist_code_unit(&self, unit: &CodeUnit) -> bool {
+        self.delegate.should_persist_code_unit(unit)
+    }
     fn produces_canonical_source_facts(&self) -> bool {
         self.delegate.produces_canonical_source_facts()
     }
@@ -562,6 +566,7 @@ fn cancellation_during_metric_admission_records_incompleteness() {
             armed: Arc::clone(&armed),
         },
     );
+    assert_eq!(analyzer.source_publication_error(), None);
     let scope = AnalyzerQueryScope::with_cancellation(&analyzer, &token);
     armed.store(true, Ordering::SeqCst);
     assert!(!token.is_cancelled());
@@ -603,6 +608,7 @@ fn cancellation_during_parseability_check_stops_without_caching_refusal() {
             armed: Arc::clone(&armed),
         },
     );
+    assert_eq!(analyzer.source_publication_error(), None);
     let file = fixture.file("sample.py");
     let replacement = format!("def after():\n    return \"{}\"\n", "x".repeat(17_000));
     file.write(&replacement).unwrap();
@@ -1105,6 +1111,106 @@ impl brokk_bifrost_core::analyzer::capabilities::TypeHierarchyProvider
         code_unit: &CodeUnit,
     ) -> brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer {
         self.analyzer.get_direct_descendants(code_unit)
+    }
+}
+
+/// #14951: a complete whole-workspace descendant fill whose receipt is over
+/// the replay cap is retained under its covering read, so a later query reuses
+/// it and records only that read. A filtered fill is never covered: its answer
+/// also depends on the caller's file predicate.
+#[test]
+fn an_over_cap_whole_workspace_fill_is_retained_under_its_covering_read() {
+    use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
+    use brokk_bifrost_analysis::analyzer::common::{
+        complete_covered_descendant_query, new_replayable_descendant_memo,
+    };
+    use brokk_bifrost_analysis::analyzer::read_ledger::{LookupKind, ReadLedger};
+    use brokk_bifrost_analysis::analyzer::semantic::StableDigest;
+    use brokk_bifrost_analysis::analyzer::{
+        FactSubject, IndexFamily, LookupQuestion, ReadKey, WorkspaceFactFamily,
+    };
+    use brokk_bifrost_core::analyzer::capabilities::{
+        DescendantIndexScope, build_direct_descendant_index,
+    };
+    use brokk_bifrost_cpp_analysis::CppAnalyzer;
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Cpp)
+        .file("base.cpp", "struct Base {}; struct Derived : Base {};\n")
+        .build();
+    let analyzer = CppAnalyzer::from_project(fixture.project().clone());
+    let base = analyzer
+        .get_all_declarations()
+        .into_iter()
+        .find(|unit| unit.identifier() == "Base")
+        .unwrap();
+    let padding = ReadKey::Index {
+        family: IndexFamily::DefinitionExact,
+        key: vec![0; 2 << 20].into(),
+    };
+    let covering = ReadKey::lookup(
+        LookupKind::WorkspaceFact,
+        LookupQuestion::WorkspaceFact {
+            family: WorkspaceFactFamily::PythonDescendants,
+            language: Language::Cpp,
+            subject: FactSubject::Whole,
+        },
+        StableDigest::sha256(b"the whole index"),
+    );
+    let cancellation = CancellationToken::default();
+    let never = |_: &ProjectFile| Ok(false);
+    for (scope, covered) in [
+        (DescendantIndexScope::whole_workspace(&cancellation), true),
+        (
+            DescendantIndexScope::excluding_sources(&cancellation, &never),
+            false,
+        ),
+    ] {
+        let memo = new_replayable_descendant_memo();
+        let fill = || {
+            brokk_bifrost_analysis::analyzer::IAnalyzer::record_read(&analyzer, padding.clone());
+            build_direct_descendant_index(&analyzer, &analyzer, &scope)
+        };
+        let query = |build: &dyn Fn() -> _| {
+            let ledger = Arc::new(ReadLedger::new());
+            let _reads = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&ledger));
+            let answer = complete_covered_descendant_query(
+                &analyzer,
+                &scope,
+                &base,
+                &memo,
+                scope.variant(),
+                build,
+                |_| {},
+                Some(
+                    |_: &brokk_bifrost_core::analyzer::capabilities::DirectDescendantIndex| {
+                        Some(covering.clone())
+                    },
+                ),
+            )
+            .unwrap();
+            assert_eq!(answer.edges.len(), 1, "{answer:?}");
+            ledger.keys()
+        };
+        let first = query(&fill);
+        assert!(
+            first.contains(&padding),
+            "the filling request records its reads"
+        );
+        let built_again = std::cell::Cell::new(false);
+        let second = query(&|| {
+            built_again.set(true);
+            fill()
+        });
+        if covered {
+            assert!(!built_again.get(), "the covered fill was rebuilt");
+            assert_eq!(
+                second,
+                std::slice::from_ref(&covering),
+                "a hit records only the covering read"
+            );
+        } else {
+            assert!(built_again.get(), "a filtered over-cap fill was retained");
+            assert!(second.contains(&padding));
+        }
     }
 }
 

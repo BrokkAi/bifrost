@@ -1104,12 +1104,12 @@ where
         while let Some(work) = search.work.pop() {
             traced_items += 1;
             if trace_search && (traced_items == 1 || traced_items.is_multiple_of(100)) {
-                eprintln!(
+                brokk_bifrost_core::profiling::emit_line(format!(
                     "[bifrost-timing] NOTE composition.search items={traced_items} queued={} retained={} elapsed={:?}",
                     search.work.len(),
                     search.items.len(),
                     search_start.elapsed()
-                );
+                ));
             }
             if search.stopped {
                 break;
@@ -1135,17 +1135,17 @@ where
                 break;
             }
             if trace_search && traced_items == 1 {
-                eprintln!(
+                brokk_bifrost_core::profiling::emit_line(format!(
                     "[bifrost-timing] NOTE composition.search first_item_done elapsed={:?}",
                     search_start.elapsed()
-                );
+                ));
             }
         }
         if trace_search {
-            eprintln!(
+            brokk_bifrost_core::profiling::emit_line(format!(
                 "[bifrost-timing] NOTE composition.search complete items={traced_items} limits={budget:?} elapsed={:?}",
                 search_start.elapsed()
-            );
+            ));
         }
         if !request.stop_observed() {
             for procedure in search.visited.clone() {
@@ -1180,14 +1180,14 @@ where
             search.refine(request)?;
         }
         if trace_search {
-            eprintln!(
+            brokk_bifrost_core::profiling::emit_line(format!(
                 "[bifrost-timing] NOTE composition.search reasons={:?} limits={budget:?}",
                 search
                     .incomplete
                     .iter()
                     .map(|reason| (reason.cause(), reason))
                     .collect::<Vec<_>>()
-            );
+            ));
         }
         Ok(())
     })();

@@ -9,9 +9,10 @@ use crate::analyzer::resolution::fact_resolution::SelectedFactOperationBlueprint
 use crate::analyzer::resolution::*;
 use crate::analyzer::store::python_unit_summaries::PythonSelectedEnvironment;
 use crate::analyzer::store::resolution_operation::graph_stage::*;
-use crate::analyzer::store::{Result, resolution_operation::*};
+use crate::analyzer::store::resolution_operation::*;
 use crate::analyzer::{IAnalyzer, ProjectFile};
 use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+use brokk_bifrost_store_api::error::Result;
 use std::collections::BTreeMap;
 
 struct PythonGraphTables;

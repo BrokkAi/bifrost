@@ -2800,20 +2800,20 @@ impl SelectedResolutionOperation<'_, '_> {
         &self,
         source_language: Language,
         caller_path: &str,
-    ) -> JvmImportContextSnapshotKey {
-        JvmImportContextSnapshotKey {
+    ) -> Result<JvmImportContextSnapshotKey> {
+        Ok(JvmImportContextSnapshotKey {
             language: source_language,
             path: caller_path.to_owned(),
             scope: self.ready.inventory.scope_identity(),
             routing: self.ready.inventory.routing_digest(),
-            providers: self.ready.selected_jvm_external_providers(),
+            providers: self.jvm_external_provider_ids()?.to_vec(),
             model_set: self
                 .ready
                 .model_authority()
                 .map(|authority| authority.active_model_set_hash().to_owned()),
             native_rejection_trace: crate::analyzer::resolution::resolution_diagnostics()
                 .native_rejection_projection_active(),
-        }
+        })
     }
 
     /// A snapshot is published from, and restored into, only an operation
@@ -6353,10 +6353,7 @@ impl SelectedResolutionOperation<'_, '_> {
         }
         // With no selected provider, a name that needs one cannot be searched.
         // The nearer tiers above are still read, so they can close.
-        if self
-            .jvm_external_provider_ids
-            .get_or_init(|| self.ready.selected_jvm_external_providers())
-            .is_empty()
+        if self.jvm_external_provider_ids()?.is_empty()
             && !on_demand_type_admitted_without_provider(language, recipe)
         {
             return Ok(Some(JvmOnDemandObservation {
@@ -6756,7 +6753,18 @@ impl SelectedResolutionOperation<'_, '_> {
         }))
     }
 
-    fn jvm_on_demand_bindings(
+    /// The preparation this operation holds for one file, built here or
+    /// restored from a published snapshot. Never derives one.
+    pub(super) fn jvm_prepared_file_context(
+        &self,
+        source_language: Language,
+        caller_path: &str,
+    ) -> Option<Arc<JvmContextPreparation>> {
+        self.jvm_context_preparations
+            .get(&self.jvm_file_context_key(source_language, caller_path, None))
+    }
+
+    pub(super) fn jvm_on_demand_bindings(
         &self,
         prepared: &JvmContextPreparation,
         lookup: SemanticId,
@@ -6766,11 +6774,22 @@ impl SelectedResolutionOperation<'_, '_> {
         if let Some(bindings) = prepared.on_demand_bindings.get(&lookup) {
             return Ok(Some(bindings));
         }
-        let Some(bindings) = super::jvm_demand::jvm_import_bindings_for_lookup(
-            self,
+        // The share is keyed by the lookup's recipe, never its `SemanticId`:
+        // a name minted after a snapshot restore is numbered by the operation
+        // that minted it.
+        let Some(bindings) = self.ready.shared_jvm_import_bindings(
             prepared.source.ordinal(),
+            prepared.source_record.blob_id(),
+            prepared.source_record.blob_oid(),
             recipe,
-            cancellation,
+            &mut || {
+                super::jvm_demand::jvm_import_bindings_for_lookup(
+                    self,
+                    prepared.source.ordinal(),
+                    recipe,
+                    cancellation,
+                )
+            },
         )?
         else {
             return Ok(None);
@@ -7888,12 +7907,8 @@ impl SelectedResolutionOperation<'_, '_> {
             .iter()
             .map(|shard| shard.inventory_provider_id())
             .collect::<Vec<_>>();
-        if let Some(open) = active.gate_inventory_providers(&mut providers) {
-            self.ready
-                .analyzer
-                .expect("model inventory has analyzer services")
-                .record_model_family_open(open);
-        }
+        self.ready
+            .gate_jvm_inventory_providers(&active, &mut providers)?;
         if providers.is_empty() {
             return Ok(Some(admitted));
         }
@@ -8194,12 +8209,7 @@ impl SelectedResolutionOperation<'_, '_> {
             lookups.insert(reference.lookup, target_lookups);
         }
         // Plan authored import peers for provider-free Type lookups, preserving shadows.
-        if !self
-            .jvm_external_provider_ids
-            .get_or_init(|| self.ready.selected_jvm_external_providers())
-            .is_empty()
-            || has_provider_free_type
-        {
+        if !self.jvm_external_provider_ids()?.is_empty() || has_provider_free_type {
             packages.extend(
                 binders
                     .iter()
@@ -8229,12 +8239,8 @@ impl SelectedResolutionOperation<'_, '_> {
                     .iter()
                     .map(|shard| shard.inventory_provider_id())
                     .collect::<Vec<_>>();
-                if let Some(open) = active.gate_inventory_providers(&mut providers) {
-                    self.ready
-                        .analyzer
-                        .expect("model inventory has analyzer services")
-                        .record_model_family_open(open);
-                }
+                self.ready
+                    .gate_jvm_inventory_providers(&active, &mut providers)?;
                 if !providers.is_empty() {
                     let guarded = super::super::jvm_external_publication::jvm_inventory_guarded_sql(
                         JVM_ACTIVE_PACKAGE_OWNERS_SQL,
@@ -10083,12 +10089,7 @@ impl SelectedResolutionOperation<'_, '_> {
         binder: &ImportBinder,
         cancellation: &CancellationToken,
     ) -> Result<bool> {
-        if !jvm_on_demand_import(binder)
-            || self
-                .jvm_external_provider_ids
-                .get_or_init(|| self.ready.selected_jvm_external_providers())
-                .is_empty()
-        {
+        if !jvm_on_demand_import(binder) || self.jvm_external_provider_ids()?.is_empty() {
             return Ok(false);
         }
         let recipe = binder.recipes.last().expect("an import has a demand");
@@ -10378,11 +10379,7 @@ impl SelectedResolutionOperation<'_, '_> {
         };
         // #8487 Part 1 has no peer-provider evidence. Keep the
         // acquired-provider route and its reads exactly as before.
-        let frame_evidence = if self
-            .jvm_external_provider_ids
-            .get_or_init(|| self.ready.selected_jvm_external_providers())
-            .is_empty()
-        {
+        let frame_evidence = if self.jvm_external_provider_ids()?.is_empty() {
             let package_targets = self.jvm_import_targets(
                 nominal_package_rules(Language::Java)
                     .expect("Java caller has package rules")
@@ -11171,11 +11168,7 @@ impl SelectedResolutionOperation<'_, '_> {
         package: &str,
         cancellation: &CancellationToken,
     ) -> Result<SelectedPackageRows<bool>> {
-        if self
-            .jvm_external_provider_ids
-            .get_or_init(|| self.ready.selected_jvm_external_providers())
-            .is_empty()
-        {
+        if self.jvm_external_provider_ids()?.is_empty() {
             return Ok(SelectedPackageRows::Ready(true));
         }
         let Some(recipe) = prepared.external_providers.recipes.get(&lookup) else {
@@ -11311,9 +11304,7 @@ impl SelectedResolutionOperation<'_, '_> {
         language: Language,
         fqn: &str,
     ) -> Result<Option<Option<crate::analyzer::resolution::ExternalOwnerIdentity>>> {
-        let providers = self
-            .jvm_external_provider_ids
-            .get_or_init(|| self.ready.selected_jvm_external_providers());
+        let providers = self.jvm_external_provider_ids()?;
         let key = fqn.to_owned();
         if !providers.is_empty()
             && let Some(owner) = self.jvm_declared_owner_memo.borrow().get(&key)

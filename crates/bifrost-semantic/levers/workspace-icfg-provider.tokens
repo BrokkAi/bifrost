@@ -238,12 +238,15 @@
 13770-java-total-catch-infeasible-edge
 4375-array-receiver-object-members
 8440-generic-return-substitution
+13601-external-import-boundary
 13214-rust-dynamic-index-weak-update
 13212-rust-opaque-decision-guards
 13606-explicit-import-shadows-glob
 12964-impl-anonymous-owners
 13212-guards-coverage-incomplete
 13216-no-scope-refusal
+# A pinned Rust release other than the pack's binds the standard library approximately, so std call targets now resolve for those workspaces.
+13869-rust-stdlib-other-release-approximate
 13444-holder-call-interference
 14021-authored-field-reverse-certificates
 13303-one-capture-gap
@@ -257,6 +260,8 @@
 12363-indexed-capture-pattern-names
 12363-unbounded-nested-entries
 13901-source-byte-admission
+13133-csharp-open-membership-proof
+11173-m6b-summary-frontier
 14209-explicit-import-attribute-frontier
 13854-creating-realization-capture-proof
 11031-static-call-rules
@@ -268,11 +273,92 @@
 11296-java-family-closure
 13259-census-macro-paths
 12734-trait-nomination-completeness
+12450-certified-gap-origin
+13019-literal-producers
 14293-unresolved-supertype-binding
 13399-revision-symlink-targets
 13400-target-root-unavailable
 13400-same-package-unavailable-library
 13400-manifest-binding-intervals
+13871-inert-drop-memo-source-grant
 12159-closure-signatures
 14127-discovery-stop-root-quality
+14548-certified-cross-pack-callable
 14581-python-lock-model-activation
+# Rust use-import bindings now honor the imported namespace; point resolution consumes the changed summary imports and routes, so class-set and dispatch answers change for unchanged inputs.
+14873-import-binding-namespace
+# Rust declarations in include!() and #[path] files take their module path from the selected Cargo topology instead of the file stem, so class-set and dispatch answers that named them change for unchanged inputs.
+14928-include-fqn
+14199-native-call-producer-causes
+14450-rust-inherent-impl-bounds
+# #13502: Rust pointer write accesses (#13483), guarded primitive layout (#14334), folded raw-address macros and reference conversions (#13439, #4318) and ownership base-only siblings (#11532).
+13502-pointer-write-access-lowering
+# The workspace semantic oracle (procedure selection via candidate macro admission) and format-macro dispatch consume the standard-macro proof, which now prunes same-named macros outside the site's Cargo dependency closure.
+14196-macro-root-pruning
+# Rust type proofs and other retained-operation holders now run nested route callbacks inside their own operation read frame, so nested Drop, macro-identity and dispatch questions that were refused or opened a fresh selection depending on lookup order now answer from the proof operation; class-set and inert-drop flow answers change for unchanged inputs.
+14842-rust-proof-read-frame
+14713-ruby-multiple-value-return
+# Qualified Rust call targets through cfg-unknown names become incomplete; the provider identity folds neither the unit-summary token nor this change, so class-set and dispatch answers change for unchanged inputs.
+15024-glob-cfg-gap
+14922-generator-overlay-carry
+15135-ruby-require-closure-boundary
+14712-identical-gap-recorded-once
+# Rust dependency identities read target-specific Cargo tables and honor target activation, so log-macro admission (dispatch) answers change for unchanged manifests.
+15016-target-dependency-source-value
+14063-extern-crate-native-scope
+14762-extern-activation-type-namespace
+14240-scoped-rust-source-membership
+12820-m2-s1-recorded-closure
+14713-ruby-catch-block-gap
+15152-rust-inactive-cfg-callers
+# Rust unmodeled external-crate calls now project structured import witnesses to External(Some) and report SemanticAnalysisPartial on External(None).
+14989-rust-external-call-completeness
+14196-rust-listing-omission-attribution
+14196-rust-scoped-partial-units
+14196-textual-macro-scope-filter
+14196-non-rs-module-absence-probes
+15384-narrow-rust-importer-candidates
+14160-scoped-inventory-decisions
+# Split cfg-unknown extern crate activation gaps by macro_use form (#14875), changing point-resolution completeness for unchanged source.
+14875-extern-crate-macro-use-gaps
+# Consumer-side discharge of schema-45 Rust inherent impl bounds (primitive slice/array T: Sized WF, unique bare-path generic associated-item selection, by-value argument inference/Sized WF, and workspace Derived/explicit Clone bounds) changes Rust dispatch and member-selection answers for unchanged inputs (#14617, #15332).
+14617-rust-schema45-bound-discharge
+# Qualified Rust call targets through cross-crate glob re-exports of cfg-unknown items (and relative pub(in ...) restricted cfg-unknown items) change completeness for unchanged inputs (#15082).
+15082-cross-crate-glob-cfg-gap
+# Multi-hop unavailable foreign Rust globs preserve explicit per-name shadowing and damaged access_domain preserves intact witness namespace (#15292).
+15292-conditional-binding-followups
+11173-m6b-b4-copy-drop-summary-readers
+# Relocated Rust type aliases now resolve their RHS in the selected Cargo module instead of the physical-stem module, changing Rust hierarchy and dispatch answers for unchanged inputs (#15122).
+15122-placement-alias-and-store-failure
+# Rust function_type parameter labels stop emitting spurious unsupported_type_syntax resolution gaps and occurrence roles for unchanged source (#13210, #13019 step 3a).
+13019-fn-type-labels
+14968-reaching-files-detached-incomplete
+# Placed inline-module Rust declarations derive their impl-children owner module_path from enclosing module scopes instead of package_tail_segments, moving withheld answers to complete for unchanged inputs (#15424).
+15424-rust-impl-children-inline-module
+# Composed taint consumes opt-in G3 admitted-pattern relation deltas (whole_value.field[k] -> binder) with atomic Values-gap discharge (#10213).
+10213-compose-admitted-pattern-delta
+# Rust A3 member-selection shortcut drops spurious unresolved-trait-impl sub-entries when overlay has zero candidates and A1 removes redundant external-call probe leak (#13024 PR 1a).
+13024-pr1a-member-selection-shortcut
+# Go workspace_facts provider reads are held to checkout, GOROOT/src and GOMODCACHE capabilities: a repository-selected local replace outside the checkout is refused, never certified, and replayed provider names are reauthorized (#15530).
+15530-contained-go-provider-reads
+# Unsaved Rust overlays that change module routes (mod, #[path], include!, inline mod, cfg, item macros) invalidate affected saved Cargo placements instead of serving stale complete answers (#15109).
+15109-overlay-module-route-placement
+# Block-local Rust imports shadowing parent aliases now resolve uniquely instead of mixing parent fallback into Ambiguous, changing Rust resolution and dispatch answers for unchanged inputs (#15551).
+15551-block-local-extern-shadowing
+# Unbound Rust callable receivers on external unindexed crate types stay excluded and incomplete rather than matching local methods by name (#15441).
+15441-rust-callers-external-receiver
+# Owned-carrier storage_exclusivity hooks, generic tuple-pattern substitution, destructured call-conversion typing, and authoritative scoped drop-review provenance (#12805 PR 1).
+12805-owned-string-contains-guard
+# Unseeded Rust path heads bound by an ancestor glob import, bare roots declared locally in their own namespace, and heads naming a dependency of another Cargo target kind of the same package answer complete instead of an external open boundary for unchanged inputs (#15518).
+15518-rust-unseeded-head-scope
+15472-partial-flow-carrier-liveness
+13019-3c-bool-logical-ops
+# Propagate non-generic `ExternalDeclaredUnindexed` types from Rust `Fn*` closure bounds and preserve field types across `&self.field` initializers (#15458).
+15458-rust-closure-fn-once-field-borrow
+15442-rust-macro-targeted-origin-routes
+13019-3b-match-call-arg
+15563-rust-claimless-root-hazards
+# Rust star (glob) import tokens no longer steal sibling named imports' external boundary paths or external type import routes (#15447).
+15447-glob-boundary-import-names
+15455-own-trait-endpoint-tie-break
+14788-contained-go-module-probe

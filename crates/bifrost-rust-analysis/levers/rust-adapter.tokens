@@ -62,3 +62,12 @@
 13259-std-macro-audit-extension
 11269-actual-borrow-identity
 13259-census-macro-paths
+13639-rust-source-point-identities
+# #13502: Rust pointer write accesses (#13483), guarded primitive layout (#14334), folded raw-address macros and reference conversions (#13439, #4318) and ownership base-only siblings (#11532).
+13502-pointer-write-access-lowering
+14063-extern-crate-native-scope
+15120-rust-ufcs-receiver-binding
+15384-narrow-rust-importer-candidates
+# Per-declaration extern crate macro_use scope fact (#14875) enters Rust import-row fingerprints and adapter output.
+14875-extern-crate-macro-use-gaps
+15563-rust-claimless-root-hazards

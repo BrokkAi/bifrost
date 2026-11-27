@@ -1,7 +1,13 @@
 use super::inline_project::BuiltInlineTestProject;
 use super::*;
+use crate::analyzer::CodeUnitIndex;
+use brokk_bifrost_analysis::analyzer::{
+    PersistedImportGraphBase, PersistedImportGraphRefreshOutcome, PersistedImportGraphRefusal,
+    store::StoreError,
+};
 use brokk_bifrost_test_macros::hardwon;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn reexport_workspace() -> BuiltInlineTestProject {
     InlineTestProject::with_language(Language::Rust)
@@ -241,6 +247,495 @@ fn importer_query_at(name: &str, path: &str) -> CodeQuery {
         "result_detail": "full"
     }))
     .expect("Rust importer query at path")
+}
+
+// Each recipe-rotation regression must own its entire process, including the
+// restored-identity assertions. Other libtest tests must never see the override.
+fn run_recipe_rotation_in_child(test_name: &str) -> bool {
+    const CHILD: &str = "BIFROST_14255_RECIPE_CHILD";
+    if std::env::var(CHILD).ok().as_deref() == Some(test_name) {
+        return true;
+    }
+    let (_, module) = module_path!().split_once("::").expect("test module");
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", &format!("{module}::{test_name}"), "--nocapture"])
+        .env(CHILD, test_name)
+        .output()
+        .expect("run isolated recipe-rotation test");
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+        "isolated recipe test failed: {status}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        status = output.status,
+        stdout = String::from_utf8_lossy(&output.stdout),
+        stderr = String::from_utf8_lossy(&output.stderr),
+    );
+    false
+}
+
+struct OldRustCrateRecipe;
+
+impl OldRustCrateRecipe {
+    fn install() -> Self {
+        use brokk_bifrost_analysis::analyzer::store::rust_crates::{
+            derivation_identity_before_last_token, set_derivation_identity,
+        };
+        set_derivation_identity(Some(derivation_identity_before_last_token()));
+        Self
+    }
+}
+
+impl Drop for OldRustCrateRecipe {
+    fn drop(&mut self) {
+        brokk_bifrost_analysis::analyzer::store::rust_crates::set_derivation_identity(None);
+    }
+}
+
+fn indexed_import_query(
+    workspace: &WorkspaceAnalyzer,
+    query: &CodeQuery,
+) -> DetailedCodeQueryResult {
+    let result = execute_code_query_with_access_mode(
+        workspace.analyzer(),
+        query,
+        CodeQueryExecutionLimits::default(),
+        StructuralAccessMode::IndexedRequired,
+        true,
+    )
+    .expect("run indexed import query");
+    assert_eq!(result.result.completion(), CodeQueryCompletion::Complete);
+    result
+}
+
+#[test]
+#[hardwon(
+    "#14255: persisted import adjacency survived a Rust derivation recipe change and was served before refresh"
+)]
+fn persisted_rust_import_adjacency_refreshes_after_derivation_rotation() {
+    if !run_recipe_rotation_in_child(
+        "persisted_rust_import_adjacency_refreshes_after_derivation_rotation",
+    ) {
+        return;
+    }
+    let project = reexport_workspace();
+    let query = importer_query_at("exported_target", "source/src/inner.rs");
+    // The recipe is the producer identity of every Rust summary since #11173
+    // M6-0, so it must be in force while the store is built. A recipe change in
+    // production is a new process that reconciles on open.
+    let old_recipe = OldRustCrateRecipe::install();
+    let workspace = WorkspaceAnalyzer::build_persisted_without_automatic_gc(
+        project.certified_project_dyn(),
+        AnalyzerConfig::default(),
+    )
+    .expect("build persisted Rust workspace");
+    let initial = indexed_import_query(&workspace, &query);
+    assert!(import_refresh_work(&initial).0 > 0);
+    assert!(file_paths(&initial).contains("facade/src/lib.rs"));
+
+    let warm = indexed_import_query(&workspace, &query);
+    assert_eq!(import_refresh_work(&warm).0, 0);
+    let store = workspace.store().expect("import graph store");
+    assert_eq!(store.take_import_graph_resolver_checks_for_test(), (2, 0));
+    drop(workspace);
+    drop(old_recipe);
+
+    let workspace = WorkspaceAnalyzer::build_persisted_without_automatic_gc(
+        project.certified_project_dyn(),
+        AnalyzerConfig::default(),
+    )
+    .expect("build persisted Rust workspace");
+    let store = workspace.store().expect("import graph store");
+    let refreshed = indexed_import_query(&workspace, &query);
+    assert!(
+        import_refresh_work(&refreshed).0 > 0,
+        "old graph was served without refresh"
+    );
+    assert_eq!(store.take_import_graph_resolver_checks_for_test(), (2, 1));
+    let fresh = indexed_import_query(
+        &project.certified_workspace_analyzer(AnalyzerConfig::default()),
+        &query,
+    );
+    assert_eq!(
+        serde_json::to_value(refreshed.result).unwrap(),
+        serde_json::to_value(fresh.result).unwrap()
+    );
+}
+
+#[test]
+#[hardwon(
+    "#14255: a warm import graph could retain the included file as a re-exported declaration's origin after M5 corrected its member ordinal"
+)]
+fn persisted_rust_import_adjacency_refreshes_m5_reexport_origin() {
+    if !run_recipe_rotation_in_child("persisted_rust_import_adjacency_refreshes_m5_reexport_origin")
+    {
+        return;
+    }
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub struct Own;\nmod missing;\ninclude!(\"inc.rs\");\nmod child;\npub mod facade;\nmod client;\n",
+        )
+        .file("src/inc.rs", "pub struct Included;\npub fn included_fn() {}\n")
+        .file("src/missing.rs", "")
+        .file("src/child.rs", "pub struct Child;\n")
+        .file("src/facade.rs", "pub use crate::Own;\n")
+        .file("src/client.rs", "use crate::facade::Own;\npub fn run(_: Own) {}\n")
+        .build();
+    // Installed before the build: the recipe is also the summary producer
+    // identity, so the old-recipe summaries must be built and seeded under it.
+    let old_recipe = OldRustCrateRecipe::install();
+    let workspace = WorkspaceAnalyzer::build_persisted_without_automatic_gc(
+        project.certified_project_dyn(),
+        AnalyzerConfig::default(),
+    )
+    .expect("build persisted Rust workspace");
+    let store = workspace.store().expect("import graph store");
+    let query = CodeQuery::from_json(&json!({
+        "languages": ["rust"],
+        "where": ["src/client.rs"],
+        "match": {"kind": "function", "name": "run"},
+        "steps": [{"op": "file_of"}, {"op": "imports_of"}],
+        "result_detail": "full"
+    }))
+    .expect("consumer imports query");
+
+    // Reproduce the old writer's result for the fragment-local collision in
+    // #11173. The two recipe versions share source bytes and declaration sites.
+    let collided: bool = store.conn.execute_fixture(|connection| {
+        connection
+            .query_row(
+                "SELECT EXISTS (
+                SELECT 1 FROM rust_resolution_unit_summary_exports AS export
+                JOIN resolution_unit_summary_members AS declaring
+                  ON declaring.summary_id = export.summary_id
+                 AND declaring.member_ordinal = export.declaration_member_ordinal
+                JOIN resolution_unit_summary_members AS included
+                  ON included.summary_id = export.summary_id AND included.rel_path = 'src/inc.rs'
+                JOIN resolution_semantic_sites AS own_site
+                  ON own_site.blob_id = declaring.blob_id
+                 AND own_site.source_site = export.declaration_site
+                 AND own_site.semantic_role = 'definition'
+                JOIN resolution_semantic_sites AS inc_site
+                  ON inc_site.blob_id = included.blob_id
+                 AND inc_site.source_site = own_site.source_site
+                 AND inc_site.semantic_role = 'definition'
+                JOIN resolution_semantic_catalog AS own
+                  ON own.blob_id = own_site.blob_id AND own.local_key = own_site.semantic_key
+                JOIN resolution_semantic_catalog AS inc
+                  ON inc.blob_id = inc_site.blob_id AND inc.local_key = inc_site.semantic_key
+                 AND inc.identity_digest = own.identity_digest
+                WHERE export.module_path = 'crate' AND export.namespace = 'type'
+                  AND export.origin = 'declaration' AND export.name = 'Own'
+                  AND declaring.rel_path = 'src/lib.rs'
+                  AND included.member_ordinal < declaring.member_ordinal
+            )",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check fragment-local collision")
+    });
+    assert!(
+        collided,
+        "old writer must prefer the included file at the colliding site"
+    );
+
+    let replace_origin = |from: &'static str, to: &'static str| {
+        let changed = store.conn.execute_fixture(move |connection| {
+            connection
+                .execute(
+                    "UPDATE rust_resolution_unit_summary_exports AS export
+                 SET declaration_member_ordinal = (
+                     SELECT member_ordinal FROM resolution_unit_summary_members
+                     WHERE summary_id = export.summary_id AND rel_path = ?2
+                 )
+                 WHERE export.module_path = 'crate'
+                   AND export.origin = 'declaration' AND export.name = 'Own'
+                   AND export.declaration_member_ordinal = (
+                     SELECT member_ordinal FROM resolution_unit_summary_members
+                     WHERE summary_id = export.summary_id AND rel_path = ?1
+                   )",
+                    [from, to],
+                )
+                .expect("install declaration member ordinal")
+        });
+        assert!(changed > 0, "expected Own's declaration in {from}");
+    };
+    replace_origin("src/lib.rs", "src/inc.rs");
+    let initial = indexed_import_query(&workspace, &query);
+    assert!(import_refresh_work(&initial).0 > 0);
+    assert_eq!(
+        file_paths(&initial),
+        BTreeSet::from(["src/facade.rs".to_owned(), "src/inc.rs".to_owned()])
+    );
+
+    assert_eq!(store.take_import_graph_resolver_checks_for_test(), (1, 0));
+    drop(workspace);
+    drop(old_recipe);
+
+    // A new process reconciles the old-recipe summaries on open.
+    let workspace = WorkspaceAnalyzer::build_persisted_without_automatic_gc(
+        project.certified_project_dyn(),
+        AnalyzerConfig::default(),
+    )
+    .expect("reopen persisted Rust workspace under the current recipe");
+    let store = workspace.store().expect("import graph store");
+    let refreshed = indexed_import_query(&workspace, &query);
+    assert_eq!(
+        file_paths(&refreshed),
+        BTreeSet::from(["src/facade.rs".to_owned(), "src/lib.rs".to_owned()])
+    );
+    assert_eq!(store.take_import_graph_resolver_checks_for_test(), (2, 1));
+    let fresh = indexed_import_query(
+        &project.certified_workspace_analyzer(AnalyzerConfig::default()),
+        &query,
+    );
+    assert_eq!(
+        serde_json::to_value(refreshed.result).unwrap(),
+        serde_json::to_value(fresh.result).unwrap()
+    );
+}
+
+#[test]
+#[hardwon(
+    "#14219: an incremental import graph publish checked only previous content_identity, stamping a concurrent resolver swap's untouched edges with the new resolver"
+)]
+fn incremental_rust_import_refresh_rejects_concurrent_resolver_swap() {
+    if !run_recipe_rotation_in_child(
+        "incremental_rust_import_refresh_rejects_concurrent_resolver_swap",
+    ) {
+        return;
+    }
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub struct Own;\nmod missing;\ninclude!(\"inc.rs\");\nmod child;\npub mod facade;\nmod client;\npub mod unrelated;\n",
+        )
+        .file(
+            "src/inc.rs",
+            "pub struct Included;\npub fn included_fn() {}\n",
+        )
+        .file("src/missing.rs", "")
+        .file("src/child.rs", "pub struct Child;\n")
+        .file("src/facade.rs", "pub use crate::Own;\n")
+        .file(
+            "src/client.rs",
+            "use crate::facade::Own;\npub fn run(_: Own) {}\n",
+        )
+        .file("src/unrelated.rs", "pub fn before() {}\n")
+        .build();
+    let query = CodeQuery::from_json(&json!({
+        "languages": ["rust"],
+        "where": ["src/client.rs"],
+        "match": {"kind": "function", "name": "run"},
+        "steps": [{"op": "file_of"}, {"op": "imports_of"}],
+        "result_detail": "full"
+    }))
+    .expect("consumer imports query");
+
+    let workspace_x = WorkspaceAnalyzer::build_persisted_without_automatic_gc(
+        project.certified_project_dyn(),
+        AnalyzerConfig::default(),
+    )
+    .expect("build persisted Rust workspace at content X");
+    let initial_x = indexed_import_query(&workspace_x, &query);
+    assert_eq!(
+        file_paths(&initial_x),
+        BTreeSet::from(["src/facade.rs".to_owned(), "src/lib.rs".to_owned()])
+    );
+    assert_eq!(
+        workspace_x
+            .store()
+            .expect("workspace X store")
+            .take_import_graph_resolver_checks_for_test(),
+        (1, 0)
+    );
+
+    project
+        .file("src/unrelated.rs")
+        .write("pub fn after() {}\n")
+        .expect("edit unrelated source for content Y");
+    let workspace_y = WorkspaceAnalyzer::build_persisted_without_automatic_gc(
+        project.certified_project_dyn(),
+        AnalyzerConfig::default(),
+    )
+    .expect("build persisted Rust workspace at content Y");
+    let store_y = workspace_y.store().expect("workspace Y store").clone();
+
+    // Install the pre-M5 colliding declaration_member_ordinal and the older
+    // unified derivation identity only on content X's superseded summary row,
+    // leaving content Y's summary untouched.
+    let old_derivation =
+        brokk_bifrost_analysis::analyzer::store::rust_crates::derivation_identity_before_last_token(
+        );
+    let changed = store_y.conn.execute_fixture(move |connection| {
+        let changed = connection
+            .execute(
+                "UPDATE rust_resolution_unit_summary_exports AS export
+                 SET declaration_member_ordinal = (
+                     SELECT member_ordinal FROM resolution_unit_summary_members
+                     WHERE summary_id = export.summary_id AND rel_path = 'src/inc.rs'
+                 )
+                 WHERE export.module_path = 'crate'
+                   AND export.origin = 'declaration' AND export.name = 'Own'
+                   AND export.summary_id IN (
+                       SELECT summary_id FROM resolution_unit_summary_versions
+                       WHERE valid_until IS NOT NULL
+                   )",
+                [],
+            )
+            .expect("install pre-M5 declaration_member_ordinal on superseded X summary");
+        let walk_rows: Vec<[i64; 4]> = connection
+            .prepare(
+                "SELECT summary_id, forced, walk_unbounded, depth_capped
+                 FROM rust_resolution_unit_summary_walk_state
+                 WHERE summary_id IN (
+                     SELECT summary_id FROM resolution_unit_summary_versions
+                     WHERE valid_until IS NOT NULL
+                 )",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?])
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE resolution_unit_summaries
+                 SET derivation_identity = ?1
+                 WHERE summary_id IN (
+                     SELECT summary_id FROM resolution_unit_summary_versions
+                     WHERE valid_until IS NOT NULL
+                 )",
+                [old_derivation.as_slice()],
+            )
+            .expect("stamp superseded X summary with old recipe");
+        for row in walk_rows {
+            connection
+                .execute(
+                    "INSERT INTO rust_resolution_unit_summary_walk_state
+                     VALUES (?1, ?2, ?3, ?4)",
+                    row,
+                )
+                .expect("restore superseded X summary walk state");
+        }
+        changed
+    });
+    assert!(
+        changed > 0,
+        "expected superseded X summary export rows for Own"
+    );
+
+    let query_for_hook = query.clone();
+    let store_for_hook = store_y.clone();
+    store_y.set_before_import_graph_publish_hook_for_test(move || {
+        let _old_recipe = OldRustCrateRecipe::install();
+        // #14928 requires an exact reconciliation marker for the selected Rust
+        // revision and recipe when projecting `function` declarations. Save Y's
+        // marker while simulating X's concurrent read under the older recipe,
+        // then restore Y's marker before Y resumes.
+        let saved: Vec<(String, i64, i64, Vec<u8>)> =
+            store_for_hook.conn.execute_fixture(move |conn| {
+                let rows = conn
+                    .prepare(
+                        "SELECT workspace_id, generation, revision, derivation_identity
+                     FROM rust_crate_reconciliations",
+                    )
+                    .unwrap()
+                    .query_map([], |row| {
+                        Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    })
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                let x_rev: i64 = conn
+                    .query_row(
+                        "SELECT MIN(valid_from) FROM rust_crate_versions WHERE lang = 'rust'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                conn.execute(
+                    "UPDATE rust_crate_reconciliations SET revision = ?1, derivation_identity = ?2",
+                    (x_rev, old_derivation.as_slice()),
+                )
+                .unwrap();
+                rows
+            });
+        struct RestoreMarker {
+            store: std::sync::Arc<brokk_bifrost_analysis::analyzer::store::AnalyzerStore>,
+            saved: Vec<(String, i64, i64, Vec<u8>)>,
+        }
+        impl Drop for RestoreMarker {
+            fn drop(&mut self) {
+                let saved = self.saved.clone();
+                self.store.conn.execute_fixture(move |conn| {
+                    for (workspace_id, generation, revision, derivation_identity) in saved {
+                        conn.execute(
+                            "UPDATE rust_crate_reconciliations
+                             SET revision = ?3, derivation_identity = ?4
+                             WHERE workspace_id = ?1 AND generation = ?2",
+                            (workspace_id, generation, revision, derivation_identity),
+                        )
+                        .unwrap();
+                    }
+                });
+            }
+        }
+        let _restore = RestoreMarker {
+            store: store_for_hook.clone(),
+            saved,
+        };
+        let swapped_x = indexed_import_query(&workspace_x, &query_for_hook);
+        assert_eq!(
+            file_paths(&swapped_x),
+            BTreeSet::from(["src/facade.rs".to_owned(), "src/inc.rs".to_owned()]),
+            "older resolver replaces content X's graph with its own origin edge"
+        );
+        assert_eq!(
+            workspace_x
+                .store()
+                .expect("workspace X store")
+                .take_import_graph_resolver_checks_for_test(),
+            (2, 1),
+            "older resolver misses on (X, new_resolver) before replacing it with (X, old_resolver)"
+        );
+    });
+
+    let refreshed_y = indexed_import_query(&workspace_y, &query);
+    assert_eq!(
+        file_paths(&refreshed_y),
+        BTreeSet::from(["src/facade.rs".to_owned(), "src/lib.rs".to_owned()]),
+        "untouched importer must not keep the swapped resolver's edge under the new resolver"
+    );
+
+    let warm_y = indexed_import_query(&workspace_y, &query);
+    assert_eq!(
+        import_refresh_work(&warm_y).0,
+        0,
+        "repaired durable graph must serve subsequent warm queries without refresh work"
+    );
+    assert_eq!(
+        file_paths(&warm_y),
+        BTreeSet::from(["src/facade.rs".to_owned(), "src/lib.rs".to_owned()])
+    );
+
+    let fresh_y = indexed_import_query(
+        &project.certified_workspace_analyzer(AnalyzerConfig::default()),
+        &query,
+    );
+    assert_eq!(
+        serde_json::to_value(refreshed_y.result).unwrap(),
+        serde_json::to_value(fresh_y.result).unwrap()
+    );
 }
 
 #[test]
@@ -782,4 +1277,877 @@ mod import_graph_properties {
             }
         }
     }
+}
+
+/// Stored (content, resolver) identity of the durable import graph of `store`.
+fn stored_import_graph_identity(
+    store: &brokk_bifrost_analysis::analyzer::store::AnalyzerStore,
+) -> Option<([u8; 32], [u8; 32])> {
+    store.conn.execute_fixture(|connection| {
+        connection
+            .query_row(
+                "SELECT content_identity, resolver_identity FROM workspace_import_graphs",
+                [],
+                |row| Ok((row.get::<_, [u8; 32]>(0)?, row.get::<_, [u8; 32]>(1)?)),
+            )
+            // No row: no graph has been published.
+            .ok()
+    })
+}
+
+#[test]
+#[hardwon(
+    "#14219: a refresh whose stale files exceeded the file allowance resolved and charged them without publishing, leaving the fallback no allowance"
+)]
+fn refresh_over_its_file_allowance_spends_nothing_and_a_fitting_one_publishes() {
+    let project = reexport_workspace();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let query = importer_query_at("exported_target", "source/src/inner.rs");
+    indexed_import_query(&workspace, &query);
+    let facade = project.file("facade/src/lib.rs");
+    facade
+        .write("pub use source::inner::exported_target;\npub fn extra() {}\n")
+        .expect("body edit");
+    let updated = workspace.update(&BTreeSet::from([facade]));
+    let identity = updated
+        .analyzer()
+        .workspace_content_identity()
+        .expect("persisted workspace has a content identity");
+    // The edit leaves at least one stale file, which no file allowance of zero fits.
+    let skipped = updated
+        .analyzer()
+        .refresh_persisted_import_graph(identity, None, 0, usize::MAX)
+        .expect("refresh");
+    assert!(
+        skipped.refused.is_some() && !skipped.durable,
+        "an over-budget refresh is skipped: {skipped:?}"
+    );
+    assert!(
+        skipped.work.recomputed_files == 0 && skipped.work.recomputed_edges == 0,
+        "a skipped refresh resolves and charges nothing: {skipped:?}"
+    );
+    let fitting = updated
+        .analyzer()
+        .refresh_persisted_import_graph(identity, None, usize::MAX, usize::MAX)
+        .expect("refresh");
+    assert!(
+        fitting.durable && fitting.refused.is_none(),
+        "a refresh that fits publishes durably: {fitting:?}"
+    );
+    assert!(
+        fitting.work.recomputed_files > 0,
+        "a published refresh charges the files it resolved: {fitting:?}"
+    );
+}
+
+#[test]
+#[hardwon(
+    "#14219: a store failure in the import resolver identity recheck became Ok(false), so callers read a database failure as an unavailable graph"
+)]
+fn resolver_recheck_failure_is_reported_as_the_refresh_error() {
+    let project = reexport_workspace();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let query = importer_query_at("exported_target", "source/src/inner.rs");
+    indexed_import_query(&workspace, &query);
+    let facade = project.file("facade/src/lib.rs");
+    facade
+        .write("pub use source::inner::exported_target;\npub fn extra() {}\n")
+        .expect("body edit");
+    let updated = workspace.update(&BTreeSet::from([facade]));
+    let identity = updated
+        .analyzer()
+        .workspace_content_identity()
+        .expect("persisted workspace has a content identity");
+    let store = updated.store().expect("store").clone();
+    // The refresh's first identity read succeeds; its recheck fails.
+    store.fail_import_resolver_identity_read_after_for_test(1);
+    let outcome = updated
+        .analyzer()
+        .refresh_persisted_import_graph(identity, None, usize::MAX, usize::MAX)
+        .expect("a store failure after work began is reported in the outcome");
+    let error = outcome.error.as_ref().map(ToString::to_string);
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|error| error.contains("injected import resolver identity read failure")),
+        "the recheck failure is the refresh error: {outcome:?}"
+    );
+    assert!(!outcome.durable, "{outcome:?}");
+}
+
+#[test]
+#[hardwon(
+    "#14219: a refresh that lost both publish races returned no work, so the caller's fallback started with the full allowance"
+)]
+fn refresh_that_loses_every_publish_race_still_reports_its_work() {
+    let project = reexport_workspace();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let query = importer_query_at("exported_target", "source/src/inner.rs");
+    indexed_import_query(&workspace, &query);
+    let facade = project.file("facade/src/lib.rs");
+    facade
+        .write("pub use source::inner::exported_target;\npub fn extra() {}\n")
+        .expect("body edit");
+    let updated = workspace.update(&BTreeSet::from([facade]));
+    let store = updated.store().expect("store").clone();
+
+    // A concurrent publisher moves the stored manifest before each of this refresh's
+    // two publishes, so both compare-and-swaps lose.
+    fn rival(
+        store: std::sync::Arc<brokk_bifrost_analysis::analyzer::store::AnalyzerStore>,
+        rounds_left: usize,
+    ) {
+        let again = store.clone();
+        store.set_before_import_graph_publish_hook_for_test(move || {
+            again.conn.execute_fixture(|connection| {
+                connection
+                    .execute(
+                        "UPDATE workspace_import_graphs SET content_identity = randomblob(32)",
+                        [],
+                    )
+                    .expect("rival publisher moves the manifest");
+            });
+            if rounds_left > 1 {
+                rival(again.clone(), rounds_left - 1);
+            }
+        });
+    }
+    rival(store.clone(), 2);
+    let identity = updated
+        .analyzer()
+        .workspace_content_identity()
+        .expect("persisted workspace has a content identity");
+    let outcome = updated
+        .analyzer()
+        .refresh_persisted_import_graph(identity, None, usize::MAX, usize::MAX)
+        .expect("refresh");
+    assert!(
+        !outcome.durable,
+        "the rival won, nothing durable: {outcome:?}"
+    );
+    assert!(
+        outcome.work.recomputed_files > 0 && outcome.work.recomputed_edges > 0,
+        "the failed refresh still resolved files and edges and must report them: {outcome:?}"
+    );
+}
+
+#[test]
+#[hardwon(
+    "#14219: the import graph refresh retry kept attempt 0's input digests and stamped a changed resolver identity onto them"
+)]
+fn refresh_retry_with_a_changed_resolver_identity_publishes_nothing() {
+    if !run_recipe_rotation_in_child(
+        "refresh_retry_with_a_changed_resolver_identity_publishes_nothing",
+    ) {
+        return;
+    }
+    let project = reexport_workspace();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let query = importer_query_at("exported_target", "source/src/inner.rs");
+    indexed_import_query(&workspace, &query);
+    let facade = project.file("facade/src/lib.rs");
+    facade
+        .write("pub use source::inner::exported_target;\npub fn extra() {}\n")
+        .expect("body edit");
+    let updated = workspace.update(&BTreeSet::from([facade]));
+    let store = updated.store().expect("store").clone();
+    let before = stored_import_graph_identity(&store);
+
+    // Between the two attempts a concurrent publisher both moves the manifest (this
+    // refresh's first publish loses) and rotates the resolver recipe, which stays
+    // rotated for the retry.
+    let recipe = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let installed = recipe.clone();
+    let again = store.clone();
+    store.set_before_import_graph_publish_hook_for_test(move || {
+        *installed.lock().unwrap() = Some(OldRustCrateRecipe::install());
+        again.conn.execute_fixture(|connection| {
+            connection
+                .execute(
+                    "UPDATE workspace_import_graphs SET content_identity = randomblob(32)",
+                    [],
+                )
+                .expect("rival publisher moves the manifest");
+        });
+    });
+    let identity = updated
+        .analyzer()
+        .workspace_content_identity()
+        .expect("persisted workspace has a content identity");
+    let outcome = updated
+        .analyzer()
+        .refresh_persisted_import_graph(identity, None, usize::MAX, usize::MAX)
+        .expect("refresh");
+    assert!(
+        !outcome.durable,
+        "a retry under a different resolver identity must not publish: {outcome:?}"
+    );
+    let after = stored_import_graph_identity(&store);
+    let rotated = after.map(|(_, resolver)| resolver);
+    assert!(
+        rotated.is_none() || rotated == before.map(|(_, resolver)| resolver),
+        "no graph may be stamped with the rotated resolver identity: before={before:?} after={after:?}"
+    );
+    drop(recipe.lock().unwrap().take());
+}
+
+/// A persisted workspace whose import graph is stale after a body edit to the facade.
+fn stale_reexport_workspace() -> (BuiltInlineTestProject, WorkspaceAnalyzer) {
+    let project = reexport_workspace();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    indexed_import_query(
+        &workspace,
+        &importer_query_at("exported_target", "source/src/inner.rs"),
+    );
+    let facade = project.file("facade/src/lib.rs");
+    facade
+        .write("pub use source::inner::exported_target;\npub fn extra() {}\n")
+        .expect("body edit");
+    let updated = workspace.update(&BTreeSet::from([facade]));
+    (project, updated)
+}
+
+#[test]
+#[hardwon(
+    "#14219: a store failure after the refresh resolved files dropped the work, so the fallback re-spent the allowance"
+)]
+fn refresh_store_failure_after_resolution_reports_the_consumed_work() {
+    let (_project, updated) = stale_reexport_workspace();
+    let store = updated.store().expect("store").clone();
+    // The first publish fails on the manifest write: the refresh has already resolved its
+    // dirty files, and the failure must arrive together with that work.
+    let hook_store = store.clone();
+    store.set_before_import_graph_publish_hook_for_test(move || {
+        hook_store.conn.execute_fixture(|connection| {
+            connection
+                .execute_batch(
+                    "CREATE TRIGGER fail_manifest_update BEFORE UPDATE ON workspace_import_graphs
+                     BEGIN SELECT RAISE(ABORT, 'injected store failure'); END;
+                     CREATE TRIGGER fail_manifest_insert BEFORE INSERT ON workspace_import_graphs
+                     BEGIN SELECT RAISE(ABORT, 'injected store failure'); END;",
+                )
+                .expect("install the failing triggers");
+        });
+    });
+    let identity = updated
+        .analyzer()
+        .workspace_content_identity()
+        .expect("persisted workspace has a content identity");
+    let outcome = updated
+        .analyzer()
+        .refresh_persisted_import_graph(identity, None, usize::MAX, usize::MAX)
+        .expect("a failure after work is reported in the outcome");
+    assert!(!outcome.durable);
+    assert!(outcome.error.is_some(), "{outcome:?}");
+    assert!(
+        outcome.work.recomputed_files > 0 && outcome.work.recomputed_edges > 0,
+        "{outcome:?}"
+    );
+}
+
+#[test]
+#[hardwon(
+    "#14219: the importer adjacency was reread with the pre-refresh edge limit after a refresh was charged"
+)]
+fn adjacency_reread_after_a_refresh_uses_the_remaining_edge_allowance() {
+    let query = importer_query_at("exported_target", "source/src/inner.rs");
+    let (_project, updated) = stale_reexport_workspace();
+    let unlimited = indexed_import_query(&updated, &query);
+    let (_, refresh_edges) = import_refresh_work(&unlimited);
+    assert!(refresh_edges > 0 && file_paths(&unlimited).len() > 1);
+
+    // The same refresh on a fresh stale workspace, with an edge allowance that only the
+    // refresh's own charge and one more row fit in: the adjacency read must see the
+    // remainder, so it cannot return every importer as a complete answer.
+    let (_project, updated) = stale_reexport_workspace();
+    let limits = CodeQueryExecutionLimits {
+        max_pipeline_rows: usize::try_from(refresh_edges).expect("edge count fits") + 1,
+        ..CodeQueryExecutionLimits::default()
+    };
+    let limited = execute_code_query_with_access_mode(
+        updated.analyzer(),
+        &query,
+        limits,
+        StructuralAccessMode::IndexedRequired,
+        true,
+    )
+    .expect("limited importer query");
+    assert_ne!(
+        limited.result.completion(),
+        CodeQueryCompletion::Complete,
+        "the reread must be bounded by what the refresh left: {:?}",
+        limited.result
+    );
+}
+
+struct ImportRevisionAnalyzer {
+    first: WorkspaceAnalyzer,
+    reverted_files: BTreeSet<ProjectFile>,
+    next: std::sync::OnceLock<WorkspaceAnalyzer>,
+    fallback_revalidations: AtomicUsize,
+    attempts: std::sync::Mutex<Vec<ImportRefreshAttempt>>,
+}
+
+#[derive(Debug)]
+struct ImportRefreshAttempt {
+    content: WorkspaceContentIdentity,
+    max_files: usize,
+    base: PersistedImportGraphBase,
+    refusal: Option<PersistedImportGraphRefusal>,
+    durable: bool,
+}
+
+impl ImportRevisionAnalyzer {
+    fn current(&self) -> &dyn IAnalyzer {
+        self.next.get().unwrap_or(&self.first).analyzer()
+    }
+}
+
+impl CodeUnitIndex for ImportRevisionAnalyzer {
+    fn project(&self) -> &dyn crate::analyzer::Project {
+        CodeUnitIndex::project(self.current())
+    }
+
+    fn analyzed_files(&self) -> Vec<ProjectFile> {
+        self.current().analyzed_files()
+    }
+
+    fn languages(&self) -> BTreeSet<Language> {
+        CodeUnitIndex::languages(self.current())
+    }
+
+    fn all_declarations(&self) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
+        CodeUnitIndex::all_declarations(self.current())
+    }
+
+    fn get_top_level_declarations(&self, file: &ProjectFile) -> Vec<CodeUnit> {
+        self.current().get_top_level_declarations(file)
+    }
+
+    fn search_definitions(&self, pattern: &str, auto_quote: bool) -> BTreeSet<CodeUnit> {
+        CodeUnitIndex::search_definitions(self.current(), pattern, auto_quote)
+    }
+
+    fn enclosing_code_unit(&self, file: &ProjectFile, range: &Range) -> Option<CodeUnit> {
+        CodeUnitIndex::enclosing_code_unit(self.current(), file, range)
+    }
+
+    fn enclosing_code_unit_for_lines(
+        &self,
+        file: &ProjectFile,
+        start_line: usize,
+        end_line: usize,
+    ) -> Option<CodeUnit> {
+        CodeUnitIndex::enclosing_code_unit_for_lines(self.current(), file, start_line, end_line)
+    }
+
+    fn get_skeleton(&self, code_unit: &CodeUnit) -> Option<String> {
+        CodeUnitIndex::get_skeleton(self.current(), code_unit)
+    }
+
+    fn get_skeleton_header(&self, code_unit: &CodeUnit) -> Option<String> {
+        CodeUnitIndex::get_skeleton_header(self.current(), code_unit)
+    }
+
+    fn get_source(&self, code_unit: &CodeUnit, include_comments: bool) -> Option<String> {
+        CodeUnitIndex::get_source(self.current(), code_unit, include_comments)
+    }
+
+    fn get_sources(&self, code_unit: &CodeUnit, include_comments: bool) -> BTreeSet<String> {
+        CodeUnitIndex::get_sources(self.current(), code_unit, include_comments)
+    }
+}
+
+impl IAnalyzer for ImportRevisionAnalyzer {
+    fn update_with_listing(
+        &self,
+        _changed_files: &BTreeSet<ProjectFile>,
+        _listing: Option<&brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>,
+    ) -> Self {
+        unreachable!("the query cannot update the analyzer")
+    }
+
+    fn update_all(&self) -> Self {
+        unreachable!("the query cannot update the analyzer")
+    }
+
+    fn extract_call_receiver(&self, reference: &str) -> Option<String> {
+        IAnalyzer::extract_call_receiver(self.current(), reference)
+    }
+
+    fn is_access_expression(&self, file: &ProjectFile, start_byte: usize, end_byte: usize) -> bool {
+        IAnalyzer::is_access_expression(self.current(), file, start_byte, end_byte)
+    }
+
+    fn find_nearest_declaration(
+        &self,
+        file: &ProjectFile,
+        start_byte: usize,
+        end_byte: usize,
+        ident: &str,
+    ) -> Option<crate::analyzer::DeclarationInfo> {
+        IAnalyzer::find_nearest_declaration(self.current(), file, start_byte, end_byte, ident)
+    }
+
+    fn structural_fact_providers(
+        &self,
+    ) -> Vec<&dyn crate::analyzer::structural::StructuralFactProvider> {
+        IAnalyzer::structural_fact_providers(self.current())
+    }
+
+    fn import_analysis_provider_for_file(
+        &self,
+        file: &ProjectFile,
+    ) -> Option<&dyn crate::analyzer::ImportAnalysisProvider> {
+        self.current().import_analysis_provider_for_file(file)
+    }
+
+    fn workspace_content_identity(&self) -> Option<WorkspaceContentIdentity> {
+        self.current().workspace_content_identity()
+    }
+
+    fn workspace_content_matches(&self, expected: WorkspaceContentIdentity) -> bool {
+        // ImportsOf and the empty union arm's FileOf both revalidate the
+        // cached forward graph on exit. Switch when ImportersOf checks that
+        // graph on entry, before it reads the target content identity.
+        if !self.reverted_files.is_empty()
+            && self
+                .attempts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|attempt| attempt.refusal.is_some())
+            && self.fallback_revalidations.fetch_add(1, Ordering::Relaxed) == 2
+        {
+            self.next
+                .get_or_init(|| revert_import_edits(&self.first, &self.reverted_files));
+        }
+        self.current().workspace_content_matches(expected)
+    }
+
+    fn persisted_import_graph_base(&self) -> Result<PersistedImportGraphBase, StoreError> {
+        self.current().persisted_import_graph_base()
+    }
+
+    fn refresh_persisted_import_graph(
+        &self,
+        content: WorkspaceContentIdentity,
+        cancellation: Option<&CancellationToken>,
+        max_files: usize,
+        max_edges: usize,
+    ) -> Result<PersistedImportGraphRefreshOutcome, StoreError> {
+        let base = self.persisted_import_graph_base()?;
+        let outcome = self.current().refresh_persisted_import_graph(
+            content,
+            cancellation,
+            max_files,
+            max_edges,
+        )?;
+        self.attempts.lock().unwrap().push(ImportRefreshAttempt {
+            content,
+            max_files,
+            base,
+            refusal: outcome.refused,
+            durable: outcome.durable,
+        });
+        Ok(outcome)
+    }
+
+    fn read_persisted_import_adjacency(
+        &self,
+        content: WorkspaceContentIdentity,
+        direction: PersistedImportDirection,
+        files: &[ProjectFile],
+        edge_limit: usize,
+    ) -> Result<Option<PersistedImportAdjacency>, StoreError> {
+        self.current()
+            .read_persisted_import_adjacency(content, direction, files, edge_limit)
+    }
+}
+
+fn revert_import_edits(
+    first: &WorkspaceAnalyzer,
+    reverted_files: &BTreeSet<ProjectFile>,
+) -> WorkspaceAnalyzer {
+    for file in reverted_files {
+        file.write("pub fn marker() {}\n").unwrap();
+    }
+    first.update(reverted_files)
+}
+
+fn refused_refresh_workspace() -> (
+    BuiltInlineTestProject,
+    WorkspaceAnalyzer,
+    BTreeSet<ProjectFile>,
+    PersistedImportGraphBase,
+) {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = 'test_app'\nversion = '0.1.0'\nedition = '2021'\n",
+        )
+        .file("src/lib.rs", "mod client; mod api; mod one; mod two;\n")
+        .file(
+            "src/client.rs",
+            "use crate::api::target;\npub fn caller() { target(); }\n",
+        )
+        .file("src/api.rs", "pub fn target() {}\n")
+        .file("src/one.rs", "pub fn marker() {}\n")
+        .file("src/two.rs", "pub fn marker() {}\n")
+        .build();
+    let base = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let reverse = importer_query_at("target", "src/api.rs");
+    indexed_import_query(&base, &reverse);
+    let stored_base = base.analyzer().persisted_import_graph_base().unwrap();
+    assert!(stored_base.is_some());
+    let reverted_files = BTreeSet::from([project.file("src/one.rs"), project.file("src/two.rs")]);
+    let mut changed = reverted_files.clone();
+    for file in &changed {
+        file.write("pub fn marker() { use crate::api::target; target(); }\n")
+            .unwrap();
+    }
+    let client = project.file("src/client.rs");
+    client
+        .write("use crate::api::target; use crate::api::target as alias;\npub fn caller() { target(); alias(); }\n")
+        .unwrap();
+    changed.insert(client);
+    let first = base.update(&changed);
+    (project, first, reverted_files, stored_base)
+}
+
+#[test]
+#[hardwon(
+    "#15125: a forward refresh refusal for one Rust revision suppressed a fitting reverse refresh against the same stored graph"
+)]
+fn import_refresh_refusal_is_scoped_to_target_revision() {
+    let (project, first, reverted_files, stored_base) = refused_refresh_workspace();
+    let initial_content = first.analyzer().workspace_content_identity().unwrap();
+    let query = CodeQuery::from_json(&json!({
+        "union": [
+            {
+                "languages": ["rust"],
+                "where": ["src/client.rs"],
+                "match": {"kind": "function", "name": "caller"},
+                "steps": [{"op": "file_of"}, {"op": "imports_of"}]
+            },
+            {
+                "languages": ["java"],
+                "match": {"kind": "function"},
+                "steps": [{"op": "file_of"}]
+            }
+        ],
+        "steps": [{"op": "importers_of"}],
+        "result_detail": "full"
+    }))
+    .unwrap();
+    let analyzer = ImportRevisionAnalyzer {
+        first,
+        reverted_files,
+        next: Default::default(),
+        fallback_revalidations: Default::default(),
+        attempts: Default::default(),
+    };
+    // The forward union arm receives one file. Its fallback spends that file,
+    // leaving a one-file allowance for the suffix after the empty Java arm.
+    let limits = CodeQueryExecutionLimits {
+        max_scanned_files: 2,
+        ..CodeQueryExecutionLimits::default()
+    };
+    let result = execute_code_query_with_access_mode(
+        &analyzer,
+        &query,
+        limits,
+        StructuralAccessMode::Auto,
+        true,
+    )
+    .expect("execute the revision-switch query");
+    let attempts = analyzer.attempts.into_inner().unwrap();
+    assert_eq!(attempts[0].content, initial_content);
+    assert_eq!(attempts[0].max_files, 1);
+    assert_eq!(
+        attempts[0].refusal,
+        Some(PersistedImportGraphRefusal {
+            files: 3,
+            base: stored_base
+        })
+    );
+    let next = analyzer.next.get().expect("second source revision");
+    let next_content = next.analyzer().workspace_content_identity().unwrap();
+    assert_ne!(next_content, initial_content);
+    assert_eq!(
+        attempts.len(),
+        2,
+        "refresh must be attempted for both revisions: {attempts:?}; query: {:?}",
+        result.result
+    );
+    assert_eq!(attempts[1].content, next_content);
+    assert_eq!(attempts[1].base, stored_base);
+    assert_eq!(attempts[1].max_files, 1);
+    assert!(attempts[1].durable);
+    assert_eq!(
+        result.result.completion(),
+        CodeQueryCompletion::Complete,
+        "{:?}",
+        result.result.diagnostics
+    );
+    assert_eq!(
+        result
+            .profile
+            .as_ref()
+            .unwrap()
+            .cache
+            .import_reverse
+            .complete_hits,
+        1
+    );
+    assert_eq!(
+        file_paths(&result),
+        BTreeSet::from(["src/client.rs".to_owned()])
+    );
+    let fresh = indexed_import_query(
+        &project.certified_workspace_analyzer(AnalyzerConfig::default()),
+        &query,
+    );
+    assert_eq!(
+        serde_json::to_value(result.result).unwrap(),
+        serde_json::to_value(fresh.result).unwrap()
+    );
+}
+
+#[test]
+#[hardwon(
+    "#15125: import refresh refusal reuse depends on allowance, persisted base, and target content"
+)]
+fn import_refresh_refusal_retries_and_clears_on_durable_publication() {
+    use crate::structural::execution::plan::StepOutputCap;
+
+    let (project, first, reverted_files, original_base) = refused_refresh_workspace();
+    let analyzer = ImportRevisionAnalyzer {
+        first,
+        reverted_files: BTreeSet::new(),
+        next: Default::default(),
+        fallback_revalidations: Default::default(),
+        attempts: Default::default(),
+    };
+    let store = analyzer.first.store().expect("persisted store");
+    let initial_content = analyzer.workspace_content_identity().unwrap();
+    let mut state = super::semantic_inventory_limits::retention_query_state(&analyzer.first);
+    state.analyzer = &analyzer;
+    state.access_mode = StructuralAccessMode::Auto;
+    let scope = AnalyzerQueryScope::new(&analyzer);
+    let client = project.file("src/client.rs");
+    let run = |state: &mut QueryExecutionState<'_>, max_scanned_files| {
+        let rows = vec![PipelineRow {
+            value: PipelineValue::File(client.clone()),
+            call_path_evidence: None,
+            traces: Vec::new(),
+            provenance_truncated: false,
+            row_projection: Vec::new(),
+            tracked_bytes: 0,
+        }];
+        let input_reservation = brokk_bifrost_core::execution_memory_budget::MemoryReservation::new(
+            state.memory_budget.clone(),
+        );
+        pipeline::apply_plan_step(
+            &QueryStep::ImportsOf,
+            scope.token(),
+            None,
+            &[],
+            true,
+            rows,
+            false,
+            input_reservation,
+            state,
+            CodeQueryExecutionLimits {
+                max_scanned_files,
+                ..CodeQueryExecutionLimits::default()
+            },
+            StepOutputCap::PipelineRows,
+            &mut Vec::new(),
+            None,
+            None,
+        )
+    };
+
+    run(&mut state, 2);
+    let first_refusal = PersistedImportGraphRefusal {
+        files: 3,
+        base: original_base,
+    };
+    assert_eq!(
+        analyzer.attempts.lock().unwrap()[0].refusal,
+        Some(first_refusal)
+    );
+    assert!(state.import_refresh_refusal.is_some());
+    assert_eq!(state.budget.import_files_resolved, 1);
+    run(&mut state, 2);
+    assert_eq!(analyzer.attempts.lock().unwrap().len(), 1);
+    assert_eq!(
+        analyzer.attempts.lock().unwrap()[0].refusal,
+        Some(first_refusal)
+    );
+    assert!(state.import_refresh_refusal.is_some());
+
+    // Change the stored resolver identity while keeping the source revision
+    // fixed. This models an intervening publication under another recipe.
+    let (_, original_resolver) = original_base.unwrap();
+    let replace_resolver = |resolver: [u8; 32]| {
+        store.conn.execute_fixture(move |connection| {
+            connection
+                .execute(
+                    "UPDATE workspace_import_graphs SET resolver_identity = ?1",
+                    [resolver.as_slice()],
+                )
+                .unwrap()
+        });
+    };
+    replace_resolver([0; 32]);
+    run(&mut state, 2);
+    {
+        let attempts = analyzer.attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[1].content, initial_content);
+        assert_ne!(attempts[1].base, original_base);
+        assert_eq!(attempts[1].max_files, 1);
+        assert_eq!(attempts[1].refusal.unwrap().base, attempts[1].base);
+    }
+
+    run(&mut state, 2);
+    assert_eq!(analyzer.attempts.lock().unwrap().len(), 2);
+    replace_resolver(original_resolver);
+    assert!(
+        analyzer
+            .next
+            .set(revert_import_edits(&analyzer.first, &reverted_files))
+            .is_ok()
+    );
+    let next_content = analyzer.workspace_content_identity().unwrap();
+    assert_ne!(next_content, initial_content);
+    run(&mut state, 1);
+    let next_refusal = PersistedImportGraphRefusal {
+        files: 1,
+        base: original_base,
+    };
+    assert!(state.import_refresh_refusal.is_some());
+    run(&mut state, 1);
+    assert_eq!(analyzer.attempts.lock().unwrap().len(), 3);
+
+    run(&mut state, 2);
+    let attempts = analyzer.attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 4, "{attempts:?}");
+    assert_eq!(attempts[2].content, next_content);
+    assert_eq!(attempts[2].max_files, 0);
+    assert_eq!(attempts[2].refusal, Some(next_refusal));
+    assert_eq!(attempts[3].content, next_content);
+    assert_eq!(attempts[3].max_files, 1);
+    assert!(attempts[3].durable);
+    assert_eq!(state.import_refresh_refusal, None);
+}
+
+#[test]
+#[hardwon(
+    "#14948: read_import_graph computed the resolver identity outside the transaction that read the graph manifest, so rotating the epoch between them reused stale adjacency"
+)]
+fn read_import_graph_checks_resolver_epoch_in_the_same_snapshot_as_graph_rows() {
+    let project = reexport_workspace();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let query = importer_query_at("exported_target", "source/src/inner.rs");
+    indexed_import_query(&workspace, &query);
+
+    let identity = workspace
+        .analyzer()
+        .workspace_content_identity()
+        .expect("persisted workspace has a content identity");
+    let client = project.file("single_client/src/lib.rs");
+    let store = workspace.store().expect("store").clone();
+
+    // Baseline: current manifest is reusable.
+    let baseline = workspace
+        .analyzer()
+        .read_persisted_import_adjacency(
+            identity,
+            brokk_bifrost_analysis::analyzer::PersistedImportDirection::Forward,
+            std::slice::from_ref(&client),
+            100,
+        )
+        .expect("baseline persisted adjacency read")
+        .expect("baseline persisted adjacency hits");
+    assert!(
+        baseline.rows_read > 0,
+        "expected stored forward edges for single_client"
+    );
+    let _ = store.take_import_graph_resolver_checks_for_test();
+
+    // Hide the manifest under a different content identity at T0 while leaving its
+    // source/edge rows intact, then in the hook after reading analysis_epochs commit
+    // both (C, H_old) and a rotated Rust analysis_epochs row at T1.
+    // Neither T0 (no manifest for C) nor T1 (H_old != H_new) can legally reuse the
+    // graph; only a split-snapshot read mixing T0's epoch with T1's manifest can hit.
+    store.conn.execute_fixture(|connection| {
+        connection
+            .execute(
+                "UPDATE workspace_import_graphs SET content_identity = randomblob(32)",
+                [],
+            )
+            .expect("park manifest under another content identity at T0");
+    });
+
+    let hook_store = store.clone();
+    let expected_identity = *identity.as_bytes();
+    store.set_after_import_resolver_identity_read_hook_for_test(move || {
+        hook_store.conn.execute_fixture(move |connection| {
+            let tx = connection
+                .transaction()
+                .expect("start concurrent T1 transaction");
+            tx.execute(
+                "UPDATE workspace_import_graphs SET content_identity = ?1",
+                [expected_identity.as_slice()],
+            )
+            .expect("publish old-epoch manifest for C at T1");
+            tx.execute(
+                "UPDATE analysis_epochs
+                 SET epoch = epoch || '-rotated-14948', generation = generation + 1
+                 WHERE lang = 'rust'",
+                [],
+            )
+            .expect("rotate rust analysis_epochs at T1");
+            tx.commit().expect("commit T1");
+        });
+    });
+
+    let racing = workspace
+        .analyzer()
+        .read_persisted_import_adjacency(
+            identity,
+            brokk_bifrost_analysis::analyzer::PersistedImportDirection::Forward,
+            std::slice::from_ref(&client),
+            100,
+        )
+        .expect("racing persisted adjacency read");
+    assert!(
+        racing.is_none(),
+        "must not mix pre-rotation epoch with post-rotation manifest: {racing:?}"
+    );
+
+    // A subsequent read starts at T1 (post-rotation epoch vs old manifest) and must
+    // also reject the stale manifest.
+    let _ = store.take_import_graph_resolver_checks_for_test();
+    let post_rotation = workspace
+        .analyzer()
+        .read_persisted_import_adjacency(
+            identity,
+            brokk_bifrost_analysis::analyzer::PersistedImportDirection::Forward,
+            std::slice::from_ref(&client),
+            100,
+        )
+        .expect("post-rotation persisted adjacency read");
+    assert!(
+        post_rotation.is_none(),
+        "post-rotation read must reject old-epoch manifest: {post_rotation:?}"
+    );
+    assert_eq!(
+        store.take_import_graph_resolver_checks_for_test(),
+        (1, 1),
+        "post-rotation read must observe and reject the stale resolver identity"
+    );
 }

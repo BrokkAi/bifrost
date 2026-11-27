@@ -451,6 +451,74 @@ fn rust_target_kind_root_components(crate_name: &str, kind: &str) -> Vec<String>
     vec![crate_name.to_string(), kind.to_string()]
 }
 
+/// Derive the module package prefix and `crate::` root for a Cargo container
+/// (`"crate"` or `"crate::<tail>"`) from the crate root file's naming record.
+///
+/// Shares the target-layout contract with [`classify_with_target_probe`]:
+/// - The root container (`container_tail.is_empty()`) keeps `root_package` and
+///   `root_crate_root` (`src/main.rs` -> `[pkg, "main"]`, custom `[[bin]]`,
+///   `tests/t.rs` -> `[pkg, "tests", "t"]`, detached `src/lib.rs` -> `[]`).
+/// - Ordinary physically shared submodules (`shared_target_submodule = true`,
+///   such as `tests/common/mod.rs` shared across `tests/*.rs`) attach below
+///   [`rust_submodule_root_components`] (`[pkg, kind]`) so they agree with
+///   physical file naming.
+/// - Mounted submodules (`shared_target_submodule = false`, i.e., `#[path]` or
+///   `include!()` inside a submodule) keep the target's full `root_crate_root`
+///   (`tests/t.rs` -> `[pkg, "tests", "t"]`), so `ModuleKey` and `pub(crate)`
+///   visibility domains match declarations in the target root.
+pub fn rust_container_placement_prefixes(
+    root_rel_path: &Path,
+    root_package: &[String],
+    root_crate_root: &[String],
+    container_tail: &[String],
+    shared_target_submodule: bool,
+) -> (Vec<String>, Vec<String>) {
+    if container_tail.is_empty() {
+        return (root_package.to_vec(), root_crate_root.to_vec());
+    }
+    let submodule_root = if shared_target_submodule {
+        rust_submodule_root_components(root_rel_path, root_package, root_crate_root)
+    } else {
+        root_crate_root
+    };
+    let mut module = Vec::with_capacity(submodule_root.len() + container_tail.len());
+    module.extend_from_slice(submodule_root);
+    module.extend_from_slice(container_tail);
+    (module, submodule_root.to_vec())
+}
+
+/// The package-component prefix under which a crate's out-of-root submodules
+/// (`crate::<tail>`) live.
+pub fn rust_submodule_root_components<'a>(
+    root_rel_path: &Path,
+    root_package: &[String],
+    root_crate_root: &'a [String],
+) -> &'a [String] {
+    if is_single_file_target_dir_root(root_rel_path, root_package, root_crate_root) {
+        &root_crate_root[..2]
+    } else {
+        root_crate_root
+    }
+}
+
+fn is_single_file_target_dir_root(
+    root_rel_path: &Path,
+    root_package: &[String],
+    root_crate_root: &[String],
+) -> bool {
+    if root_crate_root.len() != 3 || root_package != root_crate_root {
+        return false;
+    }
+    if !TARGET_DIRECTORIES.contains(&root_crate_root[1].as_str()) {
+        return false;
+    }
+    let stem = root_rel_path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or_default();
+    !matches!(stem, "lib" | "main" | "mod" | "") && root_crate_root[2] == stem
+}
+
 /// Derive the crate identifier from one already parsed Cargo document.
 /// The normalized `[lib]` name wins when one is declared; otherwise the
 /// normalized `[package]` name is returned. An implicit lib (`src/lib.rs`
@@ -1232,5 +1300,149 @@ mod qs3_path_contract {
                 package
             );
         }
+    }
+
+    #[test]
+    fn container_placement_prefixes_match_all_target_kinds() {
+        let s = |parts: &[&str]| parts.iter().map(|p| (*p).to_string()).collect::<Vec<_>>();
+        // Standard library
+        assert_eq!(
+            rust_container_placement_prefixes(
+                Path::new("src/lib.rs"),
+                &s(&["pkg"]),
+                &s(&["pkg"]),
+                &[],
+                false,
+            ),
+            (s(&["pkg"]), s(&["pkg"])),
+        );
+        assert_eq!(
+            rust_container_placement_prefixes(
+                Path::new("src/lib.rs"),
+                &s(&["pkg"]),
+                &s(&["pkg"]),
+                &s(&["sub"]),
+                false,
+            ),
+            (s(&["pkg", "sub"]), s(&["pkg"])),
+        );
+        // Default binary src/main.rs
+        assert_eq!(
+            rust_container_placement_prefixes(
+                Path::new("src/main.rs"),
+                &s(&["pkg", "main"]),
+                &s(&["pkg"]),
+                &[],
+                false,
+            ),
+            (s(&["pkg", "main"]), s(&["pkg"])),
+        );
+        assert_eq!(
+            rust_container_placement_prefixes(
+                Path::new("src/main.rs"),
+                &s(&["pkg", "main"]),
+                &s(&["pkg"]),
+                &s(&["sub"]),
+                false,
+            ),
+            (s(&["pkg", "sub"]), s(&["pkg"])),
+        );
+        // Custom [[bin]] src/custom.rs
+        assert_eq!(
+            rust_container_placement_prefixes(
+                Path::new("src/custom.rs"),
+                &s(&["pkg", "custom"]),
+                &s(&["pkg"]),
+                &[],
+                false,
+            ),
+            (s(&["pkg", "custom"]), s(&["pkg"])),
+        );
+        // src/bin/tool.rs vs src/bin/tool/main.rs
+        assert_eq!(
+            rust_container_placement_prefixes(
+                Path::new("src/bin/tool.rs"),
+                &s(&["pkg", "bin", "tool"]),
+                &s(&["pkg", "bin"]),
+                &s(&["helper"]),
+                false,
+            ),
+            (s(&["pkg", "bin", "helper"]), s(&["pkg", "bin"])),
+        );
+        assert_eq!(
+            rust_container_placement_prefixes(
+                Path::new("src/bin/tool/main.rs"),
+                &s(&["pkg", "bin", "tool"]),
+                &s(&["pkg", "bin", "tool"]),
+                &s(&["helper"]),
+                false,
+            ),
+            (
+                s(&["pkg", "bin", "tool", "helper"]),
+                s(&["pkg", "bin", "tool"])
+            ),
+        );
+        // Single-file tests/t.rs: shared ordinary submodule vs mounted (#[path]/include!) submodule
+        assert_eq!(
+            rust_container_placement_prefixes(
+                Path::new("tests/t.rs"),
+                &s(&["pkg", "tests", "t"]),
+                &s(&["pkg", "tests", "t"]),
+                &[],
+                false,
+            ),
+            (s(&["pkg", "tests", "t"]), s(&["pkg", "tests", "t"])),
+        );
+        assert_eq!(
+            rust_container_placement_prefixes(
+                Path::new("tests/t.rs"),
+                &s(&["pkg", "tests", "t"]),
+                &s(&["pkg", "tests", "t"]),
+                &s(&["common"]),
+                true,
+            ),
+            (s(&["pkg", "tests", "common"]), s(&["pkg", "tests"])),
+        );
+        assert_eq!(
+            rust_container_placement_prefixes(
+                Path::new("tests/t.rs"),
+                &s(&["pkg", "tests", "t"]),
+                &s(&["pkg", "tests", "t"]),
+                &s(&["helper"]),
+                false,
+            ),
+            (
+                s(&["pkg", "tests", "t", "helper"]),
+                s(&["pkg", "tests", "t"])
+            ),
+        );
+        assert_eq!(
+            rust_container_placement_prefixes(
+                Path::new("tests/integ/main.rs"),
+                &s(&["pkg", "tests", "integ"]),
+                &s(&["pkg", "tests", "integ"]),
+                &s(&["helper"]),
+                false,
+            ),
+            (
+                s(&["pkg", "tests", "integ", "helper"]),
+                s(&["pkg", "tests", "integ"])
+            ),
+        );
+        // Detached src/lib.rs
+        assert_eq!(
+            rust_container_placement_prefixes(Path::new("src/lib.rs"), &[], &[], &[], false),
+            (vec![], vec![]),
+        );
+        assert_eq!(
+            rust_container_placement_prefixes(
+                Path::new("src/lib.rs"),
+                &[],
+                &[],
+                &s(&["imp"]),
+                false,
+            ),
+            (s(&["imp"]), vec![]),
+        );
     }
 }

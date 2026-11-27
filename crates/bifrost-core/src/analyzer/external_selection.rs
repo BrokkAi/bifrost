@@ -1,5 +1,6 @@
 //! Inert external-input questions. Milestone 2 binds answers to a request.
 use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -25,7 +26,12 @@ use super::config::{JvmAnalyzerConfig, JvmDependencyDiscoveryMode};
 /// v5 (#13851): the dependency selection reads up to the dependency-pack
 /// preparation bound instead of the first 128 artifacts, so a workspace with
 /// more than 128 dependency jars selects jars it left unread before.
-pub const JVM_SELECTION_CODE_DOMAIN: &[u8] = b"bifrost-jvm-external-selection-code:v5";
+///
+/// v6 (#15484): Maven discovery resolves a dependency's version through the
+/// workspace parent chain's properties and `dependencyManagement`, so an
+/// unchanged module pom that took its versions from its parent selects
+/// coordinates it reported as a partial manifest before.
+pub const JVM_SELECTION_CODE_DOMAIN: &[u8] = b"bifrost-jvm-external-selection-code:v6";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalSelectionQuestionKind {
@@ -406,13 +412,105 @@ pub struct ToolchainVerifications {
     verification: std::sync::Mutex<()>,
 }
 
-type ToolchainRecord = ([u8; 32], Arc<dyn std::any::Any + Send + Sync>);
+/// Result of trying to publish an exact JDK source alias.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JdkAliasRefreshOutcome {
+    Registered,
+    ReadOnly,
+    DeterministicRefusal,
+    NoAlias,
+    AliasWriteFailed,
+    ActivationFailed,
+    SnapshotInstallFailed,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum JdkAliasRetry {
+    Retryable(u8),
+    Suppressed,
+}
+
+impl JdkAliasRetry {
+    fn exhausted(self) -> bool {
+        match self {
+            Self::Retryable(attempts) => attempts >= JDK_ALIAS_RETRY_LIMIT,
+            Self::Suppressed => true,
+        }
+    }
+}
+
+// Give transient failures a chance to recover without restarting activation
+// on every request when the same verified inputs keep failing.
+const JDK_ALIAS_RETRY_LIMIT: u8 = 3;
+
+struct ToolchainRecord {
+    question: [u8; 32],
+    value: Arc<dyn std::any::Any + Send + Sync>,
+    /// Limited to the aliases of this record's verified selection.
+    alias_retries: BTreeMap<String, JdkAliasRetry>,
+}
+
+enum ToolchainWake {
+    Stale,
+    Aliases([u8; 32], BTreeSet<String>),
+}
+
+#[derive(Default)]
+struct ToolchainRefreshRequest {
+    stale: bool,
+    aliases: BTreeMap<[u8; 32], BTreeSet<String>>,
+}
+
+impl ToolchainRefreshRequest {
+    fn add(&mut self, wake: ToolchainWake) {
+        match wake {
+            ToolchainWake::Stale => self.stale = true,
+            ToolchainWake::Aliases(question, aliases) => {
+                self.aliases.entry(question).or_default().extend(aliases);
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.stale && self.aliases.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct PendingToolchainRefresh {
+    started: bool,
+    request: ToolchainRefreshRequest,
+    follow_up: ToolchainRefreshRequest,
+}
+
+impl PendingToolchainRefresh {
+    fn forget_aliases(&mut self, question: &[u8; 32]) {
+        self.request.aliases.remove(question);
+        self.follow_up.aliases.remove(question);
+    }
+}
 
 #[derive(Default)]
 struct ToolchainVerificationState {
-    records: std::collections::VecDeque<ToolchainRecord>,
+    records: VecDeque<ToolchainRecord>,
     refresh: Option<Arc<dyn Fn() + Send + Sync>>,
-    pending: bool,
+    pending: Option<PendingToolchainRefresh>,
+}
+
+impl ToolchainVerificationState {
+    /// The current request can still absorb wakes until its activation starts.
+    /// Afterward, collect one follow-up for work that its selection may miss.
+    fn reserve_refresh(&mut self, wake: ToolchainWake) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let callback = self.refresh.as_ref()?;
+        let dispatch = self.pending.is_none();
+        let pending = self.pending.get_or_insert_with(Default::default);
+        if pending.started {
+            pending.follow_up.add(wake);
+        } else {
+            pending.request.add(wake);
+        }
+        dispatch.then(|| Arc::clone(callback))
+    }
 }
 
 impl ToolchainVerifications {
@@ -425,23 +523,51 @@ impl ToolchainVerifications {
             .expect("toolchain verification state poisoned")
             .records
             .iter()
-            .find(|(candidate, _)| candidate == key)
-            .and_then(|(_, value)| Arc::clone(value).downcast().ok())
+            .find(|record| &record.question == key)
+            .and_then(|record| Arc::clone(&record.value).downcast().ok())
     }
 
-    /// Publish only after full verification. A fresh publication permits a new
-    /// stale observation to schedule work, even if the previous worker is ending.
-    pub fn replace<T: std::any::Any + Send + Sync>(&self, key: [u8; 32], value: Arc<T>) {
+    /// Publish only after full verification. Equivalent observations can
+    /// replace racy records on each request and retain the alias retry limit.
+    pub fn replace<T: std::any::Any + Send + Sync>(
+        &self,
+        key: [u8; 32],
+        value: Arc<T>,
+        same_inputs: impl FnOnce(&T, &T) -> bool,
+    ) {
         let mut state = self
             .state
             .lock()
             .expect("toolchain verification state poisoned");
-        state.records.retain(|(candidate, _)| *candidate != key);
-        state.records.push_back((key, value));
+        let previous = state
+            .records
+            .iter()
+            .position(|record| record.question == key)
+            .and_then(|index| state.records.remove(index));
+        let alias_retries = if let Some(previous) = previous
+            && previous
+                .value
+                .downcast_ref::<T>()
+                .is_some_and(|old| same_inputs(old, &value))
+        {
+            previous.alias_retries
+        } else {
+            if let Some(pending) = &mut state.pending {
+                pending.forget_aliases(&key);
+            }
+            BTreeMap::new()
+        };
+        state.records.push_back(ToolchainRecord {
+            question: key,
+            value,
+            alias_retries,
+        });
         while state.records.len() > Self::ENTRY_LIMIT {
-            state.records.pop_front();
+            let evicted = state.records.pop_front().expect("entry limit exceeded");
+            if let Some(pending) = &mut state.pending {
+                pending.forget_aliases(&evicted.question);
+            }
         }
-        state.pending = false;
     }
 
     /// The callback must only wake background work; it must not acquire service
@@ -453,33 +579,207 @@ impl ToolchainVerifications {
             .refresh = Some(callback);
     }
 
-    /// Returns false for library callers without an executor. Repeated stale
-    /// observations coalesce until publication or explicit worker completion.
+    /// Returns false for library callers without an executor. A stale signal
+    /// received after activation starts is retained for one follow-up wake.
     pub fn signal_stale(&self) -> bool {
         let callback = {
             let mut state = self
                 .state
                 .lock()
                 .expect("toolchain verification state poisoned");
-            let Some(callback) = state.refresh.clone() else {
+            if state.refresh.is_none() {
                 return false;
-            };
-            if state.pending {
-                return true;
             }
-            state.pending = true;
-            callback
+            state.reserve_refresh(ToolchainWake::Stale)
         };
-        callback();
+        if let Some(wake) = callback {
+            wake();
+        }
         true
     }
 
-    /// Call on every scheduled-work exit, including errors, to allow retry.
+    /// Request a refresh for unresolved aliases with attempts remaining.
+    /// A catalog hit discharges the retry state for that identity.
+    pub fn observe_jdk_aliases<T: std::any::Any + Send + Sync>(
+        &self,
+        question: [u8; 32],
+        aliases: &[(String, bool)],
+        matches_record: impl FnOnce(&T) -> bool,
+    ) {
+        let wake = {
+            let mut state = self
+                .state
+                .lock()
+                .expect("toolchain verification state poisoned");
+            if state.refresh.is_none() {
+                return;
+            }
+            let Some(record) = state
+                .records
+                .iter_mut()
+                .find(|record| record.question == question)
+            else {
+                return;
+            };
+            if !record.value.downcast_ref::<T>().is_some_and(matches_record) {
+                return;
+            }
+            let mut missing = BTreeSet::new();
+            for (alias, resolved) in aliases {
+                if *resolved {
+                    record.alias_retries.remove(alias);
+                } else if !record
+                    .alias_retries
+                    .get(alias)
+                    .is_some_and(|retry| retry.exhausted())
+                {
+                    missing.insert(alias.clone());
+                }
+            }
+            if missing.is_empty() {
+                return;
+            }
+            state.reserve_refresh(ToolchainWake::Aliases(question, missing))
+        };
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
+
+    /// Mark an actual activation attempt, after the host accepts the wake.
+    pub fn refresh_started(&self) {
+        if let Some(pending) = &mut self
+            .state
+            .lock()
+            .expect("toolchain verification state poisoned")
+            .pending
+        {
+            pending.started = true;
+        }
+    }
+
+    /// Release the wake without counting it as an attempt.
     pub fn refresh_finished(&self) {
+        self.finish_refresh(|_| None);
+    }
+
+    /// Retiring sessions have no worker for an owed follow-up wake.
+    pub fn abandon_refresh(&self) {
         self.state
             .lock()
             .expect("toolchain verification state poisoned")
-            .pending = false;
+            .pending = None;
+    }
+
+    /// Complete an activation attempt. Apply only the outcomes for aliases
+    /// that were requested and whose verification inputs still match.
+    pub fn refresh_completed(&self, mut outcome: impl FnMut(&str) -> JdkAliasRefreshOutcome) {
+        self.finish_refresh(|alias| Some(outcome(alias)));
+    }
+
+    fn finish_refresh(&self, mut outcome: impl FnMut(&str) -> Option<JdkAliasRefreshOutcome>) {
+        let (wake, suppressed) = {
+            let mut state = self
+                .state
+                .lock()
+                .expect("toolchain verification state poisoned");
+            let Some(mut pending) = state.pending.take() else {
+                return;
+            };
+            let mut suppressed = BTreeSet::new();
+            if pending.started {
+                for (question, aliases) in pending.request.aliases {
+                    let Some(record) = state
+                        .records
+                        .iter_mut()
+                        .find(|record| record.question == question)
+                    else {
+                        continue;
+                    };
+                    let mut entered_suppression = false;
+                    for alias in aliases {
+                        match outcome(&alias) {
+                            None => {}
+                            Some(JdkAliasRefreshOutcome::Registered) => {
+                                record.alias_retries.remove(&alias);
+                                if let Some(follow_up) =
+                                    pending.follow_up.aliases.get_mut(&question)
+                                {
+                                    follow_up.remove(&alias);
+                                }
+                            }
+                            Some(
+                                JdkAliasRefreshOutcome::ReadOnly
+                                | JdkAliasRefreshOutcome::DeterministicRefusal
+                                | JdkAliasRefreshOutcome::NoAlias,
+                            ) => {
+                                entered_suppression |= record
+                                    .alias_retries
+                                    .insert(alias, JdkAliasRetry::Suppressed)
+                                    .is_none_or(|retry| !retry.exhausted());
+                            }
+                            Some(
+                                JdkAliasRefreshOutcome::AliasWriteFailed
+                                | JdkAliasRefreshOutcome::ActivationFailed
+                                | JdkAliasRefreshOutcome::SnapshotInstallFailed,
+                            ) => {
+                                let retry = record
+                                    .alias_retries
+                                    .entry(alias)
+                                    .or_insert(JdkAliasRetry::Retryable(0));
+                                if let JdkAliasRetry::Retryable(attempts) = retry {
+                                    *attempts += 1;
+                                    entered_suppression |= *attempts == JDK_ALIAS_RETRY_LIMIT;
+                                }
+                            }
+                        }
+                    }
+                    if entered_suppression {
+                        suppressed.extend(
+                            record
+                                .alias_retries
+                                .iter()
+                                .filter(|(_, retry)| retry.exhausted())
+                                .map(|(alias, _)| alias.clone()),
+                        );
+                    }
+                }
+            }
+            // Outcome processing can settle or exhaust aliases that were
+            // observed again while the writer was working on them.
+            pending.follow_up.aliases.retain(|question, aliases| {
+                let Some(record) = state
+                    .records
+                    .iter()
+                    .find(|record| record.question == *question)
+                else {
+                    return false;
+                };
+                aliases.retain(|alias| {
+                    !record
+                        .alias_retries
+                        .get(alias)
+                        .is_some_and(|retry| retry.exhausted())
+                });
+                !aliases.is_empty()
+            });
+            let wake = if pending.follow_up.is_empty() {
+                None
+            } else {
+                state.pending = Some(PendingToolchainRefresh {
+                    request: pending.follow_up,
+                    ..Default::default()
+                });
+                state.refresh.clone()
+            };
+            (wake, suppressed)
+        };
+        if !suppressed.is_empty() {
+            eprintln!("JDK alias refresh suppressed for these verification inputs: {suppressed:?}");
+        }
+        if let Some(wake) = wake {
+            wake();
+        }
     }
 
     pub fn lock_verification(&self) -> std::sync::MutexGuard<'_, ()> {
@@ -491,7 +791,7 @@ impl ToolchainVerifications {
 
 #[cfg(test)]
 mod toolchain_verification_tests {
-    use super::ToolchainVerifications;
+    use super::{JdkAliasRefreshOutcome, ToolchainVerifications};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -516,19 +816,62 @@ mod toolchain_verification_tests {
         records.refresh_finished();
         assert!(records.signal_stale());
         assert_eq!(scheduled.load(Ordering::SeqCst), 2);
-        records.replace([1; 32], Arc::new(42usize));
+        records.replace([1; 32], Arc::new(42usize), PartialEq::eq);
+        assert!(records.signal_stale());
+        assert_eq!(scheduled.load(Ordering::SeqCst), 2);
+        records.refresh_finished();
         assert!(records.signal_stale());
         assert_eq!(scheduled.load(Ordering::SeqCst), 3);
+
+        records.refresh_finished();
+        let aliases = [("alias".to_owned(), false)];
+        let observe_missing = || records.observe_jdk_aliases([1; 32], &aliases, |_: &usize| true);
+        observe_missing();
+        records.refresh_started();
+        records.refresh_completed(|_| JdkAliasRefreshOutcome::ReadOnly);
+        assert_eq!(scheduled.load(Ordering::SeqCst), 4);
+        records.replace([1; 32], Arc::new(42usize), PartialEq::eq);
+        observe_missing();
+        assert_eq!(scheduled.load(Ordering::SeqCst), 4);
+        records.replace([1; 32], Arc::new(43usize), PartialEq::eq);
+        observe_missing();
+        assert_eq!(scheduled.load(Ordering::SeqCst), 5);
+    }
+
+    #[test]
+    fn stale_signal_after_in_flight_verification_queues_one_follow_up() {
+        let records = ToolchainVerifications::default();
+        let scheduled = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&scheduled);
+        records.set_refresh_callback(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        assert!(records.signal_stale());
+        records.refresh_started();
+        records.replace([1; 32], Arc::new(42usize), PartialEq::eq);
+        for _ in 0..3 {
+            assert!(records.signal_stale());
+        }
+        assert_eq!(scheduled.load(Ordering::SeqCst), 1);
+        records.refresh_finished();
+        assert_eq!(scheduled.load(Ordering::SeqCst), 2);
+
+        // The queued follow-up coalesces signals until it starts.
+        assert!(records.signal_stale());
+        records.refresh_started();
+        records.refresh_completed(|_| JdkAliasRefreshOutcome::NoAlias);
+        assert_eq!(scheduled.load(Ordering::SeqCst), 2);
     }
 
     #[test]
     fn replacing_an_entry_preserves_bounded_oldest_eviction() {
         let records = ToolchainVerifications::default();
         for key in 0..8 {
-            records.replace([key; 32], Arc::new(key));
+            records.replace([key; 32], Arc::new(key), PartialEq::eq);
         }
-        records.replace([0; 32], Arc::new(99u8));
-        records.replace([8; 32], Arc::new(8u8));
+        records.replace([0; 32], Arc::new(99u8), PartialEq::eq);
+        records.replace([8; 32], Arc::new(8u8), PartialEq::eq);
         assert_eq!(*records.get::<u8>(&[0; 32]).unwrap(), 99);
         assert!(records.get::<u8>(&[1; 32]).is_none());
         assert!(records.get::<usize>(&[0; 32]).is_none());

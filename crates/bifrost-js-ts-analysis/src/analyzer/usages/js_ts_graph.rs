@@ -304,14 +304,18 @@ fn describe_incomplete_inventory(
     reasons
         .iter()
         .map(|reason| {
-            let brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason::WorkspaceFileOmission(
-                omission,
-            ) = reason;
-            format!(
-                "{:?} {:?}",
-                brokk_bifrost_core::path_utils::workspace_relative_slash_path(&omission.path),
-                omission.reason
-            )
+            use brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason;
+            match reason {
+                QueryIncompleteReason::WorkspaceFileOmission(omission) => format!(
+                    "{:?} {:?}",
+                    brokk_bifrost_core::path_utils::workspace_relative_slash_path(&omission.path),
+                    omission.reason
+                ),
+                QueryIncompleteReason::SourceAdmissionRefusal { path } => format!(
+                    "{:?} SourceAdmissionRefusal",
+                    brokk_bifrost_core::path_utils::workspace_relative_slash_path(path)
+                ),
+            }
         })
         .collect::<Vec<_>>()
         .join(", ")

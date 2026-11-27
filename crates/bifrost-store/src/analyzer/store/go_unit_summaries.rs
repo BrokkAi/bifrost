@@ -20,8 +20,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
 use super::unit_summaries::{
-    ConsumedDependency, ForeignReader, UnitCoordinate, UnitDependency, UnitExport, UnitGap,
-    UnitImport, UnitInputs, UnitMember, UnitOutputs, UnitRead, UnitSummaryLanguage,
+    ConsumedDependency, ForeignReader, UnitCoordinate, UnitDependency, UnitExport,
+    UnitExportTarget, UnitGap, UnitImport, UnitInputs, UnitMember, UnitOutputs, UnitRead,
+    UnitSummaryLanguage,
 };
 use super::{Result, StoreError, WorkspaceSnapshotId};
 use crate::analyzer::canonical_hash::CanonicalHasher;
@@ -614,13 +615,8 @@ fn context_slice(instance: &UnitInstance, imports: &[ContextImport]) -> [u8; 32]
 fn stage_context_slices(conn: &Connection) -> Result<()> {
     use brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string;
     conn.execute_batch(
-        "CREATE TEMP TABLE IF NOT EXISTS go_unit_summary_contexts(
-        unit_id INTEGER PRIMARY KEY,unit_key BLOB NOT NULL,instance_read_key BLOB NOT NULL,
-        profile_read_key BLOB NOT NULL,slice_digest BLOB NOT NULL) STRICT;
-        DELETE FROM temp.go_unit_summary_contexts;
-        CREATE TEMP TABLE IF NOT EXISTS go_unit_summary_providers(
-        unit_key BLOB PRIMARY KEY,digest BLOB NOT NULL) STRICT;
-        DELETE FROM temp.go_unit_summary_providers;",
+        "DELETE FROM temp.go_unit_summary_contexts;
+         DELETE FROM temp.go_unit_summary_providers;",
     )?;
     let mut query = conn.prepare_cached(concat!(
         "WITH instances AS (",
@@ -841,7 +837,7 @@ impl UnitSummaryLanguage for RetainedGoUnitSummaries {
             dependencies = bulk_dependencies_current_sql!(
                 "EXISTS (SELECT 1 FROM temp.go_unit_summary_providers provider
                    WHERE provider.unit_key=dependency.dependency_unit_key
-                     AND provider.digest=dependency.consumed_output_digest)"
+                     AND provider.digest=dependency.consumed_interface_digest)"
             )
         );
         conn.prepare_cached(&sql)?.execute(params![
@@ -884,7 +880,15 @@ impl UnitSummaryLanguage for GoUnitSummaries {
     }
 
     fn stage(&self, conn: &Connection, snapshot: &WorkspaceSnapshotId) -> Result<()> {
+        // Cleanup also runs after a typed authority refusal. Bootstrap its
+        // private TEMP tables first, before any publication-owned row is read.
         install_go_summary_sources(conn)?;
+        super::go_package_context::require_go_summary_context(
+            conn,
+            snapshot,
+            self.context_id,
+            &self.profile,
+        )?;
         conn.prepare_cached("DELETE FROM temp.go_summary_snapshot")?
             .execute([])?;
         conn.prepare_cached("INSERT INTO temp.go_summary_snapshot VALUES(?1,?2,?3,?4)")?
@@ -1150,10 +1154,11 @@ impl UnitSummaryLanguage for GoUnitSummaries {
                 let spelling: String = row.get(5)?;
                 let exported = spelling.chars().next().is_some_and(char::is_uppercase);
                 exports.push(UnitExport {
-                    declaration_unit_key: unit.unit_key,
-                    declaration_blob_id: row.get(0)?,
-                    declaration_site: UnitCoordinate::Surface(row.get(1)?),
-                    declaration_key: UnitCoordinate::Surface(row.get(2)?),
+                    target: UnitExportTarget::Own {
+                        blob: row.get(0)?,
+                        site: UnitCoordinate::Surface(row.get(1)?),
+                        semantic_key: UnitCoordinate::Surface(row.get(2)?),
+                    },
                     namespace: row.get(3)?,
                     identity_id: row.get(4)?,
                     identity_digest: digest_of(row.get(6)?)?,
@@ -1343,8 +1348,8 @@ impl UnitSummaryLanguage for GoUnitSummaries {
                 let export = exports
                     .iter_mut()
                     .find(|export| {
-                        export.declaration_blob_id == blob_id
-                            && export.declaration_site == UnitCoordinate::Surface(declaration_site)
+                        matches!(&export.target, UnitExportTarget::Own { blob, site, .. }
+                            if *blob == blob_id && *site == UnitCoordinate::Surface(declaration_site))
                     })
                     .expect("every Go type alias has a package-member export row");
                 export.origin = "alias";
@@ -1381,6 +1386,11 @@ impl UnitSummaryLanguage for GoUnitSummaries {
 /// Writer-owned summary derivation snapshot; no path index survives reconciliation.
 pub(crate) fn install_go_summary_sources(conn: &Connection) -> Result<()> {
     conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS go_unit_summary_units(unit_id INTEGER PRIMARY KEY,package_id INTEGER NOT NULL,source_role TEXT NOT NULL,UNIQUE(package_id,source_role)) STRICT;
+      CREATE TEMP TABLE IF NOT EXISTS go_unit_summary_contexts(
+        unit_id INTEGER PRIMARY KEY,unit_key BLOB NOT NULL,instance_read_key BLOB NOT NULL,
+        profile_read_key BLOB NOT NULL,slice_digest BLOB NOT NULL) STRICT;
+      CREATE TEMP TABLE IF NOT EXISTS go_unit_summary_providers(
+        unit_key BLOB PRIMARY KEY,digest BLOB NOT NULL) STRICT;
       CREATE TEMP TABLE IF NOT EXISTS go_summary_snapshot(
       workspace_id TEXT NOT NULL,lang TEXT NOT NULL,generation INTEGER NOT NULL,revision INTEGER NOT NULL);
       CREATE TEMP VIEW IF NOT EXISTS go_summary_source_files AS
@@ -1400,7 +1410,7 @@ mod tests {
         "#12904: the Go conflicting_names gap subject embedded a surrogate identity id, so output_digest changed between runs"
     )]
     fn conflicting_name_gaps_ignore_surrogate_identity_numbering() {
-        use super::super::unit_summaries::{UnitCoordinate, UnitExport};
+        use super::super::unit_summaries::{UnitCoordinate, UnitExport, UnitExportTarget};
         let export = |identity_id: i64, digest: u8, namespace: &str, site: i64| UnitExport {
             identity_id,
             identity_digest: [digest; 32],
@@ -1410,10 +1420,11 @@ mod tests {
             alias_dependency_ordinal: None,
             alias_identity_id: None,
             alias_identity_digest: None,
-            declaration_unit_key: [9; 32],
-            declaration_blob_id: site,
-            declaration_site: UnitCoordinate::Surface(site),
-            declaration_key: UnitCoordinate::Surface(site),
+            target: UnitExportTarget::Own {
+                blob: site,
+                site: UnitCoordinate::Surface(site),
+                semantic_key: UnitCoordinate::Surface(site),
+            },
         };
         // Two runs publish the same declarations; parallel ingestion numbered
         // the identities in a different order.

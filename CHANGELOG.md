@@ -7,6 +7,267 @@ projection and its commit history does not contain every source commit.
 
 ## [Unreleased]
 
+## [0.15.5] - 2026-11-26
+
+### Breaking
+
+- Policy reports use schema 26, up from 25 in 0.15.4. Readers that pin the
+  version must accept 26. A run's `scope.kind` can now be `selected-roots`
+  (with its seed files), and workspace scopes attribute a resident fallback
+  (#13095). The report's `evaluation.budget.batch_remaining_ms` records the
+  caller's remaining request deadline (an integer in MCP, `null` in the CLI);
+  normalize it when comparing MCP and CLI reports (#14646, #14721).
+- The Python client's `update_paths` returns `UpdatePathsResult`
+  (`applied_paths`) instead of `RefreshResult`. `RefreshResult` remains the
+  result of `refresh` (#13095).
+- A policy rule deadline (`--policy-deadlines-ms`, `policy_deadlines_ms`) now
+  counts the time to prepare the policy as well as to evaluate it, but not
+  time spent waiting for a worker. Preparation that previously ran outside
+  every deadline can now end a policy `inconclusive` with
+  `rule_deadline_exceeded` (#14721).
+- RQL `(declaration ...)` now matches initialized bindings and constants. An
+  initialized variable, `const`, `static`, `val` or `var` binding carries
+  `assignment` as its primary kind and `declaration` as its secondary kind,
+  so one fact satisfies both selectors. Queries that counted a binding under
+  `assignment` alone, or that expected `(declaration :name X)` to miss
+  constants, can return different rows (#15165, #15153).
+
+### Added
+
+- MCP `update_paths` fences at least the named paths before later requests,
+  including deleted paths, directories and ignore files, and returns
+  `applied_paths`. Unconfirmed ignore-input receipts caused only by a
+  too-recent timestamp wait once and retry instead of failing (#13000,
+  #13095, #14159).
+- MCP `update_to_revision` moves a Git-backed workspace analyzer to another
+  checked-out commit by diffing the published commit against it, with an
+  optional `worktree` mode. It refuses with typed retryable or non-retryable
+  reasons when the checkout cannot be certified (dirty worktree, unknown
+  recorded revision, changed configuration, submodules, selective checkout)
+  and leaves the published snapshot unchanged (#15006, #15251).
+- MCP `run_policy` accepts `selected_roots` to evaluate a resident workspace
+  from chosen starting files. A source excluded by `.gitignore` or
+  `.bifrostignore` is rejected as invalid params, and policy families whose
+  selection cannot be proven fall back to the whole workspace instead of
+  returning unproven results (#13095, #15246, #15238, #15241).
+- The semantic-pack CLI provides `repair-quarantine` to revalidate quarantined
+  packs and restore valid ones, with a dry-run preview. Running processes must
+  restart to see restored packs (#14415).
+- The RQL query diagnostic `source_admission_refused` names a source file in
+  the query scope that admission refused (an overlong structural line, a
+  rejected proof or a size budget). Policy answers over such a scope report
+  a coverage gap instead of completing silently (#14646).
+- `--policy-timings` also reports each policy's execution peak
+  (`evaluation.peak_tracked_bytes`) (#15244).
+- Rust `static_call` edges for calls written inside a closure carry
+  `via_closure`, the closure's range. These steps are may-reach: the engine
+  does not establish that the closure is invoked (#15034).
+- Rust selection: calls, initialized bindings, formal parameters, returns,
+  field operations and leaf values can now be selected by `flow_query` and
+  policy sources. Argument indices name written positions excluding the
+  receiver, and a site with several physical executions stays ambiguous
+  rather than selecting a nearby operation (#13639).
+- RQL exposes every bound name of multi-name and destructuring bindings in
+  Python, Ruby, PHP, C# and C++, so name-filtered queries find them
+  (#15197, #15198, #15199).
+- Rust workspaces that pin a stable, beta, nightly or floating toolchain
+  other than the standard-library pack's release now get approximate
+  standard-library semantics instead of none. Activation reports the pinned
+  release and the pack's release; an unapproved review-required pack reports
+  `ReviewRequired`, not `Missing` (#13869).
+- Rust inherent-impl evidence (semantic pack schema 45) also records header
+  trait bounds as `inherent_impl_bounds`. Calls on specialized or bounded
+  impls stay unresolved unless the bounds are proved, and bare-path
+  constructors such as `Vec::new` bind when the family is complete
+  (#14450, #14617, #15332).
+- `request_cache_gc` returns a retryable `CacheGcBusy` error when another
+  collector holds the lease past the wait budget, and `cache_gc_report`
+  describes the most recent background pass (#13570).
+
+### Changed
+
+- Cold and resident requests share an execution memory budget (4 GiB per
+  request and 10 GiB in total by default) that covers RQL rendering, the
+  policy-unit store and staged publication copies, and RQL results stream
+  instead of being built whole. Idle analyzers release file caches and
+  return memory to the allocator (#15244, #15255, #15280).
+- Rust RQL and policy answers that were silently complete are now incomplete
+  or resolved where the engine cannot prove them: inactive-`cfg` callers on
+  `call-sites-to` report diagnostics, `reaching_files_of` is incomplete for
+  files outside every Cargo target, a `match` over an unmodeled external-crate
+  call names the boundary, and glob re-exports and qualified references over
+  `cfg`-unknown items report open lookups rather than a complete miss
+  (#15152, #14968, #14989, #15024, #15036, #15082).
+- Rust analysis follows Cargo structure more closely: declarations in
+  `include!` files and mounted modules are filed under their real modules,
+  explicit `extern crate` declarations bind from their compile inventory,
+  use bindings respect namespaces, target-specific and proc-macro
+  dependencies follow the active target, and standard macros are limited to
+  the site's dependency closure (#14928, #14063, #14873, #15016, #14196).
+- Resident hosted checks reuse settled semantic-pack activation across
+  sessions and diffs instead of re-activating per binding, and an open-pack
+  release is selected by its exact manifest digest so a stale same-version
+  manifest cannot change answers (#14705, #14521, #14481).
+- `update_paths` treats deliberately non-indexed paths (admission refusals,
+  unindexed types, dangling symlinks) as known membership instead of
+  incomplete (#14589).
+- A taint policy whose only source or only sink names an identity that no
+  active model provides now reports `not_run`, listing the missing
+  identities as unavailable capabilities, instead of `failed` with
+  `endpoint_role_unresolved`. A framework-specific rule no longer makes a
+  check of a repository without that framework read as incomplete (#15470).
+- Resident `selected_roots` runs evaluate strictly value-local relational
+  assertions and presence-only single-binding relational policies over the
+  selection instead of falling back to the whole workspace (#15246).
+- Rust dataflow models literal initializers, scoped unit variants, labelled
+  parameters in `fn` types, and `match` or `if` expressions in argument
+  position, which previously left gaps. Diverging, `else`-less, mixed or
+  `cfg`-gated branches stay incomplete (#13019).
+- Rust answers that depended on a glob `use` or item macro able to redirect
+  a root such as `std` to a local item are now incomplete instead of
+  complete, and unsaved overlay edits that change module routes (`mod`,
+  `#[path]`, `include!`, `cfg`) no longer leave stale placements reported as
+  complete (#15563, #15109).
+
+### Fixed
+
+- Bifrost no longer reads or hashes files through symlinks that leave the
+  checkout. File tools, search, indexing, Git listing, the MCP project
+  watcher, and Go module, vendor and workspace reads refuse escaping links
+  and report them as gaps rather than absence; Go reads may still reach the
+  host `GOROOT/src` and `GOMODCACHE`. Non-regular files such as FIFOs are
+  refused without blocking (#14723, #14789, #14788, #15530).
+- Maven discovery resolves versions through workspace parent POMs (parent
+  chain, properties, managed versions and BOMs), so modules of a
+  multi-module project are no longer partial manifests that attach
+  `jvm.dependency_unresolved` to every JVM query (#15484).
+- RQL `union`, `intersect` and `except` over `call-sites-from`,
+  `call-sites-to` and `call-input` treat one call site as one row; a `union`
+  arm no longer revives a row an incomplete `except` withheld; and
+  `relation_capabilities` gaps are attributed per operand, with cached
+  solver results replaying their diagnostics (#15124, #15324, #15315).
+- An inconclusive policy whose explanation exceeds the diagnostic size limit
+  reports it cut and marked `[truncated]` instead of an empty diagnostics
+  list (#15532).
+- The Python client decodes `CodeQueryDiagnostic.ambiguity_sites` (#15459).
+- Concurrent MCP `get_active_workspace` calls no longer fail with
+  `WorkspaceUnavailable` ("workspace session lock is busy") because idle
+  pack-settlement or JVM-refresh work took the session lock (#15502), and a
+  semantic-pack load waits for a busy catalog writer while the request has
+  time left instead of failing after 5 s (#15100).
+- C# runs that omit part of a directory report own-file answers that
+  provably cannot depend on the omitted part (#13133).
+- Rust glob imports no longer claim sibling named external paths, which had
+  caused both missed and false findings, and block-local imports that
+  shadow an enclosing alias resolve to the local import instead of being
+  ambiguous (#15447, #15551).
+- Semantic-pack loading no longer permanently quarantines valid packs after
+  transient I/O, SQLite contention or resource-limit failures. Quarantine
+  requires a proven content defect; damaged generated packs can be regenerated.
+  Catalog reads no longer take write intent or fail after a fixed busy wait
+  (#14415, #15051).
+- Java try-with-resources analysis closes successfully initialized resources
+  in reverse order when a later initializer or close throws, restoring
+  typestate results for resources declared before the last one (#14540, #13165).
+- Java `++` and `--` on fields are recorded as field writes, cross-file Java
+  field writes are found through subclasses and peer-language files, and JVM
+  selection failures bind as typed gaps instead of opening the whole family
+  (#14640, #11759).
+- RQL expression-site results retain their rows when an optional source snippet
+  cannot be rendered, with explicit source-presentation diagnostics (#14518).
+- Semantic-pack catalog readers accept ordinary concurrent SQLite checkpoints
+  without reporting healthy catalogs as unavailable, while retaining checks
+  for database replacement and unsupported schemas (#14393).
+- JVM dependency analysis invalidates generated models when an unpinned JDK
+  module is replaced even if its size and modification time are unchanged,
+  and refuses a JDK home or JMOD set replaced after discovery (#14419).
+- Rust macro and usage-graph resolution roll back interrupted preparation
+  and clear stale per-unit macro state, preventing later lookups from
+  panicking (#10741, #14514).
+- Rust workspaces built with older native source coordinates rebuild affected
+  cached facts after upgrading, avoiding failed workspace preparation from
+  mismatched declarations (#14724).
+- Python callable binding accepts the single semantic pack that certifies a
+  callable family when other active packs provide only uncertified
+  declarations, restoring supported security-rule matches (#14548).
+- Python dependency discovery no longer reports incomplete pin evidence for a
+  project-manifest gap when no exact lockfile or requirements pin is present.
+  Gaps affecting actual pins still withhold them (#14700).
+- Python policies no longer fail with `StaleResolution` in a single cold run
+  when installed packs or hierarchy inputs change underneath a request
+  (#14715, #14817).
+- Rust `call-input` over `call-sites-from`/`call-sites-to` no longer panics or
+  returns no rows for proven calls, calls in nested closures are returned,
+  and UFCS receivers no longer shift actual arguments (#15016, #15017,
+  #15034, #15120).
+- Policies with a `not_run` verdict no longer panic resident `selected_roots`
+  checks, and `loop-body-never-repeats` no longer panics on small Rust files
+  (#15238, #15151).
+- RQL and policy runs over C++ keep adopted include fragments and no longer
+  drop findings from byte-identical files that collapsed to one call-shape
+  row (#14695, #14737, #15052).
+- Policy and RQL runs honor cancellation: workers stop with the request,
+  cancelled sliced and union evaluations withhold their partial rows, and a
+  Go grammar-gap repair deadline no longer cancels the caller's whole request
+  (#14830, #14672).
+- Relational policy assertions and `Except` operands no longer report
+  complete when a subtrahend or refused source was incomplete, and they no
+  longer take evidence from tuples a `:where` filtered out (#15312, #15250,
+  #15246).
+- Go package loading certifies unresolved `go list -e` packages only when the
+  failure class is proven, and Go interface method-set closures stay
+  complete for usage scans (#14705, #6436).
+- Ruby analysis no longer blanks a file when one `require` target lies
+  outside the indexed workspace, and `resource-lifecycle` handles packed
+  multiple-value returns and non-local control; PHP spread and by-reference
+  array elements no longer fail the same check (#15135, #14713, #14712).
+- A store file is never opened outside SQLite, preventing POSIX lock loss
+  from corrupting a shared cache, and a cold index no longer fails on
+  oversized values with SQLite "string or blob too big" (#13722, #14536).
+- Policy-unit prefetch no longer fails with "too many SQL variables" above
+  about 2,500 units, so broad policies reuse units again (#14590).
+
+### Performance
+
+- Python RQL queries avoid repeated whole-file line-table construction and
+  whole-tree searches for individual syntax nodes. Decorated-class hierarchy
+  discovery also reuses cached binding rows instead of rereading each file for
+  every class. Variable-index preparation observes cancellation without caching
+  a partial index (#14583, #14586, #14615). Python policy preparation for large
+  test files drops from minutes to seconds, and import-site resolution no
+  longer spends seconds per reference on large modules (#14584, #14591,
+  #14593, #14721).
+- Typestate policies parse each file once and enumerate each callee's callers
+  once per request instead of once per call or formal (#15179, #15180).
+- JVM call-target resolution shares a file's point work across its
+  operations, cutting repeated SQL reads within a request (#15340, #14711).
+- Rust unit summaries are reused across edits and reopened stores: body edits
+  certify in time linear in a file's declarations, an unchanged store no
+  longer re-derives summaries on every reopen, and an older engine's store is
+  upgraded in parallel (#14219, #11173, #14765, #14654).
+- Rust queries avoid repeated store work: replay probes are memoized, macro
+  admission no longer scans every declaration, published-inventory reads and
+  span lookups no longer rescan arena JSON, and `control-relations` pushes join
+  endpoints into reachability instead of materializing the full closure
+  (#13329, #15384, #15392, #15399, #15414).
+- Rust usage and call-site queries avoid several quadratic store paths. An
+  MCP `usage_graph` over a 902-file workspace drops from 44.5 s to 23.8 s, a
+  `call-sites-from` query that ran past two hours finishes in about 14
+  minutes at a quarter of the peak memory, summary publication and Copy/Drop
+  checks scale near-linearly, and restarted crate derivations no longer
+  repeat their tail work (#15437, #15442, #15455, #15548).
+- Warm requests list the workspace with one `git status` instead of about
+  seven Git subprocesses (#15466).
+- Closed summary versions that no live revision references are reclaimed
+  after a full re-derivation instead of accumulating (one store held 8 GB of
+  them) (#13570).
+- Policies with a union followed by a non-structural step, and performance
+  assertion policies, reuse units across requests instead of recomputing
+  (#15033, #14718).
+- Cold semantic-pack production and install for the full JDK avoid redundant
+  single-threaded work, and repeated hierarchy crosswalks are shared within a
+  request (#14419, #14616).
+
 ## [0.15.4] - 2026-11-20
 
 ### Breaking

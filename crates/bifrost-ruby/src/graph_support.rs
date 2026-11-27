@@ -32,6 +32,16 @@ pub trait RubySource: CodeUnitIndex + TypeHierarchyProvider + ImportAnalysisProv
         file.exists()
     }
 
+    /// Whether a load target that exists lies outside the indexed workspace,
+    /// reporting it as unavailable structure when it does.
+    ///
+    /// The require closure does not follow an edge to such a file, so the
+    /// report made here is what keeps an answer built from the remaining files
+    /// incomplete. The default indexes every existing candidate.
+    fn reports_unindexed_load_target(&self, _file: &ProjectFile) -> bool {
+        false
+    }
+
     /// The analyzed live file set (`TreeSitterAnalyzer::all_files`).
     fn all_files(&self) -> Vec<ProjectFile>;
 

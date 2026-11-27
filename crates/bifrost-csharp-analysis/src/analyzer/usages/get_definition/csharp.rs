@@ -9,6 +9,7 @@ use brokk_bifrost_analysis::analyzer::{
 use brokk_bifrost_analysis::cancellation::CancellationToken;
 use brokk_bifrost_analysis::hash::{HashMap, HashSet};
 use brokk_bifrost_analysis::path_utils::rel_path_string;
+use brokk_bifrost_core::analyzer::capabilities::CSharpCompilationMembershipOpenCause;
 use brokk_bifrost_core::analyzer::definition_lookup::sort_units;
 use brokk_bifrost_core::analyzer::usages::inverted_edges::first_precise;
 use brokk_bifrost_core::analyzer::usages::local_inference::{
@@ -19,12 +20,15 @@ use brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite;
 use brokk_bifrost_core::analyzer::usages::resolution_session::{
     BoundedResolution, ResolutionSession,
 };
+use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
 use tree_sitter::{Node, Tree};
 
 use crate::analyzer::CSharpAnalyzer;
 
-use brokk_bifrost_csharp::graph::membership_scope::{SiteAdmission, SiteMark};
+use brokk_bifrost_csharp::graph::membership_scope::{
+    MembershipScopedSource, Obligation, SiteAdmission, SiteMark,
+};
 use brokk_bifrost_csharp::graph::resolver::CSharpInitializerOwnerLookups;
 
 use brokk_bifrost_csharp::graph::resolver::CSharpInitializerOwnerTarget;
@@ -146,6 +150,7 @@ use std::cell::RefCell;
 pub(crate) struct CSharpDefinitionProvider<'a> {
     csharp: &'a CSharpAnalyzer,
     session: Option<&'a ResolutionSession>,
+    conditional_compilation: Option<&'a OnceCell<bool>>,
     // Complete demand answers die with this resolution request. In bounded
     // sessions, the existing summary allowance bounds retained owners.
     direct_ancestor_answers: CaptureScopedMemo<RefCell<HashMap<CodeUnit, Vec<CodeUnit>>>>,
@@ -157,38 +162,74 @@ pub(crate) struct CSharpDefinitionProvider<'a> {
     /// holding the reference being resolved. Every declaration this provider
     /// returns, and every lookup of the shared usage resolver it calls, is
     /// held to that one rule.
-    scoped: brokk_bifrost_csharp::graph::membership_scope::MembershipScopedSource<'a>,
+    scoped: MembershipScopedSource<'a>,
 }
 
 impl<'a> CSharpDefinitionProvider<'a> {
-    pub(crate) fn new(csharp: &'a CSharpAnalyzer, reference: &ProjectFile) -> Self {
+    fn with_view(
+        csharp: &'a CSharpAnalyzer,
+        session: Option<&'a ResolutionSession>,
+        scoped: MembershipScopedSource<'a>,
+    ) -> Self {
         Self {
             csharp,
-            session: None,
+            session,
+            conditional_compilation: None,
             direct_ancestor_answers: CaptureScopedMemo::default(),
             parent_answers: CaptureScopedMemo::default(),
             unproven_types: CaptureScopedMemo::default(),
-            scoped: brokk_bifrost_csharp::graph::membership_scope::MembershipScopedSource::new(
-                csharp, reference,
-            ),
+            scoped,
         }
     }
 
+    /// A provider whose membership view has no open cause: it logs no
+    /// `Enumerated*` obligation and makes no membership read, so it records no
+    /// query incompleteness. For queries that never run admission.
+    pub(crate) fn new(csharp: &'a CSharpAnalyzer, reference: &ProjectFile) -> Self {
+        Self::with_view(csharp, None, MembershipScopedSource::new(csharp, reference))
+    }
+
+    /// [`Self::new`] over a bounded resolution session.
     fn bounded(
         csharp: &'a CSharpAnalyzer,
         session: &'a ResolutionSession,
         reference: &ProjectFile,
     ) -> Self {
-        Self {
+        Self::with_view(
             csharp,
-            session: Some(session),
-            direct_ancestor_answers: CaptureScopedMemo::default(),
-            parent_answers: CaptureScopedMemo::default(),
-            unproven_types: CaptureScopedMemo::default(),
-            scoped: brokk_bifrost_csharp::graph::membership_scope::MembershipScopedSource::new(
-                csharp, reference,
-            ),
-        }
+            Some(session),
+            MembershipScopedSource::new(csharp, reference),
+        )
+    }
+
+    /// A provider for a definition lookup: its membership view carries the open
+    /// cause of this compilation, read through the recording
+    /// `compilation_membership_completeness`. The definition resolution holds
+    /// its answer to compilation membership, so this adds no fact to its read
+    /// set; the cause is what lets a retained answer report the typed
+    /// open-membership cause on the run.
+    pub(crate) fn for_resolution(csharp: &'a CSharpAnalyzer, reference: &ProjectFile) -> Self {
+        Self::with_view(csharp, None, Self::open_view(csharp, reference))
+    }
+
+    /// [`Self::for_resolution`] over a bounded resolution session.
+    fn bounded_for_resolution(
+        csharp: &'a CSharpAnalyzer,
+        session: &'a ResolutionSession,
+        reference: &ProjectFile,
+    ) -> Self {
+        Self::with_view(csharp, Some(session), Self::open_view(csharp, reference))
+    }
+
+    fn open_view(
+        csharp: &'a CSharpAnalyzer,
+        reference: &ProjectFile,
+    ) -> MembershipScopedSource<'a> {
+        MembershipScopedSource::with_open_cause(
+            csharp,
+            reference,
+            csharp.compilation_membership_completeness().cause(),
+        )
     }
 
     /// The analyzer source for the shared usage resolver, held to the
@@ -254,6 +295,7 @@ impl<'a> CSharpDefinitionProvider<'a> {
     }
 
     fn fqn(&self, fqn: &str) -> Vec<CodeUnit> {
+        self.scoped.log_type_probe(fqn);
         let found = self.unadmitted_fqn(fqn);
         self.admit_units(found)
     }
@@ -293,6 +335,7 @@ impl<'a> CSharpDefinitionProvider<'a> {
     }
 
     fn arity_free_types_by_fqn(&self, fqn: &str) -> Vec<CodeUnit> {
+        self.scoped.log_type_probe(fqn);
         let found = match self.session {
             Some(session) => session.query_limited_rows(|limit| {
                 graph_support::arity_free_declaration_type_candidates_by_fqn_limited(
@@ -308,6 +351,7 @@ impl<'a> CSharpDefinitionProvider<'a> {
     }
 
     fn members_for_owner_name(&self, owner_fqn: &str, name: &str) -> Vec<CodeUnit> {
+        self.scoped.log_type_members(owner_fqn, name);
         let found: Vec<CodeUnit> = match self.session {
             Some(session) => session.query_limited_rows(|limit| {
                 self.csharp
@@ -325,6 +369,7 @@ impl<'a> CSharpDefinitionProvider<'a> {
     }
 
     fn package_exists(&self, package: &str) -> bool {
+        self.scoped.log_namespace(package, "");
         self.query(|| self.csharp.workspace_namespace_exists(package))
             .unwrap_or(false)
     }
@@ -359,11 +404,12 @@ impl<'a> CSharpDefinitionProvider<'a> {
             &context,
             &mut |name| self.global_alias_target_at(name),
             &mut || self.global_using_namespaces_at(),
-            &mut |namespace| self.query(|| self.csharp.workspace_namespace_exists(namespace)),
-            &mut |fqn| self.type_declarations_by_fqn(fqn),
-            &mut |candidate: &CodeUnit| {
-                self.csharp.compilation_visibility(file, candidate.source())
+            &mut |namespace| {
+                self.scoped.log_namespace(namespace, "");
+                self.query(|| self.csharp.workspace_namespace_exists(namespace))
             },
+            &mut |fqn| self.type_declarations_by_fqn(fqn),
+            &mut |candidate: &CodeUnit| self.compilation_visibility_from(file, candidate),
             &mut || self.scope_step(),
         )
         .map(|types| self.admit_visible_types(types))
@@ -389,6 +435,12 @@ impl<'a> CSharpDefinitionProvider<'a> {
 
     /// The types `name` denotes in `context`, with the tier that decided them.
     /// `None` when a bounded lookup ran out.
+    ///
+    /// Candidates are classified by [`Self::compilation_visibility_from`], so
+    /// under open membership a declaration in the reference file itself is a
+    /// hit that ends the tier walk. Classifying it as unresolved would make the
+    /// walk continue to outer tiers (a bare global probe no proof can
+    /// discharge) although an inner namespace's member always wins over them.
     fn visible_type_declarations_in(
         &self,
         file: &ProjectFile,
@@ -400,13 +452,32 @@ impl<'a> CSharpDefinitionProvider<'a> {
             context,
             &mut |name| self.global_alias_target_at(name),
             &mut || self.global_using_namespaces_at(),
-            &mut |namespace| self.query(|| self.csharp.workspace_namespace_exists(namespace)),
-            &mut |fqn| self.type_declarations_by_fqn(fqn),
-            &mut |candidate: &CodeUnit| {
-                self.csharp.compilation_visibility(file, candidate.source())
+            &mut |namespace| {
+                self.scoped.log_namespace(namespace, "");
+                self.query(|| self.csharp.workspace_namespace_exists(namespace))
             },
+            &mut |fqn| self.type_declarations_by_fqn(fqn),
+            &mut |candidate| self.compilation_visibility_from(file, candidate),
             &mut || self.scope_step(),
         )
+    }
+
+    /// Where `candidate` sits relative to the compilation holding `file`.
+    ///
+    /// Under open membership every compiled instance of a file contains the file
+    /// itself, so its own declarations are visible whatever the hidden projects
+    /// add. What an omitted file could add around them is logged as separate
+    /// obligations and decided at admission, never here. Every tier walk of
+    /// this provider classifies its candidates through here.
+    fn compilation_visibility_from(
+        &self,
+        file: &ProjectFile,
+        candidate: &CodeUnit,
+    ) -> Option<graph_support::CSharpCompilationVisibility> {
+        if candidate.source() == file && self.scoped.open_cause().is_some() {
+            return Some(graph_support::CSharpCompilationVisibility::Visible);
+        }
+        self.csharp.compilation_visibility(file, candidate.source())
     }
 
     fn global_alias_target_at(&self, name: &str) -> Option<Option<String>> {
@@ -510,6 +581,7 @@ impl<'a> CSharpDefinitionProvider<'a> {
         // could not check, and a `false` here drops a probe. The gate must
         // answer `true` when it does not know.
         let mut namespace_exists = |namespace: &str| {
+            self.scoped.log_namespace(namespace, "");
             self.query(|| self.csharp.workspace_namespace_exists(namespace))
                 .unwrap_or(true)
         };
@@ -1292,7 +1364,7 @@ pub(crate) fn resolve_csharp_bounded(
         let Some(csharp) = resolve_analyzer::<CSharpAnalyzer>(analyzer) else {
             return no_definition("csharp_analyzer_unavailable", "C# analyzer is unavailable");
         };
-        let definitions = CSharpDefinitionProvider::bounded(csharp, session, file);
+        let definitions = CSharpDefinitionProvider::bounded_for_resolution(csharp, session, file);
         resolve_csharp_in_session(
             analyzer,
             token,
@@ -1317,6 +1389,7 @@ fn resolve_csharp_in_session(
     site: &ResolvedReferenceSite,
     preserve_using_alias: bool,
 ) -> DefinitionLookupOutcome {
+    let mut receiver = None;
     let outcome = resolve_csharp_reference(
         analyzer,
         token,
@@ -1326,14 +1399,43 @@ fn resolve_csharp_in_session(
         tree,
         site,
         preserve_using_alias,
+        &mut receiver,
     );
-    // Whether additions to the compilation could change this answer is
-    // computed but unused: nothing discharges obligations yet, so no answer
-    // is retained under open membership.
-    let (outcome, _additions) =
-        hold_to_compilation_membership(analyzer, definitions, file, outcome);
-    hold_to_compilation_inventory(analyzer, definitions, file, source, tree, site, outcome)
+    let (outcome, proof) = hold_to_compilation_membership(
+        analyzer,
+        token,
+        definitions,
+        file,
+        source,
+        tree,
+        site,
+        outcome,
+        receiver.as_ref(),
+    );
+    hold_to_compilation_inventory(
+        analyzer,
+        definitions,
+        file,
+        source,
+        tree,
+        site,
+        outcome,
+        proof,
+    )
 }
+
+/// A selected member and receiver, with the evidence observed while its
+/// membership obligations are discharged.
+struct MemberProof<'a> {
+    receiver: &'a CodeUnit,
+    member: &'a CodeUnit,
+    pinned_receiver: Cell<bool>,
+    closed_member: Cell<bool>,
+}
+
+/// Membership admission certified that an omitted directory cannot retarget
+/// the selected member.
+struct ClosedMembershipChain;
 
 /// Hold an answer to compilation membership.
 ///
@@ -1346,16 +1448,23 @@ fn resolve_csharp_in_session(
 /// it is not proven even when the definition reached is. That is tracked for
 /// the whole request, which over-approximates the derivation rather than
 /// losing doubt. Definitions found still arrive under `Incomplete`.
+#[allow(clippy::too_many_arguments)]
 fn hold_to_compilation_membership(
     analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
     definitions: &CSharpDefinitionProvider<'_>,
     file: &ProjectFile,
+    source: &str,
+    tree: Option<&Tree>,
+    site: &ResolvedReferenceSite,
     mut outcome: DefinitionLookupOutcome,
-) -> (DefinitionLookupOutcome, AdditionStability) {
+    receiver: Option<&CodeUnit>,
+) -> (DefinitionLookupOutcome, Option<ClosedMembershipChain>) {
     let mut doubt = Vec::new();
     let root = analyzer.project().root();
     let mut removed = Vec::new();
     let mut unproven_definitions = Vec::new();
+    let mut foreign_unproven = false;
     let mut failed = false;
     outcome.definitions.retain(|definition| {
         // Declarations outside the workspace carry their own provenance.
@@ -1379,6 +1488,11 @@ fn hold_to_compilation_membership(
             }
             Some(graph_support::CSharpCompilationVisibility::Unresolved) => {
                 unproven_definitions.push(definition.fq_name());
+                // Under open membership a definition in the reference file is
+                // in every compiled instance of that file: only a definition
+                // elsewhere keeps an answer unproven.
+                foreign_unproven |=
+                    definition.source() != file || definitions.scoped.open_cause().is_none();
                 true
             }
             None => {
@@ -1401,11 +1515,45 @@ fn hold_to_compilation_membership(
         doubt.push("compilation membership could not be read".to_owned());
     }
     // The whole request is one site: the mark is the start of the log.
-    let admission = definitions.scoped.admit_site(SiteMark::default());
-    if matches!(admission, SiteAdmission::Withdrawn) {
+    let mark = SiteMark::default();
+    let legacy_withdrawn = matches!(
+        definitions.scoped.admit_site(mark),
+        SiteAdmission::Withdrawn
+    );
+    // The count is taken before the proof below, which reads more declarations.
+    let doubt_events = definitions.scoped.doubt();
+    let proof = match (
+        definitions.scoped.open_cause(),
+        receiver,
+        outcome.definitions.as_slice(),
+    ) {
+        (
+            Some(CSharpCompilationMembershipOpenCause::DirectoryOmitted),
+            Some(receiver),
+            [member],
+        ) => Some(MemberProof {
+            receiver,
+            member,
+            pinned_receiver: Cell::new(false),
+            closed_member: Cell::new(false),
+        }),
+        _ => None,
+    };
+    let admission = admit_open_site(
+        analyzer,
+        token,
+        definitions,
+        file,
+        source,
+        tree,
+        site,
+        mark,
+        &outcome,
+        proof.as_ref(),
+    );
+    if legacy_withdrawn {
         doubt.push(format!(
-            "{} shared-resolver lookups admitted declarations of unproven compilation membership",
-            definitions.scoped.doubt()
+            "{doubt_events} shared-resolver lookups admitted declarations of unproven compilation membership"
         ));
     }
     let unproven = definitions
@@ -1421,6 +1569,28 @@ fn hold_to_compilation_membership(
     }
     // Only an answer that claims something is downgraded; an ambiguity or a
     // stop already makes no claim.
+    // An answer whose every obligation was discharged under open membership,
+    // and whose unproven definitions and types all sit in the reference file,
+    // keeps its status: the open cause stays on the run through the recorded
+    // membership read.
+    let stable = matches!(admission, SiteAdmission::StableUnderOpenMembership(_))
+        && removed.is_empty()
+        && !foreign_unproven
+        && !failed
+        && unproven.iter().all(|unit| unit.source() == file);
+    let closed_chain = (stable
+        && proof.is_some_and(|proof| proof.pinned_receiver.get() && proof.closed_member.get()))
+    .then_some(ClosedMembershipChain);
+    if stable {
+        doubt.clear();
+    } else if admission == SiteAdmission::Withdrawn && doubt.is_empty() {
+        // A proof can be withdrawn by an obligation outside the legacy doubt
+        // counter, including one recorded by the proof itself.
+        doubt.push(format!(
+            "open compilation membership leaves the site proof unconfirmed: {:?}",
+            definitions.scoped.obligations()
+        ));
+    }
     if !doubt.is_empty()
         && matches!(
             outcome.status,
@@ -1436,28 +1606,355 @@ fn hold_to_compilation_membership(
             message: doubt.join("; "),
         });
     }
-    let additions = match admission {
-        SiteAdmission::StableUnderOpenMembership(cause) if doubt.is_empty() => {
-            AdditionStability::Stable(cause)
-        }
-        SiteAdmission::Proven if doubt.is_empty() && definitions.scoped.open_cause().is_none() => {
-            AdditionStability::Closed
-        }
-        _ => AdditionStability::Unproven,
-    };
-    (outcome, additions)
+    (outcome, closed_chain)
 }
 
-/// What an omitted or hidden file could do to a definition answer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AdditionStability {
-    /// Compilation membership is complete and nothing withdrew the answer.
-    Closed,
-    /// Membership is open but every obligation was discharged: no addition
-    /// can retarget the answer.
-    Stable(brokk_bifrost_core::analyzer::capabilities::CSharpCompilationMembershipOpenCause),
-    /// An addition could change the answer.
-    Unproven,
+/// Decide a resolved answer under open compilation membership by default
+/// deny: every obligation the resolution logged withdraws it unless a positive
+/// proof about the reference's own file discharges it (#13133).
+///
+/// Axiom: the full compilation is a valid C# program, as the closure proof of
+/// unqualified calls already assumes, so an addition that would make it
+/// ill-formed (a second type of one name in a namespace, a second property of
+/// one name in a type) is not a retarget. Hidden projects with another
+/// LangVersion or target framework are not modeled.
+#[allow(clippy::too_many_arguments)]
+fn admit_open_site(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
+    definitions: &CSharpDefinitionProvider<'_>,
+    file: &ProjectFile,
+    source: &str,
+    tree: Option<&Tree>,
+    site: &ResolvedReferenceSite,
+    mark: SiteMark,
+    outcome: &DefinitionLookupOutcome,
+    proof: Option<&MemberProof<'_>>,
+) -> SiteAdmission {
+    let legacy = definitions.scoped.admit_site(mark);
+    if definitions.scoped.open_cause().is_none()
+        || outcome.status != DefinitionLookupStatus::Resolved
+    {
+        return legacy;
+    }
+    let Some(tree) = tree else {
+        return legacy;
+    };
+    // The site's lexical scope comes from the unscoped analyzer, so reading it
+    // logs no obligation of its own.
+    let Some(scope) = OpenSiteScope::at(analyzer, definitions, file, source, tree, site) else {
+        return legacy;
+    };
+    let has_conditional_compilation = || {
+        definitions
+            .csharp
+            .has_conditional_compilation(token, file, source)
+    };
+    let conditional_compilation = match definitions.conditional_compilation {
+        Some(cell) => *cell.get_or_init(has_conditional_compilation),
+        None => has_conditional_compilation(),
+    };
+    if conditional_compilation {
+        definitions
+            .scoped
+            .log_undischargeable(Obligation::ConditionalCompilation { file: file.clone() });
+    }
+    let admission = definitions
+        .scoped
+        .admit_site_discharging(mark, &|obligation| {
+            scope.discharges(analyzer, definitions, file, obligation, proof)
+        });
+    if let SiteAdmission::StableUnderOpenMembership(_) = admission {
+        // The retained answer rests on open membership: record the read, and
+        // with it the typed incompleteness cause, on this request's ledger.
+        definitions.csharp.compilation_membership_completeness();
+    }
+    admission
+}
+
+/// The lexical scope of one reference site: what its type-name lookup crosses
+/// before it reaches a namespace tier.
+struct OpenSiteScope {
+    /// The innermost enclosing namespace, empty for the global namespace.
+    namespace: String,
+    /// Declarations enclosing the site, innermost first: the member, then each
+    /// enclosing type.
+    enclosing: Vec<CodeUnit>,
+    /// The site is written `global::A.B`, which no enclosing tier can shadow.
+    global_qualified: bool,
+}
+
+impl OpenSiteScope {
+    fn at(
+        analyzer: &dyn IAnalyzer,
+        definitions: &CSharpDefinitionProvider<'_>,
+        file: &ProjectFile,
+        source: &str,
+        tree: &Tree,
+        site: &ResolvedReferenceSite,
+    ) -> Option<Self> {
+        let node = csharp_smallest_named_node_covering(
+            definitions,
+            tree.root_node(),
+            site.focus_start_byte,
+            site.focus_end_byte,
+        )?;
+        let range = Range {
+            start_byte: node.start_byte(),
+            end_byte: node.start_byte().saturating_add(1),
+            start_line: 0,
+            end_line: 0,
+        };
+        let enclosing = analyzer
+            .enclosing_code_unit(file, &range)
+            .map(|start| {
+                brokk_bifrost_core::analyzer::usages::common::enclosing_owner_chain(start, |unit| {
+                    analyzer.parent_of(unit)
+                })
+                .collect()
+            })
+            .unwrap_or_default();
+        let mut global_qualified = false;
+        let mut ancestor = Some(node);
+        while let Some(current) = ancestor {
+            if current.kind() == "alias_qualified_name"
+                && current
+                    .child_by_field_name("alias")
+                    .is_some_and(|alias| csharp_node_text(alias, source) == "global")
+            {
+                global_qualified = true;
+                break;
+            }
+            if !matches!(
+                current.kind(),
+                "identifier" | "qualified_name" | "generic_name"
+            ) {
+                break;
+            }
+            ancestor = current.parent();
+        }
+        Some(Self {
+            namespace: graph_support::csharp_enclosing_namespace_path(source, node).join("."),
+            enclosing,
+            global_qualified,
+        })
+    }
+
+    /// Whether a positive proof about the reference's own file discharges
+    /// `obligation`. Everything not recognized here stays undischarged.
+    fn discharges(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        definitions: &CSharpDefinitionProvider<'_>,
+        file: &ProjectFile,
+        obligation: &Obligation,
+        proof: Option<&MemberProof<'_>>,
+    ) -> bool {
+        match obligation {
+            // Every compiled instance of a file contains the file itself.
+            Obligation::CandidateMembership { file: candidate } => candidate == file,
+            Obligation::EnumeratedTypeProbe { fqn } => {
+                self.type_probe_discharged(analyzer, definitions, file, fqn, proof)
+            }
+            Obligation::EnumeratedTypeMembers { type_fq, name } if !name.is_empty() => {
+                self.member_read_discharged(analyzer, definitions, file, type_fq, name, proof)
+            }
+            _ => false,
+        }
+    }
+
+    /// A probe of the declarations named exactly `fqn`.
+    ///
+    /// Absent: only a scope no added declaration can enter, a member body
+    /// (types are not declared in bodies) or a closed enclosing type.
+    /// Present: the declaration is one non-partial type in the reference file,
+    /// found where nothing inner can shadow it (C# type lookup, ECMA-334 7.8.1):
+    /// in the innermost enclosing namespace behind closed enclosing types, or
+    /// through `global::`. A second declaration of the name in the namespace
+    /// would be a duplicate definition.
+    fn type_probe_discharged(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        definitions: &CSharpDefinitionProvider<'_>,
+        file: &ProjectFile,
+        fqn: &str,
+        proof: Option<&MemberProof<'_>>,
+    ) -> bool {
+        let present: Vec<CodeUnit> = definitions
+            .unadmitted_fqn(fqn)
+            .into_iter()
+            .filter(CodeUnit::is_class)
+            .collect();
+        if present.is_empty() {
+            return self.enclosing.iter().enumerate().any(|(index, scope)| {
+                fqn.strip_prefix(scope.fq_name().as_str())
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    .is_some_and(|name| {
+                        self.enclosing_absent_through(analyzer, definitions, file, index, name)
+                    })
+            });
+        }
+        let own: Vec<&CodeUnit> = present
+            .iter()
+            .filter(|unit| unit.source() == file)
+            .collect();
+        let [hit] = own.as_slice() else {
+            return false;
+        };
+        if !csharp_declared_non_partial(definitions, hit) {
+            return false;
+        }
+        let top_level = definitions
+            .parent_of(analyzer, hit)
+            .is_none_or(|parent| !parent.is_class());
+        if !top_level {
+            return false;
+        }
+        let pinned = self.global_qualified
+            || (hit.package_name() == self.namespace
+                && !self.enclosing.is_empty()
+                && self.enclosing_absent_through(
+                    analyzer,
+                    definitions,
+                    file,
+                    self.enclosing.len() - 1,
+                    hit.identifier(),
+                ));
+        if pinned
+            && let Some(proof) = proof
+            && *hit == proof.receiver
+        {
+            proof.pinned_receiver.set(true);
+        }
+        pinned
+    }
+
+    /// `name` is declared by no enclosing scope from the member out to
+    /// `enclosing[last]`: members hold no types, and every enclosing type and
+    /// its base classes are closed and declare no member of that name.
+    fn enclosing_absent_through(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        definitions: &CSharpDefinitionProvider<'_>,
+        file: &ProjectFile,
+        last: usize,
+        name: &str,
+    ) -> bool {
+        self.enclosing[..=last].iter().all(|scope| {
+            if !scope.is_class() {
+                return true;
+            }
+            let Some(chain) = csharp_closed_class_chain(analyzer, definitions, file, scope) else {
+                return false;
+            };
+            chain.iter().all(|class| {
+                csharp_declares_unindexed_member(definitions, class, name) == Some(false)
+                    && definitions
+                        .unadmitted_fqn(&format!("{}.{}", class.fq_name(), name))
+                        .is_empty()
+            })
+        })
+    }
+
+    /// A read of the members of `type_fq` called `name`.
+    ///
+    /// Absent: `type_fq` is an enclosing type of the reference and no closed
+    /// type from the member out to it, nor any base class, declares the name
+    /// ([`Self::enclosing_absent_through`]). Member lookup stops at the type
+    /// that declares one (ECMA-334 12.5), so a closed chain with no member of
+    /// that name cannot gain one from an omitted file.
+    ///
+    /// Present: only own-file members, and the type declares no event or
+    /// delegate the index does not publish. A second member of that name in a
+    /// hidden partial part is a duplicate definition. A method is discharged
+    /// only when its owner is the single declaration of a non-partial static
+    /// class: such a class has no instances, so the read goes through the type
+    /// name, which never considers extension methods, and its overload set is
+    /// the class body.
+    #[allow(clippy::too_many_arguments)]
+    fn member_read_discharged(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        definitions: &CSharpDefinitionProvider<'_>,
+        file: &ProjectFile,
+        type_fq: &str,
+        name: &str,
+        proof: Option<&MemberProof<'_>>,
+    ) -> bool {
+        let found: Vec<CodeUnit> = definitions
+            .csharp
+            .member_candidates_for_owner(type_fq, name)
+            .into_iter()
+            .collect();
+        if found.is_empty() {
+            return self
+                .enclosing
+                .iter()
+                .position(|scope| scope.fq_name() == type_fq)
+                .is_some_and(|index| {
+                    self.enclosing_absent_through(analyzer, definitions, file, index, name)
+                });
+        }
+        if found.iter().any(|member| member.source() != file) {
+            return false;
+        }
+        let declared: Vec<CodeUnit> = definitions
+            .unadmitted_fqn(type_fq)
+            .into_iter()
+            .filter(CodeUnit::is_class)
+            .collect();
+        let owners: Vec<&CodeUnit> = declared
+            .iter()
+            .filter(|unit| unit.source() == file)
+            .collect();
+        if found.iter().any(CodeUnit::is_function)
+            && !(declared.len() == 1
+                && owners.len() == 1
+                && csharp_is_non_partial_static(definitions, owners[0]))
+        {
+            return false;
+        }
+        let discharged = !owners.is_empty()
+            && owners.iter().all(|owner| {
+                csharp_declares_unindexed_member(definitions, owner, name) == Some(false)
+            });
+        if discharged
+            && let Some(proof) = proof
+            && matches!(declared.as_slice(), [owner] if owner == proof.receiver)
+            && found.contains(proof.member)
+            // The method case already proved the single non-partial static
+            // class. A field read also needs its receiver's base chain closed.
+            && (proof.member.is_function()
+                || csharp_closed_class_chain(analyzer, definitions, file, proof.receiver).is_some())
+        {
+            proof.closed_member.set(true);
+        }
+        discharged
+    }
+}
+
+/// Whether `unit` is declared `static` and not `partial`.
+fn csharp_is_non_partial_static(
+    definitions: &CSharpDefinitionProvider<'_>,
+    unit: &CodeUnit,
+) -> bool {
+    with_declaration_node(definitions.csharp, unit, |source, declaration| {
+        declaration.kind() == "class_declaration"
+            && csharp_has_modifier(source, declaration, "static")
+            && !csharp_has_modifier(source, declaration, "partial")
+    })
+    .unwrap_or(false)
+}
+
+/// Whether `unit`'s declaration is syntactically not `partial`.
+fn csharp_declared_non_partial(
+    definitions: &CSharpDefinitionProvider<'_>,
+    unit: &CodeUnit,
+) -> bool {
+    with_declaration_node(definitions.csharp, unit, |source, declaration| {
+        !csharp_has_modifier(source, declaration, "partial")
+    })
+    .unwrap_or(false)
 }
 
 /// Hold an answer to an open compilation inventory (#8822).
@@ -1466,9 +1963,10 @@ enum AdditionStability {
 /// inventory open. It can add a type in any namespace, a member of a `partial`
 /// type, an extension method or a global using. A negative answer stays
 /// `Incomplete`, because an addition can supply the missing declaration. A
-/// resolved answer stays `Resolved` only when
-/// [`csharp_unqualified_call_closed_under_additions`] proves that no addition
-/// can change it. The proof is positive: every other answer is `Incomplete`.
+/// resolved answer passes a sole omitted-directory obligation when membership
+/// admission has certified its closed chain. With complete membership, the
+/// existing unqualified-call proof can discharge the other inventory obligations.
+#[allow(clippy::too_many_arguments)]
 fn hold_to_compilation_inventory(
     analyzer: &dyn IAnalyzer,
     definitions: &CSharpDefinitionProvider<'_>,
@@ -1477,31 +1975,37 @@ fn hold_to_compilation_inventory(
     tree: Option<&Tree>,
     site: &ResolvedReferenceSite,
     mut outcome: DefinitionLookupOutcome,
+    closed_chain: Option<ClosedMembershipChain>,
 ) -> DefinitionLookupOutcome {
-    let inventory = definitions.csharp.compilation_inventory_obligations(file);
-    if inventory.as_ref().is_some_and(Vec::is_empty) {
-        return outcome;
-    }
-    // A failed inventory read proves nothing about additions, so only a read
-    // that names the open obligations can be overcome by the closure proof.
-    let closed = definitions
-        .csharp
-        .compilation_membership_completeness()
-        .cause()
-        .is_none()
-        && inventory.is_some()
-        && outcome.status == DefinitionLookupStatus::Resolved
-        && tree.is_some_and(|tree| {
-            csharp_unqualified_call_closed_under_additions(
-                analyzer,
-                definitions,
-                file,
-                source,
-                tree,
-                site,
-                &outcome,
-            )
-        });
+    let inventory = definitions.csharp.compilation_inventory(file);
+    let closed = inventory.as_ref().is_some_and(|inventory| {
+        if inventory.membership.is_none() && inventory.other_obligations.is_empty() {
+            return true;
+        }
+        if outcome.status != DefinitionLookupStatus::Resolved {
+            return false;
+        }
+        match inventory.membership {
+            Some(CSharpCompilationMembershipOpenCause::DirectoryOmitted) => {
+                closed_chain.is_some()
+                    && inventory.other_obligations.is_empty()
+                    && outcome.definitions.len() == 1
+                    && definitions.observe_cancellation()
+            }
+            None => tree.is_some_and(|tree| {
+                csharp_unqualified_call_closed_under_additions(
+                    analyzer,
+                    definitions,
+                    file,
+                    source,
+                    tree,
+                    site,
+                    &outcome,
+                )
+            }),
+            _ => false,
+        }
+    });
     if closed {
         return outcome;
     }
@@ -1517,7 +2021,7 @@ fn hold_to_compilation_inventory(
         claim: None,
         kind: "csharp_compilation_usings_incomplete".into(),
         message: inventory
-            .map(|obligations| obligations.join("; "))
+            .map(|inventory| inventory.into_obligations().join("; "))
             .unwrap_or_else(|| "C# compilation inventory could not be read".into()),
     });
     outcome
@@ -1707,8 +2211,17 @@ fn csharp_type_is_closed_part(
     file: &ProjectFile,
     unit: &CodeUnit,
 ) -> bool {
-    unit.source().root() == analyzer.project().root()
-        && definitions.partial_type_parts(unit).len() == 1
+    if unit.source().root() != analyzer.project().root() {
+        return false;
+    }
+    if definitions.scoped.open_cause().is_some() {
+        // The index lists only the parts this compilation knows, so a single
+        // listed part does not close a partial type while membership is open:
+        // `partial` is read from the declaration. Every compiled instance of
+        // the reference file contains the file itself.
+        return unit.source() == file && csharp_declared_non_partial(definitions, unit);
+    }
+    definitions.partial_type_parts(unit).len() == 1
         && definitions
             .csharp
             .compilation_visibility(file, unit.source())
@@ -1805,6 +2318,7 @@ fn resolve_csharp_reference(
     tree: Option<&Tree>,
     site: &ResolvedReferenceSite,
     preserve_using_alias: bool,
+    proof_receiver: &mut Option<CodeUnit>,
 ) -> DefinitionLookupOutcome {
     let Some(csharp) = resolve_analyzer::<CSharpAnalyzer>(analyzer) else {
         return no_definition("csharp_analyzer_unavailable", "C# analyzer is unavailable");
@@ -2077,6 +2591,11 @@ fn resolve_csharp_reference(
                 arity,
                 explicit_generic_arity,
             );
+            if let ([owner], [target]) = (owners.as_slice(), outcome.definitions.as_slice())
+                && (target.is_field() || (target.is_function() && receiver_types.type_qualifier))
+            {
+                *proof_receiver = Some(owner.clone());
+            }
             // #1477: an extension candidate stays unattributed. The seam below
             // admits a method by matching its declared receiver spelling
             // against a *set* of compatible receiver type names -- the
@@ -2350,6 +2869,7 @@ fn resolve_csharp_reference(
                 source,
                 tree.root_node(),
                 identifier,
+                proof_receiver,
             ) {
                 return outcome;
             }
@@ -5190,6 +5710,7 @@ fn csharp_object_initializer_label_outcome(
     source: &str,
     root: Node<'_>,
     label: Node<'_>,
+    proof_receiver: &mut Option<CodeUnit>,
 ) -> Option<DefinitionLookupOutcome> {
     let initializer = csharp_object_initializer_for_label(label)?;
     let member = csharp_node_text(label, source);
@@ -5239,15 +5760,25 @@ fn csharp_object_initializer_label_outcome(
             ),
         ));
     }
+    let receiver = match (&resolved.target, resolved.owners.as_slice()) {
+        (CSharpInitializerOwnerTarget::WrittenType(_), [owner]) => Some(owner.clone()),
+        _ => None,
+    };
+    let outcome = csharp_initializer_member_outcome(
+        analyzer,
+        token,
+        definitions,
+        resolved.owners,
+        member,
+        resolved.target.text(),
+    );
+    if outcome.as_ref().is_some_and(
+        |outcome| matches!(outcome.definitions.as_slice(), [member] if member.is_field()),
+    ) {
+        *proof_receiver = receiver;
+    }
     Some(
-        csharp_initializer_member_outcome(
-            analyzer,
-            token,
-            definitions,
-            resolved.owners,
-            member,
-            resolved.target.text(),
-        )
+        outcome
         .unwrap_or_else(|| match &resolved.target {
             CSharpInitializerOwnerTarget::WrittenType(type_name) => no_definition(
                 "unresolved_object_initializer_owner",
@@ -5997,12 +6528,26 @@ struct CSharpReceiverProgram<'tree> {
 struct CSharpReceiverTypes {
     units: Vec<CodeUnit>,
     fq_names: Vec<String>,
+    /// The lookup resolved the entire receiver as a type name.
+    type_qualifier: bool,
 }
 
 impl CSharpReceiverTypes {
     fn from_units(units: Vec<CodeUnit>) -> Self {
         let fq_names = units.iter().map(CodeUnit::fq_name).collect();
-        Self { units, fq_names }.normalized()
+        Self {
+            units,
+            fq_names,
+            type_qualifier: false,
+        }
+        .normalized()
+    }
+
+    fn from_type_qualifier(units: Vec<CodeUnit>) -> Self {
+        Self {
+            type_qualifier: true,
+            ..Self::from_units(units)
+        }
     }
 
     fn push_fq_name(&mut self, definitions: &CSharpDefinitionProvider<'_>, fqn: String) {
@@ -6141,6 +6686,9 @@ fn csharp_receiver_types(
         return CSharpReceiverTypes::default();
     }
 
+    if !program.transitions.is_empty() {
+        receiver_types.type_qualifier = false;
+    }
     let mut first_transition = 0usize;
     if receiver_types.units.is_empty()
         && !csharp_receiver_base_is_shadowed(csharp, token, definitions, file, source, root, base)
@@ -6157,7 +6705,7 @@ fn csharp_receiver_types(
             &expression_type,
         );
         if !direct_types.is_empty() {
-            return CSharpReceiverTypes::from_units(direct_types);
+            return CSharpReceiverTypes::from_type_qualifier(direct_types);
         }
 
         for (index, transition) in program.transitions.iter().enumerate() {
@@ -6668,14 +7216,15 @@ fn csharp_receiver_base_types(
                     name,
                 );
                 if receiver_types.units.is_empty() && receiver_types.fq_names.is_empty() {
-                    receiver_types =
-                        CSharpReceiverTypes::from_units(csharp_logical_visible_type_candidates(
+                    receiver_types = CSharpReceiverTypes::from_type_qualifier(
+                        csharp_logical_visible_type_candidates(
                             definitions,
                             file,
                             source,
                             receiver,
                             name,
-                        ));
+                        ),
+                    );
                 }
                 receiver_types
             }
@@ -6699,7 +7248,7 @@ fn csharp_receiver_base_types(
                 .collect(),
         ),
         "qualified_name" | "alias_qualified_name" | "generic_name" => {
-            CSharpReceiverTypes::from_units(csharp_logical_visible_type_candidates(
+            CSharpReceiverTypes::from_type_qualifier(csharp_logical_visible_type_candidates(
                 definitions,
                 file,
                 source,
@@ -7793,7 +8342,7 @@ pub(crate) fn csharp_call_reference_candidate(node: Node<'_>) -> bool {
 pub(crate) fn resolve_definition_dispatch<'a>(
     analyzer: &'a dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
     token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
-    _context: &mut brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionBatchContext<
+    context: &mut brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionBatchContext<
         'a,
         '_,
     >,
@@ -7814,7 +8363,18 @@ pub(crate) fn resolve_definition_dispatch<'a>(
     let outcome = resolve_analyzer::<CSharpAnalyzer>(analyzer).map_or_else(
         || no_definition("csharp_analyzer_unavailable", "C# analyzer is unavailable"),
         |csharp_analyzer| {
-            let definitions = CSharpDefinitionProvider::new(csharp_analyzer, &request.file);
+            let mut definitions =
+                CSharpDefinitionProvider::for_resolution(csharp_analyzer, &request.file);
+            if definitions.scoped.open_cause().is_some() {
+                // The batch pins one source snapshot per file. Share the
+                // exact-source check and conditional result across its sites.
+                definitions.conditional_compilation = Some(
+                    context
+                        .language_state::<HashMap<ProjectFile, OnceCell<bool>>>()
+                        .entry(request.file.clone())
+                        .or_default(),
+                );
+            }
             let resolution = resolve_csharp(
                 analyzer,
                 token,
@@ -7866,6 +8426,701 @@ mod tests {
             .into_iter()
             .next()
             .expect("an analyzed file")
+    }
+
+    /// Resolve `StartInfo` from the parameter in `Caller.cs` under open
+    /// membership (a symlinked project the listing omitted), with `extra`
+    /// files beside it. Returns the answer and the obligations it logged.
+    #[cfg(unix)]
+    fn open_membership_type_walk(
+        caller: &str,
+        extra: &[(&str, &str)],
+    ) -> (graph_support::VisibleTypes, Vec<Obligation>) {
+        use brokk_bifrost_core::analyzer::capabilities::CSharpCompilationMembershipOpenCause;
+        use brokk_bifrost_core::analyzer::project::TestProject;
+
+        const PROJECT: &str = "<Project Sdk=\"Microsoft.NET.Sdk\" />";
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("workspace");
+        std::fs::create_dir_all(root.join("App")).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("App/App.csproj"), PROJECT).unwrap();
+        std::fs::write(root.join("App/Caller.cs"), caller).unwrap();
+        for (name, text) in extra {
+            std::fs::write(root.join("App").join(name), text).unwrap();
+        }
+        let hidden = fixture.path().join("omitted-project");
+        std::fs::create_dir(&hidden).unwrap();
+        std::fs::write(hidden.join("Hidden.csproj"), PROJECT).unwrap();
+        std::os::unix::fs::symlink(&hidden, root.join("Hidden")).unwrap();
+        let analyzer = CSharpAnalyzer::new(Arc::new(TestProject::new(&root, Language::CSharp)));
+        assert_eq!(
+            analyzer.compilation_membership_completeness().cause(),
+            Some(CSharpCompilationMembershipOpenCause::DirectoryOmitted)
+        );
+        let file = ProjectFile::new(&root, "App/Caller.cs");
+        let tree = parse_csharp_tree(caller).expect("C# tree");
+        let start = caller.find("StartInfo info").expect("parameter type");
+        let node = tree
+            .root_node()
+            .named_descendant_for_byte_range(start, start + "StartInfo".len())
+            .expect("type node");
+        let definitions = CSharpDefinitionProvider::for_resolution(&analyzer, &file);
+        let context =
+            graph_support::CSharpLookupContext::at(caller, node, || true).expect("lookup context");
+        let types = definitions
+            .visible_type_declarations_in(&file, "StartInfo", &context)
+            .expect("unbounded lookup");
+        (types, definitions.scoped.obligations())
+    }
+
+    /// Whether the open-membership proof discharges the member read of
+    /// `name` on `type_fq`, for the reference at `needle`'s `focus` in `source`
+    /// (one file, `Demo.cs`, plus `extra` files).
+    fn member_read_verdict(
+        source: &str,
+        extra: &[(&str, &str)],
+        needle: &str,
+        focus: &str,
+        type_fq: &str,
+        name: &str,
+    ) -> bool {
+        let mut files = vec![("Demo.cs", source)];
+        files.extend_from_slice(extra);
+        let fixture = AnalyzerFixture::new_for_language(Language::CSharp, &files);
+        let analyzer = fixture.analyzer.analyzer();
+        let csharp = resolve_analyzer::<CSharpAnalyzer>(analyzer).expect("C# analyzer");
+        let file = ProjectFile::new(fixture.project_root(), "Demo.cs");
+        let tree = parse_csharp_tree(source).expect("C# tree");
+        let start = source.find(needle).expect("needle") + needle.find(focus).expect("focus");
+        let end = start + focus.len();
+        let site = ResolvedReferenceSite {
+            path: rel_path_string(&file),
+            text: focus.to_string(),
+            range: Range {
+                start_byte: start,
+                end_byte: end,
+                start_line: 0,
+                end_line: 0,
+            },
+            focus_start_byte: start,
+            focus_end_byte: end,
+        };
+        let definitions = CSharpDefinitionProvider::for_resolution(csharp, &file);
+        let scope = OpenSiteScope::at(analyzer, &definitions, &file, source, &tree, &site)
+            .expect("site scope");
+        scope.discharges(
+            analyzer,
+            &definitions,
+            &file,
+            &Obligation::EnumeratedTypeMembers {
+                type_fq: type_fq.to_owned(),
+                name: name.to_owned(),
+            },
+            None,
+        )
+    }
+
+    #[test]
+    #[hardwon(
+        "#13133: an absent member of a closed enclosing class, and a static method of a closed static class, were never discharged"
+    )]
+    fn member_read_discharge_proves_closed_own_file_absence_and_static_methods() {
+        const SOURCE: &str = "namespace Demo {
+    public static class Input { public static string source() { return \"\"; } }
+    public sealed class Holder { public void Run() { Input.source(); } }
+}";
+        let verdict = |source: &str, extra: &[(&str, &str)], type_fq: &str, name: &str| {
+            member_read_verdict(source, extra, "Input.source()", "source", type_fq, name)
+        };
+        // Absent: `Input` is no member of the sealed, non-partial `Holder`.
+        assert!(verdict(SOURCE, &[], "Demo.Holder", "Input"));
+        // Present: the single static class declares the method.
+        assert!(verdict(SOURCE, &[], "Demo.Input", "source"));
+
+        // A partial enclosing class could gain an `Input` member elsewhere.
+        let partial = SOURCE.replace("public sealed class Holder", "public partial class Holder");
+        assert!(!verdict(&partial, &[], "Demo.Holder", "Input"));
+        // An open base can declare an `Input` member.
+        let open_base = SOURCE.replace(
+            "public sealed class Holder",
+            "public class Holder : Missing.Base",
+        );
+        assert!(!verdict(&open_base, &[], "Demo.Holder", "Input"));
+        // A partial static class, or an instance class, keeps its method open.
+        let partial_static = SOURCE.replace(
+            "public static class Input",
+            "public static partial class Input",
+        );
+        assert!(!verdict(&partial_static, &[], "Demo.Input", "source"));
+        let instance = SOURCE.replace("public static class Input", "public class Input");
+        assert!(!verdict(&instance, &[], "Demo.Input", "source"));
+        // A same-name declaration in another file is a foreign declaration.
+        let foreign = [(
+            "Other.cs",
+            "namespace Demo { public static class Input { public static string source() { return \"\"; } } }",
+        )];
+        assert!(!verdict(SOURCE, &foreign, "Demo.Input", "source"));
+    }
+
+    #[cfg(unix)]
+    fn with_omitted_directory<T>(
+        source: &str,
+        project: &str,
+        extra: &[(&str, &str)],
+        check: impl FnOnce(&CSharpAnalyzer, &ProjectFile) -> T,
+    ) -> T {
+        use brokk_bifrost_core::analyzer::project::TestProject;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("workspace");
+        std::fs::create_dir_all(root.join("App")).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("App/App.csproj"), project).unwrap();
+        std::fs::write(root.join("App/Caller.cs"), source).unwrap();
+        for (name, text) in extra {
+            std::fs::write(root.join("App").join(name), text).unwrap();
+        }
+        let omitted = fixture.path().join("omitted");
+        std::fs::create_dir(&omitted).unwrap();
+        std::os::unix::fs::symlink(&omitted, root.join("Omitted")).unwrap();
+        let analyzer = CSharpAnalyzer::new(Arc::new(TestProject::new(&root, Language::CSharp)));
+        assert_eq!(
+            analyzer.compilation_membership_completeness().cause(),
+            Some(CSharpCompilationMembershipOpenCause::DirectoryOmitted)
+        );
+        check(&analyzer, &ProjectFile::new(&root, "App/Caller.cs"))
+    }
+
+    #[cfg(unix)]
+    fn inventory_reference_site(
+        file: &ProjectFile,
+        source: &str,
+        needle: &str,
+        focus: &str,
+    ) -> ResolvedReferenceSite {
+        let start = source.find(needle).unwrap() + needle.find(focus).unwrap();
+        ResolvedReferenceSite {
+            path: rel_path_string(file),
+            text: focus.to_owned(),
+            range: Range {
+                start_byte: start,
+                end_byte: start + focus.len(),
+                start_line: 0,
+                end_line: 0,
+            },
+            focus_start_byte: start,
+            focus_end_byte: start + focus.len(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn inventory_hold_at(
+        source: &str,
+        needle: &str,
+        focus: &str,
+        project: &str,
+        extra: &[(&str, &str)],
+    ) -> DefinitionLookupOutcome {
+        with_omitted_directory(source, project, extra, |analyzer, file| {
+            let scope = AnalyzerQueryScope::new(analyzer);
+            let site = inventory_reference_site(file, source, needle, focus);
+            let tree = parse_csharp_tree(source).unwrap();
+            let definitions = CSharpDefinitionProvider::for_resolution(analyzer, file);
+            resolve_csharp_in_session(
+                analyzer,
+                scope.token(),
+                &definitions,
+                file,
+                source,
+                Some(&tree),
+                &site,
+                false,
+            )
+        })
+    }
+
+    #[cfg(unix)]
+    mod inventory_hold {
+        use super::*;
+
+        const PROJECT: &str = "<Project Sdk=\"Microsoft.NET.Sdk\" />";
+        const CLOSED: &str = "namespace Demo {
+            public class Target { public int Value { get; set; } }
+            public static class Input { public static int Read() => 1; }
+            class Caller { void Run(Target t) { t.Value = Input.Read(); } }
+        }";
+
+        fn assert_held(
+            source: &str,
+            needle: &str,
+            focus: &str,
+            project: &str,
+            extra: &[(&str, &str)],
+        ) {
+            let outcome = inventory_hold_at(source, needle, focus, project, extra);
+            assert_inventory_held(&outcome);
+        }
+
+        fn assert_inventory_held(outcome: &DefinitionLookupOutcome) {
+            assert_eq!(
+                outcome.status,
+                DefinitionLookupStatus::Incomplete,
+                "{outcome:?}"
+            );
+            assert!(
+                outcome
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.kind == "csharp_compilation_usings_incomplete"),
+                "{outcome:?}"
+            );
+        }
+
+        #[test]
+        fn closed_members_pass() {
+            for (needle, focus, target) in [
+                ("t.Value", "Value", "Demo.Target.Value"),
+                ("Input.Read()", "Read", "Demo.Input.Read"),
+            ] {
+                let outcome = inventory_hold_at(CLOSED, needle, focus, PROJECT, &[]);
+                assert_eq!(
+                    outcome.status,
+                    DefinitionLookupStatus::Resolved,
+                    "{outcome:?}"
+                );
+                assert!(
+                    matches!(outcome.definitions.as_slice(), [unit] if unit.fq_name() == target),
+                    "{outcome:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn partial_receiver_is_held() {
+            let source = CLOSED.replace("class Target", "partial class Target");
+            assert_held(&source, "t.Value", "Value", PROJECT, &[]);
+        }
+
+        #[test]
+        fn open_receiver_chain_is_held() {
+            let source = CLOSED.replace("class Target", "class Target : Missing.Base");
+            assert_held(&source, "t.Value", "Value", PROJECT, &[]);
+        }
+
+        #[test]
+        fn foreign_candidate_is_held() {
+            let source =
+                CLOSED.replace("public class Target { public int Value { get; set; } }", "");
+            assert_held(
+                &source,
+                "t.Value",
+                "Value",
+                PROJECT,
+                &[(
+                    "Target.cs",
+                    "namespace Demo { public class Target { public int Value { get; set; } } }",
+                )],
+            );
+        }
+
+        #[test]
+        fn withdrawn_outer_tier_is_held() {
+            let source = "public class Target { public int Value { get; set; } }
+                namespace Demo { class Caller { void Run(Target t) { t.Value = 1; } } }";
+            assert_held(source, "t.Value", "Value", PROJECT, &[]);
+        }
+
+        #[test]
+        fn instance_method_is_held() {
+            let source = CLOSED
+                .replace("int Value { get; set; }", "int Read() => 1;")
+                .replace("t.Value = Input.Read();", "t.Read();");
+            assert_held(&source, "t.Read()", "Read", PROJECT, &[]);
+        }
+
+        #[test]
+        fn unqualified_method_is_held() {
+            let source = CLOSED.replace(
+                "public static int Read() => 1;",
+                "public static int Read() => 1; public static int Again() => Read();",
+            );
+            assert_held(&source, "=> Read()", "Read", PROJECT, &[]);
+        }
+
+        #[test]
+        fn negative_answer_is_held() {
+            let source = CLOSED.replace("t.Value", "t.Missing");
+            assert_held(&source, "t.Missing", "Missing", PROJECT, &[]);
+        }
+
+        #[test]
+        fn missing_import_is_held() {
+            assert_held(
+                CLOSED,
+                "t.Value",
+                "Value",
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><Import Project=\"Missing.props\" /></Project>",
+                &[],
+            );
+        }
+
+        #[test]
+        fn conditional_answer_is_held() {
+            let source = CLOSED.replace("class Caller", "\n#if OMIT\n#endif\nclass Caller");
+            assert_held(&source, "t.Value", "Value", PROJECT, &[]);
+        }
+
+        #[test]
+        #[hardwon(
+            "fbdecf659297+8ca15d1ab9a1: eager memo initialization checked prepared syntax even when no tree could reach admission"
+        )]
+        fn conditional_compilation_memo_replays_the_hold_within_one_file_batch() {
+            use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+                DefinitionBatchContext, DefinitionLookupRequest,
+            };
+            use std::ops::ControlFlow;
+
+            let conditional = CLOSED.replace("class Caller", "\n#if OMIT\n#endif\nclass Caller");
+            for (text, conditional) in [(CLOSED, false), (conditional.as_str(), true)] {
+                with_omitted_directory(text, PROJECT, &[], |analyzer, file| {
+                    let scope = AnalyzerQueryScope::new(analyzer);
+                    let mut batch = DefinitionBatchContext::new(analyzer, scope.token());
+                    let source = batch.source(file).unwrap();
+                    let tree = parse_csharp_tree(&source);
+                    assert!(tree.is_some());
+
+                    for (needle, focus, site_tree) in [
+                        ("t.Value", "Value", &None),
+                        ("t.Value", "Value", &tree),
+                        ("Input.Read()", "Read", &tree),
+                    ] {
+                        let site = inventory_reference_site(file, &source, needle, focus);
+                        let request = DefinitionLookupRequest {
+                            file: file.clone(),
+                            line: None,
+                            column: None,
+                            start_byte: Some(site.focus_start_byte),
+                            end_byte: Some(site.focus_end_byte),
+                        };
+                        let ControlFlow::Continue(resolution) = resolve_definition_dispatch(
+                            analyzer,
+                            scope.token(),
+                            &mut batch,
+                            &request,
+                            &source,
+                            site_tree,
+                            &site,
+                            None,
+                            None,
+                            None,
+                        ) else {
+                            panic!("expected the C# definition outcome");
+                        };
+                        let cached = batch
+                            .language_state_ref::<HashMap<ProjectFile, OnceCell<bool>>>()[file]
+                            .get()
+                            .copied();
+                        if site_tree.is_none() {
+                            assert_eq!(
+                                cached, None,
+                                "a site without a tree must leave the cell empty"
+                            );
+                            continue;
+                        }
+                        // This is the cell the next site borrows for the same pinned source.
+                        assert_eq!(cached, Some(conditional));
+                        let outcome = resolution.outcome;
+                        if conditional {
+                            assert_inventory_held(&outcome);
+                        } else {
+                            // A ConditionalCompilation obligation cannot be discharged.
+                            // A resolved answer proves this site did not log it.
+                            assert_eq!(
+                                outcome.status,
+                                DefinitionLookupStatus::Resolved,
+                                "{outcome:?}"
+                            );
+                        }
+                    }
+                });
+            }
+        }
+
+        #[test]
+        fn qualified_receiver_is_held() {
+            let source = CLOSED.replace("Run(Target t)", "Run(Demo.Target t)");
+            assert_held(&source, "t.Value", "Value", PROJECT, &[]);
+        }
+
+        #[test]
+        fn zero_definitions_are_held() {
+            assert_cardinality_is_held(false);
+        }
+
+        #[test]
+        fn multiple_definitions_are_held() {
+            assert_cardinality_is_held(true);
+        }
+
+        fn assert_cardinality_is_held(multiple: bool) {
+            with_omitted_directory(CLOSED, PROJECT, &[], |analyzer, file| {
+                let definitions = CSharpDefinitionProvider::for_resolution(analyzer, file);
+                let site = ResolvedReferenceSite {
+                    path: rel_path_string(file),
+                    text: "Value".into(),
+                    range: Range {
+                        start_byte: 0,
+                        end_byte: 0,
+                        start_line: 0,
+                        end_line: 0,
+                    },
+                    focus_start_byte: 0,
+                    focus_end_byte: 0,
+                };
+                let mut outcome = no_definition("test", "test");
+                outcome.status = DefinitionLookupStatus::Resolved;
+                if multiple {
+                    outcome.definitions = definitions.unadmitted_fqn("Demo.Target.Value");
+                    let [member] = outcome.definitions.as_slice() else {
+                        panic!("expected the control member: {outcome:?}");
+                    };
+                    outcome.definitions.push(member.clone());
+                }
+                let held = hold_to_compilation_inventory(
+                    analyzer,
+                    &definitions,
+                    file,
+                    CLOSED,
+                    None,
+                    &site,
+                    outcome,
+                    Some(ClosedMembershipChain),
+                );
+                assert_eq!(held.status, DefinitionLookupStatus::Incomplete, "{held:?}");
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#13133: under open membership the own-file hit was unresolved, so the walk logged an undischargeable bare outer-tier probe"
+    )]
+    fn open_membership_own_file_hit_ends_the_walk_before_the_global_tier() {
+        const OWN: &str =
+            "namespace Probe { class StartInfo {} class Setters { void Run(StartInfo info) {} } }";
+        let bare_probe = Obligation::EnumeratedTypeProbe {
+            fqn: "StartInfo".to_owned(),
+        };
+        let is_candidate =
+            |obligation: &Obligation| matches!(obligation, Obligation::CandidateMembership { .. });
+
+        let (types, obligations) = open_membership_type_walk(OWN, &[]);
+        assert_eq!(
+            types
+                .declarations
+                .iter()
+                .map(CodeUnit::fq_name)
+                .collect::<Vec<_>>(),
+            ["Probe.StartInfo"]
+        );
+        assert!(types.unproven.is_empty(), "{types:?}");
+        assert!(!obligations.contains(&bare_probe), "{obligations:?}");
+
+        // A partial own-file type is still not proved: an omitted file could
+        // add a part, so admission keeps its candidate-membership doubt.
+        let partial = OWN.replace("class StartInfo", "partial class StartInfo");
+        let (_, obligations) = open_membership_type_walk(&partial, &[]);
+        assert!(!obligations.contains(&bare_probe), "{obligations:?}");
+        assert!(obligations.iter().any(is_candidate), "{obligations:?}");
+
+        // A same-name declaration in another file is not the reference file's
+        // own: it stays unresolved and travels with the answer.
+        let (types, _) = open_membership_type_walk(
+            OWN,
+            &[("Other.cs", "namespace Probe { class StartInfo {} }")],
+        );
+        assert_eq!(types.unproven.len(), 1, "{types:?}");
+        assert_eq!(
+            types.unproven[0].source().rel_path().to_string_lossy(),
+            "App/Other.cs"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#13133: an open-membership base proof reentered its locked obligation log")]
+    fn open_membership_base_proof_preserves_reentrant_reads() {
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+            DefinitionLookupRequest, resolve_definition_batch,
+        };
+        use brokk_bifrost_analysis::analyzer::{
+            FactSubject, LookupQuestion, QueryReadIncomplete, ReadKey, WorkspaceFactFamily,
+            capture_query_reads,
+        };
+        use brokk_bifrost_core::analyzer::capabilities::CSharpCompilationMembershipOpenCause;
+        use brokk_bifrost_core::analyzer::project::TestProject;
+        use std::sync::Arc;
+
+        const SOURCE: &str = r#"
+namespace Bases { public class Base {} }
+namespace Demo {
+    using Bases;
+    public class Target {}
+    public class Derived : Base {
+        object Pick() { return typeof(Target); }
+    }
+}
+namespace Demo {
+    public class Plain {
+        object Pick() { return typeof(global::Demo.Target); }
+    }
+}
+"#;
+        const PROJECT: &str = "<Project Sdk=\"Microsoft.NET.Sdk\" />";
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("workspace");
+        std::fs::create_dir_all(root.join("App")).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("App/App.csproj"), PROJECT).unwrap();
+        std::fs::write(root.join("App/Caller.cs"), SOURCE).unwrap();
+        let file = ProjectFile::new(&root, "App/Caller.cs");
+
+        // The complete case proves that the non-base positive selects a real
+        // declaration. The symlinked project then opens membership through the
+        // actual listing, without manufacturing a cause on the source view.
+        for open in [false, true] {
+            if open {
+                let hidden = fixture.path().join("omitted-project");
+                std::fs::create_dir(&hidden).unwrap();
+                std::fs::write(hidden.join("Hidden.csproj"), PROJECT).unwrap();
+                std::os::unix::fs::symlink(&hidden, root.join("Hidden")).unwrap();
+            }
+            let analyzer = CSharpAnalyzer::new(Arc::new(TestProject::new(&root, Language::CSharp)));
+            assert_eq!(
+                analyzer.compilation_membership_completeness().cause(),
+                open.then_some(CSharpCompilationMembershipOpenCause::DirectoryOmitted)
+            );
+            for (needle, has_base) in [
+                ("typeof(global::Demo.Target)", false),
+                ("typeof(Target)", true),
+            ] {
+                // This selects a known fixture location; the public resolver
+                // parses and resolves the actual reference.
+                let start = SOURCE.find(needle).unwrap() + needle.find("Target").unwrap();
+                for attempt in 0..2 {
+                    let namespace_builds_before =
+                        analyzer.visible_type_store_build_counts_for_test().0;
+                    let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+                    let (outcomes, reads) = capture_query_reads(&analyzer, || {
+                        resolve_definition_batch(
+                            &analyzer,
+                            scope.token(),
+                            vec![DefinitionLookupRequest {
+                                file: file.clone(),
+                                line: None,
+                                column: None,
+                                start_byte: Some(start),
+                                end_byte: Some(start + "Target".len()),
+                            }],
+                        )
+                    });
+                    let [outcome] = outcomes.as_slice() else {
+                        panic!("one public definition answer: {outcomes:#?}");
+                    };
+                    assert!(
+                        outcome
+                            .definitions
+                            .iter()
+                            .any(|unit| unit.fq_name() == "Demo.Target")
+                            || outcome
+                                .selected_sites
+                                .iter()
+                                .any(|site| site.code_unit.fq_name() == "Demo.Target"),
+                        "the control must select the fixture declaration: {outcome:#?}"
+                    );
+                    assert_eq!(
+                        outcome.status,
+                        if open {
+                            DefinitionLookupStatus::Incomplete
+                        } else {
+                            DefinitionLookupStatus::Resolved
+                        },
+                        "open={open}, has_base={has_base}, attempt={attempt}: {outcome:#?}"
+                    );
+                    if open {
+                        assert_eq!(
+                            outcome.diagnostics.iter().any(|diagnostic| {
+                                diagnostic.kind == "csharp_compilation_membership_unproven"
+                            }),
+                            has_base,
+                            "only the base proof appends obligations: {outcome:#?}"
+                        );
+                        // S1's independent inventory hold is still in force,
+                        // even for the membership-stable non-base control.
+                        assert!(
+                            outcome.diagnostics.iter().any(|diagnostic| {
+                                diagnostic.kind == "csharp_compilation_usings_incomplete"
+                            }),
+                            "{outcome:#?}"
+                        );
+                        let causes = scope.captured_read_incompleteness();
+                        assert!(
+                            causes.iter().any(|cause| matches!(
+                                cause.base_cause(),
+                                QueryReadIncomplete::SemanticEvidenceUnavailable(reason)
+                                    if reason.starts_with("C# compilation membership is open:")
+                            )),
+                            "typed membership cause must survive: {causes:#?}"
+                        );
+                    }
+                    let keys = reads.keys();
+                    assert!(
+                        keys.iter().any(|key| matches!(
+                            key,
+                            ReadKey::Lookup {
+                                question: LookupQuestion::WorkspaceFact {
+                                    family:
+                                        WorkspaceFactFamily::CSharpCompilationMembershipCompleteness,
+                                    language: Language::CSharp,
+                                    subject: FactSubject::Whole,
+                                },
+                                ..
+                            }
+                        )),
+                        "membership authority must remain recorded: {keys:#?}"
+                    );
+                    assert!(
+                        keys.iter().any(|key| matches!(
+                            key,
+                            ReadKey::File { rel_path, .. } if rel_path.as_ref() == "App/Caller.cs"
+                        )),
+                        "source proof must remain recorded: {keys:#?}"
+                    );
+                    if open && has_base {
+                        // The same-file base is reached through a using. Its
+                        // proof probes the namespace through log_namespace,
+                        // appending evidence rather than proving itself. The
+                        // namespace memo records its C# source scope on both
+                        // builds and hits. Only a store probe adds index keys.
+                        let namespace_scope =
+                            analyzer.workspace_scope_read_key(&[Language::CSharp]);
+                        assert!(
+                            keys.contains(&namespace_scope),
+                            "base namespace authority must remain recorded on attempt {attempt}: {keys:#?}"
+                        );
+                        if attempt == 0 {
+                            assert!(
+                                analyzer.visible_type_store_build_counts_for_test().0
+                                    > namespace_builds_before,
+                                "the initial base proof must reach namespace resolution"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -7980,7 +9235,7 @@ using Mark = Tools.MarkerAttribute;
                     focus_start_byte: start_byte,
                     focus_end_byte: end_byte,
                 };
-                let definitions = CSharpDefinitionProvider::new(csharp, &file);
+                let definitions = CSharpDefinitionProvider::for_resolution(csharp, &file);
                 let unbounded = resolve_csharp(
                     analyzer,
                     token,
@@ -8169,7 +9424,7 @@ namespace Tools {
                 focus_start_byte: start_byte,
                 focus_end_byte: end_byte,
             };
-            let definitions = CSharpDefinitionProvider::new(csharp, &file);
+            let definitions = CSharpDefinitionProvider::for_resolution(csharp, &file);
             let unbounded = resolve_csharp(
                 analyzer,
                 token,
@@ -8409,7 +9664,7 @@ class Consumer {
                     focus_start_byte: start_byte,
                     focus_end_byte: end_byte,
                 };
-                let definitions = CSharpDefinitionProvider::new(csharp, &file);
+                let definitions = CSharpDefinitionProvider::for_resolution(csharp, &file);
                 let unbounded = resolve_csharp(
                     analyzer,
                     token,
@@ -8555,7 +9810,7 @@ class Runner {
                 focus_start_byte: start_byte,
                 focus_end_byte: end_byte,
             };
-            let definitions = CSharpDefinitionProvider::new(csharp, &file);
+            let definitions = CSharpDefinitionProvider::for_resolution(csharp, &file);
             let unbounded = resolve_csharp(
                 analyzer,
                 token,
@@ -8693,7 +9948,7 @@ class Runner {
             focus_start_byte: start_byte,
             focus_end_byte: start_byte + name.len(),
         };
-        let definitions = CSharpDefinitionProvider::new(csharp, &file);
+        let definitions = CSharpDefinitionProvider::for_resolution(csharp, &file);
         let outcome = resolve_csharp(
             analyzer,
             token,
@@ -9317,7 +10572,7 @@ class Runner {
             focus_start_byte: start_byte,
             focus_end_byte: start_byte + name.len(),
         };
-        let definitions = CSharpDefinitionProvider::new(csharp, &file);
+        let definitions = CSharpDefinitionProvider::for_resolution(csharp, &file);
         let outcome = resolve_csharp(
             analyzer,
             token,
@@ -9353,7 +10608,7 @@ class Runner {
             csharp.get_ancestors(&unit);
         }
         for _ in 0..2 {
-            let warm_definitions = CSharpDefinitionProvider::new(csharp, &file);
+            let warm_definitions = CSharpDefinitionProvider::for_resolution(csharp, &file);
             let warm = resolve_csharp(
                 analyzer,
                 token,
@@ -9699,7 +10954,7 @@ class Runner {
         };
         let mut results = Vec::new();
         for pass in 0..2 {
-            let definitions = CSharpDefinitionProvider::new(csharp, &file);
+            let definitions = CSharpDefinitionProvider::for_resolution(csharp, &file);
             let unbounded = resolve_csharp(
                 analyzer,
                 token,
@@ -9799,7 +11054,7 @@ class Runner {
                 focus_end_byte: start_byte + 3,
             };
             for pass in ["cold", "warm"] {
-                let definitions = CSharpDefinitionProvider::new(csharp, &file);
+                let definitions = CSharpDefinitionProvider::for_resolution(csharp, &file);
                 let unbounded = resolve_csharp(
                     analyzer,
                     token,
@@ -9861,7 +11116,7 @@ class Runner {
         };
         let mut results = Vec::new();
         for pass in 0..2 {
-            let definitions = CSharpDefinitionProvider::new(csharp, &file);
+            let definitions = CSharpDefinitionProvider::for_resolution(csharp, &file);
             let u = resolve_csharp(
                 analyzer,
                 token,
@@ -10097,7 +11352,7 @@ class Runner {
                 focus_end_byte: start_byte + 4,
             };
             for pass in ["cold", "warm"] {
-                let definitions = CSharpDefinitionProvider::new(csharp, &file);
+                let definitions = CSharpDefinitionProvider::for_resolution(csharp, &file);
                 let unbounded = resolve_csharp(
                     analyzer,
                     token,
@@ -10558,7 +11813,7 @@ namespace Demo
             focus_end_byte: start_byte + name.len(),
         };
         let answers = || {
-            let definitions = CSharpDefinitionProvider::new(csharp, &file);
+            let definitions = CSharpDefinitionProvider::for_resolution(csharp, &file);
             let unbounded = resolve_csharp(
                 analyzer,
                 token,

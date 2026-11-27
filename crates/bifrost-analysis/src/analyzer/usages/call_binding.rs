@@ -361,6 +361,12 @@ pub enum CallReceiverBinding {
     /// receiver slot. The row exists and states that, because a silent absence
     /// would read as "this call has no receiver".
     Unestablished { range: Range },
+    /// A syntactic function call (such as Rust UFCS `Type::method(&mut x, a)`
+    /// or `Trait::method(x, a)`, or a Go method expression) targeting a callee
+    /// whose declared layout has a receiver slot: the first written positional
+    /// actual fills the receiver slot, and remaining positional actuals shift
+    /// by one.
+    FirstPositionalActual,
 }
 
 impl CallReceiverBinding {
@@ -369,7 +375,7 @@ impl CallReceiverBinding {
     /// [`OrdinaryFormalSlots::of`].
     pub fn consumes_first_ordinary(self) -> bool {
         match self {
-            Self::Absent | Self::Unestablished { .. } => false,
+            Self::Absent | Self::Unestablished { .. } | Self::FirstPositionalActual => false,
             Self::Actual {
                 declared_first_ordinary,
                 ..
@@ -379,6 +385,22 @@ impl CallReceiverBinding {
             } => declared_first_ordinary,
         }
     }
+}
+
+/// Whether a syntactic `Function` call in `language` binds its first written
+/// positional actual to the callee's declared receiver slot.
+///
+/// Shared by `call-bindings`, incoming `call-sites-to` + `call-input`, and
+/// outgoing `call-sites-from` + `call-input` so all three surfaces apply one
+/// rule (#15120).
+pub fn function_call_binds_first_actual_as_receiver(
+    language: Language,
+    call_is_function: bool,
+    layout: &FormalParameterLayout,
+) -> bool {
+    call_is_function
+        && crate::analyzer::lexical_definitions::receiver_is_declared_parameter(language)
+        && layout.slots.iter().any(|slot| slot.receiver)
 }
 
 /// Derive every binding row of one call site.
@@ -574,6 +596,9 @@ pub fn call_binding_report(
     }
     let mut bound_count = 0usize;
     let mut bound_slots = Vec::new();
+    let mut first_actual_binds_receiver =
+        matches!(receiver, CallReceiverBinding::FirstPositionalActual);
+    let mut receiver_actual_blocked_by_spread = false;
     // The positional ordinal is a running count over the ordinary groups in
     // group order, which is exactly the `position` the production call-site
     // syntax assigns to `Role::Arg` targets.
@@ -585,6 +610,73 @@ pub fn call_binding_report(
             .filter(|argument| argument.group_id == group.id)
         {
             let named = group.kind == ArgumentListKind::Named || argument.name.is_some();
+            if !named && first_actual_binds_receiver {
+                first_actual_binds_receiver = false;
+                if argument.spread {
+                    receiver_actual_blocked_by_spread = true;
+                    rows.push(CallBindingRow {
+                        id: row_id(&site_id, RowAnchor::Argument(&argument.id)),
+                        site_id: site_id.clone(),
+                        group_id: Some(group.id.clone()),
+                        argument_id: Some(argument.id.clone()),
+                        actual_index: Some(argument.argument_index),
+                        actual_name: argument.name.clone(),
+                        formal_index: None,
+                        formal_name: None,
+                        binding_kind: Some(CallBindingKind::Spread),
+                        mapping: CallBindingMapping::Incomplete,
+                        reason: Some(CallBindingReason::SpreadNotExpanded),
+                        conversion: None,
+                        conversion_reason: None,
+                        range: argument.range,
+                        terminal: false,
+                    });
+                } else {
+                    bound_count += 1;
+                    rows.push(CallBindingRow {
+                        id: row_id(&site_id, RowAnchor::Argument(&argument.id)),
+                        site_id: site_id.clone(),
+                        group_id: Some(group.id.clone()),
+                        argument_id: Some(argument.id.clone()),
+                        actual_index: Some(argument.argument_index),
+                        actual_name: None,
+                        formal_index: None,
+                        formal_name: receiver_formal_name(&layout, receiver),
+                        binding_kind: Some(CallBindingKind::Receiver),
+                        mapping: CallBindingMapping::Exact,
+                        reason: None,
+                        conversion: None,
+                        conversion_reason: None,
+                        range: argument.range,
+                        terminal: false,
+                    });
+                }
+                continue;
+            }
+            if !named && receiver_actual_blocked_by_spread {
+                rows.push(CallBindingRow {
+                    id: row_id(&site_id, RowAnchor::Argument(&argument.id)),
+                    site_id: site_id.clone(),
+                    group_id: Some(group.id.clone()),
+                    argument_id: Some(argument.id.clone()),
+                    actual_index: Some(argument.argument_index),
+                    actual_name: argument.name.clone(),
+                    formal_index: None,
+                    formal_name: None,
+                    binding_kind: Some(if argument.spread {
+                        CallBindingKind::Spread
+                    } else {
+                        CallBindingKind::Positional
+                    }),
+                    mapping: CallBindingMapping::Incomplete,
+                    reason: Some(CallBindingReason::SpreadNotExpanded),
+                    conversion: None,
+                    conversion_reason: None,
+                    range: argument.range,
+                    terminal: false,
+                });
+                continue;
+            }
             let ordinal = if named || argument.spread {
                 None
             } else {
@@ -767,6 +859,27 @@ pub fn call_binding_report(
 /// language that writes the receiver as the first declared parameter: the
 /// ordinary ordinals a bound actual reports are re-based past it, and reporting
 /// the receiver as ordinal 0 would collide with the first real parameter.
+fn receiver_formal_name(
+    layout: &FormalParameterLayout,
+    receiver: CallReceiverBinding,
+) -> Option<String> {
+    // The receiver formal is the declared receiver slot where a language has
+    // one (Rust's `self`, Java's and Go's receiver parameter), and otherwise
+    // the first ordinary slot in a language that writes the receiver there.
+    layout
+        .slots
+        .iter()
+        .find(|slot| slot.receiver)
+        .or_else(|| {
+            receiver
+                .consumes_first_ordinary()
+                .then(|| layout.slots.iter().find(|slot| !slot.receiver))
+                .flatten()
+        })
+        .and_then(|slot| slot.names.first())
+        .map(|name| canonical_parameter_name(name))
+}
+
 fn receiver_row(
     site_id: &str,
     call_range: Range,
@@ -774,7 +887,7 @@ fn receiver_row(
     receiver: CallReceiverBinding,
 ) -> Option<CallBindingRow> {
     let (kind, range, mapping, reason) = match receiver {
-        CallReceiverBinding::Absent => return None,
+        CallReceiverBinding::Absent | CallReceiverBinding::FirstPositionalActual => return None,
         CallReceiverBinding::Actual { range, .. } => (
             CallBindingKind::Receiver,
             range,
@@ -794,21 +907,7 @@ fn receiver_row(
             Some(CallBindingReason::ReceiverBindingUnsupported),
         ),
     };
-    // The receiver formal is the declared receiver slot where a language has
-    // one (Rust's `self`, Java's and Go's receiver parameter), and otherwise
-    // the first ordinary slot in a language that writes the receiver there.
-    let formal = layout
-        .slots
-        .iter()
-        .find(|slot| slot.receiver)
-        .or_else(|| {
-            receiver
-                .consumes_first_ordinary()
-                .then(|| layout.slots.iter().find(|slot| !slot.receiver))
-                .flatten()
-        })
-        .and_then(|slot| slot.names.first())
-        .map(|name| canonical_parameter_name(name));
+    let formal = receiver_formal_name(layout, receiver);
     Some(CallBindingRow {
         id: row_id(site_id, RowAnchor::Receiver),
         site_id: site_id.to_owned(),

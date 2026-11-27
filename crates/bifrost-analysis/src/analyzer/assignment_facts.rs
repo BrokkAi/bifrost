@@ -266,6 +266,56 @@ pub struct OverwrittenLocalCandidates {
     pub reason: Option<&'static str>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CAssignmentSyntaxVerdict {
+    Supported,
+    Excluded,
+    Unknown,
+}
+
+#[derive(Debug, Clone)]
+pub struct CAssignmentCandidate {
+    pub point: Option<ProgramPointId>,
+    pub target: Option<ValueId>,
+    pub rhs_value: Option<ValueId>,
+    pub range: Range,
+    pub rhs_range: Option<Range>,
+    pub next_assignment_start: Option<usize>,
+    pub verdict: CAssignmentSyntaxVerdict,
+    pub storage_kind: &'static str,
+    pub reason: &'static str,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CAssignmentCandidates {
+    pub rows: Vec<CAssignmentCandidate>,
+    pub complete: bool,
+    pub reason: Option<&'static str>,
+}
+
+/// The reuse verdict of a candidate fact that stopped for `reason`: execution
+/// dependent when the reason names an execution cause, content otherwise.
+pub fn candidate_reason_reuse_verdict(
+    reason: Option<&'static str>,
+) -> crate::analyzer::reuse_verdict::ReuseVerdict {
+    use crate::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
+    match reason {
+        Some(reason)
+            if crate::analyzer::read_ledger::DerivationExecutionCause::from_reason(reason)
+                .is_some() =>
+        {
+            ReuseVerdict::ExecutionDependent(ExecutionCause::Other)
+        }
+        _ => ReuseVerdict::Content,
+    }
+}
+
+impl crate::analyzer::reuse_verdict::CarriesReuseVerdict for CAssignmentCandidates {
+    fn reuse_verdict(&self) -> crate::analyzer::reuse_verdict::ReuseVerdict {
+        candidate_reason_reuse_verdict(self.reason)
+    }
+}
+
 pub fn plain_assignment_candidates(
     workspace: &WorkspaceAnalyzer,
     procedure: &ProcedureHandle,

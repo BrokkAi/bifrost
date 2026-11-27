@@ -11,7 +11,7 @@ use brokk_bifrost_rql::QueryValueKind;
 use schemars::JsonSchema;
 
 mod configuration;
-mod coverage;
+pub(super) mod coverage;
 mod cross_domain;
 mod dependency;
 mod diagnostics;
@@ -341,20 +341,27 @@ pub(super) fn cap_flow_status_for_completion(
     value: &mut CodeQueryFlowEndpoint,
     completion: &CodeQueryCompletion,
 ) {
-    let (status, reason) = match completion {
-        CodeQueryCompletion::Complete | CodeQueryCompletion::ProvenSubset { .. } => return,
-        CodeQueryCompletion::Cancelled => (
-            CodeQueryFlowStatus::QueryCancelled,
-            "query execution was cancelled",
-        ),
-        CodeQueryCompletion::Incomplete { .. } | CodeQueryCompletion::Invalid { .. } => (
-            CodeQueryFlowStatus::Partial,
-            "query execution was incomplete",
-        ),
-    };
-    if value.status == CodeQueryFlowStatus::Complete {
+    if value.status == CodeQueryFlowStatus::Complete
+        && let Some((status, reason)) = flow_completion_cap(completion)
+    {
         value.status = status;
         value.reason = Some(reason.to_owned());
+    }
+}
+
+pub(super) fn flow_completion_cap(
+    completion: &CodeQueryCompletion,
+) -> Option<(CodeQueryFlowStatus, &'static str)> {
+    match completion {
+        CodeQueryCompletion::Complete | CodeQueryCompletion::ProvenSubset { .. } => None,
+        CodeQueryCompletion::Cancelled => Some((
+            CodeQueryFlowStatus::QueryCancelled,
+            "query execution was cancelled",
+        )),
+        CodeQueryCompletion::Incomplete { .. } | CodeQueryCompletion::Invalid { .. } => Some((
+            CodeQueryFlowStatus::Partial,
+            "query execution was incomplete",
+        )),
     }
 }
 

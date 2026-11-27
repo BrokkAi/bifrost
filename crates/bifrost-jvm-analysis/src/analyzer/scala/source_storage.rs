@@ -545,13 +545,13 @@ impl ScalaSourceStorage for AnalyzerStore {
                 "SELECT declaration_id,boundary_kind,package_region,template_declaration_id FROM source_declaration_access_boundaries WHERE blob_id=?1 ORDER BY declaration_id",
                 row,
                 {
-                    use brokk_bifrost_core::analyzer::source_facts::DeclarationAccessBoundary;
                     let declaration: u32 = row.get(0)?;
-                    let boundary = match row.get::<_, i64>(1)? {
-                        0 => DeclarationAccessBoundary::Package(row.get(2)?),
-                        1 => DeclarationAccessBoundary::Template(SourceDeclarationId::new(row.get(3)?)),
-                        kind => return Err(StoreError::new(format!("invalid access boundary kind {kind}"))),
-                    };
+                    let boundary = decode_access_boundary(
+                        declaration,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                    )?;
                     assert!(boundaries.insert(declaration, boundary).is_none());
                 }
             );
@@ -825,5 +825,91 @@ impl ScalaSourceStorage for AnalyzerStore {
                 declaration_units,
             }))
         })
+    }
+}
+
+/// One `source_declaration_access_boundaries` row. The table's CHECK admits a
+/// package boundary (kind 0) with a non-empty region and no template, and a
+/// template boundary (kind 1) with a template and no region; any other shape is
+/// a corrupt row.
+fn decode_access_boundary(
+    declaration: u32,
+    kind: i64,
+    package_region: Option<String>,
+    template: Option<u32>,
+) -> Result<
+    brokk_bifrost_core::analyzer::source_facts::DeclarationAccessBoundary<SourceDeclarationId>,
+> {
+    use brokk_bifrost_core::analyzer::source_facts::DeclarationAccessBoundary;
+    match (kind, package_region, template) {
+        (0, Some(region), None) if !region.is_empty() => {
+            Ok(DeclarationAccessBoundary::Package(region))
+        }
+        (1, None, Some(template)) => Ok(DeclarationAccessBoundary::Template(
+            SourceDeclarationId::new(template),
+        )),
+        (0 | 1, package_region, template) => Err(StoreError::corrupt(format!(
+            "invalid access boundary kind {kind} for declaration {declaration}: package_region {package_region:?}, template_declaration_id {template:?}"
+        ))),
+        (kind, ..) => Err(StoreError::corrupt(format!(
+            "invalid access boundary kind {kind}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod persisted_access_boundary_tests {
+    use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15587: an access boundary row that breaks its compound CHECK was decoded instead of failing closed"
+    )]
+    fn corrupt_access_boundary_shapes_fail_closed_through_the_schema_row() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+            .unwrap();
+        for (declaration, kind, region, template) in [
+            // Valid rows, then each shape the compound CHECK forbids.
+            (0, 0, Some("pkg"), None),
+            (1, 1, None, Some(0)),
+            (2, 0, None, None),
+            (3, 0, Some(""), None),
+            (4, 0, Some("pkg"), Some(0)),
+            (5, 1, Some("pkg"), Some(0)),
+            (6, 1, None, None),
+            (7, 2, None, None),
+        ] {
+            conn.execute(
+                "INSERT INTO source_declaration_access_boundaries(blob_id, declaration_id, boundary_kind, package_region, template_declaration_id) VALUES(1, ?1, ?2, ?3, ?4)",
+                rusqlite::params![declaration, kind, region, template],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("PRAGMA ignore_check_constraints=OFF")
+            .unwrap();
+        let mut statement = conn
+            .prepare("SELECT declaration_id,boundary_kind,package_region,template_declaration_id FROM source_declaration_access_boundaries WHERE blob_id=?1 ORDER BY declaration_id")
+            .unwrap();
+        let decoded = statement
+            .query_map([1], |row| {
+                Ok(decode_access_boundary(
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(decoded.len(), 8);
+        assert!(decoded[0].is_ok() && decoded[1].is_ok());
+        for (index, result) in decoded.iter().enumerate().skip(2) {
+            let error = result.as_ref().unwrap_err();
+            assert!(error.is_corrupt(), "declaration {index}: {error:?}");
+        }
     }
 }

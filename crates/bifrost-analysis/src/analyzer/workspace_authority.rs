@@ -372,9 +372,9 @@ pub fn workspace_authority_file_input(
             Some(ReadKey::path_absent(language, rel_path))
         }
         Err(error) => {
-            analyzer.record_query_failure(super::store::StoreError::new(format!(
-                "reading authority input {file:?}: {error}"
-            )));
+            analyzer.record_query_failure(brokk_bifrost_store_api::error::StoreError::new(
+                format!("reading authority input {file:?}: {error}"),
+            ));
             None
         }
     }
@@ -575,7 +575,7 @@ mod tests {
         use brokk_bifrost_core::analyzer::internal_memo_partitions;
         for project_backend in [false, true] {
             for cause in [
-                QueryReadIncomplete::StoreFailure(crate::analyzer::store::StoreError::new(
+                QueryReadIncomplete::StoreFailure(brokk_bifrost_store_api::error::StoreError::new(
                     "partition store failure",
                 )),
                 QueryReadIncomplete::Cancelled,
@@ -870,9 +870,8 @@ pub fn workspace_file_set_answers(
     project: &dyn super::Project,
 ) -> std::io::Result<WorkspaceFileSetAnswers> {
     brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
-        let listed = project.all_files_shared()?;
         let receipt =
-            brokk_bifrost_core::analyzer::project_reads::file_set_receipt(project, &listed)?;
+            brokk_bifrost_core::analyzer::project_reads::workspace_file_set_receipt(project)?;
         Ok(WorkspaceFileSetAnswers {
             listing: StableDigest::from_array(
                 receipt
@@ -1018,8 +1017,11 @@ pub fn workspace_analyzer_languages_answer(project: &dyn super::Project) -> Stab
 
 pub fn workspace_path_kind_answer(project: &dyn super::Project, rel_path: &str) -> StableDigest {
     StableDigest::from_array(
-        brokk_bifrost_core::analyzer::project_reads::workspace_path_kind_digest(
-            &project.root().join(rel_path),
+        brokk_bifrost_core::analyzer::project_reads::observed_path_kind_digest(
+            brokk_bifrost_core::analyzer::project_reads::workspace_path_kind(
+                project.root(),
+                std::path::Path::new(rel_path),
+            ),
         ),
     )
 }

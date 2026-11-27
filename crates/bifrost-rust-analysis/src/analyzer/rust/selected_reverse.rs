@@ -326,7 +326,10 @@ impl RustReverseProjection<'_, '_> {
         // confirmed. A site that was enumerated and attributed publishes its
         // own doubt through its row's `proof`, so an incomplete binding on a
         // retained site leaves the inventory complete and the site unproven.
-        if answer.search.completion() != &ResolutionCompletion::Complete {
+        if let Some(site) = &answer.inactive_cfg_target {
+            reasons.push(EdgeIncompleteReason::InactiveCfgTarget(site.clone()));
+        }
+        if let ResolutionCompletion::Incomplete(completion_reasons) = answer.search.completion() {
             reasons.extend(
                 answer
                     .open_sites
@@ -334,25 +337,29 @@ impl RustReverseProjection<'_, '_> {
                     .cloned()
                     .map(EdgeIncompleteReason::InverseIndexOpenSite),
             );
-            reasons.push(EdgeIncompleteReason::InverseIndexResolutionIncomplete);
-            if matches!(
-                answer.search.completion(),
-                ResolutionCompletion::Incomplete(completion_reasons)
-                    if completion_reasons.iter().any(|reason| matches!(
-                        reason,
-                        crate::analyzer::resolution::ResolutionIncompleteReason::TimeBudgetExceeded(_)
-                    ))
-            ) {
+            let has_non_inactive_cfg_reason = completion_reasons.iter().any(|reason| {
+                !matches!(
+                    reason,
+                    crate::analyzer::resolution::ResolutionIncompleteReason::InactiveCfgTarget(_)
+                )
+            });
+            if has_non_inactive_cfg_reason {
+                reasons.push(EdgeIncompleteReason::InverseIndexResolutionIncomplete);
+            }
+            if completion_reasons.iter().any(|reason| {
+                matches!(
+                    reason,
+                    crate::analyzer::resolution::ResolutionIncompleteReason::TimeBudgetExceeded(_)
+                )
+            }) {
                 reasons.push(EdgeIncompleteReason::TimeBudgetExceeded);
             }
-            if matches!(
-                answer.search.completion(),
-                ResolutionCompletion::Incomplete(completion_reasons)
-                    if completion_reasons.iter().any(|reason| matches!(
-                        reason,
-                        crate::analyzer::resolution::ResolutionIncompleteReason::ReceiverBudgetExhausted(_)
-                    ))
-            ) {
+            if completion_reasons.iter().any(|reason| {
+                matches!(
+                    reason,
+                    crate::analyzer::resolution::ResolutionIncompleteReason::ReceiverBudgetExhausted(_)
+                )
+            }) {
                 reasons.push(EdgeIncompleteReason::ReceiverBudgetExhausted);
             }
         }
@@ -463,6 +470,7 @@ impl RustReverseProjection<'_, '_> {
             } else {
                 EdgeCompleteness::Incomplete { reasons }
             },
+            advisory_inactive_cfg_sites: answer.inactive_cfg_sites.into_vec(),
             provenance: EdgeProvenance::Inverse,
             generation: self.generation,
         })
@@ -2780,6 +2788,63 @@ mod tests {
                 .any(|unit| unit.identifier() == "caller")
         );
         for (files, complete) in [(files, false), (HashSet::default(), true)] {
+            let result = with_rust_selected_reverse_queries_in_files(
+                &prepared,
+                &files,
+                &CancellationToken::new(),
+                |queries| queries.inverse_for(std::slice::from_ref(&target)),
+            );
+            let RustSelectedReverseOutcome::Ready(Some(rows)) = result else {
+                panic!("prepared overlay must be selected: {result:?}");
+            };
+            assert!(rows[0].edges.is_empty(), "{rows:?}");
+            assert_eq!(
+                rows[0].covers(EdgeAxis::InverseProjection),
+                complete,
+                "{rows:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#11173: an open Rust overlay frontier can affect an admitted sibling, but not an empty scope"
+    )]
+    fn scoped_reverse_overlay_frontier_requires_an_admitted_file() {
+        use brokk_bifrost_core::analyzer::structural::edges::EdgeAxis;
+        use std::sync::Arc;
+
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='scoped_empty_overlay'\nversion='0.1.0'\nedition='2024'\n",
+            )
+            .file("src/lib.rs", "mod caller; mod other; pub fn target() {}")
+            .file("src/caller.rs", "pub fn caller() { crate::target(); }")
+            .file("src/other.rs", "pub fn other() {}")
+            .build();
+        let disk = RustAnalyzer::new(fixture.project_dyn());
+        let target = disk
+            .declarations(&fixture.file("src/lib.rs"))
+            .into_iter()
+            .find(|unit| unit.identifier() == "target")
+            .unwrap();
+        let overlay =
+            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
+        assert!(overlay.set(
+            fixture.file("src/caller.rs").abs_path(),
+            "pub fn caller() { unknown_macro! { mod generated; } }".into(),
+        ));
+        let prepared = disk.clone_with_project(Arc::new(overlay.snapshot()));
+        assert!(
+            !prepared
+                .declarations(&fixture.file("src/caller.rs"))
+                .is_empty()
+        );
+        for (files, complete) in [
+            ([fixture.file("src/other.rs")].into_iter().collect(), false),
+            (HashSet::default(), true),
+        ] {
             let result = with_rust_selected_reverse_queries_in_files(
                 &prepared,
                 &files,

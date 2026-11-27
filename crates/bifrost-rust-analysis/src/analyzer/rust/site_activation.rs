@@ -9,7 +9,9 @@ use tree_sitter::Tree;
 pub(crate) enum RustSiteActivation {
     NoNode,
     Active,
-    Inactive,
+    Inactive {
+        condition: RustCfgCondition,
+    },
     Unknown {
         conditional_site_cfg: Option<RustCfgCondition>,
     },
@@ -45,7 +47,7 @@ pub(crate) fn rust_site_activation(
             conditional_site_cfg: Some(condition),
         },
         RustSelectedActivation::Active => RustSiteActivation::Active,
-        RustSelectedActivation::Inactive => RustSiteActivation::Inactive,
+        RustSelectedActivation::Inactive => RustSiteActivation::Inactive { condition },
         RustSelectedActivation::Unknown => RustSiteActivation::Unknown {
             conditional_site_cfg: None,
         },

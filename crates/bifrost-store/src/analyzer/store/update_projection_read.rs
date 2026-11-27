@@ -100,7 +100,15 @@ impl UpdateProjectionRead<'_> {
         self.observe(result)
     }
     pub fn selected_set_complete(&self, snapshot: &WorkspaceSnapshotId) -> Result<bool> {
-        let result = workspace_inputs::selected_set_complete(&self.connection, snapshot);
+        let result = (|| {
+            // This frozen reader may inspect either update endpoint. Refuse a
+            // retired endpoint before a missing certificate becomes Unknown.
+            let _pin = self.store.pin_revisions(&WorkspaceSnapshots::from_iter([(
+                snapshot.lang.clone(),
+                snapshot.clone(),
+            )]))?;
+            workspace_inputs::selected_set_complete(&self.connection, snapshot)
+        })();
         self.observe(result)
     }
     pub fn parsed_blob_keys(

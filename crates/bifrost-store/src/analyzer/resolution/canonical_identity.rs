@@ -4,57 +4,7 @@ use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
 
 use crate::hash::HashMap;
 
-use super::model::{BindingFragmentId, BindingNodeId, PartialPathId, SemanticId};
-
-/// A demand for the content behind one typed runtime alias. The kind is
-/// explicit: the same integer may name a semantic, a node and a path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ResolutionIdentityDigestKey {
-    Semantic(SemanticId),
-    Node(BindingNodeId),
-    Path(PartialPathId),
-    Fragment(BindingFragmentId),
-}
-
-macro_rules! identity_digest_key {
-    ($ty:ty, $variant:ident) => {
-        impl From<$ty> for ResolutionIdentityDigestKey {
-            fn from(identity: $ty) -> Self {
-                Self::$variant(identity)
-            }
-        }
-        impl From<&$ty> for ResolutionIdentityDigestKey {
-            fn from(identity: &$ty) -> Self {
-                Self::$variant(*identity)
-            }
-        }
-    };
-}
-identity_digest_key!(SemanticId, Semantic);
-identity_digest_key!(BindingNodeId, Node);
-identity_digest_key!(PartialPathId, Path);
-identity_digest_key!(BindingFragmentId, Fragment);
-
-impl ResolutionIdentityDigestKey {
-    pub(crate) fn context_number(self) -> Option<u64> {
-        match self {
-            Self::Semantic(value) if value.is_context_local() => value.operation_local_number(),
-            Self::Node(value) if value.is_context_local() => value.operation_local_number(),
-            Self::Path(value) if value.is_context_local() => value.operation_local_number(),
-            _ => None,
-        }
-        .map(|number| number & !super::model::CONTEXT_OPERATION_BASE)
-    }
-
-    pub(crate) fn operation_number(self) -> Option<u64> {
-        match self {
-            Self::Semantic(value) if !value.is_context_local() => value.operation_local_number(),
-            Self::Node(value) if !value.is_context_local() => value.operation_local_number(),
-            Self::Path(value) if !value.is_context_local() => value.operation_local_number(),
-            _ => None,
-        }
-    }
-}
+pub use brokk_bifrost_store_api::resolution::ResolutionIdentityDigestKey;
 
 /// Hash identity-bearing fields through their content authority. Raw byte
 /// fields are for content, never the encounter-order alias naming that content.

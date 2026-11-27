@@ -11,7 +11,10 @@ use crate::util::throttled_log::ThrottledLog;
 use git2::{ObjectType, Oid};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::{WalkBuilder, WalkState};
-pub use ignore_inputs::InputReceiptUnavailable;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use ignore_inputs::observe_next_preflight_for_tests;
+pub use ignore_inputs::{IgnoreInputPreflight, InputReceiptUnavailable};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -129,6 +132,20 @@ impl ProjectViewStamp {
     }
 }
 
+impl crate::retention_budget::RetainedBytes for ProjectViewStamp {
+    fn retained_bytes(&self) -> usize {
+        let inline = std::mem::size_of::<Self>();
+        let allocation = crate::allocation_size::allocation_size(inline);
+        let mut bytes = inline;
+        let mut delegate = self.delegate.as_deref();
+        while let Some(stamp) = delegate {
+            bytes += allocation;
+            delegate = stamp.delegate.as_deref();
+        }
+        bytes
+    }
+}
+
 /// Minimum interval between stderr lines reporting an oversized overlay for
 /// the same path. didChange fires per-keystroke, so an editor parked on a
 /// >8 MB file would otherwise spam thousands of identical log lines.
@@ -236,14 +253,14 @@ fn ignore_matcher_receipt(
 
 /// Reuse evidence for a successfully observed selection. Unavailable proof
 /// does not discard the owner's source selection or certify rule equality.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum IgnoreRulesEvidence {
     Known([u8; 32]),
     Unavailable(IgnoreObservationError),
 }
 
 /// Decisions and selection captured together for a supplied listing.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct IgnoreObservation {
     pub ignored: Vec<bool>,
     pub selected: BTreeSet<ProjectFile>,
@@ -421,15 +438,32 @@ impl BifrostIgnoreMatcher {
 
     /// Compile the ignore files the filesystem holds beneath `root`. A
     /// candidate path that is not a regular file contributes no rules, exactly
-    /// as a directory with no ignore file does.
+    /// as a directory with no ignore file does. A candidate that resolves
+    /// outside the workspace is read anyway, so its refusal fails the rules
+    /// as an unreadable ignore file does, rather than silently dropping them.
     fn build(root: &Path, files: &BTreeSet<ProjectFile>) -> io::Result<Self> {
         Self::build_with(root, files, |path| {
-            if !path.is_file() {
-                return Ok(None);
+            let rel = path
+                .strip_prefix(root)
+                .expect("ignore-file candidates lie beneath the root");
+            match super::project_reads::workspace_path_kind(root, rel) {
+                super::project_reads::WorkspacePathKind::File => {}
+                // A candidate whose own directory leaves the workspace names
+                // no workspace directory, so it holds no rules. One that
+                // escapes from a contained directory is read, and refused.
+                super::project_reads::WorkspacePathKind::Refused
+                    if super::project_reads::workspace_path_kind(
+                        root,
+                        rel.parent().expect("an ignore file has a parent"),
+                    ) != super::project_reads::WorkspacePathKind::Refused => {}
+                _ => return Ok(None),
             }
             #[cfg(any(test, feature = "test-support"))]
             super::project_reads::count_project_io(super::project_reads::ProjectIo::Rule);
-            std::fs::read_to_string(path).map(Some)
+            let bytes = crate::contained_read::read(root, rel)?;
+            String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
         })
     }
 
@@ -542,6 +576,250 @@ impl OverlayRevision {
     pub const fn get(self) -> u64 {
         self.0
     }
+}
+
+/// Outcome of [`Project::probe_exact_path_absence`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProjectPathAbsence {
+    /// Recorded exact-path read proved the path is absent, not matched by
+    /// `.bifrostignore` or `.gitignore`, not behind a symlink or omission, and
+    /// free of case-fold collisions.
+    ProvenAbsent,
+    /// Path exists (file, directory, symlink, or other), matches an ignore
+    /// rule, escapes the workspace, or could not be safely observed.
+    PresentOrUnproven,
+}
+
+/// Normalize a path component for conservative case-fold collision detection
+/// across case-insensitive volumes (mirrors `rust_case_fold_key`).
+fn probe_case_fold_key(text: &str) -> String {
+    let mut current: String = text
+        .chars()
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect();
+    for _ in 0..4 {
+        let next: String = current
+            .chars()
+            .flat_map(char::to_uppercase)
+            .flat_map(char::to_lowercase)
+            .collect();
+        if next == current {
+            return current;
+        }
+        current = next;
+    }
+    current
+}
+
+/// Check whether `parent` contains any entry whose name case-folds to `wanted`
+/// or is non-UTF-8, or if `parent` cannot be read. Returns `true` (fail-closed)
+/// on collision, non-UTF-8 entry, or I/O error.
+fn directory_has_case_fold_collision_or_error(parent: &Path, wanted: &str) -> bool {
+    let wanted_key = probe_case_fold_key(wanted);
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return true;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            return true;
+        };
+        if probe_case_fold_key(name_str) == wanted_key {
+            return true;
+        }
+    }
+    false
+}
+
+/// Check whether `parent` contains any *distinct* sibling whose name case-folds
+/// to `exact_name` or is non-UTF-8, or if `parent` cannot be read. Guards
+/// existing ancestor directories on case-sensitive filesystems (e.g. both
+/// `src/foo/` and `src/FOO/` present).
+fn directory_has_other_case_fold_sibling_or_error(parent: &Path, exact_name: &str) -> bool {
+    let wanted_key = probe_case_fold_key(exact_name);
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return true;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            return true;
+        };
+        if name_str != exact_name && probe_case_fold_key(name_str) == wanted_key {
+            return true;
+        }
+    }
+    false
+}
+
+/// Evaluate `.gitignore` rules (workspace/repo hierarchy, `.git/info/exclude`,
+/// and global gitignore) for a possibly absent `rel_path` and all of its
+/// ancestor directories. Returns `Ok(true)` if ignored, `Ok(false)` if not
+/// ignored, or `Err(())` if any ignore rule file could not be read/parsed.
+fn is_path_gitignored_for_absence_probe(root: &Path, rel_path: &Path) -> Result<bool, ()> {
+    let abs_path = root.join(rel_path);
+    let repo = crate::gitblob::discover(root);
+    let base_root = repo
+        .as_ref()
+        .and_then(|repo| repo.workdir())
+        .filter(|workdir| abs_path.starts_with(workdir))
+        .unwrap_or(root);
+    let rel_from_base = abs_path.strip_prefix(base_root).map_err(|_| ())?;
+    let config = repo
+        .as_ref()
+        .map(|repo| repo.config())
+        .transpose()
+        .map_err(|_| ())?;
+    let ignore_case = match config
+        .as_ref()
+        .map(|config| config.get_bool("core.ignorecase"))
+        .transpose()
+    {
+        Ok(value) => value.unwrap_or(false),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => false,
+        Err(_) => return Err(()),
+    };
+    // Preserve Git's built-in .git exclusion. The caller has already
+    // rejected "." and ".." components.
+    if repo.is_some()
+        && rel_from_base.components().any(|part| {
+            let name = part.as_os_str();
+            name == ".git" || (ignore_case && name.as_encoded_bytes().eq_ignore_ascii_case(b".git"))
+        })
+    {
+        return Ok(true);
+    }
+
+    let builder_for = |directory: &Path| -> Result<GitignoreBuilder, ()> {
+        let mut builder = GitignoreBuilder::new(directory);
+        builder.case_insensitive(ignore_case).map_err(|_| ())?;
+        Ok(builder)
+    };
+    // `GitignoreBuilder` treats `{a,b}` as globset brace alternation, whereas
+    // Git treats braces literally. Fail closed if the probed path itself
+    // contains braces (covering ambient global ignore files) or if any loaded
+    // non-comment rule contains braces.
+    if rel_from_base
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .any(|&byte| byte == b'{' || byte == b'}')
+    {
+        return Err(());
+    }
+    let add_rules =
+        |builder: &mut GitignoreBuilder, source_path: &Path, rules: &str| -> Result<(), ()> {
+            for (index, line) in rules.lines().enumerate() {
+                let line = if index == 0 {
+                    line.trim_start_matches(UTF8_BOM)
+                } else {
+                    line
+                };
+                if !line.starts_with('#')
+                    && (line.contains(['{', '}'])
+                        || line.contains("[:")
+                        || line.contains("[.")
+                        || line.contains("[="))
+                {
+                    return Err(());
+                }
+                builder
+                    .add_line(Some(source_path.to_path_buf()), line)
+                    .map_err(|_| ())?;
+            }
+            Ok(())
+        };
+    // These exclusions are explicitly supplied by the repository's Git
+    // metadata or Git configuration, including paths outside the checkout.
+    // Open them with the nonblocking regular-file guard so a FIFO cannot block,
+    // and check both the ambient global ignore file (used by `ignore`'s walk)
+    // and any repository-configured `core.excludesfile`.
+    let read_external_ignore_file = |path: &Path| -> Result<Option<String>, ()> {
+        use std::io::Read as _;
+        let mut file = match crate::content_digest::open_regular_file(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(()),
+        };
+        let mut rules = String::new();
+        file.read_to_string(&mut rules).map_err(|_| ())?;
+        Ok(Some(rules))
+    };
+    let configured_excludes = match config
+        .as_ref()
+        .map(|config| config.get_path("core.excludesfile"))
+        .transpose()
+    {
+        Ok(path) => path,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => None,
+        Err(_) => return Err(()),
+    };
+    let mut matchers = Vec::new();
+    let default_global = ignore::gitignore::gitconfig_excludes_path();
+    let distinct_configured = configured_excludes
+        .as_deref()
+        .filter(|path| default_global.as_deref() != Some(*path));
+    for external_path in [default_global.as_deref(), distinct_configured]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(rules) = read_external_ignore_file(external_path)? {
+            let mut builder = builder_for(base_root)?;
+            add_rules(&mut builder, external_path, &rules)?;
+            matchers.push(builder.build().map_err(|_| ())?);
+        }
+    }
+    if let Some(repo) = repo.as_ref() {
+        let path = repo.commondir().join("info").join("exclude");
+        if let Some(rules) = read_external_ignore_file(&path)? {
+            let mut builder = builder_for(base_root)?;
+            add_rules(&mut builder, &path, &rules)?;
+            matchers.push(builder.build().map_err(|_| ())?);
+        }
+    }
+
+    // libgit2's path-ignore probe opens each ancestor's .gitignore by
+    // ambient path. Compile the same per-directory layers from contained
+    // reads so a link or a concurrent directory swap cannot redirect them.
+    let checkout = crate::contained_read::ContainedRoot::open(base_root).map_err(|_| ())?;
+    let mut dir = base_root.to_path_buf();
+    let add_gitignore_in = |dir: &Path, matchers: &mut Vec<Gitignore>| -> Result<(), ()> {
+        let path = dir.join(".gitignore");
+        let rel = path.strip_prefix(base_root).map_err(|_| ())?;
+        match checkout.symlink_metadata(rel) {
+            Ok(metadata) if metadata.is_file() => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Ok(_) | Err(_) => return Err(()),
+        }
+        let rules = String::from_utf8(checkout.read(rel).map_err(|_| ())?).map_err(|_| ())?;
+        let mut builder = builder_for(dir)?;
+        add_rules(&mut builder, &path, &rules)?;
+        matchers.push(builder.build().map_err(|_| ())?);
+        Ok(())
+    };
+
+    add_gitignore_in(&dir, &mut matchers)?;
+    if let Some(parent) = rel_from_base.parent() {
+        for component in parent.components() {
+            dir.push(component);
+            let refs: Vec<&Gitignore> = matchers.iter().collect();
+            if BifrostIgnoreMatcher::last_match_is_ignored(&refs, &dir, true) {
+                return Ok(true);
+            }
+            add_gitignore_in(&dir, &mut matchers)?;
+        }
+    }
+    let refs: Vec<&Gitignore> = matchers.iter().collect();
+    Ok(BifrostIgnoreMatcher::last_match_is_ignored(
+        &refs, &abs_path, false,
+    ))
 }
 
 /// Origin captured together with one immutable project source snapshot.
@@ -682,6 +960,15 @@ impl ProjectCoverage {
     }
 }
 
+/// Membership in an analyzer's selected source image.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectedSourceMembership {
+    Selected(git2::Oid),
+    Absent,
+    Unavailable,
+}
+
 /// Object-safe access to the concrete Project view receiving a raw getter.
 pub trait AsProject {
     fn as_project(&self) -> &dyn Project;
@@ -722,14 +1009,367 @@ pub enum RetainedIgnoreObservation {
     NotListed,
     /// Listing and matcher were acquired, and the ignore-input receipt that
     /// certifies their reuse is unavailable (a racy stat, or inputs that
-    /// changed during confirmation). An `update_paths` fence may proceed and
-    /// re-list at the next outer update, but retained evidence must not carry
-    /// across: only `Ok` proves the ignore inputs are unchanged. The payload
+    /// changed during confirmation). An `update_paths` fence may preflight and
+    /// wait once for a typed racy timestamp before its sole update, then refuses any
+    /// remaining uncertainty with an error directing the caller to `refresh`. Retained
+    /// evidence must not carry across: only `Ok` proves the ignore inputs are
+    /// unchanged. The payload
     /// says why the receipt is unavailable: a racy timestamp, a change during
     /// confirmation, or a real I/O failure reading an input.
     InputsUnconfirmed(InputReceiptUnavailable),
     Ok,
     Failed(IgnoreObservationError),
+}
+
+impl RetainedIgnoreObservation {
+    fn merge(self, observation: Self) -> Self {
+        let strength = |observation: &RetainedIgnoreObservation| match observation {
+            RetainedIgnoreObservation::Ok | RetainedIgnoreObservation::NoIgnoreInputs => 0,
+            RetainedIgnoreObservation::NotListed => 1,
+            RetainedIgnoreObservation::InputsUnconfirmed(_) => 2,
+            RetainedIgnoreObservation::Unavailable => 3,
+            RetainedIgnoreObservation::Failed(_) => 4,
+        };
+        let stronger_unconfirmed = match (&self, &observation) {
+            (Self::InputsUnconfirmed(previous), Self::InputsUnconfirmed(next)) => {
+                next.supersedes(previous)
+            }
+            _ => false,
+        };
+        if strength(&observation) > strength(&self) || stronger_unconfirmed {
+            observation
+        } else {
+            self
+        }
+    }
+}
+
+/// One listing and its ignore-input observation, acquired by the same owner.
+/// The observation describes this listing even after the shared cache changes.
+#[derive(Clone)]
+pub struct ObservedWorkspaceFileListing {
+    pub listing: SharedWorkspaceFileListing,
+    pub ignore_observation: RetainedIgnoreObservation,
+    pub selection: CapturedWorkspaceSelection,
+}
+
+impl ObservedWorkspaceFileListing {
+    /// Preserve the default conservative observation for a caller-owned listing.
+    /// A separate retained Ok receipt cannot certify this supplied listing.
+    pub fn from_uncertified_listing(
+        project: &dyn Project,
+        listing: SharedWorkspaceFileListing,
+        additional_files: &BTreeSet<ProjectFile>,
+    ) -> Self {
+        let ignore_observation = match project.retained_ignore_observation() {
+            // A late successful observation cannot certify the returned listing.
+            RetainedIgnoreObservation::Ok => RetainedIgnoreObservation::Unavailable,
+            observation => observation,
+        };
+        let selection_files = if additional_files.is_subset(&listing.0) {
+            Arc::clone(&listing.0)
+        } else {
+            Arc::new(listing.0.union(additional_files).cloned().collect())
+        };
+        let observation = project.ignore_observation_for_files(&selection_files);
+        let selection = CapturedWorkspaceSelection::Observed {
+            root: project.root().to_path_buf(),
+            files: selection_files,
+            observation,
+        };
+        Self {
+            selection,
+            listing,
+            ignore_observation,
+        }
+    }
+}
+
+/// Immutable rule data captured by a listing owner. Selection never reopens
+/// the project or reads a later cache generation.
+#[derive(Clone)]
+pub enum CapturedWorkspaceSelection {
+    Matcher {
+        matcher: Result<Arc<BifrostIgnoreMatcher>, IgnoreObservationError>,
+        lineage: Option<WorkspaceMembershipLineage>,
+        /// Whether the listing came from Git's index and status rather than a
+        /// filesystem walk. Git observes changes to Git-listed files only, so
+        /// only a Git-backed listing can be bound to a commit (#15006).
+        git_backed: bool,
+    },
+    Unignored(IgnoreRulesEvidence),
+    ExplicitSources(Box<CapturedWorkspaceSelection>),
+    Roots {
+        root: PathBuf,
+        children: Vec<(PathBuf, CapturedWorkspaceSelection)>,
+    },
+    Overlay {
+        delegate: Box<CapturedWorkspaceSelection>,
+        overlays: BTreeSet<ProjectFile>,
+    },
+    Observed {
+        root: PathBuf,
+        files: Arc<BTreeSet<ProjectFile>>,
+        observation: Result<IgnoreObservation, IgnoreObservationError>,
+    },
+}
+
+enum CapturedSelectionHint {
+    Selected,
+    IgnoredByRules,
+    Other,
+}
+
+impl CapturedWorkspaceSelection {
+    /// Cheap captured facts used only to avoid an overlay's disk probe.
+    /// Custom exclusions and failures stay Other, leaving admission to the
+    /// single probe and existing selection without failing the inventory.
+    fn selection_hint(&self, file: &ProjectFile) -> CapturedSelectionHint {
+        use CapturedSelectionHint::{IgnoredByRules, Other, Selected};
+
+        let source = file.language() != Language::None;
+        match self {
+            Self::Matcher {
+                matcher: Ok(matcher),
+                ..
+            } => {
+                if matcher.is_ignored(file) {
+                    IgnoredByRules
+                } else if source {
+                    Selected
+                } else {
+                    Other
+                }
+            }
+            Self::Matcher {
+                matcher: Err(_), ..
+            } => Other,
+            Self::Unignored(_) => {
+                if source {
+                    Selected
+                } else {
+                    Other
+                }
+            }
+            // Explicit sources override a known rule exclusion. Unknown
+            // classification still takes the conservative single probe.
+            Self::ExplicitSources(delegate) => match delegate.selection_hint(file) {
+                Selected | IgnoredByRules if source => Selected,
+                _ => Other,
+            },
+            Self::Observed {
+                files,
+                observation: Ok(observation),
+                ..
+            } if files.contains(file) && observation.selected.contains(file) => Selected,
+            // Positional ignore decisions and subtree projection would need
+            // a workspace scan. Preserve the original selection instead.
+            Self::Observed { .. } | Self::Overlay { .. } | Self::Roots { .. } => Other,
+        }
+    }
+
+    /// Whether this selection's listing is Git-backed (see
+    /// [`CapturedWorkspaceSelection::Matcher`]). Every other shape (a walk,
+    /// explicit sources, overlays, multiple roots) is not.
+    pub fn git_backed(&self) -> bool {
+        matches!(
+            self,
+            Self::Matcher {
+                git_backed: true,
+                ..
+            }
+        )
+    }
+
+    pub fn point_observation(&self) -> Option<WorkspaceMembershipPointObservation> {
+        let Self::Matcher {
+            matcher: Ok(matcher),
+            lineage: Some(lineage),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some(WorkspaceMembershipPointObservation {
+            lineage: *lineage,
+            matcher: Arc::clone(matcher),
+        })
+    }
+
+    fn rules_evidence(&self) -> IgnoreRulesEvidence {
+        match self {
+            Self::Matcher {
+                matcher: Ok(matcher),
+                ..
+            } => IgnoreRulesEvidence::Known(matcher.rules_digest()),
+            Self::Matcher {
+                matcher: Err(error),
+                ..
+            } => IgnoreRulesEvidence::Unavailable(error.clone()),
+            Self::Unignored(evidence) => evidence.clone(),
+            Self::ExplicitSources(ignore) => ignore.rules_evidence(),
+            Self::Overlay { delegate, .. } => delegate.rules_evidence(),
+            Self::Observed {
+                observation: Ok(observation),
+                ..
+            } => observation.rules_evidence.clone(),
+            Self::Observed {
+                observation: Err(error),
+                ..
+            } => IgnoreRulesEvidence::Unavailable(error.clone()),
+            Self::Roots { root, children } => {
+                let mut hash = crate::analyzer::canonical_hash::CanonicalHasher::new(
+                    b"bifrost-multiroot-ignore-rules:v1",
+                );
+                for (child, selection) in children {
+                    hash.field(
+                        "root",
+                        crate::path_utils::workspace_relative_slash_path(
+                            child
+                                .strip_prefix(root)
+                                .expect("child root belongs to common root"),
+                        )
+                        .as_bytes(),
+                    );
+                    match selection.rules_evidence() {
+                        IgnoreRulesEvidence::Known(digest) => hash.field("rules", &digest),
+                        IgnoreRulesEvidence::Unavailable(error) => {
+                            return IgnoreRulesEvidence::Unavailable(error);
+                        }
+                    }
+                }
+                IgnoreRulesEvidence::Known(hash.finish())
+            }
+        }
+    }
+
+    pub fn into_observation(
+        self,
+        files: &BTreeSet<ProjectFile>,
+    ) -> Result<IgnoreObservation, IgnoreObservationError> {
+        let rules_evidence = self.rules_evidence();
+        match self {
+            Self::Matcher { matcher, .. } => {
+                let matcher = matcher?;
+                Ok(observe_file_selection(
+                    files,
+                    |file| matcher.is_ignored(file),
+                    rules_evidence,
+                ))
+            }
+            Self::Unignored(_) => Ok(observe_file_selection(files, |_| false, rules_evidence)),
+            Self::ExplicitSources(ignore) => {
+                // Explicit sources keep their membership while the frozen live
+                // owner still supplies classification and matcher failures.
+                let mut observation = ignore.into_observation(files)?;
+                observation.selected = files
+                    .iter()
+                    .filter(|file| file.language() != Language::None)
+                    .cloned()
+                    .collect();
+                Ok(observation)
+            }
+            Self::Observed {
+                root,
+                files: captured,
+                observation,
+            } => {
+                if captured.as_ref() == files {
+                    return observation;
+                }
+                if !files.is_subset(&captured) {
+                    return Err(IgnoreObservationError::new(
+                        &root,
+                        IgnoreObservationOperation::Matcher,
+                        io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "captured custom selection does not cover this listing",
+                        ),
+                    ));
+                }
+                let mut observation = observation?;
+                observation.ignored = captured
+                    .iter()
+                    .zip(observation.ignored)
+                    .filter(|(file, _)| files.contains(*file))
+                    .map(|(_, ignored)| ignored)
+                    .collect();
+                observation.selected.retain(|file| files.contains(file));
+                Ok(observation)
+            }
+
+            Self::Overlay { delegate, overlays } => {
+                let mut observation = delegate.into_observation(files)?;
+                for (file, ignored) in files.iter().zip(&observation.ignored) {
+                    if !ignored && file.language() != Language::None && overlays.contains(file) {
+                        observation.selected.insert(file.clone());
+                    }
+                }
+                Ok(observation)
+            }
+            Self::Roots { root, children } => {
+                let mut selected = BTreeSet::new();
+                let mut ignored = BTreeSet::new();
+                for (child, selection) in children {
+                    let child_files = files
+                        .iter()
+                        .filter_map(|file| {
+                            let absolute = file.abs_path();
+                            absolute
+                                .strip_prefix(&child)
+                                .ok()
+                                .map(|relative| ProjectFile::new(child.clone(), relative))
+                        })
+                        .collect::<BTreeSet<_>>();
+                    let observation = selection.into_observation(&child_files)?;
+                    let common = |file: &ProjectFile| {
+                        ProjectFile::new(
+                            root.clone(),
+                            file.abs_path()
+                                .strip_prefix(&root)
+                                .expect("child file belongs to common root"),
+                        )
+                    };
+                    for (file, is_ignored) in child_files.iter().zip(&observation.ignored) {
+                        if *is_ignored {
+                            ignored.insert(common(file));
+                        }
+                    }
+                    selected.extend(observation.selected.iter().map(common));
+                }
+                if let IgnoreRulesEvidence::Known(digest) = &rules_evidence {
+                    publish_ignore_rules(*digest);
+                }
+                Ok(IgnoreObservation {
+                    ignored: files.iter().map(|file| ignored.contains(file)).collect(),
+                    selected,
+                    rules_evidence,
+                })
+            }
+        }
+    }
+}
+
+fn observe_file_selection(
+    files: &BTreeSet<ProjectFile>,
+    is_ignored: impl Fn(&ProjectFile) -> bool,
+    rules_evidence: IgnoreRulesEvidence,
+) -> IgnoreObservation {
+    let ignored = files.iter().map(&is_ignored).collect::<Vec<_>>();
+    let selected = files
+        .iter()
+        .zip(&ignored)
+        .filter(|(file, ignored)| file.language() != Language::None && !**ignored)
+        .map(|(file, _)| file.clone())
+        .collect();
+    if let IgnoreRulesEvidence::Known(digest) = &rules_evidence {
+        publish_ignore_rules(*digest);
+    }
+    IgnoreObservation {
+        ignored,
+        selected,
+        rules_evidence,
+    }
 }
 
 /// The one mapping from a retained matcher and input receipt to an
@@ -745,6 +1385,60 @@ fn retained_ignore_observation_of(
         (Ok(_), Err(cause)) => RetainedIgnoreObservation::InputsUnconfirmed(cause.clone()),
         (Err(cause), _) => RetainedIgnoreObservation::Failed(cause.clone()),
     }
+}
+
+/// The ignore observation of `observed`'s own captured rules over its files,
+/// computed once and published as the file set read. No answer mixes one
+/// walk's files with another walk's rules.
+pub fn observed_selection(
+    project: &dyn Project,
+    observed: &ObservedWorkspaceFileListing,
+) -> io::Result<IgnoreObservation> {
+    let _project_read = listing_read(project);
+    let observation = observed
+        .selection
+        .clone()
+        .into_observation(&observed.listing.0)
+        .map_err(io::Error::from)?;
+    super::project_reads::publish_observed_file_set(project, &observed.listing.0, &observation)?;
+    Ok(observation)
+}
+
+/// The files of one language that `observed`'s own rules select.
+pub fn analyzable_files_of(
+    project: &dyn Project,
+    observed: &ObservedWorkspaceFileListing,
+    language: Language,
+) -> io::Result<BTreeSet<ProjectFile>> {
+    // Only this language's files go through the matcher, as before: selection
+    // is per file, so the subset answer equals the full answer's slice.
+    let files = observed
+        .listing
+        .0
+        .iter()
+        .filter(|file| file.language() == language)
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let _project_read = listing_read(project);
+    let observation = observed
+        .selection
+        .clone()
+        .into_observation(&files)
+        .map_err(io::Error::from)?;
+    // The receipt describes the whole captured listing, the set replay
+    // reproduces under its key. Nobody consumes it without a capturing recorder, so
+    // a plain call pays only the language's share.
+    if project
+        .project_read_slot()
+        .is_some_and(ProjectReadSlot::has_capturing_recorder)
+    {
+        super::project_reads::publish_captured_file_set(
+            project,
+            &observed.listing.0,
+            &observed.selection,
+        )?;
+    }
+    Ok(observation.selected)
 }
 
 /// Build inventory available independently of the source-analysis membership.
@@ -770,6 +1464,10 @@ pub trait Project: AsProject + Send + Sync {
         false
     }
 
+    /// Adopt the retention budget of the analyzer capturing this project's
+    /// membership, for state the project retains on that analyzer's behalf.
+    fn adopt_retention_budget(&self, _budget: &crate::retention_budget::RetentionBudget) {}
+
     /// For callers that must refuse success when the current listing could not
     /// be certified. Reads retained state only; never refreshes or re-stats.
     /// Whether this generation's listing still has the owner's current,
@@ -779,8 +1477,60 @@ pub trait Project: AsProject + Send + Sync {
         false
     }
 
+    /// Capture the listing's own receipt, never a later shared-cache refill.
+    /// Owners with mutable ignore inputs override this to acquire both together.
+    fn all_files_with_ignore_observation(&self) -> io::Result<ObservedWorkspaceFileListing> {
+        self.all_files_with_ignore_observation_for(&BTreeSet::new())
+    }
+
+    /// Capture ignore decisions for these additional selection paths in the
+    /// same acquisition as the listing. They do not enter file-tool membership.
+    fn all_files_with_ignore_observation_for(
+        &self,
+        additional_files: &BTreeSet<ProjectFile>,
+    ) -> io::Result<ObservedWorkspaceFileListing> {
+        Ok(ObservedWorkspaceFileListing::from_uncertified_listing(
+            self.as_project(),
+            self.all_files_with_omissions()?,
+            additional_files,
+        ))
+    }
+
+    /// Bind a listing a caller holds without its observation to the rules of
+    /// the walk that produced it, or refuse it with the typed stale-listing
+    /// error. A listing is never paired with rules that did not produce it.
+    /// The default REFUSES. An absent or unavailable retained observation is
+    /// not evidence that this project produced the pair: only an implementor
+    /// that can recognize its own listing (by the identity of a retained
+    /// record, or by owning immutable values) may bind, so a new implementor
+    /// fails closed instead of pairing a foreign listing with its rules.
+    fn bind_listing(
+        &self,
+        _listing: &SharedWorkspaceFileListing,
+    ) -> io::Result<ObservedWorkspaceFileListing> {
+        Err(stale_listing_error())
+    }
+
     fn retained_ignore_observation(&self) -> RetainedIgnoreObservation {
         RetainedIgnoreObservation::Unavailable
+    }
+
+    /// Paths recorded by the prior listing's available ignore-input receipt.
+    /// Reads retained state only, even after disk deletion, so
+    /// an update fence can classify former directory prefixes. This is not a
+    /// receipt validity check; retained_ignore_observation owns certification.
+    fn retained_ignore_input_paths(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// Read-only timing preflight for an explicit update. This never certifies
+    /// or acquires a listing, and leaves final validation to the update owner.
+    fn preflight_ignore_input_timestamps(
+        &self,
+        _changed: &BTreeSet<ProjectFile>,
+        _directory_scopes: &BTreeSet<ProjectFile>,
+    ) -> Result<IgnoreInputPreflight, InputReceiptUnavailable> {
+        Ok(IgnoreInputPreflight::Unchanged)
     }
 
     fn ignore_rules_digest(&self) -> io::Result<[u8; 32]> {
@@ -1036,6 +1786,15 @@ pub trait Project: AsProject + Send + Sync {
         Ok(false)
     }
 
+    /// Recorded exact-path absence probe for non-indexed targets (e.g. non-`.rs`
+    /// `#[path]`/`include!` module candidates). Fails closed to
+    /// [`ProjectPathAbsence::PresentOrUnproven`] unless the project can certify
+    /// the path is absent, not ignored by `.bifrostignore` or `.gitignore`,
+    /// not behind a symlink/omission, and free of case-fold collisions.
+    fn probe_exact_path_absence(&self, _rel_path: &Path) -> ProjectPathAbsence {
+        ProjectPathAbsence::PresentOrUnproven
+    }
+
     /// Observe custom selection and per-path overrides without assuming filesystem rules.
     fn ignore_observation_for_files(
         &self,
@@ -1150,7 +1909,7 @@ pub trait Project: AsProject + Send + Sync {
                     |source| Some(source.oid()),
                 )
                 .map(|snapshot| snapshot.source().to_owned()),
-            None => decode_source_bytes(std::fs::read(file.abs_path())?),
+            None => decode_source_bytes(read_disk_source_bytes(file)?),
         }
     }
 
@@ -1270,9 +2029,35 @@ pub trait Project: AsProject + Send + Sync {
     /// bundle, or an advance of this generation. Immutable/disk projects use
     /// zero because analyzer updates already create a fresh cache owner.
     /// Neither zero nor nonzero is a test of a project's capabilities.
+    ///
+    /// Inputs that change in place without a new analyzer (a runtime provider
+    /// snapshot, a model publication, a withdrawn source) advance the separate
+    /// [`analyzer_input_epoch`] instead; memos that read those inputs consult
+    /// it (#14817). It is not folded in here, because this generation also
+    /// judges whether an in-flight operation's inputs moved, and a publication
+    /// in one workspace must not fail another workspace's operations.
     fn analysis_generation(&self) -> u64 {
         0
     }
+}
+
+/// Advances whenever an analyzer's inputs change in place, without a new
+/// analyzer: a Python runtime provider snapshot installed on the live
+/// selection, a semantic-model publication that changes the active models, or
+/// a corrupt source publication withdrawn from the store (#14817).
+static ANALYZER_INPUT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// The process-wide count of in-place analyzer input changes. Memos that read
+/// those inputs key on it or compare it on a hit. It is process-local and must
+/// never enter a persisted key.
+pub fn analyzer_input_epoch() -> u64 {
+    ANALYZER_INPUT_EPOCH.load(Ordering::Acquire)
+}
+
+/// Record that analyzer inputs changed in place, after the change is visible.
+/// Memos keyed by or compared on [`Project::analysis_generation`] retire.
+pub fn advance_analyzer_input_epoch() {
+    ANALYZER_INPUT_EPOCH.fetch_add(1, Ordering::AcqRel);
 }
 
 fn disk_has_exact_directory_entry(file: &ProjectFile) -> io::Result<bool> {
@@ -1287,6 +2072,12 @@ fn disk_has_exact_directory_entry(file: &ProjectFile) -> io::Result<bool> {
 // Git repositories are enumerated by native Git. A directory walk is rooted
 // at the explicitly selected workspace, including the all-hidden Git fallback.
 // Keep this boundary shared by inventory and directory-entry observations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkspaceEnumeration {
+    Git,
+    Walk,
+}
+
 fn workspace_walk_builder(root: &Path) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
     builder
@@ -1382,6 +2173,42 @@ pub fn resolve_update_paths_with_refresh(
     listing: &mut SharedWorkspaceFileListing,
     explicitly_read: &dyn Fn(&ProjectFile) -> bool,
 ) -> io::Result<BTreeSet<ProjectFile>> {
+    resolve_update_paths_with_listing_refresh(project, changed, listing, explicitly_read, || {
+        project.all_files_with_omissions()
+    })
+}
+
+/// Keep the refreshed listing and its own ignore observation together.
+pub fn resolve_observed_update_paths_with_refresh(
+    project: &dyn Project,
+    changed: &BTreeSet<ProjectFile>,
+    observed: &mut ObservedWorkspaceFileListing,
+    explicitly_read: &dyn Fn(&ProjectFile) -> bool,
+) -> io::Result<BTreeSet<ProjectFile>> {
+    resolve_update_paths_with_listing_refresh(
+        project,
+        changed,
+        &mut observed.listing,
+        explicitly_read,
+        || {
+            // The owner's refresh always publishes, even if a reader refilled
+            // the slot the invalidation emptied.
+            let refreshed =
+                publishing_workspace_listing(|| project.all_files_with_ignore_observation())?;
+            observed.ignore_observation = refreshed.ignore_observation;
+            observed.selection = refreshed.selection;
+            Ok(refreshed.listing)
+        },
+    )
+}
+
+fn resolve_update_paths_with_listing_refresh(
+    project: &dyn Project,
+    changed: &BTreeSet<ProjectFile>,
+    listing: &mut SharedWorkspaceFileListing,
+    explicitly_read: &dyn Fn(&ProjectFile) -> bool,
+    mut refresh_listing: impl FnMut() -> io::Result<SharedWorkspaceFileListing>,
+) -> io::Result<BTreeSet<ProjectFile>> {
     let (resolved, mut refresh, explicit_inputs) =
         resolve_update_paths_with_explicit_inputs(project, changed, &listing.0, explicitly_read)?;
     // Patch watcher deletions before capture so removed configuration inputs
@@ -1398,12 +2225,7 @@ pub fn resolve_update_paths_with_refresh(
             Ok(metadata) if !metadata.file_type().is_file() => refresh = true,
             Ok(_) => {}
             // A former child of a directory that became a file is gone too.
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
+            Err(error) if crate::path_utils::is_removed_path_error(&error) => {
                 removed.push(file.clone())
             }
             Err(error) => return Err(error),
@@ -1452,12 +2274,12 @@ pub fn resolve_update_paths_with_refresh(
     }
     if !refresh {
         if patched {
-            *listing = project.all_files_with_omissions()?;
+            *listing = refresh_listing()?;
         }
         return Ok(resolved);
     }
     project.invalidate_cached_file_listing();
-    *listing = project.all_files_with_omissions()?;
+    *listing = refresh_listing()?;
     Ok(resolve_update_paths_with_explicit_inputs(project, changed, &listing.0, explicitly_read)?.0)
 }
 
@@ -1593,10 +2415,28 @@ fn resolve_update_paths_with_explicit_inputs(
     Ok((resolved, refresh_listing, explicit_inputs))
 }
 
+fn open_disk_source(file: &ProjectFile) -> io::Result<std::fs::File> {
+    use crate::contained_read::NonRegularFile;
+
+    crate::contained_read::open_file(file.root(), file.rel_path()).map_err(|error| {
+        if NonRegularFile::is(&error) {
+            io::Error::new(io::ErrorKind::Unsupported, NonRegularFile)
+        } else {
+            error
+        }
+    })
+}
+
+fn read_disk_source_bytes(file: &ProjectFile) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_disk_source(file)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 fn read_disk_file_snapshot(file: &ProjectFile) -> io::Result<ProjectFileSnapshot> {
     #[cfg(any(test, feature = "test-support"))]
     super::project_reads::count_project_io(super::project_reads::ProjectIo::Source);
-    std::fs::read(file.abs_path()).map(ProjectFileSnapshot::disk)
+    read_disk_source_bytes(file).map(ProjectFileSnapshot::disk)
 }
 
 fn read_disk_source_snapshot(file: &ProjectFile) -> io::Result<ProjectSourceSnapshot> {
@@ -1620,11 +2460,15 @@ fn read_disk_source_bytes_limited(
     #[cfg(any(test, feature = "test-support"))]
     super::project_reads::count_project_io(super::project_reads::ProjectIo::Source);
     let mut source = Vec::new();
-    let read_limit = u64::try_from(max_bytes)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1);
-    std::fs::File::open(file.abs_path())?
-        .take(read_limit)
+    let max = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let opened = open_disk_source(file)?;
+    // An oversized file is refused from its opened handle's size, unread; the
+    // bounded read below still catches one that grows after the open.
+    if opened.metadata()?.len() > max {
+        return Ok(None);
+    }
+    opened
+        .take(max.saturating_add(1))
         .read_to_end(&mut source)?;
     Ok((source.len() <= max_bytes).then_some(source))
 }
@@ -1814,6 +2658,22 @@ impl Project for TestProject {
         self.listing_count.load(Ordering::Relaxed)
     }
 
+    /// A test fixture reads the live disk with no ignore rules of its own, so
+    /// there is no retained walk a listing could be stale against: a pair
+    /// that lists what a fresh acquisition lists is this project's own view.
+    /// Any other pair is refused.
+    fn bind_listing(
+        &self,
+        listing: &SharedWorkspaceFileListing,
+    ) -> io::Result<ObservedWorkspaceFileListing> {
+        let observed = self.all_files_with_ignore_observation()?;
+        if *observed.listing.0 == *listing.0 && *observed.listing.1 == *listing.1 {
+            Ok(observed)
+        } else {
+            Err(stale_listing_error())
+        }
+    }
+
     fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
         self.all_files_with_omissions()
             .map(|(files, _)| (*files).clone())
@@ -1868,7 +2728,7 @@ impl Project for TestProject {
             .project_read_slot()
             .map(|slot| slot.path(self.as_project(), rel_path));
         let file = ProjectFile::new(self.root.clone(), rel_path.to_path_buf());
-        (super::project_reads::observed_path_kind(&file.abs_path())
+        (super::project_reads::observed_path_kind(file.root(), file.rel_path())
             == super::project_reads::WorkspacePathKind::File)
             .then_some(file)
     }
@@ -1916,6 +2776,7 @@ struct CachedFileListing {
     symlinks: Arc<SymlinkTargets>,
     matcher: Result<Arc<BifrostIgnoreMatcher>, IgnoreObservationError>,
     receipt: ProjectReadReceipt,
+    enumeration: WorkspaceEnumeration,
     ignore_inputs: ignore_inputs::InputReceipt,
     // The slot certifies a listing state, independent of refreshed stat observations.
     input_slot: u64,
@@ -2227,121 +3088,198 @@ impl WorkspaceFileListingCache {
             .lock()
             .expect("workspace file listing cache poisoned");
         let cached = slot.as_ref()?;
-        if cached.revalidation_pending
-            || cached.generation != self.generation.load(Ordering::Acquire)
-            || !Arc::ptr_eq(&cached.files, &listing.0)
-            || !Arc::ptr_eq(&cached.omissions, &listing.1)
-        {
+        if !Arc::ptr_eq(&cached.files, &listing.0) || !Arc::ptr_eq(&cached.omissions, &listing.1) {
             return None;
         }
-        cached.ignore_inputs.as_ref().ok()?;
         Some(WorkspaceMembershipPointObservation {
-            lineage: WorkspaceMembershipLineage {
-                sequence: cached.generation,
-                owner: self.view_id,
-                walk: self.walk_lineage.load(Ordering::Acquire),
-                // Equal re-listings refresh observations in the same slot.
-                // Unknown never certifies. A generation captured while Unknown
-                // needs one full comparison after certification, then recovers.
-                receipt: cached.input_slot,
-            },
+            lineage: self.point_lineage_of(cached)?,
             matcher: Arc::clone(cached.matcher.as_ref().ok()?),
         })
     }
 
+    fn point_lineage_of(&self, cached: &CachedFileListing) -> Option<WorkspaceMembershipLineage> {
+        if cached.revalidation_pending
+            || cached.generation != self.generation.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        cached.matcher.as_ref().ok()?;
+        cached.ignore_inputs.as_ref().ok()?;
+        Some(WorkspaceMembershipLineage {
+            sequence: cached.generation,
+            owner: self.view_id,
+            walk: self.walk_lineage.load(Ordering::Acquire),
+            receipt: cached.input_slot,
+        })
+    }
+
+    fn captured_selection_of(&self, cached: &CachedFileListing) -> CapturedWorkspaceSelection {
+        CapturedWorkspaceSelection::Matcher {
+            matcher: cached.matcher.clone(),
+            lineage: self.point_lineage_of(cached),
+            git_backed: cached.enumeration == WorkspaceEnumeration::Git,
+        }
+    }
+
     pub fn listing(&self) -> io::Result<SharedWorkspaceFileListing> {
         self.project_reads.cached_inventory(&self.root, || {
-            let mut slot = self
-                .cached
-                .lock()
-                .expect("workspace file listing cache poisoned");
-            let generation = self.generation.load(Ordering::Acquire);
-            if let Some(cached) = slot.as_ref()
-                && !cached.revalidation_pending
-                && cached.generation == generation
-            {
-                publish_receipt(cached.receipt.clone());
-                return Ok((Arc::clone(&cached.files), Arc::clone(&cached.omissions)));
-            }
-            let mut failure = self
-                .failed_listing
-                .lock()
-                .expect("listing failure lock poisoned");
-            if let Some((failed_generation, error)) = &*failure
-                && *failed_generation == generation
-            {
-                return Err(io::Error::from(error.clone()));
-            }
-            self.walks.fetch_add(1, Ordering::Relaxed);
-            let mut listing = match collect_workspace_files_with_omissions(&self.root) {
-                Ok(listing) => {
-                    *failure = None;
-                    listing
-                }
-                Err(cause) => {
-                    let error = IgnoreObservationError::new(
-                        &self.root,
-                        IgnoreObservationOperation::Listing,
-                        cause,
-                    );
-                    eprintln!("workspace ignore observation incomplete: {error}");
-                    *failure = Some((generation, error.clone()));
-                    return Err(error.into());
-                }
-            };
-            listing.omissions.sort_by(|left, right| {
-                left.path
-                    .cmp(&right.path)
-                    .then_with(|| (left.reason as u8).cmp(&(right.reason as u8)))
-            });
-            // A receipt can become stale without changing either membership
-            // or analyzable selection. Keep the published listing's lineage
-            // and storage in that case; only its input observations moved.
-            if let Some(cached) = slot.as_mut()
-                && cached.generation == generation
-                && *cached.files == listing.files
-                && *cached.omissions == listing.omissions
-                && let (Ok(old), Some(Ok(new))) = (&cached.matcher, &listing.matcher)
-                && cached
-                    .files
-                    .iter()
-                    .all(|file| old.is_ignored(file) == new.is_ignored(file))
-            {
-                cached.symlinks = Arc::new(listing.symlinks);
-                cached.matcher = listing.matcher.expect("listing captured its matcher");
-                cached.receipt = ignore_matcher_receipt(&cached.matcher, &cached.files);
-                cached.ignore_inputs = listing.ignore_inputs;
-                cached.revalidation_pending = false;
-                publish_receipt(cached.receipt.clone());
-                return Ok((Arc::clone(&cached.files), Arc::clone(&cached.omissions)));
-            }
-            self.walk_lineage.fetch_add(1, Ordering::Release);
-            let files = Arc::new(listing.files);
-            let omissions = Arc::new(listing.omissions);
-            let symlinks = Arc::new(listing.symlinks);
-            let matcher = listing.matcher.expect("listing captured its matcher");
-            let receipt = ignore_matcher_receipt(&matcher, &files);
-            // A non-equal replacement changes a published view. Initial or
-            // invalidated empty-slot warming alone does not change its epoch.
-            let generation = if slot.is_some() {
-                self.generation.fetch_add(1, Ordering::Release) + 1
-            } else {
-                generation
-            };
-            *slot = Some(CachedFileListing {
-                generation,
-                files: Arc::clone(&files),
-                omissions: Arc::clone(&omissions),
-                symlinks,
-                matcher,
-                receipt: receipt.clone(),
-                ignore_inputs: listing.ignore_inputs,
-                input_slot: next_project_view_id(),
-                revalidation_pending: false,
-            });
-            publish_receipt(receipt);
-            Ok((files, omissions))
+            self.listing_with_ignore_observation()
+                .map(|observed| observed.listing)
         })
+    }
+
+    /// The current generation's listing with its captured selection, or
+    /// `None` when none is cached or a revalidation is pending. Never walks.
+    fn current_observed(&self) -> Option<ObservedWorkspaceFileListing> {
+        let slot = self
+            .cached
+            .lock()
+            .expect("workspace file listing cache poisoned");
+        let cached = slot.as_ref()?;
+        (!cached.revalidation_pending
+            && cached.generation == self.generation.load(Ordering::Acquire))
+        .then(|| ObservedWorkspaceFileListing {
+            listing: (Arc::clone(&cached.files), Arc::clone(&cached.omissions)),
+            ignore_observation: retained_ignore_observation_of(
+                &cached.matcher,
+                &cached.ignore_inputs,
+            ),
+            selection: self.captured_selection_of(cached),
+        })
+    }
+
+    fn listing_with_ignore_observation(&self) -> io::Result<ObservedWorkspaceFileListing> {
+        self.project_reads
+            .cached_inventory(&self.root, || {
+                let mut slot = self
+                    .cached
+                    .lock()
+                    .expect("workspace file listing cache poisoned");
+                let generation = self.generation.load(Ordering::Acquire);
+                if let Some(cached) = slot.as_ref()
+                    && !cached.revalidation_pending
+                    && cached.generation == generation
+                {
+                    publish_receipt(cached.receipt.clone());
+                    return Ok((
+                        Arc::clone(&cached.files),
+                        (
+                            Arc::clone(&cached.omissions),
+                            retained_ignore_observation_of(&cached.matcher, &cached.ignore_inputs),
+                            self.captured_selection_of(cached),
+                        ),
+                    ));
+                }
+                let mut failure = self
+                    .failed_listing
+                    .lock()
+                    .expect("listing failure lock poisoned");
+                if let Some((failed_generation, error)) = &*failure
+                    && *failed_generation == generation
+                {
+                    return Err(io::Error::from(error.clone()));
+                }
+                self.walks.fetch_add(1, Ordering::Relaxed);
+                let mut listing = match collect_workspace_files_with_omissions(&self.root) {
+                    Ok(listing) => {
+                        *failure = None;
+                        listing
+                    }
+                    Err(cause) => {
+                        let error = IgnoreObservationError::new(
+                            &self.root,
+                            IgnoreObservationOperation::Listing,
+                            cause,
+                        );
+                        eprintln!("workspace ignore observation incomplete: {error}");
+                        *failure = Some((generation, error.clone()));
+                        return Err(error.into());
+                    }
+                };
+                listing.omissions.sort_by(|left, right| {
+                    left.path
+                        .cmp(&right.path)
+                        .then_with(|| (left.reason as u8).cmp(&(right.reason as u8)))
+                });
+                // A receipt can become stale without changing either membership
+                // or analyzable selection. Keep the published listing's lineage
+                // and storage in that case; only its input observations moved.
+                if let Some(cached) = slot.as_mut()
+                    && cached.generation == generation
+                    && *cached.files == listing.files
+                    && *cached.omissions == listing.omissions
+                    && let (Ok(old), Some(Ok(new))) = (&cached.matcher, &listing.matcher)
+                    && cached
+                        .files
+                        .iter()
+                        .all(|file| old.is_ignored(file) == new.is_ignored(file))
+                {
+                    // A rule change that leaves every listed decision equal still
+                    // replaces the matcher and receipt. The pair's identity is what
+                    // binds a caller's old listing, so it must not survive that
+                    // replacement: the old handle gets a refusal, not newer rules.
+                    let rules_changed = old.rules_digest() != new.rules_digest();
+                    if rules_changed {
+                        cached.files = Arc::new((*cached.files).clone());
+                        cached.omissions = Arc::new((*cached.omissions).clone());
+                    }
+                    // Equal membership can still switch Git/Walk ownership.
+                    // Future point updates must use this capture's mode.
+                    cached.enumeration = listing.enumeration;
+                    cached.symlinks = Arc::new(listing.symlinks);
+                    cached.matcher = listing.matcher.expect("listing captured its matcher");
+                    cached.receipt = ignore_matcher_receipt(&cached.matcher, &cached.files);
+                    cached.ignore_inputs = listing.ignore_inputs;
+                    cached.revalidation_pending = false;
+                    publish_receipt(cached.receipt.clone());
+                    return Ok((
+                        Arc::clone(&cached.files),
+                        (
+                            Arc::clone(&cached.omissions),
+                            retained_ignore_observation_of(&cached.matcher, &cached.ignore_inputs),
+                            self.captured_selection_of(cached),
+                        ),
+                    ));
+                }
+                self.walk_lineage.fetch_add(1, Ordering::Release);
+                let files = Arc::new(listing.files);
+                let omissions = Arc::new(listing.omissions);
+                let symlinks = Arc::new(listing.symlinks);
+                let matcher = listing.matcher.expect("listing captured its matcher");
+                let receipt = ignore_matcher_receipt(&matcher, &files);
+                // A non-equal replacement changes a published view. Initial or
+                // invalidated empty-slot warming alone does not change its epoch.
+                let generation = if slot.is_some() {
+                    self.generation.fetch_add(1, Ordering::Release) + 1
+                } else {
+                    generation
+                };
+                let ignore_observation =
+                    retained_ignore_observation_of(&matcher, &listing.ignore_inputs);
+                *slot = Some(CachedFileListing {
+                    generation,
+                    files: Arc::clone(&files),
+                    omissions: Arc::clone(&omissions),
+                    symlinks,
+                    matcher,
+                    receipt: receipt.clone(),
+                    enumeration: listing.enumeration,
+                    ignore_inputs: listing.ignore_inputs,
+                    input_slot: next_project_view_id(),
+                    revalidation_pending: false,
+                });
+                let selection =
+                    self.captured_selection_of(slot.as_ref().expect("published listing"));
+                publish_receipt(receipt);
+                Ok((files, (omissions, ignore_observation, selection)))
+            })
+            .map(|(files, (omissions, ignore_observation, selection))| {
+                ObservedWorkspaceFileListing {
+                    selection,
+                    listing: (files, omissions),
+                    ignore_observation,
+                }
+            })
     }
 
     fn listing_ignore_inputs_verified(&self, listing: &SharedWorkspaceFileListing) -> bool {
@@ -2459,7 +3397,9 @@ impl WorkspaceFileListingCache {
                 || {
                     let now =
                         classify_symlink(&symlinks.canonical_root, &absolute, link.path.clone());
-                    now.reason != link.reason || now.target != link.target
+                    now.reason != link.reason
+                        || now.target != link.target
+                        || now.admitted != link.admitted
                 }
         });
         if !changed {
@@ -2520,11 +3460,21 @@ impl WorkspaceFileListingCache {
         self.update_resolved_path(file, listed)
     }
 
-    fn removal_empties_rule_directory(
-        matcher: &BifrostIgnoreMatcher,
+    fn removal_requires_relisting(
+        cached: &CachedFileListing,
         files: &BTreeSet<ProjectFile>,
         removed: &[ProjectFile],
     ) -> bool {
+        // Git's empty inventory selects the explicit-root walk fallback.
+        // A point removal cannot discover the files that fallback admits.
+        if cached.enumeration == WorkspaceEnumeration::Git && files.is_empty() {
+            return true;
+        }
+        let Ok(matcher) = &cached.matcher else {
+            return true;
+        };
+        // Emptying a rule-bearing directory changes the rules a fresh listing
+        // compiles. Both batch removals and single watcher paths must re-list.
         removed.iter().any(|file| {
             let mut directory = file.rel_path().parent();
             while let Some(dir) = directory.filter(|dir| !dir.as_os_str().is_empty()) {
@@ -2582,15 +3532,12 @@ impl WorkspaceFileListingCache {
         for file in removed {
             files.remove(file);
         }
-        // A directory's ignore rules are compiled only while a listed file lies
-        // under it. Emptying a rule-bearing directory changes the rules a fresh
-        // listing builds, so re-list.
+        if Self::removal_requires_relisting(cached, &files, removed) {
+            return false;
+        }
         let Ok(matcher) = &cached.matcher else {
             return false;
         };
-        if Self::removal_empties_rule_directory(matcher, &files, removed) {
-            return false;
-        }
         let files = Arc::new(files);
         cached.receipt = matcher.receipt_for(&files);
         cached.files = files;
@@ -2635,6 +3582,15 @@ impl WorkspaceFileListingCache {
         if cached.files.contains(file) == listed {
             return true;
         }
+        // An empty Git listing falls back to Walk. A new entry can switch
+        // back to Git and retire files exposed by that fallback. Use the same
+        // repository discovery as fresh enumeration; it owns subtree selection.
+        if listed
+            && cached.enumeration == WorkspaceEnumeration::Walk
+            && crate::gitblob::discover(&self.root).is_some()
+        {
+            return false;
+        }
         if !listed
             && cached
                 .files
@@ -2652,9 +3608,7 @@ impl WorkspaceFileListingCache {
         let Ok(matcher) = &cached.matcher else {
             return false;
         };
-        if !listed
-            && Self::removal_empties_rule_directory(matcher, &files, std::slice::from_ref(file))
-        {
+        if !listed && Self::removal_requires_relisting(cached, &files, std::slice::from_ref(file)) {
             return false;
         }
         if listed
@@ -2682,7 +3636,47 @@ impl WorkspaceFileListingCache {
     }
 }
 
+fn stale_listing_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        "live workspace inventory changed since this file set was selected",
+    )
+}
+
+thread_local! {
+    /// Set while the rule owner publishes the listing a generation is built
+    /// from; a reader's listing never replaces the retained rules.
+    static LISTING_PUBLICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `publish` as the owner's publication of the workspace listing: the
+/// only scope in which an uncached listing replaces the retained matcher
+/// snapshot, moving its walk generation. The scope is thread-local and is
+/// entered by the publication call sites themselves, never by a reader.
+pub fn publishing_workspace_listing<T>(publish: impl FnOnce() -> T) -> T {
+    let _publication = ListingPublication::enter();
+    publish()
+}
+
+/// The scope of [`publishing_workspace_listing`] as a guard, for an owner
+/// whose whole body is publication.
+pub struct ListingPublication(bool);
+
+impl ListingPublication {
+    pub fn enter() -> Self {
+        Self(LISTING_PUBLICATION.with(|active| active.replace(true)))
+    }
+}
+
+impl Drop for ListingPublication {
+    fn drop(&mut self) {
+        LISTING_PUBLICATION.with(|active| active.set(self.0));
+    }
+}
+
 struct WalkedListing {
+    selection: CapturedWorkspaceSelection,
+    ignore_observation: RetainedIgnoreObservation,
     files: Arc<BTreeSet<ProjectFile>>,
     omissions: Arc<Vec<WorkspaceFileOmission>>,
     matcher: Result<Arc<BifrostIgnoreMatcher>, IgnoreObservationError>,
@@ -2691,6 +3685,11 @@ struct WalkedListing {
 
 #[derive(Debug, Clone)]
 struct IgnoreRulesSnapshot {
+    /// The files and omissions of the walk that produced this snapshot, held
+    /// weakly: a listing is bound to these rules only while BOTH are that
+    /// walk's own, so another acquisition's omissions never ride on them.
+    listing: Option<WeakWorkspaceFileListing>,
+    enumeration: WorkspaceEnumeration,
     ignore_inputs: ignore_inputs::InputReceipt,
     matcher: Result<Arc<BifrostIgnoreMatcher>, IgnoreObservationError>,
     receipt: ProjectReadReceipt,
@@ -2734,7 +3733,35 @@ struct InitialListing {
     epoch: u64,
 }
 
+/// The receipt's race window: an input stamped within this long of an
+/// observation can hide a later rewrite in the same timestamp tick.
+const RACY_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+
 impl IgnoreRulesSnapshot {
+    /// Whether a reader may keep answering from this matcher. A racy receipt
+    /// proves neither change nor sameness, and is reusable only while it is
+    /// still racy now; once the window has closed a reader takes the request's
+    /// private observation of the live rules. An unavailable receipt of any
+    /// other kind, or a failed stat, cannot prove reuse safe.
+    fn reader_may_reuse(&self) -> bool {
+        Self::receipt_allows_reuse(&self.ignore_inputs)
+    }
+
+    fn receipt_allows_reuse(receipt: &ignore_inputs::InputReceipt) -> bool {
+        match receipt {
+            Ok(inputs) => inputs.valid().unwrap_or(false),
+            // Reuse only while still racy now AND no recorded input is proven
+            // changed: a size or identity difference is not a race.
+            Err(unavailable) => {
+                unavailable.racy_timestamp().is_some_and(|stamp| {
+                    SystemTime::now()
+                        .duration_since(stamp)
+                        .is_ok_and(|age| age <= RACY_WINDOW)
+                }) && unavailable.racy_inputs_unchanged()
+            }
+        }
+    }
+
     fn inputs_valid(&self) -> bool {
         // An unavailable receipt or a failed stat cannot prove reuse safe.
         // Recompile through the listing collector in either case.
@@ -2763,6 +3790,8 @@ impl FilesystemProject {
         matcher: Arc<BifrostIgnoreMatcher>,
     ) -> Self {
         let receipt = matcher.receipt_for(&files);
+        let omissions = Arc::new(Vec::new());
+        let witness = (Arc::downgrade(&files), Arc::downgrade(&omissions));
         Self {
             project_reads: ProjectReadSlot::default(),
             view_id: next_project_view_id(),
@@ -2772,14 +3801,16 @@ impl FilesystemProject {
             cached_listing: None,
             initial_listing: Arc::new(Mutex::new(InitialListing {
                 files: Some(files),
-                omissions: Arc::new(Vec::new()),
+                omissions,
                 epoch: 0,
             })),
             bifrost_ignore: Arc::new(Mutex::new(IgnoreRulesSlot {
                 generation: 0,
                 snapshot: Some(IgnoreRulesSnapshot {
+                    listing: Some(witness),
                     matcher: Ok(matcher),
                     receipt,
+                    enumeration: WorkspaceEnumeration::Walk,
                     ignore_inputs: Err(ignore_inputs::unavailable(
                         root,
                         "no listing input receipt",
@@ -2807,19 +3838,18 @@ impl FilesystemProject {
             .expect("workspace listing captured its ignore matcher")
             .map_err(io::Error::from)?;
         let project = Self::from_listing_and_matcher(&root, Arc::clone(&files), matcher);
-        project
+        let mut slot = project
             .bifrost_ignore
             .lock()
-            .expect("Bifrost ignore matcher lock poisoned")
+            .expect("Bifrost ignore matcher lock poisoned");
+        let snapshot = slot
             .snapshot
             .as_mut()
-            .expect("constructor captured matcher")
-            .ignore_inputs = listing.ignore_inputs;
-        project
-            .initial_listing
-            .lock()
-            .expect("initial listing lock")
-            .omissions = Arc::new(listing.omissions);
+            .expect("constructor captured matcher");
+        snapshot.enumeration = listing.enumeration;
+        snapshot.ignore_inputs = listing.ignore_inputs;
+        drop(slot);
+        project.set_initial_omissions(Arc::new(listing.omissions));
         Ok(project)
     }
 
@@ -2846,17 +3876,63 @@ impl FilesystemProject {
         let (files, omissions) = listing.listing()?;
         let matcher = listing.matcher()?;
         let mut project = Self::from_listing_and_matcher(&root, files, matcher);
-        project
-            .initial_listing
-            .lock()
-            .expect("initial listing lock")
-            .omissions = omissions;
+        project.set_initial_omissions(omissions);
         project.cached_listing = Some(listing);
         Ok(project)
     }
 
+    /// The construction seed's real omissions, replacing the placeholder the
+    /// constructor started with; the retained walk's witness follows them, so
+    /// the seed pair binds as a whole.
+    fn set_initial_omissions(&self, omissions: Arc<Vec<WorkspaceFileOmission>>) {
+        let witness = Arc::downgrade(&omissions);
+        self.initial_listing
+            .lock()
+            .expect("initial listing lock")
+            .omissions = omissions;
+        if let Some((_, slot_omissions)) = self
+            .bifrost_ignore
+            .lock()
+            .expect("Bifrost ignore matcher lock poisoned")
+            .snapshot
+            .as_mut()
+            .and_then(|snapshot| snapshot.listing.as_mut())
+        {
+            *slot_omissions = witness;
+        }
+    }
+
     pub fn root_path(&self) -> &Path {
         &self.root
+    }
+
+    /// The matcher of the private observation this request already made for
+    /// the current walk generation, if any. A lookup agrees with the listing it
+    /// follows even when the retained rules are still inside their racy window
+    /// and an edit landed within it. The owner's publication never uses it.
+    fn held_request_matcher(&self) -> Option<io::Result<Arc<BifrostIgnoreMatcher>>> {
+        if LISTING_PUBLICATION.with(std::cell::Cell::get) {
+            return None;
+        }
+        let generation = self
+            .bifrost_ignore
+            .lock()
+            .expect("Bifrost ignore matcher lock poisoned")
+            .generation;
+        let ObservedWorkspaceFileListing {
+            selection:
+                CapturedWorkspaceSelection::Matcher {
+                    matcher: held_matcher,
+                    ..
+                },
+            ..
+        } = super::carried_context::request_held_listing((self.view_id, generation))?
+        else {
+            return None;
+        };
+        Some(held_matcher.map_err(io::Error::from).inspect(|matcher| {
+            publish_ignore_rules(matcher.rules_digest());
+        }))
     }
 
     /// The whole-workspace matcher: cached listing, retained snapshot, or the
@@ -2871,17 +3947,36 @@ impl FilesystemProject {
             publish_ignore_rules(matcher.rules_digest());
             return Ok(matcher);
         }
-        let slot = self
-            .bifrost_ignore
-            .lock()
-            .expect("Bifrost ignore matcher lock poisoned");
-        let retained = slot
-            .snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.matcher.clone());
-        drop(slot);
+        if let Some(held) = self.held_request_matcher() {
+            return held;
+        }
+        let retained = self
+            .retained_for_reader()
+            .map(|(matcher, _, reusable)| (matcher, reusable));
+        // A retained matcher answers only while its input receipt holds. A
+        // reader's listing no longer refreshes the slot, so a changed rule
+        // input is met with a private observation of the current rules. An
+        // empty slot (never walked, or explicitly invalidated) is filled by
+        // the rule owner's walk.
+        let publishing = LISTING_PUBLICATION.with(std::cell::Cell::get);
         let matcher = match retained {
-            Some(matcher) => matcher,
+            Some((matcher, true)) => matcher,
+            // The owner's own listing just published this matcher; a second
+            // publishing walk here would move the stamp under its keys.
+            Some((matcher, false)) if publishing => matcher,
+            Some((_, false)) => match self.private_observation()?.0.selection {
+                CapturedWorkspaceSelection::Matcher { matcher, .. } => matcher,
+                _ => unreachable!("a private observation carries its own walk's rules"),
+            },
+            // Another request emptied the slot after this request answered from
+            // it: the request keeps its rules, so the private observation's
+            // basis check applies instead of the publishing walk.
+            None if self.request_reused_the_retained_matcher() => {
+                match self.private_observation()?.0.selection {
+                    CapturedWorkspaceSelection::Matcher { matcher, .. } => matcher,
+                    _ => unreachable!("a private observation carries its own walk's rules"),
+                }
+            }
             None => self.walk_listing_and_matcher()?.matcher,
         }
         .map_err(io::Error::from)?;
@@ -2895,21 +3990,8 @@ impl FilesystemProject {
     /// here, so no digest is ever compiled for another file set than the
     /// listing's own (#13425).
     fn walk_listing_and_matcher(&self) -> io::Result<WalkedListing> {
-        let slot = self
-            .bifrost_ignore
-            .lock()
-            .expect("Bifrost ignore matcher lock poisoned");
-        let retained = slot.snapshot.clone();
-        let generation = slot.generation;
-        drop(slot);
-        // Both discovery and rule reuse follow the listing's input receipt.
-        // Explicit invalidation clears the slot; unreported rule edits fail
-        // its stat identities. An uncertified receipt cannot authorize reuse.
-        let listing = collect_workspace_files_with_retained_matcher(&self.root, retained.as_ref())?;
-        let files = Arc::new(listing.files);
-        let omissions = Arc::new(listing.omissions);
-        let matcher = listing.matcher.expect("listing matcher captured");
-        let receipt = ignore_matcher_receipt(&matcher, &files);
+        let (generation, listing, files, omissions, matcher, receipt) = self.observe_listing()?;
+        let ignore_observation = retained_ignore_observation_of(&matcher, &listing.ignore_inputs);
         #[cfg(test)]
         BEFORE_IGNORE_MATCHER_PUBLICATION.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {
@@ -2925,20 +4007,274 @@ impl FilesystemProject {
         // prior winning walk) through matcher rebuilding, never old publication.
         if slot.generation == generation {
             slot.replace(Some(IgnoreRulesSnapshot {
+                listing: Some((Arc::downgrade(&files), Arc::downgrade(&omissions))),
                 matcher: matcher.clone(),
                 receipt: receipt.clone(),
+                enumeration: listing.enumeration,
                 ignore_inputs: listing.ignore_inputs,
             }));
         } else {
             slot.replace(None);
         }
         drop(slot);
+        let selection = CapturedWorkspaceSelection::Matcher {
+            matcher: matcher.clone(),
+            lineage: None,
+            git_backed: listing.enumeration == WorkspaceEnumeration::Git,
+        };
         Ok(WalkedListing {
+            selection,
+            ignore_observation,
             files,
             omissions,
             matcher,
             receipt,
         })
+    }
+
+    /// One private observation: list the workspace, capture the matcher of
+    /// that same listing, and build the receipt, reading the retained
+    /// snapshot but never changing the slot or its walk generation.
+    #[allow(clippy::type_complexity)]
+    fn observe_listing(
+        &self,
+    ) -> io::Result<(
+        u64,
+        WorkspaceFileListing,
+        Arc<BTreeSet<ProjectFile>>,
+        Arc<Vec<WorkspaceFileOmission>>,
+        Result<Arc<BifrostIgnoreMatcher>, IgnoreObservationError>,
+        ProjectReadReceipt,
+    )> {
+        let slot = self
+            .bifrost_ignore
+            .lock()
+            .expect("Bifrost ignore matcher lock poisoned");
+        let retained = slot.snapshot.clone();
+        let generation = slot.generation;
+        drop(slot);
+        // Both discovery and rule reuse follow the listing's input receipt.
+        // Explicit invalidation clears the slot; unreported rule edits fail
+        // its stat identities. An uncertified receipt cannot authorize reuse.
+        let mut listing =
+            collect_workspace_files_with_retained_matcher(&self.root, retained.as_ref())?;
+        let files = Arc::new(std::mem::take(&mut listing.files));
+        let omissions = Arc::new(std::mem::take(&mut listing.omissions));
+        let matcher = listing.matcher.take().expect("listing matcher captured");
+        let receipt = ignore_matcher_receipt(&matcher, &files);
+        Ok((generation, listing, files, omissions, matcher, receipt))
+    }
+
+    /// One private observation, shared by every consumer of the current
+    /// request: a project that cannot prove its retained rules reusable would
+    /// otherwise walk the workspace (and, with a submodule, scan the whole
+    /// repository) once per lookup. Outside any request scope each call
+    /// observes for itself. Never retained past the request.
+    fn private_observation(
+        &self,
+    ) -> io::Result<(ObservedWorkspaceFileListing, ProjectReadReceipt)> {
+        // A point lookup of this request that reused the retained matcher
+        // fixed the request's rules. A listing may not answer the same
+        // request under different rules: a stale basis is refused, and
+        // nothing of the refused observation is kept for the request. The
+        // verdict arrives under the request's lock (holder before slot).
+        let observe = |basis: Option<[u8; 32]>| {
+            let (observed_generation, listing, files, omissions, matcher, receipt) =
+                self.observe_listing()?;
+            if let Some(basis) = basis
+                && !matches!(&matcher, Ok(matcher) if matcher.rules_digest() == basis)
+            {
+                return Err(stale_listing_error());
+            }
+            // A fresh walk that finds rules the retained matcher does not know
+            // (a new directory with its own ignore file) proves the retained
+            // matcher stale. A reader never publishes, but it must not leave a
+            // matcher in place that it just contradicted, or a point lookup
+            // would answer under rules this listing already left behind.
+            // Conversely, when the retained snapshot only held a racy receipt
+            // and this walk non-racily re-verified the exact same ruleset,
+            // enumeration, file-set receipt, and live listing at the same
+            // generation, refresh only `ignore_inputs` so `receipt_allows_reuse`
+            // does not stay false forever.
+            if let Ok(new_matcher) = &matcher {
+                let mut slot = self
+                    .bifrost_ignore
+                    .lock()
+                    .expect("Bifrost ignore matcher lock poisoned");
+                let retained_digest = slot
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.matcher.as_ref().ok())
+                    .map(|old_matcher| old_matcher.rules_digest());
+                if retained_digest.is_some_and(|retained| retained != new_matcher.rules_digest()) {
+                    // The generation stays: the request's captured listing is keyed
+                    // by it, and the request must keep reading that one observation.
+                    slot.snapshot = None;
+                } else if slot.generation == observed_generation
+                    && let Some(snapshot) = slot.snapshot.as_mut()
+                    && snapshot
+                        .ignore_inputs
+                        .as_ref()
+                        .is_err_and(|unavailable| unavailable.racy_timestamp().is_some())
+                    && snapshot
+                        .matcher
+                        .as_ref()
+                        .is_ok_and(|old| old.rules_digest() == new_matcher.rules_digest())
+                    && let Ok(new_inputs) = &listing.ignore_inputs
+                    && snapshot.enumeration == listing.enumeration
+                    && snapshot.receipt.incomplete.is_none()
+                    && receipt.incomplete.is_none()
+                    && snapshot.receipt.listing == receipt.listing
+                    && snapshot.receipt.inventory == receipt.inventory
+                    && snapshot.receipt.ignore_rules == receipt.ignore_rules
+                    && snapshot
+                        .listing
+                        .as_ref()
+                        .is_none_or(|(weak_files, weak_omissions)| {
+                            weak_files
+                                .upgrade()
+                                .is_none_or(|old_files| *old_files == *files)
+                                && weak_omissions
+                                    .upgrade()
+                                    .is_none_or(|old_omissions| *old_omissions == *omissions)
+                        })
+                {
+                    snapshot.ignore_inputs = Ok(new_inputs.clone());
+                }
+            }
+            #[cfg(test)]
+            {
+                // Taken before it runs, so a hook can arm the next one.
+                let hook = BEFORE_IGNORE_MATCHER_PUBLICATION.with(|hook| hook.borrow_mut().take());
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            let ignore_observation =
+                retained_ignore_observation_of(&matcher, &listing.ignore_inputs);
+            Ok((
+                ObservedWorkspaceFileListing {
+                    selection: CapturedWorkspaceSelection::Matcher {
+                        matcher,
+                        lineage: None,
+                        git_backed: listing.enumeration == WorkspaceEnumeration::Git,
+                    },
+                    listing: (files, omissions),
+                    ignore_observation,
+                },
+                receipt,
+            ))
+        };
+        // The view is the project and its walk generation: an invalidation
+        // moves the generation, so a listing observed before it is not served
+        // after it.
+        let generation = self
+            .bifrost_ignore
+            .lock()
+            .expect("Bifrost ignore matcher lock poisoned")
+            .generation;
+        match super::carried_context::request_private_listing((self.view_id, generation), observe) {
+            Some(shared) => shared,
+            None => observe(None),
+        }
+    }
+
+    /// Whether this request already answered a point lookup from the retained
+    /// matcher, whose rules it must keep: another request may have emptied the
+    /// slot since, but the listing still goes through the basis check.
+    fn request_reused_the_retained_matcher(&self) -> bool {
+        let generation = self
+            .bifrost_ignore
+            .lock()
+            .expect("Bifrost ignore matcher lock poisoned")
+            .generation;
+        super::carried_context::request_reuse_basis((self.view_id, generation)).is_some()
+    }
+
+    /// Whether the current request already holds a private observation of this
+    /// project's current view.
+    fn request_holds_listing(&self) -> bool {
+        let generation = self
+            .bifrost_ignore
+            .lock()
+            .expect("Bifrost ignore matcher lock poisoned")
+            .generation;
+        super::carried_context::request_held_listing((self.view_id, generation)).is_some()
+    }
+
+    /// The retained matcher and receipt, and whether a reader may answer from
+    /// them now; `None` when the slot is empty. Within a request the verdict is
+    /// computed once per view and generation, so a stable workspace pays one
+    /// check of its ignore inputs per request rather than one per lookup.
+    fn retained_for_reader(
+        &self,
+    ) -> Option<(
+        Result<Arc<BifrostIgnoreMatcher>, IgnoreObservationError>,
+        ProjectReadReceipt,
+        bool,
+    )> {
+        use super::carried_context::request_reuse_verdict;
+        loop {
+            let (generation, matcher, receipt) = {
+                let slot = self
+                    .bifrost_ignore
+                    .lock()
+                    .expect("Bifrost ignore matcher lock poisoned");
+                let snapshot = slot.snapshot.as_ref()?;
+                (
+                    slot.generation,
+                    snapshot.matcher.clone(),
+                    snapshot.receipt.clone(),
+                )
+            };
+            let view = (self.view_id, generation);
+            // The check stats every recorded input, so inside a request it
+            // runs once for all workers (the holder serializes them) and
+            // outside a request under the slot lock instead of cloning the
+            // receipt.
+            let reusable = match request_reuse_verdict(view, || {
+                let slot = self
+                    .bifrost_ignore
+                    .lock()
+                    .expect("Bifrost ignore matcher lock poisoned");
+                if slot.generation != generation {
+                    return None;
+                }
+                let snapshot = slot.snapshot.as_ref()?;
+                let inputs = snapshot.ignore_inputs.clone();
+                // The rules this request answers under from now on.
+                let basis = snapshot
+                    .matcher
+                    .as_ref()
+                    .ok()
+                    .map(|matcher| matcher.rules_digest());
+                drop(slot);
+                Some((IgnoreRulesSnapshot::receipt_allows_reuse(&inputs), basis))
+            }) {
+                Some(Some(verdict)) => verdict,
+                // The view moved or emptied while checking: take a new snapshot.
+                Some(None) => continue,
+                None => {
+                    let slot = self
+                        .bifrost_ignore
+                        .lock()
+                        .expect("Bifrost ignore matcher lock poisoned");
+                    if slot.generation != generation {
+                        continue;
+                    }
+                    slot.snapshot.as_ref()?.reader_may_reuse()
+                }
+            };
+            return Some((matcher, receipt, reusable));
+        }
+    }
+
+    fn retained_slot_is_empty(&self) -> bool {
+        self.bifrost_ignore
+            .lock()
+            .expect("Bifrost ignore matcher lock poisoned")
+            .snapshot
+            .is_none()
     }
 
     /// The matcher this project has already built, if it has built one.
@@ -2961,22 +4297,28 @@ impl FilesystemProject {
             publish_ignore_rules(matcher.rules_digest());
             return Ok(Some(matcher));
         }
-        let slot = self
-            .bifrost_ignore
-            .lock()
-            .expect("Bifrost ignore matcher lock poisoned");
-        let Some(snapshot) = slot.snapshot.as_ref() else {
+        if let Some(held) = self.held_request_matcher() {
+            return held.map(Some);
+        }
+        let Some((matcher, receipt, reusable)) = self.retained_for_reader() else {
             return Ok(None);
         };
-        publish_receipt(snapshot.receipt.clone());
-        let matcher = snapshot.matcher.clone().map_err(io::Error::from)?;
+        // A reader answers from the retained rules only while its receipt
+        // still holds. Otherwise the caller takes a private observation of the
+        // live rules, so a point lookup agrees with a listing made after an
+        // unreported edit. The owner's own scope keeps the retained rules.
+        if !reusable && !LISTING_PUBLICATION.with(std::cell::Cell::get) {
+            return Ok(None);
+        }
+        publish_receipt(receipt);
+        let matcher = matcher.map_err(io::Error::from)?;
         publish_ignore_rules(matcher.rules_digest());
         Ok(Some(matcher))
     }
 
     /// Consume the seed once, consistent as of construction. Every later
     /// uncached walk guards matcher reuse with the ignore-input receipt.
-    fn take_initial_listing(&self) -> Option<(SharedWorkspaceFileListing, ProjectReadReceipt)> {
+    fn take_initial_listing(&self) -> Option<(ObservedWorkspaceFileListing, ProjectReadReceipt)> {
         let _project_read = self
             .project_read_slot()
             .map(|slot| slot.inventory(self.as_project()));
@@ -2991,17 +4333,99 @@ impl FilesystemProject {
             .bifrost_ignore
             .lock()
             .expect("Bifrost ignore matcher lock poisoned");
-        let receipt = slot
-            .snapshot
-            .as_ref()
-            .expect("seed owns its matcher")
-            .receipt
-            .clone();
-        Some(((files, Arc::clone(&initial.omissions)), receipt))
+        // Only the constructor's untouched slot belongs to this seed. A
+        // competing uncached capture replaced its receipt; acquire a fresh
+        // listing rather than pairing the seed with that later observation.
+        if slot.generation != 0 {
+            return None;
+        }
+        // A reader's private walk that contradicts the retained rules clears
+        // the matcher without moving the generation, so the matcher can be
+        // gone before this first read. The seed then has no rules to pair
+        // with, and the caller acquires a fresh listing.
+        let snapshot = slot.snapshot.as_ref()?;
+        let receipt = snapshot.receipt.clone();
+        Some((
+            ObservedWorkspaceFileListing {
+                selection: CapturedWorkspaceSelection::Matcher {
+                    matcher: snapshot.matcher.clone(),
+                    lineage: None,
+                    git_backed: snapshot.enumeration == WorkspaceEnumeration::Git,
+                },
+                listing: (files, Arc::clone(&initial.omissions)),
+                ignore_observation: retained_ignore_observation_of(
+                    &snapshot.matcher,
+                    &snapshot.ignore_inputs,
+                ),
+            },
+            receipt,
+        ))
     }
 }
 
 impl Project for FilesystemProject {
+    fn preflight_ignore_input_timestamps(
+        &self,
+        changed: &BTreeSet<ProjectFile>,
+        directory_scopes: &BTreeSet<ProjectFile>,
+    ) -> Result<IgnoreInputPreflight, InputReceiptUnavailable> {
+        let retained = if let Some(cache) = &self.cached_listing {
+            cache
+                .cached
+                .lock()
+                .expect("workspace listing mutex poisoned")
+                .as_ref()
+                .map(|listing| (listing.enumeration, listing.ignore_inputs.clone()))
+        } else {
+            self.bifrost_ignore
+                .lock()
+                .expect("Bifrost ignore matcher lock poisoned")
+                .snapshot
+                .as_ref()
+                .map(|snapshot| (snapshot.enumeration, snapshot.ignore_inputs.clone()))
+        };
+        // With nothing retained (watcher registration clears the cache) the
+        // acquisition this fence leads to enumerates through Git whenever the
+        // root has a worktree index, so the preflight must check that index too.
+        let enumeration = retained.as_ref().map(|(mode, _)| *mode).unwrap_or_else(|| {
+            if matches!(crate::gitblob::worktree_index_path(&self.root), Ok(Some(_))) {
+                WorkspaceEnumeration::Git
+            } else {
+                WorkspaceEnumeration::Walk
+            }
+        });
+        let receipt = retained.as_ref().map(|(_, receipt)| receipt);
+        ignore_inputs::preflight(&self.root, enumeration, receipt, changed, directory_scopes)
+    }
+
+    fn retained_ignore_input_paths(&self) -> Vec<PathBuf> {
+        if let Some(cache) = &self.cached_listing {
+            let retained = cache
+                .cached
+                .lock()
+                .expect("workspace listing mutex poisoned");
+            return retained.as_ref().map_or_else(Vec::new, |listing| {
+                listing.ignore_inputs.as_ref().map_or_else(
+                    |_| Vec::new(),
+                    |inputs| inputs.paths().map(Path::to_path_buf).collect(),
+                )
+            });
+        }
+        let retained = self
+            .bifrost_ignore
+            .lock()
+            .expect("Bifrost ignore matcher lock poisoned");
+        retained
+            .snapshot
+            .as_ref()
+            .map_or_else(Vec::new, |snapshot| {
+                snapshot.ignore_inputs.as_ref().map_or_else(
+                    |_| Vec::new(),
+                    |inputs| inputs.paths().map(Path::to_path_buf).collect(),
+                )
+            })
+    }
+
     fn listing_receipt_structurally_unknown(&self) -> bool {
         self.cached_listing
             .as_ref()
@@ -3188,17 +4612,99 @@ impl Project for FilesystemProject {
         let _project_read = self
             .project_read_slot()
             .map(|slot| slot.inventory(self.as_project()));
+        self.all_files_with_ignore_observation()
+            .map(|observed| observed.listing)
+    }
+
+    fn all_files_with_ignore_observation_for(
+        &self,
+        _additional_files: &BTreeSet<ProjectFile>,
+    ) -> io::Result<ObservedWorkspaceFileListing> {
+        let _project_read = self
+            .project_read_slot()
+            .map(|slot| slot.inventory(self.as_project()));
         self.listing_count.fetch_add(1, Ordering::Relaxed);
         if let Some(cache) = &self.cached_listing {
-            return cache.listing();
+            return cache.listing_with_ignore_observation();
         }
-        if let Some((listing, receipt)) = self.take_initial_listing() {
+        if let Some((observed, receipt)) = self.take_initial_listing() {
             publish_receipt(receipt);
-            return Ok(listing);
+            return Ok(observed);
         }
-        let walked = self.walk_listing_and_matcher()?;
-        publish_receipt(walked.receipt);
-        Ok((walked.files, walked.omissions))
+        // Only the owner's publication (see `publishing_workspace_listing`)
+        // replaces the slot, so only it moves the walk generation. Any other
+        // reader, such as the JVM catalog's background selection, is not a new
+        // view: it observes privately and registers what it saw through its
+        // receipt, so a generation's accounting never depends on who read last.
+        //
+        // An explicitly invalidated slot is empty: no keys can bind to it, so
+        // the first listing refills it, as the matcher path does.
+        // An emptied slot is refilled by the next owner walk, unless this request
+        // already holds its own observation, which it must keep reading.
+        if LISTING_PUBLICATION.with(std::cell::Cell::get)
+            || (self.retained_slot_is_empty()
+                && !self.request_holds_listing()
+                && !self.request_reused_the_retained_matcher())
+        {
+            let walked = self.walk_listing_and_matcher()?;
+            publish_receipt(walked.receipt);
+            Ok(ObservedWorkspaceFileListing {
+                selection: walked.selection,
+                listing: (walked.files, walked.omissions),
+                ignore_observation: walked.ignore_observation,
+            })
+        } else {
+            let (observed, receipt) = self.private_observation()?;
+            publish_receipt(receipt);
+            Ok(observed)
+        }
+    }
+
+    fn bind_listing(
+        &self,
+        listing: &SharedWorkspaceFileListing,
+    ) -> io::Result<ObservedWorkspaceFileListing> {
+        if let Some(cache) = &self.cached_listing {
+            // The cached owner has one rule set for its generation, so the
+            // pair binds only while it is that generation's current entry. A
+            // revalidation or invalidation in between leaves it unbound, and
+            // the caller reacquires the listing and its rules together.
+            return cache
+                .current_observed()
+                .filter(|observed| {
+                    Arc::ptr_eq(&observed.listing.0, &listing.0)
+                        && Arc::ptr_eq(&observed.listing.1, &listing.1)
+                })
+                .ok_or_else(stale_listing_error);
+        }
+        let slot = self
+            .bifrost_ignore
+            .lock()
+            .expect("Bifrost ignore matcher lock poisoned");
+        let walk = slot.snapshot.as_ref().and_then(|snapshot| {
+            let (files, omissions) = snapshot.listing.as_ref()?;
+            let (files, omissions) = (files.upgrade()?, omissions.upgrade()?);
+            (Arc::ptr_eq(&files, &listing.0) && Arc::ptr_eq(&omissions, &listing.1)).then(|| {
+                (
+                    snapshot.matcher.clone(),
+                    retained_ignore_observation_of(&snapshot.matcher, &snapshot.ignore_inputs),
+                    snapshot.enumeration,
+                )
+            })
+        });
+        drop(slot);
+        walk.map(
+            |(matcher, ignore_observation, enumeration)| ObservedWorkspaceFileListing {
+                listing: (Arc::clone(&listing.0), Arc::clone(&listing.1)),
+                ignore_observation,
+                selection: CapturedWorkspaceSelection::Matcher {
+                    matcher,
+                    lineage: None,
+                    git_backed: enumeration == WorkspaceEnumeration::Git,
+                },
+            },
+        )
+        .ok_or_else(stale_listing_error)
     }
 
     fn revalidate_symlink_omissions(&self, changed: &BTreeSet<ProjectFile>) {
@@ -3291,12 +4797,11 @@ impl Project for FilesystemProject {
             return Ok(BTreeSet::new());
         }
 
-        let files = self.all_files_shared()?;
-        let bifrost_ignore = self.bifrost_ignore_matcher()?;
-        Ok(files_for_language(&files, language, ProjectFile::language)
-            .into_iter()
-            .filter(|file| !bifrost_ignore.is_ignored(file))
-            .collect())
+        // One acquisition: the listing and the rules that select from it come
+        // from the same walk, so no later matcher lookup can pair them with
+        // rules the listing was not made under.
+        let observed = self.all_files_with_ignore_observation()?;
+        analyzable_files_of(self.as_project(), &observed, language)
     }
 
     fn analyzable_files_from(
@@ -3320,15 +4825,11 @@ impl Project for FilesystemProject {
         let matcher = self.bifrost_ignore_matcher().map_err(|cause| {
             IgnoreObservationError::new(&self.root, IgnoreObservationOperation::Matcher, cause)
         })?;
-        Ok(IgnoreObservation {
-            ignored: files.iter().map(|file| matcher.is_ignored(file)).collect(),
-            selected: files
-                .iter()
-                .filter(|file| file.language() != Language::None && !matcher.is_ignored(file))
-                .cloned()
-                .collect(),
-            rules_evidence: IgnoreRulesEvidence::Known(matcher.rules_digest()),
-        })
+        Ok(observe_file_selection(
+            files,
+            |file| matcher.is_ignored(file),
+            IgnoreRulesEvidence::Known(matcher.rules_digest()),
+        ))
     }
 
     fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
@@ -3336,7 +4837,7 @@ impl Project for FilesystemProject {
             .project_read_slot()
             .map(|slot| slot.path(self.as_project(), rel_path));
         let file = ProjectFile::new(self.root.clone(), rel_path.to_path_buf());
-        (super::project_reads::observed_path_kind(&file.abs_path())
+        (super::project_reads::observed_path_kind(file.root(), file.rel_path())
             == super::project_reads::WorkspacePathKind::File)
             .then_some(file)
     }
@@ -3349,7 +4850,7 @@ impl Project for FilesystemProject {
             .project_read_slot()
             .map(|slot| slot.git_ignore(self.as_project(), rel_path));
         let file = ProjectFile::new(self.root.clone(), rel_path.to_path_buf());
-        if super::project_reads::observed_path_kind(&file.abs_path())
+        if super::project_reads::observed_path_kind(file.root(), file.rel_path())
             == super::project_reads::WorkspacePathKind::Absent
         {
             publish_git_ignore_presence_only();
@@ -3383,6 +4884,72 @@ impl Project for FilesystemProject {
                     cause,
                 )
             })
+    }
+
+    fn probe_exact_path_absence(&self, rel_path: &Path) -> ProjectPathAbsence {
+        // 1. Reject empty, absolute, `..`, or non-Normal components.
+        let mut components = Vec::new();
+        for component in rel_path.components() {
+            match component {
+                std::path::Component::Normal(part) => {
+                    let Some(s) = part.to_str() else {
+                        return ProjectPathAbsence::PresentOrUnproven;
+                    };
+                    components.push((part, s));
+                }
+                _ => return ProjectPathAbsence::PresentOrUnproven,
+            }
+        }
+        if components.is_empty() {
+            return ProjectPathAbsence::PresentOrUnproven;
+        }
+
+        // 2. Check `.bifrostignore` (records `slot.ignore_rules(self)` and
+        // checks all ancestor directories as well as the leaf).
+        match self.is_bifrostignored(rel_path) {
+            Ok(false) => {}
+            Ok(true) | Err(_) => return ProjectPathAbsence::PresentOrUnproven,
+        }
+
+        // 3. Check `.gitignore` hierarchy even when absent (recording
+        // `slot.git_ignore(self, rel_path)`).
+        let _git_ignore_read = self
+            .project_read_slot()
+            .map(|slot| slot.git_ignore(self.as_project(), rel_path));
+        match is_path_gitignored_for_absence_probe(&self.root, rel_path) {
+            Ok(false) => {}
+            Ok(true) | Err(_) => return ProjectPathAbsence::PresentOrUnproven,
+        }
+
+        // 4. Record exact-path read and walk each component prefix with
+        // `symlink_metadata`, checking for case-fold collisions on `NotFound`.
+        let _path_read = self
+            .project_read_slot()
+            .map(|slot| slot.path(self.as_project(), rel_path));
+        let mut current = self.root.clone();
+        let last_idx = components.len() - 1;
+        for (idx, (part, part_str)) in components.iter().enumerate() {
+            let parent = current.clone();
+            current.push(part);
+            match std::fs::symlink_metadata(&current) {
+                Ok(meta) if idx < last_idx && meta.file_type().is_dir() => {
+                    if directory_has_other_case_fold_sibling_or_error(&parent, part_str) {
+                        return ProjectPathAbsence::PresentOrUnproven;
+                    }
+                    continue;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if directory_has_case_fold_collision_or_error(&parent, part_str) {
+                        return ProjectPathAbsence::PresentOrUnproven;
+                    }
+                    return ProjectPathAbsence::ProvenAbsent;
+                }
+                // File, dir at leaf, valid/dangling symlink, symlink-to-dir,
+                // FIFO, or any non-NotFound I/O error: fail closed.
+                Ok(_) | Err(_) => return ProjectPathAbsence::PresentOrUnproven,
+            }
+        }
+        ProjectPathAbsence::PresentOrUnproven
     }
 }
 
@@ -3521,6 +5088,28 @@ impl FileSetProject {
 }
 
 impl Project for FileSetProject {
+    fn preflight_ignore_input_timestamps(
+        &self,
+        changed: &BTreeSet<ProjectFile>,
+        directory_scopes: &BTreeSet<ProjectFile>,
+    ) -> Result<IgnoreInputPreflight, InputReceiptUnavailable> {
+        match self
+            .live_delegate
+            .as_ref()
+            .filter(|_| self.live_inventory.is_some())
+        {
+            Some(delegate) => delegate.preflight_ignore_input_timestamps(changed, directory_scopes),
+            None => Ok(IgnoreInputPreflight::Unchanged),
+        }
+    }
+
+    fn retained_ignore_input_paths(&self) -> Vec<PathBuf> {
+        self.live_delegate
+            .as_ref()
+            .filter(|_| self.live_inventory.is_some())
+            .map_or_else(Vec::new, |delegate| delegate.retained_ignore_input_paths())
+    }
+
     fn retained_ignore_observation(&self) -> RetainedIgnoreObservation {
         match self
             .live_delegate
@@ -3570,6 +5159,17 @@ impl Project for FileSetProject {
             .project_read_slot()
             .map(|slot| slot.ignore_rules(self.as_project()));
         delegate.is_bifrostignored(rel_path)
+    }
+
+    fn probe_exact_path_absence(&self, rel_path: &Path) -> ProjectPathAbsence {
+        let Some(delegate) = self
+            .live_delegate
+            .as_ref()
+            .filter(|_| self.live_inventory.is_some())
+        else {
+            return ProjectPathAbsence::PresentOrUnproven;
+        };
+        delegate.probe_exact_path_absence(rel_path)
     }
 
     fn view_stamp(&self) -> Option<ProjectViewStamp> {
@@ -3662,14 +5262,82 @@ impl Project for FileSetProject {
     }
 
     fn all_files_with_omissions(&self) -> io::Result<SharedWorkspaceFileListing> {
-        let files = self.all_files_shared()?;
-        let omissions = match (&self.live_delegate, &self.live_inventory) {
-            (Some(delegate), Some(inventory)) if inventory.as_ref() == files.as_ref() => {
-                delegate.all_files_with_omissions()?.1
-            }
-            _ => Arc::clone(&self.omissions),
+        // Live-backed views record selected and live inventories separately
+        // (#13799). An enclosing frame would suppress the live owner's read
+        // and attribute its final receipt to the selected owner instead.
+        let _project_read = if self.live_delegate.is_some() && self.live_inventory.is_some() {
+            None
+        } else {
+            self.project_read_slot()
+                .map(|slot| slot.inventory(self.as_project()))
         };
-        Ok((files, omissions))
+        self.all_files_with_ignore_observation()
+            .map(|observed| observed.listing)
+    }
+
+    /// A fixed file set owns immutable files and omissions: a pair equal to
+    /// them by value is its own listing, and any other pair is foreign.
+    fn bind_listing(
+        &self,
+        listing: &SharedWorkspaceFileListing,
+    ) -> io::Result<ObservedWorkspaceFileListing> {
+        let observed = self.all_files_with_ignore_observation()?;
+        if *observed.listing.0 == *listing.0 && *observed.listing.1 == *listing.1 {
+            Ok(observed)
+        } else {
+            Err(stale_listing_error())
+        }
+    }
+
+    fn all_files_with_ignore_observation_for(
+        &self,
+        additional_files: &BTreeSet<ProjectFile>,
+    ) -> io::Result<ObservedWorkspaceFileListing> {
+        // Frozen inventories and their live owners are independent getters.
+        // Replay must retain registrations on either original source (#13799).
+        if let (Some(delegate), Some(inventory)) = (&self.live_delegate, &self.live_inventory) {
+            let files = self.all_files_shared()?;
+            let observed = delegate.all_files_with_ignore_observation_for(additional_files)?;
+            let selection =
+                CapturedWorkspaceSelection::ExplicitSources(Box::new(observed.selection));
+            let full_inventory = inventory.as_ref() == files.as_ref();
+            let ignore_observation =
+                if full_inventory && observed.listing.0.as_ref() == inventory.as_ref() {
+                    observed.ignore_observation
+                } else {
+                    RetainedIgnoreObservation::Unavailable
+                };
+            let omissions = if full_inventory {
+                observed.listing.1
+            } else {
+                Arc::clone(&self.omissions)
+            };
+            return Ok(ObservedWorkspaceFileListing {
+                selection,
+                listing: (files, omissions),
+                ignore_observation,
+            });
+        }
+        // Fixed-set rule reads belong inside its inventory getter boundary.
+        let _project_read = self.project_reads.inventory(self.as_project());
+        let files = self.all_files_shared()?;
+        let rules_evidence = match self.ignore_rules_digest() {
+            Ok(digest) => IgnoreRulesEvidence::Known(digest),
+            Err(error) => IgnoreRulesEvidence::Unavailable(IgnoreObservationError::new(
+                self.root(),
+                IgnoreObservationOperation::Matcher,
+                error,
+            )),
+        };
+        Ok(ObservedWorkspaceFileListing {
+            selection: CapturedWorkspaceSelection::Unignored(rules_evidence),
+            listing: (files, Arc::clone(&self.omissions)),
+            ignore_observation: if self.live_delegate.is_some() && self.live_inventory.is_some() {
+                RetainedIgnoreObservation::Unavailable
+            } else {
+                RetainedIgnoreObservation::NoIgnoreInputs
+            },
+        })
     }
 
     fn authoritative_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
@@ -3723,11 +5391,35 @@ type WeakWorkspaceFileListing = (
     Weak<Vec<WorkspaceFileOmission>>,
 );
 
-#[derive(Debug)]
 struct MultiRootListingParts {
     files: Weak<BTreeSet<ProjectFile>>,
     omissions: Weak<Vec<WorkspaceFileOmission>>,
     parts: Vec<WeakWorkspaceFileListing>,
+    /// The per-root rules a captured acquisition made this combined listing
+    /// under, so the pair can later be bound to exactly them even after the
+    /// children's own part listings are gone. `None` for a listing that was
+    /// assembled from cached children without a captured selection.
+    captured: Option<(CapturedWorkspaceSelection, RetainedIgnoreObservation)>,
+}
+
+impl std::fmt::Debug for MultiRootListingParts {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MultiRootListingParts")
+            .field("roots", &self.parts.len())
+            .field("captured", &self.captured.is_some())
+            .finish()
+    }
+}
+
+/// The record of the last listing, with a generation that every invalidation
+/// advances. A walk captures the generation before it reads the roots and may
+/// record only while it is unchanged, so a walk that overlapped an
+/// invalidation can never make its stale listing bindable.
+#[derive(Debug, Default)]
+struct MultiRootListingState {
+    generation: u64,
+    parts: Option<MultiRootListingParts>,
 }
 
 #[derive(Debug, Clone)]
@@ -3735,7 +5427,7 @@ pub struct MultiRootProject {
     project_reads: ProjectReadSlot,
     root: PathBuf,
     roots: Vec<FilesystemProject>,
-    listing_parts: Arc<Mutex<Option<MultiRootListingParts>>>,
+    listing_parts: Arc<Mutex<MultiRootListingState>>,
     languages: BTreeSet<Language>,
     persistence_dir: Option<PathBuf>,
 }
@@ -3804,28 +5496,54 @@ impl MultiRootProject {
             project_reads: ProjectReadSlot::default(),
             root,
             roots,
-            listing_parts: Arc::new(Mutex::new(None)),
+            listing_parts: Arc::new(Mutex::new(MultiRootListingState::default())),
             languages,
             persistence_dir,
         })
     }
 
+    /// The current record generation; a walk captures it before it reads the
+    /// roots.
+    fn listing_generation(&self) -> u64 {
+        self.listing_parts
+            .lock()
+            .expect("multi-root listing parts lock poisoned")
+            .generation
+    }
+
     fn record_listing_parts(
         &self,
+        generation: u64,
         listing: &SharedWorkspaceFileListing,
         parts: &[SharedWorkspaceFileListing],
+        captured: Option<(CapturedWorkspaceSelection, RetainedIgnoreObservation)>,
     ) {
         assert_eq!(parts.len(), self.roots.len());
-        *self
+        let mut state = self
             .listing_parts
             .lock()
-            .expect("multi-root listing parts lock poisoned") = Some(MultiRootListingParts {
+            .expect("multi-root listing parts lock poisoned");
+        // A walk that overlapped an invalidation saw pre-invalidation roots.
+        if state.generation != generation {
+            return;
+        }
+        // Only the owner's publication (or the first listing, into an empty
+        // record) makes a listing bindable: a reader's private listing must
+        // neither evict the owner's entry nor become bindable itself, and an
+        // assembly from cached children never downgrades a captured entry.
+        match (&captured, state.parts.as_ref()) {
+            (Some(_), Some(_)) if !LISTING_PUBLICATION.with(std::cell::Cell::get) => return,
+            (None, Some(existing)) if existing.captured.is_some() => return,
+            _ => {}
+        }
+        state.parts = Some(MultiRootListingParts {
             files: Arc::downgrade(&listing.0),
             omissions: Arc::downgrade(&listing.1),
             parts: parts
                 .iter()
                 .map(|part| (Arc::downgrade(&part.0), Arc::downgrade(&part.1)))
                 .collect(),
+            captured,
         });
     }
 
@@ -3840,6 +5558,41 @@ impl MultiRootProject {
 }
 
 impl Project for MultiRootProject {
+    fn preflight_ignore_input_timestamps(
+        &self,
+        changed: &BTreeSet<ProjectFile>,
+        directory_scopes: &BTreeSet<ProjectFile>,
+    ) -> Result<IgnoreInputPreflight, InputReceiptUnavailable> {
+        let mut failure: Option<InputReceiptUnavailable> = None;
+        let mut acquisition = IgnoreInputPreflight::Unchanged;
+        for root in &self.roots {
+            match root.preflight_ignore_input_timestamps(changed, directory_scopes) {
+                Ok(IgnoreInputPreflight::NeedsAcquisition) => {
+                    acquisition = IgnoreInputPreflight::NeedsAcquisition
+                }
+                Ok(IgnoreInputPreflight::Unchanged) => {}
+                Err(cause) => {
+                    if failure
+                        .as_ref()
+                        .is_none_or(|previous| cause.supersedes(previous))
+                    {
+                        failure = Some(cause);
+                    }
+                }
+            }
+        }
+        failure.map_or(Ok(acquisition), Err)
+    }
+
+    fn retained_ignore_input_paths(&self) -> Vec<PathBuf> {
+        self.roots
+            .iter()
+            .flat_map(|root| root.retained_ignore_input_paths())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
     fn file_listing_stamp(&self) -> Option<Vec<ProjectViewStamp>> {
         let mut stamps = Vec::new();
         for root in &self.roots {
@@ -3853,7 +5606,7 @@ impl Project for MultiRootProject {
             .listing_parts
             .lock()
             .expect("multi-root listing parts lock poisoned");
-        let Some(parts) = parts.as_ref() else {
+        let Some(parts) = parts.parts.as_ref() else {
             return false;
         };
         if !Weak::ptr_eq(&parts.files, &Arc::downgrade(&listing.0))
@@ -3872,22 +5625,13 @@ impl Project for MultiRootProject {
             })
     }
     fn retained_ignore_observation(&self) -> RetainedIgnoreObservation {
-        let mut result = RetainedIgnoreObservation::Ok;
-        let strength = |observation: &RetainedIgnoreObservation| match observation {
-            RetainedIgnoreObservation::Ok | RetainedIgnoreObservation::NoIgnoreInputs => 0,
-            RetainedIgnoreObservation::NotListed => 1,
-            RetainedIgnoreObservation::InputsUnconfirmed(_) => 2,
-            RetainedIgnoreObservation::Unavailable => 3,
-            RetainedIgnoreObservation::Failed(_) => 4,
-        };
-        for root in &self.roots {
-            let observation = root.retained_ignore_observation();
-            if strength(&observation) > strength(&result) {
-                result = observation;
-            }
-        }
-        result
+        self.roots
+            .iter()
+            .fold(RetainedIgnoreObservation::Ok, |result, root| {
+                result.merge(root.retained_ignore_observation())
+            })
     }
+
     fn ignore_rules_digest(&self) -> io::Result<[u8; 32]> {
         let _project_read = self
             .project_read_slot()
@@ -4007,6 +5751,7 @@ impl Project for MultiRootProject {
         let _project_read = self
             .project_read_slot()
             .map(|slot| slot.inventory(self.as_project()));
+        let generation = self.listing_generation();
         let mut files = BTreeSet::new();
         let mut omissions = Vec::new();
         let mut parts = Vec::with_capacity(self.roots.len());
@@ -4034,7 +5779,7 @@ impl Project for MultiRootProject {
             }));
         }
         let listing = (Arc::new(files), Arc::new(omissions));
-        self.record_listing_parts(&listing, &parts);
+        self.record_listing_parts(generation, &listing, &parts, None);
         Ok(Some(listing))
     }
     fn cached_analyzable_files_from(
@@ -4070,11 +5815,63 @@ impl Project for MultiRootProject {
         let _project_read = self
             .project_read_slot()
             .map(|slot| slot.inventory(self.as_project()));
+        self.all_files_with_ignore_observation()
+            .map(|observed| observed.listing)
+    }
+
+    /// Binds only the combined listing this project last produced under a
+    /// captured selection, by the identity of that listing, to the per-root
+    /// rules it was captured under. Any other pair is refused.
+    fn bind_listing(
+        &self,
+        listing: &SharedWorkspaceFileListing,
+    ) -> io::Result<ObservedWorkspaceFileListing> {
+        let parts = self
+            .listing_parts
+            .lock()
+            .expect("multi-root listing parts lock poisoned");
+        let (selection, ignore_observation) = parts
+            .parts
+            .as_ref()
+            .filter(|parts| {
+                Weak::ptr_eq(&parts.files, &Arc::downgrade(&listing.0))
+                    && Weak::ptr_eq(&parts.omissions, &Arc::downgrade(&listing.1))
+            })
+            .and_then(|parts| parts.captured.clone())
+            .ok_or_else(stale_listing_error)?;
+        Ok(ObservedWorkspaceFileListing {
+            selection,
+            listing: listing.clone(),
+            ignore_observation,
+        })
+    }
+
+    fn all_files_with_ignore_observation_for(
+        &self,
+        additional_files: &BTreeSet<ProjectFile>,
+    ) -> io::Result<ObservedWorkspaceFileListing> {
+        let _project_read = self
+            .project_read_slot()
+            .map(|slot| slot.inventory(self.as_project()));
+        let generation = self.listing_generation();
+        let mut children = Vec::with_capacity(self.roots.len());
+        let mut ignore_observation = RetainedIgnoreObservation::Ok;
         let mut files = BTreeSet::new();
         let mut omissions = Vec::new();
         let mut parts = Vec::with_capacity(self.roots.len());
         for root in &self.roots {
-            let (root_files, root_omissions) = root.all_files_with_omissions()?;
+            let root_additions = additional_files
+                .iter()
+                .filter_map(|file| {
+                    let absolute = file.abs_path();
+                    relative_path_from_normalized_root(&absolute, root.root())
+                        .map(|relative| ProjectFile::new(root.root(), relative))
+                })
+                .collect();
+            let observed = root.all_files_with_ignore_observation_for(&root_additions)?;
+            children.push((root.root().to_path_buf(), observed.selection));
+            ignore_observation = ignore_observation.merge(observed.ignore_observation);
+            let (root_files, root_omissions) = observed.listing;
             files.extend(
                 root_files
                     .iter()
@@ -4094,10 +5891,27 @@ impl Project for MultiRootProject {
                 }
             }));
         }
-        publish_file_set(self, &files)?;
+        // The read ledger records the decisions this acquisition captured,
+        // never ones recomputed through the live child projects: a child whose
+        // rules changed after its capture would otherwise record newer
+        // decisions than the selection the caller receives.
+        let selection = CapturedWorkspaceSelection::Roots {
+            root: self.root.clone(),
+            children,
+        };
+        super::project_reads::publish_captured_file_set(self, &files, &selection)?;
         let listing = (Arc::new(files), Arc::new(omissions));
-        self.record_listing_parts(&listing, &parts);
-        Ok(listing)
+        self.record_listing_parts(
+            generation,
+            &listing,
+            &parts,
+            Some((selection.clone(), ignore_observation.clone())),
+        );
+        Ok(ObservedWorkspaceFileListing {
+            selection,
+            listing,
+            ignore_observation,
+        })
     }
 
     fn workspace_file_listing_count(&self) -> usize {
@@ -4109,8 +5923,9 @@ impl Project for MultiRootProject {
 
     fn analyzable_files(&self, language: Language) -> io::Result<BTreeSet<ProjectFile>> {
         let _project_read = listing_read(self);
-        let files = self.all_files_shared()?;
-        self.analyzable_files_from(&files, language)
+        // One acquisition: the listing and the rules selecting from it.
+        let observed = self.all_files_with_ignore_observation()?;
+        analyzable_files_of(self.as_project(), &observed, language)
     }
 
     fn analyzable_files_from(
@@ -4179,9 +5994,19 @@ impl Project for MultiRootProject {
     }
 
     fn invalidate_cached_file_listing(&self) {
+        // Roots first, then the record and its generation: a walk that read
+        // pre-invalidation roots recorded under the old generation and is
+        // refused, so an invalidated listing is no longer one this project
+        // can bind.
         for root in &self.roots {
             root.invalidate_cached_file_listing();
         }
+        let mut state = self
+            .listing_parts
+            .lock()
+            .expect("multi-root listing parts lock poisoned");
+        state.parts = None;
+        state.generation += 1;
     }
 
     fn revalidate_symlink_omissions(&self, changed: &BTreeSet<ProjectFile>) {
@@ -4218,6 +6043,105 @@ impl Project for MultiRootProject {
             IgnoreObservationError::new(&self.root, IgnoreObservationOperation::Matcher, cause)
         })?;
         Ok(ignored)
+    }
+
+    fn probe_exact_path_absence(&self, rel_path: &Path) -> ProjectPathAbsence {
+        let abs_path = self.root.join(rel_path);
+        let mut matched_root = false;
+        for root in &self.roots {
+            if let Ok(root_rel_path) = abs_path.strip_prefix(root.root()) {
+                matched_root = true;
+                if root.probe_exact_path_absence(root_rel_path) != ProjectPathAbsence::ProvenAbsent
+                {
+                    return ProjectPathAbsence::PresentOrUnproven;
+                }
+            }
+        }
+        if matched_root {
+            ProjectPathAbsence::ProvenAbsent
+        } else {
+            ProjectPathAbsence::PresentOrUnproven
+        }
+    }
+
+    /// One observation per child root, each deciding with one matcher and
+    /// naming that matcher's rules, composed as `ignore_rules_digest` composes
+    /// the children's rules. The trait's default decides path by path and
+    /// samples the rules afterwards, so a rule edit and its revert between two
+    /// decisions would leave the named rules unchanged (#14737).
+    fn ignore_observation_for_files(
+        &self,
+        files: &BTreeSet<ProjectFile>,
+    ) -> Result<IgnoreObservation, IgnoreObservationError> {
+        let _project_read = self
+            .project_read_slot()
+            .map(|slot| slot.ignore_rules(self.as_project()));
+        let mut ignored = vec![false; files.len()];
+        let mut selected = BTreeSet::new();
+        let mut hash = crate::analyzer::canonical_hash::CanonicalHasher::new(
+            b"bifrost-multiroot-ignore-rules:v1",
+        );
+        let mut unavailable = None;
+        for root in &self.roots {
+            let mut positions = Vec::new();
+            let mut child_files = BTreeSet::new();
+            for (index, file) in files.iter().enumerate() {
+                if let Ok(rel_path) = file.abs_path().strip_prefix(root.root()) {
+                    child_files.insert(ProjectFile::new(
+                        root.root().to_path_buf(),
+                        rel_path.to_path_buf(),
+                    ));
+                    positions.push((index, rel_path.to_path_buf()));
+                }
+            }
+            let observation = root.ignore_observation_for_files(&child_files)?;
+            // Like `analyzable_files_from`, the selection is the union of the
+            // children's, named under the common root: a file one root
+            // selects is selected even when an overlapping root ignores it.
+            selected.extend(
+                observation
+                    .selected
+                    .iter()
+                    .cloned()
+                    .map(|file| self.common_file_for_root_file(file)),
+            );
+            let decided = child_files
+                .iter()
+                .map(|file| file.rel_path().to_path_buf())
+                .zip(observation.ignored)
+                .collect::<HashMap<_, _>>();
+            for (index, rel_path) in &positions {
+                ignored[*index] |= decided[rel_path];
+            }
+            hash.field(
+                "root",
+                crate::path_utils::workspace_relative_slash_path(
+                    root.root()
+                        .strip_prefix(&self.root)
+                        .expect("child root belongs to common root"),
+                )
+                .as_bytes(),
+            );
+            match observation.rules_evidence {
+                IgnoreRulesEvidence::Known(digest) => hash.field("rules", &digest),
+                IgnoreRulesEvidence::Unavailable(error) => {
+                    unavailable.get_or_insert(error);
+                }
+            }
+        }
+        let rules_evidence = match unavailable {
+            Some(error) => IgnoreRulesEvidence::Unavailable(error),
+            None => {
+                let digest = hash.finish();
+                publish_ignore_rules(digest);
+                IgnoreRulesEvidence::Known(digest)
+            }
+        };
+        Ok(IgnoreObservation {
+            selected,
+            ignored,
+            rules_evidence,
+        })
     }
 
     fn persistence_root(&self) -> Option<&Path> {
@@ -4366,6 +6290,7 @@ pub struct WorkspaceFileListing {
     /// Where each symlink omission resolved when the listing was built.
     pub symlinks: SymlinkTargets,
     /// Err means input enumeration was unavailable: every outer update re-lists.
+    enumeration: WorkspaceEnumeration,
     pub(crate) ignore_inputs: ignore_inputs::InputReceipt,
     matcher: Option<Result<Arc<BifrostIgnoreMatcher>, IgnoreObservationError>>,
 }
@@ -4403,7 +6328,10 @@ impl SymlinkTargets {
                         }
                     }
                 }
-                SymlinkTarget::External | SymlinkTarget::Indirect | SymlinkTarget::Unresolved => {
+                SymlinkTarget::External
+                | SymlinkTarget::Indirect
+                | SymlinkTarget::Dangling
+                | SymlinkTarget::Unresolved => {
                     always.push(index);
                 }
             }
@@ -4451,20 +6379,33 @@ struct SymlinkRecord {
     path: PathBuf,
     reason: WorkspaceFileOmissionReason,
     target: SymlinkTarget,
+    /// Whether a Git listing reads the link as a file: its target is a
+    /// regular file inside the workspace and the contained reader accepts
+    /// the path. Kept with the record so an update recheck compares the same
+    /// decision a fresh listing makes.
+    admitted: bool,
 }
 
-/// Where a symlink resolves, chains included.
+/// Where a workspace symlink resolves, chains included. This is the single
+/// link classification: the listing, its update recheck and the contained
+/// reader ([`crate::contained_read`]) agree on it. Only a link whose target is
+/// inside the workspace (`Inside` or `Indirect`) is read through; the reader
+/// refuses any other target at open time.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum SymlinkTarget {
-    /// The canonical target, relative to the canonical workspace root.
+pub enum SymlinkTarget {
+    /// The link's first hop, taken lexically, is its canonical target, which
+    /// is this path relative to the canonical workspace root.
     Inside(PathBuf),
     /// The target lies outside the workspace, so no workspace event names it.
     External,
-    /// The link resolves through another symlink, in its target or in one of
-    /// the target's directories. That hop can be ignored or unlisted, so no
-    /// event on a recorded path need name it.
+    /// The target is inside the workspace but resolves through another
+    /// symlink, in its target or in one of the target's directories. That hop
+    /// can be ignored or unlisted, so no event on a recorded path need name it.
     Indirect,
-    /// Canonicalization failed: dangling, a loop or no permission.
+    /// The target, or a directory on its path, does not exist. It can appear
+    /// later with no event on the link.
+    Dangling,
+    /// Canonicalization failed for another reason: a loop or no permission.
     Unresolved,
 }
 
@@ -4725,7 +6666,13 @@ pub enum WorkspaceFileOmissionReason {
     /// A symbolic link whose target is a directory. The files below it are not
     /// listed.
     SymlinkToDirectory,
-    /// A symbolic link whose target could not be read, so its kind is unknown.
+    /// A symbolic link whose target does not exist (`NotFound` / `ENOENT`).
+    /// Neither `cargo` nor `rustc` can read a file or directory through it, so
+    /// it cannot hide source behind a directory; it is still tracked as an
+    /// omission so creating its target later invalidates the cached listing.
+    DanglingSymlink,
+    /// A symbolic link whose target could not be read for another reason
+    /// (such as `EACCES` or `ELOOP`), so its kind is unknown.
     UnreadableSymlink,
     NonRegular,
     NonUtf8Name,
@@ -4770,6 +6717,9 @@ fn classify_symlink(canonical_root: &Path, absolute: &Path, path: PathBuf) -> Sy
         // A FIFO, socket or device: reading it can block, and nothing can
         // hide behind it.
         Ok(_) => WorkspaceFileOmissionReason::NonRegular,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            WorkspaceFileOmissionReason::DanglingSymlink
+        }
         Err(_) => WorkspaceFileOmissionReason::UnreadableSymlink,
     };
     let target = match std::fs::canonicalize(absolute) {
@@ -4780,13 +6730,26 @@ fn classify_symlink(canonical_root: &Path, absolute: &Path, path: PathBuf) -> Sy
             // lexically, already names the canonical path, no other symlink
             // took part in the resolution.
             let direct = std::fs::read_link(absolute).ok().is_some_and(|hop| {
-                canonical_root
-                    .join(&path)
-                    .parent()
-                    .expect("a listed symlink has a parent directory")
-                    .join(hop)
-                    .normalize()
-                    == canonical
+                // `name/..` in the link text is not lexical: `name` can itself
+                // be a link, which normalization would erase, so such a link
+                // is indirect and rechecked on every update.
+                let mut named = false;
+                let lexical = hop.components().all(|component| match component {
+                    std::path::Component::ParentDir => !named,
+                    std::path::Component::Normal(_) => {
+                        named = true;
+                        true
+                    }
+                    _ => true,
+                });
+                lexical
+                    && canonical_root
+                        .join(&path)
+                        .parent()
+                        .expect("a listed symlink has a parent directory")
+                        .join(hop)
+                        .normalize()
+                        == canonical
             });
             match canonical.strip_prefix(canonical_root) {
                 Ok(rel) if direct => SymlinkTarget::Inside(rel.to_path_buf()),
@@ -4794,12 +6757,27 @@ fn classify_symlink(canonical_root: &Path, absolute: &Path, path: PathBuf) -> Sy
                 Err(_) => SymlinkTarget::External,
             }
         }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            SymlinkTarget::Dangling
+        }
         Err(_) => SymlinkTarget::Unresolved,
     };
+    // The reader decides admissibility, so the listing and the read agree on
+    // links whose resolution leaves and re-enters the workspace.
+    let admitted = reason == WorkspaceFileOmissionReason::Symlink
+        && matches!(target, SymlinkTarget::Inside(_) | SymlinkTarget::Indirect)
+        && crate::contained_read::metadata(canonical_root, &path)
+            .is_ok_and(|metadata| metadata.is_file());
     SymlinkRecord {
         path,
         reason,
         target,
+        admitted,
     }
 }
 
@@ -4835,6 +6813,11 @@ fn git_workspace_listing(
     let owned_paths = AnalyzerOwnedPaths::new(root);
     let mut files = BTreeSet::new();
     let mut symlinks = Vec::new();
+    // Git named a path here that the listing omits (a link, including one
+    // that leaves the workspace, or a non-regular entry). That is still Git
+    // membership: the caller must not fall back to a walk, which does not
+    // apply an enclosing repository's ignore rules.
+    let mut git_named_omission = false;
     let mut omissions: Vec<_> = non_utf8_paths
         .into_iter()
         .filter_map(|path| {
@@ -4858,9 +6841,11 @@ fn git_workspace_listing(
             continue;
         }
         if let Ok(metadata) = absolute.symlink_metadata() {
+            let mut target_inside = true;
             let reason = if metadata.file_type().is_symlink() {
                 let record = classify_symlink(canonical_root, &absolute, project_rel.to_path_buf());
                 let reason = record.reason;
+                target_inside = record.admitted;
                 symlinks.push(record);
                 Some(reason)
             } else if !metadata.file_type().is_file() {
@@ -4869,17 +6854,20 @@ fn git_workspace_listing(
                 None
             };
             if let Some(reason) = reason {
+                git_named_omission = true;
                 omissions.push(WorkspaceFileOmission {
                     path: project_rel.to_path_buf(),
                     reason,
                     bounded: None,
                 });
                 // Git lists every symlink so that it reaches this
-                // classification. Only a link to a regular file is read as a
-                // file. A link to a directory, to a FIFO or device, or to
-                // nothing readable has no content to analyze, and neither has
-                // a non-regular entry.
-                if reason != WorkspaceFileOmissionReason::Symlink {
+                // classification. Only a link to a regular file inside the
+                // workspace is read as a file. A link that resolves outside
+                // the workspace is never read (`contained_read` refuses it). A
+                // link to a directory, to a FIFO or device, or to nothing
+                // readable has no content to analyze, and neither has a
+                // non-regular entry.
+                if reason != WorkspaceFileOmissionReason::Symlink || !target_inside {
                     continue;
                 }
             }
@@ -4889,10 +6877,11 @@ fn git_workspace_listing(
             project_rel.to_path_buf(),
         ));
     }
-    (!files.is_empty()).then(|| WorkspaceFileListing {
+    (!files.is_empty() || git_named_omission).then(|| WorkspaceFileListing {
         files,
         omissions,
         symlinks: SymlinkTargets::new(canonical_root.to_path_buf(), symlinks),
+        enumeration: WorkspaceEnumeration::Git,
         ignore_inputs: Err(ignore_inputs::unavailable(
             root,
             "identity scan has no ignore inputs",
@@ -5083,8 +7072,11 @@ fn collect_workspace_files_once(
     };
     if let Ok(matcher) = &matcher {
         listing.omissions.retain(|omission| {
-            omission.reason != WorkspaceFileOmissionReason::UnreadableSymlink
-                || !matcher.is_ignored_path(&omission.path)
+            !matches!(
+                omission.reason,
+                WorkspaceFileOmissionReason::UnreadableSymlink
+                    | WorkspaceFileOmissionReason::DanglingSymlink
+            ) || !matcher.is_ignored_path(&omission.path)
         });
     }
     // Receipt refusal is a performance fallback. Preserve its full typed error
@@ -5102,7 +7094,7 @@ thread_local! {
     static BEFORE_IGNORE_INPUT_CAPTURE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static FAIL_LISTING_COLLECTION: std::cell::RefCell<Option<(usize, String)>> = const { std::cell::RefCell::new(None) };
     static FORCE_LISTING_CONFIRMATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static BEFORE_IGNORE_MATCHER_PUBLICATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static BEFORE_IGNORE_MATCHER_PUBLICATION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 fn collect_workspace_listing(root: &Path) -> io::Result<WorkspaceFileListing> {
@@ -5111,6 +7103,7 @@ fn collect_workspace_listing(root: &Path) -> io::Result<WorkspaceFileListing> {
     #[cfg(any(test, feature = "test-support"))]
     super::project_reads::count_project_io(super::project_reads::ProjectIo::Walk);
     let _scope = crate::profiling::scope("project::collect_workspace_files");
+    let mut fallback_inputs = None;
     if let Some(repo) = crate::gitblob::discover(root) {
         #[cfg(test)]
         AFTER_GIT_LISTING_REPOSITORY_DISCOVERY.with(|hook| {
@@ -5140,6 +7133,10 @@ fn collect_workspace_listing(root: &Path) -> io::Result<WorkspaceFileListing> {
         let scan = crate::gitblob::working_tree_listing_with_inputs(
             &repo,
             crate::gitblob::subtree_pathspec(&canonical_workdir, &canonical_root).as_deref(),
+            Some(&AnalyzerOwnedPaths::new(root)),
+            // The receipt's effective configuration already names the filter
+            // drivers status must neutralize; do not scan it twice.
+            pre_inputs.as_ref().ok(),
         )
         .map_err(io::Error::other)?;
         #[cfg(test)]
@@ -5158,7 +7155,7 @@ fn collect_workspace_listing(root: &Path) -> io::Result<WorkspaceFileListing> {
             let mut listing = listing;
             listing.ignore_inputs = ignore_inputs::git_receipt(
                 root,
-                pre_inputs,
+                pre_inputs.map(|pre_inputs| pre_inputs.inputs),
                 scan.directories,
                 started,
                 scan.index_receipt
@@ -5166,13 +7163,26 @@ fn collect_workspace_listing(root: &Path) -> io::Result<WorkspaceFileListing> {
             );
             return Ok(listing);
         }
+        // The empty Git result selected this Walk fallback. Its index and
+        // Git inputs still determine whether that choice remains valid.
+        fallback_inputs = Some(ignore_inputs::git_listing_inputs(
+            root,
+            pre_inputs.map(|pre_inputs| pre_inputs.inputs),
+            scan.directories,
+            scan.index_receipt
+                .and_then(|index| index.for_repository(&repo)),
+        ));
         // An ancestor repository can discover this root while its ignore rules
         // hide the complete subtree. In that case, Git cannot represent the
         // explicitly selected workspace. Walk the selected root instead.
     }
 
-    let mut inputs = ignore_inputs::IgnoreInputs::default();
-    let initial_inputs = ignore_inputs::walk_globals(root, &mut inputs).map(|()| inputs);
+    let initial_inputs = fallback_inputs
+        .unwrap_or_else(|| Ok(ignore_inputs::IgnoreInputs::default()))
+        .and_then(|mut inputs| {
+            ignore_inputs::walk_globals(root, &mut inputs)?;
+            Ok(inputs)
+        });
     #[cfg(test)]
     AFTER_WALK_IGNORE_INPUT_SAMPLE.with(|hook| {
         if let Some(hook) = hook.borrow_mut().take() {
@@ -5180,24 +7190,11 @@ fn collect_workspace_listing(root: &Path) -> io::Result<WorkspaceFileListing> {
         }
     });
     let walk_inputs = Arc::new(Mutex::new(initial_inputs));
-    let owned_paths = AnalyzerOwnedPaths::new(root);
     let canonical_root = root.canonicalize()?.normalize();
-    let walker = workspace_walk_builder(root)
-        // Never descend into `.git`. We keep hidden entries (`hidden(false)`) so
-        // legitimate dotted source/config like `.github/` is still analyzed, but
-        // `.git` is VCS internals, never source, and is not covered by
-        // `.gitignore`. Walking it is pure cost -- catastrophic on trees with
-        // many clones -- and would otherwise index git's own files. `git_exclude`
-        // detection (`.git/info/exclude`) is unaffected: the ignore crate reads
-        // it during repo detection, independent of whether the walk yields `.git`.
-        .filter_entry(move |entry| {
-            entry.file_name() != std::ffi::OsStr::new(".git") && !owned_paths.contains(entry.path())
-        })
-        // Parallel traversal: the walk is `stat`/`readdir`-bound, so on large
-        // trees (and high-latency filesystems) spreading directory enumeration
-        // across threads is a substantial win. The ignore crate defaults the
-        // thread count to the available parallelism.
-        .build_parallel();
+    let traversal = WorkspaceEnumeration::Walk.candidate_walk(root, |_| true)?;
+    // The shared traversal prunes analyzer-owned paths and .git, while keeping
+    // the fallback's selected-root ignore boundary. Parallelism is unchanged.
+    let walker = traversal.builder.build_parallel();
 
     // Each visitor thread streams its entries over the channel; a dedicated
     // collector thread merges them into the ordered `BTreeSet` concurrently with
@@ -5233,6 +7230,7 @@ fn collect_workspace_listing(root: &Path) -> io::Result<WorkspaceFileListing> {
             files,
             omissions,
             symlinks: SymlinkTargets::new(collector_root.clone(), links),
+            enumeration: WorkspaceEnumeration::Walk,
             ignore_inputs: Err(ignore_inputs::unavailable(
                 &collector_root,
                 "walk inputs not captured yet",
@@ -5340,6 +7338,7 @@ fn collect_workspace_listing(root: &Path) -> io::Result<WorkspaceFileListing> {
     drop(tx);
 
     let mut listing = collector.join().expect("file-collector thread panicked");
+    traversal.check()?;
     #[cfg(test)]
     BEFORE_IGNORE_INPUT_CAPTURE.with(|hook| {
         if let Some(hook) = hook.borrow_mut().take() {
@@ -5595,6 +7594,18 @@ pub struct OverlayProject {
     /// accepted edit rather than once per query. The revision is a memo key
     /// only; it never enters the identity.
     overlay_content: Mutex<Option<(u64, Arc<WorkspaceOverlayContent>)>>,
+    /// What the overlay remembers about its most recent listing (one, charged
+    /// to the retention budget and released on replacement): the delegate pair
+    /// it was built from and the buffers the capture admitted. A delegate that
+    /// binds by the identity of its own walk recognizes the original pair, not
+    /// a copy missing the buffers, and holds that pair only weakly, so the
+    /// overlay keeps it alive for as long as the listing lives. Binding the
+    /// listing reuses the admitted buffers instead of probing the disk again,
+    /// so a file deleted after capture cannot change the bound selection.
+    extended_listing: Mutex<Option<ExtendedListing>>,
+    /// The budget the retained delegate listing above is charged to, adopted
+    /// from the analyzer that captures this project's membership.
+    retention_budget: Mutex<Option<crate::retention_budget::RetentionBudget>>,
     delegate: Arc<dyn Project>,
     /// Lock order: when overlay projects are nested, this map's lock is taken
     /// before the delegate's (outer, then inner). `view_stamp` and
@@ -5616,6 +7627,50 @@ pub struct OverlayProject {
     /// separate throttle helper so the per-keystroke read path doesn't
     /// contend with rejection logging on the main overlay lock.
     last_rejection_log: ThrottledLog<PathBuf>,
+}
+
+struct ExtendedListing {
+    extended: std::sync::Weak<BTreeSet<ProjectFile>>,
+    /// The delegate's files, unless the listing is that very allocation (the
+    /// holder of the listing then keeps it alive and nothing extra is pinned).
+    delegate_files: Option<Arc<BTreeSet<ProjectFile>>>,
+    delegate_omissions: Arc<Vec<WorkspaceFileOmission>>,
+    admitted_buffers: BTreeSet<ProjectFile>,
+    /// Every open buffer at capture; a bind after the set changed is stale.
+    open_buffers: BTreeSet<ProjectFile>,
+    /// Released when this entry is replaced or dropped; charged when a budget
+    /// is adopted if none was yet when the entry was made.
+    charge: Option<crate::retention_budget::AllocationCharge>,
+}
+
+impl ExtendedListing {
+    fn charge_to(&mut self, budget: &crate::retention_budget::RetentionBudget) {
+        // The returned listing is charged by the membership holding it; the
+        // delegate's own allocation is charged here only when it is distinct.
+        let omissions = self.delegate_omissions.capacity()
+            * std::mem::size_of::<WorkspaceFileOmission>()
+            + self
+                .delegate_omissions
+                .iter()
+                .map(|omission| omission.path.capacity())
+                .sum::<usize>();
+        let bytes = omissions
+            + self
+                .delegate_files
+                .iter()
+                .flat_map(|files| files.iter())
+                .chain(self.admitted_buffers.iter())
+                .chain(self.open_buffers.iter())
+                .map(|file| {
+                    std::mem::size_of::<ProjectFile>()
+                        + file.root().as_os_str().len()
+                        + file.rel_path().as_os_str().len()
+                })
+                .sum::<usize>();
+        self.charge = Some(crate::retention_budget::AllocationCharge::acquire_required(
+            budget, bytes,
+        ));
+    }
 }
 
 #[derive(Debug)]
@@ -5648,6 +7703,8 @@ impl OverlayProject {
             project_reads: ProjectReadSlot::default(),
             view_id: next_project_view_id(),
             overlay_content: Mutex::new(None),
+            extended_listing: Mutex::new(None),
+            retention_budget: Mutex::new(None),
             delegate,
             overlays: Arc::new(RwLock::new(HashMap::new())),
             revision_allocator: Arc::new(AtomicU64::new(0)),
@@ -5689,6 +7746,8 @@ impl OverlayProject {
             project_reads: ProjectReadSlot::default(),
             view_id: next_project_view_id(),
             overlay_content: Mutex::new(None),
+            extended_listing: Mutex::new(None),
+            retention_budget: Mutex::new(None),
             delegate: Arc::clone(&self.delegate),
             overlays: Arc::new(RwLock::new(frozen_overlays)),
             revision_allocator: Arc::clone(&self.revision_allocator),
@@ -5804,9 +7863,48 @@ impl OverlayProject {
         candidates: impl IntoIterator<Item = ProjectFile> + 'a,
         listed: &'a BTreeSet<ProjectFile>,
     ) -> impl Iterator<Item = ProjectFile> + 'a {
-        candidates
-            .into_iter()
-            .filter(|file| !listed.contains(file) && !file.exists())
+        Self::buffers_missing_on_disk(candidates.into_iter().filter(|file| !listed.contains(file)))
+    }
+
+    /// Freeze the disk-absence part of overlay admission at capture time.
+    /// Selection can later union these candidates without reading the disk.
+    fn buffers_missing_on_disk(
+        candidates: impl IntoIterator<Item = ProjectFile>,
+    ) -> impl Iterator<Item = ProjectFile> {
+        candidates.into_iter().filter(|file| !file.exists())
+    }
+
+    /// Remember the delegate pair and the admitted buffers under a listing
+    /// this overlay produced; only the most recent listing is kept, and it is
+    /// charged to the adopted retention budget until replaced.
+    fn remember_listing(
+        &self,
+        listing: &Arc<BTreeSet<ProjectFile>>,
+        delegate: SharedWorkspaceFileListing,
+        admitted_buffers: BTreeSet<ProjectFile>,
+        open_buffers: BTreeSet<ProjectFile>,
+    ) {
+        let (delegate_files, delegate_omissions) = delegate;
+        let mut entry = ExtendedListing {
+            extended: Arc::downgrade(listing),
+            delegate_files: (!Arc::ptr_eq(listing, &delegate_files)).then_some(delegate_files),
+            delegate_omissions,
+            admitted_buffers,
+            open_buffers,
+            charge: None,
+        };
+        if let Some(budget) = self
+            .retention_budget
+            .lock()
+            .expect("overlay retention budget poisoned")
+            .as_ref()
+        {
+            entry.charge_to(budget);
+        }
+        *self
+            .extended_listing
+            .lock()
+            .expect("overlay extended listing poisoned") = Some(entry);
     }
 
     fn overlay_entry(&self, file: &ProjectFile) -> Option<Arc<OverlayEntry>> {
@@ -5875,6 +7973,19 @@ impl OverlayProject {
 }
 
 impl Project for OverlayProject {
+    fn preflight_ignore_input_timestamps(
+        &self,
+        changed: &BTreeSet<ProjectFile>,
+        directory_scopes: &BTreeSet<ProjectFile>,
+    ) -> Result<IgnoreInputPreflight, InputReceiptUnavailable> {
+        self.delegate
+            .preflight_ignore_input_timestamps(changed, directory_scopes)
+    }
+
+    fn retained_ignore_input_paths(&self) -> Vec<PathBuf> {
+        self.delegate.retained_ignore_input_paths()
+    }
+
     fn listing_ignore_inputs_verified(&self, listing: &SharedWorkspaceFileListing) -> bool {
         // Ordinary saved buffers share the delegate's listing handles. A new
         // unsaved buffer extends that listing and is conservatively uncertified.
@@ -5924,6 +8035,23 @@ impl Project for OverlayProject {
         self.delegate.install_read_recorder(capability.clone());
         self.project_reads.install(capability);
         true
+    }
+    fn adopt_retention_budget(&self, budget: &crate::retention_budget::RetentionBudget) {
+        *self
+            .retention_budget
+            .lock()
+            .expect("overlay retention budget poisoned") = Some(budget.clone());
+        // A listing remembered before the budget was known is charged now.
+        if let Some(entry) = self
+            .extended_listing
+            .lock()
+            .expect("overlay extended listing poisoned")
+            .as_mut()
+            .filter(|entry| entry.charge.is_none())
+        {
+            entry.charge_to(budget);
+        }
+        self.delegate.adopt_retention_budget(budget);
     }
     fn workspace_file_listing_count(&self) -> usize {
         self.delegate.workspace_file_listing_count()
@@ -5999,21 +8127,208 @@ impl Project for OverlayProject {
         let _project_read = self
             .project_read_slot()
             .map(|slot| slot.inventory(self.as_project()));
-        let (files, omissions) = self.delegate.all_files_with_omissions()?;
-        let additions: Vec<ProjectFile> =
-            Self::buffers_missing_from(self.overlay_project_files(), &files).collect();
+        self.all_files_with_ignore_observation()
+            .map(|observed| observed.listing)
+    }
+
+    /// Binds the delegate's own listing, wrapped in this project's overlay
+    /// selection: the pair this overlay itself produces, whose only additions
+    /// to the delegate's walk are open buffers missing from disk. The
+    /// delegate binds what is left after removing those additions, and the
+    /// selection admits buffers by the same rule as a fresh acquisition, so a
+    /// saved source the delegate excludes stays excluded. Any other pair is
+    /// foreign and refused.
+    fn bind_listing(
+        &self,
+        listing: &SharedWorkspaceFileListing,
+    ) -> io::Result<ObservedWorkspaceFileListing> {
+        let overlays: BTreeSet<_> = self.overlay_project_files().into_iter().collect();
+        // The listing this overlay produced: bind the delegate pair it was
+        // built from, with the buffers its capture admitted, never a fresh
+        // disk probe that could disagree with the capture.
+        let remembered = self
+            .extended_listing
+            .lock()
+            .expect("overlay extended listing poisoned")
+            .as_ref()
+            .filter(|held| {
+                held.extended
+                    .upgrade()
+                    .is_some_and(|files| Arc::ptr_eq(&files, &listing.0))
+                    && Arc::ptr_eq(&held.delegate_omissions, &listing.1)
+            })
+            .map(|held| {
+                (
+                    (
+                        held.delegate_files
+                            .clone()
+                            .unwrap_or_else(|| Arc::clone(&listing.0)),
+                        Arc::clone(&held.delegate_omissions),
+                    ),
+                    held.admitted_buffers.clone(),
+                    held.open_buffers.clone(),
+                )
+            });
+        let (delegate_pair, captured_buffers) = match remembered {
+            // The buffers open now must be the ones the capture saw: a buffer
+            // closed or opened since changes what the listing can supply.
+            Some((_, _, open)) if open != overlays => return Err(stale_listing_error()),
+            Some((pair, buffers, _)) => (pair, Some(buffers)),
+            None => {
+                // Not a listing this overlay remembers: its additions are the
+                // open buffers missing from disk right now.
+                let own_additions: BTreeSet<_> =
+                    Self::buffers_missing_on_disk(overlays.iter().cloned())
+                        .filter(|file| listing.0.contains(file))
+                        .collect();
+                let pair = if own_additions.is_empty() {
+                    (Arc::clone(&listing.0), Arc::clone(&listing.1))
+                } else {
+                    (
+                        Arc::new(listing.0.difference(&own_additions).cloned().collect()),
+                        Arc::clone(&listing.1),
+                    )
+                };
+                (pair, None)
+            }
+        };
+        let bound = self.delegate.bind_listing(&delegate_pair)?;
+        // A custom delegate's captured decisions cover only the files it was
+        // given. A buffer outside them has no captured decision, and judging it
+        // by live rules could select differently than the capture did, so the
+        // bind is refused and the caller takes its own acquisition. (A rule
+        // matcher decides any file, so its selection always covers the buffers.)
+        if matches!(
+            &bound.selection,
+            CapturedWorkspaceSelection::Observed { files, .. } if !overlays.is_subset(files)
+        ) {
+            return Err(stale_listing_error());
+        }
+        let (files, omissions) = bound.listing;
+        let missing: BTreeSet<_> = match captured_buffers {
+            Some(buffers) => buffers,
+            None => Self::buffers_missing_on_disk(overlays.into_iter().filter(|file| {
+                !files.contains(file)
+                    || (file.language() != Language::None
+                        && matches!(
+                            bound.selection.selection_hint(file),
+                            CapturedSelectionHint::Other
+                        ))
+            }))
+            .collect(),
+        };
+        let additions: Vec<_> = missing.difference(&files).cloned().collect();
+        let files = if additions.is_empty() {
+            files
+        } else {
+            let mut extended = (*files).clone();
+            extended.extend(additions);
+            Arc::new(extended)
+        };
+        if *files != *listing.0 {
+            return Err(stale_listing_error());
+        }
+        Ok(ObservedWorkspaceFileListing {
+            selection: CapturedWorkspaceSelection::Overlay {
+                delegate: Box::new(bound.selection),
+                overlays: missing,
+            },
+            // The supplied pair itself, so it binds again.
+            listing: (Arc::clone(&listing.0), omissions),
+            ignore_observation: bound.ignore_observation,
+        })
+    }
+
+    fn all_files_with_ignore_observation_for(
+        &self,
+        additional_files: &BTreeSet<ProjectFile>,
+    ) -> io::Result<ObservedWorkspaceFileListing> {
+        let _project_read = self
+            .project_read_slot()
+            .map(|slot| slot.inventory(self.as_project()));
+        let overlays: BTreeSet<_> = self.overlay_project_files().into_iter().collect();
+        let selection_additions: BTreeSet<_> = overlays.union(additional_files).cloned().collect();
+        let observed = self.delegate.all_files_with_ignore_observation()?;
+        let observed = if selection_additions.is_subset(&observed.listing.0) {
+            // The no-argument owner already certified every requested path.
+            observed
+        } else {
+            // Keep the full request: a second capture can lose a path that was
+            // listed in the first, so it must certify that path as well.
+            drop(observed);
+            self.delegate
+                .all_files_with_ignore_observation_for(&selection_additions)?
+        };
+        let (files, omissions) = observed.listing;
+        let ignore_observation = observed.ignore_observation;
+        // Probe each buffer once: a save between independent listing and
+        // selection probes must not produce a mixed capture. A cached listing
+        // may still name a deleted path, so freeze disk absence before taking
+        // the inventory difference; selection unions the whole frozen set.
+        // An already-listed, selected overlay is in the union regardless of
+        // disk state, including explicit Git sources with no worktree file.
+        // A rule selecting an unlisted path does not admit it to inventory.
+        // Listed non-source buffers cannot affect inventory or source selection.
+        let has_buffers = !overlays.is_empty();
+        let open_buffers = overlays.clone();
+        let missing: BTreeSet<_> =
+            Self::buffers_missing_on_disk(overlays.into_iter().filter(|file| {
+                !files.contains(file)
+                    || (file.language() != Language::None
+                        && matches!(
+                            observed.selection.selection_hint(file),
+                            CapturedSelectionHint::Other
+                        ))
+            }))
+            .collect();
+        let additions: Vec<_> = missing.difference(&files).cloned().collect();
+        let admitted_buffers = missing.clone();
+        let selection = CapturedWorkspaceSelection::Overlay {
+            delegate: Box::new(observed.selection),
+            overlays: missing,
+        };
         // Nothing to add is the ordinary case -- every open buffer has its file
         // on disk -- and the delegate's listing is the one every other reader of
         // this generation shares. Copying it per call to add nothing would make
         // a whole-workspace clone the price of holding a buffer open.
+        if !has_buffers {
+            // No open buffer: a remembered listing would only pin the old pair.
+            *self
+                .extended_listing
+                .lock()
+                .expect("overlay extended listing poisoned") = None;
+        }
         if additions.is_empty() {
-            publish_file_set(self, &files)?;
-            return Ok((files, omissions));
+            super::project_reads::publish_captured_file_set(self, &files, &selection)?;
+            if has_buffers {
+                self.remember_listing(
+                    &files,
+                    (Arc::clone(&files), Arc::clone(&omissions)),
+                    admitted_buffers,
+                    open_buffers,
+                );
+            }
+            return Ok(ObservedWorkspaceFileListing {
+                selection,
+                listing: (files, omissions),
+                ignore_observation,
+            });
         }
         let mut extended = (*files).clone();
         extended.extend(additions);
-        publish_file_set(self, &extended)?;
-        Ok((Arc::new(extended), omissions))
+        super::project_reads::publish_captured_file_set(self, &extended, &selection)?;
+        let extended = Arc::new(extended);
+        self.remember_listing(
+            &extended,
+            (Arc::clone(&files), Arc::clone(&omissions)),
+            admitted_buffers,
+            open_buffers,
+        );
+        Ok(ObservedWorkspaceFileListing {
+            selection,
+            listing: (extended, omissions),
+            ignore_observation,
+        })
     }
 
     fn has_directory(&self, rel_path: &Path) -> bool {
@@ -6046,8 +8361,9 @@ impl Project for OverlayProject {
 
     fn analyzable_files(&self, language: Language) -> io::Result<BTreeSet<ProjectFile>> {
         let _project_read = listing_read(self);
-        let files = self.all_files_shared()?;
-        self.analyzable_files_from(&files, language)
+        // One acquisition: the listing and the rules selecting from it.
+        let observed = self.all_files_with_ignore_observation()?;
+        analyzable_files_of(self.as_project(), &observed, language)
     }
 
     fn analyzable_files_from(
@@ -6120,11 +8436,16 @@ impl Project for OverlayProject {
     ) -> Result<IgnoreObservation, IgnoreObservationError> {
         let mut observation = self.delegate.ignore_observation_for_files(files)?;
         let overlays = self.overlay_project_files();
-        for (file, ignored) in files.iter().zip(&observation.ignored) {
-            if !ignored && file.language() != Language::None && overlays.contains(file) {
-                observation.selected.insert(file.clone());
-            }
-        }
+        let candidates = files
+            .iter()
+            .zip(&observation.ignored)
+            .filter(|(file, ignored)| {
+                !**ignored && file.language() != Language::None && overlays.contains(file)
+            })
+            .map(|(file, _)| file.clone());
+        let additions: Vec<_> =
+            Self::buffers_missing_from(candidates, &observation.selected).collect();
+        observation.selected.extend(additions);
         Ok(observation)
     }
 
@@ -6133,6 +8454,21 @@ impl Project for OverlayProject {
             .project_read_slot()
             .map(|slot| slot.ignore_rules(self.as_project()));
         self.delegate.is_bifrostignored(rel_path)
+    }
+
+    fn probe_exact_path_absence(&self, rel_path: &Path) -> ProjectPathAbsence {
+        let file = ProjectFile::new(self.root().to_path_buf(), rel_path.to_path_buf());
+        if self.has_overlay(&file) {
+            return ProjectPathAbsence::PresentOrUnproven;
+        }
+        let target_key = probe_case_fold_key(&rel_path.to_string_lossy().replace('\\', "/"));
+        if self.overlay_project_files().iter().any(|overlaid| {
+            probe_case_fold_key(&overlaid.rel_path().to_string_lossy().replace('\\', "/"))
+                == target_key
+        }) {
+            return ProjectPathAbsence::PresentOrUnproven;
+        }
+        self.delegate.probe_exact_path_absence(rel_path)
     }
 
     fn invalidate_cached_file_listing(&self) {
@@ -6321,14 +8657,22 @@ pub fn is_rust_target_layout_main(path: &Path) -> bool {
         })
 }
 
-// nextest isolates each test in a process; these variables are restored
-// before the temporary home is removed. Never invoke git config --global.
+/// Hold the process-wide lock through restoration so guarded tests also run
+/// safely together under the in-process test runner. Never invoke git config
+/// --global; restore these variables before removing the temporary home.
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub struct IgnoreTestEnvironment(Vec<(&'static str, Option<std::ffi::OsString>)>);
+pub struct IgnoreTestEnvironment {
+    saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
 #[cfg(any(test, feature = "test-support"))]
 impl IgnoreTestEnvironment {
     pub fn new(home: &Path) -> Self {
+        static IGNORE_ENV_LOCK: Mutex<()> = Mutex::new(());
+        let lock = IGNORE_ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         std::fs::create_dir_all(home.join("xdg/git")).unwrap();
         let mut saved = Vec::new();
         let mut environment = vec![
@@ -6349,13 +8693,13 @@ impl IgnoreTestEnvironment {
                 std::env::set_var(name, value);
             }
         }
-        Self(saved)
+        Self { saved, _lock: lock }
     }
 }
 #[cfg(any(test, feature = "test-support"))]
 impl Drop for IgnoreTestEnvironment {
     fn drop(&mut self) {
-        for (name, value) in &self.0 {
+        for (name, value) in &self.saved {
             unsafe {
                 match value {
                     Some(value) => std::env::set_var(name, value),
@@ -6456,6 +8800,60 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
+    #[hardwon("#14310: inserting a Git-visible path retained stale Walk-fallback members")]
+    fn point_insertion_reconsiders_git_walk_fallback() {
+        for repository_location in ["none", "workspace", "ancestor"] {
+            let temp = tempfile::tempdir().unwrap();
+            let _environment = IgnoreTestEnvironment::new(&temp.path().join("home"));
+            let root = temp.path().join("workspace");
+            std::fs::create_dir(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            let git_backed = repository_location != "none";
+            if git_backed {
+                let repository_root = if repository_location == "ancestor" {
+                    root.parent().unwrap()
+                } else {
+                    root.as_path()
+                };
+                let repo = git2::Repository::init(repository_root).unwrap();
+                let excludes = temp.path().join("repository-excludes");
+                std::fs::write(&excludes, "Hidden.java\n").unwrap();
+                repo.config()
+                    .unwrap()
+                    .set_str("core.excludesFile", excludes.to_str().unwrap())
+                    .unwrap();
+            }
+            let hidden = ProjectFile::new(&root, "Hidden.java");
+            let visible = ProjectFile::new(&root, "Visible.java");
+            std::fs::write(hidden.abs_path(), "class Hidden {}\n").unwrap();
+            age_ignore_test_inputs(&root);
+            let cache = WorkspaceFileListingCache::new(root.clone());
+            assert!(cache.files().unwrap().contains(&hidden));
+            let walks = cache.walk_count();
+            std::fs::write(visible.abs_path(), "class Visible {}\n").unwrap();
+            age_ignore_test_inputs(&root);
+            if !cache.update_path(&visible, true) {
+                cache.invalidate();
+            }
+            let updated = cache.files().unwrap();
+            let fresh = collect_workspace_files_with_omissions(&root).unwrap();
+            assert_eq!(
+                *updated, fresh.files,
+                "repository_location={repository_location}"
+            );
+            assert!(updated.contains(&visible));
+            assert_eq!(updated.contains(&hidden), !git_backed);
+            if !git_backed {
+                assert_eq!(
+                    cache.walk_count(),
+                    walks,
+                    "plain Walk insertion re-enumerated"
+                );
+            }
+        }
+    }
+
+    #[test]
     #[hardwon(
         "#13313: a retained ignore matcher was reused after an unreported .bifrostignore edit"
     )]
@@ -6464,6 +8862,8 @@ mod tests {
 
         let temp = tempfile::tempdir().unwrap();
         let _env = IgnoreTestEnvironment::new(&temp.path().join("home"));
+        // These tests drive the rule owner's walk and its publication.
+        let _owner = ListingPublication::enter();
         let root = temp.path().join("repo");
         git2::Repository::init(&root).unwrap();
         std::fs::write(root.join("visible.rs"), "fn f() {}\n").unwrap();
@@ -6530,6 +8930,8 @@ mod tests {
     fn uncached_walk_matches_rule_directories_and_retries_failures() {
         let temp = quiet_proxy_test_directory("retained-rule-directories");
         let _env = IgnoreTestEnvironment::new(&temp.path().join("home"));
+        // These tests drive the rule owner's walk and its publication.
+        let _owner = ListingPublication::enter();
         let root = temp.path().join("repo");
         std::fs::create_dir_all(root.join("hidden")).unwrap();
         std::fs::write(root.join(".gitignore"), "hidden/*\n!hidden/*.rs\n").unwrap();
@@ -6611,6 +9013,8 @@ mod tests {
     fn uncached_walk_preserves_intervening_invalidation() {
         let temp = tempfile::tempdir().unwrap();
         let _env = IgnoreTestEnvironment::new(&temp.path().join("home"));
+        // These tests drive the rule owner's walk and its publication.
+        let _owner = ListingPublication::enter();
         let root = temp.path().join("repo");
         git2::Repository::init(&root).unwrap();
         std::fs::write(root.join("visible.rs"), "fn f() {}\n").unwrap();
@@ -6635,6 +9039,8 @@ mod tests {
     fn uncached_walk_rebuilds_after_competing_publication() {
         let temp = tempfile::tempdir().unwrap();
         let _env = IgnoreTestEnvironment::new(&temp.path().join("home"));
+        // These tests drive the rule owner's walk and its publication.
+        let _owner = ListingPublication::enter();
         let root = temp.path().join("repo");
         git2::Repository::init(&root).unwrap();
         std::fs::write(root.join("visible.rs"), "fn f() {}\n").unwrap();
@@ -6649,6 +9055,7 @@ mod tests {
         std::thread::scope(|threads| {
             let old_project = &project;
             let old = threads.spawn(move || {
+                let _owner = ListingPublication::enter();
                 BEFORE_IGNORE_MATCHER_PUBLICATION.with(|hook| {
                     *hook.borrow_mut() = Some(Box::new(move || {
                         old_ready_tx.send(()).unwrap();
@@ -7626,6 +10033,106 @@ mod tests {
         );
         age_ignore_test_inputs(&root);
         (home, root, env)
+    }
+
+    #[test]
+    #[hardwon("#15466: every warm listing re-ran four git config subprocesses")]
+    fn git_pre_input_cache_reuses_only_settled_unchanged_receipts() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap().normalize().join("home");
+        let _environment = IgnoreTestEnvironment::new(&home);
+        let root = home.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(run_git(&root, &["init", "-q", "-b", "main"]));
+        write_file(&root, "visible.rs", "fn f() {}\n");
+        write_file(&home, ".gitconfig", "");
+        // Without aging, the capture's inputs are inside its racy window.
+        age_ignore_test_inputs(&root);
+
+        // The hook fires only when a capture enumerates the config again.
+        let recaptures = Arc::new(AtomicUsize::new(0));
+        let pre_inputs_counting_captures = |root: &Path| {
+            let counter = Arc::clone(&recaptures);
+            AFTER_GIT_CONFIG_LIST.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }));
+            });
+            let pre_inputs = ignore_inputs::git_pre_inputs(root).unwrap();
+            AFTER_GIT_CONFIG_LIST.with(|hook| *hook.borrow_mut() = None);
+            pre_inputs
+        };
+
+        let first = pre_inputs_counting_captures(&root);
+        assert_eq!(recaptures.load(Ordering::SeqCst), 1);
+
+        // Index refreshes rewrite `.git`, and HOME changes for unrelated
+        // reasons. Both are directory proxies for absent candidates such as
+        // `.git/commondir`, so a reused receipt must not report them as
+        // changes during its listing's capture.
+        write_file(&root.join(".git"), "scratch", "x");
+        write_file(&home, "unrelated", "x");
+        let started = SystemTime::now();
+        let second = pre_inputs_counting_captures(&root);
+        assert_eq!(
+            recaptures.load(Ordering::SeqCst),
+            1,
+            "unchanged settled inputs must reuse the cached pre-input receipt"
+        );
+        second.inputs.clone().finish(started).unwrap();
+        assert_eq!(
+            first.inputs.recorded_inputs_for_tests(),
+            second.inputs.recorded_inputs_for_tests()
+        );
+
+        // A new core.excludesFile changes the global config input, so the
+        // cached receipt can no longer certify the listing's inputs.
+        let rules = home.join("rules");
+        write_file(
+            &home,
+            ".gitconfig",
+            &format!("[core]\n\texcludesFile = {}\n", forward(&rules)),
+        );
+        let third = pre_inputs_counting_captures(&root);
+        assert_eq!(recaptures.load(Ordering::SeqCst), 2);
+        assert!(
+            third
+                .inputs
+                .recorded_inputs_for_tests()
+                .iter()
+                .any(|(path, _)| path == &rules),
+            "a changed config must recapture the new excludes file: {:?}",
+            third.inputs.recorded_inputs_for_tests()
+        );
+
+        // That capture saw a config written within its racy window, where a
+        // same-tick rewrite keeps the stat identity. It is never reused.
+        pre_inputs_counting_captures(&root);
+        assert_eq!(recaptures.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn git_pre_input_filter_drivers_match_git_config_scan() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap().normalize().join("home");
+        let _environment = IgnoreTestEnvironment::new(&home);
+        let root = home.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        assert!(run_git(&root, &["init", "-q", "-b", "main"]));
+        assert!(run_git(&root, &["config", "filter.lfs.clean", "cat"]));
+        assert!(run_git(&root, &["config", "filter.lfs.required", "true"]));
+        assert!(run_git(&root, &["config", "filter.a.b.smudge", "cat"]));
+        // `--list` also carries keys the hardening ignores; only the four
+        // driver variables name a driver.
+        assert!(run_git(&root, &["config", "filter.other.description", "x"]));
+        write_file(&root, "visible.rs", "fn f() {}\n");
+
+        let pre = ignore_inputs::git_pre_inputs(&root).unwrap();
+        assert_eq!(
+            pre.filter_drivers,
+            crate::gitblob::git_filter_drivers(&root).unwrap()
+        );
+        assert_eq!(pre.filter_drivers, ["a.b", "lfs"]);
     }
 
     #[test]
@@ -9452,6 +11959,326 @@ mod tests {
     }
 
     #[test]
+    fn retained_ignore_input_paths_survive_disk_deletion() {
+        let temp = tempfile::tempdir().unwrap();
+        let _env = IgnoreTestEnvironment::new(&temp.path().join("home"));
+        let root = temp.path().join("repo");
+        git2::Repository::init(&root).unwrap();
+        let root = root.canonicalize().unwrap().normalize();
+        let rules = root.join(".gitignore");
+        std::fs::write(&rules, "hidden.rs\n").unwrap();
+        std::fs::write(root.join("visible.rs"), "fn f() {}\n").unwrap();
+        age_ignore_test_inputs(&root);
+        let cache = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+        let project = FilesystemProject::with_cached_listing(root, Arc::clone(&cache)).unwrap();
+        project.all_files().unwrap();
+        let before = project.retained_ignore_input_paths();
+        assert!(before.contains(&rules), "{before:?}");
+        let walks = cache.walk_count();
+        std::fs::remove_file(rules).unwrap();
+        assert_eq!(project.retained_ignore_input_paths(), before);
+        assert_eq!(cache.walk_count(), walks);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13095: preflight must leave the listing and retained snapshot untouched"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15129: a raw symlinked TMPDIR root diverged from the canonical project root"
+    )]
+    fn ignore_input_preflight_keeps_listing_and_reports_workspace_cost() {
+        if !rerun_test_with_symlinked_tempdir(
+            "analyzer::project::tests::ignore_input_preflight_keeps_listing_and_reports_workspace_cost",
+            "BIFROST_ISSUE_15129_PREFLIGHT_LISTING_CHILD",
+        ) {
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        let temp_root = temp.path().canonicalize().unwrap().normalize();
+        let _env = IgnoreTestEnvironment::new(&temp_root.join("home"));
+        let root = temp_root.join("workspace");
+        for directory in 0..100 {
+            for file in 0..20 {
+                write_file(
+                    &root,
+                    &format!("src/pkg{directory}/module{file}.rs"),
+                    "pub fn value() {}\n",
+                );
+            }
+        }
+        for directory in 0..200 {
+            for file in 0..100 {
+                write_file(
+                    &root,
+                    &format!("target/cache{directory}/artifact{file}"),
+                    "ignored build output\n",
+                );
+            }
+        }
+        write_file(&root, ".gitignore", "target/\n");
+        // Forced tracked files stay listed below an ignored parent. The walk
+        // must reach this branch without visiting the 20,000 ignored entries.
+        write_file(&root, "target/kept/tracked.rs", "pub fn kept() {}\n");
+        let repo = git2::Repository::init(&root).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("target/kept/tracked.rs")).unwrap();
+        index.write().unwrap();
+        age_ignore_test_inputs(&root);
+        let cache = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+        let project = FilesystemProject::with_cached_listing(&root, Arc::clone(&cache)).unwrap();
+        let listing = project.all_files_with_omissions().unwrap();
+        let stamp = project.view_stamp();
+        let calls = project.listing_count.load(Ordering::Relaxed);
+        let changed = BTreeSet::from([ProjectFile::new(&root, "src/pkg0/module0.rs")]);
+        let cpu = crate::profiling::thread_cpu_time();
+        project
+            .preflight_ignore_input_timestamps(&changed, &changed)
+            .unwrap();
+        let cpu = crate::profiling::thread_cpu_time() - cpu;
+        let stats = ignore_inputs::PREFLIGHT_STAT_COUNTS.with(|counts| counts.get());
+        assert_eq!(
+            ignore_inputs::PREFLIGHT_WALK_ENTRIES.with(|count| count.get()),
+            0
+        );
+        assert_eq!(project.listing_count.load(Ordering::Relaxed), calls);
+        assert_eq!(project.view_stamp(), stamp);
+        assert!(Arc::ptr_eq(
+            &cache.cached.lock().unwrap().as_ref().unwrap().files,
+            &listing.0
+        ));
+        assert_eq!(listing.0.len(), 2002);
+        eprintln!(
+            "preflight fixture: files=2000, source_dirs=102, input_stats={}, proxy_stats={}, named_path_metadata={}, listing_calls=0, thread_cpu_us={}",
+            stats.0,
+            stats.1,
+            stats.2,
+            cpu.as_micros()
+        );
+        let full = BTreeSet::from([ProjectFile::new(&root, "")]);
+        let cpu = crate::profiling::thread_cpu_time();
+        project
+            .preflight_ignore_input_timestamps(&full, &full)
+            .unwrap();
+        let cpu = crate::profiling::thread_cpu_time() - cpu;
+        let stats = ignore_inputs::PREFLIGHT_STAT_COUNTS.with(|counts| counts.get());
+        let entries = ignore_inputs::PREFLIGHT_WALK_ENTRIES.with(|count| count.get());
+        assert!(
+            entries < 3000,
+            "ignored artifacts were enumerated: {entries}"
+        );
+        assert!(stats.1 < 110, "ignored directories were probed: {stats:?}");
+        assert_eq!(project.listing_count.load(Ordering::Relaxed), calls);
+        assert_eq!(project.view_stamp(), stamp);
+        assert!(Arc::ptr_eq(
+            &cache.cached.lock().unwrap().as_ref().unwrap().files,
+            &listing.0
+        ));
+        eprintln!(
+            "full preflight fixture: files=2000, ignored_entries=20000, tracked_ignored_files=1, input_stats={}, proxy_stats={}, named_path_metadata={}, walked_entries={entries}, listing_calls=0, thread_cpu_us={}",
+            stats.0,
+            stats.1,
+            stats.2,
+            cpu.as_micros()
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: preflight ignored the listing's fallback mode and analyzer-owned exclusions"
+    )]
+    #[hardwon("#15129: a raw symlinked TMPDIR root diverged from the canonical project root")]
+    fn ignore_input_preflight_directory_candidates_match_each_listing_mode() {
+        if !rerun_test_with_symlinked_tempdir(
+            "analyzer::project::tests::ignore_input_preflight_directory_candidates_match_each_listing_mode",
+            "BIFROST_ISSUE_15129_DIRECTORY_CANDIDATES_CHILD",
+        ) {
+            return;
+        }
+        for mode in ["git", "ignored-ancestor", "non-git"] {
+            let temp = TempDir::new().unwrap();
+            let temp_root = temp.path().canonicalize().unwrap().normalize();
+            let _env = IgnoreTestEnvironment::new(&temp_root.join("home"));
+            let ancestor = temp_root.join("ancestor");
+            let root = ancestor.join("selected");
+            write_file(&root, "nested/deep/visible.rs", "fn visible() {}\n");
+            write_file(&root, "bifrost_only/visible.rs", "fn retained() {}\n");
+            write_file(&root, ".bifrostignore", "bifrost_only/\n");
+            write_file(&root, ".gitignore", "target/\n*.bin\n");
+            write_file(&root, "target/build/output.bin", "ignored\n");
+            write_file(&root, "only_ignored/output.bin", "ignored file\n");
+            std::fs::create_dir_all(root.join("empty/nested")).unwrap();
+            match mode {
+                "git" => {
+                    git2::Repository::init(&root).unwrap();
+                }
+                "ignored-ancestor" => {
+                    git2::Repository::init(&ancestor).unwrap();
+                    write_file(&ancestor, ".gitignore", "selected/\n");
+                }
+                _ => {}
+            }
+            // In an ancestor repository the default cache belongs to that
+            // ancestor, so selected/.bifrost/cache is ordinary workspace data.
+            // The non-Git fixture owns this exact selected-root cache path.
+            if mode == "non-git" {
+                write_file(&root, ".bifrost/cache/deep/.gitignore", "");
+            }
+            age_ignore_test_inputs(&root);
+            if mode == "non-git" {
+                let future = SystemTime::now() + std::time::Duration::from_secs(3600);
+                std::fs::File::options()
+                    .write(true)
+                    .open(root.join(".bifrost/cache/deep/.gitignore"))
+                    .unwrap()
+                    .set_times(std::fs::FileTimes::new().set_modified(future))
+                    .unwrap();
+            }
+            let listing = collect_workspace_files_with_omissions(&root).unwrap();
+            assert_eq!(
+                listing.enumeration,
+                if mode == "git" {
+                    WorkspaceEnumeration::Git
+                } else {
+                    WorkspaceEnumeration::Walk
+                },
+                "{mode}"
+            );
+            let inputs = listing.ignore_inputs.as_ref().unwrap();
+            let expected: BTreeSet<_> = inputs
+                .paths()
+                .filter(|path| {
+                    path.file_name()
+                        .is_some_and(|name| name == BIFROST_IGNORE_FILE_NAME)
+                })
+                .map(|path| path.parent().unwrap().to_path_buf())
+                .collect();
+            let actual = listing
+                .enumeration
+                .candidate_directories(&root, |_| true)
+                .unwrap();
+            assert_eq!(actual, expected, "candidate directory mismatch for {mode}");
+            if mode == "ignored-ancestor" {
+                // #14310: selecting Walk because Git was empty still consumed
+                // the enclosing index. Its new timestamp must not be ignored.
+                let index = ancestor.join(".git/index");
+                std::fs::write(&index, "not a Git index").unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(index)
+                    .unwrap()
+                    .set_modified(SystemTime::now() + std::time::Duration::from_secs(3600))
+                    .unwrap();
+            }
+            let changed = BTreeSet::from([ProjectFile::new(&root, "")]);
+            let preflight = ignore_inputs::preflight(
+                &root,
+                listing.enumeration,
+                Some(&listing.ignore_inputs),
+                &changed,
+                &changed,
+            );
+            if mode == "ignored-ancestor" {
+                let error = preflight.unwrap_err();
+                assert!(error.racy_timestamp().is_some(), "{error:?}");
+                assert!(
+                    error.to_string().contains("racy index timestamp"),
+                    "{error:?}"
+                );
+            } else {
+                preflight.unwrap();
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14310: an ignored-ancestor Walk index refusal must clear after its timestamp window"
+    )]
+    #[hardwon("#15129: a raw symlinked TMPDIR root diverged from the canonical project root")]
+    fn ignored_ancestor_walk_index_refusal_clears_after_aging() {
+        if !rerun_test_with_symlinked_tempdir(
+            "analyzer::project::tests::ignored_ancestor_walk_index_refusal_clears_after_aging",
+            "BIFROST_ISSUE_15129_ANCESTOR_AGING_CHILD",
+        ) {
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        let temp_root = temp.path().canonicalize().unwrap().normalize();
+        let _env = IgnoreTestEnvironment::new(&temp_root.join("home"));
+        let ancestor = temp_root.join("ancestor");
+        let root = ancestor.join("selected");
+        write_file(&root, "visible.rs", "fn visible() {}\n");
+        write_file(&ancestor, ".gitignore", "selected/\n");
+        let repo = git2::Repository::init(&ancestor).unwrap();
+        repo.index().unwrap().write().unwrap();
+        age_ignore_test_inputs(&root);
+        let cache = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+        let project = FilesystemProject::with_cached_listing(&root, Arc::clone(&cache)).unwrap();
+        let initial = project.all_files_with_ignore_observation().unwrap();
+        assert!(matches!(
+            initial.ignore_observation,
+            RetainedIgnoreObservation::Ok
+        ));
+        assert_eq!(
+            cache.cached.lock().unwrap().as_ref().unwrap().enumeration,
+            WorkspaceEnumeration::Walk
+        );
+        assert!(
+            initial
+                .listing
+                .0
+                .contains(&ProjectFile::new(&root, "visible.rs"))
+        );
+
+        // Rewrite a VALID index with a normal current timestamp. Its membership
+        // stays empty beneath selected/, so fresh discovery still chooses Walk.
+        let index = repo.path().join("index");
+        std::fs::write(&index, std::fs::read(&index).unwrap()).unwrap();
+        let changed = BTreeSet::from([ProjectFile::new(&root, "")]);
+        let refusal = project
+            .preflight_ignore_input_timestamps(&changed, &changed)
+            .unwrap_err();
+        assert!(refusal.racy_timestamp().is_some(), "{refusal:?}");
+        assert!(
+            refusal.to_string().contains("racy index timestamp"),
+            "{refusal:?}"
+        );
+        project.invalidate_cached_file_listing();
+        let unconfirmed = project.all_files_with_ignore_observation().unwrap();
+        assert!(matches!(
+            unconfirmed.ignore_observation,
+            RetainedIgnoreObservation::InputsUnconfirmed(_)
+        ));
+
+        // Both mtime and ctime must be strictly older than capture minus two
+        // seconds. The helper backdates mtime and waits for Unix ctime to age.
+        age_ignore_test_inputs(&root);
+        project
+            .preflight_ignore_input_timestamps(&changed, &changed)
+            .unwrap();
+        project.invalidate_cached_file_listing();
+        let updated = project.all_files_with_ignore_observation().unwrap();
+        assert!(matches!(
+            updated.ignore_observation,
+            RetainedIgnoreObservation::Ok
+        ));
+        let fresh = FilesystemProject::new(&root)
+            .unwrap()
+            .all_files_with_ignore_observation()
+            .unwrap();
+        assert!(matches!(
+            fresh.ignore_observation,
+            RetainedIgnoreObservation::Ok
+        ));
+        assert_eq!(updated.listing, fresh.listing);
+        assert_eq!(
+            cache.cached.lock().unwrap().as_ref().unwrap().enumeration,
+            WorkspaceEnumeration::Walk
+        );
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#13071: equal revalidation walks advanced published membership lineage"
     )]
@@ -9747,7 +12574,7 @@ mod tests {
         assert_eq!(omissions[0].path, Path::new("visible-link"));
         assert_eq!(
             omissions[0].reason,
-            WorkspaceFileOmissionReason::UnreadableSymlink
+            WorkspaceFileOmissionReason::DanglingSymlink
         );
     }
 
@@ -9769,6 +12596,41 @@ mod tests {
         let image = FileSetProject::new(delegate.root(), [PathBuf::from("a.java")])
             .with_live_delegate(delegate.clone(), inventory);
         assert!(image.is_bifrostignored(Path::new("a.java")).unwrap());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14310: freezing a diff inventory hid its delegate's matcher failure as reuse evidence"
+    )]
+    fn frozen_diff_inventory_propagates_captured_matcher_failure() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
+        write_file(&root, "a.java", "class A {}\n");
+        write_file(&root, BIFROST_IGNORE_FILE_NAME, "");
+        let delegate = Arc::new(FilesystemProject::new(&root).unwrap());
+        let inventory = delegate.all_files_shared().unwrap();
+        let images = [
+            FileSetProject::new(
+                &root,
+                inventory.iter().map(|file| file.rel_path().to_path_buf()),
+            )
+            .with_live_delegate(Arc::clone(&delegate), Arc::clone(&inventory)),
+            FileSetProject::new(&root, [PathBuf::from("a.java")])
+                .with_live_delegate(Arc::clone(&delegate), inventory),
+        ];
+        // Malformed UTF-8 is deterministic on every host, including root.
+        std::fs::write(root.join(BIFROST_IGNORE_FILE_NAME), b"ignored/\n\xff\xfe\n").unwrap();
+        delegate.invalidate_cached_file_listing();
+        for image in images {
+            let captured = image.all_files_with_ignore_observation().unwrap();
+            let error = captured
+                .selection
+                .into_observation(&captured.listing.0)
+                .unwrap_err();
+            assert_eq!(error.operation, IgnoreObservationOperation::Matcher);
+            assert_eq!(error.cause.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(error.path, root);
+        }
     }
 
     #[test]
@@ -10261,6 +13123,143 @@ mod tests {
         }
     }
 
+    /// A multi-root observation composes its children's: each child decides
+    /// with one matcher, the observation names the same composed rules digest
+    /// as `ignore_rules_digest`, and its selection is the union of the
+    /// children's, as `analyzable_files_from` selects. A file the parent root
+    /// ignores but a nested root selects stays selected. A rule
+    /// change in one child moves the digest (#14737).
+    #[test]
+    fn multi_root_ignore_observation_composes_its_children() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let first = root.join("first");
+        let nested = first.join("nested");
+        let second = root.join("second");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        write_file(&first, "a.cc", "int A();\n");
+        write_file(&nested, "c.cc", "int C();\n");
+        write_file(&second, "b.cc", "int B();\n");
+        // The parent's rules hide the nested root's file; the nested root
+        // does not read its parent's rules, so it still selects it.
+        write_file(&first, BIFROST_IGNORE_FILE_NAME, "a.cc\nnested/c.cc\n");
+        let project = MultiRootProject::new([first, nested, second.clone()]).unwrap();
+        // The project's own root: on Windows it is normalized, unlike the
+        // canonical temporary path.
+        let root = project.root().to_path_buf();
+        let files = ["first/a.cc", "first/nested/c.cc", "second/b.cc"]
+            .map(|path| ProjectFile::new(root.clone(), path))
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        let observe = |project: &MultiRootProject| {
+            let observation = project.ignore_observation_for_files(&files).unwrap();
+            let IgnoreRulesEvidence::Known(digest) = observation.rules_evidence else {
+                panic!("filesystem children certify their rules");
+            };
+            assert_eq!(digest, project.ignore_rules_digest().unwrap());
+            for (file, ignored) in files.iter().zip(&observation.ignored) {
+                assert_eq!(
+                    *ignored,
+                    project.is_bifrostignored(file.rel_path()).unwrap()
+                );
+            }
+            let analyzable = Language::ANALYZABLE
+                .into_iter()
+                .flat_map(|language| project.analyzable_files_from(&files, language).unwrap())
+                .collect::<BTreeSet<_>>();
+            assert_eq!(observation.selected, analyzable);
+            (observation.ignored, observation.selected, digest)
+        };
+        let (ignored, selected, before) = observe(&project);
+        assert_eq!(ignored, vec![true, true, false]);
+        assert!(
+            selected.contains(&ProjectFile::new(root.clone(), "first/nested/c.cc")),
+            "the nested root selects what its parent's rules hide"
+        );
+
+        std::fs::remove_file(second.join(BIFROST_IGNORE_FILE_NAME)).ok();
+        write_file(&second, BIFROST_IGNORE_FILE_NAME, "b.cc\n");
+        project.invalidate_cached_file_listing();
+        let (ignored, _, after) = observe(&project);
+        assert_eq!(ignored, vec![true, true, true]);
+        assert_ne!(before, after, "one child's rules moved the composed digest");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13095: one racy root must not hide another root's non-racy receipt refusal"
+    )]
+    fn multi_root_racy_retry_requires_all_roots_and_latest_timestamp() {
+        let temp = TempDir::new().unwrap();
+        let _env = IgnoreTestEnvironment::new(&temp.path().join("home"));
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        write_file(&first, "source.rs", "fn first() {}\n");
+        write_file(&second, "source.rs", "fn second() {}\n");
+        let mut project = MultiRootProject::new([first, second]).unwrap();
+        let first = project.roots[0].clone();
+        let second = project.roots[1].clone();
+        let racy = |root: &Path, seconds| {
+            let path = root.join(".gitignore");
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(SystemTime::now() + Duration::from_secs(seconds)),
+            )
+            .unwrap();
+            let mut inputs = ignore_inputs::IgnoreInputs::default();
+            inputs.record(path).unwrap();
+            ignore_inputs::InputReceiptUnavailable::new(
+                root,
+                inputs.finish(SystemTime::now()).unwrap_err(),
+            )
+        };
+        let early = racy(first.root(), 60);
+        let late = racy(second.root(), 120);
+        let refusal = ignore_inputs::unavailable(first.root(), "changed during capture");
+        let install = |root: &FilesystemProject, cause| {
+            root.bifrost_ignore
+                .lock()
+                .unwrap()
+                .snapshot
+                .as_mut()
+                .unwrap()
+                .ignore_inputs = Err(cause);
+        };
+        install(&first, early);
+        install(&second, late.clone());
+        for _ in 0..2 {
+            let RetainedIgnoreObservation::InputsUnconfirmed(cause) =
+                project.retained_ignore_observation()
+            else {
+                panic!("both roots have unconfirmed receipts")
+            };
+            assert_eq!(cause.racy_timestamp(), late.racy_timestamp());
+            assert!(cause.racy_timestamp().is_some());
+            let preflight = project
+                .preflight_ignore_input_timestamps(&BTreeSet::new(), &BTreeSet::new())
+                .unwrap_err();
+            assert_eq!(preflight.racy_timestamp(), late.racy_timestamp());
+            project.roots.reverse();
+        }
+        install(&first, refusal.clone());
+        for _ in 0..2 {
+            let RetainedIgnoreObservation::InputsUnconfirmed(cause) =
+                project.retained_ignore_observation()
+            else {
+                panic!("a non-racy unconfirmed receipt must dominate a racy one")
+            };
+            assert!(Arc::ptr_eq(&cause.cause, &refusal.cause));
+            assert!(cause.racy_timestamp().is_none());
+            let preflight = project
+                .preflight_ignore_input_timestamps(&BTreeSet::new(), &BTreeSet::new())
+                .unwrap_err();
+            assert!(Arc::ptr_eq(&preflight.cause, &refusal.cause));
+            project.roots.reverse();
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     #[brokk_bifrost_test_macros::hardwon("#9737: multi-root listings dropped symlink omissions")]
@@ -10279,6 +13278,82 @@ mod tests {
             omission.path == Path::new("first/linked.rs")
                 && omission.reason == WorkspaceFileOmissionReason::Symlink
         }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14723: a .bifrostignore candidate under a refused directory aborted every ignore rule"
+    )]
+    fn ignore_rules_skip_candidates_under_a_refused_directory() {
+        use std::os::unix::fs::symlink;
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("source.py"), "x = 1\n").unwrap();
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        write_file(&root, BIFROST_IGNORE_FILE_NAME, "ignored.py\n");
+        symlink(outside.path(), root.join("linked")).unwrap();
+        // A listing that still names a file below the escaping directory.
+        let files = BTreeSet::from([
+            ProjectFile::new(root.clone(), "main.py"),
+            ProjectFile::new(root.clone(), "linked/source.py"),
+        ]);
+        let matcher = BifrostIgnoreMatcher::build(&root, &files).unwrap();
+        assert!(matcher.is_ignored(&ProjectFile::new(root.clone(), "ignored.py")));
+
+        // A rule file that itself escapes from a contained directory fails.
+        std::fs::remove_file(root.join(BIFROST_IGNORE_FILE_NAME)).unwrap();
+        std::fs::write(outside.path().join("rules"), "x\n").unwrap();
+        symlink(
+            outside.path().join("rules"),
+            root.join(BIFROST_IGNORE_FILE_NAME),
+        )
+        .unwrap();
+        assert!(BifrostIgnoreMatcher::build(&root, &files).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14723: an escaping link read as absent, so a new one skipped update classification"
+    )]
+    fn an_escaping_link_exists_but_is_not_read() {
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("secret"), "secret\n").unwrap();
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret"), root.join("link.txt")).unwrap();
+        let link = ProjectFile::new(root.clone(), "link.txt");
+        // The entry exists, so an update classifies it as a link omission.
+        assert!(link.exists());
+        let error = link.read_to_string().unwrap_err();
+        assert!(
+            crate::contained_read::refusal(&error).is_some(),
+            "{error:?}"
+        );
+        assert!(!ProjectFile::new(root, "missing.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14723: a link through `name/..` was indexed as direct, so retargeting `name` was never rechecked"
+    )]
+    fn a_link_through_a_named_parent_step_is_indirect() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        write_file(&root, "target.py", "value = 1\n");
+        std::os::unix::fs::symlink("sub", root.join("pivot")).unwrap();
+        std::os::unix::fs::symlink("pivot/../target.py", root.join("alias.py")).unwrap();
+        std::os::unix::fs::symlink("target.py", root.join("plain.py")).unwrap();
+        let classify =
+            |name: &str| classify_symlink(&root, &root.join(name), PathBuf::from(name)).target;
+        assert_eq!(classify("alias.py"), SymlinkTarget::Indirect);
+        assert_eq!(
+            classify("plain.py"),
+            SymlinkTarget::Inside(PathBuf::from("target.py"))
+        );
     }
 
     /// #13114: non-git walks still proxy absent ancestor inputs, so keep a
@@ -10321,7 +13396,7 @@ mod tests {
             roots: children,
             languages: BTreeSet::new(),
             persistence_dir: None,
-            listing_parts: Arc::new(Mutex::new(None)),
+            listing_parts: Arc::new(Mutex::new(MultiRootListingState::default())),
         };
 
         // Allow the discovered inputs and absent ancestor proxies to age.
@@ -10642,9 +13717,12 @@ mod tests {
         // receipt survives it (the sentinel is cached in the receipt, so only a
         // wiped or replaced receipt would recompute it from the now-absent path).
         use crate::analyzer::project_reads::{WorkspacePathKind, observed_path_kind};
-        let sentinel = write_file(&root, "sentinel.txt", "present").abs_path();
-        assert_eq!(observed_path_kind(&sentinel), WorkspacePathKind::File);
-        std::fs::remove_file(&sentinel).unwrap();
+        let sentinel = write_file(&root, "sentinel.txt", "present");
+        assert_eq!(
+            observed_path_kind(sentinel.root(), sentinel.rel_path()),
+            WorkspacePathKind::File
+        );
+        std::fs::remove_file(sentinel.abs_path()).unwrap();
         let empty = project.capture_source_overlays().unwrap();
         assert!(empty.content().is_none() && empty.source_snapshot(&file).is_none());
         *project.advertised.lock().unwrap() = Some(Arc::new(WorkspaceOverlayContent::new([(
@@ -10665,7 +13743,7 @@ mod tests {
             "the caller's read frame is restored"
         );
         assert_eq!(
-            observed_path_kind(&sentinel),
+            observed_path_kind(sentinel.root(), sentinel.rel_path()),
             WorkspacePathKind::File,
             "the outer read's receipt survives the probe"
         );
@@ -10746,6 +13824,39 @@ mod tests {
                 .unwrap()
                 .inventory;
         assert_eq!(first_digest, second_digest);
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: the default in-workspace cache directory entered the ignore-input census and refused update_paths as racy"
+    )]
+    fn ignore_input_census_excludes_the_default_cache_directory() {
+        // The queue runs without a private cache root; the cache then lives at
+        // <workspace>/.bifrost/cache and the analyzer writes there per request.
+        // nextest isolates each test in a process.
+        unsafe { std::env::remove_var("BIFROST_CACHE_ROOT") };
+        let temp = TempDir::new().unwrap();
+        let _env = IgnoreTestEnvironment::new(&temp.path().join("home"));
+        let root = temp.path().canonicalize().unwrap();
+        let _repo = crate::gitblob::test_repo::init_repo(&root);
+        write_file(&root, "src/real.rs", "fn main() {}\n");
+        write_file(&root, ".bifrost/cache/bifrost_cache.db", "cache bytes");
+        write_file(&root, ".bifrost/cache/deep/.gitignore", "*\n");
+        let owned = AnalyzerOwnedPaths::new(&root);
+        assert!(owned.contains(&root.join(".bifrost/cache/deep/.gitignore")));
+        let repo = crate::gitblob::discover(&root).unwrap();
+        let census =
+            crate::gitblob::working_tree_listing_with_inputs(&repo, None, Some(&owned), None)
+                .unwrap()
+                .directories
+                .unwrap();
+        assert!(census.contains(&root.join("src")), "{census:?}");
+        assert!(
+            census
+                .iter()
+                .all(|directory| !directory.starts_with(root.join(".bifrost"))),
+            "analyzer-owned state is not an ignore-input directory: {census:?}"
+        );
     }
 
     #[test]
@@ -11148,7 +14259,7 @@ mod tests {
         assert!(!listing.0.contains(&replaced));
         assert!(listing.1.iter().any(|omission| {
             omission.path == Path::new("replaced.rs")
-                && omission.reason == WorkspaceFileOmissionReason::UnreadableSymlink
+                && omission.reason == WorkspaceFileOmissionReason::DanglingSymlink
         }));
     }
 
@@ -12477,6 +15588,32 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14817: folding the process-wide input epoch into analysis_generation let one workspace's publication mark another workspace's in-flight work execution-dependent"
+    )]
+    fn input_epoch_advance_leaves_every_project_generation_unchanged() {
+        // Policy units, typestate evaluation and selected resolution compare
+        // analysis_generation before and after their work to decide whether
+        // their inputs moved. A runtime or model publication in another
+        // workspace advances only the input epoch, so they must not see it.
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = write_file(&root, "lib.rs", "fn disk() {}\n");
+        let disk: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+        let overlay = OverlayProject::new(Arc::clone(&disk));
+        assert!(overlay.set(file.abs_path(), "fn edited() {}\n".to_string()));
+        let (disk_before, overlay_before) =
+            (disk.analysis_generation(), overlay.analysis_generation());
+        let epoch_before = analyzer_input_epoch();
+
+        advance_analyzer_input_epoch();
+
+        assert!(analyzer_input_epoch() > epoch_before);
+        assert_eq!(disk.analysis_generation(), disk_before);
+        assert_eq!(overlay.analysis_generation(), overlay_before);
+    }
+
+    #[test]
     fn overlay_analysis_generation_advances_for_set_clear_and_clear_all() {
         let temp = TempDir::new().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -12723,4 +15860,1348 @@ pub enum IdentityWalkInput {
         rel_path: String,
     },
     Unavailable,
+}
+
+#[cfg(test)]
+mod s1_listing_tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    /// A custom delegate that lists Saved.java but excludes it from analysis
+    /// through its selection hook, without marking it ignored.
+    struct Selected {
+        base: TestProject,
+        /// Flips the delegate's rules: Late.java becomes excluded.
+        hide_unsaved: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Project for Selected {
+        // The fixture retains nothing and opts in explicitly: a supplied
+        // listing is selected by its live rules, for these tests only.
+        fn bind_listing(
+            &self,
+            listing: &SharedWorkspaceFileListing,
+        ) -> io::Result<ObservedWorkspaceFileListing> {
+            // The fixture also decides the open buffer's path, so an overlay's
+            // bind finds every open buffer covered.
+            let buffers = BTreeSet::from([ProjectFile::new(self.base.root(), "Unsaved.java")]);
+            Ok(ObservedWorkspaceFileListing::from_uncertified_listing(
+                self.as_project(),
+                listing.clone(),
+                &buffers,
+            ))
+        }
+        fn root(&self) -> &Path {
+            self.base.root()
+        }
+        fn analyzer_languages(&self) -> BTreeSet<Language> {
+            self.base.analyzer_languages()
+        }
+        fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
+            self.base.all_files()
+        }
+        fn ignore_rules_digest(&self) -> io::Result<[u8; 32]> {
+            self.base.ignore_rules_digest()
+        }
+        fn analyzable_files(&self, language: Language) -> io::Result<BTreeSet<ProjectFile>> {
+            self.analyzable_files_from(&self.all_files()?, language)
+        }
+        fn analyzable_files_from(
+            &self,
+            files: &BTreeSet<ProjectFile>,
+            language: Language,
+        ) -> io::Result<BTreeSet<ProjectFile>> {
+            Ok(self
+                .base
+                .analyzable_files_from(files, language)?
+                .into_iter()
+                .filter(|file| file.rel_path() != Path::new("Saved.java"))
+                .filter(|file| {
+                    !(self.hide_unsaved.load(std::sync::atomic::Ordering::SeqCst)
+                        && file.rel_path() == Path::new("Late.java"))
+                })
+                .collect())
+        }
+        fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+            self.base.file_by_rel_path(path)
+        }
+        fn read_source(&self, file: &ProjectFile) -> io::Result<String> {
+            self.base.read_source(file)
+        }
+    }
+
+    fn fixture() -> (tempfile::TempDir, IgnoreTestEnvironment, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let env = IgnoreTestEnvironment::new(&temp.path().join("home"));
+        let root = temp.path().join("repo");
+        git2::Repository::init(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "hidden.rs\n").unwrap();
+        age_ignore_test_inputs(&root);
+        (temp, env, root)
+    }
+
+    #[test]
+    #[hardwon("#13095: a side all_files republished the manual slot and moved the walk generation")]
+    fn only_the_owners_publication_replaces_the_retained_slot() {
+        let (_t, _e, root) = fixture();
+        let project = FilesystemProject::new(&root).unwrap();
+        project.all_files_with_omissions().unwrap(); // seed
+        let generation = || project.bifrost_ignore.lock().unwrap().generation;
+        let before = generation();
+        std::fs::write(root.join("b.rs"), "fn b() {}\n").unwrap();
+        let side = project.all_files_with_omissions().unwrap();
+        assert!(
+            side.0
+                .iter()
+                .any(|file| file.rel_path() == Path::new("b.rs"))
+        );
+        assert_eq!(generation(), before, "a reader's listing replaced the slot");
+        publishing_workspace_listing(|| project.all_files_with_omissions()).unwrap();
+        assert_ne!(generation(), before, "the owner's publication did not");
+    }
+
+    #[test]
+    #[hardwon("#13095: a bare consumer paired one walk's listing with a later walk's rules")]
+    fn a_listings_own_rules_select_from_it_after_a_later_walk() {
+        let (_t, _e, root) = fixture();
+        let project = FilesystemProject::new(&root).unwrap();
+        let first = project.all_files_with_ignore_observation().unwrap();
+        std::fs::write(root.join(".bifrostignore"), "a.rs\n").unwrap();
+        age_ignore_test_inputs(&root);
+        project.all_files_with_omissions().unwrap(); // a later walk with new rules
+        let selected = analyzable_files_of(&project, &first, Language::Rust).unwrap();
+        assert_eq!(selected.len(), 1, "{selected:?}");
+        let live = project.all_files_with_ignore_observation().unwrap();
+        assert!(
+            analyzable_files_of(&project, &live, Language::Rust)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: a listing the project did not produce from its retained walk was paired with the owner's current rules"
+    )]
+    fn a_foreign_listing_is_refused_and_never_paired() {
+        let (_t, _e, root) = fixture();
+        let project = FilesystemProject::new(&root).unwrap();
+        let seed = project.all_files_with_omissions().unwrap();
+        assert!(project.bind_listing(&seed).is_ok());
+        let private = project.all_files_with_omissions().unwrap();
+        assert_eq!(
+            project
+                .bind_listing(&private)
+                .err()
+                .expect("refused")
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        let other = FilesystemProject::new(&root).unwrap();
+        let theirs = other.all_files_with_omissions().unwrap();
+        assert_eq!(
+            project.bind_listing(&theirs).err().expect("refused").kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    #[test]
+    #[hardwon("#13095: a point lookup answered with retained rules after their inputs changed")]
+    fn point_lookups_follow_live_rules_after_an_unreported_edit() {
+        let (_t, _e, root) = fixture();
+        let project = FilesystemProject::new(&root).unwrap();
+        project.all_files_with_omissions().unwrap(); // seed
+        std::fs::write(root.join(".bifrostignore"), "a.rs\n").unwrap();
+        age_ignore_test_inputs(&root);
+        assert!(project.is_bifrostignored(Path::new("a.rs")).unwrap());
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: a point lookup disagreed with the request's private listing inside the race window"
+    )]
+    fn point_lookups_follow_the_requests_private_listing_inside_the_race_window() {
+        use super::super::carried_context::push_request_state;
+        let (_t, _e, root) = fixture();
+        // Fresh rules, never aged: the retained receipt stays racy.
+        std::fs::write(root.join(".bifrostignore"), "nothing.rs\n").unwrap();
+        let project = FilesystemProject::new(&root).unwrap();
+        project.all_files_with_omissions().unwrap();
+        std::fs::write(root.join(".bifrostignore"), "a.rs\nmore\n").unwrap();
+        let _request = push_request_state(Some(Arc::new(())));
+        let observed = project.all_files_with_ignore_observation().unwrap();
+        assert!(
+            analyzable_files_of(&project, &observed, Language::Rust)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(project.is_bifrostignored(Path::new("a.rs")).unwrap());
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: every matcher lookup on a submodule project walked the whole workspace again"
+    )]
+    fn a_structurally_unreceipted_project_observes_privately_once_per_request() {
+        use super::super::carried_context::push_request_state;
+        use super::super::project_reads::measure_project_io;
+        let (_t, _e, root) = fixture();
+        let repo = git2::Repository::open(&root).unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add(&git2::IndexEntry {
+                ctime: git2::IndexTime::new(0, 0),
+                mtime: git2::IndexTime::new(0, 0),
+                dev: 0,
+                ino: 0,
+                mode: 0o160000,
+                uid: 0,
+                gid: 0,
+                file_size: 0,
+                id: git2::Oid::from_str("1111111111111111111111111111111111111111").unwrap(),
+                flags: 0,
+                flags_extended: 0,
+                path: b"submodule".to_vec(),
+            })
+            .unwrap();
+        index.write().unwrap();
+        age_ignore_test_inputs(&root);
+        let project = FilesystemProject::new(&root).unwrap();
+        project.all_files_with_omissions().unwrap();
+        let request_walks = || {
+            let _request = push_request_state(Some(Arc::new(())));
+            measure_project_io(|| {
+                for _ in 0..4 {
+                    project.analyzable_files(Language::Rust).unwrap();
+                    project.is_bifrostignored(Path::new("a.rs")).unwrap();
+                }
+            })
+            .1
+            .walks
+        };
+        assert_eq!(request_walks(), 1);
+        // A second request walks again: no receipt can prove reuse.
+        assert_eq!(request_walks(), 1);
+    }
+
+    #[test]
+    #[hardwon("#13095: a cached owner bound a listing its cache had already invalidated")]
+    fn a_cached_owner_binds_only_its_current_listing() {
+        let (_t, _e, root) = fixture();
+        let cache = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+        let project = FilesystemProject::with_cached_listing(&root, cache).unwrap();
+        let listing = project.all_files_with_omissions().unwrap();
+        assert!(project.bind_listing(&listing).is_ok());
+        project.invalidate_cached_file_listing();
+        assert_eq!(
+            project
+                .bind_listing(&listing)
+                .err()
+                .expect("refused")
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        let current = project.all_files_with_omissions().unwrap();
+        assert!(project.bind_listing(&current).is_ok());
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: analyzable_files selected from a private listing with the retained racy matcher"
+    )]
+    fn analyzable_files_and_point_lookups_agree_inside_the_race_window() {
+        use super::super::carried_context::push_request_state;
+        let (_t, _e, root) = fixture();
+        std::fs::write(root.join(".bifrostignore"), "nothing.rs\n").unwrap();
+        let project = FilesystemProject::new(&root).unwrap();
+        project.all_files_with_omissions().unwrap(); // seed; receipt stays racy
+        std::fs::write(root.join(".bifrostignore"), "a.rs\nmore\n").unwrap();
+        let _request = push_request_state(Some(Arc::new(())));
+        let selected = project.analyzable_files(Language::Rust).unwrap();
+        assert!(selected.is_empty(), "{selected:?}");
+        assert!(project.is_bifrostignored(Path::new("a.rs")).unwrap());
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: analyzable_files outside a request paired a private listing with the old retained racy matcher"
+    )]
+    fn analyzable_files_selects_with_its_own_listings_rules_outside_a_request() {
+        let (_t, _e, root) = fixture();
+        std::fs::write(root.join(".bifrostignore"), "nothing.rs\n").unwrap();
+        let project = FilesystemProject::new(&root).unwrap();
+        project.all_files_with_omissions().unwrap(); // seed; receipt stays racy
+        std::fs::write(root.join(".bifrostignore"), "a.rs\nmore\n").unwrap();
+        // No request scope: nothing retains the private observation, so the
+        // selection must come from the one acquisition that made the listing.
+        let selected = project.analyzable_files(Language::Rust).unwrap();
+        assert!(selected.is_empty(), "{selected:?}");
+    }
+
+    fn two_roots() -> (
+        tempfile::TempDir,
+        IgnoreTestEnvironment,
+        PathBuf,
+        PathBuf,
+        PathBuf,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let env = IgnoreTestEnvironment::new(&temp.path().join("home"));
+        let base = temp.path().canonicalize().unwrap();
+        let (a, b) = (base.join("a"), base.join("b"));
+        for root in [&a, &b] {
+            std::fs::create_dir_all(root).unwrap();
+            git2::Repository::init(root).unwrap();
+            std::fs::write(root.join("kept.rs"), "fn k() {}\n").unwrap();
+            std::fs::write(root.join("skip.rs"), "fn s() {}\n").unwrap();
+        }
+        (temp, env, base, a, b)
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: multi-root and overlay analyzable_files paired a private listing with the old retained racy matcher"
+    )]
+    fn multi_root_and_overlay_analyzable_files_use_their_own_listings_rules_outside_a_request() {
+        let (_t, _e, base, a, b) = two_roots();
+        // Fresh rules stay inside the racy window.
+        std::fs::write(a.join(".bifrostignore"), "nothing.rs\n").unwrap();
+        let multi = MultiRootProject::new([a.clone(), b.clone()]).unwrap();
+        multi.all_files_with_omissions().unwrap();
+        std::fs::write(a.join(".bifrostignore"), "skip.rs\n").unwrap();
+        let selected = multi.analyzable_files(Language::Rust).unwrap();
+        assert!(
+            !selected.contains(&ProjectFile::new(&base, "a/skip.rs")),
+            "{selected:?}"
+        );
+        assert!(selected.contains(&ProjectFile::new(&base, "a/kept.rs")));
+
+        std::fs::write(b.join(".bifrostignore"), "nothing.rs\n").unwrap();
+        let delegate = Arc::new(FilesystemProject::new(&b).unwrap());
+        delegate.all_files_with_omissions().unwrap();
+        let overlay = OverlayProject::new(delegate);
+        assert!(overlay.set(b.join("gone.rs"), "fn g() {}\n".to_owned()));
+        std::fs::write(b.join(".bifrostignore"), "gone.rs\n").unwrap();
+        let selected = overlay.analyzable_files(Language::Rust).unwrap();
+        assert!(
+            !selected.contains(&ProjectFile::new(&b, "gone.rs")),
+            "{selected:?}"
+        );
+        assert!(selected.contains(&ProjectFile::new(&b, "kept.rs")));
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: multi-root and overlay projects bound a stale or foreign listing through a fresh walk and a value comparison"
+    )]
+    fn multi_root_and_overlay_bind_only_a_listing_they_produced() {
+        let refused = |result: io::Result<ObservedWorkspaceFileListing>| {
+            result.err().expect("refused").kind()
+        };
+        let (_t, _e, _base, a, b) = two_roots();
+        let multi = MultiRootProject::new([a.clone(), b.clone()]).unwrap();
+        let first = multi.all_files_with_omissions().unwrap();
+        assert!(multi.bind_listing(&first).is_ok());
+        // A pair this project did not produce is refused.
+        let other = MultiRootProject::new([a.clone(), b.clone()]).unwrap();
+        let foreign = other.all_files_with_omissions().unwrap();
+        assert_eq!(
+            refused(multi.bind_listing(&foreign)),
+            io::ErrorKind::Interrupted
+        );
+        // A non-publishing reader neither evicts the owner's entry nor makes
+        // its own private listing bindable.
+        let reader = multi.all_files_with_omissions().unwrap();
+        assert_eq!(
+            refused(multi.bind_listing(&reader)),
+            io::ErrorKind::Interrupted
+        );
+        assert!(multi.bind_listing(&first).is_ok());
+        // The owner's publication replaces the entry, and a concurrent read
+        // afterwards does not displace it.
+        let owned = publishing_workspace_listing(|| multi.all_files_with_omissions()).unwrap();
+        assert!(multi.bind_listing(&owned).is_ok());
+        assert_eq!(
+            refused(multi.bind_listing(&first)),
+            io::ErrorKind::Interrupted
+        );
+        let _concurrent = multi.all_files_with_omissions().unwrap();
+        assert!(multi.bind_listing(&owned).is_ok());
+        // An invalidated listing is refused.
+        multi.invalidate_cached_file_listing();
+        assert_eq!(
+            refused(multi.bind_listing(&owned)),
+            io::ErrorKind::Interrupted
+        );
+
+        let delegate = Arc::new(FilesystemProject::new(&b).unwrap());
+        let overlay = OverlayProject::new(delegate);
+        let seed = overlay.all_files_with_omissions().unwrap();
+        assert!(overlay.bind_listing(&seed).is_ok());
+        let reader = overlay.all_files_with_omissions().unwrap();
+        assert_eq!(
+            refused(overlay.bind_listing(&reader)),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: the uncached binder checked only the files Arc, so another acquisition's omissions rode on the owner's rules"
+    )]
+    fn a_listing_with_another_acquisitions_omissions_is_refused() {
+        let (_t, _e, root) = fixture();
+        let project = FilesystemProject::new(&root).unwrap();
+        let seed = project.all_files_with_omissions().unwrap();
+        let forged = (Arc::clone(&seed.0), Arc::new(Vec::new()));
+        assert_eq!(
+            project.bind_listing(&forged).err().expect("refused").kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(project.bind_listing(&seed).is_ok());
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: a multi-root walk that overlapped an invalidation recorded a stale listing as bindable"
+    )]
+    fn a_multi_root_walk_overlapping_an_invalidation_is_not_bindable() {
+        let (_t, _e, _base, a, b) = two_roots();
+        let multi = MultiRootProject::new([a, b]).unwrap();
+        // Consume the construction seeds so the next acquisition walks.
+        multi.all_files_with_omissions().unwrap();
+        // Invalidation lands after the first child captured its rules and
+        // before the combined listing is recorded.
+        let invalidating = multi.clone();
+        BEFORE_IGNORE_MATCHER_PUBLICATION.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                invalidating.invalidate_cached_file_listing();
+            }));
+        });
+        let stale = publishing_workspace_listing(|| multi.all_files_with_omissions()).unwrap();
+        assert_eq!(
+            multi.bind_listing(&stale).err().expect("refused").kind(),
+            io::ErrorKind::Interrupted
+        );
+        // The next owner walk, started after the invalidation, binds.
+        let fresh = publishing_workspace_listing(|| multi.all_files_with_omissions()).unwrap();
+        assert!(multi.bind_listing(&fresh).is_ok());
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: a point lookup reused a racy retained matcher after a rewrite had already changed the rule file's size"
+    )]
+    fn a_rule_rewrite_that_changes_the_inputs_identity_is_not_a_race() {
+        let (_t, _e, root) = fixture();
+        // Fresh rules, never aged: the retained receipt is racy.
+        std::fs::write(root.join(".bifrostignore"), "nothing.rs\n").unwrap();
+        let project = FilesystemProject::new(&root).unwrap();
+        project.all_files_with_omissions().unwrap(); // seed
+        // A different size is a proven change, not a timestamp race.
+        std::fs::write(root.join(".bifrostignore"), "a.rs\nmore\n").unwrap();
+        assert!(project.is_bifrostignored(Path::new("a.rs")).unwrap());
+    }
+
+    #[test]
+    #[hardwon(
+        "#14310: binding an overlay's own listing re-admitted a saved buffer its delegate's selection hook excludes"
+    )]
+    fn an_overlay_binds_its_own_listing_and_keeps_the_delegates_exclusions() {
+        let (_t, _e, root) = fixture();
+        std::fs::write(root.join("Saved.java"), "class Saved {}\n").unwrap();
+        let saved = ProjectFile::new(&root, "Saved.java");
+        let unsaved = ProjectFile::new(&root, "Unsaved.java");
+        let overlay = OverlayProject::new(Arc::new(Selected {
+            base: TestProject::new(&root, Language::Java),
+            hide_unsaved: Default::default(),
+        }));
+        assert!(overlay.set(
+            saved.abs_path(),
+            "class Saved { void edited() {} }\n".into()
+        ));
+        assert!(overlay.set(unsaved.abs_path(), "class Unsaved {}\n".into()));
+
+        let own = overlay.all_files_with_ignore_observation().unwrap();
+        assert!(own.listing.0.contains(&unsaved));
+        let bound = overlay.bind_listing(&own.listing).unwrap();
+        let selected = analyzable_files_of(&overlay, &bound, Language::Java).unwrap();
+        assert_eq!(selected, overlay.analyzable_files(Language::Java).unwrap());
+        assert!(
+            selected.contains(&unsaved) && !selected.contains(&saved),
+            "{selected:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: an overlay could not bind its own listing over an identity-binding delegate once an unsaved buffer extended it"
+    )]
+    fn an_overlay_over_a_filesystem_delegate_binds_its_own_extended_listing() {
+        let (_t, _e, root) = fixture();
+        let unsaved = ProjectFile::new(&root, "Unsaved.rs");
+        let overlay = OverlayProject::new(Arc::new(FilesystemProject::new(&root).unwrap()));
+        assert!(overlay.set(unsaved.abs_path(), "fn unsaved() {}\n".into()));
+        let owned = publishing_workspace_listing(|| overlay.all_files_with_omissions()).unwrap();
+        assert!(owned.0.contains(&unsaved));
+        let bound = overlay.bind_listing(&owned).unwrap();
+        assert_eq!(*bound.listing.0, *owned.0);
+        // The returned pair is the supplied one, so it binds again.
+        assert!(overlay.bind_listing(&bound.listing).is_ok());
+        // The files half alone is not the owner's pair.
+        let other_omissions = (Arc::clone(&owned.0), Arc::new(Vec::new()));
+        assert_eq!(
+            overlay
+                .bind_listing(&other_omissions)
+                .err()
+                .expect("refused")
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        // A pair the overlay never produced is still foreign.
+        let mut foreign = (*owned.0).clone();
+        foreign.insert(ProjectFile::new(&root, "Foreign.rs"));
+        let foreign = (Arc::new(foreign), Arc::clone(&owned.1));
+        assert_eq!(
+            overlay
+                .bind_listing(&foreign)
+                .err()
+                .expect("refused")
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: a fixed file set refused to bind its own listing, failing a supplied-listing update"
+    )]
+    fn a_fixed_file_set_binds_its_own_listing_and_refuses_a_foreign_one() {
+        let (_t, _e, root) = fixture();
+        let project = FileSetProject::new(&root, [PathBuf::from("a.rs")]);
+        let own = project.all_files_with_omissions().unwrap();
+        // The same values under different allocations are still its listing.
+        let copy = (Arc::new((*own.0).clone()), Arc::new((*own.1).clone()));
+        assert!(project.bind_listing(&copy).is_ok());
+        let mut foreign = (*own.0).clone();
+        foreign.insert(ProjectFile::new(&root, "b.rs"));
+        assert_eq!(
+            project
+                .bind_listing(&(Arc::new(foreign), Arc::clone(&own.1)))
+                .err()
+                .expect("refused")
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: a listing in one request was answered under new ignore rules after a point lookup used the retained ones"
+    )]
+    fn a_listing_in_a_request_refuses_rules_that_changed_after_its_point_lookup() {
+        struct Completion;
+        impl crate::analyzer::carried_context::RequestCompletion for Completion {
+            fn store_failed(&self) -> bool {
+                false
+            }
+        }
+        let (_t, _e, root) = fixture();
+        let project = FilesystemProject::new(&root).unwrap();
+        project.all_files_with_omissions().unwrap(); // the seed belongs to construction
+        let _request = crate::analyzer::carried_context::push_request_state_with_completion(Some(
+            Arc::new(Completion),
+        ));
+        assert!(!project.is_bifrostignored(Path::new("a.rs")).unwrap());
+        std::fs::write(root.join(".bifrostignore"), "a.rs\n").unwrap();
+        age_ignore_test_inputs(&root);
+        let refused = project.all_files_with_omissions().expect_err("refused");
+        assert_eq!(refused.kind(), io::ErrorKind::Interrupted);
+        // Nothing of the refused observation reaches later lookups.
+        assert!(!project.is_bifrostignored(Path::new("a.rs")).unwrap());
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: binding an overlay's listing re-probed the disk and admitted a buffer its capture had excluded"
+    )]
+    fn an_overlay_binds_to_its_capture_not_to_the_live_disk() {
+        let (_t, _e, root) = fixture();
+        std::fs::write(root.join("Saved.java"), "class Saved {}\n").unwrap();
+        let saved = ProjectFile::new(&root, "Saved.java");
+        let overlay = OverlayProject::new(Arc::new(Selected {
+            base: TestProject::new(&root, Language::Java),
+            hide_unsaved: Default::default(),
+        }));
+        assert!(overlay.set(
+            saved.abs_path(),
+            "class Saved { void edited() {} }\n".into()
+        ));
+        let own = overlay.all_files_with_ignore_observation().unwrap();
+        // The file disappears after capture; the delegate still lists it.
+        std::fs::remove_file(saved.abs_path()).unwrap();
+        let bound = overlay.bind_listing(&own.listing).unwrap();
+        let selected = analyzable_files_of(&overlay, &bound, Language::Java).unwrap();
+        assert!(!selected.contains(&saved), "{selected:?}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: an overlay retained delegate listings without charging them to the retention budget"
+    )]
+    fn an_overlay_charges_its_retained_listing_and_releases_it_on_replacement() {
+        let (_t, _e, root) = fixture();
+        let budget = crate::retention_budget::RetentionBudget::for_test_capacity(1 << 20);
+        let overlay = OverlayProject::new(Arc::new(FilesystemProject::new(&root).unwrap()));
+        overlay.adopt_retention_budget(&budget);
+        assert!(overlay.set(
+            ProjectFile::new(&root, "Unsaved.rs").abs_path(),
+            "fn unsaved() {}\n".into()
+        ));
+        let _first = overlay.all_files_with_omissions().unwrap();
+        let one = budget.accounted_bytes();
+        assert!(one > 0);
+        let _second = overlay.all_files_with_omissions().unwrap();
+        assert_eq!(budget.accounted_bytes(), one, "replaced, not accumulated");
+        drop(overlay);
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: an overlay bound a remembered listing after the unsaved buffer it admitted had been closed"
+    )]
+    fn an_overlay_refuses_its_listing_once_an_admitted_buffer_closes() {
+        let (_t, _e, root) = fixture();
+        let unsaved = ProjectFile::new(&root, "Unsaved.rs");
+        let overlay = OverlayProject::new(Arc::new(FilesystemProject::new(&root).unwrap()));
+        assert!(overlay.set(unsaved.abs_path(), "fn unsaved() {}\n".into()));
+        let owned = publishing_workspace_listing(|| overlay.all_files_with_omissions()).unwrap();
+        assert!(overlay.bind_listing(&owned).is_ok());
+        assert!(overlay.clear(&unsaved.abs_path()));
+        assert_eq!(
+            overlay.bind_listing(&owned).err().expect("refused").kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: a listing remembered before the analyzer's budget was adopted stayed uncharged"
+    )]
+    fn a_listing_remembered_before_the_budget_is_charged_when_it_arrives() {
+        let (_t, _e, root) = fixture();
+        let budget = crate::retention_budget::RetentionBudget::for_test_capacity(1 << 20);
+        let overlay = OverlayProject::new(Arc::new(FilesystemProject::new(&root).unwrap()));
+        assert!(overlay.set(
+            ProjectFile::new(&root, "Unsaved.rs").abs_path(),
+            "fn unsaved() {}\n".into()
+        ));
+        let _first = overlay.all_files_with_omissions().unwrap();
+        assert_eq!(budget.accounted_bytes(), 0);
+        overlay.adopt_retention_budget(&budget);
+        assert!(budget.accounted_bytes() > 0);
+        drop(overlay);
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: a remembered overlay listing outlived its last buffer, rejecting the fresh pair and keeping the delegate listing charged"
+    )]
+    fn closing_the_last_buffer_replaces_the_remembered_listing() {
+        let (_t, _e, root) = fixture();
+        let budget = crate::retention_budget::RetentionBudget::for_test_capacity(1 << 20);
+        let overlay = OverlayProject::new(Arc::new(FilesystemProject::new(&root).unwrap()));
+        overlay.adopt_retention_budget(&budget);
+        let unsaved = ProjectFile::new(&root, "Unsaved.rs");
+        assert!(overlay.set(unsaved.abs_path(), "fn unsaved() {}\n".into()));
+        let _extended = overlay.all_files_with_omissions().unwrap();
+        assert!(budget.accounted_bytes() > 0);
+        assert!(overlay.clear(&unsaved.abs_path()));
+        let fresh = publishing_workspace_listing(|| overlay.all_files_with_omissions()).unwrap();
+        assert_eq!(budget.accounted_bytes(), 0);
+        assert!(overlay.bind_listing(&fresh).is_ok());
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: a saved buffer made the overlay charge the whole listing the membership already charges"
+    )]
+    fn a_saved_buffer_charges_only_what_the_overlay_adds() {
+        let (_t, _e, root) = fixture();
+        let budget = crate::retention_budget::RetentionBudget::for_test_capacity(1 << 20);
+        let overlay = OverlayProject::new(Arc::new(FilesystemProject::new(&root).unwrap()));
+        overlay.adopt_retention_budget(&budget);
+        let saved = ProjectFile::new(&root, "a.rs");
+        assert!(overlay.set(saved.abs_path(), "fn a() { }\n".into()));
+        let listing = overlay.all_files_with_omissions().unwrap();
+        assert!(listing.0.contains(&saved));
+        let buffer = std::mem::size_of::<ProjectFile>()
+            + saved.root().as_os_str().len()
+            + saved.rel_path().as_os_str().len();
+        assert_eq!(budget.accounted_bytes(), buffer as u64);
+        // The overlay pins nothing extra: the private listing dies with its holder.
+        let weak = Arc::downgrade(&listing.0);
+        drop(listing);
+        assert!(
+            weak.upgrade().is_none(),
+            "the overlay pinned the delegate listing"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: a racy receipt let a point lookup reuse its matcher after only the Git index changed"
+    )]
+    fn a_changed_git_index_proves_a_racy_receipt_changed() {
+        let (_t, _e, root) = fixture();
+        let repo = git2::Repository::open(&root).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.rs")).unwrap();
+        index.write().unwrap();
+        // Fresh rules, never aged: the retained receipt is racy.
+        std::fs::write(root.join(".bifrostignore"), "nothing.rs\n").unwrap();
+        let project = FilesystemProject::new(&root).unwrap();
+        project.all_files_with_omissions().unwrap(); // seed
+        let RetainedIgnoreObservation::InputsUnconfirmed(cause) =
+            project.retained_ignore_observation()
+        else {
+            panic!("a fresh rule file must leave a racy receipt")
+        };
+        assert!(cause.racy_inputs_unchanged());
+        // Only the index changes: stage another file.
+        std::fs::write(root.join("b.rs"), "fn b() {}\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("b.rs")).unwrap();
+        index.write().unwrap();
+        assert!(!cause.racy_inputs_unchanged());
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: the trait default bound any supplied listing for a project with no retained observation, so a foreign pair could drop valid members"
+    )]
+    fn a_custom_project_with_the_default_observation_refuses_a_foreign_pair() {
+        struct Custom(TestProject);
+        impl Project for Custom {
+            fn root(&self) -> &Path {
+                self.0.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.0.analyzer_languages()
+            }
+            fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
+                self.0.all_files()
+            }
+            fn analyzable_files(&self, language: Language) -> io::Result<BTreeSet<ProjectFile>> {
+                self.0.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                self.0.file_by_rel_path(path)
+            }
+        }
+        let (_t, _e, root) = fixture();
+        let project = Custom(TestProject::new(&root, Language::Rust));
+        assert!(matches!(
+            project.retained_ignore_observation(),
+            RetainedIgnoreObservation::Unavailable
+        ));
+        // A pair from another workspace entirely.
+        let other = tempfile::tempdir().unwrap();
+        let foreign = (
+            Arc::new(BTreeSet::from([ProjectFile::new(other.path(), "x.rs")])),
+            Arc::new(Vec::new()),
+        );
+        assert_eq!(
+            project
+                .bind_listing(&foreign)
+                .err()
+                .expect("refused")
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        // Nothing is selected from the foreign pair, so no member of this
+        // workspace can be dropped by it: the project's own selection is intact.
+        assert!(
+            project
+                .analyzable_files(Language::Rust)
+                .unwrap()
+                .contains(&ProjectFile::new(&root, "a.rs"))
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: a point lookup reused a retained matcher whose receipt did not cover a new directory with its own ignore file"
+    )]
+    fn a_new_directory_with_its_own_ignore_file_invalidates_the_retained_matcher() {
+        struct Completion;
+        impl crate::analyzer::carried_context::RequestCompletion for Completion {
+            fn store_failed(&self) -> bool {
+                false
+            }
+        }
+        let (_t, _e, root) = fixture();
+        let project = FilesystemProject::new(&root).unwrap();
+        project.all_files_with_omissions().unwrap(); // the seed belongs to construction
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/b.rs"), "fn b() {}\n").unwrap();
+        std::fs::write(root.join("sub/.bifrostignore"), "b.rs\n").unwrap();
+        age_ignore_test_inputs(&root);
+        let request = crate::analyzer::carried_context::push_request_state_with_completion(Some(
+            Arc::new(Completion),
+        ));
+        // A reader's private listing discovers the new rules but, not being the
+        // owner, publishes nothing.
+        let listing = project.all_files_with_omissions().unwrap();
+        assert!(listing.0.contains(&ProjectFile::new(&root, "sub/b.rs")));
+        // The request keeps reading that one observation: no second walk.
+        let (_, io) = crate::analyzer::project_reads::measure_project_io(|| {
+            project.analyzable_files(Language::Rust).unwrap()
+        });
+        assert_eq!(io.walks, 0);
+        drop(request);
+        // A new independent request must see the file as ignored.
+        assert!(project.is_bifrostignored(Path::new("sub/b.rs")).unwrap());
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: a request that answered from the retained matcher published its listing under new rules after another request observed an ignore edit"
+    )]
+    fn a_request_keeps_its_rules_when_another_request_observes_an_ignore_edit() {
+        struct Completion;
+        impl crate::analyzer::carried_context::RequestCompletion for Completion {
+            fn store_failed(&self) -> bool {
+                false
+            }
+        }
+        use crate::analyzer::carried_context::{
+            RequestListingsHandle, push_request_state_with_completion_and_listings,
+        };
+        let (_t, _e, root) = fixture();
+        let project = FilesystemProject::new(&root).unwrap();
+        project.all_files_with_omissions().unwrap(); // the seed belongs to construction
+        let request_a = RequestListingsHandle::fresh();
+        {
+            let _a = push_request_state_with_completion_and_listings(
+                Some(Arc::new(Completion)),
+                &request_a,
+            );
+            // A answers a point lookup from the retained matcher (old rules).
+            assert!(!project.is_bifrostignored(Path::new("a.rs")).unwrap());
+        }
+        std::fs::write(root.join(".bifrostignore"), "a.rs\n").unwrap();
+        age_ignore_test_inputs(&root);
+        {
+            // Another request observes the edit; its private walk drops the
+            // retained matcher it contradicts.
+            let _b = push_request_state_with_completion_and_listings(
+                Some(Arc::new(Completion)),
+                &RequestListingsHandle::fresh(),
+            );
+            project.all_files_with_omissions().unwrap();
+        }
+        let _a =
+            push_request_state_with_completion_and_listings(Some(Arc::new(Completion)), &request_a);
+        // A may not now list under the new rules after answering under the old.
+        let refused = project.all_files_with_omissions().expect_err("refused");
+        assert_eq!(refused.kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: an overlay rebind judged a buffer its delegate never decided by live rules, selecting differently than its capture"
+    )]
+    fn an_overlay_refuses_a_bind_its_delegates_decisions_do_not_cover() {
+        let (_t, _e, root) = fixture();
+        // Late.java is outside the fixture's own decisions for open buffers.
+        let unsaved = ProjectFile::new(&root, "Late.java");
+        let hide = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let overlay = OverlayProject::new(Arc::new(Selected {
+            base: TestProject::new(&root, Language::Java),
+            hide_unsaved: Arc::clone(&hide),
+        }));
+        assert!(overlay.set(unsaved.abs_path(), "class Unsaved {}\n".into()));
+        // Captured while the delegate selects the buffer.
+        let own = overlay.all_files_with_ignore_observation().unwrap();
+        let captured = analyzable_files_of(&overlay, &own, Language::Java).unwrap();
+        assert!(captured.contains(&unsaved));
+        // The delegate's rules change between acquisition and bind.
+        hide.store(true, std::sync::atomic::Ordering::SeqCst);
+        let refused = overlay.bind_listing(&own.listing).err().expect("refused");
+        assert_eq!(refused.kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: a named-file fence skipped the racy-index wait after a restage with equal membership, but the fresh capture it triggers rejects a racy index"
+    )]
+    fn a_restaged_tracked_file_makes_a_named_fence_wait_for_the_racy_index() {
+        let (_t, _e, root) = fixture();
+        let repo = git2::Repository::open(&root).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.rs")).unwrap();
+        index.write().unwrap();
+        age_ignore_test_inputs(&root);
+        let project = FilesystemProject::new(&root).unwrap();
+        project.all_files_with_omissions().unwrap(); // the seed belongs to construction
+        // Restage the tracked file unchanged: the index mtime is recent, the
+        // membership digest is not.
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.rs")).unwrap();
+        index.write().unwrap();
+        let named = BTreeSet::from([ProjectFile::new(&root, "a.rs")]);
+        let refused = project
+            .preflight_ignore_input_timestamps(&named, &BTreeSet::new())
+            .expect_err("the fresh capture will reject this racy index");
+        assert!(refused.racy_timestamp().is_some(), "{refused}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: a request's second point lookup published a fresh matcher after another request emptied the slot it had answered from"
+    )]
+    fn a_second_point_lookup_keeps_the_rules_of_the_first_when_another_request_emptied_the_slot() {
+        struct Completion;
+        impl crate::analyzer::carried_context::RequestCompletion for Completion {
+            fn store_failed(&self) -> bool {
+                false
+            }
+        }
+        use crate::analyzer::carried_context::{
+            RequestListingsHandle, push_request_state_with_completion_and_listings,
+        };
+        let (_t, _e, root) = fixture();
+        let project = FilesystemProject::new(&root).unwrap();
+        project.all_files_with_omissions().unwrap(); // the seed belongs to construction
+        let request_a = RequestListingsHandle::fresh();
+        {
+            let _a = push_request_state_with_completion_and_listings(
+                Some(Arc::new(Completion)),
+                &request_a,
+            );
+            assert!(!project.is_bifrostignored(Path::new("a.rs")).unwrap());
+        }
+        std::fs::write(root.join(".bifrostignore"), "a.rs\n").unwrap();
+        age_ignore_test_inputs(&root);
+        {
+            let _b = push_request_state_with_completion_and_listings(
+                Some(Arc::new(Completion)),
+                &RequestListingsHandle::fresh(),
+            );
+            project.all_files_with_omissions().unwrap();
+        }
+        let _a =
+            push_request_state_with_completion_and_listings(Some(Arc::new(Completion)), &request_a);
+        // A may not now answer under the new rules after answering under the old.
+        assert!(
+            project.is_bifrostignored(Path::new("a.rs")).is_err(),
+            "the request answered under rules it had left behind"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: an equal revalidation kept the listing pair while replacing its matcher, so an old handle bound to newer rules"
+    )]
+    fn a_rule_change_with_equal_decisions_stops_the_old_pair_from_binding() {
+        let (_t, _e, root) = fixture();
+        std::fs::write(root.join(".bifrostignore"), "nothing.rs\n").unwrap();
+        age_ignore_test_inputs(&root);
+        let cache = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+        let project = FilesystemProject::with_cached_listing(&root, Arc::clone(&cache)).unwrap();
+        let first = cache.listing().unwrap();
+        assert!(project.bind_listing(&first).is_ok());
+        // A rule for a file that does not exist: the digest changes, no listed
+        // decision does.
+        std::fs::write(root.join(".bifrostignore"), "nothing.rs\nother.rs\n").unwrap();
+        age_ignore_test_inputs(&root);
+        cache.revalidate_symlink_omissions(&BTreeSet::new());
+        let second = cache.listing().unwrap();
+        assert_eq!(*second.0, *first.0);
+        assert_eq!(
+            project.bind_listing(&first).err().expect("refused").kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(project.bind_listing(&second).is_ok());
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: with the listing cache empty, preflight assumed a Walk and skipped the racy-index check although acquisition would use Git"
+    )]
+    fn an_empty_listing_cache_still_preflights_the_git_index() {
+        let (_t, _e, root) = fixture();
+        let repo = git2::Repository::open(&root).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.rs")).unwrap();
+        index.write().unwrap();
+        age_ignore_test_inputs(&root);
+        let project = FilesystemProject::new(&root).unwrap();
+        project.all_files_with_omissions().unwrap(); // the seed belongs to construction
+        // Watcher registration clears the retained listing.
+        project.invalidate_cached_file_listing();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a.rs")).unwrap();
+        index.write().unwrap();
+        let named = BTreeSet::from([ProjectFile::new(&root, "a.rs")]);
+        let refused = project
+            .preflight_ignore_input_timestamps(&named, &BTreeSet::new())
+            .expect_err("the acquisition will use Git and reject this racy index");
+        assert!(refused.racy_timestamp().is_some(), "{refused}");
+    }
+
+    #[test]
+    fn racy_expired_ignore_snapshot_refreshes_and_reuses_without_rewalk_outside_request() {
+        use super::super::project_reads::measure_project_io;
+        let (_t, _e, root) = fixture();
+        std::fs::write(root.join(".bifrostignore"), "nothing.rs\n").unwrap();
+        let project = FilesystemProject::new(&root).unwrap();
+        project.all_files_with_omissions().unwrap(); // consume initial seed
+        let generation_before = project.bifrost_ignore.lock().unwrap().generation;
+        assert!(
+            matches!(
+                project.retained_ignore_observation(),
+                RetainedIgnoreObservation::InputsUnconfirmed(_)
+            ),
+            "freshly written .bifrostignore must start racy"
+        );
+
+        std::thread::sleep(RACY_WINDOW + std::time::Duration::from_millis(150));
+
+        let (ignored_first, io_first) =
+            measure_project_io(|| project.is_bifrostignored(Path::new("a.rs")).unwrap());
+        assert!(!ignored_first);
+        assert_eq!(io_first.walks, 1, "first lookup past RACY_WINDOW refreshes");
+        assert_eq!(
+            project.bifrost_ignore.lock().unwrap().generation,
+            generation_before,
+            "refreshing ignore_inputs must not move generation"
+        );
+        assert!(
+            matches!(
+                project.retained_ignore_observation(),
+                RetainedIgnoreObservation::Ok
+            ),
+            "refreshed snapshot must report RetainedIgnoreObservation::Ok"
+        );
+
+        let (ignored_second, io_second) =
+            measure_project_io(|| project.is_bifrostignored(Path::new("a.rs")).unwrap());
+        assert!(!ignored_second);
+        assert_eq!(
+            io_second.walks, 0,
+            "subsequent lookup must reuse refreshed snapshot with zero walks"
+        );
+    }
+
+    #[test]
+    fn racy_expired_ignore_snapshot_refreshes_and_reuses_across_requests() {
+        use super::super::carried_context::push_request_state;
+        use super::super::project_reads::measure_project_io;
+        let (_t, _e, root) = fixture();
+        std::fs::write(root.join(".bifrostignore"), "nothing.rs\n").unwrap();
+        let project = FilesystemProject::new(&root).unwrap();
+        project.all_files_with_omissions().unwrap();
+
+        std::thread::sleep(RACY_WINDOW + std::time::Duration::from_millis(150));
+
+        {
+            let _request1 = push_request_state(Some(Arc::new(())));
+            let (_, io1) =
+                measure_project_io(|| project.is_bifrostignored(Path::new("a.rs")).unwrap());
+            assert_eq!(io1.walks, 1);
+            let (_, io1_again) =
+                measure_project_io(|| project.is_bifrostignored(Path::new("a.rs")).unwrap());
+            assert_eq!(io1_again.walks, 0);
+        }
+
+        {
+            let _request2 = push_request_state(Some(Arc::new(())));
+            let (_, io2) =
+                measure_project_io(|| project.is_bifrostignored(Path::new("a.rs")).unwrap());
+            assert_eq!(
+                io2.walks, 0,
+                "next request must reuse the refreshed non-racy snapshot with zero walks"
+            );
+        }
+    }
+
+    #[test]
+    fn genuine_change_after_racy_window_invalidates_instead_of_refreshing_stale_rules() {
+        let (_t, _e, root) = fixture();
+        std::fs::write(root.join(".bifrostignore"), "nothing.rs\n").unwrap();
+        let project = FilesystemProject::new(&root).unwrap();
+        project.all_files_with_omissions().unwrap();
+
+        std::thread::sleep(RACY_WINDOW + std::time::Duration::from_millis(150));
+
+        std::fs::write(root.join(".bifrostignore"), "a.rs\n").unwrap();
+        age_ignore_test_inputs(&root);
+
+        assert!(
+            project.is_bifrostignored(Path::new("a.rs")).unwrap(),
+            "genuine edit after RACY_WINDOW must observe the new rules"
+        );
+        assert!(
+            project.bifrost_ignore.lock().unwrap().snapshot.is_none(),
+            "differing rules_digest must clear the stale snapshot instead of refreshing it"
+        );
+    }
+
+    #[test]
+    fn same_mtime_tick_rewrite_within_racy_window_is_observed_after_window_expires() {
+        let (_t, _e, root) = fixture();
+        let ignore_path = root.join(".bifrostignore");
+        let tick = SystemTime::now();
+        // Two distinct rulesets of identical byte length written with the exact
+        // same mtime tick within the racy window.
+        std::fs::write(&ignore_path, "b.rs\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&ignore_path)
+            .unwrap()
+            .set_modified(tick)
+            .unwrap();
+
+        let project = FilesystemProject::new(&root).unwrap();
+        project.all_files_with_omissions().unwrap(); // captures racy snapshot of "b.rs\n"
+        assert!(
+            matches!(
+                project.retained_ignore_observation(),
+                RetainedIgnoreObservation::InputsUnconfirmed(_)
+            ),
+            "initial snapshot must be racy"
+        );
+
+        // Second write within the same timestamp tick (same byte length and mtime).
+        std::fs::write(&ignore_path, "a.rs\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&ignore_path)
+            .unwrap()
+            .set_modified(tick)
+            .unwrap();
+
+        std::thread::sleep(RACY_WINDOW + std::time::Duration::from_millis(150));
+
+        assert!(
+            project.is_bifrostignored(Path::new("a.rs")).unwrap(),
+            "observation past RACY_WINDOW must see the second same-tick write"
+        );
+        assert!(
+            project.bifrost_ignore.lock().unwrap().snapshot.is_none(),
+            "digest differs after same-tick rewrite, so old snapshot must be cleared, not refreshed"
+        );
+    }
+
+    #[test]
+    fn workspace_file_change_while_racy_does_not_certify_stale_snapshot_receipt_or_listing() {
+        let (_t, _e, root) = fixture();
+        std::fs::write(root.join(".bifrostignore"), "nothing.rs\n").unwrap();
+        let project = FilesystemProject::new(&root).unwrap();
+        // Hold the initial listing so `bind_listing` can still bind to it.
+        let initial_listing = project.all_files_with_omissions().unwrap();
+        assert!(
+            matches!(
+                project.retained_ignore_observation(),
+                RetainedIgnoreObservation::InputsUnconfirmed(_)
+            ),
+            "freshly written .bifrostignore must start racy"
+        );
+
+        // Alter the workspace file set without changing `.bifrostignore`.
+        std::fs::write(root.join("extra.rs"), "pub fn extra() {}\n").unwrap();
+        std::thread::sleep(RACY_WINDOW + std::time::Duration::from_millis(150));
+
+        // Private observation sees the same `.bifrostignore` rules digest and
+        // enumeration non-racily, but a different file inventory.
+        assert!(!project.is_bifrostignored(Path::new("a.rs")).unwrap());
+
+        assert!(
+            matches!(
+                project.retained_ignore_observation(),
+                RetainedIgnoreObservation::InputsUnconfirmed(_)
+            ),
+            "stale snapshot must not be certified when workspace file inventory changed"
+        );
+        let bound = project
+            .bind_listing(&initial_listing)
+            .expect("initial listing still matches retained snapshot pointer");
+        assert!(
+            matches!(
+                bound.ignore_observation,
+                RetainedIgnoreObservation::InputsUnconfirmed(_)
+            ),
+            "bind_listing must not report Ok for the stale listing"
+        );
+        assert!(
+            project.cached_bifrost_ignore_matcher().unwrap().is_none(),
+            "cached_bifrost_ignore_matcher must not publish the stale snapshot receipt"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn classify_symlink_splits_dangling_from_unreadable_and_omission_may_hide_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+
+        let dangling = root.join("dangling-link");
+        std::os::unix::fs::symlink(root.join("does-not-exist"), &dangling).unwrap();
+        let dangling_record = classify_symlink(&root, &dangling, PathBuf::from("dangling-link"));
+        assert_eq!(
+            dangling_record.reason,
+            WorkspaceFileOmissionReason::DanglingSymlink
+        );
+
+        let loop_a = root.join("loop-a");
+        let loop_b = root.join("loop-b");
+        std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+        std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+        let loop_record = classify_symlink(&root, &loop_a, PathBuf::from("loop-a"));
+        assert_eq!(
+            loop_record.reason,
+            WorkspaceFileOmissionReason::UnreadableSymlink
+        );
+
+        assert!(!omission_may_hide_source(
+            WorkspaceFileOmissionReason::DanglingSymlink
+        ));
+        assert!(omission_may_hide_source(
+            WorkspaceFileOmissionReason::UnreadableSymlink
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14723: absence probes consulted an outside directory's gitignore"
+    )]
+    fn absence_probe_refuses_an_outside_gitignore_ancestor() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join(".gitignore"), "*.rs\n").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("sub")).unwrap();
+        let rel = Path::new("sub/missing.rs");
+
+        assert_eq!(
+            is_path_gitignored_for_absence_probe(root.path(), rel),
+            Err(())
+        );
+        let project = FilesystemProject::new(root.path()).unwrap();
+        assert_eq!(
+            project.probe_exact_path_absence(rel),
+            ProjectPathAbsence::PresentOrUnproven
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14723: replacing libgit2's ambient ignore lookup must preserve linked-worktree exclude inputs"
+    )]
+    fn absence_probe_preserves_gitignore_layers_in_a_linked_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo_root = temp.path().join("repo");
+        let repo = crate::gitblob::test_repo::init_repo(&repo_root);
+        let custom_excludes = temp.path().join("custom-ignore");
+        std::fs::write(&custom_excludes, "*.CONFIG-IGNORED\n").unwrap();
+        let mut config = repo.config().unwrap();
+        config
+            .set_str("core.excludesfile", custom_excludes.to_str().unwrap())
+            .unwrap();
+        config.set_bool("core.ignorecase", true).unwrap();
+        let info_exclude = repo.commondir().join("info").join("exclude");
+        std::fs::create_dir_all(info_exclude.parent().unwrap()).unwrap();
+        std::fs::write(info_exclude, "*.INFO-IGNORED\n").unwrap();
+        std::fs::write(
+            repo_root.join(".gitignore"),
+            "\u{feff}/ANCHORED.rs\r\n# comment\r\n*.tmp\r\n!keep.tmp\r\nGenerated/\r\n",
+        )
+        .unwrap();
+        crate::gitblob::test_repo::commit_all(&repo, "ignore inputs");
+        let linked = temp.path().join("linked");
+        repo.worktree("linked", &linked, None).unwrap();
+
+        for (relative, ignored) in [
+            ("present.config-ignored", true),
+            ("present.info-ignored", true),
+            ("anchored.rs", true),
+            ("sub/anchored.rs", false),
+            ("sub/drop.tmp", true),
+            ("sub/keep.tmp", false),
+            ("sub/generated/missing.rs", true),
+            ("sub/generated", false),
+        ] {
+            assert_eq!(
+                is_path_gitignored_for_absence_probe(&linked, Path::new(relative)),
+                Ok(ignored),
+                "{relative}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14723: GitignoreBuilder brace alternation must not disagree with Git literal braces in absence proofs"
+    )]
+    fn absence_probe_fails_closed_on_brace_gitignore_rules() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join(".gitignore"), "{foo,bar}.rs\n").unwrap();
+        let project = FilesystemProject::new(root).unwrap();
+        assert_eq!(
+            is_path_gitignored_for_absence_probe(root, Path::new("{foo,bar}.rs")),
+            Err(())
+        );
+        assert_eq!(
+            project.probe_exact_path_absence(Path::new("{foo,bar}.rs")),
+            ProjectPathAbsence::PresentOrUnproven
+        );
+
+        std::fs::write(root.join(".gitignore"), "*.rs\n!{foo,bar}.rs\n").unwrap();
+        assert_eq!(
+            is_path_gitignored_for_absence_probe(root, Path::new("foo.rs")),
+            Err(())
+        );
+        assert_eq!(
+            project.probe_exact_path_absence(Path::new("foo.rs")),
+            ProjectPathAbsence::PresentOrUnproven
+        );
+
+        std::fs::write(root.join(".gitignore"), "generated-[[:digit:]].rs\n").unwrap();
+        assert_eq!(
+            is_path_gitignored_for_absence_probe(root, Path::new("generated-7.rs")),
+            Err(())
+        );
+        assert_eq!(
+            project.probe_exact_path_absence(Path::new("generated-7.rs")),
+            ProjectPathAbsence::PresentOrUnproven
+        );
+    }
+
+    #[test]
+    fn probe_exact_path_absence_fails_closed_on_existing_ancestor_case_fold_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("src/foo")).unwrap();
+        std::fs::create_dir_all(root.join("src/FOO")).unwrap();
+        std::fs::write(root.join("src/FOO/generated.inc"), "pub fn x() {}\n").unwrap();
+        std::fs::create_dir_all(root.join("src/bar")).unwrap();
+
+        let project = FilesystemProject::new(&root).unwrap();
+        assert_eq!(
+            project.probe_exact_path_absence(Path::new("src/foo/generated.inc")),
+            ProjectPathAbsence::PresentOrUnproven,
+            "existing ancestor `foo` with case-fold sibling `FOO` must fail closed"
+        );
+        assert_eq!(
+            project.probe_exact_path_absence(Path::new("src/bar/generated.inc")),
+            ProjectPathAbsence::ProvenAbsent,
+            "absent leaf under non-colliding ancestor `bar` is proven absent"
+        );
+    }
 }

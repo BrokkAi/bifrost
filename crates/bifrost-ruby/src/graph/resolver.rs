@@ -8,6 +8,7 @@ use brokk_bifrost_core::analyzer::memo_attribution::{
     MemoAttribution, ReplayingMemo, ReplayingMemoEntry,
 };
 use brokk_bifrost_core::analyzer::model::RubyMethodDispatchMode;
+use brokk_bifrost_core::analyzer::query_batch::LimitedQueryRows;
 use brokk_bifrost_core::analyzer::type_relations::TypeRelationKind;
 use brokk_bifrost_core::analyzer::{BoundedDefinitionLookup, CodeUnit, ProjectFile};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
@@ -147,6 +148,34 @@ pub struct RubySemanticIndex<'a, A: MemoAttribution> {
     pub factory_return_cache: ResolutionMemo<FactoryInferenceKey, Option<String>, A::Key>,
 }
 
+/// The files one Ruby file can see through its require closure.
+pub struct RubyRequireClosure {
+    pub files: HashSet<ProjectFile>,
+    /// Whether a require edge in the closure named a file outside the indexed
+    /// workspace. The declarations of that file, and of whatever it requires,
+    /// are missing from `files`, and the source has reported the file as
+    /// unavailable structure. A name resolved from a partial closure is a
+    /// candidate, never a proof: the missing file can reopen a class, redefine
+    /// a method or declare a nearer constant. An absence proves nothing either.
+    pub partial: bool,
+}
+
+impl RubyRequireClosure {
+    /// The files, for a caller whose answer is a proof or an inference another
+    /// answer builds on: `None` when the closure is partial.
+    pub fn whole(self) -> Option<HashSet<ProjectFile>> {
+        (!self.partial).then_some(self.files)
+    }
+}
+
+/// [`RubyRequireClosure`] as a limited batch, for a caller that charges the
+/// walk against a budget.
+pub struct BoundedRubyRequireClosure {
+    pub rows: LimitedQueryRows<ProjectFile>,
+    /// See [`RubyRequireClosure::partial`].
+    pub partial: bool,
+}
+
 #[derive(Clone, Default)]
 struct RubyForwardOwnerFacts {
     ancestors: Vec<String>,
@@ -182,31 +211,41 @@ impl<'a, A: MemoAttribution> RubySemanticIndex<'a, A> {
         }
     }
 
-    pub fn visible_files_from(&self, file: &ProjectFile) -> Option<HashSet<ProjectFile>> {
-        let mut visible = HashSet::default();
-        visible.insert(file.clone());
+    /// The files `file` can see: itself, the indexed project files it requires,
+    /// transitively, and the Zeitwerk autoload tree when it is a consumer.
+    ///
+    /// `None` when `file`, or an indexed file in its closure, has no load facts.
+    /// A require target outside the indexed workspace is a boundary instead:
+    /// see [`RubyRequireClosure::partial`].
+    pub fn visible_files_from(&self, file: &ProjectFile) -> Option<RubyRequireClosure> {
+        let mut files = HashSet::default();
+        files.insert(file.clone());
         if let Some(zeitwerk_files) =
             crate::imports::ruby_zeitwerk_visible_files_for(self.ruby, file)
         {
-            visible.extend(zeitwerk_files.iter().cloned());
+            files.extend(zeitwerk_files.iter().cloned());
         }
-        let mut stack =
-            crate::imports::ruby_required_files_checked(self.ruby, self.graph.token, file)?;
+        let mut partial = false;
+        let mut stack = self.indexed_required_files(file, &mut partial)?;
         while let Some(next) = stack.pop() {
-            if !visible.insert(next.clone()) {
+            if !files.insert(next.clone()) {
                 continue;
             }
-            stack.extend(crate::imports::ruby_required_files_checked(
-                self.ruby,
-                self.graph.token,
-                &next,
-            )?);
+            stack.extend(self.indexed_required_files(&next, &mut partial)?);
         }
-        Some(visible)
+        Some(RubyRequireClosure { files, partial })
     }
 
-    /// Follows only explicit project-local `require` edges and fails closed
-    /// when the dependency closure is too broad for a latency-sensitive caller.
+    /// Follows only explicit project-local `require` edges and stops when the
+    /// dependency closure is too broad for a latency-sensitive caller.
+    ///
+    /// The batch is incomplete, with no rows, when the closure holds more than
+    /// `max_files` or when an indexed file in it has no load facts. Either way
+    /// it reports the files visited before the walk stopped, so a caller that
+    /// charges inspected rows pays for the walk and not for its limit. A
+    /// require target outside the indexed workspace does not stop the walk:
+    /// the batch stays complete and [`BoundedRubyRequireClosure::partial`] is
+    /// set.
     ///
     /// Diagnostics use this instead of the navigation-oriented visibility
     /// closure. Callers that want convention-derived Zeitwerk visibility must
@@ -215,23 +254,56 @@ impl<'a, A: MemoAttribution> RubySemanticIndex<'a, A> {
         &self,
         file: &ProjectFile,
         max_files: usize,
-    ) -> Option<HashSet<ProjectFile>> {
+    ) -> BoundedRubyRequireClosure {
         let mut visible = HashSet::default();
+        let mut partial = false;
         let mut stack = vec![file.clone()];
         while let Some(next) = stack.pop() {
             if !visible.insert(next.clone()) {
                 continue;
             }
-            if visible.len() > max_files {
-                return None;
-            }
-            stack.extend(crate::imports::ruby_required_files_checked(
-                self.ruby,
-                self.graph.token,
-                &next,
-            )?);
+            let required = (visible.len() <= max_files)
+                .then(|| self.indexed_required_files(&next, &mut partial))
+                .flatten();
+            let Some(required) = required else {
+                return BoundedRubyRequireClosure {
+                    rows: LimitedQueryRows::incomplete(Vec::new(), visible.len()),
+                    partial,
+                };
+            };
+            stack.extend(required);
         }
-        Some(visible)
+        let inspected = visible.len();
+        BoundedRubyRequireClosure {
+            rows: LimitedQueryRows::complete(visible.into_iter().collect(), inspected),
+            partial,
+        }
+    }
+
+    /// The require targets of `file` that the workspace indexed, or `None` when
+    /// `file` has no load facts.
+    ///
+    /// Ruby resolves a load target by probing the disk, so an edge can name a
+    /// file this analyzer generation never indexed: one outside the selected
+    /// sources of a scoped session, an ignored file, a non-Ruby file. Such an
+    /// edge is not followed and sets `partial`; the source reports the target
+    /// as unavailable structure. Its facts are not produced on demand.
+    ///
+    /// An indexed file without load facts is a different case and still fails
+    /// the walk: a parse refusal or a store error is not a boundary.
+    fn indexed_required_files(
+        &self,
+        file: &ProjectFile,
+        partial: &mut bool,
+    ) -> Option<Vec<ProjectFile>> {
+        let mut required =
+            crate::imports::ruby_required_files_checked(self.ruby, self.graph.token, file)?;
+        required.retain(|target| {
+            let unindexed = self.ruby.reports_unindexed_load_target(target);
+            *partial |= unindexed;
+            !unindexed
+        });
+        Some(required)
     }
 
     pub fn resolve_constant(
@@ -1505,8 +1577,8 @@ mod tests {
                     "NeverDefined"
                 )
             );
-            assert!(semantic.visible_files_from_bounded(&first, 1).is_some());
-            assert!(semantic.visible_files_from_bounded(&first, 0).is_none());
+            assert!(semantic.visible_files_from_bounded(&first, 1).rows.complete);
+            assert!(!semantic.visible_files_from_bounded(&first, 0).rows.complete);
         });
     }
 }

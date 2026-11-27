@@ -93,6 +93,16 @@ pub enum CodeQueryOccurrenceTarget {
     NotDerived,
 }
 
+/// The innermost closure a call site is written in, when the call sits in a
+/// closure nested in the enclosing declaration rather than in its own body.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct CodeQueryEnclosingClosure {
+    pub range: CodeQueryRange,
+    /// The closure is written as an argument of a call, which may invoke it.
+    /// The relation does not prove that the call invokes it.
+    pub callback: bool,
+}
+
 #[cfg_attr(feature = "query-result-fixtures", derive(Default))]
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct CodeQueryCallSite {
@@ -105,6 +115,9 @@ pub struct CodeQueryCallSite {
     pub range: CodeQueryRange,
     pub callee_range: CodeQueryRange,
     pub caller: CodeQueryDeclaration,
+    /// Present when the call is written in a closure nested in `caller`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enclosing_closure: Option<CodeQueryEnclosingClosure>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub callee: Option<CodeQueryDeclaration>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -137,7 +150,7 @@ pub struct CodeQueryCallSite {
     /// The receiver expression as a site: its source, role and constant value.
     /// Present exactly when `receiver` is.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub receiver_site: Option<brokk_bifrost_tools::site_context::SiteContextView>,
+    pub receiver_site: Option<brokk_bifrost_analysis::site_context::SiteContextView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     #[schemars(default)]
     pub arguments: Vec<CodeQueryCallArgument>,
@@ -166,7 +179,7 @@ pub struct CodeQueryCallArgument {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caller_parameter_identity: Option<String>,
     /// The written actual as a site: its source, role and constant value.
-    pub site: brokk_bifrost_tools::site_context::SiteContextView,
+    pub site: brokk_bifrost_analysis::site_context::SiteContextView,
 }
 
 #[cfg_attr(feature = "query-result-fixtures", derive(Default))]
@@ -178,7 +191,7 @@ pub struct CodeQueryExpressionSite {
     pub text: brokk_bifrost_core::admitted_text::AdmittedText,
     /// The expression as a site: its source, role (`receiver` or the written
     /// `argument`) and constant value.
-    pub site: brokk_bifrost_tools::site_context::SiteContextView,
+    pub site: brokk_bifrost_analysis::site_context::SiteContextView,
     pub input_kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameter_index: Option<usize>,
@@ -372,9 +385,9 @@ pub struct CodeQueryFieldWrite {
     pub enclosing: String,
     pub procedure_id: String,
     pub program_point_id: String,
-    pub site: brokk_bifrost_tools::site_context::SiteContextView,
+    pub site: brokk_bifrost_analysis::site_context::SiteContextView,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub value_site: Option<brokk_bifrost_tools::site_context::SiteContextView>,
+    pub value_site: Option<brokk_bifrost_analysis::site_context::SiteContextView>,
     pub proof: &'static str,
     pub completeness: &'static str,
     pub strong_update: bool,
@@ -397,7 +410,7 @@ pub struct CodeQueryFieldRead {
     pub enclosing: String,
     pub procedure_id: String,
     pub program_point_id: String,
-    pub site: brokk_bifrost_tools::site_context::SiteContextView,
+    pub site: brokk_bifrost_analysis::site_context::SiteContextView,
     pub proof: &'static str,
     pub completeness: &'static str,
 }
@@ -1055,7 +1068,7 @@ pub struct CodeQueryCallShapeArgument {
     pub literal_value: Option<brokk_bifrost_core::admitted_text::AdmittedText>,
     pub spread: bool,
     /// The written argument as a site: its source, role and constant value.
-    pub site: brokk_bifrost_tools::site_context::SiteContextView,
+    pub site: brokk_bifrost_analysis::site_context::SiteContextView,
 }
 
 /// One normalized actual-to-formal binding of one exact call site (#2438).
@@ -1114,7 +1127,7 @@ pub struct CodeQueryCallBinding {
     /// required formal, or an implicit receiver. Never absent to mean an
     /// unknown value.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub site: Option<brokk_bifrost_tools::site_context::SiteContextView>,
+    pub site: Option<brokk_bifrost_analysis::site_context::SiteContextView>,
     /// Correlation identity for a lexical binding or direct decoded literal.
     /// The value carries a disjoint domain prefix and is only published when
     /// the corresponding structural identity is complete.

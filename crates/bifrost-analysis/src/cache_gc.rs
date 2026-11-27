@@ -5,7 +5,7 @@
 //! are re-exported here at the existing engine paths.
 
 pub use brokk_bifrost_core::cache_gc::{
-    GC_AUTO_BLOB_THRESHOLD, GC_MIN_INTERVAL_SECS, GcOutcome, STORE_STATISTICS_ENV,
+    ForceGcError, GC_AUTO_BLOB_THRESHOLD, GC_MIN_INTERVAL_SECS, GcOutcome, STORE_STATISTICS_ENV,
     VERSION_STORE_GRACE_SECS, force_gc as force_gc_for_path, force_gc as force_gc_for_semantic,
     maybe_gc as maybe_gc_for_semantic, planner_statistics_enabled, sweep_disused_version_stores,
 };

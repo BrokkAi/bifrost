@@ -4,7 +4,7 @@ use super::python_import_cycles::{
     PythonImportCycleCache, PythonImportCycleContext, PythonReverseImportReachability,
 };
 use super::python_imports::PythonImportSiteCache;
-use super::python_rule_facts::{PythonRuleFactValue, make_row, row_range};
+use super::python_rule_facts::{PythonRuleFactValue, SourceLines, make_row};
 use super::results::{CodeQueryPythonImportLeaf, CodeQueryPythonImportSite, CodeQueryRange};
 use super::*;
 use brokk_bifrost_analysis::analyzer::structural::lexical_environment::BindingRow;
@@ -457,8 +457,7 @@ fn from_import_candidates(
                                 && leaf.binder_range.as_ref().is_some_and(|range| {
                                     same_rendered_range(
                                         range,
-                                        &row_range(
-                                            seed.facts.source(),
+                                        &SourceLines::of_facts(&seed.facts).row_range(
                                             binding.range.start_byte..binding.range.end_byte,
                                         ),
                                     )
@@ -512,10 +511,8 @@ fn leaf_for_binding(
                 leaf.binder_range.as_ref().is_some_and(|range| {
                     same_rendered_range(
                         range,
-                        &row_range(
-                            seed.facts.source(),
-                            binding.range.start_byte..binding.range.end_byte,
-                        ),
+                        &SourceLines::of_facts(&seed.facts)
+                            .row_range(binding.range.start_byte..binding.range.end_byte),
                     )
                 })
             })
@@ -763,10 +760,8 @@ fn classify_definition(
                     leaf.binder_range.as_ref().is_some_and(|range| {
                         same_rendered_range(
                             range,
-                            &row_range(
-                                facts.source(),
-                                binding.range.start_byte..binding.range.end_byte,
-                            ),
+                            &SourceLines::of_facts(facts)
+                                .row_range(binding.range.start_byte..binding.range.end_byte),
                         )
                     })
                 })
@@ -920,7 +915,7 @@ fn rule_fact(
     complete: bool,
     detail: Option<&str>,
 ) -> PythonRuleFactValue {
-    let range = row_range(seed.facts.source(), anchor.clone());
+    let range = SourceLines::of_facts(&seed.facts).row_range(anchor.clone());
     make_row(
         Incompleteness::Content,
         RELATION,
@@ -937,6 +932,8 @@ fn rule_fact(
 
 fn python_rule_incomplete_diagnostic(message: &str) -> CodeQueryDiagnostic {
     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,

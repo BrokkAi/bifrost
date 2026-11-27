@@ -831,7 +831,35 @@ fn source_callable_initializer_matches(
         })
 }
 
+struct PreparedResultUse(JsTsCallResultUseIndex);
+
+impl brokk_bifrost_analysis::analyzer::usages::effects::PreparedCallResultUse
+    for PreparedResultUse
+{
+    fn at_span(
+        &self,
+        start_byte: usize,
+        end_byte: usize,
+    ) -> Result<
+        &brokk_bifrost_analysis::analyzer::CallResultUseSite,
+        brokk_bifrost_analysis::analyzer::CallResultUseOpenReason,
+    > {
+        self.0.at_span(start_byte, end_byte)
+    }
+}
+
 impl LanguageSupport for JavascriptSupport {
+    fn prepare_call_result_use(
+        &self,
+        root: tree_sitter::Node<'_>,
+        source: &str,
+    ) -> Option<Box<dyn brokk_bifrost_analysis::analyzer::usages::effects::PreparedCallResultUse>>
+    {
+        Some(Box::new(PreparedResultUse(JsTsCallResultUseIndex::new(
+            root, source,
+        ))))
+    }
+
     fn identity_receiver_lookup(
         &self,
     ) -> brokk_bifrost_analysis::analyzer::structural::identity::ReceiverLookupPolicy {
@@ -1138,6 +1166,17 @@ impl LanguageSupport for JavascriptSupport {
 pub struct TypescriptSupport;
 
 impl LanguageSupport for TypescriptSupport {
+    fn prepare_call_result_use(
+        &self,
+        root: tree_sitter::Node<'_>,
+        source: &str,
+    ) -> Option<Box<dyn brokk_bifrost_analysis::analyzer::usages::effects::PreparedCallResultUse>>
+    {
+        Some(Box::new(PreparedResultUse(JsTsCallResultUseIndex::new(
+            root, source,
+        ))))
+    }
+
     fn identity_receiver_lookup(
         &self,
     ) -> brokk_bifrost_analysis::analyzer::structural::identity::ReceiverLookupPolicy {

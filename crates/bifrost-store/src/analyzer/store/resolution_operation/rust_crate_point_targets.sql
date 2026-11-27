@@ -1,5 +1,5 @@
--- Every (topology, module path, name) a lookup of name ?4 in module ?2 of
--- topology ?1 reaches, as seen from module ?6 of topology ?5: re-export
+-- Every (summary, module path, name) a lookup of name ?4 in module ?2 of
+-- summary ?1 reaches, as seen from module ?6 of summary ?5: re-export
 -- routes, glob re-exports, the named imports and glob imports that bind in
 -- the requesting module and its ancestors, and the crate-wide macro scope.
 -- Only external-binding and unindexed-scope queries continue from this walk.
@@ -10,27 +10,29 @@
 -- path depth in UNION identity revisits cycles at every depth and duplicates
 -- inventory evidence. This finite fixed point also reaches chains beyond 64
 -- hops without silently losing their terminal declarations or open inventory.
-WITH RECURSIVE targets(topology_id, module_path, name, followed) AS (
+WITH RECURSIVE root_coverage AS MATERIALIZED (
+ SELECT authority_digest,derivation_identity FROM temp.selected_rust_root_route_coverage
+), targets(summary_id, module_path, name, followed) AS (
  SELECT ?1, ?2, ?4, 0
  UNION
- SELECT dependency.topology_id, route.target_module_path, route.target_name, 1
+ SELECT dependency.summary_id, route.target_module_path, route.target_name, 1
  FROM targets
- CROSS JOIN selected_rust_unit_summaries AS owner ON owner.topology_id=targets.topology_id
+ CROSS JOIN selected_rust_unit_summaries AS owner ON owner.summary_id=targets.summary_id
  CROSS JOIN main.rust_resolution_unit_summary_reexport_routes AS route
   ON route.summary_id=owner.summary_id AND route.module_path=targets.module_path
  AND route.bound_name=targets.name
  CROSS JOIN selected_rust_unit_summaries AS dependency
   ON dependency.unit_key=route.target_unit_key
- WHERE (route.visibility='public' OR (targets.topology_id=?5 AND (route.visibility='crate' OR (route.visibility='private' AND (?6=route.module_path OR substr(?6,1,length(route.module_path)+2)=route.module_path || '::')) OR (route.visibility='restricted' AND (?6=route.restricted_module_path OR substr(?6,1,length(route.restricted_module_path)+2)=route.restricted_module_path || '::')))))
+ WHERE (route.visibility='public' OR (targets.summary_id=?5 AND (route.visibility='crate' OR (route.visibility='private' AND (?6=route.module_path OR substr(?6,1,length(route.module_path)+2)=route.module_path || '::')) OR (route.visibility='restricted' AND (?6=route.restricted_module_path OR substr(?6,1,length(route.restricted_module_path)+2)=route.restricted_module_path || '::')))))
  UNION
- SELECT dependency.topology_id, route.target_module_path, targets.name, 1
+ SELECT dependency.summary_id, route.target_module_path, targets.name, 1
  FROM targets
- CROSS JOIN selected_rust_unit_summaries AS owner ON owner.topology_id=targets.topology_id
+ CROSS JOIN selected_rust_unit_summaries AS owner ON owner.summary_id=targets.summary_id
  CROSS JOIN main.rust_resolution_unit_summary_glob_reexport_routes AS route
   ON route.summary_id=owner.summary_id AND route.module_path=targets.module_path
  CROSS JOIN selected_rust_unit_summaries AS dependency
   ON dependency.unit_key=route.target_unit_key
- WHERE (route.visibility='public' OR (targets.topology_id=?5 AND (route.visibility='crate' OR (route.visibility='private' AND (?6=route.module_path OR substr(?6,1,length(route.module_path)+2)=route.module_path || '::')) OR (route.visibility='restricted' AND (?6=route.restricted_module_path OR substr(?6,1,length(route.restricted_module_path)+2)=route.restricted_module_path || '::')))))
+ WHERE (route.visibility='public' OR (targets.summary_id=?5 AND (route.visibility='crate' OR (route.visibility='private' AND (?6=route.module_path OR substr(?6,1,length(route.module_path)+2)=route.module_path || '::')) OR (route.visibility='restricted' AND (?6=route.restricted_module_path OR substr(?6,1,length(route.restricted_module_path)+2)=route.restricted_module_path || '::')))))
   -- Re-exported globs have the same precedence as private glob imports:
   -- a declaration or spelled module-level import in this module wins.
   -- Test the module traversed here, not the requesting descendant; otherwise
@@ -85,9 +87,9 @@ WITH RECURSIVE targets(topology_id, module_path, name, followed) AS (
          AND source.module_path=targets.module_path
          AND shared_placement.scope_surface_ordinal IS NOT NULL)
  UNION
- SELECT dependency.topology_id, route.target_module_path, route.target_name, 1
+ SELECT dependency.summary_id, route.target_module_path, route.target_name, 1
  FROM targets
- CROSS JOIN selected_rust_unit_summaries AS owner ON owner.topology_id=targets.topology_id
+ CROSS JOIN selected_rust_unit_summaries AS owner ON owner.summary_id=targets.summary_id
  CROSS JOIN temp.rust_unit_summary_placements AS source
   ON source.summary_id=owner.summary_id AND source.module_path=targets.module_path
  AND shared_placement.scope_surface_ordinal IS NOT NULL
@@ -134,43 +136,54 @@ WITH RECURSIVE targets(topology_id, module_path, name, followed) AS (
  -- check visibility against, so the requester must see the import itself: a
  -- public one travels as a re-export route instead.
  WHERE (targets.followed=1 AND route.target_name<>'self')
-    OR (targets.topology_id=?5 AND (?6=targets.module_path OR substr(?6,1,length(targets.module_path)+2)=targets.module_path || '::'))
+    OR (targets.summary_id=?5 AND (?6=targets.module_path OR substr(?6,1,length(targets.module_path)+2)=targets.module_path || '::'))
  UNION
- -- A private import of an unlowered declaration has no resolved import row.
- -- Its source-backed terminal route still identifies the inventory to inspect.
- -- Follow that route rather than treating every unresolved import as open:
- -- a missing name in a closed target module remains a proved absence.
- SELECT dependency.topology_id, route.target_module_path, route.target_name, 1
+ -- A private unresolved import still has a rooted source occurrence. Follow
+ -- each covered endpoint to the selected target inventory.
+ SELECT dependency.summary_id, route.target_module_path, route.target_name, 1
  FROM targets
- CROSS JOIN selected_rust_unit_summaries AS owner ON owner.topology_id=targets.topology_id
- CROSS JOIN main.rust_resolution_unit_summary_gaps AS gap ON gap.summary_id=owner.summary_id
-  AND gap.gap_kind='unresolved_import' AND gap.subject=targets.module_path || '::' || targets.name
+ CROSS JOIN temp.selected_rust_unit_summaries AS owner
+  ON owner.summary_id=targets.summary_id
+ CROSS JOIN main.rust_resolution_unit_summary_gaps AS gap
+  ON gap.summary_id=owner.summary_id AND gap.gap_kind='unresolved_import'
+ AND gap.subject=targets.module_path || '::' || targets.name
  CROSS JOIN temp.rust_unit_summary_placements AS source
   ON source.summary_id=owner.summary_id AND source.module_path=targets.module_path
- AND shared_placement.scope_surface_ordinal IS NOT NULL
- CROSS JOIN main.resolution_unit_summary_members AS member
-  ON member.summary_id=source.summary_id AND member.member_ordinal=source.member_ordinal
- CROSS JOIN main.resolution_unit_summary_placements AS shared_placement
-  INDEXED BY resolution_unit_summary_placements_member
-  ON shared_placement.summary_id=source.summary_id
- AND shared_placement.member_ordinal=source.member_ordinal
- AND shared_placement.container_path=CASE source.module_path WHEN 'crate' THEN '' ELSE source.module_path END
- CROSS JOIN source_rust_module_scopes AS scope
-  ON scope.blob_id=member.blob_id
+ CROSS JOIN main.resolution_unit_summary_placements AS placed
+  ON placed.summary_id=source.summary_id AND placed.member_ordinal=source.member_ordinal
+ AND placed.container_path=CASE source.module_path WHEN 'crate' THEN '' ELSE source.module_path END
+ CROSS JOIN temp.selected_unit_member_blobs AS attachment
+  ON attachment.summary_id=source.summary_id AND attachment.member_ordinal=source.member_ordinal
+ CROSS JOIN temp.selected_resolution_mounts AS mount
+  ON mount.storage_language='rust' AND mount.persisted_relative_path=attachment.rel_path
+ AND mount.blob_id=attachment.blob_id
+ CROSS JOIN main.source_rust_module_scopes AS scope
+  ON scope.blob_id=attachment.blob_id
  AND scope.ordinal=(SELECT dense.dense_id FROM temp.surface_dense AS dense
-                    WHERE dense.blob_id=scope.blob_id AND dense.id_space=7
-                     AND dense.surface_ordinal=shared_placement.scope_surface_ordinal)
-CROSS JOIN source_rust_import_targets AS imported ON imported.blob_id=scope.blob_id
-  AND imported.native_scope=scope.resolution_scope AND imported.bound_name=targets.name AND imported.is_glob=0
- CROSS JOIN main.rust_resolution_unit_summary_root_routes AS route
-  INDEXED BY rust_resolution_unit_summary_root_routes_owner
-  ON route.summary_id=owner.summary_id AND route.module_path=targets.module_path
+                     WHERE dense.blob_id=attachment.blob_id AND dense.id_space=7
+                       AND dense.surface_ordinal=placed.scope_surface_ordinal)
+ CROSS JOIN root_coverage AS coverage
+ CROSS JOIN main.rust_placement_root_route_seals AS seal
+  ON seal.summary_id=source.summary_id AND seal.rel_path=attachment.rel_path
+ AND seal.blob_id=attachment.blob_id AND seal.authority_digest=coverage.authority_digest
+ AND seal.derivation_identity=coverage.derivation_identity
+ CROSS JOIN main.source_rust_import_targets AS imported
+  ON imported.blob_id=scope.blob_id AND imported.native_scope=scope.resolution_scope
+ AND imported.bound_name=targets.name AND imported.is_glob=0
+ CROSS JOIN main.resolution_rust_reference_contexts AS reference
+  ON reference.blob_id=imported.blob_id AND reference.source_occurrence=imported.target_occurrence_id
+ CROSS JOIN main.resolution_semantic_sites AS bridge
+  ON bridge.blob_id=reference.blob_id AND bridge.source_site=reference.source_site
+ AND bridge.semantic_key=reference.semantic_key
+ CROSS JOIN main.rust_placement_root_routes AS route INDEXED BY rust_placement_root_routes_point
+  ON route.summary_id=seal.summary_id AND route.rel_path=seal.rel_path
+ AND route.blob_id=seal.blob_id AND route.authority_digest=seal.authority_digest
  AND route.member_ordinal=source.member_ordinal
- CROSS JOIN resolution_semantic_sites AS bridge ON bridge.blob_id=member.blob_id AND bridge.source_site=route.reference_source_site
- CROSS JOIN resolution_rust_reference_contexts AS reference ON reference.blob_id=bridge.blob_id
-  AND reference.semantic_key=bridge.semantic_key AND reference.source_occurrence=imported.target_occurrence_id
- CROSS JOIN selected_rust_unit_summaries AS dependency ON dependency.unit_key=route.target_unit_key
- WHERE (targets.followed=1 OR (targets.topology_id=?5 AND (?6=targets.module_path OR substr(?6,1,length(targets.module_path)+2)=targets.module_path || '::')))
+ AND route.reference_source_site=bridge.source_site AND route.module_path=source.module_path
+ CROSS JOIN temp.selected_rust_unit_summaries AS dependency
+  ON dependency.unit_key=route.target_unit_key
+ WHERE targets.followed=1 OR (targets.summary_id=?5
+   AND (?6=targets.module_path OR substr(?6,1,length(targets.module_path)+2)=targets.module_path || '::'))
  UNION
  -- A module's own glob imports bind names in that module and in the modules
  -- it declares, whether or not the glob re-exports them.
@@ -183,9 +196,9 @@ CROSS JOIN source_rust_import_targets AS imported ON imported.blob_id=scope.blob
  -- named-import arm above already states that rule with the same predicate.
  -- The requesting module `?6` decides it, so a module the walk merely stepped
  -- into still contributes nothing.
- SELECT dependency.topology_id, glob.target_module_path, targets.name, 1
+ SELECT dependency.summary_id, glob.target_module_path, targets.name, 1
  FROM targets
- CROSS JOIN selected_rust_unit_summaries AS owner ON owner.topology_id=targets.topology_id
+ CROSS JOIN selected_rust_unit_summaries AS owner ON owner.summary_id=targets.summary_id
  CROSS JOIN temp.rust_unit_summary_placements AS source
   ON source.summary_id=owner.summary_id AND source.module_path=targets.module_path
  AND shared_placement.scope_surface_ordinal IS NOT NULL
@@ -208,7 +221,7 @@ CROSS JOIN source_rust_import_targets AS imported ON imported.blob_id=scope.blob
  AND glob.binder_scope=scope.resolution_scope
  CROSS JOIN selected_rust_unit_summaries AS dependency
   ON dependency.unit_key=glob.target_unit_key
- WHERE targets.topology_id=?5
+ WHERE targets.summary_id=?5
   AND (?6=targets.module_path OR substr(?6,1,length(targets.module_path)+2)=targets.module_path || '::')
   -- A glob import is the weakest binder Rust has. An item the globbing
   -- module declares, and a name it imports by spelling, both shadow it, in
@@ -245,8 +258,8 @@ CROSS JOIN source_rust_import_targets AS imported ON imported.blob_id=scope.blob
  -- at that crate's root, which is where the import row is. Only the macro
  -- namespace continues: `#[macro_use]` imports macros, so a value or type name
  -- gets no crate-wide scope from it.
- SELECT targets.topology_id, 'crate', targets.name, 1
+ SELECT targets.summary_id, 'crate', targets.name, 1
  FROM targets
- WHERE ?3='macro' AND targets.followed=0 AND targets.topology_id=?5
+ WHERE ?3='macro' AND targets.followed=0 AND targets.summary_id=?5
    AND targets.module_path<>'crate'
 )

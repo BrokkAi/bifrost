@@ -22,6 +22,9 @@ use crate::analyzer::semantic::{
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
 use tree_sitter::Node;
 
+/// The scalar types a language proves for one procedure's bindings.
+pub type DeclaredScalarBindings = Vec<(ValueId, DeclaredScalarType)>;
+
 /// A scalar type that the scalar solver models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeclaredScalarType {

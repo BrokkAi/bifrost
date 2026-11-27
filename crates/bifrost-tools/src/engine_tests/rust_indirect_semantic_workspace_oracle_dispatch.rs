@@ -20,7 +20,10 @@ mod rust_indirect_table_tests {
                     String::from("Path::new(text)"),
                     Some(("std.path.Path".to_owned(), "new".to_owned(), 1, false))
                 ),
-                (String::from("String::from(text)"), None),
+                (
+                    String::from("String::from(text)"),
+                    Some(("std.string.String".to_owned(), "from".to_owned(), 1, false))
+                ),
                 (
                     String::from("std::str::from_utf8(bytes)"),
                     Some(("std.str".to_owned(), "from_utf8".to_owned(), 1, false))

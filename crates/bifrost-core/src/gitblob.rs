@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::Metadata;
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -15,8 +15,10 @@ use std::time::Duration;
 
 use git2::{AttrCheckFlags, AttrValue, ErrorCode, IndexEntry, ObjectType, Oid, Repository};
 use growable_bloom_filter::GrowableBloom;
+use sha1::{Digest, Sha1};
 
 use crate::analyzer::canonical_hash::{hash_domain_bytes, lower_hex_string};
+use crate::cancellation::optional_is_cancelled;
 use crate::path_normalization::NormalizePath;
 
 /// A parse product's content-derived identity. SQLite row IDs are not identities.
@@ -110,6 +112,17 @@ pub fn discover(root: &Path) -> Option<Repository> {
     Repository::discover(root)
         .ok()
         .filter(|repo| !repo.is_bare())
+}
+
+/// Resolve the selected worktree's index using libgit2, including linked gitdirs.
+/// An unreadable index cannot supply an input path for receipt preflight.
+pub fn worktree_index_path(root: &Path) -> Result<Option<PathBuf>> {
+    let Some(repo) = discover(root) else {
+        return Ok(None);
+    };
+    let index = repo.index().map_err(|error| error.to_string())?;
+    let path = index.path().ok_or("Git index path unavailable")?;
+    Ok(Some(path.to_path_buf().normalize()))
 }
 
 /// The repository's default branch reference, or `HEAD` when the checkout
@@ -691,6 +704,33 @@ fn platform_path_bytes(path: &Path) -> Vec<u8> {
     path.to_string_lossy().as_bytes().to_vec()
 }
 
+#[cfg(any(windows, test))]
+fn normalize_windows_symlink_target(text: &str) -> Vec<u8> {
+    text.replace('\\', "/").into_bytes()
+}
+
+#[cfg(unix)]
+fn git_symlink_target_bytes(target: &Path) -> Result<Vec<u8>> {
+    use std::os::unix::ffi::OsStrExt as _;
+    Ok(target.as_os_str().as_bytes().to_vec())
+}
+
+#[cfg(windows)]
+fn git_symlink_target_bytes(target: &Path) -> Result<Vec<u8>> {
+    target
+        .to_str()
+        .map(normalize_windows_symlink_target)
+        .ok_or_else(|| "non-UTF-8 symlink target".to_owned())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn git_symlink_target_bytes(target: &Path) -> Result<Vec<u8>> {
+    target
+        .to_str()
+        .map(|text| text.as_bytes().to_vec())
+        .ok_or_else(|| "non-UTF-8 symlink target".to_owned())
+}
+
 /// One-scan working-tree identity snapshot: index OIDs with their cached
 /// stat data for tracked paths, and the set of dirty (modified, staged, or
 /// untracked) paths.
@@ -732,9 +772,25 @@ pub struct WorkingTreeResolution {
 
 struct TrackedIdentity {
     oid: Oid,
+    /// The index entry's mode. A symbolic link's entry names the link text,
+    /// while a by-path read follows the link, so it is never stat-clean.
+    mode: u32,
+    /// The entry is assume-unchanged or skip-worktree: `git status` does not
+    /// check it, so its absence from the dirty set proves nothing.
+    unchecked: bool,
     file_size: u32,
     mtime_seconds: i32,
     mtime_nanoseconds: u32,
+    /// The change time the index recorded, which GC liveness checks
+    /// ([`change_time_matches`]) as Git does by default (`core.trustctime`).
+    #[cfg(unix)]
+    ctime_seconds: i32,
+    #[cfg(unix)]
+    ctime_nanoseconds: u32,
+    /// The inode the index recorded (Git keeps its low 32 bits). A same-size
+    /// file renamed into place can carry matching timestamps but not this.
+    #[cfg(unix)]
+    inode: u32,
 }
 
 impl WorkingTreeIdentity {
@@ -844,11 +900,9 @@ impl WorkingTreeIdentity {
     /// the index entry cached.
     ///
     /// This is [`Self::clean_index_oid`] without its per-path content-transform
-    /// verdict, so the caller owes that verdict itself. Take this form only when
-    /// answering transforms for a whole path set at once is the point: the
-    /// semantic identity walk batches them through one `git check-attr` process
-    /// because libgit2 answered Firefox's paths one at a time in 55.3 s of CPU
-    /// (issue #1904). Every other caller wants `clean_index_oid`.
+    /// verdict, so the caller owes that verdict itself; a production caller
+    /// that wants a whole path set at once uses
+    /// [`Self::untransformed_clean_oids`], which batches the verdicts.
     #[cfg(test)]
     pub fn stat_clean_index_oid(&self, rel: &str, abs_path: &Path) -> Option<Oid> {
         self.stat_clean_entry(rel, abs_path)
@@ -930,9 +984,85 @@ impl WorkingTreeIdentity {
         Ok(resolved)
     }
 
-    /// The tracked entry for `rel` and the current file size, when the scan saw
-    /// the path clean and the file still carries the recorded stat. One
-    /// `metadata` call serves both callers above.
+    /// The index OID of every path in `rel_paths` whose working bytes are the
+    /// bytes Git recorded, without reading any file: the path is stat-clean
+    /// against this snapshot, its canonical blob size matches the file (which
+    /// rules out line-ending conversion), and no content-transforming attribute
+    /// applies. One `git check-attr` process answers the attributes for the
+    /// whole batch, instead of one libgit2 lookup per path (issue #1904's 55 s
+    /// of CPU on Firefox). Other paths are absent: their identity is the hash
+    /// of their visible bytes, which the caller computes.
+    ///
+    /// `index_written` is the mtime of the index file this snapshot was read
+    /// from, observed before the snapshot. Git's racy-entry rule applies: an
+    /// entry whose recorded timestamps are not older than it was recorded in
+    /// the last clock tick before the index was written, and a later same-size
+    /// edit in that tick can keep every timestamp, so such entries are hashed.
+    pub fn untransformed_clean_oids<'a>(
+        &self,
+        repo: &Repository,
+        rel_paths: impl Iterator<Item = &'a str>,
+        index_written: Duration,
+    ) -> Result<HashMap<String, Oid>> {
+        // Without a comparable change time no file qualifies (see
+        // `change_time_matches`); skip the per-file stat pass.
+        if cfg!(not(unix)) {
+            return Ok(HashMap::new());
+        }
+        let workdir = workdir(repo)?;
+        // Stat reports timestamp precision, not the update granularity. The
+        // shortcut only trusts files, and only an index, on the allowlisted
+        // local file systems, whose timestamps all come from the kernel's
+        // coarse clock: one tick is at most a jiffy (10 ms at HZ=100). The
+        // window allows ten times that. The shared digest code's 2 s allows for
+        // FAT, which is never trusted here; with it, a checkout that writes its
+        // files and index within two seconds would be rehashed on every
+        // collection, since Bifrost never rewrites the index.
+        let racy_cutoff = index_written.saturating_sub(TRUSTED_LOCAL_TIMESTAMP_TICK);
+        let candidates: Vec<(&str, Oid, Metadata)> = rel_paths
+            .filter_map(|rel| {
+                let abs_path = workdir.join(rel);
+                let (tracked, metadata) = self.stat_clean_entry(rel, &abs_path)?;
+                // A network file system can serve cached stat data after
+                // another client changed the file; only a trusted local file
+                // system's metadata proves the bytes unchanged (the same test
+                // metadata-based digest reuse applies, per path, since a path
+                // can cross a mount boundary).
+                (recorded_before(tracked, racy_cutoff)
+                    && change_time_matches(tracked, &metadata)
+                    && crate::content_digest::on_trusted_local_file_system(&abs_path))
+                .then_some((rel, tracked.oid, metadata))
+            })
+            .collect();
+        let blob_sizes = canonical_blob_sizes(repo, candidates.iter().map(|(_, oid, _)| *oid));
+        let same_size: Vec<(&str, Oid, Metadata)> = candidates
+            .into_iter()
+            .filter(|(_, oid, metadata)| {
+                blob_sizes.get(oid).copied().flatten() == Some(metadata.len())
+            })
+            .collect();
+        // Sorted so each directory's paths are contiguous: Git drops a
+        // directory's attribute rules when the batch leaves it and reloads them
+        // on return.
+        let mut batch: Vec<&str> = same_size.iter().map(|(rel, _, _)| *rel).collect();
+        batch.sort_unstable();
+        let transformed = content_transformed_paths(workdir, &batch, || false)?;
+        // Observe each file again after the batch: one edited while the size
+        // and attribute answers were gathered is left to the caller to hash.
+        Ok(same_size
+            .into_iter()
+            .filter(|(rel, _, before)| {
+                !transformed.contains(*rel)
+                    && std::fs::metadata(workdir.join(rel))
+                        .is_ok_and(|after| metadata_same(before, &after))
+            })
+            .map(|(rel, oid, _)| (rel.to_string(), oid))
+            .collect())
+    }
+
+    /// The tracked entry for `rel` and the file's current metadata, when the
+    /// scan saw the path clean and the file still carries the recorded stat.
+    /// One `metadata` call serves the callers above.
     fn stat_clean_entry(&self, rel: &str, abs_path: &Path) -> Option<(&TrackedIdentity, Metadata)> {
         if self
             .invalidated_paths
@@ -946,6 +1076,13 @@ impl WorkingTreeIdentity {
             return None;
         }
         let tracked = self.tracked.get(rel)?;
+        // A symbolic link's index OID hashes the link text, but `metadata`
+        // follows the link and the caller wants the target's bytes; a target
+        // whose size and mtime happen to match the link's entry must not be
+        // served the link-text OID.
+        if tracked.mode & 0o170000 == 0o120000 || tracked.unchecked {
+            return None;
+        }
         let metadata = std::fs::metadata(abs_path).ok()?;
         if !metadata.is_file() || metadata.len() != u64::from(tracked.file_size) {
             return None;
@@ -967,6 +1104,62 @@ impl WorkingTreeIdentity {
     }
 }
 
+/// An upper bound on one timestamp tick of the trusted local file systems
+/// ([`crate::content_digest::on_trusted_local_file_system`]), the racy-entry
+/// window of [`WorkingTreeIdentity::untransformed_clean_oids`]. Kernel
+/// coarse-clock timestamps advance at most one jiffy at a time (10 ms at
+/// HZ=100); 100 ms is a 10x margin. It is deliberately not the shared 2 s
+/// digest granularity, which allows for FAT: FAT is never trusted here, and
+/// with 2 s every `git worktree add` tree would rehash on every collection.
+const TRUSTED_LOCAL_TIMESTAMP_TICK: Duration = Duration::from_millis(100);
+
+/// Whether every timestamp the index entry recorded is strictly older than the
+/// index file's own mtime, `written`, so the entry is not racily clean.
+fn recorded_before(tracked: &TrackedIdentity, written: Duration) -> bool {
+    let at = |seconds: i32, nanoseconds: u32| {
+        u64::try_from(seconds)
+            .ok()
+            .map(|seconds| Duration::new(seconds, nanoseconds))
+    };
+    let modified_before = at(tracked.mtime_seconds, tracked.mtime_nanoseconds)
+        .is_some_and(|modified| modified < written);
+    #[cfg(unix)]
+    let changed_before = at(tracked.ctime_seconds, tracked.ctime_nanoseconds)
+        .is_some_and(|changed| changed < written);
+    #[cfg(not(unix))]
+    let changed_before = true;
+    modified_before && changed_before
+}
+
+/// Whether the file's change time is the one its index entry recorded. A
+/// rewrite that restores size and mtime, even one made before `git status`
+/// ran or where Git ignores ctime, still moves the change time. GC liveness
+/// requires it before trusting an index OID, because omitting live bytes
+/// lets a collection delete their analysis; the analyzers' size-and-mtime fast
+/// path does not. Windows offers no change time comparable with the index
+/// entry's, so there no file is proven unchanged and every one is hashed, as
+/// before #14876.
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn change_time_matches(tracked: &TrackedIdentity, metadata: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        // A zero nanosecond field carries no sub-second evidence (a file
+        // system or index with whole-second timestamps), and a rewrite within
+        // that second would match; such a file is hashed.
+        tracked.ctime_nanoseconds != 0
+            && metadata.ctime() == i64::from(tracked.ctime_seconds)
+            && metadata.ctime_nsec() == i64::from(tracked.ctime_nanoseconds)
+            // Git records the inode's low 32 bits.
+            && metadata.ino() as u32 == tracked.inode
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 fn metadata_same(left: &Metadata, right: &Metadata) -> bool {
     if left.len() != right.len() || left.modified().ok() != right.modified().ok() {
         return false;
@@ -975,8 +1168,12 @@ fn metadata_same(left: &Metadata, right: &Metadata) -> bool {
     {
         use std::os::unix::fs::MetadataExt;
 
+        // A rewrite in place that keeps the size and restores the mtime still
+        // moves the change time.
         left.dev() == right.dev()
             && left.ino() == right.ino()
+            && left.ctime() == right.ctime()
+            && left.ctime_nsec() == right.ctime_nsec()
             && left.mode() == right.mode()
             && left.uid() == right.uid()
             && left.gid() == right.gid()
@@ -1013,9 +1210,19 @@ pub fn working_tree_identity(repo: &Repository) -> Result<WorkingTreeIdentity> {
             rel,
             TrackedIdentity {
                 oid: entry.id,
+                mode: entry.mode,
+                // GIT_INDEX_ENTRY_VALID (assume-unchanged) and
+                // GIT_INDEX_ENTRY_SKIP_WORKTREE.
+                unchecked: entry.flags & 0x8000 != 0 || entry.flags_extended & 0x4000 != 0,
                 file_size: entry.file_size,
                 mtime_seconds: entry.mtime.seconds(),
                 mtime_nanoseconds: entry.mtime.nanoseconds(),
+                #[cfg(unix)]
+                ctime_seconds: entry.ctime.seconds(),
+                #[cfg(unix)]
+                ctime_nanoseconds: entry.ctime.nanoseconds(),
+                #[cfg(unix)]
+                inode: entry.ino,
             },
         );
     }
@@ -1045,7 +1252,7 @@ pub fn working_tree_identity(repo: &Repository) -> Result<WorkingTreeIdentity> {
 /// attributes cover custom filters and other byte transforms whose output can
 /// have the same size as the canonical blob.
 fn has_content_transform(repo: &Repository, path: &Path) -> bool {
-    for name in ["filter", "ident", "working-tree-encoding"] {
+    for name in CONTENT_TRANSFORM_ATTRIBUTES {
         let value = match repo.get_attr_bytes(path, name, AttrCheckFlags::FILE_THEN_INDEX) {
             Ok(value) => value,
             // An attribute lookup failure prevents proof of byte identity.
@@ -1060,6 +1267,128 @@ fn has_content_transform(repo: &Repository, path: &Path) -> bool {
         }
     }
     false
+}
+
+/// The bound on a git process that scans a worktree for GC liveness (`git
+/// status`, `git check-attr`). A file read can block in a worktree's file
+/// system provider, collections have no cancellation of their own, and GC
+/// joins its worker on workspace shutdown, so an unbounded child previously
+/// prevented a workspace from closing. On expiry the shared bounded runner
+/// terminates and reaps the child and its descendants.
+const GIT_WORKTREE_SCAN_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CHECK_ATTR_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CHECK_ATTR_STDERR_BYTES: usize = 1024 * 1024;
+
+/// Attributes that can change the bytes Git writes to the worktree without
+/// changing their size; text and eol conversion is caught by the size check.
+const CONTENT_TRANSFORM_ATTRIBUTES: [&str; 3] = ["filter", "ident", "working-tree-encoding"];
+
+/// The paths in `rel_paths` that a content-transforming attribute applies to,
+/// or might: the attributes [`has_content_transform`] checks, answered for the
+/// whole batch by one `git check-attr --stdin -z --all` process. Paths travel
+/// through stdin, so no argument-length limit applies; the answer is buffered
+/// whole, a transient cost proportional to the paths and the attributes Git
+/// lists for them.
+///
+/// `--all` lists only attributes that are set, unset or valued, so a path it
+/// does not list with one of these attributes has none. Every listed one
+/// counts as transforming, including the text `unset` and `unspecified`: Git
+/// prints a value of that literal name (`filter=unset`) exactly as it prints
+/// the unset state, and a second resolver (libgit2) can read a different
+/// configuration than the git process did, so an ambiguous answer is hashed
+/// rather than decided. A failed process is an error: without the answer no
+/// path's bytes are proven.
+fn content_transformed_paths(
+    workdir: &Path,
+    rel_paths: &[&str],
+    is_cancelled: impl Fn() -> bool,
+) -> Result<HashSet<String>> {
+    content_transformed_paths_with_limit(
+        workdir,
+        rel_paths,
+        MAX_CHECK_ATTR_STDOUT_BYTES,
+        is_cancelled,
+    )
+}
+
+fn content_transformed_paths_with_limit(
+    workdir: &Path,
+    rel_paths: &[&str],
+    stdout_limit: usize,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<HashSet<String>> {
+    if rel_paths.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut input = Vec::new();
+    for rel in rel_paths {
+        input.extend_from_slice(rel.as_bytes());
+        input.push(0);
+    }
+    // The shared bounded runner writes stdin on its own thread while it drains
+    // stdout, so a batch larger than the pipe buffers cannot deadlock, and it
+    // reaps the child on the scan bound `git status` beside it already uses.
+    // The process runs under the same hardening as status (#15006).
+    let output = hardened_git_request(
+        workdir,
+        &["check-attr", "--stdin", "-z", "--all"],
+        Some(input),
+        format!("git check-attr in {}", workdir.display()),
+    )
+    .map(|mut request| {
+        request.stdout_limit = stdout_limit;
+        request.stderr_limit = MAX_CHECK_ATTR_STDERR_BYTES;
+        request
+    })
+    .and_then(|request| crate::process::run_bounded_process(&request, &is_cancelled));
+    if let Err(error) = &output
+        && is_cancelled()
+    {
+        return Err(error.clone());
+    }
+    // Without a conclusive answer no path is proven, but its bytes can still
+    // be hashed, which needs no attributes: every path is reported as
+    // transformed instead of failing the collection. That covers a failed or
+    // timed-out process (an attribute file on an unavailable mount) and a
+    // successful one that warned it could not read an attribute file, whose
+    // rules are then missing from the answer.
+    let inconclusive = match &output {
+        Err(error) => Some(error.clone()),
+        Ok(output) if !output.status.success() || !output.stderr.is_empty() => Some(format!(
+            "{}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        )),
+        Ok(_) => None,
+    };
+    if let Some(reason) = inconclusive {
+        eprintln!(
+            "bifrost: git check-attr in {} was inconclusive, hashing every candidate: {reason}",
+            workdir.display()
+        );
+        return Ok(rel_paths.iter().map(|rel| rel.to_string()).collect());
+    }
+    let output = output.expect("an inconclusive answer returned above");
+    let mut transformed = HashSet::new();
+    let mut fields = output.stdout.split(|byte| *byte == 0);
+    while let Some(path) = fields.next() {
+        if path.is_empty() {
+            break;
+        }
+        let (Some(attribute), Some(_value)) = (fields.next(), fields.next()) else {
+            return Err(format!(
+                "git check-attr output ended inside a record after {:?}",
+                String::from_utf8_lossy(path)
+            ));
+        };
+        if CONTENT_TRANSFORM_ATTRIBUTES
+            .iter()
+            .any(|name| name.as_bytes() == attribute)
+        {
+            transformed.insert(String::from_utf8_lossy(path).into_owned());
+        }
+    }
+    Ok(transformed)
 }
 
 /// Read canonical blob sizes once per unique index OID.
@@ -1144,6 +1473,9 @@ pub fn working_tree_paths_under(repo: &Repository, subtree: &str) -> Result<Hash
 pub enum GitTreeSymlinkTarget {
     File,
     Directory,
+    /// A link whose target stays inside the Git tree and hits a missing entry
+    /// (matching POSIX `ENOENT` -> `WorkspaceFileOmissionReason::DanglingSymlink`).
+    Dangling,
     Unresolved,
 }
 
@@ -1154,6 +1486,7 @@ impl GitTreeSymlinkTarget {
         match self {
             Self::File => WorkspaceFileOmissionReason::Symlink,
             Self::Directory => WorkspaceFileOmissionReason::SymlinkToDirectory,
+            Self::Dangling => WorkspaceFileOmissionReason::DanglingSymlink,
             Self::Unresolved => WorkspaceFileOmissionReason::UnreadableSymlink,
         }
     }
@@ -1205,7 +1538,7 @@ pub fn resolve_git_tree_symlink_unless(
     link_path: &str,
     collides: impl Fn(&git2::Tree<'_>, &str) -> bool,
 ) -> GitTreeSymlinkTarget {
-    use GitTreeSymlinkTarget::{Directory, File, Unresolved};
+    use GitTreeSymlinkTarget::{Dangling, Directory, File, Unresolved};
     let mut pending: std::collections::VecDeque<String> =
         link_path.split('/').map(str::to_owned).collect();
     // The trees of the resolved real directory, the root first, so each step
@@ -1225,12 +1558,20 @@ pub fn resolve_git_tree_symlink_unless(
             _ => {}
         }
         let tree = trees.last().expect("the root is never popped").clone();
-        let Some(entry) = tree.get_name(&component) else {
-            return Unresolved;
-        };
         if collides(&tree, &component) {
             return Unresolved;
         }
+        let Some(entry) = tree.get_name(&component) else {
+            // Only a missing target reached after following a link is dangling;
+            // a missing `link_path` itself or a component containing `\` (which
+            // Windows treats as a separator under `core.symlinks = true`) stays
+            // fail-closed `Unresolved`.
+            return if hops > 0 && !component.contains('\\') {
+                Dangling
+            } else {
+                Unresolved
+            };
+        };
         if entry.filemode() == 0o120000 {
             // Linux MAXSYMLINKS is 40; following another link fails with ELOOP.
             if hops == 40 {
@@ -1437,7 +1778,8 @@ impl crate::retention_budget::RetainedBytes for TrackedIndexKey {
 
 impl TrackedIndexCache {
     /// The blob id the index tracks for `rel_path` at stage 0, from the
-    /// repository containing `root`. `Ok(None)` also covers no repository.
+    /// repository containing `root`. `Ok(None)` also covers no repository and
+    /// a tracked symlink.
     pub fn blob_id(
         &self,
         root: &Path,
@@ -1474,12 +1816,22 @@ impl TrackedIndexCache {
         debug_assert_eq!(index.path(), Some(index_path.as_path()));
         index.read(true).map_err(|error| error.to_string())?;
         let mut by_path = HashMap::new();
+        // A symlink entry's blob is its link text, never the source a read
+        // of the path returns, so it answers no blob id.
         for entry in index.iter().filter(|entry| (entry.flags >> 12) & 0b11 == 0) {
             let mut path = entry.path;
             if ignore_case {
                 path.make_ascii_lowercase();
             }
-            by_path.entry(path).or_insert(entry.id);
+            let oid = (entry.mode != 0o120000).then_some(entry.id);
+            by_path
+                .entry(path)
+                .and_modify(|existing| {
+                    if oid.is_none() {
+                        *existing = None;
+                    }
+                })
+                .or_insert(oid);
         }
         let entries = TrackedEntries {
             ignore_case,
@@ -1497,15 +1849,16 @@ impl TrackedIndexCache {
 
 /// Stage-0 blob ids by index path. With core.ignorecase, paths are stored and
 /// looked up ASCII-lowercased, matching libgit2's case-insensitive index
-/// comparison; of entries that differ only in case, the first is kept.
+/// comparison. Of entries that differ only in case, a symlink takes
+/// precedence; otherwise the first is kept.
 struct TrackedEntries {
     ignore_case: bool,
-    by_path: HashMap<Vec<u8>, Oid>,
+    by_path: HashMap<Vec<u8>, Option<Oid>>,
 }
 
 impl crate::retention_budget::RetainedBytes for TrackedEntries {
     fn retained_bytes(&self) -> usize {
-        self.by_path.capacity() * (std::mem::size_of::<(Vec<u8>, Oid)>() + 1)
+        self.by_path.capacity() * (std::mem::size_of::<(Vec<u8>, Option<Oid>)>() + 1)
             + self.by_path.keys().map(Vec::capacity).sum::<usize>()
     }
 }
@@ -1525,7 +1878,7 @@ impl TrackedEntries {
         if self.ignore_case {
             key.to_mut().make_ascii_lowercase();
         }
-        self.by_path.get(&*key).copied()
+        self.by_path.get(&*key).copied().flatten()
     }
 }
 
@@ -1533,7 +1886,7 @@ pub fn working_tree_paths_with_non_utf8(
     repo: &Repository,
     subtree: Option<&str>,
 ) -> Result<(HashSet<String>, Vec<std::path::PathBuf>)> {
-    let listing = working_tree_listing_with_inputs(repo, subtree)?;
+    let listing = working_tree_listing_with_inputs(repo, subtree, None, None)?;
     Ok((listing.paths, listing.non_utf8))
 }
 
@@ -1544,9 +1897,16 @@ pub(crate) struct WorkingTreeListing {
     pub index_receipt: std::io::Result<crate::analyzer::project::ignore_inputs::IndexReceipt>,
 }
 
+/// `owned` is the listing's analyzer-owned path set. Its entries, and the
+/// directories only they would introduce, are not workspace data, so they must
+/// not enter the ignore-input census: the candidate walk already prunes them
+/// (`WorkspaceEnumeration::candidate_walk`). Otherwise the cache directory the
+/// analyzer itself writes during a request becomes a racy ignore-input proxy.
 pub(crate) fn working_tree_listing_with_inputs(
     repo: &Repository,
     subtree: Option<&str>,
+    owned: Option<&crate::analyzer::project::AnalyzerOwnedPaths>,
+    pre_inputs: Option<&crate::analyzer::project::ignore_inputs::GitPreInputs>,
 ) -> Result<WorkingTreeListing> {
     let mut index_receipt = Err(std::io::Error::other("no listing index"));
     let mut directories = std::collections::BTreeSet::new();
@@ -1571,8 +1931,16 @@ pub(crate) fn working_tree_listing_with_inputs(
         if prefix.is_empty() {
             index_receipt = receipt;
         }
-        let (dirty, invalid, ignored) =
-            dirty_worktree_paths_and_ignored(&current, scope.as_deref())?;
+        // The receipt describes the outer repository's effective
+        // configuration. A materialized submodule has its own configuration,
+        // so it keeps the computing path.
+        let current_pre_inputs = if prefix.is_empty() { pre_inputs } else { None };
+        let (dirty, invalid, ignored) = dirty_worktree_paths_and_ignored(
+            &current,
+            scope.as_deref(),
+            current_pre_inputs,
+            || false,
+        )?;
         if !crate::analyzer::project::ignore_inputs::supports_matching(&workdir) {
             census_failure = Some("Git older than 2.16 or version unavailable".to_owned());
         }
@@ -1582,6 +1950,9 @@ pub(crate) fn working_tree_listing_with_inputs(
         directories.insert(workdir.clone());
         let mut record_entry = |path: &Path| {
             let absolute = workdir.join(path);
+            if owned.is_some_and(|owned| owned.contains(&absolute)) {
+                return;
+            }
             if path.as_os_str().as_encoded_bytes().last() == Some(&b'/')
                 && absolute.join(".git").exists()
             {
@@ -1697,6 +2068,49 @@ pub(crate) struct WorkingTreeMembership {
     index: git2::Index,
     workdir: PathBuf,
     normalized_workdir: PathBuf,
+}
+
+/// Directory pruning for a working-tree walk. Tracked descendants remain
+/// reachable even below an ignored parent, as in `working_tree_listing_with_inputs`.
+/// The caller owns the repository and reads its index once before walking;
+/// `Repository::index` borrows that same native index snapshot on each probe.
+pub(crate) fn directory_can_contain_worktree_paths(
+    repo: &Repository,
+    directory: &Path,
+) -> Result<bool> {
+    let relative = directory
+        .strip_prefix(workdir(repo)?)
+        .map_err(|error| error.to_string())?;
+    if relative.as_os_str().is_empty() {
+        return Ok(true);
+    }
+    let index = repo.index().map_err(|error| error.to_string())?;
+    if (0..=3)
+        .filter_map(|stage| index.get_path(relative, stage))
+        .any(|entry| entry.mode == 0o160000)
+    {
+        // The full listing cannot certify ignore inputs across this boundary.
+        return Err("submodule input scope".to_owned());
+    }
+    let prefix = format!(
+        "{}/",
+        crate::path_utils::workspace_relative_slash_path(relative)
+    );
+    let tracked_under_prefix = match index.find_prefix(&prefix) {
+        Ok(_) => true,
+        Err(error) if error.code() == git2::ErrorCode::NotFound => false,
+        Err(error) => return Err(error.to_string()),
+    };
+    if tracked_under_prefix {
+        return Ok(true);
+    }
+    let ignored = repo
+        .is_path_ignored(Path::new(&prefix))
+        .map_err(|error| error.to_string())?;
+    if !ignored && directory.join(".git").exists() {
+        return Err("untracked nested repository input scope".to_owned());
+    }
+    Ok(!ignored)
 }
 
 impl WorkingTreeMembership {
@@ -1961,8 +2375,49 @@ pub fn existing_working_tree_oids(root: &Path) -> Result<HashSet<String>> {
     let repo = Repository::open(root)
         .map_err(|error| format!("opening GC worktree {}: {error}", root.display()))?;
     let workdir = workdir(&repo)?;
+    // A clean file's bytes are the bytes Git recorded, so its index OID is its
+    // identity and it need not be read: the scan costs about what `git status`
+    // costs, and only dirty, untracked, transformed or since-edited files are
+    // hashed (#14876). Hashing every file of every linked worktree made one
+    // collection read whole repositories.
+    // The index this snapshot reads must be the one whose mtime bounds its
+    // racy entries, and the one `git status` compared: observe it before and
+    // after, and trust no index OID if it was replaced in between.
+    let index_path = repo.path().join("index");
+    let index_before = std::fs::metadata(&index_path).ok();
+    let identity = working_tree_identity(&repo)?;
+    let paths: Vec<String> = match identity.working_tree_paths(None) {
+        Some((paths, _non_utf8)) => paths.into_iter().collect(),
+        None => all_working_tree_paths(&repo)?.into_iter().collect(),
+    };
+    let index_after = std::fs::metadata(&index_path).ok();
+    // The index's timestamp bounds racy entries only if it comes from the
+    // same kind of local clock as the files: an index on a network mount can
+    // carry a server's skewed time.
+    let index_written = match (&index_before, &index_after) {
+        (Some(before), Some(after))
+            if metadata_same(before, after)
+                && crate::content_digest::on_trusted_local_file_system(&index_path) =>
+        {
+            before
+                .modified()
+                .ok()
+                .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        }
+        _ => None,
+    };
+    let clean = match index_written {
+        Some(written) => {
+            identity.untransformed_clean_oids(&repo, paths.iter().map(String::as_str), written)?
+        }
+        None => HashMap::new(),
+    };
     let mut out = HashSet::new();
-    for rel in all_working_tree_paths(&repo)? {
+    for rel in paths {
+        if let Some(oid) = clean.get(&rel) {
+            out.insert(oid.to_string());
+            continue;
+        }
         let path = workdir.join(&rel);
         let metadata = match std::fs::metadata(&path) {
             Ok(metadata) => metadata,
@@ -2019,6 +2474,1133 @@ fn background_git(workdir: &Path) -> Command {
     command
 }
 
+/// A bounded git subprocess for reading a repository whose content may be
+/// hostile (#15006).
+///
+/// Repository content chooses which attributes apply to which path, and a
+/// `filter` attribute names a driver that the host's configuration (for
+/// example a globally installed git-lfs) may define as a command. `git status`
+/// runs a path's clean filter whenever the path's stat no longer matches the
+/// index, so an attacker-chosen path could run a host command inside an
+/// analysis request. The fixed hardening set is:
+///
+/// - `-c core.fsmonitor=false`: no fsmonitor hook process;
+/// - `-c core.hooksPath=/dev/null`: no hook can run;
+/// - `-c submodule.recurse=false`, and `--ignore-submodules=all` on status:
+///   Git must not descend into a submodule, whose own configuration can
+///   define filter drivers this enumeration does not see. A listing that
+///   analyzes a materialized submodule runs its own hardened status in it;
+/// - for every filter driver the effective configuration names (read by Git
+///   itself, so the same configuration files as the command),
+///   `-c filter.<name>.clean= -c filter.<name>.smudge= -c filter.<name>.process=
+///   -c filter.<name>.required=false`: Git skips an empty filter command, so no
+///   clean, smudge or long-running process filter runs;
+/// - the environment of [`hardened_git_environment`], which keeps only the
+///   three `GIT_CONFIG_*` location variables of the inherited `GIT_*` set.
+///
+/// A neutralized filter can make a transformed path whose stat changed look
+/// modified. Callers treat that as dirty, which fails closed.
+fn hardened_git_request(
+    workdir: &Path,
+    args: &[&str],
+    stdin: Option<Vec<u8>>,
+    description: String,
+) -> Result<crate::process::BoundedProcessRequest> {
+    let drivers = git_filter_drivers(workdir)?;
+    hardened_git_request_with_filters(workdir, args, stdin, description, &drivers)
+}
+
+/// The same hardening set as [`hardened_git_request`], with the effective
+/// filter-driver names already read. Callers that hold the listing's Git input
+/// receipt avoid a second `git config` subprocess this way.
+fn hardened_git_request_with_filters(
+    workdir: &Path,
+    args: &[&str],
+    stdin: Option<Vec<u8>>,
+    description: String,
+    filter_drivers: &[String],
+) -> Result<crate::process::BoundedProcessRequest> {
+    let mut hardened: Vec<std::ffi::OsString> = vec![
+        "--no-pager".into(),
+        "-c".into(),
+        "core.fsmonitor=false".into(),
+        "-c".into(),
+        "core.hooksPath=/dev/null".into(),
+        "-c".into(),
+        "submodule.recurse=false".into(),
+    ];
+    for name in filter_drivers {
+        for variable in ["clean=", "smudge=", "process=", "required=false"] {
+            hardened.push("-c".into());
+            hardened.push(format!("filter.{name}.{variable}").into());
+        }
+    }
+    hardened.extend(args.iter().map(Into::into));
+    Ok(hardened_git_process(workdir, hardened, stdin, description))
+}
+
+/// The effective filter-driver names for `workdir`, read by Git itself.
+pub(crate) fn git_filter_drivers(workdir: &Path) -> Result<Vec<String>> {
+    let entries = git_config_entries(workdir, r"^filter\..*\.(clean|smudge|process|required)$")?;
+    filter_drivers_from_keys(entries.iter().map(|(key, _)| key.as_slice()))
+}
+
+/// Driver names from `filter.<name>.<clean|smudge|process|required>` keys.
+///
+/// A driver name may itself contain dots, so the variable follows the last
+/// dot. The same keys and validation decide both the hardening set and the
+/// listing receipt's precomputed drivers.
+pub(crate) fn filter_drivers_from_keys<'a>(
+    keys: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<Vec<String>> {
+    let mut drivers = std::collections::BTreeSet::new();
+    for key in keys {
+        let Some(rest) = key.strip_prefix(b"filter.") else {
+            continue;
+        };
+        let Some(dot) = rest.iter().rposition(|byte| *byte == b'.') else {
+            continue;
+        };
+        let variable = &rest[dot + 1..];
+        if variable != b"clean".as_slice()
+            && variable != b"smudge".as_slice()
+            && variable != b"process".as_slice()
+            && variable != b"required".as_slice()
+        {
+            continue;
+        }
+        let name = std::str::from_utf8(&rest[..dot]).map_err(|_| {
+            format!(
+                "unreadable filter driver key {:?}",
+                String::from_utf8_lossy(key)
+            )
+        })?;
+        if name.is_empty() || name.contains('=') || name.contains('\n') {
+            return Err(format!("invalid filter driver name {name:?}"));
+        }
+        drivers.insert(name.to_owned());
+    }
+    Ok(drivers.into_iter().collect())
+}
+
+/// The environment of every hardened git subprocess: the inherited
+/// environment without `GIT_*` variables (no redirected `GIT_DIR` or
+/// `GIT_INDEX_FILE`, no injected `GIT_CONFIG_PARAMETERS`), except the three
+/// that choose which configuration files Git reads -- `GIT_CONFIG_GLOBAL`,
+/// `GIT_CONFIG_SYSTEM` and `GIT_CONFIG_NOSYSTEM` -- which the ignore-input
+/// receipts model as inputs, so status must read the same files they certify.
+/// Added: `GIT_OPTIONAL_LOCKS=0` (see [`background_git`]), `GIT_NO_LAZY_FETCH=1`
+/// (a partial clone must not reach the network) and `GIT_TERMINAL_PROMPT=0`.
+fn hardened_git_environment() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    hardened_git_environment_from(std::env::vars_os())
+}
+
+/// The variables every hardened git subprocess sets itself.
+const HARDENED_GIT_SETTINGS: [(&str, &str); 3] = [
+    ("GIT_OPTIONAL_LOCKS", "0"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_TERMINAL_PROMPT", "0"),
+];
+
+/// Whether a hardened git subprocess inherits the variable `name`.
+fn hardened_git_environment_keeps(name: &std::ffi::OsStr) -> bool {
+    const CONFIG_LOCATION: [&[u8]; 4] = [
+        b"GIT_CONFIG_GLOBAL",
+        b"GIT_CONFIG_SYSTEM",
+        b"GIT_CONFIG_NOSYSTEM",
+        b"GIT_CONFIG_COUNT",
+    ];
+    // Windows environment names are case-insensitive.
+    let name = name.as_encoded_bytes();
+    !name
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"GIT_"))
+        || CONFIG_LOCATION
+            .iter()
+            .any(|kept| name.eq_ignore_ascii_case(kept))
+        || {
+            let lower = name.iter().map(u8::to_ascii_lowercase).collect::<Vec<_>>();
+            [
+                b"git_config_key_".as_slice(),
+                b"git_config_value_".as_slice(),
+            ]
+            .iter()
+            .any(|prefix| {
+                lower.strip_prefix(*prefix).is_some_and(|suffix| {
+                    !suffix.is_empty() && suffix.iter().all(u8::is_ascii_digit)
+                })
+            })
+        }
+}
+
+/// Whether a git subprocess that inherits this process's environment sees
+/// the same configuration as a hardened one: no inherited variable is one the
+/// hardened environment strips, such as `GIT_DIR` or `GIT_CONFIG_PARAMETERS`.
+/// The variables hardening sets itself do not select configuration.
+fn inherited_git_environment_is_hardened() -> bool {
+    std::env::vars_os().all(|(name, _)| {
+        hardened_git_environment_keeps(&name)
+            || HARDENED_GIT_SETTINGS
+                .iter()
+                .any(|(set, _)| name.as_encoded_bytes().eq_ignore_ascii_case(set.as_bytes()))
+    })
+}
+
+fn hardened_git_environment_from(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = vars
+        .into_iter()
+        .filter(|(name, _)| hardened_git_environment_keeps(name))
+        .collect();
+    env.extend(
+        HARDENED_GIT_SETTINGS
+            .iter()
+            .map(|(name, value)| ((*name).into(), (*value).into())),
+    );
+    env
+}
+
+fn hardened_git_process(
+    workdir: &Path,
+    args: Vec<std::ffi::OsString>,
+    stdin: Option<Vec<u8>>,
+    description: String,
+) -> crate::process::BoundedProcessRequest {
+    crate::process::BoundedProcessRequest {
+        program: "git".into(),
+        args,
+        env: hardened_git_environment(),
+        clear_env: true,
+        cwd: workdir.to_path_buf(),
+        stdin,
+        timeout: GIT_WORKTREE_SCAN_TIMEOUT,
+        stdout_limit: usize::MAX,
+        stderr_limit: usize::MAX,
+        description,
+    }
+}
+
+/// Every effective configuration entry whose key matches `pattern`, in Git's
+/// order (later entries override earlier ones), read by `git config` itself
+/// under the hardened environment. `git config` runs no filter, hook or
+/// fsmonitor. libgit2 is not used here because it does not honor
+/// `GIT_CONFIG_GLOBAL` or `GIT_CONFIG_SYSTEM`.
+fn git_config_entries(workdir: &Path, pattern: &str) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let request = hardened_git_process(
+        workdir,
+        vec![
+            "-c".into(),
+            "core.fsmonitor=false".into(),
+            "-c".into(),
+            "submodule.recurse=false".into(),
+            "config".into(),
+            "-z".into(),
+            "--get-regexp".into(),
+            pattern.into(),
+        ],
+        None,
+        format!("git config in {}", workdir.display()),
+    );
+    let output = crate::process::run_bounded_process(&request, || false)?;
+    // `git config --get-regexp` exits 1 when no key matches.
+    match output.status.code() {
+        Some(0) => {}
+        Some(1) if output.stdout.is_empty() => return Ok(Vec::new()),
+        _ => {
+            return Err(format!(
+                "git config failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            ));
+        }
+    }
+    // `-z` records are `key\nvalue\0`; a key without a value has no newline.
+    Ok(output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+        .map(
+            |record| match record.iter().position(|byte| *byte == b'\n') {
+                Some(newline) => (record[..newline].to_vec(), record[newline + 1..].to_vec()),
+                None => (record.to_vec(), Vec::new()),
+            },
+        )
+        .collect())
+}
+
+/// Where `workspace_root` lies beneath the work tree of `repo`, as a
+/// work-tree-relative path that is empty for the work-tree root itself.
+pub fn workspace_prefix(repo: &Repository, workspace_root: &Path) -> Result<PathBuf> {
+    let workdir = repo.workdir().ok_or_else(|| {
+        format!(
+            "repository for {} has no working tree",
+            workspace_root.display()
+        )
+    })?;
+    let workdir = workdir.canonicalize().map_err(|err| {
+        format!(
+            "unable to resolve repository work tree {}: {err}",
+            workdir.display()
+        )
+    })?;
+    let workspace_root = workspace_root.canonicalize().map_err(|err| {
+        format!(
+            "unable to resolve workspace root {}: {err}",
+            workspace_root.display()
+        )
+    })?;
+    workspace_root
+        .strip_prefix(&workdir)
+        .map(Path::to_path_buf)
+        .map_err(|_| {
+            format!(
+                "workspace root {} is outside the repository work tree {}",
+                workspace_root.display(),
+                workdir.display()
+            )
+        })
+}
+
+/// The tree holding `commit_id`'s content at `workspace_root`.
+///
+/// `workspace_root` may be the repository work-tree root or a subdirectory of
+/// it; a subdirectory root peels to its own subtree, so every path this tree
+/// names is workspace-relative and joins with a path the live workspace names.
+pub fn workspace_subtree<'repo>(
+    repo: &'repo Repository,
+    workspace_root: &Path,
+    commit_id: Oid,
+    revision: &str,
+) -> Result<git2::Tree<'repo>> {
+    let prefix = workspace_prefix(repo, workspace_root)?;
+    let commit_tree = repo
+        .find_commit(commit_id)
+        .and_then(|commit| commit.tree())
+        .map_err(|err| format!("unable to read tree for commit {commit_id}: {err}"))?;
+    if prefix.as_os_str().is_empty() {
+        return Ok(commit_tree);
+    }
+    commit_tree
+        .get_path(&prefix)
+        .map_err(|err| {
+            format!(
+                "revision `{revision}` has no entry for workspace directory `{}`: {err}",
+                prefix.display()
+            )
+        })?
+        .to_object(repo)
+        .and_then(|object| object.peel_to_tree())
+        .map_err(|err| {
+            format!(
+                "workspace directory `{}` at revision `{revision}` is not a directory: {err}",
+                prefix.display()
+            )
+        })
+}
+
+/// One observation of a Git checkout for an engine-owned revision update
+/// (#15006). Two observations compare equal only when HEAD, the index file and
+/// every dirty path in the workspace scope (including its stat identity, so
+/// an edit to an already-dirty file changes the observation) are unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckoutObservation {
+    pub head_commit: Oid,
+    pub head_tree: Oid,
+    /// Stat identity of the index file; `None` when the repository has none.
+    pub index: Option<crate::content_digest::FileIdentity>,
+    /// Dirty paths in the workspace scope, repository-relative with `/`
+    /// separators, each with its stat identity (`None` when absent).
+    pub dirty: std::collections::BTreeMap<String, Option<crate::content_digest::FileIdentity>>,
+}
+
+/// Why a checkout cannot be observed exactly. Each variant is one stable
+/// refusal reason of the `update_to_revision` wire contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckoutRefusal {
+    /// `selective_checkout`: a skip-worktree entry, sparse checkout, or a
+    /// sparse index (whose extension libgit2 cannot read).
+    SelectiveCheckout(String),
+    /// `status_unknown`: an assume-unchanged entry, a conflict, an index or
+    /// status read failure, or a path that is not UTF-8.
+    StatusUnknown(String),
+    /// `submodule_present`: a gitlink in the workspace scope of the index.
+    SubmodulePresent(String),
+    /// `git_error`: HEAD or its tree cannot be read.
+    GitError(String),
+    /// The caller cancelled the request while the status scan ran.
+    Cancelled,
+}
+
+/// Observe the checkout of `repo` for the workspace scope `scope`
+/// (repository-relative, empty for the work-tree root). The status scan is the
+/// hardened native `git status` ([`hardened_git_request`]).
+pub fn observe_checkout(
+    repo: &Repository,
+    scope: &Path,
+    is_cancelled: impl Fn() -> bool,
+) -> std::result::Result<CheckoutObservation, CheckoutRefusal> {
+    use git2::{IndexEntryExtendedFlag, IndexEntryFlag};
+    let workdir = workdir(repo).map_err(CheckoutRefusal::GitError)?;
+    let sparse = git_config_entries(workdir, r"^(core\.sparsecheckout|index\.sparse)$")
+        .map_err(CheckoutRefusal::GitError)?;
+    // The last entry wins; a key without a value is true.
+    let mut sparse_settings = std::collections::BTreeMap::new();
+    for (key, value) in sparse {
+        // Git's booleans: true/yes/on, any nonzero integer, or no value.
+        let enabled = value.is_empty()
+            || ["true", "yes", "on"]
+                .iter()
+                .any(|word| value.eq_ignore_ascii_case(word.as_bytes()))
+            || std::str::from_utf8(&value)
+                .ok()
+                .and_then(|text| text.trim().parse::<i64>().ok())
+                .is_some_and(|number| number != 0);
+        sparse_settings.insert(key, enabled);
+    }
+    if let Some((key, _)) = sparse_settings.iter().find(|(_, enabled)| **enabled) {
+        return Err(CheckoutRefusal::SelectiveCheckout(format!(
+            "{} is true",
+            String::from_utf8_lossy(key)
+        )));
+    }
+    // The index lives in the (per-worktree) Git directory. Its identity is
+    // read from the path alone, because opening the index through libgit2
+    // already parses it, and a parse failure must be classified below.
+    let index_identity =
+        crate::analyzer::project::ignore_inputs::index_identity(&repo.path().join("index"))
+            .map_err(|error| CheckoutRefusal::StatusUnknown(format!("index stat: {error}")))?;
+    // libgit2 refuses an index with an unknown mandatory extension, both when
+    // it opens the index and when it rereads it; the sparse-index extension
+    // is `sdir`.
+    let classify = |stage: &str, error: git2::Error| {
+        let message = error.to_string();
+        if message.contains("sdir") {
+            CheckoutRefusal::SelectiveCheckout(format!("sparse index: {message}"))
+        } else {
+            CheckoutRefusal::StatusUnknown(format!("index {stage}: {message}"))
+        }
+    };
+    let mut index = repo.index().map_err(|error| classify("open", error))?;
+    index.read(true).map_err(|error| classify("read", error))?;
+    if scope.to_str().is_none() {
+        return Err(CheckoutRefusal::StatusUnknown(
+            "workspace scope is not UTF-8".into(),
+        ));
+    }
+    // Joins components with `/`; a backslash in a Unix directory name stays
+    // literal, as Git spells it.
+    let scope = crate::path_utils::workspace_relative_slash_path(scope);
+    let in_scope = |path: &[u8]| {
+        scope.is_empty()
+            || path
+                .strip_prefix(scope.as_bytes())
+                .is_some_and(|rest| rest.first() == Some(&b'/'))
+    };
+    for entry in index.iter() {
+        let path = String::from_utf8_lossy(&entry.path);
+        // A skip-worktree entry anywhere can change what is materialized
+        // without changing the tree, so it refuses even outside the scope.
+        if entry.flags_extended & IndexEntryExtendedFlag::SKIP_WORKTREE.bits() != 0 {
+            return Err(CheckoutRefusal::SelectiveCheckout(format!(
+                "skip-worktree entry {path}"
+            )));
+        }
+        if !in_scope(&entry.path) {
+            continue;
+        }
+        if entry.flags & IndexEntryFlag::VALID.bits() != 0 {
+            return Err(CheckoutRefusal::StatusUnknown(format!(
+                "assume-unchanged entry {path}"
+            )));
+        }
+        // Stage bits 12-13 are nonzero for a conflicted entry.
+        if (entry.flags >> 12) & 0x3 != 0 {
+            return Err(CheckoutRefusal::StatusUnknown(format!(
+                "conflicted entry {path}"
+            )));
+        }
+        if entry.mode == 0o160000 {
+            return Err(CheckoutRefusal::SubmodulePresent(format!("gitlink {path}")));
+        }
+        if std::str::from_utf8(&entry.path).is_err() {
+            return Err(CheckoutRefusal::StatusUnknown(format!(
+                "non-UTF-8 index path {path}"
+            )));
+        }
+    }
+    let head = repo
+        .head()
+        .and_then(|head| head.peel_to_commit())
+        .map_err(|error| CheckoutRefusal::GitError(format!("HEAD: {error}")))?;
+    let (dirty, non_utf8, _ignored) = dirty_worktree_paths_and_ignored(
+        repo,
+        (!scope.is_empty()).then_some(scope.as_str()),
+        None,
+        &is_cancelled,
+    )
+    .map_err(|error| {
+        if is_cancelled() {
+            CheckoutRefusal::Cancelled
+        } else {
+            CheckoutRefusal::StatusUnknown(format!("git status: {error}"))
+        }
+    })?;
+    if !non_utf8.is_empty() {
+        return Err(CheckoutRefusal::StatusUnknown(format!(
+            "non-UTF-8 dirty paths: {non_utf8:?}"
+        )));
+    }
+    // Files the analyzer itself writes beneath the workspace (the default
+    // `.bifrost/cache` store, a workspace-local pack catalog) are not edits.
+    let owned = crate::analyzer::project::AnalyzerOwnedPaths::new(&workdir.join(Path::new(&scope)));
+    let dirty = dirty
+        .into_iter()
+        .filter(|path| !owned.contains(&workdir.join(path)))
+        .map(|path| {
+            let identity = crate::content_digest::stat_identity(&workdir.join(&path))
+                .map_err(|error| CheckoutRefusal::StatusUnknown(format!("stat {path}: {error}")))?;
+            Ok((path, identity))
+        })
+        .collect::<std::result::Result<_, CheckoutRefusal>>()?;
+    Ok(CheckoutObservation {
+        head_commit: head.id(),
+        head_tree: head.tree_id(),
+        index: index_identity,
+        dirty,
+    })
+}
+
+/// A digest of every setting outside the tree that changes how a blob becomes
+/// the bytes Bifrost reads (#15006): the `filter.*` driver settings,
+/// `core.autocrlf`, `core.eol`, and the content of `$GIT_DIR/info/attributes`.
+/// Semantic-pack documents are added by the MCP layer, which owns them.
+pub fn git_content_config_digest(repo: &Repository) -> Result<[u8; 32]> {
+    let workdir = workdir(repo)?;
+    let settings = git_config_entries(workdir, r"^(filter\..*|core\.autocrlf|core\.eol)$")?;
+    // Later entries override earlier ones, so keep the configuration order.
+    let mut hasher =
+        crate::analyzer::canonical_hash::CanonicalHasher::new(b"bifrost.git-content-config.v2");
+    for (name, value) in &settings {
+        hasher.field("name", name);
+        hasher.field("value", value);
+    }
+    // The effective attribute files outside the tree: `core.attributesFile`
+    // (by default `$XDG_CONFIG_HOME/git/attributes`, else
+    // `~/.config/git/attributes`), and `info/attributes` in the common Git
+    // directory, which a linked worktree shares with the main checkout.
+    let global = match git_config_path(workdir, "core.attributesFile")? {
+        // Git resolves a relative value from the worktree it runs in.
+        Some(path) => Some(workdir.join(path)),
+        None => std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+            .map(|config| config.join("git").join("attributes")),
+    };
+    let info = repo.commondir().join("info").join("attributes");
+    for (label, path) in [
+        ("global-attributes", global),
+        ("info-attributes", Some(info)),
+    ] {
+        let Some(path) = path else {
+            hasher.field(label, b"unset");
+            continue;
+        };
+        hasher.field(label, path.as_os_str().as_encoded_bytes());
+        let stores = crate::cache_db::open_store_read_guard();
+        if stores.is_open_store_file(&path) {
+            return Err(format!(
+                "refusing to read open cache store file {}",
+                path.display()
+            ));
+        }
+        match crate::content_digest::open_regular_file(&path) {
+            Ok(mut file) => {
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut file, &mut bytes)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                drop(file);
+                drop(stores);
+                hasher.field("bytes", &bytes);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                hasher.field("absent", &[]);
+            }
+            // A FIFO or directory at the path: Git cannot read attributes from
+            // it either, and opening it must not block.
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                hasher.field("not-regular", &[]);
+            }
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        }
+    }
+    Ok(hasher.finish())
+}
+
+/// The value of path-typed configuration `key` as Git expands it (`~`), or
+/// `None` when unset, read under the hardened environment.
+fn git_config_path(workdir: &Path, key: &str) -> Result<Option<PathBuf>> {
+    let request = hardened_git_process(
+        workdir,
+        vec![
+            "-c".into(),
+            "core.fsmonitor=false".into(),
+            "-c".into(),
+            "submodule.recurse=false".into(),
+            "config".into(),
+            "--type=path".into(),
+            "--get".into(),
+            key.into(),
+        ],
+        None,
+        format!("git config {key} in {}", workdir.display()),
+    );
+    let output = crate::process::run_bounded_process(&request, || false)?;
+    match output.status.code() {
+        Some(0) => {
+            let mut value = output.stdout;
+            if value.last() == Some(&b'\n') {
+                value.pop();
+            }
+            Ok(Some(bytes_to_path(&value)))
+        }
+        Some(1) if output.stdout.is_empty() => Ok(None),
+        _ => Err(format!(
+            "git config {key} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )),
+    }
+}
+
+fn normalize_crlf_to_lf(bytes: &[u8]) -> Vec<u8> {
+    let mut normalized = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
+            normalized.push(b'\n');
+            index += 2;
+        } else {
+            normalized.push(bytes[index]);
+            index += 1;
+        }
+    }
+    normalized
+}
+
+/// Why recorded inputs do not match a commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordedInputMismatch {
+    /// An input's recorded blob is not what the commit (or, outside the tree,
+    /// the current disk) says it should be, or an absent candidate exists.
+    Differs(String),
+    /// The comparison could not be completed.
+    Failed(String),
+}
+
+/// Compare every input a generation recorded with the commit tree `tree`
+/// (#15006). `present` holds repository-relative paths with the blob of the
+/// bytes the generation read; `absent` holds repository-relative candidates
+/// it probed and found absent. The caller has already observed a clean
+/// status at that commit, so for a tracked path the current visible bytes are
+/// Git's checkout of the tree blob.
+///
+/// Expected blob per input:
+/// - tracked, untransformed regular file: the tree blob, or, when a
+///   line-ending conversion makes the visible bytes differ, the hash of the
+///   current visible bytes;
+/// - tracked, transformed (`filter`, `ident`, `working-tree-encoding`): the
+///   hash of the current visible bytes, since one blob can have several
+///   visible forms;
+/// - tracked symlink: the link text must be the tree blob, and the recorded
+///   blob must be the hash of the target's current bytes;
+/// - not in the tree (an ignored configuration file, an untracked admitted
+///   file): the hash of its current bytes.
+///
+/// Absent candidates must still be absent.
+pub fn verify_recorded_inputs(
+    repo: &Repository,
+    tree: Oid,
+    present: &[(String, Oid)],
+    absent: &[String],
+    is_cancelled: impl Fn() -> bool,
+) -> std::result::Result<(), RecordedInputMismatch> {
+    use RecordedInputMismatch::{Differs, Failed};
+    let workdir = workdir(repo).map_err(Failed)?;
+    let tree = repo
+        .find_tree(tree)
+        .map_err(|error| Failed(format!("tree {tree}: {error}")))?;
+    let tracked: Vec<String> = present
+        .iter()
+        .filter(|(path, _)| tree.get_path(Path::new(path)).is_ok())
+        .map(|(path, _)| path.clone())
+        .collect();
+    let tracked: Vec<&str> = tracked.iter().map(String::as_str).collect();
+    let transformed =
+        content_transformed_paths(workdir, &tracked, &is_cancelled).map_err(Failed)?;
+    let blob_sizes = canonical_blob_sizes(
+        repo,
+        present
+            .iter()
+            .filter_map(|(path, _)| tree.get_path(Path::new(path)).ok().map(|entry| entry.id())),
+    );
+    // Opened non-blocking and only as a regular file: a recorded input that
+    // became a FIFO must not hang the capture, which can hold the session
+    // write lock.
+    let current_bytes =
+        |path: &str| -> std::result::Result<Option<Vec<u8>>, RecordedInputMismatch> {
+            let absolute = workdir.join(path);
+            let stores = crate::cache_db::open_store_read_guard();
+            if stores.is_open_store_file(&absolute) {
+                return Err(Failed(format!(
+                    "refusing to read open cache store file {}",
+                    absolute.display()
+                )));
+            }
+            let mut file = match crate::content_digest::open_regular_file(&absolute) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                    return Err(Differs(format!("{path} is not a regular file")));
+                }
+                Err(error) => return Err(Failed(format!("open {path}: {error}"))),
+            };
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut bytes)
+                .map_err(|error| Failed(format!("read {path}: {error}")))?;
+            drop(file);
+            drop(stores);
+            Ok(Some(bytes))
+        };
+    let current = |path: &str| -> std::result::Result<Option<Oid>, RecordedInputMismatch> {
+        current_bytes(path)?
+            .map(|bytes| {
+                Oid::hash_object(ObjectType::Blob, &bytes)
+                    .map_err(|error| Failed(error.to_string()))
+            })
+            .transpose()
+    };
+    for (path, recorded) in present {
+        if is_cancelled() {
+            return Err(Failed("cancelled".into()));
+        }
+        let entry = tree.get_path(Path::new(path)).ok();
+        let matches = match entry {
+            Some(entry) if entry.filemode() == 0o120000 => {
+                let link = std::fs::read_link(workdir.join(path))
+                    .map_err(|error| Differs(format!("symlink {path}: {error}")))?;
+                let text = Oid::hash_object(
+                    ObjectType::Blob,
+                    &git_symlink_target_bytes(&link).map_err(Failed)?,
+                )
+                .map_err(|error| Failed(error.to_string()))?;
+                text == entry.id() && current(path)? == Some(*recorded)
+            }
+            Some(entry) if entry.kind() == Some(ObjectType::Blob) => {
+                // The tree blob stands for the visible bytes only when no
+                // transform applies and the visible size is the blob size: a
+                // line-ending conversion changes the size, while text
+                // normalization can keep the status clean.
+                if transformed.contains(path) {
+                    current(path)? == Some(*recorded)
+                } else {
+                    let canonical_size = blob_sizes.get(&entry.id()).copied().flatten();
+                    let disk_size = std::fs::metadata(workdir.join(path)).ok().map(|m| m.len());
+                    if canonical_size.is_some() && canonical_size == disk_size {
+                        entry.id() == *recorded
+                    } else if let Some(disk_bytes) = current_bytes(path)? {
+                        let disk_oid = Oid::hash_object(ObjectType::Blob, &disk_bytes)
+                            .map_err(|error| Failed(error.to_string()))?;
+                        let blob = repo
+                            .find_blob(entry.id())
+                            .map_err(|error| Failed(error.to_string()))?;
+                        disk_oid == *recorded
+                            && normalize_crlf_to_lf(&disk_bytes)
+                                == normalize_crlf_to_lf(blob.content())
+                    } else {
+                        false
+                    }
+                }
+            }
+            Some(entry) => {
+                return Err(Differs(format!(
+                    "{path} is a {:?} in the commit",
+                    entry.kind()
+                )));
+            }
+            None => current(path)? == Some(*recorded),
+        };
+        if !matches {
+            return Err(Differs(format!("{path}: recorded blob {recorded}")));
+        }
+    }
+    for path in absent {
+        match std::fs::symlink_metadata(workdir.join(path)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Err(Differs(format!("absent candidate {path} exists"))),
+            Err(error) => return Err(Failed(format!("stat {path}: {error}"))),
+        }
+    }
+    Ok(())
+}
+
+/// Why diffing two revision trees in workspace scope cannot proceed safely
+/// (#15006).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevisionDiffRefusal {
+    /// `submodule_present`: a gitlink (mode 160000) appeared in the diff in
+    /// workspace scope.
+    SubmodulePresent(String),
+    /// `configuration_changed`: a `.gitattributes` file changed in workspace
+    /// scope or any ancestor directory up to the repository root.
+    ConfigurationChanged(String),
+    /// `status_unknown`: a changed path in scope is not valid UTF-8.
+    StatusUnknown(String),
+    /// `git_error`: libgit2 failed to read a tree or compute the diff.
+    GitError(String),
+}
+
+/// Compute workspace-relative paths changed between `from_tree` and `to_tree`
+/// within `scope` (repository-relative, empty for the repository root), taking
+/// additions, modifications, deletions, and both sides of renames.
+///
+/// Refuses `ConfigurationChanged` if any `.gitattributes` file changed in
+/// `scope` or in any ancestor directory of `scope` up to the repository root;
+/// refuses `SubmodulePresent` if any diff entry in `scope` is a gitlink;
+/// refuses `StatusUnknown` if any path in `scope` is not valid UTF-8.
+pub fn diff_revision_trees_in_scope(
+    repo: &Repository,
+    from_tree: Oid,
+    to_tree: Oid,
+    scope: &Path,
+) -> std::result::Result<std::collections::BTreeSet<PathBuf>, RevisionDiffRefusal> {
+    if scope.to_str().is_none() {
+        return Err(RevisionDiffRefusal::StatusUnknown(
+            "workspace scope is not UTF-8".into(),
+        ));
+    }
+    let scope_slash = crate::path_utils::workspace_relative_slash_path(scope);
+    let mut ancestor_attributes: Vec<String> = vec![".gitattributes".to_owned()];
+    if !scope_slash.is_empty() {
+        let mut prefix = String::new();
+        for segment in scope_slash.split('/') {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(segment);
+            ancestor_attributes.push(format!("{prefix}/.gitattributes"));
+        }
+    }
+
+    let from = repo.find_tree(from_tree).map_err(|error| {
+        RevisionDiffRefusal::GitError(format!("from tree {from_tree}: {error}"))
+    })?;
+    let to = repo
+        .find_tree(to_tree)
+        .map_err(|error| RevisionDiffRefusal::GitError(format!("to tree {to_tree}: {error}")))?;
+    let diff = repo
+        .diff_tree_to_tree(Some(&from), Some(&to), None)
+        .map_err(|error| RevisionDiffRefusal::GitError(format!("diff_tree_to_tree: {error}")))?;
+
+    let mut changed = std::collections::BTreeSet::new();
+    for delta in diff.deltas() {
+        for file in [delta.old_file(), delta.new_file()] {
+            let Some(bytes) = file.path_bytes() else {
+                continue;
+            };
+            if bytes.is_empty() {
+                continue;
+            }
+            if ancestor_attributes
+                .iter()
+                .any(|attr| attr.as_bytes() == bytes)
+            {
+                return Err(RevisionDiffRefusal::ConfigurationChanged(format!(
+                    "ancestor attributes changed: {}",
+                    String::from_utf8_lossy(bytes)
+                )));
+            }
+            let relative_bytes = if scope_slash.is_empty() {
+                bytes
+            } else if let Some(rest) = bytes
+                .strip_prefix(scope_slash.as_bytes())
+                .and_then(|rest| rest.strip_prefix(b"/"))
+            {
+                rest
+            } else {
+                continue;
+            };
+            if relative_bytes == b".gitattributes" || relative_bytes.ends_with(b"/.gitattributes") {
+                return Err(RevisionDiffRefusal::ConfigurationChanged(format!(
+                    "attributes changed in workspace scope: {}",
+                    String::from_utf8_lossy(bytes)
+                )));
+            }
+            if file.mode() == git2::FileMode::Commit {
+                return Err(RevisionDiffRefusal::SubmodulePresent(format!(
+                    "gitlink changed in workspace scope: {}",
+                    String::from_utf8_lossy(bytes)
+                )));
+            }
+            let relative_str = std::str::from_utf8(relative_bytes).map_err(|_| {
+                RevisionDiffRefusal::StatusUnknown(format!(
+                    "non-UTF-8 diff path in workspace scope: {}",
+                    String::from_utf8_lossy(bytes)
+                ))
+            })?;
+            changed.insert(PathBuf::from(relative_str));
+        }
+    }
+    Ok(changed)
+}
+
+/// Compute the visible-byte SHA-256 digest of every tracked regular file in
+/// `scope` to which Git applies a content transformation (`filter`,
+/// `eol`/`text`, `ident`, or `working-tree-encoding`).
+///
+/// For repositories without transformed paths, returns an empty map without
+/// reading file bodies.
+pub fn transformed_path_visible_digests(
+    repo: &Repository,
+    scope: &Path,
+    is_cancelled: impl Fn() -> bool,
+) -> std::result::Result<std::collections::BTreeMap<PathBuf, [u8; 32]>, CheckoutRefusal> {
+    let workdir = workdir(repo).map_err(CheckoutRefusal::GitError)?;
+    if scope.to_str().is_none() {
+        return Err(CheckoutRefusal::StatusUnknown(
+            "workspace scope is not UTF-8".into(),
+        ));
+    }
+    let scope_slash = crate::path_utils::workspace_relative_slash_path(scope);
+    let classify = |stage: &str, error: git2::Error| {
+        let message = error.to_string();
+        if message.contains("sdir") {
+            CheckoutRefusal::SelectiveCheckout(format!("sparse index: {message}"))
+        } else {
+            CheckoutRefusal::StatusUnknown(format!("index {stage}: {message}"))
+        }
+    };
+    let mut index = repo.index().map_err(|error| classify("open", error))?;
+    index.read(true).map_err(|error| classify("read", error))?;
+
+    let mut tracked_repo_paths: Vec<String> = Vec::new();
+    for entry in index.iter() {
+        if entry.mode == 0o160000 || entry.mode == 0o120000 {
+            continue;
+        }
+        let in_scope = scope_slash.is_empty()
+            || entry
+                .path
+                .strip_prefix(scope_slash.as_bytes())
+                .is_some_and(|rest| rest.first() == Some(&b'/'));
+        if !in_scope {
+            continue;
+        }
+        let path_str = std::str::from_utf8(&entry.path).map_err(|_| {
+            CheckoutRefusal::StatusUnknown(format!(
+                "non-UTF-8 index path: {}",
+                String::from_utf8_lossy(&entry.path)
+            ))
+        })?;
+        tracked_repo_paths.push(path_str.to_owned());
+    }
+    if tracked_repo_paths.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let refs: Vec<&str> = tracked_repo_paths.iter().map(String::as_str).collect();
+    let transformed =
+        content_transformed_paths(workdir, &refs, &is_cancelled).map_err(|error| {
+            if is_cancelled() {
+                CheckoutRefusal::Cancelled
+            } else {
+                CheckoutRefusal::StatusUnknown(format!("check-attr: {error}"))
+            }
+        })?;
+    if transformed.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+
+    let mut digests = std::collections::BTreeMap::new();
+    for repo_path in transformed {
+        if is_cancelled() {
+            return Err(CheckoutRefusal::Cancelled);
+        }
+        let ws_rel = if scope_slash.is_empty() {
+            PathBuf::from(&repo_path)
+        } else if let Some(rest) = repo_path
+            .strip_prefix(&scope_slash)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            PathBuf::from(rest)
+        } else {
+            continue;
+        };
+        let absolute = workdir.join(&repo_path);
+        let stores = crate::cache_db::open_store_read_guard();
+        if stores.is_open_store_file(&absolute) {
+            return Err(CheckoutRefusal::StatusUnknown(format!(
+                "refusing to read open cache store file {}",
+                absolute.display()
+            )));
+        }
+        let mut hasher = crate::analyzer::canonical_hash::CanonicalHasher::new(
+            b"bifrost.transformed-visible.v1",
+        );
+        match crate::content_digest::open_regular_file(&absolute) {
+            Ok(mut file) => {
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut file, &mut bytes).map_err(|error| {
+                    CheckoutRefusal::StatusUnknown(format!("read {repo_path}: {error}"))
+                })?;
+                drop(file);
+                drop(stores);
+                hasher.field("present", &bytes);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                drop(stores);
+                hasher.field("absent", &[]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+                drop(stores);
+                hasher.field("not-regular", &[]);
+            }
+            Err(error) => {
+                drop(stores);
+                return Err(CheckoutRefusal::StatusUnknown(format!(
+                    "open {repo_path}: {error}"
+                )));
+            }
+        }
+        digests.insert(ws_rel, hasher.finish());
+    }
+    Ok(digests)
+}
+
+/// Classification of the resolved target of a tracked symlink (#15006).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackedSymlinkTargetKind {
+    Absent,
+    RegularFile,
+    Directory,
+    Other,
+}
+
+/// Observed state of one tracked symlink and the target it resolves to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackedSymlinkTargetObservation {
+    pub link_target: Vec<u8>,
+    pub target_kind: TrackedSymlinkTargetKind,
+    pub target_identity: Option<crate::content_digest::FileIdentity>,
+}
+
+/// Observe every tracked symlink (index mode `120000`) inside `scope`, whether
+/// its target is admitted, ignored, a directory, or dangling.
+pub fn tracked_symlink_observations_in_scope(
+    repo: &Repository,
+    scope: &Path,
+) -> std::result::Result<
+    std::collections::BTreeMap<PathBuf, TrackedSymlinkTargetObservation>,
+    CheckoutRefusal,
+> {
+    let workdir = workdir(repo).map_err(CheckoutRefusal::GitError)?;
+    if scope.to_str().is_none() {
+        return Err(CheckoutRefusal::StatusUnknown(
+            "workspace scope is not UTF-8".into(),
+        ));
+    }
+    let scope_slash = crate::path_utils::workspace_relative_slash_path(scope);
+    let classify = |stage: &str, error: git2::Error| {
+        let message = error.to_string();
+        if message.contains("sdir") {
+            CheckoutRefusal::SelectiveCheckout(format!("sparse index: {message}"))
+        } else {
+            CheckoutRefusal::StatusUnknown(format!("index {stage}: {message}"))
+        }
+    };
+    let mut index = repo.index().map_err(|error| classify("open", error))?;
+    index.read(true).map_err(|error| classify("read", error))?;
+
+    let mut observations = std::collections::BTreeMap::new();
+    for entry in index.iter() {
+        if entry.mode != 0o120000 {
+            continue;
+        }
+        let rel_bytes = if scope_slash.is_empty() {
+            entry.path.as_slice()
+        } else if let Some(rest) = entry
+            .path
+            .strip_prefix(scope_slash.as_bytes())
+            .and_then(|rest| rest.strip_prefix(b"/"))
+        {
+            rest
+        } else {
+            continue;
+        };
+        let repo_rel = std::str::from_utf8(&entry.path).map_err(|_| {
+            CheckoutRefusal::StatusUnknown(format!(
+                "non-UTF-8 symlink path: {}",
+                String::from_utf8_lossy(&entry.path)
+            ))
+        })?;
+        let ws_rel = std::str::from_utf8(rel_bytes).map_err(|_| {
+            CheckoutRefusal::StatusUnknown(format!(
+                "non-UTF-8 symlink path: {}",
+                String::from_utf8_lossy(rel_bytes)
+            ))
+        })?;
+        let abs = workdir.join(repo_rel);
+        let link_target = match std::fs::read_link(&abs) {
+            Ok(target) => git_symlink_target_bytes(&target).map_err(|error| {
+                CheckoutRefusal::StatusUnknown(format!("symlink {repo_rel}: {error}"))
+            })?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => {
+                // Non-symlink replacement (e.g. regular file on disk) or IO error.
+                if std::fs::symlink_metadata(&abs).is_ok() {
+                    Vec::new()
+                } else {
+                    return Err(CheckoutRefusal::StatusUnknown(format!(
+                        "read_link {repo_rel}: {error}"
+                    )));
+                }
+            }
+        };
+        let (target_kind, target_identity) = match std::fs::metadata(&abs) {
+            Ok(meta) => {
+                let kind = if meta.is_file() {
+                    TrackedSymlinkTargetKind::RegularFile
+                } else if meta.is_dir() {
+                    TrackedSymlinkTargetKind::Directory
+                } else {
+                    TrackedSymlinkTargetKind::Other
+                };
+                let identity = crate::content_digest::stat_identity(&abs).map_err(|error| {
+                    CheckoutRefusal::StatusUnknown(format!(
+                        "stat symlink target {repo_rel}: {error}"
+                    ))
+                })?;
+                (kind, identity)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                (TrackedSymlinkTargetKind::Absent, None)
+            }
+            Err(error) => {
+                return Err(CheckoutRefusal::StatusUnknown(format!(
+                    "metadata symlink target {repo_rel}: {error}"
+                )));
+            }
+        };
+        observations.insert(
+            PathBuf::from(ws_rel),
+            TrackedSymlinkTargetObservation {
+                link_target,
+                target_kind,
+                target_identity,
+            },
+        );
+    }
+    Ok(observations)
+}
+
 /// `None` when the entry is a live cache store file, which has no blob identity.
 pub fn resolve_index_entry_oid(workdir: &Path, entry: &IndexEntry) -> Result<Option<Oid>> {
     let rel = index_path_to_string(entry)?;
@@ -2033,13 +3615,15 @@ fn dirty_worktree_paths_with_non_utf8(
     repo: &Repository,
     subtree: Option<&str>,
 ) -> Result<(HashSet<String>, Vec<std::path::PathBuf>)> {
-    let (dirty, invalid, _) = dirty_worktree_paths_and_ignored(repo, subtree)?;
+    let (dirty, invalid, _) = dirty_worktree_paths_and_ignored(repo, subtree, None, || false)?;
     Ok((dirty, invalid))
 }
 
 fn dirty_worktree_paths_and_ignored(
     repo: &Repository,
     subtree: Option<&str>,
+    pre_inputs: Option<&crate::analyzer::project::ignore_inputs::GitPreInputs>,
+    is_cancelled: impl Fn() -> bool,
 ) -> Result<(HashSet<String>, Vec<PathBuf>, Vec<PathBuf>)> {
     let _scope = crate::profiling::scope("gitblob::dirty_worktree_paths");
     let workdir = workdir(repo)?;
@@ -2047,42 +3631,51 @@ fn dirty_worktree_paths_and_ignored(
     // one entry at a time. Native Git uses its optimized index and filesystem
     // checks for the same dirty overlay. This matters for repositories such as
     // Firefox, where the libgit2 scan exceeded the MCP request budget.
-    let mut args: Vec<std::ffi::OsString> =
-        ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
-            .into_iter()
-            .map(Into::into)
-            .collect();
+    let mut args = vec![
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--ignore-submodules=all",
+    ];
     if crate::analyzer::project::ignore_inputs::supports_matching(workdir) {
-        args.push("--ignored=matching".into());
+        args.push("--ignored=matching");
     }
-    if let Some(subtree) = subtree {
-        // Porcelain paths stay relative to the working directory root, so the
-        // pathspec changes only which part of the tree Git walks. `:(literal)`
-        // keeps a directory name containing `*`, `?`, `[`, or a leading `:`
-        // from being read as pathspec magic.
-        args.push("--".into());
-        args.push(format!(":(literal){subtree}").into());
+    // Porcelain paths stay relative to the working directory root, so the
+    // pathspec changes only which part of the tree Git walks. `:(literal)`
+    // keeps a directory name containing `*`, `?`, `[`, or a leading `:`
+    // from being read as pathspec magic.
+    let literal_subtree = subtree.map(|subtree| format!(":(literal){subtree}"));
+    if let Some(subtree) = literal_subtree.as_deref() {
+        args.push("--");
+        args.push(subtree);
     }
-    // A regular file read can block in a worktree's filesystem provider. GC
-    // joins its worker on workspace shutdown, so an unbounded status child
-    // previously prevented the workspace from closing. The shared runner
-    // terminates and reaps the child and its descendants on timeout. Preserve
-    // the complete porcelain stream; no output is silently truncated.
-    let output = crate::process::run_bounded_process(
-        &crate::process::BoundedProcessRequest {
-            program: "git".into(),
-            args,
-            env: vec![("GIT_OPTIONAL_LOCKS".into(), "0".into())],
-            clear_env: false,
-            cwd: workdir.to_path_buf(),
-            stdin: None,
-            timeout: Duration::from_secs(30),
-            stdout_limit: usize::MAX,
-            stderr_limit: usize::MAX,
-            description: format!("git status in {}", workdir.display()),
-        },
-        || false,
-    )?;
+    // A regular file read can block in a worktree's filesystem provider. The
+    // shared runner terminates and reaps the child and its descendants on
+    // GIT_WORKTREE_SCAN_TIMEOUT. Preserve the complete porcelain stream; no
+    // output is silently truncated. The request is hardened against filter,
+    // hook and fsmonitor execution.
+    let description = format!("git status in {}", workdir.display());
+    // A receipt's drivers may come from an earlier capture. Re-prove its
+    // config inputs just before the spawn, so a driver added since then is
+    // still neutralized; this leaves the same window as reading the config
+    // here. The receipt read its config under the inherited environment, so
+    // it names this status's drivers only when that environment carries no
+    // variable hardening strips (an inherited `GIT_DIR` names another
+    // repository's config). Any doubt, or a failed stat, takes the reading
+    // path.
+    let receipt_drivers = pre_inputs
+        .filter(|pre_inputs| {
+            inherited_git_environment_is_hardened() && matches!(pre_inputs.inputs.valid(), Ok(true))
+        })
+        .map(|pre_inputs| pre_inputs.filter_drivers.as_slice());
+    let request = match receipt_drivers {
+        Some(drivers) => {
+            hardened_git_request_with_filters(workdir, &args, None, description, drivers)?
+        }
+        None => hardened_git_request(workdir, &args, None, description)?,
+    };
+    let output = crate::process::run_bounded_process(&request, is_cancelled)?;
     if !output.status.success() {
         return Err(format!(
             "git status failed: {}",
@@ -2146,6 +3739,50 @@ fn hash_working_file(workdir: &Path, rel: &str) -> Result<Option<Oid>> {
     working_tree_file_oid(&workdir.join(rel))
 }
 
+/// Hash an open byte stream as a Git blob. The caller supplies its length from
+/// the same open handle. A short read or growth past that length is an error.
+pub fn hash_blob_reader(
+    mut reader: impl Read,
+    len: u64,
+    cancellation: Option<&crate::CancellationToken>,
+) -> io::Result<Oid> {
+    // Ordinary SHA-1 yields the same OID as libgit2 for every non-colliding blob.
+    let mut hash = Sha1::new();
+    hash.update(format!("blob {len}\0"));
+    let mut buffer = [0; 32 * 1024];
+    let mut remaining = len;
+    loop {
+        if optional_is_cancelled(cancellation) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "blob hashing cancelled",
+            ));
+        }
+        let count = match reader.read(&mut buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            break;
+        }
+        let Some(after_read) = remaining.checked_sub(count as u64) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "blob grew while hashing",
+            ));
+        };
+        remaining = after_read;
+        hash.update(&buffer[..count]);
+    }
+    if remaining != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "blob shrank while hashing",
+        ));
+    }
+    Ok(Oid::from_bytes(&hash.finalize()).expect("SHA-1 digest is a Git OID"))
+}
+
 /// Hash one working-tree file as a Git blob without resolving it through an index.
 ///
 /// Every by-path read of a working-tree file goes through here. Hashing opens
@@ -2173,6 +3810,24 @@ pub fn working_tree_file_oid(path: &Path) -> Result<Option<Oid>> {
     // hash_file has closed its descriptor before registration can proceed.
     drop(stores);
     oid
+}
+
+/// Hash one working-tree file beneath `root` as a Git blob through the
+/// contained opener, streaming in bounded memory and skipping any live cache
+/// store registered in this process (#13703).
+pub fn contained_working_tree_file_oid(root: &Path, rel_path: &Path) -> io::Result<Option<Oid>> {
+    let checkout = crate::contained_read::ContainedRoot::open(root)?;
+    let stores = crate::cache_db::open_store_read_guard();
+    let metadata = checkout.metadata(rel_path)?;
+    if stores.is_open_store_contained(&checkout, rel_path, &metadata) {
+        return Ok(None);
+    }
+    let handle = checkout.open_file(rel_path)?;
+    let len = handle.metadata()?.len();
+    let oid = hash_blob_reader(handle, len, None)?;
+    // hash_blob_reader has closed `handle` before registration can proceed.
+    drop(stores);
+    Ok(Some(oid))
 }
 
 #[cfg(test)]
@@ -2244,6 +3899,596 @@ mod tests {
     use super::test_repo::{commit_all, commit_paths, init_repo};
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
+
+    /// Repository attributes choose filter drivers that host configuration
+    /// defines as commands. The control proves that a plain `git status` on
+    /// this repository runs both a clean filter and a long-running process
+    /// filter; the hardened status and attribute classification must run
+    /// neither.
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#15006: native git status could run a filter command that repository attributes select"
+    )]
+    fn hardened_git_runs_no_filter_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let markers = tempfile::tempdir().unwrap();
+        let clean_marker = markers.path().join("clean-ran");
+        let process_marker = markers.path().join("process-ran");
+        let repo = init_repo(&root);
+        // Captured before the drivers exist, as a cached listing receipt can be.
+        let stale = crate::analyzer::project::ignore_inputs::git_pre_inputs(&root).unwrap();
+        // Host config may define other drivers, such as git-lfs's.
+        assert!(
+            !stale
+                .filter_drivers
+                .iter()
+                .any(|name| name == "mark" || name == "long"),
+            "{:?}",
+            stale.filter_drivers
+        );
+        {
+            let mut config = repo.config().unwrap();
+            config
+                .set_str(
+                    "filter.mark.clean",
+                    &format!("touch '{}'; cat", clean_marker.display()),
+                )
+                .unwrap();
+            config
+                .set_str(
+                    "filter.long.process",
+                    &format!("touch '{}'", process_marker.display()),
+                )
+                .unwrap();
+        }
+        std::fs::write(
+            root.join(".gitattributes"),
+            "*.txt filter=mark\n*.dat filter=long\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("a.txt"), "hello\n").unwrap();
+        std::fs::write(root.join("b.dat"), "data\n").unwrap();
+        // libgit2 runs no external filter command, so the commit itself
+        // leaves no marker.
+        commit_all(&repo, "init");
+        assert!(!clean_marker.exists() && !process_marker.exists());
+        // A stat that no longer matches the index makes Git re-hash the
+        // content through the path's filter.
+        let later =
+            filetime::FileTime::from_unix_time(filetime::FileTime::now().unix_seconds() + 10, 0);
+        for path in ["a.txt", "b.dat"] {
+            filetime::set_file_mtime(root.join(path), later).unwrap();
+        }
+
+        let control = std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(
+            clean_marker.exists() && process_marker.exists(),
+            "control: plain git status must run both filters, or this test proves nothing: {control:?}"
+        );
+        std::fs::remove_file(&clean_marker).unwrap();
+        std::fs::remove_file(&process_marker).unwrap();
+
+        // The stale receipt names neither driver; status must notice the changed
+        // config and neutralize the drivers it now defines.
+        dirty_worktree_paths_and_ignored(&repo, None, Some(&stale), || false).unwrap();
+        assert!(
+            !clean_marker.exists() && !process_marker.exists(),
+            "hardened git ran a filter command added after the receipt's capture"
+        );
+        dirty_worktree_paths_and_ignored(&repo, None, None, || false).unwrap();
+        let transformed =
+            content_transformed_paths(&root, &["a.txt", "b.dat", ".gitattributes"], || false)
+                .unwrap();
+        assert_eq!(
+            transformed,
+            HashSet::from(["a.txt".to_owned(), "b.dat".to_owned()])
+        );
+        assert!(
+            !clean_marker.exists() && !process_marker.exists(),
+            "hardened git ran a filter command"
+        );
+    }
+
+    /// A submodule's own configuration can define a filter driver that the
+    /// parent's enumeration never sees. The control proves that a plain
+    /// parent `git status` descends into the submodule and runs that filter;
+    /// the hardened parent status must not descend, and the hardened status a
+    /// listing runs inside the submodule must neutralize the submodule's own
+    /// drivers.
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#15006: native git status descended into a submodule and ran its filter command")]
+    fn hardened_git_runs_no_submodule_filter_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let markers = tempfile::tempdir().unwrap();
+        let marker = markers.path().join("submodule-clean-ran");
+        let parent = init_repo(&root);
+        let child_root = root.join("sub");
+        std::fs::create_dir(&child_root).unwrap();
+        let child = init_repo(&child_root);
+        child
+            .config()
+            .unwrap()
+            .set_str(
+                "filter.sub.clean",
+                &format!("touch '{}'; cat", marker.display()),
+            )
+            .unwrap();
+        std::fs::write(child_root.join(".gitattributes"), "*.txt filter=sub\n").unwrap();
+        std::fs::write(child_root.join("c.txt"), "child\n").unwrap();
+        let child_head = commit_all(&child, "child");
+        let mut index = parent.index().unwrap();
+        index
+            .add(&IndexEntry {
+                ctime: git2::IndexTime::new(0, 0),
+                mtime: git2::IndexTime::new(0, 0),
+                dev: 0,
+                ino: 0,
+                mode: 0o160000,
+                uid: 0,
+                gid: 0,
+                file_size: 0,
+                id: child_head,
+                flags: 0,
+                flags_extended: 0,
+                path: b"sub".to_vec(),
+            })
+            .unwrap();
+        index.write().unwrap();
+        let tree = parent.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = git2::Signature::now("T", "t@example.com").unwrap();
+        parent
+            .commit(Some("HEAD"), &signature, &signature, "parent", &tree, &[])
+            .unwrap();
+        let later =
+            filetime::FileTime::from_unix_time(filetime::FileTime::now().unix_seconds() + 10, 0);
+        filetime::set_file_mtime(child_root.join("c.txt"), later).unwrap();
+        assert!(!marker.exists());
+
+        let control = std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(
+            marker.exists(),
+            "control: plain parent git status must run the submodule's filter, or this test proves nothing: {control:?}"
+        );
+        std::fs::remove_file(&marker).unwrap();
+
+        dirty_worktree_paths_and_ignored(&parent, None, None, || false).unwrap();
+        dirty_worktree_paths_and_ignored(&child, None, None, || false).unwrap();
+        assert!(
+            !marker.exists(),
+            "hardened git ran a submodule filter command"
+        );
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "git {args:?}: {output:?}");
+    }
+
+    /// A sparse index whose sparse settings were turned off is still a
+    /// selective checkout: whether libgit2 refuses its `sdir` extension (when
+    /// opening or rereading the index; both classify) or reads its collapsed
+    /// skip-worktree directory entries, the observation must refuse it as
+    /// `selective_checkout`, never as a Git error or a clean checkout.
+    #[test]
+    fn sparse_index_without_sparse_settings_is_a_selective_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = init_repo(&root);
+        std::fs::create_dir(root.join("kept")).unwrap();
+        std::fs::create_dir(root.join("dropped")).unwrap();
+        std::fs::write(root.join("kept/a.txt"), "a\n").unwrap();
+        std::fs::write(root.join("dropped/b.txt"), "b\n").unwrap();
+        commit_all(&repo, "init");
+        git(
+            &root,
+            &["sparse-checkout", "init", "--cone", "--sparse-index"],
+        );
+        git(&root, &["sparse-checkout", "set", "kept"]);
+        git(&root, &["config", "core.sparseCheckout", "false"]);
+        git(&root, &["config", "index.sparse", "false"]);
+        let repo = Repository::open(&root).unwrap();
+        let refusal = observe_checkout(&repo, Path::new(""), || false).unwrap_err();
+        assert!(
+            matches!(refusal, CheckoutRefusal::SelectiveCheckout(_)),
+            "{refusal:?}"
+        );
+    }
+
+    /// Verification must not let the tree blob stand for visible bytes that
+    /// differ from it. Git usually reports an LF-to-CRLF rewrite as modified
+    /// by its size, but an index entry without a recorded size (fresh after a
+    /// read-tree) is re-hashed through text normalization and stays clean. So
+    /// an input recorded with the LF blob's OID must fail verification against
+    /// a CRLF file whatever the status says.
+    #[test]
+    fn normalized_line_endings_do_not_verify_a_stale_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = init_repo(&root);
+        std::fs::write(root.join(".gitattributes"), "*.txt text\n").unwrap();
+        std::fs::write(root.join("a.txt"), "a\nb\n").unwrap();
+        commit_all(&repo, "init");
+        let tree = repo.head().unwrap().peel_to_tree().unwrap().id();
+        let lf = Oid::hash_object(ObjectType::Blob, b"a\nb\n").unwrap();
+        let inputs = [("a.txt".to_owned(), lf)];
+        assert_eq!(
+            verify_recorded_inputs(&repo, tree, &inputs, &[], || false),
+            Ok(())
+        );
+
+        std::fs::write(root.join("a.txt"), "a\r\nb\r\n").unwrap();
+        assert!(matches!(
+            verify_recorded_inputs(&repo, tree, &inputs, &[], || false),
+            Err(RecordedInputMismatch::Differs(_))
+        ));
+    }
+
+    #[test]
+    fn untransformed_same_size_blob_mismatch_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = init_repo(&root);
+        std::fs::write(root.join("a.txt"), "old\n").unwrap();
+        commit_all(&repo, "init");
+        let tree = repo.head().unwrap().peel_to_tree().unwrap().id();
+        let recorded = Oid::hash_object(ObjectType::Blob, b"new\n").unwrap();
+        std::fs::write(root.join("a.txt"), "new\n").unwrap();
+        assert!(matches!(
+            verify_recorded_inputs(&repo, tree, &[("a.txt".into(), recorded)], &[], || false),
+            Err(RecordedInputMismatch::Differs(_))
+        ));
+    }
+
+    #[test]
+    fn eol_conversion_verifies_only_when_normalized_content_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = init_repo(&root);
+        std::fs::write(root.join(".gitattributes"), "*.txt text\n").unwrap();
+        std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+        commit_all(&repo, "init");
+        let tree = repo.head().unwrap().peel_to_tree().unwrap().id();
+        let recorded = Oid::hash_object(ObjectType::Blob, b"one\r\ntwo\r\n").unwrap();
+        std::fs::write(root.join("a.txt"), "one\r\ntwo\r\n").unwrap();
+        assert_eq!(
+            verify_recorded_inputs(&repo, tree, &[("a.txt".into(), recorded)], &[], || false),
+            Ok(())
+        );
+        std::fs::write(root.join("a.txt"), "one\r\nother\r\n").unwrap();
+        let recorded = Oid::hash_object(ObjectType::Blob, b"one\r\nother\r\n").unwrap();
+        assert!(matches!(
+            verify_recorded_inputs(&repo, tree, &[("a.txt".into(), recorded)], &[], || false),
+            Err(RecordedInputMismatch::Differs(_))
+        ));
+    }
+
+    #[test]
+    fn windows_symlink_target_uses_git_slashes() {
+        assert_eq!(normalize_windows_symlink_target(r"a\b\c"), b"a/b/c");
+    }
+
+    #[test]
+    fn check_attr_output_limit_marks_all_candidates_transformed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = init_repo(&root);
+        std::fs::write(root.join(".gitattributes"), "*.txt ident\n").unwrap();
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        commit_all(&repo, "init");
+        let paths = ["a.txt", ".gitattributes"];
+        assert_eq!(
+            content_transformed_paths_with_limit(&root, &paths, 8, || false).unwrap(),
+            HashSet::from(paths.map(str::to_owned))
+        );
+    }
+
+    #[test]
+    fn content_digest_refuses_live_store_attribute_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let repo = init_repo(&root);
+        let db = dir.path().join("attributes.db");
+        let _connection = crate::cache_db::open_unified_connection(&db).unwrap();
+        repo.config()
+            .unwrap()
+            .set_str("core.attributesFile", db.to_str().unwrap())
+            .unwrap();
+        assert!(
+            git_content_config_digest(&repo)
+                .unwrap_err()
+                .contains("open cache store file")
+        );
+    }
+
+    #[test]
+    fn hardened_request_rejects_filter_driver_name_with_equals() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = init_repo(&root);
+        repo.config()
+            .unwrap()
+            .set_str("filter.bad=name.clean", "touch SHOULD_NOT_RUN")
+            .unwrap();
+        let Err(error) = hardened_git_request(&root, &["status"], None, "test".into()) else {
+            panic!("expected filter driver name with '=' to fail closed");
+        };
+        assert!(error.contains("invalid filter driver"), "{error}");
+    }
+
+    #[test]
+    fn hardened_environment_keeps_git_config_count_and_strips_parameters() {
+        let env = hardened_git_environment_from([
+            ("PATH".into(), "/usr/bin".into()),
+            ("GIT_DIR".into(), "/tmp/bad".into()),
+            (
+                "GIT_CONFIG_PARAMETERS".into(),
+                "'core.fsmonitor=true'".into(),
+            ),
+            ("GIT_CONFIG_GLOBAL".into(), "/tmp/global".into()),
+            ("GIT_CONFIG_COUNT".into(), "1".into()),
+            ("GIT_CONFIG_KEY_0".into(), "core.excludesFile".into()),
+            ("GIT_CONFIG_VALUE_0".into(), "/tmp/excludes".into()),
+            ("GIT_CONFIG_KEY_notdigits".into(), "bad".into()),
+        ]);
+        let keys: HashSet<String> = env
+            .iter()
+            .map(|(k, _)| k.to_string_lossy().into_owned())
+            .collect();
+        assert!(keys.contains("PATH"));
+        assert!(keys.contains("GIT_CONFIG_GLOBAL"));
+        assert!(keys.contains("GIT_CONFIG_COUNT"));
+        assert!(keys.contains("GIT_CONFIG_KEY_0"));
+        assert!(keys.contains("GIT_CONFIG_VALUE_0"));
+        assert!(!keys.contains("GIT_DIR"));
+        assert!(!keys.contains("GIT_CONFIG_PARAMETERS"));
+        assert!(!keys.contains("GIT_CONFIG_KEY_notdigits"));
+
+        // Verify that Git applies `-c` overrides after `GIT_CONFIG_COUNT` so
+        // executable keys injected via `GIT_CONFIG_COUNT` are neutralized.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let _repo = init_repo(&root);
+        let output = std::process::Command::new("git")
+            .current_dir(&root)
+            .env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_0", "core.fsmonitor")
+            .env("GIT_CONFIG_VALUE_0", "true")
+            .env("GIT_CONFIG_KEY_1", "filter.envtest.clean")
+            .env("GIT_CONFIG_VALUE_1", "touch SHOULD_NOT_RUN")
+            .args([
+                "--no-pager",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "filter.envtest.clean=",
+                "config",
+                "--get",
+                "core.fsmonitor",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "false");
+    }
+
+    /// A recorded input replaced by a FIFO must refuse, not block: the
+    /// comparison can run under the session write lock.
+    #[cfg(unix)]
+    #[test]
+    fn verification_does_not_block_on_a_fifo_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = init_repo(&root);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        commit_all(&repo, "init");
+        let tree = repo.head().unwrap().peel_to_tree().unwrap().id();
+        std::fs::remove_file(root.join("a.txt")).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(root.join("a.txt"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // A different recorded blob forces the byte comparison.
+        let recorded = Oid::hash_object(ObjectType::Blob, b"other\n").unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let repo = Repository::open(&root).unwrap();
+            let _ = sender.send(verify_recorded_inputs(
+                &repo,
+                tree,
+                &[("a.txt".to_owned(), recorded)],
+                &[],
+                || false,
+            ));
+        });
+        let outcome = receiver
+            .recv_timeout(Duration::from_secs(30))
+            .expect("verification blocked on a FIFO");
+        assert!(
+            matches!(outcome, Err(RecordedInputMismatch::Differs(_))),
+            "{outcome:?}"
+        );
+    }
+
+    /// Git reads any nonzero integer as true.
+    #[test]
+    fn numeric_sparse_checkout_setting_is_a_selective_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = init_repo(&root);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        commit_all(&repo, "init");
+        repo.config()
+            .unwrap()
+            .set_str("core.sparseCheckout", "2")
+            .unwrap();
+        let refusal = observe_checkout(&repo, Path::new(""), || false).unwrap_err();
+        assert!(
+            matches!(refusal, CheckoutRefusal::SelectiveCheckout(_)),
+            "{refusal:?}"
+        );
+    }
+
+    /// The default store lives in `.bifrost/cache` beneath the workspace; its
+    /// files are untracked but are the analyzer's own state, not edits.
+    #[test]
+    fn analyzer_owned_cache_files_are_not_dirty() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = init_repo(&root);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        commit_all(&repo, "init");
+        std::fs::create_dir_all(root.join(".bifrost/cache")).unwrap();
+        std::fs::write(root.join(".bifrost/cache/analyzer.db"), "store").unwrap();
+        let observation = observe_checkout(&repo, Path::new(""), || false).unwrap();
+        assert!(observation.dirty.is_empty(), "{:?}", observation.dirty);
+        std::fs::write(root.join("b.txt"), "b\n").unwrap();
+        let observation = observe_checkout(&repo, Path::new(""), || false).unwrap();
+        assert_eq!(observation.dirty.keys().collect::<Vec<_>>(), vec!["b.txt"]);
+    }
+
+    /// Attribute files outside the tree change visible bytes without changing
+    /// any blob: `core.attributesFile`, and `info/attributes` in the common Git
+    /// directory, which a linked worktree shares.
+    #[test]
+    fn content_config_digest_follows_effective_attribute_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("main");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let repo = init_repo(&root);
+        std::fs::write(root.join("a.txt"), "a\n").unwrap();
+        commit_all(&repo, "init");
+        let attributes = dir.path().join("global-attributes");
+        std::fs::write(&attributes, "").unwrap();
+        repo.config()
+            .unwrap()
+            .set_str("core.attributesFile", attributes.to_str().unwrap())
+            .unwrap();
+        let before = git_content_config_digest(&repo).unwrap();
+        std::fs::write(&attributes, "*.txt ident\n").unwrap();
+        let global = git_content_config_digest(&repo).unwrap();
+        assert_ne!(before, global);
+
+        let linked_root = dir.path().join("linked");
+        git(
+            &root,
+            &["worktree", "add", "-q", linked_root.to_str().unwrap()],
+        );
+        let linked = Repository::open(&linked_root).unwrap();
+        let linked_before = git_content_config_digest(&linked).unwrap();
+        std::fs::create_dir_all(root.join(".git/info")).unwrap();
+        std::fs::write(root.join(".git/info/attributes"), "*.txt ident\n").unwrap();
+        assert_ne!(linked_before, git_content_config_digest(&linked).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#14723: a tracked symlink's link-text OID was served for the content read through the link"
+    )]
+    fn a_tracked_symlink_is_identified_by_the_content_read_through_it() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = init_repo(temp.path());
+        // The target's size equals the link text's, and its mtime is the
+        // link's own, so every stat the index cached for the link matches.
+        let target = temp.path().join("target.txt");
+        std::fs::write(&target, "0123456789").unwrap();
+        let link = temp.path().join("link.txt");
+        std::os::unix::fs::symlink("target.txt", &link).unwrap();
+        assert_eq!("target.txt".len(), "0123456789".len());
+        let link_mtime = link.symlink_metadata().unwrap().modified().unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&target)
+            .unwrap()
+            .set_modified(link_mtime)
+            .unwrap();
+        // A regular file holding exactly the link text.
+        std::fs::write(temp.path().join("plain.txt"), "target.txt").unwrap();
+        commit_all(&repo, "init");
+
+        let identity = working_tree_identity(&repo).unwrap();
+        assert_eq!(identity.stat_clean_index_oid("link.txt", &link), None);
+        let resolved = identity
+            .resolve_with_metadata(&repo, &["link.txt".to_string(), "plain.txt".to_string()])
+            .unwrap();
+        let content = Oid::hash_object(git2::ObjectType::Blob, b"0123456789").unwrap();
+        let link_text = Oid::hash_object(git2::ObjectType::Blob, b"target.txt").unwrap();
+        assert_eq!(resolved["link.txt"].oid, content);
+        assert_eq!(resolved["plain.txt"].oid, link_text);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14723: a case-folded stage-0 regular blob stood in for a tracked symlink")]
+    fn tracked_index_cache_refuses_symlinks_and_case_collisions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = init_repo(root);
+        repo.config()
+            .unwrap()
+            .set_bool("core.ignorecase", false)
+            .unwrap();
+
+        // Build the index directly so the two case variants are distinct even
+        // if the underlying filesystem folds case.
+        let blob = repo.blob(b"contents").unwrap();
+        let mut index = repo.index().unwrap();
+        std::fs::write(root.join("seed"), "contents").unwrap();
+        index.add_path(Path::new("seed")).unwrap();
+        let mut entry = index.get_path(Path::new("seed"), 0).unwrap();
+        for (path, mode) in [
+            ("link.rs", 0o120000),
+            ("ALPHA.RS", 0o120000),
+            ("alpha.rs", 0o100644),
+            ("BETA.RS", 0o100644),
+            ("beta.rs", 0o120000),
+        ] {
+            entry.path = path.as_bytes().to_vec();
+            entry.mode = mode;
+            index.add(&entry).unwrap();
+        }
+        index.write().unwrap();
+        repo.config()
+            .unwrap()
+            .set_bool("core.ignorecase", true)
+            .unwrap();
+
+        let cache = TrackedIndexCache::default();
+        let budget = crate::retention_budget::RetentionBudget::for_tests();
+        assert_eq!(
+            cache.blob_id(root, Path::new("seed"), &budget).unwrap(),
+            Some(blob)
+        );
+        for path in ["link.rs", "ALPHA.RS", "alpha.rs", "BETA.RS", "beta.rs"] {
+            assert_eq!(
+                cache.blob_id(root, Path::new(path), &budget).unwrap(),
+                None,
+                "{path}"
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[test]
@@ -2597,6 +4842,42 @@ mod tests {
                 .to_string_lossy()
                 .starts_with("shared-name-")
         );
+    }
+
+    #[test]
+    #[hardwon("#13570: worktree diffs listed the registered store's lease records and locks")]
+    fn worktree_diff_hides_open_store_lease_artifacts() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = init_repo(root);
+        std::fs::write(root.join("tracked.txt"), "tracked\n").unwrap();
+        commit_all(&repo, "base");
+        let db = root.join("local.db");
+        let _store = crate::cache_db::open_unified_connection(&db).unwrap();
+        let leases = crate::cache_leases::lease_dir(&db);
+        std::fs::create_dir_all(&leases).unwrap();
+        for artifact in [
+            "lease.lock",
+            "process.lease",
+            ".process.tmp",
+            "process.dead",
+        ] {
+            std::fs::write(leases.join(artifact), "lease").unwrap();
+        }
+        std::fs::write(root.join("untracked.txt"), "untracked\n").unwrap();
+
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        let mut options = git2::DiffOptions::new();
+        options
+            .include_untracked(true)
+            .recurse_untracked_dirs(true)
+            .show_untracked_content(true);
+        let diff = diff_tree_to_workdir_with_index(&repo, Some(&tree), Some(&mut options)).unwrap();
+        let paths: Vec<_> = diff
+            .deltas()
+            .map(|delta| delta.new_file().path().unwrap().to_owned())
+            .collect();
+        assert_eq!(paths, [Path::new("untracked.txt")]);
     }
 
     #[cfg(unix)]
@@ -3240,6 +5521,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tree_symlink_classifies_in_tree_dangling_separately_from_unresolved() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = init_repo(temp.path());
+        let blob = |bytes: &[u8]| repo.blob(bytes).unwrap();
+        let mut dir = repo.treebuilder(None).unwrap();
+        dir.insert("file", blob(b"x\n"), 0o100644).unwrap();
+        let dir = dir.write().unwrap();
+        let mut root = repo.treebuilder(None).unwrap();
+        root.insert("dir", dir, 0o040000).unwrap();
+        for (name, target) in [
+            ("dangling", "missing"),
+            ("dangling_nested", "dir/missing/sub"),
+            ("escape", "../outside"),
+            ("abs", "/tmp/missing"),
+            ("file_sub", "dir/file/sub"),
+            ("cycle_a", "cycle_b"),
+            ("cycle_b", "cycle_a"),
+        ] {
+            root.insert(name, blob(target.as_bytes()), 0o120000)
+                .unwrap();
+        }
+        let root = repo.find_tree(root.write().unwrap()).unwrap();
+
+        assert_eq!(
+            resolve_git_tree_symlink(&repo, &root, "dangling"),
+            GitTreeSymlinkTarget::Dangling
+        );
+        assert_eq!(
+            resolve_git_tree_symlink(&repo, &root, "dangling_nested"),
+            GitTreeSymlinkTarget::Dangling
+        );
+        assert_eq!(
+            GitTreeSymlinkTarget::Dangling.omission_reason(),
+            crate::analyzer::project::WorkspaceFileOmissionReason::DanglingSymlink
+        );
+        for name in ["escape", "abs", "file_sub", "cycle_a", "nonexistent_link"] {
+            assert_eq!(
+                resolve_git_tree_symlink(&repo, &root, name),
+                GitTreeSymlinkTarget::Unresolved,
+                "{name}"
+            );
+        }
+        // A case-folded sibling collision on a missing component stays fail-closed.
+        assert_eq!(
+            resolve_git_tree_symlink_unless(&repo, &root, "dangling", |_, name| name == "missing"),
+            GitTreeSymlinkTarget::Unresolved
+        );
+    }
+
     /// GC keeps an analyzer row while its blob is in `live_bloom`, which joins
     /// `reachable_bloom` with `existing_working_tree_oids` for every
     /// registered worktree. Each set must hold every blob a row can name.
@@ -3300,6 +5631,427 @@ mod tests {
                 .unwrap()
                 .contains(empty_blob),
             "an untracked empty file alone keeps the empty blob live"
+        );
+    }
+
+    /// A tracked symbolic link's index OID hashes the link text, while GC
+    /// keeps the bytes reached through it. A target whose size and mtime match
+    /// the link's index entry must still be hashed, not served the link-text
+    /// OID; the target here lies outside the worktree, so only the link keeps
+    /// its bytes live.
+    #[cfg(unix)]
+    #[test]
+    fn worktree_liveness_hashes_a_symlinks_target_even_when_its_stat_matches() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("main");
+        std::fs::create_dir_all(&root).unwrap();
+        let repo = init_repo(&root);
+        let target = temp.path().join("t");
+        std::os::unix::fs::symlink(&target, root.join("link")).unwrap();
+        std::fs::write(&target, b"x").unwrap();
+        commit_all(&repo, "link");
+        let entry = repo
+            .index()
+            .unwrap()
+            .get_path(Path::new("link"), 0)
+            .unwrap();
+        // Same size as the link text, and the link entry's recorded mtime.
+        let link_text_len = target.as_os_str().len();
+        std::fs::write(&target, vec![b'x'; link_text_len]).unwrap();
+        assert_eq!(entry.file_size as usize, link_text_len);
+        filetime::set_file_mtime(
+            &target,
+            filetime::FileTime::from_unix_time(
+                i64::from(entry.mtime.seconds()),
+                entry.mtime.nanoseconds(),
+            ),
+        )
+        .unwrap();
+        let live = existing_working_tree_oids(&root).unwrap();
+        let target_oid = Oid::hash_object(ObjectType::Blob, &vec![b'x'; link_text_len]).unwrap();
+        assert!(
+            live.contains(&target_oid.to_string()),
+            "the bytes reached through the link must be live, not the link text: {live:?}"
+        );
+    }
+
+    /// The whole batch goes through one `git check-attr --stdin` process.
+    /// Well over 64 KB of paths, more than a pipe buffer holds, must come back
+    /// complete and exact: a pipe deadlock or a truncated answer shows only at
+    /// that size. The paths need not exist; attributes match on names.
+    #[test]
+    fn batched_attribute_check_answers_far_more_than_a_pipe_buffer_of_paths() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = init_repo(temp.path());
+        std::fs::write(
+            temp.path().join(".gitattributes"),
+            "*.stamped ident\n*.rs diff\n",
+        )
+        .unwrap();
+        let paths: Vec<String> = (0..8000)
+            .map(|index| {
+                let extension = if index % 7 == 0 { "stamped" } else { "rs" };
+                format!("crates/module_{index:05}/source_file_{index:05}.{extension}")
+            })
+            .collect();
+        let input_bytes: usize = paths.iter().map(|path| path.len() + 1).sum();
+        assert!(input_bytes > 4 * 65_536, "{input_bytes} bytes of paths");
+        let workdir = repo.workdir().unwrap();
+        let transformed = content_transformed_paths(
+            workdir,
+            &paths.iter().map(String::as_str).collect::<Vec<_>>(),
+            || false,
+        )
+        .unwrap();
+        let expected: HashSet<String> = paths
+            .iter()
+            .filter(|path| path.ends_with(".stamped"))
+            .cloned()
+            .collect();
+        assert_eq!(transformed.len(), expected.len());
+        assert_eq!(transformed, expected);
+    }
+
+    /// A rewrite that keeps the size and restores the recorded mtime, made
+    /// where `git status` cannot see it (here: Git told to ignore ctime, the
+    /// index newer than the entry), still moves the change time the index
+    /// recorded, so the scan hashes the new bytes instead of serving the
+    /// index OID.
+    #[cfg(unix)]
+    #[test]
+    fn worktree_liveness_hashes_a_rewrite_that_restores_size_and_mtime() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("main");
+        std::fs::create_dir_all(&root).unwrap();
+        let repo = init_repo(&root);
+        repo.config()
+            .unwrap()
+            .set_bool("core.trustCtime", false)
+            .unwrap();
+        std::fs::write(root.join("a.rs"), b"fn a() {}\n").unwrap();
+        commit_all(&repo, "a");
+        let entry = repo
+            .index()
+            .unwrap()
+            .get_path(Path::new("a.rs"), 0)
+            .unwrap();
+        // Let the clock move past the entry's ctime, then rewrite in place.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let rewritten = b"fn b() {}\n";
+        std::fs::write(root.join("a.rs"), rewritten).unwrap();
+        filetime::set_file_mtime(
+            root.join("a.rs"),
+            filetime::FileTime::from_unix_time(
+                i64::from(entry.mtime.seconds()),
+                entry.mtime.nanoseconds(),
+            ),
+        )
+        .unwrap();
+        // An index clearly newer than the entry is not racy, so `git status`
+        // trusts the matching size and mtime and reports the file clean.
+        filetime::set_file_mtime(
+            repo.path().join("index"),
+            filetime::FileTime::from_unix_time(i64::from(entry.mtime.seconds()) + 10, 0),
+        )
+        .unwrap();
+        let live = existing_working_tree_oids(&root).unwrap();
+        let visible = Oid::hash_object(ObjectType::Blob, rewritten).unwrap();
+        assert!(
+            live.contains(&visible.to_string()),
+            "the rewritten bytes must be live: {live:?}"
+        );
+    }
+
+    /// `git check-attr` prints a filter driver named `unset` exactly as it
+    /// prints an unset attribute. With such a driver configured, a smudge that
+    /// keeps the size but changes the bytes must still be hashed.
+    #[test]
+    fn worktree_liveness_hashes_files_under_a_filter_driver_named_like_a_state() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let main = temp.path().join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        let repo = init_repo(&main);
+        // A host's core.autocrlf would check the fixture out as CRLF and decide
+        // it by size, never reaching the attribute question this test asks.
+        repo.config()
+            .unwrap()
+            .set_bool("core.autocrlf", false)
+            .unwrap();
+        std::fs::write(main.join(".gitattributes"), "*.txt filter=unset\n").unwrap();
+        std::fs::write(main.join("a.txt"), "aaaa\n").unwrap();
+        commit_all(&repo, "filtered");
+        {
+            let mut config = repo.config().unwrap();
+            config.set_str("filter.unset.smudge", "tr a b").unwrap();
+            config.set_str("filter.unset.clean", "tr b a").unwrap();
+        }
+        // The git CLI runs the smudge driver on checkout; libgit2 does not.
+        let linked = temp.path().join("linked");
+        let added = std::process::Command::new("git")
+            .current_dir(&main)
+            .args(["worktree", "add", "--detach"])
+            .arg(&linked)
+            .output()
+            .unwrap();
+        assert!(added.status.success(), "{added:?}");
+        assert_eq!(std::fs::read(linked.join("a.txt")).unwrap(), b"bbbb\n");
+        // Settle the index, so the smudged file is not decided by the racy
+        // rule but reaches the attribute question this test asks.
+        filetime::set_file_mtime(
+            Repository::open(&linked).unwrap().path().join("index"),
+            filetime::FileTime::from_system_time(
+                std::time::SystemTime::now() + std::time::Duration::from_secs(10),
+            ),
+        )
+        .unwrap();
+        let live = existing_working_tree_oids(&linked).unwrap();
+        let visible = Oid::hash_object(ObjectType::Blob, b"bbbb\n").unwrap();
+        assert!(
+            live.contains(&visible.to_string()),
+            "the smudged bytes must be live: {live:?}"
+        );
+
+        // Removing the driver leaves the attribute and the smudged checkout.
+        {
+            let mut config = repo.config().unwrap();
+            config.remove("filter.unset.smudge").unwrap();
+            config.remove("filter.unset.clean").unwrap();
+        }
+        let live = existing_working_tree_oids(&linked).unwrap();
+        assert!(
+            live.contains(&visible.to_string()),
+            "the smudged bytes stay live once the driver is unconfigured: {live:?}"
+        );
+    }
+
+    /// #14876: GC liveness over many linked worktrees reads only the files
+    /// whose bytes Git did not record. A clean file's index OID is its
+    /// identity, so a worktree costs about what `git status` costs; dirty,
+    /// untracked and content-transformed files are hashed.
+    /// Before this, every file of every registered worktree was hashed.
+    // Unix only: without a comparable change time, Windows hashes every file.
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14876: GC hashed every file of every linked worktree to establish liveness")]
+    fn worktree_liveness_hashes_only_files_whose_bytes_git_did_not_record() {
+        const WORKTREES: usize = 6;
+        const FILES: usize = 40;
+        let blob_oid = |bytes: &[u8]| Oid::hash_object(ObjectType::Blob, bytes).unwrap();
+        let temp = tempfile::TempDir::new().unwrap();
+        let main = temp.path().join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        let repo = init_repo(&main);
+        // A host's global core.autocrlf would check the fixtures out as CRLF,
+        // which the size check rightly hashes; pin LF so the count is exact.
+        repo.config()
+            .unwrap()
+            .set_bool("core.autocrlf", false)
+            .unwrap();
+        // One file with a content-transforming attribute: its visible bytes
+        // may differ from the canonical blob, so it is always hashed.
+        std::fs::write(main.join(".gitattributes"), "stamped.txt ident\n").unwrap();
+        std::fs::write(main.join("stamped.txt"), "$Id$\n").unwrap();
+        for file in 0..FILES {
+            std::fs::write(
+                main.join(format!("f{file}.rs")),
+                format!("fn f{file}() {{}}\n"),
+            )
+            .unwrap();
+        }
+        commit_all(&repo, "base");
+        let clean_oid = blob_oid(b"fn f1() {}\n").to_string();
+
+        let mut roots = vec![main.clone()];
+        let mut expected_live = Vec::new();
+        for worktree in 0..WORKTREES {
+            let root = temp.path().join(format!("wt{worktree}"));
+            repo.worktree(&format!("wt{worktree}"), &root, None)
+                .unwrap();
+            // One dirty tracked file and one untracked file per worktree.
+            let dirty = format!("fn dirty{worktree}() {{ changed(); }}\n");
+            std::fs::write(root.join("f0.rs"), &dirty).unwrap();
+            let untracked = format!("fn untracked{worktree}() {{}}\n");
+            std::fs::write(root.join("new.rs"), &untracked).unwrap();
+            expected_live.push(blob_oid(dirty.as_bytes()).to_string());
+            expected_live.push(blob_oid(untracked.as_bytes()).to_string());
+            roots.push(root);
+        }
+
+        // A repository at rest: every index written well after its entries.
+        // A checkout writes its index within the same clock tick as its last
+        // files, which the racy-entry rule rightly hashes; the racy case has
+        // its own test below.
+        let settled = filetime::FileTime::from_system_time(
+            std::time::SystemTime::now() + std::time::Duration::from_secs(10),
+        );
+        for root in &roots {
+            let index = Repository::open(root).unwrap().path().join("index");
+            filetime::set_file_mtime(index, settled).unwrap();
+        }
+
+        reset_hash_calls();
+        let mut live = HashSet::new();
+        for root in &roots {
+            live.extend(existing_working_tree_oids(root).unwrap());
+        }
+        for oid in expected_live.iter().chain([&clean_oid]) {
+            assert!(live.contains(oid), "{oid} must be live: {live:?}");
+        }
+        // The exact count needs what the shortcut requires: sub-second change
+        // times and a trusted local file system. Elsewhere every file is
+        // hashed.
+        let entry = repo
+            .index()
+            .unwrap()
+            .get_path(Path::new("f1.rs"), 0)
+            .unwrap();
+        if entry.ctime.nanoseconds() != 0
+            && crate::content_digest::on_trusted_local_file_system(temp.path())
+        {
+            // Per linked worktree: the dirty file, the untracked file and the
+            // transformed file; the main worktree: the transformed file. Not
+            // the 1 + (FILES + 2) clean files of every worktree.
+            assert_eq!(
+                hash_calls(),
+                WORKTREES * 3 + 1,
+                "only files whose bytes Git did not record are hashed"
+            );
+        }
+    }
+
+    /// A worktree is not rehashed on every collection just because its
+    /// checkout wrote the index soon after its files: Bifrost never rewrites
+    /// the index, so its write time is fixed, and only entries within one
+    /// trusted-local timestamp tick of it are racy. Here the index, left
+    /// unsettled, is written a few hundred milliseconds after the files, and
+    /// no clean file is hashed.
+    #[cfg(unix)]
+    #[test]
+    fn worktree_liveness_trusts_entries_recorded_before_an_unsettled_index() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("main");
+        std::fs::create_dir_all(&root).unwrap();
+        let repo = init_repo(&root);
+        for file in 0..10 {
+            std::fs::write(
+                root.join(format!("f{file}.rs")),
+                format!("fn f{file}() {{}}\n"),
+            )
+            .unwrap();
+        }
+        std::thread::sleep(TRUSTED_LOCAL_TIMESTAMP_TICK * 3);
+        commit_all(&repo, "files");
+        let entry = repo
+            .index()
+            .unwrap()
+            .get_path(Path::new("f1.rs"), 0)
+            .unwrap();
+        reset_hash_calls();
+        let live = existing_working_tree_oids(&root).unwrap();
+        assert!(
+            live.contains(
+                &Oid::hash_object(ObjectType::Blob, b"fn f1() {}\n")
+                    .unwrap()
+                    .to_string()
+            )
+        );
+        if entry.ctime.nanoseconds() != 0
+            && crate::content_digest::on_trusted_local_file_system(&root)
+        {
+            assert_eq!(
+                hash_calls(),
+                0,
+                "no clean file of an unsettled checkout is hashed"
+            );
+        }
+    }
+
+    /// The racy-entry rule alone withholds an index OID: both files are
+    /// unchanged, so `git status` reports them clean and every stat check
+    /// passes, but the entry recorded no earlier than its index was written is
+    /// left to the caller to hash, while the older entry is served.
+    #[cfg(unix)]
+    #[test]
+    fn clean_oids_withhold_an_entry_recorded_no_earlier_than_its_index() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("main");
+        std::fs::create_dir_all(&root).unwrap();
+        let repo = init_repo(&root);
+        std::fs::write(root.join("old.rs"), b"fn old() {}\n").unwrap();
+        let earlier = filetime::FileTime::from_system_time(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(100),
+        );
+        filetime::set_file_mtime(root.join("old.rs"), earlier).unwrap();
+        // Past the racy window, so racy.rs is recorded well after old.rs's
+        // last change time and only racy.rs is racy against the index below.
+        std::thread::sleep(TRUSTED_LOCAL_TIMESTAMP_TICK * 3);
+        std::fs::write(root.join("racy.rs"), b"fn racy() {}\n").unwrap();
+        commit_all(&repo, "files");
+        let index = repo.index().unwrap();
+        let racy_entry = index.get_path(Path::new("racy.rs"), 0).unwrap();
+        let old_entry = index.get_path(Path::new("old.rs"), 0).unwrap();
+        // The index carries the racy entry's own mtime: no older than it.
+        let written = Duration::new(
+            u64::try_from(racy_entry.mtime.seconds()).unwrap(),
+            racy_entry.mtime.nanoseconds(),
+        );
+        filetime::set_file_mtime(
+            repo.path().join("index"),
+            filetime::FileTime::from_unix_time(
+                i64::from(racy_entry.mtime.seconds()),
+                racy_entry.mtime.nanoseconds(),
+            ),
+        )
+        .unwrap();
+        let identity = working_tree_identity(&repo).unwrap();
+        let clean = identity
+            .untransformed_clean_oids(&repo, ["old.rs", "racy.rs"].into_iter(), written)
+            .unwrap();
+        if old_entry.ctime.nanoseconds() != 0
+            && crate::content_digest::on_trusted_local_file_system(&root)
+        {
+            assert_eq!(clean.get("old.rs"), Some(&old_entry.id), "{clean:?}");
+        }
+        assert!(!clean.contains_key("racy.rs"), "{clean:?}");
+    }
+
+    /// A racily-clean entry, recorded no earlier than its index was written,
+    /// is hashed: a same-size edit in that clock tick can keep both the mtime
+    /// and the change time. Here the edit restores the mtime and the index
+    /// carries that same instant, with Git told to compare only what `minimal`
+    /// compares and to ignore ctime.
+    #[cfg(unix)]
+    #[test]
+    fn worktree_liveness_hashes_a_racily_clean_entry() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("main");
+        std::fs::create_dir_all(&root).unwrap();
+        let repo = init_repo(&root);
+        {
+            let mut config = repo.config().unwrap();
+            config.set_str("core.checkStat", "minimal").unwrap();
+            config.set_bool("core.trustCtime", false).unwrap();
+        }
+        std::fs::write(root.join("a.rs"), b"fn a() {}\n").unwrap();
+        commit_all(&repo, "a");
+        let entry = repo
+            .index()
+            .unwrap()
+            .get_path(Path::new("a.rs"), 0)
+            .unwrap();
+        let racy = b"fn r() {}\n";
+        std::fs::write(root.join("a.rs"), racy).unwrap();
+        let recorded = filetime::FileTime::from_unix_time(
+            i64::from(entry.mtime.seconds()),
+            entry.mtime.nanoseconds(),
+        );
+        filetime::set_file_mtime(root.join("a.rs"), recorded).unwrap();
+        filetime::set_file_mtime(repo.path().join("index"), recorded).unwrap();
+        let live = existing_working_tree_oids(&root).unwrap();
+        let visible = Oid::hash_object(ObjectType::Blob, racy).unwrap();
+        assert!(
+            live.contains(&visible.to_string()),
+            "the racily edited bytes must be live: {live:?}"
         );
     }
 

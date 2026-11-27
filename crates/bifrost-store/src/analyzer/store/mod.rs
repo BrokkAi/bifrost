@@ -2,6 +2,8 @@ pub mod bounded_listing;
 #[doc(hidden)]
 pub mod cache_budget;
 mod candidate_fq_memo;
+pub mod candidate_isolation;
+pub use candidate_isolation::PendingCandidateFenceGuard;
 mod source_publication;
 use source_publication::StoredBlobReplacementCost;
 mod derived_publication;
@@ -14,6 +16,7 @@ mod connection_authorizer;
 #[doc(hidden)]
 pub mod semantic_composition;
 
+pub mod declaration_placements;
 pub mod language_support;
 pub use bounded_listing::{
     BoundedListingRegistration, BoundedTreeRecord, bounded_listing_resolver,
@@ -81,7 +84,9 @@ use crate::analyzer::model::MAX_SIGNATURE_METADATA_COLUMN_BYTES;
 use crate::analyzer::read_ledger::IndexFamily;
 
 use crate::analyzer::semantic::partial_flow::fixpoint::ProcedurePartialFlows;
-use crate::analyzer::semantic::partial_flow::fixpoint::parse_time_partial_flows;
+use crate::analyzer::semantic::partial_flow::fixpoint::{
+    parse_time_partial_flows_cached, produce_parse_time_partial_flows,
+};
 
 use crate::analyzer::semantic::service::ProgramSemanticsLowerer;
 use crate::analyzer::semantic::service::semantic_artifact_key_from_content;
@@ -151,6 +156,15 @@ use crate::hash::set_with_capacity;
 use crate::text_utils::compute_line_starts;
 
 use brokk_bifrost_core::analyzer::RelationalName;
+use brokk_bifrost_core::cache_blob_cost::{
+    class_set_summary_cascade_payload_bytes_sql, complete_blob_cascade_rows_sql,
+    rust_placement_root_route_cascade_payload_bytes_sql, semantic_ir_cascade_payload_bytes_sql,
+    surface_cascade_payload_bytes_sql,
+};
+#[doc(hidden)]
+pub use brokk_bifrost_core::cache_blob_cost::{
+    rust_projection_cascade_payload_bytes_sql, rust_projection_cascade_rows_sql,
+};
 
 use brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string;
 use brokk_bifrost_core::analyzer::canonical_hash::write_length_prefixed as hash_length_prefixed;
@@ -246,6 +260,7 @@ use sha2::Sha256;
 pub use source_facts::SourceFactStorage;
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use std::cell::RefCell;
 
@@ -273,6 +288,8 @@ pub(crate) use workspace_inputs::NativeConfigurationOverlayAuthority;
 
 #[doc(hidden)]
 pub use workspace_inputs::WorkspaceConfigurationInput;
+#[doc(hidden)]
+pub use workspace_inputs::{PinnedWorkspaceInputKind, PinnedWorkspaceInputRow};
 
 #[doc(hidden)]
 pub use workspace_inputs::WorkspaceSourceRefusalRow;
@@ -306,6 +323,8 @@ pub mod policy_units;
 #[doc(hidden)]
 pub mod python_runtime;
 pub mod query;
+mod revision_pins;
+pub use revision_pins::RevisionPin;
 mod read_keys;
 #[doc(hidden)]
 pub mod relational_query;
@@ -313,15 +332,22 @@ mod rust_acquired_cargo_config;
 #[doc(hidden)]
 pub mod rust_macro_source_sql;
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod rust_claim_work;
 pub mod rust_copy_absence;
+#[cfg(any(test, feature = "test-support"))]
+mod rust_crate_capture_dump;
 #[doc(hidden)]
 pub mod rust_crates;
 pub mod rust_drop_inventory;
 pub(super) mod rust_feature_projections;
+mod rust_frontier_evidence;
 #[doc(hidden)]
 pub mod rust_impl_children;
 pub mod rust_inventory;
 pub mod rust_macro_invocations;
+mod rust_placement_root_routes;
 
 #[doc(hidden)]
 pub mod selected_definition;
@@ -361,6 +387,8 @@ pub mod unit_schedule;
 pub mod unit_summaries;
 mod versioned_relation;
 
+#[cfg(test)]
+mod m2a_decoder_hardening_tests;
 pub mod reader_binding;
 #[allow(dead_code)]
 #[doc(hidden)]
@@ -460,84 +488,26 @@ pub(super) fn valid_workspace_relative_path(path: &Path) -> bool {
     })
 }
 
-pub use brokk_bifrost_core::analyzer::store_error::{StoreError, StoreErrorKind};
-
-pub type Result<T> = std::result::Result<T, StoreError>;
+pub use brokk_bifrost_store_api::error::{Result, StoreError, StoreErrorKind};
 
 #[doc(hidden)]
 pub fn required_source_value<T>(value: Option<T>, context: &str, label: &str) -> Result<T> {
     value.ok_or_else(|| StoreError::new(format!("{context} is missing {label}")))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub use brokk_bifrost_store_api::snapshot::{
+    GenerationId, ListedSnapshots, WorkspaceId, WorkspaceSnapshotId, WorkspaceSnapshots,
+};
+
 #[doc(hidden)]
-pub struct WorkspaceId(#[doc(hidden)] pub String);
-
-impl WorkspaceId {
-    #[doc(hidden)]
-    pub fn for_root(root: &Path) -> Self {
-        Self(brokk_bifrost_core::gitblob::workspace_cache_identity(root))
-    }
-
-    #[doc(hidden)]
-    /// A partial listing must never reconcile under a live root's identity,
-    /// or under another session's identity even when their roots coincide.
-    pub fn for_session() -> Self {
-        use brokk_bifrost_core::analyzer::canonical_hash::{hash_domain_bytes, lower_hex_string};
-
-        Self(lower_hex_string(&hash_domain_bytes(
-            b"bifrost-cache-workspace-session-v1",
-            uuid::Uuid::new_v4().as_bytes(),
-        )))
-    }
-
-    #[doc(hidden)]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-#[doc(hidden)]
-pub struct WorkspaceSnapshotId {
-    #[doc(hidden)]
-    pub workspace_id: WorkspaceId,
-    #[doc(hidden)]
-    pub lang: String,
-    #[doc(hidden)]
-    pub generation: GenerationId,
-    #[doc(hidden)]
-    pub revision: i64,
-}
+pub use workspace_inputs::{
+    WorkspaceProjectionIncarnation, WorkspaceProjectionIncarnations,
+    require_workspace_projection_incarnation,
+};
 
 /// Defined beside the listing-name predicate in `bifrost-rust`, so that the
 /// two change together.
 pub use brokk_bifrost_rust::cargo_routes::rust_source_listing_derivation_identity;
-
-#[doc(hidden)]
-pub type WorkspaceSnapshots = HashMap<String, WorkspaceSnapshotId>;
-
-/// Workspace snapshots whose source enumeration the producing analyzer
-/// observed complete. The definition-inventory enumerator reads at exactly
-/// these snapshots, so a completeness fact cannot be paired with another
-/// snapshot. A storage language absent from the map has no proven snapshot.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct ListedSnapshots(WorkspaceSnapshots);
-
-impl ListedSnapshots {
-    /// Only an analyzer that published each snapshot in its own sync and saw
-    /// that sync's listing complete may name it here.
-    #[doc(hidden)]
-    pub fn new(snapshots: WorkspaceSnapshots) -> Self {
-        Self(snapshots)
-    }
-
-    #[doc(hidden)]
-    pub fn snapshots(&self) -> &WorkspaceSnapshots {
-        &self.0
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SemanticPackActivationSourceKind {
@@ -630,23 +600,64 @@ pub const REVISIONED_WORKSPACE_VIEWS_SQL: &str = include_str!("revisioned_worksp
 /// batch and `execute_batch` binds no parameters, so the token is rendered from
 /// [`rust_unit_summaries::rust_unit_summary_derivation_identity()`]; prepared
 /// readers bind the same constant as a parameter instead.
+fn render_rust_selected_units_fill_sql(producer: &[u8; 32]) -> String {
+    include_str!("rust_selected_units_fill.sql")
+        .replace(
+            ":rust_selected_publication_integrity",
+            rust_crates::derivation::selected_publication_rows_sql!(@integrity
+                "rust_versions",
+                "versions",
+                "summaries",
+                "versions.unit_key"
+            ),
+        )
+        .replace(
+            ":rust_unit_summary_derivation_identity",
+            &format!(
+                "x'{}'",
+                brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(producer)
+            ),
+        )
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
 static RUST_SELECTED_UNITS_FILL_SQL: LazyLock<String> = LazyLock::new(|| {
-    include_str!("rust_selected_units_fill.sql").replace(
-        ":rust_unit_summary_derivation_identity",
-        &format!(
-            "x'{}'",
-            brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(
-                &rust_unit_summaries::rust_unit_summary_derivation_identity()
-            )
-        ),
+    render_rust_selected_units_fill_sql(
+        &rust_unit_summaries::rust_unit_summary_derivation_identity(),
     )
 });
 
-/// The rendered [`RUST_SELECTED_UNITS_FILL_SQL`], shared with the planner test
-/// that replays its selection statement.
+/// The rendered selected-unit batch, shared with its planner test.
 #[doc(hidden)]
 pub fn rust_selected_units_fill_sql() -> &'static str {
-    RUST_SELECTED_UNITS_FILL_SQL.as_str()
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        RUST_SELECTED_UNITS_FILL_SQL.as_str()
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        // Production identities are immutable within a binary; only tests
+        // override them at runtime. execute_batch cannot bind this SQL batch.
+        static SQL_BY_PRODUCER: LazyLock<
+            std::sync::Mutex<std::collections::BTreeMap<[u8; 32], &'static str>>,
+        > = LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+        let producer = rust_unit_summaries::rust_unit_summary_derivation_identity();
+        let mut rendered = SQL_BY_PRODUCER
+            .lock()
+            .expect("selected-unit SQL cache lock");
+        if let Some(&sql) = rendered.get(&producer) {
+            return sql;
+        }
+        debug_assert!(
+            rendered.len() < 16,
+            "too many test producer identities: {:?}",
+            rendered.keys().collect::<Vec<_>>()
+        );
+        let sql = render_rust_selected_units_fill_sql(&producer);
+        let sql: &'static str = Box::leak(sql.into_boxed_str());
+        assert!(rendered.insert(producer, sql).is_none());
+        sql
+    }
 }
 
 #[doc(hidden)]
@@ -748,6 +759,14 @@ pub fn insert_selected_rust_summary_id_for_test(
         .execute([summary_id])?)
 }
 
+#[cfg(test)]
+fn insert_selected_rust_census_fixture(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "INSERT INTO temp.selected_rust_unit_summaries VALUES('w','rust',1,1,zeroblob(32),1,1,NULL,1)",
+    )?;
+    Ok(())
+}
+
 /// Test support: remove the selected rows of one topology, as if that unit had left the
 /// selected set. Lives here so selected-summary writes stay in the owner module.
 #[doc(hidden)]
@@ -781,9 +800,20 @@ pub fn clear_selected_resolution_temp_for_test(conn: &Connection) -> Result<()> 
     )
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! { static RUST_SELECTION_FILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn take_selected_rust_fills_for_test() -> usize {
+    RUST_SELECTION_FILLS.with(|count| count.replace(0))
+}
+
 /// Rebuild selection-owned Rust rows for either reader pool after its input write.
 #[doc(hidden)]
 pub fn fill_selected_rust_units(conn: &Connection) -> Result<()> {
+    #[cfg(any(test, feature = "test-support"))]
+    RUST_SELECTION_FILLS.with(|count| count.set(count.get() + 1));
     selected_summary_write(
         SelectedSummaryWriteTarget::Now(conn),
         SelectedSummaryWrite::Fill,
@@ -979,10 +1009,13 @@ static OPTIONAL_FACT_COUNT_PROJECTION: LazyLock<String> = LazyLock::new(|| {
 });
 
 pub struct AnalyzerStore {
+    summary_pass_gate: Arc<unit_summaries::SummaryPassGate>,
     // Field order is load-bearing for `Drop`: Rust drops struct fields in
     // declaration order, so the writer `conn` and every pooled reader must be
-    // closed before `_ephemeral` runs and deletes the backing temp file (open
-    // handles block deletion on Windows).
+    // closed before `_ephemeral` deletes the backing database, staging
+    // directory and their sidecars (open handles block deletion on Windows).
+    // The publication witness must also close before the writer's checkpoint.
+    data_version_witness: Mutex<Option<Connection>>,
     #[doc(hidden)]
     pub conn: StoreWriter,
     #[doc(hidden)]
@@ -990,9 +1023,14 @@ pub struct AnalyzerStore {
     #[doc(hidden)]
     pub active_readers: ReaderPool,
     streaming_readers: ReaderPool,
+    planner_statistics_epoch: Mutex<u64>,
+    rust_head_manifest_set_seed_checked: Mutex<BTreeMap<(WorkspaceId, GenerationId), i64>>,
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub crate_statement_counter: Mutex<Option<Arc<std::sync::atomic::AtomicUsize>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub rust_claim_work_counter: Mutex<Option<Arc<rust_claim_work::RustClaimWorkCounters>>>,
     /// Statements the Rust feature-projection publication runs on the writer
     /// connection, and only those.
     #[cfg(any(test, feature = "test-support"))]
@@ -1015,8 +1053,15 @@ pub struct AnalyzerStore {
     workspace_selection_counters: WorkspaceSelectionCounters,
     #[doc(hidden)]
     pub db_path: Option<PathBuf>,
+    /// Revisions this process holds against cache collection (#13570).
+    leases: Option<brokk_bifrost_core::cache_leases::LeaseRegistry>,
+    /// A read-only connection used only to read `workspace_revisions.retiring`
+    /// after a lease is taken (#13570). Opened on first use; a pooled reader
+    /// could deadlock a caller that already holds one.
+    retiring_probe: Mutex<Option<Connection>>,
+    last_background_gc: Mutex<Option<brokk_bifrost_core::cache_gc::GcOutcome>>,
     lifetime: Arc<()>,
-    _ephemeral: Option<EphemeralDb>,
+    _ephemeral: Option<tempfile::TempDir>,
     #[cfg(any(test, feature = "test-support"))]
     class_set_field_slot_operational_failure: AtomicBool,
     #[cfg(any(test, feature = "test-support"))]
@@ -1024,11 +1069,25 @@ pub struct AnalyzerStore {
     #[cfg(any(test, feature = "test-support"))]
     missing_analysis_read_failure: AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
+    import_resolver_identity_read_failure: AtomicUsize,
+    #[cfg(any(test, feature = "test-support"))]
+    rust_file_placement_read_failure: AtomicBool,
+    #[cfg(any(test, feature = "test-support"))]
+    rust_placement_mount_read_failure: AtomicBool,
+    #[cfg(any(test, feature = "test-support"))]
+    rust_mounted_identifier_read_failure: AtomicBool,
+    #[cfg(any(test, feature = "test-support"))]
     parsed_blob_transaction_starts: Arc<AtomicUsize>,
     #[cfg(any(test, feature = "test-support"))]
     parsed_blob_point_contains_queries: AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
     parsed_blob_membership_keys: AtomicUsize,
+    #[cfg(any(test, feature = "test-support"))]
+    import_graph_resolver_checks: [AtomicUsize; 2],
+    #[cfg(any(test, feature = "test-support"))]
+    before_import_graph_publish_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    after_import_resolver_identity_read_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(any(test, feature = "test-support"))]
     declaration_read_failure: Mutex<Option<String>>,
     #[cfg(any(test, feature = "test-support"))]
@@ -1576,6 +1635,9 @@ pub struct ReaderGuard<'a> {
     // Pool permits are charged to the checkout thread.
     _checkout_thread: std::marker::PhantomData<*mut ()>,
     restore_reader_mmap_on_checkin: bool,
+    /// Holds the revisions this checkout selected against cache collection
+    /// until the guard drops (#13570). Declared last so it outlives check-in.
+    pin: Option<RevisionPin>,
 }
 
 /// The check-in protocol of one reader checkout.
@@ -2045,20 +2107,6 @@ impl Drop for ReaderGuard<'_> {
     }
 }
 
-/// Owns a delete-on-drop temp-file cache DB backing an ephemeral (non-git)
-/// workspace. All connections are struct-ordered to close before this drops.
-struct EphemeralDb {
-    path: PathBuf,
-}
-
-impl Drop for EphemeralDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-        let _ = std::fs::remove_file(self.path.with_extension("db-wal"));
-        let _ = std::fs::remove_file(self.path.with_extension("db-shm"));
-    }
-}
-
 fn validate_semantic_pack_active_references(members: &[SemanticPackActiveReference]) -> Result<()> {
     for member in members {
         if member.manifest_digest.len() != 64
@@ -2214,54 +2262,31 @@ fn reader_source_path(conn: &Connection) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn unique_temp_db_path() -> Result<PathBuf> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_nanos())
-        .unwrap_or(0);
+fn private_tempdir(root: &Path, prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir_in(root)
+}
+
+fn ephemeral_store_directory() -> Result<tempfile::TempDir> {
     // A temp root that is itself a symlink is a valid TMPDIR, and sandboxes
     // commonly spell it that way. Resolve it before cache_db's symlink guard
     // so the ephemeral store keeps its pooled readers.
     let temp_dir = std::env::temp_dir();
-    let temp_dir = temp_dir.canonicalize().map_err(|error| {
+    let directory = temp_dir
+        .canonicalize()
+        .and_then(|root| private_tempdir(&root, "bifrost-analyzer-"));
+    directory.map_err(|error| {
         StoreError::new(format!(
             "ephemeral analyzer cache temp directory {} is unusable: {error}",
             temp_dir.display()
         ))
-    })?;
-    // Deliberately not named `bifrost_cache.db`, so the writer's legacy-cache
-    // cleanup treats it as unrelated and never touches sibling temp files.
-    Ok(temp_dir.join(format!("bifrost-analyzer-{pid}-{nanos}-{counter}.db")))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct GenerationId(#[doc(hidden)] pub i64);
-
-impl brokk_bifrost_core::retention_budget::RetainedBytes for GenerationId {
-    fn retained_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-    }
-}
-
-impl GenerationId {
-    /// Rehydrate an epoch identity from a schema-checked generation column.
-    #[doc(hidden)]
-    pub fn from_persisted(value: i64) -> Self {
-        assert!(value >= 0, "persisted generations are nonnegative");
-        Self(value)
-    }
-
-    #[doc(hidden)]
-    pub const BOOTSTRAP: Self = Self(0);
-
-    #[doc(hidden)]
-    pub const fn get(self) -> i64 {
-        self.0
-    }
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3079,6 +3104,39 @@ const STALE_BLOB_DELETE_SQL: &str = "DELETE FROM blobs
  WHERE blob_oid = ?1 AND lang = ?2 AND parse_variant = ?4 AND generation <> ?3
  RETURNING generation";
 
+/// Prepare the physical replacement of an old Rust generation at the same
+/// content key. Only retired FK dependents may be touched. Reserve an ID while
+/// the old row still exists so SQLite cannot immediately reuse its rowid.
+fn prepare_stale_blob_replacement(
+    tx: &Transaction<'_>,
+    key: &BlobKey,
+    generation: GenerationId,
+    referrer_budget: usize,
+) -> Result<Option<i64>> {
+    if key.lang != "rust" {
+        return Ok(None);
+    }
+    let old_id = tx
+        .prepare_cached(
+            "SELECT id FROM blobs WHERE blob_oid=?1 AND lang=?2 AND parse_variant=?3
+             AND generation<>?4",
+        )?
+        .query_row(
+            params![key.oid.to_string(), key.lang, key.variant, generation.0],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(old_id) = old_id else {
+        return Ok(None);
+    };
+    let _cascade = sealed_families::CascadeDelete::new(tx);
+    brokk_bifrost_core::cache_gc::drain_retired_blob_referrers(tx, old_id, referrer_budget)?;
+    let max_id: i64 = tx.query_row("SELECT max(id) FROM blobs", [], |row| row.get(0))?;
+    Ok(Some(max_id.checked_add(1).ok_or_else(|| {
+        StoreError::resource_bound("blob ID space exhausted during stale Rust replacement")
+    })?))
+}
+
 // Ephemeral fixtures have no file path for force_gc. Delegate their connection
 // to the same core candidate deletion and root phases, with no store SQL copy.
 #[cfg(any(test, feature = "test-support"))]
@@ -3369,6 +3427,8 @@ pub struct SearchCandidateNameRow {
     pub unit_key: i64,
     pub short_name: String,
     pub content_qualifier: String,
+    pub rust_tail: Option<String>,
+    pub rust_anchor: Option<PackageAnchor>,
 }
 
 /// One live blob a symbol-search candidate scan may read, together with the
@@ -4124,13 +4184,15 @@ impl AnalyzerStore {
     }
 
     /// Missing or stale derivations fail closed.
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn rust_source_listing_complete(
         &self,
         snapshot: &WorkspaceSnapshotId,
         derivation_identity: [u8; 32],
     ) -> Result<bool> {
-        let conn = self.read_conn()?;
+        let conn = self.revision_read(&WorkspaceSnapshots::from_iter([(
+            snapshot.lang.clone(),
+            snapshot.clone(),
+        )]))?;
         Self::rust_source_listing_complete_on_connection(&conn, snapshot, derivation_identity)
     }
 
@@ -4166,14 +4228,22 @@ impl AnalyzerStore {
     /// not an omission that intersects every unit; the caller supplies the
     /// resolver (`bounded_listing_resolver`) because a store connection cannot
     /// query Git, and an absent resolver means root `Unknown`.
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn rust_source_listing_bounded_record(
         &self,
         snapshot: &WorkspaceSnapshotId,
         derivation_identity: [u8; 32],
     ) -> Result<Option<BoundedTreeRecord>> {
-        let conn = self.read_conn()?;
-        Self::rust_source_listing_bounded_record_on_connection(&conn, snapshot, derivation_identity)
+        let mut conn = self.revision_read(&WorkspaceSnapshots::from_iter([(
+            snapshot.lang.clone(),
+            snapshot.clone(),
+        )]))?;
+        conn.with_read_transaction(|conn| {
+            Self::rust_source_listing_bounded_record_on_connection(
+                conn,
+                snapshot,
+                derivation_identity,
+            )
+        })
     }
 
     /// The same answer on a caller's bound connection.
@@ -4221,6 +4291,14 @@ impl AnalyzerStore {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for (role, path) in rows {
+            if !matches!(
+                role.as_str(),
+                "materialized" | "overlay_present" | "overlay_absent"
+            ) {
+                return Err(StoreError::corrupt(format!(
+                    "invalid rust source listing role {role:?}"
+                )));
+            }
             by_role.entry(role).or_default().push(path);
         }
         let mut take = |role: &str| by_role.remove(role).unwrap_or_default();
@@ -4234,13 +4312,15 @@ impl AnalyzerStore {
     }
 
     /// The version gate makes stale failure sets unavailable to incremental updates.
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn rust_source_listing_failures(
         &self,
         snapshot: &WorkspaceSnapshotId,
         derivation_identity: [u8; 32],
     ) -> Result<Option<Vec<(String, String)>>> {
-        let mut conn = self.read_conn()?;
+        let mut conn = self.revision_read(&WorkspaceSnapshots::from_iter([(
+            snapshot.lang.clone(),
+            snapshot.clone(),
+        )]))?;
         let tx = conn.transaction()?;
         Self::rust_source_listing_failures_on(&tx, snapshot, derivation_identity)
     }
@@ -4307,6 +4387,7 @@ impl AnalyzerStore {
     pub fn publish_rust_source_listing(
         &self,
         snapshot: &WorkspaceSnapshotId,
+        incarnation: WorkspaceProjectionIncarnation,
         listing: RustListingInput,
         acquired: brokk_bifrost_rust::cargo_config::acquired::RustCargoAcquiredConfigView,
     ) -> Result<WorkspaceSnapshotId> {
@@ -4314,6 +4395,7 @@ impl AnalyzerStore {
         let snapshot = snapshot.clone();
         self.execute_selection_publication(move |conn| {
             let tx = conn.transaction()?;
+            require_workspace_projection_incarnation(&tx, &snapshot, incarnation)?;
             let head: i64 = tx.query_row(
                 "SELECT revision FROM workspace_heads
                  WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3",
@@ -4715,6 +4797,7 @@ impl AnalyzerStore {
         &self,
         workspace_id: &WorkspaceId,
         base_snapshots: &WorkspaceSnapshots,
+        base_incarnations: &WorkspaceProjectionIncarnations,
         storage_langs: &[String],
         generations: &HashMap<String, GenerationId>,
         rel_path: &str,
@@ -4730,6 +4813,7 @@ impl AnalyzerStore {
         self.replace_path_symbol_unit_with_inventory(
             workspace_id,
             base_snapshots,
+            base_incarnations,
             storage_langs,
             generations,
             rel_path,
@@ -4751,6 +4835,7 @@ impl AnalyzerStore {
         &self,
         workspace_id: &WorkspaceId,
         base_snapshots: &WorkspaceSnapshots,
+        base_incarnations: &WorkspaceProjectionIncarnations,
         storage_langs: &[String],
         generations: &HashMap<String, GenerationId>,
         rel_path: &str,
@@ -4779,6 +4864,7 @@ impl AnalyzerStore {
         );
         let workspace_id = workspace_id.clone();
         let base_snapshots = base_snapshots.clone();
+        let base_incarnations = base_incarnations.clone();
         let storage_langs = storage_langs.to_vec();
         let generations = generations.clone();
         let rel_path = rel_path.to_string();
@@ -4831,6 +4917,7 @@ impl AnalyzerStore {
                     &tx,
                     &workspace_id,
                     base_snapshots,
+                    &base_incarnations,
                     lang,
                     generation,
                 )?;
@@ -5009,11 +5096,13 @@ impl AnalyzerStore {
     /// configuration partition. An incremental update uses this only for an
     /// input that cannot rekey declarations; the rows it closes and opens have
     /// the same shape a full build writes.
+    #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
     pub fn replace_configuration_input(
         &self,
         workspace_id: &WorkspaceId,
         base_snapshots: &WorkspaceSnapshots,
+        base_incarnations: &WorkspaceProjectionIncarnations,
         storage_langs: &[String],
         generations: &HashMap<String, GenerationId>,
         input: WorkspaceConfigurationInput,
@@ -5029,6 +5118,7 @@ impl AnalyzerStore {
         let rust_listing = rust_listing.cloned();
         let workspace_id = workspace_id.clone();
         let base_snapshots = base_snapshots.clone();
+        let base_incarnations = base_incarnations.clone();
         let storage_langs = storage_langs.to_vec();
         let generations = generations.clone();
         let csharp_rule_budget = self.retention_budget().clone();
@@ -5045,6 +5135,7 @@ impl AnalyzerStore {
                     &tx,
                     &workspace_id,
                     &base_snapshots,
+                    &base_incarnations,
                     lang,
                     generation,
                 )?;
@@ -5181,7 +5272,7 @@ impl AnalyzerStore {
         conn: Connection,
         reader_source: PathBuf,
         db_path: Option<PathBuf>,
-        ephemeral: Option<EphemeralDb>,
+        ephemeral: Option<tempfile::TempDir>,
         _config: &brokk_bifrost_core::analyzer::config::AnalyzerConfig,
         budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
     ) -> Self {
@@ -5189,6 +5280,8 @@ impl AnalyzerStore {
             .expect("configure resolution identity SQL functions");
         rust_crates::register_point_export_functions(&conn)
             .expect("configure Rust export SQL functions");
+        rust_unit_summaries::register_digest_functions(&conn)
+            .expect("configure Rust summary digest SQL functions");
         #[cfg(any(test, feature = "test-support"))]
         ensure_revisioned_workspace_views(&conn)
             .expect("configure test workspace views and summary translations");
@@ -5196,12 +5289,18 @@ impl AnalyzerStore {
         surface_relations::create_summary_translation_views(&conn)
             .expect("configure bootstrap summary translations");
         Self {
+            summary_pass_gate: Default::default(),
+            data_version_witness: Mutex::new(None),
             conn: StoreWriter::local(conn),
             readers: ReaderPool::new(reader_source.clone()),
             active_readers: ReaderPool::new(reader_source.clone()),
             streaming_readers: ReaderPool::new(reader_source),
+            planner_statistics_epoch: Mutex::new(0),
+            rust_head_manifest_set_seed_checked: Mutex::new(BTreeMap::new()),
             #[cfg(any(test, feature = "test-support"))]
             crate_statement_counter: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            rust_claim_work_counter: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             feature_publication_statement_counter: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
@@ -5212,7 +5311,12 @@ impl AnalyzerStore {
             toolchain_verifications: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             workspace_selection_counters: WorkspaceSelectionCounters::default(),
+            leases: db_path
+                .as_deref()
+                .map(brokk_bifrost_core::cache_leases::LeaseRegistry::new),
+            retiring_probe: Mutex::new(None),
             db_path,
+            last_background_gc: Mutex::new(None),
             lifetime: Arc::new(()),
             _ephemeral: ephemeral,
             #[cfg(any(test, feature = "test-support"))]
@@ -5222,11 +5326,25 @@ impl AnalyzerStore {
             #[cfg(any(test, feature = "test-support"))]
             missing_analysis_read_failure: AtomicUsize::new(usize::MAX),
             #[cfg(any(test, feature = "test-support"))]
+            import_resolver_identity_read_failure: AtomicUsize::new(usize::MAX),
+            #[cfg(any(test, feature = "test-support"))]
+            rust_file_placement_read_failure: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            rust_placement_mount_read_failure: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            rust_mounted_identifier_read_failure: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
             parsed_blob_transaction_starts: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-support"))]
             parsed_blob_point_contains_queries: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
             parsed_blob_membership_keys: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            import_graph_resolver_checks: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            before_import_graph_publish_hook: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            after_import_resolver_identity_read_hook: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             declaration_read_failure: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
@@ -5269,13 +5387,20 @@ impl AnalyzerStore {
         budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
     ) -> Result<Self> {
         let (conn, reader_source) = StoreWriter::persistent(db_path)?;
+        let planner_statistics_epoch = Mutex::new(conn.planner_statistics_epoch());
         Ok(Self {
+            summary_pass_gate: conn.summary_pass_gate(),
+            data_version_witness: Mutex::new(None),
             conn,
             readers: ReaderPool::new(reader_source.clone()),
             active_readers: ReaderPool::new(reader_source.clone()),
             streaming_readers: ReaderPool::new(reader_source),
+            planner_statistics_epoch,
+            rust_head_manifest_set_seed_checked: Mutex::new(BTreeMap::new()),
             #[cfg(any(test, feature = "test-support"))]
             crate_statement_counter: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            rust_claim_work_counter: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             feature_publication_statement_counter: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
@@ -5286,7 +5411,12 @@ impl AnalyzerStore {
             toolchain_verifications: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             workspace_selection_counters: WorkspaceSelectionCounters::default(),
+            leases: Some(brokk_bifrost_core::cache_leases::LeaseRegistry::new(
+                db_path,
+            )),
+            retiring_probe: Mutex::new(None),
             db_path: Some(db_path.to_path_buf()),
+            last_background_gc: Mutex::new(None),
             lifetime: Arc::new(()),
             _ephemeral: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -5296,11 +5426,25 @@ impl AnalyzerStore {
             #[cfg(any(test, feature = "test-support"))]
             missing_analysis_read_failure: AtomicUsize::new(usize::MAX),
             #[cfg(any(test, feature = "test-support"))]
+            import_resolver_identity_read_failure: AtomicUsize::new(usize::MAX),
+            #[cfg(any(test, feature = "test-support"))]
+            rust_file_placement_read_failure: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            rust_placement_mount_read_failure: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            rust_mounted_identifier_read_failure: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
             parsed_blob_transaction_starts: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-support"))]
             parsed_blob_point_contains_queries: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
             parsed_blob_membership_keys: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            import_graph_resolver_checks: Default::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            before_import_graph_publish_hook: Mutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            after_import_resolver_identity_read_hook: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             declaration_read_failure: Mutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
@@ -5460,7 +5604,8 @@ impl AnalyzerStore {
         config: &brokk_bifrost_core::analyzer::config::AnalyzerConfig,
         budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
     ) -> Result<Self> {
-        let path = unique_temp_db_path()?;
+        let directory = ephemeral_store_directory()?;
+        let path = directory.path().join("analyzer.db");
         let conn = crate::cache_db::open_unified_connection(&path).map_err(StoreError::new)?;
         let Some(resolved) = reader_source_path(&conn) else {
             return Err(StoreError::new(
@@ -5469,9 +5614,9 @@ impl AnalyzerStore {
         };
         Ok(Self::from_parts(
             conn,
-            resolved.clone(),
+            resolved,
             None,
-            Some(EphemeralDb { path: resolved }),
+            Some(directory),
             config,
             budget,
         ))
@@ -5527,6 +5672,75 @@ impl AnalyzerStore {
     /// run concurrently against WAL snapshots; the writer connection is never
     /// taken by these paths.
     #[doc(hidden)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer provenance verification for #15006; must not produce query answers"
+    )]
+    pub fn pinned_workspace_input_rows(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+    ) -> Result<Vec<PinnedWorkspaceInputRow>> {
+        let conn = self.read_conn()?;
+        let mut statement = conn.prepare_cached("SELECT input_kind, rel_path, blob_oid, file_present FROM workspace_file_versions WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3 AND valid_from <= ?4 AND (valid_until IS NULL OR ?4 < valid_until) ORDER BY input_kind, rel_path")?;
+        let rows = statement.query_map(
+            params![
+                snapshot.workspace_id.as_str(),
+                snapshot.lang,
+                snapshot.generation.0,
+                snapshot.revision
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<bool>>(3)?,
+                ))
+            },
+        )?;
+        rows.map(|row| {
+            let (kind, rel_path, oid, file_present) = row?;
+            let input_kind = match kind.as_str() {
+                "source" => PinnedWorkspaceInputKind::Source,
+                "configuration" => PinnedWorkspaceInputKind::Configuration,
+                _ => {
+                    return Err(StoreError::new(format!(
+                        "unknown pinned workspace input kind {kind:?}"
+                    )));
+                }
+            };
+            let blob_oid = git2::Oid::from_str(&oid).map_err(|error| {
+                StoreError::new(format!(
+                    "invalid pinned workspace input blob oid {oid:?}: {error}"
+                ))
+            })?;
+            Ok(PinnedWorkspaceInputRow {
+                input_kind,
+                rel_path,
+                blob_oid,
+                file_present,
+            })
+        })
+        .collect()
+    }
+
+    #[doc(hidden)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer provenance verification for #15006; must not produce query answers"
+    )]
+    pub fn retained_input_source_bytes(&self, content_oid: git2::Oid) -> Result<Option<Vec<u8>>> {
+        let conn = self.read_conn()?;
+        conn.query_row(
+            "SELECT source_bytes FROM workspace_input_sources WHERE content_oid = ?1",
+            [content_oid.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    #[doc(hidden)]
     pub fn read_conn(&self) -> Result<ReaderGuard<'_>> {
         let conn = self.checkout_read_conn()?;
         #[cfg(any(test, feature = "test-support"))]
@@ -5537,7 +5751,8 @@ impl AnalyzerStore {
             // use the persisted blob tables directly and do not need those
             // revisioned views.
             if !self.streaming_read_active() {
-                let snapshots = current_test_workspace_snapshots(&conn)?;
+                let (snapshots, _head_pin) =
+                    self.pin_current_head(|| current_test_workspace_snapshots(&conn))?;
                 self.select_workspace_snapshots(&mut conn, &snapshots)?;
             }
             conn
@@ -5556,8 +5771,53 @@ impl AnalyzerStore {
         &self,
         snapshots: &WorkspaceSnapshots,
     ) -> Result<ReaderGuard<'_>> {
+        #[cfg(any(test, feature = "test-support"))]
+        rust_claim_work::select_observer(self);
         let mut conn = self.checkout_read_conn()?;
         self.select_workspace_snapshots(&mut conn, snapshots)?;
+        Ok(conn)
+    }
+
+    /// Stable publication stamp `(local_write_epoch, main_data_version)` for
+    /// request-local Drop proof memo keys. Ephemeral stores stay in memory
+    /// (`data_version = 0`). Persistent stores observe cross-process commits
+    /// on a dedicated read-only connection, outside the pool and user tables.
+    /// Returns `None` during a local write or when the witness cannot be read.
+    #[doc(hidden)]
+    pub fn rust_drop_proof_publication_stamp(&self) -> Option<(u64, i64)> {
+        let write_epoch = self.conn.write_epoch();
+        if !write_epoch.is_multiple_of(2) {
+            return None;
+        }
+        let Some(path) = self
+            .db_path
+            .as_deref()
+            .filter(|_| self._ephemeral.is_none())
+        else {
+            return Some((write_epoch, 0));
+        };
+        let mut witness = self.data_version_witness.lock().ok()?;
+        if witness.is_none() {
+            *witness = Some(crate::cache_db::open_data_version_witness_connection(path).ok()?);
+        }
+        let Ok(data_version) = crate::cache_db::main_data_version(witness.as_ref()?) else {
+            // SQLite data_version values are connection-local. A replacement
+            // witness must never match a memo key from the failed connection.
+            self.conn.retire_write_epoch();
+            *witness = None;
+            return None;
+        };
+        (self.conn.write_epoch() == write_epoch).then_some((write_epoch, data_version))
+    }
+
+    /// Lease explicit revision identities without materializing TEMP selected_*
+    /// relations. Callers read main tables with their revision predicates and
+    /// keep multi-statement decisions inside one read transaction (#13570).
+    #[doc(hidden)]
+    pub(crate) fn revision_read(&self, snapshots: &WorkspaceSnapshots) -> Result<ReaderGuard<'_>> {
+        let pin = self.pin_revisions(snapshots)?;
+        let mut conn = self.checkout_read_conn()?;
+        conn.pin = Some(pin);
         Ok(conn)
     }
 
@@ -5597,6 +5857,20 @@ impl AnalyzerStore {
         self.conn.execute(job)
     }
 
+    fn execute_rust_claim_publication<T, F>(&self, job: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> T + Send + 'static,
+    {
+        #[cfg(any(test, feature = "test-support"))]
+        let observer = self.claim_work_observer();
+        self.execute_selection_publication(move |conn| {
+            #[cfg(any(test, feature = "test-support"))]
+            let _observer = rust_claim_work::ObserverScope::new(observer);
+            job(conn)
+        })
+    }
+
     /// Materialize `snapshots` in `guard`'s temp schema, unless that is already
     /// what the connection holds.
     ///
@@ -5610,6 +5884,7 @@ impl AnalyzerStore {
         guard: &mut ReaderGuard<'_>,
         snapshots: &WorkspaceSnapshots,
     ) -> Result<()> {
+        guard.pin = Some(self.pin_revisions(snapshots)?);
         let (conn, selection) = guard.connection_and_selection();
         self.apply_workspace_selection(conn, selection, snapshots)
     }
@@ -5791,41 +6066,28 @@ impl AnalyzerStore {
         Ok(reader)
     }
 
-    fn active_read_conn_for_resolution(
-        &self,
-        key: &resolution_selection::RetainedResolutionSelectionKey,
-    ) -> Result<ReaderGuard<'_>> {
-        let conn = self.read_conn_with_acquisition(
-            &self.active_readers,
-            crate::cache_db::open_readonly_temp_connection,
-            || {
-                self.active_readers
-                    .acquire_for_resolution(key, None)
-                    .expect("uncancellable resolution checkout")
-            },
-        )?;
-        Ok(conn)
-    }
-
-    /// [`Self::active_read_conn_for_resolution`] for a selection opener. The
-    /// pool wait observes `cancellation`; `None` means it stopped the wait.
+    /// The selected reader checkout observes `cancellation` while waiting for
+    /// the pool. `None` means it stopped the wait.
     fn cancellable_read_conn_for_resolution(
         &self,
         key: &resolution_selection::RetainedResolutionSelectionKey,
         cancellation: &CancellationToken,
     ) -> Result<Option<ReaderGuard<'_>>> {
+        // Pinned before the checkout, so the pin precedes every read it covers.
+        let pin = self.pin_revisions(&key.snapshots)?;
         let Some(acquired) = self
             .active_readers
             .acquire_for_resolution(key, Some(cancellation))
         else {
             return Ok(None);
         };
-        self.read_conn_with_acquisition(
+        let mut conn = self.read_conn_with_acquisition(
             &self.active_readers,
             crate::cache_db::open_readonly_temp_connection,
             || acquired,
-        )
-        .map(Some)
+        )?;
+        conn.pin = Some(pin);
+        Ok(Some(conn))
     }
 
     fn read_conn_with_acquisition<'a>(
@@ -5846,6 +6108,7 @@ impl AnalyzerStore {
                 // never on checkout of an already configured reader.
                 resolution_lexical::register_resolution_identity_functions(&conn)?;
                 rust_crates::register_point_export_functions(&conn)?;
+                rust_unit_summaries::register_digest_functions(&conn)?;
                 Ok(conn)
             }) {
                 Ok(conn) => SelectedReader {
@@ -5875,6 +6138,7 @@ impl AnalyzerStore {
             checkin: CheckinPlan::Reusable,
             _checkout_thread: std::marker::PhantomData,
             restore_reader_mmap_on_checkin: false,
+            pin: None,
         })
     }
 
@@ -5932,18 +6196,19 @@ impl AnalyzerStore {
     pub fn register_blobs(&self, keys: &[BlobKey], generation: GenerationId) -> Result<()> {
         let keys = keys.to_vec();
         self.conn.execute(move |conn| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             {
                 let _cascade = sealed_families::CascadeDelete::new(&tx);
                 let mut remove_stale = tx.prepare(STALE_BLOB_DELETE_SQL)?;
                 let mut insert = tx.prepare(
-                    "INSERT OR IGNORE INTO blobs(blob_oid, lang, generation, parse_variant) VALUES(?1, ?2, ?3, ?4)",
+                    "INSERT OR IGNORE INTO blobs(blob_oid, lang, generation, parse_variant, id) VALUES(?1, ?2, ?3, ?4, ?5)",
                 )?;
                 let mut seen = HashSet::default();
                 let mut checked_languages = HashSet::default();
                 for key in &keys {
                     if checked_languages.insert(&key.lang) { require_current_generation(&tx, &key.lang, generation)?; }
                     if seen.insert(key) {
+                        let replacement_id = prepare_stale_blob_replacement(&tx, key, generation, usize::MAX)?;
                         if key.lang == "csharp" && tx.query_row(
                             "SELECT EXISTS(SELECT 1 FROM blobs WHERE blob_oid=?1 AND lang=?2 AND parse_variant=?3 AND generation<>?4)",
                             params![key.oid.to_string(),key.lang,key.variant,generation.0],|r|r.get::<_,bool>(0))? {
@@ -5968,7 +6233,7 @@ impl AnalyzerStore {
                         for removed_generation in removed {
                             brokk_bifrost_core::definition_inventory::withdraw_definition_inventory_for_deleted_blob_tx(&tx, &key.oid.to_string(), &key.lang, removed_generation, key.variant)?;
                         }
-                        insert.execute(params![key.oid.to_string(), key.lang, generation.0, key.variant])?;
+                        insert.execute(params![key.oid.to_string(), key.lang, generation.0, key.variant, replacement_id])?;
                     }
                 }
             }
@@ -6108,12 +6373,43 @@ impl AnalyzerStore {
         self.fail_missing_analysis_read_after_for_test(0);
     }
 
+    /// Let `successful_reads` import resolver identity reads succeed, then fail
+    /// the next one.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn fail_import_resolver_identity_read_after_for_test(&self, successful_reads: usize) {
+        assert_ne!(successful_reads, usize::MAX);
+        self.import_resolver_identity_read_failure
+            .store(successful_reads, Ordering::SeqCst);
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn fail_missing_analysis_read_after_for_test(&self, successful_reads: usize) {
         assert_ne!(successful_reads, usize::MAX);
         self.missing_analysis_read_failure
             .store(successful_reads, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn fail_next_rust_file_placement_read_for_test(&self) {
+        self.rust_file_placement_read_failure
+            .store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn fail_next_rust_placement_mount_read_for_test(&self) {
+        self.rust_placement_mount_read_failure
+            .store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn fail_next_rust_mounted_identifier_read_for_test(&self) {
+        self.rust_mounted_identifier_read_failure
+            .store(true, Ordering::SeqCst);
     }
 
     /// `semantic_ir_epoch` is the producer epoch of the adapter's parse-time
@@ -8559,6 +8855,10 @@ impl AnalyzerStore {
         require_generation_map(&tx, generations, langs.iter().map(String::as_str))?;
         let snapshots = workspace_snapshots_conn(&tx, workspace_id, langs, generations)?;
         tx.commit()?;
+        drop(conn);
+        if let Some(rust_snapshot) = snapshots.get("rust") {
+            self.ensure_rust_head_manifest_set_seeded(rust_snapshot)?;
+        }
         Ok(snapshots)
     }
 
@@ -8577,7 +8877,135 @@ impl AnalyzerStore {
             .collect::<Result<HashMap<_, _>>>()?;
         let snapshots = workspace_snapshots_conn(&tx, workspace_id, langs, &generations)?;
         tx.commit()?;
+        drop(conn);
+        if let Some(rust_snapshot) = snapshots.get("rust") {
+            self.ensure_rust_head_manifest_set_seeded(rust_snapshot)?;
+        }
         Ok(snapshots)
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#11173: fast-path check before seeding head manifest-set digest"
+    )]
+    pub(crate) fn ensure_rust_head_manifest_set_seeded(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+    ) -> Result<()> {
+        if snapshot.lang != "rust" || self.rust_head_manifest_set_seed_already_checked(snapshot) {
+            return Ok(());
+        }
+        {
+            let conn = self.read_conn()?;
+            if !Self::rust_head_manifest_set_needs_seed(&conn, snapshot)? {
+                self.mark_rust_head_manifest_set_seed_checked(snapshot);
+                return Ok(());
+            }
+        }
+        self.seed_rust_head_manifest_set_if_head(snapshot)?;
+        self.mark_rust_head_manifest_set_seed_checked(snapshot);
+        Ok(())
+    }
+
+    pub(crate) fn rust_head_manifest_set_seed_already_checked(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+    ) -> bool {
+        self.rust_head_manifest_set_seed_checked
+            .lock()
+            .expect("Rust manifest seed check mutex poisoned")
+            .get(&(snapshot.workspace_id.clone(), snapshot.generation))
+            == Some(&snapshot.revision)
+    }
+
+    pub(crate) fn mark_rust_head_manifest_set_seed_checked(&self, snapshot: &WorkspaceSnapshotId) {
+        self.rust_head_manifest_set_seed_checked
+            .lock()
+            .expect("Rust manifest seed check mutex poisoned")
+            .insert(
+                (snapshot.workspace_id.clone(), snapshot.generation),
+                snapshot.revision,
+            );
+    }
+
+    pub(crate) fn clear_rust_head_manifest_set_seed_checked_for_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) {
+        self.rust_head_manifest_set_seed_checked
+            .lock()
+            .expect("Rust manifest seed check mutex poisoned")
+            .retain(|(ws, _), _| ws != workspace_id);
+    }
+
+    pub(crate) fn rust_head_manifest_set_needs_seed(
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+    ) -> Result<bool> {
+        if snapshot.lang != "rust" {
+            return Ok(false);
+        }
+        if matches!(
+            workspace_inputs::read_rust_snapshot_manifest_set_digest(conn, snapshot)?,
+            workspace_inputs::RetainedManifestSet::Recorded(_)
+        ) {
+            return Ok(false);
+        }
+        let head_revision: Option<i64> = conn
+            .prepare_cached(
+                "SELECT revision FROM workspace_heads
+                 WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2",
+            )?
+            .query_row(
+                params![snapshot.workspace_id.as_str(), snapshot.generation.get()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(head_revision == Some(snapshot.revision))
+    }
+
+    pub(crate) fn seed_rust_head_manifest_set_if_head(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+    ) -> Result<()> {
+        let snapshot = snapshot.clone();
+        self.conn.execute(move |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let head_revision: Option<i64> = tx
+                .prepare_cached(
+                    "SELECT revision FROM workspace_heads
+                     WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2",
+                )?
+                .query_row(
+                    params![snapshot.workspace_id.as_str(), snapshot.generation.get()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if head_revision == Some(snapshot.revision) {
+                workspace_inputs::seed_rust_head_manifest_set_digest(&tx, &snapshot)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#11173: test-support inspection of durable manifest-set digest"
+    )]
+    pub fn read_rust_snapshot_manifest_set_digest_for_test(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+    ) -> Result<Option<[u8; 32]>> {
+        let conn = self.read_conn()?;
+        Ok(
+            match workspace_inputs::read_rust_snapshot_manifest_set_digest(&conn, snapshot)? {
+                workspace_inputs::RetainedManifestSet::Recorded(digest) => Some(digest),
+                workspace_inputs::RetainedManifestSet::Unavailable => None,
+            },
+        )
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -9133,8 +9561,14 @@ impl AnalyzerStore {
     #[doc(hidden)]
     pub fn reclaim_stale_generations(&self, max_logical_rows: usize) -> Result<usize> {
         self.execute_selection_publication(move |conn| {
-            let reclaimed = reclaim_stale_generations_conn(conn, max_logical_rows)?;
-            rust_acquired_cargo_config::reclaim_all(conn)?;
+            let reclaimed = if max_logical_rows == 0 {
+                0
+            } else {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let reclaimed = reclaim_stale_generations_tx(&tx, max_logical_rows)?;
+                tx.commit()?;
+                reclaimed
+            };
             Ok(reclaimed)
         })
     }
@@ -9168,11 +9602,27 @@ impl AnalyzerStore {
             )?;
             let _cascade = sealed_families::CascadeDelete::new(&tx);
             tx.execute(
+                "DELETE FROM rust_workspace_claimed_paths WHERE workspace_id=?1",
+                params![workspace_id],
+            )?;
+            tx.prepare_cached(
+                "DELETE FROM rust_package_route_input_versions WHERE workspace_id=?1",
+            )?
+            .execute(params![workspace_id])?;
+            tx.execute(
                 "DELETE FROM rust_package_route_versions WHERE workspace_id = ?1",
                 params![workspace_id],
             )?;
             tx.execute(
+                "DELETE FROM rust_unit_manifest_bindings WHERE workspace_id = ?1",
+                params![workspace_id],
+            )?;
+            tx.execute(
                 "DELETE FROM rust_crate_versions WHERE workspace_id = ?1",
+                params![workspace_id],
+            )?;
+            tx.execute(
+                "DELETE FROM rust_content_frontiers WHERE workspace_id = ?1",
                 params![workspace_id],
             )?;
             tx.execute(
@@ -9192,7 +9642,6 @@ impl AnalyzerStore {
                 "DELETE FROM workspace_revisions WHERE workspace_id = ?1",
                 params![workspace_id],
             )?;
-            rust_acquired_cargo_config::reclaim_all(&tx)?;
             #[cfg(any(test, debug_assertions, feature = "test-support"))]
             drop(_cascade);
             tx.commit()?;
@@ -9269,6 +9718,18 @@ impl AnalyzerStore {
             lang,
             module_path,
         )
+    }
+
+    /// Candidates for ancestor-relative imports at any depth. The range
+    /// deliberately includes longer paths, which the caller checks structurally.
+    #[doc(hidden)]
+    pub fn rust_parent_import_target_blobs(&self, lang: &str) -> Result<Vec<Oid>> {
+        let mut blobs =
+            self.rust_fact_blob_oids(RUST_PARENT_IMPORT_TARGET_BLOBS_SQL, [lang], |text| {
+                Ok(Oid::from_str(&text)?)
+            })?;
+        blobs.sort();
+        Ok(blobs)
     }
 
     /// Blobs whose structured imports can name a module component.
@@ -10120,6 +10581,24 @@ impl AnalyzerStore {
         Ok(out)
     }
 }
+
+// A short namespace import has no written module path (or only `self`).
+// Read its terminal from the canonical source row when one backs the import.
+const RUST_PARENT_IMPORT_TARGET_BLOBS_SQL: &str = "SELECT DISTINCT keys.blob_oid
+             FROM rust_import_targets AS facts
+             JOIN blobs AS keys ON keys.id = facts.blob_id
+             WHERE facts.lang = ?1
+               AND (facts.module_path = 'super'
+                 OR (facts.module_path IN ('', 'self')
+                   AND (facts.imported_name = 'super' OR EXISTS (
+                     SELECT 1 FROM source_imports AS source
+                     WHERE source.blob_id = facts.blob_id
+                       AND source.import_id = facts.source_import_id
+                       AND source.identifier = 'super')))
+                 OR (facts.module_path >= 'super::super' AND facts.module_path < 'super::supes')
+                 OR (facts.module_path >= 'super::self' AND facts.module_path < 'super::selg')
+                 OR (facts.module_path >= 'self::super' AND facts.module_path < 'self::supes')
+                 OR (facts.module_path >= 'self::self' AND facts.module_path < 'self::selg'))";
 
 const RUST_MODULE_IMPORT_CANDIDATE_BLOBS_SQL: &str = "SELECT DISTINCT keys.blob_oid
      FROM rust_identifier_occurrences AS occurrence
@@ -11796,12 +12275,7 @@ fn definition_order_candidate_rows_for_languages<'a>(
     Ok(LimitedQueryRows::complete(rows, inspected))
 }
 
-#[derive(Debug, Clone, Copy)]
-#[doc(hidden)]
-pub enum PersistedLookupKey {
-    ExactFqn,
-    NormalizedFqn,
-}
+pub use brokk_bifrost_store_api::PersistedLookupKey;
 
 #[derive(Debug, Clone)]
 #[doc(hidden)]
@@ -12497,7 +12971,7 @@ pub fn rust_import_targets_sql(placeholders: &str) -> String {
                 facts.cfg_condition, facts.is_extern_crate, facts.is_macro_use,
                 facts.declaration_occurrence_id, facts.target_occurrence_id,
                 facts.alias_occurrence_id, facts.ordinal, facts.source_import_id,
-                facts.native_scope
+                facts.native_scope, facts.macro_use_scope, json(facts.macro_use_names)
          FROM blobs AS keys
          JOIN source_rust_import_targets AS facts ON facts.blob_id = keys.id
          WHERE keys.lang = ? AND keys.parse_variant = ? AND keys.blob_oid IN ({placeholders})
@@ -12636,6 +13110,19 @@ pub fn read_rust_usage_facts_bulk_with_session(
                 leading_absolute: row.get::<_, i64>(5)? != 0,
                 is_extern_crate: row.get::<_, i64>(13)? != 0,
                 is_macro_use: row.get::<_, i64>(14)? != 0,
+                macro_use_scope: {
+                    let is_extern_crate = row.get::<_, i64>(13)? != 0;
+                    let is_macro_use = row.get::<_, i64>(14)? != 0;
+                    let scope = row.get::<_, Option<i64>>(21)?;
+                    let names = row.get::<_, Option<String>>(22)?;
+                    brokk_bifrost_core::analyzer::rust_facts::decode_rust_extern_macro_use_scope(
+                        is_extern_crate,
+                        is_macro_use,
+                        scope,
+                        names.as_deref(),
+                    )
+                    .map_err(StoreError::corrupt)?
+                },
                 visibility: decode_rust_visibility(&visibility)
                     .unwrap_or_else(|| panic!("unknown persisted Rust visibility: {visibility}")),
                 cfg_condition: decode_rust_cfg_condition(&cfg_condition).unwrap_or_else(|| {
@@ -13157,14 +13644,7 @@ pub enum PreparedParsedBlobPreparation {
     Cancelled,
 }
 
-#[derive(Debug)]
-#[doc(hidden)]
-pub enum StructuralFactRowsRead {
-    Ready(PersistedStructuralFacts),
-    Exceeded { minimum_work_items: usize },
-    Unavailable,
-    Cancelled,
-}
+pub use brokk_bifrost_store_api::structural_vocabulary::StructuralFactRowsRead;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CSharpUndecidedScan {
@@ -14192,8 +14672,9 @@ fn try_persist_prepared_chunk_tx<P: PreparedPersistenceEnvelope>(
             cost.payload_bytes
         )));
     }
+    let mut surfaces = surface_relations::SurfaceBatch::default();
     for plan in plans {
-        let (_, surface_cost) = plan.publish(cancellation)?;
+        let (_, surface_cost) = plan.publish(&mut surfaces, cancellation)?;
         cost.logical_rows = cost.logical_rows.saturating_add(surface_cost.logical_rows);
         cost.payload_bytes = cost
             .payload_bytes
@@ -14543,7 +15024,7 @@ pub fn prepare_parse_time_semantic_ir(
     prepared: &PreparedSyntaxTree,
     key: &BlobKey,
     cancellation: &CancellationToken,
-    memory_owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    cache: &cache_budget::StoreCacheBudget,
 ) -> Result<Option<ParseTimeSemanticIr>> {
     let lang = key.lang.as_str();
     let oid = key.oid.to_string();
@@ -14565,7 +15046,7 @@ pub fn prepare_parse_time_semantic_ir(
             prepared,
             content,
             cancellation,
-            memory_owner,
+            cache.owner(),
         ) {
             Some(lowered) => lowered,
             None => return Ok(None),
@@ -14574,7 +15055,48 @@ pub fn prepare_parse_time_semantic_ir(
     let lowered = match artifact {
         Some(artifact) => {
             let _partial_flows = crate::profiling::scope("semantic_ir.partial_flows");
-            match parse_time_partial_flows(&artifact, prepared, cancellation) {
+            let flows = if lang == "rust"
+                && cache.parse_time_partial_flows.can_retain()
+                && !artifact.procedures().is_empty()
+            {
+                let SemanticIrLoweringOutcome::Complete { parts } = &outcome else {
+                    unreachable!("only a complete lowering has a validated artifact")
+                };
+                let file_anchor = crate::analyzer::semantic::lowering::source_anchor(
+                    prepared.tree().root_node(),
+                    0,
+                )
+                .expect("the procedure inventory validated the file anchor");
+                let digests = {
+                    let _verify =
+                        crate::profiling::scope("semantic_ir.partial_flows.input_digests");
+                    let mut digests = Vec::with_capacity(parts.len());
+                    for procedure in parts {
+                        if cancellation.is_cancelled() {
+                            return Ok(None);
+                        }
+                        digests.push(semantic_ir::flow_input_digest(
+                            procedure,
+                            content,
+                            file_anchor,
+                            cancellation,
+                        ));
+                    }
+                    digests
+                };
+                parse_time_partial_flows_cached(
+                    &artifact,
+                    prepared,
+                    cancellation,
+                    &producer_epoch,
+                    &digests,
+                    file_anchor,
+                    &cache.parse_time_partial_flows,
+                )
+            } else {
+                produce_parse_time_partial_flows(&artifact, prepared, cancellation)
+            };
+            match flows {
                 Some(flows) => Some((artifact, flows)),
                 None => return Ok(None),
             }
@@ -14871,8 +15393,7 @@ fn visit_file_state_index_entries<A: StoreLanguageAdapter>(
     }
 }
 
-#[doc(hidden)]
-pub type IndexEntryDigest = (IndexFamily, Box<[u8]>, StableDigest);
+pub use brokk_bifrost_store_api::IndexEntryDigest;
 
 /// A conservative candidate mounted in the selected workspace snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15515,7 +16036,7 @@ fn hash_index_sql_value(
 }
 
 #[doc(hidden)]
-pub fn collect_stored_units<A: StoreLanguageAdapter>(
+pub fn collect_stored_units<A: StoreLanguageAdapter + ?Sized>(
     adapter: &A,
     state: &FileState,
 ) -> Vec<StoredUnit> {
@@ -15959,6 +16480,7 @@ fn hydrate_file_state_conn<A: StoreLanguageAdapter>(
     }
 
     let mut state = FileState {
+        retention_charge: Default::default(),
         source: String::new(),
         package_name: meta.content_package,
         content_qualifier: meta.raw_content_package,
@@ -15985,7 +16507,7 @@ fn hydrate_file_state_conn<A: StoreLanguageAdapter>(
         signature_metadata_signature_ordinals,
         cpp_template_metadata,
         ranges,
-        children,
+        children: children.into(),
         type_aliases,
         ruby_method_dispatch_modes,
         scala_traits,
@@ -16350,6 +16872,7 @@ fn hydrate_file_states_conn<A: StoreLanguageAdapter>(
         }
 
         let mut state = FileState {
+            retention_charge: Default::default(),
             source: source.unwrap_or("").to_string(),
             package_name: adapter.hydrate_content_qualifier_with_conn(
                 conn,
@@ -16375,7 +16898,7 @@ fn hydrate_file_states_conn<A: StoreLanguageAdapter>(
             signature_metadata_signature_ordinals,
             cpp_template_metadata,
             ranges,
-            children,
+            children: children.into(),
             type_aliases,
             ruby_method_dispatch_modes,
             scala_traits,
@@ -16456,7 +16979,13 @@ pub fn read_blob_meta<A: StoreLanguageAdapter>(
         raw_content_package: content_package,
         type_identifiers,
         stored_unit_count: i64_to_usize(stored_unit_count)?,
-        completeness: crate::analyzer::ParseCompleteness::from_label(&completeness),
+        completeness: crate::analyzer::ParseCompleteness::from_label(&completeness).ok_or_else(
+            || {
+                StoreError::corrupt(format!(
+                    "unknown persisted parse completeness {completeness:?}"
+                ))
+            },
+        )?,
         side_counts,
     }))
 }
@@ -16642,6 +17171,150 @@ pub fn chunk_placeholders(chunk: &[String]) -> String {
         .join(",")
 }
 
+/// Writer chunk target calibrated against SQLite's allocation curve (#13454):
+/// a 4 MiB bind used about 12 MiB of SQLite allocations, versus 48 MiB at 16 MiB.
+/// Larger items that fit SQLITE_LIMIT_LENGTH run alone; items beyond it fail with ValueTooLarge.
+pub(crate) const WRITER_JSON_ARRAY_BATCH_TARGET_BYTES: usize = 4 * 1024 * 1024;
+
+/// Chunk `items` into JSON arrays whose UTF-8 byte lengths fit within `conn`'s
+/// `SQLITE_LIMIT_LENGTH`, invoking `visit` once per non-empty JSON array batch
+/// in input order.
+///
+/// The limit is read directly from `conn` rather than hard-coded. Measuring
+/// encoded bytes avoids guessing a row count for variable-width strings and
+/// paths, and binding each batch as a single `json_each` parameter keeps the
+/// SQLite variable count constant.
+///
+/// Atomicity stays with the caller: for a logical write spanning multiple
+/// batches, pass the open [`rusqlite::Transaction`] (which derefs to
+/// [`Connection`]) so every batch commits or rolls back together.
+///
+/// `visit` returns `Ok(true)` to continue to the next batch, or `Ok(false)` to
+/// stop iteration early (for example on cancellation or budget exhaustion), in
+/// which case this function returns `Ok(false)`. When every batch completes
+/// (including when `items` is empty), this function returns `Ok(true)`.
+///
+/// A single item whose encoded JSON array (`[<item>]`) alone exceeds `conn`'s
+/// `SQLITE_LIMIT_LENGTH` fails before calling `visit` with
+/// [`brokk_bifrost_core::analyzer::store_error::StoreErrorKind::ValueTooLarge`]
+/// and write context (`table`, `statement`, and encoded byte size), never
+/// truncating or passing an oversize parameter to SQLite. If SQLite itself
+/// reports `ValueTooLarge` during `visit`, this helper attaches the same write
+/// context once using the batch's UTF-8 byte length; callers should not wrap
+/// `ValueTooLarge` with `with_write_context` inside `visit`.
+pub(crate) fn for_each_json_array_batch<T: serde::Serialize>(
+    conn: &Connection,
+    table: &str,
+    statement: &str,
+    items: impl IntoIterator<Item = T>,
+    visit: impl FnMut(&str) -> Result<bool>,
+) -> Result<bool> {
+    for_each_json_array_batch_with_target(conn, table, statement, usize::MAX, items, visit)
+}
+
+/// Batch as in [`for_each_json_array_batch`], using `target_bytes` to split
+/// arrays while still allowing a single item up to SQLite's length limit.
+pub(crate) fn for_each_json_array_batch_with_target<T: serde::Serialize>(
+    conn: &Connection,
+    table: &str,
+    statement: &str,
+    target_bytes: usize,
+    items: impl IntoIterator<Item = T>,
+    mut visit: impl FnMut(&str) -> Result<bool>,
+) -> Result<bool> {
+    use brokk_bifrost_core::analyzer::store_error::StoreErrorKind;
+
+    let limit = usize::try_from(conn.limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH)?)
+        .expect("SQLite's length limit is nonnegative");
+    let chunk_target = target_bytes.min(limit);
+    let mut invoke = |batch: &str| -> Result<bool> {
+        visit(batch).map_err(|error| {
+            if error.kind() == StoreErrorKind::ValueTooLarge {
+                error.with_write_context(table, statement, Some(batch.len()))
+            } else {
+                error
+            }
+        })
+    };
+    let mut batch = String::from("[");
+    for item in items {
+        let encoded = serde_json::to_string(&item).expect("SQLite JSON batch items serialize");
+        let single_batch_bytes = encoded.len().saturating_add(2);
+        if single_batch_bytes > limit {
+            let mut error = StoreError::new(format!(
+                "JSON batch item of {single_batch_bytes} bytes ({} encoded + 2 array delimiters) exceeds SQLite SQLITE_LIMIT_LENGTH ({limit} bytes)",
+                encoded.len(),
+            ));
+            error.kind = StoreErrorKind::ValueTooLarge;
+            return Err(error.with_write_context(table, statement, Some(single_batch_bytes)));
+        }
+        // Include the separating comma (when non-empty) and closing bracket.
+        if batch.len() > 1
+            && batch.len().saturating_add(encoded.len()).saturating_add(2) > chunk_target
+        {
+            batch.push(']');
+            if !invoke(&batch)? {
+                return Ok(false);
+            }
+            batch.clear();
+            batch.push('[');
+        }
+        if batch.len() > 1 {
+            batch.push(',');
+        }
+        batch.push_str(&encoded);
+    }
+    if batch.len() > 1 {
+        batch.push(']');
+        if !invoke(&batch)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Observe the serialized JSON in live test statements ending in FROM json_each(?N).
+/// Test inputs contain no apostrophes, so SQL adds no escaping to the array.
+#[cfg(test)]
+fn observe_json_publication_batches(
+    conn: &Connection,
+    prefix: &'static str,
+    observe: impl Fn(usize) + Send + Sync + 'static,
+) -> brokk_bifrost_core::cache_db::sql_profile::ListenerGuard {
+    use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_statement_listener};
+    use rusqlite::ffi;
+
+    attach_statement_listener(
+        conn,
+        Arc::new(move |event| {
+            let ListenerEvent::Statement {
+                statement,
+                sql: Some(sql),
+            } = event
+            else {
+                return;
+            };
+            if sql.starts_with(prefix) {
+                // SAFETY: the listener runs synchronously on this live statement.
+                // SQLite allocates the NUL-terminated string and we free it.
+                let bytes = unsafe {
+                    let expanded = ffi::sqlite3_expanded_sql(statement as *mut ffi::sqlite3_stmt);
+                    assert!(!expanded.is_null());
+                    let sql = std::ffi::CStr::from_ptr(expanded).to_string_lossy();
+                    let len = sql
+                        .rsplit_once("FROM json_each('")
+                        .and_then(|(_, array)| array.strip_suffix("')"))
+                        .map(str::len);
+                    drop(sql);
+                    ffi::sqlite3_free(expanded.cast());
+                    len
+                };
+                observe(bytes.expect("publication statement ends in a JSON array bind"));
+            }
+        }),
+    )
+}
+
 fn read_grouped_bulk_rows<T>(
     conn: &Connection,
     key: &BlobKey,
@@ -16721,7 +17394,12 @@ fn read_blob_meta_bulk(conn: &Connection, key: &BlobKey, oids: &[String]) -> Res
                     content_package,
                     type_identifiers: HashSet::default(),
                     stored_unit_count: i64_to_usize(stored_unit_count)?,
-                    completeness: crate::analyzer::ParseCompleteness::from_label(&completeness),
+                    completeness: crate::analyzer::ParseCompleteness::from_label(&completeness)
+                        .ok_or_else(|| {
+                            StoreError::corrupt(format!(
+                                "unknown persisted parse completeness {completeness:?}"
+                            ))
+                        })?,
                     side_counts: side_table_counts_from_raw(raw_side_counts)?,
                 },
             );
@@ -17752,20 +18430,28 @@ fn candidate_with_hydrated_fq(
     }
 }
 
-fn code_unit_from_hydrated_row(
+#[doc(hidden)]
+pub fn code_unit_from_hydrated_row(
     row: &HydratedCandidateRow,
     file: &ProjectFile,
     fq: FqName,
     package_segment_count: usize,
 ) -> CodeUnit {
-    CodeUnit::from_fq(
+    let unit = CodeUnit::from_fq(
         file.clone(),
         row.kind,
         fq,
         package_segment_count,
         row.signature.clone(),
         row.flags.synthetic,
-    )
+    );
+    if row.lang == "rust"
+        && let Some(anchor) = row.fq.as_ref().and_then(|identity| identity.anchor)
+    {
+        unit.with_package_anchor(anchor)
+    } else {
+        unit
+    }
 }
 
 impl CandidateRowContainer for CandidateRow {
@@ -18398,6 +19084,7 @@ fn search_candidate_name_rows_sql(
                             format!(
                                 r"(units.short_name LIKE ?{parameter} ESCAPE '\'
                                   OR units.content_qualifier LIKE ?{parameter} ESCAPE '\'
+                                  OR (units.lang = 'rust' AND units.exact_fqn_tail LIKE ?{parameter} ESCAPE '\')
                                   OR active.package_literals LIKE ?{parameter} ESCAPE '\')"
                             )
                         })
@@ -18421,7 +19108,10 @@ fn search_candidate_name_rows_sql(
         .join(" ");
     let sql = format!(
         "SELECT CASE units.lang {language_cases} END,
-                keys.blob_oid, units.unit_key, units.short_name, units.content_qualifier, keys.parse_variant
+                keys.blob_oid, units.unit_key, units.short_name, units.content_qualifier, keys.parse_variant,
+                CASE WHEN units.lang = 'rust' THEN units.exact_fqn_tail END,
+                CASE WHEN units.lang = 'rust' THEN units.fq_anchor_kind END,
+                CASE WHEN units.lang = 'rust' THEN units.fq_anchor_pop END
          FROM temp.active_blob_oids AS active
          CROSS JOIN blobs AS keys
            ON keys.blob_oid = active.blob_oid AND keys.lang = active.lang AND keys.parse_variant = active.parse_variant
@@ -18484,7 +19174,7 @@ fn cpp_search_owner_name_rows_sql(
         .join(" ");
     (format!("SELECT CASE units.lang {language_cases} END,
                 keys.blob_oid, units.unit_key,
-                owner.short_name || '.' || member.segment, owner.content_qualifier, keys.parse_variant
+                owner.short_name || '.' || member.segment, owner.content_qualifier, keys.parse_variant, NULL, NULL, NULL
          FROM temp.active_blob_oids AS active
          CROSS JOIN blobs AS keys ON keys.blob_oid = active.blob_oid AND keys.lang = active.lang AND keys.parse_variant = active.parse_variant
          CROSS JOIN code_units AS units ON units.blob_id = keys.id
@@ -18545,6 +19235,19 @@ fn search_candidate_name_rows_conn_cancellable(
         let blob_oid = Oid::from_str(&oid_text).map_err(|err| {
             rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(err))
         })?;
+        let rust_anchor = match (
+            row.get::<_, Option<String>>(7)?.as_deref(),
+            row.get::<_, Option<u8>>(8)?,
+        ) {
+            (None, None) => None,
+            (Some("own_module"), Some(pop)) => Some(PackageAnchor::OwnModule { pop }),
+            (Some("crate_root"), Some(0)) => Some(PackageAnchor::CrateRoot),
+            (kind, pop) => {
+                return Err(StoreError::corrupt(format!(
+                    "invalid search name anchor: {kind:?}, {pop:?}"
+                )));
+            }
+        };
         rows.push(SearchCandidateNameRow {
             lang_index,
             blob_oid,
@@ -18552,6 +19255,8 @@ fn search_candidate_name_rows_conn_cancellable(
             unit_key: row.get(2)?,
             short_name: row.get(3)?,
             content_qualifier: row.get(4)?,
+            rust_tail: row.get(6)?,
+            rust_anchor,
         });
     }
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
@@ -19719,18 +20424,38 @@ fn ensure_language_epochs_tx(
         }
         let _cascade = sealed_families::CascadeDelete::new(&tx);
         if lang == "rust" {
+            tx.execute("DELETE FROM rust_workspace_claimed_paths", [])?;
+            tx.execute("DELETE FROM rust_unit_manifest_binding_receipts", [])?;
+            tx.execute("DELETE FROM rust_unit_manifest_bindings", [])?;
+            tx.prepare_cached("DELETE FROM rust_package_route_active_attempts")?
+                .execute([])?;
+            tx.prepare_cached("DELETE FROM rust_package_route_input_versions")?
+                .execute([])?;
+            tx.prepare_cached("DELETE FROM rust_package_route_publications")?
+                .execute([])?;
             tx.execute("DELETE FROM rust_package_route_versions", [])?;
             tx.execute("DELETE FROM rust_crate_versions WHERE lang = ?1", [lang])?;
+            // A store below the frontier evidence migration (an upgrade test's
+            // pre-migration schema rotates before it migrates) has no frontier
+            // rows to retire; every other error still propagates.
+            let frontiers: bool = tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema
+                 WHERE type = 'table' AND name = 'rust_content_frontiers')",
+                )?
+                .query_row([], |row| row.get(0))?;
+            if frontiers {
+                tx.execute("DELETE FROM rust_content_frontiers", [])?;
+            }
             tx.execute("DELETE FROM rust_crate_reconciliations", [])?;
         }
-        // Summaries are keyed by generation, so a rotation strands every version
-        // row of the language. Withdraw them and delete the headers nothing binds.
-        if tx.execute(unit_summaries::DELETE_LANGUAGE_VERSIONS_SQL, [lang])? > 0 {
-            tx.execute(unit_summaries::DELETE_UNBOUND_SUMMARIES_SQL, [])?;
-        }
+        // Withdraw old selections. The bounded collector owns the payload
+        // of any summary or topology this rotation leaves unbound.
+        tx.execute(unit_summaries::DELETE_LANGUAGE_VERSIONS_SQL, [lang])?;
         if lang == "rust" {
-            // After the summary withdrawal: Rust summary versions bind topologies too.
-            tx.execute(rust_crates::DELETE_UNBOUND_TOPOLOGIES_SQL, [])?;
+            // Reusing an earlier epoch string must not rebind the topology's
+            // old generation-local blob IDs while its payload awaits GC.
+            brokk_bifrost_core::cache_gc::tombstone_unbound_rust_topologies(&tx)?;
         }
         let generation: i64 = tx.query_row(
             "UPDATE analysis_generation_sequence
@@ -20010,6 +20735,7 @@ fn certify_rust_listing(
     dependency_file_evidence::publish_with_acquired(tx, &opened, acquired)?;
     write_rust_listing_certificate(tx, &opened, listing)?;
     workspace_inputs::certify_unchanged_selected_set(tx, &opened, snapshot)?;
+    workspace_inputs::certify_unchanged_rust_manifest_set(tx, &opened, snapshot)?;
     Ok(opened)
 }
 
@@ -20017,28 +20743,36 @@ fn require_base_workspace_revision(
     tx: &rusqlite::Transaction<'_>,
     workspace_id: &WorkspaceId,
     base_snapshots: &WorkspaceSnapshots,
+    base_incarnations: &WorkspaceProjectionIncarnations,
     lang: &str,
     generation: GenerationId,
 ) -> Result<i64> {
     require_current_generation(tx, lang, generation)?;
-    let head_revision = tx.query_row(
-        "SELECT revision FROM workspace_heads
-         WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3",
-        params![workspace_id.as_str(), lang, generation.0],
-        |row| row.get::<_, i64>(0),
-    )?;
-    let base_revision = base_snapshots
+    let base = base_snapshots
         .get(lang)
         .filter(|snapshot| {
             snapshot.workspace_id == *workspace_id && snapshot.generation == generation
         })
-        .map(|snapshot| snapshot.revision)
         .ok_or_else(|| {
             StoreError::new(format!(
                 "missing base workspace revision for {lang} generation {}",
                 generation.0
             ))
         })?;
+    let incarnation = base_incarnations.get(lang).copied().ok_or_else(|| {
+        StoreError::stale_generation(format!(
+            "missing captured workspace incarnation for {lang} generation {}",
+            generation.0
+        ))
+    })?;
+    require_workspace_projection_incarnation(tx, base, incarnation)?;
+    let base_revision = base.revision;
+    let head_revision = tx.query_row(
+        "SELECT revision FROM workspace_heads
+         WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3",
+        params![workspace_id.as_str(), lang, generation.0],
+        |row| row.get::<_, i64>(0),
+    )?;
     if head_revision != base_revision {
         return Err(StoreError::new(format!(
             "workspace revision conflict for {lang}: analyzer has {base_revision}, head is {head_revision}"
@@ -20209,135 +20943,6 @@ fn stored_blob_cascade_costs_conn(
 /// builder asserts against.
 const CASCADE_ARITY_LADDER: [usize; 2] = [16, PersistBatchTargets::PRODUCTION.max_blobs];
 
-// These are the projection rows written by insert_rust_fact_rows. Canonical
-// source manifests explicitly exclude them. Integer coordinates and repeated
-// language partition keys are not charged as semantic payload.
-const RUST_PROJECTION_PAYLOAD_COLUMNS: &[(&str, &[&str])] = &[
-    (
-        "rust_exports",
-        &["exported_name", "source_path", "imported_name"],
-    ),
-    (
-        "rust_import_targets",
-        &[
-            "module_path",
-            "bound_name",
-            "imported_name",
-            "visibility",
-            "cfg_condition",
-            "owner_module",
-        ],
-    ),
-    ("rust_identifier_occurrences", &["identifier"]),
-    ("source_rust_item_macros", &["macro_name", "decoration_cfg"]),
-    ("rust_include_edges", &["relative_path", "file_name"]),
-    (
-        "rust_include_host_bindings",
-        &["local_name", "module_specifier", "imported_name", "kind"],
-    ),
-];
-
-/// The semantic IR head's `logical_rows` is the head plus every child row. Its
-/// children go with the head through `ON DELETE CASCADE`, so the head is the
-/// one place this count reads. A blob without a head counts zero.
-fn semantic_ir_cascade_rows_sql(blob_id: &str) -> String {
-    format!(
-        "COALESCE((SELECT logical_rows FROM semantic_ir_publications WHERE blob_id = {blob_id}), 0)"
-    )
-}
-
-fn semantic_ir_cascade_payload_bytes_sql(blob_id: &str) -> String {
-    format!(
-        "COALESCE((SELECT payload_bytes FROM semantic_ir_publications WHERE blob_id = {blob_id}), 0)"
-    )
-}
-
-#[doc(hidden)]
-pub fn rust_projection_cascade_rows_sql(blob_id: &str) -> String {
-    RUST_PROJECTION_PAYLOAD_COLUMNS
-        .iter()
-        .map(|(table, _)| format!("(SELECT COUNT(*) FROM {table} WHERE blob_id = {blob_id})"))
-        .collect::<Vec<_>>()
-        .join(" + ")
-}
-
-#[doc(hidden)]
-pub fn rust_projection_cascade_payload_bytes_sql(blob_id: &str) -> String {
-    RUST_PROJECTION_PAYLOAD_COLUMNS
-        .iter()
-        .map(|(table, columns)| {
-            let bytes = columns
-                .iter()
-                .map(|column| format!("COALESCE(length(CAST({column} AS BLOB)),0)"))
-                .collect::<Vec<_>>()
-                .join(" + ");
-            format!("COALESCE((SELECT SUM({bytes}) FROM {table} WHERE blob_id = {blob_id}),0)")
-        })
-        .collect::<Vec<_>>()
-        .join(" + ")
-}
-
-// One whole-blob row authority for replacement and stale reclamation. The
-// caller supplies the blob key expression; all three queries bind meta
-// to that same blob. Headerless capsules own no parsed metadata rows.
-fn surface_cascade_payload_bytes_sql(blob_id: &str) -> String {
-    format!(
-        "COALESCE((SELECT SUM(length(CAST(producer_epoch AS BLOB)) + length(list_digest) + length(fingerprint)) FROM surface_sets WHERE blob_id = {blob_id}), 0)"
-    )
-}
-
-fn complete_blob_cascade_rows_sql(blob_id: &str) -> String {
-    let class_set_rows = class_set_summary_cascade_rows_sql(blob_id);
-    let rust_projection_rows = rust_projection_cascade_rows_sql(blob_id);
-    let semantic_ir_rows = semantic_ir_cascade_rows_sql(blob_id);
-    format!(
-        "1 + CASE WHEN meta.blob_id IS NULL THEN
-         COALESCE((SELECT logical_rows FROM resolution_fragment_interiors
-           WHERE blob_id = {blob_id} AND publication_state = 'complete'), 0) ELSE
-         1 + meta.stored_unit_count + meta.range_count + meta.signature_count
-           + meta.signature_metadata_count
-           + (SELECT COUNT(*) FROM unit_signature_parameters AS parameters
-              WHERE parameters.blob_id = meta.blob_id)
-           + (SELECT COUNT(*) FROM unit_cpp_class_template_parameters AS cpp_parameters
-              WHERE cpp_parameters.blob_id = meta.blob_id)
-           + (SELECT COUNT(*) FROM unit_cpp_class_template_alias_components AS cpp_components
-              WHERE cpp_components.blob_id = meta.blob_id)
-           + (SELECT COUNT(*) FROM unit_cpp_class_template_expressions AS cpp_expressions
-              WHERE cpp_expressions.blob_id = meta.blob_id)
-           + (SELECT COUNT(*) FROM unit_cpp_class_template_terms AS cpp_terms
-              WHERE cpp_terms.blob_id = meta.blob_id)
-           + meta.supertype_count + meta.child_count
-           + meta.import_statement_count + meta.type_identifier_count
-           + (SELECT COUNT(*) FROM code_unit_fq_segments AS fq_segments
-              WHERE fq_segments.blob_id = meta.blob_id)
-           + (SELECT COALESCE(SUM(row_count), 0) + COUNT(*)
-              FROM blob_optional_fact_manifest AS manifest
-              WHERE manifest.blob_id = meta.blob_id)
-           + COALESCE((SELECT facts.logical_rows FROM source_fact_manifests AS facts
-              WHERE facts.blob_id = meta.blob_id AND facts.publication_state = 'complete'), 0)
-           + (SELECT COUNT(*) FROM blob_reference_fact_manifests AS reference_manifest
-              WHERE reference_manifest.blob_id = meta.blob_id)
-           + COALESCE((
-               SELECT interior.logical_rows - CASE
-                 WHEN meta.declaration_visibility_version IS NOT NULL
-                 THEN interior.expected_declaration_visibility_property_count ELSE 0 END
-               FROM resolution_fragment_interiors AS interior
-               WHERE interior.blob_id = meta.blob_id
-                 AND interior.publication_state = 'complete'
-             ), 0)
-           + (SELECT COUNT(*) FROM blob_payload_costs AS costs
-              WHERE costs.blob_id = meta.blob_id) END
-         + (SELECT COUNT(*) FROM csharp_source_condition_symbols WHERE blob_id = {blob_id})
-         + (SELECT COUNT(*) FROM csharp_undecided_chains WHERE blob_id = {blob_id})
-         + {class_set_rows}
-         + {rust_projection_rows}
-         + {semantic_ir_rows}
-         + (SELECT COUNT(*) FROM surface_sets WHERE blob_id = {blob_id})
-         + (SELECT COUNT(*) FROM surface_ids JOIN surface_sets USING(set_id) WHERE blob_id = {blob_id})
-         + (SELECT COUNT(*) FROM workspace_resolution_content_roots WHERE blob_id = {blob_id})"
-    )
-}
-
 #[doc(hidden)]
 pub fn stored_blob_cascade_costs_sql(key_count: usize) -> String {
     assert!((1..=PersistBatchTargets::PRODUCTION.max_blobs).contains(&key_count));
@@ -20349,6 +20954,7 @@ pub fn stored_blob_cascade_costs_sql(key_count: usize) -> String {
     let class_set_bytes = class_set_summary_cascade_payload_bytes_sql("blob.id");
     let semantic_ir_bytes = semantic_ir_cascade_payload_bytes_sql("blob.id");
     let surface_bytes = surface_cascade_payload_bytes_sql("blob.id");
+    let placement_bytes = rust_placement_root_route_cascade_payload_bytes_sql("blob.id");
     format!(
         "WITH requested(ordinal, blob_oid, lang, parse_variant) AS (VALUES {requested})
          SELECT requested.ordinal,
@@ -20356,13 +20962,13 @@ pub fn stored_blob_cascade_costs_sql(key_count: usize) -> String {
            meta.blob_id IS NOT NULL,
            CASE WHEN blob.id IS NULL THEN 0 ELSE {complete_rows} END,
            CASE WHEN blob.id IS NULL THEN 0
-             WHEN meta.blob_id IS NULL THEN {class_set_bytes} + {semantic_ir_bytes} + {surface_bytes}
+             WHEN meta.blob_id IS NULL THEN {class_set_bytes} + {semantic_ir_bytes} + {surface_bytes} + {placement_bytes}
                + COALESCE((SELECT payload_bytes FROM resolution_fragment_interiors
                  WHERE blob_id = blob.id AND publication_state = 'complete'), 0)
                + COALESCE((SELECT SUM(length(workspace_id) + length(lang))
                  FROM workspace_resolution_content_roots WHERE blob_id = blob.id), 0)
              WHEN costs.payload_bytes IS NULL THEN NULL
-             ELSE costs.payload_bytes + {class_set_bytes} + {surface_bytes}
+             ELSE costs.payload_bytes + {class_set_bytes} + {surface_bytes} + {placement_bytes}
                + COALESCE((SELECT SUM(length(workspace_id) + length(lang))
                  FROM workspace_resolution_content_roots WHERE blob_id = blob.id), 0) END
          , (SELECT COUNT(*) FROM workspace_resolution_content_roots AS roots
@@ -20379,232 +20985,6 @@ pub fn stored_blob_cascade_costs_sql(key_count: usize) -> String {
            ON meta.blob_id = blob.id
          LEFT JOIN blob_payload_costs AS costs
            ON costs.blob_id = meta.blob_id"
-    )
-}
-
-#[derive(Clone, Copy)]
-struct ClassSetCascadeChild {
-    table: &'static str,
-    payload_bytes: &'static str,
-}
-
-const CLASS_SET_SUMMARY_CASCADE_CHILDREN: [ClassSetCascadeChild; 7] = [
-    ClassSetCascadeChild {
-        table: "class_set_summary_facts",
-        payload_bytes: "length(CAST(child_cost.fact_kind AS BLOB))
-             + length(CAST(child_cost.source_kind AS BLOB))
-             + COALESCE(length(child_cost.source_event_key), 0)
-             + COALESCE(length(child_cost.carrier_key), 0)
-             + COALESCE(length(child_cost.sink_event_key), 0)",
-    },
-    ClassSetCascadeChild {
-        table: "class_set_summary_exits",
-        payload_bytes: "length(CAST(child_cost.exit_kind AS BLOB))",
-    },
-    ClassSetCascadeChild {
-        table: "class_set_summary_reached",
-        payload_bytes: "0",
-    },
-    ClassSetCascadeChild {
-        table: "class_set_summary_dependencies",
-        payload_bytes: "length(child_cost.callee_procedure_lineage)
-             + length(child_cost.callee_entry_selector_digest)
-             + length(child_cost.expected_output_digest)
-             + length(child_cost.consumed_child_lookup_digest)
-             + length(CAST(child_cost.entry_kind AS BLOB))
-             + COALESCE(length(child_cost.entry_carrier_key), 0)
-             + COALESCE(length(child_cost.entry_source_behavior_digest), 0)",
-    },
-    ClassSetCascadeChild {
-        table: "class_set_summary_dependency_sources",
-        payload_bytes: "length(child_cost.source_event_digest)",
-    },
-    ClassSetCascadeChild {
-        table: "class_set_summary_reads",
-        payload_bytes: "length(child_cost.key_digest) + length(CAST(child_cost.kind AS BLOB))
-             + COALESCE(length(CAST(child_cost.family AS BLOB)), 0)
-             + COALESCE(length(CAST(child_cost.languages AS BLOB)), 0)
-             + COALESCE(length(CAST(child_cost.rel_path AS BLOB)), 0)
-             + COALESCE(length(CAST(child_cost.name AS BLOB)), 0)
-             + COALESCE(length(child_cost.index_key), 0)
-             + COALESCE(length(CAST(child_cost.blob_oid AS BLOB)), 0)
-             + COALESCE(length(child_cost.subject), 0)
-             + COALESCE(length(child_cost.digest), 0)",
-    },
-    ClassSetCascadeChild {
-        table: "class_set_summary_charges",
-        payload_bytes: "length(CAST(child_cost.charge_kind AS BLOB))",
-    },
-];
-
-const CLASS_SET_SURFACE_CASCADE_CHILDREN: [ClassSetCascadeChild; 5] = [
-    ClassSetCascadeChild {
-        table: "class_set_procedure_surface_calls",
-        payload_bytes: "length(CAST(child_cost.dispatch_kind AS BLOB))
-             + length(CAST(child_cost.dispatch_status AS BLOB))
-             + COALESCE(length(CAST(child_cost.dispatch_capability AS BLOB)), 0)
-             + COALESCE(length(CAST(child_cost.dispatch_coverage AS BLOB)), 0)",
-    },
-    ClassSetCascadeChild {
-        table: "class_set_procedure_surface_bindings",
-        payload_bytes: "length(CAST(child_cost.binding_status AS BLOB))
-             + COALESCE(length(CAST(child_cost.binding_capability AS BLOB)), 0)",
-    },
-    ClassSetCascadeChild {
-        table: "class_set_procedure_surface_entered",
-        payload_bytes: "length(child_cost.target_procedure_lineage)
-             + length(CAST(child_cost.target_rel_path AS BLOB))
-             + length(CAST(child_cost.target_lang AS BLOB))
-             + length(child_cost.target_artifact_public_identity)
-             + length(child_cost.target_artifact_content_identity)
-             + length(child_cost.target_local_structure_digest)",
-    },
-    ClassSetCascadeChild {
-        table: "class_set_procedure_surface_lexical_children",
-        payload_bytes: "length(child_cost.child_procedure_lineage)
-             + length(CAST(child_cost.child_rel_path AS BLOB))
-             + length(CAST(child_cost.child_lang AS BLOB))
-             + length(child_cost.child_artifact_public_identity)
-             + length(child_cost.child_artifact_content_identity)
-             + length(child_cost.child_local_structure_digest)",
-    },
-    ClassSetCascadeChild {
-        table: "class_set_procedure_surface_reads",
-        payload_bytes: "length(child_cost.key_digest) + length(CAST(child_cost.kind AS BLOB))
-             + length(CAST(child_cost.family AS BLOB))
-             + length(CAST(child_cost.rel_path AS BLOB))
-             + length(child_cost.subject) + length(child_cost.digest)",
-    },
-];
-
-fn class_set_summary_cascade_rows_sql(blob_id: &str) -> String {
-    let summary_predicate = class_set_summary_owner_or_surface_predicate("summary_cost", blob_id);
-    let child_rows = CLASS_SET_SUMMARY_CASCADE_CHILDREN
-        .map(|child| {
-            format!(
-                "(SELECT COUNT(*) FROM {table} AS child_cost
-              JOIN class_set_summaries AS summary_cost
-                ON summary_cost.summary_id = child_cost.summary_id
-              WHERE {summary_predicate})",
-                table = child.table,
-            )
-        })
-        .join(" + ");
-    let surface_child_rows = CLASS_SET_SURFACE_CASCADE_CHILDREN
-        .map(|child| {
-            format!(
-                "(SELECT COUNT(*) FROM {table} AS child_cost
-              JOIN class_set_procedure_surfaces AS surface_cost
-                ON surface_cost.surface_id = child_cost.surface_id
-              WHERE surface_cost.owner_blob_id = {blob_id})",
-                table = child.table,
-            )
-        })
-        .join(" + ");
-    let root_result_rows = format!(
-        "(SELECT COUNT(*) FROM class_set_finding_free_root_results AS root_result_cost
-          WHERE root_result_cost.owner_blob_id = {blob_id})
-         + (SELECT COUNT(*) FROM class_set_finding_free_root_rows AS child_cost
-            JOIN class_set_finding_free_root_results AS root_result_cost
-              ON root_result_cost.result_id = child_cost.result_id
-            WHERE root_result_cost.owner_blob_id = {blob_id})"
-    );
-    format!(
-        "(SELECT COUNT(*) FROM class_set_summaries AS summary_cost
-          WHERE {summary_predicate}) + {child_rows}
-          + (SELECT COUNT(*) FROM class_set_procedure_surfaces AS surface_cost
-             WHERE surface_cost.owner_blob_id = {blob_id}) + {surface_child_rows}
-          + {root_result_rows}"
-    )
-}
-
-fn class_set_summary_cascade_payload_bytes_sql(blob_id: &str) -> String {
-    let summary_predicate = class_set_summary_owner_or_surface_predicate("summary_cost", blob_id);
-    let header = format!(
-        "COALESCE((SELECT SUM(
-            length(lookup_digest) + length(procedure_lineage)
-            + length(CAST(owner_rel_path AS BLOB)) + length(CAST(lang AS BLOB))
-            + length(artifact_public_identity) + length(artifact_content_identity)
-            + length(semantics_digest) + length(context_digest)
-            + length(behavior_read_digest) + length(dependency_digest)
-            + length(carrier_digest) + length(field_slots_digest)
-            + length(root_surface_digest)
-            + length(direct_calls_digest)
-            + length(CAST(completion AS BLOB)) + length(CAST(budget_mode AS BLOB))
-            + length(output_digest) + length(content_digest))
-          FROM class_set_summaries AS summary_cost
-          WHERE {summary_predicate}), 0)"
-    );
-    let child_payloads = CLASS_SET_SUMMARY_CASCADE_CHILDREN
-        .map(|child| {
-            format!(
-                "COALESCE((SELECT SUM({payload}) FROM {table} AS child_cost
-              JOIN class_set_summaries AS summary_cost
-                ON summary_cost.summary_id = child_cost.summary_id
-              WHERE {summary_predicate}), 0)",
-                payload = child.payload_bytes,
-                table = child.table,
-            )
-        })
-        .join(" + ");
-    let surface_header = format!(
-        "COALESCE((SELECT SUM(
-            length(surface_digest) + length(procedure_lineage)
-            + length(CAST(owner_rel_path AS BLOB)) + length(CAST(lang AS BLOB))
-            + length(artifact_public_identity) + length(artifact_content_identity)
-            + length(local_structure_digest) + length(behavior_read_digest)
-            + length(carrier_semantics_digest) + length(direct_calls_digest)
-            + length(CAST(completion AS BLOB)))
-          FROM class_set_procedure_surfaces AS surface_cost
-          WHERE surface_cost.owner_blob_id = {blob_id}), 0)"
-    );
-    let surface_child_payloads = CLASS_SET_SURFACE_CASCADE_CHILDREN
-        .map(|child| {
-            format!(
-                "COALESCE((SELECT SUM({payload}) FROM {table} AS child_cost
-              JOIN class_set_procedure_surfaces AS surface_cost
-                ON surface_cost.surface_id = child_cost.surface_id
-              WHERE surface_cost.owner_blob_id = {blob_id}), 0)",
-                payload = child.payload_bytes,
-                table = child.table,
-            )
-        })
-        .join(" + ");
-    let root_result_header = format!(
-        "COALESCE((SELECT SUM(
-            length(root_public_digest) + length(CAST(owner_rel_path AS BLOB))
-            + length(CAST(lang AS BLOB)) + length(CAST(completion AS BLOB))
-            + length(content_digest))
-          FROM class_set_finding_free_root_results AS root_result_cost
-          WHERE root_result_cost.owner_blob_id = {blob_id}), 0)"
-    );
-    let root_result_children = format!(
-        "COALESCE((SELECT SUM(
-            length(CAST(child_cost.rel_path AS BLOB))
-            + length(CAST(child_cost.member AS BLOB))
-            + length(CAST(child_cost.atom_kind AS BLOB))
-            + COALESCE(length(CAST(child_cost.class_name AS BLOB)), 0)
-            + COALESCE(length(CAST(child_cost.unknown_reason AS BLOB)), 0)
-            + length(CAST(child_cost.class_set_status AS BLOB)))
-          FROM class_set_finding_free_root_rows AS child_cost
-          JOIN class_set_finding_free_root_results AS root_result_cost
-            ON root_result_cost.result_id = child_cost.result_id
-          WHERE root_result_cost.owner_blob_id = {blob_id}), 0)"
-    );
-    format!(
-        "{header} + {child_payloads} + {surface_header} + {surface_child_payloads}
-         + {root_result_header} + {root_result_children}"
-    )
-}
-
-fn class_set_summary_owner_or_surface_predicate(summary: &str, blob_id: &str) -> String {
-    format!(
-        "({summary}.owner_blob_id = {blob_id}
-          OR {summary}.root_surface_digest IN (
-            SELECT surface_cost.surface_digest
-            FROM class_set_procedure_surfaces AS surface_cost
-            WHERE surface_cost.owner_blob_id = {blob_id}
-          ))"
     )
 }
 
@@ -20642,6 +21022,7 @@ pub fn persisted_blob_mutation_cost_fallback_sql() -> &'static str {
         let class_set_bytes = class_set_summary_cascade_payload_bytes_sql("blob.id");
         let semantic_ir_bytes = semantic_ir_cascade_payload_bytes_sql("blob.id");
         let surface_bytes = surface_cascade_payload_bytes_sql("blob.id");
+        let placement_bytes = rust_placement_root_route_cascade_payload_bytes_sql("blob.id");
         format!(
             "SELECT
        {complete_rows},
@@ -20723,6 +21104,7 @@ pub fn persisted_blob_mutation_cost_fallback_sql() -> &'static str {
          + {rust_projection_bytes}
          + {semantic_ir_bytes}
          + {surface_bytes}
+         + {placement_bytes}
          + COALESCE((SELECT SUM(length(CAST(workspace_id AS BLOB)) + length(CAST(lang AS BLOB)))
            FROM workspace_resolution_content_roots WHERE blob_id = blob.id), 0)
      FROM blobs AS blob
@@ -21058,9 +21440,15 @@ fn sync_requested_parsed_blobs(conn: &Connection, entries: &[BlobKey]) -> Result
     )
 }
 
+const PARSED_BLOB_KEYS_PER_QUERY: usize = 400;
+
 /// The batched key-membership statement. Kept as one builder so the EXPLAIN
 /// QUERY PLAN pin cannot drift away from the statement the read path runs.
 fn parsed_blob_keys_sql(padded_arity: usize, joins: &str, condition: &str) -> String {
+    // Drive seeks on the exact blob key from the bounded VALUES list. With
+    // production-sized store statistics, SQLite reordered the ordinary JOIN
+    // into a full blobs index scan per 400-key batch (3.725-8.079 s versus
+    // 0.068-0.073 s for 6,136 source paths on an unchanged store copy).
     let values = std::iter::repeat_n("(?, ?, ?)", padded_arity)
         .collect::<Vec<_>>()
         .join(", ");
@@ -21068,7 +21456,7 @@ fn parsed_blob_keys_sql(padded_arity: usize, joins: &str, condition: &str) -> St
         "WITH requested(blob_oid, lang, parse_variant) AS (VALUES {values})
              SELECT requested.blob_oid, requested.lang, requested.parse_variant
              FROM requested
-             JOIN blobs AS keys
+             CROSS JOIN blobs AS keys
                ON keys.blob_oid = requested.blob_oid AND keys.lang = requested.lang AND keys.parse_variant = requested.parse_variant
              JOIN blob_meta AS meta
                ON meta.blob_id = keys.id
@@ -21083,7 +21471,6 @@ fn parsed_blob_keys_conn_with_condition(
     joins: &str,
     condition: &str,
 ) -> Result<HashSet<BlobKey>> {
-    const KEYS_PER_QUERY: usize = 400;
     let mut unique = Vec::with_capacity(entries.len());
     let mut seen = HashSet::default();
     for entry in entries {
@@ -21092,7 +21479,7 @@ fn parsed_blob_keys_conn_with_condition(
         }
     }
     let mut present = set_with_capacity(unique.len());
-    for chunk in unique.chunks(KEYS_PER_QUERY) {
+    for chunk in unique.chunks(PARSED_BLOB_KEYS_PER_QUERY) {
         // Pad the `VALUES (?, ?, ?)` key list to a fixed arity so this read-path
         // query lands on a small set of cached SQL shapes. Padded rows carry
         // NULL blob_oid/lang; the inner JOIN drops them, so the matched-key set
@@ -21125,11 +21512,11 @@ fn parsed_blob_keys_conn_with_condition(
 }
 
 #[doc(hidden)]
-pub fn stale_generation_blob_costs_sql() -> &'static str {
-    static SQL: LazyLock<String> = LazyLock::new(|| {
-        let complete_rows = complete_blob_cascade_rows_sql("blobs.id");
-        format!(
-            "SELECT blobs.blob_oid, blobs.lang, blobs.parse_variant,
+pub fn stale_generation_blob_costs_sql(conn: &Connection) -> rusqlite::Result<String> {
+    let complete_rows = complete_blob_cascade_rows_sql("blobs.id");
+    let reference_guards = brokk_bifrost_core::cache_gc::stale_blob_reference_guards(conn)?;
+    Ok(format!(
+        "SELECT blobs.blob_oid, blobs.lang, blobs.parse_variant,
             {complete_rows} AS logical_rows
      FROM blobs
      LEFT JOIN analysis_epochs AS epochs ON epochs.lang = blobs.lang
@@ -21137,20 +21524,17 @@ pub fn stale_generation_blob_costs_sql() -> &'static str {
        ON meta.blob_id = blobs.id
      LEFT JOIN blob_payload_costs AS costs
        ON costs.blob_id = meta.blob_id
-     WHERE blobs.generation <> COALESCE(epochs.generation, 0)
+     WHERE blobs.generation <> COALESCE(epochs.generation, 0){reference_guards}
      ORDER BY blobs.lang, blobs.generation, blobs.blob_oid"
-        )
-    });
-    SQL.as_str()
+    ))
 }
 
-fn reclaim_stale_generations_conn(conn: &mut Connection, max_logical_rows: usize) -> Result<usize> {
-    if max_logical_rows == 0 {
-        return Ok(0);
-    }
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+fn reclaim_stale_generations_tx(
+    tx: &rusqlite::Transaction<'_>,
+    max_logical_rows: usize,
+) -> Result<usize> {
     let stale_blobs = {
-        let mut stmt = tx.prepare(stale_generation_blob_costs_sql())?;
+        let mut stmt = tx.prepare(&stale_generation_blob_costs_sql(tx)?)?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -21177,53 +21561,81 @@ fn reclaim_stale_generations_conn(conn: &mut Connection, max_logical_rows: usize
         (selected, logical_rows)
     };
     let (stale_blobs, mut reclaimed) = stale_blobs;
-    {
-        let _cascade = sealed_families::CascadeDelete::new(&tx);
-        let mut delete = tx.prepare(
+    for key in stale_blobs {
+        delete_stale_generation_blob(tx, &key)?;
+    }
+    let remaining = max_logical_rows.saturating_sub(reclaimed);
+    reclaimed = reclaimed.saturating_add(reclaim_stale_generation_projections(tx, remaining)?);
+    Ok(reclaimed)
+}
+
+fn delete_stale_generation_blob(tx: &rusqlite::Transaction<'_>, key: &BlobKey) -> Result<()> {
+    let _cascade = sealed_families::CascadeDelete::new(tx);
+    let oid = key.oid.to_string();
+    let params = params![oid, key.lang, key.variant];
+    csharp_compilation::extent::before_blob_delete(tx, key)?;
+    if key.lang == "csharp" {
+        tx.execute(
+            "DELETE FROM csharp_source_condition_symbols WHERE blob_id IN (
+               SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = ?2 AND parse_variant = ?3
+                 AND generation <> COALESCE((SELECT generation FROM analysis_epochs WHERE lang = ?2), 0))",
+            params,
+        )?;
+        tx.execute(csharp_compilation::DELETE_RECLAIMED_CHAINS_SQL, params)?;
+    }
+    let removed: Option<i64> = tx
+        .prepare_cached(
             "DELETE FROM blobs
              WHERE blob_oid = ?1 AND lang = ?2 AND parse_variant = ?3
                AND generation <> COALESCE(
                  (SELECT generation FROM analysis_epochs WHERE lang = ?2), 0
                )
              RETURNING generation",
+        )?
+        .query_row(params, |row| row.get(0))
+        .optional()?;
+    if let Some(generation) = removed {
+        brokk_bifrost_core::definition_inventory::withdraw_definition_inventory_for_deleted_blob_tx(
+            tx, &oid, &key.lang, generation, key.variant,
         )?;
-        for key in stale_blobs {
-            csharp_compilation::extent::before_blob_delete(&tx, &key)?;
-            if key.lang == "csharp" {
-                tx.execute(
-                    "DELETE FROM csharp_source_condition_symbols WHERE blob_id IN (
-                       SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = ?2 AND parse_variant = ?3
-                         AND generation <> COALESCE((SELECT generation FROM analysis_epochs WHERE lang = ?2), 0))",
-                    params![key.oid.to_string(), key.lang, key.variant],
-                )?;
-
-                tx.execute(
-                    csharp_compilation::DELETE_RECLAIMED_CHAINS_SQL,
-                    params![key.oid.to_string(), key.lang, key.variant],
-                )?;
-            }
-            let removed = delete
-                .query_map(params![key.oid.to_string(), key.lang, key.variant], |row| {
-                    row.get::<_, i64>(0)
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            for removed_generation in removed {
-                brokk_bifrost_core::definition_inventory::withdraw_definition_inventory_for_deleted_blob_tx(
-                    &tx,
-                    &key.oid.to_string(),
-                    &key.lang,
-                    removed_generation,
-                    key.variant,
-                )?;
-            }
-        }
     }
+    Ok(())
+}
 
-    let _cascade = sealed_families::CascadeDelete::new(&tx);
-    let remaining = max_logical_rows.saturating_sub(reclaimed);
+fn reclaim_stale_generation_projections(
+    tx: &rusqlite::Transaction<'_>,
+    remaining: usize,
+) -> Result<usize> {
+    let _cascade = sealed_families::CascadeDelete::new(tx);
+    let mut reclaimed = 0usize;
     if remaining > 0 {
         tx.execute(unit_summaries::DELETE_STALE_GENERATION_VERSIONS_SQL, [])?;
+        tx.execute("DELETE FROM rust_workspace_claimed_paths WHERE generation <> COALESCE((SELECT generation FROM analysis_epochs WHERE lang='rust'),0)", [])?;
+        // Closed current-generation claims and routes use the shared bounded
+        // interval walker.
+        tx.prepare_cached(
+            "DELETE FROM rust_package_route_input_versions WHERE generation <> COALESCE(
+               (SELECT generation FROM analysis_epochs WHERE lang='rust'),0)",
+        )?
+        .execute([])?;
         tx.execute("DELETE FROM rust_package_route_versions WHERE generation <> COALESCE((SELECT generation FROM analysis_epochs WHERE lang='rust'),0)", [])?;
+        tx.prepare_cached(
+            "DELETE FROM rust_package_route_active_attempts WHERE generation <> COALESCE(
+               (SELECT generation FROM analysis_epochs WHERE lang='rust'),0)",
+        )?
+        .execute([])?;
+        // A bounded sweep can leave some revisions after removing their routes.
+        tx.prepare_cached(
+            "DELETE FROM rust_package_route_publications WHERE generation <> COALESCE(
+               (SELECT generation FROM analysis_epochs WHERE lang='rust'),0)",
+        )?
+        .execute([])?;
+        tx.execute(
+            "DELETE FROM rust_content_frontiers
+             WHERE generation <> COALESCE(
+               (SELECT generation FROM analysis_epochs WHERE lang = 'rust'), 0)",
+            [],
+        )?;
         tx.execute(
             "DELETE FROM workspace_heads
              WHERE generation <> COALESCE(
@@ -21257,14 +21669,10 @@ fn reclaim_stale_generations_conn(conn: &mut Connection, max_logical_rows: usize
             [usize_to_i64(remaining)?],
         )?);
     }
-    // Foreground projection withdrawal and publication retain content-addressed
-    // summaries for the next build. Sweep even when no stale versions existed
-    // or stale blobs exhausted this pass's logical-row budget.
-    tx.execute(unit_summaries::DELETE_UNBOUND_SUMMARIES_SQL, [])?;
-    tx.execute(rust_crates::DELETE_UNBOUND_TOPOLOGIES_SQL, [])?;
+    // Unbound summary and topology headers, including those made unbound
+    // by this pass, are tombstoned and drained by the bounded collector.
     #[cfg(any(test, debug_assertions, feature = "test-support"))]
     drop(_cascade);
-    tx.commit()?;
     Ok(reclaimed)
 }
 
@@ -21336,11 +21744,12 @@ fn segment_kind_from_sql(value: &str) -> Result<SegmentKind> {
 }
 
 #[doc(hidden)]
-pub fn persisted_unit_fq<A: StoreLanguageAdapter>(
+pub fn persisted_unit_fq<A: StoreLanguageAdapter + ?Sized>(
     adapter: &A,
     unit: &CodeUnit,
     content_qualifier: &str,
 ) -> Option<PersistedUnitFq> {
+    let unit = unit.physical_unit();
     let fq = unit.fq();
     if fq.is_empty() {
         return None;
@@ -21409,7 +21818,7 @@ pub fn relational_name_for_unit<A: StoreLanguageAdapter>(
 }
 
 #[doc(hidden)]
-pub fn prepare_unit_fq<A: StoreLanguageAdapter>(
+pub fn prepare_unit_fq<A: StoreLanguageAdapter + ?Sized>(
     adapter: &A,
     unit: &CodeUnit,
     content_qualifier: &str,
@@ -21559,13 +21968,11 @@ pub fn hydrate_mounted_candidate<A: StoreLanguageAdapter>(
     let file = ProjectFile::new(project_root.to_path_buf(), rel_path);
     let (fq, package_segment_count) =
         hydrate_unit_fq(adapter, row.fq.as_ref(), &row.content_qualifier, &file)?;
-    Ok(CodeUnit::from_fq(
-        file,
-        row.kind,
+    Ok(code_unit_from_hydrated_row(
+        &row,
+        &file,
         fq,
         package_segment_count,
-        row.signature,
-        row.flags.synthetic,
     ))
 }
 
@@ -21584,13 +21991,11 @@ fn hydrate_mounted_candidate_conn<A: StoreLanguageAdapter>(
         &row.content_qualifier,
         &file,
     )?;
-    Ok(CodeUnit::from_fq(
-        file,
-        row.kind,
+    Ok(code_unit_from_hydrated_row(
+        &row,
+        &file,
         fq,
         package_segment_count,
-        row.signature,
-        row.flags.synthetic,
     ))
 }
 
@@ -22331,8 +22736,9 @@ pub fn bool_to_i64(value: bool) -> i64 {
 }
 
 /// One `source_structural_facts.nodes` element. Positions follow the current
-/// structural-facts version; the node id is the array index.
-#[derive(serde::Deserialize)]
+/// structural-facts version; the node id is the array index. Trailing slot 28
+/// (`extra_names`) is optional so a node without that slot decodes as no extra
+/// names.
 struct StructuralNodeJson(
     u8,
     Option<u8>,
@@ -22361,7 +22767,72 @@ struct StructuralNodeJson(
     Option<Vec<String>>,
     Option<String>,
     Option<u8>,
+    Option<u8>,
+    Option<Vec<u32>>,
 );
+
+impl<'de> serde::Deserialize<'de> for StructuralNodeJson {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = StructuralNodeJson;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a persisted structural node array of 28 or 29 elements")
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                macro_rules! req {
+                    ($idx:literal) => {
+                        seq.next_element()?
+                            .ok_or_else(|| serde::de::Error::invalid_length($idx, &self))?
+                    };
+                }
+                let node = StructuralNodeJson(
+                    req!(0),
+                    req!(1),
+                    req!(2),
+                    req!(3),
+                    req!(4),
+                    req!(5),
+                    req!(6),
+                    req!(7),
+                    req!(8),
+                    req!(9),
+                    req!(10),
+                    req!(11),
+                    req!(12),
+                    req!(13),
+                    req!(14),
+                    req!(15),
+                    req!(16),
+                    req!(17),
+                    req!(18),
+                    req!(19),
+                    req!(20),
+                    req!(21),
+                    req!(22),
+                    req!(23),
+                    req!(24),
+                    req!(25),
+                    req!(26),
+                    req!(27),
+                    seq.next_element::<Option<Vec<u32>>>()?.flatten(),
+                );
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::invalid_length(30, &self));
+                }
+                Ok(node)
+            }
+        }
+        deserializer.deserialize_seq(Visitor)
+    }
+}
 
 /// One `source_structural_facts.roles` element, ordered by source node.
 #[derive(serde::Deserialize)]
@@ -22427,7 +22898,25 @@ fn decode_structural_nodes(
                 declaration_modifiers,
                 declaration_type_kind,
                 callee_spelling,
+                secondary_kind,
+                extra_names_raw,
             ) = row;
+            let extra_names = match extra_names_raw {
+                None => Vec::new(),
+                Some(raw) => {
+                    let (pairs, remainder) = raw.as_chunks::<2>();
+                    if !remainder.is_empty() {
+                        return Err(serde::de::Error::custom(
+                            "persisted structural extra_names must contain start/end pairs",
+                        ));
+                    }
+                    let mut spans = Vec::with_capacity(pairs.len());
+                    for &[start, end] in pairs {
+                        spans.push(PersistedSpan { start, end });
+                    }
+                    spans
+                }
+            };
             let declaration_attributes = match (declaration_modifiers, declaration_type_kind) {
                 (None, None) => None,
                 (Some(modifiers), type_kind) => Some(
@@ -22506,6 +22995,7 @@ fn decode_structural_nodes(
             Ok(PersistedStructuralNode {
                 node_id: u32::try_from(index).expect("structural node ids must fit in u32"),
                 kind,
+                secondary_kind,
                 boolean_value: boolean_value.map(|value| value != 0),
                 parenthesized: parenthesized.map(|value| value != 0),
                 assignment_shape,
@@ -22519,6 +23009,7 @@ fn decode_structural_nodes(
                 span: PersistedSpan { start, end },
                 parent,
                 name: persisted_json_span(name_start, name_end)?,
+                extra_names,
                 subtree_end,
                 call_site,
             })
@@ -22723,6 +23214,100 @@ pub mod tests {
     #[cfg(test)]
     use brokk_bifrost_test_macros::hardwon;
 
+    #[cfg(test)]
+    #[test]
+    #[hardwon("#15384: arbitrary-depth super candidate lookup must seek the written-path index")]
+    #[expect(clippy::disallowed_methods, reason = "#12820: diagnostic query plan")]
+    fn rust_import_target_parent_range_uses_module_index() {
+        let store = super::AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.read_conn().unwrap();
+        let sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            super::RUST_PARENT_IMPORT_TARGET_BLOBS_SQL
+        );
+        let mut statement = conn.prepare(&sql).unwrap();
+        let plan = statement
+            .query_map(["rust"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        eprintln!("parent import candidates: {plan:?}");
+        assert!(
+            plan.iter().any(|step| step.contains(
+                "SEARCH facts USING INDEX idx_rust_import_targets_module (module_path>?"
+            )),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter().any(|step| step.contains(
+                "SEARCH facts USING INDEX idx_rust_import_targets_module (module_path=?"
+            )),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.starts_with("SCAN facts")),
+            "{plan:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "b9c49184fcb4: bounded stale-generation GC left receipts after dropping route payloads"
+    )]
+    fn bounded_gc_withdraws_route_receipts_for_retained_stale_revisions() {
+        use super::rust_crates::{derivation_identity, rust_package_route_publication_exists};
+        use super::{AnalyzerStore, GenerationId, WorkspaceId, WorkspaceSnapshotId};
+
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId("a".repeat(64)),
+            lang: "rust".into(),
+            generation: GenerationId(1),
+            revision: 2,
+        };
+        let inserted = snapshot.clone();
+        store.conn.execute_fixture(move |conn| {
+            for revision in [1, 2] {
+                conn.execute(
+                    "INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,'rust',?2,?3)",
+                    rusqlite::params![inserted.workspace_id.as_str(),inserted.generation.get(),revision],
+                ).unwrap();
+                conn.execute(
+                    "INSERT INTO rust_package_route_publications(workspace_id,generation,revision,derivation_identity,complete)
+                     VALUES(?1,?2,?3,?4,1)",
+                    rusqlite::params![inserted.workspace_id.as_str(),inserted.generation.get(),revision,derivation_identity()],
+                ).unwrap();
+            }
+            conn.execute(
+                "INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,input_kind,valid_from,file_present)
+                 VALUES(?1,'rust',?2,'Cargo.toml',?3,'configuration',?4,1)",
+                rusqlite::params![inserted.workspace_id.as_str(), inserted.generation.get(), "a".repeat(40), inserted.revision],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO rust_package_route_versions(workspace_id,generation,manifest_path,manifest_file_version_id,valid_from,derivation_identity,input_digest,output_digest)
+                 VALUES(?1,?2,'Cargo.toml',?3,?4,?5,zeroblob(32),zeroblob(32))",
+                rusqlite::params![inserted.workspace_id.as_str(), inserted.generation.get(), conn.last_insert_rowid(), inserted.revision, derivation_identity()],
+            ).unwrap();
+            assert!(rust_package_route_publication_exists(conn, &inserted, &derivation_identity()).unwrap());
+        });
+        assert_eq!(store.reclaim_stale_generations(1).unwrap(), 1);
+        store.conn.execute(move |conn| {
+            let retained: i64 = conn.query_row(
+                "SELECT revision FROM workspace_revisions WHERE workspace_id=?1 AND lang='rust' AND generation=?2",
+                rusqlite::params![snapshot.workspace_id.as_str(), snapshot.generation.get()],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(retained, snapshot.revision);
+            let routes: i64 = conn.query_row(
+                "SELECT count(*) FROM rust_package_route_versions",
+                [],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(routes, 0);
+            assert!(!rust_package_route_publication_exists(conn, &snapshot, &derivation_identity()).unwrap());
+        });
+    }
+
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#9962: a subset request admitted extra installed languages under the lend"
@@ -22783,6 +23368,7 @@ pub mod tests {
         let store = AnalyzerStore::open_ephemeral().unwrap();
         let oid = oid_for(b"semantic IR replacement");
         let state = Arc::new(FileState {
+            retention_charge: Default::default(),
             source: Default::default(),
             package_name: Default::default(),
             content_qualifier: Default::default(),
@@ -23140,6 +23726,7 @@ pub mod tests {
                 local_scope: None,
                 visibility: RustVisibility::Public,
                 cfg_condition: RustCfgCondition::Always,
+                macro_use_scope: None,
             });
         }
         source.rust_items.syntax.push(RustItemSyntaxFact {
@@ -23165,6 +23752,7 @@ pub mod tests {
                 leading_absolute: false,
                 is_extern_crate: false,
                 is_macro_use: false,
+                macro_use_scope: Default::default(),
                 visibility: RustVisibility::Public,
                 cfg_condition: RustCfgCondition::Always,
                 owner_module: "".into(),
@@ -23270,7 +23858,7 @@ pub mod tests {
             let store = AnalyzerStore::open_persistent(&path).unwrap();
             let projected = RustFactRows::from_facts(&facts, Some(&source)).unwrap();
             let projected_legacy = RustFactRows::from_facts(&legacy, None).unwrap();
-            store.conn.execute(move |conn| {
+            store.conn.execute_fixture(move |conn| {
                 let tx = conn.transaction().unwrap();
                 tx.execute(
                     "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'rust', 1)",
@@ -23483,6 +24071,7 @@ pub mod tests {
                 leading_absolute: false,
                 is_extern_crate: false,
                 is_macro_use: false,
+                macro_use_scope: Default::default(),
                 visibility: RustVisibility::Private,
                 cfg_condition: RustCfgCondition::Always,
                 owner_module: "".into(),
@@ -23571,6 +24160,7 @@ pub mod tests {
             null,
             null,
             { "decimal": null, "low_bits": 4294967295u32, "negative": false },
+            null,
             null,
             null,
             null,
@@ -23680,6 +24270,7 @@ pub mod tests {
         // A valid empty Java parse with an empty complete resolution interior.
         // No parser or engine bridge is needed to exercise the SQL envelope.
         let state = Arc::new(FileState {
+            retention_charge: Default::default(),
             source: Default::default(),
             package_name: Default::default(),
             content_qualifier: Default::default(),
@@ -25110,16 +25701,17 @@ pub mod tests {
             [],
         )
         .unwrap();
-        let path = unique_temp_db_path().unwrap();
+        let directory = ephemeral_store_directory().unwrap();
+        let path = directory.path().join("analyzer.db");
         conn.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
             .unwrap();
         drop(conn);
         let conn = crate::cache_db::open_unified_connection(&path).unwrap();
         let store = AnalyzerStore::from_parts(
             conn,
-            path.clone(),
+            path,
             None,
-            Some(EphemeralDb { path }),
+            Some(directory),
             &Default::default(),
             &brokk_bifrost_core::retention_budget::RetentionBudget::new(1024 * 1024 * 1024),
         );
@@ -25391,6 +25983,9 @@ pub mod tests {
             .replace_configuration_input(
                 &workspace_id,
                 &base,
+                &store
+                    .capture_workspace_projection_incarnations(&base)
+                    .unwrap(),
                 &langs,
                 &generations,
                 input("gradle.properties", "version=2\n"),
@@ -25401,6 +25996,9 @@ pub mod tests {
             .replace_configuration_input(
                 &workspace_id,
                 &changed,
+                &store
+                    .capture_workspace_projection_incarnations(&changed)
+                    .unwrap(),
                 &langs,
                 &generations,
                 input("build.gradle", "plugins {}\n"),
@@ -25438,6 +26036,9 @@ pub mod tests {
             .replace_configuration_input(
                 &workspace_id,
                 &base,
+                &store
+                    .capture_workspace_projection_incarnations(&base)
+                    .unwrap(),
                 &langs,
                 &generations,
                 input("gradle.properties", "version=3\n"),
@@ -26018,6 +26619,7 @@ pub mod tests {
             checkin: CheckinPlan::Reusable,
             _checkout_thread: std::marker::PhantomData,
             restore_reader_mmap_on_checkin: false,
+            pin: None,
         };
         let _ = take_pooled_reader_closes_for_test();
         drop(guard);
@@ -26116,6 +26718,7 @@ pub mod tests {
                 revision: 1,
             },
         )]));
+        store.register_revisions_for_test(&selection);
 
         for _ in 0..2 {
             let all_out = Arc::new(std::sync::Barrier::new(capacity));
@@ -26171,6 +26774,9 @@ pub mod tests {
             )])
         };
 
+        for revision in 1..=3 {
+            store.register_revisions_for_test(&selection(revision));
+        }
         drop(store.read_conn_for_workspace(&selection(1)).unwrap());
         assert_eq!(
             store.workspace_selection_counts_for_test(),
@@ -26561,6 +27167,129 @@ pub mod tests {
 
     #[cfg(test)]
     #[test]
+    fn pinned_workspace_input_rows_preserve_historical_snapshot() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace_id =
+            WorkspaceId("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".into());
+        let generation = GenerationId::BOOTSTRAP;
+        let src_a = WorkspaceFileRow {
+            decision: None,
+            rel_path: "src/lib.rs".into(),
+            blob_oid: oid_for(b"fn v1() {}"),
+        };
+        let cfg_present = WorkspaceConfigurationInput::new(
+            "Cargo.toml".into(),
+            b"[package]\nname=\"a\"\n".to_vec().into_boxed_slice(),
+        );
+        let cfg_absent = WorkspaceConfigurationInput::absent(".cargo/config.toml".into());
+        let r1 = store
+            .sync_workspace_inputs_with_rust_listing(
+                &workspace_id,
+                "rust",
+                generation,
+                std::slice::from_ref(&src_a),
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[cfg_present.clone(), cfg_absent.clone()],
+                &[],
+                &[],
+                &[],
+                None,
+            )
+            .unwrap();
+
+        let src_b = WorkspaceFileRow {
+            decision: None,
+            rel_path: "src/lib.rs".into(),
+            blob_oid: oid_for(b"fn v2() {}"),
+        };
+        let cfg_now_present = WorkspaceConfigurationInput::new(
+            ".cargo/config.toml".into(),
+            b"[build]\n".to_vec().into_boxed_slice(),
+        );
+        let r2 = store
+            .sync_workspace_inputs_with_rust_listing(
+                &workspace_id,
+                "rust",
+                generation,
+                std::slice::from_ref(&src_b),
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[cfg_present.clone(), cfg_now_present.clone()],
+                &[],
+                &[],
+                &[],
+                None,
+            )
+            .unwrap();
+        assert_ne!(r1.revision, r2.revision);
+
+        let rows_r1 = store.pinned_workspace_input_rows(&r1).unwrap();
+        assert_eq!(
+            rows_r1,
+            vec![
+                PinnedWorkspaceInputRow {
+                    input_kind: PinnedWorkspaceInputKind::Configuration,
+                    rel_path: ".cargo/config.toml".into(),
+                    blob_oid: cfg_absent.content_oid(),
+                    file_present: Some(false),
+                },
+                PinnedWorkspaceInputRow {
+                    input_kind: PinnedWorkspaceInputKind::Configuration,
+                    rel_path: "Cargo.toml".into(),
+                    blob_oid: cfg_present.content_oid(),
+                    file_present: Some(true),
+                },
+                PinnedWorkspaceInputRow {
+                    input_kind: PinnedWorkspaceInputKind::Source,
+                    rel_path: "src/lib.rs".into(),
+                    blob_oid: src_a.blob_oid,
+                    file_present: None,
+                },
+            ]
+        );
+        assert_eq!(
+            store
+                .retained_input_source_bytes(cfg_present.content_oid())
+                .unwrap()
+                .as_deref(),
+            Some(b"[package]\nname=\"a\"\n".as_slice())
+        );
+
+        let rows_r2 = store.pinned_workspace_input_rows(&r2).unwrap();
+        assert_eq!(
+            rows_r2,
+            vec![
+                PinnedWorkspaceInputRow {
+                    input_kind: PinnedWorkspaceInputKind::Configuration,
+                    rel_path: ".cargo/config.toml".into(),
+                    blob_oid: cfg_now_present.content_oid(),
+                    file_present: Some(true),
+                },
+                PinnedWorkspaceInputRow {
+                    input_kind: PinnedWorkspaceInputKind::Configuration,
+                    rel_path: "Cargo.toml".into(),
+                    blob_oid: cfg_present.content_oid(),
+                    file_present: Some(true),
+                },
+                PinnedWorkspaceInputRow {
+                    input_kind: PinnedWorkspaceInputKind::Source,
+                    rel_path: "src/lib.rs".into(),
+                    blob_oid: src_b.blob_oid,
+                    file_present: None,
+                },
+            ]
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
     fn retained_workspace_revision_keeps_exact_file_and_child_projection() {
         let store = AnalyzerStore::open_ephemeral().unwrap();
         let workspace_id =
@@ -26798,6 +27527,9 @@ pub mod tests {
                 .replace_path_symbol_unit(
                     &workspace_id,
                     &snapshots,
+                    &store
+                        .capture_workspace_projection_incarnations(&snapshots)
+                        .unwrap(),
                     &langs,
                     &generations,
                     &rel_path,
@@ -27032,14 +27764,53 @@ pub mod tests {
         let store = AnalyzerStore::open_ephemeral().unwrap();
         let conn = store.conn.lock().expect("store mutex");
         state.install(&conn);
-        let plan = explain_pin(&conn, &pinned("read_path_parsed_blob_membership"));
+        assert_read_path_membership_plan(&conn, &state.to_string());
+    }
+
+    #[cfg(test)]
+    #[hardwon(
+        "bc616e71979d: 400-key parsed membership scanned the blobs index under production-sized store statistics"
+    )]
+    #[test]
+    fn read_path_membership_query_is_driven_by_the_400_requested_keys() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().expect("store mutex");
+        PlannerStatisticsState::Representative.install(&conn);
+        // Captured from the unchanged store seed 21d3dcce. sqlite_stat4
+        // was empty. Retain representative statistics for the readiness views.
+        conn.execute_batch(
+            "DELETE FROM sqlite_stat1 WHERE tbl IN ('blobs', 'blob_meta');
+             INSERT INTO sqlite_stat1(tbl,idx,stat) VALUES
+             ('blob_meta','blob_meta','11338 1'),
+             ('blobs','idx_blobs_lang_generation','11338 334 334 1'),
+             ('blobs','sqlite_autoindex_blobs_1','11338 1 1 1'),
+             ('blobs','sqlite_autoindex_blobs_2','11338 1 1');
+             ANALYZE sqlite_schema;",
+        )
+        .unwrap();
+        assert_read_path_membership_plan(&conn, "with production-sized blob statistics");
+    }
+
+    #[cfg(test)]
+    fn assert_read_path_membership_plan(conn: &Connection, state: &str) {
+        let plan = explain_pin(conn, &pinned("read_path_parsed_blob_membership"));
 
         assert!(
-            plan.iter().any(|detail| detail
-                .contains("SEARCH keys USING COVERING INDEX sqlite_autoindex_blobs_1")),
-            "the (blob_oid, lang) pair must intern through the unique index, and \
-             that index covers the id it returns, so this seek never reads the \
-             blobs table itself {state}: {plan:#?}"
+            plan.iter()
+                .any(|detail| detail.contains("SCAN 400 CONSTANT ROWS"))
+                && plan.iter().any(|detail| detail == "SCAN requested"),
+            "the constant 400-key list must drive the seeks {state}: {plan:#?}"
+        );
+        assert!(
+            plan.iter().any(|detail| detail.contains(
+                "SEARCH keys USING COVERING INDEX sqlite_autoindex_blobs_1 (blob_oid=? AND lang=? AND parse_variant=?)"
+            )),
+            "the full blob key must seek the covering unique index {state}: {plan:#?}"
+        );
+        assert!(
+            plan.iter()
+                .all(|detail| !detail.starts_with("SCAN keys") && !detail.contains("AUTOMATIC")),
+            "the plan must not scan blobs or build an automatic index {state}: {plan:#?}"
         );
         assert!(
             plan.iter()
@@ -28037,6 +28808,7 @@ pub mod tests {
     fn rejects_satellite_row_without_code_unit_parent() {
         let store = AnalyzerStore::open_ephemeral().unwrap();
         let conn = store.conn.lock().unwrap();
+        let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
         conn.execute(
             "INSERT INTO blobs(blob_oid, lang) VALUES(?1, 'rust')",
             [TEST_OID],
@@ -28371,7 +29143,7 @@ pub mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("optional.db");
         let store = AnalyzerStore::open_persistent(&path).unwrap();
-        let blob_id = store.conn.execute(|conn| {
+        let blob_id = store.conn.execute_fixture(|conn| {
             let tx = conn.transaction().unwrap();
             tx.execute(
                 "INSERT INTO blobs(blob_oid, lang) VALUES(?1, 'fixture')",
@@ -28490,7 +29262,7 @@ pub mod tests {
     fn write_import_fixture(store: &AnalyzerStore, lang: &str, imports: &[ImportInfo]) {
         let lang = lang.to_owned();
         let imports = imports.to_vec();
-        store.conn.execute(move |conn| {
+        store.conn.execute_fixture(move |conn| {
             let tx = conn.transaction().unwrap();
             tx.execute(
                 "INSERT INTO blobs(blob_oid, lang) VALUES(?1, ?2)",
@@ -28701,7 +29473,7 @@ pub mod xml_name;
 #[doc(hidden)]
 pub mod cache_gc;
 #[doc(hidden)]
-pub mod file_set_identity;
+pub use brokk_bifrost_store_api::file_set_identity;
 #[doc(hidden)]
 pub mod file_state;
 #[doc(hidden)]
@@ -28739,6 +29511,7 @@ mod roundtrip_unit_properties {
 
     fn empty_state() -> FileState {
         FileState {
+            retention_charge: Default::default(),
             source: String::new(),
             package_name: String::new(),
             content_qualifier: String::new(),
@@ -28772,6 +29545,42 @@ mod roundtrip_unit_properties {
             parse_complete: true,
             additional_projections: Vec::new(),
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15384: a reverse structural index must preserve the first matching parent after a file state is edited"
+    )]
+    fn structural_parent_index_preserves_linear_scan_and_invalidates_on_mutation() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = ProjectFile::new(temp.path().to_path_buf(), "lib.rs");
+        let child = unit(&file, "Child");
+        let missing = unit(&file, "Missing");
+        let module = CodeUnit::new(file.clone(), CodeUnitType::Module, "", "nested");
+        let mut state = empty_state();
+        state
+            .children
+            .insert(unit(&file, "A"), vec![child.clone(), module.clone()]);
+        state.children.insert(unit(&file, "B"), vec![child.clone()]);
+
+        let linear = |state: &FileState, child: &CodeUnit| {
+            if child.is_module() {
+                return None;
+            }
+            state
+                .children
+                .iter()
+                .find_map(|(parent, children)| children.contains(child).then(|| parent.clone()))
+        };
+        for child in [&child, &module, &missing] {
+            assert_eq!(state.structural_parent_of(child), linear(&state, child));
+        }
+        let first = linear(&state, &child).unwrap();
+        let mut edited = state.clone();
+        edited.children.remove(&first);
+        assert_ne!(linear(&edited, &child), Some(first.clone()));
+        assert_eq!(edited.structural_parent_of(&child), linear(&edited, &child));
+        assert_eq!(state.structural_parent_of(&child), Some(first));
     }
 
     fn unit(file: &ProjectFile, name: &str) -> CodeUnit {
@@ -28867,7 +29676,7 @@ mod roundtrip_unit_properties {
                 conn.execute("INSERT INTO unit_ranges(blob_id, lang, unit_key, ordinal, start_byte, end_byte, start_line, end_line) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", params![blob_id, lang, keys[unit], ordinal, range.start_byte, range.end_byte, range.start_line, range.end_line]).unwrap();
             }
         }
-        for (parent, children) in &state.children {
+        for (parent, children) in state.children.iter() {
             for (ordinal, child) in children.iter().enumerate() {
                 conn.execute("INSERT INTO unit_children(blob_id, lang, parent_key, child_key, ordinal) VALUES(?1, ?2, ?3, ?4, ?5)", params![blob_id, lang, keys[parent], keys[child], ordinal]).unwrap();
             }
@@ -31071,6 +31880,77 @@ mod generation_liveness_properties {
     }
 
     #[test]
+    fn parsed_membership_join_order_preserves_published_keys() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let base = BlobKey::unvaried(oid(b"shared source"), "java");
+        let configured = BlobKey {
+            variant: ParseVariant::Digest([1; 32]),
+            ..base.clone()
+        };
+        let other_variant = BlobKey {
+            variant: ParseVariant::Digest([2; 32]),
+            ..base.clone()
+        };
+        let other_language = BlobKey::unvaried(base.oid, "python");
+        let incomplete = BlobKey::unvaried(oid(b"registered only"), "java");
+        for key in [&base, &configured] {
+            publish(&store, key, GenerationId::BOOTSTRAP);
+        }
+        store
+            .register_blobs(std::slice::from_ref(&incomplete), GenerationId::BOOTSTRAP)
+            .unwrap();
+
+        let mut requested = vec![
+            base.clone(),
+            configured.clone(),
+            other_variant,
+            other_language,
+            incomplete,
+        ];
+        for number in requested.len()..PARSED_BLOB_KEYS_PER_QUERY - 1 {
+            requested.push(BlobKey::unvaried(oid(&number.to_le_bytes()), "java"));
+        }
+
+        let baseline_sql = parsed_blob_keys_sql(
+            PARSED_BLOB_KEYS_PER_QUERY,
+            "",
+            read_path_parsed_blob_condition(),
+        )
+        .replacen("CROSS JOIN blobs AS keys", "JOIN blobs AS keys", 1);
+        let mut values = requested
+            .iter()
+            .flat_map(|key| {
+                [
+                    key.oid.to_string().into(),
+                    key.lang.clone().into(),
+                    key.variant.as_bytes().to_vec().into(),
+                ]
+            })
+            .collect::<Vec<rusqlite::types::Value>>();
+        values.resize(PARSED_BLOB_KEYS_PER_QUERY * 3, rusqlite::types::Value::Null);
+
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&baseline_sql).unwrap();
+        let baseline = stmt
+            .query_map(params_from_iter(values.iter()), |row| {
+                Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap()
+            .map(|row| {
+                let (oid, lang, variant) = row.unwrap();
+                BlobKey {
+                    oid: Oid::from_str(&oid).unwrap(),
+                    lang,
+                    variant,
+                }
+            })
+            .collect::<HashSet<_>>();
+        let current = parsed_blob_keys_conn(&conn, &requested).unwrap();
+        assert_eq!(baseline, HashSet::from_iter([base, configured]));
+        assert_eq!(current, baseline);
+    }
+
+    #[test]
     fn parsed_verification_detects_missing_rows_and_deduplicates_repairs() {
         let store = AnalyzerStore::open_ephemeral().unwrap();
         let good = oid(b"good");
@@ -31491,6 +32371,7 @@ mod selected_summary_write_owner_tests {
         );
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "active operation must advance")]
@@ -31503,6 +32384,198 @@ mod selected_summary_write_owner_tests {
             true,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn for_each_json_array_batch_rejects_oversize_item_and_preserves_transaction_atomicity() {
+        use brokk_bifrost_core::analyzer::store_error::StoreErrorKind;
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE batch_items(val TEXT NOT NULL);")
+            .unwrap();
+        // Lower SQLITE_LIMIT_LENGTH to a small limit so a multi-batch write
+        // splits across chunks and an oversized item triggers rejection.
+        conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 64)
+            .unwrap();
+
+        // 1. Empty iterator returns Ok(true) without invoking `visit`.
+        let mut called = 0usize;
+        assert!(
+            for_each_json_array_batch(
+                &conn,
+                "batch_items",
+                "insert_batch_items",
+                std::iter::empty::<&str>(),
+                |_| {
+                    called += 1;
+                    Ok(true)
+                },
+            )
+            .unwrap()
+        );
+        assert_eq!(called, 0);
+
+        // 2. A single item exceeding the connection limit fails with ValueTooLarge
+        //    and caller write context before invoking `visit`.
+        let oversize = "x".repeat(70);
+        let error = for_each_json_array_batch(
+            &conn,
+            "batch_items",
+            "insert_batch_items",
+            [oversize.as_str()],
+            |_| {
+                called += 1;
+                Ok(true)
+            },
+        )
+        .expect_err("single item exceeding SQLITE_LIMIT_LENGTH must fail");
+        assert_eq!(called, 0, "oversize item must never reach visit/SQLite");
+        assert_eq!(error.kind(), StoreErrorKind::ValueTooLarge);
+        let message = error.to_string();
+        assert!(message.contains("74"), "must name byte size: {message}");
+        assert!(message.contains("64"), "must name limit: {message}");
+        assert!(
+            message.contains("table: batch_items,")
+                && message.contains("statement: insert_batch_items,")
+                && message.contains("bound bytes: 74"),
+            "must carry caller write context: {message}"
+        );
+
+        // 3. Exact-fit boundary (single item == limit) and multi-byte UTF-8 byte counting.
+        //    60-byte ASCII string -> `"..."` is 62 bytes -> `["..."]` is 64 bytes == limit.
+        let exact_fit = "a".repeat(60);
+        let mut exact_batches = Vec::new();
+        assert!(
+            for_each_json_array_batch(
+                &conn,
+                "batch_items",
+                "insert_batch_items",
+                [exact_fit.as_str()],
+                |batch| {
+                    exact_batches.push(batch.len());
+                    Ok(true)
+                },
+            )
+            .unwrap()
+        );
+        assert_eq!(exact_batches, vec![64]);
+
+        //    16 four-byte UTF-8 chars = 64 bytes of content -> 68 bytes JSON array > 64.
+        let utf8_oversize = "\u{1f980}".repeat(16);
+        let utf8_err = for_each_json_array_batch(
+            &conn,
+            "batch_items",
+            "insert_batch_items",
+            [utf8_oversize.as_str()],
+            |_| Ok(true),
+        )
+        .expect_err("multi-byte UTF-8 must be measured in bytes, not chars");
+        assert_eq!(utf8_err.kind(), StoreErrorKind::ValueTooLarge);
+
+        // 4. Early stop via Ok(false) stops after the first batch.
+        let mut early_batches = 0usize;
+        let completed = for_each_json_array_batch(
+            &conn,
+            "batch_items",
+            "insert_batch_items",
+            [
+                "aaaaaaaaaaaa",
+                "bbbbbbbbbbbb",
+                "cccccccccccc",
+                "dddddddddddd",
+                "eeeeeeeeeeee",
+            ],
+            |_| {
+                early_batches += 1;
+                Ok(false)
+            },
+        )
+        .unwrap();
+        assert!(!completed);
+        assert_eq!(early_batches, 1);
+
+        // 5. Mid-way failure inside a caller transaction rolls back all earlier batches,
+        //    and a SQLite-reported TooBig inside `visit` also gains caller context once.
+        //    SQLite's `json_each` virtual table declaration requires >64 bytes, so raise
+        //    SQLITE_LIMIT_LENGTH to 256 bytes and feed enough 25-byte items (27 JSON bytes
+        //    each, 9 per 256-byte batch) to flush 2 full SQLite batches before an oversize
+        //    item fails with ValueTooLarge.
+        conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 256)
+            .unwrap();
+        let sqlite_toobig = for_each_json_array_batch(
+            &conn,
+            "batch_items",
+            "expand_batch_items",
+            ["short"],
+            |batch| {
+                // Force SQLite itself to return SQLITE_TOOBIG during execution.
+                conn.execute(
+                    "INSERT INTO batch_items(val) SELECT zeroblob(512) FROM json_each(?1)",
+                    [batch],
+                )?;
+                Ok(true)
+            },
+        )
+        .expect_err("SQLite TooBig inside visit must propagate as ValueTooLarge");
+        assert_eq!(sqlite_toobig.kind(), StoreErrorKind::ValueTooLarge);
+        let sqlite_msg = sqlite_toobig.to_string();
+        assert!(
+            sqlite_msg.contains("table: batch_items,")
+                && sqlite_msg.contains("statement: expand_batch_items,")
+                && sqlite_msg.contains("bound bytes: 9"),
+            "SQLite TooBig inside visit must carry caller context once: {sqlite_msg}"
+        );
+        assert_eq!(
+            sqlite_msg.matches("table: batch_items,").count(),
+            1,
+            "context must not be duplicated: {sqlite_msg}"
+        );
+
+        let valid_items: Vec<String> = (0..20)
+            .map(|i| format!("item_{i:02}_xxxxxxxxxxxxxxxxx"))
+            .collect();
+        let oversize_256 = "z".repeat(260);
+        let mut batches = 0usize;
+        let result: Result<()> = (|| {
+            let tx = conn.transaction()?;
+            let mut stmt =
+                tx.prepare("INSERT INTO batch_items(val) SELECT value FROM json_each(?1)")?;
+            for_each_json_array_batch(
+                &tx,
+                "batch_items",
+                "insert_batch_items",
+                valid_items
+                    .iter()
+                    .map(String::as_str)
+                    .chain(std::iter::once(oversize_256.as_str())),
+                |batch| {
+                    assert!(batch.len() <= 256, "batch exceeded limit: {}", batch.len());
+                    batches += 1;
+                    stmt.execute([batch])?;
+                    Ok(true)
+                },
+            )?;
+            drop(stmt);
+            tx.commit()?;
+            Ok(())
+        })();
+        let err = result.expect_err("mid-way oversize item must abort the write");
+        assert_eq!(
+            err.kind(),
+            StoreErrorKind::ValueTooLarge,
+            "unexpected error: {err} (batches={batches})"
+        );
+        assert!(
+            batches >= 2,
+            "at least 2 batches must have executed before rollback: batches={batches}"
+        );
+        let remaining: i64 = conn
+            .query_row("SELECT COUNT(*) FROM batch_items", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            remaining, 0,
+            "rolled-back transaction must leave zero rows from earlier batches"
+        );
     }
 }
 

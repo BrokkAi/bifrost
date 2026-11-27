@@ -224,7 +224,7 @@ mod jvm_extraction_tests {
 
         store
             .conn
-            .execute(move |conn| {
+            .execute_fixture(move |conn| {
                 assert!(
                 conn.execute(
                     "UPDATE source_scala_declaration_manifests SET payload_bytes = payload_bytes",
@@ -289,7 +289,7 @@ mod jvm_extraction_tests {
 
         store
             .conn
-            .execute(move |conn| {
+            .execute_fixture(move |conn| {
                 let blob_id: i64 = conn.query_row(
                     "SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = 'scala'",
                     [oid.to_string()],

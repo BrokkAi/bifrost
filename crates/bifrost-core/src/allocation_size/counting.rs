@@ -2,6 +2,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicI64, Ordering};
 
+static ALLOCATIONS: AtomicI64 = AtomicI64::new(0);
 static REQUESTED: AtomicI64 = AtomicI64::new(0);
 static USABLE: AtomicI64 = AtomicI64::new(0);
 unsafe extern "C" {
@@ -13,6 +14,7 @@ unsafe impl GlobalAlloc for CountingSystem {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let pointer = unsafe { System.alloc(layout) };
         if !pointer.is_null() {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
             REQUESTED.fetch_add(layout.size() as i64, Ordering::Relaxed);
             USABLE.fetch_add(
                 unsafe { malloc_usable_size(pointer.cast()) } as i64,
@@ -22,6 +24,7 @@ unsafe impl GlobalAlloc for CountingSystem {
         pointer
     }
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        ALLOCATIONS.fetch_sub(1, Ordering::Relaxed);
         REQUESTED.fetch_sub(layout.size() as i64, Ordering::Relaxed);
         USABLE.fetch_sub(
             unsafe { malloc_usable_size(pointer.cast()) } as i64,
@@ -41,6 +44,9 @@ unsafe impl GlobalAlloc for CountingSystem {
         }
         result
     }
+}
+pub fn live_allocations() -> i64 {
+    ALLOCATIONS.load(Ordering::Relaxed)
 }
 pub fn live_requested_bytes() -> i64 {
     REQUESTED.load(Ordering::Relaxed)
@@ -73,12 +79,14 @@ pub fn check_region<V: RetainedBytes + Send + Sync + 'static>(
     let caps_before = region.allocation_index_capacities();
     let charged_before = budget.accounted_bytes();
     let usable_before = live_usable_bytes();
+    let allocations_before = live_allocations();
     let requested_before = live_requested_bytes();
     for key in 1000..2001 {
         drop(region.insert(key, build()));
     }
     let requested = live_requested_bytes() - requested_before;
     let usable = live_usable_bytes() - usable_before;
+    let allocations = live_allocations() - allocations_before;
     let charged = budget.accounted_bytes() - charged_before;
     let caps_after = region.allocation_index_capacities();
     assert!(
@@ -90,6 +98,6 @@ pub fn check_region<V: RetainedBytes + Send + Sync + 'static>(
         "{name}: usable={usable} requested={requested} charge={charged}, {caps_before:?}->{caps_after:?}"
     );
     println!(
-        "ALLOCATED_REGION {name} fixed={fixed} requested={requested} usable={usable} charged={charged} growth={caps_before:?}->{caps_after:?}"
+        "ALLOCATED_REGION {name} fixed={fixed} requested={requested} usable={usable} charged={charged} allocations={allocations} growth={caps_before:?}->{caps_after:?}"
     );
 }

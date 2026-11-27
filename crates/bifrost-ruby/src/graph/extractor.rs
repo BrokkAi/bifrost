@@ -737,7 +737,10 @@ fn ruby_factory_method_frames<A: MemoAttribution>(
     owner_fq_name: &str,
     method_name: &str,
 ) -> Option<Vec<FactoryInferenceFrame>> {
-    let visible_files = semantic.visible_files_from(file)?;
+    // The inferred return type is memoized and typed receivers build on it,
+    // so it needs the method file's whole closure: a file behind an unindexed
+    // require target can redefine the factory.
+    let visible_files = semantic.visible_files_from(file)?.whole()?;
     let receiver = ReceiverType {
         owner_fq_name: owner_fq_name.to_string(),
         mode: ReceiverMode::Class,
@@ -876,7 +879,9 @@ fn ruby_factory_class_receiver_owner<A: MemoAttribution>(
     match receiver.kind() {
         "self" => Some(invocation_owner_fq_name.to_string()),
         "constant" | "scope_resolution" => {
-            let visible_files = semantic.visible_files_from(file)?;
+            // As in `ruby_factory_method_frames`: a partial closure can hide
+            // a nearer declaration of the constructed constant.
+            let visible_files = semantic.visible_files_from(file)?.whole()?;
             semantic
                 .resolve_constant(file, &visible_files, lexical_stack, receiver, source)
                 .filter(|unit| unit.is_class() || unit.is_module())

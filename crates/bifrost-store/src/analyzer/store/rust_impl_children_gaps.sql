@@ -1,6 +1,7 @@
 -- Whether an impl whose members would be children of the asked declaration cannot
 -- be attributed to it, so that rust_impl_children.sql cannot return its children.
--- Same parameters as that statement (?1..?9); one row, 1 when children may be missing:
+-- Takes that statement's subject parameters (?1..?9). Returns 1 when children
+-- may be missing:
 --   a trait impl whose subject endpoint the summary left unresolved under the
 --   asked declaration's name although a route bound it (the target had no live
 --   summary when the impl's unit was derived), because an unresolved endpoint
@@ -26,7 +27,7 @@ SELECT
    AND subject.target_identity_id=subjects.identity_id
    AND subject.endpoint_role='subject' AND subject.endpoint_state='resolved'
   CROSS JOIN selected_rust_unit_summaries AS impl_unit ON impl_unit.summary_id=subject.summary_id
-  WHERE (SELECT count(*) FROM rust_resolution_unit_summary_exports AS same_name
+  WHERE (SELECT COALESCE(sum(same_name.occurrences),0) FROM rust_resolution_unit_summary_exports AS same_name
         INDEXED BY rust_summary_decl_export_endpoint
         WHERE same_name.summary_id=subjects.summary_id
           AND same_name.module_path=subjects.module_path
@@ -63,12 +64,27 @@ SELECT
    AND inherent.subject_name=subjects.name AND inherent.subject_origin='declaration'
    AND inherent.subject_form='foreign'
   CROSS JOIN selected_rust_unit_summaries AS impl_unit ON impl_unit.summary_id=inherent.summary_id
-  WHERE (SELECT count(*) FROM rust_resolution_unit_summary_exports AS same_name
+  WHERE (SELECT COALESCE(sum(same_name.occurrences),0) FROM rust_resolution_unit_summary_exports AS same_name
          INDEXED BY rust_summary_decl_export_endpoint
          WHERE same_name.summary_id=subjects.summary_id
            AND same_name.module_path=subjects.module_path
            AND same_name.namespace='type' AND same_name.name=subjects.name
            AND same_name.origin='declaration')>1
+ )
+ OR EXISTS(
+  SELECT 1 FROM subjects
+  CROSS JOIN rust_resolution_unit_summary_inherent_impls AS inherent
+    INDEXED BY rust_summary_inherent_local_subject
+    ON inherent.summary_id=subjects.summary_id
+   AND inherent.subject_member_ordinal=subjects.member_ordinal
+   AND inherent.subject_site=subjects.source_site
+   AND inherent.subject_form='local_site'
+  WHERE (SELECT count(DISTINCT other.module_path) FROM rust_resolution_unit_summary_exports AS other
+         INDEXED BY rust_resolution_unit_summary_exports_declaration
+         WHERE other.summary_id=subjects.summary_id
+           AND other.declaration_member_ordinal=subjects.member_ordinal
+           AND other.declaration_site=subjects.source_site
+           AND other.namespace='type' AND other.origin='declaration')>1
  )
  OR EXISTS(
   SELECT 1 FROM subjects

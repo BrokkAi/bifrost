@@ -2730,6 +2730,17 @@ pub trait SelectedTypedFactSource {
         Ok(None)
     }
 
+    /// Exhaustive classification of an unseeded Rust reference whose lexical
+    /// path search produced zero workspace targets. Returns `None` when no
+    /// selected-read authority is attached.
+    fn classify_rust_unseeded_reference(
+        &self,
+        _reference: SemanticId,
+        _cancellation: &CancellationToken,
+    ) -> StoreResult<Option<super::model::RustUnseededReferenceClassification>> {
+        Ok(None)
+    }
+
     /// Selected versioned inventory inputs, requested only for a language that
     /// opts into selected universe authority. Shared registry data determines
     /// presence. The default has no inventory and performs no work.

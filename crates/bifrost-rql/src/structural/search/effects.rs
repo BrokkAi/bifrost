@@ -38,11 +38,7 @@ use crate::analyzer::semantic_model::{
     SemanticModelSymbolKind, TypeRef, Visibility, target_needs_override_claim,
 };
 use brokk_bifrost_analysis::analyzer::workspace_authority::{CaptureScopedMemo, memo_attribution};
-use brokk_bifrost_cpp_analysis::analyzer::CppCallResultUseIndex;
-use brokk_bifrost_php_analysis::analyzer::php::PhpCallResultUseIndex;
-use brokk_bifrost_ruby_analysis::RubyCallResultUseIndex;
 
-use crate::analyzer::CSharpCallResultUseIndex;
 use crate::analyzer::CallResultUse;
 use crate::analyzer::CallResultUseOpenReason;
 use crate::analyzer::CallResultUseSite;
@@ -50,7 +46,6 @@ use crate::analyzer::JavaCallResultUse;
 use crate::analyzer::JavaCallResultUseOpen;
 use crate::analyzer::JavaCallResultUseRelationIndex;
 use crate::analyzer::NativeResultObligationBasis;
-use crate::analyzer::RustCallResultUseIndex;
 use crate::analyzer::RustNativeObligationProof;
 use crate::analyzer::semantic::{
     ArgumentDomain, BackingStoreOffset, CallArgumentExpansion, CallInvocationMode, CallSiteHandle,
@@ -84,16 +79,27 @@ use crate::analyzer::usages::effects::{
     modeled_procedure_key_for_unit, native_call_targets_for_shapes, summarize_procedure_effects,
 };
 use brokk_bifrost_flow::value_flow::{DurableCallSiteKey, DurableProcedureKey};
-use brokk_bifrost_go_analysis::analyzer::GoCallResultUseIndex;
 
 use crate::structural::NormalizedKind;
 use crate::structural::flow_state::{FlowStateIncompleteReason, GuardDominanceAnswer};
+use brokk_bifrost_core::analyzer::cpp_facts::CppNativeObligationProof;
 use brokk_bifrost_core::analyzer::model::{CallableArity, SignatureMetadata};
 use brokk_bifrost_core::analyzer::structural::callable::{ArgumentListKind, CallKind};
 use brokk_bifrost_core::analyzer::structural::flow_state::{
     FlowCertainty, FlowRelation, FlowStateAxis, StateEventClass,
 };
 use brokk_bifrost_core::analyzer::structural::native_obligation::NativeResultObligation;
+
+/// An analyzer without a mounted C/C++ provider leaves the proof open.
+fn cpp_native_result_obligation(
+    analyzer: &dyn IAnalyzer,
+    target: &CodeUnit,
+    result_ordinal: u32,
+) -> CppNativeObligationProof {
+    analyzer
+        .cpp_native_result_obligation(analyzer, target, result_ordinal)
+        .unwrap_or(CppNativeObligationProof::Open("native_cpp_analyzer"))
+}
 
 /// How many call nodes one procedure body contributes to the reachable call
 /// graph before the walk reports itself truncated.
@@ -658,35 +664,6 @@ enum ModelAnswer {
     Empty,
 }
 
-#[derive(Debug, Clone)]
-enum NativeCallResultUseIndex {
-    Go(GoCallResultUseIndex),
-    Rust(RustCallResultUseIndex),
-    Cpp(CppCallResultUseIndex),
-    JsTs(crate::analyzer::JsTsCallResultUseIndex),
-    CSharp(CSharpCallResultUseIndex),
-    Php(PhpCallResultUseIndex),
-    Ruby(RubyCallResultUseIndex),
-}
-
-impl NativeCallResultUseIndex {
-    fn at_span(
-        &self,
-        start_byte: usize,
-        end_byte: usize,
-    ) -> Result<&CallResultUseSite, CallResultUseOpenReason> {
-        match self {
-            Self::Go(index) => index.at_span(start_byte, end_byte),
-            Self::Rust(index) => index.at_span(start_byte, end_byte),
-            Self::Cpp(index) => index.at_span(start_byte, end_byte),
-            Self::JsTs(index) => index.at_span(start_byte, end_byte),
-            Self::CSharp(index) => index.at_span(start_byte, end_byte),
-            Self::Php(index) => index.at_span(start_byte, end_byte),
-            Self::Ruby(index) => index.at_span(start_byte, end_byte),
-        }
-    }
-}
-
 /// Per-query state shared by every effect row a single query derives.
 type JavaLambdaResultUses = HashMap<
     (ProjectFile, ContentIdentity, Range),
@@ -703,6 +680,7 @@ struct RustInitializerCalls {
 
 #[derive(Default)]
 pub(super) struct EffectTraversalCache {
+    pub(super) reporting: EffectReportingState,
     diagnostic_sources: PipelineRenderCache,
     models: CaptureScopedMemo<Option<Option<Arc<ResolvedActiveSemanticModels>>>>,
     keys: CaptureScopedMemo<HashMap<CodeUnit, Option<ModeledProcedureKey>>>,
@@ -732,8 +710,12 @@ pub(super) struct EffectTraversalCache {
     java_result_use_indexes:
         CaptureScopedMemo<HashMap<(ProjectFile, ContentIdentity), JavaCallResultUseRelationIndex>>,
     java_lambda_result_uses: CaptureScopedMemo<JavaLambdaResultUses>,
-    native_result_use_indexes:
-        CaptureScopedMemo<HashMap<(ProjectFile, ContentIdentity), NativeCallResultUseIndex>>,
+    native_result_use_indexes: CaptureScopedMemo<
+        HashMap<
+            (ProjectFile, ContentIdentity),
+            Box<dyn brokk_bifrost_analysis::analyzer::usages::effects::PreparedCallResultUse>,
+        >,
+    >,
     result_assignment_conversion_proofs:
         CaptureScopedMemo<std::cell::RefCell<HashMap<ResultAssignmentConversionProofKey, bool>>>,
     // Derived scalars, bound to this query capture and provider selection.
@@ -752,7 +734,6 @@ pub(super) struct EffectTraversalCache {
     conditional_wrapper_answers:
         CaptureScopedMemo<HashMap<(CodeUnit, usize), ConditionalProcedureSummaryAnswer>>,
     conditional_wrapper_visiting: HashSet<CodeUnit>,
-    result_contract_incomplete_diagnostics: HashSet<(ProjectFile, &'static str)>,
     /// Whether any derived row so far was not exhaustive, so the query's own
     /// completion can record the incompleteness once.
     pub(super) incomplete: bool,
@@ -761,6 +742,12 @@ pub(super) struct EffectTraversalCache {
     /// The execution dependences the derived rows marked, which the query
     /// joins into its reuse verdict with `truncated`.
     pub(super) reuse: ReuseVerdict,
+}
+
+#[derive(Default)]
+pub(super) struct EffectReportingState {
+    result_contract_incomplete_diagnostics: HashSet<(ProjectFile, &'static str)>,
+    reported_truncated: bool,
 }
 
 struct ModeledCallTargetWindow {
@@ -1080,16 +1067,15 @@ pub(super) fn result_subject_use_expansions<'a>(
             "result_subject_local_establishment_missing",
         );
     }
-    let prover =
-        match crate::analyzer::JavaLocalAssignmentConversionProver::new(analyzer, file, &source) {
-            Ok(prover) => prover,
-            Err(_) => {
-                return open(
-                    Outcome::Incomplete,
-                    "result_subject_assignment_source_unavailable",
-                );
-            }
-        };
+    let prover = match analyzer.local_assignment_conversion_prover(analyzer, file, &source) {
+        Ok(prover) => prover,
+        Err(_) => {
+            return open(
+                Outcome::Incomplete,
+                "result_subject_assignment_source_unavailable",
+            );
+        }
+    };
     let shapes = failure_use_call_shapes(workspace, semantic, model_cache, file);
     let reads = aliases
         .closure
@@ -1715,13 +1701,18 @@ fn go_assignment_conversion_types_exact(
         } else {
             // This memo and `semantic` belong to one query, so joining the
             // fill's verdict once covers every later hit.
-            let (lowered, reuse) =
-                brokk_bifrost_go_analysis::analyzer::go_selected_callable_result_type_identities(
+            let (lowered, reuse) = proof
+                .analyzer
+                .selected_callable_result_type_identities(
                     proof.analyzer,
                     proof.file,
                     proof.selected_callable,
                     &cancellation,
-                );
+                )
+                .unwrap_or((
+                    None,
+                    brokk_bifrost_analysis::analyzer::reuse_verdict::ReuseVerdict::Content,
+                ));
             semantic.join_reuse(reuse);
             let types = lowered.and_then(|(types, work)| {
                 let charged = semantic.charge_consumer_traversal(
@@ -1755,14 +1746,19 @@ fn go_assignment_conversion_types_exact(
         } else {
             use brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution;
             let mut binding_stopped = false;
-            let (answer, reuse) =
-                brokk_bifrost_go_analysis::analyzer::go_explicit_binding_type_identity(
+            let (answer, reuse) = proof
+                .analyzer
+                .explicit_binding_type_identity(
                     proof.analyzer,
                     proof.file,
                     proof.source,
                     binding_declaration,
                     &cancellation,
-                );
+                )
+                .unwrap_or((
+                    brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution::Unavailable { reason: "language capability unavailable", work: Default::default() },
+                    brokk_bifrost_analysis::analyzer::reuse_verdict::ReuseVerdict::Content,
+                ));
             semantic.join_reuse(reuse);
             let (ty, work) = match answer {
                 BoundedResolution::Complete { value, work } => (value, work),
@@ -1822,10 +1818,10 @@ fn go_assignment_conversion_types_exact(
         }
         stopped |= cancelled;
         let exact = !cancelled
-            && brokk_bifrost_go_analysis::go_assignment_conversion_types_identical(
-                result_type,
-                binding_type,
-            )
+            && proof
+                .analyzer
+                .assignment_conversion_types_identical(result_type, binding_type)
+                .unwrap_or(false)
             && {
                 let charged = semantic.charge_consumer_traversal(
                     proof.file,
@@ -2845,31 +2841,12 @@ impl EffectTraversalCache {
             if !native_result_use_indexes.contains_key(&key) {
                 let tree = result_use_tree(analyzer, language, source)
                     .ok_or(CallResultUseOpenReason::RecoveredSyntax)?;
-                let index = match language {
-                    crate::analyzer::Language::Go => NativeCallResultUseIndex::Go(
-                        GoCallResultUseIndex::new(tree.root_node(), source),
-                    ),
-                    crate::analyzer::Language::Rust => NativeCallResultUseIndex::Rust(
-                        RustCallResultUseIndex::new(tree.root_node(), source),
-                    ),
-                    crate::analyzer::Language::Cpp => NativeCallResultUseIndex::Cpp(
-                        CppCallResultUseIndex::new(tree.root_node(), source),
-                    ),
-                    crate::analyzer::Language::JavaScript
-                    | crate::analyzer::Language::TypeScript => NativeCallResultUseIndex::JsTs(
-                        crate::analyzer::JsTsCallResultUseIndex::new(tree.root_node(), source),
-                    ),
-                    crate::analyzer::Language::CSharp => NativeCallResultUseIndex::CSharp(
-                        CSharpCallResultUseIndex::new(tree.root_node(), source),
-                    ),
-                    crate::analyzer::Language::Php => {
-                        NativeCallResultUseIndex::Php(PhpCallResultUseIndex::new(tree.root_node()))
-                    }
-                    crate::analyzer::Language::Ruby => NativeCallResultUseIndex::Ruby(
-                        RubyCallResultUseIndex::new(tree.root_node(), source),
-                    ),
-                    _ => return Err(CallResultUseOpenReason::UnsupportedSyntax),
-                };
+                let index = brokk_bifrost_analysis::analyzer::languages::language_support_for_hook(
+                    language,
+                    "prepare_call_result_use",
+                )
+                .and_then(|support| support.prepare_call_result_use(tree.root_node(), source))
+                .ok_or(CallResultUseOpenReason::UnsupportedSyntax)?;
                 native_result_use_indexes.insert(key.clone(), index);
             }
             native_result_use_indexes
@@ -4220,7 +4197,12 @@ fn native_rust_call_result_obligation_expansions(
     let mut modeled_arm_count = 0;
     let mut reason = use_reason;
     let mut proof_complete = false;
-    if dispatch_can_close {
+    if standard_drop_wrapper && answer.arms.iter().all(|arm| arm.target_unit.is_none()) {
+        // The resolver-proven prelude `drop` wrapper returns unit and has no
+        // discarded-result obligation, even when dispatch publishes its named
+        // unmaterialized external target (`std.mem.drop`).
+        proof_complete = true;
+    } else if dispatch_can_close {
         let mut common: Option<Option<NativeResultObligation>> = None;
         let mut all_proofs_agree = true;
         for arm in &answer.arms {
@@ -4889,34 +4871,22 @@ fn native_cpp_call_result_obligation_expansions(
             let (proof, cause) =
                 brokk_bifrost_analysis::analyzer::i_analyzer::capture_read_execution_cause(
                     analyzer,
-                    || {
-                        brokk_bifrost_cpp_analysis::analyzer::cpp_native_result_obligation(
-                            analyzer, target, 0,
-                        )
-                    },
+                    || cpp_native_result_obligation(analyzer, target, 0),
                 );
             dispatch_incompleteness = dispatch_incompleteness
                 .combine(cause.map_or(Incompleteness::Content, Incompleteness::Operational));
             let candidate = match proof {
-                brokk_bifrost_cpp_analysis::analyzer::CppNativeObligationProof::Obligation(
-                    obligation,
-                ) => {
+                CppNativeObligationProof::Obligation(obligation) => {
                     modeled_arm_count += 1;
                     Some(Some(obligation))
                 }
-                brokk_bifrost_cpp_analysis::analyzer::CppNativeObligationProof::BaseContract(
-                    obligation,
-                ) => {
+                CppNativeObligationProof::BaseContract(obligation) => {
                     modeled_arm_count += 1;
                     base_contract = true;
                     Some(Some(obligation))
                 }
-                brokk_bifrost_cpp_analysis::analyzer::CppNativeObligationProof::NoObligation => {
-                    Some(None)
-                }
-                brokk_bifrost_cpp_analysis::analyzer::CppNativeObligationProof::Open(
-                    open_reason,
-                ) => {
+                CppNativeObligationProof::NoObligation => Some(None),
+                CppNativeObligationProof::Open(open_reason) => {
                     all_proofs_agree = false;
                     reason = Some(open_reason);
                     None
@@ -4951,18 +4921,11 @@ fn native_cpp_call_result_obligation_expansions(
             let (proof, cause) =
                 brokk_bifrost_analysis::analyzer::i_analyzer::capture_read_execution_cause(
                     analyzer,
-                    || {
-                        brokk_bifrost_cpp_analysis::analyzer::cpp_native_result_obligation(
-                            analyzer, target, 0,
-                        )
-                    },
+                    || cpp_native_result_obligation(analyzer, target, 0),
                 );
             dispatch_incompleteness = dispatch_incompleteness
                 .combine(cause.map_or(Incompleteness::Content, Incompleteness::Operational));
-            if let brokk_bifrost_cpp_analysis::analyzer::CppNativeObligationProof::BaseContract(
-                obligation,
-            ) = proof
-            {
+            if let CppNativeObligationProof::BaseContract(obligation) = proof {
                 native_obligation = Some(obligation);
                 modeled_arm_count = 1;
                 base_contract = true;
@@ -5052,14 +5015,26 @@ fn native_go_call_result_obligation_expansions(
                 analyzer,
                 || {
                     if let Some(proof) = selected_source.as_ref() {
-                        brokk_bifrost_go_analysis::analyzer::go_native_error_bound_function_value_obligations(
-                            analyzer, &outcome.file, proof.source(), outcome.range,
-                            proof.binding(), proof.callable_range(), semantic.cancellation(),
-                        )
+                        analyzer
+                            .native_error_bound_function_value_obligations(
+                                analyzer,
+                                &outcome.file,
+                                proof.source(),
+                                outcome.range,
+                                proof.binding(),
+                                proof.callable_range(),
+                                semantic.cancellation(),
+                            )
+                            .unwrap_or(None)
                     } else {
-                        brokk_bifrost_go_analysis::analyzer::go_native_error_function_value_obligations(
-                            analyzer, &outcome.file, outcome.range, semantic.cancellation(),
-                        )
+                        analyzer
+                            .native_error_function_value_obligations(
+                                analyzer,
+                                &outcome.file,
+                                outcome.range,
+                                semantic.cancellation(),
+                            )
+                            .unwrap_or(None)
                     }
                 },
             );
@@ -5079,17 +5054,15 @@ fn native_go_call_result_obligation_expansions(
             .external_callee_identity
             .as_ref()
             .and_then(|identity| {
-                brokk_bifrost_go_analysis::analyzer::go_native_obligation_exclusion(
-                    identity.owner_fqn(),
-                    identity.member(),
-                )
+                analyzer
+                    .native_obligation_exclusion(identity.owner_fqn(), identity.member())
+                    .unwrap_or(None)
             })
             .or_else(|| {
                 arm.unmaterialized_target.as_ref().and_then(|target| {
-                    brokk_bifrost_go_analysis::analyzer::go_native_obligation_exclusion(
-                        target.owner_fqn(),
-                        target.member(),
-                    )
+                    analyzer
+                        .native_obligation_exclusion(target.owner_fqn(), target.member())
+                        .unwrap_or(None)
                 })
             });
         if let Some(reason) = exclusion {
@@ -5250,11 +5223,9 @@ fn native_go_call_result_obligation_expansions(
                     brokk_bifrost_analysis::analyzer::i_analyzer::capture_read_execution_cause(
                         analyzer,
                         || {
-                            brokk_bifrost_go_analysis::analyzer::go_native_error_result_obligation(
-                                analyzer,
-                                target,
-                                result_ordinal,
-                            )
+                            analyzer
+                                .native_error_result_obligation(analyzer, target, result_ordinal)
+                                .unwrap_or(None)
                         },
                     );
                 dispatch_incompleteness = dispatch_incompleteness
@@ -14423,6 +14394,8 @@ fn record_effect_coverage_incomplete(
     let diagnostic = super::QueryExecutionState::diagnostic(
         analyzer,
         CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            origin_paths: DiagnosticOriginPaths::Global,
+            ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
             call_relation_facts: None,
@@ -14445,6 +14418,7 @@ fn record_effect_coverage_incomplete(
         None,
     );
     if !cache
+        .reporting
         .result_contract_incomplete_diagnostics
         .insert((file.clone(), message))
     {
@@ -14469,9 +14443,11 @@ fn record_coverage(
     match coverage {
         EffectCoverage::Exhaustive => {}
         EffectCoverage::Truncated => {
-            if !cache.truncated {
-                cache.truncated = true;
+            cache.truncated = true;
+            if !std::mem::replace(&mut cache.reporting.reported_truncated, true) {
                 diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -14511,6 +14487,8 @@ fn record_open_callee(
     incompleteness: Incompleteness,
 ) {
     diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
@@ -17022,13 +17000,13 @@ func inspect(input *item) (result int) {
         let live = CancellationToken::default();
         let canonical = {
             let _query = AnalyzerQueryScope::with_read_ledger(analyzer, Arc::clone(&ledger));
-            match brokk_bifrost_go_analysis::analyzer::go_explicit_binding_type_identity(
+            match analyzer.explicit_binding_type_identity(
                 analyzer,
                 &file,
                 source,
                 binding_declaration,
                 &live,
-            )
+            ).unwrap_or((brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution::Unavailable { reason: "language capability unavailable", work: Default::default() }, brokk_bifrost_analysis::analyzer::reuse_verdict::ReuseVerdict::Content))
             .0
             {
                 brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution::Complete {

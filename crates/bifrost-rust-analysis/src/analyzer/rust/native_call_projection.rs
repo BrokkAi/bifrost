@@ -203,7 +203,10 @@ impl CallRelationProvider for RustNativeCallRelations {
                     .flatten()
                     .map(|edge| (*edge, *edge));
                 let mut dispatch = |target: &CodeUnit| queries.unenumerable_member_dispatch(target);
-                let mut projection = RustIncomingProjection(rust, &mut dispatch);
+                let mut admitted_sources =
+                    AdmittedRustCallSources::new(rust.analyzer_store().retention_budget());
+                let mut projection =
+                    RustIncomingProjection::new(rust, &mut dispatch, &mut admitted_sources);
                 if let Some(diagnostic) = projection.file_inventory_diagnostic(file, target) {
                     result.caller_inventory = CallerInventoryCoverage::Incomplete;
                     if !result.diagnostics.contains(&diagnostic) {
@@ -221,6 +224,7 @@ impl CallRelationProvider for RustNativeCallRelations {
                 else {
                     return Ok(None);
                 };
+                drop(projection);
                 let mut references = Vec::new();
                 for edge in finish_incoming_sites(sites, &mut result) {
                     let Some(reference) = queries.call_reference_in_file(
@@ -233,8 +237,10 @@ impl CallRelationProvider for RustNativeCallRelations {
                     };
                     references.push((reference, edge.site.file.clone(), edge.site.range));
                 }
+                admitted_sources.retain_for_rechecks(references.iter().map(|(_, file, _)| file));
                 let Some(result) = finish_rust_incoming(
                     references,
+                    &mut admitted_sources,
                     result,
                     target,
                     queries,
@@ -362,8 +368,10 @@ pub(crate) fn project_rust_rich_call_relation(
         ..CallRelationResult::default()
     };
     let mut dispatch = |target: &CodeUnit| queries.unenumerable_member_dispatch(target);
+    let mut admitted_sources =
+        AdmittedRustCallSources::new(rust.analyzer_store().retention_budget());
     let Some(sites) = project_selected_incoming(
-        &mut RustIncomingProjection(rust, &mut dispatch),
+        &mut RustIncomingProjection::new(rust, &mut dispatch, &mut admitted_sources),
         target,
         selected
             .edges
@@ -378,7 +386,16 @@ pub(crate) fn project_rust_rich_call_relation(
         return Ok(None);
     };
     let references = finish_incoming_sites(sites, &mut result);
-    finish_rust_incoming(references, result, target, queries, limits, cancellation)
+    admitted_sources.retain_for_rechecks(references.iter().map(|(_, file, _)| file));
+    finish_rust_incoming(
+        references,
+        &mut admitted_sources,
+        result,
+        target,
+        queries,
+        limits,
+        cancellation,
+    )
 }
 
 /// Both incoming directions finish with the same binding rechecks of the
@@ -389,6 +406,7 @@ fn finish_rust_incoming(
         ProjectFile,
         brokk_bifrost_core::analyzer::model::Range,
     )>,
+    admitted_sources: &mut AdmittedRustCallSources<'_>,
     mut result: CallRelationResult,
     target: &CodeUnit,
     queries: &mut dyn brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse::SelectedRustReverseQueries,
@@ -398,11 +416,17 @@ fn finish_rust_incoming(
     use brokk_bifrost_analysis::analyzer::resolution::batch::MAX_REFERENCE_SEEDS_PER_BATCH;
     use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionCompletion;
 
+    let mut reads = brokk_bifrost_analysis::analyzer::usages::get_definition::CallReadPool::new(
+        admitted_sources.budget,
+    );
     let mut time_budget_exhausted = false;
     let mut omitted_by_lane = HashMap::<&str, usize>::default();
     let projection_limits_exceeded = result.truncated;
-    for references in incomplete_binding_references.chunks(MAX_REFERENCE_SEEDS_PER_BATCH) {
+    let chunks = incomplete_binding_references.chunks(MAX_REFERENCE_SEEDS_PER_BATCH);
+    let chunk_count = chunks.len();
+    for (chunk_index, references) in chunks.enumerate() {
         if time_budget_exhausted {
+            admitted_sources.clear();
             *omitted_by_lane.entry("time_budget").or_default() += references.len();
             result.truncated = true;
             continue;
@@ -415,6 +439,31 @@ fn finish_rust_incoming(
             return Ok(None);
         };
         assert_eq!(answers.len(), references.len());
+        // All rechecks in this batch share one diagnostic metadata projection.
+        // Producer reasons recur across call sites (for example unwrap transfers).
+        let reasons = answers
+            .iter()
+            .filter_map(|slot| match slot {
+                brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse::ReferenceResolution::Answered(answers) => Some(answers),
+                _ => None,
+            })
+            .flatten()
+            .flat_map(|answer| answer.reasons.iter())
+            .filter(|reason| !reads.contains_producer(reason.semantic()))
+            .cloned().collect::<Vec<_>>();
+        let Some(read_causes) = queries.diagnostic_read_causes(&reasons, admitted_sources)? else {
+            return Ok(None);
+        };
+        // Later chunks can name a new producer in an earlier caller file, so
+        // its own last reference is not a safe per-file release boundary.
+        // After the final metadata projection, no answer assembly borrows views.
+        if chunk_index + 1 == chunk_count {
+            admitted_sources.clear();
+        }
+        let mut read_causes = read_causes.into_iter().collect::<HashMap<_, _>>();
+        for reason in reasons {
+            reads.record_producer(reason.semantic(), read_causes.remove(&reason.semantic()));
+        }
         for ((_, file, range), slot) in references.iter().zip(answers) {
             use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse::ReferenceOmission;
 
@@ -432,7 +481,9 @@ fn finish_rust_incoming(
                     continue;
                 }
             };
-            for answer in answers {
+            for selected in answers {
+                let answer = selected.resolution;
+                let incomplete_reads = reads.completion_reads(&answer.call_target_completion());
                 if answer.call_target_completion() == ResolutionCompletion::Complete
                     && answer.binding().targets().len() <= 1
                 {
@@ -456,21 +507,24 @@ fn finish_rust_incoming(
                 };
 
                 if answer.call_target_completion() != ResolutionCompletion::Complete {
-                    result.diagnostics.push(diagnostic(
-                        "native_call_resolution_incomplete",
-                        CallRelationDiagnosticPayload::RustSelectedIncomplete {
-                            completion: CallRelationCompletion::from_resolution(
-                                &answer.call_target_completion(),
-                                project,
-                            ),
-                            receivers: CallRelationReceiverDisposition::from_resolution(
-                                answer.callable_receiver_dispositions(),
-                                project,
-                            ),
-                        }
-                        .at(file, Some(*range)),
-                        target.fq_name(),
-                    ));
+                    result.diagnostics.push(
+                        diagnostic(
+                            "native_call_resolution_incomplete",
+                            CallRelationDiagnosticPayload::RustSelectedIncomplete {
+                                completion: CallRelationCompletion::from_resolution(
+                                    &answer.call_target_completion(),
+                                    project,
+                                ),
+                                receivers: CallRelationReceiverDisposition::from_resolution(
+                                    answer.callable_receiver_dispositions(),
+                                    project,
+                                ),
+                            }
+                            .at(file, Some(*range)),
+                            target.fq_name(),
+                        )
+                        .with_incomplete_reads(incomplete_reads),
+                    );
                 }
                 if answer.binding().targets().len() > 1 {
                     result.diagnostics.push(
@@ -497,7 +551,11 @@ fn finish_rust_incoming(
                 }
             }
         }
+        if time_budget_exhausted {
+            admitted_sources.clear();
+        }
     }
+    admitted_sources.clear();
     for (lane, omitted) in omitted_by_lane {
         if lane == "time_budget" {
             result.diagnostics.retain(|diagnostic| {
@@ -527,8 +585,7 @@ fn finish_rust_incoming(
             target.fq_name().to_string(),
         ));
     }
-    result.diagnostics.sort();
-    result.diagnostics.dedup();
+    CallRelationDiagnostic::deduplicate(&mut result.diagnostics);
     if cancellation.is_cancelled() {
         return Ok(None);
     }
@@ -538,12 +595,214 @@ fn finish_rust_incoming(
     Ok(Some(result.with_diagnostic_limits(limits)))
 }
 
-struct RustIncomingProjection<'a>(
+#[cfg(test)]
+thread_local! {
+    static INCOMING_DIAGNOSTIC_OID_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INCOMING_DIAGNOSTIC_INDEX_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct AdmittedRustCallSource {
+    blob_oid: git2::Oid,
+    source: String,
+    line_starts: Vec<usize>,
+    needed_for_rechecks: bool,
+    _charge: brokk_bifrost_core::retention_budget::AllocationCharge,
+}
+
+struct AdmittedRustCallSources<'owner> {
+    files: HashMap<ProjectFile, AdmittedRustCallSource>,
+    index_charge: brokk_bifrost_core::retention_budget::AllocationCharge,
+    #[cfg(test)]
+    retention_validations: usize,
+    #[cfg(test)]
+    source_copies: usize,
+    #[cfg(test)]
+    line_index_copies: usize,
+    budget: &'owner brokk_bifrost_core::retention_budget::RetentionBudget,
+}
+impl<'owner> AdmittedRustCallSources<'owner> {
+    fn new(budget: &'owner brokk_bifrost_core::retention_budget::RetentionBudget) -> Self {
+        Self {
+            files: Default::default(),
+            index_charge: Default::default(),
+            #[cfg(test)]
+            retention_validations: 0,
+            #[cfg(test)]
+            source_copies: 0,
+            #[cfg(test)]
+            line_index_copies: 0,
+            budget,
+        }
+    }
+
+    fn retain(
+        &mut self,
+        file: &ProjectFile,
+        oid: git2::Oid,
+        source: &str,
+        lines: &[usize],
+    ) -> bool {
+        use brokk_bifrost_core::{
+            allocation_size::allocation_size,
+            hash::{allocated_table_slot_bytes, map_with_capacity},
+            retention_budget::AllocationCharge,
+        };
+        if self.files.contains_key(file) {
+            return true;
+        }
+        // The scan grant bounds scan work; the owner budget separately bounds
+        // retained diagnostic copies. Refusal changes only optional decoration.
+        let bytes = allocation_size(source.len())
+            .saturating_add(allocation_size(std::mem::size_of_val(lines)))
+            .saturating_add(file.allocated_heap_bytes());
+        let charge = AllocationCharge::acquire(self.budget, bytes);
+        if !charge.is_charged() {
+            return false;
+        }
+        if self.files.len() == self.files.capacity() {
+            // Request at least the standard table's three-element minimum so
+            // the shared slot estimator covers the backing before allocation.
+            let requested = self.files.capacity().saturating_mul(2).max(3);
+            let bytes =
+                allocated_table_slot_bytes::<(ProjectFile, AdmittedRustCallSource)>(requested);
+            let index_charge = AllocationCharge::acquire(self.budget, bytes);
+            if !index_charge.is_charged() {
+                return false;
+            }
+            let mut grown = map_with_capacity(requested);
+            assert!(
+                allocated_table_slot_bytes::<(ProjectFile, AdmittedRustCallSource)>(
+                    grown.capacity()
+                ) <= bytes
+            );
+            // Both tables really coexist during growth, so both charges stay
+            // live until the old backing is dropped by the replacement.
+            grown.extend(self.files.drain());
+            self.files = grown;
+            self.index_charge = index_charge;
+        }
+        #[cfg(test)]
+        {
+            self.source_copies += 1;
+            self.line_index_copies += 1;
+            INCOMING_DIAGNOSTIC_INDEX_COPIES.with(|count| count.set(count.get() + 1));
+        }
+        self.files.insert(
+            file.clone(),
+            AdmittedRustCallSource {
+                blob_oid: oid,
+                source: source.to_owned(),
+                line_starts: lines.to_vec(),
+                needed_for_rechecks: false,
+                _charge: charge,
+            },
+        );
+        true
+    }
+
+    fn retain_for_rechecks<'a>(&mut self, files: impl Iterator<Item = &'a ProjectFile>) {
+        for source in self.files.values_mut() {
+            source.needed_for_rechecks = false;
+        }
+        for file in files {
+            if let Some(source) = self.files.get_mut(file) {
+                source.needed_for_rechecks = true;
+            }
+        }
+        self.files.retain(|_, source| source.needed_for_rechecks);
+        // Keep the already charged backing; shrinking would allocate another
+        // table, and entry removal does not release live table slots.
+    }
+
+    fn clear(&mut self) {
+        self.files = Default::default();
+        self.index_charge = Default::default();
+    }
+}
+
+impl brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedCallDiagnosticSources for AdmittedRustCallSources<'_> {
+    fn source(&self, file: &ProjectFile) -> Option<brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedCallDiagnosticSource<'_>> {
+        self.files.get(file).map(|source|
+            brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedCallDiagnosticSource {
+                blob_oid: source.blob_oid, source: &source.source, line_starts: &source.line_starts,
+            })
+    }
+}
+
+struct RustIncomingProjection<'a, 'owner>(
     &'a RustAnalyzer,
     &'a mut dyn FnMut(&CodeUnit) -> brokk_bifrost_analysis::analyzer::store::Result<Option<bool>>,
+    &'a mut AdmittedRustCallSources<'owner>,
+    HashMap<
+        ProjectFile,
+        (
+            git2::Oid,
+            brokk_bifrost_core::retention_budget::AllocationCharge,
+        ),
+    >,
+    brokk_bifrost_core::retention_budget::AllocationCharge,
 );
 
-impl IncomingCallProjection for RustIncomingProjection<'_> {
+impl<'a, 'owner> RustIncomingProjection<'a, 'owner> {
+    fn new(
+        rust: &'a RustAnalyzer,
+        dispatch: &'a mut dyn FnMut(
+            &CodeUnit,
+        ) -> brokk_bifrost_analysis::analyzer::store::Result<
+            Option<bool>,
+        >,
+        sources: &'a mut AdmittedRustCallSources<'owner>,
+    ) -> Self {
+        Self(
+            rust,
+            dispatch,
+            sources,
+            HashMap::default(),
+            Default::default(),
+        )
+    }
+
+    fn remember_validated_oid(&mut self, file: &ProjectFile, oid: git2::Oid) {
+        use brokk_bifrost_core::{
+            hash::{allocated_table_slot_bytes, map_with_capacity},
+            retention_budget::AllocationCharge,
+        };
+        assert!(
+            !self.3.contains_key(file),
+            "each file is admitted once per projection"
+        );
+        // This table serves optional decoration only, including for files
+        // whose calls all prove. Refusal must not retain even their paths.
+        let key_charge = AllocationCharge::acquire(self.2.budget, file.allocated_heap_bytes());
+        if !key_charge.is_charged() {
+            return;
+        }
+        if self.3.len() == self.3.capacity() {
+            let requested = self.3.capacity().saturating_mul(2).max(3);
+            let bytes = allocated_table_slot_bytes::<(ProjectFile, (git2::Oid, AllocationCharge))>(
+                requested,
+            );
+            let index_charge = AllocationCharge::acquire(self.2.budget, bytes);
+            if !index_charge.is_charged() {
+                return;
+            }
+            let mut grown = map_with_capacity(requested);
+            assert!(
+                allocated_table_slot_bytes::<(ProjectFile, (git2::Oid, AllocationCharge))>(
+                    grown.capacity()
+                ) <= bytes
+            );
+            grown.extend(self.3.drain());
+            self.3 = grown;
+            self.4 = index_charge;
+        }
+        self.3.insert(file.clone(), (oid, key_charge));
+        #[cfg(test)]
+        INCOMING_DIAGNOSTIC_OID_ENTRIES.with(|count| count.set(count.get() + 1));
+    }
+}
+
+impl IncomingCallProjection for RustIncomingProjection<'_, '_> {
     type Error = brokk_bifrost_analysis::analyzer::store::StoreError;
 
     fn file_inventory_diagnostic(
@@ -607,10 +866,8 @@ impl IncomingCallProjection for RustIncomingProjection<'_> {
             .structural_fact_providers()
             .into_iter()
             .find_map(|provider| provider.structural_facts(file));
-        if !self
-            .0
-            .inner
-            .source_matches_selected_native_content(file, &source)
+        let selected_oid = self.0.inner.selected_native_content_oid(file, &source);
+        if selected_oid.is_none()
             || facts
                 .as_ref()
                 .is_some_and(|facts| facts.source() != source.as_str())
@@ -619,7 +876,34 @@ impl IncomingCallProjection for RustIncomingProjection<'_> {
                 "selected Rust incoming call source authority changed for {file}",
             )));
         }
+        if facts.is_some() {
+            self.remember_validated_oid(
+                file,
+                selected_oid.expect("source authority validated above"),
+            );
+        }
         Ok(IncomingFile::Loaded(facts))
+    }
+
+    fn retain_diagnostic_source(
+        &mut self,
+        file: &ProjectFile,
+        facts: &brokk_bifrost_analysis::analyzer::structural::FileFacts,
+    ) -> Result<(), Self::Error> {
+        if self.2.files.contains_key(file) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            self.2.retention_validations += 1;
+        }
+        let Some(&(oid, _)) = self.3.get(file) else {
+            // Optional OID bookkeeping was refused during source admission.
+            return Ok(());
+        };
+        self.2
+            .retain(file, oid, facts.source(), facts.line_starts());
+        Ok(())
     }
 
     fn join_reuse_verdict(
@@ -675,8 +959,10 @@ pub(crate) fn project_rust_call_relation(
         ..CallRelationResult::default()
     };
     let mut dispatch = |target: &CodeUnit| queries.unenumerable_member_dispatch(target);
+    let mut admitted_sources =
+        AdmittedRustCallSources::new(rust.analyzer_store().retention_budget());
     if let Some(sites) = project_selected_incoming(
-        &mut RustIncomingProjection(rust, &mut dispatch),
+        &mut RustIncomingProjection::new(rust, &mut dispatch, &mut admitted_sources),
         target,
         selected.edges.iter().map(|edge| (edge, ())),
         CallRelationLimits {
@@ -698,22 +984,49 @@ fn incomplete_diagnostics(
     selected: &EdgeDerivationResult,
     target: &CodeUnit,
 ) -> Vec<CallRelationDiagnostic> {
+    let mut diagnostics = Vec::new();
+    for site in &selected.advisory_inactive_cfg_sites {
+        diagnostics.push(CallRelationDiagnostic::new(
+            CallRelationDiagnosticCode::InactiveCfgSite,
+            CallRelationDiagnosticPayload::RustInactiveCfgSite {
+                target: target.fq_name().to_string(),
+                file: site.file.clone(),
+                line: site.line,
+                cfg_predicate: site.cfg_predicate.clone(),
+            },
+            target.fq_name().to_string(),
+        ));
+    }
     let EdgeCompleteness::Incomplete { reasons } = &selected.completeness else {
-        return Vec::new();
+        return diagnostics;
     };
-    reasons
-        .iter()
-        .map(|reason| {
-            diagnostic(
-                incomplete_reason_kind(reason),
-                CallRelationDiagnosticPayload::RustInventoryIncomplete {
-                    target: target.fq_name().to_string(),
-                    reason: reason.into(),
-                },
-                target.fq_name().to_string(),
-            )
-        })
-        .collect()
+    for reason in reasons {
+        match reason {
+            EdgeIncompleteReason::InactiveCfgTarget(site) => {
+                diagnostics.push(CallRelationDiagnostic::new(
+                    CallRelationDiagnosticCode::InactiveCfgTarget,
+                    CallRelationDiagnosticPayload::RustInactiveCfgTarget {
+                        target: target.fq_name().to_string(),
+                        file: site.file.clone(),
+                        line: site.line,
+                        cfg_predicate: site.cfg_predicate.clone(),
+                    },
+                    target.fq_name().to_string(),
+                ));
+            }
+            _ => {
+                diagnostics.push(diagnostic(
+                    incomplete_reason_kind(reason),
+                    CallRelationDiagnosticPayload::RustInventoryIncomplete {
+                        target: target.fq_name().to_string(),
+                        reason: reason.into(),
+                    },
+                    target.fq_name().to_string(),
+                ));
+            }
+        }
+    }
+    diagnostics
 }
 
 fn incomplete_reason_kind(reason: &EdgeIncompleteReason) -> &'static str {
@@ -748,6 +1061,7 @@ fn incomplete_reason_kind(reason: &EdgeIncompleteReason) -> &'static str {
         EdgeIncompleteReason::SelectedInverseIndexUnavailable { .. } => {
             "selected_inverse_index_unavailable"
         }
+        EdgeIncompleteReason::InactiveCfgTarget(_) => "inactive_cfg_target",
     }
 }
 
@@ -787,6 +1101,962 @@ mod tests {
             max_files: 16,
             max_source_bytes: 64 * 1024,
             max_candidates: 64,
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: incoming scans retained source views for every complete caller through final rechecks"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: diagnostic path inventory was built before scan cancellation and file/candidate grants"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: repeated unproven sites hashed and copied an already-retained source again"
+    )]
+    fn native_call_source_views_follow_surviving_unproven_files() {
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+        let count = 32;
+        let mut project = InlineTestProject::with_language(Language::Rust).file(
+            "Cargo.toml",
+            "[package]\nname='decoration_files'\nversion='0.1.0'\nedition='2024'\n",
+        );
+        let mut root = "pub fn target() {}\n".to_owned();
+        for index in 0..count {
+            root.push_str(&format!("pub mod caller{index};\n"));
+            project = project.file(
+                format!("src/caller{index}.rs"),
+                format!(
+                    "// {}\npub fn caller() {{ crate::target(); }}\n",
+                    "x".repeat(4096)
+                ),
+            );
+        }
+        let fixture = project.file("src/lib.rs", root).build();
+        let rust = RustAnalyzer::new(fixture.project_dyn());
+        let target = rust
+            .declarations(&fixture.file("src/lib.rs"))
+            .into_iter()
+            .find(|unit| unit.identifier() == "target")
+            .unwrap();
+        let cancellation = CancellationToken::new();
+        let selected = with_rust_selected_reverse_queries(&rust, &cancellation, |queries| {
+            let mut selected = queries
+                .inverse_for(std::slice::from_ref(&target))?
+                .unwrap()
+                .remove(0);
+            assert_eq!(selected.edges.len(), count);
+            selected
+                .edges
+                .sort_by(|left, right| left.site.file.cmp(&right.site.file));
+            // Only the first physical call needs a recheck. A weaker duplicate
+            // of the second is removed by the shared site deduplicator.
+            for edge in &mut selected.edges {
+                edge.proof = UsageProof::Proven;
+            }
+            selected.edges[0].proof = UsageProof::Unproven;
+            let mut shadowed = selected.edges[1].clone();
+            shadowed.proof = UsageProof::Unproven;
+            selected.edges.push(shadowed);
+            let budget = RetentionBudget::for_test_capacity(1024 * 1024);
+            let mut sources = AdmittedRustCallSources::new(&budget);
+            // The bounded scan, rather than a pre-scan path inventory, owns
+            // eligibility. Denied and cancelled scans never retain any path.
+            let unproven = selected
+                .edges
+                .iter()
+                .cloned()
+                .map(|mut edge| {
+                    edge.proof = UsageProof::Unproven;
+                    edge
+                })
+                .collect::<Vec<_>>();
+            for files_grant in [false, true] {
+                let mut denied_sources = AdmittedRustCallSources::new(&budget);
+                let mut denied = CallRelationResult::default();
+                let mut dispatch = |_: &CodeUnit| Ok(Some(false));
+                let projected = project_selected_incoming(
+                    &mut RustIncomingProjection::new(&rust, &mut dispatch, &mut denied_sources),
+                    &target,
+                    unproven.iter().map(|edge| (edge, ())),
+                    CallRelationLimits {
+                        max_files: if files_grant { usize::MAX } else { 0 },
+                        max_source_bytes: usize::MAX,
+                        max_candidates: if files_grant { 0 } else { usize::MAX },
+                    },
+                    &cancellation,
+                    &mut denied,
+                )?
+                .unwrap();
+                finish_incoming_sites(projected, &mut denied);
+                assert!(denied.sites.is_empty() && denied.truncated);
+                assert!(denied_sources.files.is_empty());
+                assert_eq!(
+                    denied_sources.files.capacity(),
+                    0,
+                    "no retained path table before grants"
+                );
+                assert_eq!(budget.accounted_bytes(), 0);
+                assert!(denied.budget_refusals.iter().any(|refusal| matches!((files_grant, refusal), (false, brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationBudgetRefusal::Files {..}) | (true, brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationBudgetRefusal::Candidates {..}))));
+            }
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            let mut denied = CallRelationResult::default();
+            let mut dispatch = |_: &CodeUnit| Ok(Some(false));
+            assert!(
+                project_selected_incoming(
+                    &mut RustIncomingProjection::new(&rust, &mut dispatch, &mut sources),
+                    &target,
+                    unproven.iter().map(|edge| (edge, ())),
+                    CallRelationLimits {
+                        max_files: usize::MAX,
+                        max_source_bytes: usize::MAX,
+                        max_candidates: usize::MAX
+                    },
+                    &cancelled,
+                    &mut denied
+                )?
+                .is_none()
+            );
+            assert!(denied.cancelled && sources.files.is_empty());
+            assert_eq!(budget.accounted_bytes(), 0);
+            let mut repeated_sources = AdmittedRustCallSources::new(&budget);
+            let mut repeated_result = CallRelationResult::default();
+            let mut dispatch = |_: &CodeUnit| Ok(Some(false));
+            let repeated = project_selected_incoming(
+                &mut RustIncomingProjection::new(&rust, &mut dispatch, &mut repeated_sources),
+                &target,
+                std::iter::repeat_n((&selected.edges[0], ()), 64),
+                CallRelationLimits {
+                    max_files: usize::MAX,
+                    max_source_bytes: usize::MAX,
+                    max_candidates: usize::MAX,
+                },
+                &cancellation,
+                &mut repeated_result,
+            )?
+            .unwrap();
+            finish_incoming_sites(repeated, &mut repeated_result);
+            assert_eq!(repeated_sources.files.len(), 1);
+            assert_eq!(
+                repeated_sources.retention_validations, 1,
+                "one retention hash/validation per file"
+            );
+            assert_eq!(
+                repeated_sources.source_copies, 1,
+                "one owned source copy per file"
+            );
+            assert_eq!(repeated_result.sites.len(), 1);
+            drop(repeated_sources);
+            assert_eq!(budget.accounted_bytes(), 0);
+            let mut result = CallRelationResult::default();
+            let mut dispatch = |_: &CodeUnit| Ok(Some(false));
+            let sites = project_selected_incoming(
+                &mut RustIncomingProjection::new(&rust, &mut dispatch, &mut sources),
+                &target,
+                selected
+                    .edges
+                    .iter()
+                    .map(|edge| (edge, edge.site.file.clone())),
+                CallRelationLimits {
+                    max_files: usize::MAX,
+                    max_source_bytes: usize::MAX,
+                    max_candidates: usize::MAX,
+                },
+                &cancellation,
+                &mut result,
+            )?
+            .unwrap();
+            assert_eq!(
+                sources.files.len(),
+                2,
+                "complete callers never retain source views"
+            );
+            let references = finish_incoming_sites(sites, &mut result);
+            assert_eq!(references, [selected.edges[0].site.file.clone()]);
+            sources.retain_for_rechecks(references.iter());
+            assert_eq!(sources.files.len(), 1);
+            assert!(sources.files.contains_key(&selected.edges[0].site.file));
+            assert_eq!(result.sites.len(), count);
+            let source_bytes = sources
+                .files
+                .values()
+                .map(|source| {
+                    source.source.capacity()
+                        + source.line_starts.capacity() * std::mem::size_of::<usize>()
+                })
+                .sum::<usize>();
+            assert!(
+                source_bytes < 8192,
+                "only the decoration file's buffers remain: {source_bytes}"
+            );
+            assert!(
+                budget.accounted_bytes() < 16 * 1024,
+                "retention follows decoration files, not all admitted callers"
+            );
+            assert!(result.work.scanned_source_bytes > 128 * 1024);
+            drop(sources);
+            assert_eq!(budget.accounted_bytes(), 0);
+            Ok(())
+        });
+        assert!(
+            matches!(selected, RustSelectedReverseOutcome::Ready(())),
+            "{selected:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: retaining a lossily decoded incoming caller reread source after its admitted validation"
+    )]
+    fn incoming_retention_uses_frozen_admission_oid_without_source_reads() {
+        use brokk_bifrost_core::analyzer::project::{Project, ProjectFileSnapshot};
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        struct RejectLaterReads {
+            inner: Arc<dyn Project>,
+            forbid: AtomicBool,
+            reads: AtomicUsize,
+        }
+        impl Project for RejectLaterReads {
+            fn root(&self) -> &std::path::Path {
+                self.inner.root()
+            }
+            fn analyzer_languages(&self) -> std::collections::BTreeSet<Language> {
+                self.inner.analyzer_languages()
+            }
+            fn all_files(&self) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+                self.inner.all_files()
+            }
+            fn analyzable_files(
+                &self,
+                lang: Language,
+            ) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+                self.inner.analyzable_files(lang)
+            }
+            fn file_by_rel_path(&self, path: &std::path::Path) -> Option<ProjectFile> {
+                self.inner.file_by_rel_path(path)
+            }
+            fn read_file_snapshot(
+                &self,
+                file: &ProjectFile,
+            ) -> std::io::Result<ProjectFileSnapshot> {
+                if self.forbid.load(Ordering::Relaxed) {
+                    self.reads.fetch_add(1, Ordering::Relaxed);
+                    return Err(std::io::Error::other(
+                        "source changed after incoming admission",
+                    ));
+                }
+                self.inner.read_file_snapshot(file)
+            }
+        }
+        let text = "pub fn target() {} pub fn caller() { target(); }";
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='frozen_call_source'\nversion='0.1.0'\nedition='2024'\n",
+            )
+            .file("src/lib.rs", text)
+            .build();
+        let file = fixture.file("src/lib.rs");
+        let raw = [b"// \xff\n".as_slice(), text.as_bytes()].concat();
+        std::fs::write(file.abs_path(), &raw).unwrap();
+        let oid = git2::Oid::hash_object(git2::ObjectType::Blob, &raw).unwrap();
+        let project = Arc::new(RejectLaterReads {
+            inner: fixture.project_dyn(),
+            forbid: AtomicBool::new(false),
+            reads: AtomicUsize::new(0),
+        });
+        let rust = RustAnalyzer::new(project.clone());
+        let target = rust
+            .declarations(&file)
+            .into_iter()
+            .find(|unit| unit.identifier() == "target")
+            .unwrap();
+        let cancellation = CancellationToken::new();
+        let selected = with_rust_selected_reverse_queries(&rust, &cancellation, |queries| {
+            Ok(queries
+                .inverse_for(std::slice::from_ref(&target))?
+                .unwrap()
+                .remove(0))
+        });
+        let RustSelectedReverseOutcome::Ready(mut selected) = selected else {
+            panic!("selected caller: {selected:?}")
+        };
+        assert_eq!(selected.edges.len(), 1);
+        selected.edges[0].proof = UsageProof::Unproven;
+        struct ReplaceAfterLoad<'a, 'owner> {
+            inner: RustIncomingProjection<'a, 'owner>,
+            project: &'a RejectLaterReads,
+        }
+        impl IncomingCallProjection for ReplaceAfterLoad<'_, '_> {
+            type Error = brokk_bifrost_analysis::analyzer::store::StoreError;
+            fn load_file(
+                &mut self,
+                file: &ProjectFile,
+                budget: &mut IncomingFileBudget<'_>,
+                diagnostics: &mut Vec<CallRelationDiagnostic>,
+            ) -> Result<IncomingFile, Self::Error> {
+                let loaded = self.inner.load_file(file, budget, diagnostics)?;
+                assert!(
+                    matches!(&loaded, IncomingFile::Loaded(Some(facts)) if facts.source().contains('\u{fffd}'))
+                );
+                std::fs::write(
+                    file.abs_path(),
+                    "// newer source\npub fn replacement() {}\n",
+                )
+                .unwrap();
+                self.project.forbid.store(true, Ordering::Relaxed);
+                Ok(loaded)
+            }
+            fn retain_diagnostic_source(
+                &mut self,
+                file: &ProjectFile,
+                facts: &brokk_bifrost_analysis::analyzer::structural::FileFacts,
+            ) -> Result<(), Self::Error> {
+                self.inner.retain_diagnostic_source(file, facts)
+            }
+            fn report_issue(&self, issue: IncomingProjectionIssue<'_>) -> CallRelationDiagnostic {
+                self.inner.report_issue(issue)
+            }
+            fn join_reuse_verdict(
+                &self,
+                verdict: brokk_bifrost_analysis::analyzer::reuse_verdict::ReuseVerdict,
+            ) {
+                self.inner.join_reuse_verdict(verdict);
+            }
+        }
+        let budget = RetentionBudget::for_test_capacity(1024 * 1024);
+        let mut sources = AdmittedRustCallSources::new(&budget);
+        let mut dispatch = |_: &CodeUnit| Ok(Some(false));
+        let mut projection = ReplaceAfterLoad {
+            inner: RustIncomingProjection::new(&rust, &mut dispatch, &mut sources),
+            project: &project,
+        };
+        let mut result = CallRelationResult::default();
+        let sites = project_selected_incoming(
+            &mut projection,
+            &target,
+            selected.edges.iter().map(|edge| (edge, ())),
+            rich_limits(),
+            &cancellation,
+            &mut result,
+        )
+        .unwrap()
+        .unwrap();
+        drop(projection);
+        finish_incoming_sites(sites, &mut result);
+        assert_eq!(
+            result.sites.len(),
+            1,
+            "the admitted selected caller survives a live replacement"
+        );
+        assert_eq!(
+            project.reads.load(Ordering::Relaxed),
+            0,
+            "retention must never reread validated caller source"
+        );
+        assert_eq!(sources.files[&file].blob_oid, oid);
+        assert!(sources.files[&file].source.contains('\u{fffd}'));
+        // Negative control: the removed repeated live validation would reject
+        // this still-valid admitted snapshot and attempt another source read.
+        assert!(
+            rust.inner
+                .selected_native_content_oid(&file, &sources.files[&file].source)
+                .is_none()
+        );
+        assert_eq!(project.reads.load(Ordering::Relaxed), 1);
+        assert_eq!(result.work.scanned_files, 1);
+        assert!(budget.accounted_bytes() > 0);
+        drop(sources);
+        assert_eq!(
+            budget.accounted_bytes(),
+            0,
+            "projection OIDs and retained views release their charges"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: retained diagnostic source views pinned whole structural facts"
+    )]
+    fn native_call_diagnostic_sources_release_facts_and_optional_views() {
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedCallDiagnosticSources;
+        use brokk_bifrost_analysis::analyzer::structural::FileFacts;
+        use brokk_bifrost_core::analyzer::structural::facts::StructuralFactRows;
+        use brokk_bifrost_core::compact_graph::CompactRows;
+        use brokk_bifrost_core::retention_budget::{RetentionBudget, SelfCharged};
+        use std::sync::Arc;
+
+        let root = tempfile::tempdir().unwrap();
+        let file = ProjectFile::new(root.path(), "caller.rs");
+        let text = "fn caller() {}\n".to_owned();
+        let oid = git2::Oid::hash_object(git2::ObjectType::Blob, text.as_bytes()).unwrap();
+        // An optional structural allocation may be returned without a charge.
+        let facts = Arc::new(FileFacts::from_source_and_rows(
+            text.clone(),
+            Default::default(),
+            StructuralFactRows::new(
+                Vec::new(),
+                CompactRows::from_parts(vec![0], Vec::new()),
+                CompactRows::from_parts(vec![0], Vec::new()),
+                Vec::new(),
+            ),
+        ));
+        assert!(!facts.allocation_charge().is_charged());
+        let weak = Arc::downgrade(&facts);
+        let budget = RetentionBudget::for_test_capacity(1024 * 1024);
+        let mut sources = AdmittedRustCallSources::new(&budget);
+        sources.retain(&file, oid, &text, facts.line_starts());
+        drop(facts);
+        assert!(
+            weak.upgrade().is_none(),
+            "decoration must not pin FileFacts"
+        );
+        let view = sources.source(&file).unwrap();
+        assert_eq!(view.blob_oid, oid);
+        assert_eq!(view.source, text);
+        let lines = brokk_bifrost_core::text_utils::compute_line_starts(&text);
+        assert_eq!(view.line_starts, lines);
+        assert!(budget.accounted_bytes() > 0);
+
+        // Optional decoration must refuse a source larger than the existing
+        // owner budget, without keeping its copy or its line index.
+        let large = "x".repeat(2 * 1024 * 1024);
+        let large_oid = git2::Oid::hash_object(git2::ObjectType::Blob, large.as_bytes()).unwrap();
+        let next = ProjectFile::new(root.path(), "next.rs");
+        sources.retain(&next, large_oid, &large, &[0]);
+        assert!(sources.source(&next).is_none());
+        assert!(budget.accounted_bytes() <= budget.capacity_bytes());
+        assert_eq!(sources.source_copies, 1);
+        assert_eq!(sources.line_index_copies, 1);
+        drop(sources);
+        assert_eq!(budget.accounted_bytes(), 0, "working input released");
+
+        let budget = RetentionBudget::for_test_capacity(0);
+        let mut sources = AdmittedRustCallSources::new(&budget);
+        sources.retain(&file, oid, &text, &lines);
+        assert!(sources.source(&file).is_none());
+        assert_eq!(sources.files.capacity(), 0);
+        assert_eq!(sources.source_copies, 0);
+        assert_eq!(sources.line_index_copies, 0);
+        assert_eq!(budget.accounted_bytes(), 0);
+        drop(sources);
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "0b8b2da6165d: Rust incoming diagnostic source copies bypassed the owner retention budget"
+    )]
+    fn incoming_retention_refusal_preserves_sites_and_typed_causes() {
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file("Cargo.toml", "[package]\nname='retention_call_causes'\nversion='0.1.0'\nedition='2024'\n")
+            .file("src/lib.rs", "pub struct Gate<T>(pub T);\nimpl<T> Gate<T> { pub fn try_start(&self) {} }\npub fn make() -> Gate<(u8,)> { Gate((1,)) }\npub fn caller() { let gate=make(); gate.try_start(); }\npub mod a; pub mod b;\n")
+            .file("src/a.rs", "pub fn caller_a() { let gate=crate::make(); gate.try_start(); }\n")
+            .file("src/b.rs", "pub fn caller_b() { let gate=crate::make(); gate.try_start(); }\n")
+            .build();
+        let mut baseline = None;
+        for capacity in [0, 64 * 1024, 1024 * 1024 * 1024] {
+            let rust = RustAnalyzer::new_with_config(
+                fixture.project_dyn(),
+                crate::analyzer::AnalyzerConfig {
+                    retention_budget_bytes: Some(capacity),
+                    ..Default::default()
+                },
+            );
+            let target = rust
+                .declarations(&fixture.file("src/lib.rs"))
+                .into_iter()
+                .find(|unit| unit.identifier() == "try_start")
+                .unwrap();
+            INCOMING_DIAGNOSTIC_INDEX_COPIES.with(|count| count.set(0));
+            INCOMING_DIAGNOSTIC_OID_ENTRIES.with(|count| count.set(0));
+            let result = RustNativeCallRelations.incoming(&rust, &target, rich_limits(), None);
+            assert_eq!(result.sites.len(), 3, "capacity={capacity}: {result:?}");
+            assert!(
+                result
+                    .sites
+                    .iter()
+                    .all(|site| site.proof == UsageProof::Unproven)
+            );
+            assert!(!result.truncated && !result.cancelled, "{result:?}");
+            let mut typed_causes = Vec::new();
+            let mut located = false;
+            let mut lowering_reads = 0;
+            for diagnostic in &result.diagnostics {
+                for read in &diagnostic.incomplete_reads {
+                    let brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(detail) = read.as_ref() else {
+                        continue;
+                    };
+                    assert_eq!(
+                        read.execution_cause(),
+                        Some(brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Provider)
+                    );
+                    let mut value: serde_json::Value = serde_json::from_str(detail).unwrap();
+                    if let Some(lowering) = value.get_mut("lowering") {
+                        lowering_reads += 1;
+                        located |= lowering["site"].is_object();
+                        if capacity == 0 {
+                            assert!(lowering["site"].is_null());
+                        }
+                        lowering["site"] = serde_json::Value::Null;
+                    }
+                    typed_causes.push((
+                        diagnostic.code,
+                        diagnostic.reason_kind.clone(),
+                        value.to_string(),
+                    ));
+                }
+            }
+            assert!(
+                lowering_reads >= result.sites.len(),
+                "every unproven caller keeps its typed producer cause"
+            );
+            if capacity == 0 {
+                assert_eq!(
+                    INCOMING_DIAGNOSTIC_OID_ENTRIES.with(std::cell::Cell::get),
+                    0,
+                    "zero owner budget retains no decoration bookkeeping"
+                );
+                assert_eq!(
+                    INCOMING_DIAGNOSTIC_INDEX_COPIES.with(std::cell::Cell::get),
+                    0
+                );
+            } else if capacity == 1024 * 1024 * 1024 {
+                assert!(located, "room preserves existing source decoration");
+                assert!(INCOMING_DIAGNOSTIC_INDEX_COPIES.with(std::cell::Cell::get) > 0);
+            }
+            typed_causes.sort_unstable();
+            if let Some((sites, expected)) = &baseline {
+                assert_eq!(&result.sites, sites);
+                assert_eq!(
+                    &typed_causes, expected,
+                    "typed cause metadata unchanged, capacity={capacity}"
+                );
+            } else {
+                baseline = Some((result.sites.clone(), typed_causes));
+            }
+            let refused = RustNativeCallRelations.incoming(
+                &rust,
+                &target,
+                CallRelationLimits {
+                    max_source_bytes: 0,
+                    ..rich_limits()
+                },
+                None,
+            );
+            assert!(
+                refused.scan_grant_refused() && refused.truncated,
+                "{refused:?}"
+            );
+            assert!(
+                refused
+                    .diagnostics
+                    .iter()
+                    .any(|d| matches!(d.code, CallRelationDiagnosticCode::ScanGrantRefused(_)))
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: call diagnostics used a build OID for admitted overlay text and rescanned its line index per outgoing call"
+    )]
+    fn native_call_overlay_gap_sites_share_admitted_source_identity_and_index() {
+        use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
+        use brokk_bifrost_core::analyzer::project::OverlayProject;
+        use std::sync::Arc;
+        let body = "pub struct Gate<T>(pub T);\nimpl<T> Gate<T> { pub fn try_start(&self) {} }\npub fn make() -> Gate<(u8,)> { Gate((1,)) }\npub fn caller() { let first = make(); first.try_start(); let second = make(); second.try_start(); let third = make(); third.try_start(); }\n".replace("-> Gate", &format!("-> {}Gate", " ".repeat(8000)));
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='overlay_call_causes'\nversion='0.1.0'\nedition='2024'\n",
+            )
+            .file("src/lib.rs", format!("// disk\n{body}"))
+            .build();
+        let file = fixture.file("src/lib.rs");
+        let disk = RustAnalyzer::new(fixture.project_dyn());
+        assert!(!disk.declarations(&file).is_empty());
+        let overlay = Arc::new(OverlayProject::new(fixture.project_dyn()));
+        let source = format!("// overlay\n\n\n{body}");
+        assert!(overlay.set(file.abs_path(), source.clone()));
+        let prepared = disk.clone_with_project(Arc::new(overlay.snapshot()));
+        let declarations = prepared.declarations(&file);
+        let target = declarations
+            .iter()
+            .find(|unit| unit.identifier() == "try_start")
+            .unwrap();
+        let caller = declarations
+            .iter()
+            .find(|unit| unit.identifier() == "caller")
+            .unwrap();
+        let selected_oid = prepared
+            .inner
+            .selected_native_content_oid(&file, &source)
+            .unwrap();
+        assert_ne!(
+            prepared.indexed_blob_oid(&file),
+            Some(selected_oid),
+            "fixture must preserve the build-generation OID"
+        );
+        let facts = prepared
+            .structural_fact_providers()
+            .into_iter()
+            .find_map(|provider| provider.structural_facts(&file))
+            .unwrap();
+        let mut sources =
+            AdmittedRustCallSources::new(prepared.analyzer_store().retention_budget());
+        sources.retain(&file, selected_oid, &source, facts.line_starts());
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedCallDiagnosticSources;
+        // Every call borrows the admitted view's one retained line index.
+        let index = sources.source(&file).unwrap().line_starts.as_ptr();
+        for _ in 0..3 {
+            let view = sources.source(&file).unwrap();
+            assert_eq!(view.line_starts.as_ptr(), index);
+            assert_eq!(view.blob_oid, selected_oid);
+        }
+        let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(&prepared);
+        let incoming = RustNativeCallRelations.incoming(&prepared, target, rich_limits(), None);
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::{
+            begin_production_selected_sql_trace, finish_production_selected_sql_trace,
+        };
+        begin_production_selected_sql_trace(prepared.analyzer_store());
+        let outgoing = RustNativeCallRelations.outgoing(&prepared, caller, rich_limits(), None);
+        let cost = finish_production_selected_sql_trace(prepared.analyzer_store());
+        let counts = [
+            "SELECT CAST(input.key AS INTEGER), gap.site, gap.origin",
+            "SELECT CAST(input.key AS INTEGER), transfer.kind, transfer.indirection_delta",
+        ]
+        .map(|prefix| {
+            cost.statements
+                .iter()
+                .filter(|sql| sql.starts_with(prefix))
+                .count()
+        });
+        eprintln!(
+            "three outgoing calls share a late-line lowering gap: metadata statements={counts:?}"
+        );
+        assert_eq!(
+            counts,
+            [1, 1],
+            "shared gap decoration must follow the scan batch"
+        );
+        assert_eq!(incoming.sites.len(), 3, "{incoming:?}");
+        for result in [incoming, outgoing] {
+            assert!(!result.cancelled && !result.truncated, "{result:?}");
+            let gaps = result
+                .diagnostics
+                .iter()
+                .flat_map(|diagnostic| &diagnostic.incomplete_reads)
+                .filter_map(|read| match read.as_ref() {
+                    QueryReadIncomplete::SemanticEvidenceUnavailable(detail) => {
+                        Some(serde_json::from_str::<serde_json::Value>(detail).unwrap())
+                    }
+                    _ => None,
+                })
+                .filter(|detail| detail["lowering"]["path"] == "src/lib.rs")
+                .collect::<Vec<_>>();
+            assert!(gaps.len() >= 3, "all calls must keep their gap: {result:?}");
+            for gap in gaps {
+                let site = &gap["lowering"]["site"];
+                assert!(
+                    site.is_object(),
+                    "admitted overlay gap lost its site: {gap:?}"
+                );
+                assert_eq!(site["path"], "src/lib.rs");
+                assert_eq!(site["line"], 6);
+                assert_eq!(site["column"], 8018);
+                assert_eq!(site["spelling"], "Gate");
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: inherited dependency gaps performed source I/O outside the admitted call grant"
+    )]
+    fn native_call_gap_decoration_uses_only_scan_admitted_sources() {
+        let caller_source = "mod dependency; use dependency::make;\npub struct Gate<T>(pub T);\nimpl<T> Gate<T> { pub fn try_start(&self) {} }\npub fn caller() { let gate = make(); gate.try_start(); }\n";
+        let dependency_source = format!(
+            "pub fn make() -> crate::Gate<(u8,)> {{ crate::Gate((1,)) }}\n{}",
+            "// padding\n".repeat(20_000),
+        );
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='admitted_call_causes'\nversion='0.1.0'\nedition='2024'\n",
+            )
+            .file("src/lib.rs", caller_source)
+            .file("src/dependency.rs", &dependency_source)
+            .build();
+        let rust = RustAnalyzer::new(fixture.project_dyn());
+        let target = rust
+            .declarations(&fixture.file("src/lib.rs"))
+            .into_iter()
+            .find(|unit| unit.identifier() == "try_start")
+            .unwrap();
+        let control = RustNativeCallRelations.incoming(
+            &rust,
+            &target,
+            CallRelationLimits {
+                max_source_bytes: caller_source.len() + dependency_source.len(),
+                ..rich_limits()
+            },
+            None,
+        );
+        let limited = RustNativeCallRelations.incoming(
+            &rust,
+            &target,
+            CallRelationLimits {
+                max_source_bytes: caller_source.len(),
+                ..rich_limits()
+            },
+            None,
+        );
+        assert_eq!(limited.sites.len(), 1, "{limited:?}");
+        assert!(!limited.truncated && !limited.cancelled, "{limited:?}");
+        assert_eq!(limited.sites, control.sites);
+        assert_eq!(limited.caller_inventory, control.caller_inventory);
+        assert_eq!(limited.budget_refusals, control.budget_refusals);
+        assert_eq!(
+            limited
+                .diagnostics
+                .iter()
+                .map(|item| &item.facts)
+                .collect::<Vec<_>>(),
+            control
+                .diagnostics
+                .iter()
+                .map(|item| &item.facts)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(limited.work.scanned_source_bytes, caller_source.len());
+        let lowering = limited.diagnostics.iter().flat_map(|diagnostic| &diagnostic.incomplete_reads)
+            .filter_map(|read| match read.as_ref() {
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(detail) =>
+                    Some(serde_json::from_str::<serde_json::Value>(detail).unwrap()),
+                _ => None,
+            }).filter(|detail| detail["lowering"]["path"] == "src/dependency.rs").collect::<Vec<_>>();
+        assert!(
+            !lowering.is_empty(),
+            "fixture must inherit the dependency's lowering gap: {limited:?}"
+        );
+        assert!(
+            lowering
+                .iter()
+                .all(|detail| detail["lowering"]["site"].is_null()),
+            "{lowering:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: incoming recheck chunks rerendered the same producer source evidence"
+    )]
+    fn native_call_shared_reads_are_reused_across_recheck_chunks() {
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::{
+            begin_production_selected_sql_trace, finish_production_selected_sql_trace,
+        };
+        let count = 300;
+        let source = format!(
+            "use anyhow::Result; pub struct Gate; impl Gate {{ pub fn try_start(&self) {{}} }} pub fn make()->Result<Gate>{{Ok(Gate)}} pub fn caller() {{ let gate=make().unwrap(); {} }}",
+            "gate.try_start();".repeat(count)
+        );
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file("Cargo.toml", "[package]\nname='chunked_call_causes'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nanyhow='1'\n")
+            .file("src/lib.rs", source).build();
+        let rust = RustAnalyzer::new(fixture.project_dyn());
+        let target = rust
+            .declarations(&fixture.file("src/lib.rs"))
+            .into_iter()
+            .find(|unit| unit.identifier() == "try_start")
+            .unwrap();
+        begin_production_selected_sql_trace(rust.analyzer_store());
+        let result = RustNativeCallRelations.incoming(
+            &rust,
+            &target,
+            CallRelationLimits {
+                max_candidates: 512,
+                ..rich_limits()
+            },
+            None,
+        );
+        let cost = finish_production_selected_sql_trace(rust.analyzer_store());
+        assert_eq!(result.sites.len(), count, "{result:?}");
+        let reads = result
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic.reason_kind.as_deref() == Some("native_call_resolution_incomplete")
+            })
+            .flat_map(|diagnostic| &diagnostic.incomplete_reads)
+            .filter(|read| format!("{read:?}").contains("Unwrap"))
+            .collect::<Vec<_>>();
+        assert_eq!(reads.len(), count);
+        assert!(
+            reads
+                .iter()
+                .all(|read| read.observation() == reads[0].observation())
+        );
+        let counts = [
+            "SELECT CAST(input.key AS INTEGER), gap.site, gap.origin",
+            "SELECT CAST(input.key AS INTEGER), transfer.kind, transfer.indirection_delta",
+        ]
+        .map(|prefix| {
+            cost.statements
+                .iter()
+                .filter(|sql| sql.starts_with(prefix))
+                .count()
+        });
+        eprintln!("incoming sites={count}, metadata statements={counts:?}, one shared observation");
+        assert_eq!(counts, [1, 1]);
+        let next_scan = RustNativeCallRelations.incoming(
+            &rust,
+            &target,
+            CallRelationLimits {
+                max_candidates: 512,
+                ..rich_limits()
+            },
+            None,
+        );
+        assert_eq!(next_scan.sites, result.sites);
+        let next_read = next_scan
+            .diagnostics
+            .iter()
+            .flat_map(|diagnostic| &diagnostic.incomplete_reads)
+            .find(|read| format!("{read:?}").contains("Unwrap"))
+            .unwrap();
+        assert_ne!(
+            next_read.observation(),
+            reads[0].observation(),
+            "observations must not be shared across call scans"
+        );
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(
+            RustNativeCallRelations
+                .incoming(&rust, &target, rich_limits(), Some(&cancelled))
+                .cancelled
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: incoming call diagnostics repeated producer metadata SQL per incomplete call site"
+    )]
+    fn native_call_reason_metadata_is_batched_across_sites() {
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::selected_sql_trace::{
+            begin_production_selected_sql_trace, finish_production_selected_sql_trace,
+        };
+        for sites in [1, 8] {
+            let source = format!(
+                "use anyhow::Result;\npub struct Gate; impl Gate {{ pub fn try_start(&self) {{}} }}\n\
+                 pub fn make() -> Result<Gate> {{ Ok(Gate) }}\n\
+                 pub fn caller() {{ {} }}\n",
+                (0..sites)
+                    .map(|index| format!(
+                        "let gate_{index} = make().unwrap(); gate_{index}.try_start();"
+                    ))
+                    .collect::<String>()
+            );
+            let fixture = InlineTestProject::with_language(Language::Rust)
+                .file("Cargo.toml", "[package]\nname='batched_call_causes'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nanyhow='1'\n")
+                .file("src/lib.rs", source)
+                .build();
+            let rust = RustAnalyzer::new(fixture.project_dyn());
+            let target = rust
+                .declarations(&fixture.file("src/lib.rs"))
+                .into_iter()
+                .find(|unit| unit.identifier() == "try_start")
+                .unwrap();
+            begin_production_selected_sql_trace(rust.analyzer_store());
+            let result = RustNativeCallRelations.incoming(&rust, &target, rich_limits(), None);
+            let cost = finish_production_selected_sql_trace(rust.analyzer_store());
+            assert_eq!(result.sites.len(), sites, "{result:?}");
+            let incomplete = result
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| {
+                    diagnostic.reason_kind.as_deref() == Some("native_call_resolution_incomplete")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(incomplete.len(), sites, "{result:?}");
+            assert!(
+                incomplete
+                    .iter()
+                    .all(|diagnostic| diagnostic.message().contains("Unwrap")),
+                "{incomplete:?}"
+            );
+            let selected = with_rust_selected_reverse_queries(
+                &rust,
+                &CancellationToken::new(),
+                |queries| {
+                    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse::{RustReverseRequest, SelectedRustReverseBatchOutcome};
+                    let targets = std::slice::from_ref(&target);
+                    let candidates = queries
+                        .candidate_sets(targets)?
+                        .expect("candidate inventory");
+                    let SelectedRustReverseBatchOutcome::Ready(mut inverse) = queries
+                        .selected_queries()
+                        .references_to(targets, &candidates, RustReverseRequest::CallSites)?
+                    else {
+                        panic!("selected inverse ready")
+                    };
+                    let references = inverse
+                        .pop()
+                        .unwrap()
+                        .bindings
+                        .iter()
+                        .map(|binding| binding.reference())
+                        .collect::<Vec<_>>();
+                    let answers = queries
+                        .selected_queries()
+                        .resolve_references(&references)?
+                        .expect("point answers");
+                    let mut distinct = brokk_bifrost_core::hash::HashSet::default();
+                    for slot in answers {
+                        let brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse::ReferenceResolution::Answered(answers) = slot else { panic!("point recheck must be admitted") };
+                        for answer in answers {
+                            if let brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Incomplete(reasons) = answer.resolution.call_target_completion() {
+                            for reason in reasons.iter() {
+                                if let brokk_bifrost_analysis::analyzer::resolution::ResolutionIncompleteReason::UnsupportedSemantic(semantic) = reason {
+                                    distinct.insert(*semantic);
+                                }
+                            }
+                        }
+                        }
+                    }
+                    Ok(distinct)
+                },
+            );
+            let RustSelectedReverseOutcome::Ready(distinct) = selected else {
+                panic!("{selected:?}")
+            };
+            assert_eq!(
+                distinct.len(),
+                sites,
+                "each unwrap site must retain its own producer cause: {distinct:?}"
+            );
+            let counts = [
+                "SELECT CAST(input.key AS INTEGER), gap.site, gap.origin",
+                "SELECT CAST(input.key AS INTEGER), transfer.kind, transfer.indirection_delta",
+            ]
+            .map(|prefix| {
+                cost.statements
+                    .iter()
+                    .filter(|sql| sql.starts_with(prefix))
+                    .count()
+            });
+            eprintln!("call sites={sites}, diagnostic metadata statements={counts:?}");
+            assert_eq!(
+                counts,
+                [1, 1],
+                "metadata SQL must follow the batch, not sites"
+            );
         }
     }
 
@@ -878,18 +2148,43 @@ mod tests {
             .into_iter()
             .find(|unit| unit.identifier() == "caller")
             .expect("caller declaration");
-        let outgoing = crate::analyzer::rust::native_outgoing::outgoing(
-            &rust,
-            &caller,
-            rich_limits(),
-            Default::default(),
-            &CancellationToken::new(),
+        let outgoing = {
+            let scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(&rust);
+            let outgoing = crate::analyzer::rust::native_outgoing::outgoing(
+                &rust,
+                &caller,
+                rich_limits(),
+                Default::default(),
+                &CancellationToken::new(),
+            );
+            assert!(scope.store_error().is_none(), "{outgoing:?}");
+            outgoing
+        };
+        assert!(
+            !outgoing.cancelled && !outgoing.truncated && outgoing.budget_refusals.is_empty(),
+            "{outgoing:?}"
+        );
+        assert_eq!(outgoing.work.examined_candidates, 2, "{outgoing:?}");
+        assert!(
+            outgoing.diagnostics.is_empty(),
+            "outgoing call edges must not inherit return or argument type projections or fail with a store error: {outgoing:?}"
+        );
+        assert_eq!(outgoing.sites.len(), 2, "{outgoing:?}");
+        assert_eq!(
+            outgoing
+                .sites
+                .iter()
+                .map(|site| site.callee.identifier())
+                .collect::<Vec<_>>(),
+            ["delayed", "generic"],
+            "{outgoing:?}"
         );
         assert!(
-            outgoing.diagnostics.iter().all(|diagnostic| {
-                diagnostic.reason_kind.as_deref() != Some("native_call_resolution_incomplete")
-            }),
-            "outgoing call edges must not inherit return or argument type projections: {outgoing:?}"
+            outgoing
+                .sites
+                .iter()
+                .all(|site| site.caller == caller && site.proof == UsageProof::Proven),
+            "{outgoing:?}"
         );
     }
 
@@ -1723,5 +3018,378 @@ mod tests {
         assert!(!non_call_result.diagnostics.iter().any(|diagnostic| {
             diagnostic.reason_kind.as_deref() == Some("enclosing_caller_unavailable")
         }));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15441: Rust callers must not match external unindexed receivers onto local methods by name while keeping inventory incomplete"
+    )]
+    fn external_unindexed_receivers_do_not_match_local_method_and_keep_inventory_incomplete() {
+        use brokk_bifrost_analysis::analyzer::QueryScope;
+        use brokk_bifrost_analysis::inline_project::InlineTestProject;
+        use brokk_bifrost_core::analyzer::Language;
+
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                r#"[package]
+name = "hel"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rusqlite = "0.31"
+anyhow = "1"
+"#,
+            )
+            .file(
+                "src/lib.rs",
+                r#"use rusqlite::{Connection, Transaction};
+use std::sync::Arc;
+
+pub struct DatabaseWriter;
+
+impl DatabaseWriter {
+    pub fn execute(&self, sql: &str, params: &[&str]) -> usize {
+        let _ = (sql, params);
+        0
+    }
+}
+
+pub struct Holder {
+    pub conn: Connection,
+}
+
+fn open_reader_strict() -> Connection {
+    Connection::open_in_memory().unwrap()
+}
+
+fn open_reader_strict_result() -> anyhow::Result<Connection> {
+    Ok(Connection::open_in_memory()?)
+}
+
+fn std_result_writer() -> std::result::Result<DatabaseWriter, anyhow::Error> {
+    Ok(DatabaseWriter)
+}
+
+fn anyhow_result_writer() -> anyhow::Result<DatabaseWriter> {
+    Ok(DatabaseWriter)
+}
+
+pub fn real_direct_caller(writer: &DatabaseWriter) -> usize {
+    writer.execute("SELECT 1", &[])
+}
+
+pub fn real_arc_caller(writer: &Arc<DatabaseWriter>) -> usize {
+    writer.execute("SELECT 1", &[])
+}
+
+pub fn real_box_caller(writer: &Box<DatabaseWriter>) -> usize {
+    writer.execute("SELECT 1", &[])
+}
+
+pub fn real_arc_new_caller() -> usize {
+    let writer = std::sync::Arc::new(DatabaseWriter);
+    writer.execute("SELECT 1", &[])
+}
+
+pub fn real_box_new_caller() -> usize {
+    let writer = Box::new(DatabaseWriter);
+    writer.execute("SELECT 1", &[])
+}
+
+pub fn real_std_result_caller() -> std::result::Result<usize, anyhow::Error> {
+    Ok(std_result_writer()?.execute("SELECT 1", &[]))
+}
+
+pub fn real_anyhow_result_caller() -> anyhow::Result<usize> {
+    Ok(anyhow_result_writer()?.execute("SELECT 1", &[]))
+}
+
+pub fn external_param_tx(tx: &Transaction<'_>) {
+    let _ = tx.execute("INSERT INTO t VALUES (1)", []);
+}
+
+pub fn external_param_conn(conn: &Connection) {
+    let _ = conn.execute("CREATE TABLE t (x INT)", []);
+}
+
+pub fn external_local_from_ctor() {
+    let conn = Connection::open_in_memory().unwrap();
+    let _ = conn.execute("CREATE TABLE t (x INT)", []);
+}
+
+pub fn external_local_from_method(conn: &mut Connection) {
+    let tx = conn.transaction().unwrap();
+    let _ = tx.execute("UPDATE t SET x = 2", []);
+}
+
+pub fn external_chained_return() {
+    let _ = open_reader_strict().execute("CREATE TABLE forbidden(v INT)", []);
+}
+
+pub fn external_chained_result_return() -> anyhow::Result<()> {
+    open_reader_strict_result()?.execute("CREATE TABLE forbidden(v INT)", [])?;
+    Ok(())
+}
+
+pub fn external_struct_field(holder: &Holder) {
+    let _ = holder.conn.execute("DELETE FROM t", []);
+}
+
+pub mod qualified_external {
+    use anyhow::Result;
+    use std::path::Path;
+
+    fn open_conn(_path: &Path) -> Result<rusqlite::Connection> {
+        Ok(rusqlite::Connection::open_in_memory()?)
+    }
+
+    pub fn external_qualified_ctor_without_use() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let _ = conn.execute("CREATE TABLE t (x INT)", []);
+    }
+
+    pub fn external_try_tx_with_std_path(path: &Path) -> Result<()> {
+        let mut conn = open_conn(path)?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM workspaces WHERE id = ?1", [])?;
+        Ok(())
+    }
+}
+
+pub fn bare_generic_caller<T>(x: &T) {
+    let _ = x.execute("GENERIC", &[]);
+}
+
+pub mod trait_ext {
+    use rusqlite::Connection;
+
+    pub trait LocalExt {
+        fn local_ext_only(&self, sql: &str, params: &[&str]) -> usize;
+    }
+
+    impl LocalExt for Connection {
+        fn local_ext_only(&self, sql: &str, params: &[&str]) -> usize {
+            let _ = (sql, params);
+            0
+        }
+    }
+
+    pub trait LocalExtUnresolved {
+        fn local_ext_unresolved_only(&self, sql: &str, params: &[&str]) -> usize;
+    }
+
+    impl LocalExtUnresolved for Connection {
+        fn local_ext_unresolved_only(&self, sql: &str, params: &[&str]) -> usize {
+            let _ = (sql, params);
+            0
+        }
+    }
+
+    pub trait BlanketExt {
+        fn blanket_ext_only(&self, sql: &str, params: &[&str]) -> usize;
+    }
+
+    impl<T> BlanketExt for T {
+        fn blanket_ext_only(&self, sql: &str, params: &[&str]) -> usize {
+            let _ = (sql, params);
+            0
+        }
+    }
+
+    pub fn call_local_trait_on_external(conn: &Connection) -> usize {
+        conn.local_ext_only("SELECT 2", &[])
+    }
+
+    pub fn call_local_trait_on_untyped_external() -> usize {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.local_ext_unresolved_only("SELECT 4", &[])
+    }
+
+    pub fn call_blanket_trait_on_external(conn: &Connection) -> usize {
+        conn.blanket_ext_only("SELECT 3", &[])
+    }
+}
+"#,
+            )
+            .build();
+        let (_workspace, rust) =
+            crate::analyzer::rust::test_support::certified_analyzer(project.root());
+        let file = project.file("src/lib.rs");
+        let declarations = rust.declarations(&file);
+        let execute = declarations
+            .iter()
+            .find(|unit| {
+                unit.identifier() == "execute" && unit.owner_identifier() == Some("DatabaseWriter")
+            })
+            .cloned()
+            .expect("DatabaseWriter::execute declaration");
+        let local_trait_method = declarations
+            .iter()
+            .find(|unit| {
+                unit.identifier() == "local_ext_only" && unit.owner_identifier() == Some("LocalExt")
+            })
+            .cloned()
+            .expect("LocalExt::local_ext_only declaration");
+        let local_trait_unresolved_method = declarations
+            .iter()
+            .find(|unit| {
+                unit.identifier() == "local_ext_unresolved_only"
+                    && unit.owner_identifier() == Some("LocalExtUnresolved")
+            })
+            .cloned()
+            .expect("LocalExtUnresolved::local_ext_unresolved_only declaration");
+        let blanket_trait_method = declarations
+            .iter()
+            .find(|unit| {
+                unit.identifier() == "blanket_ext_only"
+                    && unit.owner_identifier() == Some("BlanketExt")
+            })
+            .cloned()
+            .expect("BlanketExt::blanket_ext_only declaration");
+
+        let scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(&rust);
+        let limits = CallRelationLimits {
+            max_files: usize::MAX,
+            max_source_bytes: usize::MAX,
+            max_candidates: usize::MAX,
+        };
+        let result =
+            CallRelationService::incoming_bounded(&rust, scope.token(), &execute, limits, None);
+        let caller_names: std::collections::BTreeSet<String> = result
+            .sites
+            .iter()
+            .map(|site| site.caller.fq_name().to_string())
+            .collect();
+        // Real callers MUST stay bound (including unannotated std Arc::new / Box::new wrappers).
+        for expected in [
+            "hel.real_direct_caller",
+            "hel.real_arc_caller",
+            "hel.real_box_caller",
+            "hel.real_arc_new_caller",
+            "hel.real_box_new_caller",
+            "hel.real_std_result_caller",
+        ] {
+            assert!(
+                caller_names.contains(expected),
+                "real caller {expected} must remain bound: {caller_names:?}"
+            );
+        }
+        // Truly undecided bare generic receiver still remains an unproven candidate.
+        assert!(
+            caller_names.contains("hel.bare_generic_caller"),
+            "bare generic receiver must stay an unproven candidate: {caller_names:?}"
+        );
+        // External unindexed rusqlite receivers MUST NOT be matched by name onto DatabaseWriter::execute.
+        for forbidden in [
+            "hel.external_param_tx",
+            "hel.external_param_conn",
+            "hel.external_local_from_ctor",
+            "hel.external_local_from_method",
+            "hel.external_chained_return",
+            "hel.external_chained_result_return",
+            "hel.external_struct_field",
+            "hel.qualified_external.external_qualified_ctor_without_use",
+            "hel.qualified_external.external_try_tx_with_std_path",
+        ] {
+            assert!(
+                !caller_names.contains(forbidden),
+                "external unindexed receiver {forbidden} must not match DatabaseWriter::execute: {caller_names:?}"
+            );
+        }
+        // Soundness: leaving external unindexed receivers unmatched MUST keep caller_inventory Incomplete,
+        // never falsely claiming Complete.
+        assert_eq!(
+            result.caller_inventory,
+            CallerInventoryCoverage::Incomplete,
+            "excluded external unindexed receivers must keep caller_inventory Incomplete: {result:?}"
+        );
+
+        // Soundness cases (5992a): isolated trait-only methods implemented for an
+        // external, unindexed type (`rusqlite::Connection`) each have a single
+        // call site in the fixture so no other unresolved site can mask a silent
+        // exclusion:
+        // 1. Direct `conn: &Connection` resolves `impl LocalExt for Connection`
+        //    and binds `call_local_trait_on_external`.
+        // 2. Unresolved external constructor return `Connection::open_in_memory().unwrap()`
+        //    stays open (`CallerInventoryCoverage::Incomplete`), never a silent
+        //    `Complete` non-caller.
+        // 3. Blanket `impl<T> BlanketExt for T` on `conn: &Connection` either binds
+        //    or stays `CallerInventoryCoverage::Incomplete` (never a silent Complete
+        //    non-caller).
+        let local_trait_result = CallRelationService::incoming_bounded(
+            &rust,
+            scope.token(),
+            &local_trait_method,
+            limits,
+            None,
+        );
+        let local_trait_callers: std::collections::BTreeSet<String> = local_trait_result
+            .sites
+            .iter()
+            .map(|site| site.caller.fq_name().to_string())
+            .collect();
+        assert!(
+            local_trait_callers.contains("hel.trait_ext.call_local_trait_on_external"),
+            "LocalExt::local_ext_only implemented for rusqlite::Connection must stay bound on conn: &Connection: callers={local_trait_callers:?} result={local_trait_result:?}"
+        );
+
+        let local_trait_unresolved_result = CallRelationService::incoming_bounded(
+            &rust,
+            scope.token(),
+            &local_trait_unresolved_method,
+            limits,
+            None,
+        );
+        let local_trait_unresolved_callers: std::collections::BTreeSet<String> =
+            local_trait_unresolved_result
+                .sites
+                .iter()
+                .map(|site| site.caller.fq_name().to_string())
+                .collect();
+        assert!(
+            local_trait_unresolved_callers.is_empty(),
+            "untyped external return should not name-match LocalExtUnresolved::local_ext_unresolved_only: {local_trait_unresolved_callers:?}"
+        );
+        assert_eq!(
+            local_trait_unresolved_result.caller_inventory,
+            CallerInventoryCoverage::Incomplete,
+            "excluded external return site for LocalExtUnresolved::local_ext_unresolved_only must stay Incomplete, never a silent Complete non-caller: {local_trait_unresolved_result:?}"
+        );
+
+        let blanket_trait_result = CallRelationService::incoming_bounded(
+            &rust,
+            scope.token(),
+            &blanket_trait_method,
+            limits,
+            None,
+        );
+        let blanket_trait_callers: std::collections::BTreeSet<String> = blanket_trait_result
+            .sites
+            .iter()
+            .map(|site| site.caller.fq_name().to_string())
+            .collect();
+        assert!(
+            blanket_trait_callers.contains("hel.trait_ext.call_blanket_trait_on_external")
+                || blanket_trait_result.caller_inventory == CallerInventoryCoverage::Incomplete,
+            "BlanketExt::blanket_ext_only on rusqlite::Connection must bind or stay Incomplete, never a silent Complete non-caller: callers={blanket_trait_callers:?} result={blanket_trait_result:?}"
+        );
+
+        // Warm-hit check: repeating the query within the same analyzer/scope
+        // (and after other reverse queries evaluated the same call sites) must
+        // preserve `external_unindexed_receiver` on completed-root memo hits.
+        let warm_result =
+            CallRelationService::incoming_bounded(&rust, scope.token(), &execute, limits, None);
+        let warm_caller_names: std::collections::BTreeSet<String> = warm_result
+            .sites
+            .iter()
+            .map(|site| site.caller.fq_name().to_string())
+            .collect();
+        assert_eq!(warm_caller_names, caller_names);
+        assert_eq!(
+            warm_result.caller_inventory,
+            CallerInventoryCoverage::Incomplete
+        );
     }
 }

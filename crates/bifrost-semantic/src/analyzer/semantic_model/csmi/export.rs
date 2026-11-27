@@ -926,6 +926,13 @@ fn export_semantic_document<'a>(
                     .to_owned(),
             });
         }
+        if value_semantics.storage_exclusivity.is_some() {
+            return Err(CsmiExportError::Unsupported {
+                path: format!("types.{}.valueSemantics.storageExclusivity", fact.id),
+                semantic: "selected Rust storage-exclusivity claims have no CSMI representation"
+                    .to_owned(),
+            });
+        }
         let type_id = symbol_by_bifrost_id.get(&fact.id).cloned().ok_or_else(|| {
             CsmiExportError::MissingDeclaration {
                 path: format!("types.{}.valueSemantics", fact.id),

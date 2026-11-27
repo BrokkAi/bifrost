@@ -1,7 +1,7 @@
 //! Shared request-local graph construction over language-owned staging.
 use crate::CancellationToken;
 use crate::analyzer::store::resolution_operation::graph_stage::GraphStageResult;
-use crate::analyzer::store::{Result, resolution_operation::*};
+use crate::analyzer::store::resolution_operation::*;
 use crate::analyzer::usages::workspace_graph::{
     UsageEcosystem,
     canonical_workspace_graph::{
@@ -10,6 +10,7 @@ use crate::analyzer::usages::workspace_graph::{
 };
 use crate::analyzer::{IAnalyzer, ProjectFile};
 use crate::hash::HashSet;
+use brokk_bifrost_store_api::error::Result;
 
 /// Languages own selection and staging rules; this runner owns the common
 /// caller catalog, stage outcome and canonical projection lifecycle.

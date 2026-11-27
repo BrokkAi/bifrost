@@ -80,7 +80,7 @@ fn path_kind(path: &RustTypeSourceShape) -> i64 {
     }
 }
 
-fn macro_fragment_kind(kind: MacroFragmentKind) -> i64 {
+pub(in crate::analyzer::store) fn macro_fragment_kind(kind: MacroFragmentKind) -> i64 {
     match kind {
         MacroFragmentKind::Ident => 0,
         MacroFragmentKind::Path => 1,
@@ -98,7 +98,7 @@ fn macro_fragment_kind(kind: MacroFragmentKind) -> i64 {
     }
 }
 
-fn macro_ident_role(role: MacroIdentRole) -> i64 {
+pub(in crate::analyzer::store) fn macro_ident_role(role: MacroIdentRole) -> i64 {
     match role {
         MacroIdentRole::Type => 0,
         MacroIdentRole::Value => 1,
@@ -110,7 +110,9 @@ fn macro_ident_role(role: MacroIdentRole) -> i64 {
     }
 }
 
-fn macro_delimiter(delimiter: Option<RustMacroDelimiter>) -> Option<i64> {
+pub(in crate::analyzer::store) fn macro_delimiter(
+    delimiter: Option<RustMacroDelimiter>,
+) -> Option<i64> {
     delimiter.map(|delimiter| match delimiter {
         RustMacroDelimiter::Parenthesis => 0,
         RustMacroDelimiter::Bracket => 1,
@@ -118,7 +120,9 @@ fn macro_delimiter(delimiter: Option<RustMacroDelimiter>) -> Option<i64> {
     })
 }
 
-fn macro_repetition_operator(operator: RustMacroRepetitionOperator) -> i64 {
+pub(in crate::analyzer::store) fn macro_repetition_operator(
+    operator: RustMacroRepetitionOperator,
+) -> i64 {
     match operator {
         RustMacroRepetitionOperator::Star => 0,
         RustMacroRepetitionOperator::Plus => 1,
@@ -1249,7 +1253,12 @@ pub fn read_rust_macro_argument_attributes(
         }
         let key = match row.get::<_, i64>(1)? {
             0 => RustMacroArgumentKey::Ident(row.get(2)?),
-            1 => RustMacroArgumentKey::Unparsed,
+            1 => {
+                if row.get::<_, Option<String>>(2)?.is_some() {
+                    return Err(StoreError::corrupt("unparsed macro key has a name"));
+                }
+                RustMacroArgumentKey::Unparsed
+            }
             kind => return Err(StoreError::new(format!("invalid macro key kind {kind}"))),
         };
         attributes[by_id[&row.get::<_, i64>(0)?]].keys.push(key);

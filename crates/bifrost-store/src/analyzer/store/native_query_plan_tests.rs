@@ -27,7 +27,10 @@ pub mod shared_support {
     impl Registry {
         pub(super) fn record(&mut self, name: &str, expression: &syn::Expr) {
             let value = sql_value(expression, &self.file);
-            if let Some(sql) = value {
+            if let Some(mut sql) = value {
+                if self.file.ends_with("rust_unit_summaries.rs") {
+                    sql = crate::analyzer::store::rust_unit_summaries::planner_sql(&sql);
+                }
                 if sql.contains("CREATE TEMP") && !sql.contains('?') {
                     self.schemas.push(sql.clone());
                 }
@@ -123,10 +126,11 @@ pub mod shared_support {
                             .any(|prefix| name.starts_with(prefix))
                 }),
         );
+        files.push(root.join("rust_unit_summaries/currentness.rs"));
         files.sort();
-        // Scans src/analyzer/store/resolution_operation/ and the root store files
-        // prefixed python_, go_, jvm_ or rust_. The C# adapter files (csharp_) and
-        // the other store files are not scanned yet (#8637).
+        // Scans resolution_operation/, the root store files prefixed python_,
+        // go_, jvm_, or rust_, and the extracted Rust summary checks. The C#
+        // adapter files (csharp_) and the other store files are not scanned yet (#8637).
         // Allowed exceptions are listed here with their reasons. There are none.
         const ALLOWLIST: &[&str] = &[];
         let mut failures = Vec::new();
@@ -240,6 +244,13 @@ pub mod shared_support {
         surface_relations::create_surface_views(conn, surface_relations::PYTHON_RELATIONS)?;
         go_unit_summaries::install_go_summary_surface_views(conn)
     }
+
+    /// Keep the diagnostic writer schema attached while the registry plans SQL.
+    #[doc(hidden)]
+    pub fn attach_rust_writer_stage(conn: &rusqlite::Connection) -> Result<impl Drop + '_> {
+        crate::analyzer::store::planner_statistics::pinned_plans::prepare_staged_writer_replay(conn)
+    }
+
     #[doc(hidden)]
     pub fn registry() -> Registry {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/analyzer/store");
@@ -255,6 +266,9 @@ pub mod shared_support {
                 "unit_schedule.rs",
                 "rust_crates.rs",
                 "rust_feature_projections.rs",
+                "rust_unit_summaries/currentness.rs",
+                "rust_unit_summaries/declared_inputs.rs",
+                "rust_unit_summaries/walk_receipt.rs",
                 "rust_unit_summaries/export_walk.rs",
                 "rust_unit_summaries/output_supplement.rs",
             ]
@@ -376,6 +390,10 @@ pub mod shared_support {
                 crate::analyzer::store::resolution_operation::reverse_nomination::REVERSE_DEFINITION_SITE_SQL,
             ),
             (
+                "rust_frontier_evidence::CURRENT_TOPOLOGY_SQL",
+                crate::analyzer::store::rust_frontier_evidence::CURRENT_TOPOLOGY_SQL,
+            ),
+            (
                 "rust_crate_derivation::SQL_RUST_CRATE_MEMBER_IDENTITY",
                 crate::analyzer::store::rust_crates::derivation::SQL_RUST_CRATE_MEMBER_IDENTITY,
             ),
@@ -454,8 +472,24 @@ pub mod shared_support {
                 selected_definition::SELECTED_DEFINITION_BLOB_SQL,
             ),
             (
+                "rust_crate_context::BOUNDARY_IMPORT_NAMES",
+                rust_crate_context::BOUNDARY_IMPORT_NAMES,
+            ),
+            (
                 "rust_crate_context::DEPENDENCY",
                 rust_crate_context::DEPENDENCY.as_str(),
+            ),
+            (
+                "rust_unit_summaries::STAGE_CARRIED_CANDIDATES_SQL",
+                crate::analyzer::store::rust_unit_summaries::currentness::STAGE_CARRIED_CANDIDATES_SQL,
+            ),
+            (
+                "rust_unit_summaries::SQL_ORDERED_CARRIED_CANDIDATE",
+                crate::analyzer::store::rust_unit_summaries::currentness::SQL_ORDERED_CARRIED_CANDIDATE,
+            ),
+            (
+                "rust_crate_rows::EXTERNAL_TYPE_IDENTITY",
+                rust_crate_rows::EXTERNAL_TYPE_IDENTITY,
             ),
             (
                 "rust_crate_rows::REFERENCE_NAMES_WORKSPACE_CRATE",
@@ -501,20 +535,88 @@ pub mod shared_support {
                 "resolution_lexical::RUST_UNENUMERABLE_MEMBER_DISPATCH_SQL",
                 crate::analyzer::store::resolution_lexical::RUST_UNENUMERABLE_MEMBER_DISPATCH_SQL,
             ),
+            (
+                "rust_unit_summaries::BARRIER_TOPOLOGY_READ_SQL",
+                crate::analyzer::store::rust_unit_summaries::BARRIER_TOPOLOGY_READ_SQL,
+            ),
+            (
+                "rust_unit_summaries::currentness::SELECTED_PUBLICATION_SQL",
+                crate::analyzer::store::rust_unit_summaries::currentness::SELECTED_PUBLICATION_SQL,
+            ),
+            (
+                "rust_unit_summaries::currentness::SELECTED_OVERLAY_SOURCE_SQL",
+                crate::analyzer::store::rust_unit_summaries::currentness::SELECTED_OVERLAY_SOURCE_SQL,
+            ),
+            (
+                "rust_unit_summaries::currentness::SELECTED_OVERLAY_UNIT_INPUT_SQL",
+                crate::analyzer::store::rust_unit_summaries::currentness::SELECTED_OVERLAY_UNIT_INPUT_SQL,
+            ),
+            (
+                "rust_crates::SQL_RUST_CRATE_LIVE_TOPOLOGIES",
+                crate::analyzer::store::rust_crates::SQL_RUST_CRATE_LIVE_TOPOLOGIES,
+            ),
+            (
+                "rust_crates::SELECTED_MEMBER_PATHS_SQL",
+                crate::analyzer::store::rust_crates::SELECTED_MEMBER_PATHS_SQL,
+            ),
+            (
+                "rust_crates::SELECTED_DETACHED_AT_PATH_SQL",
+                crate::analyzer::store::rust_crates::SELECTED_DETACHED_AT_PATH_SQL,
+            ),
+            (
+                "rust_crates::SELECTED_DETACHED_UNITS_SQL",
+                crate::analyzer::store::rust_crates::SELECTED_DETACHED_UNITS_SQL,
+            ),
+            (
+                "rust_crates::SQL_RUST_CRATE_DEPENDENTS",
+                crate::analyzer::store::rust_crates::SQL_RUST_CRATE_DEPENDENTS,
+            ),
+            (
+                "rust_crates::SQL_RUST_CONTENT_CONSUMERS",
+                crate::analyzer::store::rust_crates::SQL_RUST_CONTENT_CONSUMERS,
+            ),
+            (
+                "rust_crates::SQL_RUST_CONTENT_UNSCHEDULED_OWNERS",
+                crate::analyzer::store::rust_crates::SQL_RUST_CONTENT_UNSCHEDULED_OWNERS,
+            ),
+            (
+                "rust_crates::BARRIER_FRONTIER_TRANSITIONS_SQL",
+                crate::analyzer::store::rust_crates::BARRIER_FRONTIER_TRANSITIONS_SQL,
+            ),
+            (
+                "rust_crates::BARRIER_FRONTIER_MEMBERSHIP_SQL",
+                crate::analyzer::store::rust_crates::BARRIER_FRONTIER_MEMBERSHIP_SQL,
+            ),
+            (
+                "rust_crate_derivation::CHECK_SELECTED_PUBLICATIONS_SQL",
+                crate::analyzer::store::rust_crates::derivation::CHECK_SELECTED_PUBLICATIONS_SQL,
+            ),
+            (
+                "rust_crate_derivation::PUBLISHED_SELECTIONS_SQL",
+                crate::analyzer::store::rust_crates::derivation::PUBLISHED_SELECTIONS_SQL,
+            ),
+            (
+                "rust_crate_derivation::HISTORICAL_SUMMARIES_COVERED_SQL",
+                crate::analyzer::store::rust_crates::derivation::HISTORICAL_SUMMARIES_COVERED_SQL,
+            ),
         ] {
             registry.statements.push((name.to_owned(), sql.to_owned()));
         }
         for query in crate::analyzer::store::planner_statistics::pinned_plans::pinned_queries()
             .into_iter()
             .filter(|query| {
-                matches!(
-                    query.name.as_str(),
-                    "generic_parameter_declarations"
-                        | "qualified_route_mounts"
-                        | "selected_typed_shared_membership"
-                        | "selected_typed_shared_membership_64"
-                        | "go_hierarchy_selection_coverage"
-                )
+                query.name.starts_with("rust_interface_")
+                    || query.name.starts_with("rust_impl_children")
+                    || matches!(
+                        query.name.as_str(),
+                        "generic_parameter_declarations"
+                            | "qualified_route_mounts"
+                            | "selected_typed_shared_membership"
+                            | "selected_typed_shared_membership_64"
+                            | "go_hierarchy_selection_coverage"
+                            | "rust_deferred_receiver_census"
+                            | "rust_inventory_readiness"
+                    )
             })
         {
             registry.statements.push((query.name, query.sql));

@@ -847,4 +847,53 @@ mod tests {
         assert_eq!(result.records[0].source, "void run();");
         assert_eq!(result.records[1].source, "void run() {}");
     }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15052: list_function_sources site_id must remain unchanged for bifrost-service similarity document ids"
+    )]
+    fn identical_files_keep_path_scoped_function_site_ids() {
+        let source = "def run():\n    return 1\n";
+        let project = InlineTestProject::new()
+            .file("a.py", source)
+            .file("b.py", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let result =
+            list_function_sources(workspace.analyzer(), ListFunctionSourcesParams::default());
+        assert_eq!(result.records.len(), 2, "{result:?}");
+        let a = result
+            .records
+            .iter()
+            .find(|record| record.rel_path == "a.py")
+            .unwrap();
+        let b = result
+            .records
+            .iter()
+            .find(|record| record.rel_path == "b.py")
+            .unwrap();
+        for record in [a, b] {
+            assert_eq!(
+                record.site_id,
+                format!(
+                    "{}:{}-{}",
+                    record.declaration_id, record.start_byte, record.end_byte
+                )
+            );
+        }
+        assert_ne!(a.site_id, b.site_id);
+        let repeated =
+            list_function_sources(workspace.analyzer(), ListFunctionSourcesParams::default());
+        for record in [a, b] {
+            assert_eq!(
+                repeated
+                    .records
+                    .iter()
+                    .find(|candidate| candidate.rel_path == record.rel_path)
+                    .unwrap()
+                    .site_id,
+                record.site_id
+            );
+        }
+    }
 }

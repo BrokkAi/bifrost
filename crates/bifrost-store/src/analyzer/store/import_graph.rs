@@ -1,4 +1,5 @@
 use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
+use brokk_bifrost_core::analyzer::model::Language;
 use brokk_bifrost_core::analyzer::reuse_verdict::{CarriesReuseVerdict, ReuseVerdict};
 use rusqlite::{OptionalExtension, params, params_from_iter, types::Value};
 use std::sync::{LazyLock, Mutex};
@@ -571,6 +572,7 @@ pub struct WorkspaceImportGraphRefreshPlan {
     pub current: bool,
     pub full_rebuild: bool,
     pub previous_identity: Option<[u8; 32]>,
+    pub previous_resolver_identity: Option<[u8; 32]>,
     pub changed_module_path_keys: Vec<String>,
     /// Importers whose source content changed, or every current source for a
     /// full rebuild. Every import in these files must be replaced.
@@ -607,35 +609,141 @@ impl AnalyzerStore {
             .map_err(|error| StoreError::new(error.to_string()))
     }
 
+    /// The stored graph's (content, resolver) identity: the base a refresh plan
+    /// is measured against. `None` when no graph is stored.
     #[doc(hidden)]
-    pub fn workspace_import_resolver_identity(
+    pub fn workspace_import_graph_base(
         &self,
-        config_debug: String,
+        workspace_id: &WorkspaceId,
+    ) -> Result<Option<([u8; 32], [u8; 32])>> {
+        let connection = self.checkout_read_conn()?;
+        Ok(connection
+            .prepare_cached(
+                "SELECT content_identity, resolver_identity
+                 FROM workspace_import_graphs WHERE workspace_id = ?1",
+            )?
+            .query_row([workspace_id.as_str()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?)
+    }
+
+    fn workspace_import_resolver_identity_on_conn(
+        &self,
+        connection: &rusqlite::Connection,
+        config_debug: &str,
         languages: &[String],
     ) -> Result<[u8; 32]> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.import_resolver_identity_read_failure.try_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |remaining| match remaining {
+                usize::MAX => None,
+                0 => Some(usize::MAX),
+                remaining => Some(remaining - 1),
+            },
+        ) == Ok(0)
+        {
+            return Err(StoreError::new(
+                "injected import resolver identity read failure",
+            ));
+        }
         // The epoch and generation identify analyzer fact semantics. Workspace
         // source and module changes are tracked separately by the graph
         // manifest and source rows, so this stays stable across normal edits.
         let mut languages = languages.to_vec();
         languages.sort_unstable();
         languages.dedup();
-        self.conn.execute(move |connection| -> Result<[u8; 32]> {
-            let mut hasher = CanonicalHasher::new(b"bifrost-workspace-import-resolver:v1");
-            hasher.field("config", config_debug.as_bytes());
-            for language in languages {
-                let epoch = connection
-                    .query_row(
-                        "SELECT epoch, generation FROM analysis_epochs WHERE lang = ?1",
-                        [&language],
-                        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
-                    )
-                    .optional()?;
-                let (epoch, generation) = epoch.unwrap_or_default();
-                hasher.field(&language, epoch.as_bytes());
-                hasher.field("generation", &generation.to_be_bytes());
+        let mut hasher = CanonicalHasher::new(b"bifrost-workspace-import-resolver:v1");
+        hasher.field("config", config_debug.as_bytes());
+        let mut statement = connection
+            .prepare_cached("SELECT epoch, generation FROM analysis_epochs WHERE lang = ?1")?;
+        for language in languages {
+            let epoch = statement
+                .query_row([&language], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })
+                .optional()?;
+            let (epoch, generation) = epoch.unwrap_or_default();
+            hasher.field(&language, epoch.as_bytes());
+            hasher.field("generation", &generation.to_be_bytes());
+            if language == Language::Rust.config_label() {
+                hasher.field(
+                    "rust-crate-derivation",
+                    &super::rust_crates::derivation_identity(),
+                );
+                hasher.field(
+                    "rust-unit-summary-derivation",
+                    &super::rust_unit_summaries::rust_unit_summary_derivation_identity(),
+                );
             }
-            Ok(hasher.finish())
-        })
+        }
+        let identity = hasher.finish();
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let hook = self
+                .after_import_resolver_identity_read_hook
+                .lock()
+                .expect("after import resolver identity read hook lock")
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        Ok(identity)
+    }
+
+    #[doc(hidden)]
+    pub fn workspace_import_resolver_identity(
+        &self,
+        config_debug: String,
+        languages: &[String],
+    ) -> Result<[u8; 32]> {
+        let mut connection = self.checkout_read_conn()?;
+        let transaction = connection.transaction()?;
+        let identity = self.workspace_import_resolver_identity_on_conn(
+            &transaction,
+            &config_debug,
+            languages,
+        )?;
+        transaction.commit()?;
+        Ok(identity)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn take_import_graph_resolver_checks_for_test(&self) -> (usize, usize) {
+        use std::sync::atomic::Ordering;
+        let [comparisons, rejected_hits] = &self.import_graph_resolver_checks;
+        (
+            comparisons.swap(0, Ordering::Relaxed),
+            rejected_hits.swap(0, Ordering::Relaxed),
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_before_import_graph_publish_hook_for_test(
+        &self,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        *self
+            .before_import_graph_publish_hook
+            .lock()
+            .expect("before import graph publish hook lock") = Some(Box::new(hook));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_after_import_resolver_identity_read_hook_for_test(
+        &self,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        *self
+            .after_import_resolver_identity_read_hook
+            .lock()
+            .expect("after import resolver identity read hook lock") = Some(Box::new(hook));
     }
 
     #[doc(hidden)]
@@ -657,7 +765,7 @@ impl AnalyzerStore {
                     "SELECT content_identity, resolver_identity
                      FROM workspace_import_graphs WHERE workspace_id = ?1",
                     [&workspace_id],
-                    |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+                    |row| Ok((row.get::<_, [u8; 32]>(0)?, row.get::<_, [u8; 32]>(1)?)),
                 )
                 .optional()?;
             let Some((stored_identity, stored_resolver_identity)) = manifest else {
@@ -666,6 +774,7 @@ impl AnalyzerStore {
                     current: false,
                     full_rebuild: true,
                     previous_identity: None,
+                    previous_resolver_identity: None,
                     changed_module_path_keys: Vec::new(),
                     dirty_importer_paths: sources
                         .iter()
@@ -680,17 +789,14 @@ impl AnalyzerStore {
                     removed_source_paths: Vec::new(),
                 });
             };
-            let stored_identity: [u8; 32] = stored_identity
-                .try_into()
-                .expect("schema checks import graph identity width");
-            if stored_identity == content_identity
-                && stored_resolver_identity.as_slice() == resolver_identity.as_slice()
+            if stored_identity == content_identity && stored_resolver_identity == resolver_identity
             {
                 transaction.commit()?;
                 return Ok(WorkspaceImportGraphRefreshPlan {
                     current: true,
                     full_rebuild: false,
                     previous_identity: Some(stored_identity),
+                    previous_resolver_identity: Some(stored_resolver_identity),
                     changed_module_path_keys: Vec::new(),
                     dirty_importer_paths: Vec::new(),
                     dirty_import_ordinals: Vec::new(),
@@ -699,8 +805,7 @@ impl AnalyzerStore {
                     removed_source_paths: Vec::new(),
                 });
             }
-            let resolver_changed =
-                stored_resolver_identity.as_slice() != resolver_identity.as_slice();
+            let resolver_changed = stored_resolver_identity != resolver_identity;
 
             let mut previous_sources = std::collections::HashMap::new();
             {
@@ -1110,6 +1215,7 @@ impl AnalyzerStore {
                 current: false,
                 full_rebuild,
                 previous_identity: Some(stored_identity),
+                previous_resolver_identity: Some(stored_resolver_identity),
                 changed_module_path_keys,
                 dirty_importer_paths,
                 dirty_import_ordinals,
@@ -1136,9 +1242,14 @@ impl AnalyzerStore {
         {
             return Ok(false);
         }
-        let Some(previous_identity) = plan.previous_identity else {
+        let Some((previous_identity, previous_resolver_identity)) =
+            plan.previous_identity.zip(plan.previous_resolver_identity)
+        else {
             return Ok(false);
         };
+        if previous_resolver_identity != *resolver_identity {
+            return Ok(false);
+        }
         let mut changed_sources = Vec::with_capacity(plan.changed_source_paths.len());
         for path in &plan.changed_source_paths {
             let Some(source) = sources.iter().find(|source| source.source_path == *path) else {
@@ -1163,19 +1274,20 @@ impl AnalyzerStore {
                     "SELECT content_identity, resolver_identity
                      FROM workspace_import_graphs WHERE workspace_id = ?1",
                     [&workspace_id],
-                    |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+                    |row| Ok((row.get::<_, [u8; 32]>(0)?, row.get::<_, [u8; 32]>(1)?)),
                 )
                 .optional()?;
             let Some((stored_identity, stored_resolver_identity)) = manifest else {
                 transaction.commit()?;
                 return Ok(false);
             };
-            if stored_identity.as_slice() == content_identity.as_slice() {
+            if stored_identity == content_identity && stored_resolver_identity == resolver_identity
+            {
                 transaction.commit()?;
                 return Ok(true);
             }
-            if stored_identity.as_slice() != previous_identity.as_slice()
-                || stored_resolver_identity.as_slice() != resolver_identity.as_slice()
+            if stored_identity != previous_identity
+                || stored_resolver_identity != previous_resolver_identity
             {
                 transaction.commit()?;
                 return Ok(false);
@@ -1236,11 +1348,26 @@ impl AnalyzerStore {
         if plan.current {
             return Ok(true);
         }
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            // Release the lock before running the hook, which may arm the next one.
+            let hook = self
+                .before_import_graph_publish_hook
+                .lock()
+                .expect("before import graph publish hook lock")
+                .take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         let publish_prepare_started = std::time::Instant::now();
         let workspace_id = workspace_id.as_str().to_owned();
         let content_identity = *content_identity;
         let resolver_identity = *resolver_identity;
-        let plan_previous = plan.previous_identity;
+        if plan.previous_identity.is_some() != plan.previous_resolver_identity.is_some() {
+            return Ok(false);
+        }
+        let plan_previous = plan.previous_identity.zip(plan.previous_resolver_identity);
         let full_importer_paths = plan.dirty_importer_paths.clone();
         let dirty_import_ordinals = plan.dirty_import_ordinals.clone();
         let removed_source_paths = plan.removed_source_paths.clone();
@@ -1302,16 +1429,16 @@ impl AnalyzerStore {
             }
             let transaction =
                 connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let stored_identity = transaction
+            let stored_manifest = transaction
                 .query_row(
-                    "SELECT content_identity FROM workspace_import_graphs WHERE workspace_id = ?1",
+                    "SELECT content_identity, resolver_identity
+                     FROM workspace_import_graphs WHERE workspace_id = ?1",
                     [&workspace_id],
-                    |row| row.get::<_, Vec<u8>>(0),
+                    |row| Ok((row.get::<_, [u8; 32]>(0)?, row.get::<_, [u8; 32]>(1)?)),
                 )
                 .optional()?;
-            if stored_identity.as_deref() != plan_previous.as_ref().map(<[u8; 32]>::as_slice) {
-                let already_current =
-                    stored_identity.as_deref() == Some(content_identity.as_slice());
+            if stored_manifest != plan_previous {
+                let already_current = stored_manifest == Some((content_identity, resolver_identity));
                 transaction.commit()?;
                 return Ok(already_current);
             }
@@ -1327,7 +1454,7 @@ impl AnalyzerStore {
                 &transaction, std::sync::Arc::new(record_import_graph_statement_profile)));
 
             mark_publish_stage!("transaction_start_and_identity");
-            if stored_identity.is_none() {
+            if stored_manifest.is_none() {
                 transaction.execute(
                     "INSERT INTO workspace_import_graphs(
                         workspace_id, content_identity, resolver_identity, source_count, edge_count
@@ -1744,7 +1871,7 @@ impl AnalyzerStore {
                     .execute(params_from_iter(values.iter()))? as i64;
             }
 
-            let old_edge_count = stored_identity
+            let old_edge_count = stored_manifest
                 .as_ref()
                 .map(|_| {
                     transaction.query_row(
@@ -1818,40 +1945,39 @@ impl AnalyzerStore {
         })
     }
 
-    #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    pub fn read_workspace_import_graph(
+    #[allow(clippy::too_many_arguments)]
+    fn read_workspace_import_graph_in_tx(
         &self,
+        transaction: &rusqlite::Connection,
         workspace_id: &WorkspaceId,
         content_identity: &[u8; 32],
+        resolver_identity: &[u8; 32],
         direction: WorkspaceImportDirection,
-        paths: &[String],
+        unique_paths: &[String],
         edge_limit: usize,
     ) -> Result<Option<WorkspaceImportGraphRead>> {
-        let mut unique_paths = paths.to_vec();
-        unique_paths.sort_unstable();
-        unique_paths.dedup();
-        if unique_paths.is_empty() {
-            return Ok(Some(WorkspaceImportGraphRead {
-                edges: Vec::new(),
-                exhausted: false,
-                reuse: ReuseVerdict::Content,
-            }));
-        }
-
-        let mut connection = self.read_conn()?;
-        let transaction = connection.transaction()?;
-        let has_graph = transaction
+        let stored_resolver_identity = transaction
             .query_row(
-                "SELECT 1 FROM workspace_import_graphs
+                "SELECT resolver_identity FROM workspace_import_graphs
                  WHERE workspace_id = ?1 AND content_identity = ?2",
                 params![workspace_id.as_str(), content_identity.as_slice()],
-                |_| Ok(()),
+                |row| row.get::<_, [u8; 32]>(0),
             )
-            .optional()?
-            .is_some();
-        if !has_graph {
-            transaction.commit()?;
+            .optional()?;
+        let Some(stored_resolver_identity) = stored_resolver_identity else {
+            return Ok(None);
+        };
+        let resolver_matches = stored_resolver_identity == *resolver_identity;
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            use std::sync::atomic::Ordering;
+            let [comparisons, rejected_hits] = &self.import_graph_resolver_checks;
+            comparisons.fetch_add(1, Ordering::Relaxed);
+            if !resolver_matches {
+                rejected_hits.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if !resolver_matches {
             return Ok(None);
         }
 
@@ -1875,7 +2001,6 @@ impl AnalyzerStore {
             }
         }
         if known_sources.len() != unique_paths.len() {
-            transaction.commit()?;
             return Ok(None);
         }
 
@@ -1931,12 +2056,94 @@ impl AnalyzerStore {
         let exhausted = refused.is_some();
         let reuse = refused.map_or(ReuseVerdict::Content, |refused| refused.reuse_verdict());
         edges.truncate(edge_limit);
-        transaction.commit()?;
         Ok(Some(WorkspaceImportGraphRead {
             edges,
             exhausted,
             reuse,
         }))
+    }
+
+    // Keep the snapshot identity, resolver inputs, and read bounds explicit at the store boundary.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    pub fn read_workspace_import_graph(
+        &self,
+        workspace_id: &WorkspaceId,
+        content_identity: &[u8; 32],
+        config_debug: &str,
+        languages: &[String],
+        direction: WorkspaceImportDirection,
+        paths: &[String],
+        edge_limit: usize,
+    ) -> Result<Option<WorkspaceImportGraphRead>> {
+        let mut unique_paths = paths.to_vec();
+        unique_paths.sort_unstable();
+        unique_paths.dedup();
+        if unique_paths.is_empty() {
+            return Ok(Some(WorkspaceImportGraphRead {
+                edges: Vec::new(),
+                exhausted: false,
+                reuse: ReuseVerdict::Content,
+            }));
+        }
+
+        // Compute the resolver identity inside the same read transaction as the
+        // manifest, sources, and edges so an epoch rotation cannot race between
+        // the identity check and row reuse (#14948).
+        let mut connection = self.read_conn()?;
+        let transaction = connection.transaction()?;
+        let resolver_identity =
+            self.workspace_import_resolver_identity_on_conn(&transaction, config_debug, languages)?;
+        let read = self.read_workspace_import_graph_in_tx(
+            &transaction,
+            workspace_id,
+            content_identity,
+            &resolver_identity,
+            direction,
+            &unique_paths,
+            edge_limit,
+        )?;
+        transaction.commit()?;
+        Ok(read)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    pub fn read_workspace_import_graph_with_resolver_for_test(
+        &self,
+        workspace_id: &WorkspaceId,
+        content_identity: &[u8; 32],
+        resolver_identity: &[u8; 32],
+        direction: WorkspaceImportDirection,
+        paths: &[String],
+        edge_limit: usize,
+    ) -> Result<Option<WorkspaceImportGraphRead>> {
+        let mut unique_paths = paths.to_vec();
+        unique_paths.sort_unstable();
+        unique_paths.dedup();
+        if unique_paths.is_empty() {
+            return Ok(Some(WorkspaceImportGraphRead {
+                edges: Vec::new(),
+                exhausted: false,
+                reuse: ReuseVerdict::Content,
+            }));
+        }
+
+        let mut connection = self.read_conn()?;
+        let transaction = connection.transaction()?;
+        let read = self.read_workspace_import_graph_in_tx(
+            &transaction,
+            workspace_id,
+            content_identity,
+            resolver_identity,
+            direction,
+            &unique_paths,
+            edge_limit,
+        )?;
+        transaction.commit()?;
+        Ok(read)
     }
 }
 
@@ -1946,6 +2153,32 @@ mod tests {
     use super::*;
     use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
     use rusqlite::{Connection, params};
+
+    #[test]
+    fn non_rust_import_resolver_keeps_its_existing_identity() {
+        let store = AnalyzerStore::open_ephemeral().expect("open import graph store");
+        store
+            .conn
+            .execute(|connection| {
+                connection.execute(
+                    "INSERT INTO analysis_epochs(lang, epoch, generation) VALUES ('python', 'epoch', 1)",
+                    [],
+                )?;
+                Ok::<_, StoreError>(())
+            })
+            .expect("seed Python analysis epoch");
+
+        let mut previous = CanonicalHasher::new(b"bifrost-workspace-import-resolver:v1");
+        previous.field("config", b"config");
+        previous.field("python", b"epoch");
+        previous.field("generation", &1_i64.to_be_bytes());
+        assert_eq!(
+            store
+                .workspace_import_resolver_identity("config".to_owned(), &["python".to_owned()])
+                .expect("compute non-Rust resolver identity"),
+            previous.finish()
+        );
+    }
 
     fn source_with_module(
         path: &str,
@@ -2094,6 +2327,151 @@ mod tests {
                     &changed_sources,
                 )
                 .expect("changed binding input rejects identity-only advance")
+        );
+    }
+
+    #[test]
+    fn incremental_publish_and_identity_advance_bind_previous_resolver_identity() {
+        let store = AnalyzerStore::open_ephemeral().expect("resolver CAS import graph store");
+        let workspace_id = WorkspaceId::for_session();
+        let resolver_a = [31; 32];
+        let resolver_b = [32; 32];
+        let before = [41; 32];
+        let after = [42; 32];
+        let digests = crate::analyzer::ImportGraphInputDigests {
+            binding_surface: [3; 32],
+            import_rows: [4; 32],
+        };
+        let mut client = source("src/client.rs", 1);
+        client.input_digests = Some(digests);
+        let mut lib = source("src/lib.rs", 2);
+        lib.input_digests = Some(digests);
+        let mut inc = source("src/inc.rs", 3);
+        inc.input_digests = Some(digests);
+        let mut unrelated_before = source("src/unrelated.rs", 4);
+        unrelated_before.input_digests = Some(digests);
+        let before_sources = [client.clone(), lib.clone(), inc.clone(), unrelated_before];
+        publish_initial(
+            &store,
+            &workspace_id,
+            &before,
+            &resolver_a,
+            &before_sources,
+            &[edge("src/client.rs", "src/lib.rs", &["src/lib.rs"])],
+        );
+
+        let mut unrelated_after = source("src/unrelated.rs", 5);
+        unrelated_after.input_digests = Some(digests);
+        let after_sources = [client, lib, inc, unrelated_after];
+        let incremental_plan = store
+            .plan_workspace_import_graph_refresh(&workspace_id, &after, &resolver_a, &after_sources)
+            .expect("plan incremental refresh under resolver A");
+        assert!(!incremental_plan.full_rebuild);
+        assert_eq!(incremental_plan.previous_identity, Some(before));
+        assert_eq!(
+            incremental_plan.previous_resolver_identity,
+            Some(resolver_a)
+        );
+
+        // Another writer replaces content `before` with resolver B's graph.
+        let swap_plan = store
+            .plan_workspace_import_graph_refresh(
+                &workspace_id,
+                &before,
+                &resolver_b,
+                &before_sources,
+            )
+            .expect("plan resolver swap for content before");
+        assert!(swap_plan.full_rebuild);
+        assert!(
+            store
+                .publish_workspace_import_graph_refresh(
+                    &workspace_id,
+                    &before,
+                    &resolver_b,
+                    &swap_plan,
+                    before_sources.len(),
+                    &before_sources,
+                    &[edge("src/client.rs", "src/inc.rs", &["src/inc.rs"])],
+                    &[],
+                )
+                .expect("publish resolver B graph")
+        );
+
+        assert!(
+            !store
+                .publish_workspace_import_graph_refresh(
+                    &workspace_id,
+                    &after,
+                    &resolver_a,
+                    &incremental_plan,
+                    after_sources.len(),
+                    &after_sources,
+                    &[],
+                    &[],
+                )
+                .expect("stale-resolver incremental publish must fail CAS"),
+            "incremental publish must refuse to stamp resolver A over resolver B's untouched edges"
+        );
+        assert!(
+            store
+                .read_workspace_import_graph_with_resolver_for_test(
+                    &workspace_id,
+                    &after,
+                    &resolver_a,
+                    WorkspaceImportDirection::Forward,
+                    &["src/client.rs".to_owned()],
+                    10,
+                )
+                .expect("read after refused publish")
+                .is_none()
+        );
+
+        // Even if resolver B advances to `after`, resolver A must not treat
+        // `(after, resolver_b)` as already current for `(after, resolver_a)`.
+        let b_after_plan = store
+            .plan_workspace_import_graph_refresh(&workspace_id, &after, &resolver_b, &after_sources)
+            .expect("plan resolver B refresh to after");
+        assert!(
+            store
+                .publish_workspace_import_graph_refresh(
+                    &workspace_id,
+                    &after,
+                    &resolver_b,
+                    &b_after_plan,
+                    after_sources.len(),
+                    &after_sources,
+                    &[],
+                    &[],
+                )
+                .expect("publish resolver B after graph")
+        );
+        assert!(
+            !store
+                .advance_workspace_import_graph_identity(
+                    &workspace_id,
+                    &after,
+                    &resolver_a,
+                    &incremental_plan,
+                    &after_sources,
+                )
+                .expect("identity advance must require matching resolver"),
+            "identity-only advance must not treat another resolver's graph at `after` as current"
+        );
+        assert!(
+            !store
+                .publish_workspace_import_graph_refresh(
+                    &workspace_id,
+                    &after,
+                    &resolver_a,
+                    &incremental_plan,
+                    after_sources.len(),
+                    &after_sources,
+                    &[],
+                    &[],
+                )
+                .expect("publish must require matching resolver for already_current"),
+            "publish CAS must not treat another resolver's graph at `after` as already current"
         );
     }
 
@@ -2360,9 +2738,10 @@ mod tests {
             .expect("publish incremental refresh");
 
         let changed = store
-            .read_workspace_import_graph(
+            .read_workspace_import_graph_with_resolver_for_test(
                 &workspace_id,
                 &after,
+                &resolver,
                 WorkspaceImportDirection::Reverse,
                 &["src/leaf.rs".to_owned()],
                 10,
@@ -2377,9 +2756,10 @@ mod tests {
             ]
         );
         let carried = store
-            .read_workspace_import_graph(
+            .read_workspace_import_graph_with_resolver_for_test(
                 &workspace_id,
                 &after,
+                &resolver,
                 WorkspaceImportDirection::Forward,
                 &["src/other.rs".to_owned()],
                 10,
@@ -2391,9 +2771,10 @@ mod tests {
             vec![("src/other.rs".to_owned(), "src/origin.rs".to_owned())]
         );
         let client_edges = store
-            .read_workspace_import_graph(
+            .read_workspace_import_graph_with_resolver_for_test(
                 &workspace_id,
                 &after,
+                &resolver,
                 WorkspaceImportDirection::Forward,
                 &["src/client.rs".to_owned()],
                 10,
@@ -2501,9 +2882,10 @@ mod tests {
             )
             .expect("publish incremental mixed-language rebuild");
         let carried_python_edge = store
-            .read_workspace_import_graph(
+            .read_workspace_import_graph_with_resolver_for_test(
                 &workspace_id,
                 &after_rust_edit,
+                &resolver,
                 WorkspaceImportDirection::Forward,
                 &["python/app.py".to_owned()],
                 10,
@@ -2515,9 +2897,10 @@ mod tests {
             vec![("python/app.py".to_owned(), "python/helper.py".to_owned())]
         );
         let carried_rust_edge = store
-            .read_workspace_import_graph(
+            .read_workspace_import_graph_with_resolver_for_test(
                 &workspace_id,
                 &after_rust_edit,
+                &resolver,
                 WorkspaceImportDirection::Forward,
                 &["src/client.rs".to_owned()],
                 10,
@@ -2693,9 +3076,10 @@ mod tests {
         assert_eq!(remaining_target_facts, 0);
         drop(connection);
         let remaining_edges = store
-            .read_workspace_import_graph(
+            .read_workspace_import_graph_with_resolver_for_test(
                 &workspace_id,
                 &after_identity,
+                &resolver,
                 WorkspaceImportDirection::Forward,
                 &["src/client.rs".to_owned()],
                 10,
@@ -3169,6 +3553,171 @@ mod tests {
                 "{statistics}: import-graph triggers add hidden DML"
             );
         }
+    }
+
+    #[test]
+    fn read_workspace_import_graph_checks_epoch_in_the_same_snapshot() {
+        let store = std::sync::Arc::new(
+            AnalyzerStore::open_ephemeral().expect("open import graph snapshot store"),
+        );
+        let workspace_id = WorkspaceId::for_session();
+        let config_debug = "config-14948";
+        let languages = vec!["python".to_owned()];
+        store
+            .conn
+            .execute(|connection| {
+                connection.execute(
+                    "INSERT INTO analysis_epochs(lang, epoch, generation)
+                     VALUES ('python', 'epoch-1', 1)",
+                    [],
+                )?;
+                Ok::<_, StoreError>(())
+            })
+            .expect("seed initial python epoch");
+
+        let old_resolver = store
+            .workspace_import_resolver_identity(config_debug.to_owned(), &languages)
+            .expect("compute initial resolver identity");
+        let target_content = [71_u8; 32];
+        let parked_content = [72_u8; 32];
+        let sources = [
+            source_with_module("src/client.py", 1, "client"),
+            source_with_module("src/target.py", 2, "target"),
+        ];
+        let edges = [WorkspaceImportGraphEdge {
+            importer_path: "src/client.py".to_owned(),
+            import_ordinal: 0,
+            target_path: "src/target.py".to_owned(),
+            provenance_json: "[]".to_owned(),
+            route_dependencies: Vec::new(),
+        }];
+        let plan = store
+            .plan_workspace_import_graph_refresh(
+                &workspace_id,
+                &parked_content,
+                &old_resolver,
+                &sources,
+            )
+            .expect("plan parked import graph");
+        assert!(
+            store
+                .publish_workspace_import_graph_refresh(
+                    &workspace_id,
+                    &parked_content,
+                    &old_resolver,
+                    &plan,
+                    sources.len(),
+                    &sources,
+                    &edges,
+                    &[],
+                )
+                .expect("publish parked import graph")
+        );
+
+        // At T0, the epoch is epoch-1 and no manifest exists for target_content.
+        // Between reading analysis_epochs and reading workspace_import_graphs, a
+        // concurrent writer publishes (target_content, old_resolver) and rotates
+        // analysis_epochs to epoch-2 in T1. A single-snapshot read must return None.
+        let hook_store = store.clone();
+        let hook_workspace_id = workspace_id.as_str().to_owned();
+        store.set_after_import_resolver_identity_read_hook_for_test(move || {
+            hook_store
+                .conn
+                .execute(move |connection| {
+                    let tx = connection.transaction()?;
+                    tx.execute(
+                        "UPDATE workspace_import_graphs
+                         SET content_identity = ?1
+                         WHERE workspace_id = ?2",
+                        params![target_content.as_slice(), hook_workspace_id],
+                    )?;
+                    tx.execute(
+                        "UPDATE analysis_epochs
+                         SET epoch = 'epoch-2', generation = 2
+                         WHERE lang = 'python'",
+                        [],
+                    )?;
+                    tx.commit()?;
+                    Ok::<_, StoreError>(())
+                })
+                .expect("commit T1 manifest + epoch rotation");
+        });
+
+        let racing = store
+            .read_workspace_import_graph(
+                &workspace_id,
+                &target_content,
+                config_debug,
+                &languages,
+                WorkspaceImportDirection::Forward,
+                &["src/client.py".to_owned()],
+                10,
+            )
+            .expect("racing snapshot read");
+        assert!(
+            racing.is_none(),
+            "single-snapshot read must not combine T0 epoch with T1 manifest: {racing:?}"
+        );
+
+        // Subsequent read starts at T1 (epoch-2) and rejects the epoch-1 manifest.
+        let _ = store.take_import_graph_resolver_checks_for_test();
+        let post_rotation = store
+            .read_workspace_import_graph(
+                &workspace_id,
+                &target_content,
+                config_debug,
+                &languages,
+                WorkspaceImportDirection::Forward,
+                &["src/client.py".to_owned()],
+                10,
+            )
+            .expect("post-rotation read");
+        assert!(post_rotation.is_none());
+        assert_eq!(store.take_import_graph_resolver_checks_for_test(), (1, 1));
+
+        // Republishing under the new epoch makes the read hit again.
+        let new_resolver = store
+            .workspace_import_resolver_identity(config_debug.to_owned(), &languages)
+            .expect("compute rotated resolver identity");
+        assert_ne!(new_resolver, old_resolver);
+        let refresh_plan = store
+            .plan_workspace_import_graph_refresh(
+                &workspace_id,
+                &target_content,
+                &new_resolver,
+                &sources,
+            )
+            .expect("plan rotated-epoch refresh");
+        assert!(
+            store
+                .publish_workspace_import_graph_refresh(
+                    &workspace_id,
+                    &target_content,
+                    &new_resolver,
+                    &refresh_plan,
+                    sources.len(),
+                    &sources,
+                    &edges,
+                    &[],
+                )
+                .expect("publish rotated-epoch graph")
+        );
+        let hit = store
+            .read_workspace_import_graph(
+                &workspace_id,
+                &target_content,
+                config_debug,
+                &languages,
+                WorkspaceImportDirection::Forward,
+                &["src/client.py".to_owned()],
+                10,
+            )
+            .expect("republished read")
+            .expect("republished graph must hit");
+        assert_eq!(
+            hit.edges,
+            vec![("src/client.py".to_owned(), "src/target.py".to_owned())]
+        );
     }
 }
 

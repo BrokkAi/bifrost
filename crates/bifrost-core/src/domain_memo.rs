@@ -340,6 +340,18 @@ where
     pub fn insert(&self, key: K, value: V) -> BudgetedValue<V> {
         self.0.insert(key, value)
     }
+    /// Discard a cached value whose admission could not be restored.
+    pub fn invalidate(&self, key: &K) {
+        self.0.region.invalidate(key);
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn keys_for_test(&self) -> Vec<K> {
+        self.0.region.region().keys_for_test()
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn evict_all_for_test(&self) {
+        self.0.region.region().evict_all_for_test();
+    }
     /// Build a missing value once per key, replaying it for every follower.
     /// The initializer must not depend on a rayon worker: waiters can include
     /// every worker in that pool. Failures and cancellation are never retained.

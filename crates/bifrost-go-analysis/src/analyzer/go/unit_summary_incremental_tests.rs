@@ -471,10 +471,16 @@ fn go_summary_discovery_output_change_forces_full_reconciliation() {
         };
     let (before, profile) = publish(&go, canonical.clone());
     let snapshot = go.selected_snapshot_for_test().unwrap();
+    let incarnation = go
+        .inner
+        .analyzer_store()
+        .capture_workspace_projection_incarnation(&snapshot)
+        .unwrap();
     let initial = go
         .reconcile_discovered_unit_summaries(
             go.inner.analyzer_store(),
             &snapshot,
+            incarnation,
             before.context_id,
             profile,
             None,
@@ -490,6 +496,7 @@ fn go_summary_discovery_output_change_forces_full_reconciliation() {
         .reconcile_discovered_unit_summaries(
             go.inner.analyzer_store(),
             &snapshot,
+            incarnation,
             before.context_id,
             profile,
             Some(before.context_id),
@@ -513,6 +520,7 @@ fn go_summary_discovery_output_change_forces_full_reconciliation() {
         .reconcile_discovered_unit_summaries(
             go.inner.analyzer_store(),
             &snapshot,
+            incarnation,
             after.context_id,
             profile,
             Some(before.context_id),
@@ -526,10 +534,17 @@ fn go_summary_discovery_output_change_forces_full_reconciliation() {
     );
     let fresh = GoAnalyzer::new(project.project_dyn());
     let (fresh_context, _) = publish(&fresh, canonical);
+    let fresh_snapshot = fresh.selected_snapshot_for_test().unwrap();
+    let fresh_incarnation = fresh
+        .inner
+        .analyzer_store()
+        .capture_workspace_projection_incarnation(&fresh_snapshot)
+        .unwrap();
     fresh
         .reconcile_discovered_unit_summaries(
             fresh.inner.analyzer_store(),
-            &fresh.selected_snapshot_for_test().unwrap(),
+            &fresh_snapshot,
+            fresh_incarnation,
             fresh_context.context_id,
             profile,
             None,

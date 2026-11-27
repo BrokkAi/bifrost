@@ -13,7 +13,7 @@ use std::sync::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct OverlayIdentity(u64);
+pub(crate) struct OverlayIdentity(u64);
 impl OverlayIdentity {
     pub(super) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -31,7 +31,7 @@ struct Key {
     overlay: OverlayIdentity,
     // Unscoped discovery can consult the live JVM request owner as well as
     // activation-owned Rust rows. Bind before every lookup, including a hit.
-    reader: Option<crate::analyzer::store::model_catalog::ReaderBinding>,
+    reader: Option<brokk_bifrost_store_api::model_catalog::ReaderBinding>,
     name: String,
 }
 
@@ -147,7 +147,7 @@ mod tests {
         }
         assert_eq!(fills.get(), 12);
         let mut changed_reader = key(&model, "m0");
-        changed_reader.reader = Some(crate::analyzer::store::model_catalog::ReaderBinding(
+        changed_reader.reader = Some(brokk_bifrost_store_api::model_catalog::ReaderBinding(
             [1; 32],
         ));
         assert!(

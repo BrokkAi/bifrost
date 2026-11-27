@@ -153,7 +153,7 @@ function make(?PackageAlias $value): Child { return new Child(); }
             .unwrap();
         store
         .conn
-        .execute(|conn| {
+        .execute_fixture(|conn| {
             assert!(
                 conn.execute("UPDATE source_php_contexts SET namespace = namespace", [])
                     .is_err()
@@ -380,7 +380,7 @@ function make(?PackageAlias $value): Child { return new Child(); }
                 .declarations
                 .is_empty()
         );
-        store.conn.execute(|conn| {
+        store.conn.execute_fixture(|conn| {
         conn.execute("UPDATE blob_meta SET is_complete = 0", [])?;
         assert!(conn.execute("UPDATE blob_meta SET php_source_version = NULL", []).is_err());
         conn.execute("UPDATE blob_meta SET is_complete = 1", [])?;
@@ -428,7 +428,7 @@ function make(?PackageAlias $value): Child { return new Child(); }
             .unwrap();
         brokk_bifrost_analysis::analyzer::store::source_facts::assert_reader_rejects_tampering(
             || {
-                store.conn.execute(|conn| {
+                store.conn.execute_fixture(|conn| {
                     conn.execute_batch(
                         "DROP TRIGGER source_php_manifests_no_update_after_seal;
                      UPDATE source_php_manifests SET payload_bytes = payload_bytes + 1;",

@@ -116,15 +116,13 @@ impl RustExternalEvidence for RetainedRustDependencies {
         // Where no discovery has run, nothing is retained and
         // `ExternalUnknown` is the honest answer.
         //
-        // A Rust crate name carries no dots, so `declares_module_path` is an
-        // exact match against the package and crate identities discovery
-        // recorded. A dependency Cargo renames is declared under its real
-        // package name rather than the source spelling, so a renamed crate no
-        // pack indexed reads as unknown rather than declared. That errs toward
-        // less evidence, which can only suppress, never accuse.
-        let declared = self.discovery.as_ref().is_some_and(|evidence| {
-            evidence.truncated() || evidence.declares_module_path(crate_name)
-        });
+        // The shared classifier extracts the canonical crate root. Cargo
+        // declaration aliases survive strict activation filtering as boundary
+        // evidence, including renamed and unlocked dependencies (#13869).
+        let declared = self
+            .discovery
+            .as_ref()
+            .is_some_and(|evidence| super::is_declared_crate_path(evidence, crate_name));
         if declared {
             BoundaryStatus::ExternalDeclaredUnindexed
         } else {

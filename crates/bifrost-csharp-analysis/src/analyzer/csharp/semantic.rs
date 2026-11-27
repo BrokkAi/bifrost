@@ -9321,15 +9321,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     ) -> Result<(), CSharpLoweringError> {
         // Only the invoke point names the call's structural fact, so the
         // call selects exactly one point.
-        let invoke_mapping = self.session.add_node_mapping_with_ast_identity(
+        let invoke = self.session.add_node_point_with_ast_identity(
             builder,
             node,
+            Vec::new(),
             self.structural_node_index
                 .and_then(|index| index.identity(node)),
         )?;
-        let invoke = self
-            .session
-            .add_point(builder, invoke_mapping, Vec::new())?;
         let normal = self.session.add_node_point(builder, node, Vec::new())?;
         let exceptional = self.session.add_node_point(builder, node, Vec::new())?;
         let function = node.child_by_field_name("function");

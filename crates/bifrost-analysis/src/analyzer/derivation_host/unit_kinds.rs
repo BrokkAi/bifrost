@@ -7,7 +7,7 @@ use brokk_bifrost_semantic::analyzer::semantic::derivation::{
     Computed, DerivationAuthority, DerivationFrame, DerivationKind, DerivationKindId,
     DerivationQuestion, DerivationRevision, ReuseValidity, UnavailableCause, Verification,
 };
-use brokk_bifrost_store::analyzer::store::unit_summaries::UnitLive;
+use brokk_bifrost_store_api::unit_summary::UnitLive;
 
 /// The host supplies reads against the selected reader and snapshot for each demand.
 /// #9737 M3 G: open a RecomputeOnCurrency attribution scope at these SQL calls

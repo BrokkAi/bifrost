@@ -5,12 +5,12 @@
 -- is a type scope, ?7 callable-reference site kind, ?8-?12 macro/expression gap
 -- origins, ?13 target key, ?14 malformed-syntax gap origin.
 INSERT INTO temp.selected_rust_reverse_gap_sites(target_key,host,blob_id,site)
-WITH RECURSIVE target_scope(topology_id,crate_key,summary_id) AS (
-  SELECT placement.topology_id,placement.unit_key,placement.summary_id
+WITH RECURSIVE target_scope(summary_id,crate_key) AS (
+  SELECT placement.summary_id,placement.unit_key
   FROM temp.selected_rust_container_placements AS placement
   WHERE placement.mount_ordinal=?1
   UNION
-  SELECT importer.topology_id,importer.unit_key,importer.summary_id
+  SELECT importer.summary_id,importer.unit_key
   FROM target_scope AS target
   JOIN main.resolution_unit_summary_dependencies AS dependency
     INDEXED BY resolution_unit_summary_dependencies_unit
@@ -19,22 +19,20 @@ WITH RECURSIVE target_scope(topology_id,crate_key,summary_id) AS (
   JOIN selected_rust_unit_summaries AS importer
     ON importer.summary_id=dependency.summary_id
 ),
-target_hosts(host,topology_id,blob_id,summary_id) AS (
-  SELECT DISTINCT placement.mount_ordinal,placement.topology_id,placement.blob_id,placement.summary_id
+target_hosts(host,summary_id,blob_id) AS (
+  SELECT DISTINCT placement.mount_ordinal,placement.summary_id,placement.blob_id
   FROM target_scope AS scope
-  -- Seek every selected summary of this topology before expanding placements.
-  -- The reached summary alone need not cover all selected owners of the topology.
+  -- Seek the selected publication before expanding its placements.
   CROSS JOIN selected_rust_unit_summaries AS host_owner
-    INDEXED BY selected_rust_unit_summaries_topology
-    ON host_owner.topology_id=scope.topology_id
+    INDEXED BY selected_rust_unit_summaries_summary
+    ON host_owner.summary_id=scope.summary_id
   CROSS JOIN temp.selected_rust_container_placements AS placement
     ON placement.summary_id=host_owner.summary_id
-   AND placement.topology_id=scope.topology_id
   CROSS JOIN temp.selected_resolution_scope_mounts AS selected
     ON selected.mount_ordinal=placement.mount_ordinal
   WHERE ?3=0 OR placement.mount_ordinal IN (SELECT value FROM json_each(?4))
   UNION
-  SELECT DISTINCT mount.mount_ordinal,NULL,mount.blob_id,NULL
+  SELECT DISTINCT mount.mount_ordinal,NULL,mount.blob_id
   FROM json_each(?4) AS fragment
   JOIN temp.selected_resolution_scope_mounts AS selected
     ON selected.mount_ordinal=fragment.value
@@ -49,7 +47,7 @@ target_name_closure(host,name,namespace) AS (
   WHERE seed.value->>2 IS NULL OR EXISTS (
     SELECT 1 FROM temp.selected_rust_container_placements AS placement
     WHERE placement.mount_ordinal=host.host
-      AND placement.topology_id=seed.value->>2
+      AND placement.summary_id=seed.value->>2
       AND placement.container_path=seed.value->>3
   )
   UNION
@@ -77,7 +75,7 @@ target_name_closure(host,name,namespace) AS (
        AND bound.import_id=imported.source_import_id
        AND bound.route_ordinal=imported.ordinal
       WHERE placement.mount_ordinal=host.host
-        AND placement.topology_id=host.topology_id
+        AND placement.summary_id=host.summary_id
         AND placement.blob_id=host.blob_id
         AND ((names.namespace='type' AND bound.namespace='type')
           OR (names.namespace='macro' AND bound.namespace='macro')
@@ -103,7 +101,7 @@ target_name_closure(host,name,namespace) AS (
        AND bound.import_id=imported.source_import_id
        AND bound.route_ordinal=imported.ordinal
       WHERE placement.mount_ordinal=host.host
-        AND placement.topology_id=host.topology_id
+        AND placement.summary_id=host.summary_id
         AND placement.blob_id=host.blob_id
         AND ((names.namespace='type' AND bound.namespace='type')
           OR (names.namespace='macro' AND bound.namespace='macro')
@@ -133,7 +131,7 @@ target_name_closure(host,name,namespace) AS (
        AND bound.import_id=imported.source_import_id
        AND bound.route_ordinal=imported.ordinal
       WHERE placement.mount_ordinal=host.host
-        AND placement.topology_id=host.topology_id
+        AND placement.summary_id=host.summary_id
         AND placement.blob_id=host.blob_id
         AND ((names.namespace='type' AND bound.namespace='type')
           OR (names.namespace='macro' AND bound.namespace='macro')
@@ -160,7 +158,7 @@ target_name_closure(host,name,namespace) AS (
        AND bound.import_id=imported.source_import_id
        AND bound.route_ordinal=imported.ordinal
       WHERE placement.mount_ordinal=host.host
-        AND placement.topology_id=host.topology_id
+        AND placement.summary_id=host.summary_id
         AND placement.blob_id=host.blob_id
         AND ((names.namespace='type' AND bound.namespace='type')
           OR (names.namespace='macro' AND bound.namespace='macro')

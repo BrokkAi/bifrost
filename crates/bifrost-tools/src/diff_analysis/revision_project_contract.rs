@@ -411,7 +411,7 @@ fn symbol_only_worktree_image_lists_only_selected_paths_and_has_no_stamp() {
         resolution,
         Err(RevisionImageBuildError::SymbolOnlyWorktreeCannotResolve)
     ));
-    let calls = build_revision_analyzer(
+    let calls = build_revision_analyzer_with_budget(
         &image,
         None,
         &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),

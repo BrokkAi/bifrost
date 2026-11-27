@@ -11,40 +11,17 @@
 use crate::analyzer::csharp::CSharpAnalyzer;
 use crate::analyzer::csharp::external::CSharpExternalTypeLookup;
 use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
-use brokk_bifrost_core::analyzer::model::{CodeUnit, ProjectFile};
+use brokk_bifrost_core::analyzer::model::ProjectFile;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use brokk_bifrost_csharp::graph::resolver::attribute_type_candidates_of_name;
 use brokk_bifrost_csharp::graph_support::CSharpLookupContext;
 use brokk_bifrost_csharp::syntax::csharp_attribute_type_names;
 use tree_sitter::Node;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CSharpAttributeTypeStatus {
-    Resolved,
-    Ambiguous,
-    Incomplete,
-    Unsupported,
-}
-
-#[derive(Debug, Clone)]
-pub struct CSharpAttributeTypeResolution {
-    pub status: CSharpAttributeTypeStatus,
-    pub fq_name: Option<String>,
-    /// The workspace declaration, when the attribute class is in source.
-    pub source_declaration: Option<CodeUnit>,
-    pub reason: Option<String>,
-}
-
-impl CSharpAttributeTypeResolution {
-    fn gap(status: CSharpAttributeTypeStatus, reason: impl Into<String>) -> Self {
-        Self {
-            status,
-            fq_name: None,
-            source_declaration: None,
-            reason: Some(reason.into()),
-        }
-    }
-}
+pub use brokk_bifrost_analysis::analyzer::i_analyzer::{
+    AttributeTypeResolution as CSharpAttributeTypeResolution,
+    AttributeTypeStatus as CSharpAttributeTypeStatus,
+};
 
 /// Resolve the attribute class an `attribute` node applies.
 pub fn resolve_csharp_attribute_type(

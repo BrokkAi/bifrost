@@ -73,7 +73,9 @@ pub use ir::{
     UNATTRIBUTED_TIER_LABEL, ValueFlowTraversal, WitnessTraversal, compile_path_glob,
     exact_path_globs, intersect_language_scopes,
 };
-pub use partition::{IntersectCut, PlanPartitioning, PlanWidenDetail};
+pub use partition::{
+    IntersectCut, PlanPartitioning, PlanWidenDetail, plan_covered_language_families,
+};
 pub use schema::{
     ALL_CODE_QUERY_EXECUTION_MODES, CallTraversalCompleteness, CodeQueryExecutionMode,
     ConfigurationFactsFilterField, QueryStepOp, QueryStepShape, RuntimeKeyKind,

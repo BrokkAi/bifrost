@@ -125,6 +125,13 @@ impl StagedImport {
             }
             tx.execute_batch(NONCE_GUARD_SQL)
                 .map_err(|error| format!("cache DB import nonce guard restore: {error}"))?;
+            // The source's collector does not own the new database. Preserve
+            // interrupted work as an expired claim and keep the cadence.
+            tx.execute(
+                "UPDATE cache_state SET gc_claim_until = 1 WHERE id = 1 AND gc_claim_until <> 0",
+                [],
+            )
+            .map_err(|error| format!("cache DB import GC claim reset: {error}"))?;
             verify_upgraded_store(&tx, &self.source)?;
             publication_lineage::require_publication_nonce(&tx)
                 .map_err(|error| error.to_string())?;

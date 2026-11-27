@@ -14,6 +14,16 @@
 
 #[cfg(test)]
 mod tests {
+    fn replay_in_query(
+        host: &brokk_bifrost_analysis::analyzer::derivation_host::AnalyzerDerivations,
+        analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+        kind: brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKindId,
+        question: &brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationQuestion,
+    ) -> brokk_bifrost_analysis::analyzer::derivation_host::ReplayResult {
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        host.replay(analyzer, kind, question)
+    }
+
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#9737: the route kinds were registered but their questions were not admitted by the persisted read codec"
@@ -33,7 +43,7 @@ mod tests {
         assert!(
             shapes
                 .iter()
-                .any(|shape| shape.id.0 == "derivation:rust_unit_routes:v1")
+                .any(|shape| shape.id.0 == "derivation:rust_unit_routes:v2")
         );
         for expected in shapes {
             let actual = PersistedDerivationFamily::of(expected.id.0)
@@ -718,6 +728,7 @@ path='src/repaired.rs'
             let (snapshots, _) = analyzer.analyzer_store().replace_configuration_input(
                 &previous.workspace_id,
                 &previous_snapshots,
+                &analyzer.analyzer_store().capture_workspace_projection_incarnations(&previous_snapshots).unwrap(),
                 &["rust".into()],
                 &generations,
                 WorkspaceConfigurationInput::new("pkg/Cargo.toml".into(),manifest.as_bytes().into()),
@@ -1083,7 +1094,8 @@ edition='2021'
         drop(_scope);
         drop(operation);
         assert_eq!(
-            host.replay(
+            replay_in_query(
+                host,
                 &analyzer,
                 OuterRouteWithUnpersistedChild::ID,
                 &OuterRouteWithUnpersistedChild::question(&key)
@@ -1176,7 +1188,7 @@ edition='2021'
         });
         let question = RefusingNestedRoute::question(&"src/lib.rs".to_string());
         assert_eq!(
-            host.replay(&analyzer, RefusingNestedRoute::ID, &question),
+            replay_in_query(host, &analyzer, RefusingNestedRoute::ID, &question),
             ReplayResult::Missing(ReplayMissing::Refused)
         );
     }
@@ -1220,26 +1232,31 @@ edition='2021'
             .expect("recorded derivation");
         let current = analyzer.inner.derivations().expect("derivation host");
         assert_eq!(
-            current.replay(&analyzer, kind, &question),
+            replay_in_query(current, &analyzer, kind, &question),
             ReplayResult::Identity(
                 brokk_bifrost_semantic::analyzer::semantic::derivation::OutputIdentity(identity)
             )
         );
         let fresh = AnalyzerDerivations::new(&RetentionBudget::for_test_capacity(16 * 1024 * 1024));
         assert_eq!(
-            fresh.replay(&analyzer, kind, &question),
+            replay_in_query(&fresh, &analyzer, kind, &question),
             ReplayResult::Identity(
                 brokk_bifrost_semantic::analyzer::semantic::derivation::OutputIdentity(identity)
             )
         );
         assert_eq!(
-            fresh.replay(&analyzer, DerivationKindId("unregistered"), &question),
+            replay_in_query(
+                &fresh,
+                &analyzer,
+                DerivationKindId("unregistered"),
+                &question
+            ),
             ReplayResult::Missing(ReplayMissing::InvalidQuestion)
         );
         let mut malformed = question.clone();
         malformed.name = Some("unexpected".into());
         assert_eq!(
-            fresh.replay(&analyzer, kind, &malformed),
+            replay_in_query(&fresh, &analyzer, kind, &malformed),
             ReplayResult::Missing(ReplayMissing::InvalidQuestion)
         );
         let snapshot = analyzer.inner.selected_workspace_snapshots()["rust"].clone();
@@ -1252,7 +1269,7 @@ edition='2021'
             brokk_bifrost_analysis::analyzer::derivation_host::read_frame::with_query_read_frame(
                 frame,
                 || panic!("replay must refuse before opening the frame"),
-                || fresh.replay(&analyzer, kind, &malformed),
+                || replay_in_query(&fresh, &analyzer, kind, &malformed),
             );
         assert_eq!(
             in_frame,
@@ -1283,7 +1300,7 @@ edition='2021'
             brokk_bifrost_analysis::analyzer::derivation_host::read_frame::with_operation_read_frame(
                 operation_identity,
                 &operation,
-                || fresh.replay(&analyzer, kind, &malformed),
+                || replay_in_query(&fresh, &analyzer, kind, &malformed),
             ).expect("operation frame"),
             ReplayResult::Missing(ReplayMissing::ActiveSelection)
         );
@@ -1291,7 +1308,7 @@ edition='2021'
 
         let tiny = AnalyzerDerivations::new(&RetentionBudget::for_test_capacity(1));
         assert_eq!(
-            tiny.replay(&analyzer, kind, &question),
+            replay_in_query(&tiny, &analyzer, kind, &question),
             ReplayResult::Missing(ReplayMissing::Refused)
         );
     }
@@ -1339,7 +1356,7 @@ edition='2021'
                     kind: LookupKind::Derivation(kind),
                     question: LookupQuestion::Derivation(question),
                     digest,
-                } if kind.0 == "derivation:rust_unit_routes:v1" => Some((kind, question, digest)),
+                } if kind.0 == "derivation:rust_unit_routes:v2" => Some((kind, question, digest)),
                 _ => None,
             })
             .expect("recorded derivation");
@@ -1348,7 +1365,18 @@ edition='2021'
         );
         let replay =
             AnalyzerDerivations::new(&RetentionBudget::for_test_capacity(16 * 1024 * 1024));
-        assert_eq!(replay.replay(&analyzer, kind, &question), expected);
+        assert_eq!(
+            replay_in_query(&replay, &analyzer, kind, &question),
+            expected
+        );
+        let retired = brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKindId(
+            "derivation:rust_unit_routes:v1",
+        );
+        use brokk_bifrost_analysis::analyzer::derivation_host::ReplayMissing;
+        assert_eq!(
+            replay_in_query(&replay, &analyzer, retired, &question),
+            ReplayResult::Missing(ReplayMissing::InvalidQuestion),
+        );
 
         write(
             other.root(),
@@ -1357,7 +1385,7 @@ edition='2021'
         );
         let analyzer = analyzer.update(&BTreeSet::from([other]));
         assert_eq!(
-            replay.replay(&analyzer, kind, &question),
+            replay_in_query(&replay, &analyzer, kind, &question),
             expected,
             "an unrelated crate body must preserve the route identity"
         );
@@ -1365,7 +1393,7 @@ edition='2021'
         write(app.root(), "app/src/missing.rs", "pub struct Found;\n");
         let added = fixture.file("app/src/missing.rs");
         let analyzer = analyzer.update(&BTreeSet::from([added]));
-        let resolved = replay.replay(&analyzer, kind, &question);
+        let resolved = replay_in_query(&replay, &analyzer, kind, &question);
         assert!(matches!(resolved, ReplayResult::Identity(_)));
         assert_ne!(
             resolved, expected,
@@ -1375,7 +1403,7 @@ edition='2021'
         write(app.root(), "app/src/lib.rs", "mod missing;\nmod extra;\n");
         write(app.root(), "app/src/extra.rs", "pub struct Extra;\n");
         let analyzer = analyzer.update(&BTreeSet::from([app, fixture.file("app/src/extra.rs")]));
-        let expanded = replay.replay(&analyzer, kind, &question);
+        let expanded = replay_in_query(&replay, &analyzer, kind, &question);
         assert!(matches!(expanded, ReplayResult::Identity(_)));
         assert_ne!(
             expanded, resolved,
@@ -1704,6 +1732,72 @@ edition='2021'
             assert!(capture.captured_read_incompleteness().is_empty());
         }
         assert!(analyzer.walk_caches.route_memo_hits() > 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14842: a byte-identical buffer prevented Rust route publication and replay"
+    )]
+    fn identical_overlay_routes_have_publishable_reads() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads;
+        use brokk_bifrost_analysis::analyzer::store::resolution_selection::take_selection_open_counts_for_test;
+        use brokk_bifrost_analysis::analyzer::{
+            ChangedFacts, LookupMemo, LookupReplayLimits, NoSummaryAnswers, ReadVerdict,
+            verify_read_set,
+        };
+        use brokk_bifrost_core::analyzer::project::OverlayProject;
+
+        let text = "pub fn probe() {}\n";
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='identical_routes'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", text)
+            .build();
+        let (workspace, _) = super::super::test_support::certified_analyzer(fixture.root());
+        let file = fixture.file("src/lib.rs");
+        let overlay = OverlayProject::new(fixture.project_dyn());
+        assert!(overlay.set(file.abs_path(), text.to_owned()));
+        let workspace = workspace.clone_with_project(std::sync::Arc::new(overlay.snapshot()));
+        let analyzer = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
+            super::super::RustAnalyzer,
+        >(workspace.analyzer())
+        .unwrap();
+        let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) = analyzer
+            .open_selected_rust_operation(&cancellation)
+            .outcome
+            .unwrap()
+        else {
+            panic!("selected Rust operation required");
+        };
+        take_selection_open_counts_for_test();
+        let (routes, reads) = capture_query_reads(analyzer, || {
+            let _frame = analyzer.retained_operation_read_frame(&operation).unwrap();
+            analyzer.file_routes(&file, None).unwrap()
+        });
+        assert_eq!(take_selection_open_counts_for_test(), (0, 0));
+        assert!(routes.is_complete());
+        assert_eq!(routes.target_roots(&file), vec![file]);
+        assert_eq!(reads.persistence_refusals(), 0, "{:?}", reads.keys());
+        let keys = reads
+            .publishable_keys()
+            .expect("identical overlay routes are persistable");
+        assert!(!keys.is_empty());
+        drop(operation);
+        assert_eq!(
+            verify_read_set(
+                &workspace,
+                &ChangedFacts::between(&workspace, &workspace),
+                &brokk_bifrost_analysis::test_support::read_ledger_test_inputs(),
+                &keys,
+                LookupReplayLimits::default(),
+                &NoSummaryAnswers,
+                &mut LookupMemo::new(),
+            ),
+            ReadVerdict::Unchanged,
+        );
     }
 
     #[test]

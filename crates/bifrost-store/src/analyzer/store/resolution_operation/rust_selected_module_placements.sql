@@ -31,7 +31,7 @@ CREATE INDEX IF NOT EXISTS temp.selected_rust_transient_placement_attributes_dec
 -- Both exclude the unplaced set.
 CREATE TEMP VIEW IF NOT EXISTS selected_rust_container_placements AS
  SELECT mount.mount_ordinal, mount.blob_id, scope.ordinal AS scope_ordinal,
-        scope.declaration_id AS module_declaration, owner.topology_id, owner.unit_key,
+        scope.declaration_id AS module_declaration, owner.unit_key,
         placement.summary_id, placement.member_ordinal,
         CASE placement.container_path WHEN '' THEN 'crate' ELSE placement.container_path END AS container_path,
         member.blob_id AS placement_blob
@@ -41,7 +41,7 @@ CREATE TEMP VIEW IF NOT EXISTS selected_rust_container_placements AS
  JOIN selected_rust_unit_summaries AS owner ON owner.summary_id=member.summary_id
  JOIN main.resolution_unit_summary_placements AS placement
    ON placement.summary_id=member.summary_id AND placement.member_ordinal=member.member_ordinal
- JOIN source_rust_module_scopes AS scope
+ JOIN main.source_rust_module_scopes AS scope
    ON scope.blob_id=mount.blob_id AND scope.ordinal IN (
     SELECT persisted.dense_id FROM temp.surface_dense AS persisted
     WHERE member.blob_id=mount.blob_id

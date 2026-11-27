@@ -100,14 +100,14 @@ mod tests {
         "derivation:rust_broad_file_units:v1",
         "derivation:rust_crate_name_units:v2",
         "derivation:rust_package_units:v1",
-        "derivation:rust_unit_routes:v1",
+        "derivation:rust_unit_routes:v2",
         "derivation:rust_target_reachability:v2",
         "derivation:rust_unit_package_rows:v1",
     ];
 
     const PRODUCTION_NESTED_KINDS: [&str; 4] = [
         "derivation:rust_selected_units_known:v1",
-        "derivation:rust_unit_inputs:v3",
+        "derivation:rust_unit_inputs:v4",
         "derivation:rust_unit_naming:v1",
         "derivation:rust_unit_dependents:v1",
     ];
@@ -414,6 +414,7 @@ mod tests {
                         seed_parse_variant: None,
                         key: key.clone(),
                         product_kind: "rows".into(),
+                        peak_tracked_bytes: None,
                         product: "{\"rows\":[]}".into(),
                         read_set_digest: *read_set_digest(reads).digest().as_bytes(),
                         reads: reads.clone(),
@@ -507,7 +508,7 @@ mod tests {
     #[brokk_bifrost_test_macros::hardwon(
         "40457c5a8974: RustUnitInputs token meaning changed without a version bump"
     )]
-    fn rust_unit_inputs_v3_persisted_validation() {
+    fn rust_unit_inputs_v4_persisted_validation() {
         use brokk_bifrost_analysis::analyzer::derivation_host::ReplayResult;
         use brokk_bifrost_semantic::analyzer::semantic::derivation::{
             DerivationKindId, DerivationQuestion,
@@ -525,7 +526,7 @@ mod tests {
         assert!(complete);
         let subject = route_reads.iter().find_map(|r| match r {
             ReadKey::Lookup { kind: LookupKind::Derivation(k), question: brokk_bifrost_analysis::analyzer::read_ledger::LookupQuestion::Derivation(q), .. }
-                if k.0 == "derivation:rust_unit_routes:v1" => q.subject,
+                if k.0 == "derivation:rust_unit_routes:v2" => q.subject,
             _ => None,
         }).expect("route unit");
         let question = DerivationQuestion {
@@ -549,10 +550,13 @@ mod tests {
                 .unwrap()
                 .derivations()
         }
-        let kind = DerivationKindId("derivation:rust_unit_inputs:v3");
-        let ReplayResult::Identity(identity) = host(&base).replay(base.analyzer(), kind, &question)
-        else {
-            panic!("v3 replay")
+        let kind = DerivationKindId("derivation:rust_unit_inputs:v4");
+        let replay_in_query = |workspace: &WorkspaceAnalyzer| {
+            let _scope = AnalyzerQueryScope::new(workspace.analyzer());
+            host(workspace).replay(workspace.analyzer(), kind, &question)
+        };
+        let ReplayResult::Identity(identity) = replay_in_query(&base) else {
+            panic!("v4 replay")
         };
         let read = ReadKey::Lookup {
             kind: LookupKind::Derivation(kind),
@@ -561,13 +565,14 @@ mod tests {
             ),
             digest: identity.0,
         };
-        let key = production_receipt_key("unit-inputs-v3");
+        let key = production_receipt_key("unit-inputs-v4");
         base.store()
             .unwrap()
             .publish_policy_units(vec![PolicyUnitRow {
                 seed_parse_variant: None,
                 key: key.clone(),
                 product_kind: "rows".into(),
+                peak_tracked_bytes: None,
                 product: "{\"rows\":[]}".into(),
                 read_set_digest: *read_set_digest(std::slice::from_ref(&read))
                     .digest()
@@ -604,6 +609,7 @@ mod tests {
         for retired in [
             "derivation:rust_unit_inputs:v1",
             "derivation:rust_unit_inputs:v2",
+            "derivation:rust_unit_inputs:v3",
         ] {
             let old = ReadKey::Lookup {
                 kind: LookupKind::Derivation(DerivationKindId(retired)),
@@ -619,6 +625,7 @@ mod tests {
                     seed_parse_variant: None,
                     key: old_key.clone(),
                     product_kind: "rows".into(),
+                    peak_tracked_bytes: None,
                     product: "{\"rows\":[]}".into(),
                     read_set_digest: *read_set_digest(std::slice::from_ref(&old))
                         .digest()
@@ -643,12 +650,9 @@ mod tests {
                 0
             );
         }
-        // A consumer whose historical ledger misses must recompute with v3.
+        // A consumer whose historical ledger misses must recompute with v4.
         let before = host(&head).counters(kind).recomputed;
-        assert_eq!(
-            host(&head).replay(head.analyzer(), kind, &question),
-            ReplayResult::Identity(identity)
-        );
+        assert_eq!(replay_in_query(&head), ReplayResult::Identity(identity));
         assert_eq!(host(&head).counters(kind).recomputed - before, 1);
         assert_eq!(
             host(&head)
@@ -688,6 +692,640 @@ mod tests {
             verify(&base, &edited, &loaded.reads),
             ReadVerdict::Unchanged,
             "manifest OID conservatively invalidates"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14240: a detached owner lookup invalidated policy reads after an unrelated body edit"
+    )]
+    fn detached_owner_edit_replay_matches_cold() {
+        use brokk_bifrost_analysis::analyzer::read_ledger::LookupQuestion;
+        use brokk_bifrost_core::attribution::{
+            StatementObserver, attribution_position_for_test, observe_statements,
+        };
+        use brokk_bifrost_core::gitblob::ParseVariant;
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKindId;
+        use std::collections::BTreeSet;
+        use std::sync::Mutex;
+
+        const OWNER: DerivationKindId = DerivationKindId("derivation:rust_detached_file_units:v2");
+        const ROOT: &str = "src/lib.rs";
+        const PARENT: &str = "src/branch.rs";
+        const SUBJECT: &str = "src/branch/leaf.rs";
+        const SIBLING: &str = "src/branch/side.rs";
+        const PARENT_SOURCE: &str = "mod leaf;\nmod side;\n";
+        const SUBJECT_SOURCE: &str = "pub fn leaf() {}\n";
+
+        let project = InlineTestProject::new()
+            .file(ROOT, "mod branch;\n")
+            .file(PARENT, PARENT_SOURCE)
+            .file(SUBJECT, SUBJECT_SOURCE)
+            .file(SIBLING, "pub fn side() {}\n")
+            .build();
+        let record = |analyzer: &WorkspaceAnalyzer| {
+            let rust = brokk_bifrost_analysis::analyzer::resolve_analyzer::<RustAnalyzer>(
+                analyzer.analyzer(),
+            )
+            .expect("Rust delegate");
+            let ledger = Arc::new(ReadLedger::new());
+            let file = project.file(SUBJECT);
+            let routes = {
+                let _scope =
+                    AnalyzerQueryScope::with_read_ledger(analyzer.analyzer(), ledger.clone());
+                rust.file_routes(&file, None).expect("selected file routes")
+            };
+            let (owners, complete) = routes.detached_owners();
+            let owners = owners
+                .iter()
+                .map(|(root, active)| {
+                    (
+                        brokk_bifrost_core::path_utils::rel_path_string(root),
+                        *active,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut reads = ledger.keys();
+            let owner = reads
+                .iter()
+                .find(|read| {
+                    matches!(read,
+                        ReadKey::Lookup { kind: LookupKind::Derivation(OWNER),
+                            question: LookupQuestion::Derivation(q), .. }
+                            if q.rel_path.as_deref() == Some(SUBJECT)
+                    )
+                })
+                .expect("recorded detached owner question")
+                .clone();
+            assert!(
+                !reads.iter().any(|read| matches!(read,
+                    ReadKey::Lookup { kind: LookupKind::Derivation(kind), .. }
+                        if kind.0.starts_with("derivation:rust_unit_routes:")
+                            || kind.0.starts_with("derivation:rust_unit_inputs:")
+                )),
+                "{reads:#?}"
+            );
+
+            // A policy that also reads the subject's contents carries the file
+            // read alongside the routing question.
+            let file_read = match std::fs::read(project.root().join(SUBJECT)) {
+                Ok(bytes) => ReadKey::file(
+                    Language::Rust,
+                    SUBJECT,
+                    git2::Oid::hash_object(git2::ObjectType::Blob, &bytes).unwrap(),
+                    ParseVariant::Empty,
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    ReadKey::path_absent(Language::Rust, SUBJECT)
+                }
+                Err(error) => panic!("read {SUBJECT}: {error}"),
+            };
+            reads.push(file_read);
+            ((owners, complete), owner, reads)
+        };
+        #[derive(Default)]
+        struct SqlCounts {
+            total: usize,
+            path: usize,
+            unit_inputs: usize,
+            unit_routes: usize,
+            unit_facts: usize,
+        }
+        struct SqlCensus(Mutex<SqlCounts>);
+        impl StatementObserver for SqlCensus {
+            fn statement(&self, sql: &str) {
+                let mut counts = self.0.lock().unwrap();
+                counts.total += 1;
+                match attribution_position_for_test().0 {
+                    Some("rust_detached_file_units") => counts.path += 1,
+                    Some("rust_unit_inputs") => counts.unit_inputs += 1,
+                    Some("rust_unit_routes") => counts.unit_routes += 1,
+                    _ => {}
+                }
+                if sql.contains("FROM rust_published_fact_blobs AS keys")
+                    && (sql.contains("JOIN rust_module_") || sql.contains("JOIN rust_item_macros"))
+                {
+                    counts.unit_facts += 1;
+                }
+            }
+        }
+        fn trace<T>(label: &str, arm: &str, run: impl FnOnce() -> T) -> T {
+            // Replaying a policy read can open its own readers. Observe the
+            // request across connections rather than tracing an idle reader.
+            let census = Arc::new(SqlCensus(Mutex::new(SqlCounts::default())));
+            let result = {
+                let _observer = observe_statements(census.clone());
+                run()
+            };
+            let counts = census.0.lock().unwrap();
+            assert!(counts.total > 0, "{label} {arm} executed no observed SQL");
+            eprintln!(
+                "{label} {arm}: path={SUBJECT} total={} path_scope={} unit_input_scope={} unit_route_scope={} unit_fact_statements={}",
+                counts.total,
+                counts.path,
+                counts.unit_inputs,
+                counts.unit_routes,
+                counts.unit_facts,
+            );
+            result
+        }
+
+        let mut base = listed_analyzer(&project);
+        let (mut answer, mut owner, mut reads) = record(&base);
+        assert!(
+            answer
+                .0
+                .iter()
+                .any(|(root, active)| root == ROOT && *active)
+        );
+        for (label, path, content, owner_same, unit_same) in [
+            (
+                "sibling body",
+                SIBLING,
+                Some("pub fn side() { let _x = 1; }\n"),
+                true,
+                true,
+            ),
+            (
+                "sibling path edge",
+                SIBLING,
+                Some("#[path = \"leaf.rs\"] mod alternate;\npub fn side() {}\n"),
+                false,
+                false,
+            ),
+            (
+                "remove sibling path edge",
+                SIBLING,
+                Some("pub fn side() {}\n"),
+                false,
+                false,
+            ),
+            (
+                "parent module edge",
+                PARENT,
+                Some("mod side;\n"),
+                false,
+                false,
+            ),
+            (
+                "restore module edge",
+                PARENT,
+                Some(PARENT_SOURCE),
+                false,
+                false,
+            ),
+            ("remove child", SUBJECT, None, false, false),
+            ("add child", SUBJECT, Some(SUBJECT_SOURCE), false, false),
+            (
+                "root module edge",
+                ROOT,
+                Some("pub fn detached_root() {}\n"),
+                false,
+                false,
+            ),
+            (
+                "consulted file",
+                SUBJECT,
+                Some("pub fn leaf() { let _x = 1; }\n"),
+                true,
+                false,
+            ),
+        ] {
+            let physical = project.root().join(path);
+            match content {
+                Some(content) => std::fs::write(physical, content).unwrap(),
+                None => std::fs::remove_file(physical).unwrap(),
+            }
+            let head = base.update(&BTreeSet::from([project.file(path)]));
+            trace(label, "warm", || {
+                assert_eq!(
+                    verify(&base, &head, &reads) == ReadVerdict::Unchanged,
+                    unit_same,
+                    "{label}",
+                );
+            });
+            let cold = listed_analyzer(&project);
+            let (fresh_answer, fresh_owner, _) = trace(label, "cold", || record(&cold));
+            let (head_answer, head_owner, head_reads) = record(&head);
+            assert_eq!(head_answer, fresh_answer, "{label}");
+            assert_eq!(head_owner, fresh_owner, "{label}");
+            assert_eq!(
+                owner == head_owner,
+                owner_same,
+                "{label}: {answer:?} -> {head_answer:?}"
+            );
+
+            base = head;
+            answer = head_answer;
+            owner = head_owner;
+            reads = head_reads;
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15449: retained positive local glob answers and both selected-unit children must survive cold policy replay"
+    )]
+    fn rust_local_glob_policy_unit_replays_under_a_fresh_owner() {
+        use brokk_bifrost_analysis::analyzer::derivation_host::{ReplayMissing, ReplayResult};
+        use brokk_bifrost_analysis::analyzer::read_ledger::LookupQuestion;
+        use brokk_bifrost_rust::graph_support::{
+            RustFactSource, RustGlobNameAbsence, RustGlobNamespace,
+        };
+        use brokk_bifrost_rust_analysis::analyzer::rust::route_kinds::{
+            RustSelectedFileUnitSet, RustSelectedUnitContentIdentity,
+        };
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::{
+            DerivationKind, DerivationKindId,
+        };
+
+        const GLOB: &str = "derivation:rust_local_glob_name_absence:v2";
+        const FILE: &str = "derivation:rust_selected_file_unit_set:v1";
+        const UNIT: &str = "derivation:rust_selected_unit_content_identity:v1";
+        let source = "mod exports;\nuse crate::exports::*;\n";
+        let project = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[package]\nname='glob_replay'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", source)
+            .file("src/exports.rs", "pub struct Present;\n")
+            .build();
+        let base = listed_analyzer(&project);
+        let WorkspaceAnalyzer::Multi(multi) = &base else {
+            panic!("missing Rust delegate")
+        };
+        let delegate = multi.delegates().get(&Language::Rust).unwrap().analyzer();
+        let rust = (delegate as &dyn std::any::Any)
+            .downcast_ref::<RustAnalyzer>()
+            .unwrap();
+        let ledger = Arc::new(ReadLedger::new());
+        {
+            let _scope = AnalyzerQueryScope::with_read_ledger(base.analyzer(), ledger.clone());
+            assert_eq!(
+                rust.local_glob_name_absence(
+                    &project.file("src/lib.rs"),
+                    source.find("use crate").unwrap(),
+                    &["crate".into(), "exports".into()],
+                    RustGlobNamespace::Type,
+                    "Present",
+                ),
+                RustGlobNameAbsence::Present,
+            );
+        }
+        assert_eq!(ledger.execution_dependences(), 0);
+        let mut reads = ledger
+            .publishable_keys()
+            .expect("persistable Main glob receipt");
+        assert!(
+            reads.iter().any(|read| matches!(
+                read, ReadKey::Lookup { kind: LookupKind::Derivation(kind), .. } if kind.0 == GLOB
+            )),
+            "{reads:?}"
+        );
+        let key = production_receipt_key("local-glob");
+        let store = base.store().unwrap();
+        let unit: [u8; 32] = store
+            .conn
+            .execute(|conn| {
+                conn.query_row(
+                    "SELECT unit_key FROM resolution_unit_summary_versions WHERE lang='rust'",
+                    [],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        // The parent owns its private dependency reads. Record each child
+        // explicitly through the declared Main recipe for separate replay.
+        {
+            let _scope = AnalyzerQueryScope::new(base.analyzer());
+            let host = delegate.snapshot_caches().unwrap().derivations();
+            for (kind, question) in [
+                (
+                    RustSelectedFileUnitSet::ID,
+                    RustSelectedFileUnitSet::question(&"src/lib.rs".to_owned()),
+                ),
+                (
+                    RustSelectedUnitContentIdentity::ID,
+                    RustSelectedUnitContentIdentity::question(&unit),
+                ),
+            ] {
+                let answer = host.replay(delegate, kind, &question);
+                let ReplayResult::Identity(identity) = answer else {
+                    panic!("child recipe failed: {kind:?}: {answer:?}");
+                };
+                reads.push(ReadKey::Lookup {
+                    kind: LookupKind::Derivation(kind),
+                    question: LookupQuestion::Derivation(question),
+                    digest: identity.0,
+                });
+            }
+        }
+        store
+            .publish_policy_units(vec![PolicyUnitRow {
+                seed_parse_variant: None,
+                key: key.clone(),
+                product_kind: "rows".into(),
+                peak_tracked_bytes: None,
+                product: "{\"rows\":[]}".into(),
+                read_set_digest: *read_set_digest(&reads).digest().as_bytes(),
+                reads,
+                snapshots: vec![[1; 32]],
+            }])
+            .unwrap();
+        let decoded = store
+            .policy_units_for_keys(&[key])
+            .unwrap()
+            .remove(0)
+            .unwrap()
+            .reads;
+        let fresh = listed_analyzer(&project);
+        let WorkspaceAnalyzer::Multi(multi) = &fresh else {
+            panic!("missing fresh Rust delegate");
+        };
+        let delegate = multi.delegates().get(&Language::Rust).unwrap().analyzer();
+        let host = delegate.snapshot_caches().unwrap().derivations();
+        let ids = [GLOB, FILE, UNIT].map(DerivationKindId);
+        let before = ids.map(|id| host.counters(id).recomputed);
+        assert_eq!(verify(&base, &fresh, &decoded), ReadVerdict::Unchanged);
+        for (id, before) in ids.into_iter().zip(before) {
+            assert!(host.counters(id).recomputed > before, "{id:?}");
+        }
+
+        let historical = decoded
+            .into_iter()
+            .find_map(|read| match read {
+                ReadKey::Lookup {
+                    kind: LookupKind::Derivation(DerivationKindId(GLOB)),
+                    question: LookupQuestion::Derivation(question),
+                    digest,
+                } => {
+                    assert!(!question.rel_path.as_deref().unwrap().is_empty());
+                    assert!(!question.name.as_deref().unwrap().is_empty());
+                    Some(ReadKey::Lookup {
+                        kind: LookupKind::Derivation(DerivationKindId(
+                            "derivation:rust_local_glob_name_absence:v1",
+                        )),
+                        question: LookupQuestion::Derivation(question),
+                        digest,
+                    })
+                }
+                _ => None,
+            })
+            .unwrap();
+        let ReadKey::Lookup {
+            kind: LookupKind::Derivation(kind),
+            question: LookupQuestion::Derivation(question),
+            ..
+        } = &historical
+        else {
+            unreachable!("historical glob lookup");
+        };
+        let _scope = AnalyzerQueryScope::new(fresh.analyzer());
+        assert_eq!(
+            host.replay(delegate, *kind, question),
+            ReplayResult::Missing(ReplayMissing::InvalidQuestion)
+        );
+        assert!(verify(&base, &fresh, &[historical]).changed().is_some());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15449: a retained glob refusal survived publication of the missing target key it had consulted"
+    )]
+    fn rust_local_glob_negative_target_invalidates_when_published() {
+        use brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture;
+        use brokk_bifrost_analysis::analyzer::{IAnalyzer, resolve_analyzer};
+        use brokk_bifrost_rust::graph_support::{
+            RustFactSource, RustGlobNameAbsence, RustGlobNamespace,
+        };
+        use brokk_bifrost_rust_analysis::analyzer::rust::route_kinds::RustSelectedUnitContentIdentity;
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKind;
+        use std::collections::BTreeSet;
+
+        const SOURCE: &str = "mod exports {}\nuse crate::exports::*;\n";
+        const PROVIDER: &str = "b/src/lib.rs";
+        const PROVIDER_SOURCE: &str = "pub struct Item;\n";
+        let project = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[workspace]\nmembers=['a','b']\nresolver='2'\n",
+            )
+            .file(
+                "a/Cargo.toml",
+                "[package]\nname='a'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("a/src/lib.rs", SOURCE)
+            .file(
+                "b/Cargo.toml",
+                "[package]\nname='b'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("b/src/main.rs", "fn main() {}\n")
+            .file(PROVIDER, PROVIDER_SOURCE)
+            .build();
+
+        let target: [u8; 32] = {
+            let future = listed_analyzer(&project);
+            future
+                .store()
+                .unwrap()
+                .conn
+                .execute(|conn| {
+                    conn.query_row(
+                        "SELECT s.unit_key FROM resolution_unit_summaries s
+                 JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
+                 WHERE context.crate_name='b' AND context.target_kind='lib'",
+                        [],
+                        |row| row.get(0),
+                    )
+                })
+                .unwrap()
+        };
+        std::fs::remove_file(project.root().join(PROVIDER)).unwrap();
+        let base = listed_analyzer(&project);
+        base.store()
+            .unwrap()
+            .execute_selection_publication(move |conn| {
+                let _fixture = Fixture::new(conn);
+                assert!(
+                    !conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM rust_crate_versions WHERE crate_key=?1)",
+                            [target.as_slice()],
+                            |row| row.get::<_, bool>(0),
+                        )
+                        .unwrap()
+                );
+                assert_eq!(
+                    conn.execute(
+                        "UPDATE rust_resolution_unit_summary_glob_imports
+                 SET target_unit_key=?1,target_module_path='crate'
+                 WHERE summary_id IN (SELECT summary_id FROM rust_resolution_unit_summary_contexts
+                   WHERE crate_name='a')",
+                        [target.as_slice()],
+                    )
+                    .unwrap(),
+                    1
+                );
+            });
+
+        let demand = |workspace: &WorkspaceAnalyzer, path: &str, start| {
+            let rust = resolve_analyzer::<RustAnalyzer>(workspace.analyzer()).unwrap();
+            let ledger = Arc::new(ReadLedger::new());
+            let _scope = AnalyzerQueryScope::with_read_ledger(workspace.analyzer(), ledger.clone());
+            let outcome = rust.local_glob_name_absence(
+                &project.file(path),
+                start,
+                &["crate".into(), "exports".into()],
+                RustGlobNamespace::Type,
+                "Item",
+            );
+            (outcome, ledger.publishable_keys().unwrap())
+        };
+        let start = SOURCE.find("use crate").unwrap();
+        let (absent, reads) = demand(&base, "a/src/lib.rs", start);
+        assert_eq!(
+            absent,
+            RustGlobNameAbsence::ExternalGlobInventoryUnavailable
+        );
+        let rust = resolve_analyzer::<RustAnalyzer>(base.analyzer()).unwrap();
+        let host = rust.snapshot_caches().unwrap().derivations();
+        assert_eq!(
+            host.counters(RustSelectedUnitContentIdentity::ID)
+                .recomputed,
+            2,
+            "the Main answer consulted both its owner and the missing target"
+        );
+        std::fs::write(project.root().join(PROVIDER), PROVIDER_SOURCE).unwrap();
+        let updated = base.update(&BTreeSet::from([project.file(PROVIDER)]));
+        assert!(verify(&base, &updated, &reads).changed().is_some());
+        assert_eq!(
+            demand(&updated, "a/src/lib.rs", start).0,
+            RustGlobNameAbsence::Present
+        );
+
+        // Retain both empty-route fallbacks, then make the matching import
+        // appear at exactly the queried source location in each file.
+        let added = "a/src/added.rs";
+        let new_import = "use crate::exports::*;\n";
+        let shifted_source =
+            "\nmod exports { pub struct Item; }\nuse crate::exports::*;\nmod added;\n";
+        let shifted = shifted_source.find("use crate").unwrap();
+        let questions = [("a/src/lib.rs", shifted), (added, 0)];
+        let previous = questions.map(|(file, offset)| {
+            let (answer, reads) = demand(&updated, file, offset);
+            assert_eq!(
+                answer,
+                RustGlobNameAbsence::ExternalGlobInventoryUnavailable
+            );
+            reads
+        });
+        std::fs::write(project.root().join(added), new_import).unwrap();
+        std::fs::write(project.root().join("a/src/lib.rs"), shifted_source).unwrap();
+        let next = updated.update(&BTreeSet::from([
+            project.file(added),
+            project.file("a/src/lib.rs"),
+        ]));
+        for ((file, offset), reads) in questions.into_iter().zip(previous) {
+            assert!(
+                verify(&updated, &next, &reads).changed().is_some(),
+                "{file}"
+            );
+            assert_eq!(
+                demand(&next, file, offset).0,
+                RustGlobNameAbsence::Present,
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15449: a missing non-closure macro provider kept a strict absence answer while its unavailable carrier still affected reuse"
+    )]
+    fn rust_local_glob_closed_absence_tracks_unavailable_macro_provider() {
+        use brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture;
+        use brokk_bifrost_analysis::analyzer::{IAnalyzer, resolve_analyzer};
+        use brokk_bifrost_rust::graph_support::{
+            RustFactSource, RustGlobNameAbsence, RustGlobNamespace,
+        };
+        use brokk_bifrost_rust_analysis::analyzer::rust::route_kinds::{
+            RustLocalGlobNameAbsence as GlobKind, RustSelectedUnitContentIdentity,
+        };
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKind;
+
+        const SOURCE: &str =
+            "#[macro_use] extern crate provider;\nmod exports {}\nuse crate::exports::*;\n";
+        let project = InlineTestProject::new()
+            .file("Cargo.toml", "[workspace]\nmembers=['a','provider']\nresolver='2'\n")
+            .file("a/Cargo.toml", "[package]\nname='a'\nversion='0.1.0'\nedition='2021'\n")
+            .file("a/src/lib.rs", SOURCE)
+            .file("provider/Cargo.toml", "[package]\nname='provider'\nversion='0.1.0'\nedition='2021'\n[lib]\npath='../shared.rs'\n")
+            .file("shared.rs", "pub fn shared() {}\n")
+            .build();
+        let workspace = listed_analyzer(&project);
+        let store = workspace.store().unwrap();
+        store.execute_selection_publication(|conn| {
+            let _fixture = Fixture::new(conn);
+            let provider: [u8; 32] = conn.query_row(
+                "SELECT unit_key FROM rust_package_unavailable_targets WHERE target_name='provider'",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(conn.execute(
+                "INSERT INTO resolution_unit_summary_dependencies
+                 SELECT summary_id,999,?1,zeroblob(32),'external',NULL
+                 FROM rust_resolution_unit_summary_contexts WHERE crate_name='a'",
+                [provider.as_slice()],
+            ).unwrap(), 1);
+            assert_eq!(conn.execute(
+                "INSERT INTO resolution_unit_summary_dependency_names
+                 SELECT summary_id,'normal','provider',999
+                 FROM rust_resolution_unit_summary_contexts WHERE crate_name='a'",
+                [],
+            ).unwrap(), 1);
+        });
+        let rust = resolve_analyzer::<RustAnalyzer>(workspace.analyzer()).unwrap();
+        let demand = || {
+            let ledger = Arc::new(ReadLedger::new());
+            let _scope = AnalyzerQueryScope::with_read_ledger(workspace.analyzer(), ledger.clone());
+            let outcome = rust.local_glob_name_absence(
+                &project.file("a/src/lib.rs"),
+                SOURCE.find("use crate").unwrap(),
+                &["crate".into(), "exports".into()],
+                RustGlobNamespace::Macro,
+                "Absent",
+            );
+            assert_eq!(outcome, RustGlobNameAbsence::ClosedAbsent);
+            assert!(ledger.publishable_keys().is_some());
+        };
+        let host = rust.snapshot_caches().unwrap().derivations();
+        let next = || host.counters(GlobKind::ID);
+        demand();
+        assert_eq!(
+            host.counters(RustSelectedUnitContentIdentity::ID)
+                .recomputed,
+            1
+        );
+        let before = next();
+        demand();
+        assert!(next().verified_unchanged > before.verified_unchanged);
+        store.execute_selection_publication(|conn| {
+            let _fixture = Fixture::new(conn);
+            assert_eq!(
+                conn.execute(
+                    "UPDATE rust_package_route_versions SET output_digest=zeroblob(32)
+                 WHERE manifest_path='provider/Cargo.toml' AND valid_until IS NULL",
+                    [],
+                )
+                .unwrap(),
+                1
+            );
+        });
+        let before = next();
+        demand();
+        assert!(
+            next().recomputed > before.recomputed,
+            "changed carrier invalidates retained absence"
         );
     }
 
@@ -756,6 +1394,7 @@ mod tests {
                 seed_parse_variant: None,
                 key: key.clone(),
                 product_kind: "rows".into(),
+                peak_tracked_bytes: None,
                 product: "{\"rows\":[]}".into(),
                 read_set_digest: *read_set_digest(&reads).digest().as_bytes(),
                 reads: reads.clone(),
@@ -1061,6 +1700,7 @@ mod tests {
                 seed_parse_variant: None,
                 key: key.clone(),
                 product_kind: "rows".into(),
+                peak_tracked_bytes: None,
                 product: "{\"rows\":[]}".into(),
                 read_set_digest: *read_set_digest(&reads).digest().as_bytes(),
                 reads: reads.clone(),
@@ -1241,7 +1881,7 @@ mod tests {
         let left = fixture.file("app/src/left.rs");
         let right = fixture.file("app/src/right.rs");
         let derivations = delegate.snapshot_caches().unwrap().derivations();
-        let inputs_kind = DerivationKindId("derivation:rust_unit_inputs:v3");
+        let inputs_kind = DerivationKindId("derivation:rust_unit_inputs:v4");
         let inputs_before = derivations.counters(inputs_kind);
         let ledger = Arc::new(ReadLedger::new());
         let base_answer = {
@@ -1285,6 +1925,7 @@ mod tests {
                 seed_parse_variant: None,
                 key: key.clone(),
                 product_kind: "rows".into(),
+                peak_tracked_bytes: None,
                 product: "{\"rows\":[]}".into(),
                 read_set_digest: *read_set_digest(&reads).digest().as_bytes(),
                 reads: reads.clone(),

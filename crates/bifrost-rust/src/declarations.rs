@@ -1008,6 +1008,10 @@ fn attach_import_source_occurrences<'tree>(
         local_scope,
         visibility: first_import.import.visibility.clone(),
         cfg_condition: first_import.cfg_condition.clone(),
+        macro_use_scope: first_import
+            .import
+            .is_extern_crate()
+            .then(|| first_import.import.macro_use_scope.clone()),
     });
     for (import, nodes) in imports.iter_mut().zip(source_nodes) {
         assert_eq!(nodes.target.is_none(), import.import.info.is_wildcard);
@@ -6053,8 +6057,16 @@ use crate::root::After;
     }
 
     #[test]
+    #[hardwon(
+        "#11183: plain extern-crate imports lost native binder scopes before crate derivation"
+    )]
     fn single_name_imports_retain_native_binder_scopes() {
-        let source = "pub use First as Second; fn f() { use Second as Third; }";
+        let source = concat!(
+            "pub use First as Second; extern crate root_plain; ",
+            "extern crate root_aliased as Alias; ",
+            "mod nested { extern crate nested_dep as Nested; } ",
+            "fn f() { use Second as Third; extern crate local_dep as Local; }",
+        );
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_rust::LANGUAGE.into())
@@ -6064,13 +6076,50 @@ use crate::root::After;
         let file = ProjectFile::new(temp.path().canonicalize().unwrap(), "src/lib.rs");
         let parsed = parse_rust_file_for_test(&file, source, &tree);
         let imports = &parsed.rust_usage_facts.import_targets;
-        assert_eq!(imports.len(), 2);
+        assert_eq!(imports.len(), 6);
         assert!(
             imports.iter().all(|import| import.native_scope.is_some()),
             "{imports:?}"
         );
-        assert_ne!(imports[0].native_scope, imports[1].native_scope);
+        let scope = |name| {
+            imports
+                .iter()
+                .find(|import| import.bound_name.as_deref() == Some(name))
+                .expect("fixture import binding")
+                .native_scope
+                .expect("native binder scope")
+        };
+        assert_eq!(scope("Second"), scope("root_plain"));
+        assert_eq!(scope("Second"), scope("Alias"));
+        assert_eq!(scope("Third"), scope("Local"));
+        assert_ne!(scope("Second"), scope("Nested"));
+        assert_ne!(scope("Second"), scope("Local"));
+        assert_ne!(scope("Nested"), scope("Local"));
         assert!(imports.iter().all(|import| import.module_path.is_empty()));
+        let contexts = &parsed.source_facts.as_ref().unwrap().rust_import_contexts;
+        assert_eq!(contexts.len(), imports.len());
+        for import in imports {
+            let declaration = import
+                .source_occurrences
+                .expect("source import")
+                .declaration;
+            let context = contexts
+                .iter()
+                .find(|context| context.declaration == declaration)
+                .expect("structured source import context");
+            assert_eq!(context.native_scope, import.native_scope, "{context:?}");
+            let name = import.bound_name.as_deref().unwrap();
+            assert_eq!(
+                context.owner_module,
+                if name == "Nested" { "nested" } else { "" },
+                "{context:?}"
+            );
+            assert_eq!(
+                context.local_scope.is_some(),
+                matches!(name, "Third" | "Local"),
+                "{context:?}"
+            );
+        }
     }
 
     #[test]

@@ -41,3 +41,12 @@
 13400-target-root-unavailable
 13400-same-package-unavailable-library
 13400-manifest-binding-intervals
+14707-manifest-binding-intervals
+13926-incremental-target-claims
+# The foreign frontier is seeded with the crates the consumer's own imports reach through its dependencies' published re-exports; a shadowed, cfg-gated or unresolvable import can seed beyond the old frontier, which changes recorded frontiers for unchanged inputs.
+# The seed also follows glob re-exports for named imports, same-unit globs, and crate/self/super heads through the consumer's own import rows; this changes recorded frontiers again for unchanged inputs.
+11187-foreign-topology-coordinates-symbolic
+# Target-specific Cargo dependency tables are undecided, not inactive, for an undescribed (custom) build target, so selected crate inventory completeness changes for unchanged inputs.
+15016-target-dependency-source-value
+14063-extern-crate-native-scope
+14451-topology-extern-premise

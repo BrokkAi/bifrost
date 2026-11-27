@@ -10,7 +10,6 @@ use brokk_bifrost_analysis::analyzer::store::Result as StoreResult;
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_direct_supertypes::{
     JvmHierarchyQuery, JvmHierarchyReadReceipts,
 };
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::HierarchyCrosswalkCache;
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
     LocatedSemantic, SelectedNativeDefinition, SelectedNativeDefinitions,
     SelectedResolutionOperation,
@@ -59,7 +58,6 @@ pub(super) struct SelectedSourceHierarchy<
     session: &'a JavaResolutionSession<'a>,
     cancellation: &'a CancellationToken,
     definitions: HashMap<FunctionalOwner, SemanticId>,
-    crosswalk: HierarchyCrosswalkCache,
     slots: HashMap<SemanticId, Slot>,
     native_cache: HashMap<SemanticId, Option<Arc<SelectedNativeDefinition>>>,
     parameter_cache: HashMap<(ProjectFile, std::ops::Range<usize>), Option<SemanticId>>,
@@ -86,7 +84,6 @@ impl<'a, 'store, 'input, 'query, 'source, R: JvmHierarchyReadReceipts>
             session,
             cancellation,
             definitions: HashMap::new(),
-            crosswalk: HierarchyCrosswalkCache::default(),
             slots: HashMap::new(),
             native_cache: HashMap::new(),
             parameter_cache: HashMap::new(),
@@ -182,9 +179,8 @@ impl<'a, 'store, 'input, 'query, 'source, R: JvmHierarchyReadReceipts>
                     return Ok(None);
                 };
                 let LocatedSemantic::Found(definition) =
-                    self.operation.selected_hierarchy_definition_cached(
+                    self.operation.selected_hierarchy_definition(
                         unit,
-                        &mut self.crosswalk,
                         self.cancellation,
                         &self.session.resolution,
                     )?

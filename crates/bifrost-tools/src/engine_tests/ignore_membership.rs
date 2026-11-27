@@ -301,6 +301,7 @@ fn ignore_membership_unreported_additions_and_removals_stay_incremental() {
     let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
     let cancellation = CancellationToken::default();
     let activation = SemanticModelActivationRequest {
+        release_selection: Default::default(),
         host_activation:
             brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
         bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),

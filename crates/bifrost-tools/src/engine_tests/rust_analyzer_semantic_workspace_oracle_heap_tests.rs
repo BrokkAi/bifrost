@@ -207,4 +207,100 @@ fn caller() {
             } if context == durable_context
         ));
     }
+
+    #[test]
+    #[hardwon(
+        "#15179: each formal and each new oracle of one request enumerated the same callee's callers again"
+    )]
+    fn one_request_enumerates_a_callees_callers_once() {
+        let source = r#"
+struct Payload(u8);
+
+fn helper(first: &Payload, second: &Payload) {
+    let _bytes = (first.0, second.0);
+}
+
+fn caller() {
+    let first = Payload(1);
+    let second = Payload(2);
+    helper(&first, &second);
+}
+"#;
+        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("src/lib.rs", source)]);
+        let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+        let cancellation = CancellationToken::default();
+        let mut materialization_budget = SemanticBudget::default();
+        let artifact = fixture
+            .analyzer
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut materialization_budget, &cancellation),
+            )
+            .expect("Rust semantic materialization runs")
+            .available_value()
+            .cloned()
+            .expect("Rust semantic artifact is available");
+        let helper_semantics = artifact
+            .procedures()
+            .iter()
+            .find(|procedure| {
+                procedure.values().iter().any(|value| {
+                    matches!(value.kind, SemanticValueKind::Parameter { ordinal: 1, .. })
+                })
+            })
+            .expect("helper procedure with two formal parameters");
+        let helper = artifact
+            .procedure_handle(helper_semantics.id())
+            .expect("helper procedure handle");
+        let analyzer = fixture.analyzer.analyzer();
+        let _request = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(analyzer);
+        for ordinal in [0, 1] {
+            let formal = helper_semantics
+                .values()
+                .iter()
+                .find(|value| {
+                    matches!(value.kind, SemanticValueKind::Parameter { ordinal: found, .. } if found == ordinal)
+                })
+                .expect("helper formal value");
+            let query = ValueAtPoint::new(
+                helper
+                    .value_handle(formal.id)
+                    .expect("helper parameter handle"),
+                helper
+                    .point_handle(helper_semantics.entry_point())
+                    .expect("helper entry point"),
+                ObservationPhase::BeforeEffects,
+                OracleCallContext::empty(),
+            )
+            .expect("formal observation");
+            // The typestate compiler builds one provider per operation, so the
+            // enumeration must outlive the provider that ran it.
+            let oracle = fixture.analyzer.semantic_oracle_provider();
+            let mut budget = SemanticBudget::default();
+            let outcome = oracle
+                .pointees(
+                    &query,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .expect("helper formal points-to query validates");
+            assert!(
+                outcome.available_value().is_some_and(|points_to| points_to
+                    .objects()
+                    .candidates()
+                    .iter()
+                    .any(|candidate| matches!(
+                        candidate.value().identity(),
+                        AbstractObjectIdentity::CallSubstitution { procedure, .. }
+                            if procedure == &helper
+                    ))),
+                "formal {ordinal} resolves through the caller's actual"
+            );
+        }
+        assert_eq!(
+            brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::heap::incoming_caller_enumerations_for_test(
+                analyzer
+            ),
+            1
+        );
+    }
 }

@@ -1049,6 +1049,7 @@ impl<'source> RustUsageFactCollector<'source> {
                     leading_absolute: projected.import.info.is_global,
                     is_extern_crate: projected.import.is_extern_crate(),
                     is_macro_use: projected.import.is_macro_use,
+                    macro_use_scope: projected.import.macro_use_scope.clone(),
                     visibility: projected.import.visibility.clone(),
                     cfg_condition: projected.cfg_condition.clone(),
                     owner_module,

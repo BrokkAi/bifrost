@@ -11,6 +11,7 @@ use brokk_bifrost_core::analyzer::model::ImportInfo;
 use brokk_bifrost_core::analyzer::{CodeUnit, CodeUnitIndex, ProjectFile};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 use regex::Regex;
+use std::collections::BTreeSet;
 use std::sync::{Arc, LazyLock};
 
 static VERSION_SUFFIX_RE: LazyLock<Regex> =
@@ -190,6 +191,15 @@ pub fn go_relevant_imports_for(source: &str, imports: &[ImportInfo]) -> HashSet<
     relevant
 }
 
+#[derive(Default)]
+pub struct GoDefinitionImportNamespaces {
+    pub aliases: HashMap<String, Vec<String>>,
+    pub dot_imports: Vec<String>,
+    /// Whether missing package identity leaves the dot-import scope open.
+    pub dot_imports_incomplete: bool,
+    pub unavailable_targets: BTreeSet<ProjectFile>,
+}
+
 /// Resolve only `file`'s namespace from persisted import and package facts.
 ///
 /// This deliberately avoids the whole-workspace package graph used by bulk
@@ -202,9 +212,15 @@ pub fn go_definition_import_namespaces(
     package_clause_of: impl Fn(&ProjectFile) -> Option<String>,
     file: &ProjectFile,
     imports: &[ImportInfo],
-) -> (HashMap<String, Vec<String>>, Vec<String>) {
-    let mut by_alias: HashMap<String, Vec<String>> = HashMap::default();
-    let mut dot_imports = Vec::new();
+) -> GoDefinitionImportNamespaces {
+    let mut result = GoDefinitionImportNamespaces::default();
+    if !crate::packages::go_package_identity_available(file) {
+        result.unavailable_targets.insert(file.clone());
+        result.dot_imports_incomplete = true;
+        return result;
+    }
+    let by_alias = &mut result.aliases;
+    let dot_imports = &mut result.dot_imports;
     for import in imports {
         let alias = import.alias.as_deref();
         if alias == Some("_") {
@@ -213,17 +229,46 @@ pub fn go_definition_import_namespaces(
         let Some(path) = go_import_path(import) else {
             continue;
         };
+        let unavailable = workspace_paths
+            .unavailable_import_targets(file, &path)
+            .collect::<Vec<_>>();
+        if !unavailable.is_empty() {
+            result
+                .unavailable_targets
+                .extend(unavailable.into_iter().cloned());
+            result.dot_imports_incomplete |= alias == Some(".");
+            continue;
+        }
+        let targets = workspace_paths.import_files(file, &path);
+        let mut blocked = false;
         let vendor_suffix = format!("/vendor/{path}");
-        let mut packages: Vec<String> = workspace_paths
-            .import_files(file, &path)
-            .into_iter()
-            .filter(|target| index.is_analyzed(target))
+        let mut packages: Vec<String> = targets
+            .iter()
             .filter_map(|target| {
-                let declared = package_clause_of(&target)?;
-                Some(canonical_go_package_name(&target, &declared))
+                if !crate::packages::go_package_identity_available(target) {
+                    result.unavailable_targets.insert(target.clone());
+                    blocked = true;
+                    return None;
+                }
+                if !index.is_analyzed(target) {
+                    return None;
+                }
+                let declared = package_clause_of(target)?;
+                match canonical_go_package_name(target, &declared) {
+                    Ok(package) => Some(package),
+                    Err(_) => {
+                        result.unavailable_targets.insert(target.clone());
+                        blocked = true;
+                        None
+                    }
+                }
             })
             .filter(|package| package == &path || package.ends_with(&vendor_suffix))
             .collect();
+        if blocked {
+            result.dot_imports_incomplete |= alias == Some(".");
+            continue;
+        }
         packages.sort();
         packages.dedup();
         if packages.is_empty() {
@@ -238,11 +283,10 @@ pub fn go_definition_import_namespaces(
                 .or_default()
                 .extend(packages),
             None => {
-                let local = workspace_paths
-                    .import_files(file, &path)
-                    .into_iter()
+                let local = targets
+                    .iter()
                     .filter(|candidate| index.is_analyzed(candidate))
-                    .find_map(|candidate| package_clause_of(&candidate))
+                    .find_map(&package_clause_of)
                     .filter(|package| !package.is_empty())
                     .or_else(|| import.identifier.clone())
                     .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(&path).to_string());
@@ -256,5 +300,5 @@ pub fn go_definition_import_namespaces(
     }
     dot_imports.sort();
     dot_imports.dedup();
-    (by_alias, dot_imports)
+    result
 }

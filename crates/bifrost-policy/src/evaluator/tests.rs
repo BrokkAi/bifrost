@@ -115,6 +115,7 @@ pub(super) fn projected_binding_rows() -> (Vec<UnitRowItem>, Vec<UnitRowEvidence
                 domain: DetailedCodeQueryDomain::Binding,
                 key: key.clone(),
                 rel_path: "main.rs".into(),
+                nonportable_native_path: false,
                 byte_span: Some(index..index + 1),
                 stable_owner_candidate: None,
                 identities: UnitRowIdentities::None,
@@ -1282,6 +1283,93 @@ fn typestate_compilation_incompleteness_remains_typed_and_non_clean() {
     );
 }
 
+/// The detail of a typestate `QueryIncomplete` joins every gap the selector
+/// recorded, so a scoped JVM run with many unresolved Maven dependencies
+/// exceeds the report-prose limit.
+struct OverlongIncompleteTypestateAdapter;
+
+impl crate::projection::sealed::TypestateAdapter for OverlongIncompleteTypestateAdapter {}
+
+impl TypestatePolicyEvaluator for OverlongIncompleteTypestateAdapter {
+    fn compilation_hashes(
+        &self,
+        _policy: &LoadedPolicy,
+        _spec: &ResolvedTypestatePolicySpec,
+        _context: &PolicyEvaluationContext<'_>,
+        _subject_scope: brokk_bifrost_rql::structural::search::CodeQueryExecutionScope<'_>,
+        _budget: &PolicyBudget,
+    ) -> Result<TypestateCompilationHashes, TypestateCompilationFailure> {
+        let detail = (0..200)
+            .map(|index| format!("jvm.dependency_unresolved: org.example:artifact-{index:03}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Err(TypestateCompilationFailure::incomplete_many_with_work(
+            vec![PolicyIncompleteReason::PartialDiscovery],
+            format!("typestate selector did not execute completely: {detail}"),
+            PolicyWorkReport::default(),
+        ))
+    }
+
+    fn evaluate_typestate(
+        &self,
+        _authority: &TypestateProjectionAuthority,
+        _policy: &LoadedPolicy,
+        _spec: &ResolvedTypestatePolicySpec,
+        _context: &PolicyEvaluationContext<'_>,
+        _budget: &PolicyBudget,
+    ) -> TypestateProjectionPayload {
+        unreachable!("incomplete compilation must stop before evaluation")
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#15532: an over-long typestate incomplete detail left the run with no diagnostics"
+)]
+fn overlong_typestate_compilation_incompleteness_keeps_a_bounded_explanation() {
+    let (_temp, analyzer) = assembly_analyzer();
+    let typestate_source = crate::test_support::typestate_policy_source(
+        "test.typestate-assembly",
+        "Typestate assembly",
+    );
+    let registry = policy_registry("test:typestate-overlong-incomplete", &typestate_source);
+    let policy = registry.policies().next().unwrap();
+    let run = DefaultPolicyEvaluator::new()
+        .with_typestate(&OverlongIncompleteTypestateAdapter)
+        .evaluate(
+            policy,
+            &PolicyEvaluationContext {
+                acceptance_hint: None,
+                analyzer: &analyzer,
+                workspace: None,
+                flow_state: &brokk_bifrost_flow::FlowWorkspaceState::new(),
+                root_memo: None,
+                cancellation: None,
+                cvss_overlays: &[],
+                organizational_risk: &[],
+                incremental: None,
+                identifier_typos: None,
+            },
+            &mut PolicyBudget::default(),
+        )
+        .unwrap();
+
+    assert_eq!(
+        run.completion(),
+        &PolicyRunCompletion::inconclusive(vec![PolicyIncompleteReason::PartialDiscovery])
+            .expect("canonical reasons")
+    );
+    assert!(!run.diagnostics_truncated());
+    assert_eq!(run.diagnostics().len(), 1);
+    let message = run.diagnostics()[0].message();
+    assert!(
+        message.starts_with("typestate selector did not execute completely: "),
+        "{message}"
+    );
+    assert!(message.ends_with(" [truncated]"), "{message}");
+    assert_eq!(message.len(), crate::finding::MAX_REPORT_PROSE_BYTES);
+}
+
 #[test]
 fn active_close_match_shard_preserves_typestate_completion_and_exact_only_bytes() {
     let (_temp, analyzer) = assembly_analyzer();
@@ -1974,6 +2062,8 @@ fn step_produced_no_rows_advisory_is_dropped_from_policy_diagnostics() {
         message: "step `filter` rejected all 1 input row(s)".to_string(),
         exhausted_roots: Vec::new(),
         withheld_rows_path: None,
+        origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         step_index: Some(1),
         step_op: Some("filter".to_string()),
         no_rows_reason: Some(
@@ -2004,12 +2094,14 @@ fn broad_advisory_stays_complete_and_untruncated_capability_gap_is_inconclusive(
         message: "broad query".to_string(),
         exhausted_roots: Vec::new(),
         withheld_rows_path: None,
+        origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         step_index: None,
         step_op: None,
         no_rows_reason: None,
         cause_codes: Vec::new(),
     });
-    assert!(certainty_reasons(std::slice::from_ref(&broad), &[]).is_empty());
+    assert!(certainty_reasons(std::slice::from_ref(&broad), &[], false).is_empty());
     assert!(incomplete_reasons(&CodeQueryCompletion::Complete).is_empty());
     for (code, label) in [
         (
@@ -2115,6 +2207,8 @@ fn rejected_query_diagnostic_fails_without_hiding_later_valid_diagnostics() {
         message: "x".repeat(4_097),
         exhausted_roots: Vec::new(),
         withheld_rows_path: None,
+        origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         step_index: None,
         step_op: None,
         no_rows_reason: None,
@@ -2135,6 +2229,8 @@ fn rejected_query_diagnostic_fails_without_hiding_later_valid_diagnostics() {
         message: "later valid diagnostic".to_string(),
         exhausted_roots: Vec::new(),
         withheld_rows_path: None,
+        origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         step_index: None,
         step_op: None,
         no_rows_reason: None,
@@ -2304,6 +2400,8 @@ fn bounded_row_predicate_diagnostic_remains_typed_incomplete() {
         message: message.clone(),
         exhausted_roots: Vec::new(),
         withheld_rows_path: Some("fixture.rs".into()),
+        origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         step_index: None,
         step_op: None,
         no_rows_reason: None,
@@ -2362,6 +2460,8 @@ fn retained_query_diagnostics_are_a_function_of_the_set_raised() {
             message: message.to_string(),
             exhausted_roots: Vec::new(),
             withheld_rows_path: None,
+            origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+            ambiguity_sites: Vec::new(),
             step_index: None,
             step_op: None,
             no_rows_reason: None,
@@ -2750,6 +2850,7 @@ fn dispatch_target_finding_id_is_lever_and_position_free() {
             domain: DetailedCodeQueryDomain::DispatchTarget,
             key,
             rel_path: "src/lib.rs".into(),
+            nonportable_native_path: false,
             byte_span: Some(start..start + 5),
             stable_owner_candidate: Some(CodeQueryStableOwnerCandidate::Declaration {
                 namespace: "rust".to_owned(),
@@ -2833,6 +2934,7 @@ fn source_backed_analysis_terminals_require_exact_callable_row_evidence() {
                 domain,
                 key,
                 rel_path: "app.py".into(),
+                nonportable_native_path: false,
                 byte_span: Some(0..5),
                 stable_owner_candidate: None,
                 identities: UnitRowIdentities::None,
@@ -2947,6 +3049,7 @@ fn source_backed_analysis_terminals_require_exact_callable_row_evidence() {
                 domain: DetailedCodeQueryDomain::File,
                 key: DetailedCodeQueryKey::File,
                 rel_path: "app.py".into(),
+                nonportable_native_path: false,
                 byte_span: None,
                 stable_owner_candidate: None,
                 identities: UnitRowIdentities::None,
@@ -2962,6 +3065,7 @@ fn source_backed_analysis_terminals_require_exact_callable_row_evidence() {
                 }],
             };
             let unit = UnitExecutionResult {
+                memory_reservation: None,
                 except_left_complete_empty: None,
                 rows: vec![UnitRow {
                     item,
@@ -3344,6 +3448,7 @@ fn direct_call_terminal_downgrades_proven_proof_when_caller_identity_is_unavaila
                 receiver: None,
                 receiver_site: None,
                 arguments: Vec::new(),
+                enclosing_closure: None,
             }),
         },
         provenance: Vec::new(),
@@ -3684,6 +3789,8 @@ fn advisory_ambiguity_only_lowers_findings_from_the_affected_set_branch() {
         message: "branch-local ambiguity".to_string(),
         exhausted_roots: Vec::new(),
         withheld_rows_path: None,
+        origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         step_index: None,
         step_op: None,
         no_rows_reason: None,
@@ -3692,10 +3799,74 @@ fn advisory_ambiguity_only_lowers_findings_from_the_affected_set_branch() {
 
     let projected = |branch| UnitRowProvenance::project(&provenance(branch));
     assert_eq!(
-        certainty_reasons(std::slice::from_ref(&diagnostic), &[projected(0)]).len(),
+        certainty_reasons(std::slice::from_ref(&diagnostic), &[projected(0)], false).len(),
         1
     );
-    assert!(certainty_reasons(&[diagnostic], &[projected(1)]).is_empty());
+    assert!(certainty_reasons(&[diagnostic], &[projected(1)], false).is_empty());
+
+    let located_ambiguity = CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        has_non_utf8_refusal: false,
+        refusal_sites: Default::default(),
+        call_relation_facts: None,
+        uses_omissions: Vec::new(),
+        incompleteness: brokk_bifrost_rql::Incompleteness::Content,
+        related: Vec::new(),
+        source: None,
+        code: CodeQueryDiagnosticCode::CallRelationTargetsAmbiguous,
+        impact: CodeQueryDiagnosticImpact::Advisory,
+        branch: vec![0],
+        language: "rust",
+        message: "dropped contributor ambiguity".to_string(),
+        exhausted_roots: Vec::new(),
+        withheld_rows_path: None,
+        origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::single_portable_path(
+            "src/dropped_contributor.rs",
+        ),
+        ambiguity_sites: vec![CodeQueryAmbiguitySite {
+            path: "src/dropped_contributor.rs".to_string(),
+            start_byte: Some(10),
+            end_byte: Some(20),
+            owner_fq_name: Some("crate.dropped_contributor".to_string()),
+        }],
+        step_index: None,
+        step_op: None,
+        no_rows_reason: None,
+        cause_codes: Vec::new(),
+    });
+    assert!(
+        certainty_reasons(
+            std::slice::from_ref(&located_ambiguity),
+            &[projected(0)],
+            false,
+        )
+        .is_empty(),
+        "non-truncated provenance excludes unrelated ambiguity sites"
+    );
+    assert_eq!(
+        certainty_reasons(
+            std::slice::from_ref(&located_ambiguity),
+            &[projected(0)],
+            true,
+        )
+        .len(),
+        1,
+        "truncated provenance must preserve ambiguity fail-closed"
+    );
+    assert_eq!(
+        certainty_reasons(
+            std::slice::from_ref(&located_ambiguity),
+            &[projected(1)],
+            true,
+        )
+        .len(),
+        1,
+        "truncated provenance may have dropped another branch and must fail closed"
+    );
+    assert_eq!(
+        certainty_reasons(&[located_ambiguity], &[], false).len(),
+        1,
+        "empty provenance cannot prove branch or site disjointness and must fail closed"
+    );
 }
 
 #[test]
@@ -4065,6 +4236,7 @@ fn modeled_python_ancestry_survives_unit_roundtrip_and_endpoint_free_projection(
                     domain,
                     key,
                     rel_path: "app.py".into(),
+                    nonportable_native_path: false,
                     byte_span: if project_to_file { None } else { Some(0..5) },
                     stable_owner_candidate: None,
                     identities: UnitRowIdentities::None,
@@ -4453,11 +4625,11 @@ fn depth_consumer_keys_separate_shared_queries_in_both_orders() {
             );
             if let Some(previous) = &prior[usize::from(opted_in)] {
                 assert!(
-                    Arc::ptr_eq(previous, &rows),
+                    Arc::ptr_eq(previous, rows.shared_rows()),
                     "same consumer reuses its product"
                 );
             }
-            prior[usize::from(opted_in)] = Some(rows);
+            prior[usize::from(opted_in)] = Some(rows.shared_rows().clone());
         }
         // The unit memo shares the same minimal (query, opt-in) owner.
         let files = workspace.analyzer().analyzed_files();
@@ -4471,18 +4643,24 @@ fn depth_consumer_keys_separate_shared_queries_in_both_orders() {
                     opted_in,
                 )
                 .unwrap();
-            let product = shared.execute(None, workspace.analyzer(), None, || {
-                execute_code_query_unit(
-                    workspace.analyzer(),
-                    &flow,
-                    Some(&workspace),
-                    &query,
-                    budget.query_limits(),
-                    None,
-                    CodeQueryExecutionScope::for_seed_files(&files, &files)
-                        .with_depth_bound_status(opted_in),
-                )
-            });
+            let product = shared.execute(
+                None,
+                workspace.analyzer(),
+                None,
+                &ExecutionMemoryBudget::unlimited(),
+                || {
+                    execute_code_query_unit(
+                        workspace.analyzer(),
+                        &flow,
+                        Some(&workspace),
+                        &query,
+                        budget.query_limits(),
+                        None,
+                        CodeQueryExecutionScope::for_seed_files(&files, &files)
+                            .with_depth_bound_status(opted_in),
+                    )
+                },
+            );
             assert_eq!(
                 product.depth_bound_status,
                 if opted_in {
@@ -4519,6 +4697,8 @@ fn budget_telemetry_keeps_refusals_outside_the_diagnostic_cap() {
         source: None,
         related: Vec::new(),
         withheld_rows_path: None,
+        origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         step_index: None,
         step_op: None,
         no_rows_reason: None,
@@ -4687,6 +4867,7 @@ fn pointer_source_omissions_survive_retained_projection_and_policy_caps() {
                 id: "pointer-1".into(),
             },
             rel_path: "sink.rs".into(),
+            nonportable_native_path: false,
             byte_span: Some(0..5),
             stable_owner_candidate: None,
             identities: UnitRowIdentities::Primary(None),
@@ -4773,6 +4954,8 @@ fn raw_rql_typestate_partial_outside_root_is_explicitly_evaluation_scoped() {
         message: "raw typestate partial".into(),
         exhausted_roots: Vec::new(),
         withheld_rows_path: None,
+        origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         step_index: None,
         step_op: None,
         no_rows_reason: None,
@@ -4874,6 +5057,7 @@ fn call_path_certificate_preserves_contributing_branch_ambiguity() {
                 call_site: location(6, 10),
                 static_target: "sink".into(),
                 proof: StaticCallProof::DirectDeclaration,
+                via_closure: None,
             }],
         }],
         coverage: CallPathCoverage::Complete,
@@ -4924,6 +5108,7 @@ fn call_path_certificate_preserves_contributing_branch_ambiguity() {
                 domain: DetailedCodeQueryDomain::Declaration,
                 key: key.clone(),
                 rel_path: "app.rs".into(),
+                nonportable_native_path: false,
                 byte_span: Some(primary.byte_span.clone()),
                 stable_owner_candidate: None,
                 identities: UnitRowIdentities::Primary(None),
@@ -4960,6 +5145,8 @@ fn call_path_certificate_preserves_contributing_branch_ambiguity() {
                 message: "another contributing query branch is ambiguous".into(),
                 exhausted_roots: Vec::new(),
                 withheld_rows_path: None,
+                origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 step_index: None,
                 step_op: None,
                 no_rows_reason: None,
@@ -5119,6 +5306,8 @@ fn diagnostic_causes_preserve_product_execution_metadata_before_loss() {
                     message: message.clone(),
                     exhausted_roots: Vec::new(),
                     withheld_rows_path: None,
+                    origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+                    ambiguity_sites: Vec::new(),
                     step_index: None,
                     step_op: None,
                     no_rows_reason: None,

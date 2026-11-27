@@ -30,6 +30,7 @@ from .models import (
     MostRelevantFilesResult,
     MissingTestsResult,
     RefreshResult,
+    UpdatePathsResult,
     RenameSymbolResult,
     CodeQueryResponse,
     SearchFileContentsResult,
@@ -162,21 +163,34 @@ class SearchToolsClient:
             raise SearchToolsError(f"Failed to close the bifrost native session: {exc}") from exc
 
     def gc(self) -> None:
-        """Force a Git-reachability collection of the persisted Bifrost cache."""
+        """Force a persisted-cache collection, or raise BlockingIOError to retry."""
         runtime = self._ensure_started()
         try:
             runtime.native.gc()
+        except BlockingIOError:
+            raise
         except Exception as exc:
             raise SearchToolsError(f"Failed to garbage-collect the bifrost cache: {exc}") from exc
+
+    def cache_gc_report(self) -> dict[str, int | bool] | None:
+        """Return the last background pass's observations, including its completeness.
+
+        Estimated bytes are payload only, excluding SQLite index, page and WAL overhead.
+        """
+        runtime = self._ensure_started()
+        try:
+            return runtime.native.cache_gc_report()
+        except Exception as exc:
+            raise SearchToolsError(f"Failed to read the bifrost cache GC report: {exc}") from exc
 
     def refresh(self) -> RefreshResult:
         return RefreshResult.from_dict(self._call_tool("refresh", {}))
 
-    def update_paths(self, paths: list[str]) -> RefreshResult:
-        """Incrementally re-analyze only the given project-relative paths (O(changed)),
-        reusing analysis for all other files. Pair with a `manual` client whose worktree
-        has been updated to a new revision."""
-        return RefreshResult.from_dict(
+    def update_paths(self, paths: list[str]) -> UpdatePathsResult:
+        """Fence at least the given project-relative paths before later requests,
+        reusing analysis for other files. Returns the names applied. Pair with a
+        `manual` client whose worktree has been updated to a new revision."""
+        return UpdatePathsResult.from_dict(
             self._call_tool("update_paths", {"paths": list(paths)})
         )
 
@@ -1152,7 +1166,7 @@ class SearchToolsClient:
             )
         except ValueError:
             # The native layer raises ValueError for invalid arguments and stale
-            # workspace generations (src/python_module.rs). Those are caller errors.
+            # workspace generations. Those are caller errors.
             raise
         except Exception as exc:
             raise SearchToolsError(str(exc)) from exc

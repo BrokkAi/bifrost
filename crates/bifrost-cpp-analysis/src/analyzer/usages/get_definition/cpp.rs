@@ -4065,6 +4065,10 @@ fn cpp_incomplete_type_outcome(
             "analysis_incomplete",
             format!("C++ type candidate resolution could not finish its indexed reads: {error}"),
         ),
+        QueryReadIncomplete::GapOrigin(origin) => no_definition(
+            "analysis_incomplete",
+            format!("C++ type candidate resolution met a stored resolution gap: {origin:?}"),
+        ),
     }
 }
 

@@ -357,6 +357,143 @@ mod tests {
         });
     }
 
+    fn interrupt_sqlite_statement<T>(
+        conn: &rusqlite::Connection,
+        pattern: &'static str,
+        cancellation: &CancellationToken,
+        read: impl FnOnce() -> T,
+    ) -> T {
+        use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_statement_listener};
+
+        // SQLite keeps one trace callback per connection and the core SQL
+        // profile owns it, so observe statement starts through its listener.
+        let target = cancellation.clone();
+        let listener = attach_statement_listener(
+            conn,
+            std::sync::Arc::new(move |event| {
+                if let ListenerEvent::Statement { sql: Some(sql), .. } = event
+                    && sql.contains(pattern)
+                {
+                    target.cancel();
+                }
+            }),
+        );
+        let token = cancellation.clone();
+        let mut interrupted = false;
+        conn.progress_handler(
+            1,
+            Some(move || {
+                let interrupt = token.is_cancelled() && !interrupted;
+                interrupted |= interrupt;
+                interrupt
+            }),
+        )
+        .unwrap();
+        let result = read();
+        conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+        drop(listener);
+        assert!(cancellation.is_cancelled(), "SQL never reached {pattern}");
+        result
+    }
+
+    #[test]
+    #[hardwon(
+        "#15449: SQLite interrupts in the glob parent and strict inputs must preserve cancellation without recording a store failure"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#15449: interrupt the pinned test reader"
+    )]
+    fn local_glob_sqlite_interrupt_preserves_cancellation_and_retention() {
+        use super::super::route_kinds::RustLocalGlobNameAbsence;
+        use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
+        use brokk_bifrost_analysis::analyzer::derivation_host::{
+            read_frame, rust_route_question_identity,
+        };
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{
+            AnalyzerQueryScope, IAnalyzer, QueryReadReceipt,
+        };
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::{Demanded, UnavailableCause};
+        with_bridge_fixture(|analyzer, key| {
+            assert!(analyzer.local_glob_name_absence_question(key).is_ok());
+            let snapshots = analyzer.inner.selected_workspace_snapshots();
+            let identity = rust_route_question_identity(
+                analyzer,
+                analyzer.analyzer_store(),
+                snapshots.get("rust").unwrap().clone(),
+            );
+            let host = analyzer.inner.derivations().unwrap();
+            for (index, marker) in [
+                "BEGIN DEFERRED",
+                "PRAGMA main.data_version",
+                "SELECT owner.unit_key, owner.summary_id",
+                "SELECT x.summary_digest,x.summary_digest",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let cancellation = CancellationToken::default();
+                let selected = analyzer
+                    .open_selected_rust_inventory(&cancellation)
+                    .unwrap();
+                let brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventoryOutcome::Ready(selected) = selected else {
+                    panic!("selected inventory unavailable");
+                };
+                let nonce =
+                    brokk_bifrost_core::cache_db::publication_lineage::require_publication_nonce(
+                        selected.connection(),
+                    )
+                    .unwrap();
+                drop(selected);
+                let main = analyzer
+                    .open_main_route_inventory(nonce, &snapshots, &cancellation)
+                    .unwrap();
+                let conn = main.connection();
+                let scope = AnalyzerQueryScope::with_cancellation(analyzer, &cancellation);
+                let mut query: (usize, Vec<String>, String, String) =
+                    serde_json::from_str(&key.1).unwrap();
+                query.3 = format!("Absent{index}");
+                let distinct_key = (key.0.clone(), serde_json::to_string(&query).unwrap());
+                let (answer, receipt) = QueryReadReceipt::capture_deferred(analyzer, || {
+                    interrupt_sqlite_statement(conn, marker, &cancellation, || {
+                        read_frame::with_local_glob_name_absence_main_bridge(
+                            identity.clone(),
+                            &main,
+                            || {
+                                host.demand::<RustLocalGlobNameAbsence>(
+                                    analyzer,
+                                    &main,
+                                    &distinct_key,
+                                )
+                            },
+                        )
+                    })
+                });
+                assert!(
+                    matches!(
+                        answer,
+                        Err(UnavailableCause::Cancelled)
+                            | Ok(Demanded::Unavailable(UnavailableCause::Cancelled))
+                    ),
+                    "{marker}"
+                );
+                assert!(scope.store_error().is_none(), "{marker}");
+                assert!(
+                    !receipt.incomplete_reasons().iter().any(|reason| matches!(
+                        reason.base_cause(),
+                        QueryReadIncomplete::StoreFailure(_)
+                    )),
+                    "{marker}"
+                );
+                drop(scope);
+            }
+            let before = host.counters(RustLocalGlobNameAbsence::ID);
+            assert!(analyzer.local_glob_name_absence_question(key).is_ok());
+            let after = host.counters(RustLocalGlobNameAbsence::ID);
+            assert!(after.verified_unchanged > before.verified_unchanged);
+        });
+    }
+
     #[test]
     #[hardwon("#12928: an incomplete local-glob answer aborted evaluation as a store failure")]
     fn incomplete_local_glob_answer_is_scoped() {
@@ -471,12 +608,109 @@ mod tests {
     }
 
     #[test]
-    #[hardwon("#12304: local glob proof on a narrowed operation added persistence refusals")]
-    fn certified_local_glob_bridge_reuses_and_refuses_changed_target() {
+    fn blocker_count_mismatch_is_an_incomplete_glob_route() {
+        use super::super::route_kinds::RustLocalGlobNameAbsence as GlobKind;
         use brokk_bifrost_analysis::analyzer::i_analyzer::{
             AnalyzerQueryScope, IAnalyzer, capture_query_reads,
         };
         use brokk_bifrost_rust::graph_support::RustGlobNameAbsence;
+        let source = "mod exports;\nuse crate::exports::*;\npub fn consume(_: &str) {}\n";
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname=\"glob_bridge\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+            )
+            .file("src/lib.rs", source)
+            .file("src/exports.rs", "pub struct Other;\n")
+            .build();
+        let workspace = project.certified_workspace_analyzer(Default::default());
+        let analyzer =
+            resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
+        let cancellation = CancellationToken::default();
+        let _outer = AnalyzerQueryScope::new(analyzer);
+        let snapshots = analyzer.inner.selected_workspace_snapshots();
+        let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
+        analyzer
+            .analyzer_store()
+            .conn
+            .execute(|conn| {
+                let _fixture =
+                    brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(conn);
+                conn.execute_batch(
+                    "INSERT INTO rust_resolution_unit_summary_binding_blockers(
+             summary_id,owner_handle,namespace,name,reason,boundary,evidence_unit_key,
+             evidence_module_path,evidence_kind,blocker_ordinal,evidence_form,
+             evidence_reason,evidence_name,evidence_namespace,evidence_occurrences)
+             SELECT o.summary_id,o.owner_handle,'type','','OpenBoundary','workspace_local',
+              zeroblob(32),'crate','import',999,'foreign','OpenBoundary','','type',1
+             FROM rust_resolution_unit_summary_binding_owners o
+             JOIN resolution_unit_summary_versions v USING(summary_id)
+             WHERE v.valid_until IS NULL AND o.module_path='crate::exports' AND o.kind='module'",
+                )
+            })
+            .unwrap();
+        let input = SelectedResolutionOperationInput::new(
+            analyzer.project(),
+            analyzer.inner.workspace_id(),
+            snapshots.as_ref(),
+            &languages,
+            &[],
+        );
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) = analyzer
+            .analyzer_store()
+            .open_selected_resolution_operation(input, &cancellation)
+            .unwrap()
+        else {
+            panic!("operation unavailable");
+        };
+        let keys = operation
+            .rust_crate_keys_for_file(Path::new("src/lib.rs"), &cancellation)
+            .unwrap();
+        assert!(!keys.is_empty());
+        let key = (
+            "src/lib.rs".to_owned(),
+            serde_json::to_string(&(
+                source.find("use crate").unwrap(),
+                ["crate", "exports"],
+                "type",
+                "CountMismatchSentinel",
+            ))
+            .unwrap(),
+        );
+        operation
+            .with_rust_forward_crate_scope(
+                &keys,
+                &cancellation,
+                |operation| analyzer.operation_read_frame(operation),
+                || {
+                    let host = analyzer.inner.derivations().unwrap();
+                    let before = host.counters(GlobKind::ID);
+                    for _ in 0..2 {
+                        let (answer, ledger) = capture_query_reads(analyzer, || {
+                            analyzer.local_glob_name_absence_question(&key)
+                        });
+                        assert_eq!(answer.unwrap(), RustGlobNameAbsence::Incomplete);
+                        assert!(ledger.publishable_keys().is_none());
+                    }
+                    let after = host.counters(GlobKind::ID);
+                    assert_eq!(after.recomputed, before.recomputed + 2);
+                    assert_eq!(after.verified_unchanged, before.verified_unchanged);
+                    Ok(())
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    #[hardwon("#12304: local glob proof on a narrowed operation added persistence refusals")]
+    fn certified_local_glob_bridge_reuses_and_refuses_changed_target() {
+        use super::super::route_kinds::RustLocalGlobNameAbsence as GlobKind;
+        use brokk_bifrost_analysis::analyzer::derivation_host::read_frame;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{
+            AnalyzerQueryScope, IAnalyzer, capture_query_reads,
+        };
+        use brokk_bifrost_rust::graph_support::RustGlobNameAbsence;
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::Demanded;
         use std::collections::HashSet;
         let source = "mod exports;\nuse crate::exports::*;\npub fn consume(_: &str) {}\n";
         let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
@@ -533,6 +767,12 @@ mod tests {
             assert_eq!(first.execution_dependences(),0,"{:?}",first.keys());
             let first_keys = first.publishable_keys().expect("local-glob receipt is publishable").into_iter().collect::<HashSet<_>>();
             let kind = super::super::route_kinds::RustLocalGlobNameAbsence::ID;
+            assert!(first_keys.iter().any(|read| matches!(
+                read,
+                brokk_bifrost_analysis::analyzer::ReadKey::Lookup {
+                    kind: brokk_bifrost_analysis::analyzer::read_ledger::LookupKind::Derivation(found), ..
+                } if *found == kind
+            )));
             let host = analyzer.inner.derivations().unwrap();
             let before = host.counters(kind);
             let (warm,second) = capture_query_reads(analyzer,read);
@@ -541,8 +781,28 @@ mod tests {
             assert_eq!(second.execution_dependences(),0,"{:?}",second.keys());
             assert_eq!(first_keys,second.publishable_keys().unwrap().into_iter().collect::<HashSet<_>>());
             let after = host.counters(kind);
-            assert!(after.current_hits+after.verified_unchanged > before.current_hits+before.verified_unchanged,
-                "unchanged question must reuse its recorded answer: {before:?} -> {after:?}");
+            assert!(after.verified_unchanged > before.verified_unchanged,
+                "a new Main lease must verify the recorded answer: {before:?} -> {after:?}");
+            let nonce = analyzer.analyzer_store().conn.execute(|conn|
+                brokk_bifrost_core::cache_db::publication_lineage::require_publication_nonce(conn)
+            )?;
+            let main = analyzer.open_main_route_inventory(nonce, &snapshots, &cancellation).unwrap();
+            let identity = brokk_bifrost_analysis::analyzer::derivation_host::rust_route_question_identity(
+                analyzer, analyzer.analyzer_store(), snapshots["rust"].clone(),
+            );
+            read_frame::with_local_glob_name_absence_main_bridge(identity, &main, || {
+                let demand = || host.demand::<GlobKind>(analyzer, &main, &key);
+                let Demanded::Available { value, complete: true, identity, .. } = demand() else {
+                    panic!("strict absence on a retained frame");
+                };
+                assert_eq!(value.absence, RustGlobNameAbsence::ClosedAbsent);
+                let before = host.counters(kind);
+                assert_eq!(host.verify_erased_for_test(analyzer, &main, kind, &GlobKind::question(&key)), Some(identity));
+                assert_eq!(host.counters(kind).recomputed,before.recomputed);
+                assert!(matches!(demand(),Demanded::Available { identity: warm,.. } if warm==identity));
+                assert!(host.counters(kind).current_hits > before.current_hits);
+            }).unwrap();
+            drop(main);
             let changed = git2::Oid::hash_object(git2::ObjectType::Blob,b"pub struct Other;\npub struct str;\n").unwrap();
             operation.ready.inventory.with_owned_temp_write(|conn| {
                 conn.execute("INSERT INTO temp.selected_resolution_content_mounts(storage_language,generation,persisted_relative_path,blob_oid,publication_digest,projection_digest) VALUES('rust',?1,'src/exports.rs',?2,zeroblob(32),zeroblob(32))",rusqlite::params![snapshots.get("rust").unwrap().generation.get(),changed.to_string()])?;
@@ -555,18 +815,194 @@ mod tests {
 
     #[test]
     #[hardwon(
+        "#15449: non-absence answers were refused persistence or inherited unrelated broad inventory gaps"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#15449: inspect the pinned test reader"
+    )]
+    fn local_glob_non_absence_reuses_with_broad_inventory_incomplete() {
+        use super::super::route_kinds::RustLocalGlobNameAbsence as GlobKind;
+        use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
+        use brokk_bifrost_analysis::analyzer::derivation_host::read_frame;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{
+            AnalyzerQueryScope, IAnalyzer, QueryReadReceipt,
+        };
+        use brokk_bifrost_analysis::analyzer::read_ledger::{LookupKind, ReadKey};
+        use brokk_bifrost_rust::graph_support::RustGlobNameAbsence;
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::{Demanded, ReuseValidity};
+
+        let source = "mod exports;\nuse crate::exports::*;\n";
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='glob_open'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", source)
+            .file(
+                "src/exports.rs",
+                "pub struct Present;\n#[cfg(custom_build_flag)] pub struct Maybe;\n",
+            )
+            .build();
+        let workspace = project.certified_workspace_analyzer(Default::default());
+        let analyzer =
+            resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        workspace.store().unwrap().execute_selection_publication(|conn| {
+            let _fixture = brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(conn);
+            assert_eq!(conn.execute(
+                "UPDATE rust_resolution_unit_summary_contexts SET broad_complete=0 WHERE crate_name='glob_open'",
+                [],
+            ).unwrap(), 1);
+        });
+
+        let snapshots = analyzer.inner.selected_workspace_snapshots();
+        let cancellation = CancellationToken::default();
+        let selected = analyzer
+            .open_selected_rust_inventory(&cancellation)
+            .unwrap();
+        let brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventoryOutcome::Ready(selected) = selected else {
+            panic!("operation inventory unavailable")
+        };
+        let nonce = brokk_bifrost_core::cache_db::publication_lineage::require_publication_nonce(
+            selected.connection(),
+        )
+        .unwrap();
+        drop(selected);
+
+        let host = analyzer.inner.derivations().unwrap();
+        for (path, start, name, expected) in [
+            (
+                "src/lib.rs",
+                source.find("use crate").unwrap(),
+                "Present",
+                RustGlobNameAbsence::Present,
+            ),
+            (
+                "src/lib.rs",
+                source.find("use crate").unwrap(),
+                "Maybe",
+                RustGlobNameAbsence::Incomplete,
+            ),
+            (
+                "src/lib.rs",
+                source.len(),
+                "Present",
+                RustGlobNameAbsence::ExternalGlobInventoryUnavailable,
+            ),
+            (
+                "src/no_owner.rs",
+                0,
+                "Present",
+                RustGlobNameAbsence::ExternalGlobInventoryUnavailable,
+            ),
+        ] {
+            let key = (
+                path.to_owned(),
+                serde_json::to_string(&(start, ["crate", "exports"], "type", name)).unwrap(),
+            );
+            {
+                let main = analyzer
+                    .open_main_route_inventory(nonce, &snapshots, &cancellation)
+                    .unwrap();
+                let identity =
+                    brokk_bifrost_analysis::analyzer::derivation_host::rust_route_question_identity(
+                        analyzer,
+                        analyzer.analyzer_store(),
+                        snapshots.get("rust").unwrap().clone(),
+                    );
+                read_frame::with_local_glob_name_absence_main_bridge(identity, &main, || {
+                    let before = host.counters(GlobKind::ID);
+                    let question = GlobKind::question(&key);
+                    let verify =
+                        || host.verify_erased_for_test(analyzer, &main, GlobKind::ID, &question);
+                    assert_eq!(verify(), None);
+                    assert_eq!(host.counters(GlobKind::ID).recomputed, before.recomputed);
+                    for _ in 0..2 {
+                        let (answer, receipt) =
+                            QueryReadReceipt::capture_deferred(analyzer, || {
+                                host.demand::<GlobKind>(analyzer, &main, &key)
+                            });
+                        let Demanded::Available {
+                            value,
+                            complete: true,
+                            validity: ReuseValidity::Reusable,
+                            identity,
+                        } = answer
+                        else {
+                            panic!("expected reusable {expected:?} for {key:?}");
+                        };
+                        assert_eq!(value.absence, expected, "{key:?}");
+                        let before_verify = host.counters(GlobKind::ID).recomputed;
+                        assert_eq!(verify(), Some(identity));
+                        assert_eq!(host.counters(GlobKind::ID).recomputed, before_verify);
+                        assert!(!receipt.incomplete_reasons().iter().any(|reason| matches!(
+                            reason.base_cause(),
+                            QueryReadIncomplete::SemanticEvidenceGap(_)
+                        )));
+                    }
+                    assert!(host.counters(GlobKind::ID).current_hits > before.current_hits);
+                })
+                .unwrap();
+            }
+            let before = host.counters(GlobKind::ID);
+            let (answer, ledger) =
+                brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads(analyzer, || {
+                    analyzer.local_glob_name_absence_question(&key)
+                });
+            assert_eq!(answer.unwrap(), expected, "{key:?}");
+            assert_eq!(ledger.persistence_refusals(), 0);
+            assert_eq!(ledger.execution_dependences(), 0);
+            assert!(ledger.publishable_keys().unwrap().iter().any(|read| matches!(
+                read, ReadKey::Lookup { kind: LookupKind::Derivation(kind), .. } if *kind == GlobKind::ID
+            )));
+            assert!(host.counters(GlobKind::ID).verified_unchanged > before.verified_unchanged);
+        }
+    }
+
+    #[test]
+    #[hardwon(
         "#12304: an overlay outside the glob's closure refused the name-absence question that a fresh analysis answers"
     )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#15449: interrupt the operation test reader"
+    )]
     fn local_glob_bridge_answers_across_an_overlay_outside_its_closure() {
-        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+        use super::super::route_kinds::RustLocalGlobNameAbsence as GlobKind;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{
+            AnalyzerQueryScope, QueryReadReceipt, capture_query_reads,
+        };
+        use brokk_bifrost_analysis::analyzer::read_ledger::LookupKind;
+        use brokk_bifrost_analysis::analyzer::{QueryReadIncomplete, ReadKey};
+        use brokk_bifrost_rust::graph_support::RustCargoRouteError;
         use brokk_bifrost_rust::graph_support::RustGlobNameAbsence;
         const UNRELATED: &str = "pub fn unrelated() {}\n";
         const EDITED: &str = "pub fn unrelated() { let _ = 1; }\n";
         const EXPORTS: &str = "pub struct Other;\n";
         // Crate `b` is a workspace member that neither imports nor is imported
         // by `a`, so no file of `b` is in the closure of the glob in `a`.
-        let answer = |unrelated: &str, overlay: Option<(&str, &str)>| {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Target {
+            Local,
+            Foreign,
+            ForeignClaim,
+            ForeignGap,
+            Absent,
+            Unavailable,
+            External,
+        }
+        let answer = |unrelated: &str,
+                      overlay: Option<(&str, &str)>,
+                      target: Target,
+                      warm: bool| {
             let source = "mod exports;\nuse crate::exports::*;\npub fn consume(_: &str) {}\n";
+            let manifest = "[package]\nname='glob_b'\nversion='0.1.0'\nedition='2021'\n";
+            let b_manifest = if target == Target::Unavailable {
+                format!("{manifest}[lib]\npath='../shared.rs'\n")
+            } else {
+                manifest.to_owned()
+            };
             let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
                 .file(
                     "Cargo.toml",
@@ -578,13 +1014,73 @@ mod tests {
                 )
                 .file("a/src/lib.rs", source)
                 .file("a/src/exports.rs", EXPORTS)
-                .file(
-                    "b/Cargo.toml",
-                    "[package]\nname=\"glob_b\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
-                )
+                .file("b/Cargo.toml", &b_manifest)
+                .file("shared.rs", "pub fn shared() {}")
                 .file("b/src/lib.rs", unrelated)
+                .file("b/src/main.rs", "fn main() {}")
                 .build();
             let workspace = project.certified_workspace_analyzer(Default::default());
+            if target != Target::Local {
+                // Keep the glob's closure fixed while changing the route lookup.
+                workspace.store().unwrap().execute_selection_publication(move |conn| {
+                    let _fixture = brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(conn);
+                    let key: [u8; 32] = match target {
+                        Target::Foreign | Target::ForeignClaim | Target::ForeignGap => conn.query_row(
+                            "SELECT summary.unit_key FROM resolution_unit_summaries summary
+                             JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
+                             WHERE context.crate_name='glob_b' AND context.target_kind='lib'",
+                            [],
+                            |row| row.get(0),
+                        ).unwrap(),
+                        Target::Unavailable => conn.query_row(
+                            "SELECT unit_key FROM rust_package_unavailable_targets
+                             WHERE target_name='glob_b' AND target_kind='lib'",
+                            [],
+                            |row| row.get(0),
+                        ).unwrap(),
+                        Target::Absent | Target::External => [0; 32],
+                        Target::Local => unreachable!(),
+                    };
+                    assert_eq!(conn.execute(
+                        "UPDATE rust_resolution_unit_summary_glob_imports
+                         SET target_unit_key=?1,target_module_path='crate'
+                         WHERE summary_id IN (SELECT summary_id FROM rust_resolution_unit_summary_contexts
+                           WHERE crate_name='glob_a')",
+                        [key.as_slice()],
+                    ).unwrap(), 1);
+                    if target == Target::External {
+                        assert_eq!(conn.execute(
+                            "INSERT INTO resolution_unit_summary_dependencies
+                             SELECT summary_id,999,?1,zeroblob(32),'external',NULL
+                             FROM rust_resolution_unit_summary_contexts WHERE crate_name='glob_a'",
+                            [key.as_slice()],
+                        ).unwrap(), 1);
+                        assert_eq!(conn.execute(
+                            "INSERT INTO resolution_unit_summary_dependency_names
+                             SELECT summary_id,'normal','external_provider',999
+                             FROM rust_resolution_unit_summary_contexts WHERE crate_name='glob_a'",
+                            [],
+                        ).unwrap(), 1);
+                    }
+                    if target == Target::ForeignClaim {
+                        assert_eq!(conn.execute(
+                            "INSERT INTO rust_package_target_claims
+                             SELECT route_set_id,?1,'shared.rs'
+                             FROM rust_package_route_versions
+                             WHERE manifest_path='b/Cargo.toml' AND valid_until IS NULL",
+                            [key.as_slice()],
+                        ).unwrap(), 1);
+                    }
+                    if target == Target::ForeignGap {
+                        assert_eq!(conn.execute(
+                            "INSERT INTO rust_resolution_unit_summary_gaps(summary_id,gap_kind,subject,detail)
+                             SELECT summary_id,'unknown_activation','crate::ghost',jsonb(?1)
+                             FROM resolution_unit_summaries WHERE unit_key=?2",
+                            rusqlite::params![r#"{"path":"b/src/ghost.rs"}"#, key.as_slice()],
+                        ).unwrap(), 1);
+                    }
+                });
+            }
             let analyzer =
                 resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
             let cancellation = CancellationToken::default();
@@ -624,6 +1120,9 @@ mod tests {
                 .with_rust_forward_crate_scope(&keys, &cancellation, |operation| {
                     analyzer.operation_read_frame(operation)
                 }, || {
+                    if warm {
+                        assert!(analyzer.local_glob_name_absence_question(&key).is_ok());
+                    }
                     if let Some((path, content)) = overlay {
                         let changed =
                             git2::Oid::hash_object(git2::ObjectType::Blob, content.as_bytes())
@@ -633,27 +1132,141 @@ mod tests {
                             Ok(())
                         })?;
                     }
-                    result = analyzer.local_glob_name_absence_question(&key).ok();
+                    let ((answer, ledger), receipt) = QueryReadReceipt::capture_deferred(analyzer, || {
+                        capture_query_reads(analyzer, || analyzer.local_glob_name_absence_question(&key))
+                    });
+                    if matches!(target, Target::Foreign | Target::ForeignClaim | Target::ForeignGap | Target::Absent | Target::Unavailable) && overlay.is_some() {
+                        assert_eq!(answer, Err(RustCargoRouteError::Unavailable));
+                        assert!(receipt.incomplete_reasons().iter().any(|reason| matches!(
+                            reason.base_cause(), QueryReadIncomplete::ProofStopped { reason: "RustMembershipOverlaid", .. }
+                        )));
+                        assert!(!ledger.keys().iter().any(|read| matches!(
+                            read, ReadKey::Lookup { kind: LookupKind::Derivation(id), .. } if *id == GlobKind::ID
+                        )), "{:?}", ledger.keys());
+                    }
+                    if target == Target::External {
+                        assert_eq!(answer, Ok(RustGlobNameAbsence::ExternalGlobInventoryUnavailable),
+                            "external overlay receipt: {:?}", receipt.incomplete_reasons());
+                    }
+                    result = answer.ok();
+                    if target == Target::Local && overlay.is_some_and(|(path, _)| path == "b/src/lib.rs") {
+                        use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
+                        let token = CancellationToken::default();
+                        let scope = AnalyzerQueryScope::with_cancellation(analyzer, &token);
+                        let ((cancelled, ledger), receipt) = QueryReadReceipt::capture_deferred(analyzer, || {
+                            interrupt_sqlite_statement(
+                                operation.ready.inventory.connection(),
+                                "WITH paths AS (SELECT value FROM json_each(?2))",
+                                &token,
+                                || capture_query_reads(analyzer, || analyzer.local_glob_name_absence_question(&key)),
+                            )
+                        });
+                        assert_eq!(cancelled, Err(RustCargoRouteError::Cancelled));
+                        assert!(scope.store_error().is_none());
+                        assert!(receipt.incomplete_reasons().iter().any(|reason| matches!(
+                            reason.base_cause(), QueryReadIncomplete::ProofStopped {
+                                reason: "RustLocalGlobNameAbsenceBridgeUnavailable",
+                                cause: Some(DerivationExecutionCause::Cancelled),
+                            }
+                        )));
+                        assert!(!receipt.incomplete_reasons().iter().any(|reason| matches!(
+                            reason.base_cause(), QueryReadIncomplete::StoreFailure(_)
+                        )));
+                        assert!(!ledger.keys().iter().any(|read| matches!(
+                            read, ReadKey::Lookup { kind: LookupKind::Derivation(id), .. } if *id == GlobKind::ID
+                        )));
+                        drop(scope);
+                        assert_eq!(analyzer.local_glob_name_absence_question(&key).ok(), result);
+                    }
                     Ok(())
                 })
                 .unwrap();
             result
         };
-        let fresh_edited = answer(EDITED, None);
+        let fresh_edited = answer(EDITED, None, Target::Local, false);
         assert_eq!(fresh_edited, Some(RustGlobNameAbsence::ClosedAbsent));
         assert_eq!(
-            answer(UNRELATED, Some(("b/src/lib.rs", EDITED))),
+            answer(
+                UNRELATED,
+                Some(("b/src/lib.rs", EDITED)),
+                Target::Local,
+                false
+            ),
             fresh_edited,
             "an overlay of a file the glob's closure does not list agrees with a fresh analysis of the same files"
         );
         assert_eq!(
             answer(
                 UNRELATED,
-                Some(("a/src/exports.rs", "pub struct Other;\npub struct str;\n"))
+                Some(("a/src/exports.rs", "pub struct Other;\npub struct str;\n")),
+                Target::Local,
+                false,
             ),
             None,
             "an overlay of a closure file cannot borrow Main's absence"
         );
+        for warm in [false, true] {
+            assert_eq!(
+                answer(
+                    UNRELATED,
+                    Some(("b/src/lib.rs", EDITED)),
+                    Target::Foreign,
+                    warm
+                ),
+                None,
+                "an overlay of a consulted out-of-closure member must refuse a Main receipt (warm={warm})"
+            );
+            assert_eq!(
+                answer(
+                    UNRELATED,
+                    Some(("shared.rs", EDITED)),
+                    Target::ForeignClaim,
+                    warm
+                ),
+                None,
+                "a consulted unit can list the source only in its target claims"
+            );
+            assert_eq!(
+                answer(
+                    UNRELATED,
+                    Some(("b/src/main.rs", "fn main() { let _ = 1; }")),
+                    Target::ForeignGap,
+                    warm
+                ),
+                None,
+                "a member of another unit does not prove independence from a consulted placement gap"
+            );
+            assert_eq!(
+                answer(
+                    UNRELATED,
+                    Some(("b/src/lib.rs", EDITED)),
+                    Target::Absent,
+                    warm
+                ),
+                None,
+                "source edits cannot borrow Main's answer for an unclassified negative unit"
+            );
+            assert_eq!(
+                answer(
+                    UNRELATED,
+                    Some(("shared.rs", EDITED)),
+                    Target::Unavailable,
+                    warm
+                ),
+                None,
+                "a consulted unavailable carrier cannot certify a source overlay"
+            );
+            assert_eq!(
+                answer(
+                    UNRELATED,
+                    Some(("b/src/lib.rs", EDITED)),
+                    Target::External,
+                    warm
+                ),
+                Some(RustGlobNameAbsence::ExternalGlobInventoryUnavailable),
+                "a proved external negative unit can admit an unrelated overlay"
+            );
+        }
     }
 
     #[test]
@@ -821,7 +1434,7 @@ mod tests {
                         "std",
                         brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace::Type,
                         Some(&cancellation)
-                    ), Some(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_rows::RustAbsoluteRoot::External(path)) if path == ["std"]));
+                    ), Some(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_rows::RustAbsoluteRoot::Standard(path)) if path == ["std"]));
                 Ok(())
             })
             .unwrap();
@@ -955,7 +1568,7 @@ mod tests {
                 "std",
                 brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace::Type,
                 Some(&cancellation)
-            ), Some(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_rows::RustAbsoluteRoot::External(path)) if path == ["std"])
+            ), Some(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_rows::RustAbsoluteRoot::Standard(path)) if path == ["std"])
         );
         // A non-Rust overlay does not change the Main route answer.
         inventory.with_owned_temp_write(|conn| {
@@ -970,7 +1583,7 @@ mod tests {
                 "std",
                 brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace::Type,
                 Some(&cancellation)
-            ), Some(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_rows::RustAbsoluteRoot::External(path)) if path == ["std"])
+            ), Some(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_rows::RustAbsoluteRoot::Standard(path)) if path == ["std"])
         );
         for (path, source, expected) in [
             (
@@ -1116,17 +1729,17 @@ mod tests {
 
     fn scoped_replay_opener(
         analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+        snapshots: &brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots,
         visit: &mut dyn FnMut(&brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'_>),
     ) -> Result<(), UnavailableCause> {
         let analyzer =
             resolve_analyzer::<super::super::RustAnalyzer>(analyzer).expect("Rust replay analyzer");
         let cancellation = CancellationToken::default();
-        let snapshots = analyzer.inner.selected_workspace_snapshots();
         let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
         let input = SelectedResolutionOperationInput::new(
             analyzer.inner.project(),
             analyzer.inner.workspace_id(),
-            snapshots.as_ref(),
+            snapshots,
             &languages,
             &[],
         );
@@ -1358,6 +1971,7 @@ mod tests {
         };
         use brokk_bifrost_analysis::analyzer::derivation_host::ReplayResult;
         REPLAY_CONFIGURATION_OVERLAY.set(false);
+        let _replay_scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(analyzer);
         assert!(matches!(
             host.replay(
                 analyzer,

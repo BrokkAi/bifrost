@@ -772,6 +772,7 @@ fn import_semantic_document(
         members.push(MemberFact {
             target_independent: None,
             inherent_impl_self_arguments: None,
+            inherent_impl_bounds: None,
             implemented_trait: None,
             self_form: None,
             non_overridable: None,
@@ -920,6 +921,7 @@ fn import_semantic_document(
             members.push(MemberFact {
                 target_independent: None,
                 inherent_impl_self_arguments: None,
+                inherent_impl_bounds: None,
                 implemented_trait: None,
                 self_form: None,
                 non_overridable: None,
@@ -2941,6 +2943,7 @@ fn import_value_transfer_facts(
                     drop_effects: None,
                     drop_review: None,
                     interior_mutability: None,
+                    storage_exclusivity: None,
                 });
                 match (payload.aspect, payload.semantics) {
                     (CsmiTypeValueSemanticsAspect::Copy, CsmiTypeSemantics::Trivial {}) => {

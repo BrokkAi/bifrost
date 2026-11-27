@@ -64,14 +64,19 @@ use std::sync::Arc;
 /// one derivation.
 #[derive(Default)]
 pub(super) struct TopologyTraversalCache {
+    pub(super) reporting: TopologyReportingState,
     topology: CaptureScopedMemo<Option<Arc<WorkspaceTopology>>>,
-    reported: HashSet<(String, &'static str)>,
     /// The workspace's `rust-toolchain` evidence rows, read once per query
     /// for Rust build-configuration rows.
     pub(super) rust_toolchain: Option<Result<Arc<[DependencyEvidence]>, String>>,
     /// The execution dependences marked through this cache; the query joins it
     /// into its reuse verdict.
     pub(super) reuse: ReuseVerdict,
+}
+
+#[derive(Default)]
+pub(super) struct TopologyReportingState {
+    reported: HashSet<(String, &'static str)>,
 }
 
 impl TopologyTraversalCache {
@@ -153,7 +158,7 @@ impl TopologyTraversalCache {
 
     /// Whether `subject` has not yet been reported for `family`; records it.
     pub(super) fn first_report(&mut self, subject: String, family: &'static str) -> bool {
-        self.reported.insert((subject, family))
+        self.reporting.reported.insert((subject, family))
     }
 
     /// Report that the build model does not say which source set compiles one
@@ -203,10 +208,16 @@ impl TopologyTraversalCache {
         message: String,
         diagnostics: &mut Vec<CodeQueryDiagnostic>,
     ) {
-        if !self.reported.insert((subject.to_string(), detail)) {
+        if !self
+            .reporting
+            .reported
+            .insert((subject.to_string(), detail))
+        {
             return;
         }
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            origin_paths: super::DiagnosticOriginPaths::Global,
+            ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
             call_relation_facts: None,

@@ -15,7 +15,9 @@ mod rust_departing_tests_tests {
 
     use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse_rows::MODULE_SOURCES_SQL;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse_rows::ROOT_REFERENCES_SQL;
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse_rows::{
+        ROOT_REFERENCES_SQL, ROOT_ROUTE_COVERAGE_SQL,
+    };
 
     use brokk_bifrost_analysis::analyzer::resolution::local_identity::ResolutionLookupSemanticRecipe;
 
@@ -617,6 +619,77 @@ mod rust_departing_tests_tests {
     }
 
     #[test]
+    #[hardwon("#11173: persisted root routes dropped the enum prefix before a variant")]
+    fn placement_routes_find_local_and_foreign_enum_variants() {
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+            DefinitionLookupRequest, DefinitionLookupStatus,
+            trace::resolve_definition_batch_with_trace,
+        };
+
+        let local = "pub fn caller() -> crate::E { crate::E::V }";
+        let foreign = "pub fn caller() -> renamed::E { ::renamed::E::V }";
+        let local_fixture = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[package]\nname='demo'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", "pub enum E { V } mod caller;")
+            .file("src/caller.rs", local)
+            .build();
+        let foreign_fixture = workspace_api_client("pub enum E { V }", foreign);
+        for (fixture, declaration, caller, source) in [
+            (&local_fixture, "src/lib.rs", "src/caller.rs", local),
+            (
+                &foreign_fixture,
+                "api/src/lib.rs",
+                "client/src/lib.rs",
+                foreign,
+            ),
+        ] {
+            let analyzer = fixture.workspace_analyzer(AnalyzerConfig::default());
+            let file = fixture.file(caller);
+            let start = source.rfind("::V").unwrap() + 2;
+            let resolution = resolve_definition_batch_with_trace(
+                analyzer.analyzer(),
+                vec![DefinitionLookupRequest {
+                    file: file.clone(),
+                    start_byte: Some(start),
+                    end_byte: Some(start + 1),
+                    line: None,
+                    column: None,
+                }],
+                file,
+                std::sync::Arc::<str>::from(source),
+                &CancellationToken::new(),
+            );
+            let point = &resolution[0].0;
+            assert_eq!(point.status, DefinitionLookupStatus::Resolved, "{point:?}");
+            assert!(matches!(point.definitions.as_slice(), [unit] if unit.identifier() == "V"));
+            {
+                let conn = analyzer.store().unwrap().conn.lock().unwrap();
+                assert!(
+                    conn.prepare(
+                        "SELECT 1 FROM rust_placement_root_routes
+                         WHERE rel_path=?1 AND target_module_path='crate::E' AND target_name='V'",
+                    )
+                    .unwrap()
+                    .exists([caller])
+                    .unwrap(),
+                    "expected a persisted enum continuation for {caller}"
+                );
+            }
+            let reverse = inverse_result_for(fixture, declaration, "V");
+            assert!(
+                reverse
+                    .edges
+                    .iter()
+                    .any(|edge| edge.site.file.rel_path() == std::path::Path::new(caller)),
+                "{reverse:?}"
+            );
+        }
+    }
+
+    #[test]
     #[hardwon("62fb17236b23: reverse candidate discovery scanned unrelated same-name routes")]
     fn reverse_root_candidates_ignore_unrelated_same_named_references() {
         let mut measurements = Vec::new();
@@ -654,7 +727,7 @@ mod rust_departing_tests_tests {
             conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
             brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
             prepare_pin_context(&conn);
-            conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,persisted_relative_path) SELECT row_number() OVER(),blob_id,'rust',rel_path FROM (SELECT DISTINCT blob_id,rel_path FROM rust_crate_container_sources)", []).unwrap();
+            conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,file_version_id,blob_id,storage_language,persisted_relative_path) SELECT row_number() OVER(),row_number() OVER(),blob_id,'rust',rel_path FROM (SELECT DISTINCT blob_id,rel_path FROM rust_crate_container_sources)", []).unwrap();
             conn.execute_batch(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
             for state in PlannerStatisticsState::BOTH {
                 state.install(&conn);
@@ -665,35 +738,13 @@ mod rust_departing_tests_tests {
                         |row| row.get(0),
                     )
                     .unwrap();
-                let mut root_pin = pinned("rust_reverse_root_references");
-                root_pin.params = vec![
-                    Value::Blob(key.clone()),
-                    Value::Text("crate".into()),
-                    Value::Text("target".into()),
-                ];
-                eprintln!(
-                    "root candidate plan unrelated={unrelated} {state}: {:?}",
-                    explain_pin(&conn, &root_pin)
-                );
-                let mut statement = conn.prepare(ROOT_REFERENCES_SQL).unwrap();
-                let rows = statement
-                    .query_map(params![key, "crate", "target"], |row| {
-                        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-                    })
-                    .unwrap()
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .unwrap();
+                let (rows, steps) = placement_root_candidates(&conn, &key);
                 assert_eq!(
                     rows.len(),
                     1,
                     "only the selected crate route can name this definition: {rows:?}"
                 );
-                measurements.push((
-                    unrelated,
-                    state,
-                    rows.len(),
-                    statement.get_status(rusqlite::StatementStatus::VmStep),
-                ));
+                measurements.push((unrelated, state, rows.len(), steps));
             }
         }
         eprintln!("same-name different-route candidate reads: {measurements:?}");
@@ -739,7 +790,7 @@ mod rust_departing_tests_tests {
             conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
             brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
             prepare_pin_context(&conn);
-            conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id,storage_language,persisted_relative_path) SELECT row_number() OVER(),blob_id,'rust',rel_path FROM (SELECT DISTINCT blob_id,rel_path FROM rust_crate_container_sources)", []).unwrap();
+            conn.execute("INSERT INTO selected_resolution_mounts(mount_ordinal,file_version_id,blob_id,storage_language,persisted_relative_path) SELECT row_number() OVER(),row_number() OVER(),blob_id,'rust',rel_path FROM (SELECT DISTINCT blob_id,rel_path FROM rust_crate_container_sources)", []).unwrap();
             conn.execute_batch(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::SELECTED_MODULE_PLACEMENTS_FILL_SQL).unwrap();
             for state in PlannerStatisticsState::BOTH {
                 state.install(&conn);
@@ -750,24 +801,58 @@ mod rust_departing_tests_tests {
                         |row| row.get(0),
                     )
                     .unwrap();
-                let mut statement = conn.prepare(ROOT_REFERENCES_SQL).unwrap();
-                let rows = statement
-                    .query_map(params![key, "crate", "target"], |row| {
-                        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
-                    })
-                    .unwrap()
-                    .collect::<rusqlite::Result<Vec<_>>>()
-                    .unwrap();
+                let (rows, steps) = placement_root_candidates(&conn, &key);
                 assert_eq!(
                     rows.len(),
                     1,
                     "one rooted call, no decoy references: {rows:?}"
                 );
-                measurements.push((
-                    unrelated,
-                    state,
-                    statement.get_status(rusqlite::StatementStatus::VmStep),
-                ));
+                measurements.push((unrelated, state, steps));
+            }
+            if unrelated == 32 {
+                let empty_products: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM rust_placement_root_route_seals seal
+                         JOIN selected_rust_root_route_coverage coverage USING(authority_digest)
+                         WHERE seal.route_count=0 AND seal.rel_path LIKE 'src/decoy%.rs'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(empty_products, 32, "zero-route placements are sealed");
+                conn.execute(
+                    "INSERT INTO selected_resolution_mounts(mount_ordinal, blob_id, storage_language, persisted_relative_path)
+                     VALUES(100000, -1, 'rust', 'overlay-only.rs')",
+                    [],
+                )
+                .unwrap();
+                assert!(
+                    !conn
+                        .prepare(ROOT_ROUTE_COVERAGE_SQL)
+                        .unwrap()
+                        .exists([])
+                        .unwrap(),
+                    "a transient Rust mount without a mask cannot use disk coverage"
+                );
+                conn.execute(
+                    "DELETE FROM selected_resolution_mounts WHERE mount_ordinal=100000",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO selected_resolution_overlay_masks(storage_language,persisted_relative_path,intent)
+                     VALUES('rust','src/lib.rs','replacement')",
+                    [],
+                )
+                .unwrap();
+                assert!(
+                    !conn
+                        .prepare("SELECT 1 FROM selected_rust_root_route_coverage")
+                        .unwrap()
+                        .exists([])
+                        .unwrap(),
+                    "a changed Rust mount must not use disk coverage"
+                );
             }
         }
         eprintln!("root candidate name VM steps: {measurements:?}");
@@ -778,6 +863,45 @@ mod rust_departing_tests_tests {
                 "unrelated declarations are not candidate reads: {measurements:?}"
             );
         }
+    }
+
+    fn placement_root_candidates(
+        conn: &rusqlite::Connection,
+        key: &[u8],
+    ) -> (Vec<(i64, i64)>, i32) {
+        let (authority, producer): (Vec<u8>, Vec<u8>) = conn
+            .query_row(ROOT_ROUTE_COVERAGE_SQL, [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .expect("settled fixture must certify root route coverage");
+        let mut pin = pinned("rust_reverse_root_references");
+        pin.params = vec![
+            Value::Blob(key.to_vec()),
+            Value::Text("crate".into()),
+            Value::Text("target".into()),
+            Value::Blob(authority.clone()),
+            Value::Blob(producer.clone()),
+        ];
+        let plan = explain_pin(conn, &pin);
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("rust_placement_root_routes_target")
+                    && step.contains("authority_digest=?")),
+            "{plan:?}"
+        );
+        let mut statement = conn.prepare(ROOT_REFERENCES_SQL).unwrap();
+        let rows: Vec<(i64, i64)> = statement
+            .query_map(
+                params![key, "crate", "target", authority, producer],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        (
+            rows,
+            statement.get_status(rusqlite::StatementStatus::VmStep),
+        )
     }
 
     /// The tier-1 root-route family is what build-time crate derivation reads
@@ -991,7 +1115,7 @@ mod rust_departing_tests_tests {
         assert_eq!(summary_keys, legacy_keys, "same-blob semantic keys");
 
         let legacy_exports_sql = "SELECT exports.topology_id, owner.crate_key,
-                exports.module_path, 'type', exports.name, exports.visibility, 0
+                exports.module_path, exports.namespace, exports.name, exports.visibility, 0
             FROM rust_crate_exports AS exports INDEXED BY rust_crate_exports_declaration
             CROSS JOIN selected_rust_crates AS owner ON owner.topology_id=exports.topology_id
             CROSS JOIN source_native_declaration_bridges AS export_bridge
@@ -1006,7 +1130,7 @@ mod rust_departing_tests_tests {
               ON target_unit.blob_id=target_bridge.blob_id
              AND target_unit.declaration_id=target_bridge.declaration_id
              AND target_unit.unit_key=export_unit.unit_key
-            WHERE exports.declaration_blob_id=?1 AND exports.namespace='type'
+            WHERE exports.declaration_blob_id=?1 AND exports.namespace IN ('type','value')
               AND exports.name=?2 AND exports.declaration_site<>?3
               AND EXISTS(SELECT 1 FROM rust_crate_container_sources AS source
                          INDEXED BY rust_crate_containers_path
@@ -1014,7 +1138,7 @@ mod rust_departing_tests_tests {
                            AND source.container_path=exports.module_path
                            AND source.blob_id=exports.declaration_blob_id
                            AND source.rel_path=?4)";
-        let legacy_exports = conn
+        let mut legacy_exports = conn
             .prepare(legacy_exports_sql)
             .unwrap()
             .query_map(params![blob, "Target", target_site, "src/lib.rs"], |row| {
@@ -1031,7 +1155,7 @@ mod rust_departing_tests_tests {
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
-        let summary_exports = conn
+        let mut summary_exports = conn
             .prepare(SAME_BLOB_TYPE_EXPORTS_SQL)
             .unwrap()
             .query_map(params![blob, "Target", target_site, "src/lib.rs"], |row| {
@@ -1048,6 +1172,8 @@ mod rust_departing_tests_tests {
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
+        legacy_exports.sort_unstable();
+        summary_exports.sort_unstable();
         assert_eq!(summary_exports, legacy_exports, "same-blob exports");
 
         for state in PlannerStatisticsState::BOTH {
@@ -1264,8 +1390,6 @@ WHERE roots.source_kind='declared'
                     "caller roots for {candidate_path}"
                 );
             }
-            let oracle = conn.prepare("SELECT topology_id,module_path,namespace,name FROM rust_crate_exports_reachable WHERE declaration_blob_id=?1 AND declaration_site=?2 ORDER BY 1,2,3,4").unwrap().query_map(params![blob, site], |row| Ok((row.get::<_, i64>(0)?,row.get::<_, String>(1)?,row.get::<_, String>(2)?,row.get::<_, String>(3)?))).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
-            assert_eq!(oracle.len(), 3, "{oracle:?}");
             for state in PlannerStatisticsState::BOTH {
                 state.install(&conn);
                 let mut export_pin = pinned("rust_reverse_exports");
@@ -1289,7 +1413,13 @@ WHERE roots.source_kind='declared'
                     .unwrap();
                 rows.sort();
                 rows.dedup();
-                assert_eq!(rows, oracle, "{state:?}");
+                let mut names = rows.iter().map(|row| row.3.as_str()).collect::<Vec<_>>();
+                names.sort_unstable();
+                assert_eq!(
+                    names,
+                    ["renamed", "target", "target"],
+                    "{state:?}: {rows:?}"
+                );
                 let export_work = statement.get_status(rusqlite::StatementStatus::VmStep);
                 let mut legacy_module_statement = conn
                     .prepare(
@@ -1408,7 +1538,7 @@ WHERE roots.source_kind='declared'
                     .unwrap();
                 let mut summary_import_statement = conn.prepare(IMPORTS_SQL).unwrap();
                 let mut summary_imports = summary_import_statement
-                    .query_map(params![import_key, "crate", "target"], |row| {
+                    .query_map(params![import_key, "crate", "target", "value"], |row| {
                         Ok((
                             row.get::<_, i64>(0)?,
                             row.get::<_, String>(1)?,
@@ -1429,10 +1559,11 @@ WHERE roots.source_kind='declared'
                     Value::Blob(import_key.clone()),
                     Value::Text("crate".into()),
                     Value::Text("target".into()),
+                    Value::Text("value".into()),
                 ];
                 let mut imports = conn.prepare(&import_pin.sql).unwrap();
                 let mut bindings = imports
-                    .query_map(params![import_key, "crate", "target"], |row| {
+                    .query_map(params![import_key, "crate", "target", "value"], |row| {
                         Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
                     })
                     .unwrap()
@@ -1552,10 +1683,12 @@ WHERE roots.source_kind='declared'
                                 Value::Blob(key.clone()),
                                 Value::Text("crate".into()),
                                 Value::Text("renamed".into()),
+                                Value::Blob(vec![0; 32]),
+                                Value::Blob(vec![0; 32]),
                             ];
                             p
                         },
-                        "rust_resolution_unit_summary_root_routes_target",
+                        "rust_placement_root_routes_target",
                     ),
                     (
                         {
@@ -1653,9 +1786,8 @@ WHERE roots.source_kind='declared'
                     );
                     if pin.name == "rust_reverse_root_references" {
                         assert!(
-                            plan.iter().any(|row| {
-                                row.contains("rust_resolution_unit_summary_root_routes_target")
-                            }),
+                            plan.iter()
+                                .any(|row| { row.contains("rust_placement_root_routes_target") }),
                             "{state:?} {} must seek live root routes by target identity: {plan:?}",
                             pin.name
                         );

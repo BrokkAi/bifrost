@@ -91,6 +91,21 @@ WHERE (mount.semantic_language='java' AND NOT EXISTS (
            AND singleton.kind='companion'))
 "#;
 
+/// Whether a persisted `unit_signature_metadata.callable_override_modifier`
+/// tag declares the callable abstract (`Some(true)`), explicitly not abstract
+/// (`Some(false)`) or says nothing about it (`None`). The column's CHECK admits
+/// exactly these tags; any other tag is a corrupt row.
+fn decode_override_modifier(modifier: Option<&str>) -> StoreResult<Option<bool>> {
+    match modifier {
+        Some("abstract") => Ok(Some(true)),
+        Some("not_declared") => Ok(Some(false)),
+        Some("virtual" | "override" | "hiding") | None => Ok(None),
+        Some(other) => Err(StoreError::corrupt(format!(
+            "invalid callable override modifier {other:?}"
+        ))),
+    }
+}
+
 pub(super) fn read(
     source: &SelectedResolutionTypedSource<'_, '_>,
     definitions: &[SemanticId],
@@ -155,11 +170,7 @@ pub(super) fn read(
                     },
                     CodeUnitType::Function if row.get::<_, bool>(8)? => {
                         let modifier: Option<String> = row.get(5)?;
-                        let is_abstract = match modifier.as_deref() {
-                            Some("abstract") => Some(true),
-                            Some("not_declared") => Some(false),
-                            _ => None,
-                        };
+                        let is_abstract = decode_override_modifier(modifier.as_deref())?;
                         let visibility: Option<String> = row.get(7)?;
                         let visibility = visibility
                             .as_deref()
@@ -253,4 +264,68 @@ pub(super) fn read(
         }
     }
     Ok((!cancellation.is_cancelled()).then(|| result.into_values().collect()))
+}
+
+#[cfg(test)]
+mod persisted_modifier_tests {
+    use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15587: an unrecognized persisted callable override modifier was read as no modifier"
+    )]
+    fn corrupt_override_modifier_fails_closed_while_the_check_constraint_exists() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let tags = [
+            "abstract",
+            "not_declared",
+            "virtual",
+            "override",
+            "hiding",
+            "corrupt_modifier",
+        ];
+        for (ordinal, tag) in tags.into_iter().enumerate() {
+            // The valid tags insert with the CHECK enforced.
+            let corrupt = tag == "corrupt_modifier";
+            if corrupt {
+                conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+                    .unwrap();
+            }
+            let inserted = conn.execute(
+                "INSERT INTO unit_signature_metadata(blob_id, lang, unit_key, ordinal, label, callable_override_modifier) VALUES(1, 'java', 1, ?1, 'm', ?2)",
+                rusqlite::params![ordinal as i64, tag],
+            );
+            conn.execute_batch("PRAGMA ignore_check_constraints=OFF")
+                .unwrap();
+            inserted.unwrap();
+        }
+        // Without the pragma the CHECK still refuses the corrupt tag.
+        assert!(
+            conn.execute(
+                "INSERT INTO unit_signature_metadata(blob_id, lang, unit_key, ordinal, label, callable_override_modifier) VALUES(1, 'java', 2, 0, 'm', 'corrupt_modifier')",
+                [],
+            )
+            .is_err()
+        );
+        let decoded = conn
+            .prepare(
+                "SELECT callable_override_modifier FROM unit_signature_metadata ORDER BY ordinal",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .map(|tag| decode_override_modifier(Some(&tag.unwrap())))
+            .collect::<Vec<_>>();
+        assert_eq!(decoded.len(), 6);
+        assert_eq!(decoded[0].as_ref().unwrap(), &Some(true));
+        assert_eq!(decoded[1].as_ref().unwrap(), &Some(false));
+        for valid in &decoded[2..5] {
+            assert_eq!(valid.as_ref().unwrap(), &None);
+        }
+        let error = decoded[5].as_ref().unwrap_err();
+        assert!(error.is_corrupt(), "{error:?}");
+        assert!(error.to_string().contains("corrupt_modifier"), "{error}");
+    }
 }

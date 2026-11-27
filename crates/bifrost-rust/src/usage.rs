@@ -362,6 +362,64 @@ pub struct RustBindingSeeds {
     unnamed_visibility: Vec<RustUnnamedImportVisibility>,
 }
 
+impl RustBindingSeeds {
+    /// Conservative storage charge, including the backing of shared handles.
+    pub fn retained_heap_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        use brokk_bifrost_core::retention_budget::RetainedBytes;
+        let identities = |set: &HashSet<RustSymbolIdentity>| {
+            allocation_size(set.capacity())
+                + set.capacity() * std::mem::size_of::<RustSymbolIdentity>()
+                + set
+                    .iter()
+                    .map(|identity| {
+                        identity.retained_bytes() - std::mem::size_of::<RustSymbolIdentity>()
+                    })
+                    .sum::<usize>()
+        };
+        let root_bytes = self
+            .roots
+            .iter()
+            .map(|unit| unit.allocated_bytes() + 4 * std::mem::size_of::<usize>())
+            .sum::<usize>();
+        root_bytes
+            + identities(&self.root_origins)
+            + identities(&self.identities)
+            + self.root_identities.iter().map(|(root, values)| {
+                root.allocated_bytes() + values.retained_bytes()
+            }).sum::<usize>()
+            + self.canonical_identities.iter().map(|(key, values)| {
+                key.retained_bytes() + std::mem::size_of_val(values) + identities(values)
+            }).sum::<usize>()
+            + self.identity_domains.iter().map(|(key, values)| {
+                key.retained_bytes() + std::mem::size_of_val(values)
+                    + crate::cache::vec_buffer_bytes(values)
+                    + values.iter().map(|domain| domain.weight_bytes() - std::mem::size_of::<Domain>()).sum::<usize>()
+            }).sum::<usize>()
+            + self.edges_by_importer.iter().map(|(file, edges)| {
+                file.retained_bytes() + crate::cache::weight_import_edges(edges)
+            }).sum::<usize>()
+            + self.verified_importers.iter().map(RetainedBytes::retained_bytes).sum::<usize>()
+            + crate::cache::vec_buffer_bytes(&self.unnamed_visibility)
+            + self.unnamed_visibility.iter().map(|route| {
+                route.target.retained_bytes() + route.importer.retained_bytes()
+                    + route.importer_module.retained_bytes() + route.domain.weight_bytes()
+                    + crate::cache::vec_buffer_bytes(&route.cfg_conditions)
+                    + route.cfg_conditions.iter().map(RustCfgCondition::allocated_retained_bytes).sum::<usize>()
+            }).sum::<usize>()
+            // Spare buckets and control bytes for the populated maps and sets.
+            + 4 * (self.root_identities.capacity() * std::mem::size_of::<(CodeUnit, Vec<RustSymbolIdentity>)>()
+                + self.canonical_identities.capacity() * std::mem::size_of::<(RustSymbolIdentity, HashSet<RustSymbolIdentity>)>()
+                + self.identity_domains.capacity() * std::mem::size_of::<(RustSymbolIdentity, Vec<Domain>)>()
+                + self.edges_by_importer.capacity() * std::mem::size_of::<(ProjectFile, Vec<RustImportEdge>)>()
+                + self.verified_importers.capacity() * std::mem::size_of::<ProjectFile>())
+    }
+
+    pub fn root_count(&self) -> usize {
+        self.roots.len()
+    }
+}
+
 /// One exact target made visible by an unnamed import route.
 ///
 /// `cfg_conditions` is the conjunction collected across a direct unnamed
@@ -833,7 +891,7 @@ impl RustUsageWalks<'_> {
             // Cargo target makes a private item in a large library degenerate
             // into a near-workspace scan.
             if root.is_module() {
-                for file in self.files_that_can_reference_target_of(root.source()) {
+                for file in self.files_that_can_reference_target_of(root.source()).value {
                     if !keep_going() {
                         return Ok(None);
                     }
@@ -1175,7 +1233,7 @@ impl RustUsageWalks<'_> {
         analyzer: &dyn RustFactSource,
         module_files: &[ProjectFile],
         export_name: &str,
-    ) -> Result<BTreeSet<(ProjectFile, String)>, RustCargoRouteError> {
+    ) -> Result<Option<BTreeSet<(ProjectFile, String)>>, RustCargoRouteError> {
         enum Work {
             Visit {
                 file: ProjectFile,
@@ -1189,6 +1247,7 @@ impl RustUsageWalks<'_> {
             },
         }
 
+        let keep_going = || !self.cancelled();
         let mut targets = BTreeSet::new();
         let mut visited = HashSet::default();
         let mut pending = module_files
@@ -1202,7 +1261,7 @@ impl RustUsageWalks<'_> {
             .collect::<Vec<_>>();
         while let Some(work) = pending.pop() {
             if self.cancelled() {
-                return Err(RustCargoRouteError::Cancelled);
+                return Ok(None);
             }
             let (module_file, export_name, reached_through_reexport) = match work {
                 Work::DeclarationFallback {
@@ -1211,13 +1270,16 @@ impl RustUsageWalks<'_> {
                     target_count,
                 } => {
                     if targets.len() == target_count {
-                        let keep_going = || !self.cancelled();
-                        targets.extend(rust_declaration_targets_in_files_while(
+                        match rust_declaration_targets_in_files_while(
                             analyzer,
                             &files,
                             &name,
                             &keep_going,
-                        )?);
+                        ) {
+                            Ok(found) => targets.extend(found),
+                            Err(RustCargoRouteError::Cancelled) => return Ok(None),
+                            Err(error) => return Err(error),
+                        }
                     }
                     continue;
                 }
@@ -1237,9 +1299,14 @@ impl RustUsageWalks<'_> {
             if !self.is_analyzed(&module_file) {
                 continue;
             }
-            let index = analyzer
-                .export_index_of(&module_file)
-                .map_err(RustCargoRouteError::from)?;
+            let index = match analyzer
+                .export_index_of_while(&module_file, &keep_going)
+                .map_err(RustCargoRouteError::from)
+            {
+                Ok(index) => index,
+                Err(RustCargoRouteError::Cancelled) => return Ok(None),
+                Err(error) => return Err(error),
+            };
 
             for star in index.reexport_stars.iter().rev() {
                 let files = self.resolve(&module_file, &star.module_specifier);
@@ -1287,7 +1354,7 @@ impl RustUsageWalks<'_> {
                 });
             }
         }
-        Ok(targets)
+        Ok(keep_going().then_some(targets))
     }
 }
 
@@ -1407,7 +1474,10 @@ pub fn rust_file_is_actual_crate_root_with(
     analyzer: &dyn RustFactSource,
     file: &ProjectFile,
 ) -> Result<bool, RustCargoRouteError> {
-    if !analyzer.is_selected_source(file) {
+    if !matches!(
+        crate::graph_support::source_membership_with_completion(analyzer, file),
+        brokk_bifrost_core::analyzer::project::SelectedSourceMembership::Selected(_)
+    ) {
         return Ok(false);
     }
     let caches = analyzer.crate_naming_caches();
@@ -1729,11 +1799,13 @@ fn visible_namespace_module_routes(
                         }
                     }
                     if candidate_identities.is_empty() {
-                        let export_targets = walks.export_targets_from_files(
-                            analyzer,
-                            std::slice::from_ref(&route.target_file),
-                            imported_name,
-                        )?;
+                        let export_targets = walks
+                            .export_targets_from_files(
+                                analyzer,
+                                std::slice::from_ref(&route.target_file),
+                                imported_name,
+                            )?
+                            .ok_or(RustCargoRouteError::Cancelled)?;
                         candidate_identities = Vec::new();
                         for (target_file, target_name) in export_targets {
                             candidate_identities.extend(
@@ -1865,20 +1937,17 @@ fn seed_identities_for_resolved_module_route(
             matches.insert(identity);
         }
     }
-    let origin_routes = walks.origin_routes_of(&resolved.target_file)?;
+    let origin_routes = walks.origin_routes_for_module_name(
+        &resolved.target_file,
+        &resolved.target_module,
+        terminal,
+        namespace,
+    )?;
     matches.extend(
         origin_routes
-            .get(terminal)
             .into_iter()
-            .flatten()
-            .filter(|route| {
-                route.importer_module == resolved.target_module
-                    && route.path.len() == 1
-                    && route.path[0] == terminal
-                    && route.namespace.accepts(namespace)
-                    && route.domain.contains_module(module)
-            })
-            .map(|route| route.origin.clone()),
+            .filter(|route| route.domain.contains_module(module))
+            .map(|route| route.origin),
     );
     Ok(matches)
 }
@@ -1994,22 +2063,17 @@ pub fn usage_reference_at_with_walks(
         let absolute_route_admitted = |provenance| {
             rust_route_provenance_is_admitted(provenance, leading_absolute, leading_absolute_local)
         };
-        let file_origin_routes = walks.origin_routes_of(file)?;
-        let origin_routes = file_origin_routes
-            .get(segments[0])
+        let origin_routes = walks
+            .origin_routes_for_point(
+                file,
+                module,
+                byte,
+                segments,
+                namespace,
+                absolute_route_admitted,
+            )?
             .into_iter()
-            .flatten()
-            .filter(|route| {
-                route.importer_module == *module
-                    && route.extent.contains(byte)
-                    && route.namespace.accepts(namespace)
-                    && route.domain.contains_module(module)
-                    && absolute_route_admitted(route.provenance)
-                    && segments
-                        .iter()
-                        .copied()
-                        .eq(route.path.iter().map(String::as_str))
-            })
+            .filter(|route| route.domain.contains_module(module))
             .collect::<Vec<_>>();
         // A `use` inside a function body shadows the enclosing module's own
         // declaration of the same name for the rest of that body, so the local
@@ -2203,10 +2267,7 @@ pub fn usage_reference_at_with_walks(
                             None
                         }
                     }
-                    None if file_origin_routes
-                        .get(segments[0])
-                        .is_some_and(|routes| !routes.is_empty()) =>
-                    {
+                    None if walks.has_any_origin_route_for_first_segment(file, segments[0])? => {
                         // A structured import for this name exists, but none
                         // is visible at this byte. The file-wide reference
                         // context cannot restore a function-local import
@@ -2438,11 +2499,9 @@ pub fn exported_targets_from_files(
     export_name: &str,
 ) -> Result<BTreeSet<(ProjectFile, String)>, RustCargoRouteError> {
     crate::graph_support::with_usage_read_frame(analyzer, || {
-        RustUsageWalks::new(analyzer, token)?.export_targets_from_files(
-            analyzer,
-            module_files,
-            export_name,
-        )
+        RustUsageWalks::new(analyzer, token)?
+            .export_targets_from_files(analyzer, module_files, export_name)?
+            .ok_or(RustCargoRouteError::Cancelled)
     })
 }
 
@@ -2454,11 +2513,9 @@ pub fn exported_targets_from_files_while(
     keep_going: &dyn Fn() -> bool,
 ) -> Result<BTreeSet<(ProjectFile, String)>, RustCargoRouteError> {
     crate::graph_support::with_usage_read_frame(analyzer, || {
-        RustUsageWalks::new_while(analyzer, token, keep_going)?.export_targets_from_files(
-            analyzer,
-            module_files,
-            export_name,
-        )
+        RustUsageWalks::new_while(analyzer, token, keep_going)?
+            .export_targets_from_files(analyzer, module_files, export_name)?
+            .ok_or(RustCargoRouteError::Cancelled)
     })
 }
 

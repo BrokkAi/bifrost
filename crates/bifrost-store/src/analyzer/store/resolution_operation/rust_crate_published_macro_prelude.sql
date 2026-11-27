@@ -1,6 +1,6 @@
 -- Crate-wide macro-use is inherited at request time, not an own binding.
-, macro_prelude_owners AS (
- SELECT DISTINCT provider.summary_id,provider_owner.owner_handle,provider.topology_id,provider_owner.module_path,provider_owner.closed
+, macro_prelude_candidates AS (
+ SELECT dependency.dependency_unit_key
  FROM selected_rust_unit_summaries AS requester
  CROSS JOIN temp.rust_unit_summary_placements AS placement
   ON placement.summary_id=requester.summary_id AND placement.module_path='crate'
@@ -19,11 +19,15 @@
  CROSS JOIN main.resolution_unit_summary_dependencies AS dependency
   ON dependency.summary_id=extern_name.summary_id
  AND dependency.dependency_ordinal=extern_name.dependency_ordinal
+ WHERE ?3='macro' AND ?1=?5 AND requester.summary_id=?1
+ AND cr_cfg(imported.cfg_condition,json(context.cfg_atoms))=1
+)
+, macro_prelude_owners AS (
+ SELECT DISTINCT provider.summary_id,provider_owner.owner_handle,provider_owner.module_path,provider_owner.closed
+ FROM macro_prelude_candidates AS dependency
  CROSS JOIN selected_rust_unit_summaries AS provider
   ON provider.unit_key=dependency.dependency_unit_key
  CROSS JOIN rust_resolution_unit_summary_binding_owners AS provider_owner
   ON provider_owner.summary_id=provider.summary_id
  AND provider_owner.kind='module' AND provider_owner.module_path='crate'
- WHERE ?3='macro' AND ?1=?5 AND requester.topology_id=?1
- AND cr_cfg(imported.cfg_condition,json(context.cfg_atoms))=1
 )

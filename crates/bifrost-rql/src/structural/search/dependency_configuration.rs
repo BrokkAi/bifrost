@@ -91,7 +91,7 @@ pub(super) fn execute_dependency_configuration(
             .cancellation
             .is_some_and(CancellationToken::is_cancelled)
         {
-            return PlanExecution::cancelled(Vec::new());
+            return PlanExecution::cancelled();
         }
         if let Some(reason) =
             super::cross_domain::declared_document_gap(path, configuration_seeds, state)
@@ -129,7 +129,7 @@ pub(super) fn execute_dependency_configuration(
                 .cancellation
                 .is_some_and(CancellationToken::is_cancelled)
             {
-                return PlanExecution::cancelled(Vec::new());
+                return PlanExecution::cancelled();
             }
             if brokk_bifrost_core::analyzer::work_budget::LimitedCounter::from_usage(
                 contributions.len(),
@@ -308,6 +308,8 @@ pub(super) fn execute_dependency_configuration(
     let desired_rows = plan_rows_budget(terminal_cap, state, limits);
     let mut rows = Vec::new();
     let mut indexes = HashMap::default();
+    let mut reservation = MemoryReservation::new(state.memory_budget.clone());
+    let mut index_reservation = MemoryReservation::new(state.memory_budget.clone());
     let mut truncated = code.is_truncated() || configuration.is_truncated();
     let supports_version = super::dependency_evidence::mitigation_version_predicate(
         &relation.ecosystem,
@@ -321,7 +323,7 @@ pub(super) fn execute_dependency_configuration(
             .cancellation
             .is_some_and(CancellationToken::is_cancelled)
         {
-            return PlanExecution::cancelled(Vec::new());
+            return PlanExecution::cancelled();
         }
         if rows.len() >= desired_rows {
             push_pipeline_budget_diagnostic(diagnostics, &state.budget);
@@ -352,7 +354,7 @@ pub(super) fn execute_dependency_configuration(
                     FairSeedBudgetAdmission::Admitted => {}
                     FairSeedBudgetAdmission::Rejected(_) => retain_proof = false,
                     FairSeedBudgetAdmission::Cancelled => {
-                        return PlanExecution::cancelled(Vec::new());
+                        return PlanExecution::cancelled();
                     }
                 }
             }
@@ -369,7 +371,7 @@ pub(super) fn execute_dependency_configuration(
         identity.push(source_version.as_bytes());
         identity.push(key_name.as_deref().unwrap_or("").as_bytes());
         state.budget.pipeline_rows = state.budget.pipeline_rows.saturating_add(1);
-        insert_pipeline_row(
+        if let Err(exceeded) = insert_pipeline_row_budgeted(
             &mut rows,
             &mut indexes,
             PipelineValue::CrossDomain(Box::new(CrossDomainValue::DependencyConfiguration(
@@ -393,7 +395,15 @@ pub(super) fn execute_dependency_configuration(
             ))),
             code_row.traces,
             code_row.provenance_truncated,
-        );
+            &mut reservation,
+            &mut index_reservation,
+            &mut state.seed_cache,
+        ) {
+            push_memory_budget_diagnostic(diagnostics, exceeded, "dependency_configuration");
+            state.mark_execution_dependent();
+            truncated = true;
+            break;
+        }
     }
     if ownership_incomplete {
         gaps.push("some dependency witnesses have no established consuming owner; applicability remains unknown".to_owned());
@@ -418,5 +428,7 @@ pub(super) fn execute_dependency_configuration(
                 gaps.iter(),
             )));
     }
-    PlanExecution::new(rows, truncated)
+    drop(indexes);
+    drop(index_reservation);
+    PlanExecution::new(rows, truncated, reservation)
 }

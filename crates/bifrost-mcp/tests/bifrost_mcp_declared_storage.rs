@@ -18,7 +18,6 @@
 mod common;
 
 use std::path::Path;
-use std::process::Child;
 
 use brokk_bifrost_analysis::Language;
 // The analysis and store libraries reach their language tables through
@@ -41,17 +40,21 @@ fn fixture_file(root: &Path, relative: &str) -> String {
     String::from_utf8(bytes).expect("fixture file is UTF-8")
 }
 
-fn spawn_server(root: &Path) -> Child {
+fn spawn_server(root: &Path) -> common::ignore_home::IsolatedChild {
     // `run_policy` keeps its production fallback budget (four minutes). The
     // 60-second interactive benchmark budget is a latency contract this test
     // does not assert: on a loaded merge host the cold policy preparation for
     // this fixture took 55 s of it (13 s alone) and the run was cut short at
     // its deadline with no findings (#9953).
-    common::mcp_server::spawn_mcp_server_at_production_budget(
+    common::ignore_home::IsolatedCommand::new(common::mcp_server::mcp_server_command(
         common::mcp_server::mcp_server_binary(),
         root,
         "extended",
-    )
+        &[],
+        &[],
+    ))
+    .env_remove("BIFROST_MCP_REQUEST_BUDGET_SECS")
+    .spawn()
     .expect("spawn the bifrost MCP server")
 }
 

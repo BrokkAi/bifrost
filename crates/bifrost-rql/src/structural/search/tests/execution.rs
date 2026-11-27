@@ -841,6 +841,7 @@ fn activate_java_result_obligation_workspace(
             catalog,
             persistence: None,
             activation: &SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version"),
@@ -3174,7 +3175,7 @@ fn profile_marks_truncated_seed_materialization_and_replay_incomplete() {
 #[brokk_bifrost_test_macros::hardwon(
     "#2779: a root cap must not make an incomplete seed reusable as complete"
 )]
-fn profile_does_not_call_a_terminal_cap_seed_cache_complete() {
+fn profile_reports_terminal_cap_without_memoizing_single_seed() {
     let temp = tempfile::tempdir().expect("temp dir");
     let root = temp.path().canonicalize().expect("canonical root");
     ProjectFile::new(root.clone(), PathBuf::from("app.ts"))
@@ -3209,15 +3210,13 @@ fn profile_does_not_call_a_terminal_cap_seed_cache_complete() {
     );
     let profile = detailed.profile.expect("profile");
     assert_serial_profile_reconciles(&profile);
-    assert_eq!(profile.cache.seed_result.misses, 1);
-    assert_eq!(profile.cache.seed_result.incomplete_builds, 1);
-    assert_eq!(profile.cache.seed_result.complete_builds, 0);
+    assert_eq!(profile.cache.seed_result, Default::default());
     let seed = profile
         .operators
         .iter()
         .find(|observation| observation.operator == PhysicalQueryOperator::SeedScan)
         .expect("seed observation");
-    assert_eq!(seed.cache.seed_result.incomplete_builds, 1);
+    assert_eq!(seed.cache.seed_result, Default::default());
     assert_eq!(
         seed.terminations,
         vec![QueryOperatorTermination::TerminalCap]
@@ -3464,18 +3463,23 @@ fn profile_preserves_incomplete_reference_cache_state_for_a_sibling() {
             .iter()
             .all(|observation| observation.result_truncated)
     );
-    assert!(
-        reference_steps[0]
-            .terminations
-            .contains(&QueryOperatorTermination::AnalysisLimit)
-    );
-    assert!(
-        reference_steps[1]
-            .terminations
-            .contains(&QueryOperatorTermination::AnalysisIncomplete),
-        "sibling terminations: {:?}",
-        reference_steps[1].terminations
-    );
+    for (branch, observation) in reference_steps.iter().enumerate() {
+        assert!(
+            observation
+                .terminations
+                .contains(&QueryOperatorTermination::AnalysisLimit),
+            "branch {branch} terminations: {:?}",
+            observation.terminations
+        );
+        assert!(
+            detailed.result.diagnostics.iter().any(|diagnostic| {
+                diagnostic.branch() == [branch]
+                    && diagnostic.code() == CodeQueryDiagnosticCode::ReferenceSourceBytesTruncated
+            }),
+            "{:?}",
+            detailed.result.diagnostics
+        );
+    }
     assert_eq!(
         profile
             .operators
@@ -4084,19 +4088,31 @@ func unrelated(input int) int {
         .expect("foreign Go artifact remains available")
         .procedure_handle(procedure.id())
         .expect("same durable procedure exists in the foreign allocation");
-    let foreign_rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        flow_cache.for_materialized_procedure(
-            &exact_workspace,
-            &file,
-            exact_outcome,
-            &foreign_procedure,
-            Some(&cancellation),
-        )
-    }));
-    assert!(
-        foreign_rejected.is_err(),
-        "a populated same-id cache entry cannot accept a foreign artifact handle"
+    assert_eq!(exact_artifact.key(), foreign_procedure.artifact().key());
+    assert!(!Arc::ptr_eq(&exact_artifact, foreign_procedure.artifact()));
+    let rebound = flow_cache.for_materialized_procedure(
+        &exact_workspace,
+        &file,
+        exact_outcome.clone(),
+        &foreign_procedure,
+        Some(&cancellation),
     );
+    assert!(!Arc::ptr_eq(&rebound, &scoped_state));
+    let [rebound_derivation] = rebound.procedures.as_slice() else {
+        panic!("the reloaded allocation has one derivation: {rebound:#?}");
+    };
+    let rebound_aliases =
+        rebound_derivation.exact_local_value_alias_closure(&foreign_procedure, &[root]);
+    assert!(!rebound_aliases.proof_open);
+    assert_eq!(rebound_aliases.reads, aliases.reads);
+    let rebound_hit = flow_cache.for_materialized_procedure(
+        &exact_workspace,
+        &file,
+        exact_outcome,
+        &foreign_procedure,
+        Some(&cancellation),
+    );
+    assert!(Arc::ptr_eq(&rebound, &rebound_hit));
 
     let stale_derivation = stale_state
         .procedures
@@ -5371,6 +5387,7 @@ fn execute_conditional_result_contract_files_with_operation(
         &catalog,
         None,
         &SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version"),
@@ -7539,6 +7556,7 @@ func earlyUse() string {
         &catalog,
         None,
         &SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version"),
@@ -7997,6 +8015,7 @@ fn enclosing_decl_keeps_nested_source_filters_out_of_model_augmentation() {
         &catalog,
         None,
         &SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version"),
@@ -8593,6 +8612,7 @@ fn activate_type_flow_builtins(workspace: &WorkspaceAnalyzer) {
         &catalog,
         None,
         &SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version"),
@@ -9053,6 +9073,7 @@ func BoxField() (Box[int], bool) { return Box[int]{}, false }
             &catalog,
             None,
             &SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version"),
@@ -11807,6 +11828,103 @@ fn dispatch_file_operations_in_memory_multi_file_query_completes() {
 }
 
 #[test]
+#[hardwon(
+    "#14199: public named call evidence leaked store and parser-local IDs instead of stable source coordinates"
+)]
+fn call_diagnostic_evidence_is_independent_of_store_blob_ids() {
+    // An open macro-generated module leaves `x.go()` incomplete with named
+    // evidence that records the member file by store blob id.
+    let source = "mod provider { generate!(); }\nuse crate::provider::Missing;\npub struct Gate;\nimpl Gate { pub fn go(&self) {} }\npub fn caller(x: Missing) { x.go(); }\n";
+    let render = |source: &str, shifted: bool| {
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"blob_ids\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            )
+            .file("src/lib.rs", source)
+            .build();
+        let project_dyn = project.project_dyn();
+        let store =
+            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ephemeral_store_context(
+                project_dyn.as_ref(),
+            )
+            .expect("in-memory store");
+        if shifted {
+            // Blob row ids are store-local (max(id) + 1). Reserving a high id
+            // before the build gives this store different ids for the same
+            // source, as an incrementally populated store has.
+            store
+                .store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "INSERT INTO blobs(id, blob_oid, lang, generation) \
+                     VALUES(1000, '0000000000000000000000000000000000000001', 'shift_test', 0)",
+                    [],
+                )
+                .unwrap();
+        }
+        let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+            project_dyn,
+            AnalyzerConfig {
+                parallelism: Some(1),
+                ..AnalyzerConfig::default()
+            },
+            store,
+        )
+        .expect("workspace");
+        let query = CodeQuery::from_json(&json!({
+            "languages": ["rust"],
+            "match": {"kind": "method", "name": "go"},
+            "steps": [{"op": "enclosing_decl"}, {"op": "call_sites_to"}],
+            "limit": 100
+        }))
+        .unwrap();
+        let result = execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        );
+        let mut messages = result
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.message().to_owned())
+            .collect::<Vec<_>>();
+        messages.sort();
+        messages
+    };
+    for (source, coordinate) in [
+        (source, "invocation"),
+        (
+            "cfg_feature! { pub mod provider; }\nuse crate::provider::Missing;\npub struct Gate;\nimpl Gate { pub fn go(&self) {} }\npub fn caller(x: Missing) { x.go(); }\n",
+            "invocation",
+        ),
+    ] {
+        let fresh = render(source, false);
+        let repeated = render(source, false);
+        let shifted = render(source, true);
+        assert!(
+            fresh.iter().any(|message| message.contains(coordinate)
+                && message.contains("column")
+                && message.contains("src/lib.rs")),
+            "admitted {coordinate} coordinates: {fresh:#?}"
+        );
+        assert!(
+            fresh.iter().all(|message| !message.contains("member_blob")
+                && !message.contains("declaration_site")
+                && !message.contains("invocation_occurrence")),
+            "{fresh:#?}"
+        );
+        assert_eq!(fresh, repeated, "repeated analysis of identical source");
+        assert_eq!(
+            fresh, shifted,
+            "different store history for identical source"
+        );
+    }
+}
+
+#[test]
 #[hardwon("#9559: cancellation from JVM row reads must reach the RQL diagnostic boundary")]
 fn jvm_reader_cancellation_reaches_query_diagnostics() {
     use brokk_bifrost_analysis::analyzer::semantic_model::runtime::acquire_active_semantic_models;
@@ -11818,6 +11936,7 @@ fn jvm_reader_cancellation_reaches_query_diagnostics() {
     );
     let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
     let request = SemanticModelActivationRequest {
+        release_selection: Default::default(),
         host_activation:
             brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
         bifrost_version: Version::new(0, 15, 1),
@@ -12660,4 +12779,266 @@ fn unsuffixed_integer_initializer_does_not_bound_later_values() {
     );
     assert_eq!(rows.len(), 1);
     assert_ne!(rows[0].1, Some("always_false"), "{rows:?}");
+}
+
+#[test]
+#[hardwon("#15151: a Rust loop policy panicked on a foreign artifact allocation")]
+fn rust_loop_in_cargo_package_reports_loop_relations() {
+    let source = r#"fn scan(patch: &str) -> Vec<Hit> {
+    for (path, lines) in files {
+        for (index, line) in lines.iter().enumerate() {
+            if previous.is_some_and(|previous| line.number != previous + 1) {
+                while loops.last().is_some_and(|&loop_depth| depth <= loop_depth) {
+                }
+                if let Some(next) = lines.get(index + 1).filter(|next| next.number == line.number + 1) {
+                    if matches!(next.text.trim(), "pass" | "..." | "continue") {
+                    }
+                }
+            }
+        }
+    }
+}
+"#;
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"repro\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .file("src/lib.rs", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_sexp(
+        "(loop-relations (procedure-of (language rust (function :name \"scan\"))))",
+    )
+    .unwrap();
+    let result = execute_workspace(&workspace, &Default::default(), &query);
+    assert!(!result.truncated, "{result:#?}");
+    let mut has_while = false;
+    for item in &result.results {
+        let CodeQueryResultValue::LoopRelation { value } = &item.value else {
+            panic!("expected a loop relation: {item:#?}");
+        };
+        assert_eq!(value.path, "src/lib.rs");
+        assert!(
+            !value.reasons.iter().any(|reason| matches!(reason,
+                CodeQueryLoopReason::Flow { detail } if detail == "flow_state_unavailable"
+            )),
+            "{value:#?}"
+        );
+        has_while |= value.range.start_line == 5 && value.loop_kind == "while";
+    }
+    assert!(has_while, "{result:#?}");
+}
+
+fn rust_dead_write_over_log_macro(main: &str) -> brokk_bifrost_rql::CodeQueryResult {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[workspace]\n[package]\nname = \"flow_panic\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[[bin]]\nname = \"flow_panic\"\npath = \"main.rs\"\n[dependencies]\nlog = \"0.4\"\n",
+        )
+        .file("main.rs", main)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_json(&json!({
+        "languages": ["rust"],
+        "match": { "kind": "callable" },
+        "steps": [
+            { "op": "procedure_of" },
+            { "op": "assignment_relations", "assignment_relation": ["dead_write"] }
+        ],
+        "limit": 1000,
+        "result_detail": "full"
+    }))
+    .expect("Rust dead-write query");
+    execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
+    )
+}
+
+#[test]
+#[hardwon("#13209: candidate macro handles panicked the flow cache")]
+fn rust_dead_write_over_log_macro_call_does_not_panic() {
+    // Issue #13209: this 29-byte input panicked the procedure-scoped flow cache.
+    let result = rust_dead_write_over_log_macro("fn main() { log::info!(\"x\"); }");
+    assert_eq!(
+        result.completion(),
+        CodeQueryCompletion::Complete,
+        "{result:#?}"
+    );
+    assert!(result.results.is_empty(), "{result:#?}");
+}
+
+fn dead_write_rows(result: &brokk_bifrost_rql::CodeQueryResult) -> Vec<(usize, &'static str)> {
+    result
+        .results
+        .iter()
+        .map(|item| {
+            let CodeQueryResultValue::AssignmentRelation { value } = &item.value else {
+                panic!("assignment relation row: {item:#?}");
+            };
+            (value.range.start_line, value.verdict)
+        })
+        .collect()
+}
+
+#[test]
+#[hardwon("#13209: candidate macro handles panicked the flow cache")]
+fn rust_dead_write_beside_a_log_macro_call_keeps_shared_allocation_flow() {
+    // Dead-write supplies the ownership handle's exact allocation. Preserve
+    // its supported interpretation rather than refusing the macro procedure.
+    let result = rust_dead_write_over_log_macro(
+        "fn main() {\n    let mut x = 1;\n    x = 2;\n    log::info!(\"{}\", x);\n}\n",
+    );
+    assert_eq!(
+        dead_write_rows(&result),
+        [(2, "dead"), (3, "live")],
+        "{result:#?}"
+    );
+    assert_eq!(
+        result.completion(),
+        CodeQueryCompletion::Complete,
+        "{result:#?}"
+    );
+}
+
+#[test]
+#[hardwon("#13209: blanket alternate refusal lost main.rs:11 from unused-value")]
+fn rust_certified_macro_rebind_keeps_dead_and_live_writes() {
+    use super::super::flow_state::FlowStateTraversalCache;
+    use brokk_bifrost_flow::flow_state::{
+        FlowStateRequest, FlowStateRequestMemos, flow_state_for_materialized_procedure,
+    };
+
+    // Reduced from unusedentities/main.rs:10-27. The matches! guard selects
+    // the alternate arena, and println! reads b from that interpretation.
+    let source = "fn locals_1() {\n    let a = 1;\n    let b = 1;\n    if matches!(Some(0), Some(_)) { println!(\"use {}\", b); }\n}\n";
+    let project = InlineTestProject::with_language(Language::Rust)
+        .with_git()
+        .file("Cargo.toml", "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[lib]\npath=\"main.rs\"\n")
+        .file("main.rs", source)
+        .build();
+    // The real listing receipt rejects ignore files changed within two seconds.
+    // Let this fixture's new Git metadata leave that window before proving it.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    use crate::analyzer::semantic_model::{
+        CatalogCoordinate, CatalogPackSourceKind, test_snapshot_from_compiled_pack,
+    };
+    // The existing standard-macro audit fixture certifies println's semantics;
+    // it adds no executable models or product declarations.
+    let audit = json!({
+        "schema_version": 2, "pack_id": "bifrost.rust-stdlib", "version": "1.100.0-nightly",
+        "producer": {"name": "test-only", "version": "1.0.0"},
+        "language": "rust", "ecosystem": "cargo",
+        "compatibility": {"bifrost": "*", "toolchains": [{"name": "rust", "requirement": "=1.100.0-nightly"}]},
+        "provenance": {"source": "test-only #13209 macro audit", "revision": "fb6531d550e0075b9eb9a51464f404805eec87d9"},
+        "license": "NOASSERTION", "completeness": "complete",
+        "safety": {"generated_code_only": false, "review_required": false},
+        "shards": [{"id": "audit-marker", "activation": [{"package": {"name": "app"}}],
+            "payload": {"kind": "declaration_facts", "types": [{
+                "id": "std.marker", "name": "std.Marker", "type_kind": "struct", "visibility": "public",
+                "locator": {"kind": "artifact", "path": "fixture.json", "symbol": "std.Marker"}
+            }], "members": [], "relations": []}}]
+    });
+    let compiled = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&audit).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let snapshot = test_snapshot_from_compiled_pack(
+        compiled,
+        SemanticModelActivationEvidence {
+            language: "rust".into(),
+            ecosystem: "cargo".into(),
+            package: Some(CatalogCoordinate {
+                name: "app".into(),
+                version: Some(Version::new(0, 1, 0)),
+            }),
+            module: None,
+            toolchain: Some(CatalogCoordinate {
+                name: "rust".into(),
+                version: Some(Version::parse("1.100.0-nightly").unwrap()),
+            }),
+            target: None,
+            configuration: None,
+            verified_raw_artifacts: Vec::new(),
+            production_input_digest: None,
+        },
+        CatalogPackSourceKind::EphemeralWorkspace,
+    );
+    let _scope = crate::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+        workspace.analyzer(),
+        Some(snapshot),
+    );
+    let file = project.file("main.rs");
+    let token = crate::cancellation::CancellationToken::default();
+    let mut budget = SemanticBudget::default();
+    let mut request = SemanticRequest::new(&mut budget, &token);
+    let outcome = workspace
+        .materialize_program_semantics(&file, &mut request)
+        .unwrap();
+    let artifact = outcome.available_value().unwrap();
+    let base = artifact
+        .procedure_handle(artifact.procedures()[0].id())
+        .unwrap();
+    let omissions =
+        crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+    let selected = workspace
+        .ownership_procedure_handle(&base, &mut request)
+        .unwrap();
+    assert!(
+        selected.available_value().is_some(),
+        "{selected:#?}; omissions: {:#?}",
+        omissions.captured_read_incompleteness()
+    );
+    let selected = &selected.available_value().unwrap().handle;
+    assert!(selected.is_candidate_alternate(), "{selected:#?}");
+    assert_eq!(artifact.key(), selected.artifact().key());
+    assert!(!std::sync::Arc::ptr_eq(artifact, selected.artifact()));
+    let state = flow_state_for_materialized_procedure(
+        &workspace,
+        &file,
+        outcome.clone(),
+        selected,
+        &mut FlowStateRequest::new(
+            &token,
+            FlowStateRequestMemos::new(workspace.retention_budget()),
+        ),
+    );
+    assert_eq!(state.procedures.len(), 1, "{state:#?}");
+
+    // Use the same allocation and ID on both sides to exercise the
+    // interpretation component of the cache scope independently.
+    let mut cache = FlowStateTraversalCache::default();
+    let base = selected.base_interpretation();
+    let base_state =
+        cache.for_materialized_procedure(&workspace, &file, outcome.clone(), &base, Some(&token));
+    let alternate_state = cache.for_materialized_procedure(
+        &workspace,
+        &file,
+        outcome.clone(),
+        selected,
+        Some(&token),
+    );
+    assert_eq!(base_state.procedures.len(), 1);
+    assert_eq!(alternate_state.procedures.len(), 1);
+    assert!(!Arc::ptr_eq(&base_state, &alternate_state));
+    let base_hit =
+        cache.for_materialized_procedure(&workspace, &file, outcome, &base, Some(&token));
+    assert!(Arc::ptr_eq(&base_state, &base_hit));
+
+    let query = CodeQuery::from_json(&json!({
+        "languages": ["rust"], "match": {"kind": "callable"},
+        "steps": [{"op": "procedure_of"}, {"op": "assignment_relations", "assignment_relation": ["dead_write"]}],
+        "result_detail": "full"
+    })).unwrap();
+    let result = execute_workspace(&workspace, &Default::default(), &query);
+    assert_eq!(
+        dead_write_rows(&result),
+        [(2, "dead"), (3, "live")],
+        "{result:#?}"
+    );
 }

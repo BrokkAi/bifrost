@@ -869,8 +869,9 @@ fn produce_loaded_json_document(
         && let Some(pack) = production.pack.as_mut()
     {
         for shard in &mut pack.shards {
-            if let AuthoredPayload::DeclarationFacts { types, .. } = &mut shard.payload {
+            if let AuthoredPayload::DeclarationFacts { types, members, .. } = &mut shard.payload {
                 retain_available_alias_targets(types);
+                retain_available_inherent_impl_headers(types, members);
                 if types.iter().any(|ty| ty.alias_target.is_some()) {
                     pack.schema_version = brokk_bifrost_semantic::analyzer::semantic_model::ALIAS_TARGET_MIN_SCHEMA_VERSION;
                 }
@@ -1269,6 +1270,7 @@ fn limit_production_records(
     members.truncate(remaining);
     let remaining = remaining.saturating_sub(members.len());
     relations.truncate(remaining);
+    retain_available_inherent_impl_headers(types, members);
     production.completeness = Completeness::Partial;
     push_limit_warning(
         production,
@@ -1946,6 +1948,461 @@ fn retain_available_alias_targets(types: &mut [TypeFact]) {
     }
 }
 
+fn retain_available_inherent_impl_headers(types: &[TypeFact], members: &mut [MemberFact]) {
+    let type_by_id: RandomHashMap<&str, &TypeFact> =
+        types.iter().map(|ty| (ty.id.as_str(), ty)).collect();
+    for member in members {
+        if member.inherent_impl_self_arguments.is_some() || member.inherent_impl_bounds.is_some() {
+            let Some(owner) = type_by_id.get(member.owner.as_str()).copied() else {
+                member.inherent_impl_self_arguments = None;
+                member.inherent_impl_bounds = None;
+                continue;
+            };
+            if matches!(
+                owner.type_kind,
+                TypeKind::Trait | TypeKind::Module | TypeKind::TypeAlias
+            ) || (!owner.type_parameters.is_empty()
+                && member
+                    .inherent_impl_self_arguments
+                    .as_ref()
+                    .is_none_or(|args| args.len() != owner.type_parameters.len()))
+                || (owner.type_parameters.is_empty()
+                    && member
+                        .inherent_impl_self_arguments
+                        .as_ref()
+                        .is_some_and(|args| !args.is_empty()))
+            {
+                member.inherent_impl_self_arguments = None;
+                member.inherent_impl_bounds = None;
+                continue;
+            }
+        }
+        let mut self_args_available = true;
+        if let Some(arguments) = &member.inherent_impl_self_arguments {
+            brokk_bifrost_semantic::analyzer::semantic::common::visit_type_refs(arguments, |ty| {
+                if let TypeRef::Declared { id, .. } = ty {
+                    self_args_available &= type_by_id.contains_key(id.as_str());
+                }
+            });
+        }
+        if !self_args_available {
+            member.inherent_impl_self_arguments = None;
+            member.inherent_impl_bounds = None;
+            continue;
+        }
+        if let Some(bounds) = &member.inherent_impl_bounds {
+            let mut bounds_available = true;
+            let roots = bounds.iter().flat_map(|bound| {
+                std::iter::once(&bound.subject)
+                    .chain(std::iter::once(&bound.bound.trait_type))
+                    .chain(
+                        bound
+                            .bound
+                            .associated_types
+                            .iter()
+                            .map(|binding| &binding.r#type),
+                    )
+            });
+            brokk_bifrost_semantic::analyzer::semantic::common::visit_type_refs(roots, |ty| {
+                if let TypeRef::Declared { id, .. } = ty {
+                    bounds_available &= type_by_id.contains_key(id.as_str());
+                }
+            });
+            if !bounds_available {
+                member.inherent_impl_bounds = None;
+            }
+        }
+    }
+}
+
+struct ExtractedInherentImplHeader {
+    self_arguments: Option<Vec<TypeRef>>,
+    bounds: Option<Vec<GenericTraitBound>>,
+    unrepresentable_zero_param_conditions: bool,
+}
+
+fn is_sized_trait_ref(ty: &TypeRef, type_id_by_name: &RandomHashMap<String, String>) -> bool {
+    match ty {
+        TypeRef::Named {
+            name,
+            arguments,
+            nullable: false,
+        } => arguments.is_empty() && name == "core.marker.Sized",
+        TypeRef::Declared {
+            id,
+            arguments,
+            nullable: false,
+        } => arguments.is_empty() && type_id_by_name.get("core.marker.Sized") == Some(id),
+        _ => false,
+    }
+}
+
+fn trait_bound_equivalent(
+    left: &GenericTraitBound,
+    right: &GenericTraitBound,
+    type_id_by_name: &RandomHashMap<String, String>,
+) -> bool {
+    if left.maybe != right.maybe || left.subject != right.subject {
+        return false;
+    }
+    if left.bound.is_negative != right.bound.is_negative
+        || left.bound.self_pattern != right.bound.self_pattern
+        || left.bound.bounds != right.bound.bounds
+        || left.bound.associated_types != right.bound.associated_types
+    {
+        return false;
+    }
+    let mut has_erased_or_unknown = false;
+    let roots = [left, right].into_iter().flat_map(|bound| {
+        std::iter::once(&bound.subject)
+            .chain(std::iter::once(&bound.bound.trait_type))
+            .chain(
+                bound
+                    .bound
+                    .associated_types
+                    .iter()
+                    .map(|binding| &binding.r#type),
+            )
+    });
+    brokk_bifrost_semantic::analyzer::semantic::common::visit_type_refs(roots, |ty| {
+        if ty.contains_unknown() || ty.contains_erased_rust_type_equality() {
+            has_erased_or_unknown = true;
+        }
+    });
+    if has_erased_or_unknown {
+        return false;
+    }
+    left.bound.trait_type == right.bound.trait_type
+        || (is_sized_trait_ref(&left.bound.trait_type, type_id_by_name)
+            && is_sized_trait_ref(&right.bound.trait_type, type_id_by_name))
+}
+
+fn inherent_bounds_reviewed(bounds: &[GenericTraitBound], bound_impl_params: &[String]) -> bool {
+    let mut reviewed = true;
+    let roots = bounds.iter().flat_map(|bound| {
+        std::iter::once(&bound.subject)
+            .chain(std::iter::once(&bound.bound.trait_type))
+            .chain(
+                bound
+                    .bound
+                    .associated_types
+                    .iter()
+                    .map(|binding| &binding.r#type),
+            )
+    });
+    brokk_bifrost_semantic::analyzer::semantic::common::visit_type_refs(roots, |ty| {
+        reviewed &= match ty {
+            TypeRef::Unknown | TypeRef::Wildcard { .. } | TypeRef::Array { .. } => false,
+            TypeRef::TypeParameter { name } => name == "Self" || bound_impl_params.contains(name),
+            _ => true,
+        };
+    });
+    reviewed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_inherent_impl_header(
+    member_kind: MemberKind,
+    trait_implementation: Option<&rustdoc_types::Impl>,
+    implementation: Option<&rustdoc_types::Impl>,
+    owner_name: &str,
+    owner_item: Option<&Item>,
+    owner_type_fact: Option<&TypeFact>,
+    owner_parameters: &[String],
+    document: &RustdocCrate,
+    type_ids: &HashMap<Id, String>,
+    type_id_by_name: &RandomHashMap<String, String>,
+    limits: &ArtifactProducerLimits,
+) -> ExtractedInherentImplHeader {
+    let empty = ExtractedInherentImplHeader {
+        self_arguments: None,
+        bounds: None,
+        unrepresentable_zero_param_conditions: false,
+    };
+    if trait_implementation.is_some()
+        || !matches!(
+            member_kind,
+            MemberKind::Constructor | MemberKind::Method | MemberKind::Function
+        )
+    {
+        return empty;
+    }
+    let Some(implementation) = implementation else {
+        return empty;
+    };
+    if implementation.is_negative || implementation.blanket_impl.is_some() {
+        return empty;
+    }
+    let expected_arity = if let Some(owner_fact) = owner_type_fact {
+        owner_fact.type_parameters.len()
+    } else if owner_name == "core.primitive.slice" {
+        1
+    } else if owner_name == "core.primitive.array" {
+        2
+    } else {
+        owner_parameters.len()
+    };
+    let mut scratch_diagnostics = BoundedProducerDiagnostics::new(limits);
+    if expected_arity == 0 {
+        let has_conditions = implementation.generics.params.iter().any(|param| {
+            !matches!(
+                &param.kind,
+                rustdoc_types::GenericParamDefKind::Lifetime { outlives } if outlives.is_empty()
+            )
+        }) || !implementation.generics.where_predicates.is_empty();
+        if !has_conditions {
+            return ExtractedInherentImplHeader {
+                self_arguments: None,
+                bounds: Some(Vec::new()),
+                unrepresentable_zero_param_conditions: false,
+            };
+        }
+        if !inherent_conditions_supported(&implementation.generics) {
+            return ExtractedInherentImplHeader {
+                self_arguments: None,
+                bounds: None,
+                unrepresentable_zero_param_conditions: true,
+            };
+        }
+        let mut bounds = generic_trait_bounds(
+            &implementation.generics,
+            document,
+            type_ids,
+            limits,
+            &mut scratch_diagnostics,
+        );
+        bounds.retain(|bound| !bound.maybe);
+        if inherent_bounds_reviewed(&bounds, &[]) {
+            return ExtractedInherentImplHeader {
+                self_arguments: None,
+                bounds: Some(bounds),
+                unrepresentable_zero_param_conditions: false,
+            };
+        }
+        return ExtractedInherentImplHeader {
+            self_arguments: None,
+            bounds: None,
+            unrepresentable_zero_param_conditions: true,
+        };
+    }
+
+    let raw_args = match &implementation.for_ {
+        Type::Slice(inner) if expected_arity == 1 => Some(vec![contract_type_ref(
+            inner,
+            document,
+            type_ids,
+            limits,
+            &mut scratch_diagnostics,
+            0,
+        )]),
+        Type::Array { type_, len } if expected_arity == 2 => implementation
+            .generics
+            .params
+            .iter()
+            .any(|param| {
+                param.name == *len
+                    && matches!(param.kind, rustdoc_types::GenericParamDefKind::Const { .. })
+            })
+            .then(|| {
+                vec![
+                    contract_type_ref(
+                        type_,
+                        document,
+                        type_ids,
+                        limits,
+                        &mut scratch_diagnostics,
+                        0,
+                    ),
+                    TypeRef::TypeParameter { name: len.clone() },
+                ]
+            }),
+        Type::ResolvedPath(path) => match path.args.as_deref() {
+            None => Some(Vec::new()),
+            Some(GenericArgs::AngleBracketed { args, constraints }) if constraints.is_empty() => {
+                let mut extracted = Vec::new();
+                let mut ok = true;
+                for arg in args {
+                    match arg {
+                        GenericArg::Lifetime(_) => {}
+                        GenericArg::Type(ty) => extracted.push(contract_type_ref(
+                            ty,
+                            document,
+                            type_ids,
+                            limits,
+                            &mut scratch_diagnostics,
+                            0,
+                        )),
+                        GenericArg::Const(_) | GenericArg::Infer => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                ok.then_some(extracted)
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(mut self_arguments) = raw_args else {
+        return empty;
+    };
+    if self_arguments.len() < expected_arity {
+        let Some(owner_fact) = owner_type_fact else {
+            return empty;
+        };
+        if super::trait_applicability::complete_type_arguments(owner_fact, &mut self_arguments)
+            .is_none()
+        {
+            return empty;
+        }
+    }
+    if self_arguments.len() != expected_arity {
+        return empty;
+    }
+    let impl_params = generic_names(&implementation.generics);
+    let mut args_valid = true;
+    let mut bound_impl_params = Vec::new();
+    brokk_bifrost_semantic::analyzer::semantic::common::visit_type_refs(&self_arguments, |ty| {
+        match ty {
+            TypeRef::Unknown | TypeRef::Wildcard { .. } | TypeRef::Array { .. } => {
+                args_valid = false;
+            }
+            TypeRef::TypeParameter { name } => {
+                if impl_params.contains(name) {
+                    if !bound_impl_params.contains(name) {
+                        bound_impl_params.push(name.clone());
+                    }
+                } else {
+                    args_valid = false;
+                }
+            }
+            _ => {}
+        }
+    });
+    if !args_valid {
+        return empty;
+    }
+    if !inherent_conditions_supported(&implementation.generics) {
+        return ExtractedInherentImplHeader {
+            self_arguments: Some(self_arguments),
+            bounds: None,
+            unrepresentable_zero_param_conditions: false,
+        };
+    }
+    let mut bounds = generic_trait_bounds(
+        &implementation.generics,
+        document,
+        type_ids,
+        limits,
+        &mut scratch_diagnostics,
+    );
+    bounds.retain(|bound| !bound.maybe);
+    let mut owner_wf_bounds = Vec::new();
+    if (owner_name == "core.primitive.slice" && self_arguments.len() == 1)
+        || (owner_name == "core.primitive.array" && self_arguments.len() == 2)
+    {
+        owner_wf_bounds.push(GenericTraitBound {
+            subject: self_arguments[0].clone(),
+            bound: ImplementedTraitFact {
+                rust_stability: None,
+                is_negative: false,
+                type_parameters: Vec::new(),
+                self_pattern: None,
+                bounds: Vec::new(),
+                associated_types: Vec::new(),
+                trait_type: TypeRef::named("core.marker.Sized"),
+            },
+            maybe: false,
+        });
+    } else if let (Some(owner_item), Some(owner_fact)) = (owner_item, owner_type_fact)
+        && owner_fact.type_parameters.len() == self_arguments.len()
+    {
+        let owner_generics = match &owner_item.inner {
+            ItemEnum::Struct(item) => Some(&item.generics),
+            ItemEnum::Enum(item) => Some(&item.generics),
+            ItemEnum::Union(item) => Some(&item.generics),
+            _ => None,
+        };
+        if let Some(owner_generics) = owner_generics {
+            let owner_subst = owner_fact
+                .type_parameters
+                .iter()
+                .cloned()
+                .zip(self_arguments.iter().cloned())
+                .collect::<std::collections::HashMap<_, _>>();
+            for owner_bound in generic_trait_bounds(
+                owner_generics,
+                document,
+                type_ids,
+                limits,
+                &mut scratch_diagnostics,
+            ) {
+                if owner_bound.maybe
+                    || owner_bound.bound.is_negative
+                    || owner_bound.bound.self_pattern.is_some()
+                    || !owner_bound.bound.bounds.is_empty()
+                {
+                    continue;
+                }
+                let Some(subject) =
+                    super::trait_applicability::substitute(&owner_bound.subject, &owner_subst, 16)
+                else {
+                    continue;
+                };
+                let Some(trait_type) = super::trait_applicability::substitute(
+                    &owner_bound.bound.trait_type,
+                    &owner_subst,
+                    16,
+                ) else {
+                    continue;
+                };
+                let mut associated_types =
+                    Vec::with_capacity(owner_bound.bound.associated_types.len());
+                let mut assocs_ok = true;
+                for assoc in &owner_bound.bound.associated_types {
+                    let Some(assoc_ty) =
+                        super::trait_applicability::substitute(&assoc.r#type, &owner_subst, 16)
+                    else {
+                        assocs_ok = false;
+                        break;
+                    };
+                    associated_types.push(AssociatedTypeBinding {
+                        name: assoc.name.clone(),
+                        r#type: assoc_ty,
+                    });
+                }
+                if assocs_ok {
+                    owner_wf_bounds.push(GenericTraitBound {
+                        subject,
+                        bound: ImplementedTraitFact {
+                            rust_stability: None,
+                            is_negative: false,
+                            type_parameters: Vec::new(),
+                            self_pattern: None,
+                            bounds: Vec::new(),
+                            trait_type,
+                            associated_types,
+                        },
+                        maybe: false,
+                    });
+                }
+            }
+        }
+    }
+    bounds.retain(|bound| {
+        !owner_wf_bounds
+            .iter()
+            .any(|wf| trait_bound_equivalent(wf, bound, type_id_by_name))
+    });
+    let bounds = inherent_bounds_reviewed(&bounds, &bound_impl_params).then_some(bounds);
+    ExtractedInherentImplHeader {
+        self_arguments: Some(self_arguments),
+        bounds,
+        unrepresentable_zero_param_conditions: false,
+    }
+}
+
 // Contract conversion preserves binders nested inside constructors. Existing
 // callable signature projection remains conservative about enclosing binders.
 fn contract_type_ref(
@@ -2364,7 +2821,13 @@ fn implementation_conditions_supported(generics: &Generics) -> bool {
                     && match trait_.args.as_deref() {
                         Some(GenericArgs::AngleBracketed { constraints, .. }) => {
                             constraints.iter().all(|constraint| {
-                                matches!(
+                                constraint.args.as_deref().is_none_or(|args| {
+                                    matches!(
+                                        args,
+                                        GenericArgs::AngleBracketed { args, constraints }
+                                            if args.is_empty() && constraints.is_empty()
+                                    )
+                                }) && matches!(
                                     constraint.binding,
                                     rustdoc_types::AssocItemConstraintKind::Equality(Term::Type(_))
                                 )
@@ -2399,6 +2862,60 @@ fn implementation_conditions_supported(generics: &Generics) -> bool {
                 ..
             } => generic_params.is_empty() && supported_bounds(bounds),
             WherePredicate::LifetimePredicate { .. } => false,
+            WherePredicate::EqPredicate { .. } => false,
+        })
+}
+
+/// Inherent candidate probing in rustc erases lifetimes/regions (`T: 'a`,
+/// `'a: 'b`) and treats `~const Trait` identically to `Trait` during candidate
+/// selection; `evaluate_trait_bound` also checks parenthesized `Fn` sugar
+/// arguments and `Output` bindings in full.
+fn inherent_conditions_supported(generics: &Generics) -> bool {
+    let supported_bounds = |bounds: &[GenericBound]| {
+        bounds.iter().all(|bound| match bound {
+            GenericBound::TraitBound {
+                trait_,
+                generic_params,
+                ..
+            } => {
+                generic_params.is_empty()
+                    && match trait_.args.as_deref() {
+                        Some(GenericArgs::AngleBracketed { constraints, .. }) => {
+                            constraints.iter().all(|constraint| {
+                                constraint.args.as_deref().is_none_or(|args| {
+                                    matches!(
+                                        args,
+                                        GenericArgs::AngleBracketed { args, constraints }
+                                            if args.is_empty() && constraints.is_empty()
+                                    )
+                                }) && matches!(
+                                    constraint.binding,
+                                    rustdoc_types::AssocItemConstraintKind::Equality(Term::Type(_))
+                                )
+                            })
+                        }
+                        Some(GenericArgs::ReturnTypeNotation) => false,
+                        Some(GenericArgs::Parenthesized { .. }) | None => true,
+                    }
+            }
+            GenericBound::Outlives(_) => true,
+            _ => false,
+        })
+    };
+    generics.params.iter().all(|param| match &param.kind {
+        rustdoc_types::GenericParamDefKind::Type { bounds, .. } => supported_bounds(bounds),
+        rustdoc_types::GenericParamDefKind::Lifetime { .. } => true,
+        _ => true,
+    }) && generics
+        .where_predicates
+        .iter()
+        .all(|predicate| match predicate {
+            WherePredicate::BoundPredicate {
+                bounds,
+                generic_params,
+                ..
+            } => generic_params.is_empty() && supported_bounds(bounds),
+            WherePredicate::LifetimePredicate { .. } => true,
             WherePredicate::EqPredicate { .. } => false,
         })
 }
@@ -2793,6 +3310,12 @@ fn merge_source_set_productions(
                     .unwrap_or(RustStability::Uncertified),
                 fact.rust_stability.unwrap_or(RustStability::Uncertified),
             ));
+            if existing.inherent_impl_self_arguments != fact.inherent_impl_self_arguments
+                || existing.inherent_impl_bounds != fact.inherent_impl_bounds
+            {
+                existing.inherent_impl_self_arguments = None;
+                existing.inherent_impl_bounds = None;
+            }
             union_facts(&mut existing.aliases, fact.aliases);
         } else {
             member_positions.insert(fact.id.clone(), merged_members.len());
@@ -2825,6 +3348,7 @@ fn merge_source_set_productions(
     let mut seen_relation_ids: RandomHashSet<String> = RandomHashSet::default();
     relations.retain(|fact| seen_relation_ids.insert(fact.id.clone()));
     retain_available_alias_targets(&mut types);
+    retain_available_inherent_impl_headers(&types, &mut members);
     types.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
     members.sort_by(|left, right| {
         left.owner
@@ -3482,6 +4006,7 @@ fn produce_document(
 
     let mut member_position = HashMap::default();
     let mut impl_identities: HashMap<Id, Option<String>> = HashMap::default();
+    let mut inherent_member_entries = Vec::new();
     for item in &ordered_items {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             diagnostics.error(
@@ -3769,7 +4294,19 @@ fn produce_document(
                     .expect("trait impl identity")
             ));
         }
-        if let (Some(source), Some(implementation), Some(identity)) = (
+        let is_inherent_impl_member = trait_implementation.is_none() && implementation.is_some();
+        let inherent_impl_identity = if is_inherent_impl_member {
+            implementation_identity.clone().or_else(|| {
+                let implementation = implementation.expect("inherent impl");
+                impl_identities
+                    .entry(parents[&item.id])
+                    .or_insert_with(|| trait_impl_identity(implementation, document))
+                    .clone()
+            })
+        } else {
+            None
+        };
+        let mut impl_presentation = if let (Some(source), Some(implementation), Some(identity)) = (
             source_relative_path,
             implementation,
             implementation_identity,
@@ -3777,12 +4314,9 @@ fn produce_document(
         {
             // Primitive extensions predate this deferral and keep their existing
             // merge behavior. Only newly deferred resolved-path owners fold.
-            links
-                .impl_member_presentations
-                .entry(source.to_owned())
-                .or_default()
-                .entry(member_id.clone())
-                .or_insert(ImplMemberPresentation {
+            Some((
+                source.to_owned(),
+                ImplMemberPresentation {
                     key: ImplMemberKey {
                         owner: owner_item_id.clone(),
                         name: name.to_owned(),
@@ -3794,34 +4328,54 @@ fn produce_document(
                     } else {
                         ImplMemberOrigin::Local
                     },
-                });
+                },
+            ))
+        } else {
+            None
+        };
+        if !is_inherent_impl_member && let Some((source, presentation)) = impl_presentation.take() {
+            links
+                .impl_member_presentations
+                .entry(source)
+                .or_default()
+                .entry(member_id.clone())
+                .or_insert(presentation);
         }
         let path = names
             .get(&item.id)
             .cloned()
             .unwrap_or_else(|| format!("{owner_name}.{name}"));
-        if let Some(signature) = signature.as_ref() {
-            for parameter in &signature.parameters {
-                push_type_ref_relations(&member_id, &parameter.r#type, &mut relations);
+        if !is_inherent_impl_member {
+            if let Some(signature) = signature.as_ref() {
+                for parameter in &signature.parameters {
+                    push_type_ref_relations(&member_id, &parameter.r#type, &mut relations);
+                }
+                if let Some(returns) = &signature.returns {
+                    push_type_ref_relations(&member_id, returns, &mut relations);
+                }
             }
-            if let Some(returns) = &signature.returns {
-                push_type_ref_relations(&member_id, returns, &mut relations);
+            if let ItemEnum::Function(function) = &item.inner {
+                push_generic_relations(
+                    &member_id,
+                    &function.generics,
+                    document,
+                    &type_ids,
+                    &mut relations,
+                );
             }
         }
-        if let ItemEnum::Function(function) = &item.inner {
-            push_generic_relations(
-                &member_id,
-                &function.generics,
-                document,
-                &type_ids,
-                &mut relations,
-            );
-        }
-        if member_kind == MemberKind::Method
-            && parents.get(&item.id).and_then(|id| document.index.get(id)).is_some_and(|parent| {
-                matches!(&parent.inner, ItemEnum::Impl(implementation) if implementation.blanket_impl.is_none() && !implementation.is_negative)
-            })
-        {
+        let is_callable_impl_member = member_kind == MemberKind::Method
+            && parents
+                .get(&item.id)
+                .and_then(|id| document.index.get(id))
+                .is_some_and(|parent| {
+                    matches!(
+                        &parent.inner,
+                        ItemEnum::Impl(implementation)
+                            if implementation.blanket_impl.is_none() && !implementation.is_negative
+                    )
+                });
+        if !is_inherent_impl_member && is_callable_impl_member {
             links.callable_impl_members.insert(member_id.clone());
         }
         let module_function = member_kind == MemberKind::Function
@@ -3832,23 +4386,56 @@ fn produce_document(
         if module_function {
             links.callable_module_members.insert(member_id.clone());
         }
-        if external_extension && !type_id_by_name.contains_key(&owner_name) {
-            links.pending_external_members.push((
-                member_id.clone(),
-                ProducerDiagnostic {
+        let mut pending_external_diag =
+            if external_extension && !type_id_by_name.contains_key(&owner_name) {
+                Some(ProducerDiagnostic {
                     severity: ProducerDiagnosticSeverity::Warning,
                     source_entry: None,
                     code: "rust.rustdoc.missing_member_owner".into(),
                     location: Some(format!("item.{}", item.id.0)),
                     declaration: Some(owner_name.clone()),
                     message: format!("member owner {owner_name} is not an emitted declaration"),
-                },
-            ));
+                })
+            } else {
+                None
+            };
+        if !is_inherent_impl_member && let Some(diag) = pending_external_diag.take() {
+            links
+                .pending_external_members
+                .push((member_id.clone(), diag));
+        }
+        let owner_item_ref = type_item_by_name
+            .get(&owner_name)
+            .and_then(|owner| document.index.get(owner));
+        let owner_type_fact_ref = type_item_by_name
+            .get(&owner_name)
+            .and_then(|owner| type_position.get(owner))
+            .map(|position| &types[*position]);
+        let inherent_header = extract_inherent_impl_header(
+            member_kind,
+            trait_implementation,
+            implementation,
+            &owner_name,
+            owner_item_ref,
+            owner_type_fact_ref,
+            owner_parameters,
+            document,
+            &type_ids,
+            &type_id_by_name,
+            limits,
+        );
+        if inherent_header.unrepresentable_zero_param_conditions {
+            links
+                .incomplete_owner_callable_names
+                .entry(owner_name.clone())
+                .or_default()
+                .insert(name.to_owned());
         }
         member_position.insert(item.id, members.len());
         members.push(MemberFact {
             target_independent: None,
-            inherent_impl_self_arguments: None,
+            inherent_impl_self_arguments: inherent_header.self_arguments,
+            inherent_impl_bounds: inherent_header.bounds,
             implemented_trait: trait_implementation.map(|implementation| {
                 let mut fact = ImplementedTraitFact {
                     rust_stability: None,
@@ -3933,12 +4520,24 @@ fn produce_document(
         let stability_node = links
             .rust_stability_graph
             .item(source_relative_path, item.id);
-        links
-            .rust_stability_graph
-            .declarations
-            .entry(member_id.clone())
-            .or_default()
-            .push(stability_node);
+        if is_inherent_impl_member {
+            inherent_member_entries.push((
+                members.len() - 1,
+                item.id,
+                inherent_impl_identity,
+                stability_node,
+                is_callable_impl_member,
+                pending_external_diag,
+                impl_presentation,
+            ));
+        } else {
+            links
+                .rust_stability_graph
+                .declarations
+                .entry(member_id.clone())
+                .or_default()
+                .push(stability_node);
+        }
         if diagnostics.total() != diagnostics_before && module_function {
             let declared = members.last().expect("member was just pushed");
             links
@@ -3951,6 +4550,89 @@ fn produce_document(
                 nullable: false,
             });
         }
+    }
+
+    // Disambiguate inherent impl members only when two or more distinct
+    // inherent impls share the same base signature member ID (e.g. disjoint
+    // `impl Wrapper<u8> { fn run(&self) }` and `impl Wrapper<u16> { fn run(&self) }`).
+    // Non-colliding inherent impls (including defaulted-allocator impls like
+    // `impl<T> Vec<T>`) keep their existing base member IDs unchanged.
+    let mut inherent_identities_by_base: RandomHashMap<String, RandomHashSet<String>> =
+        RandomHashMap::default();
+    for (member_index, _, impl_identity, _, _, _, _) in &inherent_member_entries {
+        if let Some(identity) = impl_identity {
+            inherent_identities_by_base
+                .entry(members[*member_index].id.clone())
+                .or_default()
+                .insert(identity.clone());
+        }
+    }
+    for (
+        member_index,
+        item_id,
+        impl_identity,
+        stability_node,
+        is_callable_impl_member,
+        pending_external_diag,
+        impl_presentation,
+    ) in inherent_member_entries
+    {
+        let base_id = members[member_index].id.clone();
+        let colliding = inherent_identities_by_base
+            .get(&base_id)
+            .is_some_and(|identities| identities.len() > 1);
+        if colliding && let Some(identity) = impl_identity {
+            let new_id = format!("{base_id}.impl.{identity}");
+            let member = &mut members[member_index];
+            member.id = new_id.clone();
+            if let Locator::Artifact { symbol, .. } = &mut member.locator
+                && let Some(prefix) = symbol.strip_suffix(&format!("#{base_id}"))
+            {
+                *symbol = format!("{prefix}#{new_id}");
+            }
+        }
+        let final_id = members[member_index].id.clone();
+        if let Some(signature) = members[member_index].signature.as_ref() {
+            for parameter in &signature.parameters {
+                push_type_ref_relations(&final_id, &parameter.r#type, &mut relations);
+            }
+            if let Some(returns) = &signature.returns {
+                push_type_ref_relations(&final_id, returns, &mut relations);
+            }
+        }
+        if let Some(ItemEnum::Function(function)) =
+            document.index.get(&item_id).map(|item| &item.inner)
+        {
+            push_generic_relations(
+                &final_id,
+                &function.generics,
+                document,
+                &type_ids,
+                &mut relations,
+            );
+        }
+        if is_callable_impl_member {
+            links.callable_impl_members.insert(final_id.clone());
+        }
+        if let Some(diag) = pending_external_diag {
+            links
+                .pending_external_members
+                .push((final_id.clone(), diag));
+        }
+        if let Some((source, presentation)) = impl_presentation {
+            links
+                .impl_member_presentations
+                .entry(source)
+                .or_default()
+                .entry(final_id.clone())
+                .or_insert(presentation);
+        }
+        links
+            .rust_stability_graph
+            .declarations
+            .entry(final_id)
+            .or_default()
+            .push(stability_node);
     }
 
     let mut type_aliases_seen = types
@@ -5510,6 +6192,27 @@ fn compiler_derived_trait_impl(
     implementation: &rustdoc_types::Impl,
     document: &RustdocCrate,
 ) -> bool {
+    // Rustdoc never emits positive `impl Sized`, and emits a synthetic negative
+    // `impl !Sized` on every unconditionally unsized struct (even with private
+    // fields). Retain that negative impl when its self-type has no unprojected
+    // generic parameters so consumers can distinguish sized 0-parameter structs
+    // from DSTs like `CStr`, `OsStr`, and `Path` (#14450).
+    if implementation.is_negative
+        && implementation.generics.params.iter().all(|param| {
+            matches!(
+                param.kind,
+                rustdoc_types::GenericParamDefKind::Lifetime { .. }
+            )
+        })
+        && implementation.trait_.as_ref().is_some_and(|trait_| {
+            matches!(
+                normalized_path(trait_, document).as_deref(),
+                Some("core.marker.Sized" | "std.marker.Sized")
+            )
+        })
+    {
+        return false;
+    }
     implementation.is_synthetic
         || implementation.trait_.as_ref().is_some_and(|trait_| {
             matches!(document.index.get(&trait_.id).map(|item| &item.inner),
@@ -5642,6 +6345,16 @@ fn project_impl_contract(
             diagnostics,
         );
         implementation_fact.is_negative = implementation.is_negative;
+        if implementation_fact.trait_type == TypeRef::Unknown
+            && implementation.is_negative
+            && implementation.is_synthetic
+            && matches!(
+                trait_name.as_str(),
+                "core.marker.Sized" | "std.marker.Sized"
+            )
+        {
+            implementation_fact.trait_type = TypeRef::named("core.marker.Sized");
+        }
         let parameters = generic_names(&implementation.generics);
         let mut bounds = generic_trait_bounds(
             &implementation.generics,
@@ -8714,7 +9427,11 @@ pub(super) mod tests {
                         for implementation in &mut ty.implemented_traits { implementation.rust_stability = None; }
                         for implementation in &mut ty.generic_trait_impls { implementation.implementation.rust_stability = None; }
                     }
-                    for member in members { member.rust_stability = None; }
+                    for member in members {
+                        member.rust_stability = None;
+                        member.inherent_impl_self_arguments = None;
+                        member.inherent_impl_bounds = None;
+                    }
                 }
             }
             let compiled = compile_pack(&relabelled, &CompilerOptions::default()).unwrap();
@@ -10568,6 +11285,7 @@ pub(super) mod tests {
             concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-9"),
             concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-10"),
             concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-12"),
+            concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-15"),
         ] {
             let document = known_owner_trait_gap_document();
             let input = lower_hex_string(&sha256_bytes(&serde_json::to_vec(&document).unwrap()));
@@ -11863,6 +12581,761 @@ pub(super) mod tests {
         assert!(
             result.is_err(),
             "partial route state must never be returned"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14450: rustdoc inherent impl headers discharge owner-WF bounds, clear collisions/dangling refs, and retain negative !Sized"
+    )]
+    fn inherent_impl_headers_discharge_owner_wf_clear_collisions_and_retain_negative_sized() {
+        let mut doc = document(false);
+        let sized_id = 90u32;
+        doc.external_crates.insert(
+            1,
+            rustdoc_types::ExternalCrate {
+                name: "core".to_owned(),
+                html_root_url: None,
+                path: std::path::PathBuf::from("core.rlib"),
+            },
+        );
+        doc.paths.insert(
+            Id(sized_id),
+            ItemSummary {
+                crate_id: 1,
+                path: vec!["core".into(), "marker".into(), "Sized".into()],
+                kind: ItemKind::Trait,
+            },
+        );
+
+        // trait Allocator {} (id 100), struct AllocGlobal; (id 101), impl Allocator for AllocGlobal {} (id 102)
+        doc.index.insert(
+            Id(100),
+            item(
+                100,
+                Some("Allocator"),
+                RustVisibility::Public,
+                ItemEnum::Trait(Trait {
+                    is_auto: false,
+                    is_unsafe: false,
+                    is_dyn_compatible: true,
+                    items: Vec::new(),
+                    generics: generics(),
+                    bounds: Vec::new(),
+                    implementations: vec![Id(102)],
+                }),
+            ),
+        );
+        doc.paths.insert(
+            Id(100),
+            ItemSummary {
+                crate_id: 0,
+                path: vec!["widget".into(), "Allocator".into()],
+                kind: ItemKind::Trait,
+            },
+        );
+        doc.index.insert(
+            Id(101),
+            item(
+                101,
+                Some("AllocGlobal"),
+                RustVisibility::Public,
+                ItemEnum::Struct(Struct {
+                    kind: StructKind::Unit,
+                    generics: generics(),
+                    impls: vec![Id(102)],
+                }),
+            ),
+        );
+        doc.paths.insert(
+            Id(101),
+            ItemSummary {
+                crate_id: 0,
+                path: vec!["widget".into(), "AllocGlobal".into()],
+                kind: ItemKind::Struct,
+            },
+        );
+        doc.index.insert(
+            Id(102),
+            item(
+                102,
+                None,
+                RustVisibility::Default,
+                ItemEnum::Impl(Impl {
+                    is_unsafe: false,
+                    generics: generics(),
+                    provided_trait_methods: Vec::new(),
+                    trait_: Some(path(100, "Allocator")),
+                    for_: Type::ResolvedPath(path(101, "AllocGlobal")),
+                    items: Vec::new(),
+                    is_negative: false,
+                    is_synthetic: false,
+                    blanket_impl: None,
+                }),
+            ),
+        );
+
+        // struct Container<T, A: Allocator = AllocGlobal> (id 103)
+        // impl<T> Container<T> { pub fn with_default_alloc(&self) {} } (id 104, method 105)
+        // impl<T: Display> Container<T> { pub fn bounded(&self) {} } (id 106, method 107)
+        doc.index.insert(
+            Id(103),
+            item(
+                103,
+                Some("Container"),
+                RustVisibility::Public,
+                ItemEnum::Struct(Struct {
+                    kind: StructKind::Unit,
+                    generics: Generics {
+                        params: vec![
+                            GenericParamDef {
+                                name: "T".into(),
+                                kind: GenericParamDefKind::Type {
+                                    bounds: Vec::new(),
+                                    default: None,
+                                    is_synthetic: false,
+                                },
+                            },
+                            GenericParamDef {
+                                name: "A".into(),
+                                kind: GenericParamDefKind::Type {
+                                    bounds: vec![GenericBound::TraitBound {
+                                        trait_: path(100, "Allocator"),
+                                        generic_params: Vec::new(),
+                                        modifier: TraitBoundModifier::None,
+                                    }],
+                                    default: Some(Type::ResolvedPath(path(101, "AllocGlobal"))),
+                                    is_synthetic: false,
+                                },
+                            },
+                        ],
+                        where_predicates: Vec::new(),
+                    },
+                    impls: vec![Id(104), Id(106)],
+                }),
+            ),
+        );
+        doc.paths.insert(
+            Id(103),
+            ItemSummary {
+                crate_id: 0,
+                path: vec!["widget".into(), "Container".into()],
+                kind: ItemKind::Struct,
+            },
+        );
+        let container_t_self = Type::ResolvedPath(RustdocPath {
+            path: "Container".into(),
+            id: Id(103),
+            args: Some(Box::new(GenericArgs::AngleBracketed {
+                args: vec![GenericArg::Type(Type::Generic("T".into()))],
+                constraints: Vec::new(),
+            })),
+        });
+        let shared_self_input = vec![(
+            "self".to_owned(),
+            Type::BorrowedRef {
+                lifetime: None,
+                is_mutable: false,
+                type_: Box::new(Type::Generic("Self".to_owned())),
+            },
+        )];
+        doc.index.insert(
+            Id(104),
+            item(
+                104,
+                None,
+                RustVisibility::Default,
+                ItemEnum::Impl(Impl {
+                    is_unsafe: false,
+                    generics: Generics {
+                        params: vec![GenericParamDef {
+                            name: "T".into(),
+                            kind: GenericParamDefKind::Type {
+                                bounds: Vec::new(),
+                                default: None,
+                                is_synthetic: false,
+                            },
+                        }],
+                        where_predicates: Vec::new(),
+                    },
+                    provided_trait_methods: Vec::new(),
+                    trait_: None,
+                    for_: container_t_self.clone(),
+                    items: vec![Id(105)],
+                    is_negative: false,
+                    is_synthetic: false,
+                    blanket_impl: None,
+                }),
+            ),
+        );
+        doc.index.insert(
+            Id(105),
+            item(
+                105,
+                Some("with_default_alloc"),
+                RustVisibility::Public,
+                ItemEnum::Function(function(shared_self_input.clone(), None, generics())),
+            ),
+        );
+        doc.index.insert(
+            Id(106),
+            item(
+                106,
+                None,
+                RustVisibility::Default,
+                ItemEnum::Impl(Impl {
+                    is_unsafe: false,
+                    generics: Generics {
+                        params: vec![GenericParamDef {
+                            name: "T".into(),
+                            kind: GenericParamDefKind::Type {
+                                bounds: vec![GenericBound::TraitBound {
+                                    trait_: path(2, "Display"),
+                                    generic_params: Vec::new(),
+                                    modifier: TraitBoundModifier::None,
+                                }],
+                                default: None,
+                                is_synthetic: false,
+                            },
+                        }],
+                        where_predicates: Vec::new(),
+                    },
+                    provided_trait_methods: Vec::new(),
+                    trait_: None,
+                    for_: container_t_self,
+                    items: vec![Id(107)],
+                    is_negative: false,
+                    is_synthetic: false,
+                    blanket_impl: None,
+                }),
+            ),
+        );
+        doc.index.insert(
+            Id(107),
+            item(
+                107,
+                Some("bounded"),
+                RustVisibility::Public,
+                ItemEnum::Function(function(shared_self_input, None, generics())),
+            ),
+        );
+
+        // struct PrivateSliceDst (id 108) with synthetic negative impl !Sized (id 109)
+        doc.index.insert(
+            Id(108),
+            item(
+                108,
+                Some("PrivateSliceDst"),
+                RustVisibility::Public,
+                ItemEnum::Struct(Struct {
+                    kind: StructKind::Unit,
+                    generics: generics(),
+                    impls: vec![Id(109)],
+                }),
+            ),
+        );
+        doc.paths.insert(
+            Id(108),
+            ItemSummary {
+                crate_id: 0,
+                path: vec!["widget".into(), "PrivateSliceDst".into()],
+                kind: ItemKind::Struct,
+            },
+        );
+        doc.index.insert(
+            Id(109),
+            item(
+                109,
+                None,
+                RustVisibility::Default,
+                ItemEnum::Impl(Impl {
+                    is_unsafe: false,
+                    generics: generics(),
+                    provided_trait_methods: Vec::new(),
+                    trait_: Some(path(sized_id, "Sized")),
+                    for_: Type::ResolvedPath(path(108, "PrivateSliceDst")),
+                    items: Vec::new(),
+                    is_negative: true,
+                    is_synthetic: true,
+                    blanket_impl: None,
+                }),
+            ),
+        );
+
+        let ItemEnum::Module(root_mod) = &mut doc.index.get_mut(&Id(0)).unwrap().inner else {
+            unreachable!()
+        };
+        root_mod.items.extend([Id(100), Id(101), Id(103), Id(108)]);
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        fs::write(file.path(), &bytes).unwrap();
+        let req = request(file.path().to_path_buf());
+        let limits = ArtifactProducerLimits::default();
+        let production = RustdocJsonPackProducer.produce(&req, &limits, None);
+        let pack = production.pack.clone().expect("pack produced");
+        compile_pack(&pack, &CompilerOptions::default()).expect("pack compiles cleanly");
+        let AuthoredPayload::DeclarationFacts { types, members, .. } = &pack.shards[0].payload
+        else {
+            unreachable!()
+        };
+
+        let alloc_global_id = &types
+            .iter()
+            .find(|t| t.name == "widget.AllocGlobal")
+            .unwrap()
+            .id;
+        let display_id = &types
+            .iter()
+            .find(|t| t.name == "widget.Display")
+            .unwrap()
+            .id;
+
+        // 1. Owner-WF bound discharge: T: Sized, AllocGlobal: Allocator, and AllocGlobal: Sized
+        // are all guaranteed by Container<T, A: Allocator = AllocGlobal>'s declaration and discharged,
+        // leaving `[]` on `with_default_alloc` and only `T: Display` on `bounded`.
+        let default_member = members
+            .iter()
+            .find(|m| m.name == "with_default_alloc")
+            .expect("with_default_alloc emitted");
+        assert_eq!(
+            default_member.inherent_impl_self_arguments.as_deref(),
+            Some(
+                [
+                    TypeRef::TypeParameter { name: "T".into() },
+                    TypeRef::Declared {
+                        id: alloc_global_id.clone(),
+                        arguments: Vec::new(),
+                        nullable: false,
+                    },
+                ]
+                .as_slice()
+            )
+        );
+        let default_bounds = default_member
+            .inherent_impl_bounds
+            .as_ref()
+            .expect("inherent bounds emitted");
+        assert!(default_bounds.is_empty(), "{default_bounds:#?}");
+
+        let bounded_member = members
+            .iter()
+            .find(|m| m.name == "bounded")
+            .expect("bounded emitted");
+        let bounded_bounds = bounded_member
+            .inherent_impl_bounds
+            .as_ref()
+            .expect("bounded inherent bounds emitted");
+        assert_eq!(bounded_bounds.len(), 1, "{bounded_bounds:#?}");
+        assert!(bounded_bounds.iter().any(|b| {
+            b.subject == TypeRef::TypeParameter { name: "T".into() }
+                && matches!(&b.bound.trait_type, TypeRef::Declared { id, .. } if id == display_id)
+        }));
+
+        // 2. Negative synthetic impl !Sized retained on DST struct.
+        let dst_type = types
+            .iter()
+            .find(|t| t.name == "widget.PrivateSliceDst")
+            .expect("PrivateSliceDst emitted");
+        assert!(
+            dst_type.implemented_traits.iter().any(|imp| {
+                imp.is_negative && imp.trait_type == TypeRef::named("core.marker.Sized")
+            }),
+            "expected negative Sized impl on PrivateSliceDst: {:#?}",
+            dst_type.implemented_traits
+        );
+
+        // 3. retain_available_inherent_impl_headers clears dangling Declared type references under truncation.
+        let mut truncated_types = types
+            .iter()
+            .filter(|t| t.name != "widget.Display")
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut truncated_members = members.clone();
+        retain_available_inherent_impl_headers(&truncated_types, &mut truncated_members);
+        let bounded_after_drop_trait = truncated_members
+            .iter()
+            .find(|m| m.name == "bounded")
+            .unwrap();
+        assert!(
+            bounded_after_drop_trait.inherent_impl_bounds.is_none(),
+            "dropping Display must clear inherent_impl_bounds"
+        );
+        assert!(
+            bounded_after_drop_trait
+                .inherent_impl_self_arguments
+                .is_some(),
+            "self_arguments remain valid while AllocGlobal is still retained"
+        );
+        truncated_types.retain(|t| t.name != "widget.AllocGlobal");
+        retain_available_inherent_impl_headers(&truncated_types, &mut truncated_members);
+        let bounded_after_drop_self_arg = truncated_members
+            .iter()
+            .find(|m| m.name == "bounded")
+            .unwrap();
+        assert!(
+            bounded_after_drop_self_arg
+                .inherent_impl_self_arguments
+                .is_none()
+        );
+        assert!(bounded_after_drop_self_arg.inherent_impl_bounds.is_none());
+
+        // 4. Duplicate member_id collision in merge_source_set_productions clears mismatched inherent headers.
+        let mut links = SourceSetLinks::default();
+        let p1 = produce_loaded_json_document(
+            &req,
+            &limits,
+            None,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            Some("widget"),
+            Some("a.json"),
+            &bytes,
+            &mut links,
+        );
+        let mut p2 = produce_loaded_json_document(
+            &req,
+            &limits,
+            None,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            Some("widget"),
+            Some("b.json"),
+            &bytes,
+            &mut links,
+        );
+        if let Some(pack2) = p2.pack.as_mut()
+            && let AuthoredPayload::DeclarationFacts { members, .. } = &mut pack2.shards[0].payload
+        {
+            for m in members {
+                if m.name == "bounded" {
+                    m.inherent_impl_bounds = Some(Vec::new());
+                }
+            }
+        }
+        let merged = merge_source_set_productions(
+            &req,
+            &limits,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            vec![p1, p2],
+            &links,
+            None,
+        );
+        let merged_pack = merged.pack.expect("merged pack");
+        let AuthoredPayload::DeclarationFacts {
+            members: merged_members,
+            ..
+        } = &merged_pack.shards[0].payload
+        else {
+            unreachable!()
+        };
+        let collided = merged_members
+            .iter()
+            .find(|m| m.name == "bounded")
+            .expect("collided member retained");
+        assert!(collided.inherent_impl_self_arguments.is_none());
+        assert!(collided.inherent_impl_bounds.is_none());
+
+        // 5. Cross-document proven_sysroot_ids inherent bounds survive per-document extraction
+        //    and are validated against the joined source-set inventory.
+        let mut core_doc = document(false);
+        core_doc.index.get_mut(&Id(0)).unwrap().name = Some("core".into());
+        core_doc.index.insert(
+            Id(180),
+            item(
+                180,
+                Some("CloneLike"),
+                RustVisibility::Public,
+                ItemEnum::Trait(Trait {
+                    is_auto: false,
+                    is_unsafe: false,
+                    is_dyn_compatible: true,
+                    items: Vec::new(),
+                    generics: generics(),
+                    bounds: Vec::new(),
+                    implementations: Vec::new(),
+                }),
+            ),
+        );
+        core_doc.paths.insert(
+            Id(180),
+            ItemSummary {
+                crate_id: 0,
+                path: vec!["core".into(), "CloneLike".into()],
+                kind: ItemKind::Trait,
+            },
+        );
+        if let ItemEnum::Module(m) = &mut core_doc.index.get_mut(&Id(0)).unwrap().inner {
+            m.items.push(Id(180));
+        }
+        let core_bytes = serde_json::to_vec(&core_doc).unwrap();
+        let mut preview_links = SourceSetLinks::default();
+        let core_preview = produce_loaded_json_document(
+            &req,
+            &limits,
+            None,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            Some("core"),
+            Some("core.json"),
+            &core_bytes,
+            &mut preview_links,
+        );
+        let core_trait_id = match &core_preview.pack.as_ref().unwrap().shards[0].payload {
+            AuthoredPayload::DeclarationFacts { types, .. } => types
+                .iter()
+                .find(|ty| ty.name == "core.CloneLike")
+                .unwrap()
+                .id
+                .clone(),
+            _ => unreachable!(),
+        };
+
+        let mut alloc_doc = document(false);
+        alloc_doc.index.get_mut(&Id(0)).unwrap().name = Some("alloc".into());
+        alloc_doc.external_crates.insert(
+            1,
+            rustdoc_types::ExternalCrate {
+                name: "core".into(),
+                html_root_url: None,
+                path: std::path::PathBuf::from("core.rlib"),
+            },
+        );
+        alloc_doc.paths.insert(
+            Id(900),
+            ItemSummary {
+                crate_id: 1,
+                path: vec!["core".into(), "CloneLike".into()],
+                kind: ItemKind::Trait,
+            },
+        );
+        alloc_doc.index.insert(
+            Id(181),
+            item(
+                181,
+                Some("Buf"),
+                RustVisibility::Public,
+                ItemEnum::Struct(Struct {
+                    kind: StructKind::Unit,
+                    generics: Generics {
+                        params: vec![GenericParamDef {
+                            name: "T".into(),
+                            kind: GenericParamDefKind::Type {
+                                bounds: Vec::new(),
+                                default: None,
+                                is_synthetic: false,
+                            },
+                        }],
+                        where_predicates: Vec::new(),
+                    },
+                    impls: vec![Id(182)],
+                }),
+            ),
+        );
+        alloc_doc.paths.insert(
+            Id(181),
+            ItemSummary {
+                crate_id: 0,
+                path: vec!["alloc".into(), "Buf".into()],
+                kind: ItemKind::Struct,
+            },
+        );
+        alloc_doc.index.insert(
+            Id(183),
+            item(
+                183,
+                Some("dup"),
+                RustVisibility::Public,
+                ItemEnum::Function(function(
+                    vec![(
+                        "self".into(),
+                        Type::BorrowedRef {
+                            lifetime: None,
+                            is_mutable: true,
+                            type_: Box::new(Type::Generic("Self".into())),
+                        },
+                    )],
+                    None,
+                    generics(),
+                )),
+            ),
+        );
+        alloc_doc.index.insert(
+            Id(182),
+            item(
+                182,
+                None,
+                RustVisibility::Default,
+                ItemEnum::Impl(Impl {
+                    is_unsafe: false,
+                    generics: Generics {
+                        params: vec![GenericParamDef {
+                            name: "T".into(),
+                            kind: GenericParamDefKind::Type {
+                                bounds: vec![GenericBound::TraitBound {
+                                    trait_: path(900, "CloneLike"),
+                                    generic_params: Vec::new(),
+                                    modifier: TraitBoundModifier::None,
+                                }],
+                                default: None,
+                                is_synthetic: false,
+                            },
+                        }],
+                        where_predicates: Vec::new(),
+                    },
+                    provided_trait_methods: Vec::new(),
+                    trait_: None,
+                    for_: Type::ResolvedPath(RustdocPath {
+                        path: "Buf".into(),
+                        id: Id(181),
+                        args: Some(Box::new(GenericArgs::AngleBracketed {
+                            args: vec![GenericArg::Type(Type::Generic("T".into()))],
+                            constraints: Vec::new(),
+                        })),
+                    }),
+                    items: vec![Id(183)],
+                    is_negative: false,
+                    is_synthetic: false,
+                    blanket_impl: None,
+                }),
+            ),
+        );
+        if let ItemEnum::Module(m) = &mut alloc_doc.index.get_mut(&Id(0)).unwrap().inner {
+            m.items.push(Id(181));
+        }
+        let alloc_bytes = serde_json::to_vec(&alloc_doc).unwrap();
+        let mut cross_links = SourceSetLinks::default();
+        cross_links.proven_sysroot_ids.insert(
+            "alloc.json".into(),
+            HashMap::from_iter([(
+                Id(900),
+                ProvenRustdocItem {
+                    declaration_id: core_trait_id.clone(),
+                    source_path: "core.json".into(),
+                    item_id: Id(180),
+                },
+            )]),
+        );
+        let core_prod = produce_loaded_json_document(
+            &req,
+            &limits,
+            None,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            Some("core"),
+            Some("core.json"),
+            &core_bytes,
+            &mut cross_links,
+        );
+        let alloc_prod = produce_loaded_json_document(
+            &req,
+            &limits,
+            None,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            Some("alloc"),
+            Some("alloc.json"),
+            &alloc_bytes,
+            &mut cross_links,
+        );
+        let joined = merge_source_set_productions(
+            &req,
+            &limits,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            vec![core_prod, alloc_prod],
+            &cross_links,
+            None,
+        );
+        let joined_pack = joined.pack.expect("joined cross-crate pack");
+        let AuthoredPayload::DeclarationFacts {
+            members: joined_members,
+            ..
+        } = &joined_pack.shards[0].payload
+        else {
+            unreachable!()
+        };
+        let dup = joined_members
+            .iter()
+            .find(|m| m.name == "dup")
+            .expect("Buf::dup retained");
+        let dup_bounds = dup
+            .inherent_impl_bounds
+            .as_ref()
+            .expect("cross-crate inherent impl bound must survive until source-set join");
+        assert_eq!(dup_bounds.len(), 1);
+        assert!(matches!(
+            &dup_bounds[0].bound.trait_type,
+            TypeRef::Declared { id, .. } if id == &core_trait_id
+        ));
+
+        // 5. Mutability-erased trait arguments (&u8 vs &mut u8) must not be treated
+        //    as equivalent when discharging owner well-formedness bounds.
+        let mut ref_bound = GenericTraitBound {
+            subject: TypeRef::TypeParameter { name: "T".into() },
+            bound: ImplementedTraitFact {
+                rust_stability: None,
+                is_negative: false,
+                type_parameters: Vec::new(),
+                self_pattern: None,
+                bounds: Vec::new(),
+                trait_type: TypeRef::Named {
+                    name: "core.CloneWith".into(),
+                    arguments: vec![TypeRef::ByRef {
+                        element: Box::new(TypeRef::named("core.primitive.u8")),
+                        reference_kind:
+                            brokk_bifrost_semantic::analyzer::semantic_model::TypeRefReferenceKind::Lvalue,
+                    }],
+                    nullable: false,
+                },
+                associated_types: Vec::new(),
+            },
+            maybe: false,
+        };
+        assert!(
+            !trait_bound_equivalent(&ref_bound, &ref_bound, &RandomHashMap::default()),
+            "ByRef erases shared vs mutable reference mutability and cannot discharge an impl bound"
+        );
+        ref_bound.bound.trait_type = TypeRef::named("core.CloneWith");
+        assert!(trait_bound_equivalent(
+            &ref_bound,
+            &ref_bound,
+            &RandomHashMap::default()
+        ));
+
+        // 6. Generic associated-type equalities (`Item<u8> = u8`) must not be treated
+        //    as supported inherent impl conditions since AssociatedTypeBinding has no GAT args.
+        let make_assoc_generics = |gat_args: Option<Box<GenericArgs>>| Generics {
+            params: vec![rustdoc_types::GenericParamDef {
+                name: "T".into(),
+                kind: rustdoc_types::GenericParamDefKind::Type {
+                    bounds: vec![GenericBound::TraitBound {
+                        trait_: rustdoc_types::Path {
+                            path: "Family".into(),
+                            id: Id(99),
+                            args: Some(Box::new(GenericArgs::AngleBracketed {
+                                args: Vec::new(),
+                                constraints: vec![rustdoc_types::AssocItemConstraint {
+                                    name: "Item".into(),
+                                    args: gat_args,
+                                    binding: rustdoc_types::AssocItemConstraintKind::Equality(
+                                        Term::Type(Type::Primitive("u8".into())),
+                                    ),
+                                }],
+                            })),
+                        },
+                        generic_params: Vec::new(),
+                        modifier: rustdoc_types::TraitBoundModifier::None,
+                    }],
+                    default: None,
+                    is_synthetic: false,
+                },
+            }],
+            where_predicates: Vec::new(),
+        };
+        assert!(inherent_conditions_supported(&make_assoc_generics(None)));
+        assert!(
+            !inherent_conditions_supported(&make_assoc_generics(Some(Box::new(
+                GenericArgs::AngleBracketed {
+                    args: vec![GenericArg::Type(Type::Primitive("u8".into()))],
+                    constraints: Vec::new(),
+                }
+            )))),
+            "GAT equalities with type arguments must remain unsupported so distinct GAT args cannot collapse"
         );
     }
 }

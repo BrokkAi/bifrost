@@ -65,7 +65,11 @@ pub(super) fn context_publishable_qualifier_completion(
             | ResolutionIncompleteReason::TimeBudgetExceeded(_)
             | ResolutionIncompleteReason::UnmountedFile { .. }
             | ResolutionIncompleteReason::OverlayFrontierUnknown(_)
+            | ResolutionIncompleteReason::InactiveCfgTarget(_)
             | ResolutionIncompleteReason::Unclassified(_) => false,
+            ResolutionIncompleteReason::StoredGap { .. } => {
+                unreachable!("a stored-gap origin is attached after resolution")
+            }
         })
         .copied()
         .collect::<Vec<_>>();
@@ -1035,6 +1039,7 @@ pub struct SourceHalf {
     pub identity: CandidatePathIdentity,
     pub scope: BindingNodeId,
     pub token: SemanticId,
+    pub demand_identity: SemanticId,
     pub demand: ResolutionLookupSemanticRecipe,
     pub route: Vec<ResolutionLookupSemanticRecipe>,
     pub walk_route: Vec<ResolutionLookupSemanticRecipe>,
@@ -1043,6 +1048,7 @@ pub struct SourceHalf {
     pub prefix: Option<SemanticId>,
     pub prefix_scope_head: Option<BindingNodeId>,
     pub is_import: bool,
+    pub is_wildcard_precedence: bool,
 }
 
 #[doc(hidden)]
@@ -1722,6 +1728,8 @@ pub enum ResultAuthority<'a> {
 #[doc(hidden)]
 pub enum ContextAssociation {
     ExternalTypeImport {
+        coverage: crate::analyzer::store::language_support::SelectedExternalRouteCoverage,
+        lookup: SemanticId,
         boundary: SemanticId,
         paths: Vec<Vec<String>>,
     },
@@ -2091,6 +2099,13 @@ pub trait DemandRules {
         _members: Option<&DemandMemberSelection>,
     ) -> Result<Read<ClosureWitness>> {
         Ok(Read::ready(ClosureWitness::default()))
+    }
+    fn rust_export_topology(
+        &self,
+        _source: &SelectedRootPathHalf,
+        _export: &SelectedRootPathHalf,
+    ) -> Option<crate::analyzer::resolution::model::RustRouteTopology> {
+        None
     }
     fn bridge_material(
         &self,
@@ -4285,7 +4300,7 @@ pub(super) fn export_bridges<R: DemandRules>(
             return Ok(None);
         }
         let material = rules.bridge_material(frame, half, export_half, target_demand, language)?;
-        let descriptor = canonical_export_bridge(
+        let mut descriptor = canonical_export_bridge(
             ready,
             half,
             route,
@@ -4295,6 +4310,7 @@ pub(super) fn export_bridges<R: DemandRules>(
             evidence,
             &material,
         );
+        descriptor.rust_route_topology = rules.rust_export_topology(half, export_half);
         descriptors.push(descriptor);
     }
     Ok(Some(descriptors))
@@ -4784,6 +4800,7 @@ fn decode_source_half(
         identity,
         scope,
         token,
+        demand_identity: demand_id,
         demand,
         route,
         anchor,
@@ -4791,6 +4808,13 @@ fn decode_source_half(
         prefix,
         prefix_scope_head,
         is_import: matches!(half, SelectedRootPathHalf::Import { .. }),
+        is_wildcard_precedence: matches!(
+            half,
+            SelectedRootPathHalf::Import { precedence, .. }
+                if precedence
+                    .first()
+                    .is_some_and(|step| step.tier == brokk_bifrost_core::analyzer::structural::resolution::PrecedenceTier::WildcardImport)
+        ),
     }))
 }
 
@@ -6713,6 +6737,13 @@ fn poll_source_rows<R: DemandRules>(
                             active.lexical = rules
                                 .lexical_selection(&active.owner, &mut active.facts)?
                                 .map(|selection| Box::new(StartSelectionState::new(selection)));
+                            // Selection inputs can stop on cancellation, such as
+                            // a module initialization walk; report it here.
+                            if shared.cancellation.is_cancelled() {
+                                return Ok(Read::Cancelled(
+                                    state.accum.hook_completion.combine(&cancelled_completion()),
+                                ));
+                            }
                         }
                         if active.lexical.is_some() {
                             let selected = close_start_selection(

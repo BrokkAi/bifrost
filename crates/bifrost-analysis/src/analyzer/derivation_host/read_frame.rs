@@ -1,15 +1,17 @@
 //! Scoped selected reads for route questions on the current thread.
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 
+use brokk_bifrost_core::analyzer::model::Language;
 use brokk_bifrost_semantic::analyzer::semantic::derivation::UnavailableCause;
-use brokk_bifrost_store::analyzer::store::WorkspaceSnapshotId;
 use brokk_bifrost_store::analyzer::store::resolution_operation::{
-    SelectedResolutionOperation, rust_selected_operation_active,
+    SelectedResolutionOperation, retained_rust_operation_frame_active,
+    rust_selected_operation_active,
 };
 use brokk_bifrost_store::analyzer::store::resolution_selection::{
     DerivationReadLease, SelectedResolutionMountInventory,
 };
+use brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadFrameIdentity {
@@ -37,14 +39,33 @@ impl ReadFrameIdentity {
 }
 
 trait FrameSource {
+    fn bound_identity(&self) -> Option<&ReadFrameIdentity> {
+        None
+    }
+
     fn inventory(
         &self,
     ) -> Result<*const SelectedResolutionMountInventory<'static>, UnavailableCause>;
+
+    fn published_inventory(
+        &self,
+    ) -> Result<*const SelectedResolutionMountInventory<'static>, UnavailableCause> {
+        self.inventory()
+    }
 }
 
 struct FrameEntry {
     identity: ReadFrameIdentity,
     source: *const dyn FrameSource,
+}
+impl FrameEntry {
+    fn matches_question(&self, identity: &ReadFrameIdentity) -> bool {
+        // The guard keeps the source alive until this entry is removed.
+        unsafe { &*self.source }
+            .bound_identity()
+            .unwrap_or(&self.identity)
+            .matches_question(identity)
+    }
 }
 thread_local! {
     static FRAMES: RefCell<Vec<FrameEntry>> = const { RefCell::new(Vec::new()) };
@@ -222,6 +243,119 @@ pub struct OperationReadFrame<'store> {
     _inventory: Rc<SelectedResolutionMountInventory<'store>>,
 }
 
+struct DeferredOperationSource<'store, F, G> {
+    expected: ReadFrameIdentity,
+    acquire: RefCell<Option<F>>,
+    bound: OnceCell<Result<DeferredOperationInventory<'store>, UnavailableCause>>,
+    published: Option<LazySource<'store, G>>,
+}
+
+struct DeferredOperationInventory<'store> {
+    identity: ReadFrameIdentity,
+    // Release the read lease before its retained inventory.
+    _lease: Option<DerivationReadLease<'static, 'static>>,
+    inventory: Rc<SelectedResolutionMountInventory<'store>>,
+}
+
+impl<'store, F, G> FrameSource for DeferredOperationSource<'store, F, G>
+where
+    F: FnOnce() -> Result<
+        (
+            ReadFrameIdentity,
+            Rc<SelectedResolutionMountInventory<'store>>,
+        ),
+        UnavailableCause,
+    >,
+    G: FnOnce() -> Result<SelectedResolutionMountInventory<'store>, UnavailableCause>,
+{
+    fn bound_identity(&self) -> Option<&ReadFrameIdentity> {
+        self.bound.get()?.as_ref().ok().map(|bound| &bound.identity)
+    }
+
+    fn inventory(
+        &self,
+    ) -> Result<*const SelectedResolutionMountInventory<'static>, UnavailableCause> {
+        if self.bound.get().is_none() {
+            let acquire = self
+                .acquire
+                .borrow_mut()
+                .take()
+                .ok_or(UnavailableCause::ValidationFailed)?;
+            let bound = acquire().and_then(|(identity, inventory)| {
+                if !identity.matches_question(&self.expected)
+                    || identity.selection != Some(inventory.fingerprint())
+                    || identity.store != inventory.store_identity()
+                    || identity.operation.is_none()
+                {
+                    return Err(UnavailableCause::ValidationFailed);
+                }
+                // The Rc allocation stays live until after the lease drops.
+                let lease = inventory.derivation_read().map_err(binding_unavailable)?;
+                let lease = lease.map(|lease| unsafe {
+                    std::mem::transmute::<
+                        DerivationReadLease<'_, '_>,
+                        DerivationReadLease<'static, 'static>,
+                    >(lease)
+                });
+                Ok(DeferredOperationInventory {
+                    identity,
+                    _lease: lease,
+                    inventory,
+                })
+            });
+            assert!(self.bound.set(bound).is_ok(), "operation frame bound once");
+        }
+        match self.bound.get().expect("operation binding initialized") {
+            Ok(bound) => Ok(Rc::as_ptr(&bound.inventory).cast()),
+            Err(cause) => Err(cause.clone()),
+        }
+    }
+
+    fn published_inventory(
+        &self,
+    ) -> Result<*const SelectedResolutionMountInventory<'static>, UnavailableCause> {
+        if self.bound.get().is_none()
+            && let Some(published) = &self.published
+        {
+            return published.inventory();
+        }
+        self.inventory()
+    }
+}
+
+/// Run a callback that may demand the enclosing proof's operation. Until the
+/// first matching read, this registers only the question's routing identity.
+pub fn with_deferred_operation_read_frame<'store, T>(
+    identity: ReadFrameIdentity,
+    acquire: impl FnOnce() -> Result<
+        (
+            ReadFrameIdentity,
+            Rc<SelectedResolutionMountInventory<'store>>,
+        ),
+        UnavailableCause,
+    >,
+    open_published: Option<
+        impl FnOnce() -> Result<SelectedResolutionMountInventory<'store>, UnavailableCause>,
+    >,
+    run: impl FnOnce() -> T,
+) -> T {
+    let source = DeferredOperationSource {
+        expected: identity.clone(),
+        acquire: RefCell::new(Some(acquire)),
+        bound: OnceCell::new(),
+        published: open_published.map(|open| LazySource {
+            open: RefCell::new(Some(open)),
+            inventory: RefCell::new(None),
+            lease: RefCell::new(None),
+            failed: RefCell::new(None),
+            opening: Cell::new(false),
+            selection: identity.selection,
+        }),
+    };
+    let _guard = FrameGuard::enter(identity, &source);
+    run()
+}
+
 impl<'store> OperationReadFrame<'store> {
     pub fn enter(
         identity: ReadFrameIdentity,
@@ -293,10 +427,18 @@ pub fn with_main_route_read_frame<T>(
 
 /// Preserve typed request cancellation at selected-reader and binding boundaries.
 #[doc(hidden)]
-pub fn binding_unavailable(
-    error: brokk_bifrost_store::analyzer::store::StoreError,
-) -> UnavailableCause {
-    if error.is_cancelled() {
+pub fn binding_unavailable(error: brokk_bifrost_store_api::error::StoreError) -> UnavailableCause {
+    if error.is_cancelled()
+        || (error.is_sqlite_interrupted()
+            && (crate::analyzer::i_analyzer::current_query_cancellation()
+                .is_some_and(|token| token.is_cancelled())
+                || super::try_with_current_analyzer(|analyzer| {
+                    analyzer
+                        .active_query_cancellation()
+                        .is_some_and(|token| token.is_cancelled())
+                })
+                .unwrap_or(false)))
+    {
         UnavailableCause::Cancelled
     } else {
         crate::analyzer::i_analyzer::record_store_error_on_current_contexts(error);
@@ -330,7 +472,12 @@ impl MainRouteBridgeFrame {
             "Main bridge store identity"
         );
         assert_eq!(
-            super::selected_rust_snapshot(inventory).ok(),
+            inventory
+                .languages()
+                .map_err(binding_unavailable)?
+                .iter()
+                .find(|language| language.semantic_language() == Language::Rust)
+                .map(|language| language.snapshot_id()),
             identity.snapshot,
             "Main bridge pinned revision"
         );
@@ -431,7 +578,7 @@ pub(super) fn named_main_bridge_allows(
     });
     package_allowed
         && LOCAL_GLOB_NAME_ABSENCE_BRIDGE_ACTIVE
-            .with(|active| !active.get() || kind.0 == "derivation:rust_local_glob_name_absence:v1")
+            .with(|active| !active.get() || kind.0 == "derivation:rust_local_glob_name_absence:v2")
 }
 
 pub fn with_query_read_frame<'store, T, F>(
@@ -446,10 +593,12 @@ where
         frames
             .borrow()
             .last()
-            .map(|top| top.identity.matches_question(&identity))
+            .map(|top| top.matches_question(&identity))
             .unwrap_or(false)
     });
-    if reuse {
+    // A lazy query frame must not hide a retained operation's frame and let
+    // an incompatible question open another inventory.
+    if reuse || retained_rust_operation_frame_active() {
         return f();
     }
     let source = LazySource {
@@ -469,16 +618,36 @@ pub fn with_read_frame<'store, T>(
     open: impl FnOnce() -> Result<SelectedResolutionMountInventory<'store>, UnavailableCause>,
     f: impl FnOnce(&SelectedResolutionMountInventory<'_>) -> T,
 ) -> Result<T, UnavailableCause> {
+    with_read_frame_using(identity, open, f, |source| source.inventory())
+}
+
+/// Read published inputs without forcing a deferred definition operation.
+#[doc(hidden)]
+pub fn with_published_read_frame<'store, T>(
+    identity: &ReadFrameIdentity,
+    open: impl FnOnce() -> Result<SelectedResolutionMountInventory<'store>, UnavailableCause>,
+    f: impl FnOnce(&SelectedResolutionMountInventory<'_>) -> T,
+) -> Result<T, UnavailableCause> {
+    with_read_frame_using(identity, open, f, |source| source.published_inventory())
+}
+
+fn with_read_frame_using<'store, T>(
+    identity: &ReadFrameIdentity,
+    open: impl FnOnce() -> Result<SelectedResolutionMountInventory<'store>, UnavailableCause>,
+    f: impl FnOnce(&SelectedResolutionMountInventory<'_>) -> T,
+    read: impl FnOnce(
+        &dyn FrameSource,
+    ) -> Result<*const SelectedResolutionMountInventory<'static>, UnavailableCause>,
+) -> Result<T, UnavailableCause> {
     let source = FRAMES.with(|frames| {
-        frames.borrow().last().and_then(|top| {
-            top.identity
-                .matches_question(identity)
-                .then_some(top.source)
-        })
+        frames
+            .borrow()
+            .last()
+            .and_then(|top| top.matches_question(identity).then_some(top.source))
     });
     if let Some(source) = source {
         // The frame guard owns the source through this call. The TLS borrow ended.
-        let inventory = unsafe { &*source }.inventory()?;
+        let inventory = read(unsafe { &*source })?;
         return Ok(f(unsafe { &*inventory }));
     }
     if rust_selected_operation_active() {

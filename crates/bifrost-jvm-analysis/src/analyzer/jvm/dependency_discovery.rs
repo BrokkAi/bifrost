@@ -242,6 +242,9 @@ pub(crate) struct DiscoveredJvmDependencies {
     /// coordinate does not resolve. Their dependencies are missing from the
     /// result, so a selection built from it is partial.
     pub(crate) partial_manifests: Vec<ProjectFile>,
+    /// The poms among `partial_manifests` whose content was not read at all, so
+    /// they may also hold a platform override.
+    pub(crate) unparsed_poms: Vec<ProjectFile>,
 }
 
 impl DiscoveredJvmDependencies {
@@ -304,13 +307,15 @@ pub(crate) fn discover_metadata(inputs: &dyn DiscoveryInputs) -> DiscoveredJvmDe
         return DiscoveredJvmDependencies::default();
     };
     let mut discovered = DiscoveredJvmDependencies::default();
+    let mut poms = Vec::new();
     for file in files.iter() {
         if is_maven_pom(file) {
-            discover_maven_pom(inputs, file, &mut discovered);
+            poms.push(file);
         } else if is_gradle_lockfile(file) {
             discover_gradle_lockfile(inputs, file, &mut discovered);
         }
     }
+    discover_maven_poms(inputs, &poms, &mut discovered);
     deduplicate_discovered(&mut discovered);
     discovered
 }
@@ -349,16 +354,20 @@ pub(crate) fn maven_platform_override(inputs: &dyn DiscoveryInputs) -> MavenPlat
     let Ok((files, omissions)) = inputs.files_with_omissions() else {
         return MavenPlatformOverride::Unknown;
     };
+    let mut unread = false;
     let visible = files.iter().filter(|file| is_maven_pom(file)).any(|file| {
-        inputs
+        let project = inputs
             .bounded_source(file, MAX_BUILD_METADATA_BYTES)
             .and_then(|source| parse_xml(&source))
-            .filter(|node| node.name == "project")
-            .is_some_and(|project| pom_overrides_platform(&project))
+            .filter(|node| node.name == "project");
+        // A pom that cannot be read may hold an override, and the JDK proof
+        // that survives dependency gaps rests on there being none (#11759).
+        unread |= project.is_none();
+        project.is_some_and(|project| pom_overrides_platform(&project))
     });
     if visible {
         MavenPlatformOverride::Visible
-    } else if omissions.iter().any(omission_could_hide_manifest) {
+    } else if unread || omissions.iter().any(omission_could_hide_manifest) {
         MavenPlatformOverride::Unknown
     } else {
         MavenPlatformOverride::NotVisible
@@ -592,9 +601,11 @@ pub(crate) fn omission_could_hide_manifest(
         | Reason::Unknown
         | Reason::BoundedTree
         | Reason::NonUtf8GitPath => true,
-        Reason::Symlink | Reason::NonRegular | Reason::NotSupplied | Reason::NonUtf8Name => {
-            is_jvm_dependency_input_path(&omission.path)
-        }
+        Reason::Symlink
+        | Reason::DanglingSymlink
+        | Reason::NonRegular
+        | Reason::NotSupplied
+        | Reason::NonUtf8Name => is_jvm_dependency_input_path(&omission.path),
     }
 }
 
@@ -645,63 +656,59 @@ pub(crate) fn is_jvm_dependency_input_path(path: &Path) -> bool {
         .any(|component| matches!(component, Component::Normal(name) if name == "buildSrc"))
 }
 
-fn discover_maven_pom(
+/// Discover the poms together, because a module's versions usually come from
+/// its parent: the properties and `dependencyManagement` of the workspace
+/// parent chain (#15484).
+fn discover_maven_poms(
     inputs: &dyn DiscoveryInputs,
-    file: &ProjectFile,
+    poms: &[&ProjectFile],
     discovered: &mut DiscoveredJvmDependencies,
 ) {
-    let Some(project_node) = inputs
-        .bounded_source(file, MAX_BUILD_METADATA_BYTES)
-        .and_then(|source| parse_xml(&source))
-        .filter(|node| node.name == "project")
-    else {
-        discovered.partial_manifests.push(file.clone());
-        return;
-    };
-
-    let properties = maven_project_properties(&project_node);
-    // The pom's own artifact is the topology target that declares everything
-    // below, which is what lets a dependency name the entity that wanted it.
-    let declaring_target = project_node
-        .child_text("artifactId")
-        .and_then(|value| expand_maven_value(value, &properties));
-
-    let Some(dependencies) = project_node.child("dependencies") else {
-        return;
-    };
-    for dependency in dependencies.children_named("dependency") {
-        let dependency_type = dependency.child_text("type").unwrap_or("jar").trim();
-        let classifier = dependency.child_text("classifier").unwrap_or("").trim();
-        let scope = dependency.child_text("scope").unwrap_or("compile").trim();
-        if dependency_type != "jar" || !classifier.is_empty() {
-            continue;
-        }
-
-        if !matches!(scope, "compile" | "runtime" | "provided" | "test") {
-            continue;
-        }
-
-        // A version managed elsewhere (a parent or dependencyManagement) or a
-        // property that does not expand leaves this jar dependency unselected.
-        let resolved = ["groupId", "artifactId", "version"].map(|field| {
-            dependency
-                .child_text(field)
-                .and_then(|value| expand_maven_value(value, &properties))
-                .filter(|value| !value.trim().is_empty())
-        });
-        let [Some(group_id), Some(artifact_id), Some(version)] = resolved else {
-            if !discovered.partial_manifests.contains(file) {
+    let mut read = Vec::new();
+    for &file in poms {
+        match inputs.bounded_source(file, MAX_BUILD_METADATA_BYTES) {
+            Some(source) => read.push((file, source)),
+            None => {
                 discovered.partial_manifests.push(file.clone());
+                discovered.unparsed_poms.push(file.clone());
             }
+        }
+    }
+    let evidence_inputs = read
+        .iter()
+        .map(|(file, source)| super::dependency_evidence::Input {
+            path: file.rel_path(),
+            source,
+            digest: None,
+        })
+        .collect::<Vec<_>>();
+    let parsed = super::dependency_evidence::discovered_maven_poms(&evidence_inputs);
+    for ((file, _), pom) in read.iter().zip(parsed) {
+        let Some(pom) = pom else {
+            discovered.partial_manifests.push((*file).clone());
+            discovered.unparsed_poms.push((*file).clone());
             continue;
         };
-        let coordinate = JvmMavenCoordinate::new(group_id, artifact_id, version);
-        discovered.declare(
-            coordinate.clone(),
-            brokk_bifrost_analysis::analyzer::store::maven::maven_scope_edge_kind(Some(scope)),
-            declaring_target.clone(),
-        );
-        discovered.coordinates.push(coordinate);
+        if pom.partial {
+            discovered.partial_manifests.push((*file).clone());
+        }
+        for dependency in pom.dependencies {
+            let coordinate = JvmMavenCoordinate::new(
+                dependency.group_id,
+                dependency.artifact_id,
+                dependency.version,
+            );
+            discovered.declare(
+                coordinate.clone(),
+                dependency.scope.map_or(DependencyScope::Unknown, |scope| {
+                    brokk_bifrost_analysis::analyzer::store::maven::maven_scope_edge_kind(Some(
+                        &scope,
+                    ))
+                }),
+                pom.declaring_target.clone(),
+            );
+            discovered.coordinates.push(coordinate);
+        }
     }
 }
 
@@ -1060,6 +1067,7 @@ fn deduplicate_dependencies(dependencies: &mut JvmExternalDependencies) {
         coordinates: std::mem::take(&mut dependencies.coordinates),
         declarations: HashMap::default(),
         partial_manifests: Vec::new(),
+        unparsed_poms: Vec::new(),
     };
     deduplicate_discovered(&mut discovered);
     dependencies.artifact_paths = discovered.artifact_paths;
@@ -1188,6 +1196,187 @@ mod tests {
             vec![JvmMavenCoordinate::new("org.example", "library", "2.3.4")],
             discovered.coordinates
         );
+    }
+
+    /// A module's versions come from its workspace parent: a property the
+    /// root pom defines and a version its `dependencyManagement` supplies. A
+    /// module whose property no pom defines is still partial, and so is one
+    /// whose own managed entry, which outranks the parent's, does not expand.
+    /// Managed versions are keyed by type and classifier, and an imported
+    /// BOM's entries use the BOM's own properties. Two imported BOMs that
+    /// disagree about a version leave it unknown. A managed scope applies to
+    /// a dependency that declares none. A managed version whose property a
+    /// profile redefines is not exact, and a cyclic property is unresolved.
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15484: discovery read only each pom's own properties, so every spring-batch module was a partial manifest"
+    )]
+    fn java_dependency_discovery_resolves_versions_through_the_workspace_parent() {
+        let project = project(&[
+            (
+                "pom.xml",
+                r#"<project>
+                     <groupId>com.example</groupId><artifactId>parent</artifactId><version>1.0</version>
+                     <packaging>pom</packaging>
+                     <modules><module>core</module><module>broken</module><module>shadowed</module><module>bom</module><module>bom2</module><module>contested</module><module>profiled</module><module>cyclic</module></modules>
+                     <properties><spring.version>6.0.5</spring.version><lib.version>1.0</lib.version></properties>
+                     <dependencyManagement><dependencies>
+                       <dependency><groupId>com.example</groupId><artifactId>shared</artifactId><version>9</version><type>test-jar</type><classifier>tests</classifier></dependency>
+                       <dependency><groupId>com.example</groupId><artifactId>shared</artifactId><version>${project.version}</version></dependency>
+                       <dependency><groupId>org.junit</groupId><artifactId>junit</artifactId><version>4.13</version><scope>test</scope></dependency>
+                     </dependencies></dependencyManagement>
+                   </project>"#,
+            ),
+            (
+                "core/pom.xml",
+                r#"<project>
+                     <parent><groupId>com.example</groupId><artifactId>parent</artifactId><version>1.0</version></parent>
+                     <artifactId>core</artifactId>
+                     <dependencyManagement><dependencies><dependency>
+                       <groupId>com.example</groupId><artifactId>bom</artifactId><version>1.0</version><type>pom</type><scope>import</scope>
+                     </dependency></dependencies></dependencyManagement>
+                     <dependencies>
+                       <dependency><groupId>org.lib</groupId><artifactId>lib</artifactId></dependency>
+                       <dependency><groupId>org.junit</groupId><artifactId>junit</artifactId></dependency>
+                       <dependency><groupId>org.springframework</groupId><artifactId>spring-core</artifactId><version>${spring.version}</version></dependency>
+                       <dependency><groupId>com.example</groupId><artifactId>shared</artifactId></dependency>
+                     </dependencies>
+                   </project>"#,
+            ),
+            (
+                "broken/pom.xml",
+                r#"<project>
+                     <parent><groupId>com.example</groupId><artifactId>parent</artifactId><version>1.0</version></parent>
+                     <artifactId>broken</artifactId>
+                     <dependencies>
+                       <dependency><groupId>org.springframework</groupId><artifactId>spring-beans</artifactId><version>${spring.version}</version></dependency>
+                       <dependency><groupId>org.example</groupId><artifactId>undefined</artifactId><version>${nowhere.version}</version></dependency>
+                     </dependencies>
+                   </project>"#,
+            ),
+            (
+                "shadowed/pom.xml",
+                r#"<project>
+                     <parent><groupId>com.example</groupId><artifactId>parent</artifactId><version>1.0</version></parent>
+                     <artifactId>shadowed</artifactId>
+                     <dependencyManagement><dependencies><dependency>
+                       <groupId>com.example</groupId><artifactId>shared</artifactId><version>${nowhere.version}</version>
+                     </dependency></dependencies></dependencyManagement>
+                     <dependencies>
+                       <dependency><groupId>com.example</groupId><artifactId>shared</artifactId></dependency>
+                     </dependencies>
+                   </project>"#,
+            ),
+            (
+                "bom/pom.xml",
+                r#"<project>
+                     <groupId>com.example</groupId><artifactId>bom</artifactId><version>1.0</version>
+                     <packaging>pom</packaging>
+                     <properties><lib.version>2.0</lib.version></properties>
+                     <dependencyManagement><dependencies><dependency>
+                       <groupId>org.lib</groupId><artifactId>lib</artifactId><version>${lib.version}</version>
+                     </dependency></dependencies></dependencyManagement>
+                   </project>"#,
+            ),
+            (
+                "bom2/pom.xml",
+                r#"<project>
+                     <groupId>com.example</groupId><artifactId>bom2</artifactId><version>1.0</version>
+                     <packaging>pom</packaging>
+                     <dependencyManagement><dependencies><dependency>
+                       <groupId>org.lib</groupId><artifactId>lib</artifactId><version>3.0</version>
+                     </dependency></dependencies></dependencyManagement>
+                   </project>"#,
+            ),
+            (
+                "contested/pom.xml",
+                r#"<project>
+                     <parent><groupId>com.example</groupId><artifactId>parent</artifactId><version>1.0</version></parent>
+                     <artifactId>contested</artifactId>
+                     <dependencyManagement><dependencies>
+                       <dependency><groupId>com.example</groupId><artifactId>bom</artifactId><version>1.0</version><type>pom</type><scope>import</scope></dependency>
+                       <dependency><groupId>com.example</groupId><artifactId>bom2</artifactId><version>1.0</version><type>pom</type><scope>import</scope></dependency>
+                     </dependencies></dependencyManagement>
+                     <dependencies>
+                       <dependency><groupId>org.lib</groupId><artifactId>lib</artifactId></dependency>
+                     </dependencies>
+                   </project>"#,
+            ),
+            (
+                "profiled/pom.xml",
+                r#"<project>
+                     <parent><groupId>com.example</groupId><artifactId>parent</artifactId><version>1.0</version></parent>
+                     <artifactId>profiled</artifactId>
+                     <dependencyManagement><dependencies><dependency>
+                       <groupId>org.other</groupId><artifactId>other</artifactId><version>${lib.version}</version>
+                     </dependency></dependencies></dependencyManagement>
+                     <profiles><profile><id>next</id><activation><activeByDefault>true</activeByDefault></activation>
+                       <properties><lib.version>5.0</lib.version></properties>
+                     </profile></profiles>
+                     <dependencies>
+                       <dependency><groupId>org.other</groupId><artifactId>other</artifactId></dependency>
+                     </dependencies>
+                   </project>"#,
+            ),
+            (
+                "cyclic/pom.xml",
+                r#"<project>
+                     <parent><groupId>com.example</groupId><artifactId>parent</artifactId><version>1.0</version></parent>
+                     <artifactId>cyclic</artifactId>
+                     <properties><loop.version>${loop.version}</loop.version></properties>
+                     <dependencyManagement><dependencies><dependency>
+                       <groupId>org.other</groupId><artifactId>looped</artifactId><version>${loop.version}</version><scope>${loop.version}</scope>
+                     </dependency></dependencies></dependencyManagement>
+                     <profiles><profile><id>p</id><properties><unrelated>1</unrelated></properties></profile></profiles>
+                     <dependencies>
+                       <dependency><groupId>org.other</groupId><artifactId>looped</artifactId></dependency>
+                     </dependencies>
+                   </project>"#,
+            ),
+            ("core/src/main/java/App.java", "class App {}"),
+        ]);
+        let discovered = discover_metadata(&manifest_scope(&project, &Default::default()));
+        assert_eq!(
+            vec![
+                JvmMavenCoordinate::new("com.example", "shared", "1.0"),
+                JvmMavenCoordinate::new("org.junit", "junit", "4.13"),
+                JvmMavenCoordinate::new("org.lib", "lib", "2.0"),
+                JvmMavenCoordinate::new("org.springframework", "spring-beans", "6.0.5"),
+                JvmMavenCoordinate::new("org.springframework", "spring-core", "6.0.5"),
+            ],
+            discovered.coordinates
+        );
+        assert_eq!(
+            Some(&JvmDependencyDeclaration {
+                scope: DependencyScope::Compile,
+                declared_by: Some("core".to_owned()),
+            }),
+            discovered
+                .declarations
+                .get(&JvmMavenCoordinate::new("com.example", "shared", "1.0"))
+        );
+        assert_eq!(
+            Some(DependencyScope::Test),
+            discovered
+                .declarations
+                .get(&JvmMavenCoordinate::new("org.junit", "junit", "4.13"))
+                .map(|declaration| declaration.scope)
+        );
+        assert_eq!(
+            vec![
+                Path::new("broken/pom.xml"),
+                Path::new("contested/pom.xml"),
+                Path::new("cyclic/pom.xml"),
+                Path::new("profiled/pom.xml"),
+                Path::new("shadowed/pom.xml"),
+            ],
+            discovered
+                .partial_manifests
+                .iter()
+                .map(ProjectFile::rel_path)
+                .collect::<Vec<_>>()
+        );
+        assert!(discovered.unparsed_poms.is_empty());
     }
 
     #[test]

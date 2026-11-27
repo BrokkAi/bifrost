@@ -221,8 +221,18 @@ pub fn validate_pack_locally_with_census(
     pack: &AuthoredSemanticModelPack,
     limits: ValidationLimits,
 ) -> (Vec<Diagnostic>, ValidationCensus) {
-    let (diagnostics, _, census) = validate_pack_internal(pack, limits, false);
+    let (diagnostics, _, census, _) = validate_pack_internal(pack, limits, false);
     (diagnostics, census)
+}
+
+// The artifact decoder needs the construction-time refusal fact. Diagnostics
+// alone cannot prove that a failed validation is a content defect (#14415).
+pub(crate) fn validate_pack_locally_with_refusals(
+    pack: &AuthoredSemanticModelPack,
+    limits: ValidationLimits,
+) -> (Vec<Diagnostic>, ValidationCensus, bool) {
+    let (diagnostics, _, census, refused) = validate_pack_internal(pack, limits, false);
+    (diagnostics, census, refused)
 }
 
 #[doc(hidden)]
@@ -240,13 +250,14 @@ pub(crate) fn validate_pack_internal(
     pack: &AuthoredSemanticModelPack,
     limits: ValidationLimits,
     validate_references: bool,
-) -> (Vec<Diagnostic>, u32, ValidationCensus) {
+) -> (Vec<Diagnostic>, u32, ValidationCensus, bool) {
     let mut validator = Validator {
         language: pack.language.clone(),
         go_packages_by_type_id: HashMap::new(),
         go_local_types: HashSet::new(),
         go_current_package: None,
         diagnostics: Vec::new(),
+        refused: false,
         limits,
         census: ValidationCensus::default(),
         stable_ids: HashMap::new(),
@@ -306,6 +317,7 @@ pub(crate) fn validate_pack_internal(
         validator.diagnostics,
         validator.required_schema_version,
         validator.census,
+        validator.refused,
     )
 }
 
@@ -332,6 +344,122 @@ pub(crate) fn validate_alias_target_types(types: &[&TypeFact]) -> Option<Diagnos
                 format!("$.types[{}].alias_target", fact.id),
                 format!("alias targets must reference type declarations: {invalid:?}"),
             ));
+        }
+    }
+    None
+}
+
+// Whole compiled-pack check: per-shard validation cannot see owner kind/arity
+// or cross-shard type references when a member and its owner live in different shards.
+pub(crate) fn validate_inherent_impl_headers_across_shards(
+    types: &[&TypeFact],
+    members: &[&MemberFact],
+) -> Option<Diagnostic> {
+    let types_by_id: HashMap<_, _> = types.iter().map(|fact| (fact.id.as_str(), *fact)).collect();
+    for fact in members {
+        if let Some(arguments) = &fact.inherent_impl_self_arguments {
+            let path = format!("$.members[{}].inherent_impl_self_arguments", fact.id);
+            let Some(owner) = types_by_id.get(fact.owner.as_str()).copied() else {
+                return Some(Diagnostic::error(
+                    "declaration.inherent_impl_self_arguments_owner",
+                    path,
+                    "inherent_impl_self_arguments requires a nominal Rust type owner",
+                ));
+            };
+            if matches!(
+                owner.type_kind,
+                TypeKind::Trait | TypeKind::Module | TypeKind::TypeAlias
+            ) {
+                return Some(Diagnostic::error(
+                    "declaration.inherent_impl_self_arguments_owner",
+                    path,
+                    "inherent_impl_self_arguments describes the impl block of a Rust inherent callable; a trait implementation member records implemented_trait instead",
+                ));
+            }
+            if owner.type_parameters.len() != arguments.len() {
+                return Some(Diagnostic::error(
+                    "declaration.inherent_impl_self_arguments_arity",
+                    path,
+                    "inherent_impl_self_arguments records one argument for each type parameter of the owner",
+                ));
+            }
+            let mut references = HashSet::new();
+            for argument in arguments {
+                crate::analyzer::semantic_model::artifact::collect_declared_type_refs(
+                    argument,
+                    &mut references,
+                );
+            }
+            let mut invalid: Vec<_> = references
+                .into_iter()
+                .filter(|id| !types_by_id.contains_key(id.as_str()))
+                .collect();
+            invalid.sort();
+            if !invalid.is_empty() {
+                return Some(Diagnostic::error(
+                    "declaration.unknown_type_reference",
+                    path,
+                    format!(
+                        "inherent_impl_self_arguments must reference type declarations: {invalid:?}"
+                    ),
+                ));
+            }
+        }
+        if let Some(bounds) = &fact.inherent_impl_bounds {
+            let path = format!("$.members[{}].inherent_impl_bounds", fact.id);
+            let Some(owner) = types_by_id.get(fact.owner.as_str()).copied() else {
+                return Some(Diagnostic::error(
+                    "declaration.inherent_impl_bounds_owner",
+                    path,
+                    "inherent_impl_bounds requires a nominal Rust type owner",
+                ));
+            };
+            if matches!(
+                owner.type_kind,
+                TypeKind::Trait | TypeKind::Module | TypeKind::TypeAlias
+            ) {
+                return Some(Diagnostic::error(
+                    "declaration.inherent_impl_bounds_owner",
+                    path,
+                    "inherent_impl_bounds describes the impl block of a Rust inherent callable; a trait implementation member records implemented_trait instead",
+                ));
+            }
+            if fact.inherent_impl_self_arguments.is_none() && !owner.type_parameters.is_empty() {
+                return Some(Diagnostic::error(
+                    "declaration.inherent_impl_bounds_without_self_arguments",
+                    path,
+                    "inherent_impl_bounds on a generic owner requires inherent_impl_self_arguments to bind the impl parameters",
+                ));
+            }
+            let mut references = HashSet::new();
+            for bound in bounds {
+                crate::analyzer::semantic_model::artifact::collect_declared_type_refs(
+                    &bound.subject,
+                    &mut references,
+                );
+                crate::analyzer::semantic_model::artifact::collect_declared_type_refs(
+                    &bound.bound.trait_type,
+                    &mut references,
+                );
+                for assoc in &bound.bound.associated_types {
+                    crate::analyzer::semantic_model::artifact::collect_declared_type_refs(
+                        &assoc.r#type,
+                        &mut references,
+                    );
+                }
+            }
+            let mut invalid: Vec<_> = references
+                .into_iter()
+                .filter(|id| !types_by_id.contains_key(id.as_str()))
+                .collect();
+            invalid.sort();
+            if !invalid.is_empty() {
+                return Some(Diagnostic::error(
+                    "declaration.unknown_type_reference",
+                    path,
+                    format!("inherent_impl_bounds must reference type declarations: {invalid:?}"),
+                ));
+            }
         }
     }
     None
@@ -399,6 +527,7 @@ struct Validator {
     go_local_types: HashSet<(String, String)>,
     go_current_package: Option<String>,
     diagnostics: Vec<Diagnostic>,
+    refused: bool,
     limits: ValidationLimits,
     census: ValidationCensus,
     stable_ids: HashMap<String, String>,
@@ -726,7 +855,7 @@ impl Validator {
             self.locator_path(&format!("$.carried_sources[{index}]"), path);
         }
         if pack.shards.len() > self.limits.max_shards {
-            self.error(
+            self.refuse(
                 "limit.shards",
                 "$.shards",
                 format!("pack has more than {} shards", self.limits.max_shards),
@@ -945,7 +1074,7 @@ impl Validator {
                     );
                 }
             } else {
-                self.error(
+                self.refuse(
                     "limit.deferred_depth",
                     "$.shards",
                     "standard-profile type or shape nesting exceeds the configured depth budget",
@@ -1046,7 +1175,7 @@ impl Validator {
             }
             total_records = total_records.saturating_add(records);
             if records > self.limits.max_records_per_shard {
-                self.error(
+                self.refuse(
                     "limit.shard_records",
                     format!("{path}.payload"),
                     format!(
@@ -1058,7 +1187,7 @@ impl Validator {
             self.payload(&format!("{path}.payload"), &shard.payload);
         }
         if total_records > self.limits.max_records_per_pack {
-            self.error(
+            self.refuse(
                 "limit.pack_records",
                 "$.shards",
                 format!(
@@ -1133,7 +1262,7 @@ impl Validator {
             .max_depth
             .max(identity.lexical_owner_chain.len());
         if identity.lexical_owner_chain.len() > self.limits.max_depth {
-            self.error(
+            self.refuse(
                 "limit.callable_values_anonymous_owners",
                 format!("{path}.lexical_owner_chain"),
                 format!("lexical owner depth exceeds {}", self.limits.max_depth),
@@ -1223,7 +1352,7 @@ impl Validator {
             .len()
             .saturating_add(signature.results.len());
         if shape_record_count > self.limits.max_records_per_shard {
-            self.error(
+            self.refuse(
                 "limit.callable_values_anonymous_shape",
                 format!("{path}.signature"),
                 format!(
@@ -2229,11 +2358,12 @@ impl Validator {
                             && value_semantics.drop_glue.is_none()
                             && value_semantics.drop_effects.is_none()
                             && value_semantics.interior_mutability.is_none()
+                            && value_semantics.storage_exclusivity.is_none()
                         {
                             self.error(
                                 "declaration.empty_value_semantics",
                                 format!("{fact_path}.value_semantics"),
-                                "value_semantics must state copy, move, drop or interior-mutability behavior",
+                                "value_semantics must state copy, move, drop, interior-mutability or storage-exclusivity behavior",
                             );
                         }
                         if value_semantics.drop_glue.is_some() {
@@ -2303,6 +2433,58 @@ impl Validator {
                                 }) {
                                     self.error("declaration.interior_mutability_parameter_kind", &path,
                                         "dependent interior mutability requires affirmative Type evidence for every selected parameter; Const or Unknown cannot prove absence");
+                                }
+                            }
+                        }
+                        if let Some(claim) = &value_semantics.storage_exclusivity {
+                            let path = format!("{fact_path}.value_semantics.storage_exclusivity");
+                            if self.predates_schema(STORAGE_EXCLUSIVITY_MIN_SCHEMA_VERSION) {
+                                self.error(
+                                    "declaration.storage_exclusivity_schema_version",
+                                    &path,
+                                    format!(
+                                        "storage_exclusivity requires schema version {STORAGE_EXCLUSIVITY_MIN_SCHEMA_VERSION}"
+                                    ),
+                                );
+                            }
+                            if self.language != "rust" {
+                                self.error(
+                                    "declaration.storage_exclusivity_language",
+                                    &path,
+                                    "storage_exclusivity requires language rust",
+                                );
+                            }
+                            if !matches!(
+                                fact.type_kind,
+                                TypeKind::Struct | TypeKind::Enum | TypeKind::Union
+                            ) {
+                                self.error(
+                                    "declaration.storage_exclusivity_owner",
+                                    &path,
+                                    "storage_exclusivity describes a struct, enum or union",
+                                );
+                            }
+                            if let TypeStorageExclusivity::DependsOnTypeArguments { which } = claim
+                            {
+                                let invalid_positions = which.is_empty()
+                                    || which
+                                        .iter()
+                                        .any(|&index| index as usize >= fact.type_parameters.len());
+                                if invalid_positions {
+                                    self.error(
+                                        "declaration.storage_exclusivity_arguments",
+                                        &path,
+                                        "dependent storage exclusivity requires a nonempty set of valid type-parameter positions",
+                                    );
+                                } else if which.iter().any(|&index| {
+                                    fact.type_parameter_kind(index as usize)
+                                        != GenericParameterKind::Type
+                                }) {
+                                    self.error(
+                                        "declaration.storage_exclusivity_parameter_kind",
+                                        &path,
+                                        "dependent storage exclusivity requires affirmative Type evidence for every selected parameter; Const or Unknown cannot prove exclusivity",
+                                    );
                                 }
                             }
                         }
@@ -2765,6 +2947,12 @@ impl Validator {
                         let path = format!("{fact_path}.inherent_impl_self_arguments");
                         if self.language != "rust"
                             || fact.implemented_trait.is_some()
+                            || self.type_kinds_by_id.get(&fact.owner).is_some_and(|kind| {
+                                matches!(
+                                    kind,
+                                    TypeKind::Trait | TypeKind::Module | TypeKind::TypeAlias
+                                )
+                            })
                             || !matches!(
                                 fact.member_kind,
                                 MemberKind::Constructor | MemberKind::Method | MemberKind::Function
@@ -2808,6 +2996,74 @@ impl Validator {
                         });
                         for (index, argument) in arguments.iter().enumerate() {
                             self.type_ref(&format!("{path}[{index}]"), argument, &impl_parameters);
+                        }
+                    }
+                    if let Some(bounds) = &fact.inherent_impl_bounds {
+                        let path = format!("{fact_path}.inherent_impl_bounds");
+                        if self.language != "rust"
+                            || fact.implemented_trait.is_some()
+                            || self.type_kinds_by_id.get(&fact.owner).is_some_and(|kind| {
+                                matches!(
+                                    kind,
+                                    TypeKind::Trait | TypeKind::Module | TypeKind::TypeAlias
+                                )
+                            })
+                            || !matches!(
+                                fact.member_kind,
+                                MemberKind::Constructor | MemberKind::Method | MemberKind::Function
+                            )
+                        {
+                            self.error(
+                                "declaration.inherent_impl_bounds_owner",
+                                &path,
+                                "inherent_impl_bounds describes the impl block of a Rust inherent callable; a trait implementation member records implemented_trait instead",
+                            );
+                        }
+                        if fact.inherent_impl_self_arguments.is_none()
+                            && self
+                                .type_parameters_by_id
+                                .get(&fact.owner)
+                                .is_some_and(|parameters| !parameters.is_empty())
+                        {
+                            self.error(
+                                "declaration.inherent_impl_bounds_without_self_arguments",
+                                &path,
+                                "inherent_impl_bounds on a generic owner requires inherent_impl_self_arguments to bind the impl parameters",
+                            );
+                        }
+                        if self.predates_schema(RUST_INHERENT_IMPL_BOUNDS_MIN_SCHEMA_VERSION) {
+                            self.error(
+                                "declaration.inherent_impl_bounds_schema_version",
+                                &path,
+                                format!(
+                                    "inherent_impl_bounds requires schema version {RUST_INHERENT_IMPL_BOUNDS_MIN_SCHEMA_VERSION}"
+                                ),
+                            );
+                        }
+                        let mut impl_parameters = vec!["Self".to_owned()];
+                        if let Some(arguments) = &fact.inherent_impl_self_arguments {
+                            crate::analyzer::semantic::common::visit_type_refs(arguments, |ty| {
+                                if let TypeRef::TypeParameter { name } = ty {
+                                    impl_parameters.push(name.clone());
+                                }
+                            });
+                        }
+                        for (index, bound) in bounds.iter().enumerate() {
+                            let bound_path = format!("{path}[{index}]");
+                            if bound.bound.is_negative
+                                || bound.bound.self_pattern.is_some()
+                                || !bound.bound.bounds.is_empty()
+                                || !bound.bound.type_parameters.is_empty()
+                                || bound.bound.rust_stability.is_some()
+                            {
+                                self.error(
+                                    "declaration.inherent_impl_bound_unsupported_form",
+                                    format!("{bound_path}.bound"),
+                                    "inherent_impl_bounds predicates support only positive trait_type and associated_types",
+                                );
+                            }
+                            self.type_ref(&bound_path, &bound.subject, &impl_parameters);
+                            self.implemented_trait(&bound_path, &bound.bound, &impl_parameters);
                         }
                     }
                     if fact.target_independent.is_some() {
@@ -3668,7 +3924,7 @@ impl Validator {
                 }
                 Ok(bytes) => {
                     self.census.max_text_bytes = self.census.max_text_bytes.max(bytes);
-                    self.error(
+                    self.refuse(
                         "limit.runtime_extension_bytes",
                         format!("{current}.payload"),
                         format!(
@@ -6491,7 +6747,7 @@ impl Validator {
             self.rust_stability(path, fact.rust_stability.as_ref());
             self.census.max_depth = self.census.max_depth.max(depth);
             if depth > self.limits.max_depth {
-                self.error(
+                self.refuse(
                     "limit.type_depth",
                     path,
                     "implementation bounds exceeded type depth",
@@ -6549,7 +6805,7 @@ impl Validator {
         while let Some((pattern, depth)) = pending.pop() {
             self.census.max_depth = self.census.max_depth.max(depth);
             if depth > self.limits.max_depth {
-                self.error(
+                self.refuse(
                     "limit.type_depth",
                     path,
                     "Rust self pattern exceeded type depth",
@@ -6744,7 +7000,7 @@ impl Validator {
         while let Some((reference, depth, current_path)) = stack.pop() {
             self.census.max_depth = self.census.max_depth.max(depth);
             if depth > self.limits.max_depth {
-                self.error(
+                self.refuse(
                     "limit.type_depth",
                     current_path,
                     format!("type nesting exceeds depth {}", self.limits.max_depth),
@@ -7254,7 +7510,7 @@ impl Validator {
         while let Some((reference, depth, current_path)) = stack.pop() {
             self.census.max_depth = self.census.max_depth.max(depth);
             if depth > self.limits.max_depth {
-                self.error(
+                self.refuse(
                     "limit.template_type_depth",
                     current_path,
                     format!(
@@ -7332,7 +7588,7 @@ impl Validator {
         while let Some((expression, depth, current_path, is_root, position)) = stack.pop() {
             self.census.max_depth = self.census.max_depth.max(depth);
             if depth > self.limits.max_depth {
-                self.error(
+                self.refuse(
                     "limit.template_depth",
                     current_path,
                     format!("template nesting exceeds depth {}", self.limits.max_depth),
@@ -7644,7 +7900,7 @@ impl Validator {
             self.error("text.empty", path, "value must not be empty");
         }
         if value.len() > self.limits.max_text_bytes {
-            self.error(
+            self.refuse(
                 "limit.text_bytes",
                 path,
                 format!("text exceeds {} bytes", self.limits.max_text_bytes),
@@ -7707,6 +7963,16 @@ impl Validator {
                 "locator paths must be relative canonical slash-separated paths",
             );
         }
+    }
+
+    fn refuse(
+        &mut self,
+        code: impl Into<String>,
+        path: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        self.refused = true;
+        self.error(code, path, message);
     }
 
     fn error(
@@ -8946,7 +9212,7 @@ mod native_deferred_bridge_tests {
         .unwrap_err();
         assert!(matches!(
             error,
-            crate::analyzer::semantic_model::artifact::ArtifactError::InvalidDescriptor(_)
+            crate::analyzer::semantic_model::artifact::ArtifactError::LimitExceeded(_)
         ));
         manifest.rust_external_reexports.clear();
         manifest.version = "x".repeat(16 * 1024 + 1);
@@ -8957,7 +9223,7 @@ mod native_deferred_bridge_tests {
         .unwrap_err();
         assert!(matches!(
             ordinary,
-            crate::analyzer::semantic_model::artifact::ArtifactError::InvalidDescriptor(_)
+            crate::analyzer::semantic_model::artifact::ArtifactError::LimitExceeded(_)
         ));
     }
 

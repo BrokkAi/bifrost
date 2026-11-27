@@ -128,6 +128,7 @@ Every adapter follows the same pattern:
 - grammar node types become normalized kinds;
 - grammar fields become normalized roles;
 - expression helpers find terminal names, so `service.run(...)` is a call whose `callee` is `run` and whose `receiver` is `service`;
+- a binding with one bound name keeps the whole binding span on name-filtered queries, while a multi-name or destructuring binding that introduces several names stays one fact on unfiltered queries and reports each matched name's own token span when a query filters by `:name`;
 - adapters skip facts they cannot model precisely, such as a declaration without a value as an assignment;
 - a query that uses a kind or role the adapter does not support returns an `unsupported_structural_feature` diagnostic instead of a guessed match.
 
@@ -254,7 +255,8 @@ def run(code):
 | `lambda` | `lambda_expression` |
 | `parameter` | `formal_parameter`, `spread_parameter` |
 | `class` | `class_declaration`, `interface_declaration`, `enum_declaration`, `record_declaration`, `annotation_type_declaration` |
-| `assignment` | `variable_declarator`, `assignment_expression` |
+| `declaration` | `variable_declarator` |
+| `assignment` | `variable_declarator` (with value), `assignment_expression` |
 | `import` | `import_declaration` |
 | `identifier` | `identifier`, `type_identifier`, `scoped_identifier`, `scoped_type_identifier` |
 | `string_literal` | `string_literal` |
@@ -272,7 +274,7 @@ def run(code):
 | `block` | `block`, `switch_block` |
 | `decorator` | `annotation`, `marker_annotation` |
 
-A `variable_declarator` becomes an `assignment` fact only when it has a value.
+An initialized `variable_declarator` carries `assignment` as its primary kind and `declaration` as its secondary kind, so one fact satisfies both `(declaration ...)` and `(assignment ...)` without duplicating rows. An uninitialized `variable_declarator` emits only `declaration`.
 
 Roles: the `name` field of `method_invocation` is the `callee`, the `object` field is the `receiver`, and the `arguments` field supplies positional `args`. `object_creation_expression` uses its `type` field as the call target. For an `explicit_constructor_invocation` the `this` or `super` keyword is the `callee`; the qualifier of `outer.super(...)` has no role. `import_declaration` carries a `module` role. `annotation` and `marker_annotation` nodes under modifiers become `decorators`. Java has no keyword arguments.
 
@@ -300,7 +302,8 @@ JavaScript and TypeScript share one adapter. This table applies to both:
 | `constructor` | `method_definition` named `constructor` |
 | `lambda` | `arrow_function` |
 | `class` | `class`, `class_declaration` |
-| `assignment` | `assignment_expression`, `variable_declarator` |
+| `declaration` | `variable_declarator` |
+| `assignment` | `assignment_expression`, `variable_declarator` (with value) |
 | `import` | `import_statement` |
 | `identifier` | `identifier`, `property_identifier`, `private_property_identifier`, `shorthand_property_identifier`, `shorthand_property_identifier_pattern` |
 | `collection_literal` | `array`, `object` |
@@ -343,7 +346,7 @@ TypeScript (`.ts` and `.tsx`) also maps:
 | `parameter` | `required_parameter`, `optional_parameter` |
 | `identifier` | `type_identifier`, `nested_identifier` |
 
-A TypeScript `type` alias is a `class` fact because it declares a name in the type namespace. A query for `(class)` therefore matches type aliases, interfaces, and enums. A rest parameter (`...args`) is not a `parameter` fact, because the grammar uses the same node for destructuring. A `variable_declarator` becomes an `assignment` fact only when it has a value.
+A TypeScript `type` alias is a `class` fact because it declares a name in the type namespace. A query for `(class)` therefore matches type aliases, interfaces, and enums. A rest parameter (`...args`) is not a `parameter` fact, because the grammar uses the same node for destructuring. An initialized `variable_declarator` carries `assignment` as its primary kind and `declaration` as its secondary kind, so one fact satisfies both `(declaration ...)` and `(assignment ...)` without duplicating rows. An uninitialized `variable_declarator` emits only `declaration`.
 
 Roles: the `function` field of `call_expression`, or the `constructor` field of `new_expression`, is the `callee`. When that target is a `member_expression`, its `object` is the `receiver`. `member_expression` supplies `object` and `field`. `import_statement` carries a `module` role, and `decorator` nodes attach to classes and class members. Assignments carry `left` and `right`. JSX elements carry `tag`, `attributes`, and `children`; attributes, object properties, computed properties, and spreads carry `value`; object properties carry `key`. JavaScript and TypeScript have no keyword arguments.
 
@@ -374,8 +377,8 @@ function run(code: string): void {
 | `method` | `method_declaration` |
 | `lambda` | `func_literal` |
 | `class` | `type_spec` |
-| `declaration` | `type_alias` |
-| `assignment` | `assignment_statement`, `short_var_declaration`, `var_spec`, `const_spec` |
+| `declaration` | `type_alias`, `var_spec`, `const_spec` |
+| `assignment` | `assignment_statement`, `short_var_declaration`, `var_spec` (with value), `const_spec` (with value) |
 | `import` | `import_declaration` |
 | `identifier` | `identifier`, `field_identifier`, `package_identifier`, `type_identifier` |
 | `string_literal` | `interpreted_string_literal`, `raw_string_literal` |
@@ -387,7 +390,7 @@ function run(code: string): void {
 | `loop` | `for_statement` |
 | `block` | `block`, `expression_case`, `type_case`, `communication_case`, `default_case`, `expression_switch_statement`, `type_switch_statement` |
 
-A `var_spec` or `const_spec` becomes an `assignment` fact only when it has a value. A Go type alias (`type A = B`) is a `declaration` fact, not a `class` fact. Every Go `for` form is a `loop`; Go has no `for_loop` or `while_loop` facts.
+An initialized `var_spec` or `const_spec` carries `assignment` as its primary kind and `declaration` as its secondary kind; an uninitialized `var_spec` or `const_spec` emits only `declaration`. A `short_var_declaration` (`:=`) stays `assignment` alone because it can reassign an existing variable alongside a newly declared one in the same block. A Go type alias (`type A = B`) is a `declaration` fact, not a `class` fact. Every Go `for` form is a `loop`; Go has no `for_loop` or `while_loop` facts.
 
 Roles: a call's `function` field is the `callee`. When the call target is a `selector_expression`, its `operand` field is the `receiver`. A selector's `operand` and `field` fields are the field-access `object` and `field`. Imports use every `import_spec` path under an `import_declaration`. Go has no keyword arguments or decorators.
 
@@ -413,7 +416,7 @@ C and C++ files share the `cpp` analyzer, structural adapter, and language-filte
 | `constructor` | `function_definition` whose scope and name match a class (see below) |
 | `lambda` | `lambda_expression` |
 | `class` | `class_specifier`, `struct_specifier`, `union_specifier` |
-| `declaration` | `alias_declaration` |
+| `declaration` | `alias_declaration`, `init_declarator` |
 | `module` | `namespace_definition` |
 | `assignment` | `assignment_expression`, `init_declarator` |
 | `import` | `preproc_include` |
@@ -430,7 +433,7 @@ C and C++ files share the `cpp` analyzer, structural adapter, and language-filte
 | `while_loop` | `while_statement`, `do_statement` |
 | `block` | `compound_statement`, `switch_statement` |
 
-A `function_definition` inside a class, or one with a scoped name such as `Widget::draw`, is refined to `method`. A definition whose scope and name match, such as `Widget::Widget`, is refined to `constructor`. A `using` alias is a `declaration` fact. C files expose only the subset their syntax contains.
+A `function_definition` inside a class, or one with a scoped name such as `Widget::draw`, is refined to `method`. A definition whose scope and name match, such as `Widget::Widget`, is refined to `constructor`. A `using` alias is a `declaration` fact. An `init_declarator` carries `assignment` as its primary kind and `declaration` as its secondary kind. C files expose only the subset their syntax contains.
 
 Roles: the `function` field of `call_expression`, or the `type` field of `new_expression`, is the `callee`. A field call uses the field expression's `argument` as the `receiver`, and a qualified call uses the qualified scope as the `receiver`. `preproc_include` carries a `module` role. C and C++ have no keyword arguments or decorators.
 
@@ -449,14 +452,14 @@ void run(const char* code) {
 | --- | --- |
 | `call` | `call_expression`, `macro_invocation` |
 | `decorator` | `attribute`; also an `identifier` inside a `derive` attribute |
-| `declaration` | `field_declaration` |
+| `declaration` | `field_declaration`, `const_item`, `static_item` |
 | `field_access` | `field_expression` |
 | `function` | `function_item`, `function_signature_item` |
 | `method` | `function_item` or `function_signature_item` inside an `impl` or `trait` block |
 | `lambda` | `closure_expression` |
 | `class` | `struct_item`, `enum_item`, `trait_item`, `type_item` |
 | `module` | `mod_item` |
-| `assignment` | `const_item`, `static_item`, `let_declaration`, `assignment_expression`, `compound_assignment_expr` |
+| `assignment` | `const_item` (with value), `static_item` (with value), `let_declaration` (with value), `assignment_expression`, `compound_assignment_expr` |
 | `import` | `use_declaration` |
 | `identifier` | `identifier`, `field_identifier`, `scoped_identifier`, `type_identifier` |
 | `string_literal` | `char_literal`, `string_literal`, `raw_string_literal` |
@@ -470,7 +473,7 @@ void run(const char* code) {
 | `while_loop` | `while_expression` |
 | `block` | `block` |
 
-A Rust `type` alias is a `class` fact because it declares a name in the type namespace. A `const`, `static`, or `let` becomes an `assignment` fact only when it has a value. A negated numeric literal such as `-1` is one `numeric_literal` fact; the inner literal is not a second fact. Rust has no null literal.
+A Rust `type` alias is a `class` fact because it declares a name in the type namespace. An initialized `const` or `static` item carries `assignment` as its primary kind and `declaration` as its secondary kind, so one fact satisfies both `(declaration ...)` and `(assignment ...)` without duplicating rows. A `const` or `static` item without a value (such as a trait associated `const` without a default or an `extern` `static`) emits only `declaration`. A `let` becomes an `assignment` fact only when it has a value. A negated numeric literal such as `-1` is one `numeric_literal` fact; the inner literal is not a second fact. Rust has no null literal.
 
 Roles: the `function` field of a call is the `callee`; generic functions are unwrapped to their terminal function name. A field-expression call target provides the `receiver`, and a scoped identifier exposes its path as the `receiver`. Macro invocations carry `args` from their token tree. `use_declaration` carries `module` roles for the imported path or alias. Outer attributes are `attribute_item` siblings that come before the item they annotate; each one adds a `decorators` edge to the item below it. Rust has no keyword arguments.
 
@@ -495,7 +498,8 @@ fn run(code: &str) {
 | `lambda` | `anonymous_function`, `arrow_function` |
 | `class` | `class_declaration`, `interface_declaration`, `trait_declaration`, `enum_declaration` |
 | `module` | `namespace_definition` |
-| `assignment` | `property_element`, `const_element`, `assignment_expression`, `augmented_assignment_expression`, `reference_assignment_expression` |
+| `declaration` | `property_element`, `const_element` |
+| `assignment` | `property_element` (with value), `const_element` (with value), `assignment_expression`, `augmented_assignment_expression`, `reference_assignment_expression` |
 | `import` | `namespace_use_declaration` |
 | `decorator` | `attribute` |
 | `identifier` | `name`, `namespace_name`, `qualified_name`, `relative_scope`, `variable_name` |
@@ -511,7 +515,7 @@ fn run(code: &str) {
 | `for_loop` | `foreach_statement` |
 | `while_loop` | `while_statement`, `do_statement` |
 
-A `namespace_definition` is a `module` fact named by the last segment of its namespace name. A `property_element` or `const_element` becomes an `assignment` fact only when it has a value. PHP produces no `block` facts.
+A `namespace_definition` is a `module` fact named by the last segment of its namespace name. An initialized `property_element` or `const_element` carries `assignment` as its primary kind and `declaration` as its secondary kind; an uninitialized `property_element` or `const_element` emits only `declaration`. PHP produces no `block` facts.
 
 Roles: call target fields are the `callee`, object or scope fields are the `receiver`, `argument` nodes are positional `args`, and named arguments are `kwargs`. Namespace `use` declarations carry `module` roles, including aliases. PHP attributes are `decorators`.
 
@@ -534,6 +538,7 @@ function run(string $code): void {
 | `method` | a `function` fact inside a class, object, trait, or enum body |
 | `lambda` | `lambda_expression` |
 | `class` | `class_definition`, `object_definition`, `trait_definition`, `enum_definition`, `package_object`, `type_definition` |
+| `declaration` | `val_declaration`, `var_declaration`, `val_definition`, `var_definition` |
 | `assignment` | `val_definition`, `var_definition`, `assignment_expression` |
 | `import` | `import_declaration` |
 | `decorator` | `annotation` |
@@ -550,7 +555,7 @@ function run(string $code): void {
 | `while_loop` | `while_expression`, `do_while_expression` |
 | `block` | `block`, `indented_block`, `case_clause`, `extension_definition` |
 
-A function inside a template body (including one inside an `extension` block within it) is refined to `method`. A named argument such as `f(x = 1)` is a `kwargs` entry, not an `assignment` fact.
+A function inside a template body (including one inside an `extension` block within it) is refined to `method`. A `val_definition` or `var_definition` carries `assignment` as its primary kind and `declaration` as its secondary kind; an abstract `val_declaration` or `var_declaration` emits only `declaration`. A named argument such as `f(x = 1)` is a `kwargs` entry, not an `assignment` fact.
 
 Roles: generic functions are unwrapped to their terminal name, field-expression receivers are the `receiver`, and calls support positional `args`, named `kwargs`, and block-style arguments. Annotations are `decorators`.
 
@@ -577,8 +582,8 @@ object App {
 | `lambda` | `lambda_expression`, `anonymous_method_expression` |
 | `class` | `class_declaration`, `interface_declaration`, `struct_declaration`, `enum_declaration`, `record_declaration` |
 | `module` | `namespace_declaration`, `file_scoped_namespace_declaration` |
-| `declaration` | `property_declaration` |
-| `assignment` | `variable_declarator`, `assignment_expression` |
+| `declaration` | `property_declaration`, `variable_declarator` |
+| `assignment` | `variable_declarator` (with value), `assignment_expression` |
 | `import` | `using_directive` |
 | `decorator` | `attribute` |
 | `identifier` | `identifier`, `implicit_parameter`, `generic_name`, `qualified_name`, `alias_qualified_name`, `predefined_type` |
@@ -595,7 +600,7 @@ object App {
 | `while_loop` | `while_statement`, `do_statement` |
 | `block` | `block` |
 
-A namespace is a `module` fact named by the last segment of a qualified namespace name. A `switch` statement is an `if` fact. A `variable_declarator` becomes an `assignment` fact only when it has a value.
+A namespace is a `module` fact named by the last segment of a qualified namespace name. A `switch` statement is an `if` fact. An initialized `variable_declarator` carries `assignment` as its primary kind and `declaration` as its secondary kind, so one fact satisfies both `(declaration ...)` and `(assignment ...)` without duplicating rows. An uninitialized `variable_declarator` emits only `declaration`.
 
 Roles: invocation `function` targets and object-creation `type` targets are the `callee`. For a `constructor_initializer` the `base` or `this` keyword is the `callee`. Member and conditional access targets provide `receiver`, `object`, and `field`. Arguments are positional `args` or named `kwargs`. Attributes are `decorators`, and `using` aliases are import `module` names.
 
@@ -658,7 +663,8 @@ end
 | `constructor` | `primary_constructor`, `secondary_constructor` |
 | `lambda` | `lambda_literal`, `anonymous_function` |
 | `class` | `class_declaration`, `object_declaration`, `companion_object`, `object_literal`, `type_alias` |
-| `assignment` | `property_declaration`, `assignment` |
+| `declaration` | `property_declaration` |
+| `assignment` | `property_declaration` (with value), `assignment` |
 | `import` | `import_header` |
 | `decorator` | `annotation`, `file_annotation` |
 | `identifier` | `simple_identifier`, `type_identifier` |
@@ -674,7 +680,7 @@ end
 | `while_loop` | `while_statement`, `do_while_statement` |
 | `block` | `statements` |
 
-A `break` or `continue` jump is neither `return` nor `throw`. A `property_declaration` becomes an `assignment` fact only when it has a value; an uninitialized property stays a declaration. A `when` expression is an `if` fact. A Kotlin `typealias` is a `class` fact.
+A `break` or `continue` jump is neither `return` nor `throw`. An initialized `property_declaration` carries `assignment` as its primary kind and `declaration` as its secondary kind; an uninitialized `property_declaration` emits only `declaration`. A `when` expression is an `if` fact. A Kotlin `typealias` is a `class` fact.
 
 Roles: the adapter derives terminal callees and navigation receivers, and calls carry positional `args`, named `kwargs`, and trailing lambdas. Navigation expressions expose `object` and `field`. Initialized properties and assignments carry `left` and `right`. Imports carry the terminal and qualified `module` names. Annotations attach to declarations as `decorators`.
 

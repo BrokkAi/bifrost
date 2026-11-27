@@ -2172,9 +2172,13 @@ pub struct DecoratorBindingFilter {
 
 impl BindingFilter {
     pub fn matches(&self, kind: BindingKind, name: &str, hoisting: HoistingClass) -> bool {
+        self.matches_identity(kind, name)
+            && (self.hoisting.is_empty() || self.hoisting.contains(&hoisting))
+    }
+
+    pub(crate) fn matches_identity(&self, kind: BindingKind, name: &str) -> bool {
         (self.kinds.is_empty() || self.kinds.contains(&kind))
             && (self.names.is_empty() || self.names.iter().any(|wanted| wanted == name))
-            && (self.hoisting.is_empty() || self.hoisting.contains(&hoisting))
     }
 }
 
@@ -4181,6 +4185,42 @@ pub struct CodeQuerySeed {
 }
 
 impl CodeQuerySeed {
+    pub(crate) fn constrains_qualifying_type(&self) -> bool {
+        [
+            Some(&self.root),
+            self.inside.as_ref(),
+            self.inside_decl.as_ref(),
+            self.not_inside.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(Pattern::constrains_qualifying_type)
+    }
+
+    pub(crate) fn constrains_language_rule(&self) -> bool {
+        [
+            Some(&self.root),
+            self.inside.as_ref(),
+            self.inside_decl.as_ref(),
+            self.not_inside.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(Pattern::constrains_language_rule)
+    }
+
+    pub(crate) fn constrains_body_state(&self) -> bool {
+        [
+            Some(&self.root),
+            self.inside.as_ref(),
+            self.inside_decl.as_ref(),
+            self.not_inside.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(Pattern::constrains_body_state)
+    }
+
     /// Whether any pattern in this seed filters on recorded callable
     /// visibility or parameter-type spellings.
     pub fn constrains_callable_signature(&self) -> bool {
@@ -4492,6 +4532,41 @@ pub struct CodeQueryPlan {
     pub steps: Vec<QueryStep>,
 }
 
+impl CodeQueryPlan {
+    /// A later arm can supply a different payload for the same native row
+    /// unless every arm has no row projection, no call-reachability path
+    /// evidence, and outputs only a key-determined value family (`File` or
+    /// `ConfigurationFact`) whose union key fixes its entire observable
+    /// payload.
+    pub(crate) fn union_arms_can_vary_representative(arms: &[Self]) -> bool {
+        if arms.iter().any(|arm| {
+            let kinds = arm.value_kinds();
+            kinds.is_empty()
+                || kinds.into_iter().any(|kind| {
+                    !matches!(
+                        kind,
+                        QueryValueKind::File | QueryValueKind::ConfigurationFact
+                    )
+                })
+        }) {
+            return true;
+        }
+        let mut pending = arms.iter().collect::<Vec<_>>();
+        while let Some(arm) = pending.pop() {
+            if arm
+                .steps
+                .iter()
+                .any(|step| matches!(step, QueryStep::Project(_)))
+                || matches!(arm.source, CodeQueryPlanSource::CallReachability(_))
+            {
+                return true;
+            }
+            pending.extend(arm.source.child_plans());
+        }
+        false
+    }
+}
+
 /// A canonical typed code query. Both JSON and RQL parse into this model.
 #[derive(Debug, Clone)]
 pub struct CodeQuery {
@@ -4623,8 +4698,15 @@ impl CodeQuery {
 }
 
 impl CodeQueryPlan {
-    /// The kind of this plan's rows. The plan must be part of a validated
-    /// query.
+    /// All output kinds, including those of a mixed union in a validated plan.
+    pub(crate) fn value_kinds(&self) -> Vec<QueryValueKind> {
+        let mut nodes = 0;
+        validate_plan(self, "", 0, &mut nodes)
+            .expect("a plan of a validated query validates")
+            .row_kinds
+    }
+
+    /// The kind of this plan's rows. The plan must be part of a validated query.
     pub(crate) fn value_kind(&self) -> QueryValueKind {
         let mut nodes = 0;
         validate_plan(self, "", 0, &mut nodes)
@@ -6567,6 +6649,16 @@ impl Pattern {
     /// value.
     pub fn constrains_qualifying_type(&self) -> bool {
         self.qualifying_type.is_some() || self.any_nested_pattern(Self::constrains_qualifying_type)
+    }
+
+    pub fn constrains_language_rule(&self) -> bool {
+        self.language_rule.is_some() || self.any_nested_pattern(Self::constrains_language_rule)
+    }
+
+    pub(crate) fn constrains_body_state(&self) -> bool {
+        self.body_state.is_some()
+            || self.body_owner.is_some()
+            || self.any_nested_pattern(Self::constrains_body_state)
     }
 
     pub fn constrains_local_value(&self) -> bool {

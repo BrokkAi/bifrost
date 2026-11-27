@@ -89,7 +89,7 @@ mod tests {
         selection.connection().query_row(
         "SELECT start_node,end_node,json(body) FROM temp.selected_resolution_context_paths WHERE context_id=?1 AND host_ordinal=?2 AND path=?3",
         params![context.get(),identity.fragment().ordinal(),codec::encode_path_id(identity.path())],
-        |row| Ok(codec::decode_path(row.get(0)?,row.get(1)?,&row.get::<_,String>(2)?)),
+        |row| Ok(codec::decode_path(row.get(0)?,row.get(1)?,&row.get::<_,String>(2)?).unwrap()),
     ).unwrap()
     }
 

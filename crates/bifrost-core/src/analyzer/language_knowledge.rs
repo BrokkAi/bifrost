@@ -447,13 +447,6 @@ pub trait LanguageKnowledge: Send + Sync {
         None
     }
 
-    /// For an increment or decrement expression node (such as Java `x++` or
-    /// `--this.x`), return the operand it updates in place. Languages without
-    /// such an expression, or that model it as an assignment, return `None`.
-    fn update_operand<'t>(&self, _node: tree_sitter::Node<'t>) -> Option<tree_sitter::Node<'t>> {
-        None
-    }
-
     /// Unmodeled derive or attribute macros on `owner` (or `field`) that may
     /// generate hidden reads or writes of `field` without source occurrences.
     /// Each entry is the spelling of one code-generating macro or annotation.

@@ -15,6 +15,7 @@ use brokk_bifrost_analysis::analyzer::semantic::{IntrinsicCall, IntrinsicTransfe
 use brokk_bifrost_analysis::analyzer::workspace::{
     CompositionReadiness, composition_language_supported,
 };
+use brokk_bifrost_core::execution_memory_budget::{ExecutionMemoryBudget, RequestMemoryBudget};
 use brokk_bifrost_flow::composition::LocalTransferDiscovery;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -1139,9 +1140,14 @@ fn missing_operand_has_lowering_gap(
 /// retained finding report is projected into every participating policy.
 #[derive(Default)]
 pub(crate) struct ProductionTaintPolicyEvaluator {
+    pub(crate) memory_by_policy: HashMap<PolicyId, Arc<ExecutionMemoryBudget>>,
     prepared: Mutex<HashMap<PolicyId, TaintProjectionPayload>>,
     pub(crate) cpu_by_policy: HashMap<PolicyId, crate::phase_cpu::Totals>,
     pub(crate) cpu_unavailable_by_policy: HashSet<PolicyId>,
+    /// Wall time preparation spent on each policy: its own compile, and every
+    /// flow batch it took part in. A policy's deadline covers this time too,
+    /// so its evaluation gets what is left of the allowance (#14721).
+    pub(crate) preparation_elapsed: HashMap<PolicyId, Duration>,
     preparation_reads: HashMap<PolicyId, Arc<ReadLedger>>,
     store_seeding_reads: Option<Arc<ReadLedger>>,
     public_findings: Mutex<Vec<brokk_bifrost_rql::structural::CodeQueryTaintFinding>>,
@@ -1443,6 +1449,8 @@ impl ProductionTaintPolicyEvaluator {
             cancellation,
             budget,
             None,
+            &crate::coordinator::PolicyDeadlines::default(),
+            None,
             None,
             #[cfg(any(test, feature = "test-support"))]
             None,
@@ -1451,6 +1459,12 @@ impl ProductionTaintPolicyEvaluator {
 
     /// [`Self::prepare`] for a run that names a changed range: sinks bind only
     /// in `changed`, and `None` binds every sink as `prepare` does.
+    ///
+    /// A policy named in `deadlines` is prepared under its own deadline: its
+    /// compile stops when the allowance is spent, and a flow batch stops when
+    /// every policy in it has spent its allowance. The time used is recorded in
+    /// `preparation_elapsed`, and the coordinator gives the policy's
+    /// evaluation the rest.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_in_range<'policy>(
         flow_state: impl Into<brokk_bifrost_rql::SemanticFlowResources> + Clone,
@@ -1459,6 +1473,8 @@ impl ProductionTaintPolicyEvaluator {
         active_semantic_model_snapshot: Result<Option<Arc<ActiveSemanticModelSnapshot>>, String>,
         cancellation: Option<&CancellationToken>,
         budget: &PolicyBudget,
+        request_memory_budget: Option<&Arc<RequestMemoryBudget>>,
+        deadlines: &crate::coordinator::PolicyDeadlines,
         changed: Option<&[PolicyChangedFile]>,
         incremental: Option<&crate::units::PolicyIncrementalContext<'_>>,
         #[cfg(any(test, feature = "test-support"))] order_probe: Option<OutputOrderProbe>,
@@ -1470,9 +1486,11 @@ impl ProductionTaintPolicyEvaluator {
             .into_iter()
             .filter(|policy| policy.resolved_taint().is_some())
             .collect::<Vec<_>>();
+        let mut memory_by_policy = HashMap::with_capacity(policies.len());
         let mut payloads = HashMap::with_capacity(policies.len());
         let mut cpu_by_policy = HashMap::new();
         let mut cpu_unavailable_by_policy = HashSet::new();
+        let mut preparation_elapsed = HashMap::<PolicyId, Duration>::new();
         let mut preparation_reads = HashMap::with_capacity(policies.len());
         let mut shared_compilation_reads = HashMap::with_capacity(policies.len());
         let mut sink_binding_reads = HashMap::with_capacity(policies.len());
@@ -1502,12 +1520,26 @@ impl ProductionTaintPolicyEvaluator {
         for policy in &policies {
             crate::phase_cpu::reset();
             let policy_id = policy.definition().metadata.id.clone();
+            let memory_budget = ExecutionMemoryBudget::new(
+                budget.max_pipeline_bytes(),
+                request_memory_budget.cloned(),
+            );
+            let _memory_scope =
+                crate::evaluator::PolicyMemoryScope::install(Arc::clone(&memory_budget));
+            memory_by_policy.insert(policy_id.clone(), memory_budget);
             let spec = policy
                 .resolved_taint()
                 .expect("filtered policies retain resolved taint specifications");
             let binding_reads = Mutex::new(HashMap::new());
             let partition_reads = Mutex::new(Vec::new());
             let store_binding_reads = Mutex::new(HashMap::new());
+            // A child token: the policy's own deadline stops this compile
+            // alone, while the batch's deadline and explicit cancellation
+            // still reach it.
+            let policy_cancellation = deadlines
+                .of(&policy_id)
+                .map(|deadline| cancellation.child().with_timeout(deadline));
+            let cancellation = policy_cancellation.as_ref().unwrap_or(cancellation);
             let compilation_started = Instant::now();
             let compilation_cpu =
                 crate::phase_cpu::Scope::new(crate::phase_cpu::Phase::Compilation);
@@ -1652,6 +1684,11 @@ impl ProductionTaintPolicyEvaluator {
                 cpu_by_policy.insert(policy_id.clone(), cpu);
             }
             let compilation_elapsed = compilation_started.elapsed();
+            preparation_elapsed.insert(policy_id.clone(), compilation_elapsed);
+            let deadline_fired = policy_cancellation
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled);
+            let compiled_policy_id = policy_id.clone();
             match compilation {
                 Ok(TaintPolicyCompilation::Plans {
                     roots,
@@ -1770,6 +1807,9 @@ impl ProductionTaintPolicyEvaluator {
                     payloads.insert(policy_id, prepared_compile_failure_payload(*failure));
                 }
             }
+            if deadline_fired && let Some(payload) = payloads.get_mut(&compiled_policy_id) {
+                record_preparation_deadline(payload);
+            }
         }
 
         let batch_planning_started = Instant::now();
@@ -1801,6 +1841,8 @@ impl ProductionTaintPolicyEvaluator {
                             &icfg_provider,
                             &mut payloads,
                             &mut merge,
+                            deadlines,
+                            &mut preparation_elapsed,
                         )
                     });
                 store_seeding_reads = Some(seeding_receipt);
@@ -1828,9 +1870,11 @@ impl ProductionTaintPolicyEvaluator {
                             .expect("an aggregate source-origin loss is a valid diagnostic");
                         }
                         return Self {
+                            memory_by_policy,
                             prepared: Mutex::new(payloads),
                             cpu_by_policy,
                             cpu_unavailable_by_policy,
+                            preparation_elapsed,
                             preparation_reads,
                             store_seeding_reads,
                             public_findings: Mutex::new(public_findings),
@@ -1888,6 +1932,19 @@ impl ProductionTaintPolicyEvaluator {
                         seeding.uncertain && !batch.analysis().store_reads().is_empty();
                     let attribution_before = execution_budget.attribution.work();
                     let cpu_before = crate::phase_cpu::totals();
+                    // One solve serves every policy of the batch; see
+                    // `shared_preparation_token`.
+                    let batch_policy_ids = batch
+                        .policy_ids()
+                        .filter_map(|internal| metadata.get(internal).map(|plan| &plan.policy_id))
+                        .collect::<HashSet<_>>();
+                    let batch_cancellation = shared_preparation_token(
+                        batch_policy_ids.iter().copied(),
+                        deadlines,
+                        &preparation_elapsed,
+                        cancellation,
+                    );
+                    let solve_started = Instant::now();
                     let result = solve_and_project_batch(
                         &batch,
                         &flow_state,
@@ -1897,7 +1954,7 @@ impl ProductionTaintPolicyEvaluator {
                         &mut payloads,
                         &mut merge,
                         workspace,
-                        cancellation,
+                        batch_cancellation.as_ref().unwrap_or(cancellation),
                         budget,
                         &mut execution_budget,
                         &mut public_findings,
@@ -1917,6 +1974,10 @@ impl ProductionTaintPolicyEvaluator {
                         &store_binding_reads_by_policy,
                         store_seeding_reads.as_deref(),
                     );
+                    let solve_elapsed = solve_started.elapsed();
+                    for policy_id in batch_policy_ids {
+                        *preparation_elapsed.entry(policy_id.clone()).or_default() += solve_elapsed;
+                    }
                     if let (Some(before), Some(after)) = (cpu_before, crate::phase_cpu::totals()) {
                         let policy_ids = batch
                             .policy_ids()
@@ -2057,9 +2118,11 @@ impl ProductionTaintPolicyEvaluator {
         }
 
         Self {
+            memory_by_policy,
             prepared: Mutex::new(payloads),
             cpu_by_policy,
             cpu_unavailable_by_policy,
+            preparation_elapsed,
             preparation_reads,
             store_seeding_reads,
             public_findings: Mutex::new(public_findings),
@@ -2795,7 +2858,7 @@ enum PatternSourceAdmission {
     /// An ordinary source: no pattern, a rejected one, or a limit that cannot
     /// concern a pack-declared extractor.
     Ordinary,
-    /// A limit stopped the lookup after the constructor resolved externally.
+    /// The lookup could not prove whether a pack-declared extractor applies.
     Stopped(String),
 }
 
@@ -5471,6 +5534,14 @@ fn record_taint_plan_artifacts(workspace: &WorkspaceAnalyzer, plan: &TaintAnalys
 
 pub(crate) struct PolicyDiscoveryProvider<'a, 'cache> {
     oracle: WorkspaceSemanticOracle<'a>,
+    /// Composition-only wrapper owning all opt-in admitted-pattern delta memos
+    /// and projection identities. `None` for plain / IDE region discovery so
+    /// plain consumers never consult or cache admitted-pattern deltas.
+    admitted_patterns: Option<
+        brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::AdmittedPatternSemanticOracle<
+            'a,
+        >,
+    >,
     /// The composition's prepared dispatch sessions, one per artifact for the
     /// provider's life, so calls of one file share one source read, one parse
     /// and the batches announced through [`Self::expect_calls`]. `None` for
@@ -5500,6 +5571,7 @@ impl<'a, 'cache> PolicyDiscoveryProvider<'a, 'cache> {
     ) -> Self {
         Self {
             oracle: workspace.semantic_oracle_provider(),
+            admitted_patterns: None,
             dispatch_pool: None,
             execution_budget,
             cache,
@@ -5511,13 +5583,19 @@ impl<'a, 'cache> PolicyDiscoveryProvider<'a, 'cache> {
     }
 
     /// A provider like [`Self::new`] whose dispatches go through one prepared
-    /// session per artifact, for the composition engine.
+    /// session per artifact and whose relations/openness opt into admitted-pattern
+    /// relation deltas, for the composition engine.
     pub(crate) fn with_dispatch_pool(
         workspace: &'a WorkspaceAnalyzer,
         execution_budget: SemanticExecutionBudget,
         cache: &'cache DiscoveryMaterializationCache<'a>,
     ) -> Self {
         let mut provider = Self::new(workspace, execution_budget, cache);
+        provider.admitted_patterns = Some(
+            brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::AdmittedPatternSemanticOracle::new(
+                provider.oracle.clone(),
+            ),
+        );
         provider.dispatch_pool = Some(provider.oracle.prepare_workspace_dispatch_pool());
         provider
     }
@@ -5830,9 +5908,16 @@ impl ValueFlowProvider for PolicyDiscoveryProvider<'_, '_> {
         SemanticOutcome<Option<brokk_bifrost_analysis::analyzer::semantic::StableDigest>>,
         Self::Error,
     > {
-        self.oracle
-            .payload_projection_identity(procedure, request)
-            .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string()))
+        match &self.admitted_patterns {
+            Some(admitted) => admitted
+                .combined_projection_identity(procedure, request)
+                .map(|outcome| outcome.map(|combined| combined.identity))
+                .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string())),
+            None => self
+                .oracle
+                .payload_projection_identity(procedure, request)
+                .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string())),
+        }
     }
 
     fn payload_constructor_output(
@@ -5909,6 +5994,7 @@ impl ValueFlowProvider for PolicyDiscoveryProvider<'_, '_> {
         }
         let procedure = &selected;
         let projection = self.payload_projection_identity(procedure, request)?;
+        self.require_outcome(&projection, "procedure projection identity")?;
         let key = (
             procedure.durable_key(),
             projection.available_value().copied().flatten(),
@@ -5927,18 +6013,23 @@ impl ValueFlowProvider for PolicyDiscoveryProvider<'_, '_> {
                         self.cache
                             .procedure_misses
                             .set(self.cache.procedure_misses.get().saturating_add(1));
-                        let outcome = self
-                            .oracle
-                            .procedure_relations(
+                        let outcome = match &self.admitted_patterns {
+                            Some(admitted) => admitted.procedure_relations(
                                 procedure,
                                 context,
                                 &mut request.staged_with_execution_budget(&self.execution_budget),
-                            )
-                            .map_err(|error| {
-                                self.poison(TaintPolicyCompileError::SemanticProvider(
-                                    error.to_string(),
-                                ))
-                            })?;
+                            ),
+                            None => self.oracle.procedure_relations(
+                                procedure,
+                                context,
+                                &mut request.staged_with_execution_budget(&self.execution_budget),
+                            ),
+                        }
+                        .map_err(|error| {
+                            self.poison(TaintPolicyCompileError::SemanticProvider(
+                                error.to_string(),
+                            ))
+                        })?;
                         self.require_outcome(&outcome, "taint value-flow discovery")?;
                         if outcome.available_value().is_none() {
                             return Err(self.poison(TaintPolicyCompileError::SemanticUnavailable(
@@ -6138,6 +6229,46 @@ impl brokk_bifrost_flow::composition::LocalTransferDiscovery for PolicyDiscovery
             .map_err(|error| {
                 self.poison(TaintPolicyCompileError::SemanticProvider(error.to_string()))
             })
+    }
+
+    fn bypasses_stored_flows(
+        &self,
+        procedure: &ProcedureHandle,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<SemanticOutcome<bool>, Self::Error> {
+        match &self.admitted_patterns {
+            Some(admitted) => admitted
+                .combined_projection_identity(procedure, request)
+                .map(|outcome| outcome.map(|combined| combined.bypasses_stored_flows))
+                .map_err(|error| {
+                    self.poison(TaintPolicyCompileError::SemanticProvider(error.to_string()))
+                }),
+            None => self
+                .oracle
+                .payload_projection_identity(procedure, request)
+                .map(|outcome| outcome.map(|id| id.is_some()))
+                .map_err(|error| {
+                    self.poison(TaintPolicyCompileError::SemanticProvider(error.to_string()))
+                }),
+        }
+    }
+
+    fn procedure_openness(
+        &self,
+        handle: &ProcedureHandle,
+        context: &OracleCallContext,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<
+        SemanticOutcome<
+            brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::ProcedureOpenness,
+        >,
+        Self::Error,
+    > {
+        match &self.admitted_patterns {
+            Some(admitted) => admitted.procedure_openness(handle, context, request),
+            None => self.oracle.procedure_openness(handle, context, request),
+        }
+        .map_err(|error| self.poison(TaintPolicyCompileError::SemanticProvider(error.to_string())))
     }
 
     fn workspace(&self) -> &WorkspaceAnalyzer {
@@ -9677,7 +9808,8 @@ impl<'a> TaintPolicyCompiler<'a> {
             let Some((port, proof, completeness)) = effective else {
                 continue;
             };
-            let Some((value, point)) = select_value(procedure, call, &selection.span, port)? else {
+            let Some((value, point, phase)) = select_value(procedure, call, &selection.span, port)?
+            else {
                 // The selector matched a call that has no operand at this
                 // port. Refuse the site rather than guess its operand, as an
                 // ambiguous row is refused (#2308).
@@ -9736,12 +9868,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                     .collect(),
                 kind: taint_endpoint_kind(procedure, call, port),
                 point,
-                // A call port is a carrier the selected point reads or
-                // receives, never one that point's own local effects
-                // define: an argument or receiver temporary is assigned at
-                // the operand's own point, and a return value is bound at
-                // the call's normal continuation.
-                phase: ValueFlowObservationPhase::BeforeEffects,
+                phase: value_flow_phase(phase),
                 carrier,
                 proof: conjoin_proof(&selection.proof, &proof),
                 completeness: conjoin_completeness(&selection.completeness, &completeness),
@@ -10075,7 +10202,7 @@ impl<'a> TaintPolicyCompiler<'a> {
         // The span parameter feeds only matched-value ports, which the port
         // check above excludes.
         match select_value(procedure, call, &(0..0), port) {
-            Ok(Some((value, _point))) => Ok(Some(value)),
+            Ok(Some((value, _point, _phase))) => Ok(Some(value)),
             // A call without the named operand (fewer arguments, or no
             // receiver) leaves the dimension unproven; the join is sound.
             Ok(None) | Err(_) => Ok(None),
@@ -12598,6 +12725,8 @@ fn seed_store_channels(
     icfg_provider: &WorkspaceIcfgProvider<'_>,
     payloads: &mut HashMap<PolicyId, TaintProjectionPayload>,
     merge: &mut BatchMerge,
+    deadlines: &crate::coordinator::PolicyDeadlines,
+    preparation_elapsed: &mut HashMap<PolicyId, Duration>,
 ) -> Result<StoreSeeding, String> {
     let mut seeding = StoreSeeding::empty(batches.len());
     let has_writes = batches
@@ -12766,9 +12895,21 @@ fn seed_store_channels(
                 model_receipts_for_plan(&observation, batch.policy_ids(), metadata)?;
             merge_store_seed_model_receipts(&mut model_receipts, &seeding.seeds[index]);
             execution_budget.reset_per_batch_solve_budget(budget);
+            // An observation solve is preparation work for its batch's
+            // policies: it runs under their deadlines and is charged to them.
+            // A stop here ends seeding with uncertain seeds, as a budget stop
+            // does, so the run's other store-fed policies end inconclusive.
+            let observation_cancellation = shared_preparation_token(
+                batch_policy_ids[index].iter().copied(),
+                deadlines,
+                preparation_elapsed,
+                cancellation,
+            );
+            let cancellation = observation_cancellation.as_ref().unwrap_or(cancellation);
             let mut request = DataflowRequest::new(&mut execution_budget.solver, cancellation);
             record_taint_plan_artifacts(workspace, &observation);
             let attribution_before = execution_budget.attribution.work();
+            let observation_started = Instant::now();
             let session = brokk_bifrost_flow::taint::IcfgTaintSession::discover_with_model_receipts(
                 observation.value_flow().root(),
                 icfg_provider,
@@ -12807,6 +12948,11 @@ fn seed_store_channels(
                     )
                 }
             });
+            let observation_elapsed = observation_started.elapsed();
+            for policy_id in &batch_policy_ids[index] {
+                *preparation_elapsed.entry((*policy_id).clone()).or_default() +=
+                    observation_elapsed;
+            }
             let outcome = match outcome {
                 Ok(outcome) => outcome,
                 Err(
@@ -15389,6 +15535,12 @@ impl UnitSlice for OutputUnitSlice<'_> {
         products.into_iter().collect()
     }
 
+    fn cancelled(&self, _: Self::Merged, _: usize, _cancelled: usize) -> Self::Output {
+        Err(TaintBatchError::RefinementTerminated(
+            SolverTermination::Cancelled,
+        ))
+    }
+
     fn suffix(&self, merged: Self::Merged, skipped: usize) -> Self::Output {
         if skipped != 0 {
             return Err(TaintBatchError::BudgetExhausted(
@@ -16829,7 +16981,8 @@ fn solve_and_project_batch(
                 workspace.analyzer().project().root().to_path_buf(),
                 site.path().as_path(),
             );
-            let language = brokk_bifrost_analysis::analyzer::common::language_for_file(&file);
+            let language =
+                brokk_bifrost_analysis::analyzer::languages::analyzed_file_language(&file);
             let rel_path = rel_path_string(&file);
             let Some(blob) = incremental.changed().head_blob(language, &rel_path) else {
                 widen = Some(WidenReason::ReverseDependencyEvidenceMissing);
@@ -17015,6 +17168,19 @@ fn solve_and_project_batch(
                                     let overlay =
                                         overlay.expect("a recomputed unit has an overlay");
                                     composition_memo.merge_retry_history(&overlay);
+                                    // A retry stopped by cancellation ends the policy,
+                                    // as the slice above does; the whole-batch fallback
+                                    // would order every sink again first (#14830).
+                                    if let Ok(Err(
+                                        error @ TaintBatchError::RefinementTerminated(
+                                            SolverTermination::Cancelled,
+                                        ),
+                                    )) = result
+                                    {
+                                        incremental
+                                            .record_run(attempt.into_run(policy_id.clone(), None));
+                                        return Err(error);
+                                    }
                                     let Ok(Ok(mut retry)) = result else {
                                         accepted = false;
                                         break;
@@ -17111,6 +17277,16 @@ fn solve_and_project_batch(
                     Err(reason) => {
                         widen = Some(reason);
                         None
+                    }
+                    // Cancellation ends the policy, as it does in the cold loop
+                    // below. Falling back would first order every bound sink
+                    // again only to observe the same token (#14830).
+                    Ok(Err(
+                        error @ TaintBatchError::RefinementTerminated(SolverTermination::Cancelled),
+                    )) => {
+                        // No fallback runs, so the review records no widening.
+                        incremental.record_run(attempt.into_run(policy_id.clone(), None));
+                        return Err(error);
                     }
                     Ok(Err(error)) => {
                         brokk_bifrost_analysis::profiling::note_with(|| {
@@ -21876,6 +22052,45 @@ fn record_source_coverage_incomplete(
     diagnostic
 }
 
+/// The token for preparation work that several policies share (one seeding
+/// observation solve, one flow batch). The work serves all of them, so it may
+/// run until the last of them has spent its allowance. `None` when one of them has no
+/// deadline, or there are none: the work is then left to the batch token.
+fn shared_preparation_token<'a>(
+    policy_ids: impl IntoIterator<Item = &'a PolicyId>,
+    deadlines: &crate::coordinator::PolicyDeadlines,
+    preparation_elapsed: &HashMap<PolicyId, Duration>,
+    cancellation: &CancellationToken,
+) -> Option<CancellationToken> {
+    policy_ids
+        .into_iter()
+        .map(|policy_id| {
+            deadlines.of(policy_id).map(|deadline| {
+                deadline.saturating_sub(
+                    preparation_elapsed
+                        .get(policy_id)
+                        .copied()
+                        .unwrap_or_default(),
+                )
+            })
+        })
+        .collect::<Option<Vec<_>>>()
+        .and_then(|remaining| remaining.into_iter().max())
+        .map(|remaining| cancellation.child().with_timeout(remaining))
+}
+
+/// The policy's own deadline fired while it was being compiled. An outcome
+/// short of complete is then the deadline's doing, wherever the stop was
+/// observed: a compile cut inside pattern-source admission reports a
+/// capability gap, not a cancellation. Record the cancellation so the
+/// coordinator reports `rule_deadline_exceeded`. A complete payload stays
+/// complete, and a failure keeps its own diagnostic.
+fn record_preparation_deadline(payload: &mut TaintProjectionPayload) {
+    if matches!(payload.completion, PolicyRunCompletion::Inconclusive { .. }) {
+        record_refinement_termination(payload, SolverTermination::Cancelled);
+    }
+}
+
 /// Keep cancellation and replay budget boundaries honest on both evaluation
 /// and the explicit candidate route, preserving earlier batch projections.
 fn record_refinement_termination(
@@ -22361,7 +22576,7 @@ fn select_value(
     call_handle: &brokk_bifrost_analysis::analyzer::semantic::CallSiteHandle,
     selected_span: &ByteRange<usize>,
     binding: &PolicyPort,
-) -> Result<Option<(ValueHandle, ProgramPointHandle)>, TaintPolicyCompileError> {
+) -> Result<Option<(ValueHandle, ProgramPointHandle, ObservationPhase)>, TaintPolicyCompileError> {
     let call = procedure
         .semantics()
         .call_site(call_handle.id())
@@ -22429,24 +22644,13 @@ fn select_value(
             ));
         }
     };
-    let point_id = if matches!(
+    let observation = if matches!(
         binding,
         PolicyPort::ReturnValue { .. } | PolicyPort::ResultIndex { .. }
     ) {
-        // A zero-argument return source can be the receiver of an enclosing
-        // call, whose invocation point precedes the nested expression's
-        // normal continuation in the Rust lowering. Observe the returned
-        // value at its call point so that the enclosing receiver boundary can
-        // carry it through the reviewed summary. Calls with arguments keep
-        // the ordinary post-call observation, which prevents their own input
-        // effects from seeing a value before the invocation completes.
-        if call.arguments.is_empty() {
-            Some(call.point)
-        } else {
-            call.normal_continuation.target()
-        }
+        call.result_observation()
     } else {
-        Some(call.point)
+        Some(call.input_observation())
     }
     .ok_or_else(|| {
         TaintPolicyCompileError::SemanticUnavailable(
@@ -22457,9 +22661,9 @@ fn select_value(
         .value_handle(value_id)
         .expect("validated call value has a scoped handle");
     let point = procedure
-        .point_handle(point_id)
+        .point_handle(observation.point())
         .expect("validated call point has a scoped handle");
-    Ok(Some((value, point)))
+    Ok(Some((value, point, observation.phase())))
 }
 
 /// The port as the policy writes it, for a refusal that names a missing
@@ -24774,6 +24978,7 @@ mod tests {
             resolve_active_semantic_models(
                 &catalog,
                 &SemanticModelActivationRequest {
+                    release_selection: Default::default(),
                     host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                     approximate_standard_libraries: Vec::new(),
                     bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
@@ -24843,6 +25048,7 @@ mod tests {
                 &catalog,
                 None,
                 &SemanticModelActivationRequest {
+                    release_selection: Default::default(),
                     host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                     approximate_standard_libraries: Vec::new(),
                     bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
@@ -24947,6 +25153,7 @@ mod tests {
             });
         }
         let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
@@ -29659,6 +29866,7 @@ fn run(input: String) {
                 .expect("register receiver sanitizer pack");
         }
         let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: env!("CARGO_PKG_VERSION")
@@ -33087,7 +33295,10 @@ pub fn run(out: &dyn Out) {
         for (source, expected) in [
             (prints_the_source, ("possible", "partial")),
             (prints_another_value, ("possible", "partial")),
-            (unresolved_source, ("possible", "partial")),
+            // A normal-result source begins after its producer completes;
+            // crossing the producer before its result exists does not qualify
+            // the new source (dataflow-engine.md).
+            (unresolved_source, ("definite", "complete")),
             (unresolved_sink, ("possible", "partial")),
             (prints_on_one_branch, ("definite", "complete")),
             (resolved_call_on_the_other_branch, ("definite", "complete")),
@@ -33109,6 +33320,207 @@ pub fn run(out: &dyn Out) {
                 "{source}"
             );
         }
+    }
+
+    /// A source bound to a call's argument and a sink on the same argument of
+    /// the same call must still meet: the operand is observed at entry for
+    /// both, so the source holds its value where the sink reads it.
+    #[test]
+    #[hardwon("#14148: same-call argument source observed after its sink lost the finding")]
+    fn both_engines_report_a_same_call_argument_source_and_sink() {
+        let source = r#"fn sink(text: String) -> usize {
+    text.len()
+}
+
+pub fn run() {
+    sink(String::new());
+}
+"#;
+        let policy = COMPOSED_POLICY.replacen(
+            r#"(language rust (call :callee (name "source"))))
+            :bind return-value"#,
+            r#"(language rust (call :callee (name "sink"))))
+            :bind (argument :index 0)"#,
+            1,
+        );
+        assert_ne!(policy, COMPOSED_POLICY, "the source selector was rewritten");
+        let [composed, icfg] = engine_runs_of(&policy, source, "paranoid");
+        assert_eq!(composed.2, icfg.2, "the engines disagree on {source}");
+        let [_finding] = composed.2.as_slice() else {
+            panic!(
+                "the same-call source must reach its sink: {:#?}",
+                composed.2
+            );
+        };
+    }
+
+    #[test]
+    #[hardwon(
+        "#14148: zero-arg and receiver-only return-value sinks observed before callee execution lost findings (fixed df049c02a2)"
+    )]
+    fn both_engines_report_zero_arg_and_receiver_only_return_value_sinks() {
+        let free_source = r#"fn source() -> String { String::new() }
+fn zero_arg_sink() -> String { source() }
+pub fn run() {
+    let _ = zero_arg_sink();
+}
+"#;
+        let free_policy = COMPOSED_POLICY.replacen(
+            r#"(language rust (call :callee (name "sink"))))
+            :dangerous-operand (argument :index 0)"#,
+            r#"(language rust (call :callee (name "zero_arg_sink"))))
+            :dangerous-operand return-value"#,
+            1,
+        );
+        assert_ne!(free_policy, COMPOSED_POLICY);
+        let [free_composed, free_icfg] = engine_runs_of(&free_policy, free_source, "optimistic");
+        assert_eq!(free_composed.2.len(), 1, "{free_composed:?}");
+        assert_eq!(free_icfg.2.len(), 1, "{free_icfg:?}");
+
+        let method_source = r#"struct Boxed;
+impl Boxed {
+    fn produce(&self) -> String { source() }
+}
+fn source() -> String { String::new() }
+pub fn run(b: &Boxed) {
+    let _ = b.produce();
+}
+"#;
+        let method_policy = COMPOSED_POLICY.replacen(
+            r#"(language rust (call :callee (name "sink"))))
+            :dangerous-operand (argument :index 0)"#,
+            r#"(language rust (call :callee (name "produce"))))
+            :dangerous-operand return-value"#,
+            1,
+        );
+        assert_ne!(method_policy, COMPOSED_POLICY);
+        let [method_composed, method_icfg] =
+            engine_runs_of(&method_policy, method_source, "optimistic");
+        assert_eq!(method_composed.2.len(), 1, "{method_composed:?}");
+        assert_eq!(method_icfg.2.len(), 1, "{method_icfg:?}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#14148: zero-arg [[noreturn]] call bypassed result_observation and invented a finding (fixed df049c02a2)"
+    )]
+    fn throwing_noreturn_zero_arg_call_refuses_return_value_observation() {
+        let project = InlineTestProject::with_language(Language::Cpp)
+            .file(
+                "calls.cpp",
+                "[[noreturn]] int fail() { throw 1; }\nint diverging() { return fail(); }\n",
+            )
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig {
+            parallelism: Some(1),
+            ..AnalyzerConfig::default()
+        });
+        let policy = r#"(policy
+          :schema-version 1
+          :id "test.f2-throwing-zero-arg"
+          :name "F2 throwing zero-arg source"
+          :message "throwing zero-arg source must not produce a normal result"
+          :severity warning
+          :analysis (analysis
+            :type taint
+            :mode may
+            :call-modeling (call-modeling :unmodeled optimistic)
+            :sources (endpoint-set :entries [
+              (source :id fail-src :display-name "fail source" :categories [input.user]
+                :selector (rql :schema-version 1 (language cpp (call :callee (name "fail"))))
+                :bind return-value
+                :labels [attacker-controlled])])
+            :sinks (endpoint-set :entries [
+              (sink :id fail-snk :display-name "fail return sink" :categories [sink.exec]
+                :selector (rql :schema-version 1 (language cpp (call :callee (name "fail"))))
+                :dangerous-operand return-value
+                :accepts [attacker-controlled])])))"#;
+        let options = PolicyEvaluationOptions::new(
+            PolicyEvaluationDate::from_ymd(2026, 10, 9).expect("fixed evaluation date"),
+        );
+        // The return-value sink on the [[noreturn]] call is refused while the
+        // endpoint binds, before select_taint_engine runs, so the refusal does
+        // not depend on the engine and one evaluation covers both.
+        let outcome = evaluate_policy_source(
+            project.root(),
+            PolicySourceIdentity::new("test:f2-throwing-zero-arg.rqlp"),
+            policy,
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &options,
+            None,
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        )
+        .expect("evaluation");
+        let [run] = outcome.report().runs() else {
+            panic!("one run");
+        };
+        assert!(
+            run.findings().is_empty(),
+            "must not invent a finding on a [[noreturn]] call: {:?}",
+            run.findings()
+        );
+        assert_eq!(
+            run.completion(),
+            &PolicyRunCompletion::inconclusive(vec![PolicyIncompleteReason::CapabilityIncomplete])
+                .expect("canonical inconclusive reason"),
+            "must report CapabilityIncomplete when return-value observation has no continuation: {:?}",
+            run.completion()
+        );
+        assert!(
+            run.diagnostics().iter().any(|diagnostic| {
+                *diagnostic.code() == crate::PolicyDiagnosticCode::EvaluationFailure
+                    && diagnostic.impact() == crate::PolicyDiagnosticImpact::RunIncomplete
+                    && diagnostic.message().contains(
+                        "taint semantic binding is unavailable: selected call has no requested observation continuation",
+                    )
+            }),
+            "must record the missing-continuation refusal from result_observation(), got diagnostics: {:?}",
+            run.diagnostics()
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14148: sink observed before invoke-point Move dropped findings on Rust owned locals (fixed df049c02a2)"
+    )]
+    fn both_engines_report_sink_on_rust_moved_actual_local() {
+        let source = r#"struct Payload { value: i32 }
+impl core::ops::Drop for Payload { fn drop(&mut self) {} }
+fn source() -> Payload { Payload { value: 37 } }
+fn sink(value: Payload) -> i32 { value.value }
+pub fn run() {
+    let payload: Payload = source();
+    sink(payload);
+}
+"#;
+        let [composed, icfg] = engine_runs_in_context(COMPOSED_POLICY, source, "optimistic", true);
+        assert_eq!(composed.2.len(), 1, "{composed:?}");
+        assert_eq!(icfg.2.len(), 1, "{icfg:?}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#14148: zero-arg return source seeded before invocation crossed its own producer and regressed certainty (fixed df049c02a2)"
+    )]
+    fn zero_arg_unresolved_return_source_stays_definite_and_complete() {
+        let source = r#"pub trait Feed {
+    fn source(&self) -> i32;
+}
+fn sink(value: i32) -> i32 { value }
+pub fn run(feed: &dyn Feed) {
+    sink(feed.source());
+}
+"#;
+        let [composed, icfg] = engine_runs(source, "paranoid");
+        assert_eq!((&composed.1, &composed.2), (&icfg.1, &icfg.2));
+        let [(_, certainty, completeness)] = composed.2.as_slice() else {
+            panic!("one finding: {composed:?}");
+        };
+        assert_eq!(
+            (certainty.label(), completeness.label()),
+            ("definite", "complete")
+        );
     }
 
     #[test]
@@ -33756,6 +34168,7 @@ pub fn run(receiver: String) {
             &catalog,
             None,
             &SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: env!("CARGO_PKG_VERSION")
@@ -34595,6 +35008,7 @@ mod pattern_source_admission_tests {
         // source is marked stopped (its findings partial), as the RQL rule's
         // undecided site makes its run incomplete. Only a rejection is ordinary.
         for limit in [
+            SelectedBindingUnavailable::ExternalRootUnproven,
             SelectedBindingUnavailable::LimitExceeded("syntax size limit"),
             SelectedBindingUnavailable::LimitExceeded("syntax walk limit"),
             SelectedBindingUnavailable::ExternalLimitExceeded(
@@ -34689,6 +35103,89 @@ mod pattern_source_admission_tests {
             ),
             "another span of the same value is an ordinary source"
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15563: uncertain external extractor roots became ordinary sources instead of stopped admissions"
+    )]
+    fn unproven_external_pattern_root_stops_source_admission() {
+        use crate::witness_projection::tests::{CARGO, activate_poem_pack, workspace};
+        use brokk_bifrost_analysis::analyzer::semantic::SemanticRequest;
+        for (source, expected_reason) in [
+            (
+                "pub fn handler(input: poem::web::Query<u8>) { println!(\"x\"); let poem::web::Query(name) = input; let _ = name; }",
+                Some("external root may be bound by a visible glob or unexpanded macro"),
+            ),
+            (
+                "pub fn handler(input: poem::web::Query<u8>) { mod poem {} println!(\"x\"); let poem::web::Query(name) = input; let _ = name; }",
+                None,
+            ),
+        ] {
+            let (_project, workspace) = workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", source)]);
+            let snapshot = activate_poem_pack(&workspace);
+            let _scope =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+                workspace.analyzer(),
+                Some(snapshot.clone()),
+            );
+            let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
+            let cancellation = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let mut request = SemanticRequest::new(&mut budget, &cancellation);
+            let artifact = workspace
+                .materialize_program_semantics(&file, &mut request)
+                .expect("materialization")
+                .available_value()
+                .map(Arc::clone)
+                .expect("artifact");
+            let procedure = artifact
+                .procedures()
+                .iter()
+                .find(|procedure| !procedure.guarded_pattern_projections().is_empty())
+                .expect("a procedure with a pattern binder");
+            let candidate = &procedure.guarded_pattern_projections()[0];
+            let handle = artifact
+                .procedure_handle(procedure.id())
+                .expect("procedure handle");
+            let point = handle.point_handle(candidate.point).expect("point");
+            let carrier =
+                ValueFlowCarrier::for_value(handle.value_handle(candidate.binder).expect("binder"));
+            let binder = procedure
+                .source_mapping(candidate.binder_source)
+                .expect("binder mapping")
+                .locator
+                .anchor()
+                .span();
+            let binder = binder.start_byte() as usize..binder.end_byte() as usize;
+            let flow_state = brokk_bifrost_flow::FlowWorkspaceState::default();
+            let mut compiler = TaintPolicyCompiler::new(
+                &workspace,
+                &flow_state,
+                Some(Arc::clone(snapshot.active_models())),
+                CodeQueryExecutionLimits::default(),
+                64,
+                &cancellation,
+            )
+            .with_active_semantic_model_snapshot(Some(snapshot));
+            let admission = compiler
+                .admitted_pattern_source_site(&point, &carrier, &binder)
+                .expect("source admission");
+            match admission {
+                PatternSourceAdmission::Stopped(reason) => assert_eq!(
+                    Some(reason.as_str()),
+                    expected_reason,
+                    "root admission: {source}"
+                ),
+                PatternSourceAdmission::Ordinary => assert!(
+                    expected_reason.is_none(),
+                    "uncertain root became Ordinary: {source}"
+                ),
+                PatternSourceAdmission::Admitted { .. } => {
+                    panic!("uncertain or shadowed root was admitted: {source}")
+                }
+            }
+        }
     }
 
     #[test]
@@ -34866,6 +35363,411 @@ mod pattern_source_admission_tests {
         assert_ne!(
             admitted,
             compile_selection_answer(&ordinary, &[], &[], &[], &[], &[], &[], &[])
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#10213: PolicyDiscoveryProvider::new (plain) and ::with_dispatch_pool (compose opt-in) must never alias on a shared DiscoveryMaterializationCache"
+    )]
+    fn policy_discovery_provider_plain_and_compose_never_alias_shared_cache() {
+        use crate::witness_projection::tests::{CARGO, activate_poem_pack, workspace};
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            GapKey, OracleCallContext, SemanticBudget, SemanticExecutionBudget, SemanticRequest,
+            ValueFlowRelationKind,
+        };
+        use brokk_bifrost_flow::composition::LocalTransferDiscovery;
+        use brokk_bifrost_flow::value_flow::ValueFlowProvider;
+
+        const SOURCE: &str = r#"
+use poem::web::Query;
+pub fn handler(Query(file_name): Query<u8>) -> ! {
+    loop {
+        let _ = file_name;
+    }
+}
+"#;
+        let (_project, workspace) = workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", SOURCE)]);
+        let snapshot = activate_poem_pack(&workspace);
+        let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            workspace.analyzer(),
+            Some(snapshot),
+        );
+        let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let artifact = workspace
+            .materialize_program_semantics(&file, &mut request)
+            .expect("materialization")
+            .available_value()
+            .map(Arc::clone)
+            .expect("artifact");
+        let procedure = artifact
+            .procedures()
+            .iter()
+            .find(|p| p.locator().declaration().last_segment_name() == Some("handler"))
+            .expect("handler");
+        let handle = artifact
+            .procedure_handle(procedure.id())
+            .expect("procedure handle");
+        let linked_gap = procedure.guarded_pattern_projections()[0]
+            .gap
+            .expect("linked Values gap");
+
+        let shared_cache = DiscoveryMaterializationCache::new(
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        );
+        let plain = PolicyDiscoveryProvider::new(
+            &workspace,
+            SemanticExecutionBudget::new(64),
+            &shared_cache,
+        );
+        let compose = PolicyDiscoveryProvider::with_dispatch_pool(
+            &workspace,
+            SemanticExecutionBudget::new(64),
+            &shared_cache,
+        );
+
+        // Interleave plain -> compose -> plain on the SAME shared_cache.
+        let plain_id = plain
+            .payload_projection_identity(&handle, &mut request)
+            .expect("plain id")
+            .available_value()
+            .copied()
+            .flatten();
+        let compose_id = compose
+            .payload_projection_identity(&handle, &mut request)
+            .expect("compose id")
+            .available_value()
+            .copied()
+            .flatten();
+        assert_eq!(plain_id, None, "plain provider must produce None identity");
+        assert!(
+            compose_id.is_some(),
+            "compose provider must produce Some(combined_digest)"
+        );
+
+        let plain_snap_1 = plain
+            .procedure_snapshot(&handle, &OracleCallContext::empty(), &mut request)
+            .expect("plain snap 1")
+            .available_value()
+            .cloned()
+            .expect("plain snap 1 value");
+        let compose_snap = compose
+            .procedure_snapshot(&handle, &OracleCallContext::empty(), &mut request)
+            .expect("compose snap")
+            .available_value()
+            .cloned()
+            .expect("compose snap value");
+        let plain_snap_2 = plain
+            .procedure_snapshot(&handle, &OracleCallContext::empty(), &mut request)
+            .expect("plain snap 2")
+            .available_value()
+            .cloned()
+            .expect("plain snap 2 value");
+
+        assert!(!plain_snap_1.gap_is_discharged(GapKey::Gap(linked_gap)));
+        assert!(!plain_snap_2.gap_is_discharged(GapKey::Gap(linked_gap)));
+        assert!(compose_snap.gap_is_discharged(GapKey::Gap(linked_gap)));
+        assert!(
+            !plain_snap_1
+                .relations()
+                .iter()
+                .any(|r| r.kind == ValueFlowRelationKind::MemoryLoad)
+        );
+        assert!(
+            !plain_snap_2
+                .relations()
+                .iter()
+                .any(|r| r.kind == ValueFlowRelationKind::MemoryLoad)
+        );
+        assert!(
+            compose_snap
+                .relations()
+                .iter()
+                .any(|r| r.kind == ValueFlowRelationKind::MemoryLoad)
+        );
+
+        let plain_open = plain
+            .procedure_openness(&handle, &OracleCallContext::empty(), &mut request)
+            .expect("plain openness")
+            .available_value()
+            .cloned()
+            .expect("plain openness value");
+        let compose_open = compose
+            .procedure_openness(&handle, &OracleCallContext::empty(), &mut request)
+            .expect("compose openness")
+            .available_value()
+            .cloned()
+            .expect("compose openness value");
+        assert!(plain_open.relevant_gaps.contains(&GapKey::Gap(linked_gap)));
+        assert!(
+            !compose_open
+                .relevant_gaps
+                .contains(&GapKey::Gap(linked_gap))
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#10213: plain run cannot hit compose opt-in snapshot in shared cache under Unknown payload"
+    )]
+    fn plain_cannot_hit_opt_in_entry_under_unknown_payload() {
+        use crate::witness_projection::tests::{CARGO, activate_poem_pack, workspace};
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            OracleCallContext, SemanticBudget, SemanticExecutionBudget, SemanticRequest,
+        };
+        use brokk_bifrost_flow::value_flow::ValueFlowProvider;
+
+        const SOURCE: &str = r#"
+use poem::web::Query;
+pub fn handler(Query(file_name): Query<u8>) -> ! {
+    loop {
+        let _ = file_name;
+    }
+}
+"#;
+        let (_project, workspace) = workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", SOURCE)]);
+        let snapshot = activate_poem_pack(&workspace);
+        let _scope =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+                workspace.analyzer(),
+                Some(snapshot),
+            );
+        let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let artifact = workspace
+            .materialize_program_semantics(&file, &mut request)
+            .expect("materialization")
+            .available_value()
+            .map(Arc::clone)
+            .expect("artifact");
+        let procedure = artifact
+            .procedures()
+            .iter()
+            .find(|p| p.locator().declaration().last_segment_name() == Some("handler"))
+            .expect("handler");
+        let handle = artifact
+            .procedure_handle(procedure.id())
+            .expect("procedure handle");
+
+        // Remove src/lib.rs on disk after materialization so Rust payload projection
+        // returns SemanticOutcome::Unknown { partial: Some(SelectedPayloadProjection { identity: Some(u), .. }) }
+        // while keeping artifact generation valid (source returns Unavailable, not InvalidIdentity).
+        std::fs::remove_file(workspace.analyzer().project().root().join("src/lib.rs"))
+            .expect("remove src/lib.rs on disk");
+
+        let shared_cache = DiscoveryMaterializationCache::new(
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        );
+        let plain = PolicyDiscoveryProvider::new(
+            &workspace,
+            SemanticExecutionBudget::new(64),
+            &shared_cache,
+        );
+        let compose = PolicyDiscoveryProvider::with_dispatch_pool(
+            &workspace,
+            SemanticExecutionBudget::new(64),
+            &shared_cache,
+        );
+
+        let plain_outcome = plain
+            .payload_projection_identity(&handle, &mut request)
+            .expect("plain projection identity");
+        assert!(
+            matches!(plain_outcome, SemanticOutcome::Unknown { .. }),
+            "precondition: modified source must yield Unknown payload outcome, got {plain_outcome:?}"
+        );
+        let plain_id = plain_outcome.available_value().copied().flatten();
+        assert!(
+            plain_id.is_some(),
+            "precondition: Unknown payload has raw digest"
+        );
+
+        let compose_outcome = compose
+            .payload_projection_identity(&handle, &mut request)
+            .expect("compose projection identity");
+        let compose_id = compose_outcome.available_value().copied().flatten();
+        assert_ne!(
+            compose_id, plain_id,
+            "compose combined identity under Unknown payload must not collide with plain raw payload digest"
+        );
+
+        // Compose fills shared_cache first; plain must NOT hit compose's entry.
+        let compose_snap = compose
+            .procedure_snapshot(&handle, &OracleCallContext::empty(), &mut request)
+            .expect("compose snapshot")
+            .available_value()
+            .cloned()
+            .expect("compose snapshot value");
+        assert!(
+            compose_snap.pattern_delta().affected(),
+            "compose snapshot must carry opt-in pattern_delta"
+        );
+        let hits_before_plain = shared_cache.procedure_hits.get();
+        let plain_snap = plain
+            .procedure_snapshot(&handle, &OracleCallContext::empty(), &mut request)
+            .expect("plain snapshot")
+            .available_value()
+            .cloned()
+            .expect("plain snapshot value");
+        assert_eq!(
+            shared_cache.procedure_hits.get(),
+            hits_before_plain,
+            "plain run must NOT hit compose opt-in snapshot in shared cache under Unknown payload"
+        );
+        assert!(
+            !plain_snap.pattern_delta().affected(),
+            "plain snapshot must not inherit compose opt-in pattern_delta"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#10213: procedure_snapshot must reject Cancelled and ExceededBudget projection outcomes instead of collapsing onto plain key (durable_key, None)"
+    )]
+    fn procedure_snapshot_rejects_cancelled_and_budget_exceeded_projection_outcomes() {
+        use crate::witness_projection::tests::{CARGO, activate_poem_pack, workspace};
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            OracleCallContext, SemanticBudget, SemanticExecutionBudget, SemanticRequest,
+        };
+        use brokk_bifrost_flow::value_flow::ValueFlowProvider;
+
+        const SOURCE: &str = r#"
+use poem::web::Query;
+pub fn handler(
+    Query(a): Query<u8>,
+    Query(b): Query<u8>,
+    Query(c): Query<u8>,
+    Query(d): Query<u8>,
+) -> ! {
+    loop {
+        let _ = (a, b, c, d);
+    }
+}
+"#;
+        let (_project, workspace) = workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", SOURCE)]);
+        let snapshot = activate_poem_pack(&workspace);
+        let _scope =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+                workspace.analyzer(),
+                Some(snapshot),
+            );
+        let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
+        let live_cancel = CancellationToken::default();
+        let mut live_budget = SemanticBudget::default();
+        let mut live_req = SemanticRequest::new(&mut live_budget, &live_cancel);
+        let artifact = workspace
+            .materialize_program_semantics(&file, &mut live_req)
+            .expect("materialization")
+            .available_value()
+            .map(Arc::clone)
+            .expect("artifact");
+        let procedure = artifact
+            .procedures()
+            .iter()
+            .find(|p| p.locator().declaration().last_segment_name() == Some("handler"))
+            .expect("handler");
+        let handle = artifact
+            .procedure_handle(procedure.id())
+            .expect("procedure handle");
+
+        let shared_cache = DiscoveryMaterializationCache::new(
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        );
+        let plain = PolicyDiscoveryProvider::new(
+            &workspace,
+            SemanticExecutionBudget::new(64),
+            &shared_cache,
+        );
+        // Warm shared_cache under plain key (durable_key, None).
+        let _ = plain
+            .procedure_snapshot(&handle, &OracleCallContext::empty(), &mut live_req)
+            .expect("plain warm fill");
+
+        // 1. Cancelled compose request (control: fails closed without hitting plain cache).
+        let compose_cancel = PolicyDiscoveryProvider::with_dispatch_pool(
+            &workspace,
+            SemanticExecutionBudget::new(64),
+            &shared_cache,
+        );
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        let mut cancel_budget = SemanticBudget::default();
+        let mut cancel_req = SemanticRequest::new(&mut cancel_budget, &cancelled);
+        let hits_before_cancel = shared_cache.procedure_hits.get();
+        let misses_before_cancel = shared_cache.procedure_misses.get();
+        let cancelled_res = compose_cancel.procedure_snapshot(
+            &handle,
+            &OracleCallContext::empty(),
+            &mut cancel_req,
+        );
+        assert!(
+            cancelled_res.is_err(),
+            "cancelled compose snapshot must fail closed: {cancelled_res:?}"
+        );
+        assert_eq!(shared_cache.procedure_hits.get(), hits_before_cancel);
+        assert_eq!(shared_cache.procedure_misses.get(), misses_before_cancel);
+
+        // 2. Budget-exceeded compose request reaching `payload_projection_identity`
+        //    (`taint_policy.rs:5997`): measure `selected_procedure_handle`'s exact
+        //    `nested_entries` peak so selection succeeds while `admitted_pattern_delta`
+        //    (4 candidates => 8 retained `nested_entries`) returns `ExceededBudget`.
+        //    `require_outcome` must abort BEFORE probing `shared_cache.procedures`
+        //    (zero hits AND zero misses).
+        let compose_budget = PolicyDiscoveryProvider::with_dispatch_pool(
+            &workspace,
+            SemanticExecutionBudget::new(64),
+            &shared_cache,
+        );
+        let mut sel_budget = SemanticBudget::default();
+        let mut sel_req = SemanticRequest::new(&mut sel_budget, &live_cancel);
+        let _ = compose_budget
+            .selected_procedure_handle(&handle, &mut sel_req)
+            .expect("measure selected_procedure_handle budget");
+        let sel_peak = sel_budget
+            .used()
+            .nested_entries
+            .max(sel_budget.resident_peak().nested_entries);
+
+        let mut limits = SemanticBudget::default().limits();
+        limits.nested_entries = sel_peak.saturating_add(4);
+        let mut tiny_budget = SemanticBudget::new(limits).expect("tiny budget");
+        let mut tiny_req = SemanticRequest::new(&mut tiny_budget, &live_cancel);
+        let hits_before_budget = shared_cache.procedure_hits.get();
+        let misses_before_budget = shared_cache.procedure_misses.get();
+        let budget_res =
+            compose_budget.procedure_snapshot(&handle, &OracleCallContext::empty(), &mut tiny_req);
+        match budget_res {
+            Err(TaintPolicyCompileError::QueryIncomplete {
+                completion: CodeQueryCompletion::Incomplete { codes },
+                detail,
+            }) => {
+                assert!(
+                    codes.contains(&CodeQueryDiagnosticCode::SemanticBudgetExhausted),
+                    "expected SemanticBudgetExhausted completion, got codes={codes:?} detail={detail}"
+                );
+                assert!(
+                    detail.contains("procedure projection identity"),
+                    "expected budget error from procedure projection identity guard, got: {detail}"
+                );
+            }
+            other => panic!(
+                "expected SemanticBudgetExhausted from procedure projection identity guard, got: {other:?}"
+            ),
+        }
+        assert_eq!(
+            shared_cache.procedure_hits.get(),
+            hits_before_budget,
+            "ExceededBudget projection identity must never hit plain cache entry"
+        );
+        assert_eq!(
+            shared_cache.procedure_misses.get(),
+            misses_before_budget,
+            "ExceededBudget projection identity must fail at require_outcome before entering cache cold-fill"
         );
     }
 }

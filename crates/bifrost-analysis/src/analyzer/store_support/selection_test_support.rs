@@ -1,8 +1,9 @@
 use crate::CancellationToken;
 use crate::analyzer::Language;
+use crate::analyzer::store::AnalyzerStore;
 use crate::analyzer::store::resolution_selection::*;
-use crate::analyzer::store::{
-    AnalyzerStore, GenerationId, WorkspaceId, WorkspaceSnapshotId, WorkspaceSnapshots,
+use brokk_bifrost_store_api::snapshot::{
+    GenerationId, WorkspaceId, WorkspaceSnapshotId, WorkspaceSnapshots,
 };
 use git2::Oid;
 use rusqlite::params;
@@ -17,12 +18,9 @@ pub fn parsed_fixture_state<A: LanguageAdapter>(
     relative_path: &str,
     source: &str,
 ) -> FileState {
-    let file = ProjectFile::new(
-        std::env::current_dir()
-            .expect("resolve selection fixture root")
-            .join("selected-resolution-context-does-not-touch-disk"),
-        relative_path,
-    );
+    // Parsing probes module identity on disk; the returned state needs no live root.
+    let root = tempfile::tempdir().expect("create selection fixture root");
+    let file = ProjectFile::new(root.path(), relative_path);
     super::test_support::file_state_from_source(adapter, &file, source)
 }
 #[doc(hidden)]

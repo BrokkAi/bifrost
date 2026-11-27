@@ -523,11 +523,11 @@ pub trait LocalTransferDiscovery: ValueFlowProvider {
                 })?;
                 let side = selected.side;
                 let procedure = selected.handle.clone();
-                let projection = self.payload_projection_identity(&procedure, request)?;
-                self.require_outcome(&projection, "selected payload projection")?;
+                let bypass = self.bypasses_stored_flows(&procedure, request)?;
+                self.require_outcome(&bypass, "selected payload projection")?;
                 let flows = if procedure.interpretation()
                     == ProcedureInterpretation::ExecutableAlternate
-                    || projection.available_value().is_some_and(Option::is_some)
+                    || bypass.available_value().copied().unwrap_or(false)
                 {
                     None
                 } else {
@@ -615,6 +615,30 @@ pub trait LocalTransferDiscovery: ValueFlowProvider {
         dispatch: &SemanticOutcome<DispatchResult>,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<bool>, Self::Error>;
+    /// Whether this discovery's query-time projection modifies the procedure's
+    /// relations or gaps and must bypass persisted stored partial flows.
+    fn bypasses_stored_flows(
+        &self,
+        procedure: &ProcedureHandle,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<SemanticOutcome<bool>, Self::Error> {
+        Ok(self
+            .payload_projection_identity(procedure, request)?
+            .map(|identity| identity.is_some()))
+    }
+    /// Procedure openness evaluated through the same oracle that supplies
+    /// snapshots and projection identities for this discovery.
+    fn procedure_openness(
+        &self,
+        handle: &ProcedureHandle,
+        context: &OracleCallContext,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<SemanticOutcome<ProcedureOpenness>, Self::Error> {
+        self.workspace()
+            .semantic_oracle_provider()
+            .procedure_openness(handle, context, request)
+            .map_err(|error| self.provider_error(error.to_string()))
+    }
     fn workspace(&self) -> &WorkspaceAnalyzer;
     fn procedure(
         &self,
@@ -4264,8 +4288,14 @@ where
     // procedure (#10400).
     let head = client.relations_head(&handle.durable_key(), request)?;
     let relation = if !head.relations_proven() {
-        let outcome = file_local_procedure_relations(&handle, &OracleCallContext::empty(), request)
-            .map_err(|error| discovery.provider_error(error.to_string()))?;
+        let bypass = discovery.bypasses_stored_flows(&handle, request)?;
+        discovery.require_outcome(&bypass, "openness projection bypass")?;
+        let outcome = if bypass.available_value().copied().unwrap_or(false) {
+            discovery.procedure_snapshot(&handle, &OracleCallContext::empty(), request)?
+        } else {
+            file_local_procedure_relations(&handle, &OracleCallContext::empty(), request)
+                .map_err(|error| discovery.provider_error(error.to_string()))?
+        };
         let status = SemanticInputStatus::from_outcome(&outcome);
         // A gap that lowering left because it ran out of budget reads as
         // Unproven with open coverage, and the projection's execution marker
@@ -4499,15 +4529,11 @@ pub fn openness_sweep<D: LocalTransferDiscovery>(
     request: &mut SemanticRequest<'_>,
 ) -> Result<ProcedureOpenness, D::Error> {
     let _timing = brokk_bifrost_analysis::profiling::scope("taint.compose.openness.sweep");
-    let outcome = discovery
-        .workspace()
-        .semantic_oracle_provider()
-        .procedure_openness(
-            handle,
-            &OracleCallContext::empty(),
-            &mut request.staged_with_execution_budget(execution_budget),
-        )
-        .map_err(|error| discovery.provider_error(error.to_string()))?;
+    let outcome = discovery.procedure_openness(
+        handle,
+        &OracleCallContext::empty(),
+        &mut request.staged_with_execution_budget(execution_budget),
+    )?;
     discovery.require_outcome(&outcome, "composition openness")?;
     outcome.available_value().cloned().ok_or_else(|| {
         discovery.unavailable("composition could not decide the procedure's openness".to_owned())
@@ -6505,6 +6531,7 @@ pub fn scoped(password: &str) {
             )
             .unwrap();
         let activation = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),

@@ -129,9 +129,21 @@ pub fn collect_go_semantic_diagnostics(
     }
 
     let line_starts = compute_line_starts(source);
-    let package_name = declared_go_package_name(tree.root_node(), source)
+    let package_name = match declared_go_package_name(tree.root_node(), source)
         .map(|declared| canonical_go_package_name(file, &declared))
-        .unwrap_or_default();
+        .transpose()
+    {
+        Ok(package) => package.unwrap_or_default(),
+        Err(_) => {
+            report.push_incomplete(
+                None,
+                vec![SemanticDiagnosticIncompleteReason::UnsupportedSemantics {
+                    detail: "Go package identity is unavailable".to_string(),
+                }],
+            );
+            return report;
+        }
+    };
     let mut collector = GoDiagnosticCollector {
         support,
         external,

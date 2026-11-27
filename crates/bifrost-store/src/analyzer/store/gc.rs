@@ -4,6 +4,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+use brokk_bifrost_core::CancellationToken;
+
 use crate::analyzer::store::AnalyzerStore;
 use crate::gitblob;
 
@@ -29,7 +31,8 @@ pub fn run_gc(
 /// boundary. A caller that closes a workspace can delete its directory as
 /// soon as the close returns, because no maintenance write follows it -- and a
 /// session too short to outlive its own build still advances the store's
-/// collection cadence (issue #3349).
+/// collection cadence (issue #3349). Close cancels waiting to release a
+/// contested SQLite lease. The worker can record that release beside the store.
 ///
 /// The worker therefore holds no reference to the coordinator at all. An
 /// earlier design gave it a weak one and cancelled a collection whose final
@@ -41,6 +44,7 @@ pub fn run_gc(
 pub struct AnalyzerGcCoordinator {
     automatic: bool,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    cleanup_cancel: CancellationToken,
     /// Parks a worker before it touches the repository or the store, so a test
     /// can order the final drop ahead of the collection deterministically.
     #[cfg(any(test, feature = "test-support"))]
@@ -63,6 +67,7 @@ impl AnalyzerGcCoordinator {
         Self {
             automatic,
             tasks: Mutex::new(Vec::new()),
+            cleanup_cancel: CancellationToken::new(),
             #[cfg(any(test, feature = "test-support"))]
             hold_workers_for_test: None,
         }
@@ -88,6 +93,7 @@ impl AnalyzerGcCoordinator {
         }
         self.reap_finished();
         let root = workspace_root.to_path_buf();
+        let cleanup_cancel = self.cleanup_cancel.clone();
         #[cfg(any(test, feature = "test-support"))]
         let hold = self.hold_workers_for_test.clone();
         let spawned = std::thread::Builder::new()
@@ -100,7 +106,14 @@ impl AnalyzerGcCoordinator {
                 let Some(repo) = gitblob::discover(&root) else {
                     return;
                 };
-                if let Err(error) = run_gc(&store, &repo, &root) {
+                if let Err(error) =
+                    crate::analyzer::store::cache_gc::maybe_gc_for_analyzer_with_cleanup_cancel(
+                        &store,
+                        &repo,
+                        &root,
+                        Some(&cleanup_cancel),
+                    )
+                {
                     eprintln!("Bifrost cache GC failed: {error}");
                 }
             });
@@ -144,6 +157,7 @@ fn report_gc_join(task: JoinHandle<()>) {
 
 impl Drop for AnalyzerGcCoordinator {
     fn drop(&mut self) {
+        self.cleanup_cancel.cancel();
         let tasks = std::mem::take(
             self.tasks
                 .get_mut()

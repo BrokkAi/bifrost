@@ -42,6 +42,178 @@ use rusqlite::OptionalExtension;
 use rusqlite::Transaction;
 use rusqlite::params;
 
+pub(crate) const SOURCE_OCCURRENCE_ARENA_SPANS_JSON_SQL: &str =
+    "SELECT json(spans) FROM source_occurrence_arenas WHERE blob_id = ?1";
+
+pub(crate) type OccurrenceArenaByteSpans = Vec<Option<(usize, usize)>>;
+
+pub(crate) fn decode_occurrence_arena_byte_spans(
+    spans_json: &str,
+) -> Result<OccurrenceArenaByteSpans> {
+    use serde::de::{IgnoredAny, SeqAccess, Visitor};
+    use serde::{Deserialize, Deserializer};
+    use std::fmt;
+
+    struct Number(Option<usize>);
+    impl<'de> Deserialize<'de> for Number {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = Number;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a nonnegative integer")
+                }
+                fn visit_u64<E: serde::de::Error>(self, n: u64) -> std::result::Result<Number, E> {
+                    Ok(Number(usize::try_from(n).ok()))
+                }
+                fn visit_i64<E: serde::de::Error>(self, n: i64) -> std::result::Result<Number, E> {
+                    Ok(Number(usize::try_from(n).ok()))
+                }
+                fn visit_u128<E: serde::de::Error>(
+                    self,
+                    n: u128,
+                ) -> std::result::Result<Number, E> {
+                    Ok(Number(usize::try_from(n).ok()))
+                }
+                fn visit_i128<E: serde::de::Error>(
+                    self,
+                    n: i128,
+                ) -> std::result::Result<Number, E> {
+                    Ok(Number(usize::try_from(n).ok()))
+                }
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Number, E> {
+                    Ok(Number(None))
+                }
+                fn visit_bool<E: serde::de::Error>(
+                    self,
+                    _: bool,
+                ) -> std::result::Result<Number, E> {
+                    Ok(Number(None))
+                }
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> std::result::Result<Number, E> {
+                    Ok(Number(None))
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Number, E> {
+                    Ok(Number(None))
+                }
+                fn visit_seq<A: SeqAccess<'de>>(
+                    self,
+                    mut a: A,
+                ) -> std::result::Result<Number, A::Error> {
+                    while a.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(Number(None))
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut a: A,
+                ) -> std::result::Result<Number, A::Error> {
+                    while a.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(Number(None))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+    struct Slot(Option<(usize, usize)>);
+    impl<'de> Deserialize<'de> for Slot {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = Slot;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("an occurrence span")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(
+                    self,
+                    mut a: A,
+                ) -> std::result::Result<Slot, A::Error> {
+                    let x = a.next_element::<Number>()?.and_then(|n| n.0);
+                    let y = a.next_element::<Number>()?.and_then(|n| n.0);
+                    while a.next_element::<IgnoredAny>()?.is_some() {}
+                    Ok(Slot(x.zip(y)))
+                }
+                fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<Slot, E> {
+                    Ok(Slot(None))
+                }
+                fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Slot, E> {
+                    Ok(Slot(None))
+                }
+                fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Slot, E> {
+                    Ok(Slot(None))
+                }
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Slot, E> {
+                    Ok(Slot(None))
+                }
+                fn visit_str<E: serde::de::Error>(self, _: &str) -> std::result::Result<Slot, E> {
+                    Ok(Slot(None))
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Slot, E> {
+                    Ok(Slot(None))
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut a: A,
+                ) -> std::result::Result<Slot, A::Error> {
+                    while a.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                    Ok(Slot(None))
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+    struct Spans(Vec<Option<(usize, usize)>>);
+    impl<'de> Deserialize<'de> for Spans {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = Spans;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("an occurrence arena array")
+                }
+                fn visit_seq<A: SeqAccess<'de>>(
+                    self,
+                    mut a: A,
+                ) -> std::result::Result<Spans, A::Error> {
+                    let mut out = Vec::with_capacity(a.size_hint().unwrap_or(0));
+                    while let Some(slot) = a.next_element::<Slot>()? {
+                        out.push(slot.0)
+                    }
+                    Ok(Spans(out))
+                }
+            }
+            d.deserialize_seq(V)
+        }
+    }
+    serde_json::from_str::<Spans>(spans_json)
+        .map(|spans| spans.0)
+        .map_err(|error| StoreError::corrupt(format!("invalid occurrence arena JSON: {error}")))
+}
+
+pub(crate) fn load_occurrence_arena_byte_spans(
+    conn: &rusqlite::Connection,
+    blob_id: i64,
+) -> Result<Option<OccurrenceArenaByteSpans>> {
+    let json = conn
+        .prepare_cached(SOURCE_OCCURRENCE_ARENA_SPANS_JSON_SQL)?
+        .query_row([blob_id], |row| row.get::<_, String>(0))
+        .optional()?;
+    json.map(|json| decode_occurrence_arena_byte_spans(&json))
+        .transpose()
+}
+
+pub(crate) fn lookup_occurrence_byte_span(
+    spans: &[Option<(usize, usize)>],
+    occurrence_id: i64,
+    context: &str,
+) -> Result<(usize, usize)> {
+    usize::try_from(occurrence_id)
+        .ok()
+        .and_then(|index| spans.get(index).copied().flatten())
+        .ok_or_else(|| {
+            StoreError::corrupt(format!("invalid {context} occurrence id {occurrence_id}"))
+        })
+}
+
 #[doc(hidden)]
 pub mod declaration_read;
 mod declaration_visibility;
@@ -58,17 +230,26 @@ pub(in crate::analyzer) use import_read::read_source_imports;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod declaration_visibility_tests;
+
 #[cfg(test)]
 mod go_tests;
+pub use brokk_bifrost_store_api::source_storage as storage_contracts;
+
+pub mod java;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod java_constructor_tests;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod java_go_publication_tests;
+pub mod java_publication;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod java_tests;
+pub mod python;
+pub mod python_publication;
+pub mod ruby;
+pub mod ruby_publication;
 #[cfg(any(test, feature = "test-support"))]
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -1012,6 +1193,30 @@ fn encode_structural_facts(
                 .filter(|spelling| *spelling != CalleeSpelling::Written)
                 .map(|spelling| u32::from(spelling.code())),
         );
+        node_json.push(',');
+        push_json_optional(
+            &mut node_json,
+            node.secondary_kind.map(|kind| u32::from(kind.code())),
+        );
+        node_json.push(',');
+        if node.extra_names.is_empty() {
+            node_json.push_str("null");
+        } else {
+            node_json.push('[');
+            for (extra_index, &extra) in node.extra_names.iter().enumerate() {
+                let (extra_start, extra_end) = span_of(extra);
+                assert!(
+                    extra_start <= extra_end,
+                    "structural node extra name has an inverted span"
+                );
+                if extra_index > 0 {
+                    node_json.push(',');
+                }
+                write!(node_json, "{extra_start},{extra_end}")
+                    .expect("writing to a String cannot fail");
+            }
+            node_json.push(']');
+        }
         node_json.push(']');
     }
     node_json.push(']');
@@ -1292,7 +1497,11 @@ pub(super) fn insert_source_facts_tx(
     cancellation: &CancellationToken,
 ) -> Result<()> {
     check_cancelled(cancellation)?;
-    tx.execute("DELETE FROM surface_sets WHERE blob_id=?1", [blob_id])?;
+    // Every SourceFacts table, including those the language hooks write, is a
+    // child of the manifest inserted below as `building` in this transaction.
+    let _owner = super::sealed_families::Scope::new(tx, super::sealed_families::Owner::SourceFacts);
+    tx.prepare_cached("DELETE FROM surface_sets WHERE blob_id=?1")?
+        .execute([blob_id])?;
     // The seal no longer re-reads these rows (#3737). Every row count and id
     // below comes from the collection its insert loop iterates, and each
     // inline span comes from an arena lookup of the id written beside it, so
@@ -1302,14 +1511,15 @@ pub(super) fn insert_source_facts_tx(
     let (logical_rows, payload_bytes) =
         source_fact_cost(storage, facts, declaration_units, metadata_links);
     let imports = source_import_counts(facts);
-    tx.execute(
+    tx.prepare_cached(
         "INSERT INTO source_fact_manifests(
            blob_id, facts_version, source_bytes, occurrence_count,
            declaration_count, declaration_unit_count, node_count, role_count,
            occurrence_role_count, import_count, import_segment_count, import_scope_count,
            import_prefix_count, logical_rows, payload_bytes, metadata_bridge_count, native_bridge_count, publication_state
          ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, 'building')",
-        params![
+    )?
+    .execute(params![
             blob_id,
             SOURCE_FACTS_VERSION,
             source_bytes,
@@ -1327,7 +1537,7 @@ pub(super) fn insert_source_facts_tx(
             usize_to_i64(payload_bytes)?,
             usize_to_i64(metadata_links.len())?,
             usize_to_i64(facts.native_declaration_sources.len())?,
-        ],
+        ]
     )?;
 
     // Spans go inline beside the occurrence id wherever a statement reads one
@@ -1733,6 +1943,7 @@ mod roundtrip_properties {
                 } else {
                     NormalizedKind::StringLiteral
                 },
+                secondary_kind: (index == 2).then_some(NormalizedKind::Assignment),
                 boolean_value: None,
                 parenthesized: [Some(true), Some(false), None, None][index],
                 assignment_shape: None,
@@ -1751,6 +1962,11 @@ mod roundtrip_properties {
                 occurrence: id(0),
                 parent: None,
                 name: Some(id(1)),
+                extra_names: if index == 2 {
+                    vec![id(2)]
+                } else {
+                    Vec::new()
+                },
                 subtree_end: index as u32 + 1,
                 call_site: (index == 3).then(|| {
                     CallSiteFacts::of_coverage(
@@ -1931,20 +2147,67 @@ mod roundtrip_properties {
             .unwrap();
         assert_eq!(storage, ("blob".to_owned(), true, "array".to_owned()));
         let encoded: serde_json::Value = serde_json::from_str(&nodes).unwrap();
-        for node in encoded.as_array().unwrap() {
-            assert_eq!(node.as_array().unwrap().len(), 27);
+        for (index, node) in encoded.as_array().unwrap().iter().enumerate() {
+            assert_eq!(node.as_array().unwrap().len(), 29);
             // Position 26 is the callee spelling, absent for a written callee.
             assert!(node[26].is_null());
+            // Position 27 is the optional orthogonal secondary normalized kind.
+            if index == 2 {
+                assert_eq!(
+                    node[27],
+                    serde_json::json!(NormalizedKind::Assignment.code())
+                );
+                assert_eq!(node[28], serde_json::json!([20, 30]));
+            } else {
+                assert!(node[27].is_null());
+                assert!(node[28].is_null());
+            }
         }
         assert_eq!(encoded[0][24], serde_json::json!(["public", "final"]));
         assert_eq!(encoded[0][25], serde_json::json!("class"));
         assert!(encoded[1][24].is_null());
         assert!(encoded[1][25].is_null());
-        let nodes = decode_structural_nodes(&nodes).unwrap();
-        let attributes = nodes[0].declaration_attributes.as_ref().unwrap();
+        let decoded_nodes = decode_structural_nodes(&nodes).unwrap();
+        let attributes = decoded_nodes[0].declaration_attributes.as_ref().unwrap();
         assert_eq!(attributes.modifiers, ["public", "final"]);
         assert_eq!(attributes.type_kind.as_deref(), Some("class"));
-        assert!(nodes[1].declaration_attributes.is_none());
+        assert!(decoded_nodes[1].declaration_attributes.is_none());
+        assert_eq!(
+            decoded_nodes
+                .iter()
+                .map(|node| node.secondary_kind)
+                .collect::<Vec<_>>(),
+            vec![None, None, Some(NormalizedKind::Assignment.code()), None]
+        );
+        assert_eq!(
+            decoded_nodes
+                .iter()
+                .map(|node| node.extra_names.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Vec::new(),
+                Vec::new(),
+                vec![crate::analyzer::store::PersistedSpan { start: 20, end: 30 }],
+                Vec::new(),
+            ]
+        );
+        // A node array without trailing slot 28 reads as having no extra names.
+        let mut without_extra_slot = encoded.clone();
+        for node in without_extra_slot.as_array_mut().unwrap() {
+            node.as_array_mut().unwrap().pop();
+            assert_eq!(node.as_array().unwrap().len(), 28);
+        }
+        let legacy_decoded =
+            decode_structural_nodes(&serde_json::to_string(&without_extra_slot).unwrap()).unwrap();
+        assert!(
+            legacy_decoded
+                .iter()
+                .all(|node| node.extra_names.is_empty())
+        );
+        let mut odd_extra = encoded.clone();
+        odd_extra[0][28] = serde_json::json!([1]);
+        assert!(decode_structural_nodes(&serde_json::to_string(&odd_extra).unwrap()).is_err());
+        let nodes = decoded_nodes;
         assert_eq!(
             nodes
                 .iter()
@@ -2050,5 +2313,55 @@ mod roundtrip_properties {
             read().unwrap_err().kind(),
             super::super::StoreErrorKind::Corrupt
         );
+    }
+}
+
+#[cfg(test)]
+mod occurrence_arena_decoder_tests {
+    use super::{
+        decode_occurrence_arena_byte_spans, load_occurrence_arena_byte_spans,
+        lookup_occurrence_byte_span,
+    };
+
+    #[test]
+    fn occurrence_arena_stream_decoder_handles_valid_and_malformed_slots() {
+        assert_eq!(decode_occurrence_arena_byte_spans("[]").unwrap(), vec![]);
+        let spans =
+            decode_occurrence_arena_byte_spans("[[1,4,99],[8,13],null,[\"bad\",2],[3]]").unwrap();
+        assert_eq!(spans, vec![Some((1, 4)), Some((8, 13)), None, None, None]);
+        assert_eq!(
+            lookup_occurrence_byte_span(&spans, 0, "test").unwrap(),
+            (1, 4)
+        );
+        assert!(lookup_occurrence_byte_span(&spans, 2, "test").is_err());
+        assert!(lookup_occurrence_byte_span(&spans, -1, "test").is_err());
+        assert!(lookup_occurrence_byte_span(&spans, 8, "test").is_err());
+        assert!(decode_occurrence_arena_byte_spans("{").is_err());
+        assert!(decode_occurrence_arena_byte_spans("{}").is_err());
+    }
+
+    #[test]
+    fn occurrence_arena_loader_is_blob_scoped_and_optional() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE source_occurrence_arenas(blob_id INTEGER PRIMARY KEY, spans BLOB NOT NULL);").unwrap();
+        conn.execute(
+            "INSERT INTO source_occurrence_arenas VALUES(1, jsonb(?1))",
+            ["[[2,5]]"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO source_occurrence_arenas VALUES(2, jsonb(?1))",
+            ["[[7,9]]"],
+        )
+        .unwrap();
+        assert_eq!(
+            load_occurrence_arena_byte_spans(&conn, 1).unwrap(),
+            Some(vec![Some((2, 5))])
+        );
+        assert_eq!(
+            load_occurrence_arena_byte_spans(&conn, 2).unwrap(),
+            Some(vec![Some((7, 9))])
+        );
+        assert_eq!(load_occurrence_arena_byte_spans(&conn, 3).unwrap(), None);
     }
 }

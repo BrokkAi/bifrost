@@ -65,7 +65,7 @@ impl WalkCompletionReceipt for CompletionReceipt {
 
 /// Inspect an existing matching frame. Opening a new reader cannot authorize
 /// an old receipt, even when the selected source snapshot happens to match.
-fn with_live_binding<T>(
+pub(super) fn with_live_binding<T>(
     analyzer: &RustAnalyzer,
     read: impl FnOnce(&ReaderBinding) -> Option<T>,
 ) -> Option<T> {
@@ -169,7 +169,7 @@ mod tests {
     use super::*;
     use brokk_bifrost_analysis::analyzer::capture_query_reads;
     use brokk_bifrost_analysis::analyzer::i_analyzer::{QueryLookupProvenance, QueryReadReceipt};
-    use brokk_bifrost_core::analyzer::model::{Language, ProjectFile};
+    use brokk_bifrost_core::analyzer::model::Language;
     use brokk_bifrost_core::analyzer::query_token::QueryScope;
     use brokk_bifrost_rust::graph_support::with_usage_read_frame;
     use brokk_bifrost_rust::usage_walks::{RustUsageWalks, Walked};
@@ -201,19 +201,6 @@ mod tests {
         causes.sort();
         causes.dedup();
         causes
-    }
-
-    /// Whether a returned cause names `file`. A gap payload embeds the `Debug`
-    /// of the host-normalized relative path, so the needle must use the same
-    /// rendering: a literal `src/a.rs` only matches where `/` is the separator.
-    fn cause_names_file(reasons: &[QueryReadIncomplete], file: &ProjectFile) -> bool {
-        let needle = format!("{:?}", file.rel_path());
-        reasons.iter().any(|cause| {
-            matches!(
-                cause.base_cause(),
-                QueryReadIncomplete::SemanticEvidenceGap(text) if text.contains(needle.as_str())
-            )
-        })
     }
 
     #[test]
@@ -810,8 +797,16 @@ mod tests {
         }
         // Remove an actually returned placement cause. Both broad bits and
         // every source byte remain unchanged; the B placement stays undecided.
+        let has_placement_gap = |reasons: &[QueryReadIncomplete], path| {
+            let expected =
+                super::super::route_kinds::inactive_placement_gap_text(&project.file(path));
+            reasons.iter().any(|cause| {
+                matches!(cause.base_cause(), QueryReadIncomplete::SemanticEvidenceGap(text)
+                    if text.as_ref() == expected)
+            })
+        };
         assert!(
-            cause_names_file(&reasons, &project.file("src/a.rs")),
+            has_placement_gap(&reasons, "src/a.rs"),
             "the returned causes must name the A placement: {reasons:#?}"
         );
         let open_units: usize = store.execute_selection_publication(|conn| {
@@ -844,13 +839,15 @@ mod tests {
             answer.unwrap()
         });
         assert_ne!(changed.1, reasons, "an actual returned cause changed");
+        // A can still carry open ownership while its aggregate routes are
+        // incomplete. Only the deleted inactive-placement cause disappears.
         assert!(
-            !cause_names_file(&changed.1, &project.file("src/a.rs")),
+            !has_placement_gap(&changed.1, "src/a.rs"),
             "the removed A placement cause must be absent: {:#?}",
             changed.1
         );
         assert!(
-            cause_names_file(&changed.1, &project.file("src/b.rs")),
+            has_placement_gap(&changed.1, "src/b.rs"),
             "the B placement cause must remain: {:#?}",
             changed.1
         );

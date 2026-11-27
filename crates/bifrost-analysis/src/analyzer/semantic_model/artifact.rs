@@ -4,6 +4,22 @@ pub use brokk_bifrost_semantic::analyzer::semantic_model::artifact::*;
 pub(crate) mod tests {
     use super::*;
 
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14415: newer manifest fields were falsely classified as corrupt before version checking"
+    )]
+    fn unsupported_manifest_shape_remains_operational() {
+        let bytes = br#"{"schema_version":4294967295,"newer_field":{"value":true}}"#;
+        let error = decode_manifest(bytes, &DecodeLimits::default()).unwrap_err();
+        assert!(matches!(error, ArtifactError::UnsupportedVersion(u32::MAX)));
+        assert!(matches!(
+            crate::analyzer::semantic_model::catalog::CatalogError::artifact(error),
+            crate::analyzer::semantic_model::catalog::CatalogError::Decode(
+                ArtifactError::UnsupportedVersion(u32::MAX)
+            )
+        ));
+    }
+
     use brokk_bifrost_analysis::analyzer::semantic_model::model::AnonymousCallableIdentity;
 
     use brokk_bifrost_analysis::analyzer::semantic_model::artifact::ArtifactEncoding;
@@ -266,12 +282,10 @@ pub(crate) mod tests {
         let mut unknown_schema = manifest_json.clone();
         unknown_schema["schema_version"] = serde_json::json!(unsupported_schema_version);
         let unknown_schema_bytes = canonical_json(&unknown_schema).unwrap();
-        assert_eq!(
+        assert!(matches!(
             decode_manifest(&unknown_schema_bytes, &DecodeLimits::default()),
-            Err(ArtifactError::UnsupportedVersion(
-                unsupported_schema_version
-            ))
-        );
+            Err(ArtifactError::UnsupportedVersion(version)) if version == unsupported_schema_version
+        ));
 
         let mut missing_legacy = authored.clone();
         missing_legacy.schema_version = 7;
@@ -2386,10 +2400,10 @@ pub(crate) mod tests {
         descriptor.content_sha256 = content_digest(&raw);
         descriptor.stored_sha256 = content_digest(&raw);
 
-        assert_eq!(
+        assert!(matches!(
             decode_shard(&descriptor, &raw, &DecodeLimits::default()).unwrap_err(),
             ArtifactError::NonCanonical
-        );
+        ));
     }
 
     #[test]
@@ -2401,13 +2415,16 @@ pub(crate) mod tests {
         stored.extend_from_slice(b"trailing");
         let descriptor = descriptor_for_test(raw, &stored, raw.len() as u64);
 
-        assert_eq!(
+        assert!(matches!(
             decode_shard(&descriptor, &stored, &DecodeLimits::default()).unwrap_err(),
             ArtifactError::TrailingCompressedData
-        );
+        ));
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14415: verified excessive inflation was mistaken for a retryable decode budget refusal"
+    )]
     fn shard_decoder_stops_excessive_expansion_at_declared_size() {
         let raw = vec![0u8; 4096];
         let mut encoder = DeflateEncoder::new(Vec::new(), Compression::new(6));
@@ -2415,10 +2432,32 @@ pub(crate) mod tests {
         let stored = encoder.finish().unwrap();
         let descriptor = descriptor_for_test(&raw, &stored, 32);
 
-        assert_eq!(
-            decode_shard(&descriptor, &stored, &DecodeLimits::default()).unwrap_err(),
+        let error = decode_shard(&descriptor, &stored, &DecodeLimits::default()).unwrap_err();
+        assert!(matches!(
+            error,
+            ArtifactError::DeclaredRawSizeExceeded {
+                expected: 32,
+                observed_at_least: 33
+            }
+        ));
+        assert!(matches!(
+            crate::analyzer::semantic_model::catalog::CatalogError::artifact(error),
+            crate::analyzer::semantic_model::catalog::CatalogError::ContentDefect(_)
+        ));
+        let descriptor = descriptor_for_test(&raw, &stored, raw.len() as u64);
+        let limits = DecodeLimits {
+            max_raw_shard_bytes: raw.len() - 1,
+            ..DecodeLimits::default()
+        };
+        let error = decode_shard(&descriptor, &stored, &limits).unwrap_err();
+        assert!(matches!(
+            error,
             ArtifactError::LimitExceeded("raw shard byte limit")
-        );
+        ));
+        assert!(matches!(
+            crate::analyzer::semantic_model::catalog::CatalogError::artifact(error),
+            crate::analyzer::semantic_model::catalog::CatalogError::Decode(_)
+        ));
     }
 
     #[test]
@@ -2432,19 +2471,19 @@ pub(crate) mod tests {
         let mut tampered = compiled.manifest.clone();
         tampered.provenance.source = "https://mirror.example/widget.jar".to_owned();
         let bytes = canonical_json(&tampered).unwrap();
-        assert_eq!(
+        assert!(matches!(
             decode_manifest(&bytes, &DecodeLimits::default()).unwrap_err(),
             ArtifactError::DigestMismatch("manifest content")
-        );
+        ));
 
         let limits = DecodeLimits {
             max_total_records: 2,
             ..DecodeLimits::default()
         };
-        assert_eq!(
+        assert!(matches!(
             decode_manifest(&compiled.manifest_bytes, &limits).unwrap_err(),
             ArtifactError::LimitExceeded("total record limit")
-        );
+        ));
     }
 
     #[test]
@@ -2687,10 +2726,10 @@ pub(crate) mod tests {
         std::sync::Arc::make_mut(&mut types[0]).aliases.reverse();
         let (descriptor, raw) = rehash_raw_descriptor(&artifact.descriptor, &wire);
 
-        assert_eq!(
+        assert!(matches!(
             decode_shard(&descriptor, &raw, &DecodeLimits::default()).unwrap_err(),
             ArtifactError::NonCanonical
-        );
+        ));
     }
 
     #[test]

@@ -37,7 +37,8 @@ use super::loading::{
     load_endpoint_closure, read_rqlp_document, resolve_parsed_selector,
 };
 use super::locator::{
-    LocatorResolution, resolve_policy_definition_locators, resolve_selector_locators,
+    LocatorResolution, RegistrationLocatorMemo, resolve_policy_definition_locators,
+    resolve_selector_locators,
 };
 use super::resolved::*;
 use super::source::{
@@ -432,7 +433,7 @@ impl PolicyRegistry {
         self.finish_policy_registration(
             parsed,
             document.source().as_bytes(),
-            LocatorResolution::Analyzer(analyzer),
+            LocatorResolution::analyzer_only(analyzer),
         )
     }
 
@@ -454,7 +455,24 @@ impl PolicyRegistry {
         analyzer: &dyn IAnalyzer,
     ) -> Result<&LoadedPolicy, PolicyRegistryError> {
         let parsed = validate_and_parse_policy_source(identity, bytes)?;
-        self.finish_policy_registration(parsed, bytes, LocatorResolution::Analyzer(analyzer))
+        self.finish_policy_registration(parsed, bytes, LocatorResolution::analyzer_only(analyzer))
+    }
+
+    /// Register one policy within a single-request registration batch, sharing
+    /// a request-scoped locator memo that is dropped when the batch ends.
+    pub(crate) fn register_policy_bytes_with_analyzer_and_memo(
+        &mut self,
+        identity: PolicySourceIdentity,
+        bytes: &[u8],
+        analyzer: &dyn IAnalyzer,
+        memo: &RegistrationLocatorMemo,
+    ) -> Result<&LoadedPolicy, PolicyRegistryError> {
+        let parsed = validate_and_parse_policy_source(identity, bytes)?;
+        self.finish_policy_registration(
+            parsed,
+            bytes,
+            LocatorResolution::analyzer_with_memo(analyzer, memo),
+        )
     }
 
     /// Register one built-in-style policy before any workspace model exists.
@@ -513,7 +531,7 @@ impl PolicyRegistry {
         analyzer: &dyn IAnalyzer,
     ) -> Result<&LoadedEndpoint, PolicyRegistryError> {
         let parsed = validate_and_parse_policy_source(identity, bytes)?;
-        self.finish_endpoint_registration(parsed, bytes, LocatorResolution::Analyzer(analyzer))
+        self.finish_endpoint_registration(parsed, bytes, LocatorResolution::analyzer_only(analyzer))
     }
 
     pub fn policies(&self) -> impl ExactSizeIterator<Item = &LoadedPolicy> {
@@ -945,9 +963,10 @@ impl PolicyRegistry {
         }
         // An unavailable sink must not disable its siblings. If there are no
         // runnable sink entries at all, retain the existing not_run contract.
-        if let (Some(spec), Some(analyzer)) = (&resolved_taint, locators.analyzer()) {
+        if let (Some(spec), Some(_analyzer)) = (&resolved_taint, locators.analyzer()) {
             let mut first_error = None;
             let mut runnable = false;
+            let sink_locators = locators.non_endpoint();
             for sink in &spec.sinks {
                 let selector = fixed_selectors
                     .get(&sink.definition.selector_path)
@@ -957,7 +976,7 @@ impl PolicyRegistry {
                 match super::locator::resolve_query_locators(
                     &mut query,
                     &mut Vec::new(),
-                    LocatorResolution::Analyzer(analyzer),
+                    sink_locators,
                 ) {
                     Ok(()) => runnable = true,
                     Err(error) => {

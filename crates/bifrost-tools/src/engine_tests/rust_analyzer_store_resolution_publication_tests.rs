@@ -287,7 +287,7 @@ mod rust_departing_root_tests {
         );
         store
             .conn
-            .execute(|conn| conn.execute("DELETE FROM workspace_revisions", []))
+            .execute_fixture(|conn| conn.execute("DELETE FROM workspace_revisions", []))
             .unwrap();
         assert!(matches!(
             store
@@ -303,6 +303,167 @@ mod rust_departing_root_tests {
             )
         ));
         assert!(roots(&store).is_empty());
+    }
+
+    /// A head for `snapshot`: the real collector retires every revision that is
+    /// neither a head nor leased (#13570), and these tests collect.
+    fn head_of(store: &AnalyzerStore, snapshot: &WorkspaceSnapshotId) {
+        let snapshot = snapshot.clone();
+        store
+            .conn
+            .execute(move |conn| {
+                conn.execute(
+                    "INSERT OR REPLACE INTO workspace_heads(workspace_id, lang, generation, revision) VALUES(?1,?2,?3,?4)",
+                    params![
+                        snapshot.workspace_id.as_str(),
+                        snapshot.lang,
+                        snapshot.generation.0,
+                        snapshot.revision
+                    ],
+                )
+            })
+            .unwrap();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "b9c49184fcb4: a current-head route fence reported committed historical overlay content as stale"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "43a16f0617ff: a retained-owner repair stranded the current head's withdrawn Rust summaries"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: read persisted summary availability for the selected head"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "407049bd0e5a: retry after a committed repair and failed reconcile stranded head summaries"
+    )]
+    fn historical_rust_overlay_content_publishes_after_newer_head_reconciles() {
+        use brokk_bifrost_analysis::analyzer::store::{
+            RustListingInput, WorkspaceFileRow, WorkspaceSnapshots,
+            rust_crates::{derivation_identity, rust_package_route_publication_exists},
+            rust_source_listing_derivation_identity,
+            rust_unit_summaries::{RustUnitAvailability, rust_file_unit_availability},
+        };
+
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let generation = store
+            .ensure_language_epoch_value("rust", "historical-overlay")
+            .unwrap();
+        store
+            .ensure_resolution_producer_epoch("rust", Language::Rust)
+            .unwrap();
+        let workspace = WorkspaceId("a".repeat(64));
+        let first = store
+            .sync_workspace_inputs_for_workspace(
+                &workspace,
+                "rust",
+                generation,
+                &[WorkspaceFileRow {
+                    rel_path: HOST.into(),
+                    blob_oid: oid(SOURCE.as_bytes()),
+                    decision: None,
+                }],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+        store
+            .ensure_prepared_resolution_epochs(&[prepared(&first)])
+            .unwrap();
+
+        persist_one(&store, prepared(&first));
+        let incarnation = store
+            .capture_workspace_projection_incarnation(&first)
+            .unwrap();
+        let head = store
+            .publish_rust_source_listing(
+                &first,
+                incarnation,
+                RustListingInput::new(rust_source_listing_derivation_identity(), Vec::new()),
+                Default::default(),
+            )
+            .unwrap();
+        assert_eq!(head.revision, first.revision + 1);
+        store.reconcile_rust_crates(&head).unwrap();
+        let assert_head_summary = || {
+            let snapshots = WorkspaceSnapshots::from_iter([("rust".into(), head.clone())]);
+            let conn = store.read_conn_for_workspace(&snapshots).unwrap();
+            let availability = rust_file_unit_availability(&conn, &head, HOST).unwrap();
+            assert!(!availability.is_empty());
+            assert!(
+                availability
+                    .iter()
+                    .all(|(_, state)| matches!(state, RustUnitAvailability::Published { .. }))
+            );
+        };
+        assert_head_summary();
+        let old_owner = first.clone();
+        let newer_head = head.clone();
+        let assert_receipts = move |conn: &rusqlite::Connection| {
+            let producer = derivation_identity();
+            assert!(!rust_package_route_publication_exists(conn, &old_owner, &producer).unwrap());
+            assert!(rust_package_route_publication_exists(conn, &newer_head, &producer).unwrap());
+        };
+        let assert_before = assert_receipts.clone();
+        store.conn.execute(move |conn| assert_before(conn));
+
+        // A damaged canonical publication requires replacement, which
+        // withdraws summary versions even when it reuses the blob row ID.
+        store.conn.execute_fixture(|conn| {
+            assert_eq!(conn.execute(
+                "UPDATE blob_meta SET is_complete=0 WHERE blob_id IN (SELECT id FROM blobs WHERE lang='rust' AND blob_oid=?1)",
+                [oid(SOURCE.as_bytes()).to_string()],
+            ).unwrap(), 1);
+        });
+        store
+            .conn
+            .execute_fixture(|conn| {
+                conn.execute_batch(
+            "CREATE TRIGGER block_head_summary BEFORE INSERT ON resolution_unit_summary_versions
+             BEGIN SELECT RAISE(ABORT, 'blocked head summary'); END;",
+        )
+            })
+            .unwrap();
+        let failure = store
+            .publish_selected_parsed_content(
+                &first,
+                HOST,
+                prepared(&first),
+                &CancellationToken::default(),
+            )
+            .unwrap_err();
+        assert!(
+            failure.to_string().contains("blocked head summary"),
+            "{failure:?}"
+        );
+        assert_eq!(
+            roots(&store),
+            [(workspace.as_str().to_owned(), first.revision)]
+        );
+        store.conn.execute_fixture(|conn| {
+            let live: i64 = conn.query_row(
+                "SELECT count(*) FROM resolution_unit_summary_versions WHERE lang='rust' AND valid_until IS NULL",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(live, 0);
+            conn.execute_batch("DROP TRIGGER block_head_summary").unwrap();
+        });
+        let content = publish(&store, &first);
+        assert_eq!(content.witness().owner(), &first);
+        assert_eq!(
+            roots(&store),
+            [(workspace.as_str().to_owned(), first.revision)]
+        );
+        store.conn.execute(move |conn| assert_receipts(conn));
+        assert_head_summary();
     }
 
     #[test]
@@ -332,7 +493,7 @@ mod rust_departing_root_tests {
             .conn
             .execute(move |conn| {
                 conn.execute(
-                    "INSERT INTO workspace_revisions VALUES(?1,?2,?3,?4)",
+                    "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1,?2,?3,?4)",
                     params![
                         later_writer.workspace_id.as_str(),
                         later_writer.lang,
@@ -374,7 +535,9 @@ mod rust_departing_root_tests {
         );
         store
             .conn
-            .execute(|conn| conn.execute("DELETE FROM workspace_revisions WHERE revision=1", []))
+            .execute_fixture(|conn| {
+                conn.execute("DELETE FROM workspace_revisions WHERE revision=1", [])
+            })
             .unwrap();
         assert_eq!(
             roots(&store),
@@ -390,7 +553,7 @@ mod rust_departing_root_tests {
         );
         store
             .conn
-            .execute(|conn| conn.execute("DELETE FROM workspace_revisions", []))
+            .execute_fixture(|conn| conn.execute("DELETE FROM workspace_revisions", []))
             .unwrap();
         assert_eq!(
             brokk_bifrost_analysis::analyzer::store::collect_ephemeral_candidates_for_test(
@@ -405,45 +568,68 @@ mod rust_departing_root_tests {
     #[test]
     fn migrated_structural_trait_impl_manifest_refuses_old_producer_at_admission() {
         let store = AnalyzerStore::open_ephemeral().unwrap();
-        store.conn.execute(|conn| {
-            *conn = brokk_bifrost_core::cache_db::test_connection_before_structural_trait_impls();
-            // Production opens every store through migrate() before any purge
-            // runs (cache_db.rs open_unified_connection), so the generation
-            // purge may name post-0517 tables. This test deliberately holds an
-            // old schema while the epoch is created; stand in for the one
-            // table the purge reads and drop it before the real migration.
-            conn.execute_batch("CREATE TABLE rust_package_route_versions(generation INTEGER)")
-                .unwrap();
-        });
-        let snapshot = owner(&store, 'f');
-        let generation = snapshot.generation.0;
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId("f".repeat(64)),
+            lang: "rust".into(),
+            generation: GenerationId::BOOTSTRAP,
+            revision: 1,
+        };
         let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(oid(SOURCE.as_bytes()), "rust");
         let content_oid = key.oid.to_string();
+        let captured = snapshot.clone();
         store.conn.execute(move |conn| {
-            conn.execute(
-                "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'rust', ?2)",
-                params![content_oid, generation],
-            )
-            .unwrap();
-            let blob = conn.last_insert_rowid();
-            conn.execute(
-                "INSERT INTO resolution_fragment_interiors(
+            let mut legacy =
+                brokk_bifrost_core::cache_db::test_connection_before_structural_trait_impls();
+            // Seed the input as an old writer would have recorded it. Current
+            // store operations start only after the full migration.
+            legacy
+                .execute(
+                    "INSERT INTO analysis_epochs(lang, epoch, generation)
+                 VALUES('rust', 'publication-test-v1', ?1)",
+                    [captured.generation.get()],
+                )
+                .unwrap();
+            legacy
+                .execute(
+                    "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision)
+                 VALUES(?1, 'rust', ?2, ?3)",
+                    params![
+                        captured.workspace_id.as_str(),
+                        captured.generation.get(),
+                        captured.revision
+                    ],
+                )
+                .unwrap();
+            legacy
+                .execute(
+                    "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'rust', ?2)",
+                    params![content_oid, captured.generation.get()],
+                )
+                .unwrap();
+            let blob = legacy.last_insert_rowid();
+            legacy
+                .execute(
+                    "INSERT INTO resolution_fragment_interiors(
                     blob_id, lang, semantic_language, producer_epoch, interior_digest,
                     expected_semantic_site_count, logical_rows, payload_bytes, publication_state
                  ) VALUES(?1, 'rust', 'rust', ?2, zeroblob(32), 0, 1, 0, 'complete')",
-                params![
-                    blob,
-                    brokk_bifrost_core::lever_tokens::lever_label_before_last_token(
-                        "resolution-bundle-rust",
-                        include_str!("../../../bifrost-store/levers/resolution-bundle-rust.tokens"),
-                    )
-                ],
-            )
-            .unwrap();
-            conn.execute_batch("DROP TABLE rust_package_route_versions")
+                    params![
+                        blob,
+                        brokk_bifrost_core::lever_tokens::lever_label_before_last_token(
+                            "resolution-bundle-rust",
+                            include_str!(
+                                "../../../bifrost-store/levers/resolution-bundle-rust.tokens"
+                            ),
+                        )
+                    ],
+                )
                 .unwrap();
-            brokk_bifrost_core::cache_db::migrate(conn).unwrap();
+            brokk_bifrost_core::cache_db::migrate(&mut legacy).unwrap();
+            *conn = legacy;
         });
+        store
+            .ensure_resolution_producer_epoch("rust", Language::Rust)
+            .unwrap();
         assert!(matches!(
             store
                 .admit_cached_selected_content(
@@ -867,6 +1053,7 @@ mod rust_departing_root_tests {
         let repo = brokk_bifrost_core::gitblob::test_repo::init_repo(temp.path());
         let publisher = Arc::new(AnalyzerStore::open_persistent(&path).unwrap());
         let snapshot = owner(&publisher, '4');
+        head_of(&publisher, &snapshot);
         let witness = publish(&publisher, &snapshot).into_parts().0;
         publisher
             .conn
@@ -936,6 +1123,7 @@ mod rust_departing_root_tests {
         // acquired the lock. A zero-timeout independent connection observes
         // SQLITE_BUSY; retry through the product publisher succeeds after GC.
         let retry_snapshot = owner(&publisher, '6');
+        head_of(&publisher, &retry_snapshot);
         let during_snapshot = retry_snapshot.clone();
         let during_path = path.clone();
         let attempted = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -985,6 +1173,7 @@ mod rust_departing_root_tests {
         let db = gitblob::cache_db_path(&workspace);
         let store = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
         let snapshot = owner(&store, '5');
+        head_of(&store, &snapshot);
         let witness = publish(&store, &snapshot).into_parts().0;
         store
             .conn
@@ -1278,7 +1467,7 @@ mod rust_departing_root_tests {
         let fq_segments: usize=tx.query_row("SELECT count(*) FROM code_unit_fq_segments WHERE blob_id=?1",[blob_id],|row|row.get(0)).unwrap();
         eprintln!("RP Rust projection previously omitted FQ segments={fq_segments}");
         assert_eq!(fq_segments,2,"the actual stored family explains stale460 versus deletion462");
-        let stale: usize=tx.query_row(stale_generation_blob_costs_sql(),[],|row|row.get(3)).unwrap();
+        let stale: usize=tx.query_row(&stale_generation_blob_costs_sql(&tx).unwrap(),[],|row|row.get(3)).unwrap();
         let before=counted_logical_store_rows(&tx,&tables);
         tx.execute("DELETE FROM blobs WHERE id=?1",[blob_id]).unwrap();
         let deleted=before-counted_logical_store_rows(&tx,&tables);

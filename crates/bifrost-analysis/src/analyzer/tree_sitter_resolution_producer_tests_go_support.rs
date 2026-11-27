@@ -20,15 +20,15 @@ pub mod go_extraction_support_0 {
         reference_name: &str,
         target_name: &str,
     ) {
-        use crate::analyzer::resolution::{
-            LoweredSemanticRole, ResolutionCompletion, SelectedSemanticLocator,
-        };
+        use crate::analyzer::resolution::{LoweredSemanticRole, SelectedSemanticLocator};
         use crate::analyzer::store::resolution_operation::{
-            SelectedResolutionContextMetrics, SelectedResolutionLocated,
-            SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
-            SelectedResolutionOperationOutcome,
+            SelectedResolutionContextMetrics, SelectedResolutionOperationInput,
+            SelectedResolutionOperationOpenOutcome,
         };
         use brokk_bifrost_core::analyzer::resolution_facts::ResolutionIdentifierRole;
+        use brokk_bifrost_store_api::resolution::ResolutionCompletion;
+        use brokk_bifrost_store_api::selection::SelectedResolutionLocated;
+        use brokk_bifrost_store_api::selection::SelectedResolutionOperationOutcome;
         let language = adapter.language();
         let storage = language.config_label();
         let fixture = InlineTestProject::with_language(language)
@@ -60,7 +60,7 @@ pub mod go_extraction_support_0 {
         // Exercise publication after eviction, not just the in-memory producer.
         analyzer.source_snapshot_file_states = Arc::new(map_with_capacity(0));
         analyzer.query_file_state_snapshot.store(None);
-        analyzer.transient_file_states.lock().unwrap().clear();
+        analyzer.clear_transient_file_states_for_test();
         analyzer
             .query_read_cache_lock()
             .file_states
@@ -161,17 +161,17 @@ pub mod go_extraction_support_0 {
         source: &str,
         after_open: impl FnOnce(),
     ) {
-        use crate::analyzer::resolution::{
-            LoweredSemanticRole, ResolutionCompletion, SelectedSemanticLocator,
-        };
+        use crate::analyzer::resolution::{LoweredSemanticRole, SelectedSemanticLocator};
         use crate::analyzer::store::resolution_operation::{
             SelectedNativeDefinition, SelectedNativeDefinitions, SelectedResolutionContextMetrics,
-            SelectedResolutionLocated, SelectedResolutionOperationInput,
-            SelectedResolutionOperationOpenOutcome, SelectedResolutionOperationOutcome,
+            SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
         };
         use crate::analyzer::usages::get_definition::BoundedResolution;
         use brokk_bifrost_core::analyzer::resolution_facts::ResolutionIdentifierRole;
         use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
+        use brokk_bifrost_store_api::resolution::ResolutionCompletion;
+        use brokk_bifrost_store_api::selection::SelectedResolutionLocated;
+        use brokk_bifrost_store_api::selection::SelectedResolutionOperationOutcome;
 
         let file = fixture.file(path);
         let language = adapter.language();
@@ -318,14 +318,16 @@ pub mod go_extraction_support_0 {
         path: &str,
         source: &str,
     ) -> crate::analyzer::store::resolution_operation::SelectedNativeReferenceTypes {
-        use crate::analyzer::resolution::{ResolutionCompletion, SelectedSemanticLocator};
+        use crate::analyzer::resolution::SelectedSemanticLocator;
         use crate::analyzer::store::resolution_operation::{
-            SelectedResolutionContextMetrics, SelectedResolutionLocated,
-            SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
-            SelectedResolutionOperationOutcome,
+            SelectedResolutionContextMetrics, SelectedResolutionOperationInput,
+            SelectedResolutionOperationOpenOutcome,
         };
         use crate::analyzer::usages::get_definition::BoundedResolution;
         use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
+        use brokk_bifrost_store_api::resolution::ResolutionCompletion;
+        use brokk_bifrost_store_api::selection::SelectedResolutionLocated;
+        use brokk_bifrost_store_api::selection::SelectedResolutionOperationOutcome;
         let language = adapter.language();
         let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), adapter);
         let snapshots = analyzer.selected_workspace_snapshots();

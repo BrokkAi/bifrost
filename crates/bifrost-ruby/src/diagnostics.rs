@@ -184,12 +184,25 @@ pub fn collect_ruby_semantic_diagnostics<A: MemoAttribution>(
     }
 
     let semantic = RubySemanticIndex::build_for_lookup(graph, ruby);
-    let Some(mut visible_files) =
-        semantic.visible_files_from_bounded(file, MAX_RUBY_DIAGNOSTIC_VISIBLE_FILES)
-    else {
+    let visible = semantic.visible_files_from_bounded(file, MAX_RUBY_DIAGNOSTIC_VISIBLE_FILES);
+    if !visible.rows.complete {
         report.push_incomplete(None, vec![SemanticDiagnosticIncompleteReason::Truncated]);
         return report;
-    };
+    }
+    if visible.partial {
+        // A file behind the unindexed target can declare any name this pass
+        // would report as missing, so no name in the file is judged.
+        report.push_incomplete(
+            None,
+            vec![
+                SemanticDiagnosticIncompleteReason::CanonicalFactsUnavailable {
+                    detail: "a Ruby require target is outside the indexed workspace".to_owned(),
+                },
+            ],
+        );
+        return report;
+    }
+    let mut visible_files: HashSet<ProjectFile> = visible.rows.rows.into_iter().collect();
     // Zeitwerk widens what the file can see rather than blinding the pass: the
     // autoloaded tree is visible to every consumer, so its declarations resolve.
     // What it also does is let the *file tree* define a constant this pass never

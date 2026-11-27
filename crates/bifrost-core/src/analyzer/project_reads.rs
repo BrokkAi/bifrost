@@ -70,26 +70,31 @@ pub fn workspace_analyzer_languages_digest(
     hash.finish()
 }
 
-/// The physical kind, following symlinks exactly as Path::is_file/exists do.
+/// The physical kind of a workspace path, resolved beneath the workspace
+/// root: links that stay inside are followed, and a path that would leave the
+/// workspace is `Refused` (see [`crate::contained_read`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspacePathKind {
     Absent,
     File,
     Directory,
     Other,
+    Refused,
 }
 
-pub fn workspace_path_kind(path: &std::path::Path) -> WorkspacePathKind {
-    match std::fs::metadata(path) {
+pub fn workspace_path_kind(
+    root: &std::path::Path,
+    rel_path: &std::path::Path,
+) -> WorkspacePathKind {
+    match crate::contained_read::metadata(root, rel_path) {
         Ok(metadata) if metadata.is_file() => WorkspacePathKind::File,
         Ok(metadata) if metadata.is_dir() => WorkspacePathKind::Directory,
         Ok(_) => WorkspacePathKind::Other,
+        Err(error) if crate::contained_read::refusal(&error).is_some() => {
+            WorkspacePathKind::Refused
+        }
         Err(_) => WorkspacePathKind::Absent,
     }
-}
-
-pub fn workspace_path_kind_digest(path: &std::path::Path) -> [u8; 32] {
-    observed_path_kind_digest(workspace_path_kind(path))
 }
 
 pub fn observed_path_kind_digest(kind: WorkspacePathKind) -> [u8; 32] {
@@ -98,6 +103,7 @@ pub fn observed_path_kind_digest(kind: WorkspacePathKind) -> [u8; 32] {
         WorkspacePathKind::File => "file",
         WorkspacePathKind::Directory => "directory",
         WorkspacePathKind::Other => "other",
+        WorkspacePathKind::Refused => "refused",
     };
     let mut hash = super::canonical_hash::CanonicalHasher::new(b"bifrost-workspace-path-kind:v1");
     hash.field("kind", kind.as_bytes());
@@ -161,11 +167,12 @@ pub fn publish_directory(exists: bool) {
 }
 
 /// Observe a physical path once within the current getter, including delegates.
-pub fn observed_path_kind(path: &std::path::Path) -> WorkspacePathKind {
+pub fn observed_path_kind(root: &std::path::Path, rel_path: &std::path::Path) -> WorkspacePathKind {
+    let path = root.join(rel_path);
     READ_RECEIPT.with_borrow_mut(|receipt| {
-        if receipt.observed_path.as_deref() != Some(path) {
-            receipt.observed_path = Some(path.to_path_buf());
-            receipt.path_kind = Some(workspace_path_kind(path));
+        if receipt.observed_path.as_deref() != Some(path.as_path()) {
+            receipt.path_kind = Some(workspace_path_kind(root, rel_path));
+            receipt.observed_path = Some(path);
             receipt.path_overlay_membership = None;
         }
         receipt
@@ -287,6 +294,30 @@ pub fn publish_file_set(
     project: &dyn Project,
     files: &std::collections::BTreeSet<ProjectFile>,
 ) -> io::Result<()> {
+    publish_file_set_receipt(|| file_set_receipt(project, files))
+}
+
+/// Publish the decisions acquired by this owner, without reopening live rules.
+pub(crate) fn publish_captured_file_set(
+    project: &dyn Project,
+    files: &std::collections::BTreeSet<ProjectFile>,
+    selection: &super::project::CapturedWorkspaceSelection,
+) -> io::Result<()> {
+    publish_file_set_receipt(|| file_set_receipt_from_capture(project, files, selection.clone()))
+}
+
+/// Publish an observation already computed from a captured selection.
+pub(crate) fn publish_observed_file_set(
+    project: &dyn Project,
+    files: &std::collections::BTreeSet<ProjectFile>,
+    observation: &super::project::IgnoreObservation,
+) -> io::Result<()> {
+    publish_file_set_receipt(|| file_set_receipt_from_observation(project, files, observation))
+}
+
+fn publish_file_set_receipt(
+    receipt: impl FnOnce() -> Result<ProjectReadReceipt, super::project::IgnoreObservationError>,
+) -> io::Result<()> {
     if PROJECT_READ_DEPTH.with(Cell::get) == 0 || BUILDING_RECEIPT.with(|flag| flag.replace(true)) {
         return Ok(());
     }
@@ -301,7 +332,7 @@ pub fn publish_file_set(
     // failure. In particular, legacy custom projects may not expose
     // their ignore rules. Publish the typed cause and clear any delegate's
     // listing certificates so the recorder refuses reuse.
-    let receipt = match file_set_receipt(project, files) {
+    let receipt = match receipt() {
         Ok(receipt) => receipt,
         Err(cause) => ProjectReadReceipt {
             incomplete: Some(cause),
@@ -312,10 +343,7 @@ pub fn publish_file_set(
     Ok(())
 }
 
-pub fn file_set_receipt(
-    project: &dyn Project,
-    files: &std::collections::BTreeSet<ProjectFile>,
-) -> Result<ProjectReadReceipt, super::project::IgnoreObservationError> {
+fn with_file_set_receipt_build<T>(build: impl FnOnce() -> T) -> T {
     let was_building = BUILDING_RECEIPT.with(|flag| flag.replace(true));
     struct Reset(bool);
     impl Drop for Reset {
@@ -324,11 +352,52 @@ pub fn file_set_receipt(
         }
     }
     let _reset = Reset(was_building);
+    build()
+}
 
-    let observation = project.ignore_observation_for_files(files)?;
-    let rules_digest = match observation.rules_evidence {
-        super::project::IgnoreRulesEvidence::Known(digest) => digest,
-        super::project::IgnoreRulesEvidence::Unavailable(cause) => return Err(cause),
+pub fn file_set_receipt(
+    project: &dyn Project,
+    files: &std::collections::BTreeSet<ProjectFile>,
+) -> Result<ProjectReadReceipt, super::project::IgnoreObservationError> {
+    with_file_set_receipt_build(|| {
+        let observation = project.ignore_observation_for_files(files)?;
+        file_set_receipt_from_observation(project, files, &observation)
+    })
+}
+
+/// Replay frozen inventories without live discovery; overlay admission must
+/// instead share the exact listing capture. Suppress nested receipt builders
+/// during either owner's selection acquisition, including default captures.
+pub fn workspace_file_set_receipt(project: &dyn Project) -> io::Result<ProjectReadReceipt> {
+    with_file_set_receipt_build(|| {
+        if project.overlay_content().is_none() {
+            let files = project.all_files_shared()?;
+            return file_set_receipt(project, &files).map_err(Into::into);
+        }
+        let observed = project.all_files_with_ignore_observation()?;
+        file_set_receipt_from_capture(project, &observed.listing.0, observed.selection)
+            .map_err(Into::into)
+    })
+}
+
+/// Build both digests from one acquired selection without probing live paths.
+fn file_set_receipt_from_capture(
+    project: &dyn Project,
+    files: &std::collections::BTreeSet<ProjectFile>,
+    selection: super::project::CapturedWorkspaceSelection,
+) -> Result<ProjectReadReceipt, super::project::IgnoreObservationError> {
+    let observation = selection.into_observation(files)?;
+    file_set_receipt_from_observation(project, files, &observation)
+}
+
+fn file_set_receipt_from_observation(
+    project: &dyn Project,
+    files: &std::collections::BTreeSet<ProjectFile>,
+    observation: &super::project::IgnoreObservation,
+) -> Result<ProjectReadReceipt, super::project::IgnoreObservationError> {
+    let rules_digest = match &observation.rules_evidence {
+        super::project::IgnoreRulesEvidence::Known(digest) => *digest,
+        super::project::IgnoreRulesEvidence::Unavailable(cause) => return Err(cause.clone()),
     };
     assert_eq!(
         observation.ignored.len(),
@@ -337,7 +406,7 @@ pub fn file_set_receipt(
     );
     let paths = files
         .iter()
-        .zip(observation.ignored)
+        .zip(observation.ignored.iter().copied())
         .map(|(file, ignored)| {
             (
                 crate::path_utils::rel_path_string(file),
@@ -613,6 +682,12 @@ impl ProjectReadSlot {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    /// Whether any installed recorder is capturing reads, the only consumer
+    /// of a published receipt.
+    pub(crate) fn has_capturing_recorder(&self) -> bool {
+        self.is_capturing()
+    }
+
     pub fn is_capturing(&self) -> bool {
         self.0
             .read()
@@ -686,7 +761,7 @@ impl ProjectReadSlot {
         rel_path: &'a std::path::Path,
     ) -> ProjectListingRead<'a> {
         let guard = self.enter(Some(project), ProjectRead::GitIgnore { rel_path });
-        observed_path_kind(&project.root().join(rel_path));
+        observed_path_kind(project.root(), rel_path);
         let file = ProjectFile::new(project.root().to_path_buf(), rel_path);
         observe_path_overlay_membership(project, &file);
         guard
@@ -711,7 +786,7 @@ impl ProjectReadSlot {
         rel_path: &'a std::path::Path,
     ) -> ProjectListingRead<'a> {
         let guard = self.enter(Some(project), ProjectRead::Path { rel_path });
-        observed_path_kind(&project.root().join(rel_path));
+        observed_path_kind(project.root(), rel_path);
         let file = ProjectFile::new(project.root().to_path_buf(), rel_path);
         observe_path_overlay_membership(project, &file);
         guard
@@ -723,7 +798,7 @@ impl ProjectReadSlot {
     ) -> ProjectListingRead<'a> {
         let guard = self.enter(Some(project), ProjectRead::AbsolutePath { abs_path });
         if let Ok(rel_path) = abs_path.strip_prefix(project.root()) {
-            observed_path_kind(abs_path);
+            observed_path_kind(project.root(), rel_path);
             let file = ProjectFile::new(project.root().to_path_buf(), rel_path);
             observe_path_overlay_membership(project, &file);
         }
@@ -1039,6 +1114,53 @@ mod ignore_receipt_tests {
     use std::collections::BTreeSet;
     use std::path::Path;
 
+    struct LiveRecorder;
+    impl super::super::internal_memo_partitions::DeferredMemoAttribution for LiveRecorder {
+        fn capture_deferred(&self, _: &mut dyn FnMut()) -> ErasedCapturedReads {
+            unimplemented!()
+        }
+    }
+    impl ErasedReadAttribution for LiveRecorder {
+        fn is_live(&self) -> bool {
+            true
+        }
+        fn is_capturing(&self) -> bool {
+            true
+        }
+        fn record(&self, _: &dyn Project, _: ProjectRead<'_>, _: ProjectReadReceipt) {
+            unimplemented!()
+        }
+        fn record_inventory(&self, _: &InventoryReadReceipt) {
+            unimplemented!()
+        }
+        fn capture_identity(&self) -> Option<super::super::memo_attribution::CaptureIdentity> {
+            unimplemented!()
+        }
+        fn record_unattributed(&self) {
+            unimplemented!()
+        }
+        fn capture(&self, _: &mut dyn FnMut()) -> ErasedCapturedReads {
+            unimplemented!()
+        }
+        fn capture_authority(&self, _: &mut dyn FnMut()) -> ErasedCapturedReads {
+            unimplemented!()
+        }
+        fn replay(&self, _: &[OpaqueReadReceipt], _: super::super::memo_attribution::ReadChannels) {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: a per-language selection built the whole-listing receipt even when nothing recorded reads"
+    )]
+    fn the_whole_listing_receipt_is_built_only_for_a_capturing_recorder() {
+        let slot = ProjectReadSlot::default();
+        assert!(!slot.has_capturing_recorder());
+        slot.install(ReadCapability(Arc::new(LiveRecorder)));
+        assert!(slot.has_capturing_recorder());
+    }
+
     struct FailedListingProject {
         root: std::path::PathBuf,
         reads: ProjectReadSlot,
@@ -1351,5 +1473,64 @@ mod ignore_receipt_tests {
             captured.reads[0].1.inventory
         );
         RECEIPT_TAPS.with_borrow(|taps| assert!(taps.is_empty()));
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: a multi-root acquisition recorded its inventory read through live child rules, not its captured selection"
+    )]
+    fn multi_root_inventory_read_records_the_captured_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let _env = crate::analyzer::project::IgnoreTestEnvironment::new(&temp.path().join("home"));
+        let mut roots = Vec::new();
+        for name in ["one", "two"] {
+            let root = temp.path().join(name);
+            git2::Repository::init(&root).unwrap();
+            let root = root.canonicalize().unwrap();
+            std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+            std::fs::write(root.join(".bifrostignore"), "nothing.rs\n").unwrap();
+            crate::analyzer::project::age_ignore_test_inputs(&root);
+            roots.push(root);
+        }
+        let project = crate::analyzer::project::MultiRootProject::new(roots.clone()).unwrap();
+        // The construction seeds are consumed first, so the next acquisition is
+        // a reader's private observation of each child.
+        project.all_files_with_omissions().unwrap();
+        // After the second child captured its rules and before the
+        // acquisition records its inventory read, that child's rules change.
+        let rules = roots[1].join(".bifrostignore");
+        let second = roots[1].clone();
+        crate::analyzer::project::BEFORE_IGNORE_MATCHER_PUBLICATION.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                crate::analyzer::project::BEFORE_IGNORE_MATCHER_PUBLICATION.with(|inner| {
+                    *inner.borrow_mut() = Some(Box::new(move || {
+                        std::fs::write(rules, "a.rs\n").unwrap();
+                        crate::analyzer::project::age_ignore_test_inputs(&second);
+                    }));
+                });
+            }));
+        });
+        let _read = project.project_read_slot().unwrap().listing(&project);
+        let (observed, io) =
+            measure_project_io(|| project.all_files_with_ignore_observation().unwrap());
+        // Recording the read must not re-observe the children through their
+        // live rules: one private observation per child, no more.
+        assert_eq!(io.walks, 2);
+        let captured = observed
+            .selection
+            .clone()
+            .into_observation(&observed.listing.0)
+            .unwrap();
+        let crate::analyzer::project::IgnoreRulesEvidence::Known(captured_digest) =
+            captured.rules_evidence
+        else {
+            panic!("captured rules are known");
+        };
+        // The captured selection kept the second child's file; the live rules
+        // would now hide it.
+        assert_eq!(captured.selected.len(), 2, "{:?}", captured.selected);
+        READ_RECEIPT.with_borrow(|receipt| {
+            assert_eq!(receipt.ignore_rules, Some(captured_digest));
+        });
     }
 }

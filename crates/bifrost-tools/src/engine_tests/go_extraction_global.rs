@@ -2479,13 +2479,12 @@ mod go_extraction_tests_global {
                 brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::pinned(
                     "selected_typed_shared_membership",
                 );
-            let plan = conn
-                .prepare(&format!("EXPLAIN QUERY PLAN {}", pin.sql))
-                .unwrap()
-                .query_map(params![0_i64, 1_i64], |row| row.get::<_, String>(3))
-                .unwrap()
-                .map(Result::unwrap)
-                .collect::<Vec<_>>();
+            let plan =
+                brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::plan_rows(
+                    conn,
+                    &pin,
+                )
+                .unwrap();
             assert!(
                 plan.iter()
                     .any(|line| line.contains("resolution_typed_fact_lookups_identity")),
@@ -2657,7 +2656,7 @@ mod go_extraction_tests_global {
             );
             drop(operation);
 
-            fixture.store.conn.execute(|conn| {
+            fixture.store.conn.execute_fixture(|conn| {
                 // Model an already-published blob from the old producer, which
                 // emitted this alias without a bridge. This store is isolated.
                 conn.execute_batch(

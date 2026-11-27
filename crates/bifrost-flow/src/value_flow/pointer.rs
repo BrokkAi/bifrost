@@ -1222,32 +1222,60 @@ impl PointerStorageIndex {
                 );
             }
         }
-        for event in semantics
-            .points()
-            .iter()
-            .flat_map(|point| point.events.iter())
-        {
-            match event.effect {
-                SemanticEffect::ValueFlow {
-                    kind: ValueFlowKind::Local | ValueFlowKind::Parameter | ValueFlowKind::Receiver,
-                    source,
-                    target,
-                } if !matches!(
-                    semantics.value(target).map(|value| &value.kind),
-                    Some(SemanticValueKind::Local | SemanticValueKind::Parameter { .. })
-                ) =>
-                {
-                    insert(StorageNode::Value(target), StorageNode::Value(source));
+        // A raw field address projects its field place without loading it:
+        // the AddressOf from the field's base, at the point that created the
+        // field location, names that place. Keying by (base, point source)
+        // keeps `x.inner.f` linked through `x.inner` to `x`'s binding.
+        let mut raw_field_places = HashMap::<
+            (ValueId, crate::analyzer::semantic::SourceMappingId),
+            Option<crate::analyzer::semantic::MemoryLocationId>,
+        >::default();
+        for location in semantics.memory_locations() {
+            if let MemoryLocationKind::Field { base, .. } = location.kind {
+                raw_field_places
+                    .entry((base, location.source))
+                    .and_modify(|unique| *unique = None)
+                    .or_insert(Some(location.id));
+            }
+        }
+        for point in semantics.points() {
+            for event in point.events.iter() {
+                match event.effect {
+                    SemanticEffect::ValueFlow {
+                        kind:
+                            ValueFlowKind::Local | ValueFlowKind::Parameter | ValueFlowKind::Receiver,
+                        source,
+                        target,
+                    } if !matches!(
+                        semantics.value(target).map(|value| &value.kind),
+                        Some(SemanticValueKind::Local | SemanticValueKind::Parameter { .. })
+                    ) =>
+                    {
+                        insert(StorageNode::Value(target), StorageNode::Value(source));
+                    }
+                    SemanticEffect::ValueFlow {
+                        kind: ValueFlowKind::AddressOf,
+                        source,
+                        target,
+                    } => {
+                        if let Some(Some(location)) = raw_field_places.get(&(source, point.source))
+                        {
+                            insert(
+                                StorageNode::Value(target),
+                                StorageNode::Place(SemanticPlace::MemoryLocation(*location)),
+                            );
+                        }
+                    }
+                    SemanticEffect::MemoryLoad {
+                        location, result, ..
+                    } => {
+                        insert(
+                            StorageNode::Value(result),
+                            StorageNode::Place(SemanticPlace::MemoryLocation(location)),
+                        );
+                    }
+                    _ => {}
                 }
-                SemanticEffect::MemoryLoad {
-                    location, result, ..
-                } => {
-                    insert(
-                        StorageNode::Value(result),
-                        StorageNode::Place(SemanticPlace::MemoryLocation(location)),
-                    );
-                }
-                _ => {}
             }
         }
         let mut resolved = HashMap::<StorageNode, Option<SemanticPlace>>::default();
@@ -1285,6 +1313,17 @@ impl PointerStorageIndex {
                 _ => None,
             })
             .collect();
+        // A field projection is either a field load, or a raw field address,
+        // which projects the base's storage without reading it: an AddressOf
+        // from a value that is the base of a field location.
+        let field_bases = semantics
+            .memory_locations()
+            .iter()
+            .filter_map(|location| match &location.kind {
+                MemoryLocationKind::Field { base, .. } => Some(*base),
+                _ => None,
+            })
+            .collect::<HashSet<_>>();
         let field_loads = semantics
             .points()
             .iter()
@@ -1298,6 +1337,11 @@ impl PointerStorageIndex {
                 {
                     Some(result)
                 }
+                SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::AddressOf,
+                    source,
+                    target,
+                } if field_bases.contains(&source) => Some(target),
                 _ => None,
             })
             .collect::<HashSet<_>>();
@@ -2148,8 +2192,15 @@ mod tests {
     }
 
     #[test]
+    #[hardwon(
+        "fd1a82c124e0: review of #13502 found a raw field address of a parameter's pointee kept the caller's exact byte offset"
+    )]
     fn rust_field_storage_ends_with_its_base_only() {
         const PROJECTED_REBORROW: &str = "let p; { let x = P { f: 1 }; p = &x as *const P; } let q = unsafe { &(*p).f as *const i32 }; unsafe { *q }";
+        // A raw field address of a parameter's pointee loads nothing, and the
+        // helper has no local origin of its own, so only the solver's projection
+        // marker keeps the caller's exact offset from reaching `*q`.
+        const RAW_PROJECTED_PARAMETER: &str = "let x = P { f: 1 }; raw_field_read(&x as *const P)";
         const MOVED_BEFORE_HELPER: &str =
             "let p; { let x: P = P { f: 1 }; p = &x as *const P; let moved = x; } inspect(p)";
         const MOVED_AFTER_HELPER: &str =
@@ -2170,6 +2221,12 @@ mod tests {
                 "let pointer; { let x = Outer { inner: P { f: 1 } }; pointer = &x.inner.f as *const i32; } unsafe { *pointer }",
                 true,
             ),
+            // A nested raw field address projects without loads; its field
+            // origin must still reach `x`'s scope end through `x.inner`.
+            (
+                "let pointer: *const i32; { let x = Outer { inner: P { f: 1 } }; pointer = &raw const x.inner.f; } unsafe { *pointer }",
+                true,
+            ),
             (
                 "let x = P { f: 1 }; let pointer = &x.f as *const i32; unsafe { *pointer }",
                 false,
@@ -2187,6 +2244,7 @@ mod tests {
                 true,
             ),
             (PROJECTED_REBORROW, true),
+            (RAW_PROJECTED_PARAMETER, false),
             (MOVED_BEFORE_HELPER, true),
             (MOVED_AFTER_HELPER, false),
             (UNKNOWN_POINTER_JOIN, false),
@@ -2221,7 +2279,7 @@ mod tests {
                 ""
             };
             let source = format!(
-                "struct P {{ f: i32 }} {move_proof} struct Outer {{ inner: P }} fn inspect(pointer: *const P) -> i32 {{ unsafe {{ (*pointer).f }} }} struct Dropping {{ f: i32 }} impl Drop for Dropping {{ fn drop(&mut self) {{}} }} fn dropping_field_return() -> *const i32 {{ let x: Dropping; x = Dropping {{ f: 1 }}; return &x.f; }} fn explicit_local_return() -> *const i32 {{ let x: i32 = 1; return &x; }} fn explicit_mut_return() -> *mut i32 {{ let mut x: i32 = 1; return &mut x; }} fn explicit_raw_return() -> *const i32 {{ let x: i32 = 1; return &raw const x; }} fn explicit_raw_mut_return() -> *mut i32 {{ let mut x: i32 = 1; return &raw mut x; }} fn explicit_return(x: i32) -> *const i32 {{ return &x; }} fn live_parameter(x: Outer) -> i32 {{ let p = &x.inner.f as *const i32; unsafe {{ *p }} }} fn scalar_return(x: i32) -> *const i32 {{ &x }} fn field_return(x: P) -> *const i32 {{ &x.f }} fn nested_return(x: Outer) -> *const i32 {{ &x.inner.f }} fn address_return() -> *const *const i32 {{ let x: i32 = 1; let p: *const i32 = &x; &p }} fn load_return(x: *const i32) -> *const i32 {{ let q = x; let p = &q as *const *const i32; unsafe {{ *p }} }} fn entry(flag: bool) -> i32 {{ {body} }}"
+                "struct P {{ f: i32 }} {move_proof} struct Outer {{ inner: P }} fn inspect(pointer: *const P) -> i32 {{ unsafe {{ (*pointer).f }} }} struct Dropping {{ f: i32 }} impl Drop for Dropping {{ fn drop(&mut self) {{}} }} fn dropping_field_return() -> *const i32 {{ let x: Dropping; x = Dropping {{ f: 1 }}; return &x.f; }} fn explicit_local_return() -> *const i32 {{ let x: i32 = 1; return &x; }} fn explicit_mut_return() -> *mut i32 {{ let mut x: i32 = 1; return &mut x; }} fn explicit_raw_return() -> *const i32 {{ let x: i32 = 1; return &raw const x; }} fn explicit_raw_mut_return() -> *mut i32 {{ let mut x: i32 = 1; return &raw mut x; }} fn explicit_return(x: i32) -> *const i32 {{ return &x; }} fn live_parameter(x: Outer) -> i32 {{ let p = &x.inner.f as *const i32; unsafe {{ *p }} }} fn scalar_return(x: i32) -> *const i32 {{ &x }} fn field_return(x: P) -> *const i32 {{ &x.f }} fn nested_return(x: Outer) -> *const i32 {{ &x.inner.f }} fn address_return() -> *const *const i32 {{ let x: i32 = 1; let p: *const i32 = &x; &p }} fn load_return(x: *const i32) -> *const i32 {{ let q = x; let p = &q as *const *const i32; unsafe {{ *p }} }} fn raw_field_read(p: *const P) -> i32 {{ let q: *const i32 = unsafe {{ &raw const (*p).f }}; unsafe {{ *q }} }} fn entry(flag: bool) -> i32 {{ {body} }}"
             );
             let project = InlineTestProject::with_language(Language::Rust)
                 .file("pointers.rs", &source)
@@ -2396,7 +2454,7 @@ mod tests {
                         .contains(&PointerIncompleteReason::UnsupportedOperation)
                 }));
             }
-            if body == PROJECTED_REBORROW {
+            if body == PROJECTED_REBORROW || body == RAW_PROJECTED_PARAMETER {
                 let final_read = u32::try_from(source.rfind("*q").unwrap()).unwrap();
                 let access = result
                     .accesses()
@@ -2415,6 +2473,10 @@ mod tests {
                             == final_read
                     })
                     .unwrap();
+                assert!(
+                    body != RAW_PROJECTED_PARAMETER || !access.origins.is_empty(),
+                    "the caller's origin reaches the helper read: {access:?}"
+                );
                 assert!(
                     access
                         .origins

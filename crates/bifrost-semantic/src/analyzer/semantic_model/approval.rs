@@ -671,37 +671,56 @@ mod tests {
             inventory.source(),
             FirstPartyApprovalInventorySource::CompiledDefault
         );
-        assert_eq!(inventory.document().releases.len(), 1);
-        let release = &inventory.document().releases[0];
-        assert_eq!(release.tag, "packs/v0.14.0");
+        // Hosts approve every retained first-party release, so packs installed
+        // from an earlier release stay approved after the pin moves forward.
+        let releases = &inventory.document().releases;
+        let observed: Vec<_> = releases
+            .iter()
+            .map(|release| {
+                (
+                    release.tag.as_str(),
+                    release.archive_sha256.as_str(),
+                    release.manifests.len(),
+                    release
+                        .manifests
+                        .iter()
+                        .map(|m| m.shards.len())
+                        .sum::<usize>(),
+                )
+            })
+            .collect();
         assert_eq!(
-            release.archive_sha256,
-            "f0f9bb7467aa30ee2d6940d6232094b938f030753f48f2307fb19f98b427794a"
+            observed,
+            vec![
+                (
+                    "packs/v0.14.0",
+                    "f0f9bb7467aa30ee2d6940d6232094b938f030753f48f2307fb19f98b427794a",
+                    71,
+                    274
+                ),
+                (
+                    "packs/v0.15.0",
+                    "7421ad60d21d322aca49a027407f5f256b9151d51f2026aec9c5c1bccee79b3f",
+                    72,
+                    276
+                ),
+                (
+                    "packs/v0.16.0",
+                    "12ea4b37bfa3530b7473bd27aeabcbd401188bc1a369191fae44c3ba56bd6958",
+                    73,
+                    277
+                ),
+            ]
         );
-        assert_eq!(release.manifests.len(), 71);
         assert_eq!(
             inventory.snapshot_sha256(),
-            "4deda8b8ca3878703ab43568e44f51a0d865fcda6281f175f61e9ecfe12929f8"
-        );
-        assert_eq!(
-            release
-                .manifests
-                .iter()
-                .map(|m| m.shards.len())
-                .sum::<usize>(),
-            274
+            "970b1659e73389eb64117aba981bfc0cf9bf38d562ea16c53ecda9139d81afad"
         );
         eprintln!(
-            "compiled_inventory_verification elapsed_us={} bytes={} retained_heap_bytes={} manifests={} shards={}",
+            "compiled_inventory_verification elapsed_us={} bytes={} retained_heap_bytes={} releases={observed:?}",
             elapsed.as_micros(),
             include_bytes!("../../../pack-approval/default-inventory.json").len(),
             inventory.retained_heap_bytes(),
-            release.manifests.len(),
-            release
-                .manifests
-                .iter()
-                .map(|m| m.shards.len())
-                .sum::<usize>()
         );
     }
 

@@ -1,8 +1,9 @@
 //! Query-time facts for mutations that can change a Python mutable parameter default.
 
+use super::environment::EnvironmentTraversalCache;
 use super::python_rule_facts::{
-    call_name, contains_alias, direct_identifier, in_control_branch, make_row, named_children,
-    node_text, parameter_name, parse_python, python_definition_node, row_range, scope_nodes,
+    SourceLines, call_name, contains_alias, direct_identifier, in_control_branch, make_row,
+    named_children, node_text, parameter_name, python_definition_node, scope_nodes,
 };
 use super::*;
 use tree_sitter::Node;
@@ -45,6 +46,7 @@ struct MutableDefaultFlow<'a, 'tree> {
 
 pub(super) fn expansions(
     analyzer: &dyn IAnalyzer,
+    environment_cache: &mut EnvironmentTraversalCache,
     declaration: &DeclarationValue,
     cancellation: Option<&CancellationToken>,
 ) -> Vec<PipelineExpansion> {
@@ -57,7 +59,7 @@ pub(super) fn expansions(
     }
 
     let file = unit.source();
-    let Some(source) = analyzer.get_source(&CodeUnit::file_scope(file.clone()), false) else {
+    let Some(python_source) = environment_cache.python_source_file(analyzer, file) else {
         return vec![open_fact(
             Incompleteness::Operational(DerivationExecutionCause::Provider),
             file,
@@ -66,12 +68,15 @@ pub(super) fn expansions(
             "source_unavailable",
         )];
     };
-    let Some(tree) = parse_python(&source) else {
+    let source = python_source.text();
+    // The entry builds its line table on the first emitted row, once per file.
+    let lines = || python_source.lines();
+    let Ok(tree) = python_source.tree() else {
         return vec![open_fact(
             Incompleteness::Operational(DerivationExecutionCause::Provider),
             file,
             declaration,
-            Some(&source),
+            Some(lines()),
             "syntax_unavailable",
         )];
     };
@@ -80,16 +85,16 @@ pub(super) fn expansions(
             Incompleteness::Content,
             file,
             declaration,
-            Some(&source),
+            Some(lines()),
             "recovered_python_syntax",
         )];
     }
-    let Some(function) = python_definition_node(&tree, unit, &declaration.range) else {
+    let Some(function) = python_definition_node(tree, unit, &declaration.range) else {
         return vec![open_fact(
             Incompleteness::Content,
             file,
             declaration,
-            Some(&source),
+            Some(lines()),
             "function_range_unavailable",
         )];
     };
@@ -98,7 +103,7 @@ pub(super) fn expansions(
             Incompleteness::Content,
             file,
             declaration,
-            Some(&source),
+            Some(lines()),
             "parameters_unavailable",
         )];
     };
@@ -107,7 +112,7 @@ pub(super) fn expansions(
         .filter_map(|parameter| {
             let default = parameter.child_by_field_name("value")?;
             let (kind, emptiness) = mutable_default(default)?;
-            let name = parameter_name(parameter, &source)?;
+            let name = parameter_name(parameter, source)?;
             Some(MutableDefault {
                 name,
                 kind,
@@ -123,7 +128,7 @@ pub(super) fn expansions(
             Incompleteness::Content,
             file,
             declaration,
-            Some(&source),
+            Some(lines()),
             "function_body_unavailable",
         )];
     };
@@ -157,7 +162,7 @@ pub(super) fn expansions(
 
     let mut flow = MutableDefaultFlow {
         incompleteness: Incompleteness::Content,
-        source: &source,
+        source,
         aliases,
         defaults: &sources,
         uncertain_sources: HashSet::default(),
@@ -307,7 +312,7 @@ pub(super) fn expansions(
         {
             emit_mutation(
                 *operation,
-                &source,
+                lines(),
                 file,
                 declaration,
                 &mut flow.expansions,
@@ -324,7 +329,7 @@ pub(super) fn expansions(
             flow.incompleteness,
             file,
             declaration,
-            Some(&source),
+            Some(lines()),
             &reason,
         ));
     }
@@ -690,7 +695,7 @@ fn alias_names(aliases: &HashMap<String, HashSet<usize>>) -> HashSet<String> {
 
 fn emit_mutation(
     mutation: Node<'_>,
-    source: &str,
+    lines: SourceLines<'_>,
     file: &ProjectFile,
     declaration: &DeclarationValue,
     expansions: &mut Vec<PipelineExpansion>,
@@ -702,7 +707,7 @@ fn emit_mutation(
         RELATION,
         file,
         span.clone(),
-        row_range(source, span),
+        lines.row_range(span),
         Some(declaration.declaration_id().to_string()),
         "issue",
         "proven",
@@ -720,13 +725,13 @@ fn open_fact(
     incompleteness: Incompleteness,
     file: &ProjectFile,
     declaration: &DeclarationValue,
-    source: Option<&str>,
+    lines: Option<SourceLines<'_>>,
     detail: &str,
 ) -> PipelineExpansion {
     let anchor = declaration.range.start_byte..declaration.range.end_byte;
-    let range = source.map_or_else(
-        || row_range("", 0..0),
-        |source| row_range(source, anchor.clone()),
+    let range = lines.map_or_else(
+        || SourceLines::EMPTY.row_range(0..0),
+        |lines| lines.row_range(anchor.clone()),
     );
     let fact = make_row(
         incompleteness,

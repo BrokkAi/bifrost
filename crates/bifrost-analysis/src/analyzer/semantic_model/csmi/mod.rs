@@ -415,6 +415,7 @@ pub(crate) mod tests {
         brokk_bifrost_analysis::analyzer::semantic_model::model::MemberFact {
             target_independent: None,
             inherent_impl_self_arguments: None,
+            inherent_impl_bounds: None,
             id: id.to_owned(),
             owner: owner.to_owned(),
             name: name.to_owned(),
@@ -2042,6 +2043,7 @@ pub(crate) mod tests {
             .unwrap();
         let activation = |sha256: String| {
             SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
@@ -2193,6 +2195,7 @@ verified_raw_artifacts: (Some(sha256)).into_iter().map(|sha256: String| brokk_bi
                 drop_effects: None,
                 drop_review: None,
                 interior_mutability: None,
+                storage_exclusivity: None,
             });
             (type_id, member_id)
         };
@@ -2851,6 +2854,7 @@ verified_raw_artifacts: (Some(sha256)).into_iter().map(|sha256: String| brokk_bi
                 drop_effects: None,
                 drop_review: None,
                 interior_mutability: None,
+                storage_exclusivity: None,
             });
         }
         let exported = export_authored_csmi_pack(&value_semantics, &artifact, &options)
@@ -4708,6 +4712,7 @@ verified_raw_artifacts: (Some(digest)).into_iter().map(|sha256: String| brokk_bi
             ),
         ] {
             let request = SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
@@ -4832,6 +4837,7 @@ verified_raw_artifacts: (Some(digest)).into_iter().map(|sha256: String| brokk_bi
             ),
         ] {
             let request = SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),

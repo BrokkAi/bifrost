@@ -41,10 +41,18 @@ pub struct RustCrateTarget {
     pub features_complete: bool,
     pub feature_projection: Vec<RustFeatureActivation>,
     pub configuration_directory: PathBuf,
+    /// The build `cfg_atoms` describes, from the same host-or-target choice.
+    pub compile: crate::cargo_config::RustCompileContext,
     pub dependencies: Vec<RustCrateDependency>,
     pub dropped_dev_dependencies: Vec<DevDependencyCycleEdgeDropped>,
     pub inventory_complete: bool,
     pub inventory_error: Option<String>,
+    /// Whether the Cargo configuration that builds this target can supply an
+    /// extern-prelude root that no dependency row names: a rustflags
+    /// `--extern`, or an incompletely acquired configuration
+    /// (`RustCargoConfiguration::has_extern_flags`). While set, Drop and Copy
+    /// absence certify no standard macro, qualified or bare (#14451).
+    pub extern_prelude_open: bool,
 }
 
 /// Reuse Cargo's target discovery over an exact path inventory, without loading
@@ -64,6 +72,32 @@ pub fn rust_crate_targets(
     paths: impl IntoIterator<Item = (PathBuf, Oid)>,
     manifests: Vec<RustSelectedManifestMount>,
     configuration: &RustCargoConfiguration,
+) -> Result<Vec<RustCrateTarget>, String> {
+    discover_rust_crate_targets(
+        paths,
+        manifests,
+        configuration,
+        #[cfg(any(test, feature = "test-support"))]
+        false,
+    )
+}
+
+/// Reproduce the dependency discovery rules before #10953 for warm-upgrade fixtures.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn rust_crate_targets_with_legacy_dependencies(
+    paths: impl IntoIterator<Item = (PathBuf, Oid)>,
+    manifests: Vec<RustSelectedManifestMount>,
+    configuration: &RustCargoConfiguration,
+) -> Result<Vec<RustCrateTarget>, String> {
+    discover_rust_crate_targets(paths, manifests, configuration, true)
+}
+
+fn discover_rust_crate_targets(
+    paths: impl IntoIterator<Item = (PathBuf, Oid)>,
+    manifests: Vec<RustSelectedManifestMount>,
+    configuration: &RustCargoConfiguration,
+    #[cfg(any(test, feature = "test-support"))] legacy_dependencies: bool,
 ) -> Result<Vec<RustCrateTarget>, String> {
     let input = prepare_rust_selected_topology_input(
         paths.into_iter().map(
@@ -198,6 +232,8 @@ pub fn rust_crate_targets(
             &input.manifests,
             &cargo_manifests,
             configuration,
+            #[cfg(any(test, feature = "test-support"))]
+            legacy_dependencies,
         );
         if has_same_package_library_dependency(kind, package)
             && library_manifests.contains(&profile.manifest_path)
@@ -223,7 +259,7 @@ pub fn rust_crate_targets(
         // Rows are keyed by extern name. Normal sorts before development and
         // already grants every non-build target that can use the dev route.
         dependencies.dedup_by(|left, right| left.extern_name == right.extern_name);
-        let (cfg_atoms, configuration_directory) = configuration_atoms(
+        let (cfg_atoms, configuration_directory, compile) = configuration_atoms(
             &profile.manifest_path,
             kind,
             &input.manifests,
@@ -250,6 +286,7 @@ pub fn rust_crate_targets(
                 }
             })
             .collect();
+        let extern_prelude_open = configuration.has_extern_flags(&configuration_directory);
         targets.push(RustCrateTarget {
             root_path: root_unavailable.as_ref().map_or_else(
                 || {
@@ -275,6 +312,7 @@ pub fn rust_crate_targets(
             features_complete: features[&profile.manifest_path].complete,
             feature_projection,
             configuration_directory,
+            compile,
             dependencies,
             dropped_dev_dependencies: Vec::new(),
             inventory_error: (!conflicts.is_empty())
@@ -282,6 +320,7 @@ pub fn rust_crate_targets(
             inventory_complete: conflicts.is_empty()
                 && discovery_complete[&profile.manifest_path]
                 && features[&profile.manifest_path].inventory_complete,
+            extern_prelude_open,
         });
     }
     reject_cyclic_dev_dependencies(&mut targets, &input.manifests);
@@ -422,7 +461,7 @@ pub fn rust_target_configuration(
         })
         .collect::<CargoHashMap<_, _>>();
     let features = fixed_build_features(&manifests, &cargo_manifests, configuration)?;
-    let (cfg_atoms, workspace) = configuration_atoms(
+    let (cfg_atoms, workspace, _) = configuration_atoms(
         manifest_path,
         kind,
         &manifests,
@@ -441,6 +480,8 @@ pub fn rust_target_configuration(
         &manifests,
         &cargo_manifests,
         configuration,
+        #[cfg(any(test, feature = "test-support"))]
+        false,
     )
     .into_iter()
     .map(|d| d.extern_name)
@@ -488,7 +529,11 @@ fn configuration_atoms(
     cargo_manifests: &CargoHashMap<PathBuf, RustCargoManifestDocument>,
     configuration: &RustCargoConfiguration,
     features: &BTreeMap<PathBuf, BuildFeatures>,
-) -> (BTreeSet<String>, PathBuf) {
+) -> (
+    BTreeSet<String>,
+    PathBuf,
+    crate::cargo_config::RustCompileContext,
+) {
     let manifest = &manifests[manifest_path];
     let directory = manifest_path.parent().unwrap_or(Path::new(""));
     let workspace = cargo_workspace_manifest_directory(
@@ -498,17 +543,23 @@ fn configuration_atoms(
         cargo_manifests,
     )
     .unwrap_or_else(|| directory.to_path_buf());
-    let mut atoms = if kind == RustCallerTargetKind::Build
+    let (mut atoms, compile) = if kind == RustCallerTargetKind::Build
         || manifest_feature_platform(&manifest.document) == FeaturePlatform::Host
     {
-        configuration.host_cfg_atoms(&workspace)
+        (
+            configuration.host_cfg_atoms(&workspace),
+            configuration.host_compile_context(&workspace),
+        )
     } else {
-        configuration.cfg_atoms(&workspace)
+        (
+            configuration.cfg_atoms(&workspace),
+            configuration.compile_context(&workspace),
+        )
     };
     if !features[manifest_path].complete {
         atoms.insert(crate::cfg::INCOMPLETE_FEATURES_ATOM.to_string());
     }
-    (atoms, workspace)
+    (atoms, workspace, compile)
 }
 
 fn configuration_dependencies(
@@ -517,6 +568,7 @@ fn configuration_dependencies(
     manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
     cargo_manifests: &CargoHashMap<PathBuf, RustCargoManifestDocument>,
     configuration: &RustCargoConfiguration,
+    #[cfg(any(test, feature = "test-support"))] legacy_dependencies: bool,
 ) -> Vec<RustCrateDependency> {
     let manifest = &manifests[manifest_path];
     manifest
@@ -524,6 +576,10 @@ fn configuration_dependencies(
         .dependencies
         .iter()
         .filter(|dependency| {
+            #[cfg(any(test, feature = "test-support"))]
+            if legacy_dependencies && dependency.target_predicate.is_some() {
+                return false;
+            }
             dependency_available(dependency.kind, kind, kind != RustCallerTargetKind::Build)
         })
         .map(|fact| {
@@ -534,6 +590,14 @@ fn configuration_dependencies(
                 cargo_manifests,
                 configuration,
             );
+            #[cfg(any(test, feature = "test-support"))]
+            if legacy_dependencies {
+                return RustCrateDependency {
+                    extern_name: fact.exposed_name.clone(),
+                    kind: fact.kind,
+                    manifest_path: dependency_path,
+                };
+            }
             let renamed = crate::cargo_routes::effective_cargo_dependency(
                 Path::new(""),
                 manifest_path.parent().unwrap_or(Path::new("")),
@@ -568,12 +632,7 @@ enum FeaturePlatform {
 }
 
 fn manifest_feature_platform(manifest: &RustCargoManifestDocument) -> FeaturePlatform {
-    if manifest
-        .get("lib")
-        .and_then(|lib| lib.get("proc-macro"))
-        .and_then(toml::Value::as_bool)
-        == Some(true)
-    {
+    if manifest.declares_proc_macro_library() {
         FeaturePlatform::Host
     } else {
         FeaturePlatform::Target

@@ -1,4 +1,7 @@
-use brokk_bifrost_mcp::searchtools_service::SearchToolsService;
+#[path = "../../../test-support/ignore_home.rs"]
+mod ignore_home;
+
+use brokk_bifrost_mcp::searchtools_service::{SearchToolsService, SearchToolsServiceErrorCode};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -42,6 +45,7 @@ fn active(service: &SearchToolsService) -> Value {
 
 #[test]
 fn workspace_model_edit_replaces_active_pack_status() {
+    let _ignore_home = ignore_home::IsolatedIgnoreHome::new();
     // This integration binary owns its process environment. No other test in
     // this binary can observe the setting while the service is constructed.
     unsafe { std::env::set_var("BIFROST_WORKSPACE_SEMANTIC_MODELS", "on") };
@@ -68,7 +72,15 @@ fn workspace_model_edit_replaces_active_pack_status() {
     // the pending stage that may be visible immediately after update_paths.
     let deadline = Instant::now() + Duration::from_secs(60);
     let after = loop {
-        let status = active(&service);
+        let status = match service.call_tool_value("get_active_workspace", json!({})) {
+            Ok(status) => status,
+            Err(error) if error.code == SearchToolsServiceErrorCode::WorkspaceUnavailable => {
+                assert!(std::time::Instant::now() < deadline, "{error}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            Err(error) => panic!("{error}"),
+        };
         if status["semantic_packs_ready"] == true {
             break status;
         }

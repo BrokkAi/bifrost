@@ -198,9 +198,39 @@ pub struct CaptureReceipt {
     /// The verdict the work inside the capture returned explicitly.
     pub explicit_verdict: ReuseVerdict,
 }
+impl CaptureReceipt {
+    /// Completed child content can carry stable reasons and persistence-only
+    /// refusal while still proving an in-memory dependency identity.
+    pub fn allows_dependency_verification(&self) -> bool {
+        self.unattributed == 0
+            && self.execution_dependences.is_empty()
+            && self.reuse_refusals.is_empty()
+            && self.unstable_reasons.is_none()
+            && self.explicit_verdict.is_content()
+    }
+
+    /// A base input must prove its answer without any local incomplete reason.
+    pub fn allows_verification(&self) -> bool {
+        self.allows_dependency_verification() && self.stable_reasons.is_empty()
+    }
+}
+
 pub trait CaptureHook<R, A>: Send + Sync {
     /// Opens a non-forwarding capture around `work`.
     fn capture(&self, revision: &R, authority: &A, work: &mut dyn FnMut()) -> CaptureReceipt;
+    /// Run one old-receipt probe without publishing reads, completion, store
+    /// errors or evaluation evidence to the caller. Acquisition is part of
+    /// the probe. Stable completed-child evidence may prove a partial identity;
+    /// individual base inputs must pass their stricter boundary below.
+    fn verify(&self, revision: &R, authority: &A, work: &mut dyn FnMut() -> bool) -> bool;
+    /// Verify one base input, rejecting even stable local incomplete evidence.
+    /// Acquisition and every provisional effect belong inside this callback.
+    fn verify_base_input(
+        &self,
+        revision: &R,
+        authority: &A,
+        work: &mut dyn FnMut() -> bool,
+    ) -> bool;
     fn report_unattributed(&self);
     fn report_execution_dependence(&self, cause: NotReusableCause);
     /// Join an explicit verdict into the enclosing capture, with the routing
@@ -897,7 +927,7 @@ where
             let mut closed = true;
             // Verification's inputs/effects belong to neither the hit nor a
             // later recomputation. Never forward child model reads upward.
-            let _verification = self.capture.capture(revision, authority, &mut || {
+            let verified = self.capture.verify(revision, authority, &mut || {
                 for read in &entry.reads {
                     let valid = verify_recorded_read(
                         read,
@@ -907,7 +937,12 @@ where
                             }
                             child_answer(child, question.clone()).ok_or(RecordedReadError::Changed)
                         },
-                        |read| base_unchanged(read, &stamp.revision),
+                        |read| {
+                            self.capture
+                                .verify_base_input(revision, authority, &mut || {
+                                    base_unchanged(read, &stamp.revision)
+                                })
+                        },
                     );
                     match valid {
                         Ok(input_closed) => closed &= input_closed,
@@ -920,8 +955,9 @@ where
                         }
                     }
                 }
+                unchanged
             });
-            if !unchanged {
+            if !verified {
                 return None;
             }
             closed
@@ -1658,6 +1694,26 @@ mod derivation_properties {
                     explicit_verdict: ReuseVerdict::Content,
                 }
             }
+            fn verify(
+                &self,
+                revision: &u64,
+                authority: &u64,
+                work: &mut dyn FnMut() -> bool,
+            ) -> bool {
+                let mut current = false;
+                let receipt = self.capture(revision, authority, &mut || current = work());
+                current && receipt.allows_dependency_verification()
+            }
+            fn verify_base_input(
+                &self,
+                revision: &u64,
+                authority: &u64,
+                work: &mut dyn FnMut() -> bool,
+            ) -> bool {
+                let mut current = false;
+                let receipt = self.capture(revision, authority, &mut || current = work());
+                current && receipt.allows_verification()
+            }
             fn report_unattributed(&self) {}
             fn report_execution_dependence(&self, _: NotReusableCause) {}
             fn report_verdict(&self, _: ReuseVerdict) {}
@@ -2116,6 +2172,21 @@ mod derivation_properties {
                 unstable_reasons: None,
                 explicit_verdict: ReuseVerdict::Content,
             }
+        }
+        fn verify(&self, revision: &u64, authority: &u64, work: &mut dyn FnMut() -> bool) -> bool {
+            let mut current = false;
+            let receipt = self.capture(revision, authority, &mut || current = work());
+            current && receipt.allows_dependency_verification()
+        }
+        fn verify_base_input(
+            &self,
+            revision: &u64,
+            authority: &u64,
+            work: &mut dyn FnMut() -> bool,
+        ) -> bool {
+            let mut current = false;
+            let receipt = self.capture(revision, authority, &mut || current = work());
+            current && receipt.allows_verification()
         }
         fn report_unattributed(&self) {
             STACK.with(|s| {

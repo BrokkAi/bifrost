@@ -31,6 +31,36 @@ pub(crate) struct SchemaLease {
     temp: [u8; 32],
 }
 
+/// Content-compared schema capture for both binding leases and selection-stable
+/// read memos, derived from one `temp.sqlite_schema` scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct FullTempSchemaCapture {
+    pub(super) lease: SchemaLease,
+    pub(super) full_temp_digest: [u8; 32],
+    /// True when any TEMP trigger is attached to one of the non-DDL-fenced DML
+    /// scratch/context tables, which could mutate selected rows as a side effect
+    /// of a scratch or context write.
+    pub(super) has_scratch_trigger: bool,
+    /// True when any TEMP table or view has the same name (ASCII
+    /// case-insensitive) as a `main` table or view and could shadow an
+    /// unqualified `main` reference.
+    pub(super) has_temp_main_shadow: bool,
+}
+
+impl FullTempSchemaCapture {
+    pub(super) const fn selection_memo_safe(&self) -> bool {
+        !self.has_scratch_trigger && !self.has_temp_main_shadow
+    }
+}
+
+/// Non-DDL-fenced TEMP tables written by scoped/gap/context DML helpers.
+const NON_DDL_FENCED_TEMP_TABLES: &[&str] = &[
+    "selected_resolution_scope_mounts",
+    "selected_rust_reverse_gap_sites",
+    "selected_resolution_contexts",
+    "selected_resolution_context_paths",
+];
+
 /// The closed list of lazily created fixed TEMP schemas: the two generic-formal
 /// batches. The digests of the rows they produce on a scratch connection are
 /// the only TEMP rows a lease ignores. A row digest covers every byte of the
@@ -58,6 +88,7 @@ fn fixed_rows() -> &'static HashSet<[u8; 32]> {
 struct Scan {
     bytes: Vec<u8>,
     row_ends: Vec<usize>,
+    has_scratch_trigger: bool,
 }
 
 impl Scan {
@@ -97,11 +128,25 @@ fn scan(conn: &Connection, schema: &str) -> rusqlite::Result<Scan> {
     let mut scan = Scan {
         bytes: Vec::new(),
         row_ends: Vec::new(),
+        has_scratch_trigger: false,
     };
     while let Some(row) = rows.next()? {
+        let mut is_trigger = false;
         for column in 0..4 {
             match row.get_ref(column)?.as_str_or_null()? {
                 Some(text) => {
+                    if schema == "temp" {
+                        if column == 0 && text.eq_ignore_ascii_case("trigger") {
+                            is_trigger = true;
+                        } else if column == 2
+                            && is_trigger
+                            && NON_DDL_FENCED_TEMP_TABLES
+                                .iter()
+                                .any(|table| text.eq_ignore_ascii_case(table))
+                        {
+                            scan.has_scratch_trigger = true;
+                        }
+                    }
                     scan.bytes.push(1);
                     scan.bytes
                         .extend_from_slice(&(text.len() as u64).to_le_bytes());
@@ -113,6 +158,19 @@ fn scan(conn: &Connection, schema: &str) -> rusqlite::Result<Scan> {
         scan.row_ends.push(scan.bytes.len());
     }
     Ok(scan)
+}
+
+fn temp_shadows_main_relation(conn: &Connection) -> rusqlite::Result<bool> {
+    let mut statement = conn.prepare_cached(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM temp.sqlite_schema AS t
+             JOIN main.sqlite_schema AS m ON lower(t.name) = lower(m.name)
+             WHERE t.type IN ('table', 'view')
+               AND m.type IN ('table', 'view')
+         )",
+    )?;
+    statement.query_row([], |row| row.get(0))
 }
 
 fn combine<'a>(domain: &[u8], rows: impl Iterator<Item = &'a [u8; 32]>) -> [u8; 32] {
@@ -133,6 +191,9 @@ pub(super) struct LastTemp {
     bytes: Vec<u8>,
     full: [u8; 32],
     filtered: [u8; 32],
+    has_scratch_trigger: bool,
+    shadow_main: MainSchema,
+    has_temp_main_shadow: bool,
 }
 
 impl RetainedBytes for LastTemp {
@@ -151,18 +212,41 @@ impl RetainedBytes for LastTempKey {
     }
 }
 
-/// The full and filtered TEMP digests of `conn` now.
+/// The full and filtered TEMP digests and safety predicates of `conn` now.
 fn temp_digests(
     conn: &Connection,
     budget: &StoreCacheBudget,
-) -> rusqlite::Result<([u8; 32], [u8; 32])> {
+    main: MainSchema,
+) -> rusqlite::Result<([u8; 32], [u8; 32], bool, bool)> {
     let scan = scan(conn, "temp")?;
     let key = connection_tag(conn).map(LastTempKey);
     if let Some(key) = &key
         && let Some(last) = budget.last_temp_schema(key)
         && last.bytes == scan.bytes
     {
-        return Ok((last.full, last.filtered));
+        let has_temp_main_shadow = if last.shadow_main == main {
+            last.has_temp_main_shadow
+        } else {
+            let shadow = temp_shadows_main_relation(conn)?;
+            budget.insert_last_temp_schema(
+                *key,
+                LastTemp {
+                    bytes: scan.bytes,
+                    full: last.full,
+                    filtered: last.filtered,
+                    has_scratch_trigger: last.has_scratch_trigger,
+                    shadow_main: main,
+                    has_temp_main_shadow: shadow,
+                },
+            );
+            shadow
+        };
+        return Ok((
+            last.full,
+            last.filtered,
+            last.has_scratch_trigger,
+            has_temp_main_shadow,
+        ));
     }
     let rows = scan.row_digests();
     let fixed = fixed_rows();
@@ -171,6 +255,8 @@ fn temp_digests(
         b"bifrost-schema-lease-temp:v1",
         rows.iter().filter(|row| !fixed.contains(*row)),
     );
+    let has_scratch_trigger = scan.has_scratch_trigger;
+    let has_temp_main_shadow = temp_shadows_main_relation(conn)?;
     if let Some(key) = key {
         budget.insert_last_temp_schema(
             key,
@@ -178,24 +264,28 @@ fn temp_digests(
                 bytes: scan.bytes,
                 full,
                 filtered,
+                has_scratch_trigger,
+                shadow_main: main,
+                has_temp_main_shadow,
             },
         );
     }
-    Ok((full, filtered))
+    Ok((full, filtered, has_scratch_trigger, has_temp_main_shadow))
 }
 
 impl SchemaLease {
     pub(crate) fn capture(conn: &Connection, budget: &StoreCacheBudget) -> rusqlite::Result<Self> {
-        Ok(Self::capture_with_full_temp(conn, budget)?.0)
+        Ok(Self::capture_with_full_temp(conn, budget)?.lease)
     }
 
-    /// The lease and the digest of every TEMP row, from one scan. The full
-    /// digest keys classification caches, which must distinguish a lazily
-    /// created fixed table from its absence even though the lease does not.
+    /// The lease, the digest of every TEMP row, and selection-memo safety
+    /// predicates from one scan. The full digest keys classification caches,
+    /// which must distinguish a lazily created fixed table from its absence
+    /// even though the lease does not.
     pub(super) fn capture_with_full_temp(
         conn: &Connection,
         budget: &StoreCacheBudget,
-    ) -> rusqlite::Result<(Self, [u8; 32])> {
+    ) -> rusqlite::Result<FullTempSchemaCapture> {
         // Schema bookkeeping, not a read of the derivation's inputs.
         let _classifier = classifier_statements();
         let main = if conn.is_readonly(MAIN_DB)? {
@@ -208,14 +298,17 @@ impl SchemaLease {
                 scan(conn, "main")?.row_digests().iter(),
             ))
         };
-        let (full, filtered) = temp_digests(conn, budget)?;
-        Ok((
-            Self {
+        let (full_temp_digest, filtered, has_scratch_trigger, has_temp_main_shadow) =
+            temp_digests(conn, budget, main)?;
+        Ok(FullTempSchemaCapture {
+            lease: Self {
                 main,
                 temp: filtered,
             },
-            full,
-        ))
+            full_temp_digest,
+            has_scratch_trigger,
+            has_temp_main_shadow,
+        })
     }
 
     /// True when the connection's schema is the one this lease captured. A

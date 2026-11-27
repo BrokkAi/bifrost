@@ -691,9 +691,11 @@ macro_rules! query_step_ops {
             /// `supertypes`, ...) yields the related declaration or site, not
             /// the input. A containment relation (`members`, `owner`) can cross
             /// files where a type and its members are declared apart (Rust
-            /// impl blocks, C++ out-of-line definitions, partial classes). The
-            /// build and generation relations yield rows that belong to build
-            /// files or generation sites. Steps that stay in the input's file
+            /// impl blocks, C++ out-of-line definitions, partial classes). A
+            /// field access relation (`field_writes_of`, `field_reads_of`)
+            /// yields the writes or reads in every procedure that uses the
+            /// field, wherever it lies. The build and generation relations
+            /// yield rows that belong to build files or generation sites. Steps that stay in the input's file
             /// are not listed: `enclosing_decl`, `procedure_of`, filters,
             /// projections, and the facts the analyzer derives about the input
             /// itself (the Python hierarchy facts are located at their root).
@@ -729,6 +731,13 @@ macro_rules! query_step_ops {
                         | Self::SegmentTarget
                         | Self::ExportTarget
                         | Self::DispatchTargets
+                        // The row is the pointer access, which can be outside
+                        // the file containing the origin procedure.
+                        | Self::RustPointerFindings
+                        // Field accesses: the writes and reads of a field are
+                        // found in the procedures that use it, in any file.
+                        | Self::FieldWritesOf
+                        | Self::FieldReadsOf
                         // Containment that can be declared apart.
                         | Self::Members
                         | Self::Owner

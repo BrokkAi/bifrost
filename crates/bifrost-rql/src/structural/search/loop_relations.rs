@@ -120,6 +120,9 @@ fn report_open(
         cause,
     );
     diagnostic.source = procedure.diagnostic_source();
+    if cause.is_none() {
+        diagnostic.origin_paths = DiagnosticOriginPaths::single_file(procedure.file());
+    }
     diagnostics.push(diagnostic);
 }
 
@@ -145,6 +148,7 @@ pub(super) fn loop_relation_expansions<'a>(
                 brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(_)
                 | brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ArtifactUnavailable(_)
                 | brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceGap(_) => None,
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::GapOrigin(_) => reason.execution_cause(),
             };
             report_open(workspace.analyzer(), procedure, reason, cause, diagnostics);
             return Vec::new();

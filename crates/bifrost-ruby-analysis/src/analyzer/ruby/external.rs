@@ -813,7 +813,7 @@ mod tests {
         parameter_type: TypeRef,
         return_type: TypeRef,
     ) -> brokk_bifrost_analysis::analyzer::semantic_model::model::MemberFact {
-        brokk_bifrost_analysis::analyzer::semantic_model::model::MemberFact { target_independent: None, inherent_impl_self_arguments: None,
+        brokk_bifrost_analysis::analyzer::semantic_model::model::MemberFact { target_independent: None, inherent_impl_self_arguments: None, inherent_impl_bounds: None,
             id: "member.Widget.call".to_owned(),
             owner: "type.Widget".to_owned(),
             name: "call".to_owned(),

@@ -18,6 +18,7 @@
 //!
 //! Tracked by issue #2433.
 
+mod control_reaches;
 mod coverage;
 mod eval;
 mod introspect;
@@ -31,6 +32,8 @@ pub use coverage::{
     MAX_RETAINED_RELATIONAL_OBLIGATIONS, RelationCoverage, RelationalInput, RelationalObligation,
     RelationalObligationKind,
 };
+pub(crate) use coverage::{FilePartitionedCoverage, FilePartitionedInput};
+pub(crate) use eval::evaluate_plan_ir_with_budget_and_file_inputs;
 pub use eval::{
     MAX_VIOLATION_REPRESENTATIVE_TUPLES, RelationalAssertionEvaluation,
     RelationalAssertionEvaluationError, RelationalAssertionViolation, RelationalEvaluationWork,
@@ -48,6 +51,9 @@ pub use ir::{
     expansion_result_domain, query_schema,
 };
 pub use lower::lower_relational_assertion_plan;
+pub(crate) use lower::{
+    prove_prepared_relational_source_keys, relational_file_partitioning_is_proved,
+};
 pub(crate) use occurrence::lower_occurrence_assert;
 pub use validate::{RelationalAssertionPlanError, validate_limits, validate_plan_ir};
 
@@ -55,3 +61,9 @@ pub use validate::{RelationalAssertionPlanError, validate_limits, validate_plan_
 mod tests;
 
 pub(crate) use eval::{ReplayConstraints, ReplayInput, replay_candidate_ir};
+
+pub(crate) use eval::evaluate_plan_ir_with_budget;
+
+pub(crate) use control_reaches::ControlReachesPlan;
+#[cfg(test)]
+pub(crate) use control_reaches::EndpointInput;

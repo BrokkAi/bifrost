@@ -10,11 +10,11 @@ mod source_budget_acceptance;
 use super::tests::inline_project::InlineTestProject;
 use super::*;
 use crate::analyzer::AnalyzerConfig;
-use brokk_bifrost_core::retention_budget::{RetentionBudget, SharedBackingLease};
-use brokk_bifrost_test_macros::hardwon;
-use brokk_bifrost_tools::site_context::{
+use brokk_bifrost_analysis::site_context::{
     KnownValueView, SiteLocationView, SiteValueView, UnrenderedReason,
 };
+use brokk_bifrost_core::retention_budget::{RetentionBudget, SharedBackingLease};
+use brokk_bifrost_test_macros::hardwon;
 use std::cell::RefCell;
 use std::sync::Weak;
 

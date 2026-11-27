@@ -5,7 +5,7 @@ use super::super::occurrences::{OccurrenceClass, OccurrenceRole};
 use super::python_class_hierarchy::{
     HierarchyDecision, attach_hierarchy_premises, hierarchy_premise, override_premise,
 };
-use super::python_rule_facts::{named_children, node_text, parse_python, python_range_for_unit};
+use super::python_rule_facts::{named_children, node_text, python_range_for_unit};
 use super::*;
 use crate::analyzer::semantic::type_flow::ClassIdentity;
 use crate::analyzer::structural::occurrence_rows::OccurrenceTarget;
@@ -229,7 +229,8 @@ pub(super) fn expansions_for_declaration(
         )];
     }
 
-    let mut environment_cache = super::environment::EnvironmentTraversalCache::default();
+    let mut environment_cache =
+        super::environment::EnvironmentTraversalCache::default().with_cancellation(cancellation);
     let environment = environment_cache.environment_for(analyzer, declaration.unit.source());
 
     let (root, class_owner) = if declaration.unit.kind() == CodeUnitType::Class {
@@ -327,6 +328,7 @@ pub(super) fn expansions_for_declaration(
                     &occurrence_rows,
                     &mro_context.source_prefix,
                     semantic,
+                    &mut environment_cache,
                     cancellation,
                 ));
             } else {
@@ -422,11 +424,13 @@ fn source_mro_prefix(mro: &[ClassIdentity]) -> Vec<CodeUnit> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn set_target_non_triviality(
     fact: &mut PipelineExpansion,
     analyzer: &dyn IAnalyzer,
     semantic: &mut super::semantic::SemanticQueryContext<'_>,
     target: &CodeUnit,
+    environment_cache: &mut super::environment::EnvironmentTraversalCache,
     occurrence_cache: &mut super::occurrences::OccurrenceTraversalCache,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
@@ -466,7 +470,11 @@ fn set_target_non_triviality(
                     .all(|role| rows.completeness.covers(*role))
                     .then(|| {
                         super::python_rule_facts::python_method_non_trivial(
-                            analyzer, semantic, target, &resolved,
+                            analyzer,
+                            environment_cache,
+                            semantic,
+                            target,
+                            &resolved,
                         )
                     })
                     .flatten()
@@ -624,6 +632,7 @@ fn lifecycle_facts_for_name(
                     analyzer,
                     semantic,
                     target,
+                    environment_cache,
                     occurrence_cache,
                     cancellation,
                     diagnostics,
@@ -724,6 +733,7 @@ fn lifecycle_facts_for_name(
                     analyzer,
                     semantic,
                     &target,
+                    environment_cache,
                     occurrence_cache,
                     cancellation,
                     diagnostics,
@@ -932,6 +942,7 @@ fn lifecycle_facts_for_name(
                     analyzer,
                     semantic,
                     target,
+                    environment_cache,
                     occurrence_cache,
                     cancellation,
                     diagnostics,
@@ -1014,6 +1025,7 @@ fn lifecycle_facts_for_name(
                     analyzer,
                     semantic,
                     target,
+                    environment_cache,
                     occurrence_cache,
                     cancellation,
                     diagnostics,
@@ -1153,6 +1165,7 @@ fn lifecycle_calls_for_method(
         .then(|| {
             let super_aliases = lifecycle_super_alias_bindings(
                 analyzer,
+                environment_cache,
                 method,
                 &occurrence_rows,
                 &environment,
@@ -1170,6 +1183,7 @@ fn lifecycle_calls_for_method(
 
 fn lifecycle_super_alias_bindings(
     analyzer: &dyn IAnalyzer,
+    environment_cache: &mut super::environment::EnvironmentTraversalCache,
     method: &CodeUnit,
     occurrences: &[crate::analyzer::structural::occurrence_rows::OccurrenceRow],
     environment: &EnvironmentFileResult,
@@ -1181,14 +1195,15 @@ fn lifecycle_super_alias_bindings(
     let Some(range) = python_range_for_unit(analyzer, method) else {
         return aliases;
     };
-    let Some(source) = analyzer.get_source(&CodeUnit::file_scope(method.source().clone()), false)
+    let Some(python_source) = environment_cache.python_source_file(analyzer, method.source())
     else {
         return aliases;
     };
-    let Some(tree) = parse_python(&source).filter(|tree| !tree.root_node().has_error()) else {
+    let source = python_source.text();
+    let Ok(tree) = python_source.complete_tree() else {
         return aliases;
     };
-    let Some(definition) = super::python_rule_facts::python_definition_node(&tree, method, &range)
+    let Some(definition) = super::python_rule_facts::python_definition_node(tree, method, &range)
     else {
         return aliases;
     };
@@ -1217,7 +1232,7 @@ fn lifecycle_super_alias_bindings(
             let Some(attribute) = value.child_by_field_name("attribute") else {
                 continue;
             };
-            let Some(member) = node_text(&source, attribute) else {
+            let Some(member) = node_text(source, attribute) else {
                 continue;
             };
             let Some(receiver) = value.child_by_field_name("object") else {
@@ -1574,6 +1589,7 @@ fn lifecycle_target_non_trivial(
     analyzer: &dyn IAnalyzer,
     semantic: &mut super::semantic::SemanticQueryContext<'_>,
     target: &CodeUnit,
+    environment_cache: &mut super::environment::EnvironmentTraversalCache,
     occurrence_cache: &mut super::occurrences::OccurrenceTraversalCache,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
@@ -1601,7 +1617,11 @@ fn lifecycle_target_non_trivial(
                 .all(|role| rows.completeness.covers(*role))
                 .then(|| {
                     super::python_rule_facts::python_method_non_trivial(
-                        analyzer, semantic, target, &resolved,
+                        analyzer,
+                        environment_cache,
+                        semantic,
+                        target,
+                        &resolved,
                     )
                 })
                 .flatten()
@@ -1705,12 +1725,13 @@ fn set_target_reads_self(
     fact: &mut PipelineExpansion,
     analyzer: &dyn IAnalyzer,
     target: &CodeUnit,
+    environment_cache: &mut super::environment::EnvironmentTraversalCache,
 ) {
     let PipelineValue::PythonHierarchyFact(value) = &mut fact.value else {
         unreachable!("initializer dispatch facts use the Python hierarchy value")
     };
     value.target_reads_self =
-        super::python_rule_facts::python_method_reads_receiver(analyzer, target);
+        super::python_rule_facts::python_method_reads_receiver(analyzer, environment_cache, target);
     if value.target_reads_self.is_none() {
         value.coverage = "open";
         value.reason = Some("target_receiver_read_unavailable");
@@ -2160,6 +2181,7 @@ fn init_calls_subclass_facts(
     occurrences: &[crate::analyzer::structural::occurrence_rows::OccurrenceRow],
     mro: &[CodeUnit],
     semantic: &mut super::semantic::SemanticQueryContext<'_>,
+    environment_cache: &mut super::environment::EnvironmentTraversalCache,
     cancellation: Option<&CancellationToken>,
 ) -> Vec<PipelineExpansion> {
     let methods = direct_methods(analyzer, owner, "__init__");
@@ -2386,7 +2408,12 @@ fn init_calls_subclass_facts(
                         Some(name.to_owned()),
                         Some(called_rank),
                     );
-                    set_target_reads_self(&mut fact, analyzer, &descendant_method);
+                    set_target_reads_self(
+                        &mut fact,
+                        analyzer,
+                        &descendant_method,
+                        environment_cache,
+                    );
                     attach_hierarchy_premises(&mut fact, std::slice::from_ref(&premise));
                     output.push(fact);
                 }

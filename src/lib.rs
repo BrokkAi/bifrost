@@ -1,4 +1,4 @@
-//! Stable CLI and Python facade for the Bifrost workspace packages.
+//! Stable Rust and CLI facade for the Bifrost workspace packages.
 
 pub use brokk_bifrost_analysis::analyzer::PythonSemanticModelWorkspaceContext;
 pub mod mcp_install;
@@ -13,8 +13,6 @@ pub mod owasp_benchmark;
 // The OpenSSF CVE Benchmark scorer (#11041), built on the OWASP harness's
 // policy rendering and evaluation.
 pub mod ossf_cve_benchmark;
-#[cfg(feature = "python")]
-mod python_module;
 mod shard;
 // Stage 4 of the procedure-summary foundry (#1871). It runs generated fixtures
 // through the production policy evaluator, so it needs both the foundry IR from
@@ -89,7 +87,15 @@ pub fn install_bifrost_semantic_model_packs() -> Result<(), String> {
 fn register_bifrost_semantic_model_packs(
     catalog: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticPackCatalog,
     coverage: &brokk_bifrost_analysis::analyzer::packs_document::ReleaseCoverage,
-) -> Result<Vec<brokk_bifrost_analysis::analyzer::semantic_model::CatalogLeaseToken>, String> {
+) -> Result<
+    brokk_bifrost_analysis::analyzer::packs_document::SemanticModelCatalogBootstrapOutcome,
+    String,
+> {
+    use brokk_bifrost_analysis::analyzer::packs_document::{
+        ReleaseBundleWitness, SemanticModelCatalogBootstrapOutcome,
+    };
+    use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelReleaseSelection;
+
     let bundle = match std::env::var_os(open_packs::SEMANTIC_BUNDLE_ENV) {
         Some(bundle) if bundle.is_empty() => {
             return Err(format!(
@@ -97,33 +103,59 @@ fn register_bifrost_semantic_model_packs(
                 open_packs::SEMANTIC_BUNDLE_ENV
             ));
         }
-        Some(bundle) => Some(std::path::PathBuf::from(bundle)),
+        Some(bundle) => {
+            open_packs::AcquiredSemanticBundle::Selected(std::path::PathBuf::from(bundle))
+        }
         // A running background acquisition is awaited here; the MCP warm
         // reaches this only in its expensive stage (#11030).
-        None => open_packs::semantic_bundle_root()?,
+        None => open_packs::acquired_semantic_bundle()?,
     };
-    if let Some(root) = bundle.as_deref() {
-        let (installed, leases) =
-            brokk_bifrost_semantic_packs::release_bundle::install_release_bundle_with_leases(
-                root, catalog, coverage,
-            )
-            .map_err(|error| {
-                format!("failed to install configured open semantic packs: {error}")
-            })?;
-        if installed.is_empty()
-            && matches!(
-                coverage,
-                brokk_bifrost_analysis::analyzer::packs_document::ReleaseCoverage::WholeRelease
-            )
-        {
-            return Err("configured open semantic bundle installs no compatible packs".into());
+    match bundle {
+        open_packs::AcquiredSemanticBundle::Selected(root) => {
+            let (installed, leases, witness) =
+                brokk_bifrost_semantic_packs::release_bundle::install_release_bundle_with_leases_and_witness(
+                    &root, catalog, coverage,
+                )
+                .map_err(|error| {
+                    format!("failed to install configured open semantic packs: {error}")
+                })?;
+            if installed.is_empty()
+                && matches!(
+                    coverage,
+                    brokk_bifrost_analysis::analyzer::packs_document::ReleaseCoverage::WholeRelease
+                )
+            {
+                return Err("configured open semantic bundle installs no compatible packs".into());
+            }
+            let entries = installed
+                .iter()
+                .map(
+                    brokk_bifrost_semantic_packs::release_bundle::ReleasePackInstallation::selected_release_entry,
+                )
+                .collect();
+            Ok(SemanticModelCatalogBootstrapOutcome {
+                release_selection: SemanticModelReleaseSelection::selected(entries),
+                release_bundle_witness: Some(witness),
+                leases,
+            })
         }
-        return Ok(leases);
+        open_packs::AcquiredSemanticBundle::SelectedEmpty => {
+            // Acquisition ran against the shared launcher catalog and selected
+            // no semantic bundle. Return an explicit empty release selection
+            // so stale startup rows in that catalog cannot leak back in (#14481).
+            Ok(SemanticModelCatalogBootstrapOutcome {
+                release_selection: SemanticModelReleaseSelection::empty_selected(),
+                release_bundle_witness: ReleaseBundleWitness::capture(None),
+                leases: Vec::new(),
+            })
+        }
+        open_packs::AcquiredSemanticBundle::NotRequested => {
+            // The engine ships no product packs (#4438). Without a configured
+            // or acquired bundle, no startup release authority was exercised;
+            // ambient/service-owned catalogs keep their unscoped behavior.
+            Ok(SemanticModelCatalogBootstrapOutcome::unscoped(Vec::new()))
+        }
     }
-    // The engine ships no product packs (#4438). Without a configured or
-    // acquired bundle the catalog stays empty; offline hosts point the
-    // variable above at an extracted packs release.
-    Ok(Vec::new())
 }
 
 /// Pack-consumer profile for this exact engine build.

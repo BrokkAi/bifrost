@@ -20,6 +20,7 @@ use crate::analyzer::semantic_model::{
 use crate::analyzer::workspace::EmptyAnalyzer;
 use crate::{Language, TestProject};
 use brokk_bifrost_semantic::analyzer::semantic_model::catalog::statements as questions;
+use brokk_bifrost_store::analyzer::store::model_catalog::CatalogRowReaderStoreExt;
 use rusqlite::Connection;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -676,7 +677,7 @@ fn assert_catalog_row_index_parity(
         ("rules", questions::RULES),
         ("summaries", questions::ALL_SUMMARIES),
     ] {
-        let rows = (&reader as &dyn crate::analyzer::store::model_catalog::CatalogRowReader)
+        let rows = (&reader as &dyn brokk_bifrost_store_api::model_catalog::CatalogRowReader)
             .raw_records::<Value>(sql, &[], &original.shards)
             .unwrap();
         let mut actual = Vec::new();
@@ -707,7 +708,7 @@ fn assert_catalog_row_index_parity(
                 }));
             }
             assert_eq!(
-                (&reader as &dyn crate::analyzer::store::model_catalog::CatalogRowReader)
+                (&reader as &dyn brokk_bifrost_store_api::model_catalog::CatalogRowReader)
                     .callable_values_presence(shard.row_store.unwrap())
                     .unwrap(),
                 shard.has_callable_values,
@@ -722,7 +723,7 @@ fn assert_catalog_row_index_parity(
         use brokk_bifrost_semantic::analyzer::semantic_model::catalog::rows::SemanticPayloadFamily;
         for family in SemanticPayloadFamily::ALL {
             assert_eq!(
-                (&reader as &dyn crate::analyzer::store::model_catalog::CatalogRowReader)
+                (&reader as &dyn brokk_bifrost_store_api::model_catalog::CatalogRowReader)
                     .payload_family_presence(shard.row_store.unwrap(), family)
                     .unwrap(),
                 family.is_present(shard.decoded()),
@@ -778,7 +779,7 @@ fn assert_catalog_row_index_parity(
         }
         if let Some(summaries) = shard.decoded().payload().procedure_summaries() {
             assert_eq!(
-                (&reader as &dyn crate::analyzer::store::model_catalog::CatalogRowReader)
+                (&reader as &dyn brokk_bifrost_store_api::model_catalog::CatalogRowReader)
                     .procedure_summary_shard_order(shard, &original.shards)
                     .unwrap(),
                 original
@@ -789,7 +790,7 @@ fn assert_catalog_row_index_parity(
             for summary in summaries {
                 let roots = [summary.id.as_str()];
                 assert_eq!(
-                    (&reader as &dyn crate::analyzer::store::model_catalog::CatalogRowReader)
+                    (&reader as &dyn brokk_bifrost_store_api::model_catalog::CatalogRowReader)
                         .procedure_summary_family(shard, roots)
                         .unwrap(),
                     original
@@ -1703,6 +1704,238 @@ fn lifecycle_claims_survive_catalog_row_and_decoded_readers() {
 }
 
 #[test]
+fn a_non_rust_pack_declaring_std_leaves_the_rust_root_undeclared() {
+    use crate::analyzer::semantic_model::SourceFormat;
+    use crate::analyzer::semantic_model::compiler::{CompilerOptions, compile_source};
+    let source = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixtures/rust_std_root_pack.json"
+    ));
+    let compile = |language: &str, ecosystem: &str, pack_id: &str| {
+        let mut json: Value = serde_json::from_slice(source.as_slice()).unwrap();
+        json["language"] = Value::from(language);
+        json["ecosystem"] = Value::from(ecosystem);
+        json["pack_id"] = Value::from(pack_id);
+        compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&json).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap_or_else(|diagnostics| panic!("{pack_id}: {diagnostics:#?}"))
+    };
+    let (rust, rust_reader) =
+        catalog_fixture_active(&[compile("rust", "cargo", "t.rust")], "rust-std");
+    assert!(rust.declares_type_root("std"));
+    assert!(metadata_only_active(&rust, &rust_reader).declares_type_root("std"));
+    let (other, other_reader) =
+        catalog_fixture_active(&[compile("java", "maven", "t.java")], "java-std");
+    assert!(
+        !other.declares_type_root("std"),
+        "decoded index is Rust-only"
+    );
+    assert!(
+        !metadata_only_active(&other, &other_reader).declares_type_root("std"),
+        "catalog range is Rust-only"
+    );
+}
+
+#[test]
+fn row_backed_declares_type_root_memo_charges_owner_budget_and_releases_on_invalidate() {
+    use crate::analyzer::semantic_model::SourceFormat;
+    use crate::analyzer::semantic_model::compiler::{CompilerOptions, compile_source};
+    use brokk_bifrost_core::retention_budget::RetentionBudget;
+
+    let source = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixtures/rust_std_root_pack.json"
+    ));
+    let pack = compile_source(SourceFormat::Json, source, &CompilerOptions::default())
+        .unwrap_or_else(|diagnostics| panic!("rust-std: {diagnostics:#?}"));
+    let (rust, rust_reader) = catalog_fixture_active(&[pack], "rust-std-budget");
+    let mut row_backed = (*metadata_only_active(&rust, &rust_reader)).clone();
+
+    let budget = RetentionBudget::new(64 * 1024);
+    let region = budget.region("semantic_models.type_root_memo", None);
+    row_backed.attach_type_root_memo(&region);
+
+    assert!(row_backed.declares_type_root("std"));
+    assert!(!row_backed.declares_type_root("zzz"));
+    let stats = region.stats();
+    assert_eq!(stats.entries, 2);
+    assert!(
+        stats.accounted_bytes > 0,
+        "cached type-root answers must charge the owner retention budget"
+    );
+
+    region.invalidate_all();
+    region.run_pending_tasks();
+    let cleared = region.stats();
+    assert_eq!(cleared.entries, 0);
+    assert_eq!(cleared.accounted_bytes, 0);
+
+    // Dropping the region owner leaves the activation functional without
+    // retaining uncharged entries.
+    drop(region);
+    assert!(row_backed.declares_type_root("std"));
+    assert!(!row_backed.declares_type_root("zzz"));
+
+    // A zero-capacity budget refuses admission while answers stay exact.
+    let zero_budget = RetentionBudget::new(0);
+    let zero_region = zero_budget.region("semantic_models.type_root_memo", None);
+    row_backed.attach_type_root_memo(&zero_region);
+    assert!(row_backed.declares_type_root("std"));
+    assert!(!row_backed.declares_type_root("zzz"));
+    let zero_stats = zero_region.stats();
+    assert_eq!(zero_stats.entries, 0);
+    assert_eq!(zero_stats.accounted_bytes, 0);
+    assert!(zero_stats.refused_admissions >= 2);
+}
+
+#[test]
+fn row_backed_declares_type_root_applies_declaration_guards() {
+    use crate::analyzer::semantic_model::SourceFormat;
+    use crate::analyzer::semantic_model::compiler::{CompilerOptions, compile_source};
+
+    let source = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/fixtures/rust_std_root_pack.json"
+    ));
+
+    // Case 1: every type under `std` is excluded by its target guard.
+    let mut all_excluded_json: Value = serde_json::from_slice(source).unwrap();
+    all_excluded_json["pack_id"] = json!("t.rust.guarded-only");
+    all_excluded_json["shards"][0]["payload"]["types"][0]["guard"] =
+        json!({"required_targets": ["windows"]});
+    let all_excluded_pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&all_excluded_json).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let (mut excluded_active, excluded_reader) =
+        catalog_fixture_active(&[all_excluded_pack], "rust-std-guarded-only");
+    let mutable = Arc::get_mut(&mut excluded_active).unwrap();
+    for shard in &mut mutable.shards {
+        Arc::get_mut(&mut Arc::get_mut(shard).unwrap().metadata)
+            .unwrap()
+            .matched_evidence
+            .target = Some("linux".into());
+    }
+    mutable.indexes = MatcherIndexes::build(
+        &mutable.shards,
+        SemanticModelRuntimeLimits::default(),
+        &CancellationToken::new(),
+        &mut mutable.report,
+    )
+    .unwrap();
+    assert!(
+        !excluded_active.declares_type_root("std"),
+        "decoded index excludes guarded std type on linux"
+    );
+    assert!(
+        !metadata_only_active(&excluded_active, &excluded_reader).declares_type_root("std"),
+        "row-backed TYPE_ROOT_PRESENT must also exclude guarded std type on linux"
+    );
+
+    // Case 2: first type in lexical name order (`std.a_win_only`) is excluded by
+    // target guard, while a later type (`std.z_all`) is unguarded.
+    let mut mixed_json: Value = serde_json::from_slice(source).unwrap();
+    mixed_json["pack_id"] = json!("t.rust.guarded-mixed");
+    let base_type = mixed_json["shards"][0]["payload"]["types"][0].clone();
+    let mut excluded_first = base_type.clone();
+    excluded_first["id"] = json!("std.a_win_only");
+    excluded_first["name"] = json!("std.a_win_only");
+    excluded_first["guard"] = json!({"required_targets": ["windows"]});
+    let mut unguarded_second = base_type;
+    unguarded_second["id"] = json!("std.z_all");
+    unguarded_second["name"] = json!("std.z_all");
+    mixed_json["shards"][0]["payload"]["types"] = json!([excluded_first, unguarded_second]);
+    let mixed_pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&mixed_json).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let (mut mixed_active, mixed_reader) =
+        catalog_fixture_active(&[mixed_pack], "rust-std-guarded-mixed");
+    let mutable = Arc::get_mut(&mut mixed_active).unwrap();
+    for shard in &mut mutable.shards {
+        Arc::get_mut(&mut Arc::get_mut(shard).unwrap().metadata)
+            .unwrap()
+            .matched_evidence
+            .target = Some("linux".into());
+    }
+    mutable.indexes = MatcherIndexes::build(
+        &mutable.shards,
+        SemanticModelRuntimeLimits::default(),
+        &CancellationToken::new(),
+        &mut mutable.report,
+    )
+    .unwrap();
+    assert!(
+        mixed_active.declares_type_root("std"),
+        "decoded index keeps unguarded std.z_all"
+    );
+    assert!(
+        metadata_only_active(&mixed_active, &mixed_reader).declares_type_root("std"),
+        "row-backed lookup must continue past an excluded LIMIT 1 witness to std.z_all"
+    );
+
+    // Case 3: mixed decoded + row-backed activation where the decoded shard's
+    // lexicographically first type (`std.a_win_only`) is excluded by guard and
+    // discarded by merged_question, while a second row-backed shard declares
+    // unguarded `std.z_all`.
+    let mut decoded_pack_json: Value = serde_json::from_slice(source).unwrap();
+    decoded_pack_json["pack_id"] = json!("t.rust.mixed-decoded");
+    decoded_pack_json["shards"][0]["payload"]["types"][0]["id"] = json!("std.a_win_only");
+    decoded_pack_json["shards"][0]["payload"]["types"][0]["name"] = json!("std.a_win_only");
+    decoded_pack_json["shards"][0]["payload"]["types"][0]["guard"] =
+        json!({"required_targets": ["windows"]});
+    let mut row_pack_json: Value = serde_json::from_slice(source).unwrap();
+    row_pack_json["pack_id"] = json!("t.rust.mixed-row");
+    row_pack_json["shards"][0]["payload"]["types"][0]["id"] = json!("std.z_all");
+    row_pack_json["shards"][0]["payload"]["types"][0]["name"] = json!("std.z_all");
+    let decoded_pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&decoded_pack_json).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let row_pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&row_pack_json).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let (mut hybrid_active, hybrid_reader) =
+        catalog_fixture_active(&[decoded_pack, row_pack], "rust-std-hybrid-decoded-row");
+    let mutable = Arc::get_mut(&mut hybrid_active).unwrap();
+    for (idx, shard) in mutable.shards.iter_mut().enumerate() {
+        let shard_mut = Arc::get_mut(shard).unwrap();
+        Arc::get_mut(&mut shard_mut.metadata)
+            .unwrap()
+            .matched_evidence
+            .target = Some("linux".into());
+        if idx == 1 {
+            // Leave shard 0 decoded (excluded on linux) and shard 1 row-backed (unguarded).
+            shard_mut.decoded = None;
+        }
+    }
+    mutable.source_reader = Some(Arc::new(hybrid_reader));
+    mutable.indexes = MatcherIndexes::build(
+        &mutable.shards,
+        SemanticModelRuntimeLimits::default(),
+        &CancellationToken::new(),
+        &mut mutable.report,
+    )
+    .unwrap();
+    assert!(
+        hybrid_active.declares_type_root("std"),
+        "mixed decoded+row-backed activation must not let a discarded decoded LIMIT 1 witness hide row-backed std.z_all"
+    );
+}
+
+#[test]
 fn catalog_row_index_parity_for_golden_packs() {
     let _languages = neutral_catalog_languages();
     use crate::analyzer::semantic_model::SourceFormat;
@@ -2003,7 +2236,9 @@ fn assert_group_parity_with_reader(
         }
     }
     let cancellation = CancellationToken::new();
-    let (symbols, relations) = overlay_declarations(
+    let ActivationDeclarations {
+        symbols, relations, ..
+    } = overlay_declarations(
         analyzer,
         active,
         &cancellation,
@@ -2167,6 +2402,16 @@ fn assert_active_keyed_parity(
                     records(single_reader_rows(rows.all_type_records_named(&key[0])).collect()),
                     "{label}: raw records"
                 );
+                let root = key[0]
+                    .split_once('.')
+                    .map_or(key[0].as_str(), |(root, _)| root);
+                assert_eq!(
+                    decoded.declares_type_root(root),
+                    rows.declares_type_root(root),
+                    "{label}: root {root}"
+                );
+                assert!(!decoded.declares_type_root("absent_root_13601"));
+                assert!(!rows.declares_type_root("absent_root_13601"));
             }
             "members_id" => {
                 matched(
@@ -3838,10 +4083,10 @@ fn catalog_row_search_parity_for_real_bundle() {
         .flat_map(|(types, _, _)| types.iter().map(|t| t.id.clone()))
         .collect::<BTreeSet<_>>();
     let mut qualifications = HashMap::default();
-    (&reader as &dyn crate::analyzer::store::model_catalog::CatalogRowReader)
+    (&reader as &dyn brokk_bifrost_store_api::model_catalog::CatalogRowReader)
         .visit_owned_rows(
             questions::SEARCH_OWNER_QUALIFICATIONS,
-            rusqlite::named_params! { ":ids":serde_json::to_string(&owner_ids).unwrap() },
+            brokk_bifrost_store_api::catalog_params! { ":ids":serde_json::to_string(&owner_ids).unwrap() },
             None,
             |row| {
                 super::row_entry_points::reduce_owner_qualification_row(&mut qualifications, row)?;
@@ -5125,9 +5370,9 @@ mod partition_tests {
     use super::*;
     use crate::analyzer::semantic_model::catalog::CatalogError;
     use crate::analyzer::semantic_model::runtime::FamilyOpen;
-    use crate::analyzer::store::model_catalog::{
-        CatalogRowReader, OwnedCatalogRows, ReaderBinding, RequestRowReader, RequestRowReaderSource,
-    };
+    use crate::analyzer::store::model_catalog::{RequestRowReader, RequestRowReaderSource};
+    use brokk_bifrost_store_api::model_catalog::ReaderBinding;
+    use brokk_bifrost_store_api::model_catalog::{CatalogRowReader, OwnedCatalogRows};
 
     fn request_reader(
         reader: &crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader,
@@ -5164,10 +5409,21 @@ mod partition_tests {
     }
 
     impl CatalogRowReader for DistinctReader {
+        fn row_error(
+            &self,
+            operation: &'static str,
+            error: brokk_bifrost_store_api::model_catalog::CatalogRowError,
+        ) -> brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError {
+            brokk_bifrost_store::analyzer::store::model_catalog::catalog_row_error(operation, error)
+        }
+
         fn owned_rows(
             &self,
             statement: &str,
-            bindings: &[(&str, &dyn rusqlite::ToSql)],
+            bindings: &[(
+                &str,
+                brokk_bifrost_store_api::model_catalog::CatalogParam<'_>,
+            )],
             cancellation: &CancellationToken,
         ) -> Result<OwnedCatalogRows, CatalogError> {
             let mut rows = self.reader.owned_rows(statement, bindings, cancellation)?;
@@ -5512,12 +5768,12 @@ mod partition_tests {
             Some(cache.clone()),
             &[],
         );
-        let key = crate::analyzer::store::semantic_composition::SearchCandidateKey {
+        let key = brokk_bifrost_store_api::semantic_composition::SearchCandidateKey {
             realm: None,
             build: overlay.build_identity,
             jvm_binding: Some(ReaderBinding([1; 32])),
         };
-        let jvm = crate::analyzer::store::semantic_composition::SearchCandidateKey {
+        let jvm = brokk_bifrost_store_api::semantic_composition::SearchCandidateKey {
             realm: Some("jvm".into()),
             ..key.clone()
         };
@@ -5641,12 +5897,12 @@ mod partition_tests {
         for shard in &active.shards {
             assert_eq!(reads.selects_active_shard(shard), shard.decoded.is_none());
         }
-        let key = crate::analyzer::store::semantic_composition::SearchCandidateKey {
+        let key = brokk_bifrost_store_api::semantic_composition::SearchCandidateKey {
             realm: None,
             build: overlay.build_identity,
             jvm_binding: Some(ReaderBinding([1; 32])),
         };
-        let jvm = crate::analyzer::store::semantic_composition::SearchCandidateKey {
+        let jvm = brokk_bifrost_store_api::semantic_composition::SearchCandidateKey {
             realm: Some("jvm".into()),
             ..key.clone()
         };
@@ -5843,7 +6099,7 @@ mod partition_tests {
             Some(cache.clone()),
             &[],
         );
-        let key = crate::analyzer::store::semantic_composition::SearchCandidateKey {
+        let key = brokk_bifrost_store_api::semantic_composition::SearchCandidateKey {
             realm: None,
             build: overlay.build_identity,
             jvm_binding: Some(ReaderBinding([1; 32])),
@@ -5899,7 +6155,7 @@ mod partition_tests {
         // Pin build and binding to isolate the relevance selection itself.
         assert_ne!(old_digest, overlay.effective_search_inputs(&key).digest());
         assert_eq!(relevance.lock().unwrap().get(&new_sha), Some(&true));
-        let new_key = crate::analyzer::store::semantic_composition::SearchCandidateKey {
+        let new_key = brokk_bifrost_store_api::semantic_composition::SearchCandidateKey {
             build: overlay.build_identity,
             ..key
         };
@@ -5961,7 +6217,7 @@ mod partition_tests {
                 None,
                 &[],
             );
-            let key = crate::analyzer::store::semantic_composition::SearchCandidateKey {
+            let key = brokk_bifrost_store_api::semantic_composition::SearchCandidateKey {
                 realm: None,
                 build: overlay.build_identity,
                 jvm_binding: None,
@@ -6066,10 +6322,24 @@ mod partition_tests {
             probes: Arc<AtomicUsize>,
         }
         impl CatalogRowReader for CancellingReader {
+            fn row_error(
+                &self,
+                operation: &'static str,
+                error: brokk_bifrost_store_api::model_catalog::CatalogRowError,
+            ) -> brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError
+            {
+                brokk_bifrost_store::analyzer::store::model_catalog::catalog_row_error(
+                    operation, error,
+                )
+            }
+
             fn owned_rows(
                 &self,
                 statement: &str,
-                bindings: &[(&str, &dyn rusqlite::ToSql)],
+                bindings: &[(
+                    &str,
+                    brokk_bifrost_store_api::model_catalog::CatalogParam<'_>,
+                )],
                 cancellation: &CancellationToken,
             ) -> Result<OwnedCatalogRows, CatalogError> {
                 let rows = self.reader.owned_rows(statement, bindings, cancellation)?;
@@ -6189,7 +6459,7 @@ mod partition_tests {
             .clone();
         // Hold the whole-build component constant to isolate the selection's
         // contribution; production also retains that component in the key.
-        let key = crate::analyzer::store::semantic_composition::SearchCandidateKey {
+        let key = brokk_bifrost_store_api::semantic_composition::SearchCandidateKey {
             realm: Some("jvm".into()),
             build: original.build_identity,
             jvm_binding: None,
@@ -6255,7 +6525,7 @@ mod partition_tests {
             identity(&changed, vec![symbol], Vec::new(), &[]),
             "selected shard"
         );
-        let bound = crate::analyzer::store::semantic_composition::SearchCandidateKey {
+        let bound = brokk_bifrost_store_api::semantic_composition::SearchCandidateKey {
             jvm_binding: Some(ReaderBinding([99; 32])),
             ..key.clone()
         };
@@ -6290,7 +6560,7 @@ mod partition_tests {
         let first = overlay.search_symbols(&patterns, Some(&token), None);
         assert!(first.1);
         assert!(!first.0.is_empty());
-        let key = crate::analyzer::store::semantic_composition::SearchCandidateKey {
+        let key = brokk_bifrost_store_api::semantic_composition::SearchCandidateKey {
             realm: None,
             build: overlay.build_identity,
             jvm_binding: Some(
@@ -6307,7 +6577,7 @@ mod partition_tests {
             .composed_search_inputs
             .get_ready(&digest, &token)
             .unwrap();
-        let scoped_key = crate::analyzer::store::semantic_composition::SearchCandidateKey {
+        let scoped_key = brokk_bifrost_store_api::semantic_composition::SearchCandidateKey {
             realm: Some("jvm".into()),
             ..key
         };
@@ -6797,9 +7067,10 @@ mod partition_tests {
     )]
     fn indexed_binding_questions_match_ordinary_rows() {
         let _languages = neutral_catalog_languages();
-        use crate::analyzer::store::cache_budget::{RetainedBytes, StoreCacheBudget};
-        use crate::analyzer::store::semantic_composition::SearchCandidateKey;
+        use crate::analyzer::store::cache_budget::StoreCacheBudget;
         use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+        use brokk_bifrost_store_api::cache_budget::RetainedBytes;
+        use brokk_bifrost_store_api::semantic_composition::SearchCandidateKey;
         use std::sync::atomic::{AtomicUsize, Ordering};
         #[derive(Debug)]
         struct Source(Arc<crate::analyzer::store::model_catalog::CatalogRuntimeSourceReader>);
@@ -7025,7 +7296,7 @@ mod partition_tests {
     fn open_binding_does_not_publish_indexed_questions() {
         let _languages = neutral_catalog_languages();
         use crate::analyzer::store::cache_budget::StoreCacheBudget;
-        use crate::analyzer::store::semantic_composition::SearchCandidateKey;
+        use brokk_bifrost_store_api::semantic_composition::SearchCandidateKey;
         #[derive(Debug)]
         struct UncertifiedSource;
         impl RequestRowReaderSource for UncertifiedSource {
@@ -7259,7 +7530,7 @@ mod partition_tests {
             Arc::make_mut(published.row_source.as_mut().unwrap()).cache = Some(cache.clone());
             let caller = crate::analyzer::OuterRequest::new();
             let caller_id = caller.id();
-            let key = crate::analyzer::store::semantic_composition::SearchCandidateKey {
+            let key = brokk_bifrost_store_api::semantic_composition::SearchCandidateKey {
                 realm: None,
                 build: published.row_source.as_ref().unwrap().build_identity,
                 jvm_binding: Some(ReaderBinding([7; 32])),
@@ -8288,7 +8559,142 @@ mod partition_tests {
                 .disposition,
             SemanticModelMatchDisposition::Unique
         );
-        assert_eq!(unique_active_rules(&active).len(), 1);
+        assert_eq!(
+            read_unique_active_rules(&active, |_| true).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14922: a failed generator rule lookup aborted the unmapped-site scan"
+    )]
+    fn unmapped_scan_reports_an_open_generator_rule_lookup() {
+        struct UnavailableRuleReader;
+
+        impl CatalogRowReader for UnavailableRuleReader {
+            fn row_error(
+                &self,
+                operation: &'static str,
+                error: brokk_bifrost_store_api::model_catalog::CatalogRowError,
+            ) -> brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError
+            {
+                brokk_bifrost_store::analyzer::store::model_catalog::catalog_row_error(
+                    operation, error,
+                )
+            }
+
+            fn owned_rows(
+                &self,
+                statement: &str,
+                _bindings: &[(
+                    &str,
+                    brokk_bifrost_store_api::model_catalog::CatalogParam<'_>,
+                )],
+                _cancellation: &CancellationToken,
+            ) -> Result<OwnedCatalogRows, CatalogError> {
+                assert_eq!(statement, statements::RULES_BY_ID);
+                Err(CatalogError::FamilyOpen(FamilyOpen::jvm(
+                    "rule read failed",
+                )))
+            }
+        }
+
+        let (active, _) = row_backed_jvm_pack(vec![generator_shard()], |_| Arc::new(OpenSource));
+        let active = active.test_with_question_reader(Arc::new(UnavailableRuleReader));
+        let directory = TempDir::new().unwrap();
+        let analyzer =
+            EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
+        let report = scan_unmapped_semantic_model_sites(
+            &analyzer,
+            &active,
+            &[SemanticModelGeneratorSelector {
+                language: "java".into(),
+                trigger: RuleTrigger::Annotation {
+                    name: "com.acme.GenerateBuilder".into(),
+                },
+                site_kind: SemanticModelGeneratorSiteKind::ModelEligibleGenerator,
+            }],
+            SemanticModelUnmappedScanLimits::default(),
+            &CancellationToken::new(),
+        );
+        assert!(!report.complete);
+        assert!(report.sites.is_empty());
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.contains("rule read failed"))
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14922: a generator catalog query error unwound an interactive update"
+    )]
+    fn generator_rule_query_error_refuses_overlay_carry() {
+        struct FailedRuleReader;
+
+        impl CatalogRowReader for FailedRuleReader {
+            fn row_error(
+                &self,
+                operation: &'static str,
+                error: brokk_bifrost_store_api::model_catalog::CatalogRowError,
+            ) -> brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError
+            {
+                brokk_bifrost_store::analyzer::store::model_catalog::catalog_row_error(
+                    operation, error,
+                )
+            }
+
+            fn owned_rows(
+                &self,
+                statement: &str,
+                _bindings: &[(
+                    &str,
+                    brokk_bifrost_store_api::model_catalog::CatalogParam<'_>,
+                )],
+                _cancellation: &CancellationToken,
+            ) -> Result<OwnedCatalogRows, CatalogError> {
+                assert_eq!(statement, statements::RULES_BY_ID);
+                Err(CatalogError::sqlite(
+                    "read test generator rule",
+                    rusqlite::Error::QueryReturnedNoRows,
+                ))
+            }
+        }
+
+        let (active, _) = row_backed_jvm_pack(vec![generator_shard()], |_| Arc::new(OpenSource));
+        let directory = TempDir::new().unwrap();
+        let analyzer =
+            EmptyAnalyzer::new(Arc::new(TestProject::new(directory.path(), Language::Java)));
+        let cancellation = CancellationToken::new();
+        let mut overlay = SemanticModelOverlay::build(
+            &analyzer,
+            &active,
+            &cancellation,
+            u64::MAX,
+            &crate::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        overlay.active_models = Some(Arc::new(
+            active.test_with_question_reader(Arc::new(FailedRuleReader)),
+        ));
+        let changes = |path| BTreeSet::from([ProjectFile::new(directory.path(), path)]);
+        assert!(overlay.generated_facts_unchanged(
+            &analyzer,
+            &analyzer,
+            &changes("unrelated.rs"),
+            &BTreeMap::new(),
+            &cancellation,
+        ));
+        assert!(!overlay.generated_facts_unchanged(
+            &analyzer,
+            &analyzer,
+            &changes("Input.java"),
+            &BTreeMap::new(),
+            &cancellation,
+        ));
     }
 
     #[test]
@@ -8918,7 +9324,7 @@ mod partition_tests {
                 None,
                 &[],
             );
-            let mut key = crate::analyzer::store::semantic_composition::SearchCandidateKey {
+            let mut key = brokk_bifrost_store_api::semantic_composition::SearchCandidateKey {
                 realm: Some("jvm".into()),
                 build: row.build_identity,
                 jvm_binding: None,
@@ -8939,8 +9345,9 @@ mod partition_tests {
                 crate::analyzer::semantic::ids::StableDigest::sha256(other)
             )));
             digests.push(digest);
-            key.build =
-                crate::analyzer::store::semantic_composition::SemanticOverlayBuildIdentity([0; 32]);
+            key.build = brokk_bifrost_store_api::semantic_composition::SemanticOverlayBuildIdentity(
+                [0; 32],
+            );
             scoped_digests.push(row.effective_search_inputs(&key).digest());
         }
         assert_eq!(
@@ -9037,7 +9444,7 @@ mod partition_tests {
         let rows = metadata_only_active(&active, &reader);
         for backing in [&active, &rows] {
             assert_eq!(
-                unique_active_rules(backing).len(),
+                read_unique_active_rules(backing, |_| true).unwrap().len(),
                 2,
                 "shared rule IDs remain active in both families"
             );
@@ -9468,10 +9875,21 @@ mod partition_tests {
     }
 
     impl CatalogRowReader for LaterOpenSource {
+        fn row_error(
+            &self,
+            operation: &'static str,
+            error: brokk_bifrost_store_api::model_catalog::CatalogRowError,
+        ) -> brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError {
+            brokk_bifrost_store::analyzer::store::model_catalog::catalog_row_error(operation, error)
+        }
+
         fn owned_rows(
             &self,
             statement: &str,
-            bindings: &[(&str, &dyn rusqlite::ToSql)],
+            bindings: &[(
+                &str,
+                brokk_bifrost_store_api::model_catalog::CatalogParam<'_>,
+            )],
             cancellation: &CancellationToken,
         ) -> Result<OwnedCatalogRows, CatalogError> {
             if statement.contains(self.statement.trim_end().trim_end_matches(';')) {
@@ -9580,10 +9998,24 @@ mod partition_tests {
             cancelled: bool,
         }
         impl CatalogRowReader for RecoveringSource {
+            fn row_error(
+                &self,
+                operation: &'static str,
+                error: brokk_bifrost_store_api::model_catalog::CatalogRowError,
+            ) -> brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError
+            {
+                brokk_bifrost_store::analyzer::store::model_catalog::catalog_row_error(
+                    operation, error,
+                )
+            }
+
             fn owned_rows(
                 &self,
                 statement: &str,
-                bindings: &[(&str, &dyn rusqlite::ToSql)],
+                bindings: &[(
+                    &str,
+                    brokk_bifrost_store_api::model_catalog::CatalogParam<'_>,
+                )],
                 cancellation: &CancellationToken,
             ) -> Result<OwnedCatalogRows, CatalogError> {
                 for (index, target) in [

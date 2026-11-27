@@ -2395,13 +2395,59 @@ pub struct StructuralResult {
 mod tests {
     use super::*;
     use brokk_bifrost_analysis::analyzer::structural::StructuralFactProvider;
-    use std::{
-        path::Path,
-        time::{Duration, Instant},
-    };
+    use brokk_bifrost_analysis::gitblob::{CACHE_DIR_ENV, CACHE_ROOT_ENV};
+    use brokk_bifrost_test_macros::hardwon;
+    use std::path::Path;
 
     const SOURCE: &str = "export function answer() { return 42; }\n";
-    const SMALL_PERSISTED_OPEN_LATENCY_LIMIT: Duration = Duration::from_secs(5);
+
+    const CACHE_LOCATION_OVERRIDES: [&str; 3] = [
+        CACHE_ROOT_ENV,
+        CACHE_DIR_ENV,
+        "BIFROST_SEMANTIC_PACK_CACHE_ROOT",
+    ];
+
+    const PRIVATE_CACHE_ROOT_CHILD_ENV: &str =
+        "BIFROST_TEST_PERSISTED_OPEN_PRIVATE_CACHE_ROOT_CHILD";
+
+    /// Run `test` again in a child process without cache-location overrides so
+    /// tests of default `<project_root>/.bifrost/cache` placement stay hermetic
+    /// when a gate sets `BIFROST_CACHE_ROOT` (#15229, same pattern as #14965).
+    fn run_without_cache_overrides(test: &str) -> bool {
+        if CACHE_LOCATION_OVERRIDES
+            .iter()
+            .all(|name| std::env::var_os(name).is_none_or(|value| value.is_empty()))
+        {
+            return false;
+        }
+        let platform_cache = tempfile::tempdir().expect("private platform cache for the child");
+        rerun_in_child(test, |command| {
+            for name in CACHE_LOCATION_OVERRIDES {
+                command.env_remove(name);
+            }
+            command
+                .env("XDG_CACHE_HOME", platform_cache.path())
+                .env("LOCALAPPDATA", platform_cache.path());
+            #[cfg(target_os = "macos")]
+            command.env("HOME", platform_cache.path());
+        });
+        true
+    }
+
+    /// Run one test of this binary in a child process with an adjusted
+    /// environment, requiring the child to run and pass exactly that test.
+    fn rerun_in_child(test: &str, configure: impl FnOnce(&mut std::process::Command)) {
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        command.args(["--exact", test, "--nocapture"]);
+        configure(&mut command);
+        let output = command.output().expect("run the test in a child process");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{test}: the child must run and pass exactly one test; stdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
 
     fn write_project(root: &Path) {
         std::fs::write(root.join("app.ts"), SOURCE).unwrap();
@@ -2472,19 +2518,21 @@ mod tests {
     }
 
     #[test]
+    #[hardwon(
+        "#15229: default cache placement test inherited BIFROST_CACHE_ROOT from gate environment"
+    )]
     fn persisted_open_populates_a_cache_the_reopen_hydrates_from() {
+        if run_without_cache_overrides(
+            "extension::workspace::tests::persisted_open_populates_a_cache_the_reopen_hydrates_from",
+        ) {
+            return;
+        }
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         write_project(&root);
         let file = ProjectFile::new(root.clone(), "app.ts");
 
-        let first_started = Instant::now();
         let first = open(&root, true);
-        let first_elapsed = first_started.elapsed();
-        assert!(
-            first_elapsed < SMALL_PERSISTED_OPEN_LATENCY_LIMIT,
-            "first persisted open took {first_elapsed:?}; expected under {SMALL_PERSISTED_OPEN_LATENCY_LIMIT:?}"
-        );
         let project_root = first.project_root().to_path_buf();
         let store = first.store().clone();
         assert_eq!(store.requested, ExtensionPersistenceMode::Persisted);
@@ -2501,14 +2549,12 @@ mod tests {
 
         // Reuse evidence is counter-based, not timing-based: the reopened
         // provider must answer from a hydrated snapshot without a single
-        // parse-and-normalize extraction.
-        let second_started = Instant::now();
+        // parse-and-normalize extraction. Wall-clock ceilings on the two opens
+        // measured the host (#14777). Open no longer rewrites a populated store
+        // (no VACUUM to the preferred page size); `cache_db`'s
+        // `populated_wal_store_keeps_legacy_page_size_without_losing_rows_or_metadata`
+        // pins that with an active reader.
         let second = open(&root, true);
-        let second_elapsed = second_started.elapsed();
-        assert!(
-            second_elapsed < SMALL_PERSISTED_OPEN_LATENCY_LIMIT,
-            "persisted reopen took {second_elapsed:?}; expected under {SMALL_PERSISTED_OPEN_LATENCY_LIMIT:?}"
-        );
         assert_eq!(second.generation(), &generation);
         assert_eq!(second.store(), &store);
         let provider = provider(&second);
@@ -2521,6 +2567,109 @@ mod tests {
             "a persisted reopen must reuse the populated cache, not re-extract"
         );
         assert_eq!(provider.structural_hydration_count(), hydrated_before + 1);
+    }
+
+    #[test]
+    #[hardwon(
+        "#15229: persisted open and reopen must share a relocated private BIFROST_CACHE_ROOT"
+    )]
+    fn persisted_open_reopen_hydrates_under_private_cache_root() {
+        let test_name =
+            "extension::workspace::tests::persisted_open_reopen_hydrates_under_private_cache_root";
+        if std::env::var_os(PRIVATE_CACHE_ROOT_CHILD_ENV).is_none() {
+            let private_cache_root = tempfile::tempdir().unwrap();
+            let private_xdg = tempfile::tempdir().unwrap();
+            rerun_in_child(test_name, |command| {
+                for name in CACHE_LOCATION_OVERRIDES {
+                    command.env_remove(name);
+                }
+                command
+                    .env(PRIVATE_CACHE_ROOT_CHILD_ENV, "1")
+                    .env(CACHE_ROOT_ENV, private_cache_root.path())
+                    .env("XDG_CACHE_HOME", private_xdg.path())
+                    .env("LOCALAPPDATA", private_xdg.path());
+                #[cfg(target_os = "macos")]
+                command.env("HOME", private_xdg.path());
+            });
+            return;
+        }
+
+        let expected_cache_root = PathBuf::from(
+            std::env::var_os(CACHE_ROOT_ENV)
+                .expect("child process receives private BIFROST_CACHE_ROOT"),
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        write_project(&root);
+        let file = ProjectFile::new(root.clone(), "app.ts");
+
+        let first = open(&root, true);
+        let project_root = first.project_root().to_path_buf();
+        let store = first.store().clone();
+        assert_eq!(store.requested, ExtensionPersistenceMode::Persisted);
+        assert_eq!(store.engaged, ExtensionPersistenceMode::Persisted);
+        assert!(store.diagnostics.is_empty());
+        let cache_db =
+            Path::new(store.cache_db.as_deref().expect("engaged store has a path")).to_path_buf();
+        assert!(
+            cache_db.starts_with(&expected_cache_root),
+            "expected cache under private BIFROST_CACHE_ROOT {}, got {}",
+            expected_cache_root.display(),
+            cache_db.display()
+        );
+        assert!(
+            !project_root.join(".bifrost").exists(),
+            "relocated persisted open must not create a workspace-local .bifrost directory"
+        );
+        assert!(cache_db.exists(), "the reported store must exist on disk");
+        let facts = provider(&first).structural_facts(&file).unwrap();
+        assert_eq!(facts.source(), SOURCE);
+        let generation = first.generation().clone();
+        drop(first);
+
+        let second = open(&root, true);
+        assert_eq!(second.generation(), &generation);
+        assert_eq!(second.store(), &store);
+        let provider = provider(&second);
+        let hydrated_before = provider.structural_hydration_count();
+        let facts = provider.structural_facts(&file).unwrap();
+        assert_eq!(facts.source(), SOURCE);
+        assert_eq!(
+            provider.structural_extraction_count(),
+            0,
+            "a persisted reopen under BIFROST_CACHE_ROOT must reuse the relocated cache"
+        );
+        assert_eq!(provider.structural_hydration_count(), hydrated_before + 1);
+    }
+
+    #[test]
+    #[hardwon(
+        "#15229: default cache placement test must stay hermetic when BIFROST_CACHE_ROOT is set"
+    )]
+    fn default_cache_placement_test_is_hermetic_under_private_cache_root() {
+        let private_cache_root = tempfile::tempdir().unwrap();
+        let private_xdg = tempfile::tempdir().unwrap();
+        rerun_in_child(
+            "extension::workspace::tests::persisted_open_populates_a_cache_the_reopen_hydrates_from",
+            |command| {
+                for name in CACHE_LOCATION_OVERRIDES {
+                    command.env_remove(name);
+                }
+                command
+                    .env(CACHE_ROOT_ENV, private_cache_root.path())
+                    .env("XDG_CACHE_HOME", private_xdg.path())
+                    .env("LOCALAPPDATA", private_xdg.path());
+                #[cfg(target_os = "macos")]
+                command.env("HOME", private_xdg.path());
+            },
+        );
+        assert!(
+            std::fs::read_dir(private_cache_root.path())
+                .unwrap()
+                .next()
+                .is_none(),
+            "default cache placement test must not write into the inherited BIFROST_CACHE_ROOT"
+        );
     }
 
     #[test]

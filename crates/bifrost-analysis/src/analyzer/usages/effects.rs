@@ -33,6 +33,16 @@
 //! Effect reports still consume only already-resolved identities, dispatch
 //! quality, and pack declarations.
 
+/// A source-snapshot call-result index prepared by the owning language.
+/// The caller retains responsibility for content and parse-variant identity.
+pub trait PreparedCallResultUse: Send + Sync {
+    fn at_span(
+        &self,
+        start_byte: usize,
+        end_byte: usize,
+    ) -> Result<&crate::analyzer::CallResultUseSite, crate::analyzer::CallResultUseOpenReason>;
+}
+
 use std::collections::BTreeMap;
 
 use std::sync::Arc;

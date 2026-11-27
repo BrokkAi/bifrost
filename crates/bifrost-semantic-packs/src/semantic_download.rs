@@ -156,6 +156,7 @@ impl DownloadMode {
 pub fn acquire_semantic_pack(
     catalog: &SemanticPackCatalog,
     request: &AcquisitionRequest<'_>,
+    release_selection: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelReleaseSelection,
 ) -> Result<(), String> {
     if DownloadMode::from_env() == DownloadMode::Off {
         return Ok(());
@@ -165,7 +166,8 @@ pub fn acquire_semantic_pack(
         inner: &UreqTransport::new(),
         memo: &RELEASE_CHECKSUM,
     };
-    acquire_with_transport(catalog, request, &transport).map_err(|error| error.to_string())
+    acquire_with_transport_for_release(catalog, request, release_selection, &transport)
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -195,7 +197,12 @@ fn acquire_with_negative_cache(
                 .unwrap_or(TestNegativeCache::Disabled),
         );
     });
-    let result = acquire_with_transport(catalog, request, transport);
+    let result = acquire_with_transport_for_release(
+        catalog,
+        request,
+        &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
+        transport,
+    );
     TEST_NEGATIVE_CACHE.with(|root| {
         *root.borrow_mut() = Some(TestNegativeCache::Disabled);
     });
@@ -435,9 +442,24 @@ impl HttpTransport for ReleaseChecksumMemoTransport<'_> {
     }
 }
 
+#[cfg(test)]
 fn acquire_with_transport(
     catalog: &SemanticPackCatalog,
     request: &AcquisitionRequest<'_>,
+    transport: &dyn HttpTransport,
+) -> Result<(), DownloadError> {
+    acquire_with_transport_for_release(
+        catalog,
+        request,
+        &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
+        transport,
+    )
+}
+
+fn acquire_with_transport_for_release(
+    catalog: &SemanticPackCatalog,
+    request: &AcquisitionRequest<'_>,
+    release_selection: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelReleaseSelection,
     transport: &dyn HttpTransport,
 ) -> Result<(), DownloadError> {
     let archive_url = release_asset_url(ARCHIVE_NAME);
@@ -464,7 +486,7 @@ fn acquire_with_transport(
         let _scope =
             brokk_bifrost_analysis::profiling::scope("semantic_pack.acquire_bundle.receipt_lookup");
         catalog
-            .acquisition_receipt_lookup(&receipt_request, &release)
+            .acquisition_receipt_lookup_for_release(&receipt_request, &release, release_selection)
             .map_err(|error| DownloadError::new(format!("check acquisition receipt: {error}")))?
     };
     match lookup {
@@ -495,6 +517,7 @@ fn acquire_with_transport(
             &cache_dir,
             catalog,
             request,
+            release_selection,
             &receipt_request,
             &release,
             &negative_cache,
@@ -570,6 +593,7 @@ fn acquire_with_transport(
     finish_acquisition(
         catalog,
         request,
+        release_selection,
         &receipt_request,
         &release,
         proof,
@@ -600,6 +624,7 @@ fn verify_and_install_bundle(
     bundle_root: &Path,
     catalog: &SemanticPackCatalog,
     request: &AcquisitionRequest<'_>,
+    release_selection: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelReleaseSelection,
     receipt_request: &AcquisitionReceiptRequest,
     release: &AcquisitionReceiptRelease,
     negative_cache: &NegativeCacheIdentity<'_>,
@@ -618,6 +643,7 @@ fn verify_and_install_bundle(
     finish_acquisition(
         catalog,
         request,
+        release_selection,
         receipt_request,
         release,
         proof,
@@ -628,6 +654,7 @@ fn verify_and_install_bundle(
 fn finish_acquisition(
     catalog: &SemanticPackCatalog,
     request: &AcquisitionRequest<'_>,
+    release_selection: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelReleaseSelection,
     receipt_request: &AcquisitionReceiptRequest,
     release: &AcquisitionReceiptRelease,
     proof: crate::release_bundle::AcquisitionInstallationProof,
@@ -636,26 +663,61 @@ fn finish_acquisition(
     assert_eq!(proof.request(), receipt_request);
     let satisfied = match request {
         AcquisitionRequest::GeneratedProduction(key) => catalog
-            .generated_production(key)
+            .generated_production_for_release(key, release_selection)
             .map_err(|error| {
                 DownloadError::new(format!("check acquired generated production: {error}"))
             })?
             .is_some(),
         AcquisitionRequest::DeclaredPack(query) => {
-            let candidates = catalog.dependency_candidates(query).map_err(|error| {
-                DownloadError::new(format!("check acquired declared dependency pack: {error}"))
-            })?;
+            let candidates = catalog
+                .dependency_candidates_for_release(query, release_selection)
+                .map_err(|error| {
+                    DownloadError::new(format!("check acquired declared dependency pack: {error}"))
+                })?;
             !candidates.is_empty()
         }
     };
     if satisfied {
         return Ok(());
     }
+    // If the archive installed a matching pack that was excluded ONLY by this
+    // workspace's active startup release selection (for example because the
+    // startup release owns that pack_id), never record an archive-wide absence
+    // receipt or poison the machine-wide negative cache for other workspaces
+    // whose release selection permits the acquired pack (#14481).
+    if release_selection.is_scoped() {
+        let satisfied_unscoped = match request {
+            AcquisitionRequest::GeneratedProduction(key) => catalog
+                .generated_production(key)
+                .map_err(|error| {
+                    DownloadError::new(format!(
+                        "check unscoped acquired generated production: {error}"
+                    ))
+                })?
+                .is_some(),
+            AcquisitionRequest::DeclaredPack(query) => {
+                let candidates = catalog.dependency_candidates(query).map_err(|error| {
+                    DownloadError::new(format!(
+                        "check unscoped acquired declared dependency pack: {error}"
+                    ))
+                })?;
+                !candidates.is_empty()
+            }
+        };
+        if satisfied_unscoped {
+            return Err(unsatisfied_error(request));
+        }
+    }
     let Some(sources) = proof.sources() else {
         return Err(unsatisfied_error(request));
     };
     match catalog
-        .record_acquisition_absence(receipt_request, release, sources)
+        .record_acquisition_absence_for_release(
+            receipt_request,
+            release,
+            sources,
+            release_selection,
+        )
         .map_err(|error| DownloadError::new(format!("record acquisition absence: {error}")))?
     {
         AcquisitionReceiptLookup::Satisfied => Ok(()),
@@ -1402,7 +1464,9 @@ mod tests {
             &[checksum_url, archive_url]
         );
         assert!(!catalog.dependency_candidates(&query).unwrap().is_empty());
-        // Generated candidates participate in ordinary declared selection.
+        // The acquired bundle also installs its generated production; a
+        // declared query reaches only the curated pack, because a generated
+        // production answers only a query carrying its input digest (#14780).
         assert!(
             catalog
                 .generated_production(&fixture.key)
@@ -1468,6 +1532,7 @@ mod tests {
             let outcome = resolve_active_semantic_models(
                 catalog,
                 &SemanticModelActivationRequest {
+                    release_selection: Default::default(),
                     host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                     approximate_standard_libraries: Vec::new(),
                     bifrost_version: query.bifrost_version.clone(),

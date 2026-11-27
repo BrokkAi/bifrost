@@ -1,16 +1,23 @@
 -- One selected owning crate. Every arm is restricted by the selected unit key.
 -- The reader folds rows in this order and never retains a crate-sized index.
+-- The configuration digest is the summary's one context-publication read,
+-- which the writer records with the crate topology digest as its value; any
+-- other count leaves it NULL so the recorded question cannot match. The
+-- inventory and lifecycle positions read the summary context and header.
 WITH selected AS MATERIALIZED (
-  SELECT u.summary_id, u.topology_id, u.unit_key,
+  SELECT u.summary_id, u.unit_key,
          u.workspace_id, u.lang, u.generation, u.revision,
          s.summary_digest,
          s.complete AS summary_complete, s.publication_state AS summary_state,
-         t.topology_digest, t.inventory_complete AS topology_complete,
-         t.publication_state AS topology_state,
+         CASE WHEN (SELECT count(*) FROM resolution_unit_summary_reads AS r
+                    WHERE r.summary_id = u.summary_id AND r.kind = 'context_publication') = 1
+              THEN (SELECT r.digest FROM resolution_unit_summary_reads AS r
+                    WHERE r.summary_id = u.summary_id AND r.kind = 'context_publication')
+         END AS configuration_digest,
+         c.inventory_complete AS context_inventory,
          COALESCE(c.inventory_complete, 0) AS context_complete
   FROM selected_rust_unit_summaries AS u
   JOIN resolution_unit_summaries AS s ON s.summary_id = u.summary_id
-  JOIN rust_crate_topologies AS t ON t.topology_id = u.topology_id
   LEFT JOIN rust_resolution_unit_summary_contexts AS c ON c.summary_id = u.summary_id
   WHERE u.unit_key = ?1
 ), members AS MATERIALIZED (
@@ -78,6 +85,7 @@ WITH selected AS MATERIALIZED (
     ON target_member.summary_id = target_unit.summary_id
    AND target_member.member_ordinal = target_export.declaration_member_ordinal
   LEFT JOIN resolution_rust_declaration_authorities AS target_authority
+    INDEXED BY resolution_rust_declaration_authorities_source_site
     /* Rust-only derived-from blob until #11183 M3 converts Rust child rows */
     ON target_authority.blob_id = target_member.blob_id
    AND target_authority.source_site = target_export.declaration_site
@@ -123,9 +131,9 @@ WITH selected AS MATERIALIZED (
   ) AS open
 )
 SELECT 0 AS row_kind,
-       s.unit_key, s.summary_digest, s.topology_digest,
-       s.summary_complete, s.summary_state, s.topology_complete,
-       s.topology_state, s.context_complete,
+       s.unit_key, s.summary_digest, s.configuration_digest,
+       s.summary_complete, s.summary_state, s.context_inventory,
+       s.summary_state, s.context_complete,
        EXISTS(SELECT 1 FROM rust_resolution_unit_summary_exports AS target
               JOIN resolution_identities AS identity ON identity.id = target.identity_id
               WHERE target.summary_id = s.summary_id
@@ -151,11 +159,14 @@ SELECT 2, m.rel_path, hex(m.blob_oid), b.ordinal, b.kind, b.start_byte,
          -- A Cargo dependency can own a standard-looking extern-prelude root
          -- without any source import, including a renamed path dependency.
          OR EXISTS (SELECT 1 FROM selected AS s
-                    JOIN rust_crate_dependencies AS dependency
-                      ON dependency.topology_id = s.topology_id
-                     AND dependency.extern_name = json_extract(b.macro_path, '$[0]')
+                    CROSS JOIN resolution_unit_summary_dependency_names AS name
+                      ON name.summary_id = s.summary_id
+                     AND name.name = json_extract(b.macro_path, '$[0]')
+                    LEFT JOIN resolution_unit_summary_dependencies AS dependency
+                      ON dependency.summary_id = s.summary_id
+                     AND dependency.dependency_ordinal = name.dependency_ordinal
                     WHERE json_array_length(b.macro_path) = 2
-                      AND dependency.boundary <> 'std') END,
+                      AND dependency.boundary IS NOT 'standard') END,
        NULL, NULL, NULL, NULL
 FROM members AS m
 /* Rust-only derived-from blob until #11183 M3 converts Rust child rows */
@@ -213,7 +224,7 @@ LEFT JOIN rust_resolution_unit_summary_exports AS target_export
  AND target_export.module_path = h.subject_module_path
  AND target_export.namespace = h.subject_namespace AND target_export.name = h.subject_name
  AND target_export.origin = 'declaration'
- AND (SELECT count(*) FROM rust_resolution_unit_summary_exports AS same_name
+ AND (SELECT COALESCE(sum(same_name.occurrences),0) FROM rust_resolution_unit_summary_exports AS same_name
       INDEXED BY rust_summary_decl_export_endpoint
       WHERE same_name.summary_id = target_unit.summary_id
         AND same_name.module_path = h.subject_module_path
@@ -232,6 +243,7 @@ SELECT 5, g.gap_kind, g.subject, NULL, NULL, NULL, NULL,
        NULL, NULL, NULL, NULL, NULL, NULL, NULL
 FROM selected AS s
 JOIN rust_resolution_unit_summary_all_gaps AS g ON g.summary_id = s.summary_id
+ AND g.gap_kind <> 'conditional_binding'
 UNION ALL
 SELECT 8, e.owner_module_path, e.source_relation_key,
        e.impl_declaration_id, e.endpoint_role, NULL, NULL,

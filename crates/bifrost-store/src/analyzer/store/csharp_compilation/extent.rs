@@ -229,6 +229,7 @@ fn install_path(
     tx: &Transaction<'_>,
     snapshot: &WorkspaceSnapshotId,
     view: &CSharpCompilationView<'_>,
+    validated: &rule_index::ValidatedCSharpSet<'_>,
     path: &str,
 ) -> Result<Vec<i64>> {
     let mut affected = tx
@@ -274,7 +275,7 @@ fn install_path(
         params![snapshot.workspace_id.as_str(),snapshot.generation.0,path,snapshot.revision],
         |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     if let Some((file, oid, variant)) = file {
-        let members = match view.evaluate_membership(path)? {
+        let members = match view.evaluate_membership(validated, path)? {
             super::SelectedCSharpMembership::Proven(membership) => membership.proven,
             super::SelectedCSharpMembership::Unproven { .. } => Vec::new(),
             #[cfg(any(test, feature = "test-support"))]
@@ -378,6 +379,7 @@ pub(in crate::analyzer::store) fn publish(
         close_inventory(tx, snapshot)?;
         return Ok(());
     };
+    view.with_validated_set(|validated| {
     let previous = head.map(|revision| WorkspaceSnapshotId {
         revision,
         ..snapshot.clone()
@@ -401,7 +403,7 @@ pub(in crate::analyzer::store) fn publish(
             snapshot.revision
         ])?;
         while let Some(file) = files.next()? {
-            install_path(tx, snapshot, &view, &file.get::<_, String>(1)?)?;
+            install_path(tx, snapshot, &view, validated, &file.get::<_, String>(1)?)?;
         }
         // Include empty compilations and unknown memberships, without inferring absence.
         let mut statement =
@@ -421,7 +423,7 @@ pub(in crate::analyzer::store) fn publish(
                 )
                 .optional()?;
             if let Some(path) = path {
-                for compilation in install_path(tx, snapshot, &view, &path)? {
+                for compilation in install_path(tx, snapshot, &view, validated, &path)? {
                     refresh(tx, snapshot, compilation)?;
                 }
             }
@@ -429,6 +431,7 @@ pub(in crate::analyzer::store) fn publish(
     }
 
     Ok(())
+    })
 }
 
 // A publication can be shared by retained revisions and several workspaces.
@@ -818,6 +821,7 @@ pub(in crate::analyzer::store) fn stage(
     let Some(view) = CSharpCompilationView::selected(tx, &snapshot, budget)? else {
         return Ok(true);
     };
+    view.with_validated_set(|validated| {
     if !open {
         let mut statement = tx.prepare_cached(
             "SELECT persisted_relative_path,blob_id FROM temp.selected_resolution_mounts
@@ -830,7 +834,7 @@ pub(in crate::analyzer::store) fn stage(
             }
             let path: String = row.get(0)?;
             let blob: i64 = row.get(1)?;
-            let members = match view.evaluate_membership(&path)? {
+            let members = match view.evaluate_membership(validated, &path)? {
                 super::SelectedCSharpMembership::Proven(membership) => membership.proven,
                 super::SelectedCSharpMembership::Unproven { .. } => Vec::new(),
                 #[cfg(any(test, feature = "test-support"))]
@@ -851,7 +855,7 @@ pub(in crate::analyzer::store) fn stage(
         let mut rows = missing.query([])?;
         while let Some(row) = rows.next()? {
             let path: String = row.get(0)?;
-            let members = match view.evaluate_membership(&path)? {
+            let members = match view.evaluate_membership(validated, &path)? {
                 super::SelectedCSharpMembership::Proven(membership) => membership.proven,
                 super::SelectedCSharpMembership::Unproven { .. } => Vec::new(),
                 #[cfg(any(test, feature = "test-support"))]
@@ -903,4 +907,5 @@ pub(in crate::analyzer::store) fn stage(
                 reasons])?;
     }
     Ok(!cancellation.is_cancelled())
+    })
 }

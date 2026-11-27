@@ -2,11 +2,26 @@
 use crate::content_digest::{FileIdentity, stat_identity};
 use crate::path_normalization::NormalizePath;
 use crate::process::{BoundedProcessRequest, run_bounded_process};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static NEXT_PREFLIGHT_OBSERVER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run once after the next preflight samples its clock, before it reads inputs.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn observe_next_preflight_for_tests(observer: impl FnOnce() + 'static) {
+    NEXT_PREFLIGHT_OBSERVER.with(|slot| {
+        assert!(slot.borrow_mut().replace(Box::new(observer)).is_none());
+    });
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RepositorySelection {
@@ -42,6 +57,22 @@ pub(crate) struct IndexReceipt {
     // Once published, this is a certifiable anchor for the membership digest.
     state: Mutex<Option<FileIdentity>>,
     digest: [u8; 32],
+}
+
+impl Clone for IndexReceipt {
+    fn clone(&self) -> Self {
+        Self {
+            selection: self.selection.clone(),
+            path: self.path.clone(),
+            state: Mutex::new(
+                self.state
+                    .lock()
+                    .expect("index receipt mutex poisoned")
+                    .clone(),
+            ),
+            digest: self.digest,
+        }
+    }
 }
 
 fn index_digest(index: &git2::Index) -> [u8; 32] {
@@ -113,17 +144,8 @@ impl IndexReceipt {
             return Ok(true);
         }
         let observed_at = SystemTime::now();
-        let repo = git2::Repository::open(&self.selection.git_dir).map_err(structural)?;
-        let (_, observed) = read_listing_index(&repo).map_err(structural)?;
-        let observed = observed?;
-        if observed.selection != self.selection
-            || observed.path != self.path
-            || observed.digest != self.digest
-        {
+        if !self.same_membership(&current)? {
             return Ok(false);
-        }
-        if *observed.state.lock().expect("index receipt mutex poisoned") != current {
-            return Err(io::Error::other("index changed during receipt validation"));
         }
         // Equal membership can be used now because it was just reread. A
         // recent stat cannot anchor later fast-path acceptance: a same-tick
@@ -135,9 +157,27 @@ impl IndexReceipt {
         }
         Ok(true)
     }
+
+    // A read-only comparison: a racy observation must not replace the old
+    // certifiable anchor, even if the membership digest agrees right now.
+    fn same_membership(&self, current: &Option<FileIdentity>) -> io::Result<bool> {
+        let repo = git2::Repository::open(&self.selection.git_dir).map_err(structural)?;
+        let (_, observed) = read_listing_index(&repo).map_err(structural)?;
+        let observed = observed?;
+        if observed.selection != self.selection
+            || observed.path != self.path
+            || observed.digest != self.digest
+        {
+            return Ok(false);
+        }
+        if &*observed.state.lock().expect("index receipt mutex poisoned") != current {
+            return Err(io::Error::other("index changed during receipt validation"));
+        }
+        Ok(true)
+    }
 }
 
-fn index_identity(path: &Path) -> io::Result<Option<FileIdentity>> {
+pub(crate) fn index_identity(path: &Path) -> io::Result<Option<FileIdentity>> {
     let state = stat_identity(path)?;
     #[cfg(test)]
     let state = COARSE_INDEX.with(|slot| {
@@ -182,7 +222,7 @@ pub(crate) fn coarse_index_for_test(path: &Path) -> CoarseIndexGuard {
     CoarseIndexGuard
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct IgnoreInputs {
     inputs: Vec<(PathBuf, Option<FileIdentity>)>,
     index: Option<IndexReceipt>,
@@ -227,8 +267,28 @@ pub struct InputReceiptUnavailable {
     pub(crate) kind: InputReceiptCause,
 }
 
+/// A strict timestamp refusal, with a bound for one later fresh acquisition.
+/// The message remains the original diagnostic; metadata failures disable retry.
+#[derive(Debug)]
+pub struct RacyIgnoreInputTimestamp {
+    message: String,
+    latest_timestamp: Result<SystemTime, Arc<io::Error>>,
+    /// The inputs as the refused observation saw them, so a reader can tell a
+    /// merely racy receipt from one whose inputs are already proven changed.
+    inputs: Vec<(PathBuf, Option<FileIdentity>)>,
+}
+
+impl std::fmt::Display for RacyIgnoreInputTimestamp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RacyIgnoreInputTimestamp {}
+
 impl InputReceiptUnavailable {
-    pub(crate) fn new(root: &Path, cause: io::Error) -> Self {
+    /// Preserve a cause and derive its structural/transient classification.
+    pub fn new(root: &Path, cause: io::Error) -> Self {
         let kind = if cause
             .get_ref()
             .is_some_and(|cause| cause.is::<StructuralInputError>())
@@ -241,6 +301,59 @@ impl InputReceiptUnavailable {
             path: root.to_path_buf(),
             cause: Arc::new(cause),
             kind,
+        }
+    }
+
+    /// Only a typed timestamp refusal may be retried after a bounded wait.
+    pub fn racy_timestamp(&self) -> Option<SystemTime> {
+        self.cause
+            .get_ref()?
+            .downcast_ref::<RacyIgnoreInputTimestamp>()?
+            .latest_timestamp
+            .as_ref()
+            .ok()
+            .copied()
+    }
+
+    /// Whether every input the racy observation recorded still has the
+    /// identity (size, inode, timestamps) it had then. A racy receipt proves
+    /// neither change nor sameness, but an input whose identity already
+    /// differs is a PROVEN change, and so is one that can no longer be read.
+    pub fn racy_inputs_unchanged(&self) -> bool {
+        let Some(racy) = self
+            .cause
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<RacyIgnoreInputTimestamp>())
+        else {
+            return false;
+        };
+        racy.inputs
+            .iter()
+            .all(|(path, before)| stat_identity(path).is_ok_and(|now| &now == before))
+    }
+
+    /// Heap bytes this refusal retains beyond its root path: the recorded
+    /// inputs' vector slots (each holds a path and an identity inline, for the
+    /// vector's whole capacity) and each path's character buffer.
+    pub fn retained_input_bytes(&self) -> usize {
+        self.cause
+            .get_ref()
+            .and_then(|cause| cause.downcast_ref::<RacyIgnoreInputTimestamp>())
+            .map_or(0, |racy| {
+                racy.inputs.capacity() * std::mem::size_of::<(PathBuf, Option<FileIdentity>)>()
+                    + racy
+                        .inputs
+                        .iter()
+                        .map(|(path, _)| path.capacity())
+                        .sum::<usize>()
+            })
+    }
+
+    pub(super) fn supersedes(&self, previous: &Self) -> bool {
+        match (previous.racy_timestamp(), self.racy_timestamp()) {
+            (Some(_), None) => true,
+            (Some(previous), Some(next)) => next > previous,
+            _ => false,
         }
     }
 }
@@ -258,7 +371,403 @@ impl std::fmt::Display for InputReceiptUnavailable {
 
 pub(crate) type InputReceipt = Result<Arc<IgnoreInputs>, InputReceiptUnavailable>;
 
+/// Whether retained inputs still have the sampled identities. Neither case
+/// grants a new listing certificate; the update performs final validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IgnoreInputPreflight {
+    Unchanged,
+    NeedsAcquisition,
+}
+
+pub(super) struct WorkspaceCandidateWalk {
+    pub(super) builder: ignore::WalkBuilder,
+    failure: Arc<std::sync::Mutex<Option<String>>>,
+    pruned_parents: Arc<std::sync::Mutex<BTreeSet<PathBuf>>>,
+}
+
+impl WorkspaceCandidateWalk {
+    pub(super) fn check(&self) -> io::Result<()> {
+        match self.failure.lock().unwrap().take() {
+            Some(error) => Err(io::Error::other(error)),
+            None => Ok(()),
+        }
+    }
+}
+
+impl super::WorkspaceEnumeration {
+    pub(super) fn candidate_directories(
+        self,
+        root: &Path,
+        include: impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static,
+    ) -> io::Result<BTreeSet<PathBuf>> {
+        let traversal = self.candidate_walk(root, include)?;
+        let mut directories = BTreeSet::from([root.to_path_buf()]);
+        for entry in traversal.builder.build() {
+            let entry = entry.map_err(io::Error::other)?;
+            let directory = match self {
+                Self::Walk => {
+                    if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                        continue;
+                    }
+                    entry.path()
+                }
+                Self::Git => {
+                    if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                        continue;
+                    }
+                    entry.path().parent().expect("workspace entry has parent")
+                }
+            };
+            directories.extend(
+                directory
+                    .ancestors()
+                    .take_while(|path| path.starts_with(root))
+                    .map(Path::to_path_buf),
+            );
+        }
+        traversal.check()?;
+        for parent in traversal.pruned_parents.lock().unwrap().iter() {
+            directories.extend(
+                parent
+                    .ancestors()
+                    .take_while(|path| path.starts_with(root))
+                    .map(Path::to_path_buf),
+            );
+        }
+        Ok(directories)
+    }
+
+    /// The producer records its actual selection, including an explicitly
+    /// selected workspace hidden by ancestor Git rules. Reuse that mode for
+    /// preflight instead of deciding again from repository discovery. A later
+    /// acquisition can change modes; only its strict final receipt certifies it.
+    pub(super) fn candidate_walk(
+        self,
+        root: &Path,
+        include: impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static,
+    ) -> io::Result<WorkspaceCandidateWalk> {
+        let native = self == Self::Git;
+        let repo = if native {
+            let repo = crate::gitblob::discover(root)
+                .ok_or_else(|| io::Error::other("Git repository disappeared"))?;
+            // Repository::index reuses this single native index snapshot.
+            repo.index()
+                .and_then(|mut index| index.read(true))
+                .map_err(io::Error::other)?;
+            Some(repo)
+        } else {
+            None
+        };
+        let membership = std::sync::Mutex::new(repo);
+        let failure = Arc::new(std::sync::Mutex::new(None));
+        let filter_failure = Arc::clone(&failure);
+        let pruned_parents = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+        let filter_parents = Arc::clone(&pruned_parents);
+        let owned = super::AnalyzerOwnedPaths::new(root);
+        let mut builder = super::workspace_walk_builder(root);
+        builder
+            .follow_links(false)
+            .git_ignore(!native)
+            .git_global(!native)
+            .git_exclude(!native)
+            .filter_entry(move |entry| {
+                #[cfg(test)]
+                PREFLIGHT_WALK_ENTRIES.with(|count| count.set(count.get() + 1));
+                if entry.file_name() == std::ffi::OsStr::new(".git")
+                    || owned.contains(entry.path())
+                    || !include(entry)
+                {
+                    return false;
+                }
+                if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                    return true;
+                }
+                let membership = membership.lock().unwrap();
+                let Some(repo) = membership.as_ref() else {
+                    return true;
+                };
+                match crate::gitblob::directory_can_contain_worktree_paths(repo, entry.path()) {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        // Native Git reports an ignored directory as one
+                        // collapsed entry, whose parent contributes inputs.
+                        filter_parents.lock().unwrap().insert(
+                            entry
+                                .path()
+                                .parent()
+                                .expect("ignored directory has parent")
+                                .to_path_buf(),
+                        );
+                        false
+                    }
+                    Err(error) => {
+                        *filter_failure.lock().unwrap() = Some(error);
+                        false
+                    }
+                }
+            });
+        Ok(WorkspaceCandidateWalk {
+            builder,
+            failure,
+            pruned_parents,
+        })
+    }
+}
+
+fn timestamp_bound(nanos: i128) -> Result<SystemTime, Arc<io::Error>> {
+    u64::try_from(nanos)
+        .map_err(io::Error::other)
+        .and_then(|nanos| {
+            SystemTime::UNIX_EPOCH
+                .checked_add(Duration::from_nanos(nanos))
+                .ok_or_else(|| io::Error::other("ignore-input timestamp is out of range"))
+        })
+        .map_err(Arc::new)
+}
+
+/// Check timing without recording or changing the listing owner. File fences
+/// only stat retained inputs and their ancestor candidates. Directory/full
+/// refresh scopes also discover candidates with the listing's ignore rules.
+/// Success grants no certificate; the update owns the strict final check.
+pub(super) fn preflight(
+    root: &Path,
+    enumeration: super::WorkspaceEnumeration,
+    receipt: Option<&InputReceipt>,
+    changed: &BTreeSet<crate::analyzer::ProjectFile>,
+    directory_scopes: &BTreeSet<crate::analyzer::ProjectFile>,
+) -> Result<IgnoreInputPreflight, InputReceiptUnavailable> {
+    #[cfg(test)]
+    PREFLIGHT_WALK_ENTRIES.with(|count| count.set(0));
+    if let Some(Err(cause)) = receipt
+        && cause.racy_timestamp().is_none()
+    {
+        // There is no timing-only recovery for an unavailable bound or a
+        // non-racy refusal. In a multi-root project this must dominate waiting.
+        return Err(cause.clone());
+    }
+    let sampled = SystemTime::now();
+    #[cfg(any(test, feature = "test-support"))]
+    NEXT_PREFLIGHT_OBSERVER.with(|slot| {
+        let observer = slot.borrow_mut().take();
+        if let Some(observer) = observer {
+            observer();
+        }
+    });
+    let cutoff = racy_cutoff(sampled).map_err(|error| InputReceiptUnavailable::new(root, error))?;
+    let inputs = receipt.and_then(|receipt| receipt.as_ref().ok());
+    let mut acquisition = if inputs.is_some() {
+        IgnoreInputPreflight::Unchanged
+    } else {
+        IgnoreInputPreflight::NeedsAcquisition
+    };
+    let mut files = BTreeMap::new();
+    let mut directories = BTreeSet::new();
+    let mut scopes = BTreeSet::new();
+    if let Some(inputs) = inputs {
+        files.extend(
+            inputs
+                .inputs
+                .iter()
+                .map(|(path, state)| (path.clone(), Some(state))),
+        );
+        directories.extend(inputs.discovered_proxies.iter().cloned());
+    }
+    for file in changed {
+        let path = file.abs_path();
+        let path = if root.starts_with(&path) {
+            root.to_path_buf()
+        } else if path.starts_with(root) {
+            path
+        } else {
+            continue;
+        };
+        if path
+            .file_name()
+            .is_some_and(|name| name == super::BIFROST_IGNORE_FILE_NAME || name == ".gitignore")
+        {
+            files.entry(path.clone()).or_insert(None);
+        }
+        // A source file's own fresh timestamp does not obstruct ignore-rule
+        // capture. Its parent, and new directories on the way, can do so.
+        if path.is_dir() {
+            directories.insert(path.clone());
+            let canonical = path
+                .canonicalize()
+                .map_err(|error| InputReceiptUnavailable::new(root, error))?;
+            if directory_scopes.contains(file)
+                && crate::path_normalization::is_canonical_spelling(&path, &canonical)
+            {
+                scopes.insert(path.clone());
+            }
+        }
+        for parent in path
+            .ancestors()
+            .skip(1)
+            .take_while(|parent| parent.starts_with(root))
+        {
+            directories.insert(parent.to_path_buf());
+            for name in [".gitignore", super::BIFROST_IGNORE_FILE_NAME] {
+                files.entry(parent.join(name)).or_insert(None);
+            }
+        }
+    }
+    if !scopes.is_empty() {
+        let candidates = enumeration
+            .candidate_directories(root, move |entry| {
+                scopes
+                    .iter()
+                    .any(|scope| scope.starts_with(entry.path()) || entry.path().starts_with(scope))
+            })
+            .map_err(|error| InputReceiptUnavailable::new(root, error))?;
+        directories.extend(candidates);
+        // BifrostIgnoreMatcher::build_with reads inputs from all Git-listed
+        // ancestors before excluding only the analyzable subset. Therefore
+        // .bifrostignore rules do not prune the file listing or this traversal.
+        for directory in &directories {
+            for name in [".gitignore", super::BIFROST_IGNORE_FILE_NAME] {
+                files.entry(directory.join(name)).or_insert(None);
+            }
+        }
+    }
+    let mut racy = receipt
+        .and_then(|receipt| receipt.as_ref().err())
+        .and_then(|cause| {
+            let timestamp = cause.racy_timestamp()?;
+            let nanos = i128::try_from(
+                timestamp
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .ok()?
+                    .as_nanos(),
+            )
+            .ok()?;
+            (nanos >= cutoff).then(|| (nanos, cause.cause.to_string()))
+        });
+    let observe = |racy: &mut Option<(i128, String)>,
+                   state: FileIdentity,
+                   message: std::fmt::Arguments<'_>| {
+        if state.racy(cutoff) {
+            let latest = state.mtime_ns.max(state.ctime_ns);
+            if racy.as_ref().is_none_or(|(previous, _)| latest > *previous) {
+                *racy = Some((latest, message.to_string()));
+            }
+        }
+    };
+    #[cfg(test)]
+    {
+        PREFLIGHT_STAT_COUNTS
+            .with(|counts| counts.set((files.len(), directories.len(), changed.len())));
+    }
+    for (path, before) in files {
+        let state = match stat_identity(&path) {
+            Ok(state) => state,
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
+                // A retained directory can have become a file. This old
+                // candidate cannot certify absence; acquire the new tree.
+                acquisition = IgnoreInputPreflight::NeedsAcquisition;
+                continue;
+            }
+            Err(error) => return Err(InputReceiptUnavailable::new(root, error)),
+        };
+        if before != Some(&state) {
+            acquisition = IgnoreInputPreflight::NeedsAcquisition;
+        }
+        if let Some(state) = state {
+            observe(
+                &mut racy,
+                state,
+                format_args!("racy ignore input timestamp: {}", path.display()),
+            );
+        }
+    }
+    for directory in directories {
+        let (path, state) = match existing_proxy(&directory) {
+            Ok(proxy) => proxy,
+            Err(error) if error.kind() == io::ErrorKind::NotADirectory => {
+                acquisition = IgnoreInputPreflight::NeedsAcquisition;
+                continue;
+            }
+            Err(error) => return Err(InputReceiptUnavailable::new(root, error)),
+        };
+        observe(
+            &mut racy,
+            state,
+            format_args!("racy ignore input directory timestamp: {}", path.display()),
+        );
+    }
+    let retained_index = inputs.and_then(|inputs| inputs.index.as_ref());
+    let index_path = match retained_index {
+        Some(index) => Some(index.path.clone()),
+        None if matches!(enumeration, super::WorkspaceEnumeration::Git) => {
+            crate::gitblob::worktree_index_path(root)
+                .map_err(|error| InputReceiptUnavailable::new(root, structural(error)))?
+        }
+        // Legacy Walk receipts did not consume a Git index. A retained index
+        // remains authoritative when the producer did record one.
+        None => None,
+    };
+    if let Some(path) = index_path {
+        check_index_environment().map_err(|error| InputReceiptUnavailable::new(root, error))?;
+        let current = index_identity(&path)
+            .map_err(|error| InputReceiptUnavailable::new(root, structural(error)))?;
+        if let Some(state) = current.as_ref().filter(|state| state.racy(cutoff)) {
+            let sampled_ns = sampled
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_err(|error| InputReceiptUnavailable::new(root, io::Error::other(error)))?
+                .as_nanos() as i128;
+            let full_refresh = directory_scopes
+                .iter()
+                .any(|file| !file.abs_path().is_file());
+            // A stat-cache rewrite with equal membership needs neither a walk
+            // nor a wait. Compare read-only: never reanchor a racy digest.
+            // A future timestamp must still refuse, even if entries agree.
+            // A named fence (file or directory) makes the handler invalidate the
+            // listing and capture afresh, and that capture rejects a racy
+            // index whatever its membership; only an empty fence can reuse.
+            let needs_capture = acquisition == IgnoreInputPreflight::NeedsAcquisition
+                || !changed.is_empty()
+                || !directory_scopes.is_empty()
+                || full_refresh
+                || racy.is_some()
+                || state.mtime_ns.max(state.ctime_ns) > sampled_ns;
+            let reusable = if needs_capture {
+                false
+            } else if let Some(index) = retained_index {
+                index
+                    .same_membership(&current)
+                    .map_err(|error| InputReceiptUnavailable::new(root, error))?
+            } else {
+                false
+            };
+            if !reusable {
+                observe(
+                    &mut racy,
+                    state.clone(),
+                    format_args!("racy index timestamp: {}", path.display()),
+                );
+            }
+        }
+    }
+    if let Some((latest, message)) = racy {
+        let latest_timestamp = timestamp_bound(latest);
+        return Err(InputReceiptUnavailable::new(
+            root,
+            io::Error::other(RacyIgnoreInputTimestamp {
+                message,
+                latest_timestamp,
+                inputs: inputs
+                    .map(|inputs| inputs.inputs.clone())
+                    .unwrap_or_default(),
+            }),
+        ));
+    }
+    Ok(acquisition)
+}
+
 impl IgnoreInputs {
+    pub(super) fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.inputs.iter().map(|(path, _)| path.as_path())
+    }
+
     pub(crate) fn record(&mut self, path: PathBuf) -> io::Result<()> {
         // The Git listing canonicalizes its worktree, which leaves a verbatim
         // prefix on Windows. ProjectFile roots are normalized, so store the
@@ -386,11 +895,88 @@ impl IgnoreInputs {
         }
     }
 
+    /// Prepare a receipt captured at `captured_at` for another listing, as if
+    /// that listing had captured it now. False means it must be recaptured.
+    fn renew(&mut self, captured_at: SystemTime) -> io::Result<bool> {
+        // An input inside its capture's racy window can hide a same-tick
+        // rewrite from `valid()`. That capture's own `finish` refused it; a
+        // later listing's cutoff must not age it into trust.
+        let cutoff = racy_cutoff(captured_at)?;
+        if self
+            .inputs
+            .iter()
+            .any(|(_, state)| state.as_ref().is_some_and(|state| state.racy(cutoff)))
+        {
+            return Ok(false);
+        }
+        // `finish` compares each proxy with its sample to see churn during
+        // capture, and `.git` or HOME churn after it is unrelated. Resample
+        // first and then reprove every input, in a fresh capture's order, so
+        // this listing's window starts now.
+        let sampled = SystemTime::now();
+        let cutoff = racy_cutoff(sampled)?;
+        self.racy_pre_known_proxy = false;
+        for (directory, proxy) in &mut self.pre_known_proxies {
+            *proxy = existing_proxy(directory)?;
+            self.racy_pre_known_proxy |= proxy.1.racy(cutoff);
+        }
+        self.valid()
+    }
+
     #[cfg(all(test, unix))]
     pub(super) fn assert_recorded_file_identities_unchanged(&self) {
         for (path, state) in &self.inputs {
             assert_eq!(&stat_identity(path).unwrap(), state, "{}", path.display());
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn recorded_inputs_for_tests(&self) -> &[(PathBuf, Option<FileIdentity>)] {
+        &self.inputs
+    }
+
+    fn racy_timestamp_error(&self, message: String, state: &FileIdentity) -> io::Error {
+        let latest_timestamp = (|| {
+            let mut latest = state.mtime_ns.max(state.ctime_ns);
+            for (_, state) in &self.inputs {
+                if let Some(state) = state {
+                    latest = latest.max(state.mtime_ns).max(state.ctime_ns);
+                }
+            }
+            // The strict check reports the first refusal. Bound the wait by
+            // every discovered proxy as well, so a later proxy need not incur
+            // another timestamp window. Failure to sample keeps retry disabled.
+            for directory in &self.discovered_proxies {
+                let (_, state) = existing_proxy(directory)?;
+                latest = latest.max(state.mtime_ns).max(state.ctime_ns);
+            }
+            if let Some(index) = &self.index
+                && let Some(state) = index_identity(&index.path)?
+            {
+                latest = latest.max(state.mtime_ns).max(state.ctime_ns);
+            }
+            Ok(latest)
+        })()
+        .map_err(Arc::new)
+        .and_then(timestamp_bound);
+        // The Git index is membership authority too: a change to it alone must
+        // also prove the receipt changed, not merely racy.
+        let mut inputs = self.inputs.clone();
+        if let Some(index) = &self.index {
+            inputs.push((
+                index.path.clone(),
+                index
+                    .state
+                    .lock()
+                    .expect("index receipt mutex poisoned")
+                    .clone(),
+            ));
+        }
+        io::Error::other(RacyIgnoreInputTimestamp {
+            message,
+            latest_timestamp,
+            inputs,
+        })
     }
 
     pub(crate) fn finish(self, started: SystemTime) -> io::Result<Arc<Self>> {
@@ -400,24 +986,24 @@ impl IgnoreInputs {
         let cutoff = racy_cutoff(started)?;
         for (path, state) in &self.inputs {
             if state.as_ref().is_some_and(|state| state.racy(cutoff)) {
-                return Err(io::Error::other(format!(
-                    "racy ignore input timestamp: {}",
-                    path.display()
-                )));
+                return Err(self.racy_timestamp_error(
+                    format!("racy ignore input timestamp: {}", path.display()),
+                    state.as_ref().expect("racy input has an identity"),
+                ));
             }
         }
-        if let Some(index) = &self.index
-            && index
+        if let Some(index) = &self.index {
+            let state = index
                 .state
                 .lock()
                 .expect("index receipt mutex poisoned")
-                .as_ref()
-                .is_some_and(|state| state.racy(cutoff))
-        {
-            return Err(io::Error::other(format!(
-                "racy index timestamp: {}",
-                index.path.display()
-            )));
+                .clone();
+            if let Some(state) = state.filter(|state| state.racy(cutoff)) {
+                return Err(self.racy_timestamp_error(
+                    format!("racy index timestamp: {}", index.path.display()),
+                    &state,
+                ));
+            }
         }
         for (directory, before) in &self.pre_known_proxies {
             let after = existing_proxy(directory)?;
@@ -441,10 +1027,13 @@ impl IgnoreInputs {
         for directory in &self.discovered_proxies {
             let (candidate, state) = existing_proxy(directory)?;
             if state.racy(cutoff) {
-                return Err(io::Error::other(format!(
-                    "racy ignore input directory timestamp: {}",
-                    candidate.display()
-                )));
+                return Err(self.racy_timestamp_error(
+                    format!(
+                        "racy ignore input directory timestamp: {}",
+                        candidate.display()
+                    ),
+                    &state,
+                ));
             }
         }
         // Includes absent candidates: creation/deletion during capture must
@@ -538,6 +1127,8 @@ fn existing_proxy(mut candidate: &Path) -> io::Result<(PathBuf, FileIdentity)> {
 // every candidate still uses the single real identity reader above.
 #[cfg(test)]
 thread_local! {
+    pub(super) static PREFLIGHT_STAT_COUNTS: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+    pub(super) static PREFLIGHT_WALK_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static COARSE_PROXY: std::cell::RefCell<Option<(PathBuf, FileIdentity)>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -847,7 +1438,84 @@ fn discover_receipt_repository(root: &Path) -> io::Result<git2::Repository> {
     }
 }
 
-pub(crate) fn git_pre_inputs(root: &Path) -> io::Result<IgnoreInputs> {
+#[derive(Debug, Clone)]
+pub(crate) struct GitPreInputs {
+    pub inputs: IgnoreInputs,
+    pub filter_drivers: Vec<String>,
+}
+
+type GitPreInputsCacheKey = (PathBuf, Vec<(std::ffi::OsString, std::ffi::OsString)>);
+
+/// A count cap rather than a charge to the warm process's byte budget: that
+/// budget (`StoreCacheBudget`) lives in the store crate, and an entry holds
+/// only the config candidate paths, their stat identities and the driver
+/// names, a few kilobytes. A process lists one root per workspace; a process
+/// with more than four evicts the oldest entry, which only costs a recapture.
+const GIT_PRE_INPUT_CACHE_CAPACITY: usize = 4;
+
+/// Each entry keeps the time its capture started, which bounds its racy window.
+type GitPreInputsCacheEntry = (GitPreInputsCacheKey, SystemTime, GitPreInputs);
+
+static GIT_PRE_INPUT_CACHE: OnceLock<Mutex<VecDeque<GitPreInputsCacheEntry>>> = OnceLock::new();
+
+/// The requested root, spelled exactly as given, and the environment that
+/// selects or supplies configuration the receipt does not record as a file:
+/// the home and XDG locations, and every `GIT_CONFIG*` variable, which covers
+/// `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM`,
+/// `GIT_CONFIG_PARAMETERS` and the injected `GIT_CONFIG_COUNT`,
+/// `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>` entries. No lexical
+/// normalization of the root: `..` after a symlink can name another location,
+/// and the entry's realpath witness re-checks only the spelling that captured
+/// it.
+fn git_pre_inputs_cache_key(root: &Path) -> GitPreInputsCacheKey {
+    let mut environment = std::env::vars_os()
+        .filter(|(name, _)| {
+            name.to_str().is_some_and(|name| {
+                matches!(name, "HOME" | "USERPROFILE" | "XDG_CONFIG_HOME")
+                    || name.starts_with("GIT_CONFIG")
+            })
+        })
+        .collect::<Vec<_>>();
+    environment.sort_unstable();
+    (root.to_path_buf(), environment)
+}
+
+/// Reuse a recent pre-input receipt only when its capture was outside the
+/// racy window and `IgnoreInputs::valid()` proves every recorded
+/// config/environment input and realpath witness unchanged; see
+/// `IgnoreInputs::renew`. A changed configuration recaptures. The cache keeps
+/// at most four receipts, newest first, and holds paths plus filter-driver
+/// names, never config file contents.
+pub(crate) fn git_pre_inputs(root: &Path) -> io::Result<GitPreInputs> {
+    let key = git_pre_inputs_cache_key(root);
+    let cache = GIT_PRE_INPUT_CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+    // Validation and capture run outside the lock: a capture spawns Git, and
+    // one workspace's listing must not wait on another's.
+    let cached = {
+        let mut entries = cache.lock().expect("git pre-input cache mutex poisoned");
+        entries
+            .iter()
+            .position(|(cached_key, _, _)| *cached_key == key)
+            .and_then(|position| entries.remove(position))
+    };
+    let renewed = cached.and_then(|(_, captured_at, mut cached)| {
+        matches!(cached.inputs.renew(captured_at), Ok(true)).then_some((captured_at, cached))
+    });
+    let (captured_at, pre_inputs) = match renewed {
+        Some(renewed) => renewed,
+        None => {
+            let captured_at = SystemTime::now();
+            (captured_at, capture_git_pre_inputs(root)?)
+        }
+    };
+    let mut entries = cache.lock().expect("git pre-input cache mutex poisoned");
+    entries.retain(|(cached_key, _, _)| *cached_key != key);
+    entries.push_front((key, captured_at, pre_inputs.clone()));
+    entries.truncate(GIT_PRE_INPUT_CACHE_CAPACITY);
+    Ok(pre_inputs)
+}
+
+fn capture_git_pre_inputs(root: &Path) -> io::Result<GitPreInputs> {
     let mut inputs = IgnoreInputs::default();
     // Keep the requested spelling: canonicalizing it first would lose a root
     // alias whose retarget changes the selected subtree within one repository.
@@ -1061,6 +1729,59 @@ pub(crate) fn git_pre_inputs(root: &Path) -> io::Result<IgnoreInputs> {
     if saw_gitdir && config_list(config_root)? != config {
         return Err(io::Error::other("Git config inputs changed during capture"));
     }
+    // The receipt's config list is the effective configuration under the
+    // inherited environment. When that environment matches the hardened one,
+    // these are the filter drivers status must neutralize; the status checks
+    // that before using them. `git_filter_drivers` derives the same names from
+    // `git config --get-regexp` under the hardened environment.
+    let filter_drivers = crate::gitblob::filter_drivers_from_keys(
+        config
+            .iter()
+            .filter_map(|(_, entry)| entry.split(|byte| *byte == b'\n').next()),
+    )
+    .map_err(io::Error::other)?;
+    Ok(GitPreInputs {
+        inputs,
+        filter_drivers,
+    })
+}
+
+// The Git decision matters even when an empty result selects Walk fallback.
+// Keep the same repository selection, index and ignore-input census together.
+pub(crate) fn git_listing_inputs(
+    root: &Path,
+    inputs: io::Result<IgnoreInputs>,
+    directories: Result<BTreeSet<PathBuf>, String>,
+    index: io::Result<IndexReceipt>,
+) -> io::Result<IgnoreInputs> {
+    // Preserve census/index/pre-input error priority for both enumeration modes.
+    // Structural failures must not be hidden by transient config failures.
+    let directories = directories.map_err(structural)?;
+    let index = index?;
+    let mut inputs = inputs?;
+    // The listing reader and the input producer discover independently.
+    // Their complete selections must agree before this index can anchor
+    // reuse, even when each owner's own observations were stable.
+    if inputs.selection.as_ref() != Some(&index.selection) {
+        return Err(io::Error::other(
+            "repository selection changed between input and index capture",
+        ));
+    }
+    inputs.index = Some(index);
+    let workspace_root = root.canonicalize()?;
+    for directory in directories {
+        // The workspace-to-repository chain was sampled before status.
+        // Do not reclassify those pre-known inputs as discovered: their
+        // proxies use the unchanged confirmation rule instead.
+        if !workspace_root.starts_with(&directory) {
+            inputs.record(directory.join(".gitignore"))?;
+        }
+        // Unlike Git rules, analysis-only rules never apply above the
+        // selected workspace, even inside a containing repository.
+        if directory.starts_with(&workspace_root) {
+            inputs.record(directory.join(".bifrostignore"))?;
+        }
+    }
     Ok(inputs)
 }
 
@@ -1071,39 +1792,9 @@ pub(crate) fn git_receipt(
     started: SystemTime,
     index: io::Result<IndexReceipt>,
 ) -> InputReceipt {
-    // Report the census and index causes before the pre-input result, so a
-    // structural census or index failure is not hidden behind a transient
-    // config failure. Each error keeps the cause set where it was produced.
-    let build = || -> io::Result<Arc<IgnoreInputs>> {
-        let directories = directories.map_err(structural)?;
-        let index = index?;
-        let mut inputs = inputs?;
-        // The listing reader and the input producer discover independently.
-        // Their complete selections must agree before this index can anchor
-        // reuse, even when each owner's own observations were stable.
-        if inputs.selection.as_ref() != Some(&index.selection) {
-            return Err(io::Error::other(
-                "repository selection changed between input and index capture",
-            ));
-        }
-        inputs.index = Some(index);
-        let workspace_root = root.canonicalize()?;
-        for directory in directories {
-            // The workspace-to-repository chain was sampled before status.
-            // Do not reclassify those pre-known inputs as discovered: their
-            // proxies use the unchanged confirmation rule instead.
-            if !workspace_root.starts_with(&directory) {
-                inputs.record(directory.join(".gitignore"))?;
-            }
-            // Unlike Git rules, analysis-only rules never apply above the
-            // selected workspace, even inside a containing repository.
-            if directory.starts_with(&workspace_root) {
-                inputs.record(directory.join(".bifrostignore"))?;
-            }
-        }
-        inputs.finish(started)
-    };
-    build().map_err(|error| InputReceiptUnavailable::new(root, error))
+    git_listing_inputs(root, inputs, directories, index)
+        .and_then(|inputs| inputs.finish(started))
+        .map_err(|error| InputReceiptUnavailable::new(root, error))
 }
 
 // ignore 0.4.27 (Cargo.lock) applies .gitignore, optional .ignore,

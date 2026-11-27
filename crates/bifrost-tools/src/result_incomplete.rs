@@ -56,7 +56,10 @@ impl From<QueryReadIncomplete> for ToolResultIncomplete {
             ),
             QueryReadIncomplete::StructureUnavailable(file) => (
                 R::StructureUnavailable,
-                Some(format!("indexed syntax was unavailable for {file:?}")),
+                Some(format!(
+                    "indexed syntax was unavailable for {}",
+                    brokk_bifrost_core::path_utils::rel_path_string(file)
+                )),
             ),
             QueryReadIncomplete::SemanticEvidenceGap(detail) => {
                 (R::SemanticEvidenceIncomplete, Some(detail.to_string()))
@@ -68,6 +71,14 @@ impl From<QueryReadIncomplete> for ToolResultIncomplete {
             QueryReadIncomplete::StoreFailure(error) => (
                 R::AnalysisFailure,
                 Some(format!("indexed reads failed: {error}")),
+            ),
+            QueryReadIncomplete::GapOrigin(origin) => (
+                if reason.execution_cause().is_none() {
+                    R::SemanticEvidenceIncomplete
+                } else {
+                    R::AnalysisFailure
+                },
+                Some(format!("stored resolution gap: {origin:?}")),
             ),
         };
         Self { reason, detail }

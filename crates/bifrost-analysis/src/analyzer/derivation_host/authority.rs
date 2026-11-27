@@ -9,21 +9,55 @@ use brokk_bifrost_store::analyzer::store::reader_binding::ReaderBinding;
 pub enum AnalyzerAuthority {
     Main,
     ConfigurationOnly,
+    PublishedRustTopology,
+    PublishedRustSummary,
     Overlay,
     UnprovedStage,
 }
 
 impl AnalyzerAuthority {
+    pub(super) fn is_rust_topology_coverage(
+        kind: brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKindId,
+    ) -> bool {
+        kind.0 == "derivation:rust_file_topology_coverage:v1"
+    }
+
     pub fn for_kind(
         binding: &ReaderBinding,
         kind: brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKindId,
     ) -> Self {
-        if kind.0 == "derivation:rust_unit_configuration:v1"
+        if Self::is_rust_topology_coverage(kind)
+            && binding.proves_published_rust_topology_coverage()
+        {
+            Self::PublishedRustTopology
+        } else if kind.0 == "derivation:rust_unit_configuration:v1"
             && binding.proves_configuration_selection()
         {
             Self::ConfigurationOnly
         } else {
             Self::for_binding(binding)
+        }
+    }
+
+    /// Selected-read recording inside a scoped or capsule-staged operation can
+    /// still certify derivations that read only published main Rust summary
+    /// tables and `selected_workspace_revisions`, as long as the binding proves
+    /// no overlays, no arbitrary direct temp writes, and a current Rust
+    /// placement epoch.
+    pub(super) fn for_selected_question(
+        binding: &ReaderBinding,
+        kind: brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKindId,
+    ) -> Self {
+        match Self::for_kind(binding, kind) {
+            Self::UnprovedStage
+                if matches!(
+                    kind.0,
+                    "derivation:rust_file_units:v1" | "derivation:unit_summary:v1"
+                ) && binding.proves_published_rust_summary() =>
+            {
+                Self::PublishedRustSummary
+            }
+            authority => authority,
         }
     }
 
@@ -39,7 +73,10 @@ impl AnalyzerAuthority {
 impl DerivationAuthority for AnalyzerAuthority {
     fn retention_refusal(&self) -> Option<NotReusableCause> {
         match self {
-            Self::Main | Self::ConfigurationOnly => None,
+            Self::Main
+            | Self::ConfigurationOnly
+            | Self::PublishedRustTopology
+            | Self::PublishedRustSummary => None,
             Self::Overlay => Some(NotReusableCause::OverlayAuthority),
             Self::UnprovedStage => Some(NotReusableCause::UnprovedStage),
         }

@@ -432,6 +432,8 @@ pub enum WorkspaceFactFamily {
     WorkspaceIgnoreRules,
     WorkspaceDirectory,
     WorkspacePathKind,
+    /// Membership in a validated selected source inventory, including overlays.
+    SelectedSourceMembership,
     WorkspaceAnalyzerLanguages,
     WorkspaceOverlayMembership,
     ScalaProjectTypes,
@@ -461,6 +463,17 @@ pub enum WorkspaceFactFamily {
     CSharpCompilationMembershipCompleteness,
     JavaExternalRootDescendants,
     CSharpCompilationGlobalUsings,
+    RustMemberAncestorPlacement,
+}
+
+/// A membership answer binds only the selected bit, allowing byte edits and
+/// equal answers across revisions to reuse. Acquisition owns selection validity.
+pub fn selected_source_membership_digest(selected: bool) -> StableDigest {
+    let mut hash = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
+        b"bifrost-selected-source-membership:v1",
+    );
+    hash.field("selected", &[u8::from(selected)]);
+    StableDigest::from_array(hash.finish())
 }
 
 impl WorkspaceFactFamily {
@@ -516,10 +529,11 @@ impl WorkspaceFactFamily {
             {
                 SelectionClass::ExportDetermined
             }
-            // workspace_facts.rs provider_module_trees_answer,
+            // provider_reads.rs provider_module_trees_answer,
             // provider_standard_directories_answer and provider_roots_answer: a
             // function of the module and standard-library directories and
-            // module roots alone.
+            // module roots alone, once the current selected provider inventory
+            // and the profile's host roots authorize each name (#15530).
             (Self::GoBuildSelection, FactSubject::NameGroupMember { member, .. })
                 if matches!(
                     member.as_ref(),
@@ -791,6 +805,7 @@ impl WorkspaceFactFamily {
         (Self::WorkspaceIgnoreRules, "workspace_ignore_rules"),
         (Self::WorkspaceDirectory, "workspace_directory"),
         (Self::WorkspacePathKind, "workspace_path_kind"),
+        (Self::SelectedSourceMembership, "selected_source_membership"),
         (
             Self::WorkspaceAnalyzerLanguages,
             "workspace_analyzer_languages",
@@ -839,6 +854,10 @@ impl WorkspaceFactFamily {
         (
             Self::CSharpCompilationGlobalUsings,
             "csharp_compilation_global_usings",
+        ),
+        (
+            Self::RustMemberAncestorPlacement,
+            "rust_member_ancestor_placement",
         ),
     ];
 
@@ -975,6 +994,8 @@ pub enum LookupKind {
     RustUnresolvedTraitImplInventory,
     /// Selected live placements whose imports can name one Rust component.
     RustModuleImportCandidateInventory,
+    /// The selected set of module placements of one Rust source file.
+    RustDeclarationPlacements,
     /// Selected live blobs and context masks for one Rust identifier.
     RustIdentifierOccurrenceInventory,
     /// The exact declaration facts used by a language resolver: the target
@@ -1126,6 +1147,14 @@ impl PersistedDerivationFamily {
                 false,
                 false,
             ),
+            "derivation:rust_file_topology_coverage:v1" => (
+                "derivation:rust_file_topology_coverage:v1",
+                true,
+                false,
+                true,
+                false,
+                false,
+            ),
             "derivation:rust_broad_file_units:v1" => (
                 "derivation:rust_broad_file_units:v1",
                 true,
@@ -1134,8 +1163,32 @@ impl PersistedDerivationFamily {
                 false,
                 false,
             ),
+            "derivation:rust_detached_file_units:v1" => (
+                "derivation:rust_detached_file_units:v1",
+                true,
+                false,
+                true,
+                false,
+                false,
+            ),
+            "derivation:rust_detached_file_units:v2" => (
+                "derivation:rust_detached_file_units:v2",
+                true,
+                false,
+                true,
+                false,
+                false,
+            ),
             "derivation:rust_unit_routes:v1" => (
                 "derivation:rust_unit_routes:v1",
+                true,
+                true,
+                false,
+                false,
+                false,
+            ),
+            "derivation:rust_unit_routes:v2" => (
+                "derivation:rust_unit_routes:v2",
                 true,
                 true,
                 false,
@@ -1163,6 +1216,14 @@ impl PersistedDerivationFamily {
                 true,
                 false,
                 false,
+                false,
+                false,
+            ),
+            "derivation:rust_path_units_known:v1" => (
+                "derivation:rust_path_units_known:v1",
+                true,
+                false,
+                true,
                 false,
                 false,
             ),
@@ -1198,6 +1259,30 @@ impl PersistedDerivationFamily {
                 true,
                 false,
             ),
+            "derivation:rust_local_glob_name_absence:v2" => (
+                "derivation:rust_local_glob_name_absence:v2",
+                true,
+                false,
+                true,
+                true,
+                false,
+            ),
+            "derivation:rust_selected_file_unit_set:v1" => (
+                "derivation:rust_selected_file_unit_set:v1",
+                true,
+                false,
+                true,
+                false,
+                false,
+            ),
+            "derivation:rust_selected_unit_content_identity:v1" => (
+                "derivation:rust_selected_unit_content_identity:v1",
+                true,
+                true,
+                false,
+                false,
+                false,
+            ),
             "derivation:rust_unit_configuration:v1" => (
                 "derivation:rust_unit_configuration:v1",
                 true,
@@ -1216,6 +1301,14 @@ impl PersistedDerivationFamily {
             ),
             "derivation:rust_unit_inputs:v3" => (
                 "derivation:rust_unit_inputs:v3",
+                true,
+                true,
+                false,
+                false,
+                false,
+            ),
+            "derivation:rust_unit_inputs:v4" => (
+                "derivation:rust_unit_inputs:v4",
                 true,
                 true,
                 false,
@@ -1361,6 +1454,7 @@ impl LookupKind {
             Self::RustMacroExpansionInventory => "rust_macro_expansion_inventory",
             Self::RustBoundTraitImplInventory => "rust_bound_trait_impl_inventory",
             Self::RustUnresolvedTraitImplInventory => "rust_unresolved_trait_impl_inventory",
+            Self::RustDeclarationPlacements => "rust_declaration_placements",
             Self::RustModuleImportCandidateInventory => "rust_module_import_candidate_inventory",
             Self::RustIdentifierOccurrenceInventory => "rust_identifier_occurrence_inventory",
             Self::DeclarationFacts => "declaration_facts",
@@ -1717,6 +1811,7 @@ pub enum LookupQuestion {
         unit_key: StableDigest,
         module_path: Box<str>,
         macro_name: Box<str>,
+        decided: bool,
     },
     /// The selected crate, target declaration and authorities for Copy absence.
     RustCopyAbsence {
@@ -1787,6 +1882,8 @@ pub enum LookupQuestion {
         kind: CodeUnitType,
         signature: Option<String>,
     },
+    /// The complete selected Rust declaration-placement topology.
+    RustDeclarationPlacementTopology,
     /// One file.
     File {
         rel_path: Box<str>,
@@ -1909,6 +2006,7 @@ impl LookupQuestion {
             Self::RustPlacedDeclaration { .. } => "rust_placed_declaration",
             Self::Declaration { .. } => "declaration",
             Self::File { .. } => "file",
+            Self::RustDeclarationPlacementTopology => "rust_declaration_placement_topology",
             Self::CallSite { .. } => "call_site",
             Self::ReceiverCallSite { .. } => "receiver_call_site",
             Self::Summary { .. } => "summary",
@@ -1932,6 +2030,7 @@ impl LookupQuestion {
             Self::CertifiedDefinition { .. } => None,
             Self::Derivation(question) => question.rel_path.as_deref(),
             Self::Name { .. }
+            | Self::RustDeclarationPlacementTopology
             | Self::Summary { .. }
             | Self::WorkspaceFact { .. }
             | Self::StructuralName { .. }
@@ -1954,6 +2053,7 @@ impl LookupQuestion {
     pub(crate) fn push_canonical(&self, hasher: &mut CanonicalHasher) {
         hasher.field("question", self.stable_label().as_bytes());
         match self {
+            Self::RustDeclarationPlacementTopology => {}
             Self::RustPlacedDeclaration {
                 blob,
                 declaration,
@@ -2054,10 +2154,12 @@ impl LookupQuestion {
                 unit_key,
                 module_path,
                 macro_name,
+                decided,
             } => {
                 hasher.field("unit_key", unit_key.as_bytes());
                 hasher.field("module_path", module_path.as_bytes());
                 hasher.field("macro_name", macro_name.as_bytes());
+                hasher.field("decided", &[u8::from(*decided)]);
             }
             Self::RustCopyAbsence {
                 owning_unit,
@@ -2274,6 +2376,7 @@ impl ReadKey {
                 | LookupQuestion::StructuralRoleName { name, .. }
                 | LookupQuestion::Name { name, .. } => allocation(name.len()),
                 LookupQuestion::StructuralRecovered { .. }
+                | LookupQuestion::RustDeclarationPlacementTopology
                 | LookupQuestion::Summary { .. }
                 | LookupQuestion::ExternalSelection { .. } => 0,
                 LookupQuestion::Declaration {

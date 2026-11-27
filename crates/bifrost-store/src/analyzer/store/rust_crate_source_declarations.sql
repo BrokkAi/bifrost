@@ -2,11 +2,11 @@
 -- declaration facts have this content-level key; source paths remain in the
 -- path-aware member relation.
 INSERT INTO cr_source_declarations(
-  module_path, blob_id, declaration_id, visibility, cfg_condition, activation,
+  module_path, blob_id, module_scope_ordinal, declaration_id, visibility, cfg_condition, activation,
   declaration_kind, macro_exported, nearest_declaration_boundary, identifier
 )
 SELECT * FROM (
-SELECT declaration.module_path, declaration.blob_id, declaration.declaration_id,
+SELECT declaration.module_path, declaration.blob_id, declaration.module_scope_ordinal, declaration.declaration_id,
        properties.visibility, properties.cfg_condition,
        cr_cfg(properties.cfg_condition, ?1),
        properties.declaration_kind, properties.macro_exported,

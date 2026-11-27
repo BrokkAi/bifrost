@@ -55,6 +55,11 @@ use super::resolution::{
     RESOLUTION_MANIFEST_COUNT_COLUMNS, resolution_bundle_epoch, with_resolution_progress_handler,
 };
 
+use super::rust_unit_summaries::{
+    RustSelectedUnitsPublication, route_questions::RustMembershipAnswers,
+    rust_selected_units_known, rust_selected_units_known_for_path,
+};
+
 use super::{
     AnalyzerStore, GenerationId, PathSymbolRow, ReaderGuard, Result, StoreError,
     WorkspaceAnchorRow, WorkspaceFileRow, WorkspaceId, WorkspacePackageEdgeRow,
@@ -485,74 +490,6 @@ impl SelectedResolutionLanguage {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct SelectedResolutionOverlayMask {
-    storage_language: String,
-    persisted_relative_path: String,
-    intent: SelectedResolutionOverlayIntent,
-}
-
-impl SelectedResolutionOverlayMask {
-    #[doc(hidden)]
-    pub fn replacement(
-        storage_language: impl Into<String>,
-        persisted_relative_path: impl Into<String>,
-    ) -> Self {
-        Self::new(
-            storage_language,
-            persisted_relative_path,
-            SelectedResolutionOverlayIntent::Replacement,
-        )
-    }
-
-    #[doc(hidden)]
-    pub fn removal(
-        storage_language: impl Into<String>,
-        persisted_relative_path: impl Into<String>,
-    ) -> Self {
-        Self::new(
-            storage_language,
-            persisted_relative_path,
-            SelectedResolutionOverlayIntent::Removal,
-        )
-    }
-
-    fn new(
-        storage_language: impl Into<String>,
-        persisted_relative_path: impl Into<String>,
-        intent: SelectedResolutionOverlayIntent,
-    ) -> Self {
-        let storage_language = storage_language.into();
-        let persisted_relative_path = persisted_relative_path.into();
-        assert!(
-            !storage_language.is_empty(),
-            "selected resolution mask needs a storage language"
-        );
-        assert!(
-            !persisted_relative_path.is_empty(),
-            "selected resolution mask needs a persisted relative path"
-        );
-        Self {
-            storage_language,
-            persisted_relative_path,
-            intent,
-        }
-    }
-
-    pub(crate) fn storage_language(&self) -> &str {
-        &self.storage_language
-    }
-
-    pub(crate) fn persisted_relative_path(&self) -> &str {
-        &self.persisted_relative_path
-    }
-
-    pub(crate) const fn intent(&self) -> SelectedResolutionOverlayIntent {
-        self.intent
-    }
-}
-
 /// A persisted resolution interior mounted for an exact content OID while a
 /// selected overlay replaces the workspace revision's path. The projection
 /// digest is derived from structured workspace rows at construction time;
@@ -568,13 +505,6 @@ pub struct SelectedResolutionContentMountRequest {
     projection_digest: [u8; 32],
     #[doc(hidden)]
     pub overlay_authority: Option<SelectedResolutionOverlayAuthority>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum SelectedResolutionOverlayAuthority {
-    LiveOverlay { content_digest: [u8; 32] },
-    Counterfactual { base_content_digest: [u8; 32] },
 }
 
 impl SelectedResolutionContentMountRequest {
@@ -937,6 +867,49 @@ impl SelectedResolutionContentMountRequest {
     pub fn overlay_authority(&self) -> Option<&SelectedResolutionOverlayAuthority> {
         self.overlay_authority.as_ref()
     }
+
+    /// Use the persisted mount when a validated Rust editor buffer supplies
+    /// the same source that the selected revision already publishes.
+    fn matches_published_rust_source(
+        &self,
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+        cancellation: &CancellationToken,
+    ) -> Result<bool> {
+        use super::resolution_publication::ResolutionContentInput;
+        if !matches!(
+            self.overlay_authority(),
+            Some(SelectedResolutionOverlayAuthority::LiveOverlay { .. })
+        ) || self.publication.owner() != snapshot
+            || !matches!(&self.publication.input, ResolutionContentInput::Parsed { key, semantic_language: Language::Rust } if key.variant.as_bytes().is_empty())
+        {
+            return Ok(false);
+        }
+        let _classifier = brokk_bifrost_core::attribution::classifier_statements();
+        let matched: bool = conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                SELECT 1 FROM main.workspace_file_versions
+                WHERE workspace_id=?1 AND lang='rust' AND generation=?2
+                  AND input_kind='source' AND rel_path=?3 AND blob_oid=?4
+                  AND valid_from<=?5 AND (valid_until IS NULL OR ?5<valid_until)
+            )",
+            )?
+            .query_row(
+                params![
+                    snapshot.workspace_id.as_str(),
+                    snapshot.generation.get(),
+                    self.persisted_relative_path(),
+                    self.blob_oid().to_string(),
+                    snapshot.revision
+                ],
+                |row| row.get(0),
+            )?;
+        Ok(matched
+            && self
+                .validate_publication(conn, snapshot, cancellation)?
+                .is_none())
+    }
 }
 
 // Native resolution observes more than the materialized Rust unit selection:
@@ -961,36 +934,6 @@ fn main_publication_stamp(conn: &Connection) -> Result<MainPublicationStamp> {
             .prepare_cached(super::TEMP_SCHEMA_VERSION_SQL)?
             .query_row([], |row| row.get(0))?,
     })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SelectedResolutionOverlayIntent {
-    Replacement,
-    Removal,
-}
-
-impl SelectedResolutionOverlayIntent {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Replacement => "replacement",
-            Self::Removal => "removal",
-        }
-    }
-
-    fn from_str(value: &str) -> Option<Self> {
-        match value {
-            "replacement" => Some(Self::Replacement),
-            "removal" => Some(Self::Removal),
-            _ => None,
-        }
-    }
-
-    const fn expected_transient_replacement_count(self) -> u32 {
-        match self {
-            Self::Replacement => 1,
-            Self::Removal => 0,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1181,7 +1124,9 @@ fn selected_mount_record_columns() -> &'static str {
     })
 }
 
-fn decode_selected_mount_record(row: &rusqlite::Row<'_>) -> Result<SelectedResolutionMountRecord> {
+pub(in crate::analyzer::store) fn decode_selected_mount_record(
+    row: &rusqlite::Row<'_>,
+) -> Result<SelectedResolutionMountRecord> {
     let mut counts = [0_u64; RESOLUTION_MANIFEST_COUNT_COLUMNS.len()];
     for (index, count) in counts.iter_mut().enumerate() {
         *count = nonnegative_u64(row.get(16 + index)?, "selected manifest count")?;
@@ -1280,11 +1225,8 @@ impl RequestedResolutionMountRows {
         if let Some(record) = self.records.borrow().get(&ordinal) {
             return Ok(Some(record.clone()));
         }
-        let sql = format!(
-            "SELECT {} FROM temp.selected_resolution_mounts WHERE mount_ordinal=?1",
-            selected_mount_record_columns()
-        );
-        let mut statement = conn.prepare_cached(&sql)?;
+        let mut statement =
+            conn.prepare_cached(super::selected_read::queries::common::MOUNT_BY_ORDINAL_SQL)?;
         let mut rows = statement.query([i64::from(ordinal.get())])?;
         let Some(row) = rows.next()? else {
             return Ok(None);
@@ -1315,11 +1257,8 @@ impl RequestedResolutionMountRows {
                     .clone()
             }));
         }
-        let sql = format!(
-            "SELECT {} FROM temp.selected_resolution_mounts WHERE storage_language=?1 AND persisted_relative_path=?2",
-            selected_mount_record_columns()
-        );
-        let mut statement = conn.prepare_cached(&sql)?;
+        let mut statement =
+            conn.prepare_cached(super::selected_read::queries::common::STORAGE_MOUNT_BY_PATH_SQL)?;
         let mut rows = statement.query(params![language, path])?;
         let Some(row) = rows.next()? else {
             self.paths.borrow_mut().insert(key, None);
@@ -1427,123 +1366,42 @@ impl SelectedResolutionMountRecord {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MissingDefinitionReason {
-    UnprojectedDefinition {
-        target_files: Vec<(String, Oid)>,
-    },
-    UncertifiedDefinition,
-    /// Only fixed language-universe targets, pending the consumer shadow proof.
-    UniverseDefinition,
-    UnplacedDefinition,
+pub use brokk_bifrost_store_api::selection::{
+    MissingDefinitionReason, SelectedResolutionFallbackReason, SelectedResolutionOverlayAuthority,
+    SelectedResolutionOverlayIntent, SelectedResolutionOverlayMask,
+    SelectedResolutionRevalidationOutcome, SelectedResolutionStale, SelectedResolutionUnavailable,
+};
+
+/// Result of re-reading the exact selection after Main's data version moved.
+///
+/// `Ready` carries the current mount-inventory fingerprint, which callers
+/// compare against the identity their operation was opened with. Drift that
+/// leaves this fingerprint unchanged is an unrelated publication, not a stale
+/// selection (#15515).
+pub(super) enum CurrentSelectionFingerprint {
+    Ready([u8; 32]),
+    Stale(SelectedResolutionStale),
+    Cancelled,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum SelectedResolutionUnavailable {
-    CatalogInputUnavailable {
-        reason: &'static str,
-    },
-    NativeDemandUnavailable {
-        storage_language: String,
-        persisted_relative_path: String,
-    },
-    JvmContextUnavailable {
-        storage_language: String,
-        persisted_relative_path: String,
-    },
-    GoContextUnavailable {
-        persisted_relative_path: String,
-    },
-    MissingWorkspaceSnapshot {
-        storage_language: String,
-    },
-    MissingProducerEpoch {
-        storage_language: String,
-    },
-    MissingBlob {
-        storage_language: String,
-        persisted_relative_path: String,
-    },
-    BlobGenerationMismatch {
-        storage_language: String,
-        persisted_relative_path: String,
-    },
-    IncompleteParsedBlob {
-        storage_language: String,
-        persisted_relative_path: String,
-    },
-    MissingInterior {
-        storage_language: String,
-        persisted_relative_path: String,
-    },
-    IncompleteInterior {
-        storage_language: String,
-        persisted_relative_path: String,
-    },
-    InteriorOwnershipMismatch {
-        storage_language: String,
-        persisted_relative_path: String,
-    },
-    MissingTransientReplacement {
-        storage_language: String,
-        persisted_relative_path: String,
-    },
-    MissingTransientOverlayInput {
-        storage_language: String,
-        persisted_relative_path: String,
-    },
-    MissingDefinitionUnit {
-        reason: MissingDefinitionReason,
-        storage_language: String,
-        persisted_relative_path: String,
-    },
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static FORCE_SELECTION_FINGERPRINT_MISMATCH_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Simulate the exact selection moving, so the rejected-restore rollback and
+/// latch contract stays covered when a data-version advance is not the cause.
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub enum SelectedResolutionStale {
-    NativeContextPublication {
-        storage_language: String,
-    },
-    WorkspaceRevision {
-        storage_language: String,
-    },
-    AnalysisGeneration {
-        storage_language: String,
-    },
-    ProducerEpoch {
-        storage_language: String,
-    },
-    MountInventoryChanged,
-    /// While this operation had lent the in-memory fallback's writer
-    /// connection, another user wrote rows or schema there that an ordinary
-    /// selection read never writes, so its temp selection is no longer known
-    /// to be the one it installed.
-    TransientAnalysisGeneration {
-        expected: u64,
-        actual: u64,
-    },
-    TransientOverlayChanged {
-        storage_language: String,
-        persisted_relative_path: String,
-        expected_content_digest: [u8; 32],
-        actual_content_digest: Option<[u8; 32]>,
-    },
+pub fn set_force_selection_fingerprint_mismatch_for_test(force: bool) {
+    FORCE_SELECTION_FINGERPRINT_MISMATCH_FOR_TEST.with(|slot| slot.set(force));
 }
 
 #[doc(hidden)]
 pub enum SelectedResolutionMountInventoryOutcome<'store> {
     Ready(Box<SelectedResolutionMountInventory<'store>>),
     Unavailable(SelectedResolutionUnavailable),
-    Cancelled,
-    Stale(SelectedResolutionStale),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum SelectedResolutionRevalidationOutcome {
-    Current,
     Cancelled,
     Stale(SelectedResolutionStale),
 }
@@ -1588,12 +1446,119 @@ pub struct SelectedContentComparison {
 }
 
 impl SelectedContentComparison {
+    fn recorded_sql_input(&self) -> (Option<&str>, Option<&str>, bool) {
+        (
+            self.path.as_deref(),
+            self.selected_oid.as_deref().filter(|_| self.unchanged()),
+            self.removed,
+        )
+    }
+
     pub fn unchanged(&self) -> bool {
         !self.removed
             && self.path.is_some()
             && self.main_oid.as_ref().is_some_and(|oid| {
                 self.selected_oid.as_ref() == Some(oid) && Oid::from_str(oid).is_ok()
             })
+    }
+}
+
+const REPLAY_ADMISSION_MEMO_ENTRY_CAP: usize = 256;
+const REPLAY_ADMISSION_MEMO_BYTE_CAP: usize = 4 * 1024 * 1024;
+
+type ReplayAdmissionInput = (Option<String>, Option<String>, bool);
+type ReplayAdmissionKey = Vec<ReplayAdmissionInput>;
+
+// The read snapshot pins Main. The other orthogonal primitive epochs fence
+// TEMP DDL, savepoint rollbacks, accounted transactions, stage pauses,
+// captured overlay inputs, and row mutations (including mutations that leave
+// stage_content_epoch unchanged).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ReplayAdmissionFence {
+    temp_ddl_epoch: u64,
+    temp_rollback_epoch: u64,
+    temp_tx_commits: u64,
+    stage_pause_epoch: u64,
+    overlay_input_epoch: u64,
+    binding_transaction_epoch: u64,
+    read_snapshot_epoch: u64,
+    staged_read_epoch: (u64, u64),
+    total_changes: u64,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ReplayAdmissionMemoStats {
+    fills: usize,
+    hits: usize,
+    bypasses: usize,
+    refusals: usize,
+}
+
+struct ReplayAdmissionMemo {
+    fence: Option<ReplayAdmissionFence>,
+    empty_recorded: Option<std::rc::Rc<Vec<SelectedContentComparison>>>,
+    recorded: HashMap<ReplayAdmissionKey, std::rc::Rc<Vec<SelectedContentComparison>>>,
+    entry_cap: usize,
+    byte_cap: usize,
+    used_bytes: usize,
+}
+
+impl Default for ReplayAdmissionMemo {
+    fn default() -> Self {
+        Self {
+            fence: None,
+            empty_recorded: None,
+            recorded: HashMap::default(),
+            entry_cap: REPLAY_ADMISSION_MEMO_ENTRY_CAP,
+            byte_cap: REPLAY_ADMISSION_MEMO_BYTE_CAP,
+            used_bytes: 0,
+        }
+    }
+}
+
+impl ReplayAdmissionMemo {
+    fn clear(&mut self) {
+        self.fence = None;
+        self.empty_recorded = None;
+        self.recorded = HashMap::default();
+        self.used_bytes = 0;
+    }
+
+    fn admit(
+        &mut self,
+        key: Option<&ReplayAdmissionKey>,
+        rows: &Vec<SelectedContentComparison>,
+    ) -> bool {
+        // Charge allocated vector capacity plus each live string allocation.
+        let mut bytes = rows
+            .capacity()
+            .saturating_mul(size_of::<SelectedContentComparison>());
+        for row in rows {
+            for field in [&row.path, &row.main_oid, &row.selected_oid]
+                .into_iter()
+                .flatten()
+            {
+                bytes = bytes.saturating_add(field.capacity());
+            }
+        }
+        if let Some(key) = key {
+            bytes = bytes.saturating_add(
+                key.capacity()
+                    .saturating_mul(size_of::<ReplayAdmissionInput>()),
+            );
+            for (path, oid, _) in key {
+                for field in [path, oid].into_iter().flatten() {
+                    bytes = bytes.saturating_add(field.capacity());
+                }
+            }
+        }
+        let entries = self.recorded.len() + usize::from(self.empty_recorded.is_some());
+        if entries >= self.entry_cap || bytes > self.byte_cap - self.used_bytes {
+            return false;
+        }
+        self.used_bytes += bytes;
+        true
     }
 }
 
@@ -1620,6 +1585,9 @@ pub struct SelectedResolutionMountInventory<'store> {
     enumerated_mounts: OnceCell<Vec<SelectedResolutionMountRecord>>,
     requested_languages: OnceCell<Vec<SelectedResolutionLanguageState>>,
     requested_masks: OnceCell<Vec<SelectedResolutionOverlayMaskState>>,
+    rust_overlay_delta: OnceCell<
+        Option<Arc<super::rust_crates::declaration_placements::RustOverlayPlacementDelta>>,
+    >,
     #[doc(hidden)]
     pub mount_rebaser: RefCell<MountRebaser>,
     retention_authorized: Cell<bool>,
@@ -1627,6 +1595,7 @@ pub struct SelectedResolutionMountInventory<'store> {
     stage_request_identity: u64,
     /// Valid only while the same derivation-read transaction remains bound.
     derivation_binding: RefCell<Option<super::reader_binding::ReaderBinding>>,
+    rust_membership_memo: RefCell<Option<RustMembershipMemo>>,
     /// The opening request's cancellation. Reader binding revalidates the
     /// selection after unrelated Main commits, and that reread must stop
     /// when the request does.
@@ -1634,11 +1603,43 @@ pub struct SelectedResolutionMountInventory<'store> {
     /// Construction proof is request-local and never participates in retained entry identity.
     declared_rust_route_recipe: RefCell<Option<DeclaredRustRouteRecipe>>,
     project_overlay_oids: RefCell<Vec<(String, Option<String>)>>,
+    replay_admission_memo: RefCell<ReplayAdmissionMemo>,
+    #[cfg(test)]
+    replay_admission_stats: RefCell<ReplayAdmissionMemoStats>,
     context_token_counter: Cell<u32>,
     stage_content_epoch: Cell<u64>,
+    /// Capability-gated count of stage content commits performed under a
+    /// `MacroFrontierStagingCap` (macro/include/capsule staging and restore).
+    stage_macro_frontier_commits: Cell<u64>,
+    /// Capability-gated count of stage content commits performed under a
+    /// `DeriveHelperClosureCap` (`close_derive_helper_reasons`).
+    stage_derive_helper_commits: Cell<u64>,
+    /// Monotonic count of stage retractions (`rollback_since`, `clear_facts`,
+    /// and uncommitted or unwinding staging/closure capability drops).
+    stage_retraction_epoch: Cell<u64>,
     /// Version of arbitrary owned TEMP row writes. Staged read memos must
     /// distinguish them from publication commits and private request buffers.
     stage_direct_write_epoch: Cell<u64>,
+    /// Successful direct writes confined to the scope relation.
+    stage_scope_writes: Cell<u64>,
+    /// Successful direct writes confined to reverse gap-candidate scratch rows.
+    stage_gap_candidate_writes: Cell<u64>,
+    /// Monotonic count of every committed accounted TEMP transaction.
+    temp_tx_commits: Cell<u64>,
+    /// Capability-gated subset of `temp_tx_commits` performed under a
+    /// `MacroFrontierStagingCap`.
+    macro_frontier_tx_commits: Cell<u64>,
+    /// Capability-gated subset of `temp_tx_commits` performed under a
+    /// `DeriveHelperClosureCap`.
+    derive_helper_tx_commits: Cell<u64>,
+    /// Capability-gated subset of `temp_tx_commits` performed by
+    /// `with_context_publication_transaction`.
+    context_publication_tx_commits: Cell<u64>,
+    /// Monotonic count of TEMP savepoint rollbacks (explicit rollback, error,
+    /// failed commit, or unwind in `SavepointRollback::drop`).
+    temp_rollback_epoch: Cell<u64>,
+    /// Monotonic count of `capture_project_overlay_oids` updates.
+    overlay_input_epoch: Cell<u64>,
     /// Which mounts the request may currently bind into, as a value.
     ///
     /// Written by the scope relation's two writers and read by
@@ -1727,16 +1728,41 @@ pub struct SelectedResolutionMountInventory<'store> {
     /// Between `pause_stage_read` and `resume_stage_read`: the stage committed
     /// on purpose, so autocommit then is not a rolled-back transaction.
     stage_paused: Cell<bool>,
+    /// Monotonic count of `pause_stage_read` and `resume_stage_read` transitions
+    /// while a stage read is active.
+    stage_pause_epoch: Cell<u64>,
+    /// True once an enclosing crate-stage read transaction was actually lost
+    /// (rolled back by SQLite during an interrupted TEMP write or failed to
+    /// COMMIT), distinct from an isolated TEMP savepoint rollback outside a
+    /// stage transaction.
+    stage_transaction_lost: Cell<bool>,
     gap_details_stage_stamp: Cell<Option<SelectedResolutionReadStamp>>,
     selected_rows_generation: Arc<AtomicU64>,
     binding_transaction_epoch: Cell<u64>,
     read_snapshot_epoch: Cell<u64>,
     /// The one full schema validation this inventory still stands behind: see
-    /// [`SchemaLoan`]. Cleared, and its epoch advanced, around every schema
-    /// mutation the inventory runs.
+    /// [`SchemaLoan`]. Cleared around every DDL or non-DDL boundary fence.
     schema_loan: Cell<Option<SchemaLoan>>,
-    schema_mutation_epoch: Cell<u64>,
-    schema_mutation_depth: Cell<u32>,
+    /// Content-compared TEMP schema loan for scope-independent selected reads.
+    /// Cleared around every TEMP DDL, arbitrary temp write, generic temp
+    /// transaction, savepoint rollback, error, or unwind, never relying on
+    /// `temp.schema_version` alone.
+    selection_schema_loan: Cell<Option<SelectionSchemaLoan>>,
+    /// Monotonic counter advanced on entry/exit of TEMP DDL / arbitrary schema
+    /// mutation fences (`with_schema_mutation`, `initialize_accounted_temp_schema`,
+    /// generic `with_owned_temp_write`, generic `with_owned_temp_transaction`,
+    /// and unexpected schema changes or panics inside non-DDL boundaries).
+    temp_ddl_epoch: Cell<u64>,
+    /// Subset of `temp_ddl_epoch` accounted solely by successful lazy creation
+    /// of the closed `FIXED_OPTIONAL_TEMP_FAMILIES` (`generic_formals` and
+    /// `generic_formal_defaults`), whose absent and empty states answer alike.
+    fixed_optional_ddl_epochs: Cell<u64>,
+    /// Nesting depth of open TEMP DDL / arbitrary schema mutation fences.
+    temp_ddl_depth: Cell<u32>,
+    /// Nesting depth of open non-DDL transaction or scratch/stage DML fences
+    /// (`begin/end/pause/resume_stage_read`, scope/gap-candidate writes, and
+    /// pure-DML capability transactions).
+    non_ddl_boundary_depth: Cell<u32>,
     /// Whether this request has ensured the optional generic-formals stage
     /// family exists on its connection.
     generic_formals_schema_ready: Cell<bool>,
@@ -1753,8 +1779,15 @@ pub(in crate::analyzer::store) enum MacroReaderCheckin {
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
+    static SELECTION_READ_COUNT: Cell<usize> = const { Cell::new(0) };
     static SELECTION_OPEN_COUNTS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     static FORCE_MACRO_READER_CLOSE_FOR_TEST: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn take_selection_read_count_for_test() -> usize {
+    SELECTION_READ_COUNT.with(Cell::take)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1778,6 +1811,13 @@ impl SelectedResolutionMountInventory<'_> {
         self.macro_reader_checkin
             .set(self.macro_reader_checkin.get().max(disposition));
     }
+}
+
+struct RustMembershipMemo {
+    snapshot: WorkspaceSnapshotId,
+    fence: ReplayAdmissionFence,
+    selected_rows_generation: u64,
+    answers: RustMembershipAnswers,
 }
 
 #[derive(Clone, Copy)]
@@ -1897,9 +1937,9 @@ impl RetainedResolutionSelectionKey {
         for mask in &self.overlay_masks {
             rows.push(json!([
                 3,
-                mask.storage_language,
-                mask.persisted_relative_path,
-                mask.intent.as_str(),
+                mask.storage_language(),
+                mask.persisted_relative_path(),
+                mask.intent().as_str(),
                 null,
                 null,
                 null,
@@ -2105,20 +2145,150 @@ impl RetainedResolutionSelection {
 /// compares schema content. Content cannot change unobserved while this
 /// inventory is the only code touching its connection's schema, and every
 /// schema or transaction mutation the inventory runs is fenced by
-/// [`SchemaMutation`], which discards the loan and advances
-/// `schema_mutation_epoch` before the mutation and again after it. A loan is
-/// therefore usable only in the schema-stable interval it was validated in:
-/// the same transaction, snapshot, scope, stage and mutation epoch. It is
-/// never stored in a receipt; a receipt keeps only its [`ReaderBinding`].
+/// [`SchemaMutation`], which discards the loan and keeps its boundary depth
+/// nonzero across the mutation while advancing the owning orthogonal event
+/// primitive (`temp_ddl_epoch`, `temp_rollback_epoch`, `temp_tx_commits`,
+/// `stage_pause_epoch`, `binding_transaction_epoch`, or `staged_read_epoch`).
+/// A loan is therefore usable only in the schema-stable interval it was
+/// validated in, and is never stored in a receipt; a receipt keeps only its
+/// [`ReaderBinding`].
 #[derive(Clone, Copy)]
 struct SchemaLoan {
     lease: super::schema_lease::SchemaLease,
-    mutation_epoch: u64,
+    temp_ddl_epoch: u64,
+    temp_rollback_epoch: u64,
+    temp_tx_commits: u64,
+    stage_pause_epoch: u64,
     reader_request: u64,
     transaction_epoch: u64,
     read_snapshot_epoch: u64,
     scope: [u8; 32],
     stage: (u64, u64),
+}
+
+/// Content-compared TEMP schema proof valid across pure-read transaction
+/// boundaries and scope/gap-candidate/context-publication DML writes,
+/// invalidated by every TEMP DDL, savepoint rollback, non-context accounted
+/// transaction, overlay capture, arbitrary temp write, or error/unwind fence.
+/// Key for scope-independent selected reads and derivation receipts.
+pub(crate) type SelectionStableReadEpoch = (
+    u64,
+    u64,
+    (u64, u64, u64, u64),
+    [u8; 32],
+    super::schema_lease::SchemaLease,
+    SelectedResolutionReadStamp,
+);
+
+#[derive(Clone, Copy)]
+struct SelectionSchemaLoan {
+    capture: super::schema_lease::FullTempSchemaCapture,
+    temp_ddl_epoch: u64,
+    temp_rollback_epoch: u64,
+    main_schema_version: i64,
+    temp_schema_version: i64,
+}
+
+/// Accounted TEMP transaction classification. Private to `resolution_selection`
+/// so external callers must present a live capability token to credit a
+/// capability-specific counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccountedTempTxKind {
+    Generic,
+    MacroFrontier,
+    DeriveHelper,
+    ContextPublication,
+}
+
+/// Snapshot of orthogonal request-local mutation primitives owned by
+/// [`SelectedResolutionMountInventory`]. Consumers derive their memo fences
+/// purely from these primitives plus connection-level ground truth.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SelectionMutationPrimitives {
+    pub(crate) stage_read: bool,
+    pub(crate) stage_paused: bool,
+    pub(crate) stage_transaction_lost: bool,
+    pub(crate) read_snapshot_epoch: u64,
+    pub(crate) stage_pause_epoch: u64,
+    pub(crate) temp_ddl_epoch: u64,
+    pub(crate) fixed_optional_ddl_epochs: u64,
+    pub(crate) temp_ddl_depth: u32,
+    pub(crate) non_ddl_boundary_depth: u32,
+    pub(crate) temp_rollback_epoch: u64,
+    pub(crate) temp_tx_commits: u64,
+    pub(crate) macro_frontier_tx_commits: u64,
+    pub(crate) derive_helper_tx_commits: u64,
+    pub(crate) context_publication_tx_commits: u64,
+    pub(crate) stage_content_epoch: u64,
+    pub(crate) stage_macro_frontier_commits: u64,
+    pub(crate) stage_derive_helper_commits: u64,
+    pub(crate) stage_retraction_epoch: u64,
+    pub(crate) stage_direct_write_epoch: u64,
+    pub(crate) stage_scope_writes: u64,
+    pub(crate) stage_gap_candidate_writes: u64,
+    pub(crate) overlay_input_epoch: u64,
+    pub(crate) binding_transaction_epoch: u64,
+}
+
+/// Non-forgeable capability authorizing macro-frontier staging transactions
+/// and stage-content commits on one specific inventory.
+///
+/// Unrelated writes executed while this token is alive do not hold it and
+/// therefore never credit `macro_frontier_tx_commits` or
+/// `stage_macro_frontier_commits`. Dropping without [`Self::commit_clean`] or
+/// while unwinding advances `stage_retraction_epoch`.
+pub(super) struct MacroFrontierStagingCap<'a, 'store> {
+    inventory: &'a SelectedResolutionMountInventory<'store>,
+    committed: bool,
+}
+
+impl<'a, 'store> MacroFrontierStagingCap<'a, 'store> {
+    pub(super) fn inventory(&self) -> &'a SelectedResolutionMountInventory<'store> {
+        self.inventory
+    }
+
+    pub(super) fn commit_clean(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for MacroFrontierStagingCap<'_, '_> {
+    fn drop(&mut self) {
+        if !self.committed || std::thread::panicking() {
+            self.inventory.note_stage_retraction();
+        }
+    }
+}
+
+/// Non-forgeable capability authorizing derive-helper closure transactions and
+/// stage-content commits on one specific inventory.
+///
+/// Unrelated writes executed while this token is alive do not hold it and
+/// therefore never credit `derive_helper_tx_commits` or
+/// `stage_derive_helper_commits`. Dropping without [`Self::commit_clean`] or
+/// while unwinding advances `stage_retraction_epoch`.
+pub(super) struct DeriveHelperClosureCap<'a, 'store> {
+    inventory: &'a SelectedResolutionMountInventory<'store>,
+    committed: bool,
+}
+
+impl<'a, 'store> DeriveHelperClosureCap<'a, 'store> {
+    pub(super) fn inventory(&self) -> &'a SelectedResolutionMountInventory<'store> {
+        self.inventory
+    }
+
+    pub(super) fn commit_clean(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for DeriveHelperClosureCap<'_, '_> {
+    fn drop(&mut self) {
+        if !self.committed || std::thread::panicking() {
+            self.inventory.note_stage_retraction();
+        }
+    }
 }
 
 /// The owner's fence around anything that can change the connection's schema.
@@ -2127,11 +2297,12 @@ struct SchemaLoan {
 /// check validates the resulting schema in full.
 pub(super) struct SchemaMutation<'a, 'store> {
     inventory: &'a SelectedResolutionMountInventory<'store>,
+    may_mutate_schema: bool,
 }
 
 impl Drop for SchemaMutation<'_, '_> {
     fn drop(&mut self) {
-        self.inventory.end_schema_mutation();
+        self.inventory.end_schema_mutation(self.may_mutate_schema);
     }
 }
 
@@ -2182,7 +2353,130 @@ pub fn inject_derivation_binding_failure_for_test() {
     DERIVATION_BINDING_FAULT.with(|fault| fault.set(true));
 }
 
+impl<'store> SelectedResolutionMountInventory<'store> {
+    pub(super) fn begin_macro_frontier_staging(&self) -> MacroFrontierStagingCap<'_, 'store> {
+        MacroFrontierStagingCap {
+            inventory: self,
+            committed: false,
+        }
+    }
+
+    pub(super) fn begin_derive_helper_closure(&self) -> DeriveHelperClosureCap<'_, 'store> {
+        DeriveHelperClosureCap {
+            inventory: self,
+            committed: false,
+        }
+    }
+}
+
 impl SelectedResolutionMountInventory<'_> {
+    /// Read Rust membership against the same snapshot as the selected routes.
+    pub fn rust_selected_units_known(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+    ) -> Result<RustSelectedUnitsPublication> {
+        self.read_rust_membership(snapshot, |conn, memo| match memo {
+            Some(memo) => memo.publication(conn, snapshot),
+            None => rust_selected_units_known(conn, snapshot),
+        })
+    }
+
+    pub fn rust_selected_units_known_for_path(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        path: &str,
+    ) -> Result<RustSelectedUnitsPublication> {
+        self.read_rust_membership(snapshot, |conn, memo| match memo {
+            Some(memo) => memo.publication_for_path(conn, snapshot, path),
+            None => rust_selected_units_known_for_path(conn, snapshot, path),
+        })
+    }
+
+    pub fn rust_source_listing_complete(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        identity: [u8; 32],
+    ) -> Result<bool> {
+        self.read_rust_membership(snapshot, |conn, memo| match memo {
+            Some(memo) => memo.listing_complete(conn, snapshot, identity),
+            None => {
+                AnalyzerStore::rust_source_listing_complete_on_connection(conn, snapshot, identity)
+            }
+        })
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    fn read_rust_membership<T>(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        read: impl FnOnce(&Connection, Option<&mut RustMembershipAnswers>) -> Result<T>,
+    ) -> Result<T> {
+        self.observe_lost_read_snapshot();
+        let conn = self.connection();
+        // The derivation kinds cover these reads with RecomputeOnCurrency.
+        // Direct callers still owe any raw SQL events to their active capture.
+        if brokk_bifrost_core::attribution::captures_unattributed_statements() {
+            return read(conn, None);
+        }
+        let mut slot = self.rust_membership_memo.borrow_mut();
+        // An inventory alone does not pin Main. A paused stage can publish
+        // through the writer, a writable main connection can commit without
+        // advancing read_snapshot_epoch, and an interrupted TEMP write can end
+        // the read.
+        if !self.stage_read.get()
+            || self.stage_paused.get()
+            || self.stage_transaction_lost.get()
+            || conn.is_autocommit()
+            || self.in_schema_or_boundary_fence()
+            || !self.retained().interior_certificates.main_is_readonly
+            || self.cancellation.is_cancelled()
+        {
+            *slot = None;
+            return read(conn, None);
+        }
+        let current_fence = || ReplayAdmissionFence {
+            temp_ddl_epoch: self.temp_ddl_epoch.get(),
+            temp_rollback_epoch: self.temp_rollback_epoch.get(),
+            temp_tx_commits: self.temp_tx_commits.get(),
+            stage_pause_epoch: self.stage_pause_epoch.get(),
+            overlay_input_epoch: self.overlay_input_epoch.get(),
+            binding_transaction_epoch: self.binding_transaction_epoch.get(),
+            read_snapshot_epoch: self.read_snapshot_epoch.get(),
+            staged_read_epoch: self.staged_read_epoch(),
+            total_changes: conn.total_changes(),
+        };
+        let fence = current_fence();
+        let selected_rows_generation = self.selected_rows_generation.load(Ordering::Relaxed);
+        if slot.as_ref().is_none_or(|memo| {
+            memo.snapshot != *snapshot
+                || memo.fence != fence
+                || memo.selected_rows_generation != selected_rows_generation
+        }) {
+            *slot = Some(RustMembershipMemo {
+                snapshot: snapshot.clone(),
+                fence,
+                selected_rows_generation,
+                answers: RustMembershipAnswers::default(),
+            });
+        }
+        let result = read(conn, slot.as_mut().map(|memo| &mut memo.answers));
+        drop(slot);
+        self.observe_lost_read_snapshot();
+        let post_pinned = self.stage_read.get()
+            && !self.stage_paused.get()
+            && !self.stage_transaction_lost.get()
+            && !conn.is_autocommit()
+            && !self.in_schema_or_boundary_fence()
+            && self.retained().interior_certificates.main_is_readonly
+            && !self.cancellation.is_cancelled()
+            && current_fence() == fence
+            && self.selected_rows_generation.load(Ordering::Relaxed) == selected_rows_generation;
+        if result.is_err() || !post_pinned {
+            self.rust_membership_memo.borrow_mut().take();
+        }
+        result
+    }
+
     /// The units in the workspace-dependency closure of `roots`, in key order.
     ///
     /// A reference written in a crate of `roots` binds only into this closure
@@ -2270,10 +2564,13 @@ impl SelectedResolutionMountInventory<'_> {
         if !binding.matches_schema(self.connection(), self.conn.cache_budget) {
             return false;
         }
-        if self.schema_mutation_depth.get() == 0 {
+        if !self.in_schema_or_boundary_fence() {
             self.schema_loan.set(Some(SchemaLoan {
                 lease: *lease,
-                mutation_epoch: self.schema_mutation_epoch.get(),
+                temp_ddl_epoch: self.temp_ddl_epoch.get(),
+                temp_rollback_epoch: self.temp_rollback_epoch.get(),
+                temp_tx_commits: self.temp_tx_commits.get(),
+                stage_pause_epoch: self.stage_pause_epoch.get(),
                 reader_request: self.stage_request_identity,
                 transaction_epoch: self.binding_transaction_epoch.get(),
                 read_snapshot_epoch: self.read_snapshot_epoch.get(),
@@ -2284,9 +2581,16 @@ impl SelectedResolutionMountInventory<'_> {
         true
     }
 
+    fn in_schema_or_boundary_fence(&self) -> bool {
+        self.temp_ddl_depth.get() != 0 || self.non_ddl_boundary_depth.get() != 0
+    }
+
     fn schema_loan_is_current(&self, loan: &SchemaLoan) -> bool {
-        self.schema_mutation_depth.get() == 0
-            && loan.mutation_epoch == self.schema_mutation_epoch.get()
+        !self.in_schema_or_boundary_fence()
+            && loan.temp_ddl_epoch == self.temp_ddl_epoch.get()
+            && loan.temp_rollback_epoch == self.temp_rollback_epoch.get()
+            && loan.temp_tx_commits == self.temp_tx_commits.get()
+            && loan.stage_pause_epoch == self.stage_pause_epoch.get()
             && loan.reader_request == self.stage_request_identity
             && loan.transaction_epoch == self.binding_transaction_epoch.get()
             && loan.read_snapshot_epoch == self.read_snapshot_epoch.get()
@@ -2294,28 +2598,125 @@ impl SelectedResolutionMountInventory<'_> {
             && loan.stage == self.staged_read_epoch()
     }
 
+    #[cfg(test)]
+    pub(crate) fn mutation_primitives(&self) -> SelectionMutationPrimitives {
+        SelectionMutationPrimitives {
+            stage_read: self.stage_read.get(),
+            stage_paused: self.stage_paused.get(),
+            stage_transaction_lost: self.stage_transaction_lost.get(),
+            read_snapshot_epoch: self.read_snapshot_epoch.get(),
+            stage_pause_epoch: self.stage_pause_epoch.get(),
+            temp_ddl_epoch: self.temp_ddl_epoch.get(),
+            fixed_optional_ddl_epochs: self.fixed_optional_ddl_epochs.get(),
+            temp_ddl_depth: self.temp_ddl_depth.get(),
+            non_ddl_boundary_depth: self.non_ddl_boundary_depth.get(),
+            temp_rollback_epoch: self.temp_rollback_epoch.get(),
+            temp_tx_commits: self.temp_tx_commits.get(),
+            macro_frontier_tx_commits: self.macro_frontier_tx_commits.get(),
+            derive_helper_tx_commits: self.derive_helper_tx_commits.get(),
+            context_publication_tx_commits: self.context_publication_tx_commits.get(),
+            stage_content_epoch: self.stage_content_epoch.get(),
+            stage_macro_frontier_commits: self.stage_macro_frontier_commits.get(),
+            stage_derive_helper_commits: self.stage_derive_helper_commits.get(),
+            stage_retraction_epoch: self.stage_retraction_epoch.get(),
+            stage_direct_write_epoch: self.stage_direct_write_epoch.get(),
+            stage_scope_writes: self.stage_scope_writes.get(),
+            stage_gap_candidate_writes: self.stage_gap_candidate_writes.get(),
+            overlay_input_epoch: self.overlay_input_epoch.get(),
+            binding_transaction_epoch: self.binding_transaction_epoch.get(),
+        }
+    }
+
     /// Fence a schema mutation. Hold the result across the whole mutation,
     /// including any statement prepared before it.
     pub(super) fn begin_schema_mutation(&self) -> SchemaMutation<'_, '_> {
-        self.schema_mutation_depth
-            .set(self.schema_mutation_depth.get() + 1);
-        self.discard_schema_loan();
-        SchemaMutation { inventory: self }
+        self.begin_schema_mutation_inner(true)
     }
 
-    fn end_schema_mutation(&self) {
-        self.schema_mutation_depth
-            .set(self.schema_mutation_depth.get() - 1);
-        self.discard_schema_loan();
+    /// Fence a pure transaction boundary or scratch/stage DML write that still
+    /// invalidates `schema_loan` for `derivation_read_still_bound`, while
+    /// preserving the content-compared `selection_schema_loan` unless an error,
+    /// rollback, panic, or unexpected schema change occurs.
+    fn begin_non_ddl_boundary(&self) -> SchemaMutation<'_, '_> {
+        self.begin_schema_mutation_inner(false)
     }
 
-    fn discard_schema_loan(&self) {
+    fn begin_schema_mutation_inner(&self, may_mutate_schema: bool) -> SchemaMutation<'_, '_> {
         self.schema_loan.set(None);
-        self.schema_mutation_epoch.set(
-            self.schema_mutation_epoch
+        if may_mutate_schema {
+            self.temp_ddl_depth.set(self.temp_ddl_depth.get() + 1);
+            self.advance_temp_ddl_epoch();
+        } else {
+            self.non_ddl_boundary_depth
+                .set(self.non_ddl_boundary_depth.get() + 1);
+        }
+        SchemaMutation {
+            inventory: self,
+            may_mutate_schema,
+        }
+    }
+
+    fn end_schema_mutation(&self, may_mutate_schema: bool) {
+        self.schema_loan.set(None);
+        if may_mutate_schema {
+            self.temp_ddl_depth.set(self.temp_ddl_depth.get() - 1);
+            self.advance_temp_ddl_epoch();
+        } else {
+            self.non_ddl_boundary_depth
+                .set(self.non_ddl_boundary_depth.get() - 1);
+            if std::thread::panicking() {
+                self.advance_temp_ddl_epoch();
+            }
+        }
+    }
+
+    fn advance_temp_ddl_epoch(&self) {
+        self.schema_loan.set(None);
+        self.selection_schema_loan.set(None);
+        self.temp_ddl_epoch.set(
+            self.temp_ddl_epoch
                 .get()
                 .checked_add(1)
-                .expect("schema mutation epoch exhausted"),
+                .expect("temp ddl epoch exhausted"),
+        );
+    }
+
+    fn advance_temp_rollback_epoch(&self) {
+        self.schema_loan.set(None);
+        self.selection_schema_loan.set(None);
+        self.temp_rollback_epoch.set(
+            self.temp_rollback_epoch
+                .get()
+                .checked_add(1)
+                .expect("temp rollback epoch exhausted"),
+        );
+    }
+
+    fn advance_stage_pause_epoch(&self) {
+        self.schema_loan.set(None);
+        self.stage_pause_epoch.set(
+            self.stage_pause_epoch
+                .get()
+                .checked_add(1)
+                .expect("stage pause epoch exhausted"),
+        );
+    }
+
+    fn advance_overlay_input_epoch(&self) {
+        self.overlay_input_epoch.set(
+            self.overlay_input_epoch
+                .get()
+                .checked_add(1)
+                .expect("overlay input epoch exhausted"),
+        );
+    }
+
+    pub(super) fn note_stage_retraction(&self) {
+        self.stage_retraction_epoch.set(
+            self.stage_retraction_epoch
+                .get()
+                .checked_add(1)
+                .expect("stage retraction epoch exhausted"),
         );
     }
 
@@ -2357,6 +2758,8 @@ impl SelectedResolutionMountInventory<'_> {
         *self.project_overlay_oids.borrow_mut() = inputs;
         *self.derivation_binding.borrow_mut() = None;
         *self.declared_rust_route_recipe.borrow_mut() = None;
+        self.advance_binding_transaction_epoch();
+        self.advance_overlay_input_epoch();
         Ok(())
     }
 
@@ -2417,6 +2820,119 @@ impl SelectedResolutionMountInventory<'_> {
         recorded: &[SelectedContentComparison],
         relevant: impl Fn(&std::path::Path) -> bool,
     ) -> Result<Vec<SelectedContentComparison>> {
+        self.observe_lost_read_snapshot();
+        let matches = |row: &SelectedContentComparison| {
+            row.path
+                .as_ref()
+                .is_none_or(|path| relevant(std::path::Path::new(path)))
+        };
+        if !self.stage_read.get()
+            || self.stage_paused.get()
+            || self.connection().is_autocommit()
+            || self.in_schema_or_boundary_fence()
+            || !self.retained().interior_certificates.main_is_readonly
+        {
+            #[cfg(test)]
+            {
+                self.replay_admission_stats.borrow_mut().bypasses += 1;
+            }
+            let mut rows = self.read_selected_content_comparisons(recorded)?;
+            rows.retain(matches);
+            return Ok(rows);
+        }
+
+        let current_fence = || ReplayAdmissionFence {
+            temp_ddl_epoch: self.temp_ddl_epoch.get(),
+            temp_rollback_epoch: self.temp_rollback_epoch.get(),
+            temp_tx_commits: self.temp_tx_commits.get(),
+            stage_pause_epoch: self.stage_pause_epoch.get(),
+            overlay_input_epoch: self.overlay_input_epoch.get(),
+            binding_transaction_epoch: self.binding_transaction_epoch.get(),
+            read_snapshot_epoch: self.read_snapshot_epoch.get(),
+            staged_read_epoch: self.staged_read_epoch(),
+            total_changes: self.connection().total_changes(),
+        };
+        let fence = current_fence();
+        let key = (!recorded.is_empty()).then(|| {
+            let mut key: ReplayAdmissionKey = recorded
+                .iter()
+                .map(|input| {
+                    let (path, oid, removed) = input.recorded_sql_input();
+                    (path.map(str::to_owned), oid.map(str::to_owned), removed)
+                })
+                .collect();
+            key.sort_unstable();
+            key.dedup();
+            key
+        });
+        let cached = {
+            let mut memo = self.replay_admission_memo.borrow_mut();
+            if memo.fence != Some(fence) {
+                memo.clear();
+                memo.fence = Some(fence);
+            }
+            match &key {
+                Some(key) => memo.recorded.get(key).map(std::rc::Rc::clone),
+                None => memo.empty_recorded.as_ref().map(std::rc::Rc::clone),
+            }
+        };
+        if let Some(rows) = cached {
+            #[cfg(test)]
+            {
+                self.replay_admission_stats.borrow_mut().hits += 1;
+            }
+            return Ok(rows.iter().filter(|row| matches(row)).cloned().collect());
+        }
+
+        #[cfg(test)]
+        {
+            self.replay_admission_stats.borrow_mut().fills += 1;
+        }
+        let mut rows = self.read_selected_content_comparisons(recorded)?;
+        self.observe_lost_read_snapshot();
+        let post_pinned = self.stage_read.get()
+            && !self.stage_paused.get()
+            && !self.connection().is_autocommit()
+            && !self.in_schema_or_boundary_fence()
+            && current_fence() == fence;
+        if post_pinned {
+            let mut memo = self.replay_admission_memo.borrow_mut();
+            let already_present = match &key {
+                Some(key) => memo.recorded.contains_key(key),
+                None => memo.empty_recorded.is_some(),
+            };
+            if memo.fence == Some(fence) && !already_present {
+                if memo.admit(key.as_ref(), &rows) {
+                    let shared = std::rc::Rc::new(rows);
+                    let returned = std::rc::Rc::clone(&shared);
+                    match key {
+                        Some(key) => {
+                            memo.recorded.insert(key, shared);
+                        }
+                        None => memo.empty_recorded = Some(shared),
+                    }
+                    drop(memo);
+                    return Ok(returned
+                        .iter()
+                        .filter(|row| matches(row))
+                        .cloned()
+                        .collect());
+                }
+                #[cfg(test)]
+                {
+                    self.replay_admission_stats.borrow_mut().refusals += 1;
+                }
+            }
+        }
+        rows.retain(matches);
+        Ok(rows)
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    fn read_selected_content_comparisons(
+        &self,
+        recorded: &[SelectedContentComparison],
+    ) -> Result<Vec<SelectedContentComparison>> {
         // A replay-admission identity probe. The Main receipt records the
         // underlying facts; these OIDs only decide whether it may be replayed.
         let _classifier = brokk_bifrost_core::attribution::classifier_statements();
@@ -2456,17 +2972,11 @@ impl SelectedResolutionMountInventory<'_> {
         // Validate the union, even when a producer header disappears without a
         // content-epoch change. Recorded OIDs are compared with Main again;
         // an unknown or previously invalid OID never acquires authority here.
-        inputs.extend(recorded.iter().map(|input| {
-            (
-                input.path.as_deref(),
-                if input.unchanged() {
-                    input.selected_oid.as_deref()
-                } else {
-                    None
-                },
-                input.removed,
-            )
-        }));
+        inputs.extend(
+            recorded
+                .iter()
+                .map(SelectedContentComparison::recorded_sql_input),
+        );
         let parameters = serde_json::to_string(&inputs).expect("overlay OID parameters serialize");
         let mut statement = self.connection().prepare_cached(&sql)?;
         let rows = statement.query_map([parameters], |row| {
@@ -2477,18 +2987,7 @@ impl SelectedResolutionMountInventory<'_> {
                 removed: row.get(3)?,
             })
         })?;
-        let mut comparisons = Vec::new();
-        for row in rows {
-            let row = row?;
-            if row
-                .path
-                .as_ref()
-                .is_none_or(|path| relevant(std::path::Path::new(path)))
-            {
-                comparisons.push(row);
-            }
-        }
-        Ok(comparisons)
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Re-evaluated on capture and replay; classification belongs to Rust.
@@ -2569,6 +3068,7 @@ impl SelectedResolutionMountInventory<'_> {
             return Ok(binding.clone());
         }
         *memo = None;
+        self.rust_membership_memo.borrow_mut().take();
         #[cfg(any(test, feature = "test-support"))]
         DERIVATION_BINDING_COMPUTES.with(|count| count.set(count.get() + 1));
         let binding = self.reader_binding()?;
@@ -2594,10 +3094,14 @@ impl SelectedResolutionMountInventory<'_> {
     }
 
     /// The Rust selection epoch this operation's unit tables were filled under.
+    pub(super) fn retained_rust_selection_epoch(&self) -> i64 {
+        self.retained().rust_selection_epoch
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn retained_rust_selection_epoch_for_test(&self) -> i64 {
-        self.retained().rust_selection_epoch
+        self.retained_rust_selection_epoch()
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2656,6 +3160,34 @@ impl SelectedResolutionMountInventory<'_> {
     /// Whether any selected language has a fixed universe table to consult.
     pub(crate) fn has_universe_semantics(&self) -> bool {
         self.retained().ready.has_universe_semantics
+    }
+
+    /// Whether this selection contains any Rust overlay mask or Rust content
+    /// mount (e.g., an added overlay `.rs` file). Clean selections without Rust
+    /// overlays skip overlay placement checks entirely.
+    pub(crate) fn has_rust_overlay_inputs(&self) -> bool {
+        self.retained().ready.has_rust_overlay_inputs
+    }
+
+    /// Request-local Rust overlay placement delta built strictly from this
+    /// selection's immutable `temp.selected_resolution_overlay_masks` and
+    /// `temp.selected_resolution_mounts`. Executes zero SQL when the selection
+    /// has no Rust overlay inputs.
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    pub(crate) fn rust_overlay_placement_delta(
+        &self,
+    ) -> Result<Option<&super::rust_crates::declaration_placements::RustOverlayPlacementDelta>>
+    {
+        if !self.has_rust_overlay_inputs() {
+            return Ok(None);
+        }
+        if self.rust_overlay_delta.get().is_none() {
+            let delta = super::rust_crates::declaration_placements::build_rust_overlay_delta_from_selection(
+                self.connection(),
+            )?;
+            let _ = self.rust_overlay_delta.set(delta);
+        }
+        Ok(self.rust_overlay_delta.get().and_then(|opt| opt.as_deref()))
     }
 
     #[doc(hidden)]
@@ -2816,7 +3348,7 @@ impl SelectedResolutionMountInventory<'_> {
     #[doc(hidden)]
     pub fn reset_scope_mounts(&self) -> Result<()> {
         self.advance_binding_transaction_epoch();
-        self.with_owned_temp_write(|conn| {
+        self.with_owned_scope_write(|conn| {
             conn.execute_batch(RESET_SELECTED_RESOLUTION_SCOPE_SQL)?;
             Ok(())
         })?;
@@ -2844,6 +3376,22 @@ impl SelectedResolutionMountInventory<'_> {
     /// keep the answer here instead.
     pub fn scope_identity(&self) -> [u8; 32] {
         self.scope_identity.get()
+    }
+
+    /// The reader still has the full workspace scope and no staged content.
+    #[doc(hidden)]
+    pub fn has_unstaged_workspace_scope(&self) -> bool {
+        self.stage_content_epoch.get() == 0
+            && self.stage_direct_write_epoch.get() == self.stage_scope_writes.get()
+            && self.scope_identity() == scope_identity_of(&[])
+    }
+
+    /// True when no arbitrary direct temp write has touched selected unit or
+    /// placement tables (only scope narrowing and reverse gap-candidate scratch
+    /// writes have run).
+    fn has_untampered_published_rust_selection(&self) -> bool {
+        self.stage_direct_write_epoch.get()
+            == self.stage_scope_writes.get() + self.stage_gap_candidate_writes.get()
     }
 
     pub(super) fn mint_context_token(
@@ -2892,17 +3440,25 @@ impl SelectedResolutionMountInventory<'_> {
     /// of 3 on the 256-mount point fixture, measured when the forward crate
     /// scope reached the production point route.
     #[doc(hidden)]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
-    )]
     pub fn with_owned_temp_write<T>(
         &self,
         write: impl FnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
+        self.with_owned_temp_write_inner(write, true)
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn with_owned_temp_write_inner<T>(
+        &self,
+        write: impl FnOnce(&Connection) -> Result<T>,
+        may_mutate_schema: bool,
+    ) -> Result<T> {
         // The closure can write any selected TEMP relation, including Rust
         // summary rows used by the point-gap read. Fence even a failed write.
-        let _mutation = self.begin_schema_mutation();
+        let _mutation = self.begin_schema_mutation_inner(may_mutate_schema);
         self.advance_binding_transaction_epoch();
         // This escape hatch may write the scope relation directly.
         *self.path_endpoint_header_memo.borrow_mut() = Default::default();
@@ -2919,6 +3475,7 @@ impl SelectedResolutionMountInventory<'_> {
         let value = match write(self.connection()) {
             Ok(value) => value,
             Err(error) => {
+                self.advance_temp_ddl_epoch();
                 self.observe_lost_read_snapshot();
                 return Err(error);
             }
@@ -2930,6 +3487,31 @@ impl SelectedResolutionMountInventory<'_> {
             .checked_sub(before)
             .expect("a temp write cannot lower the connection's change counter");
         self.account_committed_request_changes(changed);
+        Ok(value)
+    }
+
+    /// Scope writes still fence all direct-write memos. Only a successful
+    /// write to that relation can be excluded from the staged-content check.
+    pub(super) fn with_owned_scope_write<T>(
+        &self,
+        write: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        let value = self.with_owned_temp_write_inner(write, false)?;
+        self.stage_scope_writes
+            .set(self.stage_scope_writes.get() + 1);
+        Ok(value)
+    }
+
+    /// Reverse gap-candidate scratch writes touch only
+    /// `temp.selected_rust_gap_candidate_sites`, never selected unit summaries
+    /// or placements, while still fencing direct-write memos.
+    pub(super) fn with_owned_gap_candidate_write<T>(
+        &self,
+        write: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        let value = self.with_owned_temp_write_inner(write, false)?;
+        self.stage_gap_candidate_writes
+            .set(self.stage_gap_candidate_writes.get() + 1);
         Ok(value)
     }
 
@@ -2945,6 +3527,9 @@ impl SelectedResolutionMountInventory<'_> {
     }
 
     pub(super) fn account_committed_schema_changes(&self, changed: i64) {
+        if changed != 0 {
+            self.advance_temp_ddl_epoch();
+        }
         let committed = &self.retained().committed_schema_changes;
         committed.set(committed.get() + changed);
     }
@@ -2953,13 +3538,28 @@ impl SelectedResolutionMountInventory<'_> {
         self.stage_request_used.set(true);
     }
 
+    pub(super) fn mark_rolled_back(&self) {
+        self.retained().rolled_back.set(true);
+    }
+
+    pub(super) fn stage_transaction_lost(&self) -> bool {
+        self.stage_transaction_lost.get()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn mark_stage_transaction_lost_for_test(&self) {
+        self.stage_transaction_lost.set(true);
+        self.retained().rolled_back.set(true);
+    }
+
     pub(super) fn macro_stage_is_pristine(&self) -> bool {
         !self.stage_request_used.get() && self.stage_has_no_content()
     }
 
-    pub(super) fn note_restored_macro_stage(&self) {
+    pub(super) fn note_restored_macro_stage(&self, cap: &MacroFrontierStagingCap<'_, '_>) {
+        assert!(std::ptr::eq(cap.inventory(), self));
         self.mark_stage_used();
-        self.note_stage_content_commit();
+        self.note_stage_content_commit_kind(AccountedTempTxKind::MacroFrontier);
     }
 
     /// No committed content, including arbitrary direct writes that failed
@@ -3040,6 +3640,26 @@ impl SelectedResolutionMountInventory<'_> {
 
     #[doc(hidden)]
     pub fn note_stage_content_commit(&self) {
+        self.note_stage_content_commit_kind(AccountedTempTxKind::Generic);
+    }
+
+    pub(super) fn note_stage_content_commit_for_macro_frontier(
+        &self,
+        cap: &MacroFrontierStagingCap<'_, '_>,
+    ) {
+        assert!(std::ptr::eq(cap.inventory(), self));
+        self.note_stage_content_commit_kind(AccountedTempTxKind::MacroFrontier);
+    }
+
+    pub(super) fn note_stage_content_commit_for_derive_helper(
+        &self,
+        cap: &DeriveHelperClosureCap<'_, '_>,
+    ) {
+        assert!(std::ptr::eq(cap.inventory(), self));
+        self.note_stage_content_commit_kind(AccountedTempTxKind::DeriveHelper);
+    }
+
+    fn note_stage_content_commit_kind(&self, kind: AccountedTempTxKind) {
         self.advance_binding_transaction_epoch();
         self.stage_content_epoch.set(
             self.stage_content_epoch
@@ -3047,6 +3667,25 @@ impl SelectedResolutionMountInventory<'_> {
                 .checked_add(1)
                 .expect("selected stage content epoch exhausted"),
         );
+        match kind {
+            AccountedTempTxKind::MacroFrontier => {
+                self.stage_macro_frontier_commits.set(
+                    self.stage_macro_frontier_commits
+                        .get()
+                        .checked_add(1)
+                        .expect("selected macro frontier stage commit count exhausted"),
+                );
+            }
+            AccountedTempTxKind::DeriveHelper => {
+                self.stage_derive_helper_commits.set(
+                    self.stage_derive_helper_commits
+                        .get()
+                        .checked_add(1)
+                        .expect("selected derive helper stage commit count exhausted"),
+                );
+            }
+            AccountedTempTxKind::Generic | AccountedTempTxKind::ContextPublication => {}
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -3082,15 +3721,43 @@ impl SelectedResolutionMountInventory<'_> {
         &self,
         write: impl FnOnce(&Connection) -> Result<SelectedResolutionTempTransaction<T>>,
     ) -> Result<T> {
-        self.with_accounted_temp_transaction(write)
+        self.with_accounted_temp_transaction(write, true, AccountedTempTxKind::Generic)
+    }
+
+    /// Capability-gated macro-frontier staging transaction (restore or stage
+    /// admission under a live [`MacroFrontierStagingCap`]).
+    pub(super) fn with_macro_frontier_temp_transaction<T>(
+        &self,
+        cap: &MacroFrontierStagingCap<'_, '_>,
+        write: impl FnOnce(&Connection) -> Result<SelectedResolutionTempTransaction<T>>,
+    ) -> Result<T> {
+        assert!(std::ptr::eq(cap.inventory(), self));
+        self.with_accounted_temp_transaction(write, false, AccountedTempTxKind::MacroFrontier)
+    }
+
+    /// Capability-gated derive-helper closure transaction under a live
+    /// [`DeriveHelperClosureCap`].
+    pub(super) fn with_derive_helper_temp_transaction<T>(
+        &self,
+        cap: &DeriveHelperClosureCap<'_, '_>,
+        write: impl FnOnce(&Connection) -> Result<SelectedResolutionTempTransaction<T>>,
+    ) -> Result<T> {
+        assert!(std::ptr::eq(cap.inventory(), self));
+        self.with_accounted_temp_transaction(write, false, AccountedTempTxKind::DeriveHelper)
     }
 
     /// Context publication writes request-private paths in an accounted transaction.
-    pub(crate) fn with_context_publication_transaction<T>(
+    ///
+    /// Context publication only inserts into pre-existing request-private context
+    /// tables (`temp.selected_resolution_contexts` and
+    /// `temp.selected_resolution_context_paths`), so a clean commit preserves
+    /// `selection_schema_loan`; any rollback, error, unwind, or unexpected schema
+    /// change still invalidates `selection_schema_loan`.
+    pub(super) fn with_context_publication_transaction<T>(
         &self,
         write: impl FnOnce(&Connection) -> Result<SelectedResolutionTempTransaction<T>>,
     ) -> Result<T> {
-        self.with_accounted_temp_transaction(write)
+        self.with_accounted_temp_transaction(write, false, AccountedTempTxKind::ContextPublication)
     }
 
     #[expect(
@@ -3100,8 +3767,12 @@ impl SelectedResolutionMountInventory<'_> {
     fn with_accounted_temp_transaction<T>(
         &self,
         write: impl FnOnce(&Connection) -> Result<SelectedResolutionTempTransaction<T>>,
+        may_mutate_schema: bool,
+        kind: AccountedTempTxKind,
     ) -> Result<T> {
-        let _mutation = self.begin_schema_mutation();
+        let temp_ddl_before = self.temp_ddl_epoch.get();
+        let fixed_ddl_before = self.fixed_optional_ddl_epochs.get();
+        let _mutation = self.begin_schema_mutation_inner(may_mutate_schema);
         let before = self.connection().total_changes();
         // Declared before the savepoint, so it drops after the savepoint's
         // own rollback, including on unwind.
@@ -3129,8 +3800,68 @@ impl SelectedResolutionMountInventory<'_> {
                 let commit = transaction.commit();
                 self.observe_lost_read_snapshot();
                 rollback_guard.lost = commit.is_err();
+                let schema_changed = self.retained().committed_schema_changes.get()
+                    != rollback_guard.committed_before;
+                if commit.is_err() || schema_changed {
+                    self.advance_temp_ddl_epoch();
+                    // When a non-DDL capability transaction commits cleanly and
+                    // every DDL epoch inside the savepoint came strictly from
+                    // the closed fixed-optional family initializers, credit the
+                    // commit-time epoch too so consumers fencing on uncredited
+                    // DDL do not mistake lazy generic-table creation during
+                    // capsule staging for an unrelated schema mutation.
+                    let only_fixed_optional_ddl = commit.is_ok()
+                        && !may_mutate_schema
+                        && self.temp_ddl_epoch.get().wrapping_sub(temp_ddl_before)
+                            == self
+                                .fixed_optional_ddl_epochs
+                                .get()
+                                .wrapping_sub(fixed_ddl_before)
+                                + 1;
+                    if only_fixed_optional_ddl {
+                        self.fixed_optional_ddl_epochs.set(
+                            self.fixed_optional_ddl_epochs
+                                .get()
+                                .checked_add(1)
+                                .expect("fixed optional ddl epoch count exhausted"),
+                        );
+                    }
+                }
                 commit?;
                 rollback_guard.committed = true;
+                self.temp_tx_commits.set(
+                    self.temp_tx_commits
+                        .get()
+                        .checked_add(1)
+                        .expect("temp transaction commit count exhausted"),
+                );
+                match kind {
+                    AccountedTempTxKind::Generic => {}
+                    AccountedTempTxKind::MacroFrontier => {
+                        self.macro_frontier_tx_commits.set(
+                            self.macro_frontier_tx_commits
+                                .get()
+                                .checked_add(1)
+                                .expect("macro frontier transaction commit count exhausted"),
+                        );
+                    }
+                    AccountedTempTxKind::DeriveHelper => {
+                        self.derive_helper_tx_commits.set(
+                            self.derive_helper_tx_commits
+                                .get()
+                                .checked_add(1)
+                                .expect("derive helper transaction commit count exhausted"),
+                        );
+                    }
+                    AccountedTempTxKind::ContextPublication => {
+                        self.context_publication_tx_commits.set(
+                            self.context_publication_tx_commits
+                                .get()
+                                .checked_add(1)
+                                .expect("context publication transaction commit count exhausted"),
+                        );
+                    }
+                }
                 let changed = self
                     .connection()
                     .total_changes()
@@ -3253,8 +3984,110 @@ impl SelectedResolutionMountInventory<'_> {
         )
     }
 
+    /// Epoch for scope-independent selected reads whose SQL never consults
+    /// `temp.selected_resolution_scope_mounts`,
+    /// `temp.selected_rust_reverse_gap_sites`,
+    /// `temp.selected_resolution_contexts`, or
+    /// `temp.selected_resolution_context_paths`.
+    ///
+    /// Includes the monotonic `ddl_mutation_epoch` (advanced unconditionally by
+    /// every schema/DDL/arbitrary-write/generic-transaction/rollback/error
+    /// fence), the exact content-compared TEMP schema capture
+    /// (`SchemaLease::capture_with_full_temp`, never relying on
+    /// `temp.schema_version` alone), stage content commits, non-scratch direct
+    /// temp writes, unowned temp writes, and live `main` commits
+    /// (`current_stamp` whenever autocommit so mid-request `main` publication
+    /// commits invalidate immediately).
+    ///
+    /// Returns `Ok(None)` (refusing selection-stable answer and receipt memo
+    /// replay/admission) while inside a mutation fence, while a stage is
+    /// deliberately paused, after a rollback/lost transaction, or when any
+    /// non-DDL-fenced TEMP table carries a trigger or any TEMP table/view
+    /// shadows a `main` table/view.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    pub(crate) fn selection_stable_read_epoch(&self) -> Result<Option<SelectionStableReadEpoch>> {
+        let _classifier = brokk_bifrost_core::attribution::classifier_statements();
+        self.observe_lost_read_snapshot();
+        if self.in_schema_or_boundary_fence()
+            || self.stage_paused.get()
+            || self.stage_transaction_lost.get()
+        {
+            return Ok(None);
+        }
+        let stamp = if self.stage_read.get() && !self.connection().is_autocommit() {
+            self.read_change_stamp()?
+        } else {
+            self.retained().current_stamp(self.connection())?
+        };
+        if stamp.rolled_back {
+            return Ok(None);
+        }
+        let capture = self.current_selection_schema_capture(&stamp)?;
+        if !capture.selection_memo_safe() {
+            return Ok(None);
+        }
+        Ok(Some((
+            self.stage_content_epoch.get(),
+            self.stage_direct_write_epoch.get().saturating_sub(
+                self.stage_scope_writes.get() + self.stage_gap_candidate_writes.get(),
+            ),
+            (
+                self.temp_ddl_epoch.get(),
+                self.temp_rollback_epoch.get(),
+                self.overlay_input_epoch.get(),
+                self.temp_tx_commits
+                    .get()
+                    .saturating_sub(self.context_publication_tx_commits.get()),
+            ),
+            capture.full_temp_digest,
+            capture.lease,
+            stamp,
+        )))
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn current_selection_schema_capture(
+        &self,
+        stamp: &SelectedResolutionReadStamp,
+    ) -> Result<super::schema_lease::FullTempSchemaCapture> {
+        if !self.in_schema_or_boundary_fence()
+            && !stamp.rolled_back
+            && let Some(loan) = self.selection_schema_loan.get()
+            && loan.temp_ddl_epoch == self.temp_ddl_epoch.get()
+            && loan.temp_rollback_epoch == self.temp_rollback_epoch.get()
+            && loan.main_schema_version == stamp.main_schema_version
+            && loan.temp_schema_version == stamp.temp_schema_version
+        {
+            return Ok(loan.capture);
+        }
+        let capture = super::schema_lease::SchemaLease::capture_with_full_temp(
+            self.connection(),
+            self.conn.cache_budget,
+        )?;
+        if !self.in_schema_or_boundary_fence() && !stamp.rolled_back {
+            self.selection_schema_loan.set(Some(SelectionSchemaLoan {
+                capture,
+                temp_ddl_epoch: self.temp_ddl_epoch.get(),
+                temp_rollback_epoch: self.temp_rollback_epoch.get(),
+                main_schema_version: stamp.main_schema_version,
+                temp_schema_version: stamp.temp_schema_version,
+            }));
+        }
+        Ok(capture)
+    }
+
     pub(crate) fn selected_read_cancellation(&self) -> CancellationToken {
         self.cancellation.clone()
+    }
+
+    pub(crate) fn selected_read_cancelled(&self) -> bool {
+        self.cancellation.is_cancelled()
     }
 
     pub(crate) fn selected_read_request_identity(&self) -> u64 {
@@ -3381,7 +4214,18 @@ impl SelectedResolutionMountInventory<'_> {
         sql: &str,
     ) -> Result<()> {
         assert!(Self::FIXED_OPTIONAL_TEMP_FAMILIES.contains(&family));
-        self.initialize_accounted_temp_schema(connection, sql)
+        assert!(
+            sql == super::resolution_stage::generic_formals_schema_sql()
+                || sql == super::resolution_stage::generic_formal_defaults_schema_sql()
+        );
+        self.initialize_accounted_temp_schema(connection, sql)?;
+        self.fixed_optional_ddl_epochs.set(
+            self.fixed_optional_ddl_epochs
+                .get()
+                .checked_add(2)
+                .expect("fixed optional ddl epoch count exhausted"),
+        );
+        Ok(())
     }
 
     #[expect(
@@ -3564,6 +4408,16 @@ impl SelectedResolutionMountInventory<'_> {
         );
     }
 
+    pub(super) fn retain_published_context_tokens_at_most(&self, watermark: i64) {
+        if watermark == 0 {
+            self.published_context_tokens.borrow_mut().clear();
+        } else {
+            self.published_context_tokens
+                .borrow_mut()
+                .retain(|&token| token <= watermark);
+        }
+    }
+
     /// Hold one read transaction on this reader for a crate stage.
     ///
     /// Without it every autocommit statement opens and closes its own WAL
@@ -3577,7 +4431,7 @@ impl SelectedResolutionMountInventory<'_> {
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
     pub(super) fn begin_stage_read(&self) -> Result<()> {
-        let _mutation = self.begin_schema_mutation();
+        let _mutation = self.begin_non_ddl_boundary();
         self.advance_binding_transaction_epoch();
         self.gap_details_stage_stamp.set(None);
         assert!(!self.stage_read.get(), "crate stages do not nest");
@@ -3596,7 +4450,7 @@ impl SelectedResolutionMountInventory<'_> {
     /// pool. An interrupted temp write rolls the whole transaction back, so
     /// COMMIT runs only when one is still open.
     pub(super) fn end_stage_read(&self) -> Result<()> {
-        let _mutation = self.begin_schema_mutation();
+        let _mutation = self.begin_non_ddl_boundary();
         self.advance_binding_transaction_epoch();
         self.gap_details_stage_stamp.set(None);
         assert!(self.stage_read.get(), "no crate stage holds a read");
@@ -3615,8 +4469,9 @@ impl SelectedResolutionMountInventory<'_> {
     #[doc(hidden)]
     pub fn pause_stage_read(&self) -> Result<()> {
         if self.stage_read.get() {
-            let _mutation = self.begin_schema_mutation();
+            let _mutation = self.begin_non_ddl_boundary();
             self.advance_binding_transaction_epoch();
+            self.advance_stage_pause_epoch();
             self.gap_details_stage_stamp.set(None);
             self.clear_operation_change_stamp();
             self.commit_stage_read_or_mark_lost()?;
@@ -3633,8 +4488,9 @@ impl SelectedResolutionMountInventory<'_> {
     )]
     pub fn resume_stage_read(&self) -> Result<()> {
         if self.stage_read.get() {
-            let _mutation = self.begin_schema_mutation();
+            let _mutation = self.begin_non_ddl_boundary();
             self.advance_binding_transaction_epoch();
+            self.advance_stage_pause_epoch();
             self.gap_details_stage_stamp.set(None);
             assert!(self.connection().is_autocommit());
             self.clear_operation_change_stamp();
@@ -3650,7 +4506,9 @@ impl SelectedResolutionMountInventory<'_> {
     fn commit_stage_read_or_mark_lost(&self) -> Result<()> {
         let committed = self.commit_stage_read();
         if committed.is_err() {
+            self.stage_transaction_lost.set(true);
             self.retained().rolled_back.set(true);
+            self.advance_temp_ddl_epoch();
             self.forget_temp_schema_readiness();
         }
         committed
@@ -3707,6 +4565,8 @@ impl SelectedResolutionMountInventory<'_> {
     }
 
     fn clear_operation_memos(&self) {
+        self.rust_membership_memo.borrow_mut().take();
+        self.replay_admission_memo.borrow_mut().clear();
         *self.stage_family_occupancy.borrow_mut() = Default::default();
         if let Some(memo) = &self.operation_change_stamp {
             memo.set(None);
@@ -3760,13 +4620,16 @@ impl SelectedResolutionMountInventory<'_> {
             // stage transaction back (an interrupted TEMP write), dropping
             // every TEMP write of the stage.
             if !self.stage_paused.get() {
+                self.stage_transaction_lost.set(true);
                 self.retained().rolled_back.set(true);
+                self.advance_temp_ddl_epoch();
                 self.forget_temp_schema_readiness();
             }
         }
     }
 
     fn advance_read_snapshot_epoch(&self) {
+        self.rust_membership_memo.borrow_mut().take();
         self.read_snapshot_epoch.set(
             self.read_snapshot_epoch
                 .get()
@@ -3776,6 +4639,7 @@ impl SelectedResolutionMountInventory<'_> {
     }
 
     fn advance_binding_transaction_epoch(&self) {
+        self.rust_membership_memo.borrow_mut().take();
         self.binding_transaction_epoch.set(
             self.binding_transaction_epoch
                 .get()
@@ -3786,11 +4650,113 @@ impl SelectedResolutionMountInventory<'_> {
 
     /// A lease from this inventory's live, pooled, main-read-only stage snapshot.
     /// Catalog, attached-database and model inputs require separate currency proofs.
+    pub fn reader_binding(&self) -> Result<super::reader_binding::ReaderBinding> {
+        use super::reader_binding::ReaderBindingAuthority;
+        self.bind_reader_snapshot(|stamp, has_overlay_inputs| {
+            // A capsule can commit before this read snapshot was established.
+            // Full fact readers still require the complete inventory check.
+            let baseline = self.retained().stamp;
+            let current = if stamp == baseline {
+                true
+            } else if !stamp.rolled_back
+                && stamp.temp_schema_version == baseline.temp_schema_version
+                && stamp.unowned_changes == baseline.unowned_changes
+            {
+                match self.revalidate(&self.cancellation)? {
+                    SelectedResolutionRevalidationOutcome::Current => true,
+                    SelectedResolutionRevalidationOutcome::Stale(_) => false,
+                    SelectedResolutionRevalidationOutcome::Cancelled => {
+                        return Err(StoreError::cancelled(
+                            "reader binding revalidation was cancelled",
+                        ));
+                    }
+                }
+            } else {
+                false
+            };
+            if !current {
+                return Ok(None);
+            }
+            // A captured editor buffer may match the publication byte for byte.
+            // TEMP overlay rows still require a different reader authority.
+            let overlay_free = !has_overlay_inputs
+                && (self.project_overlay_oids.borrow().is_empty()
+                    || self
+                        .selected_content_comparisons(&[], |_| true)?
+                        .iter()
+                        .all(SelectedContentComparison::unchanged));
+            let main_only = overlay_free && self.has_unstaged_workspace_scope();
+            let published_rust_summary = main_only
+                || (overlay_free
+                    && self.has_untampered_published_rust_selection()
+                    && !stamp.rolled_back
+                    && stamp.main_schema_version == baseline.main_schema_version
+                    && stamp.temp_schema_version == baseline.temp_schema_version
+                    && stamp.unowned_changes == baseline.unowned_changes
+                    && self.rust_placement_epoch_is_current()?);
+            Ok(Some(ReaderBindingAuthority::Full {
+                main_only,
+                configuration_only: self.proves_configuration_only_selection()?,
+                published_rust_summary,
+            }))
+        })
+    }
+
+    /// Coverage reads the selected placement view and its published owners. It
+    /// borrows the live Rust read snapshot, but never consults capsule facts.
+    #[doc(hidden)]
+    pub fn rust_topology_coverage_binding(&self) -> Result<super::reader_binding::ReaderBinding> {
+        use super::reader_binding::ReaderBindingAuthority;
+        self.bind_reader_snapshot(|stamp, has_overlay_inputs| {
+            if self.cancellation.is_cancelled() {
+                return Err(StoreError::cancelled(
+                    "Rust topology coverage was cancelled",
+                ));
+            }
+            let baseline = self.retained().stamp;
+            if stamp.rolled_back
+                || stamp.main_schema_version != baseline.main_schema_version
+                || stamp.temp_schema_version != baseline.temp_schema_version
+                || stamp.unowned_changes != baseline.unowned_changes
+                || !self.rust_placement_epoch_is_current()?
+            {
+                return Ok(None);
+            }
+            Ok(Some(ReaderBindingAuthority::RustTopologyCoverage {
+                reusable: !has_overlay_inputs && self.project_overlay_oids.borrow().is_empty(),
+            }))
+        })
+    }
+
+    /// Check the publication inputs of the staged Rust unit selection in the
+    /// same read transaction that will consume its placements.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#14961: selection currency proof"
+    )]
+    fn rust_placement_epoch_is_current(&self) -> Result<bool> {
+        let epoch: i64 = self.connection().prepare_cached(
+            "SELECT coalesce((
+                SELECT epoch.epoch
+                FROM temp.selected_workspace_revisions AS selected
+                JOIN main.workspace_selection_epochs AS epoch USING (workspace_id, lang, generation, revision)
+                WHERE selected.lang = 'rust'
+            ), 0)"
+        )?.query_row([], |row| row.get(0))?;
+        Ok(epoch == self.retained().rust_selection_epoch)
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
-    pub fn reader_binding(&self) -> Result<super::reader_binding::ReaderBinding> {
+    fn bind_reader_snapshot(
+        &self,
+        prove: impl FnOnce(
+            SelectedResolutionReadStamp,
+            bool,
+        ) -> Result<Option<super::reader_binding::ReaderBindingAuthority>>,
+    ) -> Result<super::reader_binding::ReaderBinding> {
         use super::reader_binding::ReaderBinding;
         self.observe_lost_read_snapshot();
         if !self.stage_read.get()
@@ -3806,38 +4772,27 @@ impl SelectedResolutionMountInventory<'_> {
                     row.get(0)
                 })?;
         let stamp = self.retained().current_stamp(self.connection())?;
-        let schema =
-            super::schema_lease::SchemaLease::capture(self.connection(), self.conn.cache_budget)?;
+        let temp_ddl_epoch_before = self.temp_ddl_epoch.get();
+        let temp_rollback_epoch_before = self.temp_rollback_epoch.get();
+        let temp_tx_commits_before = self.temp_tx_commits.get();
+        let stage_pause_epoch_before = self.stage_pause_epoch.get();
+        let binding_transaction_epoch_before = self.binding_transaction_epoch.get();
+        let staged_read_epoch_before = self.staged_read_epoch();
+        let capture = super::schema_lease::SchemaLease::capture_with_full_temp(
+            self.connection(),
+            self.conn.cache_budget,
+        )?;
+        let schema = capture.lease;
         if stamp != self.retained().stamp {
             self.advance_read_snapshot_epoch();
         }
-        // A capsule can commit after acquisition and before BEGIN DEFERRED
-        // establishes this snapshot. Main drift alone does not invalidate the
-        // selected mounts. Reuse the exact finish revalidation in this pinned
-        // snapshot, while keeping independent TEMP/rollback witnesses strict.
-        let baseline = self.retained().stamp;
-        let current = if stamp == baseline {
-            true
-        } else if !stamp.rolled_back
-            && stamp.temp_schema_version == baseline.temp_schema_version
-            && stamp.unowned_changes == baseline.unowned_changes
-        {
-            match self.revalidate(&self.cancellation)? {
-                SelectedResolutionRevalidationOutcome::Current => true,
-                SelectedResolutionRevalidationOutcome::Stale(_) => false,
-                SelectedResolutionRevalidationOutcome::Cancelled => {
-                    return Err(StoreError::cancelled(
-                        "reader binding revalidation was cancelled",
-                    ));
-                }
-            }
-        } else {
-            false
-        };
         let has_overlay_inputs: bool =
             self.connection()
                 .query_row(OVERLAY_INPUTS_PRESENT_SQL, [], |row| row.get(0))?;
-        Ok(ReaderBinding::from_lease(
+        let Some(authority) = prove(stamp, has_overlay_inputs)? else {
+            return Ok(ReaderBinding::unestablished());
+        };
+        let binding = ReaderBinding::from_lease(
             self.stage_request_identity,
             self.binding_transaction_epoch.get(),
             self.read_snapshot_epoch.get(),
@@ -3848,13 +4803,46 @@ impl SelectedResolutionMountInventory<'_> {
             self.connection().total_changes(),
             self.scope_identity(),
             self.staged_read_epoch(),
-            current,
-            !has_overlay_inputs
-                && self.project_overlay_oids.borrow().is_empty()
-                && self.stage_has_no_content()
-                && self.scope_identity() == scope_identity_of(&[]),
-            self.proves_configuration_only_selection()?,
-        ))
+            authority,
+        );
+        if !self.in_schema_or_boundary_fence()
+            && self.temp_ddl_epoch.get() == temp_ddl_epoch_before
+            && self.temp_rollback_epoch.get() == temp_rollback_epoch_before
+            && self.temp_tx_commits.get() == temp_tx_commits_before
+            && self.stage_pause_epoch.get() == stage_pause_epoch_before
+            && self.binding_transaction_epoch.get() == binding_transaction_epoch_before
+            && self.staged_read_epoch() == staged_read_epoch_before
+            && !self.connection().is_autocommit()
+        {
+            self.schema_loan.set(Some(SchemaLoan {
+                lease: schema,
+                temp_ddl_epoch: temp_ddl_epoch_before,
+                temp_rollback_epoch: temp_rollback_epoch_before,
+                temp_tx_commits: temp_tx_commits_before,
+                stage_pause_epoch: stage_pause_epoch_before,
+                reader_request: self.stage_request_identity,
+                transaction_epoch: binding_transaction_epoch_before,
+                read_snapshot_epoch: self.read_snapshot_epoch.get(),
+                scope: self.scope_identity(),
+                stage: staged_read_epoch_before,
+            }));
+        }
+        if !self.in_schema_or_boundary_fence()
+            && self.temp_ddl_epoch.get() == temp_ddl_epoch_before
+            && self.temp_rollback_epoch.get() == temp_rollback_epoch_before
+            && self.binding_transaction_epoch.get() == binding_transaction_epoch_before
+            && self.staged_read_epoch() == staged_read_epoch_before
+            && !stamp.rolled_back
+        {
+            self.selection_schema_loan.set(Some(SelectionSchemaLoan {
+                capture,
+                temp_ddl_epoch: temp_ddl_epoch_before,
+                temp_rollback_epoch: temp_rollback_epoch_before,
+                main_schema_version: stamp.main_schema_version,
+                temp_schema_version: stamp.temp_schema_version,
+            }));
+        }
+        Ok(binding)
     }
 
     /// SQLite's data_version changes after a commit from another connection.
@@ -3867,6 +4855,52 @@ impl SelectedResolutionMountInventory<'_> {
     )]
     pub(super) fn publication_data_version(&self) -> Result<Option<i64>> {
         publication_data_version_on(self.connection())
+    }
+
+    /// The exact selected mount inventory, re-read after Main drifted.
+    ///
+    /// A data-version bump can come from an opportunistic collection or from
+    /// the operation's own immutable-capsule publication, neither of which
+    /// moves the selection. Only a changed selection invalidates a staged or
+    /// restored operation (#15515).
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (selection currency probe); must not produce answers"
+    )]
+    pub(super) fn current_selection_fingerprint(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<CurrentSelectionFingerprint> {
+        let staged = super::resolution::with_resolution_read_progress_handler(
+            self.connection(),
+            cancellation,
+            |conn| {
+                let tx = conn.unchecked_transaction()?;
+                let staged = read_selected_inventory(&tx, cancellation)?;
+                tx.rollback()?;
+                Ok(staged)
+            },
+        )?;
+        Ok(match staged {
+            StagedSelection::Ready(ready) => {
+                #[cfg(any(test, feature = "test-support"))]
+                let fingerprint = {
+                    let mut fingerprint = ready.fingerprint;
+                    if FORCE_SELECTION_FINGERPRINT_MISMATCH_FOR_TEST.with(|slot| slot.get()) {
+                        fingerprint[0] ^= 0xff;
+                    }
+                    fingerprint
+                };
+                #[cfg(not(any(test, feature = "test-support")))]
+                let fingerprint = ready.fingerprint;
+                CurrentSelectionFingerprint::Ready(fingerprint)
+            }
+            StagedSelection::Stale(reason) => CurrentSelectionFingerprint::Stale(reason),
+            StagedSelection::Cancelled => CurrentSelectionFingerprint::Cancelled,
+            StagedSelection::Unavailable(_) => {
+                CurrentSelectionFingerprint::Stale(SelectedResolutionStale::MountInventoryChanged)
+            }
+        })
     }
 
     #[doc(hidden)]
@@ -4050,6 +5084,7 @@ impl Drop for SavepointRollback<'_, '_> {
             let retained = self.selection.retained();
             retained.committed_schema_changes.set(self.committed_before);
             self.selection.forget_temp_schema_readiness();
+            self.selection.advance_temp_rollback_epoch();
             if self.lost || std::thread::panicking() {
                 retained.rolled_back.set(true);
             }
@@ -4205,6 +5240,9 @@ struct RetainedSelectedMetadata {
     // A selection whose languages have no universe table never reads a
     // reference spelling for one.
     has_universe_semantics: bool,
+    // Fixed selection property: Rust overlay placement checks only apply when
+    // the selection contains at least one Rust overlay mask or content mount.
+    has_rust_overlay_inputs: bool,
     // The generation bumped by the connection's selected-summary triggers.
     // Retained reuse keeps this Arc together with the connection-local
     // function, rather than replacing the function and expiring cached plans.
@@ -4266,6 +5304,13 @@ impl RetainedSelectedMetadata {
             has_universe_semantics: staged.languages.iter().any(|language| {
                 crate::analyzer::resolution::universe_has_table(language.semantic_language())
             }),
+            has_rust_overlay_inputs: staged
+                .overlay_masks
+                .iter()
+                .any(|mask| mask.storage_language == "rust")
+                || staged.mounts.iter().any(|mount| {
+                    mount.storage_language == "rust" && mount.file_version_id.is_none()
+                }),
             selected_rows_generation,
             workspace_id: staged.workspace_id.clone(),
             fingerprint: staged.fingerprint,
@@ -4343,6 +5388,84 @@ impl AnalyzerStore {
         else {
             return Ok(SelectedResolutionMountInventoryOutcome::Cancelled);
         };
+        self.open_selected_operation_mount_inventory(validated, cancellation)
+    }
+
+    // Both route replay and operation admission normalize the validated mounts
+    // and masks that are redundant with the pinned Rust source publication.
+    pub(super) fn open_selected_operation_mount_inventory(
+        &self,
+        mut validated: RetainedResolutionSelectionKey,
+        cancellation: &CancellationToken,
+    ) -> Result<SelectedResolutionMountInventoryOutcome<'_>> {
+        if let Some(rust_snapshot) = validated.snapshots.get("rust")
+            && !self.rust_head_manifest_set_seed_already_checked(rust_snapshot)
+        {
+            let needs_seed = {
+                let Some(conn) =
+                    self.cancellable_read_conn_for_resolution(&validated, cancellation)?
+                else {
+                    return Ok(SelectedResolutionMountInventoryOutcome::Cancelled);
+                };
+                Self::rust_head_manifest_set_needs_seed(&conn, rust_snapshot)?
+            };
+            if needs_seed {
+                self.seed_rust_head_manifest_set_if_head(rust_snapshot)?;
+            }
+            self.mark_rust_head_manifest_set_seed_checked(rust_snapshot);
+        }
+        let rust_overlays = validated.content_mounts.iter().filter(|mount| {
+            mount.storage_language() == "rust"
+                && matches!(
+                    mount.overlay_authority(),
+                    Some(SelectedResolutionOverlayAuthority::LiveOverlay { .. })
+                )
+                && validated
+                    .overlay_masks
+                    .binary_search_by_key(&("rust", mount.persisted_relative_path()), |mask| {
+                        (mask.storage_language(), mask.persisted_relative_path())
+                    })
+                    .is_ok_and(|index| {
+                        validated.overlay_masks[index].intent()
+                            == SelectedResolutionOverlayIntent::Replacement
+                    })
+        });
+        if let Some(snapshot) = validated.snapshots.get("rust")
+            && rust_overlays.clone().next().is_some()
+        {
+            let Some(conn) = self.cancellable_read_conn_for_resolution(&validated, cancellation)?
+            else {
+                return Ok(SelectedResolutionMountInventoryOutcome::Cancelled);
+            };
+            let mut published_paths = HashSet::default();
+            for mount in rust_overlays {
+                if cancellation.is_cancelled() {
+                    return Ok(SelectedResolutionMountInventoryOutcome::Cancelled);
+                }
+                if mount.matches_published_rust_source(&conn, snapshot, cancellation)? {
+                    published_paths.insert(mount.persisted_relative_path().to_owned());
+                }
+            }
+            if !published_paths.is_empty() {
+                let keep = |language: &str, path: &str| {
+                    language != "rust" || !published_paths.contains(path)
+                };
+                validated
+                    .overlay_masks
+                    .retain(|mask| keep(mask.storage_language(), mask.persisted_relative_path()));
+                validated.content_mounts.retain(|mount| {
+                    keep(mount.storage_language(), mount.persisted_relative_path())
+                });
+            }
+        }
+        self.open_validated_selected_resolution_mount_inventory(validated, cancellation)
+    }
+
+    fn open_validated_selected_resolution_mount_inventory(
+        &self,
+        validated: RetainedResolutionSelectionKey,
+        cancellation: &CancellationToken,
+    ) -> Result<SelectedResolutionMountInventoryOutcome<'_>> {
         let RetainedResolutionSelectionKey {
             workspace_id,
             snapshots: selected_snapshots,
@@ -4444,17 +5567,33 @@ impl AnalyzerStore {
                             enumerated_mounts: OnceCell::new(),
                             requested_languages: OnceCell::new(),
                             requested_masks: OnceCell::new(),
+                            rust_overlay_delta: OnceCell::new(),
                             mount_rebaser: RefCell::new(mount_rebaser),
                             retention_authorized: Cell::new(false),
                             stage_request_used: Cell::new(false),
                             stage_request_identity: next_stage_request_identity(),
                             derivation_binding: RefCell::new(None),
+                            rust_membership_memo: RefCell::new(None),
                             cancellation: cancellation.clone(),
                             declared_rust_route_recipe: RefCell::new(None),
                             project_overlay_oids: RefCell::new(Vec::new()),
+                            replay_admission_memo: RefCell::default(),
+                            #[cfg(test)]
+                            replay_admission_stats: RefCell::default(),
                             context_token_counter: Cell::new(0),
                             stage_content_epoch: Cell::new(0),
+                            stage_macro_frontier_commits: Cell::new(0),
+                            stage_derive_helper_commits: Cell::new(0),
+                            stage_retraction_epoch: Cell::new(0),
                             stage_direct_write_epoch: Cell::new(0),
+                            stage_scope_writes: Cell::new(0),
+                            stage_gap_candidate_writes: Cell::new(0),
+                            temp_tx_commits: Cell::new(0),
+                            macro_frontier_tx_commits: Cell::new(0),
+                            derive_helper_tx_commits: Cell::new(0),
+                            context_publication_tx_commits: Cell::new(0),
+                            temp_rollback_epoch: Cell::new(0),
+                            overlay_input_epoch: Cell::new(0),
                             scope_identity: Cell::new(scope_identity_of(&[])),
                             crate_access: RefCell::default(),
                             authority_validations: RefCell::default(),
@@ -4479,13 +5618,18 @@ impl AnalyzerStore {
                             derive_helper_decisions: RefCell::default(),
                             stage_read: Cell::new(false),
                             stage_paused: Cell::new(false),
+                            stage_pause_epoch: Cell::new(0),
+                            stage_transaction_lost: Cell::new(false),
                             gap_details_stage_stamp: Cell::new(None),
                             selected_rows_generation,
                             binding_transaction_epoch: Cell::new(0),
                             read_snapshot_epoch: Cell::new(0),
                             schema_loan: Cell::new(None),
-                            schema_mutation_epoch: Cell::new(0),
-                            schema_mutation_depth: Cell::new(0),
+                            selection_schema_loan: Cell::new(None),
+                            temp_ddl_epoch: Cell::new(0),
+                            fixed_optional_ddl_epochs: Cell::new(0),
+                            temp_ddl_depth: Cell::new(0),
+                            non_ddl_boundary_depth: Cell::new(0),
                             generic_formals_schema_ready: Cell::new(false),
                             generic_formal_defaults_schema_ready: Cell::new(false),
                             reverse_candidate_keys_schema_ready: Cell::new(false),
@@ -4695,17 +5839,33 @@ impl AnalyzerStore {
                         enumerated_mounts: OnceCell::new(),
                         requested_languages: OnceCell::new(),
                         requested_masks: OnceCell::new(),
+                        rust_overlay_delta: OnceCell::new(),
                         mount_rebaser: RefCell::new(mount_rebaser),
                         retention_authorized: Cell::new(false),
                         stage_request_used: Cell::new(false),
                         stage_request_identity: next_stage_request_identity(),
                         derivation_binding: RefCell::new(None),
+                        rust_membership_memo: RefCell::new(None),
                         cancellation: cancellation.clone(),
                         declared_rust_route_recipe: RefCell::new(None),
                         project_overlay_oids: RefCell::new(Vec::new()),
+                        replay_admission_memo: RefCell::default(),
+                        #[cfg(test)]
+                        replay_admission_stats: RefCell::default(),
                         context_token_counter: Cell::new(0),
                         stage_content_epoch: Cell::new(0),
+                        stage_macro_frontier_commits: Cell::new(0),
+                        stage_derive_helper_commits: Cell::new(0),
+                        stage_retraction_epoch: Cell::new(0),
                         stage_direct_write_epoch: Cell::new(0),
+                        stage_scope_writes: Cell::new(0),
+                        stage_gap_candidate_writes: Cell::new(0),
+                        temp_tx_commits: Cell::new(0),
+                        macro_frontier_tx_commits: Cell::new(0),
+                        derive_helper_tx_commits: Cell::new(0),
+                        context_publication_tx_commits: Cell::new(0),
+                        temp_rollback_epoch: Cell::new(0),
+                        overlay_input_epoch: Cell::new(0),
                         scope_identity: Cell::new(scope_identity_of(&[])),
                         crate_access: RefCell::default(),
                         authority_validations: RefCell::default(),
@@ -4730,13 +5890,18 @@ impl AnalyzerStore {
                         derive_helper_decisions: RefCell::default(),
                         stage_read: Cell::new(false),
                         stage_paused: Cell::new(false),
+                        stage_pause_epoch: Cell::new(0),
+                        stage_transaction_lost: Cell::new(false),
                         gap_details_stage_stamp: Cell::new(None),
                         selected_rows_generation,
                         binding_transaction_epoch: Cell::new(0),
                         read_snapshot_epoch: Cell::new(0),
                         schema_loan: Cell::new(None),
-                        schema_mutation_epoch: Cell::new(0),
-                        schema_mutation_depth: Cell::new(0),
+                        selection_schema_loan: Cell::new(None),
+                        temp_ddl_epoch: Cell::new(0),
+                        fixed_optional_ddl_epochs: Cell::new(0),
+                        temp_ddl_depth: Cell::new(0),
+                        non_ddl_boundary_depth: Cell::new(0),
                         generic_formals_schema_ready: Cell::new(false),
                         generic_formal_defaults_schema_ready: Cell::new(false),
                         reverse_candidate_keys_schema_ready: Cell::new(false),
@@ -4857,15 +6022,15 @@ pub fn validate_selection_input(
         if cancellation.is_cancelled() {
             return Ok(None);
         }
-        if !requested.contains(mask.storage_language.as_str()) {
+        if !requested.contains(mask.storage_language()) {
             return Err(StoreError::new(format!(
                 "selected resolution mask names unrequested language {:?}",
-                mask.storage_language
+                mask.storage_language()
             )));
         }
         let key = (
-            mask.storage_language.clone(),
-            mask.persisted_relative_path.clone(),
+            mask.storage_language().to_owned(),
+            mask.persisted_relative_path().to_owned(),
         );
         let entry = ordered_masks
             .entry(key)
@@ -5005,9 +6170,9 @@ pub fn insert_selection_input(
                 return Ok(false);
             }
             insert.execute(params![
-                mask.storage_language,
-                mask.persisted_relative_path,
-                mask.intent.as_str(),
+                mask.storage_language(),
+                mask.persisted_relative_path(),
+                mask.intent().as_str(),
             ])?;
         }
     }
@@ -5055,6 +6220,8 @@ fn read_selected_inventory(
     conn: &Connection,
     cancellation: &CancellationToken,
 ) -> Result<StagedSelection> {
+    #[cfg(any(test, feature = "test-support"))]
+    SELECTION_READ_COUNT.with(|count| count.set(count.get() + 1));
     let workspace_id = conn.query_row(
         "SELECT workspace_id FROM temp.selected_resolution_context WHERE singleton = 0",
         [],
@@ -5285,7 +6452,7 @@ fn read_selected_mask_states(
                     return Ok(Vec::new());
                 }
                 let intent =
-                    SelectedResolutionOverlayIntent::from_str(&intent_text).ok_or_else(|| {
+                    SelectedResolutionOverlayIntent::from_label(&intent_text).ok_or_else(|| {
                         StoreError::new(format!("invalid selected overlay intent {intent_text:?}"))
                     })?;
                 let mut base_statement = conn.prepare_cached(SELECTED_MASK_BASE_SQL)?;
@@ -5959,6 +7126,467 @@ pub mod tests {
 
     #[cfg(test)]
     use brokk_bifrost_test_macros::hardwon;
+
+    #[cfg(test)]
+    fn open_replay_admission_selection<'store>(
+        store: &'store AnalyzerStore,
+        workspace: &WorkspaceId,
+        snapshots: &WorkspaceSnapshots,
+    ) -> Box<SelectedResolutionMountInventory<'store>> {
+        match store
+            .open_selected_resolution_mount_inventory(
+                workspace,
+                snapshots,
+                &[SelectedResolutionLanguage::new("go", Language::Go)],
+                &[],
+                &CancellationToken::new(),
+            )
+            .unwrap()
+        {
+            SelectedResolutionMountInventoryOutcome::Ready(selection) => selection,
+            _ => panic!("published fixture must open a selected inventory"),
+        }
+    }
+
+    #[cfg(test)]
+    fn assert_replay_admission_stats(
+        selection: &SelectedResolutionMountInventory<'_>,
+        fills: usize,
+        hits: usize,
+        bypasses: usize,
+        refusals: usize,
+    ) {
+        assert_eq!(
+            *selection.replay_admission_stats.borrow(),
+            ReplayAdmissionMemoStats {
+                fills,
+                hits,
+                bypasses,
+                refusals
+            },
+        );
+    }
+
+    #[test]
+    #[hardwon("#13329: replay callers classify the same comparison rows with different predicates")]
+    fn replay_admission_empty_key_filters_the_ordered_sql_rows_per_caller() {
+        use brokk_bifrost_core::analyzer::project::{OverlayProject, TestProject};
+
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let selection = open_replay_admission_selection(&store, &workspace, &snapshots);
+        let root = tempfile::tempdir().unwrap();
+        let project = OverlayProject::new(Arc::new(TestProject::new(root.path(), Language::Rust)));
+        for path in ["z.rs", "Cargo.toml", "a.rs"] {
+            assert!(project.set(root.path().join(path), path.to_owned()));
+        }
+        selection.capture_project_overlay_oids(&project).unwrap();
+        assert!(selection.retained().interior_certificates.main_is_readonly);
+        selection.begin_stage_read().unwrap();
+
+        let is_config = |path: &std::path::Path| path == std::path::Path::new("Cargo.toml");
+        let is_rust_source =
+            |path: &std::path::Path| path.extension().is_some_and(|ext| ext == "rs");
+        let sql = selection.read_selected_content_comparisons(&[]).unwrap();
+        assert_eq!(
+            sql.iter()
+                .map(|row| row.path.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("Cargo.toml"), Some("a.rs"), Some("z.rs")],
+        );
+        assert_eq!(
+            selection
+                .selected_content_comparisons(&[], is_config)
+                .unwrap(),
+            sql[..1]
+        );
+        assert_eq!(
+            selection
+                .selected_content_comparisons(&[], is_rust_source)
+                .unwrap(),
+            sql[1..]
+        );
+        assert_eq!(
+            selection
+                .selected_content_comparisons(&[], |_| true)
+                .unwrap(),
+            sql
+        );
+        assert_replay_admission_stats(&selection, 1, 2, 0, 0);
+
+        let before = selection.binding_transaction_epoch.get();
+        assert!(project.clear(&root.path().join("Cargo.toml")));
+        selection.capture_project_overlay_oids(&project).unwrap();
+        assert_ne!(selection.binding_transaction_epoch.get(), before);
+        assert_eq!(
+            selection
+                .selected_content_comparisons(&[], |_| true)
+                .unwrap(),
+            sql[1..]
+        );
+        assert_replay_admission_stats(&selection, 2, 2, 0, 0);
+        selection.end_stage_read().unwrap();
+    }
+
+    #[test]
+    #[hardwon(
+        "#13329: SQL UNION canonicalizes repeated replay inputs and projects invalid OIDs to NULL"
+    )]
+    fn replay_admission_recorded_key_matches_sql_union() {
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let selection = open_replay_admission_selection(&store, &workspace, &snapshots);
+        selection.begin_stage_read().unwrap();
+        let valid = SelectedContentComparison {
+            path: Some("a.rs".into()),
+            main_oid: Some("1".repeat(40)),
+            selected_oid: Some("1".repeat(40)),
+            removed: false,
+        };
+        let other = SelectedContentComparison {
+            path: Some("z.rs".into()),
+            ..valid.clone()
+        };
+        let initial = [valid.clone(), other.clone()];
+        let sql = selection
+            .read_selected_content_comparisons(&initial)
+            .unwrap();
+        assert_eq!(
+            selection
+                .selected_content_comparisons(&initial, |_| true)
+                .unwrap(),
+            sql
+        );
+        assert_eq!(
+            selection
+                .selected_content_comparisons(
+                    &[other.clone(), valid.clone(), other.clone()],
+                    |_| true
+                )
+                .unwrap(),
+            sql,
+        );
+        assert_replay_admission_stats(&selection, 1, 1, 0, 0);
+
+        let removed = SelectedContentComparison {
+            removed: true,
+            ..valid.clone()
+        };
+        let mismatched = SelectedContentComparison {
+            main_oid: Some("2".repeat(40)),
+            ..valid.clone()
+        };
+        let invalid = SelectedContentComparison {
+            main_oid: Some("invalid".into()),
+            selected_oid: Some("invalid".into()),
+            ..valid
+        };
+        for changed in [removed, mismatched, invalid] {
+            let recorded = [changed, other.clone()];
+            let expected = selection
+                .read_selected_content_comparisons(&recorded)
+                .unwrap();
+            assert_ne!(expected, sql);
+            assert!(expected[0].selected_oid.is_none());
+            assert_eq!(
+                selection
+                    .selected_content_comparisons(&recorded, |_| true)
+                    .unwrap(),
+                expected
+            );
+        }
+        // The mismatched and non-OID inputs both project to the same SQL NULL.
+        assert_replay_admission_stats(&selection, 3, 2, 0, 0);
+        selection.end_stage_read().unwrap();
+    }
+
+    #[test]
+    #[hardwon("#13329: producer headers can appear or disappear without advancing staged content")]
+    fn replay_admission_fences_header_only_transactions_and_rollbacks() {
+        use super::super::resolution_stage::{SelectedResolutionStage, StageTransitionGuard};
+
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let selection = open_replay_admission_selection(&store, &workspace, &snapshots);
+        selection.begin_stage_read().unwrap();
+        let probe = || {
+            selection
+                .selected_content_comparisons(&[], |_| false)
+                .unwrap()
+        };
+        let insert = |connection: &Connection| -> Result<()> {
+            // No mount matches this ordinal. SQL must keep the unknown host
+            // even when the caller rejects every path.
+            connection.execute(
+                "INSERT INTO temp.selected_resolution_stage_producers(host_ordinal,bridge_identity,content_digest) VALUES(999,zeroblob(32),zeroblob(32))",
+                [],
+            )?;
+            Ok(())
+        };
+        let epoch = selection.stage_content_epoch.get();
+        assert!(probe().is_empty());
+        selection
+            .with_owned_temp_transaction(|connection| {
+                insert(connection)?;
+                Ok(SelectedResolutionTempTransaction::Commit(()))
+            })
+            .unwrap();
+        assert_eq!(selection.stage_content_epoch.get(), epoch);
+        let unknown_host = SelectedContentComparison {
+            path: None,
+            main_oid: None,
+            selected_oid: None,
+            removed: false,
+        };
+        assert_eq!(probe(), std::slice::from_ref(&unknown_host));
+        SelectedResolutionStage::new(&selection)
+            .clear_facts()
+            .unwrap();
+        assert_eq!(selection.stage_content_epoch.get(), epoch);
+        assert!(probe().is_empty());
+        assert_replay_admission_stats(&selection, 3, 0, 0, 0);
+
+        let terminal_stale = OnceCell::new();
+        let transition = StageTransitionGuard::begin(&selection, &terminal_stale).unwrap();
+        selection.with_owned_temp_write(insert).unwrap();
+        assert_eq!(probe(), std::slice::from_ref(&unknown_host));
+        drop(transition);
+        assert!(terminal_stale.get().is_none());
+        assert!(probe().is_empty());
+
+        selection
+            .with_owned_temp_transaction(|connection| {
+                // A read inside a savepoint must not hit or seed the pinned memo.
+                insert(connection)?;
+                assert_eq!(probe(), [unknown_host]);
+                Ok(SelectedResolutionTempTransaction::Rollback(()))
+            })
+            .unwrap();
+        assert!(probe().is_empty());
+        assert_replay_admission_stats(&selection, 6, 0, 1, 0);
+        selection.end_stage_read().unwrap();
+    }
+
+    #[test]
+    #[hardwon("#13329: direct TEMP DML bypasses the owned schema and staged-content epochs")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#13329: fixture TEMP writes and snapshot control"
+    )]
+    fn replay_admission_fences_owned_and_direct_temp_writes() {
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let selection = open_replay_admission_selection(&store, &workspace, &snapshots);
+        selection.begin_stage_read().unwrap();
+        let probe = || {
+            selection
+                .selected_content_comparisons(&[], |_| true)
+                .unwrap()
+        };
+        assert!(probe().is_empty());
+        selection.with_owned_temp_write(|connection| {
+            connection.execute(
+                "INSERT INTO temp.selected_resolution_overlay_masks(storage_language,persisted_relative_path,intent) VALUES('rust','a.rs','removal')", [],
+            )?;
+            connection.execute(
+                "INSERT INTO temp.selected_resolution_content_mounts(storage_language,generation,persisted_relative_path,blob_oid,publication_digest,projection_digest) VALUES('rust',0,'z.rs',?1,zeroblob(32),zeroblob(32))",
+                ["1".repeat(40)],
+            )?;
+            Ok(())
+        }).unwrap();
+        let removed = SelectedContentComparison {
+            path: Some("a.rs".into()),
+            main_oid: None,
+            selected_oid: None,
+            removed: true,
+        };
+        let mounted = SelectedContentComparison {
+            path: Some("z.rs".into()),
+            main_oid: None,
+            selected_oid: Some("1".repeat(40)),
+            removed: false,
+        };
+        assert_eq!(probe(), [removed, mounted.clone()]);
+        let fence = selection.replay_admission_memo.borrow().fence.unwrap();
+        selection.connection().execute(
+            "DELETE FROM temp.selected_resolution_overlay_masks WHERE persisted_relative_path='a.rs'", [],
+        ).unwrap();
+        assert_eq!(probe(), [mounted]);
+        let next = selection.replay_admission_memo.borrow().fence.unwrap();
+        assert_eq!(fence.temp_ddl_epoch, next.temp_ddl_epoch);
+        assert_eq!(fence.temp_rollback_epoch, next.temp_rollback_epoch);
+        assert_eq!(fence.temp_tx_commits, next.temp_tx_commits);
+        assert_eq!(fence.stage_pause_epoch, next.stage_pause_epoch);
+        assert_eq!(fence.overlay_input_epoch, next.overlay_input_epoch);
+        assert_eq!(fence.staged_read_epoch, next.staged_read_epoch);
+        assert_ne!(fence.total_changes, next.total_changes);
+        assert_replay_admission_stats(&selection, 3, 0, 0, 0);
+        selection.end_stage_read().unwrap();
+    }
+
+    #[test]
+    #[hardwon("#13329: pausing or losing the stage transaction invalidates Main OID comparisons")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#13329: fixture writes and snapshot control"
+    )]
+    fn replay_admission_bypasses_unpinned_reads_and_refills_after_resume() {
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let (store, _, rust_snapshots) =
+            qualifier_completion_gap_fixture_in_language(store, Language::Rust);
+        let selection = open_replay_admission_selection(&store, &workspace, &snapshots);
+        let rust = &rust_snapshots["rust"];
+        // The Rust fixture has a real Main file version but no Rust unit
+        // manifests. Pin its revision for the comparison SQL directly.
+        selection.with_owned_temp_write(|connection| {
+            connection.execute(
+                "INSERT INTO temp.selected_workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,'rust',?2,?3)",
+                params![rust.workspace_id.0, rust.generation.0, rust.revision],
+            )?;
+            Ok(())
+        }).unwrap();
+        let old_oid = "0000000000000000000000000000000000000001";
+        let new_oid = "2".repeat(40);
+        let recorded = [SelectedContentComparison {
+            path: Some("fixture.rust".into()),
+            main_oid: Some(old_oid.into()),
+            selected_oid: Some(old_oid.into()),
+            removed: false,
+        }];
+        let probe = || {
+            selection
+                .selected_content_comparisons(&recorded, |_| true)
+                .unwrap()
+        };
+        assert_eq!(probe(), recorded);
+        assert_eq!(probe(), recorded);
+        assert!(selection.replay_admission_memo.borrow().fence.is_none());
+        assert_replay_admission_stats(&selection, 0, 0, 2, 0);
+
+        selection.begin_stage_read().unwrap();
+        assert_eq!(probe(), recorded);
+        selection.pause_stage_read().unwrap();
+        store.conn.execute_fixture({
+            let new_oid = new_oid.clone();
+            move |conn| {
+                assert_eq!(conn.execute(
+                    "UPDATE main.workspace_file_versions SET blob_oid=?1 WHERE lang='rust' AND rel_path='fixture.rust'",
+                    [new_oid],
+                ).unwrap(), 1);
+            }
+        });
+        let expected = [SelectedContentComparison {
+            main_oid: Some(new_oid),
+            ..recorded[0].clone()
+        }];
+        assert_eq!(probe(), expected);
+        assert_eq!(probe(), expected);
+        assert!(selection.replay_admission_memo.borrow().fence.is_none());
+        selection.resume_stage_read().unwrap();
+        assert_eq!(probe(), expected);
+        assert_eq!(probe(), expected);
+        assert_replay_admission_stats(&selection, 2, 1, 4, 0);
+
+        selection.connection().execute_batch("ROLLBACK").unwrap();
+        let snapshot = selection.read_snapshot_epoch.get();
+        assert_eq!(probe(), expected);
+        assert!(selection.stage_transaction_lost());
+        assert_ne!(selection.read_snapshot_epoch.get(), snapshot);
+        assert_replay_admission_stats(&selection, 2, 1, 5, 0);
+        selection.end_stage_read().unwrap();
+    }
+
+    #[test]
+    #[hardwon("#13329: writable Main never has authority to reuse a replay comparison")]
+    fn replay_admission_bypasses_a_writable_main_connection() {
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        // Substitute only the test pool's connection opener. The selection
+        // reads SQLite's actual Main access mode when it installs its certificate.
+        let reader = store
+            .read_conn_with_acquisition(
+                &store.active_readers,
+                brokk_bifrost_core::cache_db::open_unified_connection,
+                || store.active_readers.acquire(),
+            )
+            .unwrap();
+        assert!(!reader.is_readonly(rusqlite::MAIN_DB).unwrap());
+        drop(reader);
+        let selection = open_replay_admission_selection(&store, &workspace, &snapshots);
+        assert!(!selection.retained().interior_certificates.main_is_readonly);
+        selection.begin_stage_read().unwrap();
+        for _ in 0..2 {
+            assert!(
+                selection
+                    .selected_content_comparisons(&[], |_| true)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_replay_admission_stats(&selection, 0, 0, 2, 0);
+        assert!(selection.replay_admission_memo.borrow().fence.is_none());
+        selection.end_stage_read().unwrap();
+    }
+
+    #[test]
+    #[hardwon("#13329: refusing cached rows at either cap leaves the same SQL answer")]
+    fn replay_admission_refusal_preserves_rows_and_shares_the_entry_budget() {
+        use brokk_bifrost_core::analyzer::project::{OverlayProject, TestProject};
+
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let selection = open_replay_admission_selection(&store, &workspace, &snapshots);
+        let root = tempfile::tempdir().unwrap();
+        let project = OverlayProject::new(Arc::new(TestProject::new(root.path(), Language::Rust)));
+        assert!(project.set(root.path().join("a.rs"), "fn main() {}".into()));
+        selection.capture_project_overlay_oids(&project).unwrap();
+        selection.begin_stage_read().unwrap();
+        {
+            let mut memo = selection.replay_admission_memo.borrow_mut();
+            memo.byte_cap = 1;
+            memo.entry_cap = 1;
+        }
+        let sql = selection.read_selected_content_comparisons(&[]).unwrap();
+        assert_eq!(sql.len(), 1);
+        for _ in 0..2 {
+            assert_eq!(
+                selection
+                    .selected_content_comparisons(&[], |_| true)
+                    .unwrap(),
+                sql
+            );
+        }
+        assert_replay_admission_stats(&selection, 2, 0, 0, 2);
+        assert_eq!(selection.replay_admission_memo.borrow().used_bytes, 0);
+        selection.replay_admission_memo.borrow_mut().byte_cap = REPLAY_ADMISSION_MEMO_BYTE_CAP;
+        assert_eq!(
+            selection
+                .selected_content_comparisons(&[], |_| true)
+                .unwrap(),
+            sql
+        );
+
+        let recorded = [SelectedContentComparison {
+            path: Some("other.rs".into()),
+            main_oid: None,
+            selected_oid: None,
+            removed: true,
+        }];
+        let expected = selection
+            .read_selected_content_comparisons(&recorded)
+            .unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                selection
+                    .selected_content_comparisons(&recorded, |_| true)
+                    .unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            selection
+                .selected_content_comparisons(&[], |_| true)
+                .unwrap(),
+            sql
+        );
+        assert_replay_admission_stats(&selection, 5, 1, 0, 4);
+        selection.end_stage_read().unwrap();
+        assert_eq!(selection.replay_admission_memo.borrow().used_bytes, 0);
+    }
 
     #[test]
     fn selected_mount_digest_omits_inapplicable_count_columns() {
@@ -6751,6 +8379,278 @@ pub mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15384: a request inventory can outlive its SQL snapshot and cannot suppress raw attribution"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only fixture and SQLite counters"
+    )]
+    fn rust_membership_memo_tracks_the_bound_transaction() {
+        use super::super::rust_unit_summaries::{
+            route_questions::rust_membership_sql_runs, rust_unit_summary_derivation_identity,
+        };
+        use brokk_bifrost_core::attribution::{
+            AttributionFrame, ConnectionTag, CoverageClass, StatementObserver, enter_frame,
+            enter_scope, observe_statements,
+        };
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationRevision;
+
+        #[derive(Default)]
+        struct Observer(AtomicU64);
+        impl AttributionFrame for Observer {
+            fn mark_unattributed(&self, sql: &str, _: Option<&'static str>, _: ConnectionTag) {
+                if sql.contains("FROM rust_crate_versions cv LEFT JOIN") {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        impl StatementObserver for Observer {
+            fn statement(&self, sql: &str) {
+                if sql.contains("SELECT complete FROM rust_source_listing_certificates") {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("cache.db");
+        let store = AnalyzerStore::open_persistent(&db).unwrap();
+        let workspace = WorkspaceId("a".repeat(64));
+        let generation = store
+            .ensure_language_epoch_value("rust", "15384-test")
+            .unwrap();
+        store
+            .ensure_resolution_producer_epoch("rust", Language::Rust)
+            .unwrap();
+        let snapshots = WorkspaceSnapshots::from_iter([(
+            "rust".into(),
+            WorkspaceSnapshotId {
+                workspace_id: workspace.clone(),
+                lang: "rust".into(),
+                generation,
+                revision: 1,
+            },
+        )]);
+        let snapshot = &snapshots["rust"];
+        let unit = [7u8; 32];
+        let writer = crate::cache_db::open_unified_connection(&db).unwrap();
+        for table in ["workspace_revisions", "workspace_heads"] {
+            writer.execute(
+                &format!("INSERT INTO {table}(workspace_id,lang,generation,revision) VALUES (?1,'rust',?2,1)"),
+                params![workspace.0, generation.0],
+            ).unwrap();
+        }
+        let listing_identity = [9u8; 32];
+        writer
+            .execute(
+                "INSERT INTO rust_source_listing_certificates
+             (workspace_id,lang,generation,revision,derivation_identity,complete)
+             VALUES (?1,'rust',?2,?3,?4,1)",
+                params![
+                    workspace.0,
+                    snapshot.generation.0,
+                    snapshot.revision,
+                    listing_identity
+                ],
+            )
+            .unwrap();
+        writer
+            .execute(
+                "INSERT INTO rust_crate_topologies
+             (topology_id,topology_digest,crate_key,producer_epoch,target_kind,crate_name,edition,
+              prelude,cfg_atoms,inventory_complete,export_surface_digest,publication_state,
+              broad_complete,broad_partial_scope,workspace_root_dir)
+             SELECT 1, zeroblob(32), ?1, epoch,
+                    'lib','fixture','2021','std',jsonb('[]'),1,zeroblob(32),'complete',
+                    1,'manifest','src'
+             FROM analysis_epochs WHERE lang='rust'",
+                [unit],
+            )
+            .unwrap();
+        writer.execute(
+            "INSERT INTO rust_crate_versions(workspace_id,lang,generation,crate_key,valid_from,topology_id)
+             VALUES (?1,'rust',?2,?3,?4,1)",
+            params![workspace.0, snapshot.generation.0, unit, snapshot.revision],
+        ).unwrap();
+        writer.execute(
+            "INSERT INTO resolution_unit_summaries
+             (summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,
+              complete,output_digest,publication_state)
+             SELECT 1,'rust','rust_crate',?1,zeroblob(32),producer_epoch,?2,1,zeroblob(32),'complete'
+             FROM resolution_producer_epochs WHERE lang='rust'",
+            params![unit, rust_unit_summary_derivation_identity()],
+        ).unwrap();
+        writer.execute(
+            "INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id)
+             VALUES (?1,'rust',?2,?3,?4,1)",
+            params![workspace.0, snapshot.generation.0, unit, snapshot.revision],
+        ).unwrap();
+        writer
+            .execute(
+                "INSERT INTO rust_resolution_unit_summary_versions
+             (workspace_id,lang,generation,unit_key,valid_from,summary_id,topology_id)
+             VALUES (?1,'rust',?2,?3,?4,1,1)",
+                params![workspace.0, snapshot.generation.0, unit, snapshot.revision],
+            )
+            .unwrap();
+        writer.execute(
+            "INSERT INTO rust_resolution_unit_summary_contexts
+             (summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable,broad_complete)
+             VALUES (1,'lib','fixture','2021','std',jsonb('[]'),1,0,1)",
+            [],
+        ).unwrap();
+
+        let cancellation = CancellationToken::new();
+        let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
+        let outcome = store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &languages,
+                &[],
+                &cancellation,
+            )
+            .unwrap();
+        let selection = match outcome {
+            SelectedResolutionMountInventoryOutcome::Ready(selection) => selection,
+            SelectedResolutionMountInventoryOutcome::Unavailable(reason) => {
+                panic!("published fixture unavailable: {reason:?}");
+            }
+            SelectedResolutionMountInventoryOutcome::Stale(reason) => {
+                panic!("published fixture stale: {reason:?}");
+            }
+            SelectedResolutionMountInventoryOutcome::Cancelled => panic!("fixture cancelled"),
+        };
+        let conn = selection.connection();
+        let runs = || rust_membership_sql_runs(conn);
+        let ask = |path| {
+            selection
+                .rust_selected_units_known_for_path(snapshot, path)
+                .unwrap()
+        };
+        let paths: Vec<_> = (0..24)
+            .map(|i| format!("{}/f{i}.rs", if i % 2 == 0 { "src" } else { "unrelated" }))
+            .collect();
+        let check_paths = |partial| {
+            let before = runs();
+            let expected: Vec<_> = paths
+                .iter()
+                .map(|path| rust_selected_units_known_for_path(conn, snapshot, path).unwrap())
+                .collect();
+            for (i, expected) in expected.iter().enumerate() {
+                assert_eq!(
+                    *expected,
+                    RustSelectedUnitsPublication::Published {
+                        partial: if partial && i % 2 == 0 {
+                            vec![unit]
+                        } else {
+                            Vec::new()
+                        },
+                    }
+                );
+            }
+            let uncached = runs();
+            let count = i32::try_from(paths.len()).unwrap();
+            assert_eq!(
+                uncached,
+                (before.0 + count, before.1 + count * i32::from(partial))
+            );
+            let actual: Vec<_> = paths.iter().map(|path| ask(path)).collect();
+            assert_eq!(actual, expected);
+            assert_eq!(runs(), (uncached.0 + 1, uncached.1 + i32::from(partial)));
+        };
+
+        let before = runs();
+        ask(&paths[0]);
+        ask(&paths[1]);
+        assert_eq!(
+            runs(),
+            (before.0 + 2, before.1),
+            "autocommit must read twice"
+        );
+        assert!(selection.rust_membership_memo.borrow().is_none());
+
+        selection.begin_stage_read().unwrap();
+        assert!(
+            selection
+                .derivation_reader_binding()
+                .unwrap()
+                .is_established()
+        );
+        check_paths(false);
+        assert_eq!(
+            selection.rust_selected_units_known(snapshot).unwrap(),
+            RustSelectedUnitsPublication::Published {
+                partial: Vec::new()
+            },
+        );
+
+        let observer = Arc::new(Observer::default());
+        {
+            let _frame = enter_frame(observer.clone());
+            let before = runs();
+            ask(&paths[0]);
+            ask(&paths[1]);
+            assert_eq!(runs().0, before.0 + 2);
+            assert_eq!(observer.0.load(Ordering::Relaxed), 2);
+            let _scope = enter_scope("rust_path_units_known", CoverageClass::RecomputeOnCurrency);
+            ask(&paths[2]);
+            assert_eq!(runs().0, before.0 + 2, "covered read can use the memo");
+        }
+
+        let listing_observer = Arc::new(Observer::default());
+        let _listing_observer = observe_statements(listing_observer.clone());
+        let listing = |identity| {
+            selection
+                .rust_source_listing_complete(snapshot, identity)
+                .unwrap()
+        };
+        assert!(listing(listing_identity));
+        assert!(listing(listing_identity));
+        assert_eq!(listing_observer.0.load(Ordering::Relaxed), 1);
+        assert!(!listing([8; 32]));
+        assert_eq!(listing_observer.0.load(Ordering::Relaxed), 2);
+
+        selection.pause_stage_read().unwrap();
+        writer.execute(
+            "UPDATE rust_resolution_unit_summary_contexts SET broad_complete=0 WHERE summary_id=1",
+            [],
+        ).unwrap();
+        let before = runs();
+        assert_eq!(
+            ask(&paths[0]),
+            RustSelectedUnitsPublication::Published {
+                partial: vec![unit]
+            }
+        );
+        assert_eq!(
+            ask(&paths[1]),
+            RustSelectedUnitsPublication::Published {
+                partial: Vec::new()
+            }
+        );
+        assert_eq!(runs(), (before.0 + 2, before.1 + 2));
+        assert!(selection.rust_membership_memo.borrow().is_none());
+
+        selection.resume_stage_read().unwrap();
+        check_paths(true);
+        assert!(listing(listing_identity));
+        assert_eq!(listing_observer.0.load(Ordering::Relaxed), 3);
+        selection.note_stage_content_commit();
+        check_paths(true);
+
+        let mut other = snapshot.clone();
+        other.revision += 1;
+        assert!(selection.rust_selected_units_known(&other).is_err());
+        assert!(selection.rust_membership_memo.borrow().is_none());
+        check_paths(true);
+        selection.end_stage_read().unwrap();
+        assert!(selection.rust_membership_memo.borrow().is_none());
+    }
+
+    #[test]
     fn derivation_binding_reuse_requires_continuous_read() {
         use brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationRevision;
         let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
@@ -6974,6 +8874,742 @@ pub mod tests {
         selection.end_stage_read().unwrap();
     }
 
+    #[derive(Default)]
+    struct CountingSelectionServices {
+        captures: std::sync::atomic::AtomicUsize,
+        replays: std::sync::atomic::AtomicUsize,
+        derivation_demands: std::sync::atomic::AtomicUsize,
+    }
+
+    impl brokk_bifrost_core::analyzer::memo_attribution::ReadReuseRefusal
+        for CountingSelectionServices
+    {
+        fn refuse_read_reuse(&self) {}
+    }
+
+    impl super::super::selected_read::SelectedReadRecording for CountingSelectionServices {
+        fn capture(
+            &self,
+            work: &mut dyn FnMut() -> Result<()>,
+        ) -> (Result<()>, Arc<dyn std::any::Any + Send + Sync>) {
+            self.captures
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            (work(), Arc::new(()))
+        }
+        fn replay(&self, _receipt: &(dyn std::any::Any + Send + Sync)) {
+            self.replays
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn reusable(&self, _receipt: &(dyn std::any::Any + Send + Sync)) -> bool {
+            true
+        }
+        fn receipt_bytes(&self, _receipt: &(dyn std::any::Any + Send + Sync)) -> usize {
+            64
+        }
+        fn failed(&self, _error: &StoreError, _cancelled: bool) {}
+        fn matches_frame(
+            &self,
+            _owner: brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKindId,
+            _revision: &dyn std::any::Any,
+            _authority: &dyn std::any::Any,
+            _inventory: &SelectedResolutionMountInventory<'_>,
+        ) -> bool {
+            true
+        }
+    }
+
+    impl super::super::resolution_operation::SelectedAnalyzerServices for CountingSelectionServices {
+        fn selected_read_recorder(
+            &self,
+        ) -> Option<super::super::selected_read::SelectedReadRecorder<'_>> {
+            Some(super::super::selected_read::SelectedReadRecorder::new(self))
+        }
+        fn record_selected_dependency(
+            &self,
+            _dependency: &super::super::selected_read::SelectedDependency,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn record_selected_derivation(
+            &self,
+            _inventory: &SelectedResolutionMountInventory<'_>,
+            _kind: brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKindId,
+            _question: &brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationQuestion,
+        ) {
+            self.derivation_demands
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        fn declarations_named(
+            &self,
+            _file: &crate::analyzer::ProjectFile,
+            _name: &str,
+        ) -> Vec<crate::analyzer::CodeUnit> {
+            Vec::new()
+        }
+        fn verified_declaration(
+            &self,
+            _expected: &crate::analyzer::CodeUnit,
+        ) -> Option<crate::analyzer::CodeUnit> {
+            None
+        }
+        fn external_inventory_providers(
+            &self,
+            _models: &super::super::active_models::ResolvedActiveSemanticModels,
+        ) -> Vec<String> {
+            Vec::new()
+        }
+        fn active_models(
+            &self,
+        ) -> Option<Arc<super::super::active_models::ResolvedActiveSemanticModels>> {
+            None
+        }
+        fn model_authority(
+            &self,
+        ) -> Option<Arc<dyn super::super::resolution_operation::SelectedModelAuthority + Send + Sync>>
+        {
+            None
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn selection_stable_read_epoch_moves_and_invalidates_memo_on_equal_temp_schema_version_savepoint_rollback()
+     {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+        let services = CountingSelectionServices::default();
+        let cache = std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default());
+        let read = super::super::selected_read::SelectedRead::with_inventory(
+            &selection,
+            Some(&services),
+            Some(&services),
+            cache,
+        );
+        selection
+            .initialize_owned_temp_schema(
+                selection.connection(),
+                "SAVEPOINT probe_stable; CREATE TEMP TABLE probe_table_a(x INTEGER)",
+            )
+            .unwrap();
+        let epoch_before = selection
+            .selection_stable_read_epoch()
+            .unwrap()
+            .expect("selection-stable epoch must be active before mutation");
+        let version_before = temp_schema_version(selection.connection());
+        let first = read.mount_by_path(Language::Go, "missing.go").unwrap();
+        assert!(first.is_none());
+        assert_eq!(services.captures.load(SeqCst), 1);
+        assert_eq!(services.replays.load(SeqCst), 0);
+        // Repeat read and scope-reset must reuse the selection-stable memo.
+        let second = read.mount_by_path(Language::Go, "missing.go").unwrap();
+        assert!(second.is_none());
+        assert_eq!(services.captures.load(SeqCst), 1);
+        assert_eq!(services.replays.load(SeqCst), 1);
+        selection.reset_scope_mounts().unwrap();
+        let after_scope = read.mount_by_path(Language::Go, "missing.go").unwrap();
+        assert!(after_scope.is_none());
+        assert_eq!(services.captures.load(SeqCst), 1);
+        assert_eq!(services.replays.load(SeqCst), 2);
+        // Clean context publication (pure DML) preserves selection_schema_loan,
+        // while a rolled-back context publication discards it.
+        selection
+            .with_context_publication_transaction(|_| {
+                Ok(SelectedResolutionTempTransaction::Commit(()))
+            })
+            .unwrap();
+        assert!(
+            selection.selection_schema_loan.get().is_some(),
+            "committed context publication must preserve selection_schema_loan"
+        );
+        let after_context_commit = read.mount_by_path(Language::Go, "missing.go").unwrap();
+        assert!(after_context_commit.is_none());
+        assert_eq!(services.captures.load(SeqCst), 1);
+        assert_eq!(services.replays.load(SeqCst), 3);
+        selection
+            .with_context_publication_transaction(|_| {
+                Ok(SelectedResolutionTempTransaction::Rollback(()))
+            })
+            .unwrap();
+        assert!(
+            selection.selection_schema_loan.get().is_none(),
+            "rolled-back context publication must discard selection_schema_loan"
+        );
+
+        // Roll back the savepoint and create a DIFFERENT TEMP table so
+        // temp.schema_version lands on the exact same counter value.
+        selection
+            .initialize_owned_temp_schema(
+                selection.connection(),
+                "ROLLBACK TO probe_stable; CREATE TEMP TABLE probe_table_b(y TEXT)",
+            )
+            .unwrap();
+        assert_eq!(
+            temp_schema_version(selection.connection()),
+            version_before,
+            "the counter alone cannot distinguish the two TEMP schemas"
+        );
+        let epoch_after = selection
+            .selection_stable_read_epoch()
+            .unwrap()
+            .expect("selection-stable epoch must be active after replacement");
+        assert_ne!(
+            epoch_after, epoch_before,
+            "selection_stable_read_epoch must move when TEMP schema content changes at equal temp.schema_version"
+        );
+        assert_ne!(
+            epoch_after.3, epoch_before.3,
+            "content-compared full_temp_digest must itself move at equal temp.schema_version"
+        );
+        assert_ne!(
+            epoch_after.4, epoch_before.4,
+            "content-compared SchemaLease must itself move at equal temp.schema_version"
+        );
+        let third = read.mount_by_path(Language::Go, "missing.go").unwrap();
+        assert!(third.is_none());
+        assert_eq!(
+            services.captures.load(SeqCst),
+            2,
+            "memo must miss and re-execute SQL rather than replaying across a TEMP schema content change"
+        );
+        assert_eq!(services.replays.load(SeqCst), 3);
+        selection
+            .with_schema_mutation(
+                |connection| Ok(connection.execute_batch("RELEASE probe_stable")?),
+            )
+            .unwrap();
+        selection.end_stage_read().unwrap();
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn selection_stable_memo_does_not_replay_across_fenced_savepoint_dml_rollback() {
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+        selection.begin_operation_reads();
+        let services = CountingSelectionServices::default();
+        let warm_cache =
+            std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default());
+        let warm_read = super::super::selected_read::SelectedRead::with_inventory(
+            &selection,
+            Some(&services),
+            Some(&services),
+            warm_cache,
+        );
+        let fresh_read = || {
+            super::super::selected_read::SelectedRead::with_inventory(
+                &selection,
+                Some(&services),
+                Some(&services),
+                std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default()),
+            )
+        };
+        assert!(
+            warm_read
+                .mount_by_path(Language::Go, "fixture.go")
+                .unwrap()
+                .is_some()
+        );
+        selection
+            .with_schema_mutation(drop_selected_mount_guards_for_test)
+            .unwrap();
+        selection
+            .with_schema_mutation(|connection| {
+                Ok(connection.execute_batch("SAVEPOINT outer_probe; SAVEPOINT inner_probe")?)
+            })
+            .unwrap();
+        selection
+            .with_owned_temp_write(|connection| {
+                connection.execute(
+                    "DELETE FROM temp.selected_resolution_mounts
+                     WHERE storage_language = 'go' AND persisted_relative_path = 'fixture.go'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            warm_read
+                .mount_by_path(Language::Go, "fixture.go")
+                .unwrap()
+                .is_none(),
+            "deleted mount is absent before rollback"
+        );
+        let version_before = temp_schema_version(selection.connection());
+        let changes_before = selection.connection().total_changes();
+        selection
+            .with_schema_mutation(|connection| {
+                Ok(connection.execute_batch("ROLLBACK TO inner_probe; RELEASE inner_probe")?)
+            })
+            .unwrap();
+        assert_eq!(temp_schema_version(selection.connection()), version_before);
+        assert_eq!(selection.connection().total_changes(), changes_before);
+        let warm_after_rollback = warm_read.mount_by_path(Language::Go, "fixture.go").unwrap();
+        let fresh_after_rollback = fresh_read()
+            .mount_by_path(Language::Go, "fixture.go")
+            .unwrap();
+        assert!(fresh_after_rollback.is_some());
+        assert_eq!(
+            warm_after_rollback, fresh_after_rollback,
+            "warm selection-stable memo must not replay stale None after fenced ROLLBACK TO"
+        );
+
+        // Repeat with a fenced batch that rolls back and then fails on a later statement.
+        selection
+            .with_schema_mutation(|connection| {
+                Ok(connection.execute_batch("SAVEPOINT inner_probe_err")?)
+            })
+            .unwrap();
+        selection
+            .with_owned_temp_write(|connection| {
+                connection.execute(
+                    "DELETE FROM temp.selected_resolution_mounts
+                     WHERE storage_language = 'go' AND persisted_relative_path = 'fixture.go'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            warm_read
+                .mount_by_path(Language::Go, "fixture.go")
+                .unwrap()
+                .is_none()
+        );
+        let err = selection.with_schema_mutation(|connection| {
+            Ok(connection.execute_batch(
+                "ROLLBACK TO inner_probe_err; SELECT * FROM nonexistent_table_for_probe",
+            )?)
+        });
+        assert!(err.is_err());
+        let warm_after_err = warm_read.mount_by_path(Language::Go, "fixture.go").unwrap();
+        let fresh_after_err = fresh_read()
+            .mount_by_path(Language::Go, "fixture.go")
+            .unwrap();
+        assert!(fresh_after_err.is_some());
+        assert_eq!(
+            warm_after_err, fresh_after_err,
+            "warm selection-stable memo must not replay stale None after failing fenced ROLLBACK TO"
+        );
+        selection
+            .with_schema_mutation(|connection| {
+                Ok(connection.execute_batch("RELEASE inner_probe_err; RELEASE outer_probe")?)
+            })
+            .unwrap();
+        selection.end_stage_read().unwrap();
+    }
+
+    #[test]
+    fn selection_stable_memo_does_not_replay_across_generic_owned_temp_transaction_commit() {
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+        selection.begin_operation_reads();
+        let services = CountingSelectionServices::default();
+        let warm_cache =
+            std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default());
+        let warm_read = super::super::selected_read::SelectedRead::with_inventory(
+            &selection,
+            Some(&services),
+            Some(&services),
+            warm_cache,
+        );
+        let fresh_read = super::super::selected_read::SelectedRead::with_inventory(
+            &selection,
+            Some(&services),
+            Some(&services),
+            std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default()),
+        );
+        selection
+            .with_schema_mutation(drop_selected_mount_guards_for_test)
+            .unwrap();
+        assert!(
+            warm_read
+                .mount_by_path(Language::Go, "fixture.go")
+                .unwrap()
+                .is_some()
+        );
+        selection
+            .with_owned_temp_transaction(|connection| {
+                connection.execute(
+                    "DELETE FROM temp.selected_resolution_mounts
+                     WHERE storage_language = 'go' AND persisted_relative_path = 'fixture.go'",
+                    [],
+                )?;
+                Ok(SelectedResolutionTempTransaction::Commit(()))
+            })
+            .unwrap();
+        let warm_after = warm_read.mount_by_path(Language::Go, "fixture.go").unwrap();
+        let fresh_after = fresh_read
+            .mount_by_path(Language::Go, "fixture.go")
+            .unwrap();
+        assert!(fresh_after.is_none());
+        assert_eq!(
+            warm_after, fresh_after,
+            "generic with_owned_temp_transaction commit must invalidate selection-stable memos"
+        );
+        selection.end_stage_read().unwrap();
+    }
+
+    #[test]
+    fn selection_stable_memo_does_not_replay_when_scratch_trigger_mutates_selected_rows() {
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let mut selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+        selection.begin_operation_reads();
+        let services = CountingSelectionServices::default();
+        let warm_cache =
+            std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default());
+        let warm_read = super::super::selected_read::SelectedRead::with_inventory(
+            &selection,
+            Some(&services),
+            Some(&services),
+            warm_cache,
+        );
+        let fresh_read = super::super::selected_read::SelectedRead::with_inventory(
+            &selection,
+            Some(&services),
+            Some(&services),
+            std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default()),
+        );
+        selection
+            .with_schema_mutation(|connection| {
+                drop_selected_mount_guards_for_test(connection)?;
+                connection.execute_batch(
+                    "CREATE TEMP TRIGGER probe_scope_mutates_mounts
+                     AFTER INSERT ON selected_resolution_scope_mounts
+                     BEGIN
+                       DELETE FROM selected_resolution_mounts
+                       WHERE mount_ordinal = NEW.mount_ordinal;
+                     END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            warm_read
+                .mount_by_path(Language::Go, "fixture.go")
+                .unwrap()
+                .is_some()
+        );
+        selection.reset_scope_mounts().unwrap();
+        let warm_after = warm_read.mount_by_path(Language::Go, "fixture.go").unwrap();
+        let fresh_after = fresh_read
+            .mount_by_path(Language::Go, "fixture.go")
+            .unwrap();
+        assert!(fresh_after.is_none());
+        assert_eq!(
+            warm_after, fresh_after,
+            "scratch-table trigger side-effects must prevent stale selection-stable memo replay"
+        );
+        selection.end_stage_read().unwrap();
+    }
+
+    #[test]
+    fn selection_stable_memo_disables_caching_when_temp_view_shadows_main_table() {
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+        assert!(
+            selection.selection_stable_read_epoch().unwrap().is_some(),
+            "normal selection must be eligible for selection-stable memoization"
+        );
+        selection
+            .with_schema_mutation(|connection| {
+                Ok(connection.execute_batch(
+                    "CREATE TEMP VIEW source_rust_module_scopes AS
+                     SELECT s.* FROM main.source_rust_module_scopes AS s
+                     JOIN temp.selected_resolution_mounts AS m ON m.blob_id = s.blob_id
+                     JOIN temp.selected_resolution_scope_mounts AS sc
+                       ON sc.mount_ordinal = m.mount_ordinal",
+                )?)
+            })
+            .unwrap();
+        assert!(
+            selection.selection_stable_read_epoch().unwrap().is_none(),
+            "TEMP view shadowing a main table must disable selection-stable memo caching"
+        );
+        selection
+            .with_schema_mutation(|connection| {
+                Ok(connection.execute_batch("DROP VIEW temp.source_rust_module_scopes")?)
+            })
+            .unwrap();
+        assert!(
+            selection.selection_stable_read_epoch().unwrap().is_some(),
+            "dropping the TEMP shadow restores selection-stable memo eligibility"
+        );
+        selection.end_stage_read().unwrap();
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn bind_reader_snapshot_populates_exact_content_compared_schema_loans_and_respects_nested_guards()
+     {
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+        selection
+            .initialize_owned_temp_schema(
+                selection.connection(),
+                "SAVEPOINT bind_probe; CREATE TEMP VIEW bind_probe_view AS SELECT 1 AS x",
+            )
+            .unwrap();
+        let expected_capture = super::super::schema_lease::SchemaLease::capture_with_full_temp(
+            selection.connection(),
+            selection.conn.cache_budget,
+        )
+        .unwrap();
+        let bound = selection.derivation_reader_binding().unwrap();
+        assert_eq!(bound.schema_lease(), Some(&expected_capture.lease));
+        assert_eq!(
+            selection.schema_loan.get().map(|loan| loan.lease),
+            Some(expected_capture.lease)
+        );
+        assert_eq!(
+            selection
+                .selection_schema_loan
+                .get()
+                .map(|loan| loan.capture),
+            Some(expected_capture)
+        );
+        // First continuity check after binding borrows the populated schema_loan
+        // with zero additional full schema scans.
+        let _ = super::super::schema_lease::take_schema_scans_for_test();
+        assert!(selection.derivation_read_still_bound(&bound));
+        assert_eq!(
+            super::super::schema_lease::take_schema_scans_for_test(),
+            0,
+            "first continuity check after bind_reader_snapshot must take zero scans"
+        );
+        // Replacing a non-fixed TEMP view at equal raw temp.schema_version
+        // through a fence must end binding continuity.
+        let version_before = temp_schema_version(selection.connection());
+        selection
+            .initialize_owned_temp_schema(
+                selection.connection(),
+                "ROLLBACK TO bind_probe; CREATE TEMP VIEW bind_probe_view AS SELECT 2 AS x",
+            )
+            .unwrap();
+        assert_eq!(temp_schema_version(selection.connection()), version_before);
+        assert!(!selection.derivation_read_still_bound(&bound));
+
+        // Under two nested schema-mutation guards, neither loan is granted
+        // until both drop.
+        let rebound = selection.derivation_reader_binding().unwrap();
+        assert!(selection.derivation_read_still_bound(&rebound));
+        selection
+            .with_schema_mutation(|_| {
+                assert!(selection.schema_loan.get().is_none());
+                assert!(selection.selection_schema_loan.get().is_none());
+                selection.with_schema_mutation(|_| {
+                    assert!(selection.derivation_read_still_bound(&rebound));
+                    assert!(selection.selection_stable_read_epoch().unwrap().is_none());
+                    assert!(selection.schema_loan.get().is_none());
+                    assert!(selection.selection_schema_loan.get().is_none());
+                    Ok(())
+                })?;
+                // Outer guard still active: still no loan granted.
+                assert!(selection.derivation_read_still_bound(&rebound));
+                assert!(selection.selection_stable_read_epoch().unwrap().is_none());
+                assert!(selection.schema_loan.get().is_none());
+                assert!(selection.selection_schema_loan.get().is_none());
+                Ok(())
+            })
+            .unwrap();
+        // After both guards drop, checks succeed and re-populate loans.
+        assert!(selection.derivation_read_still_bound(&rebound));
+        assert!(selection.schema_loan.get().is_some());
+        assert!(selection.selection_stable_read_epoch().unwrap().is_some());
+        assert!(selection.selection_schema_loan.get().is_some());
+        selection
+            .with_schema_mutation(|connection| Ok(connection.execute_batch("RELEASE bind_probe")?))
+            .unwrap();
+        selection.end_stage_read().unwrap();
+    }
+
+    #[test]
+    fn capture_project_overlay_oids_advances_selection_stable_read_epoch_and_retires_memo() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+        let services = CountingSelectionServices::default();
+        let cache = std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default());
+        let read = super::super::selected_read::SelectedRead::with_inventory(
+            &selection,
+            Some(&services),
+            Some(&services),
+            cache,
+        );
+        let epoch_before = selection
+            .selection_stable_read_epoch()
+            .unwrap()
+            .expect("selection-stable epoch active before overlay capture");
+        let first = read.mount_by_path(Language::Go, "fixture.go").unwrap();
+        assert!(first.is_some());
+        assert_eq!(services.captures.load(SeqCst), 1);
+        assert_eq!(services.replays.load(SeqCst), 0);
+
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Go);
+        selection.capture_project_overlay_oids(&project).unwrap();
+        let epoch_after = selection
+            .selection_stable_read_epoch()
+            .unwrap()
+            .expect("selection-stable epoch active after overlay capture");
+        assert_ne!(
+            epoch_after, epoch_before,
+            "capture_project_overlay_oids must advance selection_stable_read_epoch when clearing derivation_binding"
+        );
+        let second = read.mount_by_path(Language::Go, "fixture.go").unwrap();
+        assert!(second.is_some());
+        assert_eq!(
+            services.captures.load(SeqCst),
+            2,
+            "warm selection-stable memo must miss rather than replay a receipt captured before capture_project_overlay_oids"
+        );
+        assert_eq!(services.replays.load(SeqCst), 0);
+        selection.end_stage_read().unwrap();
+    }
+
+    #[test]
+    fn derivation_receipts_memo_misses_after_mid_request_main_publication_commit() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("cache.db");
+        let (store, workspace, snapshots) =
+            qualifier_completion_gap_fixture_in(AnalyzerStore::open_persistent(&db_path).unwrap());
+        store.conn.execute(|conn| {
+            let tx = conn.transaction().unwrap();
+            {
+                let _scope = super::super::sealed_families::Scope::new(
+                    &tx,
+                    super::super::sealed_families::Owner::UnitSummary,
+                );
+                tx.execute(
+                    "INSERT INTO resolution_unit_summaries(
+                        summary_id, lang, unit_kind, unit_key, summary_digest, producer_epoch,
+                        derivation_identity, complete, output_digest, publication_state
+                    ) VALUES (1, 'rust', 'rust_crate', zeroblob(32), zeroblob(32), 'ep1',
+                              zeroblob(32), 1, zeroblob(32), 'complete')",
+                    [],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO resolution_unit_summary_dependencies(
+                        summary_id, dependency_ordinal, dependency_unit_key,
+                        consumed_interface_digest, boundary
+                    ) VALUES (1, 0, zeroblob(32), zeroblob(32), 'external')",
+                    [],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO resolution_unit_summary_dependency_names(
+                        summary_id, role, name, dependency_ordinal
+                    ) VALUES (1, 'normal', 'dep_a', 0)",
+                    [],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        });
+        let cancellation = CancellationToken::new();
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &languages,
+                &[],
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("store must open selected inventory");
+        };
+        let services = CountingSelectionServices::default();
+        let cache = std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default());
+        let read = super::super::selected_read::SelectedRead::with_inventory(
+            &selection,
+            Some(&services),
+            Some(&services),
+            cache,
+        );
+        let dep_a = super::super::selected_read::queries::rust::RustSummaryDependencyKey {
+            summary_id: 1,
+            owner_unit_key: [0u8; 32],
+            name: "dep_a".into(),
+        };
+        let dep_b = super::super::selected_read::queries::rust::RustSummaryDependencyKey {
+            summary_id: 1,
+            owner_unit_key: [0u8; 32],
+            name: "dep_b".into(),
+        };
+
+        let epoch_before = selection.selection_stable_read_epoch().unwrap();
+        let ans_a1 = read
+            .selection::<super::super::selected_read::queries::rust::RustSummaryDependencyBoundary>(
+                &dep_a,
+            )
+            .unwrap();
+        assert_eq!(ans_a1.as_deref(), Some("external"));
+        assert_eq!(services.derivation_demands.load(SeqCst), 1);
+        // A different dependency name on the same owner_unit_key misses the
+        // query memo but hits derivation_receipts without re-demanding.
+        let ans_b1 = read
+            .selection::<super::super::selected_read::queries::rust::RustSummaryDependencyBoundary>(
+                &dep_b,
+            )
+            .unwrap();
+        assert_eq!(ans_b1, None);
+        assert_eq!(services.derivation_demands.load(SeqCst), 1);
+
+        // Mid-request withdrawal/republish committed on a separate writer
+        // connection advances main.data_version.
+        store.conn.execute(|conn| {
+            let tx = conn.transaction().unwrap();
+            {
+                let _scope = super::super::sealed_families::Scope::new(
+                    &tx,
+                    super::super::sealed_families::Owner::UnitSummary,
+                );
+                tx.execute(
+                    "UPDATE resolution_unit_summary_dependencies
+                     SET boundary = 'workspace'
+                     WHERE summary_id = 1 AND dependency_ordinal = 0",
+                    [],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        });
+
+        let epoch_after = selection.selection_stable_read_epoch().unwrap();
+        assert_ne!(
+            epoch_after, epoch_before,
+            "mid-request main publication commit must move selection_stable_read_epoch"
+        );
+        let ans_a2 = read
+            .selection::<super::super::selected_read::queries::rust::RustSummaryDependencyBoundary>(
+                &dep_a,
+            )
+            .unwrap();
+        assert_eq!(
+            ans_a2.as_deref(),
+            Some("workspace"),
+            "updated publication must be observed after mid-request main commit"
+        );
+        assert_eq!(
+            services.derivation_demands.load(SeqCst),
+            2,
+            "derivation_receipts memo must miss after mid-request main publication commit"
+        );
+    }
+
     #[test]
     fn a_transaction_boundary_ends_a_loan() {
         let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
@@ -6989,6 +9625,417 @@ pub mod tests {
         selection.reset_scope_mounts().unwrap();
         assert!(!selection.derivation_read_still_bound(&rebound));
         selection.end_stage_read().unwrap();
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "#12820: test harness")]
+    fn orthogonal_mutation_primitives_track_each_event_independently() {
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let selection = open_replay_admission_selection(&store, &workspace, &snapshots);
+
+        let p0 = selection.mutation_primitives();
+        assert_eq!(p0.stage_pause_epoch, 0);
+        assert_eq!(p0.temp_ddl_epoch, 0);
+        assert_eq!(p0.temp_ddl_depth, 0);
+        assert_eq!(p0.non_ddl_boundary_depth, 0);
+        assert_eq!(p0.temp_rollback_epoch, 0);
+        assert_eq!(p0.temp_tx_commits, 0);
+        assert_eq!(p0.macro_frontier_tx_commits, 0);
+        assert_eq!(p0.derive_helper_tx_commits, 0);
+        assert_eq!(p0.context_publication_tx_commits, 0);
+        assert_eq!(p0.stage_content_epoch, 0);
+        assert_eq!(p0.stage_macro_frontier_commits, 0);
+        assert_eq!(p0.stage_derive_helper_commits, 0);
+        assert_eq!(p0.stage_retraction_epoch, 0);
+        assert_eq!(p0.overlay_input_epoch, 0);
+
+        // 1. Stage pause/resume outside a stage read is a no-op; inside advances stage_pause_epoch only.
+        selection.pause_stage_read().unwrap();
+        selection.resume_stage_read().unwrap();
+        assert_eq!(selection.mutation_primitives().stage_pause_epoch, 0);
+        selection.begin_stage_read().unwrap();
+        selection.pause_stage_read().unwrap();
+        let p_pause = selection.mutation_primitives();
+        assert_eq!(p_pause.stage_pause_epoch, 1);
+        assert_eq!(p_pause.temp_ddl_epoch, 0);
+        assert_eq!(p_pause.temp_rollback_epoch, 0);
+        selection.resume_stage_read().unwrap();
+        assert_eq!(selection.mutation_primitives().stage_pause_epoch, 2);
+
+        // 2. Capture overlay inputs advances overlay_input_epoch without bumping temp_ddl_epoch.
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Go);
+        selection.capture_project_overlay_oids(&project).unwrap();
+        let p_overlay = selection.mutation_primitives();
+        assert_eq!(p_overlay.overlay_input_epoch, 1);
+        assert_eq!(p_overlay.temp_ddl_epoch, 0);
+
+        // 3. Direct owned scope and gap-candidate writes leave temp_ddl_epoch untouched.
+        selection.reset_scope_mounts().unwrap();
+        selection
+            .with_owned_gap_candidate_write(|_| Ok(()))
+            .unwrap();
+        let p_direct = selection.mutation_primitives();
+        assert_eq!(p_direct.stage_direct_write_epoch, 2);
+        assert_eq!(p_direct.stage_scope_writes, 1);
+        assert_eq!(p_direct.stage_gap_candidate_writes, 1);
+        assert_eq!(p_direct.temp_ddl_epoch, 0);
+
+        // 4. Context publication credits temp_tx_commits and context_publication_tx_commits only.
+        selection
+            .with_context_publication_transaction(|_| {
+                Ok(SelectedResolutionTempTransaction::Commit(()))
+            })
+            .unwrap();
+        let p_ctx = selection.mutation_primitives();
+        assert_eq!(p_ctx.temp_tx_commits, 1);
+        assert_eq!(p_ctx.context_publication_tx_commits, 1);
+        assert_eq!(p_ctx.macro_frontier_tx_commits, 0);
+        assert_eq!(p_ctx.derive_helper_tx_commits, 0);
+        assert_eq!(p_ctx.temp_ddl_epoch, 0);
+        assert_eq!(p_ctx.temp_rollback_epoch, 0);
+
+        // 5. Savepoint rollback advances temp_rollback_epoch strictly in SavepointRollback::drop.
+        selection
+            .with_context_publication_transaction(|_| {
+                Ok(SelectedResolutionTempTransaction::Rollback(()))
+            })
+            .unwrap();
+        let p_rb = selection.mutation_primitives();
+        assert_eq!(p_rb.temp_rollback_epoch, 1);
+        assert_eq!(p_rb.temp_tx_commits, 1);
+        assert_eq!(p_rb.temp_ddl_epoch, 0);
+
+        // 6. Lazy fixed optional schema creation advances both temp_ddl_epoch and
+        // fixed_optional_ddl_epochs equally, both standalone (+2) and inside a
+        // cleanly committed macro-frontier savepoint (+3, incl. commit-time
+        // DDL epoch); arbitrary with_schema_mutation advances temp_ddl_epoch only.
+        selection
+            .ensure_generic_formals_schema(selection.connection())
+            .unwrap();
+        let p_fixed = selection.mutation_primitives();
+        assert_eq!(p_fixed.temp_ddl_epoch, 2);
+        assert_eq!(p_fixed.fixed_optional_ddl_epochs, 2);
+        {
+            let mut macro_cap = selection.begin_macro_frontier_staging();
+            selection
+                .with_macro_frontier_temp_transaction(&macro_cap, |conn| {
+                    selection.ensure_generic_formal_defaults_schema(conn)?;
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+            macro_cap.commit_clean();
+        }
+        let p_fixed_tx = selection.mutation_primitives();
+        assert_eq!(p_fixed_tx.temp_ddl_epoch, 5);
+        assert_eq!(p_fixed_tx.fixed_optional_ddl_epochs, 5);
+        selection
+            .with_schema_mutation(|_| {
+                assert_eq!(selection.mutation_primitives().temp_ddl_depth, 1);
+                Ok(())
+            })
+            .unwrap();
+        let p_ddl = selection.mutation_primitives();
+        assert_eq!(p_ddl.temp_ddl_epoch, 7);
+        assert_eq!(p_ddl.fixed_optional_ddl_epochs, 5);
+        assert_eq!(p_ddl.temp_ddl_depth, 0);
+
+        // 7. Stage clear advances stage_retraction_epoch and generic temp_tx_commits.
+        super::super::resolution_stage::SelectedResolutionStage::new(&selection)
+            .clear_facts()
+            .unwrap();
+        let p_clear = selection.mutation_primitives();
+        assert_eq!(p_clear.stage_retraction_epoch, 1);
+        assert_eq!(p_clear.temp_tx_commits, 3);
+        assert_eq!(p_clear.macro_frontier_tx_commits, 1);
+        assert_eq!(p_clear.derive_helper_tx_commits, 0);
+        assert_eq!(p_clear.context_publication_tx_commits, 1);
+
+        selection.end_stage_read().unwrap();
+    }
+
+    #[test]
+    fn capability_tokens_do_not_mask_unrelated_writes_or_cross_nesting_and_fail_closed_on_abort_or_unwind()
+     {
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let selection = open_replay_admission_selection(&store, &workspace, &snapshots);
+
+        // Open a DeriveHelperClosureCap; while it is live, execute:
+        //  - an unrelated with_owned_temp_transaction (generic)
+        //  - an unrelated note_stage_content_commit (generic)
+        //  - a cross-nested MacroFrontierStagingCap transaction & commit
+        //  - an authorized DeriveHelper transaction & commit
+        let mut derive_cap = selection.begin_derive_helper_closure();
+        selection
+            .with_owned_temp_transaction(|_| Ok(SelectedResolutionTempTransaction::Commit(())))
+            .unwrap();
+        selection.note_stage_content_commit();
+        {
+            let mut macro_cap = selection.begin_macro_frontier_staging();
+            selection
+                .with_macro_frontier_temp_transaction(&macro_cap, |_| {
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+            selection.note_restored_macro_stage(&macro_cap);
+            macro_cap.commit_clean();
+        }
+        selection
+            .with_derive_helper_temp_transaction(&derive_cap, |_| {
+                Ok(SelectedResolutionTempTransaction::Commit(()))
+            })
+            .unwrap();
+        selection.note_stage_content_commit_for_derive_helper(&derive_cap);
+        derive_cap.commit_clean();
+        drop(derive_cap);
+
+        let p = selection.mutation_primitives();
+        // Total = 3 commits: 1 generic + 1 macro frontier + 1 derive helper.
+        assert_eq!(p.temp_tx_commits, 3);
+        assert_eq!(p.macro_frontier_tx_commits, 1);
+        assert_eq!(p.derive_helper_tx_commits, 1);
+        assert_eq!(p.context_publication_tx_commits, 0);
+        // Unrelated generic tx was NOT masked by the live DeriveHelperClosureCap.
+        assert_ne!(
+            p.temp_tx_commits,
+            p.macro_frontier_tx_commits + p.derive_helper_tx_commits
+        );
+        // Total stage commits = 3: 1 generic + 1 macro frontier + 1 derive helper.
+        assert_eq!(p.stage_content_epoch, 3);
+        assert_eq!(p.stage_macro_frontier_commits, 1);
+        assert_eq!(p.stage_derive_helper_commits, 1);
+        assert_ne!(
+            p.stage_content_epoch,
+            p.stage_macro_frontier_commits + p.stage_derive_helper_commits
+        );
+        // Clean commits did not advance stage_retraction_epoch.
+        assert_eq!(p.stage_retraction_epoch, 0);
+
+        // Uncommitted drop of either capability token advances stage_retraction_epoch.
+        {
+            let _uncommitted_macro = selection.begin_macro_frontier_staging();
+        }
+        assert_eq!(selection.mutation_primitives().stage_retraction_epoch, 1);
+        {
+            let _uncommitted_derive = selection.begin_derive_helper_closure();
+        }
+        assert_eq!(selection.mutation_primitives().stage_retraction_epoch, 2);
+
+        // Panic unwind even after commit_clean() still advances stage_retraction_epoch.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut cap = selection.begin_derive_helper_closure();
+            cap.commit_clean();
+            panic!("forced unwind after commit_clean");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(selection.mutation_primitives().stage_retraction_epoch, 3);
+    }
+
+    #[test]
+    #[hardwon("#15500: selection-stable memo reused cached rows inside open capability savepoints")]
+    fn selection_stable_memo_refuses_hit_inside_open_capability_savepoints() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+        let services = CountingSelectionServices::default();
+        let cache = std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default());
+        let read = super::super::selected_read::SelectedRead::with_inventory(
+            &selection,
+            Some(&services),
+            Some(&services),
+            cache,
+        );
+
+        // Warm the selection-stable memo before opening any capability savepoint.
+        assert!(
+            read.mount_by_path(Language::Go, "missing.go")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(services.captures.load(SeqCst), 1);
+        assert_eq!(services.replays.load(SeqCst), 0);
+        assert!(
+            read.mount_by_path(Language::Go, "missing.go")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(services.captures.load(SeqCst), 1);
+        assert_eq!(services.replays.load(SeqCst), 1);
+
+        // Counterexample 1a: inside an open macro-frontier or derive-helper
+        // savepoint, selection_stable_read_epoch() must return Ok(None) and
+        // SelectedReadCache must refuse any cached hit (matching master's
+        // with_owned_temp_transaction fence).
+        {
+            let mut macro_cap = selection.begin_macro_frontier_staging();
+            selection
+                .with_macro_frontier_temp_transaction(&macro_cap, |_| {
+                    assert!(
+                        selection.selection_stable_read_epoch().unwrap().is_none(),
+                        "selection_stable_read_epoch must refuse reuse inside an open macro-frontier savepoint"
+                    );
+                    assert!(read.mount_by_path(Language::Go, "missing.go").unwrap().is_none());
+                    assert_eq!(
+                        services.replays.load(SeqCst),
+                        1,
+                        "SelectedReadCache must not replay a cached hit inside an open macro-frontier savepoint"
+                    );
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+            macro_cap.commit_clean();
+        }
+        {
+            let mut derive_cap = selection.begin_derive_helper_closure();
+            selection
+                .with_derive_helper_temp_transaction(&derive_cap, |_| {
+                    assert!(
+                        selection.selection_stable_read_epoch().unwrap().is_none(),
+                        "selection_stable_read_epoch must refuse reuse inside an open derive-helper savepoint"
+                    );
+                    assert!(read.mount_by_path(Language::Go, "missing.go").unwrap().is_none());
+                    assert_eq!(
+                        services.replays.load(SeqCst),
+                        1,
+                        "SelectedReadCache must not replay a cached hit inside an open derive-helper savepoint"
+                    );
+                    Ok(SelectedResolutionTempTransaction::Commit(()))
+                })
+                .unwrap();
+            derive_cap.commit_clean();
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#15500: selection_schema_loan populated inside open capability savepoint masked scratch trigger after ROLLBACK TO"
+    )]
+    fn selection_schema_loan_not_poisoned_by_rollback_and_scratch_trigger_inside_capability_savepoint()
+     {
+        use std::sync::atomic::Ordering::SeqCst;
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+        let services = CountingSelectionServices::default();
+        let cache = std::rc::Rc::new(super::super::selected_read::SelectedReadCache::default());
+        let read = super::super::selected_read::SelectedRead::with_inventory(
+            &selection,
+            Some(&services),
+            Some(&services),
+            cache,
+        );
+
+        // Counterexample 1b: inside an open macro-frontier savepoint, a nested
+        // SAVEPOINT bumps temp.schema_version to V+1, a probe tries to capture
+        // selection_schema_loan at V+1 while clean, then ROLLBACK TO reverts
+        // temp.schema_version to V and CREATE TEMP TRIGGER brings it back to
+        // V+1 (equal to the would-be loan!). After commit, the live scratch
+        // trigger MUST be observed rather than masked by a poisoned loan.
+        selection.selection_schema_loan.set(None);
+        let loan_in_savepoint = {
+            let mut macro_cap = selection.begin_macro_frontier_staging();
+            let populated = selection
+                .with_macro_frontier_temp_transaction(&macro_cap, |conn| {
+                    conn.execute_batch(
+                        "SAVEPOINT sp_poison; CREATE TEMP TABLE _sp_bump(x INTEGER);",
+                    )?;
+                    let bumped_version = temp_schema_version(conn);
+                    let _ = selection.selection_stable_read_epoch()?;
+                    let populated = selection.selection_schema_loan.get().is_some();
+                    conn.execute_batch(
+                        "ROLLBACK TO sp_poison; RELEASE sp_poison; \
+                         CREATE TEMP TRIGGER _sp_scratch_trigger \
+                         AFTER INSERT ON temp.selected_resolution_contexts \
+                         BEGIN SELECT 1; END;",
+                    )?;
+                    assert_eq!(
+                        temp_schema_version(conn),
+                        bumped_version,
+                        "rollback + trigger must land on the exact same temp.schema_version"
+                    );
+                    Ok(SelectedResolutionTempTransaction::Commit(populated))
+                })
+                .unwrap();
+            macro_cap.commit_clean();
+            populated
+        };
+        assert!(
+            selection.selection_stable_read_epoch().unwrap().is_none(),
+            "live scratch trigger created after nested ROLLBACK TO must disable selection-stable memo reuse"
+        );
+        assert!(
+            read.mount_by_path(Language::Go, "missing.go")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            read.mount_by_path(Language::Go, "missing.go")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            services.replays.load(SeqCst),
+            0,
+            "SelectedReadCache must not replay stale rows when a scratch trigger exists"
+        );
+        assert!(
+            !loan_in_savepoint,
+            "selection_schema_loan must never be populated inside an open capability savepoint"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#15500: bind_reader_snapshot stamped pre-prove schema loans onto post-prove binding and staged-read epochs"
+    )]
+    fn bind_reader_snapshot_refuses_schema_loans_when_prove_advances_binding_or_stage_epoch() {
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let selection = open_binding_currency_selection(&store, &workspace, &snapshots);
+        selection.schema_loan.set(None);
+        selection.selection_schema_loan.set(None);
+
+        // Counterexample 2: `prove()` advances binding_transaction_epoch and
+        // staged_read_epoch via with_owned_gap_candidate_write (without
+        // touching temp_ddl_epoch, temp_rollback_epoch, temp_tx_commits, or
+        // stage_pause_epoch) and installs a scratch trigger mid-prove.
+        // bind_reader_snapshot must NOT store either schema_loan or
+        // selection_schema_loan with the pre-prove schema/capture stamped onto
+        // the post-prove epochs.
+        let binding = selection
+            .bind_reader_snapshot(|_, _| {
+                selection.with_owned_gap_candidate_write(|conn| {
+                    conn.execute_batch(
+                        "CREATE TEMP TRIGGER _prove_scratch_trigger \
+                         AFTER INSERT ON temp.selected_resolution_contexts \
+                         BEGIN SELECT 1; END;",
+                    )?;
+                    Ok(())
+                })?;
+                Ok(Some(
+                    super::super::reader_binding::ReaderBindingAuthority::Full {
+                        main_only: false,
+                        configuration_only: false,
+                        published_rust_summary: false,
+                    },
+                ))
+            })
+            .unwrap();
+
+        assert!(
+            selection.schema_loan.get().is_none(),
+            "bind_reader_snapshot must not cache schema_loan when prove() advanced binding_transaction_epoch or staged_read_epoch"
+        );
+        assert!(
+            selection.selection_schema_loan.get().is_none(),
+            "bind_reader_snapshot must not cache selection_schema_loan when prove() advanced binding_transaction_epoch or staged_read_epoch"
+        );
+        assert!(
+            !selection.schema_still_bound(&binding),
+            "post-prove scratch trigger must fail schema_still_bound instead of hitting a stale pre-prove loan"
+        );
+        assert!(
+            selection.selection_stable_read_epoch().unwrap().is_none(),
+            "post-prove scratch trigger must disable selection_stable_read_epoch instead of hitting a stale pre-prove capture"
+        );
     }
 
     #[test]
@@ -7516,6 +10563,112 @@ pub mod tests {
                 outcome,
                 SelectedResolutionMountInventoryOutcome::Cancelled
             ));
+            assert!(cancellation.is_cancelled() && cancellation.phase().is_none());
+        });
+    }
+
+    #[test]
+    #[hardwon("#14842: Rust overlay admission ignored cancellation while waiting for a reader")]
+    fn rust_overlay_admission_observes_reader_pool_cancellation() {
+        use super::super::resolution_publication::{
+            ResolutionContentInput, ResolutionContentPublicationOutcome,
+        };
+
+        let (mut store, workspace, snapshots) = qualifier_completion_gap_fixture_in_language(
+            AnalyzerStore::open_ephemeral().unwrap(),
+            Language::Rust,
+        );
+        store.conn.execute_fixture(|conn| {
+            conn.execute_batch(
+                "INSERT INTO source_fact_manifests(
+                     blob_id, facts_version, source_bytes, occurrence_count, declaration_count,
+                     declaration_unit_count, node_count, role_count, occurrence_role_count,
+                     logical_rows, payload_bytes, publication_state)
+                 SELECT id,1,0,0,0,0,0,0,0,1,0,'building' FROM blobs WHERE lang='rust';
+                 INSERT INTO source_rust_module_manifests
+                 SELECT 0,id,1,0,0,0 FROM blobs WHERE lang='rust';
+                 INSERT INTO source_rust_module_scopes
+                 SELECT id,0,NULL,NULL,'',1,NULL FROM blobs WHERE lang='rust';
+                 INSERT INTO source_rust_module_inventory
+                 SELECT id,0,0,NULL,'' FROM blobs WHERE lang='rust';
+                 INSERT INTO source_rust_item_manifests
+                 SELECT id,2,4,0,1,1,1 FROM blobs WHERE lang='rust';
+                 INSERT INTO source_rust_item_syntax
+                 SELECT id,0,0 FROM blobs WHERE lang='rust';
+                 INSERT INTO source_rust_item_contexts
+                 SELECT id,0,0,NULL,NULL,0,0,0,0,NULL FROM blobs WHERE lang='rust';
+                 INSERT INTO source_rust_impl_census_files
+                 SELECT id,1,0,0,1 FROM blobs WHERE lang='rust';
+                 UPDATE source_fact_manifests SET publication_state='complete';",
+            )
+            .unwrap();
+        });
+        store.readers.capacity = 1;
+        store.active_readers.capacity = 1;
+        let path = "fixture.rust";
+        let key = brokk_bifrost_core::gitblob::BlobKey::unvaried(
+            Oid::from_str("0000000000000000000000000000000000000001").unwrap(),
+            "rust",
+        );
+        let input = ResolutionContentInput::Parsed {
+            key: key.clone(),
+            semantic_language: Language::Rust,
+        };
+        let setup = CancellationToken::new();
+        let ResolutionContentPublicationOutcome::Ready(receipt) = store
+            .admit_cached_selected_content(&snapshots["rust"], path, &key, &input, &setup)
+            .unwrap()
+        else {
+            panic!("Rust overlay fixture needs a published source witness");
+        };
+        let mount = SelectedResolutionContentMountRequest::new(
+            receipt.witness().clone(),
+            WorkspaceFileRow {
+                rel_path: path.to_owned(),
+                blob_oid: key.oid,
+                decision: None,
+            },
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+        )
+        .with_live_overlay_content_digest([1; 32]);
+        let validated = validate_selection_input(
+            &workspace,
+            &snapshots,
+            &[SelectedResolutionLanguage::new("rust", Language::Rust)],
+            &[SelectedResolutionOverlayMask::replacement("rust", path)],
+            &[mount],
+            &setup,
+        )
+        .unwrap()
+        .unwrap();
+        let general_reader = store.checkout_read_conn().unwrap();
+        let selected_reader = store.active_read_conn().unwrap();
+        let cancellation = cancelled_on_reader_pool_wait();
+        std::thread::scope(|scope| {
+            let (finished, result) = std::sync::mpsc::channel();
+            let store = &store;
+            let worker_token = &cancellation;
+            let worker = scope.spawn(move || {
+                let outcome =
+                    store.open_selected_operation_mount_inventory(validated, worker_token);
+                finished
+                    .send(outcome.map(|outcome| {
+                        matches!(outcome, SelectedResolutionMountInventoryOutcome::Cancelled)
+                    }))
+                    .unwrap();
+            });
+            let outcome = result.recv_timeout(std::time::Duration::from_secs(5));
+            // On a regression, unblock the checkout before the scoped join.
+            drop((general_reader, selected_reader));
+            worker.join().unwrap();
+            assert!(
+                outcome
+                    .expect("overlay admission waited for a reader")
+                    .unwrap()
+            );
             assert!(cancellation.is_cancelled() && cancellation.phase().is_none());
         });
     }

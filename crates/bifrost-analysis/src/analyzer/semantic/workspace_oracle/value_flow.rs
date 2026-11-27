@@ -1418,6 +1418,78 @@ impl RelationProjectionHost for WorkspaceSemanticOracle<'_> {
     }
 }
 
+pub(super) fn procedure_openness_for_host(
+    host: &dyn RelationProjectionHost,
+    procedure: &ProcedureHandle,
+    context: &OracleCallContext,
+    request: &mut SemanticRequest<'_>,
+) -> Result<SemanticOutcome<ProcedureOpenness>, SemanticProviderError> {
+    if request.cancellation.is_cancelled() {
+        return Ok(SemanticOutcome::Cancelled {
+            partial: None,
+            work: SemanticWork::default(),
+        });
+    }
+    let mut staged = WorkStager::new(request);
+    let pattern_outcome =
+        host.selected_pattern_relation_delta(procedure, &mut staged.request(request.cancellation))?;
+    staged.work = staged.work.conservative_add(pattern_outcome.work());
+    let pattern_interrupted = match &pattern_outcome {
+        SemanticOutcome::Cancelled { .. } => Some(Interruption::Cancelled),
+        SemanticOutcome::ExceededBudget { exceeded, .. } => Some(Interruption::Budget(*exceeded)),
+        _ => None,
+    };
+    if let Some(stop) = pattern_interrupted {
+        request.budget.retain_performed_work(&staged.budget);
+        return Ok(interrupted_openness(stop, staged.work));
+    }
+    let pattern_delta = pattern_outcome
+        .available_value()
+        .cloned()
+        .unwrap_or_default();
+    let pattern_open = !pattern_delta.limitations.is_empty()
+        || !matches!(pattern_outcome, SemanticOutcome::Complete { .. });
+    let runtime_outcome =
+        host.runtime_refinements(procedure, &mut staged.request(request.cancellation))?;
+    staged.work = staged.work.conservative_add(runtime_outcome.work());
+    let interrupted = match &runtime_outcome {
+        SemanticOutcome::Cancelled { .. } => Some(Interruption::Cancelled),
+        SemanticOutcome::ExceededBudget { exceeded, .. } => Some(Interruption::Budget(*exceeded)),
+        _ => None,
+    };
+    if let Some(stop) = interrupted {
+        request.budget.retain_performed_work(&staged.budget);
+        return Ok(interrupted_openness(stop, staged.work));
+    }
+    let sweep = sweep_procedure_gaps(
+        host,
+        procedure,
+        context,
+        OracleLimits::default(),
+        runtime_outcome.available_value(),
+        &pattern_delta,
+        &mut staged,
+        request,
+    )?;
+    if let Some(stop) = sweep.interrupted {
+        request.budget.retain_performed_work(&staged.budget);
+        return Ok(interrupted_openness(stop, staged.work));
+    }
+    if request.cancellation.is_cancelled() {
+        request.budget.retain_performed_work(&staged.budget);
+        return Ok(interrupted_openness(Interruption::Cancelled, staged.work));
+    } else {
+        *request.budget = staged.budget;
+    }
+    Ok(SemanticOutcome::Complete {
+        value: ProcedureOpenness {
+            open: value_flow_capabilities_are_open(procedure) || pattern_open || sweep.open,
+            relevant_gaps: sweep.relevant_gaps,
+        },
+        work: staged.work,
+    })
+}
+
 impl WorkspaceSemanticOracle<'_> {
     /// The openness of one procedure, computed as the relation projection
     /// computes it, without projecting relations.
@@ -1427,53 +1499,7 @@ impl WorkspaceSemanticOracle<'_> {
         context: &OracleCallContext,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<ProcedureOpenness>, SemanticProviderError> {
-        if request.cancellation.is_cancelled() {
-            return Ok(SemanticOutcome::Cancelled {
-                partial: None,
-                work: SemanticWork::default(),
-            });
-        }
-        let mut staged = WorkStager::new(request);
-        let runtime_outcome =
-            self.runtime_refinements(procedure, &mut staged.request(request.cancellation))?;
-        staged.work = staged.work.conservative_add(runtime_outcome.work());
-        let interrupted = match &runtime_outcome {
-            SemanticOutcome::Cancelled { .. } => Some(Interruption::Cancelled),
-            SemanticOutcome::ExceededBudget { exceeded, .. } => {
-                Some(Interruption::Budget(*exceeded))
-            }
-            _ => None,
-        };
-        if let Some(stop) = interrupted {
-            request.budget.retain_performed_work(&staged.budget);
-            return Ok(interrupted_openness(stop, staged.work));
-        }
-        let sweep = sweep_procedure_gaps(
-            self,
-            procedure,
-            context,
-            OracleLimits::default(),
-            runtime_outcome.available_value(),
-            &mut staged,
-            request,
-        )?;
-        if let Some(stop) = sweep.interrupted {
-            request.budget.retain_performed_work(&staged.budget);
-            return Ok(interrupted_openness(stop, staged.work));
-        }
-        if request.cancellation.is_cancelled() {
-            request.budget.retain_performed_work(&staged.budget);
-            return Ok(interrupted_openness(Interruption::Cancelled, staged.work));
-        } else {
-            *request.budget = staged.budget;
-        }
-        Ok(SemanticOutcome::Complete {
-            value: ProcedureOpenness {
-                open: value_flow_capabilities_are_open(procedure) || sweep.open,
-                relevant_gaps: sweep.relevant_gaps,
-            },
-            work: staged.work,
-        })
+        procedure_openness_for_host(self, procedure, context, request)
     }
 }
 

@@ -1,5 +1,9 @@
 //! Position-free certificates for Go's generation authorities.
 use super::GoAnalyzer;
+use super::provider_reads::{
+    ProviderAccess, ProviderInventory, ProviderReadError, ProviderRefusal,
+    provider_module_trees_answer, provider_roots_answer, provider_standard_directories_answer,
+};
 use brokk_bifrost_analysis::analyzer::semantic::StableDigest;
 use brokk_bifrost_analysis::analyzer::workspace_authority::AuthorityInputs;
 use brokk_bifrost_analysis::analyzer::{FactSubject, IAnalyzer, Language, WorkspaceFactFamily};
@@ -47,6 +51,13 @@ pub(super) fn stable_completion(
                     detail: (*reason).into(),
                 }),
                 QueryReadIncomplete::ProofStopped { cause: Some(_), .. } => None,
+                QueryReadIncomplete::GapOrigin(origin) if reason.execution_cause().is_none() => {
+                    Some(GoReadGap {
+                        kind: GoReadGapKind::SemanticEvidenceGap,
+                        detail: format!("gap-origin {origin:?}"),
+                    })
+                }
+                QueryReadIncomplete::GapOrigin(_) => None,
                 QueryReadIncomplete::SemanticModelsPending
                 | QueryReadIncomplete::Cancelled
                 | QueryReadIncomplete::SemanticEvidenceUnavailable(_)
@@ -92,11 +103,30 @@ pub(super) fn selection_input(name: &str, answer: StableDigest) -> AuthorityInpu
 // This memo lives in the inner analyzer's request registry, never on GoAnalyzer.
 // The authority wrapper records the certificate on hits as well as fills.
 type MembershipKey = ([u8; 32], String, String);
+type InventoryMemo = std::collections::HashMap<
+    (
+        brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId,
+        [u8; 32],
+    ),
+    std::sync::Arc<ProviderInventory>,
+>;
+type ConfigurationMemo = std::collections::HashMap<
+    brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId,
+    std::sync::Arc<Vec<(std::path::PathBuf, String)>>,
+>;
 pub(super) struct GoMembershipMemo {
     answers: brokk_bifrost_analysis::analyzer::workspace_authority::WorkspaceAuthorityMemo<
         std::sync::Mutex<std::collections::HashMap<MembershipKey, Option<DomainEvidence>>>,
     >,
     pub(super) scans: std::sync::atomic::AtomicUsize,
+    /// The selected provider inventory of a snapshot and profile, built once
+    /// per request for all the provider replays that ask for it (#15530).
+    inventories: std::sync::Mutex<InventoryMemo>,
+    pub(super) inventory_builds: std::sync::atomic::AtomicUsize,
+    /// The selected configuration files of a snapshot, read once per request
+    /// for every domain's local path directives, capture and replay alike.
+    configuration: std::sync::Mutex<ConfigurationMemo>,
+    pub(super) configuration_builds: std::sync::atomic::AtomicUsize,
 }
 impl Default for GoMembershipMemo {
     fn default() -> Self {
@@ -107,6 +137,10 @@ impl Default for GoMembershipMemo {
                     Default::default(),
                 ),
             scans: Default::default(),
+            inventories: Default::default(),
+            inventory_builds: Default::default(),
+            configuration: Default::default(),
+            configuration_builds: Default::default(),
         }
     }
 }
@@ -119,6 +153,20 @@ impl brokk_bifrost_core::domain_memo::SelfCertifying for GoMembershipMemo {
             let taken = std::mem::take(&mut *answers.lock().expect("Go membership memo poisoned"));
             drop(taken);
         });
+        let inventories = std::mem::take(
+            &mut *self
+                .inventories
+                .lock()
+                .expect("Go provider inventory memo poisoned"),
+        );
+        drop(inventories);
+        let configuration = std::mem::take(
+            &mut *self
+                .configuration
+                .lock()
+                .expect("Go configuration memo poisoned"),
+        );
+        drop(configuration);
     }
 }
 brokk_bifrost_core::self_certifying_domain_memo!(GoMembershipMemo);
@@ -131,6 +179,29 @@ struct DomainEvidence {
     /// The provider reads that go with the answer. Empty when the domain has no
     /// module or standard-library package.
     providers: Vec<ProviderRead>,
+    /// The provider reads this domain's selected configuration needs and
+    /// Bifrost refused (#15530). A refusal is a typed witness, not a state of
+    /// the environment: it is reported on every use of this evidence, a memo
+    /// hit as much as the fill, because the memo records certificates and not
+    /// the incompleteness and reuse refusal that belong to each caller's
+    /// capture.
+    refusals: Vec<ProviderRefusal>,
+}
+
+impl DomainEvidence {
+    fn report_refusals(&self, go: &GoAnalyzer, directory: &str, work: &str) {
+        use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
+        for refusal in &self.refusals {
+            go.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
+                format!(
+                    "go provider read refused in domain {directory:?} (go.work {work:?}): \
+                     {refusal}"
+                )
+                .into(),
+            ));
+            go.refuse_read_reuse();
+        }
+    }
 }
 
 /// How a domain's module and standard-library packages are recorded (#11607).
@@ -153,16 +224,17 @@ enum ProviderRead {
 
 /// The module package directories `go list` read, see
 /// [`provider_module_trees_answer`].
-const PROVIDER_STATE_MEMBER: &str = "providers";
+pub(super) const PROVIDER_STATE_MEMBER: &str = "providers";
 /// The standard-library package directories, see [`provider_standard_directories_answer`].
-const PROVIDER_STANDARD_MEMBER: &str = "provider_standard";
-/// The module roots of those packages and the local replacement directories
-/// outside the checkout that the domain's go.mod names, see [`provider_roots_answer`].
-const PROVIDER_ROOTS_MEMBER: &str = "provider_roots";
+pub(super) const PROVIDER_STANDARD_MEMBER: &str = "provider_standard";
+/// The module roots of those packages, see [`provider_roots_answer`].
+pub(super) const PROVIDER_ROOTS_MEMBER: &str = "provider_roots";
 const UNVERIFIABLE_PROVIDERS: &str = "provider_state_unverified";
 
-/// Computes the answer for one provider member from its names.
-type ProviderAnswer = fn(&[Box<str>]) -> Option<StableDigest>;
+/// Computes the answer for one provider member from its names, beneath the
+/// authorities of `access` and the names of `inventory`.
+type ProviderAnswer =
+    fn(&ProviderAccess, &ProviderInventory, &[Box<str>]) -> Result<StableDigest, ProviderReadError>;
 
 impl ProviderRead {
     fn inputs(&self) -> AuthorityInputs<'static> {
@@ -189,195 +261,6 @@ fn unverifiable_providers_input() -> AuthorityInputs<'static> {
 // evaluation. A head that is the base tree is checked by the membership read.
 fn unverifiable_providers_answer() -> StableDigest {
     StableDigest::sha256(b"go-provider-state-unverified-v1")
-}
-
-/// The state of the module package directories `go list` read outside the
-/// checkout (external modules and local replacements): everything an edit could
-/// change in what the tool reports for them. Per package directory that is its
-/// whole subtree, because a `//go:embed` pattern can name files in
-/// subdirectories (`//go:embed assets/*`), and the tool reports a missing or
-/// empty match as a package error, which decides the package's completeness. The
-/// recorded discovery rows do not keep the patterns or the matched files, so
-/// nothing narrower than the subtree is known to be sufficient.
-///
-/// Each file is read once even when package directories overlap (a parent
-/// package directory and its subpackage directories), in sorted path order.
-/// Per file:
-///
-/// - a regular file contributes its name and its full bytes, so the Go files
-///   (package name, imports, errors), the C, assembly and header files (build
-///   constraints) and the embed targets are all covered;
-/// - a test file (`*_test.go`) contributes name and length only, because it is
-///   not part of what the tool lists for a dependency;
-/// - a symlink contributes its target text without following it, plus the
-///   bytes of the file it names when that is a regular file, because the tool
-///   reads symlinked Go files and, with `embedfollowsymlinks`, embeds them.
-///
-/// The walk does not enter a subdirectory that holds its own `go.mod`: that is a
-/// different module, and the tool refuses an embed pattern that crosses into
-/// it. Only the subdirectory's name is recorded, so adding or removing the
-/// boundary changes the answer. Every directory the walk enters is recorded
-/// by path too, so adding an empty directory changes the answer: an embed
-/// pattern that matches it makes the tool report that it contains no
-/// embeddable files. It does not enter `.git`, `.hg`, `.bzr` and `.svn`, which
-/// the tool refuses to embed from. A module cache directory never
-/// changes once extracted, so a change here is a modified cache or an edited
-/// local replacement. `None` when an entry cannot be read. The module metadata
-/// that lies outside the package directories is [`provider_roots_answer`].
-pub(super) fn provider_module_trees_answer(directories: &[Box<str>]) -> Option<StableDigest> {
-    use std::path::PathBuf;
-    let mut hash =
-        brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(b"go-provider-state-v4");
-    let mut files: Vec<PathBuf> = Vec::new();
-    let mut boundaries: Vec<PathBuf> = Vec::new();
-    let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    for directory in directories {
-        hash.value(directory.as_bytes());
-        let mut stack = vec![PathBuf::from(&**directory)];
-        while let Some(current) = stack.pop() {
-            if !visited.insert(current.clone()) {
-                continue;
-            }
-            for entry in std::fs::read_dir(&current).ok()? {
-                let entry = entry.ok()?;
-                let path = entry.path();
-                let file_type = entry.file_type().ok()?;
-                if !file_type.is_dir() {
-                    // Regular files and symlinks. Sockets and devices cannot be
-                    // embedded or compiled.
-                    if file_type.is_file() || file_type.is_symlink() {
-                        files.push(path);
-                    }
-                    continue;
-                }
-                if matches!(
-                    entry.file_name().as_encoded_bytes(),
-                    b".git" | b".hg" | b".bzr" | b".svn"
-                ) {
-                    continue;
-                }
-                match std::fs::metadata(path.join("go.mod")) {
-                    Ok(_) => boundaries.push(path),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => stack.push(path),
-                    Err(_) => return None,
-                }
-            }
-        }
-    }
-    files.sort();
-    files.dedup();
-    boundaries.sort();
-    boundaries.dedup();
-    let mut entered: Vec<PathBuf> = visited.into_iter().collect();
-    entered.sort();
-    hash.value(b"directories");
-    for directory in &entered {
-        hash.value(directory.as_os_str().as_encoded_bytes());
-    }
-    hash.value(b"module-boundaries");
-    for boundary in &boundaries {
-        hash.value(boundary.as_os_str().as_encoded_bytes());
-    }
-    hash.value(b"files");
-    for path in &files {
-        hash.value(path.as_os_str().as_encoded_bytes());
-        if std::fs::symlink_metadata(path).ok()?.is_symlink() {
-            hash.value(&[1]);
-            hash.value(
-                std::fs::read_link(path)
-                    .ok()?
-                    .as_os_str()
-                    .as_encoded_bytes(),
-            );
-        } else {
-            hash.value(&[0]);
-        }
-        // Metadata follows symlinks: a linked file is the file it names. A
-        // broken link or a link to a directory has no content to read.
-        match std::fs::metadata(path) {
-            Ok(metadata) if metadata.is_file() => {
-                hash.value(&[1]);
-                hash.value(&metadata.len().to_le_bytes());
-                if !path.as_os_str().as_encoded_bytes().ends_with(b"_test.go") {
-                    hash.value(&std::fs::read(path).ok()?);
-                }
-            }
-            Ok(_) => hash.value(&[0]),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => hash.value(&[0]),
-            Err(_) => return None,
-        }
-    }
-    Some(StableDigest::from_array(hash.finish()))
-}
-
-/// The state of the standard-library package directories `go list` read: for
-/// each directory, its regular files' names and lengths, and the full bytes of
-/// every regular file that is not a test file. Only the files directly in the
-/// directory are read, not its subtree, unlike [`provider_module_trees_answer`]:
-/// the standard library's contents are pinned by the toolchain identity the
-/// profile already covers (GOROOT and GOVERSION from `go env`), so a change here
-/// is a different toolchain or a modified installation, and the standard
-/// library's embed targets are not a way for an edit to go unnoticed. `None`
-/// when a directory or a file in it cannot be read.
-pub(super) fn provider_standard_directories_answer(
-    directories: &[Box<str>],
-) -> Option<StableDigest> {
-    let mut hash = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
-        b"go-provider-standard-v1",
-    );
-    for directory in directories {
-        let mut files = std::fs::read_dir(&**directory)
-            .ok()?
-            .map(|entry| {
-                let entry = entry.ok()?;
-                // Metadata follows symlinks: a linked file is the file it names.
-                let metadata = std::fs::metadata(entry.path()).ok()?;
-                Some((entry.file_name(), entry.path(), metadata))
-            })
-            .collect::<Option<Vec<_>>>()?;
-        files.sort_by(|left, right| left.0.cmp(&right.0));
-        hash.value(directory.as_bytes());
-        for (name, path, metadata) in files.iter().filter(|file| file.2.is_file()) {
-            let name = name.as_encoded_bytes();
-            hash.value(name);
-            hash.value(&metadata.len().to_le_bytes());
-            if !name.ends_with(b"_test.go") {
-                hash.value(&std::fs::read(path).ok()?);
-            }
-        }
-    }
-    Some(StableDigest::from_array(hash.finish()))
-}
-
-/// The module metadata `go list` read for each recorded module root (the root of
-/// a replacement module, of a module cache entry, or `GOROOT/src`): the full
-/// bytes of `go.mod`, which decides the required Go version, the requirements
-/// and the replacements the tool applies to the module's packages, and of
-/// `go.sum` when present, which the tool checks module content against. The
-/// root lies outside every package directory when only a subpackage is
-/// imported, so [`provider_module_trees_answer`] does not see it. The roots also
-/// include the local `replace` targets outside the checkout, even when no
-/// package is imported from them: the tool reads their
-/// `go.mod` to select module versions, and the tree does not pin them. `None`
-/// when a root has no readable `go.mod`, or a `go.sum` that exists cannot be
-/// read.
-pub(super) fn provider_roots_answer(roots: &[Box<str>]) -> Option<StableDigest> {
-    let mut hash =
-        brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(b"go-provider-roots-v2");
-    for root in roots {
-        let root_path = std::path::Path::new(&**root);
-        hash.value(root.as_bytes());
-        hash.value(&std::fs::read(root_path.join("go.mod")).ok()?);
-        match std::fs::read(root_path.join("go.sum")) {
-            Ok(sum) => {
-                hash.value(&[1]);
-                hash.value(&sum);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => hash.value(&[0]),
-            Err(_) => return None,
-        }
-    }
-    Some(StableDigest::from_array(hash.finish()))
 }
 
 /// One domain's discovery rows, read from the store.
@@ -448,10 +331,18 @@ pub(super) fn selected_domain_membership_answer(
     domain_membership_rows(go, snapshot, base, directory, work).map(|rows| membership_digest(&rows))
 }
 
+/// The request's authorities for provider reads under profile `base`: the
+/// checkout, and the host roots of that profile's hardened discovery capture.
+fn provider_access(go: &GoAnalyzer, base: &[u8; 32]) -> ProviderAccess {
+    ProviderAccess::new(go.inner.project().root(), go.host_roots(base).as_ref())
+}
+
 /// The membership answer and the environment part it needs for replay. The
 /// membership is a function of the tree, the profile and the module and
 /// standard-library directories (#11607): rows that report an environment
-/// finding, or directories that cannot be read, leave it unverifiable.
+/// finding, or directories that cannot be read, leave it unverifiable. A
+/// provider read that Bifrost refuses (#15530) is a refusal witness of the
+/// evidence, which every user of it reports.
 fn selected_domain_evidence(
     go: &GoAnalyzer,
     snapshot: &brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId,
@@ -462,86 +353,98 @@ fn selected_domain_evidence(
     let rows = domain_membership_rows(go, snapshot, base, directory, work)?;
     let modules = rows.module_provider_directories();
     let standard = rows.standard_provider_directories();
-    let providers = if !rows.gaps_are_tree_determined() {
-        vec![ProviderRead::Unverifiable]
-    } else if !work.is_empty() {
-        // `work` is the workspace-relative go.work file; empty means GOWORK=off.
-        // In workspace mode cmd/go does not require go.sum entries for every
-        // go.mod in the module graph (`mustHaveSums` is false) and discovery
-        // sets GOSUMDB=off, so the go.mod of a module-cache module that
-        // contributes no selected package is neither pinned by the tree nor
-        // covered by a recorded read. Such a domain is not export-verifiable;
-        // it replays only when the head is the base tree. Trusting module-cache
-        // content by its go.sum hash (#11788) is where this can be relaxed.
-        vec![ProviderRead::Unverifiable]
-    } else {
-        // Module graph loading reads the go.mod of every local replacement
-        // target outside the checkout, whether or not a package was selected
-        // from it: its requirements can raise the version selected for another
-        // module. Those directories are roots too.
-        let replaced = match go
-            .inner
-            .analyzer_store()
-            .go_module_outside_replacement_directories(
-                snapshot,
-                go.inner.project().root(),
-                directory,
-            ) {
-            Ok(replaced) => replaced,
-            Err(error) => {
-                go.inner.record_store_error(error);
-                return None;
-            }
-        };
-        // A root that cannot be derived from a recorded package never occurs
-        // for a provider `go list` read, but nothing proves that for every
-        // toolchain output, so it is a gap and never an empty set of roots.
-        let roots = rows.provider_roots();
-        match (roots, replaced) {
-            (Some(mut roots), Ok(replaced)) => {
-                roots.extend(replaced);
-                roots.sort();
-                roots.dedup();
-                debug_assert!(
-                    !roots.is_empty() || (modules.is_empty() && standard.is_empty()),
-                    "every module or standard package has a root: {rows:?}"
-                );
-                let reads: [(&'static str, Vec<Box<str>>, ProviderAnswer); 3] = [
-                    (PROVIDER_STATE_MEMBER, modules, provider_module_trees_answer),
-                    (
-                        PROVIDER_STANDARD_MEMBER,
-                        standard,
-                        provider_standard_directories_answer,
-                    ),
-                    (PROVIDER_ROOTS_MEMBER, roots, provider_roots_answer),
-                ];
-                reads
-                    .into_iter()
-                    .filter(|(_, names, _)| !names.is_empty())
-                    .map(|(member, names, answer)| {
-                        answer(&names).map(|answer| ProviderRead::State {
-                            member,
-                            names,
-                            answer,
-                        })
-                    })
-                    .collect::<Option<Vec<_>>>()
-                    .unwrap_or_else(|| vec![ProviderRead::Unverifiable])
-            }
-            (roots, replaced) => {
-                brokk_bifrost_core::profiling::note_with(|| {
-                    format!(
-                        "go.provider_state_unverified domain={directory:?} \
-                         roots={roots:?} replacements={replaced:?}"
-                    )
-                });
-                vec![ProviderRead::Unverifiable]
+    let access = provider_access(go, base);
+    // The local directories the selected configuration names for module graph
+    // loading, whether or not a package is selected from them: the module graph
+    // reads the go.mod of each replacement target, and a go.work names its
+    // members. A name that leaves the checkout is refused here, before any
+    // provider tree is listed or any go.mod or go.sum is opened.
+    let directives = domain_local_path_directives(go, snapshot, directory, work)?;
+    let mut refusals = Vec::new();
+    let mut unavailable = Vec::new();
+    match &directives {
+        Ok(directives) => {
+            for directive in directives {
+                match access.check_local_path_directive(directive) {
+                    Ok(()) => {}
+                    Err(ProviderReadError::Refused(refusal)) => refusals.push(refusal),
+                    Err(ProviderReadError::Unavailable(reason)) => unavailable.push(reason),
+                }
             }
         }
-    };
+        Err(reason) => unavailable.push(reason.clone()),
+    }
+    let providers =
+        if !refusals.is_empty() || !unavailable.is_empty() || !rows.gaps_are_tree_determined() {
+            vec![ProviderRead::Unverifiable]
+        } else if !work.is_empty() {
+            // `work` is the workspace-relative go.work file; empty means GOWORK=off.
+            // In workspace mode cmd/go does not require go.sum entries for every
+            // go.mod in the module graph (`mustHaveSums` is false) and discovery
+            // sets GOSUMDB=off, so the go.mod of a module-cache module that
+            // contributes no selected package is neither pinned by the tree nor
+            // covered by a recorded read. Such a domain is not export-verifiable;
+            // it replays only when the head is the base tree. Trusting module-cache
+            // content by its go.sum hash (#11788) is where this can be relaxed. The
+            // go.work and go.mod local directories were checked above.
+            vec![ProviderRead::Unverifiable]
+        } else {
+            let inventory = ProviderInventory::new(rows.provider_packages());
+            match inventory.roots() {
+                Some(roots) => {
+                    debug_assert!(
+                        !roots.is_empty() || (modules.is_empty() && standard.is_empty()),
+                        "every module or standard package has a root: {rows:?}"
+                    );
+                    let reads: [(&'static str, Vec<Box<str>>, ProviderAnswer); 3] = [
+                        (PROVIDER_STATE_MEMBER, modules, provider_module_trees_answer),
+                        (
+                            PROVIDER_STANDARD_MEMBER,
+                            standard,
+                            provider_standard_directories_answer,
+                        ),
+                        (PROVIDER_ROOTS_MEMBER, roots, provider_roots_answer),
+                    ];
+                    let mut state = Vec::new();
+                    for (member, names, answer) in
+                        reads.into_iter().filter(|(_, names, _)| !names.is_empty())
+                    {
+                        match answer(&access, &inventory, &names) {
+                            Ok(answer) => state.push(ProviderRead::State {
+                                member,
+                                names,
+                                answer,
+                            }),
+                            Err(ProviderReadError::Refused(refusal)) => refusals.push(refusal),
+                            Err(ProviderReadError::Unavailable(reason)) => {
+                                unavailable.push(format!("{member} {names:?}: {reason}"))
+                            }
+                        }
+                    }
+                    if refusals.is_empty() && unavailable.is_empty() {
+                        state
+                    } else {
+                        vec![ProviderRead::Unverifiable]
+                    }
+                }
+                None => {
+                    unavailable.push("a provider root cannot be derived".to_owned());
+                    vec![ProviderRead::Unverifiable]
+                }
+            }
+        };
+    if !unavailable.is_empty() || !refusals.is_empty() {
+        brokk_bifrost_core::profiling::note_with(|| {
+            format!(
+                "go.provider_state_unverified domain={directory:?} work={work:?} \
+                 unavailable={unavailable:?} refusals={refusals:?} directives={directives:?}"
+            )
+        });
+    }
     Some(DomainEvidence {
         answer: membership_digest(&rows),
         providers,
+        refusals,
     })
 }
 
@@ -592,17 +495,25 @@ fn membership_input(
     })
 }
 
-pub(super) fn record_build_membership(go: &GoAnalyzer, base: Option<[u8; 32]>) {
+/// Reads the selected base profile once and, for a recorder, the membership
+/// of that same profile, so the membership a capture records always belongs
+/// to the profile its caller receives.
+pub(super) fn selected_profile_with_membership(go: &GoAnalyzer) -> Option<[u8; 32]> {
     use brokk_bifrost_analysis::analyzer::workspace_authority::{
         AuthorityInputs, memo_attribution, record_workspace_authority_read,
     };
+    // This read records the attributed "profile" fact (verified again by
+    // `answer` below).
+    let profile = *go.profile_read();
     // Membership is evidence for a recorder only. With none active, the scan
     // has no consumer, so an ordinary profile read stays cheap.
     if !memo_attribution(go).is_recording_authorities() {
-        return;
+        return profile;
     }
+    // With no selected profile there is no membership to read: the profile
+    // fact alone certifies the empty selection, so nothing else is recorded.
+    let base = profile?;
     let read = || {
-        let base = base?;
         let snapshots = go.inner.selected_workspace_snapshots();
         let snapshot = snapshots.get("go")?;
         let domains = selected_domain_keys(go, snapshot, &base)?;
@@ -655,9 +566,13 @@ pub(super) fn record_build_membership(go: &GoAnalyzer, base: Option<[u8; 32]>) {
                     };
                 let evidence = read(&membership);
                 // A memo hit records the provider read again, as it records the
-                // membership read.
+                // membership read, and reports the refusals again: they belong
+                // to this capture, not to the memo's fill.
                 for index in 0..provider_count(&evidence) {
                     read(&|evidence| providers(evidence, index));
+                }
+                if let Some(evidence) = &evidence {
+                    evidence.report_refusals(go, &directory, &work);
                 }
             } else {
                 let evidence = selected_domain_evidence(go, snapshot, &base, &directory, &work);
@@ -673,6 +588,9 @@ pub(super) fn record_build_membership(go: &GoAnalyzer, base: Option<[u8; 32]>) {
                         providers(&evidence, index),
                     );
                 }
+                if let Some(evidence) = &evidence {
+                    evidence.report_refusals(go, &directory, &work);
+                }
             }
         }
         Some(())
@@ -683,6 +601,175 @@ pub(super) fn record_build_membership(go: &GoAnalyzer, base: Option<[u8; 32]>) {
             WorkspaceFactFamily::GoBuildSelection,
             AuthorityInputs::Unnamed,
         );
+    }
+    profile
+}
+
+// The selected configuration files of a snapshot. Every domain's capture and
+// replay reads them, so a request reads them once per snapshot.
+fn selected_configuration_inputs(
+    go: &GoAnalyzer,
+    snapshot: &brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId,
+) -> Option<std::sync::Arc<Vec<(std::path::PathBuf, String)>>> {
+    let memo = go.inner.active_query_request_memo::<GoMembershipMemo>();
+    if let Some(memo) = &memo
+        && let Some(inputs) = memo
+            .configuration
+            .lock()
+            .expect("Go configuration memo poisoned")
+            .get(snapshot)
+    {
+        return Some(std::sync::Arc::clone(inputs));
+    }
+    let inputs = match go
+        .inner
+        .analyzer_store()
+        .go_selected_configuration_inputs(snapshot)
+    {
+        Ok(inputs) => std::sync::Arc::new(inputs),
+        Err(error) => {
+            go.inner.record_store_error(error);
+            return None;
+        }
+    };
+    if let Some(memo) = &memo {
+        memo.configuration_builds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        memo.configuration
+            .lock()
+            .expect("Go configuration memo poisoned")
+            .insert(snapshot.clone(), std::sync::Arc::clone(&inputs));
+    }
+    Some(inputs)
+}
+
+// The local path directives of one domain: the outer `None` is a store failure,
+// the inner `Err` says why the domain's configuration cannot be read or parsed.
+fn domain_local_path_directives(
+    go: &GoAnalyzer,
+    snapshot: &brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId,
+    directory: &str,
+    work: &str,
+) -> Option<Result<Vec<brokk_bifrost_go::package_discovery::GoLocalPathDirective>, String>> {
+    let inputs = selected_configuration_inputs(go, snapshot)?;
+    Some(
+        brokk_bifrost_go::package_discovery::go_domain_local_path_directives(
+            go.inner.project().root(),
+            directory,
+            work,
+            &inputs,
+        ),
+    )
+}
+
+// The packages of every selected domain that a provider read may name. Every
+// provider member of every domain replays against the same inventory, so a
+// request builds it once per snapshot and profile.
+fn selected_provider_inventory(
+    go: &GoAnalyzer,
+    snapshot: &brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId,
+    base: &[u8; 32],
+) -> Option<std::sync::Arc<ProviderInventory>> {
+    let memo = go.inner.active_query_request_memo::<GoMembershipMemo>();
+    let key = (snapshot.clone(), *base);
+    if let Some(memo) = &memo
+        && let Some(inventory) = memo
+            .inventories
+            .lock()
+            .expect("Go provider inventory memo poisoned")
+            .get(&key)
+    {
+        return Some(std::sync::Arc::clone(inventory));
+    }
+    let packages = match go
+        .inner
+        .analyzer_store()
+        .go_selected_provider_packages(snapshot, base)
+    {
+        Ok(packages) => packages,
+        Err(error) => {
+            go.inner.record_store_error(error);
+            return None;
+        }
+    };
+    let inventory = std::sync::Arc::new(ProviderInventory::new(packages));
+    if let Some(memo) = &memo {
+        memo.inventory_builds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        memo.inventories
+            .lock()
+            .expect("Go provider inventory memo poisoned")
+            .insert(key, std::sync::Arc::clone(&inventory));
+    }
+    Some(inventory)
+}
+
+// Whether every local path the domain's selected configuration names still
+// stays in the checkout. A membership recorded before a link replaced a
+// replacement directory names no provider read of that directory, so replay
+// checks the directives again: a directive that is refused or cannot be read
+// is no answer, and the capture that follows records the refusal.
+fn domain_local_paths_hold(
+    go: &GoAnalyzer,
+    snapshot: &brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId,
+    base: &[u8; 32],
+    directory: &str,
+    work: &str,
+) -> bool {
+    let Some(directives) = domain_local_path_directives(go, snapshot, directory, work) else {
+        return false;
+    };
+    // A configuration that cannot be parsed is not an answer about its paths;
+    // its capture already reads as unverifiable.
+    let Ok(directives) = directives else {
+        return true;
+    };
+    let access = provider_access(go, base);
+    directives.iter().all(|directive| {
+        let held = access.check_local_path_directive(directive);
+        if let Err(error) = &held {
+            brokk_bifrost_core::profiling::note_with(|| {
+                format!(
+                    "go.local_path_replay_missed domain={directory:?} work={work:?} \
+                     directive={directive:?} error={error:?}"
+                )
+            });
+        }
+        held.is_ok()
+    })
+}
+
+// The recorded provider names of `member`, read again under the current
+// selected inventory and the profile's host roots. `None` for every refusal and
+// every unreadable input: a replay cannot report either, and a miss makes the
+// consumer capture afresh, which does.
+fn replayed_provider_answer(
+    go: &GoAnalyzer,
+    member: &str,
+    names: &[Box<str>],
+) -> Option<StableDigest> {
+    let base = (*go.profile_read())?;
+    let snapshots =
+        brokk_bifrost_analysis::analyzer::IAnalyzer::request_workspace_snapshots_for_reads(
+            &go.inner,
+        )?;
+    let inventory = selected_provider_inventory(go, snapshots.get("go")?, &base)?;
+    let answer: ProviderAnswer = match member {
+        PROVIDER_STATE_MEMBER => provider_module_trees_answer,
+        PROVIDER_STANDARD_MEMBER => provider_standard_directories_answer,
+        PROVIDER_ROOTS_MEMBER => provider_roots_answer,
+        _ => unreachable!("the caller admits only provider members: {member:?}"),
+    };
+    match answer(&provider_access(go, &base), &inventory, names) {
+        Ok(answer) => Some(answer),
+        Err(error) => {
+            brokk_bifrost_core::profiling::note_with(|| {
+                format!(
+                    "go.provider_replay_missed member={member:?} names={names:?} error={error:?}"
+                )
+            });
+            None
+        }
     }
 }
 
@@ -727,26 +814,26 @@ pub(super) fn answer(
             if name.as_ref() == "domains" =>
         {
             let base = (*go.profile_read())?;
-            let snapshots = go.inner.selected_workspace_snapshots();
+            let snapshots =
+                brokk_bifrost_analysis::analyzer::IAnalyzer::request_workspace_snapshots_for_reads(
+                    &go.inner,
+                )?;
             let domains = selected_domain_keys(go, snapshots.get("go")?, &base)?;
             Some(domain_set_answer(&domains))
         }
         // The state of the directories and module roots a recorded membership
         // read outside the checkout, read again in this analyzer's environment.
+        // A recorded name has no authority of its own: it is checked against the
+        // current inventory and host profile before anything is opened, and a
+        // name that fails is no answer, so the read misses and the capture
+        // that follows reports the refusal.
         (WorkspaceFactFamily::GoBuildSelection, FactSubject::NameGroupMember { names, member })
-            if member.as_ref() == PROVIDER_STATE_MEMBER =>
+            if matches!(
+                member.as_ref(),
+                PROVIDER_STATE_MEMBER | PROVIDER_STANDARD_MEMBER | PROVIDER_ROOTS_MEMBER
+            ) =>
         {
-            provider_module_trees_answer(names)
-        }
-        (WorkspaceFactFamily::GoBuildSelection, FactSubject::NameGroupMember { names, member })
-            if member.as_ref() == PROVIDER_STANDARD_MEMBER =>
-        {
-            provider_standard_directories_answer(names)
-        }
-        (WorkspaceFactFamily::GoBuildSelection, FactSubject::NameGroupMember { names, member })
-            if member.as_ref() == PROVIDER_ROOTS_MEMBER =>
-        {
-            provider_roots_answer(names)
+            replayed_provider_answer(go, member, names)
         }
         (WorkspaceFactFamily::GoBuildSelection, FactSubject::Named { name })
             if name.as_ref() == UNVERIFIABLE_PROVIDERS =>
@@ -755,8 +842,15 @@ pub(super) fn answer(
         }
         (WorkspaceFactFamily::GoBuildSelection, FactSubject::NamedMember { owner, member }) => {
             let base = (*go.profile_read())?;
-            let snapshots = go.inner.selected_workspace_snapshots();
-            selected_domain_membership_answer(go, snapshots.get("go")?, &base, owner, member)
+            let snapshots =
+                brokk_bifrost_analysis::analyzer::IAnalyzer::request_workspace_snapshots_for_reads(
+                    &go.inner,
+                )?;
+            let snapshot = snapshots.get("go")?;
+            if !domain_local_paths_hold(go, snapshot, &base, owner, member) {
+                return None;
+            }
+            selected_domain_membership_answer(go, snapshot, &base, owner, member)
         }
         _ => None,
     }
@@ -1225,87 +1319,76 @@ mod tests {
         }
     }
 
-    /// A module `go list` found outside the checkout (a replace target here, as a
-    /// module cache directory is) is verified by its directory's state.
-    #[test]
-    #[hardwon(
-        "#11607: a module provider's directory was not part of the recorded Go membership's environment"
-    )]
-    fn a_changed_module_provider_directory_refuses_an_export_base() {
-        if !go_is_installed() {
-            return;
-        }
-        let dependency = tempfile::tempdir().unwrap();
+    /// What one capture of the Go build membership reports: the provider
+    /// refusals among its incompleteness, and whether it refused reuse.
+    fn membership_capture(go: &GoAnalyzer) -> (Vec<String>, bool) {
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, QueryReadIncomplete};
+        let (incomplete, reads) = capture_query_reads(go, || {
+            let capture = AnalyzerQueryScope::capturing_read_incompleteness(go);
+            assert!(go.native_context_base_profile().is_some());
+            capture.captured_read_incompleteness()
+        });
+        let refusals = incomplete
+            .iter()
+            .filter_map(|reason| match reason {
+                QueryReadIncomplete::SemanticEvidenceGap(detail)
+                    if detail.starts_with("go provider read refused") =>
+                {
+                    Some(detail.to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        (refusals, reads.reuse_refused())
+    }
+
+    /// A named FIFO that blocks any open for reading that waits for a writer.
+    #[cfg(unix)]
+    fn make_fifo(path: &std::path::Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo {path:?}");
+    }
+
+    /// A directory outside every project that holds a module, with a FIFO
+    /// where `go.sum` would be: the go command never reads a replacement's
+    /// `go.sum`, so only an open by Bifrost could stall on it.
+    fn outside_module() -> tempfile::TempDir {
+        let outside = tempfile::tempdir().unwrap();
         std::fs::write(
-            dependency.path().join("go.mod"),
+            outside.path().join("go.mod"),
             "module example.com/dep\n\ngo 1.23\n",
         )
         .unwrap();
         std::fs::write(
-            dependency.path().join("dep.go"),
+            outside.path().join("dep.go"),
             "package dep\nfunc Run() {}\n",
         )
         .unwrap();
-        let project = InlineTestProject::with_language(Language::Go)
-            .with_git()
-            .file(
-                "go.mod",
-                format!(
-                    "module example.com/repro\n\ngo 1.23\n\nrequire example.com/dep v0.0.0\n\nreplace example.com/dep => {}\n",
-                    dependency.path().display()
-                ),
-            )
-            .file(
-                "main.go",
-                "package repro\nimport \"example.com/dep\"\nfunc Main() { dep.Run() }\n",
-            )
-            .build();
-        let workspace = project.workspace_analyzer(Default::default());
-        let reads = recorded_selection_reads(&workspace);
-        let dependency_directory = dependency.path().to_string_lossy().into_owned();
-        assert!(
-            provider_directories(&reads)
-                .iter()
-                .any(|directory| **directory == *dependency_directory),
-            "the module provider's directory is recorded: {reads:?}"
-        );
-        assert!(export_base_holds(&workspace, &workspace, &reads));
-        std::fs::write(
-            dependency.path().join("dep.go"),
-            "package dep\nimport \"os\"\nfunc Run() { os.Exit(0) }\n",
-        )
-        .unwrap();
-        assert!(!export_base_holds(&workspace, &workspace, &reads));
+        #[cfg(unix)]
+        make_fifo(&outside.path().join("go.sum"));
+        outside
     }
 
-    /// A project that requires `example.com/dep` through a local `replace` outside
-    /// the checkout, importing `import`. The dependency has a root package, a
-    /// subpackage, a header file and a `go.mod`.
-    fn replaced_dependency_project(
-        dependency: &std::path::Path,
-        import: &str,
-        call: &str,
+    /// A project whose root `go.mod` replaces `example.com/dep` with `target`,
+    /// importing it (`imported`) or only `fmt`.
+    fn project_replacing(
+        target: &str,
+        imported: bool,
     ) -> crate::inline_project::BuiltInlineTestProject {
-        std::fs::create_dir_all(dependency.join("sub")).unwrap();
-        std::fs::write(
-            dependency.join("go.mod"),
-            "module example.com/dep\n\ngo 1.23\n",
-        )
-        .unwrap();
-        std::fs::write(dependency.join("dep.go"), "package dep\nfunc Run() {}\n").unwrap();
-        std::fs::write(dependency.join("dep.h"), "#define DEP 1\n").unwrap();
-        std::fs::write(
-            dependency.join("sub/sub.go"),
-            "package sub\nfunc Run() {}\n",
-        )
-        .unwrap();
+        let (import, call) = if imported {
+            ("example.com/dep", "dep.Run()")
+        } else {
+            ("fmt", "fmt.Println()")
+        };
         InlineTestProject::with_language(Language::Go)
             .with_git()
             .file(
                 "go.mod",
                 format!(
-                    "module example.com/repro\n\ngo 1.23\n\nrequire example.com/dep v0.0.0\n\nreplace example.com/dep => {}\n",
-                    dependency.display()
+                    "module example.com/repro\n\ngo 1.23\n\nrequire example.com/dep v0.0.0\n\nreplace example.com/dep => {target}\n"
                 ),
             )
             .file(
@@ -1315,206 +1398,189 @@ mod tests {
             .build()
     }
 
-    /// The module metadata and the non-Go files `go list` reads for a provider
-    /// outside the checkout decide what it selects, so an edit that keeps every
-    /// length and every Go file's bytes must still change the answer.
+    /// A local `replace` is the repository's choice, so one that names a
+    /// directory outside the checkout is refused whether or not a package is
+    /// imported from it, and however the path is spelled. The refusal is
+    /// typed, it refuses reuse, and the capture opens nothing outside: the
+    /// outside directory's `go.sum` is a FIFO that stalls any open waiting for
+    /// a writer. The positive invalidation coverage of provider trees, module
+    /// roots, embed targets, nested modules and links is on the authorized
+    /// roots in `provider_reads`.
     #[test]
     #[hardwon(
-        "#11607: review found a local replacement's go.mod edit left the Go provider-state answer unchanged"
+        "#15530: a local replace outside the checkout was read, certified and reused as a provider root"
     )]
-    fn an_edited_replacement_go_mod_or_header_refuses_an_export_base() {
+    fn a_local_replacement_outside_the_checkout_is_refused_and_never_certified() {
         if !go_is_installed() {
             return;
         }
-        let dependency = tempfile::tempdir().unwrap();
-        let project =
-            replaced_dependency_project(dependency.path(), "example.com/dep", "dep.Run()");
-        let workspace = project.workspace_analyzer(Default::default());
-        let reads = recorded_selection_reads(&workspace);
-        assert!(
-            export_base_holds(&workspace, &workspace, &reads),
-            "{reads:?}"
-        );
-        // The required Go version changes, and no length does.
-        std::fs::write(
-            dependency.path().join("go.mod"),
-            "module example.com/dep\n\ngo 1.24\n",
-        )
-        .unwrap();
-        assert!(!export_base_holds(&workspace, &workspace, &reads));
-        std::fs::write(
-            dependency.path().join("go.mod"),
-            "module example.com/dep\n\ngo 1.23\n",
-        )
-        .unwrap();
-        assert!(export_base_holds(&workspace, &workspace, &reads));
-        // A header the tool reads for build constraints.
-        std::fs::write(dependency.path().join("dep.h"), "#define DEP 2\n").unwrap();
-        assert!(!export_base_holds(&workspace, &workspace, &reads));
+        let outside = outside_module();
+        let absolute = outside.path().to_string_lossy().into_owned();
+        // Enough parents to leave any checkout; the target need not exist.
+        let relative = format!("{}outside", "../".repeat(24));
+        for target in [absolute.as_str(), relative.as_str()] {
+            for imported in [true, false] {
+                let project = project_replacing(target, imported);
+                let workspace = project.workspace_analyzer(Default::default());
+                let go = brokk_bifrost_analysis::analyzer::resolve_analyzer::<GoAnalyzer>(
+                    workspace.analyzer(),
+                )
+                .unwrap();
+                let (refusals, refused) = membership_capture(go);
+                assert!(
+                    refused,
+                    "{target} imported={imported}: reuse must be refused"
+                );
+                assert!(
+                    refusals.iter().any(|detail| {
+                        detail.contains("names a directory outside the checkout")
+                            && detail.contains("go.mod")
+                    }),
+                    "{target} imported={imported}: {refusals:?}"
+                );
+                let reads = recorded_selection_reads(&workspace);
+                assert!(
+                    provider_directories(&reads).is_empty()
+                        && provider_names(&reads, PROVIDER_ROOTS_MEMBER).is_empty(),
+                    "no outside directory or root is recorded: {reads:?}"
+                );
+            }
+        }
     }
 
-    /// With only a subpackage imported, the module's root lies outside every
-    /// recorded package directory.
+    /// A module in `app` replacing `../submod` names a directory the checkout
+    /// contains, so it works, imported or not; the same spelling from the
+    /// checkout root names a sibling checkout.
     #[test]
     #[hardwon(
-        "#11607: review found a local replacement's go.mod edit left the Go provider-state answer unchanged when only a subpackage was imported"
+        "#15530: a replace spelled relative to a module below the checkout root was classified from the wrong base"
     )]
-    fn an_edited_module_root_go_mod_refuses_when_only_a_subpackage_is_imported() {
+    fn a_replacement_in_a_sibling_directory_of_the_checkout_is_not_refused() {
         if !go_is_installed() {
             return;
         }
-        let dependency = tempfile::tempdir().unwrap();
-        let project =
-            replaced_dependency_project(dependency.path(), "example.com/dep/sub", "sub.Run()");
+        for imported in [true, false] {
+            let (import, call) = if imported {
+                ("example.com/sub", "sub.Run()")
+            } else {
+                ("fmt", "fmt.Println()")
+            };
+            let project = InlineTestProject::with_language(Language::Go)
+                .with_git()
+                .file(
+                    "app/go.mod",
+                    "module example.com/app\n\ngo 1.23\n\nrequire example.com/sub v0.0.0\n\nreplace example.com/sub => ../submod\n",
+                )
+                .file(
+                    "app/main.go",
+                    format!("package app\nimport \"{import}\"\nfunc Main() {{ {call} }}\n"),
+                )
+                .file("submod/go.mod", "module example.com/sub\n\ngo 1.23\n")
+                .file("submod/sub.go", "package sub\nfunc Run() {}\n")
+                .build();
+            let workspace = project.workspace_analyzer(Default::default());
+            let go = brokk_bifrost_analysis::analyzer::resolve_analyzer::<GoAnalyzer>(
+                workspace.analyzer(),
+            )
+            .unwrap();
+            let (refusals, refused) = membership_capture(go);
+            assert!(
+                refusals.is_empty() && !refused,
+                "imported={imported}: {refusals:?} refused={refused}"
+            );
+            let reads = recorded_selection_reads(&workspace);
+            assert!(
+                export_base_holds(&workspace, &workspace, &reads),
+                "imported={imported}: {reads:?}"
+            );
+        }
+        // From the checkout root, `../submod` is a sibling of the checkout.
+        let project = project_replacing("../submod", true);
         let workspace = project.workspace_analyzer(Default::default());
-        let reads = recorded_selection_reads(&workspace);
-        let sub = dependency.path().join("sub").to_string_lossy().into_owned();
-        assert!(
-            provider_directories(&reads)
-                .iter()
-                .all(|directory| **directory != *dependency.path().to_string_lossy()),
-            "the module root is not a recorded package directory: {reads:?}"
-        );
-        assert!(
-            provider_directories(&reads)
-                .iter()
-                .any(|directory| **directory == *sub),
-            "{reads:?}"
-        );
-        assert_eq!(
-            provider_names(&reads, PROVIDER_ROOTS_MEMBER),
-            vec![Box::<str>::from(dependency.path().to_string_lossy())],
-            "{reads:?}"
-        );
-        assert!(export_base_holds(&workspace, &workspace, &reads));
-        std::fs::write(
-            dependency.path().join("go.mod"),
-            "module example.com/dep\n\ngo 1.24\n",
-        )
-        .unwrap();
-        assert!(!export_base_holds(&workspace, &workspace, &reads));
-        std::fs::write(
-            dependency.path().join("go.mod"),
-            "module example.com/dep\n\ngo 1.23\n",
-        )
-        .unwrap();
-        assert!(export_base_holds(&workspace, &workspace, &reads));
-        // A go.sum that appears is module metadata too.
-        std::fs::write(dependency.path().join("go.sum"), "").unwrap();
-        assert!(!export_base_holds(&workspace, &workspace, &reads));
+        let go =
+            brokk_bifrost_analysis::analyzer::resolve_analyzer::<GoAnalyzer>(workspace.analyzer())
+                .unwrap();
+        let (refusals, refused) = membership_capture(go);
+        assert!(refused && !refusals.is_empty(), "{refusals:?}");
     }
 
-    /// A package in a local replacement outside the checkout that embeds
-    /// `assets/*`, next to a nested module that the embed cannot reach.
+    /// A membership recorded while an unused replacement directory lay inside
+    /// the checkout names no provider read of it. When that directory later
+    /// becomes a link out of the checkout, with go.mod and every stored row
+    /// unchanged, replay must miss, and a fresh capture reports the refusal.
+    #[cfg(unix)]
     #[test]
     #[hardwon(
-        "#11607: review found an embed target in a dependency subdirectory left the Go provider-state answer unchanged"
+        "#15530: a recorded membership replayed after an unused in-checkout replacement became a link out of the checkout"
     )]
-    fn an_embed_target_in_a_dependency_subdirectory_refuses_an_export_base() {
+    fn a_replacement_that_becomes_a_link_out_misses_on_replay_and_is_refused_on_capture() {
         if !go_is_installed() {
             return;
         }
-        let dependency = tempfile::tempdir().unwrap();
-        let root = dependency.path();
-        std::fs::create_dir_all(root.join("assets")).unwrap();
-        std::fs::create_dir_all(root.join("nested")).unwrap();
-        std::fs::write(root.join("go.mod"), "module example.com/dep\n\ngo 1.23\n").unwrap();
-        std::fs::write(
-            root.join("dep.go"),
-            "package dep\nimport \"embed\"\n//go:embed assets/*\nvar Assets embed.FS\n",
-        )
-        .unwrap();
-        std::fs::write(root.join("assets/a.txt"), "a\n").unwrap();
-        std::fs::write(
-            root.join("nested/go.mod"),
-            "module example.com/dep/nested\n\ngo 1.23\n",
-        )
-        .unwrap();
-        std::fs::write(root.join("nested/inner.txt"), "one\n").unwrap();
+        let outside = outside_module();
         let project = InlineTestProject::with_language(Language::Go)
             .with_git()
             .file(
-                "go.mod",
-                format!(
-                    "module example.com/repro\n\ngo 1.23\n\nrequire example.com/dep v0.0.0\n\nreplace example.com/dep => {}\n",
-                    root.display()
-                ),
+                "app/go.mod",
+                "module example.com/app\n\ngo 1.23\n\nrequire example.com/sub v0.0.0\n\nreplace example.com/sub => ../submod\n",
             )
             .file(
-                "main.go",
-                "package repro\nimport \"example.com/dep\"\nfunc Main() { _ = dep.Assets }\n",
+                "app/main.go",
+                "package app\nimport \"fmt\"\nfunc Main() { fmt.Println() }\n",
             )
+            .file("submod/go.mod", "module example.com/sub\n\ngo 1.23\n")
+            .file("submod/sub.go", "package sub\n")
             .build();
         let workspace = project.workspace_analyzer(Default::default());
-        let reads = recorded_selection_reads(&workspace);
-        assert_eq!(
-            provider_names(&reads, PROVIDER_STATE_MEMBER),
-            vec![Box::<str>::from(root.to_string_lossy())],
-            "{reads:?}"
+        let go =
+            brokk_bifrost_analysis::analyzer::resolve_analyzer::<GoAnalyzer>(workspace.analyzer())
+                .unwrap();
+        assert_eq!(membership_capture(go), (Vec::new(), false));
+        // Replay runs inside a request scope over the head's snapshots. The
+        // tree-pinned rows say nothing of what lies at `submod` on disk.
+        let evaluation = std::sync::Arc::new(
+            brokk_bifrost_core::analyzer::carried_context::EvaluationExecution::default(),
         );
+        let _installed = evaluation.install();
+        let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(go);
+        let replay = || {
+            answer(
+                go,
+                WorkspaceFactFamily::GoBuildSelection,
+                Language::Go,
+                &FactSubject::NamedMember {
+                    owner: "app".into(),
+                    member: "".into(),
+                },
+            )
+        };
+        assert!(replay().is_some(), "control: the clean membership replays");
+
+        let submod = go.project().root().join("submod");
+        std::fs::remove_dir_all(&submod).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &submod).unwrap();
+        assert_eq!(replay(), None, "the old receipt must miss");
+        let (refusals, refused) = membership_capture(go);
+        assert!(refused, "{refusals:?}");
         assert!(
-            export_base_holds(&workspace, &workspace, &reads),
-            "{reads:?}"
+            refusals
+                .iter()
+                .any(|detail| detail.contains("submod") || detail.contains("resolves outside")),
+            "{refusals:?}"
         );
-
-        // A new file the pattern matches.
-        std::fs::write(root.join("assets/b.txt"), "b\n").unwrap();
-        assert!(!export_base_holds(&workspace, &workspace, &reads));
-        std::fs::remove_file(root.join("assets/b.txt")).unwrap();
-        assert!(export_base_holds(&workspace, &workspace, &reads));
-        // The only match removed: the tool reports the pattern as an error.
-        std::fs::remove_file(root.join("assets/a.txt")).unwrap();
-        assert!(!export_base_holds(&workspace, &workspace, &reads));
-        std::fs::write(root.join("assets/a.txt"), "a\n").unwrap();
-        assert!(export_base_holds(&workspace, &workspace, &reads));
-        // An empty directory matched by the pattern: the tool reports that it
-        // contains no embeddable files (review of #11607).
-        std::fs::create_dir(root.join("assets/empty")).unwrap();
-        assert!(!export_base_holds(&workspace, &workspace, &reads));
-        std::fs::remove_dir(root.join("assets/empty")).unwrap();
-        assert!(export_base_holds(&workspace, &workspace, &reads));
-
-        // A nested module is a different module: the embed cannot cross into
-        // it, so its files are not read. Its boundary is.
-        std::fs::write(root.join("nested/inner.txt"), "two\n").unwrap();
-        std::fs::write(root.join("nested/more.txt"), "more\n").unwrap();
-        std::fs::write(
-            root.join("nested/go.mod"),
-            "module example.com/dep/nested\n\ngo 1.24\n",
-        )
-        .unwrap();
-        assert!(export_base_holds(&workspace, &workspace, &reads));
-        std::fs::remove_file(root.join("nested/go.mod")).unwrap();
-        assert!(!export_base_holds(&workspace, &workspace, &reads));
     }
 
-    /// Module graph loading reads the go.mod of a replacement target whose
-    /// packages nothing imports, and its requirements can raise the version
-    /// selected for a module that is imported. Nothing in the checkout pins
-    /// that file.
+    /// Replaying the provider member reads of a request builds the selected
+    /// inventory once per snapshot and profile.
     #[test]
-    #[hardwon("#11607: review found an unused local replacement's go.mod was not a recorded input")]
-    fn an_edited_unused_replacement_go_mod_refuses_an_export_base() {
+    fn provider_replays_of_a_request_share_one_selected_inventory() {
+        use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
         if !go_is_installed() {
             return;
         }
-        let dependency = tempfile::tempdir().unwrap();
-        let elsewhere = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dependency.path().join("go.mod"),
-            "module example.com/dep\n\ngo 1.23\n",
-        )
-        .unwrap();
-        std::fs::write(dependency.path().join("dep.go"), "package dep\n").unwrap();
         let project = InlineTestProject::with_language(Language::Go)
             .with_git()
-            .file(
-                "go.mod",
-                format!(
-                    "module example.com/repro\n\ngo 1.23\n\nrequire example.com/dep v0.0.0\n\nreplace example.com/dep => {}\n",
-                    dependency.path().display()
-                ),
-            )
+            .file("go.mod", "module example.com/repro\n\ngo 1.23\n")
             .file(
                 "main.go",
                 "package repro\nimport \"fmt\"\nfunc Main() { fmt.Println() }\n",
@@ -1522,44 +1588,339 @@ mod tests {
             .build();
         let workspace = project.workspace_analyzer(Default::default());
         let reads = recorded_selection_reads(&workspace);
-        assert!(
-            provider_directories(&reads).is_empty(),
-            "no module package is imported: {reads:?}"
+        let go =
+            brokk_bifrost_analysis::analyzer::resolve_analyzer::<GoAnalyzer>(workspace.analyzer())
+                .unwrap();
+        let evaluation = std::sync::Arc::new(
+            brokk_bifrost_core::analyzer::carried_context::EvaluationExecution::default(),
         );
-        assert!(
-            provider_names(&reads, PROVIDER_ROOTS_MEMBER)
-                .iter()
-                .any(|root| **root == *dependency.path().to_string_lossy()),
-            "the replacement's directory is a recorded root: {reads:?}"
-        );
-        assert!(
-            export_base_holds(&workspace, &workspace, &reads),
-            "{reads:?}"
-        );
+        let _installed = evaluation.install();
+        let _scope = AnalyzerQueryScope::new(go);
+        let memo = go
+            .inner
+            .active_query_request_memo::<GoMembershipMemo>()
+            .expect("a request memo");
+        let builds = || {
+            memo.inventory_builds
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let before = builds();
+        for _ in 0..2 {
+            for member in [PROVIDER_STANDARD_MEMBER, PROVIDER_ROOTS_MEMBER] {
+                let names = provider_names(&reads, member);
+                assert!(
+                    answer(
+                        go,
+                        WorkspaceFactFamily::GoBuildSelection,
+                        Language::Go,
+                        &FactSubject::name_group_member(names, member.into()),
+                    )
+                    .is_some(),
+                    "{member}"
+                );
+            }
+        }
+        assert_eq!(builds(), before + 1, "four replays share one inventory");
+        // Another profile is another inventory.
+        let snapshots = go.inner.selected_workspace_snapshots();
+        let snapshot = &snapshots["go"];
+        selected_provider_inventory(go, snapshot, &[9; 32]).unwrap();
+        selected_provider_inventory(go, snapshot, &[9; 32]).unwrap();
+        assert_eq!(builds(), before + 2);
+    }
 
-        // An edit outside the replacement, and to a file of its that no
-        // selected package reads, leaves the base reused.
-        std::fs::write(elsewhere.path().join("unrelated.go"), "package other\n").unwrap();
-        std::fs::write(
-            dependency.path().join("dep.go"),
-            "package dep\nfunc Edited() {}\n",
-        )
-        .unwrap();
-        assert!(export_base_holds(&workspace, &workspace, &reads));
+    /// Every domain's capture and replay needs the selected configuration
+    /// files, and only those: a request reads them once per snapshot and never
+    /// the Go source rows.
+    #[test]
+    fn the_selected_configuration_is_read_once_per_request_and_holds_no_sources() {
+        use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
+        let project = InlineTestProject::with_language(Language::Go)
+            .with_git()
+            .file("go.mod", "module example.com/repro\n\ngo 1.23\n")
+            .file("go.work", "go 1.23\n\nuse .\n")
+            .file("main.go", "package repro\nfunc Main() {}\n")
+            .file("sub/other.go", "package sub\n")
+            .build();
+        let workspace = project.workspace_analyzer(Default::default());
+        let go =
+            brokk_bifrost_analysis::analyzer::resolve_analyzer::<GoAnalyzer>(workspace.analyzer())
+                .unwrap();
+        let snapshots = go.inner.selected_workspace_snapshots();
+        let snapshot = &snapshots["go"];
+        let stored = go
+            .inner
+            .analyzer_store()
+            .go_selected_configuration_inputs(snapshot)
+            .unwrap();
+        let paths = stored
+            .iter()
+            .map(|(path, _)| path.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(paths, ["go.mod", "go.work"], "{paths:?}");
+        assert!(stored.iter().all(|(_, source)| !source.is_empty()));
 
-        // The requirement can select a different version of another module.
-        std::fs::write(
-            dependency.path().join("go.mod"),
-            "module example.com/dep\n\ngo 1.23\n\nrequire example.com/other v1.2.0\n",
-        )
-        .unwrap();
-        assert!(!export_base_holds(&workspace, &workspace, &reads));
-        std::fs::write(
-            dependency.path().join("go.mod"),
-            "module example.com/dep\n\ngo 1.23\n",
-        )
-        .unwrap();
-        assert!(export_base_holds(&workspace, &workspace, &reads));
+        let evaluation = std::sync::Arc::new(
+            brokk_bifrost_core::analyzer::carried_context::EvaluationExecution::default(),
+        );
+        let _installed = evaluation.install();
+        let _scope = AnalyzerQueryScope::new(go);
+        let memo = go
+            .inner
+            .active_query_request_memo::<GoMembershipMemo>()
+            .expect("a request memo");
+        let builds = || {
+            memo.configuration_builds
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let before = builds();
+        for (directory, work) in [("", ""), ("", "go.work"), ("", "go.work")] {
+            domain_local_path_directives(go, snapshot, directory, work)
+                .unwrap()
+                .ok();
+        }
+        assert_eq!(builds(), before + 1, "three domains share one read");
+        assert_eq!(
+            *selected_configuration_inputs(go, snapshot).unwrap(),
+            stored
+        );
+        assert_eq!(builds(), before + 1);
+    }
+
+    /// A go.work names its members, and cmd/go reads every one of them, so a
+    /// `use` or `replace` beyond the checkout is refused for a go.work domain
+    /// as for any other. Without the refusal the domain's constant
+    /// "unverifiable" read would let the same tree reuse its result.
+    #[test]
+    #[hardwon(
+        "#15530: a go.work use or replace outside the checkout was not refused, only marked unverifiable"
+    )]
+    fn a_go_work_naming_a_directory_outside_the_checkout_is_refused() {
+        if !go_is_installed() {
+            return;
+        }
+        let relative = format!("{}outside", "../".repeat(24));
+        for (go_work, directive) in [
+            (format!("go 1.23\n\nuse .\nuse {relative}\n"), "use"),
+            (
+                format!("go 1.23\n\nuse .\nreplace example.com/dep => {relative}\n"),
+                "replace",
+            ),
+        ] {
+            let project = InlineTestProject::with_language(Language::Go)
+                .with_git()
+                .file("go.mod", "module example.com/repro\n\ngo 1.23\n")
+                .file("go.work", go_work)
+                .file(
+                    "main.go",
+                    "package repro\nimport \"fmt\"\nfunc Main() { fmt.Println() }\n",
+                )
+                .build();
+            let workspace = project.workspace_analyzer(Default::default());
+            let go = brokk_bifrost_analysis::analyzer::resolve_analyzer::<GoAnalyzer>(
+                workspace.analyzer(),
+            )
+            .unwrap();
+            let (refusals, refused) = membership_capture(go);
+            assert!(refused, "{directive}: reuse must be refused");
+            assert!(
+                refusals.iter().any(|detail| detail.contains(directive)
+                    && detail.contains("go.work")
+                    && detail.contains("names a directory outside the checkout")),
+                "{directive}: {refusals:?}"
+            );
+        }
+    }
+
+    /// A go.work member that is a link inside the checkout to a directory
+    /// whose go.mod replaces a module with a directory beyond the checkout.
+    /// The selected configuration holds that go.mod under the link's target,
+    /// so the `use` member itself must carry the check: capture refuses reuse
+    /// and a membership recorded before the link existed misses on replay.
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#15530: an outside replace in the go.mod of a go.work member reached through a link was never checked"
+    )]
+    fn a_workspace_member_link_to_an_outside_replace_is_refused_and_misses_on_replay() {
+        use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
+        if !go_is_installed() {
+            return;
+        }
+        let project = InlineTestProject::with_language(Language::Go)
+            .with_git()
+            .file("go.work", "go 1.23\n\nuse ./a\nuse ./alias\n")
+            .file("a/go.mod", "module example.com/a\n\ngo 1.23\n")
+            .file("a/a.go", "package a\n")
+            .file("alias/.keep", "")
+            .file(
+                "real_dir/go.mod",
+                "module example.com/real\n\ngo 1.23\n\nreplace example.com/ext => ../../outside\n",
+            )
+            .file("real_dir/real.go", "package real\n")
+            .build();
+        let workspace = project.workspace_analyzer(Default::default());
+        let go =
+            brokk_bifrost_analysis::analyzer::resolve_analyzer::<GoAnalyzer>(workspace.analyzer())
+                .unwrap();
+        let go_work = |detail: &String| detail.contains("go.work \"go.work\"");
+        // The linked directory is its own domain, which refuses; the go.work
+        // domain is clean while `alias` is an empty directory.
+        let (refusals, _) = membership_capture(go);
+        assert!(!refusals.iter().any(go_work), "control: {refusals:?}");
+        let evaluation = std::sync::Arc::new(
+            brokk_bifrost_core::analyzer::carried_context::EvaluationExecution::default(),
+        );
+        let _installed = evaluation.install();
+        let _scope = AnalyzerQueryScope::new(go);
+        let replay = || {
+            answer(
+                go,
+                WorkspaceFactFamily::GoBuildSelection,
+                Language::Go,
+                &FactSubject::NamedMember {
+                    owner: "".into(),
+                    member: "go.work".into(),
+                },
+            )
+        };
+        assert!(replay().is_some(), "control: the clean membership replays");
+
+        let alias = go.project().root().join("alias");
+        std::fs::remove_dir_all(&alias).unwrap();
+        std::os::unix::fs::symlink("real_dir", &alias).unwrap();
+        assert_eq!(replay(), None, "the old receipt must miss");
+        let (refusals, refused) = membership_capture(go);
+        assert!(refused, "{refusals:?}");
+        assert!(
+            refusals.iter().any(|detail| go_work(detail)
+                && detail.contains("names a directory outside the checkout")),
+            "{refusals:?}"
+        );
+    }
+
+    /// The membership is memoized for a request, and the memo records the
+    /// certificate of each domain, not the incompleteness and the refusal of
+    /// reuse: every caller of a refused domain reports both, the second one
+    /// as much as the one that filled the memo.
+    #[test]
+    #[hardwon(
+        "#15530: a memo hit on a refused provider read reported no gap and left the result reusable"
+    )]
+    fn a_memo_hit_on_a_refused_domain_still_reports_the_refusal() {
+        use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_core::analyzer::carried_context::EvaluationExecution;
+        if !go_is_installed() {
+            return;
+        }
+        let outside = outside_module();
+        let project = project_replacing(&outside.path().to_string_lossy(), false);
+        let workspace = project.workspace_analyzer(Default::default());
+        let go =
+            brokk_bifrost_analysis::analyzer::resolve_analyzer::<GoAnalyzer>(workspace.analyzer())
+                .unwrap();
+        let evaluation = std::sync::Arc::new(EvaluationExecution::default());
+        let _installed = evaluation.install();
+        let _scope = AnalyzerQueryScope::new(go);
+        let scans = go.membership_scan_count_for_test();
+        let first = membership_capture(go);
+        let filled = go.membership_scan_count_for_test();
+        assert!(filled > scans, "the first caller fills the memo");
+        let second = membership_capture(go);
+        assert_eq!(
+            go.membership_scan_count_for_test(),
+            filled,
+            "the second caller is a memo hit"
+        );
+        assert!(first.1 && !first.0.is_empty(), "{first:?}");
+        assert_eq!(first, second);
+    }
+
+    /// A recorded provider name group has no authority of its own. Replay
+    /// answers none for a name that the current inventory does not list or no
+    /// authority contains, without opening it, so the read misses and the
+    /// capture that follows reports the refusal. The directory named here
+    /// holds FIFOs where a blocking open would wait forever.
+    #[test]
+    #[hardwon(
+        "#15530: replaying a recorded provider name group hashed whatever path the name spelled"
+    )]
+    fn forged_provider_names_have_no_replay_answer() {
+        if !go_is_installed() {
+            return;
+        }
+        let outside = outside_module();
+        let project = InlineTestProject::with_language(Language::Go)
+            .with_git()
+            .file("go.mod", "module example.com/repro\n\ngo 1.23\n")
+            .file(
+                "main.go",
+                "package repro\nimport \"fmt\"\nfunc Main() { fmt.Println() }\n",
+            )
+            .build();
+        let workspace = project.workspace_analyzer(Default::default());
+        let reads = recorded_selection_reads(&workspace);
+        let go =
+            brokk_bifrost_analysis::analyzer::resolve_analyzer::<GoAnalyzer>(workspace.analyzer())
+                .unwrap();
+        // Replay runs inside a request scope over the head's snapshots.
+        let evaluation = std::sync::Arc::new(
+            brokk_bifrost_core::analyzer::carried_context::EvaluationExecution::default(),
+        );
+        let _installed = evaluation.install();
+        let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(go);
+        let replay = |member: &str, names: Vec<Box<str>>| {
+            answer(
+                go,
+                WorkspaceFactFamily::GoBuildSelection,
+                Language::Go,
+                &FactSubject::name_group_member(names, member.into()),
+            )
+        };
+        // Control: the names `go list` recorded replay in this harness.
+        for member in [PROVIDER_STANDARD_MEMBER, PROVIDER_ROOTS_MEMBER] {
+            let recorded = provider_names(&reads, member);
+            assert!(!recorded.is_empty(), "{member}: {reads:?}");
+            assert!(
+                replay(member, recorded.clone()).is_some(),
+                "{member} {recorded:?}"
+            );
+        }
+        let checkout = go.project().root().to_string_lossy().into_owned();
+        let recorded_standard = provider_names(&reads, PROVIDER_STANDARD_MEMBER);
+        let recorded_root = provider_names(&reads, PROVIDER_ROOTS_MEMBER);
+        for member in [
+            PROVIDER_STATE_MEMBER,
+            PROVIDER_STANDARD_MEMBER,
+            PROVIDER_ROOTS_MEMBER,
+        ] {
+            for name in [
+                outside.path().to_string_lossy().into_owned(),
+                outside.path().join("sub").to_string_lossy().into_owned(),
+                checkout.clone(),
+                format!("{checkout}/target.go"),
+                "relative/provider".to_owned(),
+                String::new(),
+                // Under an authority, but no package of the inventory.
+                format!("{}/not-a-package", recorded_root[0]),
+                format!("{}/../fmt", recorded_standard[0]),
+            ] {
+                assert_eq!(
+                    replay(member, vec![name.clone().into()]),
+                    None,
+                    "{member} {name:?}"
+                );
+            }
+        }
+        // Names of other members are not names of this one.
+        assert_eq!(
+            replay(PROVIDER_STATE_MEMBER, recorded_standard.clone()),
+            None
+        );
+        assert_eq!(
+            replay(PROVIDER_STANDARD_MEMBER, recorded_root.clone()),
+            None
+        );
     }
 
     /// In workspace mode cmd/go does not require go.sum entries for the go.mod
@@ -1725,7 +2086,7 @@ mod tests {
     fn workspace_authorities_repeat_the_same_snapshot_answers() {
         let project = fixture("package repro\ntype Other interface { Missing() }\n");
         let go = GoAnalyzer::new(project.project_dyn());
-        go.selection_error_write().clear();
+        go.set_selection_error(String::new());
         for (family, subject) in questions() {
             let first = answer(&go, family, Language::Go, &subject).expect("Go fact answer");
             assert_eq!(
@@ -1746,14 +2107,14 @@ mod tests {
     fn a_comment_above_declarations_preserves_workspace_authority_answers() {
         let project = fixture("package repro\ntype Other interface { Missing() }\n");
         let base = GoAnalyzer::new(project.project_dyn());
-        base.selection_error_write().clear();
+        base.set_selection_error(String::new());
         let before = questions()
             .into_iter()
             .map(|(family, subject)| answer(&base, family, Language::Go, &subject))
             .collect::<Vec<_>>();
         project.file("other.go").write("// comment before the first declaration\npackage repro\ntype Other interface { Missing() }\n").unwrap();
         let head = GoAnalyzer::new(project.project_dyn());
-        head.selection_error_write().clear();
+        head.set_selection_error(String::new());
         let after = questions()
             .into_iter()
             .map(|(family, subject)| answer(&head, family, Language::Go, &subject))
@@ -1896,7 +2257,7 @@ mod tests {
     fn selected_build_state_changes_its_own_named_answers() {
         let project = fixture("package repro\n");
         let go = GoAnalyzer::new(project.project_dyn());
-        go.selection_error_write().clear();
+        go.set_selection_error(String::new());
         let profile = FactSubject::Named {
             name: "profile".into(),
         };
@@ -1917,8 +2278,8 @@ mod tests {
             &error,
         )
         .unwrap();
-        *go.profile_write() = Some([41; 32]);
-        *go.selection_error_write() = "selected build refused".into();
+        go.set_profile(Some([41; 32]));
+        go.set_selection_error("selected build refused".into());
         assert_ne!(
             Some(before_profile),
             answer(
@@ -1944,14 +2305,50 @@ mod tests {
     }
 
     #[test]
+    fn build_membership_is_unnamed_only_when_a_selected_profile_cannot_be_read() {
+        let project = fixture("package repro\n");
+        let workspace = project.workspace_analyzer(Default::default());
+        let go =
+            brokk_bifrost_analysis::analyzer::resolve_analyzer::<GoAnalyzer>(workspace.analyzer())
+                .unwrap();
+        let base = go
+            .native_context_base_profile()
+            .expect("a selected Go profile");
+        let unattributed = |go: &GoAnalyzer| {
+            capture_query_reads(go, || selected_profile_with_membership(go))
+                .1
+                .unattributed_reads()
+        };
+        assert_eq!(unattributed(go), 0);
+        // No selected profile: the attributed profile fact certifies it.
+        go.set_profile(None);
+        assert_eq!(unattributed(go), 0);
+        // A selected profile whose membership the store cannot read. A missing
+        // Go snapshot reaches the same unnamed fallback; every GoAnalyzer a
+        // unit test can build selects one.
+        go.set_profile(Some(base));
+        workspace
+            .store()
+            .unwrap()
+            .conn
+            .execute(|conn| {
+                let _fixture =
+                    brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(conn);
+                conn.execute_batch("DROP TABLE go_context_selections")
+            })
+            .unwrap();
+        assert!(unattributed(go) > 0);
+    }
+
+    #[test]
     #[hardwon(
         "#2445: cloning Go build-selection memos recorded answers during recording-view construction"
     )]
     fn copying_an_analyzer_does_not_consult_build_selection() {
         let project = fixture("package repro\n");
         let go = GoAnalyzer::new(project.project_dyn());
-        *go.profile_write() = Some([41; 32]);
-        *go.selection_error_write() = "selected build refused".into();
+        go.set_profile(Some([41; 32]));
+        go.set_selection_error("selected build refused".into());
         let ((cloned, rebound), reads) = capture_query_reads(&go, || {
             (go.clone(), go.clone_with_project(project.project_dyn()))
         });
@@ -1960,8 +2357,8 @@ mod tests {
         for copy in [cloned, rebound] {
             assert_eq!(*copy.profile_read(), Some([41; 32]));
             assert_eq!(&*copy.selection_error_read(), "selected build refused");
-            *copy.profile_write() = Some([42; 32]);
-            *copy.selection_error_write() = "copy selection changed".into();
+            copy.set_profile(Some([42; 32]));
+            copy.set_selection_error("copy selection changed".into());
             assert_eq!(*go.profile_read(), Some([41; 32]));
             assert_eq!(&*go.selection_error_read(), "selected build refused");
         }

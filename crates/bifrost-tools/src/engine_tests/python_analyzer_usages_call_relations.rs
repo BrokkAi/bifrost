@@ -83,6 +83,7 @@ mod python_extraction_tests {
         assert_eq!(
             lookup.boundaries,
             vec![CallDispatchBoundaryKind::External {
+            from_import_boundary: true,
                 callee_text: Some("subprocess.run".into()),
                 normalized_static_owner: None,
                 // Runtime admission carries the selected external identity (step 1b).

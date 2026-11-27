@@ -39,6 +39,7 @@ pub(crate) mod source_properties;
 pub mod structural;
 pub mod syntax;
 pub mod test_detection;
+pub mod version;
 
 mod knowledge;
 pub use knowledge::GoKnowledge;

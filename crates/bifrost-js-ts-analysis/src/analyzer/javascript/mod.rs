@@ -615,6 +615,7 @@ impl CodeUnitIndex for JavascriptAnalyzer {
     delegate_inner_methods! {
         fn owns_source_file(&self, file: &ProjectFile) -> bool;
         fn indexed_source_files(&self) -> brokk_bifrost_analysis::analyzer::QueryBatch<ProjectFile>;
+        fn known_refused_sources(&self) -> Vec<(Language, brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedFile)>;
     }
 
     delegate_inner_methods! {

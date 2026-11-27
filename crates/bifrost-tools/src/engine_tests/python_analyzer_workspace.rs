@@ -295,6 +295,7 @@ mod python_extraction_tests {
         let workspace = project.workspace_analyzer(config.clone());
         let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
         let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
@@ -411,6 +412,7 @@ mod python_extraction_tests {
         let workspace = project.workspace_analyzer(config.clone());
         let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
         let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),

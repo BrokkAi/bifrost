@@ -254,6 +254,7 @@ fn override_claim_binding_and_external_continuations() {
         ] {
             let complete = completeness == EvidenceCompleteness::Complete;
             let mut boundaries = vec![DispatchBoundary {
+                from_import_boundary: false,
                 kind: kind.clone(),
                 external_callee_identity: None,
                 exact_external_target: None,

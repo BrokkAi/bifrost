@@ -7,6 +7,9 @@
 //! a long transaction or workspace lock.
 
 use brokk_bifrost_rust::cfg::RustMacroDefinitionOutcome;
+use brokk_bifrost_store_api::selection::run_selected_resolution_legacy;
+
+pub use rust_crate_rows::RustAbsoluteRoot;
 
 mod services;
 pub(in crate::analyzer::store) use services::{
@@ -18,8 +21,9 @@ pub(in crate::analyzer::store) mod python_models;
 pub use services::UnrecordedSelectedServices;
 pub use services::{
     ConfigurationCertificate, ModelRuntimeBases, SelectedAnalyzerServices,
-    SelectedExternalBindingRead, SelectedExternalBindingRequest, SelectedMacroFrontierReads,
-    SelectedModelAuthority, SelectedSourceFileCertificate,
+    SelectedClassificationModels, SelectedExternalBindingRead, SelectedExternalBindingRequest,
+    SelectedMacroFrontierReads, SelectedModelAuthority, SelectedSourceFileCertificate,
+    SelectedSourceMembershipRecord, SelectedSourceMembershipRecording,
 };
 
 #[doc(hidden)]
@@ -236,6 +240,8 @@ pub(crate) use reverse_candidates::{REVERSE_LOOKUP_IDENTITY_ARM_SQL, reverse_can
 pub mod rust_crate_rows;
 #[doc(hidden)]
 pub mod rust_demand;
+#[cfg(any(test, feature = "test-support"))]
+mod rust_request_path_equivalence;
 use demand::ClosedForwardSource;
 use demand::ClosedRelations;
 use demand::DemandProvider;
@@ -422,6 +428,7 @@ use super::resolution_selection::SelectedResolutionOverlayMask;
 use super::resolution_selection::SelectedResolutionRevalidationOutcome;
 use super::resolution_selection::SelectedResolutionStale;
 use super::resolution_selection::SelectedResolutionUnavailable;
+use super::resolution_selection::validate_selection_input;
 
 use super::resolution_typed::SelectedResolutionTypedSource;
 
@@ -878,6 +885,9 @@ pub struct SelectedResolutionOperationInput<'project, 'selection> {
     overlay_masks: &'selection [SelectedResolutionOverlayMask],
     content_mounts: Vec<SelectedResolutionContentMountRequest>,
     explicit_model_authority: Option<Option<Arc<dyn SelectedModelAuthority + Send + Sync>>>,
+    classification_models: Option<SelectedClassificationModels>,
+    hierarchy_crosswalks: Option<Arc<dyn native_units::HierarchyCrosswalkShare + 'project>>,
+    point_reads: Option<Arc<dyn PointReadShare + 'project>>,
 }
 
 /// A worker recreates exactly the enclosing query's authority inputs.
@@ -898,6 +908,9 @@ pub struct CapturedSelectedResolutionInput<'project> {
     overlay_masks: Vec<SelectedResolutionOverlayMask>,
     content_mounts: Vec<SelectedResolutionContentMountRequest>,
     explicit_model_authority: Option<Option<Arc<dyn SelectedModelAuthority + Send + Sync>>>,
+    classification_models: Option<SelectedClassificationModels>,
+    hierarchy_crosswalks: Option<Arc<dyn native_units::HierarchyCrosswalkShare + 'project>>,
+    point_reads: Option<Arc<dyn PointReadShare + 'project>>,
 }
 
 impl<'project> CapturedSelectedResolutionInput<'project> {
@@ -916,6 +929,9 @@ impl<'project> CapturedSelectedResolutionInput<'project> {
             overlay_masks: input.overlay_masks.to_vec(),
             content_mounts: input.content_mounts.clone(),
             explicit_model_authority: input.explicit_model_authority.clone(),
+            classification_models: input.classification_models.clone(),
+            hierarchy_crosswalks: input.hierarchy_crosswalks.clone(),
+            point_reads: input.point_reads.clone(),
         }
     }
 
@@ -934,6 +950,9 @@ impl<'project> CapturedSelectedResolutionInput<'project> {
             overlay_masks: &self.overlay_masks,
             content_mounts: self.content_mounts.clone(),
             explicit_model_authority: self.explicit_model_authority.clone(),
+            classification_models: self.classification_models.clone(),
+            hierarchy_crosswalks: self.hierarchy_crosswalks.clone(),
+            point_reads: self.point_reads.clone(),
         }
     }
 }
@@ -960,7 +979,29 @@ impl<'project, 'selection> SelectedResolutionOperationInput<'project, 'selection
             overlay_masks,
             content_mounts: Vec::new(),
             explicit_model_authority: None,
+            classification_models: None,
+            hierarchy_crosswalks: None,
+            point_reads: None,
         }
+    }
+
+    /// Share pure persisted point reads with the other operations of this
+    /// outer request. Without a share, each operation reads its own.
+    #[doc(hidden)]
+    pub fn with_point_reads(mut self, share: Arc<dyn PointReadShare + 'project>) -> Self {
+        self.point_reads = Some(share);
+        self
+    }
+
+    /// Share hierarchy crosswalks with the other operations of this outer
+    /// request. Without a share, each operation builds its own.
+    #[doc(hidden)]
+    pub fn with_hierarchy_crosswalks(
+        mut self,
+        share: Arc<dyn native_units::HierarchyCrosswalkShare + 'project>,
+    ) -> Self {
+        self.hierarchy_crosswalks = Some(share);
+        self
     }
 
     /// Supply read attribution without declaration or model authority. Rust
@@ -1006,6 +1047,17 @@ impl<'project, 'selection> SelectedResolutionOperationInput<'project, 'selection
         self
     }
 
+    /// The pack models of the analyzer that owns this query, for root
+    /// classification only. A language analyzer nested in a workspace cannot
+    /// see them through its own services. Captures `Active` or `Absent`
+    /// explicitly so a request's pinned absence is preserved and records the
+    /// outer analyzer's host-bound no-model digest.
+    #[doc(hidden)]
+    pub fn with_classification_models(mut self, models: SelectedClassificationModels) -> Self {
+        self.classification_models = Some(models);
+        self
+    }
+
     #[doc(hidden)]
     pub fn with_model_authority(
         mut self,
@@ -1020,105 +1072,13 @@ impl<'project, 'selection> SelectedResolutionOperationInput<'project, 'selection
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
-pub enum SelectedResolutionFallbackReason {
-    Unavailable(SelectedResolutionUnavailable),
-    Stale(SelectedResolutionStale),
-}
+pub use super::resolution_selection::SelectedResolutionFallbackReason;
 
-#[doc(hidden)]
-#[cfg_attr(any(test, feature = "test-support"), derive(Debug))]
-pub enum SelectedResolutionOperationOutcome<T> {
-    Native(T),
-    Unavailable(SelectedResolutionUnavailable),
-    Stale(SelectedResolutionStale),
-    Cancelled(ResolutionCompletion),
-}
-
-#[doc(hidden)]
-pub enum SelectedResolutionOperationResult<T> {
-    Native(T),
-    Legacy {
-        value: T,
-        reason: SelectedResolutionFallbackReason,
-    },
-    Cancelled(ResolutionCompletion),
-}
-
-fn run_selected_resolution_legacy<T, R>(
-    cancellation: &CancellationToken,
-    reason: R,
-    legacy: impl FnOnce() -> Result<T>,
-) -> Result<Option<(T, R)>> {
-    if cancellation.is_cancelled() {
-        return Ok(None);
-    }
-    let result = legacy();
-    if cancellation.is_cancelled() {
-        return Ok(None);
-    }
-    Ok(Some((result?, reason)))
-}
-
-impl<T> SelectedResolutionOperationOutcome<T> {
-    /// Run legacy only after the complete native attempt has been discarded.
-    /// Store errors never construct this enum and are therefore structurally
-    /// ineligible for fallback.
-    pub(crate) fn with_legacy(
-        self,
-        cancellation: &CancellationToken,
-        legacy: impl FnOnce() -> Result<T>,
-    ) -> Result<SelectedResolutionOperationResult<T>> {
-        Ok(match self {
-            Self::Native(value) => SelectedResolutionOperationResult::Native(value),
-            Self::Unavailable(reason) => {
-                let Some((value, reason)) = run_selected_resolution_legacy(
-                    cancellation,
-                    SelectedResolutionFallbackReason::Unavailable(reason),
-                    legacy,
-                )?
-                else {
-                    return Ok(SelectedResolutionOperationResult::Cancelled(
-                        cancelled_completion(),
-                    ));
-                };
-                SelectedResolutionOperationResult::Legacy { value, reason }
-            }
-            Self::Stale(reason) => {
-                let Some((value, reason)) = run_selected_resolution_legacy(
-                    cancellation,
-                    SelectedResolutionFallbackReason::Stale(reason),
-                    legacy,
-                )?
-                else {
-                    return Ok(SelectedResolutionOperationResult::Cancelled(
-                        cancelled_completion(),
-                    ));
-                };
-                SelectedResolutionOperationResult::Legacy { value, reason }
-            }
-            Self::Cancelled(completion) => SelectedResolutionOperationResult::Cancelled(completion),
-        })
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum SelectedResolutionLocated<T> {
-    Found(T),
-    Missing(ReferenceInventoryCompleteness),
-}
-
-/// Evidence for absence from the selected producer reference inventory.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub enum ReferenceInventoryCompleteness {
-    Certified,
-    Incomplete(ResolutionCompletion),
-    Unavailable,
-}
-
+pub use brokk_bifrost_store_api::selection::{
+    ReferenceInventoryCompleteness, SelectedResolutionLocated, SelectedResolutionOperationOutcome,
+    SelectedResolutionOperationResult,
+};
 /// Bounded broad-result staging that rolls back on drop until `publish`.
 ///
 /// Commit G supplies the concrete transaction. Commit F depends only on this
@@ -1181,6 +1141,10 @@ pub fn take_macro_front_legacy_drops_for_test() -> usize {
 thread_local! {
     static FORCE_MACRO_RESTORE_FAILURE: Cell<bool> = const { Cell::new(false) };
     static MACRO_RESTORED_ROWS_FOR_TEST: Cell<usize> = const { Cell::new(0) };
+    static AFTER_MACRO_RESTORE_HOOK_FOR_TEST: RefCell<Option<Box<dyn FnOnce()>>> =
+        const { RefCell::new(None) };
+    static AFTER_MACRO_HEAD_ADMIT_HOOK_FOR_TEST: RefCell<Option<Box<dyn FnOnce()>>> =
+        const { RefCell::new(None) };
 }
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -1194,6 +1158,16 @@ pub fn set_macro_restore_failure_for_test(force: bool) {
 #[doc(hidden)]
 pub fn macro_restored_rows_for_test() -> usize {
     MACRO_RESTORED_ROWS_FOR_TEST.with(Cell::get)
+}
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_after_macro_restore_hook_for_test(hook: Option<Box<dyn FnOnce()>>) {
+    AFTER_MACRO_RESTORE_HOOK_FOR_TEST.with(|slot| *slot.borrow_mut() = hook);
+}
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_after_macro_head_admit_hook_for_test(hook: Option<Box<dyn FnOnce()>>) {
+    AFTER_MACRO_HEAD_ADMIT_HOOK_FOR_TEST.with(|slot| *slot.borrow_mut() = hook);
 }
 
 mod macro_front_retention;
@@ -1443,6 +1417,23 @@ impl SelectedResolutionOperation<'_, '_> {
     }
 }
 
+/// Finish a bounded operation without letting a cancelled caller token or an
+/// exhausted budget hide a terminal `Stale`. Staleness latches on the
+/// operation and is the answer for every later caller, so it outranks this
+/// caller's own stop.
+pub(crate) fn finish_bounded_operation<T>(
+    session: &ResolutionSession,
+    outcome: SelectedResolutionOperationOutcome<T>,
+) -> BoundedResolution<SelectedResolutionOperationOutcome<T>> {
+    if matches!(outcome, SelectedResolutionOperationOutcome::Stale(_)) {
+        return BoundedResolution::Complete {
+            work: session.finish(()).work(),
+            value: outcome,
+        };
+    }
+    session.finish(outcome)
+}
+
 impl SelectedResolutionOperation<'_, '_> {
     /// Immediate parents under a language's selected-root capability. Uses
     /// its existing caller installer and the shared asynchronous edge frame.
@@ -1456,6 +1447,9 @@ impl SelectedResolutionOperation<'_, '_> {
     ) -> Result<
         SelectedResolutionOperationOutcome<crate::analyzer::resolution::NormalizedDirectParents>,
     > {
+        if let Some(reason) = self.ready.terminal_stale() {
+            return Ok(SelectedResolutionOperationOutcome::Stale(reason));
+        }
         let language = brokk_bifrost_core::analyzer::common::language_for_file(target.source());
         let path = crate::path_utils::rel_path_string(target.source());
         let unavailable = || {
@@ -1609,7 +1603,8 @@ pub struct QueryResolutionPreparation {
     rust_caller_context: RefCell<Option<RetainedRustCallerContext>>,
     rust_caller_demand: RefCell<Option<RetainedRustCallerDemand>>,
     native_caller_demand: RefCell<Option<RetainedNativeCallerDemand>>,
-    /// Endpoint cells are immutable once closed under this retained selection.
+    /// Endpoint cells closed under the current stage overlay; reset by
+    /// `clear_selected_macro_overlay` whenever stage rows are dropped.
     rust_workspace_relations: RefCell<ClosedRelations>,
 }
 
@@ -1651,6 +1646,8 @@ struct RetainedRustCallerDemand {
 enum RustDeclarationAccessKind {
     Caller,
     CrateSet,
+    /// The rename counterfactual compares written bindings in each crate view.
+    BindingProof,
 }
 
 impl RustDeclarationAccessKind {
@@ -1660,7 +1657,7 @@ impl RustDeclarationAccessKind {
         crate_keys: Vec<[u8; 32]>,
     ) -> Result<Arc<dyn crate::analyzer::resolution::SelectedDeclarationAccessSource>> {
         match self {
-            Self::Caller => point_access(operation, crate_keys),
+            Self::Caller | Self::BindingProof => point_access(operation, crate_keys),
             Self::CrateSet => crate_set_access(operation, crate_keys),
         }
     }
@@ -1787,6 +1784,12 @@ fn confirm_reverse_session_bounded<A, L>(
         Some(cancellation),
     );
     let outcome = run(&session, session.cancellation().unwrap_or(cancellation))?;
+    if matches!(outcome, reverse::ReverseBatch::Stale(_)) {
+        return Ok(BoundedResolution::Complete {
+            value: outcome,
+            work: session.finish(()).work(),
+        });
+    }
     Ok(session.finish(outcome))
 }
 
@@ -1841,6 +1844,12 @@ fn confirm_reverse_session_bounded_partial<A, L>(
         }
         Err(stop) => (stop.widen(), None),
     };
+    if matches!(value, ReverseBatch::Stale(_)) {
+        return Ok(BoundedPartialReverseSession {
+            session: PartialReverseSession::Resolved(value),
+            work: session.finish(()).work(),
+        });
+    }
     Ok(match session.finish(()) {
         BoundedResolution::Complete { work, .. } => BoundedPartialReverseSession {
             session: PartialReverseSession::Resolved(value),
@@ -1889,6 +1898,12 @@ struct RustReverseLifecycle<'a, 'store, 'input, T, Setup, Project> {
     context_metrics: &'a SelectedResolutionContextMetrics,
     setup: Setup,
     project: Project,
+    decorate: fn(
+        &ReadySelectedResolution<'_, '_>,
+        &mut SelectedRustReferenceAnswer<T>,
+        &CancellationToken,
+        &ResolutionSession,
+    ) -> Result<()>,
     marker: std::marker::PhantomData<T>,
 }
 
@@ -1934,14 +1949,24 @@ where
     ) -> Result<reverse::ReverseBatch<Self::Prepared, Self::Limit>> {
         use reverse::{ReverseBatch, ReverseCancellationStage};
         let selected = &mut self.selected;
+        if let Some(reason) = selected.ready.terminal_stale() {
+            return Ok(ReverseBatch::Stale(reason));
+        }
         let caller = self.caller;
         let cancellation = self.cancellation;
         let session = self.session;
-        if selected
+        // A recorded read refuses once the selection is cancelled; that is a
+        // cancelled batch here, as every later stage reports it.
+        let caller_mount = selected
             .mount_table()
-            .mount_for_path("rust", &selected_path_key(caller))?
-            .is_none()
-        {
+            .path_selected("rust", &selected_path_key(caller));
+        if caller_mount.is_err() && selected.ready.inventory.selected_read_cancelled() {
+            return Ok(ReverseBatch::Cancelled {
+                stage: ReverseCancellationStage::Prepare,
+                completion: cancelled_completion(),
+            });
+        }
+        if !caller_mount? {
             return Ok(ReverseBatch::UnsupportedContext);
         }
         let mut macro_callers = vec![caller];
@@ -1953,45 +1978,46 @@ where
                 macro_callers.push(path);
             }
         }
-        match selected.prepare_selected_macro_frontiers_for_files(&macro_callers, cancellation)? {
-            SelectedResolutionStageOutcome::Ready => {}
-            SelectedResolutionStageOutcome::Cancelled => {
-                return Ok(ReverseBatch::Cancelled {
+        match selected.with_prepared_rust_macro_frontiers(&macro_callers, cancellation, || {
+            let _timing = crate::profiling::scope("rust_caller::demand_preparation");
+            match selected.rust_demand_preparation_for_caller_in_session(
+                caller,
+                cancellation,
+                Some(session),
+            )? {
+                SelectedRustCallerDemandOutcome::Ready(demand) => {
+                    let contexts = demand.contexts.clone().with_declaration_access_source(
+                        self.access.source(selected, demand.crate_keys.clone())?,
+                    );
+                    Ok(SelectedResolutionOperationOutcome::Native(Some(
+                        RustReversePrepared { demand, contexts },
+                    )))
+                }
+                SelectedRustCallerDemandOutcome::Unavailable => {
+                    Ok(SelectedResolutionOperationOutcome::Native(None))
+                }
+                SelectedRustCallerDemandOutcome::Cancelled => Ok(
+                    SelectedResolutionOperationOutcome::Cancelled(cancelled_completion()),
+                ),
+            }
+        })? {
+            SelectedResolutionOperationOutcome::Native(Some(prepared)) => {
+                Ok(ReverseBatch::Ready(prepared))
+            }
+            SelectedResolutionOperationOutcome::Native(None) => {
+                Ok(ReverseBatch::UnsupportedContext)
+            }
+            SelectedResolutionOperationOutcome::Cancelled(completion) => {
+                Ok(ReverseBatch::Cancelled {
                     stage: ReverseCancellationStage::Prepare,
-                    completion: cancelled_completion(),
-                });
+                    completion,
+                })
             }
-            SelectedResolutionStageOutcome::Stale(reason) => {
-                return Ok(ReverseBatch::Stale(reason));
-            }
-            SelectedResolutionStageOutcome::Unavailable(reason) => {
-                return Ok(ReverseBatch::Unavailable(reason));
+            SelectedResolutionOperationOutcome::Stale(reason) => Ok(ReverseBatch::Stale(reason)),
+            SelectedResolutionOperationOutcome::Unavailable(reason) => {
+                Ok(ReverseBatch::Unavailable(reason))
             }
         }
-        let _timing = crate::profiling::scope("rust_caller::demand_preparation");
-        let demand = match selected.rust_demand_preparation_for_caller_in_session(
-            caller,
-            cancellation,
-            Some(session),
-        )? {
-            SelectedRustCallerDemandOutcome::Ready(demand) => demand,
-            SelectedRustCallerDemandOutcome::Unavailable => {
-                return Ok(ReverseBatch::UnsupportedContext);
-            }
-            SelectedRustCallerDemandOutcome::Cancelled => {
-                return Ok(ReverseBatch::Cancelled {
-                    stage: ReverseCancellationStage::Prepare,
-                    completion: cancelled_completion(),
-                });
-            }
-        };
-        let contexts = demand.contexts.clone().with_declaration_access_source(
-            self.access.source(selected, demand.crate_keys.clone())?,
-        );
-        Ok(ReverseBatch::Ready(RustReversePrepared {
-            demand,
-            contexts,
-        }))
     }
 
     fn validate(
@@ -2054,10 +2080,30 @@ where
 
     fn finish(
         &mut self,
-        reports: Vec<reverse::ReverseSessionReport<Self::Answer>>,
+        mut reports: Vec<reverse::ReverseSessionReport<Self::Answer>>,
     ) -> reverse::ReverseSessionOutcome<Self::Answer, Self::Limit> {
         use reverse::{ReverseBatch, ReverseCancellationStage};
         let completion = reverse_reports_completion(&reports);
+        for report in &mut reports {
+            if let reverse::ReverseSessionReport::Found { meanings, .. } = report {
+                for (_, answers) in meanings {
+                    for answer in answers {
+                        if self.cancellation.is_cancelled() {
+                            return Ok(ReverseBatch::Cancelled {
+                                stage: ReverseCancellationStage::Projection,
+                                completion: completion.combine(&cancelled_completion()),
+                            });
+                        }
+                        (self.decorate)(
+                            &self.selected.ready,
+                            answer,
+                            self.cancellation,
+                            self.session,
+                        )?;
+                    }
+                }
+            }
+        }
         note_rust_point_work("search_answers", self.session);
         if !self.session.scope_step() {
             return Ok(ReverseBatch::Cancelled {
@@ -2233,6 +2279,7 @@ where
                                     locator,
                                     session,
                                     cancellation,
+                                    access: *access,
                                 },
                                 operation,
                                 resolution,
@@ -2286,7 +2333,13 @@ enum SelectedContentValidationOutcome {
 type ImportReferenceReadMemo = ExactReadMemo<(i64, git2::Oid, Vec<u8>), Vec<u32>>;
 type PersistedGapFrontierMemo = ExactReadMemo<(u32, u32), Option<(i64, bool)>>;
 type UnexpandedItemMacroGapMemo = ExactReadMemo<(i64, u32), Option<(String, usize, usize)>>;
-type ObligationSiteRangeMemo = ExactReadMemo<(i64, i64), Option<(Option<usize>, Option<usize>)>>;
+#[derive(Clone, Copy)]
+struct ObligationSiteRange {
+    start: Option<usize>,
+    end: Option<usize>,
+    source_byte_bound: Option<u64>,
+}
+type ObligationSiteRangeMemo = ExactReadMemo<(i64, i64), Option<ObligationSiteRange>>;
 #[cfg(any(test, feature = "test-support"))]
 type StablePointReadProbe = (
     Option<(i64, bool)>,
@@ -2353,6 +2406,462 @@ impl SelectedPointReadMemos {
     }
 }
 
+/// Pure persisted reads shared by the selected operations of one outer
+/// request (#15340). Every JVM call site opens its own operation, and each one
+/// reread the same rows of the file it resolves in: one request ran the
+/// reference local-path evidence statement 145,734 times for 1,693 distinct
+/// sites. The analysis layer owns the entries in the request's budgeted memo
+/// registry; a hit replays the reads of the fill that published it. Callers go
+/// through [`read_through_point_share`], which also restores what the skipped
+/// statement would have told the attribution frame.
+#[doc(hidden)]
+pub trait PointReadShare: Send + Sync {
+    /// The rows another operation of this request read for `key`, or the rows
+    /// `read` returns, published when the read is complete. `None` is `read`'s
+    /// own `None` (cancelled) and publishes nothing.
+    fn rows(
+        &self,
+        key: PointReadKey,
+        read: &mut dyn FnMut() -> Result<Option<PointReadRows>>,
+    ) -> Result<Option<PointReadRows>>;
+}
+
+/// Read through the request's share. A hit skips SQLite's statement-start
+/// callback, whose refusal an unscoped derivation capture needs: without it, a
+/// capture that took these rows from another operation would look fully
+/// attributed. `sql` is the statement the hit stands in for.
+pub(crate) fn read_through_point_share(
+    share: &(dyn PointReadShare + '_),
+    key: PointReadKey,
+    sql: &str,
+    connection: brokk_bifrost_core::attribution::ConnectionTag,
+    read: &mut dyn FnMut() -> Result<Option<PointReadRows>>,
+) -> Result<Option<PointReadRows>> {
+    let mut read_ran = false;
+    let rows = share.rows(key, &mut || {
+        read_ran = true;
+        read()
+    })?;
+    if !read_ran {
+        brokk_bifrost_core::attribution::statement_started(sql, connection);
+    }
+    Ok(rows)
+}
+
+/// What one shared point read asked. Mount ordinals and blob row ids mean
+/// something only within one selection, so every key starts with the
+/// selection's routing digest; the content OID guards a reused blob row id.
+#[doc(hidden)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct PointReadKey {
+    routing: [u8; 32],
+    read: PointRead,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum PointRead {
+    ReferenceEvidence {
+        mount: SelectedResolutionMountOrdinal,
+        blob: i64,
+        oid: git2::Oid,
+        site: i64,
+    },
+    ReferenceSites {
+        blob: i64,
+        oid: git2::Oid,
+        keys: Vec<i64>,
+    },
+    /// Shared only while nothing staged can close or suppress a gap.
+    ReferenceGaps {
+        mount: SelectedResolutionMountOrdinal,
+        blob: i64,
+        oid: git2::Oid,
+        keys: Vec<i64>,
+    },
+    ImportReferences {
+        blob: i64,
+        oid: git2::Oid,
+        name: Vec<u8>,
+    },
+    /// Shared only between operations with nothing staged: a staged epoch
+    /// counts one operation's own commits and names no content.
+    ImportBindings {
+        scope: [u8; 32],
+        mount: SelectedResolutionMountOrdinal,
+        blob: i64,
+        oid: git2::Oid,
+        lookup: ResolutionLookupSemanticRecipe,
+    },
+}
+
+impl PointReadKey {
+    pub(crate) fn reference_evidence(
+        routing: [u8; 32],
+        mount: SelectedResolutionMountOrdinal,
+        blob: i64,
+        oid: git2::Oid,
+        site: i64,
+    ) -> Self {
+        Self {
+            routing,
+            read: PointRead::ReferenceEvidence {
+                mount,
+                blob,
+                oid,
+                site,
+            },
+        }
+    }
+
+    pub(crate) fn reference_sites(
+        routing: [u8; 32],
+        blob: i64,
+        oid: git2::Oid,
+        keys: Vec<i64>,
+    ) -> Self {
+        Self {
+            routing,
+            read: PointRead::ReferenceSites { blob, oid, keys },
+        }
+    }
+
+    pub(crate) fn reference_gaps(
+        routing: [u8; 32],
+        mount: SelectedResolutionMountOrdinal,
+        blob: i64,
+        oid: git2::Oid,
+        keys: Vec<i64>,
+    ) -> Self {
+        Self {
+            routing,
+            read: PointRead::ReferenceGaps {
+                mount,
+                blob,
+                oid,
+                keys,
+            },
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn retained_bytes(&self) -> usize {
+        std::mem::size_of_val(self)
+            + match &self.read {
+                PointRead::ReferenceEvidence { .. } => 0,
+                PointRead::ReferenceSites { keys, .. } | PointRead::ReferenceGaps { keys, .. } => {
+                    keys.capacity() * std::mem::size_of::<i64>()
+                }
+                PointRead::ImportReferences { name, .. } => name.capacity(),
+                PointRead::ImportBindings { lookup, .. } => lookup.owned_bytes(),
+            }
+    }
+}
+
+/// The rows of one shared point read. They name nothing an operation
+/// numbers for itself: only sites, nodes and semantic keys of mounted blobs,
+/// which mean the same in every operation of one selection.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct PointReadRows(PointReadValue);
+
+#[derive(Clone)]
+enum PointReadValue {
+    ReferenceEvidence(Option<super::resolution_lexical::RawReferenceLocalPathEvidence>),
+    ReferenceSites(HashMap<i64, super::resolution_lexical::RawSiteRow>),
+    /// (covers, subject, reason key), in statement order.
+    ReferenceGaps(Vec<(i64, i64, i64)>),
+    ImportReferences(Vec<u32>),
+    ImportBindings(Vec<jvm_demand::JvmImportBinding>),
+}
+
+impl PointReadRows {
+    pub(crate) fn reference_evidence(
+        rows: Option<super::resolution_lexical::RawReferenceLocalPathEvidence>,
+    ) -> Self {
+        Self(PointReadValue::ReferenceEvidence(rows))
+    }
+
+    pub(crate) fn into_reference_evidence(
+        self,
+    ) -> Option<super::resolution_lexical::RawReferenceLocalPathEvidence> {
+        match self.0 {
+            PointReadValue::ReferenceEvidence(rows) => rows,
+            _ => unreachable!("a point read key fixes its rows"),
+        }
+    }
+
+    pub(crate) fn reference_sites(
+        rows: HashMap<i64, super::resolution_lexical::RawSiteRow>,
+    ) -> Self {
+        Self(PointReadValue::ReferenceSites(rows))
+    }
+
+    pub(crate) fn into_reference_sites(
+        self,
+    ) -> HashMap<i64, super::resolution_lexical::RawSiteRow> {
+        match self.0 {
+            PointReadValue::ReferenceSites(rows) => rows,
+            _ => unreachable!("a point read key fixes its rows"),
+        }
+    }
+
+    pub(crate) fn reference_gaps(rows: Vec<(i64, i64, i64)>) -> Self {
+        Self(PointReadValue::ReferenceGaps(rows))
+    }
+
+    pub(crate) fn into_reference_gaps(self) -> Vec<(i64, i64, i64)> {
+        match self.0 {
+            PointReadValue::ReferenceGaps(rows) => rows,
+            _ => unreachable!("a point read key fixes its rows"),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn retained_bytes(&self) -> usize {
+        let mut heap = super::cache_budget::RetainedHeap::default();
+        heap.add(std::mem::size_of_val(self));
+        match &self.0 {
+            PointReadValue::ReferenceEvidence(Some(rows)) => rows.charge_retained(&mut heap),
+            PointReadValue::ReferenceEvidence(None) => {}
+            PointReadValue::ReferenceSites(rows) => heap.map(rows),
+            PointReadValue::ReferenceGaps(rows) => heap.vec(rows),
+            PointReadValue::ImportReferences(rows) => heap.vec(rows),
+            PointReadValue::ImportBindings(rows) => {
+                heap.vec(rows);
+                for binding in rows {
+                    if let Some(coordinate) = &binding.coordinate {
+                        heap.vec(&coordinate.outward);
+                    }
+                }
+            }
+        }
+        heap.total()
+    }
+}
+
+impl ReadySelectedResolution<'_, '_> {
+    /// The services that record selected reads: the Rust macro services
+    /// when present, otherwise the analyzer.
+    fn read_services(&self) -> Option<&dyn SelectedAnalyzerServices> {
+        self.rust_macro_invocation_services
+            .as_deref()
+            .or(self.analyzer)
+    }
+
+    /// Record a Rust file's declaration placements as an input of this
+    /// answer, or refuse read reuse when nothing can record it.
+    fn record_declaration_placement_read(
+        &self,
+        read: crate::analyzer::semantic::read_ledger::ReadKey,
+    ) {
+        if let Some(services) = self.read_services() {
+            services.record_declaration_placement_read(read);
+        } else if let Some(refusal) = self.read_reuse {
+            refusal.refuse_read_reuse();
+        }
+    }
+
+    /// Refuse reuse of this answer, for an input that can still change
+    /// without a recorded read (an undecided Rust placement).
+    fn refuse_selected_read_reuse(&self) {
+        if let Some(services) = self.read_services() {
+            services.refuse_read_reuse();
+        } else if let Some(refusal) = self.read_reuse {
+            refusal.refuse_read_reuse();
+        }
+    }
+
+    fn point_reads(&self) -> Option<&(dyn PointReadShare + '_)> {
+        self.point_reads.as_deref()
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    fn point_read_connection(&self) -> brokk_bifrost_core::attribution::ConnectionTag {
+        brokk_bifrost_core::cache_db::sql_profile::connection_tag(self.inventory.connection())
+            .unwrap_or(brokk_bifrost_core::attribution::ConnectionTag::NONE)
+    }
+
+    /// One lookup's import references in one mounted blob, read through this
+    /// operation's memo and the request's share.
+    fn shared_import_references(
+        &self,
+        blob: i64,
+        oid: git2::Oid,
+        name: &[u8],
+        cancellation: &CancellationToken,
+        read: &mut dyn FnMut() -> Result<Vec<u32>>,
+    ) -> Result<Option<Vec<u32>>> {
+        let key = (blob, oid, name.to_vec());
+        if let Some(rows) = self.point_read_memos.import_references.borrow().get(&key) {
+            return Ok(Some(rows.clone()));
+        }
+        let mut read = || -> Result<Option<Vec<u32>>> {
+            let rows = read()?;
+            Ok((!cancellation.is_cancelled()).then_some(rows))
+        };
+        let rows = match self.point_reads() {
+            Some(share) => read_through_point_share(
+                share,
+                PointReadKey {
+                    routing: self.inventory.routing_digest(),
+                    read: PointRead::ImportReferences {
+                        blob,
+                        oid,
+                        name: name.to_vec(),
+                    },
+                },
+                imports::IMPORT_REFERENCES_SQL,
+                self.point_read_connection(),
+                &mut || {
+                    Ok(read()?.map(|rows| PointReadRows(PointReadValue::ImportReferences(rows))))
+                },
+            )?
+            .map(|rows| match rows.0 {
+                PointReadValue::ImportReferences(rows) => rows,
+                _ => unreachable!("a point read key fixes its rows"),
+            }),
+            None => read()?,
+        };
+        let Some(rows) = rows else {
+            return Ok(None);
+        };
+        self.point_read_memos
+            .import_references
+            .borrow_mut()
+            .insert_bounded(key, rows.clone());
+        Ok(Some(rows))
+    }
+
+    /// One lookup's import bindings in one mounted file. Only an operation
+    /// with nothing staged shares them: its bindings then follow from the
+    /// selection, the scope and the blob alone.
+    fn shared_jvm_import_bindings(
+        &self,
+        mount: SelectedResolutionMountOrdinal,
+        blob: i64,
+        oid: git2::Oid,
+        lookup: &ResolutionLookupSemanticRecipe,
+        compute: &mut dyn FnMut() -> Result<Option<Vec<jvm_demand::JvmImportBinding>>>,
+    ) -> Result<Option<Vec<jvm_demand::JvmImportBinding>>> {
+        let Some(share) = self
+            .point_reads()
+            .filter(|_| self.inventory.staged_read_epoch() == (0, 0))
+        else {
+            return compute();
+        };
+        // Bindings computed while content was staged no longer describe the
+        // unstaged selection the key names, and an identity that belongs to no
+        // mounted file is numbered by the operation that minted it. Either
+        // way the bindings stay with this operation.
+        let mounted = |binding: &jvm_demand::JvmImportBinding| {
+            binding.reference.ordinal().is_some()
+                && binding.token.ordinal().is_some()
+                && binding.endpoint.ordinal().is_some()
+                && binding.coordinate.as_ref().is_none_or(|coordinate| {
+                    coordinate.endpoint.ordinal().is_some()
+                        && coordinate
+                            .outward
+                            .iter()
+                            .all(|node| node.ordinal().is_some())
+                })
+        };
+        let mut unshared = None;
+        // Every computation of these bindings reads the lookup's import
+        // references, so a hit stands in for at least that statement.
+        let shared = read_through_point_share(
+            share,
+            PointReadKey {
+                routing: self.inventory.routing_digest(),
+                read: PointRead::ImportBindings {
+                    scope: self.inventory.scope_identity(),
+                    mount,
+                    blob,
+                    oid,
+                    lookup: lookup.clone(),
+                },
+            },
+            imports::IMPORT_REFERENCES_SQL,
+            self.point_read_connection(),
+            &mut || {
+                let Some(rows) = compute()? else {
+                    return Ok(None);
+                };
+                if self.inventory.staged_read_epoch() != (0, 0) || !rows.iter().all(mounted) {
+                    unshared = Some(rows);
+                    return Ok(None);
+                }
+                Ok(Some(PointReadRows(PointReadValue::ImportBindings(rows))))
+            },
+        )?;
+        Ok(shared
+            .map(|rows| match rows.0 {
+                PointReadValue::ImportBindings(rows) => rows,
+                _ => unreachable!("a point read key fixes its rows"),
+            })
+            .or(unshared))
+    }
+}
+
+#[cfg(test)]
+mod point_read_share_tests {
+    use super::*;
+    use brokk_bifrost_core::attribution::{AttributionFrame, ConnectionTag, enter_frame};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Published;
+    impl PointReadShare for Published {
+        fn rows(
+            &self,
+            _: PointReadKey,
+            _: &mut dyn FnMut() -> Result<Option<PointReadRows>>,
+        ) -> Result<Option<PointReadRows>> {
+            Ok(Some(PointReadRows::reference_gaps(Vec::new())))
+        }
+    }
+    struct Missing;
+    impl PointReadShare for Missing {
+        fn rows(
+            &self,
+            _: PointReadKey,
+            read: &mut dyn FnMut() -> Result<Option<PointReadRows>>,
+        ) -> Result<Option<PointReadRows>> {
+            read()
+        }
+    }
+    struct Refusals(AtomicUsize);
+    impl AttributionFrame for Refusals {
+        fn mark_unattributed(&self, _: &str, _: Option<&'static str>, _: ConnectionTag) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A capture must not look fully attributed because another operation
+    /// of the request ran the statement it needed.
+    #[test]
+    fn a_share_hit_replays_the_skipped_statement_to_an_unscoped_frame() {
+        let frame = Arc::new(Refusals(AtomicUsize::new(0)));
+        let _frame = enter_frame(frame.clone());
+        let key = || PointReadKey::reference_sites([0; 32], 1, git2::Oid::zero(), vec![1]);
+        let mut read = || Ok(Some(PointReadRows::reference_gaps(Vec::new())));
+        read_through_point_share(&Missing, key(), "SELECT 1", ConnectionTag::NONE, &mut read)
+            .unwrap();
+        assert_eq!(
+            frame.0.load(Ordering::Relaxed),
+            0,
+            "the read itself reports"
+        );
+        read_through_point_share(
+            &Published,
+            key(),
+            "SELECT 1",
+            ConnectionTag::NONE,
+            &mut read,
+        )
+        .unwrap();
+        assert_eq!(frame.0.load(Ordering::Relaxed), 1);
+    }
+}
+
 /// The selected inventory and request memos required by the Rust forward builder.
 /// It excludes the store, project, analyzer, read reuse, model authority, and
 /// connection factories so certification cannot read a second snapshot.
@@ -2370,6 +2879,7 @@ struct RustForwardBuildView<'a, 'store> {
     jvm_root_presence_memo:
         &'a std::rc::Rc<RefCell<super::resolution_lexical::JvmRootPresenceReadMemo>>,
     point_read_memos: &'a std::rc::Rc<SelectedPointReadMemos>,
+    point_reads: Option<&'a (dyn PointReadShare + 'a)>,
     jvm_context_profile: &'a RefCell<Option<jvm_context::JvmContextReadProfile>>,
 }
 
@@ -2391,7 +2901,8 @@ impl<'a, 'store> RustForwardBuildView<'a, 'store> {
             ))
             .with_reference_read_memo(std::rc::Rc::clone(
                 &self.point_read_memos.reference_evidence,
-            ));
+            ))
+            .with_point_reads(self.point_reads);
         }
         SelectedResolutionLexicalSource::new_on_demand_with_unconditional_cache(
             self.inventory,
@@ -2403,6 +2914,7 @@ impl<'a, 'store> RustForwardBuildView<'a, 'store> {
         .with_reference_read_memo(std::rc::Rc::clone(
             &self.point_read_memos.reference_evidence,
         ))
+        .with_point_reads(self.point_reads)
     }
 
     fn publish_context_paths_with_compilers<R, P>(
@@ -2889,8 +3401,41 @@ impl Drop for SelectedMacroInputRows {
     }
 }
 
+const REQUEST_OWNED_JVM_ANALYZER_SERVICES_ERROR: &str =
+    "request-owned JVM models require analyzer services";
+
+/// Single owner deciding whether this operation consults JVM model inventory
+/// and how request-owned JVM `FamilyOpen` failures are surfaced.
+enum JvmModelServices<'a> {
+    /// Non-JVM operation (no Java/Kotlin/Scala language selected): skips JVM
+    /// publication clock and JVM provider gating while preserving `model_authority`
+    /// and `external_models` for non-JVM model resolution.
+    NotJvmOperation,
+    /// JVM operation with no analyzer services and no active model authority
+    /// (intrinsic-only).
+    IntrinsicOnly,
+    /// JVM operation with analyzer services (with optional active models).
+    /// Always consults analyzer-supplied external inventory providers (such as
+    /// JAR/JMOD indexes) even when no semantic-model bundle is active.
+    Available {
+        analyzer: &'a dyn SelectedAnalyzerServices,
+        models: Option<Arc<crate::analyzer::semantic_model::ResolvedActiveSemanticModels>>,
+    },
+    /// JVM operation with active models but no analyzer services. Request-owned
+    /// JVM models cannot report `FamilyOpen` and fail closed with a typed error.
+    MissingAnalyzerServices {
+        models: Arc<crate::analyzer::semantic_model::ResolvedActiveSemanticModels>,
+    },
+}
+
+struct SelectedExternalProviderState {
+    families: std::collections::HashMap<String, super::resolution_typed::ExternalProviderFamily>,
+    jvm_inventory_refusal: Option<crate::analyzer::semantic_model::FamilyOpen>,
+}
+
 pub struct ReadySelectedResolution<'store, 'input> {
     jvm_inventory_generation: std::cell::RefCell<super::jvm_external_publication::PublicationClock>,
+    includes_jvm_language: bool,
     store: &'store AnalyzerStore,
     #[doc(hidden)]
     pub inventory: Rc<SelectedResolutionMountInventory<'store>>,
@@ -2900,11 +3445,16 @@ pub struct ReadySelectedResolution<'store, 'input> {
         Option<Arc<dyn super::language_support::BinaryOperationTypeProvider + 'input>>,
     project: &'input dyn Project,
     analyzer: Option<&'input dyn SelectedAnalyzerServices>,
+    selected_read_cache: Rc<super::selected_read::SelectedReadCache>,
     // One borrowed analyzer wrapper, owned only for this operation's lifetime.
     rust_macro_invocation_services: Option<Arc<dyn SelectedAnalyzerServices + 'input>>,
     read_reuse: Option<&'input dyn ReadReuseRefusal>,
     /// Captured request authority, including an explicit captured absence.
     model_authority: Option<Arc<dyn SelectedModelAuthority + Send + Sync>>,
+    /// Captured outer-request model view for Rust root classification
+    /// (`Some(SelectedClassificationModels::Absent(_))` preserves a pinned
+    /// absence of models).
+    classification_models: Option<SelectedClassificationModels>,
     analysis_generation: u64,
     /// What this request has already asked the crate rows about textual macro
     /// visibility. Built empty when the request opens and dropped when it
@@ -2948,6 +3498,9 @@ pub struct ReadySelectedResolution<'store, 'input> {
     /// Per-fragment package completeness for packages used by this request.
     /// This is query-scoped so one workspace query can visit several packages.
     go_package_inventory_fragments: RefCell<HashMap<BindingFragmentId, bool>>,
+    /// Per-module Python reads every forward operation of this request shares.
+    /// Dropped with the operation.
+    python_module_reads: python_demand::PythonModuleReads,
     /// Exact lexical answers shared for this request in every language.
     /// These entries are dropped with the operation, never retained or pooled.
     operation_candidate_cache: std::rc::Rc<UnconditionalCandidateCache>,
@@ -2957,15 +3510,32 @@ pub struct ReadySelectedResolution<'store, 'input> {
     jvm_root_presence_memo:
         std::rc::Rc<RefCell<super::resolution_lexical::JvmRootPresenceReadMemo>>,
     pub(crate) point_read_memos: std::rc::Rc<SelectedPointReadMemos>,
+    /// The outer request's share of pure persisted point reads, behind this
+    /// operation's own exact memos.
+    point_reads: Option<Arc<dyn PointReadShare + 'input>>,
+    /// One file's exhausted root import inventory at one staged-read epoch,
+    /// dropped with this operation (`imports::root_import_inventory`).
+    root_import_inventories: RefCell<imports::RootImportInventoryMemo>,
     /// Immutable persisted gap kind and macro-input presence for the selected
     /// mount. This owner is dropped with one resolution operation.
     persisted_gap_frontiers: RefCell<PersistedGapFrontierMemo>,
     /// Item-macro invocation metadata read from the selected immutable blob.
     unexpanded_item_macro_gaps: RefCell<UnexpandedItemMacroGapMemo>,
-    /// Source-site and range rows are immutable for the selected blob. The
-    /// project source read still runs on every rendered diagnostic.
+    /// Source-site and range rows are immutable for the selected blob.
+    /// Authoritative source snapshots are reused only within this request.
     public_diagnostic_sites: RefCell<ExactReadMemo<(i64, u32), Option<i64>>>,
     obligation_site_ranges: RefCell<ObligationSiteRangeMemo>,
+    /// Captured lazily by the first optional diagnostic read. Ready is created
+    /// for one selected operation and dropped with its request; this view is
+    /// never part of a retained reader or query preparation. Named Rust point
+    /// locators share the same immutable overlays.
+    optional_diagnostic_overlays:
+        OnceCell<Option<Arc<brokk_bifrost_core::analyzer::project::PinnedSourceOverlayView>>>,
+    // Bounded request input memo; never transferred to a retained reader.
+    optional_diagnostic_sources: OptionalDiagnosticSources,
+    // A separate private region preserves authoritative Project reads: an
+    // optional checkout miss must never satisfy an obligation source lookup.
+    obligation_diagnostic_sources: OptionalDiagnosticSources,
     #[doc(hidden)]
     pub jvm_context_profile: RefCell<Option<jvm_context::JvmContextReadProfile>>,
     package_reference_read_memo: std::rc::Rc<RefCell<ExactReadMemo<PackageReferenceReadKey, bool>>>,
@@ -2973,9 +3543,51 @@ pub struct ReadySelectedResolution<'store, 'input> {
     // In particular, an unpublished overlay computes its anchor only once.
     definition_module_anchors:
         RefCell<HashMap<SelectedResolutionMountOrdinal, Option<crate::analyzer::fq_name::FqName>>>,
+    /// Latched terminal stale state for this operation. Once any call observes
+    /// `Stale` (or a failed rollback leaves the stage unusable), every later
+    /// call on the same operation returns this typed `Stale` immediately.
+    terminal_stale: std::cell::OnceCell<SelectedResolutionStale>,
 }
 
 impl<'store> ReadySelectedResolution<'store, '_> {
+    pub(crate) fn recorded_read(&self) -> super::selected_read::SelectedRead<'_> {
+        super::selected_read::SelectedRead::with_inventory(
+            &self.inventory,
+            self.rust_macro_invocation_services
+                .as_deref()
+                .or(self.analyzer),
+            self.read_reuse,
+            self.selected_read_cache.clone(),
+        )
+    }
+
+    pub(crate) fn terminal_stale(&self) -> Option<SelectedResolutionStale> {
+        // A lost enclosing crate-stage transaction drops TEMP rows that an
+        // already-committed macro transition published, while this
+        // operation's macro bookkeeping still lists them as prepared. The
+        // loss can happen outside any transition guard, so the shared check
+        // latches it here instead of relying on a guard drop to observe it.
+        if self.inventory.stage_transaction_lost() {
+            return Some(self.latch_stale(SelectedResolutionStale::MountInventoryChanged));
+        }
+        self.terminal_stale.get().cloned()
+    }
+
+    pub(crate) fn latch_stale(&self, reason: SelectedResolutionStale) -> SelectedResolutionStale {
+        self.terminal_stale.get_or_init(|| reason).clone()
+    }
+
+    fn latch_stage_outcome(
+        &self,
+        outcome: SelectedResolutionStageOutcome,
+    ) -> SelectedResolutionStageOutcome {
+        match outcome {
+            SelectedResolutionStageOutcome::Stale(reason) => {
+                SelectedResolutionStageOutcome::Stale(self.latch_stale(reason))
+            }
+            other => other,
+        }
+    }
     fn rust_forward_build_view(&self) -> RustForwardBuildView<'_, 'store> {
         RustForwardBuildView {
             inventory: &self.inventory,
@@ -2989,6 +3601,7 @@ impl<'store> ReadySelectedResolution<'store, '_> {
             boundary_candidate_read_memo: &self.boundary_candidate_read_memo,
             jvm_root_presence_memo: &self.jvm_root_presence_memo,
             point_read_memos: &self.point_read_memos,
+            point_reads: self.point_reads(),
             jvm_context_profile: &self.jvm_context_profile,
         }
     }
@@ -3135,8 +3748,12 @@ impl<'store> ReadySelectedResolution<'store, '_> {
                 "{:?}",
                 unexpanded_item_macro_gaps(self, &completion, &CancellationToken::new())?
             ),
-            native_units::selected_public_diagnostic_site(self, semantic)?,
-            obligation_site_details(self, ordinal, site)?,
+            native_units::selected_public_diagnostic_site(
+                self,
+                semantic,
+                &CancellationToken::new(),
+            )?,
+            obligation_site_details(self, ordinal, site, &CancellationToken::new())?,
         ))
     }
 
@@ -3173,9 +3790,7 @@ impl<'store> ReadySelectedResolution<'store, '_> {
             .inventory
             .authority_request_memo()
             .borrow()
-            .canonical_digests
-            .get(&key)
-            .copied()
+            .canonical_digest(&key)
         {
             return Ok(digest);
         }
@@ -3224,19 +3839,37 @@ impl<'store> ReadySelectedResolution<'store, '_> {
         }
     }
 
-    fn jvm_publication_clock(&self) -> super::jvm_external_publication::PublicationClock {
+    fn jvm_model_services(&self) -> JvmModelServices<'_> {
+        if !self.includes_jvm_language {
+            return JvmModelServices::NotJvmOperation;
+        }
+        let models = self
+            .model_authority()
+            .and_then(|authority| authority.active_models());
+        match (self.analyzer, models) {
+            (Some(analyzer), models) => JvmModelServices::Available { analyzer, models },
+            (None, None) => JvmModelServices::IntrinsicOnly,
+            (None, Some(models)) => JvmModelServices::MissingAnalyzerServices { models },
+        }
+    }
+
+    fn refuse_missing_jvm_analyzer_services(&self) -> crate::analyzer::semantic_model::FamilyOpen {
+        if let Some(reuse) = self.read_reuse {
+            reuse.refuse_read_reuse();
+        }
+        crate::analyzer::semantic_model::FamilyOpen::jvm(REQUEST_OWNED_JVM_ANALYZER_SERVICES_ERROR)
+    }
+
+    fn jvm_publication_clock_with_services(
+        &self,
+        analyzer: &dyn SelectedAnalyzerServices,
+        models: &crate::analyzer::semantic_model::ResolvedActiveSemanticModels,
+    ) -> super::jvm_external_publication::PublicationClock {
         let captured = self.jvm_inventory_generation.borrow().clone();
-        let authority = self.model_authority();
-        let Some(models) = authority
-            .as_ref()
-            .and_then(|authority| authority.active_models())
-        else {
-            return captured;
-        };
         let reader = super::jvm_external_publication::with_jvm_inventory_publication_clock(
             self.store,
             &captured,
-            || super::jvm_external_publication::request_jvm_inventory_reader(&models),
+            || super::jvm_external_publication::request_jvm_inventory_reader(models),
         );
         match reader {
             Ok(Some(reader)) => {
@@ -3260,99 +3893,201 @@ impl<'store> ReadySelectedResolution<'store, '_> {
                 // Provider gating reports this same closed failure. Retain the
                 // original clock, so a failed bind can never refresh it; typed
                 // reads also propagate the reader refusal before reading rows.
-                self.analyzer
-                    .expect("request-owned JVM models have analyzer services")
-                    .record_model_family_open(open);
+                analyzer.record_model_family_open(open);
             }
         }
         captured
     }
 
-    fn selected_external_provider_families(
+    fn jvm_publication_clock(
         &self,
-    ) -> std::collections::HashMap<String, super::resolution_typed::ExternalProviderFamily> {
-        let clock = self.jvm_publication_clock();
-        super::jvm_external_publication::with_jvm_inventory_publication_clock(
-            self.store,
-            &clock,
-            || {
-                use super::resolution_typed::{
-                    ExternalProviderFamily, insert_external_provider_family,
+    ) -> std::result::Result<
+        super::jvm_external_publication::PublicationClock,
+        crate::analyzer::semantic_model::FamilyOpen,
+    > {
+        let captured = self.jvm_inventory_generation.borrow().clone();
+        match self.jvm_model_services() {
+            JvmModelServices::NotJvmOperation | JvmModelServices::IntrinsicOnly => Ok(captured),
+            JvmModelServices::Available {
+                analyzer,
+                models: Some(models),
+            } => Ok(self.jvm_publication_clock_with_services(analyzer, &models)),
+            JvmModelServices::Available { models: None, .. } => Ok(captured),
+            JvmModelServices::MissingAnalyzerServices { models } => {
+                if models.shards().iter().any(|shard| shard.request_owned()) {
+                    return Err(self.refuse_missing_jvm_analyzer_services());
+                }
+                Ok(captured)
+            }
+        }
+    }
+
+    pub(super) fn gate_jvm_inventory_providers(
+        &self,
+        models: &crate::analyzer::semantic_model::ResolvedActiveSemanticModels,
+        providers: &mut Vec<String>,
+    ) -> Result<()> {
+        if !self.includes_jvm_language {
+            providers.clear();
+            return Ok(());
+        }
+        if let Some(analyzer) = self.analyzer {
+            if let Some(open) = models.gate_inventory_providers(providers) {
+                analyzer.record_model_family_open(open);
+            }
+            return Ok(());
+        }
+        let owned = models
+            .shards_with_inventory_provider_ids()
+            .filter(|(shard, _)| shard.request_owned())
+            .map(|(_, id)| id)
+            .collect::<std::collections::HashSet<_>>();
+        if owned.is_empty() {
+            return Ok(());
+        }
+        providers.retain(|id| !owned.contains(id.as_str()));
+        let open = self.refuse_missing_jvm_analyzer_services();
+        Err(StoreError::new(open.reason))
+    }
+
+    fn selected_external_provider_state(&self) -> SelectedExternalProviderState {
+        use super::resolution_typed::{ExternalProviderFamily, insert_external_provider_family};
+        match self.jvm_model_services() {
+            JvmModelServices::NotJvmOperation => SelectedExternalProviderState {
+                families: std::collections::HashMap::new(),
+                jvm_inventory_refusal: None,
+            },
+            JvmModelServices::IntrinsicOnly => SelectedExternalProviderState {
+                families: std::collections::HashMap::from([(
+                    "jvm-intrinsic".to_owned(),
+                    ExternalProviderFamily::Jvm,
+                )]),
+                jvm_inventory_refusal: None,
+            },
+            JvmModelServices::Available { analyzer, models } => {
+                let clock = match models.as_deref() {
+                    Some(models) => self.jvm_publication_clock_with_services(analyzer, models),
+                    None => self.jvm_inventory_generation.borrow().clone(),
                 };
+                let no_models = Default::default();
+                let models = models.as_deref().unwrap_or(&no_models);
+                let families =
+                    super::jvm_external_publication::with_jvm_inventory_publication_clock(
+                        self.store,
+                        &clock,
+                        || {
+                            let mut families = std::collections::HashMap::new();
+                            insert_external_provider_family(
+                                &mut families,
+                                "jvm-intrinsic".to_owned(),
+                                ExternalProviderFamily::Jvm,
+                            );
+                            for provider in nominal_rules::jvm_external_owner_relations()
+                                .providers(Some(analyzer), models)
+                            {
+                                insert_external_provider_family(
+                                    &mut families,
+                                    provider,
+                                    ExternalProviderFamily::Jvm,
+                                );
+                            }
+                            for (shard, id) in models.shards_with_inventory_provider_ids() {
+                                let family = Language::from_config_label(&shard.manifest.language)
+                                    .map(ExternalProviderFamily::from_language)
+                                    .unwrap_or(ExternalProviderFamily::Unknown);
+                                insert_external_provider_family(
+                                    &mut families,
+                                    id.to_owned(),
+                                    family,
+                                );
+                            }
+                            let mut providers = families.keys().cloned().collect::<Vec<_>>();
+                            if let Some(open) = models.gate_inventory_providers(&mut providers) {
+                                analyzer.record_model_family_open(open);
+                            }
+                            // Linear in the provider count: dependency-heavy JVM
+                            // workspaces reach this for every typed source.
+                            let kept = providers
+                                .iter()
+                                .map(String::as_str)
+                                .collect::<std::collections::HashSet<_>>();
+                            families.retain(|id, _| kept.contains(id.as_str()));
+                            families
+                                .into_iter()
+                                .filter_map(|(id, family)| family.map(|family| (id, family)))
+                                .collect()
+                        },
+                    );
+                SelectedExternalProviderState {
+                    families,
+                    jvm_inventory_refusal: None,
+                }
+            }
+            JvmModelServices::MissingAnalyzerServices { models } => {
+                if models.shards().iter().any(|shard| shard.request_owned()) {
+                    return SelectedExternalProviderState {
+                        families: std::collections::HashMap::new(),
+                        jvm_inventory_refusal: Some(self.refuse_missing_jvm_analyzer_services()),
+                    };
+                }
                 let mut families = std::collections::HashMap::new();
                 insert_external_provider_family(
                     &mut families,
                     "jvm-intrinsic".to_owned(),
                     ExternalProviderFamily::Jvm,
                 );
-                // One owner for every model read below: the operation's own
-                // authority. Without active models there is nothing to gate, so
-                // the empty set leaves providers ungated exactly as before.
-                let models = self
-                    .model_authority()
-                    .and_then(|authority| authority.active_models());
-                let no_models = Default::default();
-                let models = models.as_deref().unwrap_or(&no_models);
-                for provider in
-                    nominal_rules::jvm_external_owner_relations().providers(self.analyzer, models)
-                {
-                    insert_external_provider_family(
-                        &mut families,
-                        provider,
-                        ExternalProviderFamily::Jvm,
-                    );
-                }
-                for shard in models.shards() {
+                for (shard, id) in models.shards_with_inventory_provider_ids() {
                     let family = Language::from_config_label(&shard.manifest.language)
                         .map(ExternalProviderFamily::from_language)
                         .unwrap_or(ExternalProviderFamily::Unknown);
-                    insert_external_provider_family(
-                        &mut families,
-                        shard.inventory_provider_id(),
-                        family,
-                    );
+                    insert_external_provider_family(&mut families, id.to_owned(), family);
                 }
-                let mut providers = families.keys().cloned().collect::<Vec<_>>();
-                if let Some(open) = models.gate_inventory_providers(&mut providers) {
-                    self.analyzer
-                        .expect("model inventory has analyzer services")
-                        .record_model_family_open(open);
+                SelectedExternalProviderState {
+                    families: families
+                        .into_iter()
+                        .filter_map(|(id, family)| family.map(|family| (id, family)))
+                        .collect(),
+                    jvm_inventory_refusal: None,
                 }
-                // Linear in the provider count: dependency-heavy JVM
-                // workspaces reach this for every typed source.
-                let kept = providers
-                    .iter()
-                    .map(String::as_str)
-                    .collect::<std::collections::HashSet<_>>();
-                families.retain(|id, _| kept.contains(id.as_str()));
-                families
-                    .into_iter()
-                    .filter_map(|(id, family)| family.map(|family| (id, family)))
-                    .collect()
-            },
-        )
+            }
+        }
     }
 
     fn jvm_inventory_generation(&self) -> Result<i64> {
-        let clock = self.jvm_publication_clock();
-        let authority = self.model_authority();
-        let source_generation =
-            if let Some(models) = authority.as_ref().and_then(|a| a.active_models()) {
-                super::jvm_external_publication::request_jvm_inventory_reader(&models)
-                    .map_err(|open| StoreError::new(open.reason))?
-                    .and_then(|reader| reader.inventory_generation)
-            } else {
+        let clock = self
+            .jvm_publication_clock()
+            .map_err(|open| StoreError::new(open.reason))?;
+        let source_generation = match self.jvm_model_services() {
+            JvmModelServices::Available {
+                models: Some(models),
+                ..
+            } => super::jvm_external_publication::request_jvm_inventory_reader(&models)
+                .map_err(|open| StoreError::new(open.reason))?
+                .and_then(|reader| reader.inventory_generation),
+            JvmModelServices::NotJvmOperation
+            | JvmModelServices::IntrinsicOnly
+            | JvmModelServices::Available { models: None, .. } => None,
+            JvmModelServices::MissingAnalyzerServices { models } => {
+                if models.shards().iter().any(|shard| shard.request_owned()) {
+                    let open = self.refuse_missing_jvm_analyzer_services();
+                    return Err(StoreError::new(open.reason));
+                }
                 None
-            };
+            }
+        };
         Ok(clock
             .snapshot()
             .with_source_generation(source_generation)
             .generation())
     }
 
-    fn selected_jvm_external_providers(&self) -> Vec<String> {
-        let mut providers = self
-            .selected_external_provider_families()
+    fn selected_jvm_external_providers(&self) -> Result<Vec<String>> {
+        let state = self.selected_external_provider_state();
+        if let Some(open) = state.jvm_inventory_refusal {
+            return Err(StoreError::new(open.reason));
+        }
+        let mut providers = state
+            .families
             .into_iter()
             .filter_map(|(id, family)| {
                 (family == super::resolution_typed::ExternalProviderFamily::Jvm
@@ -3362,7 +4097,7 @@ impl<'store> ReadySelectedResolution<'store, '_> {
             .collect::<Vec<_>>();
         providers.sort_unstable();
         providers.dedup();
-        providers
+        Ok(providers)
     }
 
     /// Re-observe a retained typed source question without resolving members or slots.
@@ -3515,7 +4250,10 @@ impl<'store> ReadySelectedResolution<'store, '_> {
 
     #[doc(hidden)]
     pub fn typed_source(&self) -> SelectedResolutionTypedSource<'_, 'store> {
-        let families = self.selected_external_provider_families();
+        let SelectedExternalProviderState {
+            families,
+            jvm_inventory_refusal,
+        } = self.selected_external_provider_state();
         let mut providers = families
             .iter()
             .filter_map(|(id, family)| {
@@ -3529,7 +4267,17 @@ impl<'store> ReadySelectedResolution<'store, '_> {
         let external_models = authority
             .as_ref()
             .and_then(|authority| authority.active_models());
-        let inventory_clock = Some(self.jvm_inventory_generation.borrow().clone());
+        let selected_read_models = if let Some(authority) = authority.as_ref() {
+            Some(match authority.active_models() {
+                Some(models) => SelectedClassificationModels::Active(models),
+                None => SelectedClassificationModels::Absent(None),
+            })
+        } else {
+            self.classification_models.clone()
+        };
+        let inventory_clock = self
+            .includes_jvm_language
+            .then(|| self.jvm_inventory_generation.borrow().clone());
         SelectedResolutionTypedSource::new_on_demand(&self.inventory)
             .with_binding_cache(&self.store.cache_budget)
             .with_go_context_binder(self)
@@ -3540,9 +4288,23 @@ impl<'store> ReadySelectedResolution<'store, '_> {
             .with_context_identities(self.context_identities.clone())
             .with_external_providers(providers)
             .with_external_inventory_clock(inventory_clock)
+            .with_external_inventory_refusal(jvm_inventory_refusal)
             .with_external_provider_families(families)
             .with_external_models(external_models)
             .with_model_authority(authority)
+            .with_selected_read(
+                self.analyzer
+                    .or(self.rust_macro_invocation_services.as_deref())
+                    .map(|services| {
+                        super::selected_read::SelectedRead::with_inventory(
+                            &self.inventory,
+                            Some(services),
+                            self.read_reuse,
+                            self.selected_read_cache.clone(),
+                        )
+                        .with_authority_models(selected_read_models)
+                    }),
+            )
     }
 
     /// Read route-prefix spellings from the selected ordinary or stage source.
@@ -3846,9 +4608,159 @@ impl SelectedResolutionOperationMount {
 /// spelling the temp table's path index is sorted on, so a `Path` key is
 /// normalized once here instead of being compared component by component
 /// against every mount.
+/// Rolls back both SQLite macro stage rows and in-memory macro frontier
+/// bookkeeping added during one `prepare_selected_macro_frontiers_for_files`
+/// call unless committed after the final interruption check.
+///
+/// Tracks only the keys inserted during this transaction so rollback state
+/// stays O(files prepared in this call) rather than copying the operation's
+/// accumulated path sets on every caller preparation.
+///
+/// The SQLite stage watermarks are taken by [`Self::begin_stage`] just before
+/// the first TEMP stage write, not when the guard is created: a caller whose
+/// demanded files carry no macro inputs writes no stage rows and so pays no
+/// watermark queries, while its in-memory bookkeeping still rolls back.
+struct MacroFrontierTransactionGuard<'a, 'store> {
+    inventory: &'a SelectedResolutionMountInventory<'store>,
+    terminal_stale: &'a std::cell::OnceCell<SelectedResolutionStale>,
+    macro_overlay: &'a RefCell<MacroOverlaySlot>,
+    prepared_macro_files: &'a RefCell<HashSet<PathBuf>>,
+    checked_macro_frontier_files: &'a RefCell<HashSet<PathBuf>>,
+    staging_cap: super::resolution_selection::MacroFrontierStagingCap<'a, 'store>,
+    stage: RefCell<Option<super::resolution_stage::StageTransitionGuard<'a, 'store>>>,
+    added_overlay_files: RefCell<Vec<String>>,
+    added_prepared_macro_files: RefCell<Vec<PathBuf>>,
+    added_checked_files: RefCell<Vec<PathBuf>>,
+    committed: bool,
+}
+
+impl<'a, 'store> MacroFrontierTransactionGuard<'a, 'store> {
+    fn staging_cap(&self) -> &super::resolution_selection::MacroFrontierStagingCap<'a, 'store> {
+        &self.staging_cap
+    }
+
+    /// Take the SQLite stage watermarks. Must run before the first TEMP stage
+    /// write of this transaction, and only once.
+    fn begin_stage(&self) -> Result<()> {
+        let mut stage = self.stage.borrow_mut();
+        assert!(stage.is_none(), "macro frontier stage guard begun twice");
+        *stage = Some(super::resolution_stage::StageTransitionGuard::begin(
+            self.inventory,
+            self.terminal_stale,
+        )?);
+        Ok(())
+    }
+
+    fn stage_begun(&self) -> bool {
+        self.stage.borrow().is_some()
+    }
+
+    fn record_overlay_files(&self, files: impl IntoIterator<Item = String>) {
+        let mut overlay = self.macro_overlay.borrow_mut();
+        let mut added = self.added_overlay_files.borrow_mut();
+        for file in files {
+            if overlay.prepared_files.insert(file.clone()) {
+                added.push(file);
+            }
+        }
+    }
+
+    fn record_prepared_macro_file(&self, file: PathBuf) {
+        if self.prepared_macro_files.borrow_mut().insert(file.clone()) {
+            self.added_prepared_macro_files.borrow_mut().push(file);
+        }
+    }
+
+    fn record_checked_files(&self, files: impl IntoIterator<Item = PathBuf>) {
+        let mut checked = self.checked_macro_frontier_files.borrow_mut();
+        let mut added = self.added_checked_files.borrow_mut();
+        for file in files {
+            if checked.insert(file.clone()) {
+                added.push(file);
+            }
+        }
+    }
+
+    fn commit(mut self) {
+        if let Some(stage) = self.stage.get_mut().take() {
+            stage.commit();
+        }
+        self.staging_cap.commit_clean();
+        self.committed = true;
+    }
+}
+
+impl Drop for MacroFrontierTransactionGuard<'_, '_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        // Drop the SQLite stage guard first, then remove only the entries added
+        // by this transaction so stage rows and bookkeeping remain in agreement.
+        drop(self.stage.get_mut().take());
+        let added_overlay = std::mem::take(&mut *self.added_overlay_files.borrow_mut());
+        if !added_overlay.is_empty() {
+            let mut overlay = self.macro_overlay.borrow_mut();
+            for file in added_overlay {
+                overlay.prepared_files.remove(&file);
+            }
+        }
+        let added_prepared = std::mem::take(&mut *self.added_prepared_macro_files.borrow_mut());
+        if !added_prepared.is_empty() {
+            let mut prepared = self.prepared_macro_files.borrow_mut();
+            for file in added_prepared {
+                prepared.remove(&file);
+            }
+        }
+        let added_checked = std::mem::take(&mut *self.added_checked_files.borrow_mut());
+        if !added_checked.is_empty() {
+            let mut checked = self.checked_macro_frontier_files.borrow_mut();
+            for file in added_checked {
+                checked.remove(&file);
+            }
+        }
+    }
+}
+
 #[doc(hidden)]
 pub fn selected_path_key(path: &Path) -> String {
     crate::path_utils::normalize_pattern(&path.to_string_lossy())
+}
+
+/// Workspace-relative canonical key for macro caller lookup, bookkeeping, and
+/// retained macro-front keys: normalizes separators, strips `./` segments, and
+/// collapses internal `..` segments that stay within the workspace so
+/// `./src/lib.rs`, `src/sub/../lib.rs`, and `src/lib.rs` share the exact same
+/// key and mount lookup, while preserving rooted paths such as `/src/lib.rs`
+/// and escaping paths such as `../src/lib.rs` as distinct.
+fn canonical_macro_caller_key(path: &Path) -> String {
+    let raw = selected_path_key(path);
+    if raw.starts_with('/') || path.is_absolute() || path.has_root() {
+        return raw;
+    }
+    // A drive-letter component must not become a leading segment once the
+    // segments before it collapse, so it is checked before normalizing.
+    if Path::new(&raw).components().any(|component| {
+        matches!(component, std::path::Component::Normal(part)
+            if crate::path_utils::has_drive_letter_prefix(&part.to_string_lossy()))
+    }) {
+        return raw;
+    }
+    let Some(normalized) =
+        crate::path_utils::normalize_relative_path_from(Path::new(""), Path::new(&raw))
+    else {
+        return raw;
+    };
+    if normalized.as_os_str().is_empty() {
+        return raw;
+    }
+    crate::path_utils::workspace_rel_path(&selected_path_key(&normalized))
+        .map(|rel| crate::path_utils::workspace_relative_slash_path(&rel))
+        .unwrap_or(raw)
+}
+
+fn canonical_macro_caller_str(path: &str) -> String {
+    canonical_macro_caller_key(Path::new(path))
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -3890,12 +4802,30 @@ pub fn take_selected_mount_table_visits_for_test() -> usize {
 pub struct SelectedMountTable<'a, 'store> {
     #[doc(hidden)]
     pub inventory: &'a SelectedResolutionMountInventory<'store>,
+    services: Option<&'a dyn SelectedAnalyzerServices>,
+    refusal: Option<&'a dyn ReadReuseRefusal>,
+    recorded_cache: Option<&'a Rc<super::selected_read::SelectedReadCache>>,
 }
 
 impl<'a, 'store> SelectedMountTable<'a, 'store> {
     #[doc(hidden)]
     pub fn new(inventory: &'a SelectedResolutionMountInventory<'store>) -> Self {
-        Self { inventory }
+        Self {
+            inventory,
+            services: None,
+            refusal: None,
+            recorded_cache: None,
+        }
+    }
+    fn recorded_read(&self) -> Option<super::selected_read::SelectedRead<'_>> {
+        self.recorded_cache.map(|cache| {
+            super::selected_read::SelectedRead::with_inventory(
+                self.inventory,
+                self.services,
+                self.refusal,
+                cache.clone(),
+            )
+        })
     }
 
     #[doc(hidden)]
@@ -3963,6 +4893,25 @@ impl<'a, 'store> SelectedMountTable<'a, 'store> {
             .inventory
             .mount_record_for_path(storage_language, persisted_relative_path)?
             .map(|mount| mount.blob_oid()))
+    }
+
+    /// Whether the path is selected for the language: presence only, with no
+    /// mount record to consume, so Rust records selected membership and an edit of
+    /// the file keeps the receipt valid.
+    pub(crate) fn path_selected(
+        &self,
+        storage_language: &str,
+        persisted_relative_path: &str,
+    ) -> Result<bool> {
+        if storage_language == "rust"
+            && let Some(read) = self.recorded_read()
+        {
+            return read.ordinary_rust_path_present(persisted_relative_path);
+        }
+        Ok(self
+            .inventory
+            .mount_record_for_path(storage_language, persisted_relative_path)?
+            .is_some())
     }
 
     #[doc(hidden)]
@@ -4112,6 +5061,8 @@ pub struct SelectedResolutionOperation<'store, 'input> {
     #[doc(hidden)]
     pub ready: ReadySelectedResolution<'store, 'input>,
     enumerated_mounts: OnceCell<Vec<SelectedResolutionOperationMount>>,
+    rust_overlay_root_routes: OnceCell<Option<rust_reverse_rows::OverlayRootCoverage>>,
+    rust_rename_root_routes: OnceCell<rust_reverse_rows::RenameRootCoverage>,
     /// The selected Go publication per (context, source role), read once per
     /// operation because it scans the publication's gap list.
     go_context_selections: RefCell<HashMap<(i64, String), Option<go_context::GoContextSelection>>>,
@@ -4124,6 +5075,9 @@ pub struct SelectedResolutionOperation<'store, 'input> {
     go_prepared_contexts: go_named::GoPreparedContextMemo,
     /// Provider cell deltas shared by Go preparation, closure and nested evaluation.
     go_context_registrations: RefCell<go_demand::GoContextRegistrationMemo>,
+    /// Python module initialization orders, shared by the forward operations
+    /// of this one operation.
+    python_initializations: python_demand::PythonInitializationMemo,
     /// Declared receiver types demanded by this selected query. Keys include
     /// the exact anchor and staged selection; member names do not affect it.
     go_receiver_anchor_types_memo: RefCell<go_receiver_anchor::GoReceiverAnchorTypesMemo>,
@@ -4180,7 +5134,7 @@ pub struct SelectedResolutionOperation<'store, 'input> {
             super::jvm_external_publication::JvmInventoryMemoValue<bool>,
         >,
     >,
-    jvm_external_provider_ids: std::cell::OnceCell<Vec<String>>,
+    jvm_external_provider_ids: std::cell::OnceCell<std::result::Result<Vec<String>, String>>,
     jvm_on_demand_type_ranks: RefCell<ExactReadMemo<SemanticId, jvm_demand::JvmBindingPrecedence>>,
     /// Complete node/visibility reads for distinct selected JVM inputs.
     jvm_endpoint_memo: RefCell<jvm_context::JvmEndpointMemo>,
@@ -4188,6 +5142,21 @@ pub struct SelectedResolutionOperation<'store, 'input> {
     jvm_visibility_memo: RefCell<jvm_context::JvmVisibilityMemo>,
     /// Repeated member continuations retain the full input and owner-found effect.
     jvm_member_import_memo: RefCell<jvm_context::JvmMemberImportMemo>,
+    hierarchy_crosswalks: native_units::OperationHierarchyCrosswalks,
+}
+
+impl SelectedResolutionOperation<'_, '_> {
+    pub(super) fn jvm_external_provider_ids(&self) -> Result<&[String]> {
+        let cached = self.jvm_external_provider_ids.get_or_init(|| {
+            self.ready
+                .selected_jvm_external_providers()
+                .map_err(|error| error.to_string())
+        });
+        match cached {
+            Ok(providers) => Ok(providers.as_slice()),
+            Err(reason) => Err(StoreError::new(reason.clone())),
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -4239,12 +5208,19 @@ type SelectedBaseReceiverContextProofStateForTest = (
 
 thread_local! {
     static OPEN_RUST_SELECTED_OPERATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RETAINED_RUST_OPERATION_FRAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Whether this thread currently owns a Rust selected operation. A route
+/// Whether a Rust selected operation is active on this thread. A route
 /// question must borrow that selection rather than opening another one.
 pub fn rust_selected_operation_active() -> bool {
-    OPEN_RUST_SELECTED_OPERATIONS.with(|open| open.get() != 0)
+    retained_rust_operation_frame_active()
+        || OPEN_RUST_SELECTED_OPERATIONS.with(|open| open.get() != 0)
+}
+
+#[doc(hidden)]
+pub fn retained_rust_operation_frame_active() -> bool {
+    RETAINED_RUST_OPERATION_FRAMES.with(|depth| depth.get() != 0)
 }
 
 #[cfg(debug_assertions)]
@@ -4278,6 +5254,65 @@ impl RustSelectedNestingGuard {
     }
 }
 
+/// A Rust operation is lending its selection to an analyzer callback.
+/// The callback may borrow that selection but cannot open an independent one.
+#[doc(hidden)]
+pub struct RetainedRustOperationFrame {
+    _thread_bound: std::marker::PhantomData<Rc<()>>,
+}
+
+impl RetainedRustOperationFrame {
+    /// Reserve the callback's operation before its first selected demand.
+    #[doc(hidden)]
+    pub fn enter() -> Self {
+        RETAINED_RUST_OPERATION_FRAMES.with(|depth| depth.set(depth.get() + 1));
+        Self {
+            _thread_bound: std::marker::PhantomData,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn allows_deferred_open(&self) -> bool {
+        RETAINED_RUST_OPERATION_FRAMES.with(|depth| depth.get() == 1)
+            && OPEN_RUST_SELECTED_OPERATIONS.with(|depth| depth.get() == 0)
+    }
+
+    /// Open this callback's operation on demand while keeping the guard
+    /// against unrelated direct opens active.
+    #[doc(hidden)]
+    pub fn open_deferred<'store, 'project, 'selection>(
+        &self,
+        store: &'store AnalyzerStore,
+        input: SelectedResolutionOperationInput<'project, 'selection>,
+        cancellation: &CancellationToken,
+    ) -> Result<SelectedResolutionOperationOpenOutcome<'store, 'project>>
+    where
+        'store: 'project,
+    {
+        assert!(
+            input
+                .languages
+                .iter()
+                .any(|language| language.storage_language() == "rust")
+        );
+        if cancellation.is_cancelled() {
+            return Ok(SelectedResolutionOperationOpenOutcome::Cancelled);
+        }
+        if !self.allows_deferred_open() {
+            return Ok(SelectedResolutionOperationOpenOutcome::Unavailable(
+                SelectedResolutionUnavailable::NestedRustOperation,
+            ));
+        }
+        store.prepare_and_open_selected_resolution_operation(input, cancellation)
+    }
+}
+
+impl Drop for RetainedRustOperationFrame {
+    fn drop(&mut self) {
+        RETAINED_RUST_OPERATION_FRAMES.with(|depth| depth.set(depth.get() - 1));
+    }
+}
+
 impl Drop for RustSelectedNestingGuard {
     fn drop(&mut self) {
         if self.0 {
@@ -4287,6 +5322,24 @@ impl Drop for RustSelectedNestingGuard {
 }
 
 impl<'store, 'input> SelectedResolutionOperation<'store, 'input> {
+    /// A retained operation is active only while it lends its selection.
+    #[doc(hidden)]
+    pub fn release_rust_operation_activity(&mut self) {
+        assert!(self._rust_nesting_guard.0);
+        self._rust_nesting_guard = RustSelectedNestingGuard(false);
+    }
+
+    #[doc(hidden)]
+    pub fn enter_retained_rust_operation_frame(&self) -> RetainedRustOperationFrame {
+        assert!(
+            self.captured_input
+                .languages
+                .iter()
+                .any(|language| language.storage_language() == "rust")
+        );
+        RetainedRustOperationFrame::enter()
+    }
+
     /// Roll back request-local Go products after shared memo admission rejects
     /// a fill. Immutable store-budget snapshots have their own completed
     /// capture and are independent of this request's discarded state.
@@ -4363,6 +5416,9 @@ impl<'store, 'input> SelectedResolutionOperation<'store, 'input> {
         let services: Arc<dyn SelectedAnalyzerServices> = services.into();
         self.captured_input.rust_macro_invocation_services = Some(services.clone());
         self.ready.rust_macro_invocation_services = Some(services);
+        // Opaque selected-read receipts belong to the previous recorder.
+        // Recompute them under the newly installed attribution owner.
+        self.ready.selected_read_cache = Rc::default();
         self
     }
 
@@ -5046,6 +6102,22 @@ impl<T> SelectedRustCallerReferencesOutcome<T> {
     }
 }
 
+fn finish_caller_reference_bounded<T>(
+    session: &ResolutionSession,
+    outcome: SelectedRustCallerReferenceOutcome<T>,
+) -> BoundedResolution<SelectedRustCallerReferenceOutcome<T>> {
+    if matches!(
+        outcome,
+        SelectedRustCallerReferenceOutcome::Operation(SelectedResolutionOperationOutcome::Stale(_))
+    ) {
+        return BoundedResolution::Complete {
+            value: outcome,
+            work: session.finish(()).work(),
+        };
+    }
+    session.finish(outcome)
+}
+
 fn repeat_bounded_resolution<T>(
     count: usize,
     terminal: BoundedResolution<()>,
@@ -5371,6 +6443,16 @@ pub struct SelectedRustReferenceAnswer<T = ()> {
     /// list is not known to be a snapshot fact (#11510).
     #[doc(hidden)]
     pub snapshot_stops: Vec<SemanticId>,
+    /// The typed origin of each stored gap the binding's completion names,
+    /// sorted by identity. The completion itself stays bare; the definition
+    /// lookup attaches these with `ResolutionCompletion::with_gap_origins`
+    /// where its evidence leaves for the consumer.
+    #[doc(hidden)]
+    pub gap_origins: Vec<(SemanticId, crate::analyzer::resolution::LoweringGapOrigin)>,
+    /// Per-raw-reason provenance from the original held fact operation.
+    /// Diagnostic evidence only; it cannot authorize a target or close a gap.
+    #[doc(hidden)]
+    pub call_target_reasons: Vec<native_units::SelectedCallReason>,
     #[doc(hidden)]
     pub macro_expansion_gaps: Vec<SelectedRustMacroExpansionGap>,
     #[doc(hidden)]
@@ -5381,11 +6463,14 @@ pub struct SelectedRustReferenceAnswer<T = ()> {
     pub enumeration: Option<(ProjectFile, ResolutionCompletion)>,
     #[doc(hidden)]
     pub inventory_details: Vec<String>,
+    /// Shared assembly retains raw named facts. Explicit standalone point
+    /// exits decorate them before publication; call scans use only
+    /// `call_target_reasons` with their admitted-source renderer.
     /// The stable name and evidence of each named reason the binding's
     /// completion carries (`SelectedContextIdentities::named_semantic`), so a
     /// reply can say which dead end an incomplete answer stopped at.
     #[doc(hidden)]
-    pub named_reasons: Vec<(&'static str, String)>,
+    pub named_reasons: SelectedNamedReasons,
     #[doc(hidden)]
     pub resolution: FactResolutionAnswer,
     #[doc(hidden)]
@@ -5405,6 +6490,10 @@ pub struct SelectedRustReferenceAnswer<T = ()> {
     /// Original structured import paths for external-boundary reasons.
     #[doc(hidden)]
     pub boundary_import_names: Vec<String>,
+    /// Structured `(owner_segments, imported_name)` pairs for non-glob,
+    /// non-`extern crate` external-dependency import boundaries.
+    #[doc(hidden)]
+    pub boundary_import_witnesses: Vec<(Vec<String>, String)>,
     /// Member attribution for the targets the member lookup itself selected.
     /// A target reached lexically or through a module route has no row.
     #[doc(hidden)]
@@ -5423,7 +6512,7 @@ impl<T> SelectedRustReferenceAnswer<T> {
         retained_gap_frontiers: Vec<SelectedRustGapFrontier>,
         enumeration: Option<(ProjectFile, ResolutionCompletion)>,
         inventory_details: Vec<String>,
-        named_reasons: Vec<(&'static str, String)>,
+        named_reasons: SelectedNamedReasons,
         resolution: FactResolutionAnswer,
         definitions: Vec<CodeUnit>,
         lexical_definitions: Vec<LexicalDefinition>,
@@ -5433,7 +6522,10 @@ impl<T> SelectedRustReferenceAnswer<T> {
     ) -> Self {
         Self {
             snapshot_stops: Vec::new(),
+            gap_origins: Vec::new(),
+            call_target_reasons: Vec::new(),
             boundary_import_names,
+            boundary_import_witnesses: Vec::new(),
             macro_expansion_gaps,
             generated_surface_gaps,
             retained_gap_frontiers,
@@ -5706,7 +6798,16 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
     /// question goes through.
     #[doc(hidden)]
     pub fn mount_table(&self) -> SelectedMountTable<'_, 'store> {
-        SelectedMountTable::new(&self.ready.inventory)
+        SelectedMountTable {
+            inventory: &self.ready.inventory,
+            services: self
+                .ready
+                .rust_macro_invocation_services
+                .as_deref()
+                .or(self.ready.analyzer),
+            refusal: self.ready.read_reuse,
+            recorded_cache: Some(&self.ready.selected_read_cache),
+        }
     }
 
     /// Bind the selected Go publication before any local fast path can answer.
@@ -5851,6 +6952,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         target: &CodeUnit,
         cancellation: &CancellationToken,
     ) -> Result<SelectedRustDefinitionSemanticOutcome> {
+        let target = target.physical_unit();
         if cancellation.is_cancelled() {
             return Ok(SelectedRustDefinitionSemanticOutcome::Cancelled);
         }
@@ -5907,7 +7009,10 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
             else {
                 return Ok(false);
             };
-            if !units.iter().all(|unit| definitions.contains_key(*unit)) {
+            if !units
+                .iter()
+                .all(|unit| definitions.contains_key(unit.physical_unit()))
+            {
                 return Ok(false);
             }
         }
@@ -6022,6 +7127,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         input_start_line: usize,
         references: Vec<super::resolution_publication::ResolutionCapsuleReferenceContext>,
         cancellation: &CancellationToken,
+        staging_cap: &super::resolution_selection::MacroFrontierStagingCap<'_, 'store>,
     ) -> Result<SelectedResolutionStageOutcome> {
         use super::resolution_publication::{
             ResolutionContentPublicationOutcome, prepare_resolution_capsule,
@@ -6088,13 +7194,8 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                 (identifier.site, site.start_byte, site.end_byte)
             })
             .collect::<Vec<_>>();
-        super::resolution_stage::SelectedResolutionStage::new(&self.ready.inventory).admit_capsule(
-            *content,
-            host,
-            dense,
-            &definition_names,
-            cancellation,
-        )
+        super::resolution_stage::SelectedResolutionStage::for_macro_frontier(staging_cap)
+            .admit_capsule(*content, host, dense, &definition_names, cancellation)
     }
 
     /// Read macro input authority from the actual selected content mount.
@@ -6304,10 +7405,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                 else {
                     return Ok(RustSelectedBuildOutcome::Stopped);
                 };
-                imported.map_or(
-                    RustMacroDefinitionOutcome::Missing,
-                    RustMacroDefinitionOutcome::Resolved,
-                )
+                imported
             }
         };
         self.ready
@@ -6858,20 +7956,22 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         &self,
         files: &[String],
         cancellation: &CancellationToken,
+        tx: &MacroFrontierTransactionGuard<'_, 'store>,
     ) -> Result<SelectedResolutionStageOutcome> {
+        debug_assert!(tx.stage_begun(), "macro stage write without a stage guard");
+        if let Some(reason) = self.ready.terminal_stale() {
+            return Ok(SelectedResolutionStageOutcome::Stale(reason));
+        }
         if cancellation.is_cancelled() {
             return Ok(SelectedResolutionStageOutcome::Cancelled);
         }
+        let mut seen = HashSet::default();
         let pending_files = {
             let overlay = self.ready.macro_overlay.borrow();
             files
                 .iter()
-                .filter(|file| {
-                    !overlay
-                        .prepared_files
-                        .contains(&crate::path_utils::normalize_pattern(file))
-                })
-                .cloned()
+                .map(|file| canonical_macro_caller_str(file))
+                .filter(|file| !overlay.prepared_files.contains(file) && seen.insert(file.clone()))
                 .collect::<Vec<_>>()
         };
         if pending_files.is_empty() {
@@ -6881,21 +7981,30 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
             &pending_files,
             self.ready.inventory.connection(),
             cancellation,
+            tx.staging_cap(),
         )?;
-        if matches!(outcome, SelectedResolutionStageOutcome::Ready) {
-            self.ready.macro_overlay.borrow_mut().prepared_files.extend(
-                pending_files
-                    .iter()
-                    .map(|file| crate::path_utils::normalize_pattern(file)),
-            );
+        if matches!(outcome, SelectedResolutionStageOutcome::Ready) && !cancellation.is_cancelled()
+        {
+            tx.record_overlay_files(pending_files);
+            return Ok(SelectedResolutionStageOutcome::Ready);
         }
-        Ok(outcome)
+        let outcome = if matches!(outcome, SelectedResolutionStageOutcome::Ready) {
+            SelectedResolutionStageOutcome::Cancelled
+        } else {
+            outcome
+        };
+        Ok(self.ready.latch_stage_outcome(outcome))
     }
 
     #[doc(hidden)]
     pub fn clear_selected_macro_overlay(&self) -> Result<()> {
         super::resolution_stage::SelectedResolutionStage::new(&self.ready.inventory)
             .clear_facts()?;
+        self.ready
+            .inventory
+            .authority_request_memo()
+            .borrow_mut()
+            .clear_stage_digests();
         let mut slot = self.ready.macro_overlay.borrow_mut();
         slot.prepared_files.clear();
         drop(slot);
@@ -6905,7 +8014,90 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
             .registered_rust_caller_contexts
             .borrow_mut()
             .clear();
+        self.ready.rust_caller_context.borrow_mut().take();
+        self.ready.rust_caller_demand.borrow_mut().take();
+        {
+            let mut native = self.ready.native_caller_demand.borrow_mut();
+            if native
+                .as_ref()
+                .is_some_and(|retained| retained.language == Language::Rust)
+            {
+                native.take();
+            }
+        }
+        *self.ready.rust_workspace_relations.borrow_mut() = ClosedRelations::default();
         Ok(())
+    }
+
+    /// Stage Rust macro frontiers for `macro_files` before running
+    /// `build_context`.
+    ///
+    /// Context and demand preparation can read staged macro-generated
+    /// definitions (`append_macro_item_bridges`), so callers must stage their
+    /// macro frontiers before constructing context descriptors.
+    #[doc(hidden)]
+    pub fn with_prepared_rust_macro_frontiers<T>(
+        &self,
+        macro_files: &[&Path],
+        cancellation: &CancellationToken,
+        build_context: impl FnOnce() -> Result<SelectedResolutionOperationOutcome<T>>,
+    ) -> Result<SelectedResolutionOperationOutcome<T>> {
+        match self.prepare_selected_macro_frontiers_for_files(macro_files, cancellation)? {
+            SelectedResolutionStageOutcome::Ready => build_context(),
+            SelectedResolutionStageOutcome::Cancelled => Ok(
+                SelectedResolutionOperationOutcome::Cancelled(cancelled_completion()),
+            ),
+            SelectedResolutionStageOutcome::Stale(reason) => {
+                Ok(SelectedResolutionOperationOutcome::Stale(reason))
+            }
+            SelectedResolutionStageOutcome::Unavailable(reason) => {
+                Ok(SelectedResolutionOperationOutcome::Unavailable(reason))
+            }
+        }
+    }
+
+    /// Reset the per-unit macro overlay, stage this unit's macro frontiers
+    /// (including cross-file macro-item hosts), and build its Rust crate
+    /// context against the freshly staged definitions.
+    ///
+    /// Building crate context before clearing and re-staging the macro overlay
+    /// lets `append_macro_item_bridges` capture staged `BindingNodeId`s from a
+    /// prior unit that `clear_selected_macro_overlay` then deletes while the
+    /// stage allocation counters advance monotonically (#14514).
+    #[doc(hidden)]
+    pub fn prepare_rust_unit_macro_overlay_and_context(
+        &self,
+        crate_keys: Vec<[u8; 32]>,
+        files: &[ProjectFile],
+        cancellation: &CancellationToken,
+    ) -> Result<SelectedResolutionOperationOutcome<SelectedResolutionContextSet>> {
+        // Macro answers and generated rows belong to this crate stage, not the
+        // workspace request. Admission witnesses remain request-owned.
+        self.clear_selected_macro_walk_answers();
+        self.clear_selected_macro_overlay()?;
+        if !self.ensure_selected_rust_inputs(cancellation)? {
+            return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                cancelled_completion(),
+            ));
+        }
+        let mut macro_files = files.iter().map(ProjectFile::rel_path).collect::<Vec<_>>();
+        let macro_item_hosts = self.rust_macro_item_hosts(&macro_files)?;
+        for host in &macro_item_hosts {
+            if !macro_files.contains(&host.as_path()) {
+                macro_files.push(host.as_path());
+            }
+        }
+        let crate_files = files.iter().cloned().collect::<HashSet<_>>();
+        self.with_prepared_rust_macro_frontiers(&macro_files, cancellation, || {
+            match self.rust_context_for_crate_files(crate_keys, &crate_files, cancellation)? {
+                SelectedRustContextOutcome::Ready(context) => {
+                    Ok(SelectedResolutionOperationOutcome::Native(context))
+                }
+                SelectedRustContextOutcome::Cancelled => Ok(
+                    SelectedResolutionOperationOutcome::Cancelled(cancelled_completion()),
+                ),
+            }
+        })
     }
 
     /// Locate a declaration already selected by Rust's textual macro walk.
@@ -6963,11 +8155,14 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         blob_id: i64,
         host_ordinal: SelectedResolutionMountOrdinal,
         cancellation: &CancellationToken,
+        staging_cap: &super::resolution_selection::MacroFrontierStagingCap<'_, 'store>,
     ) -> Result<SelectedResolutionStageOutcome> {
         use brokk_bifrost_rust::selected_context::RustSelectedActivation;
         let connection = self.ready.inventory.connection();
         let persisted = self.ready.lexical_source();
-        let stage = super::resolution_stage::SelectedResolutionStage::new(&self.ready.inventory);
+        let stage =
+            super::resolution_stage::SelectedResolutionStage::for_macro_frontier(staging_cap);
+        let mut arena_spans: Option<Vec<Option<(usize, usize)>>> = None;
         for import in &source.import_targets {
             if cancellation.is_cancelled() {
                 return Ok(SelectedResolutionStageOutcome::Cancelled);
@@ -7001,11 +8196,21 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                 .imported_name
                 .as_deref()
                 .expect("named import has a target");
-            let (start, end): (usize, usize) = connection
-                .prepare_cached(rust_crate_context::MACRO_IMPORT_TARGET_RANGE)?
-                .query_row(rusqlite::params![blob_id, target.get()], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })?;
+            if arena_spans.is_none() {
+                arena_spans = Some(
+                    super::source_facts::load_occurrence_arena_byte_spans(connection, blob_id)?
+                        .ok_or_else(|| {
+                            StoreError::corrupt(format!(
+                                "missing occurrence arena for blob {blob_id}"
+                            ))
+                        })?,
+                );
+            }
+            let (start, end) = super::source_facts::lookup_occurrence_byte_span(
+                arena_spans.as_deref().expect("arena spans loaded"),
+                i64::from(target.get()),
+                "macro import target",
+            )?;
             let selected = self.select_visible_textual_macro(file, start, name, cancellation)?;
             let (definition_file, declaration) = match selected {
                 RustSelectedBuildOutcome::Ready(RustMacroDefinitionOutcome::Resolved(selected)) => {
@@ -7080,6 +8285,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         files: &[String],
         connection: &rusqlite::Connection,
         cancellation: &CancellationToken,
+        staging_cap: &super::resolution_selection::MacroFrontierStagingCap<'_, 'store>,
     ) -> Result<SelectedResolutionStageOutcome> {
         use crate::analyzer::resolution::{
             BatchCandidateRequest, EndpointSignature, SelectedNodeProvenance,
@@ -7091,7 +8297,8 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         let observed_lexical = SeamProfiled::observing(&persisted);
         let observed_typed = SeamProfiled::observing(&typed_source);
         let fragment_source = &observed_lexical;
-        let stage = super::resolution_stage::SelectedResolutionStage::new(&self.ready.inventory);
+        let stage =
+            super::resolution_stage::SelectedResolutionStage::for_macro_frontier(staging_cap);
         let mut input_identity =
             CanonicalHasher::new(b"bifrost-selected-macro-overlay-input-set:v1");
         for file in files {
@@ -7113,6 +8320,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                 capsule.blob_id(),
                 mount.ordinal(),
                 cancellation,
+                staging_cap,
             )? {
                 SelectedResolutionStageOutcome::Ready => {}
                 terminal => return Ok(terminal),
@@ -7217,6 +8425,12 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                     {
                         return Ok(SelectedResolutionStageOutcome::Cancelled);
                     }
+                    #[cfg(any(test, feature = "test-support"))]
+                    if let Some(hook) =
+                        AFTER_MACRO_HEAD_ADMIT_HOOK_FOR_TEST.with(|slot| slot.borrow_mut().take())
+                    {
+                        hook();
+                    }
                     continue;
                 }
                 // The macro name binds independently of argument matching.
@@ -7246,6 +8460,12 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                     {
                         return Ok(SelectedResolutionStageOutcome::Cancelled);
                     }
+                    #[cfg(any(test, feature = "test-support"))]
+                    if let Some(hook) =
+                        AFTER_MACRO_HEAD_ADMIT_HOOK_FOR_TEST.with(|slot| slot.borrow_mut().take())
+                    {
+                        hook();
+                    }
                     continue;
                 };
                 let container = capsule.macro_rows().item_container(
@@ -7270,17 +8490,35 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                 else {
                     continue;
                 };
-                let candidates = fragment_source.match_forward_candidates(
-                    &[BatchCandidateRequest::new(
-                        0,
-                        EndpointSignature::new(
-                            seed.node(),
-                            StackPattern::closed([]),
-                            StackPattern::closed([]),
-                        ),
-                    )],
-                    cancellation,
-                )?;
+                // The lexical entry checkpoint comes from the authority that
+                // owns the selected head. A persisted head's checkpoint is in
+                // its persisted base fragment; staged macro head bridges in
+                // `temp.selected_resolution_stage_paths` also start at that
+                // node and would add a second end (#10741). A head that an
+                // outer macro's expansion staged at this range has only
+                // stage-local entry paths, so its candidates include the stage.
+                let request = [BatchCandidateRequest::new(
+                    0,
+                    EndpointSignature::new(
+                        seed.node(),
+                        StackPattern::closed([]),
+                        StackPattern::closed([]),
+                    ),
+                )];
+                let candidates = match persisted.node_provenance(seed.node(), cancellation)? {
+                    None => return Ok(SelectedResolutionStageOutcome::Cancelled),
+                    Some(Some(SelectedNodeProvenance::FragmentLocal(_))) => {
+                        persisted.match_persisted_forward_candidates(&request, cancellation)?
+                    }
+                    Some(_) => fragment_source.match_forward_candidates(&request, cancellation)?,
+                };
+                if candidates
+                    .unconditional_completion()
+                    .contains_reason(ResolutionIncompleteReason::Cancelled)
+                    || cancellation.is_cancelled()
+                {
+                    return Ok(SelectedResolutionStageOutcome::Cancelled);
+                }
                 let paths = fragment_source.hydrate_candidate_paths(
                     &candidates
                         .matches()
@@ -7509,6 +8747,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                     input_line,
                     references,
                     cancellation,
+                    staging_cap,
                 )? {
                     SelectedResolutionStageOutcome::Ready => {}
                     terminal => return Ok(terminal),
@@ -7531,6 +8770,12 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                 {
                     return Ok(SelectedResolutionStageOutcome::Cancelled);
                 }
+                #[cfg(any(test, feature = "test-support"))]
+                if let Some(hook) =
+                    AFTER_MACRO_HEAD_ADMIT_HOOK_FOR_TEST.with(|slot| slot.borrow_mut().take())
+                {
+                    hook();
+                }
             }
         }
         if cancellation.is_cancelled() {
@@ -7544,7 +8789,11 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         let overlay_cache_key = overlay_cache_key.finish();
         let cache = &self.ready.store.cache_budget;
         if let Some(overlay) = cache.rust_macro_include_overlay(&overlay_cache_key) {
-            if !self.apply_selected_macro_include_overlay_plan(&overlay, cancellation)? {
+            if !self.apply_selected_macro_include_overlay_plan(
+                &overlay,
+                cancellation,
+                staging_cap,
+            )? {
                 return Ok(SelectedResolutionStageOutcome::Cancelled);
             }
             return Ok(SelectedResolutionStageOutcome::Ready);
@@ -7554,7 +8803,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         else {
             return Ok(SelectedResolutionStageOutcome::Cancelled);
         };
-        if !self.apply_selected_macro_include_overlay_plan(&overlay, cancellation)? {
+        if !self.apply_selected_macro_include_overlay_plan(&overlay, cancellation, staging_cap)? {
             return Ok(SelectedResolutionStageOutcome::Cancelled);
         }
         cache.insert_rust_macro_include_overlay(overlay_cache_key, overlay);
@@ -7831,11 +9080,13 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         &self,
         overlay: &PreparedMacroIncludeOverlay,
         cancellation: &CancellationToken,
+        staging_cap: &super::resolution_selection::MacroFrontierStagingCap<'_, 'store>,
     ) -> Result<bool> {
         use crate::analyzer::resolution::LoweredResolutionFragment;
 
         let persisted = self.ready.lexical_source();
-        let stage = super::resolution_stage::SelectedResolutionStage::new(&self.ready.inventory);
+        let stage =
+            super::resolution_stage::SelectedResolutionStage::for_macro_frontier(staging_cap);
         let mut mount_records = HashMap::default();
         for component in &overlay.components {
             for &(fragment, _, _) in &component.scopes {
@@ -7960,8 +9211,20 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
 
     /// Prepare generated frontiers only for files admitted by this query.
     #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn prepare_selected_macro_frontiers_for_files(
+        &self,
+        files: &[&Path],
+        cancellation: &CancellationToken,
+    ) -> Result<SelectedResolutionStageOutcome> {
+        if let Some(reason) = self.ready.terminal_stale() {
+            return Ok(SelectedResolutionStageOutcome::Stale(reason));
+        }
+        let outcome = self.prepare_selected_macro_frontiers_for_files_inner(files, cancellation)?;
+        Ok(self.ready.latch_stage_outcome(outcome))
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    fn prepare_selected_macro_frontiers_for_files_inner(
         &self,
         files: &[&Path],
         cancellation: &CancellationToken,
@@ -7984,12 +9247,31 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
             return Ok(terminal);
         }
         let uncached = |reason| {
-            let outcome = self.prepare_selected_macro_frontiers_uncached(files, cancellation);
+            if !self.needs_macro_frontier_check(files) {
+                self.ready.inventory.enable_derive_helper_decisions();
+                if let Some((interruption_reason, terminal)) =
+                    self.macro_front_interruption(cancellation)
+                {
+                    note(false, interruption_reason);
+                    return Ok(terminal);
+                }
+                note(false, reason);
+                return Ok(SelectedResolutionStageOutcome::Ready);
+            }
+            let frontier_guard = self.begin_macro_frontier_transaction();
+            let outcome = self.prepare_selected_macro_frontiers_uncached(
+                files,
+                cancellation,
+                &frontier_guard,
+            );
             if matches!(&outcome, Ok(SelectedResolutionStageOutcome::Ready))
                 && let Some((reason, terminal)) = self.macro_front_interruption(cancellation)
             {
                 note(false, reason);
                 return Ok(terminal);
+            }
+            if matches!(&outcome, Ok(SelectedResolutionStageOutcome::Ready)) {
+                frontier_guard.commit();
             }
             note(
                 false,
@@ -8030,7 +9312,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         };
         let mut requested_files = files
             .iter()
-            .map(|file| file.to_path_buf())
+            .map(|file| PathBuf::from(canonical_macro_caller_key(file)))
             .collect::<Vec<_>>();
         requested_files.sort_unstable();
         requested_files.dedup();
@@ -8076,9 +9358,20 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                 note(false, reason);
                 return Ok(terminal);
             }
-            if let Err(error) = retained.restore(self) {
+            let mut restore_cap = inventory.begin_macro_frontier_staging();
+            let restore_guard = super::resolution_stage::StageTransitionGuard::begin_restore(
+                inventory,
+                &self.ready.terminal_stale,
+            )?;
+            if let Err(error) = retained.restore(self, &restore_cap) {
                 note(false, "restore_error");
                 return Err(error);
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(hook) =
+                AFTER_MACRO_RESTORE_HOOK_FOR_TEST.with(|slot| slot.borrow_mut().take())
+            {
+                hook();
             }
             if let Some((reason, terminal)) = self.macro_front_interruption(cancellation) {
                 note(false, reason);
@@ -8086,25 +9379,51 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
             }
             match inventory.publication_data_version() {
                 Ok(Some(version)) if version == key.main_data_version => {}
-                Ok(_) => {
-                    note(false, "restore_data_version_changed");
-                    return Ok(SelectedResolutionStageOutcome::Stale(
-                        SelectedResolutionStale::MountInventoryChanged,
-                    ));
-                }
+                // Main's data version is a cheap drift probe. An opportunistic
+                // collection or this operation's own immutable-capsule
+                // publication can advance it without moving the selection,
+                // and the builder path below keeps such an answer Ready but
+                // unretained for exactly that reason. Re-read the exact
+                // selection before rejecting a certified front (#15515).
+                Ok(_) => match inventory.current_selection_fingerprint(cancellation)? {
+                    super::resolution_selection::CurrentSelectionFingerprint::Ready(
+                        fingerprint,
+                    ) if fingerprint == key.selection_fingerprint => {
+                        note(false, "restore_data_version_changed_selection_current");
+                    }
+                    super::resolution_selection::CurrentSelectionFingerprint::Cancelled => {
+                        note(false, "restore_revalidation_cancelled");
+                        return Ok(SelectedResolutionStageOutcome::Cancelled);
+                    }
+                    super::resolution_selection::CurrentSelectionFingerprint::Stale(reason) => {
+                        note(false, "restore_selection_stale");
+                        return Ok(SelectedResolutionStageOutcome::Stale(reason));
+                    }
+                    super::resolution_selection::CurrentSelectionFingerprint::Ready(_) => {
+                        note(false, "restore_data_version_changed");
+                        return Ok(SelectedResolutionStageOutcome::Stale(
+                            SelectedResolutionStale::MountInventoryChanged,
+                        ));
+                    }
+                },
                 Err(error) => {
                     note(false, "restore_data_version_error");
                     return Err(error);
                 }
             }
-            *self.ready.checked_macro_frontier_files.borrow_mut() = retained.checked_files.clone();
-            *self.ready.macro_overlay.borrow_mut() = retained.overlay.clone();
-            *self.ready.prepared_macro_files.borrow_mut() = retained.prepared_files.clone();
-            inventory.enable_derive_helper_decisions();
+            let checked_files = retained.checked_files.clone();
+            let overlay = retained.overlay.clone();
+            let prepared_files = retained.prepared_files.clone();
             if let Some((reason, terminal)) = self.macro_front_interruption(cancellation) {
                 note(false, reason);
                 return Ok(terminal);
             }
+            *self.ready.checked_macro_frontier_files.borrow_mut() = checked_files;
+            *self.ready.macro_overlay.borrow_mut() = overlay;
+            *self.ready.prepared_macro_files.borrow_mut() = prepared_files;
+            inventory.enable_derive_helper_decisions();
+            restore_guard.commit();
+            restore_cap.commit_clean();
             reads.replay(retained.receipt.as_ref());
             cache.observe_key(&key);
             note(true, "exact_set");
@@ -8113,105 +9432,153 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         crate::profiling::note_with(|| {
             format!("rust_caller::macro_front_lookup_miss reader={reader:?} reason={miss_reason}")
         });
-        let mut prepare = || self.prepare_selected_macro_frontiers_uncached(files, cancellation);
-        let (outcome, receipt) = reads.capture(active_model_set_hash, &mut prepare);
-        match &outcome {
-            Ok(SelectedResolutionStageOutcome::Ready) => {}
-            Ok(SelectedResolutionStageOutcome::Cancelled) => {
-                note(false, "builder_cancelled");
-                return outcome;
+        let frontier_guard = self.begin_macro_frontier_transaction();
+        let (outcome, retain_output, unretained_reason) = (|| -> Result<(
+            SelectedResolutionStageOutcome,
+            Option<MacroFrontOutput>,
+            Option<&'static str>,
+        )> {
+            let mut prepare = || {
+                self.prepare_selected_macro_frontiers_uncached(files, cancellation, &frontier_guard)
+            };
+            let (outcome, receipt) = reads.capture(active_model_set_hash, &mut prepare);
+            match &outcome {
+                Ok(SelectedResolutionStageOutcome::Ready) => {}
+                Ok(SelectedResolutionStageOutcome::Cancelled) => {
+                    note(false, "builder_cancelled");
+                    return Ok((SelectedResolutionStageOutcome::Cancelled, None, None));
+                }
+                Ok(SelectedResolutionStageOutcome::Stale(reason)) => {
+                    note(false, "builder_stale");
+                    return Ok((
+                        SelectedResolutionStageOutcome::Stale(reason.clone()),
+                        None,
+                        None,
+                    ));
+                }
+                Ok(SelectedResolutionStageOutcome::Unavailable(reason)) => {
+                    note(false, "builder_unavailable");
+                    return Ok((
+                        SelectedResolutionStageOutcome::Unavailable(reason.clone()),
+                        None,
+                        None,
+                    ));
+                }
+                Err(_) => {
+                    note(false, "builder_error");
+                    return outcome.map(|value| (value, None, None));
+                }
             }
-            Ok(SelectedResolutionStageOutcome::Stale(_)) => {
-                note(false, "builder_stale");
-                return outcome;
+            // A terminal requester state is never merely an optional-admission refusal.
+            if let Some((reason, terminal)) = self.macro_front_interruption(cancellation) {
+                note(false, reason);
+                return Ok((terminal, None, None));
             }
-            Ok(SelectedResolutionStageOutcome::Unavailable(_)) => {
-                note(false, "builder_unavailable");
-                return outcome;
+            if !reads.receipt_is_reusable(receipt.as_ref(), active_model_set_hash) {
+                return Ok((
+                    SelectedResolutionStageOutcome::Ready,
+                    None,
+                    Some("receipt_uncertifiable"),
+                ));
             }
-            Err(_) => {
-                note(false, "builder_error");
-                return outcome;
+            // A certified builder can publish immutable capsules itself. Like the pre-PR
+            // cold path, this is Ready, but its pre-build key must not retain the result.
+            match inventory.publication_data_version() {
+                Ok(Some(version)) if version == key.main_data_version => {}
+                Ok(_) => {
+                    return Ok((
+                        SelectedResolutionStageOutcome::Ready,
+                        None,
+                        Some("unretained_data_version_advanced_during_build"),
+                    ));
+                }
+                Err(error) => {
+                    note(false, "post_build_data_version_error");
+                    return Err(error);
+                }
+            }
+            let captured = MacroFrontOutput::capture(self, receipt, reads);
+            if let Some((reason, terminal)) = self.macro_front_interruption(cancellation) {
+                note(false, reason);
+                return Ok((terminal, None, None));
+            }
+            let output = match captured {
+                Ok(Some(output)) => output,
+                Ok(None) => {
+                    return Ok((
+                        SelectedResolutionStageOutcome::Ready,
+                        None,
+                        Some("construction_refused"),
+                    ));
+                }
+                Err(error) => {
+                    eprintln!("macro frontier retention skipped: {error}");
+                    return Ok((
+                        SelectedResolutionStageOutcome::Ready,
+                        None,
+                        Some("capture_error"),
+                    ));
+                }
+            };
+            match inventory.publication_data_version() {
+                Ok(Some(version)) if version == key.main_data_version => {}
+                Ok(_) => {
+                    return Ok((
+                        SelectedResolutionStageOutcome::Ready,
+                        None,
+                        Some("unretained_data_version_advanced_during_copy"),
+                    ));
+                }
+                Err(error) => {
+                    note(false, "post_copy_data_version_error");
+                    return Err(error);
+                }
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            if FORCE_MACRO_ADMISSION_REFUSAL.with(Cell::get) {
+                return Ok((
+                    SelectedResolutionStageOutcome::Ready,
+                    None,
+                    Some("forced_admission_refusal"),
+                ));
+            }
+            Ok((SelectedResolutionStageOutcome::Ready, Some(output), None))
+        })()?;
+        if matches!(outcome, SelectedResolutionStageOutcome::Ready) {
+            if let Some((reason, terminal)) = self.macro_front_interruption(cancellation) {
+                note(false, reason);
+                return Ok(terminal);
+            }
+            frontier_guard.commit();
+            if let Some(output) = retain_output {
+                cache.observe_key(&key);
+                let reserved_bytes = output.reserved_bytes();
+                let admitted =
+                    matches!(cache.region.insert(key, output), BudgetedValue::Retained(_));
+                note(
+                    false,
+                    if admitted {
+                        miss_reason
+                    } else {
+                        "admission_refused"
+                    },
+                );
+                crate::profiling::note_with(|| {
+                    let stats = cache.region.stats();
+                    format!(
+                        "rust_caller::macro_front_admission reader={reader:?} admitted={admitted} reserved_bytes={reserved_bytes} entries={} entry_metadata_bytes={} held_entry_metadata_bytes={} evictions={} refusals={}",
+                        stats.entries,
+                        stats.accounted_bytes,
+                        stats.deferred_bytes,
+                        stats.evictions,
+                        stats.refused_admissions
+                    )
+                });
+            } else if let Some(reason) = unretained_reason {
+                note(false, reason);
             }
         }
-        // A terminal requester state is never merely an optional-admission refusal.
-        if let Some((reason, terminal)) = self.macro_front_interruption(cancellation) {
-            note(false, reason);
-            return Ok(terminal);
-        }
-        if !reads.receipt_is_reusable(receipt.as_ref(), active_model_set_hash) {
-            note(false, "receipt_uncertifiable");
-            return outcome;
-        }
-        // A certified builder can publish immutable capsules itself. Like the pre-PR
-        // cold path, this is Ready, but its pre-build key must not retain the result.
-        match inventory.publication_data_version() {
-            Ok(Some(version)) if version == key.main_data_version => {}
-            Ok(_) => {
-                note(false, "unretained_data_version_advanced_during_build");
-                return outcome;
-            }
-            Err(error) => {
-                note(false, "post_build_data_version_error");
-                return Err(error);
-            }
-        }
-        let captured = MacroFrontOutput::capture(self, receipt, reads);
-        if let Some((reason, terminal)) = self.macro_front_interruption(cancellation) {
-            note(false, reason);
-            return Ok(terminal);
-        }
-        let output = match captured {
-            Ok(Some(output)) => output,
-            Ok(None) => {
-                note(false, "construction_refused");
-                return outcome;
-            }
-            Err(error) => {
-                eprintln!("macro frontier retention skipped: {error}");
-                note(false, "capture_error");
-                return outcome;
-            }
-        };
-        match inventory.publication_data_version() {
-            Ok(Some(version)) if version == key.main_data_version => {}
-            Ok(_) => {
-                note(false, "unretained_data_version_advanced_during_copy");
-                return outcome;
-            }
-            Err(error) => {
-                note(false, "post_copy_data_version_error");
-                return Err(error);
-            }
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        if FORCE_MACRO_ADMISSION_REFUSAL.with(Cell::get) {
-            note(false, "forced_admission_refusal");
-            return outcome;
-        }
-        cache.observe_key(&key);
-        let reserved_bytes = output.reserved_bytes();
-        let admitted = matches!(cache.region.insert(key, output), BudgetedValue::Retained(_));
-        note(
-            false,
-            if admitted {
-                miss_reason
-            } else {
-                "admission_refused"
-            },
-        );
-        crate::profiling::note_with(|| {
-            let stats = cache.region.stats();
-            format!(
-                "rust_caller::macro_front_admission reader={reader:?} admitted={admitted} reserved_bytes={reserved_bytes} entries={} entry_metadata_bytes={} held_entry_metadata_bytes={} evictions={} refusals={}",
-                stats.entries,
-                stats.accounted_bytes,
-                stats.deferred_bytes,
-                stats.evictions,
-                stats.refused_admissions
-            )
-        });
-        outcome
+        Ok(outcome)
     }
 
     fn macro_front_is_pristine(&self) -> bool {
@@ -8269,19 +9636,76 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         self.ready.inventory.publication_data_version()
     }
 
+    /// Record what SQLite rolling back the enclosing crate-stage transaction
+    /// records, without arranging an interrupted TEMP write.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn mark_stage_transaction_lost_for_test(&self) {
+        self.ready.inventory.mark_stage_transaction_lost_for_test();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    pub fn macro_stage_producer_and_path_counts_for_test(&self) -> Result<(usize, usize)> {
+        let connection = self.ready.inventory.connection();
+        let producers: usize = connection.query_row(
+            "SELECT COUNT(*) FROM temp.selected_resolution_stage_producers",
+            [],
+            |row| row.get(0),
+        )?;
+        let paths: usize = connection.query_row(
+            "SELECT COUNT(*) FROM temp.selected_resolution_stage_paths",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok((producers, paths))
+    }
+
+    fn needs_macro_frontier_check(&self, files: &[&Path]) -> bool {
+        let checked = self.ready.checked_macro_frontier_files.borrow();
+        files
+            .iter()
+            .any(|file| !checked.contains(Path::new(&canonical_macro_caller_key(file))))
+    }
+
+    fn begin_macro_frontier_transaction(&self) -> MacroFrontierTransactionGuard<'_, 'store> {
+        MacroFrontierTransactionGuard {
+            inventory: &self.ready.inventory,
+            terminal_stale: &self.ready.terminal_stale,
+            macro_overlay: &self.ready.macro_overlay,
+            prepared_macro_files: &self.ready.prepared_macro_files,
+            checked_macro_frontier_files: &self.ready.checked_macro_frontier_files,
+            staging_cap: self.ready.inventory.begin_macro_frontier_staging(),
+            stage: RefCell::new(None),
+            added_overlay_files: RefCell::new(Vec::new()),
+            added_prepared_macro_files: RefCell::new(Vec::new()),
+            added_checked_files: RefCell::new(Vec::new()),
+            committed: false,
+        }
+    }
+
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn prepare_selected_macro_frontiers_uncached(
         &self,
         files: &[&Path],
         cancellation: &CancellationToken,
+        tx: &MacroFrontierTransactionGuard<'_, 'store>,
     ) -> Result<SelectedResolutionStageOutcome> {
         if cancellation.is_cancelled() {
             return Ok(SelectedResolutionStageOutcome::Cancelled);
         }
         self.ready.inventory.enable_derive_helper_decisions();
+        let normalized_files = files
+            .iter()
+            .map(|file| PathBuf::from(canonical_macro_caller_key(file)))
+            .collect::<Vec<_>>();
         let needs_frontier_check = {
             let checked = self.ready.checked_macro_frontier_files.borrow();
-            files.iter().any(|file| !checked.contains(*file))
+            normalized_files.iter().any(|file| !checked.contains(file))
         };
         if !needs_frontier_check {
             return Ok(SelectedResolutionStageOutcome::Ready);
@@ -8289,27 +9713,31 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         let _macro_timing = crate::profiling::scope("rust_caller::macro_frontiers");
         #[cfg(any(test, feature = "test-support"))]
         MACRO_FRONTIER_PREPARATIONS.with(|cell| cell.set(cell.get() + 1));
-        let pending_callers = {
+        let mut pending_callers = {
             let checked = self.ready.checked_macro_frontier_files.borrow();
-            files
+            normalized_files
                 .iter()
-                .copied()
                 .filter(|file| !checked.contains(*file))
+                .cloned()
                 .collect::<Vec<_>>()
         };
-        let macro_item_hosts = self.rust_macro_item_hosts(&pending_callers)?;
+        pending_callers.sort_unstable();
+        pending_callers.dedup();
+        let pending_refs = pending_callers
+            .iter()
+            .map(PathBuf::as_path)
+            .collect::<Vec<_>>();
+        let macro_item_hosts = self.rust_macro_item_hosts(&pending_refs)?;
         if cancellation.is_cancelled() {
             return Ok(SelectedResolutionStageOutcome::Cancelled);
         }
-        let mut requested = pending_callers
-            .iter()
-            .map(|file| file.to_path_buf())
-            .collect::<Vec<_>>();
+        let mut requested = pending_callers;
         {
             let checked = self.ready.checked_macro_frontier_files.borrow();
             requested.extend(
                 macro_item_hosts
                     .into_iter()
+                    .map(|host| PathBuf::from(canonical_macro_caller_key(&host)))
                     .filter(|host| !checked.contains(host)),
             );
         }
@@ -8319,10 +9747,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         {
             let checked = self.ready.checked_macro_frontier_files.borrow();
             for file in &requested {
-                let path = crate::path_utils::rel_path_string(&ProjectFile::new(
-                    self.ready.project.root(),
-                    file,
-                ));
+                let path = canonical_macro_caller_key(file);
                 for host in self
                     .ready
                     .inventory
@@ -8330,7 +9755,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                     .prepare_cached(rust_crate_context::MACRO_HOST_FILES)?
                     .query_map([path], |row| row.get::<_, String>(0))?
                 {
-                    let host = PathBuf::from(host?);
+                    let host = PathBuf::from(canonical_macro_caller_str(&host?));
                     if !checked.contains(&host) {
                         demanded.push(host);
                     }
@@ -8346,9 +9771,10 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                 SelectedResolutionStageOutcome::Ready
             });
         }
+        let mut seen_macro_files = HashSet::default();
         let mut macro_files = Vec::new();
         for caller in &demanded {
-            let Some(mount) = self.rust_macro_capsule(&selected_path_key(caller))? else {
+            let Some(mount) = self.rust_macro_capsule(&canonical_macro_caller_key(caller))? else {
                 continue;
             };
             if cancellation.is_cancelled() {
@@ -8358,23 +9784,27 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                 .macro_rows()
                 .has_inputs(self.ready.inventory.connection(), mount.blob_id())?
             {
-                macro_files.push(mount.mount().persisted_relative_path().to_owned());
+                let normalized =
+                    canonical_macro_caller_str(mount.mount().persisted_relative_path());
+                if seen_macro_files.insert(normalized.clone()) {
+                    macro_files.push(normalized);
+                }
             }
         }
         if macro_files.is_empty() {
             if cancellation.is_cancelled() {
                 return Ok(SelectedResolutionStageOutcome::Cancelled);
             }
-            self.ready
-                .checked_macro_frontier_files
-                .borrow_mut()
-                .extend(demanded);
+            tx.record_checked_files(demanded);
             return Ok(SelectedResolutionStageOutcome::Ready);
         }
+        // Everything above only reads; the overlay and frontier preparation
+        // below write TEMP stage rows.
+        tx.begin_stage()?;
         if let outcome @ (SelectedResolutionStageOutcome::Cancelled
         | SelectedResolutionStageOutcome::Stale(_)
         | SelectedResolutionStageOutcome::Unavailable(_)) =
-            self.prepare_selected_macro_reference_overlay(&macro_files, cancellation)?
+            self.prepare_selected_macro_reference_overlay(&macro_files, cancellation, tx)?
         {
             return Ok(outcome);
         }
@@ -8382,7 +9812,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
             if let outcome @ (SelectedResolutionStageOutcome::Cancelled
             | SelectedResolutionStageOutcome::Stale(_)
             | SelectedResolutionStageOutcome::Unavailable(_)) =
-                self.prepare_selected_macro_file_frontiers(Path::new(file), cancellation)?
+                self.prepare_selected_macro_file_frontiers(Path::new(file), cancellation, tx)?
             {
                 return Ok(outcome);
             }
@@ -8390,10 +9820,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         if cancellation.is_cancelled() {
             return Ok(SelectedResolutionStageOutcome::Cancelled);
         }
-        self.ready
-            .checked_macro_frontier_files
-            .borrow_mut()
-            .extend(demanded);
+        tx.record_checked_files(demanded);
         Ok(SelectedResolutionStageOutcome::Ready)
     }
 
@@ -8463,11 +9890,23 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         &self,
         caller: &Path,
         cancellation: &CancellationToken,
+        tx: &MacroFrontierTransactionGuard<'_, 'store>,
     ) -> Result<SelectedResolutionStageOutcome> {
-        if self.ready.prepared_macro_files.borrow().contains(caller) {
+        debug_assert!(tx.stage_begun(), "macro stage write without a stage guard");
+        if let Some(reason) = self.ready.terminal_stale() {
+            return Ok(SelectedResolutionStageOutcome::Stale(reason));
+        }
+        let caller_key = canonical_macro_caller_key(caller);
+        let normalized_caller = PathBuf::from(&caller_key);
+        if self
+            .ready
+            .prepared_macro_files
+            .borrow()
+            .contains(&normalized_caller)
+        {
             return Ok(SelectedResolutionStageOutcome::Ready);
         }
-        let Some(mount) = self.rust_macro_capsule(&selected_path_key(caller))? else {
+        let Some(mount) = self.rust_macro_capsule(&caller_key)? else {
             return Ok(SelectedResolutionStageOutcome::Ready);
         };
         let connection = self.ready.inventory.connection();
@@ -8481,16 +9920,16 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         | SelectedResolutionStageOutcome::Stale(_)
         | SelectedResolutionStageOutcome::Unavailable(_)) = self
             .prepare_selected_macro_reference_overlay(
-                &[caller.to_string_lossy().into_owned()],
+                std::slice::from_ref(&caller_key),
                 cancellation,
+                tx,
             )?
         {
-            return Ok(outcome);
+            return Ok(self.ready.latch_stage_outcome(outcome));
         }
-        let caller_path = crate::path_utils::normalize_pattern(&caller.to_string_lossy());
         let included_sources = connection
             .prepare_cached(rust_crate_context::MACRO_INCLUDE_STARTS)?
-            .query_map([caller_path], |row| {
+            .query_map([&caller_key], |row| {
                 Ok((
                     row.get::<_, usize>(0)?,
                     row.get::<_, String>(1)?,
@@ -8498,7 +9937,8 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let stage = super::resolution_stage::SelectedResolutionStage::new(&self.ready.inventory);
+        let stage =
+            super::resolution_stage::SelectedResolutionStage::for_macro_frontier(tx.staging_cap());
         let host = self
             .ready
             .inventory
@@ -8553,8 +9993,10 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                     ));
                 };
                 if source.blob_id() != *blob {
-                    return Ok(SelectedResolutionStageOutcome::Stale(
-                        SelectedResolutionStale::MountInventoryChanged,
+                    return Ok(self.ready.latch_stage_outcome(
+                        SelectedResolutionStageOutcome::Stale(
+                            SelectedResolutionStale::MountInventoryChanged,
+                        ),
                     ));
                 }
                 match stage.close_included_macro_input(
@@ -8565,7 +10007,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                     cancellation,
                 )? {
                     SelectedResolutionStageOutcome::Ready => included = true,
-                    terminal => return Ok(terminal),
+                    terminal => return Ok(self.ready.latch_stage_outcome(terminal)),
                 }
             }
             if included {
@@ -8654,16 +10096,13 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
                 _ => unreachable!("only structurally closed macro input reaches publication"),
             };
             if !matches!(outcome, SelectedResolutionStageOutcome::Ready) {
-                return Ok(outcome);
+                return Ok(self.ready.latch_stage_outcome(outcome));
             }
         }
         if cancellation.is_cancelled() {
             return Ok(SelectedResolutionStageOutcome::Cancelled);
         }
-        self.ready
-            .prepared_macro_files
-            .borrow_mut()
-            .insert(caller.to_path_buf());
+        tx.record_prepared_macro_file(normalized_caller);
         Ok(SelectedResolutionStageOutcome::Ready)
     }
 
@@ -8674,41 +10113,60 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         position: usize,
         name: &str,
         cancellation: &CancellationToken,
-    ) -> Result<RustSelectedBuildOutcome<Option<(PathBuf, SourceDeclarationId)>>> {
+    ) -> Result<RustSelectedBuildOutcome<RustMacroDefinitionOutcome<(PathBuf, SourceDeclarationId)>>>
+    {
         if cancellation.is_cancelled() {
             return Ok(RustSelectedBuildOutcome::Stopped);
         }
         let caller = crate::path_utils::normalize_pattern(&caller.to_string_lossy());
         let mut nearest = None;
         let mut selected = BTreeSet::new();
+        let mut open = false;
         let mut statement = self
             .ready
             .inventory
             .connection()
             .prepare_cached(rust_crate_context::SELECT_IMPORTED_MACRO_DEFINITION)?;
         for row in statement.query_map(rusqlite::params![caller, position, name], |row| {
-            Ok((
-                PathBuf::from(row.get::<_, String>(0)?),
-                SourceDeclarationId::new(row.get::<_, u32>(1)?),
-                (row.get::<_, i64>(2)?, row.get::<_, bool>(3)?),
-            ))
+            let candidate = row
+                .get::<_, Option<u32>>(1)?
+                .map(|id| {
+                    Ok::<_, rusqlite::Error>((
+                        PathBuf::from(row.get::<_, String>(0)?),
+                        SourceDeclarationId::new(id),
+                    ))
+                })
+                .transpose()?;
+            Ok((candidate, (row.get::<_, i64>(2)?, row.get::<_, bool>(3)?)))
         })? {
             if cancellation.is_cancelled() {
                 return Ok(RustSelectedBuildOutcome::Stopped);
             }
-            let (file, declaration, rank) = row?;
+            let (candidate, rank) = row?;
             if nearest.is_some_and(|previous| rank > previous) {
                 continue;
             }
             if nearest.is_none_or(|previous| rank < previous) {
                 selected.clear();
+                open = false;
                 nearest = Some(rank);
             }
-            selected.insert((file, declaration));
+            if let Some(candidate) = candidate {
+                selected.insert(candidate);
+            } else {
+                open = true;
+            }
         }
-        Ok(RustSelectedBuildOutcome::Ready((selected.len() == 1).then(
-            || selected.pop_first().expect("unique selected macro"),
-        )))
+        let outcome = if open {
+            RustMacroDefinitionOutcome::UnprovenActivation
+        } else if selected.len() == 1 {
+            RustMacroDefinitionOutcome::Resolved(
+                selected.pop_first().expect("unique selected macro"),
+            )
+        } else {
+            RustMacroDefinitionOutcome::Missing
+        };
+        Ok(RustSelectedBuildOutcome::Ready(outcome))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -9110,6 +10568,9 @@ fn inventory_macro_gaps(
                 unit_key,
                 module_path: module_path.into(),
                 macro_name: macro_name.into(),
+                decided: item["decided"]
+                    .as_bool()
+                    .ok_or_else(|| StoreError::corrupt("missing macro inventory decided key"))?,
             };
             let Some(answer) = typed.rust_macro_invocations(&question, cancellation)? else {
                 assert!(
@@ -9131,8 +10592,9 @@ fn inventory_macro_gaps(
             {
                 return Err(missing_read_reuse_authority("Rust macro invocation"));
             }
-            // No producer verdict matched the name form, or a matching verdict
-            // has no anchor (the reader then answers empty). Keep the obligation
+            // The owner publishes no such key (an unpublished unit, an absent key or
+            // module, the empty name), or a published site has no anchor: the reader
+            // then answers empty and unavailable, never a count of zero. Keep the obligation
             // unanchored: model coverage is refused and the answer stays
             // incomplete, as for an own invocation whose facts are unpersisted.
             if answer.invocations.is_empty() {
@@ -9428,7 +10890,7 @@ fn retained_gap_frontiers(
         } else if let Some((origin, _)) = persisted {
             match crate::analyzer::store::resolution_prepare::resolution_rows::gap_origin_from_code(
                 origin,
-            ) {
+            )? {
                 crate::analyzer::resolution::LoweringGapOrigin::Extracted(
                     brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::GeneratedItemSurface,
                 ) => SelectedRustGapFrontierKind::GeneratedItemSurface,
@@ -9553,6 +11015,15 @@ fn visit_matching_selected_definitions(
     Ok(std::ops::ControlFlow::Continue(()))
 }
 
+#[derive(Clone, Copy)]
+enum RustDeclarationProjectionContext<'a> {
+    Declaration,
+    Reference(&'a crate::analyzer::resolution::ResolutionAnswer),
+    ReferenceProof(&'a crate::analyzer::resolution::ResolutionAnswer),
+    PhysicalProof,
+    CallerOwner(&'a [([u8; 32], String)]),
+}
+
 /// Every row of a mount is in one file and a file has one package naming, so
 /// the naming is read once here and every row the caller hydrates reuses it.
 /// A caller that walks a mount's rows builds one of these before the walk.
@@ -9596,6 +11067,275 @@ impl RustMountUnits {
             &self.file,
             fq,
             package_segment_count,
+        ))
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    fn projected_unit(
+        &self,
+        ready: &ReadySelectedResolution<'_, '_>,
+        row: &super::HydratedCandidateRow,
+        context: RustDeclarationProjectionContext<'_>,
+        definition: SemanticId,
+    ) -> Result<std::result::Result<CodeUnit, super::resolution_selection::MissingDefinitionReason>>
+    {
+        use super::resolution_selection::MissingDefinitionReason;
+        use super::rust_crates::declaration_placements::{
+            RustFilePlacementRead, ordinary_shared_module, place_anchored_declaration,
+            placement_read_key, placements_for_file,
+        };
+        let unit = self.unit(row)?;
+        let Some(identity) = row.fq.as_ref() else {
+            return Ok(Ok(unit));
+        };
+        let Some(anchor) = identity.anchor else {
+            return Ok(Ok(unit));
+        };
+        let conn = ready.inventory.connection();
+        let overlay_delta = ready.inventory.rust_overlay_placement_delta()?;
+        if overlay_delta.is_some_and(|delta| delta.is_globally_invalidated()) {
+            ready.refuse_selected_read_reuse();
+            return Ok(Err(MissingDefinitionReason::UnplacedDefinition));
+        }
+        let mut placements = match placements_for_file(conn, self.file.rel_path())? {
+            Some(RustFilePlacementRead::Complete(placements)) => placements,
+            incomplete => {
+                ready.refuse_selected_read_reuse();
+                return Ok(Err(if incomplete.is_some() {
+                    MissingDefinitionReason::UnplacedDefinition
+                } else {
+                    MissingDefinitionReason::RustPlacementUnpublished
+                }));
+            }
+        };
+        let broadly_invalidated = overlay_delta.map(|delta| delta.broadly_invalidated_topologies());
+        let has_broad_invalidation = broadly_invalidated.is_some_and(|set| !set.is_empty());
+        let (unplaced_placements, added_file_topologies) = match overlay_delta {
+            Some(delta) => {
+                let rel_path_str = super::rust_crates::stable_path(self.file.rel_path());
+                (
+                    delta.unplaced_placements_for_file(&rel_path_str),
+                    delta.added_topologies_for_file(&rel_path_str),
+                )
+            }
+            None => (None, None),
+        };
+        let has_added_edge_or_matching_broad = added_file_topologies
+            .is_some_and(|set| !set.is_empty())
+            || broadly_invalidated.is_some_and(|broadly| {
+                !broadly.is_empty()
+                    && (placements.is_empty()
+                        || placements
+                            .iter()
+                            .any(|candidate| broadly.contains(&candidate.topology)))
+            });
+        // When another crate topology is broadly invalidated (e.g., an edited
+        // item macro that could activate a cross-crate `#[path] mod`), route-
+        // bearing contexts must still verify that their witness/caller topology
+        // is not the broadly invalidated crate rather than blindly certifying
+        // a sole saved placement in an unrelated crate.
+        let broad_requires_route_check = has_broad_invalidation
+            && matches!(
+                context,
+                RustDeclarationProjectionContext::Reference(_)
+                    | RustDeclarationProjectionContext::ReferenceProof(_)
+                    | RustDeclarationProjectionContext::CallerOwner(_)
+            );
+        let overlay_touched = unplaced_placements.is_some_and(|set| !set.is_empty())
+            || has_added_edge_or_matching_broad
+            || broad_requires_route_check;
+        if overlay_touched {
+            ready.refuse_selected_read_reuse();
+            if placements.is_empty() && has_added_edge_or_matching_broad {
+                return Ok(Err(MissingDefinitionReason::UnplacedDefinition));
+            }
+        } else {
+            ready.record_declaration_placement_read(placement_read_key(
+                self.file.rel_path(),
+                &placements,
+            ));
+        }
+        if placements.is_empty() {
+            return Ok(Ok(unit));
+        }
+        let tail = unit
+            .fq()
+            .suffix_from(unit.fq().len() - identity.expected_segment_count);
+        // Project from the unfiltered persisted placements before dropping
+        // overlay-removed mounts so surviving route-selected definitions retain
+        // `has_multiple_rust_placements()` while placement discovery is partial.
+        let mut projected = place_anchored_declaration(
+            &unit,
+            anchor,
+            &tail,
+            identity.package_tail_segments,
+            &placements,
+        );
+        let mut removed_any = false;
+        let mut removed_crate_containers = HashSet::<([u8; 32], String)>::default();
+        if let Some(unplaced) = unplaced_placements
+            && !unplaced.is_empty()
+        {
+            let original_count = placements.len();
+            let projected_matches_placements = projected.len() == original_count;
+            let mut surviving_placements = Vec::with_capacity(original_count);
+            let mut surviving_projected = if projected_matches_placements {
+                Vec::with_capacity(original_count)
+            } else {
+                Vec::new()
+            };
+            let mut projected_iter =
+                projected_matches_placements.then(|| std::mem::take(&mut projected).into_iter());
+            for candidate in placements.iter() {
+                let maybe_view = projected_iter.as_mut().and_then(Iterator::next);
+                if unplaced.contains(&(candidate.topology, candidate.container().to_owned())) {
+                    removed_crate_containers
+                        .insert((candidate.crate_key, candidate.container().to_owned()));
+                } else {
+                    surviving_placements.push(candidate.clone());
+                    if let Some(view) = maybe_view {
+                        surviving_projected.push(view);
+                    }
+                }
+            }
+            removed_any = surviving_placements.len() != original_count;
+            if removed_any && surviving_placements.is_empty() {
+                return Ok(Err(MissingDefinitionReason::UnplacedDefinition));
+            }
+            placements = std::sync::Arc::new(surviving_placements);
+            if projected_matches_placements {
+                projected = surviving_projected;
+            }
+        }
+        if projected.len() == 1
+            && !has_added_edge_or_matching_broad
+            && !removed_any
+            && !broad_requires_route_check
+        {
+            return Ok(Ok(projected
+                .pop()
+                .expect("one certified physical definition")));
+        }
+        let has_physical_name = projected.iter().any(|view| view.fq() == unit.fq());
+        let topology_invalidated = |topology_id: i64| {
+            added_file_topologies.is_some_and(|set| set.contains(&topology_id))
+                || broadly_invalidated.is_some_and(|set| set.contains(&topology_id))
+        };
+        let witness_topology_removed = |topology_id: i64| {
+            unplaced_placements.is_some_and(|set| {
+                set.iter()
+                    .any(|(removed_topology, _)| *removed_topology == topology_id)
+            })
+        };
+        match context {
+            RustDeclarationProjectionContext::Reference(binding)
+            | RustDeclarationProjectionContext::ReferenceProof(binding) => {
+                let mut witnesses = binding.witnesses().iter().filter(|witness| {
+                    witness.target() == definition
+                        && witness.candidate_outcome()
+                            == Some(crate::analyzer::structural::CandidateOutcome::Selected)
+                });
+                if let Some(route_summary) = witnesses
+                    .next()
+                    .and_then(|witness| witness.rust_route_topology)
+                    && witnesses.all(|witness| witness.rust_route_topology == Some(route_summary))
+                    && route_summary.encoded() > 0
+                    && let Some((topology_id, unit_key)) = conn
+                        .prepare_cached(
+                            "SELECT topology_id, unit_key FROM temp.selected_rust_unit_summaries WHERE summary_id = ?1 LIMIT 1",
+                        )?
+                        .query_row([route_summary.encoded()], |row| {
+                            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                        })
+                        .optional()?
+                    && !topology_invalidated(topology_id)
+                    && !witness_topology_removed(topology_id)
+                    && let Ok(crate_key) = <[u8; 32]>::try_from(unit_key)
+                {
+                    if projected.len() == 1 {
+                        if placements.iter().any(|candidate| {
+                            candidate.topology == topology_id && candidate.crate_key == crate_key
+                        }) {
+                            return Ok(Ok(projected.pop().expect("one route-selected definition")));
+                        }
+                    } else {
+                        projected.retain(|unit| {
+                            placements.iter().any(|candidate| {
+                                candidate.topology == topology_id
+                                    && candidate.crate_key == crate_key
+                                    && unit.rust_placement_crate() == Some(candidate.crate_key)
+                            })
+                        });
+                        if projected.len() == 1 {
+                            return Ok(Ok(projected.pop().expect("one route-selected definition")));
+                        }
+                    }
+                }
+            }
+            RustDeclarationProjectionContext::CallerOwner(caller_placements)
+                if !caller_placements.is_empty()
+                    && !caller_placements
+                        .iter()
+                        .any(|pair| removed_crate_containers.contains(pair)) =>
+            {
+                if projected.len() == 1 {
+                    if placements.iter().any(|placement| {
+                        !topology_invalidated(placement.topology)
+                            && caller_placements.iter().any(|(crate_key, container)| {
+                                placement.crate_key == *crate_key
+                                    && placement.container() == container.as_str()
+                            })
+                    }) {
+                        return Ok(Ok(projected
+                            .pop()
+                            .expect("one confirming-view owner definition")));
+                    }
+                } else {
+                    let mut matched = placements
+                        .iter()
+                        .zip(projected.iter())
+                        .filter(|(placement, _)| {
+                            !topology_invalidated(placement.topology)
+                                && caller_placements.iter().any(|(crate_key, container)| {
+                                    placement.crate_key == *crate_key
+                                        && placement.container() == container.as_str()
+                                })
+                        })
+                        .map(|(_, view)| view.clone())
+                        .collect::<Vec<_>>();
+                    matched.sort();
+                    matched.dedup();
+                    if matched.len() == 1 {
+                        return Ok(Ok(matched
+                            .pop()
+                            .expect("one confirming-view owner definition")));
+                    }
+                }
+            }
+            _ => {}
+        }
+        // A crate-partitioned reverse proof can compare the written source
+        // declaration even when a purely lexical path carries no export.
+        if !has_added_edge_or_matching_broad
+            && !removed_any
+            && !broad_requires_route_check
+            && matches!(
+                context,
+                RustDeclarationProjectionContext::PhysicalProof
+                    | RustDeclarationProjectionContext::ReferenceProof(_)
+                    | RustDeclarationProjectionContext::CallerOwner(_)
+            )
+            && ordinary_shared_module(&placements)
+            && has_physical_name
+        {
+            return Ok(Ok(unit));
+        }
+        Ok(Err(
+            if has_added_edge_or_matching_broad || removed_any || broad_requires_route_check {
+                MissingDefinitionReason::UnplacedDefinition
+            } else {
+                MissingDefinitionReason::UncertifiedDefinition
+            },
         ))
     }
 }
@@ -9655,11 +11395,14 @@ fn selected_reference_source_sites(
 }
 
 /// The outcome of attributing every enumerated reference site to its enclosing
-/// `CodeUnit`. Neither caller consumes the projected units, so this carries no
-/// payload: the sites themselves receive the attribution.
+/// `CodeUnit`. When a site's enclosing declaration still has multiple
+/// indistinguishable placements even after scoping to its confirming view(s),
+/// that site's `enclosing` stays `None` and its reference id is reported in
+/// `uncertified_sites` so the caller records incompleteness instead of aborting
+/// the whole reverse search.
 pub(crate) enum SelectedRustReferenceOwnerProjection {
-    Complete,
-    Unavailable,
+    Complete { uncertified_sites: Vec<SemanticId> },
+    Unavailable(super::resolution_selection::MissingDefinitionReason),
     Cancelled,
 }
 
@@ -9678,47 +11421,107 @@ fn project_rust_reference_owners(
     ready: &ReadySelectedResolution<'_, '_>,
     mounts: SelectedMountTable<'_, '_>,
     source_sites: &mut [SelectedReferenceSourceSite],
+    confirming_placements: &HashMap<SemanticId, Vec<([u8; 32], String)>>,
     cancellation: &CancellationToken,
 ) -> Result<SelectedRustReferenceOwnerProjection> {
-    let owners = source_sites
-        .iter()
-        .filter_map(|site| {
-            site.metadata
-                .and_then(|metadata| metadata.reference_owner())
-        })
-        .flatten()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect::<Vec<_>>();
-    let projected = match project_rust_source_definitions(
-        ready,
-        mounts,
-        &owners,
-        cancellation,
-        &ResolutionSession::unbounded(),
-    )? {
-        SelectedRustSourceDefinitionProjection::Complete(projected) => projected,
-        SelectedRustSourceDefinitionProjection::Unavailable(_) => {
-            return Ok(SelectedRustReferenceOwnerProjection::Unavailable);
+    use super::resolution_selection::MissingDefinitionReason;
+
+    type CallerPlacement = ([u8; 32], String);
+    enum ProjectedCallerOwner {
+        Resolved(Option<CodeUnit>),
+        AmbiguousPlacement,
+    }
+
+    let empty_hints: &[CallerPlacement] = &[];
+    let mut owners_by_hints: BTreeMap<&[CallerPlacement], BTreeSet<SemanticId>> = BTreeMap::new();
+    for site in source_sites.iter() {
+        if let Some(Some(owner)) = site
+            .metadata
+            .and_then(|metadata| metadata.reference_owner())
+        {
+            let hints = confirming_placements
+                .get(&site.reference)
+                .map_or(empty_hints, Vec::as_slice);
+            owners_by_hints.entry(hints).or_default().insert(owner);
         }
-        SelectedRustSourceDefinitionProjection::Cancelled => {
-            return Ok(SelectedRustReferenceOwnerProjection::Cancelled);
-        }
+    }
+
+    let extract_owner = |definition: SelectedRustSourceDefinition| match definition {
+        SelectedRustSourceDefinition::Unit(unit, _) => Some(unit),
+        SelectedRustSourceDefinition::Lexical(_)
+        | SelectedRustSourceDefinition::UniverseEntry
+        | SelectedRustSourceDefinition::WithoutUnit { .. } => None,
     };
-    let projected_by_owner = projected
-        .into_iter()
-        .map(|(semantic, definition)| {
-            (
-                semantic,
-                match definition {
-                    SelectedRustSourceDefinition::Unit(unit, _) => Some(unit),
-                    SelectedRustSourceDefinition::Lexical(_)
-                    | SelectedRustSourceDefinition::UniverseEntry
-                    | SelectedRustSourceDefinition::WithoutUnit { .. } => None,
-                },
-            )
-        })
-        .collect::<HashMap<_, _>>();
+
+    let mut projected_by_key: HashMap<(&[CallerPlacement], SemanticId), ProjectedCallerOwner> =
+        HashMap::default();
+    for (hints, group_owners) in owners_by_hints {
+        let owners = group_owners.into_iter().collect::<Vec<_>>();
+        match project_rust_source_definitions_in_context(
+            ready,
+            mounts,
+            &owners,
+            cancellation,
+            &ResolutionSession::unbounded(),
+            RustDeclarationProjectionContext::CallerOwner(hints),
+        )? {
+            SelectedRustSourceDefinitionProjection::Complete(projected) => {
+                for (semantic, definition) in projected {
+                    projected_by_key.insert(
+                        (hints, semantic),
+                        ProjectedCallerOwner::Resolved(extract_owner(definition)),
+                    );
+                }
+            }
+            SelectedRustSourceDefinitionProjection::Unavailable(
+                MissingDefinitionReason::UncertifiedDefinition,
+            ) => {
+                // Only degrade the specific owner(s) whose placements remain
+                // indistinguishable; still fail closed on unplaced/unpublished
+                // files or store corruption.
+                for owner in owners {
+                    match project_rust_source_definitions_in_context(
+                        ready,
+                        mounts,
+                        std::slice::from_ref(&owner),
+                        cancellation,
+                        &ResolutionSession::unbounded(),
+                        RustDeclarationProjectionContext::CallerOwner(hints),
+                    )? {
+                        SelectedRustSourceDefinitionProjection::Complete(mut projected) => {
+                            let (_, definition) = projected
+                                .pop()
+                                .expect("single owner projection yields one entry");
+                            projected_by_key.insert(
+                                (hints, owner),
+                                ProjectedCallerOwner::Resolved(extract_owner(definition)),
+                            );
+                        }
+                        SelectedRustSourceDefinitionProjection::Unavailable(
+                            MissingDefinitionReason::UncertifiedDefinition,
+                        ) => {
+                            projected_by_key
+                                .insert((hints, owner), ProjectedCallerOwner::AmbiguousPlacement);
+                        }
+                        SelectedRustSourceDefinitionProjection::Unavailable(reason) => {
+                            return Ok(SelectedRustReferenceOwnerProjection::Unavailable(reason));
+                        }
+                        SelectedRustSourceDefinitionProjection::Cancelled => {
+                            return Ok(SelectedRustReferenceOwnerProjection::Cancelled);
+                        }
+                    }
+                }
+            }
+            SelectedRustSourceDefinitionProjection::Unavailable(reason) => {
+                return Ok(SelectedRustReferenceOwnerProjection::Unavailable(reason));
+            }
+            SelectedRustSourceDefinitionProjection::Cancelled => {
+                return Ok(SelectedRustReferenceOwnerProjection::Cancelled);
+            }
+        }
+    }
+
+    let mut uncertified_sites = Vec::new();
     for site in source_sites {
         site.enclosing = match site
             .metadata
@@ -9726,15 +11529,24 @@ fn project_rust_reference_owners(
         {
             None => None,
             Some(None) => Some(None),
-            Some(Some(owner)) => Some(
-                projected_by_owner
-                    .get(&owner)
+            Some(Some(owner)) => {
+                let hints = confirming_placements
+                    .get(&site.reference)
+                    .map_or(empty_hints, Vec::as_slice);
+                match projected_by_key
+                    .get(&(hints, owner))
                     .expect("every selected Rust reference owner was projected")
-                    .clone(),
-            ),
+                {
+                    ProjectedCallerOwner::Resolved(unit) => Some(unit.clone()),
+                    ProjectedCallerOwner::AmbiguousPlacement => {
+                        uncertified_sites.push(site.reference);
+                        None
+                    }
+                }
+            }
         };
     }
-    Ok(SelectedRustReferenceOwnerProjection::Complete)
+    Ok(SelectedRustReferenceOwnerProjection::Complete { uncertified_sites })
 }
 
 fn project_rust_definitions(
@@ -9745,7 +11557,14 @@ fn project_rust_definitions(
     session: &ResolutionSession,
 ) -> Result<SelectedRustDefinitionProjection> {
     Ok(
-        match project_rust_source_definitions(ready, mounts, definitions, cancellation, session)? {
+        match project_rust_source_definitions_in_context(
+            ready,
+            mounts,
+            definitions,
+            cancellation,
+            session,
+            RustDeclarationProjectionContext::PhysicalProof,
+        )? {
             SelectedRustSourceDefinitionProjection::Complete(rows) => {
                 let units = rows
                     .into_iter()
@@ -9778,6 +11597,24 @@ pub fn project_rust_source_definitions(
     definitions: &[SemanticId],
     cancellation: &CancellationToken,
     session: &ResolutionSession,
+) -> Result<SelectedRustSourceDefinitionProjection> {
+    project_rust_source_definitions_in_context(
+        ready,
+        mounts,
+        definitions,
+        cancellation,
+        session,
+        RustDeclarationProjectionContext::Declaration,
+    )
+}
+
+fn project_rust_source_definitions_in_context(
+    ready: &ReadySelectedResolution<'_, '_>,
+    mounts: SelectedMountTable<'_, '_>,
+    definitions: &[SemanticId],
+    cancellation: &CancellationToken,
+    session: &ResolutionSession,
+    context: RustDeclarationProjectionContext<'_>,
 ) -> Result<SelectedRustSourceDefinitionProjection> {
     if !(0..definitions.len()).all(|_| session.scope_step()) {
         return Ok(SelectedRustSourceDefinitionProjection::Cancelled);
@@ -9957,10 +11794,21 @@ pub fn project_rust_source_definitions(
                     cancellation,
                 )? {
                     None => return Ok(SelectedRustSourceDefinitionProjection::Cancelled),
-                    Some(Some(row)) => SelectedRustSourceDefinition::Unit(
-                        RustMountUnits::new(ready, &mount)?.unit(&row)?,
-                        None,
-                    ),
+                    Some(Some(row)) => {
+                        match RustMountUnits::new(ready, &mount)?.projected_unit(
+                            ready,
+                            &row,
+                            context,
+                            *definition,
+                        )? {
+                            Ok(unit) => SelectedRustSourceDefinition::Unit(unit, None),
+                            Err(reason) => {
+                                return Ok(SelectedRustSourceDefinitionProjection::Unavailable(
+                                    reason,
+                                ));
+                            }
+                        }
+                    }
                     Some(None) => SelectedRustSourceDefinition::WithoutUnit {
                         source_file,
                         declaration_range: None,
@@ -9995,12 +11843,20 @@ pub fn project_rust_source_definitions(
                     super::resolution_selection::MissingDefinitionReason::UncertifiedDefinition,
                 ));
             };
+            let unit = match RustMountUnits::new(ready, &mount)?.projected_unit(
+                ready,
+                &row,
+                context,
+                *definition,
+            )? {
+                Ok(unit) => unit,
+                Err(reason) => {
+                    return Ok(SelectedRustSourceDefinitionProjection::Unavailable(reason));
+                }
+            };
             projected.push((
                 *definition,
-                SelectedRustSourceDefinition::Unit(
-                    RustMountUnits::new(ready, &mount)?.unit(&row)?,
-                    Some(declaration_range),
-                ),
+                SelectedRustSourceDefinition::Unit(unit, Some(declaration_range)),
             ));
         } else if let Some(row) = declaration_by_coordinate.remove(&coordinate) {
             let source_file = ProjectFile::new(
@@ -10076,38 +11932,45 @@ fn project_rust_reference_types(
     // type without a source definition, not an unavailable operation. It
     // degrades itself, not its batch: it keeps no nominal definition, and the
     // caller reports that type as incomplete (#9050).
-    let nominal_types =
-        match project_rust_source_definitions(ready, mounts, &nominal, cancellation, session)? {
-            SelectedRustSourceDefinitionProjection::Complete(rows) => rows,
-            SelectedRustSourceDefinitionProjection::Unavailable(_) => {
-                let mut rows = Vec::new();
-                for identity in nominal {
-                    match project_rust_source_definitions(
-                        ready,
-                        mounts,
-                        &[identity],
-                        cancellation,
-                        session,
-                    )? {
-                        SelectedRustSourceDefinitionProjection::Complete(projected) => {
-                            rows.extend(projected);
-                        }
-                        SelectedRustSourceDefinitionProjection::Unavailable(_) => {}
-                        SelectedRustSourceDefinitionProjection::Cancelled => {
-                            return Ok(SelectedResolutionOperationOutcome::Cancelled(
-                                cancelled_completion(),
-                            ));
-                        }
+    let nominal_types = match project_rust_source_definitions_in_context(
+        ready,
+        mounts,
+        &nominal,
+        cancellation,
+        session,
+        RustDeclarationProjectionContext::Reference(resolution.binding()),
+    )? {
+        SelectedRustSourceDefinitionProjection::Complete(rows) => rows,
+        SelectedRustSourceDefinitionProjection::Unavailable(_) => {
+            let mut rows = Vec::new();
+            for identity in nominal {
+                match project_rust_source_definitions_in_context(
+                    ready,
+                    mounts,
+                    &[identity],
+                    cancellation,
+                    session,
+                    RustDeclarationProjectionContext::Reference(resolution.binding()),
+                )? {
+                    SelectedRustSourceDefinitionProjection::Complete(projected) => {
+                        rows.extend(projected);
+                    }
+                    SelectedRustSourceDefinitionProjection::Unavailable(_) => {}
+                    SelectedRustSourceDefinitionProjection::Cancelled => {
+                        return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                            cancelled_completion(),
+                        ));
                     }
                 }
-                rows
             }
-            SelectedRustSourceDefinitionProjection::Cancelled => {
-                return Ok(SelectedResolutionOperationOutcome::Cancelled(
-                    cancelled_completion(),
-                ));
-            }
-        };
+            rows
+        }
+        SelectedRustSourceDefinitionProjection::Cancelled => {
+            return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                cancelled_completion(),
+            ));
+        }
+    };
     let mut diagnostic_identities = nominal_types
         .iter()
         .filter_map(|(semantic, definition)| match definition {
@@ -10172,7 +12035,7 @@ fn project_rust_reference_types(
             named_reasons: resolution
                 .projected_frontiers()
                 .iter()
-                .map(|frontier| named_reason_details(ready, frontier.completion()))
+                .map(|frontier| named_reason_details(ready, frontier.completion(), cancellation))
                 .collect::<Result<Vec<_>>>()?
                 .into_iter()
                 .flatten()
@@ -10193,6 +12056,7 @@ struct RustReferenceAnswerContext<'a, 'store, 'input> {
     locator: &'a SelectedSemanticLocator,
     session: &'a ResolutionSession,
     cancellation: &'a CancellationToken,
+    access: RustDeclarationAccessKind,
 }
 
 /// The kind of gap a request-staged reason is, when the stage recorded one.
@@ -10205,18 +12069,24 @@ const STAGED_REASON_GAP_ORIGIN: &str = "SELECT origin FROM temp.selected_resolut
 /// persisted rows.
 const STAGED_CAPSULE_REASON: &str = "StagedCapsuleReason";
 
-/// Import paths proved by the selected external-boundary binding rows.
+type BoundaryImportWitness = (Vec<String>, String);
+
+/// Structured `(owner_segments, imported_name)` pairs and dotted import paths
+/// proved by the selected external-boundary binding rows.
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-fn boundary_import_names(
+fn boundary_import_witnesses(
     ready: &ReadySelectedResolution<'_, '_>,
     completion: &ResolutionCompletion,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<BoundaryImportWitness>, Vec<String>)> {
     let ResolutionCompletion::Incomplete(reasons) = completion else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
+    let mut witnesses = Vec::new();
     let mut names = Vec::new();
+    let mut all_reasons_witnessed = !reasons.is_empty();
     for reason in reasons.iter() {
         let ResolutionIncompleteReason::OpenBoundary { semantic, .. } = reason else {
+            all_reasons_witnessed = false;
             continue;
         };
         let (Some(ordinal), Some(key)) = (semantic.ordinal(), semantic.local_key()) else {
@@ -10226,83 +12096,759 @@ fn boundary_import_names(
             .inventory
             .connection()
             .prepare_cached(rust_crate_context::BOUNDARY_IMPORT_NAMES)?;
+        let mut reason_has_witness = false;
         for row in statement.query_map(rusqlite::params![ordinal, key], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
         })? {
-            let (segments, name) = row?;
-            let mut segments: Vec<String> = serde_json::from_str(&segments)
+            let (segments, name, is_block_local) = row?;
+            let owner_segments: Vec<String> = serde_json::from_str(&segments)
                 .map_err(|error| StoreError::corrupt(error.to_string()))?;
-            segments.push(name);
-            names.push(segments.join("."));
+            let mut full = owner_segments.clone();
+            full.push(name.clone());
+            names.push(full.join("."));
+            if is_block_local {
+                all_reasons_witnessed = false;
+            } else if !owner_segments.is_empty() && !name.is_empty() {
+                witnesses.push((owner_segments, name));
+                reason_has_witness = true;
+            }
         }
+        all_reasons_witnessed &= reason_has_witness;
+    }
+    if !all_reasons_witnessed {
+        witnesses.clear();
+    } else {
+        witnesses.sort_unstable();
+        witnesses.dedup();
     }
     names.sort_unstable();
     names.dedup();
-    Ok(names)
+    Ok((witnesses, names))
 }
 
-/// Project the parser-selected site; source text is used only to render its spelling.
-#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+struct SelectedDiagnosticSiteRange {
+    source_byte_bound: Option<u64>,
+    file: ProjectFile,
+    blob_oid: git2::Oid,
+    start: usize,
+    end: usize,
+}
+
+fn obligation_site_ranges(
+    ready: &ReadySelectedResolution<'_, '_>,
+    conn: &rusqlite::Connection,
+    sites: &[(u32, i64)],
+) -> Result<Vec<Option<SelectedDiagnosticSiteRange>>> {
+    let mut mounts = BTreeMap::new();
+    let mut ranges = vec![None; sites.len()];
+    let mut missing = Vec::new();
+    let mut inputs = Vec::new();
+    for (index, &(ordinal, site)) in sites.iter().enumerate() {
+        if let std::collections::btree_map::Entry::Vacant(entry) = mounts.entry(ordinal) {
+            entry.insert(
+                ready
+                    .inventory
+                    .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?,
+            );
+        }
+        let key = (mounts[&ordinal].blob_id(), site);
+        if let Some(range) = ready.obligation_site_ranges.borrow().get(&key).copied() {
+            ranges[index] = range;
+        } else {
+            missing.push(index);
+            inputs.push(key);
+        }
+    }
+    if !inputs.is_empty() {
+        let keys =
+            serde_json::to_string(&inputs).map_err(|error| StoreError::new(error.to_string()))?;
+        let mut statement = conn.prepare_cached(
+            "SELECT CAST(input.key AS INTEGER), site.site IS NOT NULL,
+                    COALESCE(site.start_byte, declaration.name_start_byte, declaration.start_byte),
+                    COALESCE(site.end_byte, declaration.name_end_byte, declaration.end_byte),
+                    manifest.source_bytes
+             FROM json_each(?1) AS input
+             LEFT JOIN resolution_sites AS site
+               ON site.blob_id=CAST(input.value->>0 AS INTEGER)
+              AND site.site=CAST(input.value->>1 AS INTEGER)
+             LEFT JOIN source_fact_manifests AS manifest
+               ON manifest.blob_id=site.blob_id AND manifest.publication_state='complete'
+             LEFT JOIN source_native_declaration_bridges AS bridge
+               ON bridge.blob_id=site.blob_id AND bridge.source_site=site.site
+             LEFT JOIN source_declarations AS declaration
+               ON declaration.blob_id=bridge.blob_id AND declaration.declaration_id=bridge.declaration_id
+             ORDER BY CAST(input.key AS INTEGER)"
+        )?;
+        let rows = statement
+            .query_map([keys], |row| {
+                Ok((
+                    row.get::<_, usize>(0)?,
+                    row.get::<_, bool>(1)?.then_some(ObligationSiteRange {
+                        start: row.get::<_, Option<usize>>(2)?,
+                        end: row.get::<_, Option<usize>>(3)?,
+                        source_byte_bound: row.get::<_, Option<u64>>(4)?,
+                    }),
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for row in rows {
+            let (index, range) = row;
+            ranges[missing[index]] = range;
+            ready
+                .obligation_site_ranges
+                .borrow_mut()
+                .insert_bounded(inputs[index], range);
+        }
+    }
+    Ok(sites
+        .iter()
+        .zip(ranges)
+        .map(|(&(ordinal, _), range)| {
+            range.and_then(|range| {
+                range.start.zip(range.end).map(|(start, end)| {
+                    let mount = &mounts[&ordinal];
+                    SelectedDiagnosticSiteRange {
+                        source_byte_bound: range.source_byte_bound,
+                        file: ProjectFile::new(
+                            ready.project.root(),
+                            mount.persisted_relative_path(),
+                        ),
+                        blob_oid: mount.blob_oid(),
+                        start,
+                        end,
+                    }
+                })
+            })
+        })
+        .collect())
+}
+
+/// The single renderer for scalar and batched source-site evidence.
+fn obligation_source_site_details(
+    site: &SelectedDiagnosticSiteRange,
+    source: native_units::SelectedCallDiagnosticSource<'_>,
+    (line, column): (usize, usize),
+) -> Result<Option<serde_json::Value>> {
+    if source.blob_oid != site.blob_oid {
+        return Ok(None);
+    }
+    let spelling = source.source.get(site.start..site.end).ok_or_else(|| {
+        StoreError::corrupt(format!(
+            "obligation site range {}..{} is invalid in {}",
+            site.start, site.end, site.file,
+        ))
+    })?;
+    // Bound optional decoration before JSON owns it. The typed cause and its
+    // coordinates remain complete even when a source token cannot be retained.
+    let retained_spelling = (spelling.len()
+        <= brokk_bifrost_core::bounded_output::MAX_DIAGNOSTIC_MESSAGE_BYTES)
+        .then_some(spelling);
+    let mut detail = serde_json::json!({
+        "path": crate::path_utils::workspace_relative_slash_path(site.file.rel_path()),
+        "line": line, "column": column, "spelling": retained_spelling,
+    });
+    if retained_spelling.is_none() {
+        detail["spelling_omitted_bytes"] = serde_json::json!(spelling.len());
+    }
+    Ok(Some(detail))
+}
+
+/// Source text supplies spelling and coordinates only, never source structure.
+/// The call scan supplies already-admitted sources; this performs no source I/O.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "#12820: selected diagnostic metadata read"
+)]
+fn obligation_site_details_batch(
+    ready: &ReadySelectedResolution<'_, '_>,
+    sites: &[(u32, i64)],
+    sources: &dyn native_units::SelectedCallDiagnosticSources,
+    cancellation: &CancellationToken,
+) -> Result<Option<Vec<Option<serde_json::Value>>>> {
+    let Some(ranges) = super::resolution::read_resolution_statement(
+        ready.inventory.connection(),
+        cancellation,
+        |conn| Ok(Some(obligation_site_ranges(ready, conn, sites)?)),
+    )?
+    else {
+        return Ok(None);
+    };
+    diagnostic_source_details_batch(ranges, sources, cancellation)
+}
+
+/// Shared coordinate/spelling owner for every already-selected diagnostic range.
+fn diagnostic_source_details_by_file(
+    ranges: Vec<Option<SelectedDiagnosticSiteRange>>,
+    cancellation: &CancellationToken,
+    mut render_file: impl FnMut(
+        &ProjectFile,
+        Vec<(usize, SelectedDiagnosticSiteRange)>,
+        &mut [Option<serde_json::Value>],
+    ) -> Result<()>,
+) -> Result<Option<Vec<Option<serde_json::Value>>>> {
+    let count = ranges.len();
+    let mut files = BTreeMap::<ProjectFile, Vec<(usize, SelectedDiagnosticSiteRange)>>::new();
+    for (index, site) in ranges.into_iter().enumerate() {
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        if let Some(site) = site {
+            files
+                .entry(site.file.clone())
+                .or_default()
+                .push((index, site));
+        }
+    }
+    let mut details = vec![None; count];
+    // Each file is rendered in one visit; source ownership stays with its
+    // caller, and no snapshot survives into the next file's callback.
+    for (file, locations) in files {
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        render_file(&file, locations, &mut details)?;
+    }
+    if cancellation.is_cancelled() {
+        return Ok(None);
+    }
+    Ok(Some(details))
+}
+
+fn render_diagnostic_source_file(
+    mut locations: Vec<(usize, SelectedDiagnosticSiteRange)>,
+    source: native_units::SelectedCallDiagnosticSource<'_>,
+    details: &mut [Option<serde_json::Value>],
+    cancellation: &CancellationToken,
+) -> Result<()> {
+    if !locations
+        .iter()
+        .any(|(_, site)| site.blob_oid == source.blob_oid)
+    {
+        return Ok(());
+    }
+    locations.sort_by_key(|(_, site)| site.start);
+    let mut columns =
+        brokk_bifrost_core::text_utils::LineColumnCursor::new(source.source, source.line_starts);
+    for (index, site) in locations {
+        if cancellation.is_cancelled() {
+            return Ok(());
+        }
+        if site.blob_oid == source.blob_oid {
+            let position = columns.position(site.start);
+            details[index] = obligation_source_site_details(&site, source, position)?;
+        }
+    }
+    Ok(())
+}
+
+fn diagnostic_source_details_batch(
+    ranges: Vec<Option<SelectedDiagnosticSiteRange>>,
+    sources: &dyn native_units::SelectedCallDiagnosticSources,
+    cancellation: &CancellationToken,
+) -> Result<Option<Vec<Option<serde_json::Value>>>> {
+    diagnostic_source_details_by_file(ranges, cancellation, |file, locations, details| {
+        let source = sources.source(file);
+        if cancellation.is_cancelled() {
+            return Ok(());
+        }
+        if let Some(source) = source {
+            render_diagnostic_source_file(locations, source, details, cancellation)?;
+        }
+        Ok(())
+    })
+}
+
+// Temporary optional-diagnostic reader only. #14723 owns the shared contained
+// Project reader and typed NonRegularFile marker; move this path onto it when
+// that work lands. Switch this optional path to Project::read_source after
+// #14723 PR 1 (14723-contained-repository-reads) lands: virtual projects then
+// regain decoration without FIFO risk. Repository reads keep their owner.
+enum OptionalDiagnosticSnapshot {
+    Raw(brokk_bifrost_core::analyzer::project::ProjectFileSnapshot),
+    Overlay(brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot),
+}
+impl OptionalDiagnosticSnapshot {
+    fn oid(&self) -> git2::Oid {
+        match self {
+            Self::Raw(snapshot) => snapshot.oid(),
+            Self::Overlay(snapshot) => snapshot.oid(),
+        }
+    }
+    fn decode(
+        self,
+    ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot> {
+        match self {
+            Self::Raw(snapshot) => snapshot.decode(),
+            Self::Overlay(snapshot) => Ok(snapshot),
+        }
+    }
+}
+
+#[cfg(test)]
+type OptionalDiagnosticTestRead =
+    fn(
+        &dyn Project,
+        &ProjectFile,
+    ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ProjectFileSnapshot>;
+#[cfg(test)]
+thread_local! {
+    static OPTIONAL_DIAGNOSTIC_INDEX_ALLOCATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OPTIONAL_DIAGNOSTIC_BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static OPTIONAL_DIAGNOSTIC_OVERLAY_CAPTURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static OPTIONAL_DIAGNOSTIC_TEST_READ: std::cell::Cell<Option<OptionalDiagnosticTestRead>> = const { std::cell::Cell::new(None) };
+}
+#[cfg(test)]
+struct OptionalDiagnosticTestReadGuard(Option<OptionalDiagnosticTestRead>);
+#[cfg(test)]
+impl OptionalDiagnosticTestReadGuard {
+    fn new(read: OptionalDiagnosticTestRead) -> Self {
+        Self(OPTIONAL_DIAGNOSTIC_TEST_READ.with(|slot| slot.replace(Some(read))))
+    }
+}
+#[cfg(test)]
+impl Drop for OptionalDiagnosticTestReadGuard {
+    fn drop(&mut self) {
+        OPTIONAL_DIAGNOSTIC_TEST_READ.with(|slot| slot.set(self.0));
+    }
+}
+
+fn read_optional_diagnostic_snapshot(
+    _project: &dyn Project,
+    overlays: &brokk_bifrost_core::analyzer::project::PinnedSourceOverlayView,
+    file: &ProjectFile,
+    byte_bound: u64,
+) -> std::io::Result<Option<OptionalDiagnosticSnapshot>> {
+    // Decoration is derived from the already-recorded selected blob. Neither
+    // disk placeholders nor overlay probes may become authoritative inputs.
+    brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
+        #[cfg(test)]
+        if let Some(read) = OPTIONAL_DIAGNOSTIC_TEST_READ.with(std::cell::Cell::get) {
+            return read(_project, file)
+                .map(|snapshot| Some(OptionalDiagnosticSnapshot::Raw(snapshot)));
+        }
+        if let Some(overlay) = overlays.source_snapshot(file) {
+            return Ok(Some(OptionalDiagnosticSnapshot::Overlay(overlay)));
+        }
+        let input = brokk_bifrost_core::content_digest::open_regular_file(&file.abs_path())?;
+        if input.metadata()?.len() > byte_bound {
+            return Ok(None);
+        }
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let mut bounded = input.take(byte_bound);
+        bounded.read_to_end(&mut bytes)?;
+        #[cfg(test)]
+        OPTIONAL_DIAGNOSTIC_BYTES_READ.with(|count| count.set(count.get() + bytes.len() as u64));
+        // The file can grow after stat; never read beyond the selected bound.
+        if bounded.get_ref().metadata()?.len() > byte_bound {
+            return Ok(None);
+        }
+        Ok(Some(OptionalDiagnosticSnapshot::Raw(
+            brokk_bifrost_core::analyzer::project::ProjectFileSnapshot::disk(bytes),
+        )))
+    })
+}
+
+struct OptionalDiagnosticSource {
+    snapshot: brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot,
+    line_starts: Vec<usize>,
+}
+// Admit the payload estimate before constructing its decoded source/index.
+// The OnceLock is populated only while a charged handle keeps that reservation
+// alive. Eviction can lose reuse, never release bytes still held by a reader.
+struct OptionalDiagnosticSourceEntry {
+    payload_bytes: usize,
+    source: std::sync::OnceLock<Option<OptionalDiagnosticSource>>,
+}
+impl brokk_bifrost_core::retention_budget::RetainedBytes for OptionalDiagnosticSourceEntry {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of_val(self).saturating_add(self.payload_bytes)
+    }
+}
+struct OptionalDiagnosticSources(
+    BudgetRegion<(ProjectFile, git2::Oid), OptionalDiagnosticSourceEntry>,
+);
+impl OptionalDiagnosticSources {
+    fn new(budget: &RetentionBudget) -> Self {
+        Self(budget.region("store.optional-diagnostic-sources", None))
+    }
+    fn clear(&self) {
+        self.0.invalidate_all();
+    }
+}
+impl Drop for OptionalDiagnosticSources {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// NEW named Rust point decoration is optional: ANY source-read/decoding error
+/// yields null decoration. The pre-existing obligation_site_details path below
+/// retains its Project source authority and genuine I/O-error propagation.
+/// Decoded selected sources and indexes are shared within this request only.
+fn standalone_diagnostic_source_details_batch(
+    ready: &ReadySelectedResolution<'_, '_>,
+    ranges: Vec<Option<SelectedDiagnosticSiteRange>>,
+    cancellation: &CancellationToken,
+) -> Result<Vec<Option<serde_json::Value>>> {
+    let count = ranges.len();
+    if cancellation.is_cancelled()
+        || !ranges
+            .iter()
+            .flatten()
+            .any(|site| site.source_byte_bound.is_some())
+    {
+        return Ok(vec![None; count]);
+    }
+    let details =
+        diagnostic_source_details_by_file(ranges, cancellation, |file, locations, details| {
+            let Some(byte_bound) = locations
+                .iter()
+                .filter_map(|(_, site)| site.source_byte_bound)
+                .max()
+            else {
+                return Ok(());
+            };
+            let oid = locations[0].1.blob_oid;
+            debug_assert!(locations.iter().all(|(_, site)| site.blob_oid == oid));
+            let key = (file.clone(), oid);
+            let cached = ready.optional_diagnostic_sources.0.get(&key);
+            let entry = match cached {
+                Some(source) => source,
+                None => {
+                    // #14863 can remove the remaining O(B) overlay capture.
+                    // Pin once on the request owner, including capture failure.
+                    let Some(overlays) = ready.optional_diagnostic_overlays.get_or_init(|| {
+                        #[cfg(test)]
+                        OPTIONAL_DIAGNOSTIC_OVERLAY_CAPTURES
+                            .with(|count| count.set(count.get() + 1));
+                        ready.project.capture_source_overlays().ok()
+                    }) else {
+                        return Ok(());
+                    };
+                    if cancellation.is_cancelled() {
+                        return Ok(());
+                    }
+                    let snapshot = read_optional_diagnostic_snapshot(
+                        ready.project,
+                        overlays,
+                        file,
+                        byte_bound,
+                    );
+                    if cancellation.is_cancelled() {
+                        return Ok(());
+                    }
+                    let snapshot = match snapshot {
+                        Ok(Some(snapshot)) if snapshot.oid() == oid => Some(snapshot),
+                        _ => None,
+                    };
+                    // A lossy raw decode can expand each byte to three UTF-8
+                    // bytes. CR/LF counting bounds the canonical line index
+                    // without allocating it (CRLF may use fewer slots).
+                    let (source_bytes, line_slots) = snapshot.as_ref().map_or((0, 0), |s| {
+                        let bytes = match s {
+                            OptionalDiagnosticSnapshot::Raw(s) => s.bytes(),
+                            OptionalDiagnosticSnapshot::Overlay(s) => s.source().as_bytes(),
+                        };
+                        let source_bytes = match s {
+                            OptionalDiagnosticSnapshot::Raw(_) => bytes.len().saturating_mul(3),
+                            OptionalDiagnosticSnapshot::Overlay(_) => bytes.len(),
+                        };
+                        (
+                            source_bytes,
+                            bytes
+                                .iter()
+                                .filter(|&&b| b == b'\r' || b == b'\n')
+                                .count()
+                                .saturating_add(1),
+                        )
+                    });
+                    let index_bytes = line_slots.saturating_mul(std::mem::size_of::<usize>());
+                    let payload_bytes = brokk_bifrost_core::allocation_size::allocation_size(
+                        source_bytes.saturating_add(2 * std::mem::size_of::<usize>()),
+                    )
+                    .saturating_add(
+                        brokk_bifrost_core::allocation_size::allocation_size(index_bytes),
+                    );
+                    let BudgetedValue::Retained(entry) =
+                        ready.optional_diagnostic_sources.0.insert(
+                            key.clone(),
+                            OptionalDiagnosticSourceEntry {
+                                payload_bytes,
+                                source: std::sync::OnceLock::new(),
+                            },
+                        )
+                    else {
+                        return Ok(());
+                    };
+                    if cancellation.is_cancelled() {
+                        ready.optional_diagnostic_sources.0.invalidate(&key);
+                        return Ok(());
+                    }
+                    let source = snapshot
+                        .and_then(|snapshot| snapshot.decode().ok())
+                        .and_then(|snapshot| {
+                            #[cfg(test)]
+                            OPTIONAL_DIAGNOSTIC_INDEX_ALLOCATIONS
+                                .with(|count| count.set(count.get() + 1));
+                            let line_starts =
+                                brokk_bifrost_core::text_utils::compute_line_starts_bounded(
+                                    snapshot.source(),
+                                    index_bytes,
+                                )?;
+                            Some(OptionalDiagnosticSource {
+                                snapshot,
+                                line_starts,
+                            })
+                        });
+                    if cancellation.is_cancelled() {
+                        ready.optional_diagnostic_sources.0.invalidate(&key);
+                        return Ok(());
+                    }
+                    assert!(
+                        entry.source.set(source).is_ok(),
+                        "fresh source reservation is empty"
+                    );
+                    entry
+                }
+            };
+            if cancellation.is_cancelled() {
+                return Ok(());
+            }
+            if let Some(source) = entry
+                .source
+                .get()
+                .expect("admitted source initialized")
+                .as_ref()
+            {
+                render_diagnostic_source_file(
+                    locations,
+                    native_units::SelectedCallDiagnosticSource {
+                        blob_oid: source.snapshot.oid(),
+                        source: source.snapshot.source(),
+                        line_starts: &source.line_starts,
+                    },
+                    details,
+                    cancellation,
+                )?;
+            }
+            Ok(())
+        })?;
+    // Decoration is provisional. The enclosing point request observes this
+    // same token before selected publication and reports cancellation.
+    Ok(details.unwrap_or_else(|| vec![None; count]))
+}
+
+/// Legacy obligation diagnostics read through Project and reuse snapshots in
+/// one request. Share the range reader and renderer, not the optional reader.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "#12820: selected diagnostic metadata read"
+)]
 fn obligation_site_details(
     ready: &ReadySelectedResolution<'_, '_>,
     ordinal: u32,
     site: i64,
+    cancellation: &CancellationToken,
 ) -> Result<Option<serde_json::Value>> {
-    let mount = ready
-        .inventory
-        .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
-    let memo_key = (mount.blob_id(), site);
-    let cached = ready
-        .obligation_site_ranges
-        .borrow()
-        .get(&memo_key)
-        .copied();
-    let range = if let Some(range) = cached {
-        range
-    } else {
-        let range = ready.inventory.connection().prepare_cached(
-        "SELECT COALESCE(site.start_byte, declaration.name_start_byte, declaration.start_byte),
-                COALESCE(site.end_byte, declaration.name_end_byte, declaration.end_byte)
-         FROM resolution_sites AS site
-         LEFT JOIN source_native_declaration_bridges AS bridge
-           ON bridge.blob_id=site.blob_id AND bridge.source_site=site.site
-         LEFT JOIN source_declarations AS declaration
-           ON declaration.blob_id=bridge.blob_id AND declaration.declaration_id=bridge.declaration_id
-         WHERE site.blob_id=?1 AND site.site=?2"
-    )?.query_row(rusqlite::params![mount.blob_id(), site], |row| {
-        Ok((row.get::<_, Option<usize>>(0)?, row.get::<_, Option<usize>>(1)?))
-        }).optional()?;
-        ready
-            .obligation_site_ranges
-            .borrow_mut()
-            .insert_bounded(memo_key, range);
-        range
-    };
-    let Some((Some(start), Some(end))) = range else {
+    let Some(site) =
+        obligation_site_ranges(ready, ready.inventory.connection(), &[(ordinal, site)])?
+            .pop()
+            .expect("one source site has one range slot")
+    else {
         return Ok(None);
     };
-    let file = ProjectFile::new(ready.project.root(), mount.persisted_relative_path());
-    let source = ready.project.read_source(&file)?;
-    let spelling = source.get(start..end).ok_or_else(|| {
-        StoreError::corrupt(format!(
-            "obligation site range {start}..{end} is invalid in {}",
-            mount.persisted_relative_path()
-        ))
-    })?;
-    let starts = brokk_bifrost_core::text_utils::compute_line_starts(&source);
-    let (line, column) =
-        brokk_bifrost_core::text_utils::line_column_for_offset(&source, &starts, start);
-    Ok(Some(
-        serde_json::json!({"path": mount.persisted_relative_path(), "line": line,
-        "column": column, "spelling": spelling}),
-    ))
+    // This is the pre-existing obligation path (including JVM point answers),
+    // not the new optional named-Rust decoration. Keep its Project authority
+    // and propagation of genuine source I/O errors as on master.
+    if cancellation.is_cancelled() {
+        return Ok(None);
+    }
+    let key = (site.file.clone(), site.blob_oid);
+    let entry = match ready.obligation_diagnostic_sources.0.get(&key) {
+        Some(entry) => BudgetedValue::Retained(entry),
+        None => {
+            // Share an overlay's existing source backing. As with master's
+            // read_source, Project owns source selection and error propagation.
+            let snapshot = ready.project.read_source_snapshot(&site.file);
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            let snapshot = match snapshot {
+                Ok(source) => source,
+                Err(error) if brokk_bifrost_core::contained_read::refusal(&error).is_some() => {
+                    return Ok(None);
+                }
+                Err(error)
+                    if brokk_bifrost_core::path_utils::is_removed_path_error(&error)
+                        || (matches!(
+                            error.kind(),
+                            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::Unsupported
+                        ) && brokk_bifrost_core::contained_read::metadata(
+                            site.file.root(),
+                            site.file.rel_path(),
+                        )
+                        .is_ok_and(|metadata| metadata.is_dir())) =>
+                {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if snapshot.oid() != site.blob_oid {
+                return Ok(None);
+            }
+            let line_slots = snapshot
+                .source()
+                .bytes()
+                .filter(|&b| b == b'\r' || b == b'\n')
+                .count()
+                .saturating_add(1);
+            let index_bytes = line_slots.saturating_mul(std::mem::size_of::<usize>());
+            let payload_bytes = brokk_bifrost_core::allocation_size::allocation_size(
+                snapshot
+                    .source()
+                    .len()
+                    .saturating_add(2 * std::mem::size_of::<usize>()),
+            )
+            .saturating_add(brokk_bifrost_core::allocation_size::allocation_size(
+                index_bytes,
+            ));
+            // Refusal loses reuse only: render this authoritative read now,
+            // and read through Project again for the next obligation site.
+            let entry = ready.obligation_diagnostic_sources.0.insert(
+                key.clone(),
+                OptionalDiagnosticSourceEntry {
+                    payload_bytes,
+                    source: std::sync::OnceLock::new(),
+                },
+            );
+            if cancellation.is_cancelled() {
+                ready.obligation_diagnostic_sources.0.invalidate(&key);
+                return Ok(None);
+            }
+            let line_starts = brokk_bifrost_core::text_utils::compute_line_starts_bounded(
+                snapshot.source(),
+                index_bytes,
+            )
+            .expect("CR/LF count bounds the canonical obligation line index");
+            assert!(
+                entry
+                    .source
+                    .set(Some(OptionalDiagnosticSource {
+                        snapshot,
+                        line_starts
+                    }))
+                    .is_ok(),
+                "fresh obligation source reservation is empty"
+            );
+            entry
+        }
+    };
+    if cancellation.is_cancelled() {
+        ready.obligation_diagnostic_sources.0.invalidate(&key);
+        return Ok(None);
+    }
+    let source = entry
+        .source
+        .get()
+        .expect("obligation source initialized")
+        .as_ref()
+        .expect("authoritative obligation source is available");
+    let mut details = vec![None];
+    render_diagnostic_source_file(
+        vec![(0, site)],
+        native_units::SelectedCallDiagnosticSource {
+            blob_oid: source.snapshot.oid(),
+            source: source.snapshot.source(),
+            line_starts: &source.line_starts,
+        },
+        &mut details,
+        cancellation,
+    )?;
+    Ok(details
+        .pop()
+        .expect("one source site has one rendered slot"))
+}
+
+/// Request-local named cause records. The canonical semantic is the existing
+/// selected-context producer identity, not presentation text or a new public ID.
+/// It stays private: no Debug/serialization or ordering uses this identity.
+#[derive(Clone)]
+struct SelectedNamedReason {
+    identity: SemanticId,
+    details: (&'static str, String),
+}
+
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct SelectedNamedReasons(Vec<SelectedNamedReason>);
+impl std::fmt::Debug for SelectedNamedReasons {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+impl SelectedNamedReasons {
+    pub fn iter(&self) -> impl Iterator<Item = &(&'static str, String)> {
+        self.0.iter().map(|record| &record.details)
+    }
+
+    /// Preserve distinct causes even when optional evidence renders equally;
+    /// repeated observations of the same structured reason remain one cause.
+    pub fn deduplicated_details<'a>(
+        groups: impl IntoIterator<Item = &'a Self>,
+    ) -> Vec<(&'static str, String)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut details = groups
+            .into_iter()
+            .flat_map(|group| &group.0)
+            .filter(|record| seen.insert((record.details.0, record.identity)))
+            .map(|record| record.details.clone())
+            .collect::<Vec<_>>();
+        // Only public evidence orders presentation; process-local aliases
+        // participate solely in the private membership test above.
+        details.sort_unstable();
+        details
+    }
+
+    fn push(&mut self, identity: SemanticId, details: (&'static str, String)) {
+        self.0.push(SelectedNamedReason { identity, details });
+    }
+
+    fn into_details(self) -> Vec<(&'static str, String)> {
+        self.0.into_iter().map(|record| record.details).collect()
+    }
+}
+impl IntoIterator for SelectedNamedReasons {
+    type Item = (&'static str, String);
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.into_details().into_iter()
+    }
+}
+
+struct PendingObligationDiagnostic {
+    kind: &'static str,
+    semantic: &'static str,
+    ordinal: u32,
+    site: i64,
+}
+
+#[derive(Default)]
+struct NamedReasonFacts {
+    named: SelectedNamedReasons,
+    obligations: Vec<(SemanticId, PendingObligationDiagnostic)>,
 }
 
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-fn persisted_obligation_details(
+fn persisted_obligation_facts(
     ready: &ReadySelectedResolution<'_, '_>,
     semantic: SemanticId,
-) -> Result<Option<(&'static str, String)>> {
+) -> Result<Option<PendingObligationDiagnostic>> {
     let (Some(ordinal), Some(key)) = (semantic.ordinal(), semantic.local_key()) else {
         return Ok(None);
     };
@@ -10329,7 +12875,7 @@ fn persisted_obligation_details(
     let (site, origin) = if let Some((site, origin)) = gap {
         (
             site,
-            super::resolution_prepare::resolution_rows::gap_origin_from_code(origin),
+            super::resolution_prepare::resolution_rows::gap_origin_from_code(origin)?,
         )
     } else {
         let property = ready.inventory.connection().prepare_cached(
@@ -10340,9 +12886,10 @@ fn persisted_obligation_details(
         let Some((site, kind)) = property else {
             return Ok(None);
         };
-        let property = super::resolution_prepare::typed_rows::decode_definition_property_gap_fields(
-            semantic, kind, semantic, semantic, site,
-        );
+        let property =
+            super::resolution_prepare::typed_rows::decode_definition_property_gap_fields(
+                semantic, kind, semantic, semantic, site,
+            )?;
         (
             site,
             crate::analyzer::resolution::LoweringGapOrigin::Extracted(property.kind()),
@@ -10359,12 +12906,12 @@ fn persisted_obligation_details(
         }
         _ => "UnsupportedSemantic",
     };
-    Ok(Some((
+    Ok(Some(PendingObligationDiagnostic {
         kind,
-        serde_json::json!({"kind": kind, "semantic": origin.kind().label(),
-        "site": obligation_site_details(ready, ordinal, site)?})
-        .to_string(),
-    )))
+        semantic: origin.kind().label(),
+        ordinal,
+        site,
+    }))
 }
 
 /// The named reasons among a completion's incompleteness reasons, sorted:
@@ -10397,14 +12944,17 @@ pub(super) fn snapshot_stop_semantics(
 }
 
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-fn named_reason_details(
+fn named_reason_facts(
     ready: &ReadySelectedResolution<'_, '_>,
     completion: &ResolutionCompletion,
-) -> Result<Vec<(&'static str, String)>> {
+) -> Result<NamedReasonFacts> {
     let ResolutionCompletion::Incomplete(reasons) = completion else {
-        return Ok(Vec::new());
+        return Ok(NamedReasonFacts::default());
     };
-    let mut named = Vec::new();
+    let mut named = SelectedNamedReasons::default();
+    let mut raw_named = Vec::new();
+    let mut obligations = Vec::new();
+    let mut seen_named = std::collections::HashSet::new();
     for reason in reasons.iter() {
         let semantic = match reason {
             ResolutionIncompleteReason::UnsupportedSemantic(semantic)
@@ -10414,19 +12964,23 @@ fn named_reason_details(
             // to. Publishing that evidence lets a caller tell the prelude
             // item from any other unindexed boundary (#3757).
             ResolutionIncompleteReason::OpenBoundary { semantic, .. } => {
-                if let Some((name, evidence)) = ready.context_identities.named_reason(*semantic) {
-                    named.push((name, public_rust_evidence(ready, &evidence)?));
+                if let Some((name, evidence)) = ready.context_identities.named_reason(*semantic)
+                    && seen_named.insert(*semantic)
+                {
+                    raw_named.push((*semantic, name, evidence));
                 }
                 continue;
             }
             _ => continue,
         };
         if let Some((name, evidence)) = ready.context_identities.named_reason(*semantic) {
-            named.push((name, public_rust_evidence(ready, &evidence)?));
+            if seen_named.insert(*semantic) {
+                raw_named.push((*semantic, name, evidence));
+            }
             continue;
         }
-        if let Some(detail) = persisted_obligation_details(ready, *semantic)? {
-            named.push(detail);
+        if let Some(detail) = persisted_obligation_facts(ready, *semantic)? {
+            obligations.push((*semantic, detail));
             continue;
         }
         let (Some(ordinal), Some(key)) = (semantic.ordinal(), semantic.local_key()) else {
@@ -10455,101 +13009,257 @@ fn named_reason_details(
                 .optional()?
                 .map(|origin| {
                     super::resolution_prepare::resolution_rows::gap_origin_from_code(origin)
-                        .kind()
-                        .label()
+                        .map(|origin| origin.kind().label())
                 })
+                .transpose()?
         };
         let rel_path = SelectedMountTable::new(&ready.inventory)
             .mount_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?
             .persisted_relative_path()
             .to_owned();
-        named.push((
-            STAGED_CAPSULE_REASON,
-            serde_json::json!({
-                "evidence": [{
-                    "reason": STAGED_CAPSULE_REASON,
-                    "rel_path": rel_path,
-                    "gap_kind": gap_kind,
-                }]
+        named.push(
+            *semantic,
+            (
+                STAGED_CAPSULE_REASON,
+                serde_json::json!({
+                    "evidence": [{
+                        "reason": STAGED_CAPSULE_REASON,
+                        "rel_path": rel_path,
+                        "gap_kind": gap_kind,
+                    }]
+                })
+                .to_string(),
+            ),
+        );
+    }
+    for (identity, name, evidence) in raw_named {
+        named.push(identity, (name, evidence.to_string()));
+    }
+    Ok(NamedReasonFacts { named, obligations })
+}
+
+/// Standalone diagnostics own optional live source reads. Call scans use only
+/// the raw facts above and their admitted-source renderer at publication.
+/// Repeated observations of one producer collapse by canonical identity while
+/// distinct producers survive equal missing-source prose.
+fn named_reason_details(
+    ready: &ReadySelectedResolution<'_, '_>,
+    completion: &ResolutionCompletion,
+    cancellation: &CancellationToken,
+) -> Result<Vec<(&'static str, String)>> {
+    let decorated =
+        decorate_named_reason_facts(ready, named_reason_facts(ready, completion)?, cancellation)?;
+    Ok(SelectedNamedReasons::deduplicated_details([&decorated]))
+}
+
+/// Non-Rust native reference and type surfaces keep their existing rendered-text
+/// deduplication across identical diagnostic messages.
+fn deduplicated_named_reason_details(
+    ready: &ReadySelectedResolution<'_, '_>,
+    completion: &ResolutionCompletion,
+    cancellation: &CancellationToken,
+) -> Result<Vec<(&'static str, String)>> {
+    let mut details = named_reason_details(ready, completion, cancellation)?;
+    details.dedup();
+    Ok(details)
+}
+
+fn decorate_named_reason_facts(
+    ready: &ReadySelectedResolution<'_, '_>,
+    facts: NamedReasonFacts,
+    cancellation: &CancellationToken,
+) -> Result<SelectedNamedReasons> {
+    let projected = public_rust_evidence(
+        ready,
+        &facts
+            .named
+            .iter()
+            .map(|(_, evidence)| evidence.as_str())
+            .collect::<Vec<_>>(),
+        cancellation,
+    )?;
+    let mut named = SelectedNamedReasons(
+        facts
+            .named
+            .0
+            .into_iter()
+            .zip(projected)
+            .map(|(mut record, evidence)| {
+                record.details.1 = evidence;
+                record
             })
-            .to_string(),
-        ));
+            .collect(),
+    );
+    for (identity, obligation) in facts.obligations {
+        named.push(identity, (obligation.kind, serde_json::json!({
+            "kind": obligation.kind, "semantic": obligation.semantic,
+            "site": obligation_site_details(ready, obligation.ordinal, obligation.site, cancellation)?,
+        }).to_string()));
     }
-    for (_, evidence) in &mut named {
-        *evidence = feature_invariant_reason_json(std::mem::take(evidence));
+    for record in &mut named.0 {
+        record.details.1 = feature_invariant_reason_json(std::mem::take(&mut record.details.1));
     }
-    named.sort_unstable();
-    named.dedup();
+    named
+        .0
+        .sort_unstable_by(|left, right| left.details.cmp(&right.details));
     Ok(named)
 }
 
 /// Replace store blob keys only when evidence crosses into a public answer.
 /// The original JSON still supplies the persisted reason's identity and joins.
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-fn public_rust_evidence(ready: &ReadySelectedResolution<'_, '_>, evidence: &str) -> Result<String> {
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(evidence) else {
-        return Ok(evidence.to_owned());
-    };
-    fn rewrite(value: &mut serde_json::Value, connection: &rusqlite::Connection) -> Result<()> {
-        match value {
-            serde_json::Value::Array(items) => {
-                for item in items {
-                    rewrite(item, connection)?;
+fn public_rust_evidence(
+    ready: &ReadySelectedResolution<'_, '_>,
+    evidence: &[&str],
+    cancellation: &CancellationToken,
+) -> Result<Vec<String>> {
+    if evidence.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some((mut values, ranges, inputs)) = super::resolution::read_resolution_statement(
+        ready.inventory.connection(),
+        cancellation,
+        |conn| {
+            let mut values = Vec::with_capacity(evidence.len());
+            let mut inputs = Vec::new();
+            for text in evidence {
+                if cancellation.is_cancelled() {
+                    return Ok(None);
                 }
+                let original = serde_json::from_str::<serde_json::Value>(text).ok();
+                let mut value = original.clone();
+                if let Some(value) = &mut value {
+                    rewrite_rust_member_paths(value, conn)?;
+                    collect_named_rust_source_sites(
+                        value,
+                        original.as_ref().expect("parsed JSON companion"),
+                        &mut inputs,
+                    );
+                }
+                values.push(value);
             }
-            serde_json::Value::Object(fields) => {
-                // Producers that know the member's path record it as `rel_path`.
-                // Persisted crate gap evidence records only the member's blob,
-                // which files with identical content share, so a blob with more
-                // than one selected path reports that its path is unavailable.
-                if let Some(blob) = fields.remove("member_blob") {
-                    let blob = blob
-                        .as_i64()
-                        .expect("persisted blob evidence is an integer");
-                    let (path, count): (Option<String>, i64) = connection.query_row(
-                        "SELECT min(persisted_relative_path), \
-                                count(DISTINCT persisted_relative_path) \
-                         FROM selected_resolution_mounts \
-                         WHERE storage_language='rust' AND blob_id=?1",
-                        [blob],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            let ranges = named_rust_source_ranges(ready, conn, &inputs)?;
+            Ok(Some((values, ranges, inputs)))
+        },
+    )?
+    else {
+        // Provisional evidence is discarded by the point publication owner,
+        // which observes this same request token and reports cancellation.
+        return Ok(Vec::new());
+    };
+    let mut details = inputs
+        .into_iter()
+        .zip(standalone_diagnostic_source_details_batch(
+            ready,
+            ranges,
+            cancellation,
+        )?);
+    for value in values.iter_mut().flatten() {
+        rewrite_named_rust_source_sites(value, &mut details, &mut |recipe, source| {
+            // Generated-item semantic identities were Project-backed before
+            // optional decoration existed. Keep that authority and its error
+            // behavior; the private producer blob still guards parser IDs.
+            let mut identity_site = None;
+            if recipe.1 == "declaration_site" {
+                if cancellation.is_cancelled() {
+                    return Ok("GeneratedItemSurface".into());
+                }
+                if let (Some(path), Some(blob)) = (&recipe.0, recipe.3)
+                    && let Some(mount) = ready.inventory.mount_record_for_path("rust", path)?
+                    && mount.blob_id() == blob
+                {
+                    identity_site = obligation_site_details(
+                        ready,
+                        mount.ordinal().get(),
+                        recipe.2,
+                        cancellation,
                     )?;
-                    let selected_path = path
-                        .as_deref()
-                        .filter(|path| count == 1 && !std::path::Path::new(path).is_absolute());
-                    fields.insert(
-                        "member_path".to_owned(),
-                        selected_path.map_or(serde_json::Value::Null, |path| {
-                            serde_json::json!(
-                                brokk_bifrost_core::path_utils::workspace_relative_slash_path(
-                                    std::path::Path::new(path)
-                                )
+                }
+            } else {
+                identity_site = Some(source.clone());
+            }
+            Ok(native_units::public_diagnostic_identity(
+                "GeneratedItemSurface",
+                None,
+                None,
+                identity_site.as_ref(),
+            ))
+        })?;
+    }
+    assert!(
+        details.next().is_none(),
+        "every named source recipe was consumed"
+    );
+    Ok(values
+        .into_iter()
+        .zip(evidence)
+        .map(|(value, text)| value.map_or_else(|| (*text).to_owned(), |value| value.to_string()))
+        .collect())
+}
+
+fn rewrite_rust_member_paths(
+    value: &mut serde_json::Value,
+    connection: &rusqlite::Connection,
+) -> Result<()> {
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                rewrite_rust_member_paths(item, connection)?;
+            }
+        }
+        serde_json::Value::Object(fields) => {
+            // Producers that know the member's path record it as `rel_path`.
+            // Persisted crate gap evidence records only the member's blob,
+            // which files with identical content share, so a blob with more
+            // than one selected path reports that its path is unavailable.
+            if let Some(blob) = fields.remove("member_blob") {
+                let blob = blob
+                    .as_i64()
+                    .expect("persisted blob evidence is an integer");
+                let (path, count): (Option<String>, i64) = connection.query_row(
+                    "SELECT min(persisted_relative_path), \
+                            count(DISTINCT persisted_relative_path) \
+                     FROM selected_resolution_mounts \
+                     WHERE storage_language='rust' AND blob_id=?1",
+                    [blob],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let selected_path = path
+                    .as_deref()
+                    .filter(|path| count == 1 && !std::path::Path::new(path).is_absolute());
+                fields.insert(
+                    "member_path".to_owned(),
+                    selected_path.map_or(serde_json::Value::Null, |path| {
+                        serde_json::json!(
+                            brokk_bifrost_core::path_utils::workspace_relative_slash_path(
+                                std::path::Path::new(path)
                             )
+                        )
+                    }),
+                );
+                if selected_path.is_none() {
+                    fields.insert(
+                        "member_path_unavailable".to_owned(),
+                        serde_json::json!(if count == 0 {
+                            "blob is not mounted in the selected resolution"
+                        } else if count == 1 {
+                            "selected file path is not workspace-relative"
+                        } else {
+                            "blob has multiple paths in the selected workspace"
                         }),
                     );
-                    if selected_path.is_none() {
-                        fields.insert(
-                            "member_path_unavailable".to_owned(),
-                            serde_json::json!(if count == 0 {
-                                "blob is not mounted in the selected resolution"
-                            } else if count == 1 {
-                                "selected file path is not workspace-relative"
-                            } else {
-                                "blob has multiple paths in the selected workspace"
-                            }),
-                        );
-                    }
-                }
-                for field in fields.values_mut() {
-                    rewrite(field, connection)?;
                 }
             }
-            _ => {}
+            for field in fields.values_mut() {
+                rewrite_rust_member_paths(field, connection)?;
+            }
         }
-        Ok(())
+        _ => {}
     }
-    rewrite(&mut value, ready.inventory.connection())?;
-    Ok(value.to_string())
+    Ok(())
 }
 
 /// Render reason evidence with sorted object keys when it is JSON.
@@ -10568,6 +13278,278 @@ pub(super) fn feature_invariant_reason_json(evidence: String) -> String {
         }
         Err(_) => evidence,
     }
+}
+
+/// Source-site recipes in named Rust evidence are parser-local, just like the
+/// ordinary lowering gap's site. Only the selected source owner may render them.
+fn named_rust_source_sites(
+    fields: &serde_json::Map<String, serde_json::Value>,
+) -> impl Iterator<Item = (&'static str, &'static str, Option<&str>, i64)> {
+    let path = fields
+        .get("rel_path")
+        .or_else(|| fields.get("member_path"))
+        .and_then(serde_json::Value::as_str);
+    [
+        ("declaration_site", "declaration"),
+        ("declaration_id", "declaration"),
+        ("invocation_occurrence", "invocation"),
+    ]
+    .into_iter()
+    .filter_map(move |(private, public)| {
+        fields.get(private).map(|site| {
+            (
+                private,
+                public,
+                path,
+                site.as_i64().expect("parser source identity is an integer"),
+            )
+        })
+    })
+}
+
+fn rewrite_named_rust_source_sites(
+    value: &mut serde_json::Value,
+    details: &mut impl Iterator<Item = (NamedRustSourceSite, Option<serde_json::Value>)>,
+    identity: &mut impl FnMut(&NamedRustSourceSite, &serde_json::Value) -> Result<String>,
+) -> Result<()> {
+    match value {
+        serde_json::Value::Object(fields) => {
+            let sites = named_rust_source_sites(fields)
+                .map(|(private, public, _, _)| {
+                    let (recipe, source) = details
+                        .next()
+                        .expect("one rendered slot per named source recipe");
+                    (
+                        private,
+                        public,
+                        recipe,
+                        source.unwrap_or(serde_json::Value::Null),
+                    )
+                })
+                .collect::<Vec<_>>();
+            // Consume child slots before private-field removal can reorder
+            // them in preserve_order builds. Only this renderer inserts sites.
+            for value in fields.values_mut() {
+                rewrite_named_rust_source_sites(value, details, identity)?;
+            }
+            for (private, public, recipe, source) in sites {
+                fields.remove(private);
+                if public == "declaration"
+                    && fields.get("reason").and_then(serde_json::Value::as_str)
+                        == Some("GeneratedItemSurface")
+                {
+                    fields.insert(
+                        "semantic".into(),
+                        serde_json::json!(identity(&recipe, &source)?),
+                    );
+                }
+                fields.insert(public.into(), source);
+            }
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                rewrite_named_rust_source_sites(value, details, identity)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+type NamedRustSourceSite = (Option<String>, &'static str, i64, Option<i64>);
+
+fn collect_named_rust_source_sites(
+    value: &serde_json::Value,
+    original: &serde_json::Value,
+    inputs: &mut Vec<NamedRustSourceSite>,
+) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            let original = original.as_object().expect("projection preserves objects");
+            let blob = original.get("member_blob").map(|blob| {
+                blob.as_i64()
+                    .expect("persisted blob evidence is an integer")
+            });
+            inputs.extend(
+                named_rust_source_sites(fields)
+                    .map(|(private, _, path, site)| (path.map(str::to_owned), private, site, blob)),
+            );
+            for (key, value) in fields {
+                if let Some(original) = original.get(key) {
+                    collect_named_rust_source_sites(value, original, inputs);
+                }
+            }
+        }
+        serde_json::Value::Array(values) => {
+            let original = original.as_array().expect("projection preserves arrays");
+            assert_eq!(values.len(), original.len());
+            for (value, original) in values.iter().zip(original) {
+                collect_named_rust_source_sites(value, original, inputs);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn named_rust_source_ranges(
+    ready: &ReadySelectedResolution<'_, '_>,
+    conn: &rusqlite::Connection,
+    inputs: &[NamedRustSourceSite],
+) -> Result<Vec<Option<SelectedDiagnosticSiteRange>>> {
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let keys = serde_json::to_string(inputs).map_err(|error| StoreError::new(error.to_string()))?;
+    let mut statement = conn.prepare_cached(
+    "SELECT mount.persisted_relative_path, mount.blob_oid,
+            CASE WHEN input.value->>1 IN ('declaration_site','declaration_id')
+              THEN COALESCE(site.start_byte, declaration.name_start_byte, declaration.start_byte)
+              ELSE invocation.start_byte END,
+            CASE WHEN input.value->>1 IN ('declaration_site','declaration_id')
+              THEN COALESCE(site.end_byte, declaration.name_end_byte, declaration.end_byte)
+              ELSE invocation.end_byte END, manifest.source_bytes
+     FROM json_each(?1) AS input
+     LEFT JOIN selected_resolution_mounts AS mount
+       ON mount.storage_language='rust' AND mount.persisted_relative_path=input.value->>0
+      AND mount.blob_id=input.value->>3
+     LEFT JOIN source_fact_manifests AS manifest
+       ON manifest.blob_id=mount.blob_id AND manifest.publication_state='complete'
+     LEFT JOIN resolution_sites AS site
+       ON input.value->>1='declaration_site' AND site.blob_id=mount.blob_id AND site.site=input.value->>2
+     LEFT JOIN source_native_declaration_bridges AS bridge
+       ON input.value->>1='declaration_site' AND bridge.blob_id=mount.blob_id AND bridge.source_site=input.value->>2
+     LEFT JOIN source_declarations AS declaration
+       ON declaration.blob_id=mount.blob_id
+      AND declaration.declaration_id=CASE WHEN input.value->>1='declaration_id'
+        THEN input.value->>2 ELSE bridge.declaration_id END
+     LEFT JOIN source_rust_macro_invocations AS invocation
+       ON input.value->>1='invocation_occurrence' AND invocation.blob_id=mount.blob_id AND invocation.occurrence_id=input.value->>2
+     ORDER BY CAST(input.key AS INTEGER)"
+)?;
+    let rows = statement
+        .query_map([keys], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<usize>>(2)?,
+                row.get::<_, Option<usize>>(3)?,
+                row.get::<_, Option<u64>>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let ranges = rows
+        .into_iter()
+        .map(|row| {
+            let (Some(path), Some(oid), Some(start), Some(end), source_byte_bound) = row else {
+                return Ok(None);
+            };
+            Ok(Some(SelectedDiagnosticSiteRange {
+                source_byte_bound,
+                file: ProjectFile::new(ready.project.root(), path),
+                blob_oid: git2::Oid::from_str(&oid)
+                    .map_err(|error| StoreError::corrupt(error.to_string()))?,
+                start,
+                end,
+            }))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(
+        ranges.len(),
+        inputs.len(),
+        "one selected source range per named recipe"
+    );
+    Ok(ranges)
+}
+
+/// Keep private recipes available for joins, but never publish their integers.
+/// Project all named call records together using only the scan's admitted view.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "#12820: selected diagnostic metadata read"
+)]
+fn public_rust_call_evidence(
+    ready: &ReadySelectedResolution<'_, '_>,
+    evidence: &[&str],
+    sources: &dyn native_units::SelectedCallDiagnosticSources,
+    cancellation: &CancellationToken,
+) -> Result<Option<Vec<String>>> {
+    // Keep producer provenance in a private companion while the shared owner
+    // removes blob keys from public JSON. Match objects by key, not iteration
+    // order: preserve_order builds may swap fields when removing member_blob.
+    let mut values = Vec::with_capacity(evidence.len());
+    let mut inputs = Vec::new();
+    for text in evidence {
+        let Some(value) = super::resolution::read_resolution_statement(
+            ready.inventory.connection(),
+            cancellation,
+            |conn| {
+                let original = serde_json::from_str::<serde_json::Value>(text).ok();
+                let mut value = original.clone();
+                if let Some(value) = &mut value {
+                    rewrite_rust_member_paths(value, conn)?;
+                    collect_named_rust_source_sites(
+                        value,
+                        original.as_ref().expect("parsed JSON companion"),
+                        &mut inputs,
+                    );
+                }
+                Ok(Some(value))
+            },
+        )?
+        else {
+            return Ok(None);
+        };
+        values.push(value);
+    }
+    if cancellation.is_cancelled() {
+        return Ok(None);
+    }
+    let details = if inputs.is_empty() {
+        Vec::new()
+    } else {
+        let Some(ranges) = super::resolution::read_resolution_statement(
+            ready.inventory.connection(),
+            cancellation,
+            |conn| Ok(Some(named_rust_source_ranges(ready, conn, &inputs)?)),
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(details) = diagnostic_source_details_batch(ranges, sources, cancellation)? else {
+            return Ok(None);
+        };
+        details
+    };
+
+    let mut details = inputs.into_iter().zip(details);
+    for value in values.iter_mut().flatten() {
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        rewrite_named_rust_source_sites(value, &mut details, &mut |_, source| {
+            Ok(native_units::public_diagnostic_identity(
+                "GeneratedItemSurface",
+                None,
+                None,
+                Some(source),
+            ))
+        })?;
+    }
+    assert!(
+        details.next().is_none(),
+        "every named source recipe was consumed"
+    );
+    let mut output = Vec::with_capacity(evidence.len());
+    for (value, original) in values.into_iter().zip(evidence) {
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        output.push(value.map_or_else(|| (*original).to_owned(), |value| value.to_string()));
+    }
+    if cancellation.is_cancelled() {
+        return Ok(None);
+    }
+    Ok(Some(output))
 }
 
 /// Turn one resolved reference into a projected answer.
@@ -10610,6 +13592,7 @@ fn assemble_rust_reference_answer<T>(
         locator,
         session,
         cancellation,
+        access,
     } = *context;
     let projection = match project(operation, &resolution, ready, mounts, session, cancellation)? {
         SelectedResolutionOperationOutcome::Native(value) => value,
@@ -10663,7 +13646,21 @@ fn assemble_rust_reference_answer<T>(
         sites: definition_sites,
         lexical: lexical_definitions,
         names: mut definition_names,
-    } = match project_rust_source_definitions(ready, mounts, &targets, cancellation, session)? {
+    } = match project_rust_source_definitions_in_context(
+        ready,
+        mounts,
+        &targets,
+        cancellation,
+        session,
+        match access {
+            RustDeclarationAccessKind::Caller => {
+                RustDeclarationProjectionContext::Reference(resolution.binding())
+            }
+            RustDeclarationAccessKind::CrateSet | RustDeclarationAccessKind::BindingProof => {
+                RustDeclarationProjectionContext::ReferenceProof(resolution.binding())
+            }
+        },
+    )? {
         SelectedRustSourceDefinitionProjection::Complete(rows) => {
             diagnostic_identities.extend(rows.iter().filter_map(|(semantic, definition)| {
                 match definition {
@@ -10741,7 +13738,81 @@ fn assemble_rust_reference_answer<T>(
         )?;
         resolution.combine_binding_completion(&generated_surface);
     }
-    let named_reasons = named_reason_details(ready, resolution.binding().completion())?;
+    let named_facts = named_reason_facts(ready, resolution.binding().completion())?;
+    assert!(
+        named_facts.obligations.is_empty(),
+        "Rust reference facts cannot contain persisted JVM obligations"
+    );
+    let mut named_reasons = named_facts.named;
+    if resolution.binding().targets().is_empty()
+        && resolution.site_metadata().is_none_or(|metadata| {
+            matches!(
+                metadata.site_kind(),
+                ResolutionSiteKind::ImportDeclaration | ResolutionSiteKind::TypeReference
+            )
+        })
+    {
+        if let crate::analyzer::resolution::model::LexicalChoiceCoverage::PackDeclared(roots) =
+            &resolution.binding().lexical_choice_coverage
+        {
+            for root in roots {
+                named_reasons.push(reference, ("pack_declared_extern", root.to_string()));
+            }
+        } else {
+            let already_classified_open_boundary = matches!(
+                resolution.binding().completion(),
+                ResolutionCompletion::Incomplete(reasons)
+                    if reasons.iter().any(|reason| matches!(
+                        reason,
+                        ResolutionIncompleteReason::OpenBoundary { semantic, .. }
+                            if *semantic == reference
+                    ))
+            );
+            if !already_classified_open_boundary
+                && let Some(services) = ready
+                    .analyzer
+                    .or(ready.rust_macro_invocation_services.as_deref())
+            {
+                match super::selected_read::SelectedRead::with_inventory(
+                    &ready.inventory,
+                    Some(services),
+                    ready.read_reuse,
+                    ready.selected_read_cache.clone(),
+                )
+                .with_authority_models(if let Some(authority) = ready.model_authority() {
+                    Some(match authority.active_models() {
+                        Some(models) => SelectedClassificationModels::Active(models),
+                        None => SelectedClassificationModels::Absent(None),
+                    })
+                } else {
+                    ready.classification_models.clone()
+                })
+                .classify_rust_unseeded_reference(
+                    reference,
+                    super::rust_unit_summaries::rust_unit_summary_derivation_identity(),
+                )? {
+                    crate::analyzer::resolution::model::RustUnseededReferenceClassification::MacroDeclaredModule => {
+                        named_reasons.push(reference, ("MacroModuleHeadUnbound", String::new()));
+                    }
+                    crate::analyzer::resolution::model::RustUnseededReferenceClassification::WorkspaceCrate {
+                        crate_name,
+                    } => {
+                        named_reasons.push(reference, ("workspace_crate_namespace", crate_name));
+                    }
+                    crate::analyzer::resolution::model::RustUnseededReferenceClassification::PackDeclaredExtern {
+                        root,
+                    } => {
+                        named_reasons.push(reference, ("pack_declared_extern", root.into_string()));
+                    }
+                    crate::analyzer::resolution::model::RustUnseededReferenceClassification::ExternDependencyOrSysroot
+                    | crate::analyzer::resolution::model::RustUnseededReferenceClassification::ExternUnknown
+                    | crate::analyzer::resolution::model::RustUnseededReferenceClassification::OtherTargetDependency
+                    | crate::analyzer::resolution::model::RustUnseededReferenceClassification::LocalItem
+                    | crate::analyzer::resolution::model::RustUnseededReferenceClassification::Unclassified => {}
+                }
+            }
+        }
+    }
     let mut macro_expansion_gaps =
         unexpanded_item_macro_gaps(ready, resolution.binding().completion(), cancellation)?;
     let mut generated_surface_gaps =
@@ -10794,7 +13865,7 @@ fn assemble_rust_reference_answer<T>(
                         semantic,
                         cancellation,
                     )?);
-                    inventory_details.push(public_rust_evidence(ready, &detail)?);
+                    inventory_details.push(detail);
                 }
             }
         }
@@ -10847,6 +13918,11 @@ fn assemble_rust_reference_answer<T>(
             enumeration.combine(&cancelled_completion()),
         ));
     };
+    let call_target_reasons = native_units::capture_call_target_reasons(
+        ready,
+        operation,
+        &resolution.call_target_completion(),
+    );
     for (key, digest) in crate::analyzer::resolution::worker_transport::forward_identity_digests(
         operation,
         &resolution,
@@ -10856,48 +13932,31 @@ fn assemble_rust_reference_answer<T>(
             .inventory
             .authority_request_memo()
             .borrow_mut()
-            .canonical_digests
-            .insert(key, digest);
+            .insert_canonical_digest(key, digest);
         assert!(
             previous.is_none_or(|previous| previous == digest),
             "one selected operation never reassigns an identity alias: {key:?}"
         );
     }
-    let mut diagnostic_semantics = Vec::new();
-    diagnostic_semantics.extend(generated_surface_gaps.iter().copied());
-    diagnostic_semantics.extend(
-        retained_gap_frontiers
-            .iter()
-            .map(|frontier| frontier.semantic),
-    );
-    if let ResolutionCompletion::Incomplete(reasons) = resolution.binding().completion() {
-        diagnostic_semantics.extend(
-            reasons
-                .iter()
-                .filter_map(|reason| native_units::public_reason_details(reason).1),
-        );
-    }
-    diagnostic_semantics.sort_unstable();
-    diagnostic_semantics.dedup();
-    let remaining_diagnostic_identities = diagnostic_semantics
-        .into_iter()
-        .filter(|semantic| !diagnostic_identities.iter().any(|(id, _)| id == semantic))
-        .map(|semantic| {
-            Ok((
-                semantic,
-                native_units::selected_public_diagnostic_identity(
-                    ready,
-                    semantic,
-                    cancellation,
-                    session,
-                )?,
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    diagnostic_identities.extend(remaining_diagnostic_identities);
+    let (boundary_import_witnesses, boundary_import_names) =
+        boundary_import_witnesses(ready, resolution.binding().completion())?;
+    // The one place the definition lookup's gap origins leave the store. A
+    // cancelled read ends the point the way the enumeration read above does.
+    let Some(gap_origins) = super::resolution_stage::lexical_readers::stored_gap_origins(
+        &ready.inventory,
+        &[resolution.binding().completion()],
+        cancellation,
+    )?
+    else {
+        return Ok(SelectedResolutionOperationOutcome::Cancelled(
+            resolution.completion().combine(&cancelled_completion()),
+        ));
+    };
     Ok(SelectedResolutionOperationOutcome::Native(
         SelectedRustReferenceAnswer {
             snapshot_stops: snapshot_stop_semantics(ready, resolution.binding().completion()),
+            gap_origins,
+            call_target_reasons,
             macro_expansion_gaps,
             generated_surface_gaps,
             retained_gap_frontiers,
@@ -10907,7 +13966,8 @@ fn assemble_rust_reference_answer<T>(
                 ProjectFile::new(ready.project.root(), locator.relative_path()),
                 enumeration,
             )),
-            boundary_import_names: boundary_import_names(ready, resolution.binding().completion())?,
+            boundary_import_names,
+            boundary_import_witnesses,
             resolution,
             definitions,
             definition_sites,
@@ -10918,6 +13978,81 @@ fn assemble_rust_reference_answer<T>(
             projection,
         },
     ))
+}
+
+/// Standalone point exit. Shared reverse confirmation/rechecks never call
+/// this owner, so optional source decoration cannot bypass call scan grants.
+fn decorate_rust_point_reference_answer<T>(
+    ready: &ReadySelectedResolution<'_, '_>,
+    answer: &mut SelectedRustReferenceAnswer<T>,
+    cancellation: &CancellationToken,
+    session: &ResolutionSession,
+) -> Result<()> {
+    if cancellation.is_cancelled() {
+        return Ok(());
+    }
+    answer.named_reasons = decorate_named_reason_facts(
+        ready,
+        NamedReasonFacts {
+            named: std::mem::take(&mut answer.named_reasons),
+            obligations: Vec::new(),
+        },
+        cancellation,
+    )?;
+    if cancellation.is_cancelled() {
+        return Ok(());
+    }
+    answer.inventory_details = public_rust_evidence(
+        ready,
+        &answer
+            .inventory_details
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        cancellation,
+    )?;
+    if cancellation.is_cancelled() {
+        return Ok(());
+    }
+    let mut diagnostic_semantics = Vec::new();
+    diagnostic_semantics.extend(answer.generated_surface_gaps.iter().copied());
+    diagnostic_semantics.extend(
+        answer
+            .retained_gap_frontiers
+            .iter()
+            .map(|frontier| frontier.semantic),
+    );
+    if let ResolutionCompletion::Incomplete(reasons) = answer.resolution.binding().completion() {
+        diagnostic_semantics.extend(
+            reasons
+                .iter()
+                .filter_map(|reason| native_units::public_reason_details(reason).1),
+        );
+    }
+    diagnostic_semantics.sort_unstable();
+    diagnostic_semantics.dedup();
+    for semantic in diagnostic_semantics {
+        if cancellation.is_cancelled() {
+            return Ok(());
+        }
+        if !answer
+            .diagnostic_identities
+            .iter()
+            .any(|(id, _)| *id == semantic)
+        {
+            let identity = native_units::selected_public_diagnostic_identity(
+                ready,
+                semantic,
+                cancellation,
+                session,
+            )?;
+            if cancellation.is_cancelled() {
+                return Ok(());
+            }
+            answer.diagnostic_identities.push((semantic, identity));
+        }
+    }
+    Ok(())
 }
 
 /// Project the member attribution the resolver recorded into the vocabulary a
@@ -11077,7 +14212,8 @@ fn project_rust_member_attributions(
                     brokk_bifrost_core::analyzer::resolution_facts::ALL_RESOLUTION_CALLABLE_RECEIVER_FORMS,
                     code,
                     "Rust selected receiver form",
-                )),
+                ))
+                .transpose()?,
             _ => None,
         };
         attributions.push(SelectedRustMemberAttribution {
@@ -11599,14 +14735,18 @@ fn rust_type_parameter_member_reason(
                 ResolutionIncompleteReason::UnsupportedSemantic(semantic)
                 | ResolutionIncompleteReason::ReceiverSubclassObligation(semantic) => {
                     match (semantic.ordinal(), semantic.local_key()) {
-                        (Some(ordinal), Some(key)) => persisted_gap_frontier(ready, ordinal, key)?
-                            .is_some_and(|(origin, _)| {
-                                super::resolution_prepare::resolution_rows::gap_origin_from_code(
-                                    origin,
-                                ) == crate::analyzer::resolution::LoweringGapOrigin::Extracted(
-                                    brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::InferredType,
-                                )
-                            }),
+                        (Some(ordinal), Some(key)) => {
+                            match persisted_gap_frontier(ready, ordinal, key)? {
+                                Some((origin, _)) => {
+                                    super::resolution_prepare::resolution_rows::gap_origin_from_code(
+                                        origin,
+                                    )? == crate::analyzer::resolution::LoweringGapOrigin::Extracted(
+                                        brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::InferredType,
+                                    )
+                                }
+                                None => false,
+                            }
+                        }
                         _ => false,
                     }
                 }
@@ -11742,7 +14882,7 @@ fn rust_macro_use_binding_targets(
         }
         for export in rows.crate_exports(
             &module,
-            module.topology,
+            module.crate_summary,
             &module.path,
             rust_crate_context::namespace(ResolutionNamespace::Macro),
             name,
@@ -12308,6 +15448,28 @@ impl AnalyzerStore {
         input: SelectedResolutionOperationInput<'project, 'selection>,
         cancellation: &CancellationToken,
     ) -> Result<SelectedResolutionOperationOpenOutcome<'store, 'project>> {
+        if retained_rust_operation_frame_active()
+            && input
+                .languages
+                .iter()
+                .any(|language| language.storage_language() == "rust")
+        {
+            return Ok(if cancellation.is_cancelled() {
+                SelectedResolutionOperationOpenOutcome::Cancelled
+            } else {
+                SelectedResolutionOperationOpenOutcome::Unavailable(
+                    SelectedResolutionUnavailable::NestedRustOperation,
+                )
+            });
+        }
+        self.prepare_and_open_selected_resolution_operation(input, cancellation)
+    }
+
+    fn prepare_and_open_selected_resolution_operation<'store, 'project, 'selection>(
+        &'store self,
+        input: SelectedResolutionOperationInput<'project, 'selection>,
+        cancellation: &CancellationToken,
+    ) -> Result<SelectedResolutionOperationOpenOutcome<'store, 'project>> {
         let captured_input = CapturedSelectedResolutionInput::capture(&input);
         Ok(
             match self.prepare_selected_resolution(input, cancellation)? {
@@ -12327,10 +15489,14 @@ impl AnalyzerStore {
                             macro_frontier_reads: None,
                             ready: *ready,
                             enumerated_mounts: OnceCell::new(),
+                            rust_overlay_root_routes: OnceCell::new(),
+                            rust_rename_root_routes: OnceCell::new(),
                             go_context_selections: RefCell::default(),
                             go_import_inputs: RefCell::default(),
                             go_prepared_contexts: go_named::GoPreparedContextMemo::default(),
                             go_context_registrations: RefCell::default(),
+                            python_initializations:
+                                python_demand::PythonInitializationMemo::default(),
                             go_receiver_anchor_types_memo: RefCell::default(),
                             go_point_receiver_anchor_memo: RefCell::default(),
                             go_point_receiver_anchor_stats: RefCell::new(
@@ -12372,6 +15538,7 @@ impl AnalyzerStore {
                             import_token_memo: RefCell::default(),
                             jvm_visibility_memo: RefCell::default(),
                             jvm_member_import_memo: RefCell::default(),
+                            hierarchy_crosswalks: RefCell::default(),
                         },
                     ))
                 }
@@ -12449,26 +15616,32 @@ impl AnalyzerStore {
                 return Ok(PreparedSelectedResolution::Cancelled);
             }
         }
-        let mut inventory = match self
-            .open_selected_resolution_mount_inventory_with_content_mounts(
-                input.workspace_id,
-                input.snapshots,
-                input.languages,
-                input.overlay_masks,
-                &input.content_mounts,
-                cancellation,
-            )? {
-            SelectedResolutionMountInventoryOutcome::Ready(inventory) => inventory,
-            SelectedResolutionMountInventoryOutcome::Unavailable(reason) => {
-                return Ok(PreparedSelectedResolution::Unavailable(reason));
-            }
-            SelectedResolutionMountInventoryOutcome::Cancelled => {
-                return Ok(PreparedSelectedResolution::Cancelled);
-            }
-            SelectedResolutionMountInventoryOutcome::Stale(reason) => {
-                return Ok(PreparedSelectedResolution::Stale(reason));
-            }
+        let Some(validated) = validate_selection_input(
+            input.workspace_id,
+            input.snapshots,
+            input.languages,
+            input.overlay_masks,
+            &input.content_mounts,
+            cancellation,
+        )?
+        else {
+            return Ok(PreparedSelectedResolution::Cancelled);
         };
+        // Keep the overlay witnesses on the operation to recheck the editor
+        // at finish, including buffers the inventory can read from Main.
+        let mut inventory =
+            match self.open_selected_operation_mount_inventory(validated, cancellation)? {
+                SelectedResolutionMountInventoryOutcome::Ready(inventory) => inventory,
+                SelectedResolutionMountInventoryOutcome::Unavailable(reason) => {
+                    return Ok(PreparedSelectedResolution::Unavailable(reason));
+                }
+                SelectedResolutionMountInventoryOutcome::Cancelled => {
+                    return Ok(PreparedSelectedResolution::Cancelled);
+                }
+                SelectedResolutionMountInventoryOutcome::Stale(reason) => {
+                    return Ok(PreparedSelectedResolution::Stale(reason));
+                }
+            };
         if input
             .languages
             .iter()
@@ -12534,8 +15707,15 @@ impl AnalyzerStore {
                 })
             },
         );
+        let includes_jvm_language = input.languages.iter().any(|language| {
+            matches!(
+                language.semantic_language(),
+                Language::Java | Language::Kotlin | Language::Scala
+            )
+        });
         Ok(PreparedSelectedResolution::Ready(Box::new(
             ReadySelectedResolution {
+                includes_jvm_language,
                 store: self,
                 inventory: Rc::from(inventory),
                 query_preparation: Some(query_preparation),
@@ -12543,9 +15723,21 @@ impl AnalyzerStore {
                 binary_operation_type_provider: input.binary_operation_type_provider.clone(),
                 project: input.project,
                 analyzer: input.analyzer,
+                selected_read_cache: Rc::default(),
                 rust_macro_invocation_services: input.rust_macro_invocation_services.clone(),
                 read_reuse: input.read_reuse,
                 model_authority,
+                classification_models: input.classification_models.clone().or_else(|| {
+                    input.explicit_model_authority.as_ref().map(|explicit| {
+                        match explicit
+                            .as_ref()
+                            .and_then(|authority| authority.active_models())
+                        {
+                            Some(models) => SelectedClassificationModels::Active(models),
+                            None => SelectedClassificationModels::Absent(None),
+                        }
+                    })
+                }),
                 analysis_generation: input.analysis_generation,
                 macro_walk: RefCell::default(),
                 macro_inputs: SelectedMacroInputRows::new(self.retention_budget()),
@@ -12561,6 +15753,7 @@ impl AnalyzerStore {
                 go_definition_contexts: RefCell::default(),
                 go_package_inventory_complete: RefCell::new(None),
                 go_package_inventory_fragments: RefCell::default(),
+                python_module_reads: Default::default(),
                 operation_candidate_cache: std::rc::Rc::new(
                     UnconditionalCandidateCache::for_operation(),
                 ),
@@ -12569,25 +15762,29 @@ impl AnalyzerStore {
                 jvm_root_presence_memo: root_presence_memo,
                 jvm_inventory_generation: std::cell::RefCell::new(jvm_inventory_generation),
                 point_read_memos: std::rc::Rc::default(),
+                point_reads: input.point_reads.clone(),
+                root_import_inventories: RefCell::default(),
                 persisted_gap_frontiers: RefCell::default(),
                 unexpanded_item_macro_gaps: RefCell::default(),
                 public_diagnostic_sites: RefCell::default(),
                 obligation_site_ranges: RefCell::default(),
+                optional_diagnostic_overlays: OnceCell::new(),
+                optional_diagnostic_sources: OptionalDiagnosticSources::new(
+                    self.retention_budget(),
+                ),
+                obligation_diagnostic_sources: OptionalDiagnosticSources::new(
+                    self.retention_budget(),
+                ),
                 // The one place that decides which operations are inventoried:
                 // a selection that includes a JVM language, while the seam
                 // profile is on. Widening to other languages is this predicate.
                 jvm_context_profile: RefCell::new(
-                    (crate::analyzer::resolution::seam_profile::enabled()
-                        && input.languages.iter().any(|language| {
-                            matches!(
-                                language.semantic_language(),
-                                Language::Java | Language::Kotlin | Language::Scala
-                            )
-                        }))
-                    .then(jvm_context::JvmContextReadProfile::open),
+                    (crate::analyzer::resolution::seam_profile::enabled() && includes_jvm_language)
+                        .then(jvm_context::JvmContextReadProfile::open),
                 ),
                 package_reference_read_memo: std::rc::Rc::new(RefCell::default()),
                 definition_module_anchors: RefCell::default(),
+                terminal_stale: std::cell::OnceCell::new(),
             },
         )))
     }
@@ -12848,6 +16045,9 @@ impl SelectedResolutionOperation<'_, '_> {
             FactResolutionAnswer,
         ) -> Result<T>,
     ) -> Result<SelectedResolutionOperationOutcome<SelectedResolutionLocated<T>>> {
+        if let Some(reason) = self.ready.terminal_stale() {
+            return Ok(SelectedResolutionOperationOutcome::Stale(reason));
+        }
         let NativeReferenceQuery {
             context,
             locator,
@@ -13282,20 +16482,32 @@ impl SelectedResolutionOperation<'_, '_> {
             >,
         >,
     > {
-        crate::analyzer::resolution::with_bounded_resolution_session(
-            budget,
+        if let Some(stale) = self.bounded_terminal_stale() {
+            return Ok(stale);
+        }
+        let session = ResolutionSession::bounded(budget, Some(cancellation));
+        let outcome = self.resolve_rust_reference_in_session(
+            context,
+            locator,
             cancellation,
-            |session| {
-                self.resolve_rust_reference_in_session(
-                    context,
-                    locator,
-                    cancellation,
-                    context_metrics,
-                    point_metrics,
-                    session,
-                )
-            },
-        )
+            context_metrics,
+            point_metrics,
+            &session,
+        )?;
+        Ok(finish_bounded_operation(&session, outcome))
+    }
+
+    /// The operation's terminal `Stale` latch as a bounded answer, if set.
+    /// Bounded entry points check it before any site lookup or session work.
+    pub(crate) fn bounded_terminal_stale<T>(
+        &self,
+    ) -> Option<BoundedResolution<SelectedResolutionOperationOutcome<T>>> {
+        self.ready
+            .terminal_stale()
+            .map(|reason| BoundedResolution::Complete {
+                value: SelectedResolutionOperationOutcome::Stale(reason),
+                work: Default::default(),
+            })
     }
 
     /// A declaration name denotes itself. Resolve its canonical definition
@@ -13447,6 +16659,12 @@ impl SelectedResolutionOperation<'_, '_> {
         ) -> Result<P>,
         cancelled: P,
     ) -> Result<Option<BoundedResolution<SelectedResolutionOperationOutcome<P>>>> {
+        if let Some(reason) = self.ready.terminal_stale() {
+            return Ok(Some(BoundedResolution::Complete {
+                value: SelectedResolutionOperationOutcome::Stale(reason),
+                work: Default::default(),
+            }));
+        }
         let Some((projection, session)) = self.declaration_at_range_projection_in_session(
             locator,
             budget,
@@ -13460,6 +16678,12 @@ impl SelectedResolutionOperation<'_, '_> {
         let outcome =
             self.ready
                 .finish(projection, &ResolutionCompletion::Complete, cancellation)?;
+        if matches!(outcome, SelectedResolutionOperationOutcome::Stale(_)) {
+            return Ok(Some(BoundedResolution::Complete {
+                value: outcome,
+                work: session.finish(()).work(),
+            }));
+        }
         Ok(Some(session.finish(outcome)))
     }
 
@@ -13586,6 +16810,7 @@ impl SelectedResolutionOperation<'_, '_> {
                               _: &CancellationToken| {
                         Ok(SelectedResolutionOperationOutcome::Native(()))
                     },
+                    decorate: |_, _, _, _| Ok(()),
                     marker: std::marker::PhantomData::<()>,
                 };
                 reverse::confirm_reverse_session_partial(locators, &mut lifecycle)
@@ -13636,7 +16861,10 @@ impl SelectedResolutionOperation<'_, '_> {
             RustDeclarationAccessKind::Caller,
             |_, _, _, _, _, _| Ok(SelectedResolutionOperationOutcome::Native(())),
         )?;
-        Ok(session.finish(outcome.into_single()))
+        Ok(finish_caller_reference_bounded(
+            &session,
+            outcome.into_single(),
+        ))
     }
 
     /// Resolve several Rust call targets after preparing their shared caller
@@ -13672,6 +16900,17 @@ impl SelectedResolutionOperation<'_, '_> {
             &session,
         )? {
             Ok(window) => window,
+            Err(RustCallerWindowRefusal::Stale(reason)) => {
+                let work = session.finish(()).work();
+                return Ok((0..locators.len())
+                    .map(|_| BoundedResolution::Complete {
+                        value: SelectedRustCallerReferenceOutcome::Operation(
+                            SelectedResolutionOperationOutcome::Stale(reason.clone()),
+                        ),
+                        work,
+                    })
+                    .collect());
+            }
             Err(refusal) => {
                 return Ok(repeat_bounded_resolution(
                     locators.len(),
@@ -13712,48 +16951,63 @@ impl SelectedResolutionOperation<'_, '_> {
             RustCallerWindowRefusal,
         >,
     > {
-        if self
+        if let Some(reason) = self.ready.terminal_stale() {
+            return Ok(Err(RustCallerWindowRefusal::Stale(reason)));
+        }
+        // A recorded read refuses once the selection is cancelled; report it
+        // as the cancelled window, as every later stage does.
+        let caller_mount = self
             .mount_table()
-            .mount_for_path("rust", &selected_path_key(caller))?
-            .is_none()
-        {
+            .path_selected("rust", &selected_path_key(caller));
+        if caller_mount.is_err() && self.ready.inventory.selected_read_cancelled() {
+            return Ok(Err(RustCallerWindowRefusal::Cancelled));
+        }
+        if !caller_mount? {
             return Ok(Err(RustCallerWindowRefusal::UnsupportedCaller));
         }
-        match self.prepare_selected_macro_frontiers_for_files(macro_callers, cancellation)? {
-            SelectedResolutionStageOutcome::Ready => {}
-            SelectedResolutionStageOutcome::Cancelled => {
-                return Ok(Err(RustCallerWindowRefusal::Cancelled));
+        match self.with_prepared_rust_macro_frontiers(macro_callers, cancellation, || {
+            // Rust point requests use this entry and call the installer directly, not the generic arm.
+            // Routing them through the generic arm changes statement counts (see the Rust point pins).
+            match rust_demand::RUST_DEMAND_INSTALLER.0.prepare_caller(
+                self,
+                caller,
+                cancellation,
+                Some(session),
+            )? {
+                NativeDemandPreparationOutcome::Ready(prepared) => {
+                    let demand = prepared
+                        .downcast_ref::<RustCallerDemand>()
+                        .expect("Rust installer owns the caller preparation");
+                    let contexts = demand.contexts.clone().with_declaration_access_source(
+                        RustDeclarationAccessKind::Caller
+                            .source(self, demand.crate_keys.clone())?,
+                    );
+                    Ok(SelectedResolutionOperationOutcome::Native(Some((
+                        prepared, contexts,
+                    ))))
+                }
+                NativeDemandPreparationOutcome::Unavailable => {
+                    Ok(SelectedResolutionOperationOutcome::Native(None))
+                }
+                NativeDemandPreparationOutcome::Cancelled => Ok(
+                    SelectedResolutionOperationOutcome::Cancelled(cancelled_completion()),
+                ),
             }
-            SelectedResolutionStageOutcome::Stale(reason) => {
-                return Ok(Err(RustCallerWindowRefusal::Stale(reason)));
+        })? {
+            SelectedResolutionOperationOutcome::Native(Some(window)) => Ok(Ok(window)),
+            SelectedResolutionOperationOutcome::Native(None) => {
+                Ok(Err(RustCallerWindowRefusal::UnsupportedCaller))
             }
-            SelectedResolutionStageOutcome::Unavailable(reason) => {
-                return Ok(Err(RustCallerWindowRefusal::Unavailable(reason)));
+            SelectedResolutionOperationOutcome::Cancelled(_) => {
+                Ok(Err(RustCallerWindowRefusal::Cancelled))
+            }
+            SelectedResolutionOperationOutcome::Stale(reason) => {
+                Ok(Err(RustCallerWindowRefusal::Stale(reason)))
+            }
+            SelectedResolutionOperationOutcome::Unavailable(reason) => {
+                Ok(Err(RustCallerWindowRefusal::Unavailable(reason)))
             }
         }
-        // Rust point requests use this entry and call the installer directly, not the generic arm.
-        // Routing them through the generic arm changes statement counts (see the Rust point pins).
-        let prepared = match rust_demand::RUST_DEMAND_INSTALLER.0.prepare_caller(
-            self,
-            caller,
-            cancellation,
-            Some(session),
-        )? {
-            NativeDemandPreparationOutcome::Ready(prepared) => prepared,
-            NativeDemandPreparationOutcome::Unavailable => {
-                return Ok(Err(RustCallerWindowRefusal::UnsupportedCaller));
-            }
-            NativeDemandPreparationOutcome::Cancelled => {
-                return Ok(Err(RustCallerWindowRefusal::Cancelled));
-            }
-        };
-        let demand = prepared
-            .downcast_ref::<RustCallerDemand>()
-            .expect("Rust installer owns the caller preparation");
-        let contexts = demand.contexts.clone().with_declaration_access_source(
-            RustDeclarationAccessKind::Caller.source(self, demand.crate_keys.clone())?,
-        );
-        Ok(Ok((prepared, contexts)))
     }
 
     #[doc(hidden)]
@@ -13794,7 +17048,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 &mut SelectedResolutionContextMetrics,
                 &mut ResolutionBatchMetrics::default(),
                 &ResolutionSession::unbounded(),
-                RustDeclarationAccessKind::Caller,
+                RustDeclarationAccessKind::BindingProof,
                 |_, answer, ready, mounts, session, cancellation| {
                     let metadata = answer.site_metadata();
                     let owner = match metadata.and_then(|metadata| metadata.reference_owner()) {
@@ -13901,96 +17155,9 @@ impl SelectedResolutionOperation<'_, '_> {
                     )
                 },
             )
-            .map(|outcome| session.finish(outcome.into_single()));
+            .map(|outcome| finish_caller_reference_bounded(&session, outcome.into_single()));
         self.observe_typed_macro_retention_result(&outcome);
         outcome
-    }
-
-    /// Whether the reference at `locator` spells, in the Type namespace, a
-    /// module the crate declares for an item macro in the module the reference
-    /// is written in (`rust_crate_rows::REFERENCE_NAMES_MACRO_MODULE`).
-    ///
-    /// A bare path head is bound lexically, and a crate-declared module has no
-    /// lexical binder (the capsule declares it for the crate's export lookup
-    /// only), so a head that names one finds nothing lexically. It exists all
-    /// the same, which is what the point route's route-head boundary claim
-    /// must not deny.
-    #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    pub fn rust_reference_names_macro_module(
-        &self,
-        locator: &SelectedSemanticLocator,
-        cancellation: &CancellationToken,
-    ) -> Result<bool> {
-        let persisted = self.ready.lexical_source();
-        let session = ResolutionSession::unbounded();
-        let sites = match persisted.lookup_semantic_sites(locator, cancellation, &session)? {
-            SelectedSemanticLookupOutcome::Found(sites) => sites,
-            SelectedSemanticLookupOutcome::Missing | SelectedSemanticLookupOutcome::Cancelled => {
-                return Ok(false);
-            }
-        };
-        let connection = self.ready.inventory.connection();
-        for site in sites {
-            let semantic = site.semantic();
-            let (Some(ordinal), Some(key)) = (semantic.ordinal(), semantic.local_key()) else {
-                continue;
-            };
-            let spellings = persisted.reference_lookup_spellings(
-                &[semantic],
-                ResolutionNamespace::Type,
-                cancellation,
-            )?;
-            let Some(name) = spellings.get(&semantic) else {
-                continue;
-            };
-            if connection
-                .prepare_cached(rust_crate_rows::REFERENCE_NAMES_MACRO_MODULE)?
-                .exists(rusqlite::params![ordinal, key, name])?
-            {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    /// The workspace crate the path head at `locator` names, when it names one
-    /// (`rust_crate_rows::REFERENCE_NAMES_WORKSPACE_CRATE`).
-    ///
-    /// A crate root has no declaration, so a head that names a workspace crate
-    /// (`forc_pkg` in `forc_pkg::Built`, or an alias bound to its root) finds
-    /// nothing lexically. The crate is compiled by this workspace all the
-    /// same, which is what the route-head boundary claim must not deny.
-    #[doc(hidden)]
-    pub fn rust_reference_names_workspace_crate(
-        &self,
-        locator: &SelectedSemanticLocator,
-        cancellation: &CancellationToken,
-    ) -> Result<Option<String>> {
-        let persisted = self.ready.lexical_source();
-        let session = ResolutionSession::unbounded();
-        let sites = match persisted.lookup_semantic_sites(locator, cancellation, &session)? {
-            SelectedSemanticLookupOutcome::Found(sites) => sites,
-            SelectedSemanticLookupOutcome::Missing | SelectedSemanticLookupOutcome::Cancelled => {
-                return Ok(None);
-            }
-        };
-        for site in sites {
-            let semantic = site.semantic();
-            let Some(ordinal) = semantic.ordinal() else {
-                continue;
-            };
-            if let Some(name) = rust_reference_workspace_crate(
-                &self.ready,
-                &persisted,
-                SelectedResolutionMountOrdinal::new(ordinal),
-                semantic,
-                cancellation,
-            )? {
-                return Ok(Some(name));
-            }
-        }
-        Ok(None)
     }
 
     /// The files whose capsules define a crate-declared item that `files`
@@ -14099,6 +17266,11 @@ impl SelectedResolutionOperation<'_, '_> {
             &ResolutionBatchMetrics::default(),
             "selected Rust point metrics must be fresh and default-valued"
         );
+        if let Some(reason) = self.ready.terminal_stale() {
+            return Ok(SelectedRustCallerReferencesOutcome::Operation(
+                SelectedResolutionOperationOutcome::Stale(reason),
+            ));
+        }
         let cancellation = session.cancellation().unwrap_or(cancellation);
         let mut lifecycle = RustReverseLifecycle {
             selected: self,
@@ -14109,6 +17281,7 @@ impl SelectedResolutionOperation<'_, '_> {
             context_metrics,
             setup,
             project,
+            decorate: decorate_rust_point_reference_answer::<T>,
             marker: std::marker::PhantomData,
         };
         use reverse::{ReverseBatch, ReverseSessionReport};
@@ -14132,7 +17305,9 @@ impl SelectedResolutionOperation<'_, '_> {
                     })
                     .collect(),
             ),
-            ReverseBatch::Stale(reason) => SelectedResolutionOperationOutcome::Stale(reason),
+            ReverseBatch::Stale(reason) => {
+                SelectedResolutionOperationOutcome::Stale(self.ready.latch_stale(reason))
+            }
             ReverseBatch::Unavailable(reason) => {
                 SelectedResolutionOperationOutcome::Unavailable(reason)
             }
@@ -14194,6 +17369,9 @@ impl SelectedResolutionOperation<'_, '_> {
             SelectedResolutionLocated<Vec<SelectedRustReferenceAnswer<T>>>,
         >,
     > {
+        if let Some(reason) = self.ready.terminal_stale() {
+            return Ok(SelectedResolutionOperationOutcome::Stale(reason));
+        }
         let cancellation = session.cancellation().unwrap_or(cancellation);
         assert_eq!(
             point_metrics,
@@ -14289,6 +17467,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                         locator,
                                         session,
                                         cancellation,
+                                        access: RustDeclarationAccessKind::Caller,
                                     },
                                     operation,
                                     resolution,
@@ -14299,7 +17478,8 @@ impl SelectedResolutionOperation<'_, '_> {
                                     },
                                     &mut project,
                                 )? {
-                                    SelectedResolutionOperationOutcome::Native(answer) => {
+                                    SelectedResolutionOperationOutcome::Native(mut answer) => {
+                                        decorate_rust_point_reference_answer(&ready, &mut answer, cancellation, session)?;
                                         answers.push(answer)
                                     }
                                     SelectedResolutionOperationOutcome::Unavailable(reason) => {
@@ -14309,7 +17489,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                     }
                                     SelectedResolutionOperationOutcome::Stale(reason) => {
                                         return Ok(SelectedResolutionOperationOutcome::Stale(
-                                            reason,
+                                            ready.latch_stale(reason),
                                         ));
                                     }
                                     SelectedResolutionOperationOutcome::Cancelled(completion) => {
@@ -14523,13 +17703,19 @@ impl SelectedResolutionOperation<'_, '_> {
                     }
                 }
             }
+            // Staleness is the operation's answer for the whole window, so it
+            // replaces every locator's result, including one that stopped on
+            // its own budget or cancellation, as the window-preparation refusal
+            // does. Each locator keeps the work it spent.
             SelectedResolutionOperationOutcome::Stale(reason) => {
                 for result in results {
-                    if let BoundedResolution::Complete { value, .. } = result {
-                        *value = SelectedRustCallerReferenceOutcome::Operation(
+                    let work = result.work();
+                    *result = BoundedResolution::Complete {
+                        value: SelectedRustCallerReferenceOutcome::Operation(
                             SelectedResolutionOperationOutcome::Stale(reason.clone()),
-                        );
-                    }
+                        ),
+                        work,
+                    };
                 }
             }
             SelectedResolutionOperationOutcome::Cancelled(_) => {
@@ -14667,6 +17853,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                         locator,
                                         session: &point_session,
                                         cancellation: point_cancellation,
+                                        access: RustDeclarationAccessKind::Caller,
                                     },
                                     operation,
                                     resolution,
@@ -14675,7 +17862,8 @@ impl SelectedResolutionOperation<'_, '_> {
                                     },
                                     &mut project_rust_reference_unit,
                                 )? {
-                                    SelectedResolutionOperationOutcome::Native(answer) => {
+                                    SelectedResolutionOperationOutcome::Native(mut answer) => {
+                                        decorate_rust_point_reference_answer(ready, &mut answer, point_cancellation, &point_session)?;
                                         answers.push(answer)
                                     }
                                     SelectedResolutionOperationOutcome::Unavailable(reason) => {
@@ -14685,7 +17873,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                     }
                                     SelectedResolutionOperationOutcome::Stale(reason) => {
                                         return Ok(SelectedResolutionOperationOutcome::Stale(
-                                            reason,
+                                            ready.latch_stale(reason),
                                         ));
                                     }
                                     SelectedResolutionOperationOutcome::Cancelled(completion) => {
@@ -14788,6 +17976,9 @@ impl SelectedResolutionOperation<'_, '_> {
             SelectedResolutionLocated<SelectedReferenceSearchAnswer>,
         >,
     > {
+        if let Some(reason) = self.ready.terminal_stale() {
+            return Ok(SelectedResolutionOperationOutcome::Stale(reason));
+        }
         let definition = match self.locate_rust_definition(target, cancellation)? {
             SelectedRustDefinitionSemanticOutcome::Found(definition) => definition,
             SelectedRustDefinitionSemanticOutcome::Missing => {
@@ -14833,6 +18024,9 @@ impl SelectedResolutionOperation<'_, '_> {
             SelectedResolutionLocated<SelectedReferenceSearchAnswer>,
         >,
     > {
+        if let Some(reason) = self.ready.terminal_stale() {
+            return Ok(SelectedResolutionOperationOutcome::Stale(reason));
+        }
         let context = match self.prepare_context(context, cancellation, context_metrics)? {
             SelectedResolutionContextValidationOutcome::Ready(context) => context,
             SelectedResolutionContextValidationOutcome::Cancelled => {
@@ -14926,18 +18120,33 @@ impl SelectedResolutionOperation<'_, '_> {
                             answer.completion().combine(&cancelled_completion()),
                         ));
                     };
+                    let mut answer = answer;
                     if let SelectedDefinitionRoot::RustSemantic { target_path, .. } = &root {
+                        let empty_placements = HashMap::default();
                         match project_rust_reference_owners(
                             &ready,
                             SelectedMountTable::new(&ready.inventory),
                             &mut source_sites,
+                            &empty_placements,
                             cancellation,
                         )? {
-                            SelectedRustReferenceOwnerProjection::Complete => {}
-                            SelectedRustReferenceOwnerProjection::Unavailable => {
+                            SelectedRustReferenceOwnerProjection::Complete {
+                                uncertified_sites,
+                            } => {
+                                if !uncertified_sites.is_empty() {
+                                    answer = answer.with_extra_completion(
+                                        &ResolutionCompletion::incomplete(
+                                            uncertified_sites.into_iter().map(
+                                                ResolutionIncompleteReason::UnsupportedSemantic,
+                                            ),
+                                        ),
+                                    );
+                                }
+                            }
+                            SelectedRustReferenceOwnerProjection::Unavailable(reason) => {
                                 return Ok(SelectedResolutionOperationOutcome::Unavailable(
                                     SelectedResolutionUnavailable::MissingDefinitionUnit {
-            reason: crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition,
+                                        reason,
                                         storage_language: "rust".to_owned(),
                                         persisted_relative_path: target_path.clone(),
                                     },
@@ -14984,6 +18193,9 @@ impl SelectedResolutionOperation<'_, '_> {
     where
         S: SelectedResolutionBroadStager,
     {
+        if let Some(reason) = self.ready.terminal_stale() {
+            return Ok(SelectedResolutionOperationOutcome::Stale(reason));
+        }
         let context = match self.prepare_context(context, cancellation, context_metrics)? {
             SelectedResolutionContextValidationOutcome::Ready(context) => context,
             SelectedResolutionContextValidationOutcome::Cancelled => {
@@ -15083,6 +18295,7 @@ impl SelectedResolutionOperation<'_, '_> {
             &observed_lexical,
             &persisted_lexical,
             &observed_typed,
+            &self.ready.context_identities,
             &prefixes,
             cancellation,
         )?;
@@ -15533,6 +18746,24 @@ impl ReadySelectedResolution<'_, '_> {
 
     #[doc(hidden)]
     pub fn finish<T>(
+        &mut self,
+        value: T,
+        completion: &ResolutionCompletion,
+        cancellation: &CancellationToken,
+    ) -> Result<SelectedResolutionOperationOutcome<T>> {
+        if let Some(reason) = self.terminal_stale() {
+            return Ok(SelectedResolutionOperationOutcome::Stale(reason));
+        }
+        let outcome = self.finish_inner(value, completion, cancellation)?;
+        Ok(match outcome {
+            SelectedResolutionOperationOutcome::Stale(reason) => {
+                SelectedResolutionOperationOutcome::Stale(self.latch_stale(reason))
+            }
+            other => other,
+        })
+    }
+
+    fn finish_inner<T>(
         &mut self,
         value: T,
         completion: &ResolutionCompletion,
@@ -16138,6 +19369,8 @@ mod go_publication_recheck_tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         let writer = rusqlite::Connection::open(file.path()).unwrap();
         writer.execute_batch("PRAGMA journal_mode=WAL;
+            CREATE TABLE workspace_revisions(workspace_id TEXT,lang TEXT,generation INTEGER,revision INTEGER,retiring INTEGER);
+            INSERT INTO workspace_revisions VALUES('w','go',1,1,0);
             CREATE TABLE go_context_publications(selection_id INTEGER, context_id INTEGER, publication_digest BLOB, revision INTEGER, valid_from INTEGER, valid_until INTEGER, workspace_id TEXT, lang TEXT, generation INTEGER);
             CREATE TABLE go_package_instances(package_id INTEGER, context_id INTEGER);
             CREATE TABLE go_package_files(package_id INTEGER, rel_path TEXT);

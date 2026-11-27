@@ -2009,8 +2009,8 @@ mod boundary_evidence_tests {
             activation_evidence("java", "jdk", "java.base"),
         );
         let analyzer = kotlin.workspace.analyzer();
-        let scope = AnalyzerQueryScope::new(analyzer);
-        let token = scope.token();
+        let kotlin_scope = AnalyzerQueryScope::new(analyzer);
+        let token = kotlin_scope.token();
         let evidence = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
             brokk_bifrost_jvm_analysis::analyzer::KotlinAnalyzer,
         >(analyzer)
@@ -2029,6 +2029,7 @@ mod boundary_evidence_tests {
             ),
             "Kotlin's import ladder reaches the pack-declared member"
         );
+        drop(kotlin_scope);
 
         let scala = BoundaryFixture::with_config(
             Language::Scala,
@@ -2043,12 +2044,13 @@ mod boundary_evidence_tests {
             activation_evidence("java", "jdk", "java.base"),
         );
         let analyzer = scala.workspace.analyzer();
+        let scala_scope = AnalyzerQueryScope::new(analyzer);
         let evidence = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
             brokk_bifrost_jvm_analysis::analyzer::ScalaAnalyzer,
         >(analyzer)
         .expect("the Scala fixture has a Scala analyzer")
         .external_boundary_evidence(
-            token,
+            scala_scope.token(),
             analyzer.semantic_model_overlay_read().published(),
             &scala.file,
             "Collections.sort",

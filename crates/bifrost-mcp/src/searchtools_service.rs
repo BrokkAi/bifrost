@@ -11,22 +11,24 @@ use crate::{
     ProjectFile, WorkspaceAnalyzer, WorkspaceFileListingCache,
     analyzer::IndexWarmer,
     analyzer::packs_document::{
-        ReleaseCoverage, WORKSPACE_PACKS_DOCUMENT_PATH, WorkspaceActivationSources,
-        WorkspaceActivationUpdateSource, WorkspacePacksConfig,
-        activate_selected_installed_workspace_semantic_sources_in_catalog,
-        activate_selected_workspace_semantic_sources_in_catalog_with_handoff,
+        PassThroughCurrentness, RegisteredActivationSources, ReleaseCoverage,
+        WORKSPACE_PACKS_DOCUMENT_PATH, WorkspaceActivationSources, WorkspaceActivationUpdateSource,
+        WorkspacePacksConfig,
+        activate_selected_installed_workspace_semantic_sources_in_catalog_for_release,
+        activate_selected_workspace_semantic_sources_in_catalog_for_release,
         bootstrap_semantic_model_catalog,
         install_semantic_model_catalog_bootstrap as install_shared_semantic_model_catalog_bootstrap,
-        intrinsic_language_evidence, load_workspace_packs_config_at, node_runtime_evidence,
-        open_ambient_semantic_pack_catalog, python_process_input_evidence, release_coverage,
-        shipped_semantic_packs_pending, workspace_pack_ecosystems,
+        intrinsic_language_evidence, load_workspace_packs_config_at,
+        open_ambient_semantic_pack_catalog, register_workspace_activation_sources,
+        release_coverage, shipped_model_evidence, shipped_semantic_packs_pending,
+        with_workspace_activation_lock, workspace_activation_catalog, workspace_pack_ecosystems,
     },
     analyzer::semantic::WorkspaceRelativePath,
     analyzer::semantic_model::{
         CatalogCoordinate, CatalogOpenMode, CatalogOptions, HostActivationContext,
         SemanticModelActivationEvidence, SemanticModelActivationRequest,
-        SemanticModelRuntimeLimits, SemanticModelRuntimeOutcome, SemanticPackCatalog,
-        WorkspaceSemanticModelOptions, acquire_active_semantic_models,
+        SemanticModelReleaseSelection, SemanticModelRuntimeLimits, SemanticModelRuntimeOutcome,
+        SemanticPackCatalog, WorkspaceSemanticModelOptions, acquire_active_semantic_models,
         register_workspace_semantic_models, workspace_semantic_models_not_active,
     },
     blast_radius::{
@@ -63,7 +65,8 @@ use crate::{
         ActivateWorkspaceParams, ActiveWorkspaceResult, GetActiveWorkspaceParams,
         MostRelevantFilesParams, PendingSemanticPackAcquisition, RefreshParams,
         SemanticModelOverlayStatus, SemanticModelWarmStage, SymbolLookupParams,
-        SymbolSourcesResult, classify_test_files, get_declarations_by_location_with_cancellation,
+        SymbolSourcesResult, UpdatePathsResult, classify_test_files,
+        get_declarations_by_location_with_cancellation,
         get_definitions_by_location_with_cancellation,
         get_definitions_by_reference_with_cancellation, get_summaries_with_cancellation,
         get_symbol_ancestors, get_symbol_locations_with_cancellation,
@@ -76,10 +79,14 @@ use crate::{
     searchtools_render::{RenderOptions, RenderText},
     workspace_document::{WorkspaceDocumentError, WorkspaceRoot, read_workspace_document},
 };
+use brokk_bifrost_core::analyzer::external_selection::{
+    JdkAliasRefreshOutcome, ToolchainVerifications,
+};
+use brokk_bifrost_core::analyzer::project::IgnoreInputPreflight;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 use std::ops::Deref;
@@ -256,6 +263,7 @@ struct WorkspacePackActivationState {
     update_source: Option<Arc<WorkspaceActivationUpdateSource>>,
     ecosystems: Vec<crate::analyzer::DependencyPackEcosystem>,
     failure: Option<String>,
+    jdk_alias_outcomes: Option<BTreeMap<String, JdkAliasRefreshOutcome>>,
     overlay: SemanticModelOverlayStatus,
     /// Dependencies whose exact acquisition the expensive stage of the warm
     /// still owes. Non-empty only on an interim, installed-stage state, so a
@@ -315,6 +323,7 @@ impl WorkspacePackActivationState {
             config,
             ecosystems,
             failure: Some(reason.clone()),
+            jdk_alias_outcomes: None,
             overlay: SemanticModelOverlayStatus::Unavailable {
                 reason,
                 budget: None,
@@ -323,6 +332,17 @@ impl WorkspacePackActivationState {
             shipped_pack_acquisition_pending: None,
             coverage: None,
         }
+    }
+
+    fn set_jdk_alias_outcomes(
+        &mut self,
+        ecosystems: &[crate::analyzer::DependencyPackEcosystemOutcome],
+    ) {
+        self.jdk_alias_outcomes = ecosystems
+            .iter()
+            .find(|outcome| outcome.ecosystem == crate::analyzer::DependencyPackEcosystem::Jvm)
+            .and_then(|outcome| outcome.preparation.as_ref())
+            .map(|preparation| preparation.jdk_alias_outcomes.clone());
     }
 
     fn set_runtime_outcome(
@@ -397,6 +417,8 @@ fn activate_configured_semantic_models_selected(
         ecosystems,
         catalog,
         additional_evidence,
+        release_selection,
+        release_bundle_witness,
         leases,
         coverage,
     } = match open_session_pack_catalog(workspace_root, workspace, &configured, &packs_config) {
@@ -404,25 +426,56 @@ fn activate_configured_semantic_models_selected(
         Err(failure_state) => return Ok(*failure_state),
     };
     // The activation publishes its models onto the session analyzer, which is
-    // what the session's tools read. Policy evaluation activates its own
-    // workspace (#3735), so nothing reads the transaction's own record.
+    // what the session's tools read. It runs under the workspace's activation
+    // owner, and a Full activation registers its sources there, so run_policy
+    // on this workspace runs this same activation and reuses it (#14705).
     let activation_config = workspace_activation_config(workspace);
-    let activation = activate_selected_workspace_semantic_sources_in_catalog_with_handoff(
-        workspace,
-        &activation_config,
-        &catalog,
-        WorkspaceActivationSources {
-            catalog_root: workspace_root,
-            workspace_model_root: workspace_models.then_some(workspace_root),
-            config: packs_config.as_deref(),
-            intrinsic_shipped_models: false,
-        },
-        &additional_evidence,
-        &CancellationToken::default(),
-        selected,
-        discovery_handoff,
-    )
-    .map_err(|error| format!("workspace semantic-pack activation failed: {error}"));
+    let activation =
+        with_workspace_activation_lock(workspace, Arc::new(PassThroughCurrentness), || {
+            activate_selected_workspace_semantic_sources_in_catalog_for_release(
+                workspace,
+                &activation_config,
+                &catalog,
+                WorkspaceActivationSources {
+                    catalog_root: workspace_root,
+                    workspace_model_root: workspace_models.then_some(workspace_root),
+                    config: packs_config.as_deref(),
+                    intrinsic_shipped_models: false,
+                },
+                &additional_evidence,
+                &release_selection,
+                &CancellationToken::default(),
+                selected,
+                discovery_handoff,
+            )
+        })
+        .map_err(|error| format!("workspace semantic-pack activation failed: {error}"));
+    if matches!(activation, Ok(Some(_))) {
+        if crate::analyzer::DependencyPackEcosystem::ALL
+            .iter()
+            .all(|ecosystem| selected.contains(ecosystem))
+        {
+            register_workspace_activation_sources(
+                workspace,
+                RegisteredActivationSources {
+                    catalog_root: workspace_root.to_path_buf(),
+                    config: packs_config.clone(),
+                    workspace_model_root: workspace_models.then(|| workspace_root.to_path_buf()),
+                    additional_evidence: additional_evidence.clone(),
+                    release_selection: release_selection.clone(),
+                    release_bundle_witness: release_bundle_witness.clone(),
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        } else {
+            crate::analyzer::packs_document::invalidate_registered_workspace_activation_sources_if_release_changed(
+                workspace,
+                &release_selection,
+                release_bundle_witness.as_ref(),
+            )
+            .map_err(|error| error.to_string())?;
+        }
+    }
     catalog
         .release_leases(&leases)
         .map_err(|error| error.to_string())?;
@@ -431,9 +484,11 @@ fn activate_configured_semantic_models_selected(
         .ok()
         .and_then(|activation| activation.as_ref())
         .map(|activation| {
-            WorkspaceActivationUpdateSource::new(
+            WorkspaceActivationUpdateSource::new_with_release_selection(
                 Arc::clone(&catalog),
                 activation.registration_evidence.clone(),
+                activation.release_selection.clone(),
+                release_bundle_witness.clone(),
                 packs_config.as_deref(),
                 workspace.retention_budget(),
             )
@@ -446,22 +501,25 @@ fn activate_configured_semantic_models_selected(
         config: packs_config,
         ecosystems,
         failure: activation.as_ref().err().cloned(),
+        jdk_alias_outcomes: None,
         overlay: SemanticModelOverlayStatus::NoModels,
         pending_acquisitions: Vec::new(),
         shipped_pack_acquisition_pending: None,
         coverage: Some(coverage),
     };
     match activation {
-        Ok(activation) => state.set_runtime_outcome(
-            &workspace.ecosystem_statuses_with_carried(
+        Ok(activation) => {
+            let ecosystems = activation
+                .as_ref()
+                .map_or(&[][..], |activation| &activation.outcome.ecosystems);
+            state.set_jdk_alias_outcomes(ecosystems);
+            state.set_runtime_outcome(
+                &workspace.ecosystem_statuses_with_carried(ecosystems),
                 activation
                     .as_ref()
-                    .map_or(&[][..], |activation| &activation.outcome.ecosystems),
-            ),
-            activation
-                .as_ref()
-                .and_then(|activation| activation.outcome.runtime.as_ref()),
-        ),
+                    .and_then(|activation| activation.outcome.runtime.as_ref()),
+            );
+        }
         Err(reason) => {
             state.overlay = SemanticModelOverlayStatus::Unavailable {
                 reason,
@@ -500,6 +558,7 @@ fn activate_configured_semantic_models_installed_stage_selected(
                 config: packs_config,
                 ecosystems,
                 failure: None,
+                jdk_alias_outcomes: None,
                 overlay: SemanticModelOverlayStatus::NoModels,
                 pending_acquisitions: Vec::new(),
                 shipped_pack_acquisition_pending: Some(acquisition),
@@ -525,6 +584,8 @@ fn activate_configured_semantic_models_installed_stage_selected(
         ecosystems,
         catalog,
         additional_evidence,
+        release_selection,
+        release_bundle_witness,
         leases,
         coverage,
     } = match open_session_pack_catalog(workspace_root, workspace, &configured, &packs_config) {
@@ -532,29 +593,37 @@ fn activate_configured_semantic_models_installed_stage_selected(
         Err(failure_state) => return Ok(InstalledPackStageOutcome::Settled(*failure_state)),
     };
     let activation_config = workspace_activation_config(workspace);
-    let activation = activate_selected_installed_workspace_semantic_sources_in_catalog(
-        workspace,
-        &activation_config,
-        &catalog,
-        WorkspaceActivationSources {
-            catalog_root: workspace_root,
-            workspace_model_root: workspace_models.then_some(workspace_root),
-            config: packs_config.as_deref(),
-            intrinsic_shipped_models: false,
-        },
-        &additional_evidence,
-        &CancellationToken::default(),
-        selected,
-    );
+    // The installed stage publishes too, so it passes the same owner and
+    // currentness seam as the Full activation (#14705, for #15007's gate).
+    let activation =
+        with_workspace_activation_lock(workspace, Arc::new(PassThroughCurrentness), || {
+            activate_selected_installed_workspace_semantic_sources_in_catalog_for_release(
+                workspace,
+                &activation_config,
+                &catalog,
+                WorkspaceActivationSources {
+                    catalog_root: workspace_root,
+                    workspace_model_root: workspace_models.then_some(workspace_root),
+                    config: packs_config.as_deref(),
+                    intrinsic_shipped_models: false,
+                },
+                &additional_evidence,
+                &release_selection,
+                &CancellationToken::default(),
+                selected,
+            )
+        });
     catalog
         .release_leases(&leases)
         .map_err(|error| error.to_string())?;
     match activation {
         Ok(Some(installed)) => {
             let update_source = Some(Arc::new(
-                WorkspaceActivationUpdateSource::new(
+                WorkspaceActivationUpdateSource::new_with_release_selection(
                     Arc::clone(&catalog),
                     installed.activation.registration_evidence.clone(),
+                    installed.activation.release_selection.clone(),
+                    release_bundle_witness.clone(),
                     packs_config.as_deref(),
                     workspace.retention_budget(),
                 )
@@ -565,11 +634,13 @@ fn activate_configured_semantic_models_installed_stage_selected(
                 config: packs_config,
                 ecosystems,
                 failure: None,
+                jdk_alias_outcomes: None,
                 overlay: SemanticModelOverlayStatus::NoModels,
                 pending_acquisitions: installed.pending,
                 shipped_pack_acquisition_pending: None,
                 coverage: Some(coverage),
             };
+            state.set_jdk_alias_outcomes(&installed.activation.outcome.ecosystems);
             state.set_runtime_outcome(
                 &workspace
                     .ecosystem_statuses_with_carried(&installed.activation.outcome.ecosystems),
@@ -590,6 +661,7 @@ fn activate_configured_semantic_models_installed_stage_selected(
                 config: packs_config,
                 ecosystems,
                 failure: None,
+                jdk_alias_outcomes: None,
                 overlay: SemanticModelOverlayStatus::NoModels,
                 pending_acquisitions: Vec::new(),
                 shipped_pack_acquisition_pending: None,
@@ -621,6 +693,8 @@ struct SessionPackCatalogPrelude {
     ecosystems: Vec<crate::analyzer::DependencyPackEcosystem>,
     catalog: Arc<SemanticPackCatalog>,
     additional_evidence: Vec<SemanticModelActivationEvidence>,
+    release_selection: SemanticModelReleaseSelection,
+    release_bundle_witness: Option<crate::analyzer::packs_document::ReleaseBundleWitness>,
     leases: Vec<crate::analyzer::semantic_model::CatalogLeaseToken>,
     coverage: PinnedPackCoverage,
 }
@@ -629,9 +703,7 @@ fn append_intrinsic_semantic_evidence(
     workspace: &WorkspaceAnalyzer,
     evidence: &mut Vec<SemanticModelActivationEvidence>,
 ) {
-    evidence.extend(intrinsic_language_evidence(workspace));
-    evidence.extend(node_runtime_evidence(workspace));
-    evidence.extend(python_process_input_evidence(workspace));
+    evidence.extend(shipped_model_evidence(workspace));
 }
 
 /// The release entries this session can demand. Only a workspace whose project
@@ -663,60 +735,63 @@ fn open_session_pack_catalog(
     // Intrinsic shipped packs are independent of the dependency and
     // workspace-local routes, so even an explicit empty ecosystem list
     // must reach the shared bootstrap below.
-    let catalog = {
-        let _scope = profiling::scope("semantic_pack.open_catalog");
-        match packs_config.as_ref().and_then(|config| config.catalog()) {
-            Some(relative) => match SemanticPackCatalog::open(
-                &workspace_root.join(relative),
-                CatalogOpenMode::ReadWrite,
-                CatalogOptions::default(),
-            ) {
-                Ok(catalog) => catalog,
-                Err(error) => {
-                    return Err(Box::new(WorkspacePackActivationState::unavailable(
-                        packs_config.clone(),
-                        ecosystems,
-                        format!("failed to open workspace semantic-pack catalog: {error}"),
-                    )));
-                }
-            },
-            None => match open_ambient_semantic_pack_catalog(
-                workspace,
-                workspace_root,
-                CatalogOptions::default(),
-            ) {
-                Ok(catalog) => catalog,
-                Err(error) => {
-                    return Err(Box::new(WorkspacePackActivationState::unavailable(
-                        packs_config.clone(),
-                        ecosystems,
-                        format!("failed to open generated semantic-pack catalog: {error}"),
-                    )));
-                }
-            },
-        }
-    };
+    // The session reads through the workspace's one activation catalog handle,
+    // the same one run_policy uses, so both activations see one catalog
+    // identity (#14705).
+    let catalog =
+        match workspace_activation_catalog(workspace, workspace_root, packs_config.as_deref()) {
+            Ok(catalog) => catalog,
+            Err(error) => {
+                let what = if packs_config
+                    .as_ref()
+                    .and_then(|config| config.catalog())
+                    .is_some()
+                {
+                    "workspace"
+                } else {
+                    "generated"
+                };
+                return Err(Box::new(WorkspacePackActivationState::unavailable(
+                    packs_config.clone(),
+                    ecosystems,
+                    format!("failed to open {what} semantic-pack catalog: {error}"),
+                )));
+            }
+        };
     // The evidence that selects shipped packs is computed once: it defines the
     // release coverage before bootstrap and joins activation after it.
     let mut bootstrap_evidence = Vec::new();
     append_intrinsic_semantic_evidence(workspace, &mut bootstrap_evidence);
     let release = session_release_coverage(workspace, packs_config.as_deref(), &bootstrap_evidence);
-    let (additional_evidence, leases) = match bootstrap_semantic_model_catalog(&catalog, &release) {
-        Ok(Some(leases)) => (bootstrap_evidence.clone(), leases),
-        Ok(None) => (Vec::new(), Vec::new()),
-        Err(error) => {
-            return Err(Box::new(WorkspacePackActivationState::unavailable(
-                packs_config.clone(),
-                ecosystems,
-                format!("failed to register the MCP semantic-pack catalog bootstrap: {error}"),
-            )));
-        }
-    };
+    let (additional_evidence, release_selection, release_bundle_witness, leases) =
+        match bootstrap_semantic_model_catalog(&catalog, &release) {
+            Ok(Some(outcome)) => (
+                bootstrap_evidence.clone(),
+                outcome.release_selection,
+                outcome.release_bundle_witness,
+                outcome.leases,
+            ),
+            Ok(None) => (
+                Vec::new(),
+                SemanticModelReleaseSelection::Unscoped,
+                None,
+                Vec::new(),
+            ),
+            Err(error) => {
+                return Err(Box::new(WorkspacePackActivationState::unavailable(
+                    packs_config.clone(),
+                    ecosystems,
+                    format!("failed to register the MCP semantic-pack catalog bootstrap: {error}"),
+                )));
+            }
+        };
     Ok(SessionPackCatalogPrelude {
         workspace_models,
         ecosystems,
-        catalog: Arc::new(catalog),
+        catalog,
         additional_evidence,
+        release_selection,
+        release_bundle_witness,
         leases,
         coverage: PinnedPackCoverage {
             coverage: release,
@@ -766,8 +841,8 @@ fn activate_legacy_configured_semantic_models_with_limits(
             // The legacy host-supplied route keeps installing the whole release.
             Ok(
                 match bootstrap_semantic_model_catalog(catalog, &ReleaseCoverage::WholeRelease)? {
-                    Some(leases) => (true, leases),
-                    None => (false, Vec::new()),
+                    Some(outcome) => (true, outcome.release_selection, outcome.leases),
+                    None => (false, SemanticModelReleaseSelection::Unscoped, Vec::new()),
                 },
             )
         },
@@ -785,6 +860,7 @@ fn activate_legacy_configured_semantic_models_with_bootstrap(
     ) -> Result<
         (
             bool,
+            SemanticModelReleaseSelection,
             Vec<crate::analyzer::semantic_model::CatalogLeaseToken>,
         ),
         String,
@@ -829,7 +905,7 @@ fn activate_legacy_configured_semantic_models_with_bootstrap(
         .into_iter()
         .map(ConfiguredSemanticModelEvidence::parse)
         .collect::<Result<Vec<_>, _>>()?;
-    let (shipped, leases) = bootstrap(&catalog)?;
+    let (shipped, release_selection, leases) = bootstrap(&catalog)?;
     if shipped {
         {
             let _scope = profiling::scope("semantic_pack.intrinsic_evidence");
@@ -868,6 +944,7 @@ fn activate_legacy_configured_semantic_models_with_bootstrap(
             .analyzer()
             .host_activation_context()
             .unwrap_or_else(HostActivationContext::library_none),
+        release_selection,
         approximate_standard_libraries: Vec::new(),
         bifrost_version: Version::parse(env!("CARGO_PKG_VERSION"))
             .expect("crate version must be valid semver"),
@@ -920,6 +997,7 @@ fn activate_legacy_configured_semantic_models_with_bootstrap(
         config: None,
         ecosystems: Vec::new(),
         failure: None,
+        jdk_alias_outcomes: None,
         overlay: SemanticModelOverlayStatus::NoModels,
         pending_acquisitions: Vec::new(),
         shipped_pack_acquisition_pending: None,
@@ -1065,7 +1143,14 @@ mod workspace_semantic_model_configuration_tests {
         catalog.install(&first, &source).unwrap();
         // Enable the host's intrinsic-evidence route without registering any
         // product packs. The durable test pack above is the entire catalog.
-        install_semantic_model_catalog_bootstrap(|_, _| Ok(Vec::new())).unwrap();
+        install_semantic_model_catalog_bootstrap(|_, _| {
+            Ok(
+                crate::analyzer::packs_document::SemanticModelCatalogBootstrapOutcome::unscoped(
+                    Vec::new(),
+                ),
+            )
+        })
+        .unwrap();
         let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
         GraphFixture {
             _temp: temp,
@@ -1085,6 +1170,7 @@ mod workspace_semantic_model_configuration_tests {
         Arc<SemanticPackWarm>,
     ) {
         use crate::analyzer::semantic_model::SemanticModelOverlayRead;
+        service.snapshot_for_query_with_cancellation(None).unwrap();
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let status = service
@@ -1150,11 +1236,12 @@ mod workspace_semantic_model_configuration_tests {
             let changes = BTreeSet::from([ProjectFile::new(root.clone(), "lib.rs")]);
             // Observe the update decision before a warm can publish onto its
             // cache. A second notification must retain Pending and schedule.
-            session.snapshot = Arc::new(SearchToolsService::update_session_snapshot(
+            let next = Arc::new(SearchToolsService::update_session_snapshot(
                 session,
                 Some(&changes),
                 None,
             ));
+            session.publish(next, None).unwrap();
             assert!(matches!(
                 session.snapshot.analyzer().semantic_model_overlay_read(),
                 SemanticModelOverlayRead::Pending(_)
@@ -1214,11 +1301,12 @@ mod workspace_semantic_model_configuration_tests {
             let mut guard = service.session.write().unwrap();
             let session = guard.as_mut().unwrap();
             let changes = BTreeSet::from([ProjectFile::new(root.clone(), path)]);
-            session.snapshot = Arc::new(SearchToolsService::update_session_snapshot(
+            let next = Arc::new(SearchToolsService::update_session_snapshot(
                 session,
                 Some(&changes),
                 None,
             ));
+            session.publish(next, None).unwrap();
             let read = session.snapshot.analyzer().semantic_model_overlay_read();
             if carries {
                 let SemanticModelOverlayRead::Published(carried) = read else {
@@ -1249,11 +1337,12 @@ mod workspace_semantic_model_configuration_tests {
         let mut guard = service.session.write().unwrap();
         let session = guard.as_mut().unwrap();
         let changes = BTreeSet::from([ProjectFile::new(root.clone(), "SRC/Lib.rs")]);
-        session.snapshot = Arc::new(SearchToolsService::update_session_snapshot(
+        let next = Arc::new(SearchToolsService::update_session_snapshot(
             session,
             Some(&changes),
             None,
         ));
+        session.publish(next, None).unwrap();
         assert!(matches!(
             session.snapshot.analyzer().semantic_model_overlay_read(),
             SemanticModelOverlayRead::Pending(_)
@@ -1827,7 +1916,11 @@ mod workspace_semantic_model_configuration_tests {
             let published = Arc::new(snapshot.clone());
             {
                 let mut guard = service.session.write().unwrap();
-                guard.as_mut().unwrap().snapshot = Arc::clone(&published);
+                guard
+                    .as_mut()
+                    .unwrap()
+                    .publish(Arc::clone(&published), None)
+                    .unwrap();
             }
             let answer = service
                 .call_tool_value(
@@ -2254,6 +2347,7 @@ mod workspace_semantic_model_configuration_tests {
 
     #[test]
     fn semantic_model_update_without_activation_context_is_pending() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         use crate::analyzer::semantic_model::SemanticModelOverlayRead;
         let (temp, analyzer) = workspace(WORKSPACE_PACK);
         let state = activate_configured_semantic_models(
@@ -2308,6 +2402,1506 @@ mod workspace_semantic_model_configuration_tests {
         assert_eq!(
             configured["pending_acquisitions"],
             pending["pending_acquisitions"]
+        );
+    }
+
+    /// A workspace-local generator rule: every `make_widget!()` invocation in a
+    /// Rust file generates `workspace.GeneratedWidget`.
+    const GENERATOR_PACK: &str = r#"{
+  "schema_version": 2,
+  "pack_id": "workspace.widgets",
+  "version": "1.0.0",
+  "producer": { "name": "workspace", "version": "1.0.0" },
+  "language": "rust",
+  "ecosystem": "cargo",
+  "compatibility": { "bifrost": ">=0.8.0, <1.0.0", "toolchains": [] },
+  "provenance": { "source": "workspace:.bifrost/semantic-models/job-maker.json" },
+  "license": "MIT",
+  "completeness": "partial",
+  "safety": { "generated_code_only": true, "review_required": false },
+  "shards": [{
+    "id": "workspace.widgets.rules",
+    "activation": [{ "targets": [], "configurations": [] }],
+    "payload": {
+      "kind": "generator_rules",
+      "rules": [{
+        "id": "workspace.widgets.make",
+        "trigger": { "kind": "macro_invocation", "name": "make_widget" },
+        "captures": [],
+        "emissions": [{
+          "kind": "declaration",
+          "id": { "op": "literal", "value": "workspace.type.generated-widget" },
+          "name": { "op": "literal", "value": "workspace.GeneratedWidget" },
+          "declaration": { "kind": "type", "type_kind": "struct", "visibility": "public" }
+        }]
+      }]
+    }
+  }]
+}"#;
+
+    /// #14922 (found as T13 of #14705): an edit that adds a generator-rule trigger match to a
+    /// file that had no generated symbol. The overlay carried across the update
+    /// must contain the newly generated symbol, as a cold activation of the
+    /// edited tree does, or the overlay must not be carried at all (pending).
+    /// A carried overlay without the symbol is a stale answer.
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14922: an overlay carried across update_paths missed a symbol generated by a new trigger match in an edited file"
+    )]
+    fn carried_overlay_sees_a_new_generator_trigger_in_an_edited_file() {
+        use crate::analyzer::packs_document::{
+            activate_workspace_semantic_sources_in_catalog, parse_workspace_packs_config,
+        };
+        let activate = |analyzer: &WorkspaceAnalyzer, catalog: &SemanticPackCatalog| {
+            let root = analyzer.analyzer().project().root().to_path_buf();
+            let packs =
+                parse_workspace_packs_config(r#"{"schema_version":1,"ecosystems":[]}"#).unwrap();
+            let activation = activate_workspace_semantic_sources_in_catalog(
+                analyzer,
+                &workspace_activation_config(analyzer),
+                catalog,
+                WorkspaceActivationSources {
+                    catalog_root: &root,
+                    workspace_model_root: Some(&root),
+                    config: Some(&packs),
+                    intrinsic_shipped_models: false,
+                },
+                &[],
+                &CancellationToken::default(),
+            )
+            .unwrap()
+            .unwrap();
+            (packs, activation)
+        };
+        let widget = |analyzer: &WorkspaceAnalyzer| {
+            analyzer
+                .analyzer()
+                .semantic_model_overlay_read()
+                .published()
+                .map(|overlay| {
+                    overlay
+                        .symbols_named("workspace.GeneratedWidget")
+                        .disposition
+                })
+        };
+        let invoking =
+            "macro_rules! make_widget { () => {}; }\nmake_widget!();\npub struct Local;\n";
+
+        // Cold reference: the edited tree activated from scratch generates
+        // the symbol, so the rule itself works.
+        let (_cold_temp, cold) = workspace(GENERATOR_PACK);
+        let cold_root = cold.analyzer().project().root().to_path_buf();
+        std::fs::write(cold_root.join("src/lib.rs"), invoking).unwrap();
+        let cold = cold.update(&BTreeSet::from([ProjectFile::new(
+            cold_root.clone(),
+            "src/lib.rs",
+        )]));
+        let cold_catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        activate(&cold, &cold_catalog);
+        assert_eq!(
+            widget(&cold),
+            Some(SemanticModelOverlayDisposition::Unique),
+            "a cold activation of the edited tree generates the widget"
+        );
+
+        // Warm: activate before the edit (no invocation, so no widget), then
+        // edit src/lib.rs, which holds no generated symbol, and carry.
+        let (_temp, analyzer) = workspace(GENERATOR_PACK);
+        let root = analyzer.analyzer().project().root().to_path_buf();
+        let file = ProjectFile::new(&root, "src/lib.rs");
+        std::fs::write(
+            file.abs_path(),
+            "macro_rules! make_widget { () => {}; }\npub struct Local;\n",
+        )
+        .unwrap();
+        let changed = BTreeSet::from([file]);
+        let analyzer = analyzer.update(&changed);
+        let catalog =
+            Arc::new(SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap());
+        let (packs, activation) = activate(&analyzer, &catalog);
+        assert_eq!(
+            widget(&analyzer),
+            Some(SemanticModelOverlayDisposition::Empty),
+            "no invocation yet, so no widget"
+        );
+        let source = WorkspaceActivationUpdateSource::new(
+            Arc::clone(&catalog),
+            activation.registration_evidence,
+            Some(&packs),
+            analyzer.retention_budget(),
+        )
+        .unwrap();
+        let config = workspace_activation_config(&analyzer);
+        let cancellation = CancellationToken::default();
+        let sources = WorkspaceActivationSources {
+            catalog_root: &root,
+            workspace_model_root: Some(&root),
+            config: Some(&packs),
+            intrinsic_shipped_models: false,
+        };
+        std::fs::write(root.join("src/lib.rs"), invoking).unwrap();
+        let updated = analyzer.update_with_activation_context(
+            &changed,
+            source.context(&config, sources, &[], &cancellation),
+        );
+        use crate::analyzer::semantic_model::SemanticModelOverlayRead;
+        match updated.analyzer().semantic_model_overlay_read() {
+            SemanticModelOverlayRead::Published(overlay) => assert_eq!(
+                overlay
+                    .symbols_named("workspace.GeneratedWidget")
+                    .disposition,
+                SemanticModelOverlayDisposition::Unique,
+                "the overlay carried across the edit misses the newly generated symbol"
+            ),
+            // Not carried: the next activation must see the edited tree, as
+            // the cold reference does.
+            SemanticModelOverlayRead::Pending(_) => {
+                activate(&updated, &catalog);
+                assert_eq!(
+                    widget(&updated),
+                    Some(SemanticModelOverlayDisposition::Unique),
+                    "the activation after a refused carry generates the widget"
+                );
+            }
+            SemanticModelOverlayRead::NotSelected => {
+                panic!("the update cleared model selection instead of carrying or pending")
+            }
+        }
+    }
+
+    const GENERATOR_INVOCATION: &str =
+        "macro_rules! make_widget { () => {}; }\nmake_widget!();\npub struct Local;\n";
+
+    #[test]
+    fn generated_overlay_carries_across_successive_edits_with_unchanged_emissions() {
+        use crate::analyzer::semantic_model::SemanticModelLocation;
+
+        with_generated_overlay(
+            &[
+                ("src/lib.rs", GENERATOR_INVOCATION),
+                ("src/other.rs", "pub struct Other;"),
+            ],
+            |mut analyzer, update| {
+                let published = analyzer
+                    .analyzer()
+                    .semantic_model_overlay_read()
+                    .published()
+                    .unwrap();
+                let symbol = published
+                    .symbols_named("workspace.GeneratedWidget")
+                    .unique()
+                    .unwrap();
+                assert!(matches!(
+                    symbol.location,
+                    SemanticModelLocation::Authored(_)
+                ));
+
+                for (path, source) in [
+                    (
+                        "src/lib.rs",
+                        format!("{GENERATOR_INVOCATION}// An unrelated comment.\n"),
+                    ),
+                    (
+                        "src/lib.rs",
+                        format!("{GENERATOR_INVOCATION}// A second unrelated comment.\n"),
+                    ),
+                    (
+                        "src/other.rs",
+                        "pub struct Other;\n// Still no invocation.\n".to_owned(),
+                    ),
+                ] {
+                    analyzer = update(&analyzer, path, &source);
+                    let carried = analyzer
+                        .analyzer()
+                        .semantic_model_overlay_read()
+                        .published()
+                        .unwrap();
+                    assert!(Arc::ptr_eq(&published, &carried), "{path}");
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn generated_overlay_carry_refuses_removing_a_trigger() {
+        use crate::analyzer::semantic_model::SemanticModelOverlayRead;
+
+        with_generated_overlay(
+            &[("src/lib.rs", GENERATOR_INVOCATION)],
+            |analyzer, update| {
+                let updated = update(&analyzer, "src/lib.rs", "pub struct Local;\n");
+                assert!(matches!(
+                    updated.analyzer().semantic_model_overlay_read(),
+                    SemanticModelOverlayRead::Pending(_)
+                ));
+            },
+        );
+    }
+
+    #[test]
+    fn generated_overlay_carry_refuses_a_new_file_with_a_trigger() {
+        use crate::analyzer::semantic_model::SemanticModelOverlayRead;
+
+        with_generated_overlay(&[], |analyzer, update| {
+            let updated = update(&analyzer, "src/other.rs", GENERATOR_INVOCATION);
+            assert!(matches!(
+                updated.analyzer().semantic_model_overlay_read(),
+                SemanticModelOverlayRead::Pending(_)
+            ));
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14922: a delegate rebuild can index an unreported generator trigger"
+    )]
+    fn generated_overlay_refuses_a_rebuild_with_unreported_sources() {
+        use crate::analyzer::semantic_model::SemanticModelOverlayRead;
+
+        let manifest = |name| format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\n");
+        with_generated_overlay(
+            &[("Cargo.toml", &manifest("before"))],
+            |analyzer, update| {
+                let root = analyzer.analyzer().project().root();
+                let trigger = ProjectFile::new(root, "src/lib.rs");
+                std::fs::write(trigger.abs_path(), GENERATOR_INVOCATION).unwrap();
+                let updated = update(&analyzer, "Cargo.toml", &manifest("after"));
+                assert!(
+                    updated
+                        .analyzer()
+                        .indexed_source_matches(&trigger, GENERATOR_INVOCATION),
+                    "the delegate rebuild must index the unreported source edit"
+                );
+                assert!(matches!(
+                    updated.analyzer().semantic_model_overlay_read(),
+                    SemanticModelOverlayRead::Pending(_)
+                ));
+            },
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14922: an unbounded C++ update can add an extensionless generator input"
+    )]
+    fn generated_overlay_refuses_cpp_updates_with_unbounded_claim_effects() {
+        use crate::analyzer::semantic_model::SemanticModelOverlayRead;
+
+        let pack = invocation_generator_pack("cpp", "cpp-headers").to_string();
+        let fragment = "void build() {make_widget();}";
+        let with_include = "#include \"widget\"\nint main() {return 1;}";
+        with_generator_pack(
+            &pack,
+            &[
+                ("src/main.cpp", "int main() {return 0;}"),
+                ("src/widget", fragment),
+                ("src/Other.java", "class Other {}"),
+                ("README", "unrelated documentation"),
+            ],
+            |analyzer, update| {
+                assert!(analyzer.analyzer().claimed_files().is_empty());
+                let before = analyzer
+                    .analyzer()
+                    .semantic_model_overlay_read()
+                    .published()
+                    .unwrap();
+                assert_eq!(
+                    before
+                        .symbols_named("workspace.GeneratedWidget")
+                        .disposition,
+                    SemanticModelOverlayDisposition::Empty
+                );
+                let unrelated = update(
+                    &analyzer,
+                    &[
+                        ("src/Other.java", "class Other { int value; }"),
+                        ("README", "edited documentation"),
+                    ],
+                );
+                let after_unrelated = unrelated
+                    .analyzer()
+                    .semantic_model_overlay_read()
+                    .published()
+                    .unwrap();
+                assert!(Arc::ptr_eq(&before, &after_unrelated));
+
+                // Even an ordinary C++ body edit cannot certify the claim set.
+                let body_edit = update(&unrelated, &[("src/main.cpp", "int main() {return 1;}")]);
+                assert!(matches!(
+                    body_edit.analyzer().semantic_model_overlay_read(),
+                    SemanticModelOverlayRead::Pending(_)
+                ));
+                assert!(body_edit.analyzer().claimed_files().is_empty());
+                // The same edited source gains an include. The generator
+                // invocation is in the unchanged file that the include claims.
+                let include_edit = update(&unrelated, &[("src/main.cpp", with_include)]);
+                assert_eq!(
+                    include_edit
+                        .analyzer()
+                        .claimed_files()
+                        .iter()
+                        .map(|f| f.rel_path())
+                        .collect::<Vec<_>>(),
+                    vec![Path::new("src/widget")]
+                );
+                assert!(matches!(
+                    include_edit.analyzer().semantic_model_overlay_read(),
+                    SemanticModelOverlayRead::Pending(_)
+                ));
+            },
+        );
+        with_generator_pack(
+            &pack,
+            &[("src/main.cpp", with_include), ("src/widget", fragment)],
+            |cold, _| {
+                let overlay = cold
+                    .analyzer()
+                    .semantic_model_overlay_read()
+                    .published()
+                    .unwrap();
+                assert_eq!(
+                    overlay
+                        .symbols_named("workspace.GeneratedWidget")
+                        .disposition,
+                    SemanticModelOverlayDisposition::Unique,
+                );
+            },
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14922: a new Go receiver declaration enables a generator in an unchanged method"
+    )]
+    fn generated_overlay_carry_checks_go_receiver_in_another_file() {
+        use crate::analyzer::semantic_model::{SemanticModelLocation, SemanticModelOverlayRead};
+
+        let pack = owning_type_generator_pack("go", "go");
+        let method = "package widgets\nfunc (r Receiver) Build() { make_widget() }\n";
+        let declaration = "package widgets\ntype Receiver struct {}\n";
+        with_generator_pack(
+            &pack,
+            &[
+                ("src/method.go", method),
+                ("go.mod", "module example.com/widgets\n"),
+            ],
+            |analyzer, update| {
+                let before = analyzer
+                    .analyzer()
+                    .semantic_model_overlay_read()
+                    .published()
+                    .unwrap();
+                assert_eq!(
+                    before
+                        .symbols_named("workspace.GeneratedWidget")
+                        .disposition,
+                    SemanticModelOverlayDisposition::Empty
+                );
+                let unrelated = update(&analyzer, &[("src/lib.rs", "pub struct Other;\n")]);
+                let carried = unrelated
+                    .analyzer()
+                    .semantic_model_overlay_read()
+                    .published()
+                    .unwrap();
+                assert!(Arc::ptr_eq(&before, &carried));
+                let updated = update(&unrelated, &[("src/receiver.go", declaration)]);
+                assert!(matches!(
+                    updated.analyzer().semantic_model_overlay_read(),
+                    SemanticModelOverlayRead::Pending(_)
+                ));
+            },
+        );
+        with_generator_pack(
+            &pack,
+            &[
+                ("src/method.go", method),
+                ("src/receiver.go", declaration),
+                ("go.mod", "module example.com/widgets\n"),
+            ],
+            |cold, _| {
+                let overlay = cold
+                    .analyzer()
+                    .semantic_model_overlay_read()
+                    .published()
+                    .unwrap();
+                let generated = overlay
+                    .symbols_named("workspace.GeneratedWidget")
+                    .unique()
+                    .unwrap();
+                assert!(
+                    matches!(&generated.location, SemanticModelLocation::Authored(anchor) if anchor.path == "src/receiver.go")
+                );
+            },
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14922: reopening a Ruby owner in another file moves a generator's authored anchor"
+    )]
+    fn generated_overlay_carry_checks_reopened_ruby_owner() {
+        use crate::analyzer::semantic_model::{SemanticModelLocation, SemanticModelOverlayRead};
+
+        let pack = owning_type_generator_pack("ruby", "rubygems");
+        let method = "class Owner\n  def build\n    make_widget()\n  end\nend\n";
+        let reopening = "class Owner\nend\n";
+        let anchor = |analyzer: &WorkspaceAnalyzer| {
+            let overlay = analyzer
+                .analyzer()
+                .semantic_model_overlay_read()
+                .published()
+                .unwrap();
+            let generated = overlay
+                .symbols_named("workspace.GeneratedWidget")
+                .unique()
+                .unwrap();
+            let SemanticModelLocation::Authored(anchor) = &generated.location else {
+                panic!("expected the generated symbol to be anchored at its owning class");
+            };
+            anchor.path.clone()
+        };
+        with_generator_pack(&pack, &[("src/z_owner.rb", method)], |analyzer, update| {
+            assert_eq!(anchor(&analyzer), "src/z_owner.rb");
+            let updated = update(&analyzer, &[("src/a_owner.rb", reopening)]);
+            assert!(matches!(
+                updated.analyzer().semantic_model_overlay_read(),
+                SemanticModelOverlayRead::Pending(_)
+            ));
+        });
+        with_generator_pack(
+            &pack,
+            &[("src/a_owner.rb", reopening), ("src/z_owner.rb", method)],
+            |cold, _| assert_eq!(anchor(&cold), "src/a_owner.rb"),
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14922: a Rust owned-field generator reads associated constants in an unchanged owner's other impl files"
+    )]
+    fn generated_overlay_carry_checks_rust_impl_fields_in_another_file() {
+        use crate::analyzer::semantic_model::SemanticModelOverlayRead;
+
+        let mut pack = invocation_generator_pack("rust", "cargo");
+        let rule = &mut pack["shards"][0]["payload"]["rules"][0];
+        rule["trigger"] = serde_json::json!({"kind": "language_construct", "construct": "class"});
+        rule["captures"] = serde_json::json!([{
+            "name": "field",
+            "binding": { "source": { "kind": "owned_fields" }, "projection": "name" },
+            "value_kind": "identifier",
+            "cardinality": "many"
+        }]);
+        let pack = pack.to_string();
+        let manifest = "[package]\nname = \"widget\"\nversion = \"1.0.0\"\n";
+        let owner = "mod extension;\npub struct Owner;\n";
+        let impl_path = "src/extension.rs";
+        let with_constant = "impl crate::Owner { pub const WIDTH: i32 = 10; }\n";
+        let fixture = |extension| {
+            [
+                ("Cargo.toml", manifest),
+                ("src/lib.rs", owner),
+                (impl_path, extension),
+            ]
+        };
+        let disposition = |analyzer: &WorkspaceAnalyzer| {
+            analyzer
+                .analyzer()
+                .semantic_model_overlay_read()
+                .published()
+                .unwrap()
+                .symbols_named("workspace.GeneratedWidget")
+                .disposition
+        };
+        with_generator_pack(
+            &pack,
+            &fixture("impl crate::Owner {}\n"),
+            |analyzer, update| {
+                assert_eq!(
+                    disposition(&analyzer),
+                    SemanticModelOverlayDisposition::Empty
+                );
+                let updated = update(&analyzer, &[(impl_path, with_constant)]);
+                assert!(matches!(
+                    updated.analyzer().semantic_model_overlay_read(),
+                    SemanticModelOverlayRead::Pending(_)
+                ));
+            },
+        );
+        with_generator_pack(&pack, &fixture(with_constant), |cold, _| {
+            assert_eq!(disposition(&cold), SemanticModelOverlayDisposition::Unique);
+        });
+    }
+
+    #[test]
+    fn generated_owning_type_guard_applies_in_each_generator_language() {
+        use crate::analyzer::semantic_model::SemanticModelOverlayRead;
+        // Ruby and Go exercise the actual cross-file dependency above.
+        for (language, ecosystem, path, source, updated) in [
+            (
+                "java",
+                "maven",
+                "src/Local.java",
+                "class Local {}",
+                "class Local { int value; }",
+            ),
+            (
+                "cpp",
+                "cpp-headers",
+                "src/local.cpp",
+                "int local;",
+                "int other;",
+            ),
+            (
+                "javascript",
+                "npm",
+                "src/local.js",
+                "class Local {}",
+                "class Other {}",
+            ),
+            (
+                "typescript",
+                "npm",
+                "src/local.ts",
+                "class Local {}",
+                "class Other {}",
+            ),
+            (
+                "python",
+                "pypi",
+                "src/local.py",
+                "class Local: pass",
+                "class Other: pass",
+            ),
+            (
+                "rust",
+                "cargo",
+                "src/lib.rs",
+                "pub struct Local;",
+                "pub struct Other;",
+            ),
+            (
+                "php",
+                "composer",
+                "src/local.php",
+                "<?php class Local {}",
+                "<?php class Other {}",
+            ),
+            (
+                "scala",
+                "maven",
+                "src/Local.scala",
+                "object Local {}",
+                "object Other {}",
+            ),
+            (
+                "csharp",
+                "nuget",
+                "src/Local.cs",
+                "class Local {}",
+                "class Other {}",
+            ),
+            (
+                "kotlin",
+                "maven",
+                "src/Local.kt",
+                "class Local",
+                "class Other",
+            ),
+        ] {
+            let pack = owning_type_generator_pack(language, ecosystem);
+            with_generator_pack(&pack, &[(path, source)], |analyzer, update| {
+                let snapshot = analyzer
+                    .analyzer()
+                    .active_semantic_model_snapshot()
+                    .unwrap();
+                assert_eq!(
+                    snapshot.active_models().generator_rules().rows.len(),
+                    1,
+                    "{language}"
+                );
+                let updated = update(&analyzer, &[(path, updated)]);
+                assert!(
+                    matches!(
+                        updated.analyzer().semantic_model_overlay_read(),
+                        SemanticModelOverlayRead::Pending(_)
+                    ),
+                    "{language}"
+                );
+            });
+        }
+    }
+
+    fn owning_type_generator_pack(language: &str, ecosystem: &str) -> String {
+        let mut pack = invocation_generator_pack(language, ecosystem);
+        let rule = &mut pack["shards"][0]["payload"]["rules"][0];
+        rule["captures"] = serde_json::json!([{
+            "name": "receiver",
+            "binding": { "source": { "kind": "owning_type" }, "projection": "name" },
+            "value_kind": "identifier",
+            "cardinality": "one"
+        }]);
+        rule["emissions"][0]["anchor"] = serde_json::json!({"op": "capture", "name": "receiver"});
+        pack.to_string()
+    }
+
+    #[test]
+    fn same_scala_generator_emissions_keep_the_published_overlay() {
+        let mut pack = invocation_generator_pack("scala", "maven");
+        pack["shards"][0]["payload"]["rules"][0]["emissions"][0]["declaration"] = serde_json::json!({"kind": "member", "member_kind": "function", "visibility": "public"});
+        let source = "object Local { def build() = make_widget() }\n";
+        with_generator_pack(
+            &pack.to_string(),
+            &[("src/Local.scala", source)],
+            |analyzer, update| {
+                let before = analyzer
+                    .analyzer()
+                    .semantic_model_overlay_read()
+                    .published()
+                    .unwrap();
+                assert!(before.has_generated_functions("scala"));
+                let updated = update(
+                    &analyzer,
+                    &[(
+                        "src/Local.scala",
+                        &format!("{source}// Unrelated comment.\n"),
+                    )],
+                );
+                let carried = updated
+                    .analyzer()
+                    .semantic_model_overlay_read()
+                    .published()
+                    .unwrap();
+                assert!(Arc::ptr_eq(&before, &carried));
+            },
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14922: a changed C# parse configuration can generate facts in an unchanged file"
+    )]
+    fn generated_overlay_carry_checks_configured_parse_authority() {
+        use crate::analyzer::semantic_model::{SemanticModelLocation, SemanticModelOverlayRead};
+
+        let mut pack = invocation_generator_pack("csharp", "nuget");
+        let rules = pack["shards"][0]["payload"]["rules"]
+            .as_array_mut()
+            .unwrap();
+        let mut stable = rules[0].clone();
+        stable["id"] = serde_json::json!("workspace.widgets.keep");
+        stable["trigger"]["name"] = serde_json::json!("keep_widget");
+        stable["captures"] = serde_json::json!([{
+            "name": "invocation",
+            "binding": { "source": { "kind": "matched_node" }, "projection": "name" },
+            "value_kind": "identifier",
+            "cardinality": "one"
+        }]);
+        stable["emissions"][0]["id"]["value"] = serde_json::json!("workspace.type.stable-widget");
+        stable["emissions"][0]["name"]["value"] = serde_json::json!("workspace.StableWidget");
+        stable["emissions"][0]["anchor"] =
+            serde_json::json!({"op": "capture", "name": "invocation"});
+        rules.push(stable);
+        let pack = pack.to_string();
+        let project = |defines| {
+            format!(
+                r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><DefineConstants>{defines}</DefineConstants></PropertyGroup><ItemGroup><Compile Include="Feature.cs" /><Compile Include="Stable.cs" /></ItemGroup></Project>"#
+            )
+        };
+        let feature = "class Feature { void Build() {\n#if FEATURE\nmake_widget();\n#endif\n} }\n";
+        let stable = "class Stable { void Build() { keep_widget(); } }\n";
+        let disabled = project("DEBUG");
+        let enabled = project("DEBUG;FEATURE");
+        let fixture = |project| {
+            [
+                ("src/App.csproj", project),
+                ("src/Feature.cs", feature),
+                ("src/Stable.cs", stable),
+                (
+                    "src/obj/project.assets.json",
+                    r#"{"project":{"restore":{"originalTargetFrameworks":["net10.0"]}}}"#,
+                ),
+                ("src/obj/App.csproj.nuget.g.props", "<Project/>"),
+                ("src/obj/App.csproj.nuget.g.targets", "<Project/>"),
+            ]
+        };
+        with_generator_pack(&pack, &fixture(&disabled), |analyzer, update| {
+            let before = analyzer
+                .analyzer()
+                .semantic_model_overlay_read()
+                .published()
+                .unwrap();
+            assert!(
+                before
+                    .symbols_named("workspace.GeneratedWidget")
+                    .records
+                    .is_empty()
+            );
+            let anchored = before
+                .symbols_named("workspace.StableWidget")
+                .unique()
+                .unwrap();
+            assert!(matches!(
+                anchored.location,
+                SemanticModelLocation::Authored(_)
+            ));
+            let first_edit = format!("{stable}// Unrelated edit.\n");
+            let control = update(&analyzer, &[("src/Stable.cs", &first_edit)]);
+            let carried = control
+                .analyzer()
+                .semantic_model_overlay_read()
+                .published()
+                .unwrap();
+            assert!(Arc::ptr_eq(&before, &carried));
+
+            let second_edit = format!("{stable}// Another unrelated edit.\n");
+            let updated = update(
+                &control,
+                &[
+                    ("src/Stable.cs", &second_edit),
+                    ("src/App.csproj", &enabled),
+                ],
+            );
+            assert!(matches!(
+                updated.analyzer().semantic_model_overlay_read(),
+                SemanticModelOverlayRead::Pending(_)
+            ));
+        });
+        with_generator_pack(&pack, &fixture(&enabled), |cold, _| {
+            let overlay = cold
+                .analyzer()
+                .semantic_model_overlay_read()
+                .published()
+                .unwrap();
+            assert_eq!(
+                overlay
+                    .symbols_named("workspace.GeneratedWidget")
+                    .disposition,
+                SemanticModelOverlayDisposition::Unique
+            );
+        });
+    }
+
+    fn invocation_generator_pack(language: &str, ecosystem: &str) -> serde_json::Value {
+        let mut pack: serde_json::Value = serde_json::from_str(GENERATOR_PACK).unwrap();
+        pack["language"] = serde_json::json!(language);
+        pack["ecosystem"] = serde_json::json!(ecosystem);
+        pack["shards"][0]["payload"]["rules"][0]["trigger"] =
+            serde_json::json!({"kind": "generator_invocation", "name": "make_widget"});
+        pack
+    }
+
+    fn with_generated_overlay(
+        files: &[(&str, &str)],
+        run: impl FnOnce(
+            WorkspaceAnalyzer,
+            &dyn Fn(&WorkspaceAnalyzer, &str, &str) -> WorkspaceAnalyzer,
+        ),
+    ) {
+        // An authored location exercises the old refusal for generated anchors.
+        let mut pack: serde_json::Value = serde_json::from_str(GENERATOR_PACK).unwrap();
+        let rule = &mut pack["shards"][0]["payload"]["rules"][0];
+        rule["captures"] = serde_json::json!([{
+            "name": "invocation",
+            "binding": { "source": { "kind": "matched_node" }, "projection": "name" },
+            "value_kind": "identifier",
+            "cardinality": "one"
+        }]);
+        rule["emissions"][0]["anchor"] = serde_json::json!({"op": "capture", "name": "invocation"});
+        with_generator_pack(&pack.to_string(), files, |analyzer, update| {
+            run(analyzer, &|current, path, source| {
+                update(current, &[(path, source)])
+            });
+        });
+    }
+
+    fn with_generator_pack(
+        pack: &str,
+        files: &[(&str, &str)],
+        run: impl FnOnce(
+            WorkspaceAnalyzer,
+            &dyn Fn(&WorkspaceAnalyzer, &[(&str, &str)]) -> WorkspaceAnalyzer,
+        ),
+    ) {
+        use crate::analyzer::packs_document::{
+            activate_workspace_semantic_sources_in_catalog, parse_workspace_packs_config,
+        };
+        let (_temp, analyzer) = workspace(pack);
+        let root = analyzer.analyzer().project().root().to_path_buf();
+        let write_files = |files: &[(&str, &str)]| {
+            files
+                .iter()
+                .map(|(path, source)| {
+                    let absolute = root.join(path);
+                    std::fs::create_dir_all(absolute.parent().unwrap()).unwrap();
+                    std::fs::write(absolute, source).unwrap();
+                    ProjectFile::new(&root, *path)
+                })
+                .collect::<BTreeSet<_>>()
+        };
+        let changes = write_files(files);
+        let analyzer = if changes.is_empty() {
+            analyzer
+        } else {
+            analyzer.update(&changes)
+        };
+        let config = workspace_activation_config(&analyzer);
+        let packs =
+            parse_workspace_packs_config(r#"{"schema_version":1,"ecosystems":[]}"#).unwrap();
+        let catalog =
+            Arc::new(SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap());
+        let sources = || WorkspaceActivationSources {
+            catalog_root: &root,
+            workspace_model_root: Some(&root),
+            config: Some(&packs),
+            intrinsic_shipped_models: false,
+        };
+        let cancellation = CancellationToken::default();
+        let activation = activate_workspace_semantic_sources_in_catalog(
+            &analyzer,
+            &config,
+            &catalog,
+            sources(),
+            &[],
+            &cancellation,
+        )
+        .unwrap()
+        .unwrap();
+        let update_source = WorkspaceActivationUpdateSource::new(
+            catalog,
+            activation.registration_evidence,
+            Some(&packs),
+            analyzer.retention_budget(),
+        )
+        .unwrap();
+        run(analyzer, &|current, files| {
+            current.update_with_activation_context(
+                &write_files(files),
+                update_source.context(&config, sources(), &[], &cancellation),
+            )
+        });
+    }
+
+    /// A Cargo package whose `rust-toolchain.toml` (contents `toolchain`, or
+    /// no file) decides Cargo discovery's outcome.
+    fn cargo_workspace(toolchain: Option<&str>) -> (tempfile::TempDir, WorkspaceAnalyzer) {
+        cargo_workspace_with(toolchain, &[])
+    }
+
+    /// [`cargo_workspace`] plus `extra` files, written before the build.
+    fn cargo_workspace_with(
+        toolchain: Option<&str>,
+        extra: &[(&str, &str)],
+    ) -> (tempfile::TempDir, WorkspaceAnalyzer) {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("src")).unwrap();
+        std::fs::write(
+            temp.path().join("Cargo.toml"),
+            "[package]\nname = \"reuse\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        if let Some(toolchain) = toolchain {
+            std::fs::write(temp.path().join("rust-toolchain.toml"), toolchain).unwrap();
+        }
+        std::fs::write(temp.path().join("src/lib.rs"), "pub struct Local;\n").unwrap();
+        for (path, contents) in extra {
+            std::fs::write(temp.path().join(path), contents).unwrap();
+        }
+        let root = temp.path().canonicalize().unwrap().normalize();
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(root).unwrap());
+        let analyzer =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
+                .expect("ephemeral test workspace should build");
+        (temp, analyzer)
+    }
+
+    fn activate_cargo_workspace(
+        analyzer: &WorkspaceAnalyzer,
+        catalog: &SemanticPackCatalog,
+    ) -> (
+        WorkspacePacksConfig,
+        crate::analyzer::packs_document::WorkspacePacksActivation,
+    ) {
+        activate_workspace_ecosystems(
+            analyzer,
+            catalog,
+            r#"{"schema_version":1,"ecosystems":["cargo"]}"#,
+        )
+    }
+
+    fn activate_workspace_ecosystems(
+        analyzer: &WorkspaceAnalyzer,
+        catalog: &SemanticPackCatalog,
+        packs: &str,
+    ) -> (
+        WorkspacePacksConfig,
+        crate::analyzer::packs_document::WorkspacePacksActivation,
+    ) {
+        use crate::analyzer::packs_document::{
+            activate_workspace_semantic_sources_in_catalog, parse_workspace_packs_config,
+        };
+        let root = analyzer.analyzer().project().root().to_path_buf();
+        let packs = parse_workspace_packs_config(packs).unwrap();
+        let activation = activate_workspace_semantic_sources_in_catalog(
+            analyzer,
+            &workspace_activation_config(analyzer),
+            catalog,
+            WorkspaceActivationSources {
+                catalog_root: &root,
+                workspace_model_root: None,
+                config: Some(&packs),
+                intrinsic_shipped_models: false,
+            },
+            &[],
+            &CancellationToken::default(),
+        )
+        .unwrap()
+        .unwrap();
+        (packs, activation)
+    }
+
+    /// The Cargo ecosystem outcome and the published snapshot of an
+    /// activation, with whether it was served from the retained activation.
+    fn cargo_outcome(
+        activation: &crate::analyzer::packs_document::WorkspacePacksActivation,
+    ) -> (
+        &crate::analyzer::DependencyPackEcosystemOutcome,
+        Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>,
+        bool,
+    ) {
+        let cargo = activation
+            .outcome
+            .ecosystems
+            .iter()
+            .find(|outcome| outcome.ecosystem == crate::analyzer::DependencyPackEcosystem::Cargo)
+            .expect("Cargo is discovered");
+        let Some(crate::analyzer::semantic_model::SemanticModelRuntimeOutcome::Ready {
+            snapshot,
+            lifecycle,
+            ..
+        }) = &activation.outcome.runtime
+        else {
+            panic!("the activation is Ready: {activation:?}")
+        };
+        (
+            cargo,
+            Arc::clone(snapshot),
+            *lifecycle == crate::analyzer::semantic_model::SemanticModelRuntimeLifecycle::Cached,
+        )
+    }
+
+    fn has_code(outcome: &crate::analyzer::DependencyPackEcosystemOutcome, code: &str) -> bool {
+        outcome
+            .discovery
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == code)
+    }
+
+    /// Tier 1 of #14705 and the carried same-generation key (C2). An outcome
+    /// that is incomplete only for a reason its recorded reads decide reuses
+    /// without discovery, on its own generation and, after a source edit, on
+    /// the next one. Changing the recorded input activates again.
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14705: after an update_paths carry the first Full activation re-ran discovery and acquisition, because the carry dropped the same-generation key and reuse required a complete outcome"
+    )]
+    fn recorded_read_incompleteness_reuses_across_a_carry_until_its_input_changes() {
+        use crate::analyzer::semantic_model::runtime::activation_reuse_counts;
+        let unknown_host = "rust.toolchain.unknown_host";
+        let (_temp, analyzer) =
+            cargo_workspace(Some("[toolchain]\nchannel = \"0.0.1-unknown-host-a\"\n"));
+        let root = analyzer.analyzer().project().root().to_path_buf();
+        let catalog =
+            Arc::new(SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap());
+        let (packs, first) = activate_cargo_workspace(&analyzer, &catalog);
+        let (cargo, published, _) = cargo_outcome(&first);
+        assert!(
+            !cargo.discovery.complete
+                && has_code(cargo, unknown_host)
+                && !cargo.discovery.has_unrecorded_diagnostics(),
+            "the fixture is incomplete for a recorded-read reason only: {cargo:?}"
+        );
+
+        // Each reuse is a Tier 1 replay of the retained activation, which
+        // keeps its reasons.
+        let replayed = |activation: &crate::analyzer::packs_document::WorkspacePacksActivation,
+                        before: (u64, u64, u64)| {
+            let (cargo, snapshot, cached) = cargo_outcome(activation);
+            let (replays, republications, _) = activation_reuse_counts();
+            assert!(
+                Arc::ptr_eq(&published, &snapshot)
+                    && cached
+                    && replays == before.0 + 1
+                    && republications == before.1
+                    && has_code(cargo, unknown_host),
+                "a replay without discovery: {before:?} {:?} {activation:?}",
+                activation_reuse_counts()
+            );
+        };
+        let before = activation_reuse_counts();
+        let (_, second) = activate_cargo_workspace(&analyzer, &catalog);
+        replayed(&second, before);
+
+        // A source edit carries the activation to the next generation, and
+        // the next generation's first Full activation replays it.
+        let source = WorkspaceActivationUpdateSource::new(
+            Arc::clone(&catalog),
+            first.registration_evidence.clone(),
+            Some(&packs),
+            analyzer.retention_budget(),
+        )
+        .unwrap();
+        let config = workspace_activation_config(&analyzer);
+        let cancellation = CancellationToken::default();
+        std::fs::write(root.join("src/lib.rs"), "pub struct Edited;\n").unwrap();
+        let next = analyzer.update_with_activation_context(
+            &BTreeSet::from([ProjectFile::new(root.clone(), "src/lib.rs")]),
+            source.context(
+                &config,
+                WorkspaceActivationSources {
+                    catalog_root: &root,
+                    workspace_model_root: None,
+                    config: Some(&packs),
+                    intrinsic_shipped_models: false,
+                },
+                &[],
+                &cancellation,
+            ),
+        );
+        let before = activation_reuse_counts();
+        let (_, carried) = activate_cargo_workspace(&next, &catalog);
+        replayed(&carried, before);
+
+        // The recorded input changes: the toolchain file names another
+        // unknown host. Cargo is discovered again and reports the new host.
+        std::fs::write(
+            root.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"0.0.1-unknown-host-b\"\n",
+        )
+        .unwrap();
+        let before = activation_reuse_counts();
+        let (_, changed) = activate_cargo_workspace(&next, &catalog);
+        let (cargo, _, _) = cargo_outcome(&changed);
+        assert!(
+            activation_reuse_counts().0 == before.0
+                && cargo
+                    .discovery
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.message.contains("unknown-host-b")),
+            "a changed recorded input is discovered again: {cargo:?}"
+        );
+        // The changed host alters a diagnostic but not the request, so the
+        // key may still be equal. A later activation must report the current
+        // host, never replay the retained outcome's old one.
+        let (_, again) = activate_cargo_workspace(&next, &catalog);
+        let (cargo, _, _) = cargo_outcome(&again);
+        assert!(
+            cargo
+                .discovery
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("unknown-host-b"))
+                && !cargo
+                    .discovery
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.message.contains("unknown-host-a")),
+            "the current host is reported: {cargo:?}"
+        );
+    }
+
+    /// A Cargo package with no toolchain file completes discovery with an
+    /// `Unpinned` standard-library expectation pinned by its recorded absent
+    /// toolchain reads, so its activation replays. Creating the file fails
+    /// that read and rediscovers the declared release pin (#14705, #13869).
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14705: a Cargo package without rust-toolchain.toml was incomplete with no diagnostic and no reason, so its activation was never reused"
+    )]
+    fn an_unpinned_rust_toolchain_replays_until_a_toolchain_file_appears() {
+        use crate::analyzer::semantic_model::StandardLibraryPackSelection;
+        use crate::analyzer::semantic_model::runtime::activation_reuse_counts;
+        let (_temp, analyzer) = cargo_workspace(None);
+        let root = analyzer.analyzer().project().root().to_path_buf();
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let (_, first) = activate_cargo_workspace(&analyzer, &catalog);
+        let (cargo, published, _) = cargo_outcome(&first);
+        let selection = |outcome: &crate::analyzer::DependencyPackEcosystemOutcome| {
+            outcome
+                .discovery
+                .standard_library_pack_expectations()
+                .map(|expectation| expectation.selection.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            cargo.discovery.complete
+                && cargo.discovery.incomplete_reason.is_none()
+                && cargo.discovery.diagnostics.is_empty()
+                && selection(cargo) == vec![StandardLibraryPackSelection::Unpinned]
+                && !first.outcome.complete(),
+            "unpinned discovery is complete without diagnostics while activation waits on a selected stdlib pack: {cargo:?}"
+        );
+        let before = activation_reuse_counts();
+        let (_, second) = activate_cargo_workspace(&analyzer, &catalog);
+        let (cargo, snapshot, cached) = cargo_outcome(&second);
+        assert!(
+            Arc::ptr_eq(&published, &snapshot)
+                && cached
+                && activation_reuse_counts().0 == before.0 + 1
+                && selection(cargo) == vec![StandardLibraryPackSelection::Unpinned],
+            "replayed with its unpinned expectation: {before:?} {:?} {second:?}",
+            activation_reuse_counts()
+        );
+
+        std::fs::write(
+            root.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"0.0.1\"\n",
+        )
+        .unwrap();
+        let before = activation_reuse_counts();
+        let (_, pinned) = activate_cargo_workspace(&analyzer, &catalog);
+        let (cargo, _, _) = cargo_outcome(&pinned);
+        assert!(
+            activation_reuse_counts().0 == before.0
+                && cargo.discovery.complete
+                && cargo.discovery.incomplete_reason.is_none()
+                && cargo.discovery.diagnostics.is_empty()
+                && selection(cargo)
+                    == vec![StandardLibraryPackSelection::PinnedOtherRelease {
+                        channel: "0.0.1".to_owned(),
+                    }],
+            "a new toolchain file is discovered as an approximate release pin: {cargo:?}"
+        );
+    }
+
+    /// Per-ecosystem replay (#14705). Cargo's outcome holds for unchanged
+    /// inputs; Npm's has an unrecorded reason. A repeat activation replays
+    /// Cargo, discovers Npm again, and republishes on the equal finalized key.
+    #[test]
+    fn a_reusable_ecosystem_replays_while_an_unrecorded_one_runs_again() {
+        use crate::analyzer::semantic_model::runtime::activation_reuse_counts;
+        let (_temp, analyzer) = cargo_workspace_with(
+            Some("[toolchain]\nchannel = \"0.0.1-unknown-host\"\n"),
+            &[
+                ("src/app.ts", "export const value = 1;\n"),
+                // A locked package that is not installed: an unrecorded reason.
+                (
+                    "package-lock.json",
+                    r#"{"lockfileVersion":3,"packages":{"node_modules/left-pad":{"version":"1.3.0"}}}"#,
+                ),
+            ],
+        );
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let packs = r#"{"schema_version":1,"ecosystems":["cargo","npm"]}"#;
+        let ecosystem = |activation: &crate::analyzer::packs_document::WorkspacePacksActivation,
+                         wanted: crate::analyzer::DependencyPackEcosystem| {
+            activation
+                .outcome
+                .ecosystems
+                .iter()
+                .find(|outcome| outcome.ecosystem == wanted)
+                .cloned()
+                .unwrap_or_else(|| panic!("{wanted:?} is discovered: {activation:?}"))
+        };
+        let (_, first) = activate_workspace_ecosystems(&analyzer, &catalog, packs);
+        let cargo = ecosystem(&first, crate::analyzer::DependencyPackEcosystem::Cargo);
+        let npm = ecosystem(&first, crate::analyzer::DependencyPackEcosystem::Npm);
+        assert!(
+            !cargo.discovery.has_unrecorded_diagnostics()
+                && has_code(&cargo, "rust.toolchain.unknown_host")
+                && npm.discovery.has_unrecorded_diagnostics(),
+            "Cargo is vouched and Npm is not: {cargo:?} {npm:?}"
+        );
+        let (_, published, _) = cargo_outcome(&first);
+
+        let before = activation_reuse_counts();
+        let (_, second) = activate_workspace_ecosystems(&analyzer, &catalog, packs);
+        let after = activation_reuse_counts();
+        let (_, snapshot, cached) = cargo_outcome(&second);
+        assert!(
+            after.0 == before.0
+                && after.1 == before.1 + 1
+                && after.2 == before.2 + 1
+                && Arc::ptr_eq(&published, &snapshot)
+                && cached,
+            "one ecosystem replayed, then an equal key republished: {before:?} {after:?} {second:?}"
+        );
+        // The replayed and the rediscovered ecosystems report what the first
+        // run reported.
+        assert_eq!(
+            ecosystem(&second, crate::analyzer::DependencyPackEcosystem::Cargo)
+                .discovery
+                .diagnostics,
+            cargo.discovery.diagnostics
+        );
+        assert_eq!(
+            ecosystem(&second, crate::analyzer::DependencyPackEcosystem::Npm)
+                .discovery
+                .diagnostics,
+            npm.discovery.diagnostics
+        );
+    }
+
+    /// T12 and T14 for Go (#14705). A Go toolchain that is not installed is
+    /// a recorded-reads reason: its absence receipts pin it. The activation
+    /// replays until a `go` appears where discovery looked, which fails the
+    /// receipt, so Go is discovered again.
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14705: Go without a go toolchain was incomplete for a recorded reason but never reused, because reuse required complete() (found by H1 on master)"
+    )]
+    fn a_missing_go_toolchain_replays_until_the_tool_appears() {
+        use crate::analyzer::semantic_model::runtime::activation_reuse_counts;
+        use std::os::unix::fs::PermissionsExt;
+        let tools = tempfile::tempdir().unwrap();
+        let go = tools.path().canonicalize().unwrap().join("go");
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("go.mod"),
+            "module example.com/reuse\n\ngo 1.22\n",
+        )
+        .unwrap();
+        std::fs::write(
+            temp.path().join("main.go"),
+            "package main\n\nfunc main() {}\n",
+        )
+        .unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
+        let mut config = AnalyzerConfig::default();
+        config.go.dependency_discovery.go_executable = Some(go.clone());
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(root).unwrap());
+        let analyzer = WorkspaceAnalyzer::build_ephemeral_footgun(project, config)
+            .expect("ephemeral test workspace should build");
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let packs = r#"{"schema_version":1,"ecosystems":["go"]}"#;
+        let go_outcome =
+            |activation: &crate::analyzer::packs_document::WorkspacePacksActivation| {
+                activation
+                    .outcome
+                    .ecosystems
+                    .iter()
+                    .find(|outcome| {
+                        outcome.ecosystem == crate::analyzer::DependencyPackEcosystem::Go
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| panic!("Go is discovered: {activation:?}"))
+            };
+
+        let (_, first) = activate_workspace_ecosystems(&analyzer, &catalog, packs);
+        let outcome = go_outcome(&first);
+        assert!(
+            !outcome.discovery.complete
+                && has_code(&outcome, "go.tool_not_installed")
+                && !outcome.discovery.has_unrecorded_diagnostics(),
+            "a missing go is a recorded-reads reason: {outcome:?}"
+        );
+
+        let before = activation_reuse_counts();
+        let (_, second) = activate_workspace_ecosystems(&analyzer, &catalog, packs);
+        assert!(
+            activation_reuse_counts().0 == before.0 + 1
+                && has_code(&go_outcome(&second), "go.tool_not_installed"),
+            "replayed with its reason: {before:?} {:?} {second:?}",
+            activation_reuse_counts()
+        );
+
+        // A go appears where discovery looked. It is a stub that fails, which
+        // is enough: the absence receipt no longer holds.
+        std::fs::write(&go, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&go, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let before = activation_reuse_counts();
+        let (_, third) = activate_workspace_ecosystems(&analyzer, &catalog, packs);
+        let outcome = go_outcome(&third);
+        assert!(
+            activation_reuse_counts().0 == before.0
+                && activation_reuse_counts().2 == before.2
+                && !has_code(&outcome, "go.tool_not_installed"),
+            "the new tool is discovered: {before:?} {:?} {outcome:?}",
+            activation_reuse_counts()
+        );
+    }
+
+    /// 5d of #14705. A lockfile edit leaves Npm stale, so the update carries
+    /// no activation and the session refreshes Npm alone, as a Subset. That
+    /// Subset covers every ecosystem with the carried Cargo outcome, so it is
+    /// retained under the key a Full activation builds. run_policy's Full
+    /// activation then republishes it instead of activating cold, answers as
+    /// a cold activation of the edited tree does, and a repeat replays.
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14705: after a lockfile edit, the session's Subset refresh cleared the retained activation, so the next run_policy paid a cold Full activation (found by H1)"
+    )]
+    fn a_lockfile_edit_refreshed_as_a_subset_is_reused_by_the_next_full_activation() {
+        use crate::analyzer::semantic_model::runtime::activation_reuse_counts;
+        let lock = |version: &str| {
+            format!(
+                r#"{{"lockfileVersion":3,"packages":{{"node_modules/left-pad":{{"version":"{version}"}}}}}}"#
+            )
+        };
+        let files = |version: &str| {
+            vec![
+                (
+                    "src/app.ts".to_owned(),
+                    "export const value = 1;\n".to_owned(),
+                ),
+                ("package-lock.json".to_owned(), lock(version)),
+            ]
+        };
+        let build = |files: &[(String, String)]| {
+            let borrowed = files
+                .iter()
+                .map(|(path, contents)| (path.as_str(), contents.as_str()))
+                .collect::<Vec<_>>();
+            cargo_workspace_with(Some("[toolchain]\nchannel = \"0.0.1\"\n"), &borrowed)
+        };
+        let packs = r#"{"schema_version":1,"ecosystems":["cargo","npm"]}"#;
+        let diagnostics =
+            |activation: &crate::analyzer::packs_document::WorkspacePacksActivation| {
+                activation
+                    .outcome
+                    .ecosystems
+                    .iter()
+                    .map(|outcome| (outcome.ecosystem, outcome.discovery.diagnostics.clone()))
+                    .collect::<Vec<_>>()
+            };
+
+        let (_temp, analyzer) = build(&files("1.3.0"));
+        let root = analyzer.analyzer().project().root().to_path_buf();
+        let catalog =
+            Arc::new(SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap());
+        let (config, first) = activate_workspace_ecosystems(&analyzer, &catalog, packs);
+
+        // The lockfile edit: Npm is stale, so the update carries no activation.
+        let source = WorkspaceActivationUpdateSource::new(
+            Arc::clone(&catalog),
+            first.registration_evidence.clone(),
+            Some(&config),
+            analyzer.retention_budget(),
+        )
+        .unwrap();
+        let analyzer_config = workspace_activation_config(&analyzer);
+        let cancellation = CancellationToken::default();
+        let sources = WorkspaceActivationSources {
+            catalog_root: &root,
+            workspace_model_root: None,
+            config: Some(&config),
+            intrinsic_shipped_models: false,
+        };
+        std::fs::write(root.join("package-lock.json"), lock("1.3.1")).unwrap();
+        let next = analyzer.update_with_activation_context(
+            &BTreeSet::from([ProjectFile::new(root.clone(), "package-lock.json")]),
+            source.context(&analyzer_config, sources, &[], &cancellation),
+        );
+        assert!(
+            next.stale_dependency_ecosystems()
+                .contains(&crate::analyzer::DependencyPackEcosystem::Npm)
+                && !next.requires_whole_dependency_refresh(),
+            "the lockfile edit leaves Npm stale: {:?}",
+            next.stale_dependency_ecosystems()
+        );
+
+        // The session refreshes Npm alone.
+        let subset =
+            crate::analyzer::packs_document::activate_selected_workspace_semantic_sources_in_catalog_with_handoff(
+            &next,
+            &analyzer_config,
+            &catalog,
+            sources,
+            &[],
+            &cancellation,
+            &[crate::analyzer::DependencyPackEcosystem::Npm],
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let Some(crate::analyzer::semantic_model::SemanticModelRuntimeOutcome::Ready {
+            snapshot: subset_snapshot,
+            ..
+        }) = subset.outcome.runtime.clone()
+        else {
+            panic!("the Subset refresh is Ready: {subset:?}")
+        };
+
+        // run_policy's Full activation republishes the Subset's result.
+        let before = activation_reuse_counts();
+        let (_, full) = activate_workspace_ecosystems(&next, &catalog, packs);
+        let after = activation_reuse_counts();
+        let (_, snapshot, cached) = cargo_outcome(&full);
+        assert!(
+            after.1 == before.1 + 1 && Arc::ptr_eq(&subset_snapshot, &snapshot) && cached,
+            "the Full activation republishes the Subset's result: {before:?} {after:?} {full:?}"
+        );
+
+        // It answers as a cold activation of the edited tree does.
+        let (_cold_temp, cold_analyzer) = build(&files("1.3.1"));
+        let cold_root = cold_analyzer.analyzer().project().root().to_path_buf();
+        let cold_catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let (_, cold) = activate_workspace_ecosystems(&cold_analyzer, &cold_catalog, packs);
+        let normalize = |mut diagnostics: Vec<(
+            crate::analyzer::DependencyPackEcosystem,
+            Vec<crate::analyzer::semantic_model::DependencyPackDiagnostic>,
+        )>,
+                         root: &Path| {
+            for (_, entries) in &mut diagnostics {
+                for diagnostic in entries {
+                    diagnostic.location = diagnostic
+                        .location
+                        .take()
+                        .map(|location| location.replace(&root.display().to_string(), "<root>"));
+                }
+            }
+            diagnostics
+        };
+        assert_eq!(
+            normalize(diagnostics(&full), &root),
+            normalize(diagnostics(&cold), &cold_root),
+        );
+
+        // The adopted pre-discovery key lets the next activation replay Cargo
+        // alone (Npm's reason is unrecorded, so the whole outcome is not
+        // replayed) and republish again.
+        let before = activation_reuse_counts();
+        activate_workspace_ecosystems(&next, &catalog, packs);
+        let after = activation_reuse_counts();
+        assert_eq!(
+            (after.0, after.1, after.2),
+            (before.0, before.1 + 1, before.2 + 1)
+        );
+    }
+
+    /// Tier 2 of #14705. An outcome with an unrecorded reason is not replayed,
+    /// so discovery runs again. When it yields the same finalized key, the
+    /// retained snapshot is republished instead of acquired again.
+    #[test]
+    fn unrecorded_incompleteness_rediscovers_and_republishes_an_equal_activation() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        use crate::analyzer::semantic_model::runtime::activation_reuse_counts;
+        let (_temp, analyzer) = cargo_workspace(Some("[toolchain]\nchannel = \"0.0.1\"\n"));
+        let root = analyzer.analyzer().project().root().to_path_buf();
+        // A legacy pin beside it is refused with an unrecorded diagnostic.
+        std::fs::remove_file(root.join("rust-toolchain.toml")).unwrap();
+        std::fs::write(root.join("rust-toolchain"), "stable\n").unwrap();
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let (_, first) = activate_cargo_workspace(&analyzer, &catalog);
+        let (cargo, published, _) = cargo_outcome(&first);
+        assert!(
+            has_code(cargo, "rust.toolchain.legacy_pin")
+                && cargo.discovery.has_unrecorded_diagnostics(),
+            "the fixture's Cargo reason is unrecorded: {cargo:?}"
+        );
+        let before = activation_reuse_counts();
+        let (_, second) = activate_cargo_workspace(&analyzer, &catalog);
+        let (_, snapshot, cached) = cargo_outcome(&second);
+        let (replays, republications, _) = activation_reuse_counts();
+        assert!(
+            Arc::ptr_eq(&published, &snapshot)
+                && cached
+                && replays == before.0
+                && republications == before.1 + 1,
+            "rediscovered, then republished on an equal finalized key: {before:?} {:?} {second:?}",
+            activation_reuse_counts()
         );
     }
 
@@ -2376,7 +3970,11 @@ mod workspace_semantic_model_configuration_tests {
                     )
                     .map_err(|error| error.to_string())?
                     .into_token(pack.manifest.content_sha256.clone());
-                Ok((true, vec![lease]))
+                Ok((
+                    true,
+                    crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
+                    vec![lease],
+                ))
             },
         );
         assert!(result.is_err(), "malformed workspace model must fail");
@@ -2394,6 +3992,7 @@ mod workspace_semantic_model_configuration_tests {
 
     #[test]
     fn packs_document_activates_for_a_bound_workspace_without_environment_configuration() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(temp.path().join("src")).unwrap();
         std::fs::write(temp.path().join("src/lib.rs"), "pub struct Local;\n").unwrap();
@@ -2451,6 +4050,7 @@ mod workspace_semantic_model_configuration_tests {
 
     #[test]
     fn workspace_pack_registration_is_deterministic_and_reports_workspace_provenance() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (first_root, first) = workspace(WORKSPACE_PACK);
         activate_configured_semantic_models(
             first_root.path(),
@@ -2506,6 +4106,37 @@ mod workspace_semantic_model_configuration_tests {
             first_overlay.active_model_set_hash(),
             second_overlay.active_model_set_hash()
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15502: candidate-free publication raced workspace status"
+    )]
+    fn publish_final_without_candidate_does_not_take_session_write_lock_or_fail_get_active_workspace()
+     {
+        let (temp, _) = workspace(WORKSPACE_PACK);
+        let root = temp.path().canonicalize().unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let guard = service.session.read().unwrap();
+        let session = guard.as_ref().unwrap();
+        let settler = session.pack_settler.as_ref().unwrap();
+        let ready = activate_configured_semantic_models(
+            &root,
+            &session.snapshot,
+            Some(workspace_configuration()),
+        )
+        .unwrap();
+        let (acquired, release) = settler.probe.arm(PackSettlerPoint::WriteLockedOrIdle);
+        let probe = Arc::clone(&settler.probe);
+        session.semantic_packs.publish_final(Some(Arc::new(ready)));
+        settler.signal.wake_only();
+        drop(guard);
+        let point = acquired.recv_timeout(PACK_WARM_TEST_HANG_GUARD).unwrap();
+        let result = service.call_tool_value("get_active_workspace", serde_json::json!({}));
+        drop(release);
+        assert_eq!(result.unwrap()["semantic_packs_ready"], true);
+        assert_eq!(point, PackSettlerPoint::Idle);
+        assert_eq!(probe.writes(), 0);
     }
 
     #[test]
@@ -2570,6 +4201,7 @@ mod workspace_semantic_model_configuration_tests {
                 config: None,
                 ecosystems: Vec::new(),
                 failure: None,
+                jdk_alias_outcomes: None,
                 overlay: SemanticModelOverlayStatus::NoModels,
                 pending_acquisitions: Vec::new(),
                 shipped_pack_acquisition_pending: None,
@@ -2634,6 +4266,7 @@ mod workspace_semantic_model_configuration_tests {
 
     #[test]
     fn invalid_workspace_pack_stops_activation_with_the_source_path() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (root, analyzer) = workspace("{}");
         let state = activate_configured_semantic_models(
             root.path(),
@@ -2650,6 +4283,7 @@ mod workspace_semantic_model_configuration_tests {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchToolsServiceErrorCode {
     WorkspaceUnavailable,
+    CacheGcBusy,
     InvalidParams,
     /// The caller pinned a workspace snapshot this request cannot answer.
     StaleWorkspaceGeneration {
@@ -2658,6 +4292,8 @@ pub enum SearchToolsServiceErrorCode {
     },
     UnknownTool,
     DeadlineExceeded,
+    /// The replacement could not be installed; retry the explicit update.
+    SnapshotInstallRefused,
     Internal,
 }
 
@@ -2762,8 +4398,12 @@ const GET_SYMBOL_SOURCES_RESPONSE_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RunPolicyParams {
-    #[serde(default)]
-    sources: Vec<String>,
+    sources: Option<Vec<String>>,
+    /// Resident selected workspace-relative positive starting roots.
+    /// Absent (`None`) evaluates the whole workspace; `Some([])` selects zero
+    /// positive roots for eligible policies. Distinct from `sources` and
+    /// cannot be combined with `sources`, `diff_base`, or `diff_scoped`.
+    selected_roots: Option<Vec<String>>,
     inline_suppression_prefix: Option<String>,
     #[serde(default)]
     policy_files: Vec<String>,
@@ -2852,6 +4492,7 @@ pub(crate) struct PreparedRunPolicyPreflight {
 
 struct DecodedRunPolicy {
     sources: Vec<String>,
+    selected_roots: Option<Vec<WorkspaceRelativePath>>,
     inline_suppression_prefix: Option<String>,
     policy_inputs: Vec<PolicyEvaluationInput>,
     selected_policy_ids: Vec<PolicyId>,
@@ -2938,6 +4579,9 @@ pub(crate) enum ExplainPolicyToolResult {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct WorkspaceIncomplete {
     pub reason: &'static str,
+    /// Stated only where the caller's next step depends on it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retryable: Option<bool>,
     pub phase: String,
     pub retiring_workspaces: Vec<brokk_bifrost_tools::searchtools::RetiringWorkspace>,
 }
@@ -2961,11 +4605,67 @@ impl SearchToolsServiceError {
             message: format!("{phase}; retiring workspaces: {retiring_workspaces:?}; retry"),
             workspace_incomplete: Some(Box::new(WorkspaceIncomplete {
                 reason,
+                retryable: None,
                 phase: phase.to_owned(),
                 retiring_workspaces,
             })),
             retryable_stale_generation: false,
         }
+    }
+
+    /// Typed `io.bifrost/workspace-incomplete` refusal returned by
+    /// `update_to_revision` (#15006).
+    fn revision_refused(reason: &'static str, retryable: bool, phase: impl Into<String>) -> Self {
+        let phase = phase.into();
+        let guidance = if retryable {
+            "retry once the checkout settles"
+        } else {
+            "call refresh for a full rebuild"
+        };
+        Self {
+            code: SearchToolsServiceErrorCode::WorkspaceUnavailable,
+            message: format!("update_to_revision refused ({reason}): {phase}; {guidance}"),
+            workspace_incomplete: Some(Box::new(WorkspaceIncomplete {
+                reason,
+                phase,
+                retiring_workspaces: Vec::new(),
+                retryable: Some(retryable),
+            })),
+            retryable_stale_generation: false,
+        }
+    }
+
+    /// A hosted resident read found its analyzer generation stale (#15007).
+    /// Rebuilding inside the read would publish while it runs, so it refuses;
+    /// the next foreground writer, or the runner's fallback refresh, rebuilds.
+    fn workspace_generation_stale(phase: &str) -> Self {
+        Self {
+            code: SearchToolsServiceErrorCode::WorkspaceUnavailable,
+            message: format!("{phase}; retry after the workspace is refreshed"),
+            workspace_incomplete: Some(Box::new(WorkspaceIncomplete {
+                reason: "workspace_generation_stale",
+                retryable: Some(true),
+                phase: phase.to_owned(),
+                retiring_workspaces: Vec::new(),
+            })),
+            retryable_stale_generation: false,
+        }
+    }
+
+    /// The stable `io.bifrost/workspace-incomplete` reason string, if this
+    /// error carries one.
+    pub fn workspace_incomplete_reason(&self) -> Option<&'static str> {
+        self.workspace_incomplete
+            .as_deref()
+            .map(|incomplete| incomplete.reason)
+    }
+
+    /// The `io.bifrost/workspace-incomplete` `retryable` flag, if this error
+    /// carries one.
+    pub fn workspace_incomplete_retryable(&self) -> Option<bool> {
+        self.workspace_incomplete
+            .as_deref()
+            .and_then(|incomplete| incomplete.retryable)
     }
 
     fn invalid_params(message: impl Into<String>) -> Self {
@@ -3213,6 +4913,7 @@ fn production_watcher_starter() -> WatcherStarter {
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SnapshotAcquisitionPoint {
+    BeforeUpdatePathsWait,
     BeforeInstalledWait,
     AfterSettle,
 }
@@ -3223,6 +4924,10 @@ type SnapshotAcquisitionObserver = Arc<dyn Fn(SnapshotAcquisitionPoint) + Send +
 pub struct SearchToolsService {
     #[cfg(test)]
     snapshot_acquisition_observer: Mutex<Option<SnapshotAcquisitionObserver>>,
+    #[cfg(test)]
+    update_paths_prefix_universe_builds: AtomicU64,
+    #[cfg(test)]
+    update_paths_full_refreshes: AtomicU64,
     retention_budget: brokk_bifrost_core::retention_budget::RetentionBudget,
     /// The host's approval authority, handed in by the entry point and bound
     /// to every analyzer this service builds before any pack activation.
@@ -3242,6 +4947,11 @@ pub struct SearchToolsService {
     build_progress: Arc<crate::workspace_progress::WorkspaceBuildProgress>,
     update_strategy: UpdateStrategy,
     startup_index_warm: StartupIndexWarm,
+    /// The hosted service's resident server (#15007), fixed at launch: the
+    /// deferred build installs only after semantic-pack activation and its
+    /// answer-input warms finish, writers finish the activation and warms they
+    /// cause before returning, and no read starts a publication.
+    hosted_resident: bool,
     watcher_starter: WatcherStarter,
     diff_snapshot_object_dir: Option<PathBuf>,
     diff_scoring: DiffScoringSession,
@@ -3314,15 +5024,38 @@ struct SemanticPackWarm {
     state: Mutex<PackWarmState>,
     settled: Condvar,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
-    installed_snapshot: Mutex<Option<(Weak<WorkspaceAnalyzer>, Arc<WorkspaceAnalyzer>)>>,
+    /// The source snapshot, its activated clone, and the content digest of the
+    /// pack documents when the worker's observations before and after the
+    /// installed stage agreed (#15006).
+    installed_snapshot: Mutex<Option<InstalledPackSnapshot>>,
+    /// Set only after the final candidate from this warm has been installed.
+    final_snapshot_installed: AtomicBool,
+    /// For an eagerly activated session: the pack documents observed before
+    /// that activation, which the session's revision capture must still see.
+    /// A failed observation records no revision.
+    eager_documents: Option<Result<crate::revision_record::PackDocumentsObservation, String>>,
+    // If nested, take the session lock, installed_snapshot, state, then settlement.
+    settlement: Mutex<WarmSettlementLink>,
+    #[cfg(any(test, feature = "test-support"))]
+    settlement_hold: Mutex<Option<Arc<PackSettlementHold>>>,
     started_at: Instant,
     settled_ns: AtomicU64,
     worker_exited: AtomicBool,
+    /// Standalone worker-exit signal without any analyzer or store ownership so
+    /// background waiters (such as `bifrost-jvm-refresh`) cannot retain a warm
+    /// or its queued snapshot past workspace teardown.
+    worker_exit: Arc<WorkerExitSignal>,
     /// Parks the worker before it touches the catalog, so a test can prove the
     /// readiness barrier does not cover it without racing the real activation.
     #[cfg(test)]
     hold: Option<Arc<PackWarmHold>>,
 }
+
+type InstalledPackSnapshot = (
+    Weak<WorkspaceAnalyzer>,
+    Arc<WorkspaceAnalyzer>,
+    Option<[u8; 32]>,
+);
 
 enum PackWarmState {
     Pending,
@@ -3351,7 +5084,7 @@ enum SessionPackActivation {
     /// only so the reported overlay stage stays exact.
     ConfiguredPending(Arc<WorkspacePackActivationState>),
     /// The current snapshot's installed stage has not settled. Query
-    /// acquisition waits for this state to change or returns a typed stop.
+    /// acquisition waits except while replacing a retired activation.
     WarmPending,
     Failed(String),
 }
@@ -3416,9 +5149,69 @@ fn check_snapshot_cancellation(
     Ok(())
 }
 
+#[derive(Default)]
+struct WorkerExitSignal {
+    exited: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl WorkerExitSignal {
+    fn notify(&self) {
+        *self.exited.lock().expect("worker exit mutex poisoned") = true;
+        self.changed.notify_all();
+    }
+
+    fn wait(&self) {
+        let mut exited = self.exited.lock().expect("worker exit mutex poisoned");
+        while !*exited {
+            exited = self
+                .changed
+                .wait(exited)
+                .expect("worker exit mutex poisoned");
+        }
+    }
+}
+
+#[derive(Default)]
+struct WarmSettlementLink {
+    signal: Weak<PackSettlementSignal>,
+    candidate_pending: bool,
+    terminal_without_candidate: bool,
+    worker_exited: bool,
+    awaiting_exit_for_refresh: bool,
+    awaiting_terminal_for_recovery: bool,
+}
+
+impl WarmSettlementLink {
+    fn has_work(&self) -> bool {
+        if self.awaiting_exit_for_refresh {
+            self.worker_exited
+        } else {
+            self.candidate_pending
+                || (self.awaiting_terminal_for_recovery && self.terminal_without_candidate)
+        }
+    }
+
+    // Call with the link locked so detachment and pending synchronization
+    // serialize with every producer notification.
+    fn notify_if_ready(&self) {
+        if self.has_work()
+            && let Some(signal) = self.signal.upgrade()
+        {
+            signal.enqueue();
+        }
+    }
+}
+
 impl SemanticPackWarm {
     fn settled(state: Option<Arc<WorkspacePackActivationState>>) -> Self {
-        Self::new(PackWarmState::Settled(state))
+        Self {
+            settlement: Mutex::new(WarmSettlementLink {
+                terminal_without_candidate: true,
+                ..WarmSettlementLink::default()
+            }),
+            ..Self::new(PackWarmState::Settled(state))
+        }
     }
 
     fn pending() -> Self {
@@ -3432,9 +5225,15 @@ impl SemanticPackWarm {
             settled: Condvar::new(),
             worker: Mutex::new(None),
             installed_snapshot: Mutex::new(None),
+            final_snapshot_installed: AtomicBool::new(false),
+            settlement: Mutex::new(WarmSettlementLink::default()),
+            #[cfg(any(test, feature = "test-support"))]
+            settlement_hold: Mutex::new(None),
+            eager_documents: None,
             started_at: Instant::now(),
             settled_ns: AtomicU64::new(0),
             worker_exited: AtomicBool::new(false),
+            worker_exit: Arc::new(WorkerExitSignal::default()),
             #[cfg(test)]
             hold: None,
         }
@@ -3699,6 +5498,23 @@ impl SemanticPackWarm {
         })
     }
 
+    /// Block until the warm publishes its terminal outcome, settled or failed.
+    /// Only the hosted resident server waits for this (#15007); its optional
+    /// search prefill may still be running afterwards.
+    fn wait_for_terminal(
+        &self,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<(), SearchToolsServiceError> {
+        let mut state = self
+            .state
+            .lock()
+            .expect("semantic-pack warm mutex poisoned");
+        while !matches!(*state, PackWarmState::Settled(_) | PackWarmState::Failed(_)) {
+            state = self.wait_for_progress(state, cancellation)?;
+        }
+        Ok(())
+    }
+
     /// Test-only wait for the warm's final state. Queries use the installed
     /// stage fence, first awaiting the worker slot when a refresh is deferred.
     #[cfg(test)]
@@ -3751,10 +5567,27 @@ impl SemanticPackWarm {
         drop(PackWarmPublication {
             warm: self,
             outcome: PackWarmState::Settled(state),
+            candidate_queued: false,
         });
     }
 
-    fn publish_terminal(&self, state: PackWarmState) {
+    fn detach_settler(&self) {
+        self.settlement
+            .lock()
+            .expect("pack settlement link poisoned")
+            .signal = Weak::new();
+    }
+
+    fn note_worker_exited(&self) {
+        let mut link = self
+            .settlement
+            .lock()
+            .expect("pack settlement link poisoned");
+        link.worker_exited = true;
+        link.notify_if_ready();
+    }
+
+    fn publish_terminal(&self, state: PackWarmState, candidate_queued: bool) {
         assert!(matches!(
             state,
             PackWarmState::Settled(_) | PackWarmState::Failed(_)
@@ -3773,6 +5606,18 @@ impl SemanticPackWarm {
             .lock()
             .expect("semantic-pack warm mutex poisoned") = state;
         self.settled.notify_all();
+        {
+            let mut link = self
+                .settlement
+                .lock()
+                .expect("pack settlement link poisoned");
+            if candidate_queued {
+                link.candidate_pending = true;
+            } else {
+                link.terminal_without_candidate = true;
+            }
+            link.notify_if_ready();
+        }
         // The readiness barrier deliberately excludes this work, so a profile
         // has to name it from here or the cost moves off the reported path
         // without ever being visible (issue #3372).
@@ -3791,14 +5636,20 @@ impl SemanticPackWarm {
 struct PackWarmPublication<'a> {
     warm: &'a SemanticPackWarm,
     outcome: PackWarmState,
+    candidate_queued: bool,
 }
 
 impl Drop for PackWarmPublication<'_> {
     fn drop(&mut self) {
-        self.warm.publish_terminal(std::mem::replace(
-            &mut self.outcome,
-            PackWarmState::Failed("semantic-pack warm worker exited without an outcome".to_owned()),
-        ));
+        self.warm.publish_terminal(
+            std::mem::replace(
+                &mut self.outcome,
+                PackWarmState::Failed(
+                    "semantic-pack warm worker exited without an outcome".to_owned(),
+                ),
+            ),
+            self.candidate_queued,
+        );
     }
 }
 
@@ -3811,13 +5662,25 @@ fn start_pack_warm_worker(
     struct PublishWorkerExit(Arc<SemanticPackWarm>);
     impl Drop for PublishWorkerExit {
         fn drop(&mut self) {
-            let _state = self
+            #[cfg(test)]
+            if let Some(hold) = self
+                .0
+                .hold
+                .as_ref()
+                .and_then(|hold| hold.before_exit.as_ref())
+            {
+                hold.park_until_released();
+            }
+            let state = self
                 .0
                 .state
                 .lock()
                 .expect("semantic-pack warm mutex poisoned");
             self.0.worker_exited.store(true, Ordering::Release);
             self.0.settled.notify_all();
+            drop(state);
+            self.0.worker_exit.notify();
+            self.0.note_worker_exited();
         }
     }
     // Background work counts as activity for the idle heap release (#12661): taken before the spawn, held until the thread ends.
@@ -3830,6 +5693,7 @@ fn start_pack_warm_worker(
             let mut publication = Some(PackWarmPublication {
                 warm: &warm,
                 outcome: PackWarmState::Failed("semantic-pack warm worker panicked".to_owned()),
+                candidate_queued: false,
             });
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 brokk_bifrost_analysis::analyzer::without_project_reads(|| {
@@ -3846,41 +5710,83 @@ fn start_pack_warm_worker(
                     // leaves acquisitions outstanding does the warm continue to the
                     // full activation (issue #3401).
                     let source_snapshot = analyzer;
-                    let analyzer = source_snapshot.as_ref().clone();
-                    let installed = activate_session_pack_stage(
-                        &project_root,
-                        &analyzer,
-                        |root, workspace, configured| {
-                            activate_configured_semantic_models_installed_stage_selected(
-                                root, workspace, configured, &selected,
-                            )
-                        },
-                        InstalledPackStageOutcome::Settled,
-                    );
-                    // Publish an immutable activated snapshot before releasing the
-                    // installed-stage barrier. Later acquisition works on its own clone.
-                    *warm
-                        .installed_snapshot
-                        .lock()
-                        .expect("semantic-pack snapshot mutex poisoned") =
-                        Some((Arc::downgrade(&source_snapshot), Arc::new(analyzer.clone())));
-                    let outcome = match installed {
-                        None => None,
-                        Some(InstalledPackStageOutcome::Settled(state)) => Some(Arc::new(state)),
+                    let documents_before =
+                        crate::revision_record::observe_pack_documents(&project_root).ok();
+                    let analyzer = source_snapshot.clone_for_pack_activation();
+                    let is_proper_subset = !selected.is_empty()
+                        && selected.len() < crate::analyzer::DependencyPackEcosystem::ALL.len();
+                    let installed = if is_proper_subset
+                        && analyzer.has_carried_stale_activation_covering(&selected)
+                    {
+                        // A verified subset can reuse or replace the carried Full
+                        // activation. Keep the warm pending until it does so.
+                        activate_session_pack_stage(
+                            &project_root,
+                            &analyzer,
+                            |root, workspace, configured| {
+                                activate_configured_semantic_models_selected(
+                                    root, workspace, configured, &selected, None,
+                                )
+                                .map(InstalledPackStageOutcome::Settled)
+                            },
+                            InstalledPackStageOutcome::Settled,
+                        )
+                    } else {
+                        activate_session_pack_stage(
+                            &project_root,
+                            &analyzer,
+                            |root, workspace, configured| {
+                                activate_configured_semantic_models_installed_stage_selected(
+                                    root, workspace, configured, &selected,
+                                )
+                            },
+                            InstalledPackStageOutcome::Settled,
+                        )
+                    };
+                    let stable_documents = || {
+                        let after =
+                            crate::revision_record::observe_pack_documents(&project_root).ok()?;
+                        (documents_before.as_ref() == Some(&after)).then_some(after.content)
+                    };
+                    let analyzer = Arc::new(analyzer);
+                    let (search_analyzer, interim, outcome) = match installed {
+                        None => (analyzer, None, None),
+                        Some(InstalledPackStageOutcome::Settled(state)) => {
+                            (analyzer, None, Some(Arc::new(state)))
+                        }
                         Some(InstalledPackStageOutcome::AcquisitionPending(
                             state,
                             discovery_handoff,
                         )) => {
-                            warm.publish_acquisition_pending(Arc::new(state));
+                            // Queries may install the interim selection while
+                            // configured acquisition is in progress.
+                            let documents = stable_documents();
+                            {
+                                let mut queued = warm
+                                    .installed_snapshot
+                                    .lock()
+                                    .expect("semantic-pack snapshot mutex poisoned");
+                                *queued = Some((
+                                    Arc::downgrade(&source_snapshot),
+                                    Arc::clone(&analyzer),
+                                    documents,
+                                ));
+                                publication
+                                    .as_mut()
+                                    .expect("worker owns publication")
+                                    .candidate_queued = true;
+                                warm.publish_acquisition_pending(Arc::new(state));
+                            }
                             #[cfg(test)]
                             if let Some(hold) = &warm.hold {
                                 hold.park_expensive_stage_until_released();
                             }
                             warm.begin_configured_activation();
                             let mut discovery_handoff = Some(discovery_handoff);
-                            activate_session_pack_stage(
+                            let acquired = analyzer.clone_for_pack_activation();
+                            let outcome = activate_session_pack_stage(
                                 &project_root,
-                                &analyzer,
+                                &acquired,
                                 |root, workspace, configured| {
                                     activate_configured_semantic_models_selected(
                                         root,
@@ -3894,22 +5800,55 @@ fn start_pack_warm_worker(
                                 },
                                 |state| state,
                             )
-                            .map(Arc::new)
+                            .map(Arc::new);
+                            (Arc::new(acquired), Some(analyzer), outcome)
                         }
                     };
-                    let mut completed = publication.take().expect("worker owns publication");
-                    completed.outcome = PackWarmState::Settled(outcome);
-                    drop(completed);
+                    let preceding_stage = interim.as_ref().unwrap_or(&source_snapshot);
+                    let documents = stable_documents();
+                    {
+                        let mut queued = warm
+                            .installed_snapshot
+                            .lock()
+                            .expect("semantic-pack snapshot mutex poisoned");
+                        let install_source = if queued.is_some() {
+                            &source_snapshot
+                        } else {
+                            preceding_stage
+                        };
+                        // Configured activation can publish models without
+                        // changing a persisted revision. Publish its candidate
+                        // and terminal phase before a settler takes the queue.
+                        *queued = Some((
+                            Arc::downgrade(install_source),
+                            Arc::clone(&search_analyzer),
+                            documents,
+                        ));
+                        let mut completed = publication.take().expect("worker owns publication");
+                        completed.candidate_queued = true;
+                        completed.outcome = PackWarmState::Settled(outcome);
+                        drop(completed);
+                    }
                     // The final activation is already visible as Ready. Reuse this
                     // worker for optional warming; requests join its normal fill.
                     let search_warm_started = Instant::now();
                     if std::env::var_os("BIFROST_TIMING").is_some() {
                         eprintln!("semantic-pack search warm-up started");
                     }
-                    if let Some(snapshot) = analyzer.analyzer().active_semantic_model_snapshot()
+                    if let Some(snapshot) =
+                        search_analyzer.analyzer().active_semantic_model_snapshot()
+                        // An unsuccessful activation can carry the preceding
+                        // publication. Leave the preceding stage's model
+                        // backing alone when the active selection is shared.
+                        && preceding_stage
+                            .analyzer()
+                            .active_semantic_model_snapshot()
+                            .is_none_or(|prior| {
+                                !Arc::ptr_eq(prior.active_models(), snapshot.active_models())
+                            })
                         && let Some(overlay) = snapshot.semantic_model_overlay()
                         && let Err(error) = overlay.prefill_search_inputs(
-                            analyzer.analyzer(),
+                            search_analyzer.analyzer(),
                             &warm.search_warm_cancellation,
                         )
                         && !warm.search_warm_cancellation.is_cancelled()
@@ -3926,11 +5865,18 @@ fn start_pack_warm_worker(
                 })
             }));
             if let Err(payload) = result {
-                if let Some(publication) = &mut publication {
-                    publication.outcome = PackWarmState::Failed(format!(
+                if let Some(mut failed) = publication.take() {
+                    // Foreground settlement may already have consumed the interim
+                    // candidate. Publish its current presence with the queue locked,
+                    // without double-panicking if the same unwind poisoned that mutex.
+                    let queued = warm.installed_snapshot.lock().ok();
+                    failed.candidate_queued = queued.as_deref().is_some_and(Option::is_some);
+                    failed.outcome = PackWarmState::Failed(format!(
                         "semantic-pack warm worker panicked: {}",
                         brokk_bifrost_core::panic_report::panic_payload_message(payload.as_ref()),
                     ));
+                    drop(failed);
+                    drop(queued);
                 }
                 std::panic::resume_unwind(payload);
             }
@@ -3960,10 +5906,14 @@ struct PackWarmHold {
     teardown_waiting: Mutex<bool>,
     teardown_waiting_changed: Condvar,
     panic_after_release: bool,
+    /// Held fixtures control settlement explicitly unless they exercise the
+    /// background handoff itself.
+    settle_in_background: bool,
     /// When set, parks the warm again between its installed stage and the
     /// expensive acquisition stage, so a test can observe a query answered
     /// against the interim activation with production still outstanding.
     expensive_stage: Option<Arc<ExpensiveStageHold>>,
+    before_exit: Option<Arc<ExpensiveStageHold>>,
 }
 
 /// The second latch of a [`PackWarmHold`]: parks the warm's expensive stage.
@@ -4028,7 +5978,9 @@ impl PackWarmHold {
             teardown_waiting: Mutex::new(false),
             teardown_waiting_changed: Condvar::new(),
             panic_after_release: false,
+            settle_in_background: false,
             expensive_stage: None,
+            before_exit: None,
         }
     }
 
@@ -4080,6 +6032,9 @@ impl PackWarmHold {
         if let Some(expensive_stage) = &self.expensive_stage {
             expensive_stage.release();
         }
+        if let Some(before_exit) = &self.before_exit {
+            before_exit.release();
+        }
     }
 
     fn mark_teardown_waiting(&self) {
@@ -4129,7 +6084,18 @@ impl Drop for ReleasePackWarmOnDrop {
 }
 
 struct WorkspaceSession {
+    #[cfg(test)]
+    snapshot_publications: u64,
+    /// Assigned only through [`WorkspaceSession::publish`] and
+    /// [`WorkspaceSession::publish_settled`], which keep `revision` true to it.
     snapshot: Arc<WorkspaceAnalyzer>,
+    /// The commit `snapshot` was built from, when its build could be bound to
+    /// one (#15006). Every publication that is not a clean build or a
+    /// successful `update_to_revision` clears it.
+    revision: Option<crate::revision_record::RecordedRevision>,
+    /// Whether builds of this session capture a revision: only sessions that
+    /// can serve `update_to_revision` (Manual update mode) pay the capture.
+    records_revisions: bool,
     document_root: Arc<WorkspaceRoot>,
     /// Read through [`WorkspaceSession::pack_activation`]; the warm is settled
     /// for a synchronously assembled session and may still be running for a
@@ -4141,11 +6107,53 @@ struct WorkspaceSession {
     /// session drops.
     retired_pack_warms: Vec<Arc<SemanticPackWarm>>,
     refresh: PackRefresh,
+    /// While a retired activation is being replaced, queries can still use
+    /// the installed source selection with packs reported as pending.
+    recovering_pack_install: bool,
+    /// A generation cutover observed while installing packs must not turn a
+    /// later query's stale-source error into an implicit manual refresh.
+    pack_candidate_lost_generation: bool,
+    pack_settler: Option<PackSettler>,
+    pack_install_failure: Option<PackInstallFailure>,
     watcher: SessionWatcher,
+    /// Drained source events remain an obligation until their replacement is
+    /// installed; a transient lease write must not consume the only event.
+    pending_changes: crate::project_watcher::ChangeDelta,
     usage_index_warm: Option<JoinHandle<()>>,
     index_warmer: Arc<IndexWarmer>,
+    /// The revisions the snapshot selected before the latest fence (an update
+    /// that publishes the next revision), held against cache collection so a
+    /// request still reading the replaced snapshot keeps them (#13570). The
+    /// next fence replaces them and the session's end releases them.
+    fence_pins: Vec<crate::analyzer::store::RevisionPin>,
+    /// The revisions the current snapshot selects, held for as long as it is
+    /// current, so collection can never retire a revision a live session
+    /// uses. A fence pins the new current, then moves these into `fence_pins`.
+    current_pins: Vec<crate::analyzer::store::RevisionPin>,
+    /// Hosted resident server only (#15007): set when JDK verification finds
+    /// its observation stale after readiness. The next foreground writer
+    /// drains it and refreshes the JVM activation before it returns, instead
+    /// of a background dispatcher publishing while a read runs.
+    hosted_jvm_refresh: Option<Arc<AtomicBool>>,
     // Last field: the slot outlives every session-owned worker and snapshot.
     lifetime: Option<Arc<WorkspaceLifetime>>,
+}
+
+/// What one update fence built, not yet published (#15006).
+enum FenceCandidate {
+    /// Membership and inputs are unchanged; the refill's own receipt
+    /// certifies the acquisition and nothing is published.
+    Unchanged {
+        certification: brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation,
+    },
+    /// A whole rebuild.
+    Full(Arc<WorkspaceAnalyzer>),
+    /// An incremental successor over `changed` (empty when only the listing
+    /// moved).
+    Incremental {
+        snapshot: Arc<WorkspaceAnalyzer>,
+        changed: BTreeSet<ProjectFile>,
+    },
 }
 
 /// A pack refresh that could not start because the current warm's worker had
@@ -4689,6 +6697,7 @@ mod explain_policy_tests {
 
     #[test]
     fn stale_explanation_pin_does_not_reload_workspace() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, service) = service();
         let generation = service.workspace_generation();
         let error = service
@@ -4710,6 +6719,7 @@ mod explain_policy_tests {
 
     #[test]
     fn query_code_projects_registered_taint_result() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap().normalize();
         std::fs::write(
@@ -5118,6 +7128,7 @@ pub fn handle() {
 }
 pub(crate) struct PreparedRunPolicy {
     sources: Vec<String>,
+    selected_roots: Option<Vec<WorkspaceRelativePath>>,
     workspace_generation: u64,
     snapshot: WorkspaceQueryScope,
     root: PathBuf,
@@ -5132,6 +7143,7 @@ pub(crate) struct PreparedRunPolicy {
 
 struct RunPolicySnapshotPreparation {
     sources: Vec<String>,
+    selected_roots: Option<Vec<WorkspaceRelativePath>>,
     policy_inputs: Vec<PolicyEvaluationInput>,
     selected_policy_ids: Vec<PolicyId>,
     options: PolicyEvaluationOptions,
@@ -5225,7 +7237,9 @@ impl WorkspaceQueryScope {
                 Some(error) => {
                     let message =
                         format!("Analyzer store failure while running `{operation}`: {error}");
-                    if error.is_stale_generation() {
+                    // A retired revision is the same condition: this analyzer's
+                    // snapshot is stale and a reload answers at the current head.
+                    if error.is_stale_generation() || error.is_revision_retired() {
                         Err(SearchToolsServiceError::stale_analyzer_generation(message))
                     } else {
                         Err(SearchToolsServiceError::internal(message))
@@ -5367,6 +7381,7 @@ fn mark_pack_activation_incomplete(
         .diagnostics
         .push(crate::rql::CodeQueryDiagnostic::new(
             crate::rql::CodeQueryDiagnostic {
+                origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -5383,6 +7398,7 @@ fn mark_pack_activation_incomplete(
                 message,
                 exhausted_roots: Vec::new(),
                 withheld_rows_path: None,
+                ambiguity_sites: Vec::new(),
                 step_index: None,
                 step_op: None,
                 no_rows_reason: None,
@@ -5424,6 +7440,7 @@ fn mark_workspace_semantic_models_not_loaded(
         .diagnostics
         .push(crate::rql::CodeQueryDiagnostic::new(
             crate::rql::CodeQueryDiagnostic {
+                origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -5444,6 +7461,7 @@ fn mark_workspace_semantic_models_not_loaded(
                 ),
                 exhausted_roots: Vec::new(),
                 withheld_rows_path: None,
+                ambiguity_sites: Vec::new(),
                 step_index: None,
                 step_op: None,
                 no_rows_reason: None,
@@ -5501,6 +7519,7 @@ mod pack_acquisition_pending_tests {
             config: None,
             ecosystems: Vec::new(),
             failure: None,
+            jdk_alias_outcomes: None,
             overlay: SemanticModelOverlayStatus::NoModels,
             pending_acquisitions: entries
                 .iter()
@@ -5894,19 +7913,69 @@ mod pack_acquisition_pending_tests {
 enum ObservedSource {
     Present(String),
     Missing,
+    Unsupported,
 }
 
 fn classify_source_read(
     file: &ProjectFile,
-    result: io::Result<String>,
+    read: impl FnOnce() -> io::Result<String>,
 ) -> Result<ObservedSource, SearchToolsServiceError> {
+    use brokk_bifrost_core::contained_read;
+
+    // A queued regular file can become a FIFO, socket or device. Never open
+    // those entries for freshness: admission decides their new membership.
+    let result = contained_read::metadata(file.root(), file.rel_path()).and_then(|metadata| {
+        if metadata.is_file() {
+            #[cfg(test)]
+            update_paths_fence_tests::before_source_read();
+            read().map(ObservedSource::Present)
+        } else {
+            Ok(ObservedSource::Unsupported)
+        }
+    });
     match result {
-        Ok(source) => Ok(ObservedSource::Present(source)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(ObservedSource::Missing),
+        Ok(observed) => Ok(observed),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(ObservedSource::Missing)
+        }
+        Err(err)
+            if err.kind() == io::ErrorKind::IsADirectory
+                || contained_read::refusal(&err).is_some()
+                || contained_read::NonRegularFile::is(&err)
+                || err.get_ref().is_some_and(|cause| {
+                    cause.is::<brokk_bifrost_core::analyzer::project::BinarySourceRejection>()
+                }) =>
+        {
+            Ok(ObservedSource::Unsupported)
+        }
         Err(err) => Err(SearchToolsServiceError::internal(format!(
             "Failed to verify source freshness for {}: {err}",
             file.rel_path().display()
         ))),
+    }
+}
+
+/// The revision a freshly built snapshot can be bound to, or `None` with the
+/// reason logged (#15006). Builds outside Git, over a walk-backed listing, on
+/// a dirty checkout, or whose inputs moved during the build record nothing,
+/// so a later `update_to_revision` refuses `recorded_revision_unknown`.
+fn recorded_revision_of(
+    snapshot: &WorkspaceAnalyzer,
+) -> Option<crate::revision_record::RecordedRevision> {
+    let _scope = profiling::scope("SearchToolsService::capture_recorded_revision");
+    match brokk_bifrost_analysis::analyzer::without_project_reads(|| {
+        crate::revision_record::capture_recorded_revision(snapshot)
+    }) {
+        Ok(revision) => Some(revision),
+        Err(reason) => {
+            tracing::info!(%reason, "published snapshot records no revision");
+            None
+        }
     }
 }
 
@@ -5917,8 +7986,21 @@ fn stale_symbol_source_files(
     candidate_files
         .into_iter()
         .filter_map(|file| {
-            let current = analyzer.project().read_source(&file);
-            match classify_source_read(&file, current) {
+            // A source absent from this snapshot cannot match indexed bytes.
+            // Let normal admission classify it instead of performing an I/O
+            // read whose failure would block unrelated watcher delivery.
+            if analyzer.indexed_blob_oid(&file).is_none() {
+                return Some(Ok(file));
+            }
+            // #14310: content classification belongs to normal admission, not
+            // the freshness optimization. Configuration, binary and directory
+            // events must reach the update without wedging watcher delivery.
+            if !crate::analyzer::Language::ANALYZABLE.contains(&file.language())
+                && !analyzer.owns_source_file(&file)
+            {
+                return Some(Ok(file));
+            }
+            match classify_source_read(&file, || analyzer.project().read_source(&file)) {
                 Ok(ObservedSource::Present(current))
                     if analyzer.indexed_source_matches(&file, &current) =>
                 {
@@ -5931,12 +8013,319 @@ fn stale_symbol_source_files(
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_SESSION_PIN_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BEFORE_SESSION_PIN: std::cell::Cell<Option<fn(&WorkspaceAnalyzer)>> = const { std::cell::Cell::new(None) };
+    static STARTUP_USAGE_WARM_SNAPSHOT: std::cell::Cell<Option<std::sync::mpsc::Sender<Weak<WorkspaceAnalyzer>>>> = const { std::cell::Cell::new(None) };
+}
+
+fn snapshot_pin_error(error: crate::analyzer::store::StoreError) -> SearchToolsServiceError {
+    let message = format!(
+        "Failed to pin replacement workspace revisions: {error}; retry update_paths, or explicitly refresh the workspace"
+    );
+    if error.is_revision_retired() || error.is_stale_generation() {
+        // Preserve the stable candidate cause through the bounded retry.
+        // Manual recovery never authorizes a full-source reload from this
+        // refusal, even if concurrent work cleared the pending candidate.
+        SearchToolsServiceError {
+            code: SearchToolsServiceErrorCode::SnapshotInstallRefused,
+            message,
+            workspace_incomplete: None,
+            retryable_stale_generation: true,
+        }
+    } else {
+        SearchToolsServiceError::internal(message)
+    }
+}
+
 impl WorkspaceSession {
+    fn pending_watcher_delta(&self) -> crate::ChangeDelta {
+        let SessionWatcher::Active(watcher) = &self.watcher else {
+            return Default::default();
+        };
+        let mut pending = self.pending_changes.clone();
+        pending.merge(watcher.pending_delta());
+        pending
+    }
+
+    fn pin_snapshot(
+        next: &WorkspaceAnalyzer,
+    ) -> crate::analyzer::store::Result<Vec<crate::analyzer::store::RevisionPin>> {
+        #[cfg(test)]
+        if let Some(before) = BEFORE_SESSION_PIN.with(|before| before.take()) {
+            before(next);
+        }
+        #[cfg(test)]
+        if FAIL_NEXT_SESSION_PIN_WRITE.with(|fail| fail.replace(false)) {
+            brokk_bifrost_core::cache_leases::fail_next_write_for_test();
+        }
+        next.pin_selected_revisions_for_install()
+    }
+
+    /// Acquire the complete new selection before publishing it. The session
+    /// retains the current and previous selections.
+    fn install_snapshot(
+        &mut self,
+        next: Arc<WorkspaceAnalyzer>,
+    ) -> crate::analyzer::store::Result<()> {
+        let pins = Self::pin_snapshot(&next)?;
+        self.install_pinned_snapshot(next, pins);
+        Ok(())
+    }
+
+    fn selected_revision_set(
+        workspace: &WorkspaceAnalyzer,
+    ) -> BTreeSet<brokk_bifrost_core::cache_leases::RevisionKey> {
+        let WorkspaceAnalyzer::Multi(multi) = workspace else {
+            return BTreeSet::new();
+        };
+        multi
+            .delegates()
+            .values()
+            .filter_map(|delegate| delegate.analyzer().selected_workspace_snapshots_for_reads())
+            .flat_map(|snapshots| {
+                snapshots
+                    .values()
+                    .map(|snapshot| brokk_bifrost_core::cache_leases::RevisionKey {
+                        workspace_id: snapshot.workspace_id.as_str().to_owned(),
+                        lang: snapshot.lang.clone(),
+                        generation: snapshot.generation.0,
+                        revision: snapshot.revision,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn install_pinned_snapshot(
+        &mut self,
+        next: Arc<WorkspaceAnalyzer>,
+        pins: Vec<crate::analyzer::store::RevisionPin>,
+    ) {
+        self.fence_pins = std::mem::replace(&mut self.current_pins, pins);
+        self.snapshot = next;
+    }
+
+    /// Install a pack-activated clone of the current snapshot without rotating
+    /// the preceding source fence out of `fence_pins`. When pack activation
+    /// advances a selected revision (e.g. Python runtime publication), retain
+    /// the replaced pre-activation pin alongside `fence_pins` until the next
+    /// source fence.
+    fn install_pack_snapshot(
+        &mut self,
+        next: Arc<WorkspaceAnalyzer>,
+    ) -> crate::analyzer::store::Result<()> {
+        let same_selection =
+            Self::selected_revision_set(&self.snapshot) == Self::selected_revision_set(&next);
+        let pins = Self::pin_snapshot(&next)?;
+        let previous = std::mem::replace(&mut self.current_pins, pins);
+        if !same_selection {
+            self.fence_pins.extend(previous);
+        }
+        self.snapshot = next;
+        Ok(())
+    }
+
+    /// A source build may already have advanced shared listing receipts when
+    /// its pin write fails. Watch sessions retain a refresh obligation so a
+    /// now-equal listing receipt cannot hide the event. Manual sessions retain
+    /// only their requested paths; unrelated disk edits must stay unpublished.
+    fn pin_source_snapshot(
+        &mut self,
+        next: &WorkspaceAnalyzer,
+    ) -> Result<Vec<crate::analyzer::store::RevisionPin>, SearchToolsServiceError> {
+        let watching = matches!(self.watcher, SessionWatcher::Active(_));
+        if let Some(error) = next.source_publication_error() {
+            if watching && error.is_stale_generation() {
+                return Err(SearchToolsServiceError::stale_analyzer_generation(
+                    error.to_string(),
+                ));
+            }
+            return Err(SearchToolsServiceError {
+                code: SearchToolsServiceErrorCode::SnapshotInstallRefused,
+                message: format!(
+                    "Failed to publish replacement workspace source facts: {error}; retry update_paths, or explicitly refresh the workspace"
+                ),
+                workspace_incomplete: None,
+                retryable_stale_generation: false,
+            });
+        }
+        Self::pin_snapshot(next).map_err(|error| {
+            if watching {
+                self.pending_changes.requires_full_refresh = true;
+                if error.is_stale_generation() {
+                    return SearchToolsServiceError::stale_analyzer_generation(error.to_string());
+                }
+            }
+            snapshot_pin_error(error)
+        })
+    }
+
+    /// Refresh the existing project. A generation cutover requires a new
+    /// store selection, including a fresh isolated projection for a scope.
+    fn build_refresh_snapshot(
+        &self,
+        strategy: UpdateStrategy,
+        observation: &crate::workspace_progress::BuildObservation,
+    ) -> crate::analyzer::store::Result<WorkspaceAnalyzer> {
+        let snapshot = self.snapshot.as_ref();
+        let next = match Self::require_current_source_generations(snapshot) {
+            Ok(()) => snapshot.update_all_with_progress(observation.sink()),
+            Err(error) if error.is_stale_generation() => {
+                let config = snapshot
+                    .config()
+                    .expect("a snapshot with selected generations has a configuration")
+                    .clone();
+                match strategy {
+                    // Preserve the original project, requested languages and
+                    // projection isolation. Manual builds do not schedule GC.
+                    UpdateStrategy::Manual => snapshot.rebuild_with_config(config)?,
+                    UpdateStrategy::WatchFiles => {
+                        let WorkspaceAnalyzer::Multi(analyzer) = snapshot else {
+                            unreachable!("only a workspace with selected revisions can be stale");
+                        };
+                        let context = analyzer
+                            .build_context()
+                            .expect("selected workspace context");
+                        let rebuilt = build_persisted_analyzer_with_budget(
+                            Arc::clone(context.project()),
+                            config,
+                            strategy,
+                            Some(observation),
+                            snapshot.retention_budget(),
+                        )?;
+                        if let Some(host) = snapshot.analyzer().host_activation_context() {
+                            rebuilt
+                                .bind_host_activation_context(host)
+                                .map_err(crate::analyzer::store::StoreError::new)?;
+                        }
+                        rebuilt
+                    }
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        Self::require_current_source_generations(&next)?;
+        Ok(next)
+    }
+
+    fn require_current_source_generations(
+        snapshot: &WorkspaceAnalyzer,
+    ) -> crate::analyzer::store::Result<()> {
+        let (WorkspaceAnalyzer::Multi(analyzer), Some(store)) = (snapshot, snapshot.store()) else {
+            return Ok(());
+        };
+        for selected in analyzer
+            .delegates()
+            .values()
+            .filter_map(|delegate| delegate.analyzer().selected_workspace_snapshots_for_reads())
+        {
+            for (language, revision) in selected.iter() {
+                store.require_current_generation(language, revision.generation)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Publish `analyzer` as the snapshot queries read, with the revision it
+    /// was built from (`None` unless the build is bound to a commit).
+    fn publish(
+        &mut self,
+        analyzer: Arc<WorkspaceAnalyzer>,
+        revision: Option<crate::revision_record::RecordedRevision>,
+    ) -> Result<(), SearchToolsServiceError> {
+        self.publish_with_fence(analyzer, revision, None)
+    }
+
+    fn publish_with_fence(
+        &mut self,
+        analyzer: Arc<WorkspaceAnalyzer>,
+        revision: Option<crate::revision_record::RecordedRevision>,
+        fence: Option<crate::analyzer::store::PendingCandidateFenceGuard>,
+    ) -> Result<(), SearchToolsServiceError> {
+        let pins = match self.pin_source_snapshot(&analyzer) {
+            Ok(pins) => pins,
+            Err(error) => {
+                if let Some(fence) = fence {
+                    fence.discard().map_err(snapshot_pin_error)?;
+                }
+                return Err(error);
+            }
+        };
+        if let Some(fence) = fence {
+            fence.commit().map_err(snapshot_pin_error)?;
+        }
+        self.install_pinned_snapshot(analyzer, pins);
+        self.revision = revision;
+        Ok(())
+    }
+
+    /// Publish a pack-activated clone of the current snapshot. Activation
+    /// changes neither the source files nor the commit the snapshot was built
+    /// from, so the record survives (ordinary queries settle activation after
+    /// every build, and clearing here would make every hosted check fall back)
+    /// when the activation read the pack documents the record describes:
+    /// `documents` is their content digest when the activation's bracketing
+    /// observations agreed, and `None` when they did not.
+    fn publish_settled(
+        &mut self,
+        activated: Arc<WorkspaceAnalyzer>,
+        documents: Option<[u8; 32]>,
+    ) -> crate::analyzer::store::Result<()> {
+        self.install_pack_snapshot(activated)?;
+        if self
+            .revision
+            .as_ref()
+            .is_some_and(|revision| Some(revision.content_config.packs) != documents)
+        {
+            tracing::info!(
+                "pack activation read other pack documents; the revision record is cleared"
+            );
+            self.revision = None;
+        }
+        Ok(())
+    }
+
+    /// Capture the revision of the snapshot a build just assembled, when this
+    /// session records revisions. The eager assembly activated packs before
+    /// the session existed, so the documents must still be the ones observed
+    /// before that activation.
+    fn capture_build_revision(&mut self) {
+        if !self.records_revisions {
+            return;
+        }
+        let revision = recorded_revision_of(&self.snapshot).filter(|revision| {
+            let Some(before) = &self.semantic_packs.eager_documents else {
+                return true;
+            };
+            let Ok(before) = before else {
+                return false;
+            };
+            let root = self.snapshot.analyzer().project().root();
+            crate::revision_record::observe_pack_documents(root)
+                .is_ok_and(|now| now == *before && now.content == revision.content_config.packs)
+        });
+        self.revision = revision;
+    }
+
     /// The pack activation as a query snapshot observes it: the settled exact
     /// state, the installed stage the expensive warm still supplements, or a
     /// warm that has not published even its installed stage (issue #3401).
     fn pack_activation(&self) -> SessionPackActivation {
-        if self.refresh != PackRefresh::Idle {
+        let queued = self
+            .semantic_packs
+            .installed_snapshot
+            .lock()
+            .expect("semantic-pack snapshot mutex poisoned");
+        self.pack_activation_with_publication(queued.as_ref())
+    }
+
+    fn pack_activation_with_publication(
+        &self,
+        queued: Option<&InstalledPackSnapshot>,
+    ) -> SessionPackActivation {
+        if self.refresh != PackRefresh::Idle || self.recovering_pack_install || queued.is_some() {
             return SessionPackActivation::WarmPending;
         }
         let phase = self.semantic_packs.snapshot_phase();
@@ -5961,30 +8350,45 @@ impl WorkspaceSession {
         }
     }
 
+    /// A published activation is pending installation even before its worker
+    /// exits. Report whether the candidate still comes from the installed source.
+    fn uninstalled_pack_snapshot_matches_source(&self) -> Option<bool> {
+        self.semantic_packs
+            .installed_snapshot
+            .lock()
+            .expect("semantic-pack snapshot mutex poisoned")
+            .as_ref()
+            .map(|(source, _, _)| source.ptr_eq(&Arc::downgrade(&self.snapshot)))
+    }
+
     /// Whether the snapshot's pack demand moved past its activation: the kept
     /// ecosystems changed, or its demand escaped the pinned release coverage
     /// (#6397).
     fn pack_activation_scope_changed(&self) -> bool {
+        self.pack_activation_scope_changed_for(&self.snapshot)
+    }
+
+    fn pack_activation_scope_changed_for(&self, snapshot: &WorkspaceAnalyzer) -> bool {
         self.semantic_packs
             .best_known_state()
             .as_ref()
             .is_some_and(|state| {
-                workspace_pack_ecosystems(&self.snapshot, state.config.as_deref())
-                    != state.ecosystems
-                    || state.coverage.as_ref().is_some_and(|pinned| {
-                        !pinned.covers(&self.snapshot, state.config.as_deref())
-                    })
+                workspace_pack_ecosystems(snapshot, state.config.as_deref()) != state.ecosystems
+                    || state
+                        .coverage
+                        .as_ref()
+                        .is_some_and(|pinned| !pinned.covers(snapshot, state.config.as_deref()))
             })
     }
 
-    fn refresh_updated_contexts(
-        &self,
+    fn refresh_updated_contexts_for(
+        snapshot: &WorkspaceAnalyzer,
         changed_files: &BTreeSet<ProjectFile>,
         cancellation: Option<&CancellationToken>,
     ) -> Result<(), SearchToolsServiceError> {
         brokk_bifrost_analysis::analyzer::without_project_reads(|| {
             let uncancelled = CancellationToken::default();
-            self.snapshot
+            snapshot
                 .refresh_updated_workspace_contexts(
                     changed_files,
                     &crate::analyzer::semantic_model::DependencyPackLimits::default(),
@@ -6003,11 +8407,13 @@ impl WorkspaceSession {
     /// snapshot; no superseded installed-stage result may be published.
     fn refresh_pack_activation(&mut self) {
         brokk_bifrost_analysis::analyzer::without_project_reads(|| {
+            self.pack_install_failure = None;
             self.semantic_packs.search_warm_cancellation.cancel();
             self.snapshot
                 .invalidate_dependency_pack_state(&crate::analyzer::DependencyPackEcosystem::ALL);
             if !self.semantic_packs.reap_finished_worker() {
                 self.refresh = PackRefresh::DeferredWhole;
+                self.sync_pack_settler_pending();
                 return;
             }
             self.refresh = PackRefresh::Idle;
@@ -6018,7 +8424,9 @@ impl WorkspaceSession {
                         WorkspacePackActivationState::unavailable(None, Vec::new(), error),
                     ))))
                 });
+            self.semantic_packs.detach_settler();
             self.semantic_packs = replacement;
+            self.attach_pack_settler();
             self.retired_pack_warms
                 .retain(|warm| !warm.reap_finished_worker());
         })
@@ -6032,17 +8440,19 @@ impl WorkspaceSession {
             return;
         }
         brokk_bifrost_analysis::analyzer::without_project_reads(|| {
+            self.pack_install_failure = None;
             self.semantic_packs.search_warm_cancellation.cancel();
             self.snapshot.invalidate_dependency_pack_state(ecosystems);
             if !self.semantic_packs.reap_finished_worker() {
                 if self.refresh == PackRefresh::Idle {
                     self.refresh = PackRefresh::DeferredEcosystems;
                 }
+                self.sync_pack_settler_pending();
                 return;
             }
             self.refresh = PackRefresh::Idle;
             let root = self.snapshot.analyzer().project().root().to_path_buf();
-            self.semantic_packs = SemanticPackWarm::spawn_selected(
+            let replacement = SemanticPackWarm::spawn_selected(
                 root,
                 Arc::clone(&self.snapshot),
                 ecosystems.to_vec(),
@@ -6052,14 +8462,34 @@ impl WorkspaceSession {
                     WorkspacePackActivationState::unavailable(None, Vec::new(), error),
                 ))))
             });
+            self.semantic_packs.detach_settler();
+            self.semantic_packs = replacement;
+            self.attach_pack_settler();
             self.retired_pack_warms
                 .retain(|warm| !warm.reap_finished_worker());
         });
     }
 
-    fn settle_pack_stage(&mut self, semantic_packs: &Arc<SemanticPackWarm>) {
+    fn settle_pack_stage(
+        &mut self,
+        semantic_packs: &Arc<SemanticPackWarm>,
+    ) -> Result<(), SearchToolsServiceError> {
         if !Arc::ptr_eq(&self.semantic_packs, semantic_packs) {
-            return;
+            return Ok(());
+        }
+        match &self.pack_install_failure {
+            Some(PackInstallFailure::Panicked(error)) => {
+                // The panic may have poisoned the candidate queue.
+                if let Some(settler) = &self.pack_settler {
+                    settler.signal.clear_pending();
+                }
+                return Err(error.clone());
+            }
+            Some(PackInstallFailure::StaleSource(_)) => {
+                self.sync_pack_settler_pending();
+                return Ok(());
+            }
+            _ => {}
         }
         if self.refresh != PackRefresh::Idle {
             if semantic_packs.reap_finished_worker() {
@@ -6076,17 +8506,71 @@ impl WorkspaceSession {
                     }
                 }
             }
-            return;
+            self.sync_pack_settler_pending();
+            return Ok(());
         }
-        if let Some((source, activated)) = semantic_packs
+        let mut installed = semantic_packs
             .installed_snapshot
             .lock()
-            .expect("semantic-pack snapshot mutex poisoned")
-            .take()
+            .expect("semantic-pack snapshot mutex poisoned");
+        if self.recovering_pack_install
+            && matches!(
+                semantic_packs.snapshot_phase(),
+                SessionPackActivation::WarmPending
+            )
         {
-            if source.ptr_eq(&Arc::downgrade(&self.snapshot)) {
-                self.snapshot = activated;
-            } else if self.pack_activation_scope_changed()
+            self.sync_pack_settler_pending_with_installed(installed.is_some());
+            return Ok(());
+        }
+        let Some((source, activated, documents)) = installed.as_ref() else {
+            self.recovering_pack_install = false;
+            self.pack_install_failure = None;
+            self.sync_pack_settler_pending_with_installed(false);
+            return Ok(());
+        };
+        if source.ptr_eq(&Arc::downgrade(&self.snapshot)) {
+            match self.publish_settled(Arc::clone(activated), *documents) {
+                Ok(()) => {
+                    if semantic_packs.is_ready() {
+                        semantic_packs
+                            .final_snapshot_installed
+                            .store(true, Ordering::Release);
+                    }
+                    self.recovering_pack_install = false;
+                    self.pack_install_failure = None;
+                }
+                Err(error) if error.is_revision_retired() || error.is_stale_generation() => {
+                    self.pack_candidate_lost_generation |= error.is_stale_generation();
+                    *installed = None;
+                    drop(installed);
+                    self.recovering_pack_install = true;
+                    if error.is_stale_generation()
+                        && let Err(source_error) =
+                            Self::require_current_source_generations(&self.snapshot)
+                        && source_error.is_stale_generation()
+                    {
+                        self.pack_install_failure =
+                            Some(PackInstallFailure::StaleSource(snapshot_pin_error(error)));
+                        self.sync_pack_settler_pending();
+                        return Ok(());
+                    }
+                    self.refresh_pack_activation();
+                    return Ok(());
+                }
+                // A transient lease write failure leaves the candidate for retry.
+                Err(error) => {
+                    let error = snapshot_pin_error(error);
+                    self.pack_install_failure = Some(PackInstallFailure::Retryable(error.clone()));
+                    self.sync_pack_settler_pending_with_installed(true);
+                    return Err(error);
+                }
+            }
+            *installed = None;
+            self.sync_pack_settler_pending_with_installed(false);
+        } else {
+            *installed = None;
+            drop(installed);
+            if self.pack_activation_scope_changed()
                 || self.snapshot.requires_whole_dependency_refresh()
             {
                 self.refresh_pack_activation();
@@ -6094,7 +8578,153 @@ impl WorkspaceSession {
                 let stale = self.snapshot.stale_dependency_ecosystems();
                 self.refresh_dependency_ecosystems(&stale);
             }
+            self.sync_pack_settler_pending();
         }
+        Ok(())
+    }
+
+    /// Hosted resident server (#15007): finish what activation and warming
+    /// this session has started before its snapshot becomes visible, so no
+    /// background work publishes answer inputs while a later read runs.
+    ///
+    /// Drives the session's pack activation to its terminal outcome and adopts
+    /// it, starting any deferred replacement once the previous worker exits,
+    /// then warms the adopted snapshot's query indexes to completion: the JVM
+    /// external indexes and the Rust fact catch-up with its summary
+    /// rederivation. A settled outcome counts whether the activation was built
+    /// or reused. Activation enters only through the session's own pack-stage
+    /// helpers, never while this thread holds the activation owner.
+    fn finish_hosted_activation(
+        &mut self,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<(), SearchToolsServiceError> {
+        let started = Instant::now();
+        loop {
+            let warm = Arc::clone(&self.semantic_packs);
+            if self.refresh != PackRefresh::Idle {
+                warm.wait_for_worker_exit(cancellation)?;
+                self.settle_pack_stage(&warm)?;
+                continue;
+            }
+            warm.wait_for_terminal(cancellation)?;
+            self.settle_pack_stage(&warm)?;
+            if self.refresh == PackRefresh::Idle && Arc::ptr_eq(&self.semantic_packs, &warm) {
+                break;
+            }
+        }
+        let activated = started.elapsed();
+        {
+            let _scope = profiling::scope("mcp_hosted.query_index_warm_to_completion");
+            self.snapshot.warm_query_indexes_to_completion();
+        }
+        if std::env::var_os("BIFROST_TIMING").is_some() {
+            eprintln!(
+                "hosted resident: activation terminal after {:.1} ms, query-index warm to completion {:.1} ms",
+                activated.as_secs_f64() * 1000.0,
+                (started.elapsed() - activated).as_secs_f64() * 1000.0,
+            );
+        }
+        Ok(())
+    }
+
+    /// Make a deferred build's session final before it is installed for the
+    /// hosted resident server (#15007): background warming keeps only the
+    /// structural accelerators, a stale JDK observation waits for the next
+    /// writer, and activation and the answer-input warms finish first.
+    fn prepare_for_hosted_serving(
+        &mut self,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<(), SearchToolsServiceError> {
+        self.index_warmer = IndexWarmer::structural_only();
+        self.hosted_jvm_refresh = Some(Arc::default());
+        self.finish_hosted_activation(cancellation)
+    }
+
+    /// The end of a hosted resident foreground writer (#15007) that applied
+    /// changed inputs: refresh the JVM activation if verification found the
+    /// JDK stale since the last writer, then finish the activation and warms
+    /// this writer caused, so the session it leaves installed is final.
+    fn finish_hosted_writer(&mut self) -> Result<(), SearchToolsServiceError> {
+        let jvm_refresh = self.take_hosted_jvm_refresh();
+        if jvm_refresh {
+            // Invalidates the JVM pack state first, as the background
+            // dispatcher did, so the refresh cannot keep stale evidence.
+            self.refresh_dependency_ecosystems(&[crate::analyzer::DependencyPackEcosystem::Jvm]);
+        }
+        self.complete_hosted_writer(jvm_refresh)
+    }
+
+    /// [`Self::finish_hosted_writer`] for `refresh`, whose whole pack refresh
+    /// already covers a pending JVM refresh.
+    fn finish_hosted_whole_refresh(&mut self) -> Result<(), SearchToolsServiceError> {
+        let jvm_refresh = self.take_hosted_jvm_refresh();
+        self.complete_hosted_writer(jvm_refresh)
+    }
+
+    /// A session assembled synchronously (embedded hosts) was never prepared
+    /// for hosted serving and has no pending signal to take.
+    fn take_hosted_jvm_refresh(&self) -> bool {
+        self.hosted_jvm_refresh
+            .as_ref()
+            .is_some_and(|pending| pending.swap(false, Ordering::AcqRel))
+    }
+
+    /// Writers have no execution deadline and must not return with activation
+    /// still running, so they wait without a cancellation token. A drained JVM
+    /// signal releases verification's coalescing once the refresh is final, so
+    /// a later stale observation signals the next writer.
+    fn complete_hosted_writer(
+        &mut self,
+        jvm_refresh_drained: bool,
+    ) -> Result<(), SearchToolsServiceError> {
+        let records = if jvm_refresh_drained {
+            self.snapshot.store().map(|store| {
+                let records = store.toolchain_verifications();
+                records.refresh_started();
+                records
+            })
+        } else {
+            None
+        };
+        let result = self.finish_hosted_activation(None);
+        if let Some(records) = records {
+            if result.is_ok() {
+                self.complete_jdk_alias_refresh(&records);
+            } else {
+                records.refresh_completed(|_| JdkAliasRefreshOutcome::SnapshotInstallFailed);
+            }
+        }
+        result?;
+        self.schedule_index_warm();
+        Ok(())
+    }
+
+    fn complete_jdk_alias_refresh(&self, records: &ToolchainVerifications) {
+        let phase = self.semantic_packs.snapshot_phase();
+        let installed = self
+            .semantic_packs
+            .final_snapshot_installed
+            .load(Ordering::Acquire);
+        records.refresh_completed(|alias| match &phase {
+            SessionPackActivation::Failed(_) => JdkAliasRefreshOutcome::ActivationFailed,
+            SessionPackActivation::Settled(Some(state))
+                if !installed && state.failure.is_some() =>
+            {
+                JdkAliasRefreshOutcome::ActivationFailed
+            }
+            _ if !installed => JdkAliasRefreshOutcome::SnapshotInstallFailed,
+            SessionPackActivation::Settled(Some(state)) => match &state.jdk_alias_outcomes {
+                Some(outcomes) => outcomes.get(alias).copied().unwrap_or_else(|| {
+                    if state.overlay.is_model_complete() {
+                        JdkAliasRefreshOutcome::NoAlias
+                    } else {
+                        JdkAliasRefreshOutcome::ActivationFailed
+                    }
+                }),
+                None => JdkAliasRefreshOutcome::ActivationFailed,
+            },
+            _ => JdkAliasRefreshOutcome::ActivationFailed,
+        });
     }
 
     /// Queue a background warm of the current snapshot's lazy query indexes.
@@ -6153,9 +8783,13 @@ mod release_coverage_tests {
     fn recording_bootstrap(
         _catalog: &SemanticPackCatalog,
         coverage: &ReleaseCoverage,
-    ) -> Result<Vec<crate::analyzer::semantic_model::CatalogLeaseToken>, String> {
+    ) -> Result<crate::analyzer::packs_document::SemanticModelCatalogBootstrapOutcome, String> {
         BOOTSTRAPS.lock().unwrap().push(coverage.clone());
-        Ok(Vec::new())
+        Ok(
+            crate::analyzer::packs_document::SemanticModelCatalogBootstrapOutcome::unscoped(
+                Vec::new(),
+            ),
+        )
     }
 
     fn workspace_with(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
@@ -6191,6 +8825,7 @@ mod release_coverage_tests {
     /// One test, because the bootstrap hook is installed once per process.
     #[test]
     fn activation_pins_the_release_coverage_it_bootstraps_with() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         install_semantic_model_catalog_bootstrap(recording_bootstrap).unwrap();
 
         let (_java, root) = workspace_with(&[("A.java", "class A {}\n")]);
@@ -6230,6 +8865,7 @@ mod release_coverage_tests {
         "#6397: a language outside a narrowed packs document escaped the pinned release coverage without a refresh"
     )]
     fn a_new_language_under_a_narrowed_packs_document_refreshes_its_coverage() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace_with(&[("A.java", "class A {}\n")]);
         std::fs::create_dir_all(root.join(".bifrost")).unwrap();
         std::fs::write(
@@ -6276,6 +8912,7 @@ mod release_coverage_tests {
                     config: None,
                     ecosystems: Vec::new(),
                     failure: None,
+                    jdk_alias_outcomes: None,
                     overlay: SemanticModelOverlayStatus::NoModels,
                     pending_acquisitions: Vec::new(),
                     shipped_pack_acquisition_pending: None,
@@ -6334,7 +8971,11 @@ mod pack_input_change_tests {
     )]
     fn malformed_packs_document_does_not_block_source_updates() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap().normalize();
+        let _environment =
+            crate::test_ignore_home::IsolatedIgnoreHome::in_dir(&temp.path().join("home"));
+        let root = temp.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap().normalize();
         std::fs::write(root.join("app.ts"), "export const value = 1;\n").unwrap();
         let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
         std::fs::create_dir_all(root.join(".bifrost")).unwrap();
@@ -6360,8 +9001,14 @@ mod pack_input_change_tests {
         }
     }
 
-    fn mixed_dependency_workspace() -> (tempfile::TempDir, PathBuf) {
+    fn mixed_dependency_workspace() -> (
+        tempfile::TempDir,
+        PathBuf,
+        crate::test_ignore_home::IsolatedIgnoreHome,
+    ) {
         let temp = tempfile::tempdir().unwrap();
+        let environment =
+            crate::test_ignore_home::IsolatedIgnoreHome::in_dir(&temp.path().join("home"));
         let root = temp.path().join("workspace");
         std::fs::create_dir_all(root.join("src")).unwrap();
         let root = root.canonicalize().unwrap().normalize();
@@ -6374,7 +9021,7 @@ mod pack_input_change_tests {
             r#"{"name":"example","version":"1.0.0"}"#,
         )
         .unwrap();
-        (temp, root)
+        (temp, root, environment)
     }
 
     fn write_cargo_version(root: &Path, version: &str) {
@@ -6425,7 +9072,7 @@ mod pack_input_change_tests {
         "#9840: a refresh scoped to one ecosystem must not erase its siblings"
     )]
     fn cargo_refresh_carries_npm() {
-        let (_temp, root) = mixed_dependency_workspace();
+        let (_temp, root, _environment) = mixed_dependency_workspace();
         brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
         let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
         let npm = dependency_proof(&service, Language::TypeScript);
@@ -6452,7 +9099,7 @@ mod pack_input_change_tests {
         "#14051: unrelated source membership invalidated npm discovery"
     )]
     fn cargo_refresh_carries_npm_across_rust_membership() {
-        let (_temp, root) = mixed_dependency_workspace();
+        let (_temp, root, _environment) = mixed_dependency_workspace();
         brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
         let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
         let npm = dependency_proof(&service, Language::TypeScript);
@@ -6487,7 +9134,7 @@ mod pack_input_change_tests {
         "#14051: npm membership beneath Rust directories must invalidate scoped discovery"
     )]
     fn npm_membership_changes_replace_dependency_proof() {
-        let (_temp, root) = mixed_dependency_workspace();
+        let (_temp, root, _environment) = mixed_dependency_workspace();
         std::fs::write(
             root.join("package.json"),
             r#"{"name":"example","workspaces":["src/*"]}"#,
@@ -6558,7 +9205,11 @@ mod pack_input_change_tests {
     #[test]
     fn unrelated_edit_carries_ecosystems_without_worker() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap().normalize();
+        let _environment =
+            crate::test_ignore_home::IsolatedIgnoreHome::in_dir(&temp.path().join("home"));
+        let root = temp.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap().normalize();
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/lib.rs"), "pub fn value() -> i32 { 1 }\n").unwrap();
         std::fs::write(
@@ -6606,18 +9257,23 @@ mod pack_input_change_tests {
     #[test]
     fn superseded_scoped_stage_cannot_replace_current_snapshot() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap().normalize();
+        let _environment =
+            crate::test_ignore_home::IsolatedIgnoreHome::in_dir(&temp.path().join("home"));
+        let root = temp.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap().normalize();
         std::fs::write(root.join("app.ts"), "export const value = 1;\n").unwrap();
         let service = SearchToolsService::new_manual_ephemeral(root).unwrap();
         let mut guard = service.session.write().unwrap();
         let session = guard.as_mut().unwrap();
         let obsolete = Arc::clone(&session.snapshot);
         let current = Arc::new(obsolete.as_ref().clone());
-        session.snapshot = Arc::clone(&current);
+        session.publish(Arc::clone(&current), None).unwrap();
         let warm = Arc::new(SemanticPackWarm::settled(None));
-        *warm.installed_snapshot.lock().unwrap() = Some((Arc::downgrade(&obsolete), obsolete));
+        *warm.installed_snapshot.lock().unwrap() =
+            Some((Arc::downgrade(&obsolete), obsolete, None));
         session.semantic_packs = Arc::clone(&warm);
-        session.settle_pack_stage(&warm);
+        session.settle_pack_stage(&warm).unwrap();
         assert!(Arc::ptr_eq(&session.snapshot, &current));
     }
 
@@ -6626,7 +9282,7 @@ mod pack_input_change_tests {
         "#14051: real npm edits batched with unrelated Rust membership must replace discovery"
     )]
     fn package_manifest_edit_replaces_dependency_proof() {
-        let (_temp, root) = mixed_dependency_workspace();
+        let (_temp, root, _environment) = mixed_dependency_workspace();
         std::fs::write(
             root.join("app.ts"),
             "import { x } from 'lodash';\nexport { x };\n",
@@ -6716,7 +9372,11 @@ mod pack_input_change_tests {
     #[test]
     fn new_language_refreshes_settled_pack_scope() {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap().normalize();
+        let _environment =
+            crate::test_ignore_home::IsolatedIgnoreHome::in_dir(&temp.path().join("home"));
+        let root = temp.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap().normalize();
         std::fs::write(root.join("app.js"), "const value = 1;\n").unwrap();
         let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
         let ecosystems = || {
@@ -6817,6 +9477,464 @@ mod pack_input_change_tests {
     }
 }
 
+/// Deterministic test barrier after activation publishes a candidate and
+/// before background settlement can install it. The waiter holds no session
+/// or phase lock, and closing the session interrupts the barrier.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[derive(Default)]
+pub struct PackSettlementHold {
+    state: Mutex<(bool, bool)>,
+    changed: Condvar,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl PackSettlementHold {
+    fn park(&self, stopping: &AtomicBool) {
+        let mut state = self.state.lock().expect("pack settlement hold poisoned");
+        state.0 = true;
+        self.changed.notify_all();
+        while !state.1 && !stopping.load(Ordering::Acquire) {
+            state = self
+                .changed
+                .wait_timeout(state, Duration::from_millis(10))
+                .expect("pack settlement hold poisoned")
+                .0;
+        }
+    }
+
+    pub fn wait_until_parked(&self) {
+        let state = self.state.lock().expect("pack settlement hold poisoned");
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, Duration::from_secs(180), |state| !state.0)
+            .expect("pack settlement hold poisoned");
+        assert!(
+            state.0,
+            "background pack settlement did not reach the test barrier"
+        );
+    }
+
+    pub fn release(&self) {
+        self.state.lock().expect("pack settlement hold poisoned").1 = true;
+        self.changed.notify_all();
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl SearchToolsService {
+    #[doc(hidden)]
+    pub fn hold_next_pack_settlement_for_test(&self) -> Arc<PackSettlementHold> {
+        let guard = self.session.read().expect("session lock poisoned");
+        let warm = &guard.as_ref().expect("a live session").semantic_packs;
+        let hold = Arc::new(PackSettlementHold::default());
+        let previous = warm
+            .settlement_hold
+            .lock()
+            .expect("pack settlement hold poisoned")
+            .replace(Arc::clone(&hold));
+        assert!(previous.is_none(), "only one settlement hold per warm");
+        hold
+    }
+}
+
+enum PackInstallFailure {
+    Retryable(SearchToolsServiceError),
+    StaleSource(SearchToolsServiceError),
+    Panicked(SearchToolsServiceError),
+}
+
+impl PackInstallFailure {
+    fn error(&self) -> &SearchToolsServiceError {
+        match self {
+            Self::Retryable(error) | Self::StaleSource(error) | Self::Panicked(error) => error,
+        }
+    }
+}
+
+/// The warm worker signals publication and exit without ever taking the
+/// session lock. This dispatcher can settle a poll-only client's session.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PackSettlerPoint {
+    BeforePendingCheck,
+    WriteLocked,
+    Idle,
+    WriteLockedOrIdle,
+}
+
+#[cfg(test)]
+struct PackSettlerHook {
+    point: PackSettlerPoint,
+    entered: std::sync::mpsc::Sender<PackSettlerPoint>,
+    released: std::sync::mpsc::Receiver<()>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct PackSettlerProbe {
+    hook: Mutex<Option<PackSettlerHook>>,
+    writes: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+impl PackSettlerProbe {
+    fn arm(
+        &self,
+        point: PackSettlerPoint,
+    ) -> (
+        std::sync::mpsc::Receiver<PackSettlerPoint>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered, acquired) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let mut hook = self.hook.lock().unwrap();
+        assert!(hook.is_none());
+        *hook = Some(PackSettlerHook {
+            point,
+            entered,
+            released,
+        });
+        (acquired, release)
+    }
+
+    fn observe(&self, point: PackSettlerPoint) {
+        if point == PackSettlerPoint::WriteLocked {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+        }
+        let hook = self.hook.lock().unwrap().take_if(|hook| {
+            hook.point == point
+                || (hook.point == PackSettlerPoint::WriteLockedOrIdle
+                    && matches!(
+                        point,
+                        PackSettlerPoint::WriteLocked | PackSettlerPoint::Idle
+                    ))
+        });
+        if let Some(hook) = hook
+            && hook.entered.send(point).is_ok()
+        {
+            match hook.released.recv_timeout(PACK_WARM_TEST_HANG_GUARD) {
+                Ok(()) | Err(_) => {}
+            }
+        }
+    }
+
+    fn writes(&self) -> usize {
+        self.writes.load(Ordering::Relaxed)
+    }
+}
+
+struct PackSettlementSignal {
+    pending: AtomicBool,
+    wake: std::sync::mpsc::SyncSender<()>,
+}
+
+impl PackSettlementSignal {
+    fn enqueue(&self) {
+        self.pending.store(true, Ordering::Release);
+        self.wake_only();
+    }
+
+    fn is_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    fn clear_pending(&self) {
+        self.pending.store(false, Ordering::Release);
+    }
+
+    fn wake_only(&self) {
+        // A full channel already guarantees a wake.
+        match self.wake.try_send(()) {
+            Ok(())
+            | Err(std::sync::mpsc::TrySendError::Full(()))
+            | Err(std::sync::mpsc::TrySendError::Disconnected(())) => {}
+        }
+    }
+}
+
+struct PackSettler {
+    #[cfg(test)]
+    probe: Arc<PackSettlerProbe>,
+    signal: Arc<PackSettlementSignal>,
+    stopping: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for PackSettler {
+    fn drop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        self.signal.wake_only();
+        if let Some(worker) = self.worker.take()
+            // If this thread released the last strong session handle, it is
+            // already unwinding its own loop and cannot join itself.
+            && worker.thread().id() != std::thread::current().id()
+            && let Err(panic) = worker.join()
+        {
+            eprintln!(
+                "{}",
+                reported_panic("semantic-pack settlement thread", panic)
+            );
+        }
+    }
+}
+
+impl WorkspaceSession {
+    fn install_pack_settler(&mut self, shared: &Arc<RwLock<Option<Self>>>) {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let shared = Arc::downgrade(shared);
+        let document_root = Arc::downgrade(&self.document_root);
+        let signal = Arc::new(PackSettlementSignal {
+            pending: AtomicBool::new(false),
+            wake: sender,
+        });
+        let worker_signal = Arc::clone(&signal);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&stopping);
+        #[cfg(test)]
+        let probe = Arc::new(PackSettlerProbe::default());
+        #[cfg(test)]
+        let worker_probe = Arc::clone(&probe);
+        let worker = std::thread::Builder::new()
+            .name("bifrost-pack-settlement".into())
+            .spawn(move || {
+                let mut retry = false;
+                loop {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    // A poll-only client has no query to trigger a transient
+                    // lease-write retry. Idle sessions wait without a timer.
+                    if retry {
+                        if matches!(
+                            receiver.recv_timeout(Duration::from_secs(1)),
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                        ) {
+                            return;
+                        }
+                    } else if receiver.recv().is_err() {
+                        return;
+                    }
+                    retry = false;
+                    loop {
+                        if stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        #[cfg(test)]
+                        worker_probe.observe(PackSettlerPoint::BeforePendingCheck);
+                        if !worker_signal.is_pending() {
+                            break;
+                        }
+                        let Some(shared) = shared.upgrade() else {
+                            return;
+                        };
+                        let mut guard = match shared.try_write() {
+                            Ok(guard) => guard,
+                            Err(std::sync::TryLockError::WouldBlock) => {
+                                // Never block behind session teardown, which joins us.
+                                std::thread::sleep(Duration::from_millis(10));
+                                continue;
+                            }
+                            Err(std::sync::TryLockError::Poisoned(_)) => {
+                                eprintln!("semantic-pack settlement: session lock poisoned");
+                                return;
+                            }
+                        };
+                        #[cfg(test)]
+                        worker_probe.observe(PackSettlerPoint::WriteLocked);
+                        if !worker_signal.is_pending() {
+                            break;
+                        }
+                        let Some(session) = guard.as_mut() else {
+                            return;
+                        };
+                        if !document_root.ptr_eq(&Arc::downgrade(&session.document_root)) {
+                            return;
+                        }
+                        let warm = Arc::clone(&session.semantic_packs);
+                        #[cfg(any(test, feature = "test-support"))]
+                        if let Some(hold) = warm
+                            .settlement_hold
+                            .lock()
+                            .expect("pack settlement hold poisoned")
+                            .take_if(|_| {
+                                warm.installed_snapshot
+                                    .lock()
+                                    .expect("semantic-pack snapshot mutex poisoned")
+                                    .is_some()
+                            })
+                        {
+                            drop(guard);
+                            drop(shared);
+                            hold.park(&stop);
+                            continue;
+                        }
+                        // Catch while the exclusive guard remains alive, so a
+                        // failed settlement cannot poison the session lock.
+                        let was_retryable = matches!(
+                            session.pack_install_failure,
+                            Some(PackInstallFailure::Retryable(_))
+                        );
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                session.settle_pack_stage(&warm)
+                            }));
+                        match outcome {
+                            Ok(Ok(())) => {
+                                retry = false;
+                                break;
+                            }
+                            Ok(Err(error)) => {
+                                retry = matches!(
+                                    session.pack_install_failure,
+                                    Some(PackInstallFailure::Retryable(_))
+                                );
+                                if retry {
+                                    // Synchronization re-enqueued this candidate. Consume
+                                    // that token here so persistent failures keep the backoff.
+                                    match receiver.try_recv() {
+                                        Ok(()) | Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                                    }
+                                }
+                                if !was_retryable {
+                                    tracing::warn!(%error, "semantic-pack settlement refused");
+                                }
+                            }
+                            Err(panic) => {
+                                let error =
+                                    reported_panic("semantic-pack settlement thread", panic);
+                                eprintln!("{error}");
+                                session.pack_install_failure = Some(PackInstallFailure::Panicked(
+                                    SearchToolsServiceError::internal(error.to_string()),
+                                ));
+                                worker_signal.clear_pending();
+                                return;
+                            }
+                        }
+                        break;
+                    }
+                    #[cfg(test)]
+                    worker_probe.observe(PackSettlerPoint::Idle);
+                }
+            });
+        match worker {
+            Ok(worker) => {
+                self.pack_settler = Some(PackSettler {
+                    #[cfg(test)]
+                    probe,
+                    signal,
+                    stopping,
+                    worker: Some(worker),
+                });
+                self.attach_pack_settler();
+            }
+            Err(error) => {
+                let error = SearchToolsServiceError::internal(format!(
+                    "Failed to spawn semantic-pack settlement thread: {error}"
+                ));
+                eprintln!("{error}");
+                self.pack_install_failure = Some(PackInstallFailure::Retryable(error));
+            }
+        }
+    }
+
+    fn attach_pack_settler(&self) {
+        let Some(settler) = &self.pack_settler else {
+            return;
+        };
+        #[cfg(test)]
+        if self
+            .semantic_packs
+            .hold
+            .as_ref()
+            .is_some_and(|hold| !hold.settle_in_background)
+        {
+            if !matches!(
+                self.pack_install_failure,
+                Some(PackInstallFailure::Retryable(_))
+            ) {
+                settler.signal.clear_pending();
+            }
+            return;
+        }
+        self.semantic_packs
+            .settlement
+            .lock()
+            .expect("pack settlement link poisoned")
+            .signal = Arc::downgrade(&settler.signal);
+        // The worker may have published before the service attached the signal.
+        self.sync_pack_settler_pending();
+    }
+
+    fn sync_pack_settler_pending(&self) {
+        if matches!(
+            self.pack_install_failure,
+            Some(PackInstallFailure::Panicked(_))
+        ) {
+            if let Some(settler) = &self.pack_settler {
+                settler.signal.clear_pending();
+            }
+            return;
+        }
+        if self.refresh != PackRefresh::Idle {
+            // While a deferred refresh awaits worker exit, superseded candidates
+            // cannot be installed; avoid locking `installed_snapshot` (which may
+            // be poisoned after an unwind or contended by publication).
+            self.sync_pack_settler_pending_with_installed(false);
+            return;
+        }
+        let installed = self.semantic_packs.installed_snapshot.lock().ok();
+        self.sync_pack_settler_pending_with_installed(
+            installed.as_deref().is_some_and(Option::is_some),
+        );
+    }
+
+    fn sync_pack_settler_pending_with_installed(&self, has_installed: bool) {
+        let warm_ready = self.semantic_packs.is_ready();
+        let mut link = self
+            .semantic_packs
+            .settlement
+            .lock()
+            .expect("pack settlement link poisoned");
+        link.candidate_pending = has_installed && warm_ready;
+        link.awaiting_exit_for_refresh = self.refresh != PackRefresh::Idle;
+        link.awaiting_terminal_for_recovery = self.recovering_pack_install;
+        if let Some(settler) = &self.pack_settler {
+            if matches!(
+                self.pack_install_failure,
+                Some(PackInstallFailure::StaleSource(_) | PackInstallFailure::Panicked(_))
+            ) {
+                settler.signal.clear_pending();
+            } else if matches!(
+                self.pack_install_failure,
+                Some(PackInstallFailure::Retryable(_))
+            ) {
+                settler.signal.enqueue();
+            } else if !link.has_work() || link.signal.upgrade().is_none() {
+                // A held test warm can opt out of background settlement.
+                settler.signal.clear_pending();
+            } else {
+                settler.signal.enqueue();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+enum JvmRefreshPoint {
+    WriteLocked,
+    WaitingForWorkerExit,
+    Finished,
+}
+
+#[cfg(test)]
+thread_local! {
+    static JVM_REFRESH_PROBE: std::cell::Cell<Option<std::sync::mpsc::Sender<JvmRefreshPoint>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Like the semantic-pack worker, this dispatcher runs on a named thread.
 /// The bounded channel keeps request callbacks free of workspace locks.
 fn install_toolchain_wake(
@@ -6828,12 +9946,39 @@ fn install_toolchain_wake(
     };
     let records = Arc::downgrade(&store.toolchain_verifications());
     let callback_records = records.clone();
+    if let Some(pending) = &session.hosted_jvm_refresh {
+        // The hosted resident server refreshes in its next foreground writer
+        // (#15007). Verification keeps refusing as stale until then; a retired
+        // session's signal has no writer left, so it releases the coalescing.
+        let pending = Arc::downgrade(pending);
+        store
+            .toolchain_verifications()
+            .set_refresh_callback(Arc::new(move || match pending.upgrade() {
+                Some(pending) => pending.store(true, Ordering::Release),
+                None => {
+                    if let Some(records) = callback_records.upgrade() {
+                        records.refresh_finished();
+                    }
+                }
+            }));
+        return;
+    }
     let document_root = Arc::downgrade(&session.document_root);
     let shared = Arc::downgrade(shared);
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    #[cfg(test)]
+    let probe = JVM_REFRESH_PROBE.take();
     let worker = std::thread::Builder::new()
         .name("bifrost-jvm-refresh".into())
         .spawn(move || {
+            #[cfg(test)]
+            let observe = |point| {
+                if let Some(probe) = &probe {
+                    match probe.send(point) {
+                        Ok(()) | Err(_) => {}
+                    }
+                }
+            };
             loop {
                 match receiver.recv_timeout(Duration::from_millis(100)) {
                     Ok(()) => {}
@@ -6845,25 +9990,33 @@ fn install_toolchain_wake(
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
+                if document_root.strong_count() == 0 {
+                    break;
+                }
                 let Some(records) = records.upgrade() else {
                     break;
                 };
-                struct Finished(
-                    Arc<brokk_bifrost_core::analyzer::external_selection::ToolchainVerifications>,
-                );
+                struct Finished(Option<Arc<ToolchainVerifications>>);
                 impl Drop for Finished {
                     fn drop(&mut self) {
-                        self.0.refresh_finished();
+                        if let Some(records) = self.0.take() {
+                            records.refresh_completed(|_| JdkAliasRefreshOutcome::ActivationFailed);
+                        }
                     }
                 }
-                let _finished = Finished(Arc::clone(&records));
+                let mut finished = Finished(Some(Arc::clone(&records)));
                 let mut started = false;
                 loop {
+                    if document_root.strong_count() == 0 {
+                        break;
+                    }
                     let Some(shared) = shared.upgrade() else {
                         break;
                     };
-                    {
+                    let wait_exit = {
                         let mut guard = shared.write().expect("session lock poisoned");
+                        #[cfg(test)]
+                        observe(JvmRefreshPoint::WriteLocked);
                         let Some(session) = guard.as_mut() else { break };
                         if !document_root.ptr_eq(&Arc::downgrade(&session.document_root))
                             || !session.snapshot.store().is_some_and(|store| {
@@ -6873,24 +10026,51 @@ fn install_toolchain_wake(
                             break;
                         }
                         if !started {
+                            records.refresh_started();
                             session.refresh_dependency_ecosystems(&[
                                 crate::analyzer::DependencyPackEcosystem::Jvm,
                             ]);
                             started = true;
                         }
                         let warm = Arc::clone(&session.semantic_packs);
-                        if warm.reap_finished_worker() {
-                            session.settle_pack_stage(&warm);
-                            if session.refresh == PackRefresh::Idle
-                                && session.semantic_packs.reap_finished_worker()
-                            {
+                        if !warm.reap_finished_worker() {
+                            Some(Arc::clone(&warm.worker_exit))
+                        } else {
+                            if let Err(error) = session.settle_pack_stage(&warm) {
+                                // Keep the candidate for the next install attempt.
+                                eprintln!(
+                                    "toolchain pack refresh could not install its snapshot: {error}"
+                                );
+                                finished.0 = None;
+                                records.refresh_completed(|_| {
+                                    JdkAliasRefreshOutcome::SnapshotInstallFailed
+                                });
                                 break;
                             }
+                            let next_warm = Arc::clone(&session.semantic_packs);
+                            if !next_warm.reap_finished_worker() {
+                                Some(Arc::clone(&next_warm.worker_exit))
+                            } else if session.refresh == PackRefresh::Idle
+                                && Arc::ptr_eq(&warm, &next_warm)
+                            {
+                                finished.0 = None;
+                                session.complete_jdk_alias_refresh(&records);
+                                break;
+                            } else {
+                                None
+                            }
                         }
-                    }
+                    };
                     drop(shared);
-                    std::thread::sleep(Duration::from_millis(10));
+                    if let Some(wait_exit) = wait_exit {
+                        #[cfg(test)]
+                        observe(JvmRefreshPoint::WaitingForWorkerExit);
+                        wait_exit.wait();
+                    }
                 }
+                drop(finished);
+                #[cfg(test)]
+                observe(JvmRefreshPoint::Finished);
             }
         });
     match worker {
@@ -7008,6 +10188,7 @@ impl WorkspaceLifetime {
 }
 
 enum RetiredWorkspaceWork {
+    // Boxed: a session is several hundred bytes, and retirement is rare.
     Session(Box<WorkspaceSession>),
     Build(PendingWorkspaceBuild),
 }
@@ -7169,11 +10350,12 @@ impl WorkspaceSession {
 
 impl Drop for WorkspaceSession {
     fn drop(&mut self) {
+        drop(self.pack_settler.take());
         if let Some(store) = self.snapshot.store() {
             store
                 .toolchain_verifications()
                 .set_refresh_callback(Arc::new(|| {}));
-            store.toolchain_verifications().refresh_finished();
+            store.toolchain_verifications().abandon_refresh();
         }
         // The warmer owns the snapshot while its thread runs. Wait for it
         // before the session drops the project and its SQLite connections.
@@ -7405,8 +10587,36 @@ fn decode_run_policy_arguments(
         }
         options = options.with_range(PolicyRangeRequest::DiffBase);
     }
+    let selected_roots = match params.selected_roots {
+        Some(raw_roots) => {
+            if params.sources.is_some() {
+                return Err(SearchToolsServiceError::invalid_params(
+                    "run_policy selected_roots cannot be combined with sources",
+                ));
+            }
+            if params.diff_scoped {
+                return Err(SearchToolsServiceError::invalid_params(
+                    "run_policy selected_roots cannot be combined with diff_scoped",
+                ));
+            }
+            if options.diff_base().is_some() {
+                return Err(SearchToolsServiceError::invalid_params(
+                    "run_policy selected_roots cannot be combined with diff_base",
+                ));
+            }
+            let mut normalized = BTreeSet::new();
+            for raw in raw_roots {
+                let path = crate::scoped_project::normalize_resident_selected_root_syntax(&raw)
+                    .map_err(SearchToolsServiceError::invalid_params)?;
+                normalized.insert(path);
+            }
+            Some(normalized.into_iter().collect::<Vec<_>>())
+        }
+        None => None,
+    };
     Ok(DecodedRunPolicy {
-        sources: params.sources,
+        sources: params.sources.unwrap_or_default(),
+        selected_roots,
         inline_suppression_prefix: params.inline_suppression_prefix,
         policy_inputs,
         selected_policy_ids,
@@ -8485,7 +11695,7 @@ impl SearchToolsService {
                 if error.is_stale_analyzer_generation()
                     && !cancellation.is_some_and(CancellationToken::is_cancelled) =>
             {
-                self.reload_stale_workspace_snapshot(workspace_generation)?;
+                self.reload_stale_workspace_snapshot(workspace_generation, name, error.code)?;
                 self.call_tool_output_with_transport_queue_wait_inner(
                     name,
                     retry_arguments,
@@ -8494,6 +11704,7 @@ impl SearchToolsService {
                     transport_timings,
                     None,
                 )
+                .map_err(|error| self.finish_stale_workspace_retry(error))
             }
             result => result,
         };
@@ -8530,7 +11741,7 @@ impl SearchToolsService {
                 if error.is_stale_analyzer_generation()
                     && !cancellation.is_some_and(CancellationToken::is_cancelled) =>
             {
-                self.reload_stale_workspace_snapshot(workspace_generation)?;
+                self.reload_stale_workspace_snapshot(workspace_generation, name, error.code)?;
                 let retry_preflight = if name == "run_policy" {
                     match self.preflight_run_policy(&retry_arguments)? {
                         RunPolicyPreflight::Valid(preflight) => Some(preflight),
@@ -8547,6 +11758,7 @@ impl SearchToolsService {
                     transport_timings,
                     retry_preflight,
                 )
+                .map_err(|error| self.finish_stale_workspace_retry(error))
             }
             result => result,
         };
@@ -8568,6 +11780,9 @@ impl SearchToolsService {
         match name {
             "refresh" => return self.handle_refresh(arguments),
             "update_paths" => return self.handle_update_paths(arguments, cancellation),
+            "update_to_revision" => {
+                return self.handle_update_to_revision(arguments, cancellation);
+            }
             "activate_workspace" => return self.handle_activate_workspace(arguments),
             "get_active_workspace" => return self.handle_get_active_workspace(arguments),
             _ => {}
@@ -9560,6 +12775,8 @@ impl SearchToolsService {
         host: Arc<HostActivationContext>,
     ) -> Result<Self, String> {
         let (canonical, file_listing) = canonical_root_and_listing_cache(root, update_strategy)?;
+        // One-shot sessions call new_synchronous directly and never capture:
+        // they exit after one call and cannot serve update_to_revision.
         Self::new_synchronous(
             canonical,
             file_listing,
@@ -9567,6 +12784,20 @@ impl SearchToolsService {
             watcher_starter,
             host,
         )
+        .map(Self::with_captured_revision)
+    }
+
+    /// Capture the revision of the session a synchronous constructor built.
+    fn with_captured_revision(self) -> Self {
+        if let Some(session) = self
+            .session
+            .write()
+            .expect("session lock poisoned")
+            .as_mut()
+        {
+            session.capture_build_revision();
+        }
+        self
     }
 
     /// Build a persisted workspace and its session synchronously. The listing
@@ -9725,17 +12956,19 @@ impl SearchToolsService {
         )
     }
 
-    fn session_with_toolchain_wake(
+    fn session_with_background_workers(
         session: Option<WorkspaceSession>,
     ) -> Arc<RwLock<Option<WorkspaceSession>>> {
         let shared = Arc::new(RwLock::new(session));
-        if let Some(session) = shared.read().expect("session lock poisoned").as_ref() {
+        if let Some(session) = shared.write().expect("session lock poisoned").as_mut() {
+            session.install_pack_settler(&shared);
             install_toolchain_wake(&shared, session);
         }
         shared
     }
 
-    fn install_toolchain_wake(&self, session: &WorkspaceSession) {
+    fn install_session_background_workers(&self, session: &mut WorkspaceSession) {
+        session.install_pack_settler(&self.session);
         install_toolchain_wake(&self.session, session);
     }
 
@@ -9769,7 +13002,7 @@ impl SearchToolsService {
             retention_budget: budget,
             host_activation: host,
             phase: Mutex::new(phase),
-            session: Self::session_with_toolchain_wake(session),
+            session: Self::session_with_background_workers(session),
             retired_sessions: Mutex::new(Default::default()),
             lifetimes,
             workspace_generation: AtomicU64::new(1),
@@ -9780,6 +13013,7 @@ impl SearchToolsService {
             build_progress: Arc::new(Default::default()),
             update_strategy,
             startup_index_warm: StartupIndexWarm::OnDemand,
+            hosted_resident: brokk_bifrost_core::hosted_resident::enabled(),
             watcher_starter,
             diff_snapshot_object_dir: None,
             diff_scoring: DiffScoringSession::default(),
@@ -9788,6 +13022,10 @@ impl SearchToolsService {
             semantic_model_runtime_limits: SemanticModelRuntimeLimits::default(),
             #[cfg(test)]
             snapshot_acquisition_observer: Mutex::new(None),
+            #[cfg(test)]
+            update_paths_prefix_universe_builds: AtomicU64::new(0),
+            #[cfg(test)]
+            update_paths_full_refreshes: AtomicU64::new(0),
         }
     }
 
@@ -9883,6 +13121,7 @@ impl SearchToolsService {
             build_progress: Arc::new(Default::default()),
             update_strategy,
             startup_index_warm: StartupIndexWarm::AtStartup,
+            hosted_resident: brokk_bifrost_core::hosted_resident::enabled(),
             watcher_starter: production_watcher_starter(),
             diff_snapshot_object_dir: None,
             diff_scoring: DiffScoringSession::default(),
@@ -9891,6 +13130,10 @@ impl SearchToolsService {
             semantic_model_runtime_limits: SemanticModelRuntimeLimits::default(),
             #[cfg(test)]
             snapshot_acquisition_observer: Mutex::new(None),
+            #[cfg(test)]
+            update_paths_prefix_universe_builds: AtomicU64::new(0),
+            #[cfg(test)]
+            update_paths_full_refreshes: AtomicU64::new(0),
         }
     }
 
@@ -10162,7 +13405,14 @@ impl SearchToolsService {
             .as_ref()
             .map(|observation| observation.cancellation.clone());
         let update_strategy = self.update_strategy;
-        let startup_index_warm = self.startup_index_warm;
+        let hosted_resident = self.hosted_resident;
+        // The hosted resident server runs the usage warm before readiness
+        // instead of on a background thread (#15007).
+        let startup_index_warm = if hosted_resident {
+            StartupIndexWarm::OnDemand
+        } else {
+            self.startup_index_warm
+        };
         let watcher_starter = Arc::clone(&self.watcher_starter);
         let budget = self.retention_budget.clone();
         let host = Arc::clone(&self.host_activation);
@@ -10195,8 +13445,24 @@ impl SearchToolsService {
                         update_strategy,
                         startup_index_warm,
                         &watcher_starter,
+                        observation.as_ref(),
                     )?;
+                    session.capture_build_revision();
                     session.lifetime = Some(Arc::clone(&lifetime));
+                    if hosted_resident && !lifetime.retiring.load(Ordering::Acquire) {
+                        // Readiness waits for the whole activation, including
+                        // dependency discovery and its context publications,
+                        // and for the warms that publish answer inputs. The
+                        // transport answers workspace_not_ready meanwhile.
+                        lifetime.set_phase("activating semantic packs");
+                        session
+                            .prepare_for_hosted_serving(
+                                observation
+                                    .as_ref()
+                                    .map(|observation| &observation.cancellation),
+                            )
+                            .map_err(|error| error.to_string())?;
+                    }
                     if lifetime.retiring.load(Ordering::Acquire) {
                         session.cancel_warms();
                     }
@@ -10442,7 +13708,7 @@ impl SearchToolsService {
                 );
                 debug_assert!(session.is_none());
                 built_session.lifetime = bound.lifetime.clone();
-                self.install_toolchain_wake(&built_session);
+                self.install_session_background_workers(&mut built_session);
                 *session = Some(built_session);
                 Some(Ok(()))
             }
@@ -10591,24 +13857,72 @@ impl SearchToolsService {
         )
     }
 
+    fn finish_stale_workspace_retry(
+        &self,
+        mut error: SearchToolsServiceError,
+    ) -> SearchToolsServiceError {
+        if self.update_strategy == UpdateStrategy::Manual && error.is_stale_analyzer_generation() {
+            if error.code == SearchToolsServiceErrorCode::SnapshotInstallRefused {
+                error.retryable_stale_generation = false;
+            } else {
+                return Self::manual_snapshot_refresh_required();
+            }
+        }
+        error
+    }
+
+    fn manual_snapshot_refresh_required() -> SearchToolsServiceError {
+        SearchToolsServiceError {
+            code: SearchToolsServiceErrorCode::SnapshotInstallRefused,
+            message: "The manual workspace's analyzer snapshot is stale; explicitly refresh the workspace"
+                .to_owned(),
+            workspace_incomplete: None,
+            retryable_stale_generation: false,
+        }
+    }
+
     /// Replace a session whose persisted language generations were advanced
     /// by another analyzer process (for example, while a client switched
-    /// branches). Incremental updates retain the snapshot's captured
-    /// generations, so they cannot repair this condition; a fresh persisted
-    /// build must capture the store's current immutable generation map.
+    /// branches). A fresh persisted build captures the new generation map.
+    /// In a manual session only an explicit refresh can rebuild from disk.
     fn reload_stale_workspace_snapshot(
         &self,
         expected_workspace_generation: u64,
+        tool_name: &str,
+        refusal_code: SearchToolsServiceErrorCode,
     ) -> Result<(), SearchToolsServiceError> {
-        let (root, file_listing) = self.bound_root_and_listing()?;
-        if let Some(file_listing) = &file_listing {
-            file_listing.invalidate();
+        if refusal_code == SearchToolsServiceErrorCode::SnapshotInstallRefused {
+            // An immutable candidate refusal retries the same operation.
+            // It does not establish that the installed session needs a reload.
+            return Ok(());
         }
+        if self.hosted_resident {
+            return Err(SearchToolsServiceError::workspace_generation_stale(
+                "the analyzer generation this read selected was replaced in the store",
+            ));
+        }
+        let (root, file_listing) = self.bound_root_and_listing()?;
         let mut session_guard = self.write_session()?;
         if self.workspace_generation() != expected_workspace_generation {
             return Ok(());
         }
-        session_guard.as_ref().ok_or_else(Self::closed_error)?;
+        let session = session_guard.as_ref().ok_or_else(Self::closed_error)?;
+        if self.update_strategy == UpdateStrategy::Manual {
+            if matches!(tool_name, "refresh" | "update_paths")
+                || (!session.pack_candidate_lost_generation
+                    && (session.uninstalled_pack_snapshot_matches_source() == Some(true)
+                        || (!session.pending_changes.files.is_empty()
+                            && !session.pending_changes.requires_full_refresh)))
+            {
+                // The retried tool owns its source boundary. A query may
+                // settle existing exact work once against the pinned source.
+                return Ok(());
+            }
+            return Err(Self::manual_snapshot_refresh_required());
+        }
+        if let Some(file_listing) = &file_listing {
+            file_listing.invalidate();
+        }
         let (project, workspace) = build_persisted_workspace_with_budget(
             root,
             file_listing,
@@ -10633,6 +13947,7 @@ impl SearchToolsService {
                 "Failed to assemble workspace after stale analyzer generation: {error}"
             ))
         })?;
+        new_session.capture_build_revision();
         new_session.lifetime = session_guard
             .as_ref()
             .and_then(|session| session.lifetime.clone());
@@ -10642,35 +13957,75 @@ impl SearchToolsService {
             .ok_or_else(Self::closed_error)?;
         drop(session_guard);
         drop(old_session);
-        if let Some(session) = self.session.read().expect("session lock poisoned").as_ref() {
-            self.install_toolchain_wake(session);
+        if let Some(session) = self
+            .session
+            .write()
+            .expect("session lock poisoned")
+            .as_mut()
+        {
+            self.install_session_background_workers(session);
         }
         Ok(())
+    }
+
+    /// Read the last background GC pass from the open workspace's store.
+    pub fn cache_gc_report(
+        &self,
+    ) -> Result<Option<crate::cache_gc::GcOutcome>, SearchToolsServiceError> {
+        self.ensure_ready()?;
+        let guard = self
+            .session
+            .read()
+            .map_err(|_| SearchToolsServiceError::internal("workspace session lock poisoned"))?;
+        let session = guard.as_ref().ok_or_else(Self::closed_error)?;
+        Ok(session
+            .snapshot
+            .store()
+            .and_then(|store| store.last_background_gc()))
     }
 
     /// Run a forced git-reachability GC on the analyzer cache
     /// and block until it completes. The session lock is released before blocking.
     pub fn request_cache_gc(&self) -> Result<(), SearchToolsServiceError> {
         self.ensure_ready()?;
-        let (root, db_path) = {
+        let (root, store) = {
             let guard = self.session.read().map_err(|_| {
                 SearchToolsServiceError::internal("workspace session lock poisoned")
             })?;
             let session = guard.as_ref().ok_or_else(Self::closed_error)?;
-            let db_path = session.snapshot.persisted_store_path().ok_or_else(|| {
-                SearchToolsServiceError::invalid_params("cache GC requires a persisted workspace")
-            })?;
+            let store = session
+                .snapshot
+                .store()
+                .filter(|store| store.db_path().is_some())
+                .ok_or_else(|| {
+                    SearchToolsServiceError::invalid_params(
+                        "cache GC requires a persisted workspace",
+                    )
+                })?;
             (
                 session.snapshot.analyzer().project().root().to_path_buf(),
-                db_path,
+                Arc::clone(store),
             )
         };
         let repo = crate::gitblob::discover(&root).ok_or_else(|| {
             SearchToolsServiceError::invalid_params("cache GC requires a Git repository")
         })?;
-        crate::cache_gc::force_gc_for_path(&db_path, &repo, &root)
+        crate::cache_gc::force_gc_for_analyzer(&store, &repo, &root)
             .map(|_| ())
-            .map_err(SearchToolsServiceError::internal)
+            .map_err(|error| match error {
+                crate::cache_gc::ForceGcError::Busy => SearchToolsServiceError {
+                    code: SearchToolsServiceErrorCode::CacheGcBusy,
+                    message: error.to_string(),
+                    workspace_incomplete: None,
+                    retryable_stale_generation: false,
+                },
+                error @ crate::cache_gc::ForceGcError::UnrecognizedStoreSchema { .. } => {
+                    SearchToolsServiceError::internal(error.to_string())
+                }
+                crate::cache_gc::ForceGcError::Failed(message) => {
+                    SearchToolsServiceError::internal(message)
+                }
+            })
     }
 
     fn handle_refresh(&self, arguments: Value) -> Result<ToolOutput, SearchToolsServiceError> {
@@ -10680,61 +14035,1482 @@ impl SearchToolsService {
             })?;
             let mut guard = self.write_session()?;
             let session = guard.as_mut().ok_or_else(Self::closed_error)?;
-            // `refresh` promises a from-disk rebuild: drop the cached workspace
-            // listing so `update_all`'s file discovery re-walks the tree and
-            // re-unions the git index instead of reusing a cached listing.
-            session
-                .snapshot
-                .analyzer()
-                .project()
-                .invalidate_cached_file_listing();
-            let observation = self.build_progress.begin(self.workspace_generation());
-            let next = session
-                .snapshot
-                .update_all_with_progress(observation.sink());
-            session.snapshot = Arc::new(next);
-            observation.complete();
-            session.refresh_pack_activation();
-            session.schedule_index_warm();
-            Self::structured_only(refresh_result(session.snapshot.analyzer()))
+            Self::with_pending_watcher_delta(session, |session, _delta| {
+                // `refresh` promises a from-disk rebuild: drop the cached workspace
+                // listing so `update_all`'s file discovery re-walks the tree and
+                // re-unions the git index instead of reusing a cached listing.
+                session
+                    .snapshot
+                    .analyzer()
+                    .project()
+                    .invalidate_cached_file_listing();
+                let observation = self.build_progress.begin(self.workspace_generation());
+                let publication = session
+                    .build_refresh_snapshot(self.update_strategy, &observation)
+                    .map_err(snapshot_pin_error)
+                    .and_then(|next| {
+                        let revision = session
+                            .records_revisions
+                            .then(|| recorded_revision_of(&next))
+                            .flatten();
+                        session.publish(Arc::new(next), revision)
+                    });
+                if let Err(error) = publication {
+                    if self.update_strategy == UpdateStrategy::WatchFiles {
+                        session.pending_changes.requires_full_refresh = true;
+                    }
+                    return Err(error);
+                }
+                session.pack_candidate_lost_generation = false;
+                if Self::snapshot_selection_failure(session).is_none() {
+                    session.pending_changes = Default::default();
+                }
+                observation.complete();
+                session.refresh_pack_activation();
+                if self.hosted_resident {
+                    session.finish_hosted_whole_refresh()?;
+                } else {
+                    session.schedule_index_warm();
+                }
+                Self::structured_only(refresh_result(session.snapshot.analyzer()))
+            })
+            .map(|(value, _failure)| value)
         })
     }
 
-    /// Incrementally re-analyze exactly the given project-relative paths, reusing the
-    /// existing analysis for every other file. Unlike `refresh` (which rebuilds the
-    /// whole project), this is O(changed files) and is how a caller that knows what
-    /// changed (e.g. between two checked-out revisions) drives updates cheaply.
+    /// Fence at least the named edits without declaring the delta exhaustive.
+    /// Watcher delivery and receipt validation remain independent of this list.
     fn handle_update_paths(
         &self,
         arguments: Value,
         cancellation: Option<&CancellationToken>,
     ) -> Result<ToolOutput, SearchToolsServiceError> {
-        brokk_bifrost_analysis::analyzer::without_project_reads(|| {
-            let paths: Vec<String> = arguments
-                .get("paths")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(str::to_owned))
-                        .collect()
+        #[derive(serde::Deserialize)]
+        struct UpdatePathsParams {
+            paths: Vec<String>,
+        }
+        let params: UpdatePathsParams = Self::decode_tool_params(arguments)?;
+        let paths = params
+            .paths
+            .iter()
+            .map(|path| {
+                // #14310: preserve native filename characters rather than applying
+                // portable selector normalization to a literal Unix backslash.
+                // Windows also treats a leading backslash as a root.
+                // Never canonicalize a deleted leaf.
+                if path.starts_with('/')
+                    || (cfg!(windows) && path.starts_with('\\'))
+                    || path.contains('\0')
+                {
+                    return Err(SearchToolsServiceError::invalid_params(format!(
+                        "paths must be workspace-relative: {path:?}"
+                    )));
+                }
+                brokk_bifrost_core::path_utils::native_workspace_rel_path(path).ok_or_else(|| {
+                    SearchToolsServiceError::invalid_params(format!(
+                        "paths must be nonempty workspace-relative paths: {path:?}"
+                    ))
                 })
-                .unwrap_or_default();
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let (generation, inputs) = self.wait_for_update_paths_inputs(&paths, cancellation)?;
+        brokk_bifrost_analysis::analyzer::without_project_reads(|| {
             let mut guard = self.write_session()?;
             let session = guard.as_mut().ok_or_else(Self::closed_error)?;
+            if generation != self.workspace_generation() {
+                return Err(SearchToolsServiceError::internal(
+                    "workspace changed while update_paths waited; retry the fence",
+                ));
+            }
+            // The wait for the write lock can outlive the caller: stop before
+            // any watcher drain, rebuild, publish or warm.
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return Err(SearchToolsServiceError::internal(
+                    "update_paths was cancelled",
+                ));
+            }
             let root = session.snapshot.analyzer().project().root().to_path_buf();
             let changed: BTreeSet<ProjectFile> = paths
                 .iter()
-                .map(|rel| ProjectFile::new(root.clone(), rel.as_str()))
+                .map(|rel| ProjectFile::new(root.clone(), rel))
                 .collect();
-            // Explicit edits and watcher deltas use the same publication path.
+            // Capture directory prefixes before watcher delivery replaces the
+            // indexed membership. The live filesystem has already lost deleted
+            // directories, including their ignored configuration descendants.
+            let analyzer = session.snapshot.analyzer();
+            // Use this generation's listing, never a shared cache that may
+            // already describe a later mutation. A listed file that is still
+            // a file or has been removed needs no directory-prefix check.
+            let prior_listing = analyzer.generation_membership().listing().ok();
+            let refresh_directory = self.needs_directory_refresh(
+                analyzer,
+                &root,
+                &changed,
+                prior_listing,
+                true,
+                SearchToolsServiceError::internal,
+            )?;
+            // Drain delivered watcher edits into the same update, preserving
+            // the original snapshot and its proofs until this sole publication.
+            Self::with_watcher_delta(session, |session, delta| {
+                use brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation;
+                // A refused publication must restore the installed snapshot's
+                // store base so the update can be retried without a rebuild.
+                let fence = session
+                    .snapshot
+                    .begin_pending_candidate_fence()
+                    .map_err(snapshot_pin_error)?;
+                let (candidate, applied_paths) = self.fence_paths(
+                    session,
+                    delta,
+                    changed,
+                    refresh_directory,
+                    inputs,
+                    cancellation,
+                )?;
+                // update_paths publishes before it certifies, as it always has.
+                let certification =
+                    self.publish_fence_candidate(session, candidate, cancellation, fence)?;
+                let scope = WorkspaceQueryScope::new(
+                    Arc::clone(&session.snapshot),
+                    Arc::clone(&session.document_root),
+                    session.pack_activation(),
+                );
+                if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(SearchToolsServiceError::internal(
+                        "update_paths was cancelled",
+                    ));
+                }
+                let result = Self::structured_only(UpdatePathsResult { applied_paths });
+                // A failed build still owns its prior membership. Report the
+                // current update failure before inspecting that older receipt.
+                if scope.context.unacknowledged_store_error().is_some() {
+                    return scope.finish("update_paths", result);
+                }
+                // Certify the exact listing used by the build. A watcher can
+                // invalidate or refill the shared cache after publication; neither
+                // operation can replace this generation's receipt (#14310).
+                #[cfg(test)]
+                update_paths_fence_tests::before_certification(session);
+                let observation = certification.unwrap_or_else(|| {
+                    scope
+                        .enter()
+                        .analyzer()
+                        .generation_membership()
+                        .ignore_observation()
+                        .clone()
+                });
+                match observation {
+                    RetainedIgnoreObservation::Failed(cause) => {
+                        return Err(SearchToolsServiceError::internal(format!(
+                            "Ignore state could not be observed: {cause}. Call `refresh` for a full rebuild instead."
+                        )));
+                    }
+                    RetainedIgnoreObservation::Unavailable
+                    | RetainedIgnoreObservation::NotListed => {
+                        return Err(SearchToolsServiceError::internal(
+                            "Ignore state could not be observed for this project. Call `refresh` for a full rebuild instead.",
+                        ));
+                    }
+                    RetainedIgnoreObservation::InputsUnconfirmed(cause) => {
+                        return Err(SearchToolsServiceError::internal(format!(
+                            "The update cannot be certified: {cause}. Call `refresh` for a full rebuild instead."
+                        )));
+                    }
+                    RetainedIgnoreObservation::NoIgnoreInputs | RetainedIgnoreObservation::Ok => {}
+                }
+                scope.finish("update_paths", result)
+            })
+        })
+    }
+
+    /// The locked body of the update fence: drain delivered watcher edits
+    /// into the named changes and build the next snapshot, without publishing
+    /// it (#15006). `update_paths` publishes the candidate at once and then
+    /// certifies; `update_to_revision` certifies and checks the checkout first.
+    fn fence_paths(
+        &self,
+        session: &mut WorkspaceSession,
+        delta: &crate::ChangeDelta,
+        mut changed: BTreeSet<ProjectFile>,
+        refresh_directory: bool,
+        inputs: IgnoreInputPreflight,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<(FenceCandidate, Vec<String>), SearchToolsServiceError> {
+        let full_refresh = refresh_directory || delta.requires_full_refresh;
+        if full_refresh {
+            // The recovery request can include a formerly queued file
+            // that is now a directory or unreadable. A full rebuild must
+            // consume those paths without a fallible per-file freshness read.
+            changed.extend(delta.files.iter().cloned());
+        } else {
+            changed.extend(stale_symbol_source_files(
+                session.snapshot.analyzer(),
+                delta.files.iter().cloned().collect(),
+            )?);
+        }
+        // Names only: response work follows requested and delivered path scopes.
+        let applied_paths: Vec<String> = changed
+            .iter()
+            .map(|file| {
+                brokk_bifrost_core::path_utils::workspace_relative_slash_path(file.rel_path())
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let needs_acquisition = inputs == IgnoreInputPreflight::NeedsAcquisition
+            || session
+                .snapshot
+                .analyzer()
+                .project()
+                .listing_receipt_structurally_unknown();
+        // Named changes conservatively reacquire the listing; empty fences
+        // also acquire inputs when their retained receipt cannot be reused.
+        let acquire_empty = changed.is_empty() && needs_acquisition;
+        if !changed.is_empty() || full_refresh || acquire_empty {
             session
                 .snapshot
                 .analyzer()
                 .project()
                 .invalidate_cached_file_listing();
-            Self::apply_changed_files(session, changed, cancellation)?;
-            Self::structured_only(refresh_result(session.snapshot.analyzer()))
+        }
+        #[cfg(test)]
+        update_paths_fence_tests::before_build();
+        if full_refresh || acquire_empty {
+            #[cfg(test)]
+            self.update_paths_full_refreshes
+                .fetch_add(1, Ordering::Relaxed);
+            // Directory names include analyzer-owned ignored inputs that
+            // are absent from the file listing. Use refresh's full rebuild
+            // rather than pretending a listed descendant delta is complete.
+            let observation = self.build_progress.begin(self.workspace_generation());
+            let next = Arc::new(
+                session
+                    .snapshot
+                    .update_all_with_progress(observation.sink()),
+            );
+            observation.complete();
+            return Ok((FenceCandidate::Full(next), applied_paths));
+        }
+        if !changed.is_empty() {
+            let snapshot = Self::build_snapshot_update(session, &changed, cancellation);
+            return Ok((
+                FenceCandidate::Incremental { snapshot, changed },
+                applied_paths,
+            ));
+        }
+        // apply_changed_files returns before receipt validation, so an
+        // empty fence never reaches the check the watcher uses.
+        match session
+            .snapshot
+            .revalidate_listing_membership_with_observation()
+        {
+            // No publication is needed, but only the refill's own
+            // receipt can certify this acquisition (#14310).
+            Ok((false, certification))
+                if !needs_acquisition && Self::snapshot_selection_failure(session).is_none() =>
+            {
+                Ok((FenceCandidate::Unchanged { certification }, applied_paths))
+            }
+            Ok(_) => {
+                let snapshot = Self::build_snapshot_update(session, &changed, cancellation);
+                Ok((
+                    FenceCandidate::Incremental { snapshot, changed },
+                    applied_paths,
+                ))
+            }
+            Err(error) => {
+                // The update publishes the failure and keeps the retry
+                // visible to the ignore-observation gate.
+                tracing::warn!(%error, "update_paths listing revalidation failed");
+                let snapshot = Self::build_snapshot_update(session, &changed, cancellation);
+                Ok((
+                    FenceCandidate::Incremental { snapshot, changed },
+                    applied_paths,
+                ))
+            }
+        }
+    }
+
+    /// Publish what [`Self::fence_paths`] built, with the side effects every
+    /// publication of its kind has. Returns the receipt that certifies an
+    /// unchanged fence; a published candidate is certified by its own
+    /// generation membership.
+    fn publish_fence_candidate(
+        &self,
+        session: &mut WorkspaceSession,
+        candidate: FenceCandidate,
+        cancellation: Option<&CancellationToken>,
+        fence: Option<crate::analyzer::store::PendingCandidateFenceGuard>,
+    ) -> Result<
+        Option<brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation>,
+        SearchToolsServiceError,
+    > {
+        match candidate {
+            FenceCandidate::Unchanged { certification } => {
+                if self.hosted_resident {
+                    session.finish_hosted_writer()?;
+                }
+                Ok(Some(certification))
+            }
+            FenceCandidate::Full(snapshot) => {
+                session.publish_with_fence(snapshot, None, fence)?;
+                #[cfg(test)]
+                {
+                    session.snapshot_publications += 1;
+                }
+                session.refresh_pack_activation();
+                if self.hosted_resident {
+                    session.finish_hosted_whole_refresh()?;
+                } else {
+                    session.schedule_index_warm();
+                }
+                Ok(None)
+            }
+            FenceCandidate::Incremental { snapshot, changed } => {
+                session
+                    .pending_changes
+                    .files
+                    .extend(changed.iter().cloned());
+                Self::publish_snapshot_update(session, snapshot, &changed, cancellation, fence)?;
+                if self.hosted_resident {
+                    session.finish_hosted_writer()?;
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Publish the verified, pinned candidate after the store fence commits.
+    fn publish_verified_revision_candidate(
+        &self,
+        session: &mut WorkspaceSession,
+        candidate: FenceCandidate,
+        revision: crate::revision_record::RecordedRevision,
+        pins: Vec<crate::analyzer::store::RevisionPin>,
+    ) -> Result<(), SearchToolsServiceError> {
+        match candidate {
+            FenceCandidate::Unchanged { .. } => {
+                session.revision = Some(revision);
+                if self.hosted_resident {
+                    session.finish_hosted_writer()?;
+                }
+            }
+            FenceCandidate::Full(snapshot) => {
+                session.install_pinned_snapshot(snapshot, pins);
+                session.revision = Some(revision);
+                #[cfg(test)]
+                {
+                    session.snapshot_publications += 1;
+                }
+                session.refresh_pack_activation();
+                if self.hosted_resident {
+                    session.finish_hosted_whole_refresh()?;
+                } else {
+                    session.schedule_index_warm();
+                }
+            }
+            FenceCandidate::Incremental { snapshot, changed } => {
+                let refresh_packs = changed_files_refresh_global_pack_inputs(&changed)
+                    || session.pack_activation_scope_changed_for(&snapshot);
+                session.install_pinned_snapshot(snapshot, pins);
+                session.revision = Some(revision);
+                Self::refresh_after_snapshot_update(session, &changed, refresh_packs);
+                if self.hosted_resident {
+                    session.finish_hosted_writer()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn needs_directory_refresh(
+        &self,
+        analyzer: &dyn crate::analyzer::IAnalyzer,
+        root: &Path,
+        changed: &BTreeSet<ProjectFile>,
+        prior_listing: Option<&brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>,
+        count_prefix_universe_build: bool,
+        make_error: impl Fn(String) -> SearchToolsServiceError,
+    ) -> Result<bool, SearchToolsServiceError> {
+        let candidates: Vec<_> = changed
+            .iter()
+            .filter(|path| {
+                // A path the previous generation indexed or listed as a
+                // regular file was a file, so deleting it is an ordinary
+                // deletion, not a directory whose descendants need a
+                // complete prior inventory. A path that is a directory now
+                // still refreshes as one.
+                let known_file = analyzer.indexed_blob_oid(path).is_some()
+                    || prior_listing.is_some_and(|listing| listing.0.contains(*path));
+                path.abs_path().is_dir() || !known_file
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+        if candidates.iter().any(|path| path.abs_path().is_dir()) {
+            return Ok(true);
+        }
+        #[cfg(test)]
+        if count_prefix_universe_build {
+            self.update_paths_prefix_universe_builds
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        #[cfg(not(test))]
+        let _ = count_prefix_universe_build;
+        let project = analyzer.project();
+        let inventory = analyzer.indexed_source_files();
+        if !inventory.complete {
+            return Err(make_error(format!(
+                "Prior indexed membership is incomplete: {:?}. Call `refresh` for a full rebuild instead.",
+                inventory.incomplete_reasons,
+            )));
+        }
+        let mut previous: BTreeSet<PathBuf> = inventory
+            .rows
+            .into_iter()
+            .map(|file| file.rel_path().to_path_buf())
+            .collect();
+        previous.extend(
+            inventory
+                .known_non_indexed
+                .iter()
+                .map(|entry| entry.path().to_path_buf()),
+        );
+        // The mutable cache may already have forgotten a directory
+        // whose only descendants were unindexed files such as Markdown.
+        if let Some((listing, _)) = prior_listing {
+            previous.extend(listing.iter().map(|file| file.rel_path().to_path_buf()));
+        }
+        for index in analyzer.workspace_fact_indexes() {
+            let inputs = index.retained_configuration_input_paths().ok_or_else(|| {
+                make_error(
+                    "Prior configuration inputs are unavailable. Call `refresh` for a full rebuild instead."
+                        .to_owned(),
+                )
+            })?;
+            previous.extend(inputs.into_iter().map(|file| file.rel_path().to_path_buf()));
+        }
+        previous.extend(
+            project
+                .retained_ignore_input_paths()
+                .into_iter()
+                .filter_map(|path| path.strip_prefix(root).ok().map(Path::to_path_buf)),
+        );
+        Ok(candidates.iter().any(|path| {
+            previous
+                .range::<Path, _>((
+                    std::ops::Bound::Excluded(path.rel_path()),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next()
+                .is_some_and(|file| file.starts_with(path.rel_path()))
+        }))
+    }
+
+    /// Move the active Git-backed workspace analyzer to checked-out commit
+    /// `to` by deriving the exact changed set from Git (#15006).
+    fn handle_update_to_revision(
+        &self,
+        arguments: Value,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<ToolOutput, SearchToolsServiceError> {
+        use crate::gitblob;
+        use crate::output_schemas::UpdateToRevisionResult;
+        use crate::revision_record::{
+            CandidateVerifyRefusal, ContentConfigIdentity, RecordedRevision, RevalidationSpecError,
+            capture_input_identity_map_and_revalidation_changes, collect_revalidation_spec,
+            observe_pack_documents, stat_project_files, verify_candidate_for_revision,
+        };
+        use brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation;
+        use std::collections::BTreeMap;
+
+        #[derive(serde::Deserialize)]
+        struct UpdateToRevisionParams {
+            to: String,
+            #[serde(default)]
+            worktree: bool,
+        }
+
+        // Step 1: decode and validate `to` (exact 40 lowercase hex chars) and
+        // `worktree`.
+        let params: UpdateToRevisionParams = Self::decode_tool_params(arguments)?;
+        let valid_sha = params.to.len() == 40
+            && params
+                .to
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !valid_sha {
+            return Err(SearchToolsServiceError::revision_refused(
+                "revision_not_found",
+                false,
+                format!(
+                    "target revision {:?} must be a 40-character lowercase hexadecimal commit SHA",
+                    params.to
+                ),
+            ));
+        }
+        let to_oid = git2::Oid::from_str(&params.to).map_err(|error| {
+            SearchToolsServiceError::revision_refused(
+                "revision_not_found",
+                false,
+                format!("invalid revision {:?}: {error}", params.to),
+            )
+        })?;
+        if params.worktree {
+            return Err(SearchToolsServiceError::revision_refused(
+                "status_unknown",
+                false,
+                "worktree mode is not enabled yet",
+            ));
+        }
+
+        self.ensure_ready_with_cancellation(cancellation)?;
+        check_snapshot_cancellation(cancellation)?;
+
+        let map_checkout_refusal = |refusal: gitblob::CheckoutRefusal| match refusal {
+            gitblob::CheckoutRefusal::SelectiveCheckout(msg) => {
+                SearchToolsServiceError::revision_refused("selective_checkout", false, msg)
+            }
+            gitblob::CheckoutRefusal::StatusUnknown(msg) => {
+                SearchToolsServiceError::revision_refused("status_unknown", false, msg)
+            }
+            gitblob::CheckoutRefusal::SubmodulePresent(msg) => {
+                SearchToolsServiceError::revision_refused("submodule_present", false, msg)
+            }
+            gitblob::CheckoutRefusal::GitError(msg) => {
+                SearchToolsServiceError::revision_refused("git_error", false, msg)
+            }
+            gitblob::CheckoutRefusal::Cancelled => {
+                SearchToolsServiceError::internal("update_to_revision was cancelled")
+            }
+        };
+        let is_cancelled = || cancellation.is_some_and(CancellationToken::is_cancelled);
+
+        // Step 2: read published snapshot and its recorded revision.
+        let (initial_snapshot, recorded, _initial_pins) = {
+            let guard = self.read_session()?;
+            let session = guard.as_ref().ok_or_else(Self::closed_error)?;
+            let Some(recorded) = session.revision.clone() else {
+                return Err(SearchToolsServiceError::revision_refused(
+                    "recorded_revision_unknown",
+                    false,
+                    "active workspace has no recorded Git revision",
+                ));
+            };
+            let pins = session
+                .snapshot
+                .pin_selected_revisions()
+                .map_err(snapshot_pin_error)?;
+            (Arc::clone(&session.snapshot), recorded, pins)
+        };
+        let root = initial_snapshot.analyzer().project().root().to_path_buf();
+
+        // Step 3: open repository and look up both commits strictly (no tag peeling).
+        let repo = gitblob::discover(&root).ok_or_else(|| {
+            SearchToolsServiceError::revision_refused(
+                "git_error",
+                false,
+                format!(
+                    "workspace {} is not inside a Git repository",
+                    root.display()
+                ),
+            )
+        })?;
+        let workdir = repo
+            .workdir()
+            .ok_or_else(|| {
+                SearchToolsServiceError::revision_refused(
+                    "git_error",
+                    false,
+                    "repository has no working tree",
+                )
+            })?
+            .to_path_buf();
+        let prefix = gitblob::workspace_prefix(&repo, &root).map_err(|error| {
+            SearchToolsServiceError::revision_refused("git_error", false, error)
+        })?;
+        repo.find_commit(recorded.commit).map_err(|error| {
+            SearchToolsServiceError::revision_refused(
+                "revision_not_found",
+                false,
+                format!("recorded commit {} not found: {error}", recorded.commit),
+            )
+        })?;
+        let to_commit = repo.find_commit(to_oid).map_err(|error| {
+            SearchToolsServiceError::revision_refused(
+                "revision_not_found",
+                false,
+                format!("target commit {to_oid} not found: {error}"),
+            )
+        })?;
+        let to_tree = to_commit.tree_id();
+
+        // Step 4: observe checkout, verify content config, HEAD tree, plain-mode
+        // cleanliness, transformed-path visible digests, and tracked symlinks.
+        let obs_step4 = gitblob::observe_checkout(&repo, &prefix, is_cancelled)
+            .map_err(map_checkout_refusal)?;
+        if obs_step4.head_tree != to_tree {
+            return Err(SearchToolsServiceError::revision_refused(
+                "head_mismatch",
+                false,
+                format!(
+                    "HEAD tree {} does not match target commit {} tree {to_tree}",
+                    obs_step4.head_tree, to_oid
+                ),
+            ));
+        }
+        let git_cfg_step4 = gitblob::git_content_config_digest(&repo).map_err(|error| {
+            SearchToolsServiceError::revision_refused("status_unknown", false, error)
+        })?;
+        let pack_obs_step4 = observe_pack_documents(&root).map_err(|error| {
+            SearchToolsServiceError::revision_refused("status_unknown", false, error)
+        })?;
+        let content_cfg_step4 = ContentConfigIdentity {
+            git: git_cfg_step4,
+            packs: pack_obs_step4.content,
+        };
+        if content_cfg_step4 != recorded.content_config {
+            return Err(SearchToolsServiceError::revision_refused(
+                "configuration_changed",
+                false,
+                "Git or semantic-pack configuration changed since the recorded revision",
+            ));
+        }
+        if !obs_step4.dirty.is_empty() {
+            return Err(SearchToolsServiceError::revision_refused(
+                "worktree_dirty",
+                false,
+                format!(
+                    "working tree has {} dirty path(s) in workspace scope",
+                    obs_step4.dirty.len()
+                ),
+            ));
+        }
+        let transformed_step4: BTreeMap<ProjectFile, [u8; 32]> =
+            gitblob::transformed_path_visible_digests(&repo, &prefix, is_cancelled)
+                .map_err(map_checkout_refusal)?
+                .into_iter()
+                .map(|(rel, digest)| (ProjectFile::new(root.clone(), rel), digest))
+                .collect();
+        let symlinks_step4: BTreeMap<ProjectFile, gitblob::TrackedSymlinkTargetObservation> =
+            gitblob::tracked_symlink_observations_in_scope(&repo, &prefix)
+                .map_err(map_checkout_refusal)?
+                .into_iter()
+                .map(|(rel, obs)| (ProjectFile::new(root.clone(), rel), obs))
+                .collect();
+
+        // Step 5 & 5a: compute tree diff, union recorded.dirty and differing
+        // transformed paths, collect revalidation expectations, and capture the
+        // step 5a input identity map + changed revalidation members in one pass.
+        let diff_rels = gitblob::diff_revision_trees_in_scope(
+            &repo,
+            recorded.tree,
+            to_tree,
+            &prefix,
+        )
+        .map_err(|refusal| match refusal {
+            gitblob::RevisionDiffRefusal::SubmodulePresent(msg) => {
+                SearchToolsServiceError::revision_refused("submodule_present", false, msg)
+            }
+            gitblob::RevisionDiffRefusal::ConfigurationChanged(msg) => {
+                SearchToolsServiceError::revision_refused("configuration_changed", false, msg)
+            }
+            gitblob::RevisionDiffRefusal::StatusUnknown(msg) => {
+                SearchToolsServiceError::revision_refused("status_unknown", false, msg)
+            }
+            gitblob::RevisionDiffRefusal::GitError(msg) => {
+                SearchToolsServiceError::revision_refused("git_error", false, msg)
+            }
+        })?;
+        let mut diff_and_prior_dirty: BTreeSet<ProjectFile> = diff_rels
+            .into_iter()
+            .map(|rel| ProjectFile::new(root.clone(), rel))
+            .collect();
+        diff_and_prior_dirty.extend(recorded.dirty.iter().cloned());
+        for path in recorded
+            .transformed_digests
+            .keys()
+            .chain(transformed_step4.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+        {
+            if recorded.transformed_digests.get(&path) != transformed_step4.get(&path) {
+                diff_and_prior_dirty.insert(path);
+            }
+        }
+        let reported_changed_paths = diff_and_prior_dirty.len();
+
+        let revalidation_spec =
+            collect_revalidation_spec(&initial_snapshot).map_err(|error| match error {
+                RevalidationSpecError::StatusUnknown(msg) => {
+                    SearchToolsServiceError::revision_refused("status_unknown", false, msg)
+                }
+                RevalidationSpecError::ConfigurationChanged(msg) => {
+                    SearchToolsServiceError::revision_refused("configuration_changed", false, msg)
+                }
+            })?;
+        let (input_map_step5a, revalidation_changed_step5a) =
+            capture_input_identity_map_and_revalidation_changes(
+                &root,
+                &diff_and_prior_dirty,
+                &obs_step4.dirty,
+                &workdir,
+                &revalidation_spec,
+                &recorded.tracked_symlinks,
+                &symlinks_step4,
+            )
+            .map_err(|error| {
+                SearchToolsServiceError::revision_refused("status_unknown", false, error)
+            })?;
+        let mut fence_changed = diff_and_prior_dirty.clone();
+        fence_changed.extend(revalidation_changed_step5a.iter().cloned());
+
+        // Step 6: racy-input wait outside the write lock.
+        let fence_rel_paths: Vec<PathBuf> = fence_changed
+            .iter()
+            .map(|file| file.rel_path().to_path_buf())
+            .collect();
+        let (wait_generation, inputs) =
+            self.wait_for_update_to_revision_inputs(&fence_rel_paths, cancellation)?;
+
+        #[cfg(test)]
+        if let Some(hook) = crate::revision_record::BEFORE_STEP7_LOCK.with_borrow_mut(Option::take)
+        {
+            hook();
+        }
+
+        // Step 7: take write lock, verify generation/snapshot/record stability,
+        // and re-observe checkout + input identity map.
+        brokk_bifrost_analysis::analyzer::without_project_reads(|| {
+            let mut guard = self.write_session()?;
+            let session = guard.as_mut().ok_or_else(Self::closed_error)?;
+            if wait_generation != self.workspace_generation() {
+                return Err(SearchToolsServiceError::revision_refused(
+                    "worktree_changed",
+                    true,
+                    "workspace generation moved before write lock",
+                ));
+            }
+            match &session.revision {
+                None => {
+                    return Err(SearchToolsServiceError::revision_refused(
+                        "recorded_revision_unknown",
+                        false,
+                        "recorded revision was cleared before write lock",
+                    ));
+                }
+                Some(current_record)
+                    if !Arc::ptr_eq(&session.snapshot, &initial_snapshot)
+                        || *current_record != recorded =>
+                {
+                    return Err(SearchToolsServiceError::revision_refused(
+                        "worktree_changed",
+                        true,
+                        "published snapshot or recorded revision moved before write lock",
+                    ));
+                }
+                Some(_) => {}
+            }
+
+            let obs_step7 = gitblob::observe_checkout(&repo, &prefix, is_cancelled)
+                .map_err(map_checkout_refusal)?;
+            let git_cfg_step7 = gitblob::git_content_config_digest(&repo).map_err(|error| {
+                SearchToolsServiceError::revision_refused("status_unknown", false, error)
+            })?;
+            let pack_obs_step7 = observe_pack_documents(&root).map_err(|error| {
+                SearchToolsServiceError::revision_refused("status_unknown", false, error)
+            })?;
+            let transformed_step7: BTreeMap<ProjectFile, [u8; 32]> =
+                gitblob::transformed_path_visible_digests(&repo, &prefix, is_cancelled)
+                    .map_err(map_checkout_refusal)?
+                    .into_iter()
+                    .map(|(rel, digest)| (ProjectFile::new(root.clone(), rel), digest))
+                    .collect();
+            let symlinks_step7: BTreeMap<ProjectFile, gitblob::TrackedSymlinkTargetObservation> =
+                gitblob::tracked_symlink_observations_in_scope(&repo, &prefix)
+                    .map_err(map_checkout_refusal)?
+                    .into_iter()
+                    .map(|(rel, obs)| (ProjectFile::new(root.clone(), rel), obs))
+                    .collect();
+            let (input_map_step7, revalidation_changed_step7) =
+                capture_input_identity_map_and_revalidation_changes(
+                    &root,
+                    &diff_and_prior_dirty,
+                    &obs_step7.dirty,
+                    &workdir,
+                    &revalidation_spec,
+                    &recorded.tracked_symlinks,
+                    &symlinks_step7,
+                )
+                .map_err(|error| {
+                    SearchToolsServiceError::revision_refused("status_unknown", false, error)
+                })?;
+
+            if obs_step7 != obs_step4
+                || git_cfg_step7 != git_cfg_step4
+                || pack_obs_step7 != pack_obs_step4
+                || transformed_step7 != transformed_step4
+                || symlinks_step7 != symlinks_step4
+                || input_map_step7 != input_map_step5a
+                || revalidation_changed_step7 != revalidation_changed_step5a
+            {
+                return Err(SearchToolsServiceError::revision_refused(
+                    "worktree_changed",
+                    true,
+                    "checkout or input identities changed between preflight and write lock",
+                ));
+            }
+
+            // Compute directory refresh need (handles directory <-> file transitions).
+            let analyzer = session.snapshot.analyzer();
+            let prior_listing = analyzer.generation_membership().listing().ok();
+            let refresh_directory = self.needs_directory_refresh(
+                analyzer,
+                &root,
+                &fence_changed,
+                prior_listing,
+                false,
+                |msg| SearchToolsServiceError::revision_refused("status_unknown", false, msg),
+            )?;
+
+            // Capture stat identities of every file currently in the generation
+            // listing so step 9 detects any in-place edit-and-restore even on an
+            // unchanged file read by an escalated rebuild.
+            let step7_listed_files: Vec<ProjectFile> = prior_listing
+                .map(|(listing, _)| listing.iter().cloned().collect())
+                .unwrap_or_default();
+            let step7_listed_identities = stat_project_files(step7_listed_files.iter().cloned())
+                .map_err(|error| {
+                    SearchToolsServiceError::revision_refused("status_unknown", false, error)
+                })?;
+
+            // Step 8 & 9: arm crash-safe store candidate fence, build candidate,
+            // run fallible context refresh on candidate, verify step 9 closing
+            // invariant, commit store fence, and publish atomically. On any
+            // refusal, error, cancellation, or panic, discard candidate rows.
+            let mut fence_guard =
+                session
+                    .snapshot
+                    .begin_pending_candidate_fence()
+                    .map_err(|error| {
+                        SearchToolsServiceError::revision_refused(
+                            "status_unknown",
+                            false,
+                            format!("begin pending candidate fence: {error}"),
+                        )
+                    })?;
+
+            let discard_and_err = |fence_guard: &mut Option<
+                brokk_bifrost_analysis::analyzer::store::PendingCandidateFenceGuard,
+            >,
+                                   session: &mut WorkspaceSession,
+                                   err: SearchToolsServiceError|
+             -> SearchToolsServiceError {
+                if let Some(guard) = fence_guard.take()
+                    && let Err(discard_err) = guard.discard()
+                {
+                    session.revision = None;
+                    return SearchToolsServiceError::revision_refused(
+                        "status_unknown",
+                        false,
+                        format!("failed to discard refused candidate revisions: {discard_err}"),
+                    );
+                }
+                err
+            };
+
+            let outcome = Self::with_watcher_delta(session, |session, delta| {
+                let watcher_drained: Vec<ProjectFile> = delta.files.iter().cloned().collect();
+                let watcher_identities_step7 =
+                    match stat_project_files(watcher_drained.iter().cloned()) {
+                        Ok(map) => map,
+                        Err(error) => {
+                            return Err(discard_and_err(
+                                &mut fence_guard,
+                                session,
+                                SearchToolsServiceError::revision_refused(
+                                    "status_unknown",
+                                    false,
+                                    error,
+                                ),
+                            ));
+                        }
+                    };
+
+                let candidate = match self.fence_paths(
+                    session,
+                    delta,
+                    fence_changed.clone(),
+                    refresh_directory,
+                    inputs,
+                    cancellation,
+                ) {
+                    Ok((candidate, _applied_paths)) => candidate,
+                    Err(error) => {
+                        let mapped = if error.workspace_incomplete.is_some() {
+                            error
+                        } else {
+                            SearchToolsServiceError::revision_refused(
+                                "status_unknown",
+                                false,
+                                error.message,
+                            )
+                        };
+                        return Err(discard_and_err(&mut fence_guard, session, mapped));
+                    }
+                };
+
+                #[cfg(test)]
+                if let Some(hook) =
+                    crate::revision_record::AFTER_FENCE_BUILD.with_borrow_mut(Option::take)
+                {
+                    hook();
+                }
+
+                // Check candidate health & ignore certification before step 9.
+                let (candidate_snapshot, certification_override) = match &candidate {
+                    FenceCandidate::Unchanged { certification } => {
+                        (Arc::clone(&session.snapshot), Some(certification.clone()))
+                    }
+                    FenceCandidate::Full(snap) => (Arc::clone(snap), None),
+                    FenceCandidate::Incremental { snapshot, .. } => (Arc::clone(snapshot), None),
+                };
+
+                if candidate_snapshot.has_update_failure() {
+                    return Err(discard_and_err(
+                        &mut fence_guard,
+                        session,
+                        SearchToolsServiceError::revision_refused(
+                            "status_unknown",
+                            false,
+                            "candidate update reported an analyzer build failure",
+                        ),
+                    ));
+                }
+
+                let observation = certification_override.unwrap_or_else(|| {
+                    candidate_snapshot
+                        .analyzer()
+                        .generation_membership()
+                        .ignore_observation()
+                        .clone()
+                });
+                match observation {
+                    RetainedIgnoreObservation::Ok | RetainedIgnoreObservation::NoIgnoreInputs => {}
+                    other => {
+                        return Err(discard_and_err(
+                            &mut fence_guard,
+                            session,
+                            Self::revision_ignore_observation_refused(
+                                "candidate update cannot be certified",
+                                &other,
+                                std::time::SystemTime::now(),
+                            ),
+                        ));
+                    }
+                }
+
+                // Run fallible context refresh on the private candidate before
+                // step 9 verification and publication.
+                if let FenceCandidate::Incremental {
+                    ref snapshot,
+                    ref changed,
+                } = candidate
+                {
+                    let refresh_packs = changed_files_refresh_global_pack_inputs(changed)
+                        || session.pack_activation_scope_changed_for(snapshot);
+                    if !refresh_packs
+                        && let Err(error) = WorkspaceSession::refresh_updated_contexts_for(
+                            snapshot,
+                            changed,
+                            cancellation,
+                        )
+                    {
+                        return Err(discard_and_err(
+                            &mut fence_guard,
+                            session,
+                            SearchToolsServiceError::revision_refused(
+                                "status_unknown",
+                                false,
+                                format!("refresh_updated_contexts failed: {}", error.message),
+                            ),
+                        ));
+                    }
+                }
+
+                // Step 9: verify candidate is Git-backed, not cancelled, and
+                // checkout + inputs + closing invariant still match step 7.
+                if !candidate_snapshot
+                    .analyzer()
+                    .generation_membership()
+                    .listing_is_git_backed()
+                {
+                    return Err(discard_and_err(
+                        &mut fence_guard,
+                        session,
+                        SearchToolsServiceError::revision_refused(
+                            "status_unknown",
+                            false,
+                            "candidate listing fell back from Git to filesystem walk",
+                        ),
+                    ));
+                }
+                if is_cancelled() {
+                    return Err(discard_and_err(
+                        &mut fence_guard,
+                        session,
+                        SearchToolsServiceError::internal("update_to_revision was cancelled"),
+                    ));
+                }
+
+                let obs_step9 = match gitblob::observe_checkout(&repo, &prefix, is_cancelled) {
+                    Ok(obs) => obs,
+                    Err(refusal) => {
+                        return Err(discard_and_err(
+                            &mut fence_guard,
+                            session,
+                            map_checkout_refusal(refusal),
+                        ));
+                    }
+                };
+                let git_cfg_step9 = match gitblob::git_content_config_digest(&repo) {
+                    Ok(digest) => digest,
+                    Err(error) => {
+                        return Err(discard_and_err(
+                            &mut fence_guard,
+                            session,
+                            SearchToolsServiceError::revision_refused(
+                                "status_unknown",
+                                false,
+                                error,
+                            ),
+                        ));
+                    }
+                };
+                let pack_obs_step9 = match observe_pack_documents(&root) {
+                    Ok(obs) => obs,
+                    Err(error) => {
+                        return Err(discard_and_err(
+                            &mut fence_guard,
+                            session,
+                            SearchToolsServiceError::revision_refused(
+                                "status_unknown",
+                                false,
+                                error,
+                            ),
+                        ));
+                    }
+                };
+                let transformed_step9: BTreeMap<ProjectFile, [u8; 32]> =
+                    match gitblob::transformed_path_visible_digests(&repo, &prefix, is_cancelled) {
+                        Ok(map) => map
+                            .into_iter()
+                            .map(|(rel, digest)| (ProjectFile::new(root.clone(), rel), digest))
+                            .collect(),
+                        Err(refusal) => {
+                            return Err(discard_and_err(
+                                &mut fence_guard,
+                                session,
+                                map_checkout_refusal(refusal),
+                            ));
+                        }
+                    };
+                let symlinks_step9: BTreeMap<
+                    ProjectFile,
+                    gitblob::TrackedSymlinkTargetObservation,
+                > = match gitblob::tracked_symlink_observations_in_scope(&repo, &prefix) {
+                    Ok(map) => map
+                        .into_iter()
+                        .map(|(rel, obs)| (ProjectFile::new(root.clone(), rel), obs))
+                        .collect(),
+                    Err(refusal) => {
+                        return Err(discard_and_err(
+                            &mut fence_guard,
+                            session,
+                            map_checkout_refusal(refusal),
+                        ));
+                    }
+                };
+                let (input_map_step9, revalidation_changed_step9) =
+                    match capture_input_identity_map_and_revalidation_changes(
+                        &root,
+                        &diff_and_prior_dirty,
+                        &obs_step9.dirty,
+                        &workdir,
+                        &revalidation_spec,
+                        &recorded.tracked_symlinks,
+                        &symlinks_step9,
+                    ) {
+                        Ok(pair) => pair,
+                        Err(error) => {
+                            return Err(discard_and_err(
+                                &mut fence_guard,
+                                session,
+                                SearchToolsServiceError::revision_refused(
+                                    "status_unknown",
+                                    false,
+                                    error,
+                                ),
+                            ));
+                        }
+                    };
+                let step9_listed_identities =
+                    match stat_project_files(step7_listed_files.iter().cloned()) {
+                        Ok(map) => map,
+                        Err(error) => {
+                            return Err(discard_and_err(
+                                &mut fence_guard,
+                                session,
+                                SearchToolsServiceError::revision_refused(
+                                    "status_unknown",
+                                    false,
+                                    error,
+                                ),
+                            ));
+                        }
+                    };
+                let watcher_identities_step9 =
+                    match stat_project_files(watcher_drained.iter().cloned()) {
+                        Ok(map) => map,
+                        Err(error) => {
+                            return Err(discard_and_err(
+                                &mut fence_guard,
+                                session,
+                                SearchToolsServiceError::revision_refused(
+                                    "status_unknown",
+                                    false,
+                                    error,
+                                ),
+                            ));
+                        }
+                    };
+
+                if obs_step9 != obs_step7
+                    || git_cfg_step9 != git_cfg_step7
+                    || pack_obs_step9 != pack_obs_step7
+                    || transformed_step9 != transformed_step7
+                    || symlinks_step9 != symlinks_step7
+                    || input_map_step9 != input_map_step7
+                    || revalidation_changed_step9 != revalidation_changed_step7
+                    || step9_listed_identities != step7_listed_identities
+                    || watcher_identities_step9 != watcher_identities_step7
+                {
+                    return Err(discard_and_err(
+                        &mut fence_guard,
+                        session,
+                        SearchToolsServiceError::revision_refused(
+                            "worktree_changed",
+                            true,
+                            "checkout or workspace files changed while building candidate",
+                        ),
+                    ));
+                }
+
+                if let Err(refusal) = verify_candidate_for_revision(
+                    &candidate_snapshot,
+                    &repo,
+                    &prefix,
+                    to_tree,
+                    is_cancelled,
+                ) {
+                    let mapped = match refusal {
+                        CandidateVerifyRefusal::WorktreeChanged(msg) => {
+                            SearchToolsServiceError::revision_refused("worktree_changed", true, msg)
+                        }
+                        CandidateVerifyRefusal::IgnoreNotCertified(observation) => {
+                            Self::revision_ignore_observation_refused(
+                                "candidate ignore receipt is no longer certified",
+                                &observation,
+                                std::time::SystemTime::now(),
+                            )
+                        }
+                        CandidateVerifyRefusal::StatusUnknown(msg) => {
+                            SearchToolsServiceError::revision_refused("status_unknown", false, msg)
+                        }
+                    };
+                    return Err(discard_and_err(&mut fence_guard, session, mapped));
+                }
+
+                if is_cancelled() {
+                    return Err(discard_and_err(
+                        &mut fence_guard,
+                        session,
+                        SearchToolsServiceError::internal("update_to_revision was cancelled"),
+                    ));
+                }
+
+                let new_record = match RecordedRevision::new_charged(
+                    candidate_snapshot.retention_budget(),
+                    to_oid,
+                    to_tree,
+                    Vec::new(),
+                    ContentConfigIdentity {
+                        git: git_cfg_step9,
+                        packs: pack_obs_step9.content,
+                    },
+                    transformed_step9,
+                    symlinks_step9,
+                ) {
+                    Ok(record) => record,
+                    Err(reason) => {
+                        return Err(discard_and_err(
+                            &mut fence_guard,
+                            session,
+                            SearchToolsServiceError::revision_refused(
+                                reason,
+                                false,
+                                "recorded revision exceeds warm-process retention budget",
+                            ),
+                        ));
+                    }
+                };
+
+                // A refused lease must leave the store fence armed so the
+                // candidate's persisted selections can still be discarded.
+                let pins = match WorkspaceSession::pin_snapshot(&candidate_snapshot) {
+                    Ok(pins) => pins,
+                    Err(error) => {
+                        return Err(discard_and_err(
+                            &mut fence_guard,
+                            session,
+                            snapshot_pin_error(error),
+                        ));
+                    }
+                };
+                if let Some(guard) = fence_guard.take()
+                    && let Err(error) = guard.commit()
+                {
+                    session.revision = None;
+                    return Err(SearchToolsServiceError::revision_refused(
+                        "status_unknown",
+                        false,
+                        format!("failed to commit candidate fence: {error}"),
+                    ));
+                }
+
+                self.publish_verified_revision_candidate(session, candidate, new_record, pins)?;
+
+                Self::structured_only(UpdateToRevisionResult {
+                    ok: true,
+                    revision: to_oid.to_string(),
+                    previous_revision: recorded.commit.to_string(),
+                    worktree: false,
+                    dirty_paths: 0,
+                    changed_paths: reported_changed_paths,
+                })
+            });
+
+            if outcome.is_err()
+                && let Some(guard) = fence_guard.take()
+                && let Err(discard_err) = guard.discard()
+            {
+                session.revision = None;
+                return Err(SearchToolsServiceError::revision_refused(
+                    "status_unknown",
+                    false,
+                    format!("failed to discard refused candidate revisions: {discard_err}"),
+                ));
+            }
+            outcome
         })
+    }
+
+    /// Build a typed `update_not_certified` refusal for an unconfirmed ignore
+    /// observation, delegating retryability to the single owner in
+    /// [`crate::revision_record::ignore_observation_retryable`] (#15251).
+    fn revision_ignore_observation_refused(
+        context: &str,
+        observation: &brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation,
+        now: std::time::SystemTime,
+    ) -> SearchToolsServiceError {
+        use brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation;
+
+        let retryable = crate::revision_record::ignore_observation_retryable(observation, now);
+        let phase = match observation {
+            RetainedIgnoreObservation::InputsUnconfirmed(cause) => format!("{context}: {cause}"),
+            RetainedIgnoreObservation::Failed(cause) => {
+                format!("ignore state could not be observed: {cause}")
+            }
+            RetainedIgnoreObservation::Unavailable | RetainedIgnoreObservation::NotListed => {
+                "ignore state could not be observed for this project".to_owned()
+            }
+            RetainedIgnoreObservation::Ok | RetainedIgnoreObservation::NoIgnoreInputs => {
+                unreachable!("certified ignore observation is not a refusal")
+            }
+        };
+        SearchToolsServiceError::revision_refused("update_not_certified", retryable, phase)
+    }
+
+    /// Build a typed `update_not_certified` refusal for an unavailable ignore
+    /// receipt, delegating retryability to the single owner in
+    /// [`crate::revision_record::ignore_receipt_retryable`] (#15251).
+    fn revision_ignore_receipt_refused(
+        context: &str,
+        cause: &brokk_bifrost_core::analyzer::project::InputReceiptUnavailable,
+        now: std::time::SystemTime,
+    ) -> SearchToolsServiceError {
+        let retryable = crate::revision_record::ignore_receipt_retryable(cause, now);
+        SearchToolsServiceError::revision_refused(
+            "update_not_certified",
+            retryable,
+            format!("{context}: {cause}"),
+        )
+    }
+
+    /// Read-only racy-input preflight for `update_to_revision` (step 6). Maps
+    /// certification failures to typed `update_not_certified` refusals using
+    /// the single retryability owner in [`crate::revision_record`].
+    fn wait_for_update_to_revision_inputs(
+        &self,
+        paths: &[PathBuf],
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<(u64, IgnoreInputPreflight), SearchToolsServiceError> {
+        let mut expected_generation = None;
+        let mut waited = false;
+        loop {
+            self.ensure_ready_with_cancellation(cancellation)?;
+            check_snapshot_cancellation(cancellation)?;
+            let guard = self.read_session()?;
+            let session = guard.as_ref().ok_or_else(Self::closed_error)?;
+            let generation = self.workspace_generation();
+            if expected_generation.is_some_and(|expected| expected != generation) {
+                return Err(SearchToolsServiceError::revision_refused(
+                    "worktree_changed",
+                    true,
+                    "workspace changed while update_to_revision waited for ignore inputs",
+                ));
+            }
+            let project = session.snapshot.analyzer().project();
+            let mut directory_scopes: BTreeSet<_> = paths
+                .iter()
+                .map(|path| ProjectFile::new(project.root(), path))
+                .collect();
+            let mut changed = directory_scopes.clone();
+            let pending = session.pending_watcher_delta();
+            changed.extend(pending.files);
+            if pending.requires_full_refresh {
+                let root = ProjectFile::new(project.root(), "");
+                changed.insert(root.clone());
+                directory_scopes.insert(root);
+            }
+            let result = brokk_bifrost_analysis::analyzer::without_project_reads(|| {
+                project.preflight_ignore_input_timestamps(&changed, &directory_scopes)
+            });
+            drop(guard);
+            let cause = match result {
+                Ok(inputs) => return Ok((generation, inputs)),
+                Err(cause) => cause,
+            };
+            let now = std::time::SystemTime::now();
+            if !waited
+                && let Some(wait) = crate::revision_record::racy_ignore_wait_within(&cause, now)
+            {
+                let started = Instant::now();
+                let until = started + wait;
+                while let Some(remaining) = until.checked_duration_since(Instant::now()) {
+                    check_snapshot_cancellation(cancellation)?;
+                    std::thread::sleep(remaining.min(Duration::from_millis(20)));
+                }
+                check_snapshot_cancellation(cancellation)?;
+                expected_generation = Some(generation);
+                waited = true;
+                continue;
+            }
+            return Err(Self::revision_ignore_receipt_refused(
+                "ignore inputs cannot be certified",
+                &cause,
+                now,
+            ));
+        }
+    }
+
+    /// Read-only preflight. No listing, snapshot or pack state is changed
+    /// before the one bounded wait; the fence itself publishes exactly once.
+    fn wait_for_update_paths_inputs(
+        &self,
+        paths: &[PathBuf],
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<(u64, IgnoreInputPreflight), SearchToolsServiceError> {
+        let mut expected_generation = None;
+        let mut waited = false;
+        loop {
+            self.ensure_ready_with_cancellation(cancellation)?;
+            check_snapshot_cancellation(cancellation)?;
+            let guard = self.read_session()?;
+            let session = guard.as_ref().ok_or_else(Self::closed_error)?;
+            let generation = self.workspace_generation();
+            if expected_generation.is_some_and(|expected| expected != generation) {
+                return Err(SearchToolsServiceError::internal(
+                    "workspace changed while update_paths waited; retry the fence",
+                ));
+            }
+            let project = session.snapshot.analyzer().project();
+            let mut directory_scopes: BTreeSet<_> = paths
+                .iter()
+                .map(|path| ProjectFile::new(project.root(), path))
+                .collect();
+            let mut changed = directory_scopes.clone();
+            let pending = session.pending_watcher_delta();
+            changed.extend(pending.files);
+            if pending.requires_full_refresh {
+                let root = ProjectFile::new(project.root(), "");
+                changed.insert(root.clone());
+                directory_scopes.insert(root);
+            }
+            let result = brokk_bifrost_analysis::analyzer::without_project_reads(|| {
+                project.preflight_ignore_input_timestamps(&changed, &directory_scopes)
+            });
+            drop(guard);
+            let cause = match result {
+                Ok(inputs) => return Ok((generation, inputs)),
+                Err(cause) => cause,
+            };
+            let now = std::time::SystemTime::now();
+            if !waited {
+                if let Some(wait) = crate::revision_record::racy_ignore_wait_within(&cause, now) {
+                    tracing::info!(
+                        wait_ms = wait.as_millis() as u64,
+                        "update_paths fence waiting for racy ignore inputs"
+                    );
+                    #[cfg(test)]
+                    self.observe_snapshot_acquisition(
+                        SnapshotAcquisitionPoint::BeforeUpdatePathsWait,
+                    );
+                    let started = Instant::now();
+                    let until = started + wait;
+                    while let Some(remaining) = until.checked_duration_since(Instant::now()) {
+                        check_snapshot_cancellation(cancellation)?;
+                        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+                    }
+                    check_snapshot_cancellation(cancellation)?;
+                    tracing::info!(
+                        waited_ms = started.elapsed().as_millis() as u64,
+                        "update_paths fence waited for racy ignore inputs"
+                    );
+                    expected_generation = Some(generation);
+                    waited = true;
+                    continue;
+                }
+                let maximum = crate::revision_record::racy_ignore_wait_maximum();
+                if let Some(deadline) = cause
+                    .racy_timestamp()
+                    .and_then(|timestamp| timestamp.checked_add(maximum))
+                {
+                    let wait = deadline.duration_since(now).unwrap_or_default();
+                    tracing::warn!(
+                        ?cause,
+                        ?wait,
+                        ?maximum,
+                        "update_paths fence refused a timestamp beyond its bounded wait"
+                    );
+                }
+            }
+            return Err(SearchToolsServiceError::internal(format!(
+                "The update cannot be certified: {cause}. Call `refresh` for a full rebuild instead."
+            )));
+        }
     }
 
     fn handle_activate_workspace(
@@ -10855,18 +15631,11 @@ impl SearchToolsService {
             return Err(self.workspace_activation_not_ready());
         }
         let mut observed = self.observe_workspace_phase(&mut phase);
-        if let ProbeGuard::Write(session) = &mut guard {
-            if matches!(observed, Ok(WorkspacePreparation::Finished))
-                && let Some(installed) = self.install_finished_build_locked(session, &mut phase)
-            {
-                observed = installed.map(|()| WorkspacePreparation::Ready);
-            }
-            if let Some(session) = session.as_mut() {
-                let semantic_packs = Arc::clone(&session.semantic_packs);
-                if semantic_packs.reap_finished_worker() {
-                    session.settle_pack_stage(&semantic_packs);
-                }
-            }
+        if let ProbeGuard::Write(session) = &mut guard
+            && matches!(observed, Ok(WorkspacePreparation::Finished))
+            && let Some(installed) = self.install_finished_build_locked(session, &mut phase)
+        {
+            observed = installed.map(|()| WorkspacePreparation::Ready);
         }
         let WorkspacePhase::Bound(bound) = &*phase else {
             return Err(Self::unbound_error());
@@ -10940,8 +15709,9 @@ impl SearchToolsService {
     /// read-locked clone is picked up at the next call boundary — the same
     /// call-boundary consistency the previous always-write-locked code had
     /// (an event landing right after `apply_watcher_delta` already missed the
-    /// current call). Under `Manual`, the watcher is always `Disabled` and
-    /// this path never mutates the snapshot, so a read lock always suffices.
+    /// current call). Under `Manual`, the watcher is `Disabled`; a healthy
+    /// session needs only a read lock. A failed explicit source installation
+    /// retains pending work and uses this same retry path before answering.
     #[cfg(test)]
     fn snapshot_for_query(&self) -> Result<WorkspaceQueryScope, SearchToolsServiceError> {
         self.snapshot_after_updates(None)
@@ -10963,16 +15733,12 @@ impl SearchToolsService {
     }
 
     /// Apply the watcher's pending delta, taking the write lock only when
-    /// there is one. Manual sessions never mutate the snapshot from this path
-    /// (no watcher, no implicit updates driven by this call), so they never
-    /// take the write lock at all.
+    /// there is one. A healthy manual session has no implicit update work;
+    /// a failed explicit publication retains its recovery obligation here.
     fn apply_pending_watcher_delta(
         &self,
         cancellation: Option<&CancellationToken>,
     ) -> Result<(), SearchToolsServiceError> {
-        if self.update_strategy == UpdateStrategy::Manual {
-            return Ok(());
-        }
         {
             let guard = self.read_session()?;
             let session = guard.as_ref().ok_or_else(Self::closed_error)?;
@@ -10988,37 +15754,48 @@ impl SearchToolsService {
     /// Settle this snapshot's installed stage without holding the session
     /// lock while waiting. A deferred refresh first waits for the single
     /// worker slot, then its replacement's installed stage. Ordinary expensive
-    /// acquisition remains asynchronous. Library callers without a token have
-    /// no deadline, including while waiting for that slot.
+    /// acquisition remains asynchronous. A retired activation is restarted in
+    /// the background while queries continue using the installed source.
+    /// Library callers without a token have no deadline for these waits.
     fn settle_installed_pack_stage(
         &self,
         cancellation: Option<&CancellationToken>,
     ) -> Result<(Arc<WorkspaceAnalyzer>, Arc<SemanticPackWarm>), SearchToolsServiceError> {
         loop {
             check_snapshot_cancellation(cancellation)?;
-            let (semantic_packs, deferred) = {
+            let (semantic_packs, deferred, recovering) = {
                 let guard = self.read_session()?;
                 let session = guard.as_ref().ok_or_else(Self::closed_error)?;
+                if let Some(PackInstallFailure::Panicked(error)) = &session.pack_install_failure {
+                    return Err(error.clone());
+                }
                 (
                     Arc::clone(&session.semantic_packs),
                     session.refresh != PackRefresh::Idle,
+                    session.recovering_pack_install,
                 )
             };
             #[cfg(test)]
             self.observe_snapshot_acquisition(SnapshotAcquisitionPoint::BeforeInstalledWait);
-            if deferred {
-                semantic_packs.wait_for_worker_exit(cancellation)?;
-            } else {
-                semantic_packs.wait_for_installed_stage(cancellation)?;
+            if !recovering {
+                if deferred {
+                    semantic_packs.wait_for_worker_exit(cancellation)?;
+                } else {
+                    semantic_packs.wait_for_installed_stage(cancellation)?;
+                }
             }
             check_snapshot_cancellation(cancellation)?;
             let mut guard = self.write_session()?;
             let session = guard.as_mut().ok_or_else(Self::closed_error)?;
-            session.settle_pack_stage(&semantic_packs);
-            if Arc::ptr_eq(&session.semantic_packs, &semantic_packs)
-                && session.refresh == PackRefresh::Idle
+            session.settle_pack_stage(&semantic_packs)?;
+            if session.recovering_pack_install
+                || (Arc::ptr_eq(&session.semantic_packs, &semantic_packs)
+                    && session.refresh == PackRefresh::Idle)
             {
-                return Ok((Arc::clone(&session.snapshot), semantic_packs));
+                return Ok((
+                    Arc::clone(&session.snapshot),
+                    Arc::clone(&session.semantic_packs),
+                ));
             }
         }
     }
@@ -11044,13 +15821,25 @@ impl SearchToolsService {
             if Self::session_watcher_has_pending(session)
                 || !Arc::ptr_eq(&snapshot, &session.snapshot)
                 || !Arc::ptr_eq(&semantic_packs, &session.semantic_packs)
-                || session.refresh != PackRefresh::Idle
+                || (session.refresh != PackRefresh::Idle && !session.recovering_pack_install)
             {
                 continue;
             }
-            let activation = session.pack_activation();
+            // The worker queues a replacement before publishing its activation
+            // state. Keep that queue locked through the state read so the
+            // activation and the installed revision describe the same stage.
+            let queued = semantic_packs
+                .installed_snapshot
+                .lock()
+                .expect("semantic-pack snapshot mutex poisoned");
+            if queued.is_some() && !session.recovering_pack_install {
+                continue;
+            }
+            let activation = session.pack_activation_with_publication(queued.as_ref());
+            drop(queued);
             debug_assert!(
-                !matches!(activation, SessionPackActivation::WarmPending),
+                session.recovering_pack_install
+                    || !matches!(activation, SessionPackActivation::WarmPending),
                 "a settled query snapshot must not answer from a pending overlay (#13331)"
             );
             return Ok(WorkspaceQueryScope::new(
@@ -11069,14 +15858,14 @@ impl SearchToolsService {
         }
     }
 
-    /// Whether `session`'s watcher (if active) currently has a delta that a
-    /// call to `apply_watcher_delta` would act on. `Manual` sessions always
-    /// carry `SessionWatcher::Disabled`, so this is `false` for them too.
+    /// Whether the watcher or a prior failed publication has source work
+    /// that `apply_watcher_delta` must install before answering a query.
     fn session_watcher_has_pending(session: &WorkspaceSession) -> bool {
-        match &session.watcher {
-            SessionWatcher::Disabled => false,
-            SessionWatcher::Active(watcher) => watcher.has_pending(),
-        }
+        !session.pending_changes.is_empty()
+            || match &session.watcher {
+                SessionWatcher::Disabled => false,
+                SessionWatcher::Active(watcher) => watcher.has_pending(),
+            }
     }
 
     fn handle_get_symbol_sources(
@@ -11249,77 +16038,169 @@ impl SearchToolsService {
         })
     }
 
+    fn snapshot_selection_failure(session: &WorkspaceSession) -> Option<SearchToolsServiceError> {
+        WorkspaceQueryScope::new(
+            Arc::clone(&session.snapshot),
+            Arc::clone(&session.document_root),
+            session.pack_activation(),
+        )
+        .finish("watcher update", Ok(()))
+        .err()
+    }
+
+    /// Maintain watcher registration before normal incremental delivery.
+    fn with_watcher_delta<T>(
+        session: &mut WorkspaceSession,
+        consume: impl FnOnce(
+            &mut WorkspaceSession,
+            &crate::ChangeDelta,
+        ) -> Result<T, SearchToolsServiceError>,
+    ) -> Result<T, SearchToolsServiceError> {
+        if let SessionWatcher::Active(watcher) = &mut session.watcher {
+            watcher
+                .rearm_exclude_watch()
+                .map_err(SearchToolsServiceError::internal)?;
+        }
+        let (value, failure) = Self::with_pending_watcher_delta(session, consume)?;
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(value),
+        }
+    }
+
+    /// Explicit refresh must remain available even when watch registration
+    /// fails. A failed published snapshot retains delivery independently of
+    /// the consumer's response contract, as does any returned error.
+    fn with_pending_watcher_delta<T>(
+        session: &mut WorkspaceSession,
+        consume: impl FnOnce(
+            &mut WorkspaceSession,
+            &crate::ChangeDelta,
+        ) -> Result<T, SearchToolsServiceError>,
+    ) -> Result<(T, Option<SearchToolsServiceError>), SearchToolsServiceError> {
+        let delta = {
+            let _scope = profiling::scope("SearchToolsService::take_changed_files");
+            if let SessionWatcher::Active(watcher) = &session.watcher {
+                session.pending_changes.merge(watcher.take_changed_files());
+                session.pending_changes.clone()
+            } else {
+                crate::ChangeDelta::default()
+            }
+        };
+        if profiling::enabled() {
+            profiling::note(format!(
+                "watcher_delta files={} full_refresh={}",
+                delta.files.len(),
+                delta.requires_full_refresh,
+            ));
+        }
+        let result = consume(session, &delta);
+        let failure = if result.is_ok() {
+            Self::snapshot_selection_failure(session)
+        } else {
+            None
+        };
+        if result.is_ok()
+            && failure.is_none()
+            && matches!(session.watcher, SessionWatcher::Active(_))
+        {
+            session.pending_changes = Default::default();
+        }
+        result.map(|value| (value, failure))
+    }
+
     fn apply_watcher_delta(
         session: &mut WorkspaceSession,
         cancellation: Option<&CancellationToken>,
     ) -> Result<(), SearchToolsServiceError> {
         brokk_bifrost_analysis::analyzer::without_project_reads(|| {
             let _scope = profiling::scope("SearchToolsService::apply_watcher_delta");
-            let watcher = match &mut session.watcher {
-                SessionWatcher::Disabled => return Ok(()),
-                SessionWatcher::Active(watcher) => watcher,
-            };
-
-            let delta = {
-                let _scope = profiling::scope("SearchToolsService::take_changed_files");
-                watcher
-                    .rearm_exclude_watch()
-                    .map_err(SearchToolsServiceError::internal)?;
-                watcher.take_changed_files()
-            };
-            if profiling::enabled() {
-                profiling::note(format!(
-                    "watcher_delta files={} full_refresh={}",
-                    delta.files.len(),
-                    delta.requires_full_refresh
-                ));
-            }
-            if delta.requires_full_refresh {
-                session.snapshot = Arc::new({
-                    let _scope = profiling::scope("SearchToolsService::snapshot_update_all");
-                    Self::update_session_snapshot(session, None, cancellation)
-                });
-                session.refresh_pack_activation();
-                session.schedule_index_warm();
-                return Ok(());
-            }
-
-            // An event can name content the snapshot already indexed: an edit
-            // that `refresh` or `update_paths` read before the watcher
-            // reported it. Applying it would build an identical snapshot and
-            // restart pack activation for nothing, leaving the next answer
-            // pending on that warm (#12441). Unindexed inputs such as
-            // manifests and deleted files never match, so they always apply.
-            let changed_files = stale_symbol_source_files(
-                session.snapshot.analyzer(),
-                delta.files.into_iter().collect(),
-            )?;
-            if delta.revalidate_listing {
+            if matches!(session.watcher, SessionWatcher::Disabled) {
+                // A manual query can recover only the paths from a failed
+                // explicit publication. Watcher delivery is disabled.
+                let changed_files: BTreeSet<_> =
+                    session.pending_changes.files.iter().cloned().collect();
                 if changed_files.is_empty() {
-                    let project = session.snapshot.analyzer().project();
-                    // Structural Unknown inputs already require a walk on each
-                    // real update. Keep the pre-#13071 behavior for index-only
-                    // churn there; the next real update observes its membership.
-                    // An ignore-rule edit (info/exclude) always revalidates, as
-                    // it did before #13071.
-                    if !delta.ignore_input_changed && project.listing_receipt_structurally_unknown()
-                    {
-                        return Ok(());
-                    }
-                    match session.snapshot.revalidate_listing_membership() {
-                        Ok(false) => return Ok(()),
-                        Ok(true) => {}
-                        Err(error) => {
-                            // The normal update publishes the failure and
-                            // keeps retry obligations visible to readers.
-                            tracing::warn!(%error, "watcher listing revalidation failed");
+                    return Ok(());
+                }
+                let fence = session
+                    .snapshot
+                    .begin_pending_candidate_fence()
+                    .map_err(snapshot_pin_error)?;
+                let snapshot = Self::build_snapshot_update(session, &changed_files, cancellation);
+                Self::publish_snapshot_update(
+                    session,
+                    snapshot,
+                    &changed_files,
+                    cancellation,
+                    fence,
+                )?;
+                return match Self::snapshot_selection_failure(session) {
+                    Some(error) => Err(error),
+                    None => Ok(()),
+                };
+            }
+            Self::with_watcher_delta(session, |session, delta| {
+                if delta.requires_full_refresh {
+                    let fence = session
+                        .snapshot
+                        .begin_pending_candidate_fence()
+                        .map_err(snapshot_pin_error)?;
+                    let next = Arc::new({
+                        let _scope = profiling::scope("SearchToolsService::snapshot_update_all");
+                        Self::update_session_snapshot(session, None, cancellation)
+                    });
+                    session.publish_with_fence(next, None, fence)?;
+                    session.refresh_pack_activation();
+                    session.schedule_index_warm();
+                    return Ok(());
+                }
+
+                // An event can name content the snapshot already indexed: an edit
+                // that `refresh` or `update_paths` read before the watcher
+                // reported it. Applying it would build an identical snapshot and
+                // restart pack activation for nothing, leaving the next answer
+                // pending on that warm (#12441). Unindexed inputs such as
+                // manifests and deleted files never match, so they always apply.
+                let changed_files = stale_symbol_source_files(
+                    session.snapshot.analyzer(),
+                    delta.files.iter().cloned().collect(),
+                )?;
+                // Recovery is an update obligation even if the listing owner
+                // has already observed equal membership after the failed pass.
+                // Source I/O must still be classified before attempting it.
+                if Self::snapshot_selection_failure(session).is_some() {
+                    return Self::apply_snapshot_update(session, changed_files, cancellation);
+                }
+
+                if delta.revalidate_listing {
+                    if changed_files.is_empty() {
+                        let project = session.snapshot.analyzer().project();
+                        // Structural Unknown inputs already require a walk on each
+                        // real update. Keep the pre-#13071 behavior for index-only
+                        // churn there; the next real update observes its membership.
+                        // An ignore-rule edit (info/exclude) always revalidates, as
+                        // it did before #13071.
+                        if !delta.ignore_input_changed
+                            && project.listing_receipt_structurally_unknown()
+                        {
+                            return Ok(());
+                        }
+                        match session.snapshot.revalidate_listing_membership() {
+                            Ok(false) => return Ok(()),
+                            Ok(true) => {}
+                            Err(error) => {
+                                // The normal update publishes the failure and
+                                // keeps retry obligations visible to readers.
+                                tracing::warn!(%error, "watcher listing revalidation failed");
+                            }
                         }
                     }
+                    Self::apply_snapshot_update(session, changed_files, cancellation)
+                } else {
+                    Self::apply_changed_files(session, changed_files, cancellation)
                 }
-                Self::apply_snapshot_update(session, changed_files, cancellation)
-            } else {
-                Self::apply_changed_files(session, changed_files, cancellation)
-            }
+            })
         })
     }
 
@@ -11390,37 +16271,94 @@ impl SearchToolsService {
         changed_files: BTreeSet<ProjectFile>,
         cancellation: Option<&CancellationToken>,
     ) -> Result<(), SearchToolsServiceError> {
+        session
+            .pending_changes
+            .files
+            .extend(changed_files.iter().cloned());
+        let fence = session
+            .snapshot
+            .begin_pending_candidate_fence()
+            .map_err(snapshot_pin_error)?;
+        let snapshot = Self::build_snapshot_update(session, &changed_files, cancellation);
+        Self::publish_snapshot_update(session, snapshot, &changed_files, cancellation, fence)
+    }
+
+    /// Build the incremental successor of the published snapshot over
+    /// `changed_files` without publishing it.
+    fn build_snapshot_update(
+        session: &WorkspaceSession,
+        changed_files: &BTreeSet<ProjectFile>,
+        cancellation: Option<&CancellationToken>,
+    ) -> Arc<WorkspaceAnalyzer> {
         brokk_bifrost_analysis::analyzer::without_project_reads(|| {
             if profiling::enabled() {
                 profiling::note(format!("snapshot_changed_files={}", changed_files.len()));
             }
-            let refresh_global_inputs = changed_files_refresh_global_pack_inputs(&changed_files);
-            session.snapshot = Arc::new({
-                let _scope = profiling::scope("SearchToolsService::snapshot_update");
-                Self::update_session_snapshot(session, Some(&changed_files), cancellation)
-            });
-            let refresh_packs = refresh_global_inputs || session.pack_activation_scope_changed();
-            let stale = session.snapshot.stale_dependency_ecosystems();
+            let _scope = profiling::scope("SearchToolsService::snapshot_update");
+            Arc::new(Self::update_session_snapshot(
+                session,
+                Some(changed_files),
+                cancellation,
+            ))
+        })
+    }
+
+    /// Publish an incremental successor built by [`Self::build_snapshot_update`],
+    /// then refresh the tool contexts, packs and index warm it affects.
+    fn publish_snapshot_update(
+        session: &mut WorkspaceSession,
+        snapshot: Arc<WorkspaceAnalyzer>,
+        changed_files: &BTreeSet<ProjectFile>,
+        cancellation: Option<&CancellationToken>,
+        fence: Option<crate::analyzer::store::PendingCandidateFenceGuard>,
+    ) -> Result<(), SearchToolsServiceError> {
+        brokk_bifrost_analysis::analyzer::without_project_reads(|| {
+            let refresh_packs = changed_files_refresh_global_pack_inputs(changed_files)
+                || session.pack_activation_scope_changed_for(&snapshot);
             if !refresh_packs {
-                session.refresh_updated_contexts(&changed_files, cancellation)?;
+                WorkspaceSession::refresh_updated_contexts_for(
+                    &snapshot,
+                    changed_files,
+                    cancellation,
+                )?;
             }
-            if refresh_packs || session.snapshot.requires_whole_dependency_refresh() {
-                // Activation already rediscovers tool contexts for this snapshot.
-                session.refresh_pack_activation();
-            } else if !stale.is_empty() {
-                session.refresh_dependency_ecosystems(&stale);
-            } else if matches!(
-                session.snapshot.analyzer().semantic_model_overlay_read(),
-                crate::analyzer::semantic_model::SemanticModelOverlayRead::Pending(_)
-            ) {
-                // Scoped dependency refreshes preserve sibling evidence. Only
-                // model-only invalidation needs the whole activation path.
-                // That path coalesces with an already running warm.
-                session.refresh_pack_activation();
-            }
-            session.schedule_index_warm();
+            session.publish_with_fence(snapshot, None, fence)?;
+            Self::refresh_after_snapshot_update(session, changed_files, refresh_packs);
             Ok(())
         })
+    }
+
+    fn refresh_after_snapshot_update(
+        session: &mut WorkspaceSession,
+        changed_files: &BTreeSet<ProjectFile>,
+        refresh_packs: bool,
+    ) {
+        if Self::snapshot_selection_failure(session).is_none() {
+            session
+                .pending_changes
+                .files
+                .retain(|file| !changed_files.contains(file));
+        }
+        #[cfg(test)]
+        {
+            session.snapshot_publications += 1;
+        }
+        let stale = session.snapshot.stale_dependency_ecosystems();
+        if refresh_packs || session.snapshot.requires_whole_dependency_refresh() {
+            // Activation already rediscovers tool contexts for this snapshot.
+            session.refresh_pack_activation();
+        } else if !stale.is_empty() {
+            session.refresh_dependency_ecosystems(&stale);
+        } else if matches!(
+            session.snapshot.analyzer().semantic_model_overlay_read(),
+            crate::analyzer::semantic_model::SemanticModelOverlayRead::Pending(_)
+        ) {
+            // Scoped dependency refreshes preserve sibling evidence. Only
+            // model-only invalidation needs the whole activation path.
+            // That path coalesces with an already running warm.
+            session.refresh_pack_activation();
+        }
+        session.schedule_index_warm();
     }
 
     fn decode_and_run<P, R>(
@@ -11664,6 +16602,7 @@ impl SearchToolsService {
         let decode_selection_elapsed = preparation_started.elapsed();
         let DecodedRunPolicy {
             sources,
+            selected_roots,
             inline_suppression_prefix,
             policy_inputs,
             selected_policy_ids,
@@ -11671,6 +16610,10 @@ impl SearchToolsService {
             include_stage_timings,
         } = decoded;
         let root = self.service_root()?;
+        if let Some(roots) = selected_roots.as_deref() {
+            crate::scoped_project::validate_resident_selected_roots_on_disk(&root, roots)
+                .map_err(SearchToolsServiceError::invalid_params)?;
+        }
         let (sources, options) = crate::scoped_project::prepare_policy_source_request(
             &root,
             &sources,
@@ -11700,6 +16643,7 @@ impl SearchToolsService {
         if suppression_preflight.is_valid() {
             let preparation = RunPolicySnapshotPreparation {
                 sources,
+                selected_roots,
                 policy_inputs,
                 selected_policy_ids,
                 options,
@@ -11739,6 +16683,7 @@ impl SearchToolsService {
     ) -> Result<RunPolicyPreparation, SearchToolsServiceError> {
         let RunPolicySnapshotPreparation {
             sources,
+            selected_roots,
             policy_inputs,
             selected_policy_ids,
             options,
@@ -11790,6 +16735,7 @@ impl SearchToolsService {
             let root = snapshot.enter().analyzer().project().root().to_path_buf();
             return Ok(RunPolicyPreparation::Ready(Box::new(PreparedRunPolicy {
                 sources,
+                selected_roots,
                 workspace_generation,
                 snapshot,
                 root,
@@ -11937,11 +16883,12 @@ impl SearchToolsService {
     ) -> Result<ToolOutput, SearchToolsServiceError> {
         let PreparedRunPolicy {
             sources,
+            selected_roots,
             workspace_generation,
             snapshot,
             root,
             policy_inputs,
-            options,
+            mut options,
             selection_elapsed,
             suppression_preflight,
             suppression_preflight_elapsed,
@@ -11963,27 +16910,63 @@ impl SearchToolsService {
             retryable_stale_generation: false,
         };
         // This is the publication lock used by update_paths and watcher application.
-        // Keep it until scoped consumption finishes, including snapshot validation.
-        let publication_guard = if sources.is_empty() {
+        // Keep it until scoped/resident-selected consumption finishes, including snapshot validation.
+        let publication_guard = if sources.is_empty() && selected_roots.is_none() {
             None
         } else {
             Some(self.write_session()?)
         };
-        if publication_guard
+        let has_publication_lock = publication_guard
             .as_ref()
-            .is_some_and(|guard| guard.is_some())
-            && workspace_generation != self.workspace_generation()
-        {
+            .is_some_and(|guard| guard.is_some());
+        if has_publication_lock && workspace_generation != self.workspace_generation() {
             return Err(refuse_stale_sources(
                 "workspace changed before scoped policy evaluation; update_paths and retry"
                     .to_owned(),
             ));
         }
         let mut resident_members = std::collections::BTreeSet::new();
-        if publication_guard
-            .as_ref()
-            .is_some_and(|guard| guard.is_some())
-        {
+        let mut resident_refused_oids = std::collections::HashMap::new();
+        if let Some(selected_roots) = selected_roots {
+            let session = publication_guard
+                .as_ref()
+                .and_then(|guard| guard.as_ref())
+                .ok_or_else(Self::closed_error)?;
+            if !snapshot.has_source(&session.snapshot) {
+                return Err(refuse_stale_sources(
+                    "workspace snapshot changed before selected-roots policy evaluation; update_paths and retry"
+                        .to_owned(),
+                ));
+            }
+            {
+                let resident = snapshot.enter();
+                crate::scoped_project::verify_resident_selected_roots_against_generation(
+                    &root,
+                    resident.analyzer(),
+                    &selected_roots,
+                    true,
+                    cancellation,
+                )
+                .map_err(|error| match error {
+                    crate::scoped_project::ResidentSelectedRootResolutionError::InvalidParams(
+                        message,
+                    ) => SearchToolsServiceError::invalid_params(message),
+                    crate::scoped_project::ResidentSelectedRootResolutionError::StaleGeneration(
+                        message,
+                    ) => refuse_stale_sources(message),
+                    crate::scoped_project::ResidentSelectedRootResolutionError::Cancelled => {
+                        let message =
+                            "run_policy selected-roots freshness verification was cancelled";
+                        if cancellation.is_some_and(CancellationToken::is_timed_out) {
+                            SearchToolsServiceError::deadline_exceeded(message)
+                        } else {
+                            SearchToolsServiceError::internal(message)
+                        }
+                    }
+                })?;
+            }
+            options = options.with_resident_selected_roots(selected_roots);
+        } else if has_publication_lock {
             let resident = snapshot.enter();
             let inventory = resident.analyzer().indexed_source_files();
             if !inventory.complete {
@@ -11991,11 +16974,21 @@ impl SearchToolsService {
                     "resident indexed membership is incomplete; update_paths and retry".to_owned(),
                 ));
             }
-            let paths: Vec<String> = inventory
+            let mut paths: Vec<PathBuf> = inventory
                 .rows
                 .iter()
-                .map(|file| file.rel_path().to_string_lossy().replace('\\', "/"))
+                .map(|file| file.rel_path().to_path_buf())
                 .collect();
+            for entry in &inventory.known_non_indexed {
+                if let brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedReason::SourceAdmissionRefused {
+                    blob_oid,
+                    ..
+                } = entry.reason()
+                {
+                    paths.push(entry.path().to_path_buf());
+                    resident_refused_oids.insert(entry.path().to_path_buf(), *blob_oid);
+                }
+            }
             for source in &sources {
                 if source.trim().is_empty() {
                     continue;
@@ -12055,6 +17048,19 @@ impl SearchToolsService {
                 if selected_paths != resident_members {
                     return Err(refuse_stale_sources("source membership changed during scoped construction; update_paths and retry".to_owned()));
                 }
+                let selected_inventory = selected.analyzer().indexed_source_files();
+                let selected_refused_oids: std::collections::HashMap<PathBuf, git2::Oid> =
+                    selected_inventory
+                        .known_non_indexed
+                        .iter()
+                        .filter_map(|entry| match entry.reason() {
+                            brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedReason::SourceAdmissionRefused {
+                                blob_oid,
+                                ..
+                            } => Some((entry.path().to_path_buf(), *blob_oid)),
+                            _ => None,
+                        })
+                        .collect();
                 for file in selected
                     .analyzer()
                     .project()
@@ -12065,8 +17071,17 @@ impl SearchToolsService {
                     if !resident.analyzer().owns_source_file(file) {
                         continue;
                     }
-                    let oid = selected.analyzer().indexed_blob_oid(file);
-                    if oid.is_none() || oid != resident.analyzer().indexed_blob_oid(file) {
+                    let resident_refused = resident_refused_oids.get(file.rel_path()).copied();
+                    let selected_refused = selected_refused_oids.get(file.rel_path()).copied();
+                    let matches = match (resident_refused, selected_refused) {
+                        (Some(resident_oid), Some(selected_oid)) => resident_oid == selected_oid,
+                        (None, None) => {
+                            let oid = selected.analyzer().indexed_blob_oid(file);
+                            oid.is_some() && oid == resident.analyzer().indexed_blob_oid(file)
+                        }
+                        (Some(_), None) | (None, Some(_)) => false,
+                    };
+                    if !matches {
                         return Err(refuse_stale_sources(format!(
                             "scoped source differs from resident snapshot: {file:?}; update_paths and retry"
                         )));
@@ -12165,6 +17180,13 @@ impl SearchToolsService {
     ) -> Result<std::sync::RwLockReadGuard<'_, Option<WorkspaceSession>>, SearchToolsServiceError>
     {
         self.ensure_ready()?;
+        #[cfg(test)]
+        crate::scoped_project::SESSION_LOCK_BLOCKED_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                assert!(self.session.try_read().is_err());
+                hook();
+            }
+        });
         self.session
             .read()
             .map_err(|_| SearchToolsServiceError::internal("SearchToolsService lock poisoned"))
@@ -12553,10 +17575,71 @@ fn activate_session_semantic_packs(
     .map(Arc::new)
 }
 
-/// The installed-pack stage of [`activate_session_semantic_packs`]: the cheap
-/// stage of the session's activation, which the query path awaits (issue
-/// #3401). An unavailable activation reports the same stated stderr failure
-/// and structured failure state as the full stage.
+enum StartupPackActivation<'a> {
+    Eager,
+    Deferred(&'a dyn Fn(Arc<WorkspaceAnalyzer>) -> Result<Arc<SemanticPackWarm>, String>),
+}
+
+/// Startup has no accepted source boundary yet. A stale initial candidate
+/// gets one rebuild, but all lease acquisition still happens in install_snapshot.
+fn assemble_session_with_activation(
+    project: Arc<dyn Project>,
+    mut workspace: WorkspaceAnalyzer,
+    update_strategy: UpdateStrategy,
+    startup_index_warm: StartupIndexWarm,
+    watcher_starter: &WatcherStarter,
+    observation: Option<&crate::workspace_progress::BuildObservation>,
+    activation: StartupPackActivation<'_>,
+) -> Result<WorkspaceSession, String> {
+    for attempt in 0..2 {
+        let candidate = Arc::new(workspace);
+        match assemble_session_attempt(
+            Arc::clone(&project),
+            Arc::clone(&candidate),
+            update_strategy,
+            startup_index_warm,
+            watcher_starter,
+            &activation,
+        ) {
+            Ok(session) => return Ok(session),
+            Err(error)
+                if attempt == 0
+                    && error.code == SearchToolsServiceErrorCode::SnapshotInstallRefused =>
+            {
+                let config = candidate
+                    .config()
+                    .expect("a persisted candidate has a configuration")
+                    .clone();
+                let budget = candidate
+                    .store()
+                    .expect("a persisted candidate has a store")
+                    .retention_budget()
+                    .clone();
+                let host = candidate.analyzer().host_activation_context();
+                project.invalidate_cached_file_listing();
+                workspace = build_persisted_analyzer_with_budget(
+                    Arc::clone(&project),
+                    config,
+                    update_strategy,
+                    observation,
+                    &budget,
+                )
+                .map_err(|error| format!("Failed to rebuild stale startup candidate: {error}"))?;
+                if let Some(host) = host {
+                    workspace
+                        .analyzer()
+                        .bind_host_activation_context(host)
+                        .map_err(|error| {
+                            format!("Failed to bind stale startup rebuild: {error}")
+                        })?;
+                }
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    unreachable!("the second assembly either succeeds or returns its error")
+}
+
 /// Assemble a `WorkspaceSession` from a built project + analyzer: wrap the
 /// analyzer in an `Arc`, start the file watcher (per `update_strategy`), and
 /// create the session state.
@@ -12572,18 +17655,14 @@ fn assemble_session(
     startup_index_warm: StartupIndexWarm,
     watcher_starter: &WatcherStarter,
 ) -> Result<WorkspaceSession, String> {
-    let workspace = workspace.0;
-    let semantic_packs = Arc::new(SemanticPackWarm::settled(activate_session_semantic_packs(
-        project.root(),
-        &workspace,
-    )));
-    assemble_session_with_warm(
+    assemble_session_with_activation(
         project,
-        Arc::new(workspace),
+        workspace.0,
         update_strategy,
         startup_index_warm,
         watcher_starter,
-        semantic_packs,
+        None,
+        StartupPackActivation::Eager,
     )
 }
 
@@ -12608,17 +17687,19 @@ fn assemble_session_deferred(
     update_strategy: UpdateStrategy,
     startup_index_warm: StartupIndexWarm,
     watcher_starter: &WatcherStarter,
+    observation: Option<&crate::workspace_progress::BuildObservation>,
 ) -> Result<WorkspaceSession, String> {
-    let workspace = Arc::new(workspace.0);
-    let semantic_packs =
-        SemanticPackWarm::spawn(project.root().to_path_buf(), Arc::clone(&workspace))?;
-    assemble_session_with_warm(
+    let root = project.root().to_path_buf();
+    assemble_session_with_activation(
         project,
-        workspace,
+        workspace.0,
         update_strategy,
         startup_index_warm,
         watcher_starter,
-        semantic_packs,
+        observation,
+        StartupPackActivation::Deferred(&|workspace| {
+            SemanticPackWarm::spawn(root.clone(), workspace)
+        }),
     )
 }
 
@@ -12632,48 +17713,76 @@ fn assemble_session_deferred_held(
     watcher_starter: &WatcherStarter,
     hold: Arc<PackWarmHold>,
 ) -> Result<WorkspaceSession, String> {
-    let workspace = Arc::new(workspace.0);
-    let semantic_packs =
-        SemanticPackWarm::spawn_held(project.root().to_path_buf(), Arc::clone(&workspace), hold)?;
-    assemble_session_with_warm(
+    let root = project.root().to_path_buf();
+    assemble_session_with_activation(
         project,
-        workspace,
+        workspace.0,
         update_strategy,
         startup_index_warm,
         watcher_starter,
-        semantic_packs,
+        None,
+        StartupPackActivation::Deferred(&|workspace| {
+            SemanticPackWarm::spawn_held(root.clone(), workspace, Arc::clone(&hold))
+        }),
     )
 }
 
-fn assemble_session_with_warm(
+fn assemble_session_attempt(
     project: Arc<dyn Project>,
-    workspace: Arc<WorkspaceAnalyzer>,
+    snapshot: Arc<WorkspaceAnalyzer>,
     update_strategy: UpdateStrategy,
     startup_index_warm: StartupIndexWarm,
     watcher_starter: &WatcherStarter,
-    semantic_packs: Arc<SemanticPackWarm>,
-) -> Result<WorkspaceSession, String> {
-    struct AssemblyWarm(Option<Arc<SemanticPackWarm>>);
-    impl Drop for AssemblyWarm {
-        fn drop(&mut self) {
-            if let Some(warm) = self.0.take() {
-                warm.search_warm_cancellation.cancel();
-                warm.wait_for_worker();
-            }
-        }
+    activation: &StartupPackActivation<'_>,
+) -> Result<WorkspaceSession, SearchToolsServiceError> {
+    let document_root = Arc::new(WorkspaceRoot::open(project.root()).map_err(|error| {
+        SearchToolsServiceError::internal(format!(
+            "Failed to open workspace document root: {error}"
+        ))
+    })?);
+    let mut session = WorkspaceSession {
+        #[cfg(test)]
+        snapshot_publications: 0,
+        snapshot: Arc::clone(&snapshot),
+        revision: None,
+        records_revisions: update_strategy == UpdateStrategy::Manual,
+        hosted_jvm_refresh: None,
+        document_root,
+        semantic_packs: Arc::new(SemanticPackWarm::settled(None)),
+        retired_pack_warms: Vec::new(),
+        refresh: PackRefresh::Idle,
+        recovering_pack_install: false,
+        pack_candidate_lost_generation: false,
+        pack_settler: None,
+        pack_install_failure: None,
+        watcher: SessionWatcher::Disabled,
+        pending_changes: Default::default(),
+        usage_index_warm: None,
+        index_warmer: IndexWarmer::new(),
+        fence_pins: Vec::new(),
+        current_pins: Vec::new(),
+        lifetime: None,
+    };
+    session
+        .install_snapshot(snapshot)
+        .map_err(snapshot_pin_error)?;
+    if let StartupPackActivation::Eager = activation {
+        let activated = Arc::new(session.snapshot.clone_for_pack_activation());
+        let eager_documents = Some(crate::revision_record::observe_pack_documents(
+            project.root(),
+        ));
+        let outcome = activate_session_semantic_packs(project.root(), &activated);
+        session
+            .install_pack_snapshot(activated)
+            .map_err(snapshot_pin_error)?;
+        session.semantic_packs = Arc::new(SemanticPackWarm {
+            eager_documents,
+            ..SemanticPackWarm::settled(outcome)
+        });
     }
-    let mut assembly_warm = AssemblyWarm(Some(Arc::clone(&semantic_packs)));
-    let document_root = Arc::new(
-        WorkspaceRoot::open(project.root())
-            .map_err(|error| format!("Failed to open workspace document root: {error}"))?,
-    );
-    let watcher = start_session_watcher(
-        Arc::clone(&project),
-        &workspace,
-        update_strategy,
-        watcher_starter,
-    )?;
-    let snapshot = workspace;
+    session.watcher =
+        start_session_watcher(project, &session.snapshot, update_strategy, watcher_starter)
+            .map_err(SearchToolsServiceError::internal)?;
     // Bring the persisted per-file Rust usage facts up to date off the request
     // path (issue #1416). Under the native engine there is no whole-workspace
     // index left to build, so what this buys is repair: a live blob whose
@@ -12688,8 +17797,10 @@ fn assemble_session_with_warm(
     // workspace with a vendored Rust tree paid it for work it never queried
     // (d8920a38). `StartupIndexWarm::OnDemand` leaves the repair to the first
     // query that needs it.
-    let usage_index_warm = if startup_index_warm == StartupIndexWarm::AtStartup {
-        let snapshot = Arc::clone(&snapshot);
+    session.usage_index_warm = if startup_index_warm == StartupIndexWarm::AtStartup {
+        let snapshot = Arc::clone(&session.snapshot);
+        #[cfg(test)]
+        let observer = STARTUP_USAGE_WARM_SNAPSHOT.with(std::cell::Cell::take);
         // Background work counts as activity for the idle heap release (#12661): taken before the spawn, held until the thread ends.
         let heap_activity = brokk_bifrost_core::heap_release::IdleHeapRelease::process().warm();
         Some(
@@ -12697,29 +17808,29 @@ fn assemble_session_with_warm(
                 .name("bifrost-usage-index-warm".to_string())
                 .spawn(move || {
                     let _heap_activity = heap_activity;
+                    #[cfg(test)]
+                    if let Some(observer) = observer {
+                        observer.send(Arc::downgrade(&snapshot)).unwrap();
+                    }
                     brokk_bifrost_analysis::analyzer::without_project_reads(|| {
                         let _scope =
                             profiling::scope("mcp_cold.query_index_construction.rust_usage");
                         snapshot.warm_rust_usage_facts();
                     })
                 })
-                .map_err(|error| format!("Failed to spawn usage-index warm thread: {error}"))?,
+                .map_err(|error| {
+                    SearchToolsServiceError::internal(format!(
+                        "Failed to spawn usage-index warm thread: {error}"
+                    ))
+                })?,
         )
     } else {
         None
     };
-    let session = WorkspaceSession {
-        snapshot,
-        document_root,
-        semantic_packs,
-        retired_pack_warms: Vec::new(),
-        refresh: PackRefresh::Idle,
-        watcher,
-        usage_index_warm,
-        index_warmer: IndexWarmer::new(),
-        lifetime: None,
-    };
-    drop(assembly_warm.0.take());
+    if let StartupPackActivation::Deferred(activate) = activation {
+        session.semantic_packs =
+            activate(Arc::clone(&session.snapshot)).map_err(SearchToolsServiceError::internal)?;
+    }
     Ok(session)
 }
 
@@ -12791,19 +17902,37 @@ fn active_workspace_result_for_session(
     workspace_build: brokk_bifrost_tools::searchtools::WorkspaceBuildStatus,
     retiring_workspaces: Vec<brokk_bifrost_tools::searchtools::RetiringWorkspace>,
 ) -> Result<ToolOutput, SearchToolsServiceError> {
+    // A worker can publish its candidate before it publishes its status.
+    // Observe the status first, then check for a candidate we have not installed.
+    let warm_ready = session.semantic_packs.is_ready();
+    let overlay = session.semantic_packs.overlay_status();
+    let publication = session.uninstalled_pack_snapshot_matches_source();
+    let replacing_activation =
+        session.refresh != PackRefresh::Idle || session.recovering_pack_install;
     active_workspace_result(ActiveWorkspaceResult {
         workspace_path: root.display().to_string(),
         usage_index_ready: session.usage_index_ready(),
-        semantic_packs_ready: session.semantic_packs.is_ready()
-            && session.refresh == PackRefresh::Idle,
-        semantic_model_overlay: if session.refresh != PackRefresh::Idle {
+        semantic_packs_ready: warm_ready
+            && session.pack_install_failure.is_none()
+            && !replacing_activation
+            && publication.is_none(),
+        semantic_model_overlay: if let Some(failure) = &session.pack_install_failure {
+            SemanticModelOverlayStatus::Unavailable {
+                reason: failure.error().message.clone(),
+                budget: None,
+            }
+        } else if replacing_activation
+            || publication.is_some_and(|matches_source| {
+                !matches_source || !matches!(overlay, SemanticModelOverlayStatus::Pending { .. })
+            })
+        {
             SemanticModelOverlayStatus::Pending {
                 stage: SemanticModelWarmStage::ActivatingInstalledPacks,
                 pending_acquisitions: Vec::new(),
                 shipped_pack_acquisition: None,
             }
         } else {
-            session.semantic_packs.overlay_status()
+            overlay
         },
         session_subset: session_subset(session.snapshot.analyzer()),
         analyzer_ready: true,
@@ -12842,6 +17971,7 @@ fn unbound_test_service(
         build_progress: Arc::new(Default::default()),
         update_strategy,
         startup_index_warm: StartupIndexWarm::AtStartup,
+        hosted_resident: brokk_bifrost_core::hosted_resident::enabled(),
         watcher_starter,
         diff_snapshot_object_dir: None,
         diff_scoring: DiffScoringSession::default(),
@@ -12849,6 +17979,10 @@ fn unbound_test_service(
         #[cfg(any(test, feature = "test-support"))]
         semantic_model_runtime_limits: SemanticModelRuntimeLimits::default(),
         snapshot_acquisition_observer: Mutex::new(None),
+        #[cfg(test)]
+        update_paths_prefix_universe_builds: AtomicU64::new(0),
+        #[cfg(test)]
+        update_paths_full_refreshes: AtomicU64::new(0),
     }
 }
 
@@ -12858,6 +17992,7 @@ mod retention_census_control_tests {
 
     #[test]
     fn retention_census_control_does_not_start_an_unready_workspace() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let service = unbound_test_service(UpdateStrategy::Manual, production_watcher_starter());
         let result = service
             .call_tool_value("__bifrost_retention_census", serde_json::json!({}))
@@ -12881,6 +18016,7 @@ mod retention_census_control_tests {
 
     #[test]
     fn retention_census_control_refuses_pending_changes_and_changed_generation() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         std::fs::write(root.join("lib.rs"), "pub fn answer() {}\n").unwrap();
@@ -12965,6 +18101,7 @@ mod watcher_startup_tests {
     #[test]
     #[hardwon("#12752: ignore edits must reach the analyzer through the real watcher session")]
     fn ignore_membership_watcher_updates_match_fresh_answers() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace("Keep.java", "class Keep {}\n");
         git2::Repository::init(&root).unwrap();
         for name in ["GitHidden", "ExcludeHidden", "BifrostHidden"] {
@@ -13040,15 +18177,13 @@ mod watcher_startup_tests {
     #[hardwon("#13071: retained no-op membership revalidation lost the next save's point lineage")]
     fn index_revalidation_keeps_the_next_edit_point_path() {
         use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::full_selection_observation_count_for_test;
-        use brokk_bifrost_core::analyzer::project::{
-            IgnoreTestEnvironment, age_ignore_test_inputs,
-        };
+        use brokk_bifrost_core::analyzer::project::age_ignore_test_inputs;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("repo");
         std::fs::create_dir(&root).unwrap();
         let root = root.canonicalize().unwrap().normalize();
         std::fs::write(root.join("Model.java"), "class Model {}\n").unwrap();
-        let _env = IgnoreTestEnvironment::new(&temp.path().join("home"));
+        let _env = crate::test_ignore_home::IsolatedIgnoreHome::in_dir(&temp.path().join("home"));
         let repo = git2::Repository::init(&root).unwrap();
         let mut index = repo.index().unwrap();
         index.add_path(std::path::Path::new("Model.java")).unwrap();
@@ -13245,14 +18380,13 @@ mod watcher_startup_tests {
         "#13071: a structural-Unknown receipt dropped info/exclude edits with the index-only skip"
     )]
     fn exclude_edit_revalidates_under_a_structural_unknown_receipt() {
-        use brokk_bifrost_core::analyzer::project::IgnoreTestEnvironment;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("repo");
         std::fs::create_dir(&root).unwrap();
         let root = root.canonicalize().unwrap().normalize();
         std::fs::write(root.join("Model.java"), "class Model {}\n").unwrap();
         std::fs::write(root.join("Extra.java"), "class Extra {}\n").unwrap();
-        let _env = IgnoreTestEnvironment::new(&temp.path().join("home"));
+        let _env = crate::test_ignore_home::IsolatedIgnoreHome::in_dir(&temp.path().join("home"));
         let repo = git2::Repository::init(&root).unwrap();
         let mut index = repo.index().unwrap();
         index.add_path(std::path::Path::new("Model.java")).unwrap();
@@ -13340,15 +18474,13 @@ mod watcher_startup_tests {
         ) {
             return;
         }
-        use brokk_bifrost_core::analyzer::project::{
-            IgnoreTestEnvironment, age_ignore_test_inputs,
-        };
+        use brokk_bifrost_core::analyzer::project::age_ignore_test_inputs;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("repo");
         std::fs::create_dir(&root).unwrap();
         let root = root.canonicalize().unwrap().normalize();
         std::fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
-        let _env = IgnoreTestEnvironment::new(&temp.path().join("home"));
+        let _env = crate::test_ignore_home::IsolatedIgnoreHome::in_dir(&temp.path().join("home"));
         let repo = git2::Repository::init(&root).unwrap();
         std::fs::write(root.join(".gitignore"), "ignored.rs\n").unwrap();
         std::fs::write(root.join("ignored.rs"), "pub fn hidden() {}\n").unwrap();
@@ -13485,6 +18617,400 @@ mod watcher_startup_tests {
     fn workspace(file: &str, source: &str) -> (tempfile::TempDir, PathBuf) {
         let (temp, root) = super::test_workspace(file, source);
         (temp, root.normalize())
+    }
+
+    #[test]
+    #[hardwon(
+        "#14695: policy unit runs skipped adopted C++ include fragments and reported complete without their findings"
+    )]
+    fn run_policy_units_and_whole_runs_agree_on_adopted_include_fragments() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let (_temp, root) = workspace(
+            "main.cpp",
+            "#include \"frag.inc\"\nint other() { return 0; }\n",
+        );
+        // frag.inc has no C++ extension; the C++ analyzer adopts it through the
+        // include. util.cpp is the extension-matched control.
+        std::fs::write(root.join("frag.inc"), "int target() { return 0; }\n").unwrap();
+        std::fs::write(root.join("util.cpp"), "int target() { return 1; }\n").unwrap();
+        std::fs::write(
+            root.join("policy.rqlp"),
+            r#"(policy :schema-version 1 :id "test.fragment-units" :name "Fragment units" :message "hit" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language cpp (function :name "target")))))"#,
+        )
+        .unwrap();
+        // Declaration operands make the intersection prefix-eligible, so its
+        // unit run seeds prefix probes, which resolve each seed's provider.
+        std::fs::write(
+            root.join("intersect.rqlp"),
+            r#"(policy :schema-version 1 :id "test.fragment-prefix" :name "Fragment prefix" :message "hit" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (intersect (enclosing-decl (language cpp (function :name "target"))) (enclosing-decl (language cpp (function)))))))"#,
+        )
+        .unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        crate::test_git_support::commit_all_without_parent(
+            &repo,
+            "initial",
+            &git2::Signature::now("Bifrost Test", "test@example.com").unwrap(),
+        );
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let findings = |arguments: serde_json::Value| {
+            let result = service
+                .call_tool_value("run_policy", arguments.clone())
+                .unwrap_or_else(|error| panic!("{arguments}: {error:?}"));
+            let run = result["report"]["runs"][0].clone();
+            assert_eq!(
+                run["completion"]["type"],
+                json!("complete"),
+                "{arguments}: {run}"
+            );
+            let mut paths = run["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|finding| finding["primary"]["path"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>();
+            paths.sort();
+            (
+                paths,
+                result["report"]["incremental"]["policies"][0].clone(),
+            )
+        };
+        let expected = vec!["frag.inc".to_owned(), "util.cpp".to_owned()];
+        for policy in ["policy.rqlp", "intersect.rqlp"] {
+            for incremental in [true, false] {
+                let (paths, _) = findings(
+                    json!({"policy_files": [policy], "evaluation_date": "2026-11-20", "incremental": incremental}),
+                );
+                assert_eq!(paths, expected, "{policy} incremental={incremental}");
+            }
+        }
+        // A diff run reports its unit review: both policies stay sliced (the
+        // intersection through prefix units) and still find the fragment.
+        std::fs::write(
+            root.join("main.cpp"),
+            "#include \"frag.inc\"\nint other() { return 2; }\n",
+        )
+        .unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": ["main.cpp"]}))
+            .unwrap();
+        for policy in ["policy.rqlp", "intersect.rqlp"] {
+            let (paths, review) = findings(
+                json!({"policy_files": [policy], "evaluation_date": "2026-11-20", "diff_base": "HEAD"}),
+            );
+            assert_eq!(paths, expected, "{policy}: {review}");
+            assert_eq!(review["mode"], json!("sliced"), "{policy}: {review}");
+        }
+    }
+
+    fn pack_settler_idle(service: &SearchToolsService) -> usize {
+        let (probe, idle, release) = {
+            let guard = service.session.read().unwrap();
+            let settler = guard.as_ref().unwrap().pack_settler.as_ref().unwrap();
+            let (idle, release) = settler.probe.arm(PackSettlerPoint::Idle);
+            settler.signal.wake_only();
+            (Arc::clone(&settler.probe), idle, release)
+        };
+        assert_eq!(
+            idle.recv_timeout(PACK_WARM_TEST_HANG_GUARD).unwrap(),
+            PackSettlerPoint::Idle
+        );
+        drop(release);
+        probe.writes()
+    }
+
+    #[test]
+    #[hardwon("#15502: reporting a settlement panic could poison the session writer")]
+    fn panicked_pack_settlement_returns_recorded_error_even_with_poisoned_snapshot_mutex() {
+        let (_temp, root) = workspace("a.py", "a = 1\n");
+        let service = SearchToolsService::new_manual_ephemeral(root).unwrap();
+        let warm = {
+            let guard = service.session.read().unwrap();
+            Arc::clone(&guard.as_ref().unwrap().semantic_packs)
+        };
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _candidate = warm.installed_snapshot.lock().unwrap();
+            panic!("injected settlement panic");
+        }));
+        assert!(panic.is_err());
+        assert!(warm.installed_snapshot.is_poisoned());
+
+        let recorded = SearchToolsServiceError::internal("injected settlement panic".to_owned());
+        {
+            let mut guard = service.session.write().unwrap();
+            let session = guard.as_mut().unwrap();
+            let signal = Arc::clone(&session.pack_settler.as_ref().unwrap().signal);
+            session.pack_install_failure = Some(PackInstallFailure::Panicked(recorded.clone()));
+
+            // Seed pending work without scheduling a competing background attempt.
+            signal.pending.store(true, Ordering::Release);
+            let returned = session.settle_pack_stage(&warm).unwrap_err();
+            assert_eq!(returned.code, recorded.code);
+            assert_eq!(returned.message, recorded.message);
+            assert!(!signal.is_pending());
+
+            signal.pending.store(true, Ordering::Release);
+            session.sync_pack_settler_pending();
+            assert!(!signal.is_pending());
+        }
+        assert!(service.session.read().unwrap().is_some());
+    }
+
+    #[test]
+    #[hardwon("#15502: eager startup woke the settler without an install candidate")]
+    fn eager_session_startup_does_not_take_pack_settler_write_lock() {
+        let (_temp, root) = workspace("a.py", "a = 1\n");
+        let service = SearchToolsService::new_manual_ephemeral(root).unwrap();
+        assert_eq!(pack_settler_idle(&service), 0);
+    }
+
+    #[test]
+    #[hardwon("#15502: a consumed pack candidate left a queued background wake")]
+    fn foreground_settled_pack_candidate_suppresses_background_settler_write_lock() {
+        let (_temp, root) = workspace("a.py", "a = 1\n");
+        let hold = Arc::new(PackWarmHold {
+            settle_in_background: true,
+            ..PackWarmHold::new()
+        });
+        let service = service_with_held_warm(root, Arc::clone(&hold));
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        service.ensure_ready().unwrap();
+        let (warm, before_check, continue_settler) = {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            let settler = session.pack_settler.as_ref().unwrap();
+            let (before_check, continue_settler) =
+                settler.probe.arm(PackSettlerPoint::BeforePendingCheck);
+            (
+                Arc::clone(&session.semantic_packs),
+                before_check,
+                continue_settler,
+            )
+        };
+        hold.release();
+        assert_eq!(
+            before_check
+                .recv_timeout(PACK_WARM_TEST_HANG_GUARD)
+                .unwrap(),
+            PackSettlerPoint::BeforePendingCheck
+        );
+        service
+            .settle_installed_pack_stage(None)
+            .expect("foreground installs the candidate");
+        warm.wait_for_worker_exit(None).unwrap();
+        assert!(warm.reap_finished_worker());
+        drop(continue_settler);
+        assert_eq!(pack_settler_idle(&service), 0);
+    }
+
+    #[test]
+    #[hardwon("#15502: a warm worker exit repeated an already completed settlement")]
+    fn deferred_warm_exit_after_settlement_does_not_retake_session_write_lock() {
+        let (_temp, root) = workspace("a.py", "a = 1\n");
+        let before_exit = Arc::new(ExpensiveStageHold::new());
+        let hold = Arc::new(PackWarmHold {
+            settle_in_background: true,
+            before_exit: Some(Arc::clone(&before_exit)),
+            ..PackWarmHold::new()
+        });
+        let service = service_with_held_warm(root, Arc::clone(&hold));
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        service.ensure_ready().unwrap();
+        let (warm, installed, continue_settler) = {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            let (installed, continue_settler) = session
+                .pack_settler
+                .as_ref()
+                .unwrap()
+                .probe
+                .arm(PackSettlerPoint::Idle);
+            (
+                Arc::clone(&session.semantic_packs),
+                installed,
+                continue_settler,
+            )
+        };
+        hold.release();
+        assert_eq!(
+            installed.recv_timeout(PACK_WARM_TEST_HANG_GUARD).unwrap(),
+            PackSettlerPoint::Idle
+        );
+        drop(continue_settler);
+        assert_eq!(pack_settler_idle(&service), 1);
+        assert!(!warm.worker_exited.load(Ordering::Acquire));
+        before_exit.release();
+        warm.wait_for_worker_exit(None).unwrap();
+        assert!(warm.reap_finished_worker());
+        assert_eq!(pack_settler_idle(&service), 1);
+    }
+
+    #[test]
+    #[hardwon("#15502: a deferred refresh needs an exit wake even without a candidate")]
+    fn deferred_refresh_still_wakes_pack_settler_on_worker_exit() {
+        let (_temp, root) = workspace("a.py", "a = 1\n");
+        let hold = Arc::new(PackWarmHold {
+            settle_in_background: true,
+            ..PackWarmHold::new_panicking()
+        });
+        let service = service_with_held_warm(root, Arc::clone(&hold));
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        service.ensure_ready().unwrap();
+        let (warm, refresh, continue_settler) = {
+            let mut guard = service.session.write().unwrap();
+            let session = guard.as_mut().unwrap();
+            session.refresh_pack_activation();
+            assert_eq!(session.refresh, PackRefresh::DeferredWhole);
+            let (refresh, continue_settler) = session
+                .pack_settler
+                .as_ref()
+                .unwrap()
+                .probe
+                .arm(PackSettlerPoint::Idle);
+            (
+                Arc::clone(&session.semantic_packs),
+                refresh,
+                continue_settler,
+            )
+        };
+        // No terminal candidate will be published. Only the worker exit can
+        // wake the settler and release the deferred refresh.
+        hold.release();
+        assert_eq!(
+            refresh.recv_timeout(PACK_WARM_TEST_HANG_GUARD).unwrap(),
+            PackSettlerPoint::Idle
+        );
+        assert_deferred_refresh_settles(&service, &warm, continue_settler);
+    }
+
+    #[test]
+    #[hardwon("#15502: the superseded candidate must wait for the worker slot")]
+    fn deferred_refresh_with_installed_candidate_does_not_wake_settler_before_worker_exit() {
+        let (_temp, root) = workspace("a.py", "a = 1\n");
+        let before_exit = Arc::new(ExpensiveStageHold::new());
+        let hold = Arc::new(PackWarmHold {
+            settle_in_background: true,
+            before_exit: Some(Arc::clone(&before_exit)),
+            ..PackWarmHold::new()
+        });
+        let service = service_with_held_warm(root, Arc::clone(&hold));
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        service.ensure_ready().unwrap();
+        let (warm, probe) = {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            (
+                Arc::clone(&session.semantic_packs),
+                Arc::clone(&session.pack_settler.as_ref().unwrap().probe),
+            )
+        };
+        let (before_check, continue_settler) = probe.arm(PackSettlerPoint::BeforePendingCheck);
+        hold.release();
+        assert_eq!(
+            before_check
+                .recv_timeout(PACK_WARM_TEST_HANG_GUARD)
+                .unwrap(),
+            PackSettlerPoint::BeforePendingCheck
+        );
+        {
+            let mut guard = service.session.write().unwrap();
+            let session = guard.as_mut().unwrap();
+            assert!(warm.installed_snapshot.lock().unwrap().is_some());
+            assert!(!warm.worker_exited.load(Ordering::Acquire));
+            session.refresh_pack_activation();
+            assert_eq!(session.refresh, PackRefresh::DeferredWhole);
+        }
+        drop(continue_settler);
+        assert_eq!(pack_settler_idle(&service), 0);
+        assert!(warm.installed_snapshot.lock().unwrap().is_some());
+
+        let (refresh, continue_refresh) = probe.arm(PackSettlerPoint::WriteLocked);
+        before_exit.release();
+        assert_eq!(
+            refresh.recv_timeout(PACK_WARM_TEST_HANG_GUARD).unwrap(),
+            PackSettlerPoint::WriteLocked
+        );
+        let (refreshed, continue_settler) = probe.arm(PackSettlerPoint::Idle);
+        drop(continue_refresh);
+        assert_eq!(
+            refreshed.recv_timeout(PACK_WARM_TEST_HANG_GUARD).unwrap(),
+            PackSettlerPoint::Idle
+        );
+        assert_deferred_refresh_settles(&service, &warm, continue_settler);
+    }
+
+    fn assert_deferred_refresh_settles(
+        service: &SearchToolsService,
+        warm: &Arc<SemanticPackWarm>,
+        continue_settler: std::sync::mpsc::Sender<()>,
+    ) {
+        let (replacement, installed, continue_replacement) = {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            assert_eq!(session.refresh, PackRefresh::Idle);
+            assert!(!Arc::ptr_eq(warm, &session.semantic_packs));
+            let (installed, continue_replacement) = session
+                .pack_settler
+                .as_ref()
+                .unwrap()
+                .probe
+                .arm(PackSettlerPoint::WriteLocked);
+            (
+                Arc::clone(&session.semantic_packs),
+                installed,
+                continue_replacement,
+            )
+        };
+        drop(continue_settler);
+        assert_eq!(
+            installed.recv_timeout(PACK_WARM_TEST_HANG_GUARD).unwrap(),
+            PackSettlerPoint::WriteLocked
+        );
+        drop(continue_replacement);
+        assert_eq!(pack_settler_idle(service), 2);
+        assert!(replacement.installed_snapshot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    #[hardwon("#15502: JVM refresh polled the session writer while activation was parked")]
+    fn jvm_refresh_waits_for_worker_exit_without_polling_session_write_lock() {
+        let (_temp, root) = workspace("Wake.java", "class Wake {}\n");
+        let hold = Arc::new(PackWarmHold::new());
+        let service = service_with_held_warm(root, Arc::clone(&hold));
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        let (probe, events) = std::sync::mpsc::channel();
+        JVM_REFRESH_PROBE.set(Some(probe));
+        let ready = service.ensure_ready();
+        assert!(JVM_REFRESH_PROBE.take().is_none());
+        ready.unwrap();
+        let (warm, records) = {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            (
+                Arc::clone(&session.semantic_packs),
+                session.snapshot.store().unwrap().toolchain_verifications(),
+            )
+        };
+        assert!(records.signal_stale());
+        let observe = || events.recv_timeout(PACK_WARM_TEST_HANG_GUARD).unwrap();
+        assert_eq!(observe(), JvmRefreshPoint::WriteLocked);
+        assert_eq!(observe(), JvmRefreshPoint::WaitingForWorkerExit);
+        {
+            let guard = service
+                .session
+                .try_read()
+                .expect("JVM refresh released the writer");
+            assert_eq!(
+                guard.as_ref().unwrap().refresh,
+                PackRefresh::DeferredEcosystems
+            );
+            assert!(!warm.worker_exited.load(Ordering::Acquire));
+        }
+        hold.release();
+        while observe() != JvmRefreshPoint::Finished {}
+        let guard = service.session.read().unwrap();
+        let session = guard.as_ref().unwrap();
+        assert_eq!(session.refresh, PackRefresh::Idle);
+        assert!(warm.worker_exited.load(Ordering::Acquire));
     }
 
     #[test]
@@ -13632,6 +19158,7 @@ mod watcher_startup_tests {
         "#12999: scoped policy rebuilt live sources outside the resident publication fence"
     )]
     fn scoped_policy_refuses_overlapping_unreported_edit() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace("selected.ts", "export function target() {}\n");
         std::fs::write(root.join("policy.rqlp"), r#"(policy :schema-version 1 :id "test.fence" :name "Fence" :message "target" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language typescript (function :name "target")))))"#).unwrap();
         let service = Arc::new(SearchToolsService::new_manual_ephemeral(root.clone()).unwrap());
@@ -13680,7 +19207,58 @@ mod watcher_startup_tests {
     }
 
     #[test]
+    #[hardwon("0c633dbfa1cd: resident selected-roots policy execution used a superseded snapshot")]
+    fn resident_selected_roots_refuses_replaced_snapshot_with_unchanged_selected_file() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let (_temp, root) = workspace("selected.ts", "export function target() {}\n");
+        std::fs::write(root.join("dependency.ts"), "export const marker = 1;\n").unwrap();
+        std::fs::write(root.join("policy.rqlp"), r#"(policy :schema-version 1 :id "test.fence" :name "Fence" :message "target" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language typescript (function :name "target")))))"#).unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let arguments = json!({
+            "selected_roots": ["selected.ts"],
+            "policy_files": ["policy.rqlp"],
+            "evaluation_date": "2026-11-14"
+        });
+        let RunPolicyPreparation::Ready(prepared) = service
+            .prepare_run_policy_with_cancellation(arguments.clone(), None)
+            .unwrap()
+        else {
+            panic!("expected a prepared policy run");
+        };
+
+        std::fs::write(root.join("dependency.ts"), "export const marker = 2;\n").unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": ["dependency.ts"]}))
+            .unwrap();
+        assert_eq!(
+            prepared.workspace_generation,
+            service.workspace_generation()
+        );
+        {
+            let guard = service.read_session().unwrap();
+            assert!(
+                !prepared
+                    .snapshot
+                    .has_source(&guard.as_ref().unwrap().snapshot)
+            );
+        }
+        let error = service
+            .execute_prepared_run_policy(*prepared, None)
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.code,
+                SearchToolsServiceErrorCode::StaleWorkspaceGeneration { .. }
+            ),
+            "{error:?}"
+        );
+        assert!(!error.retryable_stale_generation);
+        service.call_tool_value("run_policy", arguments).unwrap();
+    }
+
+    #[test]
     fn semantic_pack_readiness_is_independent_of_usage_warm() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace("Warm.java", "class Warm {}\n");
         let hold = Arc::new(PackWarmHold::new());
         let service = service_with_held_warm(root, Arc::clone(&hold));
@@ -13702,6 +19280,7 @@ mod watcher_startup_tests {
 
     #[test]
     fn active_workspace_reports_selected_root() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_first, first_root) = workspace("First.rs", "pub fn first() {}\n");
         let (_second, second_root) = workspace("Second.rs", "pub fn second() {}\n");
         let service = SearchToolsService::new_manual_ephemeral(first_root).unwrap();
@@ -13716,6 +19295,7 @@ mod watcher_startup_tests {
 
     #[test]
     fn regular_file_cannot_be_a_workspace_root() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (temp, _) = workspace("lib.rs", "pub fn value() {}\n");
         let file = temp.path().join("lib.rs");
         let error = SearchToolsService::new_deferred_manual(file).err().unwrap();
@@ -13774,6 +19354,7 @@ mod watcher_startup_tests {
 
     #[test]
     fn rootless_binding_warms_usage_index_without_navigation() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace(
             "lib.rs",
             "pub fn value() {}\npub fn caller() { value(); }\n",
@@ -13859,7 +19440,7 @@ mod watcher_startup_tests {
             let mut guard = service.session.write().unwrap();
             let session = guard.as_mut().unwrap();
             let packs = Arc::clone(&session.semantic_packs);
-            session.settle_pack_stage(&packs);
+            session.settle_pack_stage(&packs).unwrap();
             let SessionWatcher::Active(watcher) = &session.watcher else {
                 panic!("expected active watcher");
             };
@@ -13936,6 +19517,7 @@ mod watcher_startup_tests {
 
     #[test]
     fn finished_workspace_build_is_not_pending_before_installation() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace("lib.rs", "pub fn value() {}\n");
         let service = SearchToolsService::new_unbound_manual();
         service.bind_client_workspace(root).unwrap();
@@ -13950,6 +19532,7 @@ mod watcher_startup_tests {
     #[cfg(unix)]
     #[test]
     fn rootless_binding_reuses_canonical_workspace() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace("lib.rs", "pub fn value() {}\n");
         let link_parent = tempfile::tempdir().unwrap();
         let link = link_parent.path().join("alias");
@@ -14321,6 +19904,7 @@ mod watcher_startup_tests {
 
     #[test]
     fn profiled_query_charges_deferred_workspace_readiness_to_request_timing() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace("Timing.java", "class Timing {}\n");
         let (startup_started_tx, startup_started_rx) = mpsc::channel();
         let (release_startup_tx, release_startup_rx) = mpsc::sync_channel(1);
@@ -14401,6 +19985,7 @@ mod watcher_startup_tests {
 
     #[test]
     fn profiled_query_charges_transport_queue_wait_to_request_timing() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace("Queued.java", "class Queued {}\n");
         let service =
             SearchToolsService::new_manual_ephemeral(root).expect("manual service should start");
@@ -14602,6 +20187,7 @@ mod watcher_startup_tests {
 
     #[test]
     fn policy_observer_receives_every_selected_run() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace("Observed.js", "eval(userInput);\n");
         let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
         let catalog = built_in_policy_catalog().unwrap();
@@ -14633,6 +20219,7 @@ mod watcher_startup_tests {
 
     #[test]
     fn policy_file_count_admits_the_documented_maximum() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace("Observed.js", "eval(userInput);\n");
         let service = SearchToolsService::new_manual_ephemeral(root).unwrap();
         let maximum = crate::policy::PolicyBatchBudget::default().max_policies();
@@ -15331,6 +20918,7 @@ mod watcher_startup_tests {
 
     #[test]
     fn cancelled_workspace_readiness_wait_stops_without_a_deadline() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace("Cold.java", "class Cold {}\n");
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -15367,6 +20955,7 @@ mod watcher_startup_tests {
 
     #[test]
     fn watcher_registration_drops_a_listing_filled_before_registration() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace("Old.java", "class Old {}\n");
         let new_file = root.join("New.java");
         let starter: WatcherStarter = Arc::new(move |project, claimed_files| {
@@ -15392,6 +20981,7 @@ mod watcher_startup_tests {
     #[test]
     #[hardwon("#13331: an expired request acquired a pending-overlay scope")]
     fn expired_query_stops_before_pending_pack_stage() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace("Warm.java", "class Warm {}\n");
         let hold = Arc::new(PackWarmHold::new());
         let service = service_with_held_warm(root, Arc::clone(&hold));
@@ -15424,6 +21014,7 @@ mod watcher_startup_tests {
     // call stopped at the pending installed stage (#13331) must record it.
     #[test]
     fn pending_stage_deadline_reaches_the_host_as_a_recorded_timeout() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace("Warm.java", "class Warm {}\n");
         let hold = Arc::new(PackWarmHold::new());
         let service = service_with_held_warm(root, Arc::clone(&hold));
@@ -15473,6 +21064,7 @@ mod watcher_startup_tests {
 
     #[test]
     fn refresh_replaces_semantic_pack_activation_after_configuration_changes() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace("lib.rs", "pub fn item() {}\n");
         let service = SearchToolsService::new_manual_persisted(root.clone()).unwrap();
         let before = service
@@ -15486,6 +21078,7 @@ mod watcher_startup_tests {
         // A refresh starts the replacement activation off the readiness path
         // (#6397), so wait for that warm to settle instead of sampling
         // whichever side of it this status call lands on.
+        service.snapshot_for_query_with_cancellation(None).unwrap();
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let after = service
@@ -15651,6 +21244,7 @@ mod watcher_startup_tests {
     /// parked, and nothing rebuilds silently after unbind.
     #[test]
     fn client_workspace_lifecycle_rebinds_during_a_build_and_unbinds() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_first_temp, first_root) = workspace("First.java", "class First {}\n");
         let (_second_temp, second_root) = workspace("Second.java", "class Second {}\n");
         let blocked_root = first_root.clone();
@@ -16300,6 +21894,7 @@ mod watcher_startup_tests {
         if !go_toolchain_available() {
             return;
         }
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let fixture = go_live_edit_fixture();
         let service =
             SearchToolsService::new_manual_persisted(fixture.root().to_path_buf()).unwrap();
@@ -16395,6 +21990,7 @@ mod watcher_startup_tests {
     #[test]
     #[hardwon("#6482: a burst of watched Go edits must publish one context at the latest revision")]
     fn go_watched_edit_burst_publishes_one_context() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         if !go_toolchain_available() {
             return;
         }
@@ -16442,7 +22038,7 @@ mod watcher_startup_tests {
         let project = build_project(canonical, listing.clone()).unwrap();
         let workspace = build_persisted_analyzer(
             Arc::clone(&project),
-            config,
+            config.clone(),
             UpdateStrategy::WatchFiles,
             None,
             &HostActivationContext::library_none(),
@@ -16587,7 +22183,12 @@ mod watcher_startup_tests {
             .dependency_discovery_evidence(Language::Go)
             .expect("Go evidence on updated snapshot");
         drop(guard);
-        let cold = SearchToolsService::new_manual_ephemeral(root).unwrap();
+        let (cold_canonical, cold_listing) =
+            canonical_root_and_listing_cache(root, UpdateStrategy::Manual).unwrap();
+        let cold_project = build_project(cold_canonical, cold_listing).unwrap();
+        let cold =
+            SearchToolsService::new_manual_ephemeral_footgun_for_project(cold_project, config)
+                .unwrap();
         cold.snapshot_for_query_with_cancellation(None).unwrap();
         let cold_guard = cold.session.read().unwrap();
         let cold_evidence = cold_guard
@@ -16597,7 +22198,23 @@ mod watcher_startup_tests {
             .analyzer()
             .dependency_discovery_evidence(Language::Go)
             .expect("cold Go evidence");
-        assert_eq!(*warm_evidence, *cold_evidence);
+        // A newly written tool wrapper may be inside the racy timestamp window
+        // for the first observation. Compare its content evidence and all other
+        // discovery facts without the optional file metadata fast path.
+        let mut warm_evidence = (*warm_evidence).clone();
+        let mut cold_evidence = (*cold_evidence).clone();
+        for evidence in [&mut warm_evidence, &mut cold_evidence] {
+            for read in &mut evidence.external_reads {
+                if let crate::analyzer::semantic_model::ExternalDiscoveryRead::File {
+                    identity,
+                    ..
+                } = read
+                {
+                    *identity = None;
+                }
+            }
+        }
+        assert_eq!(warm_evidence, cold_evidence);
         let guard = service.read_session().unwrap();
         let snapshot = &guard.as_ref().unwrap().snapshot;
         for (path, source) in edits {
@@ -16679,6 +22296,7 @@ mod watcher_startup_tests {
 
     #[test]
     fn installed_warm_does_not_restore_a_superseded_snapshot() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace("a.go", "package a\ntype Item int\n");
         std::fs::write(
             root.join("go.mod"),
@@ -16700,11 +22318,12 @@ mod watcher_startup_tests {
             let mut guard = service.session.write().unwrap();
             let session = guard.as_mut().unwrap();
             std::fs::write(root.join("a.go"), "package a\ntype Updated int\n").unwrap();
-            session.snapshot = Arc::new(
+            let next = Arc::new(
                 session
                     .snapshot
                     .update(&BTreeSet::from([ProjectFile::new(root.clone(), "a.go")])),
             );
+            session.publish(next, None).unwrap();
         }
         let request = service.snapshot_for_query_with_cancellation(None).unwrap();
         // The request may answer under the replacement warm's activated copy
@@ -16739,11 +22358,12 @@ mod watcher_startup_tests {
             let mut guard = service.session.write().unwrap();
             let session = guard.as_mut().unwrap();
             std::fs::write(root.join("b.cpp"), "int f() { return 1; }\n").unwrap();
-            session.snapshot = Arc::new(
+            let next = Arc::new(
                 session
                     .snapshot
                     .update(&BTreeSet::from([ProjectFile::new(root.clone(), "b.cpp")])),
             );
+            session.publish(next, None).unwrap();
         }
         let first = {
             let guard = service.session.read().unwrap();
@@ -16807,6 +22427,7 @@ mod watcher_startup_tests {
 
     #[test]
     fn deferred_build_defers_background_query_index_warm_until_first_tool_call() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace(
             "Warm.java",
             "class Runnable {}\nclass Worker extends Runnable {}\n",
@@ -16846,6 +22467,7 @@ mod watcher_startup_tests {
 
     #[test]
     fn snapshot_reinstall_schedules_a_background_index_warm() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace(
             "lib.rs",
             "trait Runnable {}\npub struct Worker;\nimpl Runnable for Worker {}\n",
@@ -16988,6 +22610,7 @@ mod watcher_startup_tests {
 
     #[test]
     fn installed_pack_stage_publishes_its_settled_overlay() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace("Warm.java", "class Warm {}\n");
         let hold = Arc::new(PackWarmHold::new());
         let service = service_with_held_warm(root, Arc::clone(&hold));
@@ -17003,6 +22626,11 @@ mod watcher_startup_tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        let pending = service
+            .call_tool_value("get_active_workspace", json!({}))
+            .expect("workspace status before query installation");
+        assert_eq!(pending["semantic_packs_ready"], false, "{pending}");
+        service.snapshot_for_query_with_cancellation(None).unwrap();
         let active = service
             .call_tool_value("get_active_workspace", json!({}))
             .expect("workspace status");
@@ -17104,6 +22732,7 @@ mod watcher_startup_tests {
 
     #[test]
     fn readiness_probe_answers_while_a_reader_and_queued_writer_hold_the_session() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace("Probe.java", "class Probe {}\n");
         let service = Arc::new(SearchToolsService::new(root).unwrap());
         service.ensure_ready().unwrap();
@@ -17423,8 +23052,7 @@ mod watcher_startup_tests {
         ));
         assert!(warm.wait().is_none());
         // The guard publishes Failed and lets the panic keep unwinding, so a
-        // join of the worker still receives the panic. Join here, before any
-        // tool call: get_active_workspace reaps an exited worker itself.
+        // join of the worker still receives the panic. Join it before teardown.
         // Teardown's own join and report are pinned by
         // closing_workspace_joins_panicked_semantic_pack_worker.
         let worker = warm
@@ -17705,6 +23333,19 @@ mod watcher_startup_tests {
     ) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
+        write_npm_lodash_fixture(root);
+        let (hold, expensive_stage) = PackWarmHold::new_holding_expensive_stage();
+        let hold = Arc::new(hold);
+        let service = Arc::new(service_with_held_warm(
+            root.canonicalize().unwrap().normalize(),
+            Arc::clone(&hold),
+        ));
+        (temp, service, hold, expensive_stage)
+    }
+
+    /// An npm workspace whose lodash dependency the pack warm acquires in its
+    /// expensive stage.
+    fn write_npm_lodash_fixture(root: &Path) {
         std::fs::create_dir_all(root.join("node_modules/lodash")).unwrap();
         std::fs::write(
             root.join("app.js"),
@@ -17736,31 +23377,511 @@ mod watcher_startup_tests {
             "export declare function trim(value: string): string;\n",
         )
         .unwrap();
-        let (hold, expensive_stage) = PackWarmHold::new_holding_expensive_stage();
-        let hold = Arc::new(hold);
-        let service = Arc::new(service_with_held_warm(
-            root.canonicalize().unwrap().normalize(),
-            Arc::clone(&hold),
-        ));
-        (temp, service, hold, expensive_stage)
     }
 
     fn wait_for_pending_npm_pack(service: &SearchToolsService, hold: &PackWarmHold) {
+        service.ensure_ready().unwrap();
+        let warm = Arc::clone(
+            &service
+                .session
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .semantic_packs,
+        );
         hold.release();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let active = service
-                .call_tool_value("get_active_workspace", json!({}))
-                .expect("workspace status");
-            if active["semantic_model_overlay"]["stage"] == "acquisition_pending" {
-                return;
-            }
+        let deadline = CancellationToken::default().with_timeout(PACK_WARM_TEST_HANG_GUARD);
+        warm.wait_for_installed_stage(Some(&deadline)).unwrap();
+        assert!(matches!(
+            warm.snapshot_phase(),
+            SessionPackActivation::AcquisitionPending(_)
+        ));
+        let active = service
+            .call_tool_value("get_active_workspace", json!({}))
+            .unwrap();
+        assert_eq!(active["semantic_packs_ready"], false, "{active}");
+        assert_eq!(
+            active["semantic_model_overlay"]["stage"], "acquisition_pending",
+            "{active}"
+        );
+        assert!(
+            !active["semantic_model_overlay"]["pending_acquisitions"]
+                .as_array()
+                .expect("acquisition progress must name its pending packs")
+                .is_empty()
+        );
+        assert!(!warm.worker_exited.load(Ordering::Acquire));
+        assert!(warm.installed_snapshot.lock().unwrap().is_some());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: the second pack stage discarded the activation when selected revisions matched"
+    )]
+    fn configured_pack_stage_installs_with_unchanged_selected_revisions() {
+        let (_temp, service, hold, expensive_stage) = service_with_pending_npm_pack();
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        wait_for_pending_npm_pack(&service, &hold);
+        let interim = service.snapshot_for_query_with_cancellation(None).unwrap();
+        let warm = {
+            let guard = service.session.read().unwrap();
+            Arc::clone(&guard.as_ref().unwrap().semantic_packs)
+        };
+        expensive_stage.release();
+        warm.wait_for_worker();
+        let settled = service.snapshot_for_query_with_cancellation(None).unwrap();
+        assert!(matches!(
+            settled.pack_activation,
+            SessionPackActivation::Settled(Some(_))
+        ));
+        assert!(
+            settled
+                .source_snapshot
+                .has_same_selected_revisions(&interim.source_snapshot)
+        );
+        assert!(
+            !Arc::ptr_eq(&settled.source_snapshot, &interim.source_snapshot),
+            "the configured stage must install the analyzer that owns its publication"
+        );
+        let models = |scope: &WorkspaceQueryScope| {
+            scope
+                .pack_activation
+                .semantic_model_read(scope.source_snapshot.analyzer())
+                .snapshot()
+                .map_or_else(Vec::new, |snapshot| snapshot.active_models().shards())
+        };
+        assert!(models(&interim).is_empty());
+        assert!(!models(&settled).is_empty());
+    }
+
+    fn names_pending_acquisition(answer: &Value) -> bool {
+        answer["diagnostics"].as_array().is_some_and(|diagnostics| {
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "semantic_pack_acquisition_pending")
+        })
+    }
+
+    fn lodash_trim_query() -> Value {
+        json!({
+            "schema_version": 1,
+            "languages": ["javascript"],
+            "match": {"kind": "call", "callee": {"name": "trim"}},
+        })
+    }
+
+    /// The npm fixture plus a Java source, whose lazy external declaration
+    /// index keeps `query_indexes_warm` meaningful.
+    fn hosted_workspace() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        write_npm_lodash_fixture(&root);
+        std::fs::write(
+            root.join("Warm.java"),
+            "class Runnable {}\nclass Worker extends Runnable {}\n",
+        )
+        .unwrap();
+        let root = root.canonicalize().unwrap().normalize();
+        (temp, root)
+    }
+
+    /// The hosted resident server (#15007) installs its session only once the
+    /// pack activation is terminal and the answer-input warms are done: the
+    /// transport keeps answering not-ready while the expensive acquisition is
+    /// parked, and the first answer is the one a settled non-hosted session
+    /// gives, without a pending-acquisition marker. The installed session's
+    /// background warmer builds no query index.
+    #[test]
+    fn hosted_readiness_waits_for_terminal_activation_and_answers_as_settled() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let (_temp, root) = hosted_workspace();
+        let (hold, expensive_stage) = PackWarmHold::new_holding_expensive_stage();
+        let hold = Arc::new(hold);
+        let service = hosted_service_with_held_warm(root.clone(), Arc::clone(&hold));
+        let _release_hold_on_drop = ReleasePackWarmOnDrop(Arc::clone(&hold));
+
+        hold.wait_for_worker_parked();
+        hold.release();
+        let error = service
+            .wait_workspace_ready_until(
+                &|| false,
+                Some(Instant::now() + Duration::from_millis(500)),
+            )
+            .expect_err("a hosted build is not ready while its activation is pending");
+        assert_eq!(error.code, SearchToolsServiceErrorCode::DeadlineExceeded);
+        assert!(!service.observe_or_start_workspace().unwrap());
+        assert!(service.workspace_build_pending());
+        assert!(service.session.read().unwrap().is_none());
+
+        expensive_stage.release();
+        service.ensure_ready().unwrap();
+        let (snapshot, warm, warmer) = {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            assert!(
+                session.semantic_packs.is_ready(),
+                "hosted readiness installed a pending activation"
+            );
+            assert_eq!(session.refresh, PackRefresh::Idle);
+            assert!(session.snapshot.query_indexes_warm());
+            assert!(session.hosted_jvm_refresh.is_some());
+            (
+                Arc::clone(&session.snapshot),
+                Arc::clone(&session.semantic_packs),
+                Arc::clone(&session.index_warmer),
+            )
+        };
+
+        // The session's background warmer is structural-only: a query-cold
+        // snapshot scheduled on it stays query-cold.
+        let (_, fresh) = build_persisted_workspace(
+            root.clone(),
+            None,
+            UpdateStrategy::Manual,
+            &HostActivationContext::library_none(),
+        )
+        .unwrap();
+        let fresh = Arc::new(fresh.0);
+        assert!(!fresh.query_indexes_warm());
+        warmer.schedule(Arc::clone(&fresh));
+        warmer.wait_until_idle_within(Duration::from_secs(30));
+        assert!(
+            !fresh.query_indexes_warm(),
+            "the hosted session's background warmer built query indexes"
+        );
+        drop(fresh);
+
+        let hosted = service
+            .call_tool_value("query_code", lodash_trim_query())
+            .unwrap();
+        assert!(!names_pending_acquisition(&hosted), "{hosted:#}");
+        assert!(
+            !hosted["results"].as_array().unwrap().is_empty(),
+            "{hosted:#}"
+        );
+        {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&snapshot, &session.snapshot));
+            assert!(Arc::ptr_eq(&warm, &session.semantic_packs));
+        }
+        service.close().unwrap();
+        drop(service);
+
+        // The same workspace served without the hosted mode, read once its
+        // warm has settled.
+        let hold = Arc::new(PackWarmHold::new());
+        let settled_service = service_with_held_warm(root, Arc::clone(&hold));
+        let _release_settled_on_drop = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        hold.release();
+        settled_service.ensure_ready().unwrap();
+        let deadline = Instant::now() + PACK_WARM_TEST_HANG_GUARD;
+        while !pack_warm_ready(&settled_service) {
             assert!(
                 Instant::now() < deadline,
-                "pack acquisition never became pending: {active}"
+                "semantic-pack warm never settled"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+        let settled = settled_service
+            .call_tool_value("query_code", lodash_trim_query())
+            .unwrap();
+        assert!(!names_pending_acquisition(&settled), "{settled:#}");
+        assert_eq!(hosted["results"], settled["results"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn threads_named(prefix: &str) -> usize {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter(|task| {
+                std::fs::read_to_string(task.as_ref().unwrap().path().join("comm"))
+                    .is_ok_and(|name| name.starts_with(prefix))
+            })
+            .count()
+    }
+
+    /// A stale JDK observation after hosted readiness (#15007) only marks the
+    /// session: no background refresh starts, reads keep the installed
+    /// activation, and the next writer refreshes the JVM activation before it
+    /// returns and releases verification's coalescing.
+    #[test]
+    fn hosted_jdk_stale_signal_waits_for_the_next_writer() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let (_temp, root) = workspace("Wake.java", "class Wake {}\n");
+        let hold = Arc::new(PackWarmHold::new());
+        let service = hosted_service_with_held_warm(root, Arc::clone(&hold));
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        hold.release_all();
+        service.ensure_ready().unwrap();
+        let (records, pending, warm) = {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            assert!(session.semantic_packs.is_ready());
+            (
+                session.snapshot.store().unwrap().toolchain_verifications(),
+                Arc::clone(session.hosted_jvm_refresh.as_ref().unwrap()),
+                Arc::clone(&session.semantic_packs),
+            )
+        };
+        assert!(!pending.load(Ordering::Acquire));
+        assert!(records.signal_stale());
+        assert!(pending.load(Ordering::Acquire));
+        // A repeated observation coalesces into the pending refresh.
+        assert!(records.signal_stale());
+
+        std::thread::sleep(Duration::from_millis(200));
+        let read = service
+            .call_tool_value(
+                "search_symbols",
+                json!({"patterns": ["Wake"], "include_tests": true, "limit": 5}),
+            )
+            .unwrap();
+        assert_eq!(read["total_files"], 1, "{read}");
+        std::thread::sleep(Duration::from_millis(200));
+        {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            assert!(
+                Arc::ptr_eq(&warm, &session.semantic_packs),
+                "a JVM refresh started before the next writer"
+            );
+            assert_eq!(session.refresh, PackRefresh::Idle);
+        }
+        assert!(pending.load(Ordering::Acquire));
+        #[cfg(target_os = "linux")]
+        assert_eq!(threads_named("bifrost-jvm-ref"), 0);
+
+        service
+            .call_tool_value("update_paths", json!({"paths": []}))
+            .unwrap();
+        {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            assert!(
+                !Arc::ptr_eq(&warm, &session.semantic_packs),
+                "the writer did not refresh the JVM activation"
+            );
+            assert!(
+                session.semantic_packs.is_ready(),
+                "the writer returned with its JVM refresh pending"
+            );
+            assert_eq!(session.refresh, PackRefresh::Idle);
+            assert!(session.snapshot.query_indexes_warm());
+        }
+        assert!(!pending.load(Ordering::Acquire));
+        // The final refresh released coalescing: the next stale observation
+        // marks the session for the next writer again.
+        assert!(records.signal_stale());
+        assert!(pending.load(Ordering::Acquire));
+    }
+
+    /// Hosted writers (#15007) return only with the activation they caused
+    /// terminal and adopted and the snapshot's query indexes warm, so a read
+    /// right after answers under the settled activation and publishes nothing.
+    #[test]
+    fn hosted_writers_return_with_activation_adopted_and_query_indexes_warm() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let (_temp, root) = hosted_workspace();
+        let hold = Arc::new(PackWarmHold::new());
+        let service = hosted_service_with_held_warm(root.clone(), Arc::clone(&hold));
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        hold.release_all();
+        service.ensure_ready().unwrap();
+        let session_state = || {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            assert!(
+                session.semantic_packs.is_ready(),
+                "the writer returned with activation pending"
+            );
+            assert_eq!(session.refresh, PackRefresh::Idle);
+            assert!(
+                session.snapshot.query_indexes_warm(),
+                "the writer returned with query indexes cold"
+            );
+            (
+                Arc::clone(&session.semantic_packs),
+                Arc::clone(&session.snapshot),
+            )
+        };
+        let (mut warm, _) = session_state();
+
+        // A dependency manifest edit refreshes the whole activation.
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","version":"1.0.1","dependencies":{"lodash":"4.17.21"}}"#,
+        )
+        .unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": ["package.json"]}))
+            .unwrap();
+        let (next, _) = session_state();
+        assert!(
+            !Arc::ptr_eq(&warm, &next),
+            "the manifest edit kept the activation"
+        );
+
+        // A source edit replaces the Java query indexes; the writer warms them.
+        std::fs::write(
+            root.join("Warm.java"),
+            "class Runnable {}\nclass Worker extends Runnable {}\nclass Spare {}\n",
+        )
+        .unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": ["Warm.java"]}))
+            .unwrap();
+        let (next, _) = session_state();
+        warm = next;
+
+        service.call_tool_value("refresh", json!({})).unwrap();
+        let (next, snapshot) = session_state();
+        assert!(!Arc::ptr_eq(&warm, &next), "refresh kept the activation");
+        warm = next;
+
+        let answer = service
+            .call_tool_value("query_code", lodash_trim_query())
+            .unwrap();
+        assert!(!names_pending_acquisition(&answer), "{answer:#}");
+        assert!(
+            !answer["results"].as_array().unwrap().is_empty(),
+            "{answer:#}"
+        );
+        let symbols = service
+            .call_tool_value(
+                "search_symbols",
+                json!({"patterns": ["Spare"], "include_tests": true, "limit": 5}),
+            )
+            .unwrap();
+        assert_eq!(symbols["total_files"], 1, "{symbols}");
+        let active = service
+            .call_tool_value("get_active_workspace", json!({}))
+            .unwrap();
+        assert_eq!(active["semantic_packs_ready"], true, "{active}");
+        let (after_reads, after_snapshot) = session_state();
+        assert!(Arc::ptr_eq(&warm, &after_reads));
+        assert!(Arc::ptr_eq(&snapshot, &after_snapshot));
+    }
+
+    /// A hosted policy check (#15007) whose configuration differs from the
+    /// session's, here through a workspace JVM toolchain binding, rebuilds its
+    /// workspace on the isolated projection: the resident workspace's heads
+    /// and revisions stay as they were.
+    #[test]
+    fn hosted_policy_rebuild_leaves_resident_workspace_heads_unchanged() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        // The mode is fixed per process; nextest runs each test in its own.
+        brokk_bifrost_core::hosted_resident::configure(true).unwrap();
+        let (_temp, root) = workspace("Main.java", "class Main { void target() {} }\n");
+        std::fs::create_dir_all(root.join(".bifrost")).unwrap();
+        std::fs::write(
+            root.join(".bifrost/jvm-toolchains.json"),
+            r#"{"schema_version":1,"source_toolchains":[{"source_root":".","jdk_home":"toolchains/jdk-21"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("policy.rqlp"),
+            r#"(policy :schema-version 1 :id "test.hosted.rebuild" :name "Hosted rebuild" :message "target" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language java (method :name "target")))))"#,
+        )
+        .unwrap();
+        let hold = Arc::new(PackWarmHold::new());
+        let service = hosted_service_with_held_warm(root.clone(), Arc::clone(&hold));
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        hold.release_all();
+        service.ensure_ready().unwrap();
+        let db_path = {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            // The toolchain binding makes the session's configuration differ
+            // from the policy's, so run_policy rebuilds its own workspace.
+            assert_ne!(session.snapshot.config(), Some(&AnalyzerConfig::default()));
+            session.snapshot.persisted_store_path().unwrap()
+        };
+        type Rows = BTreeSet<(String, String, i64, i64)>;
+        let rows = |table: &str| -> Rows {
+            let connection = rusqlite::Connection::open(&db_path).unwrap();
+            let mut statement = connection
+                .prepare(&format!(
+                    "SELECT workspace_id, lang, generation, revision FROM {table}"
+                ))
+                .unwrap();
+            statement
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let table_counts = || -> std::collections::BTreeMap<String, i64> {
+            let connection = rusqlite::Connection::open(&db_path).unwrap();
+            let tables = connection
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            tables
+                .into_iter()
+                .map(|table| {
+                    let count = connection
+                        .query_row(&format!("SELECT count(*) FROM \"{table}\""), [], |row| {
+                            row.get(0)
+                        })
+                        .unwrap();
+                    (table, count)
+                })
+                .collect()
+        };
+        let heads = rows("workspace_heads");
+        let revisions = rows("workspace_revisions");
+        assert!(!heads.is_empty());
+        let counts = table_counts();
+        // The checkout moved ahead of the resident snapshot before its writer,
+        // as a hosted runner's next revision does: a rebuild that published
+        // on the resident projection would record a new resident revision.
+        std::fs::write(
+            root.join("Main.java"),
+            "class Main { void target() {} void added() {} }\n",
+        )
+        .unwrap();
+
+        let result = service
+            .call_tool_value(
+                "run_policy",
+                json!({"policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-14"}),
+            )
+            .unwrap();
+        assert_eq!(
+            result["report"]["runs"][0]["findings"]
+                .as_array()
+                .map(Vec::len),
+            Some(1),
+            "{result:#}"
+        );
+
+        let resident = heads
+            .iter()
+            .map(|row| row.0.clone())
+            .collect::<BTreeSet<_>>();
+        let resident_rows = |rows: Rows| -> Rows {
+            rows.into_iter()
+                .filter(|row| resident.contains(&row.0))
+                .collect()
+        };
+        assert_eq!(resident_rows(rows("workspace_heads")), heads);
+        assert_eq!(resident_rows(rows("workspace_revisions")), revisions);
+        let after = table_counts();
+        let changed = counts
+            .keys()
+            .chain(after.keys())
+            .filter(|table| counts.get(*table) != after.get(*table))
+            .map(|table| (table, counts.get(table), after.get(table)))
+            .collect::<BTreeSet<_>>();
+        eprintln!("hosted policy rebuild changed row counts: {changed:?}");
     }
 
     #[test]
@@ -17844,25 +23965,22 @@ mod watcher_startup_tests {
         let (_temp, service, hold, expensive_stage) = service_with_pending_npm_pack();
         let _release_hold_on_drop = ReleasePackWarmOnDrop(Arc::clone(&hold));
         wait_for_pending_npm_pack(&service, &hold);
+        let warm = {
+            let guard = service.session.read().unwrap();
+            Arc::clone(&guard.as_ref().unwrap().semantic_packs)
+        };
         expensive_stage.release();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            let active = service
-                .call_tool_value("get_active_workspace", json!({}))
-                .expect("workspace status");
-            if active["semantic_packs_ready"] == true {
-                assert_ne!(
-                    active["semantic_model_overlay"]["state"], "unavailable",
-                    "{active}"
-                );
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "pack acquisition never settled: {active}"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        warm.wait_for_worker();
+        // The held fixture leaves settlement to the query path.
+        service.snapshot_for_query_with_cancellation(None).unwrap();
+        let active = service
+            .call_tool_value("get_active_workspace", json!({}))
+            .expect("workspace status");
+        assert_eq!(active["semantic_packs_ready"], true, "{active}");
+        assert_ne!(
+            active["semantic_model_overlay"]["state"], "unavailable",
+            "{active}"
+        );
     }
 
     #[test]
@@ -17923,9 +24041,9 @@ mod watcher_startup_tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
-        "#6397: status polling left a coalesced pack refresh pending after its worker exited"
+        "#6397: coalesced pack refreshes could stay pending after their worker exited"
     )]
-    fn active_workspace_settles_coalesced_pack_refresh() {
+    fn query_settles_coalesced_pack_refresh() {
         let (_temp, root) = workspace("A.java", "class A {}\n");
         let hold = Arc::new(PackWarmHold::new());
         let service = service_with_held_warm(root, Arc::clone(&hold));
@@ -17941,44 +24059,37 @@ mod watcher_startup_tests {
             first
         };
         hold.release();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let mut seen_replacement: Option<Arc<SemanticPackWarm>> = None;
-        let replacement = loop {
-            let active = service
-                .call_tool_value("get_active_workspace", json!({}))
-                .unwrap();
+        first.wait_for_worker();
+        let pending = service
+            .call_tool_value("get_active_workspace", json!({}))
+            .unwrap();
+        assert_eq!(pending["semantic_packs_ready"], false);
+        {
             let guard = service.session.read().unwrap();
             let session = guard.as_ref().unwrap();
-            if !Arc::ptr_eq(&session.semantic_packs, &first) {
-                if let Some(seen) = &seen_replacement {
-                    assert!(Arc::ptr_eq(&session.semantic_packs, seen));
-                } else {
-                    seen_replacement = Some(Arc::clone(&session.semantic_packs));
-                }
-            }
-            if active["semantic_packs_ready"] == true {
-                assert!(!Arc::ptr_eq(&session.semantic_packs, &first));
-                assert_eq!(session.refresh, PackRefresh::Idle);
-                assert!(matches!(
-                    session.pack_activation(),
-                    SessionPackActivation::Settled(_)
-                ));
-                assert!(session.retired_pack_warms.is_empty());
-                break Arc::clone(&session.semantic_packs);
-            }
-            assert!(Instant::now() < deadline, "status never settled: {active}");
-            drop(guard);
-            std::thread::sleep(Duration::from_millis(10));
+            assert!(Arc::ptr_eq(&session.semantic_packs, &first));
+        }
+        service.snapshot_for_query_with_cancellation(None).unwrap();
+        let replacement = {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            assert!(!Arc::ptr_eq(&session.semantic_packs, &first));
+            assert_eq!(session.refresh, PackRefresh::Idle);
+            assert!(session.retired_pack_warms.is_empty());
+            Arc::clone(&session.semantic_packs)
         };
+        replacement.wait_for_worker();
         for _ in 0..3 {
             let active = service
                 .call_tool_value("get_active_workspace", json!({}))
                 .unwrap();
             assert_eq!(active["semantic_packs_ready"], true);
             let guard = service.session.read().unwrap();
-            assert!(Arc::ptr_eq(
-                &guard.as_ref().unwrap().semantic_packs,
-                &replacement
+            let session = guard.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&session.semantic_packs, &replacement));
+            assert!(matches!(
+                session.pack_activation(),
+                SessionPackActivation::Settled(_)
             ));
         }
     }
@@ -17986,6 +24097,7 @@ mod watcher_startup_tests {
     #[test]
     #[brokk_bifrost_test_macros::hardwon("#9840: an edit during the first warm lost activation")]
     fn edit_during_initial_warm_schedules_whole_activation() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace("A.java", "class A {}\n");
         let hold = Arc::new(PackWarmHold::new());
         let service = service_with_held_warm(root.clone(), Arc::clone(&hold));
@@ -18003,20 +24115,25 @@ mod watcher_startup_tests {
             assert_eq!(session.refresh, PackRefresh::DeferredWhole);
         }
         hold.release();
+        service.snapshot_for_query_with_cancellation(None).unwrap();
         let deadline = Instant::now() + PACK_WARM_TEST_HANG_GUARD;
         loop {
-            let active = service
-                .call_tool_value("get_active_workspace", json!({}))
-                .unwrap();
-            if active["semantic_packs_ready"] == true {
-                let snapshot = service.analyzer_snapshot().unwrap();
-                assert!(!snapshot.requires_whole_dependency_refresh());
-                assert!(snapshot.carried_activation_request().is_some());
-                break;
+            let status = service.call_tool_value("get_active_workspace", json!({}));
+            match &status {
+                Ok(active) if active["semantic_packs_ready"] == true => {
+                    let snapshot = service.analyzer_snapshot().unwrap();
+                    assert!(!snapshot.requires_whole_dependency_refresh());
+                    assert!(snapshot.carried_activation_request().is_some());
+                    break;
+                }
+                Err(error) if error.code != SearchToolsServiceErrorCode::WorkspaceUnavailable => {
+                    panic!("{error}");
+                }
+                _ => {}
             }
             assert!(
                 Instant::now() < deadline,
-                "whole activation never settled: {active}"
+                "whole activation never settled: {status:?}"
             );
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -18029,6 +24146,15 @@ mod watcher_startup_tests {
     fn query_after_refresh_answers_after_the_installed_pack_stage() {
         let (_temp, root) = workspace("app.py", "def run(value):\n    return eval(value)\n");
         let service = SearchToolsService::new(root.clone()).unwrap();
+        {
+            // Deliver the watcher's delta explicitly. `refresh` drains
+            // whatever the OS watcher queued before it rebuilds, and no later
+            // event names the edit, so notify delivery timing must not decide
+            // whether the test can observe the delta.
+            let mut guard = service.session.write().unwrap();
+            guard.as_mut().unwrap().watcher =
+                SessionWatcher::Active(Box::new(ProjectChangeWatcher::accumulator_for_tests()));
+        }
         let query = json!({
             "schema_version": "1",
             "languages": ["python"],
@@ -18054,18 +24180,28 @@ mod watcher_startup_tests {
         service.call_tool_value("refresh", json!({})).unwrap();
         // `refresh` read the edit from disk, but the watcher still reports
         // it; the next query drains that delta itself.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !{
+        {
             let guard = service.session.read().unwrap();
-            SearchToolsService::session_watcher_has_pending(guard.as_ref().unwrap())
-        } {
+            let SessionWatcher::Active(watcher) = &guard.as_ref().unwrap().watcher else {
+                panic!("test watcher must be active")
+            };
+            watcher.restore_changed_files(crate::ChangeDelta {
+                files: [ProjectFile::new(root.clone(), "app.py")]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            });
             assert!(
-                Instant::now() < deadline,
-                "the watcher never reported the edit"
+                SearchToolsService::session_watcher_has_pending(guard.as_ref().unwrap()),
+                "the queued edit delta must be pending"
             );
-            std::thread::sleep(Duration::from_millis(10));
         }
         assert!(answers_after_installed_stage(&service));
+        let guard = service.session.read().unwrap();
+        assert!(
+            !SearchToolsService::session_watcher_has_pending(guard.as_ref().unwrap()),
+            "the query must drain the queued edit delta"
+        );
     }
 
     fn wait_for_query_delta(service: &SearchToolsService) {
@@ -18103,6 +24239,7 @@ mod watcher_startup_tests {
     #[test]
     #[hardwon("#13331: a late watcher batch answered from an unsettled overlay")]
     fn issue_13331_edit_during_settle_reads_latest_installed_snapshot() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace("app.py", "def before():\n    pass\n");
         let hold = Arc::new(PackWarmHold::new());
         let service = Arc::new(watching_service_with_held_warm(
@@ -18160,6 +24297,7 @@ mod watcher_startup_tests {
     #[test]
     #[hardwon("#13331: snapshot replacement after settling escaped installed-stage readiness")]
     fn issue_13331_concurrent_replacement_after_settle_is_settled_again() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace("app.py", "def before():\n    pass\n");
         let service = Arc::new(SearchToolsService::new_manual_ephemeral(root.clone()).unwrap());
         let weak = Arc::downgrade(&service);
@@ -18242,6 +24380,7 @@ mod watcher_startup_tests {
         "#13331: duplicate watcher events during settling repeated an explicit update_paths update"
     )]
     fn issue_13331_hosted_duplicate_during_settle_keeps_snapshot() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace("app.py", "def before():\n    pass\n");
         let service = Arc::new(SearchToolsService::new(root.clone()).unwrap());
         std::fs::write(root.join("app.py"), "def latest():\n    pass\n").unwrap();
@@ -18436,6 +24575,28 @@ mod watcher_startup_tests {
     /// A service whose deferred build assembles its session with the pack
     /// warm parked on `hold`, so a test decides when each warm stage runs.
     fn service_with_held_warm(root: PathBuf, hold: Arc<PackWarmHold>) -> SearchToolsService {
+        service_with_held_warm_then(root, hold, |_| Ok(()))
+    }
+
+    /// [`service_with_held_warm`] for the hosted resident server (#15007): the
+    /// build thread prepares the session for hosted serving before it
+    /// finishes, as `spawn_workspace_build` does, so readiness waits for the
+    /// held warm's terminal outcome.
+    fn hosted_service_with_held_warm(root: PathBuf, hold: Arc<PackWarmHold>) -> SearchToolsService {
+        let mut service = service_with_held_warm_then(root, hold, |session| {
+            session
+                .prepare_for_hosted_serving(None)
+                .map_err(|error| error.to_string())
+        });
+        service.hosted_resident = true;
+        service
+    }
+
+    fn service_with_held_warm_then(
+        root: PathBuf,
+        hold: Arc<PackWarmHold>,
+        finish: impl FnOnce(&mut WorkspaceSession) -> Result<(), String> + Send + 'static,
+    ) -> SearchToolsService {
         let build_root = root.clone();
         let watcher_starter = production_watcher_starter();
         let handle = std::thread::Builder::new()
@@ -18448,7 +24609,7 @@ mod watcher_startup_tests {
                         UpdateStrategy::Manual,
                         &HostActivationContext::library_none(),
                     )?;
-                    let session = assemble_session_deferred_held(
+                    let mut session = assemble_session_deferred_held(
                         project,
                         workspace,
                         UpdateStrategy::Manual,
@@ -18456,6 +24617,7 @@ mod watcher_startup_tests {
                         &watcher_starter,
                         hold,
                     )?;
+                    finish(&mut session)?;
                     Ok((1, build_root, session))
                 },
             )
@@ -18741,6 +24903,7 @@ mod watcher_startup_tests {
     #[test]
     #[brokk_bifrost_test_macros::hardwon("#847: a manual service must not start a file watcher")]
     fn manual_service_does_not_invoke_watcher_starter() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = workspace("Manual.java", "class Manual {}\n");
         let calls = Arc::new(AtomicUsize::new(0));
         let service = SearchToolsService::new_ephemeral_with_strategy_and_watcher_starter(
@@ -18940,11 +25103,21 @@ mod analyzer_failure_boundary_tests {
     use std::collections::BTreeSet;
 
     fn multi_language_service() -> (tempfile::TempDir, PathBuf, SearchToolsService) {
+        multi_language_service_with_strategy(UpdateStrategy::Manual)
+    }
+
+    fn multi_language_service_with_strategy(
+        update_strategy: UpdateStrategy,
+    ) -> (tempfile::TempDir, PathBuf, SearchToolsService) {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         std::fs::write(root.join("Model.java"), "class Model {}\n").unwrap();
         std::fs::write(root.join("helper.py"), "def helper():\n    return 1\n").unwrap();
         git2::Repository::init(&root).unwrap();
+        if update_strategy == UpdateStrategy::WatchFiles {
+            let service = SearchToolsService::new(root.clone()).unwrap();
+            return (temp, root, service);
+        }
         let project: Arc<dyn Project> = Arc::new(TestProject::with_languages(
             root.clone(),
             BTreeSet::from([Language::Java, Language::Python]),
@@ -18974,8 +25147,1317 @@ mod analyzer_failure_boundary_tests {
         make_store_stale(root, "java");
     }
 
+    fn python_runtime_activation_workspace()
+    -> (tempfile::TempDir, Arc<dyn Project>, HostBoundWorkspace) {
+        let (_temp, root) = super::test_workspace("app.py", "def value(): return 1\n");
+        std::fs::write(root.join("other.py"), "def untouched(): return 3\n").unwrap();
+        std::fs::write(root.join("policy_target.py"), "def value(): return 4\n").unwrap();
+        std::fs::create_dir_all(root.join(".bifrost")).unwrap();
+        std::fs::write(
+            root.join(".bifrost/packs.json"),
+            r#"{"schema_version":1,"catalog":".bifrost/catalog","ecosystems":["python"]}"#,
+        )
+        .unwrap();
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(root.clone()).unwrap());
+        let mut config = AnalyzerConfig::default();
+        config.python.runtime_environments = vec![
+            brokk_bifrost_core::analyzer::config::PythonRuntimeEnvironmentConfig {
+                source_root: ".".into(),
+                artifacts: Vec::new(),
+                declared_environment: None,
+            },
+        ];
+        let workspace = WorkspaceAnalyzer::build_persisted(Arc::clone(&project), config).unwrap();
+        let workspace =
+            HostBoundWorkspace::bind(workspace, &HostActivationContext::library_none()).unwrap();
+        (_temp, project, workspace)
+    }
+
+    fn explain_python_runtime_workspace(service: &SearchToolsService, root: &Path) -> Value {
+        std::fs::write(
+            root.join("policy.rqlp"),
+            r#"(policy
+  :id "test.explain.python"
+  :name "Python function"
+  :message "Python function found"
+  :severity warning
+  :analysis (analysis :type match :selector
+    (rql (function :name "value"))))"#,
+        )
+        .unwrap();
+        service
+            .call_tool_value(
+                "explain_policy",
+                json!({
+                    "policy_files": ["policy.rqlp"],
+                    "candidate": {"path": "policy_target.py", "byte_start": 0, "byte_end": 1}
+                }),
+            )
+            .unwrap()["explanation"]["semantic_models"]
+            .clone()
+    }
+
+    fn selected_python_snapshot(
+        workspace: &WorkspaceAnalyzer,
+    ) -> crate::analyzer::store::WorkspaceSnapshotId {
+        let WorkspaceAnalyzer::Multi(multi) = workspace else {
+            panic!("Python fixture has no language delegates");
+        };
+        multi
+            .delegates()
+            .get(&Language::Python)
+            .unwrap()
+            .analyzer()
+            .selected_workspace_snapshots_for_reads()
+            .unwrap()
+            .get("python")
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: failed source publication installed the old revision and consumed pending paths"
+    )]
+    fn source_publication_failure_retains_manual_and_watched_paths() {
+        for strategy in [UpdateStrategy::Manual, UpdateStrategy::WatchFiles] {
+            let (_temp, root) = super::test_workspace("app.py", "def before(): return 1\n");
+            let service = match strategy {
+                UpdateStrategy::Manual => SearchToolsService::new_manual_persisted(root.clone()),
+                UpdateStrategy::WatchFiles => SearchToolsService::new(root.clone()),
+            }
+            .unwrap();
+            service.ensure_ready().unwrap();
+            let previous = service.analyzer_snapshot().unwrap();
+            let file = ProjectFile::new(&root, "app.py");
+            let source = "def after(): return 2\n";
+            let oid = git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap();
+            let conn = brokk_bifrost_core::cache_db::open_unified_connection(
+                &previous.persisted_store_path().unwrap(),
+            )
+            .unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TRIGGER fail_mcp_source_publish BEFORE INSERT ON blobs
+                 WHEN new.blob_oid='{oid}' BEGIN
+                   SELECT RAISE(ABORT, 'injected MCP source publication failure');
+                 END"
+            ))
+            .unwrap();
+            std::fs::write(file.abs_path(), source).unwrap();
+            let error = match strategy {
+                UpdateStrategy::Manual => service
+                    .call_tool_value("update_paths", json!({"paths":["app.py"]}))
+                    .unwrap_err(),
+                UpdateStrategy::WatchFiles => {
+                    let deadline = Instant::now() + PACK_WARM_TEST_HANG_GUARD;
+                    while !SearchToolsService::session_watcher_has_pending(
+                        service.session.read().unwrap().as_ref().unwrap(),
+                    ) {
+                        assert!(
+                            Instant::now() < deadline,
+                            "watcher did not deliver the edit"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    service.apply_pending_watcher_delta(None).unwrap_err()
+                }
+            };
+            assert_eq!(
+                error.code,
+                SearchToolsServiceErrorCode::SnapshotInstallRefused
+            );
+            assert!(
+                error
+                    .message
+                    .contains("injected MCP source publication failure"),
+                "{error}"
+            );
+            {
+                let guard = service.session.read().unwrap();
+                let session = guard.as_ref().unwrap();
+                assert!(Arc::ptr_eq(&session.snapshot, &previous));
+                assert!(session.pending_changes.files.contains(&file));
+            }
+            conn.execute_batch("DROP TRIGGER fail_mcp_source_publish")
+                .unwrap();
+            match strategy {
+                UpdateStrategy::Manual => {
+                    service
+                        .call_tool_value("update_paths", json!({"paths":["app.py"]}))
+                        .unwrap();
+                }
+                UpdateStrategy::WatchFiles => service.apply_pending_watcher_delta(None).unwrap(),
+            }
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            assert!(session.pending_changes.is_empty());
+            assert_eq!(
+                session.snapshot.analyzer().indexed_blob_oid(&file),
+                Some(oid)
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: a drained watcher event was lost when the replacement lease write failed"
+    )]
+    fn failed_watcher_snapshot_pin_keeps_drained_delta() {
+        let (_temp, root) = super::test_workspace("app.py", "def before(): return 1\n");
+        let service = SearchToolsService::new(root.clone()).unwrap();
+        service.ensure_ready().unwrap();
+        let previous = service.analyzer_snapshot().unwrap();
+        let file = ProjectFile::new(&root, "app.py");
+        std::fs::write(root.join("app.py"), "def after(): return 2\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let guard = service.session.read().unwrap();
+            if SearchToolsService::session_watcher_has_pending(guard.as_ref().unwrap()) {
+                break;
+            }
+            drop(guard);
+            assert!(
+                Instant::now() < deadline,
+                "watcher did not deliver the edit"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        {
+            let mut guard = service.session.write().unwrap();
+            let session = guard.as_mut().unwrap();
+            FAIL_NEXT_SESSION_PIN_WRITE.with(|fail| fail.set(true));
+            let error = SearchToolsService::apply_watcher_delta(session, None).unwrap_err();
+            assert!(
+                error.message.contains("injected lease write failure"),
+                "{error:?}"
+            );
+            assert!(Arc::ptr_eq(&session.snapshot, &previous));
+            assert!(!session.pending_changes.is_empty());
+        }
+        // No second edit/event is needed to recover the drained obligation.
+        let scope = service.snapshot_for_query_with_cancellation(None).unwrap();
+        assert_eq!(
+            scope.enter().analyzer().indexed_source(&file).unwrap(),
+            "def after(): return 2\n"
+        );
+        assert!(
+            service
+                .session
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .pending_changes
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: manual pin-write recovery rebuilt unrelated on-disk edits"
+    )]
+    fn failed_snapshot_pin_keeps_source_changes_pending() {
+        let (_temp, root) = super::test_workspace("app.py", "def before(): return 1\n");
+        std::fs::write(root.join("other.py"), "def untouched(): return 3\n").unwrap();
+        let service = SearchToolsService::new_manual_persisted(root.clone()).unwrap();
+        service.ensure_ready().unwrap();
+        let other = ProjectFile::new(root.clone(), "other.py");
+        let previous = Arc::clone(&service.session.read().unwrap().as_ref().unwrap().snapshot);
+        let other_oid = previous
+            .analyzer()
+            .indexed_blob_oid(&other)
+            .expect("the initial snapshot admits the unrelated file");
+        assert_eq!(
+            other_oid,
+            git2::Oid::hash_object(git2::ObjectType::Blob, b"def untouched(): return 3\n").unwrap()
+        );
+        std::fs::write(root.join("app.py"), "def after(): return 2\n").unwrap();
+        std::fs::write(
+            root.join("other.py"),
+            "def unrelated_disk_edit(): return 4\n",
+        )
+        .unwrap();
+        let file = ProjectFile::new(root.clone(), "app.py");
+        FAIL_NEXT_SESSION_PIN_WRITE.with(|fail| fail.set(true));
+        let error = service
+            .call_tool_value("update_paths", json!({"paths":["app.py"]}))
+            .unwrap_err();
+        assert!(
+            error.message.contains("injected lease write failure"),
+            "{error:?}"
+        );
+        {
+            let mut guard = service.session.write().unwrap();
+            let session = guard.as_mut().unwrap();
+            assert!(Arc::ptr_eq(&session.snapshot, &previous));
+            assert!(session.pending_changes.files.contains(&file));
+        }
+        // No second watcher event is needed, including for a manual session
+        // recovering a failed explicit update through this same path.
+        let scope = service.snapshot_for_query_with_cancellation(None).unwrap();
+        let scope = scope.enter();
+        assert_eq!(
+            scope.analyzer().indexed_source(&file).unwrap(),
+            "def after(): return 2\n"
+        );
+        // Byte retrieval may refuse an uncached old image after disk changes;
+        // the publication boundary is its selected blob identity, which must
+        // neither advance to the unrelated edit nor disappear on this retry.
+        assert_eq!(
+            scope.analyzer().indexed_blob_oid(&other),
+            Some(other_oid),
+            "manual recovery must not publish or drop another disk file"
+        );
+        assert!(
+            service
+                .session
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .pending_changes
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: stale manual update recovery published unrelated on-disk edits"
+    )]
+    fn retired_manual_update_retries_only_requested_paths() {
+        let (_temp, root) = super::test_workspace("app.py", "def before(): return 1\n");
+        std::fs::write(root.join("other.py"), "def untouched(): return 3\n").unwrap();
+        let service = SearchToolsService::new_manual_persisted(root.clone()).unwrap();
+        service.ensure_ready().unwrap();
+        let other = ProjectFile::new(root.clone(), "other.py");
+        let old_oid = service
+            .analyzer_snapshot()
+            .unwrap()
+            .analyzer()
+            .indexed_blob_oid(&other)
+            .unwrap();
+        let generation = service.workspace_generation();
+        std::fs::write(root.join("app.py"), "def requested(): return 2\n").unwrap();
+        std::fs::write(root.join("other.py"), "def unnamed_disk_edit(): return 4\n").unwrap();
+        BEFORE_SESSION_PIN.with(|before| {
+            before.set(Some(|candidate| {
+                let root = candidate.analyzer().project().root();
+                // Pending candidates are now protected from GC. Inject the
+                // retiring state at the pin boundary to exercise the refusal
+                // and verify that the store fence restores the predecessor.
+                std::fs::write(root.join("app.py"), "def requested(): return 5\n").unwrap();
+                let db = candidate.persisted_store_path().unwrap();
+                let changed = rusqlite::Connection::open(db)
+                    .unwrap()
+                    .execute(
+                        "UPDATE workspace_revisions SET retiring=2
+                         WHERE lang='python' AND revision IN (
+                             SELECT revision FROM workspace_heads WHERE lang='python'
+                         )",
+                        [],
+                    )
+                    .unwrap();
+                assert_eq!(changed, 1);
+                assert!(
+                    candidate
+                        .pin_selected_revisions()
+                        .unwrap_err()
+                        .is_revision_retired()
+                );
+            }))
+        });
+        service
+            .call_tool_value("update_paths", json!({"paths":["app.py"]}))
+            .unwrap();
+        let snapshot = service.analyzer_snapshot().unwrap();
+        assert_eq!(snapshot.analyzer().indexed_blob_oid(&other), Some(old_oid));
+        assert_eq!(
+            snapshot
+                .analyzer()
+                .indexed_source(&ProjectFile::new(root, "app.py"))
+                .unwrap(),
+            "def requested(): return 5\n"
+        );
+        assert_eq!(
+            service.workspace_generation(),
+            generation,
+            "manual recovery retries its pending paths rather than replacing the workspace"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: eager activation installed a runtime revision without refreshing the session lease"
+    )]
+    fn eager_activation_pins_the_installed_python_runtime_revision() {
+        let (_temp, project, workspace) = python_runtime_activation_workspace();
+        let before = selected_python_snapshot(&workspace);
+        let db = workspace.persisted_store_path().unwrap();
+        let (observe, warmed) = std::sync::mpsc::channel();
+        STARTUP_USAGE_WARM_SNAPSHOT.with(|observer| observer.set(Some(observe)));
+        let session = assemble_session(
+            project,
+            workspace,
+            UpdateStrategy::Manual,
+            StartupIndexWarm::AtStartup,
+            &production_watcher_starter(),
+        )
+        .unwrap();
+        assert!(
+            warmed
+                .recv_timeout(PACK_WARM_TEST_HANG_GUARD)
+                .unwrap()
+                .ptr_eq(&Arc::downgrade(&session.snapshot)),
+            "startup usage warm must use the same analyzer installed by eager activation"
+        );
+        let current = selected_python_snapshot(&session.snapshot);
+        assert!(
+            current.revision > before.revision,
+            "runtime activation must advance the selected revision: {before:?} -> {current:?}"
+        );
+        let leases = brokk_bifrost_core::cache_leases::live_leases(&db).unwrap();
+        assert!(
+            leases
+                .iter()
+                .any(|key| key.workspace_id == current.workspace_id.as_str()
+                    && key.lang == current.lang
+                    && key.generation == current.generation.get()
+                    && key.revision == current.revision),
+            "installed runtime snapshot must be leased: {current:?}, {leases:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: readiness polling pinned deferred packs, which only query installation should pin"
+    )]
+    fn deferred_activation_pins_the_installed_python_runtime_revision() {
+        let (_temp, project, workspace) = python_runtime_activation_workspace();
+        let before = selected_python_snapshot(&workspace);
+        let db = workspace.persisted_store_path().unwrap();
+        let hold = Arc::new(PackWarmHold::new());
+        // Release before session teardown even if a test assertion unwinds.
+        let watcher_starter = production_watcher_starter();
+        let root = project.root().to_path_buf();
+        let session = assemble_session_deferred_held(
+            project,
+            workspace,
+            UpdateStrategy::Manual,
+            StartupIndexWarm::OnDemand,
+            &watcher_starter,
+            Arc::clone(&hold),
+        )
+        .unwrap();
+        let predecessor = Arc::clone(&session.snapshot);
+        let warm = Arc::clone(&session.semantic_packs);
+        let service = SearchToolsService::with_session_state(
+            root,
+            Some(session),
+            None,
+            UpdateStrategy::Manual,
+            watcher_starter,
+            HostActivationContext::library_none(),
+        );
+        // The injected pin failure is thread-local. Hold the background retry
+        // before it can take the session lock so only the foreground installs.
+        // Both channel ends drop before the service joins the settler.
+        let (_settler_entered, _settler_resume) = {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            let settler = session.pack_settler.as_ref().unwrap();
+            settler.probe.arm(PackSettlerPoint::BeforePendingCheck)
+        };
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        hold.wait_for_worker_parked();
+        hold.release();
+        warm.wait_for_worker();
+        FAIL_NEXT_SESSION_PIN_WRITE.with(|fail| fail.set(true));
+        let lease_before = brokk_bifrost_core::cache_leases::live_leases(&db).unwrap();
+        let active = service
+            .call_tool_value("get_active_workspace", json!({}))
+            .unwrap();
+        assert_eq!(active["analyzer_ready"], true, "{active}");
+        assert_eq!(active["semantic_packs_ready"], false, "{active}");
+        assert_eq!(
+            active["semantic_model_overlay"]["stage"], "activating_installed_packs",
+            "{active}"
+        );
+        assert_eq!(
+            brokk_bifrost_core::cache_leases::live_leases(&db).unwrap(),
+            lease_before
+        );
+        assert!(Arc::ptr_eq(
+            &predecessor,
+            &service.analyzer_snapshot().unwrap()
+        ));
+
+        let error = service
+            .snapshot_for_query_with_cancellation(None)
+            .err()
+            .unwrap();
+        assert!(
+            error.message.contains("injected lease write failure"),
+            "{error:?}"
+        );
+        assert!(Arc::ptr_eq(
+            &predecessor,
+            &service.analyzer_snapshot().unwrap()
+        ));
+        assert!(
+            warm.installed_snapshot.lock().unwrap().is_some(),
+            "failed install keeps the only activation result"
+        );
+        service.snapshot_for_query_with_cancellation(None).unwrap();
+        let mut guard = service.session.write().unwrap();
+        let session = guard.as_mut().unwrap();
+        assert!(!Arc::ptr_eq(&predecessor, &session.snapshot));
+        let current = selected_python_snapshot(&session.snapshot);
+        assert!(
+            current.revision > before.revision,
+            "runtime activation must advance the selected revision: {before:?} -> {current:?}"
+        );
+        // The request fence may retain the predecessor. Only the current pins
+        // must be needed to protect the newly installed runtime revision.
+        session.fence_pins.clear();
+        let leases = brokk_bifrost_core::cache_leases::live_leases(&db).unwrap();
+        assert!(
+            leases
+                .iter()
+                .any(|key| key.workspace_id == current.workspace_id.as_str()
+                    && key.lang == current.lang
+                    && key.generation == current.generation.get()
+                    && key.revision == current.revision),
+            "deferred installed runtime snapshot must be leased: {current:?}, {leases:?}"
+        );
+
+        std::fs::write(
+            session.snapshot.analyzer().project().root().join("app.py"),
+            "def value(): return 2\n",
+        )
+        .unwrap();
+        let next = Arc::new(session.snapshot.update_all());
+        session.install_snapshot(next).unwrap();
+        let updated = selected_python_snapshot(&session.snapshot);
+        assert!(updated.revision > current.revision);
+        let names = |key: &brokk_bifrost_core::cache_leases::RevisionKey,
+                     snapshot: &crate::analyzer::store::WorkspaceSnapshotId| {
+            key.workspace_id == snapshot.workspace_id.as_str()
+                && key.lang == snapshot.lang
+                && key.generation == snapshot.generation.get()
+                && key.revision == snapshot.revision
+        };
+        let leases = brokk_bifrost_core::cache_leases::live_leases(&db).unwrap();
+        assert!(
+            leases.iter().any(|key| names(key, &current)),
+            "the update fence must retain the activated revision: {current:?}, {leases:?}"
+        );
+        assert!(
+            leases.iter().any(|key| names(key, &updated)),
+            "the update must pin its new revision: {updated:?}, {leases:?}"
+        );
+        session.fence_pins.clear();
+        let leases = brokk_bifrost_core::cache_leases::live_leases(&db).unwrap();
+        assert!(
+            !leases.iter().any(|key| names(key, &current)),
+            "activated revision must belong to the fence, not leaked source pins: {leases:?}"
+        );
+        assert!(leases.iter().any(|key| names(key, &updated)));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: pack settlement on the same source selection overwrote fence_pins and released the predecessor"
+    )]
+    fn pack_settlement_preserves_predecessor_fence_pin() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("app.py"), "def value(): return 1\n").unwrap();
+
+        let service = SearchToolsService::new_manual_persisted(root.clone()).unwrap();
+        let db = service
+            .analyzer_snapshot()
+            .unwrap()
+            .persisted_store_path()
+            .expect("persisted store");
+        let names = |key: &brokk_bifrost_core::cache_leases::RevisionKey,
+                     snapshot: &crate::analyzer::store::WorkspaceSnapshotId| {
+            key.workspace_id == snapshot.workspace_id.as_str()
+                && key.lang == snapshot.lang
+                && key.generation == snapshot.generation.get()
+                && key.revision == snapshot.revision
+        };
+
+        let mut guard = service.session.write().unwrap();
+        let session = guard.as_mut().unwrap();
+        let first = selected_python_snapshot(&session.snapshot);
+
+        std::fs::write(root.join("app.py"), "def value(): return 2\n").unwrap();
+        let second_snapshot = Arc::new(session.snapshot.update_all());
+        session.install_snapshot(second_snapshot).unwrap();
+        let second = selected_python_snapshot(&session.snapshot);
+        assert!(second.revision > first.revision);
+
+        // Settling pack activation on a clone of the current snapshot does not
+        // advance the source revision and must keep `first` pinned in `fence_pins`.
+        let settled_clone = Arc::new(session.snapshot.clone_for_pack_activation());
+        session.publish_settled(settled_clone, None).unwrap();
+        let leases = brokk_bifrost_core::cache_leases::live_leases(&db).unwrap();
+        assert!(
+            leases.iter().any(|key| names(key, &first)),
+            "pack settlement must preserve predecessor fence pin: {first:?}, {leases:?}"
+        );
+        assert!(
+            leases.iter().any(|key| names(key, &second)),
+            "pack settlement must keep current revision pinned: {second:?}, {leases:?}"
+        );
+
+        // The next source fence rotates `second` into `fence_pins` and releases `first`.
+        std::fs::write(root.join("app.py"), "def value(): return 3\n").unwrap();
+        let third_snapshot = Arc::new(session.snapshot.update_all());
+        session.install_snapshot(third_snapshot).unwrap();
+        let third = selected_python_snapshot(&session.snapshot);
+        assert!(third.revision > second.revision);
+        let leases = brokk_bifrost_core::cache_leases::live_leases(&db).unwrap();
+        assert!(
+            !leases.iter().any(|key| names(key, &first)),
+            "next source fence must release the prior predecessor: {first:?}, {leases:?}"
+        );
+        assert!(leases.iter().any(|key| names(key, &second)));
+        assert!(leases.iter().any(|key| names(key, &third)));
+    }
+
+    fn background_pack_hold() -> Arc<PackWarmHold> {
+        Arc::new(PackWarmHold {
+            settle_in_background: true,
+            ..PackWarmHold::new()
+        })
+    }
+
+    fn poll_pack_readiness(service: &SearchToolsService) -> Value {
+        let deadline = Instant::now() + PACK_WARM_TEST_HANG_GUARD;
+        loop {
+            match service.call_tool_value("get_active_workspace", json!({})) {
+                Ok(status) if status["semantic_packs_ready"] == true => return status,
+                Ok(status) => assert!(Instant::now() < deadline, "{status}"),
+                Err(error) if error.code == SearchToolsServiceErrorCode::WorkspaceUnavailable => {
+                    assert!(Instant::now() < deadline, "{error}");
+                }
+                Err(error) => panic!("{error}"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: late pack publication paired settled activation with the preceding revision"
+    )]
+    fn late_pack_settlement_keeps_activation_with_its_revision() {
+        let (_temp, project, workspace) = python_runtime_activation_workspace();
+        let before = selected_python_snapshot(&workspace);
+        let root = project.root().to_path_buf();
+        let hold = background_pack_hold();
+        let watcher_starter = production_watcher_starter();
+        let session = assemble_session_with_activation(
+            project,
+            workspace.0,
+            UpdateStrategy::Manual,
+            StartupIndexWarm::OnDemand,
+            &watcher_starter,
+            None,
+            StartupPackActivation::Deferred(&|source| {
+                SemanticPackWarm::start_worker(
+                    Arc::new(SemanticPackWarm {
+                        hold: Some(Arc::clone(&hold)),
+                        ..SemanticPackWarm::settled(None)
+                    }),
+                    root.clone(),
+                    source,
+                    crate::analyzer::DependencyPackEcosystem::ALL.to_vec(),
+                )
+            }),
+        )
+        .unwrap();
+        let service = SearchToolsService::with_session_state(
+            root,
+            Some(session),
+            None,
+            UpdateStrategy::Manual,
+            watcher_starter,
+            HostActivationContext::library_none(),
+        );
+        let _release_warm = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        let settlement = service.hold_next_pack_settlement_for_test();
+        let observer_settlement = Arc::clone(&settlement);
+        let observe_once = AtomicBool::new(false);
+        *service.snapshot_acquisition_observer.lock().unwrap() = Some(Arc::new(move |point| {
+            if point == SnapshotAcquisitionPoint::AfterSettle
+                && !observe_once.swap(true, Ordering::SeqCst)
+            {
+                hold.release();
+                observer_settlement.wait_until_parked();
+            }
+        }));
+
+        let query = service.snapshot_for_query_with_cancellation(None).unwrap();
+        assert!(matches!(
+            query.pack_activation,
+            SessionPackActivation::Settled(Some(_))
+        ));
+        let selected = selected_python_snapshot(&query.source_snapshot);
+        assert!(selected.revision > before.revision);
+        let installed = service.analyzer_snapshot().unwrap();
+        assert_eq!(selected_python_snapshot(&installed), selected);
+        settlement.release();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: poll-only clients could never observe a completed deferred activation"
+    )]
+    fn deferred_runtime_activation_installs_for_a_poll_only_client() {
+        let (_temp, project, workspace) = python_runtime_activation_workspace();
+        let before = selected_python_snapshot(&workspace);
+        let db = workspace.persisted_store_path().unwrap();
+        let hold = background_pack_hold();
+        let watcher_starter = production_watcher_starter();
+        let root = project.root().to_path_buf();
+        let session = assemble_session_deferred_held(
+            project,
+            workspace,
+            UpdateStrategy::Manual,
+            StartupIndexWarm::OnDemand,
+            &watcher_starter,
+            Arc::clone(&hold),
+        )
+        .unwrap();
+        let service = SearchToolsService::with_session_state(
+            root.clone(),
+            Some(session),
+            None,
+            UpdateStrategy::Manual,
+            watcher_starter,
+            HostActivationContext::library_none(),
+        );
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        let settlement = service.hold_next_pack_settlement_for_test();
+        hold.release();
+        settlement.wait_until_parked();
+        let installed_source = service.analyzer_snapshot().unwrap();
+        assert_eq!(selected_python_snapshot(&installed_source), before);
+        assert!(
+            installed_source
+                .analyzer()
+                .active_semantic_model_snapshot()
+                .is_none(),
+            "the held activation must leave the installed publication untouched"
+        );
+        assert!(
+            SessionPackActivation::WarmPending
+                .semantic_model_read(installed_source.analyzer())
+                .snapshot()
+                .is_none(),
+            "policy explanation must read only the installed publication"
+        );
+        let candidate = {
+            let guard = service.session.read().unwrap();
+            let warm = &guard.as_ref().unwrap().semantic_packs;
+            let queued = warm.installed_snapshot.lock().unwrap();
+            selected_python_snapshot(&queued.as_ref().unwrap().1)
+        };
+        assert!(candidate.revision > before.revision);
+        let leases = brokk_bifrost_core::cache_leases::live_leases(&db).unwrap();
+        let pending = service
+            .call_tool_value("get_active_workspace", json!({}))
+            .unwrap();
+        assert_eq!(pending["semantic_packs_ready"], false, "{pending}");
+        assert_eq!(
+            brokk_bifrost_core::cache_leases::live_leases(&db).unwrap(),
+            leases
+        );
+        settlement.release();
+        poll_pack_readiness(&service);
+        let explained = explain_python_runtime_workspace(&service, &root);
+        assert_eq!(explained["state"], "no_models", "{explained}");
+        let snapshot = service.analyzer_snapshot().unwrap();
+        assert!(
+            snapshot
+                .analyzer()
+                .active_semantic_model_snapshot()
+                .unwrap()
+                .python_runtime()
+                .is_some()
+        );
+        assert!(
+            installed_source
+                .analyzer()
+                .active_semantic_model_snapshot()
+                .is_none()
+        );
+        let installed = selected_python_snapshot(&snapshot);
+        assert!(installed.revision > before.revision);
+        let leases = brokk_bifrost_core::cache_leases::live_leases(&db).unwrap();
+        assert!(
+            leases
+                .iter()
+                .any(|key| key.workspace_id == installed.workspace_id.as_str()
+                    && key.generation == installed.generation.get()
+                    && key.revision == installed.revision)
+        );
+        assert!(
+            leases
+                .iter()
+                .any(|key| key.workspace_id == before.workspace_id.as_str()
+                    && key.generation == before.generation.get()
+                    && key.revision == before.revision)
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: closing a workspace must cancel queued pack settlement and release its lease"
+    )]
+    fn close_joins_queued_pack_settlement_without_installing() {
+        let (_temp, project, workspace) = python_runtime_activation_workspace();
+        let before = selected_python_snapshot(&workspace);
+        let db = workspace.persisted_store_path().unwrap();
+        let hold = background_pack_hold();
+        let watcher_starter = production_watcher_starter();
+        let root = project.root().to_path_buf();
+        let session = assemble_session_deferred_held(
+            project,
+            workspace,
+            UpdateStrategy::Manual,
+            StartupIndexWarm::OnDemand,
+            &watcher_starter,
+            Arc::clone(&hold),
+        )
+        .unwrap();
+        let warm = Arc::clone(&session.semantic_packs);
+        let service = SearchToolsService::with_session_state(
+            root,
+            Some(session),
+            None,
+            UpdateStrategy::Manual,
+            watcher_starter,
+            HostActivationContext::library_none(),
+        );
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        let settlement = service.hold_next_pack_settlement_for_test();
+        hold.release();
+        settlement.wait_until_parked();
+        assert!(warm.installed_snapshot.lock().unwrap().is_some());
+        service.close().unwrap();
+        assert!(
+            warm.installed_snapshot.lock().unwrap().is_some(),
+            "closed settlement installed its candidate"
+        );
+        assert!(service.session.read().unwrap().is_none());
+        let leases = brokk_bifrost_core::cache_leases::live_leases(&db).unwrap();
+        assert!(
+            !leases
+                .iter()
+                .any(|key| key.workspace_id == before.workspace_id.as_str())
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: a generation change at the snapshot fence bypassed the stale snapshot retry"
+    )]
+    fn install_snapshot_routes_stale_generation_to_reload() {
+        let (_temp, root, service) = multi_language_service();
+        let next = service.analyzer_snapshot().unwrap();
+        make_java_store_stale(&root);
+        // A collector retired the old generation before the fence's pin.
+        rusqlite::Connection::open(analyzer_db_path(&root))
+            .unwrap()
+            .execute(
+                "UPDATE workspace_revisions SET retiring = 2 WHERE lang = 'java'",
+                [],
+            )
+            .unwrap();
+        let mut guard = service.session.write().unwrap();
+        let session = guard.as_mut().unwrap();
+        // A freshly built replacement has no verified lease in this process.
+        // Drop the existing pins so the fence performs that same fresh probe.
+        session.current_pins.clear();
+        session.fence_pins.clear();
+        let previous = session.snapshot.clone();
+        let error = snapshot_pin_error(session.install_snapshot(next).unwrap_err());
+        assert!(error.is_stale_analyzer_generation(), "{error:?}");
+        assert!(Arc::ptr_eq(&previous, &session.snapshot));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: a retired deferred runtime activation blocked every subsequent query"
+    )]
+    fn retired_deferred_activation_restarts_from_the_installed_source() {
+        let (_temp, project, workspace) = python_runtime_activation_workspace();
+        let root = project.root().to_path_buf();
+        let hold = background_pack_hold();
+        let watcher_starter = production_watcher_starter();
+        let session = assemble_session_deferred_held(
+            project,
+            workspace,
+            UpdateStrategy::Manual,
+            StartupIndexWarm::OnDemand,
+            &watcher_starter,
+            Arc::clone(&hold),
+        )
+        .unwrap();
+        let source = Arc::clone(&session.snapshot);
+        let warm = Arc::clone(&session.semantic_packs);
+        let before = selected_python_snapshot(&source);
+        let app = ProjectFile::new(&root, "app.py");
+        let app_oid = source.analyzer().indexed_blob_oid(&app).unwrap();
+        let other = ProjectFile::new(&root, "other.py");
+        let other_oid = source.analyzer().indexed_blob_oid(&other).unwrap();
+        let service = SearchToolsService::with_session_state(
+            root.clone(),
+            Some(session),
+            None,
+            UpdateStrategy::Manual,
+            watcher_starter,
+            HostActivationContext::library_none(),
+        );
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        let settlement = service.hold_next_pack_settlement_for_test();
+        hold.wait_for_worker_parked();
+        hold.release();
+        settlement.wait_until_parked();
+        let queued = service
+            .call_tool_value("get_active_workspace", json!({}))
+            .unwrap();
+        assert_eq!(queued["semantic_packs_ready"], false);
+        let activated = {
+            let installed = warm.installed_snapshot.lock().unwrap();
+            Arc::clone(&installed.as_ref().unwrap().1)
+        };
+        let activated_revision = selected_python_snapshot(&activated);
+        assert!(activated_revision.revision > before.revision);
+
+        std::fs::write(root.join("app.py"), "def competing(): return 2\n").unwrap();
+        let unnamed_edit = "def unnamed_disk_edit(): return 4\n";
+        std::fs::write(root.join("other.py"), unnamed_edit).unwrap();
+        let competitor = activated.update(&BTreeSet::from([app.clone()]));
+        let competing_head = selected_python_snapshot(&competitor);
+        assert!(competing_head.revision > activated_revision.revision);
+        let repo = git2::Repository::init(&root).unwrap();
+        let db = activated.persisted_store_path().unwrap();
+        brokk_bifrost_core::cache_gc::force_gc(&db, &repo, &root).unwrap();
+        assert!(
+            activated
+                .pin_selected_revisions()
+                .unwrap_err()
+                .is_revision_retired()
+        );
+
+        assert!(
+            source.analyzer().active_semantic_model_snapshot().is_none(),
+            "the retired but still queued candidate must leave the installed analyzer untouched"
+        );
+        // The collector retired the candidate while the installer was parked.
+        // The probe observes the retained source without attempting a pin.
+        let generation = service.workspace_generation();
+        let leases = brokk_bifrost_core::cache_leases::live_leases(&db).unwrap();
+        let readiness = service
+            .call_tool_value("get_active_workspace", json!({}))
+            .unwrap();
+        assert_eq!(readiness["semantic_packs_ready"], false, "{readiness}");
+        assert_eq!(service.workspace_generation(), generation);
+        assert!(Arc::ptr_eq(&service.analyzer_snapshot().unwrap(), &source));
+        assert!(
+            warm.installed_snapshot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|(_, published, _)| Arc::ptr_eq(published, &activated))
+        );
+        assert_eq!(
+            brokk_bifrost_core::cache_leases::live_leases(&db).unwrap(),
+            leases
+        );
+
+        settlement.release();
+        let status = poll_pack_readiness(&service);
+        assert_eq!(
+            status["semantic_model_overlay"]["state"], "unavailable",
+            "{status}"
+        );
+        assert!(
+            status["semantic_model_overlay"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("not the current workspace head"),
+            "{status}"
+        );
+        assert_eq!(
+            selected_python_snapshot(&service.analyzer_snapshot().unwrap()),
+            before
+        );
+        assert_eq!(selected_python_snapshot(&source), before);
+        assert!(
+            source.analyzer().active_semantic_model_snapshot().is_none(),
+            "the retired publication must never be visible on the installed analyzer"
+        );
+        let explained = explain_python_runtime_workspace(&service, &root);
+        assert_eq!(explained["state"], "unavailable", "{explained}");
+        let leases = brokk_bifrost_core::cache_leases::live_leases(&db).unwrap();
+        assert!(
+            leases
+                .iter()
+                .any(|key| key.workspace_id == before.workspace_id.as_str()
+                    && key.generation == before.generation.get()
+                    && key.revision == before.revision)
+        );
+        {
+            let guard = service.session.read().unwrap();
+            assert!(!Arc::ptr_eq(&guard.as_ref().unwrap().semantic_packs, &warm));
+        }
+        assert!(warm.installed_snapshot.lock().unwrap().is_none());
+        let next = service.snapshot_for_query_with_cancellation(None).unwrap();
+        {
+            let entry = next.enter();
+            assert_eq!(entry.analyzer().indexed_blob_oid(&app), Some(app_oid));
+            assert_eq!(entry.analyzer().indexed_blob_oid(&other), Some(other_oid));
+        }
+        drop(next);
+        let unnamed_oid =
+            git2::Oid::hash_object(git2::ObjectType::Blob, unnamed_edit.as_bytes()).unwrap();
+        let published: bool = rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_file_versions
+                  WHERE lang='python' AND rel_path='other.py' AND blob_oid=?1)",
+                [unnamed_oid.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            !published,
+            "activation must not publish the unnamed disk edit"
+        );
+        service.call_tool_value("refresh", json!({})).unwrap();
+        let status = poll_pack_readiness(&service);
+        assert_ne!(
+            status["semantic_model_overlay"]["state"], "unavailable",
+            "{status}"
+        );
+        let refreshed = service.analyzer_snapshot().unwrap();
+        let selected = selected_python_snapshot(&refreshed);
+        assert!(selected.revision > before.revision);
+        assert_eq!(
+            refreshed.analyzer().indexed_blob_oid(&other),
+            Some(unnamed_oid)
+        );
+        let leases = brokk_bifrost_core::cache_leases::live_leases(&db).unwrap();
+        assert!(
+            leases
+                .iter()
+                .any(|key| key.workspace_id == selected.workspace_id.as_str()
+                    && key.generation == selected.generation.get()
+                    && key.revision == selected.revision)
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: a live revision from a stale generation could replace a manual source selection"
+    )]
+    fn stale_generation_live_candidate_is_discarded_without_refreshing_manual_source() {
+        let (_temp, project, workspace) = python_runtime_activation_workspace();
+        let root = project.root().to_path_buf();
+        let hold = background_pack_hold();
+        let watcher_starter = production_watcher_starter();
+        let session = assemble_session_deferred_held(
+            project,
+            workspace,
+            UpdateStrategy::Manual,
+            StartupIndexWarm::OnDemand,
+            &watcher_starter,
+            Arc::clone(&hold),
+        )
+        .unwrap();
+        let source = Arc::clone(&session.snapshot);
+        let warm = Arc::clone(&session.semantic_packs);
+        let service = SearchToolsService::with_session_state(
+            root.clone(),
+            Some(session),
+            None,
+            UpdateStrategy::Manual,
+            watcher_starter,
+            HostActivationContext::library_none(),
+        );
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        let settlement = service.hold_next_pack_settlement_for_test();
+        hold.wait_for_worker_parked();
+        hold.release();
+        settlement.wait_until_parked();
+        let queued = service
+            .call_tool_value("get_active_workspace", json!({}))
+            .unwrap();
+        assert_eq!(queued["semantic_packs_ready"], false);
+        let candidate = Arc::clone(&warm.installed_snapshot.lock().unwrap().as_ref().unwrap().1);
+        let selected = selected_python_snapshot(&candidate);
+        let other = ProjectFile::new(&root, "other.py");
+        let other_oid = source.analyzer().indexed_blob_oid(&other).unwrap();
+        let unnamed_edit = "def unnamed(): return 4\n";
+        std::fs::write(root.join("other.py"), unnamed_edit).unwrap();
+        let db = candidate.persisted_store_path().unwrap();
+        let writer = crate::analyzer::store::AnalyzerStore::open_persistent(&db).unwrap();
+        let generation = writer
+            .ensure_language_epoch_value("python", "deferred-activation-competing-epoch")
+            .unwrap();
+        assert!(generation.get() > selected.generation.get());
+        let conn = brokk_bifrost_core::cache_db::open_unified_connection(&db).unwrap();
+        let retiring: i64 = conn
+            .query_row(
+                "SELECT retiring FROM workspace_revisions
+             WHERE workspace_id=?1 AND lang=?2 AND generation=?3 AND revision=?4",
+                rusqlite::params![
+                    selected.workspace_id.as_str(),
+                    selected.lang,
+                    selected.generation.get(),
+                    selected.revision
+                ],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retiring, 0);
+        let predecessor_pin = candidate.pin_selected_revisions().unwrap();
+        settlement.release();
+        let deadline = Instant::now() + PACK_WARM_TEST_HANG_GUARD;
+        while !service
+            .session
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .pack_candidate_lost_generation
+        {
+            assert!(
+                Instant::now() < deadline,
+                "old generation candidate was not refused"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(predecessor_pin);
+        assert!(warm.installed_snapshot.lock().unwrap().is_none());
+        let error = service
+            .reload_stale_workspace_snapshot(
+                service.workspace_generation(),
+                "search_symbols",
+                SearchToolsServiceErrorCode::Internal,
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            SearchToolsServiceErrorCode::SnapshotInstallRefused
+        );
+        assert!(!error.is_stale_analyzer_generation());
+        assert!(error.message.contains("explicitly refresh"));
+        assert!(Arc::ptr_eq(&service.analyzer_snapshot().unwrap(), &source));
+        assert_eq!(source.analyzer().indexed_blob_oid(&other), Some(other_oid));
+        let unnamed_oid =
+            git2::Oid::hash_object(git2::ObjectType::Blob, unnamed_edit.as_bytes()).unwrap();
+        let published: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_file_versions
+             WHERE lang='python' AND rel_path='other.py' AND blob_oid=?1)",
+                [unnamed_oid.to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!published);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: a collected activation candidate from an old generation blocked later queries"
+    )]
+    fn stale_generation_deferred_activation_restarts_without_refreshing_manual_source() {
+        let (_temp, project, workspace) = python_runtime_activation_workspace();
+        let root = project.root().to_path_buf();
+        let hold = background_pack_hold();
+        let watcher_starter = production_watcher_starter();
+        let session = assemble_session_deferred_held(
+            project,
+            workspace,
+            UpdateStrategy::Manual,
+            StartupIndexWarm::OnDemand,
+            &watcher_starter,
+            Arc::clone(&hold),
+        )
+        .unwrap();
+        let source = Arc::clone(&session.snapshot);
+        let warm = Arc::clone(&session.semantic_packs);
+        let service = SearchToolsService::with_session_state(
+            root.clone(),
+            Some(session),
+            None,
+            UpdateStrategy::Manual,
+            watcher_starter,
+            HostActivationContext::library_none(),
+        );
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        let settlement = service.hold_next_pack_settlement_for_test();
+        hold.wait_for_worker_parked();
+        hold.release();
+        settlement.wait_until_parked();
+        warm.wait_for_worker();
+        let candidate = Arc::clone(&warm.installed_snapshot.lock().unwrap().as_ref().unwrap().1);
+        let selected = selected_python_snapshot(&candidate);
+        let app = ProjectFile::new(&root, "app.py");
+        let other = ProjectFile::new(&root, "other.py");
+        let other_oid = source.analyzer().indexed_blob_oid(&other).unwrap();
+        std::fs::write(root.join("app.py"), "def competing(): return 2\n").unwrap();
+        std::fs::write(root.join("other.py"), "def unnamed(): return 4\n").unwrap();
+        let competing = candidate.update(&BTreeSet::from([app]));
+        assert!(selected_python_snapshot(&competing).revision > selected.revision);
+        let generation = source
+            .store()
+            .unwrap()
+            .ensure_language_epoch_value("python", "deferred-activation-competing-epoch")
+            .unwrap();
+        assert!(generation.get() > selected.generation.get());
+        let repo = git2::Repository::init(&root).unwrap();
+        brokk_bifrost_core::cache_gc::force_gc(
+            &candidate.persisted_store_path().unwrap(),
+            &repo,
+            &root,
+        )
+        .unwrap();
+        assert!(
+            candidate
+                .pin_selected_revisions()
+                .unwrap_err()
+                .is_stale_generation()
+        );
+
+        let readiness = service.call_tool_value("get_active_workspace", json!({}));
+        let publication_unchanged = warm
+            .installed_snapshot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(_, published, _)| Arc::ptr_eq(published, &candidate));
+        assert_eq!(readiness.unwrap()["semantic_packs_ready"], false);
+        assert!(
+            publication_unchanged,
+            "the poll must leave the candidate for query settlement"
+        );
+
+        let query = service.snapshot_for_query_with_cancellation(None).unwrap();
+        assert!(query.has_source(&source));
+        assert!(matches!(
+            query.pack_activation,
+            SessionPackActivation::WarmPending
+        ));
+        assert_eq!(
+            query.enter().analyzer().indexed_blob_oid(&other),
+            Some(other_oid)
+        );
+        assert!(warm.installed_snapshot.lock().unwrap().is_none());
+        let error = service
+            .reload_stale_workspace_snapshot(
+                service.workspace_generation(),
+                "search_symbols",
+                SearchToolsServiceErrorCode::Internal,
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            SearchToolsServiceErrorCode::SnapshotInstallRefused
+        );
+        assert!(!error.is_stale_analyzer_generation());
+        assert!(error.message.contains("explicitly refresh"));
+        assert!(Arc::ptr_eq(&service.analyzer_snapshot().unwrap(), &source));
+        settlement.release();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: a retired startup snapshot became a sticky failed workspace instead of rebuilding"
+    )]
+    fn retired_startup_snapshot_rebuilds_before_session_assembly() {
+        let (_temp, root) = super::test_workspace("Startup.rs", "pub fn one() {}\n");
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(root.clone()).unwrap());
+        let stale =
+            WorkspaceAnalyzer::build_persisted(Arc::clone(&project), AnalyzerConfig::default())
+                .unwrap();
+        BEFORE_SESSION_PIN.with(|before| {
+            before.set(Some(|candidate| {
+                let root = candidate.analyzer().project().root();
+                let db = candidate.persisted_store_path().unwrap();
+                std::fs::write(
+                    root.join("Startup.rs"),
+                    "pub fn one() {}\npub fn added() {}\n",
+                )
+                .unwrap();
+                drop(candidate.update(&BTreeSet::from([ProjectFile::new(root, "Startup.rs")])));
+                let retired = rusqlite::Connection::open(db)
+                    .unwrap()
+                    .execute(
+                        "UPDATE workspace_revisions SET retiring=2 WHERE lang='rust'
+             AND NOT EXISTS (SELECT 1 FROM workspace_heads AS head
+                             WHERE head.workspace_id=workspace_revisions.workspace_id
+                               AND head.lang=workspace_revisions.lang
+                               AND head.generation=workspace_revisions.generation
+                               AND head.revision=workspace_revisions.revision)",
+                        [],
+                    )
+                    .unwrap();
+                assert!(retired > 0);
+            }));
+        });
+        let activation_calls = std::cell::Cell::new(0);
+        let watcher_starter = production_watcher_starter();
+        let session = assemble_session_with_activation(
+            project,
+            stale,
+            UpdateStrategy::Manual,
+            StartupIndexWarm::OnDemand,
+            &watcher_starter,
+            None,
+            StartupPackActivation::Deferred(&|_| {
+                activation_calls.set(activation_calls.get() + 1);
+                Ok(Arc::new(SemanticPackWarm::settled(None)))
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            activation_calls.get(),
+            1,
+            "only the rebuilt candidate may activate"
+        );
+        let service = SearchToolsService::with_session_state(
+            root,
+            Some(session),
+            None,
+            UpdateStrategy::Manual,
+            watcher_starter,
+            HostActivationContext::library_none(),
+        );
+        let answer = service
+            .call_tool_value("search_symbols", json!({"patterns": ["added"]}))
+            .unwrap();
+        assert_eq!(answer["total_files"], 1, "{answer:#}");
+        assert_eq!(answer["files"][0]["path"], "Startup.rs", "{answer:#}");
+        assert!(
+            answer["files"][0]["functions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hit| hit["signature"] == "pub fn added() { ... }"),
+            "{answer:#}"
+        );
+    }
+
     #[test]
     fn non_stale_internal_failure_does_not_reload_workspace() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, _root, service) = multi_language_service();
         let generation = service.workspace_generation();
         std::thread::scope(|scope| {
@@ -19001,6 +26483,7 @@ mod analyzer_failure_boundary_tests {
 
     #[test]
     fn manual_persisted_constructor_retains_workspace_projection_across_restart() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         std::fs::write(root.join("Model.java"), "class Model {}\n").unwrap();
@@ -19049,7 +26532,8 @@ mod analyzer_failure_boundary_tests {
         "fecfeafc7647: stale analyzer generations must reload the service snapshot before retry"
     )]
     fn stale_generation_reloads_the_service_snapshot_before_retrying() {
-        let (_temp, root, service) = multi_language_service();
+        let (_temp, root, service) =
+            multi_language_service_with_strategy(UpdateStrategy::WatchFiles);
 
         let healthy = service
             .call_tool_value("get_symbol_locations", json!({"symbols": ["Model"]}))
@@ -19072,9 +26556,93 @@ mod analyzer_failure_boundary_tests {
         assert_eq!(recovered["total_files"], 1);
     }
 
+    /// A hosted resident read (#15007) that finds its analyzer generation
+    /// replaced refuses with a retryable typed error instead of rebuilding and
+    /// publishing a snapshot while the read runs.
+    #[test]
+    fn hosted_stale_generation_refuses_without_rebuilding() {
+        let (_temp, root, mut service) = multi_language_service();
+        service.hosted_resident = true;
+        let healthy = service
+            .call_tool_value("get_symbol_locations", json!({"symbols": ["Model"]}))
+            .unwrap();
+        assert_eq!(healthy["locations"][0]["symbol"], "Model");
+        let snapshot = Arc::clone(&service.session.read().unwrap().as_ref().unwrap().snapshot);
+        let generation = service.workspace_generation();
+
+        make_java_store_stale(&root);
+
+        let error = service
+            .call_tool_value("get_symbol_locations", json!({"symbols": ["Model"]}))
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            SearchToolsServiceErrorCode::WorkspaceUnavailable
+        );
+        let incomplete = error
+            .workspace_incomplete
+            .as_ref()
+            .expect("a typed workspace-incomplete envelope");
+        assert_eq!(incomplete.reason, "workspace_generation_stale");
+        assert_eq!(incomplete.retryable, Some(true));
+        assert!(incomplete.retiring_workspaces.is_empty());
+        assert!(!error.retryable_stale_generation);
+        assert!(Arc::ptr_eq(
+            &snapshot,
+            &service.session.read().unwrap().as_ref().unwrap().snapshot
+        ));
+        assert_eq!(service.workspace_generation(), generation);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: a delivered watcher edit prevented stale-generation recovery"
+    )]
+    fn watched_delta_recovers_on_the_next_query_after_generation_cutover() {
+        let (_temp, root) = super::test_workspace("app.py", "def before(): return 1\n");
+        let service = SearchToolsService::new(root.clone()).unwrap();
+        service.ensure_ready().unwrap();
+        let before = selected_python_snapshot(&service.analyzer_snapshot().unwrap());
+        let writer =
+            crate::analyzer::store::AnalyzerStore::open_persistent(&analyzer_db_path(&root))
+                .unwrap();
+        writer
+            .ensure_language_epoch_value("python", "competing-watched-source-epoch")
+            .unwrap();
+        std::fs::write(root.join("app.py"), "def after_cutover(): return 2\n").unwrap();
+        let deadline = Instant::now() + PACK_WARM_TEST_HANG_GUARD;
+        while !SearchToolsService::session_watcher_has_pending(
+            service.session.read().unwrap().as_ref().unwrap(),
+        ) {
+            assert!(
+                Instant::now() < deadline,
+                "watcher did not deliver the edit"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let answer = service
+            .call_tool_value(
+                "get_symbol_locations",
+                json!({"symbols": ["after_cutover"]}),
+            )
+            .unwrap();
+        assert_eq!(
+            answer["locations"][0]["symbol"], "app.after_cutover",
+            "{answer}"
+        );
+        let guard = service.session.read().unwrap();
+        let session = guard.as_ref().unwrap();
+        assert!(
+            selected_python_snapshot(&session.snapshot).generation.get() > before.generation.get()
+        );
+        assert!(session.pending_changes.is_empty());
+    }
+
     #[test]
     fn query_code_retries_as_a_query_after_generation_cutover() {
-        let (_temp, root, service) = multi_language_service();
+        let (_temp, root, service) =
+            multi_language_service_with_strategy(UpdateStrategy::WatchFiles);
         let query = json!({
             "schema_version": 1,
             "languages": ["java"],
@@ -19112,15 +26680,7 @@ mod analyzer_failure_boundary_tests {
         let root = temp.path().canonicalize().unwrap();
         std::fs::write(root.join("Model.rs"), "struct Before {}").unwrap();
         git2::Repository::init(&root).unwrap();
-        let project: Arc<dyn Project> = Arc::new(TestProject::with_languages(
-            root.clone(),
-            BTreeSet::from([Language::Rust]),
-        ));
-        let service = SearchToolsService::new_manual_persisted_for_project(
-            project,
-            AnalyzerConfig::default(),
-        )
-        .unwrap();
+        let service = SearchToolsService::new(root.clone()).unwrap();
 
         let initial = service
             .call_tool_output_with_transport_timings_and_preflight(
@@ -19171,6 +26731,77 @@ mod analyzer_failure_boundary_tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#13570: explicit refresh reused a stale store generation for a scoped manual session"
+    )]
+    fn explicit_refresh_recaptures_generation_without_widening_scope() {
+        let (_temp, root) = super::test_workspace("Model.java", "class Model {}\n");
+        std::fs::write(root.join("Excluded.java"), "class Excluded {}\n").unwrap();
+        git2::Repository::init(&root).unwrap();
+        let service = crate::scoped_project::create_scoped_service(
+            root.clone(),
+            &["Model.java".to_owned()],
+            None,
+        )
+        .unwrap();
+        let before = service.analyzer_snapshot().unwrap();
+        let selected_java = |workspace: &WorkspaceAnalyzer| {
+            let WorkspaceAnalyzer::Multi(multi) = workspace else {
+                panic!("Java fixture has no language delegates");
+            };
+            multi
+                .delegates()
+                .get(&Language::Java)
+                .unwrap()
+                .analyzer()
+                .selected_workspace_snapshots_for_reads()
+                .unwrap()["java"]
+                .clone()
+        };
+        let old = selected_java(&before);
+        std::fs::write(root.join("Model.java"), "class Replacement {}\n").unwrap();
+        make_java_store_stale(&root);
+        let error = service
+            .call_tool_value("get_symbol_locations", json!({"symbols": ["Replacement"]}))
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            SearchToolsServiceErrorCode::SnapshotInstallRefused
+        );
+        assert!(!error.is_stale_analyzer_generation());
+        assert!(error.message.contains("explicitly refresh"));
+        assert!(Arc::ptr_eq(&service.analyzer_snapshot().unwrap(), &before));
+
+        service.call_tool_value("refresh", json!({})).unwrap();
+        let snapshot = service.analyzer_snapshot().unwrap();
+        let selected = selected_java(&snapshot);
+        assert!(selected.generation.get() > old.generation.get());
+        assert_eq!(
+            selected.generation,
+            snapshot
+                .store()
+                .unwrap()
+                .current_generation("java")
+                .unwrap()
+        );
+        assert_ne!(
+            selected.workspace_id,
+            crate::analyzer::store::WorkspaceId::for_root(&root)
+        );
+        assert!(session_subset(snapshot.analyzer()).is_some());
+        assert_eq!(
+            snapshot
+                .analyzer()
+                .indexed_blob_oid(&ProjectFile::new(&root, "Excluded.java")),
+            None,
+        );
+        let refreshed = service
+            .call_tool_value("get_symbol_locations", json!({"symbols": ["Replacement"]}))
+            .unwrap();
+        assert_eq!(refreshed["locations"][0]["symbol"], "Replacement");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#7876: an MCP snapshot request lost stale-generation store failures without attribution"
     )]
     fn snapshot_request_entry_records_stale_generation_on_its_own_context() {
@@ -19185,6 +26816,67 @@ mod analyzer_failure_boundary_tests {
             .expect("request owns the stale failure");
         assert!(error.is_stale_generation());
         assert!(scope.finish("stale_snapshot", Ok(())).is_err());
+    }
+
+    /// A request on an analyzer whose revision collection retired is a stale
+    /// snapshot: the service reloads and answers at the head, with the new
+    /// content, and the caller sees no error (#13570). The session pins its
+    /// current revision, so the pins are dropped to stand in for an analyzer
+    /// that does not hold them.
+    #[test]
+    fn a_retired_revision_reloads_the_session_and_answers_the_new_content() {
+        if super::client_roots_tests::ran_in_default_cache_child(
+            "a_retired_revision_reloads_the_session_and_answers_the_new_content",
+        ) {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"retired\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn one() {}\n").unwrap();
+        let service = SearchToolsService::new(root.clone()).unwrap();
+        let db = service
+            .analyzer_snapshot()
+            .unwrap()
+            .persisted_store_path()
+            .unwrap();
+        {
+            let mut guard = service.session.write().unwrap();
+            let session = guard.as_mut().unwrap();
+            session.current_pins.clear();
+            session.fence_pins.clear();
+        }
+        // Another process: a real edit, a new head, then collection.
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn one() {}\npub fn added() {}\n",
+        )
+        .unwrap();
+        drop(
+            brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer::build_persisted(
+                Arc::new(FilesystemProject::new(root.clone()).unwrap()),
+                AnalyzerConfig::default(),
+            )
+            .unwrap(),
+        );
+        let repo = git2::Repository::init(&root).unwrap();
+        brokk_bifrost_core::cache_gc::force_gc(&db, &repo, &root).unwrap();
+
+        let answer = service
+            .call_tool_value("search_symbols", serde_json::json!({"patterns": ["added"]}))
+            .expect("the retired snapshot is reloaded, not reported");
+        assert_eq!(answer["total_files"], 1, "{answer:#}");
+        assert_eq!(answer["files"][0]["path"], "src/lib.rs", "{answer:#}");
+        let functions = answer["files"][0]["functions"].as_array().unwrap();
+        assert!(
+            functions.iter().any(|hit| hit["symbol"] == "retired.added"),
+            "{answer:#}"
+        );
     }
 
     #[test]
@@ -19236,6 +26928,7 @@ mod analyzer_failure_boundary_tests {
     /// minute of JDK semantic-pack activation for nothing.
     #[test]
     fn workspace_scaled_query_limits_are_host_configuration_and_never_narrow_a_lane() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         use crate::analyzer::semantic::SemanticBudgetDimension;
         use crate::rql::CodeQuerySemanticRowLimits;
 
@@ -19304,6 +26997,7 @@ mod analyzer_failure_boundary_tests {
 
     #[test]
     fn scaled_query_materializes_every_file_past_the_interactive_cap() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         const FILES: usize = 257;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
@@ -19640,14 +27334,25 @@ public partial class MudDialogContainer
                 WorkspaceBuild::Installed,
             )),
             session: Arc::new(RwLock::new(Some(WorkspaceSession {
+                snapshot_publications: 0,
                 snapshot: Arc::new(workspace.0),
+                revision: None,
+                records_revisions: false,
                 document_root: Arc::new(WorkspaceRoot::open(project.root()).unwrap()),
                 semantic_packs: Arc::new(SemanticPackWarm::settled(None)),
                 retired_pack_warms: Vec::new(),
                 refresh: PackRefresh::Idle,
+                recovering_pack_install: false,
+                pack_candidate_lost_generation: false,
+                pack_settler: None,
+                pack_install_failure: None,
                 watcher: SessionWatcher::Disabled,
                 usage_index_warm: None,
+                hosted_jvm_refresh: None,
                 index_warmer: IndexWarmer::new(),
+                fence_pins: Vec::new(),
+                current_pins: Vec::new(),
+                pending_changes: Default::default(),
                 lifetime: None,
             }))),
             retired_sessions: Mutex::new(Default::default()),
@@ -19660,6 +27365,7 @@ public partial class MudDialogContainer
             build_progress: Arc::new(Default::default()),
             update_strategy: UpdateStrategy::WatchFiles,
             startup_index_warm: StartupIndexWarm::OnDemand,
+            hosted_resident: brokk_bifrost_core::hosted_resident::enabled(),
             watcher_starter: production_watcher_starter(),
             diff_snapshot_object_dir: None,
             diff_scoring: DiffScoringSession::default(),
@@ -19668,6 +27374,10 @@ public partial class MudDialogContainer
             semantic_model_runtime_limits: SemanticModelRuntimeLimits::default(),
             #[cfg(test)]
             snapshot_acquisition_observer: Mutex::new(None),
+            #[cfg(test)]
+            update_paths_prefix_universe_builds: AtomicU64::new(0),
+            #[cfg(test)]
+            update_paths_full_refreshes: AtomicU64::new(0),
         };
         {
             let mut session = service.session.write().unwrap();
@@ -19863,11 +27573,72 @@ public partial class MudDialogContainer
         let file = ProjectFile::new(root, PathBuf::from("MudDialogContainer.cs"));
 
         let transient = io::Error::new(io::ErrorKind::PermissionDenied, "temporary denial");
-        assert!(classify_source_read(&file, Err(transient)).is_err());
+        assert!(classify_source_read(&file, || Err(transient)).is_err());
         assert!(matches!(
-            classify_source_read(&file, Err(io::Error::from(io::ErrorKind::NotFound))).unwrap(),
+            classify_source_read(&file, || Err(io::Error::from(io::ErrorKind::NotFound))).unwrap(),
             ObservedSource::Missing
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14723: source freshness followed escaping links or reported a containment error as internal"
+    )]
+    fn source_freshness_refuses_escaping_files_directories_and_missing_targets() {
+        let checkout = tempfile::tempdir().unwrap();
+        let root = checkout.path();
+        fs::create_dir(root.join("src")).unwrap();
+        let file = ProjectFile::new(root, Path::new("src/a.rs"));
+        let outside = tempfile::tempdir().unwrap();
+        let external_file = outside.path().join("a.rs");
+        fs::write(&external_file, "fn outside() {}").unwrap();
+
+        for target in [
+            external_file.clone(),
+            outside.path().to_path_buf(),
+            outside.path().join("missing"),
+        ] {
+            std::os::unix::fs::symlink(&target, file.abs_path()).unwrap();
+            let observed = classify_source_read(&file, || panic!("opened a refused path"));
+            assert!(
+                matches!(observed, Ok(ObservedSource::Unsupported)),
+                "{target:?}"
+            );
+            fs::remove_file(file.abs_path()).unwrap();
+        }
+
+        // The metadata probe can see a regular file immediately before an edit
+        // replaces it. Classify the refusal from the read itself as well.
+        fs::write(file.abs_path(), "fn indexed() {}").unwrap();
+        let observed = classify_source_read(&file, || {
+            fs::remove_file(file.abs_path()).unwrap();
+            std::os::unix::fs::symlink(&external_file, file.abs_path()).unwrap();
+            let bytes = brokk_bifrost_core::contained_read::read(file.root(), file.rel_path())?;
+            Ok(String::from_utf8(bytes).unwrap())
+        });
+        assert!(matches!(observed, Ok(ObservedSource::Unsupported)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14723: an escaping replacement could abort get_symbol_sources before watcher delivery"
+    )]
+    fn get_symbol_sources_refreshes_an_escaping_symlink() {
+        let (_temp, root) = write_project();
+        let service = watching_service_without_watcher(root.clone());
+        let symbol = "MudBlazor.MudDialogContainer.BackgroundClassname";
+        assert_eq!(source_texts(&call_sources(&service, &[symbol])).len(), 1);
+
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        fs::write(outside.path(), INITIAL_SOURCE).unwrap();
+        let source = root.join("MudDialogContainer.cs");
+        fs::remove_file(&source).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &source).unwrap();
+
+        let value = call_sources(&service, &[symbol]);
+        assert!(source_texts(&value).is_empty(), "{value}");
     }
 
     #[test]
@@ -19947,7 +27718,7 @@ mod client_roots_tests {
     /// Returns false in the child, which runs the test body. In the parent it
     /// reruns `test` in a child without the cache overrides, asserts that the
     /// child ran and passed exactly one test, and returns true.
-    fn ran_in_default_cache_child(test: &str) -> bool {
+    pub(super) fn ran_in_default_cache_child(test: &str) -> bool {
         if std::env::var_os(DEFAULT_CACHE_CHILD).is_some() {
             return false;
         }
@@ -20021,6 +27792,7 @@ mod client_roots_tests {
     #[cfg_attr(not(scheduled_tests), ignore = "scheduled-only")]
     #[test]
     fn manual_persisted_sessions_leave_gc_for_explicit_maintenance() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_source_temp, source_root) = committed_workspace("Source.java", "class Source {}\n");
         let source_db = make_cache_gc_due(&source_root);
         let service = SearchToolsService::new_manual_persisted(source_root.clone()).unwrap();
@@ -20063,6 +27835,7 @@ mod client_roots_tests {
     #[cfg_attr(not(scheduled_tests), ignore = "scheduled-only")]
     #[test]
     fn watched_persisted_sessions_still_run_automatic_gc() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = committed_workspace("Watched.java", "class Watched {}\n");
         let db_path = make_cache_gc_due(&root);
 
@@ -20077,6 +27850,7 @@ mod client_roots_tests {
 
     #[test]
     fn explicit_gc_collects_a_manual_cache() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = committed_workspace("Manual.java", "class Manual {}\n");
         let db_path = make_cache_gc_due(&root);
         let service = SearchToolsService::new_manual_persisted(root).unwrap();
@@ -20093,6 +27867,7 @@ mod client_roots_tests {
     #[cfg_attr(not(scheduled_tests), ignore = "scheduled-only")]
     #[test]
     fn explicit_gc_rejects_ephemeral_sessions() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = committed_workspace("Ephemeral.java", "class Ephemeral {}\n");
         let service = SearchToolsService::new_manual_ephemeral(root).unwrap();
 
@@ -20104,6 +27879,7 @@ mod client_roots_tests {
 
     #[test]
     fn manual_ephemeral_service_answers_without_creating_a_persisted_cache() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let repo = Repository::init(&root).unwrap();
@@ -21133,6 +28909,6199 @@ mod maintenance_read_tests {
 }
 
 #[cfg(test)]
+mod recorded_revision_tests {
+    //! Milestone 1 of #15006: a published snapshot records the commit it was
+    //! built from only when its build can be bound to that commit.
+    use super::*;
+    use brokk_bifrost_core::analyzer::project::age_ignore_test_inputs;
+    use serde_json::json;
+
+    fn commit_all(repo: &git2::Repository, message: &str) -> git2::Oid {
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.update_all(["*"], None).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let signature = git2::Signature::now("T", "t@example.com").unwrap();
+        let parents = repo
+            .head()
+            .ok()
+            .and_then(|head| head.peel_to_commit().ok())
+            .into_iter()
+            .collect::<Vec<_>>();
+        repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            message,
+            &tree,
+            &parents.iter().collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
+
+    /// A committed Java workspace whose ignore inputs are aged out of the
+    /// racy window, so a build can certify its listing.
+    fn committed_workspace() -> (
+        tempfile::TempDir,
+        PathBuf,
+        crate::test_ignore_home::IsolatedIgnoreHome,
+        git2::Repository,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let environment =
+            crate::test_ignore_home::IsolatedIgnoreHome::in_dir(&temp.path().join("home"));
+        let root = temp.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap().normalize();
+        std::fs::write(root.join("Left.java"), "class Left {}\n").unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        commit_all(&repo, "initial");
+        // The first persisted build opens the default workspace-local store
+        // beneath `.bifrost/cache` after it has listed the workspace. Creating
+        // `.bifrost` then adds a root entry whose ctime lands inside the 2 s
+        // ignore-input racy window that `age_ignore_test_inputs` just left, so
+        // capture's closing re-listing refuses and records no revision. Create
+        // the store directory first so opening the store writes only beneath
+        // the analyzer-owned directory (#15183).
+        std::fs::create_dir_all(
+            root.join(crate::gitblob::PROJECT_DIR_NAME)
+                .join(crate::gitblob::CACHE_SUBDIR_NAME),
+        )
+        .unwrap();
+        age_ignore_test_inputs(&root);
+        (temp, root, environment, repo)
+    }
+
+    fn service(root: &Path) -> SearchToolsService {
+        let aged_root = brokk_bifrost_core::content_digest::stat_identity(root).unwrap();
+        let service = SearchToolsService::new_synchronous(
+            root.to_path_buf(),
+            Some(Arc::new(WorkspaceFileListingCache::new(root.to_path_buf()))),
+            UpdateStrategy::Manual,
+            production_watcher_starter(),
+            HostActivationContext::library_none(),
+        )
+        .unwrap()
+        .with_captured_revision();
+        // The first persisted build must not add an entry to the aged root,
+        // such as the default `.bifrost` store directory. A fast capture would
+        // then refuse its closing re-listing as racy (#15183).
+        assert_eq!(
+            brokk_bifrost_core::content_digest::stat_identity(root).unwrap(),
+            aged_root,
+            "building the service must not move the aged workspace root"
+        );
+        service
+    }
+
+    fn recorded(service: &SearchToolsService) -> Option<crate::revision_record::RecordedRevision> {
+        service
+            .session
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .revision
+            .clone()
+    }
+
+    fn head(repo: &git2::Repository) -> git2::Oid {
+        repo.head().unwrap().peel_to_commit().unwrap().id()
+    }
+
+    #[test]
+    fn clean_activation_records_head_and_other_publications_clear_it() {
+        let (_temp, root, _environment, repo) = committed_workspace();
+        let service = service(&root);
+        let revision = recorded(&service).unwrap_or_else(|| {
+            let guard = service.session.read().unwrap();
+            let err = crate::revision_record::capture_recorded_revision(
+                &guard.as_ref().unwrap().snapshot,
+            );
+            panic!("a clean Git build records its commit; direct capture returned: {err:?}");
+        });
+        assert_eq!(revision.commit, head(&repo));
+        assert!(revision.dirty.is_empty());
+
+        service
+            .call_tool_value("update_paths", json!({"paths": ["Left.java"]}))
+            .unwrap();
+        assert_eq!(
+            recorded(&service),
+            None,
+            "update_paths must clear the record"
+        );
+
+        service.call_tool_value("refresh", json!({})).unwrap();
+        let refreshed = recorded(&service).expect("refresh on a clean checkout records again");
+        assert_eq!(refreshed.commit, head(&repo));
+    }
+
+    #[test]
+    fn dirty_activation_records_nothing() {
+        let (_temp, root, _environment, _repo) = committed_workspace();
+        std::fs::write(root.join("Left.java"), "class Left { int edited; }\n").unwrap();
+        let service = service(&root);
+        assert_eq!(recorded(&service), None);
+    }
+
+    /// Ruby records workspace `.rbs` signature files apart from its analyzed
+    /// sources. A commit that changes only a signature after the build read it
+    /// must leave no record.
+    #[test]
+    fn signature_input_moved_during_the_build_records_nothing() {
+        let (_temp, root, _environment, _repo) = committed_workspace();
+        std::fs::write(root.join("foo.rb"), "class Foo\n  def bar; end\nend\n").unwrap();
+        std::fs::create_dir(root.join("sig")).unwrap();
+        std::fs::write(
+            root.join("sig/foo.rbs"),
+            "class Foo\n  def bar: () -> void\nend\n",
+        )
+        .unwrap();
+        commit_all(&git2::Repository::open(&root).unwrap(), "ruby");
+        age_ignore_test_inputs(&root);
+        let service = service(&root);
+        assert!(recorded(&service).is_some());
+
+        let hook_root = root.clone();
+        crate::revision_record::BEFORE_CAPTURE.set(Some(Box::new(move || {
+            let repo = git2::Repository::open(&hook_root).unwrap();
+            std::fs::write(
+                hook_root.join("sig/foo.rbs"),
+                "class Foo\n  def bar: () -> Integer\nend\n",
+            )
+            .unwrap();
+            commit_all(&repo, "signature");
+            age_ignore_test_inputs(&hook_root);
+        })));
+        service.call_tool_value("refresh", json!({})).unwrap();
+        assert_eq!(recorded(&service), None);
+        let guard = service.session.read().unwrap();
+        let error =
+            crate::revision_record::capture_recorded_revision(&guard.as_ref().unwrap().snapshot)
+                .unwrap_err();
+        assert!(error.contains("foo.rbs"), "{error}");
+    }
+
+    /// HEAD moves to a commit with different content after the build read its
+    /// inputs and before the capture observes the checkout. Status is clean at
+    /// the new commit and the index is aged, so only the comparison of the
+    /// indexed blobs with the new tree can refuse.
+    #[test]
+    fn head_moved_during_the_build_records_nothing() {
+        let (_temp, root, _environment, _repo) = committed_workspace();
+        let service = service(&root);
+        assert!(recorded(&service).is_some());
+
+        let hook_root = root.clone();
+        crate::revision_record::BEFORE_CAPTURE.set(Some(Box::new(move || {
+            let repo = git2::Repository::open(&hook_root).unwrap();
+            std::fs::write(hook_root.join("Left.java"), "class Left { int moved; }\n").unwrap();
+            commit_all(&repo, "moved");
+            age_ignore_test_inputs(&hook_root);
+        })));
+        service.call_tool_value("refresh", json!({})).unwrap();
+        assert!(crate::revision_record::BEFORE_CAPTURE.with_borrow(Option::is_none));
+        assert_eq!(recorded(&service), None);
+
+        // The published snapshot still holds the content read before the move,
+        // and the capture names the input that differs from the new tree.
+        let guard = service.session.read().unwrap();
+        let error =
+            crate::revision_record::capture_recorded_revision(&guard.as_ref().unwrap().snapshot)
+                .unwrap_err();
+        assert!(error.contains("Left.java"), "{error}");
+    }
+
+    /// A listed source that vanishes after enumeration and is restored before
+    /// capture must be caught by the closing invariant (pinned source rows vs
+    /// re-listed sources).
+    #[test]
+    fn vanished_and_restored_source_records_nothing() {
+        let (_temp, root, _environment, _repo) = committed_workspace();
+        let original = "class Right { int value; }\n";
+        std::fs::write(root.join("Right.java"), original).unwrap();
+        commit_all(&git2::Repository::open(&root).unwrap(), "add Right.java");
+        age_ignore_test_inputs(&root);
+        let service = service(&root);
+        assert!(recorded(&service).is_some());
+
+        let del_root = root.clone();
+        brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::register_after_build_enumeration_hook(
+            root.clone(),
+            brokk_bifrost_core::analyzer::Language::Java,
+            Box::new(move || {
+                std::fs::remove_file(del_root.join("Right.java")).unwrap();
+            }),
+        );
+        let restore_root = root.clone();
+        crate::revision_record::BEFORE_CAPTURE.set(Some(Box::new(move || {
+            std::fs::write(restore_root.join("Right.java"), original).unwrap();
+            age_ignore_test_inputs(&restore_root);
+        })));
+        service.call_tool_value("refresh", json!({})).unwrap();
+        brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::clear_after_build_enumeration_hook(
+            &root,
+            brokk_bifrost_core::analyzer::Language::Java,
+        );
+        assert_eq!(
+            recorded(&service),
+            None,
+            "a source skipped during build and restored before capture must not record"
+        );
+    }
+
+    /// A listed Ruby `.rbs` signature that vanishes after enumeration and is
+    /// restored before capture must be caught by the closing invariant.
+    #[test]
+    fn vanished_and_restored_signature_records_nothing() {
+        let (_temp, root, _environment, _repo) = committed_workspace();
+        std::fs::write(root.join("foo.rb"), "class Foo\n  def bar; end\nend\n").unwrap();
+        std::fs::create_dir(root.join("sig")).unwrap();
+        let original = "class Foo\n  def bar: () -> void\nend\n";
+        std::fs::write(root.join("sig/foo.rbs"), original).unwrap();
+        commit_all(&git2::Repository::open(&root).unwrap(), "add ruby");
+        age_ignore_test_inputs(&root);
+        let service = service(&root);
+        assert!(recorded(&service).is_some());
+
+        let del_root = root.clone();
+        brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::register_after_build_enumeration_hook(
+            root.clone(),
+            brokk_bifrost_core::analyzer::Language::Ruby,
+            Box::new(move || {
+                std::fs::remove_file(del_root.join("sig/foo.rbs")).unwrap();
+            }),
+        );
+        let restore_root = root.clone();
+        crate::revision_record::BEFORE_CAPTURE.set(Some(Box::new(move || {
+            std::fs::write(restore_root.join("sig/foo.rbs"), original).unwrap();
+            age_ignore_test_inputs(&restore_root);
+        })));
+        service.call_tool_value("refresh", json!({})).unwrap();
+        brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::clear_after_build_enumeration_hook(
+            &root,
+            brokk_bifrost_core::analyzer::Language::Ruby,
+        );
+        assert_eq!(
+            recorded(&service),
+            None,
+            "a signature skipped during build and restored before capture must not record"
+        );
+    }
+
+    /// A probed-absent configuration candidate (`.bifrost/jvm-toolchains.json`,
+    /// Git-ignored) that appears after the final checkout observation must be
+    /// caught by the post-final-observation closing invariant.
+    #[test]
+    fn probed_absent_jvm_toolchains_created_after_final_observation_refuses() {
+        let (_temp, root, _environment, _repo) = committed_workspace();
+        std::fs::write(root.join(".gitignore"), ".bifrost/\n").unwrap();
+        commit_all(&git2::Repository::open(&root).unwrap(), "ignore .bifrost");
+        age_ignore_test_inputs(&root);
+        let service = service(&root);
+        assert!(recorded(&service).is_some());
+
+        let hook_root = root.clone();
+        crate::revision_record::AFTER_FINAL_OBSERVATION.set(Some(Box::new(move || {
+            std::fs::create_dir_all(hook_root.join(".bifrost")).unwrap();
+            std::fs::write(
+                hook_root.join(".bifrost/jvm-toolchains.json"),
+                r#"{"schema_version":1,"source_toolchains":[]}"#,
+            )
+            .unwrap();
+        })));
+        service.call_tool_value("refresh", json!({})).unwrap();
+        assert!(crate::revision_record::AFTER_FINAL_OBSERVATION.with_borrow(Option::is_none));
+        assert_eq!(
+            recorded(&service),
+            None,
+            "creating a probed-absent .bifrost/jvm-toolchains.json after final scan must refuse"
+        );
+    }
+
+    /// A clean Go workspace records HEAD, and a Go `go.mod` edited between
+    /// configuration capture and package-identity digest capture (then restored
+    /// before revision capture) must fail the closing invariant.
+    #[test]
+    fn go_workspace_records_clean_and_catches_package_identity_race() {
+        let (_temp, root, _environment, repo) = committed_workspace();
+        let original_mod = "module example.com/app\n\ngo 1.22\n";
+        std::fs::write(root.join("go.mod"), original_mod).unwrap();
+        std::fs::write(root.join("main.go"), "package main\nfunc main() {}\n").unwrap();
+        commit_all(&repo, "add go module");
+        age_ignore_test_inputs(&root);
+        let service = service(&root);
+        let revision = recorded(&service).expect("a clean Go workspace records HEAD");
+        assert_eq!(revision.commit, head(&repo));
+
+        // Simulate `go.mod` vanishing after enumeration (making the Go
+        // package-identity digest unreadable or missing) and returning before
+        // capture.
+        let del_root = root.clone();
+        brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::register_after_build_enumeration_hook(
+            root.clone(),
+            brokk_bifrost_core::analyzer::Language::Go,
+            Box::new(move || {
+                std::fs::remove_file(del_root.join("go.mod")).unwrap();
+            }),
+        );
+        let restore_root = root.clone();
+        crate::revision_record::BEFORE_CAPTURE.set(Some(Box::new(move || {
+            std::fs::write(restore_root.join("go.mod"), original_mod).unwrap();
+            age_ignore_test_inputs(&restore_root);
+        })));
+        service.call_tool_value("refresh", json!({})).unwrap();
+        brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::clear_after_build_enumeration_hook(
+            &root,
+            brokk_bifrost_core::analyzer::Language::Go,
+        );
+        assert_eq!(
+            recorded(&service),
+            None,
+            "a Go go.mod missing during build and restored before capture must not record"
+        );
+    }
+}
+
+#[cfg(test)]
+mod update_paths_fence_tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+    use serde_json::json;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    type CertificationHook = Box<dyn FnOnce(&WorkspaceSession)>;
+
+    thread_local! {
+        static BEFORE_SOURCE_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        static BEFORE_BUILD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+        static BEFORE_CERTIFICATION: std::cell::RefCell<Option<CertificationHook>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn before_source_read() {
+        if let Some(hook) = BEFORE_SOURCE_READ.with_borrow_mut(Option::take) {
+            hook();
+        }
+    }
+
+    pub(super) fn before_build() {
+        if let Some(hook) = BEFORE_BUILD.with_borrow_mut(Option::take) {
+            hook();
+        }
+    }
+
+    pub(super) fn before_certification(session: &WorkspaceSession) {
+        if let Some(hook) = BEFORE_CERTIFICATION.with_borrow_mut(Option::take) {
+            hook(session);
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14310: a watcher invalidation or refill hid the snapshot's unconfirmed ignore receipt"
+    )]
+    fn update_paths_fence_keeps_build_receipt_after_listing_invalidation() {
+        use brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation;
+
+        for refill in [false, true] {
+            let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+            let listing = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+            let service = SearchToolsService::new_synchronous(
+                root.clone(),
+                Some(Arc::clone(&listing)),
+                UpdateStrategy::Manual,
+                production_watcher_starter(),
+                HostActivationContext::library_none(),
+            )
+            .unwrap();
+            let before_root = root.clone();
+            BEFORE_BUILD.set(Some(Box::new(move || {
+                // This mutation happens after preflight and before the listing
+                // capture, so the build must retain InputsUnconfirmed.
+                let input = std::fs::File::create(before_root.join(".gitignore")).unwrap();
+                input
+                    .set_times(
+                        std::fs::FileTimes::new()
+                            .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600)),
+                    )
+                    .unwrap();
+            })));
+            BEFORE_CERTIFICATION.set(Some(Box::new(move |session| {
+                // Complete the build's background warm before imposing the
+                // deterministic watcher interleaving on shared listing storage.
+                session
+                    .index_warmer
+                    .wait_until_idle_within(Duration::from_secs(30));
+                let snapshot = &session.snapshot;
+                assert!(matches!(
+                    snapshot
+                        .analyzer()
+                        .generation_membership()
+                        .ignore_observation(),
+                    RetainedIgnoreObservation::InputsUnconfirmed(_)
+                ));
+                let project = snapshot.analyzer().project();
+                // The shared owner's invalidation is the same operation a
+                // watcher callback performs, with the built snapshot held fixed.
+                project.invalidate_cached_file_listing();
+                assert!(matches!(
+                    project.retained_ignore_observation(),
+                    RetainedIgnoreObservation::NotListed
+                ));
+                if refill {
+                    std::fs::remove_file(root.join(".gitignore")).unwrap();
+                    brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+                    project.invalidate_cached_file_listing();
+                    listing.listing().unwrap();
+                    let live_observation = project.retained_ignore_observation();
+                    assert!(
+                        matches!(live_observation, RetainedIgnoreObservation::Ok),
+                        "{live_observation:?}"
+                    );
+                }
+            })));
+            let error = service
+                .call_tool_value("update_paths", json!({"paths": ["Left.java"]}))
+                .unwrap_err();
+            assert_eq!(error.code, SearchToolsServiceErrorCode::Internal);
+            assert!(
+                error.message.contains("The update cannot be certified"),
+                "{error:?}"
+            );
+            assert!(error.message.contains("racy ignore input"), "{error:?}");
+            assert!(BEFORE_BUILD.with_borrow(Option::is_none));
+            assert!(BEFORE_CERTIFICATION.with_borrow(Option::is_none));
+        }
+    }
+
+    #[test]
+    #[hardwon("#14310: an equal empty-fence refill certified the old generation's receipt")]
+    fn update_paths_empty_fence_certifies_fresh_refill_receipt() {
+        use brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation;
+
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        let repo = git2::Repository::init(&root).unwrap();
+        // Keep creation of .gitignore out of file membership. Only the input
+        // receipt changes, so the empty fence must take its no-publication path.
+        std::fs::write(repo.path().join("info/exclude"), ".gitignore\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let listing = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+        let service = SearchToolsService::new_synchronous(
+            root.clone(),
+            Some(listing),
+            UpdateStrategy::Manual,
+            production_watcher_starter(),
+            HostActivationContext::library_none(),
+        )
+        .unwrap();
+        let original = {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            assert!(matches!(
+                session
+                    .snapshot
+                    .analyzer()
+                    .generation_membership()
+                    .ignore_observation(),
+                RetainedIgnoreObservation::Ok
+            ));
+            Arc::clone(&session.snapshot)
+        };
+        BEFORE_BUILD.set(Some(Box::new(move || {
+            let input = std::fs::File::create(root.join(".gitignore")).unwrap();
+            input
+                .set_times(
+                    std::fs::FileTimes::new()
+                        .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600)),
+                )
+                .unwrap();
+        })));
+        let error = service
+            .call_tool_value("update_paths", json!({"paths": []}))
+            .unwrap_err();
+        assert_eq!(error.code, SearchToolsServiceErrorCode::Internal);
+        assert!(
+            error.message.contains("The update cannot be certified"),
+            "{error:?}"
+        );
+        assert!(error.message.contains("racy ignore input"), "{error:?}");
+        assert!(BEFORE_BUILD.with_borrow(Option::is_none));
+        let guard = service.session.read().unwrap();
+        let session = guard.as_ref().unwrap();
+        assert!(
+            Arc::ptr_eq(&original, &session.snapshot),
+            "equal membership must not publish a snapshot"
+        );
+        assert_eq!(session.snapshot_publications, 0);
+    }
+
+    #[test]
+    #[hardwon("#14310: selection reloaded new ignore rules with an older confirmed receipt")]
+    fn update_paths_fence_keeps_captured_matcher_after_ignore_edit() {
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::before_next_captured_selection;
+        use brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation;
+
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        std::fs::write(root.join("Right.java"), "class Right {}\n").unwrap();
+        std::fs::write(root.join(".bifrostignore"), "Left.java\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let listing = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+        let service = SearchToolsService::new_synchronous(
+            root.clone(),
+            Some(Arc::clone(&listing)),
+            UpdateStrategy::Manual,
+            production_watcher_starter(),
+            HostActivationContext::library_none(),
+        )
+        .unwrap();
+        let expected = sources(settled_snapshot(&service));
+        let called = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_called = Arc::clone(&called);
+        before_next_captured_selection(move || {
+            std::fs::write(root.join(".bifrostignore"), "Right.java\n").unwrap();
+            listing.invalidate();
+            hook_called.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let result = service.call_tool_value("update_paths", json!({"paths": ["Right.java"]}));
+        assert!(called.load(std::sync::atomic::Ordering::SeqCst));
+        match result {
+            Ok(_) => {
+                settle_pack_warm(&service);
+                let guard = service.session.read().unwrap();
+                let session = guard.as_ref().unwrap();
+                assert!(matches!(
+                    session
+                        .snapshot
+                        .analyzer()
+                        .generation_membership()
+                        .ignore_observation(),
+                    RetainedIgnoreObservation::Ok
+                ));
+                let scope = WorkspaceQueryScope::new(
+                    Arc::clone(&session.snapshot),
+                    Arc::clone(&session.document_root),
+                    session.pack_activation(),
+                );
+                assert_eq!(
+                    sources(scope),
+                    expected,
+                    "confirmed receipt must select with its captured rules"
+                );
+            }
+            Err(error) => {
+                assert_eq!(error.code, SearchToolsServiceErrorCode::Internal);
+                assert!(
+                    error.message.contains("Ignore state could not be observed")
+                        || error.message.contains("The update cannot be certified"),
+                    "{error:?}"
+                );
+            }
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct FenceLogs(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for FenceLogs {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl FenceLogs {
+        fn contains(&self, text: &str) -> bool {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).contains(text)
+        }
+
+        fn run<T>(&self, action: impl FnOnce() -> T) -> T {
+            let logs = self.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || logs.clone())
+                .finish();
+            tracing::subscriber::with_default(subscriber, action)
+        }
+    }
+
+    fn test_workspace(
+        file: &str,
+        source: &str,
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        crate::test_ignore_home::IsolatedIgnoreHome,
+    ) {
+        // Receipt aging owns root's parent as well as the workspace. Keep
+        // both inside this fixture instead of passing the shared temp root.
+        let temp = tempfile::tempdir().unwrap();
+        let environment =
+            crate::test_ignore_home::IsolatedIgnoreHome::in_dir(&temp.path().join("home"));
+        let root = temp.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap().normalize();
+        std::fs::write(root.join(file), source).unwrap();
+        (temp, root, environment)
+    }
+
+    fn existing_rust_workspace() -> (
+        tempfile::TempDir,
+        PathBuf,
+        crate::test_ignore_home::IsolatedIgnoreHome,
+        Arc<SearchToolsService>,
+    ) {
+        let (temp, root, environment) = test_workspace(
+            "Cargo.toml",
+            "[package]\nname = \"fence\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn existing() {}\n").unwrap();
+        git2::Repository::init(&root).unwrap();
+        // Only the initial repository is quiet. The edit under test is never
+        // aged: a warm existing repository must accept an immediate new file.
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = Arc::new(SearchToolsService::new_manual_ephemeral(root.clone()).unwrap());
+        (temp, root, environment, service)
+    }
+
+    #[test]
+    #[hardwon("#13095: an immediate new module refused the fence and killed the warm resident")]
+    fn update_paths_fence_waits_for_new_module_without_holding_session_lock() {
+        let (_temp, root, _environment, service) = existing_rust_workspace();
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        *service.snapshot_acquisition_observer.lock().unwrap() = Some(Arc::new(move |point| {
+            if point == SnapshotAcquisitionPoint::BeforeUpdatePathsWait {
+                waiting_tx.send(()).unwrap();
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap();
+            }
+        }));
+        let logs = FenceLogs::default();
+        let request = {
+            let service = Arc::clone(&service);
+            let logs = logs.clone();
+            let root = root.clone();
+            std::thread::spawn(move || {
+                // Create the edit after the real preflight's clock sample. It
+                // remains racy for that sample even if this thread is delayed
+                // beyond the timestamp window before reading its metadata.
+                brokk_bifrost_core::analyzer::project::observe_next_preflight_for_tests(
+                    move || {
+                        std::fs::create_dir(root.join("src/new_mod")).unwrap();
+                        std::fs::write(root.join("src/new_mod/lib.rs"), "pub fn new_module() {}\n")
+                            .unwrap();
+                    },
+                );
+                logs.run(|| {
+                    service
+                        .call_tool_value("update_paths", json!({"paths": ["src/new_mod/lib.rs"]}))
+                })
+            })
+        };
+        waiting_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(logs.contains("update_paths fence waiting"));
+        assert!(
+            !request.is_finished(),
+            "wait observer must hold the request"
+        );
+        assert!(
+            service.session.try_read().is_ok(),
+            "wait held the publication lock"
+        );
+        release_tx.send(()).unwrap();
+        let result = request.join().unwrap().unwrap();
+        assert_eq!(result, json!({"applied_paths": ["src/new_mod/lib.rs"]}));
+        assert!(logs.contains("update_paths fence waited"));
+        assert!(logs.contains("waited_ms="));
+        let scope = settled_snapshot(&service);
+        assert!(
+            scope
+                .enter()
+                .analyzer()
+                .indexed_blob_oid(&ProjectFile::new(root, "src/new_mod/lib.rs",))
+                .is_some()
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: a named new file must be acquired before its directory watcher event arrives"
+    )]
+    fn update_paths_new_directory_does_not_depend_on_watcher_delivery() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        git2::Repository::init(&root).unwrap();
+        drop(SearchToolsService::new_manual_persisted(root.clone()).unwrap());
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_synchronous(
+            root.clone(),
+            Some(Arc::new(WorkspaceFileListingCache::new(root.clone()))),
+            UpdateStrategy::WatchFiles,
+            Arc::new(|_, _| Ok(ProjectChangeWatcher::accumulator_for_tests())),
+            HostActivationContext::library_none(),
+        )
+        .unwrap();
+        std::fs::create_dir(root.join("new_mod")).unwrap();
+        std::fs::write(root.join("new_mod/Right.java"), "class Right {}\n").unwrap();
+        // The real watcher accumulator receives no event until after the fence.
+        service
+            .call_tool_value("update_paths", json!({"paths": ["new_mod/Right.java"]}))
+            .unwrap();
+        assert_eq!(
+            service
+                .read_session()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .snapshot_publications,
+            1
+        );
+        let before_delivery = sources(settled_snapshot(&service));
+        let fresh = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        assert_eq!(before_delivery, sources(settled_snapshot(&fresh)));
+        assert!(
+            before_delivery["not_found"].as_array().unwrap().is_empty(),
+            "{before_delivery}"
+        );
+        queue_delta(
+            &service,
+            crate::ChangeDelta {
+                files: [ProjectFile::new(root, "new_mod/Right.java")]
+                    .into_iter()
+                    .collect(),
+                requires_full_refresh: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(sources(settled_snapshot(&service)), before_delivery);
+    }
+
+    #[test]
+    #[hardwon("#13095: continuing directory churn must not certify the single fence retry")]
+    fn update_paths_fence_refuses_continuing_racy_directory_churn() {
+        let (_temp, root, _environment, service) = existing_rust_workspace();
+        std::fs::create_dir(root.join("src/new_mod")).unwrap();
+        std::fs::write(root.join("src/new_mod/lib.rs"), "pub fn new_module() {}\n").unwrap();
+        let logs = FenceLogs::default();
+        let request = {
+            let logs = logs.clone();
+            std::thread::spawn(move || {
+                logs.run(|| {
+                    service
+                        .call_tool_value("update_paths", json!({"paths": ["src/new_mod/lib.rs"]}))
+                })
+            })
+        };
+        let churn = root.join("src/new_mod/churn");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !request.is_finished() {
+            assert!(Instant::now() < deadline, "fence retried without a bound");
+            std::fs::write(&churn, "churn").unwrap();
+            std::fs::remove_file(&churn).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let error = request.join().unwrap().unwrap_err();
+        assert!(
+            error.message.contains("The update cannot be certified"),
+            "{error:?}"
+        );
+        assert!(
+            error
+                .message
+                .contains("racy ignore input directory timestamp"),
+            "{error:?}"
+        );
+        assert!(logs.contains("update_paths fence waited"));
+    }
+
+    #[test]
+    #[hardwon("#13095: a future ignore timestamp must not cause an unbounded fence wait")]
+    fn update_paths_fence_refuses_future_ignore_timestamp_without_waiting() {
+        let (_temp, root, _environment, service) = existing_rust_workspace();
+        let file = std::fs::File::create(root.join(".gitignore")).unwrap();
+        file.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600)),
+        )
+        .unwrap();
+        let logs = FenceLogs::default();
+        let error = logs
+            .run(|| service.call_tool_value("update_paths", json!({"paths": [".gitignore"]})))
+            .unwrap_err();
+        assert!(
+            error.message.contains("The update cannot be certified"),
+            "{error:?}"
+        );
+        assert!(
+            error.message.contains("racy ignore input timestamp"),
+            "{error:?}"
+        );
+        assert!(!logs.contains("update_paths fence waiting"));
+        assert!(logs.contains("beyond its bounded wait"));
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: retrying a published update discarded an unchanged sibling dependency proof"
+    )]
+    fn update_paths_fence_racy_wait_publishes_once_and_carries_sibling_proof() {
+        let (_temp, root, _environment) = test_workspace(
+            "Cargo.toml",
+            "[package]\nname = \"fence\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn existing() {}\n").unwrap();
+        std::fs::write(root.join("app.ts"), "export const existing = 1;\n").unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            "{\"name\":\"fence\",\"version\":\"1.0.0\"}",
+        )
+        .unwrap();
+        git2::Repository::init(&root).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let proof = || {
+            service.snapshot_for_query_with_cancellation(None).unwrap();
+            let guard = service.read_session().unwrap();
+            let session = guard.as_ref().unwrap();
+            (
+                session
+                    .snapshot
+                    .analyzer()
+                    .dependency_discovery_evidence(Language::TypeScript)
+                    .unwrap(),
+                session.snapshot_publications,
+            )
+        };
+        let (npm, before) = proof();
+        // An atomic manifest replacement changes its directory timestamp but
+        // leaves the unrelated ecosystem's source membership unchanged.
+        std::fs::write(
+            root.join("Cargo.toml.next"),
+            "[package]\nname = \"fence\"\nversion = \"0.2.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::rename(root.join("Cargo.toml.next"), root.join("Cargo.toml")).unwrap();
+        let logs = FenceLogs::default();
+        logs.run(|| service.call_tool_value("update_paths", json!({"paths":["Cargo.toml"]})))
+            .unwrap();
+        let (after, publications) = proof();
+        assert!(logs.contains("update_paths fence waited"));
+        assert_eq!(publications - before, 1);
+        assert!(
+            Arc::ptr_eq(&npm, &after),
+            "the wait must preserve the unrelated npm proof"
+        );
+    }
+
+    fn service_with_queued_watcher(root: &Path) -> SearchToolsService {
+        // Use the real pending-event accumulator without OS delivery timing.
+        SearchToolsService::new_synchronous(
+            root.to_path_buf(),
+            None,
+            UpdateStrategy::WatchFiles,
+            Arc::new(|_, _| Ok(ProjectChangeWatcher::accumulator_for_tests())),
+            HostActivationContext::library_none(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: stale ignore candidates under a directory replaced by a file blocked its fence"
+    )]
+    fn update_paths_fence_acquires_directory_replaced_by_file() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        std::fs::create_dir_all(root.join("src/old/nested")).unwrap();
+        std::fs::write(root.join("src/old/nested/Right.java"), "class Right {}\n").unwrap();
+        git2::Repository::init(&root).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let listing = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+        let service = SearchToolsService::new_synchronous(
+            root.clone(),
+            Some(listing),
+            UpdateStrategy::Manual,
+            production_watcher_starter(),
+            HostActivationContext::library_none(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(root.join("src/old")).unwrap();
+        std::fs::write(root.join("src/old"), "replacement document\n").unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths":["src/old"]}))
+            .unwrap();
+        let guard = service.read_session().unwrap();
+        let session = guard.as_ref().unwrap();
+        assert_eq!(session.snapshot_publications, 1);
+        assert!(
+            session
+                .snapshot
+                .analyzer()
+                .indexed_blob_oid(&ProjectFile::new(root, "src/old/nested/Right.java",))
+                .is_none()
+        );
+    }
+
+    #[test]
+    #[hardwon("#13095: a named directory's recent new descendants escaped timestamp preflight")]
+    fn update_paths_fence_preflights_new_descendants_of_named_directory() {
+        for future_input in [false, true] {
+            let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+            git2::Repository::init(&root).unwrap();
+            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+            let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+            std::fs::create_dir_all(root.join("new/nested")).unwrap();
+            std::fs::write(root.join("new/nested/.gitignore"), "").unwrap();
+            // The named parent and the old listing's root proxy are quiet.
+            // Only a previously unseen descendant changes after this point.
+            std::thread::sleep(Duration::from_millis(2100));
+            std::fs::write(root.join("new/nested/Right.java"), "class Right {}\n").unwrap();
+            if future_input {
+                std::fs::File::options()
+                    .write(true)
+                    .open(root.join("new/nested/.gitignore"))
+                    .unwrap()
+                    .set_times(
+                        std::fs::FileTimes::new()
+                            .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600)),
+                    )
+                    .unwrap();
+            }
+            let logs = FenceLogs::default();
+            let result =
+                logs.run(|| service.call_tool_value("update_paths", json!({"paths":["new"]})));
+            let guard = service.read_session().unwrap();
+            let session = guard.as_ref().unwrap();
+            if future_input {
+                let error = result.unwrap_err();
+                assert!(
+                    error.message.contains("The update cannot be certified"),
+                    "{error:?}"
+                );
+                assert!(!logs.contains("update_paths fence waited"));
+                assert_eq!(session.snapshot_publications, 0);
+            } else {
+                result.unwrap();
+                assert!(logs.contains("update_paths fence waited"));
+                assert_eq!(session.snapshot_publications, 1);
+                assert!(
+                    session
+                        .snapshot
+                        .analyzer()
+                        .indexed_blob_oid(&ProjectFile::new(root, "new/nested/Right.java",))
+                        .is_some()
+                );
+            }
+        }
+    }
+
+    fn queue_delta(service: &SearchToolsService, delta: crate::ChangeDelta) {
+        let guard = service.read_session().unwrap();
+        let SessionWatcher::Active(watcher) = &guard.as_ref().unwrap().watcher else {
+            panic!("fixture watcher must be active")
+        };
+        watcher.restore_changed_files(delta);
+    }
+
+    #[test]
+    #[hardwon(
+        "#14310: missing watcher sources and non-directory ancestors were retained as I/O errors"
+    )]
+    fn update_paths_fence_consumes_confirmed_source_deletions() {
+        for replace_ancestor in [false, true] {
+            let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+            std::fs::create_dir(root.join("blocked")).unwrap();
+            std::fs::write(
+                root.join("blocked/Right.java"),
+                "class Right { void beforeRight() {} }\n",
+            )
+            .unwrap();
+            let service = service_with_queued_watcher(&root);
+            assert!(
+                sources(settled_snapshot(&service))
+                    .to_string()
+                    .contains("beforeRight")
+            );
+            std::fs::write(
+                root.join("Left.java"),
+                "class Left { void afterLeft() {} }\n",
+            )
+            .unwrap();
+            std::fs::remove_file(root.join("blocked/Right.java")).unwrap();
+            if replace_ancestor {
+                std::fs::remove_dir(root.join("blocked")).unwrap();
+                std::fs::write(root.join("blocked"), "not a directory").unwrap();
+            }
+            queue_delta(
+                &service,
+                crate::ChangeDelta {
+                    files: ["Left.java", "blocked/Right.java"]
+                        .into_iter()
+                        .map(|path| ProjectFile::new(root.clone(), path))
+                        .collect(),
+                    ..Default::default()
+                },
+            );
+            service
+                .call_tool_value("update_paths", json!({"paths": []}))
+                .unwrap();
+            let after = sources(settled_snapshot(&service));
+            assert!(after.to_string().contains("afterLeft"), "{after}");
+            assert!(
+                after["not_found"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|missing| missing["input"] == "Right"),
+                "{after}"
+            );
+            {
+                let guard = service.read_session().unwrap();
+                assert_eq!(
+                    guard.as_ref().unwrap().pending_watcher_delta(),
+                    crate::ChangeDelta::default()
+                );
+            }
+            let fresh = SearchToolsService::new_manual_ephemeral(root).unwrap();
+            assert_eq!(after, sources(settled_snapshot(&fresh)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14310: a queued source replaced by a FIFO blocked the fence's session lock")]
+    fn update_paths_fence_does_not_read_queued_fifo_sources() {
+        for swap_after_check in [false, true] {
+            let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+            let fifo = root.join("Right.java");
+            std::fs::write(&fifo, "class Right {}\n").unwrap();
+            let service = Arc::new(service_with_queued_watcher(&root));
+            settle_pack_warm(&service);
+            queue_delta(
+                &service,
+                crate::ChangeDelta {
+                    files: [ProjectFile::new(root.clone(), "Right.java")]
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+            );
+            let replace = fifo.clone();
+            let install_fifo = move || {
+                assert!(std::fs::metadata(&replace).unwrap().is_file());
+                std::fs::remove_file(&replace).unwrap();
+                assert!(
+                    std::process::Command::new("mkfifo")
+                        .arg(&replace)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            };
+            let hook: Option<Box<dyn FnOnce() + Send>> = if swap_after_check {
+                Some(Box::new(install_fifo))
+            } else {
+                install_fifo();
+                None
+            };
+            std::fs::write(
+                root.join("Left.java"),
+                "class Left { void afterLeft() {} }\n",
+            )
+            .unwrap();
+            let (sent, received) = mpsc::channel();
+            let querying = Arc::clone(&service);
+            let started = Instant::now();
+            let request = std::thread::spawn(move || {
+                BEFORE_SOURCE_READ.set(hook.map(|hook| hook as Box<dyn FnOnce()>));
+                let result =
+                    querying.call_tool_value("update_paths", json!({"paths": ["Left.java"]}));
+                assert!(BEFORE_SOURCE_READ.with_borrow(Option::is_none));
+                sent.send(result).unwrap();
+            });
+            let deadline = Duration::from_secs(10);
+            let result = match received.recv_timeout(deadline) {
+                Ok(result) => result,
+                Err(error) => {
+                    // Unblock an old FIFO reader before joining it, and make any
+                    // later open use a regular file. No worker survives a failure.
+                    let writer = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&fifo)
+                        .unwrap();
+                    std::fs::remove_file(&fifo).unwrap();
+                    std::fs::write(&fifo, "class Right {}\n").unwrap();
+                    drop(writer);
+                    request.join().unwrap();
+                    panic!(
+                        "update_paths blocked on a queued FIFO (after check: {swap_after_check}): {error}"
+                    );
+                }
+            };
+            request.join().unwrap();
+            assert!(
+                started.elapsed() < deadline,
+                "FIFO freshness verification must not block"
+            );
+            if let Err(error) = result {
+                assert!(swap_after_check, "{error:?}");
+                assert_eq!(error.code, SearchToolsServiceErrorCode::Internal);
+                assert!(
+                    error.message.contains("The update cannot be certified"),
+                    "{error:?}"
+                );
+                assert!(error.message.contains("racy ignore input"), "{error:?}");
+                // The late swap changed the directory after preflight. A
+                // refusal is correct; retry after normal timing acquisition.
+                service
+                    .call_tool_value("update_paths", json!({"paths": ["Left.java"]}))
+                    .unwrap();
+            }
+            let after = sources(settled_snapshot(&service));
+            assert!(after.to_string().contains("afterLeft"), "{after}");
+            let guard = service.read_session().unwrap();
+            assert_eq!(
+                guard.as_ref().unwrap().pending_watcher_delta(),
+                crate::ChangeDelta::default()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14310: a genuinely unreadable queued source lost unrelated watcher edits")]
+    fn update_paths_fence_restores_watcher_delta_after_freshness_error() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        std::fs::write(root.join("Right.java"), "class Right {}\n").unwrap();
+        let service = service_with_queued_watcher(&root);
+        settle_pack_warm(&service);
+        std::fs::write(
+            root.join("Left.java"),
+            "class Left { void afterLeft() {} }\n",
+        )
+        .unwrap();
+        std::fs::remove_file(root.join("Right.java")).unwrap();
+        // This container runs as root, so chmod 000 cannot deny the read.
+        // A symlink loop deterministically leaves existence undetermined even
+        // for root, unlike NotFound and a confirmed non-directory ancestor.
+        std::os::unix::fs::symlink("Right.java", root.join("Right.java")).unwrap();
+        let io_error = std::fs::read(root.join("Right.java")).unwrap_err();
+        assert!(!matches!(
+            io_error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        ));
+        let delta = crate::ChangeDelta {
+            files: ["Left.java", "Right.java"]
+                .into_iter()
+                .map(|path| ProjectFile::new(root.clone(), path))
+                .collect(),
+            ..Default::default()
+        };
+        queue_delta(&service, delta.clone());
+        let error = service
+            .call_tool_value("update_paths", json!({"paths": []}))
+            .unwrap_err();
+        assert!(
+            error
+                .message
+                .starts_with("Failed to verify source freshness for ")
+                && error.message.contains("Right.java"),
+            "{error:?}"
+        );
+        {
+            let guard = service.read_session().unwrap();
+            assert_eq!(guard.as_ref().unwrap().pending_watcher_delta(), delta);
+        }
+        std::fs::remove_file(root.join("Right.java")).unwrap();
+        std::fs::write(
+            root.join("Right.java"),
+            "class Right { void afterRight() {} }\n",
+        )
+        .unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": []}))
+            .unwrap();
+        let after = sources(settled_snapshot(&service));
+        assert!(after.to_string().contains("afterLeft"), "{after}");
+        assert!(after.to_string().contains("afterRight"), "{after}");
+        let fresh = SearchToolsService::new_manual_ephemeral(root).unwrap();
+        assert_eq!(after, sources(settled_snapshot(&fresh)));
+    }
+
+    #[test]
+    #[hardwon("#14310: equal listing membership skipped a retained delegate-update retry")]
+    fn listing_only_watcher_retry_recovers_failed_delegate_with_equal_membership() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        let service = service_with_queued_watcher(&root);
+        settle_pack_warm(&service);
+        std::fs::write(root.join("Left.java"), "class Left { void retried() {} }\n").unwrap();
+        let delta = crate::ChangeDelta {
+            revalidate_listing: true,
+            ignore_input_changed: true,
+            ..Default::default()
+        };
+        queue_delta(&service, delta.clone());
+        {
+            let guard = service.read_session().unwrap();
+            guard
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .store()
+                .unwrap()
+                .fail_next_missing_analysis_read_for_test();
+        }
+        service.call_tool_value("refresh", json!({})).unwrap();
+        {
+            let guard = service.read_session().unwrap();
+            let session = guard.as_ref().unwrap();
+            assert!(
+                !session.snapshot.has_update_failure(),
+                "delegate failure must not be mistaken for workspace failure"
+            );
+            assert!(
+                SearchToolsService::snapshot_selection_failure(session)
+                    .unwrap()
+                    .message
+                    .contains("injected missing-analysis readiness read failure")
+            );
+            assert!(
+                !session.snapshot.revalidate_listing_membership().unwrap(),
+                "membership must already compare equal"
+            );
+            assert_eq!(session.pending_watcher_delta(), delta);
+        }
+        let result = service
+            .call_tool_value("get_symbol_sources", json!({"symbols": ["Left"]}))
+            .unwrap();
+        assert!(result.to_string().contains("retried"), "{result}");
+        let guard = service.read_session().unwrap();
+        let session = guard.as_ref().unwrap();
+        assert!(SearchToolsService::snapshot_selection_failure(session).is_none());
+        assert_eq!(
+            session.pending_watcher_delta(),
+            crate::ChangeDelta::default()
+        );
+    }
+
+    #[test]
+    fn manual_recovery_propagates_selection_failure_without_spinning() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        let service = SearchToolsService::new_manual_persisted(root.clone()).unwrap();
+        settle_pack_warm(&service);
+        let file = ProjectFile::new(root.clone(), "Left.java");
+        std::fs::write(root.join("Left.java"), "class Left { void retried() {} }\n").unwrap();
+        let publications_before = {
+            let mut guard = service.write_session().unwrap();
+            let session = guard.as_mut().unwrap();
+            session.pending_changes.files.insert(file.clone());
+            session
+                .snapshot
+                .store()
+                .unwrap()
+                .fail_next_missing_analysis_read_for_test();
+            session.snapshot_publications
+        };
+        let error = service
+            .call_tool_value("get_symbol_sources", json!({"symbols": ["Left"]}))
+            .unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("injected missing-analysis readiness read failure"),
+            "{error:?}"
+        );
+        {
+            let guard = service.read_session().unwrap();
+            let session = guard.as_ref().unwrap();
+            assert_eq!(
+                session.snapshot_publications,
+                publications_before + 1,
+                "failed manual recovery must propagate immediately instead of retrying in a loop"
+            );
+            assert!(session.pending_changes.files.contains(&file));
+        }
+        let result = service
+            .call_tool_value("get_symbol_sources", json!({"symbols": ["Left"]}))
+            .unwrap();
+        assert!(result.to_string().contains("retried"), "{result}");
+        let guard = service.read_session().unwrap();
+        let session = guard.as_ref().unwrap();
+        assert!(!session.pending_changes.files.contains(&file));
+    }
+
+    #[test]
+    #[hardwon("#14310: retaining binary watcher events wedged every later analyzer request")]
+    fn update_paths_fence_consumes_binary_watcher_events_with_source_edits() {
+        let (_temp, root, _environment) =
+            test_workspace("Left.java", "class Left { void beforeLeft() {} }\n");
+        std::fs::write(root.join("Right.java"), "class Right {}\n").unwrap();
+        std::fs::write(root.join("asset.png"), [0x89, 0, 1]).unwrap();
+        git2::Repository::init(&root).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = service_with_queued_watcher(&root);
+        settle_pack_warm(&service);
+        std::fs::write(
+            root.join("Left.java"),
+            "class Left { void afterLeft() {} }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("asset.png"), [0x89, 0, 2]).unwrap();
+        queue_delta(
+            &service,
+            crate::ChangeDelta {
+                files: ["Left.java", "asset.png"]
+                    .into_iter()
+                    .map(|path| ProjectFile::new(root.clone(), path))
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        service
+            .call_tool_value("update_paths", json!({"paths": []}))
+            .unwrap();
+        {
+            let guard = service.read_session().unwrap();
+            assert_eq!(
+                guard.as_ref().unwrap().pending_watcher_delta(),
+                crate::ChangeDelta::default()
+            );
+        }
+        let after = sources(settled_snapshot(&service));
+        assert!(after.to_string().contains("afterLeft"), "{after}");
+        let fresh = SearchToolsService::new_manual_ephemeral(root).unwrap();
+        assert_eq!(after, sources(settled_snapshot(&fresh)));
+    }
+
+    #[test]
+    #[hardwon("#14310: watch registration failure blocked the explicit refresh recovery")]
+    fn refresh_survives_watcher_rearm_failure() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        let service = service_with_queued_watcher(&root);
+        settle_pack_warm(&service);
+        std::fs::write(
+            root.join("Left.java"),
+            "class Left { void recovered() {} }\n",
+        )
+        .unwrap();
+        queue_delta(
+            &service,
+            crate::ChangeDelta {
+                files: [ProjectFile::new(root.clone(), "Left.java")]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        {
+            let mut guard = service.write_session().unwrap();
+            let SessionWatcher::Active(watcher) = &mut guard.as_mut().unwrap().watcher else {
+                panic!("fixture watcher must stay active")
+            };
+            watcher.fail_next_rearm_for_test();
+        }
+        let result = service.call_tool_value("refresh", json!({})).unwrap();
+        assert!(result["analyzed_files"].as_u64().unwrap() >= 1, "{result}");
+        {
+            let mut guard = service.write_session().unwrap();
+            let SessionWatcher::Active(watcher) = &mut guard.as_mut().unwrap().watcher else {
+                panic!("fixture watcher must stay active")
+            };
+            assert_eq!(watcher.pending_delta(), crate::ChangeDelta::default());
+            assert_eq!(
+                watcher.rearm_exclude_watch().unwrap_err(),
+                "test watch registration failed"
+            );
+        }
+        let after = sources(settled_snapshot(&service));
+        assert!(after.to_string().contains("recovered"), "{after}");
+    }
+
+    #[test]
+    #[hardwon("#14310: refresh acknowledged watcher edits after a failed disk rebuild")]
+    fn refresh_retains_watcher_delta_after_failed_rebuild() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        let service = service_with_queued_watcher(&root);
+        settle_pack_warm(&service);
+        std::fs::write(root.join("Left.java"), "class Left { void retried() {} }\n").unwrap();
+        let delta = crate::ChangeDelta {
+            files: [ProjectFile::new(root.clone(), "Left.java")]
+                .into_iter()
+                .collect(),
+            requires_full_refresh: true,
+            ..Default::default()
+        };
+        queue_delta(&service, delta.clone());
+        std::fs::write(root.join(".bifrostignore"), "[z-a]\n").unwrap();
+        // Preserve refresh's existing metrics response even when the snapshot
+        // records a failed rebuild. Delivery acknowledgement is independent.
+        let result = service.call_tool_value("refresh", json!({})).unwrap();
+        assert!(result["analyzed_files"].is_number(), "{result}");
+        {
+            let guard = service.read_session().unwrap();
+            let session = guard.as_ref().unwrap();
+            assert!(session.snapshot.has_update_failure());
+            assert_eq!(session.pending_watcher_delta(), delta);
+        }
+        std::fs::remove_file(root.join(".bifrostignore")).unwrap();
+        let after = sources(settled_snapshot(&service));
+        assert!(after.to_string().contains("retried"), "{after}");
+        let guard = service.read_session().unwrap();
+        let session = guard.as_ref().unwrap();
+        assert!(!session.snapshot.has_update_failure());
+        assert_eq!(
+            session.pending_watcher_delta(),
+            crate::ChangeDelta::default()
+        );
+    }
+
+    #[test]
+    #[hardwon("#14310: retained failed watcher rebuilds retried forever within one query")]
+    fn failed_watcher_rebuild_returns_once_and_retains_delivery() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        let service = Arc::new(service_with_queued_watcher(&root));
+        settle_pack_warm(&service);
+        std::fs::write(root.join("Left.java"), "class Left { void retried() {} }\n").unwrap();
+        let delta = crate::ChangeDelta {
+            files: [ProjectFile::new(root.clone(), "Left.java")]
+                .into_iter()
+                .collect(),
+            requires_full_refresh: true,
+            ..Default::default()
+        };
+        queue_delta(&service, delta.clone());
+        std::fs::write(root.join(".bifrostignore"), "[z-a]\n").unwrap();
+        let (sent, received) = mpsc::channel();
+        let querying = Arc::clone(&service);
+        let request = std::thread::spawn(move || {
+            sent.send(
+                querying
+                    .call_tool_value("get_symbol_sources", json!({"symbols": ["Left"]}))
+                    .map(|_| ()),
+            )
+            .unwrap();
+        });
+        let result = match received.recv_timeout(Duration::from_secs(30)) {
+            Ok(result) => result,
+            Err(error) => {
+                // Release the old retry loop before failing, so even a
+                // regression never leaves an unbudgeted worker running.
+                std::fs::remove_file(root.join(".bifrostignore")).unwrap();
+                request.join().unwrap();
+                panic!("an unbudgeted failed update did not return its error: {error}");
+            }
+        };
+        request.join().unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(error.code, SearchToolsServiceErrorCode::Internal);
+        assert!(
+            error
+                .message
+                .contains("Analyzer store failure while running `watcher update`"),
+            "{error:?}"
+        );
+        {
+            let guard = service.read_session().unwrap();
+            let session = guard.as_ref().unwrap();
+            assert!(session.snapshot.has_update_failure());
+            assert_eq!(session.pending_watcher_delta(), delta);
+        }
+        std::fs::remove_file(root.join(".bifrostignore")).unwrap();
+        let after = sources(settled_snapshot(&service));
+        assert!(after.to_string().contains("retried"), "{after}");
+    }
+
+    #[test]
+    #[hardwon("#14310: delegate update errors acknowledged watcher delivery as successful")]
+    fn watcher_retains_delivery_for_delegate_update_failure() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        let service = service_with_queued_watcher(&root);
+        settle_pack_warm(&service);
+        std::fs::write(root.join("Left.java"), "class Left { void retried() {} }\n").unwrap();
+        let delta = crate::ChangeDelta {
+            files: [ProjectFile::new(root.clone(), "Left.java")]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        queue_delta(&service, delta.clone());
+        {
+            let guard = service.read_session().unwrap();
+            guard
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .store()
+                .unwrap()
+                .fail_next_missing_analysis_read_for_test();
+        }
+        let error = service
+            .call_tool_value("get_symbol_sources", json!({"symbols": ["Left"]}))
+            .unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("injected missing-analysis readiness read failure"),
+            "{error:?}"
+        );
+        {
+            let guard = service.read_session().unwrap();
+            let session = guard.as_ref().unwrap();
+            assert!(
+                !session.snapshot.has_update_failure(),
+                "the failure belongs to a language delegate"
+            );
+            assert_eq!(session.pending_watcher_delta(), delta);
+        }
+        let after = service
+            .call_tool_value("get_symbol_sources", json!({"symbols": ["Left"]}))
+            .unwrap();
+        assert!(after.to_string().contains("retried"), "{after}");
+        let guard = service.read_session().unwrap();
+        assert_eq!(
+            guard.as_ref().unwrap().pending_watcher_delta(),
+            crate::ChangeDelta::default()
+        );
+    }
+
+    #[test]
+    #[hardwon("#14310: unchanged claimed extensionless headers republished on every source query")]
+    fn claimed_extensionless_header_preserves_freshness_comparison() {
+        let (_temp, root, _environment) = test_workspace(
+            "app.cpp",
+            "#include \"detail\"\nint caller() { return target(); }\n",
+        );
+        let header = ProjectFile::new(root.clone(), "detail");
+        let original = "inline int target() { return 1; }\n";
+        std::fs::write(header.abs_path(), original).unwrap();
+        let service = service_with_queued_watcher(&root);
+        {
+            let before = settled_snapshot(&service);
+            assert_eq!(header.language(), Language::None);
+            assert!(before.enter().analyzer().owns_source_file(&header));
+            assert!(
+                before
+                    .enter()
+                    .analyzer()
+                    .indexed_source_matches(&header, original)
+            );
+        }
+        let publications = || {
+            service
+                .read_session()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .snapshot_publications
+        };
+        let before = publications();
+        for _ in 0..2 {
+            queue_delta(
+                &service,
+                crate::ChangeDelta {
+                    files: [header.clone()].into_iter().collect(),
+                    ..Default::default()
+                },
+            );
+            let answer = service
+                .call_tool_value("get_symbol_sources", json!({"symbols": ["target"]}))
+                .unwrap();
+            assert!(answer.to_string().contains("return 1"), "{answer}");
+            assert_eq!(
+                publications(),
+                before,
+                "unchanged header must not publish a snapshot"
+            );
+        }
+        std::fs::write(header.abs_path(), "inline int target() { return 2; }\n").unwrap();
+        queue_delta(
+            &service,
+            crate::ChangeDelta {
+                files: [header].into_iter().collect(),
+                ..Default::default()
+            },
+        );
+        let answer = service
+            .call_tool_value("get_symbol_sources", json!({"symbols": ["target"]}))
+            .unwrap();
+        assert!(answer.to_string().contains("return 2"), "{answer}");
+        assert_eq!(publications(), before + 1);
+    }
+
+    #[test]
+    #[hardwon("#13095: new ancestor ignore inputs and pathless watcher refresh escaped preflight")]
+    fn update_paths_fence_preflights_new_ignore_inputs_before_publication() {
+        for full_refresh in [false, true] {
+            let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+            git2::Repository::init(&root).unwrap();
+            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+            let service = service_with_queued_watcher(&root);
+            std::fs::create_dir_all(root.join("new/nested")).unwrap();
+            std::fs::write(root.join("new/nested/.gitignore"), "").unwrap();
+            std::fs::write(root.join("new/nested/Right.java"), "class Right {}\n").unwrap();
+            // Editing this existing file leaves all ancestor directory mtimes
+            // quiet. The previous listing has never seen its parent directory.
+            std::thread::sleep(Duration::from_millis(2100));
+            std::fs::write(root.join("new/nested/.gitignore"), "*.tmp\n").unwrap();
+            let paths = if full_refresh {
+                queue_delta(
+                    &service,
+                    crate::ChangeDelta {
+                        files: Default::default(),
+                        requires_full_refresh: true,
+                        ..Default::default()
+                    },
+                );
+                json!([])
+            } else {
+                json!(["new/nested/Right.java"])
+            };
+            let logs = FenceLogs::default();
+            logs.run(|| service.call_tool_value("update_paths", json!({"paths": paths})))
+                .unwrap();
+            assert!(logs.contains("update_paths fence waited"));
+            let guard = service.read_session().unwrap();
+            let session = guard.as_ref().unwrap();
+            assert_eq!(session.snapshot_publications, 1);
+            assert!(
+                session
+                    .snapshot
+                    .analyzer()
+                    .indexed_blob_oid(&ProjectFile::new(root, "new/nested/Right.java"))
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#14310: the first Git-visible source kept stale Walk-fallback members")]
+    fn update_paths_fence_first_git_source_insertion_matches_fresh_git() {
+        for repository_location in ["none", "workspace", "ancestor"] {
+            let git_backed = repository_location != "none";
+            let (_temp, root, _environment) = test_workspace("Hidden.java", "class Hidden {}\n");
+            if git_backed {
+                let repository_root = if repository_location == "ancestor" {
+                    root.parent().unwrap()
+                } else {
+                    root.as_path()
+                };
+                let repo = git2::Repository::init(repository_root).unwrap();
+                let excludes = root.parent().unwrap().join("repository-excludes");
+                std::fs::write(&excludes, "Hidden.java\n").unwrap();
+                repo.config()
+                    .unwrap()
+                    .set_str("core.excludesFile", excludes.to_str().unwrap())
+                    .unwrap();
+            }
+            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+            let listing = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+            let service = SearchToolsService::new_synchronous(
+                root.clone(),
+                Some(Arc::clone(&listing)),
+                UpdateStrategy::Manual,
+                production_watcher_starter(),
+                HostActivationContext::library_none(),
+            )
+            .unwrap();
+            let hidden = ProjectFile::new(&root, "Hidden.java");
+            let visible = ProjectFile::new(&root, "Visible.java");
+            assert!(
+                settled_snapshot(&service)
+                    .enter()
+                    .analyzer()
+                    .indexed_blob_oid(&hidden)
+                    .is_some()
+            );
+            std::fs::write(visible.abs_path(), "class Visible {}\n").unwrap();
+            // Age the parent timestamp and keep watcher delivery disabled.
+            // The named fence must agree with a fresh enumeration in either scope.
+            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+            let result = service
+                .call_tool_value("update_paths", json!({"paths": ["Visible.java"]}))
+                .unwrap();
+            assert_eq!(
+                result,
+                json!({"applied_paths": ["Visible.java"]}),
+                "repository_location={repository_location}"
+            );
+            let updated = settled_snapshot(&service);
+            let fresh = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+            let fresh = fresh.snapshot_for_query().unwrap();
+            assert_eq!(
+                serde_json::to_value(refresh_result(updated.enter().analyzer())).unwrap(),
+                serde_json::to_value(refresh_result(fresh.enter().analyzer())).unwrap(),
+                "repository_location={repository_location}"
+            );
+            let updated_files = updated.enter().analyzer().indexed_source_files();
+            let fresh_files = fresh.enter().analyzer().indexed_source_files();
+            assert!(updated_files.complete);
+            assert!(fresh_files.complete);
+            assert_eq!(
+                updated_files.rows.into_iter().collect::<BTreeSet<_>>(),
+                fresh_files.rows.into_iter().collect::<BTreeSet<_>>(),
+                "repository_location={repository_location}"
+            );
+            assert_eq!(
+                updated
+                    .enter()
+                    .analyzer()
+                    .indexed_blob_oid(&hidden)
+                    .is_some(),
+                !git_backed
+            );
+            assert!(
+                updated
+                    .enter()
+                    .analyzer()
+                    .indexed_blob_oid(&visible)
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#14310: replaying a frozen live-delegate file set enumerated the whole worktree")]
+    fn update_paths_workspace_file_set_replay_keeps_live_delegate_frozen() {
+        use brokk_bifrost_analysis::analyzer::workspace_authority::workspace_file_set_answers;
+        use brokk_bifrost_core::analyzer::project::{FileSetProject, FilesystemProject};
+
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        std::fs::write(root.join("Right.java"), "class Right {}\n").unwrap();
+        git2::Repository::init(&root).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let live = Arc::new(FilesystemProject::new(&root).unwrap());
+        let inventory = live.all_files_shared().unwrap();
+        assert_eq!(inventory.len(), 2);
+        let scoped = FileSetProject::from_listing(&root, [PathBuf::from("Left.java")], Vec::new())
+            .with_live_delegate(Arc::clone(&live), inventory);
+        let before = live.workspace_file_listing_count();
+        let first = workspace_file_set_answers(&scoped).unwrap();
+        let second = workspace_file_set_answers(&scoped).unwrap();
+        assert_eq!(first.listing, second.listing);
+        assert_eq!(first.inventory, second.inventory);
+        assert_eq!(
+            live.workspace_file_listing_count(),
+            before,
+            "frozen file-set replay must use the retained matcher without live enumeration"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14310: an equal Git-to-Walk refill retained Git mode and kept stale members on the next insertion"
+    )]
+    fn update_paths_equal_refill_retains_fresh_enumeration_mode() {
+        let (_temp, root, _environment) = test_workspace("Hidden.java", "class Hidden {}\n");
+        let repo = git2::Repository::init(&root).unwrap();
+        let excludes = root.parent().unwrap().join("repository-excludes");
+        std::fs::write(&excludes, "Hidden.java\n").unwrap();
+        repo.config()
+            .unwrap()
+            .set_str("core.excludesFile", excludes.to_str().unwrap())
+            .unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("Hidden.java")).unwrap();
+        index.write().unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let listing = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+        let config = brokk_bifrost_analysis::test_support::no_host_jdk_config();
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(
+            config.retention_budget_bytes(),
+        );
+        let host = HostActivationContext::library_none();
+        let watcher_starter: WatcherStarter =
+            Arc::new(|_, _| Ok(ProjectChangeWatcher::accumulator_for_tests()));
+        crate::cache_db::validate_writable_cache_filesystem(&crate::gitblob::cache_db_path(&root))
+            .unwrap();
+        let project = build_project(root.clone(), Some(Arc::clone(&listing))).unwrap();
+        let workspace = build_persisted_analyzer_with_budget(
+            Arc::clone(&project),
+            config,
+            UpdateStrategy::WatchFiles,
+            None,
+            &budget,
+        )
+        .unwrap();
+        let session = assemble_session(
+            project,
+            HostBoundWorkspace::bind(workspace, &host).unwrap(),
+            UpdateStrategy::WatchFiles,
+            StartupIndexWarm::OnDemand,
+            &watcher_starter,
+        )
+        .unwrap();
+        let service = SearchToolsService::with_session_state_and_budget(
+            root.clone(),
+            Some(session),
+            Some(Arc::clone(&listing)),
+            UpdateStrategy::WatchFiles,
+            watcher_starter,
+            budget,
+            host,
+        );
+        let hidden = ProjectFile::new(&root, "Hidden.java");
+        assert!(
+            settled_snapshot(&service)
+                .enter()
+                .analyzer()
+                .indexed_blob_oid(&hidden)
+                .is_some()
+        );
+        let initial_files = listing.files().unwrap();
+        let initial_walks = listing.walk_count();
+
+        // Git now sees no sources, but Walk still sees Hidden.java. Refill
+        // must keep both the equal inventory and its new enumeration mode.
+        index.remove_path(Path::new("Hidden.java")).unwrap();
+        index.write().unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        // An index-only watcher delivery revalidates equal membership without
+        // discarding the published inventory and its generation.
+        queue_delta(
+            &service,
+            crate::ChangeDelta {
+                revalidate_listing: true,
+                ..Default::default()
+            },
+        );
+        let _after_index = settled_snapshot(&service);
+        assert!(
+            listing.walk_count() > initial_walks,
+            "index change must refill the listing"
+        );
+        assert!(
+            Arc::ptr_eq(&initial_files, &listing.files().unwrap()),
+            "equal refill keeps the published inventory"
+        );
+        assert!(
+            settled_snapshot(&service)
+                .enter()
+                .analyzer()
+                .indexed_blob_oid(&hidden)
+                .is_some()
+        );
+
+        let visible = ProjectFile::new(&root, "Visible.java");
+        std::fs::write(visible.abs_path(), "class Visible {}\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        // Apply the watcher's real point-patch contract, then deliver its
+        // source event through the request's normal watcher synchronization.
+        if !listing.update_path(&visible, true) {
+            listing.invalidate();
+        }
+        queue_delta(
+            &service,
+            crate::ChangeDelta {
+                files: [visible.clone()].into_iter().collect(),
+                ..Default::default()
+            },
+        );
+        let updated = settled_snapshot(&service);
+        let fresh = SearchToolsService::new_manual_ephemeral_footgun_for_project(
+            build_project(root.clone(), None).unwrap(),
+            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+        )
+        .unwrap();
+        let fresh = settled_snapshot(&fresh);
+        assert!(fresh.enter().analyzer().indexed_blob_oid(&hidden).is_none());
+        assert_eq!(
+            updated
+                .enter()
+                .analyzer()
+                .indexed_source_files()
+                .rows
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            fresh
+                .enter()
+                .analyzer()
+                .indexed_source_files()
+                .rows
+                .into_iter()
+                .collect::<BTreeSet<_>>(),
+            "the first visible insertion after an equal refill must match fresh Git membership"
+        );
+        assert!(
+            updated
+                .enter()
+                .analyzer()
+                .indexed_blob_oid(&visible)
+                .is_some()
+        );
+    }
+
+    fn mixed_source_and_docs_workspace(
+        extra_fixture: Option<(&str, String)>,
+    ) -> (
+        tempfile::TempDir,
+        PathBuf,
+        crate::test_ignore_home::IsolatedIgnoreHome,
+    ) {
+        let (_temp, root, _environment) = test_workspace(
+            "Cargo.toml",
+            "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub mod c; pub mod m1; pub mod m2; pub mod m3; pub mod m4; pub mod m5; pub mod m6;\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/c.rs"), "pub fn case_c() -> u32 { 0 }\n").unwrap();
+        for i in 1..=6 {
+            std::fs::write(
+                root.join(format!("src/m{i}.rs")),
+                format!("pub fn f{i}() -> u32 {{ {i} }}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join("docs/storage-and-cache.md"), "# Storage\n").unwrap();
+        std::fs::write(root.join("docs/configuration-files.md"), "# Config\n").unwrap();
+        if let Some((rel, content)) = extra_fixture {
+            let p = root.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(p, content).unwrap();
+        }
+        let repo = git2::Repository::init(&root).unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        (_temp, root, _environment)
+    }
+
+    #[test]
+    #[hardwon(
+        "#14310: edited prior regular Markdown files required an unrelated refused-source inventory"
+    )]
+    fn update_paths_fence_edits_prior_regular_docs_with_refused_sources() {
+        use brokk_bifrost_core::analyzer::query_batch::{
+            KnownNonIndexedReason, SourceAdmissionRefusalCode,
+        };
+
+        let refused = format!("def long_{}():\n    pass\n", "x".repeat(20_000));
+        let (_temp, root, _env) =
+            mixed_source_and_docs_workspace(Some(("tests/fixtures/refused.py", refused)));
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let (complete, known_non_indexed, md1_oid, rs1_oid) = {
+            let guard = service.read_session().unwrap();
+            let analyzer = guard.as_ref().unwrap().snapshot.analyzer();
+            let inv = analyzer.indexed_source_files();
+            (
+                inv.complete,
+                inv.known_non_indexed,
+                analyzer.indexed_blob_oid(&ProjectFile::new(&root, "docs/storage-and-cache.md")),
+                analyzer.indexed_blob_oid(&ProjectFile::new(&root, "src/m1.rs")),
+            )
+        };
+        assert!(
+            complete,
+            "the deterministic refused Python source must stay known non-indexed"
+        );
+        assert!(
+            known_non_indexed.iter().any(|entry| {
+                entry.path() == Path::new("tests/fixtures/refused.py")
+                    && matches!(
+                        entry.reason(),
+                        KnownNonIndexedReason::SourceAdmissionRefused {
+                            code: SourceAdmissionRefusalCode::StructuralLine,
+                            ..
+                        }
+                    )
+            }),
+            "{known_non_indexed:?}"
+        );
+        assert!(md1_oid.is_none());
+        assert!(rs1_oid.is_some());
+        for i in 1..=6 {
+            std::fs::write(
+                root.join(format!("src/m{i}.rs")),
+                format!("pub fn f{i}() -> u32 {{ {i} }}\n// salt\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            root.join("docs/storage-and-cache.md"),
+            "# Storage\n<!-- salt -->\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("docs/configuration-files.md"),
+            "# Config\n<!-- salt -->\n",
+        )
+        .unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let res = service.call_tool_value(
+            "update_paths",
+            json!({"paths": [
+                "src/m1.rs", "src/m2.rs", "src/m3.rs", "src/m4.rs", "src/m5.rs", "src/m6.rs",
+                "docs/storage-and-cache.md", "docs/configuration-files.md"
+            ]}),
+        );
+        // Known prior regular files do not need a directory-prefix inventory.
+        let result = res.expect("known prior regular Rust and Markdown edits must succeed");
+        assert_eq!(
+            service
+                .update_paths_prefix_universe_builds
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            result,
+            json!({"applied_paths": [
+                "docs/configuration-files.md", "docs/storage-and-cache.md",
+                "src/m1.rs", "src/m2.rs", "src/m3.rs", "src/m4.rs", "src/m5.rs", "src/m6.rs"
+            ]})
+        );
+        let fresh = SearchToolsService::new_manual_ephemeral(root).unwrap();
+        assert_eq!(
+            serde_json::to_value(refresh_result(
+                settled_snapshot(&service).enter().analyzer()
+            ))
+            .unwrap(),
+            serde_json::to_value(refresh_result(
+                fresh.snapshot_for_query().unwrap().enter().analyzer()
+            ))
+            .unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#14589: deleting a listed file refused because an unrelated hiding omission made the inventory incomplete"
+    )]
+    fn update_paths_fence_deletes_listed_file_with_partial_prior_inventory() {
+        let (_temp, root, _environment) = test_workspace(
+            "Cargo.toml",
+            "[package]\nname = \"fence\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        std::fs::create_dir_all(root.join("src/nested")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub mod a; pub mod nested;\n").unwrap();
+        let file = ProjectFile::new(&root, "src/a.rs");
+        std::fs::write(file.abs_path(), "pub fn removed() {}\n").unwrap();
+        std::fs::write(root.join("src/nested/mod.rs"), "pub fn nested() {}\n").unwrap();
+        std::os::unix::fs::symlink("loop.py", root.join("loop.py")).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let has_declarations = || {
+            settled_snapshot(&service)
+                .enter()
+                .analyzer()
+                .all_declarations()
+                .any(|unit| unit.source() == &file)
+        };
+        assert!(has_declarations());
+
+        std::fs::remove_file(file.abs_path()).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        service
+            .call_tool_value("update_paths", json!({"paths": ["src/a.rs"]}))
+            .expect("the listed file can be deleted despite the unrelated omission");
+        assert!(!has_declarations());
+
+        std::fs::remove_dir_all(root.join("src/nested")).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let error = service
+            .call_tool_value("update_paths", json!({"paths": ["src/nested"]}))
+            .unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("Prior indexed membership is incomplete"),
+            "{error:?}"
+        );
+        assert!(error.message.contains("WorkspaceFileOmission"), "{error:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#13095: deleting an indexed file counted as a directory candidate, so any unrelated refused source rejected the fence before the deletion applied"
+    )]
+    fn update_paths_fence_deletes_an_indexed_file_despite_an_unrelated_refused_source() {
+        let refused = format!("def long_{}():\n    pass\n", "x".repeat(20_000));
+        let (_temp, root, _env) =
+            mixed_source_and_docs_workspace(Some(("tests/fixtures/refused.py", refused)));
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let gone = ProjectFile::new(&root, "src/m1.rs");
+        {
+            let guard = service.read_session().unwrap();
+            let analyzer = guard.as_ref().unwrap().snapshot.analyzer();
+            let inventory = analyzer.indexed_source_files();
+            assert!(inventory.complete);
+            assert!(inventory.known_non_indexed.iter().any(|entry| {
+                entry.path() == Path::new("tests/fixtures/refused.py")
+                    && matches!(
+                        entry.reason(),
+                        brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedReason::SourceAdmissionRefused {
+                            code: brokk_bifrost_core::analyzer::query_batch::SourceAdmissionRefusalCode::StructuralLine,
+                            ..
+                        }
+                    )
+            }));
+            assert!(analyzer.indexed_blob_oid(&gone).is_some());
+        }
+        std::fs::remove_file(gone.abs_path()).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        service
+            .call_tool_value("update_paths", json!({"paths": ["src/m1.rs"]}))
+            .expect("a known-file deletion needs no complete prior inventory");
+        let guard = service.read_session().unwrap();
+        assert!(
+            guard
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .analyzer()
+                .indexed_blob_oid(&gone)
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14310: a deleted directory must still refuse a partial prior indexed inventory")]
+    fn update_paths_fence_deleted_directory_keeps_partial_inventory_refusal() {
+        let (_temp, root, _env) = mixed_source_and_docs_workspace(Some((
+            "src/removed/mod.rs",
+            "pub fn removed() {}\n".to_owned(),
+        )));
+        std::fs::create_dir_all(root.join("tests/fixtures")).unwrap();
+        std::os::unix::fs::symlink("loop.py", root.join("tests/fixtures/loop.py")).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        assert!(
+            settled_snapshot(&service)
+                .enter()
+                .analyzer()
+                .indexed_blob_oid(&ProjectFile::new(&root, "src/removed/mod.rs"))
+                .is_some()
+        );
+        std::fs::remove_file(root.join("src/removed/mod.rs")).unwrap();
+        std::fs::remove_dir(root.join("src/removed")).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let error = service
+            .call_tool_value("update_paths", json!({"paths":["src/removed"]}))
+            .unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("Prior indexed membership is incomplete"),
+            "{error:?}"
+        );
+        assert!(error.message.contains("WorkspaceFileOmission"), "{error:?}");
+        let inventory = settled_snapshot(&service)
+            .enter()
+            .analyzer()
+            .indexed_source_files();
+        assert!(!inventory.complete);
+        assert!(!inventory.incomplete_reasons.is_empty());
+    }
+
+    #[test]
+    #[hardwon("#14310: deleting a directory of unindexed files skipped the promised full refresh")]
+    fn update_paths_fence_deleted_docs_directory_uses_published_listing() {
+        for cache_kind in ["uncached", "refilled"] {
+            let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+            std::fs::create_dir(root.join("docs")).unwrap();
+            std::fs::write(root.join("docs/guide.md"), "# Guide\n").unwrap();
+            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+            let listing = (cache_kind == "refilled")
+                .then(|| Arc::new(WorkspaceFileListingCache::new(root.clone())));
+            let service = if listing.is_some() {
+                SearchToolsService::new_synchronous(
+                    root.clone(),
+                    listing.clone(),
+                    UpdateStrategy::Manual,
+                    production_watcher_starter(),
+                    HostActivationContext::library_none(),
+                )
+                .unwrap()
+            } else {
+                SearchToolsService::new_manual_ephemeral(root.clone()).unwrap()
+            };
+            let before = settled_snapshot(&service);
+            let file = ProjectFile::new(&root, "docs/guide.md");
+            assert!(
+                before
+                    .enter()
+                    .analyzer()
+                    .generation_membership()
+                    .listing()
+                    .unwrap()
+                    .0
+                    .contains(&file)
+            );
+            assert!(before.enter().analyzer().indexed_blob_oid(&file).is_none());
+            assert!(before.enter().analyzer().indexed_source_files().complete);
+            std::fs::remove_file(root.join("docs/guide.md")).unwrap();
+            std::fs::remove_dir(root.join("docs")).unwrap();
+            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+            if let Some(listing) = listing {
+                // A watcher may refill this mutable cache before the fence.
+                listing.invalidate();
+                assert!(!listing.listing().unwrap().0.contains(&file));
+            }
+            let actual = service
+                .call_tool_value("update_paths", json!({"paths":["docs"]}))
+                .unwrap();
+            assert_eq!(
+                service.update_paths_full_refreshes.load(Ordering::Relaxed),
+                1,
+                "{cache_kind}"
+            );
+            assert_eq!(actual, json!({"applied_paths": ["docs"]}), "{cache_kind}");
+            let fresh = SearchToolsService::new_manual_ephemeral(root).unwrap();
+            assert_eq!(
+                serde_json::to_value(refresh_result(
+                    settled_snapshot(&service).enter().analyzer()
+                ))
+                .unwrap(),
+                serde_json::to_value(refresh_result(settled_snapshot(&fresh).enter().analyzer()))
+                    .unwrap(),
+                "{cache_kind}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14310: freshness reads of new unowned sources retained unrelated watcher edits forever"
+    )]
+    fn update_paths_fence_new_unowned_unreadable_source_reaches_admission() {
+        struct DeniedGoProject {
+            base: brokk_bifrost_core::analyzer::project::FilesystemProject,
+        }
+        impl Project for DeniedGoProject {
+            fn root(&self) -> &Path {
+                self.base.root()
+            }
+            fn coverage(&self) -> brokk_bifrost_core::analyzer::project::ProjectCoverage {
+                self.base.coverage()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                BTreeSet::from([Language::Java])
+            }
+            fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
+                self.base.all_files()
+            }
+            fn all_files_with_omissions(
+                &self,
+            ) -> io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+            {
+                self.base.all_files_with_omissions()
+            }
+            fn analyzable_files(&self, language: Language) -> io::Result<BTreeSet<ProjectFile>> {
+                self.base.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                self.base.file_by_rel_path(path)
+            }
+            fn is_bifrostignored(
+                &self,
+                path: &Path,
+            ) -> Result<bool, brokk_bifrost_core::analyzer::project::IgnoreObservationError>
+            {
+                self.base.is_bifrostignored(path)
+            }
+            fn ignore_rules_digest(&self) -> io::Result<[u8; 32]> {
+                self.base.ignore_rules_digest()
+            }
+            fn invalidate_cached_file_listing(&self) {
+                self.base.invalidate_cached_file_listing();
+            }
+            fn retained_ignore_observation(
+                &self,
+            ) -> brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation {
+                self.base.retained_ignore_observation()
+            }
+            fn all_files_with_ignore_observation(
+                &self,
+            ) -> io::Result<brokk_bifrost_core::analyzer::project::ObservedWorkspaceFileListing>
+            {
+                self.base.all_files_with_ignore_observation()
+            }
+            fn all_files_with_ignore_observation_for(
+                &self,
+                additional: &BTreeSet<ProjectFile>,
+            ) -> io::Result<brokk_bifrost_core::analyzer::project::ObservedWorkspaceFileListing>
+            {
+                self.base.all_files_with_ignore_observation_for(additional)
+            }
+            fn read_source(&self, file: &ProjectFile) -> io::Result<String> {
+                if file.language() == Language::Go {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "host denies the new Go source",
+                    ));
+                }
+                self.base.read_source(file)
+            }
+        }
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        let project = Arc::new(DeniedGoProject {
+            base: brokk_bifrost_core::analyzer::project::FilesystemProject::new(&root).unwrap(),
+        });
+        let service = SearchToolsService::new_manual_ephemeral_footgun_for_project(
+            project.clone(),
+            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+        )
+        .unwrap();
+        settle_pack_warm(&service);
+        {
+            let mut guard = service.write_session().unwrap();
+            guard.as_mut().unwrap().watcher =
+                SessionWatcher::Active(Box::new(ProjectChangeWatcher::accumulator_for_tests()));
+        }
+        // A real regular file plus a host PermissionDenied is deterministic even
+        // when the test runner is root and chmod000 would not deny a disk read.
+        std::fs::write(root.join("New.go"), "package fresh\n").unwrap();
+        std::fs::write(
+            root.join("Left.java"),
+            "class Left { void afterLeft() {} }\n",
+        )
+        .unwrap();
+        let new_go = ProjectFile::new(&root, "New.go");
+        assert_eq!(
+            project.read_source(&new_go).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(
+            settled_snapshot(&service)
+                .enter()
+                .analyzer()
+                .indexed_blob_oid(&new_go)
+                .is_none()
+        );
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        queue_delta(
+            &service,
+            crate::ChangeDelta {
+                files: [new_go, ProjectFile::new(&root, "Left.java")]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        service
+            .call_tool_value("update_paths", json!({"paths":[]}))
+            .unwrap();
+        assert!(
+            sources(settled_snapshot(&service))
+                .to_string()
+                .contains("afterLeft")
+        );
+        {
+            let guard = service.read_session().unwrap();
+            let SessionWatcher::Active(watcher) = &guard.as_ref().unwrap().watcher else {
+                panic!("fixture watcher must be active")
+            };
+            assert_eq!(watcher.pending_delta(), crate::ChangeDelta::default());
+        }
+        service
+            .call_tool_value("update_paths", json!({"paths":[]}))
+            .unwrap();
+    }
+
+    #[test]
+    #[hardwon("#14310: an index-only Git transition kept stale Walk-fallback members")]
+    fn update_paths_empty_fence_tracks_git_fallback_index_changes() {
+        let (_temp, root, _environment) = test_workspace("Hidden.java", "class Hidden {}\n");
+        std::fs::write(root.join("Other.java"), "class Other {}\n").unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        let excludes = root.parent().unwrap().join("repository-excludes");
+        std::fs::write(&excludes, "Hidden.java\nOther.java\n").unwrap();
+        repo.config()
+            .unwrap()
+            .set_str("core.excludesFile", excludes.to_str().unwrap())
+            .unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let listing = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+        let service = SearchToolsService::new_synchronous(
+            root.clone(),
+            Some(listing),
+            UpdateStrategy::Manual,
+            production_watcher_starter(),
+            HostActivationContext::library_none(),
+        )
+        .unwrap();
+        let hidden = ProjectFile::new(&root, "Hidden.java");
+        let other = ProjectFile::new(&root, "Other.java");
+        let before = settled_snapshot(&service);
+        let before_receipt = before
+            .enter()
+            .analyzer()
+            .generation_membership()
+            .ignore_observation()
+            .clone();
+        assert!(
+            matches!(
+                before_receipt,
+                brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation::Ok
+            ),
+            "the initial fallback must have a reusable receipt: {before_receipt:?}"
+        );
+        assert!(
+            before
+                .enter()
+                .analyzer()
+                .indexed_blob_oid(&hidden)
+                .is_some()
+        );
+        assert!(before.enter().analyzer().indexed_blob_oid(&other).is_some());
+        let staged = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["add", "-f", "Hidden.java"])
+            .output()
+            .unwrap();
+        assert!(staged.status.success(), "{staged:?}");
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let result = service
+            .call_tool_value("update_paths", json!({"paths": []}))
+            .unwrap();
+        assert_eq!(result, json!({"applied_paths": []}));
+        let updated = settled_snapshot(&service);
+        let fresh = SearchToolsService::new_manual_ephemeral(root).unwrap();
+        let fresh = fresh.snapshot_for_query().unwrap();
+        assert_eq!(
+            serde_json::to_value(refresh_result(updated.enter().analyzer())).unwrap(),
+            serde_json::to_value(refresh_result(fresh.enter().analyzer())).unwrap()
+        );
+        let updated_files = updated.enter().analyzer().indexed_source_files();
+        let fresh_files = fresh.enter().analyzer().indexed_source_files();
+        assert!(updated_files.complete);
+        assert!(fresh_files.complete);
+        assert_eq!(
+            updated_files.rows.into_iter().collect::<BTreeSet<_>>(),
+            fresh_files.rows.into_iter().collect::<BTreeSet<_>>(),
+        );
+        assert!(
+            updated
+                .enter()
+                .analyzer()
+                .indexed_blob_oid(&hidden)
+                .is_some()
+        );
+        assert!(
+            updated
+                .enter()
+                .analyzer()
+                .indexed_blob_oid(&other)
+                .is_none()
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14310: a single watcher deletion of the last Git-visible source certified an empty listing instead of Walk"
+    )]
+    fn update_paths_single_watcher_deletion_of_last_git_source_matches_fresh_walk() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        let repo = git2::Repository::init(&root).unwrap();
+        let excludes = root.parent().unwrap().join("repository-excludes");
+        std::fs::write(&excludes, "*.java\n").unwrap();
+        repo.config()
+            .unwrap()
+            .set_str("core.excludesFile", excludes.to_str().unwrap())
+            .unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("Left.java")).unwrap();
+        index.write().unwrap();
+        std::fs::write(root.join("Right.java"), "class Right {}\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let listing = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+        let config = brokk_bifrost_analysis::test_support::no_host_jdk_config();
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(
+            config.retention_budget_bytes(),
+        );
+        let host = HostActivationContext::library_none();
+        let watcher_starter: WatcherStarter =
+            Arc::new(|_, _| Ok(ProjectChangeWatcher::accumulator_for_tests()));
+        crate::cache_db::validate_writable_cache_filesystem(&crate::gitblob::cache_db_path(&root))
+            .unwrap();
+        let project = build_project(root.clone(), Some(Arc::clone(&listing))).unwrap();
+        let workspace = build_persisted_analyzer_with_budget(
+            Arc::clone(&project),
+            config,
+            UpdateStrategy::WatchFiles,
+            None,
+            &budget,
+        )
+        .unwrap();
+        let session = assemble_session(
+            Arc::clone(&project),
+            HostBoundWorkspace::bind(workspace, &host).unwrap(),
+            UpdateStrategy::WatchFiles,
+            StartupIndexWarm::OnDemand,
+            &watcher_starter,
+        )
+        .unwrap();
+        let service = SearchToolsService::with_session_state_and_budget(
+            root.clone(),
+            Some(session),
+            Some(Arc::clone(&listing)),
+            UpdateStrategy::WatchFiles,
+            watcher_starter,
+            budget,
+            host,
+        );
+        let left = ProjectFile::new(&root, "Left.java");
+        let right = ProjectFile::new(&root, "Right.java");
+        assert_eq!(*listing.files().unwrap(), BTreeSet::from([left.clone()]));
+        let before = settled_snapshot(&service);
+        assert!(before.enter().analyzer().indexed_blob_oid(&left).is_some());
+        assert!(before.enter().analyzer().indexed_blob_oid(&right).is_none());
+        std::fs::remove_file(left.abs_path()).unwrap();
+        {
+            let guard = service.read_session().unwrap();
+            let SessionWatcher::Active(watcher) = &guard.as_ref().unwrap().watcher else {
+                panic!("fixture watcher must be active")
+            };
+            // Deliver exactly one real removal callback, including its listing
+            // patch and path classification, without OS event timing or a batch.
+            watcher.deliver_event_for_tests(
+                &project,
+                notify::Event::new(notify::EventKind::Remove(notify::event::RemoveKind::File))
+                    .add_path(left.abs_path()),
+            );
+            assert!(watcher.has_pending_files(std::slice::from_ref(&left)));
+        }
+        assert!(
+            listing.files().unwrap().contains(&right),
+            "the single removal must acquire the Walk inventory"
+        );
+        service
+            .call_tool_value("update_paths", json!({"paths": []}))
+            .unwrap();
+        let updated = settled_snapshot(&service);
+        let fresh = SearchToolsService::new_manual_ephemeral_footgun_for_project(
+            build_project(root, None).unwrap(),
+            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+        )
+        .unwrap();
+        let fresh = settled_snapshot(&fresh);
+        assert!(fresh.enter().analyzer().indexed_blob_oid(&right).is_some());
+        assert_eq!(sources(updated), sources(fresh));
+    }
+
+    #[test]
+    #[hardwon("#14310: deleting the last Git-visible source skipped the walk fallback")]
+    fn update_paths_fence_last_git_source_deletion_matches_fresh_walk() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        let repo = git2::Repository::init(&root).unwrap();
+        let excludes = root.parent().unwrap().join("repository-excludes");
+        std::fs::write(&excludes, "*.java\n").unwrap();
+        repo.config()
+            .unwrap()
+            .set_str("core.excludesFile", excludes.to_str().unwrap())
+            .unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("Left.java")).unwrap();
+        index.write().unwrap();
+        std::fs::write(root.join("Right.java"), "class Right {}\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = service_with_queued_watcher(&root);
+        let right = ProjectFile::new(&root, "Right.java");
+        assert!(
+            settled_snapshot(&service)
+                .enter()
+                .analyzer()
+                .indexed_blob_oid(&right)
+                .is_none()
+        );
+        std::fs::remove_file(root.join("Left.java")).unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": ["Left.java"]}))
+            .unwrap();
+        let updated = sources(settled_snapshot(&service));
+        let fresh = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        assert_eq!(updated, sources(settled_snapshot(&fresh)));
+        assert!(
+            settled_snapshot(&service)
+                .enter()
+                .analyzer()
+                .indexed_blob_oid(&right)
+                .is_some()
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: a Git-to-walk transition must refuse uncertainty and recover on the next fence"
+    )]
+    fn update_paths_fence_recovers_after_enumeration_mode_transition() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        let repo = git2::Repository::init(&root).unwrap();
+        let excludes = root.parent().unwrap().join("repository-excludes");
+        std::fs::write(&excludes, "hidden/\n").unwrap();
+        repo.config()
+            .unwrap()
+            .set_str("core.excludesFile", excludes.to_str().unwrap())
+            .unwrap();
+        std::fs::create_dir_all(root.join("hidden/new/nested")).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        // Git initially lists Left.java. Once it disappears, every remaining
+        // path is excluded by repository-local rules. Acquisition selects the
+        // explicit-root fallback, whose ignore resolver does not use that key.
+        std::fs::remove_file(root.join("Left.java")).unwrap();
+        std::thread::sleep(Duration::from_millis(2100));
+        std::fs::write(
+            root.join("hidden/new/nested/Right.java"),
+            "class Right {}\n",
+        )
+        .unwrap();
+        let logs = FenceLogs::default();
+        let first =
+            logs.run(|| service.call_tool_value("update_paths", json!({"paths":["hidden"]})));
+        let error = first.unwrap_err();
+        assert!(
+            error.message.contains("The update cannot be certified"),
+            "{error:?}"
+        );
+        assert!(!logs.contains("update_paths fence waited"));
+        let logs = FenceLogs::default();
+        logs.run(|| service.call_tool_value("update_paths", json!({"paths":["hidden"]})))
+            .unwrap();
+        assert!(logs.contains("update_paths fence waited"));
+        let guard = service.read_session().unwrap();
+        let session = guard.as_ref().unwrap();
+        assert_eq!(session.snapshot_publications, 2);
+        assert!(
+            session
+                .snapshot
+                .analyzer()
+                .indexed_blob_oid(&ProjectFile::new(root, "hidden/new/nested/Right.java"))
+                .is_some()
+        );
+    }
+
+    #[test]
+    #[hardwon("#13095: an empty fence omitted a queued new directory from timestamp preflight")]
+    fn update_paths_fence_preflights_queued_paths_before_empty_fence() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        git2::Repository::init(&root).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = service_with_queued_watcher(&root);
+        std::fs::create_dir(root.join("new_dir")).unwrap();
+        // The old listing has never seen this directory, and its parent's
+        // timestamp is quiet before the new leaf arrives.
+        std::thread::sleep(Duration::from_millis(2100));
+        std::fs::write(root.join("new_dir/Right.java"), "class Right {}\n").unwrap();
+        let added = ProjectFile::new(root.clone(), "new_dir/Right.java");
+        queue_delta(
+            &service,
+            crate::ChangeDelta {
+                files: [added.clone()].into_iter().collect(),
+                requires_full_refresh: false,
+                ..Default::default()
+            },
+        );
+        let logs = FenceLogs::default();
+        logs.run(|| service.call_tool_value("update_paths", json!({"paths":[]})))
+            .unwrap();
+        assert!(logs.contains("update_paths fence waited"));
+        let guard = service.read_session().unwrap();
+        let session = guard.as_ref().unwrap();
+        assert_eq!(session.snapshot_publications, 1);
+        assert!(
+            session
+                .snapshot
+                .analyzer()
+                .indexed_blob_oid(&added)
+                .is_some()
+        );
+    }
+
+    #[test]
+    #[hardwon("#13095: a queued file becoming a directory discarded the watcher's full refresh")]
+    fn update_paths_fence_full_refresh_skips_queued_file_freshness() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        git2::Repository::init(&root).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = service_with_queued_watcher(&root);
+        std::fs::remove_file(root.join("Left.java")).unwrap();
+        std::fs::create_dir(root.join("Left.java")).unwrap();
+        std::fs::write(root.join("Left.java/After.java"), "class After {}\n").unwrap();
+        queue_delta(
+            &service,
+            crate::ChangeDelta {
+                files: [ProjectFile::new(root.clone(), "Left.java")]
+                    .into_iter()
+                    .collect(),
+                requires_full_refresh: true,
+                ..Default::default()
+            },
+        );
+        service
+            .call_tool_value("update_paths", json!({"paths":[]}))
+            .unwrap();
+        let guard = service.read_session().unwrap();
+        let session = guard.as_ref().unwrap();
+        assert_eq!(session.snapshot_publications, 1);
+        assert!(
+            session
+                .snapshot
+                .analyzer()
+                .indexed_blob_oid(&ProjectFile::new(root, "Left.java/After.java",))
+                .is_some()
+        );
+    }
+
+    /// Query scope after the session's semantic-pack warm has settled. These
+    /// tests compare an updated session with a fresh one that has no warm. A
+    /// session whose warm is still activating a host JDK pack reports
+    /// `SemanticModelsPending`, which says nothing about the membership under
+    /// test. The test-only `snapshot_for_query` does not wait for it.
+    fn settle_pack_warm(service: &SearchToolsService) {
+        let deadline = Instant::now() + Duration::from_secs(180);
+        while !service
+            .session
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|session| session.semantic_packs.is_ready())
+        {
+            assert!(
+                Instant::now() < deadline,
+                "semantic-pack warm did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn settled_snapshot(service: &SearchToolsService) -> WorkspaceQueryScope {
+        settle_pack_warm(service);
+        service.snapshot_for_query().unwrap()
+    }
+
+    fn sources(scope: WorkspaceQueryScope) -> Value {
+        let result = get_symbol_sources_with_source_budget(
+            scope.enter().analyzer(),
+            serde_json::from_value(json!({"symbols": ["Left", "Right"]})).unwrap(),
+            GET_SYMBOL_SOURCES_RESPONSE_BUDGET_BYTES,
+            None,
+        )
+        .unwrap();
+        scope
+            .finish(
+                "update_paths_test",
+                Ok(serde_json::to_value(result).unwrap()),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    #[hardwon("#13000: explicit updates must preserve the complete in-flight request snapshot")]
+    fn update_paths_fence_preserves_inflight_two_file_snapshot() {
+        let (_temp, root, _environment) =
+            test_workspace("Left.java", "class Left { void beforeLeft() {} }\n");
+        std::fs::write(
+            root.join("Right.java"),
+            "class Right { void beforeRight() {} }\n",
+        )
+        .unwrap();
+        let service = Arc::new(SearchToolsService::new_manual_ephemeral(root.clone()).unwrap());
+        let before = sources(settled_snapshot(&service));
+        let (captured_tx, captured_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let querying = Arc::clone(&service);
+        let request = std::thread::spawn(move || {
+            let scope = querying.snapshot_for_query().unwrap();
+            captured_tx.send(()).unwrap();
+            resume_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+            sources(scope)
+        });
+        captured_rx.recv_timeout(Duration::from_secs(60)).unwrap();
+        std::fs::write(
+            root.join("Left.java"),
+            "class Left { void afterLeft() {} }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Right.java"),
+            "class Right { void afterRight() {} }\n",
+        )
+        .unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        service
+            .call_tool_value(
+                "update_paths",
+                json!({"paths": ["Left.java", "Right.java"]}),
+            )
+            .unwrap();
+        resume_tx.send(()).unwrap();
+        assert_eq!(request.join().unwrap(), before);
+        let after = sources(settled_snapshot(&service));
+        assert!(after.to_string().contains("afterLeft"), "{after}");
+        assert!(after.to_string().contains("afterRight"), "{after}");
+        let fresh = SearchToolsService::new_manual_ephemeral(root).unwrap();
+        assert_eq!(after, sources(settled_snapshot(&fresh)));
+    }
+
+    #[test]
+    #[hardwon("#13000: a caller's path list must not suppress omitted watcher edits")]
+    fn update_paths_fence_keeps_omitted_watcher_edits() {
+        let (_temp, root, _environment) =
+            test_workspace("Left.java", "class Left { void beforeLeft() {} }\n");
+        std::fs::write(
+            root.join("Right.java"),
+            "class Right { void beforeRight() {} }\n",
+        )
+        .unwrap();
+        let service = SearchToolsService::new_ephemeral_with_strategy(
+            root.clone(),
+            UpdateStrategy::WatchFiles,
+            HostActivationContext::library_none(),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Left.java"),
+            "class Left { void afterLeft() {} }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Right.java"),
+            "class Right { void afterRight() {} }\n",
+        )
+        .unwrap();
+        let omitted = ProjectFile::new(root.clone(), "Right.java");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let pending = {
+                let guard = service.read_session().unwrap();
+                match &guard.as_ref().unwrap().watcher {
+                    SessionWatcher::Active(watcher) => {
+                        watcher.has_pending_files(std::slice::from_ref(&omitted))
+                    }
+                    SessionWatcher::Disabled => panic!("watcher must stay active"),
+                }
+            };
+            if pending {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "watcher did not report omitted file"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let applied = service
+            .call_tool_value("update_paths", json!({"paths": ["Left.java"]}))
+            .unwrap();
+        // The watcher-delivered name rides in the same applied set.
+        assert_eq!(
+            applied,
+            json!({"applied_paths": ["Left.java", "Right.java"]})
+        );
+        let actual = sources(settled_snapshot(&service));
+        assert!(actual.to_string().contains("afterRight"), "{actual}");
+        let fresh = SearchToolsService::new_manual_ephemeral(root).unwrap();
+        assert_eq!(actual, sources(settled_snapshot(&fresh)));
+    }
+
+    #[test]
+    #[hardwon("#12447: update_paths must record deleted toolchain input as absence")]
+    fn update_paths_fence_removes_deleted_toolchain_input() {
+        let (_temp, root, _environment) = test_workspace("lib.rs", "pub fn fence_target() {}\n");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"fence\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"stable\"\n",
+        )
+        .unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        std::fs::remove_file(root.join("rust-toolchain.toml")).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let updated = service
+            .call_tool_value("update_paths", json!({"paths": ["rust-toolchain.toml"]}))
+            .unwrap();
+        assert_eq!(updated, json!({"applied_paths": ["rust-toolchain.toml"]}));
+        let fresh = SearchToolsService::new_manual_ephemeral(root).unwrap();
+        let metrics = |service: &SearchToolsService| {
+            let scope = service.snapshot_for_query().unwrap();
+            let value = serde_json::to_value(refresh_result(scope.enter().analyzer())).unwrap();
+            scope.finish("toolchain_absence", Ok(())).unwrap();
+            value
+        };
+        assert_eq!(metrics(&service), metrics(&fresh));
+    }
+
+    #[test]
+    #[hardwon("#13000: listing failure cannot return a successful explicit update fence")]
+    fn update_paths_fence_reports_failed_listing_and_allows_retry() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        std::fs::write(root.join("Left.java"), "class Left { void retried() {} }\n").unwrap();
+        std::fs::write(root.join(".bifrostignore"), "[z-a]\n").unwrap();
+        let error = service
+            .call_tool_value("update_paths", json!({"paths": ["Left.java"]}))
+            .unwrap_err();
+        assert_eq!(error.code, SearchToolsServiceErrorCode::Internal);
+        assert!(error.message.contains(".bifrostignore"), "{error:?}");
+        std::fs::remove_file(root.join(".bifrostignore")).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        service
+            .call_tool_value("update_paths", json!({"paths": ["Left.java"]}))
+            .unwrap();
+        let actual = sources(settled_snapshot(&service));
+        assert!(actual.to_string().contains("retried"), "{actual}");
+        let fresh = SearchToolsService::new_manual_ephemeral(root).unwrap();
+        assert_eq!(actual, sources(settled_snapshot(&fresh)));
+    }
+
+    #[test]
+    #[hardwon("#13000: unknown project ignore state must not count as no ignore inputs")]
+    fn update_paths_fence_refuses_default_unavailable_ignore_state() {
+        struct UnobservedProject(PathBuf);
+        impl Project for UnobservedProject {
+            fn root(&self) -> &Path {
+                &self.0
+            }
+            fn analyzer_languages(&self) -> BTreeSet<crate::analyzer::Language> {
+                BTreeSet::new()
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(BTreeSet::new())
+            }
+            fn analyzable_files(
+                &self,
+                _: crate::analyzer::Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(BTreeSet::new())
+            }
+            fn file_by_rel_path(&self, _: &Path) -> Option<ProjectFile> {
+                None
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let _environment =
+            crate::test_ignore_home::IsolatedIgnoreHome::in_dir(&temp.path().join("home"));
+        let service = SearchToolsService::new_manual_persisted_for_project(
+            Arc::new(UnobservedProject(temp.path().canonicalize().unwrap())),
+            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+        )
+        .unwrap();
+        let error = service
+            .call_tool_value("update_paths", json!({"paths": []}))
+            .unwrap_err();
+        assert_eq!(error.code, SearchToolsServiceErrorCode::Internal);
+        assert!(
+            error.message.contains("Ignore state could not be observed"),
+            "{error:?}"
+        );
+        assert!(error.message.contains("`refresh`"), "{error:?}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#14310: live facades and already-listed overlays discarded host atomic ignore receipts"
+    )]
+    fn update_paths_fence_preserves_custom_host_atomic_capture() {
+        use brokk_bifrost_core::analyzer::project::{
+            FilesystemProject, IgnoreObservationError, InputReceiptUnavailable,
+            ObservedWorkspaceFileListing, ProjectCoverage, RetainedIgnoreObservation,
+            SharedWorkspaceFileListing,
+        };
+
+        struct HostProject {
+            base: FilesystemProject,
+            unconfirmed: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Project for HostProject {
+            fn root(&self) -> &Path {
+                self.base.root()
+            }
+            fn coverage(&self) -> ProjectCoverage {
+                self.base.coverage()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.base.analyzer_languages()
+            }
+            fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
+                self.base.all_files()
+            }
+            fn all_files_with_omissions(&self) -> io::Result<SharedWorkspaceFileListing> {
+                self.base.all_files_with_omissions()
+            }
+            fn analyzable_files(&self, language: Language) -> io::Result<BTreeSet<ProjectFile>> {
+                self.base.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                self.base.file_by_rel_path(path)
+            }
+            fn is_bifrostignored(&self, path: &Path) -> Result<bool, IgnoreObservationError> {
+                self.base.is_bifrostignored(path)
+            }
+            fn ignore_rules_digest(&self) -> io::Result<[u8; 32]> {
+                self.base.ignore_rules_digest()
+            }
+            fn invalidate_cached_file_listing(&self) {
+                self.base.invalidate_cached_file_listing();
+            }
+            fn retained_ignore_observation(&self) -> RetainedIgnoreObservation {
+                // A separate retained read cannot certify the captured listing.
+                RetainedIgnoreObservation::Ok
+            }
+            fn all_files_with_ignore_observation_for(
+                &self,
+                additional: &BTreeSet<ProjectFile>,
+            ) -> io::Result<ObservedWorkspaceFileListing> {
+                let mut captured = self
+                    .base
+                    .all_files_with_ignore_observation_for(additional)?;
+                captured.ignore_observation = if self.unconfirmed.load(Ordering::Relaxed) {
+                    RetainedIgnoreObservation::InputsUnconfirmed(InputReceiptUnavailable::new(
+                        &self.root().join(".gitignore"),
+                        io::Error::other("host capture changed during confirmation"),
+                    ))
+                } else {
+                    RetainedIgnoreObservation::Ok
+                };
+                Ok(captured)
+            }
+        }
+        struct NoArgHost(HostProject);
+        impl Project for NoArgHost {
+            fn root(&self) -> &Path {
+                self.0.root()
+            }
+            fn coverage(&self) -> ProjectCoverage {
+                self.0.coverage()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.0.analyzer_languages()
+            }
+            fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
+                self.0.all_files()
+            }
+            fn all_files_with_omissions(&self) -> io::Result<SharedWorkspaceFileListing> {
+                self.0.all_files_with_omissions()
+            }
+            fn analyzable_files(&self, language: Language) -> io::Result<BTreeSet<ProjectFile>> {
+                self.0.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                self.0.file_by_rel_path(path)
+            }
+            fn is_bifrostignored(&self, path: &Path) -> Result<bool, IgnoreObservationError> {
+                self.0.is_bifrostignored(path)
+            }
+            fn ignore_rules_digest(&self) -> io::Result<[u8; 32]> {
+                self.0.ignore_rules_digest()
+            }
+            fn invalidate_cached_file_listing(&self) {
+                self.0.invalidate_cached_file_listing();
+            }
+            fn retained_ignore_observation(&self) -> RetainedIgnoreObservation {
+                self.0.retained_ignore_observation()
+            }
+            // This host implements only the documented no-argument capture.
+            fn all_files_with_ignore_observation(
+                &self,
+            ) -> io::Result<ObservedWorkspaceFileListing> {
+                self.0
+                    .all_files_with_ignore_observation_for(&BTreeSet::new())
+            }
+        }
+        type HostConstructor = fn(HostProject) -> Arc<dyn Project>;
+        let constructors: [(&str, HostConstructor); 4] = [
+            ("additional_capture", |host| Arc::new(host)),
+            ("no_arg_capture", |host| Arc::new(NoArgHost(host))),
+            ("empty_overlay", |host| {
+                Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
+                    Arc::new(NoArgHost(host)),
+                ))
+            }),
+            ("listed_overlay", |host| {
+                let file = host.root().join("Left.java");
+                let overlay = brokk_bifrost_core::analyzer::project::OverlayProject::new(Arc::new(
+                    NoArgHost(host),
+                ));
+                assert!(overlay.set(file, "class Left { void afterLeft() {} }\n".into()));
+                Arc::new(overlay)
+            }),
+        ];
+        for (kind, constructor) in constructors {
+            let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+            let unconfirmed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let host = constructor(HostProject {
+                base: FilesystemProject::new(&root).unwrap(),
+                unconfirmed: Arc::clone(&unconfirmed),
+            });
+            assert_eq!(
+                host.project_read_slot().is_some(),
+                matches!(kind, "empty_overlay" | "listed_overlay"),
+                "{kind}"
+            );
+            let service = SearchToolsService::new_manual_ephemeral_footgun_for_project(
+                host.clone(),
+                brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("Left.java"),
+                "class Left { void afterLeft() {} }\n",
+            )
+            .unwrap();
+            service
+                .call_tool_value("update_paths", json!({"paths": ["Left.java"]}))
+                .unwrap();
+            let actual = sources(settled_snapshot(&service));
+            assert!(actual.to_string().contains("afterLeft"), "{actual}");
+            let fresh = SearchToolsService::new_manual_ephemeral_footgun_for_project(
+                host.clone(),
+                brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+            )
+            .unwrap();
+            assert_eq!(actual, sources(settled_snapshot(&fresh)));
+            let scope = settled_snapshot(&service);
+            let snapshot = &scope.snapshot;
+            let (_, reads) = crate::analyzer::capture_query_reads(snapshot.analyzer(), || {
+                snapshot
+                    .analyzer()
+                    .project()
+                    .all_files_with_ignore_observation()
+                    .unwrap()
+            });
+            let keys = reads.keys();
+            assert!(
+                keys.iter().any(|key| matches!(
+                    key,
+                    crate::analyzer::ReadKey::Lookup {
+                        question: crate::analyzer::LookupQuestion::WorkspaceFact {
+                            family: crate::analyzer::WorkspaceFactFamily::WorkspaceFileInventory,
+                            ..
+                        },
+                        ..
+                    }
+                )),
+                "forwarded atomic capture must remain recorded: {keys:?}"
+            );
+            unconfirmed.store(true, Ordering::Relaxed);
+            let error = service
+                .call_tool_value("update_paths", json!({"paths": ["Left.java"]}))
+                .unwrap_err();
+            assert_eq!(error.code, SearchToolsServiceErrorCode::Internal);
+            assert!(
+                error.message.contains("The update cannot be certified"),
+                "{error:?}"
+            );
+            assert!(
+                error
+                    .message
+                    .contains("host capture changed during confirmation"),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#13000: an unavailable ignore-input receipt must not certify an update fence")]
+    fn update_paths_fence_refuses_unavailable_ignore_input_receipt() {
+        use brokk_bifrost_core::analyzer::project::{
+            InputReceiptUnavailable, RetainedIgnoreObservation,
+        };
+
+        struct UnreceiptedProject(PathBuf);
+        impl Project for UnreceiptedProject {
+            fn root(&self) -> &Path {
+                &self.0
+            }
+            fn analyzer_languages(&self) -> BTreeSet<crate::analyzer::Language> {
+                BTreeSet::new()
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(BTreeSet::new())
+            }
+            fn analyzable_files(
+                &self,
+                _: crate::analyzer::Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(BTreeSet::new())
+            }
+            fn file_by_rel_path(&self, _: &Path) -> Option<ProjectFile> {
+                None
+            }
+            fn retained_ignore_observation(&self) -> RetainedIgnoreObservation {
+                RetainedIgnoreObservation::InputsUnconfirmed(InputReceiptUnavailable::new(
+                    &self.0.join(".gitignore"),
+                    std::io::Error::other("changed during confirmation"),
+                ))
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let _environment =
+            crate::test_ignore_home::IsolatedIgnoreHome::in_dir(&temp.path().join("home"));
+        let service = SearchToolsService::new_manual_persisted_for_project(
+            Arc::new(UnreceiptedProject(temp.path().canonicalize().unwrap())),
+            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+        )
+        .unwrap();
+        let logs = FenceLogs::default();
+        let error = logs
+            .run(|| service.call_tool_value("update_paths", json!({"paths": []})))
+            .unwrap_err();
+        // Equal empty membership needs no update, but final certification
+        // must still reject the retained refusal, not certify the selection.
+        assert!(!logs.contains("update_paths fence waiting"));
+        assert_eq!(error.code, SearchToolsServiceErrorCode::Internal);
+        for detail in [
+            "The update cannot be certified",
+            "receipt",
+            ".gitignore",
+            "changed during confirmation",
+            "`refresh`",
+        ] {
+            assert!(error.message.contains(detail), "{error:?}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#13000: naming a source must not bypass validation of omitted ignore inputs")]
+    fn update_paths_fence_validates_unreported_ignore_input_receipt() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        git2::Repository::init(&root).unwrap();
+        std::fs::write(root.join("Right.java"), "class Right {}\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "").unwrap();
+        let listing = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+        // A shared listing with manual delivery makes this a receipt-validation
+        // test: no watcher can report the omitted edit for us.
+        let service = SearchToolsService::new_synchronous(
+            root.clone(),
+            Some(listing),
+            UpdateStrategy::Manual,
+            production_watcher_starter(),
+            HostActivationContext::library_none(),
+        )
+        .unwrap();
+        for rules in ["Right.java\n", ""] {
+            std::fs::write(root.join(".gitignore"), rules).unwrap();
+            std::fs::write(root.join("Left.java"), "class Left { void changed() {} }\n").unwrap();
+            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+            service
+                .call_tool_value("update_paths", json!({"paths": ["Left.java"]}))
+                .unwrap();
+            let actual = sources(settled_snapshot(&service));
+            let fresh = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+            assert_eq!(actual, sources(settled_snapshot(&fresh)), "{rules:?}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#13095: an empty fence missed settled membership changes with no source delta")]
+    fn update_paths_empty_fence_applies_listing_only_watcher_events() {
+        for event in ["index", "info-exclude", "manual-index"] {
+            let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+            std::fs::write(root.join("Right.java"), "class Right {}\n").unwrap();
+            let repo = git2::Repository::init(&root).unwrap();
+            if event != "info-exclude" {
+                std::fs::write(root.join(".gitignore"), "Right.java\n").unwrap();
+            }
+            drop(SearchToolsService::new_manual_persisted(root.clone()).unwrap());
+            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+            let listing = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+            let service = SearchToolsService::new_synchronous(
+                root.clone(),
+                Some(Arc::clone(&listing)),
+                if event == "manual-index" {
+                    UpdateStrategy::Manual
+                } else {
+                    UpdateStrategy::WatchFiles
+                },
+                Arc::new(|_, _| Ok(ProjectChangeWatcher::accumulator_for_tests())),
+                HostActivationContext::library_none(),
+            )
+            .unwrap();
+            let before = sources(settled_snapshot(&service));
+            if event != "info-exclude" {
+                let mut index = repo.index().unwrap();
+                index.add_path(Path::new("Right.java")).unwrap();
+                index.write().unwrap();
+            } else {
+                let exclude = root.join(".git/info/exclude");
+                std::fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+                std::fs::write(exclude, "Right.java\n").unwrap();
+            }
+            // Exercise a settled event, not the timestamp-acquisition path.
+            // A listing owner can already have refreshed its receipt while the
+            // analyzer still needs the membership change applied.
+            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+            listing.files().unwrap();
+            if event == "manual-index" {
+                assert!(matches!(
+                    service.read_session().unwrap().as_ref().unwrap().watcher,
+                    SessionWatcher::Disabled
+                ));
+            } else {
+                queue_delta(
+                    &service,
+                    crate::ChangeDelta {
+                        revalidate_listing: true,
+                        ignore_input_changed: event == "info-exclude",
+                        ..Default::default()
+                    },
+                );
+            }
+            assert_eq!(
+                service.wait_for_update_paths_inputs(&[], None).unwrap().1,
+                IgnoreInputPreflight::Unchanged,
+                "fixture must isolate the listing-only {event} event"
+            );
+            service
+                .call_tool_value("update_paths", json!({"paths": []}))
+                .unwrap();
+            let actual = sources(settled_snapshot(&service));
+            let fresh = SearchToolsService::new_manual_ephemeral(root).unwrap();
+            let expected = sources(settled_snapshot(&fresh));
+            assert_ne!(
+                before, expected,
+                "fixture membership must change for {event}"
+            );
+            assert_eq!(actual, expected, "empty fence lost the {event} event");
+            assert_eq!(
+                service
+                    .read_session()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .snapshot_publications,
+                1,
+                "a listing-only {event} event must publish exactly once"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#13000: an omitted forced-index membership change must not be hidden by the named delta"
+    )]
+    fn update_paths_fence_keeps_unreported_index_membership_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let _environment =
+            crate::test_ignore_home::IsolatedIgnoreHome::in_dir(&temp.path().join("home"));
+        let root = temp.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("Left.java"), "class Left {}\n").unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        std::fs::write(root.join("Right.java"), "class Right {}\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "Right.java\n").unwrap();
+        // Bootstrap the cache's own ignore file before establishing the
+        // reusable receipt; otherwise its creation masks the index-only edit.
+        drop(SearchToolsService::new_manual_persisted(root.clone()).unwrap());
+        // Only this fixture's parent is traversed by the quiet-window helper.
+        // A reusable initial receipt prevents its racy fallback from masking
+        // the missing index dependency that this regression pins.
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let listing = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+        let service = SearchToolsService::new_synchronous(
+            root.clone(),
+            Some(Arc::clone(&listing)),
+            UpdateStrategy::Manual,
+            production_watcher_starter(),
+            HostActivationContext::library_none(),
+        )
+        .unwrap();
+        let before = sources(settled_snapshot(&service));
+        assert_eq!(before["sources"].as_array().unwrap().len(), 1, "{before}");
+        let walks = listing.walk_count();
+        listing.revalidate_symlink_omissions(&BTreeSet::new());
+        listing.files().unwrap();
+        assert_eq!(
+            listing.walk_count(),
+            walks,
+            "fixture must start with a reusable receipt"
+        );
+        // Staging explicitly admits an otherwise ignored path without editing
+        // the file or its ignore inputs. No watcher can supply it in this test.
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("Right.java")).unwrap();
+        index.write().unwrap();
+        std::fs::write(root.join("Left.java"), "class Left { void changed() {} }\n").unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": ["Left.java"]}))
+            .unwrap();
+        let actual = sources(settled_snapshot(&service));
+        assert_eq!(actual["sources"].as_array().unwrap().len(), 2, "{actual}");
+        let fresh = SearchToolsService::new_manual_ephemeral(root).unwrap();
+        assert_eq!(actual, sources(settled_snapshot(&fresh)));
+    }
+
+    #[test]
+    #[hardwon("#13000: explicit ignore edits must produce the same membership as a fresh build")]
+    fn update_paths_fence_ignore_families_equal_fresh_construction() {
+        for strategy in [UpdateStrategy::Manual, UpdateStrategy::WatchFiles] {
+            for ignore in [
+                ".gitignore",
+                ".bifrostignore",
+                ".git/info/exclude",
+                "nested/.gitignore",
+            ] {
+                let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+                git2::Repository::init(&root).unwrap();
+                std::fs::create_dir(root.join("nested")).unwrap();
+                let prefix = if ignore.starts_with("nested/") {
+                    "nested/"
+                } else {
+                    ""
+                };
+                let hidden = format!("{prefix}Right.java");
+                std::fs::write(root.join(&hidden), "class Right {}\n").unwrap();
+                std::fs::write(
+                    root.join(format!("{prefix}first.rb")),
+                    "class FirstLanguage\nend\n",
+                )
+                .unwrap();
+                std::fs::write(root.join(ignore), "Right.java\nfirst.rb\n").unwrap();
+                let service = SearchToolsService::new_ephemeral_with_strategy(
+                    root.clone(),
+                    strategy,
+                    HostActivationContext::library_none(),
+                )
+                .unwrap();
+                let rendered = |current: &SearchToolsService| {
+                    current
+                        .call_tool_value(
+                            "search_symbols",
+                            json!({"patterns": [".*"], "include_tests": true, "limit": 100}),
+                        )
+                        .unwrap()
+                };
+                settle_pack_warm(&service);
+                let initial = rendered(&service);
+                assert!(
+                    !initial.to_string().contains("FirstLanguage"),
+                    "{ignore}: {initial}"
+                );
+                for rules in [Some(""), Some("Right.java\nfirst.rb\n"), None] {
+                    match rules {
+                        Some(rules) => std::fs::write(root.join(ignore), rules).unwrap(),
+                        None => std::fs::remove_file(root.join(ignore)).unwrap(),
+                    }
+                    // The still-existing hidden file must not exempt its removal
+                    // from M3's membership comparison. Wait out the racy
+                    // timestamp window instead of backdating the tree: a
+                    // WatchFiles service captures ignore inputs concurrently,
+                    // and changing a watched directory's mtime during that
+                    // capture correctly refuses the update (#15080).
+                    std::thread::sleep(Duration::from_millis(2100));
+                    service
+                        .call_tool_value("update_paths", json!({"paths": [ignore, hidden]}))
+                        .unwrap();
+                    settle_pack_warm(&service);
+                    let actual = rendered(&service);
+                    let fresh = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+                    assert_eq!(actual, rendered(&fresh), "{strategy:?} {ignore} {rules:?}");
+                    assert_eq!(
+                        actual.to_string().contains("FirstLanguage"),
+                        rules != Some("Right.java\nfirst.rb\n"),
+                        "{actual}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#14310: default delegate capture admitted ignored overlay-only sources")]
+    fn workspace_overlay_capture_honors_custom_ignore_rules_and_errors() {
+        use brokk_bifrost_core::analyzer::project::{
+            IgnoreObservationError, IgnoreObservationOperation, OverlayProject, TestProject,
+        };
+
+        struct CustomProject {
+            base: TestProject,
+            fail: std::sync::atomic::AtomicBool,
+        }
+        impl Project for CustomProject {
+            fn root(&self) -> &Path {
+                self.base.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.base.analyzer_languages()
+            }
+            fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
+                self.base.all_files()
+            }
+            fn analyzable_files(&self, language: Language) -> io::Result<BTreeSet<ProjectFile>> {
+                self.analyzable_files_from(&self.all_files()?, language)
+            }
+            fn analyzable_files_from(
+                &self,
+                files: &BTreeSet<ProjectFile>,
+                language: Language,
+            ) -> io::Result<BTreeSet<ProjectFile>> {
+                let mut selected = BTreeSet::new();
+                for file in files {
+                    if file.language() == language && !self.is_bifrostignored(file.rel_path())? {
+                        selected.insert(file.clone());
+                    }
+                }
+                Ok(selected)
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                self.base.file_by_rel_path(path)
+            }
+            fn is_bifrostignored(&self, path: &Path) -> Result<bool, IgnoreObservationError> {
+                let ignored = path.starts_with("generated");
+                if ignored && self.fail.load(Ordering::Relaxed) {
+                    return Err(IgnoreObservationError::new(
+                        self.root().join(path),
+                        IgnoreObservationOperation::Matcher,
+                        io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "test ignore classification failure",
+                        ),
+                    ));
+                }
+                Ok(ignored)
+            }
+        }
+
+        let (_temp, root, _environment) = test_workspace("README", "overlay fixture\n");
+        let delegate = Arc::new(CustomProject {
+            base: TestProject::new(&root, Language::Java),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        });
+        let overlay = Arc::new(OverlayProject::new(delegate.clone()));
+        let visible = ProjectFile::new(&root, "Visible.java");
+        let ignored = ProjectFile::new(&root, "generated/Example.java");
+        assert!(overlay.set(visible.abs_path(), "class Included {}\n".into()));
+        assert!(overlay.set(ignored.abs_path(), "class Excluded {}\n".into()));
+        assert!(!visible.abs_path().exists());
+        assert!(!ignored.abs_path().exists());
+        let initial = overlay.all_files_with_ignore_observation().unwrap();
+        let initial_selection = initial
+            .selection
+            .into_observation(&initial.listing.0)
+            .unwrap();
+        assert!(initial_selection.selected.contains(&visible));
+        assert!(!initial_selection.selected.contains(&ignored));
+        assert!(
+            !overlay
+                .analyzable_files_from(&initial.listing.0, Language::Java)
+                .unwrap()
+                .contains(&ignored)
+        );
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            overlay.clone(),
+            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+        )
+        .unwrap();
+        assert!(workspace.analyzer().indexed_blob_oid(&ignored).is_none());
+        assert!(workspace.analyzer().indexed_blob_oid(&visible).is_some());
+
+        // Matching is complete at acquisition. A subsequent delegate failure
+        // cannot alter that observation or trigger a live reload at selection.
+        let captured = overlay.all_files_with_ignore_observation().unwrap();
+        delegate.fail.store(true, Ordering::Relaxed);
+        let selected = captured
+            .selection
+            .into_observation(&captured.listing.0)
+            .unwrap();
+        assert!(selected.selected.contains(&visible));
+        assert!(!selected.selected.contains(&ignored));
+        let failed = overlay.all_files_with_ignore_observation().unwrap();
+        let error = failed
+            .selection
+            .into_observation(&failed.listing.0)
+            .unwrap_err();
+        assert_eq!(error.operation, IgnoreObservationOperation::Matcher);
+        assert_eq!(error.cause.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.path, ignored.abs_path());
+    }
+
+    #[test]
+    #[hardwon(
+        "#14310: a default project capture rejected an unsaved overlay outside its own inventory"
+    )]
+    fn workspace_build_and_refresh_admit_unsaved_overlay_over_default_capture() {
+        let (_temp, root, _environment) = test_workspace("README", "overlay fixture\n");
+        let delegate = Arc::new(brokk_bifrost_core::analyzer::project::TestProject::new(
+            &root,
+            Language::Java,
+        ));
+        let overlay = Arc::new(brokk_bifrost_core::analyzer::project::OverlayProject::new(
+            delegate,
+        ));
+        let unsaved = ProjectFile::new(&root, "Unsaved.java");
+        assert!(overlay.set(unsaved.abs_path(), "class Before {}\n".into()));
+        assert!(!unsaved.abs_path().exists());
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            overlay.clone(),
+            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+        )
+        .unwrap();
+        let assert_declaration = |workspace: &WorkspaceAnalyzer, expected: &str| {
+            assert!(!workspace.has_update_failure());
+            assert!(
+                workspace
+                    .analyzer()
+                    .all_declarations()
+                    .any(|unit| unit.source() == &unsaved && unit.fq_name_str() == expected)
+            );
+        };
+        assert_declaration(&workspace, "Before");
+        assert!(overlay.set(unsaved.abs_path(), "class After {}\n".into()));
+        let refreshed = workspace.update_all();
+        assert_declaration(&refreshed, "After");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14310: update_paths rejected a literal Unix colon filename as a drive prefix")]
+    fn update_paths_fence_preserves_literal_unix_colon_filename() {
+        let (_temp, root, _environment) = test_workspace("seed.py", "def seed():\n    pass\n");
+        let path = "src/a:b.py";
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join(path), "def before():\n    pass\n").unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new(path)).unwrap();
+        index.write().unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let source = "def after():\n    pass\n";
+        std::fs::write(root.join(path), source).unwrap();
+        let expected = git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": [path]}))
+            .unwrap();
+        let guard = service.read_session().unwrap();
+        let session = guard.as_ref().unwrap();
+        assert_eq!(
+            session
+                .snapshot
+                .analyzer()
+                .indexed_blob_oid(&ProjectFile::new(&root, path)),
+            Some(expected)
+        );
+        assert_eq!(session.snapshot_publications, 1);
+    }
+
+    #[test]
+    #[hardwon("#14159: update_paths answered with whole-index metrics that cost O(repo)")]
+    fn update_paths_fence_reports_applied_scopes_only() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/Gone.java"), "class Gone {}\n").unwrap();
+        std::fs::write(root.join("src/Kept.java"), "class Kept {}\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let call = |paths: Value| {
+            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+            service.call_tool_value("update_paths", json!({ "paths": paths }))
+        };
+        // Names are normalized, sorted and deduplicated; no other field exists.
+        std::fs::write(root.join("Left.java"), "class Left { void a() {} }\n").unwrap();
+        assert_eq!(
+            call(json!(["./Left.java", "Left.java"])).unwrap(),
+            json!({"applied_paths": ["Left.java"]})
+        );
+        // A deleted name is kept as named.
+        std::fs::remove_file(root.join("src/Gone.java")).unwrap();
+        assert_eq!(
+            call(json!(["src/Gone.java"])).unwrap(),
+            json!({"applied_paths": ["src/Gone.java"]})
+        );
+        // A directory stays one scope; descendants are not enumerated.
+        assert_eq!(
+            call(json!(["src"])).unwrap(),
+            json!({"applied_paths": ["src"]})
+        );
+        // A call that changes nothing names nothing.
+        assert_eq!(call(json!([])).unwrap(), json!({"applied_paths": []}));
+    }
+
+    #[test]
+    fn update_paths_fence_rejects_malformed_paths_and_cancelled_success() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        for args in [
+            json!({}),
+            json!({"paths": "Left.java"}),
+            json!({"paths": [1]}),
+            json!({"paths": [""]}),
+            json!({"paths": ["../outside"]}),
+            json!({"paths": ["/outside"]}),
+        ] {
+            assert!(service.handle_update_paths(args, None).is_err());
+        }
+        #[cfg(windows)]
+        assert!(
+            service
+                .handle_update_paths(json!({"paths": ["C:\\outside"]}), None)
+                .is_err()
+        );
+        let cancelled = CancellationToken::default().with_timeout(Duration::ZERO);
+        assert!(
+            service
+                .handle_update_paths(json!({"paths": ["Left.java"]}), Some(&cancelled))
+                .is_err()
+        );
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        service
+            .handle_update_paths(json!({"paths": ["Left.java"]}), None)
+            .unwrap();
+        service
+            .handle_update_paths(json!({"paths": []}), None)
+            .unwrap();
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: an update_paths fence cancelled while it waited for the session write lock still rebuilt, published and warmed"
+    )]
+    fn update_paths_cancelled_while_waiting_for_the_write_lock_does_nothing() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let publications = |service: &SearchToolsService| {
+            service
+                .session
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .snapshot_publications
+        };
+        let before = publications(&service);
+        let cancellation = CancellationToken::default();
+        let guard = service.session.write().unwrap();
+        let (blocked_tx, blocked_rx) = std::sync::mpsc::channel();
+        let outcome = std::thread::scope(|scope| {
+            let update = scope.spawn(|| {
+                crate::scoped_project::SESSION_LOCK_BLOCKED_HOOK.with(|hook| {
+                    let cancellation = cancellation.clone();
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        cancellation.cancel();
+                        blocked_tx.send(()).unwrap();
+                    }));
+                });
+                std::fs::write(root.join("Left.java"), "class Left { int x; }\n").unwrap();
+                service.handle_update_paths(json!({"paths": ["Left.java"]}), Some(&cancellation))
+            });
+            blocked_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            drop(guard);
+            update.join().unwrap()
+        });
+        let error = outcome.expect_err("the fence was cancelled before it ran");
+        assert!(format!("{error:?}").contains("cancelled"), "{error:?}");
+        assert_eq!(publications(&service), before);
+    }
+
+    #[test]
+    #[hardwon("#13000: a live directory fence must update descendants with unchanged membership")]
+    fn update_paths_fence_updates_live_directory_contents() {
+        let (_temp, root, _environment) = test_workspace("unrelated.txt", "fixture");
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/Left.java"),
+            "class Left { void beforeLeft() {} }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/Right.java"),
+            "class Right { void beforeRight() {} }\n",
+        )
+        .unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        std::fs::write(
+            root.join("src/Left.java"),
+            "class Left { void afterLeft() {} }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/Right.java"),
+            "class Right { void afterRight() {} }\n",
+        )
+        .unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        service
+            .call_tool_value("update_paths", json!({"paths": ["src"]}))
+            .unwrap();
+        let fresh = SearchToolsService::new_manual_ephemeral(root).unwrap();
+        assert_eq!(
+            sources(settled_snapshot(&service)),
+            sources(settled_snapshot(&fresh))
+        );
+    }
+
+    #[test]
+    #[hardwon("#13000: directory refresh includes ignored configuration descendants")]
+    fn update_paths_fence_directory_includes_ignored_configuration() {
+        let (_temp, root, _environment) = test_workspace(".gitignore", "nested/.gitignore\n");
+        git2::Repository::init(&root).unwrap();
+        std::fs::create_dir(root.join("nested")).unwrap();
+        std::fs::write(root.join("nested/Left.java"), "class Left {}\n").unwrap();
+        std::fs::write(root.join("nested/Right.java"), "class Right {}\n").unwrap();
+        std::fs::write(root.join("nested/.gitignore"), "").unwrap();
+        assert!(
+            git2::Repository::open(&root)
+                .unwrap()
+                .status_should_ignore(Path::new("nested/.gitignore"))
+                .unwrap()
+        );
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        std::fs::write(root.join("nested/.gitignore"), "Right.java\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        service
+            .call_tool_value("update_paths", json!({"paths": ["nested"]}))
+            .unwrap();
+        let fresh = SearchToolsService::new_manual_ephemeral(root).unwrap();
+        assert_eq!(
+            sources(settled_snapshot(&service)),
+            sources(settled_snapshot(&fresh))
+        );
+    }
+
+    #[test]
+    #[hardwon("#13000: a deleted directory fence must retire ignored configuration descendants")]
+    fn update_paths_fence_deleted_directory_retires_ignored_configuration() {
+        let retained_config = |service: &SearchToolsService| {
+            let guard = service.read_session().unwrap();
+            let workspace = &guard.as_ref().unwrap().snapshot;
+            let index = workspace
+                .analyzer()
+                .workspace_fact_indexes()
+                .into_iter()
+                .find(|index| index.fact_index_language() == crate::analyzer::Language::Rust)
+                .expect("the fixture must retain a Rust fact index");
+            // The store's byte reader also returns empty bytes for retained
+            // absences. The selected path set owns presence; an empty file
+            // that is actually present must remain Some(empty bytes).
+            if !index
+                .retained_configuration_input_paths()
+                .unwrap()
+                .iter()
+                .any(|file| file.rel_path() == Path::new(".cargo/config.toml"))
+            {
+                return None;
+            }
+            let proof = index.definition_inventory_snapshots().unwrap();
+            let snapshot = proof
+                .snapshots()
+                .get(crate::analyzer::Language::Rust.config_label())
+                .unwrap();
+            workspace
+                .store()
+                .unwrap()
+                .selected_configuration_source(snapshot, ".cargo/config.toml")
+                .unwrap()
+        };
+        for has_listed_descendant in [false, true] {
+            let (_temp, root, _environment) =
+                test_workspace("lib.rs", "pub fn fence_target() {}\n");
+            git2::Repository::init(&root).unwrap();
+            std::fs::write(
+                root.join("Cargo.toml"),
+                "[package]\nname = \"fence\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n",
+            )
+            .unwrap();
+            std::fs::write(
+                root.join(".gitignore"),
+                if has_listed_descendant {
+                    ".cargo/config.toml\n"
+                } else {
+                    ".cargo/\n"
+                },
+            )
+            .unwrap();
+            std::fs::create_dir(root.join(".cargo")).unwrap();
+            let config = b"[build]\nrustflags = [\"--cfg\", \"fence_flag\"]\n";
+            std::fs::write(root.join(".cargo/config.toml"), config).unwrap();
+            if has_listed_descendant {
+                std::fs::write(root.join(".cargo/helper.rs"), "pub fn helper() {}\n").unwrap();
+            }
+            assert!(
+                git2::Repository::open(&root)
+                    .unwrap()
+                    .status_should_ignore(Path::new(".cargo/config.toml"))
+                    .unwrap()
+            );
+            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+            let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+            {
+                let guard = service.read_session().unwrap();
+                let paths: Vec<_> = guard
+                    .as_ref()
+                    .unwrap()
+                    .snapshot
+                    .analyzer()
+                    .workspace_fact_indexes()
+                    .into_iter()
+                    .flat_map(|index| index.retained_configuration_input_paths().unwrap())
+                    .collect();
+                for input in ["Cargo.toml", ".cargo/config.toml"] {
+                    assert!(paths.contains(&ProjectFile::new(&root, input)), "{paths:?}");
+                }
+            }
+            assert_eq!(
+                retained_config(&service).as_deref(),
+                Some(config.as_slice())
+            );
+            std::fs::remove_dir_all(root.join(".cargo")).unwrap();
+            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+            // The old snapshot still selects the configuration blob after disk deletion.
+            assert_eq!(
+                retained_config(&service).as_deref(),
+                Some(config.as_slice())
+            );
+            service
+                .call_tool_value("update_paths", json!({"paths": [".cargo"]}))
+                .unwrap();
+            let fresh = SearchToolsService::new_manual_ephemeral(root).unwrap();
+            assert_eq!(retained_config(&fresh), None);
+            assert_eq!(retained_config(&service), retained_config(&fresh));
+        }
+    }
+
+    #[test]
+    #[hardwon("#13000: deleting an unindexed document must not select a full directory refresh")]
+    fn update_paths_fence_unindexed_document_deletion_stays_incremental() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        git2::Repository::init(&root).unwrap();
+        std::fs::write(root.join(".gitignore"), "docs/notes.md\n").unwrap();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/notes.md"), "untracked notes\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let progress_generation = || {
+            service
+                .workspace_build_progress(service.workspace_generation())
+                .map(|progress| progress.generation)
+        };
+        let before = progress_generation();
+        let note = ProjectFile::new(&root, "docs/notes.md");
+        assert!(
+            !service
+                .read_session()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .analyzer()
+                .project()
+                .all_files()
+                .unwrap()
+                .contains(&note)
+        );
+        std::fs::remove_file(note.abs_path()).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        service
+            .call_tool_value("update_paths", json!({"paths": ["docs/notes.md"]}))
+            .unwrap();
+        assert_eq!(
+            progress_generation(),
+            before,
+            "an irrelevant deletion must not begin a full refresh"
+        );
+    }
+
+    #[test]
+    #[hardwon("#13095: ordinary edited-source fences must not reconstruct the prior path universe")]
+    fn update_paths_fence_known_source_edits_skip_prefix_inventory() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        std::fs::write(root.join("Right.java"), "class Right {}\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        std::fs::write(
+            root.join("Left.java"),
+            "class Left { void afterLeft() {} }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("Right.java"),
+            "class Right { void afterRight() {} }\n",
+        )
+        .unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        service
+            .call_tool_value(
+                "update_paths",
+                json!({"paths": ["Left.java", "Right.java"]}),
+            )
+            .unwrap();
+        assert_eq!(
+            service
+                .update_paths_prefix_universe_builds
+                .load(Ordering::Relaxed),
+            0
+        );
+        let actual = sources(settled_snapshot(&service));
+        assert!(actual.to_string().contains("afterLeft"), "{actual}");
+        assert!(actual.to_string().contains("afterRight"), "{actual}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#13095: a partial prior inventory must not certify a deleted-directory fence")]
+    fn update_paths_fence_refuses_partial_prior_inventory_for_deleted_directory() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        std::fs::create_dir(root.join("nested")).unwrap();
+        // A self-referential symlink loop yields a genuine unknown prior
+        // inventory (`UnreadableSymlink`) even when running as root.
+        std::os::unix::fs::symlink("Loop.java", root.join("nested/Loop.java")).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let inventory = service
+            .read_session()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .analyzer()
+            .indexed_source_files();
+        assert!(
+            !inventory.complete,
+            "an unreadable symlink loop must leave prior indexed membership incomplete"
+        );
+        assert!(
+            !inventory.incomplete_reasons.is_empty(),
+            "incomplete_reasons must record the hiding omission: {inventory:?}"
+        );
+        std::fs::remove_dir_all(root.join("nested")).unwrap();
+        let error = service
+            .call_tool_value("update_paths", json!({"paths": ["nested"]}))
+            .unwrap_err();
+        assert_eq!(error.code, SearchToolsServiceErrorCode::Internal);
+        assert!(
+            error.message.contains("indexed membership is incomplete"),
+            "{error:?}"
+        );
+        assert!(error.message.contains("`refresh`"), "{error:?}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#14589: a deterministic admission refusal forced a cold fallback for new-file and directory-delete diffs"
+    )]
+    fn update_paths_fence_known_admission_refusal_allows_new_file_and_dir_delete() {
+        use brokk_bifrost_core::analyzer::query_batch::{
+            KnownNonIndexedReason, SourceAdmissionRefusalCode,
+        };
+
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        std::fs::create_dir(root.join("nested")).unwrap();
+        let refused = format!("class Refused {{ int {} = 0; }}\n", "x".repeat(20_000));
+        std::fs::write(root.join("nested/Refused.java"), refused).unwrap();
+        std::fs::write(root.join("binary.py"), b"x = 1\0binary\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+
+        let inventory = service
+            .read_session()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .analyzer()
+            .indexed_source_files();
+        assert!(
+            inventory.complete,
+            "deterministic source-admission refusals must keep membership complete: {inventory:?}"
+        );
+        assert!(inventory.incomplete_reasons.is_empty(), "{inventory:?}");
+        assert!(
+            inventory.known_non_indexed.iter().any(|entry| {
+                entry.path() == Path::new("nested/Refused.java")
+                    && matches!(
+                        entry.reason(),
+                        KnownNonIndexedReason::SourceAdmissionRefused {
+                            code: SourceAdmissionRefusalCode::StructuralLine,
+                            ..
+                        }
+                    )
+            }),
+            "expected nested/Refused.java as StructuralLine refusal: {:?}",
+            inventory.known_non_indexed
+        );
+        assert!(
+            inventory.known_non_indexed.iter().any(|entry| {
+                entry.path() == Path::new("binary.py")
+                    && matches!(
+                        entry.reason(),
+                        KnownNonIndexedReason::SourceAdmissionRefused {
+                            code: SourceAdmissionRefusalCode::Binary,
+                            ..
+                        }
+                    )
+            }),
+            "expected binary.py as Binary refusal: {:?}",
+            inventory.known_non_indexed
+        );
+
+        std::fs::write(root.join("New.java"), "class NewFile {}\n").unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": ["New.java"]}))
+            .expect("adding a new file must succeed with known refusals present");
+
+        std::fs::remove_dir_all(root.join("nested")).unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": ["nested"]}))
+            .expect("deleting a directory holding only a known refusal must succeed");
+
+        let after = service
+            .read_session()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .analyzer()
+            .indexed_source_files();
+        assert!(after.complete, "{after:?}");
+        assert!(
+            !after
+                .known_non_indexed
+                .iter()
+                .any(|entry| entry.path() == Path::new("nested/Refused.java")),
+            "deleted refused source must be retired from known_non_indexed: {:?}",
+            after.known_non_indexed
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14646: a policy whose scope held an admission-refused source reported complete with no diagnostics"
+    )]
+    fn run_policy_reports_refused_source_in_scope_as_typed_coverage_gap() {
+        let policy_rqlp = r#"(policy :schema-version 1 :id "test.scope-gap" :name "Scope gap" :message "hit" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language rust (function :name "target")))))"#;
+        let workspace = |extra: &[(&str, &[u8])]| {
+            let (temp, root, environment) = test_workspace("lib.rs", "pub fn root_only() {}\n");
+            std::fs::create_dir(root.join("src")).unwrap();
+            std::fs::write(root.join("src/good.rs"), "pub fn target() {}\n").unwrap();
+            for (path, content) in extra {
+                std::fs::write(root.join(path), content).unwrap();
+            }
+            std::fs::write(root.join("policy.rqlp"), policy_rqlp).unwrap();
+            let repo = git2::Repository::init(&root).unwrap();
+            crate::test_git_support::commit_all_without_parent(
+                &repo,
+                "initial",
+                &git2::Signature::now("Bifrost Test", "test@example.com").unwrap(),
+            );
+            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+            let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+            (temp, root, environment, service)
+        };
+        let run = |service: &SearchToolsService, arguments: serde_json::Value| {
+            let result = service
+                .call_tool_value("run_policy", arguments.clone())
+                .unwrap_or_else(|error| panic!("{arguments}: {error:?}"));
+            (
+                result["report"]["runs"][0].clone(),
+                result["report"]["incremental"]["policies"][0].clone(),
+            )
+        };
+        let unit_run = json!({"policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-19"});
+        // A diff run reports its unit review, so it proves the units path.
+        let diff_run = json!({"policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-19", "diff_base": "HEAD"});
+        // The source-scoped run and the widened whole execution
+        // (`incremental: false`) must agree with the unit-coordinated runs.
+        let other_runs = [
+            json!({"sources": ["src"], "policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-19"}),
+            json!({"policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-19", "incremental": false}),
+        ];
+        let gaps = |run: &serde_json::Value| {
+            run["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|diagnostic| {
+                    diagnostic["code"]["code"] == json!("source_admission_refused")
+                })
+                .map(|diagnostic| diagnostic["message"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        // A refused Rust source (an overlong structural line) in scope is one
+        // gap naming that file, and the analyzed file's finding is kept. The
+        // refused Python source is outside the Rust policy's language scope.
+        let refused_rs = format!("pub fn big() {{ let {} = 0; }}\n", "x".repeat(20_000));
+        let refused_py = format!("def long_{}():\n    pass\n", "x".repeat(20_000));
+        let (_temp, root, _environment, service) = workspace(&[
+            ("src/refused.rs", refused_rs.as_bytes()),
+            ("src/refused.py", refused_py.as_bytes()),
+        ]);
+        let expected = vec![
+            "source admission refused src/refused.rs for an overlong structural line; it was not searched"
+                .to_owned(),
+        ];
+        // The full scan publishes units. After an edit, the diff run is sliced
+        // and reuses the unchanged file's unit, and it still reports the gap:
+        // the coordinator adds it on every run, and no unit stores it.
+        let (full, _) = run(&service, unit_run.clone());
+        std::fs::write(root.join("src/good.rs"), "pub fn target() {}\n// edited\n").unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": ["src/good.rs"]}))
+            .unwrap();
+        let (diff, review) = run(&service, diff_run);
+        assert_eq!(review["mode"], json!("sliced"), "{review}");
+        assert!(review["units_reused"].as_u64().unwrap() > 0, "{review}");
+        // A prefix-sliced set finishes through a whole-workspace continuation
+        // that reports the coverage itself; the unit coordinator must not
+        // report the same gap a second time.
+        std::fs::write(
+            root.join("prefix.rqlp"),
+            r#"(policy :schema-version 1 :id "test.scope-gap-prefix" :name "Scope gap prefix" :message "hit" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (intersect (enclosing-decl (language rust (function :name "target"))) (enclosing-decl (language rust (function)))))))"#,
+        )
+        .unwrap();
+        let (prefix, _) = run(
+            &service,
+            json!({"policy_files": ["prefix.rqlp"], "evaluation_date": "2026-11-19"}),
+        );
+        let prefix_gaps = prefix["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|diagnostic| diagnostic["code"]["code"] == json!("source_admission_refused"))
+            .map(|diagnostic| diagnostic["family_count"].as_u64().unwrap_or(1))
+            .sum::<u64>();
+        assert_eq!(prefix_gaps, 1, "{prefix}");
+        for run in [&full, &diff].into_iter().cloned().chain(
+            other_runs
+                .iter()
+                .map(|arguments| run(&service, arguments.clone()).0),
+        ) {
+            assert_eq!(run["completion"]["type"], json!("inconclusive"), "{run}");
+            assert_eq!(gaps(&run), expected, "{run}");
+            assert_eq!(run["findings"].as_array().unwrap().len(), 1, "{run}");
+        }
+
+        // The ignore test environment holds a process-wide lock until it is
+        // restored; release this fixture before opening the controls.
+        drop((service, _environment, _temp));
+
+        // A refused binary file is not source: membership, never a gap. With
+        // no refused source in scope the answer stays complete.
+        for extra in [
+            ("src/binary.rs", b"pub fn bin() {}\0binary\n".as_slice()),
+            ("src/notes.md", b"# Notes\n".as_slice()),
+        ] {
+            let (_temp, _root, _environment, service) = workspace(&[extra]);
+            for arguments in std::iter::once(&unit_run).chain(&other_runs) {
+                let (run, _) = run(&service, arguments.clone());
+                assert_eq!(
+                    run["completion"]["type"],
+                    json!("complete"),
+                    "{extra:?}: {run}"
+                );
+                assert_eq!(run["diagnostics"], json!([]), "{extra:?}: {run}");
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14646: refused-source gaps must follow a file becoming refused or admitted once reads are per file"
+    )]
+    fn run_policy_refused_source_gaps_follow_refusal_changes_across_reuse() {
+        let policy_rqlp = r#"(policy :schema-version 1 :id "test.scope-gap" :name "Scope gap" :message "hit" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language rust (function :name "target")))))"#;
+        let (_temp, root, _environment) = test_workspace("lib.rs", "pub fn root_only() {}\n");
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/good.rs"), "pub fn target() {}\n").unwrap();
+        std::fs::write(root.join("src/later.rs"), "pub fn later() {}\n").unwrap();
+        std::fs::write(root.join("policy.rqlp"), policy_rqlp).unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        crate::test_git_support::commit_all_without_parent(
+            &repo,
+            "initial",
+            &git2::Signature::now("Bifrost Test", "test@example.com").unwrap(),
+        );
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let gaps = |arguments: serde_json::Value| {
+            let result = service
+                .call_tool_value("run_policy", arguments.clone())
+                .unwrap_or_else(|error| panic!("{arguments}: {error:?}"));
+            let run = result["report"]["runs"][0].clone();
+            run["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|diagnostic| {
+                    diagnostic["code"]["code"] == json!("source_admission_refused")
+                })
+                .map(|diagnostic| diagnostic["message"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let modes = [
+            json!({"policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-20"}),
+            json!({"policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-20", "diff_base": "HEAD"}),
+            json!({"policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-20", "incremental": false}),
+        ];
+        // Warm every mode with no refusal, so later runs could reuse.
+        for arguments in &modes {
+            assert_eq!(gaps(arguments.clone()), Vec::<String>::new(), "{arguments}");
+        }
+        // An analyzed file becomes refused: every mode reports it.
+        std::fs::write(
+            root.join("src/later.rs"),
+            format!("pub fn later() {{ let {} = 0; }}\n", "x".repeat(20_000)),
+        )
+        .unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": ["src/later.rs"]}))
+            .unwrap();
+        let refused = vec![
+            "source admission refused src/later.rs for an overlong structural line; it was not searched"
+                .to_owned(),
+        ];
+        for arguments in &modes {
+            assert_eq!(gaps(arguments.clone()), refused, "{arguments}");
+        }
+        // The refused file is fixed and admitted again: no mode keeps the gap.
+        std::fs::write(
+            root.join("src/later.rs"),
+            "pub fn later() { let fixed = 0; }\n",
+        )
+        .unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": ["src/later.rs"]}))
+            .unwrap();
+        for arguments in &modes {
+            assert_eq!(gaps(arguments.clone()), Vec::<String>::new(), "{arguments}");
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14646: a scope document excluding an unrelated refused file narrowed a policy and dropped its embedded-template gap"
+    )]
+    fn run_policy_scope_document_excluding_unrelated_refusal_keeps_whole_evaluation() {
+        let policy_rqlp = r#"(policy :schema-version 1 :id "test.ts-match" :name "TS match" :message "hit" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language typescript (function :name "target")))))"#;
+        let (_temp, root, _environment) = test_workspace("app.ts", "export function target() {}\n");
+        std::fs::write(
+            root.join("Widget.vue"),
+            "<script lang=\"ts\">\nexport function target() {}\n</script>\n",
+        )
+        .unwrap();
+        std::fs::create_dir(root.join("gen")).unwrap();
+        std::fs::write(
+            root.join("gen/refused.py"),
+            format!("def long_{}():\n    pass\n", "x".repeat(20_000)),
+        )
+        .unwrap();
+        std::fs::write(root.join("policy.rqlp"), policy_rqlp).unwrap();
+        std::fs::write(
+            root.join("scope.json"),
+            json!({"schema_version": 1, "scopes": [{
+                "path": "gen",
+                "reason": "generated Python",
+                "exclude_roots": true,
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        // The excluded refused Python file is outside the TypeScript policy's
+        // seed scope, so the policy stays a whole evaluation and still names
+        // the embedded template no adapter reads. Narrowed to restricted seeds
+        // it would lose that report and claim complete.
+        let result = service
+            .call_tool_value(
+                "run_policy",
+                json!({"policy_files": ["policy.rqlp"], "scope_file": "scope.json", "evaluation_date": "2026-11-19", "incremental": false}),
+            )
+            .unwrap();
+        let run = &result["report"]["runs"][0];
+        assert_eq!(run["completion"]["type"], json!("inconclusive"), "{run}");
+        let codes = run["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|diagnostic| diagnostic["code"]["code"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(codes, vec![json!("missing_structural_adapter")], "{run}");
+        assert_eq!(run["findings"].as_array().unwrap().len(), 1, "{run}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#14646: excluding only a refused source restricted the seeds and dropped the admitted template's gap"
+    )]
+    fn run_policy_scope_document_excluding_own_refusal_keeps_admitted_template_gap() {
+        let policy_rqlp = r#"(policy :schema-version 1 :id "test.ruby-match" :name "Ruby match" :message "hit" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language ruby (function :name "target")))))"#;
+        let (_temp, root, _environment) = test_workspace("app.rb", "def target\nend\n");
+        std::fs::create_dir(root.join("views")).unwrap();
+        std::fs::write(root.join("views/show.erb"), "<% def target; end %>\n").unwrap();
+        std::fs::create_dir(root.join("gen")).unwrap();
+        std::fs::write(
+            root.join("gen/refused.rb"),
+            format!("def long_{}\nend\n", "x".repeat(20_000)),
+        )
+        .unwrap();
+        // A template the document excludes is outside the run, so it is not
+        // reported.
+        std::fs::write(root.join("gen/excluded.erb"), "<% def target; end %>\n").unwrap();
+        std::fs::write(root.join("policy.rqlp"), policy_rqlp).unwrap();
+        std::fs::write(
+            root.join("scope.json"),
+            json!({"schema_version": 1, "scopes": [{
+                "path": "gen",
+                "reason": "generated Ruby",
+                "exclude_roots": true,
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        {
+            let session = service.read_session().unwrap();
+            let refused = session
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .analyzer()
+                .known_refused_sources();
+            assert!(
+                refused
+                    .iter()
+                    .any(|(_, entry)| entry.path() == Path::new("gen/refused.rb")),
+                "the Ruby analyzer refuses the generated file: {refused:?}"
+            );
+        }
+        // The excluded refused file is in the Ruby policy's seed scope, so the
+        // policy runs on restricted seeds; the admitted template must still be
+        // named as unsearched, as a whole run names it.
+        let result = service
+            .call_tool_value(
+                "run_policy",
+                json!({"policy_files": ["policy.rqlp"], "scope_file": "scope.json", "evaluation_date": "2026-11-20", "incremental": false}),
+            )
+            .unwrap();
+        let run = &result["report"]["runs"][0];
+        assert_eq!(run["completion"]["type"], json!("inconclusive"), "{run}");
+        let diagnostics = run["diagnostics"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), 1, "{run}");
+        assert_eq!(
+            diagnostics[0]["code"]["code"],
+            json!("missing_structural_adapter"),
+            "{run}"
+        );
+        assert!(
+            diagnostics[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("views/show.erb"),
+            "{run}"
+        );
+        assert_eq!(run["findings"].as_array().unwrap().len(), 1, "{run}");
+    }
+
+    #[test]
+    #[hardwon("#14646: a refused C++ include fragment was scoped by its extension and gave no gap")]
+    fn run_policy_reports_refused_adopted_include_fragment_in_its_language_scope() {
+        let policy_rqlp = r#"(policy :schema-version 1 :id "test.fragment-gap" :name "Fragment gap" :message "hit" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language cpp (function :name "target")))))"#;
+        let (_temp, root, _environment) = test_workspace(
+            "main.cpp",
+            "#include \"frag.inc\"\nint target() { return 0; }\n",
+        );
+        std::fs::write(
+            root.join("frag.inc"),
+            format!(
+                "int big() {{ int {} = 0; return 0; }}\n",
+                "x".repeat(20_000)
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join("policy.rqlp"), policy_rqlp).unwrap();
+        // An occurrence seed selects analyzed files by extension, so it would
+        // not have searched an adopted fragment either: no gap for it.
+        std::fs::write(
+            root.join("occurrences.rqlp"),
+            r#"(policy :schema-version 1 :id "test.fragment-occurrences" :name "Fragment occurrences" :message "hit" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language cpp (occurrences :role [value_reference])))))"#,
+        )
+        .unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        {
+            let session = service.read_session().unwrap();
+            let refused = session
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .analyzer()
+                .known_refused_sources();
+            assert!(
+                refused.iter().any(
+                    |(language, entry)| *language == crate::analyzer::Language::Cpp
+                        && entry.path() == Path::new("frag.inc")
+                ),
+                "the C++ analyzer adopts and refuses the fragment: {refused:?}"
+            );
+        }
+        // The fragment has no C++ extension, but the C++ analyzer owns it, so
+        // a C++ seed would have scanned it.
+        for arguments in [
+            json!({"policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-19"}),
+            json!({"policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-19", "incremental": false}),
+        ] {
+            let result = service
+                .call_tool_value("run_policy", arguments.clone())
+                .unwrap();
+            let run = &result["report"]["runs"][0];
+            assert_eq!(
+                run["completion"]["type"],
+                json!("inconclusive"),
+                "{arguments}: {run}"
+            );
+            assert!(
+                run["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|diagnostic| {
+                        diagnostic["code"]["code"] == json!("source_admission_refused")
+                            && diagnostic["message"].as_str().unwrap().contains("frag.inc")
+                    }),
+                "{arguments}: {run}"
+            );
+        }
+        let result = service
+            .call_tool_value(
+                "run_policy",
+                json!({"policy_files": ["occurrences.rqlp"], "evaluation_date": "2026-11-19", "incremental": false}),
+            )
+            .unwrap();
+        let run = &result["report"]["runs"][0];
+        assert!(
+            !run["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| {
+                    diagnostic["code"]["code"] == json!("source_admission_refused")
+                }),
+            "{run}"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14646: a configuration-code absence whose code input reached a refused source published a definite absence"
+    )]
+    fn run_policy_withholds_absence_rows_when_code_input_reaches_refused_source() {
+        let policy_rqlp = r#"(policy :schema-version 1 :id "test.absence-gap" :name "Absence gap" :message "hit" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (correlate :relation (configuration-code :match same-project :absence true) :code (where "src/**/*.cs" (language csharp (call :callee (name "AddHeader")))) :configuration (configuration-absence :format xml :node-kind member :role xml_attribute :key "name" :value "X-Frame-Options" (where "Web.config" (configuration-facts :format xml :node-kind document)))))))"#;
+        let (_temp, root, _environment) = test_workspace(
+            "Web.config",
+            "<configuration>\n  <system.webServer>\n    <httpProtocol>\n      <customHeaders />\n    </httpProtocol>\n  </system.webServer>\n</configuration>\n",
+        );
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/Control.cs"),
+            "class Control\n{\n    void Probe() { }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("policy.rqlp"), policy_rqlp).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let arguments = json!({"policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-19", "incremental": false});
+        // Control: with every C# source analyzed, the absence is a finding.
+        let control = service
+            .call_tool_value("run_policy", arguments.clone())
+            .unwrap();
+        let control = &control["report"]["runs"][0];
+        assert_eq!(
+            control["findings"].as_array().unwrap().len(),
+            1,
+            "{control}"
+        );
+
+        // A refused C# source in the code input's scope could hold the header
+        // write that answers the absence, so the absence is undecided.
+        std::fs::write(
+            root.join("src/Headers.cs"),
+            format!(
+                "class Headers {{ void Set(System.Web.HttpResponse r) {{ r.AddHeader(\"X-Frame-Options\", \"DENY\"); var {} = 0; }} }}\n",
+                "x".repeat(20_000)
+            ),
+        )
+        .unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": ["src/Headers.cs"]}))
+            .unwrap();
+        let result = service.call_tool_value("run_policy", arguments).unwrap();
+        let run = &result["report"]["runs"][0];
+        assert_eq!(run["completion"]["type"], json!("inconclusive"), "{run}");
+        assert_eq!(run["findings"], json!([]), "{run}");
+        assert!(
+            run["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|diagnostic| {
+                    diagnostic["code"]["code"] == json!("source_admission_refused")
+                        && diagnostic["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("src/Headers.cs")
+                }),
+            "{run}"
+        );
+    }
+
+    #[test]
+    #[hardwon("#15246: a refused exclusion file discarded definite findings in another file")]
+    fn run_policy_keeps_other_files_when_exclusion_reaches_refused_source() {
+        let policy_rqlp = r#"(policy :schema-version 1 :id "test.except-gap" :name "Except gap" :message "hit" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (except (language rust (function :name "target")) (language rust (function :name "skip"))))))"#;
+        let (_temp, root, _environment) = test_workspace("lib.rs", "pub fn root_only() {}\n");
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/good.rs"), "pub fn target() {}\n").unwrap();
+        std::fs::write(
+            root.join("src/refused.rs"),
+            format!(
+                "pub fn target() {{}}\npub fn skip() {{ let {} = 0; }}\n",
+                "x".repeat(20_000)
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join("policy.rqlp"), policy_rqlp).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        // The exclusion operand has no answer for src/refused.rs. Both
+        // execution paths still certify the difference in src/good.rs.
+        for arguments in [
+            json!({"policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-19"}),
+            json!({"policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-19", "incremental": false}),
+        ] {
+            let result = service
+                .call_tool_value("run_policy", arguments.clone())
+                .unwrap();
+            let run = &result["report"]["runs"][0];
+            assert_eq!(
+                run["completion"]["type"],
+                json!("inconclusive"),
+                "{arguments}: {run}"
+            );
+            let findings = run["findings"].as_array().unwrap();
+            assert_eq!(findings.len(), 1, "{arguments}: {run}");
+            assert_eq!(
+                findings[0]["primary"]["path"], "src/good.rs",
+                "{arguments}: {run}"
+            );
+            assert!(
+                run["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|diagnostic| diagnostic["code"]["code"]
+                        == json!("source_admission_refused")),
+                "{arguments}: {run}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14646: a scope-document evaluation dropped admitted refused-source gaps and reported excluded ones"
+    )]
+    fn run_policy_scope_document_admits_and_excludes_refused_source_gaps() {
+        let policy_rqlp = r#"(policy :schema-version 1 :id "test.scope-gap" :name "Scope gap" :message "hit" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language rust (function :name "target")))))"#;
+        let refused_rs = format!("pub fn big() {{ let {} = 0; }}\n", "x".repeat(20_000));
+        let run = |files: &[(&str, &str)], excluded_root: &str| {
+            let (temp, root, environment) = test_workspace("lib.rs", "pub fn root_only() {}\n");
+            for (path, content) in files {
+                let path = root.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, content).unwrap();
+            }
+            std::fs::write(root.join("policy.rqlp"), policy_rqlp).unwrap();
+            std::fs::write(
+                root.join("scope.json"),
+                json!({"schema_version": 1, "scopes": [{
+                    "path": excluded_root,
+                    "reason": "excluded root",
+                    "exclude_roots": true,
+                }]})
+                .to_string(),
+            )
+            .unwrap();
+            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+            let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+            let result = service
+                .call_tool_value(
+                    "run_policy",
+                    json!({"policy_files": ["policy.rqlp"], "scope_file": "scope.json", "evaluation_date": "2026-11-19"}),
+                )
+                .unwrap();
+            drop((temp, environment));
+            (
+                result["report"]["runs"][0].clone(),
+                result["report"]["scope"][0].clone(),
+            )
+        };
+
+        // The document excludes an analyzed file, so the policy is evaluated
+        // with restricted seeds; the refused source it still admits is a gap.
+        let (admitted, _) = run(
+            &[
+                ("src/good.rs", "pub fn target() {}\n"),
+                ("vendor/lib.rs", "pub fn target() {}\n"),
+                ("src/refused.rs", &refused_rs),
+            ],
+            "vendor",
+        );
+        assert_eq!(
+            admitted["completion"]["type"],
+            json!("inconclusive"),
+            "{admitted}"
+        );
+        let gaps = admitted["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|diagnostic| diagnostic["code"]["code"] == json!("source_admission_refused"))
+            .map(|diagnostic| diagnostic["message"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            gaps,
+            vec![json!(
+                "source admission refused src/refused.rs for an overlong structural line; it was not searched"
+            )],
+            "{admitted}"
+        );
+
+        // The document excludes only the refused source: nothing in scope was
+        // left unsearched.
+        let (excluded, audit) = run(
+            &[
+                ("src/good.rs", "pub fn target() {}\n"),
+                ("gen/refused.rs", &refused_rs),
+            ],
+            "gen",
+        );
+        assert_eq!(
+            excluded["completion"]["type"],
+            json!("complete"),
+            "{excluded}"
+        );
+        assert_eq!(excluded["diagnostics"], json!([]), "{excluded}");
+        // The audit records the exclusion: it removed a root in the policy's
+        // scope and changed what the run had to report.
+        assert_eq!(audit["applied"], json!(true), "{audit}");
+        assert_eq!(audit["excluded_root_files"], json!(1), "{audit}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#14589: an unindexed file type diff fell back cold when the workspace held a refused fixture"
+    )]
+    fn update_paths_fence_unindexed_file_type_with_refused_fixture_stays_incremental() {
+        let (_temp, root, environment) = test_workspace("lib.rs", "pub fn ok() {}\n");
+        std::fs::create_dir(root.join("fixtures")).unwrap();
+        let refused_py = format!("VALUE = \"{}\"\n", "a".repeat(20_000));
+        std::fs::write(root.join("fixtures/refused.py"), refused_py).unwrap();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/guide.md"), "# Guide\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+
+        std::fs::write(root.join("docs/new.md"), "# New\n").unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": ["docs/new.md"]}))
+            .expect("adding .md must succeed with refused .py fixture");
+
+        std::fs::write(root.join("docs/guide.md"), "# Updated\n").unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": ["docs/guide.md"]}))
+            .expect("editing .md must succeed with refused .py fixture");
+
+        std::fs::remove_file(root.join("docs/guide.md")).unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": ["docs/guide.md"]}))
+            .expect("deleting .md must succeed with refused .py fixture");
+
+        drop(service);
+        drop(environment);
+
+        #[cfg(unix)]
+        {
+            let (_temp2, root2, _env2) = test_workspace("lib.rs", "pub fn ok() {}\n");
+            std::fs::create_dir(root2.join("docs")).unwrap();
+            std::fs::write(root2.join("docs/guide.md"), "# Guide\n").unwrap();
+            std::os::unix::fs::symlink("loop.txt", root2.join("docs/loop.txt")).unwrap();
+            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root2);
+            let service2 = SearchToolsService::new_manual_ephemeral(root2.clone()).unwrap();
+            std::fs::remove_dir_all(root2.join("docs")).unwrap();
+            let err = service2
+                .call_tool_value("update_paths", json!({"paths": ["docs"]}))
+                .unwrap_err();
+            assert_eq!(err.code, SearchToolsServiceErrorCode::Internal);
+            assert!(
+                err.message.contains("indexed membership is incomplete"),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_paths_fence_non_hiding_listing_omission_vs_hiding_source_path() {
+        use brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason;
+        use brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedReason;
+
+        // Non-hiding file symlink at a non-source path is known non-indexed.
+        // Note: the dangling non-source symlink case stays disabled until
+        // #14521 S2 (WorkspaceFileOmissionReason::DanglingSymlink) is on master.
+        let (_temp, root, environment) = test_workspace("lib.rs", "pub fn ok() {}\n");
+        std::fs::write(root.join("target.txt"), "plain notes\n").unwrap();
+        std::os::unix::fs::symlink(root.join("target.txt"), root.join("notes.txt")).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let inventory = service
+            .read_session()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .analyzer()
+            .indexed_source_files();
+        assert!(inventory.complete, "{inventory:?}");
+        assert!(
+            inventory.known_non_indexed.iter().any(|entry| {
+                entry.path() == Path::new("notes.txt")
+                    && entry.reason()
+                        == &KnownNonIndexedReason::ListingOmission(
+                            WorkspaceFileOmissionReason::Symlink,
+                        )
+            }),
+            "expected non-hiding Symlink omission in known_non_indexed: {:?}",
+            inventory.known_non_indexed
+        );
+        std::fs::write(root.join("new.rs"), "pub fn added() {}\n").unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": ["new.rs"]}))
+            .expect("non-hiding listing omission must allow new-file update");
+
+        drop(service);
+        drop(environment);
+
+        // Paired control: same Symlink omission at `foo.js` in a Rust-only
+        // workspace hides a workspace source under omission_hides_workspace_source.
+        let (_temp2, root2, _env2) = test_workspace("lib.rs", "pub fn ok() {}\n");
+        std::fs::write(root2.join("target.txt"), "export const x = 1;\n").unwrap();
+        std::os::unix::fs::symlink(root2.join("target.txt"), root2.join("foo.js")).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root2);
+        let service2 = SearchToolsService::new_manual_ephemeral(root2.clone()).unwrap();
+        let inventory2 = service2
+            .read_session()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .analyzer()
+            .indexed_source_files();
+        assert!(
+            !inventory2.complete,
+            "foo.js symlink in a Rust-only workspace must keep workspace membership incomplete"
+        );
+        assert!(!inventory2.incomplete_reasons.is_empty(), "{inventory2:?}");
+        assert!(
+            !inventory2
+                .known_non_indexed
+                .iter()
+                .any(|entry| entry.path() == Path::new("foo.js")),
+            "hiding omission must not appear in known_non_indexed: {:?}",
+            inventory2.known_non_indexed
+        );
+        std::fs::write(root2.join("new.rs"), "pub fn added() {}\n").unwrap();
+        let err = service2
+            .call_tool_value("update_paths", json!({"paths": ["new.rs"]}))
+            .unwrap_err();
+        assert_eq!(err.code, SearchToolsServiceErrorCode::Internal);
+        assert!(
+            err.message.contains("indexed membership is incomplete"),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14589: a deterministic refusal in one language delegate poisoned new-file diffs in sibling delegates"
+    )]
+    fn multi_analyzer_known_omission_in_one_delegate_does_not_poison_sibling() {
+        let (_temp, root, environment) = test_workspace("lib.rs", "pub fn root_fn() {}\n");
+        std::fs::create_dir(root.join("fixtures")).unwrap();
+        let refused_py = format!("DATA = \"{}\"\n", "z".repeat(20_000));
+        std::fs::write(root.join("fixtures/refused.py"), refused_py).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+
+        let inventory = service
+            .read_session()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .analyzer()
+            .indexed_source_files();
+        assert!(inventory.complete, "{inventory:?}");
+        std::fs::write(root.join("new.rs"), "pub fn sibling_added() {}\n").unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": ["new.rs"]}))
+            .expect("refused .py must not poison adding a new .rs file");
+
+        drop(service);
+        drop(environment);
+
+        #[cfg(unix)]
+        {
+            let (_temp2, root2, _env2) = test_workspace("lib.rs", "pub fn root_fn() {}\n");
+            std::fs::create_dir(root2.join("fixtures")).unwrap();
+            std::fs::write(root2.join("fixtures/ok.py"), "def ok():\n    return 1\n").unwrap();
+            std::os::unix::fs::symlink("hidden.py", root2.join("fixtures/hidden.py")).unwrap();
+            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root2);
+            let service2 = SearchToolsService::new_manual_ephemeral(root2.clone()).unwrap();
+            let inventory2 = service2
+                .read_session()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .analyzer()
+                .indexed_source_files();
+            assert!(
+                !inventory2.complete,
+                "genuine unknown in Python delegate must poison workspace membership"
+            );
+            std::fs::write(root2.join("new.rs"), "pub fn sibling_added() {}\n").unwrap();
+            let err = service2
+                .call_tool_value("update_paths", json!({"paths": ["new.rs"]}))
+                .unwrap_err();
+            assert_eq!(err.code, SearchToolsServiceErrorCode::Internal);
+            assert!(
+                err.message.contains("indexed membership is incomplete"),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_policy_refused_source_does_not_poison_membership() {
+        // The refused source's policy coverage gap is tracked in #14646.
+        use brokk_bifrost_core::analyzer::query_batch::{
+            KnownNonIndexedReason, SourceAdmissionRefusalCode,
+        };
+
+        let policy_rqlp = r#"(policy :schema-version 1 :id "test.scope-gap" :name "Scope gap" :message "hit" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language rust (function :name "target")))))"#;
+
+        // 1. Refused Rust source (StructuralLine) in scope: membership fence
+        // passes (no stale-source refusal), while the refused file stays in
+        // known_non_indexed (never indexed in rows).
+        let (_temp, root, environment) = test_workspace("lib.rs", "pub fn root_only() {}\n");
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/good.rs"), "pub fn target() {}\n").unwrap();
+        let refused_rs = format!("pub fn big() {{ let {} = 0; }}\n", "x".repeat(20_000));
+        std::fs::write(root.join("src/refused.rs"), refused_rs).unwrap();
+        std::fs::write(root.join("policy.rqlp"), policy_rqlp).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        {
+            let inventory = service
+                .read_session()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .analyzer()
+                .indexed_source_files();
+            assert!(inventory.complete, "{inventory:?}");
+            assert!(
+                !inventory
+                    .rows
+                    .iter()
+                    .any(|file| file.rel_path() == Path::new("src/refused.rs")),
+                "refused source must not appear in indexed rows: {:?}",
+                inventory.rows
+            );
+            assert!(
+                inventory.known_non_indexed.iter().any(|entry| {
+                    entry.path() == Path::new("src/refused.rs")
+                        && matches!(
+                            entry.reason(),
+                            KnownNonIndexedReason::SourceAdmissionRefused {
+                                code: SourceAdmissionRefusalCode::StructuralLine,
+                                ..
+                            }
+                        )
+                }),
+                "refused source must appear in known_non_indexed: {:?}",
+                inventory.known_non_indexed
+            );
+        }
+        let refused_result = service
+            .call_tool_value(
+                "run_policy",
+                json!({"sources": ["src"], "policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-19"}),
+            )
+            .expect("scoped policy membership fence must accept known refused source");
+        assert!(
+            refused_result["report"]["runs"][0].is_object(),
+            "expected policy run in report: {refused_result}"
+        );
+
+        // Adding an unfenced .rs file in scope still triggers stale-source refusal.
+        std::fs::write(root.join("src/extra.rs"), "pub fn extra() {}\n").unwrap();
+        let stale_err = service
+            .call_tool_value(
+                "run_policy",
+                json!({"sources": ["src"], "policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-19"}),
+            )
+            .unwrap_err();
+        assert!(
+            stale_err
+                .message
+                .contains("source membership differs from resident snapshot"),
+            "{stale_err:?}"
+        );
+
+        drop(service);
+        drop(environment);
+
+        // 2. Refused Binary .rs in scope: membership fence passes, while the
+        // binary file stays in known_non_indexed (never indexed in rows).
+        let (_temp_bin, root_bin, env_bin) = test_workspace("lib.rs", "pub fn root_only() {}\n");
+        std::fs::create_dir(root_bin.join("src")).unwrap();
+        std::fs::write(root_bin.join("src/good.rs"), "pub fn target() {}\n").unwrap();
+        std::fs::write(root_bin.join("src/binary.rs"), b"pub fn bin() {}\0binary\n").unwrap();
+        std::fs::write(root_bin.join("policy.rqlp"), policy_rqlp).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root_bin);
+        let service_bin = SearchToolsService::new_manual_ephemeral(root_bin.clone()).unwrap();
+        {
+            let inventory = service_bin
+                .read_session()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .analyzer()
+                .indexed_source_files();
+            assert!(inventory.complete, "{inventory:?}");
+            assert!(
+                inventory.known_non_indexed.iter().any(|entry| {
+                    entry.path() == Path::new("src/binary.rs")
+                        && matches!(
+                            entry.reason(),
+                            KnownNonIndexedReason::SourceAdmissionRefused {
+                                code: SourceAdmissionRefusalCode::Binary,
+                                ..
+                            }
+                        )
+                }),
+                "refused binary must appear in known_non_indexed: {:?}",
+                inventory.known_non_indexed
+            );
+        }
+        let bin_result = service_bin
+            .call_tool_value(
+                "run_policy",
+                json!({"sources": ["src"], "policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-19"}),
+            )
+            .expect("scoped policy membership fence must accept known binary refusal");
+        assert!(
+            bin_result["report"]["runs"][0].is_object(),
+            "expected policy run in report: {bin_result}"
+        );
+
+        drop(service_bin);
+        drop(env_bin);
+
+        // 3. Unindexed .md in scope: membership fence passes and reports Complete with no gap.
+        let (_temp_md, root_md, _env_md) = test_workspace("lib.rs", "pub fn root_only() {}\n");
+        std::fs::create_dir(root_md.join("src")).unwrap();
+        std::fs::write(root_md.join("src/good.rs"), "pub fn target() {}\n").unwrap();
+        std::fs::write(root_md.join("src/notes.md"), "# Notes\n").unwrap();
+        std::fs::write(root_md.join("policy.rqlp"), policy_rqlp).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root_md);
+        let service_md = SearchToolsService::new_manual_ephemeral(root_md.clone()).unwrap();
+        let md_result = service_md
+            .call_tool_value(
+                "run_policy",
+                json!({"sources": ["src"], "policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-19"}),
+            )
+            .expect("scoped policy membership fence must accept .md in scope");
+        assert_eq!(
+            md_result["report"]["runs"][0]["completion"]["type"],
+            json!("complete"),
+            "an .md in scope must report no coverage gap: {md_result}"
+        );
+        assert_eq!(
+            md_result["report"]["runs"][0]["diagnostics"],
+            json!([]),
+            "an .md in scope must report no diagnostics: {md_result}"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#15114: scoped run_policy must fail closed as inconclusive when a non-binary refused source is in scope"
+    )]
+    fn scoped_policy_refused_source_reports_inconclusive_partial_discovery() {
+        let policy_rqlp = r#"(policy :schema-version 1 :id "test.scope-gap" :name "Scope gap" :message "hit" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language rust (function :name "target")))))"#;
+        let refused_rs = format!("pub fn big() {{ let {} = 0; }}\n", "x".repeat(20_000));
+
+        // 1. In-scope good.rs (0 findings) + refused.rs (StructuralLine):
+        // must report inconclusive + partial_discovery + source_admission_refused.
+        let (_temp, root, env) = test_workspace("lib.rs", "pub fn root_only() {}\n");
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/good.rs"), "pub fn clean() {}\n").unwrap();
+        std::fs::write(root.join("src/refused.rs"), &refused_rs).unwrap();
+        std::fs::write(root.join("policy.rqlp"), policy_rqlp).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let result = service
+            .call_tool_value(
+                "run_policy",
+                json!({"sources": ["src"], "policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-19"}),
+            )
+            .expect("scoped run_policy with refused source must succeed with inconclusive report");
+        let run = &result["report"]["runs"][0];
+        assert_eq!(
+            run["completion"]["type"],
+            json!("inconclusive"),
+            "expected inconclusive completion: {result}"
+        );
+        assert!(
+            run["completion"]["reasons"]
+                .as_array()
+                .is_some_and(|reasons| reasons.contains(&json!("partial_discovery"))),
+            "expected partial_discovery reason: {result}"
+        );
+        assert!(
+            run["diagnostics"].as_array().is_some_and(|diags| {
+                diags.iter().any(|diag| {
+                    diag["code"]["code"] == json!("source_admission_refused")
+                        && diag["message"]
+                            .as_str()
+                            .is_some_and(|msg| msg.contains("src/refused.rs"))
+                })
+            }),
+            "expected source_admission_refused diagnostic naming src/refused.rs: {result}"
+        );
+        assert_eq!(run["findings"], json!([]), "expected no findings: {result}");
+        assert_eq!(
+            result["status"],
+            json!("inconclusive"),
+            "expected inconclusive report status: {result}"
+        );
+        drop(service);
+        drop(env);
+
+        // 2. Refused-only selections: both directory ("src") and direct file ("src/refused.rs").
+        let (_temp_only, root_only, env_only) = test_workspace("lib.rs", "pub fn root_only() {}\n");
+        std::fs::create_dir(root_only.join("src")).unwrap();
+        std::fs::write(root_only.join("src/refused.rs"), &refused_rs).unwrap();
+        std::fs::write(root_only.join("policy.rqlp"), policy_rqlp).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root_only);
+        let service_only = SearchToolsService::new_manual_ephemeral(root_only.clone()).unwrap();
+        for selector in ["src", "src/refused.rs"] {
+            let result = service_only
+                .call_tool_value(
+                    "run_policy",
+                    json!({"sources": [selector], "policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-19"}),
+                )
+                .unwrap_or_else(|err| {
+                    panic!("refused-only selection {selector:?} should return inconclusive report, got {err:?}")
+                });
+            let run = &result["report"]["runs"][0];
+            assert_eq!(
+                run["completion"]["type"],
+                json!("inconclusive"),
+                "selector {selector:?}: {result}"
+            );
+            assert!(
+                run["completion"]["reasons"]
+                    .as_array()
+                    .is_some_and(|reasons| reasons.contains(&json!("partial_discovery"))),
+                "selector {selector:?}: {result}"
+            );
+            assert!(
+                run["diagnostics"].as_array().is_some_and(|diags| {
+                    diags.iter().any(|diag| {
+                        diag["code"]["code"] == json!("source_admission_refused")
+                            && diag["message"]
+                                .as_str()
+                                .is_some_and(|msg| msg.contains("src/refused.rs"))
+                    })
+                }),
+                "selector {selector:?}: {result}"
+            );
+            assert_eq!(
+                result["status"],
+                json!("inconclusive"),
+                "selector {selector:?}: {result}"
+            );
+        }
+        drop(service_only);
+        drop(env_only);
+
+        // 3. Outside-scope control: other/refused.rs outside src/ must not affect sources: ["src"].
+        let (_temp_out, root_out, env_out) = test_workspace("lib.rs", "pub fn root_only() {}\n");
+        std::fs::create_dir(root_out.join("src")).unwrap();
+        std::fs::create_dir(root_out.join("other")).unwrap();
+        std::fs::write(root_out.join("src/good.rs"), "pub fn clean() {}\n").unwrap();
+        std::fs::write(root_out.join("other/refused.rs"), &refused_rs).unwrap();
+        std::fs::write(root_out.join("policy.rqlp"), policy_rqlp).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root_out);
+        let service_out = SearchToolsService::new_manual_ephemeral(root_out.clone()).unwrap();
+        let out_result = service_out
+            .call_tool_value(
+                "run_policy",
+                json!({"sources": ["src"], "policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-19"}),
+            )
+            .expect("outside-scope refused source must not fail scoped run_policy");
+        assert_eq!(
+            out_result["report"]["runs"][0]["completion"]["type"],
+            json!("complete"),
+            "outside-scope refused source must stay complete: {out_result}"
+        );
+        assert_eq!(
+            out_result["report"]["runs"][0]["diagnostics"],
+            json!([]),
+            "outside-scope refused source must emit no diagnostics: {out_result}"
+        );
+        drop(service_out);
+        drop(env_out);
+
+        // 4. Binary refusal control: src/binary.rs inside sources: ["src"] stays complete.
+        let (_temp_bin, root_bin, env_bin) = test_workspace("lib.rs", "pub fn root_only() {}\n");
+        std::fs::create_dir(root_bin.join("src")).unwrap();
+        std::fs::write(root_bin.join("src/good.rs"), "pub fn clean() {}\n").unwrap();
+        std::fs::write(root_bin.join("src/binary.rs"), b"pub fn bin() {}\0binary\n").unwrap();
+        std::fs::write(root_bin.join("policy.rqlp"), policy_rqlp).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root_bin);
+        let service_bin = SearchToolsService::new_manual_ephemeral(root_bin.clone()).unwrap();
+        let bin_result = service_bin
+            .call_tool_value(
+                "run_policy",
+                json!({"sources": ["src"], "policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-19"}),
+            )
+            .expect("binary refusal inside scope must succeed");
+        assert_eq!(
+            bin_result["report"]["runs"][0]["completion"]["type"],
+            json!("complete"),
+            "binary refusal inside scope must stay complete: {bin_result}"
+        );
+        assert_eq!(
+            bin_result["report"]["runs"][0]["diagnostics"],
+            json!([]),
+            "binary refusal inside scope must emit no diagnostics: {bin_result}"
+        );
+        drop(service_bin);
+        drop(env_bin);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#15114: Unix literal backslash in a refused filename must not be rewritten to a slash in sources roster"
+    )]
+    fn scoped_policy_unix_literal_backslash_refused_source_preserves_native_path() {
+        // Same Unix backslash-normalization class as #15071.
+        let policy_rqlp = r#"(policy :schema-version 1 :id "test.scope-backslash" :name "Scope backslash" :message "hit" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language rust (function :name "target")))))"#;
+        let refused_rs = format!("pub fn big() {{ let {} = 0; }}\n", "x".repeat(20_000));
+
+        // (a) Refused file literally named `src\fixture.rs` at workspace root alongside `src/good.rs`:
+        // `run_policy(sources: ["src"])` must succeed as complete with no stale-source error.
+        let (_temp_a, root_a, env_a) = test_workspace("lib.rs", "pub fn root_only() {}\n");
+        std::fs::create_dir(root_a.join("src")).unwrap();
+        std::fs::write(root_a.join("src/good.rs"), "pub fn clean() {}\n").unwrap();
+        std::fs::write(root_a.join(r"src\fixture.rs"), &refused_rs).unwrap();
+        std::fs::write(root_a.join("policy.rqlp"), policy_rqlp).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root_a);
+        let service_a = SearchToolsService::new_manual_ephemeral(root_a.clone()).unwrap();
+        let res_a = service_a
+            .call_tool_value(
+                "run_policy",
+                json!({"sources": ["src"], "policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-19"}),
+            )
+            .expect("root literal `src\\fixture.rs` must not be matched under sources: [\"src\"]");
+        assert_eq!(
+            res_a["report"]["runs"][0]["completion"]["type"],
+            json!("complete"),
+            "root literal `src\\fixture.rs` must stay outside src/: {res_a}"
+        );
+        assert_eq!(
+            res_a["report"]["runs"][0]["diagnostics"],
+            json!([]),
+            "root literal `src\\fixture.rs` must emit no diagnostics: {res_a}"
+        );
+        drop(service_a);
+        drop(env_a);
+
+        // (b) Refused file literally named `src/a\b.rs` inside `src/` alongside `src/good.rs`:
+        // `run_policy(sources: ["src"])` must pass the stale fence and report inconclusive
+        // with `source_admission_refused`.
+        let (_temp_b, root_b, env_b) = test_workspace("lib.rs", "pub fn root_only() {}\n");
+        std::fs::create_dir(root_b.join("src")).unwrap();
+        std::fs::write(root_b.join("src/good.rs"), "pub fn clean() {}\n").unwrap();
+        std::fs::write(root_b.join(r"src/a\b.rs"), &refused_rs).unwrap();
+        std::fs::write(root_b.join("policy.rqlp"), policy_rqlp).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root_b);
+        let service_b = SearchToolsService::new_manual_ephemeral(root_b.clone()).unwrap();
+        let res_b = service_b
+            .call_tool_value(
+                "run_policy",
+                json!({"sources": ["src"], "policy_files": ["policy.rqlp"], "evaluation_date": "2026-11-19"}),
+            )
+            .expect("literal `src/a\\b.rs` inside src/ must pass stale fence");
+        assert_eq!(
+            res_b["report"]["runs"][0]["completion"]["type"],
+            json!("inconclusive"),
+            "literal `src/a\\b.rs` inside src/ must report inconclusive: {res_b}"
+        );
+        assert!(
+            res_b["report"]["runs"][0]["completion"]["reasons"]
+                .as_array()
+                .is_some_and(|reasons| reasons.contains(&json!("partial_discovery"))),
+            "literal `src/a\\b.rs` inside src/ must report partial_discovery reason: {res_b}"
+        );
+        assert!(
+            res_b["report"]["runs"][0]["diagnostics"]
+                .as_array()
+                .is_some_and(|diags| {
+                    diags
+                        .iter()
+                        .any(|diag| diag["code"]["code"] == json!("source_admission_refused"))
+                }),
+            "literal `src/a\\b.rs` inside src/ must report source_admission_refused: {res_b}"
+        );
+        drop(service_b);
+        drop(env_b);
+    }
+
+    #[test]
+    #[hardwon(
+        "#14589: a README-only workspace using EmptyAnalyzer refused adding its first source file via update_paths"
+    )]
+    fn update_paths_fence_empty_readme_workspace_admits_first_source_file() {
+        use brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedReason;
+
+        let (_temp, root, environment) = test_workspace("README.md", "# Docs only\n");
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let inventory = service
+            .read_session()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .analyzer()
+            .indexed_source_files();
+        assert!(
+            inventory.complete,
+            "README-only EmptyAnalyzer workspace must report complete membership: {inventory:?}"
+        );
+        assert!(inventory.rows.is_empty(), "{inventory:?}");
+        assert!(
+            inventory.known_non_indexed.iter().any(|entry| {
+                entry.path() == Path::new("README.md")
+                    && entry.reason() == &KnownNonIndexedReason::UnindexedFileType
+            }),
+            "README.md must appear as UnindexedFileType: {:?}",
+            inventory.known_non_indexed
+        );
+
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn first_source() {}\n").unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": ["src/lib.rs"]}))
+            .expect("adding the first .rs file to a README-only workspace must succeed");
+        let after = service
+            .read_session()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .snapshot
+            .analyzer()
+            .indexed_source_files();
+        assert!(after.complete, "{after:?}");
+        assert!(
+            after
+                .rows
+                .iter()
+                .any(|file| file.rel_path() == Path::new("src/lib.rs")),
+            "src/lib.rs must be indexed after update_paths: {:?}",
+            after.rows
+        );
+
+        drop(service);
+        drop(environment);
+
+        #[cfg(unix)]
+        {
+            let (_temp2, root2, _env2) = test_workspace("README.md", "# Docs only\n");
+            std::os::unix::fs::symlink("loop.txt", root2.join("loop.txt")).unwrap();
+            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root2);
+            let service2 = SearchToolsService::new_manual_ephemeral(root2.clone()).unwrap();
+            let inventory2 = service2
+                .read_session()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .analyzer()
+                .indexed_source_files();
+            assert!(
+                !inventory2.complete,
+                "genuine unknown omission in README-only workspace must stay incomplete"
+            );
+            assert!(!inventory2.incomplete_reasons.is_empty(), "{inventory2:?}");
+            std::fs::create_dir(root2.join("src")).unwrap();
+            std::fs::write(root2.join("src/lib.rs"), "pub fn first_source() {}\n").unwrap();
+            let err = service2
+                .call_tool_value("update_paths", json!({"paths": ["src/lib.rs"]}))
+                .unwrap_err();
+            assert_eq!(err.code, SearchToolsServiceErrorCode::Internal);
+            assert!(
+                err.message.contains("indexed membership is incomplete"),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14589: reopening a persisted store must retain source-admission refusals via known_refused_sources and indexed_source_files"
+    )]
+    fn persisted_store_reopen_retains_known_refused_sources_and_membership() {
+        use brokk_bifrost_core::analyzer::model::Language;
+        use brokk_bifrost_core::analyzer::query_batch::{
+            KnownNonIndexedReason, SourceAdmissionRefusalCode,
+        };
+
+        let (_temp, root, _environment) = test_workspace("lib.rs", "pub fn root_only() {}\n");
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/good.rs"), "pub fn good() {}\n").unwrap();
+        let huge_line = format!("pub fn big() {{ let {} = 0; }}\n", "x".repeat(20_000));
+        std::fs::write(root.join("src/refused.rs"), &huge_line).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+
+        let initial_refused = {
+            let service = SearchToolsService::new_manual_persisted(root.clone()).unwrap();
+            let guard = service.read_session().unwrap();
+            let analyzer = guard.as_ref().unwrap().snapshot.analyzer();
+            let refused = analyzer.known_refused_sources();
+            assert_eq!(refused.len(), 1, "expected 1 refused source: {refused:?}");
+            assert_eq!(refused[0].0, Language::Rust);
+            assert_eq!(refused[0].1.path(), Path::new("src/refused.rs"));
+            assert!(
+                matches!(
+                    refused[0].1.reason(),
+                    KnownNonIndexedReason::SourceAdmissionRefused {
+                        code: SourceAdmissionRefusalCode::StructuralLine,
+                        ..
+                    }
+                ),
+                "unexpected refusal reason: {:?}",
+                refused[0].1
+            );
+            let inventory = analyzer.indexed_source_files();
+            assert!(inventory.complete, "{inventory:?}");
+            assert!(
+                inventory
+                    .rows
+                    .iter()
+                    .any(|file| file.rel_path() == Path::new("src/good.rs")),
+                "{:?}",
+                inventory.rows
+            );
+            assert!(
+                !inventory
+                    .rows
+                    .iter()
+                    .any(|file| file.rel_path() == Path::new("src/refused.rs")),
+                "refused file must not be in indexed rows: {:?}",
+                inventory.rows
+            );
+            assert!(
+                inventory.known_non_indexed.contains(&refused[0].1),
+                "indexed_source_files must project refused entry from known_refused_sources: {:?}",
+                inventory.known_non_indexed
+            );
+            refused
+        };
+
+        // Reopen the persisted store in a fresh service instance.
+        let reopened = SearchToolsService::new_manual_persisted(root.clone()).unwrap();
+        {
+            let guard = reopened.read_session().unwrap();
+            let analyzer = guard.as_ref().unwrap().snapshot.analyzer();
+            let refused = analyzer.known_refused_sources();
+            assert_eq!(
+                refused, initial_refused,
+                "reopened persisted store must report identical known_refused_sources"
+            );
+            let inventory = analyzer.indexed_source_files();
+            assert!(inventory.complete, "{inventory:?}");
+            assert!(
+                !inventory
+                    .rows
+                    .iter()
+                    .any(|file| file.rel_path() == Path::new("src/refused.rs")),
+                "{:?}",
+                inventory.rows
+            );
+            assert!(
+                inventory.known_non_indexed.contains(&initial_refused[0].1),
+                "reopened indexed_source_files must still treat refused file as known: {:?}",
+                inventory.known_non_indexed
+            );
+        }
+
+        // Incremental update on the reopened store succeeds and preserves the refusal.
+        std::fs::write(root.join("src/added.rs"), "pub fn added() {}\n").unwrap();
+        reopened
+            .call_tool_value("update_paths", json!({"paths": ["src/added.rs"]}))
+            .expect("update_paths on reopened store with known refusal must succeed");
+        {
+            let guard = reopened.read_session().unwrap();
+            let analyzer = guard.as_ref().unwrap().snapshot.analyzer();
+            assert_eq!(
+                analyzer.known_refused_sources(),
+                initial_refused,
+                "unrelated update_paths must preserve known_refused_sources"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14589: known_refused_sources must record scope_read_key without triggering C# unseen_branch_files SQL queries"
+    )]
+    fn known_refused_sources_mixed_csharp_workspace_skips_csharp_unseen_branch_query() {
+        use brokk_bifrost_analysis::analyzer::read_ledger::ReadKey;
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, capture_query_reads};
+        use brokk_bifrost_core::analyzer::model::Language;
+
+        let (_temp, root, _environment) = test_workspace("lib.rs", "pub fn root_only() {}\n");
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/good.rs"), "pub fn target() {}\n").unwrap();
+        std::fs::write(
+            root.join("src/App.cs"),
+            "#if UNDEFINED_FLAG\nclass Hidden {}\n#endif\nclass App {}\n",
+        )
+        .unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let guard = service.read_session().unwrap();
+        let analyzer = guard.as_ref().unwrap().snapshot.analyzer();
+
+        let before_queries = analyzer
+            .test_hooks()
+            .csharp_unseen_branch_query_count_for_test();
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
+        let ((refused, inventory), reads) = capture_query_reads(analyzer, || {
+            let refused = analyzer.known_refused_sources();
+            let inventory = analyzer.indexed_source_files();
+            (refused, inventory)
+        });
+        let after_queries = analyzer
+            .test_hooks()
+            .csharp_unseen_branch_query_count_for_test();
+
+        assert!(refused.is_empty(), "{refused:?}");
+        assert!(inventory.complete, "{inventory:?}");
+        assert_eq!(
+            after_queries, before_queries,
+            "known_refused_sources / indexed_source_files must not run unseen_branch_files SQL on C# delegates"
+        );
+        assert!(
+            scope.captured_read_incompleteness().is_empty(),
+            "membership read path must not record C# unseen-branch incompleteness: {:?}",
+            scope.captured_read_incompleteness()
+        );
+        let keys = reads.keys();
+        assert!(
+            keys.iter().any(|key| matches!(
+                key,
+                ReadKey::Scope { languages, .. } if languages.contains(&Language::CSharp)
+            )),
+            "read ledger must still record C# scope_read_key: {keys:?}"
+        );
+        assert!(
+            keys.iter().any(|key| matches!(
+                key,
+                ReadKey::Scope { languages, .. } if languages.contains(&Language::Rust)
+            )),
+            "read ledger must still record Rust scope_read_key: {keys:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#14589: persisted source-admission refusals with literal Unix backslashes must preserve native paths without panicking"
+    )]
+    fn persisted_refused_source_with_unix_backslash_preserves_native_path() {
+        use brokk_bifrost_core::analyzer::model::Language;
+        use brokk_bifrost_core::analyzer::query_batch::{
+            KnownNonIndexedReason, SourceAdmissionRefusalCode,
+        };
+
+        let (_temp, root, _environment) = test_workspace("lib.rs", "pub fn root_only() {}\n");
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(root.join("src/good.rs"), "pub fn good() {}\n").unwrap();
+        let huge_line = format!("pub fn big() {{ let {} = 0; }}\n", "x".repeat(20_000));
+        let mid_backslash = Path::new(r"src/a\b.rs");
+        let lead_backslash = Path::new(r"\lead.rs");
+        std::fs::write(root.join(mid_backslash), &huge_line).unwrap();
+        std::fs::write(root.join(lead_backslash), &huge_line).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+
+        for pass in ["initial", "reopened"] {
+            let service = SearchToolsService::new_manual_persisted(root.clone()).unwrap();
+            let guard = service.read_session().unwrap();
+            let analyzer = guard.as_ref().unwrap().snapshot.analyzer();
+            let refused = analyzer.known_refused_sources();
+            assert_eq!(
+                refused.len(),
+                2,
+                "{pass}: expected 2 refused backslash files: {refused:?}"
+            );
+            for expected_path in [mid_backslash, lead_backslash] {
+                assert!(
+                    refused.iter().any(|(lang, entry)| {
+                        *lang == Language::Rust
+                            && entry.path() == expected_path
+                            && matches!(
+                                entry.reason(),
+                                KnownNonIndexedReason::SourceAdmissionRefused {
+                                    code: SourceAdmissionRefusalCode::StructuralLine,
+                                    ..
+                                }
+                            )
+                    }),
+                    "{pass}: missing native path {expected_path:?} in known_refused_sources: {refused:?}"
+                );
+            }
+            let inventory = analyzer.indexed_source_files();
+            assert!(inventory.complete, "{pass}: {inventory:?}");
+            for expected_path in [mid_backslash, lead_backslash] {
+                assert!(
+                    !inventory
+                        .rows
+                        .iter()
+                        .any(|file| file.rel_path() == expected_path),
+                    "{pass}: refused backslash file {expected_path:?} must be excluded from rows: {:?}",
+                    inventory.rows
+                );
+                assert!(
+                    inventory
+                        .known_non_indexed
+                        .iter()
+                        .any(|entry| entry.path() == expected_path),
+                    "{pass}: refused backslash file {expected_path:?} must appear in known_non_indexed: {:?}",
+                    inventory.known_non_indexed
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14589: scoped run_policy over a Rust dir was refused when Binary and StructuralLine .py fixtures existed outside the requested sources"
+    )]
+    fn scoped_policy_over_rust_dir_succeeds_with_refused_python_fixtures_outside_scope() {
+        let policy_rqlp = r#"(policy :schema-version 1 :id "test.rust-scope" :name "Rust scope" :message "hit" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language rust (function :name "target")))))"#;
+
+        let (_temp, root, _environment) = test_workspace("README.md", "# Mixed workspace\n");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("tests/fixtures/refused")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn target() {}\n").unwrap();
+        std::fs::write(
+            root.join("tests/fixtures/refused/broken.py"),
+            b"def broken():\0binary\n",
+        )
+        .unwrap();
+        let long_py = format!("def huge():\n    x = {}\n", "a".repeat(17_008));
+        std::fs::write(root.join("tests/fixtures/refused/refused.py"), long_py).unwrap();
+        std::fs::write(root.join("policy.rqlp"), policy_rqlp).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let result = service
+            .call_tool_value(
+                "run_policy",
+                json!({
+                    "sources": ["src"],
+                    "policy_files": ["policy.rqlp"],
+                    "evaluation_date": "2026-11-19"
+                }),
+            )
+            .expect("scoped run_policy over src must not be refused by refused .py fixtures outside src");
+        assert_eq!(
+            result["report"]["runs"][0]["completion"]["type"],
+            json!("complete"),
+            "scoped Rust policy run must complete cleanly: {result}"
+        );
+        let findings = result["report"]["runs"][0]["findings"]
+            .as_array()
+            .expect("findings array");
+        assert_eq!(
+            findings.len(),
+            1,
+            "expected 1 finding in src/lib.rs: {result}"
+        );
+        assert_eq!(findings[0]["primary"]["path"], "src/lib.rs");
+    }
+
+    #[test]
+    fn update_paths_fence_unobserved_ignored_manifest_directory_stays_incremental() {
+        // No analyzer read the ignored manifest in this directory. Its deletion
+        // cannot change selected configuration and must not force a full refresh.
+        let (_temp, root, _environment) = test_workspace("lib.rs", "pub fn fence_target() {}\n");
+        git2::Repository::init(&root).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"fence\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\npath = \"lib.rs\"\n",
+        ).unwrap();
+        std::fs::write(root.join(".gitignore"), "metadata/\n").unwrap();
+        std::fs::create_dir(root.join("metadata")).unwrap();
+        std::fs::write(
+            root.join("metadata/Cargo.toml"),
+            "[package]\nname = \"metadata\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        {
+            let guard = service.read_session().unwrap();
+            for index in guard
+                .as_ref()
+                .unwrap()
+                .snapshot
+                .analyzer()
+                .workspace_fact_indexes()
+            {
+                let paths = index.retained_configuration_input_paths().unwrap();
+                assert!(
+                    !paths.contains(&ProjectFile::new(&root, "metadata/Cargo.toml")),
+                    "{paths:?}"
+                );
+            }
+        }
+        let progress_generation = || {
+            service
+                .workspace_build_progress(service.workspace_generation())
+                .map(|progress| progress.generation)
+        };
+        let before = progress_generation();
+        std::fs::remove_dir_all(root.join("metadata")).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        service
+            .call_tool_value("update_paths", json!({"paths": ["metadata"]}))
+            .unwrap();
+        assert_eq!(
+            progress_generation(),
+            before,
+            "an unobserved directory must stay incremental"
+        );
+    }
+
+    #[test]
+    #[hardwon("#13000: an explicit deleted path must retire its former declarations")]
+    fn update_paths_fence_removes_deleted_source_and_directory() {
+        let (_temp, root, _environment) = test_workspace("Left.java", "class Left {}\n");
+        std::fs::create_dir(root.join("nested")).unwrap();
+        std::fs::write(root.join("nested/Right.java"), "class Right {}\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        std::fs::remove_file(root.join("Left.java")).unwrap();
+        std::fs::remove_dir_all(root.join("nested")).unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        service
+            .call_tool_value("update_paths", json!({"paths": ["Left.java", "nested"]}))
+            .unwrap();
+        let fresh = SearchToolsService::new_manual_ephemeral(root).unwrap();
+        assert_eq!(
+            sources(settled_snapshot(&service)),
+            sources(settled_snapshot(&fresh))
+        );
+    }
+    #[test]
+    #[hardwon("#14310: captured rule selection skipped admission of an unlisted unsaved overlay")]
+    fn update_paths_overlay_admits_unlisted_buffers_for_captured_delegate_kinds() {
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, FilesystemProject, OverlayProject,
+        };
+
+        for kind in ["matcher", "unignored", "explicit"] {
+            let (_temp, root, _environment) =
+                test_workspace("Existing.java", "class Existing {}\n");
+            std::fs::write(root.join("README.md"), "saved documentation\n").unwrap();
+            std::fs::write(root.join("Ignored.java"), "class Ignored {}\n").unwrap();
+            std::fs::write(root.join(".bifrostignore"), "Ignored.java\n").unwrap();
+            brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+            let live = Arc::new(FilesystemProject::new(root.clone()).unwrap());
+            let inventory = live.all_files_shared().unwrap();
+            let fixed_files = [
+                PathBuf::from("Existing.java"),
+                PathBuf::from("README.md"),
+                PathBuf::from("Ignored.java"),
+                PathBuf::from(".bifrostignore"),
+            ];
+            let delegate: Arc<dyn Project> = match kind {
+                "matcher" => live,
+                "unignored" => Arc::new(FileSetProject::from_listing(
+                    root.clone(),
+                    fixed_files,
+                    Vec::new(),
+                )),
+                "explicit" => Arc::new(
+                    FileSetProject::from_listing(root.clone(), fixed_files, Vec::new())
+                        .with_live_delegate(live, inventory),
+                ),
+                _ => unreachable!(),
+            };
+            let unsaved = ProjectFile::new(&root, "Unsaved.java");
+            assert!(!unsaved.exists());
+            assert!(!delegate.all_files_shared().unwrap().contains(&unsaved));
+            let documentation = ProjectFile::new(&root, "README.md");
+            assert_eq!(documentation.language(), Language::None);
+            assert!(
+                delegate
+                    .all_files_shared()
+                    .unwrap()
+                    .contains(&documentation)
+            );
+            let ignored = ProjectFile::new(&root, "Ignored.java");
+            assert!(delegate.all_files_shared().unwrap().contains(&ignored));
+            let overlay = Arc::new(OverlayProject::new(delegate));
+            assert!(overlay.set(unsaved.abs_path(), "class Unsaved {}\n".into()));
+            assert!(overlay.set(documentation.abs_path(), "edited documentation\n".into()));
+            assert!(overlay.all_files_shared().unwrap().contains(&documentation));
+            assert!(overlay.set(
+                ignored.abs_path(),
+                "class Ignored { void overlay() {} }\n".into()
+            ));
+            let service = SearchToolsService::new_manual_ephemeral_footgun_for_project(
+                overlay,
+                brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+            )
+            .unwrap();
+            let snapshot = settled_snapshot(&service);
+            let request = snapshot.enter();
+            assert!(
+                request.analyzer().indexed_blob_oid(&unsaved).is_some(),
+                "unlisted unsaved buffer must be analyzed for {kind}"
+            );
+            assert!(
+                request
+                    .analyzer()
+                    .indexed_blob_oid(&documentation)
+                    .is_none(),
+                "listed documentation stays non-source for {kind}"
+            );
+            assert_eq!(
+                request.analyzer().indexed_blob_oid(&ignored).is_some(),
+                kind != "matcher",
+                "Matcher ignores rules-matched sources; explicit source scopes override rules: {kind}"
+            );
+            assert!(
+                request
+                    .analyzer()
+                    .indexed_blob_oid(&ProjectFile::new(&root, "Existing.java"))
+                    .is_some(),
+                "delegate source remains analyzed for {kind}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14310: a saved overlay buffer re-admitted a file excluded by its delegate's selection hook"
+    )]
+    fn update_paths_overlay_saved_buffer_preserves_delegate_selection() {
+        use brokk_bifrost_analysis::{CodeUnitIndex, IAnalyzer};
+        use brokk_bifrost_core::analyzer::project::{OverlayProject, TestProject};
+
+        struct SelectedProject {
+            base: TestProject,
+            listed: BTreeSet<ProjectFile>,
+        }
+        impl Project for SelectedProject {
+            // The fixture retains nothing and opts in explicitly: a supplied
+            // listing is selected by its live rules, for this test only.
+            fn bind_listing(
+                &self,
+                listing: &brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing,
+            ) -> io::Result<brokk_bifrost_core::analyzer::project::ObservedWorkspaceFileListing>
+            {
+                // The fixture decides the open buffer's path as well, so the
+                // overlay's bind finds every open buffer covered.
+                let buffers = BTreeSet::from([ProjectFile::new(self.base.root(), "Unsaved.java")]);
+                Ok(
+                    brokk_bifrost_core::analyzer::project::ObservedWorkspaceFileListing::from_uncertified_listing(
+                        self,
+                        listing.clone(),
+                        &buffers,
+                    ),
+                )
+            }
+            fn root(&self) -> &Path {
+                self.base.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.base.analyzer_languages()
+            }
+            fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
+                Ok(self.listed.clone())
+            }
+            fn ignore_rules_digest(&self) -> io::Result<[u8; 32]> {
+                self.base.ignore_rules_digest()
+            }
+            fn analyzable_files(&self, language: Language) -> io::Result<BTreeSet<ProjectFile>> {
+                self.analyzable_files_from(&self.all_files()?, language)
+            }
+            fn analyzable_files_from(
+                &self,
+                files: &BTreeSet<ProjectFile>,
+                language: Language,
+            ) -> io::Result<BTreeSet<ProjectFile>> {
+                Ok(self
+                    .base
+                    .analyzable_files_from(files, language)?
+                    .into_iter()
+                    .filter(|file| file.rel_path() != Path::new("Saved.java"))
+                    .collect())
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                self.base.file_by_rel_path(path)
+            }
+            fn read_source(&self, file: &ProjectFile) -> io::Result<String> {
+                self.base.read_source(file)
+            }
+        }
+
+        let (_temp, root, _environment) = test_workspace("Saved.java", "class Saved {}\n");
+        std::fs::write(root.join("Allowed.java"), "class Allowed {}\n").unwrap();
+        let saved = ProjectFile::new(&root, "Saved.java");
+        let allowed = ProjectFile::new(&root, "Allowed.java");
+        let unsaved = ProjectFile::new(&root, "Unsaved.java");
+        let make_overlay = |listed| {
+            let overlay = Arc::new(OverlayProject::new(Arc::new(SelectedProject {
+                base: TestProject::new(&root, Language::Java),
+                listed,
+            })));
+            assert!(overlay.set(
+                saved.abs_path(),
+                "class Saved { void edited() {} }\n".into()
+            ));
+            // The delegate already selects Allowed.java: capture must keep
+            // that selection without consulting its live disk metadata.
+            assert!(overlay.set(allowed.abs_path(), "class Allowed {}\n".into()));
+            assert!(overlay.set(unsaved.abs_path(), "class Unsaved {}\n".into()));
+            overlay
+        };
+        let overlay = make_overlay(BTreeSet::from([saved.clone(), allowed.clone()]));
+        let listing = overlay.all_files_shared().unwrap();
+        assert!(listing.contains(&saved));
+        assert!(!overlay.is_bifrostignored(saved.rel_path()).unwrap());
+        let expected = BTreeSet::from([allowed.clone(), unsaved.clone()]);
+        assert_eq!(overlay.analyzable_files(Language::Java).unwrap(), expected);
+        assert_eq!(
+            overlay
+                .analyzable_files_from(&listing, Language::Java)
+                .unwrap(),
+            expected
+        );
+
+        let observed = overlay.all_files_with_ignore_observation().unwrap();
+        assert_eq!(
+            observed
+                .selection
+                .into_observation(&observed.listing.0)
+                .unwrap()
+                .selected,
+            expected,
+            "atomic capture must preserve the same delegate selection"
+        );
+
+        let with_saved =
+            brokk_bifrost_analysis::analyzer::workspace_authority::workspace_file_set_answers(
+                overlay.as_ref(),
+            )
+            .unwrap();
+        assert!(overlay.clear(&saved.abs_path()));
+        let without_saved =
+            brokk_bifrost_analysis::analyzer::workspace_authority::workspace_file_set_answers(
+                overlay.as_ref(),
+            )
+            .unwrap();
+        assert_eq!(
+            with_saved.listing, without_saved.listing,
+            "receipt selection must not count a saved buffer excluded by its delegate"
+        );
+        assert!(overlay.set(
+            saved.abs_path(),
+            "class Saved { void edited() {} }\n".into()
+        ));
+        assert_eq!(
+            overlay
+                .ignore_observation_for_files(&listing)
+                .unwrap()
+                .selected,
+            expected
+        );
+
+        let service = SearchToolsService::new_manual_ephemeral_footgun_for_project(
+            overlay.clone(),
+            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+        )
+        .unwrap();
+        let scope = settled_snapshot(&service);
+        let request = scope.enter();
+        let analyzer = request.analyzer();
+        assert!(analyzer.indexed_blob_oid(&allowed).is_some());
+        assert!(analyzer.indexed_blob_oid(&unsaved).is_some());
+        assert!(
+            analyzer.indexed_blob_oid(&saved).is_none(),
+            "saved buffers must preserve the delegate's exclusion"
+        );
+        drop(request);
+        drop(scope);
+
+        // A differing supplied listing takes observe_supplied's live selection
+        // fallback rather than reusing the atomic capture above.
+        let added = ProjectFile::new(&root, "Added.java");
+        std::fs::write(added.abs_path(), "class Added {}\n").unwrap();
+        let mut supplied_files = (*overlay.all_files_shared().unwrap()).clone();
+        supplied_files.insert(added.clone());
+        let supplied = (Arc::new(supplied_files), Arc::new(Vec::new()));
+        let snapshot = service.analyzer_snapshot().unwrap();
+        let brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer::Multi(multi) =
+            snapshot.as_ref()
+        else {
+            panic!("Java workspace has a multi analyzer");
+        };
+        let updated = multi.update_with_listing(
+            &BTreeSet::from([saved.clone(), added.clone()]),
+            Some(&supplied),
+        );
+        assert!(
+            updated.indexed_blob_oid(&saved).is_none(),
+            "supplied-listing fallback must preserve the saved-file exclusion"
+        );
+        assert!(
+            updated.indexed_blob_oid(&added).is_some(),
+            "the supplied-listing update must actually index its new source"
+        );
+        assert!(updated.indexed_blob_oid(&allowed).is_some());
+        assert!(updated.indexed_blob_oid(&unsaved).is_some());
+        drop(updated);
+        drop(snapshot);
+
+        std::fs::remove_file(saved.abs_path()).unwrap();
+        let cached_listing = overlay.all_files_shared().unwrap();
+        assert!(
+            cached_listing.contains(&saved),
+            "the delegate keeps its cached listing"
+        );
+        assert!(!saved.exists());
+        let expected_deleted = BTreeSet::from([allowed.clone(), saved.clone(), unsaved.clone()]);
+        let live = overlay
+            .analyzable_files_from(&cached_listing, Language::Java)
+            .unwrap();
+        assert_eq!(live, expected_deleted);
+        assert_eq!(overlay.analyzable_files(Language::Java).unwrap(), live);
+        let captured = overlay.all_files_with_ignore_observation().unwrap();
+        let captured_selected = captured
+            .selection
+            .into_observation(&captured.listing.0)
+            .unwrap()
+            .selected;
+        assert_eq!(
+            captured_selected, live,
+            "a cached listed path whose disk file is gone follows the live overlay rule"
+        );
+
+        let fresh = make_overlay(BTreeSet::from([allowed.clone()]));
+        let fresh_listing = fresh.all_files_shared().unwrap();
+        assert_eq!(fresh.analyzable_files(Language::Java).unwrap(), live);
+        assert_eq!(
+            fresh
+                .analyzable_files_from(&fresh_listing, Language::Java)
+                .unwrap(),
+            live
+        );
+        let fresh_captured = fresh.all_files_with_ignore_observation().unwrap();
+        assert_eq!(
+            fresh_captured
+                .selection
+                .into_observation(&fresh_captured.listing.0)
+                .unwrap()
+                .selected,
+            captured_selected
+        );
+        service.call_tool_value("refresh", json!({})).unwrap();
+        let updated_scope = settled_snapshot(&service);
+        let updated_request = updated_scope.enter();
+        let updated_rows = updated_request
+            .analyzer()
+            .indexed_source_files()
+            .rows
+            .into_iter()
+            .collect::<BTreeSet<_>>();
+        assert!(
+            updated_request
+                .analyzer()
+                .indexed_blob_oid(&saved)
+                .is_some()
+        );
+        drop(updated_request);
+        drop(updated_scope);
+        let fresh_service = SearchToolsService::new_manual_ephemeral_footgun_for_project(
+            fresh,
+            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+        )
+        .unwrap();
+        let fresh_scope = settled_snapshot(&fresh_service);
+        let fresh_request = fresh_scope.enter();
+        assert_eq!(
+            updated_rows,
+            fresh_request
+                .analyzer()
+                .indexed_source_files()
+                .rows
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        );
+    }
+}
+
+#[cfg(test)]
 mod host_activation_plumbing_tests {
     use super::*;
     use serde_json::json;
@@ -21206,6 +35175,7 @@ mod host_activation_plumbing_tests {
 
     #[test]
     fn eager_service_binds_the_host_before_activation() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = project_root();
         let host = HostActivationContext::library_none();
         let service = SearchToolsService::new_manual_ephemeral_with_host_activation_context(
@@ -21218,6 +35188,7 @@ mod host_activation_plumbing_tests {
 
     #[test]
     fn default_constructors_bind_an_explicit_library_none_host() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = project_root();
         let service = SearchToolsService::new_manual_ephemeral(root).unwrap();
         assert!(Arc::ptr_eq(
@@ -21228,6 +35199,7 @@ mod host_activation_plumbing_tests {
 
     #[test]
     fn deferred_session_build_binds_the_same_host() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = project_root();
         let host = HostActivationContext::library_none();
         let service = SearchToolsService::new_deferred_manual_with_host_activation_context(
@@ -21241,6 +35213,7 @@ mod host_activation_plumbing_tests {
 
     #[test]
     fn unbound_service_binds_the_host_on_client_workspace_bind() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = project_root();
         let host = HostActivationContext::library_none();
         let service =
@@ -21253,6 +35226,7 @@ mod host_activation_plumbing_tests {
 
     #[test]
     fn activate_workspace_rebuild_keeps_the_same_host() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_first_temp, first) = project_root();
         let (_second_temp, second) = project_root();
         let host = HostActivationContext::library_none();
@@ -21271,16 +35245,18 @@ mod host_activation_plumbing_tests {
 
     #[test]
     fn stale_snapshot_reload_keeps_the_same_host() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = project_root();
         let host = HostActivationContext::library_none();
-        let service = SearchToolsService::new_manual_persisted_with_host_activation_context(
-            root,
-            Arc::clone(&host),
-        )
-        .unwrap();
+        let service =
+            SearchToolsService::new_with_host_activation_context(root, Arc::clone(&host)).unwrap();
         let before = service.analyzer_snapshot().unwrap();
         service
-            .reload_stale_workspace_snapshot(service.workspace_generation())
+            .reload_stale_workspace_snapshot(
+                service.workspace_generation(),
+                "search_symbols",
+                SearchToolsServiceErrorCode::Internal,
+            )
             .unwrap();
         let after = service.analyzer_snapshot().unwrap();
         assert!(
@@ -21292,6 +35268,7 @@ mod host_activation_plumbing_tests {
 
     #[test]
     fn project_constructors_bind_the_host() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = project_root();
         let host = HostActivationContext::library_none();
         let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(root).unwrap());
@@ -21323,6 +35300,7 @@ mod host_activation_plumbing_tests {
 
     #[test]
     fn tool_arguments_cannot_supply_or_replace_the_host() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, root) = project_root();
         let (_other_temp, other_root) = project_root();
         let host = HostActivationContext::library_none();
@@ -21350,5 +35328,1140 @@ mod host_activation_plumbing_tests {
         service.ensure_ready().unwrap();
         assert_same_host(&service, &host);
         assert!(!Arc::ptr_eq(service.host_activation_context(), &intruder));
+    }
+}
+
+#[cfg(test)]
+mod update_to_revision_tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+
+    fn write(root: &Path, relative: &str, text: &str) {
+        let path = root.join(relative);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn commit_paths(
+        repo: &git2::Repository,
+        root: &Path,
+        paths: &[&str],
+        message: &str,
+    ) -> git2::Oid {
+        let (add, remove): (Vec<&str>, Vec<&str>) = paths
+            .iter()
+            .copied()
+            .partition(|path| root.join(path).exists());
+        let sig = git2::Signature::now("utr", "utr@example.invalid").unwrap();
+        crate::test_git_support::commit_paths_with_removals(repo, &add, &remove, message, &sig)
+    }
+
+    fn checkout_commit(repo: &git2::Repository, oid: git2::Oid) {
+        let commit = repo.find_commit(oid).unwrap();
+        let mut opts = git2::build::CheckoutBuilder::new();
+        opts.force();
+        repo.checkout_tree(commit.as_object(), Some(&mut opts))
+            .unwrap();
+        repo.set_head_detached(oid).unwrap();
+    }
+
+    /// A fixture repository whose checkouts and observation agree on LF.
+    ///
+    /// `IsolatedIgnoreHome` hides the host's Git configuration from the native
+    /// `git status` scan, but libgit2 ignores `GIT_CONFIG_GLOBAL` and
+    /// `GIT_CONFIG_SYSTEM` and still reads the host's system configuration.
+    /// Git for Windows installs with `core.autocrlf=true`, so a forced checkout
+    /// of a dirty file would write CRLF while the status scan compares the
+    /// worktree with the LF blob and reports `worktree_dirty`. Pin the
+    /// fixture's line endings so a restored file settles clean on every host,
+    /// as the content-transforming fixtures in `bifrost-core` do.
+    fn init_repo(root: &Path) -> git2::Repository {
+        let repo = git2::Repository::init(root).unwrap();
+        repo.config()
+            .unwrap()
+            .set_bool("core.autocrlf", false)
+            .unwrap();
+        repo
+    }
+
+    fn logical_dump_non_content_addressed_tables(
+        store: &brokk_bifrost_analysis::analyzer::store::AnalyzerStore,
+    ) -> BTreeMap<String, Vec<String>> {
+        store.conn.execute(|conn| {
+            let mut tables: Vec<String> = {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT name FROM sqlite_master
+                          WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+                          ORDER BY name",
+                    )
+                    .unwrap();
+                stmt.query_map([], |row| row.get(0))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect()
+            };
+            // Keep every workspace/revision-scoped non-content-addressed table,
+            // excluding monotonic sequence allocators (high-water mark and
+            // incarnation sequence) and content-addressed blob/cache tables.
+            tables.retain(|name| {
+                let is_workspace_or_revision_table = name.starts_with("workspace_")
+                    || name.starts_with("rust_crate_reconciliations")
+                    || name.starts_with("rust_feature_")
+                    || name.starts_with("rust_crate_versions")
+                    || name.starts_with("rust_package_route_")
+                    || name.starts_with("rust_workspace_claimed_paths")
+                    || name.starts_with("rust_source_listing_")
+                    || name.starts_with("rust_unit_manifest_binding")
+                    || name.starts_with("rust_resolution_unit_summary_versions")
+                    || name.starts_with("resolution_unit_summary_versions")
+                    || name.starts_with("jvm_context_")
+                    || name.starts_with("go_context_publications")
+                    || name.starts_with("csharp_compilation_members")
+                    || name.starts_with("csharp_compilation_selections")
+                    || name.starts_with("csharp_compilation_using_coverage")
+                    || name.starts_with("csharp_global_using_extent")
+                    || name.starts_with("dependency_evidence_selections")
+                    || name.starts_with("python_runtime_acquisitions")
+                    || name.starts_with("pending_candidate_");
+                is_workspace_or_revision_table && name != "workspace_revision_high_water"
+            });
+
+            let mut dump = BTreeMap::new();
+            for table in tables {
+                let cols: Vec<String> = {
+                    let mut stmt = conn
+                        .prepare(&format!("PRAGMA table_info(\"{table}\")"))
+                        .unwrap();
+                    stmt.query_map([], |row| row.get::<_, String>(1))
+                        .unwrap()
+                        .map(|r| r.unwrap())
+                        .collect()
+                };
+                if cols.is_empty() {
+                    continue;
+                }
+                let select_exprs: Vec<String> =
+                    cols.iter().map(|c| format!("quote(\"{c}\")")).collect();
+                let order_by: Vec<String> = cols.iter().map(|c| format!("\"{c}\"")).collect();
+                let sql = format!(
+                    "SELECT {} FROM \"{table}\" ORDER BY {}",
+                    select_exprs.join(" || ',' || "),
+                    order_by.join(", ")
+                );
+                let mut stmt = conn.prepare(&sql).unwrap();
+                let rows: Vec<String> = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect();
+                if !rows.is_empty() {
+                    dump.insert(table, rows);
+                }
+            }
+            dump
+        })
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15006: checkout mutation between steps 4 and 7 must refuse worktree_changed (retryable) without changing snapshot"
+    )]
+    fn checkout_change_between_steps_4_and_7_refuses_worktree_changed_and_retry_succeeds() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = init_repo(&root);
+        write(
+            &root,
+            "Cargo.toml",
+            "[package]\nname = \"race47\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(&root, "src/lib.rs", "pub fn race_before() {}\n");
+        let commit1 = commit_paths(&repo, &root, &["Cargo.toml", "src/lib.rs"], "commit 1");
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+
+        let service = SearchToolsService::new_manual_ephemeral(root.clone())
+            .unwrap()
+            .with_captured_revision();
+        write(&root, "src/lib.rs", "pub fn race_after() {}\n");
+        let commit2 = commit_paths(&repo, &root, &["src/lib.rs"], "commit 2");
+        checkout_commit(&repo, commit2);
+
+        let dirty_root = root.clone();
+        crate::revision_record::BEFORE_STEP7_LOCK.with_borrow_mut(|slot| {
+            *slot = Some(Box::new(move || {
+                write(
+                    &dirty_root,
+                    "src/lib.rs",
+                    "pub fn race_dirty_between_4_7() {}\n",
+                );
+            }));
+        });
+
+        let err = service
+            .call_tool_value("update_to_revision", json!({"to": commit2.to_string()}))
+            .unwrap_err();
+        assert_eq!(err.code, SearchToolsServiceErrorCode::WorkspaceUnavailable);
+        assert_eq!(err.workspace_incomplete_reason(), Some("worktree_changed"));
+        assert_eq!(err.workspace_incomplete_retryable(), Some(true));
+
+        // Previous snapshot and recorded revision are untouched.
+        let symbols = service
+            .call_tool_value("search_symbols", json!({"patterns": ["race_.*"]}))
+            .unwrap();
+        assert!(symbols.to_string().contains("race_before"), "{symbols}");
+        assert!(!symbols.to_string().contains("race_after"), "{symbols}");
+        assert_eq!(
+            service
+                .read_session()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .revision
+                .as_ref()
+                .map(|r| r.commit),
+            Some(commit1)
+        );
+
+        // Once the checkout settles back to commit2, retry succeeds.
+        checkout_commit(&repo, commit2);
+        let ok = service
+            .call_tool_value("update_to_revision", json!({"to": commit2.to_string()}))
+            .unwrap();
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["revision"], commit2.to_string());
+        let after = service
+            .call_tool_value("search_symbols", json!({"patterns": ["race_.*"]}))
+            .unwrap();
+        assert!(after.to_string().contains("race_after"), "{after}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15006: checkout mutation during step 8 must refuse worktree_changed (retryable), preserve old snapshot, and allow retry"
+    )]
+    fn checkout_change_during_step_8_refuses_worktree_changed_and_retry_succeeds() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = init_repo(&root);
+        write(
+            &root,
+            "Cargo.toml",
+            "[package]\nname = \"race8\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(&root, "src/lib.rs", "pub fn step8_before() {}\n");
+        let commit1 = commit_paths(&repo, &root, &["Cargo.toml", "src/lib.rs"], "commit 1");
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+
+        let service = SearchToolsService::new_manual_ephemeral(root.clone())
+            .unwrap()
+            .with_captured_revision();
+        write(&root, "src/lib.rs", "pub fn step8_after() {}\n");
+        let commit2 = commit_paths(&repo, &root, &["src/lib.rs"], "commit 2");
+        checkout_commit(&repo, commit2);
+
+        let dirty_root = root.clone();
+        crate::revision_record::AFTER_FENCE_BUILD.with_borrow_mut(|slot| {
+            *slot = Some(Box::new(move || {
+                write(&dirty_root, "src/lib.rs", "pub fn step8_dirty() {}\n");
+            }));
+        });
+
+        let err = service
+            .call_tool_value("update_to_revision", json!({"to": commit2.to_string()}))
+            .unwrap_err();
+        assert_eq!(err.code, SearchToolsServiceErrorCode::WorkspaceUnavailable);
+        assert_eq!(err.workspace_incomplete_reason(), Some("worktree_changed"));
+        assert_eq!(err.workspace_incomplete_retryable(), Some(true));
+
+        let symbols = service
+            .call_tool_value("search_symbols", json!({"patterns": ["step8_.*"]}))
+            .unwrap();
+        assert!(symbols.to_string().contains("step8_before"), "{symbols}");
+        assert!(!symbols.to_string().contains("step8_after"), "{symbols}");
+        assert_eq!(
+            service
+                .read_session()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .revision
+                .as_ref()
+                .map(|r| r.commit),
+            Some(commit1)
+        );
+
+        checkout_commit(&repo, commit2);
+        let ok = service
+            .call_tool_value("update_to_revision", json!({"to": commit2.to_string()}))
+            .unwrap();
+        assert_eq!(ok["ok"], true);
+        let after = service
+            .call_tool_value("search_symbols", json!({"patterns": ["step8_.*"]}))
+            .unwrap();
+        assert!(after.to_string().contains("step8_after"), "{after}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15006: late refusal must roll back JVM and Rust candidate store rows, keep in-flight JVM queries pinned, and preserve subsequent queries and update_paths"
+    )]
+    fn late_refusal_discards_candidate_store_rows_for_jvm_and_rust_and_preserves_in_flight_jvm_query()
+     {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        write(
+            &root,
+            "Cargo.toml",
+            "[package]\nname = \"iso_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(&root, "src/lib.rs", "pub fn rust_v1() -> i32 { 1 }\n");
+        write(
+            &root,
+            "src/Main.java",
+            "public class Main { public int javaV1() { return 1; } }\n",
+        );
+        write(
+            &root,
+            "src/Helper.kt",
+            "class Helper { fun ktV1(): Int = 1 }\n",
+        );
+        commit_paths(
+            &repo,
+            &root,
+            &["Cargo.toml", "src/lib.rs", "src/Main.java", "src/Helper.kt"],
+            "commit 1",
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+
+        let service = SearchToolsService::new_manual_ephemeral(root.clone())
+            .unwrap()
+            .with_captured_revision();
+        let old_snapshot = {
+            let guard = service.read_session().unwrap();
+            Arc::clone(&guard.as_ref().unwrap().snapshot)
+        };
+        let store = Arc::clone(old_snapshot.store().expect("workspace store"));
+        let pre_dump = logical_dump_non_content_addressed_tables(&store);
+
+        // Commit edits to both Rust and Java/Kotlin.
+        write(&root, "src/lib.rs", "pub fn rust_v2() -> i32 { 2 }\n");
+        write(
+            &root,
+            "src/Main.java",
+            "public class Main { public int javaV2() { return 2; } }\n",
+        );
+        write(
+            &root,
+            "src/Helper.kt",
+            "class Helper { fun ktV2(): Int = 2 }\n",
+        );
+        let commit2 = commit_paths(
+            &repo,
+            &root,
+            &["src/lib.rs", "src/Main.java", "src/Helper.kt"],
+            "commit 2",
+        );
+        checkout_commit(&repo, commit2);
+
+        // Inside AFTER_FENCE_BUILD (while candidate rows are in SQLite, before
+        // step 9 discards them):
+        // 1. Verify an in-flight JVM query holding `old_snapshot` still sees
+        //    only commit 1 (`javaV1`, not `javaV2`).
+        // 2. Dirty the checkout so step 9 refuses `worktree_changed`.
+        let dirty_root = root.clone();
+        let in_flight_snapshot = Arc::clone(&old_snapshot);
+        let in_flight_saw_v1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let in_flight_flag = Arc::clone(&in_flight_saw_v1);
+        crate::revision_record::AFTER_FENCE_BUILD.with_borrow_mut(|slot| {
+            *slot = Some(Box::new(move || {
+                let found = in_flight_snapshot
+                    .analyzer()
+                    .search_definitions("javaV.*", false);
+                let names: Vec<String> = found.iter().map(|u| u.short_name().to_owned()).collect();
+                assert!(
+                    names.iter().any(|n| n.contains("javaV1"))
+                        && !names.iter().any(|n| n.contains("javaV2")),
+                    "in-flight JVM query saw candidate symbols: {names:?}"
+                );
+                in_flight_flag.store(true, Ordering::SeqCst);
+                write(
+                    &dirty_root,
+                    "src/Main.java",
+                    "public class Main { public int dirty() { return 9; } }\n",
+                );
+            }));
+        });
+
+        let err = service
+            .call_tool_value("update_to_revision", json!({"to": commit2.to_string()}))
+            .unwrap_err();
+        assert_eq!(err.code, SearchToolsServiceErrorCode::WorkspaceUnavailable);
+        assert_eq!(err.workspace_incomplete_reason(), Some("worktree_changed"));
+        assert_eq!(err.workspace_incomplete_retryable(), Some(true));
+        assert!(in_flight_saw_v1.load(Ordering::SeqCst));
+
+        // Store logical dump must equal pre-fence dump, with 0 pending rows and
+        // 0 FK violations.
+        let post_dump = logical_dump_non_content_addressed_tables(&store);
+        assert_eq!(
+            post_dump, pre_dump,
+            "refused candidate leaked rows into the analyzer store"
+        );
+        let (pending, fk_violations) = store.conn.execute(|conn| {
+            let pending: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pending_candidate_revisions",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let fk: i64 = conn
+                .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            (pending, fk)
+        });
+        assert_eq!(pending, 0);
+        assert_eq!(fk_violations, 0);
+
+        // Subsequent query answers cleanly from commit 1 (both Rust and JVM).
+        let symbols = service
+            .call_tool_value(
+                "search_symbols",
+                json!({"patterns": ["rust_v.*|javaV.*|ktV.*"]}),
+            )
+            .unwrap();
+        let text = symbols.to_string();
+        assert!(
+            text.contains("rust_v1") && text.contains("javaV1") && text.contains("ktV1"),
+            "previous snapshot symbols missing after refusal: {symbols}"
+        );
+        assert!(
+            !text.contains("rust_v2") && !text.contains("javaV2") && !text.contains("ktV2"),
+            "refused candidate symbols leaked to query: {symbols}"
+        );
+
+        // A later `update_paths` (empty fence) still answers from the previous
+        // snapshot cleanly with fresh non-reused revision numbers.
+        service
+            .call_tool_value("update_paths", json!({"paths": []}))
+            .expect("post-refusal update_paths");
+        let after_update_paths = service
+            .call_tool_value(
+                "search_symbols",
+                json!({"patterns": ["rust_v.*|javaV.*|ktV.*"]}),
+            )
+            .unwrap();
+        assert!(after_update_paths.to_string().contains("rust_v1"));
+        assert!(after_update_paths.to_string().contains("javaV1"));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: refusing a candidate lease after the revision fence committed left its database projection installed"
+    )]
+    fn update_to_revision_pin_failure_discards_the_candidate_fence() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        write(
+            &root,
+            "Cargo.toml",
+            "[package]\nname='pin_fence'\nversion='0.1.0'\n",
+        );
+        write(&root, "src/lib.rs", "pub fn before_fence() {}\n");
+        let before = commit_paths(&repo, &root, &["Cargo.toml", "src/lib.rs"], "before");
+        // The first persisted build opens the default workspace-local store
+        // beneath `.bifrost/cache` after it has listed the workspace. Creating
+        // `.bifrost` then moves the fixture root into the racy ignore-input
+        // window, so capture refuses its closing re-listing and records no
+        // revision (#15183). Pre-create the store before the quiet window.
+        std::fs::create_dir_all(
+            root.join(brokk_bifrost_core::gitblob::PROJECT_DIR_NAME)
+                .join(brokk_bifrost_core::gitblob::CACHE_SUBDIR_NAME),
+        )
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(2100));
+        let aged_root = brokk_bifrost_core::content_digest::stat_identity(&root).unwrap();
+        let service = SearchToolsService::new_manual_persisted(root.clone())
+            .unwrap()
+            .with_captured_revision();
+        assert_eq!(
+            brokk_bifrost_core::content_digest::stat_identity(&root).unwrap(),
+            aged_root,
+            "building the persisted service must not move the aged fixture root"
+        );
+        let snapshot = Arc::clone(&service.read_session().unwrap().as_ref().unwrap().snapshot);
+        let store = snapshot.store().unwrap();
+        let before_dump = logical_dump_non_content_addressed_tables(store);
+        write(&root, "src/lib.rs", "pub fn after_fence() {}\n");
+        let after = commit_paths(&repo, &root, &["src/lib.rs"], "after");
+        checkout_commit(&repo, after);
+        crate::revision_record::AFTER_FENCE_BUILD.with_borrow_mut(|slot| {
+            *slot = Some(Box::new(|| FAIL_NEXT_SESSION_PIN_WRITE.set(true)));
+        });
+
+        let error = service
+            .call_tool_value("update_to_revision", json!({"to": after.to_string()}))
+            .unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("pin replacement workspace revisions"),
+            "{error:?}"
+        );
+        {
+            let guard = service.read_session().unwrap();
+            let session = guard.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&session.snapshot, &snapshot));
+            assert_eq!(session.revision.as_ref().unwrap().commit, before);
+        }
+        assert_eq!(
+            logical_dump_non_content_addressed_tables(store),
+            before_dump
+        );
+        assert_eq!(
+            service
+                .call_tool_value("update_to_revision", json!({"to": after.to_string()}))
+                .unwrap()["revision"],
+            after.to_string()
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15243: changing HOME's global git ignore file during capture under isolation must fail closed with a typed retryable refusal and preserve the prior snapshot"
+    )]
+    fn home_ignore_file_change_during_capture_refuses_typed_error_and_preserves_snapshot() {
+        let ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        write(
+            &root,
+            "Cargo.toml",
+            "[package]\nname = \"home_race\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(&root, "src/lib.rs", "pub fn home_race_before() {}\n");
+        let commit1 = commit_paths(&repo, &root, &["Cargo.toml", "src/lib.rs"], "commit 1");
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+
+        let service = SearchToolsService::new_manual_ephemeral(root.clone())
+            .unwrap()
+            .with_captured_revision();
+        write(&root, "src/lib.rs", "pub fn home_race_after() {}\n");
+        let commit2 = commit_paths(&repo, &root, &["src/lib.rs"], "commit 2");
+        checkout_commit(&repo, commit2);
+
+        // Mutate the isolated HOME's global git ignore file during step 8/9
+        // candidate verification so candidate ignore-input capture sees a real
+        // change in HOME.
+        let global_ignore = ignore_home.global_git_ignore();
+        crate::revision_record::AFTER_FENCE_BUILD.with_borrow_mut(|slot| {
+            *slot = Some(Box::new(move || {
+                std::fs::write(&global_ignore, "*.ignored_by_home_race\n").unwrap();
+            }));
+        });
+
+        let err = service
+            .call_tool_value("update_to_revision", json!({"to": commit2.to_string()}))
+            .unwrap_err();
+        assert_eq!(err.code, SearchToolsServiceErrorCode::WorkspaceUnavailable);
+        assert_eq!(
+            err.workspace_incomplete_reason(),
+            Some("update_not_certified")
+        );
+        assert_eq!(err.workspace_incomplete_retryable(), Some(true));
+
+        // Prior published snapshot and recorded revision remain untouched.
+        let symbols = service
+            .call_tool_value("search_symbols", json!({"patterns": ["home_race_.*"]}))
+            .unwrap();
+        assert!(
+            symbols.to_string().contains("home_race_before"),
+            "{symbols}"
+        );
+        assert!(
+            !symbols.to_string().contains("home_race_after"),
+            "{symbols}"
+        );
+        assert_eq!(
+            service
+                .read_session()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .revision
+                .as_ref()
+                .map(|r| r.commit),
+            Some(commit1)
+        );
+
+        // Once the isolated HOME ignore file settles past the racy window, retry succeeds.
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        let ok = service
+            .call_tool_value("update_to_revision", json!({"to": commit2.to_string()}))
+            .unwrap();
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["revision"], commit2.to_string());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15243: an unchanging private HOME keeps update_to_revision hermetic even while an unrelated external directory churns"
+    )]
+    fn unchanging_private_home_allows_update_to_revision_while_external_dir_churns() {
+        let ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        assert_eq!(
+            std::env::var_os("HOME").as_deref(),
+            Some(ignore_home.home().as_os_str())
+        );
+        assert_eq!(
+            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            Some(ignore_home.xdg_config_home().as_os_str())
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        write(
+            &root,
+            "Cargo.toml",
+            "[package]\nname = \"home_hermetic\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(&root, "src/lib.rs", "pub fn hermetic_before() {}\n");
+        commit_paths(&repo, &root, &["Cargo.toml", "src/lib.rs"], "commit 1");
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+
+        let external_churn_dir = tempfile::tempdir().unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let churn_path = external_churn_dir.path().join("churn");
+        let churner = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                let _ = std::fs::write(&churn_path, "tick");
+                let _ = std::fs::remove_file(&churn_path);
+            }
+        });
+
+        let service = SearchToolsService::new_manual_ephemeral(root.clone())
+            .unwrap()
+            .with_captured_revision();
+        write(&root, "src/lib.rs", "pub fn hermetic_after() {}\n");
+        let commit2 = commit_paths(&repo, &root, &["src/lib.rs"], "commit 2");
+        checkout_commit(&repo, commit2);
+
+        let ok = service
+            .call_tool_value("update_to_revision", json!({"to": commit2.to_string()}))
+            .unwrap();
+        stop.store(true, Ordering::Relaxed);
+        churner.join().unwrap();
+
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["revision"], commit2.to_string());
+        let symbols = service
+            .call_tool_value("search_symbols", json!({"patterns": ["hermetic_.*"]}))
+            .unwrap();
+        assert!(symbols.to_string().contains("hermetic_after"), "{symbols}");
+        assert!(
+            !symbols.to_string().contains("hermetic_before"),
+            "{symbols}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15251: update_to_revision must report the same retryable flag across Steps 6, 8, and 9 for the same Transient cause"
+    )]
+    fn update_to_revision_same_transient_cause_reports_consistent_retryable_across_steps_6_8_9() {
+        use brokk_bifrost_core::analyzer::project::{
+            FilesystemProject, IgnoreInputPreflight, IgnoreObservationError,
+            InputReceiptUnavailable, ObservedWorkspaceFileListing, ProjectCoverage,
+            RetainedIgnoreObservation, SharedWorkspaceFileListing,
+        };
+
+        #[derive(Clone)]
+        enum InjectMode {
+            Normal,
+            PassPreflight,
+            Step6(InputReceiptUnavailable),
+            Observation(InputReceiptUnavailable),
+        }
+
+        struct StepInjectingProject {
+            base: FilesystemProject,
+            mode: Arc<std::sync::Mutex<InjectMode>>,
+        }
+
+        impl Project for StepInjectingProject {
+            fn root(&self) -> &Path {
+                self.base.root()
+            }
+            fn coverage(&self) -> ProjectCoverage {
+                self.base.coverage()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<crate::analyzer::Language> {
+                self.base.analyzer_languages()
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.base.all_files()
+            }
+            fn all_files_shared(&self) -> std::io::Result<Arc<BTreeSet<ProjectFile>>> {
+                self.base.all_files_shared()
+            }
+            fn all_files_with_omissions(&self) -> std::io::Result<SharedWorkspaceFileListing> {
+                self.base.all_files_with_omissions()
+            }
+            fn analyzable_files(
+                &self,
+                language: crate::analyzer::Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.base.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                self.base.file_by_rel_path(path)
+            }
+            fn is_bifrostignored(&self, path: &Path) -> Result<bool, IgnoreObservationError> {
+                self.base.is_bifrostignored(path)
+            }
+            fn ignore_rules_digest(&self) -> std::io::Result<[u8; 32]> {
+                self.base.ignore_rules_digest()
+            }
+            fn invalidate_cached_file_listing(&self) {
+                self.base.invalidate_cached_file_listing();
+            }
+            fn preflight_ignore_input_timestamps(
+                &self,
+                changed: &BTreeSet<ProjectFile>,
+                directory_scopes: &BTreeSet<ProjectFile>,
+            ) -> Result<IgnoreInputPreflight, InputReceiptUnavailable> {
+                match self.mode.lock().unwrap().clone() {
+                    InjectMode::Normal => self
+                        .base
+                        .preflight_ignore_input_timestamps(changed, directory_scopes),
+                    InjectMode::PassPreflight | InjectMode::Observation(_) => {
+                        Ok(IgnoreInputPreflight::NeedsAcquisition)
+                    }
+                    InjectMode::Step6(cause) => Err(cause),
+                }
+            }
+            fn retained_ignore_observation(&self) -> RetainedIgnoreObservation {
+                match self.mode.lock().unwrap().clone() {
+                    InjectMode::Observation(cause) => {
+                        RetainedIgnoreObservation::InputsUnconfirmed(cause)
+                    }
+                    _ => self.base.retained_ignore_observation(),
+                }
+            }
+            fn all_files_with_ignore_observation(
+                &self,
+            ) -> std::io::Result<ObservedWorkspaceFileListing> {
+                self.all_files_with_ignore_observation_for(&BTreeSet::new())
+            }
+            fn all_files_with_ignore_observation_for(
+                &self,
+                additional: &BTreeSet<ProjectFile>,
+            ) -> std::io::Result<ObservedWorkspaceFileListing> {
+                let mut captured = self
+                    .base
+                    .all_files_with_ignore_observation_for(additional)?;
+                if let InjectMode::Observation(cause) = self.mode.lock().unwrap().clone() {
+                    captured.ignore_observation =
+                        RetainedIgnoreObservation::InputsUnconfirmed(cause);
+                }
+                Ok(captured)
+            }
+        }
+
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        write(
+            &root,
+            "Cargo.toml",
+            "[package]\nname = \"retryable_owner\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(&root, "src/lib.rs", "pub fn retryable_before() {}\n");
+        let commit1 = commit_paths(&repo, &root, &["Cargo.toml", "src/lib.rs"], "commit 1");
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+
+        let mode = Arc::new(std::sync::Mutex::new(InjectMode::Normal));
+        let host = Arc::new(StepInjectingProject {
+            base: FilesystemProject::new(&root).unwrap(),
+            mode: Arc::clone(&mode),
+        });
+        let service = SearchToolsService::new_manual_ephemeral_footgun_for_project(
+            host.clone(),
+            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+        )
+        .unwrap()
+        .with_captured_revision();
+
+        write(&root, "src/lib.rs", "pub fn retryable_after() {}\n");
+        let commit2 = commit_paths(&repo, &root, &["src/lib.rs"], "commit 2");
+        checkout_commit(&repo, commit2);
+        // Settle commit 2's index/directory timestamps so Step 9's real listing
+        // does not hit an accidental racy timestamp before our injected cause.
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+
+        // Capture a real future-timestamp RacyIgnoreInputTimestamp and a real
+        // within-window RacyIgnoreInputTimestamp from an auxiliary temp dir.
+        let racy_probe = tempfile::tempdir().unwrap();
+        let probe_root = racy_probe.path().canonicalize().unwrap();
+        let probe_gitignore = probe_root.join(".gitignore");
+        let probe_project = FilesystemProject::new(&probe_root).unwrap();
+        let probe_changed = BTreeSet::from([ProjectFile::new(&probe_root, ".gitignore")]);
+
+        std::fs::File::create(&probe_gitignore)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() + Duration::from_secs(120)),
+            )
+            .unwrap();
+        let future_racy_cause = probe_project
+            .preflight_ignore_input_timestamps(&probe_changed, &BTreeSet::new())
+            .expect_err("future .gitignore timestamp must produce RacyIgnoreInputTimestamp");
+        assert!(
+            future_racy_cause.racy_timestamp().is_some(),
+            "{future_racy_cause}"
+        );
+
+        let non_racy_transient_cause = InputReceiptUnavailable::new(
+            &root,
+            std::io::Error::other("ignore input directory changed during capture"),
+        );
+        assert!(non_racy_transient_cause.racy_timestamp().is_none());
+
+        let cases: [(&str, InputReceiptUnavailable, bool); 2] = [
+            ("non_racy_transient", non_racy_transient_cause, false),
+            ("future_racy_timestamp", future_racy_cause, false),
+        ];
+
+        for (label, cause, expected_retryable) in cases {
+            // Step 6 refusal
+            *mode.lock().unwrap() = InjectMode::Step6(cause.clone());
+            let step6 = service
+                .call_tool_value("update_to_revision", json!({"to": commit2.to_string()}))
+                .unwrap_err();
+            assert_eq!(
+                step6.code,
+                SearchToolsServiceErrorCode::WorkspaceUnavailable,
+                "{label} step 6: {step6:?}"
+            );
+            assert!(
+                step6.message.contains("ignore inputs cannot be certified"),
+                "{label} step 6 message: {step6:?}"
+            );
+            assert_eq!(
+                step6.workspace_incomplete_reason(),
+                Some("update_not_certified"),
+                "{label} step 6 reason: {step6:?}"
+            );
+            assert_eq!(
+                step6.workspace_incomplete_retryable(),
+                Some(expected_retryable),
+                "{label} step 6 retryable: {step6:?}"
+            );
+
+            // Step 8 refusal
+            *mode.lock().unwrap() = InjectMode::Observation(cause.clone());
+            let step8 = service
+                .call_tool_value("update_to_revision", json!({"to": commit2.to_string()}))
+                .unwrap_err();
+            assert_eq!(
+                step8.code,
+                SearchToolsServiceErrorCode::WorkspaceUnavailable,
+                "{label} step 8: {step8:?}"
+            );
+            assert!(
+                step8
+                    .message
+                    .contains("candidate update cannot be certified"),
+                "{label} step 8 message: {step8:?}"
+            );
+            assert_eq!(
+                step8.workspace_incomplete_reason(),
+                Some("update_not_certified"),
+                "{label} step 8 reason: {step8:?}"
+            );
+            assert_eq!(
+                step8.workspace_incomplete_retryable(),
+                Some(expected_retryable),
+                "{label} step 8 retryable: {step8:?}"
+            );
+
+            // Step 9 refusal
+            *mode.lock().unwrap() = InjectMode::PassPreflight;
+            let mode_for_step9 = Arc::clone(&mode);
+            let cause_for_step9 = cause.clone();
+            crate::revision_record::AFTER_FENCE_BUILD.with_borrow_mut(|slot| {
+                *slot = Some(Box::new(move || {
+                    *mode_for_step9.lock().unwrap() = InjectMode::Observation(cause_for_step9);
+                }));
+            });
+            let step9 = service
+                .call_tool_value("update_to_revision", json!({"to": commit2.to_string()}))
+                .unwrap_err();
+            assert_eq!(
+                step9.code,
+                SearchToolsServiceErrorCode::WorkspaceUnavailable,
+                "{label} step 9: {step9:?}"
+            );
+            assert!(
+                step9
+                    .message
+                    .contains("candidate ignore receipt is no longer certified"),
+                "{label} step 9 message: {step9:?}"
+            );
+            assert_eq!(
+                step9.workspace_incomplete_reason(),
+                Some("update_not_certified"),
+                "{label} step 9 reason: {step9:?}"
+            );
+            assert_eq!(
+                step9.workspace_incomplete_retryable(),
+                Some(expected_retryable),
+                "{label} step 9 retryable: {step9:?}"
+            );
+
+            assert_eq!(
+                step6.workspace_incomplete_retryable(),
+                step8.workspace_incomplete_retryable(),
+                "{label}: step 6 vs step 8 mismatch"
+            );
+            assert_eq!(
+                step8.workspace_incomplete_retryable(),
+                step9.workspace_incomplete_retryable(),
+                "{label}: step 8 vs step 9 mismatch"
+            );
+        }
+
+        // Now drive a real within-window RacyIgnoreInputTimestamp through Steps 6, 8, and 9
+        // and assert all three report `retryable: true`.
+        std::fs::write(&probe_gitignore, "*.tmp\n").unwrap();
+        let within_window_racy_cause = probe_project
+            .preflight_ignore_input_timestamps(&probe_changed, &BTreeSet::new())
+            .expect_err("fresh .gitignore timestamp must produce RacyIgnoreInputTimestamp");
+        assert!(
+            within_window_racy_cause.racy_timestamp().is_some(),
+            "{within_window_racy_cause}"
+        );
+
+        // Step 6 (waits once, then sees the injected racy cause again and refuses retryable=true)
+        *mode.lock().unwrap() = InjectMode::Step6(within_window_racy_cause.clone());
+        let step6 = service
+            .call_tool_value("update_to_revision", json!({"to": commit2.to_string()}))
+            .unwrap_err();
+        assert_eq!(
+            step6.workspace_incomplete_reason(),
+            Some("update_not_certified")
+        );
+        assert_eq!(step6.workspace_incomplete_retryable(), Some(true));
+
+        // Step 8
+        *mode.lock().unwrap() = InjectMode::Observation(within_window_racy_cause.clone());
+        let step8 = service
+            .call_tool_value("update_to_revision", json!({"to": commit2.to_string()}))
+            .unwrap_err();
+        assert_eq!(
+            step8.workspace_incomplete_reason(),
+            Some("update_not_certified")
+        );
+        assert_eq!(step8.workspace_incomplete_retryable(), Some(true));
+
+        // Step 9
+        *mode.lock().unwrap() = InjectMode::PassPreflight;
+        let mode_for_step9 = Arc::clone(&mode);
+        let cause_for_step9 = within_window_racy_cause.clone();
+        crate::revision_record::AFTER_FENCE_BUILD.with_borrow_mut(|slot| {
+            *slot = Some(Box::new(move || {
+                *mode_for_step9.lock().unwrap() = InjectMode::Observation(cause_for_step9);
+            }));
+        });
+        let step9 = service
+            .call_tool_value("update_to_revision", json!({"to": commit2.to_string()}))
+            .unwrap_err();
+        assert_eq!(
+            step9.workspace_incomplete_reason(),
+            Some("update_not_certified")
+        );
+        assert_eq!(step9.workspace_incomplete_retryable(), Some(true));
+
+        // Prior published snapshot and recorded revision remain untouched after all refusals.
+        assert_eq!(
+            service
+                .read_session()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .revision
+                .as_ref()
+                .map(|r| r.commit),
+            Some(commit1)
+        );
+
+        // Clearing injection allows a clean retry to commit2.
+        *mode.lock().unwrap() = InjectMode::Normal;
+        let ok = service
+            .call_tool_value("update_to_revision", json!({"to": commit2.to_string()}))
+            .unwrap();
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["revision"], commit2.to_string());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15251: an invalid Git-ignored .bifrostignore introduced before Step 9 must refuse update_not_certified with retryable=false"
+    )]
+    fn step9_invalid_gitignored_bifrostignore_refuses_non_retryable_update_not_certified() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        write(&root, ".gitignore", ".bifrostignore\n");
+        write(
+            &root,
+            "Cargo.toml",
+            "[package]\nname = \"invalid_bifrostignore_step9\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(&root, "src/lib.rs", "pub fn invalid_ignore_before() {}\n");
+        let commit1 = commit_paths(
+            &repo,
+            &root,
+            &[".gitignore", "Cargo.toml", "src/lib.rs"],
+            "commit 1",
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+
+        let service = SearchToolsService::new_manual_ephemeral(root.clone())
+            .unwrap()
+            .with_captured_revision();
+        write(&root, "src/lib.rs", "pub fn invalid_ignore_after() {}\n");
+        let commit2 = commit_paths(&repo, &root, &["src/lib.rs"], "commit 2");
+        checkout_commit(&repo, commit2);
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+
+        // Introduce an invalid Git-ignored `.bifrostignore` right before Step 9
+        // revalidates the candidate listing. Checkout stays clean and tracked
+        // file membership is unchanged, so Step 9 hits the matcher failure.
+        let bifrostignore = root.join(".bifrostignore");
+        crate::revision_record::AFTER_FENCE_BUILD.with_borrow_mut(|slot| {
+            *slot = Some(Box::new(move || {
+                std::fs::write(&bifrostignore, "[z-a]\n").unwrap();
+            }));
+        });
+
+        let err = service
+            .call_tool_value("update_to_revision", json!({"to": commit2.to_string()}))
+            .unwrap_err();
+        assert_eq!(err.code, SearchToolsServiceErrorCode::WorkspaceUnavailable);
+        assert_eq!(
+            err.workspace_incomplete_reason(),
+            Some("update_not_certified"),
+            "{err:?}"
+        );
+        assert_eq!(err.workspace_incomplete_retryable(), Some(false), "{err:?}");
+        assert!(
+            err.message.contains("ignore state could not be observed"),
+            "{err:?}"
+        );
+        assert_eq!(
+            service
+                .read_session()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .revision
+                .as_ref()
+                .map(|r| r.commit),
+            Some(commit1)
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15251: a future-timestamped Git-ignored .bifrostignore that also changes selection before Step 9 must preserve update_not_certified with retryable=false"
+    )]
+    fn step9_future_timestamp_gitignored_bifrostignore_changing_selection_refuses_non_retryable() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        write(&root, ".gitignore", ".bifrostignore\n");
+        write(
+            &root,
+            "Cargo.toml",
+            "[package]\nname = \"future_bifrostignore_step9\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(&root, "src/lib.rs", "pub fn future_ignore_before() {}\n");
+        let commit1 = commit_paths(
+            &repo,
+            &root,
+            &[".gitignore", "Cargo.toml", "src/lib.rs"],
+            "commit 1",
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+
+        let service = SearchToolsService::new_manual_ephemeral(root.clone())
+            .unwrap()
+            .with_captured_revision();
+        write(&root, "src/lib.rs", "pub fn future_ignore_after() {}\n");
+        let commit2 = commit_paths(&repo, &root, &["src/lib.rs"], "commit 2");
+        checkout_commit(&repo, commit2);
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+
+        // Rewrite a Git-ignored `.bifrostignore` with a future timestamp that
+        // also excludes `src/lib.rs`. Step 9 sees both changed selection and an
+        // unconfirmed future-timestamp receipt; the typed non-retryable refusal
+        // must win over `worktree_changed`.
+        let bifrostignore = root.join(".bifrostignore");
+        crate::revision_record::AFTER_FENCE_BUILD.with_borrow_mut(|slot| {
+            *slot = Some(Box::new(move || {
+                std::fs::write(&bifrostignore, "src/lib.rs\n").unwrap();
+                let file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&bifrostignore)
+                    .unwrap();
+                file.set_times(
+                    std::fs::FileTimes::new()
+                        .set_modified(std::time::SystemTime::now() + Duration::from_secs(120)),
+                )
+                .unwrap();
+            }));
+        });
+
+        let err = service
+            .call_tool_value("update_to_revision", json!({"to": commit2.to_string()}))
+            .unwrap_err();
+        assert_eq!(err.code, SearchToolsServiceErrorCode::WorkspaceUnavailable);
+        assert_eq!(
+            err.workspace_incomplete_reason(),
+            Some("update_not_certified"),
+            "{err:?}"
+        );
+        assert_eq!(err.workspace_incomplete_retryable(), Some(false), "{err:?}");
+        assert_eq!(
+            service
+                .read_session()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .revision
+                .as_ref()
+                .map(|r| r.commit),
+            Some(commit1)
+        );
     }
 }

@@ -33,7 +33,8 @@ fn crate_rows_migrate_and_round_trip_glob_routes() {
          SELECT 1, 'crate', id, 0, 'src/lib.rs', 'declared', NULL, NULL FROM blobs;",
     )
     .unwrap();
-    migrate(&mut conn).unwrap();
+    test_apply_migration(&conn, 155);
+    conn.pragma_update(None, "user_version", 155).unwrap();
     assert_eq!(
         conn.query_row(
             "SELECT count(*) FROM rust_crate_container_sources",
@@ -101,7 +102,6 @@ fn crate_rows_migrate_and_round_trip_glob_routes() {
         .unwrap(),
         "[\"test\"]"
     );
-    migrate(&mut conn).unwrap();
     assert_eq!(
         conn.query_row(
             "SELECT count(*) FROM rust_crate_container_sources",
@@ -135,6 +135,16 @@ fn crate_rows_migrate_and_round_trip_glob_routes() {
         conn.query_row("SELECT count(*) FROM blobs", [], |row| row.get::<_, i64>(0))
             .unwrap(),
         1
+    );
+    migrate(&mut conn).unwrap();
+    assert_eq!(
+        conn.query_row("SELECT count(*) FROM rust_crate_topologies", [], |row| row
+            .get::<_, i64>(
+            0
+        ))
+        .unwrap(),
+        0,
+        "the symbolic-reference migration withdraws old derived topologies"
     );
     assert!(current_schema_is_valid(&conn).unwrap());
     validate_foreign_keys(&conn).unwrap();
@@ -209,5 +219,270 @@ fn rust_impl_scope_and_include_invocation_migration_preserves_unknowns() {
     assert_eq!(
         schema_object_definitions_sha256(&conn).unwrap(),
         CURRENT_SCHEMA_OBJECTS_SHA256
+    );
+}
+
+#[test]
+#[hardwon(
+    "#11173: migration 0540 deleted Rust reconciliations with foreign keys off and left feature-discovery rows dangling, so real stores fell back to a fresh cache"
+)]
+fn populated_rust_feature_projections_do_not_prevent_cache_upgrade() {
+    let temp = tempfile::tempdir().unwrap();
+    let source_path = temp.path().join(cache_db_file_name_for_version(500));
+    let mut source = Connection::open(&source_path).unwrap();
+    configure_connection(&mut source).unwrap();
+    source.pragma_update(None, "foreign_keys", false).unwrap();
+    source.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
+    for migration in POST_BASELINE_MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version <= 500)
+    {
+        source.execute_batch(migration.sql).unwrap();
+    }
+    source.pragma_update(None, "user_version", 500).unwrap();
+    source.pragma_update(None, "foreign_keys", true).unwrap();
+    source
+        .execute_batch(
+            "INSERT INTO rust_crate_reconciliations
+               VALUES(lower(hex(zeroblob(32))), 0, 1, zeroblob(32));
+             INSERT INTO rust_feature_discoveries
+               SELECT workspace_id, generation, zeroblob(32), revision
+               FROM rust_crate_reconciliations;
+             INSERT INTO rust_feature_projections
+               SELECT workspace_id, generation, input_digest, zeroblob(32), zeroblob(32),
+                      1, NULL, 'Cargo.toml', '.'
+               FROM rust_feature_discoveries;
+             INSERT INTO rust_feature_projection_packages
+               SELECT workspace_id, generation, input_digest, unit_key, manifest_path,
+                      jsonb('[]'), 1
+               FROM rust_feature_projections;
+             INSERT INTO resolution_unit_summaries(
+                summary_id, lang, unit_kind, unit_key, summary_digest, producer_epoch,
+                derivation_identity, complete, output_digest, publication_state
+             ) VALUES(71, 'go', 'go_package', zeroblob(32), zeroblob(32), 'keep',
+                      zeroblob(32), 1, zeroblob(32), 'complete');",
+        )
+        .unwrap();
+    validate_foreign_keys(&source).unwrap();
+    publication_lineage::require_publication_nonce(&source).unwrap();
+
+    source.pragma_update(None, "foreign_keys", false).unwrap();
+    // Exercise each migration's FK-off behavior on the same fixture before
+    // rolling it back and opening the original store through the production path.
+    let tx = source.transaction().unwrap();
+    for migration in POST_BASELINE_MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version > 500)
+    {
+        tx.execute_batch(migration.sql).unwrap();
+        validate_foreign_keys(&tx)
+            .unwrap_or_else(|error| panic!("after migration {}: {error}", migration.version));
+    }
+    tx.rollback().unwrap();
+    drop(source);
+
+    let conn =
+        open_unified_connection_with_template_dir(&temp.path().join(cache_db_file_name()), None)
+            .unwrap();
+    assert_eq!(
+        cache_migration_version(&conn).unwrap(),
+        CURRENT_MIGRATION_VERSION
+    );
+    validate_foreign_keys(&conn).unwrap();
+    for table in [
+        "rust_crate_reconciliations",
+        "rust_feature_discoveries",
+        "rust_feature_projections",
+        "rust_feature_projection_packages",
+    ] {
+        assert_eq!(
+            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap(),
+            0,
+            "{table} must be withdrawn"
+        );
+    }
+    assert_eq!(
+        conn.query_row(
+            "SELECT producer_epoch FROM resolution_unit_summaries WHERE summary_id=71 AND lang='go'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap(),
+        "keep",
+        "the production opener must import the Go summary, not fall back to a fresh store"
+    );
+}
+
+#[test]
+#[hardwon(
+    "#14219: once M5's topology migration ran after 0531, it deleted Rust topologies under package-route rows that name them, so populated stores failed the foreign-key check"
+)]
+fn populated_package_routes_are_withdrawn_before_rust_topologies() {
+    // The store is at master's schema: the migration before M5's first one,
+    // which adds declaration_kind to Rust summary exports.
+    let first_m5 = POST_BASELINE_MIGRATIONS
+        .iter()
+        .position(|migration| migration.sql.contains("ADD COLUMN declaration_kind"))
+        .expect("registered M5 symbolic-facts migration");
+    assert!(
+        POST_BASELINE_MIGRATIONS[..first_m5]
+            .iter()
+            .any(|migration| migration
+                .sql
+                .contains("CREATE TABLE rust_package_route_unit_inputs(")),
+        "package-route inputs must exist before M5's migrations"
+    );
+    let previous = POST_BASELINE_MIGRATIONS[first_m5 - 1].version;
+    let temp = tempfile::tempdir().unwrap();
+    let source_path = temp.path().join(cache_db_file_name_for_version(previous));
+    let mut source = Connection::open(&source_path).unwrap();
+    configure_connection(&mut source).unwrap();
+    source.pragma_update(None, "foreign_keys", false).unwrap();
+    source.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
+    for migration in POST_BASELINE_MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version <= previous)
+    {
+        source.execute_batch(migration.sql).unwrap();
+    }
+    source
+        .pragma_update(None, "user_version", previous)
+        .unwrap();
+    source.pragma_update(None, "foreign_keys", true).unwrap();
+    let workspace = "0".repeat(64);
+    let source_oid = "a".repeat(40);
+    source
+        .execute_batch(&format!(
+            "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision)
+               VALUES('{workspace}', 'rust', 0, 1);
+             INSERT INTO workspace_file_versions(
+                file_version_id, workspace_id, lang, generation, input_kind, rel_path,
+                blob_oid, projection_digest, valid_from, file_present
+             ) VALUES(10, '{workspace}', 'rust', 0, 'source', 'src/lib.rs',
+                      '{source_oid}', '{digest}', 1, NULL),
+                     (11, '{workspace}', 'rust', 0, 'configuration', 'Cargo.toml',
+                      '{manifest_oid}', NULL, 1, 1);
+             INSERT INTO blobs(id, blob_oid, lang) VALUES(20, '{source_oid}', 'rust');
+             INSERT INTO rust_crate_topologies(
+                topology_id, topology_digest, crate_key, producer_epoch, target_kind,
+                crate_name, edition, prelude, cfg_atoms, inventory_complete, publication_state
+             ) VALUES(30, zeroblob(32), zeroblob(32), 'route-upgrade-test', 'lib', 'sample',
+                      '2021', 'std', jsonb('[]'), 1, 'building');
+             INSERT INTO rust_crate_versions(
+                workspace_id, lang, generation, crate_key, valid_from, valid_until,
+                manifest_file_version_id, topology_id
+             ) VALUES('{workspace}', 'rust', 0, zeroblob(32), 1, NULL, 11, 30);
+             INSERT INTO rust_package_route_versions(
+                route_set_id, workspace_id, generation, manifest_path, manifest_file_version_id,
+                valid_from, valid_until, derivation_identity, input_digest, output_digest
+             ) VALUES(40, '{workspace}', 0, 'Cargo.toml', 11, 1, NULL,
+                      zeroblob(32), zeroblob(32), zeroblob(32));
+             INSERT INTO rust_package_route_unit_inputs(
+                unit_input_id, route_set_id, workspace_id, generation, unit_key,
+                configuration_digest, topology_id, walk_input_digest, input_kind
+             ) VALUES(50, 40, '{workspace}', 0, zeroblob(32), zeroblob(32), 30, NULL, 'healthy');
+             INSERT INTO rust_package_route_input_reads(
+                unit_input_id, workspace_id, generation, rel_path, read_kind, probe_key,
+                selected_path, content_oid, present
+             ) VALUES(50, '{workspace}', 0, 'src/lib.rs', 'source', 'src/lib.rs',
+                      'src/lib.rs', '{source_oid}', 1);
+             INSERT INTO rust_package_route_source_inputs(
+                route_set_id, rel_path, content_oid, input_kind, owner_manifest
+             ) VALUES(40, 'src/lib.rs', '{source_oid}', 'source', 'Cargo.toml');
+             INSERT INTO rust_package_target_claims(route_set_id, unit_key, rel_path)
+               VALUES(40, zeroblob(32), 'src/lib.rs');
+             INSERT INTO rust_package_unavailable_targets(
+                route_set_id, unit_key, target_kind, target_name, declared_root,
+                normalized_workspace_root, configuration_digest, reason
+             ) VALUES(40, randomblob(32), 'bin', 'tool', '../tool.rs', NULL, zeroblob(32),
+                      'outside_workspace');
+             INSERT INTO rust_workspace_claimed_paths(
+                workspace_id, generation, unit_key, rel_path, derivation_identity,
+                valid_from, valid_until
+             ) VALUES('{workspace}', 0, zeroblob(32), 'src/lib.rs', zeroblob(32), 1, NULL);
+             INSERT INTO resolution_unit_summaries(
+                summary_id, lang, unit_kind, unit_key, summary_digest, producer_epoch,
+                derivation_identity, complete, output_digest, publication_state
+             ) VALUES(71, 'go', 'go_package', zeroblob(32), zeroblob(32), 'keep',
+                      zeroblob(32), 1, zeroblob(32), 'complete');",
+            digest = "b".repeat(64),
+            manifest_oid = "c".repeat(40),
+        ))
+        .unwrap();
+    validate_foreign_keys(&source).unwrap();
+    publication_lineage::require_publication_nonce(&source).unwrap();
+
+    // Name the first migration that leaves an orphan, then roll back and open
+    // the original store through the production path.
+    source.pragma_update(None, "foreign_keys", false).unwrap();
+    let tx = source.transaction().unwrap();
+    for migration in POST_BASELINE_MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version > previous)
+    {
+        tx.execute_batch(migration.sql).unwrap();
+        validate_foreign_keys(&tx)
+            .unwrap_or_else(|error| panic!("after migration {}: {error}", migration.version));
+    }
+    tx.rollback().unwrap();
+    drop(source);
+
+    let conn =
+        open_unified_connection_with_template_dir(&temp.path().join(cache_db_file_name()), None)
+            .unwrap();
+    assert_eq!(
+        cache_migration_version(&conn).unwrap(),
+        CURRENT_MIGRATION_VERSION
+    );
+    let violations: i64 = conn
+        .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(violations, 0, "foreign_key_check must be clean");
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+    for table in [
+        "rust_package_route_input_reads",
+        "rust_package_route_source_inputs",
+        "rust_package_route_unit_inputs",
+        "rust_package_target_claims",
+        "rust_package_unavailable_targets",
+        "rust_package_route_versions",
+        "rust_workspace_claimed_paths",
+        "rust_crate_versions",
+        "rust_crate_topologies",
+    ] {
+        assert_eq!(
+            count(&format!("SELECT count(*) FROM {table}")),
+            0,
+            "{table} must be withdrawn"
+        );
+    }
+    // Source facts and the Go summary survive, so the store was upgraded in
+    // place rather than replaced by a fresh one.
+    assert_eq!(count("SELECT count(*) FROM workspace_revisions"), 1);
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM workspace_file_versions
+             WHERE file_version_id IN (10, 11) AND lang = 'rust'"
+        ),
+        2
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM blobs WHERE id = 20 AND lang = 'rust'"),
+        1
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT producer_epoch FROM resolution_unit_summaries WHERE summary_id=71 AND lang='go'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap(),
+        "keep",
+        "the production opener must import the Go summary, not fall back to a fresh store"
     );
 }

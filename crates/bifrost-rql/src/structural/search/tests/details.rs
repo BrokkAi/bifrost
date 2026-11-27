@@ -2443,3 +2443,416 @@ fn split_call_binding_refusal_leaves_earlier_files_uncached() {
             .is_none()
     );
 }
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#15052: content-derived row ids default to row-file scope and opt-outs are pinned"
+)]
+fn every_stable_id_field_has_explicit_or_default_identity_scope_and_opt_outs_are_pinned() {
+    let mut actual_row_file_path_scoped = Vec::new();
+    let mut actual_path_scoped = Vec::new();
+    let mut actual_cross_file = Vec::new();
+    let mut actual_non_stable_id_named = Vec::new();
+    let mut row_file_count = 0usize;
+
+    for domain in ALL_DETAILED_CODE_QUERY_DOMAINS {
+        for field in domain.row_fields() {
+            let entry = (domain.label(), field.name);
+            match field.scalar_type {
+                CodeQueryRowScalarType::StableId => match field.identity_scope {
+                    CodeQueryIdentityScope::RowFile => {
+                        row_file_count += 1;
+                    }
+                    CodeQueryIdentityScope::RowFilePathScoped => {
+                        actual_row_file_path_scoped.push(entry);
+                    }
+                    CodeQueryIdentityScope::PathScoped => {
+                        actual_path_scoped.push(entry);
+                    }
+                    CodeQueryIdentityScope::CrossFile(reason) => {
+                        assert!(
+                            !reason.trim().is_empty(),
+                            "{}.{} CrossFile opt-out must state what entity it names",
+                            domain.label(),
+                            field.name
+                        );
+                        actual_cross_file.push(entry);
+                    }
+                    CodeQueryIdentityScope::NotAnIdentifier => {
+                        panic!(
+                            "{}.{} is StableId and must not have identity_scope NotAnIdentifier",
+                            domain.label(),
+                            field.name
+                        );
+                    }
+                },
+                other => {
+                    assert_eq!(
+                        field.identity_scope,
+                        CodeQueryIdentityScope::NotAnIdentifier,
+                        "{}.{} ({other:?}) is not StableId so its identity_scope must be NotAnIdentifier",
+                        domain.label(),
+                        field.name
+                    );
+                    let id_like = field.name == "id"
+                        || field.name == "identity"
+                        || field.name.ends_with("_id")
+                        || field.name.ends_with("_ids")
+                        || field.name.ends_with("_identity")
+                        || field.name.ends_with("_site")
+                        || field.name.ends_with("_scope");
+                    if id_like
+                        && !matches!(
+                            other,
+                            CodeQueryRowScalarType::DeclarationIdentity
+                                | CodeQueryRowScalarType::ConstrainedEnum
+                                | CodeQueryRowScalarType::Boolean
+                                | CodeQueryRowScalarType::Integer
+                        )
+                    {
+                        actual_non_stable_id_named.push(entry);
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        row_file_count > 0,
+        "expected content-derived StableId fields to default to RowFile"
+    );
+
+    actual_row_file_path_scoped.sort_unstable();
+    actual_path_scoped.sort_unstable();
+    actual_cross_file.sort_unstable();
+    actual_non_stable_id_named.sort_unstable();
+
+    assert_eq!(
+        actual_row_file_path_scoped.as_slice(),
+        &[
+            ("assignment_relation", "id"),
+            ("branch_relation", "id"),
+            ("failure_handler_state", "id"),
+            ("loop_relation", "id"),
+            ("python_rule_fact", "id"),
+            ("structural_match", "id"),
+        ],
+        "RowFilePathScoped ids must encode their own row's file"
+    );
+
+    // Every .path_scoped() opt-out is audited against its minting site to prove
+    // it already folds the path or a workspace-unique identity.
+    const EXPECTED_PATH_SCOPED: &[(&str, &str)] = &[
+        ("absent_member_finding", "id"),
+        ("absent_member_witness", "finding_id"),
+        ("absent_member_witness", "id"),
+        ("assignment_relation", "assignment_point_id"),
+        ("assignment_relation", "procedure_id"),
+        ("binding_initializer_call", "establishment_event_id"),
+        ("binding_initializer_call", "id"),
+        ("build_configuration", "id"),
+        ("build_target", "id"),
+        ("call_binding", "program_point_id"),
+        ("call_result", "call_id"),
+        ("call_result", "id"),
+        ("call_result", "point_id"),
+        ("call_result", "procedure_id"),
+        ("call_site", "program_point_id"),
+        ("call_site", "site_id"),
+        ("callable_metrics", "id"),
+        ("callable_metrics", "site_id"),
+        ("callable_signature", "id"),
+        ("callable_signature", "site_id"),
+        ("class_set_row", "id"),
+        ("configuration_fact", "id"),
+        ("control_edge", "id"),
+        ("control_edge", "procedure_id"),
+        ("control_edge", "source_id"),
+        ("control_edge", "target_id"),
+        ("control_relation", "controlling_edge_id"),
+        ("control_relation", "id"),
+        ("control_relation", "procedure_id"),
+        ("control_relation", "source_id"),
+        ("control_relation", "target_id"),
+        ("cpp_expression", "id"),
+        ("cross_domain", "code_id"),
+        ("cross_domain", "dependency_id"),
+        ("cross_domain", "id"),
+        ("declaration", "site_id"),
+        ("declaration_state", "id"),
+        ("decorated_parameter", "owner_id"),
+        ("decorated_parameter", "port_id"),
+        ("decorated_parameter", "procedure_id"),
+        ("decorated_parameter", "value_id"),
+        ("dependency_evidence", "id"),
+        ("detached_task_transfer", "call_id"),
+        ("detached_task_transfer", "call_point_id"),
+        ("detached_task_transfer", "id"),
+        ("detached_task_transfer", "procedure_id"),
+        ("detached_task_transfer", "value_id"),
+        ("field_read", "id"),
+        ("field_read", "procedure_id"),
+        ("field_read", "program_point_id"),
+        ("field_write", "id"),
+        ("field_write", "procedure_id"),
+        ("field_write", "program_point_id"),
+        ("flow_endpoint", "id"),
+        ("flow_relation", "id"),
+        ("flow_relation", "procedure_id"),
+        ("flow_relation", "source_id"),
+        ("flow_relation", "target_id"),
+        ("flow_witness", "endpoint_id"),
+        ("flow_witness", "id"),
+        ("guard", "false_edge_id"),
+        ("guard", "false_target_id"),
+        ("guard", "id"),
+        ("guard", "null_target_id"),
+        ("guard", "point_id"),
+        ("guard", "procedure_id"),
+        ("guard", "true_edge_id"),
+        ("guard", "true_target_id"),
+        ("keyed_read_value", "id"),
+        ("loop_relation", "procedure_id"),
+        ("loop_relation", "repeat_edge_id"),
+        ("nilness_operation", "id"),
+        ("nilness_operation", "operation_point_id"),
+        ("nilness_operation", "procedure_id"),
+        ("pending_cleanup_flow", "cleanup_id"),
+        ("pending_cleanup_flow", "id"),
+        ("pending_cleanup_flow", "procedure_id"),
+        ("pending_cleanup_flow", "source_id"),
+        ("pending_cleanup_flow", "target_id"),
+        ("points_to_candidate", "program_point_id"),
+        ("procedure", "artifact_id"),
+        ("procedure", "id"),
+        ("procedure_effect", "id"),
+        ("procedure_effect", "site_id"),
+        ("program_point", "id"),
+        ("program_point", "procedure_id"),
+        ("python_rule_fact", "variable_id"),
+        ("reference_edge", "id"),
+        ("result_contract_failure_use", "consumer_call_id"),
+        ("result_contract_failure_use", "consumer_point_id"),
+        ("result_contract_failure_use", "establishment_point_id"),
+        ("result_contract_failure_use", "failure_edge_id"),
+        ("result_contract_failure_use", "id"),
+        ("result_contract_failure_use", "procedure_id"),
+        ("result_contract_use", "id"),
+        ("result_contract_use", "operation_point_id"),
+        ("result_subject_use", "artifact_id"),
+        ("result_subject_use", "id"),
+        ("result_subject_use", "origin_id"),
+        ("result_subject_use", "procedure_id"),
+        ("result_subject_use", "receiver_call_id"),
+        ("result_subject_use", "receiver_point_id"),
+        ("result_subject_use", "subject_id"),
+        ("rewrite_path", "id"),
+        ("rust_marker_impl", "id"),
+        ("rust_pointer_finding", "id"),
+        ("signature_parameter", "id"),
+        ("signature_parameter", "signature_id"),
+        ("source_set", "id"),
+        ("state_event", "id"),
+        ("state_event", "procedure_id"),
+        ("state_event", "program_point_id"),
+        ("statement_reachability", "id"),
+        ("statement_reachability", "procedure_id"),
+        ("switch_coverage", "id"),
+        ("switch_coverage", "procedure_id"),
+        ("taint_finding", "id"),
+        ("taint_finding", "sink_event_id"),
+        ("topology_edge", "id"),
+        ("typestate_finding", "id"),
+        ("typestate_witness", "finding_id"),
+        ("typestate_witness", "id"),
+    ];
+    assert_eq!(
+        actual_path_scoped.as_slice(),
+        EXPECTED_PATH_SCOPED,
+        "PathScoped opt-out list changed; audit every added opt-out against its minting site"
+    );
+
+    // Every .cross_file(...) opt-out names an entity that may live in another
+    // file; audit against shipped policies before adding or relying on one.
+    const EXPECTED_CROSS_FILE: &[(&str, &str)] = &[
+        ("build_configuration", "configuration_id"),
+        ("build_target", "build_project_id"),
+        ("call_binding", "declared_target_id"),
+        ("call_binding", "formal_layout_id"),
+        ("call_binding", "model_callable_id"),
+        ("call_binding", "receiver_type_id"),
+        ("call_binding", "semantic_target_id"),
+        ("call_binding", "signature_id"),
+        ("call_effect", "target_id"),
+        ("call_result_contract", "target_id"),
+        ("call_site", "argument_identity"),
+        ("call_site", "caller_parameter_identity"),
+        ("call_site", "target_id"),
+        ("cross_domain", "configuration_id"),
+        ("cross_domain", "mapping_id"),
+        ("cross_domain", "owner"),
+        ("decorated_parameter", "annotation_type_id"),
+        ("dependency_evidence", "declared_by"),
+        ("dispatch_target", "target_id"),
+        ("field_read", "field_id"),
+        ("field_write", "field_id"),
+        ("field_write_value", "member_target_id"),
+        ("field_write_value", "receiver_identity_id"),
+        ("flow_endpoint", "plan_ref"),
+        ("flow_relation", "source_ast_id"),
+        ("flow_relation", "target_ast_id"),
+        ("keyed_read_value", "behavior_id"),
+        ("keyed_read_value", "exposure_id"),
+        ("member_family", "family_id"),
+        ("member_family", "id"),
+        ("member_family", "member_id"),
+        ("member_family_edge", "family_id"),
+        ("member_family_edge", "id"),
+        ("member_family_edge", "member_id"),
+        ("member_family_edge", "target_id"),
+        ("procedure_effect", "witness_effect_site_id"),
+        ("procedure_effect", "witness_site_id"),
+        ("python_hierarchy_fact", "declaration_id"),
+        ("python_hierarchy_fact", "id"),
+        ("python_hierarchy_fact", "owner_id"),
+        ("python_hierarchy_fact", "root_declaration_id"),
+        ("python_hierarchy_fact", "root_id"),
+        ("python_hierarchy_fact", "target_id"),
+        ("python_hierarchy_fact", "target_owner_id"),
+        ("python_rule_fact", "owner_id"),
+        ("python_rule_fact", "target_id"),
+        ("resolution_candidate", "canonical_member_id"),
+        ("result_contract_failure_use", "acquisition_id"),
+        ("result_contract_failure_use", "acquisition_site_ast_id"),
+        ("result_contract_failure_use", "acquisition_site_id"),
+        ("result_contract_use", "acquisition_id"),
+        ("result_contract_use", "acquisition_site_ast_id"),
+        ("result_contract_use", "acquisition_site_id"),
+        ("rust_pointer_finding", "origin_id"),
+        ("source_set", "target_id"),
+        ("topology_edge", "from_id"),
+        ("topology_edge", "to_id"),
+        ("typestate_finding", "protocol_ref"),
+    ];
+    assert_eq!(
+        actual_cross_file.as_slice(),
+        EXPECTED_CROSS_FILE,
+        "CrossFile opt-out list changed; audit every entry against shipped policy joins/groups"
+    );
+
+    // Non-StableId String fields whose names look like identifiers are pinned
+    // here so a new content-derived id cannot bypass StableId's RowFile default
+    // by declaring Scalar::String.
+    const EXPECTED_NON_STABLE_ID_NAMED: &[(&str, &str)] = &[
+        ("call_binding", "model_activation_source_id"),
+        ("call_binding", "model_id"),
+        ("call_binding", "model_record_id"),
+        ("call_binding", "pack_id"),
+        ("call_binding", "path_identity"),
+        ("call_binding", "selector_summary_id"),
+        ("call_binding", "selector_summary_model_id"),
+        ("call_binding", "selector_summary_pack_id"),
+        ("call_binding", "selector_summary_record_id"),
+        ("call_effect", "effect_id"),
+        ("call_effect", "model_id"),
+        ("call_effect", "pack_id"),
+        ("call_effect", "summary_id"),
+        ("call_result_contract", "model_id"),
+        ("call_result_contract", "pack_id"),
+        ("call_result_contract", "summary_id"),
+        ("call_result_obligation", "model_id"),
+        ("call_result_obligation", "pack_id"),
+        ("call_result_obligation", "summary_id"),
+        ("detached_task_transfer", "object_id"),
+        ("keyed_read_value", "refinement_identity"),
+        ("literal_occurrence", "identity"),
+        ("points_to_candidate", "object_id"),
+        ("procedure_effect", "effect_id"),
+        ("procedure_effect", "model_id"),
+        ("procedure_effect", "pack_id"),
+        ("procedure_effect", "summary_id"),
+        ("receiver_evidence", "model_id"),
+        ("receiver_evidence", "pack_id"),
+        ("result_contract_failure_use", "model_id"),
+        ("result_contract_failure_use", "pack_id"),
+        ("result_contract_failure_use", "summary_id"),
+        ("result_contract_use", "model_id"),
+        ("result_contract_use", "pack_id"),
+        ("result_contract_use", "summary_id"),
+    ];
+    assert_eq!(
+        actual_non_stable_id_named.as_slice(),
+        EXPECTED_NON_STABLE_ID_NAMED,
+        "Non-StableId id-named field list changed; use Scalar::StableId for content-derived ids"
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#15052: approach C keeps rendered RQL ids unchanged across byte-identical files"
+)]
+fn byte_identical_files_keep_unchanged_rendered_ids_for_row_file_fields() {
+    let source = "import math\ndef hyp(a, b):\n    return math.sqrt(a ** 2 + b ** 2)\n";
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("a.py", source)
+        .file("b.py", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+
+    let call_query = CodeQuery::from_sexp("(result-detail full (language python (call :arity 1)))")
+        .expect("call query parses");
+    let call_detailed = execute_code_query_detailed(
+        workspace.analyzer(),
+        &call_query,
+        CodeQueryExecutionLimits::default(),
+        None,
+    );
+    assert_eq!(call_detailed.result.results.len(), 2);
+    let rows_by_path: BTreeMap<_, _> = call_detailed
+        .result
+        .results
+        .iter()
+        .zip(&call_detailed.evidence)
+        .map(|(item, evidence)| {
+            let row = item.value.row();
+            let path = rel_path_string(&evidence.file);
+            let id = row.field("id").unwrap().unwrap();
+            let ast_id = row.field("ast_id").unwrap().unwrap();
+            (path, (id, ast_id))
+        })
+        .collect();
+    assert_ne!(
+        rows_by_path["a.py"].0, rows_by_path["b.py"].0,
+        "StructuralMatch.id is PathScoped"
+    );
+    assert_eq!(
+        rows_by_path["a.py"].1, rows_by_path["b.py"].1,
+        "StructuralMatch.ast_id stays content-derived and unchanged under approach C"
+    );
+
+    let shape_query =
+        CodeQuery::from_sexp("(result-detail full (call-shape (language python (call :arity 1))))")
+            .expect("call-shape query parses");
+    let shape_detailed = execute_code_query_detailed(
+        workspace.analyzer(),
+        &shape_query,
+        CodeQueryExecutionLimits::default(),
+        None,
+    );
+    assert_eq!(shape_detailed.result.results.len(), 2);
+    let shape_site_ids: BTreeMap<_, _> = shape_detailed
+        .result
+        .results
+        .iter()
+        .zip(&shape_detailed.evidence)
+        .map(|(item, evidence)| {
+            let path = rel_path_string(&evidence.file);
+            let site_id = item.value.row().field("site_id").unwrap().unwrap();
+            (path, site_id)
+        })
+        .collect();
+    assert_eq!(
+        shape_site_ids["a.py"], shape_site_ids["b.py"],
+        "CallShape.site_id stays content-derived and unchanged under approach C"
+    );
+}

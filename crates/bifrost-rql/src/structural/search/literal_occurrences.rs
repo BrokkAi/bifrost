@@ -162,10 +162,10 @@ pub(super) fn expansions_for_seed(seed: &SeedMatch) -> Vec<PipelineExpansion> {
         argument_index,
     };
     vec![pipeline_expansion(PipelineValue::LiteralOccurrence(
-        LiteralOccurrenceValue {
+        Box::new(LiteralOccurrenceValue {
             row,
             file: seed.file.clone(),
             source_range: node.range,
-        },
+        }),
     ))]
 }

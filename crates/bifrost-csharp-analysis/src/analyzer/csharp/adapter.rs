@@ -189,7 +189,7 @@ impl CSharpAdapter {
         owners
             .into_iter()
             .map(|id| {
-                let environment = store.csharp_owner_environment(id)?.ok_or_else(|| {
+                let environment = store.csharp_owner_environment(brokk_bifrost_analysis::analyzer::store::csharp_compilation::CSharpCompilationSetRef { id:set,output_digest:digest },id)?.ok_or_else(|| {
                     StoreError::corrupt(format!("compilation {id} has no owner environment"))
                 })?;
                 Ok(SymbolEnvironment {

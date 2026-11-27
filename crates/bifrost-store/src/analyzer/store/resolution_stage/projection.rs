@@ -189,7 +189,7 @@ impl SelectedResolutionStage<'_, '_> {
             return Ok(None);
         }
         self.selection.mark_stage_used();
-        let committed = self.selection.with_owned_temp_transaction(|connection| {
+        let committed = self.with_temp_transaction(|connection| {
             let result =
                 with_resolution_read_progress_handler(connection, cancellation, |connection| {
                     Ok(match project(connection)? {
@@ -208,7 +208,7 @@ impl SelectedResolutionStage<'_, '_> {
         })?;
         Ok(committed.map(|(value, changed)| {
             if changed {
-                self.selection.note_stage_content_commit();
+                self.note_content_commit();
             }
             value
         }))

@@ -4,8 +4,8 @@ use brokk_bifrost_analysis::analyzer::read_ledger::{
     LookupKind, LookupQuestion, ReadKey, ReadLedger,
 };
 use brokk_bifrost_analysis::analyzer::read_verification::{
-    ChangedFacts, HeadInputs, LookupMemo, LookupReplayLimits, NoSummaryAnswers, replay_lookup,
-    verify_read_set,
+    ChangedFacts, HeadInputs, LookupMemo, LookupReplayAnswer, LookupReplayLimits, NoSummaryAnswers,
+    replay_lookup, verify_read_set,
 };
 use brokk_bifrost_analysis::analyzer::usages::{
     ExplicitCandidateProvider, FuzzyResult, UsageFinder, UsageQueryCompletion, find_usages,
@@ -39,31 +39,31 @@ fn usage_answer_replay_memo_preserves_limits_and_full_publication() {
     };
     let question = LookupQuestion::declaration(&target);
     let mut memo = LookupMemo::new();
-    assert!(
+    assert!(matches!(
         memo.answer(
             &workspace,
             LookupKind::Usages,
             &question,
             narrow,
             &NoSummaryAnswers
-        )
-        .is_none()
-    );
+        ),
+        LookupReplayAnswer::Unavailable | LookupReplayAnswer::Answer(None)
+    ));
     assert!(
         memo.is_empty(),
         "a refused query must not fill the replay memo"
     );
     let narrow_query = UsageFinder::new().query(analyzer, std::slice::from_ref(&target), 0, 1000);
     let narrow_digest = usage_answer_digest(&narrow_query, &target);
-    let wide_hit = memo
-        .answer(
-            &workspace,
-            LookupKind::Usages,
-            &question,
-            wide,
-            &NoSummaryAnswers,
-        )
-        .expect("wide answer");
+    let LookupReplayAnswer::Answer(Some(wide_hit)) = memo.answer(
+        &workspace,
+        LookupKind::Usages,
+        &question,
+        wide,
+        &NoSummaryAnswers,
+    ) else {
+        panic!("admitted wide answer")
+    };
     let wide_fill = replay_lookup(
         &workspace,
         LookupKind::Usages,
@@ -125,13 +125,13 @@ fn usage_answer_replay_memo_preserves_limits_and_full_publication() {
     assert_ne!(narrow_callers_digest, wide_callers_hit);
     assert_eq!(
         wide_callers_hit,
-        replay_lookup(
+        LookupReplayAnswer::Answer(replay_lookup(
             &workspace,
             LookupKind::Callers,
             &question,
             wide,
             &NoSummaryAnswers
-        )
+        ))
     );
     let ledger = Arc::new(ReadLedger::new());
     let query = {

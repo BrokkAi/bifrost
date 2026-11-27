@@ -24,7 +24,7 @@ mod rust_departing_tests_tests {
             Language::Rust,
             &[(
                 "lib.rs",
-                "use external::source as renamed; use unused::*; use core::option::{self as options}; use core::marker::Copy::{self as C}; fn f(_: renamed) {}",
+                "use external::source as renamed; use unused::*; use core::option::{self as options}; use core::marker::Copy::{self as C}; fn f(_: renamed) {} mod empty { use unused_empty::*; }",
             )],
         );
         let connection = fixture.analyzer.store().unwrap().conn.lock().unwrap();
@@ -47,8 +47,27 @@ mod rust_departing_tests_tests {
         let glob = routes.iter().find(|r| r.kind == "glob").unwrap();
         assert_eq!(glob.segments, ["unused"]);
         assert!(
-            glob.demands.is_empty(),
-            "unused routes survive without demands: {glob:?}"
+            glob.demands
+                .iter()
+                .all(|d| d.1 == "renamed" && d.2.as_deref() == Some("same_name_glob"))
+                && !glob.demands.is_empty(),
+            "same-scope glob retains same_name_glob demand beside ordinary named use until namespace precedence runs: {glob:?}"
+        );
+        let empty_scope: u32 = connection
+            .query_row(
+                "SELECT root_scope FROM resolution_root_imports WHERE blob_id=?1 AND root_scope<>?2 LIMIT 1",
+                rusqlite::params![blob, scope],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let empty_routes = scope_routes(&connection, blob, empty_scope, &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(empty_routes.len(), 1, "{empty_routes:?}");
+        assert_eq!(empty_routes[0].segments, ["unused_empty"]);
+        assert!(
+            empty_routes[0].demands.is_empty(),
+            "unused routes in scopes without matching references survive without demands: {empty_routes:?}"
         );
         let all_routes = scope_routes(&connection, blob, scope, &cancel)
             .unwrap()

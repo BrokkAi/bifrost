@@ -19,7 +19,8 @@ use std::ops::ControlFlow;
 use std::time::Instant;
 use tree_sitter::Tree;
 
-const MAX_SOURCE_BYTES: usize = 1024 * 1024;
+/// Maximum size in bytes for source subject to the NUL-payload admission proof.
+pub const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 const MAX_EXCLUDED_NODES: usize = 8192;
 const LINE_LIMIT: usize = brokk_bifrost_core::analyzer::common::DEFAULT_MAX_LINE_LENGTH;
 

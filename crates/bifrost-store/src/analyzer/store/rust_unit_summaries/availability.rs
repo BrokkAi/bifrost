@@ -42,7 +42,7 @@ impl RustUnitAvailability {
 
 // The selected crate interval owns the manifest binding. A reused summary
 // retains its original publication inputs across meaning-preserving edits.
-const NORMAL_AVAILABILITY: &str = "SELECT cv.crate_key,t.publication_state,t.producer_epoch=(SELECT epoch FROM analysis_epochs WHERE lang='rust'),v.summary_id,x.publication_state,x.derivation_identity,EXISTS(SELECT 1 FROM resolution_producer_epochs e WHERE e.lang='rust' AND e.producer_epoch=x.producer_epoch),ctx.broad_complete,x.summary_digest,rv.topology_id=cv.topology_id,
+pub(super) const NORMAL_AVAILABILITY: &str = "SELECT cv.crate_key,t.publication_state,t.producer_epoch=(SELECT epoch FROM analysis_epochs WHERE lang='rust'),v.summary_id,x.publication_state,x.derivation_identity,EXISTS(SELECT 1 FROM resolution_producer_epochs e WHERE e.lang='rust' AND e.producer_epoch=x.producer_epoch),ctx.broad_complete,x.summary_digest,rv.topology_id=cv.topology_id,
     (cv.manifest_file_version_id IS NULL OR EXISTS(SELECT 1 FROM workspace_file_versions f WHERE f.file_version_id=cv.manifest_file_version_id AND f.workspace_id=cv.workspace_id AND f.generation=cv.generation AND f.valid_from<=?3 AND (f.valid_until IS NULL OR ?3<f.valid_until)))
     FROM rust_crate_versions cv LEFT JOIN rust_crate_topologies t ON t.topology_id=cv.topology_id
     LEFT JOIN resolution_unit_summary_versions v ON v.workspace_id=cv.workspace_id AND v.lang='rust' AND v.generation=cv.generation AND v.unit_key=cv.crate_key AND v.valid_from<=?3 AND (v.valid_until IS NULL OR ?3<v.valid_until)
@@ -190,6 +190,37 @@ pub fn rust_file_unit_availability(
     selected_files_unit_availability(c, s, &[path.to_owned()])
 }
 
+#[derive(Debug, Clone)]
+pub enum RustFileUnitAvailabilityEntry {
+    Available(RustUnitAvailability),
+    MissingClaim,
+}
+
+/// Classify every direct owner and claim, including missing claims and unpublished units.
+/// Glob receipts verify consulted dependencies through RustSelectedUnitContentIdentity.
+/// A file's receipt therefore needs only direct ownership and claims here.
+pub fn rust_file_unit_availability_all(
+    c: &Connection,
+    s: &WorkspaceSnapshotId,
+    path: &str,
+) -> Result<Vec<([u8; 32], RustFileUnitAvailabilityEntry)>> {
+    let FileUnitKeys { keys, healthy } = direct_file_unit_keys(c, s, path)?;
+    let mut states = Vec::new();
+    for unit in keys {
+        match selected_unit_availability(c, s, &unit)? {
+            None => states.push((unit, RustFileUnitAvailabilityEntry::MissingClaim)),
+            Some(state)
+                if healthy.contains(&unit)
+                    || !matches!(state, RustUnitAvailability::Published { .. }) =>
+            {
+                states.push((unit, RustFileUnitAvailabilityEntry::Available(state)));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(states)
+}
+
 /// Share claims, nearest-package admission, and dependency-closure coverage
 /// between point file questions and all files selected by a package name.
 fn selected_files_unit_availability(
@@ -197,6 +228,97 @@ fn selected_files_unit_availability(
     s: &WorkspaceSnapshotId,
     paths: &[String],
 ) -> Result<Vec<([u8; 32], RustUnitAvailability)>> {
+    let FileUnitKeys { keys, healthy } = selected_files_unit_keys(c, s, paths)?;
+    let mut states = Vec::new();
+    for unit in keys {
+        let state = selected_unit_availability(c, s, &unit)?.ok_or_else(|| {
+            StoreError::stale_generation(format!(
+                "selected target claim {unit:02x?} has no current unit"
+            ))
+        })?;
+        state.require_published_or_stale(&unit)?;
+        // A healthy claim is discovery evidence, not proof of compilation at
+        // the selected mount. Classify it before discarding it: a stale summary
+        // (the window between a binary upgrade and reconcile) is reported to the
+        // caller, which counts it as incomplete, and never turns its owner into
+        // complete emptiness.
+        if healthy.contains(&unit) || !matches!(state, RustUnitAvailability::Published { .. }) {
+            states.push((unit, state));
+        }
+    }
+    Ok(states)
+}
+struct FileUnitKeys {
+    keys: BTreeSet<[u8; 32]>,
+    healthy: BTreeSet<[u8; 32]>,
+}
+
+pub(in crate::analyzer::store) const DIRECT_FILE_UNIT_KEYS: &str = "SELECT v.unit_key
+     FROM main.resolution_unit_summary_members m INDEXED BY resolution_unit_summary_members_path
+     CROSS JOIN main.resolution_unit_summary_versions v
+       INDEXED BY resolution_unit_summary_versions_summary ON v.summary_id=m.summary_id
+     WHERE m.rel_path=?4 AND v.workspace_id=?1 AND v.lang='rust' AND v.generation=?2
+       AND v.valid_from<=?3 AND (v.valid_until IS NULL OR ?3<v.valid_until)
+     UNION ALL
+     SELECT claim.unit_key
+     FROM main.rust_package_target_claims claim INDEXED BY rust_package_claims_path
+     CROSS JOIN main.rust_package_route_versions p USING(route_set_id)
+     WHERE claim.rel_path=?4 AND p.workspace_id=?1 AND p.generation=?2
+       AND p.valid_from<=?3 AND (p.valid_until IS NULL OR ?3<p.valid_until)";
+
+fn direct_file_unit_keys(
+    c: &Connection,
+    s: &WorkspaceSnapshotId,
+    path: &str,
+) -> Result<FileUnitKeys> {
+    let healthy: BTreeSet<_> = super::route_questions::rust_files_units(c, s, &[path.to_owned()])?
+        .into_iter()
+        .map(|(unit, _)| unit)
+        .collect();
+    let mut keys = healthy.clone();
+    let mut direct = c.prepare_cached(DIRECT_FILE_UNIT_KEYS)?;
+    for key in direct.query_map(
+        params![s.workspace_id.as_str(), s.generation.0, s.revision, path],
+        |row| row.get::<_, [u8; 32]>(0),
+    )? {
+        keys.insert(key?);
+    }
+
+    if healthy.is_empty() {
+        let manifests: Vec<_> = Path::new(path)
+            .parent()
+            .into_iter()
+            .flat_map(Path::ancestors)
+            .map(|directory| super::super::rust_crates::stable_path(&directory.join("Cargo.toml")))
+            .collect();
+        let encoded = serde_json::to_string(&manifests).expect("manifest paths serialize");
+        let mut unavailable = c.prepare_cached(
+            "SELECT u.unit_key FROM main.rust_package_unavailable_targets u
+             WHERE u.route_set_id=(
+                 SELECT p.route_set_id FROM main.rust_package_route_versions p
+                 WHERE p.workspace_id=?1 AND p.generation=?2
+                   AND p.valid_from<=?3 AND (p.valid_until IS NULL OR ?3<p.valid_until)
+                   AND p.manifest_path IN (SELECT value FROM json_each(?4))
+                 ORDER BY length(p.manifest_path) DESC LIMIT 1
+             )",
+        )?;
+        for key in unavailable.query_map(
+            params![s.workspace_id.as_str(), s.generation.0, s.revision, encoded],
+            |row| row.get::<_, [u8; 32]>(0),
+        )? {
+            keys.insert(key?);
+        }
+    }
+
+    Ok(FileUnitKeys { keys, healthy })
+}
+
+/// Collect the claims and the subset backed by selected member rows.
+fn selected_files_unit_keys(
+    c: &Connection,
+    s: &WorkspaceSnapshotId,
+    paths: &[String],
+) -> Result<FileUnitKeys> {
     let memberships = super::route_questions::rust_files_units(c, s, paths)?;
     let healthy: BTreeSet<_> = memberships.iter().map(|(unit, _)| *unit).collect();
     let owned: BTreeSet<_> = memberships.iter().map(|(_, path)| path.as_str()).collect();
@@ -251,24 +373,7 @@ fn selected_files_unit_availability(
     )? {
         keys.insert(key?);
     }
-    let mut states = Vec::new();
-    for unit in keys {
-        let state = selected_unit_availability(c, s, &unit)?.ok_or_else(|| {
-            StoreError::stale_generation(format!(
-                "selected target claim {unit:02x?} has no current unit"
-            ))
-        })?;
-        state.require_published_or_stale(&unit)?;
-        // A healthy claim is discovery evidence, not proof of compilation at
-        // the selected mount. Classify it before discarding it: a stale summary
-        // (the window between a binary upgrade and reconcile) is reported to the
-        // caller, which counts it as incomplete, and never turns its owner into
-        // complete emptiness.
-        if healthy.contains(&unit) || !matches!(state, RustUnitAvailability::Published { .. }) {
-            states.push((unit, state));
-        }
-    }
-    Ok(states)
+    Ok(FileUnitKeys { keys, healthy })
 }
 
 /// Name-scoped coverage for package/root naming questions. The dotted name is

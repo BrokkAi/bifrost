@@ -34,7 +34,7 @@ function cargoMetadata() {
   return JSON.parse(
     execFileSync(
       "cargo",
-      ["metadata", "--locked", "--features", "python", "--format-version", "1"],
+      ["metadata", "--locked", "--format-version", "1"],
       { cwd: repositoryRoot, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
     ),
   );

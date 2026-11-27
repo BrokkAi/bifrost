@@ -1293,8 +1293,19 @@ impl StoredDependency {
             sources.iter().map(|(ordinal, _)| *ordinal),
         )?;
         if sources.len() != self.source_count {
-            return Err(StoreError::new(
+            return Err(StoreError::corrupt(
                 "class-set dependency source count does not match its rows",
+            ));
+        }
+        let entry = dependency_entry(
+            self.entry_kind,
+            self.entry_carrier,
+            self.entry_uncertain,
+            self.entry_behavior,
+        )?;
+        if matches!(entry, ClassSetSummaryDependencyEntryRow::Zero) != sources.is_empty() {
+            return Err(StoreError::corrupt(
+                "class-set dependency entry and source witnesses disagree",
             ));
         }
         Ok(ClassSetSummaryDependencyRow {
@@ -1306,12 +1317,7 @@ impl StoredDependency {
                 "dependency output",
             )?),
             consumed_child_lookup_digest: digest(self.lookup, "dependency lookup")?,
-            entry: dependency_entry(
-                self.entry_kind,
-                self.entry_carrier,
-                self.entry_uncertain,
-                self.entry_behavior,
-            )?,
+            entry,
             source_witnesses: sources.into_iter().map(|(_, source)| source).collect(),
         })
     }
@@ -2075,6 +2081,42 @@ mod tests {
             Vec::new(),
         )
         .unwrap()
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15587: a dependency entry that disagreed with its source witnesses was returned as evidence"
+    )]
+    fn dependency_entry_and_source_witness_disagreement_fails_closed() {
+        for damage in [
+            // A zero entry that still lists source witnesses.
+            "UPDATE class_set_summary_dependencies SET entry_kind='zero', entry_carrier_key=NULL, entry_uncertain=0, entry_source_behavior_digest=NULL",
+            // A carrier entry that lists no source witnesses.
+            "UPDATE class_set_summary_dependencies SET entry_source_count=0; DELETE FROM class_set_summary_dependency_sources",
+        ] {
+            let store = store_with_blob();
+            store
+                .publish_class_set_summary(row(1), &CancellationToken::new())
+                .unwrap();
+            {
+                let conn = store.conn.lock().unwrap();
+                conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+                    .unwrap();
+                conn.execute_batch(damage).unwrap();
+                conn.execute_batch("PRAGMA ignore_check_constraints=OFF")
+                    .unwrap();
+            }
+            let error = store
+                .class_set_summary_dependents_of_lookup(digest_byte(14))
+                .unwrap_err();
+            assert!(error.is_corrupt(), "{damage}: {error:?}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("entry and source witnesses disagree"),
+                "{damage}: {error}"
+            );
+        }
     }
 
     fn row(lookup: u8) -> ClassSetSummaryRow {

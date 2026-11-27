@@ -111,7 +111,10 @@ pub(crate) fn open<'a>(
             .open(cancellation)
             .map_err(|error| SemanticProviderError::source_access(error.to_string()))?
         {
-            SelectedResolutionOperationOpenOutcome::Ready(operation) => Some(operation),
+            SelectedResolutionOperationOpenOutcome::Ready(mut operation) => {
+                operation.release_rust_operation_activity();
+                Some(operation)
+            }
             SelectedResolutionOperationOpenOutcome::Cancelled => {
                 unavailable = Cancelled;
                 None
@@ -447,6 +450,22 @@ impl ValueTypeBarrierContext for RustBarrierContext<'_> {
     ) -> Result<(), crate::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason>
     {
         super::std_types::guard_stability::argument_nonmutating(self.analyzer, formal, request)
+    }
+
+    fn guard_type_ref_interior_mutability(
+        &self,
+        ty: &crate::analyzer::semantic_model::TypeRef,
+        request: &mut SemanticRequest<'_>,
+    ) -> crate::analyzer::semantic::partial_flow::guard_bindings::GuardInteriorMutability {
+        super::std_types::guard_stability::type_ref_interior_mutability(self.analyzer, ty, request)
+    }
+
+    fn guard_type_ref_storage_exclusivity(
+        &self,
+        ty: &crate::analyzer::semantic_model::TypeRef,
+        request: &mut SemanticRequest<'_>,
+    ) -> crate::analyzer::semantic::partial_flow::guard_bindings::GuardStorageExclusivity {
+        super::std_types::guard_stability::type_ref_storage_exclusivity(self.analyzer, ty, request)
     }
 
     fn observed_type(
@@ -819,7 +838,12 @@ impl RustBarrierContext<'_> {
                     {
                         return Ok(Undecided(IncompleteType));
                     }
-                    let ranges = self.rust.ranges_limited(unit, 2);
+                    let ranges = {
+                        let _frame = self.rust.retained_operation_read_frame(operation).map_err(
+                            |error| SemanticProviderError::source_access(error.to_string()),
+                        )?;
+                        self.rust.ranges_limited(unit, 2)
+                    };
                     let [range] = ranges.rows.as_slice() else {
                         return Ok(Undecided(IncompleteEnumSurface));
                     };
@@ -983,6 +1007,99 @@ mod tests {
     use crate::analyzer::semantic::SemanticBudget;
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_core::analyzer::model::Language;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#14842: a barrier observation reopened a selected transaction on a syntax memo hit")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: test-only SQL observer issues no answer reads"
+    )]
+    fn prepared_barrier_observation_opens_no_read_transaction() {
+        use crate::analyzer::semantic::ObservationPhase;
+        use brokk_bifrost_core::cache_db::sql_profile::subscribe_test_statements;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='barrier_memo'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                "fn sink(_: u8) {} pub fn probe() { sink(1u8); sink(2u8); }",
+            )
+            .build();
+        let (workspace, rust) =
+            crate::analyzer::rust::test_support::certified_analyzer(project.root());
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let artifact = workspace
+            .materialize_program_semantics(&project.file("src/lib.rs"), &mut request)
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let procedure = artifact
+            .procedures()
+            .iter()
+            .find(|procedure| procedure.call_sites().len() == 2)
+            .unwrap();
+        let procedure = artifact.procedure_handle(procedure.id()).unwrap();
+        let observations = procedure
+            .semantics()
+            .call_sites()
+            .iter()
+            .map(|call| {
+                BarrierObservation::new(
+                    procedure.point_handle(call.point).unwrap(),
+                    call.arguments[0].value,
+                    ObservationPhase::BeforeEffects,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_ne!(observations[0].value(), observations[1].value());
+        let context = open(&rust, &cancellation).unwrap();
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let _subscription = subscribe_test_statements(
+            &rust.analyzer_store().read_conn().unwrap(),
+            Arc::new({
+                let reads = Arc::clone(&reads);
+                move |sql| {
+                    if sql == "BEGIN DEFERRED" {
+                        reads.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }),
+        );
+        let expected = ObservedValueType::Named {
+            canonical: "u8".to_owned(),
+        };
+        assert_eq!(
+            context
+                .observed_type(&observations[0], &mut request)
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            reads.swap(0, Ordering::Relaxed),
+            0,
+            "initial syntax-only observation opens no selected transaction"
+        );
+        assert_eq!(
+            context
+                .observed_type(&observations[1], &mut request)
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            0,
+            "prepared syntax must not start another transaction"
+        );
+    }
 
     #[test]
     fn value_type_barrier_rust_grammar_and_native_identity_boundary() {

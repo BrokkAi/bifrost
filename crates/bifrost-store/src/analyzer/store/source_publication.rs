@@ -45,9 +45,9 @@ impl SourceReadPublication {
         let key = self.key;
         store.conn.execute(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
+            let withdrawn = tx.execute(
                 "UPDATE blob_meta SET is_complete = 0
-                 WHERE blob_id = ?1 AND publication_witness IS ?2
+                 WHERE blob_id = ?1 AND publication_witness IS ?2 AND is_complete = 1
                    AND EXISTS (SELECT 1 FROM blobs WHERE id = ?1
                      AND blob_oid = ?3 AND lang = ?4 AND parse_variant = ?5 AND generation = ?6)",
                 params![
@@ -60,6 +60,12 @@ impl SourceReadPublication {
                 ],
             )?;
             tx.commit()?;
+            if withdrawn > 0 {
+                // A withdrawn publication is no longer selectable: memos built
+                // from it on a live analyzer must retire (#14817). A repaired or
+                // already-withdrawn witness changes nothing.
+                brokk_bifrost_core::analyzer::project::advance_analyzer_input_epoch();
+            }
             Ok(())
         })
     }
@@ -139,6 +145,7 @@ pub(super) fn repair_prepared_blobs_on_connection(
 struct SourceReplacement<'a, 'conn> {
     tx: &'a Transaction<'conn>,
     prepared: &'a PreparedParsedBlob,
+    replaces_existing: bool,
 }
 
 enum PublicationWrite<'a, 'conn> {
@@ -167,19 +174,23 @@ impl PublicationPlan<'_, '_> {
 
     pub(super) fn publish(
         self,
+        surfaces: &mut surface_relations::SurfaceBatch,
         cancellation: &CancellationToken,
     ) -> Result<(i64, PersistedMutationCost)> {
         if cancellation.is_cancelled() {
             return Err(StoreError::cancelled("source publication was cancelled"));
         }
         match self.write {
-            PublicationWrite::Source(source) => source.publish(cancellation),
+            PublicationWrite::Source(source) => source.publish(surfaces, cancellation),
             PublicationWrite::PinnedDerived {
                 products,
                 replacement,
             } => {
                 let id = products.source().blob_id();
-                Ok((id, products.publish(self.tx, replacement, cancellation)?))
+                Ok((
+                    id,
+                    products.publish(self.tx, replacement, surfaces, cancellation)?,
+                ))
             }
             PublicationWrite::AdoptedDerived {
                 prepared,
@@ -189,7 +200,7 @@ impl PublicationPlan<'_, '_> {
                 let products = DerivedProducts::from_parsed(&source, prepared);
                 Ok((
                     source.blob_id(),
-                    products.publish(self.tx, replacement, cancellation)?,
+                    products.publish(self.tx, replacement, surfaces, cancellation)?,
                 ))
             }
         }
@@ -328,7 +339,14 @@ pub(super) fn prepare_publication_plans<'a, 'conn>(
                     }
                     let cost = replacement_cost(tx, blob, stored, counters)?;
                     (
-                        PublicationWrite::Source(SourceReplacement { tx, prepared: blob }),
+                        PublicationWrite::Source(SourceReplacement {
+                            tx,
+                            prepared: blob,
+                            replaces_existing: !matches!(
+                                stored.cascade,
+                                StoredCascadeCost::Missing
+                            ),
+                        }),
                         cost,
                     )
                 }
@@ -340,7 +358,11 @@ pub(super) fn prepare_publication_plans<'a, 'conn>(
                     .expect("one source cost per explicit repair fragment");
                 let cost = replacement_cost(tx, blob, stored, counters)?;
                 (
-                    PublicationWrite::Source(SourceReplacement { tx, prepared: blob }),
+                    PublicationWrite::Source(SourceReplacement {
+                        tx,
+                        prepared: blob,
+                        replaces_existing: !matches!(stored.cascade, StoredCascadeCost::Missing),
+                    }),
                     cost,
                 )
             }
@@ -384,7 +406,11 @@ fn replacement_cost(
 }
 
 impl SourceReplacement<'_, '_> {
-    fn publish(self, cancellation: &CancellationToken) -> Result<(i64, PersistedMutationCost)> {
+    fn publish(
+        self,
+        surfaces: &mut surface_relations::SurfaceBatch,
+        cancellation: &CancellationToken,
+    ) -> Result<(i64, PersistedMutationCost)> {
         let tx = self.tx;
         let blob = self.prepared;
         let blob_id = write_prepared_blob_rows_tx(self, cancellation)?;
@@ -396,7 +422,7 @@ impl SourceReplacement<'_, '_> {
                 cancellation,
             )?;
         }
-        let (_, surface_cost) = surface_relations::ensure_surface_set_tx(tx, blob_id)?;
+        let (_, surface_cost) = surfaces.ensure_tx(tx, blob_id, &blob.key, blob.generation)?;
         csharp_compilation::extent::content_available(tx, &blob.key.lang, blob_id)?;
         brokk_bifrost_core::definition_inventory::reconcile_definition_inventory_for_blob_tx(
             tx,
@@ -416,10 +442,18 @@ pub(super) fn publish_selected_source_tx(
     cancellation: &CancellationToken,
 ) -> Result<i64> {
     let fragments = prepared.publication_fragments();
+    // Unlike the ordinary batch, this envelope is already one source plus
+    // at most one prepared projection for each of its other languages.
+    assert!(fragments.iter().enumerate().all(|(index, fragment)| {
+        !fragments[..index]
+            .iter()
+            .any(|prior| prior.key() == fragment.key())
+    }));
     let plans = prepare_publication_plans(tx, &fragments, &PreparedWriteCounters::default())?;
     let mut primary = None;
+    let mut surfaces = surface_relations::SurfaceBatch::default();
     for (fragment, plan) in fragments.into_iter().zip(plans) {
-        let (id, _) = plan.publish(cancellation)?;
+        let (id, _) = plan.publish(&mut surfaces, cancellation)?;
         if fragment.key() == &prepared.key {
             primary = Some(id);
         }
@@ -427,36 +461,27 @@ pub(super) fn publish_selected_source_tx(
     Ok(primary.expect("one primary source in the publication envelope"))
 }
 
-fn write_prepared_blob_rows_tx(
-    publication: SourceReplacement<'_, '_>,
+/// Withdraw the dependents of the old blob before cascading its fact rows.
+/// Rust repairs retain the old ID when crate rows reference that publication.
+fn withdraw_replaced_source(
+    tx: &Transaction<'_>,
+    key: &BlobKey,
+    oid: &str,
+    generation: GenerationId,
     cancellation: &CancellationToken,
-) -> Result<i64> {
-    let tx = publication.tx;
-    let blob = publication.prepared;
-    let generation = blob.generation;
-    let oid_text = blob.key.oid.to_string();
-    let oid = oid_text.as_str();
-    let lang = blob.key.lang.as_str();
-    // Every statement in this batch path is connection-cached: a cold reconcile
-    // writes hundreds of blobs per transaction and re-preparing ~25 statements
-    // per blob was a measured writer-CPU cost (issue #2326).
-    //
-    // The DELETE is what clears the blob's previous publication: every fact
-    // table cascades from `blobs`, directly or through `code_units`,
-    // `import_statements` or `blob_meta`. IDs remain database-owned. A Rust
-    // repair preserves its ID when persisted crate rows retain references
-    // to the same immutable content and epoch. Nothing outside SQLite holds
-    // an ID across a query.
+) -> Result<(Vec<WorkspaceSnapshotId>, Option<i64>)> {
+    let lang = key.lang.as_str();
     let Some(previous_owners) =
-        resolution_publication::repair_owners_tx(tx, &blob.key, generation, cancellation)?
+        resolution_publication::repair_owners_tx(tx, key, generation, cancellation)?
     else {
         return Err(StoreError::cancelled(
             "prepared blob persistence was cancelled",
         ));
     };
+    let replacement_id = super::prepare_stale_blob_replacement(tx, key, generation, usize::MAX)?;
     let previous_blob = if lang == "rust" {
         tx.prepare_cached(rust_crates::REPLACED_BLOB_ID_SQL)?
-            .query_row(params![oid, lang, generation.0, blob.key.variant], |row| {
+            .query_row(params![oid, lang, generation.0, key.variant], |row| {
                 row.get::<_, i64>(0)
             })
             .optional()?
@@ -471,37 +496,44 @@ fn write_prepared_blob_rows_tx(
     }
     // The delete below cascades away the old row's unit summary members, exports
     // and imports, so the summaries that listed it stop being live first.
-    {
-        let _cascade = sealed_families::CascadeDelete::new(tx);
-        tx.prepare_cached(unit_summaries::WITHDRAW_VERSIONS_OF_REPLACED_BLOB_SQL)?
-            .execute(params![oid, lang, blob.key.variant])?;
-    }
-    csharp_compilation::extent::before_blob_delete(tx, &blob.key)?;
+    unit_summaries::withdraw_versions_of_replaced_blob(tx, oid, lang, key.variant)?;
+    csharp_compilation::extent::before_blob_delete(tx, key)?;
     // Only C# blobs carry condition symbols (asserted at the insert below), so
     // other languages issue no statement here.
     if lang == "csharp" {
         tx.execute(
             "DELETE FROM csharp_source_condition_symbols WHERE blob_id IN (
                SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = ?2 AND parse_variant = ?3)",
-            params![oid, lang, blob.key.variant],
+            params![oid, lang, key.variant],
         )?;
 
         tx.execute(
             csharp_compilation::DELETE_REPLACED_CHAINS_SQL,
-            params![oid, lang, blob.key.variant],
+            params![oid, lang, key.variant],
         )?;
     }
     {
         let _cascade = sealed_families::CascadeDelete::new(tx);
-        let removed = tx
-            .prepare_cached(
-                "DELETE FROM blobs WHERE blob_oid = ?1 AND lang = ?2 AND parse_variant = ?3
-                 RETURNING generation",
-            )?
-            .query_map(params![oid, lang, blob.key.variant], |row| {
-                row.get::<_, i64>(0)
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let removed = sealed_families::prepare_cached(
+            tx,
+            "DELETE FROM blobs WHERE blob_oid = ?1 AND lang = ?2 AND parse_variant = ?3
+             RETURNING generation",
+        )?
+        .query_map(params![oid, lang, key.variant], |row| row.get::<_, i64>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| {
+            if replacement_id.is_some()
+                && error.sqlite_error().is_some_and(|sqlite| {
+                    sqlite.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+                })
+            {
+                StoreError::corrupt(format!(
+                    "cannot replace stale Rust blob {oid}: an FK referrer remains: {error}"
+                ))
+            } else {
+                error.into()
+            }
+        })?;
         // The delete cascaded away the name rows of every file version that
         // mounts the old row, whether or not this publication restores the blob.
         for removed_generation in removed {
@@ -510,10 +542,30 @@ fn write_prepared_blob_rows_tx(
                 oid,
                 lang,
                 removed_generation,
-                blob.key.variant,
+                key.variant,
             )?;
         }
     }
+    Ok((previous_owners, previous_blob.or(replacement_id)))
+}
+
+fn write_prepared_blob_rows_tx(
+    publication: SourceReplacement<'_, '_>,
+    cancellation: &CancellationToken,
+) -> Result<i64> {
+    let tx = publication.tx;
+    let blob = publication.prepared;
+    let generation = blob.generation;
+    let oid_text = blob.key.oid.to_string();
+    let oid = oid_text.as_str();
+    let lang = blob.key.lang.as_str();
+    // The immediate transaction preflight probed this full key, and this
+    // publication batch contains one plan per key.
+    let (previous_owners, previous_blob) = if publication.replaces_existing {
+        withdraw_replaced_source(tx, &blob.key, oid, generation, cancellation)?
+    } else {
+        (Vec::new(), None)
+    };
     tx.prepare_cached(rust_crates::REINSERT_BLOB_SQL)?
         .execute(params![
             previous_blob,
@@ -523,6 +575,15 @@ fn write_prepared_blob_rows_tx(
             blob.key.variant
         ])?;
     let blob_id = tx.last_insert_rowid();
+    // The BlobRows tables, and the source and resolution families below, are
+    // written only for a blob whose publication is still being built. The
+    // transaction minted this row and no blob_meta row (the completion
+    // marker) exists for it yet.
+    debug_assert!(
+        !tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM blob_meta WHERE blob_id = ?1)")?
+            .query_row([blob_id], |row| row.get::<_, bool>(0))?,
+        "blob {blob_id} is already complete"
+    );
     assert!(
         lang == "csharp" || blob.csharp_condition_symbols.is_empty(),
         "only C# variants carry preprocessor symbols"
@@ -563,11 +624,13 @@ fn write_prepared_blob_rows_tx(
         ])?;
     }
 
+    // The only production writer of the BlobRows tables. The scope ends before
+    // the source facts and the resolution bundle, which open their own owner
+    // scopes.
+    let blob_rows = sealed_families::Scope::new(tx, sealed_families::Owner::BlobRows);
     {
-        // The only production writer of code_units. The scope ends before the
-        // resolution bundle below, which opens its own owner scope.
-        let _owner = sealed_families::Scope::new(tx, sealed_families::Owner::BlobRows);
-        let mut stmt = tx.prepare_cached(
+        let mut stmt = sealed_families::prepare_cached(
+            tx,
             "INSERT OR IGNORE INTO code_units(
                blob_id, lang, unit_key, kind, short_name, identifier, content_qualifier,
                exact_fqn, normalized_fqn, simple_type_name, signature, synthetic,
@@ -802,6 +865,7 @@ fn write_prepared_blob_rows_tx(
             "prepared blob {oid}/{lang} failed post-write integrity validation"
         )));
     }
+    blob_rows.end();
     if let Some(facts) = blob.state.source_facts.as_ref() {
         source_facts::insert_source_facts_tx(
             blob.source_storage,
@@ -825,11 +889,9 @@ fn write_prepared_blob_rows_tx(
             "prepared blob persistence was cancelled",
         ));
     }
-    let source_ready: bool = tx.query_row(
-        "SELECT available FROM source_fact_readiness WHERE blob_id = ?1",
-        [blob_id],
-        |row| row.get(0),
-    )?;
+    let source_ready: bool = tx
+        .prepare_cached("SELECT available FROM source_fact_readiness WHERE blob_id = ?1")?
+        .query_row([blob_id], |row| row.get(0))?;
     if !source_ready {
         return Err(StoreError::new(format!(
             "prepared blob {oid}/{lang} has unavailable canonical source facts"
@@ -852,11 +914,11 @@ fn write_prepared_blob_rows_tx(
             )));
         }
     }
-    let resolution_payload_bytes: usize = tx.query_row(
-        "SELECT payload_bytes FROM resolution_fragment_interiors WHERE blob_id = ?1",
-        [blob_id],
-        |row| row.get(0),
-    )?;
+    let resolution_payload_bytes: usize = tx
+        .prepare_cached(
+            "SELECT payload_bytes FROM resolution_fragment_interiors WHERE blob_id = ?1",
+        )?
+        .query_row([blob_id], |row| row.get(0))?;
     let persisted_payload_bytes = blob
         .persisted_payload_bytes()
         .checked_sub(

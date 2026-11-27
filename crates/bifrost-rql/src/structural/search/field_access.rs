@@ -27,14 +27,14 @@ use crate::analyzer::semantic::{
 };
 use brokk_bifrost_analysis::analyzer::structural::facts::FileFacts;
 use brokk_bifrost_analysis::analyzer::structural::provider::StructuralSyntaxLimitedOutcome;
-use brokk_bifrost_core::analyzer::language_knowledge::LanguageKnowledge;
-use brokk_bifrost_core::analyzer::structural::kinds::{NormalizedKind, Role};
-use brokk_bifrost_flow::flow_state::FlowStateIncompleteReason;
-use brokk_bifrost_tools::program_point_selection::{node_site_value, source_site};
-use brokk_bifrost_tools::site_context::{
+use brokk_bifrost_analysis::program_point_selection::{node_site_value, source_site};
+use brokk_bifrost_analysis::site_context::{
     KnownValue, SiteAdmission, SiteAdmissionRefusal, SiteContext, SiteRole, SiteValue,
     UnknownValueCause, view,
 };
+use brokk_bifrost_core::analyzer::language_knowledge::LanguageKnowledge;
+use brokk_bifrost_core::analyzer::structural::kinds::{NormalizedKind, Role};
+use brokk_bifrost_flow::flow_state::FlowStateIncompleteReason;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -279,26 +279,6 @@ fn enclosing_initializer(scan: &FileScan, event: Bytes, value: Bytes) -> Option<
     None
 }
 
-/// The member token of the operand of an increment or decrement event
-/// (`this.x++`, `--x`), read from the parsed syntax tree through the
-/// language's update hook. The store such an expression lowers to is mapped
-/// to the whole expression, which has no structural kind of its own.
-fn update_operand_member(scan: &FileScan, event: Bytes) -> Option<Bytes> {
-    let knowledge = scan.knowledge?;
-    let tree = scan.syntax.as_ref()?.tree();
-    let node = tree
-        .root_node()
-        .descendant_for_byte_range(event.0, event.1)?;
-    if (node.start_byte(), node.end_byte()) != event {
-        return None;
-    }
-    let operand = knowledge.update_operand(node)?;
-    let operand = *scan
-        .nodes_by_span
-        .get(&(operand.start_byte(), operand.end_byte()))?;
-    member_token_bytes(&scan.facts, operand)
-}
-
 fn locate_initializer_in_tree(
     scan: &FileScan,
     event: Bytes,
@@ -337,15 +317,19 @@ fn located_access(scan: &FileScan, spans: &AccessSpans) -> Option<(Bytes, UsageP
         let member = member_token_bytes(facts, left.node?)?;
         return usage_within(scan, member).map(|proof| (spans.event, proof));
     }
+    if spans.event_kind == Some(NormalizedKind::UnaryExpression) {
+        let operand = facts
+            .role_targets(spans.event_node?, Role::Operand)
+            .next()?;
+        let member = member_token_bytes(facts, operand.node?)?;
+        return usage_within(scan, member).map(|proof| (spans.event, proof));
+    }
     if spans.event_kind == Some(NormalizedKind::FieldAccess) {
         let member = member_token_bytes(facts, spans.event_node?)?;
         return usage_within(scan, member).map(|proof| (spans.event, proof));
     }
     if spans.event_kind == Some(NormalizedKind::Identifier) {
         return usage_within(scan, spans.event).map(|proof| (spans.event, proof));
-    }
-    if let Some(member) = update_operand_member(scan, spans.event) {
-        return usage_within(scan, member).map(|proof| (spans.event, proof));
     }
     if let Some(value) = spans.value {
         return locate_initializer_in_tree(scan, spans.event, value);
@@ -365,8 +349,13 @@ fn member_access_token(scan: &FileScan, spans: &AccessSpans) -> Option<Bytes> {
         }
         Some(NormalizedKind::FieldAccess) => member_token_bytes(facts, spans.event_node?),
         Some(NormalizedKind::Identifier) => Some(spans.event),
-        _ => update_operand_member(scan, spans.event)
-            .or_else(|| enclosing_initializer(scan, spans.event, spans.value?).map(|(_, key)| key)),
+        Some(NormalizedKind::UnaryExpression) => {
+            let operand = facts
+                .role_targets(spans.event_node?, Role::Operand)
+                .next()?;
+            member_token_bytes(facts, operand.node?)
+        }
+        _ => enclosing_initializer(scan, spans.event, spans.value?).map(|(_, key)| key),
     }
 }
 
@@ -2018,6 +2007,7 @@ mod revision_tests {
             facts: Arc::clone(&facts),
             fact_match,
             python_import: None,
+            memory: Default::default(),
         };
         let (declaration, omitted) = enclosing_declaration_value(
             workspace.analyzer(),

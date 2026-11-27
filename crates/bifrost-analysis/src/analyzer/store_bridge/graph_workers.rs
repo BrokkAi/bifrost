@@ -9,13 +9,13 @@ use crate::analyzer::resolution::FactResolutionBatchSummary;
 use crate::analyzer::resolution::local_identity::ResolutionIdentityTranslation;
 use crate::analyzer::resolution::worker_transport::WorkerAnswer;
 use crate::analyzer::semantic_model::ActiveSemanticModelSnapshot;
-use crate::analyzer::store::Result;
 use crate::analyzer::store::resolution_operation::graph_stage::*;
 use crate::analyzer::store::resolution_operation::{
     SelectedResolutionContextMetrics, SelectedResolutionOperation,
-    SelectedResolutionOperationOutcome,
 };
 use crate::analyzer::{AnalyzerQueryScope, IAnalyzer, ProjectFile, ReadAttribution, ReadLedger};
+use brokk_bifrost_store_api::error::Result;
+use brokk_bifrost_store_api::selection::SelectedResolutionOperationOutcome;
 
 /// The model publications are captured on the owner, never re-read live by a
 /// worker. Cancellation and read capture open ordinary analyzer scopes, so the
@@ -182,11 +182,12 @@ mod tests {
     use super::*;
     use crate::analyzer::read_ledger::ReadKey;
     use crate::analyzer::semantic::ids::StableDigest;
+    use crate::analyzer::store::AnalyzerStore;
     use crate::analyzer::store::resolution_operation::{
         SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
     };
-    use crate::analyzer::store::{AnalyzerStore, WorkspaceId, WorkspaceSnapshots};
     use crate::analyzer::{Language, MultiAnalyzer, TestProject};
+    use brokk_bifrost_store_api::snapshot::{WorkspaceId, WorkspaceSnapshots};
     use brokk_bifrost_test_macros::hardwon;
     use std::sync::mpsc;
 

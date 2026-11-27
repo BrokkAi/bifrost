@@ -447,6 +447,38 @@ fn the_wire_schema_gate_rejects_malformed_messages() {
     );
 }
 
+#[test]
+fn update_paths_fence_emits_schema_valid_wire() {
+    let workspace = InlineTestProject::new()
+        .file("Fence.java", "class Fence {}\n")
+        .build();
+    let mut session = WireSession::rooted(LEGACY_REVISION, workspace.root());
+    session.initialize(1, json!({}));
+    let listed =
+        session.round_trip(json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}));
+    assert!(
+        listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "update_paths")
+    );
+    fs::write(
+        workspace.root().join("Fence.java"),
+        "class Fence { void changed() {} }\n",
+    )
+    .unwrap();
+    let result = session.round_trip(json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
+        "params":{"name":"update_paths","arguments":{"paths":["Fence.java"]}}}));
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    assert_eq!(
+        result["result"]["structuredContent"],
+        json!({"applied_paths": ["Fence.java"]}),
+        "{result}"
+    );
+    session.finish();
+}
+
 fn search_symbols_call(id: i64, pattern: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -496,6 +528,7 @@ struct WireSession {
     /// Outstanding requests, keyed by sender and JSON-RPC id: a response is
     /// matched against the request that came from the other direction.
     outstanding: HashMap<String, String>,
+    _ignore_home: common::ignore_home::IsolatedChildIgnoreHome,
 }
 
 impl WireSession {
@@ -522,6 +555,8 @@ impl WireSession {
     }
 
     fn spawn(revision: &'static str, mut command: Command) -> Self {
+        let ignore_home = common::ignore_home::IsolatedChildIgnoreHome::new();
+        ignore_home.apply(&mut command);
         // Functional calls retry typed initial preparation in round_trip;
         // this budget bounds their subsequent analyzer execution.
         command.env(
@@ -545,6 +580,7 @@ impl WireSession {
             stderr,
             messages: Vec::new(),
             outstanding: HashMap::new(),
+            _ignore_home: ignore_home,
         }
     }
 

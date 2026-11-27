@@ -2,6 +2,8 @@ use brokk_bifrost_core::analyzer::capabilities::{
     ImportAnalysisProvider, TypeAliasProvider, TypeHierarchyProvider,
 };
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
+use brokk_bifrost_core::analyzer::project::SelectedSourceMembership;
+use brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use brokk_bifrost_core::analyzer::rust_facts::RUST_OCCURRENCE_MACRO;
 use brokk_bifrost_core::analyzer::rust_facts::{
@@ -140,7 +142,7 @@ pub fn rust_path_segments(node: Node<'_>) -> Option<Vec<Node<'_>>> {
 
 /// The same structured path walk, charged before visiting/retaining a segment.
 /// Failure drops the partial vector; it never publishes a truncated path.
-pub(crate) fn rust_path_segments_bounded<'tree, F, E>(
+pub fn rust_path_segments_bounded<'tree, F, E>(
     mut node: Node<'tree>,
     mut charge: F,
 ) -> Result<Option<Vec<Node<'tree>>>, E>
@@ -286,7 +288,8 @@ pub fn is_trait_owner(
 
 /// Mounted declarations retain every exact source declaration's properties.
 /// Repeated declarations sharing a CodeUnit are alternatives, not one row.
-pub type RustDeclarationSourceProperties = HashMap<CodeUnit, Vec<RustDeclarationPropertyFact>>;
+pub type RustDeclarationSourceProperties =
+    HashMap<brokk_bifrost_core::analyzer::PhysicalDeclarationKey, Vec<RustDeclarationPropertyFact>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RustCargoRouteError {
@@ -311,8 +314,8 @@ pub trait RustSource:
     fn with_usage_read_frame(&self, f: &mut dyn FnMut()) {
         f();
     }
-    /// Whether the live selection holds this path, without probing persisted facts.
-    fn is_selected_source(&self, file: &ProjectFile) -> bool;
+    /// Read membership from the live selection and record a certified absence.
+    fn selected_source_membership(&self, file: &ProjectFile) -> SelectedSourceMembership;
 
     fn crate_naming_caches(&self) -> &crate_naming::RustCrateNamingCaches;
 
@@ -614,7 +617,30 @@ impl brokk_bifrost_core::retention_budget::RetainedBytes for RustGlobNameAbsence
     }
 }
 
+/// Preserve the typed gap before a caller drops an unavailable candidate.
+pub(crate) fn source_membership_with_completion(
+    analyzer: &dyn RustFactSource,
+    file: &ProjectFile,
+) -> SelectedSourceMembership {
+    let membership = analyzer.selected_source_membership(file);
+    if membership == SelectedSourceMembership::Unavailable {
+        analyzer.replay_route_failure(&[QueryReadIncomplete::StructureUnavailable(file.clone())]);
+    }
+    membership
+}
+
 pub trait RustFactSource: RustSource {
+    /// File-wide parent lookup. Missing entries in a returned map are
+    /// authoritative for the requested file's declarations.
+    fn structural_parents_in_file(
+        &self,
+        _file: &ProjectFile,
+        _declarations: &BTreeSet<CodeUnit>,
+        _keep_going: &dyn Fn() -> bool,
+    ) -> Result<Option<HashMap<CodeUnit, CodeUnit>>, RustCargoRouteError> {
+        Ok(None)
+    }
+
     /// Capture completion without creating another input-read owner. Calls
     /// `build` exactly once; operational causes abort the capture. A completed
     /// capture without a live binding can be returned to its own caller but
@@ -639,6 +665,10 @@ pub trait RustFactSource: RustSource {
         reasons: &[brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete],
     );
 
+    /// Attribute the selected source of a demand-projected import inventory,
+    /// including a negative answer served from decoded import rows.
+    fn record_import_binding_inputs(&self, file: &ProjectFile) -> Result<(), RustCargoRouteError>;
+
     /// Exact live-reader validation only. Cross-binding verification belongs
     /// to the separate warm-request reuse layer.
     fn walk_completion_is_current(&self, completion: &crate::usage_walks::WalkCompletion) -> bool;
@@ -647,7 +677,8 @@ pub trait RustFactSource: RustSource {
     fn local_glob_name_absence(
         &self,
         _file: &ProjectFile,
-        _import: &brokk_bifrost_core::analyzer::model::ImportInfo,
+        _declaration_start_byte: usize,
+        _segments: &[String],
         _namespace: RustGlobNamespace,
         _name: &str,
     ) -> RustGlobNameAbsence {
@@ -691,6 +722,9 @@ pub trait RustFactSource: RustSource {
         &self,
         module_path: &str,
     ) -> Result<Vec<git2::Oid>, RustCargoRouteError>;
+
+    /// Candidates for written ancestor-relative imports, including repeated super.
+    fn rust_parent_import_target_blobs(&self) -> Result<Vec<git2::Oid>, RustCargoRouteError>;
 
     /// Blobs whose structured imports name `component` as an imported module
     /// or as the last component of the module path. Candidates, never answers;
@@ -1817,7 +1851,7 @@ fn single_rust_target_fqn(
             reference_context_checkpoint(progress)?;
             if unit.identifier() == target_name {
                 let rows = properties
-                    .get(&unit)
+                    .get(&unit.physical_declaration_key())
                     .ok_or(RustCargoRouteError::Unavailable)?;
                 if declaration_properties_are_export_visible(rows, progress)? {
                     fq_names.push(unit.fq_name());
@@ -2026,7 +2060,7 @@ fn export_visible_declarations_from_properties(
     for declaration in declarations {
         reference_context_checkpoint(progress)?;
         let rows = properties
-            .get(declaration)
+            .get(&declaration.physical_declaration_key())
             .ok_or(RustCargoRouteError::Unavailable)?;
         if declaration_properties_are_export_visible(rows, progress)? {
             visible.insert(declaration.clone());
@@ -3764,7 +3798,7 @@ impl ForwardExportedTargetsFrame {
                     reference_context_checkpoint(progress.unwrap_or(&|| true))?;
                     if unit.identifier() == name {
                         let rows = properties
-                            .get(&unit)
+                            .get(&unit.physical_declaration_key())
                             .ok_or(RustCargoRouteError::Unavailable)?;
                         if declaration_properties_are_export_visible(
                             rows,
@@ -4175,7 +4209,7 @@ pub fn impl_files_of_trait(
         let facts = rust.canonical_rust_hierarchy_source_facts(trait_owner.source(), &|| true)?;
         let rel_path = brokk_bifrost_core::path_utils::rel_path_string(trait_owner.source());
         for (declaration, unit) in &facts.declaration_units {
-            if unit != trait_owner {
+            if unit != trait_owner.physical_unit() {
                 continue;
             }
             let placed = RustPlacedDeclaration {
@@ -4359,7 +4393,7 @@ fn any_canonical_declaration_property(
 ) -> Result<bool, RustCargoRouteError> {
     let properties = rust.declaration_source_properties(code_unit.source(), &|| true)?;
     let rows = properties
-        .get(code_unit)
+        .get(&code_unit.physical_declaration_key())
         .ok_or(RustCargoRouteError::Unavailable)?;
     Ok(rows.iter().any(predicate))
 }
@@ -4507,7 +4541,7 @@ pub fn is_rust_public_like_declaration(
 ) -> Result<bool, RustCargoRouteError> {
     let properties = rust.declaration_source_properties(code_unit.source(), &|| true)?;
     let rows = properties
-        .get(code_unit)
+        .get(&code_unit.physical_declaration_key())
         .ok_or(RustCargoRouteError::Unavailable)?;
     Ok(rows
         .iter()
@@ -4523,7 +4557,7 @@ pub fn is_rust_export_visible_declaration(
 ) -> Result<bool, RustCargoRouteError> {
     let properties = rust.declaration_source_properties(code_unit.source(), &|| true)?;
     let rows = properties
-        .get(code_unit)
+        .get(&code_unit.physical_declaration_key())
         .ok_or(RustCargoRouteError::Unavailable)?;
     declaration_properties_are_export_visible(rows, &|| true).map_err(Into::into)
 }
@@ -4557,7 +4591,7 @@ fn is_module_export_candidate_while(
                 let properties =
                     declaration_source_properties_while(rust, parent.source(), progress)?;
                 let rows = properties
-                    .get(parent)
+                    .get(&parent.physical_declaration_key())
                     .ok_or(RustCargoRouteError::Unavailable)?;
                 let visible = declaration_properties_are_export_visible(rows, progress)?;
                 external_visibility.insert(parent.clone(), visible);
@@ -4634,7 +4668,7 @@ fn is_visible_module_path_while(
             }
             let properties = declaration_source_properties_while(rust, current.source(), progress)?;
             let rows = properties
-                .get(current)
+                .get(&current.physical_declaration_key())
                 .ok_or(RustCargoRouteError::Unavailable)?;
             declaration_properties_are_export_visible(rows, progress)
         },
@@ -5101,12 +5135,20 @@ mod fact_source_coverage_guard {
             "(b) Recorder capability, no workspace-set answer.",
         ),
         (
+            "record_import_binding_inputs",
+            "(a) Records the selected File key and its naming inputs before a projected forward edge question, including empty results and hits on decoded import rows.",
+        ),
+        (
             "rust_usage_facts_of_blob",
             "(b) Content-addressed facts of a given blob, no workspace-set enumeration.",
         ),
         (
             "rust_import_target_blobs",
             "(b) usage_queries.rs:544 candidate selection; Usages / Importers recomputation (analysis read_verification.rs:1687,1724).",
+        ),
+        (
+            "rust_parent_import_target_blobs",
+            "(b) Ancestor-relative candidate selection in usage_queries.rs. Usages / Importers recomputation covers the verified bindings, as for rust_import_target_blobs.",
         ),
         (
             "rust_module_import_candidate_blobs",
@@ -5163,6 +5205,10 @@ mod fact_source_coverage_guard {
         (
             "rust_include_host_blobs",
             "(b) usage_includes.rs:156 include-route walk; Usages / Importers recomputation.",
+        ),
+        (
+            "structural_parents_in_file",
+            "(b) Per-file structural edges are covered by File; mounted parent selection records RustDeclarationPlacements. Foreign declarations use the standalone DeclarationFacts lookup.",
         ),
         (
             "rust_declaration_facts_of",

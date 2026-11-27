@@ -62,6 +62,7 @@ pub mod usage_walks;
 
 pub mod cfg;
 mod cfg_if;
+pub mod ecosystem;
 
 #[cfg(test)]
 mod producer_smoke_tests;

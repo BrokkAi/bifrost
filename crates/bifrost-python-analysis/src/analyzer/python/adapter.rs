@@ -603,7 +603,7 @@ mod published_module_read_tests {
                     |_| {},
                 )
                 .unwrap();
-            let RelationalStoreOutcome::Complete(values) = outcome else {
+            let RelationalStoreOutcome::Complete { values, .. } = outcome else {
                 panic!("uncancelled definition hydration must complete");
             };
             assert_eq!(values.len(), requests.len());

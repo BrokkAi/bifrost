@@ -7,10 +7,10 @@
 //! `left`, ...) point at either another fact or, when the target expression is
 //! not itself normalized, at a raw source span.
 
-pub use crate::analyzer::store::structural_vocabulary::{
+pub use crate::analyzer::store::structural_vocabulary::STRUCTURAL_FACTS_VERSION;
+pub use brokk_bifrost_store_api::structural_vocabulary::{
     PersistedCallSite, PersistedOccurrenceRole, PersistedRecoveredRegion, PersistedSpan,
     PersistedStructuralFacts, PersistedStructuralNode, PersistedStructuralRole,
-    STRUCTURAL_FACTS_VERSION,
 };
 
 pub use brokk_bifrost_core::analyzer::structural::facts::{
@@ -49,6 +49,9 @@ pub struct RoleTarget {
 #[derive(Debug, Clone)]
 pub struct NormalizedNode {
     pub kind: NormalizedKind,
+    /// Optional orthogonal normalized kind this fact also satisfies alongside
+    /// `kind` (for example, an initialized Rust `const_item` or `static_item`).
+    pub secondary_kind: Option<NormalizedKind>,
     pub boolean_value: Option<bool>,
     pub parenthesized: Option<bool>,
     pub assignment_shape: Option<AssignmentShape>,
@@ -64,6 +67,9 @@ pub struct NormalizedNode {
     pub range: Range,
     pub parent: Option<u32>,
     pub name: Option<Span>,
+    /// Additional bound name spans on a multi-name binding fact in source order
+    /// (#15197). Empty for single-name facts.
+    pub extra_names: Vec<Span>,
     pub subtree_end: u32,
     pub call_site: Option<CallSiteFacts>,
 }
@@ -74,6 +80,31 @@ impl NormalizedNode {
             start_byte: self.range.start_byte,
             end_byte: self.range.end_byte,
         }
+    }
+
+    /// Every normalized kind this fact directly carries: its primary kind
+    /// followed by its optional secondary kind.
+    pub fn kinds(&self) -> impl Iterator<Item = NormalizedKind> {
+        std::iter::once(self.kind).chain(self.secondary_kind)
+    }
+
+    /// Single owner for deciding whether this fact satisfies `query_kind`.
+    pub fn satisfies_kind(&self, query_kind: NormalizedKind) -> bool {
+        self.kinds().any(|kind| kind.satisfies(query_kind))
+    }
+
+    /// Single owner for every name span bound by this fact, in source order:
+    /// primary `name` followed by `extra_names`.
+    pub fn name_spans(&self) -> impl Iterator<Item = Span> + '_ {
+        self.name
+            .into_iter()
+            .chain(self.extra_names.iter().copied())
+    }
+
+    /// Whether this fact binds more than one name (and therefore projects
+    /// per-name sites on name-filtered queries).
+    pub fn has_multiple_names(&self) -> bool {
+        !self.extra_names.is_empty()
     }
 }
 
@@ -207,6 +238,7 @@ fn materialize_rows(
         .iter()
         .map(|node| NormalizedNode {
             kind: node.kind,
+            secondary_kind: node.secondary_kind,
             boolean_value: node.boolean_value,
             parenthesized: node.parenthesized,
             assignment_shape: node.assignment_shape,
@@ -226,6 +258,17 @@ fn materialize_rows(
                     start_byte: range.start_byte,
                     end_byte: range.end_byte,
                 }),
+            extra_names: node
+                .extra_names
+                .iter()
+                .map(|&name| {
+                    let range = source_facts.occurrence(name).range;
+                    Span {
+                        start_byte: range.start_byte,
+                        end_byte: range.end_byte,
+                    }
+                })
+                .collect(),
             subtree_end: node.subtree_end,
             call_site: node.call_site.clone(),
         })
@@ -299,6 +342,7 @@ fn append_syntax_error_facts(
             .expect("synthetic syntax-error fact id must leave room for its subtree end");
         nodes.push(NormalizedNode {
             kind: NormalizedKind::SyntaxError,
+            secondary_kind: None,
             boolean_value: None,
             parenthesized: None,
             assignment_shape: None,
@@ -312,6 +356,7 @@ fn append_syntax_error_facts(
             range: region.range,
             parent: None,
             name: None,
+            extra_names: Vec::new(),
             subtree_end,
             call_site: None,
         });
@@ -382,6 +427,10 @@ impl FileFacts {
     ) -> Self {
         assert_eq!(roles.rows(), nodes.len());
         assert_eq!(occurrence_roles.rows(), nodes.len());
+        assert!(nodes.iter().all(|node| {
+            node.secondary_kind
+                .is_none_or(|extra| !node.kind.satisfies(extra) && !extra.satisfies(node.kind))
+        }));
         assert!(nodes.iter().all(
             |node| node.boolean_value.is_none() || node.kind == NormalizedKind::BooleanLiteral
         ));
@@ -525,6 +574,7 @@ impl FileFacts {
                         )
                     })?,
                     kind: node.kind.code(),
+                    secondary_kind: node.secondary_kind.map(NormalizedKind::code),
                     boolean_value: node.boolean_value,
                     parenthesized: node.parenthesized,
                     assignment_shape: node.assignment_shape,
@@ -538,6 +588,12 @@ impl FileFacts {
                     span: persist_span(node.span())?,
                     parent: node.parent,
                     name: node.name.map(persist_span).transpose()?,
+                    extra_names: node
+                        .extra_names
+                        .iter()
+                        .copied()
+                        .map(persist_span)
+                        .collect::<Result<Vec<_>, _>>()?,
                     subtree_end: node.subtree_end,
                     call_site: node.call_site.as_ref().map(|facts| PersistedCallSite {
                         call_kind: facts.call_kind.map(|kind| kind.code()),
@@ -759,6 +815,24 @@ impl FileFacts {
                     )));
                 }
             }
+            if name.is_none() && !node.extra_names.is_empty() {
+                return Err(StructuralFactsPersistenceError::invalid(format!(
+                    "structural node {id} carries extra names without a primary name"
+                )));
+            }
+            let extra_names = node
+                .extra_names
+                .into_iter()
+                .map(|extra| {
+                    let extra = hydrate_span(extra, &source)?;
+                    if extra.start_byte < span.start_byte || extra.end_byte > span.end_byte {
+                        return Err(StructuralFactsPersistenceError::invalid(format!(
+                            "structural node {id} extra name is outside its node span"
+                        )));
+                    }
+                    Ok(extra)
+                })
+                .collect::<Result<Vec<_>, StructuralFactsPersistenceError>>()?;
             let call_site = node
                 .call_site
                 .map(|facts| {
@@ -799,6 +873,24 @@ impl FileFacts {
                     node.kind
                 ))
             })?;
+            let secondary_kind = node
+                .secondary_kind
+                .map(|code| {
+                    let extra = NormalizedKind::from_code(code).ok_or_else(|| {
+                        StructuralFactsPersistenceError::invalid(format!(
+                            "unknown structural secondary kind code {code}"
+                        ))
+                    })?;
+                    if kind.satisfies(extra) || extra.satisfies(kind) {
+                        return Err(StructuralFactsPersistenceError::invalid(format!(
+                            "structural node {id} secondary kind {} overlaps primary kind {}",
+                            extra.label(),
+                            kind.label()
+                        )));
+                    }
+                    Ok(extra)
+                })
+                .transpose()?;
             if node.boolean_value.is_some() && kind != NormalizedKind::BooleanLiteral {
                 return Err(StructuralFactsPersistenceError::invalid(format!(
                     "structural node {id} carries a boolean value for non-boolean kind {}",
@@ -839,6 +931,7 @@ impl FileFacts {
             }
             nodes.push(NormalizedNode {
                 kind,
+                secondary_kind,
                 boolean_value: node.boolean_value,
                 parenthesized: node.parenthesized,
                 assignment_shape: node.assignment_shape,
@@ -858,6 +951,7 @@ impl FileFacts {
                 },
                 parent: node.parent,
                 name,
+                extra_names,
                 subtree_end: node.subtree_end,
             });
         }
@@ -1047,8 +1141,8 @@ impl FileFacts {
         Some(spelling.callee_name(node.name?.text(self.source())))
     }
 
-    /// The name fact `id` answers to: its recorded name token, or a spelled
-    /// call's derived callee name ([`Self::spelled_callee_name`]).
+    /// The primary name fact `id` answers to: its recorded name token, or a
+    /// spelled call's derived callee name ([`Self::spelled_callee_name`]).
     pub fn node_name_text(&self, id: u32) -> Option<std::borrow::Cow<'_, str>> {
         match self.spelled_callee_name(id) {
             Some(name) => Some(std::borrow::Cow::Owned(name)),
@@ -1056,6 +1150,33 @@ impl FileFacts {
                 .node(id)
                 .name
                 .map(|span| std::borrow::Cow::Borrowed(span.text(self.source()))),
+        }
+    }
+
+    /// Single owner for every name text fact `id` answers to, in source order.
+    /// A spelled call yields its derived callee name; every other node yields
+    /// the text of each span in [`NormalizedNode::name_spans`].
+    pub fn node_name_texts(&self, id: u32) -> impl Iterator<Item = std::borrow::Cow<'_, str>> + '_ {
+        let spelled = self.spelled_callee_name(id);
+        let spans = spelled
+            .is_none()
+            .then(|| self.node(id).name_spans())
+            .into_iter()
+            .flatten()
+            .map(|span| std::borrow::Cow::Borrowed(span.text(self.source())));
+        spelled
+            .into_iter()
+            .map(std::borrow::Cow::Owned)
+            .chain(spans)
+    }
+
+    /// Convert any valid byte span in this file into a 1-based line `Range`.
+    pub fn range_of_span(&self, span: Span) -> Range {
+        Range {
+            start_byte: span.start_byte,
+            end_byte: span.end_byte,
+            start_line: self.line_of_byte(span.start_byte),
+            end_line: self.line_of_byte(span.end_byte),
         }
     }
 
@@ -1134,7 +1255,11 @@ impl FileFacts {
         line_of_byte(&self.line_starts, byte)
     }
 
-    pub(crate) fn line_starts(&self) -> &[usize] {
+    /// Line-start offsets of `source()`, as `compute_line_starts` builds them.
+    /// Readers that render many ranges in this source borrow this table rather
+    /// than rescanning the source per range.
+    #[doc(hidden)]
+    pub fn line_starts(&self) -> &[usize] {
         &self.line_starts
     }
 
@@ -1152,6 +1277,12 @@ impl FileFacts {
         (allocation_size(self.source.capacity()) as u64)
             .saturating_add(allocated_vec_slot_bytes(&self.line_starts) as u64)
             .saturating_add(allocated_vec_slot_bytes(&self.nodes) as u64)
+            .saturating_add(
+                self.nodes
+                    .iter()
+                    .map(|node| allocated_vec_slot_bytes(&node.extra_names) as u64)
+                    .sum::<u64>(),
+            )
             .saturating_add(
                 self.nodes
                     .iter()
@@ -1243,6 +1374,7 @@ mod tests {
     fn node() -> NormalizedNode {
         NormalizedNode {
             kind: NormalizedKind::Call,
+            secondary_kind: None,
             boolean_value: None,
             parenthesized: None,
             assignment_shape: None,
@@ -1261,6 +1393,7 @@ mod tests {
             },
             parent: None,
             name: None,
+            extra_names: Vec::new(),
             subtree_end: 1,
             call_site: None,
         }
@@ -1271,6 +1404,7 @@ mod tests {
         let nodes = vec![
             NormalizedNode {
                 kind: NormalizedKind::Call,
+                secondary_kind: None,
                 boolean_value: None,
                 parenthesized: None,
                 assignment_shape: None,
@@ -1292,6 +1426,7 @@ mod tests {
                     start_byte: 0,
                     end_byte: 1,
                 }),
+                extra_names: Vec::new(),
                 subtree_end: 2,
                 call_site: Some(CallSiteFacts {
                     callee_provenance: None,
@@ -1303,6 +1438,7 @@ mod tests {
             },
             NormalizedNode {
                 kind: NormalizedKind::BooleanLiteral,
+                secondary_kind: None,
                 boolean_value: Some(true),
                 parenthesized: None,
                 assignment_shape: None,
@@ -1324,6 +1460,7 @@ mod tests {
                     start_byte: 2,
                     end_byte: 4,
                 }),
+                extra_names: Vec::new(),
                 subtree_end: 2,
                 call_site: None,
             },
@@ -1697,6 +1834,30 @@ mod tests {
             .expect("duplicate-key fact persists as a typed scalar");
 
         assert_eq!(hydrated.nodes()[0].duplicate_key, Some(true));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn secondary_kind_survives_relational_hydration_and_rejects_overlap() {
+        let fixture = relational_fixture();
+        let mut rows = fixture.persisted_rows().unwrap();
+        rows.nodes[0].kind = NormalizedKind::Assignment.code();
+        rows.nodes[0].secondary_kind = Some(NormalizedKind::Declaration.code());
+        rows.nodes[0].call_site = None;
+
+        let hydrated = FileFacts::from_persisted_rows(fixture.source().to_owned(), rows.clone())
+            .expect("orthogonal secondary kind persists and hydrates");
+        assert_eq!(
+            hydrated.nodes()[0].secondary_kind,
+            Some(NormalizedKind::Declaration)
+        );
+        assert!(hydrated.nodes()[0].satisfies_kind(NormalizedKind::Assignment));
+        assert!(hydrated.nodes()[0].satisfies_kind(NormalizedKind::Declaration));
+        assert!(!hydrated.nodes()[0].satisfies_kind(NormalizedKind::Class));
+
+        let mut overlapping = rows;
+        overlapping.nodes[0].secondary_kind = Some(NormalizedKind::Assignment.code());
+        assert!(FileFacts::from_persisted_rows(fixture.source().to_owned(), overlapping).is_err());
     }
 
     #[cfg(test)]

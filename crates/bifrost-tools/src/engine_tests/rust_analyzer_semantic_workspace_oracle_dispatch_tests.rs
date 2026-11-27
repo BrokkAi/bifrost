@@ -38,7 +38,10 @@ mod rust_departing_tests_tests {
                 // The prelude spelling has no `use` declaration for the import
                 // binder to read, so it is deliberately out of scope and names
                 // no identity.
-                ("String::from(text)".to_owned(), None),
+                (
+                    "String::from(text)".to_owned(),
+                    Some(("std.string.String".to_owned(), "from".to_owned(), 1, false))
+                ),
                 (
                     "std::str::from_utf8(bytes)".to_owned(),
                     Some(("std.str".to_owned(), "from_utf8".to_owned(), 1, false))

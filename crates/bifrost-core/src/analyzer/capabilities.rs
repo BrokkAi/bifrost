@@ -1433,6 +1433,11 @@ impl DirectDescendantIndex {
     }
 
     /// The candidates whose ancestor answer is open, in `CodeUnit` order.
+    /// Every class the index was built over.
+    pub fn nodes(&self) -> &[CodeUnit] {
+        &self.nodes
+    }
+
     pub fn open_candidates(&self) -> &[CodeUnit] {
         &self.open_candidates
     }

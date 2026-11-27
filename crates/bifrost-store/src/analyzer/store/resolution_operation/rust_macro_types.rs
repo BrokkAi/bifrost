@@ -176,18 +176,18 @@ pub fn productions(
                     },
                 );
             }
-            let placements = conn.prepare_cached("SELECT DISTINCT placement.topology_id,placement.container_path FROM resolution_rust_reference_contexts context JOIN selected_rust_container_placements placement ON placement.mount_ordinal=?1 AND placement.module_declaration IS context.module_declaration WHERE context.blob_id=?2 AND context.source_site=?3")?.query_map(params![ordinal,blob,reference],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let placements = conn.prepare_cached("SELECT DISTINCT placement.summary_id,placement.container_path FROM resolution_rust_reference_contexts context JOIN selected_rust_container_placements placement ON placement.mount_ordinal=?1 AND placement.module_declaration IS context.module_declaration WHERE context.blob_id=?2 AND context.source_site=?3")?.query_map(params![ordinal,blob,reference],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
             let mut closed = !placements.is_empty();
             // Source lowering excludes visible local transcribers, including
             // unsupported arms; selected module lookup checks imported authorities.
-            for (topology, path) in placements {
+            for (crate_summary, path) in placements {
                 // The same closure supplies macro-use providers and imported
                 // macro targets. Certify every unit before consulting its rows.
                 let roots = conn
                     .prepare_cached(
-                        "SELECT unit_key FROM selected_rust_unit_summaries WHERE topology_id=?1",
+                        "SELECT unit_key FROM selected_rust_unit_summaries WHERE summary_id=?1",
                     )?
-                    .query_map([topology], |row| row.get::<_, [u8; 32]>(0))?
+                    .query_map([crate_summary], |row| row.get::<_, [u8; 32]>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 let units = selection.rust_unit_closure_keys(&roots)?;
                 assert!(
@@ -198,7 +198,7 @@ pub fn productions(
                     for unit in units {
                         source.record_selected_derivation(
                             crate::analyzer::semantic::derivation::DerivationKindId(
-                                "derivation:rust_unit_inputs:v3",
+                                "derivation:rust_unit_inputs:v4",
                             ),
                             &crate::analyzer::semantic::derivation::DerivationQuestion {
                                 language: Some(Language::Rust),
@@ -209,9 +209,9 @@ pub fn productions(
                         );
                     }
                 }
-                let complete = conn.prepare_cached("SELECT COALESCE(MIN(context.broad_complete),0) FROM selected_rust_unit_summaries unit JOIN main.rust_resolution_unit_summary_contexts context ON context.summary_id=unit.summary_id WHERE unit.topology_id=?1")?.query_row([topology],|row|row.get::<_,bool>(0))?;
+                let complete = conn.prepare_cached("SELECT COALESCE(MIN(context.broad_complete),0) FROM selected_rust_unit_summaries unit JOIN main.rust_resolution_unit_summary_contexts context ON context.summary_id=unit.summary_id WHERE unit.summary_id=?1")?.query_row([crate_summary],|row|row.get::<_,bool>(0))?;
                 closed &= complete;
-                let roots=conn.prepare_cached("SELECT DISTINCT member.blob_id FROM selected_rust_unit_summaries unit JOIN temp.rust_unit_summary_placements placement ON placement.summary_id=unit.summary_id AND placement.module_path='crate' JOIN temp.selected_unit_member_blobs member ON member.summary_id=placement.summary_id AND member.member_ordinal=placement.member_ordinal WHERE unit.topology_id=?1")?.query_map([topology],|row|row.get::<_,i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                let roots=conn.prepare_cached("SELECT DISTINCT member.blob_id FROM selected_rust_unit_summaries unit JOIN temp.rust_unit_summary_placements placement ON placement.summary_id=unit.summary_id AND placement.module_path='crate' JOIN temp.selected_unit_member_blobs member ON member.summary_id=placement.summary_id AND member.member_ordinal=placement.member_ordinal WHERE unit.summary_id=?1")?.query_map([crate_summary],|row|row.get::<_,i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 let [root] = roots.as_slice() else {
                     closed = false;
                     continue;
@@ -220,10 +220,13 @@ pub fn productions(
                 closed &= !suppressed;
                 let prelude = conn
                     .prepare_cached(super::rust_crate_context::TOPOLOGY_PRELUDE)?
-                    .query_row([topology], |row| row.get::<_, String>(1))?;
+                    .query_row([crate_summary], |row| row.get::<_, String>(1))?;
                 closed &= prelude == "std"
                     && super::rust_derive_helpers::helper_absent_from_macro_lookup(
-                        conn, topology, &path, member,
+                        conn,
+                        crate_summary,
+                        &path,
+                        member,
                     )?;
             }
             let names = segments.iter().map(String::as_str).collect::<Vec<_>>();
@@ -277,10 +280,11 @@ mod tests {
             conn.execute("INSERT INTO source_rust_item_contexts VALUES(?1,0,0,NULL,NULL,0,0,0,0,NULL)", [blob]).unwrap();
             conn.execute("INSERT INTO source_rust_impl_census_files VALUES(?1,1,0,0,1)", [blob]).unwrap();
             conn.execute("UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=?1", [blob]).unwrap();
-            conn.execute("INSERT INTO rust_crate_topologies(topology_id,topology_digest,crate_key,producer_epoch,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,export_surface_digest,publication_state,broad_complete) VALUES(1,zeroblob(32),zeroblob(32),'fixture','lib','fixture','2021','std',jsonb('[]'),1,zeroblob(32),'complete',1)", []).unwrap();
+            // The request summary handle must not depend on equal allocation IDs.
+            conn.execute("INSERT INTO rust_crate_topologies(topology_id,topology_digest,crate_key,producer_epoch,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,export_surface_digest,publication_state,broad_complete) VALUES(701,zeroblob(32),zeroblob(32),'fixture','lib','fixture','2021','std',jsonb('[]'),1,zeroblob(32),'complete',1)", []).unwrap();
             conn.execute("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state) VALUES(1,'rust','rust_crate',zeroblob(32),zeroblob(32),(SELECT producer_epoch FROM resolution_producer_epochs WHERE lang='rust'),?1,1,zeroblob(32),'complete')", [crate::analyzer::store::rust_unit_summaries::rust_unit_summary_derivation_identity()]).unwrap();
             conn.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id) VALUES(?1,'rust',?2,zeroblob(32),1,1)", params![writer_snapshot.workspace_id.as_str(),writer_snapshot.generation.0]).unwrap();
-            conn.execute("INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id,topology_id) VALUES(?1,'rust',?2,zeroblob(32),1,1,1)", params![writer_snapshot.workspace_id.as_str(),writer_snapshot.generation.0]).unwrap();
+            conn.execute("INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id,topology_id) VALUES(?1,'rust',?2,zeroblob(32),1,1,701)", params![writer_snapshot.workspace_id.as_str(),writer_snapshot.generation.0]).unwrap();
             conn.execute("INSERT INTO rust_resolution_unit_summary_contexts VALUES(1,'lib','fixture','2021','std',jsonb('[]'),1,0,1)", []).unwrap();
             conn.execute("INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role) VALUES(1,0,?1,'fixture.rust','source')", [blob]).unwrap();
         });
@@ -318,7 +322,7 @@ mod tests {
             CREATE TEMP TABLE rust_unit_summary_placements AS SELECT * FROM macro_placements;
             DROP TABLE macro_placements;
             DROP VIEW IF EXISTS selected_rust_container_placements;
-            CREATE TEMP TABLE selected_rust_container_placements(mount_ordinal,blob_id,scope_ordinal,module_declaration,topology_id,unit_key,summary_id,member_ordinal,container_path,placement_blob);
+            CREATE TEMP TABLE selected_rust_container_placements(mount_ordinal,blob_id,scope_ordinal,module_declaration,unit_key,summary_id,member_ordinal,container_path,placement_blob);
             CREATE TEMP TABLE resolution_macro_type_candidates(blob_id,output_slot,reference_site,element_count,segment_count,lexical_import_shadow);
             CREATE TEMP TABLE resolution_macro_type_segments(blob_id,output_slot,ordinal,spelling);
             CREATE TEMP TABLE resolution_macro_type_elements(blob_id,output_slot,ordinal,element_slot);
@@ -402,7 +406,7 @@ mod tests {
         conn.execute("INSERT INTO selected_unit_member_blobs(summary_id,member_ordinal,rel_path,blob_id) VALUES(1,0,'fixture.rust',?1)", [blob]).unwrap();
         conn.execute("INSERT INTO rust_unit_summary_placements(summary_id,member_ordinal,module_path) VALUES(1,0,'crate')", []).unwrap();
         conn.execute(
-            "INSERT INTO selected_rust_container_placements(mount_ordinal,topology_id,container_path,module_declaration) VALUES(0,1,'crate',NULL)",
+            "INSERT INTO selected_rust_container_placements(mount_ordinal,summary_id,container_path,module_declaration) VALUES(0,1,'crate',NULL)",
             [],
         )
         .unwrap();

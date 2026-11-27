@@ -131,7 +131,7 @@ impl ScalaFileDependencyIndex {
                         .insert(file.clone());
                 }
             }
-            for (owner, children) in &state.children {
+            for (owner, children) in state.children.iter() {
                 let owner = brokk_bifrost_jvm::scala::scala_normalize_full_name(&owner.fq_name());
                 for child in children
                     .iter()

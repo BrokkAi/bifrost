@@ -6,6 +6,7 @@ use super::*;
 use crate::analyzer::DeclarationKind;
 use crate::analyzer::lexical_definitions::formal_parameter_slots;
 use crate::analyzer::semantic::LengthDelimitedDigest;
+use crate::analyzer::usages::call_relations::CallRelationDiagnosticPayload;
 use brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use tree_sitter::Node;
@@ -62,6 +63,42 @@ pub(super) enum SourceCallInventoryMode {
 pub(super) struct SourceCallInventory {
     facts: Arc<FileFacts>,
     owners: HashMap<(usize, usize), Vec<u32>>,
+    closures: ClosuresByOwner,
+}
+
+/// The closures (lambdas) whose nearest enclosing callable has this range,
+/// each with its own range and provenance, in source order.
+type ClosuresByOwner = HashMap<(usize, usize), Vec<((usize, usize), super::ClosureProvenance)>>;
+
+/// Whether `call` passes the fact `closure` itself as a positional or named
+/// argument.
+fn passes_as_argument(facts: &FileFacts, call: u32, closure: u32) -> bool {
+    facts.roles(call).iter().any(|target| {
+        matches!(target.role, Role::Arg | Role::Kwarg) && target.node == Some(closure)
+    })
+}
+
+/// The provenance of a closure fact: its range, and whether it is itself an
+/// argument of its nearest enclosing call (that call coming before the nearest
+/// enclosing callable). A closure in the call's callee or receiver, such as
+/// the immediately invoked `(|| f())()`, or one nested inside an argument
+/// expression that evaluates to something else, is not a callback.
+fn closure_provenance(facts: &FileFacts, closure: u32) -> super::ClosureProvenance {
+    let range = facts.node(closure).range;
+    let mut callback = false;
+    let mut parent = facts.node(closure).parent;
+    while let Some(parent_id) = parent {
+        let node = facts.node(parent_id);
+        if node.kind.satisfies(NormalizedKind::Callable) {
+            break;
+        }
+        if node.kind.satisfies(NormalizedKind::Call) {
+            callback = passes_as_argument(facts, parent_id, closure);
+            break;
+        }
+        parent = node.parent;
+    }
+    super::ClosureProvenance { range, callback }
 }
 
 /// Enumerate exact structured call facts owned by this callable. Target resolution is
@@ -105,6 +142,11 @@ pub(super) fn source_call_site_expansions(
                 }
                 let facts = read_facts().ok_or(DiagnosticExecutionCause::Provider)?;
                 let mut owners: HashMap<(usize, usize), Vec<u32>> = HashMap::default();
+                let mut closures = ClosuresByOwner::default();
+                // Closures passed as an argument, collected from each call's
+                // argument roles once. Facts are in preorder, so a call is
+                // visited before the closures in its arguments.
+                let mut callbacks = HashSet::default();
                 for (id, node) in facts.nodes().iter().enumerate() {
                     let stop = if cancellation.is_some_and(CancellationToken::is_cancelled) {
                         Some(DiagnosticExecutionCause::Cancelled)
@@ -121,7 +163,18 @@ pub(super) fn source_call_site_expansions(
                         return Err(cause);
                     }
                     budget.fact_nodes += 1;
-                    if !node.kind.satisfies(NormalizedKind::Call) {
+                    let is_closure = node.kind == NormalizedKind::Lambda;
+                    if node.kind.satisfies(NormalizedKind::Call) {
+                        let call = u32::try_from(id).expect("fact ids fit");
+                        for target in facts.roles(call) {
+                            if matches!(target.role, Role::Arg | Role::Kwarg)
+                                && let Some(argument) = target.node
+                            {
+                                debug_assert!(argument > call, "facts are in preorder");
+                                callbacks.insert(argument);
+                            }
+                        }
+                    } else if !is_closure {
                         continue;
                     }
                     let mut parent = node.parent;
@@ -136,16 +189,32 @@ pub(super) fn source_call_site_expansions(
                         budget.fact_nodes += 1;
                         let owner = facts.node(parent_id);
                         if owner.kind.satisfies(NormalizedKind::Callable) {
-                            owners
-                                .entry((owner.range.start_byte, owner.range.end_byte))
-                                .or_default()
-                                .push(u32::try_from(id).expect("fact ids fit"));
+                            let owner_key = (owner.range.start_byte, owner.range.end_byte);
+                            let id = u32::try_from(id).expect("fact ids fit");
+                            if is_closure {
+                                closures.entry(owner_key).or_default().push((
+                                    (node.range.start_byte, node.range.end_byte),
+                                    super::ClosureProvenance {
+                                        range: node.range,
+                                        callback: callbacks.contains(&id),
+                                    },
+                                ));
+                            } else {
+                                owners.entry(owner_key).or_default().push(id);
+                            }
                             break;
                         }
                         parent = owner.parent;
                     }
                 }
-                let inventory = Arc::new(SourceCallInventory { facts, owners });
+                for nested in closures.values_mut() {
+                    nested.sort_by_key(|(closure, _)| *closure);
+                }
+                let inventory = Arc::new(SourceCallInventory {
+                    facts,
+                    owners,
+                    closures,
+                });
                 inventories.insert(file.clone(), inventory.clone());
                 Ok(inventory)
             })
@@ -157,6 +226,7 @@ pub(super) fn source_call_site_expansions(
                 Arc::new(SourceCallInventory {
                     facts,
                     owners: HashMap::default(),
+                    closures: HashMap::default(),
                 })
             })
             .ok_or(DiagnosticExecutionCause::Provider)
@@ -173,6 +243,8 @@ pub(super) fn source_call_site_expansions(
         }
         Err(cause) => {
             diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -206,14 +278,29 @@ pub(super) fn source_call_site_expansions(
     let mut causes = Vec::new();
     let facts = &inventory.facts;
     let legacy_ids = 0..if metered { 0 } else { facts.nodes().len() };
-    let owned_ids = inventory
-        .owners
-        .get(&(declaration.range.start_byte, declaration.range.end_byte))
-        .into_iter()
-        .flatten()
-        .copied();
-    for node_index in legacy_ids
-        .map(|id| u32::try_from(id).expect("fact ids fit"))
+    // A call written in a closure nested in the declaration is a call site of
+    // the declaration: the closures owned by it, and transitively by those
+    // closures, contribute their own calls with closure provenance. A nested
+    // named callable is a separate declaration and stays out.
+    let declaration_key = (declaration.range.start_byte, declaration.range.end_byte);
+    let mut owner_keys = vec![(declaration_key, None)];
+    let mut pending = vec![declaration_key];
+    while let Some(parent) = pending.pop() {
+        for (closure, provenance) in inventory.closures.get(&parent).into_iter().flatten() {
+            owner_keys.push((*closure, Some(*provenance)));
+            pending.push(*closure);
+        }
+    }
+    let owned_ids = owner_keys.into_iter().flat_map(|(owner, provenance)| {
+        inventory
+            .owners
+            .get(&owner)
+            .into_iter()
+            .flatten()
+            .map(move |id| (*id, provenance))
+    });
+    for (node_index, owned_provenance) in legacy_ids
+        .map(|id| (u32::try_from(id).expect("fact ids fit"), None))
         .chain(owned_ids)
     {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
@@ -224,6 +311,7 @@ pub(super) fn source_call_site_expansions(
             break;
         }
         let node = facts.node(node_index);
+        let mut closure = owned_provenance;
         if !metered {
             if !node.kind.satisfies(NormalizedKind::Call)
                 || node.range.start_byte < declaration.range.start_byte
@@ -231,16 +319,23 @@ pub(super) fn source_call_site_expansions(
             {
                 continue;
             }
+            // Walk up to the declaration through closures only; the innermost
+            // closure is the call's provenance.
             let mut parent = node.parent;
             let mut nested_callable = false;
             while let Some(parent_id) = parent {
                 let owner = facts.node(parent_id);
-                if owner.kind.satisfies(NormalizedKind::Callable)
-                    && (owner.range.start_byte != declaration.range.start_byte
-                        || owner.range.end_byte != declaration.range.end_byte)
-                {
-                    nested_callable = true;
+                if (owner.range.start_byte, owner.range.end_byte) == declaration_key {
                     break;
+                }
+                if owner.kind.satisfies(NormalizedKind::Callable) {
+                    if owner.kind != NormalizedKind::Lambda {
+                        nested_callable = true;
+                        break;
+                    }
+                    if closure.is_none() {
+                        closure = Some(closure_provenance(facts, parent_id));
+                    }
                 }
                 parent = owner.parent;
             }
@@ -248,10 +343,13 @@ pub(super) fn source_call_site_expansions(
                 continue;
             }
         }
-        if node.construct.as_deref() == Some("rust_macro_invocation") {
+        let is_rust_macro_invocation = node.construct.as_deref() == Some("rust_macro_invocation");
+        if is_rust_macro_invocation {
             // The invocation is a source call, but its token tree can hide
             // further calls that the structural inventory cannot enumerate.
             diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -285,19 +383,39 @@ pub(super) fn source_call_site_expansions(
             continue;
         }
         let (answer, cause) = semantic.dispatch_at_source_with_cause(file, range);
-        let semantic_identity = semantic.call_site_identity_at_source(file, range);
-        let lookup = cache
-            .bindings
-            .read_mut(&memo_attribution(analyzer), |bindings| {
-                shape.outcome.callee_range.and_then(|callee| {
-                    bindings.resolved_call_target(analyzer, file, callee, cancellation)
-                })
-            });
-        if let Some(cause) = cause.execution_cause()
+        if answer.has_unnamed_external_import_boundary {
+            semantic.push_unnamed_external_boundary_diagnostic(file);
+        }
+        let execution_cause = cause.execution_cause();
+        if let Some(cause) = execution_cause
             && !causes.contains(&cause)
         {
             causes.push(cause);
         }
+        if execution_cause == Some(DiagnosticExecutionCause::Cancelled) {
+            push_cancelled_diagnostic(diagnostics);
+            break;
+        }
+        let (semantic_identity, lookup) =
+            if execution_cause == Some(DiagnosticExecutionCause::Budget) {
+                // Retain any partial dispatch arms without starting additional
+                // semantic or binding work after dispatch exhausted its budget.
+                (None, None)
+            } else {
+                let semantic_identity = semantic.call_site_identity_at_source(file, range);
+                let lookup = if is_rust_macro_invocation {
+                    None
+                } else {
+                    cache
+                        .bindings
+                        .read_mut(&memo_attribution(analyzer), |bindings| {
+                            shape.outcome.callee_range.and_then(|callee| {
+                                bindings.resolved_call_target(analyzer, file, callee, cancellation)
+                            })
+                        })
+                };
+                (semantic_identity, lookup)
+            };
         let mut emit =
             |callee: Option<CodeUnit>, target: CallSiteTargetEvidence, proof: UsageProof| {
                 if filter.proof.is_some_and(|selected| selected != proof) {
@@ -309,12 +427,17 @@ pub(super) fn source_call_site_expansions(
                     }
                     return;
                 }
-                let kind = if callee.as_ref().is_some_and(CodeUnit::is_class) {
+                let kind = if callee.as_ref().is_some_and(CodeUnit::is_class)
+                    || shape.outcome.call_kind
+                        == brokk_bifrost_core::analyzer::structural::callable::CallKind::Constructor
+                {
                     CallSyntaxKind::Constructor
-                } else if shape.outcome.receiver_range.is_some() {
-                    CallSyntaxKind::Method
-                } else {
+                } else if shape.outcome.call_kind
+                    == brokk_bifrost_core::analyzer::structural::callable::CallKind::Function
+                {
                     CallSyntaxKind::Function
+                } else {
+                    CallSyntaxKind::Method
                 };
                 let arguments = shape
                     .arguments
@@ -340,7 +463,9 @@ pub(super) fn source_call_site_expansions(
                     callee: callee.unwrap_or_else(|| CodeUnit::file_scope(file.clone())),
                     kind,
                     proof,
-                    receiver: shape.outcome.receiver_range,
+                    receiver: (kind != CallSyntaxKind::Function)
+                        .then_some(shape.outcome.receiver_range)
+                        .flatten(),
                     arguments,
                 };
                 let mut value = CallSiteValue::new(
@@ -350,7 +475,8 @@ pub(super) fn source_call_site_expansions(
                     CallSiteIdentityFacts::default(),
                 );
                 value.6 = Some(target);
-                expansions.push(pipeline_expansion(PipelineValue::CallSite(value)));
+                value.7 = closure;
+                expansions.push(pipeline_expansion(PipelineValue::CallSite(Box::new(value))));
             };
         if answer.arms.is_empty() {
             emit(
@@ -377,7 +503,7 @@ pub(super) fn source_call_site_expansions(
             emit(
                 arm.target_unit.clone(),
                 CallSiteTargetEvidence {
-                    static_proof: (node.construct.as_deref() != Some("rust_macro_invocation"))
+                    static_proof: (!is_rust_macro_invocation)
                         .then(|| {
                             super::call_reachability::static_call_proof(
                                 lookup.as_ref(),
@@ -424,7 +550,7 @@ pub(super) fn reference_expansion(
 ) -> PipelineExpansion {
     super::pipeline_expansion_with_via(
         value,
-        Some(PipelineVia::ReferenceSite(site)),
+        Some(PipelineVia::ReferenceSite(Box::new(site))),
         "reference steps produce a semantic value",
     )
 }
@@ -520,6 +646,8 @@ pub(super) fn call_site_expansions(
                 })
             {
                 diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                    origin_paths: DiagnosticOriginPaths::Global,
+                    ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
                     call_relation_facts: None,
@@ -543,12 +671,12 @@ pub(super) fn call_site_expansions(
                     cause_codes: Vec::new(),
                 }));
             }
-            pipeline_expansion(PipelineValue::CallSite(CallSiteValue::new(
+            pipeline_expansion(PipelineValue::CallSite(Box::new(CallSiteValue::new(
                 site,
                 binding,
                 semantic_identity,
                 identity_facts,
-            )))
+            ))))
         })
         .collect();
     (expansions, truncated)
@@ -934,10 +1062,10 @@ pub(super) fn unadmitted_call_relation(
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     cache_profile: &mut Option<QueryCacheProfile>,
 ) -> CallRelationResult {
-    let results = if incoming {
-        &mut cache.incoming
+    let (results, scan_refusals) = if incoming {
+        (&mut cache.incoming, &mut cache.incoming_scan_refusals)
     } else {
-        &mut cache.outgoing
+        (&mut cache.outgoing, &mut cache.outgoing_scan_refusals)
     };
     results.read_mut(&memo_attribution(analyzer), |results| {
         let layer = cache_profile.as_mut().map(|profile| {
@@ -1081,32 +1209,56 @@ pub(super) fn unadmitted_call_relation(
                     };
                 }
                 if !result.budget_refusals.is_empty() {
+                    let mut evidence = Vec::new();
                     push_call_relation_budget_diagnostics(
-                        diagnostics,
+                        &mut evidence,
                         budget,
                         limits,
                         &relation_start,
                         &result.budget_refusals,
                     );
+                    scan_refusals.insert(unit.clone(), evidence);
                 }
                 results.insert(unit.clone(), result.clone());
             }
             result
         };
         let reported = if incoming {
-            &mut cache.reported_incoming
+            &mut cache.reporting.reported_incoming
         } else {
-            &mut cache.reported_outgoing
+            &mut cache.reporting.reported_outgoing
         };
         if reported.insert(unit.clone()) {
+            if let Some(evidence) = scan_refusals.get(unit) {
+                for diagnostic in evidence.iter().cloned() {
+                    render::merge_budget_diagnostic(diagnostics, diagnostic);
+                }
+            }
             let language = crate::analyzer::common::language_for_file(unit.source()).config_label();
+            let only_inactive_cfg_target = !result.diagnostics.is_empty()
+                && result
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == CallRelationDiagnosticCode::InactiveCfgTarget)
+                && result.diagnostics.iter().all(|d| {
+                    matches!(
+                        d.code,
+                        CallRelationDiagnosticCode::InactiveCfgTarget
+                            | CallRelationDiagnosticCode::InactiveCfgSite
+                            | CallRelationDiagnosticCode::TargetsAmbiguous
+                            | CallRelationDiagnosticCode::ExternalBoundary
+                    )
+                });
             if incoming
                 && result.proof_authority == UsageProofAuthority::Native
                 && result.caller_inventory != CallerInventoryCoverage::Complete
+                && !only_inactive_cfg_target
                 && !result.truncated
                 && !result.cancelled
             {
                 diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                    origin_paths: DiagnosticOriginPaths::Global,
+                    ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
                     call_relation_facts: None,
@@ -1163,7 +1315,11 @@ pub(super) fn mark_proven_call_ambiguity_incomplete(
     {
         for diagnostic in diagnostics.iter_mut().filter(|diagnostic| {
             diagnostic.code == CodeQueryDiagnosticCode::CallRelationTargetsAmbiguous
-                && diagnostic.call_relation_facts.as_deref() == Some(&source.facts)
+                && diagnostic
+                    .call_relation_facts
+                    .as_deref()
+                    .map(|source| &source.facts)
+                    == Some(&source.facts)
         }) {
             diagnostic.impact = CodeQueryDiagnosticImpact::Incomplete;
         }
@@ -1215,6 +1371,14 @@ pub(super) fn map_call_relation_diagnostic_code(
             CodeQueryDiagnosticCode::CallRelationCandidatesOmitted,
             CodeQueryDiagnosticImpact::Advisory,
         ),
+        CallRelationDiagnosticCode::InactiveCfgTarget => (
+            CodeQueryDiagnosticCode::SemanticResultsOmitted,
+            CodeQueryDiagnosticImpact::Incomplete,
+        ),
+        CallRelationDiagnosticCode::InactiveCfgSite => (
+            CodeQueryDiagnosticCode::SemanticResultsOmitted,
+            CodeQueryDiagnosticImpact::Advisory,
+        ),
     }
 }
 
@@ -1228,25 +1392,77 @@ pub(super) fn map_call_relation_diagnostic(
         diagnostic.code == CallRelationDiagnosticCode::AnalysisFailed
     );
     let (code, impact) = map_call_relation_diagnostic_code(diagnostic.code);
-    let cause = match diagnostic.code {
+    let default_incompleteness = match diagnostic.code {
+        CallRelationDiagnosticCode::InactiveCfgTarget
+        | CallRelationDiagnosticCode::InactiveCfgSite => Incompleteness::Content,
         CallRelationDiagnosticCode::BudgetExhausted
         | CallRelationDiagnosticCode::CandidateLimit
-        | CallRelationDiagnosticCode::ScanGrantRefused(_) => DiagnosticExecutionCause::Budget,
-        _ => DiagnosticExecutionCause::Provider,
+        | CallRelationDiagnosticCode::ScanGrantRefused(_) => {
+            Incompleteness::Operational(DiagnosticExecutionCause::Budget)
+        }
+        _ => Incompleteness::Operational(DiagnosticExecutionCause::Provider),
     };
+    // This representative admits the diagnostic here. Final normalization also
+    // emits every distinct operational cause retained by its private carrier.
+    let incompleteness = if diagnostic.incomplete_reads.is_empty()
+        || matches!(
+            diagnostic.code,
+            CallRelationDiagnosticCode::InactiveCfgTarget
+                | CallRelationDiagnosticCode::InactiveCfgSite
+                | CallRelationDiagnosticCode::BudgetExhausted
+                | CallRelationDiagnosticCode::CandidateLimit
+                | CallRelationDiagnosticCode::ScanGrantRefused(_)
+        ) {
+        default_incompleteness
+    } else {
+        diagnostic
+            .incomplete_reads
+            .iter()
+            .filter_map(|read| read.execution_cause())
+            .min()
+            .map_or(Incompleteness::Content, Incompleteness::Operational)
+    };
+    let message = diagnostic.message();
+    let mut ambiguity_sites = Vec::new();
+    if code == CodeQueryDiagnosticCode::CallRelationTargetsAmbiguous
+        && !diagnostic.location.is_empty()
+    {
+        let owner_fq_name = matches!(
+            diagnostic.facts.payload,
+            CallRelationDiagnosticPayload::RustAmbiguous { .. }
+                | CallRelationDiagnosticPayload::GoAmbiguous { .. }
+                | CallRelationDiagnosticPayload::OutgoingAmbiguous { .. }
+        )
+        .then(|| diagnostic.context.clone());
+        ambiguity_sites.extend(
+            diagnostic
+                .location
+                .iter()
+                .map(|loc| CodeQueryAmbiguitySite {
+                    path: rel_path_string(&loc.file),
+                    start_byte: loc.range.map(|r| r.start_byte),
+                    end_byte: loc.range.map(|r| r.end_byte),
+                    owner_fq_name: owner_fq_name.clone(),
+                }),
+        );
+        ambiguity_sites.sort();
+        ambiguity_sites.dedup();
+    }
     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::Global,
+        ambiguity_sites,
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
-        call_relation_facts: Some(Box::new(diagnostic.facts.clone())),
+        call_relation_facts: Some(Box::new(diagnostic)),
         uses_omissions: Vec::new(),
-        incompleteness: brokk_bifrost_rql::Incompleteness::Operational(cause),
+        incompleteness,
         related: Vec::new(),
         source: None,
         code,
         impact,
         branch: Vec::new(),
         language,
-        message: diagnostic.message(),
+        message,
         exhausted_roots: Vec::new(),
         withheld_rows_path: None,
         step_index: None,
@@ -1256,12 +1472,28 @@ pub(super) fn map_call_relation_diagnostic(
     })
 }
 
+pub(super) fn call_input_requires_formal_binding(
+    site: &CallSite,
+    selector: &CallInputSelector,
+) -> bool {
+    let language = crate::analyzer::common::language_for_file(&site.file);
+    match selector {
+        CallInputSelector::Receiver => {
+            crate::analyzer::lexical_definitions::receiver_is_declared_parameter(language)
+                && language != Language::Python
+                && (site.kind == CallSyntaxKind::Function || site.receiver.is_some())
+        }
+        CallInputSelector::ParameterIndex(_) | CallInputSelector::ParameterName(_) => {
+            !site.arguments.is_empty()
+        }
+    }
+}
+
 pub(super) fn call_input_expansions(
     site: &CallSiteValue,
     selector: &CallInputSelector,
 ) -> (Vec<PipelineExpansion>, bool) {
-    let formal_binding_required =
-        !matches!(selector, CallInputSelector::Receiver) && !site.0.arguments.is_empty();
+    let formal_binding_required = call_input_requires_formal_binding(&site.0, selector);
     if formal_binding_required && site.1 == CallBindingStatus::Unavailable {
         return (Vec::new(), true);
     }
@@ -1313,7 +1545,7 @@ pub(super) fn call_input_expansions(
     };
     let expansions = expressions
         .into_iter()
-        .map(|expression| pipeline_expansion(PipelineValue::ExpressionSite(expression)))
+        .map(|expression| pipeline_expansion(PipelineValue::ExpressionSite(Box::new(expression))))
         .collect();
     let spread_binding_incomplete =
         formal_binding_required && site.0.arguments.iter().any(|argument| argument.spread);
@@ -1414,6 +1646,8 @@ pub(super) fn report_unclassified_reference_kinds(
         .collect();
     kinds.sort();
     diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -1451,6 +1685,8 @@ fn report_undecided_enclosing_patterns(
     sites.sort();
     sites.dedup();
     diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
@@ -1500,7 +1736,7 @@ fn exact_declaration_fact_nodes(facts: &FileFacts, ranges: &[Range]) -> Vec<u32>
         .iter()
         .enumerate()
         .filter(|(_, fact)| {
-            fact.kind.satisfies(NormalizedKind::Declaration) && ranges.contains(&fact.range)
+            fact.satisfies_kind(NormalizedKind::Declaration) && ranges.contains(&fact.range)
         })
         .map(|(node, _)| u32::try_from(node).expect("FileFacts node ids fit in u32"))
         .collect()
@@ -1511,7 +1747,7 @@ fn exact_declaration_fact_nodes(facts: &FileFacts, ranges: &[Range]) -> Vec<u32>
 fn declaration_facts_by_range(facts: &FileFacts) -> HashMap<Range, Vec<u32>> {
     let mut declarations = HashMap::<Range, Vec<u32>>::default();
     for (node, fact) in facts.nodes().iter().enumerate() {
-        if fact.kind.satisfies(NormalizedKind::Declaration) {
+        if fact.satisfies_kind(NormalizedKind::Declaration) {
             declarations
                 .entry(fact.range)
                 .or_default()
@@ -1641,6 +1877,7 @@ impl<'a> EnclosingPatternEvaluator<'a> {
                             environment_cache,
                             owner.source(),
                             &facts,
+                            false,
                             diagnostics,
                         )
                     })
@@ -1666,11 +1903,17 @@ impl<'a> EnclosingPatternEvaluator<'a> {
         let previous_work = budget.fact_nodes.saturating_add(budget.examined_references);
         let mut examined = u64::try_from(previous_work).unwrap_or(u64::MAX);
         let mut budget_stopped = false;
+        let owner_name_override = file
+            .facts
+            .node(*node)
+            .has_multiple_names()
+            .then(|| owner.identifier());
         let (matched, unknown) = incomplete.isolated(|| {
-            let matched = super::super::matcher::match_owner_pattern(
+            let matched = super::super::matcher::match_owner_pattern_with_name(
                 pattern,
                 &file.facts,
                 *node,
+                owner_name_override,
                 &mut Vec::new(),
                 super::super::matcher::PatternEvalInputs {
                     examined_facts: &mut examined,
@@ -1775,54 +2018,39 @@ pub(super) fn outbound_reference_expansions(
     let outbound = &mut cache.outbound;
     outbound.read_mut(&memo_attribution(analyzer), |outbound| {
     let source_file = declaration.unit.source();
-    let cache_hit = outbound.contains_key(source_file);
-    let mut exhausted = cache_hit && cache.outbound_exhausted.contains(source_file);
-    if let Some(profile) = cache_profile {
-        if cache_hit {
-            profile.outbound_reference.record_hit(
-                Some(!cache.outbound_incomplete.contains(source_file)),
-                outbound.get(source_file).map_or(0, Vec::len),
-            );
-        } else {
+    let scan = if let Some(scan) = outbound.get(source_file) {
+        if let Some(profile) = cache_profile {
+            profile.outbound_reference.record_hit(Some(scan.complete()), scan.hits.len());
+        }
+        scan
+    } else {
+        if let Some(profile) = cache_profile {
             profile.outbound_reference.record_miss();
         }
-    }
-    if !cache_hit {
-        let diagnostic_start = diagnostics.len();
-        let (hits, scan_exhausted) = scan_outbound_reference_hits(
+        let mut scan_diagnostics = Vec::new();
+        let (hits, exhausted) = scan_outbound_reference_hits(
             analyzer,
-            declaration.unit.source(),
+            source_file,
             budget,
             limits,
             max_step_outputs,
             cancellation,
-            diagnostics,
+            &mut scan_diagnostics,
         );
-        exhausted = scan_exhausted;
-        let cache_complete = cache_profile.as_ref().map(|_| {
-            !scan_exhausted
-                && !diagnostics[diagnostic_start..]
-                    .iter()
-                    .any(|diagnostic| diagnostic.impact == CodeQueryDiagnosticImpact::Incomplete)
-        });
-        if cache_complete == Some(false) {
-            cache.outbound_incomplete.insert(source_file.clone());
-        }
-        if scan_exhausted {
-            cache.outbound_exhausted.insert(source_file.clone());
-        }
+        let scan = CachedReferenceScan { hits, diagnostics: scan_diagnostics, exhausted };
         if let Some(profile) = cache_profile {
-            profile.outbound_reference.record_build(cache_complete);
+            profile.outbound_reference.record_build(Some(scan.complete()));
         }
-        outbound.insert(source_file.clone(), hits);
+        outbound.entry(source_file.clone()).or_insert(scan)
+    };
+    if cache.reporting.outbound.insert(source_file.clone()) {
+        scan.replay_diagnostics(diagnostics);
     }
+    let mut exhausted = scan.exhausted;
     let mut sites = Vec::new();
     let mut unclassified = Vec::new();
     let mut omitted = 0usize;
-    for hit in outbound
-        .get(declaration.unit.source())
-        .into_iter()
-        .flatten()
+    for hit in scan.hits.iter()
         .filter(|hit| hit.enclosing_unit == declaration.unit)
         .filter(|hit| reference_hit_matches(hit, filter, &mut unclassified))
     {
@@ -1849,6 +2077,8 @@ pub(super) fn outbound_reference_expansions(
         diagnostics
             .retain(|diagnostic| diagnostic.code != CodeQueryDiagnosticCode::UsesTargetsAmbiguous);
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -2290,13 +2520,39 @@ impl EnclosingDeclarationIndex {
     }
 
     pub(super) fn enclosing(&self, seed_range: Range) -> Option<DeclarationValue> {
-        self.exact
-            .iter()
-            .find(|declaration| {
-                declaration.range.start_byte <= seed_range.start_byte
-                    && declaration.range.end_byte >= seed_range.end_byte
-            })
-            .cloned()
+        self.enclosing_for_name(seed_range, None)
+    }
+
+    pub(super) fn enclosing_for_name(
+        &self,
+        seed_range: Range,
+        preferred_name: Option<&str>,
+    ) -> Option<DeclarationValue> {
+        let mut enclosing = self.exact.iter().filter(|declaration| {
+            declaration.range.start_byte <= seed_range.start_byte
+                && declaration.range.end_byte >= seed_range.end_byte
+        });
+        let first = enclosing.next()?;
+        let Some(preferred_name) = preferred_name else {
+            return Some(first.clone());
+        };
+        if first.unit.identifier() == preferred_name {
+            return Some(first.clone());
+        }
+        let smallest_span = first.range.end_byte.saturating_sub(first.range.start_byte);
+        for candidate in enclosing {
+            let candidate_span = candidate
+                .range
+                .end_byte
+                .saturating_sub(candidate.range.start_byte);
+            if candidate_span > smallest_span {
+                break;
+            }
+            if candidate.range == first.range && candidate.unit.identifier() == preferred_name {
+                return Some(candidate.clone());
+            }
+        }
+        Some(first.clone())
     }
 
     pub(super) fn exact(&self, seed_range: Range) -> Option<DeclarationValue> {
@@ -2794,7 +3050,7 @@ pub(super) fn enclosing_declaration_value(
             .iter()
             .enumerate()
             .filter(|(index, owner)| {
-                owner.kind.satisfies(NormalizedKind::Declaration)
+                owner.satisfies_kind(NormalizedKind::Declaration)
                     && seed
                         .facts
                         .role_targets(*index as u32, Role::Decorator)
@@ -2812,12 +3068,52 @@ pub(super) fn enclosing_declaration_value(
             return (Some(selected), declarations.projection_omitted);
         }
     }
+    let seed_effective_range = seed.fact_match.effective_range(&seed.facts);
+    let projected_binding_name = ((fact.satisfies_kind(NormalizedKind::Declaration)
+        || fact.satisfies_kind(NormalizedKind::Assignment))
+        && fact.has_multiple_names())
+    .then(|| {
+        let reported = seed.fact_match.reported_range?;
+        let reported_span = Span {
+            start_byte: reported.start_byte,
+            end_byte: reported.end_byte,
+        };
+        fact.name_spans()
+            .any(|span| span == reported_span)
+            .then(|| reported_span.text(seed.facts.source()))
+    })
+    .flatten();
+    let preferred_name = projected_binding_name.filter(|_| {
+        declarations
+            .enclosing(seed_effective_range)
+            .is_some_and(|enclosing| {
+                !has_binding_ancestor_within(&seed.facts, seed.fact_match.node, enclosing.range)
+            })
+    });
     (
         declarations
-            .enclosing(seed_range(seed))
+            .enclosing_for_name(seed_effective_range, preferred_name)
             .map(|declaration| attach_exact_structural_kind(seed, declaration)),
         declarations.projection_omitted,
     )
+}
+
+fn has_binding_ancestor_within(facts: &FileFacts, node: u32, range: Range) -> bool {
+    let mut parent = facts.node(node).parent;
+    while let Some(ancestor_id) = parent {
+        let ancestor = facts.node(ancestor_id);
+        if ancestor.range.start_byte < range.start_byte || ancestor.range.end_byte > range.end_byte
+        {
+            break;
+        }
+        if ancestor.satisfies_kind(NormalizedKind::Declaration)
+            || ancestor.satisfies_kind(NormalizedKind::Assignment)
+        {
+            return true;
+        }
+        parent = ancestor.parent;
+    }
+    false
 }
 
 /// Resolve a source's actual structured callable owner. Certification cannot

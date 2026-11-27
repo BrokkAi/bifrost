@@ -102,6 +102,12 @@ impl SelectedResolutionOperation<'_, '_> {
         request: RootHalfRequest<'_>,
         cancellation: &CancellationToken,
     ) -> Result<(Vec<SelectedRootPathHalf>, FactReadOutcome)> {
+        // One file's import inventory is read once per operation.
+        if let RootHalfRequest::Imports(&[mount]) = request {
+            let (halves, outcome) =
+                super::imports::root_import_inventory(&self.ready, mount, cancellation)?;
+            return Ok((halves.to_vec(), outcome));
+        }
         let lexical = self.ready.lexical_source();
         let mut halves = Vec::new();
         let mut collect = |page: &[SelectedRootPathHalf]| {

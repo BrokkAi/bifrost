@@ -41,7 +41,6 @@ use brokk_bifrost_jvm::java::graph_support::{
     resolve_java_lexical_type_name,
 };
 use brokk_bifrost_jvm::java::imports::{non_static_import_path, static_import_path};
-use std::sync::Arc;
 use tree_sitter::Node;
 
 /// The most distinct types one closure walk visits before it refuses. A
@@ -126,9 +125,7 @@ impl UnshadowedScope {
     /// qualifier is decided as a variable before the ladder runs.
     pub(crate) fn check(
         java: &JavaAnalyzer,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         selected_jdk_artifact_sha256: Option<&str>,
         external: &JvmExternalDeclarations<'_>,
         file: &ProjectFile,
@@ -173,9 +170,7 @@ impl UnshadowedScope {
 /// type ladder as unbound; this function covers the rest.
 pub(crate) fn names_only_through_implicit_java_lang(
     java: &JavaAnalyzer,
-    packs: Option<
-        Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     selected_jdk_artifact_sha256: Option<&str>,
     external: &JvmExternalDeclarations<'_>,
     file: &ProjectFile,
@@ -196,9 +191,7 @@ pub(crate) fn names_only_through_implicit_java_lang(
 
 struct ScopeCheck<'a, 'q> {
     java: &'a JavaAnalyzer,
-    packs: Option<
-        Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     selected_jdk_artifact_sha256: Option<&'a str>,
     external: &'a JvmExternalDeclarations<'a>,
     file: &'a ProjectFile,
@@ -406,9 +399,7 @@ fn source_supertype(
 // separate from visibility-aware positive member resolution.
 fn read_member_type_closure(
     java: &JavaAnalyzer,
-    packs: Option<
-        Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     selected_jdk_artifact_sha256: Option<&str>,
     external: &LazyExternal<'_>,
     site: &UseSite<'_>,
@@ -540,9 +531,7 @@ impl OpenSupertype {
 pub(crate) fn resolve_java_direct_external_supertypes(
     java: &JavaAnalyzer,
     token: QueryToken<'_>,
-    packs: Option<
-        Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     selected_jdk_artifact_sha256: Option<&str>,
     unit: &CodeUnit,
     implicit_supertype: Option<&str>,
@@ -651,9 +640,7 @@ pub(crate) trait WorkspaceMemberTypeEnv {
 pub(crate) struct JavaAnalyzerMemberTypeEnv<'a, 'q, 'x> {
     pub(crate) java: &'a JavaAnalyzer,
     pub(crate) token: QueryToken<'q>,
-    pub(crate) packs: Option<
-        Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-    >,
+    pub(crate) packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     pub(crate) selected_jdk_artifact_sha256: Option<&'a str>,
     pub(crate) external: &'a LazyExternal<'x>,
     pub(crate) site: Option<(&'a ProjectFile, &'a UseSite<'q>)>,
@@ -2155,9 +2142,7 @@ fn scan_contextual_java_type<E: WorkspaceMemberTypeEnv>(
 /// binds the name, is `OpenSupertype`.
 pub(crate) fn enclosing_member_type(
     java: &JavaAnalyzer,
-    packs: Option<
-        Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     selected_jdk_artifact_sha256: Option<&str>,
     external: &LazyExternal<'_>,
     file: &ProjectFile,
@@ -2324,12 +2309,16 @@ mod tests {
             .root_node()
             .named_descendant_for_byte_range(start, start + "Files".len())
             .expect("Files type node");
-        let external = LazyExternal::deferred(|| java.external_declarations(None));
+        let external = LazyExternal::deferred(|| {
+            java.external_declarations(crate::analyzer::jvm::external::ConsumedJvmModels::unowned(
+                None,
+            ))
+        });
         let env = MissingMemberVisibilityEnv {
             inner: JavaAnalyzerMemberTypeEnv {
                 java: &java,
                 token: scope.token(),
-                packs: None,
+                packs: crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
                 selected_jdk_artifact_sha256: None,
                 external: &external,
                 site: None,

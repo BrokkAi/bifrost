@@ -536,5 +536,14 @@ fn setup_failure_reason(failure: SemanticModelSetupFailure<'_>) -> String {
                  the failing model under .bifrost/semantic-models/, then refresh and retry."
             )
         }
+        SemanticModelSetupFailure::Activation(
+            error @ (WorkspaceActivationError::Reentry { .. }
+            | WorkspaceActivationError::CurrentnessUnknown(_)),
+        ) => {
+            format!(
+                "Semantic-pack activation was refused: {error}. This is an engine defect; \
+                 retry the request and report it if it repeats."
+            )
+        }
     }
 }

@@ -450,6 +450,7 @@ fn selected_inverse_diagnostics_separate_global_and_target_local_reasons() {
         completeness: EdgeCompleteness::Incomplete {
             reasons: vec![reason],
         },
+        advisory_inactive_cfg_sites: Vec::new(),
         provenance: EdgeProvenance::Inverse,
         generation,
     };
@@ -490,6 +491,7 @@ fn selected_inverse_diagnostics_separate_global_and_target_local_reasons() {
         &EdgeDerivationResult {
             edges: Vec::new(),
             completeness: EdgeCompleteness::Complete,
+            advisory_inactive_cfg_sites: Vec::new(),
             provenance: EdgeProvenance::Inverse,
             generation,
         },
@@ -550,6 +552,7 @@ fn selected_inverse_target_local_diagnostics_deduplicate_by_exact_overload() {
         completeness: EdgeCompleteness::Incomplete {
             reasons: vec![EdgeIncompleteReason::InverseIndexAdmissionIncomplete],
         },
+        advisory_inactive_cfg_sites: Vec::new(),
         provenance: EdgeProvenance::Inverse,
         generation,
     };

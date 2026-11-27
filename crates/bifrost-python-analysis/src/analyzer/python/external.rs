@@ -53,6 +53,7 @@ use brokk_bifrost_analysis::analyzer::semantic_model::DependencyDiscoveryProfile
 use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackAdapter;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackDiagnostic;
+use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackDiagnosticFields;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackDiagnosticSeverity;
 
@@ -1994,6 +1995,7 @@ fn member_fact(
     MemberFact {
         target_independent: None,
         inherent_impl_self_arguments: None,
+        inherent_impl_bounds: None,
         implemented_trait: None,
         self_form: None,
         non_overridable: None,
@@ -4307,19 +4309,21 @@ impl<'a> DiscoveryState<'a> {
                 self.suppressed_diagnostics.errors.saturating_add(1);
             return;
         }
-        self.diagnostics.push(DependencyPackDiagnostic {
-            severity: DependencyPackDiagnosticSeverity::Error,
-            code: code.to_owned(),
-            dependency_id: dependency_id.map(str::to_owned),
-            location: location.map(|path| path.display().to_string()),
-            message: bounded_message(
-                message,
-                self.environment
-                    .limits
-                    .max_diagnostic_message_bytes
-                    .min(self.limits.max_diagnostic_message_bytes),
-            ),
-        });
+        self.diagnostics.push(DependencyPackDiagnostic::new(
+            DependencyPackDiagnosticFields {
+                severity: DependencyPackDiagnosticSeverity::Error,
+                code: code.to_owned(),
+                dependency_id: dependency_id.map(str::to_owned),
+                location: location.map(|path| path.display().to_string()),
+                message: bounded_message(
+                    message,
+                    self.environment
+                        .limits
+                        .max_diagnostic_message_bytes
+                        .min(self.limits.max_diagnostic_message_bytes),
+                ),
+            },
+        ));
     }
 }
 

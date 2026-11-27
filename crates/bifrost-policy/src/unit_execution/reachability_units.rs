@@ -90,6 +90,7 @@ impl UnitSlice for OperandSlice<'_> {
             ),
             None => CodeQueryExecutionScope::whole_workspace(),
         }
+        .with_execution_memory_budget(Arc::clone(&self.execution.memory_budget))
         .with_depth_bound_status(self.execution.depth_opt_in);
         let scope = match self.prepared {
             Some(prepared) => scope.with_call_reachability_operands(Arc::clone(prepared)),
@@ -112,11 +113,14 @@ impl UnitSlice for OperandSlice<'_> {
         product: PolicyUnitProduct,
         reads: &[ReadKey],
     ) -> Result<Product, UnitDecodeError> {
-        let PolicyUnitProduct::Prefix(json) = product else {
+        let PolicyUnitProduct::Prefix(json, peak) = product else {
             return Err(UnitDecodeError::Corrupt);
         };
+        if !self.execution.replay_peak_fits(peak) {
+            return Err(UnitDecodeError::GrantRefused);
+        }
         let json = serde_json::from_str(&json).map_err(|_| UnitDecodeError::Corrupt)?;
-        CallReachabilitySourceProduct::decode(
+        let mut product = CallReachabilitySourceProduct::decode(
             self.execution.analyzer,
             self.execution.workspace,
             self.execution.limits,
@@ -125,13 +129,27 @@ impl UnitSlice for OperandSlice<'_> {
             reads.to_vec(),
             json,
         )
-        .map_err(|_| UnitDecodeError::Corrupt)
+        .map_err(|_| UnitDecodeError::Corrupt)?;
+        if product.result.budgeted_work.peak_tracked_bytes != peak {
+            return Err(UnitDecodeError::Corrupt);
+        }
+        product
+            .reserve_decoded_rows(self.execution.memory_budget.clone())
+            .map_err(|_| UnitDecodeError::GrantRefused)?;
+        product.result.memory_reservation = Some(
+            reserve_unit_rows(&product.result.rows, self.execution.memory_budget.clone())
+                .map_err(|_| UnitDecodeError::GrantRefused)?,
+        );
+        Ok(product)
     }
     fn encode(&self, product: &Product) -> PolicyUnitProduct {
         let json = product
             .encode(&self.query.plan)
             .expect("publishable source has a native encoding");
-        PolicyUnitProduct::Prefix(json.to_string())
+        PolicyUnitProduct::Prefix(
+            json.to_string(),
+            product.result.budgeted_work.peak_tracked_bytes,
+        )
     }
 
     fn charge(&self, state: &mut Self::BudgetState, product: &Product) {
@@ -177,6 +195,11 @@ impl UnitSlice for OperandSlice<'_> {
     fn merge(&self, products: impl IntoIterator<Item = Product>) -> Self::Merged {
         products.into_iter().collect()
     }
+    /// A cancelled seed yields no product. `sliced` records that omission and
+    /// marks the merged answer cancelled.
+    fn cancelled(&self, merged: Self::Merged, skipped: usize, _cancelled: usize) -> Self::Output {
+        self.suffix(merged, skipped)
+    }
     fn suffix(&self, products: Self::Merged, skipped: usize) -> Self::Output {
         (products, skipped)
     }
@@ -186,6 +209,7 @@ impl UnitSlice for OperandSlice<'_> {
 // its work and completion, rather than another copy of all selected endpoints.
 fn work_metadata(rows: &UnitExecutionResult) -> UnitExecutionResult {
     UnitExecutionResult {
+        memory_reservation: None,
         except_left_complete_empty: rows.except_left_complete_empty,
         rows: Vec::new(),
         work: rows.work,
@@ -237,7 +261,7 @@ fn seed_key(
     partition: &impl Fn(SeedPartition) -> UnitPartition,
     policy: &LoadedPolicy,
 ) -> Result<PolicyUnitKey, WidenReason> {
-    let language = language_for_file(file);
+    let language = brokk_bifrost_analysis::analyzer::languages::analyzed_file_language(file);
     let rel_path = rel_path_string(file);
     let blob = reuse
         .incremental
@@ -295,7 +319,21 @@ pub(super) fn sliced(
     let source_cut = StableDigest::sha256("bifrost.rql.call_reachability.source.v2");
     let continuation_cut = StableDigest::sha256("bifrost.rql.call_reachability.continuation.v2");
     let mut continuations = Vec::new();
+    // Set when cancellation left any source or continuation unit unrun, so the
+    // merged answer reports the stop instead of looking complete (#14830).
+    let mut cancelled_omission = false;
+    let cancelled = || {
+        execution
+            .cancellation
+            .is_some_and(CancellationToken::is_cancelled)
+    };
     for file in seeds {
+        // Stop at cancellation rather than keying and prefetching every
+        // remaining file for slices that would only report it cancelled.
+        if cancelled() {
+            cancelled_omission = true;
+            break;
+        }
         let mut prepared = Arc::new(CallReachabilityOperands::default());
         let mut source_digests = Vec::new();
         let mut source_questions = HashMap::default();
@@ -338,6 +376,13 @@ pub(super) fn sliced(
             keys.push(key);
             let Some(product) = products.into_iter().next() else {
                 missing_source = true;
+                // A budget skip is the slice's own stop; only a unit left
+                // unrun with no budget skip is the cancellation's omission.
+                if omitted == 0 && cancelled() {
+                    // Do not key and prefetch the file's remaining operators.
+                    cancelled_omission = true;
+                    break;
+                }
                 continue;
             };
             empty &= product.result.rows.is_empty();
@@ -358,6 +403,10 @@ pub(super) fn sliced(
         if missing_source || skipped > 0 || exact_empty {
             continue;
         }
+        if cancelled() {
+            cancelled_omission = true;
+            break;
+        }
         let input = StableDigest::sha256(
             serde_json::to_vec(&source_digests).expect("typed operand outputs serialize"),
         );
@@ -368,6 +417,8 @@ pub(super) fn sliced(
             Some(brokk_bifrost_rql::structural::unit_plan_node_count(query)),
         )?;
         let slice = FileQuerySlice {
+            require_seed_path: false,
+            crossed_seed: std::cell::Cell::new(false),
             query,
             execution,
             execute: |(file, grant)| {
@@ -382,6 +433,7 @@ pub(super) fn sliced(
                         std::slice::from_ref(file),
                         execution.workspace_files,
                     )
+                    .with_execution_memory_budget(Arc::clone(&execution.memory_budget))
                     .with_depth_bound_status(execution.depth_opt_in)
                     .with_call_reachability_operands(Arc::clone(&prepared)),
                 )
@@ -401,6 +453,9 @@ pub(super) fn sliced(
             execution.cancellation,
         )?;
         skipped += omitted;
+        // The token can fire after the check above; a continuation it left
+        // unrun is an omission even when no later seed observes the token.
+        cancelled_omission |= products.is_empty() && omitted == 0 && cancelled();
         continuations.extend(products);
         keys.push(key);
     }
@@ -436,7 +491,9 @@ pub(super) fn sliced(
     let mut merged = merge_unit_rows_in_scope(
         query,
         continuations,
-        CodeQueryExecutionScope::whole_workspace().with_depth_bound_status(execution.depth_opt_in),
+        CodeQueryExecutionScope::whole_workspace()
+            .with_execution_memory_budget(Arc::clone(&execution.memory_budget))
+            .with_depth_bound_status(execution.depth_opt_in),
     );
     for result in operand_rows {
         merged.work = merged.work.saturating_add(result.work);
@@ -483,6 +540,16 @@ pub(super) fn sliced(
         cursor = &operator.sources;
     }
     if spine != operators.len() {
+        merged.budgeted_work.candidate_sites = None;
+    }
+    if cancelled_omission {
+        brokk_bifrost_rql::fold_query_read_incompleteness(
+            &mut merged.diagnostics,
+            [brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled],
+        );
+        // Unvisited seeds certify no absent frontier, and a census of the
+        // visited seeds only is not the workspace's count.
+        merged.mark_truncated();
         merged.budgeted_work.candidate_sites = None;
     }
     merged.apply_result_limit(query.limit);
@@ -564,6 +631,11 @@ where
     fn merge(&self, products: impl IntoIterator<Item = Self::Prefix>) -> Self::Merged {
         products.into_iter().collect()
     }
+    /// A cancelled seed yields no product. `sliced` records that omission and
+    /// marks the merged answer cancelled.
+    fn cancelled(&self, merged: Self::Merged, skipped: usize, _cancelled: usize) -> Self::Output {
+        self.suffix(merged, skipped)
+    }
     fn suffix(&self, products: Self::Merged, skipped: usize) -> Self::Output {
         (products, skipped)
     }
@@ -599,6 +671,7 @@ mod tests {
     #[hardwon("#11552: a partial sink output must never bind as a complete operand")]
     fn operand_output_identity_includes_completeness_but_excludes_work() {
         let rows = UnitExecutionResult {
+            memory_reservation: None,
             except_left_complete_empty: None,
             rows: Vec::new(),
             work: Default::default(),

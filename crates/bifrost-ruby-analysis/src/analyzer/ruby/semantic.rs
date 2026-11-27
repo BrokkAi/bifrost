@@ -4058,16 +4058,26 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             )?;
         } else {
             let value = self.value(builder, terminal, SemanticValueKind::Return)?;
-            let arguments = node
-                .named_child(0)
-                .map(runtime_expression_children)
-                .unwrap_or_default();
-            if let [source_node] = arguments.as_slice() {
+            if let Some(returned) = ruby_returned_expression(node) {
                 let source = self.expression_value(
                     builder,
-                    *source_node,
-                    expression_value_kind(self.source, *source_node),
+                    returned,
+                    expression_value_kind(self.source, returned),
                 )?;
+                if returned.kind() == "argument_list" {
+                    // The return transfer is complete: the procedure returns
+                    // the packed Array. What stays unrepresented is how that
+                    // Array is built from its operands, which is an aggregate
+                    // value fact like the parallel-assignment result.
+                    self.session.record_gap(
+                        builder,
+                        terminal,
+                        SemanticGapSubject::Value(source),
+                        SemanticCapability::Values,
+                        SemanticGapKind::Unsupported,
+                        "Ruby multiple-value return packs its operands into one Array whose element identities are not represented",
+                    )?;
+                }
                 self.append_effect(
                     builder,
                     terminal,
@@ -4076,15 +4086,6 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         source,
                         target: value,
                     },
-                )?;
-            } else if arguments.len() > 1 {
-                self.session.record_gap(
-                    builder,
-                    terminal,
-                    SemanticGapSubject::Value(value),
-                    SemanticCapability::ReturnFlow,
-                    SemanticGapKind::Unsupported,
-                    "Ruby multiple-value return packing is not represented as one identity flow",
                 )?;
             }
             self.append_effect(
@@ -4680,7 +4681,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         method: Option<&str>,
         has_block: bool,
     ) -> Result<(), RubyLoweringError> {
-        if has_block && method != Some("define_method") {
+        let attached_block = has_block && method != Some("define_method");
+        if attached_block {
             self.session.add_gap_with_impacts(
                 builder,
                 point,
@@ -4690,13 +4692,37 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 SemanticGapKind::Unknown,
                 "an attached Ruby block is a separate callable whose invocation timing depends on the callee",
             )?;
+        }
+        // The method's own transfer and its attached block's transfer decide
+        // one CallSite/NonLocalControl fact (`catch(:tag) { return ... }`), so
+        // that fact gets one gap naming every cause.
+        let call_transfer = match method {
+            Some("throw") => {
+                Some("Ruby throw/catch non-local transfer is not resolved through dynamic tags")
+            }
+            Some("catch") => {
+                Some("Ruby catch/throw transfer across an attached block is not resolved")
+            }
+            Some("exit" | "exit!") => {
+                Some("Ruby process exit may terminate without returning to the following statement")
+            }
+            _ => None,
+        };
+        let block_transfer = attached_block.then_some(
+            "an attached Ruby block may return or transfer control to its defining method",
+        );
+        let non_local_transfer = match (call_transfer, block_transfer) {
+            (Some(call), Some(block)) => Some(std::borrow::Cow::Owned(format!("{call}; {block}"))),
+            (cause, None) | (None, cause) => cause.map(std::borrow::Cow::Borrowed),
+        };
+        if let Some(detail) = non_local_transfer {
             self.session.record_gap(
                 builder,
                 point,
                 SemanticGapSubject::CallSite(call_site),
                 SemanticCapability::NonLocalControl,
                 SemanticGapKind::Unknown,
-                "an attached Ruby block may return or transfer control to its defining method",
+                &detail,
             )?;
         }
         if matches!(
@@ -4712,33 +4738,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 "Ruby binding and eval APIs may inspect or rewrite the local-variable table",
             )?;
         }
-        let control_gap = match method {
-            Some("raise") => Some((
-                SemanticCapability::ExceptionalControlFlow,
-                "Ruby raise dispatch may transfer to a handler or leave the procedure",
-            )),
-            Some("throw") => Some((
-                SemanticCapability::NonLocalControl,
-                "Ruby throw/catch non-local transfer is not resolved through dynamic tags",
-            )),
-            Some("catch") => Some((
-                SemanticCapability::NonLocalControl,
-                "Ruby catch/throw transfer across an attached block is not resolved",
-            )),
-            Some("exit" | "exit!") => Some((
-                SemanticCapability::NonLocalControl,
-                "Ruby process exit may terminate without returning to the following statement",
-            )),
-            _ => None,
-        };
-        if let Some((capability, detail)) = control_gap {
+        if method == Some("raise") {
             self.session.record_gap(
                 builder,
                 point,
                 SemanticGapSubject::CallSite(call_site),
-                capability,
+                SemanticCapability::ExceptionalControlFlow,
                 SemanticGapKind::Unknown,
-                detail,
+                "Ruby raise dispatch may transfer to a handler or leave the procedure",
             )?;
         }
         if matches!(method, Some("send" | "public_send")) {
@@ -6210,6 +6217,21 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         effect: SemanticEffect,
     ) -> Result<(), RubyLoweringError> {
         self.session.append_effect(builder, point, effect)
+    }
+}
+
+/// The expression whose value an explicit `return` hands to the caller.
+///
+/// `return a` returns its one operand. `return a, b` is `return [a, b]`: Ruby
+/// packs the operands into one new Array, and the `argument_list` node is the
+/// only syntax that stands for that Array.
+fn ruby_returned_expression(node: Node<'_>) -> Option<Node<'_>> {
+    debug_assert_eq!(node.kind(), "return");
+    let arguments = node.named_child(0)?;
+    match runtime_expression_children(arguments).as_slice() {
+        [] => None,
+        [operand] => Some(*operand),
+        _ => Some(arguments),
     }
 }
 

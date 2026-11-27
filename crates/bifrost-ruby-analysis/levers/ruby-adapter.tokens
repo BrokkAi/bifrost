@@ -12,3 +12,5 @@
 # Replaced the numbered literal `ruby-value-semantics-v16`.
 11570-slice2a-token-files
 11369-writer-and-element-call-sites
+14713-ruby-multiple-value-return
+14713-ruby-catch-block-gap

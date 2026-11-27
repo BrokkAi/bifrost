@@ -16,12 +16,12 @@ use crate::analyzer::store::resolution_operation::graph_stage::{
     GraphStageResult, MAX_GRAPH_STAGE_READ_BATCH_SIZE,
 };
 use crate::analyzer::store::resolution_operation::*;
-use crate::analyzer::store::resolution_selection::SelectedResolutionUnavailable;
 use crate::analyzer::store::*;
 use crate::analyzer::{CodeUnit, IAnalyzer};
 use crate::analyzer::{Language, ProjectFile};
 use crate::hash::HashSet;
 use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+use brokk_bifrost_store_api::selection::SelectedResolutionUnavailable;
 use std::collections::BTreeMap;
 
 #[derive(Clone)]

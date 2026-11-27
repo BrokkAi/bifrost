@@ -26,3 +26,6 @@
 11269-guard-value-barriers
 13854-creating-realization-capture-proof
 11269-actual-borrow-identity
+13639-rust-source-point-identities
+14712-identical-gap-recorded-once
+15472-partial-flow-carrier-liveness

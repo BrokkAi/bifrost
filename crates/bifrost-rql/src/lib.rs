@@ -2,41 +2,37 @@
 
 extern crate self as brokk_bifrost_rql;
 
+// Standalone analyzer tests link the host language registry from tools.
+#[cfg(test)]
+use brokk_bifrost_tools as _;
+
 pub mod query;
 pub mod refs;
 pub mod sexp;
 pub mod structural;
 
 pub use brokk_bifrost_analysis::{path_utils, profiling};
-pub mod analyzer {
-    #[cfg(any(test, feature = "test-support"))]
-    pub use brokk_bifrost_jvm_analysis::analyzer::{
-        JavaNativeCallRelations, JavaNativeRenameProvider, JavaNativeSelectedInverseProvider,
-        JavaNativeSelectedReferenceIndex, JavaNativeUsageStrategy, JavaSelectedReverseOutcome,
-        java_native_incoming_calls, java_native_rename, java_selected_inverse_for,
+pub(crate) mod analyzer {
+    pub use brokk_bifrost_analysis::analyzer::i_analyzer::{
+        JavaAnnotationArtifact, JavaAnnotationTypeResolution, JavaAnnotationTypeRoute,
+        JavaAnnotationTypeStatus,
     };
-
-    pub use brokk_bifrost_jvm_analysis::analyzer::{
-        JavaAnalyzer, JavaAnnotationArtifact, JavaAnnotationTypeResolution,
-        JavaAnnotationTypeRoute, JavaAnnotationTypeStatus, JavaCallResultUse,
-        JavaCallResultUseIndex, JavaCallResultUseOpen, JavaCallResultUseRelationIndex,
-        JavaJarPackProducer, JavaLocalAssignmentConversionProver, JavaLocalAssignmentEvidence,
-        JdkSourceArchiveLayout, JdkSourceArchivePackProducer, JdkVersion, JvmDependencyPackAdapter,
-        KotlinAnalyzer, KotlinSourceJarPackProducer, ScalaAnalyzer, ScalaSourceJarPackProducer,
-        java_call_result_use_site, java_plain_string_literal, kotlin_declared_scalar_types,
-        resolve_java_annotation_type, resolve_jvm_semantic_pack_dependencies,
-        scala_declared_scalar_types,
+    pub use brokk_bifrost_analysis::analyzer::usages::call_conversion::JavaLocalAssignmentEvidence;
+    pub use brokk_bifrost_jvm::java::structural::{
+        JavaCallResultUse, JavaCallResultUseOpen, JavaCallResultUseRelationIndex,
+        java_plain_string_literal,
     };
 
     pub use brokk_bifrost_analysis::analyzer::semantic;
     pub use brokk_bifrost_analysis::analyzer::*;
-    pub use brokk_bifrost_js_ts_analysis::analyzer::js_ts::*;
+    pub use brokk_bifrost_rust_analysis::analyzer::{RustAnalyzer, RustNativeObligationProof};
+
+    // Query execution reads JS/TS and the JVM languages through knowledge
+    // crates and shared hooks; only tests build these concrete analyzers.
+    #[cfg(test)]
     pub use brokk_bifrost_js_ts_analysis::{JavascriptAnalyzer, TypescriptAnalyzer};
-    pub use brokk_bifrost_jvm_analysis::analyzer::{java, jvm, kotlin, scala};
-    pub use brokk_bifrost_rust_analysis::analyzer::{
-        RustAnalyzer, RustCallResultUseIndex, RustNativeObligationProof,
-        rust_call_is_standard_drop, rust_native_result_obligation,
-    };
+    #[cfg(test)]
+    pub use brokk_bifrost_jvm_analysis::analyzer::{JavaAnalyzer, KotlinAnalyzer, ScalaAnalyzer};
 }
 pub use brokk_bifrost_core::{cancellation, hash, text_utils};
 

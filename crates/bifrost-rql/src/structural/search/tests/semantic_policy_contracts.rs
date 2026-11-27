@@ -153,6 +153,7 @@ fn procedure_source_owner_requires_unique_named_certified_owner() {
                         heuristic: None,
                     },
                     python_import: None,
+                    memory: Default::default(),
                 };
                 procedure_source_owner(
                     workspace.analyzer(),
@@ -218,6 +219,7 @@ fn procedure_source_owner_certification_honors_work_and_live_cancellation() {
             heuristic: None,
         },
         python_import: None,
+        memory: Default::default(),
     };
     let range = facts.node(id).range.start_byte..facts.node(id).range.end_byte;
     let mut bounded = PipelineRenderCache {

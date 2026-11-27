@@ -6,8 +6,10 @@
 //! feed that definition's syntax tree and the invocation argument `token_tree`.
 
 use crate::declarations::rust_node_text;
+use crate::lexical_scope::RustSyntaxRange;
 use brokk_bifrost_core::analyzer::Range;
 use brokk_bifrost_core::analyzer::semantic_diagnostics::contains_node as node_within;
+use brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxForest;
 use brokk_bifrost_core::analyzer::tree_walk::find_ancestor;
 use brokk_bifrost_core::hash::HashMap;
 use tree_sitter::Node;
@@ -182,6 +184,7 @@ impl MacroDefinitionInventory {
     /// that the caller's previous `None` deliberately left to the resolver.
     pub fn exported(&self) -> ExportedMacroDefinitions<'_> {
         ExportedMacroDefinitions {
+            retained: None,
             definitions: Vec::new(),
             inventory: Some(self),
             textual: HashMap::default(),
@@ -200,13 +203,142 @@ impl MacroDefinitionInventory {
 /// The exported macro definitions visible to procedures lowered from one file.
 #[derive(Clone, Debug)]
 pub struct ExportedMacroDefinitions<'tree> {
+    retained: Option<RetainedMacroView<'tree>>,
     definitions: Vec<Node<'tree>>,
     inventory: Option<&'tree MacroDefinitionInventory>,
     textual: HashMap<usize, Vec<Node<'tree>>>,
     roots: Vec<usize>,
 }
 
+/// Source-only macro anchors for an existing request-local file owner.
+/// Every physical tree is supplied by that owner, never inferred from overlap.
+#[derive(Debug)]
+pub struct ExportedMacroDefinitionData {
+    definitions: Vec<OwnedMacroAnchor>,
+    textual: HashMap<usize, Vec<OwnedMacroAnchor>>,
+    roots: Vec<usize>,
+    physical_roots: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OwnedMacroAnchor {
+    owner: usize,
+    syntax: RustSyntaxRange,
+}
+
+#[derive(Clone, Debug)]
+struct RetainedMacroView<'tree> {
+    data: &'tree ExportedMacroDefinitionData,
+    primary: &'tree tree_sitter::Tree,
+    forest: &'tree EmbeddedSyntaxForest,
+}
+impl<'tree> RetainedMacroView<'tree> {
+    fn node(&self, anchor: OwnedMacroAnchor) -> Node<'tree> {
+        let root = if anchor.owner == 0 {
+            self.primary.root_node()
+        } else {
+            self.forest.trees()[anchor.owner - 1].tree.root_node()
+        };
+        anchor.syntax.resolve(root)
+    }
+}
+
+impl ExportedMacroDefinitionData {
+    pub fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        std::mem::size_of::<Self>()
+            + allocation_size(self.definitions.capacity() * std::mem::size_of::<OwnedMacroAnchor>())
+            + allocation_size(self.roots.capacity() * std::mem::size_of::<usize>())
+            + allocation_size(self.physical_roots.capacity() * std::mem::size_of::<usize>())
+            + brokk_bifrost_core::hash::allocated_table_slot_bytes::<(usize, Vec<OwnedMacroAnchor>)>(
+                self.textual.capacity(),
+            )
+            + self
+                .textual
+                .values()
+                .map(|nodes| {
+                    allocation_size(nodes.capacity() * std::mem::size_of::<OwnedMacroAnchor>())
+                })
+                .sum::<usize>()
+    }
+}
+
 impl<'tree> ExportedMacroDefinitions<'tree> {
+    /// Freeze the already-completed source inventory without re-walking it.
+    pub fn into_data(
+        self,
+        primary: &tree_sitter::Tree,
+        forest: &EmbeddedSyntaxForest,
+    ) -> ExportedMacroDefinitionData {
+        assert!(
+            self.inventory.is_none() && self.retained.is_none(),
+            "source preparation owns its candidate nodes"
+        );
+        let physical_roots = std::iter::once(primary.root_node().id())
+            .chain(forest.trees().iter().map(|tree| tree.tree.root_node().id()))
+            .collect::<Vec<_>>();
+        let owners = physical_roots
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, root)| (root, index))
+            .collect::<HashMap<_, _>>();
+        let anchor = |node| OwnedMacroAnchor {
+            owner: owners[&brokk_bifrost_core::analyzer::tree_walk::root_node(node).id()],
+            syntax: RustSyntaxRange::of(node),
+        };
+        ExportedMacroDefinitionData {
+            definitions: self.definitions.into_iter().map(anchor).collect(),
+            textual: self
+                .textual
+                .into_iter()
+                .map(|(scope, nodes)| (scope, nodes.into_iter().map(anchor).collect()))
+                .collect(),
+            roots: self.roots,
+            physical_roots,
+        }
+    }
+
+    /// Borrow the same inventory; resolve only the definitions a lookup visits.
+    pub fn from_data(
+        data: &'tree ExportedMacroDefinitionData,
+        primary: &'tree tree_sitter::Tree,
+        forest: &'tree EmbeddedSyntaxForest,
+    ) -> Self {
+        assert!(
+            data.physical_roots
+                .iter()
+                .copied()
+                .eq(std::iter::once(primary.root_node().id())
+                    .chain(forest.trees().iter().map(|tree| tree.tree.root_node().id()))),
+            "retained macro inventory uses its exact held parser trees"
+        );
+        Self {
+            retained: Some(RetainedMacroView {
+                data,
+                primary,
+                forest,
+            }),
+            definitions: Vec::new(),
+            inventory: None,
+            textual: HashMap::default(),
+            roots: Vec::new(),
+        }
+    }
+
+    fn definition_nodes(&self) -> impl Iterator<Item = Node<'tree>> + '_ {
+        self.definitions
+            .iter()
+            .copied()
+            .chain(self.retained.iter().flat_map(|view| {
+                view.data
+                    .definitions
+                    .iter()
+                    .copied()
+                    .map(move |anchor| view.node(anchor))
+            }))
+    }
+
     /// Filter macro definitions discovered during the file's charged syntax walk.
     pub fn from_candidates(candidates: Vec<Node<'tree>>, source: &str) -> Self {
         Self::from_candidates_with_roots(
@@ -267,6 +399,7 @@ impl<'tree> ExportedMacroDefinitions<'tree> {
         }
         candidates.truncate(retained);
         Ok(Self {
+            retained: None,
             definitions: candidates,
             inventory: None,
             textual,
@@ -321,6 +454,7 @@ impl<'tree> ExportedMacroDefinitions<'tree> {
             }
         }
         let mut result = Self {
+            retained: None,
             definitions: Vec::new(),
             inventory: None,
             textual,
@@ -361,6 +495,10 @@ impl<'tree> ExportedMacroDefinitions<'tree> {
             root.id() == inventory.tree.root_node().id()
         } else {
             self.roots.contains(&root.id())
+                || self
+                    .retained
+                    .as_ref()
+                    .is_some_and(|view| view.data.roots.contains(&root.id()))
         }
     }
 
@@ -392,7 +530,22 @@ impl<'tree> ExportedMacroDefinitions<'tree> {
                 }
             }
         } else {
-            for node in self.textual.get(&scope.id()).into_iter().flatten().copied() {
+            for node in self
+                .textual
+                .get(&scope.id())
+                .into_iter()
+                .flatten()
+                .copied()
+                .chain(self.retained.iter().flat_map(|view| {
+                    view.data
+                        .textual
+                        .get(&scope.id())
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .map(move |anchor| view.node(anchor))
+                }))
+            {
                 check()?;
                 if node.child_by_field_name("name").is_some_and(|declared| {
                     crate::imports::rust_binding_name_matches(
@@ -428,7 +581,7 @@ impl<'tree> ExportedMacroDefinitions<'tree> {
             return Ok((ranges.len() == 1).then(|| inventory.node(ranges[0])));
         }
         let mut found = None;
-        for node in self.definitions.iter().copied() {
+        for node in self.definition_nodes() {
             check()?;
             if node
                 .child_by_field_name("name")
@@ -729,7 +882,7 @@ pub fn macro_invocation_is_locally_bound_with_roots<'tree, E, Check: FnMut() -> 
     }) {
         return Ok(true);
     }
-    for definition in &exported.definitions {
+    for definition in exported.definition_nodes() {
         check()?;
         if definition
             .child_by_field_name("name")
@@ -5899,7 +6052,10 @@ pub fn rust_standard_macro_prelude_owner(member: &str) -> Option<&'static str> {
 
 pub fn rust_standard_macro_in_crate(owner: &str, member: &str) -> bool {
     match owner {
-        "std" => rust_standard_macro_prelude_owner(member).is_some(),
+        "std" => {
+            rust_standard_macro_prelude_owner(member).is_some()
+                || matches!(member, "addr_of" | "addr_of_mut")
+        }
         "core" => matches!(
             member,
             "format_args"
@@ -5916,6 +6072,8 @@ pub fn rust_standard_macro_in_crate(owner: &str, member: &str) -> bool {
                 | "todo"
                 | "unimplemented"
                 | "matches"
+                | "addr_of"
+                | "addr_of_mut"
         ),
         "alloc" => matches!(member, "format" | "vec"),
         _ => false,
@@ -6257,6 +6415,35 @@ pub fn rust_item_free_macro_candidate(member: &str) -> bool {
     )
 }
 
+/// Source candidates of this spelling that cannot be ruled out at the site.
+pub fn macro_candidate_roots(
+    walks: &crate::usage_walks::RustUsageWalks<'_>,
+    file: &brokk_bifrost_core::analyzer::model::ProjectFile,
+    member: &str,
+) -> Result<
+    std::collections::BTreeSet<brokk_bifrost_core::analyzer::model::CodeUnit>,
+    crate::graph_support::RustCargoRouteError,
+> {
+    use crate::graph_support::RustCargoRouteError;
+    let declarations = walks.macro_declarations_named(member)?;
+    // Read the site's routes only when there is a candidate to check.
+    let site_roots = (!declarations.is_empty())
+        .then(|| walks.macro_visibility_roots(file))
+        .flatten();
+    let mut roots = std::collections::BTreeSet::new();
+    for declaration in declarations {
+        if walks.cancelled() {
+            return Err(RustCargoRouteError::Cancelled);
+        }
+        if walks.macro_declaration_may_be_visible_from(file, site_roots.as_deref(), &declaration)? {
+            roots.insert(declaration);
+        } else {
+            note_pruned_macro_root();
+        }
+    }
+    Ok(roots)
+}
+
 /// Prove standard macro identity independently of a caller's supported operands.
 /// Qualified paths deliberately do not require the implicit prelude: explicit
 /// library paths remain usable when the implicit prelude is disabled.
@@ -6365,11 +6552,10 @@ fn standard_macro_identity_in_scope<'tree>(
     let Some(member) = names.last().copied() else {
         return NotStandard;
     };
-    let declarations = match walks.macro_declarations_named(member) {
-        Ok(value) => value,
+    let roots = match macro_candidate_roots(walks, file, member) {
+        Ok(roots) => roots,
         Err(error) => return Unknown(Route(error)),
     };
-    let roots = declarations.into_iter().collect();
     // The walker carries the request's cancellation predicate; a cancelled walk
     // reports cancellation instead of a truncated standard answer.
     let seeds = match walks.binding_seeds_while(analyzer, &roots, &|| !walks.cancelled()) {
@@ -6470,7 +6656,19 @@ pub fn certify_standard_macro(
             };
             (owner, *member)
         }
-        [owner, member] if rust_standard_macro_in_crate(owner, member) => (*owner, *member),
+        // ptr address macros use the same canonical-root and shadow proof as
+        // the root-exported standard macros. Bare spellings are not a prelude.
+        [
+            owner @ ("std" | "core"),
+            "ptr",
+            member @ ("addr_of" | "addr_of_mut"),
+        ] => (*owner, *member),
+        [owner, member]
+            if rust_standard_macro_in_crate(owner, member)
+                && !matches!(*member, "addr_of" | "addr_of_mut") =>
+        {
+            (*owner, *member)
+        }
         _ => return NotStandard,
     };
     if names.len() == 1 {
@@ -6641,9 +6839,16 @@ pub fn standard_macro_identity_with_resolution<'tree>(
             }) {
                 if import.import.binding_name().is_glob() {
                     use crate::graph_support::{RustGlobNameAbsence, RustGlobNamespace};
+                    let path = import
+                        .import
+                        .info
+                        .path
+                        .as_ref()
+                        .expect("projected Rust glob has a structured path");
                     match self.analyzer.local_glob_name_absence(
                         self.file,
-                        &import.import.info,
+                        path.declaration_start_byte,
+                        &path.segments,
                         RustGlobNamespace::Macro,
                         member,
                     ) {
@@ -6839,4 +7044,20 @@ mod lexical_effect_tests {
             );
         }
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+static PRUNED_MACRO_ROOTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_pruned_macro_root() {
+    #[cfg(any(test, feature = "test-support"))]
+    PRUNED_MACRO_ROOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Same-named macro declarations the standard-macro proof dropped because
+/// their crate is outside the site's dependency closure, process-wide.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn pruned_macro_roots_for_test() -> u64 {
+    PRUNED_MACRO_ROOTS.load(std::sync::atomic::Ordering::Relaxed)
 }

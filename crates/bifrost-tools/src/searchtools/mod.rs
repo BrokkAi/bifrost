@@ -682,11 +682,25 @@ pub struct ActivateWorkspaceParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GetActiveWorkspaceParams {}
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 pub struct RefreshResult {
     pub languages: Vec<String>,
     pub analyzed_files: usize,
     pub declarations: usize,
+}
+
+/// What an `update_paths` fence reports. It lists scopes, not coverage:
+/// producing it reads no analyzer state, so its cost follows the request and
+/// the delivered watcher edits, never the repository.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct UpdatePathsResult {
+    /// Sorted, deduplicated workspace-relative names the fence applied: the
+    /// requested names plus concrete watcher-delivered names combined into
+    /// the same update. A directory name stays one scope and is never
+    /// expanded to descendants; deleted names are kept. This is an at-least
+    /// set, not a statement of which files were parsed, and it is empty when
+    /// neither the request nor the applied watcher delta supplies a path scope.
+    pub applied_paths: Vec<String>,
 }
 
 pub use brokk_bifrost_analysis::analyzer::semantic_model::{
@@ -744,17 +758,7 @@ pub struct ActiveWorkspaceResult {
     pub semantic_model_overlay: SemanticModelOverlayStatus,
 }
 
-/// The subset of the workspace this session covers, or `None` when it covers
-/// the whole workspace.
-///
-/// Every cross-file tool answer publishes this as its `session_subset` field so
-/// a caller can read "nothing in these N files" apart from "nothing in the
-/// workspace". Blob-local answers -- sources, summaries, complexity of files
-/// the request itself named -- do not, because their frame of reference is the
-/// request, not the session.
-pub fn session_subset(analyzer: &dyn IAnalyzer) -> Option<SubsetCoverage> {
-    analyzer.project().coverage().subset()
-}
+pub use brokk_bifrost_analysis::analyzer::session_subset;
 
 pub fn refresh_result(analyzer: &dyn IAnalyzer) -> RefreshResult {
     let mut languages: Vec<_> = analyzer

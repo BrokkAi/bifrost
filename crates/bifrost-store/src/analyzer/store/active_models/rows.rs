@@ -1,8 +1,10 @@
 //! Query-local merge of decoded postings and catalog rows in publication order.
 
 use super::*;
+use crate::analyzer::store::model_catalog::CatalogRowReaderStoreExt;
 use crate::analyzer::store::model_catalog::{OwnedCatalogRow, semantic_catalog_question};
-use rusqlite::named_params;
+use brokk_bifrost_store_api::catalog_params as named_params;
+use brokk_bifrost_store_api::model_catalog::{CatalogParam, CatalogRowError, CatalogValueType};
 
 pub fn shard_record_order_key(
     shard: &ActiveSemanticModelShard,
@@ -23,12 +25,13 @@ pub fn shard_record_order_key(
 
 pub(super) fn record_json<T: serde::de::DeserializeOwned>(
     row: &OwnedCatalogRow<'_>,
-) -> rusqlite::Result<T> {
+) -> Result<T, CatalogRowError> {
     let json: String = row.get("record_json")?;
     serde_json::from_str(&json).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(
+        CatalogRowError::conversion(
             row.column_index("record_json").expect("record JSON column"),
-            rusqlite::types::Type::Text,
+            "record_json",
+            CatalogValueType::Text,
             Box::new(error),
         )
     })
@@ -48,11 +51,26 @@ impl ResolvedActiveSemanticModels {
         statement: &str,
         owners: RowOwners,
         key: impl std::fmt::Debug,
-        bindings: &[(&str, &dyn rusqlite::ToSql)],
+        bindings: &[(&str, CatalogParam<'_>)],
         posting: Option<&Vec<RecordAddress>>,
         decoded: impl Fn(&ActiveSemanticModelShard, usize) -> Option<&Arc<T>>,
-        decode: impl Fn(&OwnedCatalogRow<'_>) -> rusqlite::Result<T>,
+        decode: impl Fn(&OwnedCatalogRow<'_>) -> Result<T, CatalogRowError>,
     ) -> FamilyRows<Vec<ActivatedSemanticModelRecord<T>>> {
+        self.try_merged_question(statement, owners, bindings, posting, decoded, decode)
+            .unwrap_or_else(|error| {
+                panic!("active semantic question {statement_name}, key {key:?}: {error:?}")
+            })
+    }
+
+    fn try_merged_question<T>(
+        &self,
+        statement: &str,
+        owners: RowOwners,
+        bindings: &[(&str, CatalogParam<'_>)],
+        posting: Option<&Vec<RecordAddress>>,
+        decoded: impl Fn(&ActiveSemanticModelShard, usize) -> Option<&Arc<T>>,
+        decode: impl Fn(&OwnedCatalogRow<'_>) -> Result<T, CatalogRowError>,
+    ) -> Result<FamilyRows<Vec<ActivatedSemanticModelRecord<T>>>, CatalogError> {
         let mut fetched = Vec::new();
         let mut jvm_open = owners.jvm_open;
         #[cfg(any(test, feature = "test-support"))]
@@ -64,21 +82,20 @@ impl ResolvedActiveSemanticModels {
             owners
         };
         for reader in &owners.readers {
-            match semantic_catalog_question(
-                statement_name,
-                &key,
-                (reader.as_ref() as &dyn CatalogRowReader).raw_rows(
-                    statement,
-                    bindings,
-                    &self.shards,
-                    |row| Ok((row.get::<_, i64>("record_key")?, Arc::new(decode(row)?))),
-                ),
+            let mut mark_open = |open| {
+                let previous = jvm_open.get_or_insert(open);
+                *previous = previous.merge(open);
+            };
+            match (reader.as_ref() as &dyn CatalogRowReader).raw_rows(
+                statement,
+                bindings,
+                &self.shards,
+                |row| Ok((row.get::<_, i64>("record_key")?, Arc::new(decode(row)?))),
             ) {
                 Ok(rows) => fetched.extend(rows),
-                Err(open) => {
-                    let previous = jvm_open.get_or_insert(open);
-                    *previous = previous.merge(open);
-                }
+                Err(CatalogError::FamilyOpen(open)) => mark_open(open),
+                Err(CatalogError::Cancelled) => mark_open(FamilyOpen::jvm_cancelled()),
+                Err(error) => return Err(error),
             }
         }
         let rows = fetched;
@@ -122,13 +139,13 @@ impl ResolvedActiveSemanticModels {
         });
         let mut decoded = decoded.collect::<Vec<_>>();
         decoded.sort_by(|a, b| a.0.cmp(&b.0));
-        FamilyRows {
+        Ok(FamilyRows {
             rows: merge_ordered_semantic_results(decoded, rows, |a, b| a.0.cmp(&b.0))
                 .into_iter()
                 .map(|(_, record)| record)
                 .collect(),
             jvm_open,
-        }
+        })
     }
 
     pub(super) fn type_question(
@@ -137,7 +154,7 @@ impl ResolvedActiveSemanticModels {
         statement_name: &str,
         statement: &str,
         key: &str,
-        bindings: &[(&str, &dyn rusqlite::ToSql)],
+        bindings: &[(&str, CatalogParam<'_>)],
         posting: Option<&Vec<RecordAddress>>,
     ) -> FamilyRows<Vec<ActivatedSemanticModelRecord<TypeFact>>> {
         self.merged_question(
@@ -163,7 +180,7 @@ impl ResolvedActiveSemanticModels {
         statement_name: &str,
         statement: &str,
         key: impl std::fmt::Debug,
-        bindings: &[(&str, &dyn rusqlite::ToSql)],
+        bindings: &[(&str, CatalogParam<'_>)],
         posting: Option<&Vec<RecordAddress>>,
     ) -> FamilyRows<Vec<ActivatedSemanticModelRecord<MemberFact>>> {
         self.merged_question(
@@ -208,10 +225,11 @@ impl ResolvedActiveSemanticModels {
                         row.get("relation_kind")?,
                     ))
                     .map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(
+                        CatalogRowError::conversion(
                             row.column_index("relation_kind")
                                 .expect("relation kind column"),
-                            rusqlite::types::Type::Text,
+                            "relation_kind",
+                            CatalogValueType::Text,
                             Box::new(error),
                         )
                     })?,
@@ -230,7 +248,7 @@ impl ResolvedActiveSemanticModels {
         statement_name: &str,
         statement: &str,
         key: impl std::fmt::Debug,
-        bindings: &[(&str, &dyn rusqlite::ToSql)],
+        bindings: &[(&str, CatalogParam<'_>)],
         posting: Option<&Vec<RecordAddress>>,
     ) -> SemanticModelMatch<GeneratorRule> {
         self.rule_question_for_realm(None, statement_name, statement, key, bindings, posting)
@@ -242,20 +260,31 @@ impl ResolvedActiveSemanticModels {
         statement_name: &str,
         statement: &str,
         key: impl std::fmt::Debug,
-        bindings: &[(&str, &dyn rusqlite::ToSql)],
+        bindings: &[(&str, CatalogParam<'_>)],
         posting: Option<&Vec<RecordAddress>>,
     ) -> SemanticModelMatch<GeneratorRule> {
-        resolve_records(
-            self.merged_question(
-                statement_name,
+        self.try_rule_question_for_realm(realm, statement, bindings, posting)
+            .unwrap_or_else(|error| {
+                panic!("active semantic question {statement_name}, key {key:?}: {error:?}")
+            })
+    }
+
+    pub(super) fn try_rule_question_for_realm(
+        &self,
+        realm: Option<&str>,
+        statement: &str,
+        bindings: &[(&str, CatalogParam<'_>)],
+        posting: Option<&Vec<RecordAddress>>,
+    ) -> Result<SemanticModelMatch<GeneratorRule>, CatalogError> {
+        Ok(resolve_records(
+            self.try_merged_question(
                 statement,
                 self.activation_row_owners(),
-                key,
                 bindings,
                 posting,
                 |shard, index| shard.decoded().payload().generator_rules()?.get(index),
                 record_json,
-            )
+            )?
             .map(|records| {
                 records
                     .into_iter()
@@ -266,7 +295,7 @@ impl ResolvedActiveSemanticModels {
                     })
                     .collect()
             }),
-        )
+        ))
     }
 }
 
@@ -284,6 +313,18 @@ impl ResolvedActiveSemanticModels {
         statement_name: &str,
         statement: &str,
     ) -> Result<Vec<Arc<T>>, FamilyOpen> {
+        semantic_catalog_question(
+            statement_name,
+            shard.row_store,
+            self.try_shard_records(shard, statement),
+        )
+    }
+
+    pub(super) fn try_shard_records<T: serde::de::DeserializeOwned>(
+        &self,
+        shard: &ActiveSemanticModelShard,
+        statement: &str,
+    ) -> Result<Vec<Arc<T>>, CatalogError> {
         let identity = shard
             .row_store
             .expect("row-backed shard has its catalog identity");
@@ -291,18 +332,18 @@ impl ResolvedActiveSemanticModels {
             CatalogShardDatabase::Durable => "durable",
             CatalogShardDatabase::Session => "session",
         };
-        Ok(semantic_catalog_question(
-            statement_name,
-            identity,
-            (self.shard_row_reader(shard)?.as_ref() as &dyn CatalogRowReader).raw_records(
+        let reader = self
+            .shard_row_reader(shard)
+            .map_err(CatalogError::FamilyOpen)?;
+        Ok((reader.as_ref() as &dyn CatalogRowReader)
+            .raw_records(
                 statement,
                 named_params! { ":source_db": source, ":shard_key": identity.shard_key },
                 &self.shards,
-            ),
-        )?
-        .into_iter()
-        .map(|record| record.record)
-        .collect())
+            )?
+            .into_iter()
+            .map(|record| record.record)
+            .collect())
     }
 
     pub(super) fn shard_payload<T: serde::de::DeserializeOwned>(
@@ -646,10 +687,11 @@ impl ResolvedActiveSemanticModels {
                 |row| {
                     let json: String = row.get("target_json")?;
                     let target = serde_json::from_str(&json).map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(
+                        CatalogRowError::conversion(
                             row.column_index("target_json")
                                 .expect("summary target column"),
-                            rusqlite::types::Type::Text,
+                            "target_json",
+                            CatalogValueType::Text,
                             Box::new(error),
                         )
                     })?;

@@ -7,11 +7,21 @@
 
 use super::call_binding::CallBindingValue;
 use super::*;
-use brokk_bifrost_core::analyzer::cpp_facts::CppRangeFactOutcome;
-use brokk_bifrost_cpp_analysis::analyzer::range_facts::{
-    bad_strncpy_size, inconsistent_loop_direction, network_to_host_function_as_array_bound,
-    unsafe_array_for_days_of_the_year,
-};
+use brokk_bifrost_core::analyzer::cpp_facts::{CppRangeFactOutcome, CppRangeRule};
+
+/// Ask the mounted C/C++ analyzer to qualify one exact range. Without one the
+/// provider is unavailable, which is reported as incomplete.
+fn range_fact(
+    analyzer: &dyn IAnalyzer,
+    rule: CppRangeRule,
+    file: &ProjectFile,
+    range: Range,
+    cancellation: Option<&CancellationToken>,
+) -> Result<CppRangeFactOutcome, DerivationExecutionCause> {
+    analyzer
+        .cpp_range_fact(analyzer, rule, file, range, cancellation)
+        .unwrap_or(Err(DerivationExecutionCause::Provider))
+}
 
 fn report_incomplete(
     file: &ProjectFile,
@@ -33,6 +43,8 @@ fn report_incomplete(
         return;
     }
     diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
@@ -106,8 +118,9 @@ pub(super) fn bad_strncpy_size_expansions(
         return Vec::new();
     }
     retain_structural_match_for_binding(
-        bad_strncpy_size(
+        range_fact(
             analyzer,
+            CppRangeRule::BadStrncpySize,
             value.file(),
             value.site.report.range,
             cancellation,
@@ -128,8 +141,9 @@ pub(super) fn network_to_host_function_as_array_bound_expansions(
         return Vec::new();
     }
     retain_structural_match_for_binding(
-        network_to_host_function_as_array_bound(
+        range_fact(
             analyzer,
+            CppRangeRule::NetworkToHostFunctionAsArrayBound,
             value.file(),
             value.site.report.range,
             cancellation,
@@ -187,7 +201,13 @@ pub(super) fn inconsistent_loop_direction_expansions(
     }
     let range = seed.facts.node(seed.fact_match.node).range;
     retain_structural_match(
-        inconsistent_loop_direction(analyzer, &seed.file, range, cancellation),
+        range_fact(
+            analyzer,
+            CppRangeRule::InconsistentLoopDirection,
+            &seed.file,
+            range,
+            cancellation,
+        ),
         seed,
         "cpp-inconsistent-loop-direction",
         diagnostics,
@@ -205,7 +225,13 @@ pub(super) fn unsafe_array_for_days_of_the_year_expansions(
     }
     let range = seed.facts.node(seed.fact_match.node).range;
     retain_structural_match(
-        unsafe_array_for_days_of_the_year(analyzer, &seed.file, range, cancellation),
+        range_fact(
+            analyzer,
+            CppRangeRule::UnsafeArrayForDaysOfTheYear,
+            &seed.file,
+            range,
+            cancellation,
+        ),
         seed,
         "cpp-leap-year-unsafe-array-for-days-of-the-year",
         diagnostics,

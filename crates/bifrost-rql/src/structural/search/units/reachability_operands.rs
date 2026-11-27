@@ -90,6 +90,14 @@ impl CallReachabilitySinkProduct {
 }
 
 impl CallReachabilitySourceProduct {
+    /// Keep hydrated native rows charged until preparation and continuation finish.
+    pub fn reserve_decoded_rows(
+        &mut self,
+        budget: Arc<ExecutionMemoryBudget>,
+    ) -> Result<(), MemoryBudgetExceeded> {
+        self.native.reserve_decoded_rows(budget)
+    }
+
     /// Retain only this operand's validated input receipts for hydration.
     pub fn set_reads(&mut self, reads: &[crate::analyzer::read_ledger::ReadKey]) {
         self.native.reads = reads.to_vec();
@@ -130,6 +138,8 @@ impl CallReachabilitySourceProduct {
         let mut native = IntersectPrefixProduct {
             seed,
             operands: vec![Vec::new()],
+            reservation: MemoryReservation::empty(),
+            allocation_budget: None,
             operand_step_outputs: vec![
                 envelope
                     .result
@@ -188,12 +198,19 @@ impl CallReachabilitySourceProduct {
 /// copies workspace facts into each continuation and never forwards operand reads.
 #[derive(Debug, Default)]
 pub struct CallReachabilityOperands {
-    pub(in crate::structural::search) sources:
-        BTreeMap<String, (Vec<PipelineRow>, UnitExecutionResult)>,
+    pub(in crate::structural::search) sources: BTreeMap<String, PreparedReachabilitySource>,
     pub(in crate::structural::search) sinks: BTreeMap<String, Arc<CallReachabilitySinkProduct>>,
 }
 
+#[derive(Debug)]
+pub(in crate::structural::search) struct PreparedReachabilitySource {
+    pub(in crate::structural::search) execution: PlanExecution,
+    pub(in crate::structural::search) result: UnitExecutionResult,
+    pub(in crate::structural::search) budget: Arc<ExecutionMemoryBudget>,
+}
+
 impl CallReachabilityOperands {
+    /// Decoded products must have their native rows reserved before insertion.
     pub fn insert_source(&mut self, plan: &CodeQueryPlan, product: CallReachabilitySourceProduct) {
         let mut rows = product
             .native
@@ -207,8 +224,20 @@ impl CallReachabilityOperands {
                 trace.branch.remove(0);
             }
         }
-        self.sources
-            .insert(operand_key(plan), (rows, product.result));
+        let truncated = product.result.completion != CodeQueryCompletion::Complete;
+        let execution = PlanExecution::new(rows, truncated, product.native.reservation);
+        let budget = product
+            .native
+            .allocation_budget
+            .expect("native replay rows were admitted");
+        self.sources.insert(
+            operand_key(plan),
+            PreparedReachabilitySource {
+                execution,
+                result: product.result,
+                budget,
+            },
+        );
     }
 
     pub fn insert_sink(&mut self, plan: &CodeQueryPlan, product: Arc<CallReachabilitySinkProduct>) {
@@ -226,12 +255,21 @@ pub fn execute_call_reachability_source(
     cancellation: Option<&CancellationToken>,
     scope: CodeQueryExecutionScope<'_>,
 ) -> CallReachabilitySourceProduct {
+    // The outer query publishes skipped capability gaps for display. A
+    // reusable operand only carries gaps encountered by its execution.
+    let mut scope = scope;
+    scope.publish_residual_capabilities = false;
     let seed = scope
         .seed_files()
         .expect("source operand requires one seed")[0]
         .clone();
+    let allocation_budget = scope
+        .execution_memory_budget()
+        .cloned()
+        .unwrap_or_else(|| ExecutionMemoryBudget::new(limits.max_pipeline_bytes, None));
+    let scope = scope.with_execution_memory_budget(Arc::clone(&allocation_budget));
     let mut row_keys = Vec::new();
-    let mut rows = Vec::new();
+    let mut rows = PlanExecution::new(Vec::new(), false, MemoryReservation::empty());
     let executed = execute_unit_with_finalizer(
         analyzer,
         flow_state,
@@ -244,16 +282,25 @@ pub fn execute_call_reachability_source(
         Some(&mut rows),
         ProjectSelectorRows,
     );
-    let result = executed.unit;
-    for row in &mut rows {
-        for trace in &mut row.traces {
-            trace.branch.insert(0, 0);
-        }
+    drop(executed.detailed);
+    let mut result = executed.unit;
+    result.release_selector_detail_charge();
+    if let Err(exceeded) = rows.prefix_trace_branches(&[0], &mut SeedMemo::default()) {
+        push_memory_budget_diagnostic(&mut result.diagnostics, exceeded, "reachability_operand");
+        result.truncated = true;
+        result.completion = code_query_completion(true, &result.diagnostics);
+        result.reuse.join_in(EXECUTION_DEPENDENT);
+        result.budgeted_work.peak_tracked_bytes = result
+            .budgeted_work
+            .peak_tracked_bytes
+            .max(allocation_budget.local_peak_bytes());
     }
     CallReachabilitySourceProduct {
         native: IntersectPrefixProduct {
             seed,
-            operands: vec![rows],
+            operands: vec![rows.rows],
+            reservation: rows.reservation,
+            allocation_budget: Some(allocation_budget),
             operand_step_outputs: vec![
                 result
                     .budgeted_work
@@ -286,9 +333,10 @@ pub fn execute_call_reachability_sink(
     scope: CodeQueryExecutionScope<'_>,
 ) -> CallReachabilitySinkProduct {
     // Sinks are the far end of a relation, not candidates for any finding.
-    let scope = scope.without_candidate_census();
+    let mut scope = scope.without_candidate_census();
+    scope.publish_residual_capabilities = false;
     let mut row_keys = Vec::new();
-    let mut rows = Vec::new();
+    let mut rows = PlanExecution::new(Vec::new(), false, MemoryReservation::empty());
     let executed = execute_unit_with_finalizer(
         analyzer,
         flow_state,
@@ -301,12 +349,12 @@ pub fn execute_call_reachability_sink(
         Some(&mut rows),
         ProjectSelectorRows,
     );
-    let mut endpoints = sink_endpoints(&rows);
+    let mut endpoints = sink_endpoints(&rows.rows);
     endpoints.sort_by(|left, right| left.site.cmp(&right.site));
-    CallReachabilitySinkProduct {
-        result: executed.unit,
-        endpoints,
-    }
+    drop(executed.detailed);
+    let mut result = executed.unit;
+    result.release_selector_detail_charge();
+    CallReachabilitySinkProduct { result, endpoints }
 }
 
 // Public diagnostics deliberately discard execution provenance on decoding.

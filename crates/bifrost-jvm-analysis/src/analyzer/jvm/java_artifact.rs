@@ -879,6 +879,7 @@ pub(crate) fn java_api_facts(
             let fact = MemberFact {
                 target_independent: None,
                 inherent_impl_self_arguments: None,
+                inherent_impl_bounds: None,
                 implemented_trait: None,
                 self_form: None,
                 non_overridable: member.non_overridable,

@@ -429,6 +429,81 @@ pub fn callee_spine_step(kind: &str) -> Option<CalleeSpineStep> {
     }
 }
 
+fn is_csharp_deconstruction_target(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "tuple_pattern"
+            | "tuple_expression"
+            | "declaration_expression"
+            | "parenthesized_variable_designation"
+            | "single_variable_designation"
+    )
+}
+
+/// Whether `node` is a syntactic discard inside a C# deconstruction target.
+///
+/// `tree-sitter-c-sharp` emits `discard` inside `tuple_pattern` and variable
+/// designations, while inside `tuple_expression` (`(var x, _) = pair;`) `_`
+/// parses as a bare `identifier`. Structural facts are syntax-only, so bare
+/// `_` inside a deconstruction target is treated as a discard, while
+/// standalone assignments (`_ = value;`) stay on the ordinary single-target
+/// path so assignments to a declared `_` variable remain named.
+fn is_csharp_deconstruction_discard(node: Node<'_>, source: &str) -> bool {
+    matches!(node.kind(), "discard" | "discard_designation")
+        || (node.kind() == "identifier"
+            && node
+                .utf8_text(source.as_bytes())
+                .is_ok_and(|text| text == "_"))
+}
+
+/// Collect every bound target name of a C# deconstruction target in source
+/// order, traversing `tuple_pattern`, `declaration_expression`,
+/// `parenthesized_variable_designation`, `single_variable_designation`, and
+/// `tuple_expression` while skipping syntactic discards (`_`).
+fn add_csharp_deconstruction_names(sink: &mut RoleSink<'_>, target: Node<'_>) {
+    let source = sink.source();
+    let mut stack = vec![target];
+    while let Some(current) = stack.pop() {
+        let current = expression_target_node(current);
+        if is_csharp_deconstruction_discard(current, source) {
+            continue;
+        }
+        match current.kind() {
+            "declaration_expression" => {
+                if let Some(name) = current.child_by_field_name("name") {
+                    stack.push(name);
+                }
+            }
+            "tuple_pattern"
+            | "parenthesized_variable_designation"
+            | "single_variable_designation"
+            | "tuple_expression" => {
+                let mut cursor = current.walk();
+                let mut children: Vec<_> = current
+                    .named_children(&mut cursor)
+                    .filter(|child| !child.is_extra())
+                    .collect();
+                children.reverse();
+                stack.extend(children);
+            }
+            "argument" => {
+                let mut cursor = current.walk();
+                let mut children: Vec<_> = current
+                    .named_children(&mut cursor)
+                    .filter(|child| !child.is_extra() && child.kind() != "name_colon")
+                    .collect();
+                children.reverse();
+                stack.extend(children);
+            }
+            _ => {
+                if let Some(name) = expression_name_node(current) {
+                    sink.add_name(name);
+                }
+            }
+        }
+    }
+}
+
 fn expression_name_node<'tree>(expression: Node<'tree>) -> Option<Node<'tree>> {
     let mut current = expression_target_node(expression);
     loop {
@@ -1458,6 +1533,20 @@ impl StructuralSpec for CSharpStructuralSpec {
         kind
     }
 
+    fn secondary_kind(
+        &self,
+        node: Node<'_>,
+        primary_kind: NormalizedKind,
+    ) -> Option<NormalizedKind> {
+        // An initialized C# `variable_declarator` (field, const, event field,
+        // or local) keeps primary kind `Assignment` for `:left`/`:right`
+        // queries and also satisfies `Declaration` (#15165). Uninitialized
+        // declarators refine to `Declaration` alone, and `assignment_expression`
+        // stays `Assignment` alone.
+        (primary_kind == NormalizedKind::Assignment && node.kind() == "variable_declarator")
+            .then_some(NormalizedKind::Declaration)
+    }
+
     fn should_extract(&self, node: Node<'_>, kind: NormalizedKind) -> bool {
         if kind == NormalizedKind::UnaryExpression {
             return unary_operator(node).is_some_and(|operator| {
@@ -1876,6 +1965,11 @@ impl StructuralSpec for CSharpStructuralSpec {
                 // `expression_name_node` returns unchanged.
                 if let Some(name) = node.child_by_field_name("name") {
                     sink.set_name(expression_name_node(name).unwrap_or(name));
+                } else if node.kind() == "variable_declarator"
+                    && let Some(pattern) =
+                        named_children_iter(node).find(|child| child.kind() == "tuple_pattern")
+                {
+                    add_csharp_deconstruction_names(sink, pattern);
                 } else if node.kind() == "indexer_declaration" {
                     if let Some(name) = node
                         .children(&mut node.walk())
@@ -1915,6 +2009,16 @@ impl StructuralSpec for CSharpStructuralSpec {
                     if let Some(name) = node.child_by_field_name("name") {
                         sink.role_named(Role::Left, name, name);
                         sink.set_name(name);
+                    } else if let Some(pattern) =
+                        named_children_iter(node).find(|child| child.kind() == "tuple_pattern")
+                    {
+                        attach_role_with_derived_name(
+                            sink,
+                            Role::Left,
+                            pattern,
+                            expression_name_node,
+                        );
+                        add_csharp_deconstruction_names(sink, pattern);
                     }
                     if let Some(value) = variable_declarator_value(node) {
                         attach_role_with_derived_name(
@@ -1929,7 +2033,9 @@ impl StructuralSpec for CSharpStructuralSpec {
                     if let Some(left) = node.child_by_field_name("left") {
                         let left = expression_target_node(left);
                         attach_role_with_derived_name(sink, Role::Left, left, expression_name_node);
-                        if let Some(name) = expression_name_node(left) {
+                        if is_csharp_deconstruction_target(left) {
+                            add_csharp_deconstruction_names(sink, left);
+                        } else if let Some(name) = expression_name_node(left) {
                             sink.set_name(name);
                         }
                     }

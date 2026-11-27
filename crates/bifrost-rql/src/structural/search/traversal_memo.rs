@@ -11,7 +11,11 @@ use std::sync::{Arc, Mutex};
 
 pub(super) struct Entries<K, V> {
     values: HashMap<K, Arc<ReplayingMemoEntry<V, ReadKey>>>,
-    /// Receipt allocations only; the pre-existing product holder remains unbounded.
+    /// Most-recently used key last, only when `max_entries` is set.
+    order: Vec<K>,
+    max_entries: Option<usize>,
+    /// Receipt allocations only; the pre-existing product holder remains unbounded
+    /// unless `max_entries` opts this store into the file window.
     receipt_bytes: usize,
 }
 
@@ -19,8 +23,62 @@ impl<K, V> Default for Entries<K, V> {
     fn default() -> Self {
         Self {
             values: HashMap::default(),
+            order: Vec::new(),
+            max_entries: None,
             receipt_bytes: 0,
         }
+    }
+}
+
+impl<K, V> Entries<K, V> {
+    fn bounded(max_entries: usize) -> Self {
+        assert!(
+            max_entries > 0,
+            "a bounded row-family memo needs a positive cap"
+        );
+        Self {
+            values: HashMap::default(),
+            order: Vec::with_capacity(max_entries),
+            max_entries: Some(max_entries),
+            receipt_bytes: 0,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    fn promote(&mut self, key: &K)
+    where
+        K: Eq,
+    {
+        if self.max_entries.is_none() {
+            return;
+        }
+        if let Some(position) = self.order.iter().position(|candidate| candidate == key) {
+            let key = self.order.remove(position);
+            self.order.push(key);
+        }
+    }
+
+    fn remember(&mut self, key: K, entry: Arc<ReplayingMemoEntry<V, ReadKey>>)
+    where
+        K: Clone + Eq + Hash,
+    {
+        if let Some(previous) = self.values.insert(key.clone(), Arc::clone(&entry)) {
+            self.receipt_bytes = self.receipt_bytes.saturating_sub(receipt_bytes(&previous));
+            self.promote(&key);
+        } else if let Some(cap) = self.max_entries {
+            self.order.push(key);
+            while self.order.len() > cap {
+                let evicted_key = self.order.remove(0);
+                if let Some(evicted) = self.values.remove(&evicted_key) {
+                    self.receipt_bytes = self.receipt_bytes.saturating_sub(receipt_bytes(&evicted));
+                }
+            }
+        }
+        self.receipt_bytes = self.receipt_bytes.saturating_add(receipt_bytes(&entry));
     }
 }
 
@@ -52,19 +110,22 @@ pub(super) fn new<K, V>() -> TraversalMemo<K, V> {
     ReplayingMemo::new(Mutex::new(Entries::default()))
 }
 
+pub(super) fn new_bounded<K, V>(max_entries: usize) -> TraversalMemo<K, V> {
+    ReplayingMemo::new(Mutex::new(Entries::bounded(max_entries)))
+}
+
 pub(super) fn cached<K: Eq + Hash, V: Clone>(
     memo: &TraversalMemo<K, V>,
     analyzer: &dyn IAnalyzer,
     key: &K,
 ) -> Option<V> {
     memo.read(&memo_attribution(analyzer), |entries, _| {
-        entries
-            .lock()
-            .expect("row-family memo lock poisoned")
-            .values
-            .get(key)
-            .cloned()
-            .ok_or(())
+        let mut entries = entries.lock().expect("row-family memo lock poisoned");
+        let Some(value) = entries.values.get(key).cloned() else {
+            return Err(());
+        };
+        entries.promote(key);
+        Ok(value)
     })
     .ok()
     .map(|value| (*value).clone())
@@ -72,7 +133,7 @@ pub(super) fn cached<K: Eq + Hash, V: Clone>(
 
 /// Return the chosen product and whether this call derived it. Incomplete
 /// products still carry their receipt but stay outside the shared store.
-pub(super) fn derive<K: Eq + Hash, V: Clone, E>(
+pub(super) fn derive<K: Clone + Eq + Hash, V: Clone, E>(
     memo: &TraversalMemo<K, V>,
     analyzer: &dyn IAnalyzer,
     key: K,
@@ -82,8 +143,9 @@ pub(super) fn derive<K: Eq + Hash, V: Clone, E>(
     let mut built = false;
     let value = memo.read(&memo_attribution(analyzer), |entries, capture| {
         let mut entries = entries.lock().expect("row-family memo lock poisoned");
-        if let Some(entry) = entries.values.get(&key) {
-            return Ok(Arc::clone(entry));
+        if let Some(entry) = entries.values.get(&key).cloned() {
+            entries.promote(&key);
+            return Ok(entry);
         }
         let mut cacheable = false;
         let entry = Arc::new(capture.try_build(|| {
@@ -93,8 +155,7 @@ pub(super) fn derive<K: Eq + Hash, V: Clone, E>(
             Ok(value)
         })?);
         if cacheable {
-            entries.receipt_bytes = entries.receipt_bytes.saturating_add(receipt_bytes(&entry));
-            entries.values.insert(key, Arc::clone(&entry));
+            entries.remember(key, Arc::clone(&entry));
         }
         Ok(entry)
     })?;
@@ -173,6 +234,98 @@ mod tests {
             memo.account(|entries| entries.lock().unwrap().values.len()),
             2
         );
+    }
+
+    #[test]
+    fn bounded_memo_keeps_a_window_and_replays_receipts_after_eviction() {
+        let analyzer = crate::analyzer::MultiAnalyzer::default();
+        let memo = new_bounded::<u8, usize>(2);
+        let path = "nested/receipt/input.py";
+        let reads = std::cell::Cell::new(0u8);
+        let read = || {
+            reads.set(reads.get() + 1);
+            analyzer.record_read(ReadKey::path_absent(Language::Python, path));
+            Ok::<_, std::convert::Infallible>(usize::from(reads.get()))
+        };
+        let expected = std::mem::size_of::<ReplayingMemoEntry<usize, ReadKey>>()
+            + 4 * std::mem::size_of::<usize>()
+            + std::mem::size_of::<ReadKey>()
+            + path.len();
+        let weight = || memo.account(|entries| entries.lock().unwrap().receipt_bytes);
+        let len = || memo.account(|entries| entries.lock().unwrap().len());
+        let ((first, built), fill) = capture_query_reads(&analyzer, || {
+            derive(&memo, &analyzer, 1, read, |_| true).unwrap()
+        });
+        assert!(built);
+        assert_eq!(first, 1);
+        assert_eq!(
+            derive(&memo, &analyzer, 2, read, |_| true).unwrap(),
+            (2, true)
+        );
+        assert_eq!(weight(), expected * 2);
+        assert_eq!(len(), 2);
+        let ((third, built), _) = capture_query_reads(&analyzer, || {
+            derive(&memo, &analyzer, 3, read, |_| true).unwrap()
+        });
+        assert!(built);
+        assert_eq!(third, 3);
+        assert_eq!(len(), 2, "the window stays at its cap");
+        assert_eq!(
+            weight(),
+            expected * 2,
+            "evicting the oldest entry subtracts its receipt bytes"
+        );
+        let ((hit, built), replay) = capture_query_reads(&analyzer, || {
+            derive(
+                &memo,
+                &analyzer,
+                3,
+                || -> Result<usize, std::convert::Infallible> {
+                    panic!("a live window entry must not rebuild")
+                },
+                |_| true,
+            )
+            .unwrap()
+        });
+        assert_eq!(hit, 3);
+        assert!(!built);
+        assert_eq!(replay.keys(), fill.keys());
+        // Touch 2 so the next fill evicts 3 and keeps the promoted entry.
+        assert_eq!(
+            derive(
+                &memo,
+                &analyzer,
+                2,
+                || -> Result<usize, std::convert::Infallible> {
+                    panic!("the promoted entry must survive")
+                },
+                |_| true,
+            )
+            .unwrap(),
+            (2, false)
+        );
+        let ((rebuilt, built), refill) = capture_query_reads(&analyzer, || {
+            derive(&memo, &analyzer, 4, read, |_| true).unwrap()
+        });
+        assert!(built);
+        assert_eq!(rebuilt, 4);
+        assert_eq!(len(), 2);
+        assert_eq!(weight(), expected * 2);
+        assert_eq!(
+            memo.account(|entries| {
+                usize::from(!entries.lock().unwrap().values.contains_key(&3))
+            }),
+            1,
+            "the unpromoted entry is the eviction victim"
+        );
+        let ((again, built), second) = capture_query_reads(&analyzer, || {
+            derive(&memo, &analyzer, 1, read, |_| true).unwrap()
+        });
+        assert!(built, "an evicted key rebuilds");
+        assert_eq!(again, 5);
+        assert_eq!(second.keys(), refill.keys());
+        assert_eq!(len(), 2);
+        assert_eq!(weight(), expected * 2);
     }
 
     #[test]

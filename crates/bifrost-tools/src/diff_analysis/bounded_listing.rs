@@ -7,10 +7,10 @@
 //! lacks or changed (`overlay_present`) and tree paths it deleted
 //! (`overlay_absent`). Links are resolved lazily in the Git tree only when
 //! the overlay is empty; otherwise all links stay opaque because their targets
-//! may have changed in the worktree. A file link resolved from the exact tree
-//! is an unmaterialized leaf: it is omitted, but no entry exists below it.
-//! Directory links, unresolved links and gitlinks stay opaque, so probes below
-//! them are omitted. A path the endpoint does not hold
+//! may have changed in the worktree. A file or dangling link resolved from
+//! the exact tree is an unmaterialized leaf: it is omitted, but no entry exists
+//! below it. Directory links, unresolved links and gitlinks stay opaque, so
+//! probes below them are omitted. A path the endpoint does not hold
 //! is not omitted: Rust probes both `foo.rs` and `foo/mod.rs`, and only one of
 //! them exists.
 //!
@@ -298,7 +298,7 @@ fn node_of<'r>(
                 match root.map(|root| {
                     resolve_git_tree_symlink_unless(repo, root, path, folded_sibling_exists)
                 }) {
-                    Some(GitTreeSymlinkTarget::File) => Node::Blob,
+                    Some(GitTreeSymlinkTarget::File | GitTreeSymlinkTarget::Dangling) => Node::Blob,
                     Some(GitTreeSymlinkTarget::Directory | GitTreeSymlinkTarget::Unresolved)
                     | None => Node::Opaque,
                 },

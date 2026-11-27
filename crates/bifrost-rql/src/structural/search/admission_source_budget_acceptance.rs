@@ -264,7 +264,7 @@ fn incoming_call_source_byte_refusal_keeps_cold_and_warm_literals() {
             let site = &value.arguments[0].site;
             assert_eq!(
                 site.role,
-                brokk_bifrost_tools::site_context::SiteRoleView::Argument {
+                brokk_bifrost_analysis::site_context::SiteRoleView::Argument {
                     index: 0,
                     name: None,
                 },

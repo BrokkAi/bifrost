@@ -31,7 +31,8 @@
 -- A covered invocation's items are declared against the invoking file's
 -- persisted blob. When a request edits that file, the point route's
 -- inventory read (`rust_crate_point_inventory.sql`) reopens the module.
-INSERT INTO cr_gaps
+INSERT INTO cr_gaps(
+ gap_kind,subject,detail,inventory_owner_module,inventory_source_module,inventory_source_path,inventory_extra)
 SELECT 'open_export_inventory', member.module_path,
        json_object('subject_level', 'module', 'unit_key', (SELECT hex(crate_key) FROM cr_identity),
                    'module_path', member.module_path, 'kind', 'macro_invocation',
@@ -49,7 +50,8 @@ SELECT 'open_export_inventory', member.module_path,
                        SELECT 1 FROM cr_item_macro_decisions AS decision
                        WHERE decision.blob_id=invocation.blob_id
                          AND decision.invocation_occurrence_id=invocation.invocation_occurrence_id)
-                     THEN 'true' ELSE 'false' END))
+                     THEN 'true' ELSE 'false' END)),
+       member.module_path,member.module_path,member.rel_path,0
 FROM cr_members AS member
 CROSS JOIN source_rust_item_macro_expansions AS invocation
  ON invocation.blob_id=member.blob_id AND invocation.source_position IN (0,1)
@@ -124,7 +126,17 @@ SELECT 'open_export_inventory', member.module_path,
                                AND head.occurrence_id=invocation.invocation_occurrence_id),
                    'reason', 'UnsupportedMacroGeneratedModule',
                    'replay_covered', json('false'),
-                   'decided', json('true'))
+                   'decided', json('true')),
+       member.module_path,
+       -- Only an ancestor on this same physical file can enclose the
+       -- invocation. The nearest such placement owns the source occurrence.
+       COALESCE((SELECT source.module_path FROM cr_members source
+                 WHERE source.blob_id=member.blob_id AND source.rel_path=member.rel_path
+                   AND substr(member.module_path,1,length(source.module_path)+2)=source.module_path || '::'
+                   AND source.start_byte<=invocation.invocation_start_byte
+                   AND source.end_byte>=invocation.invocation_end_byte
+                 ORDER BY length(source.module_path) DESC LIMIT 1),''),
+       member.rel_path,0
 FROM cr_members AS member
 CROSS JOIN source_rust_module_scopes AS scope
  ON scope.blob_id=member.blob_id AND scope.ordinal=member.scope_ordinal
@@ -162,11 +174,18 @@ SELECT 'open_export_inventory', candidate.module_path,
                    'declaration_id', candidate.declaration_id,
                    'reason', CASE WHEN properties.generated_surface=1
                                   THEN 'GeneratedItemSurface'
-                                  ELSE 'UnloweredDeclaration' END)
+                                  ELSE 'UnloweredDeclaration' END),
+       candidate.module_path,candidate.module_path,placed.rel_path,
+       row_number() OVER (
+          PARTITION BY candidate.module_path,candidate.blob_id,candidate.declaration_id,candidate.identifier
+          ORDER BY placed.rel_path
+       )>1
 FROM cr_source_declarations AS candidate
 CROSS JOIN source_rust_declaration_properties AS properties
  ON properties.blob_id=candidate.blob_id
  AND properties.declaration_id=candidate.declaration_id
+LEFT JOIN cr_members placed ON placed.module_path=candidate.module_path
+ AND placed.blob_id=candidate.blob_id AND placed.scope_ordinal=candidate.module_scope_ordinal
 WHERE candidate.nearest_declaration_boundary = 0
   AND candidate.declaration_kind NOT IN (8, 9, 14)
   AND candidate.activation = 1
@@ -188,11 +207,16 @@ UNION ALL
 -- They belong to the crate root, whose macro inventory cannot prove absence.
 -- Binding-level evidence scopes this unnamed owner blocker to macros; opaque
 -- invocation evidence uses subject_level=module to open every namespace.
-SELECT DISTINCT 'open_export_inventory', 'crate',
+SELECT 'open_export_inventory', 'crate',
        json_object('subject_level', 'binding', 'namespace', 'macro',
                    'member_blob', properties.blob_id,
                    'declaration_id', properties.declaration_id,
-                   'reason', 'UnloweredDeclaration')
+                   'reason', 'UnloweredDeclaration'),
+       'crate',declaration.module_path,declaration.rel_path,
+       row_number() OVER (
+          PARTITION BY properties.blob_id,properties.declaration_id
+          ORDER BY declaration.module_path,declaration.rel_path
+       )>1
 FROM cr_placed_source_declarations AS declaration
 CROSS JOIN rust_body_local_macro_exports AS properties
  ON properties.blob_id=declaration.blob_id

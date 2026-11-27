@@ -109,6 +109,7 @@ use brokk_bifrost_analysis::analyzer::semantic_model::DependencyDiscoveryProfile
 use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackAdapter;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackDiagnostic;
+use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackDiagnosticFields;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackDiagnosticSeverity;
 
@@ -201,7 +202,6 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
 
 fn is_public_external_type(external_type: &JvmExternalType) -> bool {
     external_type.visibility == JvmVisibility::Public
@@ -263,7 +263,7 @@ const JVM_EXTERNAL_DISPATCH_BEHAVIOR_DOMAIN: &[u8] = b"bifrost-jvm-external-disp
 const JVM_EXTERNAL_INDEX_MEMO_DOMAIN: &[u8] = b"bifrost-jvm-external-index-memo/v2";
 const JVM_EXTERNAL_GAP_IDENTITY_DOMAIN: &[u8] = b"bifrost-jvm-external-gap-identity/v1";
 /// Domain of the read-free identity of one JDK's selected JMOD set.
-const JDK_JMOD_SET_SOURCE_IDENTITY_DOMAIN: &[u8] = b"bifrost-jvm.jdk-jmod-set-source-identity/v1";
+const JDK_JMOD_SET_SOURCE_IDENTITY_DOMAIN: &[u8] = b"bifrost.jdk-jmod-set-state.v2";
 const JDK_DISCOVERY_HOME_ID_DOMAIN: &[u8] = b"bifrost-jvm.jdk-discovery-home-id/v1";
 /// Domains of the content digests that pin a JDK's artifacts (#9559). Each one
 /// names the framing it computes, so a cached digest can never be reused under
@@ -402,6 +402,207 @@ impl IndexGap {
     }
 }
 
+use brokk_bifrost_analysis::analyzer::query_content::{
+    OwnedQueryContentGap, QueryContentInputs, record_owned_query_content_gap,
+};
+use brokk_bifrost_analysis::analyzer::store::cache_budget::RetainedHeap;
+
+/// One original model read, consumed eagerly before any lazy external work.
+/// Clones and pack access preserve its typed authority without recording again.
+#[derive(Clone, Debug)]
+pub(crate) struct ConsumedJvmModels {
+    packs: Option<Arc<brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlay>>,
+    authority: ConsumedModelAuthority,
+}
+
+#[derive(Clone, Debug)]
+enum ConsumedModelAuthority {
+    Published(brokk_bifrost_analysis::analyzer::ReadKey),
+    NotSelected(brokk_bifrost_analysis::analyzer::ReadKey),
+    Unavailable,
+    Unowned,
+}
+
+impl ConsumedJvmModels {
+    pub(crate) fn read(analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer) -> Self {
+        Self::consume(analyzer, analyzer.semantic_model_overlay_read())
+    }
+
+    fn consume(
+        analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+        read: brokk_bifrost_analysis::analyzer::semantic_model::runtime::SemanticModelOverlayRead,
+    ) -> Self {
+        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::SemanticModelOverlayRead;
+        // Keep the original eager .published() effect, even when the lookup
+        // later returns a source answer without touching its lazy artifact index.
+        let packs = read.clone().published();
+        let authority = match read {
+            SemanticModelOverlayRead::Published(overlay) => ConsumedModelAuthority::Published(
+                brokk_bifrost_analysis::analyzer::ReadKey::Models(
+                    brokk_bifrost_analysis::analyzer::i_analyzer::current_model_set_digest(Some(
+                        overlay.active_model_set_hash(),
+                    )),
+                ),
+            ),
+            SemanticModelOverlayRead::NotSelected => ConsumedModelAuthority::NotSelected(
+                brokk_bifrost_analysis::analyzer::ReadKey::Models(analyzer.model_set_digest(None)),
+            ),
+            SemanticModelOverlayRead::Pending(_) => ConsumedModelAuthority::Unavailable,
+        };
+        Self { packs, authority }
+    }
+
+    pub(crate) fn from_snapshot(
+        analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+        snapshot: &brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot,
+    ) -> Option<Self> {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::current_model_set_digest;
+        let packs = Arc::clone(snapshot.semantic_model_overlay()?);
+        let digest = current_model_set_digest(Some(packs.active_model_set_hash()));
+        let key = brokk_bifrost_analysis::analyzer::ReadKey::Models(digest);
+        // Name the exact supplied snapshot consumed here, not live analyzer state.
+        analyzer.record_read(key.clone());
+        let authority = if digest
+            == current_model_set_digest(Some(snapshot.active_models().active_model_set_hash()))
+        {
+            ConsumedModelAuthority::Published(key)
+        } else {
+            ConsumedModelAuthority::Unavailable
+        };
+        Some(Self {
+            packs: Some(packs),
+            authority,
+        })
+    }
+
+    /// Explicit supplied surfaces are not proof of the current model selection.
+    pub(crate) fn unowned(
+        packs: Option<Arc<brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlay>>,
+    ) -> Self {
+        Self {
+            packs,
+            authority: ConsumedModelAuthority::Unowned,
+        }
+    }
+
+    pub(crate) fn packs(
+        &self,
+    ) -> &Option<Arc<brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlay>> {
+        &self.packs
+    }
+
+    pub(crate) fn as_ref(
+        &self,
+    ) -> Option<&Arc<brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlay>> {
+        self.packs.as_ref()
+    }
+    pub(crate) fn as_deref(
+        &self,
+    ) -> Option<&brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlay> {
+        self.packs.as_deref()
+    }
+
+    fn input_key(&self) -> Option<&brokk_bifrost_analysis::analyzer::ReadKey> {
+        match &self.authority {
+            ConsumedModelAuthority::Published(key) | ConsumedModelAuthority::NotSelected(key) => {
+                Some(key)
+            }
+            ConsumedModelAuthority::Unavailable | ConsumedModelAuthority::Unowned => None,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct JvmOwnedQueryGap {
+    reason: brokk_bifrost_analysis::analyzer::QueryReadIncomplete,
+    semantic_key: StableDigest,
+    inputs: Arc<dyn QueryContentInputs>,
+    model_input: brokk_bifrost_analysis::analyzer::ReadKey,
+}
+
+impl JvmOwnedQueryGap {
+    /// Portable typed completion projection, selected before prose flattening.
+    /// Source publication identity is supplied by the shared outgoing owner
+    /// from the same consumed file read, never sampled again here.
+    fn lookup_key(gap: &IndexGap, lookup: LookupContext<'_>) -> Option<StableDigest> {
+        if gap.code != super::producer_codes::JVM_DEPENDENCY_UNRESOLVED.code
+            || gap.attribution() != GapAttribution::Dependency
+            || !gap.is_recorded()
+        {
+            return None;
+        }
+        let mut digest = LengthDelimitedDigest::new(b"bifrost.jvm-owned-dependency-gap:v1");
+        gap.push_identity(&mut digest);
+        digest.push(lookup.file.language().config_label().as_bytes());
+        digest.push(
+            brokk_bifrost_analysis::path_utils::workspace_relative_slash_path(
+                lookup.file.rel_path(),
+            )
+            .as_bytes(),
+        );
+        digest.push(&(lookup.span.0 as u64).to_le_bytes());
+        digest.push(&(lookup.span.1 as u64).to_le_bytes());
+        match lookup.name {
+            LookupName::Text(name) => digest.push(name.as_bytes()),
+            LookupName::Java(name) => digest.push(name.render().as_bytes()),
+        }
+        digest.push(lookup.tier.as_bytes());
+        Some(digest.finish())
+    }
+}
+
+fn model_input_current(
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+    key: &brokk_bifrost_analysis::analyzer::ReadKey,
+) -> bool {
+    let brokk_bifrost_analysis::analyzer::ReadKey::Models(expected) = key else {
+        unreachable!("JVM emission authority is a canonical model read");
+    };
+    brokk_bifrost_analysis::analyzer::i_analyzer::current_model_set_read_digest(analyzer)
+        == Some(*expected)
+}
+
+impl OwnedQueryContentGap for JvmOwnedQueryGap {
+    fn reason(&self) -> &brokk_bifrost_analysis::analyzer::QueryReadIncomplete {
+        &self.reason
+    }
+    fn semantic_key(&self) -> StableDigest {
+        self.semantic_key
+    }
+    fn inputs(&self) -> &Arc<dyn QueryContentInputs> {
+        &self.inputs
+    }
+    fn emission_input_keys(&self) -> &[brokk_bifrost_analysis::analyzer::ReadKey] {
+        std::slice::from_ref(&self.model_input)
+    }
+    fn emission_inputs_current(
+        &self,
+        analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+    ) -> bool {
+        model_input_current(analyzer, &self.model_input)
+    }
+    fn retained_heap(&self, heap: &mut RetainedHeap) {
+        // The shared cause and this owner share the same attributed reason Arc.
+        if let brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Attributed(data) =
+            &self.reason
+        {
+            heap.arc(data, |data, heap| {
+                let lookup = data.lookup();
+                let (owner, root, capacity) = lookup.file.retained_parts();
+                heap.arc(owner, |_, heap| {
+                    heap.add_allocation(capacity);
+                    heap.arc(root, |_, _| {});
+                });
+                heap.add_allocation(lookup.name.len());
+                heap.add(data.cause().allocated_payload_bytes());
+            });
+        } else {
+            unreachable!("owned JVM gaps always have lookup provenance");
+        }
+        heap.arc(&self.inputs, |inputs, heap| inputs.retained_heap(heap));
+    }
+}
+
 #[derive(Clone, Copy)]
 struct LookupContext<'a> {
     file: &'a brokk_bifrost_analysis::analyzer::ProjectFile,
@@ -425,6 +626,8 @@ enum LookupName<'a> {
 pub(crate) struct QueryGapRecorder<'a> {
     sink: GapSink<'a>,
     lookup: Option<LookupContext<'a>>,
+    inputs: Option<&'a Arc<dyn QueryContentInputs>>,
+    model_input: Option<&'a brokk_bifrost_analysis::analyzer::ReadKey>,
 }
 
 #[derive(Clone, Copy)]
@@ -445,6 +648,8 @@ impl<'a> QueryGapRecorder<'a> {
     ) -> QueryGapRecorder<'b> {
         QueryGapRecorder {
             sink: self.sink,
+            inputs: self.inputs,
+            model_input: self.model_input,
             lookup: Some(LookupContext {
                 file,
                 span: (span.start, span.end),
@@ -463,6 +668,8 @@ impl<'a> QueryGapRecorder<'a> {
     ) -> QueryGapRecorder<'b> {
         QueryGapRecorder {
             sink: self.sink,
+            inputs: self.inputs,
+            model_input: self.model_input,
             lookup: Some(LookupContext {
                 file,
                 span: (span.start, span.end),
@@ -476,6 +683,8 @@ impl<'a> QueryGapRecorder<'a> {
         Self {
             sink: GapSink::Analyzer(analyzer),
             lookup: None,
+            inputs: None,
+            model_input: None,
         }
     }
 
@@ -486,6 +695,8 @@ impl<'a> QueryGapRecorder<'a> {
         Self {
             sink: GapSink::Collect(reasons),
             lookup: None,
+            inputs: None,
+            model_input: None,
         }
     }
 
@@ -499,12 +710,47 @@ impl<'a> QueryGapRecorder<'a> {
         }
     }
 
-    fn record_gap(&self, gap: &IndexGap) {
-        self.record_reason(super::producer_codes::classify(gap));
+    fn with_inputs<'b>(
+        &'b self,
+        inputs: Option<&'b Arc<dyn QueryContentInputs>>,
+        model_input: Option<&'b brokk_bifrost_analysis::analyzer::ReadKey>,
+    ) -> QueryGapRecorder<'b> {
+        QueryGapRecorder {
+            sink: self.sink,
+            lookup: self.lookup,
+            inputs,
+            model_input,
+        }
     }
 
-    fn record_reason(&self, reason: brokk_bifrost_analysis::analyzer::QueryReadIncomplete) {
-        let reason = match self.lookup {
+    fn record_gap(&self, gap: &IndexGap) {
+        let reason = self.attributed_reason(super::producer_codes::classify(gap));
+        // The producer's structured unresolved dependencies and the overlay's
+        // typed PartialCoverage gaps supply their exact acquisition and model
+        // inputs. Provider, unattributed and other gaps stay unowned.
+        if let (Some(inputs), Some(model_input), Some(lookup), GapSink::Analyzer(analyzer)) =
+            (self.inputs, self.model_input, self.lookup, self.sink)
+            && let Some(semantic_key) = JvmOwnedQueryGap::lookup_key(gap, lookup)
+        {
+            record_owned_query_content_gap(
+                analyzer,
+                Arc::new(JvmOwnedQueryGap {
+                    reason,
+                    semantic_key,
+                    inputs: Arc::clone(inputs),
+                    model_input: model_input.clone(),
+                }),
+            );
+            return;
+        }
+        self.emit_reason(reason);
+    }
+
+    fn attributed_reason(
+        &self,
+        reason: brokk_bifrost_analysis::analyzer::QueryReadIncomplete,
+    ) -> brokk_bifrost_analysis::analyzer::QueryReadIncomplete {
+        match self.lookup {
             Some(LookupContext {
                 file,
                 span: (start, end),
@@ -522,7 +768,14 @@ impl<'a> QueryGapRecorder<'a> {
                 },
             ),
             None => reason,
-        };
+        }
+    }
+
+    fn record_reason(&self, reason: brokk_bifrost_analysis::analyzer::QueryReadIncomplete) {
+        self.emit_reason(self.attributed_reason(reason));
+    }
+
+    fn emit_reason(&self, reason: brokk_bifrost_analysis::analyzer::QueryReadIncomplete) {
         match self.sink {
             GapSink::Analyzer(analyzer) => analyzer.record_query_incomplete(reason),
             #[cfg(test)]
@@ -882,7 +1135,22 @@ fn record_provider_inventory_reads(
     Ok(())
 }
 
+/// The inventory inputs of the same retained index, using the existing
+/// publication owner. The snapshot never escapes this synchronous callback.
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+pub(super) fn record_index_provider_inputs(
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+    store: &brokk_bifrost_analysis::analyzer::store::AnalyzerStore,
+    index: &JvmExternalDeclarationIndex,
+) {
+    if let Err(error) = store.read_conn().and_then(|conn| {
+        let snapshot = conn.unchecked_transaction()?;
+        record_provider_inventory_reads(analyzer, &snapshot, &index.inventory_providers)
+    }) {
+        analyzer.record_query_failure(error);
+    }
+}
+
 pub(crate) fn get_or_build_external_declaration_index(
     analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
     slot: &crate::analyzer::jvm::authority::JvmExternalIndexSlot,
@@ -893,6 +1161,19 @@ pub(crate) fn get_or_build_external_declaration_index(
     config: &JvmAnalyzerConfig,
     store: &brokk_bifrost_analysis::analyzer::store::AnalyzerStore,
 ) -> Arc<JvmExternalDeclarationIndex> {
+    acquire_external_declaration_index(analyzer, slot, authority, config, store).index
+}
+
+pub(crate) fn acquire_external_declaration_index(
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+    slot: &crate::analyzer::jvm::authority::JvmExternalIndexSlot,
+    authority: (
+        brokk_bifrost_core::analyzer::model::Language,
+        brokk_bifrost_analysis::analyzer::WorkspaceFactFamily,
+    ),
+    config: &JvmAnalyzerConfig,
+    store: &brokk_bifrost_analysis::analyzer::store::AnalyzerStore,
+) -> super::authority::JvmExternalAcquisition {
     match store.jvm_external_inventory_generation() {
         Ok(generation) => slot.invalidate_inventory_generation(generation),
         Err(error) => analyzer.record_query_failure(error),
@@ -902,7 +1183,7 @@ pub(crate) fn get_or_build_external_declaration_index(
             analyzer,
         );
     let project = generation_project.as_ref();
-    slot.get_or_build(
+    slot.get_or_build_with_inputs(
         analyzer,
         authority,
         || dependency_discovery_sample(analyzer, config, project),
@@ -910,12 +1191,7 @@ pub(crate) fn get_or_build_external_declaration_index(
         |carried| {
             // The carry check settles the inventory generation, so the
             // digests read here equal the ones the carried build recorded.
-            if let Err(error) = store.read_conn().and_then(|conn| {
-                let snapshot = conn.unchecked_transaction()?;
-                record_provider_inventory_reads(analyzer, &snapshot, &carried.inventory_providers)
-            }) {
-                analyzer.record_query_failure(error);
-            }
+            record_index_provider_inputs(analyzer, store, carried);
         },
         || {
             #[cfg(any(test, feature = "test-support"))]
@@ -1426,12 +1702,8 @@ impl JvmDependencyPackAdapter {
                 release.version.raw
             ));
         }
-        let jmods = discover_jdk_jmods(home, &mut probes)?
+        let paths = discover_jdk_jmods(home, &mut probes)?
             .ok_or_else(|| format!("no jmods in {}", home.display()))?;
-        let paths = jmods
-            .into_iter()
-            .map(|jmod| jmod.relative_path)
-            .collect::<Vec<_>>();
         let limits = DependencyPackLimits::default();
         let artifact =
             brokk_bifrost_semantic::analyzer::semantic_model::producer::read_exact_source_set_seekable_while(
@@ -1487,43 +1759,79 @@ pub fn resolve_jvm_semantic_pack_dependencies(
     limits: &DependencyPackLimits,
     cancellation: Option<&CancellationToken>,
 ) -> DependencyDiscoveryOutcome {
-    let mut outcome =
-        resolve_jvm_semantic_pack_dependencies_unpinned(config, project, limits, cancellation);
+    let inputs = manifest_scope(project, config);
+    if config.dependency_discovery.mode != JvmDependencyDiscoveryMode::Disabled
+        && inputs.uses_project_build()
+    {
+        // Full-build manifest reads bypass project read capture via
+        // LiveDiscoveryInputs::capture_boundary, so discovery cannot prove
+        // those manifests stayed unchanged across updates.
+        refuse_external_discovery_reads();
+    }
+    let artifacts =
+        match resolve_project_artifacts(config, project, &inputs, limits, cancellation, None) {
+            Ok(artifacts) => artifacts,
+            Err(cancelled) => return cancelled,
+        };
+    let missing_membership = artifacts.missing_membership;
+    let mut jdk_verification = None;
+    let mut jdk_cancelled = false;
+    let mut outcome = assemble_dependencies(
+        artifacts.declared,
+        &artifacts.declarations,
+        limits,
+        cancellation,
+        None,
+        || match verify_jdk_record(
+            config,
+            project,
+            digests,
+            verifications,
+            limits,
+            cancellation,
+        ) {
+            Ok(verification) => {
+                let discovery = JdkDiscovery {
+                    dependencies: verification.selected.dependencies.clone(),
+                    diagnostics: verification.diagnostics.clone(),
+                    inputs_considered: verification.inputs_considered,
+                    inputs: JdkInputsConsumed::default(),
+                    jmod_set_states: Vec::new(),
+                };
+                jdk_verification = Some(verification);
+                discovery
+            }
+            Err(()) => {
+                jdk_cancelled = true;
+                JdkDiscovery::default()
+            }
+        },
+    );
+    if jdk_cancelled {
+        return cancelled_discovery("JVM dependency discovery was cancelled while pinning");
+    }
     if outcome.cancelled {
         return outcome;
     }
-    let (selected, observation, observed_at) = match verify_jdk_record(
-        config,
-        project,
-        digests,
-        verifications,
-        limits,
-        cancellation,
-    ) {
-        Ok(verification) => (
-            verification.selected,
-            verification.observation,
-            verification.observed_at,
-        ),
-        Err(()) => {
-            return cancelled_discovery("JVM dependency discovery was cancelled while pinning");
-        }
-    };
-    for dependency in &mut outcome.dependencies {
-        if let Some(verified) = selected
-            .dependencies
-            .iter()
-            .find(|verified| verified.id == dependency.id)
-        {
-            *dependency = verified.clone();
-        }
+    if missing_membership {
+        append_generation_listing_unavailable(&mut outcome);
     }
     // Every read above is keyed or has refused (the sticky refusals include
     // an OfflineBuildTools executor run). A listing that could not be
     // generated leaves the outcome incomplete, and a JDK observation that
-    // changed while it was pinned cannot certify its answer.
+    // changed while it was pinned cannot certify its answer. Because the JDK
+    // dependencies and diagnostics in `outcome` come from the same
+    // `verify_jdk_record` run that produced `observation`, the verifier always
+    // guards the exact JDK state reported by `outcome`.
     if outcome.incomplete_reason.is_none()
-        && let Some(observation) = observation
+        && let Some(JdkVerification {
+            selected,
+            observation: Some(observation),
+            observed_at,
+            identity_withheld,
+            ..
+        }) = jdk_verification
+        && selected.inputs.complete
     {
         report_external_discovery_read(ExternalDiscoveryRead::Observed {
             identity: StableDigest::from_array(
@@ -1536,6 +1844,7 @@ pub fn resolve_jvm_semantic_pack_dependencies(
                     selected,
                     observation,
                     observed_at,
+                    identity_withheld,
                 },
             })),
         });
@@ -1564,6 +1873,7 @@ impl ExternalObservation for JdkObservationVerifier {
 /// JDK content pin (JDK artifacts never become index artifacts, and the JDK is
 /// not part of the dependencies answer), so the JDK jars and JMODs are not
 /// hashed.
+#[cfg(test)]
 fn resolve_jvm_semantic_pack_dependencies_unpinned(
     config: &JvmAnalyzerConfig,
     project: &dyn Project,
@@ -1682,6 +1992,12 @@ fn resolve_project_artifacts(
                     .iter()
                     .map(|file| file.rel_path().to_path_buf()),
             );
+            trace.unparsed_poms.extend(
+                discovered
+                    .unparsed_poms
+                    .iter()
+                    .map(|file| file.rel_path().to_path_buf()),
+            );
         }
         declarations.clone_from(&discovered.declarations);
         discovered.merge_into(&mut dependencies);
@@ -1796,29 +2112,37 @@ fn resolve_artifacts_declared(
     let mut diagnostics = Vec::new();
     for coordinate in &dependencies.coordinates {
         if !resolved_coordinates.contains(coordinate) {
-            diagnostics.push(DependencyPackDiagnostic {
-                severity: DependencyPackDiagnosticSeverity::Error,
-                code: if unavailable_coordinates.contains(&jvm_coordinate_id(coordinate)) {
-                    super::producer_codes::JVM_DEPENDENCY_UNAVAILABLE
-                } else {
-                    super::producer_codes::JVM_DEPENDENCY_UNRESOLVED
-                }
-                .code
-                .to_owned(),
-                dependency_id: Some(jvm_coordinate_id(coordinate)),
-                location: None,
-                message: if unavailable_coordinates.contains(&jvm_coordinate_id(coordinate)) {
-                    format!(
-                        "local artifact acquisition failed for {}",
-                        jvm_coordinate_id(coordinate)
-                    )
-                } else {
-                    format!(
-                        "exact local artifact was not found for {}",
-                        jvm_coordinate_id(coordinate)
-                    )
-                },
-            });
+            let coordinate_id = jvm_coordinate_id(coordinate);
+            if unavailable_coordinates.contains(&coordinate_id) {
+                diagnostics.push(DependencyPackDiagnostic::new(
+                    DependencyPackDiagnosticFields {
+                        severity: DependencyPackDiagnosticSeverity::Error,
+                        code: super::producer_codes::JVM_DEPENDENCY_UNAVAILABLE
+                            .code
+                            .to_owned(),
+                        dependency_id: Some(coordinate_id.clone()),
+                        location: None,
+                        message: format!("local artifact acquisition failed for {coordinate_id}"),
+                    },
+                ));
+            } else {
+                // Recorded reads: decided from compared config, bounded workspace
+                // manifest reads, recorded HOME/USERPROFILE/GRADLE_USER_HOME env
+                // vars, and recorded Maven/Gradle PathObservation probes (every
+                // unreadable PathObservation refuses carry, and OfflineBuildTools
+                // already refuses carry).
+                diagnostics.push(DependencyPackDiagnostic::recorded_reads(
+                    DependencyPackDiagnosticFields {
+                        severity: DependencyPackDiagnosticSeverity::Error,
+                        code: super::producer_codes::JVM_DEPENDENCY_UNRESOLVED
+                            .code
+                            .to_owned(),
+                        dependency_id: Some(coordinate_id.clone()),
+                        location: None,
+                        message: format!("exact local artifact was not found for {coordinate_id}"),
+                    },
+                ));
+            }
         }
     }
     // Dependencies dropped by the dependency limit are not diagnostics.
@@ -1891,13 +2215,13 @@ fn assemble_dependencies(
                 }
                 _ => continue,
             };
-            diagnostics.push(DependencyPackDiagnostic {
+            diagnostics.push(DependencyPackDiagnostic::new(DependencyPackDiagnosticFields {
                 severity: DependencyPackDiagnosticSeverity::Warning,
                 code: code.to_owned(),
                 dependency_id: Some(dependency.id.clone()),
                 location: None,
                 message: format!("Kotlin metadata inspection stopped: {}; the artifact requires a compatible prebuilt Kotlin pack", entry.value),
-            });
+            }));
         }
         resolved.push(dependency);
     }
@@ -1905,6 +2229,7 @@ fn assemble_dependencies(
         // The dependencies question is answered before the JDK joins the
         // outcome: JDK configuration is not in its digest, and the JDK has
         // its own question.
+        trace.dependency_limit = dependency_limit_hit.then_some(limits.max_dependencies);
         trace.dependencies_discovered = !dependency_limit_hit
             && !diagnostics.iter().any(|diagnostic| {
                 diagnostic.severity == DependencyPackDiagnosticSeverity::Error
@@ -1928,24 +2253,8 @@ fn assemble_dependencies(
     resolved.extend(jdk_discovery.dependencies);
     diagnostics.extend(jdk_discovery.diagnostics);
     if dependency_limit_hit {
-        diagnostics.push(DependencyPackDiagnostic {
-            severity: DependencyPackDiagnosticSeverity::Error,
-            code: super::producer_codes::LIMIT_DEPENDENCIES.code.to_owned(),
-            dependency_id: None,
-            location: None,
-            message: format!(
-                "JVM dependency discovery exceeded the configured limit {}",
-                limits.max_dependencies
-            ),
-        });
-    }
-    if resolved.len() > limits.max_dependencies {
-        suppressed_diagnostics.warnings = suppressed_diagnostics
-            .warnings
-            .saturating_add(resolved.len() - limits.max_dependencies);
-        resolved.truncate(limits.max_dependencies);
-        if !dependency_limit_hit {
-            diagnostics.push(DependencyPackDiagnostic {
+        diagnostics.push(DependencyPackDiagnostic::new(
+            DependencyPackDiagnosticFields {
                 severity: DependencyPackDiagnosticSeverity::Error,
                 code: super::producer_codes::LIMIT_DEPENDENCIES.code.to_owned(),
                 dependency_id: None,
@@ -1954,7 +2263,27 @@ fn assemble_dependencies(
                     "JVM dependency discovery exceeded the configured limit {}",
                     limits.max_dependencies
                 ),
-            });
+            },
+        ));
+    }
+    if resolved.len() > limits.max_dependencies {
+        suppressed_diagnostics.warnings = suppressed_diagnostics
+            .warnings
+            .saturating_add(resolved.len() - limits.max_dependencies);
+        resolved.truncate(limits.max_dependencies);
+        if !dependency_limit_hit {
+            diagnostics.push(DependencyPackDiagnostic::new(
+                DependencyPackDiagnosticFields {
+                    severity: DependencyPackDiagnosticSeverity::Error,
+                    code: super::producer_codes::LIMIT_DEPENDENCIES.code.to_owned(),
+                    dependency_id: None,
+                    location: None,
+                    message: format!(
+                        "JVM dependency discovery exceeded the configured limit {}",
+                        limits.max_dependencies
+                    ),
+                },
+            ));
         }
     }
     // JVM discovery mixes warnings (incomplete Kotlin classification) with the
@@ -2023,17 +2352,29 @@ pub(super) struct VerifiedJdkRecord {
     pub(super) selected: std::sync::Arc<SelectedJdk>,
     pub(super) observation: JdkObservation,
     pub(super) observed_at: std::time::SystemTime,
+    /// An unpinned JMOD set's read-free identity was withheld because an
+    /// input was racy. The observation does not record that, so it stays
+    /// equal as the files age; the record must not be reused, or the
+    /// selection would keep lacking the identity after it became available
+    /// (#15018).
+    pub(super) identity_withheld: bool,
 }
 
 impl VerifiedJdkRecord {
     pub(super) fn matches(&self, current: &Option<JdkObservation>) -> bool {
-        current.as_ref() == Some(&self.observation)
+        !self.identity_withheld
+            && current.as_ref() == Some(&self.observation)
             && self.observation.members.iter().all(|(_, _, identity, _)| {
                 !identity.racy_at(
                     self.observed_at,
                     brokk_bifrost_core::content_digest::FILE_TIMESTAMP_GRANULARITY,
                 )
             })
+    }
+
+    pub(super) fn same_inputs(&self, other: &Self) -> bool {
+        self.observation == other.observation
+            && self.selected.dependencies == other.selected.dependencies
     }
 }
 
@@ -2053,6 +2394,7 @@ pub(super) fn observe_jdk(
     project_root: &Path,
 ) -> Option<JdkObservation> {
     let discovery = discover_configured_jdk(config, project_root);
+    let transcript = jdk_observation_transcript(&discovery);
     let selected = SelectedJdk {
         inputs: discovery.inputs,
         dependencies: discovery.dependencies,
@@ -2081,20 +2423,71 @@ pub(super) fn observe_jdk(
         }
     }
     Some(JdkObservation {
-        transcript: selected.answer_digest(selected.inputs.complete, false),
+        transcript,
         members,
     })
+}
+
+/// The transcript a JDK observation compares: the unpinned discovery's answer
+/// digest with each JMOD set's identity taken before the racy filter. The
+/// artifact carries that identity only when no input is racy, so the answer
+/// digest alone gains it as unchanged files age, and a record taken just after
+/// the files were written refused the first request after they aged (#15018).
+/// The unfiltered identity does not depend on the clock and still binds the
+/// `release` file and every JMOD the discovery saw, so a JDK swapped in for
+/// the middle discovery of a verification, or a rewritten `release` file,
+/// changes the transcript.
+fn jdk_observation_transcript(discovery: &JdkDiscovery) -> [u8; 32] {
+    let dependencies = discovery
+        .dependencies
+        .iter()
+        .cloned()
+        .map(|mut dependency| {
+            for artifact in &mut dependency.artifacts {
+                if matches!(artifact.kind, ExternalArtifactKind::JdkJmodSet) {
+                    artifact.source_identity = None;
+                }
+            }
+            dependency
+        })
+        .collect::<Vec<_>>();
+    let mut hash = CanonicalHasher::new(b"bifrost.jdk-observation-transcript.v1");
+    hash.field(
+        "answer",
+        &SelectedJdk::answer_digest_for_parts(
+            &discovery.inputs,
+            &dependencies,
+            discovery.inputs.complete,
+            false,
+        ),
+    );
+    hash.sequence(
+        "jmod_sets",
+        &discovery.jmod_set_states,
+        |hash, (_, state)| {
+            codec::optional_text(
+                hash,
+                "identity",
+                state.as_ref().map(|state| state.identity.as_str()),
+            );
+        },
+    );
+    hash.finish()
 }
 
 /// One pinned JDK selection and the metadata observation that held around the
 /// pin, when it did.
 pub(super) struct JdkVerification {
     pub(super) selected: std::sync::Arc<SelectedJdk>,
+    pub(super) diagnostics: Vec<DependencyPackDiagnostic>,
+    pub(super) inputs_considered: usize,
     /// The observation taken before and after pinning, when both agree. None
     /// means the files changed while they were pinned.
     pub(super) observation: Option<JdkObservation>,
     /// Taken before the first observation, for the racy-identity rule.
     pub(super) observed_at: std::time::SystemTime,
+    /// See [`VerifiedJdkRecord::identity_withheld`].
+    pub(super) identity_withheld: bool,
 }
 
 #[cfg(test)]
@@ -2136,15 +2529,38 @@ pub(super) fn verify_jdk_record(
     let observed_at = std::time::SystemTime::now();
     let before = observe_jdk(config, project.root());
     let mut discovery = discover_configured_jdk(config, project.root());
+    let unpinned_transcript = jdk_observation_transcript(&discovery);
     if pin_jdk_discovery(&mut discovery, digests, limits, cancellation).is_break() {
         return Err(());
     }
+    // Only an unpinned JMOD set uses its read-free identity; a pinned one
+    // carries its content pin instead. The racy state must be that set's own.
+    let identity_withheld = discovery
+        .dependencies
+        .iter()
+        .flat_map(|dependency| &dependency.artifacts)
+        .filter(|artifact| {
+            matches!(artifact.kind, ExternalArtifactKind::JdkJmodSet)
+                && artifact.expected_sha256.is_none()
+        })
+        .any(|artifact| {
+            discovery.jmod_set_states.iter().any(|(home, state)| {
+                home.as_path() == artifact.path() && state.as_ref().is_some_and(|state| state.racy)
+            })
+        });
+    let diagnostics = discovery.diagnostics;
+    let inputs_considered = discovery.inputs_considered;
     let selected = std::sync::Arc::new(SelectedJdk {
         inputs: discovery.inputs,
         dependencies: discovery.dependencies,
     });
     let after = observe_jdk(config, project.root());
-    let observation = before.filter(|before| Some(before) == after.as_ref());
+    // Require the middle discovery that produced `selected` and `diagnostics`
+    // to match the bracketing `before`/`after` observations, not only `before`
+    // and `after` to match each other.
+    let observation = before.filter(|before| {
+        Some(before) == after.as_ref() && before.transcript == unpinned_transcript
+    });
     if selected.inputs.complete
         && let Some(observation) = &observation
     {
@@ -2160,13 +2576,18 @@ pub(super) fn verify_jdk_record(
                 selected: selected.clone(),
                 observation: observation.clone(),
                 observed_at,
+                identity_withheld,
             }),
+            VerifiedJdkRecord::same_inputs,
         );
     }
     Ok(JdkVerification {
         selected,
+        diagnostics,
+        inputs_considered,
         observation,
         observed_at,
+        identity_withheld,
     })
 }
 
@@ -2189,6 +2610,11 @@ struct JdkDiscovery {
     diagnostics: Vec<DependencyPackDiagnostic>,
     inputs_considered: usize,
     inputs: JdkInputsConsumed,
+    /// The metadata identity of each selected JMOD set as discovery saw it,
+    /// racy or not, in discovery order. An artifact carries the identity only
+    /// when it is not racy, because only then may a read skip hashing; an
+    /// observation compares these, which do not depend on the clock (#15018).
+    jmod_set_states: Vec<(PathBuf, Option<JmodSetIdentity>)>,
 }
 
 /// JDK discovery as the configuration asks for it, reading `JAVA_HOME` and
@@ -2360,7 +2786,7 @@ fn discover_jdk_semantic_pack_dependencies(
         // Another home may still be selected, but the JDK this entry names
         // could be missing from the selection, so it is not complete.
         Some(Err(PathJavaMiss::Ambiguous(reason))) => {
-            discovery.diagnostics.push(DependencyPackDiagnostic {
+            discovery.diagnostics.push(DependencyPackDiagnostic::new(DependencyPackDiagnosticFields {
                 severity: DependencyPackDiagnosticSeverity::Warning,
                 code: super::producer_codes::JDK_HOME_INVALID.code.to_owned(),
                 dependency_id: None,
@@ -2368,7 +2794,7 @@ fn discover_jdk_semantic_pack_dependencies(
                 message: format!(
                     "`java` on PATH could not be resolved: {reason}. The JDK selection may omit the JDK it names; set JAVA_HOME to a JDK installation in the language-server process environment and restart Bifrost"
                 ),
-            });
+            }));
         }
         Some(Ok(_)) | None => {}
     }
@@ -2404,17 +2830,19 @@ fn discover_jdk_semantic_pack_dependencies(
                 continue;
             }
             Err(message) => {
-                discovery.diagnostics.push(DependencyPackDiagnostic {
-                    severity: if configured {
-                        DependencyPackDiagnosticSeverity::Error
-                    } else {
-                        DependencyPackDiagnosticSeverity::Warning
+                discovery.diagnostics.push(DependencyPackDiagnostic::new(
+                    DependencyPackDiagnosticFields {
+                        severity: if configured {
+                            DependencyPackDiagnosticSeverity::Error
+                        } else {
+                            DependencyPackDiagnosticSeverity::Warning
+                        },
+                        code: super::producer_codes::JDK_HOME_INVALID.code.to_owned(),
+                        dependency_id: None,
+                        location: Some(home.to_string_lossy().into_owned()),
+                        message,
                     },
-                    code: super::producer_codes::JDK_HOME_INVALID.code.to_owned(),
-                    dependency_id: None,
-                    location: Some(home.to_string_lossy().into_owned()),
-                    message,
-                });
+                ));
                 continue;
             }
         };
@@ -2433,45 +2861,38 @@ fn discover_jdk_semantic_pack_dependencies(
             });
         let dependency = if !configured {
             match discover_jdk_jmods(&home, &mut discovery.inputs.probes) {
-                Ok(Some(jmods)) => resolved_jdk_jmod_dependency(&release, home.clone(), jmods),
+                Ok(Some(jmods)) => resolved_jdk_jmod_dependency(
+                    &release,
+                    home.clone(),
+                    jmods,
+                    &mut discovery.jmod_set_states,
+                ),
                 Ok(None) => resolved_jdk_dependency(version.clone(), source),
                 Err(message) => {
-                    discovery.diagnostics.push(DependencyPackDiagnostic {
-                        severity: DependencyPackDiagnosticSeverity::Warning,
-                        code: super::producer_codes::JDK_JMODS_INVALID.code.to_owned(),
-                        dependency_id: Some(format!("jdk:{version}")),
-                        location: Some(home.to_string_lossy().into_owned()),
-                        message,
-                    });
+                    discovery.diagnostics.push(DependencyPackDiagnostic::new(
+                        DependencyPackDiagnosticFields {
+                            severity: DependencyPackDiagnosticSeverity::Warning,
+                            code: super::producer_codes::JDK_JMODS_INVALID.code.to_owned(),
+                            dependency_id: Some(format!("jdk:{version}")),
+                            location: Some(home.to_string_lossy().into_owned()),
+                            message,
+                        },
+                    ));
                     resolved_jdk_dependency(version.clone(), source)
                 }
             }
         } else if let Some(source) = source {
             let mut dependency = resolved_jdk_dependency(version.clone(), Some(source));
             match discover_jdk_jmods(&home, &mut discovery.inputs.probes) {
-                Ok(Some(jmods)) => dependency
-                    .artifacts
-                    .push(jdk_jmod_set_artifact(&release, &home, &jmods)),
+                Ok(Some(jmods)) => dependency.artifacts.push(jdk_jmod_set_artifact(
+                    &release,
+                    &home,
+                    jmods,
+                    &mut discovery.jmod_set_states,
+                )),
                 Ok(None) => {}
-                Err(message) => discovery.diagnostics.push(DependencyPackDiagnostic {
-                    severity: if configured {
-                        DependencyPackDiagnosticSeverity::Error
-                    } else {
-                        DependencyPackDiagnosticSeverity::Warning
-                    },
-                    code: super::producer_codes::JDK_JMODS_INVALID.code.to_owned(),
-                    dependency_id: Some(format!("jdk:{version}")),
-                    location: Some(home.to_string_lossy().into_owned()),
-                    message,
-                }),
-            }
-            dependency
-        } else {
-            match discover_jdk_jmods(&home, &mut discovery.inputs.probes) {
-                Ok(Some(jmods)) => resolved_jdk_jmod_dependency(&release, home.clone(), jmods),
-                Ok(None) => resolved_jdk_dependency(version.clone(), None),
-                Err(message) => {
-                    discovery.diagnostics.push(DependencyPackDiagnostic {
+                Err(message) => discovery.diagnostics.push(DependencyPackDiagnostic::new(
+                    DependencyPackDiagnosticFields {
                         severity: if configured {
                             DependencyPackDiagnosticSeverity::Error
                         } else {
@@ -2481,7 +2902,33 @@ fn discover_jdk_semantic_pack_dependencies(
                         dependency_id: Some(format!("jdk:{version}")),
                         location: Some(home.to_string_lossy().into_owned()),
                         message,
-                    });
+                    },
+                )),
+            }
+            dependency
+        } else {
+            match discover_jdk_jmods(&home, &mut discovery.inputs.probes) {
+                Ok(Some(jmods)) => resolved_jdk_jmod_dependency(
+                    &release,
+                    home.clone(),
+                    jmods,
+                    &mut discovery.jmod_set_states,
+                ),
+                Ok(None) => resolved_jdk_dependency(version.clone(), None),
+                Err(message) => {
+                    discovery.diagnostics.push(DependencyPackDiagnostic::new(
+                        DependencyPackDiagnosticFields {
+                            severity: if configured {
+                                DependencyPackDiagnosticSeverity::Error
+                            } else {
+                                DependencyPackDiagnosticSeverity::Warning
+                            },
+                            code: super::producer_codes::JDK_JMODS_INVALID.code.to_owned(),
+                            dependency_id: Some(format!("jdk:{version}")),
+                            location: Some(home.to_string_lossy().into_owned()),
+                            message,
+                        },
+                    ));
                     resolved_jdk_dependency(version.clone(), None)
                 }
             }
@@ -2506,6 +2953,7 @@ fn discover_jdk_semantic_pack_dependencies(
             dependency.id = format!("{}@{}", dependency.id, digest.finish());
         }
     }
+    let inputs_complete = jdk_inputs_complete(&discovery);
     if discovery.dependencies.is_empty() && discovery.diagnostics.is_empty() && discovery_requested
     {
         let tried_path = match (path_consulted, path_rejection) {
@@ -2513,7 +2961,7 @@ fn discover_jdk_semantic_pack_dependencies(
             (true, None) => "; `java` on PATH was tried".to_owned(),
             (false, _) => String::new(),
         };
-        discovery.diagnostics.push(DependencyPackDiagnostic {
+        let fields = DependencyPackDiagnosticFields {
             severity: DependencyPackDiagnosticSeverity::Warning,
             code: super::producer_codes::JDK_HOME_UNAVAILABLE.code.to_owned(),
             dependency_id: None,
@@ -2521,9 +2969,21 @@ fn discover_jdk_semantic_pack_dependencies(
             message: format!(
                 "no usable JDK was discovered; JVM standard-library semantic packs are inactive. Set JAVA_HOME to a JDK installation in the language-server process environment and restart Bifrost{tried_path}"
             ),
-        });
+        };
+        // Recorded reads only when every probe completed without an unreadable
+        // error and no runnable `java` candidate was found on PATH (so neither
+        // symlink canonicalization targets nor `read_jdk_release` on a PATH
+        // home can be hidden behind this warning); every consulted env var
+        // (JAVA_HOME, PATH) and PATH probe is recorded and re-checked by
+        // JdkObservationVerifier.
+        let diagnostic = if inputs_complete && discovery.inputs.java_on_path.is_none() {
+            DependencyPackDiagnostic::recorded_reads(fields)
+        } else {
+            DependencyPackDiagnostic::new(fields)
+        };
+        discovery.diagnostics.push(diagnostic);
     }
-    discovery.inputs.complete = jdk_inputs_complete(&discovery);
+    discovery.inputs.complete = inputs_complete;
     discovery
 }
 
@@ -2881,24 +3341,10 @@ pub(crate) fn jdk_home_for_dependency(dependency: &ResolvedDependency) -> Option
     selected
 }
 
-/// One selected JMOD archive with the filesystem metadata that stands in for
-/// its bytes in the read-free source identity.
-///
-/// The discovery already inspects every candidate archive to prove it is a
-/// real regular file, so the length and modification time cost no extra read.
-/// `modified` is `None` when the filesystem would not report one, which is the
-/// signal that this archive gets no identity at all rather than an identity
-/// that spells "unknown" the same way a real timestamp would.
-struct JdkJmodFile {
-    relative_path: PathBuf,
-    bytes: u64,
-    modified: Option<SystemTime>,
-}
-
 fn discover_jdk_jmods(
     home: &Path,
     probes: &mut Vec<ExternalPathProbe>,
-) -> Result<Option<Vec<JdkJmodFile>>, String> {
+) -> Result<Option<Vec<PathBuf>>, String> {
     let jmods = home.join("jmods");
     let metadata = fs::symlink_metadata(&jmods);
     record_external_probe(probes, &jmods, ExternalProbeOperation::List, &metadata);
@@ -2936,20 +3382,15 @@ fn discover_jdk_jmods(
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             continue;
         }
-        paths.push(JdkJmodFile {
-            relative_path: PathBuf::from("jmods").join(name),
-            bytes: metadata.len(),
-            modified: metadata.modified().ok(),
-        });
+        paths.push(PathBuf::from("jmods").join(name));
     }
     // Capture orders the framed members by the UTF-8 bytes of their names, and
     // the pinned digest must visit them in the same order. Every name here was
     // checked to be UTF-8 above, so the encoded bytes are UTF-8 bytes.
     paths.sort_unstable_by(|left, right| {
-        left.relative_path
-            .as_os_str()
+        left.as_os_str()
             .as_encoded_bytes()
-            .cmp(right.relative_path.as_os_str().as_encoded_bytes())
+            .cmp(right.as_os_str().as_encoded_bytes())
     });
     if paths.len() > MAX_JDK_JMOD_FILES {
         return Err(format!(
@@ -3011,9 +3452,8 @@ impl std::fmt::Display for JdkVersion {
 /// A JDK home's `release` file: the version it declares, and the exact bytes
 /// that declared it.
 ///
-/// Those bytes are the JDK-level half of the read-free JMOD set identity
-/// ([`jdk_jmod_set_source_identity`]). The discovery reads the file anyway to
-/// learn the version, so identity costs no additional read.
+/// Those bytes feed the JDK-level part of [`jdk_jmod_set_source_identity`]
+/// alongside the `release` file's strong change identity.
 struct JdkRelease {
     version: JdkVersion,
     bytes: Vec<u8>,
@@ -3039,12 +3479,14 @@ fn read_jdk_release(
         return Err("JDK release file is not a bounded regular file".to_owned());
     }
     let mut release_bytes = Vec::with_capacity(metadata.len() as usize);
-    File::open(&release_path)
-        .and_then(|file| {
-            file.take(MAX_RELEASE_BYTES.saturating_add(1))
-                .read_to_end(&mut release_bytes)
-        })
-        .map_err(|error| format!("could not read JDK release file: {error}"))?;
+    let read = File::open(&release_path).and_then(|file| {
+        file.take(MAX_RELEASE_BYTES.saturating_add(1))
+            .read_to_end(&mut release_bytes)
+    });
+    if let Err(error) = read {
+        push_unreadable_probe(probes, release_path, ExternalProbeOperation::File);
+        return Err(format!("could not read JDK release file: {error}"));
+    }
     if release_bytes.len() as u64 > MAX_RELEASE_BYTES {
         return Err("JDK release file grew beyond the bounded read limit".to_owned());
     }
@@ -3131,68 +3573,140 @@ fn jdk_source_zip_identity(path: &Path) -> Option<ArtifactSourceIdentity> {
 fn resolved_jdk_jmod_dependency(
     release: &JdkRelease,
     home: PathBuf,
-    jmods: Vec<JdkJmodFile>,
+    jmods: Vec<PathBuf>,
+    states: &mut Vec<(PathBuf, Option<JmodSetIdentity>)>,
 ) -> ResolvedDependency {
     let mut dependency = resolved_jdk_dependency(release.version.clone(), None);
-    dependency.artifacts = vec![jdk_jmod_set_artifact(release, &home, &jmods)];
+    dependency.artifacts = vec![jdk_jmod_set_artifact(release, &home, jmods, states)];
     dependency
 }
 
 /// The `JdkJmodSet` artifact of one JDK home, carrying the read-free identity
-/// of the selected archives when the discovery could derive one.
-///
-/// The identity only decides whether a later process looks in the catalog
-/// before reading; a JDK with no derivable identity (an archive without a
-/// modification time) produces exactly the artifact it produced before.
+/// of the selected archives when every input file reports a strong, non-racy
+/// change identity. The identity is appended to `states` whether racy or not.
 fn jdk_jmod_set_artifact(
     release: &JdkRelease,
     home: &Path,
-    jmods: &[JdkJmodFile],
+    jmods: Vec<PathBuf>,
+    states: &mut Vec<(PathBuf, Option<JmodSetIdentity>)>,
 ) -> ResolvedDependencyArtifact {
+    let identity = jdk_jmod_set_identity(home, &release.bytes, &jmods);
+    states.push((home.to_path_buf(), identity.clone()));
     let artifact = ResolvedDependencyArtifact::source_set(
         DependencyArtifactRole::Binary,
         ExternalArtifactKind::JdkJmodSet,
         home.to_path_buf(),
-        jmods
-            .iter()
-            .map(|jmod| jmod.relative_path.clone())
-            .collect(),
+        jmods,
     );
-    match jdk_jmod_set_source_identity(&release.bytes, jmods) {
-        Some(identity) => artifact.with_source_identity(identity),
-        None => artifact,
+    match identity {
+        Some(JmodSetIdentity {
+            identity,
+            racy: false,
+        }) => artifact.with_source_identity(identity),
+        _ => artifact,
     }
 }
 
-/// Derive the read-free identity of one JDK's selected JMOD set from the
-/// `release` bytes and each archive's relative path, length, and modification
-/// time.
+/// Derive the read-free identity of an unpinned JDK's selected JMOD set from
+/// the `release` file's bytes and strong change identity and each archive's
+/// relative path, canonical path, and strong change identity.
 ///
-/// This is the same stand-in for artifact bytes the external declaration index
-/// already uses ([`push_artifact_file_evidence`]): cheap filesystem metadata
-/// that changes whenever the installed JDK changes. It never decides what a
-/// production contains, so a false match would only cost a lookup; the exact
-/// read and its digests remain the authority for the pack's contents.
+/// A source-identity hit skips `read_exact_artifacts`, so every participating
+/// file must bind `(dev, ino, size, mtime_ns, ctime_ns)` through
+/// [`jvm_artifact_change_identity`]. Any missing, unreadable, non-regular, or
+/// weak-identity file returns `None`, falling back to an exact read.
+#[cfg(test)]
 fn jdk_jmod_set_source_identity(
+    home: &Path,
     release_bytes: &[u8],
-    jmods: &[JdkJmodFile],
+    jmods: &[PathBuf],
 ) -> Option<ArtifactSourceIdentity> {
+    jdk_jmod_set_identity(home, release_bytes, jmods)
+        .filter(|identity| !identity.racy)
+        .map(|identity| identity.identity)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The time JMOD set identities are taken at on this thread, in place of
+    /// the clock, so a test can place an observation on either side of the
+    /// racy cutoff.
+    pub(super) static JDK_IDENTITY_CLOCK: std::cell::Cell<Option<std::time::SystemTime>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn jdk_identity_clock() -> std::time::SystemTime {
+    #[cfg(test)]
+    if let Some(time) = JDK_IDENTITY_CLOCK.get() {
+        return time;
+    }
+    std::time::SystemTime::now()
+}
+
+/// A JMOD set's metadata identity, and whether any input was written within
+/// the timestamp granularity of the time it was taken.
+#[derive(Clone, Debug)]
+struct JmodSetIdentity {
+    identity: ArtifactSourceIdentity,
+    racy: bool,
+}
+
+/// [`jdk_jmod_set_source_identity`] before the racy filter: `None` only for a
+/// missing, unreadable, non-regular, replaced or weak-identity input.
+fn jdk_jmod_set_identity(
+    home: &Path,
+    release_bytes: &[u8],
+    jmods: &[PathBuf],
+) -> Option<JmodSetIdentity> {
     if jmods.is_empty() {
         return None;
     }
+    // A file rewritten within one timestamp tick of this observation can keep
+    // its whole stat tuple, so a racy identity binds nothing and gives no key.
+    // The clock is read before any input is observed, as `racy_at` requires.
+    let observed_at = jdk_identity_clock();
+    let racy = std::cell::Cell::new(false);
+    let strong = |path: &Path| {
+        let identity = jvm_artifact_change_identity(path).ok().flatten()?;
+        if identity.racy_at(
+            observed_at,
+            brokk_bifrost_core::content_digest::FILE_TIMESTAMP_GRANULARITY,
+        ) {
+            racy.set(true);
+        }
+        Some(identity)
+    };
+    // Exact source-set capture rejects symlink components, so the read-free
+    // key must too: every input must still be the selected path under the
+    // canonical home, or a link swapped in after discovery could borrow
+    // another JDK's identity.
+    // Discovery passes the canonical home, so a home that no longer
+    // canonicalizes to itself was replaced, for example by a symlink.
+    let home_canonical = home
+        .canonicalize()
+        .ok()
+        .filter(|canonical| canonical == home)?;
+    let selected = |relative_path: &Path| {
+        let canonical = home.join(relative_path).canonicalize().ok()?;
+        (canonical == home_canonical.join(relative_path)).then_some(canonical)
+    };
+    let release_canonical = selected(Path::new("release"))?;
+    let release_identity = strong(&release_canonical)?;
     let mut digest = LengthDelimitedDigest::new(JDK_JMOD_SET_SOURCE_IDENTITY_DOMAIN);
     digest.push(release_bytes);
+    digest.push(&release_identity.digest());
     digest.push(&(jmods.len() as u64).to_le_bytes());
-    for jmod in jmods {
-        digest.push(jmod.relative_path.as_os_str().as_encoded_bytes());
-        digest.push(&jmod.bytes.to_le_bytes());
-        let modified = jmod.modified?.duration_since(std::time::UNIX_EPOCH).ok()?;
-        digest.push(&modified.as_secs().to_le_bytes());
-        digest.push(&modified.subsec_nanos().to_le_bytes());
+    for relative_path in jmods {
+        let canonical = selected(relative_path)?;
+        let identity = strong(&canonical)?;
+        digest.push(relative_path.as_os_str().as_encoded_bytes());
+        digest.push(canonical.as_os_str().as_encoded_bytes());
+        digest.push(&identity.digest());
     }
-    Some(ArtifactSourceIdentity::from_digest(
-        digest.finish().to_string(),
-    ))
+    Some(JmodSetIdentity {
+        identity: ArtifactSourceIdentity::from_digest(digest.finish().to_string()),
+        racy: racy.get(),
+    })
 }
 
 impl DependencyPackAdapter for JvmDependencyPackAdapter {
@@ -4277,7 +4791,9 @@ fn push_artifact_file_evidence(
 #[allow(dead_code)] // Milestone 1 captures typed selection evidence for the later verifier.
 #[derive(Debug, Clone)]
 pub(super) enum ExternalSelectionFailure {
-    Discovery,
+    /// Discovery stopped early; the value is the dependency limit when that
+    /// limit is what stopped it.
+    Discovery(Option<usize>),
     /// Dependencies the selection could not make complete. Each gap's cause
     /// says whether it is fixed for unchanged inputs.
     DependencyGaps(Vec<JvmDependencyGap>),
@@ -4285,12 +4801,17 @@ pub(super) enum ExternalSelectionFailure {
     /// where the listing supplies them), and each could hide a manifest
     /// ([`super::dependency_discovery::omission_could_hide_manifest`]). The
     /// reader binds through it as a gap that is never replayable.
-    ListingOmitted {
-        paths: Vec<PathBuf>,
-    },
+    ListingOmitted { paths: Vec<PathBuf> },
     /// A workspace manifest discovery could not read in full.
     PartialManifest(PathBuf),
-    ArtifactRead(PathBuf),
+    /// A workspace pom that could not be read at all, so it may also hide a
+    /// platform override.
+    UnparsedPom(PathBuf),
+    /// The build visibly overrides the JDK platform and the selection has a
+    /// failure that may leave out what the override supplies.
+    PlatformOverride,
+    /// A selected artifact and the reader's diagnostic code.
+    ArtifactRead(PathBuf, String),
     /// A resolution probe failed for a reason other than absence, so
     /// restoring access could change what resolution selects.
     UnreadableProbe(PathBuf),
@@ -4303,11 +4824,13 @@ impl ExternalSelectionFailure {
     /// names it.
     pub(super) fn name(&self) -> &'static str {
         match self {
-            Self::Discovery => "discovery",
+            Self::Discovery(_) => "discovery",
             Self::DependencyGaps(_) => "dependency_gaps",
             Self::ListingOmitted { .. } => "listing_omitted",
             Self::PartialManifest(_) => "partial_manifest",
-            Self::ArtifactRead(_) => "artifact_read",
+            Self::UnparsedPom(_) => "unparsed_pom",
+            Self::PlatformOverride => "platform_override",
+            Self::ArtifactRead(..) => "artifact_read",
             Self::UnreadableProbe(_) => "unreadable_probe",
         }
     }
@@ -4328,27 +4851,48 @@ impl ExternalSelectionCompleteness {
         self.failures.is_empty()
     }
 
-    /// The gaps of a selection that is incomplete only for reasons a reader may
-    /// bind through: dependency gaps, and a listing omission that could hide a
-    /// manifest (carried as a gap no declared dependency owns). Any other
-    /// failure, or no failure, gives `None`.
-    pub(super) fn only_gaps(&self) -> Option<Vec<JvmDependencyGap>> {
-        if self.failures.is_empty() {
-            return None;
-        }
+    /// Every reason for incompleteness as a typed gap a reader binds through.
+    /// Positives are kept. A miss or a non-JDK hit carries the gaps, while a
+    /// `java.*` answer a JDK pack proves does not (#11759).
+    pub(super) fn gaps(&self) -> Vec<JvmDependencyGap> {
         let mut gaps = Vec::new();
         for failure in &self.failures {
-            match failure {
+            let cause = match failure {
                 ExternalSelectionFailure::DependencyGaps(items) => {
-                    gaps.extend(items.iter().cloned())
+                    gaps.extend(items.iter().cloned());
+                    continue;
                 }
                 ExternalSelectionFailure::ListingOmitted { paths } => {
-                    gaps.push(JvmDependencyGap::listing_omitted(paths.clone()))
+                    gaps.push(JvmDependencyGap::listing_omitted(paths.clone()));
+                    continue;
                 }
-                _ => return None,
-            }
+                ExternalSelectionFailure::Discovery(dependency_limit) => {
+                    JvmDependencyGapCause::DiscoveryIncomplete {
+                        dependency_limit: *dependency_limit,
+                    }
+                }
+                ExternalSelectionFailure::PartialManifest(path) => {
+                    JvmDependencyGapCause::PartialManifest(path.clone())
+                }
+                ExternalSelectionFailure::UnparsedPom(path) => {
+                    JvmDependencyGapCause::UnparsedPom(path.clone())
+                }
+                ExternalSelectionFailure::PlatformOverride => {
+                    JvmDependencyGapCause::PlatformOverride
+                }
+                ExternalSelectionFailure::ArtifactRead(path, code) => {
+                    JvmDependencyGapCause::ArtifactUnread {
+                        path: path.clone(),
+                        code: code.clone(),
+                    }
+                }
+                ExternalSelectionFailure::UnreadableProbe(path) => {
+                    JvmDependencyGapCause::UnreadableProbe(path.clone())
+                }
+            };
+            gaps.push(JvmDependencyGap::unattributed(cause));
         }
-        Some(gaps)
+        gaps
     }
 
     pub(super) fn record(&mut self, failure: ExternalSelectionFailure) {
@@ -4360,18 +4904,6 @@ impl ExternalSelectionCompleteness {
         &self.failures
     }
 
-    /// Whether the selection is incomplete only because a pack's fixed content
-    /// is partial. PartialCoverage is deterministic for unchanged inputs, unlike
-    /// a preparation failure, which may succeed on the next attempt.
-    pub(super) fn only_partial_coverage(&self) -> bool {
-        self.only_gaps().is_some_and(|gaps| {
-            !gaps.is_empty()
-                && gaps
-                    .iter()
-                    .all(|gap| gap.cause == JvmDependencyGapCause::PartialCoverage)
-        })
-    }
-
     /// Whether every reason for incompleteness is a gap that is fixed for
     /// unchanged inputs: a pack's partial coverage, a declared coordinate
     /// whose local artifact is absent.
@@ -4379,16 +4911,14 @@ impl ExternalSelectionCompleteness {
     /// attempt (an unreadable probe, a read, an omitted listing) or is not yet
     /// split by reason (#11252).
     pub(super) fn only_replayable_gaps(&self) -> bool {
-        self.only_gaps().is_some_and(|gaps| {
-            !gaps.is_empty()
-                && gaps.iter().all(|gap| {
-                    matches!(
-                        gap.cause,
-                        JvmDependencyGapCause::PartialCoverage
-                            | JvmDependencyGapCause::Unresolved(_)
-                    )
-                })
-        })
+        let gaps = self.gaps();
+        !gaps.is_empty()
+            && gaps.iter().all(|gap| {
+                matches!(
+                    gap.cause,
+                    JvmDependencyGapCause::PartialCoverage | JvmDependencyGapCause::Unresolved(_)
+                )
+            })
     }
 }
 
@@ -4704,6 +5234,8 @@ struct ResolutionTrace {
 struct DependencyDiscoveryTrace {
     coordinates: Vec<JvmMavenCoordinate>,
     partial_manifests: Vec<PathBuf>,
+    /// The poms among `partial_manifests` that could not be read at all.
+    unparsed_poms: Vec<PathBuf>,
     explicit_paths: Vec<PathBuf>,
     resolution: ResolutionTrace,
     /// Whether dependency discovery completed without the dependency limit,
@@ -4711,6 +5243,8 @@ struct DependencyDiscoveryTrace {
     /// suppressed dependency diagnostic. False until discovery reaches that
     /// point, so a cancelled discovery leaves it incomplete.
     dependencies_discovered: bool,
+    /// The limit that stopped discovery, when one did.
+    dependency_limit: Option<usize>,
     unresolved_coordinates: Vec<String>,
 }
 
@@ -4792,13 +5326,6 @@ impl ExternalInventorySelection {
         }
     }
     #[cfg(test)]
-    pub(super) fn with_discovery_failure_for_catalog_reader_test(mut self) -> Self {
-        self.completeness
-            .record(ExternalSelectionFailure::Discovery);
-        self
-    }
-
-    #[cfg(test)]
     pub(super) fn with_generated_key_for_catalog_reader_test(
         mut self,
         key: brokk_bifrost_semantic::analyzer::semantic_model::catalog::GeneratedProductionKey,
@@ -4818,7 +5345,7 @@ verified_raw_artifacts: Vec::new(),
         ));
         self
     }
-    // Failed dependencies expect no membership. Omitting the Dependency entry also
+    // Failed and unread dependencies expect no membership. Omitting the Dependency entry also
     // prevents the pinned reader from expanding it to an older installed provider.
     pub(super) fn catalog_expectations(
         &self,
@@ -4831,6 +5358,12 @@ verified_raw_artifacts: Vec::new(),
                     .preparation_failures
                     .iter()
                     .any(|failure| failure.dependency == *dependency)
+                    && !dependency.artifacts.iter().any(|artifact| {
+                        self.completeness.failures.iter().any(|failure| {
+                            matches!(failure, ExternalSelectionFailure::ArtifactRead(path, _)
+                                if path == artifact.path())
+                        })
+                    })
             })
             .map(|(dependency, _, key)| ExpectedCatalogEntry::Dependency {
                 adapter: std::sync::Arc::new(JvmDependencyPackAdapter),
@@ -4928,14 +5461,30 @@ verified_raw_artifacts: Vec::new(),
                 codec::text(hash, "failure", "listing_omitted");
                 codec::sorted_paths(hash, "paths", paths);
             }
-            ExternalSelectionFailure::Discovery => codec::text(hash, "failure", "discovery"),
+            ExternalSelectionFailure::Discovery(dependency_limit) => {
+                codec::text(hash, "failure", "discovery");
+                hash.field(
+                    "dependency_limit",
+                    &dependency_limit
+                        .map_or(u64::MAX, |limit| limit as u64)
+                        .to_le_bytes(),
+                );
+            }
             ExternalSelectionFailure::PartialManifest(path) => {
                 codec::text(hash, "failure", "partial_manifest");
                 codec::path(hash, "path", path);
             }
-            ExternalSelectionFailure::ArtifactRead(path) => {
+            ExternalSelectionFailure::UnparsedPom(path) => {
+                codec::text(hash, "failure", "unparsed_pom");
+                codec::path(hash, "path", path);
+            }
+            ExternalSelectionFailure::PlatformOverride => {
+                codec::text(hash, "failure", "platform_override");
+            }
+            ExternalSelectionFailure::ArtifactRead(path, code) => {
                 codec::text(hash, "failure", "artifact_read");
                 codec::path(hash, "path", path);
+                codec::text(hash, "code", code);
             }
             ExternalSelectionFailure::UnreadableProbe(path) => {
                 codec::text(hash, "failure", "unreadable_probe");
@@ -5030,6 +5579,7 @@ impl SelectedJdk {
                     {
                         return ExpectedCatalogEntry::SourceIdentity {
                             producer: producer.clone(),
+                            schema_version: adapter.production_schema_version(),
                             source_identity: dependency_source_identity(
                                 &adapter, dependency, &limits,
                             )
@@ -5059,14 +5609,42 @@ impl SelectedJdk {
     /// (see `verify_jdk`), so a certified answer never equals an uncertified
     /// one over the same selection.
     pub(super) fn answer_digest(&self, complete: bool, certified: bool) -> [u8; 32] {
-        self.answer_digest_in(codec::JDK_ANSWER_DOMAIN, complete, certified)
+        Self::answer_digest_for_parts(&self.inputs, &self.dependencies, complete, certified)
     }
 
-    fn answer_digest_in(&self, domain: &[u8], complete: bool, certified: bool) -> [u8; 32] {
-        let Self {
+    pub(super) fn answer_digest_for_parts(
+        inputs: &JdkInputsConsumed,
+        dependencies: &[ResolvedDependency],
+        complete: bool,
+        certified: bool,
+    ) -> [u8; 32] {
+        Self::answer_digest_parts_in(
             inputs,
             dependencies,
-        } = self;
+            codec::JDK_ANSWER_DOMAIN,
+            complete,
+            certified,
+        )
+    }
+
+    #[cfg(test)]
+    fn answer_digest_in(&self, domain: &[u8], complete: bool, certified: bool) -> [u8; 32] {
+        Self::answer_digest_parts_in(
+            &self.inputs,
+            &self.dependencies,
+            domain,
+            complete,
+            certified,
+        )
+    }
+
+    fn answer_digest_parts_in(
+        inputs: &JdkInputsConsumed,
+        dependencies: &[ResolvedDependency],
+        domain: &[u8],
+        complete: bool,
+        certified: bool,
+    ) -> [u8; 32] {
         let mut hash = CanonicalHasher::new(domain);
         codec::flag(&mut hash, "complete", complete);
         codec::flag(&mut hash, "certified", certified);
@@ -5294,7 +5872,21 @@ impl JvmExternalDeclarationIndex {
             None,
             Some(&mut trace),
         );
-        Self::select_from_discovery(config, discovery, trace, visit)
+        let mut selection = Self::select_from_discovery(config, discovery, trace, visit)?;
+        // An unresolved coordinate is the existing dependency-scoped contract.
+        // Any other failure under a visible override may hide the jar that
+        // replaces a `java.*` type, so no JDK answer is proven through it.
+        if config.dependency_discovery.mode != JvmDependencyDiscoveryMode::Disabled
+            && !selection.completeness.is_complete()
+            && !selection.completeness.only_replayable_gaps()
+            && super::dependency_discovery::maven_platform_override(inputs)
+                == super::dependency_discovery::MavenPlatformOverride::Visible
+        {
+            selection
+                .completeness
+                .record(ExternalSelectionFailure::PlatformOverride);
+        }
+        Ok(selection)
     }
 
     /// The selection the dependencies a recorded tree part declared produce in
@@ -5328,6 +5920,7 @@ impl JvmExternalDeclarationIndex {
         let DependencyDiscoveryTrace {
             coordinates,
             partial_manifests,
+            unparsed_poms,
             explicit_paths,
             resolution:
                 ResolutionTrace {
@@ -5335,6 +5928,7 @@ impl JvmExternalDeclarationIndex {
                     coordinate_steps,
                 },
             dependencies_discovered,
+            dependency_limit,
             unresolved_coordinates,
         } = trace;
         let mut inputs = ExternalInputsConsumed {
@@ -5351,7 +5945,7 @@ impl JvmExternalDeclarationIndex {
         };
         let mut completeness = ExternalSelectionCompleteness::default();
         if !dependencies_discovered {
-            completeness.record(ExternalSelectionFailure::Discovery);
+            completeness.record(ExternalSelectionFailure::Discovery(dependency_limit));
         }
         if !unresolved_coordinates.is_empty() {
             // The absences each unresolved coordinate's lookup observed. Probes
@@ -5384,7 +5978,11 @@ impl JvmExternalDeclarationIndex {
             ));
         }
         for manifest in &inputs.partial_manifests {
-            completeness.record(ExternalSelectionFailure::PartialManifest(manifest.clone()));
+            completeness.record(if unparsed_poms.contains(manifest) {
+                ExternalSelectionFailure::UnparsedPom(manifest.clone())
+            } else {
+                ExternalSelectionFailure::PartialManifest(manifest.clone())
+            });
         }
         for probe in &inputs.resolution_steps {
             if matches!(probe.outcome, ExternalProbeOutcome::Unreadable) {
@@ -5434,8 +6032,8 @@ impl JvmExternalDeclarationIndex {
                             exact,
                         })?;
                     }
-                    Err(_) => {
-                        completeness.record(ExternalSelectionFailure::ArtifactRead(path.to_path_buf()));
+                    Err(diagnostic) => {
+                        completeness.record(ExternalSelectionFailure::ArtifactRead(path.to_path_buf(), diagnostic.code));
                     }
                 }
             }
@@ -5703,7 +6301,7 @@ impl JvmExternalDeclarationIndex {
         self.types_by_fqn.is_empty()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn production_diagnostics(&self) -> &[IndexGap] {
         &self.production_diagnostics
     }
@@ -6955,6 +7553,8 @@ impl ExplicitImportHit {
 /// the same cost the other seven languages already pay for their overlay-backed
 /// boundary evidence.
 pub(crate) struct JvmExternalDeclarations<'a> {
+    inputs: Option<Arc<dyn QueryContentInputs>>,
+    model_input: Option<brokk_bifrost_analysis::analyzer::ReadKey>,
     artifacts:
         brokk_bifrost_analysis::analyzer::common::IndexOwner<'a, JvmExternalDeclarationIndex>,
     packs: Option<
@@ -6975,7 +7575,7 @@ pub(crate) struct JvmExternalDeclarations<'a> {
 pub(crate) enum LazyExternal<'a> {
     Ready(&'a JvmExternalDeclarations<'a>),
     Deferred {
-        cell: std::cell::OnceCell<JvmExternalDeclarations<'a>>,
+        cell: std::cell::OnceCell<Box<JvmExternalDeclarations<'a>>>,
         build: Box<dyn Fn() -> JvmExternalDeclarations<'a> + 'a>,
     },
 }
@@ -6991,7 +7591,7 @@ impl<'a> LazyExternal<'a> {
     pub(crate) fn get(&self) -> &JvmExternalDeclarations<'a> {
         match self {
             Self::Ready(external) => external,
-            Self::Deferred { cell, build } => cell.get_or_init(build),
+            Self::Deferred { cell, build } => cell.get_or_init(|| Box::new(build())).as_ref(),
         }
     }
 }
@@ -7007,11 +7607,26 @@ impl<'a> JvmExternalDeclarations<'a> {
     ) -> Self {
         Self {
             artifacts: artifacts.into(),
+            inputs: None,
+            model_input: None,
             packs,
             selected_jdk_artifact_sha256: None,
             #[cfg(any(test, feature = "test-support"))]
             active_models: None,
         }
+    }
+
+    pub(crate) fn acquired(
+        acquisition: super::authority::JvmExternalAcquisition,
+        models: ConsumedJvmModels,
+    ) -> Self {
+        let model_input = models.input_key().cloned();
+        let mut surface = Self::new(acquisition.index, models.packs);
+        if model_input.is_some() {
+            surface.inputs = acquisition.inputs;
+            surface.model_input = model_input;
+        }
+        surface
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -7482,7 +8097,9 @@ impl<'a> JvmExternalDeclarations<'a> {
     /// be exact: a miss, an ambiguity, or a hit some interpretation that takes
     /// precedence over it could not decide.
     fn record_dependency_gaps(&self, recorder: &QueryGapRecorder<'_>) {
-        recorder.all(&self.artifacts);
+        recorder
+            .with_inputs(self.inputs.as_ref(), self.model_input.as_ref())
+            .all(&self.artifacts);
         self.record_overlay_gaps(recorder, None);
     }
 
@@ -7498,11 +8115,15 @@ impl<'a> JvmExternalDeclarations<'a> {
     /// declaration of a name it declares. Gaps no declared dependency owns
     /// are recorded for every hit.
     fn record_hit_gaps(&self, recorder: &QueryGapRecorder<'_>, provider: &JvmExternalType) {
-        recorder.non_dependency(&self.artifacts);
+        recorder
+            .with_inputs(self.inputs.as_ref(), self.model_input.as_ref())
+            .non_dependency(&self.artifacts);
         if provider.is_unshadowable_jdk() && !self.override_possible() {
             return;
         }
-        recorder.dependency(&self.artifacts);
+        recorder
+            .with_inputs(self.inputs.as_ref(), self.model_input.as_ref())
+            .dependency(&self.artifacts);
         let provider_pack = match &provider.source {
             JvmExternalDeclarationSource::SemanticPack { pack_id, .. } => Some(pack_id.as_str()),
             _ => None,
@@ -7535,22 +8156,33 @@ impl<'a> JvmExternalDeclarations<'a> {
             {
                 continue;
             }
-            let gap = IndexGap::from_discovery(DependencyPackDiagnostic {
-                severity: DependencyPackDiagnosticSeverity::Error,
-                code: super::producer_codes::JVM_DEPENDENCY_UNRESOLVED
-                    .code
-                    .to_owned(),
-                dependency_id: Some(coordinate.dependency_id.clone()),
-                location: None,
-                message: coordinate.message(),
-            });
-            recorder.record_gap(&gap);
+            let gap = IndexGap::from_discovery(DependencyPackDiagnostic::new(
+                DependencyPackDiagnosticFields {
+                    severity: DependencyPackDiagnosticSeverity::Error,
+                    code: super::producer_codes::JVM_DEPENDENCY_UNRESOLVED
+                        .code
+                        .to_owned(),
+                    dependency_id: Some(coordinate.dependency_id.clone()),
+                    location: None,
+                    message: coordinate.message(),
+                },
+            ));
+            // Decide ownership while the overlay cause is still typed: other
+            // causes flatten to this same diagnostic code but are not stable
+            // content. Both miss and hit paths bind the facade's consumed
+            // Models authority and registered acquisition, never a fresh read.
+            if coordinate.cause == JvmDependencyGapCause::PartialCoverage {
+                recorder
+                    .with_inputs(self.inputs.as_ref(), self.model_input.as_ref())
+                    .record_gap(&gap);
+            } else {
+                recorder.record_gap(&gap);
+            }
         }
-        // JvmExternalGaps remains the retained index's set. A selection with a
-        // preparation failure refuses reuse. PartialCoverage gaps are a pack's
-        // fixed content, so they cannot go stale: the active model set digest
-        // (`ReadKey::Models`) covers each shard's completeness, and an outcome
-        // that recorded one of these gaps is incomplete and recomputed.
+        // JvmExternalGaps remains the retained index's set. Partial coverage is
+        // fixed pack content, covered by the consumed Models key. Missing model
+        // authority or acquisition inputs leaves the completion unowned; their
+        // later replacement or eviction refuses replay through the same owner.
     }
 
     /// Whether the surface carries no gap at all: no recorded production
@@ -7841,7 +8473,9 @@ impl<'a> JvmExternalDeclarations<'a> {
         );
         match self.accessible_declaration(import_path, access_package) {
             Some(external_type) if external_type.is_unshadowable_jdk() => {
-                recorder.non_dependency(&self.artifacts);
+                recorder
+                    .with_inputs(self.inputs.as_ref(), self.model_input.as_ref())
+                    .non_dependency(&self.artifacts);
                 Some(ExplicitImportHit::Unshadowed(UnshadowedJdkOwner {
                     owner: external_type,
                 }))
@@ -7900,7 +8534,9 @@ impl<'a> JvmExternalDeclarations<'a> {
         member_name: &str,
         access_package: &str,
     ) -> Option<JvmExternalMember> {
-        recorder.non_dependency(&self.artifacts);
+        recorder
+            .with_inputs(self.inputs.as_ref(), self.model_input.as_ref())
+            .non_dependency(&self.artifacts);
         let (found, path) = self.pack_member(&owner.owner, member_name);
         let found = found.and_then(|member| member.accessible_from_package(access_package));
         // A JDK pack that is itself partial proves neither a miss, an overload
@@ -7944,7 +8580,9 @@ impl<'a> JvmExternalDeclarations<'a> {
                 if declaration.is_unshadowable_jdk()
                     && witness.is_some_and(|witness| witness.owner == *declaration) =>
             {
-                recorder.non_dependency(&self.artifacts);
+                recorder
+                    .with_inputs(self.inputs.as_ref(), self.model_input.as_ref())
+                    .non_dependency(&self.artifacts);
             }
             Some(declaration) => self.record_hit_gaps(recorder, declaration),
             // The name is absolute, so its lookup is the whole outcome: a
@@ -11599,7 +12237,7 @@ fn discover_and_pin_jdk_with_path(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     #[test]
     #[cfg(unix)]
     #[brokk_bifrost_test_macros::hardwon(
@@ -12517,7 +13155,8 @@ verified_raw_artifacts: Vec::new(),
                 s.artifacts[0].provider_id = "q".into()
             }),
             ("completeness.open", |s| {
-                s.completeness.record(ExternalSelectionFailure::Discovery)
+                s.completeness
+                    .record(ExternalSelectionFailure::Discovery(None))
             }),
             ("completeness.unresolved", |s| {
                 s.completeness
@@ -12557,15 +13196,17 @@ verified_raw_artifacts: Vec::new(),
             }),
             ("completeness.read", |s| {
                 s.completeness
-                    .record(ExternalSelectionFailure::ArtifactRead(PathBuf::from(
-                        "x.jar",
-                    )))
+                    .record(ExternalSelectionFailure::ArtifactRead(
+                        PathBuf::from("x.jar"),
+                        "code".to_owned(),
+                    ))
             }),
             ("completeness.read.path", |s| {
                 s.completeness
-                    .record(ExternalSelectionFailure::ArtifactRead(PathBuf::from(
-                        "y.jar",
-                    )))
+                    .record(ExternalSelectionFailure::ArtifactRead(
+                        PathBuf::from("y.jar"),
+                        "code".to_owned(),
+                    ))
             }),
             ("completeness.partial", |s| {
                 s.completeness
@@ -12583,9 +13224,10 @@ verified_raw_artifacts: Vec::new(),
             // the selection met them is part of the answer.
             ("completeness.read_then_partial", |s| {
                 s.completeness
-                    .record(ExternalSelectionFailure::ArtifactRead(PathBuf::from(
-                        "x.jar",
-                    )));
+                    .record(ExternalSelectionFailure::ArtifactRead(
+                        PathBuf::from("x.jar"),
+                        "code".to_owned(),
+                    ));
                 s.completeness
                     .record(ExternalSelectionFailure::PartialManifest(PathBuf::from(
                         "x.jar",
@@ -12597,9 +13239,10 @@ verified_raw_artifacts: Vec::new(),
                         "x.jar",
                     )));
                 s.completeness
-                    .record(ExternalSelectionFailure::ArtifactRead(PathBuf::from(
-                        "x.jar",
-                    )));
+                    .record(ExternalSelectionFailure::ArtifactRead(
+                        PathBuf::from("x.jar"),
+                        "code".to_owned(),
+                    ));
             }),
             ("inputs.explicit_paths", |s| s.inputs.explicit_paths.clear()),
             ("inputs.repository_roots.order", |s| {
@@ -12669,6 +13312,71 @@ verified_raw_artifacts: Vec::new(),
         }
     }
 
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#11759: an unreadable pom counted as no platform override, which would keep a JDK proof it may invalidate"
+    )]
+    fn unreadable_pom_leaves_platform_override_unknown() {
+        use super::super::dependency_discovery::{
+            MavenPlatformOverride, manifest_scope, maven_platform_override,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let override_of = |pom: &str| {
+            std::fs::write(root.path().join("pom.xml"), pom).unwrap();
+            let project =
+                brokk_bifrost_core::analyzer::project::FilesystemProject::new(root.path()).unwrap();
+            maven_platform_override(&manifest_scope(&project, &JvmAnalyzerConfig::default()))
+        };
+        assert_eq!(
+            override_of("<project><artifactId>a</artifactId></project>"),
+            MavenPlatformOverride::NotVisible
+        );
+        assert_eq!(
+            override_of("<project><broken>"),
+            MavenPlatformOverride::Unknown
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#11759: an unread artifact kept an expected catalog row, so binding through it still refused the JVM family"
+    )]
+    fn unread_artifact_expects_no_catalog_row() {
+        let root = tempfile::tempdir().unwrap();
+        let jar = root.path().join("lib.jar");
+        zip::ZipWriter::new(std::fs::File::create(&jar).unwrap())
+            .finish()
+            .unwrap();
+        let project =
+            brokk_bifrost_core::analyzer::project::FilesystemProject::new(root.path()).unwrap();
+        let config = JvmAnalyzerConfig {
+            external_dependencies: JvmExternalDependencies {
+                artifact_paths: vec![JvmExternalArtifact {
+                    artifact_path: jar,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut selection = JvmExternalDeclarationIndex::select_external_inventory(
+            &config,
+            &project,
+            &super::super::dependency_discovery::manifest_scope(&project, &config),
+            |_| Ok::<_, std::convert::Infallible>(()),
+        )
+        .unwrap();
+        assert_eq!(selection.catalog_expectations().len(), 1);
+        let path = selection.artifacts[0].path.clone();
+        selection
+            .completeness
+            .record(ExternalSelectionFailure::ArtifactRead(
+                path,
+                "code".to_owned(),
+            ));
+        assert!(selection.catalog_expectations().is_empty());
+    }
+
     /// The replay contract of an incomplete selection, by failure. Only a
     /// pack's partial coverage and an unresolved coordinate are fixed for
     /// unchanged inputs; every other failure may clear on the next attempt, or
@@ -12697,7 +13405,7 @@ verified_raw_artifacts: Vec::new(),
         let cases: Vec<Case> = vec![
             (
                 "discovery",
-                vec![ExternalSelectionFailure::Discovery],
+                vec![ExternalSelectionFailure::Discovery(None)],
                 false,
             ),
             (
@@ -12762,8 +13470,21 @@ verified_raw_artifacts: Vec::new(),
                 false,
             ),
             (
+                "unparsed pom",
+                vec![ExternalSelectionFailure::UnparsedPom("pom.xml".into())],
+                false,
+            ),
+            (
+                "platform override",
+                vec![ExternalSelectionFailure::PlatformOverride],
+                false,
+            ),
+            (
                 "artifact read",
-                vec![ExternalSelectionFailure::ArtifactRead("a.jar".into())],
+                vec![ExternalSelectionFailure::ArtifactRead(
+                    "a.jar".into(),
+                    "code".to_owned(),
+                )],
                 false,
             ),
             ("unreadable probe", vec![unreadable()], false),
@@ -12813,6 +13534,8 @@ verified_raw_artifacts: Vec::new(),
                 "discovery",
                 "listing_omitted",
                 "partial_manifest",
+                "platform_override",
+                "unparsed_pom",
                 "unreadable_probe",
             ],
             "every failure variant appears in the table"
@@ -13237,6 +13960,7 @@ verified_raw_artifacts: Vec::new(),
             )
             .expect("register declarations");
         let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
@@ -13651,15 +14375,77 @@ verified_raw_artifacts: Vec::new(),
     }
 
     fn missing_dependency_gap(coordinate: &str) -> IndexGap {
-        IndexGap::from_discovery(DependencyPackDiagnostic {
-            severity: DependencyPackDiagnosticSeverity::Error,
-            code: super::super::producer_codes::JVM_DEPENDENCY_UNRESOLVED
-                .code
-                .to_owned(),
-            dependency_id: Some(coordinate.to_owned()),
-            location: None,
-            message: "the artifact is not in any configured repository".to_owned(),
-        })
+        IndexGap::from_discovery(DependencyPackDiagnostic::new(
+            DependencyPackDiagnosticFields {
+                severity: DependencyPackDiagnosticSeverity::Error,
+                code: super::super::producer_codes::JVM_DEPENDENCY_UNRESOLVED
+                    .code
+                    .to_owned(),
+                dependency_id: Some(coordinate.to_owned()),
+                location: None,
+                message: "the artifact is not in any configured repository".to_owned(),
+            },
+        ))
+    }
+
+    #[test]
+    #[hardwon(
+        "#10470: owned dependency completion identity must retain typed provenance without checkout roots or prose"
+    )]
+    fn owned_dependency_gap_key_is_portable_and_keeps_coordinate_and_lookup() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        let first = ProjectFile::new(left.path().to_path_buf(), Path::new("src/Leak.java"));
+        let second = ProjectFile::new(right.path().to_path_buf(), Path::new("src/Leak.java"));
+        let lookup = LookupContext {
+            file: &first,
+            span: (69, 75),
+            name: LookupName::Text("Helper"),
+            tier: "same-package",
+        };
+        let gap = missing_dependency_gap("org.example:staged:1.0");
+        let key = JvmOwnedQueryGap::lookup_key(&gap, lookup).unwrap();
+        assert_eq!(
+            Some(key),
+            JvmOwnedQueryGap::lookup_key(
+                &gap,
+                LookupContext {
+                    file: &second,
+                    ..lookup
+                }
+            )
+        );
+        let mut prose = gap.clone();
+        prose.diagnostic.message = "different presentation".into();
+        assert_eq!(Some(key), JvmOwnedQueryGap::lookup_key(&prose, lookup));
+        assert_ne!(
+            Some(key),
+            JvmOwnedQueryGap::lookup_key(&missing_dependency_gap("org.example:other:1.0"), lookup)
+        );
+        for changed in [
+            LookupContext {
+                span: (70, 76),
+                ..lookup
+            },
+            LookupContext {
+                name: LookupName::Text("Other"),
+                ..lookup
+            },
+            LookupContext {
+                tier: "on-demand",
+                ..lookup
+            },
+        ] {
+            assert_ne!(Some(key), JvmOwnedQueryGap::lookup_key(&gap, changed));
+        }
+        let mut unsupported = gap.clone();
+        unsupported.diagnostic.code = super::super::producer_codes::JVM_INDEX_CAPPED_ENTRIES
+            .code
+            .into();
+        assert_eq!(None, JvmOwnedQueryGap::lookup_key(&unsupported, lookup));
+        let mut unattributed = gap;
+        unattributed.dependency_id = None;
+        assert_eq!(None, JvmOwnedQueryGap::lookup_key(&unattributed, lookup));
     }
 
     /// Two indexes with the same types and different missing sets must have
@@ -14740,16 +15526,203 @@ verified_raw_artifacts: Vec::new(),
 
     /// Activate `types` as a test-only JDK declaration pack and read it through
     /// a surface whose artifact half is `artifacts`.
-    fn surface_over_model_types<'a>(
-        artifacts: &'a JvmExternalDeclarationIndex,
+    #[test]
+    #[hardwon(
+        "#10470: model authority was fixed to the first artifact fill instead of its actual consuming surface"
+    )]
+    fn surface_model_proof_tracks_canonical_publication_without_rebuilding_artifacts() {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::{
+            SemanticModelRuntimeOutcome, acquire_eager_semantic_models_for_test,
+        };
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, capture_query_reads};
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Java)
+            .file("App.java", "class App {}")
+            .file("pom.xml", "<project/>")
+            .build();
+        let mut config = brokk_bifrost_analysis::analyzer::AnalyzerConfig::default();
+        config.jvm.standard_library_discovery.discover_java_home = false;
+        let workspace = project.workspace_analyzer(config);
+        let java =
+            resolve_analyzer::<crate::analyzer::java::JavaAnalyzer>(workspace.analyzer()).unwrap();
+        let initial = {
+            let _scope = AnalyzerQueryScope::new(workspace.analyzer());
+            java.external_declaration_acquisition()
+        };
+        let witness = initial.inputs.expect("real registered artifact witness");
+        let mut original_key = None;
+        let mut original_snapshot: Option<
+            Arc<brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot>,
+        > = None;
+        for changed in [false, false, true] {
+            let mut types = jdk_model_types();
+            if changed {
+                types.push(model_type("java.lang.ProofChanged", &[], &[]));
+            }
+            let (catalog, request) = model_types_activation_fixture(types);
+            let outcome = acquire_eager_semantic_models_for_test(
+                workspace.analyzer(),
+                &catalog,
+                &request,
+                &CancellationToken::default(),
+            );
+            let SemanticModelRuntimeOutcome::Ready { snapshot, .. } = outcome else {
+                panic!("actual model activation must publish: {outcome:?}");
+            };
+            let _request = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+                workspace.analyzer(),
+                Some(Arc::clone(&snapshot)),
+            );
+            let (supplied, supplied_reads) = capture_query_reads(workspace.analyzer(), || {
+                ConsumedJvmModels::from_snapshot(workspace.analyzer(), &snapshot).unwrap()
+            });
+            let supplied_key = supplied
+                .input_key()
+                .expect("actual coherent supplied snapshot");
+            assert!(supplied_reads.keys().contains(supplied_key));
+            assert!(model_input_current(workspace.analyzer(), supplied_key));
+            if let Some(old_snapshot) = &original_snapshot {
+                let stale =
+                    ConsumedJvmModels::from_snapshot(workspace.analyzer(), old_snapshot).unwrap();
+                assert_eq!(
+                    model_input_current(workspace.analyzer(), stale.input_key().unwrap()),
+                    !changed
+                );
+            } else {
+                original_snapshot = Some(Arc::clone(&snapshot));
+            }
+            let (models, reads) = capture_query_reads(workspace.analyzer(), || {
+                ConsumedJvmModels::read(workspace.analyzer())
+            });
+            let key = models
+                .input_key()
+                .expect("actual published surface input")
+                .clone();
+            assert!(
+                reads.keys().contains(&key),
+                "original canonical reader evidence: {:?}",
+                reads.keys()
+            );
+            assert!(model_input_current(workspace.analyzer(), &key));
+            if let Some(original) = &original_key {
+                assert_eq!(
+                    model_input_current(workspace.analyzer(), original),
+                    !changed
+                );
+            } else {
+                original_key = Some(key);
+            }
+            let acquired = java.external_declaration_acquisition();
+            assert!(Arc::ptr_eq(&initial.index, &acquired.index));
+            assert!(Arc::ptr_eq(&witness, acquired.inputs.as_ref().unwrap()));
+            assert!(witness.current(workspace.analyzer()));
+            let surface = JvmExternalDeclarations::acquired(acquired, models);
+            assert!(surface.inputs.is_some());
+            let _mismatch =
+                AnalyzerQueryScope::with_semantic_model_overlay(workspace.analyzer(), None);
+            assert!(!model_input_current(
+                workspace.analyzer(),
+                surface.model_input.as_ref().unwrap()
+            ));
+            assert!(
+                witness.current(workspace.analyzer()),
+                "artifact registration remains model independent"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#10470: deferred external work lost or duplicated an eagerly consumed Pending model cause"
+    )]
+    fn consumed_pending_model_read_keeps_source_early_hit_and_deferred_effects_once() {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::SemanticModelOverlayRead;
+        use brokk_bifrost_analysis::analyzer::{
+            AnalyzerQueryScope, QueryReadIncomplete, capture_query_reads,
+        };
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Java)
+            .file("Local.java", "class Local {}")
+            .build();
+        let mut config = brokk_bifrost_analysis::analyzer::AnalyzerConfig::default();
+        config.jvm.standard_library_discovery.discover_java_home = false;
+        let workspace = project.workspace_analyzer(config);
+        let analyzer =
+            resolve_analyzer::<crate::analyzer::java::JavaAnalyzer>(workspace.analyzer()).unwrap();
+        assert!(!analyzer.external_index.is_built());
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+        let (_, reads) = capture_query_reads(workspace.analyzer(), || {
+            let models = ConsumedJvmModels::consume(
+                workspace.analyzer(),
+                SemanticModelOverlayRead::Pending(QueryReadIncomplete::SemanticModelsPending),
+            );
+            assert!(models.input_key().is_none());
+            let before = scope.read_completion();
+            assert!(
+                before.is_err(),
+                "source-only return must retain original Pending"
+            );
+            assert!(matches!(
+                analyzer.resolve_type_name_with_external(
+                    scope.token(),
+                    models.clone(),
+                    &project.file("Local.java"),
+                    "Local",
+                ),
+                Some(crate::analyzer::java::imports::JavaTypeResolution::Source(
+                    _
+                ))
+            ));
+            assert!(
+                !analyzer.external_index.is_built(),
+                "source hit must keep artifact work lazy"
+            );
+            assert_eq!(
+                scope.captured_read_incompleteness(),
+                vec![QueryReadIncomplete::SemanticModelsPending]
+            );
+            let artifacts = JvmExternalDeclarationIndex::default();
+            let deferred = LazyExternal::deferred(|| {
+                JvmExternalDeclarations::new(&artifacts, models.packs().clone())
+            });
+            assert_eq!(scope.read_completion(), before);
+            let (_, deferred_reads) = capture_query_reads(workspace.analyzer(), || {
+                let surface = deferred.get();
+                assert!(surface.inputs.is_none());
+                assert!(surface.model_input.is_none());
+                let _clone = models.clone();
+            });
+            assert!(deferred_reads.keys().is_empty());
+            assert_eq!(deferred_reads.channels(), Default::default());
+            assert_eq!(scope.read_completion(), before);
+        });
+        assert!(
+            reads
+                .keys()
+                .iter()
+                .all(|key| !matches!(key, brokk_bifrost_analysis::analyzer::ReadKey::Models(_))),
+            "typed consumption does not invent a second reader: {:?}",
+            reads.keys()
+        );
+        assert_eq!(
+            scope.read_completion().unwrap_err(),
+            QueryReadIncomplete::SemanticModelsPending
+        );
+        let unowned = ConsumedJvmModels::unowned(None);
+        assert!(
+            unowned.input_key().is_none(),
+            "supplied None is not NotSelected"
+        );
+    }
+
+    fn model_types_activation_fixture(
         types: Vec<serde_json::Value>,
-    ) -> JvmExternalDeclarations<'a> {
+    ) -> (
+        brokk_bifrost_analysis::analyzer::semantic_model::catalog::SemanticPackCatalog,
+        brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRequest,
+    ) {
         use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
             SemanticPackCatalog, SessionPackSource, SessionPackSourceKind,
-        };
-        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay;
-        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::{
-            SemanticModelResolutionOutcome, resolve_active_semantic_models,
         };
         use brokk_bifrost_analysis::analyzer::semantic_model::{
             CatalogCoordinate, CatalogOptions, SemanticModelActivationEvidence,
@@ -14795,6 +15768,7 @@ verified_raw_artifacts: Vec::new(),
             )
             .expect("register declarations");
         let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
@@ -14816,6 +15790,18 @@ verified_raw_artifacts: Vec::new(),
             controls: Vec::new(),
             limits: SemanticModelRuntimeLimits::default(),
         };
+        (catalog, request)
+    }
+
+    fn surface_over_model_types<'a>(
+        artifacts: &'a JvmExternalDeclarationIndex,
+        types: Vec<serde_json::Value>,
+    ) -> JvmExternalDeclarations<'a> {
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay;
+        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::{
+            SemanticModelResolutionOutcome, resolve_active_semantic_models,
+        };
+        let (catalog, request) = model_types_activation_fixture(types);
         let cancellation = CancellationToken::default();
         let active = match resolve_active_semantic_models(&catalog, &request, &cancellation) {
             SemanticModelResolutionOutcome::Ready(active) => Arc::new(active),
@@ -15353,7 +16339,7 @@ verified_raw_artifacts: Vec::new(),
         provider: &str,
     ) -> String {
         let provider = provider.to_owned();
-        store.conn.execute(move |conn| -> brokk_bifrost_analysis::analyzer::store::Result<String> {
+        store.conn.execute_fixture(move |conn| -> brokk_bifrost_analysis::analyzer::store::Result<String> {
             let semantic_sha256 = conn.query_row("SELECT semantic_sha256 FROM jvm_external_provider_publications WHERE provider_id=?1 AND publication_state='uncertified'", [&provider], |row| row.get(0))?;
             conn.execute("DELETE FROM jvm_external_provider_publications WHERE provider_id=?1", [provider])?;
             Ok(semantic_sha256)
@@ -15441,6 +16427,7 @@ verified_raw_artifacts: Vec::new(),
                 seed_parse_variant: None,
                 key: key.clone(),
                 product_kind: "rows".into(),
+                peak_tracked_bytes: None,
                 product: "{\"rows\":[]}".into(),
                 read_set_digest: *read_set_digest(&reads).digest().as_bytes(),
                 reads: reads.clone(),
@@ -16934,6 +17921,7 @@ verified_raw_artifacts: Vec::new(),
         // inventory boundary, including overloads and repeat publication.
         let request =
             brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
@@ -17324,6 +18312,7 @@ verified_raw_artifacts: Vec::new(),
         let live = CancellationToken::default();
         let activation =
             brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
@@ -17842,6 +18831,290 @@ verified_raw_artifacts: Vec::new(),
         );
     }
 
+    #[cfg(any(unix, windows))]
+    #[hardwon(
+        "#14419: unpinned JDK jmod-set identity ignored dev/ino/ctime, so a replaced jmod with equal size and mtime reused a stale pack"
+    )]
+    #[test]
+    fn unpinned_jdk_jmod_set_replacement_with_equal_size_and_mtime_is_not_reused() {
+        use crate::analyzer::jvm::jmod_artifact::test_module_info_class_bytes;
+        use brokk_bifrost_analysis::analyzer::semantic_model::CatalogOpenMode;
+        use brokk_bifrost_analysis::analyzer::semantic_model::CatalogOptions;
+        use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackPreparationStatus;
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::SemanticPackCatalog;
+        use brokk_bifrost_analysis::analyzer::semantic_model::dependency::prepare_dependency_semantic_packs;
+
+        let write_sql_jmod = |path: &Path, class_name: &str| {
+            let class = test_class_file_bytes(&TestClassFile {
+                internal_name: &format!("java/sql/{class_name}"),
+                super_internal_name: "java/lang/Object",
+                methods: &[],
+                private_nested: false,
+            });
+            let entry_name = format!("classes/java/sql/{class_name}.class");
+            write_zip_entries(
+                path,
+                &[
+                    (
+                        "classes/module-info.class",
+                        &test_module_info_class_bytes(&["java/sql"], &[]),
+                    ),
+                    (&entry_name, &class),
+                ],
+            );
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap().join("jdk-21");
+        write_test_jdk_jmods(&home, &[]);
+        let sql_jmod = home.join("jmods/java.sql.jmod");
+        write_sql_jmod(&sql_jmod, "DriverA");
+        age_past_racy_window();
+        let before_meta = fs::metadata(&sql_jmod).unwrap();
+        let mtime = before_meta.modified().unwrap();
+
+        let config = test_jdk_config(&home);
+        let limits = DependencyPackLimits::default();
+        let first_discovered = discover_configured_jdk(&config, root.path());
+        assert_eq!(first_discovered.dependencies.len(), 1);
+        let first_artifact = &first_discovered.dependencies[0].artifacts[0];
+        assert!(first_artifact.expected_sha256.is_none());
+        let before_identity = first_artifact
+            .source_identity
+            .clone()
+            .expect("strong jmod-set source identity");
+
+        let catalog_root = root.path().join("catalog");
+        let catalog = SemanticPackCatalog::open(
+            &catalog_root,
+            CatalogOpenMode::ReadWrite,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        let first = prepare_dependency_semantic_packs(
+            &catalog,
+            &JvmDependencyPackAdapter,
+            &first_discovered.dependencies,
+            &limits,
+            None,
+        );
+        assert!(first.complete, "{:#?}", first.diagnostics);
+        assert_eq!(first.profile.generated_packs, 1);
+        drop(catalog);
+
+        let catalog = SemanticPackCatalog::open(
+            &catalog_root,
+            CatalogOpenMode::ReadWrite,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        let warm = prepare_dependency_semantic_packs(
+            &catalog,
+            &JvmDependencyPackAdapter,
+            &discover_configured_jdk(&config, root.path()).dependencies,
+            &limits,
+            None,
+        );
+        assert!(warm.complete, "{:#?}", warm.diagnostics);
+        assert_eq!(warm.profile.artifacts_read, 0);
+        assert_eq!(warm.profile.reused_packs, 1);
+        drop(catalog);
+
+        let staging = home.join("jmods/java.sql.jmod.tmp");
+        write_sql_jmod(&staging, "DriverB");
+        File::options()
+            .write(true)
+            .open(&staging)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        #[cfg(windows)]
+        fs::remove_file(&sql_jmod).unwrap();
+        fs::rename(&staging, &sql_jmod).unwrap();
+        age_past_racy_window();
+
+        let after_meta = fs::metadata(&sql_jmod).unwrap();
+        assert_eq!(after_meta.len(), before_meta.len());
+        assert_eq!(after_meta.modified().unwrap(), mtime);
+
+        let second_discovered = discover_configured_jdk(&config, root.path());
+        let second_artifact = &second_discovered.dependencies[0].artifacts[0];
+        assert!(second_artifact.expected_sha256.is_none());
+        let after_identity = second_artifact
+            .source_identity
+            .clone()
+            .expect("strong jmod-set source identity after atomic rename");
+        assert_ne!(after_identity, before_identity);
+
+        let catalog = SemanticPackCatalog::open(
+            &catalog_root,
+            CatalogOpenMode::ReadWrite,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        let second = prepare_dependency_semantic_packs(
+            &catalog,
+            &JvmDependencyPackAdapter,
+            &second_discovered.dependencies,
+            &limits,
+            None,
+        );
+        assert!(second.complete, "{:#?}", second.diagnostics);
+        assert_eq!(second.profile.artifacts_read, 1);
+        assert_eq!(second.profile.reused_packs, 0);
+        assert_eq!(second.profile.generated_packs, 1);
+        assert_eq!(
+            second.packs[0].status,
+            DependencyPackPreparationStatus::Generated
+        );
+        assert_ne!(
+            first.packs[0].production.key.input_digest(),
+            second.packs[0].production.key.input_digest()
+        );
+    }
+
+    #[hardwon(
+        "#15018: a JDK observation without the JMOD set identity missed another installation at the same path and a rewritten release file"
+    )]
+    #[test]
+    fn jdk_observation_binds_the_installation_and_release_it_saw() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let home = root.join("jdk-21");
+        write_test_jdk_jmods(&home, &[]);
+        let mut config = JvmAnalyzerConfig::default();
+        config.standard_library_discovery.discover_java_home = false;
+        config.standard_library_discovery.jdk_homes = vec![home.clone()];
+        let transcript = || observe_jdk(&config, &root).unwrap().transcript;
+        let original = transcript();
+        assert_eq!(original, transcript(), "the same files observe equal");
+        // Another installation of the same version at the same path: the
+        // paths, version and archive names match, the files do not.
+        let parked = root.join("jdk-21.original");
+        fs::rename(&home, &parked).unwrap();
+        write_test_jdk_jmods(&home, &[]);
+        assert_ne!(
+            original,
+            transcript(),
+            "another installation observed equal"
+        );
+        fs::remove_dir_all(&home).unwrap();
+        fs::rename(&parked, &home).unwrap();
+        assert_eq!(original, transcript(), "the restored installation");
+        // A `release` file rewritten with the same version.
+        let release = fs::read_to_string(home.join("release")).unwrap();
+        fs::write(
+            home.join("release"),
+            format!("{release}IMPLEMENTOR=\"another\"\n"),
+        )
+        .unwrap();
+        assert_ne!(original, transcript(), "a rewritten release observed equal");
+    }
+
+    #[hardwon(
+        "#14419: the jmod-set identity bound racy, unreadable or missing inputs, so a same-tick rewrite reused a stale pack"
+    )]
+    #[test]
+    fn jdk_jmod_set_source_identity_is_none_for_unreadable_member_or_missing_release() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().canonicalize().unwrap().join("jdk-21");
+        write_test_jdk_jmods(&home, &["java.sql.jmod"]);
+        let release_bytes = fs::read(home.join("release")).unwrap();
+        let relative_paths = vec![
+            PathBuf::from("jmods/java.base.jmod"),
+            PathBuf::from("jmods/java.sql.jmod"),
+        ];
+        age_past_racy_window();
+        assert!(jdk_jmod_set_source_identity(&home, &release_bytes, &relative_paths).is_some());
+        // A member stamped inside the timestamp tick of the observation could be
+        // rewritten without changing its stat tuple, so it binds no key. A
+        // future mtime is racy whatever the scheduling of this test.
+        let sql_jmod = home.join("jmods/java.sql.jmod");
+        let settled = fs::metadata(&sql_jmod).unwrap().modified().unwrap();
+        let set_mtime = |time| {
+            File::options()
+                .write(true)
+                .open(&sql_jmod)
+                .unwrap()
+                .set_modified(time)
+                .unwrap()
+        };
+        set_mtime(std::time::SystemTime::now() + std::time::Duration::from_secs(3600));
+        assert!(jdk_jmod_set_source_identity(&home, &release_bytes, &relative_paths).is_none());
+        set_mtime(settled);
+        age_past_racy_window();
+        assert!(jdk_jmod_set_source_identity(&home, &release_bytes, &relative_paths).is_some());
+
+        {
+            struct RestoreIdentity;
+            impl Drop for RestoreIdentity {
+                fn drop(&mut self) {
+                    FORCED_WEAK_ARTIFACT_IDENTITY.set(None);
+                }
+            }
+            let _restore = RestoreIdentity;
+            FORCED_WEAK_ARTIFACT_IDENTITY.set(Some(true));
+            assert!(jdk_jmod_set_source_identity(&home, &release_bytes, &relative_paths).is_none());
+        }
+        assert!(jdk_jmod_set_source_identity(&home, &release_bytes, &relative_paths).is_some());
+
+        let sql_jmod = home.join("jmods/java.sql.jmod");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sql_jmod, fs::Permissions::from_mode(0o000)).unwrap();
+            if File::open(&sql_jmod).is_err() {
+                assert!(
+                    jdk_jmod_set_source_identity(&home, &release_bytes, &relative_paths).is_none()
+                );
+            }
+            fs::set_permissions(&sql_jmod, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        // Deterministic open/canonicalize failures across Unix (including root) and Windows.
+        fs::remove_file(&sql_jmod).unwrap();
+        fs::create_dir(&sql_jmod).unwrap();
+        assert!(jdk_jmod_set_source_identity(&home, &release_bytes, &relative_paths).is_none());
+        fs::remove_dir(&sql_jmod).unwrap();
+        assert!(jdk_jmod_set_source_identity(&home, &release_bytes, &relative_paths).is_none());
+
+        write_test_jdk_jmods(&home, &["java.sql.jmod"]);
+        age_past_racy_window();
+        assert!(jdk_jmod_set_source_identity(&home, &release_bytes, &relative_paths).is_some());
+
+        fs::remove_file(home.join("release")).unwrap();
+        assert!(jdk_jmod_set_source_identity(&home, &release_bytes, &relative_paths).is_none());
+    }
+
+    #[cfg(unix)]
+    #[hardwon(
+        "#14419: a jmods directory swapped for a symlink borrowed the target JDK's read-free identity"
+    )]
+    #[test]
+    fn a_symlinked_jmods_directory_gives_no_jmod_set_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let target = root_path.join("jdk-target");
+        let home = root_path.join("jdk-21");
+        write_test_jdk_jmods(&target, &["java.sql.jmod"]);
+        write_test_jdk_jmods(&home, &["java.sql.jmod"]);
+        age_past_racy_window();
+        let release_bytes = fs::read(home.join("release")).unwrap();
+        let relative_paths = vec![
+            PathBuf::from("jmods/java.base.jmod"),
+            PathBuf::from("jmods/java.sql.jmod"),
+        ];
+        assert!(jdk_jmod_set_source_identity(&home, &release_bytes, &relative_paths).is_some());
+
+        fs::remove_dir_all(home.join("jmods")).unwrap();
+        std::os::unix::fs::symlink(target.join("jmods"), home.join("jmods")).unwrap();
+        assert!(jdk_jmod_set_source_identity(&home, &release_bytes, &relative_paths).is_none());
+
+        // The whole home replaced by a symlink after discovery is refused too.
+        fs::remove_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(&target, &home).unwrap();
+        assert!(jdk_jmod_set_source_identity(&home, &release_bytes, &relative_paths).is_none());
+    }
+
     /// Selection and capture are two implementations of one frame: the pin
     /// selection streams from the opened files must equal the digest capture
     /// reports for the same set, and the production key built from the pins
@@ -18056,6 +19329,7 @@ verified_raw_artifacts: Vec::new(),
             verifications
                 .get::<VerifiedJdkRecord>(&question.digest)
                 .unwrap(),
+            VerifiedJdkRecord::same_inputs,
         );
         service.set_refresh_callback(std::sync::Arc::new(|| {
             panic!("matching racy JDK metadata must not schedule background refresh");
@@ -18225,6 +19499,8 @@ verified_raw_artifacts: Vec::new(),
         fs::write(root_path.join("real-src.zip"), b"archive").unwrap();
         std::os::unix::fs::symlink(root_path.join("real-src.zip"), home.join("lib/src.zip"))
             .unwrap();
+        // The JMOD set's metadata identity refuses files inside the racy window.
+        age_past_racy_window();
         let config = test_jdk_config(&home);
         let project = TestProject::new(&root_path, Language::Java);
         let selected =
@@ -18411,7 +19687,7 @@ verified_raw_artifacts: Vec::new(),
 
     /// An installed JDK fixture with one class-bearing `java.base` module and
     /// one empty module for every name in `additional`.
-    fn write_test_jdk_jmods(home: &Path, additional: &[&str]) {
+    pub(in super::super) fn write_test_jdk_jmods(home: &Path, additional: &[&str]) {
         use crate::analyzer::jvm::jmod_artifact::test_module_info_class_bytes;
 
         fs::create_dir_all(home.join("jmods")).unwrap();
@@ -20244,7 +21520,7 @@ trait RefreshedNeighbor {
         );
     }
 
-    fn write_zip_entries(path: &Path, entries: &[(&str, &[u8])]) {
+    pub(in super::super) fn write_zip_entries(path: &Path, entries: &[(&str, &[u8])]) {
         brokk_bifrost_analysis::test_support::zip_helpers::write_zip_unwrap(
             path,
             entries,
@@ -20546,6 +21822,7 @@ trait RefreshedNeighbor {
             prepared
                 .compose_activation_request(
                     brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRequest {
+                        release_selection: Default::default(),
                         host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                         approximate_standard_libraries: Vec::new(),
                         bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
@@ -20638,7 +21915,12 @@ trait RefreshedNeighbor {
         let scope = AnalyzerQueryScope::new(&analyzer);
         let token = scope.token();
         let resolution = analyzer
-            .resolve_type_name_with_external(token, None, &app, "ExternalService")
+            .resolve_type_name_with_external(
+                token,
+                crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
+                &app,
+                "ExternalService",
+            )
             .unwrap();
         let crate::analyzer::java::imports::JavaTypeResolution::External(external) = resolution
         else {
@@ -20755,34 +22037,54 @@ trait RefreshedNeighbor {
         )
         .with_project_build(delegate);
         let analyzer = JavaAnalyzer::from_project_with_config(subset, config);
-        let scope = AnalyzerQueryScope::new(&analyzer);
-        let token = scope.token();
-        assert!(!analyzer.is_known_type_name_in_file(token, None, &app, "ExternalService"));
+        {
+            let scope = AnalyzerQueryScope::new(&analyzer);
+            assert!(!analyzer.is_known_type_name_in_file(
+                scope.token(),
+                None,
+                &app,
+                "ExternalService"
+            ));
+        }
         let initial_index = analyzer.external_index.clone();
 
         pom.write("<project><dependencies><dependency><groupId>com.example</groupId><artifactId>external-lib</artifactId><version>1.2.3</version></dependency></dependencies></project>")
             .unwrap();
         let updated = analyzer.update(&BTreeSet::from([pom.clone()]));
-        assert!(updated.is_known_type_name_in_file(token, None, &app, "ExternalService"));
-        assert!(!initial_index.shares_index_with(&updated.external_index));
-        // The first build published the jar's inventory, which moves the store's
-        // inventory generation past the one it sampled, so the next read
-        // rebuilds once (#13384). Settle that before testing the carry.
-        updated.external_declaration_index();
+        {
+            let scope = AnalyzerQueryScope::new(&updated);
+            assert!(updated.is_known_type_name_in_file(
+                scope.token(),
+                None,
+                &app,
+                "ExternalService"
+            ));
+            assert!(!initial_index.shares_index_with(&updated.external_index));
+            // The first build published the jar's inventory, which moves the store's
+            // inventory generation past the one it sampled, so the next read
+            // rebuilds once (#13384). Settle that before testing the carry.
+            updated.external_declaration_index();
+        }
 
         app.write(
             "package app; import com.example.dep.ExternalService; class App { ExternalService changed; }",
         )
         .unwrap();
         let java_only = updated.update(&BTreeSet::from([app]));
-        java_only.external_declaration_index();
+        {
+            let _scope = AnalyzerQueryScope::new(&java_only);
+            java_only.external_declaration_index();
+        }
         assert!(
             updated
                 .external_index
                 .shares_index_with(&java_only.external_index)
         );
         let refreshed = java_only.update_all();
-        refreshed.external_declaration_index();
+        {
+            let _scope = AnalyzerQueryScope::new(&refreshed);
+            refreshed.external_declaration_index();
+        }
         assert!(
             !java_only
                 .external_index
@@ -20901,24 +22203,39 @@ trait RefreshedNeighbor {
         let scope = AnalyzerQueryScope::new(&analyzer);
         let token = scope.token();
         assert!(matches!(
-            analyzer.resolve_type_name_with_external(token, None, &app, "LocalType"),
+            analyzer.resolve_type_name_with_external(
+                token,
+                crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
+                &app,
+                "LocalType"
+            ),
             Some(crate::analyzer::java::imports::JavaTypeResolution::Source(
                 _
             ))
         ));
         assert!(matches!(
-            analyzer.resolve_type_name_with_external(token, None, &app, "ExternalService"),
+            analyzer.resolve_type_name_with_external(
+                token,
+                crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
+                &app,
+                "ExternalService"
+            ),
             Some(crate::analyzer::java::imports::JavaTypeResolution::External(_))
         ));
         assert!(matches!(
-            analyzer.resolve_type_name_with_external(token, None, &app, "ExternalService.Nested"),
+            analyzer.resolve_type_name_with_external(
+                token,
+                crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
+                &app,
+                "ExternalService.Nested"
+            ),
             Some(crate::analyzer::java::imports::JavaTypeResolution::External(_))
         ));
         assert!(
             analyzer
                 .resolve_type_name_with_external(
                     token,
-                    None,
+                    crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
                     &app,
                     "ExternalService.ProtectedNested"
                 )
@@ -20926,25 +22243,40 @@ trait RefreshedNeighbor {
             "protected nested dependency types should not resolve from unrelated packages"
         );
         assert!(matches!(
-            analyzer.resolve_type_name_with_external(token, None, &app, "PublicApi.Callback"),
+            analyzer.resolve_type_name_with_external(
+                token,
+                crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
+                &app,
+                "PublicApi.Callback"
+            ),
             Some(crate::analyzer::java::imports::JavaTypeResolution::External(_))
         ));
         assert!(
             analyzer
-                .resolve_type_name_with_external(token, None, &app, "Foo")
+                .resolve_type_name_with_external(
+                    token,
+                    crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
+                    &app,
+                    "Foo"
+                )
                 .is_none(),
             "ambiguous wildcard external types should not resolve arbitrarily"
         );
         assert!(
             analyzer
-                .resolve_type_name_with_external(token, None, &app, "PackageOuter.Nested")
+                .resolve_type_name_with_external(
+                    token,
+                    crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
+                    &app,
+                    "PackageOuter.Nested"
+                )
                 .is_none(),
             "public nested types under package-private outers should not resolve from other packages"
         );
         assert!(matches!(
             analyzer.resolve_type_name_with_external(
                 token,
-                None,
+                crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
                 &same_package_app,
                 "PackageHelper"
             ),
@@ -20953,7 +22285,7 @@ trait RefreshedNeighbor {
         assert!(matches!(
             analyzer.resolve_type_name_with_external(
                 token,
-                None,
+                crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
                 &same_package_app,
                 "ExternalService.PackageNested"
             ),
@@ -21063,6 +22395,157 @@ mod preparation_membership_tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#12820: the overlay-ownership negative control could not tell an owned preparation failure from an unowned one"
+    )]
+    fn outgoing_overlay_receipt_owns_only_partial_coverage() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+        use brokk_bifrost_analysis::analyzer::read_verification::LookupReplayLimits;
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
+            SessionPackSource, SessionPackSourceKind,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay;
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationService;
+        use brokk_bifrost_analysis::analyzer::{
+            AnalyzerConfig, AnalyzerQueryScope, QueryReadIncomplete, QueryScope,
+        };
+        use brokk_bifrost_core::analyzer::model::Language;
+
+        for preparation_failed in [false, true] {
+            let project = crate::inline_project::InlineTestProject::with_language(Language::Java)
+                .file(
+                    "App.java",
+                    "import support.*; import enclosing.*; class App { void run() { Helper.help(); } }",
+                )
+                .file(
+                    "support/Helper.java",
+                    "package support; public class Helper { public static void help() {} }",
+                )
+                .build();
+            let mut config = AnalyzerConfig::default();
+            config.jvm.standard_library_discovery.discover_java_home = false;
+            let workspace = project.workspace_analyzer(config);
+            let analyzer = workspace.analyzer();
+            let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+            // Reuse the test-only declaration pack; no product pack is installed.
+            let mut authored: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../bifrost-analysis/testdata/semantic-model-packs/declarations-v1.json"
+            )))
+            .unwrap();
+            authored["schema_version"] = serde_json::json!(
+                brokk_bifrost_analysis::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION
+            );
+            authored["compatibility"] = serde_json::json!({});
+            authored["shards"][0]["activation"] = serde_json::json!([{}]);
+            authored["completeness"] = serde_json::json!("partial");
+            let pack = compile_pack(
+                &serde_json::from_value::<AuthoredSemanticModelPack>(authored).unwrap(),
+                &CompilerOptions::default(),
+            )
+            .unwrap();
+            catalog
+                .register_session_pack(
+                    &pack,
+                    &SessionPackSource {
+                        kind: SessionPackSourceKind::Embedded,
+                        source_id: "test:12820-overlay-ownership".into(),
+                    },
+                )
+                .unwrap();
+            let request = SemanticModelActivationRequest {
+                release_selection: Default::default(),
+                host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
+                bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+                evidence: vec![SemanticModelActivationEvidence {
+                    language: "java".into(),
+                    ecosystem: "maven".into(),
+                    package: None,
+                    module: None,
+                    toolchain: None,
+                    target: None,
+                    configuration: None,
+                    production_input_digest: None,
+                    verified_raw_artifacts: Vec::new(),
+                }],
+                approximate_standard_libraries: Vec::new(),
+                controls: Vec::new(),
+                limits: Default::default(),
+            };
+            let cancellation = CancellationToken::new();
+            let SemanticModelResolutionOutcome::Ready(mut active) =
+                resolve_active_semantic_models(&catalog, &request, &cancellation)
+            else {
+                panic!("test pack activation must be ready");
+            };
+            if preparation_failed {
+                active.preparation_failures.push(RecordedPreparationFailure {
+                    dependency: ResolvedDependency::undeclared_scope(
+                        "test:failed-preparation".into(),
+                        request.evidence[0].clone(),
+                        Vec::new(),
+                        Vec::new(),
+                    ),
+                    cause: DependencyPreparationFailureCause::ProducerFailed,
+                    inputs: brokk_bifrost_semantic::analyzer::semantic_model::dependency::PreparationFailureInputs::Bound(Vec::new()),
+                });
+            }
+            let overlay = Arc::new(
+                SemanticModelOverlay::build(
+                    analyzer,
+                    &Arc::new(active),
+                    &cancellation,
+                    64 << 20,
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                overlay.jvm_dependency_gaps().unwrap().len(),
+                if preparation_failed { 2 } else { 1 }
+            );
+            let _models = AnalyzerQueryScope::with_semantic_model_overlay(analyzer, Some(overlay));
+            let declarations = analyzer.get_declarations(&project.file("App.java"));
+            let caller = declarations
+                .iter()
+                .find(|unit| unit.fq_name() == "App.run")
+                .unwrap();
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
+            let (answer, receipt) = QueryReadReceipt::capture(analyzer, || {
+                CallRelationService::outgoing_bounded(
+                    analyzer,
+                    scope.token(),
+                    caller,
+                    LookupReplayLimits::default().call_relations,
+                    None,
+                )
+            });
+            assert!(
+                !answer.sites.is_empty(),
+                "the actual source call must resolve"
+            );
+            let events = receipt.completion_ownership_for_test();
+            for (dependency, expected_owned, expected_present) in [
+                ("acme.widget@", true, true),
+                ("test:failed-preparation", false, preparation_failed),
+            ] {
+                let matching: Vec<_> = events.iter().filter(|(reason, _)| {
+                    matches!(reason.base_cause(), QueryReadIncomplete::ArtifactUnavailable(detail) if detail.contains(dependency))
+                }).collect();
+                assert_eq!(
+                    !matching.is_empty(),
+                    expected_present,
+                    "preparation_failed={preparation_failed}, dependency={dependency}, events={events:?}"
+                );
+                assert!(
+                    matching.iter().all(|(_, owned)| *owned == expected_owned),
+                    "preparation_failed={preparation_failed}, dependency={dependency}, expected_owned={expected_owned}, events={events:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "cbc09cd693b2: installed partial dependency shards were excluded from pinned membership"
     )]
     fn active_shards_are_pinned_for_every_preparation_outcome() {
@@ -21149,6 +22632,7 @@ mod preparation_membership_tests {
                 _ => {}
             }
             let request = SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 bifrost_version: semver::Version::new(0, 15, 1),
                 evidence: vec![SemanticModelActivationEvidence {
@@ -21167,11 +22651,27 @@ mod preparation_membership_tests {
                 controls: Vec::new(),
                 limits: Default::default(),
             };
-            let SemanticModelResolutionOutcome::Ready(active) =
-                resolve_active_semantic_models(&catalog, &request, &CancellationToken::new())
-            else {
-                panic!("activation failed for {outcome:?}")
-            };
+            // Without an installed production the row names a production the
+            // catalog lacks, which activation reports instead of resolving
+            // Ready without it (#14780).
+            let active_shards =
+                match resolve_active_semantic_models(&catalog, &request, &CancellationToken::new())
+                {
+                    SemanticModelResolutionOutcome::Ready(active) if installed => active.shards,
+                    SemanticModelResolutionOutcome::Incomplete {
+                        usable: None,
+                        report,
+                    } if !installed => {
+                        assert!(
+                            report.explanations.iter().any(|explanation| explanation
+                                .reason
+                                .contains("no generated production in the catalog matches")),
+                            "{outcome:?}: {report:?}"
+                        );
+                        Vec::new()
+                    }
+                    other => panic!("activation for {outcome:?}: {other:?}"),
+                };
             let expected = selection.catalog_expectations();
             assert_eq!(
                 expected.len(),
@@ -21186,8 +22686,7 @@ mod preparation_membership_tests {
                 .iter()
                 .filter_map(|row| row.shard_key.map(|key| (row.kind.shard_database(), key)))
                 .collect();
-            let active: std::collections::HashSet<_> = active
-                .shards
+            let active: std::collections::HashSet<_> = active_shards
                 .iter()
                 .filter(|shard| {
                     brokk_bifrost_analysis::analyzer::store::active_models::shard_owner_index(

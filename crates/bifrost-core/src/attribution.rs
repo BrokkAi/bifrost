@@ -237,11 +237,25 @@ pub fn capture_frame_active() -> bool {
     CONTEXT.with(|context| !context.borrow().frames.is_empty())
 }
 
+/// Whether skipping a statement here would omit an unattributed read from
+/// the active capture.
+pub fn captures_unattributed_statements() -> bool {
+    CONTEXT.with(|context| context.borrow().unattributed_frame().is_some())
+}
+
 pub fn current_context() -> AttributionContext {
     CONTEXT.with(|context| context.borrow().clone())
 }
 
 impl AttributionContext {
+    fn unattributed_frame(&self) -> Option<&Arc<dyn AttributionFrame>> {
+        if self.scopes.is_empty() && self.classifier_depth == 0 {
+            self.frames.last()
+        } else {
+            None
+        }
+    }
+
     /// Enter this context on the current thread. Observers already active here
     /// stay active: entering a context never hides statements from them.
     pub fn enter(&self) -> ContextGuard {
@@ -280,14 +294,11 @@ pub fn statement_started(sql: &str, connection: ConnectionTag) {
         for observer in &context.observers {
             observer.statement(sql);
         }
-        if context.scopes.is_empty() && context.classifier_depth == 0 {
-            if let Some(frame) = context.frames.last() {
-                frame.mark_unattributed(sql, context.families.last().copied(), connection);
-            }
-        } else {
-            debug_assert!(context.scopes.iter().all(|scope| !scope.family.is_empty()));
-            let _ = context.scopes.last().map(|scope| scope.class);
+        if let Some(frame) = context.unattributed_frame() {
+            frame.mark_unattributed(sql, context.families.last().copied(), connection);
         }
+        debug_assert!(context.scopes.iter().all(|scope| !scope.family.is_empty()));
+        let _ = context.scopes.last().map(|scope| scope.class);
     });
 }
 

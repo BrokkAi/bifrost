@@ -212,9 +212,11 @@ impl SelectedMacroFrontierReads for &dyn IAnalyzer {
     fn capture(
         &self,
         active_model_set_hash: Option<&str>,
-        prepare: &mut dyn FnMut() -> super::store::Result<SelectedResolutionStageOutcome>,
+        prepare: &mut dyn FnMut() -> brokk_bifrost_store_api::error::Result<
+            SelectedResolutionStageOutcome,
+        >,
     ) -> (
-        super::store::Result<SelectedResolutionStageOutcome>,
+        brokk_bifrost_store_api::error::Result<SelectedResolutionStageOutcome>,
         Box<dyn std::any::Any + Send + Sync>,
     ) {
         let (outcome, reads) = super::i_analyzer::capture_query_reads(*self, prepare);
@@ -303,15 +305,64 @@ impl SelectedMacroFrontierReads for &dyn IAnalyzer {
 
 impl ReadReuseRefusal for AnalyzerSelectedServices<'_> {
     fn refuse_read_reuse(&self) {
-        super::i_analyzer::record_reuse_refusal(
-            || self.0.read_ledger_attached(),
-            || self.0.read_ledger_contexts(),
-        );
+        super::i_analyzer::refuse_current_read_reuse();
     }
 
     fn record_language_scope_read(&self, language: super::Language) {
         self.0
             .record_read(self.0.workspace_scope_read_key(&[language]));
+    }
+}
+
+// The bridge issues this recording operation only through the same language
+// capability that verification uses.
+fn record_source_membership(
+    analyzer: &dyn IAnalyzer,
+    language: super::Language,
+    rel_path: &str,
+    selected: bool,
+) {
+    analyzer.record_read(ReadKey::lookup(
+        LookupKind::WorkspaceFact,
+        LookupQuestion::WorkspaceFact {
+            family: super::read_ledger::WorkspaceFactFamily::SelectedSourceMembership,
+            language,
+            subject: super::read_ledger::FactSubject::File {
+                rel_path: rel_path.into(),
+            },
+        },
+        brokk_bifrost_semantic::analyzer::semantic::read_ledger::selected_source_membership_digest(
+            selected,
+        ),
+    ));
+}
+
+impl AnalyzerSelectedServices<'_> {
+    fn membership_recorder(
+        &self,
+        language: super::Language,
+    ) -> Option<super::store::selected_read::SelectedReadRecorder<'_>> {
+        super::languages::selected_source_membership_support(language)?;
+        self.selected_read_recorder()
+    }
+}
+
+impl super::store::resolution_operation::SelectedSourceMembershipRecord
+    for AnalyzerSelectedServices<'_>
+{
+    fn record_membership(
+        &self,
+        language: super::Language,
+        rel_path: &str,
+        selected: bool,
+    ) -> brokk_bifrost_store_api::error::Result<()> {
+        self.membership_recorder(language).ok_or_else(|| {
+            brokk_bifrost_store_api::error::StoreError::new(
+                "selected source membership requires its language owner and admitted recorder",
+            )
+        })?;
+        record_source_membership(self.0, language, rel_path, selected);
+        Ok(())
     }
 }
 
@@ -330,28 +381,69 @@ impl SelectedAnalyzerServices for AnalyzerSelectedServices<'_> {
             .supports_selected_read_recording()
             .then(|| super::store::selected_read::SelectedReadRecorder::new(self))
     }
+    fn selected_source_membership_recording(
+        &self,
+        language: super::Language,
+    ) -> Option<super::store::resolution_operation::SelectedSourceMembershipRecording<'_>> {
+        let recorder = self.membership_recorder(language)?;
+        Some(
+            super::store::resolution_operation::SelectedSourceMembershipRecording::new(
+                language, recorder, self,
+            ),
+        )
+    }
+
     fn record_selected_dependency(
         &self,
         dependency: &super::store::selected_read::SelectedDependency,
-    ) -> super::store::Result<()> {
+    ) -> brokk_bifrost_store_api::error::Result<()> {
         use super::store::selected_read::SelectedDependency;
         match dependency {
+            SelectedDependency::Derivation { .. } => {
+                // Only SelectedRead has the selected inventory needed by this
+                // demand. It dispatches this arm inside its recording capture.
+                self.refuse_read_reuse();
+                return Err(brokk_bifrost_store_api::error::StoreError::new(
+                    "selected derivation dependency requires its inventory",
+                ));
+            }
             SelectedDependency::Path {
                 language,
                 rel_path,
                 selected,
-            } => self.0.record_read(match selected {
-                Some((blob, parse_variant)) => ReadKey::File {
-                    language: *language,
-                    rel_path: rel_path.clone(),
-                    blob: *blob,
-                    parse_variant: *parse_variant,
-                },
-                None => ReadKey::PathAbsent {
-                    language: *language,
-                    rel_path: rel_path.clone(),
-                },
-            }),
+            } => {
+                // Selection semantics come from the language replay owner,
+                // independently of whether this analyzer can retain a receipt.
+                let membership = super::languages::selected_source_membership_support(*language);
+                if let Some((blob, parse_variant)) = selected {
+                    self.0.record_read(ReadKey::File {
+                        language: *language,
+                        rel_path: rel_path.clone(),
+                        blob: *blob,
+                        parse_variant: *parse_variant,
+                    });
+                } else if membership.is_none() {
+                    self.0.record_read(ReadKey::PathAbsent {
+                        language: *language,
+                        rel_path: rel_path.clone(),
+                    });
+                }
+                if membership.is_some() {
+                    if let Some(recording) = self.selected_source_membership_recording(*language) {
+                        recording.record(rel_path, selected.is_some())?;
+                    } else {
+                        // A selected miss is never a raw-absence observation.
+                        self.refuse_read_reuse();
+                    }
+                }
+            }
+            SelectedDependency::Membership {
+                language,
+                rel_path,
+                selected,
+            } => {
+                self.record_selected_source_membership(*language, rel_path, *selected)?;
+            }
             SelectedDependency::Scope { languages } => self
                 .0
                 .record_read(self.0.workspace_scope_read_key(languages)),
@@ -366,14 +458,18 @@ impl SelectedAnalyzerServices for AnalyzerSelectedServices<'_> {
             } => {
                 let language =
                     super::Language::from_config_label(&snapshot.lang).ok_or_else(|| {
-                        super::store::StoreError::new("unknown selected dependency language")
+                        brokk_bifrost_store_api::error::StoreError::new(
+                            "unknown selected dependency language",
+                        )
                     })?;
                 super::languages::language_support_for_hook(
                     language,
                     "record_selected_build_dependency",
                 )
                 .ok_or_else(|| {
-                    super::store::StoreError::new("selected build recorder unavailable")
+                    brokk_bifrost_store_api::error::StoreError::new(
+                        "selected build recorder unavailable",
+                    )
                 })?
                 // The owner records its full build authority, a conservative
                 // superset of the declared question, never less than it asks.
@@ -388,7 +484,11 @@ impl SelectedAnalyzerServices for AnalyzerSelectedServices<'_> {
         Ok(())
     }
 
-    fn selected_read_failed(&self, error: &super::store::StoreError, cancelled: bool) {
+    fn selected_read_failed(
+        &self,
+        error: &brokk_bifrost_store_api::error::StoreError,
+        cancelled: bool,
+    ) {
         use super::store::selected_read::SelectedReadRecording;
         self.failed(error, cancelled);
     }
@@ -399,12 +499,24 @@ impl SelectedAnalyzerServices for AnalyzerSelectedServices<'_> {
         kind: super::semantic::derivation::DerivationKindId,
         question: &super::semantic::derivation::DerivationQuestion,
     ) {
+        if !super::read_attribution_records_reads(|| self.0.read_ledger_attached()) {
+            return;
+        }
         use brokk_bifrost_semantic::analyzer::semantic::derivation::ReplayedDemand;
-        let Some(host) = self.0.derivations() else {
+        let owner: &dyn super::IAnalyzer = question
+            .language
+            .and_then(|language| {
+                (self.0 as &dyn std::any::Any)
+                    .downcast_ref::<super::multi_analyzer::MultiAnalyzer>()
+                    .and_then(|multi| multi.delegates().get(&language))
+                    .map(|delegate| delegate.analyzer())
+            })
+            .unwrap_or(self.0);
+        let Some(host) = owner.derivations() else {
             self.refuse_read_reuse();
             return;
         };
-        match host.demand_selected_question(self.0, inventory, kind, question) {
+        match host.demand_selected_question(owner, inventory, kind, question) {
             ReplayedDemand::Available { retained: true, .. } => {}
             // Unavailable or request-owned evidence still permits the current
             // answer, but cannot certify a retained policy receipt.
@@ -415,7 +527,7 @@ impl SelectedAnalyzerServices for AnalyzerSelectedServices<'_> {
     fn certify_selected_configuration(
         &self,
         language: super::Language,
-        snapshot: &super::store::WorkspaceSnapshotId,
+        snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
         input_identity: &[u8; 32],
         connection: &rusqlite::Connection,
     ) -> super::store::resolution_operation::ConfigurationCertificate {
@@ -454,6 +566,10 @@ impl SelectedAnalyzerServices for AnalyzerSelectedServices<'_> {
         ));
     }
 
+    fn record_declaration_placement_read(&self, key: super::semantic::read_ledger::ReadKey) {
+        self.0.record_read(key);
+    }
+
     fn record_selected_receiver_proof(
         &self,
         question: &super::semantic::read_ledger::SelectedReceiverProofQuestion,
@@ -468,9 +584,9 @@ impl SelectedAnalyzerServices for AnalyzerSelectedServices<'_> {
 
     fn capture_selected_receiver_proof(
         &self,
-        read: &mut dyn FnMut() -> super::store::Result<()>,
+        read: &mut dyn FnMut() -> brokk_bifrost_store_api::error::Result<()>,
     ) -> (
-        super::store::Result<()>,
+        brokk_bifrost_store_api::error::Result<()>,
         Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) {
         let (outcome, reads) = super::i_analyzer::capture_query_reads(self.0, || {
@@ -662,14 +778,27 @@ impl SelectedAnalyzerServices for AnalyzerSelectedServices<'_> {
                 crate::analyzer::semantic::ids::StableDigest::sha256(hash),
             ));
     }
+
+    fn record_absent_model_authority_read(
+        &self,
+        digest: Option<crate::analyzer::semantic::ids::StableDigest>,
+    ) {
+        self.0
+            .record_read(crate::analyzer::read_ledger::ReadKey::Models(
+                digest.unwrap_or_else(|| self.0.model_set_digest(None)),
+            ));
+    }
 }
 
 impl super::store::selected_read::SelectedReadRecording for AnalyzerSelectedServices<'_> {
+    fn recording_active(&self) -> bool {
+        super::read_attribution_records_reads(|| self.0.read_ledger_attached())
+    }
     fn capture(
         &self,
-        work: &mut dyn FnMut() -> super::store::Result<()>,
+        work: &mut dyn FnMut() -> brokk_bifrost_store_api::error::Result<()>,
     ) -> (
-        super::store::Result<()>,
+        brokk_bifrost_store_api::error::Result<()>,
         Arc<dyn std::any::Any + Send + Sync>,
     ) {
         let (answer, receipt) = super::i_analyzer::QueryReadReceipt::capture(self.0, work);
@@ -688,14 +817,14 @@ impl super::store::selected_read::SelectedReadRecording for AnalyzerSelectedServ
             .reusable()
     }
     fn receipt_bytes(&self, receipt: &(dyn std::any::Any + Send + Sync)) -> usize {
-        let mut heap = super::store::cache_budget::RetainedHeap::default();
+        let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::default();
         receipt
             .downcast_ref::<super::i_analyzer::QueryReadReceipt>()
             .expect("selected receipt belongs to analyzer")
             .retained_heap(&mut heap);
         heap.bytes() + std::mem::size_of::<super::i_analyzer::QueryReadReceipt>()
     }
-    fn failed(&self, error: &super::store::StoreError, cancelled: bool) {
+    fn failed(&self, error: &brokk_bifrost_store_api::error::StoreError, cancelled: bool) {
         if cancelled {
             self.0
                 .record_query_incomplete(super::QueryReadIncomplete::Cancelled);

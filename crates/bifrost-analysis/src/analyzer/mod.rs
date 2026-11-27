@@ -50,6 +50,8 @@ pub mod common;
 pub mod configuration;
 pub mod content_identity;
 pub mod correspondence;
+#[doc(hidden)]
+pub mod query_content;
 
 #[doc(hidden)]
 pub mod dependency_support;
@@ -397,7 +399,10 @@ pub use i_analyzer::PersistedImportAdjacency;
 pub use i_analyzer::PersistedImportDependencies;
 pub use i_analyzer::PersistedImportDirection;
 pub use i_analyzer::PersistedImportEdge;
+pub use i_analyzer::PersistedImportGraphBase;
 pub use i_analyzer::PersistedImportGraphRefresh;
+pub use i_analyzer::PersistedImportGraphRefreshOutcome;
+pub use i_analyzer::PersistedImportGraphRefusal;
 pub use i_analyzer::QueryBatch;
 pub use i_analyzer::QueryReadIncomplete;
 pub use i_analyzer::SearchSymbolCandidates;
@@ -672,8 +677,8 @@ pub use brokk_bifrost_core::analyzer::carried_context::{
 #[doc(hidden)]
 pub use brokk_bifrost_core::analyzer::project_reads::without_project_reads;
 pub use i_analyzer::{
-    ReadAttribution, ReadAttributionGuard, read_attribution_fallback_count,
-    read_attribution_records_reads, record_position_read,
+    ReadAttribution, ReadAttributionGuard, observe_thread_read_completeness,
+    read_attribution_fallback_count, read_attribution_records_reads, record_position_read,
 };
 
 pub use crate::analyzer::semantic::read_ledger::{FactSubject, WorkspaceFactFamily};
@@ -691,4 +696,18 @@ pub(crate) fn pending_update_paths(
     pending: &std::collections::BTreeSet<brokk_bifrost_core::analyzer::ProjectFile>,
 ) -> std::collections::BTreeSet<brokk_bifrost_core::analyzer::ProjectFile> {
     changed.union(pending).cloned().collect()
+}
+
+/// The subset of the workspace this session covers, or `None` when it covers
+/// the whole workspace.
+///
+/// Every cross-file tool answer publishes this as its `session_subset` field so
+/// a caller can read "nothing in these N files" apart from "nothing in the
+/// workspace". Blob-local answers -- sources, summaries, complexity of files
+/// the request itself named -- do not, because their frame of reference is the
+/// request, not the session.
+pub fn session_subset(
+    analyzer: &dyn IAnalyzer,
+) -> Option<brokk_bifrost_core::analyzer::project::SubsetCoverage> {
+    analyzer.project().coverage().subset()
 }

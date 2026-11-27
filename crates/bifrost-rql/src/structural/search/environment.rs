@@ -23,6 +23,7 @@ use super::super::occurrence_rows::{
 };
 use super::super::occurrences::OccurrenceRole;
 use super::super::resolution::EnvironmentAxis;
+use super::bounded_file_lru::{BoundedFileLru, FILE_WINDOW_LRU_CAPACITY};
 use super::results::{
     CodeQueryBinding, CodeQueryCandidateHop, CodeQueryCandidateRef, CodeQueryDeclaration,
     CodeQueryDiagnostic, CodeQueryDiagnosticCode, CodeQueryDiagnosticImpact, CodeQueryImportBinder,
@@ -42,7 +43,7 @@ use brokk_bifrost_analysis::analyzer::workspace_authority::{
 };
 use brokk_bifrost_rql::{BindingFilter, CandidateFilter, ScopeFilter};
 use std::sync::{Arc, Mutex};
-use tree_sitter::{Parser, Tree};
+use tree_sitter::Tree;
 
 /// Complete environment products retained by an explicitly scoped row-family
 /// session. Query-local diagnostic suppression never enters this store.
@@ -61,7 +62,7 @@ pub(super) struct EnvironmentTraversalStore {
 impl Default for EnvironmentTraversalStore {
     fn default() -> Self {
         Self {
-            files: traversal_memo::new(),
+            files: traversal_memo::new_bounded(FILE_WINDOW_LRU_CAPACITY),
             traced: traversal_memo::new(),
             joined_scopes: PendingMemo::new(Mutex::new(HashMap::default())),
             environment_derivations: 0,
@@ -93,11 +94,37 @@ const CANDIDATE_ID_DOMAIN: &[u8] = b"bifrost.code_query.resolution_candidate.v1"
 /// Domain separator for a candidate-hierarchy hop row's stable id.
 const CANDIDATE_HOP_ID_DOMAIN: &[u8] = b"bifrost.code_query.candidate_hop.v1";
 
-type PythonSyntaxTree = (
+/// The most recently read Python file: its path, the content identities it
+/// answers to, and the shared text and tree.
+type PythonSourceSlot = (
     ProjectFile,
-    ContentIdentity,
-    Result<Arc<Tree>, &'static str>,
+    PythonSourceIdentities,
+    Arc<super::python_rule_facts::PythonSourceFile>,
 );
+
+/// Callers name content with different identity functions (a facts digest, a
+/// parse-bound identity), so the slot keeps each identity it has seen instead
+/// of one canonical key, split by how far it is trusted.
+///
+/// `verified` identities came with the exact text, from a caller that holds
+/// it. `asserted` identities came from occurrence rows, which name a revision
+/// and read the analyzer's text for it without proving that the text is that
+/// revision. Rows may reuse either kind, as their own source-text memo did.
+/// A caller that holds exact facts reuses only verified identities and
+/// otherwise compares bytes, so a row digest attached to text fetched after
+/// an overlay change can never hand those facts a tree of other bytes.
+///
+/// `analyzer_text` records that the text is the analyzer's own source for the
+/// file, the revision its declaration ranges describe. A step that looks up
+/// by path alone reuses only such text; text a seed step supplied from its
+/// facts is first compared with the analyzer's source.
+#[derive(Clone, Default)]
+struct PythonSourceIdentities {
+    verified: Vec<ContentIdentity>,
+    asserted: Vec<ContentIdentity>,
+    analyzer_text: bool,
+}
+
 type PythonVariableIndexCache = (
     ProjectFile,
     ContentIdentity,
@@ -108,11 +135,15 @@ type PythonVariableIndexCache = (
 /// reported, so one file is derived once and one axis gap is reported once.
 #[derive(Default)]
 pub(super) struct EnvironmentTraversalCache {
-    files: CaptureScopedMemo<HashMap<ProjectFile, Arc<EnvironmentFileResult>>>,
+    pub(super) reporting: EnvironmentReportingState,
+    files: CaptureScopedMemo<BoundedFileLru<ProjectFile, Arc<EnvironmentFileResult>>>,
     python_dynamic_scope_calls: CaptureScopedMemo<HashMap<ProjectFile, Arc<Vec<Range>>>>,
     binding_use_completeness: CaptureScopedMemo<HashMap<BindingKey, bool>>,
+    binding_seed_gaps: Option<HashMap<ProjectFile, Arc<EnvironmentFileResult>>>,
     traced: CaptureScopedMemo<HashMap<ProjectFile, Arc<OccurrenceFileResult>>>,
-    python_syntax_tree: CaptureScopedMemo<Option<PythonSyntaxTree>>,
+    // One file at a time, so a workspace query never retains ASTs for more
+    // than one file.
+    python_source: CaptureScopedMemo<Option<PythonSourceSlot>>,
     python_variable_index: CaptureScopedMemo<Option<PythonVariableIndexCache>>,
     // One exact target revision, never a workspace-lived proof map.
     python_return_binding_proof: CaptureScopedMemo<
@@ -124,7 +155,15 @@ pub(super) struct EnvironmentTraversalCache {
     >,
     shared: Option<Arc<Mutex<EnvironmentTraversalStore>>>,
     select_joined_scopes: bool,
-    reported: HashSet<(ProjectFile, CodeQueryDiagnosticCode)>,
+    /// The request's token, observed by derivations this cache runs itself
+    /// (the Python variable index) so they stop at the request's deadline.
+    cancellation: Option<CancellationToken>,
+}
+
+#[derive(Default)]
+pub(super) struct EnvironmentReportingState {
+    // A file-attributed omission cannot stand in for a workspace-wide one.
+    reported: HashSet<(ProjectFile, CodeQueryDiagnosticCode, bool)>,
     reported_axes: HashSet<(Language, EnvironmentAxis)>,
 }
 
@@ -225,8 +264,13 @@ impl EnvironmentTraversalCache {
         {
             return None;
         }
-        let index =
-            self.python_variable_index_for(analyzer, file, content, facts.source(), &environment)?;
+        let index = self.python_variable_index_for(
+            analyzer,
+            file,
+            content,
+            super::python_rule_facts::SourceLines::of_facts(&facts),
+            &environment,
+        )?;
         let proof = super::python_variables::PythonInitializerProof {
             index,
             dynamic_scope_calls: Arc::new(python_dynamic_scope_calls_from_facts(&facts)),
@@ -249,7 +293,7 @@ impl EnvironmentTraversalCache {
             analyzer,
             file,
             facts.source_identity(),
-            facts.source(),
+            super::python_rule_facts::SourceLines::of_facts(facts),
             &environment,
         )?;
         Some(super::python_variables::PythonInitializerProof {
@@ -266,7 +310,7 @@ impl EnvironmentTraversalCache {
         analyzer: &dyn IAnalyzer,
         file: &ProjectFile,
         content_identity: ContentIdentity,
-        source: &str,
+        lines: super::python_rule_facts::SourceLines<'_>,
         environment: &EnvironmentFileResult,
     ) -> Option<Arc<super::python_variables::PythonVariableIndex>> {
         if let Some((cached_file, cached_content, index)) = self
@@ -280,16 +324,23 @@ impl EnvironmentTraversalCache {
         // Qualify the environment once when building an inventory, not on
         // every variable-row cache hit. Return proofs additionally validate
         // their current environment before reusing this exact-content index.
-        if !python_environment_matches_source(environment, file, content_identity, source) {
+        if !python_environment_matches_source(environment, file, content_identity, lines.source())
+            || crate::cancellation::optional_is_cancelled(self.cancellation.as_ref())
+        {
             return None;
         }
-        let tree = super::python_rule_facts::parse_python(source)?;
+        let python_source =
+            self.python_source_with_text(analyzer, file, content_identity, lines.source());
+        let tree = python_source.tree().ok()?;
+        // A cancelled derivation returns None here and is never cached; the
+        // pipeline then reports the step as cancelled.
         let index = Arc::new(super::python_variables::derive(
             file,
-            source,
-            &tree,
+            lines,
+            tree,
             environment,
-        ));
+            self.cancellation.as_ref(),
+        )?);
         self.python_variable_index
             .read_mut(&memo_attribution(analyzer), |cached| {
                 *cached = Some((file.clone(), content_identity, Arc::clone(&index)))
@@ -297,9 +348,138 @@ impl EnvironmentTraversalCache {
         Some(index)
     }
 
-    /// Retain the most recently used Python syntax tree for this query request.
-    /// Row-local Python relations visit many rows from one file, so this avoids
-    /// reparsing that source per row without retaining ASTs for multiple files.
+    /// The request's shared text, line table and tree for `file`, read from
+    /// the analyzer at most once while the file stays the most recent one.
+    ///
+    /// For a step that holds no source or content identity of its own, such
+    /// as a declaration step. It reuses the slot only while it holds the
+    /// analyzer's own text for `file`, the revision the analyzer's ranges
+    /// describe; text that a seed step supplied from its facts is compared
+    /// with the analyzer's source once before reuse. Declaration steps that
+    /// copied and parsed the whole file per declaration made one large file
+    /// cost O(declarations x file size) (#14584).
+    pub(super) fn python_source_file(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+    ) -> Option<Arc<super::python_rule_facts::PythonSourceFile>> {
+        let cached = self.cached_python_source(analyzer, file);
+        if let Some((identities, python_source)) = &cached
+            && identities.analyzer_text
+        {
+            return Some(Arc::clone(python_source));
+        }
+        let text =
+            analyzer.get_source(&crate::analyzer::CodeUnit::file_scope(file.clone()), false)?;
+        if let Some((_, python_source)) = cached
+            && python_source.text() == text
+        {
+            self.add_python_source_identity(analyzer, |identities| identities.analyzer_text = true);
+            return Some(python_source);
+        }
+        let identities = PythonSourceIdentities {
+            analyzer_text: true,
+            ..PythonSourceIdentities::default()
+        };
+        Some(self.store_python_source(analyzer, file, identities, text))
+    }
+
+    /// The request's shared text and line table for an occurrence row's file,
+    /// keyed by the row's content identity. Fetching and rescanning the whole
+    /// file for each row made one large file cost O(rows x file size)
+    /// (#14583).
+    pub(super) fn python_source_text_for(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        content_identity: ContentIdentity,
+    ) -> Option<Arc<super::python_rule_facts::PythonSourceFile>> {
+        let cached = self.cached_python_source(analyzer, file);
+        if let Some((identities, python_source)) = &cached
+            && (identities.verified.contains(&content_identity)
+                || identities.asserted.contains(&content_identity))
+        {
+            return Some(Arc::clone(python_source));
+        }
+        let text =
+            analyzer.get_source(&crate::analyzer::CodeUnit::file_scope(file.clone()), false)?;
+        if let Some((_, python_source)) = cached
+            && python_source.text() == text
+        {
+            self.add_python_source_identity(analyzer, |identities| {
+                identities.asserted.push(content_identity);
+                identities.analyzer_text = true;
+            });
+            return Some(python_source);
+        }
+        let identities = PythonSourceIdentities {
+            asserted: vec![content_identity],
+            analyzer_text: true,
+            ..PythonSourceIdentities::default()
+        };
+        Some(self.store_python_source(analyzer, file, identities, text))
+    }
+
+    /// The request's shared text and tree for a source the caller already
+    /// holds. The slot is reused when `content_identity` was verified against
+    /// its text or its text equals `source`; a byte comparison costs far less
+    /// than the parse it saves.
+    pub(super) fn python_source_with_text(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        content_identity: ContentIdentity,
+        source: &str,
+    ) -> Arc<super::python_rule_facts::PythonSourceFile> {
+        if let Some((identities, python_source)) = self.cached_python_source(analyzer, file) {
+            if identities.verified.contains(&content_identity) {
+                return python_source;
+            }
+            if python_source.text() == source {
+                self.add_python_source_identity(analyzer, |identities| {
+                    identities.verified.push(content_identity)
+                });
+                return python_source;
+            }
+        }
+        let identities = PythonSourceIdentities {
+            verified: vec![content_identity],
+            ..PythonSourceIdentities::default()
+        };
+        self.store_python_source(analyzer, file, identities, source.to_owned())
+    }
+
+    /// The request's shared text and tree for a source the caller holds
+    /// without a content identity, such as a helper called once per row or
+    /// per call site. The slot is reused when its text equals `source`.
+    ///
+    /// Callers that hold the slot's own text pass it back unchanged, so the
+    /// address test settles the common case without comparing the whole file
+    /// once per call. The slot keeps its allocation alive, so an equal address
+    /// and length name the same bytes.
+    pub(super) fn python_source_matching_text(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        source: &str,
+    ) -> Arc<super::python_rule_facts::PythonSourceFile> {
+        if let Some((_, python_source)) = self.cached_python_source(analyzer, file)
+            && (std::ptr::eq(python_source.text(), source) || python_source.text() == source)
+        {
+            return python_source;
+        }
+        self.store_python_source(
+            analyzer,
+            file,
+            PythonSourceIdentities::default(),
+            source.to_owned(),
+        )
+    }
+
+    /// The request's Python syntax tree for `source`, refusing recovered
+    /// syntax. Row-local Python relations visit many rows from one file, so
+    /// this avoids reparsing that source per row without retaining ASTs for
+    /// multiple files.
     pub(super) fn python_syntax_tree_for(
         &mut self,
         analyzer: &dyn IAnalyzer,
@@ -307,36 +487,57 @@ impl EnvironmentTraversalCache {
         content_identity: ContentIdentity,
         source: &str,
     ) -> Result<Arc<Tree>, &'static str> {
-        if let Some((cached_file, cached_content, result)) = self
-            .python_syntax_tree
-            .read(&memo_attribution(analyzer), Clone::clone)
-            && &cached_file == file
-            && cached_content == content_identity
-        {
-            return result;
-        }
+        self.python_source_with_text(analyzer, file, content_identity, source)
+            .complete_tree()
+            .cloned()
+    }
 
-        let result = (|| {
-            let Some(language) = crate::analyzer::parser_language_for(Language::Python) else {
-                return Err("the Python parser is unavailable");
-            };
-            let mut parser = Parser::new();
-            parser
-                .set_language(&language)
-                .map_err(|_| "the Python grammar is unavailable")?;
-            let tree = parser
-                .parse(source, None)
-                .ok_or("the selected Python source could not be parsed")?;
-            if tree.root_node().has_error() {
-                return Err("the selected Python source has recovered syntax");
-            }
-            Ok(Arc::new(tree))
-        })();
-        self.python_syntax_tree
+    fn cached_python_source(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+    ) -> Option<(
+        PythonSourceIdentities,
+        Arc<super::python_rule_facts::PythonSourceFile>,
+    )> {
+        self.python_source
+            .read(&memo_attribution(analyzer), |cached| {
+                cached
+                    .as_ref()
+                    .filter(|(cached_file, _, _)| cached_file == file)
+                    .map(|(_, identities, python_source)| {
+                        (identities.clone(), Arc::clone(python_source))
+                    })
+            })
+    }
+
+    fn add_python_source_identity(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        add: impl FnOnce(&mut PythonSourceIdentities),
+    ) {
+        self.python_source
             .read_mut(&memo_attribution(analyzer), |cached| {
-                *cached = Some((file.clone(), content_identity, result.clone()))
+                let (_, identities, _) = cached
+                    .as_mut()
+                    .expect("an identity is added only to the slot just read");
+                add(identities);
             });
-        result
+    }
+
+    fn store_python_source(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        identities: PythonSourceIdentities,
+        text: String,
+    ) -> Arc<super::python_rule_facts::PythonSourceFile> {
+        let python_source = Arc::new(super::python_rule_facts::PythonSourceFile::new(text));
+        self.python_source
+            .read_mut(&memo_attribution(analyzer), |cached| {
+                *cached = Some((file.clone(), identities, Arc::clone(&python_source)))
+            });
+        python_source
     }
 
     pub(super) fn with_shared_store(
@@ -350,12 +551,21 @@ impl EnvironmentTraversalCache {
         }
     }
 
+    /// Observe the request's cancellation in derivations this cache runs.
+    pub(super) fn with_cancellation(self, cancellation: Option<&CancellationToken>) -> Self {
+        Self {
+            cancellation: cancellation.cloned(),
+            ..self
+        }
+    }
+
     /// A parallel seed branch gets fresh diagnostic suppression and local
     /// lookups while retaining the parent query's immutable shared products.
     pub(super) fn fork_empty(&self) -> Self {
         Self {
             shared: self.shared.clone(),
             select_joined_scopes: self.select_joined_scopes,
+            cancellation: self.cancellation.clone(),
             ..Self::default()
         }
     }
@@ -445,15 +655,48 @@ impl EnvironmentTraversalCache {
         }
     }
 
-    pub(super) fn binding_use_completeness(
-        &self,
+    pub(super) fn take_binding_receipts(&mut self, analyzer: &dyn IAnalyzer) -> BindingReceipts {
+        self.replace_binding_receipts(
+            analyzer,
+            BindingReceipts {
+                uses: HashMap::default(),
+                seed_gaps: Some(HashMap::default()),
+            },
+        )
+    }
+
+    pub(super) fn replace_binding_receipts(
+        &mut self,
         analyzer: &dyn IAnalyzer,
-        value: &BindingValue,
-    ) -> Option<bool> {
-        self.binding_use_completeness
-            .read(&memo_attribution(analyzer), |completeness| {
-                completeness.get(&value.set_difference_key()).copied()
+        receipts: BindingReceipts,
+    ) -> BindingReceipts {
+        BindingReceipts {
+            uses: self
+                .binding_use_completeness
+                .read_mut(&memo_attribution(analyzer), |current| {
+                    std::mem::replace(current, receipts.uses)
+                }),
+            seed_gaps: std::mem::replace(&mut self.binding_seed_gaps, receipts.seed_gaps),
+        }
+    }
+
+    pub(super) fn record_binding_seed_gap(
+        &mut self,
+        file: &ProjectFile,
+        result: &Arc<EnvironmentFileResult>,
+        diagnostics: &[CodeQueryDiagnostic],
+    ) {
+        if let Some(gaps) = &mut self.binding_seed_gaps
+            && binding_seed_identity_gap(&result.completeness)
+            && let Some(path) = super::attributed_rows_path(file)
+            && diagnostics.iter().any(|gap| {
+                gap.code == CodeQueryDiagnosticCode::EnvironmentDerivationIncomplete
+                    && gap.impact == CodeQueryDiagnosticImpact::Incomplete
+                    && gap.withheld_rows_path.as_deref() == Some(path.as_str())
             })
+        {
+            gaps.insert(file.clone(), Arc::clone(result));
+        }
     }
 
     /// Derive (or replay) one file's lexical environment.
@@ -468,7 +711,7 @@ impl EnvironmentTraversalCache {
     ) -> Arc<EnvironmentFileResult> {
         if let Some(cached) = self
             .files
-            .read(&memo_attribution(analyzer), |memo| memo.get(file).cloned())
+            .read_mut(&memo_attribution(analyzer), |memo| memo.get(file).cloned())
         {
             return cached;
         }
@@ -589,6 +832,7 @@ impl EnvironmentTraversalCache {
 
     /// Turn one file's environment completeness into typed diagnostics, scoped
     /// to the axes the query actually depends on.
+    /// Callers must opt in to attributing withheld rows to the file.
     ///
     /// A file whose adapter records no structured import target is still
     /// authoritative about its scopes, so a `scopes` query over it must not be
@@ -598,6 +842,28 @@ impl EnvironmentTraversalCache {
         file: &ProjectFile,
         result: &EnvironmentFileResult,
         required: &[EnvironmentAxis],
+        diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    ) {
+        self.report_completeness_inner(file, result, required, false, diagnostics);
+    }
+
+    /// Report a derivation gap scoped to the file when the caller's rows are file-local.
+    pub(super) fn report_local_completeness(
+        &mut self,
+        file: &ProjectFile,
+        result: &EnvironmentFileResult,
+        required: &[EnvironmentAxis],
+        diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    ) {
+        self.report_completeness_inner(file, result, required, true, diagnostics);
+    }
+
+    fn report_completeness_inner(
+        &mut self,
+        file: &ProjectFile,
+        result: &EnvironmentFileResult,
+        required: &[EnvironmentAxis],
+        attribute_file: bool,
         diagnostics: &mut Vec<CodeQueryDiagnostic>,
     ) {
         let EnvironmentCompleteness::Incomplete { reasons, .. } = &result.completeness else {
@@ -624,10 +890,12 @@ impl EnvironmentTraversalCache {
             if unsupported {
                 // An unsupported axis is a property of the adapter, so it is
                 // reported once per language rather than once per file.
-                if !self.reported_axes.insert((language, *axis)) {
+                if !self.reporting.reported_axes.insert((language, *axis)) {
                     continue;
                 }
                 diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: super::DiagnosticOriginPaths::for_language(language),
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -650,10 +918,24 @@ impl EnvironmentTraversalCache {
                 }));
                 continue;
             }
-            if !self.reported.insert((file.clone(), code)) {
+            let withheld_rows_path = (attribute_file
+                && matches!(
+                    axis,
+                    EnvironmentAxis::Scopes | EnvironmentAxis::BindingIntervals
+                )
+                && !reasons.contains(&EnvironmentIncompleteReason::FactsUnavailable))
+            .then(|| super::attributed_rows_path(file))
+            .flatten();
+            if !self
+                .reporting
+                .reported
+                .insert((file.clone(), code, withheld_rows_path.is_some()))
+            {
                 continue;
             }
             diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: super::DiagnosticOriginPaths::single_file(file),
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -676,7 +958,7 @@ impl EnvironmentTraversalCache {
                     axis.label()
                 ),
             exhausted_roots: Vec::new(),
-                withheld_rows_path: None,
+                withheld_rows_path,
  step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
             }));
         }
@@ -696,10 +978,12 @@ impl EnvironmentTraversalCache {
         }
         let language = crate::analyzer::common::language_for_file(file);
         let code = CodeQueryDiagnosticCode::ResolutionTraceIncomplete;
-        if !self.reported.insert((file.clone(), code)) {
+        if !self.reporting.reported.insert((file.clone(), code, false)) {
             return;
         }
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: super::DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -826,6 +1110,29 @@ pub(super) struct ScopeKey {
     pub(super) index: u32,
 }
 
+/// Coverage from the adopted execution of one Except operand.
+pub(super) struct BindingReceipts {
+    pub(super) uses: HashMap<BindingKey, bool>,
+    seed_gaps: Option<HashMap<ProjectFile, Arc<EnvironmentFileResult>>>,
+}
+
+impl BindingReceipts {
+    pub(super) fn has_seed_gap_for(&self, binding: &BindingValue) -> bool {
+        self.seed_gaps
+            .as_ref()
+            .and_then(|gaps| gaps.get(binding.file()))
+            .is_some_and(|result| Arc::ptr_eq(result, &binding.result))
+    }
+}
+
+fn binding_seed_identity_gap(completeness: &EnvironmentCompleteness) -> bool {
+    completeness.covers(EnvironmentAxis::Scopes)
+        && !completeness.covers(EnvironmentAxis::BindingIntervals)
+        && matches!(completeness, EnvironmentCompleteness::Incomplete { reasons, unsupported_axes }
+            if unsupported_axes.is_empty() && !reasons.is_empty()
+                && reasons.iter().all(|reason| *reason == EnvironmentIncompleteReason::BindingIdentityUnknown))
+}
+
 /// One binding row travelling through the pipeline.
 #[derive(Debug, Clone)]
 pub(super) struct BindingValue {
@@ -856,7 +1163,7 @@ impl BindingValue {
         self.row()
     }
 
-    fn canonical_row(&self) -> &BindingRow {
+    pub(super) fn canonical_row(&self) -> &BindingRow {
         &self.result.bindings[self.row().logical_index]
     }
 
@@ -882,7 +1189,7 @@ impl BindingValue {
         &self.file
     }
 
-    fn canonical_index(&self) -> usize {
+    pub(super) fn canonical_index(&self) -> usize {
         self.canonical_row().logical_index
     }
 
@@ -1192,6 +1499,55 @@ pub(super) fn candidate_unit(candidate: &TraceCandidateRef) -> Option<&crate::an
 mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#15379: a binding seed proof cannot discharge mixed or operational inventory gaps")]
+    fn binding_seed_gap_requires_only_source_identity_gaps() {
+        use EnvironmentIncompleteReason::*;
+        use brokk_bifrost_core::analyzer::structural::spec::{BindingWorkBound, BindingWorkLimit};
+
+        let bounded = BoundedWorkLimit(BindingWorkLimit {
+            bound: BindingWorkBound::OrPatternCandidates,
+            limit: 1,
+            value: 2,
+        });
+        let gap = |reasons, unsupported_axes| EnvironmentCompleteness::Incomplete {
+            unsupported_axes,
+            reasons,
+        };
+        assert!(binding_seed_identity_gap(&gap(
+            vec![BindingIdentityUnknown],
+            vec![]
+        )));
+        assert!(!binding_seed_identity_gap(
+            &EnvironmentCompleteness::Complete
+        ));
+        assert!(!binding_seed_identity_gap(&gap(vec![], vec![])));
+        for reason in [
+            AxisUnsupported(EnvironmentAxis::Scopes),
+            AxisUnsupported(EnvironmentAxis::BindingIntervals),
+            NoStructuralAdapter,
+            FactsUnavailable,
+            SyntaxUnavailable,
+            BindingRoleUnknown,
+            bounded,
+            BindingActivationUnknown,
+            ImportTargetUnstructured,
+        ] {
+            assert!(!binding_seed_identity_gap(&gap(
+                vec![reason.clone()],
+                vec![]
+            )));
+            assert!(!binding_seed_identity_gap(&gap(
+                vec![BindingIdentityUnknown, reason],
+                vec![]
+            )));
+        }
+        assert!(!binding_seed_identity_gap(&gap(
+            vec![BindingIdentityUnknown],
+            vec![EnvironmentAxis::Scopes],
+        )));
+    }
 
     #[test]
     fn fixed_anchor_bounds_are_deterministic_and_separately_named() {
@@ -1530,6 +1886,8 @@ mod tests {
         use crate::analyzer::AnalyzerConfig;
 
         let source = "def factory(marker):\n    def inner():\n        pass\n    return inner\n";
+        let line_starts = super::super::python_rule_facts::build_line_table(source);
+        let lines = super::super::python_rule_facts::SourceLines::new(source, &line_starts);
         let project = InlineTestProject::with_language(Language::Python)
             .file("factory.py", source)
             .file("other.py", "pass\n")
@@ -1560,7 +1918,7 @@ mod tests {
         let mut cache = EnvironmentTraversalCache::default();
         assert!(
             cache
-                .python_variable_index_for(analyzer, &file, content, source, &environment)
+                .python_variable_index_for(analyzer, &file, content, lines, &environment)
                 .is_some()
         );
         assert!(
@@ -1621,7 +1979,7 @@ mod tests {
         );
         assert!(
             cache
-                .python_variable_index_for(analyzer, &file, stale, source, &environment)
+                .python_variable_index_for(analyzer, &file, stale, lines, &environment)
                 .is_none()
         );
         cache.files.read_mut(&memo_attribution(analyzer), |files| {
@@ -1631,6 +1989,84 @@ mod tests {
             cache
                 .python_return_binding_proof_for(analyzer, procedure)
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn file_windows_keep_eight_entries_and_preserve_reporting_and_joined_scopes() {
+        use super::super::tests::inline_project::InlineTestProject;
+        use crate::analyzer::AnalyzerConfig;
+
+        let mut project = InlineTestProject::with_language(Language::Python);
+        for index in 0..9 {
+            project = project.file(format!("f{index}.py"), "value = 1\n");
+        }
+        let project = project.build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        let shared = Arc::new(Mutex::new(EnvironmentTraversalStore::default()));
+        let mut cache = EnvironmentTraversalCache::with_shared_store(Arc::clone(&shared), true);
+        let kept = project.file("f8.py");
+        let evicted = project.file("f0.py");
+        cache.record_joined_scope(analyzer, &kept, 0);
+        cache.reporting.reported.insert((
+            kept.clone(),
+            CodeQueryDiagnosticCode::EnvironmentAxisUnsupported,
+            false,
+        ));
+        cache
+            .reporting
+            .reported_axes
+            .insert((Language::Python, EnvironmentAxis::Scopes));
+        let mut newest = None;
+        for index in 0..9 {
+            let file = project.file(format!("f{index}.py"));
+            newest = Some(cache.environment_for(analyzer, &file));
+        }
+        let newest = newest.expect("nine files");
+        let store_len = shared
+            .lock()
+            .unwrap()
+            .files
+            .account(|entries| entries.lock().unwrap().len());
+        assert_eq!(store_len, FILE_WINDOW_LRU_CAPACITY);
+        assert_eq!(
+            cache.files.account(|files| files.len()),
+            FILE_WINDOW_LRU_CAPACITY
+        );
+        assert!(Arc::ptr_eq(
+            &cache.environment_for(analyzer, &kept),
+            &newest
+        ));
+        let rebuilt = cache.environment_for(analyzer, &evicted);
+        let fresh = environment_for_file(analyzer, &evicted);
+        assert_eq!(format!("{rebuilt:?}"), format!("{fresh:?}"));
+        assert_eq!(
+            cache.files.account(|files| files.len()),
+            FILE_WINDOW_LRU_CAPACITY
+        );
+        assert_eq!(
+            shared
+                .lock()
+                .unwrap()
+                .files
+                .account(|entries| entries.lock().unwrap().len()),
+            FILE_WINDOW_LRU_CAPACITY
+        );
+        assert_eq!(
+            cache.joined_scopes(analyzer, &kept),
+            Some([0].into_iter().collect())
+        );
+        assert!(cache.reporting.reported.contains(&(
+            kept,
+            CodeQueryDiagnosticCode::EnvironmentAxisUnsupported,
+            false
+        )));
+        assert!(
+            cache
+                .reporting
+                .reported_axes
+                .contains(&(Language::Python, EnvironmentAxis::Scopes))
         );
     }
 }

@@ -47,6 +47,7 @@ fn fixtures() -> &'static [IteratorFixture; 2] {
                 facts,
                 fact_match,
                 python_import: None,
+                memory: Default::default(),
             };
             let mut semantic = SemanticQueryContext::new(
                 &workspace,
@@ -116,7 +117,7 @@ proptest! {
             }
         }
         let verdicts = |sets: &[_]| {
-            python_rule_facts::iterator_return_protocol_expansions(workspace.analyzer(), Some(workspace), sets, None)
+            python_rule_facts::iterator_return_protocol_expansions(workspace.analyzer(), &mut super::super::environment::EnvironmentTraversalCache::default(), Some(workspace), sets, None)
                 .into_iter().map(|expansion| match expansion.value {
                     PipelineValue::PythonRuleFact(fact) => (fact.row.proof == "proven", fact.row.completeness == "complete"),
                     _ => panic!("protocol consumer returned a different row kind"),

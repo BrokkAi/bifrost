@@ -1302,7 +1302,7 @@ fn validate_procedure(
     validate_guarded_pattern_projections_indexed(procedure)?;
 
     validate_blocks(procedure)?;
-    validate_statement_entries(procedure)?;
+    validate_point_source_sites(procedure)?;
     validate_loop_sites(procedure)?;
     let control_edges = validate_control_edges(capabilities, procedure, cancellation)?;
     validate_lifecycle_pointer_rows(
@@ -1403,37 +1403,47 @@ fn validate_loop_sites(procedure: &IndexedProcedure<'_>) -> Result<(), SemanticI
     Ok(())
 }
 
-fn validate_statement_entries(procedure: &IndexedProcedure<'_>) -> Result<(), SemanticIrError> {
-    for site in &procedure.statement_entries {
-        validate_metadata(
-            procedure.id,
+fn validate_point_source_sites(procedure: &IndexedProcedure<'_>) -> Result<(), SemanticIrError> {
+    let entries = procedure
+        .statement_entries
+        .iter()
+        .map(|site| (site.source, site.evidence, site.point, "statement entry"));
+    let aliases = procedure.program_point_sources.iter().map(|site| {
+        (
             site.source,
             site.evidence,
-            procedure,
-            "statement entry",
-        )?;
-        ensure_point(
-            procedure.id,
             site.point,
-            procedure.points.len(),
-            "statement entry",
-        )?;
-        if !has_exact_local_source_mapping(procedure, site.source) {
+            "program point source",
+        )
+    });
+    for (source, evidence, point, label) in entries.chain(aliases) {
+        validate_metadata(procedure.id, source, evidence, procedure, label)?;
+        ensure_point(procedure.id, point, procedure.points.len(), label)?;
+        if !has_exact_local_source_mapping(procedure, source) {
+            return Err(SemanticIrError::procedure(
+                procedure.id,
+                SemanticIrErrorKind::SourceScope,
+                format!("{label} {point:?} has a non-exact or foreign source mapping {source}"),
+            ));
+        }
+        if !has_complete_source_proof(procedure, source, evidence) {
+            return Err(SemanticIrError::procedure(
+                procedure.id,
+                SemanticIrErrorKind::GapContract,
+                format!("{label} {point:?} lacks complete source proof"),
+            ));
+        }
+    }
+    for site in &procedure.program_point_sources {
+        if procedure.source_mappings[site.source.index()]
+            .ast_identity
+            .is_none()
+        {
             return Err(SemanticIrError::procedure(
                 procedure.id,
                 SemanticIrErrorKind::SourceScope,
                 format!(
-                    "statement entry {:?} has a non-exact or foreign source mapping {}",
-                    site.point, site.source
-                ),
-            ));
-        }
-        if !has_complete_source_proof(procedure, site.source, site.evidence) {
-            return Err(SemanticIrError::procedure(
-                procedure.id,
-                SemanticIrErrorKind::GapContract,
-                format!(
-                    "statement entry {:?} lacks complete source proof",
+                    "program point source {:?} lacks a structural identity",
                     site.point
                 ),
             ));
@@ -4953,6 +4963,7 @@ pub(super) fn measure_base_procedure_work(procedure: &ProcedureSemanticsParts) -
         .nested_entries
         .saturating_add(procedure.source_range_holes.len())
         .saturating_add(procedure.statement_entries.len())
+        .saturating_add(procedure.program_point_sources.len())
         .saturating_add(procedure.loop_sites.len())
         .saturating_add(procedure.guard_facts.len())
         .saturating_add(procedure.cleanup_chains.stored_entries())

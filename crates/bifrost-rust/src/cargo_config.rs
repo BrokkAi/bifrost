@@ -921,7 +921,7 @@ impl RustCargoConfiguration {
                 || (Vec::new(), Vec::new()),
                 |owner| {
                     let targets = if owner.target_unsupported {
-                        vec!["bifrost-unsupported-target".to_owned()]
+                        vec![UNSUPPORTED_BUILD_TARGET.to_owned()]
                     } else {
                         owner.targets.clone()
                     };
@@ -950,9 +950,35 @@ impl RustCargoConfiguration {
         (targets, defining)
     }
 
+    /// The build a target compiled with `cfg_atoms(directory)` describes,
+    /// under the same acquisition rule: a recorded view that cannot establish
+    /// the directory's configuration names no build.
+    pub fn compile_context(&self, directory: &Path) -> RustCompileContext {
+        if self.recorded.is_some() && !self.acquisition_is_complete(directory) {
+            return RustCompileContext::Unavailable;
+        }
+        match self.configured_build_targets(directory).0.as_slice() {
+            [] => RustCompileContext::Target(None),
+            [triple] if triple != UNSUPPORTED_BUILD_TARGET => {
+                RustCompileContext::Target(Some(triple.clone()))
+            }
+            _ => RustCompileContext::Unavailable,
+        }
+    }
+
+    /// The build a host-only unit compiled with `host_cfg_atoms(directory)`
+    /// describes, under the same acquisition rule.
+    pub fn host_compile_context(&self, directory: &Path) -> RustCompileContext {
+        if self.recorded.is_some() && !self.acquisition_is_complete(directory) {
+            RustCompileContext::Unavailable
+        } else {
+            RustCompileContext::Host
+        }
+    }
+
     /// Target dependency tables follow the configured build targets. If the
     /// targets disagree, one placement cannot prove whether the edge is active.
-    pub(crate) fn dependency_predicate(&self, directory: &Path, key: &str) -> Option<bool> {
+    pub fn dependency_predicate(&self, directory: &Path, key: &str) -> Option<bool> {
         if self.recorded.is_some() && !self.acquisition_is_complete(directory) {
             return None;
         }
@@ -971,7 +997,7 @@ impl RustCargoConfiguration {
     /// triple comes from the recorded view, the same value its digest hashes
     /// (#12604); only a configuration without a recorded view uses the
     /// compile-time triple directly.
-    pub(crate) fn host_dependency_predicate(&self, key: &str) -> Option<bool> {
+    pub fn host_dependency_predicate(&self, key: &str) -> Option<bool> {
         let host = self
             .recorded
             .as_ref()
@@ -1042,6 +1068,26 @@ impl RustCargoConfiguration {
         }
         patches
     }
+}
+
+/// The build target a recorded view names when it cannot represent the
+/// configured one.
+const UNSUPPORTED_BUILD_TARGET: &str = "bifrost-unsupported-target";
+
+/// Which build a target's cfg set describes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RustCompileContext {
+    /// A build script or a host-platform crate, which Cargo compiles for the
+    /// host whatever `build.target` says.
+    Host,
+    /// The configured build target: `None` when the configuration sets no
+    /// `build.target`, so the build compiles for whichever host runs it, and
+    /// `Some` for exactly one configured triple.
+    Target(Option<String>),
+    /// The configuration names no single build: several `build.target`
+    /// values, a target the recorded view cannot represent, or a
+    /// configuration whose acquisition is incomplete.
+    Unavailable,
 }
 
 /// The target triple a build that names no target compiles for.
@@ -1211,12 +1257,27 @@ fn rustflags(value: Option<toml::Value>) -> Vec<String> {
     }
 }
 
+/// The placeholder a recorded view stores for a build target it cannot
+/// describe (for example a custom target specification file).
+const UNSUPPORTED_TARGET: &str = "bifrost-unsupported-target";
+
 fn target_dependency_predicate(target: &str, key: &str) -> Option<bool> {
+    // Nothing is known about an undescribed target: a literal key cannot be
+    // compared with it, and a cfg expression is decided only where it does not
+    // depend on target facts (empty atoms leave every target predicate
+    // undecided, so `cfg(any())` is still false).
+    let undescribed = target == UNSUPPORTED_TARGET;
     if key.starts_with("cfg(") {
-        let atoms = target_cfg_atoms(target);
+        let atoms = if undescribed {
+            BTreeSet::new()
+        } else {
+            target_cfg_atoms(target)
+        };
         Expression::parse(key)
             .ok()?
             .eval(|predicate| cfg_key_predicate(predicate, &atoms))
+    } else if undescribed {
+        None
     } else {
         Some(key == target)
     }

@@ -1581,17 +1581,12 @@ pub(crate) use fact_resolution::GoInterfaceSatisfaction;
 pub(crate) use fact_resolution::GoMethodSatisfaction;
 
 #[doc(hidden)]
-pub mod diagnostic_kinds;
+pub use brokk_bifrost_store_api::{
+    diagnostic_kinds, lexical_definition, reference_vocabulary, registry_vocabulary,
+    trace_vocabulary,
+};
 #[doc(hidden)]
 pub mod file_paths;
-#[doc(hidden)]
-pub mod lexical_definition;
-#[doc(hidden)]
-pub mod reference_vocabulary;
-#[doc(hidden)]
-pub mod registry_vocabulary;
-#[doc(hidden)]
-pub mod trace_vocabulary;
 
 mod diagnostics;
 pub use diagnostics::ResolutionDiagnostics;

@@ -337,6 +337,21 @@ impl brokk_bifrost_ruby::graph_support::RubySource for RubyAnalyzer {
         exists
     }
 
+    fn reports_unindexed_load_target(&self, file: &ProjectFile) -> bool {
+        // Membership in this generation's indexed snapshot, never the disk: a
+        // scoped session indexes only its selected sources, and a full one
+        // leaves out ignored and non-Ruby files.
+        if self.inner.indexed_blob_oid(file).is_some() {
+            return false;
+        }
+        self.record_query_incomplete(
+            brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StructureUnavailable(
+                file.clone(),
+            ),
+        );
+        true
+    }
+
     fn all_files(&self) -> Vec<ProjectFile> {
         self.inner.all_files()
     }

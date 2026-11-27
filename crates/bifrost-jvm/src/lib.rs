@@ -56,6 +56,7 @@ pub mod scala;
 mod synthetic_members;
 mod test_detection;
 mod type_parameters;
+pub mod version;
 
 pub(crate) fn source_header(source: &str, start_byte: usize, end_byte: usize) -> String {
     brokk_bifrost_core::analyzer::common::collapse_whitespace(

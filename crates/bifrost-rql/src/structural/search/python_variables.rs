@@ -4,12 +4,17 @@
 //! resolved `(scope, name)` pair shared by those tokens, so this projection
 //! derives that identity from the parsed file for the lifetime of one query.
 
-use super::python_rule_facts::{PythonRuleFactValue, make_row, named_children, row_range};
+use super::python_rule_facts::{PythonRuleFactValue, SourceLines, make_row, named_children};
 use super::*;
 use crate::analyzer::semantic::LengthDelimitedDigest;
 use crate::analyzer::structural::lexical_environment::{BindingRow, EnvironmentFileResult};
 use crate::analyzer::structural::occurrence_rows::OccurrenceRow;
 use crate::analyzer::structural::resolution::EnvironmentAxis;
+use crate::cancellation::{CancellationToken, is_cancelled_at_checkpoint};
+use brokk_bifrost_core::analyzer::tree_walk::{
+    CancellableNamedTreeWalk, WalkControl, walk_named_tree_preorder,
+    walk_named_tree_preorder_cancellable,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tree_sitter::Node;
@@ -420,22 +425,23 @@ pub(super) fn file_local_value_oracle(
     environment_cache: &mut super::environment::EnvironmentTraversalCache,
     file: &ProjectFile,
     facts: &super::super::facts::FileFacts,
+    attribute_file: bool,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> Option<PythonLocalValueOracle> {
     let environment = environment_cache.environment_for(analyzer, file);
-    environment_cache.report_completeness(
-        file,
-        &environment,
-        &[EnvironmentAxis::Scopes, EnvironmentAxis::BindingIntervals],
-        diagnostics,
-    );
+    let required = &[EnvironmentAxis::Scopes, EnvironmentAxis::BindingIntervals];
+    if attribute_file {
+        environment_cache.report_local_completeness(file, &environment, required, diagnostics);
+    } else {
+        environment_cache.report_completeness(file, &environment, required, diagnostics);
+    }
     let dynamic_scope_calls = environment_cache.python_dynamic_scope_calls(analyzer, file);
     environment_cache
         .python_variable_index_for(
             analyzer,
             file,
             facts.source_identity(),
-            facts.source(),
+            SourceLines::of_facts(facts),
             &environment,
         )
         .map(|index| local_value_oracle(&index, facts, &dynamic_scope_calls))
@@ -505,14 +511,26 @@ fn scope_kind(node: Node<'_>) -> Option<LexicalScopeKind> {
     }
 }
 
+/// Named nodes of `root`'s tree, `root` first, in source-order preorder.
 fn syntax_nodes<'tree>(root: Node<'tree>) -> Vec<Node<'tree>> {
     let mut nodes = Vec::new();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
+    walk_named_tree_preorder(root, true, |node| {
         nodes.push(node);
-        stack.extend(named_children(node).into_iter().rev());
-    }
+        WalkControl::Continue
+    });
     nodes
+}
+
+/// `syntax_nodes`, or `None` when `cancellation` fires during the walk.
+fn syntax_nodes_cancellable<'tree>(
+    root: Node<'tree>,
+    cancellation: Option<&CancellationToken>,
+) -> Option<Vec<Node<'tree>>> {
+    let mut nodes = Vec::new();
+    match walk_named_tree_preorder_cancellable(root, true, cancellation, |node| nodes.push(node)) {
+        CancellableNamedTreeWalk::Complete { .. } => Some(nodes),
+        CancellableNamedTreeWalk::Cancelled => None,
+    }
 }
 
 fn contains_node(outer: Node<'_>, inner: Node<'_>) -> bool {
@@ -671,11 +689,19 @@ fn add_binding_nodes<'tree>(
     }
 }
 
-fn raw_definitions<'tree>(root: Node<'tree>, source: &str) -> Vec<RawDefinition<'tree>> {
-    let nodes = syntax_nodes(root);
+/// `nodes` is `syntax_nodes` of the file's root. `None` only when
+/// `cancellation` fires.
+fn raw_definitions<'tree>(
+    nodes: &[Node<'tree>],
+    source: &str,
+    cancellation: Option<&CancellationToken>,
+) -> Option<Vec<RawDefinition<'tree>>> {
     let mut output = Vec::new();
     let mut seen = HashSet::new();
-    for node in nodes.iter().copied() {
+    for (ordinal, node) in nodes.iter().copied().enumerate() {
+        if is_cancelled_at_checkpoint(cancellation, ordinal) {
+            return None;
+        }
         match node.kind() {
             "function_definition" => {
                 add_binding_nodes(node, "function_declaration", source, &mut output, &mut seen);
@@ -761,7 +787,7 @@ fn raw_definitions<'tree>(root: Node<'tree>, source: &str) -> Vec<RawDefinition<
             _ => {}
         }
     }
-    output
+    Some(output)
 }
 
 fn is_in_import_or_directive(node: Node<'_>) -> bool {
@@ -894,8 +920,8 @@ fn is_closure_access(
         && !is_global
 }
 
-fn definition_range(source: &str, node: Node<'_>) -> CodeQueryRange {
-    row_range(source, node.start_byte()..node.end_byte())
+fn definition_range(lines: SourceLines<'_>, node: Node<'_>) -> CodeQueryRange {
+    lines.row_range(node.start_byte()..node.end_byte())
 }
 
 fn statement_location(node: Node<'_>) -> Option<((usize, usize), (usize, usize))> {
@@ -1145,7 +1171,12 @@ fn class_base_name(node: Node<'_>, source: &str) -> Option<String> {
     }
 }
 
-fn local_class_infos(nodes: &[Node<'_>], source: &str) -> Vec<LocalClassInfo> {
+/// `None` only when `cancellation` fires.
+fn local_class_infos(
+    nodes: &[Node<'_>],
+    source: &str,
+    cancellation: Option<&CancellationToken>,
+) -> Option<Vec<LocalClassInfo>> {
     let mut classes = nodes
         .iter()
         .copied()
@@ -1174,11 +1205,15 @@ fn local_class_infos(nodes: &[Node<'_>], source: &str) -> Vec<LocalClassInfo> {
             })
         })
         .collect::<Vec<_>>();
-    for function in nodes
+    for (ordinal, function) in nodes
         .iter()
         .copied()
         .filter(|node| node.kind() == "function_definition")
+        .enumerate()
     {
+        if is_cancelled_at_checkpoint(cancellation, ordinal) {
+            return None;
+        }
         let Some(class) = function_class(function) else {
             continue;
         };
@@ -1192,7 +1227,7 @@ fn local_class_infos(nodes: &[Node<'_>], source: &str) -> Vec<LocalClassInfo> {
             info.methods.insert(name.to_owned());
         }
     }
-    classes
+    Some(classes)
 }
 
 fn local_class_index(classes: &[LocalClassInfo]) -> HashMap<String, Option<usize>> {
@@ -1210,18 +1245,26 @@ fn local_class_index(classes: &[LocalClassInfo]) -> HashMap<String, Option<usize
     class_by_name
 }
 
+/// Whether the class inherits from `ancestor_name`: the inner `None` means
+/// the ancestry is incomplete. The outer `None` means `cancellation` fired.
 fn class_inherits_from(
     class_index: usize,
     ancestor_name: &str,
     classes: &[LocalClassInfo],
     class_by_name: &HashMap<String, Option<usize>>,
-) -> Option<bool> {
+    cancellation: Option<&CancellationToken>,
+) -> Option<Option<bool>> {
     let mut pending = classes[class_index].bases.clone();
     let mut visited = HashSet::new();
     let mut complete = true;
     while let Some(name) = pending.pop() {
+        // A dense hierarchy can enqueue its whole ancestry graph; poll per
+        // ancestor.
+        if crate::cancellation::optional_is_cancelled(cancellation) {
+            return None;
+        }
         if name == ancestor_name {
-            return Some(true);
+            return Some(Some(true));
         }
         if !visited.insert(name.clone()) || name == "object" {
             continue;
@@ -1231,26 +1274,28 @@ fn class_inherits_from(
             Some(None) | None => complete = false,
         }
     }
-    complete.then_some(false)
+    Some(complete.then_some(false))
 }
 
+/// `None` only when `cancellation` fires.
 fn method_override_flags(
     function: Node<'_>,
     source: &str,
     classes: &[LocalClassInfo],
     class_by_name: &HashMap<String, Option<usize>>,
-) -> (Option<bool>, Option<bool>) {
+    cancellation: Option<&CancellationToken>,
+) -> Option<(Option<bool>, Option<bool>)> {
     let Some(class) = function_class(function) else {
-        return (Some(false), Some(false));
+        return Some((Some(false), Some(false)));
     };
     let Some(class_index) = classes.iter().position(|info| info.node_id == class.id()) else {
-        return (None, None);
+        return Some((None, None));
     };
     let Some(method_name) = function
         .child_by_field_name("name")
         .and_then(|name| super::python_rule_facts::node_text(source, name))
     else {
-        return (None, None);
+        return Some((None, None));
     };
     let mut overrides = false;
     let mut override_complete = true;
@@ -1267,6 +1312,10 @@ fn method_override_flags(
                 let mut pending = classes[*base_index].bases.clone();
                 let mut visited = HashSet::from([*base_index]);
                 while let Some(ancestor_name) = pending.pop() {
+                    // Each direct base restarts this walk; poll per ancestor.
+                    if crate::cancellation::optional_is_cancelled(cancellation) {
+                        return None;
+                    }
                     if ancestor_name == "object" {
                         continue;
                     }
@@ -1298,16 +1347,27 @@ fn method_override_flags(
     let mut is_overridden = false;
     let mut overridden_complete = true;
     for (index, info) in classes.iter().enumerate() {
+        // Each class can cost an ancestry walk (#14609); poll per class so
+        // one method in a large hierarchy cannot hold off the deadline.
+        if crate::cancellation::optional_is_cancelled(cancellation) {
+            return None;
+        }
         if index == class_index || !info.methods.contains(method_name) {
             continue;
         }
-        match class_inherits_from(index, &classes[class_index].name, classes, class_by_name) {
+        match class_inherits_from(
+            index,
+            &classes[class_index].name,
+            classes,
+            class_by_name,
+            cancellation,
+        )? {
             Some(true) => is_overridden = true,
             Some(false) => {}
             None => overridden_complete = false,
         }
     }
-    (
+    Some((
         is_overriding,
         if is_overridden {
             Some(true)
@@ -1316,7 +1376,7 @@ fn method_override_flags(
         } else {
             None
         },
-    )
+    ))
 }
 
 fn annotated_assignment_node(node: Node<'_>) -> Option<Node<'_>> {
@@ -1762,7 +1822,7 @@ fn loop_is_policy_excluded(
 
 fn loop_info(
     node: Node<'_>,
-    source: &str,
+    lines: SourceLines<'_>,
     scopes: &[LexicalScope<'_>],
     scope_by_node: &HashMap<usize, usize>,
     locals: &[HashSet<String>],
@@ -1777,7 +1837,7 @@ fn loop_info(
     Some(PythonVariableLoopInfo {
         start_byte: loop_node.start_byte(),
         end_byte: loop_node.end_byte(),
-        range: definition_range(source, loop_node),
+        range: definition_range(lines, loop_node),
         body_start_byte: body.start_byte(),
         body_end_byte: body.end_byte(),
         statement_container,
@@ -1785,7 +1845,7 @@ fn loop_info(
         has_body_read: false,
         policy_excluded: loop_is_policy_excluded(
             loop_node,
-            source,
+            lines.source(),
             scopes,
             scope_by_node,
             locals,
@@ -1816,14 +1876,22 @@ fn variable_id(
     digest.finish().to_string()
 }
 
+/// Group one parsed file's Python bindings and uses into lexical variables.
+///
+/// Returns `None` only when `cancellation` fires. A cancelled derivation is
+/// partial, so the caller must neither cache nor use it: every loop below polls
+/// cancellation, so the query stops at its deadline instead of finishing the
+/// whole file first (#14583).
 pub(super) fn derive(
     file: &ProjectFile,
-    source: &str,
+    lines: SourceLines<'_>,
     tree: &tree_sitter::Tree,
     environment: &EnvironmentFileResult,
-) -> PythonVariableIndex {
+    cancellation: Option<&CancellationToken>,
+) -> Option<PythonVariableIndex> {
     let root = tree.root_node();
-    let nodes = syntax_nodes(root);
+    let nodes = syntax_nodes_cancellable(root, cancellation)?;
+    let source = lines.source();
     let mut scopes = vec![LexicalScope {
         node: root,
         parent: None,
@@ -1833,7 +1901,10 @@ pub(super) fn derive(
         write_inventory_open: false,
     }];
     let mut scope_by_node = HashMap::from([(root.id(), 0_usize)]);
-    for node in nodes.iter().copied().skip(1) {
+    for (ordinal, node) in nodes.iter().copied().enumerate().skip(1) {
+        if is_cancelled_at_checkpoint(cancellation, ordinal) {
+            return None;
+        }
         let inherited = enclosing_scope(node, &scope_by_node);
         if let Some(kind) = scope_kind(node)
             && kind != LexicalScopeKind::Module
@@ -1851,7 +1922,10 @@ pub(super) fn derive(
         }
     }
 
-    for node in nodes.iter().copied() {
+    for (ordinal, node) in nodes.iter().copied().enumerate() {
+        if is_cancelled_at_checkpoint(cancellation, ordinal) {
+            return None;
+        }
         if node.kind() == "wildcard_import" {
             // Record unknown writes once in the importing execution namespace.
             // A module's wildcard import cannot rebind unrelated function locals.
@@ -1877,26 +1951,40 @@ pub(super) fn derive(
         }
     }
 
-    let mut definitions = raw_definitions(root, source);
-    for definition in &mut definitions {
+    let mut definitions = raw_definitions(&nodes, source, cancellation)?;
+    for (ordinal, definition) in definitions.iter_mut().enumerate() {
+        if is_cancelled_at_checkpoint(cancellation, ordinal) {
+            return None;
+        }
         definition.scope =
             definition_scope(definition.node, definition.kind, &scopes, &scope_by_node);
     }
     let locals = local_names(&definitions, &scopes);
-    let local_classes = local_class_infos(&nodes, source);
+    let local_classes = local_class_infos(&nodes, source, cancellation)?;
     let pytest_aliases = pytest_module_aliases(environment);
     let class_by_name = local_class_index(&local_classes);
-    let method_flags_by_function = nodes
+    let mut method_flags_by_function = HashMap::new();
+    for (ordinal, function) in nodes
         .iter()
         .copied()
         .filter(|node| node.kind() == "function_definition")
-        .map(|function| {
-            (
-                function.id(),
-                method_override_flags(function, source, &local_classes, &class_by_name),
-            )
-        })
-        .collect::<HashMap<_, _>>();
+        .enumerate()
+    {
+        // Module-level functions return before the hierarchy polls.
+        if is_cancelled_at_checkpoint(cancellation, ordinal) {
+            return None;
+        }
+        method_flags_by_function.insert(
+            function.id(),
+            method_override_flags(
+                function,
+                source,
+                &local_classes,
+                &class_by_name,
+                cancellation,
+            )?,
+        );
+    }
     let mut resolved_definitions = Vec::with_capacity(definitions.len());
     let valid_nonlocals = scopes.iter().enumerate().all(|(scope, info)| {
         info.nonlocals
@@ -1909,7 +1997,10 @@ pub(super) fn derive(
             .covers(EnvironmentAxis::BindingIntervals)
         && !root.has_error()
         && valid_nonlocals;
-    for definition in definitions {
+    for (ordinal, definition) in definitions.into_iter().enumerate() {
+        if is_cancelled_at_checkpoint(cancellation, ordinal) {
+            return None;
+        }
         let Some((scope, is_global, is_nonlocal)) =
             resolved_scope(&definition.name, definition.scope, &scopes, &locals)
         else {
@@ -1931,7 +2022,12 @@ pub(super) fn derive(
     let mut group_by_key = HashMap::<(usize, String), usize>::new();
     let mut group_of_definition_node = HashMap::<usize, usize>::new();
     let mut definition_nodes = HashMap::<(usize, usize), Node<'_>>::new();
+    // A loop definition's body analysis can be expensive (#14609); poll per
+    // definition so one definition bounds the time past the deadline.
     for definition in &resolved_definitions {
+        if crate::cancellation::optional_is_cancelled(cancellation) {
+            return None;
+        }
         let key = (definition.scope, definition.name.clone());
         let index = *group_by_key.entry(key.clone()).or_insert_with(|| {
             let index = variables.len();
@@ -1979,7 +2075,7 @@ pub(super) fn derive(
         variable.definitions.push(PythonVariableDefinition {
             start_byte: definition.node.start_byte(),
             end_byte: definition.node.end_byte(),
-            range: definition_range(source, definition.node),
+            range: definition_range(lines, definition.node),
             kind: definition.kind,
             assignment_value,
             assignment_unconditional,
@@ -2005,7 +2101,7 @@ pub(super) fn derive(
                 .then(|| {
                     loop_info(
                         definition.node,
-                        source,
+                        lines,
                         &scopes,
                         &scope_by_node,
                         &locals,
@@ -2021,11 +2117,15 @@ pub(super) fn derive(
         );
     }
 
-    for node in nodes
+    for (ordinal, node) in nodes
         .iter()
         .copied()
         .filter(|node| node.kind() == "identifier")
+        .enumerate()
     {
+        if is_cancelled_at_checkpoint(cancellation, ordinal) {
+            return None;
+        }
         if group_of_definition_node.contains_key(&node.id())
             || is_in_import_or_directive(node)
             || is_attribute_label(node)
@@ -2053,7 +2153,7 @@ pub(super) fn derive(
         variable.uses.push(PythonVariableUse {
             start_byte: node.start_byte(),
             end_byte: node.end_byte(),
-            range: definition_range(source, node),
+            range: definition_range(lines, node),
             access: "read",
             nested_scope: is_closure_access(raw_scope, scope, &scopes, is_global),
             statement_container: location.map(|(container, _)| container),
@@ -2061,7 +2161,10 @@ pub(super) fn derive(
         });
     }
 
-    for definition in &resolved_definitions {
+    for (ordinal, definition) in resolved_definitions.iter().enumerate() {
+        if is_cancelled_at_checkpoint(cancellation, ordinal) {
+            return None;
+        }
         if definition.kind == "parameter" {
             continue;
         }
@@ -2078,7 +2181,7 @@ pub(super) fn derive(
             variable.uses.push(PythonVariableUse {
                 start_byte: definition.node.start_byte(),
                 end_byte: definition.node.end_byte(),
-                range: definition_range(source, definition.node),
+                range: definition_range(lines, definition.node),
                 access: "read",
                 nested_scope,
                 statement_container: location.map(|(container, _)| container),
@@ -2088,7 +2191,7 @@ pub(super) fn derive(
         variable.uses.push(PythonVariableUse {
             start_byte: definition.node.start_byte(),
             end_byte: definition.node.end_byte(),
-            range: definition_range(source, definition.node),
+            range: definition_range(lines, definition.node),
             access: "write",
             nested_scope,
             statement_container: location.map(|(container, _)| container),
@@ -2096,8 +2199,12 @@ pub(super) fn derive(
         });
     }
 
+    // Each loop definition scans its variable's uses; poll per definition.
     for variable in &mut variables {
         for definition in &mut variable.definitions {
+            if crate::cancellation::optional_is_cancelled(cancellation) {
+                return None;
+            }
             if let Some(loop_info) = &mut definition.loop_info {
                 loop_info.has_body_read = variable.uses.iter().any(|usage| {
                     usage.access == "read"
@@ -2108,7 +2215,10 @@ pub(super) fn derive(
         }
     }
 
-    for variable in &mut variables {
+    for (ordinal, variable) in variables.iter_mut().enumerate() {
+        if is_cancelled_at_checkpoint(cancellation, ordinal) {
+            return None;
+        }
         variable.definitions.sort_by_key(|definition| {
             (definition.start_byte, definition.end_byte, definition.kind)
         });
@@ -2147,8 +2257,14 @@ pub(super) fn derive(
             })
         })
         .collect::<HashMap<_, _>>();
+    // Each definition rediscovers its assignment's targets, so a wide
+    // destructuring assignment costs targets x targets here; poll per
+    // definition.
     for variable in &mut variables {
         for definition in &mut variable.definitions {
+            if crate::cancellation::optional_is_cancelled(cancellation) {
+                return None;
+            }
             let node = definition_nodes[&(definition.start_byte, definition.end_byte)];
             let siblings = tuple_assignment_siblings(node);
             if siblings.len() > 1 {
@@ -2160,7 +2276,11 @@ pub(super) fn derive(
     }
 
     let mut index = PythonVariableIndex::default();
+    // Poll per variable: a few variables can carry thousands of rows.
     for variable in variables {
+        if crate::cancellation::optional_is_cancelled(cancellation) {
+            return None;
+        }
         let scope = &scopes[variable.scope];
         let content_identity = environment
             .scopes
@@ -2206,7 +2326,7 @@ pub(super) fn derive(
         }
         index.groups.push(facts);
     }
-    index
+    Some(index)
 }
 
 fn variable_row(file: &ProjectFile, facts: Arc<PythonVariableFacts>) -> PipelineExpansion {
@@ -2228,6 +2348,7 @@ fn variable_row(file: &ProjectFile, facts: Arc<PythonVariableFacts>) -> Pipeline
         facts.complete,
         facts.reason.clone(),
     );
+    value.file_local_completeness = true;
     value.row.id = facts.id.clone();
     value.row.variable_id = Some(facts.id.clone());
     value.row.name = Some(facts.name.clone());
@@ -2260,11 +2381,14 @@ pub(super) fn variable_of_binding_expansions(
     {
         return Vec::new();
     }
-    let Some(source) = analyzer.get_source(&CodeUnit::file_scope(value.file().clone()), false)
-    else {
+    let Some(source) = environment_cache.python_source_text_for(
+        analyzer,
+        value.file(),
+        value.row().content_identity,
+    ) else {
         return Vec::new();
     };
-    environment_cache.report_completeness(
+    environment_cache.report_local_completeness(
         value.file(),
         &value.result,
         &[EnvironmentAxis::Scopes, EnvironmentAxis::BindingIntervals],
@@ -2274,7 +2398,7 @@ pub(super) fn variable_of_binding_expansions(
         analyzer,
         value.file(),
         value.row().content_identity,
-        &source,
+        source.lines(),
         &value.result,
     ) else {
         return Vec::new();
@@ -2294,21 +2418,24 @@ pub(super) fn variable_of_occurrence_expansions(
         return Vec::new();
     }
     let environment = environment_cache.environment_for(analyzer, &value.row.file);
-    environment_cache.report_completeness(
+    environment_cache.report_local_completeness(
         &value.row.file,
         &environment,
         &[EnvironmentAxis::Scopes, EnvironmentAxis::BindingIntervals],
         diagnostics,
     );
-    let Some(source) = analyzer.get_source(&CodeUnit::file_scope(value.row.file.clone()), false)
-    else {
+    let Some(source) = environment_cache.python_source_text_for(
+        analyzer,
+        &value.row.file,
+        value.row.content_identity,
+    ) else {
         return Vec::new();
     };
     let Some(index) = environment_cache.python_variable_index_for(
         analyzer,
         &value.row.file,
         value.row.content_identity,
-        &source,
+        source.lines(),
         &environment,
     ) else {
         return Vec::new();
@@ -2343,11 +2470,13 @@ pub(super) fn variable_peer_expansions(
     {
         return Vec::new();
     }
-    let Some(source) = analyzer.get_source(&CodeUnit::file_scope(value.file.clone()), false) else {
+    let Some(source) =
+        environment_cache.python_source_text_for(analyzer, &value.file, facts.content_identity)
+    else {
         return Vec::new();
     };
     let environment = environment_cache.environment_for(analyzer, &value.file);
-    environment_cache.report_completeness(
+    environment_cache.report_local_completeness(
         &value.file,
         &environment,
         &[EnvironmentAxis::Scopes, EnvironmentAxis::BindingIntervals],
@@ -2357,7 +2486,7 @@ pub(super) fn variable_peer_expansions(
         analyzer,
         &value.file,
         facts.content_identity,
-        &source,
+        source.lines(),
         &environment,
     ) else {
         return Vec::new();
@@ -2389,6 +2518,7 @@ fn variable_peers(
                 complete,
                 (!complete).then(|| "python_lexical_variable_incomplete".to_owned()),
             );
+            row.file_local_completeness = true;
             let mut digest = LengthDelimitedDigest::new(VARIABLE_ID_DOMAIN);
             digest.push(b"peer");
             digest.push(facts.id.as_bytes());
@@ -2500,6 +2630,7 @@ pub(super) fn nested_loop_expansions(value: &PythonRuleFactValue) -> Vec<Pipelin
                 facts.complete,
                 facts.reason.clone(),
             );
+            row.file_local_completeness = true;
             let mut digest = LengthDelimitedDigest::new(VARIABLE_ID_DOMAIN);
             digest.push(b"nested_loop");
             digest.push(facts.id.as_bytes());
@@ -2556,6 +2687,7 @@ pub(super) fn definitions(value: &PythonRuleFactValue) -> Vec<PipelineExpansion>
                 facts.complete,
                 facts.reason.clone(),
             );
+            row.file_local_completeness = true;
             row.row.variable_id = Some(facts.id.clone());
             row.row.name = Some(facts.name.clone());
             row.row.scope_kind = Some(facts.scope_kind);
@@ -2613,6 +2745,7 @@ pub(super) fn uses(value: &PythonRuleFactValue) -> Vec<PipelineExpansion> {
                 facts.complete,
                 facts.reason.clone(),
             );
+            row.file_local_completeness = true;
             row.row.variable_id = Some(facts.id.clone());
             row.row.name = Some(facts.name.clone());
             row.row.scope_kind = Some(facts.scope_kind);
@@ -2624,4 +2757,56 @@ pub(super) fn uses(value: &PythonRuleFactValue) -> Vec<PipelineExpansion> {
             pipeline_expansion(PipelineValue::PythonRuleFact(Box::new(row)))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#14583: review found method_override_flags walked classes and ancestries unpolled")]
+    fn override_classification_stops_at_the_deadline() {
+        // A defines m; B(A) does not; C(B) defines m again.
+        let source = "class A:\n    def m(self):\n        pass\nclass B(A):\n    pass\nclass C(B):\n    def m(self):\n        pass\n";
+        let tree = super::super::python_rule_facts::parse_python(source).expect("parse");
+        let nodes = syntax_nodes(tree.root_node());
+        let classes = local_class_infos(&nodes, source, None).expect("uncancelled");
+        let class_by_name = local_class_index(&classes);
+        let method = |class: &str| {
+            nodes
+                .iter()
+                .copied()
+                .find(|node| {
+                    node.kind() == "function_definition"
+                        && function_class(*node)
+                            .and_then(|owner| owner.child_by_field_name("name"))
+                            .and_then(|name| {
+                                super::super::python_rule_facts::node_text(source, name)
+                            })
+                            == Some(class)
+                })
+                .expect("the class defines m")
+        };
+        // C.m first walks B's ancestry to find A.m; A.m first scans the other
+        // classes for overriders. Either way the first poll is the deadline.
+        for (class, expected) in [
+            ("C", (Some(true), Some(false))),
+            ("A", (Some(false), Some(true))),
+        ] {
+            let function = method(class);
+            assert_eq!(
+                method_override_flags(function, source, &classes, &class_by_name, None),
+                Some(expected),
+                "{class}.m without a deadline"
+            );
+            let token = CancellationToken::timeout_after_checks_for_test(1);
+            assert_eq!(
+                method_override_flags(function, source, &classes, &class_by_name, Some(&token)),
+                None,
+                "{class}.m past the deadline"
+            );
+            assert!(token.is_timed_out());
+        }
+    }
 }

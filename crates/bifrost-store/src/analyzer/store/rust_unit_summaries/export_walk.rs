@@ -30,6 +30,19 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub(super) trait WalkUnits {
     /// The live summary id of `unit_key`, or `None` when it is unavailable.
     fn fetch(&mut self, unit_key: [u8; 32]) -> Result<Option<i64>>;
+    /// Membership of an own endpoint. Foreign walking is shared; the
+    /// test-only legacy leg supplies its independent local row source.
+    fn own_export_present(
+        &mut self,
+        conn: &Connection,
+        unit_key: [u8; 32],
+        _topology_id: i64,
+        namespace: &str,
+        target: (&str, &str),
+    ) -> Result<bool> {
+        Ok(conn.prepare_cached(&super::staged::sql("SELECT EXISTS(SELECT 1 FROM $stage.exports WHERE unit_key=?1 AND module_path=?2 AND namespace=?3 AND name=?4)"))?
+            .query_row(params![unit_key.as_slice(),target.0,namespace,target.1],|row|row.get(0))?)
+    }
     /// Record that the fetched unit was read for `kind`.
     fn note(&mut self, unit_key: [u8; 32], kind: ReadKind);
 }
@@ -41,6 +54,29 @@ impl WalkUnits for super::ForeignReader<'_> {
 
     fn note(&mut self, unit_key: [u8; 32], kind: ReadKind) {
         super::ForeignReader::note(self, unit_key, kind);
+    }
+}
+
+#[cfg(test)]
+pub(super) struct LegacyWalkUnits<'a, T>(pub(super) &'a mut T);
+#[cfg(test)]
+impl<T: WalkUnits> WalkUnits for LegacyWalkUnits<'_, T> {
+    fn fetch(&mut self, key: [u8; 32]) -> Result<Option<i64>> {
+        self.0.fetch(key)
+    }
+    fn note(&mut self, key: [u8; 32], kind: ReadKind) {
+        self.0.note(key, kind);
+    }
+    fn own_export_present(
+        &mut self,
+        conn: &Connection,
+        _unit_key: [u8; 32],
+        topology_id: i64,
+        namespace: &str,
+        target: (&str, &str),
+    ) -> Result<bool> {
+        Ok(conn.prepare_cached("/* debug-only */ SELECT EXISTS(SELECT 1 FROM main.rust_crate_exports WHERE topology_id=?1 AND module_path=?2 AND namespace=?3 AND name=?4)")?
+            .query_row(params![topology_id,target.0,namespace,target.1],|row|row.get(0))?)
     }
 }
 
@@ -266,15 +302,13 @@ impl ExportWalk {
         let (target_unit_key, target_module_path, target_name) = target;
         let same_unit = target_unit_key == unit_key;
         let target_summary = if same_unit {
-            let published: bool = conn
-                .prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM main.rust_crate_exports
-                     WHERE topology_id = ?1 AND module_path = ?2 AND namespace = ?3 AND name = ?4)",
-                )?
-                .query_row(
-                    params![topology_id, target_module_path, namespace, target_name],
-                    |row| row.get(0),
-                )?;
+            let published = units.own_export_present(
+                conn,
+                unit_key,
+                topology_id,
+                namespace,
+                (&target_module_path, &target_name),
+            )?;
             if !published {
                 return Ok(None);
             }
@@ -424,6 +458,17 @@ mod tests {
     struct Units(HashMap<[u8; 32], i64>);
 
     impl WalkUnits for Units {
+        fn own_export_present(
+            &mut self,
+            conn: &Connection,
+            unit_key: [u8; 32],
+            topology_id: i64,
+            namespace: &str,
+            target: (&str, &str),
+        ) -> Result<bool> {
+            LegacyWalkUnits(self).own_export_present(conn, unit_key, topology_id, namespace, target)
+        }
+
         fn fetch(&mut self, unit_key: [u8; 32]) -> Result<Option<i64>> {
             Ok(self.0.get(&unit_key).copied())
         }

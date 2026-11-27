@@ -11,6 +11,60 @@ pub(in crate::analyzer::store) const RULE_GAPS_SQL: &str =
 pub(in crate::analyzer::store) const RULE_COMPILATIONS_SQL: &str = "SELECT compilation_id,project_path,inventory_open,json(inventory_gap_indices) FROM csharp_compilations WHERE set_id=?1";
 pub(in crate::analyzer::store) const RULE_ITEMS_SQL: &str = "SELECT compilation_id,ordinal,kind,rel_path,json(excluded_trees),json(gap_indices) FROM csharp_compilation_items WHERE set_id=?1";
 
+/// A publication check scoped to its caller-owned transaction. Only this
+/// module can construct it, and the fence lends it only to its read callback.
+pub(super) struct ValidatedCSharpSet<'tx> {
+    conn: &'tx Connection,
+    captured: CSharpCompilationSetRef,
+}
+
+impl ValidatedCSharpSet<'_> {
+    pub(super) fn assert_for(&self, conn: &Connection, set: i64, digest: [u8; 32]) {
+        assert!(
+            !conn.is_autocommit(),
+            "validated C# reads require the borrowed transaction"
+        );
+        assert!(
+            std::ptr::eq(self.conn, conn),
+            "C# proof belongs to another connection"
+        );
+        assert_eq!(
+            (self.captured.id, self.captured.output_digest),
+            (set, digest)
+        );
+    }
+}
+
+// This helper borrows its caller's read transaction. Transaction boundaries
+// belong to the owning ReaderGuard (or the inventory's fenced operation).
+pub(super) fn with_captured_set<T>(
+    conn: &Connection,
+    captured: CSharpCompilationSetRef,
+    read: impl FnOnce(&ValidatedCSharpSet<'_>) -> Result<T>,
+) -> Result<T> {
+    assert!(
+        !conn.is_autocommit(),
+        "captured C# publication reads require a caller-owned WAL transaction"
+    );
+    let CSharpCompilationSetRef {
+        id: set,
+        output_digest: digest,
+    } = captured;
+    let actual = conn
+        .query_row(
+            CAPTURED_SET_SQL,
+            params![set, derivation_identity()],
+            |row| row.get::<_, [u8; 32]>(0),
+        )
+        .optional()?;
+    if actual != Some(digest) {
+        return Err(StoreError::revision_retired(format!(
+            "captured C# publication ({set}, {digest:?}) is unavailable or replaced: {actual:?}"
+        )));
+    }
+    read(&ValidatedCSharpSet { conn, captured })
+}
+
 /// Clones share initialization, including an admission-refused request-only value.
 #[derive(Debug, Default)]
 pub struct CSharpRuleIndexHandle(OnceLock<Result<Option<Arc<CSharpRuleIndex>>>>);
@@ -22,28 +76,35 @@ impl CSharpRuleIndexHandle {
         set: i64,
         digest: [u8; 32],
     ) -> Result<Option<Arc<CSharpRuleIndex>>> {
-        let index = self
-            .0
-            .get_or_init(|| {
-                let conn = store.read_conn()?;
-                if conn
-                    .query_row(
-                        SET_MEMBERSHIP_SQL,
-                        params![set, derivation_identity()],
-                        |row| row.get::<_, i64>(0),
-                    )
-                    .optional()?
-                    .is_none()
-                {
-                    return Ok(None);
-                }
-                CSharpRuleIndex::load(&conn, store.retention_budget(), set, digest).map(Some)
-            })
-            .clone()?;
-        if let Some(index) = &index {
-            index.validate(set, digest);
-        }
-        Ok(index)
+        let mut conn = store.read_conn()?;
+        // Recheck even an initialized handle: GC may have reclaimed its set
+        // while the immutable rule bytes remained in the operation's cache.
+        conn.with_read_transaction(|conn| {
+            with_captured_set(
+                conn,
+                CSharpCompilationSetRef {
+                    id: set,
+                    output_digest: digest,
+                },
+                |_validated| {
+                    let index = self
+                        .0
+                        .get_or_init(|| {
+                            CSharpRuleIndex::load(conn, store.retention_budget(), set, digest)
+                                .map(Some)
+                        })
+                        .clone()?;
+                    if let Some(index) = &index
+                        && (index.data.set, index.data.digest) != (set, digest)
+                    {
+                        return Err(StoreError::revision_retired(format!(
+                            "C# rule handle differs from captured publication ({set}, {digest:?})"
+                        )));
+                    }
+                    Ok(index)
+                },
+            )
+        })
     }
 }
 
@@ -232,7 +293,11 @@ impl CSharpRuleIndex {
         // select narrow columns and resolve indices in this decoded table.
         let (actual, encoded): ([u8; 32], String) =
             conn.query_row(RULE_GAPS_SQL, [set], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        debug_assert_eq!(digest, actual);
+        if digest != actual {
+            return Err(StoreError::revision_retired(format!(
+                "C# publication {set} digest changed from {digest:?} to {actual:?}"
+            )));
+        }
         let gaps = decode_gaps(&encoded)?;
         #[cfg(test)]
         WORK.with(|work| {

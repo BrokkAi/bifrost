@@ -38,7 +38,8 @@ pub fn rust_member_owner_selections(
         return Ok(None);
     };
     let trait_facts = rust.canonical_rust_hierarchy_source_facts(trait_unit.source(), &|| true)?;
-    let trait_index = RustHierarchyFileIndex::new(&trait_facts, &|| true)?;
+    let trait_index =
+        RustHierarchyFileIndex::new(rust, trait_unit.source(), &trait_facts, &|| true)?;
     let trait_sources: Vec<_> = trait_facts
         .items
         .traits
@@ -47,7 +48,7 @@ pub fn rust_member_owner_selections(
             trait_index
                 .declarations
                 .get(&source.declaration)
-                .is_some_and(|units| units.as_slice() == [&trait_unit])
+                .is_some_and(|units| units.as_slice() == std::slice::from_ref(&trait_unit))
         })
         .collect();
     let [trait_source] = trait_sources.as_slice() else {
@@ -90,7 +91,10 @@ pub fn rust_member_owner_selections(
                     .ok_or(RustOwnerSelectionReason::BodyUnavailable)?;
                 source_item_admission(node, syntax.source())?;
                 for unit in [member, &trait_unit] {
-                    let Some([property]) = properties.get(unit).map(Vec::as_slice) else {
+                    let Some([property]) = properties
+                        .get(&unit.physical_declaration_key())
+                        .map(Vec::as_slice)
+                    else {
                         return Err(RustOwnerSelectionReason::DeclarationLinks);
                     };
                     if property.generated_surface {
@@ -114,7 +118,7 @@ pub fn rust_member_owner_selections(
                 child
                     .declaration
                     .and_then(|id| trait_index.declarations.get(&id))
-                    .is_some_and(|units| units.as_slice() == [&contract.unit])
+                    .is_some_and(|units| units.as_slice() == std::slice::from_ref(&contract.unit))
             })
             .ok_or(RustOwnerSelectionReason::DeclarationLinks)?;
         if child.syntax_kind == "function_item" {
@@ -131,7 +135,7 @@ pub fn rust_member_owner_selections(
     let mut owners = Vec::new();
     for file in files {
         let facts = rust.canonical_rust_hierarchy_source_facts(&file, &|| true)?;
-        let index = RustHierarchyFileIndex::new(&facts, &|| true)?;
+        let index = RustHierarchyFileIndex::new(rust, &file, &facts, &|| true)?;
         let syntax = rust.prepared_syntax(token, &file);
         for source in &facts.items.impls {
             let Some(trait_type) = source
@@ -221,7 +225,7 @@ pub fn rust_member_owner_selections(
                 let self_facts =
                     rust.canonical_rust_hierarchy_source_facts(unit.source(), &|| true)?;
                 generic_self = self_facts.declaration_units.iter().any(|(id, candidate)| {
-                    candidate == unit
+                    candidate == unit.physical_unit()
                         && self_facts
                             .items
                             .generics
@@ -289,7 +293,7 @@ pub fn rust_member_owner_selections(
                         let [unit] = index.declarations.get(&declaration)?.as_slice() else {
                             return None;
                         };
-                        (unit.identifier() == contract.name).then_some((child, *unit, declaration))
+                        (unit.identifier() == contract.name).then_some((child, unit, declaration))
                     })
                     .collect();
                 match candidates.as_slice() {
@@ -352,11 +356,11 @@ fn authored_impl_method_arity(
     let (Some(owner), None) = (owners.next(), owners.next()) else {
         return Ok(None);
     };
-    let index = RustHierarchyFileIndex::new(&facts, &|| true)?;
+    let index = RustHierarchyFileIndex::new(rust, member.source(), &facts, &|| true)?;
     let Some([unit]) = index.declarations.get(declaration).map(Vec::as_slice) else {
         return Ok(None);
     };
-    if *unit != member || !member.is_function() || index.source_count_by_unit[member] != 1 {
+    if unit != member || !member.is_function() || index.source_count_by_unit[member] != 1 {
         return Ok(None);
     }
     if owner.trait_type.is_none()

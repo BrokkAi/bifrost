@@ -631,7 +631,7 @@ fn apply_explicit_type_import_boundary(
         }
         let external_target = match java.resolve_type_name_with_external(
             token,
-            query.analyzer.semantic_model_overlay_read().published(),
+            crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
             query.file,
             &owner,
         ) {
@@ -707,7 +707,7 @@ fn java_scoped_external_type_route(
         return None;
     }
 
-    let overlay = query.analyzer.semantic_model_overlay_read().published();
+    let overlay = crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer);
     match java.resolve_type_name_with_external(token, overlay.clone(), query.file, raw_type) {
         Some(JavaTypeResolution::Source(_)) => return None,
         Some(JavaTypeResolution::External(external)) => {
@@ -2087,7 +2087,7 @@ fn java_native_external_type(
     let selected = java.selected_jdk_artifact_for_file(query.analyzer, query.file);
     match java.resolve_type_name_with_selected_jdk(
         token,
-        query.analyzer.semantic_model_overlay_read().published(),
+        crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
         query.file,
         spelling,
         selected
@@ -2115,12 +2115,12 @@ fn java_native_static_external_type(
         .as_deref()
     {
         Some(digest) => java.external_declarations_for_source_jdk(
-            query.analyzer.semantic_model_overlay_read().published(),
+            crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
             digest,
         ),
-        None => {
-            java.external_declarations(query.analyzer.semantic_model_overlay_read().published())
-        }
+        None => java.external_declarations(
+            crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
+        ),
     };
     let recorder = QueryGapRecorder::new(java);
     surface.or_record_miss(&recorder, surface.get(&recorder, fqn))
@@ -2161,7 +2161,7 @@ fn java_native_external_method_resolution(
     let selected = java.selected_jdk_artifact_for_file(query.analyzer, query.file);
     let resolved: JvmExternalMember = java.resolve_member_name_with_selected_jdk(
         token,
-        query.analyzer.semantic_model_overlay_read().published(),
+        crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
         query.file,
         &canonical,
         selected
@@ -2184,12 +2184,12 @@ fn java_native_external_method_resolution(
         .as_deref()
     {
         Some(digest) => java.external_declarations_for_source_jdk(
-            query.analyzer.semantic_model_overlay_read().published(),
+            crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
             digest,
         ),
-        None => {
-            java.external_declarations(query.analyzer.semantic_model_overlay_read().published())
-        }
+        None => java.external_declarations(
+            crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
+        ),
     }
     .with_active_models(
         query
@@ -3259,58 +3259,8 @@ pub(super) fn observed_value_type(
     })
 }
 
-brokk_bifrost_core::domain_memo_set! {
-    /// Base Java import contexts that this request's point operations built.
-    /// Every point opens its own selected operation, so without reuse a policy run
-    /// rebuilt one file's base context once per point (#8127). The memo is
-    /// request-scoped (it dies with the analyzer's query read cache) and bounded by
-    /// retained bytes, so it never grows with the workspace.
-    struct JavaImportContextSnapshots {
-        entries: brokk_bifrost_core::domain_memo::ReplayingRegion<
-            RequestImportContextKey,
-            PublishedJavaImportContext,
-        >,
-        ; test_only { restores: std::sync::atomic::AtomicUsize }
-    }
-}
-
-/// A snapshot's key within the outer request that built it. Overlapping
-/// requests on one analyzer share the query's memo registry, and a build that
-/// read a request-pinned JVM selection holds only for the request that pinned
-/// it (#14322), so another request never restores it.
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct RequestImportContextKey {
-    request: u64,
-    key: brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::JvmImportContextSnapshotKey,
-}
-
-impl brokk_bifrost_core::retention_budget::RetainedBytes for RequestImportContextKey {
-    fn retained_bytes(&self) -> usize {
-        std::mem::size_of::<u64>() + self.key.retained_bytes()
-    }
-}
-
-/// A published snapshot with the read receipt of the cold build that made it.
-/// A hit replays the receipt, once, when the snapshot restores.
-struct PublishedJavaImportContext {
-    snapshot:
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::JvmImportContextSnapshot,
-    receipt: brokk_bifrost_analysis::analyzer::common::QueryCacheBuildReceipt,
-}
-impl brokk_bifrost_core::domain_memo::ReplayEntry for PublishedJavaImportContext {}
-
-impl brokk_bifrost_core::retention_budget::RetainedBytes for PublishedJavaImportContext {
-    fn retained_bytes(&self) -> usize {
-        std::mem::size_of_val(self) - std::mem::size_of_val(&self.receipt)
-            + self.snapshot.retained_bytes()
-            + self.receipt.allocated_bytes()
-    }
-}
-
-/// One file's base Java import context. When another point operation of this
-/// request already built it, restore that build and replay its read receipt,
-/// so the caller's ledger records the same reads as a cold build; otherwise
-/// build it cold and publish it. Every refusal falls back to the cold build.
+/// One file's base Java import context, shared with the request's other
+/// point operations ([`crate::analyzer::jvm::native_points::request_base_import_context`]).
 fn java_import_context(
     java: &JavaAnalyzer,
     analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
@@ -3318,55 +3268,17 @@ fn java_import_context(
     path: &str,
     cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
 ) -> brokk_bifrost_analysis::analyzer::store::Result<JavaImportContext> {
-    let (Some(snapshots), Some(request)) = (
-        java.inner
-            .active_query_request_memo::<JavaImportContextSnapshots>(),
-        brokk_bifrost_analysis::analyzer::i_analyzer::current_outer_request(),
-    ) else {
-        return operation.java_import_context(path, cancellation);
-    };
-    let key = RequestImportContextKey {
-        request: request.id(),
-        key: operation.jvm_import_context_snapshot_key(Language::Java, path),
-    };
-    if let Some(published) = snapshots.entries.peek(&key) {
-        match operation.restore_jvm_import_context_snapshot(&published.snapshot)? {
-            Ok(context) => {
-                #[cfg(test)]
-                snapshots
-                    .restores
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                published.receipt.replay();
-                operation.profile_jvm_import_context_snapshot("restored");
-                return Ok(context);
-            }
-            Err(refusal) => operation.profile_jvm_import_context_snapshot(("restore", refusal)),
-        }
+    match crate::analyzer::jvm::native_points::request_base_import_context(
+        &java.inner,
+        analyzer,
+        operation,
+        Language::Java,
+        path,
+        cancellation,
+    )? {
+        Some(context) => Ok(context),
+        None => operation.java_import_context(path, cancellation),
     }
-    let (built, receipt) =
-        brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(analyzer, || {
-            operation.jvm_import_context_with_snapshot(Language::Java, path, cancellation)
-        });
-    let (context, snapshot) = built?;
-    match snapshot {
-        // A build that depended on budget, cancellation or a provider failure
-        // is never retained (#8184). A request-pinned input holds for this
-        // request's memo, and a hit replays the whole receipt (#14322).
-        Ok(_) if !receipt.request_memo_admissible() => {
-            operation.profile_jvm_import_context_snapshot(("publish", "execution_dependent"));
-        }
-        Ok(snapshot) => {
-            // A refused or closed region leaves the build request-only.
-            drop(
-                snapshots
-                    .entries
-                    .insert(key, PublishedJavaImportContext { snapshot, receipt }),
-            );
-            operation.profile_jvm_import_context_snapshot("published");
-        }
-        Err(refusal) => operation.profile_jvm_import_context_snapshot(("publish", refusal)),
-    }
-    Ok(context)
 }
 
 fn prepare_context(

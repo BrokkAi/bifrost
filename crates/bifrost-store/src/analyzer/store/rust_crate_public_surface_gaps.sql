@@ -1,6 +1,6 @@
 -- Uncertainty belongs to the surface projection. Preserve every candidate
 -- edge for change sensitivity while leaving legacy resolution winners alone.
-INSERT INTO cr_gaps
+INSERT INTO cr_gaps(gap_kind,subject,detail)
 SELECT 'open_export_inventory',
        'public-module-surface:' || hex(fact.crate_key) || ':' || fact.module_path
          || ':' || fact.namespace || ':' || fact.name,

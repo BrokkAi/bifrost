@@ -1,19 +1,7 @@
--- The owner is found by its topology through the crosswalk index, then checked
--- against the selected view, so the view's validity rule stays the only rule.
-WITH owner_versions AS (
- SELECT versions.workspace_id, versions.lang, versions.generation,
-        versions.unit_key, versions.valid_from
- FROM main.rust_resolution_unit_summary_versions AS versions
-  INDEXED BY rust_resolution_unit_summary_versions_topology
- WHERE versions.topology_id=?1
-),
-owner AS (
- SELECT units.workspace_id, units.lang, units.generation, units.revision, units.summary_id
- FROM owner_versions AS versions
- CROSS JOIN selected_rust_unit_summaries AS units
-  ON units.workspace_id=versions.workspace_id AND units.lang=versions.lang
- AND units.generation=versions.generation AND units.unit_key=versions.unit_key
- AND units.valid_from=versions.valid_from
+-- The owner is the exact summary pinned by the selected revision.
+WITH owner AS (
+ SELECT workspace_id, lang, generation, revision, summary_id
+ FROM selected_rust_unit_summaries WHERE summary_id=?1
 ),
 -- The unit keys this owner depends on under the extern name ?2: a declared
 -- dependency, or a crate-root `extern crate` import of the same name.

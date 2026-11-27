@@ -77,7 +77,7 @@ pub(super) fn selected_set(
         FactSubject, LookupKind, LookupQuestion, ReadKey, WorkspaceFactFamily,
     };
     let selected = conn.prepare_cached(
-        "SELECT selection.set_id, inputs.input_digest FROM dependency_evidence_selections AS selection JOIN dependency_evidence_sets AS inputs USING(set_id) WHERE selection.workspace_id=?1 AND selection.lang=?2 AND selection.generation=?3 AND selection.revision=?4",
+        "SELECT selection.set_id, inputs.input_digest FROM dependency_evidence_selections AS selection JOIN dependency_evidence_sets AS inputs USING(set_id) WHERE selection.workspace_id=?1 AND selection.lang=?2 AND selection.generation=?3 AND selection.revision=?4 AND inputs.reclaiming=0",
     )?.query_row(
         params![snapshot.workspace_id.as_str(), snapshot.lang, snapshot.generation.get(), snapshot.revision],
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
@@ -257,7 +257,7 @@ pub(super) fn publish_with_acquired(
         debug_assert_eq!(persisted_digest, view.digest());
     }
     let digest = prepared.digest;
-    let existing = tx.query_row("SELECT set_id FROM dependency_evidence_sets WHERE workspace_id=?1 AND lang=?2 AND generation=?3 AND input_digest=?4", params![snapshot.workspace_id.as_str(),snapshot.lang,snapshot.generation.0,digest], |r| r.get::<_,i64>(0)).optional()?;
+    let existing = tx.query_row("SELECT set_id FROM dependency_evidence_sets WHERE workspace_id=?1 AND lang=?2 AND generation=?3 AND input_digest=?4 AND reclaiming=0", params![snapshot.workspace_id.as_str(),snapshot.lang,snapshot.generation.0,digest], |r| r.get::<_,i64>(0)).optional()?;
     let set_id = if let Some(id) = existing {
         id
     } else {
@@ -278,7 +278,14 @@ pub(super) fn publish_with_acquired(
             effective_acquired,
         );
         evidence.gaps.extend(gaps);
-        insert_set(tx, snapshot, &digest, &evidence, &selected)?
+        insert_set(
+            tx,
+            snapshot,
+            &digest,
+            EvidenceOwnership::SelectionOwned,
+            &evidence,
+            &selected,
+        )?
     };
     let inserted = tx.execute(
         "INSERT INTO dependency_evidence_selections(workspace_id,lang,generation,revision,set_id) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(workspace_id,lang,generation,revision) DO NOTHING",
@@ -292,7 +299,7 @@ pub(super) fn publish_with_acquired(
     )?;
     if inserted == 0 {
         let existing_identity: String = tx.query_row(
-            "SELECT inputs.input_digest FROM dependency_evidence_selections AS selection JOIN dependency_evidence_sets AS inputs USING(set_id) WHERE selection.workspace_id=?1 AND selection.lang=?2 AND selection.generation=?3 AND selection.revision=?4",
+            "SELECT inputs.input_digest FROM dependency_evidence_selections AS selection JOIN dependency_evidence_sets AS inputs USING(set_id) WHERE selection.workspace_id=?1 AND selection.lang=?2 AND selection.generation=?3 AND selection.revision=?4 AND inputs.reclaiming=0",
             params![
                 snapshot.workspace_id.as_str(),
                 snapshot.lang,
@@ -305,9 +312,6 @@ pub(super) fn publish_with_acquired(
             existing_identity, digest,
             "dependency evidence selection for {snapshot:?} already exists with different content identity"
         );
-    }
-    if snapshot.lang == "rust" {
-        super::rust_acquired_cargo_config::reclaim(tx, snapshot)?;
     }
     Ok(())
 }
@@ -464,14 +468,24 @@ fn selected_inputs<'a>(
     Ok((selected, presence, gaps))
 }
 
+enum EvidenceOwnership {
+    SelectionOwned,
+    SeparatelyOwned,
+}
+
 fn insert_set(
     tx: &Transaction<'_>,
     snapshot: &WorkspaceSnapshotId,
     digest: &str,
+    ownership: EvidenceOwnership,
     evidence: &DependencyFileEvidence,
     selected: &[(ProjectFile, ProjectSourceSnapshot)],
 ) -> Result<i64> {
-    tx.execute("INSERT INTO dependency_evidence_sets(workspace_id,lang,generation,input_digest) VALUES(?1,?2,?3,?4)", params![snapshot.workspace_id.as_str(),snapshot.lang,snapshot.generation.0,digest])?;
+    let ownership = match ownership {
+        EvidenceOwnership::SelectionOwned => "selection_owned",
+        EvidenceOwnership::SeparatelyOwned => "separately_owned",
+    };
+    tx.execute("INSERT INTO dependency_evidence_sets(workspace_id,lang,generation,input_digest,ownership_kind) VALUES(?1,?2,?3,?4,?5)", params![snapshot.workspace_id.as_str(),snapshot.lang,snapshot.generation.0,digest,ownership])?;
     let id = tx.last_insert_rowid();
     let mut insert = tx.prepare_cached("INSERT INTO dependency_file_evidence VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)")?;
     for row in &evidence.rows {
@@ -691,7 +705,6 @@ impl Drop for ScopedDependencyEvidence {
         let id = self.set_id;
         if let Err(error) = self.store.conn.execute(move |conn| -> Result<()> {
             conn.execute("DELETE FROM dependency_evidence_sets WHERE set_id=?1", [id])?;
-            super::rust_acquired_cargo_config::reclaim_all(conn)?;
             Ok(())
         }) {
             eprintln!("reclaiming scoped dependency evidence {id} failed: {error}");
@@ -923,7 +936,14 @@ pub fn publish_overlay_with_rust_refresh(
             } else {
                 digest
             };
-            let id = insert_set(&tx, &snapshot, &digest, &evidence, &selected)?;
+            let id = insert_set(
+                &tx,
+                &snapshot,
+                &digest,
+                EvidenceOwnership::SeparatelyOwned,
+                &evidence,
+                &selected,
+            )?;
             tx.commit()?;
             Ok(id)
         })?;
@@ -1351,5 +1371,93 @@ mod tests {
                 "replacement overlay must clear the disk acquisition gap"
             );
         }
+    }
+
+    #[test]
+    #[hardwon("#13570: a dependency publisher reused a set while GC was draining its evidence")]
+    fn reclaiming_set_writer_creates_same_digest_while_gc_drains() {
+        use brokk_bifrost_core::cache_gc::{after_batch_commit_for_test, force_gc};
+        use std::{cell::Cell, rc::Rc};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cache.db");
+        let store = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
+        let workspace = WorkspaceId("d".repeat(64));
+        let old = WorkspaceSnapshotId {
+            workspace_id: workspace.clone(),
+            lang: "go".into(),
+            generation: super::super::GenerationId(0),
+            revision: 1,
+        };
+        let current = WorkspaceSnapshotId {
+            revision: 2,
+            ..old.clone()
+        };
+        let mut conn = Connection::open(&db).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        conn.execute("INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,'go',0,1),(?1,'go',0,2)",[workspace.as_str()]).unwrap();
+        conn.execute(
+            "INSERT INTO workspace_heads VALUES(?1,'go',0,2)",
+            [workspace.as_str()],
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        publish_with_acquired(&tx, &old, &Default::default()).unwrap();
+        let old_id = selected_set(&tx, &old, &NonQueryEvidenceReadRecorder)
+            .unwrap()
+            .unwrap()
+            .0;
+        tx.execute("WITH RECURSIVE n(x) AS(VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<12000) INSERT INTO dependency_file_gaps SELECT ?1,x,'missing','go.mod',0,0,'old' FROM n",[old_id]).unwrap();
+        tx.commit().unwrap();
+        let fresh = Rc::new(Cell::new(0));
+        let result = fresh.clone();
+        let writer = store.clone();
+        let selected = current.clone();
+        after_batch_commit_for_test(move || {
+            let id=writer.conn.execute(move |conn| -> Result<i64> {
+                let tx=conn.transaction()?;
+                assert!(tx.query_row("SELECT count(*) FROM dependency_file_gaps WHERE set_id=?1",[old_id],|row|row.get::<_,i64>(0))? >0,"writer must interleave with an unfinished drain");
+                publish_with_acquired(&tx,&selected,&Default::default())?;
+                let id=selected_set(&tx,&selected,&NonQueryEvidenceReadRecorder)?.unwrap().0;
+                assert_ne!(id,old_id);
+                tx.execute("INSERT INTO dependency_file_gaps VALUES(?1,99999,'missing','go.mod',0,0,'fresh')",[id])?;
+                tx.commit()?; Ok(id)
+            }).unwrap();
+            result.set(id);
+        });
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        force_gc(&db, &repo, dir.path()).unwrap();
+        assert!(fresh.get() > old_id);
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM dependency_evidence_sets WHERE set_id=?1",
+                [old_id],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM dependency_file_gaps WHERE set_id=?1 AND message='fresh'",
+                [fresh.get()],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        let old_digest: String = conn
+            .query_row(
+                "SELECT input_digest FROM dependency_evidence_sets WHERE set_id=?1",
+                [fresh.get()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            prepare_disk_input_identity(&tx, &current, None)
+                .unwrap()
+                .digest,
+            old_digest
+        );
     }
 }

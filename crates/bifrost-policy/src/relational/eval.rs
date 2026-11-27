@@ -25,7 +25,11 @@ mod replay;
 pub(crate) use replay::{ReplayConstraints, ReplayInput, replay_candidate_ir};
 
 use brokk_bifrost_analysis::CancellationToken;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use brokk_bifrost_core::execution_memory_budget::{
+    ExecutionMemoryBudget, MemoryBudgetExceeded, MemoryReservation,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map::Entry};
+use std::sync::Arc;
 
 use brokk_bifrost_rql::structural::CodeQueryRowFieldUnknownReason;
 use brokk_bifrost_rql::structural::search::UnitRowItem;
@@ -36,8 +40,9 @@ use crate::definition::{
 use crate::finding::{CertaintyReason, FindingCertainty, PolicyIncompleteReason};
 
 use super::coverage::{
-    CoveragePartition, MAX_RETAINED_RELATIONAL_OBLIGATIONS, RelationCoverage, RelationalInput,
-    RelationalObligation, RelationalObligationKind,
+    CoveragePartition, FilePartitionedCoverage, FilePartitionedInput,
+    MAX_RETAINED_RELATIONAL_OBLIGATIONS, RelationCoverage, RelationalInput, RelationalObligation,
+    RelationalObligationKind, row_file,
 };
 use super::ir::{
     DEFAULT_MAX_REPRESENTATIVE_TUPLES, IrAggregate, IrAggregateOp, IrColumn, IrCompareOp,
@@ -112,6 +117,7 @@ pub struct RelationalAssertionEvaluation {
     /// Plan-wide coverage reasons, including stops before any assertion exists.
     pub incomplete_reasons: Vec<PolicyIncompleteReason>,
     pub limit_exceeded: bool,
+    pub memory_budget_refused: bool,
     /// Row-engine work beyond the CodeQuery scans that produced the inputs.
     pub work: RelationalEvaluationWork,
 }
@@ -204,13 +210,19 @@ type EvalResult<T> = Result<T, RelationalAssertionEvaluationError>;
 /// One derived tuple.
 #[derive(Debug, Clone)]
 struct EvalTuple {
+    row_file: Option<Arc<str>>,
     /// Values positioned by the owning relation's layout.
     values: Vec<Option<RowScalar>>,
+    /// The file each row-file-scoped column's value came from, positioned
+    /// like `values`; `None` for every other column (#15052).
+    scopes: Vec<Option<Arc<str>>>,
     /// The source rows behind this tuple. A base or joined tuple carries one
     /// entry; a grouped tuple carries its bounded representative tuples.
     contributors: Vec<Vec<RelationalViolationRow>>,
     /// Whether this tuple's presence is established. See `coverage`.
     witness_sound: bool,
+    /// The local evidence that blocked this tuple's witness.
+    witness_gap: Option<Arc<RelationCoverage>>,
     // Independent of coverage and kept across every operator, including rows
     // omitted from the bounded representative list.
     may_reasons: Vec<CertaintyReason>,
@@ -223,6 +235,9 @@ struct EvalRelation {
     /// reads are not materialized at all, which keeps a wide row domain from
     /// costing anything a plan does not use.
     layout: Vec<IrColumn>,
+    /// Whether each layout column's value is unique only within its row's
+    /// file, so equality on it also compares the file (#15052).
+    scoped: Vec<bool>,
     tuples: Vec<EvalTuple>,
     coverage: RelationCoverage,
     /// Why rows of this relation may not be witness-sound. Empty when every row
@@ -238,12 +253,180 @@ struct EvalRelation {
     /// filters and joins can still retain sound rows from the known subset,
     /// while aggregate values over that subset are not witnesses.
     unknown_inputs: UnknownInputEvidence,
+    file_partitioned: Option<FilePartitionedEvalState>,
+    _memory_reservation: MemoryReservation,
+    /// Per-tuple, per-aggregate bounded representative contributors for grouped
+    /// relations (`None` on non-grouped relations so base/filter/join tuples
+    /// carry zero extra memory). Indexed by `[tuple_index][aggregate_index]`,
+    /// holding contributors only from tuples matching that aggregate's `:where`
+    /// predicates (falling back to the group's input tuples only when `:where`
+    /// matches no tuple, so absence assertions still retain the group subject).
+    aggregate_contributors: Option<Vec<Vec<Vec<Vec<RelationalViolationRow>>>>>,
 }
 
 impl EvalRelation {
     fn index_of(&self, column: &IrColumn) -> Option<usize> {
         index_of_column(self.layout.iter(), column)
     }
+}
+
+#[derive(Debug, Clone)]
+struct FilePartitionedEvalState {
+    file_coverage: Option<FilePartitionedCoverage>,
+    unknown_inputs_by_file: BTreeMap<Arc<str>, UnknownInputEvidence>,
+    global_unknown_inputs: UnknownInputEvidence,
+}
+
+impl FilePartitionedEvalState {
+    fn new(file_coverage: Option<FilePartitionedCoverage>) -> Self {
+        Self {
+            file_coverage,
+            unknown_inputs_by_file: BTreeMap::new(),
+            global_unknown_inputs: UnknownInputEvidence::default(),
+        }
+    }
+
+    fn record_unknown(&mut self, file: Option<Arc<str>>, reason: CodeQueryRowFieldUnknownReason) {
+        if let Some(coverage) = &mut self.file_coverage {
+            coverage.restrict(file.clone(), field_unavailable_coverage());
+        }
+        match file {
+            Some(file) => self
+                .unknown_inputs_by_file
+                .entry(file)
+                .or_default()
+                .push(reason),
+            None => self.global_unknown_inputs.push(reason),
+        }
+    }
+
+    fn has_unknown_inputs(&self, file: Option<&str>) -> bool {
+        !self.global_unknown_inputs.is_empty()
+            || match file {
+                Some(file) => self.unknown_inputs_by_file.contains_key(file),
+                None => !self.unknown_inputs_by_file.is_empty(),
+            }
+    }
+
+    fn join(mut self, right: &Self, kind: IrJoinKind) -> Self {
+        if kind != IrJoinKind::Anti {
+            self.file_coverage = self
+                .file_coverage
+                .zip(right.file_coverage.as_ref())
+                .map(|(left, right)| left.meet(right));
+        }
+        self.global_unknown_inputs
+            .extend(&right.global_unknown_inputs);
+        for (file, evidence) in &right.unknown_inputs_by_file {
+            self.unknown_inputs_by_file
+                .entry(file.clone())
+                .or_default()
+                .extend(evidence);
+        }
+        self
+    }
+}
+
+fn field_unavailable_coverage() -> RelationCoverage {
+    RelationCoverage::incomplete(vec![PolicyIncompleteReason::CapabilityIncomplete])
+}
+
+fn meet_witness_gap(
+    left: Option<Arc<RelationCoverage>>,
+    right: Option<Arc<RelationCoverage>>,
+) -> Option<Arc<RelationCoverage>> {
+    match (left, right) {
+        (Some(left), Some(right)) => {
+            Some(Arc::new(left.as_ref().clone().meet(right.as_ref().clone())))
+        }
+        (left, right) => left.or(right),
+    }
+}
+
+/// One equality-key component: the value, and its file when the comparison
+/// is between row-file-scoped ids (#15052).
+type ScopedValue = (Option<RowScalar>, Option<Arc<str>>);
+
+fn scalar_heap_bytes(value: &RowScalar) -> usize {
+    match value {
+        RowScalar::StableId(value)
+        | RowScalar::String(value)
+        | RowScalar::ConstrainedEnum(value)
+        | RowScalar::DeclarationIdentity(value) => value.capacity(),
+        RowScalar::StringList(values) => {
+            values.capacity() * size_of::<String>()
+                + values.iter().map(String::capacity).sum::<usize>()
+        }
+        RowScalar::IntegerList(values) => values.capacity() * size_of::<u64>(),
+        RowScalar::Integer(_) | RowScalar::Boolean(_) => 0,
+    }
+}
+
+fn contributor_rows_heap_bytes(rows: &[RelationalViolationRow]) -> usize {
+    size_of_val(rows)
+        + rows
+            .iter()
+            .map(|row| row.binding.as_str().len())
+            .sum::<usize>()
+}
+
+fn contributors_bytes(contributors: &[Vec<RelationalViolationRow>]) -> usize {
+    contributors
+        .iter()
+        .map(|rows| {
+            rows.capacity() * size_of::<RelationalViolationRow>()
+                + rows
+                    .iter()
+                    .map(|row| row.binding.as_str().len())
+                    .sum::<usize>()
+        })
+        .sum::<usize>()
+}
+
+fn eval_tuple_bytes(tuple: &EvalTuple) -> usize {
+    size_of::<EvalTuple>()
+        + tuple.values.capacity() * size_of::<Option<RowScalar>>()
+        + tuple
+            .values
+            .iter()
+            .flatten()
+            .map(scalar_heap_bytes)
+            .sum::<usize>()
+        + tuple.scopes.capacity() * size_of::<Option<Arc<str>>>()
+        + tuple
+            .scopes
+            .iter()
+            .flatten()
+            .map(|scope| scope.len())
+            .sum::<usize>()
+        + tuple.contributors.capacity() * size_of::<Vec<RelationalViolationRow>>()
+        + contributors_bytes(&tuple.contributors)
+        + tuple.may_reasons.capacity() * size_of::<CertaintyReason>()
+}
+
+fn scoped_heap_bytes(value: &Option<RowScalar>, scope: Option<&Arc<str>>) -> usize {
+    value.as_ref().map_or(0, scalar_heap_bytes) + scope.map_or(0, |scope| scope.len())
+}
+
+fn join_key_bytes(key: &[ScopedValue]) -> usize {
+    size_of_val(key)
+        + key
+            .iter()
+            .map(|(value, scope)| scoped_heap_bytes(value, scope.as_ref()))
+            .sum::<usize>()
+}
+
+fn tuple_value_scope(tuple: &EvalTuple, index: usize, same_file: bool) -> Option<&Arc<str>> {
+    tuple.scopes[index]
+        .as_ref()
+        .filter(|_| same_file && tuple.values[index].is_some())
+}
+
+fn scoped_value(tuple: &EvalTuple, index: usize, same_file: bool) -> ScopedValue {
+    (
+        tuple.values[index].clone(),
+        tuple_value_scope(tuple, index, same_file).cloned(),
+    )
 }
 
 #[derive(Debug, Clone, Default)]
@@ -275,12 +458,56 @@ pub fn evaluate_plan_ir(
     inputs: &[RelationalInput<'_>],
     cancellation: Option<&CancellationToken>,
 ) -> EvalResult<RelationalAssertionEvaluation> {
+    evaluate_plan_ir_with_budget_and_file_inputs(
+        plan,
+        inputs,
+        cancellation,
+        ExecutionMemoryBudget::unlimited(),
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn evaluate_plan_ir_with_file_inputs(
+    plan: &RelationalPlanIr,
+    inputs: &[RelationalInput<'_>],
+    cancellation: Option<&CancellationToken>,
+    file_inputs: Option<&HashMap<&str, FilePartitionedInput<'_>>>,
+) -> EvalResult<RelationalAssertionEvaluation> {
+    evaluate_plan_ir_with_budget_and_file_inputs(
+        plan,
+        inputs,
+        cancellation,
+        ExecutionMemoryBudget::unlimited(),
+        file_inputs,
+    )
+}
+
+pub(crate) fn evaluate_plan_ir_with_budget(
+    plan: &RelationalPlanIr,
+    inputs: &[RelationalInput<'_>],
+    cancellation: Option<&CancellationToken>,
+    memory_budget: Arc<ExecutionMemoryBudget>,
+) -> EvalResult<RelationalAssertionEvaluation> {
+    evaluate_plan_ir_with_budget_and_file_inputs(plan, inputs, cancellation, memory_budget, None)
+}
+
+pub(crate) fn evaluate_plan_ir_with_budget_and_file_inputs(
+    plan: &RelationalPlanIr,
+    inputs: &[RelationalInput<'_>],
+    cancellation: Option<&CancellationToken>,
+    memory_budget: Arc<ExecutionMemoryBudget>,
+    file_inputs: Option<&HashMap<&str, FilePartitionedInput<'_>>>,
+) -> EvalResult<RelationalAssertionEvaluation> {
     let mut state = EvalState {
+        memory_budget,
         limits: plan.limits,
         comparisons: 0,
         limit_exceeded: false,
+        memory_budget_refused: false,
         work: RelationalEvaluationWork::default(),
         cancellation,
+        file_inputs,
     };
     match evaluate_plan(plan, inputs, &mut state) {
         Err(RelationalAssertionEvaluationError::Cancelled) => {
@@ -304,6 +531,7 @@ pub fn evaluate_plan_ir(
                 exhaustive: false,
                 incomplete_reasons: vec![PolicyIncompleteReason::Cancelled],
                 limit_exceeded: state.limit_exceeded,
+                memory_budget_refused: state.memory_budget_refused,
                 work: state.work,
             })
         }
@@ -322,8 +550,22 @@ fn evaluate_plan(
         .map(|input| (input.binding.as_str(), input))
         .collect::<HashMap<_, _>>();
     let referenced = referenced_columns(plan);
-    let needed = needed_relations(plan);
+    let needed = plan.needed_relations();
     let binding_order = binding_declaration_order(plan);
+
+    let mut evaluated_reasons = BTreeSet::new();
+    let mut evaluated_exhaustively = true;
+    let mut last_use = (0..plan.relations.len()).collect::<Vec<_>>();
+    for relation in &plan.relations {
+        if needed.contains(&relation.id) {
+            for input in relation.op.inputs() {
+                last_use[input.index()] = relation.id.index();
+            }
+        }
+    }
+    for assertion in &plan.assertions {
+        last_use[assertion.relation.index()] = plan.relations.len();
+    }
 
     let mut relations: Vec<Option<EvalRelation>> = Vec::with_capacity(plan.relations.len());
     for relation in &plan.relations {
@@ -345,7 +587,14 @@ fn evaluate_plan(
             .work
             .materialized_rows
             .saturating_add(u64::try_from(evaluated.tuples.len()).unwrap_or(u64::MAX));
-        relations.push(Some(evaluated));
+        evaluated_reasons.extend(evaluated.coverage.incomplete_reasons());
+        evaluated_exhaustively &= evaluated.coverage.is_exhaustive();
+        for input in relation.op.inputs() {
+            if last_use[input.index()] == relation.id.index() {
+                relations[input.index()] = None;
+            }
+        }
+        relations.push((last_use[relation.id.index()] != relation.id.index()).then_some(evaluated));
     }
 
     let mut violations = Vec::new();
@@ -404,7 +653,8 @@ fn evaluate_plan(
             }
         }
 
-        for tuple in &relation.tuples {
+        let aggregate_index = value_index.checked_sub(key_width);
+        for (tuple_index, tuple) in relation.tuples.iter().enumerate() {
             state.check_cancelled()?;
             state.work.assertion_checks = state.work.assertion_checks.saturating_add(1);
             let key = tuple.values[..key_width].to_vec();
@@ -418,7 +668,15 @@ fn evaluate_plan(
             let bounded = u32::try_from(actual).unwrap_or(u32::MAX);
             let satisfied = assertion.cardinality.satisfied_by(bounded);
             let witnessed = tuple.witness_sound;
-            let exhaustive = relation.coverage.is_exhaustive();
+            let row_file = tuple.row_file.as_deref();
+            let file_coverage = relation
+                .file_partitioned
+                .as_ref()
+                .and_then(|partitioned| partitioned.file_coverage.as_ref());
+            let exhaustive = file_coverage.map_or_else(
+                || relation.coverage.is_exhaustive(),
+                |coverage| coverage.file_is_exhaustive(row_file),
+            );
 
             if let Some(kind) =
                 verdict_obligation(assertion, aggregates, witnessed, exhaustive, bounded)
@@ -427,21 +685,30 @@ fn evaluate_plan(
                 // verdict: an anti join blocked by its right relation reports
                 // that side's solve, not the left side this relation's own
                 // coverage names.
-                let (reasons, partition) = match kind {
-                    RelationalObligationKind::VerdictRequiresWitnessedRows => (
+                let (witness_reasons, witness_partition) = if relation.file_partitioned.is_some() {
+                    tuple.witness_gap.as_ref().map_or_else(
+                        || (Vec::new(), CoveragePartition::query_scope()),
+                        |gap| (gap.incomplete_reasons(), gap.partition().clone()),
+                    )
+                } else {
+                    (
                         relation.witness_reasons.clone(),
                         relation.witness_partition.clone(),
-                    ),
+                    )
+                };
+                let (reasons, partition) = match kind {
+                    RelationalObligationKind::VerdictRequiresWitnessedRows => {
+                        (witness_reasons, witness_partition)
+                    }
                     RelationalObligationKind::AbsenceRequiresExhaustiveCoverage => {
-                        let mut reasons = relation.coverage.incomplete_reasons();
-                        reasons.extend(relation.witness_reasons.iter().copied());
+                        let file_coverage =
+                            file_coverage.map(|coverage| coverage.effective_for_file(row_file));
+                        let coverage = file_coverage.as_ref().unwrap_or(&relation.coverage);
+                        let mut reasons = coverage.incomplete_reasons();
+                        reasons.extend(witness_reasons);
                         (
                             reasons,
-                            relation
-                                .coverage
-                                .partition()
-                                .clone()
-                                .union(relation.witness_partition.clone()),
+                            coverage.partition().clone().union(witness_partition),
                         )
                     }
                 };
@@ -458,6 +725,16 @@ fn evaluate_plan(
             if satisfied {
                 continue;
             }
+            let representatives = aggregate_index
+                .and_then(|index| {
+                    relation
+                        .aggregate_contributors
+                        .as_ref()?
+                        .get(tuple_index)?
+                        .get(index)
+                })
+                .cloned()
+                .unwrap_or_else(|| tuple.contributors.clone());
             violations.push(RelationalAssertionViolation {
                 assertion: assertion.id.clone(),
                 group: assertion.group.clone(),
@@ -470,27 +747,19 @@ fn evaluate_plan(
                         reasons: tuple.may_reasons.clone(),
                     }
                 },
-                representatives: tuple.contributors.clone(),
+                representatives,
             });
         }
     }
 
     state.check_cancelled()?;
     let exhaustive = inputs.iter().all(|input| input.coverage.is_exhaustive())
-        && relations
-            .iter()
-            .filter_map(Option::as_ref)
-            .all(|relation| relation.coverage.is_exhaustive())
+        && evaluated_exhaustively
         && !state.limit_exceeded;
     let mut incomplete_reasons = inputs
         .iter()
         .flat_map(|input| input.coverage.incomplete_reasons())
-        .chain(
-            relations
-                .iter()
-                .filter_map(Option::as_ref)
-                .flat_map(|relation| relation.coverage.incomplete_reasons()),
-        )
+        .chain(evaluated_reasons)
         .collect::<Vec<_>>();
     if state.limit_exceeded {
         incomplete_reasons.push(PolicyIncompleteReason::PipelineRowBudget);
@@ -506,6 +775,7 @@ fn evaluate_plan(
         omitted_obligations_lower_bound: obligations.omitted,
         exhaustive,
         limit_exceeded: state.limit_exceeded,
+        memory_budget_refused: state.memory_budget_refused,
         work: state.work,
     })
 }
@@ -519,14 +789,18 @@ fn verdict_obligation(
     exhaustive: bool,
     actual: u32,
 ) -> Option<RelationalObligationKind> {
-    let set_fold = aggregates.iter().any(|aggregate| {
+    let requires_exhaustive_fold = aggregates.iter().any(|aggregate| {
         aggregate.output == assertion.column
             && matches!(
                 aggregate.op,
-                IrAggregateOp::SetEqual | IrAggregateOp::Subset
+                IrAggregateOp::SetEqual
+                    | IrAggregateOp::Subset
+                    | IrAggregateOp::OrderedEqual
+                    | IrAggregateOp::Min
+                    | IrAggregateOp::All
             )
     });
-    if set_fold && (!exhaustive || !witnessed) {
+    if requires_exhaustive_fold && (!exhaustive || !witnessed) {
         return Some(RelationalObligationKind::AbsenceRequiresExhaustiveCoverage);
     }
     if !witnessed {
@@ -580,11 +854,14 @@ impl Obligations {
 }
 
 struct EvalState<'a> {
+    memory_budget: Arc<ExecutionMemoryBudget>,
     cancellation: Option<&'a CancellationToken>,
     limits: super::ir::IrLimits,
     comparisons: usize,
     limit_exceeded: bool,
+    memory_budget_refused: bool,
     work: RelationalEvaluationWork,
+    file_inputs: Option<&'a HashMap<&'a str, FilePartitionedInput<'a>>>,
 }
 
 impl EvalState<'_> {
@@ -598,10 +875,34 @@ impl EvalState<'_> {
         Ok(())
     }
 
+    fn truncate_relation_for_memory(
+        &mut self,
+        coverage: RelationCoverage,
+        file_partitioned: &mut Option<FilePartitionedEvalState>,
+    ) -> RelationCoverage {
+        self.memory_budget_refused = true;
+        brokk_bifrost_core::analyzer::carried_context::mark_budget_refusal();
+        self.truncate_relation(coverage, file_partitioned)
+    }
+
     /// Record that a bound truncated a relation, and degrade its coverage.
     fn truncate(&mut self, coverage: RelationCoverage) -> RelationCoverage {
         self.limit_exceeded = true;
         coverage.meet(RelationCoverage::row_budget())
+    }
+
+    fn truncate_relation(
+        &mut self,
+        coverage: RelationCoverage,
+        file_partitioned: &mut Option<FilePartitionedEvalState>,
+    ) -> RelationCoverage {
+        if let Some(coverage) = file_partitioned
+            .as_mut()
+            .and_then(|partitioned| partitioned.file_coverage.as_mut())
+        {
+            coverage.restrict(None, RelationCoverage::row_budget());
+        }
+        self.truncate(coverage)
     }
 }
 
@@ -609,7 +910,7 @@ impl EvalState<'_> {
 ///
 /// A projection's source column is included as well as its output, because the
 /// output cannot be produced without it.
-fn referenced_columns(plan: &RelationalPlanIr) -> BTreeSet<IrColumn> {
+pub(super) fn referenced_columns(plan: &RelationalPlanIr) -> BTreeSet<IrColumn> {
     let mut columns = BTreeSet::new();
     let predicate_columns = |columns: &mut BTreeSet<IrColumn>, predicates: &[IrPredicate]| {
         for predicate in predicates {
@@ -672,27 +973,6 @@ fn referenced_columns(plan: &RelationalPlanIr) -> BTreeSet<IrColumn> {
         columns.insert(assertion.column.clone());
     }
     columns
-}
-
-/// The relations worth materializing.
-///
-/// A source relation nothing reads costs no work and can trip no bound, so it
-/// is not evaluated: binding a row set the plan never uses must not make the
-/// run unreliable on its own.
-fn needed_relations(plan: &RelationalPlanIr) -> HashSet<IrRelationId> {
-    let mut needed = plan
-        .relations
-        .iter()
-        .filter(|relation| !matches!(relation.op, IrRelationOp::Source { .. }))
-        .map(|relation| relation.id)
-        .collect::<HashSet<_>>();
-    for relation in plan.relations.iter().rev() {
-        if !needed.contains(&relation.id) {
-            continue;
-        }
-        needed.extend(relation.op.inputs());
-    }
-    needed
 }
 
 /// The order bindings were declared in, which is the order a violation lists
@@ -765,47 +1045,90 @@ fn evaluate_relation(
                     })
                 })
                 .collect::<EvalResult<Vec<_>>>()?;
-            let tuples = source
-                .tuples
-                .iter()
-                .map(|tuple| {
-                    state.check_cancelled()?;
-                    Ok(EvalTuple {
-                        values: sources
-                            .iter()
-                            .map(|index| tuple.values[*index].clone())
-                            .collect(),
-                        contributors: tuple.contributors.clone(),
-                        witness_sound: tuple.witness_sound,
-                        may_reasons: tuple.may_reasons.clone(),
-                    })
-                })
-                .collect::<EvalResult<Vec<_>>>()?;
+            let mut reservation = MemoryReservation::new(Arc::clone(&state.memory_budget));
+            let mut coverage = source.coverage.clone();
+            let mut file_partitioned = source.file_partitioned.clone();
+            let mut tuples = Vec::new();
+            for tuple in &source.tuples {
+                state.check_cancelled()?;
+                let projected = EvalTuple {
+                    row_file: tuple.row_file.clone(),
+                    values: sources
+                        .iter()
+                        .map(|index| tuple.values[*index].clone())
+                        .collect(),
+                    scopes: sources
+                        .iter()
+                        .map(|index| tuple.scopes[*index].clone())
+                        .collect(),
+                    contributors: tuple.contributors.clone(),
+                    witness_sound: tuple.witness_sound,
+                    witness_gap: tuple.witness_gap.clone(),
+                    may_reasons: tuple.may_reasons.clone(),
+                };
+                if reservation.reserve(eval_tuple_bytes(&projected)).is_err() {
+                    coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                    break;
+                }
+                tuples.push(projected);
+            }
+            let scoped = sources.iter().map(|index| source.scoped[*index]).collect();
             Ok(EvalRelation {
                 layout,
+                scoped,
                 tuples,
-                coverage: source.coverage.clone(),
+                coverage,
                 witness_reasons: source.witness_reasons.clone(),
                 witness_partition: source.witness_partition.clone(),
                 unknown_inputs: source.unknown_inputs.clone(),
+                file_partitioned,
+                _memory_reservation: reservation,
+                aggregate_contributors: None,
             })
         }
         IrRelationOp::Filter { input, predicates } => {
             let source = input_relation(*input)?;
+            let mut reservation = MemoryReservation::new(Arc::clone(&state.memory_budget));
+            let mut coverage = source.coverage.clone();
+            let mut file_partitioned = source.file_partitioned.clone();
+            let mut witness_reasons = source.witness_reasons.clone();
+            let mut witness_partition = source.witness_partition.clone();
+            let grouped_incomplete = !source.coverage.is_exhaustive()
+                && matches!(
+                    plan.relation(*input).expect("validated filter input").op,
+                    IrRelationOp::Group { .. }
+                );
+            if grouped_incomplete {
+                witness_reasons.extend(source.coverage.incomplete_reasons());
+                witness_reasons.sort();
+                witness_reasons.dedup();
+                witness_partition = witness_partition.union(source.coverage.partition().clone());
+            }
             let mut tuples = Vec::new();
             for tuple in &source.tuples {
                 state.check_cancelled()?;
                 if predicates_match(source, tuple, predicates)? {
-                    tuples.push(tuple.clone());
+                    if reservation.reserve(eval_tuple_bytes(tuple)).is_err() {
+                        coverage =
+                            state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                        break;
+                    }
+                    let mut tuple = tuple.clone();
+                    tuple.witness_sound &= !grouped_incomplete;
+                    tuples.push(tuple);
                 }
             }
             Ok(EvalRelation {
                 layout: source.layout.clone(),
+                scoped: source.scoped.clone(),
                 tuples,
-                coverage: source.coverage.clone(),
-                witness_reasons: source.witness_reasons.clone(),
-                witness_partition: source.witness_partition.clone(),
+                coverage,
+                witness_reasons,
+                witness_partition,
                 unknown_inputs: source.unknown_inputs.clone(),
+                file_partitioned,
+                _memory_reservation: reservation,
+                aggregate_contributors: None,
             })
         }
         IrRelationOp::Join {
@@ -865,22 +1188,29 @@ fn load_rows(
     else {
         unreachable!("rows load only into binding sources")
     };
-    let layout = schema
+    let (layout, scoped): (Vec<_>, Vec<_>) = schema
         .fields()
         .iter()
-        .map(|field| field.column.clone())
-        .filter(|column| referenced.contains(column))
-        .collect::<Vec<_>>();
+        .filter(|field| referenced.contains(&field.column))
+        .map(|field| (field.column.clone(), field.row_file_scoped))
+        .unzip();
 
     let mut coverage = inherited.meet(input.coverage.clone());
+    let file_input = state.file_inputs.map(|inputs| &inputs[binding.as_str()]);
+    let mut file_partitioned =
+        file_input.map(|input| FilePartitionedEvalState::new(input.coverage.clone()));
     let count = input.rows.len().min(max_rows);
     if count < input.rows.len() {
-        coverage = state.truncate(coverage);
+        coverage = state.truncate_relation(coverage, &mut file_partitioned);
     }
-    let mut tuples = Vec::with_capacity(count);
+    let mut reservation = MemoryReservation::new(Arc::clone(&state.memory_budget));
+    let mut tuples = Vec::new();
     for (row, item) in input.rows[..count].iter().enumerate() {
         state.check_cancelled()?;
         state.work.input_rows = state.work.input_rows.saturating_add(1);
+        let row_file = file_input
+            .and_then(|input| input.evidence.get(row))
+            .and_then(|evidence| row_file(item, evidence));
         let mut values = Vec::with_capacity(layout.len());
         let mut unavailable = false;
         for column in &layout {
@@ -888,6 +1218,9 @@ fn load_rows(
                 Ok(value) => values.push(value),
                 Err(RelationalAssertionEvaluationError::RowFieldUnavailable { reason, .. }) => {
                     unknown_inputs.push(reason);
+                    if let Some(partitioned) = &mut file_partitioned {
+                        partitioned.record_unknown(row_file.clone(), reason);
+                    }
                     unavailable = true;
                     break;
                 }
@@ -897,28 +1230,44 @@ fn load_rows(
         if unavailable {
             continue;
         }
-        tuples.push(EvalTuple {
+        let path: Arc<str> = Arc::from(&*item.path);
+        let scopes = scoped
+            .iter()
+            .zip(&values)
+            .map(|(&scoped, value)| (scoped && value.is_some()).then(|| Arc::clone(&path)))
+            .collect();
+        let tuple = EvalTuple {
+            row_file,
             values,
+            scopes,
             contributors: vec![vec![RelationalViolationRow {
                 binding: binding.clone(),
                 row,
             }]],
             witness_sound: true,
+            witness_gap: None,
             may_reasons: row_may_reasons(item, undecided_selections),
-        });
+        };
+        if reservation.reserve(eval_tuple_bytes(&tuple)).is_err() {
+            coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+            break;
+        }
+        tuples.push(tuple);
     }
     if !unknown_inputs.is_empty() {
-        coverage = coverage.meet(RelationCoverage::incomplete(vec![
-            PolicyIncompleteReason::CapabilityIncomplete,
-        ]));
+        coverage = coverage.meet(field_unavailable_coverage());
     }
     Ok(EvalRelation {
         layout,
+        scoped,
         tuples,
         coverage,
         witness_reasons,
         witness_partition,
         unknown_inputs,
+        file_partitioned,
+        _memory_reservation: reservation,
+        aggregate_contributors: None,
     })
 }
 
@@ -942,11 +1291,18 @@ fn evaluate_join(
                     binding: key.right.qualifier.clone(),
                 }
             })?;
-            Ok((left_index, right_index))
+            // Two row-file-scoped ids are equal only within one file.
+            let same_file = left.scoped[left_index] && right.scoped[right_index];
+            Ok((left_index, right_index, same_file))
         })
         .collect::<EvalResult<Vec<_>>>()?;
     let mut unknown_inputs = left.unknown_inputs.clone();
     unknown_inputs.extend(&right.unknown_inputs);
+    let mut file_partitioned = left
+        .file_partitioned
+        .clone()
+        .zip(right.file_partitioned.as_ref())
+        .map(|(left, right)| left.join(right, kind));
 
     // Anti joins and unmatched left-join rows are present because nothing
     // matched them. That is only a fact about the world when the right relation
@@ -979,24 +1335,65 @@ fn evaluate_join(
         IrJoinKind::Inner | IrJoinKind::Left | IrJoinKind::Semi => {
             left.coverage.clone().meet(right.coverage.clone())
         }
-        // Missing right rows cannot remove an anti-join row that exists; they
-        // can only add one, which the witness rule handles.
+        // Missing right rows can remove a retained anti-join row, which the
+        // witness rule handles. Coverage of the left bounds what is omitted.
         IrJoinKind::Anti => left.coverage.clone(),
     };
 
+    let (layout, scoped) = match kind {
+        IrJoinKind::Inner | IrJoinKind::Left => {
+            let mut layout = left.layout.clone();
+            layout.extend(right.layout.iter().cloned());
+            let mut scoped = left.scoped.clone();
+            scoped.extend(right.scoped.iter().copied());
+            (layout, scoped)
+        }
+        IrJoinKind::Semi | IrJoinKind::Anti => (left.layout.clone(), left.scoped.clone()),
+    };
     // Equality keys are typed values, so a composite key can be indexed
     // directly. Buckets append right tuples in relation order; the map itself
     // is never iterated, which keeps output order independent of hash seeding.
-    let mut right_index: HashMap<Vec<Option<RowScalar>>, Vec<&EvalTuple>> = HashMap::new();
+    let mut index_reservation = MemoryReservation::new(Arc::clone(&state.memory_budget));
+    let mut right_index: HashMap<Vec<ScopedValue>, Vec<&EvalTuple>> = HashMap::new();
     for right_tuple in &right.tuples {
         state.check_cancelled()?;
         let key = keys
             .iter()
-            .map(|(_, right_index)| right_tuple.values[*right_index].clone())
-            .collect();
-        right_index.entry(key).or_default().push(right_tuple);
+            .map(|&(_, right_index, same_file)| scoped_value(right_tuple, right_index, same_file))
+            .collect::<Vec<_>>();
+        let entry = right_index.entry(key);
+        let entry_bytes = match &entry {
+            Entry::Occupied(_) => 0,
+            Entry::Vacant(entry) => {
+                join_key_bytes(entry.key()) + size_of::<(Vec<ScopedValue>, Vec<&EvalTuple>)>()
+            }
+        };
+        if index_reservation
+            .reserve(entry_bytes + size_of::<&EvalTuple>())
+            .is_err()
+        {
+            // Absence against a partially indexed right side is not evidence.
+            let coverage = state.truncate_relation_for_memory(
+                left.coverage.clone().meet(right.coverage.clone()),
+                &mut file_partitioned,
+            );
+            return Ok(EvalRelation {
+                layout,
+                scoped,
+                tuples: Vec::new(),
+                coverage,
+                witness_reasons,
+                witness_partition,
+                unknown_inputs,
+                file_partitioned,
+                _memory_reservation: MemoryReservation::empty(),
+                aggregate_contributors: None,
+            });
+        }
+        entry.or_default().push(right_tuple);
     }
 
+    let mut joined_reservation = MemoryReservation::new(Arc::clone(&state.memory_budget));
     let mut joined = Vec::new();
     'left: for tuple in &left.tuples {
         state.check_cancelled()?;
@@ -1006,13 +1403,13 @@ fn evaluate_join(
         state.comparisons = state.comparisons.saturating_add(1);
         state.work.join_key_probes = state.work.join_key_probes.saturating_add(1);
         if state.comparisons > state.limits.max_join_comparisons {
-            coverage = state.truncate(coverage);
+            coverage = state.truncate_relation(coverage, &mut file_partitioned);
             break;
         }
 
         let key = keys
             .iter()
-            .map(|(left_index, _)| tuple.values[*left_index].clone())
+            .map(|&(left_index, _, same_file)| scoped_value(tuple, left_index, same_file))
             .collect::<Vec<_>>();
         let matches = right_index.get(&key);
         let matched = matches.is_some();
@@ -1022,11 +1419,13 @@ fn evaluate_join(
             for right_tuple in matches {
                 state.check_cancelled()?;
                 if joined.len() == state.limits.max_joined_rows {
-                    coverage = state.truncate(coverage);
+                    coverage = state.truncate_relation(coverage, &mut file_partitioned);
                     break 'left;
                 }
                 let mut values = tuple.values.clone();
                 values.extend(right_tuple.values.iter().cloned());
+                let mut scopes = tuple.scopes.clone();
+                scopes.extend(right_tuple.scopes.iter().cloned());
                 let mut rows = tuple.contributors.first().cloned().unwrap_or_default();
                 rows.extend(
                     right_tuple
@@ -1035,12 +1434,28 @@ fn evaluate_join(
                         .cloned()
                         .unwrap_or_default(),
                 );
-                joined.push(EvalTuple {
+                let joined_tuple = EvalTuple {
+                    row_file: (tuple.row_file == right_tuple.row_file)
+                        .then(|| tuple.row_file.clone())
+                        .flatten(),
                     values,
+                    scopes,
                     contributors: vec![rows],
                     witness_sound: tuple.witness_sound && right_tuple.witness_sound,
+                    witness_gap: meet_witness_gap(
+                        tuple.witness_gap.clone(),
+                        right_tuple.witness_gap.clone(),
+                    ),
                     may_reasons: merge_may_reasons([tuple, *right_tuple]),
-                });
+                };
+                if joined_reservation
+                    .reserve(eval_tuple_bytes(&joined_tuple))
+                    .is_err()
+                {
+                    coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                    break 'left;
+                }
+                joined.push(joined_tuple);
             }
         }
         let retain = match kind {
@@ -1051,15 +1466,39 @@ fn evaluate_join(
         };
         if retain {
             if joined.len() == state.limits.max_joined_rows {
-                coverage = state.truncate(coverage);
+                coverage = state.truncate_relation(coverage, &mut file_partitioned);
                 break;
             }
             let mut values = tuple.values.clone();
+            let mut scopes = tuple.scopes.clone();
             if kind == IrJoinKind::Left {
                 values.extend((0..right.layout.len()).map(|_| None));
+                scopes.extend((0..right.layout.len()).map(|_| None));
             }
-            joined.push(EvalTuple {
+            let mut witness_sound = tuple.witness_sound;
+            let mut witness_gap = tuple.witness_gap.clone();
+            if matches!(kind, IrJoinKind::Anti | IrJoinKind::Left) {
+                if let Some(coverage) = right
+                    .file_partitioned
+                    .as_ref()
+                    .and_then(|partitioned| partitioned.file_coverage.as_ref())
+                {
+                    let file = tuple.row_file.as_deref();
+                    if !coverage.file_is_exhaustive(file) {
+                        witness_sound = false;
+                        witness_gap = meet_witness_gap(
+                            witness_gap,
+                            Some(Arc::new(coverage.effective_for_file(file))),
+                        );
+                    }
+                } else {
+                    witness_sound &= right_is_exhaustive;
+                }
+            }
+            let joined_tuple = EvalTuple {
+                row_file: tuple.row_file.clone(),
                 values,
+                scopes,
                 contributors: tuple.contributors.clone(),
                 may_reasons: if kind == IrJoinKind::Semi
                     && matches
@@ -1071,28 +1510,33 @@ fn evaluate_join(
                 } else {
                     tuple.may_reasons.clone()
                 },
-                witness_sound: tuple.witness_sound
-                    && (!matches!(kind, IrJoinKind::Anti | IrJoinKind::Left)
-                        || right_is_exhaustive),
-            });
+                witness_sound,
+                witness_gap,
+            };
+            if joined_reservation
+                .reserve(eval_tuple_bytes(&joined_tuple))
+                .is_err()
+            {
+                coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                break 'left;
+            }
+            joined.push(joined_tuple);
         }
     }
 
-    let layout = match kind {
-        IrJoinKind::Inner | IrJoinKind::Left => {
-            let mut layout = left.layout.clone();
-            layout.extend(right.layout.iter().cloned());
-            layout
-        }
-        IrJoinKind::Semi | IrJoinKind::Anti => left.layout.clone(),
-    };
+    drop(right_index);
+    drop(index_reservation);
     Ok(EvalRelation {
         layout,
+        scoped,
         tuples: joined,
         coverage,
         witness_reasons,
         witness_partition,
         unknown_inputs,
+        file_partitioned,
+        _memory_reservation: joined_reservation,
+        aggregate_contributors: None,
     })
 }
 
@@ -1115,36 +1559,99 @@ fn evaluate_group(
         .collect::<EvalResult<Vec<_>>>()?;
 
     let mut coverage = input.coverage.clone();
+    let mut file_partitioned = input.file_partitioned.clone();
     let mut witness_reasons = input.witness_reasons.clone();
     if !input.unknown_inputs.is_empty() {
         witness_reasons.push(PolicyIncompleteReason::CapabilityIncomplete);
         witness_reasons.sort();
         witness_reasons.dedup();
     }
-    let mut grouped: HashMap<Vec<Option<RowScalar>>, GroupRows<'_>> = HashMap::new();
+    // A row-file-scoped id names one entity per file, so two files' equal
+    // values are two groups (#15052).
+    let mut scratch_reservation = MemoryReservation::new(Arc::clone(&state.memory_budget));
     let mut any_group_truncated = false;
-    for tuple in &input.tuples {
-        state.check_cancelled()?;
-        let key = key_indices
-            .iter()
-            .map(|index| tuple.values[*index].clone())
-            .collect::<Vec<_>>();
-        if !grouped.contains_key(&key) && grouped.len() == state.limits.max_groups {
-            // A group that never existed cannot degrade "only itself": the
-            // group relation as a whole is now a subset.
-            coverage = state.truncate(coverage);
-            continue;
+    let grouped = 'build: {
+        let mut grouped: HashMap<Vec<ScopedValue>, GroupRows<'_>> = HashMap::new();
+        for tuple in &input.tuples {
+            state.check_cancelled()?;
+            let key_bytes = key_indices
+                .iter()
+                .map(|&index| {
+                    size_of::<ScopedValue>()
+                        + scoped_heap_bytes(
+                            &tuple.values[index],
+                            tuple_value_scope(tuple, index, input.scoped[index]),
+                        )
+                })
+                .sum();
+            if scratch_reservation.reserve(key_bytes).is_err() {
+                break 'build None;
+            }
+            let key = key_indices
+                .iter()
+                .map(|&index| scoped_value(tuple, index, input.scoped[index]))
+                .collect::<Vec<_>>();
+            let group_limit_reached = grouped.len() == state.limits.max_groups;
+            let rows = match grouped.entry(key) {
+                Entry::Occupied(entry) => {
+                    scratch_reservation.release(key_bytes);
+                    entry.into_mut()
+                }
+                Entry::Vacant(entry) if group_limit_reached => {
+                    drop(entry);
+                    scratch_reservation.release(key_bytes);
+                    // A group that never existed cannot degrade "only itself":
+                    // the group relation as a whole is now a subset.
+                    coverage = state.truncate_relation(coverage, &mut file_partitioned);
+                    continue;
+                }
+                Entry::Vacant(entry) => {
+                    if scratch_reservation
+                        .reserve(size_of::<GroupRows<'_>>() + 32)
+                        .is_err()
+                    {
+                        break 'build None;
+                    }
+                    entry.insert(GroupRows::default())
+                }
+            };
+            if rows.tuples.len() == state.limits.max_values_per_group {
+                // Only this group loses its witness; every other group is intact.
+                state.limit_exceeded = true;
+                rows.truncated = true;
+                any_group_truncated = true;
+                continue;
+            }
+            if scratch_reservation
+                .reserve(size_of::<&EvalTuple>())
+                .is_err()
+            {
+                break 'build None;
+            }
+            rows.tuples.push(tuple);
         }
-        let rows = grouped.entry(key).or_default();
-        if rows.tuples.len() == state.limits.max_values_per_group {
-            // Only this group loses its witness; every other group is intact.
-            state.limit_exceeded = true;
-            rows.truncated = true;
-            any_group_truncated = true;
-            continue;
+        if scratch_reservation
+            .reserve(
+                grouped
+                    .len()
+                    .saturating_mul(size_of::<(Vec<ScopedValue>, GroupRows<'_>)>()),
+            )
+            .is_err()
+        {
+            break 'build None;
         }
-        rows.tuples.push(tuple);
-    }
+        let sorted = grouped.into_iter().collect::<Vec<_>>();
+        scratch_reservation.release(sorted.len() * (size_of::<GroupRows<'_>>() + 32));
+        Some(sorted)
+    };
+    let mut grouped = match grouped {
+        Some(grouped) => grouped,
+        None => {
+            scratch_reservation.release_all();
+            coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+            Vec::new()
+        }
+    };
     if any_group_truncated {
         witness_reasons.push(PolicyIncompleteReason::PipelineRowBudget);
         witness_reasons.sort();
@@ -1158,56 +1665,201 @@ fn evaluate_group(
         .work
         .produced_groups
         .saturating_add(u64::try_from(grouped.len()).unwrap_or(u64::MAX));
-    let mut tuples = Vec::with_capacity(grouped.len());
-    for (key, rows) in grouped {
+    // Order before materializing tuples so a byte cut retains a deterministic
+    // prefix. Equal key values in different files order by file.
+    grouped.sort_unstable_by(|(left, _), (right, _)| {
+        left.iter()
+            .map(|(value, _)| value)
+            .cmp(right.iter().map(|(value, _)| value))
+            .then_with(|| {
+                left.iter()
+                    .map(|(_, scope)| scope)
+                    .cmp(right.iter().map(|(_, scope)| scope))
+            })
+    });
+    let mut reservation = MemoryReservation::new(Arc::clone(&state.memory_budget));
+    let mut tuples = Vec::new();
+    let mut aggregate_contributors = Vec::new();
+    'groups: for (key, rows) in grouped {
         state.check_cancelled()?;
-        let mut values = key;
+        let mut group_reservation = MemoryReservation::new(Arc::clone(&state.memory_budget));
+        let per_aggregate_header_bytes = size_of::<Vec<Vec<Vec<RelationalViolationRow>>>>()
+            + aggregates.len() * size_of::<Vec<Vec<RelationalViolationRow>>>();
+        if group_reservation
+            .reserve(per_aggregate_header_bytes)
+            .is_err()
+        {
+            coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+            break 'groups;
+        }
+        let key_bytes = join_key_bytes(&key);
+        let (mut values, mut scopes): (Vec<_>, Vec<_>) = key.into_iter().unzip();
+        scopes.extend(aggregates.iter().map(|_| None));
+        let mut per_aggregate = Vec::with_capacity(aggregates.len());
         for aggregate in aggregates {
             state.check_cancelled()?;
-            values.push(Some(RowScalar::Integer(fold(
-                input,
-                &rows.tuples,
-                aggregate,
-            )?)));
+            let mut fold_reservation = MemoryReservation::new(Arc::clone(&state.memory_budget));
+            if fold_reservation
+                .reserve(size_of_val(rows.tuples.as_slice()))
+                .is_err()
+            {
+                coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                break 'groups;
+            }
+            let mut matching = Vec::with_capacity(rows.tuples.len());
+            for tuple in &rows.tuples {
+                if predicates_match(input, tuple, &aggregate.predicates)? {
+                    matching.push(*tuple);
+                }
+            }
+            let value = match fold_matching(input, &matching, aggregate, &mut fold_reservation) {
+                Ok(value) => value,
+                Err(FoldError::Evaluation(error)) => return Err(error),
+                Err(FoldError::Memory) => {
+                    coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                    break 'groups;
+                }
+            };
+            values.push(Some(RowScalar::Integer(value)));
+            // Collect contributors only from tuples that satisfied this
+            // aggregate's `:where` predicates (#15250). When `:where` filters
+            // out every tuple in the group (e.g. an `(at-least 1)` or
+            // `(exactly 1)` violation with count 0), fall back to the group's
+            // input tuples so the violation still retains its subject row.
+            let source_tuples = if matching.is_empty() {
+                rows.tuples.as_slice()
+            } else {
+                matching.as_slice()
+            };
+            let Ok(aggregate_rows) = collect_contributors(
+                source_tuples,
+                binding_order,
+                state.limits.max_representative_tuples,
+                &mut group_reservation,
+            ) else {
+                coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+                break 'groups;
+            };
+            per_aggregate.push(aggregate_rows);
         }
-        let witness_sound = input.unknown_inputs.is_empty()
+        let row_file = rows
+            .tuples
+            .first()
+            .and_then(|tuple| tuple.row_file.as_ref())
+            .filter(|file| {
+                rows.tuples
+                    .iter()
+                    .all(|tuple| tuple.row_file.as_ref() == Some(*file))
+            })
+            .cloned();
+        let has_unknown_inputs = input.file_partitioned.as_ref().map_or_else(
+            || !input.unknown_inputs.is_empty(),
+            |partitioned| partitioned.has_unknown_inputs(row_file.as_deref()),
+        );
+        let has_unproved_file = input.file_partitioned.is_some() && row_file.is_none();
+        let witness_sound = !has_unknown_inputs
+            && !has_unproved_file
             && !rows.truncated
             && rows.tuples.iter().all(|tuple| tuple.witness_sound);
-        let contributors = rows
-            .tuples
-            .iter()
-            .flat_map(|tuple| tuple.contributors.iter())
-            .take(state.limits.max_representative_tuples)
-            .map(|contributor| {
-                let mut rows = contributor.clone();
-                rows.sort_by_key(|row| {
-                    binding_order
-                        .get(row.binding.as_str())
-                        .copied()
-                        .unwrap_or(usize::MAX)
-                });
-                rows
-            })
-            .collect::<Vec<_>>();
-        tuples.push(EvalTuple {
+        let witness_gap = if input.file_partitioned.is_some() && !witness_sound {
+            let mut gap = rows.tuples.iter().fold(None, |gap, tuple| {
+                meet_witness_gap(gap, tuple.witness_gap.clone())
+            });
+            if has_unknown_inputs || has_unproved_file {
+                gap = meet_witness_gap(gap, Some(Arc::new(field_unavailable_coverage())));
+            }
+            if rows.truncated {
+                gap = meet_witness_gap(gap, Some(Arc::new(RelationCoverage::row_budget())));
+            }
+            gap
+        } else {
+            None
+        };
+        let before_tuple_contributors = group_reservation.bytes();
+        let Ok(contributors) = collect_contributors(
+            &rows.tuples,
+            binding_order,
+            state.limits.max_representative_tuples,
+            &mut group_reservation,
+        ) else {
+            coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+            break 'groups;
+        };
+        let tuple_contributors_reserved = group_reservation.bytes() - before_tuple_contributors;
+        let tuple = EvalTuple {
+            row_file,
             values,
+            scopes,
             contributors,
             witness_sound,
+            witness_gap,
             may_reasons: merge_may_reasons(rows.tuples.iter().copied()),
-        });
+        };
+        // The key values have moved into the output tuple.
+        scratch_reservation.release(key_bytes);
+        let tuple_remaining_bytes =
+            eval_tuple_bytes(&tuple).saturating_sub(tuple_contributors_reserved);
+        if group_reservation.reserve(tuple_remaining_bytes).is_err() {
+            coverage = state.truncate_relation_for_memory(coverage, &mut file_partitioned);
+            break;
+        }
+        group_reservation.take_into(&mut reservation);
+        tuples.push(tuple);
+        aggregate_contributors.push(per_aggregate);
+        let member_bytes = size_of_val(rows.tuples.as_slice());
+        drop(rows);
+        scratch_reservation.release(member_bytes);
     }
-    // One sort over group keys is the plan's only ordering decision: hash order
-    // never reaches a finding.
-    tuples.sort_by(|left, right| left.values.cmp(&right.values));
+    drop(scratch_reservation);
+    let mut scoped = key_indices
+        .iter()
+        .map(|&index| input.scoped[index])
+        .collect::<Vec<_>>();
+    scoped.extend(aggregates.iter().map(|_| false));
 
     Ok(EvalRelation {
         layout,
+        scoped,
         tuples,
         coverage,
         witness_reasons,
         witness_partition: input.witness_partition.clone(),
         unknown_inputs: input.unknown_inputs.clone(),
+        file_partitioned,
+        _memory_reservation: reservation,
+        aggregate_contributors: Some(aggregate_contributors),
     })
+}
+
+fn collect_contributors(
+    tuples: &[&EvalTuple],
+    binding_order: &HashMap<String, usize>,
+    limit: usize,
+    reservation: &mut MemoryReservation,
+) -> Result<Vec<Vec<RelationalViolationRow>>, MemoryBudgetExceeded> {
+    let count = tuples
+        .iter()
+        .flat_map(|tuple| tuple.contributors.iter())
+        .take(limit)
+        .count();
+    reservation.reserve(count * size_of::<Vec<RelationalViolationRow>>())?;
+    let mut collected = Vec::with_capacity(count);
+    for contributor in tuples
+        .iter()
+        .flat_map(|tuple| tuple.contributors.iter())
+        .take(limit)
+    {
+        reservation.reserve(contributor_rows_heap_bytes(contributor))?;
+        let mut rows = contributor.clone();
+        rows.sort_by_key(|row| {
+            binding_order
+                .get(row.binding.as_str())
+                .copied()
+                .unwrap_or(usize::MAX)
+        });
+        collected.push(rows);
+    }
+    Ok(collected)
 }
 
 #[derive(Debug, Default)]
@@ -1216,18 +1868,30 @@ struct GroupRows<'a> {
     truncated: bool,
 }
 
-/// Fold one group's rows into the integer an assertion compares.
-fn fold(
-    relation: &EvalRelation,
-    tuples: &[&EvalTuple],
-    aggregate: &IrAggregate,
-) -> EvalResult<u64> {
-    let mut matching = Vec::with_capacity(tuples.len());
-    for tuple in tuples {
-        if predicates_match(relation, tuple, &aggregate.predicates)? {
-            matching.push(*tuple);
-        }
+enum FoldError {
+    Evaluation(RelationalAssertionEvaluationError),
+    Memory,
+}
+
+impl From<RelationalAssertionEvaluationError> for FoldError {
+    fn from(error: RelationalAssertionEvaluationError) -> Self {
+        Self::Evaluation(error)
     }
+}
+
+impl From<MemoryBudgetExceeded> for FoldError {
+    fn from(_: MemoryBudgetExceeded) -> Self {
+        Self::Memory
+    }
+}
+
+/// Fold one group's `:where`-matching rows into the integer an assertion compares.
+fn fold_matching(
+    relation: &EvalRelation,
+    matching: &[&EvalTuple],
+    aggregate: &IrAggregate,
+    reservation: &mut MemoryReservation,
+) -> Result<u64, FoldError> {
     let value_index = aggregate
         .value
         .as_ref()
@@ -1243,21 +1907,24 @@ fn fold(
         value_index.into_iter().flat_map(|index| {
             matching
                 .iter()
-                .map(move |tuple| tuple.values[index].clone())
+                .map(move |tuple| tuple.values[index].as_ref())
         })
     };
     Ok(match aggregate.op {
         IrAggregateOp::Count => matching.len() as u64,
-        IrAggregateOp::CountDistinct => values().flatten().collect::<HashSet<_>>().len() as u64,
+        IrAggregateOp::CountDistinct => {
+            let index = value_index.expect("validated count-distinct value");
+            distinct_values(matching, index, relation.scoped[index], reservation)?.len() as u64
+        }
         IrAggregateOp::Min => integers(values()).min().unwrap_or(0),
         IrAggregateOp::Max => integers(values()).max().unwrap_or(0),
         // An absent value is not `true`, so `any` ignores it and `all` fails on
         // it. An empty group is vacuously `all`.
         IrAggregateOp::Any => {
-            u64::from(values().any(|value| value == Some(RowScalar::Boolean(true))))
+            u64::from(values().any(|value| value == Some(&RowScalar::Boolean(true))))
         }
         IrAggregateOp::All => {
-            u64::from(values().all(|value| value == Some(RowScalar::Boolean(true))))
+            u64::from(values().all(|value| value == Some(&RowScalar::Boolean(true))))
         }
         IrAggregateOp::SetEqual | IrAggregateOp::Subset => {
             let (left, right) = aggregate.sets.as_ref().expect("validated set operands");
@@ -1265,14 +1932,9 @@ fn fold(
             let right_index = relation
                 .index_of(right)
                 .expect("validated right set column");
-            let left = matching
-                .iter()
-                .filter_map(|tuple| tuple.values[left_index].as_ref())
-                .collect::<HashSet<_>>();
-            let right = matching
-                .iter()
-                .filter_map(|tuple| tuple.values[right_index].as_ref())
-                .collect::<HashSet<_>>();
+            let same_file = relation.scoped[left_index] && relation.scoped[right_index];
+            let left = distinct_values(matching, left_index, same_file, reservation)?;
+            let right = distinct_values(matching, right_index, same_file, reservation)?;
             u64::from(match aggregate.op {
                 IrAggregateOp::SetEqual => left == right,
                 IrAggregateOp::Subset => left.is_subset(&right),
@@ -1284,23 +1946,61 @@ fn fold(
                 .sequences
                 .as_ref()
                 .expect("a validated ordered fold declares both sequences");
-            let left = ordered_sequence(relation, &matching, &sequences.left)?;
-            let right = ordered_sequence(relation, &matching, &sequences.right)?;
+            let left_value = relation.index_of(&sequences.left.value).ok_or_else(|| {
+                RelationalAssertionEvaluationError::MissingTupleBinding {
+                    binding: sequences.left.value.qualifier.clone(),
+                }
+            })?;
+            let right_value = relation.index_of(&sequences.right.value).ok_or_else(|| {
+                RelationalAssertionEvaluationError::MissingTupleBinding {
+                    binding: sequences.right.value.qualifier.clone(),
+                }
+            })?;
+            let same_file = relation.scoped[left_value] && relation.scoped[right_value];
+            let left =
+                ordered_sequence(relation, matching, &sequences.left, same_file, reservation)?;
+            let right =
+                ordered_sequence(relation, matching, &sequences.right, same_file, reservation)?;
             u64::from(left.is_some() && left == right)
         }
     })
 }
 
-fn integers(values: impl Iterator<Item = Option<RowScalar>>) -> impl Iterator<Item = u64> {
+fn distinct_values(
+    tuples: &[&EvalTuple],
+    index: usize,
+    same_file: bool,
+    reservation: &mut MemoryReservation,
+) -> Result<HashSet<ScopedValue>, MemoryBudgetExceeded> {
+    let mut values = HashSet::new();
+    for tuple in tuples {
+        if tuple.values[index].is_none() {
+            continue;
+        }
+        let bytes = size_of::<ScopedValue>()
+            + scoped_heap_bytes(
+                &tuple.values[index],
+                tuple_value_scope(tuple, index, same_file),
+            )
+            + 32;
+        reservation.reserve(bytes)?;
+        if !values.insert(scoped_value(tuple, index, same_file)) {
+            reservation.release(bytes);
+        }
+    }
+    Ok(values)
+}
+
+fn integers<'a>(values: impl Iterator<Item = Option<&'a RowScalar>>) -> impl Iterator<Item = u64> {
     values.filter_map(|value| match value {
-        Some(RowScalar::Integer(value)) => Some(value),
+        Some(RowScalar::Integer(value)) => Some(*value),
         _ => None,
     })
 }
 
 /// One recovered sequence: each stated position with the value read there,
 /// ascending by position.
-type OrderedSequence = Vec<(u64, Option<RowScalar>)>;
+type OrderedSequence = Vec<(u64, ScopedValue)>;
 
 /// Recover one ordered sequence from a group's contributing tuples.
 ///
@@ -1314,7 +2014,9 @@ fn ordered_sequence(
     relation: &EvalRelation,
     tuples: &[&EvalTuple],
     sequence: &IrOrderedSequence,
-) -> EvalResult<Option<OrderedSequence>> {
+    same_file: bool,
+    reservation: &mut MemoryReservation,
+) -> Result<Option<OrderedSequence>, FoldError> {
     let position_index = relation.index_of(&sequence.position).ok_or_else(|| {
         RelationalAssertionEvaluationError::MissingTupleBinding {
             binding: sequence.position.qualifier.clone(),
@@ -1325,25 +2027,40 @@ fn ordered_sequence(
             binding: sequence.value.qualifier.clone(),
         }
     })?;
-    let mut positions: HashMap<u64, Option<RowScalar>> = HashMap::new();
+    let mut positions: HashMap<u64, ScopedValue> = HashMap::new();
+    let initial_bytes = reservation.bytes();
+    let bucket_bytes = size_of::<(u64, ScopedValue)>() + 32;
     for tuple in tuples {
-        let Some(RowScalar::Integer(position)) = tuple.values[position_index].clone() else {
+        let Some(RowScalar::Integer(position)) = &tuple.values[position_index] else {
+            drop(positions);
+            reservation.release(reservation.bytes() - initial_bytes);
             return Ok(None);
         };
-        let value = tuple.values[value_index].clone();
-        match positions.entry(position) {
-            std::collections::hash_map::Entry::Occupied(entry) => {
-                if entry.get() != &value {
+        let value = &tuple.values[value_index];
+        let scope = tuple_value_scope(tuple, value_index, same_file);
+        match positions.entry(*position) {
+            Entry::Occupied(entry) => {
+                let (seen_value, seen_scope) = entry.get();
+                if seen_value != value || seen_scope.as_ref() != scope {
+                    drop(positions);
+                    reservation.release(reservation.bytes() - initial_bytes);
                     return Ok(None);
                 }
             }
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(value);
+            Entry::Vacant(entry) => {
+                reservation.reserve(bucket_bytes + scoped_heap_bytes(value, scope))?;
+                entry.insert((value.clone(), scope.cloned()));
             }
         }
     }
+    reservation.reserve(
+        positions
+            .len()
+            .saturating_mul(size_of::<(u64, ScopedValue)>()),
+    )?;
     let mut ordered = positions.into_iter().collect::<Vec<_>>();
-    ordered.sort_by_key(|(position, _)| *position);
+    reservation.release(ordered.len() * bucket_bytes);
+    ordered.sort_unstable_by_key(|(position, _)| *position);
     Ok(Some(ordered))
 }
 
@@ -1360,6 +2077,7 @@ fn predicates_match(
     for predicate in predicates {
         let holds = match predicate {
             IrPredicate::Compare { left, op, right } => {
+                let predicate_left = left;
                 let left = read(relation, tuple, left)?;
                 match right {
                     IrOperand::Literal(literal) => left
@@ -1367,8 +2085,17 @@ fn predicates_match(
                         .is_some_and(|left| compare_literal(left, *op, literal)),
                     IrOperand::Column(column) => {
                         let right = read(relation, tuple, column)?;
+                        let same_file = scopes_agree(relation, tuple, predicate_left, column)?;
                         match (left, right) {
-                            (Some(left), Some(right)) => compare_scalars(&left, *op, &right),
+                            (Some(left), Some(right)) => match op {
+                                // Equal row-file-scoped ids in two files name
+                                // two entities (#15052).
+                                IrCompareOp::Eq => same_file && compare_scalars(&left, *op, &right),
+                                IrCompareOp::Ne => {
+                                    !same_file || compare_scalars(&left, *op, &right)
+                                }
+                                _ => compare_scalars(&left, *op, &right),
+                            },
                             _ => false,
                         }
                     }
@@ -1397,6 +2124,26 @@ fn predicates_match(
         }
     }
     Ok(true)
+}
+
+/// Whether two columns' values may name the same entity: always, unless both
+/// are row-file-scoped ids from different files.
+fn scopes_agree(
+    relation: &EvalRelation,
+    tuple: &EvalTuple,
+    left: &IrColumn,
+    right: &IrColumn,
+) -> EvalResult<bool> {
+    let index = |column: &IrColumn| {
+        relation.index_of(column).ok_or_else(|| {
+            RelationalAssertionEvaluationError::MissingTupleBinding {
+                binding: column.qualifier.clone(),
+            }
+        })
+    };
+    let (left, right) = (index(left)?, index(right)?);
+    Ok(!(relation.scoped[left] && relation.scoped[right])
+        || tuple.scopes[left] == tuple.scopes[right])
 }
 
 fn read(

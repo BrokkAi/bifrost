@@ -14,7 +14,8 @@ use crate::analyzer::resolution::ResolutionQuery;
 use crate::analyzer::resolution::SemanticId;
 use crate::analyzer::resolution::{
     BatchResolutionFragmentSource, BindingFragmentId, BindingNodeId, CandidatePathIdentity,
-    ResolutionLookupSemanticRecipe, SelectedRootPathHalf, visit_selected_root_import_half_pages,
+    FactReadOutcome, ResolutionLookupSemanticRecipe, SelectedRootPathHalf,
+    visit_selected_root_import_half_pages,
 };
 use crate::analyzer::store::{Result, StoreError};
 use brokk_bifrost_core::analyzer::Language;
@@ -217,6 +218,65 @@ pub(super) fn authored_reference_local_path_evidence(
     lexical.reference_local_path_evidence(reference, cancellation)
 }
 
+/// One mounted file's root import inventory: every Import and Reference half,
+/// with the outcome of the read that produced them.
+pub(super) type RootImportInventory = (std::rc::Rc<[SelectedRootPathHalf]>, FactReadOutcome);
+pub(super) type RootImportInventoryMemo =
+    std::collections::HashMap<(SelectedResolutionMountOrdinal, (u64, u64)), RootImportInventory>;
+
+/// Read one mounted file's root import inventory, once per operation and
+/// staged-read epoch. A Scala wildcard import has one half per demanded name,
+/// and each import-binding lookup and import-qualifier question needs the
+/// whole inventory, so walking it per question made one point's cost grow with
+/// the square of the file's names (#14711). Only an exhausted read is the
+/// inventory; a stopped or cancelled one serves its own caller.
+pub(super) fn root_import_inventory(
+    ready: &ReadySelectedResolution<'_, '_>,
+    mount: SelectedResolutionMountOrdinal,
+    cancellation: &CancellationToken,
+) -> Result<RootImportInventory> {
+    let key = (mount, ready.inventory.staged_read_epoch());
+    if let Some(inventory) = ready.root_import_inventories.borrow().get(&key) {
+        return Ok(inventory.clone());
+    }
+    let lexical = ready.lexical_source();
+    let mut halves = Vec::new();
+    let outcome = visit_selected_root_import_half_pages(
+        &ready.context_identities,
+        &lexical,
+        &lexical,
+        Some(&[mount]),
+        cancellation,
+        &mut FactPageVisitor::new(&mut |page: &[SelectedRootPathHalf]| {
+            halves.extend_from_slice(page);
+            Ok(true)
+        }),
+    )?;
+    let inventory: RootImportInventory = (halves.into(), outcome);
+    if inventory.1.is_exhausted() {
+        ready
+            .root_import_inventories
+            .borrow_mut()
+            .insert(key, inventory.clone());
+    }
+    Ok(inventory)
+}
+
+/// The authored references one lookup can bind in one blob.
+pub(super) const IMPORT_REFERENCES_SQL: &str = "SELECT DISTINCT semantic.semantic_key
+ FROM main.resolution_identities AS lookup
+ CROSS JOIN main.resolution_paths AS path
+   ON path.blob_id=?1 AND path.end_lead_identity=lookup.id
+ JOIN main.resolution_node_catalog AS node
+   ON node.blob_id=path.blob_id AND node.local_key=path.start_node
+ JOIN main.resolution_semantic_sites AS semantic
+   ON semantic.blob_id=node.blob_id AND semantic.semantic_key=node.semantic_local_key
+  AND semantic.semantic_role='reference'
+ JOIN main.resolution_sites AS authored
+   ON authored.blob_id=semantic.blob_id AND authored.site=semantic.source_site
+  AND authored.site_kind IS NOT NULL
+ WHERE lookup.identity_digest=?2";
+
 /// Pair lookup binders with authored references using producer-side position
 /// and lexical-scope evidence. Activation is a producer-side position: a
 /// reference that starts before it never binds. Scope membership means the
@@ -233,48 +293,37 @@ pub(super) fn import_bindings_for_lookup<R: ImportBindingRules>(
 ) -> Result<Option<Vec<ImportBinding<R::Precedence>>>> {
     let record = ready.inventory.mount_record_by_ordinal(mount)?;
     let connection = ready.inventory.connection();
-    let lexical = ready.lexical_source();
     let names = ready.shared_names();
     let lookup_semantic = lookup.semantic(&names);
     let mut binders = Vec::new();
-    let outcome = visit_selected_root_import_half_pages(
-        &ready.context_identities,
-        &lexical,
-        &lexical,
-        Some(&[mount]),
-        cancellation,
-        &mut FactPageVisitor::new(&mut |page| {
-            for half in page {
-                let SelectedRootPathHalf::Import {
-                    token,
-                    demand,
-                    source_scope_head,
-                    source_start,
-                    activation,
-                    ..
-                } = half
-                else {
-                    continue;
-                };
-                // The half's demand is the lookup bound in the importing
-                // scope, including for wildcard imports. The owner route is
-                // separate; another demand through that wildcard is not a
-                // competing binder for this name or namespace.
-                if *demand != lookup_semantic {
-                    continue;
-                }
-                let Some(metadata) =
-                    rules.token_metadata(record.blob_id(), mount, *token, cancellation)?
-                else {
-                    return Ok(false);
-                };
-                if let Some(rank) = rules.binder_rank(record.semantic_language(), &metadata) {
-                    binders.push((*token, *source_scope_head, *source_start, *activation, rank));
-                }
-            }
-            Ok(true)
-        }),
-    )?;
+    let (halves, outcome) = root_import_inventory(ready, mount, cancellation)?;
+    for half in halves.iter() {
+        let SelectedRootPathHalf::Import {
+            token,
+            demand,
+            source_scope_head,
+            source_start,
+            activation,
+            ..
+        } = half
+        else {
+            continue;
+        };
+        // The half's demand is the lookup bound in the importing
+        // scope, including for wildcard imports. The owner route is
+        // separate; another demand through that wildcard is not a
+        // competing binder for this name or namespace.
+        if *demand != lookup_semantic {
+            continue;
+        }
+        let Some(metadata) = rules.token_metadata(record.blob_id(), mount, *token, cancellation)?
+        else {
+            break;
+        };
+        if let Some(rank) = rules.binder_rank(record.semantic_language(), &metadata) {
+            binders.push((*token, *source_scope_head, *source_start, *activation, rank));
+        }
+    }
     if outcome.is_cancelled() || cancellation.is_cancelled() {
         return Ok(None);
     }
@@ -282,50 +331,23 @@ pub(super) fn import_bindings_for_lookup<R: ImportBindingRules>(
     binders.dedup();
     // SyntheticReference publishes no site kind or authored metadata.
     // Only published, lowered sites can enter the lexical metadata reader.
-    let key = (
+    let references = ready.shared_import_references(
         record.blob_id(),
         record.blob_oid(),
-        lookup.name_digest().to_vec(),
-    );
-    let cached = ready
-        .point_read_memos
-        .import_references
-        .borrow()
-        .get(&key)
-        .cloned();
-    let references = if let Some(rows) = cached {
-        rows
-    } else {
-        let mut statement = connection.prepare_cached(
-            "SELECT DISTINCT semantic.semantic_key
-             FROM main.resolution_identities AS lookup
-             CROSS JOIN main.resolution_paths AS path
-               ON path.blob_id=?1 AND path.end_lead_identity=lookup.id
-             JOIN main.resolution_node_catalog AS node
-               ON node.blob_id=path.blob_id AND node.local_key=path.start_node
-             JOIN main.resolution_semantic_sites AS semantic
-               ON semantic.blob_id=node.blob_id AND semantic.semantic_key=node.semantic_local_key
-              AND semantic.semantic_role='reference'
-             JOIN main.resolution_sites AS authored
-               ON authored.blob_id=semantic.blob_id AND authored.site=semantic.source_site
-              AND authored.site_kind IS NOT NULL
-             WHERE lookup.identity_digest=?2",
-        )?;
-        let references = statement
-            .query_map(
-                rusqlite::params![record.blob_id(), lookup.name_digest().as_slice()],
-                |row| row.get::<_, u32>(0),
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        ready
-            .point_read_memos
-            .import_references
-            .borrow_mut()
-            .insert_bounded(key, references.clone());
-        references
+        lookup.name_digest().as_slice(),
+        cancellation,
+        &mut || {
+            let mut statement = connection.prepare_cached(IMPORT_REFERENCES_SQL)?;
+            Ok(statement
+                .query_map(
+                    rusqlite::params![record.blob_id(), lookup.name_digest().as_slice()],
+                    |row| row.get::<_, u32>(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        },
+    )?;
+    let Some(references) = references else {
+        return Ok(None);
     };
     let mut result = Vec::new();
     for reference in references {
@@ -444,8 +466,7 @@ pub(super) fn hydrate_import_binders(
             .inventory
             .authority_request_memo()
             .borrow_mut()
-            .canonical_digests
-            .insert((*token).into(), digest);
+            .insert_canonical_digest((*token).into(), digest);
         let selector = metadata.selector.clone();
         let class = rules.classify(selector.as_ref(), metadata.route.as_ref());
         let demand_name = recipes.last().expect("an import has a demand").spelling();
@@ -825,17 +846,41 @@ pub(crate) fn read_route_at(
             Box::new(error),
         )
     })?;
-    let demands = serde_json::from_value(decode(first + 7)?).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(
-            first + 7,
+    let demands: Vec<ImportDemand> =
+        serde_json::from_value(decode(first + 7)?).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                first + 7,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+    for demand in &demands {
+        if let Some(kind) = demand.2.as_deref()
+            && !matches!(kind, "named_reference" | "same_name_glob")
+        {
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                first + 7,
+                rusqlite::types::Type::Text,
+                Box::new(StoreError::corrupt(format!(
+                    "invalid root import demand target kind {kind:?}"
+                ))),
+            ));
+        }
+    }
+    let anchor: String = row.get(first + 2)?;
+    if !matches!(anchor.as_str(), "lexical" | "absolute" | "alias_qualified") {
+        return Err(rusqlite::Error::FromSqlConversionFailure(
+            first + 2,
             rusqlite::types::Type::Text,
-            Box::new(error),
-        )
-    })?;
+            Box::new(StoreError::corrupt(format!(
+                "invalid root import anchor {anchor:?}"
+            ))),
+        ));
+    }
     Ok(ImportRoute {
         site: row.get(first)?,
         scope: row.get(first + 1)?,
-        anchor: row.get(first + 2)?,
+        anchor,
         position: row.get(first + 3)?,
         kind: row.get(first + 4)?,
         bound_name: row.get(first + 5)?,
@@ -942,6 +987,99 @@ impl super::SelectedResolutionOperation<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15587: an unrecognized persisted root import demand target kind was carried into the route"
+    )]
+    fn corrupt_demand_target_kind_fails_closed_while_the_check_constraint_exists() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute_batch(
+            "INSERT INTO resolution_root_imports(blob_id, import_site, root_scope, anchor, kind, bound_name) VALUES(1, 7, 0, 'lexical', 'named', 'x');
+             INSERT INTO resolution_root_import_segments(blob_id, import_site, position, segment) VALUES(1, 7, 0, 'pkg');
+             INSERT INTO resolution_root_import_demands(blob_id, import_site, namespace, name, target_kind, target_reference, target_name) VALUES(1, 7, 0, 'x', 'named_reference', 3, 'x');",
+        )
+        .unwrap();
+        let read = |conn: &rusqlite::Connection| {
+            conn.prepare(AT_SITE)
+                .unwrap()
+                .query_row(params![1, 7], read_route)
+        };
+        let route = read(&conn).unwrap();
+        assert_eq!(
+            route.demands,
+            vec![ImportDemand(
+                0,
+                "x".to_owned(),
+                Some("named_reference".to_owned()),
+                Some(3),
+                Some("x".to_owned())
+            )]
+        );
+        // The CHECK still refuses an unknown kind; the corrupt row needs the pragma.
+        assert!(
+            conn.execute(
+                "UPDATE resolution_root_import_demands SET target_kind='bogus_kind'",
+                []
+            )
+            .is_err()
+        );
+        conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+            .unwrap();
+        conn.execute(
+            "UPDATE resolution_root_import_demands SET target_kind='bogus_kind', target_reference=NULL, target_name=NULL",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints=OFF")
+            .unwrap();
+        let error: crate::analyzer::store::StoreError = read(&conn).unwrap_err().into();
+        assert!(error.is_corrupt(), "{error:?}");
+        assert!(error.to_string().contains("bogus_kind"), "{error}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15587: an unrecognized persisted root import anchor bypassed validation in shared read_route_at"
+    )]
+    fn corrupt_root_import_anchor_fails_closed_while_the_check_constraint_exists() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute_batch(
+            "INSERT INTO resolution_root_imports(blob_id, import_site, root_scope, anchor, kind, bound_name) VALUES(1, 7, 0, 'lexical', 'named', 'x');
+             INSERT INTO resolution_root_import_segments(blob_id, import_site, position, segment) VALUES(1, 7, 0, 'pkg');
+             INSERT INTO resolution_root_import_demands(blob_id, import_site, namespace, name, target_kind, target_reference, target_name) VALUES(1, 7, 0, 'x', 'named_reference', 3, 'x');",
+        )
+        .unwrap();
+        let read = |conn: &rusqlite::Connection| {
+            conn.prepare(AT_SITE)
+                .unwrap()
+                .query_row(params![1, 7], read_route)
+        };
+        assert_eq!(read(&conn).unwrap().anchor, "lexical");
+        assert!(
+            conn.execute(
+                "UPDATE resolution_root_imports SET anchor='bogus_anchor'",
+                []
+            )
+            .is_err()
+        );
+        conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+            .unwrap();
+        conn.execute(
+            "UPDATE resolution_root_imports SET anchor='bogus_anchor'",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints=OFF")
+            .unwrap();
+        let error: crate::analyzer::store::StoreError = read(&conn).unwrap_err().into();
+        assert!(error.is_corrupt(), "{error:?}");
+        assert!(error.to_string().contains("bogus_anchor"), "{error}");
+    }
 
     #[test]
     fn import_coordinate_decode_preserves_stage_authority_and_rejects_unknown_routes() {

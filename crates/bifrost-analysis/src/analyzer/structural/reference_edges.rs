@@ -469,14 +469,14 @@ impl<'a> SelectedReferenceFileProjection<'a> {
         context_analyzer: &'a dyn IAnalyzer,
         file: &ProjectFile,
         matches_selected: impl FnOnce(&str) -> bool,
-    ) -> crate::analyzer::store::Result<Self> {
+    ) -> brokk_bifrost_store_api::error::Result<Self> {
         let source = analyzer.indexed_source(file).ok_or_else(|| {
-            crate::analyzer::store::StoreError::new(format!(
+            brokk_bifrost_store_api::error::StoreError::new(format!(
                 "selected reverse reference has no indexed source: {file}"
             ))
         })?;
         if !matches_selected(&source) {
-            return Err(crate::analyzer::store::StoreError::new(format!(
+            return Err(brokk_bifrost_store_api::error::StoreError::new(format!(
                 "selected reverse reference source changed before projection: {file}"
             )));
         }
@@ -880,7 +880,7 @@ impl<'analyzer> ReferenceSiteClassifier<'analyzer> {
                 );
                 nearest_declarations[parent as usize]
             });
-            nearest_declarations.push(if node.kind.satisfies(NormalizedKind::Declaration) {
+            nearest_declarations.push(if node.satisfies_kind(NormalizedKind::Declaration) {
                 Some(NearestDeclaration {
                     kind: node.kind,
                     name: node.name,
@@ -1191,7 +1191,7 @@ pub fn classify_reference_kind_scan_oracle(
         let mut current = nearest;
         while let Some(id) = current {
             let node = facts.node(id);
-            if node.kind.satisfies(NormalizedKind::Declaration) {
+            if node.satisfies_kind(NormalizedKind::Declaration) {
                 if node.kind == NormalizedKind::Class && node.name.is_none_or(|name| !covers(name))
                 {
                     return Some(ReferenceKind::Inheritance);
@@ -1209,6 +1209,9 @@ pub fn classify_reference_kind_scan_oracle(
 pub struct EdgeDerivationResult {
     pub edges: Vec<ReferenceEdgeRow>,
     pub completeness: EdgeCompleteness,
+    /// Advisory inactive Rust `#[cfg(...)]` candidate sites excluded during inverse lookup.
+    pub advisory_inactive_cfg_sites:
+        Vec<brokk_bifrost_store_api::reference_vocabulary::InactiveCfgSite>,
     /// Which producer derived this result. Also the reason
     /// [`Self::covers`] exists: a forward derivation can never vouch for the
     /// inverse projection, however complete it is, and vice versa.
@@ -1481,6 +1484,7 @@ impl EdgeDerivationResult {
         Self {
             edges: Vec::new(),
             completeness: EdgeCompleteness::Incomplete { reasons },
+            advisory_inactive_cfg_sites: Vec::new(),
             provenance,
             generation,
         }
@@ -1516,6 +1520,7 @@ impl EdgeDerivationResult {
                     EdgeIncompleteReason::InverseIndexReferenceEnumerationIncomplete
                     | EdgeIncompleteReason::InverseIndexResolutionIncomplete
                     | EdgeIncompleteReason::InverseIndexOpenSite(_)
+                    | EdgeIncompleteReason::InactiveCfgTarget(_)
                     | EdgeIncompleteReason::InverseIndexQueryObligationsOutstanding
                     | EdgeIncompleteReason::InverseIndexAdmissionIncomplete
                     | EdgeIncompleteReason::InverseIndexMetadataIncomplete
@@ -2286,6 +2291,7 @@ pub fn inverse_edges_for_declaration(
         } else {
             EdgeCompleteness::Incomplete { reasons }
         },
+        advisory_inactive_cfg_sites: Vec::new(),
         provenance: EdgeProvenance::Inverse,
         generation,
     };
@@ -2504,6 +2510,7 @@ pub fn forward_edges_from_occurrences(
     Ok(EdgeDerivationResult {
         edges,
         completeness,
+        advisory_inactive_cfg_sites: Vec::new(),
         provenance: EdgeProvenance::Forward,
         generation,
     })
@@ -2664,6 +2671,7 @@ class Child extends Base {
                 site_edge(ProjectFile::new(root, "b.py"), 3),
             ],
             completeness: EdgeCompleteness::Complete,
+            advisory_inactive_cfg_sites: Vec::new(),
             provenance: EdgeProvenance::Inverse,
             generation: 0,
         };
@@ -2728,6 +2736,7 @@ class Child extends Base {
                     let result = EdgeDerivationResult {
                         edges: vec![site_edge(file.clone(), index)],
                         completeness: EdgeCompleteness::Complete,
+                        advisory_inactive_cfg_sites: Vec::new(),
                         provenance: EdgeProvenance::Forward,
                         generation: 0,
                     };
@@ -2838,7 +2847,7 @@ class Child extends Base {
 #[doc(hidden)]
 pub mod test_support;
 
-pub use crate::analyzer::resolution::reference_vocabulary::{
+pub use brokk_bifrost_store_api::reference_vocabulary::{
     EDGE_PRODUCER_AXES, EdgeCompleteness, EdgeIncompleteReason, EdgeSite, OpenInventorySite,
     ReferenceEdgeRow, is_same_owner_member_reference,
 };

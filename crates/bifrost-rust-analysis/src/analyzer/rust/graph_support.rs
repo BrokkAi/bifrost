@@ -563,7 +563,7 @@ wrap! { pub fn generated() {} }
             .unwrap();
         let repeated = properties
             .iter()
-            .find(|(unit, _)| unit.identifier() == "repeated")
+            .find(|(unit, _)| unit.as_unit().identifier() == "repeated")
             .expect("repeated source declarations share a mounted CodeUnit")
             .1;
         assert_eq!(repeated.len(), 2);
@@ -601,6 +601,7 @@ wrap! { pub fn generated() {} }
         ] {
             let unit = properties
                 .keys()
+                .map(brokk_bifrost_core::analyzer::PhysicalDeclarationKey::as_unit)
                 .find(|unit| unit.identifier() == name)
                 .unwrap();
             assert_eq!(
@@ -621,6 +622,7 @@ wrap! { pub fn generated() {} }
         for name in ["repeated", "generated"] {
             let expected = properties
                 .keys()
+                .map(brokk_bifrost_core::analyzer::PhysicalDeclarationKey::as_unit)
                 .find(|unit| unit.identifier() == name)
                 .unwrap()
                 .fq_name();
@@ -679,7 +681,9 @@ pub fn function() {}
                 .find(|declaration| declaration.identifier() == name)
                 .unwrap();
             if name == "Alternative" {
-                let rows = properties.get(declaration).unwrap();
+                let rows = properties
+                    .get(&declaration.physical_declaration_key())
+                    .unwrap();
                 assert_eq!(rows.len(), 2);
                 assert!(rows[0].value_constructor.is_none());
                 assert!(rows[1].value_constructor.is_some());
@@ -716,7 +720,7 @@ pub fn function() {}
         let properties = analyzer
             .declaration_source_properties(&file, &|| true)
             .unwrap();
-        let alternatives = &properties[&candidate];
+        let alternatives = &properties[&candidate.physical_declaration_key()];
         assert_eq!(alternatives.len(), 2, "{alternatives:?}");
         assert!(
             alternatives
@@ -1294,8 +1298,14 @@ wrap! { pub trait Embedded {} }
         let properties = analyzer
             .declaration_source_properties(&file, &|| true)
             .unwrap();
-        assert_eq!(properties[unit("Alternative")].len(), 2);
-        assert_eq!(properties[unit("repeated_macro")].len(), 2);
+        assert_eq!(
+            properties[&unit("Alternative").physical_declaration_key()].len(),
+            2
+        );
+        assert_eq!(
+            properties[&unit("repeated_macro").physical_declaration_key()].len(),
+            2
+        );
         let cases: &[(Classifier, &[&str])] = &[
             (support::is_rust_struct_declaration, &["Alternative"]),
             (

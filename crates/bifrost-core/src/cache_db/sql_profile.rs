@@ -1,5 +1,11 @@
 //! Per-statement SQLite profile for the analyzer store.
 //!
+//! Request statement families include VM steps, full-scan steps, sort operations
+//! and thread CPU nanoseconds from statement start through completion, including
+//! row handling and Rust SQL functions. Nested statement CPU is attributed only
+//! to the nested family. Counters are sampled without resetting SQLite's state.
+//! CPU includes the enabled profiler's own overhead; compare like-for-like runs.
+//!
 //! The store has hundreds of `prepare` call sites and nothing that says which
 //! of them actually run, how often, or what they cost. SQLite answers that
 //! itself: `sqlite3_trace_v2` with `SQLITE_TRACE_PROFILE` calls back after every
@@ -43,6 +49,20 @@ use rusqlite::{Connection, ffi};
 thread_local! { static ROW_DISPATCHES: Cell<usize> = const { Cell::new(0) }; }
 
 type Listener = Arc<dyn for<'a> Fn(ListenerEvent<'a>) + Send + Sync>;
+/// SHARED-CORE CHANGE (#11173 M6c-1, approved by 7dca): per-listener opt-in to
+/// statement-only delivery. `attach_listener` is unchanged and still means every
+/// event; no new registry exists (the flag lives in the connection's own
+/// listener map); with no statement-only listener the dispatch work is the
+/// previous work.
+///
+/// A listener and whether it wants statement starts only. A statement-only
+/// listener never causes the connection to request ROW or PROFILE events and
+/// is never dispatched one, so counting statements costs nothing per output row.
+#[derive(Clone)]
+struct ListenerEntry {
+    listener: Listener,
+    statements_only: bool,
+}
 #[derive(Clone, Copy)]
 pub enum ListenerEvent<'a> {
     Statement {
@@ -59,6 +79,47 @@ pub enum ListenerEvent<'a> {
         elapsed: Duration,
     },
 }
+/// Scope for test-only differential SQL, including nested helper statements.
+/// The guard stays on the SQLite owning thread and restores nesting on unwind.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub struct DebugOnlySqlScope(std::marker::PhantomData<std::rc::Rc<()>>);
+#[cfg(any(test, feature = "test-support"))]
+thread_local! { static DEBUG_ONLY_SQL_DEPTH: Cell<usize> = const { Cell::new(0) }; }
+#[cfg(any(test, feature = "test-support"))]
+impl DebugOnlySqlScope {
+    pub fn enter() -> Self {
+        DEBUG_ONLY_SQL_DEPTH
+            .with(|depth| depth.set(depth.get().checked_add(1).expect("SQL scope depth")));
+        Self(std::marker::PhantomData)
+    }
+    pub fn is_active() -> bool {
+        DEBUG_ONLY_SQL_DEPTH.with(|depth| depth.get() != 0)
+    }
+}
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for DebugOnlySqlScope {
+    fn drop(&mut self) {
+        DEBUG_ONLY_SQL_DEPTH
+            .with(|depth| depth.set(depth.get().checked_sub(1).expect("SQL scope depth")));
+    }
+}
+
+impl ListenerEvent<'_> {
+    /// Assertion-only SQL is observable by the profiler but excluded from product
+    /// work counters. Both statement and row events carry the reserved marker.
+    pub fn is_debug_only(self) -> bool {
+        #[cfg(any(test, feature = "test-support"))]
+        if DebugOnlySqlScope::is_active() {
+            return true;
+        }
+        let sql = match self {
+            Self::Statement { sql, .. } | Self::Row { sql, .. } | Self::Profile { sql, .. } => sql,
+        };
+        sql.is_some_and(|sql| sql.starts_with("/* debug-only */"))
+    }
+}
+
 struct TraceContext {
     tag: ConnectionTag,
     /// A `ConnectionRole` discriminant. Atomic because a reinstall on the
@@ -67,7 +128,7 @@ struct TraceContext {
     role: std::sync::atomic::AtomicU8,
     db: *mut ffi::sqlite3,
     profiling: bool,
-    listeners: Mutex<HashMap<u64, Listener>>,
+    listeners: Mutex<HashMap<u64, ListenerEntry>>,
     next_listener: std::sync::atomic::AtomicU64,
 }
 // A live registry entry always names a live connection: CLOSE removes it before
@@ -83,6 +144,23 @@ pub fn connection_tag(conn: &Connection) -> Option<ConnectionTag> {
         .expect("tag registry poisoned")
         .get(&(unsafe { conn.handle() } as usize))
         .copied()
+}
+/// The registered opener role, including changes made by catalog attachment.
+/// Request-local capture memos use this alongside their actual query context.
+#[doc(hidden)]
+pub fn connection_role(conn: &Connection) -> Option<&'static str> {
+    let tag = connection_tag(conn)?;
+    let registry = contexts().lock().expect("contexts poisoned");
+    let ptr = *registry.get(&tag)? as *const TraceContext;
+    // SAFETY: CLOSE removes the context under this same registry lock. The borrowed
+    // connection and registry guard keep this installed context alive.
+    let role = unsafe { &*ptr }
+        .role
+        .load(std::sync::atomic::Ordering::Relaxed);
+    ConnectionRole::ALL
+        .iter()
+        .find(|candidate| **candidate as u8 == role)
+        .map(|role| role.as_str())
 }
 pub struct ListenerGuard {
     tag: ConnectionTag,
@@ -137,8 +215,54 @@ pub fn attach_listener(conn: &Connection, listener: Listener) -> ListenerGuard {
             .next_listener
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut listeners = context.listeners.lock().expect("listeners poisoned");
-        listeners.insert(id, listener);
+        listeners.insert(
+            id,
+            ListenerEntry {
+                listener,
+                statements_only: false,
+            },
+        );
         ffi::sqlite3_trace_v2(db, TRACE_ALL, Some(trace_callback), ptr.cast());
+        ListenerGuard { tag, id }
+    }
+}
+
+/// SHARED-CORE CHANGE (#11173 M6c-1): opt-in only; existing callers keep
+/// `attach_listener` and its behavior exactly.
+///
+/// Like `attach_listener`, for a listener that only counts or names statement
+/// starts. The connection keeps the statement-and-close mask it was installed
+/// with, so no ROW callback is requested, locked or allocated for it; the
+/// listener is only ever given `ListenerEvent::Statement`. If another listener
+/// (or the SQL profile) already requests every event, that mask stays.
+pub fn attach_statement_listener(conn: &Connection, listener: Listener) -> ListenerGuard {
+    // SAFETY: as `attach_listener`; the mask is left exactly as installed.
+    unsafe {
+        let db = conn.handle();
+        if !tags()
+            .lock()
+            .expect("tag registry poisoned")
+            .contains_key(&(db as usize))
+        {
+            install(conn, ConnectionRole::Ephemeral);
+        }
+        let tag = tags().lock().expect("tag registry poisoned")[&(db as usize)];
+        let ptr = contexts().lock().expect("contexts poisoned")[&tag] as *mut TraceContext;
+        let context = &*ptr;
+        let id = context
+            .next_listener
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        context
+            .listeners
+            .lock()
+            .expect("listeners poisoned")
+            .insert(
+                id,
+                ListenerEntry {
+                    listener,
+                    statements_only: true,
+                },
+            );
         ListenerGuard { tag, id }
     }
 }
@@ -216,11 +340,99 @@ pub(crate) enum ConnectionRole {
     Ephemeral,
 }
 
+// SQLite counters accumulate over prepared-statement reuse. Snapshot without
+// resetting them: other instrumentation may inspect the same counters.
+struct StatementWork {
+    vm_steps: i32,
+    fullscan_steps: i32,
+    sorts: i32,
+    cpu: Duration,
+}
+impl StatementWork {
+    unsafe fn snapshot(stmt: *mut ffi::sqlite3_stmt) -> Self {
+        // SAFETY: the trace callback owns a live statement for this event.
+        unsafe {
+            Self {
+                vm_steps: ffi::sqlite3_stmt_status(stmt, ffi::SQLITE_STMTSTATUS_VM_STEP, 0),
+                fullscan_steps: ffi::sqlite3_stmt_status(
+                    stmt,
+                    ffi::SQLITE_STMTSTATUS_FULLSCAN_STEP,
+                    0,
+                ),
+                sorts: ffi::sqlite3_stmt_status(stmt, ffi::SQLITE_STMTSTATUS_SORT, 0),
+                cpu: crate::profiling::thread_cpu_time(),
+            }
+        }
+    }
+    fn since(self, start: Self) -> ExecutionWork {
+        ExecutionWork {
+            vm_steps: u64::from(self.vm_steps.wrapping_sub(start.vm_steps) as u32),
+            fullscan_steps: u64::from(self.fullscan_steps.wrapping_sub(start.fullscan_steps) as u32),
+            sorts: u64::from(self.sorts.wrapping_sub(start.sorts) as u32),
+            cpu_nanos: self.cpu.saturating_sub(start.cpu).as_nanos(),
+        }
+    }
+}
+#[derive(Default)]
+struct ExecutionWork {
+    vm_steps: u64,
+    fullscan_steps: u64,
+    sorts: u64,
+    cpu_nanos: u128,
+}
+struct RequestExecution {
+    elapsed: Duration,
+    keys: Option<usize>,
+    rows: u64,
+    work: ExecutionWork,
+}
+
 struct ActiveStatement {
     statement: usize,
     role: ConnectionRole,
     keys: Option<usize>,
     rows: u64,
+    work_started: StatementWork,
+    /// CPU attributed to this statement so far: the slices of thread CPU during which it
+    /// was the latest-started open statement.
+    own_cpu_nanos: u128,
+    /// Thread CPU when this statement last became the latest-started open statement.
+    resumed_at: Duration,
+}
+
+/// Open a statement. The slice since the previous latest-started statement resumed belongs
+/// to it; the new statement owns the CPU from here on.
+fn start_active_statement(active: &mut Vec<ActiveStatement>, mut entry: ActiveStatement) {
+    let now = entry.work_started.cpu;
+    if let Some(top) = active.last_mut() {
+        top.own_cpu_nanos += now.saturating_sub(top.resumed_at).as_nanos();
+    }
+    entry.resumed_at = now;
+    active.push(entry);
+}
+
+/// Remove the finished statement at `index` and attribute its CPU once.
+///
+/// Each slice of thread CPU belongs to the latest-started statement open during it, the
+/// innermost one. A cursor that finishes while a later-started cursor is open therefore
+/// keeps only the slices before the later one started, and the later one keeps the rest:
+/// every CPU nanosecond is attributed exactly once, whatever order cursors finish in.
+fn finish_active_statement(
+    active: &mut Vec<ActiveStatement>,
+    index: usize,
+    finished_work: StatementWork,
+) -> (Option<usize>, u64, ExecutionWork) {
+    let now = finished_work.cpu;
+    let top = active.last_mut().expect("a finishing statement is open");
+    top.own_cpu_nanos += now.saturating_sub(top.resumed_at).as_nanos();
+    let entry = active.remove(index);
+    // Whoever is latest-started now runs from here.
+    if let Some(top) = active.last_mut() {
+        top.resumed_at = now;
+    }
+    let mut work = finished_work.since(entry.work_started);
+    work.cpu_nanos = entry.own_cpu_nanos;
+    (entry.keys, entry.rows, work)
 }
 
 thread_local! {
@@ -230,6 +442,7 @@ thread_local! {
 
 #[derive(Default)]
 struct RequestStatement {
+    work: ExecutionWork,
     sql: String,
     role: Option<ConnectionRole>,
     executions: u64,
@@ -277,16 +490,24 @@ impl RequestAggregate {
         role: ConnectionRole,
         sql: &str,
         expanded: Option<&str>,
-        elapsed: Duration,
-        keys: Option<usize>,
-        rows: u64,
+        execution: RequestExecution,
     ) {
+        let RequestExecution {
+            elapsed,
+            keys,
+            rows,
+            work,
+        } = execution;
         let nanos = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
         let family = self.ensure_statement(role, sql);
         let statement = self
             .statements
             .get_mut(&family)
             .expect("statement was inserted");
+        statement.work.vm_steps += work.vm_steps;
+        statement.work.fullscan_steps += work.fullscan_steps;
+        statement.work.sorts += work.sorts;
+        statement.work.cpu_nanos += work.cpu_nanos;
         statement.executions += 1;
         statement.total_nanos += u128::from(nanos);
         statement.max_nanos = statement.max_nanos.max(nanos);
@@ -362,6 +583,10 @@ impl RequestAggregate {
                     "executions": statement.executions,
                     "total_nanos": statement.total_nanos.to_string(),
                     "max_nanos": statement.max_nanos,
+                    "vm_steps":statement.work.vm_steps,
+                    "fullscan_steps":statement.work.fullscan_steps,
+                    "sorts":statement.work.sorts,
+                    "cpu_nanos":statement.work.cpu_nanos.to_string(),
                     "rows": statement.rows,
                     "row_histogram": row_histogram,
                     "key_histogram": key_histogram,
@@ -573,9 +798,7 @@ impl Profile {
         role: ConnectionRole,
         sql: &str,
         expanded: Option<&str>,
-        elapsed: Duration,
-        keys: Option<usize>,
-        rows: u64,
+        execution: RequestExecution,
     ) {
         if let Some(request) = self
             .active_request
@@ -583,7 +806,7 @@ impl Profile {
             .expect("SQL request profile poisoned")
             .as_mut()
         {
-            request.record(role, sql, expanded, elapsed, keys, rows);
+            request.record(role, sql, expanded, execution);
         }
     }
 
@@ -883,17 +1106,23 @@ unsafe extern "C" fn trace_callback(
             {
                 crate::attribution::statement_lost();
             }
+            #[cfg(any(test, feature = "test-support"))]
+            if !DebugOnlySqlScope::is_active() {
+                notify_test_subscribers(sql_text);
+            }
+            #[cfg(not(any(test, feature = "test-support")))]
             notify_test_subscribers(sql_text);
         }
         // A once-listened connection retains ROW and PROFILE callbacks for life.
         // Skip dispatch when neither a listener nor profiling needs them.
         if (code == ffi::SQLITE_TRACE_ROW || code == ffi::SQLITE_TRACE_PROFILE)
             && !context.profiling
-            && context
+            && !context
                 .listeners
                 .lock()
                 .expect("listeners poisoned")
-                .is_empty()
+                .values()
+                .any(|entry| !entry.statements_only)
         {
             return ffi::SQLITE_OK;
         }
@@ -923,7 +1152,8 @@ unsafe extern "C" fn trace_callback(
                 .lock()
                 .expect("listeners poisoned")
                 .values()
-                .map(Arc::clone)
+                .filter(|entry| !entry.statements_only || code == ffi::SQLITE_TRACE_STMT)
+                .map(|entry| Arc::clone(&entry.listener))
                 .collect::<Vec<_>>();
             #[cfg(test)]
             if code == ffi::SQLITE_TRACE_ROW {
@@ -957,12 +1187,18 @@ unsafe extern "C" fn trace_callback(
                     {
                         return;
                     }
-                    current.push(ActiveStatement {
-                        statement: stmt as usize,
-                        role,
-                        keys: LOGICAL_KEY_COUNT.with(Cell::get),
-                        rows: 0,
-                    });
+                    start_active_statement(
+                        &mut current,
+                        ActiveStatement {
+                            statement: stmt as usize,
+                            role,
+                            keys: LOGICAL_KEY_COUNT.with(Cell::get),
+                            rows: 0,
+                            work_started: StatementWork::snapshot(stmt),
+                            own_cpu_nanos: 0,
+                            resumed_at: Duration::ZERO,
+                        },
+                    );
                 });
             }
             ffi::SQLITE_TRACE_ROW => {
@@ -975,13 +1211,16 @@ unsafe extern "C" fn trace_callback(
             }
             ffi::SQLITE_TRACE_PROFILE => {
                 let elapsed = Duration::from_nanos(*(x as *const i64) as u64);
-                let (keys, rows) = ACTIVE_STATEMENTS.with(|current| {
+                let finished_work = StatementWork::snapshot(stmt);
+                let (keys, rows, work) = ACTIVE_STATEMENTS.with(|current| {
                     let mut active = current.borrow_mut();
                     active
                         .iter()
                         .rposition(|entry| entry.role == role && entry.statement == stmt as usize)
-                        .map(|index| active.remove(index))
-                        .map_or((None, 0), |entry| (entry.keys, entry.rows))
+                        .map_or_else(
+                            || (None, 0, ExecutionWork::default()),
+                            |index| finish_active_statement(&mut active, index, finished_work),
+                        )
                 });
                 let expanded_ptr = ffi::sqlite3_expanded_sql(stmt);
                 let expanded = if expanded_ptr.is_null() {
@@ -1005,9 +1244,12 @@ unsafe extern "C" fn trace_callback(
                         role,
                         sql_text,
                         expanded.as_deref(),
-                        elapsed,
-                        keys,
-                        rows,
+                        RequestExecution {
+                            elapsed,
+                            keys,
+                            rows,
+                            work,
+                        },
                     );
                 }
             }
@@ -1317,19 +1559,86 @@ mod tests {
         }
     }
 
+    fn synthetic_active(statement: usize, started_cpu_nanos: u64) -> ActiveStatement {
+        ActiveStatement {
+            statement,
+            role: ConnectionRole::ALL[0],
+            keys: None,
+            rows: 0,
+            work_started: StatementWork {
+                vm_steps: 0,
+                fullscan_steps: 0,
+                sorts: 0,
+                cpu: Duration::from_nanos(started_cpu_nanos),
+            },
+            own_cpu_nanos: 0,
+            resumed_at: Duration::ZERO,
+        }
+    }
+
+    fn synthetic_now(cpu_nanos: u64) -> StatementWork {
+        StatementWork {
+            vm_steps: 0,
+            fullscan_steps: 0,
+            sorts: 0,
+            cpu: Duration::from_nanos(cpu_nanos),
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14219: a cursor that finished while a later-started cursor was open was subtracted whole from that cursor"
+    )]
+    fn overlapping_cursors_attribute_each_cpu_nanosecond_once() {
+        fn open(active: &mut Vec<ActiveStatement>, statement: usize, at: u64) {
+            start_active_statement(active, synthetic_active(statement, at));
+        }
+        // A starts at cpu 0, B opens at 10, A finishes at 20 while B is open, B finishes
+        // at 40. A is not B's parent: B keeps 10..40, A only 0..10.
+        let mut active = Vec::new();
+        open(&mut active, 1, 0);
+        open(&mut active, 2, 10);
+        let (_, _, first) = finish_active_statement(&mut active, 0, synthetic_now(20));
+        let (_, _, second) = finish_active_statement(&mut active, 0, synthetic_now(40));
+        assert_eq!((first.cpu_nanos, second.cpu_nanos), (10, 30));
+
+        // A, B, C start at 0, 10, 20 and finish B at 30, A at 40, C at 50: three
+        // interleaved cursors still account for all 50 elapsed nanoseconds.
+        let mut active = Vec::new();
+        open(&mut active, 1, 0);
+        open(&mut active, 2, 10);
+        open(&mut active, 3, 20);
+        let (_, _, b) = finish_active_statement(&mut active, 1, synthetic_now(30));
+        let (_, _, a) = finish_active_statement(&mut active, 0, synthetic_now(40));
+        let (_, _, c) = finish_active_statement(&mut active, 0, synthetic_now(50));
+        assert_eq!((a.cpu_nanos, b.cpu_nanos, c.cpu_nanos), (10, 10, 30));
+
+        // Strictly nested statements attribute as before: the parent keeps what the
+        // child did not run.
+        let mut active = Vec::new();
+        open(&mut active, 1, 0);
+        open(&mut active, 2, 10);
+        let (_, _, child) = finish_active_statement(&mut active, 1, synthetic_now(30));
+        let (_, _, parent) = finish_active_statement(&mut active, 0, synthetic_now(40));
+        assert_eq!((child.cpu_nanos, parent.cpu_nanos), (20, 20));
+    }
+
     #[test]
     #[hardwon("#9755: removing a temporary trace listener erased statement attribution")]
     fn tags_and_listener_detach_preserve_attribution() {
         let bare = Connection::open_in_memory().unwrap();
         assert_eq!(connection_tag(&bare), None);
+        assert_eq!(connection_role(&bare), None);
         let first = Connection::open_in_memory().unwrap();
         let second = Connection::open_in_memory().unwrap();
         install(&first, ConnectionRole::Ephemeral);
         install(&second, ConnectionRole::Ephemeral);
+        assert_eq!(connection_role(&first), Some("ephemeral"));
         let first_tag = connection_tag(&first).unwrap();
         let second_tag = connection_tag(&second).unwrap();
         assert_ne!(first_tag, second_tag);
         install(&first, ConnectionRole::Reader);
+        assert_eq!(connection_role(&first), Some("reader"));
         assert_eq!(connection_tag(&first), Some(first_tag));
         let seen = Arc::new(Seen(Mutex::new(Vec::new())));
         let _frame = attribution::enter_frame(seen.clone());
@@ -1789,6 +2098,16 @@ mod tests {
             assert!(statements.iter().all(|row| row["kind"] == "statement"
                 && !row["sql"].as_str().unwrap().is_empty()
                 && row["role"] == role.as_str()));
+            assert!(
+                statements
+                    .iter()
+                    .map(|row| row["vm_steps"].as_u64().unwrap())
+                    .sum::<u64>()
+                    > 0
+            );
+            assert!(statements.iter().all(|row| row["fullscan_steps"].is_u64()
+                && row["sorts"].is_u64()
+                && row["cpu_nanos"].as_str().unwrap().parse::<u128>().is_ok()));
             let internal = request["sqlite_internal_rows"].as_array().unwrap();
             assert_eq!(internal.len(), 1);
             let row = &internal[0];

@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { RELEASED_CARGO_MANIFESTS } from "../../../scripts/public/release-version.mjs";
+import { WORKSPACE_VERSION_CARGO_MANIFESTS } from "../../../scripts/public/release-version.mjs";
 
 const execFileAsync = promisify(execFile);
 const testDir = path.dirname(fileURLToPath(import.meta.url));
@@ -158,7 +158,7 @@ async function createFixture(cargoVersion, projectionVersion, lineEnding) {
     "Cargo.toml",
     `[workspace.package]${lineEnding}version = "${cargoVersion}"${lineEnding}${lineEnding}[package]${lineEnding}name = "fixture"${lineEnding}version.workspace = true${lineEnding}`,
   );
-  for (const relativePath of RELEASED_CARGO_MANIFESTS.slice(1)) {
+  for (const relativePath of WORKSPACE_VERSION_CARGO_MANIFESTS.slice(1)) {
     await writeFixtureFile(
       root,
       relativePath,

@@ -38,8 +38,12 @@ mod broad_discovery;
 mod crate_inventory;
 mod target_discovery;
 pub use broad_discovery::{
-    rust_broad_target_discovery_completeness, rust_directory_omission_affects_cargo,
+    ManifestPartialScope, rust_broad_target_discovery_completeness,
+    rust_directory_omission_affects_cargo, rust_listing_failures_affect_cargo,
+    rust_manifest_partial_scope,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use crate_inventory::rust_crate_targets_with_legacy_dependencies;
 pub use crate_inventory::{
     DevDependencyCycleEdgeDropped, RustCrateDependency, RustCrateTarget, RustFeatureActivation,
     RustTargetConfiguration, merge_rust_configuration_atoms, rust_crate_targets,
@@ -242,7 +246,9 @@ pub struct RustCargoDependencyFact {
 }
 
 impl RustCargoDependencyFact {
-    fn source_value<'a>(&self, manifest: &'a RustCargoManifestDocument) -> &'a toml::Value {
+    /// The manifest value this fact was derived from, including a
+    /// `[target.'<predicate>'.<kind>]` table for a target-specific dependency.
+    pub fn source_value<'a>(&self, manifest: &'a RustCargoManifestDocument) -> &'a toml::Value {
         let table = match self.kind {
             RustCargoDependencyKind::Normal => "dependencies",
             RustCargoDependencyKind::Development => "dev-dependencies",

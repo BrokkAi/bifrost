@@ -3,11 +3,13 @@ use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 #[cfg(any(test, feature = "test-support"))]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, LazyLock, LockResult, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 
+use brokk_bifrost_core::cache_gc::{ForegroundStoreWork, analyzer_cache_registry_key};
 use rusqlite::Connection;
 
 use super::{
@@ -119,33 +121,105 @@ thread_local! {
 /// is unique.
 #[doc(hidden)]
 pub enum StoreWriter {
-    Local(Mutex<Connection>),
+    Local(Box<LocalWriter>),
     Persistent(Arc<PersistentWriter>),
+}
+
+/// Odd while this writer can publish, even when its connection is idle.
+struct WriteEpoch<'a>(&'a AtomicU64);
+
+impl<'a> WriteEpoch<'a> {
+    fn begin(epoch: &'a AtomicU64) -> Self {
+        let previous = epoch.fetch_add(1, Ordering::AcqRel);
+        assert_eq!(previous % 2, 0, "store writer must be exclusive");
+        Self(epoch)
+    }
+}
+
+impl Drop for WriteEpoch<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[doc(hidden)]
+pub struct LocalWriter {
+    conn: Mutex<Connection>,
+    epoch: AtomicU64,
+}
+
+impl LocalWriter {
+    pub fn lock(&self) -> LockResult<LocalWriterGuard<'_>> {
+        let wrap = |conn| LocalWriterGuard {
+            _epoch: WriteEpoch::begin(&self.epoch),
+            conn,
+        };
+        self.conn
+            .lock()
+            .map(wrap)
+            .map_err(|poisoned| std::sync::PoisonError::new(wrap(poisoned.into_inner())))
+    }
+}
+
+#[doc(hidden)]
+pub struct LocalWriterGuard<'a> {
+    // Finish the publication interval before releasing the write lock.
+    _epoch: WriteEpoch<'a>,
+    conn: MutexGuard<'a, Connection>,
+}
+
+impl std::ops::Deref for LocalWriterGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+impl std::ops::DerefMut for LocalWriterGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+}
+
+fn writer_registry_slot(key: &Path) -> Arc<Mutex<Weak<PersistentWriter>>> {
+    let mut writers = PERSISTENT_WRITERS
+        .lock()
+        .expect("persistent analyzer writer registry poisoned");
+    Arc::clone(
+        writers
+            .entry(key.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(Weak::new()))),
+    )
 }
 
 impl StoreWriter {
     pub(super) fn local(conn: Connection) -> Self {
         super::sealed_families::install(&conn);
-        Self::Local(Mutex::new(conn))
+        Self::Local(Box::new(LocalWriter {
+            conn: Mutex::new(conn),
+            epoch: AtomicU64::new(0),
+        }))
+    }
+
+    /// TEMP summary worksets live on the writer connection across actor jobs.
+    /// Every handle sharing that connection must hold the same pass lease.
+    pub(super) fn summary_pass_gate(&self) -> Arc<super::unit_summaries::SummaryPassGate> {
+        match self {
+            Self::Local(_) => Arc::default(),
+            Self::Persistent(writer) => Arc::clone(&writer.summary_pass_gate),
+        }
     }
 
     pub(super) fn persistent(db_path: &Path) -> Result<(Self, PathBuf), StoreError> {
-        let registry_key = writer_registry_key(db_path)?;
-        let slot = {
-            let mut writers = PERSISTENT_WRITERS
-                .lock()
-                .expect("persistent analyzer writer registry poisoned");
-            Arc::clone(
-                writers
-                    .entry(registry_key.clone())
-                    .or_insert_with(|| Arc::new(Mutex::new(Weak::new()))),
-            )
-        };
+        let prepared = prepare_writer_cache_path(db_path)?;
+        let registry_key = analyzer_cache_registry_key(&prepared).map_err(StoreError::new)?;
+        let slot = writer_registry_slot(&registry_key);
 
         // Opening and migrating SQLite belongs under the per-path slot. The
         // global registry lock is already released, so unrelated repositories
         // can initialize their writers concurrently.
-        let mut registered = slot
+        let registered = slot
             .lock()
             .expect("persistent analyzer writer slot poisoned");
         if let Some(writer) = registered.upgrade() {
@@ -153,20 +227,128 @@ impl StoreWriter {
             return Ok((Self::Persistent(writer), reader_source));
         }
 
-        let conn = crate::cache_db::open_unified_connection(db_path).map_err(StoreError::new)?;
-        super::sealed_families::install(&conn);
-        {
-            let _scope = crate::profiling::scope("cache_db.repair_planner_statistics");
-            repair_planner_statistics_on_open(&conn);
-        }
+        let (mut conn, initial_data_version) =
+            crate::cache_db::open_unified_connection_with_initial_data_version(db_path)
+                .map_err(StoreError::new)?;
         let reader_source = reader_source_path(&conn).unwrap_or_else(|| registry_key.clone());
-        let writer = Arc::new(PersistentWriter::spawn(
-            registry_key,
-            reader_source.clone(),
-            conn,
-        )?);
+        let opened_key = analyzer_cache_registry_key(&reader_source).map_err(StoreError::new)?;
+        // Opening can create a directory below a symlinked ancestor. Move to
+        // the slot for the resulting path before registering a writer.
+        let opened_slot;
+        let mut registered = if opened_key == registry_key {
+            registered
+        } else {
+            drop(registered);
+            opened_slot = writer_registry_slot(&opened_key);
+            let registered = opened_slot
+                .lock()
+                .expect("persistent analyzer writer slot poisoned");
+            if let Some(writer) = registered.upgrade() {
+                let reader_source = writer.reader_source.clone();
+                return Ok((Self::Persistent(writer), reader_source));
+            }
+            registered
+        };
+        // Rust unit-summary publication uses the same visibility and digest
+        // functions as the topology workers and the ephemeral writer.
+        super::rust_unit_summaries::register_digest_functions(&conn)?;
+        super::rust_crates::register_point_export_functions(&conn)?;
+        super::sealed_families::install(&conn);
+        super::candidate_isolation::recover_pending_candidates_on_open(&mut conn, &reader_source)?;
+        let repaired_statistics = {
+            let _scope = crate::profiling::scope("cache_db.repair_planner_statistics");
+            repair_planner_statistics_on_open(&conn)
+        };
+        let initial_statistics = super::planner_statistics::LoadedPlannerStatistics::observe(
+            &conn,
+            initial_data_version,
+        )
+        .unwrap_or_else(|error| {
+            crate::profiling::note_with(|| {
+                format!("store.planner_statistics could not capture loaded statistics: {error}")
+            });
+            super::planner_statistics::LoadedPlannerStatistics::unknown(initial_data_version)
+        });
+        #[cfg_attr(not(any(test, feature = "test-support")), expect(unused_mut))]
+        let mut writer =
+            PersistentWriter::spawn(opened_key, reader_source.clone(), conn, initial_statistics)?;
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            writer.repaired_planner_statistics_on_open = repaired_statistics;
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = repaired_statistics;
+        let writer = Arc::new(writer);
         *registered = Arc::downgrade(&writer);
         Ok((Self::Persistent(writer), reader_source))
+    }
+
+    pub(super) fn persistent_dir(&self) -> Option<PathBuf> {
+        match self {
+            Self::Local(_) => None,
+            Self::Persistent(writer) => writer.reader_source.parent().map(Path::to_path_buf),
+        }
+    }
+
+    pub(crate) fn write_epoch(&self) -> u64 {
+        self.write_epoch_counter().load(Ordering::Acquire)
+    }
+
+    /// Retire memo stamps when a publication witness is replaced. Advancing by
+    /// two preserves the writer's odd/even state even during a write.
+    pub(super) fn retire_write_epoch(&self) {
+        self.write_epoch_counter().fetch_add(2, Ordering::AcqRel);
+    }
+
+    fn write_epoch_counter(&self) -> &AtomicU64 {
+        match self {
+            Self::Local(writer) => &writer.epoch,
+            Self::Persistent(writer) => &writer.write_epoch,
+        }
+    }
+
+    pub(super) fn planner_statistics_epoch(&self) -> u64 {
+        match self {
+            Self::Persistent(writer) => {
+                writer
+                    .planner_statistics
+                    .lock()
+                    .expect("planner statistics witness poisoned")
+                    .epoch
+            }
+            Self::Local(_) => 0,
+        }
+    }
+
+    pub(super) fn execute_with_planner_statistics<T, F>(&self, job: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce(
+                &mut Connection,
+                Option<&mut super::planner_statistics::LoadedPlannerStatistics>,
+            ) -> T
+            + Send
+            + 'static,
+    {
+        let snapshot = match self {
+            Self::Persistent(writer) => Some(Arc::clone(&writer.planner_statistics)),
+            Self::Local(_) => None,
+        };
+        self.execute(move |conn| {
+            let Some(snapshot) = snapshot else {
+                return job(conn, None);
+            };
+            // The actor serializes changes to the witness. Hold the mutex
+            // only while copying its value so a handle can open during SQL.
+            let mut loaded = *snapshot
+                .lock()
+                .expect("planner statistics witness poisoned");
+            let result = job(conn, Some(&mut loaded));
+            *snapshot
+                .lock()
+                .expect("planner statistics witness poisoned") = loaded;
+            result
+        })
     }
 
     #[doc(hidden)]
@@ -192,6 +374,21 @@ impl StoreWriter {
             }
             Self::Persistent(writer) => writer.execute(job),
         }
+    }
+
+    pub(super) fn execute_maintenance<T, F>(&self, job: F) -> Option<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection, &ForegroundStoreWork) -> T + Send + 'static,
+    {
+        let Self::Persistent(writer) = self else {
+            unreachable!("background collection requires a persistent store");
+        };
+        let foreground = Arc::clone(&writer.foreground);
+        if foreground.active() {
+            return None;
+        }
+        writer.submit(move |conn| (!foreground.active()).then(|| job(conn, &foreground)))
     }
 
     /// Write fixture rows in tests only. The scope ends before the job returns.
@@ -223,7 +420,7 @@ impl StoreWriter {
     /// existing ephemeral-store SQL tests. Persistent callers must use
     /// `execute`.
     #[doc(hidden)]
-    pub fn lock(&self) -> LockResult<MutexGuard<'_, Connection>> {
+    pub fn lock(&self) -> LockResult<LocalWriterGuard<'_>> {
         match self {
             Self::Local(conn) => conn.lock(),
             Self::Persistent(_) => {
@@ -236,8 +433,19 @@ impl StoreWriter {
     #[doc(hidden)]
     pub fn identity(&self) -> usize {
         match self {
-            Self::Local(conn) => conn as *const Mutex<Connection> as usize,
+            Self::Local(conn) => std::ptr::from_ref(conn) as usize,
             Self::Persistent(writer) => writer.test_id,
+        }
+    }
+
+    /// Whether opening this store's writer repaired its planner statistics.
+    /// A reused writer reports the open that spawned it.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn repaired_planner_statistics_on_open(&self) -> bool {
+        match self {
+            Self::Local(_) => false,
+            Self::Persistent(writer) => writer.repaired_planner_statistics_on_open,
         }
     }
 
@@ -288,29 +496,47 @@ impl StoreWriter {
 /// the write lock would be worse than the cliff it was trying to fix. The
 /// evidence goes through the same profiling channel as the build and
 /// collection hooks (`BIFROST_TIMING=1`), success and failure alike.
-fn repair_planner_statistics_on_open(conn: &Connection) {
+///
+/// Returns whether this open repaired the statistics.
+fn repair_planner_statistics_on_open(conn: &Connection) -> bool {
     match brokk_bifrost_core::cache_gc::repair_planner_statistics_on_open(conn) {
-        Ok(None) => {}
-        Ok(Some(evidence)) => crate::profiling::note_with(|| {
-            format!(
-                "store.planner_statistics repaired on open: {:.1} ms, {} sqlite_stat1 rows, tables {:?}",
-                evidence.elapsed.as_secs_f64() * 1000.0,
-                evidence.stat1_rows,
-                evidence.analyzed_tables
-            )
-        }),
-        Err(error) => crate::profiling::note_with(|| {
-            format!("store.planner_statistics repair on open failed: {error}")
-        }),
+        Ok(None) => false,
+        Ok(Some(evidence)) => {
+            crate::profiling::note_with(|| {
+                format!(
+                    "store.planner_statistics repaired on open: {:.1} ms, {} sqlite_stat1 rows, tables {:?}",
+                    evidence.elapsed.as_secs_f64() * 1000.0,
+                    evidence.stat1_rows,
+                    evidence.analyzed_tables
+                )
+            });
+            true
+        }
+        Err(error) => {
+            crate::profiling::note_with(|| {
+                format!("store.planner_statistics repair on open failed: {error}")
+            });
+            false
+        }
     }
 }
 
 #[doc(hidden)]
 pub struct PersistentWriter {
+    write_epoch: Arc<AtomicU64>,
+    summary_pass_gate: Arc<super::unit_summaries::SummaryPassGate>,
     registry_key: PathBuf,
     reader_source: PathBuf,
+    foreground: Arc<ForegroundStoreWork>,
+    planner_statistics: Arc<Mutex<super::planner_statistics::LoadedPlannerStatistics>>,
     sender: Mutex<Option<SyncSender<WriterMessage>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// Test-only observation of the actor entering and leaving its receive
+    /// wait. A test that needs to measure an idle interval waits for the
+    /// actor to reach the wait instead of assuming it got there while the
+    /// test slept.
+    #[cfg(test)]
+    idle_wait: Arc<IdleWaitSignal>,
     #[cfg(any(test, feature = "test-support"))]
     execute_submissions: AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
@@ -319,6 +545,54 @@ pub struct PersistentWriter {
     repair_transactions: Arc<AtomicUsize>,
     #[cfg(any(test, feature = "test-support"))]
     test_id: usize,
+    /// Whether opening this writer's connection repaired the store's planner
+    /// statistics. Tests read the store's own value: a process-wide count
+    /// moves with every other test that opens a store concurrently (#14755).
+    #[cfg(any(test, feature = "test-support"))]
+    repaired_planner_statistics_on_open: bool,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct IdleWaitSignal {
+    state: Mutex<IdleWaitState>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct IdleWaitState {
+    completed_jobs: u64,
+    waiting: bool,
+}
+
+#[cfg(test)]
+impl IdleWaitSignal {
+    fn enter_wait(&self) {
+        let mut state = self.state.lock().expect("idle wait signal poisoned");
+        state.waiting = true;
+        self.changed.notify_all();
+    }
+
+    fn leave_wait(&self) {
+        self.state
+            .lock()
+            .expect("idle wait signal poisoned")
+            .waiting = false;
+    }
+
+    fn record_completed_job(&self) {
+        let mut state = self.state.lock().expect("idle wait signal poisoned");
+        state.completed_jobs += 1;
+        self.changed.notify_all();
+    }
+
+    fn wait_for_completed_jobs_to_wait(&self, completed_jobs: u64) {
+        let mut state = self.state.lock().expect("idle wait signal poisoned");
+        while state.completed_jobs < completed_jobs || !state.waiting {
+            state = self.changed.wait(state).expect("idle wait signal poisoned");
+        }
+    }
 }
 
 impl PersistentWriter {
@@ -326,9 +600,20 @@ impl PersistentWriter {
         registry_key: PathBuf,
         reader_source: PathBuf,
         mut conn: Connection,
+        initial_statistics: super::planner_statistics::LoadedPlannerStatistics,
     ) -> Result<Self, StoreError> {
         let (sender, receiver) = sync_channel::<WriterMessage>(WRITER_QUEUE_CAPACITY);
         let thread_path = registry_key.clone();
+        let foreground = ForegroundStoreWork::for_store(registry_key.clone());
+        let thread_foreground = Arc::clone(&foreground);
+        let planner_statistics = Arc::new(Mutex::new(initial_statistics));
+        let thread_planner_statistics = Arc::clone(&planner_statistics);
+        let write_epoch = Arc::new(AtomicU64::new(0));
+        let repair_write_epoch = Arc::clone(&write_epoch);
+        #[cfg(test)]
+        let idle_wait = Arc::new(IdleWaitSignal::default());
+        #[cfg(test)]
+        let thread_idle_wait = Arc::clone(&idle_wait);
         #[cfg(any(test, feature = "test-support"))]
         let repair_transactions = Arc::new(AtomicUsize::new(0));
         #[cfg(any(test, feature = "test-support"))]
@@ -338,12 +623,17 @@ impl PersistentWriter {
             .spawn(move || {
                 ON_ANALYZER_WRITER_THREAD.with(|active| active.set(true));
                 let mut pending = VecDeque::new();
+                let mut loaded_statistics_epoch = 0;
                 loop {
                     let message = match pending.pop_front() {
                         Some(message) => message,
                         None => {
                             let idle = std::time::Instant::now();
+                            #[cfg(test)]
+                            thread_idle_wait.enter_wait();
                             let received = receiver.recv();
+                            #[cfg(test)]
+                            thread_idle_wait.leave_wait();
                             attribution::record_idle(idle.elapsed());
                             match received {
                                 Ok(message) => message,
@@ -352,6 +642,18 @@ impl PersistentWriter {
                         }
                     };
                     let busy = std::time::Instant::now();
+                    let statistics_epoch = thread_foreground.planner_statistics_epoch();
+                    if loaded_statistics_epoch != statistics_epoch {
+                        match super::planner_statistics::reload_writer_planner_statistics(
+                            &mut conn,
+                            &thread_planner_statistics,
+                        ) {
+                            Ok(()) => loaded_statistics_epoch = statistics_epoch,
+                            Err(error) => crate::profiling::note_with(|| {
+                                format!("store.planner_statistics writer reload failed: {error}")
+                            }),
+                        }
+                    }
                     match message {
                         WriterMessage::Execute(job) => job(&mut conn),
                         WriterMessage::Repair(first) => {
@@ -372,7 +674,7 @@ impl PersistentWriter {
                                     Err(TryRecvError::Disconnected) => break,
                                 }
                             }
-                            let transactions = batch.persist(&mut conn);
+                            let transactions = batch.persist(&mut conn, &repair_write_epoch);
                             #[cfg(any(test, feature = "test-support"))]
                             thread_repair_transactions.fetch_add(transactions, Ordering::SeqCst);
                             #[cfg(not(any(test, feature = "test-support")))]
@@ -380,6 +682,8 @@ impl PersistentWriter {
                         }
                     }
                     attribution::record_job(busy.elapsed());
+                    #[cfg(test)]
+                    thread_idle_wait.record_completed_job();
                 }
                 match brokk_bifrost_core::cache_db::checkpoint_wal_for_close(&conn) {
                     // A reader that still holds a snapshot defers truncation;
@@ -403,10 +707,18 @@ impl PersistentWriter {
                 ))
             })?;
         Ok(Self {
+            write_epoch,
+            summary_pass_gate: Arc::new(super::unit_summaries::SummaryPassGate::persistent(
+                &reader_source,
+            )),
+            foreground,
             registry_key,
             reader_source,
+            planner_statistics,
             sender: Mutex::new(Some(sender)),
             thread: Mutex::new(Some(thread)),
+            #[cfg(test)]
+            idle_wait,
             #[cfg(any(test, feature = "test-support"))]
             execute_submissions: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
@@ -415,10 +727,21 @@ impl PersistentWriter {
             repair_transactions,
             #[cfg(any(test, feature = "test-support"))]
             test_id: NEXT_WRITER_ID.fetch_add(1, Ordering::SeqCst),
+            #[cfg(any(test, feature = "test-support"))]
+            repaired_planner_statistics_on_open: false,
         })
     }
 
     fn execute<T, F>(&self, job: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> T + Send + 'static,
+    {
+        let _foreground = self.foreground.register();
+        self.submit(job)
+    }
+
+    fn submit<T, F>(&self, job: F) -> T
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> T + Send + 'static,
@@ -430,8 +753,12 @@ impl PersistentWriter {
             );
         });
         let (reply_tx, reply_rx) = sync_channel::<Result<T, Box<dyn Any + Send>>>(1);
+        let write_epoch = Arc::clone(&self.write_epoch);
         let envelope: WriterJob = Box::new(move |conn| {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(conn)));
+            let outcome = {
+                let _write = WriteEpoch::begin(&write_epoch);
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(conn)))
+            };
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 super::sealed_families::check();
                 outcome.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
@@ -477,6 +804,7 @@ impl PersistentWriter {
         prepared: PreparedParsedBlob,
         counters: PreparedWriteCounters,
     ) -> Result<(), StoreError> {
+        let _foreground = self.foreground.register();
         let (reply, result) = sync_channel(1);
         let sender = self
             .sender
@@ -657,7 +985,7 @@ impl RepairBatch {
         Ok(())
     }
 
-    fn persist(self, conn: &mut Connection) -> usize {
+    fn persist(self, conn: &mut Connection, write_epoch: &AtomicU64) -> usize {
         let mut prepared = Vec::with_capacity(self.groups.len());
         let mut grouped_replies = Vec::with_capacity(self.groups.len());
         for group in self.groups {
@@ -673,13 +1001,16 @@ impl RepairBatch {
         if prepared.is_empty() {
             return 0;
         }
-        let (outcomes, stats) = super::source_publication::repair_prepared_blobs_on_connection(
-            conn,
-            prepared,
-            self.counters,
-            crate::CancellationToken::default(),
-            PersistBatchTargets::PRODUCTION,
-        );
+        let (outcomes, stats) = {
+            let _write = WriteEpoch::begin(write_epoch);
+            super::source_publication::repair_prepared_blobs_on_connection(
+                conn,
+                prepared,
+                self.counters,
+                crate::CancellationToken::default(),
+                PersistBatchTargets::PRODUCTION,
+            )
+        };
         assert_eq!(
             outcomes.len(),
             grouped_replies.len(),
@@ -746,7 +1077,7 @@ impl Drop for PersistentWriter {
     }
 }
 
-fn writer_registry_key(db_path: &Path) -> Result<PathBuf, StoreError> {
+fn prepare_writer_cache_path(db_path: &Path) -> Result<PathBuf, StoreError> {
     let absolute = if db_path.is_absolute() {
         db_path.to_path_buf()
     } else {
@@ -754,24 +1085,56 @@ fn writer_registry_key(db_path: &Path) -> Result<PathBuf, StoreError> {
             .map_err(|error| StoreError::new(format!("reading current directory: {error}")))?
             .join(db_path)
     };
-    let Some(file_name) = absolute.file_name() else {
+    if absolute.file_name().is_none() {
         return Err(StoreError::new(format!(
             "analyzer cache path has no file name: {}",
             absolute.display()
         )));
-    };
-    Ok(absolute
-        .parent()
-        .and_then(|parent| parent.canonicalize().ok())
-        .map(|parent| parent.join(file_name))
-        .unwrap_or(absolute))
+    }
+    // Prepare the directory before resolving the key, just as a cold open does.
+    // Lexically collapsing a missing suffix can cross a symlink and select a
+    // different database (missing/../link/../cache.db is one such path).
+    // Reuse the unified opener's preflight, guarded layout preparation and
+    // actionable permission errors before considering even a warm registry hit.
+    crate::cache_db::prepare_unified_cache_path(&absolute).map_err(StoreError::new)
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc::{TryRecvError, sync_channel};
 
+    use brokk_bifrost_test_macros::hardwon;
+    use rusqlite::Connection;
+
     use super::StoreWriter;
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#14669: creating a cache below a symlink gave GC and the writer different registry keys"
+    )]
+    fn cold_alias_store_uses_the_opened_path_for_writer_and_gc() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = temp.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let path = real.join("new-cache").join("cache.sqlite");
+        let (super::StoreWriter::Persistent(first), _) =
+            StoreWriter::persistent(&alias.join("new-cache").join("cache.sqlite")).unwrap()
+        else {
+            panic!("expected a persistent writer");
+        };
+        let (super::StoreWriter::Persistent(second), _) = StoreWriter::persistent(&path).unwrap()
+        else {
+            panic!("expected a persistent writer");
+        };
+        let work = super::ForegroundStoreWork::for_store(
+            super::analyzer_cache_registry_key(&path).unwrap(),
+        );
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert!(std::sync::Arc::ptr_eq(&first.foreground, &work));
+    }
 
     #[cfg(test)]
     #[test]
@@ -801,6 +1164,207 @@ mod tests {
         completed_rx.recv().unwrap();
         blocker.join().unwrap();
         follower.join().unwrap();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14219: permitted aliases share the writer and forbidden symlinks reject warm and cold"
+    )]
+    fn persistent_database_aliases_share_the_writer_and_pass_gate() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let path = temp.path().join("cache.db");
+        let (first, _) = StoreWriter::persistent(&path).unwrap();
+        let (spelled, _) =
+            StoreWriter::persistent(&temp.path().join(".").join("cache.db")).unwrap();
+        assert_eq!(first.identity(), spelled.identity());
+        assert!(std::sync::Arc::ptr_eq(
+            &first.summary_pass_gate(),
+            &spelled.summary_pass_gate()
+        ));
+        #[cfg(unix)]
+        {
+            let real_directory = temp.path().join("real-directory");
+            std::fs::create_dir(&real_directory).unwrap();
+            let linked_directory = temp.path().join("linked-directory");
+            std::os::unix::fs::symlink(&real_directory, &linked_directory).unwrap();
+            let (created, _) =
+                StoreWriter::persistent(&linked_directory.join("missing/nested/cache.db")).unwrap();
+            let (reopened, _) =
+                StoreWriter::persistent(&real_directory.join("missing/nested/cache.db")).unwrap();
+            assert_eq!(created.identity(), reopened.identity());
+            assert!(std::sync::Arc::ptr_eq(
+                &created.summary_pass_gate(),
+                &reopened.summary_pass_gate()
+            ));
+            let alias = temp.path().join("alias.db");
+            std::os::unix::fs::symlink(&path, &alias).unwrap();
+            // A database-file symlink is forbidden on both warm and cold opens.
+            let warm = StoreWriter::persistent(&alias)
+                .err()
+                .expect("warm symlink rejection");
+            assert!(
+                warm.to_string().contains("cache database symlink"),
+                "{warm}"
+            );
+            drop(spelled);
+            drop(first);
+            let cold = StoreWriter::persistent(&alias)
+                .err()
+                .expect("cold symlink rejection");
+            assert_eq!(warm.to_string(), cold.to_string());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14219: missing ancestors must not collapse parent components across unresolved symlinks"
+    )]
+    fn persistent_database_missing_ancestor_preserves_symlink_parent_resolution() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let base = temp.path();
+        std::fs::create_dir_all(base.join("other/sub")).unwrap();
+        std::os::unix::fs::symlink(base.join("other/sub"), base.join("link")).unwrap();
+        let (first, _) = StoreWriter::persistent(&base.join("cache.db")).unwrap();
+        first.execute(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE path_probe(value TEXT); INSERT INTO path_probe VALUES ('base')",
+            )
+            .unwrap();
+        });
+        let alias = base.join("missing/../link/../cache.db");
+        let (resolved, reader_source) = StoreWriter::persistent(&alias).unwrap();
+        assert_ne!(
+            first.identity(),
+            resolved.identity(),
+            "distinct physical databases"
+        );
+        assert_eq!(
+            reader_source,
+            base.join("other/cache.db").canonicalize().unwrap()
+        );
+        resolved.execute(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE path_probe(value TEXT); INSERT INTO path_probe VALUES ('other')",
+            )
+            .unwrap();
+        });
+        let (other, _) = StoreWriter::persistent(&base.join("other/cache.db")).unwrap();
+        assert_eq!(resolved.identity(), other.identity());
+        assert_eq!(
+            first.execute(|conn| conn
+                .query_row("SELECT value FROM path_probe", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap()),
+            "base"
+        );
+        assert_eq!(
+            other.execute(|conn| conn
+                .query_row("SELECT value FROM path_probe", [], |row| row
+                    .get::<_, String>(0))
+                .unwrap()),
+            "other"
+        );
+        drop(resolved);
+        drop(other);
+        let (_, cold_source) = StoreWriter::persistent(&alias).unwrap();
+        assert_eq!(
+            reader_source, cold_source,
+            "warm and cold opens resolve identically"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14219: writer registry preparation must preserve actionable cache permission errors"
+    )]
+    fn persistent_writer_preserves_cache_permission_diagnostics() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let db = workspace
+            .join(".bifrost/cache")
+            .join(crate::cache_db::cache_db_file_name());
+        std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = workspace.join("permission-probe");
+        if std::fs::File::create(&probe).is_ok() {
+            std::fs::remove_file(probe).unwrap();
+            std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("skipping injected write denial: this process bypasses mode bits");
+            return;
+        }
+        let expected = crate::cache_db::open_unified_connection(&db).expect_err("core denial");
+        let actual = StoreWriter::persistent(&db)
+            .err()
+            .expect("writer denial")
+            .to_string();
+        std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            expected.contains("elevated filesystem permissions"),
+            "{expected}"
+        );
+        assert_eq!(actual, expected);
+        assert!(
+            !workspace.join(".bifrost").exists(),
+            "no partial cache tree"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14219: a failed warm validation must not close a raw descriptor and release SQLite locks"
+    )]
+    fn persistent_writer_failed_validation_keeps_sqlite_lock() {
+        const CHILD_PATH: &str = "BIFROST_M5_WRITER_LOCK_PROBE";
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+            let error = conn
+                .execute_batch("BEGIN IMMEDIATE")
+                .expect_err("parent SQLite connection must retain its reserved lock");
+            assert_eq!(
+                error.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("workspace/.bifrost/cache");
+        let db = directory.join(crate::cache_db::cache_db_file_name());
+        let (writer, _) = StoreWriter::persistent(&db).unwrap();
+        writer
+            .execute_fixture(|conn| {
+                conn.execute_batch("PRAGMA journal_mode=DELETE; BEGIN IMMEDIATE")
+            })
+            .unwrap();
+        let probe = || {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "analyzer::store::writer::tests::persistent_writer_failed_validation_keeps_sqlite_lock", "--nocapture"])
+                .env(CHILD_PATH, &db)
+                .output().unwrap()
+        };
+        let before = probe();
+        assert!(
+            before.status.success(),
+            "lock must be held before validation: {before:?}"
+        );
+        std::fs::write(directory.join(".gitignore"), "invalid ignore content\n").unwrap();
+        let error = StoreWriter::persistent(&db)
+            .err()
+            .expect("invalid cache layout must reject");
+        assert!(error.to_string().contains("ignore"), "{error}");
+        let after = probe();
+        writer
+            .execute_fixture(|conn| conn.execute_batch("ROLLBACK"))
+            .unwrap();
+        assert!(
+            after.status.success(),
+            "failed validation must preserve the live SQLite lock: {after:?}"
+        );
     }
 
     #[cfg(test)]
@@ -963,19 +1527,124 @@ mod tests {
         }));
     }
 
+    #[test]
+    #[hardwon("#14669: a core GC refresh must reach the writer even when store GC yields")]
+    fn persistent_writer_reloads_statistics_before_its_next_job() {
+        use brokk_bifrost_core::cache_gc::{
+            GcCompletion, maybe_gc_with_store_sweep, planner_statistics_enabled,
+            planner_statistics_test_lock, set_tuning_for_test,
+        };
+        let _statistics = planner_statistics_test_lock().lock().unwrap();
+        let _tuning = set_tuning_for_test(0, 0);
+        if !planner_statistics_enabled() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        let repo = brokk_bifrost_core::gitblob::test_repo::init_repo(&root);
+        let db = temp.path().join("statistics.db");
+        let (writer, _) = StoreWriter::persistent(&db).unwrap();
+        writer.execute_fixture(|conn| {
+            conn.execute_batch(
+                "INSERT INTO blobs(id, blob_oid, lang) VALUES
+                   (1, printf('%040x', 1), 'rust'), (2, printf('%040x', 2), 'rust');
+                 INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(printf('%064x', 1), 'rust', 0, 1);
+                 INSERT INTO workspace_heads VALUES(printf('%064x', 1), 'rust', 0, 1);
+                 INSERT INTO workspace_resolution_content_roots
+                   VALUES(printf('%064x', 1), 'rust', 0, 1, 2);
+                 WITH RECURSIVE ids(id) AS (
+                   VALUES(1) UNION ALL SELECT id + 1 FROM ids WHERE id < 100
+                 ) INSERT INTO code_units(
+                   blob_id, lang, unit_key, kind, short_name, identifier, content_qualifier,
+                   synthetic, is_type_alias, in_declarations, in_definition_lookup
+                 ) SELECT 2, 'rust', id, 0, 'same', printf('probe-%d', id), printf('%d', id),
+                          0, 0, 1, 1 FROM ids;
+                 PRAGMA analysis_limit = 1000;
+                 ANALYZE code_units;
+                 UPDATE sqlite_stat1 SET stat = '100 1 1 1' WHERE idx = 'idx_code_units_lang_short_name';
+                 UPDATE sqlite_stat1 SET stat = '100 100 100 100'
+                   WHERE idx = 'idx_code_units_lang_identifier';
+                 ANALYZE sqlite_schema;",
+            )
+            .unwrap();
+        });
+        let plan = |conn: &mut Connection| {
+            conn.prepare_cached(
+                "EXPLAIN QUERY PLAN SELECT content_qualifier FROM code_units
+                 WHERE lang = 'rust' AND short_name = 'same' AND identifier = 'probe-1'",
+            )
+            .unwrap()
+            .query_row([], |row| row.get::<_, String>(3))
+            .unwrap()
+        };
+        let initial = writer.execute(plan);
+        assert!(
+            initial.contains("USING INDEX idx_code_units_lang_short_name"),
+            "setup pins the short-name plan before collection: {initial}"
+        );
+        let result =
+            maybe_gc_with_store_sweep(&db, &repo, &root, None, |_, _| Ok(GcCompletion::Yielded))
+                .unwrap();
+        assert_eq!(result.analyzer_dropped, 1);
+        let refreshed = writer.execute(plan);
+        assert!(
+            refreshed.contains("USING INDEX idx_code_units_lang_identifier"),
+            "the writer must choose the more selective identifier after ANALYZE: {refreshed}"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14669: the writer's statistics reload took the SQLite writer lock and stalled its queue"
+    )]
+    fn writer_statistics_reload_does_not_wait_for_another_writer() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let db = temp.path().join("reload.db");
+        let (writer, _) = StoreWriter::persistent(&db).unwrap();
+        writer.execute(|_| ());
+        let other = Connection::open(&db).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        brokk_bifrost_core::cache_gc::ForegroundStoreWork::for_store(
+            brokk_bifrost_core::cache_gc::analyzer_cache_registry_key(&db).unwrap(),
+        )
+        .planner_statistics_refreshed();
+        // The writer connection waits up to its 120-second busy timeout for a
+        // lock. A reload that needed one would hold this read job that long.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let value: i64 =
+                writer.execute(|conn| conn.query_row("SELECT 1", [], |row| row.get(0)).unwrap());
+            sender.send(value).unwrap();
+        });
+        let value = receiver.recv_timeout(std::time::Duration::from_secs(60));
+        other.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(value, Ok(1));
+    }
+
     /// Writer attribution separates time the actor spent running jobs from
     /// time it spent waiting for one. The counters are process-global and
     /// other tests run writers concurrently, so only lower bounds hold.
+    ///
+    /// The actor's idle clock starts only after it replies to a job and
+    /// records it, so a client-side sleep can begin before the measured idle
+    /// interval. Wait for the actor to enter its receive wait before sleeping,
+    /// so a late-scheduled actor cannot shorten the interval below `WAIT`.
     #[test]
+    #[hardwon("#15136: a client-side sleep could begin before the writer actor's idle clock")]
     fn writer_attribution_counts_busy_jobs_and_idle_waits() {
         const JOB: std::time::Duration = std::time::Duration::from_millis(40);
         const WAIT: std::time::Duration = std::time::Duration::from_millis(60);
         let temp = tempfile::TempDir::new().unwrap();
         let (writer, _) = StoreWriter::persistent(&temp.path().join("attribution.db")).unwrap();
+        let StoreWriter::Persistent(actor) = &writer else {
+            panic!("a persisted store must use the writer actor");
+        };
         writer.execute(|_| ());
 
         let before = super::attribution::snapshot();
         writer.execute(move |_| std::thread::sleep(JOB));
+        actor.idle_wait.wait_for_completed_jobs_to_wait(2);
         std::thread::sleep(WAIT);
         writer.execute(move |_| std::thread::sleep(JOB));
         // The actor records a job's busy time after replying, so a third job

@@ -143,6 +143,7 @@ use brokk_bifrost_jvm::realm::JvmReceiverSemantics;
 pub use brokk_bifrost_semantic::analyzer::semantic::workspace_oracle::dispatch::*;
 
 use brokk_bifrost_core::analyzer::reuse_verdict::Judged;
+use brokk_bifrost_core::retention_budget::RetainedBytes;
 use std::cmp::Ordering;
 
 use std::collections::VecDeque;
@@ -676,6 +677,18 @@ impl<'a> PreparedWorkspaceDispatchSession<'a> {
             .map_or(0, CallDispatchSession::retained_bytes)
     }
 
+    pub(super) fn retained_syntax_bytes(&self) -> usize {
+        self.low_level
+            .as_ref()
+            .map_or(0, CallDispatchSession::retained_syntax_bytes)
+    }
+
+    pub(super) fn discard_optional_special_memos(&mut self) {
+        if let Some(source) = self.low_level.as_mut() {
+            source.discard_optional_special_memos();
+        }
+    }
+
     /// Announce whole-call spans this session will be asked to resolve; see
     /// [`PreparedWorkspaceDispatchPool::expect_calls`].
     pub(crate) fn expect_calls(&mut self, call_spans: Vec<Range>) {
@@ -943,6 +956,15 @@ impl<'a> PreparedWorkspaceDispatchSession<'a> {
             if !keep_source {
                 self.discard_exact_source();
             }
+        }
+        if outcome.is_err()
+            || request.cancellation.is_cancelled()
+            || matches!(
+                &outcome,
+                Ok(SemanticOutcome::Cancelled { .. } | SemanticOutcome::ExceededBudget { .. })
+            )
+        {
+            self.discard_optional_special_memos();
         }
         assert_eq!(
             self.low_level.is_some(),
@@ -1488,7 +1510,8 @@ impl<'a> WorkspaceSemanticOracle<'a> {
                 || lookup.adjudicated_non_callable,
             "every completed dispatch status must retain a target or typed boundary"
         );
-        let dispatch_work = low_level_dispatch_work(lookup.work);
+        let dispatch_work =
+            low_level_dispatch_work(lookup.work).conservative_add(lookup.receipt_retain_work);
         if lookup.cancelled || request.cancellation.is_cancelled() {
             return cancelled_lookup_outcome(
                 self.workspace,
@@ -1633,6 +1656,7 @@ impl<'a> WorkspaceSemanticOracle<'a> {
                         .as_ref()
                         .expect("matching exact standard macro identity");
                     boundaries.push(DispatchBoundary {
+                        from_import_boundary: false,
                         kind: DispatchBoundaryKind::External(Some(locator)),
                         external_callee_identity: Some(identity.clone()),
                         exact_external_target: None,
@@ -1644,6 +1668,7 @@ impl<'a> WorkspaceSemanticOracle<'a> {
                     });
                 } else {
                     boundaries.push(DispatchBoundary {
+                        from_import_boundary: false,
                         kind: DispatchBoundaryKind::Unmaterialized(locator),
                         external_callee_identity: None,
                         exact_external_target: None,
@@ -1779,7 +1804,8 @@ impl<'a> WorkspaceSemanticOracle<'a> {
                             hinted_arms_materialized &= summary_complete;
                             hinted_external_targets.insert(target.locator().clone());
                             boundaries.push(DispatchBoundary {
-                                kind: DispatchBoundaryKind::External(Some(
+                                from_import_boundary: false,
+            kind: DispatchBoundaryKind::External(Some(
                                     target.locator().clone(),
                                 )),
                                 external_callee_identity: None,
@@ -2729,6 +2755,7 @@ impl<'a> WorkspaceSemanticOracle<'a> {
                 let target =
                     locator_for_definition(self.workspace.analyzer(), &group.representative)?;
                 boundaries.push(DispatchBoundary {
+                    from_import_boundary: false,
                     kind: DispatchBoundaryKind::Unmaterialized(target.clone()),
                     external_callee_identity: None,
                     exact_external_target: exact_external_artifact.as_ref().and_then(|artifact| {
@@ -2921,6 +2948,7 @@ impl<'a> WorkspaceSemanticOracle<'a> {
                 .any(|boundary| boundary.kind == DispatchBoundaryKind::Unresolved)
             {
                 boundaries.push(DispatchBoundary {
+                    from_import_boundary: false,
                     kind: DispatchBoundaryKind::Unresolved,
                     external_callee_identity: None,
                     exact_external_target: None,
@@ -4781,6 +4809,7 @@ pub(crate) fn workspace_hierarchy_unenumerated_boundary(
         }
     };
     DispatchBoundary {
+        from_import_boundary: false,
         kind: match status {
             ExternalMemberFamilyStatus::BudgetExhausted => DispatchBoundaryKind::Truncated,
             _ => DispatchBoundaryKind::HierarchyUnenumerated,
@@ -4805,7 +4834,8 @@ pub(crate) fn workspace_hierarchy_unenumerated_boundary(
 /// same typed shape an unenumerated hierarchy uses (#2371).
 pub(crate) fn modeled_member_mutation_unproven_boundary() -> DispatchBoundary {
     DispatchBoundary {
-        kind: DispatchBoundaryKind::Truncated,
+        from_import_boundary: false,
+            kind: DispatchBoundaryKind::Truncated,
         external_callee_identity: None,
         exact_external_target: None,
         unmaterialized_external_target: None,
@@ -5731,6 +5761,7 @@ pub(crate) fn unmaterialized_target_boundary(
     reason: &'static str,
 ) -> Result<DispatchBoundary, SemanticProviderError> {
     Ok(DispatchBoundary {
+        from_import_boundary: false,
         kind: DispatchBoundaryKind::Unmaterialized(locator_for_definition(
             analyzer,
             &target.representative,
@@ -6472,36 +6503,240 @@ fn cleanup_member_proof_stop(
     verdict
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ModelOverlayKey {
+    NotSelected,
+    Published(String),
+}
+
 // The weak allocation keeps instance addresses from being recycled while the
 // request owns an entry. Durable artifact keys alone can name partial instances.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct InertDropQueryKey {
     allocation: usize,
     procedure: crate::analyzer::semantic::ProcedureId,
     range: Option<std::ops::Range<usize>>,
     role: InertDropRole,
+    project_generation: u64,
+    project_view_stamp: Option<brokk_bifrost_core::analyzer::project::ProjectViewStamp>,
+    input_epoch: u64,
+    model_snapshot: Option<String>,
+    model_overlay: ModelOverlayKey,
+    rust_snapshot: Option<brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId>,
+    store_publication: Option<(u64, i64)>,
+    stdlib_revision: Option<String>,
 }
 
-// A hit replays the proof's reads, admission and work (see the hit path below).
-impl brokk_bifrost_core::domain_memo::ReplayEntry for InertDropQueryProof {}
+impl InertDropQueryKey {
+    fn capture(
+        workspace: &WorkspaceAnalyzer,
+        procedure: &ProcedureHandle,
+        range: &Option<std::ops::Range<usize>>,
+        role: InertDropRole,
+    ) -> Option<Self> {
+        use crate::analyzer::i_analyzer::unattributed_semantic_model_state_for_memo;
+        use crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead;
 
-brokk_bifrost_core::domain_memo_set! {
-    #[derive(Default)]
-    struct InertDropQueryMemo {
-        entries: brokk_bifrost_core::domain_memo::ReplayingStore<
-            std::sync::Mutex<
-                std::collections::HashMap<InertDropQueryKey, std::sync::Arc<InertDropQueryProof>>,
-            >,
-        >,
-        // Profiling metadata; no answer depends on it.
-        profiling_nonce: brokk_bifrost_core::domain_memo::Counter<std::sync::atomic::AtomicU64>,
+        let analyzer = workspace.analyzer();
+        // Read the epoch before sampling the model publication (#14951).
+        let input_epoch = brokk_bifrost_core::analyzer::project::analyzer_input_epoch();
+        let (overlay, snapshot) = unattributed_semantic_model_state_for_memo(analyzer);
+        let model_overlay = match overlay {
+            SemanticModelOverlayRead::NotSelected => ModelOverlayKey::NotSelected,
+            SemanticModelOverlayRead::Published(overlay) => {
+                ModelOverlayKey::Published(overlay.active_model_set_hash().to_owned())
+            }
+            SemanticModelOverlayRead::Pending(_) => return None,
+        };
+        let project_generation = analyzer.project().analysis_generation();
+        let project_view_stamp = analyzer.project().view_stamp();
+        let models = snapshot.as_ref().map(|snapshot| snapshot.active_models());
+        let model_snapshot = models.map(|models| models.active_model_set_hash().to_owned());
+        let stdlib_revision = models.and_then(|models| {
+            let mut revision = None;
+            for shard in &models.shards {
+                if shard.metadata.manifest.pack_id != "bifrost.rust-stdlib" {
+                    continue;
+                }
+                let this = shard.metadata.manifest.provenance.revision.as_deref()?;
+                if revision.is_some_and(|seen| seen != this) {
+                    return None;
+                }
+                revision = Some(this);
+            }
+            revision.map(str::to_owned)
+        });
+        let snapshots = analyzer.request_workspace_snapshots_for_reads();
+        let rust_snapshot = snapshots
+            .as_ref()
+            .and_then(|snapshots| snapshots.get("rust").cloned());
+        let store_publication = match workspace.store() {
+            Some(store) => {
+                snapshots.as_ref()?;
+                Some(store.rust_drop_proof_publication_stamp()?)
+            }
+            None => None,
+        };
+        Some(Self {
+            allocation: Arc::as_ptr(procedure.artifact()) as usize,
+            procedure: procedure.id(),
+            range: range.clone(),
+            role,
+            project_generation,
+            project_view_stamp,
+            input_epoch,
+            model_snapshot,
+            model_overlay,
+            rust_snapshot,
+            store_publication,
+            stdlib_revision,
+        })
+    }
+}
+
+impl RetainedBytes for InertDropQueryKey {
+    fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        let strings = [
+            self.model_snapshot.as_ref(),
+            self.stdlib_revision.as_ref(),
+            match &self.model_overlay {
+                ModelOverlayKey::Published(hash) => Some(hash),
+                ModelOverlayKey::NotSelected => None,
+            },
+            self.rust_snapshot
+                .as_ref()
+                .map(|snapshot| &snapshot.workspace_id.0),
+            self.rust_snapshot.as_ref().map(|snapshot| &snapshot.lang),
+        ];
+        std::mem::size_of::<Self>()
+            + strings
+                .into_iter()
+                .flatten()
+                .map(|text| allocation_size(text.capacity()))
+                .sum::<usize>()
+            + self.project_view_stamp.as_ref().map_or(0, |stamp| {
+                stamp.retained_bytes() - std::mem::size_of_val(stamp)
+            })
+    }
+}
+
+type InertDropQueryEntries =
+    brokk_bifrost_core::retention_budget::BudgetRegion<InertDropQueryKey, InertDropQueryProof>;
+
+type InertDropQueryRegion = (
+    brokk_bifrost_core::retention_budget::RetentionBudget,
+    u64,
+    InertDropQueryEntries,
+);
+
+struct RequestInertDropQueryMemo {
+    /// One request-private budget region per analyzer and retention owner; `None` once
+    /// the request has closed so no entry can land after close.
+    regions: std::sync::Mutex<Option<Vec<InertDropQueryRegion>>>,
+    // Profiling metadata; no answer depends on it.
+    profiling_nonce: std::sync::atomic::AtomicU64,
+}
+
+impl Default for RequestInertDropQueryMemo {
+    fn default() -> Self {
+        Self {
+            regions: std::sync::Mutex::new(Some(Vec::new())),
+            profiling_nonce: std::sync::atomic::AtomicU64::default(),
+        }
+    }
+}
+
+impl brokk_bifrost_core::analyzer::outer_request::RequestResource for RequestInertDropQueryMemo {
+    fn close(&self) {
+        self.invalidate();
+    }
+}
+
+impl Drop for RequestInertDropQueryMemo {
+    fn drop(&mut self) {
+        self.invalidate();
     }
 }
 
 static NEXT_INERT_DROP_PROFILE_MEMO: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
-impl InertDropQueryMemo {
+impl RequestInertDropQueryMemo {
+    fn current_for(analyzer: &dyn IAnalyzer) -> Option<(Arc<Self>, InertDropQueryEntries)> {
+        use crate::analyzer::i_analyzer::{
+            current_outer_request, current_request_cache_domain, in_quiet_read_verification,
+        };
+        use brokk_bifrost_core::analyzer::outer_request::RequestEntryKey;
+
+        if current_request_cache_domain().is_some() || in_quiet_read_verification() {
+            return None;
+        }
+        let request = current_outer_request()?;
+        if !analyzer
+            .read_ledger_contexts()
+            .iter()
+            .any(|context| context.same_outer_request(&request))
+        {
+            return None;
+        }
+        let memo = request
+            .resource::<Self, std::convert::Infallible>(RequestEntryKey::InertDropQueryMemo, || {
+                Ok(Arc::default())
+            })
+            .ok()?;
+        let registry = analyzer.owned_lookup_memo()?;
+        let budget = registry.owner();
+        let analyzer_id = analyzer.request_memo_owner_id();
+        if analyzer_id == 0 {
+            return None;
+        }
+        let region = {
+            let mut regions = memo
+                .regions
+                .lock()
+                .expect("request inert Drop memo poisoned");
+            let regions = regions.as_mut()?;
+            if let Some((_, _, region)) = regions
+                .iter()
+                .find(|(owner, id, _)| owner.ptr_eq(budget) && *id == analyzer_id)
+            {
+                region.clone()
+            } else {
+                let region = budget.region("request-inert-drop-query", None);
+                regions.push((budget.clone(), analyzer_id, region.clone()));
+                region
+            }
+        };
+        Some((memo, region))
+    }
+
+    fn invalidate(&self) {
+        let closed = self
+            .regions
+            .lock()
+            .expect("request inert Drop memo poisoned")
+            .take();
+        for (_, _, region) in closed.into_iter().flatten() {
+            region.invalidate_all();
+        }
+    }
+
+    fn insert(
+        &self,
+        region: &InertDropQueryEntries,
+        key: InertDropQueryKey,
+        proof: InertDropQueryProof,
+    ) {
+        let regions = self
+            .regions
+            .lock()
+            .expect("request inert Drop memo poisoned");
+        if regions.is_some() {
+            region.insert(key, proof);
+        }
+    }
+
     /// Addresses can be reused after a request ends. This counter is profiling
     /// metadata; no answer depends on it.
     fn profiling_nonce(&self) -> u64 {
@@ -6509,14 +6744,13 @@ impl InertDropQueryMemo {
         if !crate::profiling::enabled() {
             return 0;
         }
-        let current = self.profiling_nonce.0.load(Relaxed);
+        let current = self.profiling_nonce.load(Relaxed);
         if current != 0 {
             return current;
         }
         let next = NEXT_INERT_DROP_PROFILE_MEMO.fetch_add(1, Relaxed);
         match self
             .profiling_nonce
-            .0
             .compare_exchange(0, next, Relaxed, Relaxed)
         {
             Ok(_) => next,
@@ -6525,12 +6759,39 @@ impl InertDropQueryMemo {
     }
 }
 
+enum InertDropQueryReads {
+    Content(crate::analyzer::usages::common::QueryMemoReads),
+    // Request-local proofs carry their typed completion and refusal channels.
+    RequestLocal(Box<crate::analyzer::i_analyzer::QueryReadReceipt>),
+}
+
 struct InertDropQueryProof {
     artifact: std::sync::Weak<crate::analyzer::semantic::SemanticArtifact>,
     answer: bool,
-    reads: crate::analyzer::usages::common::QueryMemoReads,
+    source_bytes: usize,
+    reads: InertDropQueryReads,
     admission: crate::analyzer::semantic::SemanticMemoAdmission,
     work: crate::analyzer::semantic::SemanticBudgetReplay,
+}
+
+impl RetainedBytes for InertDropQueryProof {
+    fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        std::mem::size_of::<Self>()
+            + match &self.reads {
+                InertDropQueryReads::Content(reads) => {
+                    crate::analyzer::usages::common::memo_read_bytes(reads)
+                }
+                InertDropQueryReads::RequestLocal(receipt) => {
+                    let inline = std::mem::size_of_val(receipt.as_ref());
+                    allocation_size(inline) + receipt.retained_bytes() - inline
+                }
+            }
+            + self.admission.retained_bytes()
+            // A weak reference keeps the Arc allocation alive.
+            + std::mem::size_of::<crate::analyzer::semantic::SemanticArtifact>()
+            + 2 * std::mem::size_of::<usize>()
+    }
 }
 
 /// Whether `gap` is an implicit-drop omission whose obligation the procedure's
@@ -6608,52 +6869,79 @@ fn inert_drop_glue_proof(
     let LanguageDialect::Standard(Language::Rust) = procedure.artifact().key().language() else {
         return Ok(GapDischargeVerdict::Undischarged);
     };
-    let slots = workspace.analyzer().owned_lookup_memo();
-    let query_memo = slots
-        .as_ref()
-        .and_then(|slots| slots.memo::<InertDropQueryMemo>());
-    let key = InertDropQueryKey {
-        allocation: std::sync::Arc::as_ptr(procedure.artifact()) as usize,
-        procedure: procedure.id(),
-        range: range.clone(),
-        role,
+    let cancellation = request.cancellation;
+    let active_cancellation = workspace.analyzer().active_query_cancellation();
+    let time_stopped = || {
+        cancellation.is_cancelled()
+            || cancellation.soft_deadline_passed()
+            || active_cancellation
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled() || token.soft_deadline_passed())
     };
-    let cached_query = query_memo.as_ref().and_then(|memo| {
-        memo.entries
-            .lock()
-            .expect("inert Drop query memo poisoned")
-            .get(&key)
-            .cloned()
-    });
-    if let Some(proof) = cached_query.filter(|proof| {
-        proof
-            .artifact
-            .upgrade()
-            .is_some_and(|artifact| std::sync::Arc::ptr_eq(&artifact, procedure.artifact()))
-    }) {
-        let oracle = WorkspaceSemanticOracle::new(workspace);
-        if request
-            .budget
-            .admit_memo_hit_with(&proof.admission, Some(&oracle))
-            .is_ok()
+    let capture_key = || InertDropQueryKey::capture(workspace, procedure, &range, role);
+    let query_memo = if request.stop_observed() || time_stopped() {
+        None
+    } else {
+        RequestInertDropQueryMemo::current_for(workspace.analyzer())
+    };
+    let key = query_memo.as_ref().and_then(|_| capture_key());
+    if let Some(((_, region), key)) = query_memo.as_ref().zip(key.as_ref())
+        && let Some(proof) = region.get(key)
+        && !request.stop_observed()
+        && !time_stopped()
+    {
+        // A cold exact-source read checks this limit even when it needs no
+        // resident admission. Reacquisition alone cannot restore that check.
+        if proof.source_bytes <= request.budget.limits().source_bytes
+            && proof
+                .artifact
+                .upgrade()
+                .is_some_and(|artifact| std::sync::Arc::ptr_eq(&artifact, procedure.artifact()))
         {
-            // Admission restores the dependencies. Replay imports only work;
-            // charging their retained census again would double the balance.
-            request
-                .budget
-                .replay_continuation(proof.work)
-                .expect("work-only memo replay cannot refuse residency");
-            crate::analyzer::usages::common::replay_memo_reads(&proof.reads, workspace.analyzer());
-            crate::profiling::note_with(|| "inert_drop.query_hit calls=1".to_owned());
-            return Ok(proof.answer.into());
+            let mut staged = request.budget.clone();
+            let admitted = crate::analyzer::i_analyzer::QueryReadReceipt::inspect(
+                workspace.analyzer(),
+                || {
+                    let oracle = WorkspaceSemanticOracle::new(workspace);
+                    let result = staged.admit_memo_hit_with(&proof.admission, Some(&oracle));
+                    #[cfg(any(test, feature = "test-support"))]
+                    if result.is_ok() {
+                        test_support::run_inert_drop_admission_hook();
+                    }
+                    result
+                },
+            );
+            // Reacquisition can span a publication. Only a still-current key
+            // may commit the staged budget and replay its receipt.
+            if matches!(admitted, Some(Ok(())))
+                && !request.stop_observed()
+                && !time_stopped()
+                && capture_key().as_ref() == Some(key)
+                && !request.stop_observed()
+                && !time_stopped()
+            {
+                *request.budget = staged;
+                // Admission restores dependencies. The replay adds only work.
+                request
+                    .budget
+                    .replay_continuation(proof.work)
+                    .expect("work-only memo replay cannot refuse residency");
+                match &proof.reads {
+                    InertDropQueryReads::Content(reads) => {
+                        crate::analyzer::usages::common::replay_memo_reads(
+                            reads,
+                            workspace.analyzer(),
+                        )
+                    }
+                    InertDropQueryReads::RequestLocal(receipt) => {
+                        receipt.replay(workspace.analyzer())
+                    }
+                }
+                crate::profiling::note_with(|| "inert_drop.query_hit calls=1".to_owned());
+                return Ok(proof.answer.into());
+            }
         }
-        query_memo
-            .as_ref()
-            .expect("cached query has a memo")
-            .entries
-            .lock()
-            .expect("inert Drop query memo poisoned")
-            .remove(&key);
+        region.invalidate(key);
     }
     let memo = inert.get_or_insert_with(Default::default);
     let cached = match &range {
@@ -6664,7 +6952,12 @@ fn inert_drop_glue_proof(
             .map(|(_, proof)| proof),
         None => memo.procedure.as_ref(),
     };
-    if let Some((answer, reads, channels)) = cached.filter(|_| query_memo.is_none()) {
+    if let Some((answer, _, reads, channels)) = cached.filter(|(_, source_bytes, _, _)| {
+        query_memo.is_none()
+            && *source_bytes <= request.budget.limits().source_bytes
+            && !request.stop_observed()
+            && !time_stopped()
+    }) {
         crate::analyzer::i_analyzer::replay_shared_query_read_receipt(
             workspace.analyzer(),
             reads,
@@ -6685,11 +6978,11 @@ fn inert_drop_glue_proof(
     };
     let before = request.budget.replay_snapshot();
     let (proof, refusal) = request.judged_with_refusal(|request| {
-        crate::analyzer::usages::common::capture_memo_reads(
-            crate::analyzer::usages::common::QueryMemoOwner::InertDropProof,
-            workspace.analyzer(),
-            || {
-                crate::analyzer::i_analyzer::QueryReadReceipt::capture(workspace.analyzer(), || {
+        crate::analyzer::i_analyzer::QueryReadReceipt::capture(workspace.analyzer(), || {
+            crate::analyzer::usages::common::capture_memo_reads(
+                crate::analyzer::usages::common::QueryMemoOwner::InertDropProof,
+                workspace.analyzer(),
+                || {
                     crate::analyzer::i_analyzer::capture_query_reads(workspace.analyzer(), || {
                         let max_source_bytes = request.budget.limits().source_bytes;
                         let (file, exact_source) = match exact_source_for_procedure(
@@ -6703,7 +6996,7 @@ fn inert_drop_glue_proof(
                         );
                         // Auxiliary type lookups do not add candidates to the
                         // definition trace that requested this proof.
-                        Ok(Ok(crate::analyzer::usages::get_definition::trace::without_recording(
+                        let answer = crate::analyzer::usages::get_definition::trace::without_recording(
                             || match &range {
                                 Some(range) if role == InertDropRole::TryResidual => support
                                     .try_residual_drop_runs_no_user_code(
@@ -6720,14 +7013,15 @@ fn inert_drop_glue_proof(
                                     )
                                 }
                             },
-                        )))
+                        );
+                        Ok(Ok((answer, exact_source.len())))
                     })
-                })
-            },
-        )
+                },
+            )
+        })
     });
-    let (((answer, reads), receipt), admission) = proof.value;
-    let answer = match answer? {
+    let (((answer, reads), admission), mut receipt) = proof.value;
+    let (answer, source_bytes) = match answer? {
         Ok(answer) => answer,
         Err(exceeded) => return Ok(GapDischargeVerdict::RefusedByRequestBudget(exceeded)),
     };
@@ -6742,7 +7036,9 @@ fn inert_drop_glue_proof(
                 "inert_drop.proof calls=1 answer={} process={} memo={} key={key:?} cpu_ns={}",
                 answer,
                 std::process::id(),
-                query_memo.as_ref().map_or(0, |memo| memo.profiling_nonce()),
+                query_memo
+                    .as_ref()
+                    .map_or(0, |(memo, _)| memo.profiling_nonce()),
                 crate::profiling::thread_cpu_time()
                     .saturating_sub(cpu)
                     .as_nanos()
@@ -6755,34 +7051,52 @@ fn inert_drop_glue_proof(
             receipt.incomplete_reasons()
         )
     });
-    // #11145: the shared admission function alone decides whether receipts
-    // with operational stops can be retained. No local reason allowlist.
     let admitted_reads = admission.admitted();
-    let cacheable = admitted_reads.is_some() && !request.stop_observed();
+    let retryable_stop = !proof.reuse.is_content() || request.stop_observed() || time_stopped();
+    let cacheable =
+        admitted_reads.is_some() && !retryable_stop && receipt.reusable_for_retained_drop_proof();
     let complete = receipt.incomplete_reasons().is_empty();
-    if cacheable && let Some(query_memo) = query_memo {
-        let mut work = request.budget.replay_since(&before);
-        work.retained = SemanticWork::default();
-        work.resident_peak = SemanticWork::default();
-        let admission = request
-            .budget
-            .memo_admission_since(&before, &std::sync::Arc::new(()));
-        query_memo
-            .entries
-            .lock()
-            .expect("inert Drop query memo poisoned")
-            .insert(
+    if !retryable_stop
+        && let Some(((memo, region), key)) = query_memo.zip(key)
+        && capture_key().as_ref() == Some(&key)
+    {
+        let memo_reads = if cacheable {
+            admitted_reads.map(InertDropQueryReads::Content)
+        } else if receipt.reusable_for_persistence_refused_drop_proof()
+            || (!answer && receipt.reusable_for_stopped_drop_proof())
+        {
+            request.budget.charge_work(receipt.retain_root());
+            Some(InertDropQueryReads::RequestLocal(Box::new(receipt)))
+        } else {
+            None
+        };
+        if let Some(memo_reads) = memo_reads {
+            let mut work = request.budget.replay_since(&before);
+            work.retained = SemanticWork::default();
+            work.resident_peak = SemanticWork::default();
+            let admission = request
+                .budget
+                .memo_admission_since(&before, &std::sync::Arc::new(()));
+            memo.insert(
+                &region,
                 key,
-                std::sync::Arc::new(InertDropQueryProof {
+                InertDropQueryProof {
                     artifact: std::sync::Arc::downgrade(procedure.artifact()),
                     answer,
-                    reads: admitted_reads.expect("cacheable proof has shared admission"),
+                    source_bytes,
+                    reads: memo_reads,
                     admission,
                     work,
-                }),
+                },
             );
+        }
     }
-    let proof = (answer, reads.canonical_keys(), reads.channels());
+    let proof = (
+        answer,
+        source_bytes,
+        reads.canonical_keys(),
+        reads.channels(),
+    );
     if cacheable && complete {
         match range {
             Some(range) => memo.value = Some(((range, role), proof)),
@@ -6920,6 +7234,7 @@ pub fn low_level_boundary(
         // external boundary, synthesize its canonical identity so an activated
         // authored summary can bind it even though it never materializes.
         CallDispatchBoundaryKind::External {
+            from_import_boundary,
             callee_text,
             normalized_static_owner,
             external_callee_identity,
@@ -6961,7 +7276,9 @@ pub fn low_level_boundary(
                     synthetic_rust_builtin_macro_external(identity, semantic_call)
                 });
             let rust_builtin_target_is_complete = rust_builtin_target.is_some();
-            match rust_builtin_target.or(php_global_target).or_else(|| {
+            match rust_builtin_target
+                .or(php_global_target)
+                .or_else(|| {
                 resolver_owned_callee
                     .or(callee_text.as_deref())
                     .zip(semantic_call)
@@ -6977,9 +7294,25 @@ pub fn low_level_boundary(
                                 .map(crate::analyzer::semantic::ResolverOwnedExternalCalleeIdentity::language),
                         )
                     })
+                })
+            .or_else(|| {
+                (exact_external_call.is_none()
+                    && !rust_builtin_target_is_complete
+                    && language == SemanticLanguage::Standard(Language::Rust))
+                    .then_some(())
+                    .and_then(|()| {
+                        external_callee_identity
+                            .as_ref()
+                            .filter(|identity| identity.language() == Language::Rust)
+                            .zip(semantic_call)
+                            .and_then(|(identity, semantic_call)| {
+                                synthetic_rust_external_identity_target(identity, semantic_call)
+                            })
+                    })
             }) {
                 Some(target) => DispatchBoundary {
                     kind: DispatchBoundaryKind::External(Some(target.locator().clone())),
+                    from_import_boundary: *from_import_boundary,
                     external_callee_identity: external_identity_for_target(
                         external_callee_identity.as_ref(),
                         &target,
@@ -7001,6 +7334,7 @@ pub fn low_level_boundary(
                 },
                 None => DispatchBoundary {
                     kind: DispatchBoundaryKind::External(None),
+                    from_import_boundary: *from_import_boundary,
                     external_callee_identity: external_identity_for_language(
                         external_callee_identity.as_ref(),
                         language,
@@ -7020,6 +7354,7 @@ pub fn low_level_boundary(
             unresolved_dispatch_boundary(*status, lookup_diagnostic_kinds)
         }
         CallDispatchBoundaryKind::UnresolvedReason(reason) => DispatchBoundary {
+            from_import_boundary: false,
             kind: DispatchBoundaryKind::Unresolved,
             external_callee_identity: None,
             exact_external_target: None,
@@ -7056,6 +7391,7 @@ pub fn low_level_boundary(
                 )
             }) {
                 Some(target) => DispatchBoundary {
+                    from_import_boundary: false,
                     kind: DispatchBoundaryKind::External(Some(target.locator().clone())),
                     external_callee_identity: None,
                     exact_external_target: None,
@@ -7074,6 +7410,7 @@ pub fn low_level_boundary(
             }
         }
         CallDispatchBoundaryKind::UnprovenTargetIdentity => DispatchBoundary {
+            from_import_boundary: false,
             kind: DispatchBoundaryKind::Unresolved,
             external_callee_identity: None,
             exact_external_target: None,
@@ -7109,6 +7446,26 @@ pub(crate) fn synthetic_rust_builtin_macro_external(
             semantic_call.receiver.is_some(),
         )?
         .with_call_arguments(&semantic_call.arguments),
+    )
+}
+
+/// Build an unmaterialized external target from a resolver-owned Rust
+/// `(owner_fqn, member)` identity without fabricating an exact external proof.
+pub(crate) fn synthetic_rust_external_identity_target(
+    identity: &crate::analyzer::semantic::ResolverOwnedExternalCalleeIdentity,
+    semantic_call: &SemanticCallSite,
+) -> Option<UnmaterializedExternalTarget> {
+    let arity = u32::try_from(semantic_call.arguments.len()).ok()?;
+    Some(
+        UnmaterializedExternalTarget::new_modeled(
+            identity.owner_fqn(),
+            identity.member(),
+            SemanticLanguage::Standard(Language::Rust),
+            arity,
+            semantic_call.receiver.is_some(),
+        )?
+        .with_call_arguments(&semantic_call.arguments)
+        .with_target_identity_only(),
     )
 }
 
@@ -8100,6 +8457,7 @@ pub(crate) fn unresolved_dispatch_boundary(
         )
     };
     DispatchBoundary {
+        from_import_boundary: false,
         kind: DispatchBoundaryKind::Unresolved,
         external_callee_identity: None,
         exact_external_target: None,
@@ -8342,6 +8700,7 @@ pub(crate) fn modeled_unmaterialized_external(
 
 pub(crate) fn truncated_dispatch_boundary() -> DispatchBoundary {
     DispatchBoundary {
+        from_import_boundary: false,
         kind: DispatchBoundaryKind::Truncated,
         external_callee_identity: None,
         exact_external_target: None,
@@ -8517,6 +8876,7 @@ pub(crate) fn push_dispatch_gap_boundary(
         .any(|boundary| boundary.kind == boundary_kind)
     {
         boundaries.push(DispatchBoundary {
+            from_import_boundary: false,
             kind: boundary_kind,
             external_callee_identity: None,
             exact_external_target: None,
@@ -8906,6 +9266,7 @@ pub(crate) fn locator_for_definition(
 pub fn compare_dispatch_boundaries(left: &DispatchBoundary, right: &DispatchBoundary) -> Ordering {
     dispatch_boundary_rank(&left.kind)
         .cmp(&dispatch_boundary_rank(&right.kind))
+        .then_with(|| left.from_import_boundary.cmp(&right.from_import_boundary))
         .then_with(|| match (&left.kind, &right.kind) {
             (DispatchBoundaryKind::External(left), DispatchBoundaryKind::External(right)) => {
                 compare_optional_locators(left.as_ref(), right.as_ref())

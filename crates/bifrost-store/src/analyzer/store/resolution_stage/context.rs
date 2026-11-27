@@ -412,7 +412,8 @@ mod tests {
                     row.get(0).unwrap(),
                     row.get(1).unwrap(),
                     &row.get::<_, String>(2).unwrap(),
-                );
+                )
+                .unwrap();
                 let start = lexical::root_endpoint_key(path.start(), &cancellation)
                     .unwrap()
                     .unzip();

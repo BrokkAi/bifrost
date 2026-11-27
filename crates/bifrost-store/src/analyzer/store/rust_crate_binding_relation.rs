@@ -12,27 +12,89 @@ CREATE TEMP TABLE IF NOT EXISTS cr_binding_owners(
  blob_id INTEGER NOT NULL, binder_scope INTEGER NOT NULL,
  parent_owner INTEGER, open INTEGER NOT NULL DEFAULT 0,
  UNIQUE(crate_key,module_path,blob_id,binder_scope));
+-- Keep private lookup obligations in the graph while final writers publish
+-- only ordinary owners. The full identity is distinct from the extern prelude.
+CREATE TEMP VIEW IF NOT EXISTS cr_binding_publication_owners AS
+ SELECT owner.* FROM cr_binding_owners owner CROSS JOIN cr_identity identity
+ ON identity.crate_key=owner.crate_key
+ WHERE NOT (owner.crate_key=identity.crate_key AND owner.module_path=''
+ AND owner.blob_id=0 AND owner.binder_scope=-1);
 CREATE TEMP TABLE IF NOT EXISTS cr_binding_imports(
  blob_id INTEGER NOT NULL, import_ordinal INTEGER NOT NULL, module_path TEXT NOT NULL,
  owner INTEGER NOT NULL, is_glob INTEGER NOT NULL, bound_name TEXT, imported_name TEXT,
  visibility TEXT NOT NULL, restricted_module_path TEXT, segments INTEGER NOT NULL,
+ is_extern_crate INTEGER NOT NULL CHECK(is_extern_crate IN (0,1))
+ CHECK(is_extern_crate=0 OR import_ordinal>=0),
  PRIMARY KEY(blob_id,import_ordinal,module_path)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS cr_binding_imports_owner
  ON cr_binding_imports(owner,bound_name,is_glob);
+-- Fixed extern facts are revisited each pass. Their pinned reads must not
+-- enumerate ordinary imports or generic root/impl requests when none exist.
+CREATE INDEX IF NOT EXISTS cr_binding_imports_extern
+ ON cr_binding_imports(imported_name,bound_name) WHERE is_extern_crate=1;
 -- Absolute requests read the extern prelude in its own lookup context, so
 -- module declarations cannot shadow it (Rust 2018 and later).
 CREATE TEMP TABLE IF NOT EXISTS cr_binding_absolute_sources(
  blob_id INTEGER NOT NULL,import_ordinal INTEGER NOT NULL,module_path TEXT NOT NULL,
  PRIMARY KEY(blob_id,import_ordinal,module_path)) WITHOUT ROWID;
+-- Historical decoded demands live only for this binding attempt. Module
+-- keys replace current name demands, while this relation keeps both histories.
+CREATE TEMP TABLE IF NOT EXISTS cr_binding_capture_demands(
+ crate_key BLOB NOT NULL,kind TEXT NOT NULL CHECK(kind IN ('module','name')),
+ module_path TEXT NOT NULL,namespace TEXT NOT NULL,name TEXT NOT NULL,
+ PRIMARY KEY(crate_key,kind,module_path,namespace,name)) WITHOUT ROWID;
 CREATE TEMP TABLE IF NOT EXISTS cr_binding_names(
  owner INTEGER NOT NULL, namespace TEXT NOT NULL, name TEXT NOT NULL,
  PRIMARY KEY(owner,namespace,name)) WITHOUT ROWID;
 CREATE TEMP TABLE IF NOT EXISTS cr_binding_targets(
  owner INTEGER NOT NULL, namespace TEXT NOT NULL, name TEXT NOT NULL,
  target_crate_key BLOB NOT NULL, target_module_path TEXT NOT NULL, target_name TEXT NOT NULL,
- declaration_blob_id INTEGER NOT NULL, declaration_site INTEGER NOT NULL,
+ declaration_blob_id INTEGER, declaration_site INTEGER,
  origin TEXT NOT NULL, visibility TEXT NOT NULL, restricted_module_path TEXT,
  PRIMARY KEY(owner,namespace,name,target_crate_key,target_module_path,target_name)) WITHOUT ROWID;
+-- Symbolic foreign facts are separate from own source witnesses. Foreign
+-- targets have NULL locations even in the transient derivation worklist.
+CREATE TEMP TABLE IF NOT EXISTS cr_foreign_binding_symbols(
+ crate_key BLOB NOT NULL,module_path TEXT NOT NULL,namespace TEXT NOT NULL,name TEXT NOT NULL,
+ origin TEXT NOT NULL,visibility TEXT NOT NULL,restricted_module_path TEXT,
+ target_crate_key BLOB NOT NULL,target_module_path TEXT NOT NULL,target_name TEXT NOT NULL,
+ declaration_kind TEXT NOT NULL,occurrences INTEGER NOT NULL,
+ PRIMARY KEY(crate_key,module_path,namespace,name,target_crate_key,target_module_path,target_name,declaration_kind)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS cr_foreign_binding_symbols_target
+ ON cr_foreign_binding_symbols(target_crate_key,target_module_path,namespace,target_name,declaration_kind);
+-- Keep canonical lookups as indexed scalar reads. The per-class maxima avoid
+-- counting a second exposing alias as a second defining declaration.
+CREATE TEMP TABLE IF NOT EXISTS cr_foreign_binding_endpoints(
+ target_crate_key BLOB NOT NULL,target_module_path TEXT NOT NULL,namespace TEXT NOT NULL,target_name TEXT NOT NULL,
+ occurrences INTEGER NOT NULL,declaration_kind TEXT NOT NULL,
+ PRIMARY KEY(target_crate_key,target_module_path,namespace,target_name)) WITHOUT ROWID;
+CREATE TEMP TABLE IF NOT EXISTS cr_foreign_binding_classes(
+ target_crate_key BLOB NOT NULL,target_module_path TEXT NOT NULL,namespace TEXT NOT NULL,target_name TEXT NOT NULL,
+ declaration_kind TEXT NOT NULL,occurrences INTEGER NOT NULL,
+ PRIMARY KEY(target_crate_key,target_module_path,namespace,target_name,declaration_kind)) WITHOUT ROWID;
+CREATE TEMP TRIGGER IF NOT EXISTS cr_foreign_binding_symbols_insert AFTER INSERT ON cr_foreign_binding_symbols BEGIN
+ INSERT INTO cr_foreign_binding_endpoints VALUES(NEW.target_crate_key,NEW.target_module_path,NEW.namespace,NEW.target_name,0,'unknown')
+ ON CONFLICT DO NOTHING;
+ UPDATE cr_foreign_binding_endpoints SET
+ occurrences=occurrences+max(0,NEW.occurrences-COALESCE((SELECT counts.occurrences FROM cr_foreign_binding_classes counts
+ WHERE counts.target_crate_key=NEW.target_crate_key AND counts.target_module_path=NEW.target_module_path
+ AND counts.namespace=NEW.namespace AND counts.target_name=NEW.target_name AND counts.declaration_kind=NEW.declaration_kind),0)),
+ declaration_kind=CASE WHEN EXISTS(SELECT 1 FROM cr_foreign_binding_classes counts
+ WHERE counts.target_crate_key=NEW.target_crate_key AND counts.target_module_path=NEW.target_module_path
+ AND counts.namespace=NEW.namespace AND counts.target_name=NEW.target_name AND counts.declaration_kind<>NEW.declaration_kind)
+ THEN 'unknown' ELSE NEW.declaration_kind END
+ WHERE target_crate_key=NEW.target_crate_key AND target_module_path=NEW.target_module_path
+ AND namespace=NEW.namespace AND target_name=NEW.target_name;
+ INSERT INTO cr_foreign_binding_classes VALUES(NEW.target_crate_key,NEW.target_module_path,NEW.namespace,NEW.target_name,NEW.declaration_kind,NEW.occurrences)
+ ON CONFLICT DO UPDATE SET occurrences=max(occurrences,excluded.occurrences);
+ INSERT INTO cr_binding_targets
+ SELECT owner.owner,NEW.namespace,NEW.name,NEW.target_crate_key,NEW.target_module_path,NEW.target_name,
+ NULL,NULL,NEW.origin,NEW.visibility,NEW.restricted_module_path
+ FROM cr_binding_owners owner WHERE owner.crate_key=NEW.crate_key AND owner.module_path=NEW.module_path
+ AND owner.blob_id=0 AND owner.binder_scope=0
+ ON CONFLICT DO NOTHING;
+END;
 CREATE INDEX IF NOT EXISTS cr_binding_targets_name ON cr_binding_targets(owner,name,namespace);
 -- Uncertain endpoints remain in the canonical relation and in published
 -- evidence. They are never projected as exact exports or import bindings.
@@ -46,7 +108,7 @@ CREATE TEMP TABLE IF NOT EXISTS cr_binding_certain(
 -- module, or crosses a binding that is itself unproven, proves nothing (rustc
 -- E0659). UNPROVEN_PATHS_SQL lists those imports.
 -- For a named import, and for a binding that depends on one, the whole node is
--- unproven (UNPROVEN_SQL). A glob import expands to names the importing module
+-- unproven (UNPROVEN_SQL.as_str()). A glob import expands to names the importing module
 -- cannot know, so its endpoints are unproven one by one
 -- (UNPROVEN_GLOB_ENDPOINTS_SQL). Unproven endpoints keep their place in the
 -- canonical relation but are never projected as exact exports or bindings.
@@ -54,35 +116,6 @@ CREATE TEMP TABLE IF NOT EXISTS cr_binding_unproven_paths(
  blob_id INTEGER NOT NULL,import_ordinal INTEGER NOT NULL,module_path TEXT NOT NULL,
  PRIMARY KEY(blob_id,import_ordinal,module_path)) WITHOUT ROWID;
 CREATE TEMP TABLE IF NOT EXISTS cr_binding_unproven(node INTEGER PRIMARY KEY);
--- A foreign name form is unique only when its declaring unit publishes exactly
--- one declaration. Do not treat a legacy export representative as proof of
--- uniqueness. Own duplicate gaps below preserve alternatives that publication
--- would otherwise collapse.
-CREATE TEMP VIEW IF NOT EXISTS cr_binding_rankless_conflicts AS
- SELECT DISTINCT node.node FROM cr_binding_targets target
- CROSS JOIN cr_binding_nodes node ON node.owner=target.owner
- AND node.namespace=target.namespace AND node.name=target.name
- CROSS JOIN cr_identity identity
- WHERE target.target_crate_key<>identity.crate_key AND target.target_name<>'self'
- AND (SELECT COUNT(*) FROM rust_crate_binding_alternatives declaration
- JOIN rust_crate_binding_owners owner ON owner.owner_id=declaration.owner_id
- JOIN cr_foreign dependency ON dependency.topology_id=owner.topology_id
- WHERE dependency.crate_key=target.target_crate_key AND owner.kind='module'
- AND owner.module_path=target.target_module_path AND declaration.namespace=target.namespace
- AND declaration.name=target.target_name AND declaration.origin='declaration')<>1
- UNION
- -- Record own duplicates before publication chooses a representative for the
- -- legacy export table. Consumers must retain this conflict even when the
- -- rankless endpoint is identical along two import routes.
- SELECT node.node FROM cr_binding_nodes node
- CROSS JOIN cr_binding_owners owner ON owner.owner=node.owner
- CROSS JOIN cr_identity identity ON identity.crate_key=owner.crate_key
- -- Namespace-specific: stay on the primary key, not the gap probes' partial cr_exports_name index.
- JOIN cr_exports declaration INDEXED BY sqlite_autoindex_cr_exports_1 ON declaration.crate_key=owner.crate_key
- AND declaration.module_path=owner.module_path AND declaration.namespace=node.namespace
- AND declaration.name=node.name AND declaration.origin='declaration'
- WHERE owner.blob_id=0 AND owner.binder_scope=0
- GROUP BY node.node HAVING COUNT(*)>1;
 CREATE TEMP TABLE IF NOT EXISTS cr_binding_unproven_endpoints(
  node INTEGER NOT NULL,target_crate_key BLOB NOT NULL,target_module_path TEXT NOT NULL,target_name TEXT NOT NULL,
  PRIMARY KEY(node,target_crate_key,target_module_path,target_name)) WITHOUT ROWID;
@@ -91,7 +124,8 @@ CREATE TEMP VIEW IF NOT EXISTS cr_binding_unproven_imports AS
  FROM cr_binding_imports source
  CROSS JOIN cr_binding_destinations destination ON destination.blob_id=source.blob_id
  AND destination.import_ordinal=source.import_ordinal AND destination.module_path=source.module_path
- CROSS JOIN cr_binding_nodes node ON node.owner=destination.owner AND node.name=source.bound_name
+ CROSS JOIN cr_binding_nodes node INDEXED BY cr_binding_nodes_owner_name
+   ON node.owner=destination.owner AND node.name=source.bound_name
  WHERE source.is_glob=0 AND (EXISTS(SELECT 1 FROM cr_binding_unproven unproven WHERE unproven.node=node.node)
  OR EXISTS(SELECT 1 FROM cr_binding_unproven_endpoints bad WHERE bad.node=node.node));
 CREATE TEMP VIEW IF NOT EXISTS cr_binding_exact_targets AS
@@ -105,6 +139,13 @@ CREATE TEMP VIEW IF NOT EXISTS cr_binding_exact_targets AS
  AND bad.target_crate_key=target.target_crate_key AND bad.target_module_path=target.target_module_path
  AND bad.target_name=target.target_name);
 
+CREATE TEMP VIEW IF NOT EXISTS cr_binding_exact_declarations AS
+ SELECT target.* FROM cr_binding_exact_targets target
+ WHERE target.declaration_blob_id<>0 OR EXISTS(
+ SELECT 1 FROM cr_foreign_binding_endpoints symbol
+ WHERE symbol.target_crate_key=target.target_crate_key
+ AND symbol.target_module_path=target.target_module_path
+ AND symbol.namespace=target.namespace AND symbol.target_name=target.target_name);
 CREATE TEMP TABLE IF NOT EXISTS cr_binding_delta AS SELECT * FROM cr_binding_targets WHERE 0;
 CREATE UNIQUE INDEX IF NOT EXISTS cr_binding_delta_key ON cr_binding_delta(owner,namespace,name,target_crate_key,target_module_path,target_name);
 CREATE TEMP TABLE IF NOT EXISTS cr_binding_delta_next AS SELECT * FROM cr_binding_targets WHERE 0;
@@ -176,6 +217,10 @@ CREATE TEMP TABLE IF NOT EXISTS cr_binding_open_names(
  PRIMARY KEY(owner,namespace,name,reason,boundary,inventory)) WITHOUT ROWID;
 -- NULL namespace denotes an owner-wide opening. A binding inventory may
 -- instead open one namespace; feed those through existing open-name inputs.
+-- Foreign evidence is staged only by the witnessed BindingOpen capture.
+CREATE TEMP TABLE IF NOT EXISTS cr_binding_captured_openness(
+ owner INTEGER NOT NULL,subject_level TEXT,namespace TEXT,
+ UNIQUE(owner,subject_level,namespace));
 CREATE TEMP VIEW IF NOT EXISTS cr_binding_inventory_openness AS
 SELECT owner, CASE WHEN json_extract(evidence.value,'$.subject_level')='binding'
                    THEN NULLIF(json_extract(evidence.value,'$.namespace'),'') END AS namespace
@@ -184,15 +229,13 @@ FROM (
  FROM cr_binding_owners owner CROSS JOIN cr_identity identity ON identity.crate_key=owner.crate_key
  CROSS JOIN cr_gaps gap ON gap.subject=owner.module_path
  AND gap.gap_kind IN ('open_export_inventory','unknown_activation','unresolved_visibility')
- UNION ALL
- SELECT owner.owner,gap.detail
- FROM cr_binding_owners owner CROSS JOIN cr_foreign foreign_crate ON foreign_crate.crate_key=owner.crate_key
- CROSS JOIN rust_crate_gaps gap ON gap.topology_id=foreign_crate.topology_id AND gap.subject=owner.module_path
- AND gap.gap_kind IN ('open_export_inventory','unknown_activation','unresolved_visibility')
 ) AS inventory
 -- Match gap_evidence: a flat detail is one item, not an empty inventory.
 CROSS JOIN json_each(CASE WHEN json_type(inventory.detail,'$.evidence') IS NOT NULL
- THEN json_extract(inventory.detail,'$.evidence') ELSE json_array(json(inventory.detail)) END) evidence;
+ THEN json_extract(inventory.detail,'$.evidence') ELSE json_array(json(inventory.detail)) END) evidence
+UNION
+SELECT owner,CASE WHEN subject_level='binding' THEN namespace END
+FROM cr_binding_captured_openness;
 CREATE TEMP TABLE IF NOT EXISTS cr_binding_fallback(
  owner INTEGER NOT NULL, namespace TEXT NOT NULL, name TEXT NOT NULL,
  PRIMARY KEY(owner,namespace,name)) WITHOUT ROWID;
@@ -221,6 +264,8 @@ CREATE INDEX IF NOT EXISTS cr_binding_names_name ON cr_binding_names(owner,name)
 CREATE TEMP TABLE IF NOT EXISTS cr_binding_nodes(
  node INTEGER PRIMARY KEY,owner INTEGER NOT NULL,namespace TEXT NOT NULL,name TEXT NOT NULL,
  UNIQUE(owner,namespace,name));
+-- The unproven-imports view asks across namespaces for one destination name.
+CREATE INDEX IF NOT EXISTS cr_binding_nodes_owner_name ON cr_binding_nodes(owner,name);
 CREATE TEMP TABLE IF NOT EXISTS cr_binding_edges(
  source INTEGER NOT NULL,target INTEGER NOT NULL,negative INTEGER NOT NULL,propagates_ambiguity INTEGER NOT NULL,
  PRIMARY KEY(source,target,negative)) WITHOUT ROWID;
@@ -231,13 +276,22 @@ CREATE INDEX IF NOT EXISTS cr_binding_components_component
  ON cr_binding_components(component,node);
 CREATE INDEX IF NOT EXISTS cr_binding_paths_target ON cr_binding_paths(owner,blob_id,import_ordinal,module_path,position);
 CREATE INDEX IF NOT EXISTS cr_binding_imports_terminal ON cr_binding_imports(segments,imported_name,is_glob);
+-- Glob paths enumerate their owner. Named paths seek the exact destination
+-- name so one terminal path per declaration does not rescan the owner.
 CREATE TEMP TRIGGER IF NOT EXISTS cr_binding_new_path AFTER INSERT ON cr_binding_paths BEGIN
  INSERT INTO cr_binding_delta_next
  SELECT target.* FROM cr_binding_imports source
  CROSS JOIN cr_binding_targets target ON target.owner=NEW.owner
  WHERE source.blob_id=NEW.blob_id AND source.import_ordinal=NEW.import_ordinal
  AND source.module_path=NEW.module_path AND source.segments=NEW.position
- AND (source.is_glob=1 OR source.imported_name=target.name) ON CONFLICT(owner,namespace,name,target_crate_key,target_module_path,target_name)
+ AND source.is_glob=1
+ UNION ALL
+ SELECT target.* FROM cr_binding_imports source
+ CROSS JOIN cr_binding_targets target INDEXED BY cr_binding_targets_name
+   ON target.owner=NEW.owner AND target.name=source.imported_name
+ WHERE source.blob_id=NEW.blob_id AND source.import_ordinal=NEW.import_ordinal
+ AND source.module_path=NEW.module_path AND source.segments=NEW.position
+ AND source.is_glob<>1 ON CONFLICT(owner,namespace,name,target_crate_key,target_module_path,target_name)
  DO UPDATE SET declaration_blob_id=excluded.declaration_blob_id,declaration_site=excluded.declaration_site,
  origin=excluded.origin,visibility=excluded.visibility,restricted_module_path=excluded.restricted_module_path;
 END;
@@ -292,8 +346,16 @@ CREATE TEMP TRIGGER IF NOT EXISTS cr_binding_new_lookup AFTER INSERT ON cr_bindi
 END;
 CREATE TEMP TABLE IF NOT EXISTS cr_binding_path_delta AS SELECT * FROM cr_binding_paths WHERE 0;
 CREATE TEMP TABLE IF NOT EXISTS cr_binding_path_next AS SELECT * FROM cr_binding_paths WHERE 0;
+CREATE INDEX IF NOT EXISTS cr_binding_path_next_key ON cr_binding_path_next(blob_id,import_ordinal,module_path,position);
 CREATE TEMP TABLE IF NOT EXISTS cr_binding_name_delta AS SELECT * FROM cr_binding_names WHERE 0;
 CREATE TEMP TABLE IF NOT EXISTS cr_binding_name_next AS SELECT * FROM cr_binding_names WHERE 0;
+-- Foreign root-owner names and glob targets inserted since the last foreign
+-- binding demand refresh, so a refresh reads only what is new. Names and
+-- globs are only inserted while a binding attempt runs.
+CREATE TEMP TABLE IF NOT EXISTS cr_binding_demand_names(
+ owner INTEGER NOT NULL, namespace TEXT NOT NULL, name TEXT NOT NULL,
+ PRIMARY KEY(owner,namespace,name)) WITHOUT ROWID;
+CREATE TEMP TABLE IF NOT EXISTS cr_binding_demand_globs(owner INTEGER PRIMARY KEY);
 CREATE TEMP TABLE IF NOT EXISTS cr_binding_lookup_new AS SELECT * FROM cr_binding_lookups WHERE 0;
 CREATE INDEX IF NOT EXISTS cr_binding_name_delta_owner ON cr_binding_name_delta(owner,namespace,name);
 CREATE TEMP TRIGGER IF NOT EXISTS cr_binding_path_queued AFTER INSERT ON cr_binding_paths BEGIN
@@ -303,6 +365,14 @@ CREATE TEMP TRIGGER IF NOT EXISTS cr_binding_path_queued AFTER INSERT ON cr_bind
 END;
 CREATE TEMP TRIGGER IF NOT EXISTS cr_binding_name_queued AFTER INSERT ON cr_binding_names BEGIN
  INSERT INTO cr_binding_name_next VALUES(NEW.owner,NEW.namespace,NEW.name);
+ INSERT OR IGNORE INTO cr_binding_demand_names SELECT NEW.owner,NEW.namespace,NEW.name
+ WHERE EXISTS(SELECT 1 FROM cr_binding_owners o WHERE o.owner=NEW.owner AND o.blob_id=0 AND o.binder_scope=0
+  AND o.crate_key<>(SELECT crate_key FROM cr_identity));
+END;
+CREATE TEMP TRIGGER IF NOT EXISTS cr_binding_glob_demand_queued AFTER INSERT ON cr_binding_globs BEGIN
+ INSERT OR IGNORE INTO cr_binding_demand_globs SELECT NEW.target_owner
+ WHERE EXISTS(SELECT 1 FROM cr_binding_owners o WHERE o.owner=NEW.target_owner AND o.blob_id=0 AND o.binder_scope=0
+  AND o.crate_key<>(SELECT crate_key FROM cr_identity));
 END;
 CREATE TEMP TRIGGER IF NOT EXISTS cr_binding_lookup_queued AFTER INSERT ON cr_binding_lookups BEGIN
  INSERT OR IGNORE INTO cr_binding_path_dirty VALUES(NEW.blob_id,NEW.import_ordinal,NEW.module_path,NEW.position);
@@ -329,25 +399,69 @@ SELECT NEW.owner,namespace,name FROM cr_binding_targets target WHERE owner=NEW.t
 ) WHERE true ON CONFLICT DO NOTHING;
 END;
 CREATE INDEX IF NOT EXISTS cr_binding_lookups_name ON cr_binding_lookups(name,namespace,position);
+-- This owner is private to an extern declaration's RHS. Semantic payloads
+-- always name real crate roots; the empty owner path is never a target path.
+CREATE TEMP VIEW IF NOT EXISTS cr_binding_extern_inventory AS
+ SELECT inventory.extern_name,inventory.dependency_crate_key
+ FROM cr_extern_inventory inventory CROSS JOIN cr_identity identity
+ WHERE inventory.dependency_crate_key IS NOT NULL AND (
+ (inventory.extern_name='self' AND inventory.dependency_crate_key=identity.crate_key)
+ OR EXISTS(SELECT 1 FROM cr_foreign current
+ WHERE current.crate_key=inventory.dependency_crate_key AND current.topology_id=inventory.topology_id));
 CREATE TEMP VIEW IF NOT EXISTS cr_binding_prelude_reads(blob_id,import_ordinal,module_path,position,owner,namespace,name,target_crate_key,target_module_path,target_name,declaration_blob_id,declaration_site,origin,visibility,restricted_module_path) AS
  SELECT lookup.blob_id,lookup.import_ordinal,lookup.module_path,lookup.position,
  lookup.owner,'type',lookup.name,dependency.dependency_crate_key,'crate','self',0,0,'prelude','public',NULL
  FROM cr_dependencies dependency CROSS JOIN cr_binding_lookups lookup INDEXED BY cr_binding_lookups_name
  ON lookup.name=dependency.extern_name AND dependency.dependency_crate_key IS NOT NULL
+ CROSS JOIN cr_binding_imports source ON source.blob_id=lookup.blob_id
+ AND source.import_ordinal=lookup.import_ordinal AND source.module_path=lookup.module_path
+ AND source.is_extern_crate=0
  LEFT JOIN cr_binding_masks mask ON mask.owner=lookup.owner
  CROSS JOIN cr_binding_owners context ON context.owner=lookup.owner
  WHERE lookup.position=0 AND lookup.namespace='type'
- AND (context.parent_owner IS NULL OR (EXISTS(SELECT 1 FROM cr_binding_complete parent
- WHERE parent.owner=context.parent_owner AND parent.namespace='type' AND parent.name=lookup.name)
- AND NOT EXISTS(SELECT 1 FROM cr_binding_targets parent WHERE parent.owner=context.parent_owner
- AND parent.namespace='type' AND parent.name=lookup.name AND parent.origin IN ('declaration','reexport'))))
+ AND NOT (context.crate_key=(SELECT crate_key FROM cr_identity)
+ AND context.module_path='' AND context.blob_id=0 AND context.binder_scope=-1)
+ AND (context.parent_owner IS NULL OR NOT EXISTS(
+ WITH RECURSIVE ancestor(owner) AS (
+ SELECT context.parent_owner
+ UNION ALL
+ SELECT parent.parent_owner FROM ancestor
+ CROSS JOIN cr_binding_owners parent ON parent.owner=ancestor.owner
+ WHERE parent.parent_owner IS NOT NULL
+ )
+ SELECT 1 FROM ancestor
+ WHERE NOT EXISTS(SELECT 1 FROM cr_binding_complete parent
+ WHERE parent.owner=ancestor.owner AND parent.namespace='type' AND parent.name=lookup.name)
+ OR EXISTS(SELECT 1 FROM cr_binding_targets parent
+ WHERE parent.owner=ancestor.owner AND parent.namespace='type' AND parent.name=lookup.name
+ AND parent.origin IN ('declaration','reexport'))
+ OR EXISTS(SELECT 1 FROM cr_binding_imports blocker
+ WHERE blocker.owner=ancestor.owner AND blocker.bound_name=lookup.name AND blocker.is_glob=0
+ AND NOT EXISTS(SELECT 1 FROM cr_binding_import_releases_namespace absent
+ WHERE absent.blob_id=blocker.blob_id AND absent.import_ordinal=blocker.import_ordinal
+ AND absent.module_path=blocker.module_path AND absent.namespace='type'))
+ ))
  AND NOT EXISTS(SELECT 1 FROM cr_binding_targets strong WHERE strong.owner=lookup.owner
  AND strong.namespace='type' AND strong.name=lookup.name AND strong.origin IN ('declaration','reexport'))
  AND NOT EXISTS(SELECT 1 FROM cr_binding_imports blocker
  WHERE blocker.owner=COALESCE(mask.base_owner,lookup.owner) AND blocker.bound_name=lookup.name AND blocker.is_glob=0
  AND (mask.owner IS NULL OR blocker.blob_id<>mask.blob_id OR blocker.import_ordinal<>mask.import_ordinal OR blocker.module_path<>mask.module_path)
  AND NOT EXISTS(SELECT 1 FROM cr_binding_import_releases_namespace absent WHERE absent.blob_id=blocker.blob_id
- AND absent.import_ordinal=blocker.import_ordinal AND absent.module_path=blocker.module_path AND absent.namespace='type'));
+ AND absent.import_ordinal=blocker.import_ordinal AND absent.module_path=blocker.module_path AND absent.namespace='type'))
+ UNION ALL
+ SELECT lookup.blob_id,lookup.import_ordinal,lookup.module_path,lookup.position,
+ lookup.owner,'type',lookup.name,inventory.dependency_crate_key,'crate','self',0,0,'prelude','public',NULL
+ -- Bound the synthetic read to this crate's private owner before visiting
+ -- lookups; ordinary imports must not add work to this extern-only arm.
+ FROM cr_identity identity CROSS JOIN cr_binding_owners rhs
+ ON rhs.crate_key=identity.crate_key AND rhs.module_path='' AND rhs.blob_id=0
+ AND rhs.binder_scope=-1 AND rhs.parent_owner IS NULL
+ CROSS JOIN cr_binding_lookups lookup ON lookup.owner=rhs.owner
+ CROSS JOIN cr_binding_imports source ON source.blob_id=lookup.blob_id
+ AND source.import_ordinal=lookup.import_ordinal AND source.module_path=lookup.module_path
+ AND source.is_extern_crate=1
+ CROSS JOIN cr_binding_extern_inventory inventory ON inventory.extern_name=lookup.name
+ WHERE lookup.position=0 AND lookup.namespace='type';
 CREATE TEMP VIEW IF NOT EXISTS cr_binding_delta_reads AS
  SELECT lookup.blob_id,lookup.import_ordinal,lookup.module_path,lookup.position,target.*
  FROM cr_binding_delta target CROSS JOIN cr_binding_lookups lookup INDEXED BY cr_binding_lookups_target
@@ -382,6 +496,18 @@ CREATE TEMP VIEW IF NOT EXISTS cr_binding_carries AS
  WHERE accessible.visibility='public' OR (accessible.consumer_crate=accessible.provider_crate
  AND accessible.domain IS NOT NULL AND (accessible.consumer_module=accessible.domain
  OR substr(accessible.consumer_module,1,length(accessible.domain)+2)=accessible.domain || '::'));
+-- A point visibility probe supplies both owner keys and the endpoint key.
+-- Keep it separate from the union of lookup demands used to report gaps.
+CREATE TEMP VIEW IF NOT EXISTS cr_binding_target_access AS
+ SELECT consumer.owner AS consumer,target.*, CASE WHEN target.visibility='public' OR (consumer.crate_key=provider.crate_key AND
+ (consumer.module_path=CASE target.visibility WHEN 'private' THEN provider.module_path
+ WHEN 'crate' THEN 'crate' ELSE target.restricted_module_path END
+ OR substr(consumer.module_path,1,length(CASE target.visibility WHEN 'private' THEN provider.module_path
+ WHEN 'crate' THEN 'crate' ELSE target.restricted_module_path END)+2)=
+ CASE target.visibility WHEN 'private' THEN provider.module_path WHEN 'crate' THEN 'crate'
+ ELSE target.restricted_module_path END || '::')) THEN 1 ELSE 0 END AS accessible
+ FROM cr_binding_owners consumer CROSS JOIN cr_binding_targets target
+ CROSS JOIN cr_binding_owners provider ON provider.owner=target.owner;
 CREATE TEMP VIEW IF NOT EXISTS cr_binding_visibility_reads AS
  WITH reads(consumer,provider,namespace,name) AS (
  SELECT glob.owner,glob.target_owner,target.namespace,target.name
@@ -394,31 +520,24 @@ CREATE TEMP VIEW IF NOT EXISTS cr_binding_visibility_reads AS
  ON source.blob_id=lookup.blob_id AND source.import_ordinal=lookup.import_ordinal AND source.module_path=lookup.module_path
  )
  SELECT reads.*,target.target_crate_key,target.target_module_path,target.target_name,target.origin,
- target.visibility,target.restricted_module_path,
- CASE WHEN target.visibility='public' OR (consumer.crate_key=provider.crate_key AND
- (consumer.module_path=CASE target.visibility WHEN 'private' THEN provider.module_path
- WHEN 'crate' THEN 'crate' ELSE target.restricted_module_path END
- OR substr(consumer.module_path,1,length(CASE target.visibility WHEN 'private' THEN provider.module_path
- WHEN 'crate' THEN 'crate' ELSE target.restricted_module_path END)+2)=
- CASE target.visibility WHEN 'private' THEN provider.module_path WHEN 'crate' THEN 'crate'
- ELSE target.restricted_module_path END || '::')) THEN 1 ELSE 0 END AS accessible
- FROM reads CROSS JOIN cr_binding_targets target ON target.owner=reads.provider
- AND target.namespace=reads.namespace AND target.name=reads.name
- CROSS JOIN cr_binding_owners consumer ON consumer.owner=reads.consumer
- CROSS JOIN cr_binding_owners provider ON provider.owner=reads.provider;
+ target.visibility,target.restricted_module_path,target.accessible
+ FROM reads CROSS JOIN cr_binding_target_access target ON target.consumer=reads.consumer
+ AND target.owner=reads.provider AND target.namespace=reads.namespace AND target.name=reads.name;
 
 ";
 
 pub(super) const CLEAR_SQL: &str = "
 DELETE FROM cr_binding_absolute_sources; DELETE FROM cr_binding_unproven_paths; DELETE FROM cr_binding_unproven; DELETE FROM cr_binding_unproven_endpoints; DELETE FROM cr_binding_certain; DELETE FROM cr_binding_uncertain; DELETE FROM cr_binding_masks; DELETE FROM cr_binding_destinations; DELETE FROM cr_binding_lookups; DELETE FROM cr_binding_nodes; DELETE FROM cr_binding_edges; DELETE FROM cr_binding_delta; DELETE FROM cr_binding_delta_next; DELETE FROM cr_binding_segments; DELETE FROM cr_binding_route_sources; DELETE FROM cr_binding_targets; DELETE FROM cr_binding_names;
-DELETE FROM cr_binding_complete; DELETE FROM cr_binding_paths;
+DELETE FROM cr_foreign_binding_symbols; DELETE FROM cr_foreign_binding_endpoints; DELETE FROM cr_foreign_binding_classes; DELETE FROM cr_binding_complete; DELETE FROM cr_binding_paths;
 DELETE FROM cr_binding_path_complete; DELETE FROM cr_binding_import_complete;
-DELETE FROM cr_binding_open_names; DELETE FROM cr_binding_fallback; DELETE FROM cr_binding_globs; DELETE FROM cr_binding_components;
+DELETE FROM cr_binding_captured_openness; DELETE FROM cr_binding_open_names; DELETE FROM cr_binding_fallback; DELETE FROM cr_binding_globs; DELETE FROM cr_binding_components;
 DELETE FROM cr_binding_open_sources; DELETE FROM cr_binding_import_present; DELETE FROM cr_binding_imports; DELETE FROM cr_binding_owners;DELETE FROM cr_binding_path_delta;
 DELETE FROM cr_binding_path_next;
 DELETE FROM cr_binding_name_delta;
 DELETE FROM cr_binding_name_next;
 DELETE FROM cr_binding_lookup_new;
+DELETE FROM cr_binding_capture_demands;
+DELETE FROM cr_binding_demand_names; DELETE FROM cr_binding_demand_globs;
 DELETE FROM cr_binding_path_dirty; DELETE FROM cr_binding_path_work;
 DELETE FROM cr_binding_import_dirty; DELETE FROM cr_binding_import_work;
 ";
@@ -426,11 +545,13 @@ DELETE FROM cr_binding_import_dirty; DELETE FROM cr_binding_import_work;
 pub(super) const OWNERS_SQL: &str = "INSERT INTO cr_binding_owners(
  crate_key,module_path,blob_id,binder_scope)
  SELECT * FROM (
-SELECT crate_key,container_path,0,0 FROM cr_containers_all
+SELECT crate_key,container_path,0,0 FROM cr_containers_all WHERE container_path<>''
+ AND NOT EXISTS(SELECT 1 FROM cr_speculative_foreign seed WHERE seed.crate_key=cr_containers_all.crate_key)
  UNION SELECT crate_key,'crate',0,-1 FROM cr_identity
+ UNION SELECT crate_key,'',0,-1 FROM cr_identity
  UNION SELECT identity.crate_key,source.module_path,source.blob_id,source.binder_scope
  FROM cr_identity identity CROSS JOIN cr_source_imports source
- WHERE NOT EXISTS(SELECT 1 FROM cr_module_imports module
+ WHERE source.module_path<>'' AND NOT EXISTS(SELECT 1 FROM cr_module_imports module
  WHERE module.blob_id=source.blob_id AND module.import_ordinal=source.import_ordinal
  AND module.module_path=source.module_path)
 ) WHERE true ON CONFLICT DO NOTHING";
@@ -470,11 +591,12 @@ pub(super) const IMPORTS_SQL: &str = "INSERT INTO cr_binding_imports
  source.is_glob,source.bound_name,source.imported_name,cr_visibility(source.visibility),
  restriction.restricted_module_path,
  (SELECT COUNT(*) FROM source_rust_import_module_segments segment
- WHERE segment.blob_id=source.blob_id AND segment.import_ordinal=source.import_ordinal)
+ WHERE segment.blob_id=source.blob_id AND segment.import_ordinal=source.import_ordinal),source.is_extern_crate
  FROM cr_source_imports source
  CROSS JOIN cr_identity identity
  CROSS JOIN cr_binding_owners owner ON owner.crate_key=identity.crate_key
  AND owner.module_path=source.module_path
+ AND NOT (owner.module_path='' AND owner.blob_id=0 AND owner.binder_scope=-1)
  AND ((owner.blob_id=source.blob_id AND owner.binder_scope=source.binder_scope)
  OR (owner.blob_id=0 AND owner.binder_scope=0 AND EXISTS(
  SELECT 1 FROM cr_module_imports module WHERE module.blob_id=source.blob_id
@@ -488,7 +610,7 @@ SELECT owner.owner,exports.namespace,exports.name,exports.crate_key,exports.modu
  exports.declaration_blob_id,exports.declaration_site,'declaration',exports.visibility,exports.restricted_module_path
  FROM cr_exports exports CROSS JOIN cr_binding_owners owner
  ON owner.crate_key=exports.crate_key AND owner.module_path=exports.module_path
- AND owner.blob_id=0 AND owner.binder_scope=0 WHERE exports.origin='declaration'
+ AND owner.blob_id=0 AND owner.binder_scope=0 WHERE exports.origin='declaration' AND exports.crate_key=(SELECT crate_key FROM cr_identity)
 ) WHERE true ON CONFLICT DO NOTHING";
 
 // The root anchor is already lowered into the path's first local identity.
@@ -499,12 +621,6 @@ SELECT source.blob_id,source.import_ordinal,source.module_path
  FROM cr_source_imports source CROSS JOIN source_rust_import_targets syntax
  ON syntax.blob_id=source.blob_id AND syntax.ordinal=source.import_ordinal
  WHERE syntax.leading_absolute=1
- UNION ALL SELECT source.blob_id,-1-4*source.route_key,source.module_path
- FROM cr_root_sources source CROSS JOIN resolution_paths path
- ON path.blob_id=source.blob_id AND path.path=source.route_key
- CROSS JOIN resolution_semantic_catalog anchor ON anchor.blob_id=path.blob_id
- AND anchor.local_key=json_extract(path.end_fixed_key,'$[0][0]')
- WHERE anchor.identity_digest=?1
  UNION ALL SELECT source.blob_id,-2-4*source.relation_key,source.module_path
  FROM cr_impl_sources source CROSS JOIN source_rust_impl_items item
  ON item.blob_id=source.blob_id AND item.declaration_id=source.impl_declaration_id
@@ -520,7 +636,8 @@ SELECT source.blob_id,source.import_ordinal,source.module_path
 pub(super) const SEED_PATHS_SQL: &str = "INSERT INTO cr_binding_paths
  SELECT * FROM (
 SELECT source.blob_id,source.import_ordinal,source.module_path,0,
- CASE WHEN ?1<>'2015' AND EXISTS(SELECT 1 FROM cr_binding_absolute_sources absolute
+ CASE WHEN source.is_extern_crate=1 THEN inventory_rhs.owner
+ WHEN ?1<>'2015' AND EXISTS(SELECT 1 FROM cr_binding_absolute_sources absolute
  WHERE absolute.blob_id=source.blob_id AND absolute.import_ordinal=source.import_ordinal
  AND absolute.module_path=source.module_path) THEN extern_prelude.owner
  WHEN ?1='2015' AND (source.import_ordinal>=0 OR EXISTS(SELECT 1 FROM cr_binding_absolute_sources absolute
@@ -534,7 +651,43 @@ SELECT source.blob_id,source.import_ordinal,source.module_path,0,
  AND root.module_path='crate' AND root.blob_id=0 AND root.binder_scope=0
  CROSS JOIN cr_binding_owners extern_prelude ON extern_prelude.crate_key=identity.crate_key
  AND extern_prelude.module_path='crate' AND extern_prelude.blob_id=0 AND extern_prelude.binder_scope=-1
+ CROSS JOIN cr_binding_owners inventory_rhs ON inventory_rhs.crate_key=identity.crate_key
+ AND inventory_rhs.module_path='' AND inventory_rhs.blob_id=0 AND inventory_rhs.binder_scope=-1
+ AND inventory_rhs.parent_owner IS NULL
 ) WHERE true ON CONFLICT DO NOTHING";
+
+// Diagnostic sanity only: disjoint constructors and full consumer predicates
+// provide isolation in every build. These checks are not a soundness boundary.
+#[cfg(any(debug_assertions, test, feature = "test-support"))]
+const EXTERN_RHS_INVARIANTS_SQL: &str = "/* debug-only */ WITH rhs AS (
+ SELECT owner.owner FROM cr_binding_owners owner CROSS JOIN cr_identity identity
+ ON identity.crate_key=owner.crate_key WHERE owner.module_path=''
+ AND owner.blob_id=0 AND owner.binder_scope=-1 AND owner.parent_owner IS NULL
+) SELECT (SELECT COUNT(*) FROM rhs)<>1
+ OR EXISTS(SELECT 1 FROM cr_containers_all WHERE container_path='')
+ OR EXISTS(SELECT 1 FROM cr_binding_imports source JOIN rhs ON rhs.owner=source.owner)
+ OR EXISTS(SELECT 1 FROM cr_binding_destinations destination JOIN rhs ON rhs.owner=destination.owner)
+ OR EXISTS(SELECT 1 FROM cr_binding_masks mask JOIN rhs ON rhs.owner IN (mask.owner,mask.base_owner))
+ OR EXISTS(SELECT 1 FROM cr_binding_owners child JOIN rhs ON rhs.owner=child.parent_owner)
+ OR EXISTS(SELECT 1 FROM cr_binding_globs glob JOIN rhs ON rhs.owner IN (glob.owner,glob.target_owner))
+ OR EXISTS(SELECT 1 FROM cr_binding_targets target JOIN rhs ON rhs.owner=target.owner)
+ OR EXISTS(SELECT 1 FROM cr_binding_targets WHERE target_module_path='')
+ OR EXISTS(SELECT 1 FROM cr_routes WHERE target_module_path='')
+ OR EXISTS(SELECT 1 FROM cr_authority_owner_keys published JOIN rhs ON rhs.owner=published.owner)
+ OR EXISTS(SELECT 1 FROM cr_binding_paths path JOIN rhs ON rhs.owner=path.owner
+ JOIN cr_binding_imports source USING(blob_id,import_ordinal,module_path) WHERE source.is_extern_crate=0)";
+
+#[cfg(debug_assertions)]
+fn debug_assert_extern_rhs_isolated(conn: &Connection) -> Result<()> {
+    let violated: bool = conn
+        .prepare_cached(EXTERN_RHS_INVARIANTS_SQL)?
+        .query_row([], |row| row.get(0))?;
+    debug_assert!(
+        !violated,
+        "extern RHS owner escaped its private inventory context"
+    );
+    Ok(())
+}
 
 pub(super) const SEED_PATH_COMPLETE_SQL: &str = "INSERT INTO cr_binding_path_complete
  SELECT * FROM (
@@ -562,6 +715,32 @@ SELECT owner,namespace,name FROM cr_binding_delta
  UNION SELECT owner.parent_owner,name.namespace,name.name FROM cr_binding_name_delta name
  CROSS JOIN cr_binding_owners owner ON owner.owner=name.owner WHERE owner.parent_owner IS NOT NULL
 ) WHERE true ON CONFLICT DO NOTHING";
+
+// Foreign target insertion puts every root route in the target delta, which
+// also seeds cr_binding_names. Only a lookup of that exact namespace/name
+// consumes the foreign route. Glob edges already reach an active owner; ADMIT
+// copies their accessible, unshadowed endpoints to local targets.
+pub(super) const DEMANDED_TARGET_CRATES: &str = "SELECT target.target_crate_key
+ FROM cr_binding_targets target CROSS JOIN cr_binding_owners owner ON owner.owner=target.owner
+ CROSS JOIN cr_identity identity
+ WHERE target.target_crate_key<>identity.crate_key AND (
+ (owner.crate_key=identity.crate_key AND EXISTS(SELECT 1 FROM cr_binding_names name
+  WHERE name.owner=target.owner AND name.namespace=target.namespace AND name.name=target.name))
+ OR (owner.crate_key<>identity.crate_key AND target.visibility='public'
+  AND EXISTS(SELECT 1 FROM cr_binding_lookups lookup
+   WHERE lookup.owner=target.owner AND lookup.namespace=target.namespace AND lookup.name=target.name)))";
+
+static REACHED_SPECULATIVE_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "SELECT seed.crate_key FROM cr_speculative_foreign seed
+         WHERE seed.crate_key IN ({DEMANDED_TARGET_CRATES}) ORDER BY seed.crate_key"
+    )
+});
+
+const PROMOTE_OWNERS_SQL: &str =
+    "INSERT INTO cr_binding_owners(crate_key,module_path,blob_id,binder_scope)
+ SELECT crate_key,container_path,0,0 FROM cr_containers_all
+ WHERE crate_key=?1 AND container_path<>'' ON CONFLICT DO NOTHING";
 
 pub(super) const PATHS_SQL: &str = "INSERT INTO cr_binding_paths
  SELECT * FROM (
@@ -616,8 +795,15 @@ pub(super) const FALLBACK_REQUESTS_SQL: &str = "INSERT INTO cr_binding_fallback
  SELECT * FROM (
 SELECT owner.owner,done.namespace,done.name FROM cr_binding_owners owner
  CROSS JOIN cr_binding_complete done ON done.owner=owner.owner
+ LEFT JOIN cr_binding_masks mask ON mask.owner=owner.owner
  WHERE owner.parent_owner IS NOT NULL AND NOT EXISTS(SELECT 1 FROM cr_binding_targets local
  WHERE local.owner=owner.owner AND local.namespace=done.namespace AND local.name=done.name)
+ AND NOT EXISTS(SELECT 1 FROM cr_binding_imports named
+ WHERE named.owner=COALESCE(mask.base_owner,owner.owner) AND named.is_glob=0 AND named.bound_name=done.name
+ AND (mask.owner IS NULL OR named.blob_id<>mask.blob_id OR named.import_ordinal<>mask.import_ordinal OR named.module_path<>mask.module_path)
+ AND NOT EXISTS(SELECT 1 FROM cr_binding_import_releases_namespace absent
+ WHERE absent.blob_id=named.blob_id AND absent.import_ordinal=named.import_ordinal
+ AND absent.module_path=named.module_path AND absent.namespace=done.namespace))
 ) WHERE true ON CONFLICT DO NOTHING";
 
 pub(super) const FALLBACK_SQL: &str = "INSERT INTO cr_binding_targets
@@ -631,11 +817,10 @@ SELECT owner.owner,target.namespace,target.name,target.target_crate_key,target.t
 pub(super) const EDGES_SQL: &str = "SELECT node.node,edge.target,COALESCE(edge.negative,0) FROM cr_binding_nodes node LEFT JOIN cr_binding_edges edge ON edge.source=node.node ORDER BY node.node,edge.target";
 
 pub(super) fn components(conn: &Connection) -> Result<()> {
-    conn.prepare_cached(NODES_SQL)?.execute([])?;
-    conn.prepare_cached(CLEAR_EDGES_SQL)?.execute([])?;
-    conn.prepare_cached(DEPENDENCIES_SQL)?.execute([])?;
-    let rows = conn
-        .prepare_cached(EDGES_SQL)?
+    super::topology_statement(conn, NODES_SQL)?.execute([])?;
+    super::topology_statement(conn, CLEAR_EDGES_SQL)?.execute([])?;
+    super::topology_statement(conn, DEPENDENCIES_SQL)?.execute([])?;
+    let rows = super::topology_statement(conn, EDGES_SQL)?
         .query_map([], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -668,8 +853,8 @@ pub(super) fn components(conn: &Connection) -> Result<()> {
     )
     .expect("uncancelled unbounded import component query completes")
     .components;
-    conn.prepare_cached(CLEAR_COMPONENTS_SQL)?.execute([])?;
-    let mut insert = conn.prepare_cached(INSERT_COMPONENT_SQL)?;
+    super::topology_statement(conn, CLEAR_COMPONENTS_SQL)?.execute([])?;
+    let mut insert = super::topology_statement(conn, INSERT_COMPONENT_SQL)?;
     for (component, members) in components.iter().enumerate() {
         for &member in members {
             insert.execute(params![ids[member], component as i64])?;
@@ -681,11 +866,16 @@ pub(super) fn components(conn: &Connection) -> Result<()> {
 // Drain snapshots separately: a newly completed prefix can settle an import
 // in this pass, while its next prefix must wait until the next path pass.
 // Notifications raised while stepping a completion statement stay queued.
+// Paths promoted from cr_binding_path_next into cr_binding_path_delta at the
+// start of the pass are also included directly so completion retries once
+// LOOKUPS_SQL has materialized their lookups, without adding extra SQL statements.
 pub(super) const ADVANCE_PATH_COMPLETION_SQL: &str = "DELETE FROM cr_binding_path_work;
-INSERT INTO cr_binding_path_work SELECT * FROM cr_binding_path_dirty;
+INSERT INTO cr_binding_path_work SELECT blob_id,import_ordinal,module_path,position FROM cr_binding_path_dirty
+ UNION SELECT blob_id,import_ordinal,module_path,position FROM cr_binding_path_delta;
 DELETE FROM cr_binding_path_dirty;";
 pub(super) const ADVANCE_IMPORT_COMPLETION_SQL: &str = "DELETE FROM cr_binding_import_work;
-INSERT INTO cr_binding_import_work SELECT * FROM cr_binding_import_dirty;
+INSERT INTO cr_binding_import_work SELECT blob_id,import_ordinal,module_path FROM cr_binding_import_dirty
+ UNION SELECT blob_id,import_ordinal,module_path FROM cr_binding_path_delta;
 DELETE FROM cr_binding_import_dirty;";
 pub(super) const PATH_COMPLETE_SQL: &str = "INSERT INTO cr_binding_path_complete
  SELECT * FROM (
@@ -697,6 +887,8 @@ SELECT done.blob_id,done.import_ordinal,done.module_path,done.position+1
  ON segment.blob_id=done.blob_id AND segment.import_ordinal=done.import_ordinal AND segment.ordinal=done.position
  WHERE NOT EXISTS(SELECT 1 FROM cr_binding_path_complete next WHERE next.blob_id=done.blob_id
  AND next.import_ordinal=done.import_ordinal AND next.module_path=done.module_path AND next.position=done.position+1)
+ AND NOT EXISTS(SELECT 1 FROM cr_binding_path_next pending WHERE pending.blob_id=done.blob_id
+ AND pending.import_ordinal=done.import_ordinal AND pending.module_path=done.module_path AND pending.position=done.position)
  AND NOT EXISTS(SELECT 1 FROM cr_binding_lookups lookup WHERE lookup.blob_id=done.blob_id
  AND lookup.import_ordinal=done.import_ordinal AND lookup.module_path=done.module_path AND lookup.position=done.position
  AND NOT EXISTS(SELECT 1 FROM cr_binding_complete target WHERE target.owner=lookup.owner
@@ -717,11 +909,14 @@ SELECT source.blob_id,source.import_ordinal,source.module_path,namespace.value
  AND settled.import_ordinal=source.import_ordinal AND settled.module_path=source.module_path AND settled.namespace=namespace.value)
  AND NOT EXISTS(SELECT 1 FROM cr_binding_open_sources opened WHERE opened.blob_id=source.blob_id
  AND opened.import_ordinal=source.import_ordinal AND opened.module_path=source.module_path AND opened.namespace=namespace.value)
- AND (source.is_glob=1 OR NOT EXISTS(SELECT 1 FROM cr_binding_lookups lookup
+ AND (source.is_glob=1 OR (
+ NOT EXISTS(SELECT 1 FROM cr_binding_path_next pending WHERE pending.blob_id=source.blob_id
+ AND pending.import_ordinal=source.import_ordinal AND pending.module_path=source.module_path AND pending.position=source.segments)
+ AND NOT EXISTS(SELECT 1 FROM cr_binding_lookups lookup
  WHERE lookup.blob_id=source.blob_id AND lookup.import_ordinal=source.import_ordinal
  AND lookup.module_path=source.module_path AND lookup.position=source.segments AND lookup.namespace=namespace.value
  AND NOT EXISTS(SELECT 1 FROM cr_binding_complete target WHERE target.owner=lookup.owner
- AND target.namespace=lookup.namespace AND target.name=lookup.name)))
+ AND target.namespace=lookup.namespace AND target.name=lookup.name))))
  ORDER BY source.segments,source.imported_name,source.is_glob,source.blob_id,source.import_ordinal,source.module_path,namespace.key
 ) WHERE true ON CONFLICT DO NOTHING";
 
@@ -779,63 +974,49 @@ SELECT owner.owner,'type','self',owner.crate_key,owner.module_path,'self',0,0,'d
 ) WHERE true ON CONFLICT DO NOTHING";
 
 pub(super) const OPEN_SQL: &str = "UPDATE cr_binding_owners AS owner SET open=1
- WHERE owner.crate_key=(SELECT crate_key FROM cr_identity)
- AND EXISTS(SELECT 1 FROM cr_binding_inventory_openness opened
+ WHERE EXISTS(SELECT 1 FROM cr_binding_inventory_openness opened
  WHERE opened.owner=owner.owner AND opened.namespace IS NULL)";
 
-pub(super) const FOREIGN_SQL: &str = "INSERT INTO cr_binding_targets
- SELECT * FROM (
-SELECT owner.owner,export.namespace,export.name,export.target_crate_key,export.target_module_path,export.target_name,
- export.declaration_blob_id,export.declaration_site,export.origin,export.visibility,export.restricted_module_path
- FROM cr_binding_owners owner CROSS JOIN cr_foreign foreign_crate ON foreign_crate.crate_key=owner.crate_key
- CROSS JOIN rust_crate_exports export ON export.topology_id=foreign_crate.topology_id
- AND export.module_path=owner.module_path AND export.visibility='public'
- WHERE owner.blob_id=0 AND owner.binder_scope=0 AND (
- EXISTS(SELECT 1 FROM cr_binding_names demand WHERE demand.owner=owner.owner
- AND demand.namespace=export.namespace AND demand.name=export.name)
- OR EXISTS(SELECT 1 FROM cr_binding_globs glob WHERE glob.target_owner=owner.owner))
-) WHERE true ON CONFLICT DO NOTHING";
-
+pub(super) static FOREIGN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    super::captured_statement_sql(
+        super::foreign_capture::Reader::BindingForeign,
+        include_str!("rust_crate_captured_binding_foreign_writer.sql"),
+    )
+});
 // Conflict evidence preserves private members too: a consumer needs the whole
 // group to decide whether its effective visibility is known from these facts.
 // Owners and foreign gaps are fixed, so each queued name needs one read.
-pub(super) const FOREIGN_CONFLICT_SQL: &str = "INSERT INTO cr_binding_targets
- SELECT * FROM (
-SELECT owner.owner,json_extract(evidence.value,'$.namespace'),node.name,
- unhex(json_extract(target.value,'$.crate')),json_extract(target.value,'$.module'),json_extract(target.value,'$.name'),
- COALESCE(declared.declaration_blob_id,0),COALESCE(declared.declaration_site,0),
- COALESCE(json_extract(target.value,'$.binding.binding_origin'),json_extract(target.value,'$.binding.origin')),json_extract(target.value,'$.binding.visibility'),
- json_extract(target.value,'$.binding.restriction')
- FROM cr_binding_name_delta node CROSS JOIN cr_binding_owners owner ON owner.owner=node.owner
- CROSS JOIN cr_foreign foreign_crate ON foreign_crate.crate_key=owner.crate_key
- CROSS JOIN rust_crate_gaps gap ON gap.topology_id=foreign_crate.topology_id
- AND gap.gap_kind='open_export_inventory' AND gap.subject=owner.module_path || '::' || node.name
- CROSS JOIN json_each(gap.detail,'$.evidence') evidence
- CROSS JOIN json_each(evidence.value,'$.targets') target
- LEFT JOIN cr_foreign declaring_unit ON declaring_unit.crate_key=unhex(json_extract(target.value,'$.crate'))
- LEFT JOIN rust_crate_exports declared ON declared.topology_id=declaring_unit.topology_id
- AND declared.module_path=json_extract(target.value,'$.module')
- AND declared.namespace=json_extract(evidence.value,'$.namespace')
- AND declared.name=json_extract(target.value,'$.name') AND declared.origin='declaration'
- WHERE json_extract(evidence.value,'$.reason')='InconsistentPrecedence'
- AND json_extract(evidence.value,'$.namespace')=node.namespace
- AND json_extract(evidence.value,'$.member_blob')=0
- AND json_extract(evidence.value,'$.binder_scope')=0
- AND json_extract(target.value,'$.binding.visibility') IS NOT NULL
-) WHERE true ON CONFLICT DO NOTHING";
-
-pub(super) const FOREIGN_OPEN_SQL: &str = "UPDATE cr_binding_owners AS owner SET open=1
- WHERE EXISTS(SELECT 1 FROM cr_foreign foreign_crate WHERE foreign_crate.crate_key=owner.crate_key)
- AND EXISTS(SELECT 1 FROM cr_binding_inventory_openness opened
- WHERE opened.owner=owner.owner AND opened.namespace IS NULL)";
-
-pub(super) const EXPORTS_SQL: &str = "INSERT INTO cr_exports
+pub(super) static FOREIGN_CONFLICT_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| {
+        super::captured_statement_sql(
+            super::foreign_capture::Reader::ForeignConflict,
+            include_str!("rust_crate_captured_foreign_conflict_writer.sql"),
+        )
+    });
+pub(super) static FOREIGN_OPEN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    super::captured_statement_sql(
+        super::foreign_capture::Reader::BindingOpen,
+        include_str!("rust_crate_captured_binding_open_writer.sql"),
+    )
+});
+pub(super) const EXPORTS_SQL: &str = "INSERT INTO cr_exports(crate_key,module_path,namespace,name,origin,visibility,restricted_module_path,declaration_blob_id,declaration_site,target_form,target_unit_key,target_module_path,target_kind,target_name,target_origin,occurrences)
  SELECT * FROM (
 SELECT owner.crate_key,owner.module_path,target.namespace,target.name,target.origin,
- target.visibility,target.restricted_module_path,target.declaration_blob_id,target.declaration_site
- FROM cr_binding_exact_targets target CROSS JOIN cr_binding_owners owner ON owner.owner=target.owner
+ target.visibility,target.restricted_module_path,
+ CASE WHEN target.target_crate_key=identity.crate_key THEN target.declaration_blob_id END,
+ CASE WHEN target.target_crate_key=identity.crate_key THEN target.declaration_site END,
+ CASE WHEN target.target_crate_key=identity.crate_key THEN 'local_site' ELSE 'foreign' END,
+ CASE WHEN target.target_crate_key<>identity.crate_key THEN target.target_crate_key END,
+ CASE WHEN target.target_crate_key<>identity.crate_key THEN target.target_module_path END,
+ CASE WHEN target.target_crate_key<>identity.crate_key THEN 'declaration' END,
+ CASE WHEN target.target_crate_key<>identity.crate_key THEN target.target_name END,
+ CASE WHEN target.target_crate_key<>identity.crate_key THEN 'declaration' END,
+ COALESCE((SELECT symbol.occurrences FROM cr_foreign_binding_endpoints symbol
+ WHERE symbol.target_crate_key=target.target_crate_key AND symbol.target_module_path=target.target_module_path
+ AND symbol.namespace=target.namespace AND symbol.target_name=target.target_name),1)
+ FROM cr_binding_exact_declarations target CROSS JOIN cr_binding_owners owner ON owner.owner=target.owner
  CROSS JOIN cr_identity identity ON identity.crate_key=owner.crate_key
- WHERE owner.blob_id=0 AND owner.binder_scope=0 AND target.declaration_blob_id<>0
+ WHERE owner.blob_id=0 AND owner.binder_scope=0
  AND (target.origin='declaration' OR target.visibility<>'private')
 ) WHERE true ON CONFLICT DO NOTHING";
 
@@ -844,7 +1025,8 @@ pub(super) const ROUTES_SQL: &str = "INSERT OR IGNORE INTO cr_routes
  FROM cr_binding_imports source CROSS JOIN cr_binding_paths path
  ON path.blob_id=source.blob_id AND path.import_ordinal=source.import_ordinal
  AND path.module_path=source.module_path AND path.position=source.segments
- CROSS JOIN cr_binding_owners owner ON owner.owner=path.owner WHERE source.import_ordinal>=0
+ CROSS JOIN cr_binding_owners owner ON owner.owner=path.owner
+ WHERE source.import_ordinal>=0 AND source.is_extern_crate=0 AND owner.module_path<>''
  AND NOT (source.is_glob=1 AND EXISTS(SELECT 1 FROM cr_binding_unproven_paths hop
  WHERE hop.blob_id=source.blob_id AND hop.import_ordinal=source.import_ordinal AND hop.module_path=source.module_path))";
 
@@ -853,7 +1035,7 @@ pub(super) const ROUTES_SQL: &str = "INSERT OR IGNORE INTO cr_routes
 // unproven endpoint): no endpoint of the import is proven, the same rule the
 // summary walk applies. Ambiguity of the leaf name needs no such test, because
 // its competing endpoints are already a conflict group with their own gap.
-// This predicate, UNPROVEN_SQL and UNPROVEN_GLOB_ENDPOINTS_SQL feed one
+// This predicate, UNPROVEN_SQL.as_str() and UNPROVEN_GLOB_ENDPOINTS_SQL feed one
 // another, so derive runs them until none adds a row.
 pub(super) const UNPROVEN_PATHS_SQL: &str = "INSERT INTO cr_binding_unproven_paths
  SELECT * FROM (
@@ -873,23 +1055,12 @@ SELECT DISTINCT lookup.blob_id,lookup.import_ordinal,lookup.module_path
 
 // The dependency edges that carry ambiguity also carry this unproof to the
 // bindings that read the import.
-pub(super) const UNPROVEN_SQL: &str = "INSERT OR IGNORE INTO cr_binding_unproven
- WITH RECURSIVE unproven(node) AS (
- SELECT node FROM cr_binding_rankless_conflicts
- UNION SELECT node.node FROM cr_binding_unproven_paths hop
- CROSS JOIN cr_binding_imports source ON source.blob_id=hop.blob_id
- AND source.import_ordinal=hop.import_ordinal AND source.module_path=hop.module_path
- CROSS JOIN cr_binding_destinations destination ON destination.blob_id=source.blob_id
- AND destination.import_ordinal=source.import_ordinal AND destination.module_path=source.module_path
- CROSS JOIN cr_binding_nodes node ON node.owner=destination.owner AND node.name=source.bound_name
- WHERE source.is_glob=0
- UNION
- SELECT edge.source FROM unproven CROSS JOIN cr_binding_edges edge INDEXED BY cr_binding_edges_target
- ON edge.target=unproven.node AND edge.negative=0 AND edge.propagates_ambiguity=1
- ) SELECT unproven.node FROM unproven CROSS JOIN cr_binding_nodes key ON key.node=unproven.node
- WHERE NOT EXISTS(SELECT 1 FROM cr_binding_targets own WHERE own.owner=key.owner
- AND own.namespace=key.namespace AND own.name=key.name AND own.origin='declaration')";
-
+pub(super) static UNPROVEN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    super::captured_statement_sql(
+        super::foreign_capture::Reader::Unproven,
+        include_str!("rust_crate_captured_unproven_writer.sql"),
+    )
+});
 // A glob edge is sound when some glob import of the same destination reaches
 // the same provider without an unproven path. A glob endpoint is unproven when
 // only unsound edges supply it. The edges that carry ambiguity then carry the
@@ -950,12 +1121,18 @@ WITH edges AS MATERIALIZED (
 // The importing module cannot know which names an ambiguous glob brings, so
 // its inventory is open. The reason is not a binding-level one: a reader sees
 // an incomplete crate context, not a proved absence.
-pub(super) const UNPROVEN_GLOB_GAPS_SQL: &str = "INSERT INTO cr_gaps
+pub(super) const UNPROVEN_GLOB_GAPS_SQL: &str = "INSERT INTO cr_gaps(
+ gap_kind,subject,detail,inventory_owner_module,inventory_source_module,inventory_source_path,inventory_extra)
  SELECT 'open_export_inventory',source.module_path,
  json_object('subject_level','module','member_blob',source.blob_id,'import_ordinal',source.import_ordinal,
- 'reason','AmbiguousGlobSource')
+ 'reason','AmbiguousGlobSource'),source.module_path,source.module_path,placed.rel_path,
+ row_number() OVER (
+   PARTITION BY hop.blob_id,hop.import_ordinal,hop.module_path ORDER BY placed.rel_path
+ )>1
  FROM cr_binding_unproven_paths hop CROSS JOIN cr_binding_imports source ON source.blob_id=hop.blob_id
  AND source.import_ordinal=hop.import_ordinal AND source.module_path=hop.module_path
+ LEFT JOIN cr_member_imports placed ON placed.blob_id=source.blob_id
+ AND placed.import_ordinal=source.import_ordinal AND placed.module_path=source.module_path
  WHERE source.is_glob=1";
 
 // A partially accessible glob conflict has no fact-defined export visibility.
@@ -963,38 +1140,12 @@ pub(super) const UNPROVEN_GLOB_GAPS_SQL: &str = "INSERT INTO cr_gaps
 // order or withdrawing endpoints. Completeness and binding-flow dependencies
 // both retain the uncertainty; only actual endpoints are excluded from exact
 // publication, so an independent visible binding remains available.
-pub(super) const UNCERTAIN_SQL: &str = "INSERT INTO cr_binding_uncertain
- SELECT * FROM (
-WITH RECURSIVE partial AS MATERIALIZED (
- SELECT consumer,provider,namespace,name FROM cr_binding_visibility_reads
- GROUP BY consumer,provider,namespace,name HAVING MIN(accessible)=0 AND MAX(accessible)=1
- AND MIN(origin)='glob_reexport' AND MAX(origin)='glob_reexport'
- ), affected(node,target_crate_key,target_module_path,target_name) AS (
- SELECT node.node,target.target_crate_key,target.target_module_path,target.target_name
- FROM partial CROSS JOIN cr_binding_nodes provider ON provider.owner=partial.provider
- AND provider.namespace=partial.namespace AND provider.name=partial.name
- CROSS JOIN cr_binding_edges edge INDEXED BY cr_binding_edges_target
- ON edge.target=provider.node AND edge.negative=0 AND edge.propagates_ambiguity=1
- CROSS JOIN cr_binding_nodes node ON node.node=edge.source AND node.owner=partial.consumer
- CROSS JOIN cr_binding_targets target ON target.owner=partial.provider
- AND target.namespace=partial.namespace AND target.name=partial.name
- UNION
- SELECT node.node,unhex(json_extract(target.value,'$.crate')),json_extract(target.value,'$.module'),json_extract(target.value,'$.name')
- FROM cr_binding_nodes node CROSS JOIN cr_binding_owners owner ON owner.owner=node.owner
- CROSS JOIN cr_foreign foreign_crate ON foreign_crate.crate_key=owner.crate_key
- CROSS JOIN rust_crate_gaps gap ON gap.topology_id=foreign_crate.topology_id
- AND gap.gap_kind='open_export_inventory' AND gap.subject=owner.module_path || '::' || node.name
- CROSS JOIN json_each(gap.detail,'$.evidence') evidence CROSS JOIN json_each(evidence.value,'$.targets') target
- WHERE json_extract(evidence.value,'$.reason')='UnsupportedGlobConflictVisibility'
- AND json_extract(evidence.value,'$.namespace')=node.namespace
- AND json_extract(evidence.value,'$.member_blob')=0 AND json_extract(evidence.value,'$.binder_scope')=0
- UNION
- SELECT edge.source,affected.target_crate_key,affected.target_module_path,affected.target_name
- FROM affected CROSS JOIN cr_binding_edges edge INDEXED BY cr_binding_edges_target ON edge.target=affected.node
- WHERE edge.negative=1 OR edge.propagates_ambiguity=1
- ) SELECT * FROM affected
-) WHERE true ON CONFLICT DO NOTHING";
-
+pub(super) static UNCERTAIN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    super::captured_statement_sql(
+        super::foreign_capture::Reader::Uncertain,
+        include_str!("rust_crate_captured_uncertain_writer.sql"),
+    )
+});
 // An endpoint can have both an uncertain source and an independent exact
 // witness. Keep that witness even when endpoint deduplication merged the rows.
 // This finite positive proof closure runs once, after the canonical fixed
@@ -1026,7 +1177,7 @@ WITH RECURSIVE partial AS MATERIALIZED (
  ) SELECT * FROM proof
 ) WHERE true ON CONFLICT DO NOTHING";
 
-pub(super) const MIXED_VISIBILITY_SQL: &str = "INSERT INTO cr_gaps
+pub(super) const MIXED_VISIBILITY_SQL: &str = "INSERT INTO cr_gaps(gap_kind,subject,detail,inventory_owner_module)
  SELECT 'open_export_inventory',owner.module_path || '::' || node.name,
  json_object('subject_level','binding','reason','UnsupportedGlobConflictVisibility','namespace',node.namespace,
  'member_blob',owner.blob_id,'binder_scope',owner.binder_scope,
@@ -1036,9 +1187,10 @@ pub(super) const MIXED_VISIBILITY_SQL: &str = "INSERT INTO cr_gaps
  ORDER BY proof.target_crate_key,proof.target_module_path,proof.target_name)
  FROM cr_binding_certain proof WHERE proof.node=node.node)),
  'targets',json_group_array(json_object('crate',hex(uncertain.target_crate_key),'module',uncertain.target_module_path,'name',uncertain.target_name)
- ORDER BY uncertain.target_crate_key,uncertain.target_module_path,uncertain.target_name))
+ ORDER BY uncertain.target_crate_key,uncertain.target_module_path,uncertain.target_name)),
+ owner.module_path
  FROM cr_binding_uncertain uncertain CROSS JOIN cr_binding_nodes node ON node.node=uncertain.node
- CROSS JOIN cr_binding_owners owner ON owner.owner=node.owner
+ CROSS JOIN cr_binding_publication_owners owner ON owner.owner=node.owner
  CROSS JOIN cr_identity identity ON identity.crate_key=owner.crate_key
  WHERE node.name<>'self' AND NOT EXISTS(SELECT 1 FROM cr_binding_masks mask WHERE mask.owner=node.owner)
  GROUP BY node.node";
@@ -1049,122 +1201,21 @@ pub(super) const MIXED_VISIBILITY_SQL: &str = "INSERT INTO cr_gaps
 // definite absence. Propagated importers keep the evidence they already get
 // from the module and foreign gap paths; seeding them all would also make a
 // private glob conflict's non-exported name ambiguous to unrelated readers.
-pub(super) const AMBIGUITY_SQL: &str = "INSERT INTO cr_gaps
- WITH RECURSIVE choices AS MATERIALIZED (
- SELECT owner,namespace,name,target_crate_key,target_module_path,target_name FROM cr_binding_exact_targets
- UNION SELECT owner,namespace,name,target_crate_key,target_module_path,target_name FROM cr_binding_prelude_reads
- UNION SELECT target.owner,target.namespace,target.name,target.target_crate_key,target.target_module_path,target.target_name
- FROM cr_binding_targets target JOIN cr_binding_nodes node ON node.owner=target.owner
- AND node.namespace=target.namespace AND node.name=target.name
- JOIN cr_binding_rankless_conflicts conflict ON conflict.node=node.node
- ), affected(node) AS (
- SELECT node FROM cr_binding_rankless_conflicts
- UNION SELECT node.node FROM choices target CROSS JOIN cr_binding_nodes node
- ON node.owner=target.owner AND node.namespace=target.namespace AND node.name=target.name
- GROUP BY node.node HAVING COUNT(*)>1
- UNION SELECT node.node FROM cr_binding_unproven_paths hop
- CROSS JOIN cr_binding_imports source ON source.blob_id=hop.blob_id
- AND source.import_ordinal=hop.import_ordinal AND source.module_path=hop.module_path
- CROSS JOIN cr_binding_destinations destination ON destination.blob_id=source.blob_id
- AND destination.import_ordinal=source.import_ordinal AND destination.module_path=source.module_path
- CROSS JOIN cr_binding_nodes node ON node.owner=destination.owner AND node.name=source.bound_name
- WHERE source.is_glob=0
- UNION SELECT node.node FROM cr_binding_nodes node
- CROSS JOIN cr_binding_owners owner ON owner.owner=node.owner
- CROSS JOIN cr_foreign foreign_crate ON foreign_crate.crate_key=owner.crate_key
- CROSS JOIN rust_crate_gaps gap ON gap.topology_id=foreign_crate.topology_id
- AND gap.gap_kind='open_export_inventory' AND gap.subject=owner.module_path || '::' || node.name
- CROSS JOIN json_each(gap.detail,'$.evidence') evidence
- WHERE json_extract(evidence.value,'$.reason')='InconsistentPrecedence'
- AND (json_extract(evidence.value,'$.namespace') IS NULL OR json_extract(evidence.value,'$.namespace')=node.namespace)
- AND (json_extract(evidence.value,'$.binder_scope') IS NULL OR json_extract(evidence.value,'$.member_blob')=0)
- UNION SELECT edge.source FROM affected CROSS JOIN cr_binding_edges edge INDEXED BY cr_binding_edges_target
- ON edge.target=affected.node AND edge.negative=0 AND edge.propagates_ambiguity=1
- )
- SELECT 'open_export_inventory',owner.module_path || '::' || node.name,
- json_object('subject_level','binding','reason','InconsistentPrecedence','namespace',node.namespace,
- 'member_blob',owner.blob_id,'binder_scope',owner.binder_scope,
- 'dependency_ambiguity',json(CASE WHEN (SELECT COUNT(*) FROM choices target
- WHERE target.owner=node.owner AND target.namespace=node.namespace AND target.name=node.name)<2 THEN 'true' ELSE 'false' END),
- 'targets',json((SELECT json_group_array(json_object('crate',hex(target.target_crate_key),'module',target.target_module_path,'name',target.target_name,
- 'binding',json((SELECT CASE WHEN witness.target_crate_key=identity.crate_key THEN
- json_object('origin',witness.origin,'visibility',witness.visibility,
- 'restriction',witness.restricted_module_path,'blob',witness.declaration_blob_id,'site',witness.declaration_site)
- ELSE json_object('unit_key',hex(witness.target_crate_key),'module_path',witness.target_module_path,
- 'kind',CASE WHEN witness.declaration_blob_id<>0 THEN 'declaration'
- WHEN EXISTS(SELECT 1 FROM cr_foreign declaring_unit
- JOIN rust_crate_macro_items generated ON generated.topology_id=declaring_unit.topology_id
- WHERE declaring_unit.crate_key=witness.target_crate_key
- AND generated.module_path=witness.target_module_path AND generated.namespace=witness.namespace
- AND generated.name=witness.target_name) THEN 'generated' ELSE 'module' END,
- 'namespace',witness.namespace,'name',witness.target_name,'origin','declaration',
- 'binding_origin',witness.origin,'visibility',witness.visibility,'restriction',witness.restricted_module_path) END
- FROM cr_binding_targets witness WHERE witness.owner=target.owner AND witness.namespace=target.namespace AND witness.name=target.name
- AND witness.target_crate_key=target.target_crate_key AND witness.target_module_path=target.target_module_path AND witness.target_name=target.target_name)))
- ORDER BY target.target_crate_key,target.target_module_path,target.target_name)
- FROM choices target WHERE target.owner=node.owner AND target.namespace=node.namespace AND target.name=node.name)))
- FROM affected CROSS JOIN cr_binding_nodes node ON node.node=affected.node
- CROSS JOIN cr_binding_owners owner ON owner.owner=node.owner
- CROSS JOIN cr_identity identity ON identity.crate_key=owner.crate_key
- WHERE node.name<>'self' AND NOT EXISTS(SELECT 1 FROM cr_binding_masks mask WHERE mask.owner=node.owner)
- AND (NOT EXISTS(SELECT 1 FROM cr_binding_uncertain uncertain WHERE uncertain.node=node.node)
- OR (SELECT COUNT(*) FROM choices target WHERE target.owner=node.owner AND target.namespace=node.namespace AND target.name=node.name)>1)";
-
+pub(super) static AMBIGUITY_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    super::captured_statement_sql(
+        super::foreign_capture::Reader::Ambiguity,
+        include_str!("rust_crate_captured_ambiguity_writer.sql"),
+    )
+});
 // Preserve the originating invocation through dependency edges. A modeled
 // expansion can discharge exactly that inventory, while any other inventory
 // or boundary remains an independent obligation.
-pub(super) const PENDING_SQL: &str = "INSERT INTO cr_gaps
- WITH RECURSIVE inventories(owner,inventory) AS (
- SELECT owner.owner,CASE WHEN json_extract(gap.detail,'$.reason')='UnsupportedMacroGeneratedModule' THEN gap.detail ELSE 'null' END
- FROM cr_binding_owners owner CROSS JOIN cr_identity identity ON identity.crate_key=owner.crate_key
- CROSS JOIN cr_gaps gap ON gap.subject=owner.module_path
- AND gap.gap_kind IN ('open_export_inventory','unknown_activation','unresolved_visibility')
- UNION
- SELECT owner.owner,CASE WHEN json_extract(evidence.value,'$.reason')='UnsupportedMacroGeneratedModule' THEN CASE WHEN json_extract(evidence.value,'$.unit_key')=(SELECT hex(crate_key) FROM cr_identity) THEN evidence.value ELSE json_remove(evidence.value,'$.member_blob','$.invocation_occurrence') END ELSE 'null' END
- FROM cr_binding_owners owner CROSS JOIN cr_foreign foreign_crate ON foreign_crate.crate_key=owner.crate_key
- CROSS JOIN rust_crate_gaps gap ON gap.topology_id=foreign_crate.topology_id AND gap.subject=owner.module_path
- AND gap.gap_kind IN ('open_export_inventory','unknown_activation','unresolved_visibility')
- CROSS JOIN json_each(gap.detail,'$.evidence') evidence
- ), opened(node,boundary,inventory) AS (
- SELECT node.node,'workspace_local',COALESCE(inventories.inventory,'null')
- FROM cr_binding_nodes node CROSS JOIN cr_binding_owners owner ON owner.owner=node.owner
- LEFT JOIN inventories ON inventories.owner=owner.owner
- WHERE owner.open<>0 AND NOT EXISTS(SELECT 1 FROM cr_binding_complete done WHERE done.owner=node.owner AND done.namespace=node.namespace AND done.name=node.name)
- UNION SELECT node.node,input.boundary,input.inventory FROM cr_binding_nodes node CROSS JOIN cr_binding_open_names input
- ON input.owner=node.owner AND input.namespace=node.namespace AND input.name=node.name AND input.reason<>'CyclicExpansion'
- WHERE NOT EXISTS(SELECT 1 FROM cr_binding_complete done WHERE done.owner=node.owner AND done.namespace=node.namespace AND done.name=node.name)
- UNION SELECT edge.source,opened.boundary,opened.inventory FROM opened CROSS JOIN cr_binding_edges edge ON edge.target=opened.node
- ), external_paths(node,blob_id,import_ordinal,module_path) AS (
- SELECT node.node,source.blob_id,source.import_ordinal,source.module_path
- FROM cr_binding_open_sources opened CROSS JOIN cr_binding_imports source
- ON source.blob_id=opened.blob_id AND source.import_ordinal=opened.import_ordinal
- AND source.module_path=opened.module_path AND source.is_glob=0
- CROSS JOIN cr_binding_destinations destination ON destination.blob_id=source.blob_id
- AND destination.import_ordinal=source.import_ordinal AND destination.module_path=source.module_path
- CROSS JOIN cr_binding_nodes node ON node.owner=destination.owner
- AND node.namespace=opened.namespace AND node.name=source.bound_name
- UNION SELECT edge.source,path.blob_id,path.import_ordinal,path.module_path
- FROM external_paths path CROSS JOIN cr_binding_edges edge ON edge.target=path.node
- )
- SELECT DISTINCT 'open_export_inventory',owner.module_path || '::' || node.name,
- json_object('subject_level','binding','reason',CASE WHEN opened.node IS NOT NULL THEN 'OpenBoundary' ELSE 'CyclicExpansion' END,
- 'boundary',opened.boundary,'namespace',node.namespace,'member_blob',owner.blob_id,'binder_scope',owner.binder_scope,
- 'inventory',json(opened.inventory),
- 'import_paths',json((SELECT json_group_array(json(route.path)) FROM (
- SELECT (SELECT json_group_array(segment) FROM (
- SELECT segment.ordinal,segment.segment FROM cr_binding_segments segment
- WHERE segment.blob_id=path.blob_id AND segment.import_ordinal=path.import_ordinal
- UNION ALL SELECT 2147483647,source.imported_name WHERE source.imported_name<>'self'
- ORDER BY 1)) AS path
- FROM external_paths path CROSS JOIN cr_binding_imports source
- ON source.blob_id=path.blob_id AND source.import_ordinal=path.import_ordinal
- AND source.module_path=path.module_path WHERE path.node=node.node) route)))
- FROM cr_binding_nodes node CROSS JOIN cr_binding_owners owner ON owner.owner=node.owner
- CROSS JOIN cr_identity identity ON identity.crate_key=owner.crate_key
- LEFT JOIN opened ON opened.node=node.node
- WHERE node.name<>'self' AND NOT EXISTS(SELECT 1 FROM cr_binding_masks mask WHERE mask.owner=node.owner)
- AND NOT EXISTS(SELECT 1 FROM cr_binding_complete done WHERE done.owner=node.owner AND done.namespace=node.namespace AND done.name=node.name)";
-
+pub(super) static PENDING_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    super::captured_statement_sql(
+        super::foreign_capture::Reader::Pending,
+        include_str!("rust_crate_captured_pending_writer.sql"),
+    )
+});
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub static EXTRA_COVERING_INDEX: std::sync::atomic::AtomicBool =
@@ -1174,28 +1225,37 @@ pub static EXTRA_COVERING_INDEX: std::sync::atomic::AtomicBool =
 /// statement writes an edge input: a table that NODES_SQL or DEPENDENCIES_SQL
 /// reads, directly, through a view, or through a trigger the statement fires.
 /// `pass_statements_name_their_edge_inputs` derives the flag from SQLite.
-pub(super) const PASS_STATEMENTS: &[(&str, bool)] = &[
-    (LOOKUPS_SQL, true),
-    (DEMANDS_SQL, true),
-    (GAP_NAMES_SQL, false),
-    (FOREIGN_SQL, true),
-    (FOREIGN_CONFLICT_SQL, true),
-    (FOREIGN_MACRO_SQL, true),
-    (FOREIGN_ROOT_SQL, true),
-    (PATHS_SQL, true),
-    (GLOB_EDGES_SQL, true),
-    (FALLBACK_REQUESTS_SQL, false),
-    (FALLBACK_SQL, true),
-    (SOURCE_OPEN_SQL, false),
-    (OPEN_NAMES_SQL, false),
-    (PRESENT_SQL, false),
-    (ADMIT_SQL, true),
-    (DECLARATION_COMPLETE_SQL, false),
-    (PATH_COMPLETE_SQL, false),
-    (IMPORT_COMPLETE_SQL, false),
-];
+pub(super) static PASS_STATEMENTS: std::sync::LazyLock<Vec<(&'static str, bool)>> =
+    std::sync::LazyLock::new(|| {
+        vec![
+            (LOOKUPS_SQL, true),
+            (DEMANDS_SQL, true),
+            (GAP_NAMES_SQL.as_str(), false),
+            (FOREIGN_SQL.as_str(), true),
+            (FOREIGN_CONFLICT_SQL.as_str(), true),
+            (FOREIGN_MACRO_SQL.as_str(), true),
+            (FOREIGN_ROOT_SQL.as_str(), true),
+            (PATHS_SQL, true),
+            (GLOB_EDGES_SQL, true),
+            (FALLBACK_REQUESTS_SQL, false),
+            (FALLBACK_SQL, true),
+            (SOURCE_OPEN_SQL, false),
+            (OPEN_NAMES_SQL, false),
+            (PRESENT_SQL, false),
+            (ADMIT_SQL, true),
+            (DECLARATION_COMPLETE_SQL, false),
+            (PATH_COMPLETE_SQL, false),
+            (IMPORT_COMPLETE_SQL, false),
+        ]
+    });
 
-pub(super) fn derive(conn: &Connection, edition: &str, _crate_name: &str, cfg: &str) -> Result<()> {
+pub(super) fn derive(
+    conn: &Connection,
+    edition: &str,
+    _crate_name: &str,
+    cfg: &str,
+    foreign: &mut super::ForeignCaptureContext<'_>,
+) -> Result<()> {
     #[cfg(any(test, feature = "test-support"))]
     if EXTRA_COVERING_INDEX.load(std::sync::atomic::Ordering::SeqCst) {
         conn.execute_batch(
@@ -1205,8 +1265,15 @@ pub(super) fn derive(conn: &Connection, edition: &str, _crate_name: &str, cfg: &
         )?;
     }
     conn.execute_batch(CLEAR_SQL)?;
+    foreign.begin_binding_demands();
     conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS cr_authority_local_seeds AS SELECT * FROM cr_binding_targets WHERE 0;
  DELETE FROM cr_authority_local_seeds;")?;
+    let mut openness_dirty = !foreign.speculative_units.is_empty();
+    let initial_openness: &[&str] = if openness_dirty {
+        &[]
+    } else {
+        &[FOREIGN_OPEN_SQL.as_str(), OPEN_SQL]
+    };
     for sql in [
         OWNERS_SQL,
         super::binding_authority::LOCAL_OWNERS_SQL,
@@ -1217,6 +1284,9 @@ pub(super) fn derive(conn: &Connection, edition: &str, _crate_name: &str, cfg: &
         GENERIC_SOURCES_SQL,
         ROUTE_SOURCES_SQL,
         SEGMENTS_SQL,
+    ]
+    .into_iter()
+    .chain([
         MASK_OWNERS_SQL,
         MASKS_SQL,
         DESTINATIONS_SQL,
@@ -1225,27 +1295,25 @@ pub(super) fn derive(conn: &Connection, edition: &str, _crate_name: &str, cfg: &
         SELF_SQL,
         MASK_SEED_SQL,
         SEED_DEMANDS_SQL,
-        OPEN_SQL,
-        FOREIGN_OPEN_SQL,
-        SEED_PATH_COMPLETE_SQL,
-    ] {
-        conn.prepare_cached(sql)?.execute([])?;
+    ])
+    .chain(initial_openness.iter().copied())
+    .chain([SEED_PATH_COMPLETE_SQL])
+    {
+        super::execute_derivation_statement(conn, foreign, sql)?;
     }
-    conn.prepare_cached(super::binding_authority::LOCAL_DECLARATIONS_SQL)?
+    super::topology_statement(conn, super::binding_authority::LOCAL_DECLARATIONS_SQL)?
         .execute([cfg])?;
-    conn.prepare_cached(
+    super::topology_statement(
+        conn,
         "INSERT INTO cr_binding_targets SELECT * FROM (
 SELECT * FROM cr_authority_local_seeds
 ) WHERE true ON CONFLICT DO NOTHING",
     )?
     .execute([])?;
-    let absolute_anchor = crate::analyzer::resolution::root_import_anchor_semantic_identity(
-        brokk_bifrost_core::analyzer::resolution_facts::ResolutionRootImportAnchor::Absolute,
-    )
-    .fragment_local_digest();
-    conn.prepare_cached(ABSOLUTE_SOURCES_SQL)?
-        .execute([absolute_anchor.as_slice()])?;
-    conn.prepare_cached(SEED_PATHS_SQL)?.execute([edition])?;
+    super::topology_statement(conn, ABSOLUTE_SOURCES_SQL)?.execute([])?;
+    super::topology_statement(conn, SEED_PATHS_SQL)?.execute([edition])?;
+    #[cfg(debug_assertions)]
+    debug_assert_extern_rhs_isolated(conn)?;
     #[cfg(any(test, feature = "test-support"))]
     let mut pass = 0;
     // The setup statements above wrote every edge input.
@@ -1263,17 +1331,41 @@ SELECT * FROM cr_authority_local_seeds
             #[cfg(any(test, feature = "test-support"))]
             let (mut export_written, mut export_steps, mut route_steps) = (0, 0, 0);
             let mut added = 0;
-            for &(sql, writes_edge_input) in PASS_STATEMENTS {
-                #[cfg(any(test, feature = "test-support"))]
-                if sql == FOREIGN_SQL || sql == FOREIGN_CONFLICT_SQL || sql == FOREIGN_ROOT_SQL {
-                    super::summary_equality_probes::capture(conn, sql)?;
+            for &(sql, writes_edge_input) in PASS_STATEMENTS.iter() {
+                if sql == PATHS_SQL && !foreign.speculative_units.is_empty() {
+                    let reached = super::topology_statement(conn, &REACHED_SPECULATIVE_SQL)?
+                        .query_map([], |row| row.get::<_, CrateKey>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    if !reached.is_empty() {
+                        for key in reached {
+                            super::topology_statement(conn, PROMOTE_OWNERS_SQL)?
+                                .execute([key.as_slice()])?;
+                            foreign.promote_speculative(conn, key)?;
+                        }
+                        for sql in [SELF_SQL, FOREIGN_ROOT_SQL.as_str()] {
+                            let (written, _steps) =
+                                super::execute_derivation_with_vm_steps(conn, foreign, sql)?;
+                            added += written;
+                            #[cfg(any(test, feature = "test-support"))]
+                            {
+                                route_steps += _steps;
+                            }
+                        }
+                        openness_dirty = true;
+                        added += 1;
+                        edge_inputs_changed = true;
+                    }
+                }
+                if sql == IMPORT_COMPLETE_SQL && openness_dirty {
+                    continue;
                 }
                 if sql == PATH_COMPLETE_SQL {
                     conn.execute_batch(ADVANCE_PATH_COMPLETION_SQL)?;
                 } else if sql == IMPORT_COMPLETE_SQL {
                     conn.execute_batch(ADVANCE_IMPORT_COMPLETION_SQL)?;
                 }
-                let (written, _steps) = super::execute_with_vm_steps(conn, sql, [])?;
+                let (written, _steps) =
+                    super::execute_derivation_with_vm_steps(conn, foreign, sql)?;
                 added += written;
                 edge_inputs_changed |= writes_edge_input && written > 0;
                 #[cfg(any(test, feature = "test-support"))]
@@ -1330,30 +1422,43 @@ SELECT * FROM cr_authority_local_seeds
             }
             changed += added;
             if added == 0 {
+                if openness_dirty {
+                    for sql in [FOREIGN_OPEN_SQL.as_str(), OPEN_SQL] {
+                        let (written, _steps) =
+                            super::execute_derivation_with_vm_steps(conn, foreign, sql)?;
+                        added += written;
+                        edge_inputs_changed |= written > 0;
+                    }
+                    openness_dirty = false;
+                    changed += added;
+                    continue;
+                }
                 break;
             }
         }
         // Only after propagation quiesces: see MACRO_OPEN_NAMES_SQL.
-        changed += conn.prepare_cached(MACRO_OPEN_NAMES_SQL)?.execute([])?;
+        changed += super::topology_statement(conn, MACRO_OPEN_NAMES_SQL)?.execute([])?;
         // Edges and components are a function of the edge inputs alone, so a
         // round whose passes wrote none of them would rebuild the same graph.
         if edge_inputs_changed {
             components(conn)?;
             edge_inputs_changed = false;
         }
-        let completed = conn.prepare_cached(COMPLETE_SQL)?.execute([])?;
+        let completed = super::topology_statement(conn, COMPLETE_SQL)?.execute([])?;
         if completed == 0 && changed == 0 {
             break;
         }
     }
+    // Final readers must never observe a partially collected name stream.
+    foreign.finalize_binding_demands(conn)?;
     loop {
         let mut added = 0;
         for sql in [
             UNPROVEN_PATHS_SQL,
-            UNPROVEN_SQL,
+            UNPROVEN_SQL.as_str(),
             UNPROVEN_GLOB_ENDPOINTS_SQL,
         ] {
-            added += conn.prepare_cached(sql)?.execute([])?;
+            added += super::execute_derivation_statement(conn, foreign, sql)?;
         }
         if added == 0 {
             break;
@@ -1361,16 +1466,18 @@ SELECT * FROM cr_authority_local_seeds
     }
     for sql in [
         UNPROVEN_GLOB_GAPS_SQL,
-        UNCERTAIN_SQL,
+        UNCERTAIN_SQL.as_str(),
         CERTAIN_SQL,
         EXPORTS_SQL,
         ROUTES_SQL,
-        AMBIGUITY_SQL,
+        AMBIGUITY_SQL.as_str(),
         MIXED_VISIBILITY_SQL,
-        PENDING_SQL,
+        PENDING_SQL.as_str(),
     ] {
-        conn.prepare_cached(sql)?.execute([])?;
+        super::execute_derivation_statement(conn, foreign, sql)?;
     }
+    #[cfg(debug_assertions)]
+    debug_assert_extern_rhs_isolated(conn)?;
     Ok(())
 }
 
@@ -1398,17 +1505,26 @@ pub(super) fn query_registry() -> Vec<(&'static str, &'static str, usize)> {
         ("rust_binding_segments", SEGMENTS_SQL, 0),
         ("rust_binding_self", SELF_SQL, 0),
         ("rust_binding_open", OPEN_SQL, 0),
-        ("rust_binding_foreign_open", FOREIGN_OPEN_SQL, 0),
-        ("rust_binding_absolute_sources", ABSOLUTE_SOURCES_SQL, 1),
+        ("rust_binding_foreign_open", FOREIGN_OPEN_SQL.as_str(), 0),
+        ("rust_binding_absolute_sources", ABSOLUTE_SOURCES_SQL, 0),
         ("rust_binding_seed_paths", SEED_PATHS_SQL, 1),
+        (
+            "rust_binding_extern_rhs_invariants",
+            EXTERN_RHS_INVARIANTS_SQL,
+            0,
+        ),
         ("rust_binding_seed_path_complete", SEED_PATH_COMPLETE_SQL, 0),
         ("rust_binding_demands", DEMANDS_SQL, 0),
-        ("rust_binding_gap_names", GAP_NAMES_SQL, 0),
+        ("rust_binding_gap_names", GAP_NAMES_SQL.as_str(), 0),
         ("rust_binding_macro_open_names", MACRO_OPEN_NAMES_SQL, 0),
-        ("rust_binding_foreign", FOREIGN_SQL, 0),
-        ("rust_binding_foreign_conflict", FOREIGN_CONFLICT_SQL, 0),
-        ("rust_binding_foreign_macro", FOREIGN_MACRO_SQL, 0),
-        ("rust_binding_foreign_root", FOREIGN_ROOT_SQL, 0),
+        ("rust_binding_foreign", FOREIGN_SQL.as_str(), 0),
+        (
+            "rust_binding_foreign_conflict",
+            FOREIGN_CONFLICT_SQL.as_str(),
+            0,
+        ),
+        ("rust_binding_foreign_macro", FOREIGN_MACRO_SQL.as_str(), 0),
+        ("rust_binding_foreign_root", FOREIGN_ROOT_SQL.as_str(), 0),
         ("rust_binding_paths", PATHS_SQL, 0),
         ("rust_binding_glob_edges", GLOB_EDGES_SQL, 0),
         ("rust_binding_present", PRESENT_SQL, 0),
@@ -1430,40 +1546,33 @@ pub(super) fn query_registry() -> Vec<(&'static str, &'static str, usize)> {
         ("rust_binding_exports", EXPORTS_SQL, 0),
         ("rust_binding_routes", ROUTES_SQL, 0),
         ("rust_binding_unproven_paths", UNPROVEN_PATHS_SQL, 0),
-        ("rust_binding_unproven", UNPROVEN_SQL, 0),
+        ("rust_binding_unproven", UNPROVEN_SQL.as_str(), 0),
         (
             "rust_binding_unproven_glob_endpoints",
             UNPROVEN_GLOB_ENDPOINTS_SQL,
             0,
         ),
         ("rust_binding_unproven_glob_gaps", UNPROVEN_GLOB_GAPS_SQL, 0),
-        ("rust_binding_uncertain", UNCERTAIN_SQL, 0),
+        ("rust_binding_uncertain", UNCERTAIN_SQL.as_str(), 0),
         ("rust_binding_certain", CERTAIN_SQL, 0),
         ("rust_binding_mixed_visibility", MIXED_VISIBILITY_SQL, 0),
-        ("rust_binding_ambiguity", AMBIGUITY_SQL, 0),
-        ("rust_binding_pending", PENDING_SQL, 0),
+        ("rust_binding_ambiguity", AMBIGUITY_SQL.as_str(), 0),
+        ("rust_binding_pending", PENDING_SQL.as_str(), 0),
     ]
 }
 
 // Negative ordinals are connection-local request identities, disjoint from
 // producer import ordinals. All stored source keys are nonnegative u32 facts.
 pub(super) const GENERIC_SOURCES_SQL: &str = "INSERT INTO cr_binding_imports
- SELECT source.blob_id,-1-4*source.route_key,source.module_path,owner.owner,0,NULL,source.target_name,
- 'private',NULL,(SELECT COUNT(*) FROM cr_root_segments segment WHERE segment.blob_id=source.blob_id
- AND segment.route_key=source.route_key)
- FROM cr_root_sources source CROSS JOIN cr_identity identity
- CROSS JOIN cr_binding_owners owner ON owner.crate_key=identity.crate_key
- AND owner.module_path=source.module_path AND owner.blob_id=0 AND owner.binder_scope=0
- UNION ALL
  SELECT source.blob_id,-2-4*source.relation_key,source.module_path,owner.owner,0,NULL,source.subject_name,
- 'private',NULL,source.subject_segments
+ 'private',NULL,source.subject_segments,0
  FROM cr_impl_sources source CROSS JOIN cr_identity identity
  CROSS JOIN cr_binding_owners owner ON owner.crate_key=identity.crate_key
  AND owner.module_path=source.module_path AND owner.blob_id=0 AND owner.binder_scope=0
  WHERE source.subject_name IS NOT NULL
  UNION ALL
  SELECT source.blob_id,-3-4*source.relation_key,source.module_path,owner.owner,0,NULL,source.trait_name,
- 'private',NULL,source.trait_segments
+ 'private',NULL,source.trait_segments,0
  FROM cr_impl_sources source CROSS JOIN cr_identity identity
  CROSS JOIN cr_binding_owners owner ON owner.crate_key=identity.crate_key
  AND owner.module_path=source.module_path AND owner.blob_id=0 AND owner.binder_scope=0
@@ -1472,7 +1581,6 @@ pub(super) const GENERIC_SOURCES_SQL: &str = "INSERT INTO cr_binding_imports
 pub(super) const ROUTE_SOURCES_SQL: &str = "INSERT INTO cr_binding_route_sources
  SELECT 'source_rust_import_module_segments',blob_id,import_ordinal,module_path,import_ordinal
  FROM cr_source_imports
- UNION ALL SELECT 'cr_root_segments',blob_id,route_key,module_path,-1-4*route_key FROM cr_root_sources
  UNION ALL SELECT 'cr_impl_subject_segments',blob_id,relation_key,module_path,-2-4*relation_key FROM cr_impl_sources
  WHERE subject_name IS NOT NULL
  UNION ALL SELECT 'cr_impl_trait_segments',blob_id,relation_key,module_path,-3-4*relation_key FROM cr_impl_sources
@@ -1483,9 +1591,6 @@ pub(super) const SEGMENTS_SQL: &str = "INSERT INTO cr_binding_segments
 SELECT segment.blob_id,segment.import_ordinal,segment.ordinal,segment.segment
  FROM cr_source_imports source CROSS JOIN source_rust_import_module_segments segment
  ON segment.blob_id=source.blob_id AND segment.import_ordinal=source.import_ordinal
- UNION ALL SELECT segment.blob_id,-1-4*segment.route_key,segment.ordinal,segment.segment
- FROM cr_root_sources source CROSS JOIN cr_root_segments segment
- ON segment.blob_id=source.blob_id AND segment.route_key=source.route_key
  UNION ALL SELECT segment.blob_id,-2-4*segment.relation_key,segment.ordinal,segment.segment
  FROM cr_impl_sources source CROSS JOIN cr_impl_subject_segments segment
  ON segment.blob_id=source.blob_id AND segment.relation_key=source.relation_key
@@ -1522,6 +1627,14 @@ SELECT destination.owner,opened.namespace,COALESCE(source.bound_name,name.name),
  AND NOT EXISTS(SELECT 1 FROM cr_binding_import_releases_namespace absent WHERE absent.blob_id=named.blob_id
  AND absent.import_ordinal=named.import_ordinal AND absent.module_path=named.module_path AND absent.namespace=name.namespace)))
  UNION
+ SELECT rhs.owner,'type',source.imported_name,'external_declared_unindexed'
+ FROM cr_binding_open_sources opened CROSS JOIN cr_binding_imports source
+ ON source.blob_id=opened.blob_id AND source.import_ordinal=opened.import_ordinal
+ AND source.module_path=opened.module_path AND source.is_extern_crate=1 AND opened.namespace='type'
+ CROSS JOIN cr_identity identity CROSS JOIN cr_binding_owners rhs
+ ON rhs.crate_key=identity.crate_key AND rhs.module_path=''
+ AND rhs.blob_id=0 AND rhs.binder_scope=-1 AND rhs.parent_owner IS NULL
+ UNION
  SELECT name.owner,name.namespace,name.name,'workspace_local'
  FROM cr_binding_names name CROSS JOIN cr_binding_inventory_openness opened
  ON opened.owner=name.owner AND opened.namespace=name.namespace
@@ -1538,24 +1651,21 @@ const ADVANCE_DELTA_SQL: &str = "DELETE FROM cr_binding_delta;
  DELETE FROM cr_binding_name_next;
  DELETE FROM cr_binding_lookup_new;";
 
-pub(super) const FOREIGN_MACRO_SQL: &str = "INSERT INTO cr_binding_targets
- SELECT * FROM (
-SELECT owner.owner,item.namespace,item.name,owner.crate_key,item.module_path,item.name,
- 0,0,'declaration',item.visibility,item.restricted_module_path
- FROM cr_binding_owners owner CROSS JOIN cr_foreign foreign_crate ON foreign_crate.crate_key=owner.crate_key
- CROSS JOIN rust_crate_macro_items item ON item.topology_id=foreign_crate.topology_id
- AND item.module_path=owner.module_path AND item.visibility='public'
- WHERE owner.blob_id=0 AND owner.binder_scope=0 AND (
- EXISTS(SELECT 1 FROM cr_binding_names demand WHERE demand.owner=owner.owner
- AND demand.namespace=item.namespace AND demand.name=item.name)
- OR EXISTS(SELECT 1 FROM cr_binding_globs glob WHERE glob.target_owner=owner.owner))
-) WHERE true ON CONFLICT DO NOTHING";
-
+pub(super) static FOREIGN_MACRO_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    super::captured_statement_sql(
+        super::foreign_capture::Reader::BindingMacro,
+        include_str!("rust_crate_captured_binding_macro_writer.sql"),
+    )
+});
 // Presence is independent of the publication frontier. A determined named
 // source with an endpoint queued for publication still blocks every glob in
 // that namespace; absence is concluded only after both facts are settled.
 pub(super) const PRESENT_SQL: &str = "INSERT INTO cr_binding_import_present
  SELECT * FROM (
+SELECT explicit_extern.blob_id,explicit_extern.import_ordinal,explicit_extern.module_path,'type'
+ FROM cr_binding_imports explicit_extern INDEXED BY cr_binding_imports_extern
+ WHERE explicit_extern.is_extern_crate=1 AND explicit_extern.bound_name IS NOT NULL
+ UNION
 SELECT source.blob_id,source.import_ordinal,source.module_path,target.namespace
  FROM cr_binding_imports source
  CROSS JOIN cr_binding_paths path ON path.blob_id=source.blob_id
@@ -1575,46 +1685,21 @@ SELECT source.blob_id,source.import_ordinal,source.module_path,target.namespace
  WHEN 'crate' THEN 'crate' ELSE target.restricted_module_path END || '::')))
 ) WHERE true ON CONFLICT DO NOTHING";
 
-pub(super) const FOREIGN_ROOT_SQL: &str = "INSERT INTO cr_binding_targets
- SELECT * FROM (
-SELECT owner.owner,'type',route.bound_name,route.target_crate_key,route.target_module_path,'self',
- 0,0,'reexport',route.visibility,route.restricted_module_path
- FROM cr_binding_owners owner CROSS JOIN cr_foreign foreign_crate ON foreign_crate.crate_key=owner.crate_key
- CROSS JOIN rust_crate_reexport_routes route ON route.topology_id=foreign_crate.topology_id
- AND route.module_path=owner.module_path AND route.target_name='self' AND route.visibility='public'
- WHERE owner.blob_id=0 AND owner.binder_scope=0
-) WHERE true ON CONFLICT DO NOTHING";
-
+pub(super) static FOREIGN_ROOT_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    super::captured_statement_sql(
+        super::foreign_capture::Reader::BindingRoot,
+        include_str!("rust_crate_captured_binding_root_writer.sql"),
+    )
+});
 // Each row depends on one name and on gaps, owners and foreign crates that
 // are fixed while the fixpoint runs, so only the names a pass queued need
 // reading. Every name reaches cr_binding_name_delta through its insert trigger.
-pub(super) const GAP_NAMES_SQL: &str = "-- Module inventory can share a path with a parent binding; only binding-level gaps open names.
-INSERT INTO cr_binding_open_names
- SELECT name.owner,name.namespace,name.name,'OpenBoundary',COALESCE(json_extract(gap.detail,'$.boundary'),'workspace_local'),
- COALESCE(json_extract(gap.detail,'$.inventory'),'null')
- FROM cr_binding_name_delta name CROSS JOIN cr_binding_owners owner ON owner.owner=name.owner
- CROSS JOIN cr_identity identity ON identity.crate_key=owner.crate_key
- CROSS JOIN cr_gaps gap ON gap.subject=owner.module_path || '::' || name.name
- AND gap.gap_kind IN ('open_export_inventory','unknown_activation')
- WHERE json_extract(gap.detail,'$.subject_level')='binding'
- AND (json_extract(gap.detail,'$.namespace') IS NULL OR json_extract(gap.detail,'$.namespace')=name.namespace)
- UNION
- SELECT name.owner,name.namespace,name.name,
- CASE WHEN json_extract(evidence.value,'$.reason')='CyclicExpansion' THEN 'CyclicExpansion' ELSE 'OpenBoundary' END,COALESCE(json_extract(evidence.value,'$.boundary'),'workspace_local'),
- CASE WHEN json_extract(evidence.value,'$.inventory.kind')='macro_invocation' AND json_extract(evidence.value,'$.inventory.unit_key')<>(SELECT hex(crate_key) FROM cr_identity) THEN json_remove(json_extract(evidence.value,'$.inventory'),'$.member_blob','$.invocation_occurrence') ELSE COALESCE(json_extract(evidence.value,'$.inventory'),'null') END
- FROM cr_binding_name_delta name CROSS JOIN cr_binding_owners owner ON owner.owner=name.owner
- CROSS JOIN cr_foreign foreign_crate ON foreign_crate.crate_key=owner.crate_key
- CROSS JOIN rust_crate_gaps gap ON gap.topology_id=foreign_crate.topology_id
- AND gap.subject=owner.module_path || '::' || name.name
- AND gap.gap_kind IN ('open_export_inventory','unknown_activation')
- CROSS JOIN json_each(gap.detail,'$.evidence') evidence
- WHERE json_extract(evidence.value,'$.subject_level')='binding'
- AND json_extract(evidence.value,'$.reason') IS NOT 'InconsistentPrecedence'
- AND json_extract(evidence.value,'$.reason') IS NOT 'UnsupportedGlobConflictVisibility'
- AND (json_extract(evidence.value,'$.namespace') IS NULL OR json_extract(evidence.value,'$.namespace')=name.namespace)
- AND (json_extract(evidence.value,'$.binder_scope') IS NULL OR json_extract(evidence.value,'$.member_blob')=0)
- ON CONFLICT DO NOTHING";
-
+pub(super) static GAP_NAMES_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    super::captured_statement_sql(
+        super::foreign_capture::Reader::GapNames,
+        include_str!("rust_crate_captured_gap_names_writer.sql"),
+    )
+});
 pub(super) const MASK_OWNERS_SQL: &str = "INSERT INTO cr_binding_owners(crate_key,module_path,blob_id,binder_scope,parent_owner)
  SELECT owner.crate_key,owner.module_path,owner.blob_id,-1-row_number() OVER(ORDER BY source.blob_id,source.import_ordinal,source.module_path),owner.parent_owner
  FROM cr_binding_imports source CROSS JOIN cr_binding_owners owner ON owner.owner=source.owner
@@ -1687,7 +1772,7 @@ pub(super) const DEPENDENCIES_SQL: &str = "INSERT INTO cr_binding_edges
  -- A glob binds every name of its destination; a named import binds only its
  -- own name, which cr_binding_names_name seeks instead of scanning the owner.
  SELECT destination.owner,name.namespace,name.name,source.blob_id,source.import_ordinal,
- source.module_path,source.segments,1 AS is_glob,EXISTS(
+ source.module_path,source.segments,source.is_extern_crate,1 AS is_glob,EXISTS(
  SELECT 1 FROM cr_binding_paths terminal CROSS JOIN cr_binding_carries carried
  ON carried.owner=destination.owner AND carried.target_owner=terminal.owner
  AND carried.namespace=name.namespace AND carried.name=name.name
@@ -1700,7 +1785,7 @@ pub(super) const DEPENDENCIES_SQL: &str = "INSERT INTO cr_binding_edges
  AND item.namespace=name.namespace AND item.name=name.name AND item.origin IN ('declaration','reexport'))
  UNION ALL
  SELECT destination.owner,name.namespace,name.name,source.blob_id,source.import_ordinal,
- source.module_path,source.segments,0,1
+ source.module_path,source.segments,source.is_extern_crate,0,1
  FROM cr_binding_destinations destination CROSS JOIN cr_binding_imports source
  ON source.blob_id=destination.blob_id AND source.import_ordinal=destination.import_ordinal AND source.module_path=destination.module_path
  CROSS JOIN cr_binding_names name INDEXED BY cr_binding_names_name
@@ -1734,7 +1819,7 @@ pub(super) const DEPENDENCIES_SQL: &str = "INSERT INTO cr_binding_edges
  FROM import_names candidate CROSS JOIN cr_binding_lookups lookup ON lookup.blob_id=candidate.blob_id
  AND lookup.import_ordinal=candidate.import_ordinal AND lookup.module_path=candidate.module_path
  AND lookup.position=0 AND lookup.namespace='type'
- WHERE (lookup.name IN ('std','core','alloc') OR EXISTS(SELECT 1 FROM cr_dependencies dependency
+ WHERE candidate.is_extern_crate=0 AND (lookup.name IN ('std','core','alloc') OR EXISTS(SELECT 1 FROM cr_dependencies dependency
  WHERE dependency.extern_name=lookup.name AND dependency.dependency_crate_key IS NULL))
  AND (candidate.segments>0 OR candidate.namespace='type')
  AND NOT (candidate.owner=lookup.owner AND candidate.namespace='type' AND candidate.name=lookup.name)
@@ -1744,6 +1829,17 @@ pub(super) const DEPENDENCIES_SQL: &str = "INSERT INTO cr_binding_edges
  WHERE root.owner=candidate.owner AND root.position=0 AND root.namespace='type' AND root.name=candidate.name
  AND (root.name IN ('std','core','alloc') OR EXISTS(SELECT 1 FROM cr_dependencies dependency
  WHERE dependency.extern_name=root.name AND dependency.dependency_crate_key IS NULL))))
+ UNION SELECT candidate.owner,candidate.namespace,candidate.name,context.parent_owner,'type',lookup.name,1,0
+ FROM import_names candidate CROSS JOIN cr_binding_lookups lookup ON lookup.blob_id=candidate.blob_id
+ AND lookup.import_ordinal=candidate.import_ordinal AND lookup.module_path=candidate.module_path
+ AND lookup.position=0 AND lookup.namespace='type'
+ CROSS JOIN cr_binding_owners context ON context.owner=lookup.owner
+ WHERE candidate.is_extern_crate=0 AND context.parent_owner IS NOT NULL
+ AND EXISTS(SELECT 1 FROM cr_dependencies dependency
+ WHERE dependency.extern_name=lookup.name AND dependency.dependency_crate_key IS NOT NULL)
+ AND (candidate.segments>0 OR candidate.namespace='type')
+ AND NOT EXISTS(SELECT 1 FROM cr_binding_targets strong WHERE strong.owner=lookup.owner
+ AND strong.namespace='type' AND strong.name=lookup.name AND strong.origin IN ('declaration','reexport'))
  UNION SELECT name.owner,name.namespace,name.name,owner.parent_owner,name.namespace,name.name,0,1
  FROM cr_binding_names name CROSS JOIN cr_binding_owners owner ON owner.owner=name.owner
  WHERE owner.parent_owner IS NOT NULL AND NOT EXISTS(SELECT 1 FROM cr_binding_targets own WHERE own.owner=name.owner
@@ -1758,15 +1854,58 @@ pub(super) const CLEAR_EDGES_SQL: &str = "DELETE FROM cr_binding_edges";
 pub(super) const CLEAR_COMPONENTS_SQL: &str = "DELETE FROM cr_binding_components";
 pub(super) const INSERT_COMPONENT_SQL: &str = "INSERT INTO cr_binding_components VALUES(?1,?2)";
 
+// The first arm opens an explicit extern declaration that the compile
+// inventory cannot index, which keeps its own name's lookup open. An ordinary
+// import whose root resolves to that unrenamed declaration, in its own owner
+// or through enclosing block owners that neither bind the name nor import a
+// glob, reading a mask owner's surviving base-owner imports like every other
+// lookup. The walk runs only when an unrenamed extern declaration of the root
+// name exists, and every probe is keyed, so ordinary imports keep their
+// keyed path (`extern crate core; fn f() { use core::marker::Send as Marker; }`), still
+// names the unindexed crate it binds, so it opens with its full path like a
+// sysroot root whose lookup completed. A renamed declaration (`extern crate dep as core;`) does not: its
+// spelling is not the crate's identity (#14436).
 pub(super) const SOURCE_OPEN_SQL: &str = "INSERT INTO cr_binding_open_sources
  SELECT * FROM (
+SELECT explicit_extern.blob_id,explicit_extern.import_ordinal,explicit_extern.module_path,'type'
+ FROM cr_binding_imports explicit_extern INDEXED BY cr_binding_imports_extern
+ WHERE explicit_extern.is_extern_crate=1
+ AND NOT EXISTS(SELECT 1 FROM cr_binding_extern_inventory inventory
+ WHERE inventory.extern_name=explicit_extern.imported_name)
+ UNION
 SELECT source.blob_id,source.import_ordinal,source.module_path,namespace.value
  FROM cr_binding_imports source CROSS JOIN cr_binding_lookups lookup
  ON lookup.blob_id=source.blob_id AND lookup.import_ordinal=source.import_ordinal
  AND lookup.module_path=source.module_path AND lookup.position=0 AND lookup.namespace='type'
- CROSS JOIN cr_binding_complete done ON done.owner=lookup.owner AND done.namespace='type' AND done.name=lookup.name
  CROSS JOIN json_each('[\"type\",\"value\",\"macro\"]') namespace
- WHERE (source.segments>0 OR namespace.value='type')
+ WHERE source.is_extern_crate=0 AND (source.segments>0 OR namespace.value='type')
+ AND (EXISTS(SELECT 1 FROM cr_binding_complete done WHERE done.owner=lookup.owner
+ AND done.namespace='type' AND done.name=lookup.name)
+ OR (EXISTS(SELECT 1 FROM cr_binding_imports candidate INDEXED BY cr_binding_imports_extern
+ WHERE candidate.imported_name=lookup.name AND candidate.bound_name=lookup.name
+ AND candidate.is_extern_crate=1)
+ AND EXISTS(WITH RECURSIVE visible(owner) AS (SELECT lookup.owner
+ UNION SELECT scope.parent_owner FROM visible CROSS JOIN cr_binding_owners scope ON scope.owner=visible.owner
+ LEFT JOIN cr_binding_masks mask ON mask.owner=visible.owner
+ WHERE scope.parent_owner IS NOT NULL
+ AND NOT EXISTS(SELECT 1 FROM cr_binding_imports own INDEXED BY cr_binding_imports_owner
+ WHERE own.owner=COALESCE(mask.base_owner,visible.owner) AND own.bound_name=lookup.name
+ AND (mask.owner IS NULL OR own.blob_id<>mask.blob_id OR own.import_ordinal<>mask.import_ordinal
+ OR own.module_path<>mask.module_path))
+ AND NOT EXISTS(SELECT 1 FROM cr_binding_destinations glob INDEXED BY cr_binding_destinations_glob_owner
+ WHERE glob.owner=visible.owner AND glob.is_glob=1)
+ AND NOT EXISTS(SELECT 1 FROM cr_binding_targets own WHERE own.owner=visible.owner
+ AND own.namespace='type' AND own.name=lookup.name))
+ SELECT 1 FROM visible LEFT JOIN cr_binding_masks mask ON mask.owner=visible.owner
+ CROSS JOIN cr_binding_imports explicit_extern INDEXED BY cr_binding_imports_extern
+ ON explicit_extern.imported_name=lookup.name AND explicit_extern.bound_name=lookup.name
+ AND explicit_extern.is_extern_crate=1 AND explicit_extern.owner=COALESCE(mask.base_owner,visible.owner)
+ WHERE NOT EXISTS(SELECT 1 FROM cr_binding_extern_inventory inventory
+ WHERE inventory.extern_name=explicit_extern.imported_name)
+ AND NOT EXISTS(SELECT 1 FROM cr_binding_imports own INDEXED BY cr_binding_imports_owner
+ WHERE own.owner=explicit_extern.owner AND own.bound_name=lookup.name AND own.is_extern_crate=0
+ AND (mask.owner IS NULL OR own.blob_id<>mask.blob_id OR own.import_ordinal<>mask.import_ordinal
+ OR own.module_path<>mask.module_path)))))
  AND (lookup.name IN ('std','core','alloc') OR EXISTS(SELECT 1 FROM cr_dependencies dependency
  WHERE dependency.extern_name=lookup.name AND dependency.dependency_crate_key IS NULL))
  AND NOT EXISTS(SELECT 1 FROM cr_binding_targets strong WHERE strong.owner=lookup.owner
@@ -1786,7 +1925,7 @@ SELECT source.blob_id,source.import_ordinal,source.module_path,namespace.value
 // with an open macro inventory looked complete with nothing present, and the
 // explicitly imported type alias was opened (#6136). At quiescence every
 // admitted target has passed through PRESENT_SQL, and COMPLETE_SQL and
-// PENDING_SQL, the only readers of open names, run after it.
+// PENDING_SQL.as_str(), the only readers of open names, run after it.
 pub(super) const MACRO_OPEN_NAMES_SQL: &str = "INSERT INTO cr_binding_open_names(owner,namespace,name,inventory)
  SELECT * FROM (
 SELECT name.owner,name.namespace,name.name,
@@ -1815,6 +1954,255 @@ mod edge_input_tests {
 
     use brokk_bifrost_test_macros::hardwon;
 
+    // #12898: the statement ran for every edit and took ~24 s with no result
+    // because it scanned every captured row for every binding node. It must
+    // start from the captured hits and seek the owners and nodes they name, in
+    // both statistics states (the temp relations carry no statistics).
+    #[test]
+    #[hardwon(
+        "#12898: the uncertain-binding writer scanned captured rows per node, 24 s for zero rows"
+    )]
+    fn uncertain_writer_starts_from_captured_hits() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        super::super::prepare_tables(&conn).unwrap();
+        let foreign = [7_u8; 32];
+        let target = [9_u8; 32];
+        let mut node = 0_i64;
+        for module in 0..20_i64 {
+            conn.execute(
+                "INSERT INTO cr_binding_owners VALUES(?1,?2,?3,0,0,NULL,0)",
+                rusqlite::params![module + 1, foreign.as_slice(), format!("crate::m{module}")],
+            )
+            .unwrap();
+            for item in 0..50_i64 {
+                node += 1;
+                conn.execute(
+                    "INSERT INTO cr_binding_nodes VALUES(?1,?2,'type',?3)",
+                    rusqlite::params![node, module + 1, format!("n{item}")],
+                )
+                .unwrap();
+            }
+        }
+        let target_hex: String = target.iter().map(|byte| format!("{byte:02x}")).collect();
+        let check_plan = |state: &str| {
+            let plan = crate::analyzer::store::planner_statistics::pinned_plans::plan_rows_for_sql(
+                &conn,
+                UNCERTAIN_SQL.as_str(),
+                &[],
+            )
+            .unwrap();
+            assert!(
+                plan.iter().any(|step| step.contains(
+                    "SEARCH node USING COVERING INDEX sqlite_autoindex_cr_binding_nodes_1 (owner=? AND namespace=?)"
+                )) && plan.iter().any(|step| step.contains(
+                    "SEARCH owner USING COVERING INDEX sqlite_autoindex_cr_binding_owners_1 (crate_key=?)"
+                )) && !plan.iter().any(|step| step.contains("AUTOMATIC")
+                    || step.starts_with("SCAN node")
+                    || step.starts_with("SCAN owner")),
+                "{state}: the captured hits must drive seeks of owners and nodes: {plan:?}"
+            );
+        };
+        for state in brokk_bifrost_core::cache_gc::PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            check_plan(&state.to_string());
+        }
+        brokk_bifrost_core::cache_gc::refresh_planner_statistics(&conn).unwrap();
+        check_plan("bounded refresh");
+        let uncertain_reader = super::super::foreign_capture::Reader::Uncertain;
+        let target_hex_ref = target_hex.as_str();
+        let run = |hits: &[(i64, i64)]| {
+            use super::super::foreign_capture::{CapturedRow, KeyCapture, LookupKey, Witness};
+            let captures: Vec<KeyCapture> = (0..20_i64)
+                .flat_map(|module| {
+                    (0..50_i64).map(move |item| {
+                        let rows = if hits.contains(&(module, item)) {
+                            vec![CapturedRow {
+                                canonical: Vec::new(),
+                                execution: vec![
+                                    serde_json::json!(target_hex_ref),
+                                    serde_json::json!("crate::t"),
+                                    serde_json::json!("T"),
+                                ],
+                            }]
+                        } else {
+                            Vec::new()
+                        };
+                        KeyCapture {
+                            key: LookupKey::BindingSubject {
+                                unit_key: foreign,
+                                subject: format!("crate::m{module}::n{item}"),
+                                namespace: "type".into(),
+                            },
+                            rows,
+                        }
+                    })
+                })
+                .collect();
+            let witnesses = vec![Witness {
+                reader: uncertain_reader,
+                unit_key: foreign,
+                captures,
+                digest: [0; 32],
+            }];
+            conn.execute("DELETE FROM cr_binding_uncertain", [])
+                .unwrap();
+            conn.execute(
+                "DELETE FROM temp.cr_captured_foreign WHERE reader=?1",
+                [uncertain_reader.family_index() as i64],
+            )
+            .unwrap();
+            uncertain_reader
+                .populate_temp_primary(
+                    &conn,
+                    &witnesses,
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing(),
+                    &crate::CancellationToken::default(),
+                )
+                .unwrap();
+            conn.execute(UNCERTAIN_SQL.as_str(), []).unwrap();
+            conn.prepare(
+                "SELECT node,hex(target_crate_key),target_module_path,target_name
+                 FROM cr_binding_uncertain ORDER BY node",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        assert!(run(&[]).is_empty());
+        // Module 2 item 3 is node 2*50+3+1; module 19 item 49 is the last node.
+        assert_eq!(
+            run(&[(2, 3), (19, 49)]),
+            vec![
+                (
+                    104,
+                    target_hex.to_uppercase(),
+                    "crate::t".into(),
+                    "T".into()
+                ),
+                (
+                    1000,
+                    target_hex.to_uppercase(),
+                    "crate::t".into(),
+                    "T".into()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14219: a lossy CAST could make a wrong-typed captured value join a row it did not join before"
+    )]
+    fn uncertain_writer_ignores_wrong_typed_captured_hit() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        super::super::prepare_tables(&conn).unwrap();
+        let foreign = [7_u8; 32];
+        let target = [9_u8; 32];
+        conn.execute(
+            "INSERT INTO cr_binding_owners VALUES(1,?1,'crate',0,0,NULL,0)",
+            [foreign.as_slice()],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO cr_binding_nodes VALUES(1,1,'type','n')", [])
+            .unwrap();
+        let hex: String = foreign.iter().map(|byte| format!("{byte:02x}")).collect();
+        let target_hex: String = target.iter().map(|byte| format!("{byte:02x}")).collect();
+        let payload = |hit: serde_json::Value| {
+            serde_json::json!([[
+                [hex, "subject", "crate::n", "type", null],
+                hit,
+                [target_hex, "crate::t", "T"]
+            ]])
+        };
+        let uncertain_oracle_sql = super::super::captured_writer_json_oracle_sql(
+            super::super::foreign_capture::Reader::Uncertain,
+            UNCERTAIN_SQL.as_str(),
+        );
+        let matched = |hit: serde_json::Value| {
+            let rows = serde_json::json!([[
+                [hex, "subject", "crate::n", "type", null],
+                hit,
+                [target_hex, "crate::t", "T"]
+            ]]);
+            conn.execute("DELETE FROM cr_binding_uncertain", [])
+                .unwrap();
+            conn.execute(
+                &uncertain_oracle_sql,
+                rusqlite::named_params! {":foreign_rows": rows.to_string()},
+            )
+            .unwrap();
+            conn.query_row("SELECT count(*) FROM cr_binding_uncertain", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        // A wrong-typed guarded column must fail the payload, not read as a
+        // miss: a writer could take a missing row for an absence.
+        let uncertain = super::super::foreign_capture::Reader::Uncertain;
+        for good in [serde_json::json!(true), serde_json::json!(1)] {
+            uncertain
+                .validate_rows(payload(good).as_array().unwrap())
+                .unwrap();
+        }
+        for wrong in [
+            serde_json::json!("1"),
+            serde_json::json!(1.5),
+            serde_json::Value::Null,
+        ] {
+            let error = uncertain
+                .validate_rows(payload(wrong.clone()).as_array().unwrap())
+                .expect_err("wrong-typed _hit must fail the payload");
+            assert!(error.to_string().contains("wrong-typed"), "{error}");
+        }
+        let containers = super::super::foreign_capture::Reader::Containers;
+        let container = |summary: serde_json::Value| {
+            vec![serde_json::json!([
+                [hex, "module", "crate"],
+                true,
+                [summary, "crate"]
+            ])]
+        };
+        // Good, null and missing guarded values pass; wrong-typed ones fail.
+        for good in [
+            serde_json::json!(7),
+            serde_json::json!(true),
+            serde_json::Value::Null,
+        ] {
+            containers.validate_rows(&container(good)).unwrap();
+        }
+        containers
+            .validate_rows(&[serde_json::json!([[hex, "module", "crate"], true, []])])
+            .unwrap();
+        for wrong in [serde_json::json!("7"), serde_json::json!(7.5)] {
+            containers
+                .validate_rows(&container(wrong.clone()))
+                .expect_err("wrong-typed execution integer must fail the payload");
+        }
+        // The encoder writes JSON booleans (and SQL integers) for the hit flag.
+        assert_eq!(matched(serde_json::json!(true)), 1);
+        assert_eq!(matched(serde_json::json!(1)), 1);
+        // A CAST to INTEGER would turn each of these into 1 and join the row.
+        for wrong in [
+            serde_json::json!("1"),
+            serde_json::json!(1.5),
+            serde_json::json!("1abc"),
+            serde_json::json!(false),
+            serde_json::Value::Null,
+        ] {
+            assert_eq!(matched(wrong.clone()), 0, "hit {wrong:?} must not join");
+        }
+    }
     #[test]
     #[hardwon("#12898: completed prefixes were rescanned quadratically along long import paths")]
     fn completion_path_chain_vm_steps_scale_with_dirty_prefixes() {
@@ -1823,7 +2211,7 @@ mod edge_input_tests {
             let store = AnalyzerStore::open_ephemeral().unwrap();
             let conn = store.conn.lock().unwrap();
             super::super::prepare_tables(&conn).unwrap();
-            conn.execute("INSERT INTO cr_binding_imports VALUES(1,0,'crate',1,0,'item','item','private',NULL,?1)", [length]).unwrap();
+            conn.execute("INSERT INTO cr_binding_imports VALUES(1,0,'crate',1,0,'item','item','private',NULL,?1,0)", [length]).unwrap();
             for position in 0..length {
                 conn.execute(
                     "INSERT INTO cr_binding_segments VALUES(1,0,?1,'segment')",
@@ -1878,7 +2266,7 @@ mod edge_input_tests {
         let conn = store.conn.lock().unwrap();
         super::super::prepare_tables(&conn).unwrap();
         conn.execute_batch(
-            "INSERT INTO cr_binding_imports VALUES(1,0,'crate',1,0,'item','item','private',NULL,1);
+            "INSERT INTO cr_binding_imports VALUES(1,0,'crate',1,0,'item','item','private',NULL,1,0);
             INSERT INTO cr_binding_segments VALUES(1,0,0,'segment');
             INSERT INTO cr_binding_lookups VALUES(1,0,'crate',0,7,'type','segment');
             INSERT INTO cr_binding_lookups VALUES(1,0,'crate',1,8,'value','item');",
@@ -1942,6 +2330,777 @@ mod edge_input_tests {
         assert!(
             edge_inputs.contains("cr_binding_targets") && edge_inputs.contains("cr_binding_names"),
             "the authorizer reports reads through views and joins: {edge_inputs:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod extern_inventory_tests {
+    use super::*;
+    use crate::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_test_macros::hardwon;
+
+    fn inventory_fixture(conn: &Connection) {
+        crate::analyzer::store::rust_crates::prepare_pin_context(conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO cr_identity VALUES(X'01');
+             INSERT INTO cr_containers_all VALUES(X'01','crate');
+             INSERT INTO cr_dependencies VALUES('dep',X'02',7);
+             INSERT INTO cr_foreign VALUES(X'02',7,'dep');",
+        )
+        .unwrap();
+        conn.execute_batch(super::super::EXTERN_INVENTORY_SQL)
+            .unwrap();
+        // A later source alias is deliberately absent from the fixed inventory.
+        conn.execute_batch("INSERT INTO cr_dependencies VALUES('heap',X'02',7)")
+            .unwrap();
+        conn.execute_batch(OWNERS_SQL).unwrap();
+    }
+
+    fn add_extern(conn: &Connection, name: &str) -> i64 {
+        let owner: i64 = conn
+            .query_row(
+                "SELECT owner FROM cr_binding_owners WHERE crate_key=X'01'
+             AND module_path='crate' AND blob_id=0 AND binder_scope=0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO cr_binding_imports VALUES(11,0,'crate',?1,0,'bound',?2,'public',NULL,0,1)",
+            params![owner, name],
+        )
+        .unwrap();
+        for sql in [
+            MASK_OWNERS_SQL,
+            MASKS_SQL,
+            DESTINATIONS_SQL,
+            SELF_SQL,
+            SEED_DEMANDS_SQL,
+            SEED_PATH_COMPLETE_SQL,
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.prepare(SEED_PATHS_SQL)
+            .unwrap()
+            .execute(["2021"])
+            .unwrap();
+        owner
+    }
+
+    fn settle(conn: &Connection) {
+        // Exercise the real SQL closure and graph algorithm, including its first
+        // monotone closure. Public source/golden tests cover the full derivation.
+        for _ in 0..4 {
+            conn.execute_batch(ADVANCE_DELTA_SQL).unwrap();
+            for sql in [
+                LOOKUPS_SQL,
+                DEMANDS_SQL,
+                SOURCE_OPEN_SQL,
+                OPEN_NAMES_SQL,
+                PRESENT_SQL,
+                ADMIT_SQL,
+                ADVANCE_PATH_COMPLETION_SQL,
+                PATH_COMPLETE_SQL,
+                ADVANCE_IMPORT_COMPLETION_SQL,
+                IMPORT_COMPLETE_SQL,
+            ] {
+                conn.execute_batch(sql).unwrap();
+            }
+            components(conn).unwrap();
+            conn.execute_batch(COMPLETE_SQL).unwrap();
+        }
+    }
+
+    #[test]
+    #[hardwon("#14063: extern RHS lookup entered ordinary import masks and published false cycles")]
+    fn extern_inventory_rhs_owner_is_private_and_targets_real_roots() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        inventory_fixture(&conn);
+        let owner = add_extern(&conn, "dep");
+        settle(&conn);
+        let target: (Vec<u8>,String,String,String) = conn.query_row(
+            "SELECT target_crate_key,target_module_path,target_name,origin FROM cr_binding_targets
+             WHERE owner=?1 AND namespace='type' AND name='bound'",[owner],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+        ).unwrap();
+        assert_eq!(
+            target,
+            (vec![2], "crate".into(), "self".into(), "reexport".into())
+        );
+        let violated: bool = conn
+            .query_row(EXTERN_RHS_INVARIANTS_SQL, [], |row| row.get(0))
+            .unwrap();
+        assert!(
+            !violated,
+            "the RHS owner must not enter SELF, destinations, parents, masks or publication"
+        );
+        let negative: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM cr_binding_edges edge JOIN cr_binding_nodes node ON node.node=edge.source
+             JOIN cr_binding_owners owner ON owner.owner=node.owner WHERE owner.crate_key=X'01'
+             AND owner.module_path='' AND owner.blob_id=0 AND owner.binder_scope=-1 AND edge.negative=1",
+            [],|row|row.get(0),
+        ).unwrap();
+        assert_eq!(
+            negative, 0,
+            "no lexical negative predecessors for the inventory RHS"
+        );
+        let complete: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cr_binding_import_complete WHERE import_ordinal=0 AND namespace='type')",
+            [],|row|row.get(0),
+        ).unwrap();
+        assert!(complete);
+    }
+
+    #[test]
+    fn extern_inventory_synthetic_reads_reject_impostors_and_generic_requests() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        inventory_fixture(&conn);
+        add_extern(&conn, "dep");
+        conn.execute_batch(
+            "INSERT INTO cr_binding_owners(crate_key,module_path,blob_id,binder_scope)
+             VALUES(X'03','',0,-1);
+             INSERT INTO cr_binding_lookups
+             SELECT 11,0,'crate',0,owner,'type','dep' FROM cr_binding_owners
+             WHERE crate_key=X'03' AND module_path='' AND blob_id=0 AND binder_scope=-1;",
+        )
+        .unwrap();
+        conn.execute_batch(GENERIC_SOURCES_SQL).unwrap();
+        conn.execute_batch(
+            "INSERT INTO cr_binding_imports
+             SELECT 11,-1,'crate',owner.owner,0,NULL,'dep','private',NULL,0,0
+             FROM cr_binding_owners owner
+             WHERE owner.crate_key=X'01' AND owner.module_path='crate'
+              AND owner.blob_id=0 AND owner.binder_scope=0;",
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO cr_binding_lookups
+             SELECT 11,-1,'crate',0,owner,'type','dep' FROM cr_binding_owners
+             WHERE crate_key=X'01' AND module_path='' AND blob_id=0 AND binder_scope=-1;",
+        )
+        .unwrap();
+        let reads: i64 = conn
+            .query_row("SELECT COUNT(*) FROM cr_binding_prelude_reads", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            reads, 0,
+            "neither a foreign lookalike nor a generic request can read this inventory"
+        );
+    }
+
+    #[test]
+    #[hardwon("#14063: private extern inventory obligations leaked into published gap rows")]
+    fn extern_inventory_unavailable_is_type_present_and_open_before_first_closure() {
+        for missing in ["missing", "heap", "stale"] {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let conn = store.conn.lock().unwrap();
+            inventory_fixture(&conn);
+            if missing == "stale" {
+                conn.execute_batch("INSERT INTO cr_extern_inventory VALUES('stale',X'02',8)")
+                    .unwrap();
+            }
+            let owner = add_extern(&conn, missing);
+            settle(&conn);
+            let actual: (bool,bool,bool,bool,bool) = conn.query_row(
+                "SELECT
+                 EXISTS(SELECT 1 FROM cr_binding_import_present WHERE import_ordinal=0 AND namespace='type'),
+                 EXISTS(SELECT 1 FROM cr_binding_open_sources WHERE import_ordinal=0 AND namespace='type'),
+                 EXISTS(SELECT 1 FROM cr_binding_import_complete WHERE import_ordinal=0 AND namespace='type'),
+                 EXISTS(SELECT 1 FROM cr_binding_complete WHERE owner=?1 AND namespace='type' AND name='bound'),
+                 EXISTS(SELECT 1 FROM cr_binding_targets WHERE owner=?1 AND name='bound')",
+                [owner],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+            ).unwrap();
+            assert_eq!(
+                actual,
+                (true, true, false, false, false),
+                "unavailable={missing}"
+            );
+            let released: Vec<String> = conn.prepare(
+                "SELECT namespace FROM cr_binding_import_releases_namespace WHERE import_ordinal=0 ORDER BY namespace",
+            ).unwrap().query_map([],|row|row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            assert_eq!(
+                released,
+                vec!["macro", "value"],
+                "only absent non-TYPE namespaces release: {missing}"
+            );
+            let private_type_complete: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM cr_binding_complete done JOIN cr_binding_owners rhs ON rhs.owner=done.owner
+                 WHERE rhs.crate_key=X'01' AND rhs.module_path='' AND rhs.blob_id=0 AND rhs.binder_scope=-1
+                 AND done.namespace='type' AND done.name=?1)",[missing],|row|row.get(0),
+            ).unwrap();
+            assert!(
+                !private_type_complete,
+                "unknown inventory is not proved empty"
+            );
+            for sql in [
+                UNPROVEN_GLOB_GAPS_SQL,
+                MIXED_VISIBILITY_SQL,
+                AMBIGUITY_SQL.as_str(),
+                PENDING_SQL.as_str(),
+            ] {
+                conn.execute_batch(sql).unwrap();
+            }
+            let published: Vec<(String,String,String,String,i64,i64)> = conn.prepare(
+                "SELECT subject,json_extract(detail,'$.namespace'),json_extract(detail,'$.reason'),
+                 json_extract(detail,'$.boundary'),json_extract(detail,'$.member_blob'),
+                 json_extract(detail,'$.binder_scope') FROM cr_gaps ORDER BY subject",
+            ).unwrap().query_map([],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)))
+                .unwrap().collect::<rusqlite::Result<_>>().unwrap();
+            assert_eq!(
+                published,
+                vec![(
+                    "crate::bound".into(),
+                    "type".into(),
+                    "OpenBoundary".into(),
+                    "external_declared_unindexed".into(),
+                    0,
+                    0
+                )],
+                "final writers preserve the ordinary boundary only: {missing}"
+            );
+            let still_open: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM cr_binding_open_names opened
+                 JOIN cr_binding_owners owner ON owner.owner=opened.owner
+                 WHERE owner.crate_key=X'01' AND owner.module_path='' AND owner.blob_id=0
+                 AND owner.binder_scope=-1 AND opened.namespace='type' AND opened.name=?1)",
+                    [missing],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                still_open,
+                "publication must not erase the private TYPE obligation"
+            );
+        }
+    }
+
+    #[test]
+    fn extern_inventory_self_and_generic_requests_keep_distinct_owners() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        inventory_fixture(&conn);
+        add_extern(&conn, "self");
+        conn.execute_batch(GENERIC_SOURCES_SQL).unwrap();
+        conn.execute_batch(
+            "INSERT INTO cr_binding_imports
+             SELECT 11,-1,'crate',owner.owner,0,NULL,'dep','private',NULL,0,0
+             FROM cr_binding_owners owner
+             WHERE owner.crate_key=X'01' AND owner.module_path='crate'
+              AND owner.blob_id=0 AND owner.binder_scope=0;",
+        )
+        .unwrap();
+        conn.prepare(SEED_PATHS_SQL)
+            .unwrap()
+            .execute(["2021"])
+            .unwrap();
+        let ordinary: (String,i64,i64) = conn.query_row(
+            "SELECT owner.module_path,owner.blob_id,owner.binder_scope FROM cr_binding_paths path
+             JOIN cr_binding_owners owner ON owner.owner=path.owner WHERE path.import_ordinal=-1",
+            [],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+        ).unwrap();
+        assert_eq!(ordinary, ("crate".into(), 0, 0));
+        let invalid = conn.execute(
+            "UPDATE cr_binding_imports SET is_extern_crate=1 WHERE import_ordinal=-1",
+            [],
+        );
+        assert!(
+            invalid.is_err(),
+            "generic negative requests cannot become extern declarations"
+        );
+        settle(&conn);
+        let self_key: Vec<u8> = conn.query_row(
+            "SELECT target_crate_key FROM cr_binding_targets WHERE name='bound' AND namespace='type'",
+            [],|row|row.get(0),
+        ).unwrap();
+        assert_eq!(self_key, vec![1]);
+    }
+
+    #[test]
+    #[hardwon(
+        "#14063: the extern-only admission arm scanned ordinary lookups on every fixpoint pass"
+    )]
+    fn extern_inventory_lookup_uses_the_name_key_with_and_without_statistics() {
+        use crate::analyzer::store::planner_statistics::pinned_plans::{pinned_queries, plan_rows};
+        use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+
+        for has_extern in [false, true] {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let conn = store.conn.lock().unwrap();
+            inventory_fixture(&conn);
+            let owner: i64 = conn
+                .query_row(
+                    "SELECT owner FROM cr_binding_owners WHERE crate_key=X'01'
+                     AND module_path='crate' AND blob_id=0 AND binder_scope=0",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            conn.execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<128)
+                 INSERT INTO cr_extern_inventory SELECT 'other'||i,NULL,NULL FROM n",
+            )
+            .unwrap();
+            conn.execute(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048)
+                 INSERT INTO cr_binding_imports
+                 SELECT 11,i,'crate',?1,0,'ordinary'||i,'ordinary'||i,'private',NULL,0,0 FROM n",
+                [owner],
+            )
+            .unwrap();
+            if has_extern {
+                add_extern(&conn, "dep");
+            } else {
+                for sql in [
+                    MASK_OWNERS_SQL,
+                    MASKS_SQL,
+                    DESTINATIONS_SQL,
+                    SELF_SQL,
+                    SEED_DEMANDS_SQL,
+                    SEED_PATH_COMPLETE_SQL,
+                ] {
+                    conn.execute_batch(sql).unwrap();
+                }
+                conn.execute(SEED_PATHS_SQL, ["2021"]).unwrap();
+            }
+            conn.execute_batch(ADVANCE_DELTA_SQL).unwrap();
+            conn.execute_batch(LOOKUPS_SQL).unwrap();
+            let ordinary_lookups: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM cr_binding_lookups lookup
+                     JOIN cr_binding_imports source USING(blob_id,import_ordinal,module_path)
+                     WHERE source.is_extern_crate=0",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(ordinary_lookups >= 6144, "{ordinary_lookups}");
+            let targets: Vec<(Vec<u8>, String, String)> = conn
+                .prepare(
+                    "SELECT target_crate_key,target_module_path,target_name
+                     FROM cr_binding_prelude_reads WHERE blob_id=11 AND import_ordinal=0",
+                )
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert_eq!(
+                targets,
+                if has_extern {
+                    vec![(vec![2], "crate".into(), "self".into())]
+                } else {
+                    Vec::new()
+                },
+                "has_extern={has_extern}: {targets:?}"
+            );
+            let queries = pinned_queries();
+            let opened = queries
+                .iter()
+                .find(|query| query.name == "rust_binding_open_sources")
+                .expect("registered production source-open query");
+            let admitted = queries
+                .iter()
+                .find(|query| query.name == "rust_binding_admit")
+                .expect("registered production admission query");
+            let present = queries
+                .iter()
+                .find(|query| query.name == "rust_binding_present")
+                .expect("registered production import-presence query");
+            for state in PlannerStatisticsState::BOTH {
+                state.install(&conn);
+                // Keep the populated TEMP fixture: explain_pin prepares an empty
+                // context, which would hide this arm's unrelated-input cost.
+                for query in [opened, present] {
+                    let plan = plan_rows(&conn, query).unwrap();
+                    assert!(
+                        plan.iter().any(|row| {
+                            row == "SCAN explicit_extern USING INDEX cr_binding_imports_extern"
+                                || row
+                                    == "SCAN explicit_extern USING COVERING INDEX cr_binding_imports_extern"
+                        }),
+                        "{} must enumerate only staged extern declarations: {state}, has_extern={has_extern}: {plan:?}",
+                        query.name
+                    );
+                    if query.name == "rust_binding_open_sources" {
+                        assert!(
+                            plan.iter()
+                                .any(|row| row.contains("SEARCH inventory USING PRIMARY KEY")),
+                            "{state}, has_extern={has_extern}: {plan:?}"
+                        );
+                        assert!(
+                            !plan.iter().any(|row| row.contains("SCAN inventory")),
+                            "{state}, has_extern={has_extern}: {plan:?}"
+                        );
+                    }
+                }
+                let plan = plan_rows(&conn, admitted).unwrap();
+                let rhs = plan
+                    .iter()
+                    .position(|row| {
+                        row.starts_with("SEARCH rhs USING ")
+                            && row.contains(
+                                "crate_key=? AND module_path=? AND blob_id=? AND binder_scope=?",
+                            )
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("the extern arm must seek its full private owner: {state}, has_extern={has_extern}: {plan:?}")
+                    });
+                let lookup = plan
+                    .iter()
+                    .enumerate()
+                    .skip(rhs + 1)
+                    .find(|(_, row)| {
+                        row.starts_with("SEARCH lookup USING ")
+                            && row.contains("cr_binding_lookups_target")
+                            && row.contains("owner=? AND namespace=?")
+                    })
+                    .map(|(position, _)| position)
+                    .unwrap_or_else(|| {
+                        panic!("the private owner must drive an indexed lookup bucket: {state}, has_extern={has_extern}: {plan:?}")
+                    });
+                assert!(
+                    !plan[rhs..lookup].iter().any(|row| row == "UNION ALL"),
+                    "the lookup seek must be in the private-owner arm: {state}, has_extern={has_extern}: {plan:?}"
+                );
+                assert!(
+                    !plan.iter().any(|row| row.starts_with("SCAN lookup")),
+                    "admission must not scan unrelated lookups: {state}, has_extern={has_extern}: {plan:?}"
+                );
+                eprintln!(
+                    "{state}, has_extern={has_extern}, ordinary_lookups={ordinary_lookups}: {plan:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14063: an unindexed `extern crate core;` dropped the full path of `use core::marker::Send as Marker`, also from enclosed blocks"
+    )]
+    fn unindexed_extern_root_keeps_ordinary_imports_open_with_full_paths() {
+        // An enclosing block owner: none, plain, one that imports a glob
+        // (which may supply the root name, so the inherited answer is unknown),
+        // or one whose sibling import aliases the root name. The probed import
+        // then binds the root name too, so its root lookup starts in its mask
+        // owner and must still see the sibling alias.
+        #[derive(Debug, Clone, Copy)]
+        enum Block {
+            None,
+            Plain,
+            Glob,
+            Alias,
+        }
+        // (extern declaration in the module owner, Marker's owner, expect open)
+        for (declaration, block, expected) in [
+            (None, Block::None, true),
+            (Some(("core", "core")), Block::None, true),
+            (Some(("unindexed", "core")), Block::None, false),
+            (Some(("core", "core")), Block::Plain, true),
+            (Some(("core", "core")), Block::Glob, false),
+            (Some(("core", "core")), Block::Alias, false),
+        ] {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let conn = store.conn.lock().unwrap();
+            inventory_fixture(&conn);
+            let module: i64 = conn
+                .query_row(
+                    "SELECT owner FROM cr_binding_owners WHERE crate_key=X'01'
+                 AND module_path='crate' AND blob_id=0 AND binder_scope=0",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if let Some((imported, bound)) = declaration {
+                conn.execute(
+                    "INSERT INTO cr_binding_imports VALUES(11,0,'crate',?1,0,?2,?3,'private',NULL,0,1)",
+                    params![module, bound, imported],
+                )
+                .unwrap();
+            }
+            let owner = match block {
+                Block::None => module,
+                Block::Plain | Block::Glob | Block::Alias => {
+                    conn.execute(
+                        "INSERT INTO cr_binding_owners(crate_key,module_path,blob_id,binder_scope,parent_owner)
+                         VALUES(X'01','crate',11,5,?1)",
+                        [module],
+                    )
+                    .unwrap();
+                    conn.last_insert_rowid()
+                }
+            };
+            if matches!(block, Block::Glob) {
+                conn.execute(
+                    "INSERT INTO cr_binding_imports VALUES(11,2,'crate',?1,1,NULL,NULL,'private',NULL,1,0)",
+                    [owner],
+                )
+                .unwrap();
+                conn.execute_batch("INSERT INTO cr_binding_segments VALUES(11,2,0,'dep');")
+                    .unwrap();
+            }
+            if matches!(block, Block::Alias) {
+                conn.execute(
+                    "INSERT INTO cr_binding_imports VALUES(11,3,'crate',?1,0,'core','helpers','private',NULL,1,0)",
+                    [owner],
+                )
+                .unwrap();
+                conn.execute_batch("INSERT INTO cr_binding_segments VALUES(11,3,0,'crate');")
+                    .unwrap();
+            }
+            let bound = if matches!(block, Block::Alias) {
+                "core"
+            } else {
+                "Marker"
+            };
+            conn.execute(
+                "INSERT INTO cr_binding_imports VALUES(11,1,'crate',?1,0,?2,'Send','private',NULL,2,0)",
+                params![owner, bound],
+            )
+            .unwrap();
+            conn.execute_batch(
+                "INSERT INTO cr_binding_segments VALUES(11,1,0,'core');
+                 INSERT INTO cr_binding_segments VALUES(11,1,1,'marker');",
+            )
+            .unwrap();
+            for sql in [
+                MASK_OWNERS_SQL,
+                MASKS_SQL,
+                DESTINATIONS_SQL,
+                SELF_SQL,
+                SEED_DEMANDS_SQL,
+                SEED_PATH_COMPLETE_SQL,
+            ] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.prepare(SEED_PATHS_SQL)
+                .unwrap()
+                .execute(["2021"])
+                .unwrap();
+            settle(&conn);
+            let open: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM cr_binding_open_sources
+                 WHERE blob_id=11 AND import_ordinal=1 AND namespace='type')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(open, expected, "{declaration:?} {block:?}");
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#15551: nested block-local extern prelude, fallback blocker, and dependencies arm must keep indexed plans"
+    )]
+    fn block_local_extern_stratification_and_fallback_keep_indexed_plans() {
+        use crate::analyzer::store::planner_statistics::pinned_plans::{pinned_queries, plan_rows};
+        use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        inventory_fixture(&conn);
+        let module: i64 = conn
+            .query_row(
+                "SELECT owner FROM cr_binding_owners WHERE crate_key=X'01'
+                 AND module_path='crate' AND blob_id=0 AND binder_scope=0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO cr_binding_owners(crate_key,module_path,blob_id,binder_scope,parent_owner)
+             VALUES(X'01','crate',11,5,?1)",
+            [module],
+        )
+        .unwrap();
+        let l1 = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO cr_binding_owners(crate_key,module_path,blob_id,binder_scope,parent_owner)
+             VALUES(X'01','crate',11,9,?1)",
+            [l1],
+        )
+        .unwrap();
+        let l2 = conn.last_insert_rowid();
+        // Unresolved named import `use missing as dep;` in M must block L2's
+        // extern-prelude read for `dep` even once M and L1 are complete.
+        conn.execute(
+            "INSERT INTO cr_binding_imports VALUES(11,0,'crate',?1,0,'dep','missing','private',NULL,0,0)",
+            [module],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cr_binding_imports VALUES(11,1,'crate',?1,0,'f','dep','private',NULL,0,0)",
+            [l2],
+        )
+        .unwrap();
+        for sql in [
+            MASK_OWNERS_SQL,
+            MASKS_SQL,
+            DESTINATIONS_SQL,
+            SELF_SQL,
+            SEED_DEMANDS_SQL,
+            SEED_PATH_COMPLETE_SQL,
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.prepare(SEED_PATHS_SQL)
+            .unwrap()
+            .execute(["2021"])
+            .unwrap();
+        settle(&conn);
+        let prelude_hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cr_binding_prelude_reads WHERE blob_id=11 AND import_ordinal=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            prelude_hits, 0,
+            "unresolved ancestor named import must block nested extern-prelude read"
+        );
+        let queries = pinned_queries();
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            for name in [
+                "rust_binding_dependencies_sql",
+                "rust_binding_fallback_requests",
+                "rust_binding_paths",
+                "rust_binding_admit",
+            ] {
+                let query = queries
+                    .iter()
+                    .find(|query| query.name == name)
+                    .unwrap_or_else(|| panic!("missing pinned query {name}"));
+                let plan = plan_rows(&conn, query).unwrap();
+                assert!(
+                    !plan.iter().any(|row| row.contains("AUTOMATIC")),
+                    "{name} ({state}): unexpected automatic index: {plan:?}"
+                );
+                assert!(
+                    !plan.iter().any(|row| row.starts_with("SCAN lookup")),
+                    "{name} ({state}): unexpected lookup scan: {plan:?}"
+                );
+                assert!(
+                    !plan.iter().any(|row| {
+                        row.starts_with("SCAN named") || row.starts_with("SCAN blocker")
+                    }),
+                    "{name} ({state}): unexpected named/blocker scan: {plan:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#15551: a settled block-local root binding must not acquire a negative edge to an open outer scope"
+    )]
+    fn settled_local_root_binding_does_not_wait_on_open_outer_scope() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        inventory_fixture(&conn);
+        let module: i64 = conn
+            .query_row(
+                "SELECT owner FROM cr_binding_owners WHERE crate_key=X'01'
+                 AND module_path='crate' AND blob_id=0 AND binder_scope=0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        // Open the outer module's `dep` binding (as an unindexed glob does).
+        conn.execute(
+            "INSERT INTO cr_binding_open_names(owner,namespace,name,boundary)
+             VALUES(?1,'type','dep','external_declared_unindexed')",
+            [module],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cr_binding_owners(crate_key,module_path,blob_id,binder_scope,parent_owner)
+             VALUES(X'01','crate',11,5,?1)",
+            [module],
+        )
+        .unwrap();
+        let block = conn.last_insert_rowid();
+        // Block-local `use ::dep as dep;` settles `dep` in the block via extern_prelude,
+        // and `use dep::foo;` uses that settled local root.
+        conn.execute(
+            "INSERT INTO cr_binding_imports VALUES(11,0,'crate',?1,0,'dep','dep','private',NULL,0,0)",
+            [block],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cr_binding_absolute_sources VALUES(11,0,'crate')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cr_binding_imports VALUES(11,1,'crate',?1,0,'foo','foo','private',NULL,1,0)",
+            [block],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO cr_binding_segments VALUES(11,1,0,'dep')", [])
+            .unwrap();
+        for sql in [
+            MASK_OWNERS_SQL,
+            MASKS_SQL,
+            DESTINATIONS_SQL,
+            SELF_SQL,
+            SEED_DEMANDS_SQL,
+            SEED_PATH_COMPLETE_SQL,
+        ] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.prepare(SEED_PATHS_SQL)
+            .unwrap()
+            .execute(["2021"])
+            .unwrap();
+        settle(&conn);
+        let local_dep_settled: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM cr_binding_targets
+                 WHERE owner=?1 AND namespace='type' AND name='dep' AND origin='reexport')",
+                [block],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            local_dep_settled,
+            "use ::dep as dep must settle dep locally as a reexport"
+        );
+        let neg_parent_edges: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cr_binding_edges edge
+                 JOIN cr_binding_nodes src ON src.node=edge.source
+                 JOIN cr_binding_nodes dst ON dst.node=edge.target
+                 WHERE src.owner=?1 AND src.namespace='type' AND src.name='foo'
+                 AND dst.owner=?2 AND dst.namespace='type' AND dst.name='dep'
+                 AND edge.negative=1",
+                params![block, module],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            neg_parent_edges, 0,
+            "settled local dep must not keep a negative edge to the open outer module"
+        );
+        let foo_complete: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM cr_binding_complete
+                 WHERE owner=?1 AND namespace='type' AND name='foo')",
+                [block],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            foo_complete,
+            "use dep::foo must close once local use ::dep as dep settles dep, even while outer module dep is open"
         );
     }
 }

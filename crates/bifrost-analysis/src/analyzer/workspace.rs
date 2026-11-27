@@ -36,9 +36,9 @@ use crate::analyzer::semantic_model::SemanticModelRuntimeOutcome;
 use crate::analyzer::semantic_model::SemanticPackCatalog;
 use crate::analyzer::semantic_model::SubprocessPolicy;
 use crate::analyzer::semantic_model::acquire_active_semantic_models_with_inputs;
-use crate::analyzer::semantic_model::prepare_installed_dependency_packs;
+use crate::analyzer::semantic_model::prepare_installed_dependency_packs_for_release;
 
-use crate::analyzer::store::StoreError;
+use brokk_bifrost_store_api::error::StoreError;
 
 use crate::analyzer::tree_sitter_analyzer::WorkspaceBuildSnapshot;
 
@@ -195,7 +195,7 @@ impl SharedAnalyzerCache {
             // `WorkspaceId::for_root` canonicalizes, and a canonicalization
             // that fails after the directory is unlinked would produce a
             // different identity than the build published under.
-            crate::analyzer::store::WorkspaceId::for_root(image_root),
+            brokk_bifrost_store_api::snapshot::WorkspaceId::for_root(image_root),
         )
     }
 }
@@ -215,13 +215,13 @@ impl SharedAnalyzerCache {
 #[doc(hidden)]
 pub struct WorkspaceProjectionLease {
     store: Arc<crate::analyzer::store::AnalyzerStore>,
-    workspace_id: crate::analyzer::store::WorkspaceId,
+    workspace_id: brokk_bifrost_store_api::snapshot::WorkspaceId,
 }
 
 impl WorkspaceProjectionLease {
     pub(crate) fn new(
         store: Arc<crate::analyzer::store::AnalyzerStore>,
-        workspace_id: crate::analyzer::store::WorkspaceId,
+        workspace_id: brokk_bifrost_store_api::snapshot::WorkspaceId,
     ) -> Self {
         // Ephemeral stores can also be shared by retained snapshots. Their
         // request projections need the same cleanup as persistent stores.
@@ -259,7 +259,7 @@ pub(crate) struct SelectedConfigurationProject {
 
 struct SelectedConfigurationPublication {
     store: Arc<crate::analyzer::store::AnalyzerStore>,
-    snapshot: crate::analyzer::store::WorkspaceSnapshotId,
+    snapshot: brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
     _projection_lease: Option<Arc<WorkspaceProjectionLease>>,
 }
 
@@ -369,7 +369,7 @@ impl ConfigurationSource for StoredManifestSource {
 
 struct StoredConfigurationSource {
     store: Arc<crate::analyzer::store::AnalyzerStore>,
-    snapshot: crate::analyzer::store::WorkspaceSnapshotId,
+    snapshot: brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
 }
 impl ConfigurationSource for StoredConfigurationSource {
     fn bytes(&self, path: &str) -> std::io::Result<Option<Vec<u8>>> {
@@ -396,7 +396,7 @@ impl SelectedConfigurationProject {
         project: Arc<dyn Project>,
         language: Language,
         store: Arc<crate::analyzer::store::AnalyzerStore>,
-        snapshot: crate::analyzer::store::WorkspaceSnapshotId,
+        snapshot: brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
         projection_lease: Option<Arc<WorkspaceProjectionLease>>,
     ) -> Self {
         let naming_source = (language == Language::Rust).then(|| StoredManifestSource {
@@ -602,6 +602,12 @@ impl Project for SelectedConfigurationProject {
             .map(|slot| slot.inventory(self.as_project()));
         self.project.all_files()
     }
+    fn authoritative_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+        let _project_read = self
+            .project_read_slot()
+            .map(|slot| slot.inventory(self.as_project()));
+        self.project.authoritative_files()
+    }
     fn all_files_shared(&self) -> std::io::Result<Arc<BTreeSet<ProjectFile>>> {
         let _project_read = self
             .project_read_slot()
@@ -642,6 +648,24 @@ impl Project for SelectedConfigurationProject {
             .project_read_slot()
             .map(|slot| slot.inventory(self.as_project()));
         self.project.all_files_with_omissions()
+    }
+    fn all_files_with_ignore_observation(
+        &self,
+    ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ObservedWorkspaceFileListing> {
+        let _project_read = self
+            .project_read_slot()
+            .map(|slot| slot.inventory(self.as_project()));
+        self.project.all_files_with_ignore_observation()
+    }
+    fn all_files_with_ignore_observation_for(
+        &self,
+        additional_files: &BTreeSet<ProjectFile>,
+    ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ObservedWorkspaceFileListing> {
+        let _project_read = self
+            .project_read_slot()
+            .map(|slot| slot.inventory(self.as_project()));
+        self.project
+            .all_files_with_ignore_observation_for(additional_files)
     }
     fn workspace_file_listing_count(&self) -> usize {
         self.project.workspace_file_listing_count()
@@ -685,6 +709,21 @@ impl Project for SelectedConfigurationProject {
             .map(|slot| slot.git_ignore(self.as_project(), path));
         self.project.is_gitignored(path)
     }
+    fn retained_ignore_input_paths(&self) -> Vec<PathBuf> {
+        self.project.retained_ignore_input_paths()
+    }
+
+    fn preflight_ignore_input_timestamps(
+        &self,
+        changed: &BTreeSet<ProjectFile>,
+        directory_scopes: &BTreeSet<ProjectFile>,
+    ) -> Result<
+        brokk_bifrost_core::analyzer::project::IgnoreInputPreflight,
+        brokk_bifrost_core::analyzer::project::InputReceiptUnavailable,
+    > {
+        self.project
+            .preflight_ignore_input_timestamps(changed, directory_scopes)
+    }
     fn retained_ignore_observation(
         &self,
     ) -> brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation {
@@ -699,6 +738,12 @@ impl Project for SelectedConfigurationProject {
     > {
         self.project.ignore_observation_for_files(files)
     }
+    fn bind_listing(
+        &self,
+        listing: &brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing,
+    ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ObservedWorkspaceFileListing> {
+        self.project.bind_listing(listing)
+    }
 
     fn is_bifrostignored(
         &self,
@@ -708,6 +753,12 @@ impl Project for SelectedConfigurationProject {
             .project_read_slot()
             .map(|slot| slot.ignore_rules(self.as_project()));
         self.project.is_bifrostignored(path)
+    }
+    fn probe_exact_path_absence(
+        &self,
+        rel_path: &Path,
+    ) -> brokk_bifrost_core::analyzer::project::ProjectPathAbsence {
+        self.project.probe_exact_path_absence(rel_path)
     }
     fn invalidate_cached_file_listing(&self) {
         self.project.invalidate_cached_file_listing();
@@ -1042,6 +1093,82 @@ impl CodeUnitIndex for EmptyAnalyzer {
         _auto_quote: bool,
     ) -> std::collections::BTreeSet<crate::analyzer::CodeUnit> {
         std::collections::BTreeSet::new()
+    }
+
+    fn known_refused_sources(
+        &self,
+    ) -> Vec<(
+        Language,
+        brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedFile,
+    )> {
+        Vec::new()
+    }
+
+    fn indexed_source_files(&self) -> crate::analyzer::QueryBatch<ProjectFile> {
+        use brokk_bifrost_core::analyzer::query_batch::{
+            KnownNonIndexedFile, QueryIncompleteReason,
+        };
+
+        if self.update_error.is_some() || self.full_refresh_pending {
+            return crate::analyzer::QueryBatch::incomplete_inventory(
+                Vec::new(),
+                0,
+                vec![QueryIncompleteReason::unknown_inventory()],
+            );
+        }
+        let listing = self
+            .build_context
+            .as_ref()
+            .and_then(|context| context.store_context().membership.as_ref())
+            .and_then(|membership| membership.listing().ok())
+            .cloned()
+            .or_else(|| self.project.cached_listing_if_available().ok().flatten());
+        let Some((files, omissions)) = listing else {
+            return crate::analyzer::QueryBatch::incomplete_inventory(
+                Vec::new(),
+                0,
+                vec![QueryIncompleteReason::unknown_inventory()],
+            );
+        };
+        let mut known_non_indexed = Vec::new();
+        let mut incomplete_reasons = Vec::new();
+        for file in files.iter() {
+            if Language::from_path(file.rel_path()) == Language::None {
+                known_non_indexed.push(KnownNonIndexedFile::unindexed_file_type(
+                    file.rel_path().to_path_buf(),
+                ));
+            } else {
+                // An analyzable source file present in an EmptyAnalyzer means
+                // its language delegate was not built; fail closed.
+                incomplete_reasons.push(QueryIncompleteReason::unknown_inventory());
+            }
+        }
+        for omission in omissions.iter() {
+            match KnownNonIndexedFile::classify_listing_omission(omission.clone(), |o| {
+                crate::analyzer::languages::omission_hides_workspace_source(std::iter::empty(), o)
+            }) {
+                Ok(known) => known_non_indexed.push(known),
+                Err(reason) => incomplete_reasons.push(reason),
+            }
+        }
+        known_non_indexed.sort();
+        known_non_indexed.dedup();
+        incomplete_reasons.sort();
+        incomplete_reasons.dedup();
+        if incomplete_reasons.is_empty() {
+            crate::analyzer::QueryBatch::complete_with_known_non_indexed(
+                Vec::new(),
+                0,
+                known_non_indexed,
+            )
+        } else {
+            crate::analyzer::QueryBatch::incomplete_with_reasons(
+                Vec::new(),
+                0,
+                known_non_indexed,
+                incomplete_reasons,
+            )
+        }
     }
 }
 
@@ -1444,6 +1571,23 @@ pub struct DependencyPackEcosystemOutcome {
     pub preparation: Option<DependencyPackPreparationOutcome>,
 }
 
+impl DependencyPackEcosystemOutcome {
+    /// Clear this invocation's work counters. Informational evidence includes
+    /// semantic standard-library expectations, so it stays.
+    pub(crate) fn clear_work_counters(&mut self) {
+        self.discovery.profile.metadata_inputs_considered = 0;
+        self.discovery.profile.dependencies_resolved = 0;
+        if let Some(preparation) = &mut self.preparation {
+            preparation.profile = Default::default();
+            preparation.jdk_alias_outcomes.clear();
+            for pack in &mut preparation.packs {
+                pack.status =
+                    crate::analyzer::semantic_model::DependencyPackPreparationStatus::Reused;
+            }
+        }
+    }
+}
+
 /// Result of one host-owned activation transaction.
 #[derive(Debug, Clone)]
 pub struct DependencyPackActivationOutcome {
@@ -1468,7 +1612,7 @@ struct DependencyPackPublicationEvidence {
     pending_languages: Vec<Language>,
     jdk_artifacts: Option<HashMap<PathBuf, SemanticModelActivationEvidence>>,
     python_runtime:
-        Option<crate::analyzer::store::python_runtime::PythonRuntimeProviderPublication>,
+        Option<brokk_bifrost_store_api::python_runtime::PythonRuntimeProviderPublication>,
 }
 
 /// Correlate a configured source toolchain with the exact pack produced from
@@ -1545,7 +1689,88 @@ impl DependencyPackActivationOutcome {
             .runtime
             .as_ref()
             .is_some_and(|runtime| matches!(runtime, SemanticModelRuntimeOutcome::Ready { .. }))
+            && self.approximate_standard_libraries_selected()
     }
+
+    /// An approximate standard library counts as complete only where the pack
+    /// it requests was selected (#13869). Discovery cannot know that, so it
+    /// records the expectation and this reads the runtime's answer: a missing
+    /// pack leaves the workspace's standard-library calls unmodeled, and
+    /// reporting that as complete would hide the gap. A declared dependency
+    /// can also select strictly (for example a target-free pack for the exact
+    /// nightly); that satisfies its approximate fallback without weakening
+    /// unpinned or other-release expectations.
+    fn approximate_standard_libraries_selected(&self) -> bool {
+        use crate::analyzer::semantic_model::dependency::StandardLibraryPackSelection;
+        let Some(SemanticModelRuntimeOutcome::Ready { active, .. }) = self.runtime.as_ref() else {
+            return false;
+        };
+        let selected_shards = active.shards();
+        self.ecosystems.iter().all(|outcome| {
+            outcome
+                .discovery
+                .standard_library_pack_expectations()
+                .filter(|expectation| expectation.approximate())
+                .all(|expectation| {
+                    selected_shards.iter().any(|shard| {
+                        shard.manifest.pack_id == expectation.pack_id
+                            && (shard.approximate()
+                                || matches!(
+                                    &expectation.selection,
+                                    StandardLibraryPackSelection::Declared { .. }
+                                ))
+                    })
+                })
+        })
+    }
+
+    /// Whether a fresh activation on unchanged inputs returns this outcome
+    /// again, so that it may be reused without rerunning (#14705 Tier 1).
+    /// That holds for a complete outcome, and for an incomplete one whose
+    /// incompleteness follows only from recorded reads: the reuse decision
+    /// re-checks those reads, and the key covers the rest. Cancelled and
+    /// transient outcomes never qualify.
+    pub(crate) fn reusable_for_unchanged_inputs(&self) -> bool {
+        self.ecosystems
+            .iter()
+            .all(DependencyPackEcosystemOutcome::reusable_for_unchanged_inputs)
+            && self
+                .runtime
+                .as_ref()
+                .is_some_and(|runtime| matches!(runtime, SemanticModelRuntimeOutcome::Ready { .. }))
+    }
+}
+
+impl DependencyPackEcosystemOutcome {
+    /// The per-ecosystem half of
+    /// [`DependencyPackActivationOutcome::reusable_for_unchanged_inputs`], and
+    /// the rule for replaying one ecosystem while others run again.
+    pub(crate) fn reusable_for_unchanged_inputs(&self) -> bool {
+        ecosystem_outcome_reusable(&self.discovery, self.preparation.as_ref())
+    }
+}
+
+///
+/// Discovery qualifies when no diagnostic or reason is unrecorded (the
+/// predicate carry uses) and, if it is incomplete, a diagnostic or a typed
+/// reason names why. An incomplete discovery that names nothing is a defect,
+/// so it fails closed.
+/// Preparation qualifies only when complete: the carry gate
+/// (`DependencyDiscoveryEvidence::with_retained_status`), which reuse also
+/// checks through the evidence, refuses any incomplete preparation or one
+/// with diagnostics, and reuse and carry keep one rule.
+fn ecosystem_outcome_reusable(
+    discovery: &DependencyDiscoveryOutcome,
+    preparation: Option<&DependencyPackPreparationOutcome>,
+) -> bool {
+    !discovery.cancelled
+        && !discovery.has_unrecorded_diagnostics()
+        && (discovery.complete
+            || discovery.incomplete_reason.is_some()
+            || !discovery.diagnostics.is_empty())
+        && preparation.is_some_and(|preparation| {
+            preparation.complete && !preparation.cancelled && preparation.diagnostics.is_empty()
+        })
 }
 
 impl PythonSemanticModelActivationOutcome {
@@ -1555,6 +1780,40 @@ impl PythonSemanticModelActivationOutcome {
                 .runtime
                 .as_ref()
                 .is_some_and(|runtime| matches!(runtime, SemanticModelRuntimeOutcome::Ready { .. }))
+    }
+}
+
+/// A Full activation's ecosystem outcomes, in its order, made of a Subset's
+/// fresh outcomes and the base activation's outcomes for every other
+/// ecosystem. `None` when the Subset refreshed an ecosystem the base does not
+/// have, because then the result covers what no Full activation built.
+fn compose_subset_with_base(
+    base: &[DependencyPackEcosystemOutcome],
+    refreshed: &[DependencyPackEcosystemOutcome],
+) -> Option<Vec<DependencyPackEcosystemOutcome>> {
+    refreshed
+        .iter()
+        .all(|fresh| {
+            base.iter()
+                .any(|outcome| outcome.ecosystem == fresh.ecosystem)
+        })
+        .then(|| {
+            base.iter()
+                .map(|outcome| {
+                    refreshed
+                        .iter()
+                        .find(|fresh| fresh.ecosystem == outcome.ecosystem)
+                        .unwrap_or(outcome)
+                        .clone()
+                })
+                .collect()
+        })
+}
+
+/// Label a republished retained activation as served from the cache.
+fn mark_runtime_cached(outcome: &mut DependencyPackActivationOutcome) {
+    if let Some(SemanticModelRuntimeOutcome::Ready { lifecycle, .. }) = &mut outcome.runtime {
+        *lifecycle = crate::analyzer::semantic_model::SemanticModelRuntimeLifecycle::Cached;
     }
 }
 
@@ -1571,7 +1830,7 @@ fn python_runtime_publication(
     activation: &mut SemanticModelActivationRequest,
     context: &DependencyPackWorkspaceContext<'_>,
 ) -> Result<
-    Option<crate::analyzer::store::python_runtime::PythonRuntimeProviderPublication>,
+    Option<brokk_bifrost_store_api::python_runtime::PythonRuntimeProviderPublication>,
     StoreError,
 > {
     for support in crate::analyzer::languages::registered_language_supports() {
@@ -1776,6 +2035,7 @@ impl WorkspaceAnalyzer {
             None,
             DependencyPackPublicationKind::Full,
             None,
+            None,
         )
     }
 
@@ -1793,9 +2053,11 @@ impl WorkspaceAnalyzer {
             None,
             DependencyPackPublicationKind::Subset,
             None,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn activate_dependency_packs_with_inputs(
         &self,
         config: &AnalyzerConfig,
@@ -1804,6 +2066,9 @@ impl WorkspaceAnalyzer {
         inputs: Option<&ActivationInputs>,
         kind: DependencyPackPublicationKind,
         handoff: Option<StagedDependencyDiscoveryHandoff>,
+        pre_discovery_request: Option<
+            &crate::analyzer::semantic_model::SemanticModelActivationRequest,
+        >,
     ) -> DependencyPackActivationOutcome {
         if let Err(reason) =
             self.bind_host_activation_context(Arc::clone(&context.activation.host_activation))
@@ -1826,11 +2091,61 @@ impl WorkspaceAnalyzer {
 
         context.catalog.with_activation_publication(|| {
             self.activate_dependency_packs_in_publication(
-                config, ecosystems, context, inputs, kind, handoff,
+                config,
+                ecosystems,
+                context,
+                inputs,
+                kind,
+                handoff,
+                pre_discovery_request,
             )
         })
     }
 
+    /// Publish the retained activation's snapshot again: the shared step of
+    /// both reuse decisions, which skip resolution, acquisition and the overlay.
+    fn republish_retained_activation(
+        &self,
+        context: &DependencyPackWorkspaceContext<'_>,
+        outcome: &DependencyPackActivationOutcome,
+    ) -> Result<bool, crate::analyzer::semantic_model::CatalogError> {
+        if context.cancellation.is_cancelled() {
+            return Err(crate::analyzer::semantic_model::CatalogError::Cancelled);
+        }
+        context
+            .catalog
+            .verify_selected_release_entries_available(&context.activation.release_selection)?;
+        if let Some(persistence) = context.persistence {
+            context
+                .catalog
+                .reconcile_workspace_active_set(persistence.scope_id, persistence.store)?;
+        }
+        let Some(SemanticModelRuntimeOutcome::Ready { snapshot, .. }) = &outcome.runtime else {
+            unreachable!("retained activation is Ready")
+        };
+        // The retained model backing can belong to a live predecessor. Any
+        // new provider diagnostic invalidates reuse and must be produced by
+        // the normal activation path on this analyzer instead.
+        let diagnostics = crate::analyzer::store::active_models::PublicationDiagnostics::default();
+        crate::analyzer::semantic_model::runtime::publish_active_models(
+            self.analyzer(),
+            context.catalog,
+            context.persistence,
+            snapshot.active_models(),
+            &diagnostics,
+            context.cancellation,
+        )?;
+        if context.cancellation.is_cancelled() {
+            return Err(crate::analyzer::semantic_model::CatalogError::Cancelled);
+        }
+        let clean = diagnostics
+            .lock()
+            .expect("publication diagnostics lock")
+            .is_empty();
+        Ok(clean)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn activate_dependency_packs_in_publication(
         &self,
         config: &AnalyzerConfig,
@@ -1839,6 +2154,9 @@ impl WorkspaceAnalyzer {
         inputs: Option<&ActivationInputs>,
         kind: DependencyPackPublicationKind,
         handoff: Option<StagedDependencyDiscoveryHandoff>,
+        pre_discovery_request: Option<
+            &crate::analyzer::semantic_model::SemanticModelActivationRequest,
+        >,
     ) -> DependencyPackActivationOutcome {
         let mut activation =
             self.dependency_pack_activation_inputs(ecosystems, &context, inputs, kind);
@@ -1855,6 +2173,35 @@ impl WorkspaceAnalyzer {
                 cache,
             )
         });
+        let subset_full_same_generation_key = (kind == DependencyPackPublicationKind::Subset)
+            .then(|| {
+                let cache = cache?;
+                let base = cache.peek_subset_base()?;
+                let full_ecosystems = base
+                    .outcome
+                    .ecosystems
+                    .iter()
+                    .map(|outcome| outcome.ecosystem)
+                    .collect::<Vec<_>>();
+                let full_context = DependencyPackWorkspaceContext {
+                    activation: pre_discovery_request.unwrap_or(context.activation),
+                    ..context
+                };
+                let full_activation = self.dependency_pack_activation_inputs(
+                    &full_ecosystems,
+                    &full_context,
+                    None,
+                    DependencyPackPublicationKind::Full,
+                );
+                crate::analyzer::semantic_model::runtime::DependencyActivationKey::new(
+                    config,
+                    &full_ecosystems,
+                    &full_context,
+                    &full_activation,
+                    cache,
+                )
+            })
+            .flatten();
         // Check before discovery. The key covers the discovery inputs and the
         // retained entry revalidates every recorded external read (#11890).
         // Comparing after discovery would discard fresh completeness evidence,
@@ -1868,40 +2215,10 @@ impl WorkspaceAnalyzer {
                 context.catalog,
                 ecosystems,
                 |mut outcome| {
-                    let republish =
-                        || -> Result<(), crate::analyzer::semantic_model::CatalogError> {
-                            if context.cancellation.is_cancelled() {
-                                return Err(
-                                    crate::analyzer::semantic_model::CatalogError::Cancelled,
-                                );
-                            }
-                            if let Some(persistence) = context.persistence {
-                                context.catalog.reconcile_workspace_active_set(
-                                    persistence.scope_id,
-                                    persistence.store,
-                                )?;
-                            }
-                            let Some(SemanticModelRuntimeOutcome::Ready { snapshot, .. }) =
-                                &outcome.runtime
-                            else {
-                                unreachable!("retained activation is Ready")
-                            };
-                            crate::analyzer::semantic_model::runtime::publish_active_models(
-                                self.analyzer(),
-                                context.catalog,
-                                context.persistence,
-                                snapshot.active_models(),
-                                context.cancellation,
-                            )?;
-                            if context.cancellation.is_cancelled() {
-                                return Err(
-                                    crate::analyzer::semantic_model::CatalogError::Cancelled,
-                                );
-                            }
-                            Ok(())
-                        };
-                    if let Err(error) = republish() {
-                        return DependencyPackActivationOutcome {
+                    match self.republish_retained_activation(&context, &outcome) {
+                        Ok(true) => {}
+                        Ok(false) => return None,
+                        Err(error) => return Some(DependencyPackActivationOutcome {
                             ecosystems: outcome.ecosystems,
                             runtime: Some(
                                 crate::analyzer::semantic_model::runtime::catalog_lifecycle_error(
@@ -1911,27 +2228,49 @@ impl WorkspaceAnalyzer {
                                 ),
                             ),
                             diagnostic_refresh_required: false,
-                        };
+                        }),
                     }
                     // This invocation replayed evidence; it performed no
                     // discovery or dependency preparation work.
                     for ecosystem in &mut outcome.ecosystems {
-                        // Informational evidence includes semantic standard-
-                        // library expectations, so retain it while clearing
-                        // only this invocation's work counters.
-                        ecosystem.discovery.profile.metadata_inputs_considered = 0;
-                        ecosystem.discovery.profile.dependencies_resolved = 0;
-                        if let Some(preparation) = &mut ecosystem.preparation {
-                            preparation.profile = Default::default();
-                        }
+                        ecosystem.clear_work_counters();
                     }
-                    if let Some(SemanticModelRuntimeOutcome::Ready { lifecycle, .. }) =
-                        &mut outcome.runtime
-                    {
-                        *lifecycle =
-                            crate::analyzer::semantic_model::SemanticModelRuntimeLifecycle::Cached;
+                    mark_runtime_cached(&mut outcome);
+                    Some(outcome)
+                },
+            )
+        {
+            return outcome;
+        }
+        if kind == DependencyPackPublicationKind::Subset
+            && let Some(cache) = cache
+            && let Some(outcome) = cache.reuse_subset_dependency_activation(
+                subset_full_same_generation_key.as_ref(),
+                context.cancellation,
+                self.analyzer(),
+                context.catalog,
+                ecosystems,
+                |mut outcome| {
+                    match self.republish_retained_activation(&context, &outcome) {
+                        Ok(true) => {}
+                        Ok(false) => return None,
+                        Err(error) => return Some(DependencyPackActivationOutcome {
+                            ecosystems: outcome.ecosystems,
+                            runtime: Some(
+                                crate::analyzer::semantic_model::runtime::catalog_lifecycle_error(
+                                    activation.request.limits,
+                                    "republish retained activation",
+                                    error,
+                                ),
+                            ),
+                            diagnostic_refresh_required: false,
+                        }),
                     }
-                    outcome
+                    for ecosystem in &mut outcome.ecosystems {
+                        ecosystem.clear_work_counters();
+                    }
+                    mark_runtime_cached(&mut outcome);
+                    Some(outcome)
                 },
             )
         {
@@ -1976,6 +2315,48 @@ impl WorkspaceAnalyzer {
                 }
                 continue;
             }
+            // Tier 1 for one ecosystem (#14705): replay it when its retained
+            // outcome still holds, so only the others run again.
+            let replay_key = if kind == DependencyPackPublicationKind::Full {
+                same_generation_key.as_ref()
+            } else {
+                subset_full_same_generation_key.as_ref()
+            };
+            if let Some(cache) = cache
+                && let Some(replayed) =
+                    cache.replay_ecosystem(replay_key, ecosystem, self.analyzer())
+            {
+                let crate::analyzer::semantic_model::runtime::ReplayedEcosystem {
+                    mut outcome,
+                    evidence,
+                    rust_cargo_graph,
+                } = replayed;
+                outcome.clear_work_counters();
+                if ecosystem == DependencyPackEcosystem::Cargo {
+                    activation.rust_cargo_graph = rust_cargo_graph;
+                }
+                activation.request.approximate_standard_libraries.extend(
+                    outcome
+                        .discovery
+                        .approximate_standard_libraries(ecosystem.label()),
+                );
+                let preparation = outcome
+                    .preparation
+                    .as_ref()
+                    .expect("a reusable ecosystem outcome prepared");
+                debug_assert!(
+                    preparation.failures.is_empty(),
+                    "a complete preparation has no failures: {preparation:?}"
+                );
+                activation
+                    .request
+                    .evidence
+                    .extend(preparation.evidence.iter().cloned());
+                publication_evidence
+                    .push((ecosystem.languages().to_vec().into_boxed_slice(), evidence));
+                outcomes.push(outcome);
+                continue;
+            }
             let (resolver, limits, captured_discovery) =
                 if let Some((handoff, changed_slot, inputs, memo)) = &mut handoff_verification
                     && let Some(entry) = handoff.take_ecosystem(ecosystem)
@@ -1990,9 +2371,7 @@ impl WorkspaceAnalyzer {
                             && self.analyzer().project().ignore_rules_digest().is_ok();
                     let external_eligible =
                         DependencyDiscoveryEvidence::carry_eligible_external_reads_for_parts(
-                            entry.discovery.outcome.has_unrecorded_diagnostics(|code| {
-                                resolver.diagnostic_follows_recorded_reads(code)
-                            }),
+                            entry.discovery.outcome.has_unrecorded_diagnostics(),
                             0,
                             entry.discovery.external_reads.complete,
                             &entry.discovery.external_reads.keys,
@@ -2065,6 +2444,7 @@ impl WorkspaceAnalyzer {
                     &discovery.dependencies,
                     &limits,
                     Some(context.cancellation),
+                    &context.activation.release_selection,
                 )
             };
             if preparation.cancelled {
@@ -2091,9 +2471,6 @@ impl WorkspaceAnalyzer {
                         self.retention_budget(),
                     );
                 let mut failure_evidence = DependencyDiscoveryEvidence::from_outcome(&discovery)
-                    .with_diagnostics_judged_by(&discovery, |code| {
-                        resolver.diagnostic_follows_recorded_reads(code)
-                    })
                     .with_retained_status(retained_status)
                     .with_preparation_failures(
                         &discovery.dependencies,
@@ -2131,7 +2508,11 @@ impl WorkspaceAnalyzer {
             ecosystems,
             kind,
             &context,
-            same_generation_key,
+            if kind == DependencyPackPublicationKind::Full {
+                same_generation_key
+            } else {
+                subset_full_same_generation_key
+            },
         )
     }
 
@@ -2287,12 +2668,13 @@ impl WorkspaceAnalyzer {
                         discovery.dependencies.len()
                     )
                 });
-                prepare_installed_dependency_packs(
+                prepare_installed_dependency_packs_for_release(
                     context.catalog,
                     resolver.adapter(),
                     &discovery.dependencies,
                     &limits,
                     Some(context.cancellation),
+                    &context.activation.release_selection,
                 )
             };
             if preparation.outcome.cancelled {
@@ -2373,9 +2755,6 @@ impl WorkspaceAnalyzer {
                         self.retention_budget(),
                     );
                 let mut failure_evidence = DependencyDiscoveryEvidence::from_outcome(&discovery)
-                    .with_diagnostics_judged_by(&discovery, |code| {
-                        resolver.diagnostic_follows_recorded_reads(code)
-                    })
                     .with_retained_status(retained_status)
                     .with_preparation_failures(
                         &discovery.dependencies,
@@ -2580,7 +2959,7 @@ impl WorkspaceAnalyzer {
         cancelled: bool,
         ecosystems: &[DependencyPackEcosystem],
         context: &DependencyPackWorkspaceContext<'_>,
-        same_generation_key: Option<
+        mut same_generation_key: Option<
             crate::analyzer::semantic_model::runtime::DependencyActivationKey,
         >,
     ) -> DependencyPackActivationOutcome {
@@ -2683,6 +3062,88 @@ impl WorkspaceAnalyzer {
             python_runtime: publication.python_runtime.as_ref(),
             withdrawn_dependency_languages: &publication.withdrawn_languages,
         };
+        // Tier 2 of #14705: discovery and preparation ran again. When they
+        // produced the finalized key the retained activation was published
+        // under, the key covers everything resolution, acquisition and the
+        // overlay read, so they would build the published snapshot again.
+        // Republish it instead.
+        if let Some(cache) = cache {
+            let tier2_key = if publication.kind == DependencyPackPublicationKind::Full {
+                crate::analyzer::semantic_model::runtime::DependencyActivationKey::new(
+                    config,
+                    &ecosystems,
+                    context,
+                    &activation,
+                    cache,
+                )
+                .map(|key| key.with_outcomes(&outcomes))
+            } else {
+                cache
+                    .peek_subset_base()
+                    .and_then(|base| compose_subset_with_base(&base.outcome.ecosystems, &outcomes))
+                    .and_then(|full| {
+                        let full_ecosystems = full
+                            .iter()
+                            .map(|outcome| outcome.ecosystem)
+                            .collect::<Vec<_>>();
+                        crate::analyzer::semantic_model::runtime::DependencyActivationKey::new(
+                            config,
+                            &full_ecosystems,
+                            context,
+                            &activation,
+                            cache,
+                        )
+                        .map(|key| key.with_outcomes(&full))
+                    })
+            };
+            let mut tier2_same_gen_key = same_generation_key.take();
+            if let Some(outcome) = cache.republish_equal_activation(
+                tier2_key.as_ref(),
+                &mut tier2_same_gen_key,
+                publication.kind == DependencyPackPublicationKind::Full,
+                &ecosystems,
+                &activation,
+                &dependency_request_evidence,
+                &publication.dependencies,
+                context.cancellation,
+                context.catalog,
+                |retained| {
+                    let outcomes = outcomes.clone();
+                    match self.republish_retained_activation(context, &retained) {
+                        Ok(true) => {}
+                        Ok(false) => return None,
+                        Err(error) => return Some(DependencyPackActivationOutcome {
+                            ecosystems: outcomes,
+                            runtime: Some(
+                                crate::analyzer::semantic_model::runtime::catalog_lifecycle_error(
+                                    activation.request.limits,
+                                    "republish retained activation",
+                                    error,
+                                ),
+                            ),
+                            diagnostic_refresh_required: false,
+                        }),
+                    }
+                    // The fresh ecosystem outcomes are this run's evidence.
+                    let mut outcome = DependencyPackActivationOutcome {
+                        ecosystems: outcomes,
+                        ..retained
+                    };
+                    mark_runtime_cached(&mut outcome);
+                    Some(outcome)
+                },
+            ) {
+                return outcome;
+            }
+            if publication.kind == DependencyPackPublicationKind::Full {
+                same_generation_key = tier2_same_gen_key;
+            }
+        }
+        // The base a Subset composes with, read before acquisition, whose
+        // publication clears the retained activation (#14705 5d).
+        let subset_base = (publication.kind == DependencyPackPublicationKind::Subset)
+            .then(|| cache.and_then(|cache| cache.take_subset_base()))
+            .flatten();
         let publication_catalog = context.catalog.cache_identity().ok();
         let runtime = {
             let _scope = crate::profiling::scope("semantic_pack.acquire_active");
@@ -2731,18 +3192,47 @@ impl WorkspaceAnalyzer {
                     context,
                     &activation,
                     cache,
+                )
+                .map(|key| key.with_outcomes(&outcome.ecosystems));
+            if publication.kind == DependencyPackPublicationKind::Full {
+                cache.retain_dependency_activation(
+                    same_generation_key,
+                    finalized_key,
+                    &outcome,
+                    context.catalog,
+                    publication_catalog.as_ref(),
                 );
-            cache.retain_dependency_activation(
-                (publication.kind == DependencyPackPublicationKind::Full)
-                    .then_some(same_generation_key)
-                    .flatten(),
-                (publication.kind == DependencyPackPublicationKind::Full)
-                    .then_some(finalized_key)
-                    .flatten(),
-                &outcome,
-                context.catalog,
-                publication_catalog.as_ref(),
-            );
+            } else if let Some(full) = subset_base.and_then(|base| {
+                compose_subset_with_base(&base.outcome.ecosystems, &outcome.ecosystems)
+            }) {
+                // A Subset whose result covers every ecosystem is a Full
+                // activation's result, so it is retained under the key a Full
+                // activation builds: all ecosystems, and their outcomes.
+                let full_ecosystems = full
+                    .iter()
+                    .map(|outcome| outcome.ecosystem)
+                    .collect::<Vec<_>>();
+                let full_key =
+                    crate::analyzer::semantic_model::runtime::DependencyActivationKey::new(
+                        config,
+                        &full_ecosystems,
+                        context,
+                        &activation,
+                        cache,
+                    )
+                    .map(|key| key.with_outcomes(&full));
+                cache.retain_dependency_activation(
+                    None,
+                    full_key,
+                    &DependencyPackActivationOutcome {
+                        ecosystems: full,
+                        runtime: outcome.runtime.clone(),
+                        diagnostic_refresh_required: outcome.diagnostic_refresh_required,
+                    },
+                    context.catalog,
+                    publication_catalog.as_ref(),
+                );
+            }
         }
         outcome
     }
@@ -2787,7 +3277,9 @@ impl WorkspaceAnalyzer {
     fn republish_unchanged_semantic_models(
         &self,
         next: &Self,
-        changed_files: &brokk_bifrost_core::analyzer::changed_paths::ChangedPaths,
+        paths: &brokk_bifrost_core::analyzer::changed_paths::ChangedPaths,
+        changed_files: &BTreeSet<ProjectFile>,
+        uncertain_languages: &BTreeMap<Language, super::read_verification::UpdateUncertainty>,
         context: Option<super::packs_document::WorkspaceUpdateActivationContext<'_>>,
     ) {
         let Some(context) = context else { return };
@@ -2797,15 +3289,61 @@ impl WorkspaceAnalyzer {
         let Some(new) = next.analyzer().snapshot_caches() else {
             return;
         };
-        if !next.stale_dependency_ecosystems().is_empty()
-            || next.requires_whole_dependency_refresh()
-        {
+        if next.requires_whole_dependency_refresh() {
             return;
         }
-        if !old
-            .semantic_models()
-            .publication_files_unchanged(changed_files, next.analyzer())
-        {
+        let Some(checked) = old.semantic_models().snapshot() else {
+            return;
+        };
+        if !checked.publication_files_unchanged(
+            paths,
+            changed_files,
+            uncertain_languages,
+            self.analyzer(),
+            next.analyzer(),
+            context.cancellation,
+        ) {
+            return;
+        }
+        let ecosystems =
+            super::packs_document::workspace_pack_ecosystems(next, context.sources.config);
+        let config = context.activation_config(next);
+        // The key the next generation's first Full activation computes before
+        // discovery. When it equals the one the retained activation was
+        // reused under, that activation (or its verified non-stale ecosystems)
+        // reuses on the next generation too (#14705 C2): its project reads were
+        // verified by the carry above, and reuse re-checks its external reads.
+        let fresh = context.pre_discovery_inputs(next);
+        let pre_discovery_context = DependencyPackWorkspaceContext {
+            catalog: context.catalog,
+            persistence: context.persistence,
+            activation: &fresh.request,
+            limits: DependencyPackLimits::default(),
+            cancellation: context.cancellation,
+        };
+        let pre_discovery = next.dependency_pack_activation_inputs(
+            &ecosystems,
+            &pre_discovery_context,
+            Some(&fresh),
+            DependencyPackPublicationKind::Full,
+        );
+        let same_generation_key =
+            crate::analyzer::semantic_model::runtime::DependencyActivationKey::new(
+                &config,
+                &ecosystems,
+                &pre_discovery_context,
+                &pre_discovery,
+                new.semantic_models(),
+            );
+        if !next.stale_dependency_ecosystems().is_empty() {
+            // The stale ecosystems are refreshed as a Subset (or a Full
+            // activation replays the verified ecosystems and checks Tier 2
+            // against this carried activation) (#14705 5d).
+            old.semantic_models().carry_activation_for_subset_to(
+                new.semantic_models(),
+                &checked,
+                same_generation_key,
+            );
             return;
         }
         let Some(prepared_dependencies) = new.semantic_models().prepared_dependency_evidence()
@@ -2813,10 +3351,8 @@ impl WorkspaceAnalyzer {
             return;
         };
         let activation = context.prospective_inputs(next, &prepared_dependencies);
-        let ecosystems =
-            super::packs_document::workspace_pack_ecosystems(next, context.sources.config);
         let key = crate::analyzer::semantic_model::runtime::DependencyActivationKey::new(
-            &context.activation_config(next),
+            &config,
             &ecosystems,
             &DependencyPackWorkspaceContext {
                 catalog: context.catalog,
@@ -2828,8 +3364,13 @@ impl WorkspaceAnalyzer {
             &activation,
             old.semantic_models(),
         );
-        old.semantic_models()
-            .republish_matching_activation(new.semantic_models(), key, activation);
+        old.semantic_models().republish_matching_activation(
+            new.semantic_models(),
+            &checked,
+            key,
+            same_generation_key,
+            activation,
+        );
     }
 
     /// Invalidate published proof after a host observes changed dependency inputs.
@@ -2855,6 +3396,17 @@ impl WorkspaceAnalyzer {
             .snapshot_caches()
             .map(|caches| caches.stale_dependency_ecosystems())
             .unwrap_or_default()
+    }
+
+    pub fn has_carried_stale_activation_covering(
+        &self,
+        ecosystems: &[DependencyPackEcosystem],
+    ) -> bool {
+        self.analyzer().snapshot_caches().is_some_and(|caches| {
+            caches
+                .semantic_models()
+                .has_carried_stale_activation_covering(ecosystems)
+        })
     }
 
     pub fn carried_activation_request(
@@ -2925,6 +3477,27 @@ impl WorkspaceAnalyzer {
         match self {
             Self::Empty(analyzer) => Self::Empty(analyzer.clone_with_project(project)),
             Self::Multi(analyzer) => Self::Multi(Box::new(analyzer.clone_with_project(project))),
+        }
+    }
+
+    /// Activation may advance persisted selections through the candidate.
+    /// Keep those writes out of the source snapshot and its session lease.
+    #[doc(hidden)]
+    pub fn clone_for_pack_activation(&self) -> Self {
+        match self {
+            Self::Empty(analyzer) => Self::Empty(analyzer.clone()),
+            Self::Multi(analyzer) => Self::Multi(Box::new(analyzer.clone_for_pack_activation())),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn has_same_selected_revisions(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Empty(_), Self::Empty(_)) => true,
+            (Self::Multi(left), Self::Multi(right)) => {
+                left.delegate_selected_snapshots() == right.delegate_selected_snapshots()
+            }
+            _ => false,
         }
     }
 
@@ -3415,7 +3988,8 @@ impl WorkspaceAnalyzer {
         }
         // A fresh abort per fan-out. The caller's context may outlive this
         // build and go on to serve lazy per-language delegate builds, and those
-        // must not inherit a flag this build set.
+        // must not inherit a flag this build set. Keep the caller's shared
+        // file-cache slot so eager and lazy delegates use the same regions.
         let mut store_context = crate::analyzer::AnalyzerStoreContext {
             build_abort: Arc::new(crate::analyzer::BuildAbort::default()),
             ..store_context
@@ -3565,9 +4139,13 @@ impl WorkspaceAnalyzer {
                 .selected_workspace_snapshots_for_reads()
                 .expect("a Rust delegate owns a relational workspace selection");
             if let Some(snapshot) = snapshots.get("rust") {
-                let report = store_context
-                    .store
-                    .reconcile_rust_crates_unless_current(snapshot)?;
+                let store = &store_context.store;
+                let incarnation = store.capture_workspace_projection_incarnation(snapshot)?;
+                let report = store.reconcile_rust_crates_unless_current_with_probe(
+                    snapshot,
+                    incarnation,
+                    Some(&|rel_path| project.probe_exact_path_absence(rel_path)),
+                )?;
                 if let Some(derivations) = delegate.analyzer().derivations() {
                     derivations.forget_rust_units(&report);
                 }
@@ -3612,7 +4190,7 @@ impl WorkspaceAnalyzer {
             )))
         };
         drop(build_lock);
-        workspace.reconcile_workspace_build_context(None);
+        workspace.reconcile_workspace_build_context(None, |_, _| {});
         Ok(workspace)
     }
 
@@ -3623,15 +4201,16 @@ impl WorkspaceAnalyzer {
         }
     }
 
-    /// Replay a recorded derivation with the analyzer that owns its language.
-    pub(crate) fn replay_derivation(
+    /// Verify a recorded derivation through its language owner. Acquisition
+    /// remains in the caller's strict scope; only canonical output is quiet.
+    pub(crate) fn replay_derivation_for_verification(
         &self,
         kind: brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationKindId,
         question: &brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationQuestion,
-    ) -> crate::analyzer::derivation_host::ReplayResult {
-        use crate::analyzer::derivation_host::{ReplayMissing, ReplayResult};
+    ) -> crate::analyzer::derivation_host::VerifiedReplay {
+        use crate::analyzer::derivation_host::{ReplayMissing, ReplayResult, VerifiedReplay};
         if kind.0 == "derivation:jvm_external_provider_inventory:v1" {
-            return match (self.store(), question.name.as_deref()) {
+            return VerifiedReplay::Answer(match (self.store(), question.name.as_deref()) {
                 (Some(store), Some(provider)) => {
                     match store.jvm_external_provider_inventory_digest(provider) {
                         Ok(digest) => ReplayResult::Identity(
@@ -3643,21 +4222,25 @@ impl WorkspaceAnalyzer {
                     }
                 }
                 _ => ReplayResult::Missing(ReplayMissing::NoRecipe),
-            };
+            });
         }
         let Some(language) = question.language.as_ref() else {
-            return ReplayResult::Missing(ReplayMissing::NoRecipe);
+            return VerifiedReplay::Answer(ReplayResult::Missing(ReplayMissing::NoRecipe));
         };
         let analyzer: &dyn IAnalyzer = match self {
             Self::Multi(multi) => match multi.delegates().get(language).map(|d| d.analyzer()) {
                 Some(analyzer) => analyzer,
-                None => return ReplayResult::Missing(ReplayMissing::NoRecipe),
+                None => {
+                    return VerifiedReplay::Answer(ReplayResult::Missing(ReplayMissing::NoRecipe));
+                }
             },
-            Self::Empty(_) => return ReplayResult::Missing(ReplayMissing::NoRecipe),
+            Self::Empty(_) => {
+                return VerifiedReplay::Answer(ReplayResult::Missing(ReplayMissing::NoRecipe));
+            }
         };
         match analyzer.derivations() {
-            Some(derivations) => derivations.replay(analyzer, kind, question),
-            None => ReplayResult::Missing(ReplayMissing::NoRecipe),
+            Some(derivations) => derivations.replay_for_verification(analyzer, kind, question),
+            None => VerifiedReplay::Answer(ReplayResult::Missing(ReplayMissing::NoRecipe)),
         }
     }
 
@@ -3762,6 +4345,58 @@ impl WorkspaceAnalyzer {
             .map(std::path::Path::to_path_buf)
     }
 
+    /// Pin every revision this workspace's analyzers currently select against
+    /// cache collection, until the returned pins drop (#13570). Empty for a
+    /// workspace with no store.
+    ///
+    /// The `update_paths` fence takes this before it publishes the next
+    /// revision, so a request still reading the old analyzer keeps its
+    /// revisions until the next fence.
+    pub fn pin_selected_revisions(
+        &self,
+    ) -> Result<Vec<crate::analyzer::store::RevisionPin>, brokk_bifrost_store_api::error::StoreError>
+    {
+        let Some(store) = self.store() else {
+            return Ok(Vec::new());
+        };
+        let selections = match self {
+            Self::Empty(_) => Vec::new(),
+            Self::Multi(analyzer) => analyzer.delegate_selected_snapshots(),
+        };
+        selections
+            .iter()
+            .map(|snapshots| store.pin_revisions(snapshots))
+            .collect()
+    }
+
+    /// Lease and generation-fence one installation of this snapshot.
+    #[doc(hidden)]
+    pub fn pin_selected_revisions_for_install(
+        &self,
+    ) -> Result<Vec<crate::analyzer::store::RevisionPin>, brokk_bifrost_store_api::error::StoreError>
+    {
+        let (Self::Multi(analyzer), Some(store)) = (self, self.store()) else {
+            return Ok(Vec::new());
+        };
+        let selections = analyzer.delegate_selected_snapshots();
+        Ok(vec![store.pin_current_revision_selection(
+            selections.iter().flat_map(|selection| selection.values()),
+        )?])
+    }
+
+    /// An incremental candidate that could not persist source facts cannot
+    /// replace its predecessor or acknowledge the changed paths.
+    #[doc(hidden)]
+    pub fn source_publication_error(&self) -> Option<&brokk_bifrost_store_api::error::StoreError> {
+        let Self::Multi(analyzer) = self else {
+            return None;
+        };
+        analyzer
+            .delegates()
+            .values()
+            .find_map(|delegate| delegate.source_publication_error())
+    }
+
     /// The analyzer store this workspace reads from and publishes to.
     ///
     /// `None` for a workspace assembled without a build context, which has no
@@ -3777,6 +4412,38 @@ impl WorkspaceAnalyzer {
             Self::Multi(analyzer) => analyzer.build_context(),
         };
         build_context.map(WorkspaceBuildContext::store)
+    }
+
+    /// Arm a crash-safe store candidate fence for this workspace's store and
+    /// currently published language snapshots (#15006).
+    #[doc(hidden)]
+    pub fn begin_pending_candidate_fence(
+        &self,
+    ) -> brokk_bifrost_store_api::error::Result<
+        Option<crate::analyzer::store::PendingCandidateFenceGuard>,
+    > {
+        let build_context = match self {
+            Self::Empty(analyzer) => analyzer.build_context.as_deref(),
+            Self::Multi(analyzer) => analyzer.build_context(),
+        };
+        let Some(build_context) = build_context else {
+            return Ok(None);
+        };
+        let mut published = brokk_bifrost_store_api::snapshot::WorkspaceSnapshots::default();
+        if let Self::Multi(analyzer) = self {
+            for delegate in analyzer.delegates().values() {
+                if let Some(selected) = delegate.analyzer().selected_workspace_snapshots_for_reads()
+                {
+                    for (lang, snap) in selected.iter() {
+                        published.insert(lang.clone(), snap.clone());
+                    }
+                }
+            }
+        }
+        build_context
+            .store()
+            .begin_pending_candidate_fence(&build_context.store_context().workspace_id, &published)
+            .map(Some)
     }
 
     /// Resolve one current disk-backed semantic artifact to the durable blob
@@ -3975,7 +4642,7 @@ impl WorkspaceAnalyzer {
         file: &crate::analyzer::ProjectFile,
         questions: &[crate::analyzer::semantic::read_ledger::SelectedReceiverProofQuestion],
         cancellation: &crate::CancellationToken,
-    ) -> crate::analyzer::store::Result<
+    ) -> brokk_bifrost_store_api::error::Result<
         Vec<Option<crate::analyzer::semantic::read_ledger::SelectedReceiverProofAnswer>>,
     > {
         self.analyzer()
@@ -3989,7 +4656,7 @@ impl WorkspaceAnalyzer {
         file: &crate::analyzer::ProjectFile,
         question: &crate::analyzer::semantic::read_ledger::SelectedReceiverProofQuestion,
         cancellation: &crate::CancellationToken,
-    ) -> crate::analyzer::store::Result<
+    ) -> brokk_bifrost_store_api::error::Result<
         Option<crate::analyzer::semantic::read_ledger::SelectedReceiverProofAnswer>,
     > {
         self.analyzer()
@@ -4790,6 +5457,15 @@ impl WorkspaceAnalyzer {
         })
     }
 
+    /// [`Self::warm_query_indexes`] to completion; see
+    /// `IAnalyzer::warm_query_indexes_to_completion`.
+    pub fn warm_query_indexes_to_completion(&self) {
+        brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
+            let _scope = profiling::scope("WorkspaceAnalyzer::warm_query_indexes_to_completion");
+            self.with_query_context(|analyzer| analyzer.warm_query_indexes_to_completion());
+        })
+    }
+
     /// Whether every index `warm_query_indexes` would build is already built.
     pub fn query_indexes_warm(&self) -> bool {
         self.analyzer().query_indexes_warm()
@@ -4835,18 +5511,37 @@ impl WorkspaceAnalyzer {
         )))
     }
 
+    /// Whether the last update failed and retained its error and pending paths.
+    pub fn has_update_failure(&self) -> bool {
+        match self {
+            Self::Multi(analyzer) => analyzer.has_update_failure(),
+            Self::Empty(analyzer) => analyzer.update_error.is_some(),
+        }
+    }
+
     /// Validate a watcher-only membership event without creating a generation.
     /// Registration drops the startup listing, so the first check can refill a
     /// cold cache. Equal values still describe the published generation then.
     pub fn revalidate_listing_membership(&self) -> std::io::Result<bool> {
+        self.revalidate_listing_membership_with_observation()
+            .map(|(changed, _)| changed)
+    }
+
+    /// Return the fresh acquisition receipt even when membership stays equal.
+    pub fn revalidate_listing_membership_with_observation(
+        &self,
+    ) -> std::io::Result<(
+        bool,
+        brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation,
+    )> {
         brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
             let project = self.analyzer().project();
             project.revalidate_symlink_omissions(&BTreeSet::new());
-            let listing = project.all_files_with_omissions()?;
+            let observed = project.all_files_with_ignore_observation()?;
             self.analyzer()
                 .generation_membership()
-                .matches_revalidated_listing(&listing, project)
-                .map(|unchanged| !unchanged)
+                .matches_captured_listing(observed)
+                .map(|(unchanged, observation)| (!unchanged, observation))
         })
     }
 
@@ -4890,26 +5585,23 @@ impl WorkspaceAnalyzer {
             // rules keep it out of the listing, so the workspace resolves it
             // through the delegates that read it.
             let is_configuration_input = |file: &crate::analyzer::ProjectFile| match self {
-                Self::Multi(analyzer) => analyzer
-                    .delegates()
-                    .values()
-                    .any(|delegate| delegate.is_configuration_input(file)),
+                Self::Multi(analyzer) => analyzer.delegates().values().any(|delegate| {
+                    delegate.is_configuration_input(file) || delegate.has_probed_path(file)
+                }),
                 Self::Empty(_) => false,
             };
-            let resolution = project.all_files_with_omissions().and_then(|mut listing| {
-                let before_points = project
-                    .membership_point_observation(&listing)
-                    .map(|proof| proof.lineage);
+            let resolution = brokk_bifrost_core::analyzer::project::publishing_workspace_listing(|| project.all_files_with_ignore_observation()).and_then(|mut observed| {
+                let before_points = observed.selection.point_observation().map(|proof| proof.lineage);
                 let resolved =
-                    brokk_bifrost_core::analyzer::project::resolve_update_paths_with_refresh(
+                    brokk_bifrost_core::analyzer::project::resolve_observed_update_paths_with_refresh(
                         project,
                         changed_files,
-                        &mut listing,
+                        &mut observed,
                         &is_configuration_input,
                     )?;
-                Ok((resolved, listing, before_points))
+                Ok((resolved, observed, before_points))
             });
-            let (mut resolved_files, listing, before_points) = match resolution {
+            let (mut resolved_files, observed, before_points) = match resolution {
                 Ok(result) => result,
                 Err(error) => {
                     return match self {
@@ -4925,11 +5617,12 @@ impl WorkspaceAnalyzer {
                     };
                 }
             };
+            let listing = observed.listing.clone();
             let membership =
-                super::tree_sitter_analyzer::GenerationWorkspaceMembership::observe_update(
+                super::tree_sitter_analyzer::GenerationWorkspaceMembership::observe_captured_update(
                     self.analyzer().generation_membership(),
                     before_points,
-                    Some(listing.clone()),
+                    observed,
                     &resolved_files,
                     project,
                     self.retention_budget(),
@@ -4968,11 +5661,44 @@ impl WorkspaceAnalyzer {
             }
             self.analyzer()
                 .invalidate_cached_file_identities_for(changed_files);
-            let mut effects = super::read_verification::UpdateEffects::AllMayHaveChanged(
-                "empty workspace update",
-            );
+            use super::read_verification::{UpdateEffects, UpdateUncertainty};
+            let mut uncertain_languages = BTreeMap::new();
+            let mut generator_paths = std::borrow::Cow::Borrowed(changed_files);
+            let mut observe = |language: Option<Language>, report: &UpdateEffects| {
+                if activation_context.is_none() {
+                    return;
+                }
+                let extent = match report {
+                    UpdateEffects::Paths(paths) => {
+                        if !paths.affected.is_subset(&generator_paths) {
+                            generator_paths
+                                .to_mut()
+                                .extend(paths.affected.iter().cloned());
+                        }
+                        return;
+                    }
+                    UpdateEffects::AllMayHaveChanged(_) => UpdateUncertainty::DerivedEffects,
+                    UpdateEffects::UnboundedSources(_) => UpdateUncertainty::SourcePaths,
+                };
+                let languages = language.as_slice();
+                let languages = if languages.is_empty() {
+                    &Language::ANALYZABLE
+                } else {
+                    languages
+                };
+                for &language in languages {
+                    uncertain_languages
+                        .entry(language)
+                        .and_modify(|previous: &mut UpdateUncertainty| {
+                            *previous = (*previous).max(extent)
+                        })
+                        .or_insert(extent);
+                }
+            };
+            let mut effects = UpdateEffects::UnboundedSources("empty workspace update");
             let mut next = match self {
                 Self::Empty(analyzer) => {
+                    observe(None, &effects);
                     let Some(build_context) = analyzer.build_context.as_ref() else {
                         return Self::Empty(analyzer.clone());
                     };
@@ -4991,13 +5717,18 @@ impl WorkspaceAnalyzer {
                 Self::Multi(analyzer) => {
                     let (updated, report) = analyzer
                         .with_generation_membership(Arc::clone(&membership))
-                        .update_with_listing_report(changed_files, Some(&listing));
+                        .update_with_delegate_reports(changed_files, Some(&listing), &mut observe);
                     effects = report;
                     Self::from_updated_multi(updated)
                 }
             };
             // Resolution succeeded, but a delegate can still fail while applying
-            // the update. Keep the reported paths until both stages succeed.
+            // the update. Keep every path this update resolved until both stages
+            // succeed: the reported and previously pending ones, and the
+            // additions and removals membership reconciliation discovered with no
+            // file event. A retry's listing already agrees with the new
+            // membership, so a discovered path dropped here is never seen again
+            // (#14858).
             match &mut next {
                 Self::Multi(analyzer) => analyzer.clear_update_failure(),
                 Self::Empty(analyzer) => {
@@ -5005,8 +5736,9 @@ impl WorkspaceAnalyzer {
                     analyzer.pending_updates.clear();
                 }
             }
-            next.retain_failed_update_paths(&changes);
-            effects.combine(next.reconcile_workspace_build_context(Some(changed_files)));
+            let resolved = changes.union(changed_files).cloned().collect();
+            next.retain_failed_update_paths(&resolved);
+            effects.combine(next.reconcile_workspace_build_context(Some(changed_files), observe));
             // The bounded read is an optimization: failing to open it only selects
             // the full path, which reads and reports its own failures.
             let read = self
@@ -5062,7 +5794,15 @@ impl WorkspaceAnalyzer {
             )) {
                 return next;
             }
-            self.republish_unchanged_semantic_models(&next, &published_paths, activation_context);
+            self.republish_unchanged_semantic_models(
+                &next,
+                &published_paths,
+                // Delegate effects can add analyzed paths without adding
+                // workspace members, for example an include claiming a header.
+                &generator_paths,
+                &uncertain_languages,
+                activation_context,
+            );
             next
         })
     }
@@ -5180,18 +5920,22 @@ impl WorkspaceAnalyzer {
             self.analyzer().invalidate_cached_file_identities();
             let project = self.analyzer().project();
             project.invalidate_cached_file_listing();
-            let captured = project.all_files_with_omissions().and_then(|listing| {
-                let membership =
-                    super::tree_sitter_analyzer::GenerationWorkspaceMembership::observe(
-                        Some(listing),
+            let captured =
+                brokk_bifrost_core::analyzer::project::publishing_workspace_listing(|| {
+                    project.all_files_with_ignore_observation()
+                })
+                .and_then(|observed| {
+                    let membership =
+                    super::tree_sitter_analyzer::GenerationWorkspaceMembership::observe_captured(
+                        observed,
                         project,
                         self.retention_budget(),
                     );
-                match membership.selection_error() {
-                    Some(error) => Err(error.into()),
-                    None => Ok(membership),
-                }
-            });
+                    match membership.selection_error() {
+                        Some(error) => Err(error.into()),
+                        None => Ok(membership),
+                    }
+                });
             let membership = match captured {
                 Ok(membership) => membership,
                 Err(error) => {
@@ -5246,7 +5990,7 @@ impl WorkspaceAnalyzer {
                     Self::from_updated_multi(updated)
                 }
             };
-            next.reconcile_workspace_build_context(None);
+            next.reconcile_workspace_build_context(None, |_, _| {});
             self.carry_verified_dependency_evidence(&next, None, |_| {
                 super::read_verification::UpdateDecision::AllMayHaveChanged(
                     "full refresh or Rescan",
@@ -5259,19 +6003,20 @@ impl WorkspaceAnalyzer {
     fn reconcile_workspace_build_context(
         &self,
         changed: Option<&BTreeSet<crate::analyzer::ProjectFile>>,
+        mut observe: impl FnMut(Option<Language>, &super::read_verification::UpdateEffects),
     ) -> super::read_verification::UpdateEffects {
         use super::read_verification::UpdateEffects;
         let mut effects = UpdateEffects::no_changes();
         for support in crate::analyzer::languages::registered_language_supports() {
-            match support.reconcile_workspace_build_context(self, changed) {
-                Ok(report) => effects.combine(report),
+            let report = match support.reconcile_workspace_build_context(self, changed) {
+                Ok(report) => report,
                 Err(error) => {
                     self.analyzer().record_query_failure(error);
-                    effects.combine(UpdateEffects::AllMayHaveChanged(
-                        "build-context reconciliation failed",
-                    ));
+                    UpdateEffects::AllMayHaveChanged("build-context reconciliation failed")
                 }
-            }
+            };
+            observe(Some(support.knowledge().language()), &report);
+            effects.combine(report);
         }
         effects
     }
@@ -5612,6 +6357,7 @@ mod tests {
         };
         let workspace = WorkspaceAnalyzer::Multi(Box::default());
         let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             bifrost_version: semver::Version::new(0, 15, 1),
             evidence: vec![],
@@ -5710,6 +6456,7 @@ verified_raw_artifacts: Vec::new(),
         let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
         let config = AnalyzerConfig::default();
         let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             bifrost_version: "0.0.0".parse().unwrap(),
             evidence: vec![],
@@ -5777,6 +6524,7 @@ verified_raw_artifacts: Vec::new(),
                 ecosystem: DependencyPackEcosystem::Jvm,
                 discovery: DependencyDiscoveryOutcome::complete(vec![]),
                 preparation: Some(DependencyPackPreparationOutcome {
+                    jdk_alias_outcomes: Default::default(),
                     failures: vec![],
                     packs: vec![],
                     installed_packs: vec![],
@@ -5920,6 +6668,7 @@ verified_raw_artifacts: Vec::new(),
         use crate::analyzer::semantic_model::rust_cargo_graph::CargoResolveView;
         let workspace = WorkspaceAnalyzer::Multi(Box::default());
         let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             bifrost_version: semver::Version::new(0, 15, 1),
             evidence: vec![],
@@ -6127,6 +6876,7 @@ verified_raw_artifacts: Vec::new(),
         )
         .unwrap();
         let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             bifrost_version: "0.0.0".parse().unwrap(),
             approximate_standard_libraries: Vec::new(),
@@ -6332,10 +7082,10 @@ verified_raw_artifacts: Vec::new(),
             project,
             Language::Java,
             Arc::new(crate::analyzer::store::AnalyzerStore::open_ephemeral().unwrap()),
-            crate::analyzer::store::WorkspaceSnapshotId {
-                workspace_id: crate::analyzer::store::WorkspaceId::for_root(&root),
+            brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId {
+                workspace_id: brokk_bifrost_store_api::snapshot::WorkspaceId::for_root(&root),
                 lang: Language::Java.config_label().to_owned(),
-                generation: crate::analyzer::store::GenerationId::BOOTSTRAP,
+                generation: brokk_bifrost_store_api::snapshot::GenerationId::BOOTSTRAP,
                 revision: 0,
             },
             None,

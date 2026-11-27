@@ -372,8 +372,9 @@ pub(super) fn decode_file_decision(
 pub(super) const OWNER_ENVIRONMENT_SQL: &str =
     "SELECT c.project_path, c.symbols_closed, c.open_reason, s.symbol, json(c.named_open_symbols), c.target_framework
      FROM csharp_compilations AS c
+     JOIN csharp_compilation_sets AS owner ON owner.set_id = c.set_id AND owner.reclaiming = 0
      LEFT JOIN csharp_compilation_symbols AS s ON s.compilation_id = c.compilation_id
-     WHERE c.compilation_id = ?1 ORDER BY s.symbol";
+     WHERE c.compilation_id = ?1 AND c.set_id = ?2 ORDER BY s.symbol";
 
 pub(super) const SELECTED_CONFIGURATIONS_SQL: &str =
     "SELECT c.project_path, c.configuration, c.target_framework,
@@ -444,20 +445,22 @@ pub(super) const REFERENCED_SYMBOLS_SQL: &str = "SELECT symbols.symbol FROM blob
      WHERE keys.blob_oid = ?1 AND keys.lang = ?2 AND keys.parse_variant = ?3
      ORDER BY symbols.symbol";
 
+pub(super) const CAPTURED_SET_SQL: &str = "SELECT output_digest FROM csharp_compilation_sets WHERE set_id=?1 AND derivation_identity=?2 AND reclaiming=0";
+
 pub(super) const SET_MEMBERSHIP_SQL: &str = "SELECT 1 FROM csharp_compilation_sets
-     WHERE set_id = ?1 AND derivation_identity = ?2";
+     WHERE set_id = ?1 AND derivation_identity = ?2 AND reclaiming = 0";
 
 pub(super) const EXISTING_SET_SQL: &str =
     "SELECT set_id, output_digest FROM csharp_compilation_sets
              WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3
-               AND derivation_identity = ?4 AND input_digest = ?5";
+               AND derivation_identity = ?4 AND input_digest = ?5 AND reclaiming = 0";
 
 pub(super) const SELECTED_SET_SQL: &str =
     "SELECT sets.set_id, sets.derivation_identity, sets.output_digest
      FROM csharp_compilation_selections AS selections
      JOIN csharp_compilation_sets AS sets ON sets.set_id = selections.set_id
      WHERE selections.workspace_id = ?1 AND selections.lang = ?2
-       AND selections.generation = ?3 AND selections.revision = ?4";
+       AND selections.generation = ?3 AND selections.revision = ?4 AND sets.reclaiming = 0";
 
 const CONFIGURATION_IDENTITIES_SQL: &str = "SELECT rel_path, blob_oid, file_present
      FROM workspace_file_versions
@@ -493,43 +496,47 @@ pub(super) const MEMBERSHIP_COVERAGE_SQL: &str = "SELECT NOT EXISTS(
  SELECT 1 FROM csharp_compilation_membership_coverage WHERE set_id=?1 AND membership_complete=0)";
 
 pub(super) const OPEN_INVENTORIES_SQL: &str = "WITH RECURSIVE reach(compilation_id) AS (
- SELECT ?1 UNION SELECT edge.target_compilation_id FROM csharp_project_references edge
- JOIN reach ON edge.from_compilation_id=reach.compilation_id)
+ SELECT compilation_id FROM csharp_compilations WHERE compilation_id=?1 AND set_id=?2 UNION SELECT edge.target_compilation_id FROM reach
+ CROSS JOIN csharp_project_references edge ON edge.from_compilation_id=reach.compilation_id)
  SELECT compilation.compilation_id,compilation.project_path,
  json(compilation.inventory_gap_indices)
- FROM reach JOIN csharp_compilations compilation USING(compilation_id)
- WHERE compilation.inventory_open=1 ORDER BY compilation.compilation_id";
+ FROM reach CROSS JOIN csharp_compilations compilation USING(compilation_id)
+ WHERE compilation.inventory_open=1 AND compilation.set_id=?2 ORDER BY compilation.compilation_id";
 
 /// Every compilation `?1` reaches over any edge, with whether its direct
 /// references and declaration inventory are complete: the bound on what
 /// `?1` can possibly see, including the proof required for a negative.
+// Keep reachable nodes outermost even when representative statistics inflate
+// the recursive CTE estimate after its captured-set root seek. The recursive
+// inventory and visibility walks use the same frontier-first ordering.
 pub(super) const REFERENCE_CLOSURE_SQL: &str = "WITH RECURSIVE reach(compilation_id) AS (
-         SELECT ?1
+         SELECT compilation_id FROM csharp_compilations WHERE compilation_id=?1 AND set_id=?2
          UNION
          SELECT edges.target_compilation_id
-         FROM csharp_project_references AS edges
-         JOIN reach ON edges.from_compilation_id = reach.compilation_id
+         FROM reach
+         CROSS JOIN csharp_project_references AS edges ON edges.from_compilation_id = reach.compilation_id
      )
      SELECT compilations.compilation_id,
             compilations.references_complete AND NOT compilations.inventory_open AS complete
      FROM reach
-     JOIN csharp_compilations AS compilations
-       ON compilations.compilation_id = reach.compilation_id";
+     CROSS JOIN csharp_compilations AS compilations
+     WHERE compilations.compilation_id = reach.compilation_id
+       AND compilations.set_id = ?2";
 
 /// The compilations `?1` provably sees: itself, its direct edges, and edges
 /// beyond them only while both `?1` and each intermediate project flow
 /// references transitively.
 pub(super) const VISIBLE_CLOSURE_SQL: &str = "WITH RECURSIVE reach(compilation_id, expand) AS (
-         SELECT ?1, 1
+         SELECT compilation_id, 1 FROM csharp_compilations WHERE compilation_id=?1 AND set_id=?2
          UNION
          SELECT edges.target_compilation_id,
                 targets.transitive_flow
                   AND (SELECT root.transitive_flow FROM csharp_compilations AS root
-                       WHERE root.compilation_id = ?1)
+                       WHERE root.compilation_id = ?1 AND root.set_id=?2)
          FROM reach
          JOIN csharp_project_references AS edges
            ON edges.from_compilation_id = reach.compilation_id
-         JOIN csharp_compilations AS targets
+         CROSS JOIN csharp_compilations AS targets
            ON targets.compilation_id = edges.target_compilation_id
          WHERE reach.expand
      )
@@ -1033,12 +1040,14 @@ pub struct SelectedCSharpCompilationConfiguration {
 impl AnalyzerStore {
     /// The current-format compilation set selected by this retained snapshot.
     #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn csharp_selected_compilation_set(
         &self,
         snapshot: &WorkspaceSnapshotId,
     ) -> Result<Option<CSharpCompilationSetRef>> {
-        let conn = self.read_conn()?;
+        let conn = self.revision_read(&super::WorkspaceSnapshots::from_iter([(
+            snapshot.lang.clone(),
+            snapshot.clone(),
+        )]))?;
         selected_set(&conn, snapshot)
     }
 
@@ -1047,39 +1056,48 @@ impl AnalyzerStore {
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn csharp_owner_environment(
         &self,
+        captured: CSharpCompilationSetRef,
         compilation_id: i64,
     ) -> Result<Option<CSharpOwnerEnvironment>> {
-        let conn = self.read_conn()?;
-        let mut statement = conn.prepare_cached(OWNER_ENVIRONMENT_SQL)?;
-        let mut rows = statement.query([compilation_id])?;
-        let Some(row) = rows.next()? else {
-            return Ok(None);
-        };
-        // NUL cannot occur in a workspace path on any supported platform.
-        // This reserved loose owner key is distinct from the evaluator's empty no-owner key.
-        let owner_key = row
-            .get::<_, Option<String>>(0)?
-            .unwrap_or_else(|| "\0loose".into());
-        let owner_key =
-            framework_qualified_label(owner_key, row.get::<_, Option<String>>(5)?.as_deref());
-        let mut environment = CSharpOwnerEnvironment {
-            owner_key,
-            symbols: Vec::new(),
-            named_open: serde_json::from_str(&row.get::<_, String>(4)?).map_err(|e| {
-                super::StoreError::corrupt(format!("invalid C# named open symbols: {e}"))
-            })?,
-            closed: row.get(1)?,
-            open_reason: row.get(2)?,
-        };
-        if let Some(symbol) = row.get::<_, Option<String>>(3)? {
-            environment.symbols.push(symbol);
-        }
-        while let Some(row) = rows.next()? {
-            if let Some(symbol) = row.get::<_, Option<String>>(3)? {
-                environment.symbols.push(symbol);
-            }
-        }
-        Ok(Some(environment))
+        let mut conn = self.read_conn()?;
+        conn.with_read_transaction(|conn| {
+            rule_index::with_captured_set(conn, captured, |_validated| {
+                let mut statement = conn.prepare_cached(OWNER_ENVIRONMENT_SQL)?;
+                let mut rows = statement.query(params![compilation_id, captured.id])?;
+                let Some(row) = rows.next()? else {
+                    return Ok(None);
+                };
+                // NUL cannot occur in a workspace path on any supported platform.
+                // This reserved loose owner key is distinct from the evaluator's empty no-owner key.
+                let owner_key = row
+                    .get::<_, Option<String>>(0)?
+                    .unwrap_or_else(|| "\0loose".into());
+                let owner_key = framework_qualified_label(
+                    owner_key,
+                    row.get::<_, Option<String>>(5)?.as_deref(),
+                );
+                let open_reason: Option<String> = row.get(2)?;
+                let closed = validate_symbol_closure(row.get(1)?, open_reason.as_deref())?;
+                let mut environment = CSharpOwnerEnvironment {
+                    owner_key,
+                    symbols: Vec::new(),
+                    named_open: serde_json::from_str(&row.get::<_, String>(4)?).map_err(|e| {
+                        super::StoreError::corrupt(format!("invalid C# named open symbols: {e}"))
+                    })?,
+                    closed,
+                    open_reason,
+                };
+                if let Some(symbol) = row.get::<_, Option<String>>(3)? {
+                    environment.symbols.push(symbol);
+                }
+                while let Some(row) = rows.next()? {
+                    if let Some(symbol) = row.get::<_, Option<String>>(3)? {
+                        environment.symbols.push(symbol);
+                    }
+                }
+                Ok(Some(environment))
+            })
+        })
     }
 
     /// Count missing decisions at a process's first read of this generation.
@@ -1378,49 +1396,61 @@ impl AnalyzerStore {
         set_id: i64,
         candidate_path: &str,
     ) -> Result<Option<CSharpMembership>> {
-        let conn = self.read_conn()?;
-        let complete = conn
-            .query_row(
-                SET_MEMBERSHIP_SQL,
-                params![set_id, derivation_identity()],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?;
-        if complete.is_none() {
-            return Ok(None);
-        }
-        let digest = conn.query_row(
-            "SELECT output_digest FROM csharp_compilation_sets WHERE set_id=?1",
-            [set_id],
-            |row| row.get(0),
-        )?;
-        let index = CSharpRuleIndex::load(&conn, self.retention_budget(), set_id, digest)?;
-        if index.membership_capped() {
-            return Ok(None);
-        }
-        Ok(Some(index.membership(candidate_path)))
+        let mut conn = self.read_conn()?;
+        // A captured set has no revision lease: keep its fence check and full
+        // inventory load in one WAL snapshot, or refuse a reclaiming owner.
+        conn.with_read_transaction(|conn| {
+            let complete = conn
+                .query_row(
+                    SET_MEMBERSHIP_SQL,
+                    params![set_id, derivation_identity()],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?;
+            if complete.is_none() {
+                return Ok(None);
+            }
+            let digest = conn.query_row(
+                "SELECT output_digest FROM csharp_compilation_sets WHERE set_id=?1",
+                [set_id],
+                |row| row.get(0),
+            )?;
+            let index = CSharpRuleIndex::load(conn, self.retention_budget(), set_id, digest)?;
+            if index.membership_capped() {
+                return Ok(None);
+            }
+            Ok(Some(index.membership(candidate_path)))
+        })
     }
 
     /// The compilation rules `snapshot` selects, or `None` when the revision
     /// has no selection that satisfies the validity rule.
     #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn selected_csharp_compilations(
         &self,
         snapshot: &WorkspaceSnapshotId,
     ) -> Result<Option<SelectedCSharpCompilations<'_>>> {
-        let conn = self.read_conn()?;
-        let Some(set_id) = selected_set(&conn, snapshot)? else {
+        let mut conn = self.revision_read(&super::WorkspaceSnapshots::from_iter([(
+            snapshot.lang.clone(),
+            snapshot.clone(),
+        )]))?;
+        let captured = conn.with_read_transaction(|conn| {
+            let Some(set_id) = selected_set(conn, snapshot)? else {
+                return Ok(None);
+            };
+            let index = CSharpRuleIndex::load(
+                conn,
+                self.retention_budget(),
+                set_id.id,
+                set_id.output_digest,
+            )?;
+            let membership_capped = index.membership_capped();
+            let input_digest = selected_input_digest(conn, set_id.id)?;
+            Ok(Some((set_id, index, input_digest, membership_capped)))
+        })?;
+        let Some((set_id, index, input_digest, membership_capped)) = captured else {
             return Ok(None);
         };
-        let index = CSharpRuleIndex::load(
-            &conn,
-            self.retention_budget(),
-            set_id.id,
-            set_id.output_digest,
-        )?;
-        let membership_capped = index.membership_capped();
-        let input_digest = selected_input_digest(&conn, set_id.id)?;
         Ok(Some(SelectedCSharpCompilations {
             conn,
             snapshot: snapshot.clone(),
@@ -1534,44 +1564,78 @@ impl<'op> CertifiedCSharpHandle<'op> {
 }
 
 impl SelectedCSharpCompilations<'_> {
+    fn with_captured_read<T>(
+        &self,
+        read: impl FnOnce(CSharpCompilationView<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let transaction = if self.conn.is_autocommit() {
+            Some(self.conn.unchecked_transaction()?)
+        } else {
+            None
+        };
+        let result = read(self.view())?;
+        if let Some(transaction) = transaction {
+            transaction.commit()?;
+        }
+        Ok(result)
+    }
+
     pub fn input_digest(&self) -> [u8; 32] {
         self.input_digest
     }
     /// Configuration rows for rendering one selected set in one request.
     pub fn configurations(&self) -> Result<Vec<SelectedCSharpCompilationConfiguration>> {
-        let mut statement = self.conn.prepare_cached(SELECTED_CONFIGURATIONS_SQL)?;
-        let mut rows = statement.query([self.set_id])?;
-        let mut configurations: Vec<SelectedCSharpCompilationConfiguration> = Vec::new();
-        let mut last_compilation_id = None;
-        while let Some(row) = rows.next()? {
-            let project_path: Option<String> = row.get(0)?;
-            let compilation_id: i64 = row.get(6)?;
-            if last_compilation_id != Some(compilation_id) {
-                last_compilation_id = Some(compilation_id);
-                configurations.push(SelectedCSharpCompilationConfiguration {
-                    project_path,
-                    configuration: row.get(1)?,
-                    target_framework: row.get(2)?,
-                    closed: row.get(3)?,
-                    open_reason: row.get(4)?,
-                    symbols: Vec::new(),
-                    named_open: serde_json::from_str(&row.get::<_, String>(7)?).map_err(|e| {
-                        super::StoreError::corrupt(format!("invalid C# named open symbols: {e}"))
-                    })?,
-                });
-            }
-            if let Some(symbol) = row.get(5)? {
-                configurations
-                    .last_mut()
-                    .expect("compilation row exists")
-                    .symbols
-                    .push(symbol);
-            }
-        }
-        for configuration in &mut configurations {
-            configuration.symbols.sort_unstable();
-        }
-        Ok(configurations)
+        self.with_captured_read(|view| {
+            rule_index::with_captured_set(
+                view.conn,
+                CSharpCompilationSetRef {
+                    id: self.set_id,
+                    output_digest: self.output_digest,
+                },
+                |_validated| {
+                    let mut statement = self.conn.prepare_cached(SELECTED_CONFIGURATIONS_SQL)?;
+                    let mut rows = statement.query([self.set_id])?;
+                    let mut configurations: Vec<SelectedCSharpCompilationConfiguration> =
+                        Vec::new();
+                    let mut last_compilation_id = None;
+                    while let Some(row) = rows.next()? {
+                        let project_path: Option<String> = row.get(0)?;
+                        let compilation_id: i64 = row.get(6)?;
+                        if last_compilation_id != Some(compilation_id) {
+                            last_compilation_id = Some(compilation_id);
+                            let open_reason: Option<String> = row.get(4)?;
+                            let closed =
+                                validate_symbol_closure(row.get(3)?, open_reason.as_deref())?;
+                            configurations.push(SelectedCSharpCompilationConfiguration {
+                                project_path,
+                                configuration: row.get(1)?,
+                                target_framework: row.get(2)?,
+                                closed,
+                                open_reason,
+                                symbols: Vec::new(),
+                                named_open: serde_json::from_str(&row.get::<_, String>(7)?)
+                                    .map_err(|e| {
+                                        super::StoreError::corrupt(format!(
+                                            "invalid C# named open symbols: {e}"
+                                        ))
+                                    })?,
+                            });
+                        }
+                        if let Some(symbol) = row.get(5)? {
+                            configurations
+                                .last_mut()
+                                .expect("compilation row exists")
+                                .symbols
+                                .push(symbol);
+                        }
+                    }
+                    for configuration in &mut configurations {
+                        configuration.symbols.sort_unstable();
+                    }
+                    Ok(configurations)
+                },
+            )
+        })
     }
 
     pub fn membership_capped(&self) -> bool {
@@ -1591,50 +1655,50 @@ impl SelectedCSharpCompilations<'_> {
 
     /// Assembly and compilation-wide imports for one selected compilation.
     pub fn metadata(&self, compilation_id: i64) -> Result<Option<CSharpCompilationMetadata>> {
-        self.view().metadata(compilation_id)
+        self.with_captured_read(|view| view.metadata(compilation_id))
     }
 
     /// Whether the rules state all source membership.
     pub fn membership_complete(&self) -> Result<bool> {
-        self.view().membership_complete()
+        self.with_captured_read(|view| view.membership_complete())
     }
 
     /// Selected source memberships; None when membership is unproven.
     pub fn compilations_of(&self, rel_path: &str) -> Result<Option<CSharpMembership>> {
-        self.view().compilations_of(rel_path)
+        self.with_captured_read(|view| view.compilations_of(rel_path))
     }
 
     pub fn open_inventories(&self, compilation: i64) -> Result<Vec<CSharpOpenInventory>> {
-        self.view().open_inventories(compilation)
+        self.with_captured_read(|view| view.open_inventories(compilation))
     }
 
     pub fn inventory_gaps(&self, compilation: i64) -> Result<Vec<CSharpCompilationGap>> {
-        self.view().inventory_gaps(compilation)
+        self.with_captured_read(|view| view.inventory_gaps(compilation))
     }
 
     /// All reference edges reachable from root, and their completeness.
     pub fn referenced_closure(&self, root: i64) -> Result<(Vec<i64>, bool)> {
-        self.view().referenced_closure(root)
+        self.with_captured_read(|view| view.referenced_closure(root))
     }
 
     /// Compilations provably visible from root, including root itself.
     pub fn visible_closure(&self, root: i64) -> Result<Vec<i64>> {
-        self.view().visible_closure(root)
+        self.with_captured_read(|view| view.visible_closure(root))
     }
 
     /// Project count; zero denotes the implicit compilation.
     pub fn project_count(&self) -> Result<usize> {
-        self.view().project_count()
+        self.with_captured_read(|view| view.project_count())
     }
 
     /// Whether every explicit include selects a source in this revision.
     pub fn includes_selected(&self) -> Result<bool> {
-        self.view().includes_selected()
+        self.with_captured_read(|view| view.includes_selected())
     }
 
     /// The selected set's recorded diagnostic gaps.
     pub fn gaps(&self) -> Result<Vec<CSharpCompilationGap>> {
-        self.view().gaps()
+        self.with_captured_read(|view| view.gaps())
     }
 }
 
@@ -1704,6 +1768,20 @@ pub(super) enum SelectedCSharpMembership {
 }
 
 impl<'a> CSharpCompilationView<'a> {
+    fn with_validated_set<T>(
+        &self,
+        read: impl FnOnce(&rule_index::ValidatedCSharpSet<'_>) -> Result<T>,
+    ) -> Result<T> {
+        rule_index::with_captured_set(
+            self.conn,
+            CSharpCompilationSetRef {
+                id: self.set_id,
+                output_digest: self.output_digest,
+            },
+            read,
+        )
+    }
+
     fn index(&self) -> &CSharpRuleIndex {
         self.index.validate(self.set_id, self.output_digest);
         &self.index
@@ -1769,106 +1847,155 @@ impl<'a> CSharpCompilationView<'a> {
         &self,
         compilation_id: i64,
     ) -> Result<Option<CSharpCompilationMetadata>> {
-        let row = self
-            .conn
-            .query_row(
-                COMPILATION_METADATA_SQL,
-                params![self.set_id, compilation_id],
-                |row| {
-                    Ok((
-                        row.get::<_, Option<String>>(0)?,
-                        row.get::<_, bool>(1)?,
-                        row.get::<_, bool>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                    ))
-                },
-            )
-            .optional()?;
-        row.map(
-            |(
-                assembly_name,
-                global_usings_complete,
-                internals_visible_to_complete,
-                usings,
-                friends,
-            )| {
-                Ok(CSharpCompilationMetadata {
-                    assembly_name,
-                    global_usings_complete,
-                    internals_visible_to_complete,
-                    global_usings: serde_json::from_str(&usings).map_err(|error| {
-                        super::StoreError::corrupt(format!("invalid C# global usings: {error}"))
-                    })?,
-                    internals_visible_to: serde_json::from_str(&friends).map_err(|error| {
-                        super::StoreError::corrupt(format!("invalid C# friend assemblies: {error}"))
-                    })?,
-                })
+        rule_index::with_captured_set(
+            self.conn,
+            CSharpCompilationSetRef {
+                id: self.set_id,
+                output_digest: self.output_digest,
+            },
+            |_validated| {
+                let row = self
+                    .conn
+                    .query_row(
+                        COMPILATION_METADATA_SQL,
+                        params![self.set_id, compilation_id],
+                        |row| {
+                            Ok((
+                                row.get::<_, Option<String>>(0)?,
+                                row.get::<_, bool>(1)?,
+                                row.get::<_, bool>(2)?,
+                                row.get::<_, String>(3)?,
+                                row.get::<_, String>(4)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                row.map(
+                    |(
+                        assembly_name,
+                        global_usings_complete,
+                        internals_visible_to_complete,
+                        usings,
+                        friends,
+                    )| {
+                        Ok(CSharpCompilationMetadata {
+                            assembly_name,
+                            global_usings_complete,
+                            internals_visible_to_complete,
+                            global_usings: serde_json::from_str(&usings).map_err(|error| {
+                                super::StoreError::corrupt(format!(
+                                    "invalid C# global usings: {error}"
+                                ))
+                            })?,
+                            internals_visible_to: serde_json::from_str(&friends).map_err(
+                                |error| {
+                                    super::StoreError::corrupt(format!(
+                                        "invalid C# friend assemblies: {error}"
+                                    ))
+                                },
+                            )?,
+                        })
+                    },
+                )
+                .transpose()
             },
         )
-        .transpose()
     }
 
     /// Whether the rules state all source membership.
     pub(super) fn membership_complete(&self) -> Result<bool> {
-        Ok(self
-            .conn
-            .prepare_cached(MEMBERSHIP_COVERAGE_SQL)?
-            .query_row([self.set_id], |r| r.get(0))?)
+        rule_index::with_captured_set(
+            self.conn,
+            CSharpCompilationSetRef {
+                id: self.set_id,
+                output_digest: self.output_digest,
+            },
+            |_validated| {
+                Ok(self
+                    .conn
+                    .prepare_cached(MEMBERSHIP_COVERAGE_SQL)?
+                    .query_row([self.set_id], |r| r.get(0))?)
+            },
+        )
     }
 
     pub(super) fn open_inventories(&self, compilation: i64) -> Result<Vec<CSharpOpenInventory>> {
-        let mut statement = self.conn.prepare_cached(OPEN_INVENTORIES_SQL)?;
-        let mut rows = statement.query([compilation])?;
-        let mut result = Vec::new();
-        while let Some(row) = rows.next()? {
-            let gaps = self.index().indexed_gaps(&row.get::<_, String>(2)?)?;
-            if gaps.is_empty() {
-                return Err(super::StoreError::corrupt(
-                    "open C# inventory lacks evidence",
-                ));
-            }
-            result.push(CSharpOpenInventory {
-                compilation_id: row.get(0)?,
-                project_path: row.get(1)?,
-                gaps,
-            });
-        }
-        Ok(result)
+        rule_index::with_captured_set(
+            self.conn,
+            CSharpCompilationSetRef {
+                id: self.set_id,
+                output_digest: self.output_digest,
+            },
+            |_validated| {
+                let mut statement = self.conn.prepare_cached(OPEN_INVENTORIES_SQL)?;
+                let mut rows = statement.query(params![compilation, self.set_id])?;
+                let mut result = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let gaps = self.index().indexed_gaps(&row.get::<_, String>(2)?)?;
+                    if gaps.is_empty() {
+                        return Err(super::StoreError::corrupt(
+                            "open C# inventory lacks evidence",
+                        ));
+                    }
+                    result.push(CSharpOpenInventory {
+                        compilation_id: row.get(0)?,
+                        project_path: row.get(1)?,
+                        gaps,
+                    });
+                }
+                Ok(result)
+            },
+        )
     }
 
     pub(super) fn inventory_gaps(&self, compilation: i64) -> Result<Vec<CSharpCompilationGap>> {
-        self.index().inventory_gaps(compilation)
+        rule_index::with_captured_set(
+            self.conn,
+            CSharpCompilationSetRef {
+                id: self.set_id,
+                output_digest: self.output_digest,
+            },
+            |_validated| self.index().inventory_gaps(compilation),
+        )
     }
 
     /// The compilations that contain the selected source `rel_path`, possibly
     /// none. `None` when membership is not proven: the rules are incomplete
     /// or the revision does not select that source.
     pub(super) fn compilations_of(&self, rel_path: &str) -> Result<Option<CSharpMembership>> {
-        let selected = self
-            .conn
-            .prepare_cached(SELECTED_SOURCE_SQL)?
-            .query_row(
-                params![
-                    self.snapshot.workspace_id.as_str(),
-                    self.snapshot.lang,
-                    self.snapshot.generation.0,
-                    rel_path,
-                    self.snapshot.revision
-                ],
-                |_| Ok(()),
-            )
-            .optional()?;
-        if selected.is_none() {
-            return Ok(None);
-        }
+        rule_index::with_captured_set(
+            self.conn,
+            CSharpCompilationSetRef {
+                id: self.set_id,
+                output_digest: self.output_digest,
+            },
+            |_validated| {
+                let selected = self
+                    .conn
+                    .prepare_cached(SELECTED_SOURCE_SQL)?
+                    .query_row(
+                        params![
+                            self.snapshot.workspace_id.as_str(),
+                            self.snapshot.lang,
+                            self.snapshot.generation.0,
+                            rel_path,
+                            self.snapshot.revision
+                        ],
+                        |_| Ok(()),
+                    )
+                    .optional()?;
+                if selected.is_none() {
+                    return Ok(None);
+                }
 
-        match self.evaluate_membership(rel_path)? {
-            SelectedCSharpMembership::Proven(membership) => Ok(Some(membership)),
-            SelectedCSharpMembership::Unproven { .. } => Ok(None),
-            #[cfg(any(test, feature = "test-support"))]
-            SelectedCSharpMembership::NotSelected => Ok(None),
-        }
+                match self.evaluate_membership(_validated, rel_path)? {
+                    SelectedCSharpMembership::Proven(membership) => Ok(Some(membership)),
+                    SelectedCSharpMembership::Unproven { .. } => Ok(None),
+                    #[cfg(any(test, feature = "test-support"))]
+                    SelectedCSharpMembership::NotSelected => Ok(None),
+                }
+            },
+        )
     }
 
     /// Membership for a source authorized by this selected inventory, including
@@ -1883,46 +2010,61 @@ impl<'a> CSharpCompilationView<'a> {
         selection: &super::resolution_selection::SelectedResolutionMountInventory<'_>,
         rel_path: &str,
     ) -> Result<SelectedCSharpMembership> {
-        let Some(mount) = selection.mount_record_for_path("csharp", rel_path)? else {
-            return Ok(SelectedCSharpMembership::NotSelected);
-        };
-        if mount.workspace_id() != self.snapshot.workspace_id.as_str()
-            || mount.generation() != self.snapshot.generation.0
-            || mount.revision() != self.snapshot.revision
-        {
-            return Ok(SelectedCSharpMembership::NotSelected);
-        }
-        // A selected source does not authorize borrowing rules derived from
-        // replaced configuration content. A new derived set is needed first.
-        let changed = selection
-            .connection()
-            .prepare_cached(SELECTED_CONFIGURATION_MASK_SQL)?
-            .query_row(
-                params![
-                    self.snapshot.workspace_id.as_str(),
-                    self.snapshot.generation.0,
-                    self.snapshot.revision
-                ],
-                |row| row.get::<_, bool>(0),
-            )?;
-        if changed {
-            return self.unproven_selected_membership(rel_path, "configuration_replaced");
-        }
-        let membership = if self.membership_capped {
-            capped_membership(self.index(), rel_path)?
-        } else {
-            SelectedCSharpMembership::Proven(self.index().membership(rel_path))
-        };
-        self.with_file_program_evidence(membership, mount.blob_id(), rel_path)
+        rule_index::with_captured_set(
+            self.conn,
+            CSharpCompilationSetRef {
+                id: self.set_id,
+                output_digest: self.output_digest,
+            },
+            |_validated| {
+                let Some(mount) = selection.mount_record_for_path("csharp", rel_path)? else {
+                    return Ok(SelectedCSharpMembership::NotSelected);
+                };
+                if mount.workspace_id() != self.snapshot.workspace_id.as_str()
+                    || mount.generation() != self.snapshot.generation.0
+                    || mount.revision() != self.snapshot.revision
+                {
+                    return Ok(SelectedCSharpMembership::NotSelected);
+                }
+                // A selected source does not authorize borrowing rules derived from
+                // replaced configuration content. A new derived set is needed first.
+                let changed = selection
+                    .connection()
+                    .prepare_cached(SELECTED_CONFIGURATION_MASK_SQL)?
+                    .query_row(
+                        params![
+                            self.snapshot.workspace_id.as_str(),
+                            self.snapshot.generation.0,
+                            self.snapshot.revision
+                        ],
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                if changed {
+                    return self.unproven_selected_membership(
+                        _validated,
+                        rel_path,
+                        "configuration_replaced",
+                    );
+                }
+                let membership = if self.membership_capped {
+                    capped_membership(self.index(), rel_path)?
+                } else {
+                    SelectedCSharpMembership::Proven(self.index().membership(rel_path))
+                };
+                self.with_file_program_evidence(_validated, membership, mount.blob_id(), rel_path)
+            },
+        )
     }
 
     #[cfg(any(test, feature = "test-support"))]
     fn unproven_selected_membership(
         &self,
+        validated: &rule_index::ValidatedCSharpSet<'_>,
         rel_path: &str,
         code: &'static str,
     ) -> Result<SelectedCSharpMembership> {
-        let gaps = self.gaps()?;
+        validated.assert_for(self.conn, self.set_id, self.output_digest);
+        let gaps = self.index().gaps();
         let entries = gaps
             .iter()
             .map(|gap| format!("{} at {}", gap.code, gap.path))
@@ -1937,7 +2079,12 @@ impl<'a> CSharpCompilationView<'a> {
 
     /// Exact, linked, tree and implicit rules have one evaluator, independent
     /// of how the caller proved that the source belongs to its selection.
-    pub(super) fn evaluate_membership(&self, rel_path: &str) -> Result<SelectedCSharpMembership> {
+    fn evaluate_membership(
+        &self,
+        validated: &rule_index::ValidatedCSharpSet<'_>,
+        rel_path: &str,
+    ) -> Result<SelectedCSharpMembership> {
+        validated.assert_for(self.conn, self.set_id, self.output_digest);
         if self.membership_capped {
             return capped_membership(self.index(), rel_path);
         }
@@ -1964,17 +2111,19 @@ impl<'a> CSharpCompilationView<'a> {
                 rel_path, self.snapshot.revision], |row| row.get::<_, i64>(0),
         ).optional()?;
         match blob {
-            Some(blob) => self.with_file_program_evidence(membership, blob, rel_path),
+            Some(blob) => self.with_file_program_evidence(validated, membership, blob, rel_path),
             None => Ok(membership),
         }
     }
 
     fn with_file_program_evidence(
         &self,
+        validated: &rule_index::ValidatedCSharpSet<'_>,
         membership: SelectedCSharpMembership,
         blob: i64,
         _rel_path: &str,
     ) -> Result<SelectedCSharpMembership> {
+        validated.assert_for(self.conn, self.set_id, self.output_digest);
         if let SelectedCSharpMembership::Proven(ref members) = membership
             && members.proven.is_empty()
             && members.open.is_empty()
@@ -2009,62 +2158,105 @@ impl<'a> CSharpCompilationView<'a> {
     /// direct references and a closed declaration inventory. Only then is a
     /// compilation outside the closure provably invisible.
     pub(super) fn referenced_closure(&self, root: i64) -> Result<(Vec<i64>, bool)> {
-        let mut statement = self.conn.prepare_cached(REFERENCE_CLOSURE_SQL)?;
-        let mut rows = statement.query(params![root])?;
-        let mut reached = Vec::new();
-        let mut complete = true;
-        while let Some(row) = rows.next()? {
-            reached.push(row.get::<_, i64>(0)?);
-            complete &= row.get::<_, bool>(1)?;
-        }
-        reached.sort_unstable();
-        Ok((reached, complete))
+        rule_index::with_captured_set(
+            self.conn,
+            CSharpCompilationSetRef {
+                id: self.set_id,
+                output_digest: self.output_digest,
+            },
+            |_validated| {
+                let mut statement = self.conn.prepare_cached(REFERENCE_CLOSURE_SQL)?;
+                let mut rows = statement.query(params![root, self.set_id])?;
+                let mut reached = Vec::new();
+                let mut complete = true;
+                while let Some(row) = rows.next()? {
+                    reached.push(row.get::<_, i64>(0)?);
+                    complete &= row.get::<_, bool>(1)?;
+                }
+                reached.sort_unstable();
+                Ok((reached, complete))
+            },
+        )
     }
 
     /// The compilations `root` provably sees through proven edges and
     /// proven transitive flow, itself included.
     pub(super) fn visible_closure(&self, root: i64) -> Result<Vec<i64>> {
-        let mut statement = self.conn.prepare_cached(VISIBLE_CLOSURE_SQL)?;
-        let mut visible = statement
-            .query_map(params![root], |row| row.get::<_, i64>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        // A compilation can be reached both expanding and not.
-        visible.sort_unstable();
-        visible.dedup();
-        Ok(visible)
+        rule_index::with_captured_set(
+            self.conn,
+            CSharpCompilationSetRef {
+                id: self.set_id,
+                output_digest: self.output_digest,
+            },
+            |_validated| {
+                let mut statement = self.conn.prepare_cached(VISIBLE_CLOSURE_SQL)?;
+                let mut visible = statement
+                    .query_map(params![root, self.set_id], |row| row.get::<_, i64>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                // A compilation can be reached both expanding and not.
+                visible.sort_unstable();
+                visible.dedup();
+                Ok(visible)
+            },
+        )
     }
 
     /// How many project files the configuration declares. Zero means the
     /// one implicit compilation of every selected source.
     pub(super) fn project_count(&self) -> Result<usize> {
-        Ok(self
-            .conn
-            .prepare_cached(PROJECT_COUNT_SQL)?
-            .query_row(params![self.set_id], |row| row.get::<_, usize>(0))?)
+        rule_index::with_captured_set(
+            self.conn,
+            CSharpCompilationSetRef {
+                id: self.set_id,
+                output_digest: self.output_digest,
+            },
+            |_validated| {
+                Ok(self
+                    .conn
+                    .prepare_cached(PROJECT_COUNT_SQL)?
+                    .query_row(params![self.set_id], |row| row.get::<_, usize>(0))?)
+            },
+        )
     }
 
     /// Whether every explicit Compile Include names a source the revision
     /// selects. An unselected include is a compilation member whose global
     /// directives and declarations this analysis cannot see.
     pub(super) fn includes_selected(&self) -> Result<bool> {
-        Ok(!self
-            .conn
-            .prepare_cached(UNSELECTED_INCLUDE_SQL)?
-            .query_row(
-                params![
-                    self.set_id,
-                    self.snapshot.workspace_id.as_str(),
-                    self.snapshot.lang,
-                    self.snapshot.generation.0,
-                    self.snapshot.revision
-                ],
-                |row| row.get::<_, bool>(0),
-            )?)
+        rule_index::with_captured_set(
+            self.conn,
+            CSharpCompilationSetRef {
+                id: self.set_id,
+                output_digest: self.output_digest,
+            },
+            |_validated| {
+                Ok(!self
+                    .conn
+                    .prepare_cached(UNSELECTED_INCLUDE_SQL)?
+                    .query_row(
+                        params![
+                            self.set_id,
+                            self.snapshot.workspace_id.as_str(),
+                            self.snapshot.lang,
+                            self.snapshot.generation.0,
+                            self.snapshot.revision
+                        ],
+                        |row| row.get::<_, bool>(0),
+                    )?)
+            },
+        )
     }
 
     /// The set's recorded gaps, for diagnostics.
     pub(super) fn gaps(&self) -> Result<Vec<CSharpCompilationGap>> {
-        Ok(self.index().gaps())
+        rule_index::with_captured_set(
+            self.conn,
+            CSharpCompilationSetRef {
+                id: self.set_id,
+                output_digest: self.output_digest,
+            },
+            |_validated| Ok(self.index().gaps()),
+        )
     }
 }
 
@@ -2174,6 +2366,35 @@ pub fn verify_using_counts_for_test(conn: &Connection) {
     }
 }
 
+fn validate_symbol_closure(closed: i64, open_reason: Option<&str>) -> super::Result<bool> {
+    let valid = matches!(
+        (closed, open_reason),
+        (1, None)
+            | (
+                0,
+                Some(
+                    "loose_files"
+                        | "unrestored"
+                        | "condition"
+                        | "dynamic_property"
+                        | "unevaluated_import"
+                        | "package_build_import"
+                        | "unsupported_framework"
+                        | "unknown_configuration_presence"
+                        | "target_assignment"
+                        | "dynamic_target_property"
+                        | "treat_as_local_property",
+                ),
+            )
+    );
+    if !valid {
+        return Err(super::StoreError::corrupt(format!(
+            "invalid C# symbol closure ({closed}, {open_reason:?})"
+        )));
+    }
+    Ok(closed == 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2277,6 +2498,9 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: captured C# membership repeated the publication check for every file and nested read"
+    )]
     fn csharp_compilation_readers_plan_on_membership_indexes() {
         let store = AnalyzerStore::open_ephemeral_temp_file(
             &Default::default(),
@@ -2371,12 +2595,12 @@ mod tests {
             INSERT INTO csharp_file_version_decisions(file_version_id,decision_digest,assignment_digest)
             SELECT file_version_id,zeroblob(32),zeroblob(32) FROM workspace_file_versions WHERE rel_path='App/Source000.cs';").unwrap();
         conn.execute(
-            "INSERT INTO workspace_revisions VALUES(?1,'csharp',2,1)",
+            "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1,'csharp',2,1)",
             [WORKSPACE],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO workspace_revisions VALUES(?1,'csharp',1,1)",
+            "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1,'csharp',1,1)",
             ["b".repeat(64)],
         )
         .unwrap();
@@ -2590,7 +2814,10 @@ mod tests {
             ),
             (
                 "csharp_selected_refusal_paths",
-                vec![vec!["USING PRIMARY KEY"]],
+                vec![vec![
+                    "USING PRIMARY KEY",
+                    "workspace_source_refusals_gc_revision_anchor",
+                ]],
             ),
             (
                 "csharp_file_version_decision",
@@ -2630,7 +2857,7 @@ mod tests {
             ),
             (
                 "csharp_existing_set_content",
-                vec![vec!["sqlite_autoindex_csharp_compilation_sets"]],
+                vec![vec!["csharp_compilation_sets_reusable"]],
             ),
             (
                 "csharp_selected_set_content",
@@ -2788,20 +3015,46 @@ mod tests {
         conn.execute("UPDATE csharp_compilations SET symbols_closed = 1, open_reason = NULL WHERE compilation_id = 1", []).unwrap();
         conn.execute("INSERT INTO csharp_compilation_symbols(compilation_id, symbol, source) VALUES(1, 'DEBUG', 'define_constants')", []).unwrap();
         drop(conn);
-        let environment = store.csharp_owner_environment(1).unwrap().unwrap();
+        let environment = store
+            .csharp_owner_environment(
+                CSharpCompilationSetRef {
+                    id: SET_ID,
+                    output_digest: [0; 32],
+                },
+                1,
+            )
+            .unwrap()
+            .unwrap();
         assert_eq!(environment.owner_key, "\0loose");
         assert_eq!(environment.symbols, ["DEBUG"]);
         assert!(environment.closed);
         assert_eq!(environment.open_reason, None);
         assert_eq!(
             store
-                .csharp_owner_environment(2)
+                .csharp_owner_environment(
+                    CSharpCompilationSetRef {
+                        id: SET_ID,
+                        output_digest: [0; 32]
+                    },
+                    2
+                )
                 .unwrap()
                 .unwrap()
                 .owner_key,
             "Proj2/Proj2.csproj"
         );
-        assert_eq!(store.csharp_owner_environment(-1).unwrap(), None);
+        assert_eq!(
+            store
+                .csharp_owner_environment(
+                    CSharpCompilationSetRef {
+                        id: SET_ID,
+                        output_digest: [0; 32]
+                    },
+                    -1
+                )
+                .unwrap(),
+            None
+        );
         let snapshot = WorkspaceSnapshotId {
             workspace_id: super::super::WorkspaceId(WORKSPACE.to_owned()),
             lang: STORAGE_LANGUAGE.to_owned(),
@@ -2812,6 +3065,16 @@ mod tests {
             .selected_csharp_compilations(&snapshot)
             .unwrap()
             .unwrap();
+        let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&probes);
+        let subscription = brokk_bifrost_core::cache_db::sql_profile::subscribe_test_statements(
+            &selected.conn,
+            std::sync::Arc::new(move |sql| {
+                if sql == CAPTURED_SET_SQL {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }),
+        );
         let path = "App/Sub/Thing.cs";
         assert_eq!(
             selected.compilations_of(path).unwrap().unwrap().proven,
@@ -2821,6 +3084,12 @@ mod tests {
                 .unwrap()
                 .proven
         );
+        assert_eq!(
+            probes.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "standalone membership validates once, including nested evaluation"
+        );
+        drop(subscription);
         let candidate = "App/Sub/NotYetPublished.cs";
         assert_eq!(
             selected
@@ -2844,6 +3113,108 @@ mod tests {
                 .map(|m| m.proven),
             None
         );
+        drop(selected);
+        let mut conn = store.conn.lock().unwrap();
+        probes.store(0, std::sync::atomic::Ordering::Relaxed);
+        let counted = std::sync::Arc::clone(&probes);
+        let _subscription = brokk_bifrost_core::cache_db::sql_profile::subscribe_test_statements(
+            &conn,
+            std::sync::Arc::new(move |sql| {
+                if sql == CAPTURED_SET_SQL {
+                    counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }),
+        );
+        let tx = conn.transaction().unwrap();
+        extent::publish(&tx, &snapshot, None, &[], store.retention_budget()).unwrap();
+        assert_eq!(
+            probes.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "all selected files share one transaction-bound publication proof"
+        );
+        tx.rollback().unwrap();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15587: an inconsistent (symbols_closed, open_reason) pair was read as a closed or open C# symbol set"
+    )]
+    fn corrupt_symbol_closure_fails_closed_on_both_readers() {
+        for (closed, open_reason) in [
+            // Closed with a reason, open without one, and an unknown reason.
+            ("1", "'unrestored'"),
+            ("0", "NULL"),
+            ("0", "'bogus_reason'"),
+            // A boolean outside {0, 1}.
+            ("2", "NULL"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("cache.db");
+            let store = AnalyzerStore::open_persistent(&db).unwrap();
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.pragma_update(None, "foreign_keys", true).unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO analysis_epochs(lang,generation) VALUES('csharp',0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO workspace_revisions VALUES(?1,'csharp',0,1,0)",
+                [WORKSPACE],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO workspace_heads VALUES(?1,'csharp',0,1)",
+                [WORKSPACE],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO csharp_compilation_sets(set_id,workspace_id,lang,generation,derivation_identity,input_digest,output_digest,gaps) VALUES(1,?1,'csharp',0,?2,?3,?3,jsonb('[]'))",params![WORKSPACE,derivation_identity(),[1_u8;32].as_slice()]).unwrap();
+            conn.execute(
+                "INSERT INTO csharp_compilation_selections VALUES(?1,'csharp',0,1,1)",
+                [WORKSPACE],
+            )
+            .unwrap();
+            conn.execute_batch("INSERT INTO csharp_compilations(compilation_id,set_id,references_complete,transitive_flow,global_usings_complete,internals_visible_to_complete,global_usings,internals_visible_to) VALUES(1,1,1,0,1,1,jsonb('[]'),jsonb('[]'));").unwrap();
+            let captured = CSharpCompilationSetRef {
+                id: 1,
+                output_digest: [1; 32],
+            };
+            let snapshot = WorkspaceSnapshotId {
+                workspace_id: WorkspaceId(WORKSPACE.into()),
+                lang: "csharp".into(),
+                generation: GenerationId(0),
+                revision: 1,
+            };
+            // The valid default row reads before the corruption.
+            assert!(
+                store
+                    .csharp_owner_environment(captured, 1)
+                    .unwrap()
+                    .is_some()
+            );
+            conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+                .unwrap();
+            conn.execute_batch(&format!(
+                "UPDATE csharp_compilations SET symbols_closed={closed}, open_reason={open_reason} WHERE compilation_id=1"
+            ))
+            .unwrap();
+            conn.execute_batch("PRAGMA ignore_check_constraints=OFF")
+                .unwrap();
+            let error = store.csharp_owner_environment(captured, 1).unwrap_err();
+            assert!(
+                error.is_corrupt(),
+                "owner environment ({closed}, {open_reason}): {error:?}"
+            );
+            let selected = store
+                .selected_csharp_compilations(&snapshot)
+                .unwrap()
+                .unwrap();
+            let error = selected.configurations().unwrap_err();
+            assert!(
+                error.is_corrupt(),
+                "selected configurations ({closed}, {open_reason}): {error:?}"
+            );
+        }
     }
 
     #[test]
@@ -3177,6 +3548,9 @@ mod tests {
             .replace_path_symbol_unit(
                 &workspace,
                 &snapshots,
+                &store
+                    .capture_workspace_projection_incarnations(&snapshots)
+                    .unwrap(),
                 &["csharp".into()],
                 &generations,
                 "App.cs",
@@ -3233,6 +3607,9 @@ mod tests {
             .replace_path_symbol_unit(
                 &other,
                 &base,
+                &store
+                    .capture_workspace_projection_incarnations(&base)
+                    .unwrap(),
                 &["csharp".into()],
                 &generations,
                 "App.cs",
@@ -3331,6 +3708,446 @@ mod tests {
             digest(first.id),
             digest(same.id),
             "equal rules and gaps keep one output identity"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: a writer reused a C# set while GC was draining its payload"
+    )]
+    fn reclaiming_set_writer_creates_same_digest_while_gc_drains() {
+        use brokk_bifrost_core::cache_gc::{after_batch_commit_for_test, force_gc};
+        use std::{cell::Cell, rc::Rc, sync::Arc};
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cache.db");
+        let store = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
+        let mut conn = rusqlite::Connection::open(&db).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        conn.execute("INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,'csharp',0,1),(?1,'csharp',0,2)",[WORKSPACE]).unwrap();
+        conn.execute(
+            "INSERT INTO workspace_heads VALUES(?1,'csharp',0,2)",
+            [WORKSPACE],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO csharp_compilation_sets(set_id,workspace_id,lang,generation,derivation_identity,input_digest,output_digest,gaps) VALUES(1,?1,'csharp',0,?2,?3,zeroblob(32),jsonb('[]'))",params![WORKSPACE,derivation_identity(),[9_u8;32].as_slice()]).unwrap();
+        conn.execute(
+            "INSERT INTO csharp_compilation_selections VALUES(?1,'csharp',0,1,1)",
+            [WORKSPACE],
+        )
+        .unwrap();
+        conn.execute_batch("INSERT INTO csharp_compilations(compilation_id,set_id,references_complete,transitive_flow,global_usings_complete,internals_visible_to_complete,global_usings,internals_visible_to) VALUES(1,1,1,0,1,1,jsonb('[]'),jsonb('[]'));
+            WITH RECURSIVE n(x) AS(VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<12000) INSERT INTO csharp_compilation_symbols SELECT 1,printf('OLD_%d',x),'sdk' FROM n;").unwrap();
+        let fresh = Rc::new(Cell::new(0));
+        let result = fresh.clone();
+        let writer = store.clone();
+        after_batch_commit_for_test(move || {
+            assert!(
+                writer
+                    .csharp_owner_environment(
+                        CSharpCompilationSetRef {
+                            id: 1,
+                            output_digest: [0; 32]
+                        },
+                        1
+                    )
+                    .unwrap_err()
+                    .is_revision_retired()
+            );
+            assert!(
+                writer
+                    .csharp_compilations_of_set(1, "Probe.cs")
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                rule_index::CSharpRuleIndexHandle::default()
+                    .get(&writer, 1, [0; 32])
+                    .unwrap_err()
+                    .is_revision_retired()
+            );
+            let id=writer.conn.execute(move |conn| -> Result<i64> {
+                let tx=conn.transaction()?;
+                assert!(tx.query_row("SELECT count(*) FROM csharp_compilation_symbols WHERE compilation_id=1",[],|row|row.get::<_,i64>(0))? >0,"writer must interleave before old drain completes");
+                let workspace=super::super::WorkspaceId(WORKSPACE.to_owned());
+                assert!(existing_set(&tx,&workspace,super::super::GenerationId(0),&[9;32])?.is_none());
+                let facts=CSharpCompilationFacts { compilations:vec![CSharpCompilationFact { symbols:Default::default(),project_path:Some("Fresh.csproj".into()),items:Vec::new(),inventory_gap_indices:Vec::new(),references:Vec::new(),references_complete:true,transitive_flow:true,metadata:CSharpCompilationMetadata::default() }],membership_complete:true,gaps:Vec::new() };
+                let next=insert_set(&tx,&workspace,super::super::GenerationId(0),&[9;32],&facts)?;
+                assert_ne!(next.id,1);
+                tx.execute("INSERT INTO csharp_compilation_selections VALUES(?1,'csharp',0,2,?2)",params![WORKSPACE,next.id])?;
+                tx.commit()?; Ok(next.id)
+            }).unwrap();
+            result.set(id);
+        });
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        force_gc(&db, &repo, dir.path()).unwrap();
+        assert!(fresh.get() > 1);
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM csharp_compilation_sets WHERE set_id=1",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM csharp_compilations WHERE set_id=?1",
+                [fresh.get()],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1,
+            "fresh writer payload must survive old drain"
+        );
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            existing_set(
+                &tx,
+                &super::super::WorkspaceId(WORKSPACE.to_owned()),
+                super::super::GenerationId(0),
+                &[9; 32]
+            )
+            .unwrap()
+            .unwrap()
+            .id,
+            fresh.get()
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: discarded diff workspace retained its newest C# set and complete inventory forever"
+    )]
+    fn discarded_workspace_releases_its_newest_unselected_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cache.db");
+        let store = AnalyzerStore::open_persistent(&db).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        conn.execute("INSERT INTO workspace_revisions(workspace_id,lang,generation,revision) VALUES(?1,'csharp',0,1),(?2,'csharp',0,1)",params![WORKSPACE,"b".repeat(64)]).unwrap();
+        conn.execute(
+            "INSERT INTO workspace_heads VALUES(?1,'csharp',0,1),(?2,'csharp',0,1)",
+            params![WORKSPACE, "b".repeat(64)],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO csharp_compilation_sets(set_id,workspace_id,lang,generation,derivation_identity,input_digest,output_digest,gaps)
+            VALUES(1,?1,'csharp',0,zeroblob(32),zeroblob(32),zeroblob(32),jsonb('[]')),
+                  (2,?2,'csharp',0,zeroblob(32),zeroblob(32),zeroblob(32),jsonb('[]'))",params![WORKSPACE,"b".repeat(64)]).unwrap();
+        conn.execute(
+            "INSERT INTO csharp_compilation_selections VALUES(?1,'csharp',0,1,1)",
+            [WORKSPACE],
+        )
+        .unwrap();
+        conn.execute_batch("INSERT INTO csharp_compilations(compilation_id,set_id,references_complete,transitive_flow,global_usings_complete,internals_visible_to_complete,global_usings,internals_visible_to)
+            VALUES(1,1,1,0,1,1,jsonb('[]'),jsonb('[]'));
+            WITH RECURSIVE n(x) AS(VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<12000)
+            INSERT INTO csharp_compilation_symbols SELECT 1,printf('SYM_%d',x),'sdk' FROM n;").unwrap();
+        assert_eq!(
+            store
+                .delete_workspace_projection(&super::super::WorkspaceId(WORKSPACE.to_owned()))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM csharp_compilation_sets WHERE set_id=1",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1,
+            "teardown itself must not cascade the set"
+        );
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        brokk_bifrost_core::cache_gc::force_gc(&db, &repo, dir.path()).unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM csharp_compilation_sets WHERE set_id=1",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM csharp_compilation_symbols",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM csharp_compilation_sets WHERE set_id=2 AND reclaiming=0",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1,
+            "a live workspace keeps its newest unselected derivation"
+        );
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: reclaimed C# publication and compilation IDs aliased captured rules"
+    )]
+    fn captured_publication_refuses_reused_compilation_and_set_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cache.db");
+        let store = std::sync::Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO analysis_epochs(lang,generation) VALUES('csharp',0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workspace_revisions VALUES(?1,'csharp',0,1,0)",
+            [WORKSPACE],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workspace_heads VALUES(?1,'csharp',0,1)",
+            [WORKSPACE],
+        )
+        .unwrap();
+        for (id, digest) in [(1, 1_u8), (2, 2_u8)] {
+            conn.execute("INSERT INTO csharp_compilation_sets(set_id,workspace_id,lang,generation,derivation_identity,input_digest,output_digest,gaps) VALUES(?1,?2,'csharp',0,?3,?4,?4,jsonb('[]'))",params![id,WORKSPACE,derivation_identity(),[digest;32].as_slice()]).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO csharp_compilation_selections VALUES(?1,'csharp',0,1,1)",
+            [WORKSPACE],
+        )
+        .unwrap();
+        conn.execute_batch("INSERT INTO csharp_compilations(compilation_id,set_id,references_complete,transitive_flow,global_usings_complete,internals_visible_to_complete,global_usings,internals_visible_to) VALUES(1,1,1,0,1,1,jsonb('[]'),jsonb('[]'));").unwrap();
+        conn.execute_batch("UPDATE csharp_compilation_sets SET gaps=jsonb('[[\"fixture_open\",\"Root\",\"unproved\"]]') WHERE set_id=1;
+            UPDATE csharp_compilations SET inventory_open=1,inventory_gap_indices=jsonb('[0]') WHERE compilation_id=1;
+            INSERT INTO csharp_compilation_items(compilation_id,ordinal,set_id,kind,rel_path,excluded_trees,gap_indices) VALUES(1,0,1,'open_tree','',jsonb('[]'),jsonb('[0]'));").unwrap();
+        let captured = CSharpCompilationSetRef {
+            id: 1,
+            output_digest: [1; 32],
+        };
+        let handle = rule_index::CSharpRuleIndexHandle::default();
+        assert!(handle.get(&store, 1, [1; 32]).unwrap().is_some());
+        conn.execute_batch("WITH RECURSIVE n(x) AS(VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<12000) INSERT INTO csharp_compilation_symbols SELECT 1,printf('OLD_%d',x),'sdk' FROM n;").unwrap();
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId(WORKSPACE.into()),
+            lang: "csharp".into(),
+            generation: GenerationId(0),
+            revision: 1,
+        };
+        let old_view = store
+            .selected_csharp_compilations(&snapshot)
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_view.referenced_closure(1).unwrap().0, [1]);
+        assert!(!old_view.membership_complete().unwrap());
+        conn.execute(
+            "UPDATE csharp_compilation_selections SET set_id=2 WHERE workspace_id=?1",
+            [WORKSPACE],
+        )
+        .unwrap();
+        std::thread::scope(|scope| {
+            let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            let root = dir.path().to_path_buf();
+            let db = db.clone();
+            let collector = scope.spawn(move || {
+                brokk_bifrost_core::cache_gc::after_batch_commit_for_test(move || {
+                    paused_tx.send(()).unwrap();
+                    resume_rx
+                        .recv_timeout(std::time::Duration::from_secs(120))
+                        .unwrap();
+                });
+                let repo = git2::Repository::init(&root).unwrap();
+                brokk_bifrost_core::cache_gc::force_gc(&db, &repo, &root).unwrap();
+            });
+            paused_rx
+                .recv_timeout(std::time::Duration::from_secs(120))
+                .unwrap();
+            // Always release and join the collector, including on assertion failure.
+            let checks = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let left: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM csharp_compilation_symbols WHERE compilation_id=1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    left > 0 && left < 12000,
+                    "test must pause during an actual GC payload drain: {left}"
+                );
+                assert_eq!(
+                    conn.query_row(
+                        "SELECT reclaiming FROM csharp_compilation_sets WHERE set_id=1",
+                        [],
+                        |row| row.get::<_, i64>(0)
+                    )
+                    .unwrap(),
+                    1
+                );
+                assert!(
+                    old_view
+                        .membership_complete()
+                        .unwrap_err()
+                        .is_revision_retired()
+                );
+                assert!(
+                    old_view
+                        .includes_selected()
+                        .unwrap_err()
+                        .is_revision_retired()
+                );
+                assert!(old_view.project_count().unwrap_err().is_revision_retired());
+                assert!(old_view.metadata(1).unwrap_err().is_revision_retired());
+                assert!(old_view.configurations().unwrap_err().is_revision_retired());
+                assert!(
+                    old_view
+                        .compilations_of("Any.cs")
+                        .unwrap_err()
+                        .is_revision_retired()
+                );
+                assert!(
+                    old_view
+                        .inventory_gaps(1)
+                        .unwrap_err()
+                        .is_revision_retired()
+                );
+                assert!(old_view.gaps().unwrap_err().is_revision_retired());
+                assert!(
+                    old_view
+                        .referenced_closure(1)
+                        .unwrap_err()
+                        .is_revision_retired()
+                );
+                assert!(
+                    old_view
+                        .visible_closure(1)
+                        .unwrap_err()
+                        .is_revision_retired()
+                );
+                assert!(
+                    old_view
+                        .open_inventories(1)
+                        .unwrap_err()
+                        .is_revision_retired()
+                );
+                assert!(
+                    handle
+                        .get(&store, 1, [1; 32])
+                        .unwrap_err()
+                        .is_revision_retired()
+                );
+                assert!(
+                    store
+                        .csharp_owner_environment(captured, 1)
+                        .unwrap_err()
+                        .is_revision_retired()
+                );
+            }));
+            resume_tx.send(()).unwrap();
+            collector.join().unwrap();
+            if let Err(panic) = checks {
+                std::panic::resume_unwind(panic);
+            }
+        });
+        conn.execute_batch("INSERT INTO csharp_compilations(set_id,references_complete,transitive_flow,global_usings_complete,internals_visible_to_complete,global_usings,internals_visible_to) VALUES(2,1,0,1,1,jsonb('[]'),jsonb('[]'));").unwrap();
+        assert_eq!(
+            conn.last_insert_rowid(),
+            1,
+            "compilation ID reuse is independent of fenced set IDs"
+        );
+        assert!(
+            old_view
+                .referenced_closure(1)
+                .unwrap_err()
+                .is_revision_retired()
+        );
+        assert!(
+            old_view
+                .visible_closure(1)
+                .unwrap_err()
+                .is_revision_retired()
+        );
+        assert!(
+            old_view
+                .open_inventories(1)
+                .unwrap_err()
+                .is_revision_retired()
+        );
+        assert!(
+            handle
+                .get(&store, 1, [1; 32])
+                .unwrap_err()
+                .is_revision_retired()
+        );
+        assert!(
+            store
+                .csharp_owner_environment(captured, 1)
+                .unwrap_err()
+                .is_revision_retired()
+        );
+        assert!(
+            store
+                .csharp_owner_environment(
+                    CSharpCompilationSetRef {
+                        id: 2,
+                        output_digest: [2; 32]
+                    },
+                    1
+                )
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .csharp_owner_environment(
+                    CSharpCompilationSetRef {
+                        id: 2,
+                        output_digest: [2; 32]
+                    },
+                    99
+                )
+                .unwrap()
+                .is_none()
+        );
+        // Explicitly simulate the old non-AUTOINCREMENT allocator to test the
+        // independent digest fence. Automatic allocation is covered in core.
+        conn.execute("INSERT INTO csharp_compilation_sets(set_id,workspace_id,lang,generation,derivation_identity,input_digest,output_digest,gaps) VALUES(1,?1,'csharp',0,?2,?3,?4,jsonb('[]'))",params![WORKSPACE,derivation_identity(),[3_u8;32].as_slice(),[2_u8;32].as_slice()]).unwrap();
+        assert!(
+            rule_index::CSharpRuleIndexHandle::default()
+                .get(&store, 1, [1; 32])
+                .unwrap_err()
+                .is_revision_retired()
+        );
+        assert!(
+            handle
+                .get(&store, 1, [1; 32])
+                .unwrap_err()
+                .is_revision_retired()
+        );
+        assert!(
+            CSharpRuleIndex::load(&conn, store.retention_budget(), 1, [1; 32])
+                .unwrap_err()
+                .is_revision_retired()
+        );
+        assert!(
+            store
+                .csharp_owner_environment(
+                    CSharpCompilationSetRef {
+                        id: 1,
+                        output_digest: [2; 32]
+                    },
+                    1
+                )
+                .unwrap()
+                .is_none(),
+            "valid replacement set must not borrow a different set's reused owner ID"
         );
     }
 }

@@ -1032,7 +1032,8 @@ impl ProductionTypestatePolicyEvaluator {
             context,
             budget,
             active_semantic_model_snapshot,
-            CodeQueryExecutionScope::whole_workspace(),
+            CodeQueryExecutionScope::whole_workspace()
+                .with_execution_memory_budget(context.execution_memory_budget(budget)),
             None,
         )
         .0
@@ -1754,7 +1755,8 @@ impl<'a> RootUnits<'a> {
             let Some(file) = self.files_by_rel.get(&rel_path) else {
                 return Err(WidenReason::ReverseDependencyEvidenceMissing);
             };
-            let language = language_for_file(file);
+            let language =
+                brokk_bifrost_analysis::analyzer::languages::analyzed_file_language(file);
             let Some(blob) = self.incremental.changed().head_blob(language, &rel_path) else {
                 return Err(WidenReason::ReverseDependencyEvidenceMissing);
             };
@@ -3665,8 +3667,11 @@ fn attribution_refusal_diagnostics(
             PolicyDiagnosticCode::ReportRetentionBudget => "report_retention_budget".len(),
             _ => unreachable!("attribution refusal emits only query and report-budget codes"),
         };
+        // The diagnostic stores the message shortened to the report-prose
+        // limit (#15532), so charge at most that much.
         let heap_bound = message
             .bytes()
+            .min(crate::finding::MAX_REPORT_PROSE_BYTES)
             .saturating_add(family_bytes.saturating_mul(4))
             .saturating_add(
                 code.retained_size()
@@ -3684,20 +3689,13 @@ fn attribution_refusal_diagnostics(
             diagnostics.record_omitted_severity(PolicyDiagnosticSeverity::Warning);
             return false;
         }
-        let Ok(diagnostic) = PolicyDiagnostic::try_new(
+        // Over-long gap prose is shortened, never dropped (#15532).
+        let diagnostic = PolicyDiagnostic::new_bounded(
             code,
             PolicyDiagnosticSeverity::Warning,
             PolicyDiagnosticImpact::RunIncomplete,
             message.materialize(),
-            None,
-            Vec::new(),
-            crate::RelatedLocationOmissions::Known(0),
-        ) else {
-            // Unrepresentable diagnostics are omitted under the mandatory
-            // truncation flag; findings still survive.
-            diagnostics.record_omitted_severity(PolicyDiagnosticSeverity::Warning);
-            return false;
-        };
+        );
         let heap = diagnostic
             .retained_size()
             .saturating_sub(std::mem::size_of::<PolicyDiagnostic>());
@@ -4694,6 +4692,16 @@ impl<'r> UnitSlice for TypestateRootSlice<'_, '_, 'r> {
             }
         }
     }
+    fn cancelled(&self, merged: (), skipped: usize, _cancelled: usize) -> Self::Output {
+        self.state
+            .borrow_mut()
+            .as_mut()
+            .expect("root state available")
+            .gaps
+            .push(TypestateGap::Cancelled);
+        self.suffix(merged, skipped)
+    }
+
     fn suffix(&self, _: (), _: usize) -> Self::Output {
         let state = self
             .state
@@ -5538,6 +5546,7 @@ impl<'a> TypestatePolicyCompiler<'a> {
         active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
     ) -> Self {
         let flow_state = flow_state.into();
+        let memory_budget = crate::evaluator::policy_memory_budget(query_limits.max_pipeline_bytes);
         Self {
             selectors: super::selector_compiler::PolicySelectorSession::new(
                 workspace,
@@ -5548,9 +5557,11 @@ impl<'a> TypestatePolicyCompiler<'a> {
                 cancellation,
                 // Auxiliary event and terminal selectors stay global, even when
                 // the same query also selects scoped starting subjects.
-                CodeQueryExecutionScope::whole_workspace(),
+                CodeQueryExecutionScope::whole_workspace()
+                    .with_execution_memory_budget(Arc::clone(&memory_budget)),
             ),
-            subject_scope: CodeQueryExecutionScope::whole_workspace(),
+            subject_scope: CodeQueryExecutionScope::whole_workspace()
+                .with_execution_memory_budget(memory_budget),
             active_semantic_models: active_semantic_model_snapshot
                 .as_ref()
                 .map(|snapshot| Arc::clone(snapshot.active_models())),
@@ -5625,10 +5636,10 @@ impl<'a> TypestatePolicyCompiler<'a> {
         let event_precedence = event_precedence_graph(policy, spec)?;
         let expectation_precedence = expectation_precedence_graph(policy, spec)?;
 
-        let mut subjects: Vec<CompiledTypestateSubject> = Vec::new();
-        let mut subject_specs = Vec::new();
-        let mut seeds = Vec::new();
-        let mut roots = Vec::new();
+        let subjects: Vec<CompiledTypestateSubject> = Vec::new();
+        let subject_specs = Vec::new();
+        let seeds = Vec::new();
+        let roots = Vec::new();
         let mut pending_subjects = Vec::new();
         for subject in &spec.subjects {
             let selector = selector(&selectors, &subject.selector_path)?;
@@ -5762,6 +5773,46 @@ impl<'a> TypestatePolicyCompiler<'a> {
                 }
             }
         }
+        self.compile_after_subject_selection(
+            policy,
+            spec,
+            selectors,
+            protocol,
+            endpoint_precedence,
+            event_precedence,
+            expectation_precedence,
+            subjects,
+            subject_specs,
+            seeds,
+            roots,
+            pending_subjects,
+        )
+    }
+
+    /// Compile the sequential phases that follow subject selection.
+    ///
+    /// The Go result-contract chain enters `compile_inner` at `select_subject`.
+    /// Keeping the phases below in that frame reserved about 86 KiB during the
+    /// deep selection, and the fixed 244-frame chain overflowed the 2 MiB
+    /// Windows test-thread stack (#14841). This `#[inline(never)]` frame keeps
+    /// those locals out of `compile_inner` while the selection runs.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn compile_after_subject_selection(
+        &mut self,
+        policy: &LoadedPolicy,
+        spec: &ResolvedTypestatePolicySpec,
+        selectors: HashMap<&PolicySelectorPath, &ResolvedPolicySelector>,
+        protocol: Arc<CompiledProtocol>,
+        endpoint_precedence: PrecedenceGraph<ResolvedEndpointIdentity>,
+        event_precedence: PrecedenceGraph<PolicyTypestateEventId>,
+        expectation_precedence: PrecedenceGraph<PolicyTypestateExpectationId>,
+        mut subjects: Vec<CompiledTypestateSubject>,
+        mut subject_specs: Vec<BoundTypestateSubjectSpec>,
+        mut seeds: Vec<TypestateInitialSeedSpec>,
+        mut roots: Vec<ProcedureHandle>,
+        pending_subjects: Vec<PendingSubjectBinding>,
+    ) -> Result<CompiledTypestatePolicy, TypestatePolicyCompileError> {
         let initial_state = ProtocolStateKey::new(spec.automaton.initial.as_str())
             .map_err(|error| TypestatePolicyCompileError::UnsupportedBinding(error.to_string()))?;
         let mut subject_indexes = HashMap::<TypestateSubjectKey, usize>::new();
@@ -11740,6 +11791,7 @@ mod tests {
                 .unwrap();
         }
         let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),

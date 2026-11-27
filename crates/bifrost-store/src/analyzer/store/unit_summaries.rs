@@ -18,20 +18,27 @@
 //! it returns, and the only Rust heap structure is the rows of the unit being
 //! published, dropped with its transaction.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
-use super::{AnalyzerStore, Result, StoreError, WorkspaceSnapshotId};
+use super::rust_crates::package_routes::{ActiveAttempt, PublicationFence};
+use super::{
+    AnalyzerStore, Result, StoreError, WorkspaceProjectionIncarnation, WorkspaceSnapshotId,
+    require_workspace_projection_incarnation,
+};
 use crate::CancellationToken;
 use brokk_bifrost_core::analyzer::canonical_hash::{CanonicalHasher, lower_hex_string};
 
 /// Role of a non-member file consulted by a unit summary.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(any(test, feature = "test-support"), derive(PartialEq, Eq))]
 pub enum UnitSummaryInputRole {
     InactiveSource,
+    PathProbe,
     OwnManifest,
     WorkspaceManifest,
     CargoConfig,
@@ -41,6 +48,7 @@ impl UnitSummaryInputRole {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::InactiveSource => "inactive_source",
+            Self::PathProbe => "path_probe",
             Self::OwnManifest => "own_manifest",
             Self::WorkspaceManifest => "workspace_manifest",
             Self::CargoConfig => "cargo_config",
@@ -50,6 +58,10 @@ impl UnitSummaryInputRole {
 
 /// A non-member file a unit consulted, with the value its key hashed.
 #[doc(hidden)]
+#[cfg_attr(
+    any(test, feature = "test-support"),
+    derive(Debug, Clone, PartialEq, Eq)
+)]
 pub struct UnitInputFile {
     pub role: UnitSummaryInputRole,
     pub rel_path: String,
@@ -70,8 +82,44 @@ pub enum InputFileValue {
     Absent,
 }
 
+impl InputFileValue {
+    /// The `input_value_kind` column spelling.
+    pub(crate) fn kind(&self) -> &'static str {
+        match self {
+            Self::Fingerprint(_) => "fingerprint",
+            Self::NoFactsOid(_) => "no_facts_oid",
+            Self::Absent => "absent",
+        }
+    }
+
+    /// The `input_value` column: a 32-byte blob, a 40-character OID, or NULL.
+    pub(crate) fn stored(&self) -> rusqlite::types::Value {
+        match self {
+            Self::Fingerprint(fingerprint) => rusqlite::types::Value::Blob(fingerprint.to_vec()),
+            Self::NoFactsOid(oid) => rusqlite::types::Value::Text(oid.clone()),
+            Self::Absent => rusqlite::types::Value::Null,
+        }
+    }
+
+    /// Decode a stored row; the column CHECK guarantees the shapes.
+    pub(crate) fn from_stored(kind: Option<String>, value: rusqlite::types::Value) -> Self {
+        match (kind.as_deref(), value) {
+            (Some("fingerprint"), rusqlite::types::Value::Blob(bytes)) => {
+                Self::Fingerprint(bytes.try_into().expect("32-byte fingerprint"))
+            }
+            (Some("no_facts_oid"), rusqlite::types::Value::Text(oid)) => Self::NoFactsOid(oid),
+            (Some("absent"), rusqlite::types::Value::Null) => Self::Absent,
+            other => panic!("unrecorded or malformed input value {other:?}"),
+        }
+    }
+}
+
 /// One file of a unit: the unit's own input.
 #[doc(hidden)]
+#[cfg_attr(
+    any(test, feature = "test-support"),
+    derive(Debug, Clone, PartialEq, Eq)
+)]
 pub struct UnitMember {
     pub blob_id: i64,
     pub blob_oid: String,
@@ -81,6 +129,10 @@ pub struct UnitMember {
 
 /// A recorded input that is neither a member nor a child summary.
 #[doc(hidden)]
+#[cfg_attr(
+    any(test, feature = "test-support"),
+    derive(Debug, Clone, PartialEq, Eq)
+)]
 pub struct UnitRead {
     pub kind: &'static str,
     pub key_digest: [u8; 32],
@@ -91,6 +143,10 @@ pub struct UnitRead {
 /// its `unit_id` so the driver can look up the child's live summary; an external
 /// or standard-library dependency names the digest of the provenance it saw.
 #[doc(hidden)]
+#[cfg_attr(
+    any(test, feature = "test-support"),
+    derive(Debug, Clone, PartialEq, Eq)
+)]
 pub struct UnitDependency {
     pub unit_key: [u8; 32],
     pub unit_id: Option<i64>,
@@ -101,6 +157,10 @@ pub struct UnitDependency {
 }
 
 #[doc(hidden)]
+#[cfg_attr(
+    any(test, feature = "test-support"),
+    derive(Debug, Clone, PartialEq, Eq)
+)]
 pub struct UnitInputs {
     pub unit_id: i64,
     pub unit_key: [u8; 32],
@@ -119,6 +179,7 @@ pub struct UnitInputs {
 /// Language spelling is independent of consumption: several names can bind one unit.
 #[derive(Debug)]
 #[doc(hidden)]
+#[cfg_attr(any(test, feature = "test-support"), derive(Clone, PartialEq, Eq))]
 pub struct UnitDependencyName {
     pub role: String,
     pub name: String,
@@ -126,12 +187,20 @@ pub struct UnitDependencyName {
 }
 
 #[doc(hidden)]
+#[cfg_attr(
+    any(test, feature = "test-support"),
+    derive(Debug, Clone, PartialEq, Eq)
+)]
 pub struct UnitContainer {
     pub path: String,
     pub parent_path: Option<String>,
 }
 
 #[doc(hidden)]
+#[cfg_attr(
+    any(test, feature = "test-support"),
+    derive(Debug, Clone, PartialEq, Eq)
+)]
 pub struct UnitPlacement {
     pub container_path: String,
     pub member_ordinal: usize,
@@ -196,7 +265,7 @@ pub struct ConsumedDependency {
     pub ordinal: usize,
     pub unit_key: [u8; 32],
     pub label: String,
-    pub consumed_output_digest: [u8; 32],
+    pub consumed_interface_digest: [u8; 32],
     pub boundary: &'static str,
     pub available: bool,
 }
@@ -215,14 +284,14 @@ pub enum ReadKind {
     TraitEndpoint,
 }
 
-/// A unit a derivation consumed beyond its direct dependencies, with the output
+/// A unit a derivation consumed beyond its direct dependencies, with the interface
 /// digest it had when read. `summary_id` is provenance: `None` when the unit had
 /// no settled live summary, and then the digest is the unavailable marker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct ConsumedUnit {
     pub unit_key: [u8; 32],
-    pub output_digest: [u8; 32],
+    pub interface_digest: [u8; 32],
     pub summary_id: Option<i64>,
     pub kinds: std::collections::BTreeSet<ReadKind>,
 }
@@ -232,6 +301,7 @@ pub struct ConsumedUnit {
 /// summary and hashes it into the summary's identity.
 #[derive(Debug, Default)]
 #[doc(hidden)]
+#[cfg_attr(any(test, feature = "test-support"), derive(Clone))]
 pub struct ConsumedReads(std::collections::HashMap<[u8; 32], ConsumedUnit>);
 
 impl ConsumedReads {
@@ -240,19 +310,19 @@ impl ConsumedReads {
     pub fn record(
         &mut self,
         unit_key: [u8; 32],
-        output_digest: [u8; 32],
+        interface_digest: [u8; 32],
         summary_id: Option<i64>,
         kind: ReadKind,
     ) {
         let unit = self.0.entry(unit_key).or_insert_with(|| ConsumedUnit {
             unit_key,
-            output_digest,
+            interface_digest,
             summary_id,
             kinds: Default::default(),
         });
         assert_eq!(
-            (unit.output_digest, unit.summary_id),
-            (output_digest, summary_id),
+            (unit.interface_digest, unit.summary_id),
+            (interface_digest, summary_id),
             "one derivation read unit {} at two different outputs",
             lower_hex_string(&unit_key)
         );
@@ -271,6 +341,7 @@ impl ConsumedReads {
 /// Explicit coordinate space at the derivation/writer boundary. M3 removes
 /// Dense when Rust joins Go and Python in deriving from surface views.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[cfg_attr(any(test, feature = "test-support"), derive(PartialOrd, Ord))]
 pub enum UnitCoordinate {
     Surface(i64),
     Dense(i64),
@@ -335,10 +406,11 @@ pub struct ForeignReader<'a> {
     /// here, not written when read, so that undoing a publication attempt cannot
     /// drop them; the driver writes them once the attempt is resolved.
     scheduling: Vec<([u8; 32], bool)>,
+    topology_reads: Option<Vec<super::rust_crates::derivation::TopologyRead>>,
 }
 
 impl<'a> ForeignReader<'a> {
-    fn new(
+    pub(super) fn new(
         conn: &'a Connection,
         snapshot: &'a WorkspaceSnapshotId,
         language: &'a dyn UnitSummaryLanguage,
@@ -357,13 +429,32 @@ impl<'a> ForeignReader<'a> {
             absent: Default::default(),
             reads: ConsumedReads::default(),
             scheduling: Vec::new(),
+            topology_reads: None,
         }
+    }
+
+    pub(super) fn take_topology_reads(
+        &mut self,
+    ) -> Option<Vec<super::rust_crates::derivation::TopologyRead>> {
+        self.topology_reads.take()
+    }
+
+    pub(super) fn snapshot(&self) -> &'a WorkspaceSnapshotId {
+        self.snapshot
+    }
+
+    pub(super) fn language(&self) -> &'a dyn UnitSummaryLanguage {
+        self.language
+    }
+
+    pub(super) fn producer_epoch(&self) -> &'a str {
+        self.producer_epoch
     }
 
     /// Make this unit a dependent of every unit it read, for the rest of the
     /// request: a read that succeeded is stale when that unit's output moves in a
     /// later fixpoint round, and one that failed is retried when the unit settles.
-    fn flush_scheduling(&mut self) -> Result<()> {
+    pub(super) fn flush_scheduling(&mut self) -> Result<()> {
         for (unit_key, unavailable) in self.scheduling.drain(..) {
             self.conn.prepare_cached(NOTE_READ_SQL)?.execute(params![
                 self.unit_id,
@@ -377,7 +468,7 @@ impl<'a> ForeignReader<'a> {
     /// Consume `unit_key` for a read of `kind` and return its live summary id,
     /// or `None` when the unit is unavailable, in which case the caller reads
     /// nothing of it. A unit that is not a direct dependency is recorded either
-    /// way: with its output digest, or with the unavailable marker. Either way
+    /// way: with its interface digest, or with the unavailable marker. Either way
     /// this unit is scheduled again when that unit's output moves or it settles.
     pub fn consume(&mut self, unit_key: [u8; 32], kind: ReadKind) -> Result<Option<i64>> {
         let consumed = self.fetch(unit_key)?;
@@ -424,15 +515,16 @@ impl<'a> ForeignReader<'a> {
             .get(&unit_key)
             .expect("a unit is fetched before its read is noted");
         if !self.direct.contains(&unit_key) {
-            let (summary_id, output_digest) = match consumed {
-                Some((summary_id, output_digest)) => (Some(summary_id), output_digest),
+            let (summary_id, interface_digest) = match consumed {
+                Some((summary_id, interface_digest)) => (Some(summary_id), interface_digest),
                 // A unit with no live summary is recorded as absent, which stays
                 // valid while it does; one that exists but had not settled gets
                 // the unavailable marker, which never validates again.
                 None if self.absent.contains(&unit_key) => (None, ABSENT_DIGEST),
                 None => (None, unavailable_digest(&unit_key)),
             };
-            self.reads.record(unit_key, output_digest, summary_id, kind);
+            self.reads
+                .record(unit_key, interface_digest, summary_id, kind);
         }
     }
 
@@ -440,11 +532,12 @@ impl<'a> ForeignReader<'a> {
     pub fn record(
         &mut self,
         unit_key: [u8; 32],
-        output_digest: [u8; 32],
+        interface_digest: [u8; 32],
         summary_id: Option<i64>,
         kind: ReadKind,
     ) {
-        self.reads.record(unit_key, output_digest, summary_id, kind);
+        self.reads
+            .record(unit_key, interface_digest, summary_id, kind);
     }
 
     /// The recorded set so far, in unit key order.
@@ -454,6 +547,11 @@ impl<'a> ForeignReader<'a> {
 }
 
 #[doc(hidden)]
+#[cfg_attr(
+    any(test, feature = "test-support"),
+    derive(Debug, Clone, PartialEq, Eq)
+)]
+#[cfg_attr(any(test, feature = "test-support"), derive(PartialOrd, Ord))]
 pub struct UnitExport {
     pub identity_id: i64,
     pub identity_digest: [u8; 32],
@@ -464,14 +562,37 @@ pub struct UnitExport {
     pub alias_identity_id: Option<i64>,
     /// Stable semantic content for `alias_identity_id`; row ids are store-local.
     pub alias_identity_digest: Option<[u8; 32]>,
-    // Ownership cannot be inferred from content-addressed blob identity.
-    pub declaration_unit_key: [u8; 32],
-    pub declaration_blob_id: i64,
-    pub declaration_site: UnitCoordinate,
-    pub declaration_key: UnitCoordinate,
+    pub target: UnitExportTarget,
+}
+
+/// Locations belong only to the unit publishing them. A foreign export names
+/// the defining endpoint and preserves its published multiplicity.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(any(test, feature = "test-support"), derive(PartialOrd, Ord))]
+pub enum UnitExportTarget {
+    Own {
+        blob: i64,
+        site: UnitCoordinate,
+        semantic_key: UnitCoordinate,
+    },
+    Foreign {
+        unit_key: [u8; 32],
+        module_path: String,
+        kind: String,
+        namespace: String,
+        name: String,
+        origin: String,
+        occurrences: usize,
+    },
 }
 
 #[doc(hidden)]
+#[cfg_attr(
+    any(test, feature = "test-support"),
+    derive(Debug, Clone, PartialEq, Eq)
+)]
+#[cfg_attr(any(test, feature = "test-support"), derive(PartialOrd, Ord))]
 pub struct UnitImport {
     pub blob_id: i64,
     /// The blob's `source_imports.import_id`.
@@ -486,6 +607,11 @@ pub struct UnitImport {
 }
 
 #[doc(hidden)]
+#[cfg_attr(
+    any(test, feature = "test-support"),
+    derive(Debug, Clone, PartialEq, Eq)
+)]
+#[cfg_attr(any(test, feature = "test-support"), derive(PartialOrd, Ord))]
 pub struct UnitGap {
     pub kind: &'static str,
     pub subject: String,
@@ -494,6 +620,10 @@ pub struct UnitGap {
 }
 
 #[doc(hidden)]
+#[cfg_attr(
+    any(test, feature = "test-support"),
+    derive(Debug, Clone, PartialEq, Eq)
+)]
 pub struct UnitOutputs {
     pub exports: Vec<UnitExport>,
     pub imports: Vec<UnitImport>,
@@ -504,6 +634,30 @@ pub struct UnitOutputs {
     pub public_surface_digest: Option<[u8; 32]>,
 }
 
+/// The two persisted scalar products of one publication.
+#[doc(hidden)]
+pub struct PublicationDigests {
+    pub output: [u8; 32],
+    pub interface: [u8; 32],
+}
+
+pub(super) fn finish_output_digest(
+    mut hash: CanonicalHasher,
+    supplement: Option<[u8; 32]>,
+) -> [u8; 32] {
+    if let Some(supplement) = supplement {
+        hash.field("language-child-rows:v1", &supplement);
+    }
+    hash.finish()
+}
+
+/// Whether the selected summary inputs are ready for staging.
+#[doc(hidden)]
+pub enum UnitSummaryDiscovery {
+    Ready,
+    Required,
+}
+
 /// What a language supplies. Every method runs on the store's writer
 /// connection, inside one reconcile.
 #[doc(hidden)]
@@ -511,6 +665,20 @@ pub trait UnitSummaryLanguage {
     fn lang(&self) -> &'static str;
     fn unit_kind(&self) -> &'static str;
     fn derivation_identity(&self) -> [u8; 32];
+
+    /// Languages whose summary inventory comes from a separate discovery pass
+    /// require its certificate before staging.
+    fn discovery_status(
+        &self,
+        _conn: &Connection,
+        _snapshot: &WorkspaceSnapshotId,
+    ) -> Result<UnitSummaryDiscovery> {
+        Ok(UnitSummaryDiscovery::Ready)
+    }
+
+    fn uses_rust_feature_roster(&self) -> bool {
+        self.lang() == "rust" && self.unit_kind() == "rust_crate"
+    }
 
     /// Context selection whose revision intervals this pass may change.
     /// Languages with one profile use the schema's singleton zero digest.
@@ -522,6 +690,13 @@ pub trait UnitSummaryLanguage {
     /// a language does not raise it.
     fn fixpoint_rounds(&self) -> i64 {
         FIXPOINT_ROUNDS
+    }
+
+    /// Whether a cancelled pass retires versions that were not settled before
+    /// cancellation. Languages whose per-unit publications survive cancellation
+    /// and defer retirement until a completed pass return `false`.
+    fn retire_unsettled_on_cancel(&self) -> bool {
+        true
     }
 
     /// Fill `temp.unit_summary_work` with one row per unit and
@@ -558,7 +733,7 @@ pub trait UnitSummaryLanguage {
     ) -> Result<UnitInputs>;
 
     /// The live summary of one unit under this language's validity predicate:
-    /// its summary id and output digest. The default is the shared predicate;
+    /// its summary id and interface digest. The default is the shared predicate;
     /// a language that keeps more than one live profile adds the profile match.
     fn live_summary(
         &self,
@@ -579,7 +754,13 @@ pub trait UnitSummaryLanguage {
                     producer_epoch,
                     self.derivation_identity()
                 ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| {
+                    let interface: Option<Vec<u8>> = row.get(1)?;
+                    Ok((
+                        row.get(0)?,
+                        interface.expect("active summary has no interface_digest"),
+                    ))
+                },
             )
             .optional()?)
     }
@@ -613,14 +794,32 @@ pub trait UnitSummaryLanguage {
 
     /// A digest of the language child rows that another unit's derivation or a
     /// foreign reader reads, taken after [`Self::write_language_rows`] has written
-    /// them. It is hashed into the unit's output digest, which is what a consumer
-    /// validates its recorded reads against, so a child column that a foreign reader
-    /// reads must be covered here. Only name-level values may be hashed, and no
+    /// them. It is hashed into the unit's output digest. Languages using that
+    /// output as their consumed interface must cover every foreign-reader column;
+    /// languages with separate products override publication_digests. Only name-level values may be hashed, and no
     /// dense coordinate (an ordinal, a scope, an import or a site id), or an edit
     /// that moves coordinates would move the output and defeat early cutoff.
     /// `None` is for a language whose foreign readers read only the shared rows.
     fn output_supplement(&self, _conn: &Connection, _summary_id: i64) -> Result<Option<[u8; 32]>> {
         Ok(None)
+    }
+
+    /// Compute output and consumed interface together so languages may share
+    /// their physical projection reads. Languages with one projection reuse it.
+    /// `budget` is the owner a language charges any buffers it holds while
+    /// computing the digests to; it is the pass's witness owner when it has one.
+    fn publication_digests(
+        &self,
+        conn: &Connection,
+        summary_id: i64,
+        hash: CanonicalHasher,
+        _budget: Option<&brokk_bifrost_core::retention_budget::RetentionBudget>,
+    ) -> Result<PublicationDigests> {
+        let output = finish_output_digest(hash, self.output_supplement(conn, summary_id)?);
+        Ok(PublicationDigests {
+            output,
+            interface: output,
+        })
     }
 
     /// Publish revision-specific language context alongside the shared
@@ -644,6 +843,9 @@ pub struct UnitSummaryReconciliation {
     /// Distinct units admitted to inputs/validation, including fixpoint visits.
     pub admitted: usize,
     pub(crate) admitted_units: std::collections::HashSet<i64>,
+    pub(crate) rust_carried_proof_owners: std::collections::BTreeSet<[u8; 32]>,
+    pub(crate) rust_topology_reuse_owners: std::collections::BTreeSet<[u8; 32]>,
+    pub(crate) rust_produced_owners: std::collections::BTreeSet<[u8; 32]>,
     /// Units whose live version row already pointed at the digest's summary.
     pub unchanged: usize,
     /// Units rebound to an existing summary, without derivation.
@@ -662,6 +864,8 @@ pub struct UnitSummaryReconciliation {
     /// The live output before the pass of every unit the pass published or
     /// closed, by unit key, until the pass classifies them.
     pub(crate) touched: std::collections::HashMap<[u8; 32], Option<Vec<u8>>>,
+    /// Interface before the first publication, for Rust topology propagation.
+    pub(crate) interface_touched: std::collections::HashMap<[u8; 32], Option<Vec<u8>>>,
     pub derived: usize,
     /// Rows written by derived units (header, children and version rows).
     pub rows_written: usize,
@@ -707,19 +911,23 @@ macro_rules! live_summary_select {
         $crate::analyzer::store::unit_summaries::live_summary_select!($profile, "?4")
     };
     ($profile:literal, $unit:literal) => {
-        concat!("SELECT versions.summary_id, summaries.output_digest
+        $crate::analyzer::store::unit_summaries::live_summary_select!($profile, $unit, "summaries.interface_digest")
+    };
+    ($profile:literal, $unit:literal, $digest:literal) => {
+        concat!("SELECT versions.summary_id, ", $digest, "
      FROM resolution_unit_summary_versions AS versions
      JOIN resolution_unit_summaries AS summaries ON summaries.summary_id = versions.summary_id
      WHERE versions.workspace_id = ?1 AND versions.lang = ?2 AND versions.generation = ?3
        AND versions.unit_key = ", $unit, " AND versions.profile_digest = ", $profile, "
        AND versions.valid_from <= ?5 AND (versions.valid_until IS NULL OR ?5 < versions.valid_until)
        AND summaries.publication_state = 'complete'
+       AND (summaries.lang<>'rust' OR EXISTS(SELECT 1 FROM rust_resolution_unit_summary_walk_state WHERE summary_id=summaries.summary_id))
        AND summaries.producer_epoch = ?6 AND summaries.derivation_identity = ?7")
     };
 }
 pub(crate) use live_summary_select;
 
-/// The child's live summary for a language with one live profile. Go uses
+/// The child's consumed interface for a language with one live profile. Go uses
 /// `GO_LIVE_SUMMARY_SQL`, which adds the profile read.
 pub(crate) const LIVE_SUMMARY_SQL: &str = live_summary_select!("zeroblob(32)");
 
@@ -807,6 +1015,31 @@ pub(super) const WITHDRAW_VERSIONS_OF_REPLACED_BLOB_SQL: &str =
        JOIN resolution_unit_summary_members AS members ON members.blob_id = blobs.id
        WHERE blobs.blob_oid = ?1 AND blobs.lang = ?2 AND blobs.parse_variant = ?3)";
 
+/// Revoke placement coverage while the summaries' original members and
+/// selection intervals are still available to the repair.
+pub(super) fn withdraw_versions_of_replaced_blob(
+    conn: &Connection,
+    oid: &str,
+    lang: &str,
+    variant: super::ParseVariant,
+) -> Result<()> {
+    if lang == "rust" {
+        let blobs = conn
+            .prepare_cached(
+                "SELECT id FROM blobs WHERE blob_oid=?1 AND lang=?2 AND parse_variant=?3",
+            )?
+            .query_map(params![oid, lang, variant], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        for blob in blobs {
+            super::rust_placement_root_routes::revoke_blob(conn, blob)?;
+        }
+    }
+    let _cascade = super::sealed_families::CascadeDelete::new(conn);
+    super::sealed_families::prepare_cached(conn, WITHDRAW_VERSIONS_OF_REPLACED_BLOB_SQL)?
+        .execute(params![oid, lang, variant])?;
+    Ok(())
+}
+
 /// Withdraw one workspace's version rows (`delete_workspace_projection`).
 pub(super) const DELETE_WORKSPACE_VERSIONS_SQL: &str =
     "DELETE FROM resolution_unit_summary_versions WHERE workspace_id = ?1";
@@ -824,6 +1057,7 @@ pub(super) const DELETE_STALE_GENERATION_VERSIONS_SQL: &str =
        (SELECT generation FROM analysis_epochs
         WHERE analysis_epochs.lang = resolution_unit_summary_versions.lang), 0)";
 
+#[cfg(test)]
 pub(super) use brokk_bifrost_core::cache_gc::DELETE_UNBOUND_SUMMARIES_SQL;
 
 pub(crate) const OPEN_VERSION_SQL: &str =
@@ -849,9 +1083,12 @@ pub(crate) const WITHDRAW_VERSION_SQL: &str = "DELETE FROM resolution_unit_summa
 macro_rules! summary_intact {
     () => {
         "candidate.publication_state = 'complete'
+       AND (candidate.lang<>'rust' OR EXISTS(SELECT 1 FROM rust_resolution_unit_summary_walk_state WHERE summary_id=candidate.summary_id))
        AND candidate.member_count = (SELECT count(*) FROM resolution_unit_summary_members WHERE summary_id = candidate.summary_id)
        AND candidate.export_count = (SELECT count(*) FROM resolution_unit_summary_exports WHERE summary_id = candidate.summary_id)
-       AND candidate.import_count = (SELECT count(*) FROM resolution_unit_summary_imports WHERE summary_id = candidate.summary_id)"
+       AND candidate.import_count = (SELECT count(*) FROM resolution_unit_summary_imports WHERE summary_id = candidate.summary_id)
+       AND candidate.consumed_count IS NOT NULL
+       AND candidate.consumed_count = (SELECT count(*) FROM resolution_unit_summary_consumed_units WHERE summary_id = candidate.summary_id)"
     };
 }
 
@@ -865,6 +1102,53 @@ pub(super) const FIND_SUMMARY_SQL: &str = concat!(
     " FROM resolution_unit_summaries AS candidate
       WHERE candidate.summary_digest = ?1 AND candidate.summary_id <> ?2"
 );
+
+/// Compare the extra consumed units against the selected providers. The
+/// queries are correlated over `consumed`. A recorded absent provider only
+/// matches a proved absence. The caller must establish selection coverage.
+macro_rules! consumed_units_current {
+    ($summary:literal, $provider:expr, $matching_provider:expr) => {
+        concat!(
+            "NOT EXISTS (SELECT 1 FROM resolution_unit_summary_consumed_units AS consumed
+       WHERE consumed.summary_id = ",
+            $summary,
+            "
+         AND NOT CASE WHEN consumed.consumed_interface_digest = zeroblob(32)
+           THEN NOT EXISTS (",
+            $provider,
+            ")
+           ELSE EXISTS (",
+            $matching_provider,
+            ") END)"
+        )
+    };
+}
+
+macro_rules! settled_consumed_units_current_sql {
+    ($summary:literal) => {
+        concat!(
+            "SELECT ",
+            $crate::analyzer::store::unit_summaries::consumed_units_current!(
+                $summary,
+                $crate::analyzer::store::unit_summaries::live_summary_select!(
+                    "?8",
+                    "consumed.consumed_unit_key"
+                ),
+                concat!(
+                    $crate::analyzer::store::unit_summaries::live_summary_select!(
+                        "?8",
+                        "consumed.consumed_unit_key"
+                    ),
+                    " AND summaries.interface_digest = consumed.consumed_interface_digest
+         AND EXISTS (SELECT 1 FROM temp.unit_summary_order AS settled
+                     WHERE settled.unit_key = consumed.consumed_unit_key)"
+                )
+            )
+        )
+    };
+}
+pub(super) use consumed_units_current;
+pub(super) use settled_consumed_units_current_sql;
 
 /// Are the units a summary recorded as consumed beyond its direct dependencies
 /// still at the output digests it saw? `?4` is the summary id; `?1`..`?3` and
@@ -880,19 +1164,7 @@ pub(super) const FIND_SUMMARY_SQL: &str = concat!(
 /// unit recorded unavailable (it existed, unsettled) never validates: it is
 /// settled by the time of a reuse and its real output must be read. One
 /// statement, one probe per recorded unit.
-pub(super) const CONSUMED_UNITS_CURRENT_SQL: &str = concat!(
-    "SELECT NOT EXISTS (SELECT 1 FROM resolution_unit_summary_consumed_units AS consumed
-       WHERE consumed.summary_id = ?4
-         AND NOT CASE WHEN consumed.consumed_output_digest = zeroblob(32)
-           THEN NOT EXISTS (",
-    live_summary_select!("?8", "consumed.consumed_unit_key"),
-    ")
-           ELSE EXISTS (",
-    live_summary_select!("?8", "consumed.consumed_unit_key"),
-    " AND summaries.output_digest = consumed.consumed_output_digest
-         AND EXISTS (SELECT 1 FROM temp.unit_summary_order AS settled
-                     WHERE settled.unit_key = consumed.consumed_unit_key)) END)"
-);
+pub(super) const CONSUMED_UNITS_CURRENT_SQL: &str = settled_consumed_units_current_sql!("?4");
 
 /// Recorded dependency outputs before the ordered pass, for a candidate summary
 /// `candidate.summary_id`. It accepts what the per-unit path accepts, minus the
@@ -915,13 +1187,13 @@ macro_rules! bulk_dependencies_current_sql {
                 "?8",
                 "dependency.dependency_unit_key"
             ),
-            " AND summaries.output_digest=dependency.consumed_output_digest)
+            " AND summaries.interface_digest=dependency.consumed_interface_digest)
          ELSE ",
             $provider_current,
             " END)
      AND NOT EXISTS (SELECT 1 FROM resolution_unit_summary_consumed_units consumed
        WHERE consumed.summary_id=candidate.summary_id AND NOT CASE
-         WHEN consumed.consumed_output_digest=zeroblob(32) THEN NOT EXISTS (",
+         WHEN consumed.consumed_interface_digest=zeroblob(32) THEN NOT EXISTS (",
             $crate::analyzer::store::unit_summaries::live_summary_select!(
                 "?8",
                 "consumed.consumed_unit_key"
@@ -933,7 +1205,7 @@ macro_rules! bulk_dependencies_current_sql {
                 "?8",
                 "consumed.consumed_unit_key"
             ),
-            " AND summaries.output_digest=consumed.consumed_output_digest) END)"
+            " AND summaries.interface_digest=consumed.consumed_interface_digest) END)"
         )
     };
 }
@@ -990,7 +1262,7 @@ pub(crate) const LATER_OPEN_VERSION_SQL: &str =
      WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3
        AND profile_digest = ?5 AND valid_until IS NULL AND valid_from > ?4)";
 
-const STAGING_SCHEMA_SQL: &str = "
+pub(super) const STAGING_SCHEMA_SQL: &str = "
 CREATE TEMP TABLE IF NOT EXISTS unit_summary_candidates(
   unit_id INTEGER PRIMARY KEY,
   unit_key BLOB NOT NULL UNIQUE,
@@ -1000,9 +1272,8 @@ CREATE TEMP TABLE IF NOT EXISTS unit_summary_work(unit_id INTEGER PRIMARY KEY) S
 CREATE TEMP TABLE IF NOT EXISTS unit_summary_edges(
   unit_id INTEGER NOT NULL,
   dependency_unit_id INTEGER NOT NULL,
-  -- 0 for an edge the unit consumes but that must not order the units: a Rust
-  -- library consumes its dev-dependencies, which are inputs of its test
-  -- targets and may form a cycle with the library that depends on it.
+  -- Declared dependencies participate in component ordering. A recorded read
+  -- can be retry-only (0) if it is discovered during the pass.
   orders INTEGER NOT NULL DEFAULT 1 CHECK(orders IN (0, 1)),
   PRIMARY KEY(unit_id, dependency_unit_id)
 ) WITHOUT ROWID, STRICT;
@@ -1038,19 +1309,38 @@ DELETE FROM temp.unit_summary_reads;
 DELETE FROM temp.unit_summary_fixpoint;
 DELETE FROM temp.unit_summary_order;";
 
-const CLEAR_STAGING_SQL: &str = "
-DELETE FROM temp.unit_summary_candidates;
-DELETE FROM temp.unit_summary_work;
-DELETE FROM temp.unit_summary_edges;
-DELETE FROM temp.unit_summary_reads;
-DELETE FROM temp.unit_summary_fixpoint;
-DELETE FROM temp.unit_summary_order;";
+const CLEAR_STAGING: [&str; 6] = [
+    "DELETE FROM temp.unit_summary_candidates",
+    "DELETE FROM temp.unit_summary_work",
+    "DELETE FROM temp.unit_summary_edges",
+    "DELETE FROM temp.unit_summary_reads",
+    "DELETE FROM temp.unit_summary_fixpoint",
+    "DELETE FROM temp.unit_summary_order",
+];
+
+/// Runs each statement under its own timing span (`BIFROST_TIMING`), so a
+/// slow cleanup names the table that holds the rows.
+pub(super) fn execute_timed(
+    conn: &Connection,
+    label: &str,
+    statements: &[&str],
+) -> rusqlite::Result<()> {
+    for sql in statements {
+        let _timing = crate::profiling::scope_with(|| format!("{label}: {sql}"));
+        conn.execute_batch(sql)?;
+    }
+    Ok(())
+}
 
 /// Use dependency-first component waves for the ordered pass. Rust's topology
 /// forcing policy is separate from this driver's consumed-only-edge retries.
 fn order_units(conn: &Connection) -> Result<()> {
     conn.execute_batch(super::unit_schedule::SCHEMA_SQL)?;
-    conn.execute_batch(super::unit_schedule::CLEAR_SQL)?;
+    execute_timed(
+        conn,
+        "unit_summaries.order_units.clear",
+        &super::unit_schedule::CLEAR,
+    )?;
     conn.execute_batch("INSERT INTO temp.unit_schedule_units SELECT unit_id FROM temp.unit_summary_work;
         INSERT INTO temp.unit_schedule_edges SELECT unit_id,dependency_unit_id,orders FROM temp.unit_summary_edges;")?;
     super::unit_schedule::build(conn)?;
@@ -1098,7 +1388,7 @@ const NOTE_READ_SQL: &str =
 /// may appear later in this pass, so it is also retried once that unit settles.
 const NOTE_RECORDED_READS_SQL: &str =
     "INSERT OR REPLACE INTO temp.unit_summary_reads(unit_id, read_unit_key, unavailable)
-     SELECT ?1, consumed_unit_key, consumed_output_digest = zeroblob(32)
+     SELECT ?1, consumed_unit_key, consumed_interface_digest = zeroblob(32)
      FROM resolution_unit_summary_consumed_units WHERE summary_id = ?2";
 /// Rounds of re-derivation after the ordered pass. A unit derived before a
 /// dependency it consumes gets that dependency in round one; a round that moves
@@ -1122,26 +1412,179 @@ const STRANDED_UNITS_SQL: &str = "WITH RECURSIVE stranded(unit_id) AS (
      WHERE ordered.unit_key IS NOT NULL ORDER BY ordered.ordinal";
 const UNSETTLE_UNIT_SQL: &str =
     "UPDATE temp.unit_summary_order SET unit_key = NULL WHERE unit_id = ?1";
+// An already-settled unit only needs an ordered visit if it belongs to the
+// current candidate set or an earlier publication invalidated it.
 const NEXT_UNIT_SQL: &str = "SELECT ordered.ordinal, ordered.unit_id,
-       CASE WHEN NOT EXISTS (SELECT 1 FROM temp.unit_summary_fixpoint dirty
-                             WHERE dirty.round=0 AND dirty.unit_id=ordered.unit_id)
-         THEN candidates.summary_id END,
+       CASE WHEN dirty.unit_id IS NULL THEN candidates.summary_id END,
        candidates.unit_key
      FROM temp.unit_summary_order ordered
      LEFT JOIN temp.unit_summary_candidates candidates ON candidates.unit_id=ordered.unit_id
-     WHERE ordered.ordinal > ?1 ORDER BY ordered.ordinal LIMIT 1";
+     LEFT JOIN temp.unit_summary_fixpoint dirty ON dirty.round=0 AND dirty.unit_id=ordered.unit_id
+     WHERE ordered.ordinal > ?1
+       AND (ordered.unit_key IS NULL OR candidates.unit_id IS NOT NULL OR dirty.unit_id IS NOT NULL)
+     ORDER BY ordered.ordinal LIMIT 1";
 const SETTLE_UNIT_SQL: &str = "UPDATE temp.unit_summary_order SET unit_key = ?2 WHERE unit_id = ?1";
 /// Has this pass settled the unit with key `?1`? (`unit_key` is NULL until it has.)
 pub(crate) const SETTLED_KEY_SQL: &str =
     "SELECT EXISTS(SELECT 1 FROM temp.unit_summary_order WHERE unit_key = ?1)";
+
+/// A movable lease: acquire outside the writer, then retain across writer jobs.
+#[derive(Default)]
+pub(super) struct SummaryPassGate {
+    lock: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    file_path: Option<std::path::PathBuf>,
+    #[cfg(test)]
+    on_wait: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+}
+
+impl SummaryPassGate {
+    pub(super) fn persistent(db_path: &std::path::Path) -> Self {
+        // Full builds already hold the build lock, so use a distinct sidecar.
+        // Never unlink it: every process must keep locking the same inode.
+        Self {
+            file_path: Some(brokk_bifrost_core::cache_db::store_file_with_suffix(
+                db_path,
+                brokk_bifrost_core::cache_db::SUMMARY_PASS_LOCK_SUFFIX,
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// Take the lease, or `None` if `cancellation` fires while another pass
+    /// holds it.
+    pub(super) fn acquire(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<SummaryPassGuard>> {
+        let (mutex, ready) = &*self.lock;
+        let mut active = mutex.lock().unwrap();
+        let mut contended = false;
+        while *active {
+            contended = true;
+            #[cfg(test)]
+            if let Some(waiting) = self.on_wait.lock().unwrap().take() {
+                waiting
+                    .send(())
+                    .expect("the interleaving observer is alive");
+            }
+            // A waiting request reports its own cancellation instead of
+            // waiting out the holder's whole pass.
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            active = ready
+                .wait_timeout(active, Duration::from_millis(10))
+                .unwrap()
+                .0;
+        }
+        // A waiter cancelled just before the holder released wakes with the
+        // gate free; it must still report its cancellation, not run a pass.
+        // Free initial acquisitions preserve caller cancelled-pass cleanup.
+        if contended && cancellation.is_cancelled() {
+            ready.notify_one();
+            return Ok(None);
+        }
+        *active = true;
+        drop(active);
+        let mut guard = SummaryPassGuard {
+            lock: Arc::clone(&self.lock),
+            file: None,
+        };
+        if let Some(path) = &self.file_path {
+            crate::cache_db::reject_lock_file_aliases(path, "summary pass lock")
+                .map_err(StoreError::new)?;
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(path)
+                .map_err(|error| {
+                    StoreError::new(format!(
+                        "opening summary pass lock {}: {error}",
+                        path.display()
+                    ))
+                })?;
+            let Some(file) = brokk_bifrost_core::cache_gc::acquire_file_lock_cancellable(
+                file,
+                path,
+                "analyzer summary pass lock",
+                Some(cancellation),
+                || {
+                    format!(
+                        "waiting for the analyzer summary pass lock at {}",
+                        path.display()
+                    )
+                },
+            )
+            .map_err(StoreError::new)?
+            else {
+                return Ok(None);
+            };
+            guard.file = Some(file);
+        }
+        Ok(Some(guard))
+    }
+}
+
+// Acquire: full-build lock (if held) -> local gate -> summary file lease ->
+// unit transactions. Keep both leases through cleanup, including error/unwind.
+pub(super) struct SummaryPassGuard {
+    lock: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    file: Option<std::fs::File>,
+}
+
+impl Drop for SummaryPassGuard {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        let (mutex, ready) = &*self.lock;
+        *mutex.lock().unwrap() = false;
+        ready.notify_one();
+    }
+}
+
+/// Authority captured by the owner and checked again inside each writer transaction.
+#[derive(Clone, Copy)]
+pub(super) enum SummaryWriteFence {
+    Projection(WorkspaceProjectionIncarnation),
+    RustActive(ActiveAttempt),
+    RustFinished(WorkspaceProjectionIncarnation, PublicationFence),
+    #[cfg(test)]
+    Fixture,
+}
+
+impl SummaryWriteFence {
+    pub(super) fn require_current(
+        self,
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+    ) -> Result<()> {
+        match self {
+            Self::Projection(incarnation) => {
+                require_workspace_projection_incarnation(conn, snapshot, incarnation)
+            }
+            Self::RustActive(attempt) => attempt.require_current(conn, snapshot),
+            Self::RustFinished(incarnation, publication) => {
+                super::rust_crates::package_routes::require_no_newer_route_publication(
+                    conn, snapshot,
+                )?;
+                require_workspace_projection_incarnation(conn, snapshot, incarnation)?;
+                publication.require_current(conn, snapshot)?;
+                publication.require_finished_receipt(conn, snapshot)
+            }
+            #[cfg(test)]
+            Self::Fixture => Ok(()),
+        }
+    }
+}
 
 impl AnalyzerStore {
     /// Reconcile one language's unit summaries against one workspace snapshot.
     ///
     /// Runs as one writer job: the units, their inputs and their derivations are
     /// read on the writer connection, so a child published a moment ago is
-    /// visible to its dependents. Each unit is its own transaction, so another
-    /// process's writer is never held off for more than one unit.
+    /// visible to its dependents. Each unit is its own transaction, so unrelated
+    /// writes can proceed between units; other summary passes wait on the lease.
     #[doc(hidden)]
     pub fn reconcile_unit_summaries(
         &self,
@@ -1149,23 +1592,93 @@ impl AnalyzerStore {
         language: impl UnitSummaryLanguage + Send + 'static,
         cancellation: &CancellationToken,
     ) -> Result<UnitSummaryReconciliation> {
+        self.reconcile_unit_summaries_with_capture(snapshot, None, language, cancellation)
+    }
+
+    /// Reconcile staged inputs belonging to the caller's projection.
+    #[doc(hidden)]
+    pub fn reconcile_unit_summaries_in_projection(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        incarnation: WorkspaceProjectionIncarnation,
+        language: impl UnitSummaryLanguage + Send + 'static,
+        cancellation: &CancellationToken,
+    ) -> Result<UnitSummaryReconciliation> {
+        self.reconcile_unit_summaries_with_capture(
+            snapshot,
+            Some(incarnation),
+            language,
+            cancellation,
+        )
+    }
+
+    fn reconcile_unit_summaries_with_capture(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        captured: Option<WorkspaceProjectionIncarnation>,
+        language: impl UnitSummaryLanguage + Send + 'static,
+        cancellation: &CancellationToken,
+    ) -> Result<UnitSummaryReconciliation> {
         assert_eq!(snapshot.lang, language.lang());
+        let topology_snapshot = snapshot.clone();
+        let topology_cancellation = cancellation.clone();
         let snapshot = snapshot.clone();
         let cancellation = cancellation.clone();
+        let Some(guard) = self.summary_pass_gate.acquire(&cancellation)? else {
+            return Ok(UnitSummaryReconciliation {
+                cancelled: true,
+                ..Default::default()
+            });
+        };
+        let guard = Arc::new(guard);
         let statements = self.statement_counter();
-        self.execute_selection_publication(move |conn| {
-            let started = Instant::now();
-            let statements_before = statements.count();
-            let _trace = StatementCount::register(conn, &statements);
-            let mut report = reconcile(conn, &snapshot, &language, &cancellation, &statements)?;
-            report.elapsed = started.elapsed();
-            report.statements = statements.count() - statements_before;
-            Ok(report)
-        })
+        let (mut result, language, incarnation) =
+            self.execute_selection_publication(move |conn| {
+                let started = Instant::now();
+                let statements_before = statements.count();
+                let _trace = StatementCount::register(conn, &statements);
+                let incarnation = match captured {
+                    Some(incarnation) => {
+                        require_workspace_projection_incarnation(conn, &snapshot, incarnation)?;
+                        incarnation
+                    }
+                    None => super::workspace_inputs::capture_workspace_projection_incarnation(
+                        conn, &snapshot,
+                    )?,
+                };
+                let mut result = reconcile(
+                    conn,
+                    &snapshot,
+                    incarnation,
+                    &language,
+                    &cancellation,
+                    &statements,
+                    Arc::clone(&guard),
+                )?;
+                result.report.elapsed = started.elapsed();
+                result.report.statements = statements.count() - statements_before;
+                Ok::<_, StoreError>((result, language, incarnation))
+            })?;
+        if let Some(topology) = result.topology
+            && !result.report.cancelled
+        {
+            // The shared pass left deferred versions open. The topology owner
+            // discovers the inventory or rederives the requested units.
+            result.report.unchanged = 0;
+            return self.reconcile_rust_topology_owned_summaries(
+                &topology_snapshot,
+                incarnation,
+                Box::new(language),
+                topology_cancellation,
+                topology,
+                result.report,
+            );
+        }
+        Ok(result.report)
     }
 
     /// The counter a measurement installs on the store, or an inert one.
-    fn statement_counter(&self) -> StatementCounter {
+    pub(super) fn statement_counter(&self) -> StatementCounter {
         #[cfg(any(test, feature = "test-support"))]
         {
             StatementCounter(self.crate_statement_counter.lock().unwrap().clone())
@@ -1182,7 +1695,7 @@ impl AnalyzerStore {
 pub(super) struct StatementCounter(Option<Arc<AtomicUsize>>);
 
 impl StatementCounter {
-    fn count(&self) -> usize {
+    pub(super) fn count(&self) -> usize {
         self.0
             .as_ref()
             .map_or(0, |counter| counter.load(Ordering::Relaxed))
@@ -1190,49 +1703,170 @@ impl StatementCounter {
 }
 
 /// Counts statements on one pass without borrowing its mutable connection.
-struct StatementCount {
+pub(super) struct StatementCount {
     _guard: Option<brokk_bifrost_core::cache_db::sql_profile::ListenerGuard>,
 }
 
 impl StatementCount {
-    fn register(conn: &Connection, counter: &StatementCounter) -> Self {
-        let guard = counter.0.as_ref().map(|counter| {
-            let counter = Arc::clone(counter);
-            brokk_bifrost_core::cache_db::sql_profile::attach_listener(
-                conn,
-                Arc::new(move |event| {
-                    if matches!(
+    pub(super) fn register(conn: &Connection, counter: &StatementCounter) -> Self {
+        let guard =
+            counter.0.as_ref().map(|counter| {
+                let counter = Arc::clone(counter);
+                brokk_bifrost_core::cache_db::sql_profile::attach_listener(
+                    conn,
+                    Arc::new(move |event| {
+                        if !event.is_debug_only()
+                            && matches!(
                         event,
                         brokk_bifrost_core::cache_db::sql_profile::ListenerEvent::Statement { .. }
                     ) {
-                        counter.fetch_add(1, Ordering::Relaxed);
-                    }
-                }),
-            )
-        });
+                            counter.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }),
+                )
+            });
         Self { _guard: guard }
     }
 }
 
+#[derive(Debug)]
+struct ReconciledSummaries {
+    report: UnitSummaryReconciliation,
+    topology: Option<super::rust_crates::RustSummaryTopology>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn reconcile(
     conn: &mut Connection,
     snapshot: &WorkspaceSnapshotId,
+    incarnation: WorkspaceProjectionIncarnation,
     language: &dyn UnitSummaryLanguage,
     cancellation: &CancellationToken,
     statements: &StatementCounter,
-) -> Result<UnitSummaryReconciliation> {
+    guard: Arc<SummaryPassGuard>,
+) -> Result<ReconciledSummaries> {
+    let cleanup_state = super::rust_unit_summaries::staged::cleanup_state(conn);
+    let _staging_cancellation =
+        super::rust_unit_summaries::staged::CancellationScope::enter(cancellation);
+    // Discovery owns the complete roster, including units without a summary.
+    // Missing certification requires discovery even when there are no published
+    // units to put in a retry set; it must not certify an empty workspace.
+    let mut fence = SummaryWriteFence::Projection(incarnation);
+    if language.uses_rust_feature_roster() {
+        let publication =
+            super::rust_crates::package_routes::current_publication_finished(conn, snapshot)?;
+        let roster = super::rust_feature_projections::selected_roster(conn, snapshot)?;
+        // An ephemeral store can be asked about a snapshot owned by another
+        // store. An unknown generation is unavailable, never a certified empty roster.
+        if roster.is_none()
+            && !conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM workspace_heads WHERE workspace_id=?1 AND lang='rust' AND generation=?2)",
+                params![snapshot.workspace_id.as_str(), snapshot.generation.get()],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(StoreError::new(format!(
+                "Rust discovery unavailable: workspace {} generation {} is not owned by this store",
+                snapshot.workspace_id.as_str(),
+                snapshot.generation.get()
+            )));
+        }
+        let (Some(roster), Some(publication)) = (roster, publication) else {
+            return Ok(ReconciledSummaries {
+                report: UnitSummaryReconciliation::default(),
+                topology: Some(super::rust_crates::RustSummaryTopology::Discover),
+            });
+        };
+        fence = SummaryWriteFence::RustFinished(incarnation, publication);
+        fence.require_current(conn, snapshot)?;
+        let needs_topology = roster
+            .into_iter()
+            .filter(|unit| unit.summary_id.is_none())
+            .map(|unit| unit.unit_key)
+            .collect::<std::collections::BTreeSet<_>>();
+        if !needs_topology.is_empty() {
+            return Ok(ReconciledSummaries {
+                report: UnitSummaryReconciliation::default(),
+                topology: Some(super::rust_crates::RustSummaryTopology::Units(
+                    needs_topology,
+                )),
+            });
+        }
+    } else if matches!(
+        language.discovery_status(conn, snapshot)?,
+        UnitSummaryDiscovery::Required
+    ) {
+        return Ok(ReconciledSummaries {
+            report: UnitSummaryReconciliation::default(),
+            topology: Some(super::rust_crates::RustSummaryTopology::Discover),
+        });
+    }
     initialize_staging(conn)?;
-    let outcome = reconcile_staged(conn, snapshot, language, cancellation, statements);
-    if let Err(error) = clear_pass(conn, language) {
-        return Err(StoreError::new(format!(
-            "{error}; reconciliation: {outcome:?}"
-        )));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        reconcile_staged(
+            conn,
+            snapshot,
+            fence,
+            language,
+            cancellation,
+            statements,
+            guard,
+        )
+    }));
+    let cleanup = clear_pass(conn, language);
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(panic) => {
+            if let Err(error) = cleanup {
+                if language.lang() == "rust" && language.unit_kind() == "rust_crate" {
+                    super::rust_unit_summaries::staged::report_cleanup_error(
+                        &error,
+                        &cleanup_state,
+                    );
+                } else {
+                    eprintln!("Summary staging cleanup during unwind failed: {error}");
+                }
+            }
+            std::panic::resume_unwind(panic)
+        }
+    };
+    if let Err(error) = cleanup {
+        if language.lang() == "rust" && language.unit_kind() == "rust_crate" {
+            // Committed publications and cancellation retain their original result.
+            // Cleanup failure is operational evidence, never an answer mutation.
+            super::rust_unit_summaries::staged::report_cleanup_error(&error, &cleanup_state);
+        } else {
+            return Err(StoreError::new(format!(
+                "{error}; reconciliation: {outcome:?}"
+            )));
+        }
     }
     outcome
 }
 
 /// Initialize TEMP state on the writer connection that owns this pass.
 pub(super) fn initialize_staging(conn: &Connection) -> Result<()> {
+    super::rust_unit_summaries::retry_failed_cleanup(conn)?;
+    #[cfg(any(test, debug_assertions))]
+    {
+        let exists: bool = conn.query_row(
+            "/* debug-only */ SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name = 'unit_summary_order')",
+            [],
+            |row| row.get(0),
+        )?;
+        if exists {
+            let empty: bool = conn.query_row(
+                "/* debug-only */ SELECT NOT EXISTS(SELECT 1 FROM temp.unit_summary_order)
+                    AND NOT EXISTS(SELECT 1 FROM temp.unit_summary_work)
+                    AND NOT EXISTS(SELECT 1 FROM temp.unit_summary_edges)
+                    AND NOT EXISTS(SELECT 1 FROM temp.unit_summary_reads)
+                    AND NOT EXISTS(SELECT 1 FROM temp.unit_summary_fixpoint)",
+                [],
+                |row| row.get(0),
+            )?;
+            assert!(empty, "summary TEMP state belongs to an unfinished pass");
+        }
+    }
     // Derivation and publication share the same connection-local bridges.
     // Persistent writers have no bootstrap TEMP bridges, so install them once
     // per pass instead of repeating the idempotent DDL in every unit's
@@ -1243,20 +1877,36 @@ pub(super) fn initialize_staging(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Install any missing tables before retrying an interrupted Rust cleanup.
+/// Calling initialize_staging here would assert on precisely the dirty shared
+/// rows this recovery must remove. The normal initialization still asserts.
+pub(super) fn reset_after_failed_rust_cleanup(conn: &Connection) -> Result<()> {
+    conn.execute_batch(super::unit_schedule::SCHEMA_SQL)?;
+    conn.execute_batch(STAGING_SCHEMA_SQL)?;
+    clear_pass(conn, &super::rust_unit_summaries::RustUnitSummaries)
+}
+
 /// Clear all pass-owned TEMP state, attempting each cleanup even after failure.
 pub(super) fn clear_pass(conn: &Connection, language: &dyn UnitSummaryLanguage) -> Result<()> {
     // The staging rows are this pass's working set and never outlive it.
     let mut cleanup_errors = Vec::new();
     for cleanup in [
         language.clear_stage(conn),
-        conn.execute_batch(CLEAR_STAGING_SQL)
-            .map_err(StoreError::from),
-        conn.execute_batch(super::unit_schedule::CLEAR_SQL)
-            .map_err(StoreError::from),
+        execute_timed(conn, "unit_summaries.clear_pass", &CLEAR_STAGING).map_err(StoreError::from),
+        execute_timed(
+            conn,
+            "unit_summaries.clear_pass",
+            &super::unit_schedule::CLEAR,
+        )
+        .map_err(StoreError::from),
     ] {
         if let Err(error) = cleanup {
             cleanup_errors.push(error);
         }
+    }
+    if language.lang() == "rust" && language.unit_kind() == "rust_crate" {
+        super::rust_unit_summaries::staged::cleanup_state(conn)
+            .set_retry(!cleanup_errors.is_empty());
     }
     if !cleanup_errors.is_empty() {
         return Err(StoreError::new(format!(
@@ -1266,29 +1916,94 @@ pub(super) fn clear_pass(conn: &Connection, language: &dyn UnitSummaryLanguage) 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reconcile_staged(
     conn: &mut Connection,
     snapshot: &WorkspaceSnapshotId,
+    fence: SummaryWriteFence,
     language: &dyn UnitSummaryLanguage,
     cancellation: &CancellationToken,
     statements: &StatementCounter,
-) -> Result<UnitSummaryReconciliation> {
-    let mut state = begin_staged_pass(conn, snapshot, language)?;
-    let bulk = if let Some(epoch) = state.producer_epoch.as_deref() {
-        language.stage_unchanged(conn, snapshot, epoch)? > 0
+    guard: Arc<SummaryPassGuard>,
+) -> Result<ReconciledSummaries> {
+    let mut state = begin_staged_pass_fenced(conn, snapshot, fence, language, guard)?;
+    #[cfg(test)]
+    if language.uses_rust_feature_roster() {
+        use super::workspace_inputs::projection_incarnation_tests::{
+            PublicationBoundary, before_crate_publication,
+        };
+        before_crate_publication(PublicationBoundary::SummaryStaged);
+    }
+    let rust_carried_reads_owned = language.lang() == "rust"
+        && language.unit_kind() == "rust_crate"
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name='rust_unit_summary_units')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?;
+    if rust_carried_reads_owned {
+        // Unknown recorded Rust walk inputs need the topology owner's current
+        // recipe before inputs() can assemble a key. Route them through the same
+        // owner as a missing consumed-topology witness, without closing versions.
+        state.needs_topology = conn
+            .prepare_cached("SELECT crate_key FROM temp.rust_unit_summary_units WHERE pending=1")?
+            .query_map([], |row| row.get::<_, [u8; 32]>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !state.needs_topology.is_empty() {
+            return Ok(ReconciledSummaries {
+                report: state.report,
+                topology: Some(super::rust_crates::RustSummaryTopology::Units(
+                    state.needs_topology,
+                )),
+            });
+        }
+        // #11173: share the owner's carried-summary validation. Read-only
+        // consumers must reuse that same underlying currentness predicate.
+        super::rust_unit_summaries::reuse_unaffected_carried(conn, snapshot, &mut state, language)?;
+        super::rust_unit_summaries::publish_ready_carried(
+            conn,
+            snapshot,
+            &mut state,
+            statements,
+            language,
+            cancellation,
+        )?;
+    }
+    // Rust preflight has already recorded and counted the closed carried set.
+    // A fully carried snapshot needs no second candidate or scheduling pass.
+    let all_rust_units_reused =
+        rust_carried_reads_owned && state.report.unchanged == state.report.units;
+    if all_rust_units_reused && state.report.units > 0 && cancellation.is_cancelled() {
+        state.report.cancelled = true;
+    }
+    let bulk = if all_rust_units_reused {
+        false
+    } else if let Some(epoch) = state.producer_epoch.as_deref() {
+        let candidates = language.stage_unchanged(conn, snapshot, epoch)?;
+        // An ordinary publication can still invalidate a carried unit through
+        // the preflight's scheduling reads, including on a mixed pass where
+        // generic staging found no additional candidates.
+        candidates > 0 || (rust_carried_reads_owned && state.report.unchanged > 0)
     } else {
         false
     };
     if bulk {
-        conn.execute(
-            "INSERT INTO temp.unit_summary_reads(unit_id,read_unit_key,unavailable)
-       SELECT candidates.unit_id,reads.consumed_unit_key,reads.consumed_output_digest=zeroblob(32)
+        let mut seed = "INSERT INTO temp.unit_summary_reads(unit_id,read_unit_key,unavailable)
+       SELECT candidates.unit_id,reads.consumed_unit_key,reads.consumed_interface_digest=zeroblob(32)
        FROM temp.unit_summary_candidates candidates
-       JOIN resolution_unit_summary_consumed_units reads ON reads.summary_id=candidates.summary_id",
-            [],
-        )?;
+       JOIN resolution_unit_summary_consumed_units reads ON reads.summary_id=candidates.summary_id".to_owned();
+        if rust_carried_reads_owned {
+            // The Rust preflight already recorded this exact immutable summary's
+            // complete consumed set. Reuse its rows; every other candidate keeps
+            // the generic strict insertion and its uniqueness check.
+            seed.push_str(
+                " WHERE NOT EXISTS(SELECT 1 FROM temp.rust_unit_summary_carried owner
+                WHERE owner.unit_id=candidates.unit_id AND owner.summary_id=candidates.summary_id)",
+            );
+        }
+        conn.execute(&seed, [])?;
     }
-    if state.report.units > 0 {
+    if state.report.units > 0 && !all_rust_units_reused {
         let mut after = 0_i64;
         loop {
             if cancellation.is_cancelled() {
@@ -1332,6 +2047,9 @@ fn reconcile_staged(
                 let failures = state.report.failed.len();
                 let mut pass = state.context(snapshot, language, cancellation);
                 let published = publish_unit(conn, &mut pass, unit_id)?;
+                if state.report.cancelled {
+                    break;
+                }
                 if bulk && (published.output_moved || state.report.failed.len() != failures) {
                     conn.prepare_cached(MARK_DEPENDENTS_SQL)?
                         .execute(params![unit_id, 0])?;
@@ -1356,23 +2074,227 @@ fn reconcile_staged(
             [],
         )?;
     }
-    finish_pass(conn, state, snapshot, language, cancellation, statements)
+    let report = if state.report.cancelled && !language.retire_unsettled_on_cancel() {
+        std::mem::take(&mut state.report)
+    } else if state.needs_topology.is_empty() || state.report.cancelled {
+        finish_pass(
+            conn,
+            &mut state,
+            snapshot,
+            language,
+            cancellation,
+            statements,
+        )?
+    } else {
+        std::mem::take(&mut state.report)
+    };
+    let topology = (!state.needs_topology.is_empty()).then(|| {
+        super::rust_crates::RustSummaryTopology::Units(std::mem::take(&mut state.needs_topology))
+    });
+    Ok(ReconciledSummaries { report, topology })
+}
+
+/// Provenance belongs to the summary attempt, not just the selected topology.
+#[derive(Clone)]
+pub(super) enum RustTopologyWitness {
+    CarriedSummary(Vec<super::rust_crates::derivation::TopologyRead>),
+    CarriedTopology(Vec<super::rust_crates::derivation::TopologyRead>),
+    S1Verified(Vec<super::rust_crates::derivation::TopologyRead>),
+    Produced(Vec<super::rust_crates::derivation::TopologyRead>),
+}
+
+impl RustTopologyWitness {
+    pub(super) fn reads(&self) -> &[super::rust_crates::derivation::TopologyRead] {
+        match self {
+            Self::CarriedSummary(reads)
+            | Self::CarriedTopology(reads)
+            | Self::S1Verified(reads)
+            | Self::Produced(reads) => reads,
+        }
+    }
+
+    pub(super) fn into_reads(self) -> Vec<super::rust_crates::derivation::TopologyRead> {
+        match self {
+            Self::CarriedSummary(reads)
+            | Self::CarriedTopology(reads)
+            | Self::S1Verified(reads)
+            | Self::Produced(reads) => reads,
+        }
+    }
+}
+
+/// The pass lease keeps this token's identity alive; the generation changes
+/// before any further publication attempt or carried-certification invocation.
+pub(super) struct SummaryPublicationToken {
+    guard: Arc<SummaryPassGuard>,
+    generation: u64,
 }
 
 /// Owned state retained between a scheduler's per-unit writer jobs.
 pub(super) struct UnitSummaryPassState {
-    producer_epoch: Option<String>,
-    report: UnitSummaryReconciliation,
+    pub(super) fence: SummaryWriteFence,
+    pub(super) witness_budget: Option<super::cache_budget::StoreCacheBudget>,
+    _guard: Arc<SummaryPassGuard>,
+    publication_generation: u64,
+    pub(super) topology_reads: std::collections::BTreeMap<[u8; 32], RustTopologyWitness>,
+    pub(super) needs_topology: std::collections::BTreeSet<[u8; 32]>,
+    pub(super) producer_epoch: Option<String>,
+    // Only a failed staged hit forces the next turn past the legacy proof
+    // lookup. Ordinary M5 summary repair may still reuse its verified topology.
+    pub(super) s1_replay_refusals: std::collections::BTreeSet<[u8; 32]>,
+    pub(super) report: UnitSummaryReconciliation,
 }
 
 impl UnitSummaryPassState {
+    /// Supersede a carried proof only once the replacement worker handoff's
+    /// actual output keys have been validated. A produced attempt is never
+    /// retired: the insertion assertion must reject a second fresh handoff.
+    pub(super) fn retire_carried_topology_witness(&mut self, key: &[u8; 32]) {
+        if matches!(
+            self.topology_reads.get(key),
+            Some(
+                RustTopologyWitness::CarriedSummary(_)
+                    | RustTopologyWitness::CarriedTopology(_)
+                    | RustTopologyWitness::S1Verified(_)
+            )
+        ) {
+            self.topology_reads.remove(key);
+        }
+    }
+
+    pub(super) fn invalidate_carried_certificates(&mut self) {
+        self.publication_generation = self
+            .publication_generation
+            .checked_add(1)
+            .expect("one pass cannot exhaust its publication generation");
+    }
+
+    pub(super) fn publication_token(&self) -> SummaryPublicationToken {
+        SummaryPublicationToken {
+            guard: self._guard.clone(),
+            generation: self.publication_generation,
+        }
+    }
+
+    pub(super) fn assert_publication_token(&self, token: &SummaryPublicationToken) {
+        debug_assert!(
+            Arc::ptr_eq(&self._guard, &token.guard)
+                && self.publication_generation == token.generation,
+            "carried certificates must be consumed in their pass before another batch or publication"
+        );
+    }
+
+    pub(super) fn retry_unsettled(
+        &mut self,
+        conn: &mut Connection,
+        snapshot: &WorkspaceSnapshotId,
+        language: &dyn UnitSummaryLanguage,
+        statements: &StatementCounter,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        self.invalidate_carried_certificates();
+        if self.report.units == 0 {
+            return Ok(());
+        }
+        conn.execute(SEED_FIXPOINT_SQL, [])?;
+        reconcile_fixpoint(
+            conn,
+            &mut UnitSummaryPass {
+                witness_budget: self.witness_budget.as_ref(),
+                fence: self.fence,
+                snapshot,
+                language,
+                producer_epoch: self
+                    .producer_epoch
+                    .as_deref()
+                    .expect("staged units have an epoch"),
+                cancellation,
+                report: &mut self.report,
+                topology_reads: &mut self.topology_reads,
+                needs_topology: &mut self.needs_topology,
+            },
+            statements,
+        )
+    }
+
+    /// A carried unit can be reached by a later wave. Queue its old readers
+    /// before clearing the key that identifies them, even if publication fails.
+    /// The barrier calls this for its entire set before publishing any unit.
+    pub(super) fn invalidate_scheduled_units(
+        &mut self,
+        conn: &Connection,
+        units: &[i64],
+    ) -> Result<()> {
+        self.invalidate_carried_certificates();
+        for &unit_id in units {
+            invalidate_scheduled_unit(conn, unit_id)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn publish_scheduled_unit(
+        &mut self,
+        conn: &mut Connection,
+        snapshot: &WorkspaceSnapshotId,
+        language: &dyn UnitSummaryLanguage,
+        cancellation: &CancellationToken,
+        statements: &StatementCounter,
+        unit_id: i64,
+    ) -> Result<()> {
+        if self.producer_epoch.is_none() {
+            return Err(StoreError::corrupt(format!(
+                "{} has a staged unit but no resolution producer epoch",
+                language.lang()
+            )));
+        }
+        let before = statements.count();
+        publish_unit(
+            conn,
+            &mut self.context(snapshot, language, cancellation),
+            unit_id,
+        )?;
+        self.report.max_unit_statements = self
+            .report
+            .max_unit_statements
+            .max(statements.count() - before);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn publish_attested_s1(
+        &mut self,
+        conn: &mut Connection,
+        snapshot: &WorkspaceSnapshotId,
+        language: &dyn UnitSummaryLanguage,
+        cancellation: &CancellationToken,
+        statements: &StatementCounter,
+        unit_id: i64,
+        hit: super::rust_crates::S1InteriorIdentity,
+    ) -> Result<()> {
+        let before = statements.count();
+        publish_unit_with_expected_reuse(
+            conn,
+            &mut self.context(snapshot, language, cancellation),
+            unit_id,
+            Some(hit),
+        )?;
+        self.report.max_unit_statements = self
+            .report
+            .max_unit_statements
+            .max(statements.count() - before);
+        Ok(())
+    }
+
     pub(super) fn context<'a>(
         &'a mut self,
         snapshot: &'a WorkspaceSnapshotId,
         language: &'a dyn UnitSummaryLanguage,
         cancellation: &'a CancellationToken,
     ) -> UnitSummaryPass<'a> {
+        self.invalidate_carried_certificates();
         UnitSummaryPass {
+            witness_budget: self.witness_budget.as_ref(),
+            fence: self.fence,
             snapshot,
             language,
             producer_epoch: self
@@ -1381,22 +2303,71 @@ impl UnitSummaryPassState {
                 .expect("a staged unit requires an epoch"),
             cancellation,
             report: &mut self.report,
+            topology_reads: &mut self.topology_reads,
+            needs_topology: &mut self.needs_topology,
         }
     }
 }
 
 /// Stage and order the selected units before their first publications.
-pub(super) fn begin_staged_pass(
+#[cfg(test)]
+fn begin_staged_pass(
     conn: &Connection,
     snapshot: &WorkspaceSnapshotId,
     language: &dyn UnitSummaryLanguage,
+    guard: Arc<SummaryPassGuard>,
 ) -> Result<UnitSummaryPassState> {
-    let mut report = UnitSummaryReconciliation::default();
-    language.stage(conn, snapshot)?;
-    order_units(conn)?;
-    report.units = conn.query_row("SELECT count(*) FROM temp.unit_summary_order", [], |row| {
-        row.get::<_, usize>(0)
-    })?;
+    begin_staged_pass_fenced(conn, snapshot, SummaryWriteFence::Fixture, language, guard)
+}
+
+pub(super) fn begin_staged_pass_fenced(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    fence: SummaryWriteFence,
+    language: &dyn UnitSummaryLanguage,
+    guard: Arc<SummaryPassGuard>,
+) -> Result<UnitSummaryPassState> {
+    let stage = |conn: &Connection| {
+        fence.require_current(conn, snapshot)?;
+        language.stage(conn, snapshot)?;
+        order_units(conn)?;
+        begin_prepared_pass_fenced(conn, snapshot, fence, language, guard)
+    };
+    if matches!(fence, SummaryWriteFence::RustFinished(..)) {
+        // Pin Rust's selected features and topology to the completed receipt.
+        let tx = conn.unchecked_transaction()?;
+        let state = stage(&tx)?;
+        tx.commit()?;
+        Ok(state)
+    } else {
+        stage(conn)
+    }
+}
+
+#[cfg(test)]
+pub(super) fn begin_prepared_pass(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    language: &dyn UnitSummaryLanguage,
+    guard: Arc<SummaryPassGuard>,
+) -> Result<UnitSummaryPassState> {
+    begin_prepared_pass_fenced(conn, snapshot, SummaryWriteFence::Fixture, language, guard)
+}
+
+pub(super) fn begin_prepared_pass_fenced(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    fence: SummaryWriteFence,
+    language: &dyn UnitSummaryLanguage,
+    guard: Arc<SummaryPassGuard>,
+) -> Result<UnitSummaryPassState> {
+    assert_eq!(snapshot.lang, language.lang());
+    let report = UnitSummaryReconciliation {
+        units: conn.query_row("SELECT count(*) FROM temp.unit_summary_order", [], |row| {
+            row.get::<_, usize>(0)
+        })?,
+        ..Default::default()
+    };
     let producer_epoch: Option<String> = conn
         .query_row(
             "SELECT producer_epoch FROM resolution_producer_epochs WHERE lang = ?1",
@@ -1411,23 +2382,38 @@ pub(super) fn begin_staged_pass(
         )));
     }
     Ok(UnitSummaryPassState {
+        fence,
+        _guard: guard,
+        publication_generation: 0,
+        witness_budget: None,
+        topology_reads: Default::default(),
+        needs_topology: Default::default(),
+        s1_replay_refusals: Default::default(),
         producer_epoch,
         report,
     })
 }
 
-/// Retry unsettled reads, withdraw stranded units, and close version rows.
-pub(super) fn finish_pass(
+/// Settle reads that changed after the ordered pass. A topology owner may then
+/// retire the unsettled versions in its own publication transaction.
+pub(super) fn settle_pass(
     conn: &mut Connection,
-    state: UnitSummaryPassState,
+    state: &mut UnitSummaryPassState,
     snapshot: &WorkspaceSnapshotId,
     language: &dyn UnitSummaryLanguage,
     cancellation: &CancellationToken,
     statements: &StatementCounter,
-) -> Result<UnitSummaryReconciliation> {
+) -> Result<()> {
+    state.fence.require_current(conn, snapshot)?;
+    state.invalidate_carried_certificates();
     let UnitSummaryPassState {
+        fence,
         producer_epoch,
-        mut report,
+        witness_budget,
+        report,
+        topology_reads,
+        needs_topology,
+        ..
     } = state;
     if report.units > 0 {
         let producer_epoch = producer_epoch
@@ -1437,16 +2423,62 @@ pub(super) fn finish_pass(
             conn.execute(SEED_FIXPOINT_SQL, [])?;
             reconcile_fixpoint(
                 conn,
-                snapshot,
-                language,
-                producer_epoch,
-                cancellation,
+                &mut UnitSummaryPass {
+                    witness_budget: witness_budget.as_ref(),
+                    fence: *fence,
+                    snapshot,
+                    language,
+                    producer_epoch,
+                    cancellation,
+                    report,
+                    topology_reads,
+                    needs_topology,
+                },
                 statements,
-                &mut report,
             )?;
         }
     }
-    close_unsettled(conn, snapshot, language, &mut report)?;
+    if language.lang() == "rust" {
+        report.note_rust_witness_handoffs();
+        report.rust_carried_proof_owners.clear();
+        report.rust_topology_reuse_owners.clear();
+        report.rust_produced_owners.clear();
+    }
+    Ok(())
+}
+
+/// Finish the shared-only pass, which owns its retirement transaction.
+pub(super) fn finish_pass(
+    conn: &mut Connection,
+    state: &mut UnitSummaryPassState,
+    snapshot: &WorkspaceSnapshotId,
+    language: &dyn UnitSummaryLanguage,
+    cancellation: &CancellationToken,
+    statements: &StatementCounter,
+) -> Result<UnitSummaryReconciliation> {
+    settle_pass(conn, state, snapshot, language, cancellation, statements)?;
+    let report = &mut state.report;
+    if !language.retire_unsettled_on_cancel() && (report.cancelled || cancellation.is_cancelled()) {
+        report.cancelled = true;
+        return Ok(std::mem::take(report));
+    }
+    if !state.needs_topology.is_empty() && !report.cancelled {
+        return Ok(std::mem::take(report));
+    }
+    if !close_unsettled(conn, snapshot, state.fence, language, cancellation, report)? {
+        report.cancelled = true;
+        return Ok(std::mem::take(report));
+    }
+    finish_report(conn, snapshot, language, std::mem::take(report))
+}
+
+/// Compare the published products after the retirement transaction commits.
+pub(super) fn finish_report(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    language: &dyn UnitSummaryLanguage,
+    mut report: UnitSummaryReconciliation,
+) -> Result<UnitSummaryReconciliation> {
     let lang = language.lang();
     for (key, before) in std::mem::take(&mut report.touched) {
         match (before, live_unit_output(conn, snapshot, language, &key)?) {
@@ -1466,12 +2498,66 @@ pub(super) fn finish_pass(
         keys.sort_unstable();
     }
     report.admitted_units = Default::default();
+    report.interface_touched.clear();
     Ok(report)
+}
+
+impl UnitSummaryReconciliation {
+    fn note_rust_witness_handoffs(&self) {
+        let summary: Vec<_> = self
+            .rust_carried_proof_owners
+            .intersection(&self.rust_produced_owners)
+            .map(brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string)
+            .collect();
+        let topology: Vec<_> = self
+            .rust_topology_reuse_owners
+            .intersection(&self.rust_produced_owners)
+            .map(brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string)
+            .collect();
+        crate::profiling::note_with(|| {
+            format!(
+                "rust_crates.witness_handoffs carried_summary_to_produced={summary:?} topology_only_to_produced={topology:?}"
+            )
+        });
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            RUST_WITNESS_HANDOFFS.with(|passes| {
+                passes.borrow_mut().push(RustWitnessHandoffs {
+                    carried_summary_to_produced: summary,
+                    topology_only_to_produced: topology,
+                })
+            });
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct RustWitnessHandoffs {
+    pub carried_summary_to_produced: Vec<String>,
+    pub topology_only_to_produced: Vec<String>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static RUST_WITNESS_HANDOFFS: std::cell::RefCell<Vec<RustWitnessHandoffs>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl super::AnalyzerStore {
+    pub fn take_rust_witness_handoffs_for_test(&self) -> Vec<RustWitnessHandoffs> {
+        self.conn
+            .execute(|_| {
+                Ok::<_, super::StoreError>(RUST_WITNESS_HANDOFFS.with(|passes| passes.take()))
+            })
+            .unwrap()
+    }
 }
 
 /// The output digest of a unit's live summary version at the snapshot's
 /// revision, if it has one.
-fn live_unit_output(
+pub(super) fn live_unit_output(
     conn: &Connection,
     snapshot: &WorkspaceSnapshotId,
     language: &dyn UnitSummaryLanguage,
@@ -1497,17 +2583,94 @@ fn live_unit_output(
                 language.profile_digest().as_slice(),
                 snapshot.revision
             ],
-            |row| row.get(0),
+            |row| row.get::<_, Option<Vec<u8>>>(0),
         )
-        .optional()?)
+        .optional()?
+        .flatten())
 }
 
-fn summary_output(conn: &Connection, summary_id: i64) -> Result<Vec<u8>> {
+/// The interface digest of a unit's live summary version at the snapshot's
+/// revision, if it has one.
+pub(super) fn live_unit_interface(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    language: &dyn UnitSummaryLanguage,
+    unit_key: &[u8; 32],
+) -> Result<Option<Vec<u8>>> {
     Ok(conn
         .prepare_cached(
-            "SELECT output_digest FROM resolution_unit_summaries WHERE summary_id = ?1",
+            "SELECT summaries.interface_digest
+             FROM resolution_unit_summary_versions AS versions
+             JOIN resolution_unit_summaries AS summaries
+               ON summaries.summary_id = versions.summary_id
+             WHERE versions.workspace_id = ?1 AND versions.lang = ?2
+               AND versions.generation = ?3 AND versions.unit_key = ?4
+               AND versions.profile_digest = ?5
+               AND versions.valid_until IS NULL AND versions.valid_from <= ?6",
         )?
-        .query_row([summary_id], |row| row.get(0))?)
+        .query_row(
+            params![
+                snapshot.workspace_id.as_str(),
+                language.lang(),
+                snapshot.generation.get(),
+                unit_key.as_slice(),
+                language.profile_digest().as_slice(),
+                snapshot.revision
+            ],
+            |row| row.get::<_, Option<Vec<u8>>>(0),
+        )
+        .optional()?
+        .flatten())
+}
+
+/// Scheduler decision against the interface its consumers last recorded.
+/// Unknown requires deriving again or retrying, just as unavailable reads do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InterfaceCutoff {
+    Unchanged,
+    Changed,
+    Unknown,
+}
+
+/// Compare a just-published unit with its previously consumed interface. Capture
+/// `previous` from the live version before publication: same-revision replacement
+/// can delete that version, so looking back through history is insufficient.
+/// Call before clearing pass settlement. A missing live version after withdrawal
+/// changes availability; an old live version without settlement proves nothing.
+pub(super) fn interface_cutoff(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    language: &dyn UnitSummaryLanguage,
+    unit_key: &[u8; 32],
+    previous: Option<&[u8]>,
+) -> Result<InterfaceCutoff> {
+    let current = live_unit_interface(conn, snapshot, language, unit_key)?;
+    let Some(current) = current else {
+        return Ok(if previous.is_some() {
+            InterfaceCutoff::Changed
+        } else {
+            InterfaceCutoff::Unknown
+        });
+    };
+    let settled: bool = conn
+        .prepare_cached(SETTLED_KEY_SQL)?
+        .query_row([unit_key.as_slice()], |row| row.get(0))?;
+    if !settled {
+        return Ok(InterfaceCutoff::Unknown);
+    }
+    Ok(if previous == Some(current.as_slice()) {
+        InterfaceCutoff::Unchanged
+    } else {
+        InterfaceCutoff::Changed
+    })
+}
+
+fn summary_digests(conn: &Connection, summary_id: i64) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT coalesce(output_digest,zeroblob(32)),interface_digest FROM resolution_unit_summaries WHERE summary_id = ?1",
+        )?
+        .query_row([summary_id], |row| Ok((row.get(0)?,row.get(1)?)))?)
 }
 
 /// Derive again, in order, the units that consumed a dependency before the pass
@@ -1515,14 +2678,10 @@ fn summary_output(conn: &Connection, summary_id: i64) -> Result<Vec<u8>> {
 /// whose consumed digests did not move finds its summary and publishes nothing.
 fn reconcile_fixpoint(
     conn: &mut Connection,
-    snapshot: &WorkspaceSnapshotId,
-    language: &dyn UnitSummaryLanguage,
-    producer_epoch: &str,
-    cancellation: &CancellationToken,
+    pass: &mut UnitSummaryPass<'_>,
     statements: &StatementCounter,
-    report: &mut UnitSummaryReconciliation,
 ) -> Result<()> {
-    let rounds = language.fixpoint_rounds();
+    let rounds = pass.language.fixpoint_rounds();
     for round in 1..=rounds {
         let queued: usize = conn
             .prepare_cached(COUNT_FIXPOINT_UNITS_SQL)?
@@ -1530,11 +2689,11 @@ fn reconcile_fixpoint(
         if queued == 0 {
             return Ok(());
         }
-        report.fixpoint_rounds = round as usize;
+        pass.report.fixpoint_rounds = round as usize;
         let mut after = 0_i64;
         loop {
-            if cancellation.is_cancelled() {
-                report.cancelled = true;
+            if pass.cancellation.is_cancelled() {
+                pass.report.cancelled = true;
                 return Ok(());
             }
             let next: Option<(i64, i64)> = conn
@@ -1546,23 +2705,23 @@ fn reconcile_fixpoint(
             };
             after = ordinal;
             let statements_before = statements.count();
-            let mut pass = UnitSummaryPass {
-                snapshot,
-                language,
-                producer_epoch,
-                cancellation,
-                report: &mut *report,
-            };
-            let published = publish_unit(conn, &mut pass, unit_id)?;
-            report.rederived += usize::from(published.republished);
+            let published = publish_unit(conn, pass, unit_id)?;
+            if pass.report.cancelled {
+                return Ok(());
+            }
+            pass.report.rederived += usize::from(published.republished);
             if published.output_moved {
                 conn.prepare_cached(MARK_DEPENDENTS_SQL)?
                     .execute(params![unit_id, round + 1])?;
             }
-            report.max_unit_statements = report
+            pass.report.max_unit_statements = pass
+                .report
                 .max_unit_statements
                 .max(statements.count() - statements_before);
         }
+    }
+    if !pass.needs_topology.is_empty() {
+        return Ok(());
     }
     // The round limit stopped the fixpoint with units still queued: their
     // summaries describe inputs that have since moved. Present none of them, nor
@@ -1578,15 +2737,19 @@ fn reconcile_fixpoint(
     for (unit_id, unit_key) in &stranded {
         let unit_key: [u8; 32] = digest_from_row(unit_key.clone())?;
         conn.prepare_cached(UNSETTLE_UNIT_SQL)?.execute([unit_id])?;
-        report.failed.push((
-            format!("{} unit {}", language.lang(), lower_hex_string(&unit_key)),
+        pass.report.failed.push((
+            format!(
+                "{} unit {}",
+                pass.language.lang(),
+                lower_hex_string(&unit_key)
+            ),
             format!(
                 "the fixpoint did not settle within {rounds} rounds; \
                  its summary is withdrawn until the next reconciliation"
             ),
         ));
     }
-    report.fixpoint_unsettled = stranded.len();
+    pass.report.fixpoint_unsettled = stranded.len();
     Ok(())
 }
 
@@ -1602,52 +2765,18 @@ pub struct Published {
 /// The state of one reconciliation pass that `publish_unit` needs for every
 /// unit. The owning pass state lends this context to each publication.
 pub(super) struct UnitSummaryPass<'a> {
+    fence: SummaryWriteFence,
+    witness_budget: Option<&'a super::cache_budget::StoreCacheBudget>,
     snapshot: &'a WorkspaceSnapshotId,
     language: &'a dyn UnitSummaryLanguage,
     producer_epoch: &'a str,
     cancellation: &'a CancellationToken,
     report: &'a mut UnitSummaryReconciliation,
+    topology_reads: &'a mut std::collections::BTreeMap<[u8; 32], RustTopologyWitness>,
+    needs_topology: &'a mut std::collections::BTreeSet<[u8; 32]>,
 }
 
-/// Publish one unit: reuse its summary when the digest exists, otherwise derive
-/// and write it, then bind the version row. A unit whose inputs or derivation
-/// fail publishes nothing and is not settled, so the end of the pass closes its
-/// open version row; the failure is reported, not propagated, so one bad unit
-/// does not withhold the others. Store errors still propagate.
-pub(super) fn publish_unit(
-    conn: &mut Connection,
-    pass: &mut UnitSummaryPass<'_>,
-    unit_id: i64,
-) -> Result<Published> {
-    let UnitSummaryPass {
-        snapshot,
-        language,
-        producer_epoch,
-        cancellation,
-        report,
-    } = pass;
-    let snapshot = *snapshot;
-    let language = *language;
-    let producer_epoch = *producer_epoch;
-    let cancellation = *cancellation;
-    let report = &mut **report;
-    let nothing = Published {
-        republished: false,
-        output_moved: false,
-    };
-    if report.admitted_units.insert(unit_id) {
-        report.admitted += 1;
-    }
-    let mut unit = match language.inputs(conn, snapshot, unit_id) {
-        Ok(unit) => unit,
-        Err(error) => {
-            report.failed.push((
-                format!("{} unit {unit_id}", language.lang()),
-                error.to_string(),
-            ));
-            return Ok(nothing);
-        }
-    };
+pub(super) fn normalize_unit_inputs(unit: &mut UnitInputs) {
     unit.containers
         .sort_by(|left, right| left.path.cmp(&right.path));
     unit.containers.dedup_by(|right, left| {
@@ -1671,6 +2800,281 @@ pub(super) fn publish_unit(
     let mut dependency_keys = std::collections::HashSet::new();
     unit.dependencies
         .retain(|dependency| dependency_keys.insert(dependency.unit_key));
+}
+
+fn invalidate_scheduled_unit(conn: &Connection, unit_id: i64) -> Result<()> {
+    let settled: bool = conn.query_row(
+        "SELECT unit_key IS NOT NULL FROM temp.unit_summary_order WHERE unit_id = ?1",
+        [unit_id],
+        |row| row.get(0),
+    )?;
+    if settled {
+        conn.execute(MARK_DEPENDENTS_SQL, params![unit_id, 1])?;
+        conn.execute(UNSETTLE_UNIT_SQL, [unit_id])?;
+    }
+    Ok(())
+}
+
+/// Check the current unit and its reachable staged dependencies, including
+/// unordered edges. The recursion looks up outgoing edges by unit ID.
+pub(super) fn has_pending_rust_dependency(conn: &Connection, unit_id: i64) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "WITH RECURSIVE dependencies(unit_id) AS (
+               SELECT ?1 UNION SELECT edges.dependency_unit_id
+               FROM dependencies JOIN temp.unit_summary_edges edges USING(unit_id)
+             ) SELECT EXISTS(SELECT 1 FROM dependencies
+               JOIN temp.rust_unit_summary_units units USING(unit_id)
+               WHERE units.pending=1)",
+        )?
+        .query_row([unit_id], |row| row.get(0))?)
+}
+
+fn defer_rust_summary_products(
+    conn: &Connection,
+    needs_topology: &mut std::collections::BTreeSet<[u8; 32]>,
+    unit_id: i64,
+    unit_key: [u8; 32],
+) -> Result<()> {
+    needs_topology.insert(unit_key);
+    conn.execute(UNSETTLE_UNIT_SQL, [unit_id])?;
+    conn.execute(
+        "UPDATE temp.rust_unit_summary_units SET pending=1 WHERE unit_id=?1",
+        [unit_id],
+    )?;
+    Ok(())
+}
+
+/// Publish one unit: reuse its summary when the digest exists, otherwise derive
+/// and write it, then bind the version row. A unit whose inputs or derivation
+/// fail publishes nothing and is not settled, so the end of the pass closes its
+/// open version row; the failure is reported, not propagated, so one bad unit
+/// does not withhold the others. Store errors still propagate.
+pub(super) fn publish_unit(
+    conn: &mut Connection,
+    pass: &mut UnitSummaryPass<'_>,
+    unit_id: i64,
+) -> Result<Published> {
+    publish_unit_with_expected_reuse(conn, pass, unit_id, None)
+}
+
+fn refuse_s1_reuse(
+    conn: &Connection,
+    _witness_budget: Option<&super::cache_budget::StoreCacheBudget>,
+    needs_topology: &mut BTreeSet<[u8; 32]>,
+    unit_id: i64,
+    unit: [u8; 32],
+) -> Result<()> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(budget) = _witness_budget {
+        budget
+            .rust_s1_events
+            .lock()
+            .unwrap()
+            .push(super::rust_crates::S1Event::ReplayRefused(unit));
+    }
+    conn.execute(MARK_DEPENDENTS_SQL, params![unit_id, 1])?;
+    defer_rust_topology(conn, needs_topology, unit_id, unit)
+}
+
+fn defer_rust_topology(
+    conn: &Connection,
+    needs_topology: &mut BTreeSet<[u8; 32]>,
+    unit_id: i64,
+    unit: [u8; 32],
+) -> Result<()> {
+    needs_topology.insert(unit);
+    conn.execute(UNSETTLE_UNIT_SQL, [unit_id])?;
+    conn.execute(
+        "UPDATE temp.rust_unit_summary_units SET pending=1 WHERE unit_id=?1",
+        [unit_id],
+    )?;
+    Ok(())
+}
+
+fn publish_unit_with_expected_reuse(
+    conn: &mut Connection,
+    pass: &mut UnitSummaryPass<'_>,
+    unit_id: i64,
+    expected: Option<super::rust_crates::S1InteriorIdentity>,
+) -> Result<Published> {
+    let UnitSummaryPass {
+        fence,
+        witness_budget,
+        snapshot,
+        language,
+        producer_epoch,
+        cancellation,
+        report,
+        topology_reads,
+        needs_topology,
+    } = pass;
+    let snapshot = *snapshot;
+    let language = *language;
+    let producer_epoch = *producer_epoch;
+    let cancellation = *cancellation;
+    let report = &mut **report;
+    let nothing = Published {
+        republished: false,
+        output_moved: false,
+    };
+    if report.admitted_units.insert(unit_id) {
+        report.admitted += 1;
+    }
+    // Rust derives summaries only from worker-owned staged products. A
+    // verified reuse turn can assemble the existing lookup inputs before
+    // deciding whether it needs a fresh worker.
+    let staged_owner: Option<[u8; 32]> = if language.lang() == "rust"
+        && language.unit_kind() == "rust_crate"
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name='rust_unit_summary_units')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+        conn.prepare_cached(
+            "SELECT crate_key FROM temp.rust_unit_summary_units WHERE unit_id=?1 AND topology_id IS NOT NULL",
+        )?
+        .query_row([unit_id], |row| row.get(0))
+        .optional()?
+    } else {
+        None
+    };
+    if staged_owner.is_some() && expected.is_none() {
+        // A settled key alone cannot skip a queued fixpoint retry: a
+        // later provider publication can invalidate an earlier answer.
+        let carried: bool = conn.prepare_cached("SELECT unit_key IS NOT NULL AND NOT EXISTS(SELECT 1 FROM temp.unit_summary_fixpoint dirty WHERE dirty.unit_id=unit_summary_order.unit_id) FROM temp.unit_summary_order WHERE unit_id=?1")?
+            .query_row([unit_id],|row|row.get(0))?;
+        if carried {
+            return Ok(nothing);
+        }
+    }
+    // Defer before acquiring worker products or constructing inputs: a missing
+    // product is not evidence that a blocked consumer needs topology work.
+    // A dependency awaiting topology regeneration is not an input change to
+    // cascade through its consumers. Retry after its normal output cutoff.
+    // Follow the whole staged dependency graph. Merely deferring a direct
+    // reader does not settle it: its readers must also wait, rather than
+    // treating that temporarily unavailable output as a new topology input.
+    if !needs_topology.is_empty() && has_pending_rust_dependency(conn, unit_id)? {
+        conn.execute(
+            "UPDATE temp.rust_unit_summary_units SET attempted=0 WHERE unit_id=?1",
+            [unit_id],
+        )?;
+        return Ok(nothing);
+    }
+    let mut owns_staged_products = false;
+    let mut reuse_retained_inputs = false;
+    if let Some(key) = staged_owner {
+        owns_staged_products = super::rust_unit_summaries::staged::is_selected(conn, &key)?;
+        reuse_retained_inputs = !owns_staged_products
+            && matches!(
+                topology_reads.get(&key),
+                Some(
+                    RustTopologyWitness::S1Verified(_)
+                        | RustTopologyWitness::CarriedTopology(_)
+                        | RustTopologyWitness::CarriedSummary(_)
+                )
+            );
+        if !owns_staged_products && !reuse_retained_inputs {
+            if matches!(
+                topology_reads.get(&key),
+                Some(RustTopologyWitness::Produced(_))
+            ) {
+                return Err(StoreError::stale_resolution(format!(
+                    "Rust worker output has no selected staged products: {key:?}"
+                )));
+            }
+            defer_rust_summary_products(conn, needs_topology, unit_id, key)?;
+            return Ok(nothing);
+        }
+    }
+    let defer_cpu = crate::profiling::enabled().then(crate::profiling::thread_cpu_time);
+    let mut witness = expected
+        .as_ref()
+        .and_then(|hit| topology_reads.remove(&hit.unit()));
+    let timing = crate::profiling::scope("unit_summaries.publish_unit.inputs");
+    let selected_inputs = if reuse_retained_inputs {
+        super::rust_unit_summaries::retained_reuse_inputs(conn, snapshot, unit_id)
+    } else {
+        language.inputs(conn, snapshot, unit_id)
+    };
+    let mut unit = match (selected_inputs, expected.as_ref()) {
+        (Ok(unit), _) => unit,
+        (Err(error), Some(hit)) if error.is_missing_required_source_facts() => {
+            refuse_s1_reuse(conn, *witness_budget, needs_topology, unit_id, hit.unit())?;
+            return Ok(nothing);
+        }
+        (Err(error), _) if reuse_retained_inputs && error.is_stale_resolution() => {
+            let key = staged_owner.expect("only a Rust owner reuses retained inputs");
+            topology_reads.remove(&key);
+            defer_rust_summary_products(conn, needs_topology, unit_id, key)?;
+            return Ok(nothing);
+        }
+        (Err(error), _) => {
+            report.failed.push((
+                format!("{} unit {unit_id}", language.lang()),
+                error.to_string(),
+            ));
+            return Ok(nothing);
+        }
+    };
+    drop(timing);
+    if witness.is_none() {
+        witness = topology_reads.remove(&unit.unit_key);
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    if language.lang() == "rust" {
+        crate::profiling::note_with(|| {
+            format!("rust_crates.summary_writer_turn unit={:?}", unit.unit_key)
+        });
+    }
+    if needs_topology.contains(&unit.unit_key) {
+        return Ok(nothing);
+    }
+    normalize_unit_inputs(&mut unit);
+    if expected
+        .as_ref()
+        .is_some_and(|hit| !hit.matches_declared_inputs(&unit))
+    {
+        crate::profiling::note_with(|| {
+            format!(
+                "rust_crates.s1_declared_inputs_changed unit={:?}",
+                unit.unit_key,
+            )
+        });
+        refuse_s1_reuse(
+            conn,
+            *witness_budget,
+            needs_topology,
+            unit_id,
+            unit.unit_key,
+        )?;
+        return Ok(nothing);
+    }
+    // A dependency awaiting topology regeneration is not an input change to
+    // cascade through its consumers. Retry after its normal output cutoff.
+    // Follow the whole staged dependency graph. Merely deferring a direct
+    // reader does not settle it: its readers must also wait, rather than
+    // treating that temporarily unavailable output as a new topology input.
+    if !needs_topology.is_empty()
+        && conn
+            .prepare_cached(
+                "WITH RECURSIVE dependencies(unit_id) AS (
+               SELECT ?1 UNION SELECT edges.dependency_unit_id
+               FROM dependencies JOIN temp.unit_summary_edges edges USING(unit_id)
+             ) SELECT EXISTS(SELECT 1 FROM dependencies
+               JOIN temp.rust_unit_summary_units units USING(unit_id)
+               WHERE units.pending=1)",
+            )?
+            .query_row([unit_id], |row| row.get::<_, bool>(0))?
+    {
+        conn.execute(
+            "UPDATE temp.rust_unit_summary_units SET attempted=0 WHERE unit_id=?1",
+            [unit_id],
+        )?;
+        return Ok(nothing);
+    }
+    let timing = crate::profiling::scope("unit_summaries.publish_unit.consume");
     let dependencies = consume_dependencies(conn, snapshot, language, producer_epoch, &unit)?;
     conn.prepare_cached(FORGET_READS_SQL)?.execute([unit_id])?;
     for dependency in dependencies
@@ -1690,6 +3094,8 @@ pub(super) fn publish_unit(
             ])?;
         }
     }
+    drop(timing);
+    let timing = crate::profiling::scope("unit_summaries.publish_unit.lookup");
     let inputs = member_inputs(conn, language, &unit)?;
     let lookup = lookup_digest(
         language,
@@ -1700,30 +3106,275 @@ pub(super) fn publish_unit(
         &dependencies,
     )?;
     let open = open_version(conn, snapshot, language, &unit.unit_key)?;
+    drop(timing);
     let selection = Selection::of(snapshot, language, producer_epoch);
-    let reusable = reusable_summary(conn, &selection, &lookup, open.map(|(id, _)| id))?;
-    if let Some((summary_id, true)) = reusable {
+    let carried_reuse = !owns_staged_products
+        && matches!(
+            witness,
+            Some(RustTopologyWitness::CarriedTopology(_) | RustTopologyWitness::CarriedSummary(_))
+        );
+    let mut topology_witness = witness.map(RustTopologyWitness::into_reads);
+    let mut frontier_context_to_note = None;
+    let mut selected_context = None;
+    let timing = crate::profiling::scope("unit_summaries.publish_unit.frontier");
+    if let Some(budget) = witness_budget {
+        let mut context = CanonicalHasher::new(b"bifrost-rust-content-frontier-context:v1");
+        let mut reads: Vec<_> = unit.reads.iter().collect();
+        reads.sort_by_key(|read| (read.kind, read.key_digest, read.digest));
+        for read in reads {
+            context.field("kind", read.kind.as_bytes());
+            context.field("key", &read.key_digest);
+            context.field("value", &read.digest);
+        }
+        // A direct output change still follows M4's ordinary topology input
+        // cutoff. It cannot authorize an old raw input signature merely
+        // because a narrower foreign projection happened to stay equal.
+        let mut context_dependencies: Vec<_> = dependencies.iter().collect();
+        context_dependencies.sort_by_key(|dependency| dependency.unit_key);
+        for dependency in context_dependencies {
+            context.field("dependency", &dependency.unit_key);
+            context.field("output", &dependency.consumed_interface_digest);
+            context.field("available", &[u8::from(dependency.available)]);
+        }
+        let context = context.finish();
+        selected_context = Some(context);
+        if let Some(topology) = unit
+            .reads
+            .iter()
+            .find(|read| read.kind == "context_publication")
+        {
+            if topology_witness.is_some() {
+                frontier_context_to_note = Some((
+                    super::rust_crates::derivation::TopologyDigest(topology.digest),
+                    context,
+                ));
+            } else {
+                let content_key = super::rust_crates::derivation::TopologyDigest(topology.digest);
+                match super::rust_crates::derivation::verify_retained_frontier_at(
+                    conn,
+                    budget,
+                    snapshot,
+                    super::rust_crates::derivation::SelectedFrontier {
+                        unit_key: unit.unit_key,
+                        content_key,
+                    },
+                    None,
+                    cancellation,
+                    super::rust_crates::derivation::FrontierSelection {
+                        identities: None,
+                        changes: None,
+                        staging: None,
+                        publications_verified: true,
+                        read: &mut |key| {
+                            super::rust_unit_summaries::barrier_topology_read(
+                                conn,
+                                snapshot,
+                                language,
+                                producer_epoch,
+                                key,
+                            )
+                        },
+                    },
+                ) {
+                    Ok(super::rust_crates::derivation::RetainedFrontier::Verified(verified))
+                        if verified.content_key == content_key =>
+                    {
+                        // The same selected content is new attempt-local evidence.
+                        // Publication still replays and validates every read below.
+                        topology_witness = Some(verified.reads);
+                        if verified.publication_context != Some(context) {
+                            frontier_context_to_note = Some((content_key, context));
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.is_cancelled() => {
+                        report.cancelled = true;
+                        return Ok(nothing);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+    drop(timing);
+    let timing = crate::profiling::scope("unit_summaries.publish_unit.reusable");
+    let mut reusable = if carried_reuse
+        && dependencies
+            .iter()
+            .any(|dependency| dependency.boundary == "workspace" && !dependency.available)
+    {
+        None
+    } else {
+        reusable_summary(conn, &selection, &lookup, open.map(|(id, _)| id))?
+    };
+    let attested = expected
+        .as_ref()
+        .filter(|hit| hit.nominates(reusable, &lookup));
+    if expected.is_some() && attested.is_none() {
+        // The topology proof still supports the ordinary legacy summary turn.
+        invalidate_scheduled_unit(conn, unit_id)?;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(budget) = witness_budget {
+            budget.rust_s1_events.lock().unwrap().push(
+                super::rust_crates::S1Event::LegacyTopologyVerified(unit.unit_key),
+            );
+        }
+    }
+    let mut refused_hit = attested
+        .is_some_and(|hit| topology_witness.is_none() || !hit.matches_context(selected_context));
+    if !refused_hit
+        && let (Some((summary_id, _)), Some(reads)) = (reusable, topology_witness.as_deref())
+    {
+        let mut reader = ForeignReader::new(
+            conn,
+            snapshot,
+            language,
+            producer_epoch,
+            unit_id,
+            &dependencies,
+        );
+        match super::rust_unit_summaries::replay_topology_reads(conn, &mut reader, reads) {
+            Ok(()) => {
+                // A new demanded unit or read kind cannot be added to an
+                // immutable cached summary. Derive its complete consumed set.
+                if !consumed_reads_cover(conn, summary_id, &reader.consumed())? {
+                    reusable = None;
+                    refused_hit = attested.is_some();
+                }
+                if !refused_hit {
+                    reader.flush_scheduling()?;
+                }
+            }
+            Err(error) if attested.is_some()
+                && error.kind == brokk_bifrost_core::analyzer::store_error::StoreErrorKind::StaleResolution =>
+            {
+                refused_hit = true;
+            }
+            Err(error) if carried_reuse && error.is_stale_resolution() =>
+            {
+                reusable = None;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    if carried_reuse && cancellation.is_cancelled() {
+        report.cancelled = true;
+        return Ok(nothing);
+    }
+    if let Some((summary_id, true)) = reusable.filter(|_| !refused_hit) {
         conn.prepare_cached(NOTE_RECORDED_READS_SQL)?
             .execute(params![unit_id, summary_id])?;
     }
     let reusable = reusable.map(|(summary_id, _)| summary_id);
+    drop(timing);
+    // Historical producers can intentionally omit the topology digest from
+    // their input reads. Topology ownership comes from the staged unit, not
+    // from a producer's mutable read inventory. Shared-driver fixtures do not
+    // stage Rust topology units.
+    let needs_witness = language.lang() == "rust"
+        && reusable.is_none()
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name='rust_unit_summary_units')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )?
+        && conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM temp.rust_unit_summary_units
+             WHERE unit_id=?1 AND crate_key=?2 AND topology_id IS NOT NULL)",
+            params![unit_id, unit.unit_key.as_slice()],
+            |row| row.get::<_, bool>(0),
+        )?;
+    let needs_witness = needs_witness && (topology_witness.is_none() || !owns_staged_products);
+    if needs_witness || refused_hit {
+        if refused_hit {
+            refuse_s1_reuse(
+                conn,
+                *witness_budget,
+                needs_topology,
+                unit_id,
+                unit.unit_key,
+            )?;
+        } else {
+            defer_rust_summary_products(conn, needs_topology, unit_id, unit.unit_key)?;
+        }
+        crate::profiling::note_with(|| {
+            format!(
+                "rust_crates.needs_topology unit={} key={:?} cpu={:?}",
+                unit.label,
+                unit.unit_key,
+                crate::profiling::thread_cpu_time() - defer_cpu.expect("profiling is enabled")
+            )
+        });
+        return Ok(nothing);
+    }
+
+    #[cfg(test)]
+    if language.uses_rust_feature_roster() {
+        use super::workspace_inputs::projection_incarnation_tests::{
+            PublicationBoundary, before_crate_publication,
+        };
+        before_crate_publication(PublicationBoundary::SummaryInputs);
+    }
     let mut output_moved = false;
-    let publication = if let (Some(reusable), Some((open_summary, _))) = (reusable, open)
+    let publication = if let (Some(reusable), Some((open_summary, opened))) = (reusable, open)
         && reusable == open_summary
     {
+        let repair_attachment = language.lang() == "rust"
+            && super::rust_unit_summaries::detached_language_version_needs_repair(
+                conn,
+                snapshot,
+                &unit.unit_key,
+                opened,
+                reusable,
+            )?;
+        if repair_attachment || frontier_context_to_note.is_some() {
+            let _timing = crate::profiling::scope("unit_summaries.publish_unit.attest_unchanged");
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            fence.require_current(&tx, snapshot)?;
+            if repair_attachment {
+                #[cfg(any(test, debug_assertions, feature = "test-support"))]
+                let _owner = super::sealed_families::Scope::new(
+                    &tx,
+                    super::sealed_families::Owner::UnitSummary,
+                );
+                language.write_language_version(&tx, snapshot, &unit, reusable)?;
+            }
+            if let Some((content, context)) = &frontier_context_to_note {
+                super::rust_frontier_evidence::attest(
+                    &tx,
+                    snapshot,
+                    &unit.unit_key,
+                    content,
+                    context,
+                    reusable,
+                )?;
+            }
+            tx.commit()?;
+        }
         UnitPublication::Unchanged
     } else {
         if let std::collections::hash_map::Entry::Vacant(slot) = report.touched.entry(unit.unit_key)
         {
-            slot.insert(match open {
-                Some((open_summary, _)) => Some(summary_output(conn, open_summary)?),
-                None => None,
-            });
+            let (output, interface) = match open {
+                Some((open_summary, _)) => {
+                    let (output, interface) = summary_digests(conn, open_summary)?;
+                    (Some(output), interface)
+                }
+                None => (None, None),
+            };
+            slot.insert(output);
+            assert!(
+                report
+                    .interface_touched
+                    .insert(unit.unit_key, interface)
+                    .is_none()
+            );
         }
         let transaction_started = Instant::now();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        fence.require_current(&tx, snapshot)?;
         let mut rows_written = 0;
-        let (summary_id, derived_output) = match reusable {
+        let (summary_id, derived_interface) = match reusable {
             Some(summary_id) => (summary_id, None),
             None => {
                 let mut reader = ForeignReader::new(
@@ -1734,6 +3385,7 @@ pub(super) fn publish_unit(
                     unit_id,
                     &dependencies,
                 );
+                reader.topology_reads = topology_witness;
                 #[cfg(any(test, feature = "test-support"))]
                 let fence = match language.lang() {
                     "go" => Some(super::surface_relations::SurfaceReadGuard::new(
@@ -1746,6 +3398,20 @@ pub(super) fn publish_unit(
                     )?),
                     _ => None,
                 };
+                #[cfg(any(test, feature = "test-support"))]
+                if let Some(budget) = witness_budget {
+                    debug_assert_eq!(language.lang(), "rust");
+                    budget.rust_s1_events.lock().unwrap().push(
+                        super::rust_crates::S1Event::SummaryDeriveStarted(unit.unit_key),
+                    );
+                }
+                #[cfg(any(test, feature = "test-support"))]
+                if language.lang() == "rust" {
+                    crate::profiling::note_with(|| {
+                        format!("rust_crates.summary_derive_start unit={:?}", unit.unit_key)
+                    });
+                }
+                let timing = crate::profiling::scope("unit_summaries.publish_unit.derive");
                 let mut derive = || {
                     language.derive(
                         &tx,
@@ -1764,6 +3430,7 @@ pub(super) fn publish_unit(
                 };
                 #[cfg(not(any(test, feature = "test-support")))]
                 let derived = derive();
+                drop(timing);
                 let outputs = match derived {
                     Ok(outputs) => outputs,
                     Err(error) => {
@@ -1779,6 +3446,7 @@ pub(super) fn publish_unit(
                 }
                 // Unchanged cached facts may predate this binary's surface list.
                 // Ensure every member before any shared or Python child lookup.
+                let timing = crate::profiling::scope("unit_summaries.publish_unit.ensure_surface");
                 for member in &unit.members {
                     let (surface, cost) =
                         super::surface_relations::ensure_surface_set_tx(&tx, member.blob_id)?;
@@ -1795,6 +3463,8 @@ pub(super) fn publish_unit(
                     }
                     rows_written += cost.logical_rows;
                 }
+                drop(timing);
+                let timing = crate::profiling::scope("unit_summaries.publish_unit.write_summary");
                 let output_digest = output_digest(&unit, &dependencies, &outputs);
                 // The identity covers what the derivation and the language rows
                 // read, so it is known only when the rows are written.
@@ -1811,21 +3481,24 @@ pub(super) fn publish_unit(
                     &outputs,
                     &output_digest,
                     &mut rows_written,
+                    witness_budget.map(|budget| &budget.owner),
                 )?;
                 // The attempt is resolved, so its scheduling notes cannot be undone.
                 reader.flush_scheduling()?;
+                drop(timing);
                 match written {
-                    Written::Summary(summary_id, output_digest) => {
-                        (summary_id, Some(output_digest))
+                    Written::Summary(summary_id, interface_digest) => {
+                        (summary_id, Some(interface_digest))
                     }
                     Written::Existing(summary_id) => (summary_id, None),
                 }
             }
         };
-        let previous_output = match open {
+        let timing = crate::profiling::scope("unit_summaries.publish_unit.write_version");
+        let previous_interface = match open {
             Some((open_summary, _)) if open_summary != summary_id => tx
                 .query_row(
-                    "SELECT output_digest FROM resolution_unit_summaries WHERE summary_id = ?1",
+                    "SELECT coalesce(interface_digest,zeroblob(32)) FROM resolution_unit_summaries WHERE summary_id = ?1",
                     [open_summary],
                     |row| row.get::<_, Vec<u8>>(0),
                 )
@@ -1839,6 +3512,9 @@ pub(super) fn publish_unit(
             rows_written += 1;
         }
         if open.is_none_or(|(open_summary, _)| open_summary != summary_id) {
+            if open.is_none() && language.lang() == "rust" {
+                super::rust_placement_root_routes::revoke_from(&tx, snapshot)?;
+            }
             tx.execute(
                 INSERT_VERSION_SQL,
                 params![
@@ -1853,18 +3529,39 @@ pub(super) fn publish_unit(
             )?;
             rows_written += 1;
         }
-        rows_written += language.write_language_version(&tx, snapshot, &unit, summary_id)?;
+        drop(timing);
+        let timing = crate::profiling::scope("unit_summaries.publish_unit.write_language_version");
+        {
+            #[cfg(any(test, debug_assertions, feature = "test-support"))]
+            let _owner =
+                super::sealed_families::Scope::new(&tx, super::sealed_families::Owner::UnitSummary);
+            rows_written += language.write_language_version(&tx, snapshot, &unit, summary_id)?;
+        }
+        drop(timing);
+        if let Some((content, context)) = &frontier_context_to_note {
+            let _timing = crate::profiling::scope("unit_summaries.publish_unit.attest");
+            super::rust_frontier_evidence::attest(
+                &tx,
+                snapshot,
+                &unit.unit_key,
+                content,
+                context,
+                summary_id,
+            )?;
+        }
+        let timing = crate::profiling::scope("unit_summaries.publish_unit.commit");
         tx.commit()?;
+        drop(timing);
         let held = transaction_started.elapsed();
         report.transaction_total += held;
         report.transaction_max = report.transaction_max.max(held);
         report.max_unit_rows = report.max_unit_rows.max(rows_written);
-        output_moved = match (&previous_output, open) {
+        output_moved = match (&previous_interface, open) {
             (Some(previous), Some(_)) => {
-                let current: Vec<u8> = match &derived_output {
-                    Some(output_digest) => output_digest.to_vec(),
+                let current: Vec<u8> = match &derived_interface {
+                    Some(interface_digest) => interface_digest.to_vec(),
                     None => conn.query_row(
-                        "SELECT output_digest FROM resolution_unit_summaries WHERE summary_id = ?1",
+                        "SELECT coalesce(interface_digest,zeroblob(32)) FROM resolution_unit_summaries WHERE summary_id = ?1",
                         [summary_id],
                         |row| row.get(0),
                     )?,
@@ -1874,17 +3571,29 @@ pub(super) fn publish_unit(
             (None, None) => true,
             _ => false,
         };
-        match derived_output {
-            Some(output_digest) => UnitPublication::Derived {
+        match derived_interface {
+            Some(interface_digest) => UnitPublication::Derived {
                 rows_written,
-                output_changed: previous_output
-                    .is_some_and(|previous| previous.as_slice() != output_digest.as_slice()),
+                output_changed: previous_interface
+                    .is_some_and(|previous| previous.as_slice() != interface_digest.as_slice()),
             },
             None => UnitPublication::Rebound { rows_written },
         }
     };
+    let timing = crate::profiling::scope("unit_summaries.publish_unit.settle");
     conn.prepare_cached(SETTLE_UNIT_SQL)?
         .execute(params![unit_id, unit.unit_key.as_slice()])?;
+    drop(timing);
+    #[cfg(any(test, feature = "test-support"))]
+    if attested.is_some()
+        && let Some(budget) = witness_budget
+    {
+        budget
+            .rust_s1_events
+            .lock()
+            .unwrap()
+            .push(super::rust_crates::S1Event::Hit(unit.unit_key));
+    }
     match publication {
         UnitPublication::Unchanged => report.unchanged += 1,
         UnitPublication::Rebound { rows_written } => {
@@ -1899,6 +3608,12 @@ pub(super) fn publish_unit(
             report.rows_written += rows_written;
             report.output_changes += usize::from(output_changed);
         }
+    }
+    if let (Some(budget), Some((content_key, context))) = (witness_budget, frontier_context_to_note)
+    {
+        // Cache attestation follows successful replay/publication. A failed
+        // attempt must not certify its context for the next request.
+        budget.note_rust_content_frontier_context(snapshot, &unit.unit_key, &content_key, context);
     }
     Ok(Published {
         republished: !matches!(publication, UnitPublication::Unchanged),
@@ -1935,7 +3650,7 @@ pub struct Selection<'a> {
 }
 
 impl<'a> Selection<'a> {
-    fn of(
+    pub(super) fn of(
         snapshot: &'a WorkspaceSnapshotId,
         language: &dyn UnitSummaryLanguage,
         producer_epoch: &'a str,
@@ -1991,6 +3706,56 @@ pub(crate) fn summary_valid_now(
     } else {
         SummaryValidity::Stale
     })
+}
+
+/// A topology witness replay can discover a read absent from a reusable
+/// candidate. Its key and read kinds must already be covered by that immutable
+/// summary, even when all of its previously recorded units are still current.
+pub(super) fn consumed_reads_cover(
+    conn: &Connection,
+    summary_id: i64,
+    consumed: &[ConsumedUnit],
+) -> Result<bool> {
+    if consumed.is_empty() {
+        return Ok(true);
+    }
+    let mut statement = conn.prepare_cached(
+        "SELECT consumed_unit_key, consumed_interface_digest,
+                read_reexport_hop, read_module_hop, read_endpoint, read_absence,
+                read_closure_bindings, read_trait_endpoint
+         FROM resolution_unit_summary_consumed_units WHERE summary_id=?1",
+    )?;
+    let recorded = statement
+        .query_map([summary_id], |row| {
+            let kinds = [
+                ReadKind::ReexportHop,
+                ReadKind::ModuleHop,
+                ReadKind::Endpoint,
+                ReadKind::Absence,
+                ReadKind::ClosureBindings,
+                ReadKind::TraitEndpoint,
+            ]
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, kind)| match row.get::<_, bool>(index + 2) {
+                Ok(true) => Some(Ok(kind)),
+                Ok(false) => None,
+                Err(error) => Some(Err(error)),
+            })
+            .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+            Ok((
+                row.get::<_, Vec<u8>>(0)?,
+                (row.get::<_, Vec<u8>>(1)?, kinds),
+            ))
+        })?
+        .collect::<rusqlite::Result<std::collections::BTreeMap<_, _>>>()?;
+    Ok(consumed.iter().all(|read| {
+        recorded
+            .get(read.unit_key.as_slice())
+            .is_some_and(|(digest, kinds)| {
+                digest.as_slice() == read.interface_digest && read.kinds.is_subset(kinds)
+            })
+    }))
 }
 
 /// The summary to publish without deriving: the open one when it is still a
@@ -2076,6 +3841,9 @@ fn end_open_version(
     unit_key: &[u8; 32],
     opened: i64,
 ) -> Result<()> {
+    if language.lang() == "rust" {
+        super::rust_placement_root_routes::revoke_from(conn, snapshot)?;
+    }
     let changed = match opened.cmp(&snapshot.revision) {
         std::cmp::Ordering::Less => conn.execute(
             CLOSE_VERSION_SQL,
@@ -2123,10 +3891,66 @@ fn end_open_version(
 fn close_unsettled(
     conn: &mut Connection,
     snapshot: &WorkspaceSnapshotId,
+    fence: SummaryWriteFence,
     language: &dyn UnitSummaryLanguage,
+    cancellation: &CancellationToken,
     report: &mut UnitSummaryReconciliation,
-) -> Result<()> {
+) -> Result<bool> {
+    let preserve_on_cancel = !language.retire_unsettled_on_cancel();
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if preserve_on_cancel && cancellation.is_cancelled() {
+        return Ok(false);
+    }
+    fence.require_current(&tx, snapshot)?;
+    let retirements = retire_unsettled(&tx, snapshot, language, report)?;
+    if preserve_on_cancel && cancellation.is_cancelled() {
+        return Ok(false);
+    }
+    tx.commit()?;
+    retirements.record(report);
+    Ok(true)
+}
+
+pub(super) struct SummaryRetirements {
+    count: usize,
+    touched: Vec<RetiredSummary>,
+}
+
+struct RetiredSummary {
+    key: [u8; 32],
+    output_digest: Vec<u8>,
+    interface_digest: Option<Vec<u8>>,
+}
+
+impl SummaryRetirements {
+    /// Only committed retirements count in the report.
+    pub(super) fn record(self, report: &mut UnitSummaryReconciliation) {
+        report.closed_versions += self.count;
+        for RetiredSummary {
+            key,
+            output_digest,
+            interface_digest,
+        } in self.touched
+        {
+            assert!(report.touched.insert(key, Some(output_digest)).is_none());
+            assert!(
+                report
+                    .interface_touched
+                    .insert(key, interface_digest)
+                    .is_none()
+            );
+        }
+    }
+}
+
+/// Retire the unsettled summary versions within the caller's transaction.
+/// Unbound content-addressed headers remain reusable until periodic GC.
+pub(super) fn retire_unsettled(
+    tx: &Transaction<'_>,
+    snapshot: &WorkspaceSnapshotId,
+    language: &dyn UnitSummaryLanguage,
+    report: &UnitSummaryReconciliation,
+) -> Result<SummaryRetirements> {
     let later: bool = tx.query_row(
         LATER_OPEN_VERSION_SQL,
         params![
@@ -2150,6 +3974,11 @@ fn close_unsettled(
     }
     // The closing statements return the versions they end, so the report
     // learns which units closed without another pass over the live versions.
+    // Stage report updates until commit succeeds so a cancelled rollback leaves
+    // both the store and report untouched.
+    let mut closed_versions = 0_usize;
+    let mut newly_touched = Vec::new();
+    let mut seen_newly_touched = std::collections::HashSet::new();
     for statement in [WITHDRAW_UNSETTLED_SQL, CLOSE_UNSETTLED_SQL] {
         let ended = tx
             .prepare_cached(statement)?
@@ -2164,20 +3993,28 @@ fn close_unsettled(
                 |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, i64>(1)?)),
             )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        report.closed_versions += ended.len();
+        closed_versions += ended.len();
         for (key, summary_id) in ended {
             let key: [u8; 32] = key
                 .try_into()
                 .map_err(|_| StoreError::corrupt("invalid unit key"))?;
-            if let std::collections::hash_map::Entry::Vacant(slot) = report.touched.entry(key) {
-                slot.insert(Some(summary_output(&tx, summary_id)?));
+            if !report.touched.contains_key(&key) && seen_newly_touched.insert(key) {
+                let (output_digest, interface_digest) = summary_digests(tx, summary_id)?;
+                newly_touched.push(RetiredSummary {
+                    key,
+                    output_digest,
+                    interface_digest,
+                });
             }
         }
     }
-    // Unbound content-addressed headers remain reusable by another build until
-    // periodic GC. Other profiles keep their own independent intervals.
-    tx.commit()?;
-    Ok(())
+    if language.lang() == "rust" && closed_versions > 0 {
+        super::rust_placement_root_routes::revoke_from(tx, snapshot)?;
+    }
+    Ok(SummaryRetirements {
+        count: closed_versions,
+        touched: newly_touched,
+    })
 }
 
 /// Resolve each consumed unit to its live summary's output digest. A workspace
@@ -2224,7 +4061,7 @@ fn consume_dependencies(
             ordinal,
             unit_key: dependency.unit_key,
             label: dependency.label.clone(),
-            consumed_output_digest: digest,
+            consumed_interface_digest: digest,
             boundary: dependency.boundary,
             available,
         });
@@ -2406,7 +4243,7 @@ pub(super) fn lookup_digest(
     }
     for dependency in dependencies {
         hash.field("dependency", &dependency.unit_key);
-        hash.field("dependency-digest", &dependency.consumed_output_digest);
+        hash.field("dependency-digest", &dependency.consumed_interface_digest);
         hash.field("dependency-boundary", dependency.boundary.as_bytes());
     }
     // The declared input files, in `input_ordinal` order. Exactly one tagged
@@ -2448,7 +4285,7 @@ fn summary_digest(lookup: &[u8; 32], consumed: &[ConsumedUnit]) -> [u8; 32] {
     hash.field("lookup", lookup);
     for unit in consumed {
         hash.field("consumed-unit", &unit.unit_key);
-        hash.field("consumed-output", &unit.output_digest);
+        hash.field("consumed-output", &unit.interface_digest);
     }
     hash.finish()
 }
@@ -2605,7 +4442,7 @@ FROM translated RETURNING identity_id,namespace,target_kind";
 
 /// What writing one derived summary produced.
 enum Written {
-    /// A new summary, sealed, and its output digest.
+    /// A new summary, sealed, and its interface digest.
     Summary(i64, [u8; 32]),
     /// A summary with the identity this derivation arrived at was already intact:
     /// the derivation read exactly the units it had read, at the outputs it had
@@ -2614,6 +4451,7 @@ enum Written {
 }
 
 enum Attempt {
+    /// A sealed summary and the interface digest consumed by dependents.
     Sealed(i64, [u8; 32]),
     /// The final identity digest belongs to another summary.
     Duplicate(ExistingSummary),
@@ -2649,10 +4487,11 @@ fn write_summary(
     outputs: &UnitOutputs,
     output_digest: &[u8; 32],
     rows_written: &mut usize,
+    budget: Option<&brokk_bifrost_core::retention_budget::RetentionBudget>,
 ) -> Result<Written> {
     let rows_before = *rows_written;
     tx.execute_batch("SAVEPOINT unit_summary_attempt")?;
-    let attempt = write_summary_attempt(
+    let attempt = match write_summary_attempt(
         tx,
         language,
         snapshot,
@@ -2666,16 +4505,26 @@ fn write_summary(
         outputs,
         output_digest,
         rows_written,
-    )?;
+        budget,
+    ) {
+        Ok(attempt) => attempt,
+        Err(error) => {
+            let _ =
+                tx.execute_batch("ROLLBACK TO unit_summary_attempt; RELEASE unit_summary_attempt");
+            *rows_written = rows_before;
+            return Err(error);
+        }
+    };
     match attempt {
-        Attempt::Sealed(summary_id, output_digest) => {
+        Attempt::Sealed(summary_id, interface_digest) => {
             tx.execute_batch("RELEASE unit_summary_attempt")?;
-            Ok(Written::Summary(summary_id, output_digest))
+            Ok(Written::Summary(summary_id, interface_digest))
         }
         Attempt::Duplicate(existing) => {
             tx.execute_batch("ROLLBACK TO unit_summary_attempt; RELEASE unit_summary_attempt")?;
             *rows_written = rows_before;
-            if existing.intact {
+            if existing.intact && consumed_reads_cover(tx, existing.summary_id, &reader.consumed())?
+            {
                 return Ok(Written::Existing(existing.summary_id));
             }
             match write_summary_attempt(
@@ -2692,9 +4541,10 @@ fn write_summary(
                 outputs,
                 output_digest,
                 rows_written,
+                budget,
             )? {
-                Attempt::Sealed(summary_id, output_digest) => {
-                    Ok(Written::Summary(summary_id, output_digest))
+                Attempt::Sealed(summary_id, interface_digest) => {
+                    Ok(Written::Summary(summary_id, interface_digest))
                 }
                 Attempt::Duplicate(other) => panic!(
                     "{}: rebuilding summary {} reached the identity of summary {}",
@@ -2720,6 +4570,7 @@ fn write_summary_attempt(
     outputs: &UnitOutputs,
     output_digest: &[u8; 32],
     rows_written: &mut usize,
+    budget: Option<&brokk_bifrost_core::retention_budget::RetentionBudget>,
 ) -> Result<Attempt> {
     let _owner = super::sealed_families::Scope::new(tx, super::sealed_families::Owner::UnitSummary);
     let summary_id = match replace {
@@ -2818,7 +4669,7 @@ fn write_summary_attempt(
             serde_json::json!([
                 d.ordinal,
                 lower_hex_string(&d.unit_key),
-                lower_hex_string(&d.consumed_output_digest),
+                lower_hex_string(&d.consumed_interface_digest),
                 d.boundary,
                 provenance[&d.unit_key]
             ])
@@ -2844,19 +4695,33 @@ fn write_summary_attempt(
         .exports
         .iter()
         .map(|e| {
-            e.declaration_site.assert_language(language.lang());
-            e.declaration_key.assert_language(language.lang());
-            let member = (e.declaration_unit_key == unit.unit_key)
-                .then(|| {
-                    unit.members
-                        .iter()
-                        .position(|m| m.blob_id == e.declaration_blob_id)
-                })
-                .flatten();
-            assert!(
-                member.is_some() || language.lang() == "rust",
-                "only Rust publishes foreign exports"
-            );
+            let (blob, site, semantic_key, member) = match &e.target {
+                UnitExportTarget::Own {
+                    blob,
+                    site,
+                    semantic_key,
+                } => {
+                    site.assert_language(language.lang());
+                    semantic_key.assert_language(language.lang());
+                    let member = unit.members.iter().position(|m| m.blob_id == *blob);
+                    // Rust may report an unplaced declaration. Preserve its
+                    // existing fallible publication path; do not abort the
+                    // writer before the row contract can refuse that export.
+                    assert!(
+                        member.is_some() || language.lang() == "rust",
+                        "a non-Rust own export has a declaring member"
+                    );
+                    (Some(*blob), Some(*site), Some(*semantic_key), member)
+                }
+                UnitExportTarget::Foreign { .. } => {
+                    assert_eq!(
+                        language.lang(),
+                        "rust",
+                        "only Rust publishes foreign exports"
+                    );
+                    (None, None, None, None)
+                }
+            };
             serde_json::json!([
                 e.identity_id,
                 e.namespace,
@@ -2864,9 +4729,9 @@ fn write_summary_attempt(
                 e.origin,
                 e.alias_dependency_ordinal,
                 e.alias_identity_id,
-                e.declaration_blob_id,
-                e.declaration_site,
-                e.declaration_key,
+                blob,
+                site,
+                semantic_key,
                 member
             ])
         })
@@ -2929,12 +4794,21 @@ fn write_summary_attempt(
       SELECT ?1,j.value->>0,coalesce(j.value->>'$[2].Surface',(SELECT ids.surface_ordinal FROM main.surface_sets sets JOIN main.surface_ids ids ON ids.set_id=sets.set_id AND ids.id_space=?3 AND ids.dense_id=j.value->>'$[2].Dense' WHERE sets.blob_id=j.value->>1 AND sets.list_digest=?5)),j.value->>3,CASE WHEN j.value->>4 IS NULL THEN NULL ELSE coalesce(j.value->>'$[4].Surface',(SELECT ids.surface_ordinal FROM main.surface_sets sets JOIN main.surface_ids ids ON ids.set_id=sets.set_id AND ids.id_space=?4 AND ids.dense_id=j.value->>'$[4].Dense' WHERE sets.blob_id=j.value->>1 AND sets.list_digest=?5),-1) END,j.value->>5,j.value->>6
       FROM json_each(?2) j",
       params![summary_id,serde_json::to_string(&imports).expect("import rows serialize"),import_space,site_space,super::surface_relations::surface_list_digest(language.lang())])?;
-    let gaps: Vec<_> = outputs
-        .gaps
-        .iter()
-        .map(|g| serde_json::json!([g.kind, g.subject, g.detail]))
-        .collect();
-    tx.execute("INSERT INTO resolution_unit_summary_gaps SELECT ?1,value->>0,value->>1,jsonb(value->>2) FROM json_each(?2)",params![summary_id,serde_json::to_string(&gaps).expect("gaps serialize")])?;
+    let gaps = outputs.gaps.iter().map(|g| (g.kind, &g.subject, &g.detail));
+    super::for_each_json_array_batch_with_target(
+        tx,
+        "resolution_unit_summary_gaps",
+        "insert_resolution_unit_summary_gaps",
+        super::WRITER_JSON_ARRAY_BATCH_TARGET_BYTES,
+        gaps,
+        |batch| {
+            tx.execute(
+                "INSERT INTO resolution_unit_summary_gaps SELECT ?1,value->>0,value->>1,jsonb(value->>2) FROM json_each(?2)",
+                params![summary_id, batch],
+            )?;
+            Ok(true)
+        },
+    )?;
     let containers: Vec<_> = unit
         .containers
         .iter()
@@ -2978,12 +4852,17 @@ fn write_summary_attempt(
         hash.field("namespace", namespace.as_bytes());
         hash.field("target-kind", target_kind.as_bytes());
     }
-    if let Some(supplement) = language.output_supplement(tx, summary_id)? {
-        hash.field("language-child-rows:v1", &supplement);
-    }
-    let output_digest = hash.finish();
+    let PublicationDigests {
+        output: output_digest,
+        interface: interface_digest,
+    } = language.publication_digests(tx, summary_id, hash, budget)?;
+    // The non-optional 32-byte return type makes a missing interface impossible
+    // for a newly published summary. Old Rust NULLs remain historical only.
     // Every unit the derivation and the language rows read beyond the direct
     // dependencies is recorded now, so the identity is known.
+    // consumed_interface_digest stores the dependency language's consumption
+    // projection: every language publishes interface_digest; languages without
+    // a split define it as output_digest.
     let consumed = reader.consumed();
     let digest = summary_digest(lookup, &consumed);
     if let Some(existing) = find_summary(tx, &digest, summary_id)? {
@@ -3003,7 +4882,7 @@ fn write_summary_attempt(
                 let has = |kind| u8::from(c.kinds.contains(&kind));
                 serde_json::json!([
                     lower_hex_string(&c.unit_key),
-                    lower_hex_string(&c.output_digest),
+                    lower_hex_string(&c.interface_digest),
                     c.summary_id,
                     has(ReadKind::ReexportHop),
                     has(ReadKind::ModuleHop),
@@ -3061,11 +4940,13 @@ fn write_summary_attempt(
             ("member_count", &members),
             ("export_count", &exports),
             ("import_count", &imports),
+            ("consumed_count", &consumed.len()),
             ("output_digest", &output_digest.as_slice()),
+            ("interface_digest", &interface_digest.as_slice()),
             ("summary_digest", &digest.as_slice()),
         ],
     )?;
-    Ok(Attempt::Sealed(summary_id, output_digest))
+    Ok(Attempt::Sealed(summary_id, interface_digest))
 }
 
 #[cfg(test)]
@@ -3084,6 +4965,22 @@ mod reconciliation_report_tests {
     struct Fixture(Arc<Mutex<Vec<FixtureUnit>>>);
 
     impl UnitSummaryLanguage for Fixture {
+        fn uses_rust_feature_roster(&self) -> bool {
+            false
+        }
+        fn write_language_version(
+            &self,
+            conn: &Connection,
+            _: &WorkspaceSnapshotId,
+            _: &UnitInputs,
+            summary_id: i64,
+        ) -> Result<usize> {
+            // These graph-only fixture units have an empty, uncapped target walk.
+            Ok(conn.execute(
+                "INSERT OR REPLACE INTO rust_resolution_unit_summary_walk_state VALUES(?1,0,0,0)",
+                [summary_id],
+            )?)
+        }
         fn lang(&self) -> &'static str {
             "rust"
         }
@@ -3136,6 +5033,11 @@ mod reconciliation_report_tests {
             _: &mut ForeignReader<'_>,
         ) -> Result<UnitOutputs> {
             let surface = self.0.lock().unwrap()[unit.unit_id as usize - 1].surface;
+            if surface == u8::MAX {
+                return Err(StoreError::missing_required_source_facts(
+                    "fixture unavailable",
+                ));
+            }
             Ok(UnitOutputs {
                 exports: vec![],
                 imports: vec![],
@@ -3144,6 +5046,320 @@ mod reconciliation_report_tests {
                 public_surface_digest: Some([surface; 32]),
             })
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#11173: adding a Rust unit invalidates the current and later root route certificates"
+    )]
+    fn inserting_an_absent_unit_revokes_current_and_future_root_route_coverage() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let fixture = Fixture(Arc::new(Mutex::new(vec![FixtureUnit {
+            key: [1; 32],
+            input: 1,
+            surface: 1,
+        }])));
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: super::super::WorkspaceId("a".repeat(64)),
+            lang: "rust".into(),
+            generation: super::super::GenerationId::from_persisted(0),
+            revision: 2,
+        };
+        let mut conn = store.conn.lock().unwrap();
+        conn.execute_batch(
+            "INSERT INTO resolution_producer_epochs(lang,producer_epoch) VALUES('rust','fixture');
+             INSERT INTO workspace_revisions(workspace_id,lang,generation,revision)
+             SELECT replace(printf('%064d',0),'0','a'),'rust',0,column1 FROM (VALUES(1),(2),(3));",
+        )
+        .unwrap();
+        {
+            let _owner = super::super::sealed_families::Scope::new(
+                &conn,
+                super::super::sealed_families::Owner::UnitSummary,
+            );
+            conn.execute(
+                "INSERT INTO rust_placement_root_route_publications
+                 SELECT workspace_id,lang,generation,revision,0,zeroblob(32),zeroblob(32),0
+                 FROM workspace_revisions WHERE workspace_id=?1",
+                [snapshot.workspace_id.as_str()],
+            )
+            .unwrap();
+        }
+        initialize_staging(&conn).unwrap();
+        let cancel = CancellationToken::new();
+        let mut state = begin_staged_pass(
+            &conn,
+            &snapshot,
+            &fixture,
+            SummaryPassGate::default()
+                .acquire(&cancel)
+                .unwrap()
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+        publish_unit(
+            &mut conn,
+            &mut state.context(&snapshot, &fixture, &cancel),
+            1,
+        )
+        .unwrap();
+        let remaining: Vec<i64> = conn
+            .prepare(
+                "SELECT revision FROM rust_placement_root_route_publications ORDER BY revision",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(remaining, [1]);
+        assert!(
+            conn.prepare("SELECT 1 FROM resolution_unit_summary_versions WHERE valid_from=2")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        clear_pass(&conn, &fixture).unwrap();
+    }
+
+    #[test]
+    fn interface_cutoff_tracks_publication_settlement_and_withdrawal() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let fixture = Fixture(Arc::new(Mutex::new(vec![FixtureUnit {
+            key: [1; 32],
+            input: 1,
+            surface: 1,
+        }])));
+        store.conn.execute(|conn| conn.execute(
+            "INSERT INTO resolution_producer_epochs(lang, producer_epoch) VALUES('rust', 'fixture')", []
+        )).unwrap();
+        let mut snapshot = WorkspaceSnapshotId {
+            workspace_id: super::super::WorkspaceId("a".repeat(64)),
+            lang: "rust".into(),
+            generation: super::super::GenerationId::from_persisted(0),
+            revision: 1,
+        };
+        let mut conn = store.conn.lock().unwrap();
+        let cancel = CancellationToken::default();
+        initialize_staging(&conn).unwrap();
+        let mut state = begin_staged_pass(
+            &conn,
+            &snapshot,
+            &fixture,
+            SummaryPassGate::default()
+                .acquire(&CancellationToken::new())
+                .unwrap()
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+        publish_unit(
+            &mut conn,
+            &mut state.context(&snapshot, &fixture, &cancel),
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            interface_cutoff(&conn, &snapshot, &fixture, &[1; 32], None).unwrap(),
+            InterfaceCutoff::Changed
+        );
+        let previous = live_unit_interface(&conn, &snapshot, &fixture, &[1; 32])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            interface_cutoff(&conn, &snapshot, &fixture, &[1; 32], Some(&previous)).unwrap(),
+            InterfaceCutoff::Unchanged
+        );
+        clear_pass(&conn, &fixture).unwrap();
+
+        snapshot.revision += 1;
+        initialize_staging(&conn).unwrap();
+        let mut state = begin_staged_pass(
+            &conn,
+            &snapshot,
+            &fixture,
+            SummaryPassGate::default()
+                .acquire(&CancellationToken::new())
+                .unwrap()
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+        let decision =
+            interface_cutoff(&conn, &snapshot, &fixture, &[1; 32], Some(&previous)).unwrap();
+        assert_eq!(
+            decision,
+            InterfaceCutoff::Unknown,
+            "an old live row is not settled"
+        );
+        let mut consumer_derivations = 0;
+        match decision {
+            InterfaceCutoff::Unchanged => {}
+            InterfaceCutoff::Changed | InterfaceCutoff::Unknown => consumer_derivations += 1,
+        }
+        assert_eq!(consumer_derivations, 1);
+        // A body-only input edit republishes without moving the public output.
+        fixture.0.lock().unwrap()[0].input = 2;
+        publish_unit(
+            &mut conn,
+            &mut state.context(&snapshot, &fixture, &cancel),
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            interface_cutoff(&conn, &snapshot, &fixture, &[1; 32], Some(&previous)).unwrap(),
+            InterfaceCutoff::Unchanged
+        );
+        clear_pass(&conn, &fixture).unwrap();
+
+        snapshot.revision += 1;
+        fixture.0.lock().unwrap()[0] = FixtureUnit {
+            key: [1; 32],
+            input: 3,
+            surface: 2,
+        };
+        initialize_staging(&conn).unwrap();
+        let mut state = begin_staged_pass(
+            &conn,
+            &snapshot,
+            &fixture,
+            SummaryPassGate::default()
+                .acquire(&CancellationToken::new())
+                .unwrap()
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+        publish_unit(
+            &mut conn,
+            &mut state.context(&snapshot, &fixture, &cancel),
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            interface_cutoff(&conn, &snapshot, &fixture, &[1; 32], Some(&previous)).unwrap(),
+            InterfaceCutoff::Changed
+        );
+        let previous = live_unit_interface(&conn, &snapshot, &fixture, &[1; 32])
+            .unwrap()
+            .unwrap();
+        // A later wave republishes this carried unit in the same pass. A
+        // failed attempt must not retain settlement from its earlier publication.
+        state.invalidate_scheduled_units(&conn, &[1]).unwrap();
+        fixture.0.lock().unwrap()[0] = FixtureUnit {
+            key: [1; 32],
+            input: 4,
+            surface: u8::MAX,
+        };
+        publish_unit(
+            &mut conn,
+            &mut state.context(&snapshot, &fixture, &cancel),
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            interface_cutoff(&conn, &snapshot, &fixture, &[1; 32], Some(&previous)).unwrap(),
+            InterfaceCutoff::Unknown
+        );
+        close_unsettled(
+            &mut conn,
+            &snapshot,
+            state.fence,
+            &fixture,
+            &CancellationToken::new(),
+            &mut state.report,
+        )
+        .unwrap();
+        assert_eq!(
+            interface_cutoff(&conn, &snapshot, &fixture, &[1; 32], Some(&previous)).unwrap(),
+            InterfaceCutoff::Changed
+        );
+        clear_pass(&conn, &fixture).unwrap();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#11173: cleanup failure after commit must not replace a successful publication result"
+    )]
+    fn cleanup_failure_preserves_committed_publication_and_records_metric() {
+        use rusqlite::hooks::{AuthAction, Authorization};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let fixture = Fixture(Arc::new(Mutex::new(vec![FixtureUnit {
+            key: [1; 32],
+            input: 1,
+            surface: 1,
+        }])));
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: super::super::WorkspaceId("a".repeat(64)),
+            lang: "rust".into(),
+            generation: super::super::GenerationId::from_persisted(0),
+            revision: 1,
+        };
+        super::super::workspace_inputs::projection_incarnation_tests::ensure_fixture_revision(
+            &store, &snapshot,
+        );
+        let incarnation = store
+            .capture_workspace_projection_incarnation(&snapshot)
+            .unwrap();
+        let mut conn = store.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO resolution_producer_epochs(lang,producer_epoch) VALUES('rust','fixture')",
+            [],
+        )
+        .unwrap();
+        let cancellation = CancellationToken::default();
+        let guard = SummaryPassGate::default()
+            .acquire(&cancellation)
+            .unwrap()
+            .expect("a fresh token never cancels the wait")
+            .into();
+        let sealed = Arc::new(AtomicBool::new(false));
+        let observed = sealed.clone();
+        let before = super::super::rust_unit_summaries::staged::cleanup_failure_count(&conn);
+        let result = super::super::connection_authorizer::with_test_authorizer(
+            &mut conn,
+            move |context| match context.action {
+                AuthAction::Update {
+                    table_name: "resolution_unit_summaries",
+                    column_name: "publication_state",
+                } => {
+                    observed.store(true, Ordering::Relaxed);
+                    Authorization::Allow
+                }
+                AuthAction::Delete {
+                    table_name: "unit_summary_work",
+                } if observed.load(Ordering::Relaxed) => Authorization::Deny,
+                _ => Authorization::Allow,
+            },
+            |conn| {
+                reconcile(
+                    conn,
+                    &snapshot,
+                    incarnation,
+                    &fixture,
+                    &cancellation,
+                    &StatementCounter(None),
+                    guard,
+                )
+            },
+        )
+        .unwrap();
+        assert!(sealed.load(Ordering::Relaxed));
+        assert_eq!(result.report.added, vec![("rust".into(), [1; 32])]);
+        assert!(!result.report.cancelled);
+        assert!(
+            live_unit_interface(&conn, &snapshot, &fixture, &[1; 32])
+                .unwrap()
+                .is_some(),
+            "cleanup must not withdraw the committed answer"
+        );
+        assert_eq!(
+            super::super::rust_unit_summaries::staged::cleanup_failure_count(&conn),
+            before + 1
+        );
+        clear_pass(&conn, &fixture).unwrap();
     }
 
     #[test]
@@ -3164,6 +5380,7 @@ mod reconciliation_report_tests {
             revision: 1,
         };
         let run = |snapshot: &WorkspaceSnapshotId| {
+            super::consumed_set_tests::certify_no_selected_rust_units(&store, snapshot);
             store
                 .reconcile_unit_summaries(snapshot, fixture.clone(), &CancellationToken::default())
                 .unwrap()
@@ -3219,6 +5436,7 @@ mod reconciliation_report_tests {
 #[cfg(test)]
 mod consumed_set_tests {
     use super::*;
+    use brokk_bifrost_test_macros::hardwon;
     use std::sync::{Arc, Mutex};
 
     /// A unit with an input, a surface and the units its derivation reads
@@ -3238,23 +5456,49 @@ mod consumed_set_tests {
     }
 
     #[derive(Clone)]
-    struct Fixture(Arc<Mutex<Vec<Unit>>>, Arc<std::sync::atomic::AtomicI64>);
+    struct Fixture(
+        Arc<Mutex<Vec<Unit>>>,
+        Arc<std::sync::atomic::AtomicI64>,
+        &'static str,
+    );
 
     impl Fixture {
         fn new(units: Vec<Unit>) -> Self {
             Self(
                 Arc::new(Mutex::new(units)),
                 Arc::new(std::sync::atomic::AtomicI64::new(FIXPOINT_ROUNDS)),
+                "rust",
             )
         }
     }
 
     impl UnitSummaryLanguage for Fixture {
+        fn uses_rust_feature_roster(&self) -> bool {
+            false
+        }
+        fn write_language_version(
+            &self,
+            conn: &Connection,
+            _: &WorkspaceSnapshotId,
+            _: &UnitInputs,
+            summary_id: i64,
+        ) -> Result<usize> {
+            // These graph-only fixture units have an empty, uncapped target walk.
+            Ok(conn.execute(
+                "INSERT OR REPLACE INTO rust_resolution_unit_summary_walk_state VALUES(?1,0,0,0)",
+                [summary_id],
+            )?)
+        }
         fn lang(&self) -> &'static str {
-            "rust"
+            self.2
         }
         fn unit_kind(&self) -> &'static str {
-            "rust_crate"
+            match self.2 {
+                "go" => "go_package",
+                "python" => "python_environment",
+                "rust" => "rust_crate",
+                other => panic!("unsupported fixture language {other}"),
+            }
         }
         fn derivation_identity(&self) -> [u8; 32] {
             [1; 32]
@@ -3389,7 +5633,55 @@ mod consumed_set_tests {
         }
     }
 
+    /// Publish the discovery certificate Rust reconciliation requires: discovery
+    /// selected no units at this revision. The fixture units are graph-only, so
+    /// discovery owns none of them and they stay out of its roster, which the
+    /// derivation identity of these fixtures (not Rust's) keeps outside the
+    /// certificate's coverage check.
+    pub(super) fn certify_no_selected_rust_units(
+        store: &AnalyzerStore,
+        snapshot: &WorkspaceSnapshotId,
+    ) {
+        super::super::workspace_inputs::projection_incarnation_tests::ensure_fixture_revision(
+            store, snapshot,
+        );
+        let snapshot = snapshot.clone();
+        store
+            .conn
+            .execute_fixture(move |conn| {
+                conn.execute(
+                    "INSERT INTO rust_crate_reconciliations(workspace_id, generation, revision, derivation_identity)
+                     VALUES(?1, ?2, ?3, ?4)
+                     ON CONFLICT(workspace_id, generation) DO UPDATE SET revision=excluded.revision,
+                       derivation_identity=excluded.derivation_identity",
+                    params![
+                        snapshot.workspace_id.as_str(),
+                        snapshot.generation.get(),
+                        snapshot.revision,
+                        super::super::rust_unit_summaries::rust_unit_summary_derivation_identity().as_slice()
+                    ],
+                )?;
+                conn.execute(
+                    "INSERT OR REPLACE INTO rust_feature_discoveries(workspace_id, generation, input_digest, publication_revision)
+                     VALUES(?1, ?2, zeroblob(32), ?3)",
+                    params![snapshot.workspace_id.as_str(), snapshot.generation.get(), snapshot.revision],
+                )
+            })
+            .unwrap();
+    }
+
+    #[test]
+    #[hardwon("#14727: staged unit summary cannot publish into a recreated projection")]
+    fn unit_summary_publication_rejects_recreated_projection() {
+        let store = open_store();
+        let fixture = Fixture::new(vec![producer(1, 1)]);
+        super::super::workspace_inputs::projection_incarnation_tests::assert_stale_staged_unit_summary(
+            &store, &snapshot(1), fixture,
+        );
+    }
+
     fn run(store: &AnalyzerStore, fixture: &Fixture, revision: i64) -> UnitSummaryReconciliation {
+        certify_no_selected_rust_units(store, &snapshot(revision));
         store
             .reconcile_unit_summaries(
                 &snapshot(revision),
@@ -3397,6 +5689,130 @@ mod consumed_set_tests {
                 &CancellationToken::default(),
             )
             .unwrap()
+    }
+
+    #[test]
+    #[hardwon("#13454: whole-unit gaps JSON multiplied publication transport memory")]
+    fn bounded_summary_gap_publication_preserves_rows_and_rolls_back_late_failure() {
+        use super::super::{
+            WRITER_JSON_ARRAY_BATCH_TARGET_BYTES as TARGET, observe_json_publication_batches,
+        };
+        use brokk_bifrost_core::analyzer::store_error::StoreErrorKind;
+        use rusqlite::limits::Limit;
+
+        open_store().conn.execute(|conn| {
+            let fixture = Fixture::new(vec![producer(1, 1)]);
+            let snapshot = snapshot(1);
+            let unit = fixture.inputs(conn, &snapshot, 1).unwrap();
+            let mut outputs = fixture.derive(
+                conn,
+                &snapshot,
+                &unit,
+                &[],
+                "fixture",
+                &mut ForeignReader::new(conn, &snapshot, &fixture, "fixture", 1, &[]),
+            ).unwrap();
+            let detail = serde_json::to_string(&"quotes\" and slashes\\ and unicode \u{00e9}".repeat(38_000)).unwrap();
+            let large = serde_json::to_string(&"x".repeat(TARGET)).unwrap();
+            let sizes = Arc::new(Mutex::new(Vec::new()));
+            let captured = Arc::clone(&sizes);
+            let _trace = observe_json_publication_batches(
+                conn,
+                "INSERT INTO resolution_unit_summary_gaps SELECT",
+                move |bytes| captured.lock().unwrap().push(bytes),
+            );
+            let publish = |lookup, outputs: &UnitOutputs, rows_written: &mut usize| {
+                let mut reader = ForeignReader::new(conn, &snapshot, &fixture, "fixture", 1, &[]);
+                write_summary(
+                    conn, &fixture, &snapshot, "fixture", &[lookup; 32], &unit, &[], &[],
+                    &mut reader, outputs, &[0; 32], rows_written, None,
+                )
+            };
+            let mut rows_written = 0;
+            assert!(matches!(publish(1, &outputs, &mut rows_written).unwrap(), Written::Summary(..)));
+            assert!(sizes.lock().unwrap().is_empty());
+
+            outputs.gaps = (0..8)
+                .map(|i| UnitGap {
+                    kind: "gap",
+                    subject: format!("subject{i}"),
+                    detail: detail.clone(),
+                })
+                .collect();
+            outputs.gaps.extend([
+                UnitGap {
+                    kind: "gap",
+                    subject: "large".into(),
+                    detail: large,
+                },
+                UnitGap {
+                    kind: "gap",
+                    subject: "tail".into(),
+                    detail,
+                },
+            ]);
+
+            let old_values: Vec<_> = outputs.gaps.iter().map(|gap| {
+                serde_json::json!([gap.kind, gap.subject, gap.detail])
+            }).collect();
+            let whole = serde_json::to_string(&old_values).unwrap();
+            let expected_sizes: Vec<_> = [
+                &old_values[..2], &old_values[2..4], &old_values[4..6], &old_values[6..8],
+                &old_values[8..9], &old_values[9..],
+            ].into_iter().map(|chunk| serde_json::to_string(chunk).unwrap().len()).collect();
+            assert!(expected_sizes[..4].iter().all(|&bytes| bytes <= TARGET));
+            assert!(serde_json::to_string(&old_values[..3]).unwrap().len() > TARGET);
+            assert!(expected_sizes[4] > TARGET);
+
+            conn.execute_batch(
+                "CREATE TEMP TABLE single(summary_id INTEGER, kind TEXT, subject TEXT, detail BLOB);
+                 CREATE TEMP TABLE gap_order(subject TEXT);
+                 CREATE TEMP TRIGGER record_gap_order AFTER INSERT ON main.resolution_unit_summary_gaps
+                 BEGIN INSERT INTO gap_order VALUES(NEW.subject); END;",
+            ).unwrap();
+            let Written::Summary(summary_id, _) = publish(2, &outputs, &mut rows_written).unwrap() else {
+                panic!("fresh summary");
+            };
+            assert_eq!(*sizes.lock().unwrap(), expected_sizes);
+            conn.execute(
+                "INSERT INTO single SELECT ?1,value->>0,value->>1,jsonb(value->>2) FROM json_each(?2)",
+                params![summary_id, whole],
+            ).unwrap();
+            let count = |sql| conn.query_row(sql, [], |row| row.get::<_, usize>(0)).unwrap();
+            assert_eq!(count("SELECT count(*) FROM resolution_unit_summary_gaps"), 10);
+            assert_eq!(count(
+                "SELECT count(*) FROM (
+                    SELECT * FROM single EXCEPT SELECT * FROM resolution_unit_summary_gaps
+                 )"
+            ), 0, "raw JSONB, owners and values must agree");
+            assert_eq!(count(
+                "SELECT count(*) FROM (
+                    SELECT rowid,subject FROM single EXCEPT SELECT rowid,subject FROM gap_order
+                 )"
+            ), 0, "gap insertion order must agree");
+
+            // With two full chunks already executed, a singleton that exceeds
+            // SQLite's hard limit must undo all writes in this summary attempt.
+            outputs.gaps.truncate(6);
+            outputs.gaps.push(UnitGap {
+                kind: "gap",
+                subject: "oversize".into(),
+                detail: serde_json::to_string(&"z".repeat(TARGET + 1024 * 1024)).unwrap(),
+            });
+            conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, TARGET as i32).unwrap();
+            sizes.lock().unwrap().clear();
+            let rows_before = rows_written;
+            let error = publish(3, &outputs, &mut rows_written).err().expect("oversize item must fail");
+            assert_eq!(error.kind(), StoreErrorKind::ValueTooLarge);
+            let message = error.to_string();
+            assert!(message.contains("table: resolution_unit_summary_gaps, statement: insert_resolution_unit_summary_gaps, bound bytes: "), "{message}");
+            assert_eq!(*sizes.lock().unwrap(), expected_sizes[..2]);
+            assert_eq!(rows_written, rows_before);
+            assert_eq!(count("SELECT count(*) FROM resolution_unit_summaries"), 2);
+            assert_eq!(count("SELECT count(*) FROM resolution_unit_summary_gaps"), 10);
+            assert_eq!(count("SELECT count(*) FROM gap_order"), 10);
+            assert!(conn.is_autocommit(), "the failed attempt closed its savepoint");
+        });
     }
 
     /// The summary id the unit's open version row points at.
@@ -3414,13 +5830,54 @@ mod consumed_set_tests {
             .unwrap()
     }
 
+    #[test]
+    #[hardwon("#11173: reused summaries dropped new topology witness reads")]
+    fn cached_consumed_rows_cover_witness_keys_digests_and_kinds() {
+        let store = open_store();
+        let mut consumer = producer(2, 1);
+        consumer.consumes.push(1);
+        consumer.closure_peeks.push([1; 32]);
+        let fixture = Fixture::new(vec![producer(1, 1), consumer]);
+        let report = run(&store, &fixture, 1);
+        assert!(report.failed.is_empty(), "{report:?}");
+        let summary_id = live_id(&store, 2);
+        let producer_id = live_id(&store, 1);
+        let output: [u8; 32] = output_of(&store, producer_id).try_into().unwrap();
+        store
+            .conn
+            .execute(move |conn| -> Result<()> {
+                let read = ConsumedUnit {
+                    unit_key: [1; 32],
+                    interface_digest: output,
+                    summary_id: Some(producer_id),
+                    kinds: std::collections::BTreeSet::from([ReadKind::ClosureBindings]),
+                };
+                assert!(consumed_reads_cover(
+                    conn,
+                    summary_id,
+                    std::slice::from_ref(&read)
+                )?);
+                let mut unknown = read.clone();
+                unknown.unit_key = [3; 32];
+                assert!(!consumed_reads_cover(conn, summary_id, &[unknown])?);
+                let mut moved = read.clone();
+                moved.interface_digest[0] ^= 1;
+                assert!(!consumed_reads_cover(conn, summary_id, &[moved])?);
+                let mut new_kind = read;
+                new_kind.kinds.insert(ReadKind::TraitEndpoint);
+                assert!(!consumed_reads_cover(conn, summary_id, &[new_kind])?);
+                Ok(())
+            })
+            .unwrap();
+    }
+
     /// (consumed unit key byte, consumed output digest) rows of one summary.
     fn consumed_rows(store: &AnalyzerStore, summary_id: i64) -> Vec<(u8, Vec<u8>)> {
         store
             .conn
             .execute(move |conn| {
                 conn.prepare(
-                    "SELECT consumed_unit_key, consumed_output_digest
+                    "SELECT consumed_unit_key, consumed_interface_digest
                      FROM resolution_unit_summary_consumed_units
                      WHERE summary_id = ?1 ORDER BY consumed_unit_key",
                 )?
@@ -3435,7 +5892,11 @@ mod consumed_set_tests {
     fn output_of(store: &AnalyzerStore, summary_id: i64) -> Vec<u8> {
         store
             .conn
-            .execute(move |conn| summary_output(conn, summary_id).map_err(|e| e.to_string()))
+            .execute(move |conn| {
+                summary_digests(conn, summary_id)
+                    .map(|(output, _)| output)
+                    .map_err(|e| e.to_string())
+            })
             .unwrap()
     }
 
@@ -3541,7 +6002,7 @@ mod consumed_set_tests {
         let lookup: [u8; 32] = lookup.try_into().unwrap();
         let unit = |key: u8, digest: u8| ConsumedUnit {
             unit_key: [key; 32],
-            output_digest: [digest; 32],
+            interface_digest: [digest; 32],
             summary_id: None,
             kinds: Default::default(),
         };
@@ -3568,12 +6029,186 @@ mod consumed_set_tests {
             .execute(|conn| {
                 let _fixture = super::super::sealed_families::Fixture::new(conn);
                 conn.execute_batch(
-                    "UPDATE resolution_unit_summaries SET summary_digest = lookup_digest",
+                    "UPDATE resolution_unit_summaries SET summary_digest = lookup_digest;
+                     INSERT INTO rust_resolution_unit_summary_walk_state
+                       SELECT summary_id,0,0,0 FROM resolution_unit_summaries",
                 )
             })
             .unwrap();
         let again = run(&store, &fixture, 2);
         assert_eq!((again.unchanged, again.derived), (1, 0), "{again:?}");
+    }
+
+    #[test]
+    #[hardwon("#14092: a summary with lost consumed rows was reused unverified")]
+    fn populated_non_rust_upgrade_refuses_unknown_consumed_counts() {
+        for lang in ["go", "python"] {
+            let directory = tempfile::tempdir().unwrap();
+            let database = directory.path().join("cache.sqlite3");
+            let store = AnalyzerStore::open_persistent(&database).unwrap();
+            let mut consumer = producer(2, 1);
+            consumer.consumes = vec![1];
+            let mut fixture = Fixture::new(vec![producer(1, 1), consumer]);
+            fixture.2 = lang;
+            store.conn.execute(move |conn| {
+                conn.execute(
+                    "INSERT INTO resolution_producer_epochs(lang,producer_epoch) VALUES(?1,'fixture')",
+                    [lang],
+                ).unwrap();
+            });
+            let reconcile = |store: &AnalyzerStore, revision| {
+                let mut selected = snapshot(revision);
+                selected.lang = lang.into();
+                super::super::workspace_inputs::projection_incarnation_tests::ensure_fixture_revision(store, &selected);
+                store
+                    .reconcile_unit_summaries(
+                        &selected,
+                        fixture.clone(),
+                        &CancellationToken::default(),
+                    )
+                    .unwrap()
+            };
+            assert_eq!(reconcile(&store, 1).derived, 2);
+            let before = [live_id(&store, 1), live_id(&store, 2)];
+            let identities = store.conn.execute(move |conn| {
+                before.map(|id| conn.query_row(
+                    "SELECT summary_digest,output_digest,interface_digest FROM resolution_unit_summaries WHERE summary_id=?1",
+                    [id], |row| Ok((row.get::<_,Vec<u8>>(0)?,row.get::<_,Vec<u8>>(1)?,row.get::<_,Vec<u8>>(2)?)),
+                ).unwrap())
+            });
+            drop(store);
+            let mut conn = Connection::open(&database).unwrap();
+            let previous = brokk_bifrost_core::cache_db::test_pre_reloadable_frontier_evidence_migration_version();
+            brokk_bifrost_core::cache_db::test_rewind_schema_to_migration(&mut conn, previous);
+            brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+            let unknown: usize = conn
+                .query_row(
+                    "SELECT count(*) FROM resolution_unit_summaries WHERE consumed_count IS NULL",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(unknown, 2, "upgrade must not invent a consumed count");
+            let sql = concat!(
+                "SELECT count(*) FROM resolution_unit_summaries candidate WHERE ",
+                summary_intact!()
+            );
+            assert_eq!(
+                conn.query_row(sql, [], |row| row.get::<_, usize>(0))
+                    .unwrap(),
+                0
+            );
+            drop(conn);
+            let store = AnalyzerStore::open_persistent(&database).unwrap();
+            let upgraded = reconcile(&store, 2);
+            assert_eq!(
+                upgraded.derived, 2,
+                "{lang}: unknown requires full derive: {upgraded:?}"
+            );
+            let after = [live_id(&store, 1), live_id(&store, 2)];
+            store.conn.execute(move |conn| {
+                let actual = after.map(|id| conn.query_row(
+                    "SELECT summary_digest,output_digest,interface_digest FROM resolution_unit_summaries WHERE summary_id=?1",
+                    [id], |row| Ok((row.get::<_,Vec<u8>>(0)?,row.get::<_,Vec<u8>>(1)?,row.get::<_,Vec<u8>>(2)?)),
+                ).unwrap());
+                assert_eq!(actual, identities, "upgrade changes no identity or logical output");
+                let counts: Vec<(i64,i64)> = conn.prepare(
+                    "SELECT consumed_count,(SELECT count(*) FROM resolution_unit_summary_consumed_units consumed
+                      WHERE consumed.summary_id=candidate.summary_id) FROM resolution_unit_summaries candidate",
+                ).unwrap().query_map([], |row| Ok((row.get(0)?,row.get(1)?))).unwrap()
+                    .collect::<rusqlite::Result<_>>().unwrap();
+                assert_eq!(counts, vec![(0,0),(1,1)]);
+            });
+            assert_eq!(
+                reconcile(&store, 3).derived,
+                0,
+                "the upgrade cost is paid once"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#14092: a summary with lost consumed rows was reused unverified")]
+    fn lost_consumed_rows_require_derivation_and_preserve_identity() {
+        let store = open_store();
+        let mut consumer = producer(2, 1);
+        consumer.consumes = vec![1];
+        let fixture = Fixture::new(vec![producer(1, 1), consumer]);
+        assert_eq!(run(&store, &fixture, 1).derived, 2);
+        let before = live_id(&store, 2);
+        store.conn.execute(move |conn| {
+            let _fixture = super::super::sealed_families::Fixture::new(conn);
+            assert_eq!(
+                conn.execute(
+                    "DELETE FROM resolution_unit_summary_consumed_units WHERE summary_id=?1",
+                    [before]
+                )
+                .unwrap(),
+                1
+            );
+            let sql = concat!(
+                "SELECT ",
+                summary_intact!(),
+                " FROM resolution_unit_summaries candidate WHERE summary_id=?1"
+            );
+            assert!(
+                !conn
+                    .query_row(sql, [before], |row| row.get::<_, bool>(0))
+                    .unwrap()
+            );
+        });
+        assert_eq!(run(&store, &fixture, 2).derived, 1);
+        assert_eq!(
+            live_id(&store, 2),
+            before,
+            "repair does not change content identity"
+        );
+        assert_eq!(consumed_rows(&store, before).len(), 1);
+    }
+
+    #[test]
+    #[hardwon("#14092: interrupted publication must not seal a count without its consumed rows")]
+    fn interrupted_consumed_count_seal_rolls_back_with_its_rows() {
+        let store = open_store();
+        let fixture = Fixture::new(vec![producer(1, 1)]);
+        run(&store, &fixture, 1);
+        let mut consumer = producer(2, 1);
+        consumer.consumes = vec![1];
+        fixture.0.lock().unwrap().push(consumer);
+        // Match the real 32-byte consumer key, without any text-key convention.
+        store.conn.execute(|conn| {
+            conn.execute_batch(&format!(
+                "CREATE TEMP TRIGGER interrupt_consumed_seal
+                AFTER UPDATE OF publication_state ON main.resolution_unit_summaries
+                WHEN NEW.publication_state='complete' AND NEW.unit_key=x'{}'
+                BEGIN SELECT RAISE(ABORT,'interrupted consumed seal'); END;",
+                lower_hex_string(&[2; 32])
+            ))
+            .unwrap();
+        });
+        certify_no_selected_rust_units(&store, &snapshot(2));
+        assert!(
+            store
+                .reconcile_unit_summaries(
+                    &snapshot(2),
+                    fixture.clone(),
+                    &CancellationToken::default()
+                )
+                .is_err()
+        );
+        store.conn.execute(|conn| {
+            let bad: i64 = conn.query_row(
+                "SELECT count(*) FROM resolution_unit_summaries candidate
+                 WHERE publication_state='complete' AND (consumed_count IS NULL OR consumed_count<>(
+                   SELECT count(*) FROM resolution_unit_summary_consumed_units consumed WHERE consumed.summary_id=candidate.summary_id))",
+                [], |row| row.get(0),
+            ).unwrap();
+            assert_eq!(bad, 0, "no interrupted count can read as intact");
+            assert_eq!(conn.query_row("SELECT count(*) FROM resolution_unit_summaries WHERE unit_key=?1",
+                [[2;32].as_slice()], |row| row.get::<_,i64>(0)).unwrap(), 0);
+            conn.execute_batch("DROP TRIGGER temp.interrupt_consumed_seal;").unwrap();
+        });
+        assert_eq!(run(&store, &fixture, 3).derived, 1);
     }
 
     /// Validation cost in SQLite VM steps for a consumer of `n` units with
@@ -3621,8 +6256,8 @@ mod consumed_set_tests {
                         .chain([0; 29])
                         .collect::<Vec<u8>>();
                     conn.execute(
-                        "INSERT INTO resolution_unit_summaries(lang,unit_kind,unit_key,summary_digest,lookup_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state)
-                         VALUES('rust','rust_crate',?1,?2,?3,'fixture',x'0101010101010101010101010101010101010101010101010101010101010101',1,?2,'complete')",
+                        "INSERT INTO resolution_unit_summaries(lang,unit_kind,unit_key,summary_digest,lookup_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state,consumed_count)
+                         VALUES('rust','rust_crate',?1,?2,?3,'fixture',x'0101010101010101010101010101010101010101010101010101010101010101',1,?2,'complete',1)",
                         rusqlite::params![[200u8; 32].as_slice(), digest, stale],
                     )?;
                     // Each recorded the first consumed unit at a stale output.
@@ -3721,8 +6356,14 @@ mod consumed_set_tests {
             (open_32 - open_8) * 7,
             "{measured:?}"
         );
-        // The seek does not read the recorded set at all.
-        assert!(seek_1 == seek_8 && seek_8 == seek_32, "{measured:?}");
+        // Candidate intactness checks the sealed consumed cardinality too.
+        // That count scales with this candidate's owned set, never history.
+        assert_eq!(
+            (seek_8 - seek_1) * 24,
+            (seek_32 - seek_8) * 7,
+            "{measured:?}"
+        );
+        assert!(seek_32 > seek_8 && seek_8 > seek_1, "{measured:?}");
         assert!(open_32 > open_8 && open_8 > open_1, "{measured:?}");
     }
 
@@ -3753,7 +6394,770 @@ mod consumed_set_tests {
     }
 
     #[test]
-    fn externally_scheduled_publications_match_the_driver_after_retry() {
+    #[hardwon("#13317: a dependent consumed an unsettled carried dependency and re-derived")]
+    fn transitive_readers_wait_for_pending_topology_without_requesting_their_own() {
+        let store = open_store();
+        let mut b = producer(2, 1);
+        b.consumes.push(1);
+        let mut c = producer(3, 1);
+        c.consumes.push(2);
+        let fixture = Fixture::new(vec![producer(1, 1), b, c]);
+        assert_eq!(run(&store, &fixture, 1).derived, 3);
+        let ids = [live_id(&store, 1), live_id(&store, 2), live_id(&store, 3)];
+        let mut conn = store.conn.lock().unwrap();
+        {
+            let _fixture = super::super::sealed_families::Fixture::new(&conn);
+            conn.execute(
+                "UPDATE resolution_unit_summaries SET consumed_count=NULL WHERE summary_id=?1",
+                [ids[0]],
+            )
+            .unwrap();
+            // Keep the walk recipe valid while leaving the consumed count unknown.
+            conn.execute(
+                "INSERT INTO rust_resolution_unit_summary_walk_state VALUES(?1,0,0,0)",
+                [ids[0]],
+            )
+            .unwrap();
+        }
+        initialize_staging(&conn).unwrap();
+        let snapshot = snapshot(2);
+        let cancellation = CancellationToken::new();
+        let mut state = begin_staged_pass(
+            &conn,
+            &snapshot,
+            &fixture,
+            Arc::new(
+                store
+                    .summary_pass_gate
+                    .acquire(&cancellation)
+                    .unwrap()
+                    .unwrap(),
+            ),
+        )
+        .unwrap();
+        // The shared publisher has selected topology handles, but no fresh
+        // topology witnesses. A's unknown consumed count requires its owner.
+        super::super::rust_unit_summaries::prepare_feature_stage(&conn, None).unwrap();
+        for id in 1..=3_i64 {
+            conn.execute(
+                "INSERT INTO temp.rust_unit_summary_units(unit_id,topology_id,crate_key,label)
+                VALUES(?1,?1,?2,?3)",
+                params![id, [id as u8; 32].as_slice(), format!("unit-{id}")],
+            )
+            .unwrap();
+        }
+        for id in 1..=3 {
+            publish_unit(
+                &mut conn,
+                &mut state.context(&snapshot, &fixture, &cancellation),
+                id,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            state.needs_topology,
+            std::collections::BTreeSet::from([[1; 32]]),
+            "B and transitive C must stay carried while A awaits its topology owner"
+        );
+        assert_eq!(state.report.derived, 0);
+        let pending: Vec<i64> = conn
+            .prepare(
+                "SELECT unit_id FROM temp.rust_unit_summary_units WHERE pending=1 ORDER BY unit_id",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(pending, vec![1]);
+        let still_live: Vec<i64> = conn
+            .prepare(
+                "SELECT summary_id FROM resolution_unit_summary_versions
+            WHERE valid_until IS NULL ORDER BY unit_key",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(still_live, ids);
+        clear_pass(&conn, &fixture).unwrap();
+    }
+
+    #[test]
+    #[hardwon(
+        "#11173: a fresh token in the topology owner's retry fixpoint ignored caller cancellation"
+    )]
+    fn topology_retry_reports_cancellation_without_closing_unsettled_units() {
+        let store = open_store();
+        let fixture = Fixture::new(vec![producer(1, 1), producer(2, 1)]);
+        let mut conn = store.conn.lock().unwrap();
+        let snapshot = snapshot(1);
+        initialize_staging(&conn).unwrap();
+        let mut state = begin_staged_pass(
+            &conn,
+            &snapshot,
+            &fixture,
+            Arc::new(
+                store
+                    .summary_pass_gate
+                    .acquire(&CancellationToken::new())
+                    .unwrap()
+                    .expect("a fresh token never cancels the wait"),
+            ),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO temp.unit_summary_fixpoint(round, unit_id) VALUES(1,1),(1,2)",
+            [],
+        )
+        .unwrap();
+        let cancellation = CancellationToken::cancel_after_checks_for_test(2);
+        assert!(!cancellation.is_cancelled(), "topology owner's outer check");
+        state
+            .retry_unsettled(
+                &mut conn,
+                &snapshot,
+                &fixture,
+                &StatementCounter(None),
+                &cancellation,
+            )
+            .unwrap();
+        assert!(cancellation.cancel_after_checks_tripped_for_test());
+        assert!(state.report.cancelled, "{:?}", state.report);
+        assert_eq!(state.report.rederived, 0);
+        let unsettled: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM temp.unit_summary_order WHERE unit_key IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unsettled, 2);
+        let versions: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM resolution_unit_summary_versions",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            versions, 0,
+            "cancelled retry must not close or publish a version"
+        );
+    }
+
+    #[test]
+    fn rust_summary_pass_holds_its_lease_during_discovery_publication_and_cleanup() {
+        use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+
+        let store = open_store();
+        let snapshot = snapshot(1);
+        let workspace = snapshot.workspace_id.as_str().to_owned();
+        let gate = Arc::clone(&store.summary_pass_gate.lock);
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let results = Arc::clone(&observed);
+        let _listener = store.conn.execute_fixture(move |conn| {
+            conn.execute(
+                "INSERT INTO analysis_epochs(lang,epoch) VALUES('rust','fixture')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO workspace_revisions(workspace_id,lang,generation,revision)
+                 VALUES(?1,'rust',0,1)",
+                [&workspace],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO workspace_heads VALUES(?1,'rust',0,1)",
+                [&workspace],
+            )
+            .unwrap();
+            attach_listener(
+                conn,
+                Arc::new(move |event| {
+                    let ListenerEvent::Statement { sql: Some(sql), .. } = event else {
+                        return;
+                    };
+                    let sql = sql.trim_start();
+                    let phase = if sql.starts_with(
+                        "SELECT json_group_array(json_array(hex(unit_key),hex(projection_digest)",
+                    ) {
+                        "discovery publication"
+                    } else if sql.starts_with("DELETE FROM temp.unit_summary_order") {
+                        "summary cleanup"
+                    } else {
+                        return;
+                    };
+                    results
+                        .lock()
+                        .unwrap()
+                        .push((phase, *gate.0.lock().unwrap()));
+                }),
+            )
+        });
+
+        store.reconcile_rust_crates(&snapshot).unwrap();
+        let observed = observed.lock().unwrap();
+        assert!(
+            observed.ends_with(&[("discovery publication", true), ("summary cleanup", true)]),
+            "{observed:?}"
+        );
+        assert!(!*store.summary_pass_gate.lock.0.lock().unwrap());
+    }
+
+    #[test]
+    #[hardwon(
+        "#14219: finish_pass retired unsettled Rust summary versions when cancellation fired with no fixpoint work queued"
+    )]
+    fn finish_pass_checks_cancellation_before_retiring_when_language_preserves_versions() {
+        struct PreserveOnCancel(Fixture);
+        impl UnitSummaryLanguage for PreserveOnCancel {
+            fn lang(&self) -> &'static str {
+                self.0.lang()
+            }
+            fn unit_kind(&self) -> &'static str {
+                self.0.unit_kind()
+            }
+            fn derivation_identity(&self) -> [u8; 32] {
+                self.0.derivation_identity()
+            }
+            fn retire_unsettled_on_cancel(&self) -> bool {
+                false
+            }
+            fn stage(&self, conn: &Connection, snapshot: &WorkspaceSnapshotId) -> Result<()> {
+                self.0.stage(conn, snapshot)
+            }
+            fn inputs(
+                &self,
+                conn: &Connection,
+                snapshot: &WorkspaceSnapshotId,
+                unit_id: i64,
+            ) -> Result<UnitInputs> {
+                self.0.inputs(conn, snapshot, unit_id)
+            }
+            fn derive(
+                &self,
+                conn: &Connection,
+                snapshot: &WorkspaceSnapshotId,
+                unit: &UnitInputs,
+                dependencies: &[ConsumedDependency],
+                producer_epoch: &str,
+                reader: &mut ForeignReader<'_>,
+            ) -> Result<UnitOutputs> {
+                self.0
+                    .derive(conn, snapshot, unit, dependencies, producer_epoch, reader)
+            }
+        }
+
+        let store = open_store();
+        let fixture = Fixture::new(vec![producer(1, 1), producer(2, 1)]);
+        let initial = run(&store, &fixture, 1);
+        assert!(
+            !initial.cancelled && initial.failed.is_empty(),
+            "{initial:?}"
+        );
+
+        let preserving = PreserveOnCancel(fixture.clone());
+        let snap2 = snapshot(2);
+        // Test all three cancellation windows around close_unsettled:
+        // 1: before entering close_unsettled;
+        // 2: after acquiring the IMMEDIATE write transaction;
+        // 3: after running the withdrawal/close statements, right before tx.commit().
+        for checks in [1, 2, 3] {
+            let guard = Arc::new(
+                store
+                    .summary_pass_gate
+                    .acquire(&CancellationToken::new())
+                    .unwrap()
+                    .expect("fresh gate"),
+            );
+            let mut conn = store.conn.lock().unwrap();
+            initialize_staging(&conn).unwrap();
+            let mut state = begin_staged_pass(&conn, &snap2, &preserving, guard).unwrap();
+            let cancellation = CancellationToken::cancel_after_checks_for_test(checks);
+            let report = finish_pass(
+                &mut conn,
+                &mut state,
+                &snap2,
+                &preserving,
+                &cancellation,
+                &StatementCounter(None),
+            )
+            .unwrap();
+            clear_pass(&conn, &preserving).unwrap();
+            assert!(
+                cancellation.cancel_after_checks_tripped_for_test(),
+                "checks={checks} must trip cancellation"
+            );
+            assert!(report.cancelled, "checks={checks}: {report:?}");
+            assert_eq!(report.closed_versions, 0, "checks={checks}: {report:?}");
+            let open: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM resolution_unit_summary_versions WHERE valid_until IS NULL",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                open, 2,
+                "checks={checks}: cancelled finish_pass must roll back and leave open summary versions live"
+            );
+        }
+    }
+
+    fn persisted_summary_rows(
+        store: &AnalyzerStore,
+    ) -> Vec<(String, Vec<Vec<rusqlite::types::Value>>)> {
+        store.conn.execute(|conn| -> rusqlite::Result<_> {
+            let tables = conn.prepare(
+                "SELECT name FROM sqlite_schema WHERE type='table'
+                 AND (name='resolution_unit_summaries' OR name GLOB '*unit_summary*') ORDER BY name",
+            )?.query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            tables.into_iter().map(|table| {
+                let columns = conn.prepare(&format!("SELECT * FROM {table}"))?.column_count();
+                let order = (1..=columns).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+                let rows = conn.prepare(&format!("SELECT * FROM {table} ORDER BY {order}"))?
+                    .query_map([], |row| (0..columns).map(|i| row.get::<_, rusqlite::types::Value>(i))
+                        .collect::<rusqlite::Result<Vec<_>>>())?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok((table, rows))
+            }).collect::<rusqlite::Result<Vec<_>>>()
+        }).unwrap()
+    }
+
+    fn spawn_summary_child(
+        path: &std::path::Path,
+        marker: &std::path::Path,
+        test: &str,
+    ) -> std::process::Child {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("BIFROST_SUMMARY_CHILD_DB", path)
+            .env("BIFROST_SUMMARY_CHILD_WAIT", marker)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn wait_for_summary_child(child: &mut std::process::Child, marker: &std::path::Path) -> bool {
+        let started = Instant::now();
+        loop {
+            if marker.exists() {
+                return true;
+            }
+            if child.try_wait().unwrap().is_some() {
+                return false;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "child never waited or finished"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn run_summary_child(path: std::path::PathBuf, fixture: &Fixture, revision: i64) {
+        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let marker = std::env::var_os("BIFROST_SUMMARY_CHILD_WAIT").unwrap();
+        let cancellation = CancellationToken::new();
+        let observed = cancellation.clone();
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = finished.clone();
+        let monitor = std::thread::spawn(move || {
+            let started = Instant::now();
+            loop {
+                if observed
+                    .phase()
+                    .is_some_and(|phase| phase.contains(".summary-pass.lock"))
+                {
+                    std::fs::write(marker, b"waiting").unwrap();
+                    return;
+                }
+                if done.load(Ordering::Acquire) {
+                    return;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(10),
+                    "child pass never waited or finished"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let result =
+            store.reconcile_unit_summaries(&snapshot(revision), fixture.clone(), &cancellation);
+        finished.store(true, Ordering::Release);
+        monitor.join().unwrap();
+        let report = result.unwrap();
+        assert!(!report.cancelled && report.failed.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    #[hardwon("#14219: independent processes must retain summary pass leases between writer jobs")]
+    fn cross_process_summary_passes_match_fresh() {
+        let fixture = Fixture::new(vec![
+            Unit {
+                peeks: vec![[1; 32]],
+                ..producer(2, 1)
+            },
+            producer(1, 1),
+        ]);
+        if let Some(path) = std::env::var_os("BIFROST_SUMMARY_CHILD_DB") {
+            run_summary_child(path.into(), &fixture, 1);
+            return;
+        }
+        let fresh = open_store();
+        run(&fresh, &fixture, 1);
+        // Compare the same two requests on a fresh store, including unbound
+        // historical headers left by a later re-derivation.
+        run(&fresh, &fixture, 1);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("analyzer.db");
+        let marker = directory.path().join("waiting");
+        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        store.conn.execute_fixture(|conn| conn.execute("INSERT INTO resolution_producer_epochs(lang, producer_epoch) VALUES('rust', 'fixture')", [])).unwrap();
+        certify_no_selected_rust_units(&store, &snapshot(1));
+        let guard = Arc::new(
+            store
+                .summary_pass_gate
+                .acquire(&CancellationToken::new())
+                .unwrap()
+                .unwrap(),
+        );
+        let initial = fixture.clone();
+        let mut state = store
+            .conn
+            .execute(move |conn| -> Result<_> {
+                initialize_staging(conn)?;
+                let snapshot = snapshot(1);
+                let mut state = begin_staged_pass(conn, &snapshot, &initial, guard)?;
+                publish_unit(
+                    conn,
+                    &mut state.context(&snapshot, &initial, &CancellationToken::new()),
+                    1,
+                )?;
+                Ok(state)
+            })
+            .unwrap();
+        let mut child = spawn_summary_child(
+            &path,
+            &marker,
+            "analyzer::store::unit_summaries::consumed_set_tests::cross_process_summary_passes_match_fresh",
+        );
+        let waited = wait_for_summary_child(&mut child, &marker);
+        let report = store
+            .conn
+            .execute(move |conn| -> Result<_> {
+                let snapshot = snapshot(1);
+                let cancellation = CancellationToken::new();
+                publish_unit(
+                    conn,
+                    &mut state.context(&snapshot, &fixture, &cancellation),
+                    2,
+                )?;
+                let report = finish_pass(
+                    conn,
+                    &mut state,
+                    &snapshot,
+                    &fixture,
+                    &cancellation,
+                    &StatementCounter(None),
+                )?;
+                clear_pass(conn, &fixture)?;
+                Ok(report)
+            })
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(!report.cancelled && report.failed.is_empty(), "{report:?}");
+        assert!(
+            waited,
+            "foreign pass must wait outside the writer until cleanup"
+        );
+        assert_eq!(
+            persisted_summary_rows(&fresh),
+            persisted_summary_rows(&store)
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14219: a foreign publication between open_version and BEGIN closed a new same-revision row"
+    )]
+    fn cross_process_read_to_begin_publication_matches_fresh() {
+        let fixture = Fixture::new(vec![producer(1, 2)]);
+        if let Some(path) = std::env::var_os("BIFROST_SUMMARY_CHILD_DB") {
+            run_summary_child(path.into(), &fixture, 2);
+            return;
+        }
+        let fresh = open_store();
+        run(&fresh, &Fixture::new(vec![producer(1, 1)]), 1);
+        run(&fresh, &fixture, 2);
+        run(&fresh, &fixture, 2);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("analyzer.db");
+        let marker = directory.path().join("waiting");
+        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        store.conn.execute_fixture(|conn| conn.execute("INSERT INTO resolution_producer_epochs(lang, producer_epoch) VALUES('rust', 'fixture')", [])).unwrap();
+        run(&store, &Fixture::new(vec![producer(1, 1)]), 1);
+        certify_no_selected_rust_units(&store, &snapshot(2));
+        let incarnation = store
+            .capture_workspace_projection_incarnation(&snapshot(2))
+            .unwrap();
+        let guard = Arc::new(
+            store
+                .summary_pass_gate
+                .acquire(&CancellationToken::new())
+                .unwrap()
+                .unwrap(),
+        );
+        let (sent, received) = std::sync::mpsc::channel();
+        let result = store.conn.execute(move |conn| {
+            use brokk_bifrost_core::cache_db::sql_profile::{attach_listener, ListenerEvent};
+            let once = std::sync::atomic::AtomicBool::new(false);
+            let _listener = attach_listener(conn, Arc::new(move |event| {
+                if let ListenerEvent::Statement { sql: Some("BEGIN IMMEDIATE"), .. } = event
+                    && !once.swap(true, Ordering::SeqCst)
+                {
+                    let mut child = spawn_summary_child(&path, &marker,
+                        "analyzer::store::unit_summaries::consumed_set_tests::cross_process_read_to_begin_publication_matches_fresh");
+                    let waited = wait_for_summary_child(&mut child, &marker);
+                    sent.send((child, waited)).unwrap();
+                }
+            }));
+            reconcile(conn, &snapshot(2), incarnation, &fixture, &CancellationToken::new(), &StatementCounter(None), guard.clone())
+                .map(|result| result.report)
+        });
+        let (child, waited) = received.recv_timeout(Duration::from_secs(10)).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report =
+            result.expect("a foreign same-revision publication must not cause a store error");
+        assert!(!report.cancelled && report.failed.is_empty(), "{report:?}");
+        assert!(
+            waited,
+            "foreign publication must not enter the read-to-BEGIN gap"
+        );
+        assert_eq!(
+            persisted_summary_rows(&fresh),
+            persisted_summary_rows(&store)
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    #[hardwon(
+        "#14219: summary lease aliases to the held build lock must reject instead of self-wait"
+    )]
+    fn summary_file_lease_rejects_build_lock_aliases() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("analyzer.db");
+        let _build =
+            brokk_bifrost_core::cache_gc::AnalyzerCacheBuildLock::acquire(&db, "test build")
+                .unwrap();
+        let gate = SummaryPassGate::persistent(&db);
+        let path = gate.file_path.as_ref().unwrap();
+        let build_path =
+            brokk_bifrost_core::cache_db::store_file_with_suffix(&db, ".initial-build.lock");
+        type Link = fn(&std::path::Path, &std::path::Path) -> std::io::Result<()>;
+        let links: &[Link] = &[
+            #[cfg(unix)]
+            |source, target| std::os::unix::fs::symlink(source, target),
+            |source, target| std::fs::hard_link(source, target),
+        ];
+        for link in links {
+            link(&build_path, path).unwrap();
+            let cancellation =
+                CancellationToken::new().with_deadline(Instant::now() + Duration::from_secs(1));
+            let error = gate
+                .acquire(&cancellation)
+                .err()
+                .expect("alias must fail before waiting on our own build lock");
+            assert!(error.to_string().contains("summary pass lock"), "{error}");
+            std::fs::remove_file(path).unwrap();
+            assert!(
+                gate.acquire(&CancellationToken::new()).unwrap().is_some(),
+                "error must release the local gate"
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    #[hardwon("#14219: waiting on a cross-process summary lease must return typed cancellation")]
+    fn summary_file_lease_wait_returns_typed_cancellation() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            AnalyzerStore::open_persistent(&directory.path().join("analyzer.db")).unwrap(),
+        );
+        store.conn.execute_fixture(|conn| conn.execute("INSERT INTO resolution_producer_epochs(lang, producer_epoch) VALUES('rust', 'fixture')", [])).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(store.summary_pass_gate.file_path.as_ref().unwrap())
+            .unwrap();
+        held.lock().unwrap();
+        let cancellation = CancellationToken::new();
+        let token = cancellation.clone();
+        let waiter = store.clone();
+        let before = store.conn.execute_submissions();
+        let worker = std::thread::spawn(move || {
+            waiter.reconcile_unit_summaries(
+                &snapshot(1),
+                Fixture::new(vec![producer(1, 1)]),
+                &token,
+            )
+        });
+        let started = Instant::now();
+        while !cancellation
+            .phase()
+            .is_some_and(|phase| phase.contains(".summary-pass.lock"))
+        {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        cancellation.cancel();
+        // Release immediately: a waiter waking from its polling sleep must
+        // still report cancellation rather than acquire and enqueue a job.
+        drop(held);
+        assert_eq!(
+            worker.join().unwrap().unwrap(),
+            UnitSummaryReconciliation {
+                cancelled: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            store.conn.execute_submissions(),
+            before,
+            "cancelled wait must enqueue no writer job"
+        );
+        assert_eq!(cancellation.phase(), None);
+        assert_eq!(
+            run(&store, &Fixture::new(vec![producer(1, 1)]), 1).derived,
+            1
+        );
+    }
+
+    #[test]
+    #[hardwon("#14219: two persistent handles interleaved summary worksets and lost a Rust retry")]
+    fn persistent_handles_preserve_rust_summary_retries_between_writer_jobs() {
+        let fixture = Fixture::new(vec![
+            Unit {
+                peeks: vec![[1; 32]],
+                ..producer(2, 1)
+            },
+            producer(1, 1),
+        ]);
+        let solo = open_store();
+        run(&solo, &fixture, 1);
+        let expected_fixture = fixture.clone();
+        let expected = solo
+            .conn
+            .execute(move |conn| live_unit_output(conn, &snapshot(1), &expected_fixture, &[2; 32]))
+            .unwrap();
+        assert!(expected.is_some());
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("analyzer.db");
+        let first = AnalyzerStore::open_persistent(&path).unwrap();
+        let second = AnalyzerStore::open_persistent(&path).unwrap();
+        assert_eq!(first.conn.identity(), second.conn.identity());
+        first.conn.execute_fixture(|conn| conn.execute("INSERT INTO resolution_producer_epochs(lang, producer_epoch) VALUES('rust', 'fixture')", [])).unwrap();
+        let mut other_snapshot = snapshot(1);
+        other_snapshot.workspace_id = super::super::WorkspaceId("b".repeat(64));
+        certify_no_selected_rust_units(&first, &other_snapshot);
+        let guard = Arc::new(
+            first
+                .summary_pass_gate
+                .acquire(&CancellationToken::new())
+                .unwrap()
+                .unwrap(),
+        );
+        let first_fixture = fixture.clone();
+        let mut state = first
+            .conn
+            .execute(move |conn| -> Result<_> {
+                initialize_staging(conn)?;
+                let snapshot = snapshot(1);
+                let mut state = begin_staged_pass(conn, &snapshot, &first_fixture, guard)?;
+                // The Rust topology scheduler returns to the caller between waves.
+                // The consumer must retry after the next wave settles its producer.
+                publish_unit(
+                    conn,
+                    &mut state.context(&snapshot, &first_fixture, &CancellationToken::new()),
+                    1,
+                )?;
+                Ok(state)
+            })
+            .unwrap();
+
+        let (progress, observed) = std::sync::mpsc::channel();
+        *second.summary_pass_gate.on_wait.lock().unwrap() = Some(progress.clone());
+        let other = std::thread::spawn(move || {
+            let mut other_snapshot = snapshot(1);
+            other_snapshot.workspace_id = super::super::WorkspaceId("b".repeat(64));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                second.reconcile_unit_summaries(
+                    &other_snapshot,
+                    Fixture::new(vec![producer(3, 1)]),
+                    &CancellationToken::new(),
+                )
+            }));
+            // On the broken implementation the second pass finishes and clears
+            // the first pass's worksets. On the fix it signals from gate wait.
+            progress.send(()).unwrap();
+            result
+        });
+        observed
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the second handle waits or finishes");
+        let actual_fixture = fixture.clone();
+        let report = first
+            .conn
+            .execute(move |conn| -> Result<_> {
+                let snapshot = snapshot(1);
+                let cancellation = CancellationToken::new();
+                publish_unit(
+                    conn,
+                    &mut state.context(&snapshot, &fixture, &cancellation),
+                    2,
+                )?;
+                let report = finish_pass(
+                    conn,
+                    &mut state,
+                    &snapshot,
+                    &fixture,
+                    &cancellation,
+                    &StatementCounter(None),
+                )?;
+                clear_pass(conn, &fixture)?;
+                Ok(report)
+            })
+            .unwrap();
+        other
+            .join()
+            .expect("second pass thread")
+            .expect("second pass must not panic")
+            .expect("second pass succeeds");
+        assert!(!report.cancelled && report.failed.is_empty(), "{report:?}");
+        let actual = first
+            .conn
+            .execute(move |conn| live_unit_output(conn, &snapshot(1), &actual_fixture, &[2; 32]))
+            .unwrap();
+        assert_eq!(
+            expected, actual,
+            "the completed consumer must match a fresh pass: {report:?}"
+        );
+    }
+
+    #[test]
+    fn externally_scheduled_rust_waves_block_go_and_match_the_solo_rows_after_retry() {
         let fixture = Fixture::new(vec![
             Unit {
                 key: [2; 32],
@@ -3768,34 +7172,107 @@ mod consumed_set_tests {
         ]);
         let driven = open_store();
         let mut expected = run(&driven, &fixture, 1);
-        let scheduled = open_store();
+        let scheduled = Arc::new(open_store());
+        let mut go_snapshot = snapshot(1);
+        go_snapshot.lang = "go".into();
+        super::super::workspace_inputs::projection_incarnation_tests::ensure_fixture_revision(
+            &scheduled,
+            &go_snapshot,
+        );
+        let go_workspace_id = go_snapshot.workspace_id.clone();
+        let go_profile = [0_u8; 32];
+        let context_id = scheduled
+            .conn
+            .execute(move |conn| -> rusqlite::Result<_> {
+                let workspace = go_workspace_id.as_str();
+                conn.execute(
+                    "INSERT INTO go_context_selections(
+                    workspace_id,lang,generation,base_profile_digest,domain_dir,gowork_path,
+                    profile_digest,derivation_identity
+                 ) VALUES(?1,'go',0,?2,'','',?2,?3)",
+                    params![
+                        workspace,
+                        go_profile,
+                        super::super::go_package_context::derivation_identity()
+                    ],
+                )?;
+                let selection_id = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO go_context_publications(
+                    selection_id,workspace_id,lang,generation,valid_from,input_digest,
+                    publication_digest,complete,gaps
+                 ) VALUES(?1,?2,'go',0,1,zeroblob(32),zeroblob(32),1,jsonb('[]'))",
+                    params![selection_id, workspace],
+                )?;
+                Ok(conn.last_insert_rowid())
+            })
+            .unwrap();
+        let guard = Arc::new(
+            scheduled
+                .summary_pass_gate
+                .acquire(&CancellationToken::new())
+                .unwrap()
+                .unwrap(),
+        );
+        let first_fixture = fixture.clone();
+        let mut state = scheduled
+            .conn
+            .execute(move |conn| -> Result<_> {
+                let snapshot = snapshot(1);
+                initialize_staging(conn)?;
+                let mut state = begin_staged_pass(conn, &snapshot, &first_fixture, guard)?;
+                // Wave one reads the producer before wave two has settled it.
+                publish_unit(
+                    conn,
+                    &mut state.context(&snapshot, &first_fixture, &CancellationToken::default()),
+                    1,
+                )?;
+                Ok(state)
+            })
+            .unwrap();
+        let (waiting, observed_wait) = std::sync::mpsc::channel();
+        *scheduled.summary_pass_gate.on_wait.lock().unwrap() = Some(waiting);
+        let other = Arc::clone(&scheduled);
+        let go = std::thread::spawn(move || {
+            other.reconcile_unit_summaries(
+                &go_snapshot,
+                super::super::go_unit_summaries::GoUnitSummaries {
+                    context_id,
+                    profile: go_profile,
+                },
+                &CancellationToken::default(),
+            )
+        });
+        observed_wait
+            .recv_timeout(Duration::from_secs(10))
+            .expect("Go must wait outside the writer while Rust owns its pass");
+        assert!(!go.is_finished());
         let mut actual = scheduled
             .conn
             .execute(move |conn| -> Result<_> {
                 let snapshot = snapshot(1);
                 let cancellation = CancellationToken::default();
-                let statements = StatementCounter(None);
-                initialize_staging(conn)?;
-                let mut state = begin_staged_pass(conn, &snapshot, &fixture)?;
-                // No dependency edge orders this foreign read: the consumer's
-                // first publication must record the producer as unavailable.
-                publish_unit(
-                    conn,
-                    &mut state.context(&snapshot, &fixture, &cancellation),
-                    1,
-                )?;
                 publish_unit(
                     conn,
                     &mut state.context(&snapshot, &fixture, &cancellation),
                     2,
                 )?;
                 assert_eq!(state.report.rederived, 0);
-                let report =
-                    finish_pass(conn, state, &snapshot, &fixture, &cancellation, &statements)?;
+                let report = finish_pass(
+                    conn,
+                    &mut state,
+                    &snapshot,
+                    &fixture,
+                    &cancellation,
+                    &StatementCounter(None),
+                )?;
                 clear_pass(conn, &fixture)?;
                 Ok(report)
             })
             .unwrap();
+        go.join()
+            .expect("Go reconciliation thread")
+            .expect("Go reconciliation after the Rust pass");
         assert!(actual.rederived > 0, "{actual:?}");
         for report in [&mut expected, &mut actual] {
             report.elapsed = Duration::ZERO;
@@ -3804,44 +7281,114 @@ mod consumed_set_tests {
         }
         assert_eq!(expected, actual);
 
-        // Include all historical rows, child rows and ids, not just live outputs.
-        let rows = |store: &AnalyzerStore| {
-            store
-                .conn
-                .execute(|conn| -> rusqlite::Result<_> {
-                    let tables = conn
-                        .prepare(
-                            "SELECT name FROM sqlite_schema WHERE type = 'table'
-                     AND (name = 'resolution_unit_summaries'
-                          OR name GLOB 'resolution_unit_summary_*') ORDER BY name",
-                        )?
-                        .query_map([], |row| row.get::<_, String>(0))?
-                        .collect::<rusqlite::Result<Vec<_>>>()?;
-                    tables
-                        .into_iter()
-                        .map(|table| {
-                            let mut statement = conn.prepare(&format!("SELECT * FROM {table}"))?;
-                            let columns = statement.column_count();
-                            let order = (1..=columns)
-                                .map(|i| i.to_string())
-                                .collect::<Vec<_>>()
-                                .join(",");
-                            statement =
-                                conn.prepare(&format!("SELECT * FROM {table} ORDER BY {order}"))?;
-                            let rows = statement
-                                .query_map([], |row| {
-                                    (0..columns)
-                                        .map(|i| row.get::<_, rusqlite::types::Value>(i))
-                                        .collect::<rusqlite::Result<Vec<_>>>()
-                                })?
-                                .collect::<rusqlite::Result<Vec<_>>>()?;
-                            Ok((table, rows))
-                        })
-                        .collect::<rusqlite::Result<Vec<_>>>()
-                })
-                .unwrap()
-        };
-        assert_eq!(rows(&driven), rows(&scheduled));
+        assert_eq!(
+            persisted_summary_rows(&driven),
+            persisted_summary_rows(&scheduled)
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#11173: a cancelled request waited on the summary-pass gate for the holder's whole pass"
+    )]
+    fn a_cancelled_waiter_leaves_the_summary_pass_gate_while_another_pass_holds_it() {
+        let store = Arc::new(open_store());
+        let holder = store
+            .summary_pass_gate
+            .acquire(&CancellationToken::new())
+            .unwrap()
+            .unwrap();
+        let (waiting, observed_wait) = std::sync::mpsc::channel();
+        *store.summary_pass_gate.on_wait.lock().unwrap() = Some(waiting);
+        let cancellation = CancellationToken::new();
+        let (finished, result) = std::sync::mpsc::channel();
+        let waiter = Arc::clone(&store);
+        let waiter_cancellation = cancellation.clone();
+        let go = std::thread::spawn(move || {
+            let mut snapshot = snapshot(1);
+            snapshot.lang = "go".into();
+            let report = waiter.reconcile_unit_summaries(
+                &snapshot,
+                super::super::go_unit_summaries::GoUnitSummaries {
+                    context_id: -1,
+                    profile: [0; 32],
+                },
+                &waiter_cancellation,
+            );
+            finished.send(report.unwrap()).unwrap();
+        });
+        observed_wait
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the request waits while another pass holds the gate");
+        cancellation.cancel();
+        let report = result
+            .recv_timeout(Duration::from_secs(5))
+            .expect("a cancelled waiter returns while the holder still holds the gate");
+        assert_eq!(
+            report,
+            UnitSummaryReconciliation {
+                cancelled: true,
+                ..Default::default()
+            }
+        );
+        go.join().unwrap();
+        drop(holder);
+
+        // A contended waiter cancelled right before the holder releases wakes
+        // with the gate free and still reports cancellation without a writer job.
+        let holder = store
+            .summary_pass_gate
+            .acquire(&CancellationToken::new())
+            .unwrap()
+            .unwrap();
+        let (waiting, observed_wait) = std::sync::mpsc::channel();
+        *store.summary_pass_gate.on_wait.lock().unwrap() = Some(waiting);
+        let cancellation = CancellationToken::new();
+        let waiter = Arc::clone(&store);
+        let waiter_cancellation = cancellation.clone();
+        let before = store.conn.execute_submissions();
+        let go = std::thread::spawn(move || {
+            let mut snapshot = snapshot(1);
+            snapshot.lang = "go".into();
+            waiter.reconcile_unit_summaries(
+                &snapshot,
+                super::super::go_unit_summaries::GoUnitSummaries {
+                    context_id: -1,
+                    profile: [0; 32],
+                },
+                &waiter_cancellation,
+            )
+        });
+        observed_wait
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the request enters the gate wait");
+        // Acquire and release the gate mutex so the waiter is parked in
+        // wait_timeout past its in-loop cancellation check before release.
+        drop(store.summary_pass_gate.lock.0.lock().unwrap());
+        cancellation.cancel();
+        drop(holder);
+        assert_eq!(
+            go.join().unwrap().unwrap(),
+            UnitSummaryReconciliation {
+                cancelled: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            store.conn.execute_submissions(),
+            before,
+            "a cancelled waiter waking to a free gate must enqueue no writer job"
+        );
+
+        // An initially free gate still lets a cancelled caller run pass cleanup.
+        let free_cancelled = CancellationToken::cancel_after_checks_for_test(1);
+        let guard = store
+            .summary_pass_gate
+            .acquire(&free_cancelled)
+            .unwrap()
+            .expect("free initial acquisition preserves cancelled-pass cleanup");
+        assert!(!free_cancelled.cancel_after_checks_tripped_for_test());
+        drop(guard);
     }
 
     /// The three defects of master's foreign reads, on the shared primitive. Master read
@@ -4321,12 +7868,7 @@ mod consumed_set_tests {
     }
 }
 
-/// The answer to an exact live-summary read at a selected snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnitLive {
-    Present { output_digest: [u8; 32] },
-    Absent,
-}
+pub use brokk_bifrost_store_api::unit_summary::UnitLive;
 
 /// Read with the same revision, profile, epoch and version predicate as reconciliation.
 pub fn live_unit_summary(
@@ -4337,7 +7879,11 @@ pub fn live_unit_summary(
     derivation_identity: [u8; 32],
 ) -> Result<UnitLive> {
     let row: Option<Vec<u8>> = conn
-        .prepare_cached(LIVE_SUMMARY_SQL)?
+        .prepare_cached(live_summary_select!(
+            "zeroblob(32)",
+            "?4",
+            "summaries.output_digest"
+        ))?
         .query_row(
             params![
                 snapshot.workspace_id.as_str(),
@@ -4453,6 +7999,54 @@ mod input_file_key_tests {
 }
 
 #[cfg(test)]
+mod context_publication_identity_tests {
+    use super::*;
+    use crate::analyzer::store::{
+        GenerationId, WorkspaceId, rust_unit_summaries::RustUnitSummaries,
+    };
+
+    fn lookup(context: [u8; 32]) -> [u8; 32] {
+        let unit = UnitInputs {
+            unit_id: 1,
+            unit_key: [1; 32],
+            label: "context".into(),
+            members: vec![],
+            input_files: vec![],
+            reads: vec![UnitRead {
+                kind: "context_publication",
+                key_digest: [4; 32],
+                digest: context,
+            }],
+            dependencies: vec![],
+            dependency_names: vec![],
+            containers: vec![],
+            placements: vec![],
+        };
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId("a".repeat(64)),
+            lang: "rust".into(),
+            generation: GenerationId(0),
+            revision: 1,
+        };
+        lookup_digest(&RustUnitSummaries, &snapshot, "epoch", &unit, &[], &[]).unwrap()
+    }
+
+    /// Summary identity includes the exact context publication recorded by
+    /// the producer, which is checked when a consumer frontier is published.
+    #[test]
+    fn the_summary_identity_moves_with_the_context_topology_digest() {
+        let (a, b) = (lookup([7; 32]), lookup([8; 32]));
+        assert_ne!(a, b, "the lookup digest folds the context_publication read");
+        assert_eq!(a, lookup([7; 32]), "the lookup digest is deterministic");
+        assert_ne!(
+            summary_digest(&a, &[]),
+            summary_digest(&b, &[]),
+            "the summary identity folds the lookup digest"
+        );
+    }
+}
+
+#[cfg(test)]
 mod derivation_live_tests {
     use super::*;
     use crate::analyzer::store::{GenerationId, WorkspaceId};
@@ -4508,7 +8102,8 @@ mod derivation_live_tests {
                 profile_digest BLOB, valid_from INTEGER, valid_until INTEGER, summary_id INTEGER);
              CREATE TABLE resolution_unit_summaries (
                 summary_id INTEGER, output_digest BLOB, publication_state TEXT,
-                producer_epoch TEXT, derivation_identity BLOB);",
+                producer_epoch TEXT, derivation_identity BLOB, lang TEXT DEFAULT 'rust');
+             CREATE TABLE rust_resolution_unit_summary_walk_state (summary_id INTEGER PRIMARY KEY);",
         )
         .unwrap();
         let snapshot = WorkspaceSnapshotId {
@@ -4528,8 +8123,13 @@ mod derivation_live_tests {
             (6, [7; 32], "complete", "epoch"),
         ] {
             conn.execute(
-                "INSERT INTO resolution_unit_summaries VALUES (?1, ?2, ?3, ?4, x'0101010101010101010101010101010101010101010101010101010101010101')",
+                "INSERT INTO resolution_unit_summaries (summary_id,output_digest,publication_state,producer_epoch,derivation_identity) VALUES (?1, ?2, ?3, ?4, x'0101010101010101010101010101010101010101010101010101010101010101')",
                 params![id, digest.as_slice(), state, epoch],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rust_resolution_unit_summary_walk_state VALUES(?1)",
+                [id],
             )
             .unwrap();
         }
@@ -4583,6 +8183,253 @@ mod derivation_live_tests {
         assert_eq!(
             live_unit_summary(&conn, &selected, &key, "epoch", [2; 32]).unwrap(),
             UnitLive::Absent
+        );
+    }
+
+    #[test]
+    fn early_refusal_clears_topology_reads_for_retry_wave() {
+        struct EarlyRefusalFixture;
+        impl UnitSummaryLanguage for EarlyRefusalFixture {
+            fn lang(&self) -> &'static str {
+                "rust"
+            }
+            fn unit_kind(&self) -> &'static str {
+                "rust_crate"
+            }
+            fn derivation_identity(&self) -> [u8; 32] {
+                [1; 32]
+            }
+            fn stage(&self, _conn: &Connection, _snapshot: &WorkspaceSnapshotId) -> Result<()> {
+                Ok(())
+            }
+            fn inputs(
+                &self,
+                _conn: &Connection,
+                _snapshot: &WorkspaceSnapshotId,
+                unit_id: i64,
+            ) -> Result<UnitInputs> {
+                Ok(UnitInputs {
+                    unit_id,
+                    unit_key: [7; 32],
+                    label: "retry:lib".into(),
+                    members: Vec::new(),
+                    input_files: Vec::new(),
+                    reads: Vec::new(),
+                    dependencies: Vec::new(),
+                    dependency_names: Vec::new(),
+                    containers: Vec::new(),
+                    placements: Vec::new(),
+                })
+            }
+            fn derive(
+                &self,
+                _conn: &Connection,
+                _snapshot: &WorkspaceSnapshotId,
+                _unit: &UnitInputs,
+                _dependencies: &[ConsumedDependency],
+                _producer_epoch: &str,
+                _reader: &mut ForeignReader<'_>,
+            ) -> Result<UnitOutputs> {
+                unreachable!("early return should happen before derive")
+            }
+        }
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        initialize_staging(&conn).unwrap();
+        conn.execute_batch(super::super::rust_unit_summaries::STAGE_UNITS_SCHEMA_SQL)
+            .unwrap();
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId("ws".into()),
+            lang: "rust".into(),
+            generation: GenerationId::from_persisted(1),
+            revision: 1,
+        };
+        let unit_key = [7; 32];
+        let mut report = Default::default();
+        let mut topology_reads = std::collections::BTreeMap::new();
+        assert!(
+            topology_reads
+                .insert(unit_key, RustTopologyWitness::CarriedTopology(Vec::new()))
+                .is_none()
+        );
+        let mut needs_topology = BTreeSet::from([unit_key]);
+        let language = EarlyRefusalFixture;
+        let cancellation = crate::CancellationToken::new();
+        let mut pass = UnitSummaryPass {
+            fence: SummaryWriteFence::Fixture,
+            witness_budget: None,
+            snapshot: &snapshot,
+            language: &language,
+            producer_epoch: "epoch",
+            cancellation: &cancellation,
+            report: &mut report,
+            topology_reads: &mut topology_reads,
+            needs_topology: &mut needs_topology,
+        };
+        let published = publish_unit_with_expected_reuse(&mut conn, &mut pass, 1, None).unwrap();
+        assert!(!published.republished);
+        assert!(
+            topology_reads
+                .insert(unit_key, RustTopologyWitness::CarriedTopology(Vec::new()))
+                .is_none(),
+            "a topology witness belongs to one pending publication attempt: {unit_key:?}"
+        );
+    }
+
+    #[test]
+    fn missing_walk_inputs_fails_closed_and_rolls_back_summary_write() {
+        struct MissingWalkStateFixture([u8; 32]);
+        impl UnitSummaryLanguage for MissingWalkStateFixture {
+            fn lang(&self) -> &'static str {
+                "rust"
+            }
+            fn unit_kind(&self) -> &'static str {
+                "rust_crate"
+            }
+            fn derivation_identity(&self) -> [u8; 32] {
+                [1; 32]
+            }
+            fn stage(&self, conn: &Connection, _snapshot: &WorkspaceSnapshotId) -> Result<()> {
+                super::super::rust_unit_summaries::declared_inputs::prepare(conn)?;
+                conn.execute("INSERT INTO temp.unit_summary_work(unit_id) VALUES(1)", [])?;
+                Ok(())
+            }
+            fn inputs(
+                &self,
+                _conn: &Connection,
+                _snapshot: &WorkspaceSnapshotId,
+                unit_id: i64,
+            ) -> Result<UnitInputs> {
+                Ok(UnitInputs {
+                    unit_id,
+                    unit_key: self.0,
+                    label: "missing-walk:lib".into(),
+                    members: Vec::new(),
+                    input_files: Vec::new(),
+                    reads: Vec::new(),
+                    dependencies: Vec::new(),
+                    dependency_names: Vec::new(),
+                    containers: Vec::new(),
+                    placements: Vec::new(),
+                })
+            }
+            fn derive(
+                &self,
+                _conn: &Connection,
+                _snapshot: &WorkspaceSnapshotId,
+                _unit: &UnitInputs,
+                _dependencies: &[ConsumedDependency],
+                _producer_epoch: &str,
+                _reader: &mut ForeignReader<'_>,
+            ) -> Result<UnitOutputs> {
+                Ok(UnitOutputs {
+                    complete: true,
+                    exports: Vec::new(),
+                    imports: Vec::new(),
+                    gaps: Vec::new(),
+                    public_surface_digest: None,
+                })
+            }
+            fn write_language_version(
+                &self,
+                conn: &Connection,
+                _snapshot: &WorkspaceSnapshotId,
+                unit: &UnitInputs,
+                summary_id: i64,
+            ) -> Result<usize> {
+                let (written, _) = super::super::rust_unit_summaries::declared_inputs::write_state(
+                    conn,
+                    &unit.unit_key,
+                    summary_id,
+                )?;
+                Ok(written)
+            }
+        }
+
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let unit_key = [9; 32];
+        let fixture = MissingWalkStateFixture(unit_key);
+        store
+            .conn
+            .execute(|conn| {
+                conn.execute(
+                    "INSERT INTO resolution_producer_epochs(lang, producer_epoch) VALUES('rust', 'fixture')",
+                    [],
+                )
+            })
+            .unwrap();
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId("a".repeat(64)),
+            lang: "rust".into(),
+            generation: GenerationId::from_persisted(0),
+            revision: 1,
+        };
+        let mut conn = store.conn.lock().unwrap();
+        let cancel = CancellationToken::default();
+        initialize_staging(&conn).unwrap();
+        let mut state = begin_staged_pass(
+            &conn,
+            &snapshot,
+            &fixture,
+            SummaryPassGate::default()
+                .acquire(&CancellationToken::new())
+                .unwrap()
+                .unwrap()
+                .into(),
+        )
+        .unwrap();
+
+        let state_err = super::super::rust_unit_summaries::declared_inputs::state(&conn, &unit_key)
+            .unwrap_err();
+        assert!(
+            state_err
+                .to_string()
+                .contains("temp.rust_summary_walk_inputs"),
+            "expected missing TEMP-table error from declared_inputs::state, got {state_err}"
+        );
+
+        let write_result = publish_unit(
+            &mut conn,
+            &mut state.context(&snapshot, &fixture, &cancel),
+            1,
+        );
+        let write_err = match write_result {
+            Ok(_) => panic!("publish_unit unexpectedly succeeded without walk inputs"),
+            Err(error) => error,
+        };
+        assert!(
+            write_err
+                .to_string()
+                .contains("temp.rust_summary_walk_inputs"),
+            "expected missing TEMP-table error from write_state, got {write_err}"
+        );
+
+        let summary_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM resolution_unit_summaries",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let version_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM resolution_unit_summary_versions",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let walk_state_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM rust_resolution_unit_summary_walk_state",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(summary_count, 0, "summary insert must roll back on error");
+        assert_eq!(version_count, 0, "version insert must roll back on error");
+        assert_eq!(
+            walk_state_count, 0,
+            "walk_state must stay absent after rollback"
         );
     }
 }

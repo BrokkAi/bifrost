@@ -953,6 +953,7 @@ fn class_decorator_completion(
     identities: &crate::analyzer::resolution::SelectedContextIdentities,
     environment: i64,
     blob: i64,
+    blob_oid: git2::Oid,
     class_site: u32,
     path: &str,
     cancellation: &CancellationToken,
@@ -971,8 +972,21 @@ fn class_decorator_completion(
     if decorators.is_empty() {
         return Ok(Some(ResolutionCompletion::Complete));
     }
-    let Some(rows) = super::python_binding_rows::PythonBindingRows::read(conn, blob, cancellation)?
+    // Every decorated class of a file reads the same whole-file rows, so load
+    // them through the store's content-keyed budget. An uncached read per
+    // class made a file's decorated classes quadratic in its size (#14615).
+    // Rows the budget declines are read again by the next class: request
+    // memory stays under the owner budget, and pressure means recomputation.
+    let Some(rows) = super::python_binding_rows::PythonBindingRows::load(
+        conn,
+        mutations.cache_budget(),
+        blob,
+        Some(blob_oid),
+        cancellation,
+    )?
     else {
+        // Cancelled, or the rows are no longer available: either way the
+        // class's inputs are unavailable, as a cancelled uncached read was.
         return Ok(None);
     };
     let mut completion = ResolutionCompletion::Complete;
@@ -1089,6 +1103,7 @@ pub fn implicit_inputs(
             identities,
             environment,
             mount.blob_id(),
+            mount.blob_oid(),
             site,
             mount.persisted_relative_path(),
             cancellation,

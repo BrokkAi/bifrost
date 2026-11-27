@@ -955,6 +955,7 @@ mod jvm_extraction_tests {
         let contains_tests = adapter.contains_tests(&file, &source, &tree, &parsed);
         let declarations = parsed.declarations().clone();
         let mut state = FileState {
+            retention_charge: Default::default(),
             source,
             package_name: parsed.package_name,
             content_qualifier: parsed.content_qualifier,
@@ -977,7 +978,7 @@ mod jvm_extraction_tests {
             cpp_template_metadata: parsed.cpp_template_metadata,
             ruby_method_dispatch_modes: parsed.ruby_method_dispatch_modes,
             ranges: parsed.ranges,
-            children: parsed.children,
+            children: parsed.children.into(),
             scala_traits: parsed.scala_traits,
             type_aliases: parsed.type_aliases,
             contains_tests,

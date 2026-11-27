@@ -165,16 +165,7 @@ fn diagnostic_cap_retains_exactly_two_distinct_families() {
 fn changed_range_procedures_count_at_the_report_byte_edge() {
     let base = run_at(PolicyRunCompletion::Complete);
     let scope = PolicyRunScope::changed_range(vec![location()], Vec::new());
-    let expected = base.retained_size()
-        + scope.examined_procedures.as_ref().unwrap().capacity()
-            * size_of::<PolicySourceLocation>()
-        + scope
-            .examined_procedures
-            .as_ref()
-            .unwrap()
-            .iter()
-            .map(retained_extra)
-            .sum::<usize>();
+    let expected = base.retained_size() + retained_extra(&scope);
     let run = base.with_scope(Some(scope));
     let exact = PolicyBudget::builder()
         .with_max_retained_report_bytes(expected)
@@ -191,6 +182,121 @@ fn changed_range_procedures_count_at_the_report_byte_edge() {
         run.validate_against_budget(&below),
         Err(PolicyRunError::RetainedReportBytesExceeded { .. })
     ));
+}
+
+#[test]
+fn selected_roots_canonicalizes_and_charges_mandatory_roster_before_emission() {
+    let paths = [
+        WorkspaceRelativePath::new("src/z.rs").unwrap(),
+        WorkspaceRelativePath::new("src/a.rs").unwrap(),
+        WorkspaceRelativePath::new("src/z.rs").unwrap(),
+    ];
+    let scope = PolicyRunScope::selected_roots(paths.clone());
+    assert_eq!(scope.kind(), PolicyRunScopeKind::SelectedRoots);
+    assert_eq!(
+        scope
+            .seed_files()
+            .iter()
+            .map(WorkspaceRelativePath::as_str)
+            .collect::<Vec<_>>(),
+        vec!["src/a.rs", "src/z.rs"]
+    );
+    assert_eq!(scope.fallback_origin(), None);
+    assert!(!scope.is_resident_workspace_fallback());
+    assert_eq!(
+        serde_json::to_value(&scope).unwrap(),
+        serde_json::json!({
+            "kind": "selected-roots",
+            "seed_files": ["src/a.rs", "src/z.rs"],
+        })
+    );
+
+    let empty = PolicyRunScope::selected_roots(Vec::new());
+    assert_eq!(empty.kind(), PolicyRunScopeKind::SelectedRoots);
+    assert!(empty.seed_files().is_empty());
+    assert_eq!(
+        serde_json::to_value(&empty).unwrap(),
+        serde_json::json!({
+            "kind": "selected-roots",
+            "seed_files": [],
+        })
+    );
+
+    // Pre-execution reservation against per-policy budget: exact fits, exact - 1 refuses.
+    let preflight_exact = size_of::<PolicyRun>() + retained_extra(&scope);
+    let exact_preflight_budget = PolicyBudget::builder()
+        .with_max_retained_report_bytes(preflight_exact)
+        .unwrap()
+        .build()
+        .unwrap();
+    let below_preflight_budget = PolicyBudget::builder()
+        .with_max_retained_report_bytes(preflight_exact - 1)
+        .unwrap()
+        .build()
+        .unwrap();
+    assert_eq!(
+        PolicyRunScope::try_selected_roots(paths.clone(), &exact_preflight_budget),
+        Ok(scope.clone())
+    );
+    assert!(matches!(
+        PolicyRunScope::try_selected_roots(paths, &below_preflight_budget),
+        Err(PolicyRunError::RetainedReportBytesExceeded { max }) if max == preflight_exact - 1
+    ));
+
+    // Combined run + scope reservation via try_with_scope.
+    let base = run_at(PolicyRunCompletion::Complete);
+    let expected = base.retained_size() + retained_extra(&scope);
+    let exact = PolicyBudget::builder()
+        .with_max_retained_report_bytes(expected)
+        .unwrap()
+        .build()
+        .unwrap();
+    let below = PolicyBudget::builder()
+        .with_max_retained_report_bytes(expected - 1)
+        .unwrap()
+        .build()
+        .unwrap();
+    let run = base
+        .clone()
+        .try_with_scope(Some(scope.clone()), &exact)
+        .unwrap();
+    assert_eq!(run.work().retained_report_bytes(), expected as u64);
+    assert!(matches!(
+        base.try_with_scope(Some(scope), &below),
+        Err(PolicyRunError::RetainedReportBytesExceeded { max }) if max == expected - 1
+    ));
+}
+
+#[test]
+fn resident_workspace_fallback_carries_typed_attribution_distinct_from_legacy_workspace() {
+    let legacy = PolicyRunScope::workspace(vec!["family unsupported".to_string()]);
+    assert_eq!(legacy.kind(), PolicyRunScopeKind::Workspace);
+    assert_eq!(legacy.fallback_origin(), None);
+    assert!(!legacy.is_resident_workspace_fallback());
+    assert_eq!(
+        serde_json::to_value(&legacy).unwrap(),
+        serde_json::json!({
+            "kind": "workspace",
+            "widened": ["family unsupported"],
+        })
+    );
+
+    let fallback =
+        PolicyRunScope::resident_workspace_fallback(vec!["taint requires whole workspace".into()]);
+    assert_eq!(fallback.kind(), PolicyRunScopeKind::Workspace);
+    assert_eq!(
+        fallback.fallback_origin(),
+        Some(PolicyRunScopeFallbackOrigin::ResidentSelectedRoots)
+    );
+    assert!(fallback.is_resident_workspace_fallback());
+    assert_eq!(
+        serde_json::to_value(&fallback).unwrap(),
+        serde_json::json!({
+            "kind": "workspace",
+            "widened": ["taint requires whole workspace"],
+            "fallback_origin": "resident-selected-roots",
+        })
+    );
 }
 
 #[test]

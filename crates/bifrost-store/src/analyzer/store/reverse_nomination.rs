@@ -9,13 +9,14 @@ use rusqlite::params;
 pub(super) const REVERSE_DEFINITION_SITE_SQL: &str = "SELECT sites.blob_id, sites.source_site FROM temp.selected_resolution_mounts AS mounts CROSS JOIN resolution_semantic_sites AS sites ON sites.blob_id = mounts.blob_id AND sites.semantic_key = ?2 AND sites.semantic_role = 'definition' WHERE mounts.mount_ordinal = ?1";
 
 pub(super) type ReverseLookupSource = (i64, String, Option<u32>);
-type ExposureIdentity = (Vec<u8>, String, String, Option<u32>);
+type ExposureIdentity = (Vec<u8>, String, String, String, Option<u32>);
 
 /// One spelling of a target in a selected module, with its traversal depth.
 pub(super) struct ReverseExposure {
-    pub topology: i64,
+    pub summary_id: i64,
     pub key: Vec<u8>,
     pub module: String,
+    pub namespace: String,
     pub name: String,
     /// A lexical cell scope, or None for a module exposure.
     pub scope: Option<u32>,
@@ -24,9 +25,10 @@ pub(super) struct ReverseExposure {
 impl ReverseExposure {
     pub fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
-            topology: row.get(0)?,
+            summary_id: row.get(0)?,
             key: row.get(1)?,
             module: row.get(2)?,
+            namespace: row.get(3)?,
             name: row.get(4)?,
             scope: None,
             depth: row.get(6)?,
@@ -36,6 +38,7 @@ impl ReverseExposure {
         (
             self.key.clone(),
             self.module.clone(),
+            self.namespace.clone(),
             self.name.clone(),
             self.scope,
         )
@@ -336,7 +339,7 @@ pub(super) fn nominate_reverse_target_with_reason(
         }
         names.insert(exposure.name.clone());
         inventory_names.push((
-            exposure.topology,
+            exposure.summary_id,
             exposure.module.clone(),
             exposure.name.clone(),
         ));

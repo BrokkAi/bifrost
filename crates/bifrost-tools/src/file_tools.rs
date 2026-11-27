@@ -24,6 +24,10 @@ use brokk_bifrost_core::path_utils::has_drive_letter_prefix;
 use brokk_bifrost_core::path_utils::normalize_pattern;
 
 use brokk_bifrost_core::path_utils::rel_path_string;
+
+use brokk_bifrost_core::analyzer::project_reads::{WorkspacePathKind, workspace_path_kind};
+use brokk_bifrost_core::contained_read;
+use brokk_bifrost_core::path_utils::workspace_rel_path;
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
@@ -154,13 +158,13 @@ pub fn get_file_contents(
                         tail_lines: sampled.truncated.then_some(sampled.tail_shown),
                     })
                 }
-                Err(_) => not_found.push(trimmed.to_string()),
+                Err(error) => not_found.push(unreadable_input(trimmed, &error)),
             }
             continue;
         }
 
-        if let Some(literal_file) = literal_workspace_file_with_colon(project.root(), trimmed) {
-            match literal_file.read_to_string() {
+        if let Some(literal_file) = literal_workspace_file_with_colon(project, trimmed) {
+            match project.read_source(&literal_file) {
                 Ok(content) => {
                     let sampled = model_context::sample(&content);
                     files.push(FileContent {
@@ -172,7 +176,7 @@ pub fn get_file_contents(
                         tail_lines: sampled.truncated.then_some(sampled.tail_shown),
                     });
                 }
-                Err(_) => not_found.push(trimmed.to_string()),
+                Err(error) => not_found.push(unreadable_input(trimmed, &error)),
             }
             continue;
         }
@@ -204,7 +208,7 @@ pub fn get_file_contents(
         match resolved {
             ResolvedFileInput::File(_) => unreachable!("file case handled above"),
             ResolvedFileInput::Ambiguous(item) => ambiguous_paths.push(item),
-            ResolvedFileInput::NotFound(item) => not_found.push(item),
+            ResolvedFileInput::NotFound(item) => not_found.push(unresolved_input(project, item)),
         }
     }
 
@@ -215,7 +219,7 @@ pub fn get_file_contents(
     }
 }
 
-fn literal_workspace_file_with_colon(root: &std::path::Path, input: &str) -> Option<ProjectFile> {
+fn literal_workspace_file_with_colon(project: &dyn Project, input: &str) -> Option<ProjectFile> {
     parse_rev_path(input)?;
     let normalized = normalize_pattern(input);
     let path = std::path::Path::new(&normalized);
@@ -237,8 +241,37 @@ fn literal_workspace_file_with_colon(root: &std::path::Path, input: &str) -> Opt
         return None;
     }
 
-    let file = ProjectFile::new(root.to_path_buf(), rel);
-    file.abs_path().is_file().then_some(file)
+    let file = ProjectFile::new(project.root().to_path_buf(), rel);
+    // A refused path is claimed too, so its read reports the refusal instead
+    // of the input falling through to a `rev:path` lookup.
+    matches!(
+        workspace_path_kind(project.root(), file.rel_path()),
+        WorkspacePathKind::File | WorkspacePathKind::Refused
+    )
+    .then_some(file)
+}
+
+/// A `not_found` entry for an input whose read failed. A read the workspace
+/// refused (a path resolving outside it, or a FIFO or device where a file was
+/// expected) says so, rather than reading as an absent file.
+fn unreadable_input(input: &str, error: &std::io::Error) -> String {
+    if contained_read::refusal(error).is_some() || contained_read::NonRegularFile::is(error) {
+        format!("{input}: {error}")
+    } else {
+        input.to_string()
+    }
+}
+
+/// A `not_found` entry for an input that names no workspace file, saying when
+/// the path exists but resolves outside the workspace.
+fn unresolved_input(project: &dyn Project, input: String) -> String {
+    let refused = workspace_rel_path(&input)
+        .is_some_and(|rel| workspace_path_kind(project.root(), &rel) == WorkspacePathKind::Refused);
+    if refused {
+        format!("{input}: the path resolves outside the workspace; the read was refused")
+    } else {
+        input
+    }
 }
 
 pub fn find_files_containing(
@@ -258,25 +291,39 @@ pub fn find_files_containing(
         };
     }
 
-    let (all_files, incomplete_reasons) = listed_files(project);
+    let (all_files, mut incomplete_reasons) = listed_files(project);
     let files: Vec<ProjectFile> = all_files.into_iter().collect();
     let attribution = brokk_bifrost_analysis::analyzer::CarriedContext::current();
-    let mut matched: Vec<String> = files
+    let results: Vec<(Option<String>, Option<String>)> = files
         .into_par_iter()
-        .filter_map(|file| {
+        .map(|file| {
             attribution.run(|| {
-                if !is_searchable_text_file(&file) {
-                    return None;
-                }
-                let contents = project.read_source(&file).ok()?;
+                let contents = match read_searchable(project, &file) {
+                    SearchRead::Text(contents) => contents,
+                    SearchRead::Skip => return (None, None),
+                    // A refused read leaves the answer incomplete; other read
+                    // failures keep their existing treatment.
+                    SearchRead::Unreadable(error) if contained_read::refusal(&error).is_some() => {
+                        return (
+                            None,
+                            Some(format!("read_source {}: {error}", rel_path_string(&file))),
+                        );
+                    }
+                    SearchRead::Unreadable(_) => return (None, None),
+                };
                 if regexes.iter().any(|regex| regex.is_match(&contents)) {
-                    Some(rel_path_string(&file))
+                    (Some(rel_path_string(&file)), None)
                 } else {
-                    None
+                    (None, None)
                 }
             })
         })
         .collect();
+    let mut matched = Vec::new();
+    for (file, reason) in results {
+        matched.extend(file);
+        incomplete_reasons.extend(reason);
+    }
 
     matched.sort();
     matched.dedup();
@@ -340,6 +387,13 @@ pub fn search_file_contents(
                 unmatched_paths.push(raw.trim().to_string());
                 Some(WorkspacePathSelector::Unmatched)
             }
+            WorkspacePathSelector::Refused => {
+                unmatched_paths.push(format!(
+                    "{}: the path resolves outside the workspace; the read was refused",
+                    raw.trim()
+                ));
+                Some(WorkspacePathSelector::Refused)
+            }
             matcher => {
                 // An ambiguous basename is reported as such rather than
                 // searched: which file the caller meant decides the answer.
@@ -378,12 +432,10 @@ pub fn search_file_contents(
         .into_par_iter()
         .map(|file| {
             attribution.run(|| {
-                if !is_searchable_text_file(&file) {
-                    return (None, None);
-                }
-                let contents = match project.read_source(&file) {
-                    Ok(contents) => contents,
-                    Err(err) => {
+                let contents = match read_searchable(project, &file) {
+                    SearchRead::Text(contents) => contents,
+                    SearchRead::Skip => return (None, None),
+                    SearchRead::Unreadable(err) => {
                         return (
                             None,
                             Some(format!("read_source {}: {err}", rel_path_string(&file))),
@@ -506,16 +558,41 @@ fn compile_regexes(patterns: &[String], case_insensitive: bool) -> (Vec<Regex>, 
     (regexes, invalid_patterns)
 }
 
-// Reject binary files and files large enough to risk OOM if read into memory.
-// `is_binary` sniffs only the first 8 KB, so the size cap protects against
-// text-prefixed but otherwise massive files (generated artifacts, blobs).
-fn is_searchable_text_file(file: &ProjectFile) -> bool {
-    if file.is_binary().unwrap_or(true) {
-        return false;
-    }
-    match std::fs::metadata(file.abs_path()) {
-        Ok(meta) => meta.len() <= MAX_FILE_BYTES_FOR_CONTENT_SEARCH,
-        Err(_) => false,
+/// What a content search reads from one listed file.
+enum SearchRead {
+    Text(String),
+    /// Binary, over the size cap, or gone since it was listed.
+    Skip,
+    Unreadable(std::io::Error),
+}
+
+/// Read `file` for a content search through the project, which resolves it
+/// beneath the checkout that owns it and bounds the read, so containment is
+/// decided by the open that returns the bytes. Files large enough to risk
+/// memory are skipped unread; a NUL byte in the first 8 KB, or bytes the
+/// source decoder rejects as binary, mark a binary file.
+fn read_searchable(project: &dyn Project, file: &ProjectFile) -> SearchRead {
+    const SNIFF_BYTES: usize = 8192;
+    let limit = usize::try_from(MAX_FILE_BYTES_FOR_CONTENT_SEARCH).expect("cap fits usize");
+    match project.read_source_limited(file, limit) {
+        Ok(Some(text)) => {
+            let sniff = &text.as_bytes()[..text.len().min(SNIFF_BYTES)];
+            if sniff.contains(&0) {
+                SearchRead::Skip
+            } else {
+                SearchRead::Text(text)
+            }
+        }
+        Ok(None) => SearchRead::Skip,
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                || error.get_ref().is_some_and(|cause| {
+                    cause.is::<brokk_bifrost_core::analyzer::project::BinarySourceRejection>()
+                }) =>
+        {
+            SearchRead::Skip
+        }
+        Err(error) => SearchRead::Unreadable(error),
     }
 }
 

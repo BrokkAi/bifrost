@@ -1061,60 +1061,68 @@ fn complete_analysis_queries_seek_persistent_authority_tables() {
 fn stale_generation_reclamation_cost_plan_uses_gc_order_and_keyed_probes() {
     let store = AnalyzerStore::open_ephemeral().expect("ephemeral store");
     let conn = store.conn.lock().expect("store mutex");
-    let plan = conn
-        .prepare(&format!(
-            "EXPLAIN QUERY PLAN {}",
-            stale_generation_blob_costs_sql()
-        ))
-        .expect("prepare stale-generation GC plan")
-        .query_map([], |row| row.get::<_, String>(3))
-        .expect("query stale-generation GC plan")
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .expect("read stale-generation GC plan");
+    let sql = stale_generation_blob_costs_sql(&conn).unwrap();
+    for state in brokk_bifrost_core::cache_gc::PlannerStatisticsState::BOTH {
+        state.install(&conn);
+        let plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("prepare stale-generation GC plan")
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("query stale-generation GC plan")
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("read stale-generation GC plan");
 
-    let scans = plan
-        .iter()
-        .filter_map(|detail| {
-            detail
-                .split_once("SCAN ")
-                .and_then(|(_, tail)| tail.split_ascii_whitespace().next())
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        scans,
-        vec!["blobs"],
-        "GC may scan only the ordered blob inventory: {plan:#?}"
-    );
-    assert!(
-        plan.iter()
-            .any(|detail| { detail.contains("SCAN blobs USING INDEX idx_blobs_lang_generation") }),
-        "GC must consume stale blobs in its indexed order: {plan:#?}"
-    );
-    for alias in [
-        "epochs",
-        "meta",
-        "costs",
-        "manifest",
-        "reference_manifest",
-        "interior",
-    ] {
-        assert_plan_search(&plan, alias, "PRIMARY KEY");
+        let scans = plan
+            .iter()
+            .filter_map(|detail| {
+                detail
+                    .split_once("SCAN ")
+                    .and_then(|(_, tail)| tail.split_ascii_whitespace().next())
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            scans,
+            vec!["blobs"],
+            "GC may scan only the ordered blob inventory: {state:?}: {plan:#?}"
+        );
+        assert!(
+            plan.iter().any(|detail| {
+                detail.contains("SCAN blobs USING INDEX idx_blobs_lang_generation")
+            }),
+            "GC must consume stale blobs in its indexed order: {state:?}: {plan:#?}"
+        );
+        for alias in [
+            "epochs",
+            "meta",
+            "costs",
+            "manifest",
+            "reference_manifest",
+            "interior",
+        ] {
+            assert_plan_search(&plan, alias, "PRIMARY KEY");
+        }
+        assert_plan_search(
+            &plan,
+            "referrer",
+            "rust_crate_container_members_blob (blob_id=?)",
+        );
+        // Schema 117 left one `facts` alias in the reclamation cost: the canonical
+        // source-fact manifest. The four retired `structural_fact_*` families each
+        // had one of the other probes.
+        assert_eq!(
+            plan.iter()
+                .filter(|detail| detail.contains("SEARCH facts USING PRIMARY KEY"))
+                .count(),
+            1,
+            "the canonical source-fact family must be a keyed correlated probe: {state:?}: {plan:#?}"
+        );
+        assert!(
+            plan.iter().all(|detail| {
+                !detail.contains("AUTOMATIC") && !detail.contains("USE TEMP B-TREE")
+            }),
+            "GC must not synthesize an index or sort its ordered inventory: {state:?}: {plan:#?}"
+        );
     }
-    // Schema 117 left one `facts` alias in the reclamation cost: the canonical
-    // source-fact manifest. The four retired `structural_fact_*` families each
-    // had one of the other probes.
-    assert_eq!(
-        plan.iter()
-            .filter(|detail| detail.contains("SEARCH facts USING PRIMARY KEY"))
-            .count(),
-        1,
-        "the canonical source-fact family must be a keyed correlated probe: {plan:#?}"
-    );
-    assert!(
-        plan.iter()
-            .all(|detail| { !detail.contains("AUTOMATIC") && !detail.contains("USE TEMP B-TREE") }),
-        "GC must not synthesize an index or sort its ordered inventory: {plan:#?}"
-    );
 }
 
 #[cfg(any(test, feature = "test-support"))]

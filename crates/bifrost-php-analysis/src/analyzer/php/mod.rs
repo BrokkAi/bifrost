@@ -615,6 +615,7 @@ impl CodeUnitIndex for PhpAnalyzer {
     delegate_inner_methods! {
         fn owns_source_file(&self, file: &ProjectFile) -> bool;
         fn indexed_source_files(&self) -> brokk_bifrost_analysis::analyzer::QueryBatch<ProjectFile>;
+        fn known_refused_sources(&self) -> Vec<(Language, brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedFile)>;
     }
 
     delegate_inner_methods! {
@@ -1051,7 +1052,48 @@ static PHP_USAGE_STRATEGY: PhpUsageGraphStrategy = PhpUsageGraphStrategy::new();
 #[doc(hidden)]
 pub struct PhpSupport;
 
+struct PreparedResultUse(PhpCallResultUseIndex);
+
+impl brokk_bifrost_analysis::analyzer::usages::effects::PreparedCallResultUse
+    for PreparedResultUse
+{
+    fn at_span(
+        &self,
+        start_byte: usize,
+        end_byte: usize,
+    ) -> Result<
+        &brokk_bifrost_analysis::analyzer::CallResultUseSite,
+        brokk_bifrost_analysis::analyzer::CallResultUseOpenReason,
+    > {
+        self.0.at_span(start_byte, end_byte)
+    }
+}
+
 impl LanguageSupport for PhpSupport {
+    fn declared_scalar_types(
+        &self,
+        procedure: &brokk_bifrost_analysis::analyzer::semantic::ProcedureHandle,
+        prepared: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+    ) -> Option<
+        Vec<(
+            brokk_bifrost_analysis::analyzer::semantic::ValueId,
+            brokk_bifrost_analysis::analyzer::declared_scalar::DeclaredScalarType,
+        )>,
+    > {
+        Some(php_declared_scalar_types(procedure, prepared))
+    }
+
+    fn prepare_call_result_use(
+        &self,
+        root: tree_sitter::Node<'_>,
+        _source: &str,
+    ) -> Option<Box<dyn brokk_bifrost_analysis::analyzer::usages::effects::PreparedCallResultUse>>
+    {
+        Some(Box::new(PreparedResultUse(PhpCallResultUseIndex::new(
+            root,
+        ))))
+    }
+
     fn policy_lowering_identity(
         &self,
         _models: Option<

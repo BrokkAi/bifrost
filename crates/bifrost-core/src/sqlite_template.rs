@@ -73,6 +73,86 @@ fn family_prefix(family: &str) -> String {
     format!("{family}-template-")
 }
 
+/// The name prefix of a publication staging directory in the template directory.
+fn staging_prefix(family_prefix: &str) -> String {
+    format!("{family_prefix}staging")
+}
+
+/// Random characters after a staging directory's prefix, and the one file a
+/// publication staging directory holds: the layout the stale sweep recognizes.
+const STAGING_RANDOM_LEN: usize = 6;
+const STAGED_TEMPLATE_NAME: &str = "template";
+
+/// A fresh staging directory that only its owner can enter, so no other local
+/// user can replace its fixed child name before the copy opens it.
+fn owner_only_staging_dir(prefix: &str, parent: &Path) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix).rand_bytes(STAGING_RANDOM_LEN);
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    let dir = builder.tempdir_in(parent)?;
+    // The creation mode is masked by the umask; a restrictive one such as 0100
+    // would leave the owner unable to open the staged child, so set it exactly.
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        dir.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )?;
+    Ok(dir)
+}
+
+/// Whether `name` is a publication staging directory name: the staging prefix
+/// followed by the random suffix publication generates.
+fn is_publication_staging_name(name: &str, family_prefix: &str) -> bool {
+    name.strip_prefix(&staging_prefix(family_prefix))
+        .is_some_and(|suffix| {
+            suffix.len() == STAGING_RANDOM_LEN && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
+/// Remove a stale publication staging directory without recursion, and only when
+/// it holds exactly the publisher's layout: nothing, or one regular file named
+/// `STAGED_TEMPLATE_NAME`. Anything else is not ours and is kept whole. A staging
+/// directory another user left behind that this one cannot read is skipped, so
+/// it does not stop the sweep of the entries after it.
+fn remove_stale_staging_dir(path: &Path) -> std::io::Result<()> {
+    let skippable = |error: &std::io::Error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::PermissionDenied
+                | std::io::ErrorKind::DirectoryNotEmpty
+        )
+    };
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries.collect::<std::io::Result<Vec<_>>>(),
+        Err(error) => Err(error),
+    };
+    let entries = match entries {
+        Ok(entries) => entries,
+        Err(error) if skippable(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let staged_only = match entries.as_slice() {
+        [] => None,
+        [entry]
+            if entry.file_name() == STAGED_TEMPLATE_NAME
+                && entry.file_type().is_ok_and(|kind| kind.is_file()) =>
+        {
+            Some(entry.path())
+        }
+        _ => return Ok(()),
+    };
+    let removed = match staged_only {
+        Some(staged) => std::fs::remove_file(staged).and_then(|()| std::fs::remove_dir(path)),
+        None => std::fs::remove_dir(path),
+    };
+    match removed {
+        Err(error) if skippable(&error) => Ok(()),
+        result => result,
+    }
+}
+
 /// A file operation on a template or a seeded database failed.
 #[derive(Debug)]
 pub struct TemplateIoError {
@@ -158,15 +238,26 @@ pub fn seed_missing_database_with_finalizer<E: From<TemplateIoError>>(
     let parent = db_path
         .parent()
         .expect("a database path has a parent directory");
-    let staged = tempfile::Builder::new()
-        .prefix(".bifrost-seed")
-        .tempfile_in(parent)
-        .map_err(io_error("staging a database in", parent))?
-        .into_temp_path();
+    // Short names keep the staged path, which SQLite opens, within the length
+    // of the old staging file's path: the final name comes from the persist.
+    let staging_dir =
+        owner_only_staging_dir(".bs", parent).map_err(io_error("staging a database in", parent))?;
+    let staged_path = staging_dir.path().join("db");
     let template_path = template_dir.join(template.file_name());
-    match std::fs::copy(&template_path, &staged) {
+    let staged = tempfile::TempPath::try_from_path(staged_path.clone())
+        .map_err(io_error("staging a database in", parent))?;
+    match std::fs::copy(&template_path, &staged_path) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Owner-only, as the tempfile this replaced was: the store and the
+            // template published from it keep the mode of this file.
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            options
+                .open(&staged_path)
+                .map_err(io_error("staging a database in", parent))?;
             build(&staged)?;
             // The template is a machine-wide optimization. A read-only or
             // otherwise unwritable template directory must not fail an open
@@ -197,12 +288,12 @@ fn publish_template(
 ) -> Result<(), TemplateIoError> {
     std::fs::create_dir_all(template_dir).map_err(io_error("creating", template_dir))?;
     let family_prefix = family_prefix(family);
-    let staged = tempfile::Builder::new()
-        .prefix(&format!("{family_prefix}staging"))
-        .tempfile_in(template_dir)
-        .map_err(io_error("staging a template in", template_dir))?
-        .into_temp_path();
-    std::fs::copy(built, &staged).map_err(io_error("copying", built))?;
+    let staging_dir = owner_only_staging_dir(&staging_prefix(&family_prefix), template_dir)
+        .map_err(io_error("staging a template in", template_dir))?;
+    let staged_path = staging_dir.path().join(STAGED_TEMPLATE_NAME);
+    std::fs::copy(built, &staged_path).map_err(io_error("copying", built))?;
+    let staged = tempfile::TempPath::try_from_path(staged_path)
+        .map_err(io_error("staging a template in", template_dir))?;
     match staged.persist_noclobber(template) {
         Ok(()) => {
             if let Err(error) = remove_stale_templates(template_dir, &family_prefix, template) {
@@ -240,11 +331,122 @@ fn remove_stale_templates(
         if modified.elapsed().unwrap_or_default() < STALE_TEMPLATE_AGE {
             continue;
         }
-        match std::fs::remove_file(&path) {
+        // Publication stages each template in its own family-prefixed directory;
+        // one left behind by a killed process is stale like a leftover file.
+        let removed = if entry
+            .file_type()
+            .map_err(io_error("reading", &path))?
+            .is_dir()
+        {
+            // Only publication staging directories are ours, and even those are
+            // emptied of the staged copy rather than deleted recursively.
+            if !is_publication_staging_name(&entry.file_name().to_string_lossy(), family_prefix) {
+                continue;
+            }
+            remove_stale_staging_dir(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        match removed {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(io_error("removing", &path)(error)),
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    /// A publication staging directory left by a killed process is swept like a
+    /// stale template file, and it does not stop the sweep of the entries after it.
+    #[test]
+    #[hardwon(
+        "#14838: the stale sweep unlinked files from staging-named directories that held unrelated entries"
+    )]
+    fn stale_publication_staging_directories_are_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = family_prefix("fam");
+        let stale_dir = dir.path().join(format!("{prefix}stagingAb12Cd"));
+        std::fs::create_dir(&stale_dir).unwrap();
+        std::fs::write(stale_dir.join(STAGED_TEMPLATE_NAME), b"left behind").unwrap();
+        // Not the publisher's layout: the wrong suffix, or another file inside.
+        let lookalike_dir = dir.path().join(format!("{prefix}staging-backup"));
+        std::fs::create_dir(&lookalike_dir).unwrap();
+        let foreign_dir = dir.path().join(format!("{prefix}stagingZz99Yy"));
+        std::fs::create_dir(&foreign_dir).unwrap();
+        std::fs::write(foreign_dir.join("notes"), b"someone else's").unwrap();
+        std::fs::write(foreign_dir.join(STAGED_TEMPLATE_NAME), b"not ours either").unwrap();
+        // The staged name as a directory is not the publisher's regular file.
+        let nested_dir = dir.path().join(format!("{prefix}stagingQq77Rr"));
+        std::fs::create_dir_all(nested_dir.join(STAGED_TEMPLATE_NAME)).unwrap();
+        std::fs::write(nested_dir.join(STAGED_TEMPLATE_NAME).join("data"), b"keep").unwrap();
+        let stale_file = dir.path().join(format!("{prefix}old"));
+        std::fs::write(&stale_file, b"old").unwrap();
+        let current = dir.path().join(format!("{prefix}current"));
+        std::fs::write(&current, b"current").unwrap();
+        let unrelated_dir = dir.path().join(format!("{prefix}backup"));
+        std::fs::create_dir(&unrelated_dir).unwrap();
+        let old = filetime::FileTime::from_system_time(
+            std::time::SystemTime::now() - STALE_TEMPLATE_AGE - Duration::from_secs(60),
+        );
+        for path in [
+            &stale_dir,
+            &stale_file,
+            &current,
+            &unrelated_dir,
+            &lookalike_dir,
+            &foreign_dir,
+            &nested_dir,
+        ] {
+            filetime::set_file_mtime(path, old).unwrap();
+        }
+
+        remove_stale_templates(dir.path(), &prefix, &current).unwrap();
+
+        assert!(!stale_dir.exists());
+        assert!(!stale_file.exists());
+        assert!(current.exists(), "the current template is kept");
+        assert!(unrelated_dir.exists(), "only staging directories are swept");
+        assert!(lookalike_dir.exists(), "a non-publisher suffix is kept");
+        assert!(
+            foreign_dir.join(STAGED_TEMPLATE_NAME).exists() && foreign_dir.join("notes").exists(),
+            "a staging-named directory with other files is kept whole"
+        );
+        assert!(
+            nested_dir.join(STAGED_TEMPLATE_NAME).join("data").exists(),
+            "a staged name that is a directory is never deleted"
+        );
+    }
+
+    /// A database built because no template exists stays owner-only, and so
+    /// does the template published from it, whatever the process umask.
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#14838: a template miss built a store with the process umask, readable by other local users"
+    )]
+    fn a_database_built_without_a_template_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let template_dir = root.join("templates");
+        let db_path = root.join("store.db");
+        let template = Template::new("perm", 1, &[b"schema"]);
+        let created =
+            seed_missing_database::<String>(&db_path, Some(&template_dir), &template, |path| {
+                rusqlite::Connection::open(path)
+                    .and_then(|conn| conn.execute_batch("CREATE TABLE t(x)"))
+                    .map_err(|error| error.to_string())
+            })
+            .unwrap();
+        assert!(created);
+        for path in [db_path, template_dir.join(template.file_name())] {
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{} has mode {mode:o}", path.display());
+        }
+    }
 }

@@ -57,6 +57,7 @@ pub mod test_paths;
 pub mod tree_walk;
 pub mod type_relations;
 pub mod usages;
+pub mod version_range;
 pub mod weighted_cache;
 pub mod work_budget;
 
@@ -69,9 +70,10 @@ pub use definition_lookup::{
     RelationalDefinitionValue, RelationalFrontierOutcome, RelationalName, RelationalPointOutcome,
 };
 pub use model::{
-    CodeUnit, DeclarationId, Language, PackageAnchor, ProjectFile, Range, SemanticAbsenceProof,
-    SemanticDiagnostic, SemanticDiagnosticDomain, SemanticDiagnosticIncompleteReason,
-    SemanticDiagnosticOutcome, SemanticDiagnosticReport, SemanticDiagnosticReportStatus,
+    CodeUnit, DeclarationId, Language, PackageAnchor, PhysicalDeclarationKey, ProjectFile, Range,
+    SemanticAbsenceProof, SemanticDiagnostic, SemanticDiagnosticDomain,
+    SemanticDiagnosticIncompleteReason, SemanticDiagnosticOutcome, SemanticDiagnosticReport,
+    SemanticDiagnosticReportStatus,
 };
 
 pub mod js_ts_facts;

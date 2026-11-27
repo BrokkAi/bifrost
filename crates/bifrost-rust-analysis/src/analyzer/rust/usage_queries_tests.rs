@@ -35,6 +35,71 @@ mod tests {
     use brokk_bifrost_rust::usage_queries::{RustUsageQueries, compose_module};
     use brokk_bifrost_test_macros::hardwon;
     use std::sync::Arc;
+    fn included_declaration_fixture() -> (BuiltInlineTestProject, RustAnalyzer, ProjectFile) {
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"placed_keys\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file("src/lib.rs", "include!(\"generated.rs\");\n")
+            .file(
+                "src/generated.rs",
+                "pub struct Target; pub type Alias = Target;\n",
+            )
+            .build();
+        let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        let file = fixture.file("src/generated.rs");
+        (fixture, analyzer, file)
+    }
+
+    #[test]
+    #[hardwon("#14928: mounted declarations missed the physical source-properties keys")]
+    fn mounted_rust_declarations_have_source_properties() {
+        let (_fixture, analyzer, file) = included_declaration_fixture();
+        let facts = RustUsageQueries::new(&analyzer)
+            .declaration_facts_of(&file)
+            .expect("included declarations have canonical source properties");
+        assert!(
+            facts
+                .identities
+                .iter()
+                .any(|(unit, _)| unit.fq_name() == "placed_keys.Target")
+        );
+    }
+
+    #[test]
+    #[hardwon("#14928: the Rust alias inventory rejected a placed CodeUnit")]
+    fn mounted_rust_type_alias_keeps_alias_classification() {
+        let (_fixture, analyzer, file) = included_declaration_fixture();
+        let alias = analyzer
+            .declarations(&file)
+            .into_iter()
+            .find(|unit| unit.fq_name() == "placed_keys.Alias")
+            .expect("mounted alias");
+        assert!(analyzer.is_type_alias(&alias), "{alias:?}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#14928: named and bulk Rust declarations returned physical rather than mounted units"
+    )]
+    fn rust_named_declarations_share_file_placement() {
+        let (_fixture, analyzer, file) = included_declaration_fixture();
+        let target = analyzer
+            .declarations(&file)
+            .into_iter()
+            .find(|unit| unit.fq_name() == "placed_keys.Target")
+            .expect("mounted type");
+        assert_eq!(
+            analyzer.declarations_named(&file, "Target").as_slice(),
+            std::slice::from_ref(&target)
+        );
+        assert!(analyzer.declares(&file, &target));
+        assert!(
+            analyzer.declarations_of_files(std::slice::from_ref(&file))[&file].contains(&target)
+        );
+    }
+
     /// Two files with modules, imports, a re-export, and a name that occurs in
     /// one file's code and another file's comment only.
     fn analyzer_with_fixture() -> (tempfile::TempDir, RustAnalyzer, ProjectFile, ProjectFile) {
@@ -202,10 +267,11 @@ pub mod nested {
         let properties = analyzer
             .declaration_source_properties(&file, &|| true)
             .expect("canonical declaration properties");
-        let (unit, repeated_properties) = properties
+        let (key, repeated_properties) = properties
             .iter()
-            .find(|(unit, _)| unit.identifier() == "repeated")
+            .find(|(unit, _)| unit.as_unit().identifier() == "repeated")
             .expect("repeated embedded CodeUnit");
+        let unit = key.as_unit();
         assert_eq!(repeated_properties.len(), 2);
         assert_ne!(
             repeated_properties[0].declaration,
@@ -659,7 +725,7 @@ pub mod nested {
             .expect("uncancelled read retries after cancellation");
         let repeated = properties
             .iter()
-            .find(|(unit, _)| unit.identifier() == "repeated")
+            .find(|(unit, _)| unit.as_unit().identifier() == "repeated")
             .expect("retried repeated declaration properties");
         assert_eq!(repeated.1.len(), 2);
     }

@@ -61,13 +61,13 @@
 --
 -- The mirror direction is `temp.selected_rust_added_edges` (the last statement):
 -- a module or include edge that a changed declaring file's selected blob holds
--- and the persisted topology lacks. Nothing places the module or file it names,
+-- and the persisted summary lacks. Nothing places the module or file it names,
 -- so a reader that treats "no placement" as "not part of the crate" would answer
 -- Complete. A `mod x;` row names each file it can mount in `target_path`, by the
 -- module walk's own rule (`cr_module_candidates`), so a reader that asks whether a
 -- path is the target of an added edge also covers a new `x.rs`. Activation is three-valued (the rule is above the final SELECT): an
 -- edge that is active or unknown in the selection is added unless the persisted
--- topology holds its counterpart. A selected active `mod x;` is added unless the persisted blob held
+-- summary holds its counterpart. A selected active `mod x;` is added unless the persisted blob held
 -- the same edge (same parent and child module path, same `#[path]` value, same
 -- inline `#[path]` chain: the same target file, since the declaring file and its
 -- own placement did not move) and a persisted declared placement exists at the
@@ -696,10 +696,10 @@ changed(rel_path, base_blob, new_blob) AS MATERIALIZED (
       AND include.include_start BETWEEN inner_declaration.body_start_byte AND inner_declaration.body_end_byte-1)
 )
 -- An edge is added when it is not provably inactive in the selection (`activation`
--- 1 or -1) and has no counterpart in the persisted topology. The counterpart must
+-- 1 or -1) and has no counterpart in the persisted summary. The counterpart must
 -- agree in kind: a persisted edge of the same key that was active and is placed
 -- vouches for a selected active edge, and a persisted edge that was unknown
--- vouches for a selected unknown one (the persisted topology holds its
+-- vouches for a selected unknown one (the persisted summary holds its
 -- `unknown_activation` gap). Every other pairing is an addition: an unknown
 -- selected edge has no placement and no gap of its own when the persisted blob
 -- lacked it or held it inactive, and a selected edge that turned unknown or

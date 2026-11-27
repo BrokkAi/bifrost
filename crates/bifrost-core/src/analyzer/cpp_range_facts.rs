@@ -67,3 +67,13 @@ pub enum CppRangeFactOutcome {
     NotApplicable,
     Incomplete(&'static str),
 }
+
+/// The direct C/C++ range rule a language provider is asked to qualify for one
+/// exact selected syntax range (a call or a loop).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CppRangeRule {
+    BadStrncpySize,
+    InconsistentLoopDirection,
+    UnsafeArrayForDaysOfTheYear,
+    NetworkToHostFunctionAsArrayBound,
+}

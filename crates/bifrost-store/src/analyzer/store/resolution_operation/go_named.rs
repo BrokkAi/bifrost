@@ -555,6 +555,8 @@ impl GoPreparedImportContext {
                         | ResolutionIncompleteReason::TimeBudgetExceeded(_)
                         | ResolutionIncompleteReason::UnmountedFile { .. }
                         | ResolutionIncompleteReason::OverlayFrontierUnknown(_)
+                        | ResolutionIncompleteReason::InactiveCfgTarget(_)
+                        | ResolutionIncompleteReason::StoredGap { .. }
                         | ResolutionIncompleteReason::Unclassified(_) => panic!(
                             "request-only completion cannot enter a diagnostic snapshot: {reason:?}"
                         ),

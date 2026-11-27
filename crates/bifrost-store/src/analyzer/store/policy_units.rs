@@ -27,7 +27,7 @@ use brokk_bifrost_semantic::analyzer::semantic::read_ledger::SelectionRead;
 #[cfg(test)]
 use brokk_bifrost_semantic::analyzer::semantic::read_ledger::{FactSubject, WorkspaceFactFamily};
 use git2::Oid;
-use rusqlite::{OptionalExtension, TransactionBehavior, params, params_from_iter};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use std::collections::HashMap;
 
 use super::{PARSED_BLOB_COMPLETE_CONDITION, Result, StoreError};
@@ -269,6 +269,7 @@ pub struct PolicyUnitRow {
     pub product_kind: String,
     /// The product as canonical JSON.
     pub product: String,
+    pub peak_tracked_bytes: Option<u64>,
     pub read_set_digest: [u8; 32],
     pub reads: Vec<ReadKey>,
     /// The content identities of the workspace snapshots this unit's
@@ -442,13 +443,6 @@ fn replay_evidence(
     })
 }
 
-/// The columns of `policy_units` a load needs, in one place so the reader and
-/// the row decoder cannot disagree about their order.
-const UNIT_COLUMNS: &str = "units.unit_id, units.policy_semantic_hash, units.family, \
-     units.partition_kind, units.seed_rel_path, units.seed_blob_oid, units.binding_digest, units.subjects_digest, units.root_locator, units.root_compilation, units.selector_digest, units.prefix_cut_digest, units.prefix_input_digest, units.anchor_locator, units.compilation_digest, \
-     units.lang, units.configuration_fingerprint, units.active_model_set_hash, \
-     units.engine_epoch, units.product_kind, json(units.product), units.read_set_digest, units.operand_question_digest";
-
 impl AnalyzerStore {
     /// Publish `units`, replacing any row already published under the same key.
     ///
@@ -523,100 +517,50 @@ impl AnalyzerStore {
     /// The published units for `keys`, in the same order, with `None` where
     /// nothing was published.
     ///
-    /// One query per batch of keys rather than one per key: a policy asks about
-    /// every seed file of the workspace, and a per-key round trip would make
-    /// verification cost a query per file before it reads a single fact.
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    /// Partition tuples travel as one JSON array parameter (`json_each`),
+    /// chunked by measured UTF-8 bytes against the connection's
+    /// `SQLITE_LIMIT_LENGTH` via the shared store helper. That keeps the bound
+    /// variable count constant regardless of how many units a policy asks
+    /// about (#14590) while seeking the unique index once per partition.
     pub fn policy_units_for_keys(
         &self,
         keys: &[PolicyUnitRowKey],
     ) -> Result<Vec<Option<PolicyUnitRow>>> {
+        self.policy_units_for_keys_with_peak_limit(keys, None)
+    }
+
+    pub fn policy_units_for_keys_with_peak_limit(
+        &self,
+        keys: &[PolicyUnitRowKey],
+        max_peak: Option<usize>,
+    ) -> Result<Vec<Option<PolicyUnitRow>>> {
+        let (rows, _) = self.policy_units_for_keys_with_limits(keys, max_peak, None)?;
+        Ok(rows)
+    }
+
+    /// Load published policy units for `keys`, skipping products whose recorded
+    /// peak exceeds `max_peak` and stopping materialization before the batch
+    /// exceeds `max_batch_bytes`. Returns `(rows, truncated)` where `truncated`
+    /// is true when one or more peak-admissible units were skipped because of
+    /// `max_batch_bytes`.
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    pub fn policy_units_for_keys_with_limits(
+        &self,
+        keys: &[PolicyUnitRowKey],
+        max_peak: Option<usize>,
+        max_batch_bytes: Option<usize>,
+    ) -> Result<(Vec<Option<PolicyUnitRow>>, bool)> {
         if keys.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
-        let conn = self.read_conn()?;
-        let mut found: HashMap<PolicyUnitRowKey, PolicyUnitRow> = HashMap::new();
-        // The key columns every unit of one lookup shares are equality-tested
-        // and the partitions are a row-value list, so the unique index answers
-        // the whole batch with one seek per partition.
-        let mut parameters: Vec<String> = Vec::with_capacity(5 + keys.len() * 4);
-        let head = &keys[0];
-        parameters.push(head.policy_semantic_hash.clone());
-        parameters.push(head.family.clone());
-        parameters.push(head.configuration_fingerprint.clone());
-        parameters.push(head.active_model_set_hash.clone());
-        parameters.push(head.engine_epoch.clone());
-        let mut values = String::new();
-        for (index, key) in keys.iter().enumerate() {
-            assert_eq!(
-                (
-                    &key.policy_semantic_hash,
-                    &key.family,
-                    &key.configuration_fingerprint,
-                    &key.active_model_set_hash,
-                    &key.engine_epoch
-                ),
-                (
-                    &head.policy_semantic_hash,
-                    &head.family,
-                    &head.configuration_fingerprint,
-                    &head.active_model_set_hash,
-                    &head.engine_epoch
-                ),
-                "one unit lookup asks about one policy under one engine"
-            );
-            let (rel_path, blob_oid, digests) = key.partition.key_columns();
-            parameters.push(key.partition.kind().to_string());
-            parameters.push(rel_path);
-            parameters.push(blob_oid);
-            parameters.extend(digests);
-            if index > 0 {
-                values.push(',');
-            }
-            values.push_str("(?,?,?,?,?,?,?,?,?,?,?,?,?)");
-        }
-        let sql = policy_unit_batch_sql(&values);
-        let mut statement = conn.prepare_cached(&sql)?;
-        let mut rows = statement.query(params_from_iter(parameters.iter()))?;
-        let mut keys_by_id: HashMap<i64, PolicyUnitRowKey> = HashMap::new();
-        while let Some(row) = rows.next()? {
-            let (unit_id, mut unit) = decode_unit_row(row)?;
-            // Unsupported products still own attestations whose stored shape
-            // must be validated before the product can be omitted.
-            keys_by_id.insert(unit_id, unit.key.clone());
-            unit.reads = match load_unit_reads(&conn, unit_id) {
-                Ok(reads) => reads,
-                Err(error) if error.is_unsupported_read_key() => continue,
-                Err(error) => return Err(error),
-            };
-            found.insert(unit.key.clone(), unit);
-        }
-        if !keys_by_id.is_empty() {
-            // One statement for the whole batch's snapshots, newest first, so
-            // each unit keeps its most recent attestations.
-            let ids = serde_json::to_string(&keys_by_id.keys().collect::<Vec<_>>())
-                .expect("unit ids serialize");
-            let mut statement = conn.prepare_cached(POLICY_UNIT_SNAPSHOTS_SQL)?;
-            let mut rows = statement.query(params![ids])?;
-            while let Some(row) = rows.next()? {
-                let unit_id = row.get::<_, i64>(0)?;
-                let snapshot = row.get::<_, Vec<u8>>(1)?;
-                let snapshot = <[u8; 32]>::try_from(snapshot.as_slice()).map_err(|_| {
-                    StoreError::new(format!(
-                        "policy unit {unit_id} is attested on a content identity of {} bytes",
-                        snapshot.len()
-                    ))
-                })?;
-                // The absent products are precisely those with unsupported
-                // receipts. Their attestation was checked above as well.
-                if let Some(unit) = found.get_mut(&keys_by_id[&unit_id])
-                    && unit.snapshots.len() < MAX_UNIT_SNAPSHOTS
-                {
-                    unit.snapshots.push(snapshot);
-                }
-            }
-        }
-        Ok(keys.iter().map(|key| found.remove(key)).collect())
+        let mut conn = self.read_conn()?;
+        // Hold one read transaction across all partition batches, read-key
+        // loads, and snapshot batches so concurrent writes or rowid reuse
+        // cannot split a single prefetch across SQLite snapshots.
+        let tx = conn.transaction()?;
+        let (rows, truncated) = policy_units_for_keys_on(&tx, keys, max_peak, max_batch_bytes)?;
+        tx.commit()?;
+        Ok((rows, truncated))
     }
 
     /// Record exhaustive policy answers over one committed subtree.
@@ -1021,21 +965,308 @@ impl AnalyzerStore {
     }
 }
 
-/// The batched unit lookup, with `values` holding one 13-column row per
-/// requested partition.
+fn policy_unit_row_materialized_bytes(unit: &PolicyUnitRow) -> usize {
+    let mut heap = super::cache_budget::RetainedHeap::allocated();
+    heap.add(std::mem::size_of::<PolicyUnitRow>());
+    match &unit.key.partition {
+        PolicyUnitPartitionRow::Whole | PolicyUnitPartitionRow::Operand { .. } => {}
+        PolicyUnitPartitionRow::Seed { rel_path, .. }
+        | PolicyUnitPartitionRow::Binding { rel_path, .. }
+        | PolicyUnitPartitionRow::AssertFile { rel_path, .. }
+        | PolicyUnitPartitionRow::Root { rel_path, .. }
+        | PolicyUnitPartitionRow::Selector { rel_path, .. }
+        | PolicyUnitPartitionRow::Prefix { rel_path, .. }
+        | PolicyUnitPartitionRow::Output { rel_path, .. } => {
+            heap.add_allocation(rel_path.capacity())
+        }
+    }
+    for text in [
+        &unit.key.policy_semantic_hash,
+        &unit.key.family,
+        &unit.key.configuration_fingerprint,
+        &unit.key.active_model_set_hash,
+        &unit.key.engine_epoch,
+        &unit.product_kind,
+        &unit.product,
+    ] {
+        heap.add_allocation(text.capacity());
+    }
+    match &unit.key.partition {
+        PolicyUnitPartitionRow::Binding { binding, .. } => heap.add_allocation(binding.capacity()),
+        PolicyUnitPartitionRow::AssertFile { subjects, .. } => {
+            heap.add_allocation(subjects.capacity())
+        }
+        PolicyUnitPartitionRow::Root {
+            locator,
+            compilation,
+            ..
+        } => {
+            heap.add_allocation(locator.capacity());
+            heap.add_allocation(compilation.capacity());
+        }
+        PolicyUnitPartitionRow::Selector { selector, .. } => {
+            heap.add_allocation(selector.capacity())
+        }
+        PolicyUnitPartitionRow::Prefix { cut, input, .. } => {
+            heap.add_allocation(cut.capacity());
+            heap.add_allocation(input.capacity());
+        }
+        PolicyUnitPartitionRow::Output {
+            anchor,
+            compilation,
+            ..
+        } => {
+            heap.add_allocation(anchor.capacity());
+            heap.add_allocation(compilation.capacity());
+        }
+        PolicyUnitPartitionRow::Operand { question } => heap.add_allocation(question.capacity()),
+        PolicyUnitPartitionRow::Whole | PolicyUnitPartitionRow::Seed { .. } => {}
+    }
+    heap.vec(&unit.reads);
+    for read in &unit.reads {
+        super::cache_budget::retained_read_key(&mut heap, read);
+    }
+    // Account up front for the snapshot attestations populated right after the
+    // unit batch finishes (at most MAX_UNIT_SNAPSHOTS entries per unit).
+    let snapshot_slots = unit.snapshots.capacity().max(MAX_UNIT_SNAPSHOTS);
+    heap.add_allocation(snapshot_slots.saturating_mul(std::mem::size_of::<[u8; 32]>()));
+    heap.total()
+}
+
+/// Load published policy units for `keys` on `conn`, chunking both the
+/// partition lookup and snapshot lookup by `conn`'s `SQLITE_LIMIT_LENGTH`.
+fn policy_units_for_keys_on(
+    conn: &rusqlite::Connection,
+    keys: &[PolicyUnitRowKey],
+    max_peak: Option<usize>,
+    max_batch_bytes: Option<usize>,
+) -> Result<(Vec<Option<PolicyUnitRow>>, bool)> {
+    if keys.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let head = &keys[0];
+    for key in keys {
+        assert_eq!(
+            (
+                &key.policy_semantic_hash,
+                &key.family,
+                &key.configuration_fingerprint,
+                &key.active_model_set_hash,
+                &key.engine_epoch
+            ),
+            (
+                &head.policy_semantic_hash,
+                &head.family,
+                &head.configuration_fingerprint,
+                &head.active_model_set_hash,
+                &head.engine_epoch
+            ),
+            "one unit lookup asks about one policy under one engine"
+        );
+    }
+    let mut found: HashMap<PolicyUnitRowKey, PolicyUnitRow> = HashMap::new();
+    let mut keys_by_id: HashMap<i64, PolicyUnitRowKey> = HashMap::new();
+    let mut materialized_bytes = 0usize;
+    let mut truncated = false;
+    let max_peak_i64 = max_peak.map(|peak| i64::try_from(peak).unwrap_or(i64::MAX));
+    let max_batch_i64 = max_batch_bytes.map(|limit| i64::try_from(limit).unwrap_or(i64::MAX));
+    let mut statement = conn.prepare_cached(POLICY_UNIT_BATCH_SQL)?;
+    super::for_each_json_array_batch(
+        conn,
+        "policy_units",
+        "POLICY_UNIT_BATCH_SQL",
+        keys.iter().map(|key| {
+            let (rel_path, blob_oid, digests) = key.partition.key_columns();
+            let [d0, d1, d2, d3, d4, d5, d6, d7, d8, d9] = digests;
+            [
+                key.partition.kind().to_owned(),
+                rel_path,
+                blob_oid,
+                d0,
+                d1,
+                d2,
+                d3,
+                d4,
+                d5,
+                d6,
+                d7,
+                d8,
+                d9,
+            ]
+        }),
+        |partitions_json| {
+            let mut rows = statement.query(params![
+                &head.policy_semantic_hash,
+                &head.family,
+                &head.configuration_fingerprint,
+                &head.active_model_set_hash,
+                &head.engine_epoch,
+                partitions_json,
+                max_peak_i64,
+                max_batch_i64,
+            ])?;
+            while let Some(row) = rows.next()? {
+                let product = row.get::<_, Option<String>>(20)?;
+                let Some(product) = product else {
+                    if let Some(limit) = max_batch_i64 {
+                        let raw_len = row.get::<_, i64>(24)?;
+                        if raw_len > limit {
+                            let product_kind = row.get::<_, String>(19)?;
+                            let peak = row.get::<_, Option<i64>>(23)?;
+                            let peak_admitted = match (peak, max_peak_i64) {
+                                (Some(p), None) => p >= 0,
+                                (Some(p), Some(cap)) => p >= 0 && p <= cap,
+                                (None, None) => true,
+                                (None, Some(_)) => {
+                                    !matches!(product_kind.as_str(), "rows" | "selector" | "prefix")
+                                }
+                            };
+                            if peak_admitted {
+                                truncated = true;
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    continue;
+                };
+                if let Some(limit) = max_batch_bytes
+                    && materialized_bytes.saturating_add(product.capacity()) > limit
+                {
+                    truncated = true;
+                    return Ok(false);
+                }
+                let (unit_id, mut unit) = decode_unit_row(row, product)?;
+                if keys_by_id.contains_key(&unit_id) {
+                    continue;
+                }
+                let base_unit_bytes = policy_unit_row_materialized_bytes(&unit);
+                let remaining_for_reads = if let Some(limit) = max_batch_bytes {
+                    let Some(remaining) =
+                        limit.checked_sub(materialized_bytes.saturating_add(base_unit_bytes))
+                    else {
+                        truncated = true;
+                        return Ok(false);
+                    };
+                    Some(remaining)
+                } else {
+                    None
+                };
+                unit.reads = match load_unit_reads_bounded(conn, unit_id, remaining_for_reads) {
+                    Ok(Some(reads)) => reads,
+                    Ok(None) => {
+                        truncated = true;
+                        return Ok(false);
+                    }
+                    Err(error) if error.is_unsupported_read_key() => {
+                        // Unsupported products still own attestations whose
+                        // stored shape must be validated before omission.
+                        keys_by_id.insert(unit_id, unit.key.clone());
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                let unit_bytes = policy_unit_row_materialized_bytes(&unit);
+                if let Some(limit) = max_batch_bytes
+                    && materialized_bytes.saturating_add(unit_bytes) > limit
+                {
+                    truncated = true;
+                    return Ok(false);
+                }
+                materialized_bytes = materialized_bytes.saturating_add(unit_bytes);
+                keys_by_id.insert(unit_id, unit.key.clone());
+                found.insert(unit.key.clone(), unit);
+            }
+            Ok(true)
+        },
+    )?;
+    if !keys_by_id.is_empty() {
+        // Load snapshots newest first in batches bounded by the
+        // connection's SQLITE_LIMIT_LENGTH; each unit id is unique across
+        // batches so per-unit recency truncation stays exact.
+        let mut statement = conn.prepare_cached(POLICY_UNIT_SNAPSHOTS_SQL)?;
+        super::for_each_json_array_batch(
+            conn,
+            "policy_unit_snapshots",
+            "POLICY_UNIT_SNAPSHOTS_SQL",
+            keys_by_id.keys().copied(),
+            |ids| {
+                let mut rows = statement.query(params![ids])?;
+                while let Some(row) = rows.next()? {
+                    let unit_id = row.get::<_, i64>(0)?;
+                    let snapshot = row.get::<_, Vec<u8>>(1)?;
+                    let snapshot = <[u8; 32]>::try_from(snapshot.as_slice()).map_err(|_| {
+                        StoreError::new(format!(
+                            "policy unit {unit_id} is attested on a content identity of {} bytes",
+                            snapshot.len()
+                        ))
+                    })?;
+                    // The absent products are precisely those with unsupported
+                    // receipts. Their attestation was checked above as well.
+                    if let Some(unit) = found.get_mut(&keys_by_id[&unit_id])
+                        && unit.snapshots.len() < MAX_UNIT_SNAPSHOTS
+                    {
+                        unit.snapshots.push(snapshot);
+                    }
+                }
+                Ok(true)
+            },
+        )?;
+    }
+    let mut remaining: HashMap<&PolicyUnitRowKey, usize> = HashMap::with_capacity(keys.len());
+    for key in keys {
+        *remaining.entry(key).or_insert(0) += 1;
+    }
+    Ok((
+        keys.iter()
+            .map(|key| {
+                let count = remaining
+                    .get_mut(key)
+                    .expect("every requested key was counted");
+                *count -= 1;
+                if *count == 0 {
+                    found.remove(key)
+                } else {
+                    found.get(key).cloned()
+                }
+            })
+            .collect(),
+        truncated,
+    ))
+}
+
+/// The batched unit lookup, with `?6` holding a JSON array of 13-element
+/// partition string arrays.
 ///
 /// Shared with the query-plan pin, which asserts that this exact statement
 /// seeks the unit key index instead of scanning the table.
-pub(crate) fn policy_unit_batch_sql(values: &str) -> String {
-    format!(
-        "SELECT {UNIT_COLUMNS} FROM policy_units AS units
-         WHERE policy_semantic_hash = ?1 AND family = ?2
-           AND configuration_fingerprint = ?3 AND active_model_set_hash = ?4
-           AND engine_epoch = ?5
-           AND (partition_kind, seed_rel_path, seed_blob_oid, binding_digest, subjects_digest, root_locator, root_compilation, selector_digest, prefix_cut_digest, prefix_input_digest, anchor_locator, compilation_digest, operand_question_digest)
-               IN (VALUES {values})"
-    )
-}
+pub(crate) const POLICY_UNIT_BATCH_SQL: &str = "SELECT units.unit_id, units.policy_semantic_hash, units.family, \
+     units.partition_kind, units.seed_rel_path, units.seed_blob_oid, units.binding_digest, units.subjects_digest, units.root_locator, units.root_compilation, units.selector_digest, units.prefix_cut_digest, units.prefix_input_digest, units.anchor_locator, units.compilation_digest, \
+     units.lang, units.configuration_fingerprint, units.active_model_set_hash, \
+     units.engine_epoch, units.product_kind, \
+     CASE WHEN (?8 IS NULL OR length(units.product) <= ?8) AND units.peak_tracked_bytes >= 0 AND (?7 IS NULL OR units.peak_tracked_bytes <= ?7) \
+          THEN json(units.product) \
+          WHEN (?8 IS NULL OR length(units.product) <= ?8) AND units.peak_tracked_bytes IS NULL AND (?7 IS NULL OR units.product_kind NOT IN ('rows', 'selector', 'prefix')) \
+          THEN json(units.product) END, units.read_set_digest, units.operand_question_digest, units.peak_tracked_bytes, length(units.product) \
+     FROM json_each(?6) AS requested \
+     CROSS JOIN policy_units AS units \
+       ON units.policy_semantic_hash = ?1 \
+      AND units.family = ?2 \
+      AND units.configuration_fingerprint = ?3 \
+      AND units.active_model_set_hash = ?4 \
+      AND units.engine_epoch = ?5 \
+      AND units.partition_kind = requested.value ->> 0 \
+      AND units.seed_rel_path = requested.value ->> 1 \
+      AND units.seed_blob_oid = requested.value ->> 2 \
+      AND units.binding_digest = requested.value ->> 3 \
+      AND units.subjects_digest = requested.value ->> 4 \
+      AND units.root_locator = requested.value ->> 5 \
+      AND units.root_compilation = requested.value ->> 6 \
+      AND units.selector_digest = requested.value ->> 7 \
+      AND units.prefix_cut_digest = requested.value ->> 8 \
+      AND units.prefix_input_digest = requested.value ->> 9 \
+      AND units.anchor_locator = requested.value ->> 10 \
+      AND units.compilation_digest = requested.value ->> 11 \
+      AND units.operand_question_digest = requested.value ->> 12";
 
 /// The snapshots every unit of one lookup batch is attested on, newest first.
 ///
@@ -1169,10 +1400,10 @@ fn write_unit(
            seed_blob_oid, binding_digest, subjects_digest, root_locator, root_compilation, selector_digest, prefix_cut_digest, prefix_input_digest, anchor_locator, compilation_digest, operand_question_digest, seed_blob_id, lang,
            configuration_fingerprint, active_model_set_hash, engine_epoch,
            completion, budget_mode, product_kind, product, read_set_digest,
-           published_at
+           published_at, peak_tracked_bytes
          ) VALUES(
            ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, 'complete',
-           'exhaustive', ?21, jsonb(?22), ?23, ?24
+           'exhaustive', ?21, jsonb(?22), ?23, ?24, ?25
          )",
         params![
             key.policy_semantic_hash,
@@ -1190,6 +1421,7 @@ fn write_unit(
             unit.product,
             unit.read_set_digest.as_slice(),
             published_at,
+            unit.peak_tracked_bytes.map(|peak| i64::try_from(peak).unwrap_or(i64::MAX)),
         ],
     )?;
     let unit_id = conn.last_insert_rowid();
@@ -1340,8 +1572,9 @@ fn sweep_policy_rows(conn: &rusqlite::Connection, now: i64) -> rusqlite::Result<
     Ok(())
 }
 
-/// One unit row, without its reads. The columns are [`UNIT_COLUMNS`], in order.
-fn decode_unit_row(row: &rusqlite::Row<'_>) -> Result<(i64, PolicyUnitRow)> {
+/// One unit row, without its reads. The columns are selected by
+/// [`POLICY_UNIT_BATCH_SQL`], in order.
+fn decode_unit_row(row: &rusqlite::Row<'_>, product: String) -> Result<(i64, PolicyUnitRow)> {
     let unit_id = row.get::<_, i64>(0)?;
     let policy_semantic_hash = row.get::<_, String>(1)?;
     let family = row.get::<_, String>(2)?;
@@ -1365,7 +1598,7 @@ fn decode_unit_row(row: &rusqlite::Row<'_>) -> Result<(i64, PolicyUnitRow)> {
     let active_model_set_hash = row.get::<_, String>(17)?;
     let engine_epoch = row.get::<_, String>(18)?;
     let product_kind = row.get::<_, String>(19)?;
-    let product = row.get::<_, String>(20)?;
+    let peak_tracked_bytes = row.get::<_, Option<u64>>(23)?;
     let read_set_digest = row.get::<_, Vec<u8>>(21)?;
     let partition = match partition_kind.as_str() {
         "seed" | "binding" | "assert_file" | "root" | "selector" | "prefix" | "output" => {
@@ -1459,6 +1692,7 @@ fn decode_unit_row(row: &rusqlite::Row<'_>) -> Result<(i64, PolicyUnitRow)> {
             },
             product_kind,
             product,
+            peak_tracked_bytes,
             read_set_digest,
             reads: Vec::new(),
             snapshots: Vec::new(),
@@ -1493,8 +1727,17 @@ const EVALUATION_READS_SQL: &str =
     read_keys_by_membership!("policy_evaluation_reads", "evaluation_id");
 
 /// Every read key one unit recorded.
+#[cfg(test)]
 fn load_unit_reads(conn: &rusqlite::Connection, unit_id: i64) -> Result<Vec<ReadKey>> {
     load_read_keys(conn, UNIT_READS_SQL, unit_id)
+}
+
+fn load_unit_reads_bounded(
+    conn: &rusqlite::Connection,
+    unit_id: i64,
+    max_bytes: Option<usize>,
+) -> Result<Option<Vec<ReadKey>>> {
+    load_read_keys_bounded(conn, UNIT_READS_SQL, unit_id, max_bytes)
 }
 
 /// The read keys one membership statement selects for its owner row.
@@ -1503,13 +1746,28 @@ fn load_read_keys(
     sql: &'static str,
     owner: i64,
 ) -> Result<Vec<ReadKey>> {
+    load_read_keys_bounded(conn, sql, owner, None)
+        .map(|keys| keys.expect("unbounded read-key load never truncates"))
+}
+
+fn load_read_keys_bounded(
+    conn: &rusqlite::Connection,
+    sql: &'static str,
+    owner: i64,
+    max_bytes: Option<usize>,
+) -> Result<Option<Vec<ReadKey>>> {
     let mut statement = conn.prepare_cached(sql)?;
     let mut rows = statement.query(params![owner])?;
     let mut reads = ReadKeyBatch::default();
     while let Some(row) = rows.next()? {
         reads.push(row)?;
+        if let Some(limit) = max_bytes
+            && reads.materialized_bytes() > limit
+        {
+            return Ok(None);
+        }
     }
-    reads.finish_with(|keys, _| Ok(keys))
+    reads.finish_with(|keys, _| Ok(Some(keys)))
 }
 
 /// The read ids an evaluation recorded with the tree part each carries, in read
@@ -1890,10 +2148,141 @@ mod tests {
             seed_parse_variant: Some(ParseVariant::Empty),
             key: seed_key(rel_path),
             product_kind: "rows".to_string(),
+            peak_tracked_bytes: None,
             product: "{\"rows\":[]}".to_string(),
             read_set_digest: *read_set_digest(&reads).digest().as_bytes(),
             reads,
             snapshots: vec![SNAPSHOT],
+        }
+    }
+
+    #[test]
+    #[hardwon("#15280: SQLite materialized unit payloads before checking replay peaks")]
+    fn peak_limit_sql_does_not_materialize_refused_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            AnalyzerStore::open_persistent(&dir.path().join("policy-units.sqlite3")).unwrap();
+        let mut unit = unit_row("lib.rs", Vec::new());
+        unit.key.partition = PolicyUnitPartitionRow::Whole;
+        unit.peak_tracked_bytes = Some(512);
+        let key = unit.key.clone();
+        store.publish_policy_units(vec![unit]).unwrap();
+        store
+            .conn
+            .execute(|conn| {
+                conn.execute_batch(
+                    "PRAGMA ignore_check_constraints=ON;
+                UPDATE policy_units SET product=x'ff';
+                PRAGMA ignore_check_constraints=OFF;",
+                )
+            })
+            .unwrap();
+
+        let keys = [key];
+        assert!(
+            store
+                .policy_units_for_keys_with_peak_limit(&keys, Some(511))
+                .unwrap()[0]
+                .is_none()
+        );
+        assert!(
+            store
+                .policy_units_for_keys_with_peak_limit(&keys, Some(512))
+                .is_err(),
+            "the same payload fails if SQLite tries to materialize it"
+        );
+        for sql in [
+            "UPDATE policy_units SET peak_tracked_bytes=NULL",
+            "UPDATE policy_units SET peak_tracked_bytes=-1",
+        ] {
+            store
+                .conn
+                .execute(move |conn| conn.execute_batch(sql))
+                .unwrap();
+            assert!(
+                store
+                    .policy_units_for_keys_with_peak_limit(&keys, Some(512))
+                    .unwrap()[0]
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "481bc04d0739: macro keys violated persisted CHECKs and legacy keys corrupted products"
+    )]
+    fn macro_invocation_policy_keys_persist_and_legacy_products_recompute() {
+        use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
+        for decided in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("upgrade.sqlite3");
+            let store = AnalyzerStore::open_persistent(&path).unwrap();
+            let key = ReadKey::lookup(
+                LookupKind::RustMacroInvocations,
+                LookupQuestion::RustMacroInvocations {
+                    unit_key: StableDigest::sha256(b"owner"),
+                    module_path: "crate".into(),
+                    macro_name: "unknown".into(),
+                    decided,
+                },
+                StableDigest::sha256(b"answer"),
+            );
+            let mut unit = unit_row("src/lib.rs", vec![key]);
+            unit.key.partition = PolicyUnitPartitionRow::Operand {
+                question: StableDigest::sha256(b"macro inventory upgrade").to_string(),
+            };
+            unit.seed_parse_variant = None;
+            unit.product_kind = "prefix".into();
+            unit.product = "{\"operand\":[]}".into();
+            store.publish_policy_units(vec![unit.clone()]).unwrap();
+            assert_eq!(
+                store
+                    .policy_units_for_keys(std::slice::from_ref(&unit.key))
+                    .unwrap(),
+                vec![Some(unit.clone())]
+            );
+            // Recreate the previous codec, including its canonical hashes, then reopen
+            // the persisted product with the new reader and rebuild it on the miss.
+            let encode_legacy = |hash: &mut CanonicalHasher| {
+                hash.value(b"lookup");
+                hash.field("kind", b"rust_macro_invocations");
+                hash.field("question", b"rust_macro_invocations");
+                hash.field("unit_key", StableDigest::sha256(b"owner").as_bytes());
+                hash.field("module_path", b"crate");
+                hash.field("macro_name", b"unknown");
+                hash.field("digest", StableDigest::sha256(b"answer").as_bytes());
+            };
+            let mut legacy_key =
+                CanonicalHasher::new(crate::analyzer::read_ledger::READ_KEY_DOMAIN);
+            encode_legacy(&mut legacy_key);
+            let mut legacy_set = CanonicalHasher::new(b"bifrost-read-ledger:set:v1");
+            legacy_set.value(&1_u64.to_be_bytes());
+            encode_legacy(&mut legacy_set);
+            drop(store);
+            {
+                let conn = rusqlite::Connection::open(&path).unwrap();
+                conn.execute("UPDATE policy_read_keys SET site_ordinal=NULL,key_digest=?1 WHERE family='rust_macro_invocations'", [legacy_key.finish().as_slice()]).unwrap();
+                conn.execute(
+                    "UPDATE policy_units SET read_set_digest=?1",
+                    [legacy_set.finish().as_slice()],
+                )
+                .unwrap();
+            }
+            let store = AnalyzerStore::open_persistent(&path).unwrap();
+            assert_eq!(
+                store
+                    .policy_units_for_keys(std::slice::from_ref(&unit.key))
+                    .unwrap(),
+                vec![None]
+            );
+            store.publish_policy_units(vec![unit.clone()]).unwrap();
+            assert_eq!(
+                store
+                    .policy_units_for_keys(std::slice::from_ref(&unit.key))
+                    .unwrap(),
+                vec![Some(unit)]
+            );
         }
     }
 
@@ -1936,6 +2325,7 @@ mod tests {
             seed_parse_variant: Some(ParseVariant::Empty),
             key: assert_file_key("src/Main.java"),
             product_kind: "assert_file".to_string(),
+            peak_tracked_bytes: None,
             product: "{\"findings\":[]}".to_string(),
             read_set_digest: *read_set_digest(&reads).digest().as_bytes(),
             reads,
@@ -3131,6 +3521,7 @@ mod tests {
             seed_parse_variant: Some(ParseVariant::Empty),
             key: assert_file_key("src/Main.java"),
             product_kind: "rows".to_string(),
+            peak_tracked_bytes: None,
             product: "{\"rows\":[]}".to_string(),
             read_set_digest: *read_set_digest(&reads).digest().as_bytes(),
             reads,
@@ -3140,5 +3531,253 @@ mod tests {
         store
             .publish_policy_units(vec![mismatched])
             .expect_err("a file's findings are an assert's product, not a query's");
+    }
+
+    #[test]
+    #[hardwon(
+        "#14590: policy-unit prefetch bound 13 SQL variables per unit and failed above ~2,520 units"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#14590: lower SQLITE_LIMIT_LENGTH on the pooled reader to exercise multi-batch chunking"
+    )]
+    fn policy_units_for_keys_loads_more_than_three_thousand_units_and_chunks_by_sqlite_length_limit()
+     {
+        use rusqlite::StatementStatus;
+
+        const PUBLISHED_UNITS: usize = 3_100;
+        const MISSING_UNITS: usize = 100;
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let reads = vec![ReadKey::Epoch(StableDigest::sha256(b"epoch"))];
+        let mut units = Vec::with_capacity(PUBLISHED_UNITS + 2);
+        for index in 0..PUBLISHED_UNITS {
+            let mut unit = unit_row(&format!("src/unit_{index:04}.java"), reads.clone());
+            unit.product = format!(r#"{{"rows":[{index}]}}"#);
+            units.push(unit);
+        }
+        // Include a path with quotes, backslashes, and non-ASCII UTF-8 plus a
+        // non-Seed Operand partition to pin JSON escaping and all partition columns.
+        let mut special_path = unit_row("src/dir/\"quote\"\\caf\u{00e9}.java", reads.clone());
+        special_path.product = r#"{"rows":["special"]}"#.to_string();
+        special_path.snapshots = (1..=MAX_UNIT_SNAPSHOTS as u8 + 2)
+            .map(|byte| [byte; 32])
+            .collect();
+        let expected_special_snapshots: Vec<[u8; 32]> = (3..=MAX_UNIT_SNAPSHOTS as u8 + 2)
+            .rev()
+            .map(|byte| [byte; 32])
+            .collect();
+        units.push(special_path.clone());
+
+        let mut operand_unit = unit_row("unused.java", reads.clone());
+        operand_unit.key.partition = PolicyUnitPartitionRow::Operand {
+            question: StableDigest::sha256("operand-question").to_string(),
+        };
+        operand_unit.seed_parse_variant = None;
+        operand_unit.product_kind = "prefix".to_string();
+        operand_unit.product = r#"{"rows":["operand"]}"#.to_string();
+        units.push(operand_unit.clone());
+
+        assert_eq!(
+            store.publish_policy_units(units.clone()).unwrap(),
+            units.len()
+        );
+
+        // Interleave published, duplicate, special-char, operand, and missing keys
+        // in non-sorted order so completeness, dedup, and caller order are verified.
+        let mut requested = Vec::with_capacity(units.len() + MISSING_UNITS + 1);
+        requested.push(special_path.key.clone());
+        requested.push(operand_unit.key.clone());
+        for index in (0..PUBLISHED_UNITS).rev() {
+            requested.push(units[index].key.clone());
+            if index < MISSING_UNITS {
+                requested.push(seed_key(&format!("src/missing_{index:04}.java")));
+            }
+        }
+        // Duplicate of an already-requested published key must return Some too.
+        requested.push(special_path.key.clone());
+        assert!(requested.len() > 3_000);
+
+        let verify = |loaded: Vec<Option<PolicyUnitRow>>, phase: &str| {
+            assert_eq!(loaded.len(), requested.len(), "{phase}");
+            let mut present_count = 0;
+            let mut missing_count = 0;
+            for (expected_key, actual) in requested.iter().zip(loaded) {
+                match &expected_key.partition {
+                    PolicyUnitPartitionRow::Operand { .. } => {
+                        let row = actual.unwrap_or_else(|| panic!("{phase}: operand unit missing"));
+                        assert_eq!(row.key, *expected_key, "{phase}");
+                        assert_eq!(row.product, operand_unit.product, "{phase}");
+                        assert_eq!(row.reads, reads, "{phase}");
+                        assert_eq!(row.snapshots, vec![SNAPSHOT], "{phase}");
+                        present_count += 1;
+                    }
+                    PolicyUnitPartitionRow::Seed { rel_path, .. }
+                        if rel_path == "src/dir/\"quote\"\\caf\u{00e9}.java" =>
+                    {
+                        let row =
+                            actual.unwrap_or_else(|| panic!("{phase}: special-path unit missing"));
+                        assert_eq!(row.key, *expected_key, "{phase}");
+                        assert_eq!(row.product, special_path.product, "{phase}");
+                        assert_eq!(row.reads, reads, "{phase}");
+                        assert_eq!(row.snapshots, expected_special_snapshots, "{phase}");
+                        present_count += 1;
+                    }
+                    PolicyUnitPartitionRow::Seed { rel_path, .. } => {
+                        if let Some(index_str) = rel_path
+                            .strip_prefix("src/unit_")
+                            .and_then(|rest| rest.strip_suffix(".java"))
+                        {
+                            let index: usize = index_str.parse().unwrap();
+                            let row = actual.unwrap_or_else(|| {
+                                panic!("{phase}: published key {rel_path} was missing")
+                            });
+                            assert_eq!(row.key, *expected_key, "{phase}: {rel_path}");
+                            assert_eq!(row.product, format!(r#"{{"rows":[{index}]}}"#), "{phase}");
+                            assert_eq!(row.reads, reads, "{phase}: {rel_path}");
+                            assert_eq!(row.snapshots, vec![SNAPSHOT], "{phase}: {rel_path}");
+                            present_count += 1;
+                        } else {
+                            assert!(
+                                actual.is_none(),
+                                "{phase}: unpublished key {rel_path} unexpectedly loaded"
+                            );
+                            missing_count += 1;
+                        }
+                    }
+                    other => panic!("{phase}: unexpected partition {other:?}"),
+                }
+            }
+            assert_eq!(present_count, units.len() + 1, "{phase}");
+            assert_eq!(missing_count, MISSING_UNITS, "{phase}");
+        };
+
+        // 1. Default connection limits through public API: >3,000 keys (>39,000 old SQL variables).
+        let loaded = store
+            .policy_units_for_keys(&requested)
+            .expect("3,200+ policy unit keys must load without SQL variable overflow");
+        verify(loaded, "default limit");
+
+        // 2. Tight SQLITE_LIMIT_LENGTH on the actual reader connection: forces
+        //    multi-batch byte chunking on BOTH POLICY_UNIT_BATCH_SQL and
+        //    POLICY_UNIT_SNAPSHOTS_SQL and proves both execute > 1 batch.
+        let conn = store.read_conn().expect("checkout reader");
+        let previous_limit = conn
+            .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 4096)
+            .expect("lower SQLITE_LIMIT_LENGTH on reader");
+        let batch_runs_before = conn
+            .prepare_cached(POLICY_UNIT_BATCH_SQL)
+            .unwrap()
+            .get_status(StatementStatus::Run);
+        let snapshot_runs_before = conn
+            .prepare_cached(POLICY_UNIT_SNAPSHOTS_SQL)
+            .unwrap()
+            .get_status(StatementStatus::Run);
+        let (chunked, truncated) = policy_units_for_keys_on(&conn, &requested, None, None)
+            .expect("chunked lookup under lowered SQLITE_LIMIT_LENGTH must succeed");
+        assert!(!truncated);
+        let batch_runs_after = conn
+            .prepare_cached(POLICY_UNIT_BATCH_SQL)
+            .unwrap()
+            .get_status(StatementStatus::Run);
+        let snapshot_runs_after = conn
+            .prepare_cached(POLICY_UNIT_SNAPSHOTS_SQL)
+            .unwrap()
+            .get_status(StatementStatus::Run);
+        conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, previous_limit)
+            .expect("restore SQLITE_LIMIT_LENGTH on reader");
+        let batch_runs = batch_runs_after - batch_runs_before;
+        let snapshot_runs = snapshot_runs_after - snapshot_runs_before;
+        assert!(
+            batch_runs > 1,
+            "lowered SQLITE_LIMIT_LENGTH must split POLICY_UNIT_BATCH_SQL across batches: runs={batch_runs}"
+        );
+        assert!(
+            snapshot_runs > 1,
+            "lowered SQLITE_LIMIT_LENGTH must split POLICY_UNIT_SNAPSHOTS_SQL across batches: runs={snapshot_runs}"
+        );
+        verify(chunked, "lowered SQLITE_LIMIT_LENGTH on reader");
+
+        // 3. Tight max_batch_bytes stops before materializing excess units
+        //    and signals truncation so callers fall back to read-through.
+        let (bounded, truncated) = store
+            .policy_units_for_keys_with_limits(&requested, None, Some(8 * 1024))
+            .expect("bounded batch lookup");
+        assert!(
+            truncated,
+            "tight batch byte limit must truncate large prefetch"
+        );
+        let loaded_count = bounded.iter().filter(|row| row.is_some()).count();
+        assert!(
+            loaded_count > 0 && loaded_count < units.len(),
+            "expected partial prefix admission, got {loaded_count} of {}",
+            units.len()
+        );
+        // A tiny single-row cap refuses even one JSONB blob in SQL without materializing.
+        let (none_fit, truncated_tiny) = store
+            .policy_units_for_keys_with_limits(&requested, None, Some(1))
+            .expect("tiny batch lookup");
+        assert!(truncated_tiny, "1-byte batch cap must signal truncation");
+        assert!(
+            none_fit.iter().all(Option::is_none),
+            "1-byte batch cap must materialize zero units"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#15280: inspect UNIT_READS_SQL VM steps on the pooled reader to prove mid-receipt cutoff"
+    )]
+    fn bounded_unit_lookup_stops_mid_receipt_when_reads_exceed_limit() {
+        use rusqlite::StatementStatus;
+
+        let store = AnalyzerStore::open_ephemeral().expect("open ephemeral store");
+        let reads = (0..200)
+            .map(|i| {
+                ReadKey::path_absent(
+                    Language::Java,
+                    format!("src/very/long/package/path/MissingFile{i:04}.java"),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut row = unit_row("src/heavy_receipt.java", reads);
+        row.product = "{}".to_owned();
+        let key = row.key.clone();
+        assert_eq!(store.publish_policy_units(vec![row]).expect("publish"), 1);
+
+        let conn = store.read_conn().expect("read conn");
+        let steps_before_bounded = conn
+            .prepare_cached(UNIT_READS_SQL)
+            .unwrap()
+            .get_status(StatementStatus::VmStep);
+        let (bounded, truncated) =
+            policy_units_for_keys_on(&conn, std::slice::from_ref(&key), None, Some(4 * 1024))
+                .expect("bounded receipt lookup");
+        let steps_after_bounded = conn
+            .prepare_cached(UNIT_READS_SQL)
+            .unwrap()
+            .get_status(StatementStatus::VmStep);
+        assert!(truncated, "oversized receipt must report truncation");
+        assert!(
+            bounded[0].is_none(),
+            "oversized receipt must not be admitted under tight byte limit"
+        );
+
+        let (unbounded, truncated_unbounded) =
+            policy_units_for_keys_on(&conn, std::slice::from_ref(&key), None, None)
+                .expect("unbounded receipt lookup");
+        let steps_after_unbounded = conn
+            .prepare_cached(UNIT_READS_SQL)
+            .unwrap()
+            .get_status(StatementStatus::VmStep);
+        assert!(!truncated_unbounded);
+        assert_eq!(unbounded[0].as_ref().expect("unit").reads.len(), 200);
+
+        let bounded_steps = steps_after_bounded - steps_before_bounded;
+        let unbounded_steps = steps_after_unbounded - steps_after_bounded;
+        assert!(
+            bounded_steps < unbounded_steps / 2,
+            "bounded lookup must stop mid-receipt (bounded_steps={bounded_steps}, unbounded_steps={unbounded_steps})"
+        );
     }
 }

@@ -22,7 +22,9 @@ pub use brokk_bifrost_core::analyzer::tree_walk::{named_children, named_children
 use brokk_bifrost_core::analyzer::{CodeUnit, ProjectFile};
 use tree_sitter::{Node, Tree};
 
-use crate::packages::{GO_MODULE_SCOPE_SEGMENT, canonical_go_package_name};
+use crate::packages::{
+    GO_MODULE_SCOPE_SEGMENT, GoPackageIdentityUnavailable, canonical_go_package_name,
+};
 use crate::resolution::{GoResolutionBuilder, GoResolutionOutput};
 use crate::structural::GO_STRUCTURAL_SPEC;
 
@@ -1135,9 +1137,27 @@ pub fn go_value_is_simple_literal(value: Node<'_>) -> bool {
 }
 
 pub fn parse_go_file(file: &ProjectFile, source: &str, tree: &Tree) -> ParsedFile {
+    try_parse_go_file(file, source, tree).unwrap_or_else(|GoPackageIdentityUnavailable| {
+        let mut parsed = ParsedFile::new(String::new());
+        parsed.completeness = brokk_bifrost_core::analyzer::model::ParseCompleteness::Partial;
+        parsed
+    })
+}
+
+pub fn try_parse_go_file(
+    file: &ProjectFile,
+    source: &str,
+    tree: &Tree,
+) -> Result<ParsedFile, GoPackageIdentityUnavailable> {
     let declared_package = determine_go_package_name(tree.root_node(), source);
-    let package_name = canonical_go_package_name(file, &declared_package);
-    parse_go_file_with_package_name(file, source, tree, declared_package, package_name)
+    let package_name = canonical_go_package_name(file, &declared_package)?;
+    Ok(parse_go_file_with_package_name(
+        file,
+        source,
+        tree,
+        declared_package,
+        package_name,
+    ))
 }
 
 /// Shared grammar classification for declaration and native type projections.
@@ -2333,11 +2353,9 @@ mod coordinated_producer_tests {
                 .named_children(&mut cursor)
                 .find(|node| node.is_error())
                 .expect("the witness retains its recovery region");
-            let file = ProjectFile::new(
-                std::env::current_dir().unwrap().join("go-recovery-tests"),
-                "recovery.go",
-            );
-            let parsed = parse_go_file(&file, source, &tree);
+            let root = tempfile::tempdir().unwrap();
+            let file = ProjectFile::new(root.path(), "recovery.go");
+            let parsed = try_parse_go_file(&file, source, &tree).unwrap();
             assert_eq!(
                 declaration_names(&parsed),
                 expected.into_iter().map(str::to_owned).collect(),

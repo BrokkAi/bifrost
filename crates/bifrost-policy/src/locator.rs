@@ -5,17 +5,25 @@
 //! semantic-model overlay, and leaves the relational evaluator with only
 //! typed identity predicates.
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use brokk_bifrost_analysis::analyzer::languages::language_support;
 use brokk_bifrost_analysis::analyzer::semantic_model::{
-    SemanticModelCallableKey, SemanticModelCompleteness, SemanticModelOverlay,
-    SemanticModelOverlayDisposition, SemanticModelProvenance, SemanticModelSymbol,
-    SemanticModelSymbolKind,
+    FamilyOpen, SemanticModelCallableKey, SemanticModelCompleteness, SemanticModelNamespace,
+    SemanticModelOverlay, SemanticModelOverlayDisposition, SemanticModelOverlayMatch,
+    SemanticModelProvenance, SemanticModelSymbol, SemanticModelSymbolKind, symbol_retained_bytes,
 };
 use brokk_bifrost_analysis::analyzer::usages::effects::modeled_procedure_key_for_unit;
 use brokk_bifrost_analysis::analyzer::{
     CodeUnit, CodeUnitType, DescendantIndexScope, IAnalyzer, Language,
+    observe_thread_read_completeness, read_attribution_records_reads,
 };
-use brokk_bifrost_rql::query::plan_code_languages;
+use brokk_bifrost_analysis::retention_budget::{BudgetRegion, RetainedBytes, RetentionBudget};
+use brokk_bifrost_core::analyzer::model::{LanguageDialect, semantic_pack_realm};
+use brokk_bifrost_core::analyzer::project::analyzer_input_epoch;
+use brokk_bifrost_rql::query::{CodeQueryPlan, SetOperator, plan_code_languages};
 use brokk_bifrost_rql::{
     CallIdentity, CodeQuery, CodeQueryPlanSource, InstantiatedType, QueryStep,
     ResolvedCallIdentity, ResolvedCallIdentityKind, ResolvedCallProof, ResolvedCallReceiverType,
@@ -23,6 +31,278 @@ use brokk_bifrost_rql::{
 
 use super::definition::*;
 use super::source::{PolicySourceError, source_error};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SourceDefinitionsCacheKey {
+    input_epoch: u64,
+    analysis_generation: u64,
+    languages: Option<Vec<Language>>,
+    fq_name: String,
+}
+
+impl RetainedBytes for SourceDefinitionsCacheKey {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.languages.as_ref().map_or(0, |langs| {
+                langs.capacity() * std::mem::size_of::<Language>()
+            })
+            + self.fq_name.capacity()
+    }
+}
+
+#[derive(Clone)]
+struct CachedSourceDefinitions(Vec<CodeUnit>);
+
+impl RetainedBytes for CachedSourceDefinitions {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.0.capacity() * std::mem::size_of::<CodeUnit>()
+            + self
+                .0
+                .iter()
+                .map(|unit| {
+                    unit.retained_bytes()
+                        .saturating_sub(std::mem::size_of::<CodeUnit>())
+                })
+                .sum::<usize>()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct OverlaySymbolCacheKey {
+    input_epoch: u64,
+    analysis_generation: u64,
+    overlay_ptr: usize,
+    languages: Option<Vec<Language>>,
+    name: String,
+}
+
+impl RetainedBytes for OverlaySymbolCacheKey {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.languages.as_ref().map_or(0, |langs| {
+                langs.capacity() * std::mem::size_of::<Language>()
+            })
+            + self.name.capacity()
+    }
+}
+
+#[derive(Clone)]
+struct CachedOverlaySymbols {
+    disposition: SemanticModelOverlayDisposition,
+    records: Vec<Arc<SemanticModelSymbol>>,
+}
+
+impl RetainedBytes for CachedOverlaySymbols {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.records.capacity() * std::mem::size_of::<Arc<SemanticModelSymbol>>()
+            + self
+                .records
+                .iter()
+                .map(|symbol| symbol_retained_bytes(symbol))
+                .sum::<usize>()
+    }
+}
+
+/// Strictly request-scoped memo shared across the policies registered in one
+/// coordinator pass. Uses interior mutability (`RefCell`) so it is `!Sync` and
+/// cannot be attached to long-lived workspace or analyzer state. Candidate
+/// vectors are admitted into the owner's `RetentionBudget`, invalidated if the
+/// process-local analyzer input epoch or project analysis generation advances
+/// mid-batch (e.g., on corrupt source-publication withdrawal), and dropped when
+/// the registration pass finishes. The epoch tuple is process-local and never
+/// enters any persisted key.
+pub(crate) struct RegistrationLocatorMemo {
+    epoch: Cell<Option<(u64, u64)>>,
+    language_is_empty: RefCell<HashMap<Language, bool>>,
+    source_definitions: BudgetRegion<SourceDefinitionsCacheKey, CachedSourceDefinitions>,
+    model_symbols: BudgetRegion<OverlaySymbolCacheKey, CachedOverlaySymbols>,
+    /// Retain referenced overlays for the short lifetime of this request-local
+    /// memo so cached `Arc::as_ptr` keys can never alias a freed allocation.
+    pinned_overlays: RefCell<Vec<Arc<SemanticModelOverlay>>>,
+}
+
+impl Drop for RegistrationLocatorMemo {
+    fn drop(&mut self) {
+        self.clear_entries();
+    }
+}
+
+impl RegistrationLocatorMemo {
+    pub(crate) fn new(budget: &RetentionBudget) -> Self {
+        Self {
+            epoch: Cell::new(None),
+            language_is_empty: RefCell::new(HashMap::new()),
+            source_definitions: budget.region("policy.registration_locator_definitions", None),
+            model_symbols: budget.region("policy.registration_locator_models", None),
+            pinned_overlays: RefCell::new(Vec::new()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_entries(&self) -> usize {
+        self.source_definitions.stats().entries + self.model_symbols.stats().entries
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_source_definition_entries(&self) -> usize {
+        self.source_definitions.stats().entries
+    }
+
+    fn current_epoch(analyzer: &dyn IAnalyzer) -> (u64, u64) {
+        (
+            analyzer_input_epoch(),
+            analyzer.project().analysis_generation(),
+        )
+    }
+
+    fn clear_entries(&self) {
+        self.language_is_empty.borrow_mut().clear();
+        self.source_definitions.invalidate_all();
+        self.model_symbols.invalidate_all();
+        self.pinned_overlays.borrow_mut().clear();
+    }
+
+    fn sync_epoch(&self, analyzer: &dyn IAnalyzer) -> (u64, u64) {
+        let current = Self::current_epoch(analyzer);
+        match self.epoch.get() {
+            Some(recorded) if recorded == current => current,
+            Some(_) => {
+                self.clear_entries();
+                self.epoch.set(Some(current));
+                current
+            }
+            None => {
+                self.epoch.set(Some(current));
+                current
+            }
+        }
+    }
+
+    fn run_fill<T>(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        epoch_before: (u64, u64),
+        fill: impl FnOnce() -> T,
+    ) -> (T, bool) {
+        let (value, thread_complete) = observe_thread_read_completeness(fill);
+        let epoch_after = Self::current_epoch(analyzer);
+        if epoch_after != epoch_before {
+            self.clear_entries();
+            self.epoch.set(Some(epoch_after));
+            return (value, false);
+        }
+        let complete = thread_complete
+            && (analyzer.supports_selected_read_recording()
+                || analyzer.current_query_read_completion().is_ok());
+        (value, complete)
+    }
+
+    fn language_is_empty(&self, analyzer: &dyn IAnalyzer, language: Language) -> bool {
+        if read_attribution_records_reads(|| analyzer.read_ledger_attached()) {
+            return analyzer.analyzed_files_for_language(language).is_empty();
+        }
+        let epoch = self.sync_epoch(analyzer);
+        if let Some(&cached) = self.language_is_empty.borrow().get(&language) {
+            return cached;
+        }
+        let (is_empty, complete) = self.run_fill(analyzer, epoch, || {
+            analyzer.analyzed_files_for_language(language).is_empty()
+        });
+        if complete {
+            self.language_is_empty
+                .borrow_mut()
+                .insert(language, is_empty);
+        }
+        is_empty
+    }
+
+    fn source_definitions(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        family_languages: Option<&[Language]>,
+        fq_name: &str,
+    ) -> Vec<CodeUnit> {
+        let fetch = || match family_languages {
+            Some(languages) => analyzer.get_definitions_for_languages(languages, fq_name),
+            None => analyzer.get_definitions(fq_name),
+        };
+        if read_attribution_records_reads(|| analyzer.read_ledger_attached()) {
+            return fetch();
+        }
+        let epoch = self.sync_epoch(analyzer);
+        let key = SourceDefinitionsCacheKey {
+            input_epoch: epoch.0,
+            analysis_generation: epoch.1,
+            languages: family_languages.map(<[Language]>::to_vec),
+            fq_name: fq_name.to_owned(),
+        };
+        if let Some(cached) = self.source_definitions.get(&key) {
+            return cached.0.clone();
+        }
+        let (definitions, complete) = self.run_fill(analyzer, epoch, fetch);
+        // Never admit partial or failed declaration reads so later policies
+        // retry and preserve cold-cache equivalence, while still admitting
+        // independent successful fills after an unrelated lookup failed.
+        if complete {
+            let _ = self
+                .source_definitions
+                .insert(key, CachedSourceDefinitions(definitions.clone()));
+        }
+        definitions
+    }
+
+    fn overlay_symbols(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        overlay: &Arc<SemanticModelOverlay>,
+        family_languages: Option<&[Language]>,
+        name: &str,
+    ) -> SemanticModelOverlayMatch<SemanticModelSymbol> {
+        if read_attribution_records_reads(|| analyzer.read_ledger_attached()) {
+            return query_overlay_symbols_for_family(overlay, name, family_languages);
+        }
+        let epoch = self.sync_epoch(analyzer);
+        let key = OverlaySymbolCacheKey {
+            input_epoch: epoch.0,
+            analysis_generation: epoch.1,
+            overlay_ptr: Arc::as_ptr(overlay) as usize,
+            languages: family_languages.map(<[Language]>::to_vec),
+            name: name.to_owned(),
+        };
+        if let Some(cached) = self.model_symbols.get(&key) {
+            return SemanticModelOverlayMatch {
+                disposition: cached.disposition,
+                records: cached.records.clone(),
+            };
+        }
+        let (matched, complete) = self.run_fill(analyzer, epoch, || {
+            query_overlay_symbols_for_family(overlay, name, family_languages)
+        });
+        // Never cache Open dispositions or incomplete reads so every open or
+        // failed lookup still runs live and records its incompleteness proof.
+        if !matches!(
+            matched.disposition,
+            SemanticModelOverlayDisposition::Open(_)
+        ) && complete
+        {
+            let mut pinned = self.pinned_overlays.borrow_mut();
+            if !pinned.iter().any(|existing| Arc::ptr_eq(existing, overlay)) {
+                pinned.push(Arc::clone(overlay));
+            }
+            drop(pinned);
+            let _ = self.model_symbols.insert(
+                key,
+                CachedOverlaySymbols {
+                    disposition: matched.disposition,
+                    records: matched.records.clone(),
+                },
+            );
+        }
+        matched
+    }
+}
 
 /// How the loaded-policy boundary treats qualified call and receiver locators.
 ///
@@ -34,24 +314,63 @@ use super::source::{PolicySourceError, source_error};
 /// immutable semantic-model snapshot.
 #[derive(Clone, Copy)]
 pub(crate) enum LocatorResolution<'a> {
-    Analyzer(&'a dyn IAnalyzer),
+    Analyzer {
+        analyzer: &'a dyn IAnalyzer,
+        memo: Option<&'a RegistrationLocatorMemo>,
+    },
     /// Endpoint lookup failures remain attached to their authored query.
-    EndpointAnalyzer(&'a dyn IAnalyzer),
+    EndpointAnalyzer {
+        analyzer: &'a dyn IAnalyzer,
+        memo: Option<&'a RegistrationLocatorMemo>,
+    },
     Required,
     Deferred,
 }
 
 impl<'a> LocatorResolution<'a> {
+    pub(crate) const fn analyzer_only(analyzer: &'a dyn IAnalyzer) -> Self {
+        Self::Analyzer {
+            analyzer,
+            memo: None,
+        }
+    }
+
+    pub(crate) const fn analyzer_with_memo(
+        analyzer: &'a dyn IAnalyzer,
+        memo: &'a RegistrationLocatorMemo,
+    ) -> Self {
+        Self::Analyzer {
+            analyzer,
+            memo: Some(memo),
+        }
+    }
+
     pub(crate) const fn analyzer(self) -> Option<&'a dyn IAnalyzer> {
         match self {
-            Self::Analyzer(analyzer) | Self::EndpointAnalyzer(analyzer) => Some(analyzer),
+            Self::Analyzer { analyzer, .. } | Self::EndpointAnalyzer { analyzer, .. } => {
+                Some(analyzer)
+            }
+            Self::Required | Self::Deferred => None,
+        }
+    }
+
+    pub(crate) const fn memo(self) -> Option<&'a RegistrationLocatorMemo> {
+        match self {
+            Self::Analyzer { memo, .. } | Self::EndpointAnalyzer { memo, .. } => memo,
             Self::Required | Self::Deferred => None,
         }
     }
 
     pub(crate) const fn endpoints(self) -> Self {
         match self {
-            Self::Analyzer(analyzer) => Self::EndpointAnalyzer(analyzer),
+            Self::Analyzer { analyzer, memo } => Self::EndpointAnalyzer { analyzer, memo },
+            other => other,
+        }
+    }
+
+    pub(crate) const fn non_endpoint(self) -> Self {
+        match self {
+            Self::EndpointAnalyzer { analyzer, memo } => Self::Analyzer { analyzer, memo },
             other => other,
         }
     }
@@ -504,30 +823,50 @@ pub(super) fn resolve_query_locators(
     resolved_locators: &mut Vec<ResolvedPolicyLocator>,
     locators: LocatorResolution<'_>,
 ) -> Result<(), PolicySourceError> {
+    // Preserve the exact pre-order stack walk (`pending.pop()` / `child_plans_mut`)
+    // so `resolved_locators` ordering and `policy_hash` stay identical to master,
+    // while computing each plan's step-reachable languages bottom-up via
+    // `plan_source_output_code_languages`.
     let mut pending = vec![&mut query.plan];
     while let Some(plan) = pending.pop() {
-        // A step's rows come only from files in the languages its plan selects.
-        let languages = plan_code_languages(plan);
+        // Inertness checks whether the plan's own seeds can select any file in
+        // the workspace; lookup scope tracks the languages whose rows can
+        // actually reach each step, widening conservatively across traversals
+        // that can cross file or language boundaries (e.g. Python -> C#
+        // `occurrence-target`).
+        let inert_languages = plan_code_languages(plan);
+        let mut step_languages = plan_source_output_code_languages(&plan.source);
         if let CodeQueryPlanSource::Seed(seed) = &mut plan.source {
+            let scope = LocatorLanguageScope {
+                lookup: &step_languages,
+                inert: &inert_languages,
+            };
             for pattern in std::iter::once(&mut seed.root)
                 .chain(seed.inside.iter_mut())
                 .chain(seed.inside_decl.iter_mut())
                 .chain(seed.not_inside.iter_mut())
             {
                 pattern.visit_qualifying_types_mut(&mut |ty| {
-                    resolve_query_type(ty, locators, &languages, resolved_locators)
+                    resolve_query_type(ty, locators, scope, resolved_locators)
                 })?;
             }
         }
         pending.extend(plan.source.child_plans_mut());
         for step in &mut plan.steps {
+            if step_may_change_language(step) {
+                step_languages = Language::ANALYZABLE.to_vec();
+            }
+            let scope = LocatorLanguageScope {
+                lookup: &step_languages,
+                inert: &inert_languages,
+            };
             match step {
                 QueryStep::ReferencesOf(filter)
                 | QueryStep::UsedBy(filter)
                 | QueryStep::Uses(filter) => {
                     if let Some(enclosing) = &mut filter.enclosing {
                         enclosing.pattern.visit_qualifying_types_mut(&mut |ty| {
-                            resolve_query_type(ty, locators, &languages, resolved_locators)
+                            resolve_query_type(ty, locators, scope, resolved_locators)
                         })?;
                         enclosing.canonical = enclosing.pattern.to_canonical_json();
                     }
@@ -535,7 +874,7 @@ pub(super) fn resolve_query_locators(
                 QueryStep::EdgesOf(filter) | QueryStep::EdgesFrom(filter) => {
                     if let Some(enclosing) = &mut filter.enclosing {
                         enclosing.pattern.visit_qualifying_types_mut(&mut |ty| {
-                            resolve_query_type(ty, locators, &languages, resolved_locators)
+                            resolve_query_type(ty, locators, scope, resolved_locators)
                         })?;
                         enclosing.canonical = enclosing.pattern.to_canonical_json();
                     }
@@ -547,7 +886,7 @@ pub(super) fn resolve_query_locators(
                         LocatorRole::Callable,
                         ReceiverTypeConstraintKind::Exact,
                         locators,
-                        &languages,
+                        scope,
                         resolved_locators,
                     )?;
                     if let Some(receiver_type) = &mut filter.receiver_type {
@@ -558,7 +897,7 @@ pub(super) fn resolve_query_locators(
                                 LocatorRole::ReceiverType,
                                 ReceiverTypeConstraintKind::Exact,
                                 locators,
-                                &languages,
+                                scope,
                                 resolved_locators,
                             )?,
                             ResolvedCallReceiverType::AssignableTo {
@@ -568,7 +907,7 @@ pub(super) fn resolve_query_locators(
                                 root,
                                 resolved_identities,
                                 locators,
-                                &languages,
+                                scope,
                                 resolved_locators,
                             )?,
                         }
@@ -580,7 +919,7 @@ pub(super) fn resolve_query_locators(
                     LocatorRole::Value,
                     ReceiverTypeConstraintKind::Exact,
                     locators,
-                    &languages,
+                    scope,
                     resolved_locators,
                 )?,
                 _ => {}
@@ -590,10 +929,87 @@ pub(super) fn resolve_query_locators(
     Ok(())
 }
 
+fn seed_code_languages(selected: &[Language]) -> Vec<Language> {
+    if selected.is_empty() {
+        Language::ANALYZABLE.to_vec()
+    } else {
+        selected.to_vec()
+    }
+}
+
+fn merge_code_languages(sets: impl IntoIterator<Item = Vec<Language>>) -> Vec<Language> {
+    let mut merged = Vec::new();
+    for set in sets {
+        if set.is_empty()
+            || Language::ANALYZABLE
+                .iter()
+                .all(|language| set.contains(language))
+        {
+            return Language::ANALYZABLE.to_vec();
+        }
+        merged.extend(set);
+    }
+    merged.sort_by_key(|language| language.config_label());
+    merged.dedup();
+    merged
+}
+
+#[derive(Clone, Copy)]
+struct LocatorLanguageScope<'a> {
+    /// Languages whose rows can reach the current step and answer its lookup.
+    lookup: &'a [Language],
+    /// Languages selected by the plan's own seeds, which govern whether an
+    /// unresolved locator is inert because the plan can produce zero rows.
+    inert: &'a [Language],
+}
+
+fn step_may_change_language(step: &QueryStep) -> bool {
+    let op = step.op();
+    op.rows_may_leave_seed_file() || op.is_registration_dependent()
+}
+
+fn plan_output_code_languages(plan: &CodeQueryPlan) -> Vec<Language> {
+    if plan.steps.iter().any(step_may_change_language) {
+        return Language::ANALYZABLE.to_vec();
+    }
+    plan_source_output_code_languages(&plan.source)
+}
+
+fn plan_source_output_code_languages(source: &CodeQueryPlanSource) -> Vec<Language> {
+    match source {
+        CodeQueryPlanSource::Seed(seed) => seed_code_languages(&seed.languages),
+        CodeQueryPlanSource::Occurrences(seed) => seed_code_languages(&seed.languages),
+        CodeQueryPlanSource::Scopes(seed) => seed_code_languages(&seed.languages),
+        CodeQueryPlanSource::Bindings(seed) => seed_code_languages(&seed.languages),
+        CodeQueryPlanSource::Paths(seed) => seed_code_languages(&seed.languages),
+        CodeQueryPlanSource::GenerationSites(seed) => seed_code_languages(&seed.languages),
+        CodeQueryPlanSource::Exports(seed) => seed_code_languages(&seed.languages),
+        CodeQueryPlanSource::ConfigurationFacts(_) | CodeQueryPlanSource::DependencyEvidence(_) => {
+            Vec::new()
+        }
+        CodeQueryPlanSource::Set { op, branches } => {
+            let branch_languages = branches.iter().map(plan_output_code_languages);
+            match op {
+                SetOperator::Except => branch_languages.into_iter().next().unwrap_or_default(),
+                SetOperator::Union | SetOperator::Intersect => {
+                    merge_code_languages(branch_languages)
+                }
+            }
+        }
+        CodeQueryPlanSource::CallReachability(_) => Language::ANALYZABLE.to_vec(),
+        CodeQueryPlanSource::Correlate(correlation) => {
+            plan_output_code_languages(&correlation.code)
+        }
+        CodeQueryPlanSource::RequireBoth(requirement) => {
+            plan_output_code_languages(&requirement.code)
+        }
+    }
+}
+
 fn resolve_query_type(
     ty: &mut InstantiatedType,
     locators: LocatorResolution<'_>,
-    languages: &[Language],
+    scope: LocatorLanguageScope<'_>,
     resolved_locators: &mut Vec<ResolvedPolicyLocator>,
 ) -> Result<(), PolicySourceError> {
     let mut pending = vec![ty];
@@ -624,9 +1040,14 @@ fn resolve_query_type(
             value: value.clone(),
             range: source_range.clone().unwrap_or(0..0),
         };
-        let resolved = match resolve_qualified_type_family(locators.analyzer(), &locator) {
+        let resolved = match resolve_qualified_type_family(
+            locators.analyzer(),
+            locators.memo(),
+            &locator,
+            scope.lookup,
+        ) {
             Ok(resolved) => resolved,
-            Err(error) if locator_failure_is_inert(&error, locators, languages) => continue,
+            Err(error) if locator_failure_is_inert(&error, locators, scope.inert) => continue,
             Err(error) => return Err(error),
         };
         for identity in resolved {
@@ -648,7 +1069,9 @@ fn resolve_query_type(
 
 fn resolve_qualified_type_family(
     analyzer: Option<&dyn IAnalyzer>,
+    memo: Option<&RegistrationLocatorMemo>,
     locator: &PolicyLocator,
+    languages: &[Language],
 ) -> Result<Vec<ResolvedLocatorIdentity>, PolicySourceError> {
     let role = LocatorRole::ReceiverType;
     let Some(analyzer) = analyzer else {
@@ -663,8 +1086,9 @@ fn resolve_qualified_type_family(
         overlay: _,
         source_matches,
         source_identities,
+        answered_by_other_pack: _,
         model_records,
-    } = qualified_locator_candidates(analyzer, locator, role);
+    } = qualified_locator_candidates(analyzer, memo, locator, role, languages);
     let (disposition, records) =
         model_records.unwrap_or((SemanticModelOverlayDisposition::Empty, Vec::new()));
     if source_identities.len() > 1
@@ -728,7 +1152,7 @@ fn resolve_query_identity(
     role: LocatorRole,
     constraint: ReceiverTypeConstraintKind,
     locators: LocatorResolution<'_>,
-    languages: &[Language],
+    scope: LocatorLanguageScope<'_>,
     resolved_locators: &mut Vec<ResolvedPolicyLocator>,
 ) -> Result<(), PolicySourceError> {
     let CallIdentity::Qualified {
@@ -753,9 +1177,15 @@ fn resolve_query_identity(
         value: value.clone(),
         range: source_range.clone().unwrap_or(0..0),
     };
-    let identity = match resolve_qualified_locator(locators.analyzer(), &policy_locator, role) {
+    let identity = match resolve_qualified_locator(
+        locators.analyzer(),
+        locators.memo(),
+        &policy_locator,
+        role,
+        scope.lookup,
+    ) {
         Ok(identity) => identity,
-        Err(error) if locator_failure_is_inert(&error, locators, languages) => return Ok(()),
+        Err(error) if locator_failure_is_inert(&error, locators, scope.inert) => return Ok(()),
         Err(error) => return Err(error),
     };
     if matches!(role, LocatorRole::Callable)
@@ -786,7 +1216,7 @@ fn resolve_query_receiver_family(
     root: &mut CallIdentity,
     resolved_identities: &mut Vec<String>,
     locators: LocatorResolution<'_>,
-    languages: &[Language],
+    scope: LocatorLanguageScope<'_>,
     resolved_locators: &mut Vec<ResolvedPolicyLocator>,
 ) -> Result<(), PolicySourceError> {
     if matches!(
@@ -814,15 +1244,20 @@ fn resolve_query_receiver_family(
         },
     };
     let analyzer = locators.analyzer();
-    let identity =
-        match resolve_qualified_locator(analyzer, &policy_locator, LocatorRole::ReceiverType) {
-            Ok(identity) => identity,
-            Err(error) if locator_failure_is_inert(&error, locators, languages) => return Ok(()),
-            Err(error) => return Err(error),
-        };
+    let identity = match resolve_qualified_locator(
+        analyzer,
+        locators.memo(),
+        &policy_locator,
+        LocatorRole::ReceiverType,
+        scope.lookup,
+    ) {
+        Ok(identity) => identity,
+        Err(error) if locator_failure_is_inert(&error, locators, scope.inert) => return Ok(()),
+        Err(error) => return Err(error),
+    };
     *resolved_identities = match materialize_receiver_family(analyzer, &identity, &policy_locator) {
         Ok(identities) => identities,
-        Err(error) if locator_failure_is_inert(&error, locators, languages) => return Ok(()),
+        Err(error) if locator_failure_is_inert(&error, locators, scope.inert) => return Ok(()),
         Err(error) => return Err(error),
     };
     if let CallIdentity::Qualified { resolved, .. } = root {
@@ -860,10 +1295,13 @@ fn locator_failure_is_inert(
         return false;
     }
     match locators {
-        LocatorResolution::EndpointAnalyzer(_) => true,
-        LocatorResolution::Analyzer(analyzer) => languages
-            .iter()
-            .all(|language| analyzer.analyzed_files_for_language(*language).is_empty()),
+        LocatorResolution::EndpointAnalyzer { .. } => true,
+        LocatorResolution::Analyzer { analyzer, memo } => {
+            languages.iter().all(|language| match memo {
+                Some(memo) => memo.language_is_empty(analyzer, *language),
+                None => analyzer.analyzed_files_for_language(*language).is_empty(),
+            })
+        }
         LocatorResolution::Required | LocatorResolution::Deferred => false,
     }
 }
@@ -950,19 +1388,137 @@ struct QualifiedLocatorCandidates {
     >,
     source_matches: Vec<CodeUnit>,
     source_identities: Vec<String>,
+    /// A pack certifies the callable, but none of the name's records are
+    /// that pack's, so calls bind to an identity the name does not reach.
+    answered_by_other_pack: bool,
     model_records: Option<(
         SemanticModelOverlayDisposition,
         Vec<std::sync::Arc<SemanticModelSymbol>>,
     )>,
 }
 
+/// Expand a query plan's selected code languages to the language families that
+/// can answer its qualified locators.
+///
+/// Cross-language families stay grouped so JVM queries (Java, Kotlin, Scala)
+/// resolve declarations across the shared classpath and JS/TS queries resolve
+/// across the shared JavaScript/TypeScript surface. Unconstrained or non-code
+/// plans return `None` to preserve unscoped lookup across all families.
+fn locator_family_languages(languages: &[Language]) -> Option<Vec<Language>> {
+    if languages.is_empty()
+        || Language::ANALYZABLE
+            .iter()
+            .all(|language| languages.contains(language))
+    {
+        return None;
+    }
+    let mut expanded = Vec::with_capacity(languages.len() + 2);
+    for &language in languages {
+        match language {
+            Language::Java | Language::Kotlin | Language::Scala => {
+                expanded.extend([Language::Java, Language::Kotlin, Language::Scala]);
+            }
+            Language::JavaScript | Language::TypeScript => {
+                expanded.extend([Language::JavaScript, Language::TypeScript]);
+            }
+            Language::None => {}
+            other => expanded.push(other),
+        }
+    }
+    expanded.sort_by_key(|language| language.config_label());
+    expanded.dedup();
+    if expanded.is_empty()
+        || Language::ANALYZABLE
+            .iter()
+            .all(|language| expanded.contains(language))
+    {
+        return None;
+    }
+    Some(expanded)
+}
+
+/// Expand a query plan's selected code languages to the workspace delegates
+/// that can answer its source-declaration lookups.
+///
+/// Python's resolver binds cross-language workspace declarations (such as C#
+/// CLR types and enum members in pythonnet workspaces, #1174), so plans that
+/// select Python keep workspace-wide source declaration lookup while still
+/// scoping semantic-model overlay queries to the Python model family.
+fn locator_source_definition_languages(languages: &[Language]) -> Option<Vec<Language>> {
+    if languages.contains(&Language::Python) {
+        return None;
+    }
+    locator_family_languages(languages)
+}
+
+fn query_overlay_symbols_for_family(
+    overlay: &SemanticModelOverlay,
+    name: &str,
+    family_languages: Option<&[Language]>,
+) -> SemanticModelOverlayMatch<SemanticModelSymbol> {
+    let Some(family_languages) = family_languages else {
+        return overlay.symbols_named(name);
+    };
+    let mut seen_realms = Vec::with_capacity(family_languages.len() + 1);
+    let mut realm_labels = Vec::with_capacity(family_languages.len() + 1);
+    for &language in family_languages {
+        for dialect in LanguageDialect::ALL {
+            if dialect.language() != language {
+                continue;
+            }
+            let label = dialect.semantic_pack_label();
+            let realm = semantic_pack_realm(label);
+            if !seen_realms.contains(&realm) {
+                seen_realms.push(realm);
+                realm_labels.push(label);
+            }
+        }
+    }
+    if let [single] = realm_labels.as_slice() {
+        return overlay.symbols_named_in_family(name, single, SemanticModelNamespace::Unknown);
+    }
+    let mut records = Vec::new();
+    let mut open: Option<FamilyOpen> = None;
+    for label in realm_labels {
+        let matched = overlay.symbols_named_in_family(name, label, SemanticModelNamespace::Unknown);
+        records.extend(matched.records);
+        if let SemanticModelOverlayDisposition::Open(realm_open) = matched.disposition {
+            open = Some(open.map_or(realm_open, |previous| previous.merge(realm_open)));
+        }
+    }
+    let disposition = match open {
+        Some(open) => SemanticModelOverlayDisposition::Open(open),
+        None if records.is_empty() => SemanticModelOverlayDisposition::Empty,
+        None if records.len() == 1 && !records[0].provenance.ambiguous => {
+            SemanticModelOverlayDisposition::Unique
+        }
+        None => SemanticModelOverlayDisposition::Conflict,
+    };
+    SemanticModelOverlayMatch {
+        records,
+        disposition,
+    }
+}
+
 fn qualified_locator_candidates(
     analyzer: &dyn IAnalyzer,
+    memo: Option<&RegistrationLocatorMemo>,
     locator: &PolicyLocator,
     role: LocatorRole,
+    languages: &[Language],
 ) -> QualifiedLocatorCandidates {
-    let source_matches = analyzer
-        .get_definitions(&locator.value)
+    let family_languages = locator_family_languages(languages);
+    let source_languages = locator_source_definition_languages(languages);
+    let raw_source_matches = match memo {
+        Some(memo) => {
+            memo.source_definitions(analyzer, source_languages.as_deref(), &locator.value)
+        }
+        None => match source_languages.as_deref() {
+            Some(family) => analyzer.get_definitions_for_languages(family, &locator.value),
+            None => analyzer.get_definitions(&locator.value),
+        },
+    };
+    let source_matches = raw_source_matches
         .into_iter()
         .filter(|unit| match role {
             LocatorRole::Callable => unit.kind() == CodeUnitType::Function,
@@ -979,29 +1535,62 @@ fn qualified_locator_candidates(
     source_identities.dedup();
 
     let overlay = analyzer.semantic_model_overlay_read().published();
+    let mut answered_by_other_pack = false;
     let model_records = overlay.as_ref().map(|overlay| {
-        let matched = overlay.symbols_named(&locator.value);
+        let matched = match memo {
+            Some(memo) => memo.overlay_symbols(
+                analyzer,
+                overlay,
+                family_languages.as_deref(),
+                &locator.value,
+            ),
+            None => query_overlay_symbols_for_family(
+                overlay,
+                &locator.value,
+                family_languages.as_deref(),
+            ),
+        };
         let mut records = matched
             .records
             .into_iter()
             .filter(|symbol| model_symbol_matches_role(symbol, role))
             .collect::<Vec<_>>();
+        // Several packs can declare one callable; a call binds the one pack
+        // that certifies its family, so the locator names that pack's records.
+        let mut disposition = matched.disposition;
+        if matches!(role, LocatorRole::Callable)
+            && let Some(certified) = overlay.certified_callable_locator_records(&records)
+        {
+            if certified.is_empty() {
+                // The name reaches the callable only through records calls do
+                // not bind to; no identity it names would match them.
+                answered_by_other_pack = true;
+            } else {
+                records = certified;
+                if disposition == SemanticModelOverlayDisposition::Conflict {
+                    disposition = SemanticModelOverlayDisposition::Unique;
+                }
+            }
+        }
         records.sort_by(|left, right| left.id.cmp(&right.id));
-        (matched.disposition, records)
+        (disposition, records)
     });
 
     QualifiedLocatorCandidates {
         overlay,
         source_matches,
         source_identities,
+        answered_by_other_pack,
         model_records,
     }
 }
 
 fn resolve_qualified_locator(
     analyzer: Option<&dyn IAnalyzer>,
+    memo: Option<&RegistrationLocatorMemo>,
     locator: &PolicyLocator,
     role: LocatorRole,
+    languages: &[Language],
 ) -> Result<ResolvedLocatorIdentity, PolicySourceError> {
     let Some(analyzer) = analyzer else {
         return Err(locator_error(
@@ -1016,8 +1605,18 @@ fn resolve_qualified_locator(
         overlay,
         source_matches,
         source_identities,
+        answered_by_other_pack,
         model_records,
-    } = qualified_locator_candidates(analyzer, locator, role);
+    } = qualified_locator_candidates(analyzer, memo, locator, role, languages);
+
+    if answered_by_other_pack {
+        return Err(locator_error(
+            locator,
+            role,
+            LocatorFailure::Ambiguous,
+            "another active pack certifies this callable, and calls bind to that pack's identity",
+        ));
+    }
 
     if source_identities.len() > 1 {
         return Err(locator_error(
@@ -1252,6 +1851,17 @@ fn source_declaration_model_identity(
             support.is_vendored_copy_of(
                 unit.source(),
                 &symbol.provenance.activation.matched_evidence,
+                &mut |input| {
+                    brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::record_owned_identity_walk_inputs(
+                        analyzer,
+                        unit.source().language(),
+                        unit.source().root(),
+                        std::iter::once(input),
+                        // This probe uses fresh bytes. Its exact blob OID
+                        // is verified when replay selects the dependency.
+                        |_, _| true,
+                    );
+                },
             )
         })
     {
@@ -1326,3 +1936,20 @@ pub(crate) fn is_qualified_locator_code(code: &str) -> bool {
         })
         .any(|candidate| candidate == code)
 }
+
+/// Whether a qualified-locator code says the identity is absent from this
+/// workspace: nothing declares it, or only an inactive model does. Ambiguous,
+/// partial and incomplete answers leave the identity possibly present.
+pub(crate) fn is_absent_identity_locator_code(code: &str) -> bool {
+    LocatorRole::ALL
+        .iter()
+        .flat_map(|role| {
+            [LocatorFailure::Zero, LocatorFailure::InactiveModel]
+                .map(move |failure| failure.code(*role))
+        })
+        .any(|candidate| candidate == code)
+}
+
+#[cfg(test)]
+#[path = "locator_scoping_tests.rs"]
+mod scoping_tests;

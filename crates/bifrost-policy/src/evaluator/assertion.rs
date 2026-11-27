@@ -3,11 +3,13 @@ use brokk_bifrost_analysis::analyzer::reuse_verdict::ReuseVerdict;
 use brokk_bifrost_analysis::analyzer::structural::resolution::BindingKind;
 use brokk_bifrost_analysis::analyzer::usages::UsageHitKind;
 use brokk_bifrost_analysis::path_utils::workspace_relative_slash_path;
-use brokk_bifrost_rql::structural::CodeQueryRowScalarRef;
 use brokk_bifrost_rql::structural::edges::EdgeProvenance;
 #[cfg(test)]
 use brokk_bifrost_rql::structural::search::DetailedCodeQueryResult;
 use brokk_bifrost_rql::structural::search::MergedUnitRows;
+use brokk_bifrost_rql::structural::{
+    CodeQueryRowScalarRef, DiagnosticLanguageFamily, DiagnosticOriginPaths,
+};
 use brokk_bifrost_rql::{BindingFilter, BindingSeed};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -18,9 +20,14 @@ mod subject_batch;
 pub(crate) use subject_batch::SubjectQueryBatch;
 pub(super) use subject_batch::match_guard_batch_identity;
 
-use crate::definition::PolicyAssertId;
+use crate::definition::{
+    PolicyAssertId, RelationalAssertionPlan, RowBinding, relational_binding_selector_path,
+};
 use crate::relational::{
-    RelationalPlanIr, lower_occurrence_assert, lower_relational_assertion_plan, validate_plan_ir,
+    FilePartitionedCoverage, FilePartitionedInput, RelationalPlanIr,
+    evaluate_plan_ir_with_budget_and_file_inputs, lower_occurrence_assert,
+    lower_relational_assertion_plan, prove_prepared_relational_source_keys,
+    relational_file_partitioning_is_proved, validate_plan_ir,
 };
 
 use super::super::finding::InconclusiveScope;
@@ -110,6 +117,8 @@ pub(super) struct ExecutedQueryRows {
     /// The query's candidate count, for a match policy's report. `None` is not
     /// measured, which publishes no metric.
     pub(super) candidate_sites: Option<u64>,
+    _memory_reservation:
+        Option<Arc<brokk_bifrost_core::execution_memory_budget::MemoryReservation>>,
 }
 
 impl ExecutedQueryRows {
@@ -130,6 +139,7 @@ impl ExecutedQueryRows {
             work: unit.work,
             reuse: unit.reuse,
             candidate_sites: unit.budgeted_work.candidate_sites,
+            _memory_reservation: unit.memory_reservation,
         }
     }
 
@@ -157,6 +167,7 @@ impl ExecutedQueryRows {
             work: detailed.work,
             reuse: detailed.reuse,
             candidate_sites: detailed.budgeted_work.candidate_sites,
+            _memory_reservation: None,
         }
     }
 
@@ -169,6 +180,7 @@ impl ExecutedQueryRows {
             diagnostics: merged.diagnostics,
             work: merged.work,
             candidate_sites: merged.budgeted_work.candidate_sites,
+            _memory_reservation: merged.memory_reservation,
             items: merged.items,
             evidence: merged.evidence,
             reuse: merged.reuse,
@@ -413,9 +425,13 @@ struct AssertionRunTotals {
     /// anchored at the run's first subject, which need not lie in that file,
     /// so the run cannot promise which files its verdict concerns (#5433).
     unconcluded_file_set: bool,
+    memory_budget_refused: bool,
     row_completions: Vec<CodeQueryCompletion>,
     query_diagnostics: Vec<CodeQueryDiagnostic>,
     work: CodeQueryExecutionWork,
+    /// Cancellation stopped the file loop before every file was decided. It
+    /// joins the run's reasons before the run is fitted to its report budget.
+    cancelled: bool,
 }
 
 impl AssertionRunTotals {
@@ -427,9 +443,11 @@ impl AssertionRunTotals {
             findings: Vec::new(),
             unconcluded_files: Vec::new(),
             unconcluded_file_set: false,
+            memory_budget_refused: false,
             row_completions: Vec::new(),
             query_diagnostics: rows.diagnostics.clone(),
             work: rows.work,
+            cancelled: false,
         }
     }
 
@@ -440,6 +458,7 @@ impl AssertionRunTotals {
             "a file that could not be concluded reports no findings"
         );
         self.retention = self.retention.combined(product.retention);
+        self.memory_budget_refused |= product.memory_budget_refused;
         self.findings.extend(product.findings);
         if !product.unconcluded.is_empty() {
             self.unconcluded_files
@@ -532,6 +551,16 @@ where
         totals
     }
 
+    fn cancelled(
+        &self,
+        mut totals: Self::Merged,
+        skipped: usize,
+        _cancelled: usize,
+    ) -> Self::Output {
+        totals.cancelled = true;
+        self.suffix(totals, skipped)
+    }
+
     fn suffix(&self, totals: Self::Merged, _skipped: usize) -> Self::Output {
         finish_assertion_run(
             self.policy,
@@ -589,19 +618,14 @@ pub(super) fn evaluate_assertion_policy(
     budget: &PolicyBudget,
     active_semantic_model_snapshot: Option<Arc<ActiveSemanticModelSnapshot>>,
     subject_batch: Option<&SubjectQueryBatch<'_>>,
-    execution_scope: Option<CodeQueryExecutionScope<'_>>,
+    seed_scope: &PolicySeedScope<'_>,
 ) -> Result<PolicyRun, PolicyRunError> {
     if let Some(plan) = &spec.relational {
         // A relational plan is sliced by its own bindings, and records its own
         // reuse review while doing it.
-        return evaluate_relational_assertion_policy(
-            policy,
-            plan,
-            context,
-            budget,
-            execution_scope,
-        );
+        return evaluate_relational_assertion_policy(policy, plan, context, budget, seed_scope);
     }
+    let execution_scope = seed_scope.query_scope();
     let subject_query = match assertion_subject_query(policy, budget) {
         Ok(query) => query,
         Err(message) => {
@@ -652,6 +676,22 @@ pub(super) fn evaluate_assertion_policy(
     note_incremental_run(&review, incremental);
     incremental.record_run(review);
     run
+}
+
+/// Whether an assertion policy states a property of a file set rather than of
+/// its individual subject rows.
+pub(super) fn asserts_over_a_file_set(spec: &AssertionPolicySpec) -> bool {
+    AssertRunPlan::asserts_over_a_file_set(spec)
+}
+
+/// The resolved `/analysis/subject` query of a non-relational assertion policy,
+/// without mutating its detail level or row limit.
+pub(super) fn assertion_subject_selector_query(policy: &LoadedPolicy) -> Option<&CodeQuery> {
+    policy
+        .resolved_selectors()
+        .iter()
+        .find(|selector| selector.path.as_str() == ASSERTION_SUBJECT_SELECTOR_PATH)
+        .and_then(|selector| selector.as_query().map(|(_, query)| query))
 }
 
 /// The exact query an assertion policy's subject selector executes.
@@ -712,6 +752,7 @@ fn sliced_assertion_run(
     let limits = budget.query_limits();
     let workspace_files = context.analyzer.analyzed_files();
     let execution = UnitQueryExecution {
+        memory_budget: context.execution_memory_budget(budget),
         flow_state: context.flow_resources(),
         analyzer: context.analyzer,
         // Subject units need the same semantic services as whole_assertion_run.
@@ -723,7 +764,8 @@ fn sliced_assertion_run(
         subject_batch: None,
         guard_identity: None,
     };
-    let mut reuse = UnitReuse::new(policy, incremental, budget, &context.flow_resources());
+    let mut reuse = UnitReuse::new(policy, incremental, budget, &context.flow_resources())
+        .with_memory_budget(execution.memory_budget.clone());
     let subject_units = {
         let _timing = brokk_bifrost_analysis::profiling::scope_with(|| {
             format!("policy.subject_query[{}]", policy.definition().metadata.id)
@@ -743,7 +785,11 @@ fn sliced_assertion_run(
     let rows = ExecutedQueryRows::of_merged(subject_units.merged);
     let run = match assertion_run(policy, spec, &rows, context) {
         Ok(run) => run,
-        Err(refusal) => return Ok(refusal.into_run(policy, budget)),
+        Err(refusal) => {
+            // The refused run is the merge of the subject units alone.
+            reuse.commit_attempt_units(attempt, subject_units.keys);
+            return Ok(refusal.into_run(policy, budget));
+        }
     };
 
     // Every unit key this policy will ask about, in one batch before the first
@@ -757,7 +803,7 @@ fn sliced_assertion_run(
             // no content identity to key its unit by.
             return Err(WidenReason::ReverseDependencyEvidenceMissing);
         };
-        let language = language_for_file(file);
+        let language = brokk_bifrost_analysis::analyzer::languages::analyzed_file_language(file);
         let Some(blob) = incremental.changed().head_blob(language, path) else {
             return Err(WidenReason::ReverseDependencyEvidenceMissing);
         };
@@ -809,13 +855,7 @@ fn sliced_assertion_run(
     )?;
 
     keys.extend(assert_keys);
-    // Every unit of this policy is published and merged, so this list is what
-    // another run replays to reproduce the product without executing anything.
-    incremental.commit_units(
-        policy.definition().metadata.id.clone(),
-        reuse.take_staged(),
-        keys,
-    );
+    reuse.commit_attempt_units(attempt, keys);
     Ok(result)
 }
 
@@ -878,33 +918,33 @@ fn whole_assertion_run(
         });
         match subject_batch {
             Some(batch) => batch.execute(subject_query, context, budget, false),
-            None => Arc::new(ExecutedQueryRows::of_semantic(
-                (match context.workspace {
-                    Some(workspace) => execute_code_query_semantic_unit_in_scope(
-                        workspace.analyzer(),
-                        context.flow_resources(),
-                        Some(workspace),
-                        subject_query,
-                        budget.query_limits(),
-                        context.cancellation,
-                        execution_scope
-                            .unwrap_or_else(CodeQueryExecutionScope::whole_workspace)
-                            .with_depth_bound_status(false),
-                    ),
-                    None => execute_code_query_semantic_unit_in_scope(
-                        context.analyzer,
-                        context.flow_resources(),
-                        None,
-                        subject_query,
-                        budget.query_limits(),
-                        context.cancellation,
-                        execution_scope
-                            .unwrap_or_else(CodeQueryExecutionScope::whole_workspace)
-                            .with_depth_bound_status(false),
-                    ),
-                })
-                .unit,
-            )),
+            None => ExecutedQueryRows::of_semantic(match context.workspace {
+                Some(workspace) => execute_code_query_unit_only_in_scope(
+                    workspace.analyzer(),
+                    context.flow_resources(),
+                    Some(workspace),
+                    subject_query,
+                    budget.query_limits(),
+                    context.cancellation,
+                    execution_scope
+                        .unwrap_or_else(CodeQueryExecutionScope::whole_workspace)
+                        .with_execution_memory_budget(context.execution_memory_budget(budget))
+                        .with_depth_bound_status(false),
+                ),
+                None => execute_code_query_unit_only_in_scope(
+                    context.analyzer,
+                    context.flow_resources(),
+                    None,
+                    subject_query,
+                    budget.query_limits(),
+                    context.cancellation,
+                    execution_scope
+                        .unwrap_or_else(CodeQueryExecutionScope::whole_workspace)
+                        .with_execution_memory_budget(context.execution_memory_budget(budget))
+                        .with_depth_bound_status(false),
+                ),
+            })
+            .into(),
         }
     };
     let _timing = brokk_bifrost_analysis::profiling::scope_with(|| {
@@ -1230,6 +1270,11 @@ fn assertion_run<'a>(
         return Err(Box::new(AssertionRunRefusal::SubjectsIncomplete {
             reasons: subject_incomplete,
             work: rows.work,
+            memory_budget_refused: rows
+                .diagnostics
+                .iter()
+                .flat_map(|diagnostic| &diagnostic.exhausted_roots)
+                .any(|root| root.lane == "query/pipeline_bytes"),
         }));
     }
     let plan = match AssertRunPlan::build(policy, spec) {
@@ -1264,6 +1309,7 @@ enum AssertionRunRefusal {
     SubjectsIncomplete {
         reasons: Vec<PolicyIncompleteReason>,
         work: CodeQueryExecutionWork,
+        memory_budget_refused: bool,
     },
 }
 
@@ -1287,14 +1333,24 @@ impl AssertionRunRefusal {
                 budget,
                 None,
             ),
-            Self::SubjectsIncomplete { reasons, work } => inconclusive_policy_run_many(
-                policy,
-                PolicyAnalysisType::Assertion,
+            Self::SubjectsIncomplete {
                 reasons,
-                "assertion evaluation could not observe a complete row set",
-                work_report(work, 0, 0),
-                budget,
-            ),
+                work,
+                memory_budget_refused,
+            } => {
+                let mut work = work_report(work, 0, 0);
+                if memory_budget_refused {
+                    work.record_budget_refusal("query/pipeline_bytes");
+                }
+                inconclusive_policy_run_many(
+                    policy,
+                    PolicyAnalysisType::Assertion,
+                    reasons,
+                    "assertion evaluation could not observe a complete row set",
+                    work,
+                    budget,
+                )
+            }
         }
     }
 }
@@ -1374,7 +1430,11 @@ fn finish_assertion_run(
         .map(|(path, _)| WorkspaceRelativePath::new(path.as_str()))
         .collect::<Result<Vec<_>, _>>()
     {
-        Ok(files) if !diagnostics_truncated && !totals.unconcluded_file_set => {
+        // Files a cancellation left unvisited are not attributed, so a
+        // cancelled run's scope is the whole run.
+        Ok(files)
+            if !diagnostics_truncated && !totals.unconcluded_file_set && !totals.cancelled =>
+        {
             InconclusiveScope::of_files(&files)
         }
         _ => InconclusiveScope::Run,
@@ -1386,6 +1446,9 @@ fn finish_assertion_run(
         .collect();
     if diagnostics_truncated {
         run_incomplete.push(PolicyIncompleteReason::ReportRetentionBudget);
+    }
+    if totals.cancelled {
+        run_incomplete.push(PolicyIncompleteReason::Cancelled);
     }
     if !totals.unconcluded_files.is_empty() {
         retain_unconcluded_files_diagnostic(
@@ -1425,6 +1488,9 @@ fn finish_assertion_run(
     };
     let mut work = work_report(totals.work, totals.findings.len(), 0)
         .with_budget_refusals(&adapted.budget_refusals);
+    if totals.memory_budget_refused {
+        work.record_budget_refusal("query/pipeline_bytes");
+    }
     if adapted.result_limit_reached {
         work.record_budget_refusal("query/pipeline_rows");
     }
@@ -1507,7 +1573,9 @@ fn evaluate_assert_file(
     let seed_files = [subject_file];
     let mut workspace_files = files_by_rel.values().cloned().collect::<Vec<_>>();
     workspace_files.sort();
+    let memory_budget = context.execution_memory_budget(budget);
     let execution_scope = CodeQueryExecutionScope::for_seed_files(&seed_files, &workspace_files)
+        .with_execution_memory_budget(Arc::clone(&memory_budget))
         .with_depth_bound_status(false);
     let mut file_incomplete: Vec<PolicyIncompleteReason> = Vec::new();
 
@@ -1688,7 +1756,9 @@ fn evaluate_assert_file(
             &query,
             budget.query_limits(),
             context.cancellation,
-            CodeQueryExecutionScope::whole_workspace().with_depth_bound_status(false),
+            CodeQueryExecutionScope::whole_workspace()
+                .with_execution_memory_budget(Arc::clone(&memory_budget))
+                .with_depth_bound_status(false),
         );
         outcome.strip_step_attribution();
         // A dynamic generation site reports the generated-set axis
@@ -1750,6 +1820,7 @@ fn evaluate_assert_file(
         file_incomplete.sort();
         file_incomplete.dedup();
         return Ok(AssertFileProduct {
+            memory_budget_refused: false,
             retention: file_retention,
             findings: Vec::new(),
             unconcluded: file_incomplete,
@@ -1881,6 +1952,7 @@ fn evaluate_assert_file(
     // The file's assembled verdicts are discarded rather than reported
     // beside an admission; other files' verdicts stand.
     let mut late_incomplete: Vec<PolicyIncompleteReason> = Vec::new();
+    let mut memory_budget_refused = false;
     for subject in file_subjects.iter().copied() {
         for assertion in &plan.spec.asserts {
             // Soundness rule 2: an unbound `:at` is an authoring error,
@@ -1931,20 +2003,24 @@ fn evaluate_assert_file(
                     #[cfg(test)]
                     let violation = occurrence_parity::evaluate(
                         assertion,
+                        subject.path.as_str(),
                         &ast_ids,
                         &rows_by_ast_id,
                         lowered,
                         context.cancellation,
-                        &mut late_incomplete,
+                        Arc::clone(&memory_budget),
+                        (&mut late_incomplete, &mut memory_budget_refused),
                     );
                     #[cfg(not(test))]
                     let violation = evaluate_lowered_occurrence_assert(
                         assertion,
+                        subject.path.as_str(),
                         &ast_ids,
                         &rows_by_ast_id,
                         lowered,
                         context.cancellation,
-                        &mut late_incomplete,
+                        Arc::clone(&memory_budget),
+                        (&mut late_incomplete, &mut memory_budget_refused),
                     );
                     violation
                 }
@@ -2219,6 +2295,7 @@ fn evaluate_assert_file(
     // halves of the product are never both populated.
     if late_incomplete.is_empty() {
         return Ok(AssertFileProduct {
+            memory_budget_refused,
             retention: file_retention,
             findings: file_findings,
             unconcluded: Vec::new(),
@@ -2230,6 +2307,7 @@ fn evaluate_assert_file(
     late_incomplete.sort();
     late_incomplete.dedup();
     Ok(AssertFileProduct {
+        memory_budget_refused,
         retention: file_retention,
         findings: Vec::new(),
         unconcluded: late_incomplete,
@@ -2351,92 +2429,232 @@ fn retain_unconcluded_files_diagnostic(
     );
 }
 
+pub(super) fn relational_binding_query<'a>(
+    policy: &'a LoadedPolicy,
+    binding: &RowBinding,
+) -> Result<&'a CodeQuery, String> {
+    let path = relational_binding_selector_path(&binding.name);
+    let selector = policy
+        .resolved_selectors()
+        .iter()
+        .find(|selector| selector.path.as_str() == path)
+        .ok_or_else(|| {
+            format!(
+                "resolved relational policy is missing binding selector `{}`",
+                binding.name
+            )
+        })?;
+    selector.as_query().map(|(_, query)| query).ok_or_else(|| {
+        format!(
+            "relational binding `{}` requires a query selector; nested row selectors are unsupported",
+            binding.name
+        )
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelationalResidentMode {
+    StrictlyValueLocal,
+    PresenceOnlyOptionIii,
+    Unsupported,
+}
+
+pub(crate) struct PreparedRelationalBindings {
+    ir: crate::relational::RelationalPlanIr,
+    pub(crate) queries: Vec<CodeQuery>,
+    pub(crate) mode: RelationalResidentMode,
+}
+
+fn prepare_relational_binding_queries(
+    policy: &LoadedPolicy,
+    plan: &RelationalAssertionPlan,
+) -> Result<PreparedRelationalBindings, String> {
+    let mut ir = lower_relational_assertion_plan(plan).map_err(|error| error.to_string())?;
+    validate_plan_ir(&ir).map_err(|error| error.to_string())?;
+    let queries = plan
+        .bindings
+        .iter()
+        .map(|binding| {
+            let mut query = relational_binding_query(policy, binding)?.clone();
+            query.result_detail = CodeQueryResultDetail::Full;
+            let target_fields = ir.occurrence_target_fields_for_source(binding.name.as_str());
+            append_occurrence_target_projection(&mut query, &target_fields)?;
+            Ok(query)
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    // Prove locality after projection, including sources unused by any assertion.
+    let named_queries = || {
+        plan.bindings
+            .iter()
+            .zip(&queries)
+            .map(|(binding, query)| (binding.name.as_str(), query))
+    };
+    let mode = if relational_file_partitioning_is_proved(&ir, named_queries()) {
+        RelationalResidentMode::StrictlyValueLocal
+    } else if queries.iter().all(|query| {
+        brokk_bifrost_rql::query::PlanPartitioning::is_presence_only_row_local_binding(&query.plan)
+    }) {
+        prove_prepared_relational_source_keys(&mut ir, named_queries());
+        if ir.is_presence_only_monotone_single_binding() {
+            RelationalResidentMode::PresenceOnlyOptionIii
+        } else {
+            RelationalResidentMode::Unsupported
+        }
+    } else {
+        RelationalResidentMode::Unsupported
+    };
+    Ok(PreparedRelationalBindings { ir, queries, mode })
+}
+
+pub(crate) fn prepared_relational_policy_bindings(
+    policy: &LoadedPolicy,
+) -> Option<PreparedRelationalBindings> {
+    let PolicyAnalysis::Assertion { spec } = &policy.definition().analysis else {
+        return None;
+    };
+    prepare_relational_binding_queries(policy, spec.relational.as_ref()?).ok()
+}
+
+pub(crate) fn relational_policy_resident_mode(policy: &LoadedPolicy) -> RelationalResidentMode {
+    prepared_relational_policy_bindings(policy)
+        .map_or(RelationalResidentMode::Unsupported, |prepared| {
+            prepared.mode
+        })
+}
+
+fn build_control_reaches_demand(
+    plan: Option<&crate::relational::ControlReachesPlan>,
+    binding: usize,
+    executed: &[ExecutedQueryRows],
+    usable_receipts: bool,
+    memory: &Arc<brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget>,
+) -> Option<
+    Result<
+        Arc<brokk_bifrost_rql::structural::search::ControlReachesDemand>,
+        brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded,
+    >,
+> {
+    use brokk_bifrost_rql::structural::search::{CodeQueryRowCoverageExtent, ControlReachesDemand};
+
+    let plan = plan.filter(|plan| plan.binding == binding)?;
+    if !usable_receipts
+        || executed.iter().any(|sibling| {
+            sibling.truncated
+                || !sibling.reuse.is_content()
+                || !matches!(
+                    sibling.completion,
+                    CodeQueryCompletion::Complete | CodeQueryCompletion::Incomplete { .. }
+                )
+                || sibling.diagnostics.iter().any(|diagnostic| {
+                    diagnostic.incompleteness != brokk_bifrost_rql::Incompleteness::Content
+                        || diagnostic.code == CodeQueryDiagnosticCode::SourceAdmissionRefused
+                })
+                || sibling.items.iter().any(|row| {
+                    row.coverage.as_ref().is_some_and(|coverage| {
+                        matches!(
+                            &coverage.extent,
+                            CodeQueryRowCoverageExtent::Unsupported { .. }
+                        )
+                    })
+                })
+        })
+    {
+        return None;
+    }
+    let mut demand = match ControlReachesDemand::new(plan.target.is_some(), Arc::clone(memory)) {
+        Ok(demand) => demand,
+        Err(exceeded) => return Some(Err(exceeded)),
+    };
+    for (target, input) in
+        std::iter::once((false, &plan.source)).chain(plan.target.iter().map(|input| (true, input)))
+    {
+        for row in &executed[input.binding].items {
+            match row.field(&input.field) {
+                Ok(Some(CodeQueryRowScalarRef::StableId(id))) => {
+                    let result = if input.same_file {
+                        demand.insert(target, &row.path, id)
+                    } else {
+                        demand.insert_global(target, id)
+                    };
+                    if let Err(exceeded) = result {
+                        return Some(Err(exceeded));
+                    }
+                }
+                Ok(None) => {}
+                // Keep the original relational field failure/unknown evidence.
+                _ => return None,
+            }
+        }
+    }
+    Some(Ok(Arc::new(demand)))
+}
+
 /// Execute a decoded relational assertion plan: run every named query and
 /// binding as a CodeQuery, evaluate the bounded join/group/aggregate
 /// plan over the returned rows, and assemble each violated group into one
 /// finding anchored at exact source ranges.
 ///
-/// Soundness follows the specialized families: a failed query fails the run; a
-/// non-exhaustive contributing relation or an exceeded plan limit makes the
-/// whole run inconclusive with zero findings, because every supported
-/// cardinality can be falsified by unobserved rows.
+/// A failed query fails the run. Coverage and witness evidence determine
+/// which individual verdicts can be published from an inconclusive run.
 fn evaluate_relational_assertion_policy(
     policy: &LoadedPolicy,
-    plan: &super::super::definition::RelationalAssertionPlan,
+    plan: &RelationalAssertionPlan,
     context: &PolicyEvaluationContext<'_>,
     budget: &PolicyBudget,
-    execution_scope: Option<CodeQueryExecutionScope<'_>>,
+    seed_scope: &PolicySeedScope<'_>,
 ) -> Result<PolicyRun, PolicyRunError> {
-    use super::super::definition::{
-        RowBindingName, RowBindingSource, relational_binding_selector_path,
+    let PreparedRelationalBindings {
+        ir: relational_ir,
+        queries: mut binding_queries,
+        mode,
+    } = match prepare_relational_binding_queries(policy, plan) {
+        Ok(prepared) => prepared,
+        Err(message) => {
+            return failed_policy_run(policy, PolicyAnalysisType::Assertion, &message, budget);
+        }
     };
-
-    let relational_ir = lower_relational_assertion_plan(plan)
-        .expect("a loaded relational assertion plan lowers before evaluation");
-    let mut binding_queries: Vec<CodeQuery> = Vec::with_capacity(plan.bindings.len());
-    let mut binding_index_by_name: HashMap<&RowBindingName, usize> = HashMap::new();
-    for (index, binding) in plan.bindings.iter().enumerate() {
-        let query = match &binding.source {
-            RowBindingSource::Query(_) => {
-                let selector_path = relational_binding_selector_path(&binding.name);
-                let Some(selector) = policy
-                    .resolved_selectors()
-                    .iter()
-                    .find(|selector| selector.path.as_str() == selector_path)
-                else {
-                    return failed_policy_run(
-                        policy,
-                        PolicyAnalysisType::Assertion,
-                        &format!(
-                            "resolved relational policy is missing binding selector `{}`",
-                            binding.name
-                        ),
-                        budget,
-                    );
-                };
-                let Some((_, query)) = selector.as_query() else {
-                    return failed_policy_run(
-                        policy,
-                        PolicyAnalysisType::Assertion,
-                        &format!(
-                            "relational binding `{}` requires a query selector; nested row selectors are unsupported",
-                            binding.name
-                        ),
-                        budget,
-                    );
-                };
-                let mut query = query.clone();
-                query.result_detail = CodeQueryResultDetail::Full;
-                query.limit = budget.query_limits().max_pipeline_rows;
-                let target_fields =
-                    relational_ir.occurrence_target_fields_for_source(binding.name.as_str());
-                if let Err(message) =
-                    append_occurrence_target_projection(&mut query, &target_fields)
-                {
-                    return failed_policy_run(
-                        policy,
-                        PolicyAnalysisType::Assertion,
-                        message,
-                        budget,
-                    );
-                }
-                query
-            }
-        };
-        binding_index_by_name.insert(&binding.name, index);
-        binding_queries.push(query);
+    let demand_plan =
+        crate::relational::ControlReachesPlan::admit(&relational_ir, &binding_queries);
+    for query in &mut binding_queries {
+        query.limit = budget.query_limits().max_pipeline_rows;
     }
+    let binding_index_by_name = plan
+        .bindings
+        .iter()
+        .enumerate()
+        .map(|(index, binding)| (&binding.name, index))
+        .collect();
+    let execution_scope = seed_scope.query_scope();
 
     let Some(incremental) = context.incremental.filter(|_| execution_scope.is_none()) else {
-        let executed = {
+        let mut executed = {
             let _timing = brokk_bifrost_analysis::profiling::scope_with(|| {
                 format!(
                     "policy.relational_bindings[{}]",
                     policy.definition().metadata.id
                 )
             });
-            whole_relational_bindings(&binding_queries, context, budget, execution_scope)
+            whole_relational_bindings(
+                &binding_queries,
+                demand_plan.as_ref(),
+                context,
+                budget,
+                execution_scope,
+            )
         };
+        if let PolicySeedScope::ResidentSelectedRoots(_, Some(snapshot_diagnostics)) = seed_scope {
+            assert_eq!(mode, RelationalResidentMode::PresenceOnlyOptionIii);
+            assert_eq!(executed.len(), snapshot_diagnostics.len());
+            for (rows, diagnostics) in executed.iter_mut().zip(*snapshot_diagnostics) {
+                if !diagnostics.is_empty() {
+                    rows.diagnostics.extend(diagnostics.iter().cloned());
+                    rows.completion = brokk_bifrost_rql::structural::code_query_completion(
+                        rows.truncated,
+                        &rows.diagnostics,
+                    );
+                }
+            }
+        }
         let _timing = brokk_bifrost_analysis::profiling::scope_with(|| {
             format!(
                 "policy.relational_evaluation[{}]",
@@ -2450,7 +2668,11 @@ fn evaluate_relational_assertion_policy(
             &executed,
             budget,
             context.cancellation,
+            context.execution_memory_budget(budget),
             context.acceptance_hint,
+            mode,
+            Some(context.analyzer),
+            seed_scope,
         );
     };
     let mut attempt = UnitAttempt::default();
@@ -2465,7 +2687,7 @@ fn evaluate_relational_assertion_policy(
             policy,
             plan,
             &binding_queries,
-            incremental,
+            demand_plan.as_ref(),
             context,
             budget,
             &mut attempt,
@@ -2481,7 +2703,13 @@ fn evaluate_relational_assertion_policy(
                 )
             });
             (
-                whole_relational_bindings(&binding_queries, context, budget, execution_scope),
+                whole_relational_bindings(
+                    &binding_queries,
+                    demand_plan.as_ref(),
+                    context,
+                    budget,
+                    execution_scope,
+                ),
                 Some(reason),
             )
         }
@@ -2496,7 +2724,11 @@ fn evaluate_relational_assertion_policy(
         &executed,
         budget,
         context.cancellation,
+        context.execution_memory_budget(budget),
         context.acceptance_hint,
+        mode,
+        Some(context.analyzer),
+        seed_scope,
     )
 }
 
@@ -2507,44 +2739,49 @@ fn evaluate_relational_assertion_policy(
 /// an evaluation context that carries no workspace.
 fn whole_relational_bindings(
     queries: &[CodeQuery],
+    demand_plan: Option<&crate::relational::ControlReachesPlan>,
     context: &PolicyEvaluationContext<'_>,
     budget: &PolicyBudget,
     execution_scope: Option<CodeQueryExecutionScope<'_>>,
 ) -> Vec<ExecutedQueryRows> {
-    queries
-        .iter()
-        .map(|query| {
-            ExecutedQueryRows::of_semantic(
-                (match context.workspace {
-                    Some(workspace) => execute_code_query_semantic_unit_in_scope(
-                        workspace.analyzer(),
-                        context.flow_resources(),
-                        Some(workspace),
-                        query,
-                        budget.query_limits(),
-                        context.cancellation,
-                        execution_scope
-                            .clone()
-                            .unwrap_or_else(CodeQueryExecutionScope::whole_workspace)
-                            .with_depth_bound_status(false),
-                    ),
-                    None => execute_code_query_semantic_unit_in_scope(
-                        context.analyzer,
-                        context.flow_resources(),
-                        None,
-                        query,
-                        budget.query_limits(),
-                        context.cancellation,
-                        execution_scope
-                            .clone()
-                            .unwrap_or_else(CodeQueryExecutionScope::whole_workspace)
-                            .with_depth_bound_status(false),
-                    ),
-                })
-                .unit,
-            )
-        })
-        .collect()
+    let memory = context.execution_memory_budget(budget);
+    let scope = execution_scope
+        .unwrap_or_else(CodeQueryExecutionScope::whole_workspace)
+        .with_execution_memory_budget(Arc::clone(&memory))
+        .with_depth_bound_status(false);
+    let mut executed = Vec::with_capacity(queries.len());
+    let mut usable_receipts = true;
+    for (index, query) in queries.iter().enumerate() {
+        let demand =
+            build_control_reaches_demand(demand_plan, index, &executed, usable_receipts, &memory);
+        let run = || {
+            ExecutedQueryRows::of_semantic(execute_code_query_unit_only_in_scope(
+                context.analyzer,
+                context.flow_resources(),
+                context.workspace,
+                query,
+                budget.query_limits(),
+                context.cancellation,
+                scope.clone().with_control_reaches_demand(demand),
+            ))
+        };
+        let rows = if demand_plan.is_some_and(|plan| index < plan.binding) {
+            use brokk_bifrost_analysis::analyzer::i_analyzer::capture_subsumed_query_read_receipt_judged;
+            let (rows, receipt) =
+                capture_subsumed_query_read_receipt_judged(context.analyzer, || {
+                    let rows = run();
+                    let reuse = rows.reuse;
+                    (rows, reuse)
+                });
+            usable_receipts &=
+                receipt.channels.is_bounded() && receipt.channels.persistence_refusals == 0;
+            rows
+        } else {
+            run()
+        };
+        executed.push(rows);
+    }
+    executed
 }
 
 /// Execute every row binding as the merge of one execution per seed file.
@@ -2565,11 +2802,14 @@ fn sliced_relational_bindings(
     policy: &LoadedPolicy,
     plan: &super::super::definition::RelationalAssertionPlan,
     queries: &[CodeQuery],
-    incremental: &PolicyIncrementalContext<'_>,
+    demand_plan: Option<&crate::relational::ControlReachesPlan>,
     context: &PolicyEvaluationContext<'_>,
     budget: &PolicyBudget,
     attempt: &mut UnitAttempt,
 ) -> Result<Vec<ExecutedQueryRows>, WidenReason> {
+    let incremental = context
+        .incremental
+        .expect("sliced execution has an incremental context");
     // Check every binding before executing any units: a later workspace
     // prepass would otherwise discard earlier sliced work and run it again.
     if let Some(widen) = queries.iter().find_map(query_slicing_widen_reason) {
@@ -2579,6 +2819,7 @@ fn sliced_relational_bindings(
     let limits = budget.query_limits();
     let workspace_files = context.analyzer.analyzed_files();
     let execution = UnitQueryExecution {
+        memory_budget: context.execution_memory_budget(budget),
         flow_state: context.flow_resources(),
         analyzer: context.analyzer,
         workspace: context.workspace,
@@ -2590,7 +2831,8 @@ fn sliced_relational_bindings(
         subject_batch: None,
         guard_identity: None,
     };
-    let mut reuse = UnitReuse::new(policy, incremental, budget, &context.flow_resources());
+    let mut reuse = UnitReuse::new(policy, incremental, budget, &context.flow_resources())
+        .with_memory_budget(execution.memory_budget.clone());
     let mut executed = Vec::with_capacity(queries.len());
     let mut keys = Vec::new();
     assert_eq!(
@@ -2598,26 +2840,30 @@ fn sliced_relational_bindings(
         queries.len(),
         "one executable query is built for every declared row binding"
     );
-    for (binding, query) in plan.bindings.iter().zip(queries) {
+    for (index, (binding, query)) in plan.bindings.iter().zip(queries).enumerate() {
         let name = binding.name.as_str();
-        let sliced = sliced_query_units(
+        let demand = build_control_reaches_demand(
+            demand_plan,
+            index,
+            &executed,
+            attempt.all_recomputed_published() && reuse.retained_staging(),
+            &execution.memory_budget,
+        )
+        .transpose()
+        .map_err(|_| WidenReason::MergedLimitReached)?;
+        let sliced = super::super::unit_execution::sliced_query_units_with_reaches(
             policy,
             query,
             &mut reuse,
             &execution,
             |seed| seed.binding(name),
             attempt,
+            demand.as_ref(),
         )?;
         keys.extend(sliced.keys);
         executed.push(ExecutedQueryRows::of_merged(sliced.merged));
     }
-    // Every unit of this policy is published and merged, so this list is what
-    // another run replays to reproduce the product without executing anything.
-    incremental.commit_units(
-        policy.definition().metadata.id.clone(),
-        reuse.take_staged(),
-        keys,
-    );
+    reuse.commit_attempt_units(attempt, keys);
     Ok(executed)
 }
 
@@ -2686,6 +2932,7 @@ fn relational_inconclusive_scope(
 /// Everything from here is the same code whichever path produced those rows,
 /// which is what makes a sliced run and a whole run answer alike by
 /// construction rather than by comparison.
+#[allow(clippy::too_many_arguments)]
 fn relational_run(
     policy: &LoadedPolicy,
     plan: &super::super::definition::RelationalAssertionPlan,
@@ -2693,11 +2940,14 @@ fn relational_run(
     executed: &[ExecutedQueryRows],
     budget: &PolicyBudget,
     cancellation: Option<&CancellationToken>,
-
+    memory_budget: Arc<ExecutionMemoryBudget>,
     hint: Option<&crate::AcceptanceHint<'_>>,
+    mode: RelationalResidentMode,
+    analyzer: Option<&dyn IAnalyzer>,
+    seed_scope: &PolicySeedScope<'_>,
 ) -> Result<PolicyRun, PolicyRunError> {
     use super::super::assertion_policy::{
-        RelationalInput, RelationalViolationRow, evaluate_relational_assertion_rows,
+        RelationalInput, RelationalViolationRow, evaluate_relational_assertion_rows_with_budget,
     };
     use super::super::finding::EffectDerivationEvidence;
     use super::super::relational::RelationCoverage;
@@ -2775,7 +3025,61 @@ fn relational_run(
             coverage: coverage.clone(),
         })
         .collect::<Vec<_>>();
-    let evaluation = match evaluate_relational_assertion_rows(plan, &inputs, cancellation) {
+    crate::units::allow_pending_publication_eviction(&memory_budget);
+    let mode = if executed
+        .iter()
+        .all(|rows| rows.evidence.iter().all(|row| !row.nonportable_native_path))
+    {
+        mode
+    } else {
+        RelationalResidentMode::Unsupported
+    };
+    let file_partitioned_mode = mode == RelationalResidentMode::StrictlyValueLocal;
+    let presence_only = mode == RelationalResidentMode::PresenceOnlyOptionIii;
+    let evaluated = if file_partitioned_mode || presence_only {
+        let file_inputs = plan
+            .bindings
+            .iter()
+            .zip(executed)
+            .map(|(binding, rows)| {
+                (
+                    binding.name.as_str(),
+                    FilePartitionedInput {
+                        evidence: &rows.evidence,
+                        coverage: file_partitioned_mode.then(|| {
+                            FilePartitionedCoverage::from_query(
+                                &rows.items,
+                                &rows.evidence,
+                                &rows.completion,
+                                rows.truncated,
+                                &rows.diagnostics,
+                            )
+                        }),
+                    },
+                )
+            })
+            .collect();
+        let invalid_plan = |error: crate::relational::RelationalAssertionPlanError| {
+            crate::relational::RelationalAssertionEvaluationError::InvalidPlan {
+                message: error.to_string(),
+            }
+        };
+        lower_relational_assertion_plan(plan)
+            .map_err(invalid_plan)
+            .and_then(|ir| {
+                validate_plan_ir(&ir).map_err(invalid_plan)?;
+                evaluate_plan_ir_with_budget_and_file_inputs(
+                    &ir,
+                    &inputs,
+                    cancellation,
+                    memory_budget,
+                    Some(&file_inputs),
+                )
+            })
+    } else {
+        evaluate_relational_assertion_rows_with_budget(plan, &inputs, cancellation, memory_budget)
+    };
+    let evaluation = match evaluated {
         Ok(evaluation) => evaluation,
         Err(error) => {
             return failed_policy_run_with_reason(
@@ -2792,7 +3096,55 @@ fn relational_run(
     };
     let work = relational_work_report(total_work, evaluation.work, 0, 0);
 
-    let capability = assertion_capabilities(&query_diagnostics);
+    if presence_only {
+        // A local union arm can retain a file-scoped refusal even when the
+        // binding as a whole requires Option III. Use the snapshot family for
+        // finding evidence on both paths, while retaining its rows-path proof.
+        for diagnostic in &mut query_diagnostics {
+            if diagnostic.code == CodeQueryDiagnosticCode::SourceAdmissionRefused
+                && matches!(diagnostic.origin_paths(), DiagnosticOriginPaths::Files(_))
+                && let Some(family) =
+                    DiagnosticLanguageFamily::from_config_label(diagnostic.language)
+            {
+                diagnostic.set_origin_paths(DiagnosticOriginPaths::LanguageFamily(family));
+            }
+        }
+    }
+    let (capability, capabilities_by_file) = if file_partitioned_mode {
+        relational_assertion_capabilities(&query_diagnostics)
+    } else if presence_only {
+        (Vec::new(), HashMap::new())
+    } else {
+        (assertion_capabilities(&query_diagnostics), HashMap::new())
+    };
+    let mut option_iii_global = Vec::new();
+    let mut option_iii_by_family = HashMap::<_, Vec<_>>::new();
+    let mut option_iii_by_file = HashMap::<_, Vec<_>>::new();
+    if presence_only {
+        for diagnostic in &query_diagnostics {
+            if diagnostic.impact != CodeQueryDiagnosticImpact::Incomplete {
+                continue;
+            }
+            match diagnostic.origin_paths() {
+                DiagnosticOriginPaths::Global => option_iii_global.push(diagnostic),
+                DiagnosticOriginPaths::LanguageFamily(family) => {
+                    option_iii_by_family
+                        .entry(*family)
+                        .or_default()
+                        .push(diagnostic);
+                }
+                DiagnosticOriginPaths::Files(paths) => {
+                    for path in paths {
+                        option_iii_by_file
+                            .entry(path.as_str())
+                            .or_default()
+                            .push(diagnostic);
+                    }
+                }
+            }
+        }
+    }
+    let mut option_iii_capabilities = HashMap::new();
     let adapted = adapt_query_diagnostics(
         &query_diagnostics,
         budget.max_diagnostics(),
@@ -2812,17 +3164,18 @@ fn relational_run(
         run_incomplete.push(PolicyIncompleteReason::ReportRetentionBudget);
     }
 
-    // An assertion that had no group to judge is satisfied vacuously, not
-    // proven. The run stays complete and clean -- zero findings over an empty
-    // selection is the correct answer -- and the advisory says so, exactly as
-    // a taint policy whose endpoint selectors bound nothing does (#2659).
-    retain_vacuous_assertion_diagnostics(
-        &mut diagnostics,
-        &mut diagnostics_truncated,
-        budget.max_diagnostics(),
-        &policy.definition().metadata.id,
-        &evaluation,
-    );
+    // An exhaustive empty resident selection says nothing about vacuity over
+    // the workspace. Skip the advisory before recording causes or charging
+    // diagnostic retention. Coverage obligations below still apply to S.
+    if !matches!(seed_scope, PolicySeedScope::ResidentSelectedRoots(..)) {
+        retain_vacuous_assertion_diagnostics(
+            &mut diagnostics,
+            &mut diagnostics_truncated,
+            budget.max_diagnostics(),
+            &policy.definition().metadata.id,
+            &evaluation,
+        );
+    }
 
     run_incomplete.extend(evaluation.incomplete_reasons.iter().copied());
     // An assertion whose verdict the coverage rules blocked makes the run
@@ -3144,6 +3497,56 @@ fn relational_run(
                 &diagnostics.omitted_summary(),
             );
         };
+        let finding_capabilities = if presence_only {
+            option_iii_capabilities
+                .entry(anchor_path.clone())
+                .or_insert_with(|| {
+                    let language = match analyzer {
+                        Some(analyzer) => {
+                            let file =
+                                ProjectFile::new(analyzer.project().root(), anchor_path.as_path());
+                            resident_file_language(analyzer, &file)
+                        }
+                        None => {
+                            let binding = binding_index_by_name[&primary_row.binding];
+                            let item = &executed[binding].items[primary_row.row];
+                            row_text(item, "language")
+                                .and_then(Language::from_config_label)
+                                .filter(|&language| language != Language::None)
+                        }
+                    };
+                    let family = language.and_then(DiagnosticLanguageFamily::of_language);
+                    let family_diagnostics = family
+                        .and_then(|family| option_iii_by_family.get(&family))
+                        .into_iter()
+                        .flatten();
+                    let file_diagnostics = option_iii_by_file
+                        .get(anchor_path.as_str())
+                        .into_iter()
+                        .flatten();
+                    assertion_capabilities(
+                        option_iii_global
+                            .iter()
+                            .chain(family_diagnostics)
+                            .chain(file_diagnostics)
+                            .copied()
+                            .filter(|diagnostic| {
+                                diagnostic
+                                    .origin_paths()
+                                    .matches_finding(anchor_path.as_str(), language)
+                            }),
+                    )
+                })
+                .clone()
+        } else {
+            let mut finding_capabilities = capability.clone();
+            if let Some(own_file) = capabilities_by_file.get(&anchor_path) {
+                finding_capabilities.extend(own_file.iter().cloned());
+                finding_capabilities.sort();
+                finding_capabilities.dedup();
+            }
+            finding_capabilities
+        };
         let anchor = super::super::finding_identity::AssertionFindingAnchor::new(
             anchor_path,
             subject,
@@ -3166,7 +3569,7 @@ fn relational_run(
             expectation,
             Some(observed),
             violation.actual,
-            capability.clone(),
+            finding_capabilities,
             effect_derivations,
             omitted_effect_derivations,
         ) else {
@@ -3275,6 +3678,9 @@ fn relational_run(
 
     let mut work = relational_work_report(total_work, evaluation.work, findings.len(), 0)
         .with_budget_refusals(&adapted.budget_refusals);
+    if evaluation.memory_budget_refused {
+        work.record_budget_refusal("query/pipeline_bytes");
+    }
     if diagnostics.causes().iter().any(|cause| {
         cause.execution_cause() == crate::finding::PolicyDiagnosticExecutionCause::DetailRetention
     }) {
@@ -3872,16 +4278,19 @@ impl<'rows> AssertionViolation<'rows> {
 /// Adapt a complete subject partition into the shared row engine, then project
 /// its verdict back through the existing occurrence finding contract. Query
 /// completion and AssertFile unit boundaries stay with the caller.
+#[allow(clippy::too_many_arguments)]
 fn evaluate_lowered_occurrence_assert<'rows>(
     assertion: &OccurrenceAssert,
+    subject_path: &str,
     ast_ids: &[&str],
     rows_by_ast_id: &HashMap<&str, Vec<&'rows CodeQueryOccurrence>>,
     lowered: &RelationalPlanIr,
     cancellation: Option<&CancellationToken>,
-    late_incomplete: &mut Vec<PolicyIncompleteReason>,
+    memory_budget: Arc<ExecutionMemoryBudget>,
+    (late_incomplete, memory_budget_refused): (&mut Vec<PolicyIncompleteReason>, &mut bool),
 ) -> Option<AssertionViolation<'rows>> {
     use crate::relational::{
-        IrLimits, IrRelationId, RelationCoverage, RelationalInput, evaluate_plan_ir,
+        IrLimits, IrRelationId, RelationCoverage, RelationalInput, evaluate_plan_ir_with_budget,
     };
     use brokk_bifrost_rql::structural::search::{
         DetailedCodeQueryDomain, UnitRowField, UnitRowScalar,
@@ -3919,11 +4328,13 @@ fn evaluate_lowered_occurrence_assert<'rows>(
     // AST nodes, not newly manufactured occurrence rows. One invocation is one
     // subject, so its first capture provides a common, internal grouping key;
     // that key never participates in a persisted finding or unit identity.
+    // Carry the subject's path so RowFile-scoped ast_id joins match the file's
+    // occurrence rows.
     let captures = ast_ids
         .iter()
         .map(|ast_id| UnitRowItem {
             domain: DetailedCodeQueryDomain::StructuralMatch,
-            path: "".into(),
+            path: subject_path.into(),
             range: None,
             evidence: None,
             coverage: None,
@@ -3959,7 +4370,7 @@ fn evaluate_lowered_occurrence_assert<'rows>(
         max_values_per_group: tuples,
         max_representative_tuples: tuples,
     };
-    let evaluation = evaluate_plan_ir(
+    let evaluation = evaluate_plan_ir_with_budget(
         &plan,
         &[
             RelationalInput {
@@ -3978,13 +4389,19 @@ fn evaluate_lowered_occurrence_assert<'rows>(
             },
         ],
         cancellation,
+        memory_budget,
     )
     .expect("validated occurrence IR reads its declared row fields");
+    *memory_budget_refused |= evaluation.memory_budget_refused;
     if evaluation
         .incomplete_reasons
         .contains(&PolicyIncompleteReason::Cancelled)
     {
         late_incomplete.push(PolicyIncompleteReason::Cancelled);
+        return None;
+    }
+    if evaluation.limit_exceeded {
+        late_incomplete.extend(evaluation.incomplete_reasons);
         return None;
     }
     assert!(
@@ -6541,7 +6958,9 @@ fn occurrence_row_location(
     policy_span_location(path.clone(), &(row.start_byte..row.end_byte), row.range)
 }
 
-fn assertion_capabilities(diagnostics: &[CodeQueryDiagnostic]) -> Vec<PolicyCapability> {
+fn assertion_capabilities<'a>(
+    diagnostics: impl IntoIterator<Item = &'a CodeQueryDiagnostic>,
+) -> Vec<PolicyCapability> {
     let mut capabilities = Vec::new();
     for diagnostic in diagnostics {
         if diagnostic.impact != CodeQueryDiagnosticImpact::Incomplete {
@@ -6556,6 +6975,37 @@ fn assertion_capabilities(diagnostics: &[CodeQueryDiagnostic]) -> Vec<PolicyCapa
     capabilities.sort();
     capabilities.dedup();
     capabilities
+}
+
+fn relational_assertion_capabilities(
+    diagnostics: &[CodeQueryDiagnostic],
+) -> (
+    Vec<PolicyCapability>,
+    HashMap<WorkspaceRelativePath, Vec<PolicyCapability>>,
+) {
+    let mut global = Vec::new();
+    let mut by_file = HashMap::<_, Vec<_>>::new();
+    for diagnostic in diagnostics {
+        if diagnostic.impact != CodeQueryDiagnosticImpact::Incomplete {
+            continue;
+        }
+        let path = diagnostic
+            .withheld_rows_path
+            .as_deref()
+            .and_then(|path| WorkspaceRelativePath::new(path).ok());
+        if let Some(path) = path {
+            by_file.entry(path).or_default().push(diagnostic);
+        } else {
+            global.push(diagnostic);
+        }
+    }
+    (
+        assertion_capabilities(global),
+        by_file
+            .into_iter()
+            .map(|(path, diagnostics)| (path, assertion_capabilities(diagnostics)))
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -6761,6 +7211,7 @@ mod relational_subject_tests {
                         callee_fq_name: "sink".to_owned(),
                     },
                     rel_path: "app.js".into(),
+                    nonportable_native_path: false,
                     byte_span: Some(row.start..row.start + 5),
                     stable_owner_candidate: Some(CodeQueryStableOwnerCandidate::Declaration {
                         namespace: "javascript".to_owned(),
@@ -6774,6 +7225,7 @@ mod relational_subject_tests {
             })
             .unzip();
         ExecutedQueryRows {
+            _memory_reservation: None,
             items,
             evidence,
             completion: CodeQueryCompletion::Complete,
@@ -6968,6 +7420,8 @@ mod budget_telemetry_tests {
                 feedback_iteration: None,
             }],
             withheld_rows_path: None,
+            origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+            ambiguity_sites: Vec::new(),
             step_index: None,
             step_op: None,
             no_rows_reason: None,
@@ -6979,9 +7433,11 @@ mod budget_telemetry_tests {
             findings: Vec::new(),
             unconcluded_files: Vec::new(),
             unconcluded_file_set: false,
+            memory_budget_refused: false,
             row_completions: Vec::new(),
             query_diagnostics: vec![diagnostic],
             work: CodeQueryExecutionWork::default(),
+            cancelled: false,
         };
         let budget = PolicyBudget::builder()
             .with_max_diagnostics(0)
@@ -7009,6 +7465,197 @@ mod cause_tests {
     use brokk_bifrost_rql::{DiagnosticExecutionCause, Incompleteness};
     use brokk_bifrost_test_macros::hardwon;
     use serde_json::json;
+
+    #[test]
+    #[hardwon("#15246: a resident vacuity advisory must consume no diagnostic budget")]
+    fn resident_relational_vacuity_does_not_consume_diagnostic_retention() {
+        let registry = crate::test_support::registry_with_policy(
+            "test:relational-vacuity",
+            r#"(policy :schema-version 1 :id "test.relational-vacuity"
+                :name "No branches" :message "Branch"
+                :severity warning :analysis (analysis :type assertion
+                (bind :name branches :query (rql (language kotlin (if))))
+                (group :name by-branch :by (branches.id) (aggregate :name n :op count))
+                (assert :group by-branch :value n :cardinality (exactly 0))))"#,
+            "valid policy",
+        );
+        let policy = registry.policies().next().unwrap();
+        let PolicyAnalysis::Assertion { spec } = &policy.definition().analysis else {
+            panic!("assertion policy");
+        };
+        let plan = spec.relational.as_ref().unwrap();
+        let bindings = HashMap::from([(&plan.bindings[0].name, 0)]);
+        let input = [ExecutedQueryRows {
+            _memory_reservation: None,
+            items: Vec::new(),
+            evidence: Vec::new(),
+            completion: CodeQueryCompletion::Complete,
+            depth_bound_status: None,
+            truncated: false,
+            diagnostics: Vec::new(),
+            work: CodeQueryExecutionWork::default(),
+            reuse: Default::default(),
+            candidate_sites: None,
+        }];
+        let no_diagnostics = PolicyBudget::builder()
+            .with_max_diagnostics(0)
+            .unwrap()
+            .build()
+            .unwrap();
+        let retained = PolicyBudget::default();
+        for (scope, budget, vacuous) in [
+            (PolicySeedScope::Whole, &retained, true),
+            (
+                PolicySeedScope::Explicit(CodeQueryExecutionScope::for_seed_files(&[], &[])),
+                &retained,
+                true,
+            ),
+            (
+                PolicySeedScope::ResidentSelectedRoots(
+                    CodeQueryExecutionScope::for_seed_files(&[], &[]),
+                    None,
+                ),
+                &no_diagnostics,
+                false,
+            ),
+        ] {
+            let run = relational_run(
+                policy,
+                plan,
+                &bindings,
+                &input,
+                budget,
+                None,
+                ExecutionMemoryBudget::unlimited(),
+                None,
+                RelationalResidentMode::StrictlyValueLocal,
+                None,
+                &scope,
+            )
+            .unwrap();
+            assert_eq!(run.completion(), &PolicyRunCompletion::Complete);
+            assert!(!run.diagnostics_truncated());
+            assert!(run.obligations().is_empty());
+            assert_eq!(
+                run.diagnostics()
+                    .iter()
+                    .any(|d| d.code() == &PolicyDiagnosticCode::EmptySelection),
+                vacuous,
+            );
+            assert_eq!(
+                run.diagnostic_causes()
+                    .iter()
+                    .any(|cause| cause.code() == "empty_selection"),
+                vacuous,
+            );
+            assert!(run.budget_refusals().is_empty());
+        }
+    }
+
+    #[test]
+    #[hardwon("#15246: CE1 - recovered syntax in a foreign file changed a proved finding's bytes")]
+    fn relational_finding_bytes_are_independent_of_a_foreign_syntax_gap() {
+        use crate::inline_project::InlineTestProject;
+        use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, Language};
+
+        let registry = crate::test_support::registry_with_policy(
+            "test:relational-capabilities",
+            r#"(policy :schema-version 1 :id "test.relational-capabilities"
+                :name "No branches" :message "Branch"
+                :severity warning :analysis (analysis :type assertion
+                (bind :name branches :query (rql (language kotlin (if))))
+                (group :name by-branch :by (branches.id) (aggregate :name n :op count))
+                (assert :group by-branch :value n :cardinality (exactly 0))))"#,
+            "valid policy",
+        );
+        let policy = registry.policies().next().unwrap();
+        let crate::definition::PolicyAnalysis::Assertion { spec } = &policy.definition().analysis
+        else {
+            panic!("assertion policy")
+        };
+        let plan = spec.relational.as_ref().unwrap();
+        let run = |broken: bool, scoped: bool| {
+            let mut project = InlineTestProject::with_language(Language::Kotlin).file(
+                "Clean.kt",
+                "fun clean(c: Boolean): Boolean { if (c) return true; return false }\n",
+            );
+            if broken {
+                project = project.file(
+                    "Broken.kt",
+                    "fun broken(c: Boolean): Boolean {\n    if c return true else return false\n}\n",
+                );
+            }
+            let project = project.build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            let context = PolicyEvaluationContext {
+                acceptance_hint: None,
+                analyzer: workspace.analyzer(),
+                workspace: Some(&workspace),
+                flow_state: &brokk_bifrost_flow::FlowWorkspaceState::default(),
+                root_memo: None,
+                cancellation: None,
+                cvss_overlays: &[],
+                organizational_risk: &[],
+                incremental: None,
+                identifier_typos: None,
+            };
+            let files = workspace.analyzer().analyzed_files();
+            let scope = if scoped {
+                PolicySeedScope::Explicit(CodeQueryExecutionScope::for_seed_files(&files, &files))
+            } else {
+                PolicySeedScope::Whole
+            };
+            evaluate_relational_assertion_policy(
+                policy,
+                plan,
+                &context,
+                &PolicyBudget::default(),
+                &scope,
+            )
+            .unwrap()
+        };
+        for scoped in [false, true] {
+            let clean = run(false, scoped);
+            let pair = run(true, scoped);
+            assert_eq!(clean.completion(), &PolicyRunCompletion::Complete);
+            assert!(matches!(
+                pair.completion(),
+                PolicyRunCompletion::Inconclusive { .. }
+            ));
+            let [finding] = pair.findings() else {
+                panic!("one surviving clean finding: {pair:?}");
+            };
+            let PolicyFindingEvidence::Assertion { evidence } = finding.evidence() else {
+                panic!("assertion finding");
+            };
+            assert!(evidence.capability().is_empty());
+            assert_eq!(
+                serde_json::to_vec(pair.findings()).unwrap(),
+                serde_json::to_vec(clean.findings()).unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#15246: CE4 - a late target projection invalidates a previously local binding")]
+    fn relational_file_proof_observes_the_late_occurrence_projection() {
+        use brokk_bifrost_rql::query::PlanPartitioning;
+
+        let mut query = CodeQuery::from_sexp(
+            "(occurrences-in :class reference :role value_reference
+               (language python (identifier)))",
+        )
+        .unwrap();
+        assert!(PlanPartitioning::is_strictly_value_local_binding(
+            &query.plan
+        ));
+        // This is the same preparation step the relational policy applies
+        // when an operator reads the lazily materialized target.
+        append_occurrence_target_projection(&mut query, &["target_id"]).unwrap();
+        assert!(!PlanPartitioning::is_strictly_value_local_binding(
+            &query.plan
+        ));
+    }
 
     #[test]
     #[hardwon(
@@ -7049,6 +7696,8 @@ mod cause_tests {
             related: Vec::new(),
             exhausted_roots: Vec::new(),
             withheld_rows_path: None,
+            origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+            ambiguity_sites: Vec::new(),
             step_index: None,
             step_op: None,
             no_rows_reason: None,
@@ -7062,9 +7711,11 @@ mod cause_tests {
             findings: Vec::new(),
             unconcluded_files: Vec::new(),
             unconcluded_file_set: false,
+            memory_budget_refused: false,
             row_completions: Vec::new(),
             query_diagnostics: vec![rejected.clone()],
             work: CodeQueryExecutionWork::default(),
+            cancelled: false,
         };
         let per_file = finish_assertion_run(
             policy,
@@ -7075,6 +7726,7 @@ mod cause_tests {
         )
         .unwrap();
         let input = ExecutedQueryRows {
+            _memory_reservation: None,
             items: Vec::new(),
             evidence: Vec::new(),
             completion: CodeQueryCompletion::Complete,
@@ -7085,8 +7737,20 @@ mod cause_tests {
             reuse: Default::default(),
             candidate_sites: None,
         };
-        let relational =
-            relational_run(policy, plan, &bindings, &[input], &budget, None, None).unwrap();
+        let relational = relational_run(
+            policy,
+            plan,
+            &bindings,
+            &[input],
+            &budget,
+            None,
+            ExecutionMemoryBudget::unlimited(),
+            None,
+            RelationalResidentMode::Unsupported,
+            None,
+            &PolicySeedScope::Whole,
+        )
+        .unwrap();
         for run in [per_file, relational] {
             assert!(
                 matches!(run.completion(), PolicyRunCompletion::Failed { reasons } if reasons == &[PolicyFailureReason::InternalInvariant])
@@ -7142,6 +7806,7 @@ mod cause_tests {
                 item.projected_field_names.clear();
             }
             let input = ExecutedQueryRows {
+                _memory_reservation: None,
                 items,
                 evidence,
                 completion: CodeQueryCompletion::Complete,
@@ -7174,7 +7839,11 @@ mod cause_tests {
                 &[input],
                 &budget,
                 Some(&token),
+                ExecutionMemoryBudget::unlimited(),
                 None,
+                RelationalResidentMode::Unsupported,
+                None,
+                &PolicySeedScope::Whole,
             )
             .unwrap();
             assert!(run.findings().is_empty());
@@ -7190,6 +7859,238 @@ mod cause_tests {
                 "cap={cap}, cancelled={cancelled}, run={run:?}"
             );
         }
+    }
+
+    #[test]
+    #[hardwon("#15244: relational grouping did not report which execution budget stopped it")]
+    fn relational_group_memory_cut_reports_pipeline_byte_refusal() {
+        let registry = crate::test_support::registry_with_policy(
+            "test:relational-memory",
+            r#"(policy
+            :schema-version 1 :id "test.relational-memory" :name "Memory" :message "Unreachable"
+            :severity warning :analysis (analysis :type assertion
+                (bind :name read :query (rql (occurrences :role [value_reference])))
+                (group :name by-read :by (read.ast_id) (aggregate :name reads :op count))
+                (assert :group by-read :value reads :cardinality (at-most 10))))"#,
+            "valid policy",
+        );
+        let policy = registry.policies().next().unwrap();
+        let crate::definition::PolicyAnalysis::Assertion { spec } = &policy.definition().analysis
+        else {
+            panic!("assertion policy");
+        };
+        let plan = spec.relational.as_ref().unwrap();
+        let (mut items, evidence) = super::super::tests::projected_binding_rows();
+        for item in &mut items {
+            item.projected_field_names.clear();
+        }
+        let input = [ExecutedQueryRows {
+            _memory_reservation: None,
+            items,
+            evidence,
+            completion: CodeQueryCompletion::Complete,
+            depth_bound_status: None,
+            truncated: false,
+            diagnostics: Vec::new(),
+            work: CodeQueryExecutionWork::default(),
+            reuse: Default::default(),
+            candidate_sites: None,
+        }];
+        let bindings = HashMap::from([(&plan.bindings[0].name, 0)]);
+        let budget = PolicyBudget::default();
+        let evaluate = |memory| {
+            relational_run(
+                policy,
+                plan,
+                &bindings,
+                &input,
+                &budget,
+                None,
+                memory,
+                None,
+                RelationalResidentMode::Unsupported,
+                None,
+                &PolicySeedScope::Whole,
+            )
+            .unwrap()
+        };
+        let open = ExecutionMemoryBudget::unlimited();
+        assert!(evaluate(Arc::clone(&open)).budget_refusals().is_empty());
+        let cut = evaluate(ExecutionMemoryBudget::new(
+            open.local_peak_bytes() - 1,
+            None,
+        ));
+        assert_eq!(cut.budget_refusals(), ["query/pipeline_bytes"]);
+    }
+
+    #[test]
+    #[hardwon("#15280: pending publication copies starved cold relational folds")]
+    fn cold_relational_fold_reclaims_staged_publications() {
+        use crate::units::{
+            InMemoryPolicyUnitStore, IncrementalBaseState, PolicyUnit, StagedUnits, UnitSnapshots,
+            WorkspaceUnitInputs, workspace_snapshot,
+        };
+        use brokk_bifrost_analysis::analyzer::i_analyzer::PolicyCompletionOwner;
+        use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, ChangedFacts, Language};
+        let registry = crate::test_support::registry_with_policy(
+            "test:cold-relational-memory",
+            r#"(policy :id "test.cold-relational-memory" :name "Memory" :message "Unreachable"
+            :severity warning :analysis (analysis :type assertion
+                (bind :name read :query (rql (occurrences :role [value_reference])))
+                (group :name by-read :by (read.ast_id) (aggregate :name reads :op count))
+                (assert :group by-read :value reads :cardinality (at-most 10))))"#,
+            "valid policy",
+        );
+        let policy = registry.policies().next().unwrap();
+        let crate::definition::PolicyAnalysis::Assertion { spec } = &policy.definition().analysis
+        else {
+            panic!("assertion policy")
+        };
+        let plan = spec.relational.as_ref().unwrap();
+        let (mut items, evidence) = super::super::tests::projected_binding_rows();
+        for item in &mut items {
+            item.projected_field_names.clear();
+        }
+        let input = [ExecutedQueryRows {
+            _memory_reservation: None,
+            items,
+            evidence,
+            completion: CodeQueryCompletion::Complete,
+            depth_bound_status: None,
+            truncated: false,
+            diagnostics: Vec::new(),
+            work: CodeQueryExecutionWork::default(),
+            reuse: Default::default(),
+            candidate_sites: None,
+        }];
+        let bindings = HashMap::from([(&plan.bindings[0].name, 0)]);
+        let budget = PolicyBudget::default();
+        let evaluate = |memory| {
+            relational_run(
+                policy,
+                plan,
+                &bindings,
+                &input,
+                &budget,
+                None,
+                memory,
+                None,
+                RelationalResidentMode::Unsupported,
+                None,
+                &PolicySeedScope::Whole,
+            )
+            .unwrap()
+        };
+        let open = ExecutionMemoryBudget::unlimited();
+        assert!(evaluate(open.clone()).budget_refusals().is_empty());
+        let cap = open.local_peak_bytes();
+        let warm = evaluate(ExecutionMemoryBudget::new(cap, None));
+        assert!(warm.budget_refusals().is_empty());
+
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+            .with_git()
+            .file("lib.py", "pass")
+            .build();
+        let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+        let snapshot = workspace_snapshot(&workspace).unwrap();
+        let changed = ChangedFacts::between(&workspace, &workspace);
+        let inputs = WorkspaceUnitInputs::of(&workspace, None, None);
+        let store = std::sync::Mutex::new(InMemoryPolicyUnitStore::new());
+        let incremental = PolicyIncrementalContext::new(
+            &store,
+            &workspace,
+            &changed,
+            inputs,
+            IncrementalBaseState::Evaluated,
+            UnitSnapshots::of(snapshot),
+        );
+        let key = inputs.unit_key(policy, UnitPartition::Whole);
+        let owner = Arc::new(PolicyCompletionOwner::default());
+        let _owner = owner.install();
+        let memory = ExecutionMemoryBudget::new(cap, None);
+        let mut publications = StagedUnits::default();
+        publications.stage(
+            PolicyUnit::new(
+                key.clone(),
+                None,
+                PolicyUnitProduct::Prefix("{}".into(), 0),
+                Vec::new(),
+                brokk_bifrost_analysis::analyzer::invalidation::BudgetMode::Exhaustive,
+                vec![snapshot],
+            ),
+            Some(Arc::new(memory.try_reserve(cap / 2).unwrap())),
+        );
+        incremental.commit_units(
+            policy.definition().metadata.id.clone(),
+            publications,
+            vec![key],
+        );
+        let cold = evaluate(memory);
+        assert_eq!(cold.completion(), warm.completion());
+        assert_eq!(cold.budget_refusals(), warm.budget_refusals());
+        incremental.complete_policy_publications(&owner);
+        assert!(
+            incremental.published_units().is_empty(),
+            "the evicted product leaves no complete list"
+        );
+    }
+
+    #[test]
+    #[hardwon("#15280: a lowered occurrence fold dropped its pipeline byte refusal")]
+    fn lowered_occurrence_memory_cut_reports_pipeline_byte_refusal() {
+        let registry = crate::test_support::registry_with_policy(
+            "test:occurrence-memory",
+            r#"(policy :id "test.occurrence-memory" :name "Memory" :message "Forbidden"
+                :severity warning :analysis (analysis :type assertion
+                :subject (rql (identifier :capture "target"))
+                :asserts [(assert :id no-reads :at "target" :role value_reference :expect none)]))"#,
+            "valid policy",
+        );
+        let policy = registry.policies().next().unwrap();
+        let crate::definition::PolicyAnalysis::Assertion { spec } = &policy.definition().analysis
+        else {
+            panic!("assertion policy")
+        };
+        let PolicyAssert::Occurrence(assertion) = &spec.asserts[0] else {
+            panic!("occurrence assertion")
+        };
+        let lowered = lower_occurrence_assert(assertion);
+        let mut reasons = Vec::new();
+        let mut refused = false;
+        assert!(
+            evaluate_lowered_occurrence_assert(
+                assertion,
+                "lib.rs",
+                &["subject"],
+                &HashMap::new(),
+                &lowered,
+                None,
+                ExecutionMemoryBudget::new(1, None),
+                (&mut reasons, &mut refused),
+            )
+            .is_none()
+        );
+        assert!(reasons.contains(&PolicyIncompleteReason::PipelineRowBudget));
+        let totals = AssertionRunTotals {
+            retention: AssertFileRetention::None,
+            findings: Vec::new(),
+            unconcluded_files: vec![("lib.rs".to_owned(), reasons)],
+            unconcluded_file_set: false,
+            memory_budget_refused: refused,
+            row_completions: Vec::new(),
+            query_diagnostics: Vec::new(),
+            work: CodeQueryExecutionWork::default(),
+            cancelled: false,
+        };
+        let run = finish_assertion_run(
+            policy,
+            &CodeQueryCompletion::Complete,
+            totals,
+            &PolicyBudget::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(run.budget_refusals(), ["query/pipeline_bytes"]);
     }
 
     #[test]
@@ -7257,6 +8158,8 @@ mod cause_tests {
                         uses_omissions: Vec::new(),
                         exhausted_roots: Vec::new(),
                         withheld_rows_path: None,
+                        origin_paths: brokk_bifrost_rql::structural::DiagnosticOriginPaths::Global,
+                        ambiguity_sites: Vec::new(),
                         step_index: None,
                         step_op: None,
                         no_rows_reason: None,
@@ -7334,6 +8237,7 @@ mod cause_tests {
             },
         ] {
             let product = AssertFileProduct {
+                memory_budget_refused: false,
                 retention,
                 findings: Vec::new(),
                 unconcluded: Vec::new(),
@@ -7358,9 +8262,11 @@ mod cause_tests {
                 findings: Vec::new(),
                 unconcluded_files: Vec::new(),
                 unconcluded_file_set: false,
+                memory_budget_refused: false,
                 row_completions: Vec::new(),
                 query_diagnostics: Vec::new(),
                 work: CodeQueryExecutionWork::default(),
+                cancelled: false,
             };
             totals.merge("app.ts", replay);
             let run = finish_assertion_run(
@@ -7402,5 +8308,228 @@ mod cause_tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod control_reaches_demand_tests {
+    use super::*;
+    use crate::relational::{ControlReachesPlan, EndpointInput};
+    use brokk_bifrost_analysis::analyzer::reuse_verdict::ExecutionCause;
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#15414: certified seed units and selected roots evaluate the same guarded reaches as whole execution"
+    )]
+    fn guarded_reaches_agrees_across_whole_sliced_and_selected_root_execution() {
+        use crate::units::{
+            InMemoryPolicyUnitStore, IncrementalBaseState, UnitSnapshots, WorkspaceUnitInputs,
+            workspace_snapshot,
+        };
+        use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, ChangedFacts, Language};
+
+        let registry = crate::test_support::registry_with_policy(
+            "test:guarded-reaches",
+            r#"(policy :schema-version 1 :id "test.guarded-reaches" :name "Reaches" :message "Reached exit"
+              :severity warning :analysis (analysis :type assertion
+                (bind :name starts :query (rql (cfg-entry (procedure-of (language python (function))))))
+                (bind :name ends :query (rql (cfg-exits (procedure-of (language python (function))))))
+                (bind :name reaches :query (rql (control-relations :relation [reaches]
+                    (procedure-of (language python (function))))))
+                (join :left starts :right reaches :on ((id source_id)))
+                (join :left reaches :right ends :on ((target_id id)))
+                (group :name exits :by (ends.id) (aggregate :name reached :op count))
+                (assert :group exits :value reached :cardinality (exactly 0))))"#,
+            "guarded reaches policy",
+        );
+        let policy = registry.policies().next().unwrap();
+        let crate::definition::PolicyAnalysis::Assertion { spec } = &policy.definition().analysis
+        else {
+            panic!("assertion policy");
+        };
+        let plan = spec.relational.as_ref().unwrap();
+        let ir = lower_relational_assertion_plan(plan).unwrap();
+        let mut queries = plan
+            .bindings
+            .iter()
+            .map(|binding| {
+                let path = crate::definition::relational_binding_selector_path(&binding.name);
+                let (_, query) = policy
+                    .resolved_selectors()
+                    .iter()
+                    .find(|selector| selector.path.as_str() == path)
+                    .unwrap()
+                    .as_query()
+                    .unwrap();
+                let mut query = query.clone();
+                query.result_detail = CodeQueryResultDetail::Full;
+                query
+            })
+            .collect::<Vec<_>>();
+        let demand = ControlReachesPlan::admit(&ir, &queries).expect("both endpoints qualify");
+        assert!(demand.target.is_some());
+        let budget = PolicyBudget::default();
+        for query in &mut queries {
+            query.limit = budget.query_limits().max_pipeline_rows;
+        }
+
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+            .with_git()
+            .file("one.py", "def first():\n    return 1\n")
+            .file("two.py", "def second():\n    return 2\n")
+            .build();
+        let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        let snapshot = workspace_snapshot(&workspace).unwrap();
+        let changed = ChangedFacts::between(&workspace, &workspace);
+        let inputs = WorkspaceUnitInputs::of(&workspace, None, None);
+        let store = std::sync::Mutex::new(InMemoryPolicyUnitStore::new());
+        let incremental = PolicyIncrementalContext::new(
+            &store,
+            &workspace,
+            &changed,
+            inputs,
+            IncrementalBaseState::Evaluated,
+            UnitSnapshots::of(snapshot),
+        );
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        let context = PolicyEvaluationContext {
+            acceptance_hint: None,
+            analyzer: workspace.analyzer(),
+            workspace: Some(&workspace),
+            flow_state: &flow,
+            root_memo: None,
+            cancellation: None,
+            cvss_overlays: &[],
+            organizational_risk: &[],
+            incremental: Some(&incremental),
+            identifier_typos: None,
+        };
+        let bindings = plan
+            .bindings
+            .iter()
+            .enumerate()
+            .map(|(i, binding)| (&binding.name, i))
+            .collect();
+        let evaluate = |executed: &[ExecutedQueryRows]| {
+            relational_run(
+                policy,
+                plan,
+                &bindings,
+                executed,
+                &budget,
+                None,
+                ExecutionMemoryBudget::unlimited(),
+                None,
+                RelationalResidentMode::Unsupported,
+                None,
+                &PolicySeedScope::Whole,
+            )
+            .unwrap()
+        };
+
+        let full = whole_relational_bindings(&queries, None, &context, &budget, None);
+        let whole = whole_relational_bindings(&queries, Some(&demand), &context, &budget, None);
+        assert!(!whole[2].items.is_empty());
+        assert!(
+            whole[2].items.len() < full[2].items.len(),
+            "whole execution must use demand"
+        );
+        let reference = evaluate(&full);
+        let candidate = evaluate(&whole);
+        assert_eq!(reference.findings().len(), 2);
+        assert_eq!(candidate.findings(), reference.findings());
+        assert_eq!(candidate.completion(), reference.completion());
+
+        for _ in 0..2 {
+            let mut attempt = UnitAttempt::default();
+            let units = sliced_relational_bindings(
+                policy,
+                plan,
+                &queries,
+                Some(&demand),
+                &context,
+                &budget,
+                &mut attempt,
+            )
+            .expect("this fixture must actually slice");
+            assert_eq!(units[2].items, whole[2].items);
+            let sliced = evaluate(&units);
+            assert_eq!(sliced.findings(), reference.findings());
+            assert_eq!(sliced.completion(), reference.completion());
+        }
+        let keys = incremental.published_units();
+        assert!(keys.iter().any(|(_, keys)| {
+            keys.iter()
+                .any(|key| matches!(&key.partition, UnitPartition::Prefix { .. }))
+        }));
+
+        let files = workspace.analyzer().analyzed_files();
+        let seed = files
+            .iter()
+            .find(|file| file.rel_path() == std::path::Path::new("one.py"))
+            .unwrap();
+        let scope = CodeQueryExecutionScope::for_seed_files(std::slice::from_ref(seed), &files);
+        let restricted_full =
+            whole_relational_bindings(&queries, None, &context, &budget, Some(scope.clone()));
+        let restricted =
+            whole_relational_bindings(&queries, Some(&demand), &context, &budget, Some(scope));
+        let restricted_full = evaluate(&restricted_full);
+        let restricted = evaluate(&restricted);
+        assert_eq!(restricted_full.findings().len(), 1);
+        assert_eq!(restricted.findings(), restricted_full.findings());
+        assert_eq!(restricted.completion(), restricted_full.completion());
+    }
+
+    #[test]
+    #[hardwon("#15414: an incomplete sibling can supply returned keys only with a usable receipt")]
+    fn tainted_siblings_cannot_supply_endpoint_demand() {
+        let plan = ControlReachesPlan {
+            binding: 1,
+            source: EndpointInput {
+                binding: 0,
+                field: "program_point_id".into(),
+                same_file: false,
+            },
+            target: None,
+        };
+        let memory = ExecutionMemoryBudget::unlimited();
+        let mut siblings = [ExecutedQueryRows {
+            items: vec![],
+            evidence: vec![],
+            completion: CodeQueryCompletion::Complete,
+            depth_bound_status: None,
+            truncated: false,
+            diagnostics: vec![],
+            work: Default::default(),
+            reuse: ReuseVerdict::Content,
+            candidate_sites: None,
+            _memory_reservation: None,
+        }];
+        let build = |siblings: &[ExecutedQueryRows], usable_receipts| {
+            build_control_reaches_demand(Some(&plan), 1, siblings, usable_receipts, &memory)
+        };
+        assert!(
+            matches!(build(&siblings, true), Some(Ok(_))),
+            "complete empty is bound"
+        );
+        siblings[0].completion = CodeQueryCompletion::Incomplete {
+            codes: vec![CodeQueryDiagnosticCode::NoEnclosingProcedure],
+        };
+        assert!(
+            matches!(build(&siblings, true), Some(Ok(_))),
+            "stable content gaps preserve returned keys"
+        );
+        assert!(
+            build(&siblings, false).is_none(),
+            "unstaged or suppressed sibling"
+        );
+        siblings[0].truncated = true;
+        assert!(build(&siblings, true).is_none(), "truncated sibling");
+        siblings[0].truncated = false;
+        siblings[0].reuse = ReuseVerdict::ExecutionDependent(ExecutionCause::Other);
+        assert!(build(&siblings, true).is_none(), "operational sibling");
+        assert_eq!(memory.local_live_bytes(), 0);
     }
 }

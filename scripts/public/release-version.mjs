@@ -35,7 +35,7 @@ export function readCargoVersion(contents) {
 }
 
 export function validateWorkspaceVersionInheritance(repoRoot) {
-  for (const relativePath of RELEASED_CARGO_MANIFESTS) {
+  for (const relativePath of WORKSPACE_VERSION_CARGO_MANIFESTS) {
     const packageSection = readTomlSection(readFile(repoRoot, relativePath), "package", relativePath);
     if (!/^\s*version\.workspace\s*=\s*true\s*(?:#.*)?$/mu.test(packageSection)) {
       throw new Error(`${relativePath} must inherit version.workspace = true.`);
@@ -59,6 +59,7 @@ export const RELEASED_CARGO_MANIFESTS = [
   "crates/bifrost-ruby/Cargo.toml",
   "crates/bifrost-rust/Cargo.toml",
   "crates/bifrost-semantic/Cargo.toml",
+  "crates/bifrost-store-api/Cargo.toml",
   "crates/bifrost-store/Cargo.toml",
   "crates/bifrost-analysis/Cargo.toml",
   "crates/bifrost-go-analysis/Cargo.toml",
@@ -77,6 +78,17 @@ export const RELEASED_CARGO_MANIFESTS = [
   "crates/bifrost-runtime/Cargo.toml",
   "crates/bifrost-mcp/Cargo.toml",
   "crates/bifrost-semantic-packs/Cargo.toml",
+];
+
+// Unpublished workspace crates whose package version still inherits from the
+// workspace release version (e.g. the maturin Python wheel extension).
+export const UNPUBLISHED_WORKSPACE_VERSION_CARGO_MANIFESTS = [
+  "crates/bifrost-python-ext/Cargo.toml",
+];
+
+export const WORKSPACE_VERSION_CARGO_MANIFESTS = [
+  ...RELEASED_CARGO_MANIFESTS,
+  ...UNPUBLISHED_WORKSPACE_VERSION_CARGO_MANIFESTS,
 ];
 
 export function syncBifrostDependencyVersions(contents, version) {

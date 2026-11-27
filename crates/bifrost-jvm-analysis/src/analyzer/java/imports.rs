@@ -679,9 +679,7 @@ impl JavaAnalyzer {
     pub(crate) fn resolve_type_name_with_external(
         &self,
         token: QueryToken<'_>,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         raw_name: &str,
     ) -> Option<JavaTypeResolution> {
@@ -691,9 +689,7 @@ impl JavaAnalyzer {
     pub(crate) fn resolve_type_name_with_selected_jdk(
         &self,
         token: QueryToken<'_>,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         raw_name: &str,
         selected_jdk_artifact_sha256: Option<&str>,
@@ -744,9 +740,7 @@ impl JavaAnalyzer {
     pub(crate) fn resolve_type_name_at(
         &self,
         token: QueryToken<'_>,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         name: &JavaTypeName,
         selected_jdk_artifact_sha256: Option<&str>,
@@ -773,9 +767,7 @@ impl JavaAnalyzer {
     pub(crate) fn resolve_type_name_outcome_at(
         &self,
         token: QueryToken<'_>,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         name: &JavaTypeName,
         selected_jdk_artifact_sha256: Option<&str>,
@@ -804,9 +796,7 @@ impl JavaAnalyzer {
     pub(crate) fn names_only_through_implicit_java_lang(
         &self,
         token: QueryToken<'_>,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         name: &JavaTypeName,
         site: &UseSite<'_>,
@@ -843,9 +833,7 @@ impl JavaAnalyzer {
     fn with_type_ladder<R>(
         &self,
         token: QueryToken<'_>,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         name: &JavaTypeName,
         selected_jdk_artifact_sha256: Option<&str>,
@@ -961,9 +949,7 @@ impl JavaAnalyzer {
     pub(crate) fn resolve_member_name_with_external(
         &self,
         token: QueryToken<'_>,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         raw_name: &str,
     ) -> Option<JvmExternalMember> {
@@ -973,9 +959,7 @@ impl JavaAnalyzer {
     pub(crate) fn resolve_member_name_with_selected_jdk(
         &self,
         token: QueryToken<'_>,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         raw_name: &str,
         selected_jdk_artifact_sha256: Option<&str>,
@@ -995,9 +979,7 @@ impl JavaAnalyzer {
     /// artifact; any other owner records every gap.
     pub(crate) fn resolve_member_of_hit(
         &self,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         owner: &ExplicitImportHit,
         member_name: &str,
@@ -1029,9 +1011,7 @@ impl JavaAnalyzer {
     pub(crate) fn resolve_member_name_at(
         &self,
         token: QueryToken<'_>,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         raw_name: &str,
         selected_jdk_artifact_sha256: Option<&str>,
@@ -1148,9 +1128,7 @@ impl LookupTier {
 struct TypeLadder<'a, 'q, 'x> {
     java: &'a JavaAnalyzer,
     token: QueryToken<'q>,
-    packs: Option<
-        Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     selected_jdk_artifact_sha256: Option<&'a str>,
     file: &'a ProjectFile,
     external: &'a LazyExternal<'x>,
@@ -1815,7 +1793,14 @@ mod tests {
             node: site_node,
         };
         let parsed_name = JavaTypeName::from_normalized_spelling(name).expect("type name");
-        java.resolve_type_name_outcome_at(token, None, file, &parsed_name, None, Some(&site))
+        java.resolve_type_name_outcome_at(
+            token,
+            crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
+            file,
+            &parsed_name,
+            None,
+            Some(&site),
+        )
     }
 
     #[test]

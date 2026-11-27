@@ -7,8 +7,19 @@ pub(super) enum Owner {
     Resolution,
     UnitSummary,
     CrateTopology,
-    /// Blob facts written in the blob completion transaction.
+    /// Blob facts written in the blob completion transaction, except the
+    /// resolution bundle and the canonical source facts, which have owners of
+    /// their own. Nothing else writes these rows: the parent blob is minted in
+    /// the same transaction and is not yet complete.
     BlobRows,
+    /// Canonical source facts, written by `insert_source_facts_tx` and the
+    /// language `SourceFactStorage` hooks it calls, under the manifest it
+    /// inserts as `building` in the same transaction.
+    SourceFacts,
+    /// External JVM provider inventory (owners, members, supertypes), written
+    /// under a provider publication that is `uncertified` or minted in the
+    /// same transaction.
+    JvmExternalInventory,
 }
 
 #[cfg(any(debug_assertions, test, feature = "test-support"))]
@@ -68,8 +79,10 @@ pub(super) const UNIT_SUMMARY: &[&str] = &[
     "resolution_unit_summary_containers",
     "resolution_unit_summary_placements",
     "rust_resolution_unit_summary_placement_attributes",
+    "rust_resolution_unit_summary_walk_state",
     "rust_resolution_unit_summary_contexts",
     "rust_resolution_unit_summary_gaps",
+    "rust_resolution_unit_summary_gap_references",
     "rust_resolution_unit_summary_exports",
     "rust_resolution_unit_summary_import_routes",
     "rust_resolution_unit_summary_glob_imports",
@@ -80,6 +93,9 @@ pub(super) const UNIT_SUMMARY: &[&str] = &[
     "rust_resolution_unit_summary_reexport_routes",
     "rust_resolution_unit_summary_glob_reexport_routes",
     "rust_resolution_unit_summary_root_routes",
+    "rust_placement_root_route_publications",
+    "rust_placement_root_route_seals",
+    "rust_placement_root_routes",
     "resolution_unit_summary_input_files",
     "rust_resolution_unit_summary_binding_owners",
     "rust_resolution_unit_summary_binding_names",
@@ -89,11 +105,30 @@ pub(super) const UNIT_SUMMARY: &[&str] = &[
     "rust_resolution_unit_summary_unresolved_inherent_impls",
     "rust_resolution_unit_summary_public_surface_gaps",
     "rust_resolution_unit_summary_inactive_placements",
+    "rust_resolution_unit_summary_dependencies",
+    "rust_resolution_unit_summary_dropped_edges",
+    "rust_resolution_unit_summary_path_question_results",
+    "rust_resolution_unit_summary_path_questions",
+    "rust_resolution_unit_summary_walk_occurrences",
+    "rust_resolution_unit_summary_walk_receipts",
+    "rust_resolution_unit_summary_walk_rows",
+    "rust_resolution_unit_summary_walk_scopes",
+    "rust_summary_inventory_seals",
+    "rust_summary_inventory_decisions",
+    "rust_summary_inventory_blocker_links",
+    "rust_summary_inventory_name_coverage",
 ];
 
 #[cfg(any(debug_assertions, test, feature = "test-support"))]
 pub(super) const CRATE_TOPOLOGY: &[&str] = &[
     "rust_package_route_versions",
+    "rust_workspace_claimed_paths",
+    "rust_package_route_active_attempts",
+    "rust_package_route_input_versions",
+    "rust_package_route_publications",
+    "rust_package_route_unit_inputs",
+    "rust_package_route_input_reads",
+    "rust_package_route_source_inputs",
     "rust_package_target_claims",
     "rust_package_unavailable_targets",
     "rust_crate_binding_owners",
@@ -111,7 +146,132 @@ pub(super) const CRATE_TOPOLOGY: &[&str] = &[
 ];
 
 #[cfg(any(debug_assertions, test, feature = "test-support"))]
-pub(super) const BLOB_ROWS: &[&str] = &["code_units"];
+pub(super) const BLOB_ROWS: &[&str] = &[
+    "code_units",
+    "code_unit_fq_segments",
+    "import_statements",
+    "unit_cpp_class_template_alias_components",
+    "unit_cpp_class_template_expressions",
+    "unit_cpp_class_template_parameters",
+    "unit_cpp_class_template_terms",
+    "unit_cpp_class_templates",
+    "unit_signature_metadata",
+    "unit_signature_metadata_signatures",
+    "unit_signature_parameters",
+    "unit_signatures",
+];
+
+#[cfg(any(debug_assertions, test, feature = "test-support"))]
+pub(super) const SOURCE_FACTS: &[&str] = &[
+    "source_cpp_alias_components",
+    "source_cpp_base_components",
+    "source_cpp_bases",
+    "source_cpp_declaration_contexts",
+    "source_cpp_declaration_paths",
+    "source_cpp_declarations",
+    "source_cpp_flattened_namespaces",
+    "source_cpp_guard_edges",
+    "source_cpp_guard_nodes",
+    "source_cpp_guard_roots",
+    "source_cpp_guard_sets",
+    "source_cpp_includes",
+    "source_cpp_manifests",
+    "source_cpp_member_using_scopes",
+    "source_cpp_member_usings",
+    "source_cpp_namespace_alias_paths",
+    "source_cpp_namespace_aliases",
+    "source_cpp_template_expressions",
+    "source_cpp_template_terms",
+    "source_cpp_using_namespaces",
+    "source_declaration_access_boundaries",
+    "source_declaration_metadata_bridges",
+    "source_declaration_units",
+    "source_declarations",
+    "source_go_aliases",
+    "source_go_callable_parameters",
+    "source_go_callables",
+    "source_go_embeddings",
+    "source_go_fields",
+    "source_go_manifests",
+    "source_go_type_children",
+    "source_go_type_declarations",
+    "source_go_type_names",
+    "source_go_types",
+    "source_import_prefixes",
+    "source_import_scopes",
+    "source_import_segments",
+    "source_imports",
+    "source_java_anonymous_return_entries",
+    "source_java_anonymous_returns",
+    "source_java_callable_returns",
+    "source_java_declaration_manifests",
+    "source_java_declaration_owners",
+    "source_java_local_types",
+    "source_java_type_arguments",
+    "source_java_type_bounds",
+    "source_java_type_names",
+    "source_java_type_parameters",
+    "source_java_types",
+    "source_js_ts_bindings",
+    "source_js_ts_component_members",
+    "source_js_ts_declaration_bindings",
+    "source_js_ts_declaration_parameters",
+    "source_js_ts_declarations",
+    "source_js_ts_exports",
+    "source_js_ts_manifests",
+    "source_js_ts_property_receiver_members",
+    "source_js_ts_property_receivers",
+    "source_js_ts_type_children",
+    "source_js_ts_type_members",
+    "source_js_ts_type_names",
+    "source_js_ts_type_parameters",
+    "source_js_ts_types",
+    "source_native_declaration_bridges",
+    "source_occurrence_arenas",
+    "source_php_aliases",
+    "source_php_context_aliases",
+    "source_php_contexts",
+    "source_php_declarations",
+    "source_php_manifests",
+    "source_php_nominal_arms",
+    "source_php_supertypes",
+    "source_php_write_nominal_arms",
+    "source_php_writes",
+    "source_python_annotation_names",
+    "source_python_annotation_references",
+    "source_python_callable_returns",
+    "source_python_manifests",
+    "source_python_return_names",
+    "source_ruby_load_constants",
+    "source_ruby_loads",
+    "source_ruby_manifests",
+    "source_scala_callable_function_path_cells",
+    "source_scala_callable_function_path_segments",
+    "source_scala_callable_function_paths",
+    "source_scala_callable_lists",
+    "source_scala_callable_parameter_path_segments",
+    "source_scala_callable_parameters",
+    "source_scala_callable_path_segments",
+    "source_scala_callables",
+    "source_scala_declaration_lexical_prefixes",
+    "source_scala_declaration_lexical_scopes",
+    "source_scala_declaration_manifests",
+    "source_scala_declaration_path_segments",
+    "source_scala_declarations",
+    "source_scala_generic_owners",
+    "source_scala_generic_parameters",
+    "source_scala_generic_supertypes",
+    "source_scala_type_expression_arguments",
+    "source_scala_type_expression_segments",
+    "source_scala_type_expressions",
+];
+
+#[cfg(any(debug_assertions, test, feature = "test-support"))]
+pub(super) const JVM_EXTERNAL_INVENTORY: &[&str] = &[
+    "jvm_external_owner_members",
+    "jvm_external_owner_supertypes",
+    "jvm_external_owners",
+];
 
 // Tables a derivation may read under a statement family without an owner
 // scope here, each with the mechanism that pins its rows for an unchanged
@@ -119,18 +279,22 @@ pub(super) const BLOB_ROWS: &[&str] = &["code_units"];
 /// The owner constants by owner, for the family partition test.
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub fn owner_tables_for_test() -> [(&'static str, &'static [&'static str]); 4] {
+pub fn owner_tables_for_test() -> [(&'static str, &'static [&'static str]); 6] {
     [
         ("Resolution", RESOLUTION),
         ("UnitSummary", UNIT_SUMMARY),
         ("CrateTopology", CRATE_TOPOLOGY),
         ("BlobRows", BLOB_ROWS),
+        ("SourceFacts", SOURCE_FACTS),
+        ("JvmExternalInventory", JVM_EXTERNAL_INVENTORY),
     ]
 }
 
 #[cfg(any(debug_assertions, test, feature = "test-support"))]
 mod enabled {
     use super::*;
+    use brokk_bifrost_core::attribution::ConnectionTag;
+    use brokk_bifrost_core::cache_db::sql_profile::connection_tag;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     use std::cell::{Cell, RefCell};
 
@@ -138,6 +302,8 @@ mod enabled {
         static CURRENT: Cell<Option<Owner>> = const { Cell::new(None) };
         static CASCADE_DELETE: Cell<u32> = const { Cell::new(0) };
         static VIOLATION: RefCell<Option<String>> = const { RefCell::new(None) };
+        static SCOPED_PREPARE: Cell<Option<bool>> = const { Cell::new(None) };
+        static CACHE_SCOPES: RefCell<Vec<CacheScopeState>> = const { RefCell::new(Vec::new()) };
     }
 
     fn owner(table: &str) -> Option<Owner> {
@@ -149,6 +315,10 @@ mod enabled {
             Some(Owner::CrateTopology)
         } else if BLOB_ROWS.contains(&table) {
             Some(Owner::BlobRows)
+        } else if SOURCE_FACTS.contains(&table) {
+            Some(Owner::SourceFacts)
+        } else if JVM_EXTERNAL_INVENTORY.contains(&table) {
+            Some(Owner::JvmExternalInventory)
         } else {
             None
         }
@@ -158,7 +328,7 @@ mod enabled {
         super::super::connection_authorizer::install_writer_guard(conn, writer_authorization);
     }
 
-    pub(super) fn writer_authorization(ctx: AuthContext<'_>) -> Authorization {
+    pub(super) fn writer_authorization(tag: ConnectionTag, ctx: AuthContext<'_>) -> Authorization {
         let (table, action) = match ctx.action {
             AuthAction::Insert { table_name } => (table_name, "INSERT"),
             AuthAction::Update { table_name, .. } => (table_name, "UPDATE"),
@@ -182,8 +352,127 @@ mod enabled {
                 });
                 return Authorization::Deny;
             }
+            if SCOPED_PREPARE.get().is_some() {
+                SCOPED_PREPARE.set(Some(true));
+            } else {
+                // Ordinary rusqlite callers still need their cached authority
+                // revoked on scope exit.
+                CACHE_SCOPES.with_borrow_mut(|scopes| {
+                    if let Some(scope) = scopes.iter_mut().find(|scope| scope.tag == tag) {
+                        scope.raw_write = true;
+                    }
+                });
+            }
         }
         Authorization::Allow
+    }
+
+    /// Retain unrelated statements across scope exits. SQLite authorizes
+    /// compiled statements only when it prepares them, so prepared writes
+    /// that used scoped permission must never return to the shared SQL cache.
+    pub(crate) fn prepare_cached<'conn>(
+        conn: &'conn Connection,
+        sql: &str,
+    ) -> rusqlite::Result<ScopedStatement<'conn>> {
+        struct Prepare;
+        impl Drop for Prepare {
+            fn drop(&mut self) {
+                SCOPED_PREPARE.set(None);
+            }
+        }
+
+        assert!(SCOPED_PREPARE.replace(Some(false)).is_none());
+        let preparation = Prepare;
+        let stmt = conn.prepare_cached(sql)?;
+        let privileged = SCOPED_PREPARE.get() == Some(true);
+        drop(preparation);
+        Ok(ScopedStatement {
+            stmt: Some(stmt),
+            privileged,
+        })
+    }
+
+    pub(crate) struct ScopedStatement<'conn> {
+        stmt: Option<rusqlite::CachedStatement<'conn>>,
+        privileged: bool,
+    }
+
+    impl<'conn> std::ops::Deref for ScopedStatement<'conn> {
+        type Target = rusqlite::Statement<'conn>;
+
+        fn deref(&self) -> &Self::Target {
+            self.stmt.as_ref().expect("statement lives until drop")
+        }
+    }
+
+    impl std::ops::DerefMut for ScopedStatement<'_> {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            self.stmt.as_mut().expect("statement lives until drop")
+        }
+    }
+
+    impl Drop for ScopedStatement<'_> {
+        fn drop(&mut self) {
+            if self.privileged {
+                self.stmt
+                    .take()
+                    .expect("statement lives until drop")
+                    .discard();
+            }
+        }
+    }
+
+    struct CacheScopeState {
+        tag: ConnectionTag,
+        active: usize,
+        raw_write: bool,
+    }
+
+    // A flush only evicts idle statements. Keep authorization dirty through the
+    // last scope on this connection in case a raw preparation was still checked
+    // out during an inner flush and returns before the outer scope leaves.
+    struct CacheScope(Option<ConnectionTag>);
+
+    impl CacheScope {
+        fn new(conn: &Connection) -> Self {
+            let tag = connection_tag(conn);
+            if let Some(tag) = tag {
+                CACHE_SCOPES.with_borrow_mut(|scopes| {
+                    if let Some(scope) = scopes.iter_mut().find(|scope| scope.tag == tag) {
+                        scope.active += 1;
+                    } else {
+                        scopes.push(CacheScopeState {
+                            tag,
+                            active: 1,
+                            raw_write: false,
+                        });
+                    }
+                });
+            }
+            Self(tag)
+        }
+
+        fn revoke(&self, conn: &Connection) {
+            let Some(tag) = self.0 else {
+                return;
+            };
+            let raw_write = CACHE_SCOPES.with_borrow_mut(|scopes| {
+                let index = scopes
+                    .iter()
+                    .position(|scope| scope.tag == tag)
+                    .expect("registered cache scope");
+                let scope = &mut scopes[index];
+                scope.active -= 1;
+                let raw_write = scope.raw_write;
+                if scope.active == 0 {
+                    scopes.swap_remove(index);
+                }
+                raw_write
+            });
+            if raw_write {
+                conn.flush_prepared_statement_cache();
+            }
+        }
     }
 
     pub(crate) fn check() {
@@ -196,6 +485,7 @@ mod enabled {
     pub(crate) struct Scope<'a> {
         conn: &'a Connection,
         previous: Option<Owner>,
+        cache: CacheScope,
     }
     impl<'a> Scope<'a> {
         pub(crate) fn new(conn: &'a Connection, kind: Owner) -> Self {
@@ -205,12 +495,20 @@ mod enabled {
                 "nested sealed-family owners: {previous:?} then {kind:?}"
             );
             CURRENT.set(Some(kind));
-            Self { conn, previous }
+            Self {
+                conn,
+                previous,
+                cache: CacheScope::new(conn),
+            }
         }
+
+        /// Close the scope before another owner's scope opens later in the
+        /// same transaction.
+        pub(crate) fn end(self) {}
     }
     impl Drop for Scope<'_> {
         fn drop(&mut self) {
-            self.conn.flush_prepared_statement_cache();
+            self.cache.revoke(self.conn);
             CURRENT.set(self.previous);
         }
     }
@@ -218,16 +516,16 @@ mod enabled {
     /// Permits the cascaded deletes, and the `ON DELETE SET NULL` updates (for
     /// example `resolution_unit_summary_consumed_units.consumed_summary_id`),
     /// that removing a parent row performs.
-    pub(crate) struct CascadeDelete<'a>(&'a Connection);
+    pub(crate) struct CascadeDelete<'a>(&'a Connection, CacheScope);
     impl<'a> CascadeDelete<'a> {
         pub(crate) fn new(conn: &'a Connection) -> Self {
             CASCADE_DELETE.set(CASCADE_DELETE.get() + 1);
-            Self(conn)
+            Self(conn, CacheScope::new(conn))
         }
     }
     impl Drop for CascadeDelete<'_> {
         fn drop(&mut self) {
-            self.0.flush_prepared_statement_cache();
+            self.1.revoke(self.0);
             CASCADE_DELETE.set(CASCADE_DELETE.get() - 1);
         }
     }
@@ -236,12 +534,12 @@ mod enabled {
     #[cfg(any(test, feature = "test-support"))]
     /// Allows writing fixture rows in tests only.
     #[doc(hidden)]
-    pub struct Fixture<'a>(&'a Connection);
+    pub struct Fixture<'a>(&'a Connection, CacheScope);
     #[cfg(any(test, feature = "test-support"))]
     impl<'a> Fixture<'a> {
         pub fn new(conn: &'a Connection) -> Self {
             FIXTURE.set(FIXTURE.get() + 1);
-            Self(conn)
+            Self(conn, CacheScope::new(conn))
         }
     }
     #[cfg(any(test, feature = "test-support"))]
@@ -249,32 +547,45 @@ mod enabled {
     #[cfg(any(test, feature = "test-support"))]
     impl Drop for Fixture<'_> {
         fn drop(&mut self) {
-            self.0.flush_prepared_statement_cache();
+            self.1.revoke(self.0);
             FIXTURE.set(FIXTURE.get() - 1);
         }
     }
 
     /// Runs `job` with fixture writes allowed, for a job that needs the
-    /// connection mutably (a transaction), then flushes the statement cache.
+    /// connection mutably (a transaction). Revoke cached fixture authority on exit.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn fixture_rows<T>(conn: &mut Connection, job: impl FnOnce(&mut Connection) -> T) -> T {
-        struct Allowed;
-        impl Drop for Allowed {
+        struct Allowed<'a> {
+            conn: &'a mut Connection,
+            cache: CacheScope,
+        }
+        impl Drop for Allowed<'_> {
             fn drop(&mut self) {
+                self.cache.revoke(self.conn);
                 FIXTURE.set(FIXTURE.get() - 1);
             }
         }
         FIXTURE.set(FIXTURE.get() + 1);
-        let allowed = Allowed;
-        let value = job(conn);
-        drop(allowed);
-        conn.flush_prepared_statement_cache();
-        value
+        let allowed = Allowed {
+            cache: CacheScope::new(conn),
+            conn,
+        };
+        job(&mut *allowed.conn)
     }
 }
 #[cfg(any(debug_assertions, test, feature = "test-support"))]
+pub(super) use enabled::prepare_cached;
+#[cfg(any(debug_assertions, test, feature = "test-support"))]
 pub(super) use enabled::{CascadeDelete, Scope, check, install};
+#[cfg(not(any(debug_assertions, test, feature = "test-support")))]
+pub(super) fn prepare_cached<'conn>(
+    conn: &'conn Connection,
+    sql: &str,
+) -> rusqlite::Result<rusqlite::CachedStatement<'conn>> {
+    conn.prepare_cached(sql)
+}
 #[cfg(any(test, feature = "test-support"))]
 pub use enabled::{Fixture, fixture_rows};
 
@@ -293,6 +604,8 @@ impl Scope {
     pub(super) fn new(_: &Connection, _: Owner) -> Self {
         Self
     }
+
+    pub(super) fn end(self) {}
 }
 #[cfg(not(any(debug_assertions, test, feature = "test-support")))]
 pub(super) fn install(_: &Connection) {}
@@ -311,7 +624,10 @@ mod tests {
             CREATE TABLE resolution_paths(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE);
             CREATE TABLE resolution_unit_summary_members(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE);
             CREATE TABLE rust_crate_imports(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE);
-            CREATE TABLE code_units(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE);").unwrap();
+            CREATE TABLE code_units(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE);
+            CREATE TABLE unit_signatures(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE);
+            CREATE TABLE source_declarations(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE);
+            CREATE TABLE jvm_external_owners(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE);").unwrap();
         StoreWriter::local(conn)
     }
 
@@ -334,6 +650,8 @@ mod tests {
             .chain(UNIT_SUMMARY)
             .chain(CRATE_TOPOLOGY)
             .chain(BLOB_ROWS)
+            .chain(SOURCE_FACTS)
+            .chain(JVM_EXTERNAL_INVENTORY)
         {
             assert!(names.insert(*table), "duplicate sealed table: {table}");
             assert!(
@@ -352,6 +670,9 @@ mod tests {
             "resolution_unit_summary_members",
             "rust_crate_imports",
             "code_units",
+            "unit_signatures",
+            "source_declarations",
+            "jvm_external_owners",
         ] {
             let sql = format!("INSERT INTO {table}(id) VALUES (1)");
             let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -392,6 +713,199 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14704: cache revocation discarded unrelated prepared SQL"
+    )]
+    fn scoped_preparations_revoke_only_sealed_writes() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        const SQL: &str = "DELETE FROM parent WHERE id = ?1";
+        let writer = writer();
+        let prepares = Arc::new(AtomicUsize::new(0));
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            writer.execute(move |conn| {
+                conn.execute_batch("CREATE TABLE unrelated(id INTEGER PRIMARY KEY)")
+                    .unwrap();
+                let observed_prepares = Arc::clone(&prepares);
+                super::super::connection_authorizer::with_test_authorizer(
+                    conn,
+                    move |ctx| {
+                        if let rusqlite::hooks::AuthAction::Read {
+                            table_name: "unrelated",
+                            column_name: "id",
+                        } = ctx.action
+                        {
+                            observed_prepares.fetch_add(1, Ordering::Relaxed);
+                        }
+                        rusqlite::hooks::Authorization::Allow
+                    },
+                    |conn| {
+                        let read = |conn: &Connection| {
+                            conn.prepare_cached("SELECT id FROM unrelated")
+                                .unwrap()
+                                .exists([])
+                                .unwrap()
+                        };
+                        assert!(!read(conn));
+                        let before = prepares.load(Ordering::Relaxed);
+                        assert_eq!(before, 1);
+                        {
+                            let _owner = Scope::new(conn, Owner::Resolution);
+                            assert!(
+                                super::super::row_batch::insert_typed_rows(
+                                    conn,
+                                    "INSERT INTO resolution_paths(id) VALUES",
+                                    "(?)",
+                                    &[(1_i64,)],
+                                    &crate::CancellationToken::new(),
+                                )
+                                .unwrap()
+                            );
+                        }
+                        assert!(!read(conn));
+                        assert_eq!(prepares.load(Ordering::Relaxed), before);
+                        {
+                            let _cascade = CascadeDelete::new(conn);
+                            assert_eq!(prepare_cached(conn, SQL).unwrap().execute([0]).unwrap(), 0);
+                        }
+                        let before = prepares.load(Ordering::Relaxed);
+                        assert!(!read(conn));
+                        assert_eq!(prepares.load(Ordering::Relaxed), before);
+                        match conn.prepare_cached(SQL) {
+                            Ok(_) => panic!("cached cascade retained scoped authorization"),
+                            Err(_) => check(),
+                        }
+                    },
+                );
+            });
+        }))
+        .unwrap_err();
+        assert!(panic_text(panic).contains("sealed family"));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14704: an inner cascade flush missed a checked-out statement"
+    )]
+    fn outer_scope_revokes_raw_statement_returned_after_inner_flush() {
+        const SQL: &str = "INSERT OR IGNORE INTO resolution_paths(id) VALUES (1)";
+        let writer = writer();
+        writer.execute(|conn| {
+            let _owner = Scope::new(conn, Owner::Resolution);
+            let mut statement = conn.prepare_cached(SQL).unwrap();
+            drop(CascadeDelete::new(conn));
+            statement.execute([]).unwrap();
+        });
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            writer.execute(|conn| conn.prepare_cached(SQL).unwrap().execute([]))
+        }))
+        .unwrap_err();
+        assert!(panic_text(panic).contains("sealed family"));
+    }
+
+    #[test]
+    fn blob_source_and_inventory_families_deny_direct_dynamic_and_batched_writes() {
+        const FAMILIES: [(&str, Owner); 3] = [
+            ("unit_signatures", Owner::BlobRows),
+            ("source_declarations", Owner::SourceFacts),
+            ("jvm_external_owners", Owner::JvmExternalInventory),
+        ];
+        let denied =
+            |writer: &StoreWriter, job: Box<dyn FnOnce(&mut Connection) + Send>, table: &str| {
+                let panic =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| writer.execute(job)))
+                        .unwrap_err();
+                let text = panic_text(panic);
+                assert!(text.contains("sealed family"), "{text}");
+                assert!(text.contains(table), "{text}");
+            };
+        // Literal SQL.
+        denied(
+            &writer(),
+            Box::new(|conn| {
+                conn.execute("INSERT INTO source_declarations(id) VALUES (1)", [])
+                    .unwrap_err();
+            }),
+            "source_declarations",
+        );
+        for (table, owner) in FAMILIES {
+            // SQL assembled at run time, as the JVM inventory publication does.
+            denied(
+                &writer(),
+                Box::new(move |conn| {
+                    conn.execute(&format!("INSERT INTO {table}(id) VALUES (1)"), [])
+                        .unwrap_err();
+                }),
+                table,
+            );
+            // The multi-row insert shared by the per-blob row loops.
+            denied(
+                &writer(),
+                Box::new(move |conn| {
+                    super::super::row_batch::insert_typed_rows(
+                        conn,
+                        &format!("INSERT INTO {table}(id) VALUES"),
+                        "(?)",
+                        &[(1_i64,), (2_i64,)],
+                        &crate::CancellationToken::new(),
+                    )
+                    .unwrap_err();
+                }),
+                table,
+            );
+            // A different owner's scope does not permit the write.
+            let other = if owner == Owner::BlobRows {
+                Owner::SourceFacts
+            } else {
+                Owner::BlobRows
+            };
+            denied(
+                &writer(),
+                Box::new(move |conn| {
+                    let _scope = Scope::new(conn, other);
+                    conn.execute(&format!("INSERT INTO {table}(id) VALUES (1)"), [])
+                        .unwrap_err();
+                }),
+                table,
+            );
+            // The owner's scope permits the same writes.
+            let writer = writer();
+            writer.execute(move |conn| {
+                let _scope = Scope::new(conn, owner);
+                conn.execute(&format!("INSERT INTO {table}(id) VALUES (1)"), [])
+                    .unwrap();
+                assert!(
+                    super::super::row_batch::insert_typed_rows(
+                        conn,
+                        &format!("INSERT INTO {table}(id) VALUES"),
+                        "(?)",
+                        &[(2_i64,), (3_i64,)],
+                        &crate::CancellationToken::new(),
+                    )
+                    .unwrap()
+                );
+                // A statement prepared under the scope must not outlive it.
+                conn.prepare_cached(&format!("INSERT OR IGNORE INTO {table}(id) VALUES (4)"))
+                    .unwrap()
+                    .execute([])
+                    .unwrap();
+            });
+            denied(
+                &writer,
+                Box::new(move |conn| {
+                    conn.prepare_cached(&format!("INSERT OR IGNORE INTO {table}(id) VALUES (4)"))
+                        .and_then(|mut statement| statement.execute([]))
+                        .unwrap_err();
+                }),
+                table,
+            );
+        }
+    }
+
+    #[test]
     fn parent_delete_cascades_outside_owner() {
         let writer = writer();
         for (id, table, owner) in [
@@ -399,6 +913,9 @@ mod tests {
             (2, "resolution_unit_summary_members", Owner::UnitSummary),
             (3, "rust_crate_imports", Owner::CrateTopology),
             (4, "code_units", Owner::BlobRows),
+            (5, "unit_signatures", Owner::BlobRows),
+            (6, "source_declarations", Owner::SourceFacts),
+            (7, "jvm_external_owners", Owner::JvmExternalInventory),
         ] {
             writer.execute(move |conn| {
                 conn.execute("INSERT INTO parent(id) VALUES (?1)", [id])

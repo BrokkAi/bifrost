@@ -88,6 +88,13 @@ pub(crate) fn cost(facts: &ParsedSourceFacts) -> (usize, usize) {
                     )
                     .len(),
                 )
+                .saturating_add(
+                    brokk_bifrost_core::analyzer::rust_facts::encode_rust_extern_macro_use_scope(
+                        context.macro_use_scope.as_ref(),
+                    )
+                    .1
+                    .map_or(0, |json| json.len()),
+                )
         })
         .fold(0usize, usize::saturating_add);
     let property_payload = facts
@@ -188,12 +195,16 @@ fn insert(
 
     let mut import_contexts = tx.prepare_cached(
         "INSERT INTO source_rust_import_contexts(
-           blob_id, declaration_occurrence_id, owner_module, owner_scope_occurrence_id, local_scope_occurrence_id, visibility, cfg_condition, native_scope, owner_scope_start_byte, owner_scope_end_byte, local_scope_start_byte, local_scope_end_byte, declaration_start_byte, declaration_end_byte
-         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+           blob_id, declaration_occurrence_id, owner_module, owner_scope_occurrence_id, local_scope_occurrence_id, visibility, cfg_condition, native_scope, owner_scope_start_byte, owner_scope_end_byte, local_scope_start_byte, local_scope_end_byte, declaration_start_byte, declaration_end_byte, macro_use_scope, macro_use_names
+         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, jsonb(?16))",
     )?;
     for context in &facts.rust_import_contexts {
         check_cancelled(cancellation)?;
         let inline_declaration_occurrence = facts.occurrences.occurrence(context.declaration);
+        let (macro_use_scope, macro_use_names) =
+            brokk_bifrost_core::analyzer::rust_facts::encode_rust_extern_macro_use_scope(
+                context.macro_use_scope.as_ref(),
+            );
         import_contexts.execute(params![
             blob_id,
             i64::from(context.declaration.get()),
@@ -227,6 +238,8 @@ fn insert(
                 .transpose()?,
             usize_to_i64(inline_declaration_occurrence.range.start_byte)?,
             usize_to_i64(inline_declaration_occurrence.range.end_byte)?,
+            macro_use_scope,
+            macro_use_names,
         ])?;
     }
     drop(import_contexts);

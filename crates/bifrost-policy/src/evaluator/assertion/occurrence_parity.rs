@@ -7,9 +7,11 @@
 
 use crate::finding::PolicyIncompleteReason;
 use brokk_bifrost_analysis::CancellationToken;
+use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::Arc;
 
 use brokk_bifrost_rql::structural::search::{CodeQueryOccurrence, CodeQueryOccurrenceTarget};
 
@@ -17,11 +19,13 @@ use super::{AssertionViolation, OccurrenceAssert, RelationalPlanIr};
 
 type OccurrenceEvaluator = for<'rows> fn(
     &OccurrenceAssert,
+    &str,
     &[&str],
     &HashMap<&str, Vec<&'rows CodeQueryOccurrence>>,
     &RelationalPlanIr,
     Option<&CancellationToken>,
-    &mut Vec<PolicyIncompleteReason>,
+    Arc<ExecutionMemoryBudget>,
+    (&mut Vec<PolicyIncompleteReason>, &mut bool),
 ) -> Option<AssertionViolation<'rows>>;
 
 thread_local! {
@@ -29,21 +33,26 @@ thread_local! {
 }
 
 /// Evaluate one occurrence assertion through the currently selected path.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate<'rows>(
     assertion: &OccurrenceAssert,
+    subject_path: &str,
     ast_ids: &[&str],
     rows_by_ast_id: &HashMap<&str, Vec<&'rows CodeQueryOccurrence>>,
     lowered: &RelationalPlanIr,
     cancellation: Option<&CancellationToken>,
-    late_incomplete: &mut Vec<PolicyIncompleteReason>,
+    memory_budget: Arc<ExecutionMemoryBudget>,
+    late_incomplete: (&mut Vec<PolicyIncompleteReason>, &mut bool),
 ) -> Option<AssertionViolation<'rows>> {
     EVALUATOR.with(|slot| {
         (slot.get())(
             assertion,
+            subject_path,
             ast_ids,
             rows_by_ast_id,
             lowered,
             cancellation,
+            memory_budget,
             late_incomplete,
         )
     })
@@ -63,20 +72,25 @@ pub(super) fn with_bespoke<R>(body: impl FnOnce() -> R) -> R {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_lowered<'rows>(
     assertion: &OccurrenceAssert,
+    subject_path: &str,
     ast_ids: &[&str],
     rows_by_ast_id: &HashMap<&str, Vec<&'rows CodeQueryOccurrence>>,
     lowered: &RelationalPlanIr,
     cancellation: Option<&CancellationToken>,
-    late_incomplete: &mut Vec<PolicyIncompleteReason>,
+    memory_budget: Arc<ExecutionMemoryBudget>,
+    late_incomplete: (&mut Vec<PolicyIncompleteReason>, &mut bool),
 ) -> Option<AssertionViolation<'rows>> {
     super::evaluate_lowered_occurrence_assert(
         assertion,
+        subject_path,
         ast_ids,
         rows_by_ast_id,
         lowered,
         cancellation,
+        memory_budget,
         late_incomplete,
     )
 }
@@ -84,13 +98,16 @@ fn evaluate_lowered<'rows>(
 /// The pre-relational occurrence evaluator, retained solely as an independent
 /// test oracle. Keep its role, namespace, and target filters aligned with the
 /// old production behavior; source loading validates the expected class.
+#[allow(clippy::too_many_arguments)]
 fn evaluate_legacy<'rows>(
     assertion: &OccurrenceAssert,
+    _subject_path: &str,
     ast_ids: &[&str],
     rows_by_ast_id: &HashMap<&str, Vec<&'rows CodeQueryOccurrence>>,
     _lowered: &RelationalPlanIr,
     _cancellation: Option<&CancellationToken>,
-    _late_incomplete: &mut Vec<PolicyIncompleteReason>,
+    _memory_budget: Arc<ExecutionMemoryBudget>,
+    _late_incomplete: (&mut Vec<PolicyIncompleteReason>, &mut bool),
 ) -> Option<AssertionViolation<'rows>> {
     let mut actual: Vec<&CodeQueryOccurrence> = Vec::new();
     for ast_id in ast_ids {

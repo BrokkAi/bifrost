@@ -99,7 +99,9 @@ pub fn java_expression_lambda_result_use(
     };
     let java = resolve_analyzer::<JavaAnalyzer>(analyzer)?;
     let snapshot = snapshot?;
-    let models = snapshot.semantic_model_overlay()?.clone();
+    let model_read =
+        crate::analyzer::jvm::external::ConsumedJvmModels::from_snapshot(analyzer, snapshot)?;
+    let models = model_read.as_ref()?.clone();
     let selected = snapshot.jdk_artifact_for_home(java.selected_jdk_home_for_file(file).ok()?)?;
     let digest = selected.single_raw_sha256()?;
     let digest = digest.as_str();
@@ -157,7 +159,7 @@ pub fn java_expression_lambda_result_use(
             let resolved = session.query_optional_row(|| {
                 java.resolve_type_name_at(
                     token,
-                    Some(Arc::clone(&models)),
+                    model_read.clone(),
                     file,
                     &parsed_name,
                     Some(digest),
@@ -249,7 +251,7 @@ pub fn java_expression_lambda_result_use(
         let object = session.query_optional_row(|| {
             java.resolve_type_name_with_selected_jdk(
                 token,
-                Some(Arc::clone(&models)),
+                model_read.clone(),
                 file,
                 "java.lang.Object",
                 Some(digest),
@@ -304,7 +306,7 @@ pub fn java_expression_lambda_result_use(
                             token,
                             java,
                             &session,
-                            &models,
+                            &model_read,
                             digest,
                             target_file,
                             source,
@@ -1401,13 +1403,16 @@ fn source_signature_type(
     token: QueryToken<'_>,
     java: &JavaAnalyzer,
     session: &JavaResolutionSession<'_>,
-    models: &Arc<SemanticModelOverlay>,
+    model_read: &crate::analyzer::jvm::external::ConsumedJvmModels,
     digest: &str,
     file: &ProjectFile,
     source: &str,
     declaration: Node<'_>,
     ty: Node<'_>,
 ) -> FunctionalType<SourceReference, SourceVariable> {
+    let models = model_read
+        .as_ref()
+        .expect("a supplied lambda model snapshot has an overlay");
     let shape = if declaration.kind() == "spread_parameter" {
         crate::analyzer::java::java_type_node_shape(ty)
             .ok()
@@ -1487,7 +1492,7 @@ fn source_signature_type(
                 let resolved = session.query_optional_row(|| {
                     java.resolve_type_name_with_selected_jdk(
                         token,
-                        Some(Arc::clone(models)),
+                        model_read.clone(),
                         file,
                         &bound_name,
                         Some(digest),
@@ -1528,7 +1533,7 @@ fn source_signature_type(
         let identity = match session.query_optional_row(|| {
             java.resolve_type_name_with_selected_jdk(
                 token,
-                Some(Arc::clone(models)),
+                model_read.clone(),
                 file,
                 &name,
                 Some(digest),
@@ -1577,7 +1582,7 @@ fn source_interface_inventory(
     token: QueryToken<'_>,
     java: &JavaAnalyzer,
     session: &JavaResolutionSession<'_>,
-    models: &Arc<SemanticModelOverlay>,
+    model_read: &crate::analyzer::jvm::external::ConsumedJvmModels,
     digest: &str,
     file: &ProjectFile,
     source: &str,
@@ -1608,7 +1613,7 @@ fn source_interface_inventory(
             let name =
                 brokk_bifrost_jvm::java::graph_support::java_type_parameter_name_node(parameter)?;
             match source_signature_type(
-                analyzer, token, java, session, models, digest, file, source, parameter, name,
+                analyzer, token, java, session, model_read, digest, file, source, parameter, name,
             ) {
                 FunctionalType::TypeVariable(variable) => Some(variable),
                 _ => None,
@@ -1656,7 +1661,7 @@ fn source_interface_inventory(
                     token,
                     java,
                     session,
-                    models,
+                    model_read,
                     digest,
                     file,
                     source,
@@ -1726,7 +1731,7 @@ fn source_interface_inventory(
                                 parameter,
                             )?;
                         let variable = source_signature_type(
-                            analyzer, token, java, session, models, digest, file, source,
+                            analyzer, token, java, session, model_read, digest, file, source,
                             parameter, name,
                         );
                         let FunctionalType::TypeVariable(SourceVariable::Source(
@@ -1751,7 +1756,7 @@ fn source_interface_inventory(
                                 return None;
                             }
                             Some(source_signature_type(
-                                analyzer, token, java, session, models, digest, file, source,
+                                analyzer, token, java, session, model_read, digest, file, source,
                                 parameter, bound,
                             ))
                         })
@@ -1760,7 +1765,7 @@ fn source_interface_inventory(
                 .collect::<Option<Vec<_>>>();
         let result_use = if is_abstract {
             source_method_result_use(
-                analyzer, token, java, session, models, digest, file, source, returned,
+                analyzer, token, java, session, model_read, digest, file, source, returned,
             )
         } else {
             None
@@ -1770,7 +1775,8 @@ fn source_interface_inventory(
             parameters,
             returns: (returned.kind() != "void_type").then(|| {
                 source_signature_type(
-                    analyzer, token, java, session, models, digest, file, source, member, returned,
+                    analyzer, token, java, session, model_read, digest, file, source, member,
+                    returned,
                 )
             }),
             is_abstract,
@@ -1797,7 +1803,7 @@ fn source_method_result_use(
     token: QueryToken<'_>,
     java: &JavaAnalyzer,
     session: &JavaResolutionSession<'_>,
-    models: &Arc<SemanticModelOverlay>,
+    model_read: &crate::analyzer::jvm::external::ConsumedJvmModels,
     digest: &str,
     file: &ProjectFile,
     source: &str,
@@ -1848,7 +1854,7 @@ fn source_method_result_use(
                 .query_optional_row(|| {
                     java.resolve_type_name_at(
                         token,
-                        Some(Arc::clone(models)),
+                        model_read.clone(),
                         file,
                         parsed,
                         Some(digest),

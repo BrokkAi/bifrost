@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 fn request() -> SemanticModelActivationRequest {
     SemanticModelActivationRequest {
+        release_selection: Default::default(),
         host_activation:
             brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
         bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),

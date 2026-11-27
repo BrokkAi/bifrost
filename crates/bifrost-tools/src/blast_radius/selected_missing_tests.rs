@@ -1031,6 +1031,7 @@ mod tests {
                         .map(|_| EdgeDerivationResult {
                             edges: Vec::new(),
                             completeness: EdgeCompleteness::Complete,
+                            advisory_inactive_cfg_sites: Vec::new(),
                             provenance: EdgeProvenance::Inverse,
                             generation: self.generation,
                         })

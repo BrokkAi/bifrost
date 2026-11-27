@@ -69,6 +69,7 @@ fn semantic_projection_rejects_a_newer_source_than_the_retained_scan_seed() {
         facts,
         fact_match,
         python_import: None,
+        memory: Default::default(),
     });
     let (declaration, projection_omitted) =
         enclosing_declaration_value(workspace.analyzer(), &seed, &mut HashMap::default());
@@ -88,10 +89,12 @@ fn semantic_projection_rejects_a_newer_source_than_the_retained_scan_seed() {
             window_order: None,
             branch: Vec::new(),
             seed: Arc::clone(&seed),
-            steps: vec![],
+            steps: None,
+            tracked_bytes: 0,
         }],
         provenance_truncated: false,
         row_projection: Vec::new(),
+        tracked_bytes: 0,
     };
     assert!(
         !semantic_row_seed_generations_current(&mut semantic, &composed_row),
@@ -2193,7 +2196,9 @@ fn semantic_procedure_references_release_windows_and_reject_changed_revisions() 
         .resolve_procedure_reference(reference)
         .expect("exact reference resolves");
     let allocation = Arc::downgrade(procedure.handle.artifact());
-    let snapshot = SemanticTraceSnapshot::of(&SemanticPipelineValue::Procedure(procedure.clone()));
+    let snapshot = SemanticTraceSnapshot::of(&SemanticPipelineValue::Procedure(Box::new(
+        procedure.clone(),
+    )));
     assert_eq!(
         serde_json::to_value(snapshot.public_ref()).unwrap(),
         serde_json::to_value(reference.public_ref()).unwrap()

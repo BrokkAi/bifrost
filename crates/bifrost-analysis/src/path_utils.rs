@@ -14,13 +14,14 @@ pub use brokk_bifrost_core::path_utils::{
 };
 
 use crate::analyzer::read_ledger::{FactSubject, WorkspaceFactFamily};
-use crate::analyzer::store::StoreError;
 use crate::analyzer::workspace_authority::{
     AuthorityInputs, WorkspaceAuthorityMemo, memo_attribution,
 };
 use crate::analyzer::{
     IAnalyzer, Language, Project, ProjectFile, WorkspaceFileIndex, WorkspaceFileIndexCell,
 };
+use brokk_bifrost_core::analyzer::project_reads::{WorkspacePathKind, workspace_path_kind};
+use brokk_bifrost_store_api::error::StoreError;
 use glob::{MatchOptions, Pattern};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -103,6 +104,9 @@ pub enum WorkspacePathSelector {
     /// directory. It selects nothing, so a caller that draws a conclusion from
     /// what it scanned must report it.
     Unmatched,
+    /// A selector naming a path that resolves outside the workspace. It
+    /// selects nothing, and a caller reports the refusal.
+    Refused,
 }
 
 impl WorkspacePathSelector {
@@ -113,7 +117,7 @@ impl WorkspacePathSelector {
             Self::Glob(glob) => glob.matches_with(rel, STRICT_SEPARATOR),
             Self::Files(paths) => paths.iter().any(|path| path == rel),
             Self::Directory(prefix) => rel.starts_with(prefix.as_str()),
-            Self::Invalid | Self::Unmatched => false,
+            Self::Invalid | Self::Unmatched | Self::Refused => false,
         }
     }
 
@@ -124,7 +128,7 @@ impl WorkspacePathSelector {
             Self::Glob(glob) => vec![glob.as_str()],
             Self::Files(paths) => paths.iter().map(String::as_str).collect(),
             Self::Directory(prefix) => vec![prefix.as_str()],
-            Self::Invalid | Self::Unmatched => Vec::new(),
+            Self::Invalid | Self::Unmatched | Self::Refused => Vec::new(),
         }
     }
 }
@@ -190,6 +194,11 @@ impl<'a> WorkspaceFileResolver<'a> {
         if let Some(file) = self.project.file_by_rel_path(&rel) {
             return ResolvedFileInput::File(file);
         }
+        // A refusal at the literal path takes precedence over other files
+        // with the same basename.
+        if self.refused_path_kind(&rel).is_some() {
+            return ResolvedFileInput::NotFound(trimmed.to_string());
+        }
 
         if !is_bare_literal_candidate(trimmed, &rel) {
             return ResolvedFileInput::NotFound(trimmed.to_string());
@@ -241,12 +250,49 @@ impl<'a> WorkspaceFileResolver<'a> {
             }
             ResolvedFileInput::NotFound(_) => {}
         }
+        // Decided before the directory probe, which would otherwise answer
+        // for an outside directory reached through a link.
+        if workspace_rel_path(&normalized)
+            .is_some_and(|rel| self.refused_path_kind(&rel) == Some(WorkspacePathKind::Refused))
+        {
+            return WorkspacePathSelector::Refused;
+        }
         match workspace_directory_path(&normalized) {
             Some(directory) if self.project.has_directory(&directory) => {
                 WorkspacePathSelector::Directory(directory_prefix(&directory))
             }
             _ => WorkspacePathSelector::Unmatched,
         }
+    }
+
+    /// Whether the contained path probe and the workspace's own omissions
+    /// agree that this path is refused. The workspace listing governs a
+    /// revision-scoped session even when the live checkout differs.
+    fn refused_path_kind(&self, rel: &Path) -> Option<WorkspacePathKind> {
+        use brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason as Reason;
+
+        let kind = workspace_path_kind(self.project.root(), rel);
+        match kind {
+            WorkspacePathKind::Refused => {}
+            WorkspacePathKind::Other if rel.components().count() == 1 => {}
+            _ => return None,
+        }
+        let (_, omissions) = self.project.all_files_with_omissions().ok()?;
+        omissions
+            .iter()
+            .any(|omission| match kind {
+                WorkspacePathKind::Refused => {
+                    matches!(
+                        omission.reason,
+                        Reason::Symlink | Reason::SymlinkToDirectory | Reason::UnreadableSymlink
+                    ) && rel.starts_with(&omission.path)
+                }
+                WorkspacePathKind::Other => {
+                    omission.reason == Reason::NonRegular && rel == omission.path
+                }
+                _ => false,
+            })
+            .then_some(kind)
     }
 
     fn basename_matches(&self, basename: &str) -> Option<Vec<ProjectFile>> {
@@ -468,6 +514,47 @@ mod tests {
 
         let root_shared = resolver.resolve_literal(r"\Shared.java");
         assert!(matches!(root_shared, ResolvedFileInput::NotFound(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14723: a bare FIFO selected a different file with the same basename"
+    )]
+    fn literal_fifo_stops_basename_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/notes.txt"), "notes").unwrap();
+        crate::test_support::create_fifo(&root.join("notes.txt"));
+
+        let project = Arc::new(FilesystemProject::new(root).unwrap());
+        let analyzer = EmptyAnalyzer::new(project);
+        let resolver = WorkspaceFileResolver::for_analyzer(&analyzer);
+        assert!(matches!(
+            resolver.resolve_literal("notes.txt"),
+            ResolvedFileInput::NotFound(_)
+        ));
+
+        assert!(matches!(
+            resolver.classify_selector("notes.txt"),
+            WorkspacePathSelector::Unmatched
+        ));
+
+        // A project's own listing can describe a different view from the
+        // checkout containing the FIFO. Only a recorded omission refuses it.
+        use crate::analyzer::FileSetProject;
+        let project = Arc::new(FileSetProject::from_listing(
+            root,
+            [PathBuf::from("sub/notes.txt")],
+            Vec::new(),
+        ));
+        let analyzer = EmptyAnalyzer::new(project);
+        let resolver = WorkspaceFileResolver::for_analyzer(&analyzer);
+        assert!(matches!(
+            resolver.resolve_literal("notes.txt"),
+            ResolvedFileInput::File(file) if file.rel_path() == Path::new("sub/notes.txt")
+        ));
     }
 
     #[test]

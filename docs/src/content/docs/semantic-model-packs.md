@@ -521,7 +521,7 @@ rules failed closed, so production emitted neither rule.
 ## Version and extension rules
 
 Every source pack must contain a `schema_version` this build supports: `2`
-through `22`, `26` through `32`, `35`, `37` through `41`, or `43` through `45`. All gaps are unsupported.
+through `22`, `26` through `32`, `35`, `37` through `41`, or `43` through `46`. All gaps are unsupported.
 The field is mandatory: omitted, zero, and unsupported versions
 fail instead of falling back. Every object rejects unknown fields, and every
 variant is explicitly tagged. A schema addition takes a new version number and
@@ -754,9 +754,10 @@ identity from validated catalog metadata. Candidates are opaque catalog
 handles: callers can inspect their identity and source through accessors but
 cannot alter the descriptor or provenance used by verified loading. Loading
 rechecks the digest path, size, stored bytes, manifest envelope, and decoded
-shard. Missing or corrupt durable content becomes a safe miss and is
-quarantined in a writable catalog; a read-only catalog rejects durable
-mutations and suppresses repeated attempts only for that process.
+shard. Missing or oversized durable content and operational read failures
+become retryable safe misses. Proven content defects are quarantined in a
+writable catalog; a read-only catalog rejects durable mutations and suppresses
+repeated attempts only for that process.
 
 Durable source kinds are installed, generated, pre-shipped, and
 workspace-produced. Embedded release resources and ephemeral-workspace packs
@@ -1202,19 +1203,24 @@ survives an unknown toolchain version, an unverified standard-library build
 mode, or a nearby-version dependency artifact. Generated and extraction packs
 cannot carry the field, and validation rejects it there.
 
-A Rust inherent member may record `inherent_impl_self_arguments` (schema 45):
-the type arguments of the impl block that declares it, one for each type
-parameter of the owner. A parameter of the impl block is a `type_parameter`,
-whatever its bounds, so `impl<R: Read + Seek> ZipArchive<R>` records
-`[{"kind": "type_parameter", "name": "R"}]`; an impl for one instantiation
-records the type it fixes. Without this evidence Bifrost does not select an
-inherent member when the receiver's type arguments are unknown, because a
-member declared on `impl Owner<u8>` does not apply to every `Owner<T>`: the call
-stays unresolved and the run is inconclusive. With it, the call binds when the
-family is `callable_family_complete` and every inherent member of that name
-records pairwise distinct impl parameters. This covers a receiver whose
-argument type no active pack declares, and a constructor path such as
-`Archive::new(reader)` that writes no type arguments.
+A Rust inherent member may record `inherent_impl_self_arguments` and
+`inherent_impl_bounds` (schema 45): the type arguments and header trait bounds
+of the impl block that declares it. A parameter of the impl block is a
+`type_parameter` in `inherent_impl_self_arguments`, whatever its bounds, so
+`impl<R: Read + Seek> ZipArchive<R>` records
+`[{"kind": "type_parameter", "name": "R"}]` alongside its `Read` and `Seek`
+bounds in `inherent_impl_bounds`, while an unbounded impl block records
+`"inherent_impl_bounds": []` and an impl for one instantiation records the type
+it fixes. Without both fields Bifrost does not prove inherent applicability on a
+generic owner: a member declared on `impl Owner<u8>` or `impl<T: Bound> Owner<T>`
+does not apply to every `Owner<T>`, so an unproved specialization or impl bound
+keeps the call unresolved and inconclusive rather than closing before trait or
+`Deref` fallback. When the family is `callable_family_complete` and every
+inherent member of that name records pairwise distinct impl parameters and
+`"inherent_impl_bounds": []`, the call binds even when the receiver's type
+arguments are unknown, covering a receiver whose argument type no active pack
+declares and a constructor path such as `Archive::new(reader)` that writes no
+type arguments.
 
 <!-- semantic-model-doc-test:tests/fixtures/semantic-model-packs/declarations-v1.yaml -->
 ```yaml

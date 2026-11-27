@@ -321,7 +321,7 @@ fn verify_dependencies_with_evidence(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::external::test_digests;
     use super::*;
     use brokk_bifrost_core::analyzer::project::{FilesystemProject, WorkspaceFileListingCache};
@@ -462,7 +462,7 @@ mod tests {
             .records
             .downcast_ref::<Option<super::super::external::ExternalInventorySelection>>()
             .unwrap();
-        assert!(records.as_ref().unwrap().completeness.only_gaps().unwrap().iter().any(|gap|
+        assert!(records.as_ref().unwrap().completeness.gaps().iter().any(|gap|
             matches!(gap.cause, brokk_bifrost_semantic::analyzer::semantic_model::dependency::JvmDependencyGapCause::MissingRevisionBuildAuthority)));
         #[cfg(unix)]
         {
@@ -476,7 +476,7 @@ mod tests {
         }
     }
 
-    fn age_jdk_record(
+    pub(in super::super) fn age_jdk_record(
         holder: &brokk_bifrost_core::analyzer::external_selection::ToolchainVerifications,
         question: &ExternalSelectionQuestion,
     ) {
@@ -488,7 +488,9 @@ mod tests {
                 selected: record.selected.clone(),
                 observation: record.observation.clone(),
                 observed_at: std::time::SystemTime::now() + std::time::Duration::from_secs(172800),
+                identity_withheld: record.identity_withheld,
             }),
+            VerifiedJdkRecord::same_inputs,
         );
     }
 
@@ -689,6 +691,131 @@ mod tests {
             )
             .unwrap()
             .answer_digest
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15018: a JDK record taken just after the JDK files were written refused the first request after they aged, as JVM catalog stale"
+    )]
+    fn jdk_record_taken_while_files_are_racy_answers_after_they_age() {
+        use super::super::external::{
+            JDK_IDENTITY_CLOCK, JvmDependencyPackAdapter, SelectedJdk, VerifiedJdkRecord,
+            observe_jdk, tests::write_test_jdk_jmods, verify_jdk_record,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
+            CatalogOptions, PinnedCatalogStatus, SemanticPackCatalog,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::dependency::prepare_dependency_semantic_packs;
+        use brokk_bifrost_core::analyzer::external_selection::ToolchainVerifications;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let workspace = root.join("workspace");
+        let home = root.join("jdk");
+        // Taken before the fixture is written, so every JDK file is racy at
+        // this time however long the setup takes.
+        let written = std::time::SystemTime::now();
+        std::fs::create_dir_all(&workspace).unwrap();
+        write_test_jdk_jmods(&home, &[]);
+        // A symlinked `src.zip` leaves the selection unpinned, so its JMOD set
+        // relies on the read-free identity.
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(home.join("lib")).unwrap();
+            super::super::external::tests::write_zip_entries(
+                &root.join("src-real.zip"),
+                &[
+                    (
+                        "java.base/module-info.java",
+                        b"module java.base { exports java.lang; }",
+                    ),
+                    (
+                        "java.base/java/lang/Object.java",
+                        b"package java.lang; public class Object {}",
+                    ),
+                ],
+            );
+            std::os::unix::fs::symlink(root.join("src-real.zip"), home.join("lib/src.zip"))
+                .unwrap();
+        }
+        let listing = Arc::new(WorkspaceFileListingCache::new(workspace.clone()));
+        let project = FilesystemProject::with_cached_listing(workspace, listing).unwrap();
+        let mut config = JvmAnalyzerConfig::default();
+        config.standard_library_discovery.discover_java_home = false;
+        config.standard_library_discovery.jdk_homes = vec![home];
+        let question = ExternalSelectionQuestion::for_jvm(&config).remove(1);
+        let holder = ToolchainVerifications::default();
+        let digests = test_digests();
+        // Activation verifies the JDK while its files are within the timestamp
+        // granularity, as a host does right after a JDK is installed, and
+        // records the observation.
+        JDK_IDENTITY_CLOCK.set(Some(written));
+        verify_jdk_record(
+            &config,
+            &project,
+            &digests,
+            &holder,
+            &Default::default(),
+            None,
+        )
+        .unwrap();
+        // Members aged out of the racy window, so only the withheld JMOD set
+        // identity can keep the record from being reused.
+        age_jdk_record(&holder, &question);
+        let withheld = holder.get::<VerifiedJdkRecord>(&question.digest).unwrap();
+        assert_eq!(withheld.identity_withheld, cfg!(unix));
+        let racy = observe_jdk(&config, project.root());
+        // A host with a background executor refuses a request whose
+        // observation differs from the record instead of verifying inline.
+        let signals = Arc::new(AtomicUsize::new(0));
+        let counter = signals.clone();
+        holder.set_refresh_callback(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }));
+        // The first request comes after the files aged past the granularity.
+        JDK_IDENTITY_CLOCK.set(Some(written + std::time::Duration::from_secs(86400)));
+        let aged = observe_jdk(&config, project.root());
+        let answer = verify_selection_with(
+            &config,
+            &project,
+            &digests,
+            &holder,
+            &question,
+            &Default::default(),
+            &Default::default(),
+        );
+        JDK_IDENTITY_CLOCK.set(None);
+        // The files did not change, so neither does the observation.
+        assert!(racy == aged);
+        let answer = answer.expect("unchanged JDK files refused the request as stale");
+        // The request verified again rather than reusing the record that
+        // lacked the identity, and its record carries it.
+        let refreshed = holder.get::<VerifiedJdkRecord>(&question.digest).unwrap();
+        if cfg!(unix) {
+            assert!(!Arc::ptr_eq(&withheld, &refreshed));
+        }
+        assert_eq!(signals.load(Ordering::SeqCst), 0);
+        assert!(!refreshed.identity_withheld);
+
+        let selected = answer.records.downcast_ref::<SelectedJdk>().unwrap();
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let prepared = prepare_dependency_semantic_packs(
+            &catalog,
+            &JvmDependencyPackAdapter,
+            &selected.dependencies,
+            &Default::default(),
+            None,
+        );
+        assert!(prepared.complete, "{:#?}", prepared.diagnostics);
+        let reader = catalog
+            .pinned_jvm_reader(&selected.catalog_expectations(), Default::default())
+            .unwrap();
+        assert!(!reader.membership.is_empty());
+        assert!(
+            reader
+                .membership
+                .iter()
+                .all(|row| row.status == PinnedCatalogStatus::Present)
         );
     }
 
@@ -1623,7 +1750,7 @@ mod tests {
             .unwrap()
             .as_ref()
             .unwrap();
-        let gaps = selection.completeness.only_gaps().unwrap();
+        let gaps = selection.completeness.gaps();
         let [gap] = &gaps[..] else {
             panic!("one unresolved coordinate: {gaps:?}");
         };

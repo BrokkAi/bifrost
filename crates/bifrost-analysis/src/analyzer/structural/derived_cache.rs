@@ -21,7 +21,8 @@ use crate::analyzer::semantic::ids::StableDigest;
 use crate::analyzer::workspace_authority::{ReplayingMemo, ReplayingMemoEntry, memo_attribution};
 use crate::analyzer::{IAnalyzer, Language, ProjectFile};
 use brokk_bifrost_core::analyzer::memo_attribution::ReplayedMemoValue;
-use brokk_bifrost_store::analyzer::store::cache_budget::{RetainedHeap, retained_read_key};
+use brokk_bifrost_store_api::cache_budget::RetainedHeap;
+use brokk_bifrost_store_api::cache_budget::retained_read_key;
 
 type DerivedLayerEntry = ReplayingMemoEntry<Arc<DerivedLayer>, ReadKey>;
 pub type DerivedLayerHandle = ReplayedMemoValue<Arc<DerivedLayer>, ReadKey>;

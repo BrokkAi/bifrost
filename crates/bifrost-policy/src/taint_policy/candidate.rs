@@ -1134,6 +1134,9 @@ fn solve_candidate_regions(
         &icfg_provider,
         &mut payloads,
         &mut merge,
+        // The explanation route runs one policy with no rule deadline.
+        &crate::coordinator::PolicyDeadlines::default(),
+        &mut HashMap::new(),
     )?;
     super::narrow_store_source_metadata(&batches, &seeding, &mut metadata);
     let store_write_evidence = seeding.write_evidence_by_read(&batches);
@@ -1440,9 +1443,11 @@ fn solve_candidate_regions(
             inputs,
         }),
         evaluator: ProductionTaintPolicyEvaluator {
+            memory_by_policy: HashMap::new(),
             prepared: std::sync::Mutex::new(payloads),
             cpu_by_policy: Default::default(),
             cpu_unavailable_by_policy: Default::default(),
+            preparation_elapsed: Default::default(),
             preparation_reads: Default::default(),
             store_seeding_reads: None,
             public_findings: std::sync::Mutex::new(public_findings),

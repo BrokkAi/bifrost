@@ -213,8 +213,8 @@ impl RetainedBytes for JavaFileUsageEvidence {
 }
 
 fn retained_hit_set_bytes(hits: &BTreeSet<UsageHit>) -> u64 {
-    use crate::analyzer::store::cache_budget::RetainedHeap;
     use brokk_bifrost_core::allocation_size::allocation_size;
+    use brokk_bifrost_store_api::cache_budget::RetainedHeap;
     let mut heap = RetainedHeap::allocated();
     heap.add(size_of::<BTreeSet<UsageHit>>());
     heap.btree_set(hits);

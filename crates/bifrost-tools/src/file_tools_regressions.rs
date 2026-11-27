@@ -223,3 +223,178 @@ fn three_megabyte_text_file_remains_searchable() {
     );
     assert_eq!(found.files, vec!["large.txt"]);
 }
+
+/// A Git workspace whose committed symlinks point outside it: a file link, a
+/// directory link, a link named like a `rev:path` literal and a link with a
+/// source extension, beside in-workspace file links (relative and absolute)
+/// that must keep working.
+#[cfg(unix)]
+struct EscapingLinks {
+    _outside: tempfile::TempDir,
+    _root: tempfile::TempDir,
+    analyzer: brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer,
+}
+
+#[cfg(unix)]
+impl EscapingLinks {
+    const SECRET: &'static str = "SECRET-CONTENT-42";
+
+    fn new() -> Self {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("id_rsa"), format!("{}\n", Self::SECRET)).unwrap();
+        std::fs::write(
+            outside.path().join("leak.py"),
+            format!("leaked = \"{}\"\n", Self::SECRET),
+        )
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        // The project keeps the canonical root, and an absolute link must spell
+        // that root (macOS temporary directories sit under a `/var` link).
+        let canonical = root.path().canonicalize().unwrap();
+        let path = canonical.as_path();
+        std::fs::write(path.join("main.py"), "def main():\n    return 1\n").unwrap();
+        std::fs::write(path.join("target.py"), "inside = \"INSIDE-TEXT\"\n").unwrap();
+        symlink("target.py", path.join("inlink.py")).unwrap();
+        symlink(path.join("target.py"), path.join("abslink.py")).unwrap();
+        // Shares a basename with the refused root `notes.txt` link.
+        std::fs::create_dir(path.join("sub")).unwrap();
+        std::fs::write(path.join("sub/notes.txt"), "unrelated\n").unwrap();
+        symlink(outside.path().join("id_rsa"), path.join("notes.txt")).unwrap();
+        symlink(outside.path(), path.join("dirlink")).unwrap();
+        symlink(outside.path().join("id_rsa"), path.join("a:b")).unwrap();
+        symlink(outside.path().join("leak.py"), path.join("linked.py")).unwrap();
+        let repo = git2::Repository::init(path).unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let author = git2::Signature::now("t", "t@example.invalid").unwrap();
+        repo.commit(Some("HEAD"), &author, &author, "init", &tree, &[])
+            .unwrap();
+        let project: std::sync::Arc<dyn Project> = std::sync::Arc::new(
+            brokk_bifrost_core::analyzer::project::FilesystemProject::new(path.to_path_buf())
+                .unwrap(),
+        );
+        let analyzer = brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer::build_ephemeral_footgun(
+            project,
+            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+        )
+        .unwrap();
+        Self {
+            _outside: outside,
+            _root: root,
+            analyzer,
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#14723: get_file_contents and search_file_contents returned files read through repository symlinks that leave the workspace"
+)]
+fn file_tools_never_read_through_a_symlink_that_leaves_the_workspace() {
+    let fix = EscapingLinks::new();
+    let analyzer = fix.analyzer.analyzer();
+
+    let escaping = ["notes.txt", "dirlink/id_rsa", "dirlink/leak.py", "a:b"];
+    let result = get_file_contents(
+        analyzer,
+        GetFileContentsParams {
+            file_paths: escaping
+                .iter()
+                .chain(&["main.py", "inlink.py", "abslink.py"])
+                .map(|path| (*path).to_string())
+                .collect(),
+        },
+    );
+    let returned: Vec<(&str, &str)> = result
+        .files
+        .iter()
+        .map(|file| (file.path.as_str(), file.content.as_str()))
+        .collect();
+    assert_eq!(
+        returned,
+        [
+            ("main.py", "def main():\n    return 1\n"),
+            ("inlink.py", "inside = \"INSIDE-TEXT\"\n"),
+            ("abslink.py", "inside = \"INSIDE-TEXT\"\n"),
+        ],
+        "only in-workspace content is returned: {result:?}"
+    );
+    for path in escaping {
+        assert!(
+            result
+                .not_found
+                .iter()
+                .any(|entry| entry.starts_with(&format!("{path}: ")) && entry.contains("refused")),
+            "{path} is reported as a refused read: {:?}",
+            result.not_found
+        );
+    }
+
+    for file_path in [
+        None,
+        Some("notes.txt"),
+        Some("a:b"),
+        Some("dirlink/id_rsa"),
+        Some("dirlink"),
+    ] {
+        let found = search_file_contents(
+            analyzer,
+            SearchFileContentsParams {
+                patterns: vec!["SECRET".into()],
+                file_path: file_path.map(str::to_string),
+                context_lines: 0,
+                case_insensitive: false,
+            },
+        );
+        assert!(found.matches.is_empty(), "{file_path:?}: {found:?}");
+        // Selectors reject a colon-named path before any filesystem probe,
+        // as they do for a regular file of that name, so it is unmatched.
+        if file_path == Some("a:b") {
+            assert_eq!(found.unmatched_paths, ["a:b"]);
+        } else if let Some(path) = file_path {
+            assert!(
+                found
+                    .unmatched_paths
+                    .iter()
+                    .any(|entry| entry.starts_with(&format!("{path}: "))
+                        && entry.contains("refused")),
+                "{path} is reported as refused: {found:?}"
+            );
+        }
+    }
+    let containing = find_files_containing(
+        analyzer,
+        FindFilesContainingParams {
+            patterns: vec!["SECRET".into(), "INSIDE-TEXT".into()],
+            limit: 10,
+            case_insensitive: false,
+        },
+    );
+    assert_eq!(containing.files, ["abslink.py", "inlink.py", "target.py"]);
+
+    // The Git listing records the escaping links as omissions instead of
+    // listing them as files, so nothing indexes their targets.
+    let listed: Vec<String> = analyzer
+        .project()
+        .all_files()
+        .unwrap()
+        .iter()
+        .map(rel_path_string)
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            "abslink.py",
+            "inlink.py",
+            "main.py",
+            "sub/notes.txt",
+            "target.py"
+        ]
+    );
+}

@@ -1852,6 +1852,185 @@ pub fn incoming_actual_queries(
     Ok(answer.as_ref().clone())
 }
 
+brokk_bifrost_core::domain_memo_set! {
+    /// The callers of each callee the active requests asked about (#15179).
+    ///
+    /// A formal's incoming actuals start from the callers of its procedure.
+    /// Who calls it depends on the callee and the candidate limit only, not on
+    /// the formal, the call context or the oracle that asks, and a language
+    /// without a native call-relation provider parses and scans every
+    /// candidate file to answer. A typestate compile asks once per formal and
+    /// per lowering of a close site, with a new oracle each time, so the memo
+    /// belongs to the request and not to an oracle. Its region is charged to
+    /// the analyzer's retention budget and dies with the query read cache.
+    struct IncomingCallerMemo {
+        entries: brokk_bifrost_core::domain_memo::ReplayingRegion<
+            IncomingCallersKey,
+            IncomingCallers,
+        >,
+        // How many enumerations ran under the memo; no answer depends on it.
+        enumerations: brokk_bifrost_core::domain_memo::Counter<std::sync::atomic::AtomicUsize>,
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn incoming_caller_enumerations_for_test(analyzer: &dyn crate::analyzer::IAnalyzer) -> usize {
+    analyzer
+        .owned_lookup_memo()
+        .and_then(|registry| registry.memo::<IncomingCallerMemo>())
+        .map_or(0, |memo| {
+            memo.enumerations
+                .0
+                .load(std::sync::atomic::Ordering::Relaxed)
+        })
+}
+
+/// A callee's enumeration within the outer request that ran it. Overlapping
+/// requests on one analyzer share the memo registry, and an enumeration may
+/// read request-pinned inputs, so another request never reuses it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct IncomingCallersKey {
+    request: u64,
+    target: crate::analyzer::CodeUnit,
+    max_candidates: usize,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for IncomingCallersKey {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.target.retained_bytes()
+    }
+}
+
+/// What an incoming-actual query reads of a callee's incoming call relation,
+/// with the read receipt of the scan that made it. The relation's diagnostics
+/// are reduced to the one fact the query takes from them, so the entry holds
+/// only storage it can measure.
+struct IncomingCallers {
+    sites: Vec<crate::analyzer::usages::CallSite>,
+    work: crate::analyzer::usages::call_relations::CallRelationWork,
+    proof_authority: UsageProofAuthority,
+    truncated: bool,
+    cancelled: bool,
+    /// A diagnostic other than incomplete native call resolution. Those
+    /// report whole-call target resolution, not the native reverse
+    /// inventory: exact incoming dispatch and selected formal binding decide
+    /// whether that uncertainty affects an identity.
+    open_diagnostic: bool,
+    receipt: crate::analyzer::common::QueryCacheBuildReceipt,
+}
+
+// A hit replays the receipt (see `incoming_callers`).
+impl brokk_bifrost_core::domain_memo::ReplayEntry for IncomingCallers {}
+
+/// Every site at the vector's capacity, with its file, both declarations and
+/// its arguments. The inline part of a file or declaration is counted twice,
+/// so the estimate errs high.
+impl brokk_bifrost_core::retention_budget::RetainedBytes for IncomingCallers {
+    fn retained_bytes(&self) -> usize {
+        use crate::analyzer::usages::call_relations::{CallArgument, CallSite};
+        use std::mem::size_of;
+        let sites = self
+            .sites
+            .iter()
+            .map(|site| {
+                site.file.retained_bytes()
+                    + site.caller.retained_bytes()
+                    + site.callee.retained_bytes()
+                    + site.arguments.capacity() * size_of::<CallArgument>()
+                    + site
+                        .arguments
+                        .iter()
+                        .flat_map(|argument| [&argument.name, &argument.formal_name])
+                        .flatten()
+                        .map(String::capacity)
+                        .sum::<usize>()
+            })
+            .sum::<usize>();
+        size_of::<Self>()
+            + self.sites.capacity() * size_of::<CallSite>()
+            + sites
+            + self.receipt.allocated_bytes()
+    }
+}
+
+/// The incoming call relation of `target`, enumerated once per outer request.
+///
+/// A hit replays the reads and the stable incompleteness of the scan that
+/// filled it into the caller's capture. A scan that was cancelled, depended on
+/// budget or a store failure, or made reads it could not attribute is used
+/// once and not published. Outside a request every call enumerates.
+///
+/// The caller reads the sites through the returned handle and keeps it until
+/// it is done: an entry evicted meanwhile stays charged to the budget until
+/// that handle drops.
+fn incoming_callers(
+    analyzer: &dyn crate::analyzer::IAnalyzer,
+    token: crate::analyzer::QueryToken<'_>,
+    target: &crate::analyzer::CodeUnit,
+    max_candidates: usize,
+    cancellation: &crate::cancellation::CancellationToken,
+) -> brokk_bifrost_core::retention_budget::BudgetedValue<IncomingCallers> {
+    use brokk_bifrost_core::retention_budget::BudgetedValue;
+    let memo = crate::analyzer::i_analyzer::current_outer_request()
+        .zip(
+            analyzer
+                .owned_lookup_memo()
+                .and_then(|registry| registry.memo::<IncomingCallerMemo>()),
+        )
+        .map(|(request, memo)| {
+            let key = IncomingCallersKey {
+                request: request.id(),
+                target: target.clone(),
+                max_candidates,
+            };
+            (memo, key)
+        });
+    if let Some((memo, key)) = &memo {
+        if let Some(published) = memo
+            .entries
+            .get(key, |published| published.receipt.replay())
+        {
+            return BudgetedValue::Retained(published);
+        }
+        memo.enumerations
+            .0
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let (relation, receipt) = crate::analyzer::common::capture_query_cache_build(analyzer, || {
+        CallRelationService::incoming_bounded(
+            analyzer,
+            token,
+            target,
+            CallRelationLimits {
+                max_files: usize::MAX,
+                max_source_bytes: usize::MAX,
+                max_candidates,
+            },
+            Some(cancellation),
+        )
+    });
+    let publish = !relation.cancelled
+        && receipt.request_memo_admissible()
+        && receipt.unattributed_reads() == 0;
+    let callers = IncomingCallers {
+        open_diagnostic: relation.diagnostics.iter().any(|diagnostic| {
+            diagnostic.reason_kind.as_deref() != Some("native_call_resolution_incomplete")
+        }),
+        sites: relation.sites,
+        work: relation.work,
+        proof_authority: relation.proof_authority,
+        truncated: relation.truncated,
+        cancelled: relation.cancelled,
+        receipt,
+    };
+    match memo {
+        // A refused or closed region hands the entry back request-owned.
+        Some((memo, key)) if publish => memo.entries.insert(key, callers),
+        _ => BudgetedValue::request_only(callers),
+    }
+}
+
 pub(crate) fn compute_incoming_actual_queries(
     oracle: &WorkspaceSemanticOracle<'_>,
     procedure: &ProcedureHandle,
@@ -1908,17 +2087,15 @@ pub(crate) fn compute_incoming_actual_queries(
         .pop()
         .expect("one matching callable was checked above");
     let scope = AnalyzerQueryScope::with_cancellation(analyzer, cancellation);
-    let sites = CallRelationService::incoming_bounded(
+    let sites = incoming_callers(
         analyzer,
         scope.token(),
         &target,
-        CallRelationLimits {
-            max_files: usize::MAX,
-            max_source_bytes: usize::MAX,
-            max_candidates: limits.call_binding_entries(),
-        },
-        Some(cancellation),
+        limits.call_binding_entries(),
+        cancellation,
     );
+    // Taken from the answer, so a query that reuses another query's
+    // enumeration is charged the same work as the one that ran it.
     staged.charge_work(SemanticWork {
         source_bytes: sites.work.scanned_source_bytes,
         call_sites: sites.sites.len(),
@@ -1946,12 +2123,7 @@ pub(crate) fn compute_incoming_actual_queries(
             .sites
             .iter()
             .any(|site| site.proof != UsageProof::Proven);
-    // These diagnostics report whole-call target resolution, not the native
-    // reverse inventory. Exact incoming dispatch and selected formal binding
-    // below decide whether that uncertainty affects this identity.
-    result.open |= sites.diagnostics.iter().any(|diagnostic| {
-        diagnostic.reason_kind.as_deref() != Some("native_call_resolution_incomplete")
-    });
+    result.open |= sites.open_diagnostic;
     if sites.cancelled || cancellation.is_cancelled() {
         return Err(InterruptionOrProvider::Interruption(
             Interruption::Cancelled,

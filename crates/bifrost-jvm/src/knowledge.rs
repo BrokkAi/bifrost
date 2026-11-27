@@ -29,17 +29,6 @@ impl LanguageKnowledge for JavaKnowledge {
         Some(payload.to_owned())
     }
 
-    fn update_operand<'t>(&self, node: tree_sitter::Node<'t>) -> Option<tree_sitter::Node<'t>> {
-        // The grammar gives `update_expression` one unlabeled operand child;
-        // any other named child is a comment.
-        if node.kind() != "update_expression" {
-            return None;
-        }
-        let mut cursor = node.walk();
-        node.named_children(&mut cursor)
-            .find(|child| !child.is_extra())
-    }
-
     fn declared_type_is_referent_immutable(&self, canonical_type: &str) -> bool {
         matches!(
             canonical_type,

@@ -178,21 +178,27 @@ impl SelectedResolutionMountInventory<'_> {
         // The answer depends on the module and the helper name, not on the
         // declaration, and declarations of one module share both.
         let mut proven_names: HashMap<(i64, String, String), bool> = HashMap::default();
-        for (ordinal, reason, helper, topology, path) in rows {
+        for (ordinal, reason, helper, crate_summary, path) in rows {
             if cancellation.is_cancelled() {
                 return Ok(false);
             }
             let proven = match helper.as_ref() {
                 None => true,
-                Some(helper) => match proven_names.get(&(topology, path.clone(), helper.clone())) {
-                    Some(&proven) => proven,
-                    None => {
-                        let proven =
-                            helper_absent_from_macro_lookup(connection, topology, &path, helper)?;
-                        proven_names.insert((topology, path, helper.clone()), proven);
-                        proven
+                Some(helper) => {
+                    match proven_names.get(&(crate_summary, path.clone(), helper.clone())) {
+                        Some(&proven) => proven,
+                        None => {
+                            let proven = helper_absent_from_macro_lookup(
+                                connection,
+                                crate_summary,
+                                &path,
+                                helper,
+                            )?;
+                            proven_names.insert((crate_summary, path, helper.clone()), proven);
+                            proven
+                        }
                     }
-                },
+                }
             };
             match decided.last_mut() {
                 Some((last_ordinal, last_reason, all))
@@ -203,7 +209,8 @@ impl SelectedResolutionMountInventory<'_> {
                 _ => decided.push((ordinal, reason, proven)),
             }
         }
-        let stage = SelectedResolutionStage::new(self);
+        let mut derive_cap = self.begin_derive_helper_closure();
+        let stage = SelectedResolutionStage::for_derive_helper(&derive_cap);
         for group in decided.chunk_by(|left, right| left.0 == right.0) {
             let ordinal = group[0].0;
             let reasons = group
@@ -226,6 +233,7 @@ impl SelectedResolutionMountInventory<'_> {
                 }
             }
         }
+        derive_cap.commit_clean();
         let mut decisions = self.derive_helper_decisions().borrow_mut();
         for (mount, reason) in undecided {
             match reason {
@@ -241,45 +249,63 @@ impl SelectedResolutionMountInventory<'_> {
     }
 }
 
-/// Whether `helper`, looked up as a macro from module `path` of `topology`,
+/// Whether `helper`, looked up as a macro from module `path` of `summary`,
 /// has no workspace macro, no external binding, and meets no open inventory.
 pub(super) fn helper_absent_from_macro_lookup(
     connection: &rusqlite::Connection,
-    topology: i64,
+    crate_summary: i64,
     path: &str,
     helper: &str,
 ) -> Result<bool> {
     let workspace_macro = connection
         .prepare_cached(rust_crate_context::PUBLISHED_EXPORT)?
         .exists(rusqlite::params![
-            topology, path, "macro", helper, topology, path
+            crate_summary,
+            path,
+            "macro",
+            helper,
+            crate_summary,
+            path
         ])?;
     let external_binding = !workspace_macro
         && connection
             .prepare_cached(rust_crate_context::EXTERNAL_BINDING)?
             .exists(rusqlite::params![
-                topology,
+                crate_summary,
                 path,
                 "macro",
                 helper,
-                topology,
+                crate_summary,
                 path,
                 namespace_code(ResolutionNamespace::Macro),
             ])?;
     let open_inventory = !workspace_macro
         && !external_binding
-        && connection
-            .prepare_cached(rust_crate_context::PUBLISHED_OPEN_INVENTORY)?
-            .exists(rusqlite::params![
-                topology, path, "macro", helper, topology, path
-            ])?;
+        && match rust_crate_context::published_inventory(
+            connection,
+            crate_summary,
+            path,
+            "macro",
+            helper,
+            crate_summary,
+            path,
+        )? {
+            rust_crate_context::PublishedInventory::Current(details) => !details.is_empty(),
+            // A stale selected multiset cannot prove a derive helper absent.
+            rust_crate_context::PublishedInventory::Stale { .. } => true,
+        };
     let unindexed_scope = !workspace_macro
         && !external_binding
         && !open_inventory
         && connection
             .prepare_cached(rust_crate_context::UNINDEXED_SCOPE)?
             .exists(rusqlite::params![
-                topology, path, "macro", helper, topology, path
+                crate_summary,
+                path,
+                "macro",
+                helper,
+                crate_summary,
+                path
             ])?;
     Ok(!workspace_macro && !external_binding && !open_inventory && !unindexed_scope)
 }

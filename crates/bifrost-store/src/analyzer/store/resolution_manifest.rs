@@ -857,7 +857,7 @@ mod tests {
             .unwrap();
         store
             .conn
-            .execute(|conn| {
+            .execute_fixture(|conn| {
                 conn.execute_batch(
                     r#"
             INSERT INTO blobs(id, blob_oid, lang, generation)

@@ -5,6 +5,7 @@ use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSourceIndex;
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
 
 use brokk_bifrost_core::analyzer::structural::materialization::MaterializationRecord;
+use brokk_bifrost_core::retention_budget::{AllocationCharge, LazyRetentionCharge, SelfCharged};
 
 use crate::analyzer::CodeUnit;
 use crate::analyzer::CppTemplateMetadata;
@@ -16,7 +17,95 @@ use crate::analyzer::SignatureMetadata;
 use crate::hash::HashMap;
 use crate::hash::HashSet;
 
-use std::sync::Arc;
+use std::fmt;
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, OnceLock};
+
+/// The file's structural edges and their lazily inverted lookup.
+#[derive(Default, Clone)]
+pub struct FileStateChildren {
+    children: HashMap<CodeUnit, Vec<CodeUnit>>,
+    parent_by_child: OnceLock<Arc<HashMap<CodeUnit, CodeUnit>>>,
+}
+
+impl From<HashMap<CodeUnit, Vec<CodeUnit>>> for FileStateChildren {
+    fn from(children: HashMap<CodeUnit, Vec<CodeUnit>>) -> Self {
+        Self {
+            children,
+            parent_by_child: OnceLock::new(),
+        }
+    }
+}
+
+impl Deref for FileStateChildren {
+    type Target = HashMap<CodeUnit, Vec<CodeUnit>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.children
+    }
+}
+
+impl DerefMut for FileStateChildren {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // A mutable borrow can change either the edges or their iteration order.
+        self.parent_by_child.take();
+        &mut self.children
+    }
+}
+
+impl fmt::Debug for FileStateChildren {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.children.fmt(f)
+    }
+}
+
+impl PartialEq for FileStateChildren {
+    fn eq(&self, other: &Self) -> bool {
+        self.children == other.children
+    }
+}
+
+impl FileStateChildren {
+    pub fn into_map(self) -> HashMap<CodeUnit, Vec<CodeUnit>> {
+        self.children
+    }
+
+    fn structural_parent_of(&self, child: &CodeUnit) -> Option<CodeUnit> {
+        self.parent_by_child
+            .get_or_init(|| {
+                let mut parents = HashMap::default();
+                for (parent, children) in &self.children {
+                    for child in children {
+                        // Match the first parent in the original map's iteration order.
+                        parents
+                            .entry(child.clone())
+                            .or_insert_with(|| parent.clone());
+                    }
+                }
+                Arc::new(parents)
+            })
+            .get(child)
+            .cloned()
+    }
+
+    fn parent_index_retained_bytes(&self) -> usize {
+        let edges = self.children.values().map(Vec::len).sum::<usize>();
+        // The file can be charged before its first parent lookup. Reserve
+        // slots for every edge, allowing for the table's load factor and
+        // power-of-two growth. The index shares the CodeUnit allocations.
+        let buckets = if edges == 0 {
+            0
+        } else {
+            edges
+                .saturating_mul(8)
+                .div_ceil(7)
+                .next_power_of_two()
+                .max(4)
+        };
+        std::mem::size_of::<HashMap<CodeUnit, CodeUnit>>()
+            .saturating_add(buckets.saturating_mul(std::mem::size_of::<(CodeUnit, CodeUnit)>() + 1))
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct FileState {
@@ -84,7 +173,7 @@ pub struct FileState {
     #[doc(hidden)]
     pub ranges: HashMap<CodeUnit, Vec<Range>>,
     #[doc(hidden)]
-    pub children: HashMap<CodeUnit, Vec<CodeUnit>>,
+    pub children: FileStateChildren,
     #[doc(hidden)]
     pub scala_traits: HashSet<CodeUnit>,
     #[doc(hidden)]
@@ -132,9 +221,27 @@ pub struct FileState {
     /// this needs no schema of its own.
     #[doc(hidden)]
     pub additional_projections: Vec<(&'static str, Arc<FileState>)>,
+    // Drop after the payload's fields.
+    #[doc(hidden)]
+    pub retention_charge: LazyRetentionCharge,
 }
 
 impl FileState {
+    pub fn structural_parent_of(&self, child: &CodeUnit) -> Option<CodeUnit> {
+        if child.is_module() {
+            return None;
+        }
+        self.children.structural_parent_of(child)
+    }
+
+    pub fn ensure_retention_charge(
+        &self,
+        owner_id: u64,
+        acquire: impl FnOnce() -> AllocationCharge,
+    ) -> bool {
+        self.retention_charge.ensure_charged(owner_id, acquire)
+    }
+
     /// Return a conservative retained-byte estimate for cache admission.
     ///
     /// Rust cannot report heap allocation sizes. This accounts for owned
@@ -304,7 +411,8 @@ impl FileState {
                 >(),
             ))
             .saturating_add(strings)
-            .saturating_add(collection_slots);
+            .saturating_add(collection_slots)
+            .saturating_add(self.children.parent_index_retained_bytes());
         direct
             .saturating_mul(ALLOCATION_ALLOWANCE_NUMERATOR)
             .saturating_div(ALLOCATION_ALLOWANCE_DENOMINATOR)
@@ -314,6 +422,12 @@ impl FileState {
 /// The indexed backing a prepared tree consults for declaration facts. The
 /// contract itself is core-owned so a language crate can consume prepared
 /// syntax; `FileState` is the analysis-side storage record that satisfies it.
+impl SelfCharged for FileState {
+    fn allocation_charge(&self) -> &AllocationCharge {
+        self.retention_charge.allocation_charge()
+    }
+}
+
 impl PreparedSourceIndex for FileState {
     fn source(&self) -> &str {
         &self.source

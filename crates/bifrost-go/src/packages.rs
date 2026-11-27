@@ -12,9 +12,11 @@ use brokk_bifrost_core::analyzer::fq_name::{FqName, SegmentKind, segment_interne
 use brokk_bifrost_core::analyzer::project::Project;
 use brokk_bifrost_core::analyzer::weighted_cache::build_weighted_cache;
 use brokk_bifrost_core::analyzer::{CodeUnit, ProjectFile};
+use brokk_bifrost_core::contained_read::{self, ContainedRoot};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 use moka::sync::Cache;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 #[cfg(test)]
 use std::sync::{Mutex, OnceLock};
@@ -65,6 +67,7 @@ pub enum GoWorkspacePathGap {
     /// A Go file inside a named module supplied no nonempty `package` clause
     /// and was not refused by source admission.
     MissingPackageClause(ProjectFile),
+    PackageIdentityUnavailable(ProjectFile),
     /// A read issued while the index was built was incomplete.
     Read(GoReadGap),
 }
@@ -100,6 +103,12 @@ impl GoReadGap {
         hash.value(&[code]);
         hash.value(self.detail.as_bytes());
     }
+}
+
+enum GoImportRoute<'a> {
+    Directory(Option<&'a ProjectFile>),
+    UnavailableDirectory(PathBuf),
+    Modules,
 }
 
 impl GoWorkspacePathIndex {
@@ -140,6 +149,19 @@ impl GoWorkspacePathIndex {
             hash.value(dir.as_bytes());
             hash.value(file.as_bytes());
         });
+        let denied = self
+            .gaps
+            .iter()
+            .filter_map(|gap| match gap {
+                GoWorkspacePathGap::PackageIdentityUnavailable(file) => Some(file),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if !denied.is_empty() {
+            hash.sequence("package-identity-unavailable", &denied, |hash, file| {
+                hash.value(rel_path_string(file).as_bytes());
+            });
+        }
         let read_gaps = self
             .gaps
             .iter()
@@ -186,9 +208,21 @@ impl GoWorkspacePathIndex {
                     .extension()
                     .is_some_and(|extension| extension == "go")
             })
-            .filter(|file| !is_under_unnamed_module(file, &unnamed_module_roots, &module_roots))
             .collect::<Vec<_>>();
         go_files.sort();
+        go_files.retain(|file| {
+            if is_under_unnamed_module(file, &unnamed_module_roots, &module_roots) {
+                // A readable unnamed manifest excludes its subtree. A failed
+                // contained probe below it still leaves package coverage open.
+                if go_package_identity_available(file) {
+                    return false;
+                }
+            } else if go_package_identity_available(file) {
+                return true;
+            }
+            gaps.push(GoWorkspacePathGap::PackageIdentityUnavailable(file.clone()));
+            false
+        });
         let mut representative_by_directory: HashMap<PathBuf, ProjectFile> = HashMap::default();
         for file in go_files
             .iter()
@@ -259,9 +293,9 @@ impl GoWorkspacePathIndex {
     /// inside a named module supplied a nonempty parsed `package` clause or
     /// was refused by source admission, and no read issued while building was
     /// incomplete.
-    /// A valid manifest without a module directive is an unnamed module
-    /// boundary, so its files are excluded from the package inventory. Other
-    /// go.mod directives are not semantically validated. When this is false,
+    /// A manifest without a module directive excludes its files from the
+    /// package inventory. Other go.mod directives are not semantically
+    /// validated. When this is false,
     /// positive lookup evidence remains usable, but a missing package is not
     /// proof that the package is absent.
     pub const fn is_complete(&self) -> bool {
@@ -283,32 +317,85 @@ impl GoWorkspacePathIndex {
         })
     }
 
+    fn unavailable_package_files(&self) -> impl Iterator<Item = &ProjectFile> {
+        self.gaps.iter().filter_map(|gap| match gap {
+            GoWorkspacePathGap::PackageIdentityUnavailable(file) => Some(file),
+            _ => None,
+        })
+    }
+
+    fn module_import_may_include(&self, file: &ProjectFile, import_path: &str) -> bool {
+        let directory = file.parent();
+        self.module_roots.iter().any(|module| {
+            module_relative_import(&module.import_path, import_path)
+                .is_some_and(|rel| directory == module.workspace_dir.join(rel))
+        }) || (self.module_roots.is_empty() && directory == Path::new(import_path))
+            || !self.exact_package_exists(import_path)
+    }
+
+    fn import_route(&self, source: &ProjectFile, import_path: &str) -> GoImportRoute<'_> {
+        let directory_route = |directory: PathBuf| {
+            if self
+                .unavailable_package_files()
+                .any(|file| file.parent() == directory)
+            {
+                return Some(GoImportRoute::UnavailableDirectory(directory));
+            }
+            self.representative_by_directory
+                .get(&directory)
+                .map(|file| GoImportRoute::Directory(Some(file)))
+        };
+        if import_path.is_empty() {
+            return GoImportRoute::Directory(None);
+        }
+        if let Some(relative) = import_path.strip_prefix("./") {
+            return directory_route(source.parent().join(relative))
+                .unwrap_or(GoImportRoute::Directory(None));
+        }
+
+        // The first vendor directory with a package or a refusal shadows
+        // ancestor vendor copies and workspace modules.
+        source
+            .parent()
+            .ancestors()
+            .find_map(|directory| directory_route(directory.join("vendor").join(import_path)))
+            .unwrap_or(GoImportRoute::Modules)
+    }
+
+    /// A denied target can shadow the usual route, or name an import path
+    /// that no readable module in the index supplies.
+    pub fn unavailable_import_targets(
+        &self,
+        source: &ProjectFile,
+        import_path: &str,
+    ) -> impl Iterator<Item = &ProjectFile> {
+        let import_path = import_path.trim().trim_matches('/');
+        let route = self.import_route(source, import_path);
+        self.unavailable_package_files()
+            .filter(move |file| match &route {
+                GoImportRoute::Directory(_) => false,
+                GoImportRoute::UnavailableDirectory(directory) => file.parent() == *directory,
+                GoImportRoute::Modules => self.module_import_may_include(file, import_path),
+            })
+    }
+
     pub fn import_files(&self, source_file: &ProjectFile, import_path: &str) -> Vec<ProjectFile> {
         if self.is_outside_selected_modules(source_file) {
             return Vec::new();
         }
         let import_path = import_path.trim().trim_matches('/');
-        if import_path.is_empty() {
-            return Vec::new();
-        }
-        if let Some(relative) = import_path.strip_prefix("./") {
-            return self
-                .representative_by_directory
-                .get(&source_file.parent().join(relative))
-                .cloned()
-                .into_iter()
-                .collect();
-        }
-
-        // The nearest vendor package shadows both ancestor vendor copies and
-        // workspace modules with the same import path.
-        let mut cursor = Some(source_file.parent());
-        while let Some(directory) = cursor {
-            let vendored = directory.join("vendor").join(import_path);
-            if let Some(file) = self.representative_by_directory.get(&vendored) {
-                return vec![file.clone()];
+        match self.import_route(source_file, import_path) {
+            GoImportRoute::Directory(representative) => {
+                return representative.cloned().into_iter().collect();
             }
-            cursor = directory.parent().map(Path::to_path_buf);
+            GoImportRoute::UnavailableDirectory(_) => return Vec::new(),
+            GoImportRoute::Modules => {}
+        }
+        if self
+            .unavailable_package_files()
+            .any(|file| self.module_import_may_include(file, import_path))
+        {
+            return Vec::new();
         }
 
         let mut module_files = self
@@ -637,24 +724,44 @@ pub fn go_vendor_root(path: &Path) -> Option<&Path> {
 /// and version describes the code in `file`. A replaced module, a package the
 /// listing does not name, or an unreadable or incomplete listing names no
 /// version: the file is then not known to be a dependency's copy.
-pub fn go_vendored_module(file: &ProjectFile) -> Option<(String, String)> {
+pub fn go_vendored_module(
+    file: &ProjectFile,
+    mut record: impl FnMut(&GoModuleInput),
+) -> Option<(String, String)> {
     let abs = file.abs_path();
-    let file_dir = abs.parent()?;
-    // Only a vendor anchor names its packages without a module prefix.
-    let GoModuleLookup::Found((vendor, module_path)) =
-        nearest_go_module_anchor(file_dir, file.root())
-    else {
+    let Some(file_dir) = abs.parent() else {
+        record(&GoModuleInput::Unavailable);
+        return None;
+    };
+    let (anchor, inputs) = nearest_go_module_entry(file_dir, file.root());
+    let GoModuleLookup::Found((vendor, module_path)) = anchor else {
+        inputs.iter().for_each(record);
         return None;
     };
     if !module_path.is_empty() {
+        inputs.iter().for_each(record);
         return None;
     }
-    let package = file_dir
-        .strip_prefix(&vendor)
-        .ok()?
-        .to_string_lossy()
-        .replace('\\', "/");
-    let listing = std::fs::read_to_string(vendor.join("modules.txt")).ok()?;
+    let listing_path = vendor.join("modules.txt");
+    let (Ok(package), Ok(relative)) = (
+        file_dir.strip_prefix(&vendor),
+        listing_path.strip_prefix(file.root()),
+    ) else {
+        record(&GoModuleInput::Unavailable);
+        return None;
+    };
+    let package = package.to_string_lossy().replace('\\', "/");
+    // Replace the anchor's listing receipt with the bytes used here. Probes
+    // preceding that listing still establish why this anchor was selected.
+    let (anchor_listing, preceding) = inputs
+        .split_last()
+        .expect("vendor anchor reads its listing");
+    debug_assert!(matches!(anchor_listing, GoModuleInput::File { .. }));
+    preceding.iter().for_each(&mut record);
+    let (listing, observation) =
+        observe_go_module_input(relative, contained_read::read(file.root(), relative));
+    record(&observation);
+    let listing = listing?;
     let document = crate::build_files::parse_vendor_modules(
         &listing,
         &crate::build_files::BuildFileLimits::default(),
@@ -729,34 +836,36 @@ fn go_module_roots_from_files<'a>(
 /// so the canonical name keeps the `_test` suffix on top of the directory's
 /// import path. A non-test file is part of the directory package even when its
 /// declaration happens to end in `_test`.
-pub fn canonical_go_package_name(file: &ProjectFile, declared_package: &str) -> String {
+pub fn canonical_go_package_name(
+    file: &ProjectFile,
+    declared_package: &str,
+) -> Result<String, GoPackageIdentityUnavailable> {
     let (declared_base, is_external_test) = declared_package_parts(file, declared_package);
-
-    let base = match nearest_go_module(file) {
-        Some((module_path, rel_dir)) => join_import_path(&module_path, &rel_dir),
-        None => no_module_base(file, declared_base),
+    let base = match nearest_go_module_lookup(file) {
+        GoModuleLookup::Found((module_path, rel_dir)) => join_import_path(&module_path, &rel_dir),
+        GoModuleLookup::Missing | GoModuleLookup::Unnamed => no_module_base(file, declared_base),
+        GoModuleLookup::Invalid => return Err(GoPackageIdentityUnavailable),
     };
-
-    external_test_package_name(base, is_external_test)
+    Ok(external_test_package_name(base, is_external_test))
 }
 
-/// Canonical package identity for publication into the workspace package
-/// inventory.
-///
-/// Unlike [`canonical_go_package_name`], this refuses to publish an identity
-/// when a nearest `go.mod` exists but cannot be read or its lexical scan does
-/// not produce exactly one top-level module directive with a valid decoded
-/// module path. Treating that case as a module-less workspace would make an
-/// exact miss under the real import path look authoritative.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GoPackageIdentityUnavailable;
+
+pub fn go_package_identity_available(file: &ProjectFile) -> bool {
+    !matches!(nearest_go_module_lookup(file), GoModuleLookup::Invalid)
+}
+
+/// Canonical package identity for publication in the workspace inventory.
 pub fn canonical_go_workspace_package_name(
     file: &ProjectFile,
     declared_package: &str,
 ) -> Option<String> {
     let (declared_base, is_external_test) = declared_package_parts(file, declared_package);
-    let base = match nearest_go_module_lookup(file)? {
+    let base = match nearest_go_module_lookup(file) {
         GoModuleLookup::Found((module_path, rel_dir)) => join_import_path(&module_path, &rel_dir),
         GoModuleLookup::Missing => no_module_base(file, declared_base),
-        GoModuleLookup::Invalid => return None,
+        GoModuleLookup::Unnamed | GoModuleLookup::Invalid => return None,
     };
     Some(external_test_package_name(base, is_external_test))
 }
@@ -838,35 +947,27 @@ pub fn go_internal_import_allowed(importer: &str, imported: &str) -> bool {
     true
 }
 
-/// Walk from `file`'s directory up to the project root, returning the module
-/// path and the file directory's path relative to the nearest `go.mod`.
-fn nearest_go_module(file: &ProjectFile) -> Option<(String, String)> {
-    match nearest_go_module_lookup(file)? {
-        GoModuleLookup::Found(module) => Some(module),
-        GoModuleLookup::Missing | GoModuleLookup::Invalid => None,
+fn nearest_go_module_lookup(file: &ProjectFile) -> GoModuleLookup<(String, String)> {
+    let abs = file.abs_path();
+    let Some(file_dir) = abs.parent() else {
+        return GoModuleLookup::Invalid;
+    };
+    match nearest_go_module_entry(file_dir, file.root()).0 {
+        GoModuleLookup::Found((anchor, module_path)) => {
+            let Ok(rel_dir) = file_dir.strip_prefix(&anchor) else {
+                return GoModuleLookup::Invalid;
+            };
+            GoModuleLookup::Found((module_path, rel_dir.to_string_lossy().replace('\\', "/")))
+        }
+        GoModuleLookup::Missing => GoModuleLookup::Missing,
+        GoModuleLookup::Unnamed => GoModuleLookup::Unnamed,
+        GoModuleLookup::Invalid => GoModuleLookup::Invalid,
     }
 }
 
-fn nearest_go_module_lookup(file: &ProjectFile) -> Option<GoModuleLookup<(String, String)>> {
-    let root = file.root();
-    let abs = file.abs_path();
-    let file_dir = abs.parent()?;
-    Some(match nearest_go_module_anchor(file_dir, root) {
-        GoModuleLookup::Found((anchor, module_path)) => {
-            let rel_dir = file_dir
-                .strip_prefix(&anchor)
-                .ok()?
-                .to_string_lossy()
-                .replace('\\', "/");
-            GoModuleLookup::Found((module_path, rel_dir))
-        }
-        GoModuleLookup::Missing => GoModuleLookup::Missing,
-        GoModuleLookup::Invalid => GoModuleLookup::Invalid,
-    })
-}
-
 type GoModuleAnchor = (PathBuf, String);
-type GoModuleCacheKey = (PathBuf, PathBuf);
+type GoModuleCacheKey = (PathBuf, PathBuf, u64);
+static GO_MODULE_GENERATION: AtomicU64 = AtomicU64::new(0);
 type GoModuleCacheEntry = (GoModuleLookup<GoModuleAnchor>, GoModuleInputs);
 
 /// Shared original probes with the starting point for one directory's answer.
@@ -904,6 +1005,7 @@ pub fn nearest_go_module_inputs(file: &ProjectFile) -> GoModuleInputs {
 enum GoModuleLookup<T> {
     Found(T),
     Missing,
+    Unnamed,
     Invalid,
 }
 
@@ -946,6 +1048,7 @@ fn nearest_go_module_cache() -> &'static Cache<GoModuleCacheKey, GoModuleCacheEn
 
 /// Clear cached nearest-module answers after the workspace file set changes.
 pub fn invalidate_nearest_go_module_cache() {
+    GO_MODULE_GENERATION.fetch_add(1, Ordering::AcqRel);
     nearest_go_module_cache().invalidate_all();
 }
 
@@ -955,17 +1058,25 @@ fn go_mod_probe_attempts() -> &'static Mutex<HashMap<PathBuf, usize>> {
     ATTEMPTS.get_or_init(|| Mutex::new(HashMap::default()))
 }
 
-fn nearest_go_module_anchor(dir: &Path, root: &Path) -> GoModuleLookup<GoModuleAnchor> {
-    nearest_go_module_entry(dir, root).0
+#[cfg(test)]
+fn go_module_root_opens() -> &'static Mutex<HashMap<PathBuf, usize>> {
+    static OPENS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+    OPENS.get_or_init(|| Mutex::new(HashMap::default()))
 }
 
 fn nearest_go_module_entry(dir: &Path, root: &Path) -> GoModuleCacheEntry {
     let cache = nearest_go_module_cache();
+    let generation = GO_MODULE_GENERATION.load(Ordering::Acquire);
+    let mut checkout = None;
     let mut visited = Vec::new();
     let mut inputs = Vec::new();
     let mut cursor = dir;
     let result = loop {
-        let key = (root.to_path_buf(), cursor.to_path_buf());
+        if !cursor.starts_with(root) {
+            inputs.push(GoModuleInput::Unavailable);
+            break GoModuleLookup::Invalid;
+        }
+        let key = (root.to_path_buf(), cursor.to_path_buf(), generation);
         if let Some(cached) = cache.get(&key) {
             if visited.is_empty() {
                 return cached;
@@ -982,13 +1093,35 @@ fn nearest_go_module_entry(dir: &Path, root: &Path) -> GoModuleCacheEntry {
                 .entry(root.to_path_buf())
                 .or_default() += 1;
         }
-        let contents = match probe_go_module_input(&cursor.join("go.mod"), root, &mut inputs) {
-            Some(contents) => contents,
-            None => break GoModuleLookup::Invalid,
+        let checkout = match &mut checkout {
+            Some(checkout) => checkout,
+            slot @ None => {
+                #[cfg(test)]
+                {
+                    *go_module_root_opens()
+                        .lock()
+                        .unwrap()
+                        .entry(root.to_path_buf())
+                        .or_default() += 1;
+                }
+                let Ok(opened) = ContainedRoot::open(root) else {
+                    inputs.push(GoModuleInput::Unavailable);
+                    break GoModuleLookup::Invalid;
+                };
+                slot.insert(opened)
+            }
         };
+        let contents =
+            match probe_go_module_input(checkout, &cursor.join("go.mod"), root, &mut inputs) {
+                Some(contents) => contents,
+                None => break GoModuleLookup::Invalid,
+            };
         if let Some(contents) = contents {
-            break match go_module_path_from_source(&contents) {
-                Some(module_path) => GoModuleLookup::Found((cursor.to_path_buf(), module_path)),
+            break match parse_go_module_manifest(&contents) {
+                Some(Some(module_path)) => {
+                    GoModuleLookup::Found((cursor.to_path_buf(), module_path))
+                }
+                Some(None) => GoModuleLookup::Unnamed,
                 None => GoModuleLookup::Invalid,
             };
         }
@@ -996,12 +1129,13 @@ fn nearest_go_module_entry(dir: &Path, root: &Path) -> GoModuleCacheEntry {
             break GoModuleLookup::Missing;
         }
         let Some(parent) = cursor.parent() else {
-            break GoModuleLookup::Missing;
+            inputs.push(GoModuleInput::Unavailable);
+            break GoModuleLookup::Invalid;
         };
         // A vendor tree names its packages by the path below it, with no
         // module prefix; see `go_vendor_root`.
         if parent.file_name() == Some("vendor".as_ref()) {
-            match probe_go_module_input(&parent.join("modules.txt"), root, &mut inputs) {
+            match probe_go_module_input(checkout, &parent.join("modules.txt"), root, &mut inputs) {
                 Some(Some(_)) => {
                     break GoModuleLookup::Found((parent.to_path_buf(), String::new()));
                 }
@@ -1012,7 +1146,9 @@ fn nearest_go_module_entry(dir: &Path, root: &Path) -> GoModuleCacheEntry {
         cursor = parent;
     };
     let inputs: std::sync::Arc<[GoModuleInput]> = inputs.into();
-    if !visited.is_empty() {
+    // Generation is also part of the key: an invalidator racing this check
+    // and the inserts below can never expose these entries to its successor.
+    if GO_MODULE_GENERATION.load(Ordering::Acquire) == generation {
         for (key, offset) in visited {
             cache.insert(
                 key,
@@ -1033,6 +1169,7 @@ fn nearest_go_module_entry(dir: &Path, root: &Path) -> GoModuleCacheEntry {
 /// receipt. `None` means the input could not be read (the answer is then
 /// invalid); `Some(None)` is a recorded absence.
 fn probe_go_module_input(
+    checkout: &ContainedRoot,
     path: &Path,
     root: &Path,
     inputs: &mut Vec<GoModuleInput>,
@@ -1041,29 +1178,41 @@ fn probe_go_module_input(
         inputs.push(GoModuleInput::Unavailable);
         return None;
     };
+    let (contents, observation) = observe_go_module_input(relative, checkout.read(relative));
+    let available = !matches!(observation, GoModuleInput::Unavailable);
+    inputs.push(observation);
+    available.then_some(contents)
+}
+
+fn observe_go_module_input(
+    relative: &Path,
+    bytes: std::io::Result<Vec<u8>>,
+) -> (Option<String>, GoModuleInput) {
     let rel_path = brokk_bifrost_core::path_utils::workspace_relative_slash_path(relative);
-    match std::fs::read_to_string(path) {
-        Ok(contents) => {
+    match bytes {
+        Ok(bytes) => {
+            let Ok(contents) = String::from_utf8(bytes) else {
+                return (None, GoModuleInput::Unavailable);
+            };
             let snapshot = brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot::disk(
                 contents.as_str(),
             );
-            inputs.push(GoModuleInput::File {
+            let observation = GoModuleInput::File {
                 content_digest: brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(
                     contents.as_bytes(),
                 ),
                 rel_path,
                 blob: snapshot.oid().as_bytes().try_into().expect("blob width"),
-            });
-            Some(Some(contents))
+            };
+            (Some(contents), observation)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            inputs.push(GoModuleInput::PathAbsent { rel_path });
-            Some(None)
+        Err(error)
+            if contained_read::refusal(&error).is_none()
+                && error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            (None, GoModuleInput::PathAbsent { rel_path })
         }
-        Err(_) => {
-            inputs.push(GoModuleInput::Unavailable);
-            None
-        }
+        Err(_) => (None, GoModuleInput::Unavailable),
     }
 }
 
@@ -1091,17 +1240,6 @@ fn join_import_path(module_path: &str, rel_dir: &str) -> String {
     } else {
         format!("{module_path}/{rel_dir}")
     }
-}
-
-/// Read the `module` path from the `go.mod` in `dir`, if present.
-///
-/// Invariant: the returned path (like [`go_module_path_from_source`]'s) is a
-/// single clean token -- no embedded whitespace, no `//` comment text, no
-/// surrounding quotes. Callers may join it with `/`-separated path segments
-/// without re-normalizing.
-pub fn read_go_module_path(dir: &Path) -> Option<String> {
-    let contents = std::fs::read_to_string(dir.join("go.mod")).ok()?;
-    go_module_path_from_source(&contents)
 }
 
 /// Extract the `module` directive's path from `go.mod` source.
@@ -1264,6 +1402,7 @@ fn is_windows_reserved_name(prefix: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::go_package_identity_available;
     use super::{
         GoWorkspacePathIndex, canonical_go_package_name, canonical_go_workspace_package_name,
         go_mod_probe_attempts, go_module_path_from_source, go_vendor_package_alias,
@@ -1279,6 +1418,137 @@ mod tests {
     use std::sync::Mutex;
 
     static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14788: a nearest go.mod outside the checkout supplied an authoritative package")]
+    fn go_nearest_module_refuses_escape_without_outer_fallback() {
+        let _guard = CACHE_TEST_LOCK.lock().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write_file(repo.path(), "go.mod", "module example.com/outer\n");
+        write_file(outside.path(), "go.mod", "module example.com/escape\n");
+        write_file(repo.path(), "pkg/file.go", "package pkg\n");
+        std::os::unix::fs::symlink(
+            outside.path().join("go.mod"),
+            repo.path().join("pkg/go.mod"),
+        )
+        .unwrap();
+        let file = ProjectFile::new(repo.path().to_path_buf(), "pkg/file.go");
+        let denied = |candidate: &ProjectFile| {
+            assert!(canonical_go_package_name(candidate, "pkg").is_err());
+            assert!(matches!(
+                super::nearest_go_module_inputs(candidate).last(),
+                Some(super::GoModuleInput::Unavailable)
+            ));
+        };
+        denied(&file);
+        let initial_opens = super::go_module_root_opens().lock().unwrap()[repo.path()];
+        denied(&file);
+        assert_eq!(
+            super::go_module_root_opens().lock().unwrap()[repo.path()],
+            initial_opens
+        );
+
+        std::os::unix::fs::symlink(outside.path(), repo.path().join("linked")).unwrap();
+        denied(&ProjectFile::new(repo.path(), "linked/file.go"));
+        std::fs::remove_file(repo.path().join("pkg/go.mod")).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(repo.path().join("pkg/go.mod"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        invalidate_nearest_go_module_cache();
+        denied(&file);
+        std::fs::remove_file(repo.path().join("pkg/go.mod")).unwrap();
+        std::fs::write(repo.path().join("pkg/go.mod"), [0xff]).unwrap();
+        invalidate_nearest_go_module_cache();
+        denied(&file);
+
+        std::fs::remove_file(repo.path().join("pkg/go.mod")).unwrap();
+        std::os::unix::fs::symlink("../go.mod", repo.path().join("pkg/go.mod")).unwrap();
+        let alias_home = tempfile::tempdir().unwrap();
+        let alias = alias_home.path().join("checkout");
+        std::os::unix::fs::symlink(repo.path(), &alias).unwrap();
+        let alias_file = ProjectFile::new(&alias, "pkg/file.go");
+        invalidate_nearest_go_module_cache();
+        assert_eq!(
+            canonical_go_package_name(&alias_file, "pkg").unwrap(),
+            "example.com/outer"
+        );
+        assert!(matches!(&super::nearest_go_module_inputs(&alias_file)[0],
+            super::GoModuleInput::File { rel_path, .. } if rel_path == "pkg/go.mod"));
+
+        std::fs::remove_file(repo.path().join("pkg/go.mod")).unwrap();
+        std::fs::remove_file(repo.path().join("go.mod")).unwrap();
+        invalidate_nearest_go_module_cache();
+        assert_eq!(
+            canonical_go_package_name(&alias_file, "pkg").unwrap(),
+            "pkg"
+        );
+        denied(&ProjectFile::new(
+            alias_home.path().join("missing"),
+            "file.go",
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14788: cached vendor anchors gave fresh uncontained module bytes authority")]
+    fn go_vendor_attribution_reopens_after_anchor_hit() {
+        let _guard = CACHE_TEST_LOCK.lock().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let file = ProjectFile::new(repo.path(), "vendor/example.com/dep/file.go");
+        write_file(
+            repo.path(),
+            "vendor/modules.txt",
+            "# example.com/dep v1.0.0\nexample.com/dep\n",
+        );
+        assert_eq!(
+            canonical_go_package_name(&file, "dep").unwrap(),
+            "example.com/dep"
+        );
+        let opens = super::go_module_root_opens().lock().unwrap()[repo.path()];
+        let listing = repo.path().join("vendor/modules.txt");
+        std::fs::remove_file(&listing).unwrap();
+        write_file(
+            outside.path(),
+            "modules.txt",
+            "# example.com/dep v1.9.0\nexample.com/dep\n",
+        );
+        std::os::unix::fs::symlink(outside.path().join("modules.txt"), &listing).unwrap();
+        let mut inputs = Vec::new();
+        assert_eq!(
+            super::go_vendored_module(&file, |input| inputs.push(input.clone())),
+            None
+        );
+        assert!(matches!(
+            inputs.last(),
+            Some(super::GoModuleInput::Unavailable)
+        ));
+
+        std::fs::remove_file(&listing).unwrap();
+        let contents = "# example.com/dep v1.2.0\nexample.com/dep\n";
+        std::fs::write(&listing, contents).unwrap();
+        inputs.clear();
+        assert_eq!(
+            super::go_vendored_module(&file, |input| inputs.push(input.clone())),
+            Some(("example.com/dep".to_string(), "v1.2.0".to_string())),
+        );
+        let snapshot = brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot::disk(contents);
+        assert!(
+            matches!(inputs.last(), Some(super::GoModuleInput::File { rel_path, blob, content_digest })
+            if rel_path == "vendor/modules.txt" && blob.as_slice() == snapshot.oid().as_bytes()
+            && *content_digest == brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(contents.as_bytes()))
+        );
+        assert_eq!(
+            super::go_module_root_opens().lock().unwrap()[repo.path()],
+            opens
+        );
+    }
 
     #[test]
     fn source_inventory_build_constraints_cover_goos_and_goarch_suffixes() {
@@ -1311,7 +1581,8 @@ mod tests {
     }
 
     #[test]
-    fn workspace_package_identity_rejects_invalid_go_mod_without_changing_legacy_fallback() {
+    #[hardwon("#15561: unnamed manifests allow source identity but never workspace publication")]
+    fn workspace_package_identity_rejects_invalid_go_mod() {
         let _guard = CACHE_TEST_LOCK.lock().unwrap();
         let repo = tempfile::tempdir().unwrap();
         let file = ProjectFile::new(repo.path().to_path_buf(), "pkg/file.go");
@@ -1325,7 +1596,19 @@ mod tests {
         write_file(repo.path(), "go.mod", "go 1.26\n");
         invalidate_nearest_go_module_cache();
         assert_eq!(canonical_go_workspace_package_name(&file, "pkg"), None);
-        assert_eq!(canonical_go_package_name(&file, "pkg"), "pkg");
+        assert!(go_package_identity_available(&file));
+        assert_eq!(
+            canonical_go_package_name(&file, "pkg"),
+            Ok("pkg".to_owned())
+        );
+
+        for contents in ["module \"unterminated", "module one\nmodule two\n"] {
+            write_file(repo.path(), "go.mod", contents);
+            invalidate_nearest_go_module_cache();
+            assert!(!go_package_identity_available(&file));
+            assert!(canonical_go_package_name(&file, "pkg").is_err());
+            assert_eq!(canonical_go_workspace_package_name(&file, "pkg"), None);
+        }
 
         write_file(repo.path(), "go.mod", "module example.com/repo\n");
         invalidate_nearest_go_module_cache();
@@ -1438,6 +1721,143 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#14788: a lower-priority refused import target hid a nearer readable vendor copy")]
+    fn workspace_import_gaps_follow_vendor_precedence() {
+        let import_path = "example.test/dep";
+        let near = "app/vendor/example.test/dep";
+        for lower in ["vendor/example.test/dep", "dep"] {
+            for (denied, admitted) in [(lower, near), (near, lower)] {
+                let repo = tempfile::tempdir().unwrap();
+                let root = repo.path();
+                write_file(root, "go.mod", "module example.test\n");
+                write_file(root, "app/main.go", "package main\n");
+                for directory in [near, lower] {
+                    write_file(root, &format!("{directory}/dep.go"), "package dep\n");
+                }
+                std::fs::write(root.join(denied).join("go.mod"), [0xff]).unwrap();
+                let project = TestProject::new(root.to_path_buf(), Language::Go);
+                let index = GoWorkspacePathIndex::build(
+                    &project,
+                    |_| Some("dep".to_owned()),
+                    &Default::default(),
+                    Vec::new,
+                );
+                let source = ProjectFile::new(root, "app/main.go");
+                let blocked = ProjectFile::new(root, format!("{denied}/dep.go"));
+                assert!(index.gaps.contains(
+                    &super::GoWorkspacePathGap::PackageIdentityUnavailable(blocked.clone())
+                ));
+                let targets = index.import_files(&source, import_path);
+                let unavailable = index
+                    .unavailable_import_targets(&source, import_path)
+                    .collect::<Vec<_>>();
+                if denied == near {
+                    assert!(
+                        targets.is_empty(),
+                        "refused vendor copy must shadow {lower}"
+                    );
+                    assert_eq!(unavailable, [&blocked]);
+                } else {
+                    assert_eq!(
+                        targets,
+                        [ProjectFile::new(root, format!("{admitted}/dep.go"))]
+                    );
+                    assert!(
+                        unavailable.is_empty(),
+                        "near vendor copy must shadow {lower}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#14788: readable unnamed modules were counted as unavailable package identity")]
+    fn workspace_inventory_cleanly_excludes_readable_unnamed_modules() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        write_file(root, "go.mod", "module example.test/workspace\n");
+        write_file(root, "app.go", "package main\n");
+        write_file(root, "valid/dep.go", "package dep\n");
+        write_file(root, "unnamed/go.mod", "go 1.26\n");
+        write_file(root, "unnamed/deep/hidden.go", "package hidden\n");
+        let project = TestProject::new(root.to_path_buf(), Language::Go);
+        let index = GoWorkspacePathIndex::build(
+            &project,
+            |_| Some("dep".to_owned()),
+            &Default::default(),
+            Vec::new,
+        );
+
+        assert!(index.is_complete(), "{:?}", index.gaps);
+        assert!(index.gaps.is_empty());
+        let source = ProjectFile::new(root, "app.go");
+        assert_eq!(
+            index.import_files(&source, "example.test/workspace/valid"),
+            [ProjectFile::new(root, "valid/dep.go")]
+        );
+        assert!(!index.exact_package_exists("example.test/workspace/unnamed/deep"));
+        assert!(
+            index
+                .unavailable_import_targets(&source, "external.test/dep")
+                .next()
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#14788: an unnamed ancestor must not mask a contained-read refusal below it")]
+    fn unnamed_module_exclusion_preserves_nested_probe_refusal() {
+        let repo = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        write_file(root, "go.mod", "module example.test/workspace\n");
+        write_file(root, "unnamed/go.mod", "go 1.26\n");
+        write_file(root, "unnamed/plain/plain.go", "package plain\n");
+        write_file(root, "unnamed/deep/blocked.go", "package blocked\n");
+        write_file(root, "unnamed/malformed/broken.go", "package broken\n");
+        write_file(root, "unnamed/malformed/go.mod", "module \"unterminated");
+        write_file(outside.path(), "go.mod", "module example.test/escape\n");
+        std::os::unix::fs::symlink(
+            outside.path().join("go.mod"),
+            root.join("unnamed/deep/go.mod"),
+        )
+        .unwrap();
+        let project = TestProject::new(root.to_path_buf(), Language::Go);
+        let index = GoWorkspacePathIndex::build(
+            &project,
+            |_| Some("unused".to_owned()),
+            &Default::default(),
+            Vec::new,
+        );
+        assert!(!index.is_complete());
+        let denied = index
+            .gaps
+            .iter()
+            .filter_map(|gap| {
+                if let super::GoWorkspacePathGap::PackageIdentityUnavailable(file) = gap {
+                    Some(file.clone())
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        for file in &denied {
+            assert!(!go_package_identity_available(file));
+            assert!(canonical_go_package_name(file, "blocked").is_err());
+            assert_eq!(canonical_go_workspace_package_name(file, "blocked"), None);
+        }
+        assert_eq!(
+            denied,
+            [
+                ProjectFile::new(root, "unnamed/deep/blocked.go"),
+                ProjectFile::new(root, "unnamed/malformed/broken.go"),
+            ]
+        );
+    }
+
+    #[test]
     fn workspace_path_index_retains_manifest_read_completeness() {
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path().canonicalize().unwrap();
@@ -1529,11 +1949,11 @@ mod tests {
         let actual_test = ProjectFile::new(root.clone(), "external/external_test.go");
 
         assert_eq!(
-            canonical_go_package_name(&ordinary, "ordinary_test"),
+            canonical_go_package_name(&ordinary, "ordinary_test").unwrap(),
             "example.com/repo/ordinary"
         );
         assert_eq!(
-            canonical_go_package_name(&actual_test, "external_test"),
+            canonical_go_package_name(&actual_test, "external_test").unwrap(),
             "example.com/repo/external_test"
         );
         assert_eq!(
@@ -1589,7 +2009,11 @@ mod tests {
             let cache = super::nearest_go_module_cache();
             for (dir, offset) in [("a/b", 0), ("a", 1), ("", 2)] {
                 let entry = cache
-                    .get(&(repo.path().to_path_buf(), repo.path().join(dir)))
+                    .get(&(
+                        repo.path().to_path_buf(),
+                        repo.path().join(dir),
+                        super::GO_MODULE_GENERATION.load(super::Ordering::Acquire),
+                    ))
                     .unwrap();
                 assert!(std::sync::Arc::ptr_eq(&receipt.inputs, &entry.1.inputs));
                 assert_eq!(entry.1.offset, offset);
@@ -1641,7 +2065,7 @@ mod tests {
                 format!("vendor/k8s.io/utils/strings/{name}"),
             );
             assert_eq!(
-                canonical_go_package_name(&file, "strings"),
+                canonical_go_package_name(&file, "strings").unwrap(),
                 "example.com/repo/vendor/k8s.io/utils/strings"
             );
         }
@@ -1664,17 +2088,17 @@ mod tests {
         let file = ProjectFile::new(repo.path().to_path_buf(), "pkg/foo.go");
 
         assert_eq!(
-            canonical_go_package_name(&file, "foo"),
+            canonical_go_package_name(&file, "foo").unwrap(),
             "example.com/old/pkg"
         );
         write_file(repo.path(), "go.mod", "module example.com/new\n");
         assert_eq!(
-            canonical_go_package_name(&file, "foo"),
+            canonical_go_package_name(&file, "foo").unwrap(),
             "example.com/old/pkg"
         );
         invalidate_nearest_go_module_cache();
         assert_eq!(
-            canonical_go_package_name(&file, "foo"),
+            canonical_go_package_name(&file, "foo").unwrap(),
             "example.com/new/pkg"
         );
     }
@@ -1692,10 +2116,13 @@ mod tests {
         let nested_file = ProjectFile::new(nested_root, "pkg/foo.go");
 
         assert_eq!(
-            canonical_go_package_name(&outer_file, "foo"),
+            canonical_go_package_name(&outer_file, "foo").unwrap(),
             "example.com/outer/nested/pkg"
         );
-        assert_eq!(canonical_go_package_name(&nested_file, "foo"), "pkg");
+        assert_eq!(
+            canonical_go_package_name(&nested_file, "foo").unwrap(),
+            "pkg"
+        );
     }
 
     #[test]

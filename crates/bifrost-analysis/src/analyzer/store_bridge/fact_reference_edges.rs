@@ -25,24 +25,21 @@ use crate::analyzer::resolution::fact_source::{
 use crate::analyzer::resolution::local_identity::ResolutionIdentityTranslation;
 use crate::analyzer::resolution::worker_transport::WorkerAnswer;
 use crate::analyzer::resolution::{
-    BindingFragmentId, FactCallableReceiverChannels, FactReferenceSiteMetadata,
-    MAX_REFERENCE_SEEDS_PER_BATCH, ResolutionAnswer, ResolutionBatchMetrics, ResolutionCompletion,
-    ResolutionIncompleteReason, SemanticId,
+    FactCallableReceiverChannels, FactReferenceSiteMetadata, MAX_REFERENCE_SEEDS_PER_BATCH,
+    ResolutionBatchMetrics,
 };
 use brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix;
+use brokk_bifrost_store_api::resolution::BindingFragmentId;
+use brokk_bifrost_store_api::resolution::ResolutionAnswer;
+use brokk_bifrost_store_api::resolution::ResolutionCompletion;
+use brokk_bifrost_store_api::resolution::ResolutionIncompleteReason;
+use brokk_bifrost_store_api::resolution::SemanticId;
 
 use crate::CancellationToken;
 use crate::analyzer::Language;
 use crate::analyzer::common::declaration_language_for_file;
 use crate::analyzer::resolution::file_paths::is_java_module_descriptor_file;
-use crate::analyzer::resolution::reference_vocabulary::EdgeCompleteness;
-use crate::analyzer::resolution::reference_vocabulary::EdgeIncompleteReason;
-use crate::analyzer::resolution::reference_vocabulary::EdgeSite;
-use crate::analyzer::resolution::reference_vocabulary::is_same_owner_member_reference;
-use crate::analyzer::resolution::reference_vocabulary::{
-    ReferenceEdgeRow, WithheldCallee, WithheldReference,
-};
-use crate::analyzer::store::{Result as StoreResult, StoreError};
+use crate::analyzer::store::Result as StoreResult;
 #[cfg(any(test, feature = "test-support"))]
 use crate::analyzer::structural::reference_edges::EdgeDerivationResult;
 use crate::analyzer::structural::reference_edges::OwnerRelationMemo;
@@ -52,6 +49,14 @@ use crate::analyzer::structural::{EdgeAxis, EdgeProvenance, OwnerRelation, SiteC
 use crate::analyzer::usages::{UsageHitKind, UsageHitSurface, UsageProof};
 use crate::analyzer::{CodeUnit, IAnalyzer, ProjectFile, Range};
 use crate::hash::{HashMap, HashSet};
+use brokk_bifrost_store_api::error::StoreError;
+use brokk_bifrost_store_api::reference_vocabulary::EdgeCompleteness;
+use brokk_bifrost_store_api::reference_vocabulary::EdgeIncompleteReason;
+use brokk_bifrost_store_api::reference_vocabulary::EdgeSite;
+use brokk_bifrost_store_api::reference_vocabulary::is_same_owner_member_reference;
+use brokk_bifrost_store_api::reference_vocabulary::{
+    ReferenceEdgeRow, WithheldCallee, WithheldReference,
+};
 #[cfg(any(test, feature = "test-support"))]
 use std::cmp::Ordering;
 use std::collections::VecDeque;
@@ -2205,12 +2210,14 @@ impl SelectedReferenceInverseIndex {
         let empty_type_or_callable_result = Arc::new(EdgeDerivationResult {
             edges: Vec::new(),
             completeness: completeness_from_reasons(type_or_callable_reasons.clone()),
+            advisory_inactive_cfg_sites: Vec::new(),
             provenance: EdgeProvenance::Inverse,
             generation,
         });
         let empty_field_result = Arc::new(EdgeDerivationResult {
             edges: Vec::new(),
             completeness: completeness_from_reasons(field_reasons.clone()),
+            advisory_inactive_cfg_sites: Vec::new(),
             provenance: EdgeProvenance::Inverse,
             generation,
         });
@@ -2257,6 +2264,7 @@ impl SelectedReferenceInverseIndex {
             let result = Arc::new(EdgeDerivationResult {
                 edges: rows,
                 completeness,
+                advisory_inactive_cfg_sites: Vec::new(),
                 provenance: EdgeProvenance::Inverse,
                 generation,
             });
@@ -2269,6 +2277,7 @@ impl SelectedReferenceInverseIndex {
             completeness: EdgeCompleteness::Incomplete {
                 reasons: vec![EdgeIncompleteReason::InverseIndexTargetUncovered],
             },
+            advisory_inactive_cfg_sites: Vec::new(),
             provenance: EdgeProvenance::Inverse,
             generation,
         });
@@ -2452,6 +2461,7 @@ const fn inverse_reason_rank(reason: &EdgeIncompleteReason) -> u8 {
         EdgeIncompleteReason::SelectedInverseIndexUnavailable { .. } => 16,
         EdgeIncompleteReason::InverseIndexQueryObligationsOutstanding => 17,
         EdgeIncompleteReason::InverseIndexOpenSite(_) => 19,
+        EdgeIncompleteReason::InactiveCfgTarget(_) => 20,
     }
 }
 
@@ -4376,8 +4386,7 @@ pub mod tests {
     use crate::analyzer::resolution::{
         FactCallableReceiverChannels, FactCallableReceiverDisposition, FactReferenceBatchAnswer,
         LoweredResolutionFragment, LoweredSemanticRole, LoweredTypedFragment, LoweringGapOrigin,
-        PreloadedFactResolutionService, ResolutionIncompleteReason, ResolutionWitness,
-        SelectedFactResolutionEngine, WitnessStep,
+        PreloadedFactResolutionService, SelectedFactResolutionEngine,
     };
     use crate::analyzer::{AnalyzerDelegate, MultiAnalyzer};
     use crate::inline_project::{BuiltInlineTestProject, InlineTestProject};
@@ -4385,6 +4394,9 @@ pub mod tests {
         FileResolutionFacts, ResolutionIdentifierRole,
     };
     use brokk_bifrost_core::analyzer::{CodeUnitIndex, Language};
+    use brokk_bifrost_store_api::resolution::ResolutionIncompleteReason;
+    use brokk_bifrost_store_api::resolution::ResolutionWitness;
+    use brokk_bifrost_store_api::resolution::WitnessStep;
     #[cfg(test)]
     use brokk_bifrost_test_macros::hardwon;
     use std::collections::{BTreeMap, BTreeSet};
@@ -4675,7 +4687,7 @@ pub mod tests {
                 reference,
                 target,
                 [WitnessStep::Node(
-                    crate::analyzer::resolution::BindingNodeId::for_test(
+                    brokk_bifrost_store_api::resolution::BindingNodeId::for_test(
                         b"fact-binding-shape-witness-node",
                     ),
                 )],

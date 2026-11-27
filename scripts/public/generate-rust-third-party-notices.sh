@@ -24,7 +24,7 @@ cd "$repo_root"
 cargo about generate \
   --offline \
   --config licenses/about.toml \
-  --features python \
+  --manifest-path crates/bifrost-python-ext/Cargo.toml \
   --locked \
   --fail \
   licenses/about.hbs \

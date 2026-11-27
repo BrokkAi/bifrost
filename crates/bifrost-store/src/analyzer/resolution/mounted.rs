@@ -230,6 +230,15 @@ macro_rules! splice_translation {
                     ResolutionIncompleteReason::OverlayFrontierUnknown(semantic) => {
                         ResolutionIncompleteReason::OverlayFrontierUnknown(self.map(*semantic))
                     }
+                    ResolutionIncompleteReason::InactiveCfgTarget(semantic) => {
+                        ResolutionIncompleteReason::InactiveCfgTarget(self.map(*semantic))
+                    }
+                    ResolutionIncompleteReason::StoredGap { semantic, origin } => {
+                        ResolutionIncompleteReason::StoredGap {
+                            semantic: self.map(*semantic),
+                            origin: *origin,
+                        }
+                    }
                     ResolutionIncompleteReason::Unclassified(semantic) => {
                         ResolutionIncompleteReason::Unclassified(self.map(*semantic))
                     }
@@ -335,6 +344,15 @@ impl ResolutionIdentityTranslation for OperationBlind {
             }
             ResolutionIncompleteReason::OverlayFrontierUnknown(semantic) => {
                 ResolutionIncompleteReason::OverlayFrontierUnknown(self.map(*semantic))
+            }
+            ResolutionIncompleteReason::InactiveCfgTarget(semantic) => {
+                ResolutionIncompleteReason::InactiveCfgTarget(self.map(*semantic))
+            }
+            ResolutionIncompleteReason::StoredGap { semantic, origin } => {
+                ResolutionIncompleteReason::StoredGap {
+                    semantic: self.map(*semantic),
+                    origin: *origin,
+                }
             }
             ResolutionIncompleteReason::Unclassified(semantic) => {
                 ResolutionIncompleteReason::Unclassified(self.map(*semantic))
@@ -889,6 +907,7 @@ impl SpliceMount for super::model::ResolutionWitness {
             self.native_provenance()
                 .map(|value| Box::new(value.splice(translation))),
         )
+        .with_rust_route_topology(self.rust_route_topology)
     }
 }
 
@@ -2312,6 +2331,15 @@ where
             .map(|inputs| self.result(&inputs)))
     }
 
+    fn classify_rust_unseeded_reference(
+        &self,
+        reference: SemanticId,
+        cancellation: &CancellationToken,
+    ) -> StoreResult<Option<super::model::RustUnseededReferenceClassification>> {
+        self.inner
+            .classify_rust_unseeded_reference(self.argument(&reference), cancellation)
+    }
+
     fn intrinsic_member_inventory(
         &self,
         owner: SemanticId,
@@ -3648,13 +3676,15 @@ mod tests {
         // adds deferred and selected base receiver readers; selected access
         // adds its exact reference and declaration source rows.
         // #13081 adds the receiver-participation capability; #12159 adds closure
-        // binder and function shape readers.
-        assert_eq!(typed.len(), 134, "SelectedTypedFactSource: {typed:?}");
+        // binder and function shape readers; #13601 adds the unseeded Rust root
+        // classification.
+        assert_eq!(typed.len(), 135, "SelectedTypedFactSource: {typed:?}");
         // selected_jvm_declaration_owner; #5658 adds two Python readers;
         // #11325 adds rust_builtin_derive_member; #5658 2b.1 adds five
         // hierarchy readers; #12241 adds the operator provider, selected type
         // heads and binary-operation page reader; #12159 adds the conditional
         // nominal-constructor reader; #12070 adds the trailing implicit-base
+        // read; #13601 adds the unseeded Rust root classification.
         let forwarded = forwarded_methods(include_str!("mounted.rs"))
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>();

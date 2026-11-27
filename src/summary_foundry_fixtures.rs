@@ -24,7 +24,10 @@ use brokk_bifrost_analysis::analyzer::semantic_model::{
     SemanticModelActivationRequest, SemanticModelRuntimeLimits, SemanticPackCatalog,
     SessionPackSource, SessionPackSourceKind, SourceFormat, compile_source,
 };
-use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, FilesystemProject, Project};
+use brokk_bifrost_analysis::analyzer::{
+    AnalyzerConfig, FilesystemProject, Project, WorkspaceAnalyzer,
+};
+use brokk_bifrost_analysis::retention_budget::RetentionBudget;
 use brokk_bifrost_flow::FlowWorkspaceState;
 use brokk_bifrost_policy::{
     PolicyEvaluationDate, PolicyEvaluationInput, PolicyEvaluationOptions, PolicyRunCompletion,
@@ -200,9 +203,10 @@ fn run_case(
         error,
     })?;
     let project: Arc<dyn Project> = Arc::new(project);
-    let workspace = brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer::build_ephemeral_footgun(
-        project,
-        AnalyzerConfig::default(),
+    let config = AnalyzerConfig::default();
+    let budget = RetentionBudget::new(config.retention_budget_bytes());
+    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun_with_budget(
+        project, config, &budget,
     )
     .map_err(|error| FixtureRunError::Workspace {
         detail: error.to_string(),
@@ -236,7 +240,7 @@ fn run_case(
             persistence: None,
         },
         None,
-        &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        workspace.retention_budget(),
     )
     .map_err(|error| FixtureRunError::Evaluation {
         detail: error.to_string(),
@@ -368,6 +372,7 @@ pub fn materialize(case: &FixtureCase, root: &Path) -> Result<(), FixtureRunErro
 /// cannot drift into an activation that silently selects nothing.
 fn activation_request(language: &dyn FixtureLanguage) -> SemanticModelActivationRequest {
     SemanticModelActivationRequest {
+        release_selection: Default::default(),
         host_activation:
             brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
         approximate_standard_libraries: Vec::new(),

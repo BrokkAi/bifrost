@@ -256,6 +256,8 @@ pub(super) fn cross_domain_diagnostic(
     message: String,
 ) -> CodeQueryDiagnostic {
     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
@@ -411,6 +413,7 @@ pub(super) fn execute_correlate_configuration_key(
     // Query-lifetime index: flat key -> configuration rows in declared
     // documents that declare it.
     let mut by_key: HashMap<&str, Vec<usize>> = HashMap::default();
+    let mut key_reservation = MemoryReservation::new(state.memory_budget.clone());
     for (index, row) in configuration.rows.iter().enumerate() {
         let PipelineValue::ConfigurationFact(fact) = &row.value else {
             unreachable!("validated configuration inputs produce configuration facts");
@@ -420,6 +423,17 @@ pub(super) fn execute_correlate_configuration_key(
             continue;
         }
         if let Some(key) = single_key_member(fact) {
+            let mut bytes = std::mem::size_of::<usize>();
+            if !by_key.contains_key(key) {
+                bytes += std::mem::size_of::<(&str, Vec<usize>)>();
+            }
+            if let Err(exceeded) =
+                reserve_query_bytes(&mut state.seed_cache, &mut key_reservation, bytes)
+            {
+                push_memory_budget_diagnostic(diagnostics, exceeded, "cross_domain");
+                state.mark_execution_dependent();
+                return PlanExecution::truncated();
+            }
             by_key.entry(key).or_default().push(index);
         }
     }
@@ -434,12 +448,14 @@ pub(super) fn execute_correlate_configuration_key(
     let mut ambiguous = Vec::new();
     let mut rows: Vec<PipelineRow> = Vec::new();
     let mut indexes: HashMap<PipelineKey, usize> = HashMap::default();
+    let mut reservation = MemoryReservation::new(state.memory_budget.clone());
+    let mut index_reservation = MemoryReservation::new(state.memory_budget.clone());
     'code_rows: for code_row in &code.rows {
         if state
             .cancellation
             .is_some_and(CancellationToken::is_cancelled)
         {
-            return PlanExecution::cancelled(Vec::new());
+            return PlanExecution::cancelled();
         }
         let PipelineValue::ExpressionSite(site) = &code_row.value else {
             unreachable!("validated configuration_key code inputs produce expression sites");
@@ -520,7 +536,7 @@ pub(super) fn execute_correlate_configuration_key(
                 .chain(&configuration_row.traces)
                 .cloned()
                 .collect();
-            insert_pipeline_row(
+            if let Err(exceeded) = insert_pipeline_row_budgeted(
                 &mut rows,
                 &mut indexes,
                 PipelineValue::CrossDomain(Box::new(CrossDomainValue::Correlated {
@@ -531,7 +547,15 @@ pub(super) fn execute_correlate_configuration_key(
                 })),
                 traces,
                 code_row.provenance_truncated || configuration_row.provenance_truncated,
-            );
+                &mut reservation,
+                &mut index_reservation,
+                &mut state.seed_cache,
+            ) {
+                push_memory_budget_diagnostic(diagnostics, exceeded, "cross_domain");
+                state.mark_execution_dependent();
+                truncated = true;
+                break 'code_rows;
+            }
         }
     }
 
@@ -576,7 +600,9 @@ pub(super) fn execute_correlate_configuration_key(
         ));
     }
 
-    PlanExecution::new(rows, truncated)
+    drop(indexes);
+    drop(index_reservation);
+    PlanExecution::new(rows, truncated, reservation)
 }
 
 /// Evaluate `require-both`: boolean satisfaction of both inputs, with each
@@ -593,7 +619,7 @@ pub(super) fn execute_require_both(
     // An unsatisfied side yields no rows. Its own diagnostics already say
     // whether that emptiness is exhaustive or incomplete.
     if code.rows.is_empty() || configuration.rows.is_empty() {
-        return PlanExecution::new(Vec::new(), truncated);
+        return PlanExecution::new(Vec::new(), truncated, MemoryReservation::empty());
     }
     let desired_rows = plan_rows_budget(terminal_cap, state, limits);
     let witnesses = code
@@ -618,6 +644,8 @@ pub(super) fn execute_require_both(
         }));
     let mut rows: Vec<PipelineRow> = Vec::new();
     let mut indexes: HashMap<PipelineKey, usize> = HashMap::default();
+    let mut reservation = MemoryReservation::new(state.memory_budget.clone());
+    let mut index_reservation = MemoryReservation::new(state.memory_budget.clone());
     for (witness, traces, provenance_truncated) in witnesses {
         if rows.len() >= desired_rows {
             push_pipeline_budget_diagnostic(diagnostics, &state.budget);
@@ -625,13 +653,23 @@ pub(super) fn execute_require_both(
             break;
         }
         state.budget.pipeline_rows = state.budget.pipeline_rows.saturating_add(1);
-        insert_pipeline_row(
+        if let Err(exceeded) = insert_pipeline_row_budgeted(
             &mut rows,
             &mut indexes,
             PipelineValue::CrossDomain(Box::new(witness)),
             traces,
             provenance_truncated,
-        );
+            &mut reservation,
+            &mut index_reservation,
+            &mut state.seed_cache,
+        ) {
+            push_memory_budget_diagnostic(diagnostics, exceeded, "cross_domain");
+            state.mark_execution_dependent();
+            truncated = true;
+            break;
+        }
     }
-    PlanExecution::new(rows, truncated)
+    drop(indexes);
+    drop(index_reservation);
+    PlanExecution::new(rows, truncated, reservation)
 }

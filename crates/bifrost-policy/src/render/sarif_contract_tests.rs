@@ -395,3 +395,118 @@ fn sarif_related_location_ids_start_at_one() {
     assert_eq!(locations[1]["id"], 2);
     assert_eq!(locations[1]["properties"]["bifrost.relationship"], "sink");
 }
+
+#[test]
+fn sarif_names_selected_roots_and_resident_fallback_while_preserving_legacy_bytes() {
+    use brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath;
+
+    let base_report = evaluated_report();
+    let render_bytes = |report: &PolicyReportDocument| -> Vec<u8> {
+        let mut bytes = Vec::new();
+        crate::write_policy_sarif(
+            report,
+            &SarifToolIdentity::default(),
+            &mut bytes,
+            usize::MAX,
+        )
+        .unwrap();
+        bytes
+    };
+
+    // Legacy Complete Workspace (no fallback_origin) must remain byte-for-byte
+    // identical to an unscoped Complete run (no new Complete notification).
+    let no_scope_bytes = render_bytes(&base_report);
+    let legacy_workspace_run =
+        base_report.runs()[0]
+            .clone()
+            .with_scope(Some(PolicyRunScope::workspace(vec![
+                "selector widened".to_string(),
+            ])));
+    let legacy_workspace_report = replace_run(&base_report, legacy_workspace_run);
+    // Normalize retained_report_bytes in work telemetry on the run summary only
+    // if it differs, and verify notifications/results are identical.
+    let legacy_json: serde_json::Value =
+        serde_json::from_slice(&render_bytes(&legacy_workspace_report)).unwrap();
+    let base_json: serde_json::Value = serde_json::from_slice(&no_scope_bytes).unwrap();
+    assert_eq!(
+        legacy_json["runs"][0]["invocations"][0]["toolExecutionNotifications"],
+        base_json["runs"][0]["invocations"][0]["toolExecutionNotifications"]
+    );
+    assert_eq!(
+        legacy_json["runs"][0]["results"],
+        base_json["runs"][0]["results"]
+    );
+
+    // Non-empty selected-roots emits BIFROST_POLICY_SELECTED_ROOTS even when Complete.
+    let selected_run =
+        base_report.runs()[0]
+            .clone()
+            .with_scope(Some(PolicyRunScope::selected_roots([
+                WorkspaceRelativePath::new("src/b.rs").unwrap(),
+                WorkspaceRelativePath::new("src/a.rs").unwrap(),
+            ])));
+    let selected_value = render(
+        &replace_run(&base_report, selected_run),
+        &SarifToolIdentity::default(),
+    );
+    let selected_note = selected_value["runs"][0]["invocations"][0]["toolExecutionNotifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["descriptor"]["id"] == "BIFROST_POLICY_SELECTED_ROOTS")
+        .expect("selected-roots Complete notification");
+    assert_eq!(
+        selected_note["properties"]["bifrost.scope"],
+        serde_json::json!({
+            "kind": "selected-roots",
+            "seed_files": ["src/a.rs", "src/b.rs"],
+        })
+    );
+
+    // Explicit-empty selected-roots emits explicit seed_files: [].
+    let empty_selected_run = base_report.runs()[0]
+        .clone()
+        .with_scope(Some(PolicyRunScope::selected_roots(Vec::new())));
+    let empty_selected_value = render(
+        &replace_run(&base_report, empty_selected_run),
+        &SarifToolIdentity::default(),
+    );
+    let empty_note =
+        empty_selected_value["runs"][0]["invocations"][0]["toolExecutionNotifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["descriptor"]["id"] == "BIFROST_POLICY_SELECTED_ROOTS")
+            .expect("empty selected-roots Complete notification");
+    assert_eq!(
+        empty_note["properties"]["bifrost.scope"],
+        serde_json::json!({
+            "kind": "selected-roots",
+            "seed_files": [],
+        })
+    );
+
+    // Resident workspace fallback emits BIFROST_POLICY_RESIDENT_WORKSPACE_FALLBACK
+    // driven by typed fallback_origin, not reason prose.
+    let fallback_run = base_report.runs()[0].clone().with_scope(Some(
+        PolicyRunScope::resident_workspace_fallback(vec!["taint requires whole workspace".into()]),
+    ));
+    let fallback_value = render(
+        &replace_run(&base_report, fallback_run),
+        &SarifToolIdentity::default(),
+    );
+    let fallback_note = fallback_value["runs"][0]["invocations"][0]["toolExecutionNotifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["descriptor"]["id"] == "BIFROST_POLICY_RESIDENT_WORKSPACE_FALLBACK")
+        .expect("resident workspace fallback Complete notification");
+    assert_eq!(
+        fallback_note["properties"]["bifrost.scope"],
+        serde_json::json!({
+            "kind": "workspace",
+            "widened": ["taint requires whole workspace"],
+            "fallback_origin": "resident-selected-roots",
+        })
+    );
+}

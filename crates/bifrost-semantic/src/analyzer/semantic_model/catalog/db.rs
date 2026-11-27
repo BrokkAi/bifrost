@@ -12,7 +12,8 @@ use crate::analyzer::semantic_model::catalog::CatalogOpenMode;
 use brokk_bifrost_core::sqlite_template;
 
 pub(in crate::analyzer::semantic_model::catalog) const CATALOG_DB_FILE_NAME: &str = "catalog.db";
-pub(in crate::analyzer::semantic_model::catalog) const CURRENT_CATALOG_VERSION: i64 = 31;
+// The final number is assigned when the change is marked Ready (#14705).
+pub(in crate::analyzer::semantic_model::catalog) const CURRENT_CATALOG_VERSION: i64 = 32;
 const PRE_NATIVE_COMPATIBILITY_CATALOG_VERSION: i64 = 10;
 const NATIVE_COMPATIBILITY_CATALOG_VERSION: i64 = 11;
 const UNKNOWN_TYPES_CATALOG_VERSION: i64 = 12;
@@ -102,6 +103,8 @@ const PRODUCTION_INPUTS_SQL: &str =
     include_str!("../../../../migrations/semantic-pack-catalog/0031-production-inputs.sql");
 const SHARD_VALIDATION_CENSUS_SQL: &str =
     include_str!("../../../../migrations/semantic-pack-catalog/0030-shard-validation-census.sql");
+const CATALOG_CONTENT_IDENTITY_SQL: &str =
+    include_str!("../../../../migrations/semantic-pack-catalog/0032-catalog-content-identity.sql");
 
 /// This build's empty-catalog template. The migrations are the schema inputs:
 /// on an empty catalog their Rust steps have no rows to change, so the SQL
@@ -142,6 +145,7 @@ static CATALOG_TEMPLATE: LazyLock<sqlite_template::Template> = LazyLock::new(|| 
             OPEN_SCHEMA_VERSION_BOUND_SQL.as_bytes(),
             SHARD_VALIDATION_CENSUS_SQL.as_bytes(),
             PRODUCTION_INPUTS_SQL.as_bytes(),
+            CATALOG_CONTENT_IDENTITY_SQL.as_bytes(),
         ],
     )
 });
@@ -184,11 +188,55 @@ fn open_for_supported_version(
             build_fresh_catalog,
         )?;
     }
-    let mut connection = {
+    let connection = {
         let _scope = brokk_bifrost_core::profiling::scope("semantic_pack.catalog.sqlite_open");
         brokk_bifrost_core::cache_db::open_owned_sqlite(&path, flags)
             .map_err(|error| CatalogError::sqlite("open catalog", error))?
     };
+    finish_open(connection, root, mode, supported)
+}
+
+/// Open an initialized existing catalog for explicit repair. Never creates or
+/// seeds a database; the caller holds the catalog initialization lock.
+pub fn open_for_repair(root: &Path) -> Result<Connection, CatalogError> {
+    let path = root.join(CATALOG_DB_FILE_NAME);
+    let connection = brokk_bifrost_core::cache_db::open_owned_sqlite(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|error| CatalogError::sqlite("open existing repair catalog", error))?;
+    // Do not configure a writer or migrate before proving this is initialized.
+    // Reads on an empty SQLite file leave it empty; no CREATE flag or template
+    // seeding can turn a removed file into a fresh successful repair.
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|error| CatalogError::sqlite("read existing repair catalog version", error))?;
+    let has_packs: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='catalog_packs')",
+        [], |row| row.get(0),
+    ).map_err(|error| CatalogError::sqlite("inspect existing repair catalog schema", error))?;
+    if version <= 0 || !has_packs {
+        return Err(CatalogError::Integrity(
+            "repair requires an initialized semantic-pack catalog".into(),
+        ));
+    }
+    if version < 27 {
+        super::storage::prepare_migration_staging(root)?;
+    }
+    finish_open(
+        connection,
+        root,
+        CatalogOpenMode::ReadWrite,
+        CURRENT_CATALOG_VERSION,
+    )
+}
+
+fn finish_open(
+    mut connection: Connection,
+    root: &Path,
+    mode: CatalogOpenMode,
+    supported: i64,
+) -> Result<Connection, CatalogError> {
     brokk_bifrost_core::cache_db::sql_profile::install_catalog_durable(&connection);
     if mode == CatalogOpenMode::ReadWrite {
         connection.set_transaction_behavior(TransactionBehavior::Immediate);
@@ -211,7 +259,36 @@ fn open_for_supported_version(
         let _scope = brokk_bifrost_core::profiling::scope("semantic_pack.catalog.migrate");
         migrate(&mut connection, mode, root)?;
     }
+    if mode == CatalogOpenMode::ReadWrite {
+        assign_catalog_id(&connection)?;
+    }
     Ok(connection)
+}
+
+/// Give this catalog database its random id the first time a writer opens it.
+/// The id cannot come from the migration SQL: every new catalog is copied from
+/// one template built from those statements, so an id written there would be
+/// shared by every catalog. A catalog keeps its id for life; activation reuse
+/// keys on it together with the content epoch (#14705).
+fn assign_catalog_id(connection: &Connection) -> Result<(), CatalogError> {
+    let needs_id: bool = connection
+        .query_row(
+            "SELECT catalog_id IS NULL FROM catalog_semantic_state WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| CatalogError::sqlite("check catalog id", error))?;
+    if !needs_id {
+        return Ok(());
+    }
+    connection
+        .execute(
+            "UPDATE catalog_semantic_state SET catalog_id = lower(hex(randomblob(16))) \
+             WHERE singleton = 1 AND catalog_id IS NULL",
+            [],
+        )
+        .map_err(|error| CatalogError::sqlite("assign catalog id", error))?;
+    Ok(())
 }
 
 // Keep the version fence before writer configuration or migration. Older readers
@@ -361,7 +438,8 @@ fn migrate(
     migrate_manifest_schema(connection, 28, ASSEMBLY_TYPE_FORWARDS_SQL)?;
     migrate_manifest_schema(connection, 29, OPEN_SCHEMA_VERSION_BOUND_SQL)?;
     migrate_manifest_schema(connection, 30, SHARD_VALIDATION_CENSUS_SQL)?;
-    migrate_manifest_schema(connection, 31, PRODUCTION_INPUTS_SQL)
+    migrate_manifest_schema(connection, 31, PRODUCTION_INPUTS_SQL)?;
+    migrate_manifest_schema(connection, 32, CATALOG_CONTENT_IDENTITY_SQL)
 }
 
 fn migrate_catalog_through_payload_families(
@@ -1873,11 +1951,36 @@ fn check_migration_foreign_keys(
     Ok(())
 }
 
+/// SQL that undoes catalog migration 0032 (content identity) on a current
+/// catalog, for fixtures that rebuild an older catalog shape by hand before
+/// setting an older `user_version`. It is derived from the migration, so a new
+/// trigger there is undone here too.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn undo_catalog_content_identity_sql() -> String {
+    let mut sql = CATALOG_CONTENT_IDENTITY_SQL
+        .lines()
+        .filter_map(|line| line.strip_prefix("CREATE TRIGGER "))
+        .map(|rest| {
+            let name = rest
+                .split_whitespace()
+                .next()
+                .expect("a trigger statement names its trigger");
+            format!("DROP TRIGGER IF EXISTS {name};")
+        })
+        .collect::<String>();
+    sql.push_str("ALTER TABLE catalog_semantic_state DROP COLUMN catalog_id;");
+    sql
+}
+
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 // Rebuild the actual pre-27 table and remove manifest objects, rather than
 // merely lowering user_version on a database that already has object links.
 pub fn restore_version_26_fixture(connection: &Connection) {
+    connection
+        .execute_batch(&undo_catalog_content_identity_sql())
+        .unwrap();
     connection.execute_batch("DROP TABLE catalog_production_inputs; DROP INDEX catalog_selectors_production_input; ALTER TABLE catalog_selectors DROP COLUMN production_input_digest;").unwrap();
     let root = Path::new(connection.path().unwrap()).parent().unwrap();
     let foreign_keys: bool = connection
@@ -1971,6 +2074,188 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
     use rusqlite::params;
     use tempfile::TempDir;
+
+    /// Tables whose rows are bookkeeping, not catalog content: no reader of
+    /// packs, shards, rows or productions keys on them, so writing them must
+    /// not move `catalog_semantic_state.mutation_epoch`. Each entry says why.
+    /// Every other table must bump the epoch on INSERT, UPDATE and DELETE,
+    /// because activation reuse keys on the epoch as the catalog's content
+    /// revision (#14705). A new table without triggers fails
+    /// `every_content_table_bumps_the_mutation_epoch` instead of leaving the
+    /// revision stale.
+    const EPOCH_EXEMPT_TABLES: &[(&str, &str)] = &[
+        (
+            "catalog_semantic_state",
+            "holds the epoch itself and the catalog id",
+        ),
+        (
+            "catalog_leases",
+            "short-lived reader leases protect packs from GC during one activation",
+        ),
+        (
+            "catalog_pins",
+            "pins protect packs from GC; they never change what a lookup returns",
+        ),
+        (
+            "catalog_activations",
+            "durable activation rows protect packs from GC and record use",
+        ),
+        (
+            "catalog_install_object_reservations",
+            "in-flight install reservations; the install itself bumps the epoch",
+        ),
+        (
+            "catalog_acquisition_absence_receipts",
+            "absence receipts record a lookup at an epoch and are validated against it",
+        ),
+        (
+            "catalog_acquisition_absence_receipt_sources",
+            "sources of an absence receipt, validated with the receipt",
+        ),
+        (
+            "catalog_shard_validations",
+            "a certificate that lets a load skip the full decode of the same \
+             digest-bound shard bytes under the same limits (shard_certificate and \
+             the verify closure in the analysis catalog); written while reading",
+        ),
+    ];
+
+    #[test]
+    #[hardwon("#15360: catalog identity fixtures opened a raw macOS temp root with NOFOLLOW")]
+    fn every_catalog_gets_its_own_id_for_life() {
+        if !brokk_bifrost_core::analyzer::project::rerun_test_with_symlinked_tempdir(
+            "analyzer::semantic_model::catalog::db::tests::every_catalog_gets_its_own_id_for_life",
+            "BIFROST_ISSUE_15360_CATALOG_ID_CHILD",
+        ) {
+            return;
+        }
+        let id = |root: &std::path::Path| -> String {
+            open(root, CatalogOpenMode::ReadWrite)
+                .unwrap()
+                .query_row(
+                    "SELECT catalog_id FROM catalog_semantic_state WHERE singleton = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        let first = TempDir::new().unwrap();
+        let second = TempDir::new().unwrap();
+        // Match production's storage::prepare_root: resolve the directory,
+        // leaving the database filename subject to SQLite's NOFOLLOW check.
+        // macOS temp directories live under /var -> /private/var (#15360).
+        let first_root = first.path().canonicalize().unwrap();
+        let second_root = second.path().canonicalize().unwrap();
+        let first_id = id(&first_root);
+        // Both catalogs are copies of one template, so the id must come from
+        // the open, not from the schema.
+        assert_ne!(first_id, id(&second_root));
+        assert_eq!(first_id, id(&first_root), "reopening keeps the id");
+        assert_eq!(first_id.len(), 32);
+    }
+
+    #[test]
+    #[hardwon("#15360: the reopening fixture opened a raw macOS temp root with NOFOLLOW")]
+    fn reopening_initialized_catalog_takes_no_write_lock() {
+        if !brokk_bifrost_core::analyzer::project::rerun_test_with_symlinked_tempdir(
+            "analyzer::semantic_model::catalog::db::tests::reopening_initialized_catalog_takes_no_write_lock",
+            "BIFROST_ISSUE_15360_REOPEN_CHILD",
+        ) {
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        // Match production's storage::prepare_root: resolve the directory,
+        // leaving the database filename subject to SQLite's NOFOLLOW check.
+        // macOS temp directories live under /var -> /private/var (#15360).
+        let root = temp.path().canonicalize().unwrap();
+        let writer = open(&root, CatalogOpenMode::ReadWrite).unwrap();
+        let expected_id: String = writer
+            .query_row(
+                "SELECT catalog_id FROM catalog_semantic_state WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        // A read-only connection cannot execute any UPDATE; assign_catalog_id
+        // must short-circuit after the read-only SELECT.
+        let reader = open(&root, CatalogOpenMode::ReadOnly).unwrap();
+        assign_catalog_id(&reader).expect("already-initialized catalog must not issue an UPDATE");
+
+        // Holding a RESERVED write lock on `writer` must not block opening a
+        // second ReadWrite handle on the already-initialized catalog.
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let second = open(&root, CatalogOpenMode::ReadWrite)
+            .expect("reopening an initialized catalog must take no write lock");
+        let observed_id: String = second
+            .query_row(
+                "SELECT catalog_id FROM catalog_semantic_state WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(observed_id, expected_id);
+        writer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    #[hardwon("#15360: the mutation-epoch fixture opened a raw macOS temp root with NOFOLLOW")]
+    fn every_content_table_bumps_the_mutation_epoch() {
+        if !brokk_bifrost_core::analyzer::project::rerun_test_with_symlinked_tempdir(
+            "analyzer::semantic_model::catalog::db::tests::every_content_table_bumps_the_mutation_epoch",
+            "BIFROST_ISSUE_15360_CONTENT_EPOCH_CHILD",
+        ) {
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        // Match production's storage::prepare_root: resolve the directory,
+        // leaving the database filename subject to SQLite's NOFOLLOW check.
+        // macOS temp directories live under /var -> /private/var (#15360).
+        let root = temp.path().canonicalize().unwrap();
+        let connection = open(&root, CatalogOpenMode::ReadWrite).unwrap();
+        let tables = connection
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' \
+                 AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        for (exempt, _) in EPOCH_EXEMPT_TABLES {
+            assert!(
+                tables.iter().any(|table| table == exempt),
+                "stale epoch exemption for missing table {exempt}"
+            );
+        }
+        let mut missing = Vec::new();
+        for table in &tables {
+            if EPOCH_EXEMPT_TABLES
+                .iter()
+                .any(|(exempt, _)| exempt == table)
+            {
+                continue;
+            }
+            for event in ["INSERT", "UPDATE", "DELETE"] {
+                let triggered: bool = connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'trigger' \
+                         AND tbl_name = ?1 AND sql LIKE ?2 AND sql LIKE '%mutation_epoch%')",
+                        params![table, format!("%AFTER {event}%")],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                if !triggered {
+                    missing.push(format!("{table} {event}"));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "catalog tables that do not bump mutation_epoch: {missing:?}"
+        );
+    }
 
     #[derive(Debug, PartialEq)]
     struct CatalogPackRow {
@@ -3165,14 +3450,14 @@ mod tests {
         let version = connection
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap();
-        assert_eq!(version, 31);
+        assert_eq!(version, CURRENT_CATALOG_VERSION);
         drop(connection);
         let path = root.join(CATALOG_DB_FILE_NAME);
         let before = std::fs::read(&path).unwrap();
         assert!(matches!(
             open_for_supported_version(&root, CatalogOpenMode::ReadWrite, 30),
             Err(CatalogError::CatalogTooNew {
-                found: 31,
+                found: CURRENT_CATALOG_VERSION,
                 supported: 30
             })
         ));

@@ -50,5 +50,7 @@ subjects AS (
   AND owner.kind=?3 AND owner.signature IS ?4 AND owner.synthetic=?5
   AND owner.fq_anchor_kind IS ?6 AND owner.fq_anchor_pop IS ?7
   AND owner.fq_package_tail_segments=?8 AND owner.exact_fqn_tail=?9
+  AND (?10 IS NULL OR selected.unit_key=?10)
+  AND (?11 IS NULL OR exports.module_path=?11)
   AND (exports.visibility<>'public' OR shared_export.identity_id IS NOT NULL)
 )

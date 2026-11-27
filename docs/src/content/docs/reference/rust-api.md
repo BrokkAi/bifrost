@@ -257,7 +257,8 @@ reference](/reference/mcp-tools/).
 | Method | Meaning |
 | --- | --- |
 | `close(&self) -> Result<(), SearchToolsServiceError>` | Drops the session. Later analyzer calls fail. |
-| `request_cache_gc(&self) -> Result<(), SearchToolsServiceError>` | Forces a Git-reachability collection of the persisted cache and waits until it finishes. |
+| `request_cache_gc(&self) -> Result<(), SearchToolsServiceError>` | Forces a Git-reachability collection of the persisted cache and waits until it finishes. If another collector holds the lease past the wait budget, returns the retryable `CacheGcBusy` error. |
+| `cache_gc_report(&self) -> Result<Option<GcOutcome>, SearchToolsServiceError>` | Reports the most recent background pass that ran on the open store. It gives the deferred version count, recorded logical rows and estimated bytes. Only versions whose known cascade exceeds the automatic limit are deferred; a version with an unknown cascade cost is still collected. Estimated bytes are payload only, excluding SQLite index, page and WAL overhead. A yielded pass reports its partial observations. |
 | `active_workspace_root(&self) -> Option<PathBuf>` | The current workspace root. |
 | `analyzer_snapshot(&self) -> Result<Arc<WorkspaceAnalyzer>, String>` | The current workspace analyzer, for read-only use. |
 | `bind_client_workspace(&self, root: PathBuf)` | Binds an unbound service to a root. Returns the canonical root. |

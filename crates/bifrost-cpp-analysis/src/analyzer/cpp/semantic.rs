@@ -255,7 +255,7 @@ struct CppSemanticLowerer<'a> {
 impl<'a> CppSemanticLowerer<'a> {
     fn new(analyzer: &'a CppAnalyzer) -> Self {
         let snapshot = analyzer.active_semantic_model_snapshot();
-        let dependencies = semantic_model_dependency_fingerprint(
+        let dependencies = semantic_model_overlay_dependency_fingerprint(
             snapshot.as_deref(),
             b"cpp-semantic-model-set-v1\0",
         );
@@ -269,13 +269,13 @@ impl<'a> CppSemanticLowerer<'a> {
 pub(super) fn policy_lowering_identity(
     models: Option<&brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot>,
 ) -> SemanticAdapterIdentity {
-    policy_lowering_identity_for_dependencies(semantic_model_dependency_fingerprint(
+    lowering_identity_for_dependencies(semantic_model_dependency_fingerprint(
         models,
         b"cpp-semantic-model-set-v1\0",
     ))
 }
 
-fn policy_lowering_identity_for_dependencies(
+fn lowering_identity_for_dependencies(
     dependencies: DependencyFingerprint,
 ) -> SemanticAdapterIdentity {
     SemanticAdapterIdentity::for_adapter(
@@ -288,7 +288,7 @@ fn policy_lowering_identity_for_dependencies(
 
 impl ProgramSemanticsLowerer for CppSemanticLowerer<'_> {
     fn identity(&self) -> SemanticAdapterIdentity {
-        policy_lowering_identity_for_dependencies(self.dependencies)
+        lowering_identity_for_dependencies(self.dependencies)
     }
 
     fn capabilities(&self) -> SemanticCapabilities {

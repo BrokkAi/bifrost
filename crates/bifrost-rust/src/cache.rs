@@ -71,6 +71,14 @@ pub fn weight_declaration_facts(
             identity(i) + vector_bytes(domains, domain_heap) - size_of_val(domains)
         })
         - size_of_val(&value.domains)
+        + map_bytes(&value.domains_by_module_name, |(module, namespaces)| {
+            module_heap(module)
+                + map_bytes(namespaces, |(_, names)| {
+                    map_bytes(names, |(name, _)| string_bytes(name)) - size_of_val(names)
+                })
+                - size_of_val(namespaces)
+        })
+        - size_of_val(&value.domains_by_module_name)
         + vector_bytes(&value.cfg_conditions, |(i, conditions)| {
             identity(i) + vector_bytes(conditions, |c| c.allocated_retained_bytes())
                 - size_of_val(conditions)
@@ -92,7 +100,7 @@ pub fn weight_declaration_source_properties<K>(
     value: &Arc<crate::graph_support::RustDeclarationSourceProperties>,
 ) -> u32 {
     let bytes = map_bytes(value, |(unit, properties)| {
-        unit.allocated_bytes() - size_of::<CodeUnit>()
+        unit.as_unit().allocated_bytes() - size_of::<CodeUnit>()
             + vector_bytes(properties, |p| p.allocated_retained_bytes())
             - size_of_val(properties)
     });
@@ -217,7 +225,7 @@ pub fn weight_binding_edges(
     weight_import_edges(value).min(u32::MAX as usize) as u32
 }
 
-fn weight_import_edges(edges: &Vec<crate::usage::RustImportEdge>) -> usize {
+pub(crate) fn weight_import_edges(edges: &Vec<crate::usage::RustImportEdge>) -> usize {
     vector_bytes(edges, |edge| weight_import_edge(edge) - size_of_val(edge))
 }
 
@@ -256,8 +264,8 @@ fn weight_identity(identity: &crate::usage::RustSymbolIdentity) -> usize {
 
 /// Byte weight of what one module binds.
 #[allow(clippy::ptr_arg)]
-pub fn weight_module_bindings(
-    key: &(ProjectFile, crate::usage::ModuleKey),
+pub fn weight_module_bindings<K>(
+    key: &K,
     value: &Vec<crate::usage_walks::RustModuleBinding>,
 ) -> u32 {
     let _ = key;
@@ -435,9 +443,17 @@ pub fn check_allocated_fact_regions() {
             })
             .collect::<Vec<_>>();
         let cfg = RustCfgCondition::Atom("selected_feature".into());
+        let names = identities
+            .iter()
+            .enumerate()
+            .map(|(index, (_, identity))| (identity.name.clone(), index))
+            .collect();
+        let namespaces = [(RustSymbolNamespace::Value, names)].into_iter().collect();
+        let domains_by_module_name = [(module.clone(), namespaces)].into_iter().collect();
         let value = Arc::new(RustDeclarationFacts {
             value_constructors: identities.clone(),
             declared_module_domains: vec![(module.clone(), Domain::Module(module.clone()))],
+            domains_by_module_name,
             domains: identities
                 .iter()
                 .map(|(_, i)| {

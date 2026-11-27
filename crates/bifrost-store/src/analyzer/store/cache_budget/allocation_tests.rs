@@ -1,48 +1,87 @@
 //! Payload fixtures and region accounting checks for the System allocator oracle.
-use super::{RetainedBytes, RetainedHeap};
+use super::super::rust_crates::derivation::{SummaryDigest, TopologyDigest};
+use super::RetainedHeap;
 use brokk_bifrost_core::allocation_size::counting::check_region as check;
 use std::mem::size_of;
 
-// PR-a2's types are not on master yet. These preserve their allocation shapes:
-// keyed strings + digest buffers, and a header with nested footprint buffers.
-struct RustWitness {
-    keys: Vec<(String, String, String)>,
-    digests: Vec<[u8; 32]>,
-    digest: [u8; 32],
-}
-impl RetainedBytes for RustWitness {
-    fn retained_bytes(&self) -> usize {
-        let _ = self.digest;
-        size_of::<Self>() + self.keys.retained_bytes() - size_of_val(&self.keys)
-            + self.digests.retained_bytes()
-            - size_of_val(&self.digests)
+fn witness() -> super::RustForeignWitness {
+    use super::super::rust_crates::derivation::foreign_capture::LookupKey;
+    let mut keys = Vec::with_capacity(13);
+    keys.extend((0..11).map(|i| LookupKey::Name {
+        unit_key: [2; 32],
+        module_path: format!("crate::module{i}"),
+        namespace: "value".into(),
+        name: "item".repeat(7),
+    }));
+    super::RustForeignWitness {
+        keys,
+        key_digests: vec![[1; 32]; 11],
+        digest: [2; 32],
     }
 }
-type FootprintName = (Option<String>, Option<String>);
-type FrontierFootprint = (u8, [u8; 32], Option<Vec<FootprintName>>);
 
-struct RustFrontier {
-    workspace: String,
-    identities: Vec<([u8; 32], Option<[u8; 32]>)>,
-    availability: Vec<([u8; 32], u8, u8)>,
-    footprints: Vec<FrontierFootprint>,
-    readers: Vec<([u8; 32], u8, [u8; 32])>,
+fn arena() -> super::ForeignEvidenceArena {
+    use super::super::rust_crates::derivation::foreign_capture::{
+        ForeignEvidenceArena, Reader, WitnessEvidence,
+    };
+    let w = witness();
+    ForeignEvidenceArena::build(&[WitnessEvidence {
+        reader: Reader::SurfaceLookup,
+        unit_key: [2; 32],
+        keys: w.keys,
+        key_digests: w.key_digests,
+        digest: w.digest,
+    }])
+    .unwrap()
+    .0
 }
-impl RetainedBytes for RustFrontier {
-    fn retained_bytes(&self) -> usize {
-        size_of::<Self>() + self.workspace.retained_bytes() - size_of_val(&self.workspace)
-            + self.identities.retained_bytes()
-            - size_of_val(&self.identities)
-            + self.availability.retained_bytes()
-            - size_of_val(&self.availability)
-            + self.footprints.retained_bytes()
-            - size_of_val(&self.footprints)
-            + self.readers.retained_bytes()
-            - size_of_val(&self.readers)
+fn frontier() -> super::RustContentFrontier {
+    super::RustContentFrontier {
+        workspace: super::super::WorkspaceId("workspace-fixture".repeat(3)),
+        generation: super::super::GenerationId::from_persisted(0),
+        raw_input: [3; 32],
+        content_key: TopologyDigest([4; 32]),
+        publication_context: None,
+        evidence: super::RustEvidenceKey {
+            consumer: [1; 32],
+            content: TopologyDigest([4; 32]),
+            evidence: [5; 32],
+        },
+        identities: vec![([1; 32], Some(SummaryDigest([2; 32]))); 7],
+        availability: vec![
+            (
+                [1; 32],
+                super::super::rust_crates::derivation::TopologyAvailability::Present,
+                super::super::unit_summaries::ReadKind::ClosureBindings
+            );
+            7
+        ],
+        readers: vec![
+            (
+                [1; 32],
+                super::super::rust_crates::derivation::foreign_capture::Reader::SurfaceLookup,
+                [2; 32]
+            );
+            7
+        ],
     }
 }
-fn size_of_val<T>(v: &T) -> usize {
-    std::mem::size_of_val(v)
+// Called only by the CountingSystem integration binary. Each tuple records
+// requested bytes, malloc_usable_size, and the fallback allowance independently.
+fn audit_allocation(output: &mut Vec<(usize, usize, usize)>, pointer: *const u8, requested: usize) {
+    if requested == 0 {
+        return;
+    }
+    unsafe extern "C" {
+        fn malloc_usable_size(pointer: *const std::ffi::c_void) -> usize;
+    }
+    // SAFETY: each pointer is a live buffer allocated by the test binary's System allocator.
+    let usable = unsafe { malloc_usable_size(pointer.cast()) };
+    output.push((
+        requested,
+        usable,
+        brokk_bifrost_core::allocation_size::allocation_size(requested),
+    ));
 }
 
 pub fn run() {
@@ -60,27 +99,53 @@ pub fn run() {
         drop(buffer);
     }
     assert_eq!(brokk_bifrost_core::allocation_size::allocation_size(0), 0);
-    check("store.rust-foreign-witnesses.shape", || RustWitness {
-        keys: (0..12)
-            .map(|i| (format!("crate::module{i}"), "value".into(), "item".into()))
-            .collect(),
-        digests: vec![[1; 32]; 12],
-        digest: [2; 32],
+    check("store.rust-frontier-evidence.transient", witness);
+    let value = arena();
+    let mut allocations = Vec::new();
+    value.visit_allocations_for_test(|pointer, requested| {
+        audit_allocation(&mut allocations, pointer, requested)
     });
-    check("store.rust-content-frontiers.shape", || RustFrontier {
-        workspace: "workspace-fixture".into(),
-        identities: vec![([1; 32], Some([2; 32])); 8],
-        availability: vec![([1; 32], 1, 1); 8],
-        footprints: vec![
-            (
-                1,
-                [2; 32],
-                Some(vec![(Some("crate::module".into()), Some("item".into())); 6])
-            );
-            4
-        ],
-        readers: vec![([1; 32], 1, [2; 32]); 8],
-    });
+    println!(
+        "FOREIGN_ARENA_ALLOCATION_AUDIT inline={} buffers={allocations:?}",
+        size_of::<super::ForeignEvidenceArena>()
+    );
+    drop(value);
+    let value = frontier();
+    let mut allocations = Vec::new();
+    for (pointer, requested) in [
+        (value.workspace.0.as_ptr(), value.workspace.0.capacity()),
+        (
+            value.identities.as_ptr().cast(),
+            value.identities.capacity() * size_of::<([u8; 32], Option<[u8; 32]>)>(),
+        ),
+        (
+            value.availability.as_ptr().cast(),
+            value.availability.capacity()
+                * size_of::<(
+                    [u8; 32],
+                    super::super::rust_crates::derivation::TopologyAvailability,
+                    super::super::unit_summaries::ReadKind,
+                )>(),
+        ),
+        (
+            value.readers.as_ptr().cast(),
+            value.readers.capacity()
+                * size_of::<(
+                    [u8; 32],
+                    super::super::rust_crates::derivation::foreign_capture::Reader,
+                    [u8; 32],
+                )>(),
+        ),
+    ] {
+        audit_allocation(&mut allocations, pointer, requested);
+    }
+    println!(
+        "FOREIGN_FRONTIER_ALLOCATION_AUDIT inline={} buffers={allocations:?}",
+        size_of::<super::RustContentFrontier>()
+    );
+    drop(value);
+    check("store.rust-frontier-evidence", arena);
+    check("store.rust-content-frontiers", frontier);
     check("store.python-binding-rows", || {
         use super::super::python_binding_rows::{BindingSlot, PythonBindingRows};
         let mut rows = PythonBindingRows::default();

@@ -159,6 +159,7 @@ pub(crate) mod rust_departing_tests_tests {
         assert_eq!(
             lookup.boundaries,
             vec![CallDispatchBoundaryKind::External {
+                from_import_boundary: true,
                 callee_text: Some("std::net::TcpStream::connect".into()),
                 normalized_static_owner: None,
                 external_callee_identity: Some(ResolverOwnedExternalCalleeIdentity::new(

@@ -5674,6 +5674,7 @@ class CodeQueryDiagnosticCode(StrEnum):
     UNSUPPORTED_STRUCTURAL_FEATURE = "unsupported_structural_feature"
     STRUCTURAL_ROLE_COVERAGE_INCOMPLETE = "structural_role_coverage_incomplete"
     MISSING_STRUCTURAL_ADAPTER = "missing_structural_adapter"
+    SOURCE_ADMISSION_REFUSED = "source_admission_refused"
     RECOVERED_SYNTAX_INCOMPLETE = "recovered_syntax_incomplete"
     UNSUPPORTED_IMPORT_ANALYSIS = "unsupported_import_analysis"
     HIERARCHY_INCOMPLETE = "hierarchy_incomplete"
@@ -9572,7 +9573,7 @@ def _ambiguous_paths(data: dict) -> list[AmbiguousPath]:
 
 @dataclass(frozen=True)
 class RefreshResult:
-    """Index metrics returned by ``refresh`` and ``update_paths``."""
+    """Index metrics returned by ``refresh``."""
 
     languages: list[str]
     analyzed_files: int
@@ -9592,6 +9593,20 @@ class RefreshResult:
             f"{self.analyzed_files} files, {self.declarations} declarations "
             f"({languages})"
         )
+
+
+@dataclass(frozen=True)
+class UpdatePathsResult:
+    """Scopes applied by ``update_paths``: an at-least list, not parsed coverage."""
+
+    applied_paths: list[str]
+
+    @classmethod
+    def from_dict(cls, data: dict) -> UpdatePathsResult:
+        return cls(applied_paths=list(data["applied_paths"]))
+
+    def render_text(self) -> str:
+        return "\n".join(self.applied_paths)
 
 
 @dataclass(frozen=True)

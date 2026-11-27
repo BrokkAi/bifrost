@@ -12,6 +12,7 @@ use super::occurrences::OccurrenceRole;
 use super::resolution::EnvironmentAxis;
 use super::routes::{IdentityAxis, RouteHopKind};
 use crate::analyzer::Language;
+use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
 use brokk_bifrost_rql::{CodeQuerySeed, OccurrenceFilter, Pattern};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -98,6 +99,51 @@ pub(crate) enum QueryFeature {
     /// supplying edges for (issue #1475). Parked alongside `IdentityAxis`.
     #[allow(dead_code)]
     RouteRelation(RouteHopKind),
+}
+
+/// Static counterpart to the execution provider's query feature check.
+pub(crate) fn spec_supports_feature(spec: &dyn StructuralSpec, feature: QueryFeature) -> bool {
+    let supports_kinds = |requirement, authoritative: &[NormalizedKind]| {
+        spec.emitted_kinds()
+            .into_iter()
+            .filter(|kind| match requirement {
+                KindRequirement::Any => true,
+                KindRequirement::Named(named) => kind.satisfies(named),
+            })
+            .all(|kind| authoritative.contains(&kind))
+    };
+    match feature {
+        QueryFeature::Kind(kind) => spec.supports_kind(kind),
+        QueryFeature::DeclarationModifiers(requirement) => {
+            supports_kinds(requirement, spec.authoritative_modifier_kinds())
+        }
+        QueryFeature::DeclarationTypeKind(requirement) => {
+            supports_kinds(requirement, spec.authoritative_type_kind_kinds())
+        }
+        QueryFeature::Role(role) => {
+            spec.supports_role(role)
+                && (!role.has_coverage() || !spec.certified_role_kinds(role).is_empty())
+        }
+        QueryFeature::BooleanLiteralValue => spec.supports_boolean_literal_value(),
+        QueryFeature::AsyncCallableValue => spec.supports_async_callable_value(),
+        QueryFeature::UnsafeContext => spec.supports_unsafe_context(),
+        QueryFeature::StringLiteralValue => spec.supports_string_literal_value(),
+        QueryFeature::AssignmentShape => spec.supports_assignment_shape(),
+        QueryFeature::IntegerLiteralValue => spec.supports_integer_literal_value(),
+        QueryFeature::DuplicateDictionaryKey => spec.supports_duplicate_dictionary_keys(),
+        QueryFeature::OccurrenceRole(role) => spec.occurrence_role_support().is_supported(role),
+        QueryFeature::EnvironmentAxis(axis) => {
+            spec.lexical_environment_support().is_supported(axis)
+        }
+        QueryFeature::MaterializationAxis(axis) => {
+            spec.materialization_support().is_supported(axis)
+        }
+        QueryFeature::EdgeAxis(axis) => spec.reference_edge_support().is_supported(axis),
+        QueryFeature::IdentityAxis(axis) => spec.identity_route_support().supports_axis(axis),
+        QueryFeature::RouteRelation(relation) => {
+            spec.identity_route_support().supports_relation(relation)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -254,6 +300,10 @@ pub(crate) struct UnsupportedQueryFeatures {
 }
 
 impl UnsupportedQueryFeatures {
+    pub(crate) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
     pub(crate) fn into_diagnostics(self, language: Language) -> Vec<QueryCapabilityDiagnostic> {
         let mut diagnostics = Vec::new();
         if !self.kinds.is_empty() {

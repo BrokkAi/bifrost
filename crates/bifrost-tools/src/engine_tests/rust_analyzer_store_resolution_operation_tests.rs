@@ -2014,6 +2014,878 @@ pub mod rust_departing_root_tests {
     }
 
     #[test]
+    #[hardwon(
+        "#14873: a same-name macro re-export lost its selected import route, including through an alias"
+    )]
+    fn selected_rust_same_name_macro_reexport_keeps_its_import_route() {
+        for imports in [
+            "pub(crate) use m;\n",
+            "use m as renamed;\npub(crate) use self::renamed as m;\n",
+        ] {
+            assert_same_macro_import_route(imports);
+        }
+    }
+
+    fn assert_same_macro_import_route(imports: &str) {
+        use brokk_bifrost_rust::cfg::RustMacroDefinitionOutcome;
+
+        let mut fixture = RustRootResolutionOperationFixture::new();
+        // The call precedes the textual declaration, so it must use the import.
+        let source = format!("fn caller() {{ m!(); }}\nmacro_rules! m {{ () => {{}} }}\n{imports}");
+        let (state, _) = fixture.replace_persisted_consumer_source(&source);
+        let declaration = state.rust_usage_facts.module_routes.item_macros[0].declaration;
+        let oid = Oid::hash_object(ObjectType::Blob, source.as_bytes())
+            .unwrap()
+            .to_string();
+        let retained = fixture
+            .store
+            .conn
+            .execute(move |conn| {
+                conn.query_row(
+                    "SELECT EXISTS(
+                    SELECT 1 FROM rust_crate_imports AS import
+                    JOIN blobs AS blob ON blob.id=import.blob_id
+                    WHERE blob.blob_oid=?1 AND import.module_path='crate'
+                      AND import.namespace='macro' AND import.bound_name='m'
+                      AND import.target_module_path='crate' AND import.target_name='m'
+                )",
+                    [oid],
+                    |row| row.get::<_, bool>(0),
+                )
+            })
+            .unwrap();
+        let cancellation = CancellationToken::new();
+        let operation = fixture.open_ready(&cancellation);
+        let path = Path::new(RUST_ROOT_CONSUMER_PATH);
+        let selected = operation
+            .select_textual_macro_definition(path, source.find("m!()").unwrap(), "m", &cancellation)
+            .unwrap();
+        assert_eq!(
+            (retained, selected),
+            (
+                true,
+                RustSelectedBuildOutcome::Ready(RustMacroDefinitionOutcome::Resolved((
+                    path.to_path_buf(),
+                    declaration,
+                ))),
+            ),
+            "{imports}",
+        );
+    }
+
+    #[test]
+    #[hardwon("#14873: dropping ambiguous named macro routes incorrectly selected a glob")]
+    fn selected_rust_conflicting_named_macros_block_the_glob() {
+        use brokk_bifrost_rust::cfg::RustMacroDefinitionOutcome;
+
+        let mut fixture = RustRootResolutionOperationFixture::new();
+        let source = concat!(
+            "use engine::first as m;\n",
+            "use engine::second as m;\n",
+            "use engine::fallback::*;\n",
+            "fn caller() { m!(); }\n",
+        );
+        fixture.replace_persisted_consumer_and_sources(
+            source,
+            &[(
+                RUST_ROOT_PROVIDER_ROOT_PATH,
+                concat!(
+                    "#[macro_export] macro_rules! first { () => {} }\n",
+                    "#[macro_export] macro_rules! second { () => {} }\n",
+                    "#[macro_export] macro_rules! m { () => {} }\n",
+                    "pub mod fallback { pub use crate::m; }\n",
+                ),
+            )],
+        );
+        let oid = Oid::hash_object(ObjectType::Blob, source.as_bytes())
+            .unwrap()
+            .to_string();
+        let routes = fixture
+            .store
+            .conn
+            .execute(move |conn| {
+                conn.prepare_cached(
+                    "SELECT import.target_name FROM rust_crate_imports AS import
+                 JOIN blobs AS blob ON blob.id=import.blob_id
+                 WHERE blob.blob_oid=?1 AND import.module_path='crate'
+                   AND import.namespace='macro' AND import.bound_name='m'
+                 ORDER BY import.import_ordinal",
+                )?
+                .query_map([oid], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap();
+        let cancellation = CancellationToken::new();
+        let operation = fixture.open_ready(&cancellation);
+        let selected = operation
+            .select_textual_macro_definition(
+                Path::new(RUST_ROOT_CONSUMER_PATH),
+                source.find("m!()").unwrap(),
+                "m",
+                &cancellation,
+            )
+            .unwrap();
+        // The selected lookup returns no declaration for a tied best rank.
+        assert_eq!(
+            (routes, selected),
+            (
+                vec!["first".to_owned(), "second".to_owned()],
+                RustSelectedBuildOutcome::Ready(RustMacroDefinitionOutcome::Missing),
+            ),
+        );
+    }
+
+    #[test]
+    #[hardwon("#14873: an open import lookup discarded a proven macro route and selected a glob")]
+    fn selected_rust_open_macro_alias_keeps_the_named_route() {
+        use brokk_bifrost_rust::cfg::RustMacroDefinitionOutcome;
+
+        let mut fixture = RustRootResolutionOperationFixture::new();
+        let source = concat!(
+            "use engine::known as m;\n",
+            "#[cfg(unknown_build_flag)] use engine::other as m;\n",
+            "use m as renamed;\n",
+            "use engine::fallback::*;\n",
+            "fn caller() { renamed!(); }\n",
+        );
+        fixture.replace_persisted_consumer_and_sources(
+            source,
+            &[(
+                RUST_ROOT_PROVIDER_ROOT_PATH,
+                concat!(
+                    "#[macro_export] macro_rules! known { () => {} }\n",
+                    "#[macro_export] macro_rules! other { () => {} }\n",
+                    "#[macro_export] macro_rules! renamed { () => {} }\n",
+                    "pub mod fallback { pub use crate::renamed; }\n",
+                ),
+            )],
+        );
+        let oid = Oid::hash_object(ObjectType::Blob, source.as_bytes())
+            .unwrap()
+            .to_string();
+        let (retained, open) = fixture
+            .store
+            .conn
+            .execute(move |conn| {
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM rust_crate_imports AS import
+                    JOIN blobs AS blob ON blob.id=import.blob_id
+                    WHERE blob.blob_oid=?1 AND import.module_path='crate'
+                      AND import.namespace='macro' AND import.bound_name='renamed'
+                      AND import.target_name='known'),
+                    EXISTS(SELECT 1 FROM rust_crate_gaps AS gap
+                    JOIN rust_crate_topologies AS topology USING(topology_id)
+                    JOIN json_each(gap.detail,'$.evidence') AS evidence
+                    WHERE topology.crate_name='app' AND gap.subject='crate::renamed'
+                      AND gap.gap_kind='open_export_inventory'
+                      AND json_extract(evidence.value,'$.reason')='OpenBoundary'
+                      AND json_extract(evidence.value,'$.namespace')='macro')",
+                    [oid],
+                    |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+                )
+            })
+            .unwrap();
+        let cancellation = CancellationToken::new();
+        let operation = fixture.open_ready(&cancellation);
+        let selected = operation
+            .select_textual_macro_definition(
+                Path::new(RUST_ROOT_CONSUMER_PATH),
+                source.find("renamed!()").unwrap(),
+                "renamed",
+                &cancellation,
+            )
+            .unwrap();
+        assert_eq!(
+            (retained, open, selected),
+            (
+                true,
+                true,
+                RustSelectedBuildOutcome::Ready(RustMacroDefinitionOutcome::UnprovenActivation),
+            ),
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14873: a local value replaced an ordinary dependency use binding in another namespace"
+    )]
+    pub(crate) fn selected_rust_use_publishes_only_the_namespaces_it_imports() {
+        let mut fixture = RustRootResolutionOperationFixture::new();
+        let source = concat!(
+            "use engine::Thing as item;\n",
+            "fn item() {}\n",
+            "use engine::Both as both;\n",
+            "use engine::Tuple as tuple;\n",
+            "use engine::model::{self as model_alias};\n",
+            "fn model_alias() {}\n",
+            "use engine::exported as imported_macro;\n",
+            "use engine as dependency;\n",
+            "use engine::globbed::*;\n",
+            "fn Globbed() {}\n",
+            "pub fn caller(_: item, _: both, _: tuple, _: model_alias::Nested, _: Globbed) {\n",
+            "    let _ = item;\n",
+            "}\n",
+        );
+        let facts = fixture.replace_persisted_consumer_and_sources(
+            source,
+            &[
+                (
+                    RUST_ROOT_PROVIDER_ROOT_PATH,
+                    concat!(
+                        "pub struct Thing {}\n",
+                        "pub type Both = u32;\n",
+                        "pub fn Both() {}\n",
+                        "pub struct Tuple(pub u32);\n",
+                        "pub mod model;\n",
+                        "pub fn model() {}\n",
+                        "pub mod globbed { pub struct Globbed(pub u32); }\n",
+                        "#[macro_export] macro_rules! exported { () => {} }\n",
+                    ),
+                ),
+                (RUST_ROOT_PROVIDER_PATH, "pub type Nested = u32;\n"),
+            ],
+        );
+        let consumer_oid = Oid::hash_object(ObjectType::Blob, source.as_bytes())
+            .unwrap()
+            .to_string();
+        let (bindings, resolved_imports, glob) = fixture
+            .store
+            .conn
+            .execute(move |conn| {
+                let bindings = conn.prepare_cached(
+                "SELECT DISTINCT json_array(bound_name, namespace, target_module_path, target_name)
+                 FROM rust_crate_imports AS import
+                 JOIN blobs AS blob ON blob.id=import.blob_id
+                 WHERE blob.blob_oid=?1 ORDER BY 1",
+            )?
+            .query_map([&consumer_oid], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+                let resolved_imports = conn.query_row(
+                    "SELECT COUNT(DISTINCT imports.import_surface_ordinal)
+                 FROM resolution_unit_summary_imports AS imports
+                 JOIN resolution_unit_summary_members AS member USING(summary_id,member_ordinal)
+                 JOIN blobs AS blob ON blob.id=member.blob_id
+                 WHERE blob.blob_oid=?1 AND imports.state='resolved'",
+                    [&consumer_oid],
+                    |row| row.get::<_, usize>(0),
+                )?;
+                let glob = conn.query_row(
+                    "SELECT DISTINCT target_module_path FROM rust_crate_glob_imports AS import
+                 JOIN blobs AS blob ON blob.id=import.blob_id WHERE blob.blob_oid=?1",
+                    [&consumer_oid],
+                    |row| row.get::<_, String>(0),
+                )?;
+                Ok::<_, rusqlite::Error>((bindings, resolved_imports, glob))
+            })
+            .unwrap();
+        assert_eq!(
+            bindings,
+            [
+                r#"["both","type","crate","Both"]"#,
+                r#"["both","value","crate","Both"]"#,
+                r#"["dependency","type","crate","self"]"#,
+                r#"["imported_macro","macro","crate","exported"]"#,
+                r#"["item","type","crate","Thing"]"#,
+                r#"["model_alias","type","crate::model","self"]"#,
+                r#"["tuple","type","crate","Tuple"]"#,
+                r#"["tuple","value","crate","Tuple"]"#,
+            ],
+        );
+        assert_eq!(
+            resolved_imports, 7,
+            "each dependency use keeps a summary import"
+        );
+        assert_eq!(glob, "crate::globbed");
+
+        let cancellation = CancellationToken::new();
+        let consumer = &facts[RUST_ROOT_CONSUMER_PATH];
+        for (name, namespace, path, target) in [
+            (
+                "item",
+                ResolutionNamespace::Type,
+                RUST_ROOT_PROVIDER_ROOT_PATH,
+                "Thing",
+            ),
+            (
+                "item",
+                ResolutionNamespace::Value,
+                RUST_ROOT_CONSUMER_PATH,
+                "item",
+            ),
+            (
+                "Globbed",
+                ResolutionNamespace::Type,
+                RUST_ROOT_PROVIDER_ROOT_PATH,
+                "Globbed",
+            ),
+        ] {
+            let expected_facts = &facts[path];
+            let declaration = site_for_identifier(
+                expected_facts,
+                target,
+                ResolutionIdentifierRole::Declaration,
+                namespace,
+            );
+            let expected = &expected_facts
+                .definition_units
+                .iter()
+                .find(|bridge| bridge.declaration == declaration)
+                .unwrap()
+                .unit;
+            let reference = site_for_identifier(
+                consumer,
+                name,
+                ResolutionIdentifierRole::Reference,
+                namespace,
+            );
+            let range = consumer
+                .sites
+                .iter()
+                .find(|site| site.id == reference)
+                .unwrap();
+            let operation = fixture.open_ready(&cancellation);
+            let SelectedRustFileContextOutcome::Ready { context, .. } = operation
+                .rust_test_crate_context(fixture.profile.clone(), &cancellation)
+                .unwrap()
+            else {
+                panic!("the selected Rust crate context must be ready");
+            };
+            let SelectedResolutionOperationOutcome::Native(SelectedResolutionLocated::Found(
+                answers,
+            )) = operation
+                .resolve_rust_reference(
+                    *context,
+                    &SelectedSemanticLocator::for_reference_range(
+                        "rust",
+                        RUST_ROOT_CONSUMER_PATH,
+                        range.start_byte,
+                        range.end_byte,
+                    ),
+                    &cancellation,
+                    &mut SelectedResolutionContextMetrics,
+                )
+                .unwrap()
+            else {
+                panic!("the {name} reference in {namespace:?} must be found natively");
+            };
+            let answer = only_rust_point_answer(answers);
+            assert_eq!(
+                answer.definitions.as_slice(),
+                std::slice::from_ref(expected),
+                "{name} in {namespace:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14873: imported macro selection filtered self-dependency while preserving independent unexpanded macros"
+    )]
+    fn selected_rust_imported_macro_self_dependency_excludes_only_current_invocation() {
+        use brokk_bifrost_rust::cfg::RustMacroDefinitionOutcome;
+
+        let cancellation = CancellationToken::new();
+        let provider = "pub struct Item;\n#[macro_export] macro_rules! take { ($ty:ty) => {}; }\n";
+
+        let mut self_only = RustRootResolutionOperationFixture::new();
+        let self_source = "use engine::take;\npub struct Item;\ntake!(crate::Item);\n";
+        self_only.replace_persisted_consumer_and_sources(
+            self_source,
+            &[(RUST_ROOT_PROVIDER_ROOT_PATH, provider)],
+        );
+        let operation = self_only.open_ready(&cancellation);
+        let selected = operation
+            .select_textual_macro_definition(
+                Path::new(RUST_ROOT_CONSUMER_PATH),
+                self_source.find("take!(crate::Item)").unwrap(),
+                "take",
+                &cancellation,
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                selected,
+                RustSelectedBuildOutcome::Ready(RustMacroDefinitionOutcome::Resolved((
+                    ref file,
+                    _,
+                ))) if file == Path::new(RUST_ROOT_PROVIDER_ROOT_PATH)
+            ),
+            "only the invocation's own pending inventory should be excluded: {selected:?}"
+        );
+
+        let mut with_other = RustRootResolutionOperationFixture::new();
+        let other_source = "use engine::take;\npub struct Item;\nopaque!();\ntake!(crate::Item);\n";
+        with_other.replace_persisted_consumer_and_sources(
+            other_source,
+            &[(RUST_ROOT_PROVIDER_ROOT_PATH, provider)],
+        );
+        let operation = with_other.open_ready(&cancellation);
+        let selected = operation
+            .select_textual_macro_definition(
+                Path::new(RUST_ROOT_CONSUMER_PATH),
+                other_source.find("take!(crate::Item)").unwrap(),
+                "take",
+                &cancellation,
+            )
+            .unwrap();
+        assert_eq!(
+            selected,
+            RustSelectedBuildOutcome::Ready(RustMacroDefinitionOutcome::UnprovenActivation),
+            "an independent unexpanded macro in the same module must keep the binding open"
+        );
+
+        // A workspace-local OpenBoundary with a null inventory (e.g., an unknown-cfg
+        // sibling declaration in a re-exporting module) must not be dropped by SQL
+        // three-valued NOT logic.
+        let mut null_inventory = RustRootResolutionOperationFixture::new();
+        let provider_with_cfg = concat!(
+            "pub struct Item;\n",
+            "#[macro_export] macro_rules! take { ($ty:ty) => {}; }\n",
+            "pub mod re {\n",
+            "    pub use crate::take;\n",
+            "    #[cfg(unknown_flag)] pub struct take;\n",
+            "}\n",
+        );
+        let null_inv_source = "use engine::re::take;\npub struct Item;\ntake!(crate::Item);\n";
+        null_inventory.replace_persisted_consumer_and_sources(
+            null_inv_source,
+            &[(RUST_ROOT_PROVIDER_ROOT_PATH, provider_with_cfg)],
+        );
+        let operation = null_inventory.open_ready(&cancellation);
+        let selected = operation
+            .select_textual_macro_definition(
+                Path::new(RUST_ROOT_CONSUMER_PATH),
+                null_inv_source.find("take!(crate::Item)").unwrap(),
+                "take",
+                &cancellation,
+            )
+            .unwrap();
+        assert_eq!(
+            selected,
+            RustSelectedBuildOutcome::Ready(RustMacroDefinitionOutcome::UnprovenActivation),
+            "workspace-local OpenBoundary with null inventory must keep macro activation unproven"
+        );
+
+        // An open explicit macro import with no proven macro endpoint yet must
+        // stay UnprovenActivation (not Missing, and not shadowed by a same-scope
+        // glob that does provide a macro).
+        let mut open_named_over_glob = RustRootResolutionOperationFixture::new();
+        let open_glob_source =
+            "use std::take;\nuse engine::*;\npub struct Item;\ntake!(crate::Item);\n";
+        open_named_over_glob.replace_persisted_consumer_and_sources(
+            open_glob_source,
+            &[(RUST_ROOT_PROVIDER_ROOT_PATH, provider)],
+        );
+        let operation = open_named_over_glob.open_ready(&cancellation);
+        let selected = operation
+            .select_textual_macro_definition(
+                Path::new(RUST_ROOT_CONSUMER_PATH),
+                open_glob_source.find("take!(crate::Item)").unwrap(),
+                "take",
+                &cancellation,
+            )
+            .unwrap();
+        assert_eq!(
+            selected,
+            RustSelectedBuildOutcome::Ready(RustMacroDefinitionOutcome::UnprovenActivation),
+            "open named macro import without a proven endpoint must block same-scope glob"
+        );
+
+        let mut open_named_alone = RustRootResolutionOperationFixture::new();
+        let open_alone_source = "use std::take;\npub struct Item;\ntake!(crate::Item);\n";
+        open_named_alone.replace_persisted_consumer_and_sources(
+            open_alone_source,
+            &[(RUST_ROOT_PROVIDER_ROOT_PATH, provider)],
+        );
+        let operation = open_named_alone.open_ready(&cancellation);
+        let selected = operation
+            .select_textual_macro_definition(
+                Path::new(RUST_ROOT_CONSUMER_PATH),
+                open_alone_source.find("take!(crate::Item)").unwrap(),
+                "take",
+                &cancellation,
+            )
+            .unwrap();
+        assert_eq!(
+            selected,
+            RustSelectedBuildOutcome::Ready(RustMacroDefinitionOutcome::UnprovenActivation),
+            "open named macro import without a proven endpoint must report UnprovenActivation, not Missing"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    #[hardwon(
+        "#14873: partial-namespace explicit use preserves external glob boundaries, open type inventories, local scopes, include members, and extern crate isolation"
+    )]
+    fn selected_rust_partial_namespace_explicit_use_and_glob_shadowing_boundaries() {
+        use crate::inline_project::InlineTestProject;
+        use brokk_bifrost_analysis::analyzer::store::language_support::SelectedExternalRouteCoverage as Coverage;
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_rows::RustCrateRows;
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+            DefinitionLookupRequest, DefinitionLookupStatus,
+            trace::resolve_definition_batch_with_trace,
+        };
+        use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
+
+        let resolve_at = |files: &[(&str, &str)], path: &str, needle: &str, focus: &str| {
+            let mut builder = InlineTestProject::new();
+            for (rel, content) in files {
+                builder = builder.file(*rel, *content);
+            }
+            let project = builder.build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            let file = project.file(path);
+            let source = file.read_to_string().unwrap();
+            let expr_start = source.rfind(needle).unwrap();
+            let focus_start = expr_start + needle.find(focus).unwrap();
+            let request = DefinitionLookupRequest {
+                file: file.clone(),
+                line: None,
+                column: None,
+                start_byte: Some(focus_start),
+                end_byte: Some(focus_start + focus.len()),
+            };
+            resolve_definition_batch_with_trace(
+                workspace.analyzer(),
+                vec![request],
+                file,
+                Arc::<str>::from(source),
+                &CancellationToken::new(),
+            )
+            .pop()
+            .unwrap()
+            .0
+        };
+
+        let cargo = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+
+        // 1. Unindexed external glob beside a value-only local explicit use:
+        //    Type stays Incomplete/UnresolvableImportBoundary (not complete NoDefinition);
+        //    Value resolves completely to values::Other.
+        let ext_glob_src = concat!(
+            "mod values { pub fn Other() {} }\n",
+            "use ext::*;\n",
+            "use self::values::Other;\n",
+            "pub fn probe(_: Other) { Other(); }\n",
+        );
+        let ext_type = resolve_at(
+            &[("Cargo.toml", cargo), ("src/lib.rs", ext_glob_src)],
+            "src/lib.rs",
+            "_: Other",
+            "Other",
+        );
+        assert!(
+            matches!(
+                ext_type.status,
+                DefinitionLookupStatus::Incomplete
+                    | DefinitionLookupStatus::UnresolvableImportBoundary
+            ),
+            "unindexed external glob must keep Type incomplete/boundary: {ext_type:#?}"
+        );
+        assert!(ext_type.definitions.is_empty(), "{ext_type:#?}");
+        let ext_value = resolve_at(
+            &[("Cargo.toml", cargo), ("src/lib.rs", ext_glob_src)],
+            "src/lib.rs",
+            "Other();",
+            "Other",
+        );
+        assert_eq!(
+            ext_value.status,
+            DefinitionLookupStatus::Resolved,
+            "{ext_value:#?}"
+        );
+        assert_eq!(ext_value.definitions.len(), 1, "{ext_value:#?}");
+
+        // External type import coverage helper must also report Incomplete (not KnownComplete)
+        // when a local value-only explicit use sits beside an external glob.
+        let cancellation = CancellationToken::new();
+        let mut ext_fixture = RustRootResolutionOperationFixture::new();
+        ext_fixture.replace_persisted_consumer_source(ext_glob_src);
+        let operation = ext_fixture.open_ready(&cancellation);
+        let (blob, scope): (i64, u32) = operation
+            .ready
+            .inventory
+            .connection()
+            .query_row(
+                "SELECT mount.blob_id, route.root_scope
+                 FROM selected_resolution_mounts mount
+                 JOIN resolution_root_imports route ON route.blob_id=mount.blob_id
+                 WHERE mount.persisted_relative_path=?1 AND route.bound_name='Other'
+                 ORDER BY route.import_site LIMIT 1",
+                [RUST_ROOT_CONSUMER_PATH],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let rows = RustCrateRows::new(&operation.ready);
+        let coverage = rows
+            .import_route_coverage_for_test(blob, scope, "Other", &cancellation)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            coverage.coverage,
+            Coverage::Incomplete,
+            "local value-only explicit use beside external glob must stay Incomplete: {coverage:?}"
+        );
+
+        // 2. Indexed glob beside an explicit use with a Value binding AND an open Type inventory:
+        //    Type must stay Incomplete and must NOT silently resolve to models::Other.
+        let open_type_src = concat!(
+            "mod models { pub struct Other; }\n",
+            "mod foo {\n",
+            "    pub fn Other() {}\n",
+            "    #[cfg(unknown_flag)] pub struct Other;\n",
+            "}\n",
+            "use models::*;\n",
+            "use foo::Other;\n",
+            "pub fn probe(_: Other) { Other(); }\n",
+        );
+        let open_type = resolve_at(
+            &[("Cargo.toml", cargo), ("src/lib.rs", open_type_src)],
+            "src/lib.rs",
+            "_: Other",
+            "Other",
+        );
+        assert_eq!(
+            open_type.status,
+            DefinitionLookupStatus::Incomplete,
+            "open type inventory on explicit use must keep Type incomplete: {open_type:#?}"
+        );
+        assert!(
+            open_type.definitions.is_empty(),
+            "open type inventory on explicit use must not silently select glob models::Other: {open_type:#?}"
+        );
+        let open_val = resolve_at(
+            &[("Cargo.toml", cargo), ("src/lib.rs", open_type_src)],
+            "src/lib.rs",
+            "Other();",
+            "Other",
+        );
+        assert_eq!(
+            open_val.status,
+            DefinitionLookupStatus::Resolved,
+            "{open_val:#?}"
+        );
+
+        // 3. Function-local explicit + glob pair (partial namespace release AND unresolved shadow).
+        let local_src = concat!(
+            "mod models { pub struct Other; pub struct Thing; }\n",
+            "mod values { pub fn Other() {} }\n",
+            "pub fn f() { use crate::models::*; use crate::values::Other; let _: Other; Other(); }\n",
+            "pub fn g() { use crate::models::*; use crate::nowhere::Thing; let _ = Thing; }\n",
+        );
+        let local_type = resolve_at(
+            &[("Cargo.toml", cargo), ("src/lib.rs", local_src)],
+            "src/lib.rs",
+            "let _: Other;",
+            "Other",
+        );
+        assert_eq!(
+            local_type.status,
+            DefinitionLookupStatus::Resolved,
+            "{local_type:#?}"
+        );
+        assert_eq!(local_type.definitions[0].short_name(), "models.Other");
+        let local_val = resolve_at(
+            &[("Cargo.toml", cargo), ("src/lib.rs", local_src)],
+            "src/lib.rs",
+            "Other();",
+            "Other",
+        );
+        assert_eq!(
+            local_val.status,
+            DefinitionLookupStatus::Resolved,
+            "{local_val:#?}"
+        );
+        let local_missing = resolve_at(
+            &[("Cargo.toml", cargo), ("src/lib.rs", local_src)],
+            "src/lib.rs",
+            "let _ = Thing;",
+            "Thing",
+        );
+        assert_eq!(
+            local_missing.status,
+            DefinitionLookupStatus::NoDefinition,
+            "unresolved function-local explicit use must shadow function-local glob: {local_missing:#?}"
+        );
+
+        // 4. Module-owner shadowing spans include!() files in the same module.
+        let include_host = concat!(
+            "mod models { pub struct Thing; }\n",
+            "use models::*;\n",
+            "include!(\"inc.rs\");\n",
+            "pub fn probe() { let _ = Thing; }\n",
+        );
+        let include_inc = "use crate::nowhere::Thing;\n";
+        let included_shadow = resolve_at(
+            &[
+                ("Cargo.toml", cargo),
+                ("src/lib.rs", include_host),
+                ("src/inc.rs", include_inc),
+            ],
+            "src/lib.rs",
+            "let _ = Thing;",
+            "Thing",
+        );
+        assert_eq!(
+            included_shadow.status,
+            DefinitionLookupStatus::NoDefinition,
+            "unresolved explicit use in an include!() member must shadow the host module's glob: {included_shadow:#?}"
+        );
+
+        // 5. Same-named local struct must not hijack `extern crate` in rust_crate_imports.
+        let mut extern_fixture = RustRootResolutionOperationFixture::new();
+        let extern_src = "extern crate engine as item;\npub struct item;\n";
+        extern_fixture.replace_persisted_consumer_source(extern_src);
+        let extern_oid = Oid::hash_object(ObjectType::Blob, extern_src.as_bytes())
+            .unwrap()
+            .to_string();
+        let hijacked: bool = extern_fixture
+            .store
+            .conn
+            .execute(move |conn| {
+                conn.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM rust_crate_imports AS import
+                        JOIN blobs AS blob ON blob.id=import.blob_id
+                        WHERE blob.blob_oid=?1 AND import.bound_name='item'
+                          AND import.target_name='item'
+                    )",
+                    [extern_oid],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert!(
+            !hijacked,
+            "same-named local struct must not hijack extern crate import binding"
+        );
+
+        // 6. Unresolved grouped `self` import only binds Type, so a same-scope
+        //    glob supplying a Value with the same name must still resolve.
+        let grouped_self_src = concat!(
+            "mod values { pub fn Item() {} }\n",
+            "use std::{self as Item};\n",
+            "use values::*;\n",
+            "pub fn probe() { Item(); }\n",
+        );
+        let grouped_self_val = resolve_at(
+            &[("Cargo.toml", cargo), ("src/lib.rs", grouped_self_src)],
+            "src/lib.rs",
+            "Item();",
+            "Item",
+        );
+        assert_eq!(
+            grouped_self_val.definitions.len(),
+            1,
+            "unresolved grouped self import must not discard Value glob: {grouped_self_val:#?}"
+        );
+        assert_eq!(grouped_self_val.definitions[0].short_name(), "values.Item");
+
+        // 7. Name-only overlay alias rename (`as X` -> `as Y`) beside a same-scope
+        //    glob supplying `X` must release `X` to the glob rather than consulting
+        //    the persisted alias on `module.blob`.
+        let persisted_alias_src = concat!(
+            "mod models { pub struct X; }\n",
+            "mod named { pub struct Item; }\n",
+            "use models::*;\n",
+            "use named::Item as X;\n",
+            "pub fn probe(_: X) {}\n",
+        );
+        let overlay_alias_src = concat!(
+            "mod models { pub struct X; }\n",
+            "mod named { pub struct Item; }\n",
+            "use models::*;\n",
+            "use named::Item as Y;\n",
+            "pub fn probe(_: X) {}\n",
+        );
+        let mut overlay_fixture = RustRootResolutionOperationFixture::new();
+        overlay_fixture.replace_persisted_consumer_source(persisted_alias_src);
+        let (overlay_state, overlay_facts) = parsed_operation_source_state(
+            overlay_fixture._project_root.path(),
+            RUST_ROOT_CONSUMER_PATH,
+            overlay_alias_src,
+            &RustAdapter::for_tests(),
+        );
+        let overlay_replacement = overlay_fixture.publish_counterfactual_content(
+            RUST_ROOT_CONSUMER_PATH,
+            overlay_alias_src,
+            &overlay_state,
+            &cancellation,
+        );
+        let x_ref = site_for_identifier(
+            &overlay_facts,
+            "X",
+            ResolutionIdentifierRole::Reference,
+            ResolutionNamespace::Type,
+        );
+        let x_range = overlay_facts
+            .sites
+            .iter()
+            .find(|site| site.id == x_ref)
+            .unwrap();
+        let x_locator = SelectedSemanticLocator::for_reference_range_in_namespace(
+            "rust",
+            RUST_ROOT_CONSUMER_PATH,
+            x_range.start_byte,
+            x_range.end_byte,
+            ResolutionNamespace::Type,
+        );
+        let masks = [SelectedResolutionOverlayMask::replacement(
+            "rust",
+            RUST_ROOT_CONSUMER_PATH,
+        )];
+        let overlay_operation =
+            overlay_fixture.open_content_selected(&masks, vec![overlay_replacement], &cancellation);
+        let SelectedRustFileContextOutcome::Ready {
+            context: overlay_ctx,
+            ..
+        } = overlay_operation
+            .rust_test_crate_context(overlay_fixture.profile.clone(), &cancellation)
+            .unwrap()
+        else {
+            panic!("overlay context must be ready");
+        };
+        let SelectedResolutionOperationOutcome::Native(SelectedResolutionLocated::Found(
+            overlay_answers,
+        )) = overlay_operation
+            .resolve_rust_reference(
+                *overlay_ctx,
+                &x_locator,
+                &cancellation,
+                &mut SelectedResolutionContextMetrics,
+            )
+            .unwrap()
+        else {
+            panic!("renaming alias away in a name-only overlay must let same-scope glob resolve X");
+        };
+        let overlay_answer = only_rust_point_answer(overlay_answers);
+        assert!(
+            matches!(
+                overlay_answer.resolution.completion(),
+                ResolutionCompletion::Complete
+            ),
+            "name-only overlay rename must complete cleanly via same-scope glob: {:?}",
+            overlay_answer.resolution.completion()
+        );
+        assert_eq!(
+            overlay_answer.definitions.len(),
+            1,
+            "renaming alias away in a name-only overlay must resolve models::X: {:?}",
+            overlay_answer.definitions
+        );
+        assert_eq!(
+            overlay_answer.definitions[0].short_name(),
+            "models.X",
+            "{:?}",
+            overlay_answer.definitions
+        );
+    }
+
+    #[test]
     #[expect(
         clippy::disallowed_methods,
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
@@ -3676,24 +4548,24 @@ pub mod rust_departing_root_tests {
                 );
             }
             assert!(
-            search.statements.iter().all(|sql| {
-                !sql.contains("resolution_semantic_sites")
+                search.statements.iter().all(|sql| {
+                    !sql.contains("resolution_semantic_sites")
                     || sql.contains("source_native_declaration_bridges")
-                    // Unresolved imports retain a terminal root route. Its
-                    // source-site bridge joins the exact import occurrence;
-                    // this is not a reader of the deleted tier-2 interior.
-                    // The summary root route is keyed by its member, so its
-                    // bridge joins on the member's blob (the route carries no
-                    // blob of its own); the key is the same (blob, source site).
+                    // Every unresolved-import continuation is tied to the
+                    // exact source occurrence, including the coverage check.
                     || (sql.contains("source_rust_import_targets AS imported")
-                        && (sql.contains("bridge.blob_id=route.blob_id")
-                            || sql.contains("bridge.blob_id=member.blob_id"))
-                        && sql.contains("bridge.source_site=route.reference_source_site")
-                        && sql.contains("reference.source_occurrence=imported.target_occurrence_id"))
-            }),
-            "semantic-site SQL must use a source declaration bridge or keyed import occurrence bridge: {:?}",
-            search.statements
-        );
+                        && sql.contains("reference.source_occurrence=imported.target_occurrence_id")
+                        && ((sql.contains("route.reference_source_site=bridge.source_site")
+                            && sql.contains("bridge.source_site=reference.source_site"))
+                        || (sql.contains("bridge.blob_id=member.blob_id")
+                            && sql.contains("bridge.source_site=route.reference_source_site"))
+                        || (sql.contains("site.blob_id=reference.blob_id")
+                            && sql.contains("site.semantic_key=reference.semantic_key")
+                            && sql.contains("terminal.reference_source_site=site.source_site"))))
+                }),
+                "semantic-site SQL must use a source declaration bridge or keyed import occurrence bridge: {:?}",
+                search.statements
+            );
             assert!(
                 !search
                     .statements
@@ -3906,6 +4778,10 @@ pub mod rust_departing_root_tests {
             // #13400: the two derivation kinds RustFileAvailability and
             // RustNameAvailability are read by every path and name question,
             // which adds +6 statements and +6 rows to the cold search.
+            // #11187 removes the obsolete rust_crate_exports_reachable TEMP
+            // view (-1 cold-open statement and schema row). Its live foreign
+            // blocker multiset check shares the inventory read: no separate
+            // statement or normal-case row is added per point traversal.
             // #13941 builds Rust import provenance once per blob from
             // RUST_IMPORT_CONTEXTS_SQL, replacing the per-group import probes.
             // The cold search executes it twice and decodes two unconditional
@@ -3919,10 +4795,22 @@ pub mod rust_departing_root_tests {
             // #14245 removes the selected-resolution admission count TEMP view
             // from the shared stage schema: -1 cold-open statement and decoded
             // schema row in both profiles.
+            // #11173 M6-0 PR #2 checks whether the head Rust snapshot already has
+            // a computed manifest-set digest on cold open
+            // (`seed_rust_head_manifest_set_digest` fast path): +1 cold-open
+            // statement and +1 decoded row in both profiles; warm open and point
+            // search are unchanged.
+            // #14873 retains same-scope `same_name_glob` demands alongside
+            // ordinary `use` leaves until selected namespace precedence runs:
+            // +7 decoded rows and 0 SQL statements in the point search; cold
+            // open is unchanged.
+            // #14928 reads the selected target file's placements and their
+            // reconciliation certificate together: +1 search statement and row.
+            // The overlay base certificate view adds one cold schema row.
             if cfg!(debug_assertions) {
-                (315, 268, 347, 218)
+                (317, 270, 348, 226)
             } else {
-                (312, 265, 347, 218)
+                (314, 267, 348, 226)
             },
             "production Rust cold point SQL changed; the crate-key open and row-backed point search have exact statement and decoded-row counts"
         );
@@ -3983,9 +4871,14 @@ pub mod rust_departing_root_tests {
             // search. #12370's two macro type candidate pages (+2/0) and the
             // finish freshness boundary (+3/+3) add +5/+3; the cold-only
             // interior-validation COUNT is absent here.
+            // #11187's live foreign-blocker count checks share the inventory
+            // read, as in the cold search above.
             // #13941's per-blob import-provenance build adds the same +2
             // decoded rows to this warm search as the cold search.
-            (6, 5, 346, 217),
+            // #14873 retains same-scope `same_name_glob` demands alongside
+            // ordinary `use` leaves: +7 decoded rows and 0 SQL statements.
+            // The same single indexed Rust placement read as the cold search.
+            (6, 5, 347, 225),
             "production Rust warm point SQL changed; exact relational selection verification and requested opening metadata keep the open at six statements while the row-backed search has exact statement and decoded-row counts"
         );
         assert_eq!(
@@ -4015,9 +4908,14 @@ pub mod rust_departing_root_tests {
             // #12495's binary-operation pages (+3/0), #12370's two macro type
             // candidate pages (+2/0) and the finish freshness boundary (+3/+3)
             // add the same +8/+3 as the first warm search.
+            // #11187's live foreign-blocker count checks share the inventory
+            // read, as in the cold search above.
             // #13941's per-blob import-provenance build adds the same +2
             // decoded rows to the repeated warm search.
-            (6, 5, 346, 217),
+            // #14873 retains same-scope `same_name_glob` demands alongside
+            // ordinary `use` leaves: +7 decoded rows and 0 SQL statements.
+            // The same single indexed Rust placement read as the cold search.
+            (6, 5, 347, 225),
             "repeated production Rust warm point SQL changed; the repeated retained selection and row-backed search have identical measured counts"
         );
         assert_eq!(cold.2, first_warm.2);
@@ -4927,7 +5825,7 @@ pub mod rust_departing_root_tests {
         );
 
         // Isolate the primary-key invariant from the broader sealed-row guard.
-        fixture.store.conn.execute(move |connection| {
+        fixture.store.conn.execute_fixture(move |connection| {
             for table in [
                 "source_native_declaration_bridges",
                 "source_rust_declaration_properties",
@@ -5105,9 +6003,10 @@ pub mod rust_departing_root_tests {
             )
             .unwrap();
             let (topology, blob, scope, edition): (i64, i64, u32, String) = conn.query_row(
-            "SELECT source.topology_id, source.blob_id, scopes.resolution_scope, owner.edition
+            "SELECT selected.summary_id, source.blob_id, scopes.resolution_scope, owner.edition
              FROM rust_crate_container_sources AS source
-             JOIN selected_rust_crates AS owner ON owner.topology_id=source.topology_id
+             JOIN selected_rust_unit_summaries AS selected ON selected.topology_id=source.topology_id
+             JOIN rust_resolution_unit_summary_contexts AS owner ON owner.summary_id=selected.summary_id
              JOIN source_rust_module_scopes AS scopes ON scopes.blob_id=source.blob_id AND scopes.ordinal=source.scope_ordinal
              WHERE source.rel_path=?1 AND source.container_path='crate'",
             [RUST_ROOT_CONSUMER_PATH],
@@ -5415,6 +6314,10 @@ pub mod rust_departing_root_tests {
         ] {
             assert_eq!(determinism(undeclared), None, "{undeclared:?}");
         }
+        assert!(
+            matches!(reasons(None).as_slice(), [Reason::UnsupportedSemantic(_)]),
+            "cfg evidence without a wire reason retains the unsupported-semantic stop"
+        );
         assert!(matches!(
             reasons(Some("InconsistentPrecedence")).as_slice(),
             [Reason::InconsistentPrecedence(_)]
@@ -5463,9 +6366,10 @@ pub mod rust_departing_root_tests {
             )
             .unwrap();
             let (topology, blob, scope, edition): (i64, i64, u32, String) = conn.query_row(
-            "SELECT source.topology_id, source.blob_id, scopes.resolution_scope, owner.edition
+            "SELECT selected.summary_id, source.blob_id, scopes.resolution_scope, owner.edition
              FROM rust_crate_container_sources AS source
-             JOIN selected_rust_crates AS owner ON owner.topology_id=source.topology_id
+             JOIN selected_rust_unit_summaries AS selected ON selected.topology_id=source.topology_id
+             JOIN rust_resolution_unit_summary_contexts AS owner ON owner.summary_id=selected.summary_id
              JOIN source_rust_module_scopes AS scopes ON scopes.blob_id=source.blob_id AND scopes.ordinal=source.scope_ordinal
              WHERE source.rel_path=?1 AND source.container_path='crate'",
             [RUST_ROOT_CONSUMER_PATH],
@@ -5910,6 +6814,149 @@ pub mod rust_departing_root_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14063: an overlay that changed an extern crate's right-hand side reused the old dependency route"
+    )]
+    pub(crate) fn selected_rust_overlay_extern_crate_rhs_change_is_not_a_name_only_reuse() {
+        // `engine` exports `pub mod model`, so the new right-hand side is an
+        // item the old route exports, but it names no dependency.
+        let old = "extern crate engine as api;\nfn caller() { api::target(); }\n";
+        // Padded so both sources share byte offsets for the queried reference.
+        let source = "extern crate model  as api;\nfn caller() { api::target(); }\n";
+        let mut fixture = RustRootResolutionOperationFixture::new();
+        fixture.replace_persisted_consumer_source(old);
+        let (state, facts) = parsed_operation_source_state(
+            fixture._project_root.path(),
+            RUST_ROOT_CONSUMER_PATH,
+            source,
+            &RustAdapter::for_tests(),
+        );
+        let cancellation = CancellationToken::new();
+        let replacement = fixture.publish_counterfactual_content(
+            RUST_ROOT_CONSUMER_PATH,
+            source,
+            &state,
+            &cancellation,
+        );
+        let reference = site_for_identifier(
+            &facts,
+            "target",
+            ResolutionIdentifierRole::Reference,
+            ResolutionNamespace::Value,
+        );
+        let range = facts
+            .sites
+            .iter()
+            .find(|site| site.id == reference)
+            .unwrap();
+        let locator = SelectedSemanticLocator::for_reference_range_in_namespace(
+            "rust",
+            RUST_ROOT_CONSUMER_PATH,
+            range.start_byte,
+            range.end_byte,
+            ResolutionNamespace::Value,
+        );
+        let profile = fixture.profile.clone();
+        let query = |operation: SelectedResolutionOperation<'_, '_>| {
+            let SelectedRustFileContextOutcome::Ready { context, .. } = operation
+                .rust_test_crate_context(profile.clone(), &cancellation)
+                .unwrap()
+            else {
+                panic!("extern crate context must be ready")
+            };
+            match operation
+                .resolve_rust_reference(
+                    *context,
+                    &locator,
+                    &cancellation,
+                    &mut SelectedResolutionContextMetrics,
+                )
+                .unwrap()
+            {
+                SelectedResolutionOperationOutcome::Native(SelectedResolutionLocated::Found(
+                    answers,
+                )) => {
+                    let answer = only_rust_point_answer(answers);
+                    Ok((answer.definitions, answer.resolution.completion().clone()))
+                }
+                SelectedResolutionOperationOutcome::Native(SelectedResolutionLocated::Missing(
+                    completeness,
+                )) => Err(format!("missing: {completeness:?}")),
+                SelectedResolutionOperationOutcome::Unavailable(_) => Err("unavailable".into()),
+                SelectedResolutionOperationOutcome::Stale(_) => Err("stale".into()),
+                SelectedResolutionOperationOutcome::Cancelled(_) => Err("cancelled".into()),
+            }
+        };
+        // Control: the persisted declaration resolves through `engine`.
+        let persisted = query(fixture.open_ready(&cancellation)).expect("persisted route");
+        assert!(
+            !persisted.0.is_empty() && matches!(persisted.1, ResolutionCompletion::Complete),
+            "control: {persisted:?}"
+        );
+        let masks = [SelectedResolutionOverlayMask::replacement(
+            "rust",
+            RUST_ROOT_CONSUMER_PATH,
+        )];
+        let selected =
+            query(fixture.open_content_selected(&masks, vec![replacement], &cancellation));
+        assert!(
+            !selected
+                .as_ref()
+                .is_ok_and(|(definitions, completion)| !definitions.is_empty()
+                    && matches!(completion, ResolutionCompletion::Complete)),
+            "a changed extern crate right-hand side cannot complete through the old dependency: {selected:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14063: a plain extern crate published a same-named local fn as its value import"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    pub(crate) fn plain_extern_crate_publishes_only_its_type_import() {
+        let mut fixture = RustRootResolutionOperationFixture::new();
+        fixture.replace_persisted_consumer_source(
+            "extern crate engine as item;\nfn item() {}\nfn caller() { item(); item::target(); }\n",
+        );
+        let cancellation = CancellationToken::new();
+        let operation = fixture.open_ready(&cancellation);
+        let SelectedRustContextOutcome::Ready(_) = operation
+            .rust_context_for_all_crates(&cancellation)
+            .expect("extern crate context")
+        else {
+            panic!("uncancelled crate-key context must be ready");
+        };
+        let rows = operation
+            .ready
+            .inventory
+            .connection()
+            .prepare_cached(
+                "SELECT i.namespace, i.target_module_path, i.target_name FROM rust_crate_imports i
+                 JOIN temp.selected_resolution_mounts m ON m.blob_id=i.blob_id
+                 WHERE m.persisted_relative_path=?1 AND i.bound_name='item' ORDER BY 1",
+            )
+            .unwrap()
+            .query_map([RUST_ROOT_CONSUMER_PATH], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [("type".to_owned(), "crate".to_owned(), "self".to_owned())],
+            "the extern crate binds only its dependency's crate root in the type namespace"
+        );
+    }
+
+    #[test]
     pub(crate) fn selected_rust_renamed_dependency_import_uses_selected_target() {
         let mut observations = Vec::new();
         for provider_source in [
@@ -6268,30 +7315,12 @@ pub mod rust_departing_root_tests {
             !caller_storage_before.1.is_empty(),
             "caller source must retain canonical partial-path rows"
         );
-        let snapshot_b = sync_rust_operation_inputs(
-            &fixture.store,
-            &fixture.workspace_id,
-            fixture.generation,
-            fixture._project_root.path(),
-            &source_rows,
-            &[app_b.clone(), engine.clone(), engine_alt.clone()],
-        )
-        .expect("persist Cargo dependency-path B");
-        let snapshot_a_again = sync_rust_operation_inputs(
-            &fixture.store,
-            &fixture.workspace_id,
-            fixture.generation,
-            fixture._project_root.path(),
-            &source_rows,
-            &manifests_a,
-        )
-        .expect("persist Cargo dependency-path A again");
-
         let persistent_project = fixture.project.clone();
         let resolve = |fixture: &mut RustRootResolutionOperationFixture,
                        project: &dyn Project,
                        snapshot: WorkspaceSnapshotId,
-                       expected_target_path: &str| {
+                       expected_target_path: &str,
+                       historical: bool| {
             fixture.snapshots.insert("rust".to_owned(), snapshot);
             let cancellation = CancellationToken::default();
             let operation = fixture.open_selected_with_project(project, &[], &cancellation);
@@ -6345,11 +7374,30 @@ pub mod rust_departing_root_tests {
                     &mut SelectedResolutionContextMetrics,
                 )
                 .expect("resolve selected Cargo dependency path");
+            let unavailable = match &result {
+                SelectedResolutionOperationOutcome::Unavailable(reason) => Some(reason),
+                _ => None,
+            };
+            if historical {
+                assert!(
+                    matches!(
+                        &result,
+                        SelectedResolutionOperationOutcome::Unavailable(
+                            brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionUnavailable::MissingDefinitionUnit {
+                                reason: brokk_bifrost_analysis::analyzer::store::resolution_selection::MissingDefinitionReason::RustPlacementUnpublished,
+                                ..
+                            },
+                        )
+                    ),
+                    "{unavailable:#?}"
+                );
+                return (Vec::new(), caller_mount_signature, caller_source);
+            }
             let SelectedResolutionOperationOutcome::Native(SelectedResolutionLocated::Found(
                 result,
             )) = result
             else {
-                panic!("selected Cargo dependency path must resolve natively")
+                panic!("selected Cargo dependency path must resolve natively: {unavailable:#?}")
             };
             let result = only_rust_point_answer(result);
             assert_eq!(
@@ -6364,18 +7412,49 @@ pub mod rust_departing_root_tests {
             &persistent_project,
             snapshot_a.clone(),
             RUST_ROOT_PROVIDER_PATH,
+            false,
         );
+        let snapshot_b = sync_rust_operation_inputs(
+            &fixture.store,
+            &fixture.workspace_id,
+            fixture.generation,
+            fixture._project_root.path(),
+            &source_rows,
+            &[app_b.clone(), engine.clone(), engine_alt.clone()],
+        )
+        .expect("persist Cargo dependency-path B");
         let (b_definitions, b_mount, b_source) = resolve(
             &mut fixture,
             &persistent_project,
             snapshot_b,
             ALT_PROVIDER_PATH,
+            false,
         );
+        let snapshot_a_again = sync_rust_operation_inputs(
+            &fixture.store,
+            &fixture.workspace_id,
+            fixture.generation,
+            fixture._project_root.path(),
+            &source_rows,
+            &manifests_a,
+        )
+        .expect("persist Cargo dependency-path A again");
+
         let (a_again_definitions, a_again_mount, a_again_source) = resolve(
             &mut fixture,
             &persistent_project,
             snapshot_a_again,
             RUST_ROOT_PROVIDER_PATH,
+            false,
+        );
+        // #14741: the latest marker cannot certify a skipped revision.
+        // The exact per-revision receipt in #13926 P2a lifts this refusal.
+        resolve(
+            &mut fixture,
+            &persistent_project,
+            snapshot_a.clone(),
+            RUST_ROOT_PROVIDER_PATH,
+            true,
         );
         assert_eq!(a_definitions, a_again_definitions);
         assert_ne!(a_definitions, b_definitions);
@@ -9373,6 +10452,1004 @@ pub fn caller(t: &Tensor) {
         assert_eq!(
             session.finish(()).work().scope_nodes,
             duplicate_session.finish(()).work().scope_nodes
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14063: prefix ownership rejected supported aliases and admitted known route subsets"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "verify persisted Rust route ownership in the selected test fixture"
+    )]
+    pub(crate) fn external_alias_coverage_is_stable_child_first_parent_first_and_real_memo_reuse() {
+        use brokk_bifrost_analysis::analyzer::resolution::FactResolutionAnswer;
+        use brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind;
+        let suffix = "
+use std::boxed::Box as Heap;
+pub struct Service; impl Service { pub fn route_run(&self) {} }
+fn first(value: Heap<Service>) { value.route_run(); }
+fn second(value: Heap<Service>) { value.route_run(); }
+type DeepFirst = std::boxed::Box<Service>;
+type DeepSecond = std::boxed::Box<Service>;
+use std::boxed as boxed_alias;
+type Direct = boxed_alias::Box<Service>;
+use std as standard;
+type RootAlias = standard::boxed::Box<Service>;
+use standard::collections as hidden;
+type Composed = hidden::boxed::Box<Service>;
+pub mod tree { pub mod inner { pub struct Item; } }
+use crate::tree as branch;
+type LocalFirst = branch::inner::Item;
+type LocalSecond = branch::inner::Item;
+";
+        let mut fixture = RustRootResolutionOperationFixture::new();
+        // The base fixture checks its indexed bridge inventory. Publish the
+        // external imports through the same update path used for edited source.
+        fixture.replace_persisted_consumer_source(&format!("{RUST_ROOT_CONSUMER_SOURCE}{suffix}"));
+        let facts = &fixture.consumer_facts;
+        let mut parents = Vec::new();
+        let mut children = Vec::new();
+        for identifier in &facts.identifiers {
+            if identifier.role != ResolutionIdentifierRole::Reference {
+                continue;
+            }
+            let spelling = &facts.names[identifier.name.index()].spelling;
+            let site = &facts.sites[identifier.site.index()];
+            let locator = SelectedSemanticLocator::for_reference_range(
+                "rust",
+                RUST_ROOT_CONSUMER_PATH,
+                site.start_byte,
+                site.end_byte,
+            );
+            if spelling == "Heap"
+                && identifier.namespace == ResolutionNamespace::Type
+                && site.kind == ResolutionSiteKind::TypeReference
+            {
+                parents.push(locator);
+            } else if spelling == "route_run"
+                && identifier.namespace == ResolutionNamespace::Callable
+            {
+                children.push(locator);
+            }
+        }
+        assert_eq!(parents.len(), 2, "two actual alias type references");
+        assert_eq!(
+            children.len(),
+            2,
+            "two actual member references share the import"
+        );
+        let service = site_for_identifier(
+            facts,
+            "route_run",
+            ResolutionIdentifierRole::Declaration,
+            ResolutionNamespace::Value,
+        );
+        let expected_service = facts
+            .definition_units
+            .iter()
+            .find(|unit| unit.declaration == service)
+            .unwrap()
+            .unit
+            .clone();
+        let cancellation = CancellationToken::new();
+        let take = |answer| -> FactResolutionAnswer {
+            let BoundedResolution::Complete {
+                value:
+                    SelectedRustCallerReferenceOutcome::Operation(
+                        SelectedResolutionOperationOutcome::Native(
+                            SelectedResolutionLocated::Found(answers),
+                        ),
+                    ),
+                ..
+            } = answer
+            else {
+                panic!("actual alias batch must complete");
+            };
+            let answer = only_rust_point_answer(answers);
+            if answer
+                .resolution
+                .site_metadata()
+                .is_some_and(|site| site.namespace() == ResolutionNamespace::Callable)
+            {
+                assert_eq!(
+                    answer.definitions.as_slice(),
+                    std::slice::from_ref(&expected_service),
+                    "exact Service.route_run target"
+                );
+            }
+            answer.resolution
+        };
+        use brokk_bifrost_analysis::analyzer::store::language_support::{
+            SelectedExternalRouteCoverage as Coverage, SelectedTypeHeadSource,
+        };
+        let committed_routes = |ready: &dyn SelectedTypeHeadSource,
+                                answer: &FactResolutionAnswer| {
+            let mut rows = Vec::new();
+            if let ResolutionCompletion::Incomplete(reasons) = answer.binding().completion() {
+                for reason in reasons {
+                    if let ResolutionIncompleteReason::OpenBoundary { semantic, .. } = reason {
+                        let row = ready.external_type_import_routes(*semantic);
+                        if row.coverage != Coverage::Unrecorded {
+                            rows.push((*semantic, row));
+                        }
+                    }
+                }
+            }
+            rows
+        };
+        let mut child_first = fixture.open_ready(&cancellation);
+        // Stop a real alias request with no funded resolution round, then use
+        // the same owner below. Preliminary metadata must not poison it.
+        let suspended = child_first
+            .resolve_rust_reference_for_caller_bounded(
+                Path::new(RUST_ROOT_CONSUMER_PATH),
+                &parents[0],
+                ReceiverAnalysisBudget {
+                    max_resolution_rounds: 0,
+                    ..ReceiverAnalysisBudget::default()
+                },
+                &cancellation,
+                &mut SelectedResolutionContextMetrics,
+                &mut ResolutionBatchMetrics::default(),
+            )
+            .unwrap();
+        assert!(matches!(
+            suspended,
+            BoundedResolution::Exceeded {
+                limit: ReceiverBudgetLimit::ResolutionRounds,
+                ..
+            }
+        ));
+        assert_eq!(child_first.ready.operation_demand_state.hits_for_test(), 0);
+        // Shared batch, with both dependents admitted ahead of their alias.
+        let values = child_first
+            .resolve_rust_references_for_caller_bounded_per_locator(
+                Path::new(RUST_ROOT_CONSUMER_PATH),
+                &[&children[0], &children[1], &parents[0]],
+                ReceiverAnalysisBudget::default(),
+                &cancellation,
+            )
+            .unwrap();
+        assert_eq!(values.len(), 3);
+        let mut values = values;
+        let parent_answer = take(values.pop().unwrap());
+        let child_routes = committed_routes(&child_first.ready, &parent_answer);
+        assert!(
+            !child_routes.is_empty(),
+            "the actual import association was committed"
+        );
+        let child_answers = values.into_iter().map(&take).collect::<Vec<_>>();
+        for answer in &child_answers {
+            assert_eq!(answer.completion(), &ResolutionCompletion::Complete);
+            assert_eq!(
+                answer.binding().targets().len(),
+                1,
+                "positive payload target retained"
+            );
+        }
+        let before = child_first.ready.operation_demand_state.hits_for_test();
+        let warm = child_first
+            .resolve_rust_reference_for_caller_bounded(
+                Path::new(RUST_ROOT_CONSUMER_PATH),
+                &children[0],
+                ReceiverAnalysisBudget::default(),
+                &cancellation,
+                &mut SelectedResolutionContextMetrics,
+                &mut ResolutionBatchMetrics::default(),
+            )
+            .unwrap();
+        assert_eq!(take(warm), child_answers[0]);
+        assert!(
+            child_first.ready.operation_demand_state.hits_for_test() > before,
+            "real completed-root hit"
+        );
+        let mut parent_first = fixture.open_ready(&cancellation);
+        assert_eq!(parent_first.ready.operation_demand_state.hits_for_test(), 0);
+        let values = parent_first
+            .resolve_rust_references_for_caller_bounded_per_locator(
+                Path::new(RUST_ROOT_CONSUMER_PATH),
+                &[&parents[0], &children[0], &children[1]],
+                ReceiverAnalysisBudget::default(),
+                &cancellation,
+            )
+            .unwrap();
+        let mut values = values.into_iter();
+        let cold_parent = take(values.next().unwrap());
+        assert_eq!(cold_parent, parent_answer);
+        assert_eq!(
+            committed_routes(&parent_first.ready, &cold_parent),
+            child_routes
+        );
+        let cold_answers = values.map(&take).collect::<Vec<_>>();
+        assert_eq!(
+            cold_answers, child_answers,
+            "all identities, projections and typed causes agree"
+        );
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let before = parent_first.ready.operation_demand_state.hits_for_test();
+        assert!(matches!(
+            parent_first
+                .resolve_rust_reference_for_caller_bounded(
+                    Path::new(RUST_ROOT_CONSUMER_PATH),
+                    &children[0],
+                    ReceiverAnalysisBudget::default(),
+                    &cancelled,
+                    &mut SelectedResolutionContextMetrics,
+                    &mut ResolutionBatchMetrics::default()
+                )
+                .unwrap(),
+            BoundedResolution::Cancelled { .. }
+        ));
+        assert_eq!(
+            parent_first.ready.operation_demand_state.hits_for_test(),
+            before,
+            "cancelled work cannot publish or consume a completed-root answer"
+        );
+        // Select the authored Type routes by the declarations that own them.
+        // Interior prefix occurrences and import target tokens cannot stand
+        // in for the terminal of a different declaration.
+        let locate_type = |site: ResolutionSiteId| {
+            let site = &facts.sites[site.index()];
+            assert_eq!(site.kind, ResolutionSiteKind::TypeReference);
+            SelectedSemanticLocator::for_reference_range_in_namespace(
+                "rust",
+                RUST_ROOT_CONSUMER_PATH,
+                site.start_byte,
+                site.end_byte,
+                ResolutionNamespace::Type,
+            )
+        };
+        let type_name = |site| {
+            let names = facts
+                .identifiers
+                .iter()
+                .filter(|id| {
+                    id.site == site
+                        && id.role == ResolutionIdentifierRole::Reference
+                        && id.namespace == ResolutionNamespace::Type
+                        && facts.sites[id.site.index()].kind == ResolutionSiteKind::TypeReference
+                })
+                .collect::<Vec<_>>();
+            let [name] = names.as_slice() else {
+                panic!("expected one positioned Type identifier at {site:?}: {names:?}");
+            };
+            facts.names[name.name.index()].spelling.as_str()
+        };
+        let reference_segments = |site| {
+            let mut segments = facts
+                .root_reference_segments
+                .iter()
+                .filter(|segment| segment.reference == site)
+                .collect::<Vec<_>>();
+            segments.sort_unstable_by_key(|segment| segment.position);
+            segments
+                .into_iter()
+                .map(|segment| facts.names[segment.name.index()].spelling.as_str())
+                .collect::<Vec<_>>()
+        };
+        let cases = [
+            (
+                "DeepFirst",
+                "Box",
+                "boxed",
+                Some("std"),
+                Some(Coverage::KnownComplete),
+            ),
+            (
+                "DeepSecond",
+                "Box",
+                "boxed",
+                Some("std"),
+                Some(Coverage::KnownComplete),
+            ),
+            (
+                "Direct",
+                "Box",
+                "boxed_alias",
+                None,
+                Some(Coverage::KnownComplete),
+            ),
+            (
+                "RootAlias",
+                "Box",
+                "boxed",
+                Some("standard"),
+                Some(Coverage::Incomplete),
+            ),
+            (
+                "Composed",
+                "Box",
+                "boxed",
+                Some("hidden"),
+                Some(Coverage::Incomplete),
+            ),
+            ("LocalFirst", "Item", "inner", Some("branch"), None),
+            ("LocalSecond", "Item", "inner", Some("branch"), None),
+        ];
+        struct QualifiedCase {
+            owner: &'static str,
+            child_site: ResolutionSiteId,
+            parent_site: ResolutionSiteId,
+            child: SelectedSemanticLocator,
+            parent: SelectedSemanticLocator,
+            inline_parent: bool,
+            coverage: Option<Coverage>,
+        }
+        let mut qualified = Vec::new();
+        for (owner, terminal, prefix, head, coverage) in cases {
+            let owners = facts
+                .identifiers
+                .iter()
+                .filter(|id| {
+                    id.role == ResolutionIdentifierRole::Declaration
+                        && id.namespace == ResolutionNamespace::Type
+                        && facts.names[id.name.index()].spelling == owner
+                })
+                .collect::<Vec<_>>();
+            let [declaration] = owners.as_slice() else {
+                panic!("{owner}: expected one Type declaration, got {owners:?}");
+            };
+            let terminals = facts
+                .root_references
+                .iter()
+                .filter(|root| {
+                    facts.sites[root.reference.index()].kind == ResolutionSiteKind::TypeReference
+                        && facts.reference_owners.iter().any(|association| {
+                            association.reference == root.reference
+                                && association.owner == Some(declaration.site)
+                        })
+                        && type_name(root.reference) == terminal
+                })
+                .collect::<Vec<_>>();
+            let [root] = terminals.as_slice() else {
+                panic!("{owner}: expected one authored {terminal} root, got {terminals:?}");
+            };
+            let parent = root
+                .prefix_reference
+                .expect("qualified Type root has a positioned parent");
+            assert!(
+                facts.reference_owners.iter().any(|association| {
+                    association.reference == parent && association.owner == Some(declaration.site)
+                }),
+                "{owner}: the prefix belongs to the same declaration"
+            );
+            assert_eq!(type_name(parent), prefix, "{owner}");
+            assert_eq!(reference_segments(root.reference), [prefix], "{owner}");
+            let parent_roots = facts
+                .root_references
+                .iter()
+                .filter(|row| row.reference == parent)
+                .collect::<Vec<_>>();
+            if let Some(head) = head {
+                let [inline] = parent_roots.as_slice() else {
+                    panic!("{owner}: expected one inline parent root, got {parent_roots:?}");
+                };
+                assert!(inline.prefix_reference.is_none(), "{owner}");
+                assert_eq!(reference_segments(parent), [head], "{owner}");
+            } else {
+                assert!(
+                    parent_roots.is_empty(),
+                    "{owner}: the direct alias parent is lexical"
+                );
+            }
+            qualified.push(QualifiedCase {
+                owner,
+                child_site: root.reference,
+                parent_site: parent,
+                child: locate_type(root.reference),
+                parent: locate_type(parent),
+                inline_parent: head.is_some(),
+                coverage,
+            });
+        }
+
+        // The direct two-segment reference continues from the named import.
+        // Select the actual Type import token using its source-owned demand
+        // and target, then read its mounted identity from the selected catalog.
+        use brokk_bifrost_analysis::analyzer::resolution::fact_lowering::root_import_token_identity;
+        use brokk_bifrost_core::analyzer::resolution_facts::ResolutionRootImportDemandTarget;
+        let named_type_import = |alias, route: &[&str], target| {
+            let imports = facts
+                .root_import_demand_targets
+                .iter()
+                .filter(|row| {
+                    row.namespace == ResolutionNamespace::Type
+                        && facts.names[row.name.index()].spelling == alias
+                })
+                .collect::<Vec<_>>();
+            let [import] = imports.as_slice() else {
+                panic!("{alias}: expected one named Type import, got {imports:?}");
+            };
+            let ResolutionRootImportDemandTarget::NamedReference(imported) = import.target else {
+                panic!("{alias}: expected a structured named import target");
+            };
+            let targets = facts
+                .identifiers
+                .iter()
+                .filter(|id| {
+                    id.site == imported
+                        && id.role == ResolutionIdentifierRole::Reference
+                        && id.namespace == ResolutionNamespace::Type
+                })
+                .collect::<Vec<_>>();
+            let [identifier] = targets.as_slice() else {
+                panic!("{alias}: expected one authored Type target, got {targets:?}");
+            };
+            assert_eq!(
+                facts.sites[imported.index()].kind,
+                ResolutionSiteKind::ImportDeclaration
+            );
+            assert_eq!(facts.names[identifier.name.index()].spelling, target);
+            assert_eq!(reference_segments(imported).as_slice(), route, "{alias}");
+            import.import_site
+        };
+        let direct_import = named_type_import("boxed_alias", &["std"], "boxed");
+        named_type_import("standard", &[], "std");
+        named_type_import("hidden", &["standard"], "collections");
+        let direct_import_identity =
+            root_import_token_identity(direct_import, ResolutionNamespace::Type)
+                .fragment_local_digest();
+        let declaration = site_for_identifier(
+            facts,
+            "Item",
+            ResolutionIdentifierRole::Declaration,
+            ResolutionNamespace::Type,
+        );
+        let expected_item = facts
+            .definition_units
+            .iter()
+            .find(|unit| unit.declaration == declaration)
+            .unwrap()
+            .unit
+            .clone();
+        let mut deep_child = fixture.open_ready(&cancellation);
+        let mut deep_parent = fixture.open_ready(&cancellation);
+        let mut child_order = qualified
+            .iter()
+            .flat_map(|case| [&case.child, &case.parent])
+            .collect::<Vec<_>>();
+        let mut parent_order = qualified
+            .iter()
+            .flat_map(|case| [&case.parent, &case.child])
+            .collect::<Vec<_>>();
+        // Query the same source parent explicitly twice while it is also a
+        // dependency of the first child.
+        child_order.push(&qualified[0].parent);
+        parent_order.push(&qualified[0].parent);
+        let first = deep_child
+            .resolve_rust_references_for_caller_bounded_per_locator(
+                Path::new(RUST_ROOT_CONSUMER_PATH),
+                &child_order,
+                ReceiverAnalysisBudget::default(),
+                &cancellation,
+            )
+            .unwrap();
+        let second = deep_parent
+            .resolve_rust_references_for_caller_bounded_per_locator(
+                Path::new(RUST_ROOT_CONSUMER_PATH),
+                &parent_order,
+                ReceiverAnalysisBudget::default(),
+                &cancellation,
+            )
+            .unwrap();
+        let native = |answer| {
+            let BoundedResolution::Complete {
+                value:
+                    SelectedRustCallerReferenceOutcome::Operation(
+                        SelectedResolutionOperationOutcome::Native(
+                            SelectedResolutionLocated::Found(answers),
+                        ),
+                    ),
+                ..
+            } = answer
+            else {
+                panic!("qualified Type batch completes natively")
+            };
+            let answer = only_rust_point_answer(answers);
+            (answer.resolution, answer.definitions)
+        };
+        let first = first.into_iter().map(&native).collect::<Vec<_>>();
+        let second = second.into_iter().map(&native).collect::<Vec<_>>();
+        assert_eq!(first.len(), child_order.len());
+        assert_eq!(second.len(), parent_order.len());
+        assert_eq!(
+            first.last(),
+            second.last(),
+            "shared parent outcome is order independent"
+        );
+        assert_eq!(
+            first.last(),
+            Some(&first[1]),
+            "duplicate of the actual first parent"
+        );
+        for (index, case) in qualified.iter().enumerate() {
+            let name = case.owner;
+            assert_eq!(first[2 * index], second[2 * index + 1], "{name} child");
+            assert_eq!(first[2 * index + 1], second[2 * index], "{name} parent");
+        }
+
+        use brokk_bifrost_analysis::analyzer::resolution::batch::CandidatePathIdentity;
+        use brokk_bifrost_analysis::analyzer::resolution::selected_context::{
+            SelectedRootPathHalf, classify_selected_root_path_half,
+        };
+        use brokk_bifrost_analysis::analyzer::resolution::{BindingFragmentId, PartialPathId};
+        use brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::namespace_code;
+        use brokk_bifrost_analysis::analyzer::structural::BoundaryStatus;
+
+        for (answers, operation, parent_first) in
+            [(&first, &deep_child, false), (&second, &deep_parent, true)]
+        {
+            let ready = &operation.ready;
+            let lexical = ready.lexical_source();
+            let conn = ready.inventory.connection();
+            let (ordinal, blob): (u32, i64) = conn.query_row(
+                "SELECT mount_ordinal,blob_id FROM selected_resolution_mounts WHERE persisted_relative_path=?1",
+                [RUST_ROOT_CONSUMER_PATH], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            let fragment = BindingFragmentId::at_ordinal(ordinal);
+            // Positioned continuations carry a reference semantic in the
+            // stack. Their raw candidate paths are authoritative even when
+            // the spelling-only route index has no row for the continuation.
+            let mut root_path = conn.prepare_cached(
+                "SELECT path.path FROM resolution_paths path
+                 JOIN resolution_identities demand ON demand.id=path.root_terminal
+                 WHERE path.blob_id=?1 AND path.start_node=?2 AND path.end_node=-1 AND demand.namespace=?3",
+            ).unwrap();
+            let mut root_token = |site: ResolutionSiteId| {
+                let keys = root_path
+                    .query_map(
+                        rusqlite::params![
+                            blob,
+                            site.get(),
+                            namespace_code(ResolutionNamespace::Type)
+                        ],
+                        |row| row.get::<_, u32>(0),
+                    )
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                let [key] = keys.as_slice() else {
+                    panic!("expected one persisted Type root path at {site:?}, got {keys:?}");
+                };
+                let candidate =
+                    CandidatePathIdentity::new(fragment, PartialPathId::local(ordinal, *key));
+                let paths = lexical
+                    .hydrate_candidate_paths(&[candidate], &cancellation)
+                    .unwrap();
+                let [(identity, path)] = paths.as_slice() else {
+                    panic!("expected one hydrated Type root at {site:?}, got {paths:?}");
+                };
+                let Some(SelectedRootPathHalf::Reference { token, .. }) =
+                    classify_selected_root_path_half(&lexical, *identity, path, &cancellation)
+                        .unwrap()
+                else {
+                    panic!("selected Type route at {site:?} has no reference owner");
+                };
+                token
+            };
+            let import_key: u32 = conn.query_row(
+                "SELECT local_key FROM resolution_semantic_catalog WHERE blob_id=?1 AND identity_digest=?2 AND import_source_site=?3",
+                rusqlite::params![blob, direct_import_identity.as_slice(), direct_import.get()],
+                |row| row.get(0),
+            ).unwrap();
+            let import_token = SemanticId::local(ordinal, import_key);
+            for (index, case) in qualified.iter().enumerate() {
+                let name = case.owner;
+                let pair = &answers[2 * index..2 * index + 2];
+                let (child, parent) = if parent_first {
+                    (&pair[1], &pair[0])
+                } else {
+                    (&pair[0], &pair[1])
+                };
+                for ((answer, _), site) in [(child, case.child_site), (parent, case.parent_site)] {
+                    let metadata = answer.site_metadata().expect("native selected Type site");
+                    assert_eq!(metadata.site(), site, "{name}");
+                    assert_eq!(metadata.namespace(), ResolutionNamespace::Type, "{name}");
+                }
+                let Some(coverage) = case.coverage else {
+                    assert_eq!(
+                        child.0.completion(),
+                        &ResolutionCompletion::Complete,
+                        "{name}"
+                    );
+                    assert_eq!(
+                        child.1.as_slice(),
+                        std::slice::from_ref(&expected_item),
+                        "{name}"
+                    );
+                    continue;
+                };
+                let child_token = root_token(case.child_site);
+                let parent_token = if case.inline_parent {
+                    root_token(case.parent_site)
+                } else {
+                    import_token
+                };
+                for ((answer, definitions), token, expected) in [
+                    (child, child_token, &["std", "boxed", "Box"][..]),
+                    (parent, parent_token, &["std", "boxed"][..]),
+                ] {
+                    assert!(
+                        definitions.is_empty(),
+                        "{name}: external Type has no native definition"
+                    );
+                    assert!(
+                        answer.binding().targets().is_empty(),
+                        "{name}: no invented binding"
+                    );
+                    let ResolutionCompletion::Incomplete(reasons) = answer.binding().completion()
+                    else {
+                        panic!("{name}: expected an external Type boundary, got {answer:?}");
+                    };
+                    assert!(
+                        reasons.iter().any(|reason| matches!(
+                            reason,
+                            ResolutionIncompleteReason::OpenBoundary {
+                                status: BoundaryStatus::ExternalDeclaredUnindexed,
+                                ..
+                            }
+                        )),
+                        "{name}: actual native typed external boundary, got {reasons:?}"
+                    );
+                    let route = ready.external_type_import_routes(token);
+                    assert_eq!(
+                        route.coverage, coverage,
+                        "{name}: exact owner {token:?}: {route:?}"
+                    );
+                    if coverage == Coverage::KnownComplete {
+                        let exact = expected
+                            .iter()
+                            .map(|segment| (*segment).to_owned())
+                            .collect::<Vec<_>>();
+                        assert_eq!(route.paths, [exact], "{name}: exact canonical owner path");
+                    } else {
+                        assert!(
+                            matches!(answer.completion(), ResolutionCompletion::Incomplete(reasons)
+                                if reasons.iter().any(|reason| matches!(reason,
+                                    ResolutionIncompleteReason::OpenBoundary { status: BoundaryStatus::ExternalDeclaredUnindexed, .. }
+                                ))
+                            ),
+                            "{name}: native projected answer retains the typed boundary"
+                        );
+                        assert!(
+                            route.paths.is_empty(),
+                            "{name}: no manufactured direct path: {route:?}"
+                        );
+                    }
+                }
+            }
+        }
+        let before = deep_child.ready.operation_demand_state.hits_for_test();
+        let warm = deep_child
+            .resolve_rust_reference_for_caller_bounded(
+                Path::new(RUST_ROOT_CONSUMER_PATH),
+                &qualified[0].child,
+                ReceiverAnalysisBudget::default(),
+                &cancellation,
+                &mut SelectedResolutionContextMetrics,
+                &mut ResolutionBatchMetrics::default(),
+            )
+            .unwrap();
+        assert_eq!(native(warm), first[0]);
+        assert!(deep_child.ready.operation_demand_state.hits_for_test() > before);
+
+        // Use the actual import token-to-site mapping for a positive typed
+        // fallback. No assumed local key or source range stands in for provenance.
+        use brokk_bifrost_analysis::analyzer::resolution::{SemanticId, SharedNameId};
+        use brokk_bifrost_analysis::analyzer::store::language_support::SelectedTypeOwner;
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::demand_closure::ContextAssociation;
+        let proof = fixture.open_ready(&cancellation);
+        assert!(matches!(
+            proof
+                .rust_test_crate_context(fixture.profile.clone(), &cancellation)
+                .unwrap(),
+            SelectedRustFileContextOutcome::Ready { .. }
+        ));
+        let (ordinal, blob): (u32, i64) = proof.ready.inventory.connection().query_row(
+            "SELECT mount_ordinal,blob_id FROM selected_resolution_mounts WHERE persisted_relative_path=?1",
+            [RUST_ROOT_CONSUMER_PATH], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
+        let heap_import = named_type_import("Heap", &["std", "boxed"], "Box");
+        let heap_identity = root_import_token_identity(heap_import, ResolutionNamespace::Type)
+            .fragment_local_digest();
+        let (scope, local): (u32, u32) = proof.ready.inventory.connection().query_row(
+            "SELECT route.root_scope,catalog.local_key FROM resolution_root_imports route
+             JOIN resolution_semantic_catalog catalog ON catalog.blob_id=route.blob_id AND catalog.import_source_site=route.import_site
+             WHERE route.blob_id=?1 AND route.import_site=?2 AND catalog.identity_digest=?3",
+            rusqlite::params![blob, heap_import.get(), heap_identity.as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        let boundary = SemanticId::local(ordinal, local);
+        let path = vec!["std".to_owned(), "boxed".to_owned(), "Box".to_owned()];
+        assert_eq!(
+            proof
+                .ready
+                .typed_source()
+                .rust_external_type_import_path(boundary, &cancellation)
+                .unwrap(),
+            Some(path.clone())
+        );
+        assert!(
+            matches!(SelectedTypeHeadSource::selected_owner(&proof.ready,boundary,&cancellation).unwrap(), Some(SelectedTypeOwner::ExternalPath(p)) if p == path)
+        );
+        let associate = |coverage, paths| {
+            ContextAssociation::ExternalTypeImport {
+                lookup: SemanticId::shared_name(SharedNameId::interned(1)),
+                boundary,
+                coverage,
+                paths,
+            }
+            .record_rust_for_test(&proof.ready.context_identities)
+        };
+        associate(Coverage::KnownComplete, vec![path.clone()]);
+        use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::wrapper_head_coverage_for_test;
+        let supported = wrapper_head_coverage_for_test(&proof.ready, boundary, &cancellation)
+            .unwrap()
+            .unwrap();
+        assert!(!supported.0.is_empty());
+        assert_eq!(supported.2, ResolutionCompletion::Complete);
+        ContextAssociation::ExternalTypeImport {
+            lookup: SemanticId::shared_name(SharedNameId::interned(1)),
+            boundary,
+            coverage: Coverage::Incomplete,
+            paths: Vec::new(),
+        }
+        .record_rust_for_test(&proof.ready.context_identities);
+        // The underlying immutable typed read remains positive, so None below
+        // really is the coverage veto rather than an absent fallback fixture.
+        assert_eq!(
+            proof
+                .ready
+                .typed_source()
+                .rust_external_type_import_path(boundary, &cancellation)
+                .unwrap(),
+            Some(path.clone())
+        );
+        assert!(
+            SelectedTypeHeadSource::selected_owner(&proof.ready, boundary, &cancellation)
+                .unwrap()
+                .is_none()
+        );
+        let partial = wrapper_head_coverage_for_test(&proof.ready, boundary, &cancellation)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            partial.0, supported.0,
+            "retain the independently known payload"
+        );
+        assert!(partial.1);
+        assert!(partial.2.contains_reason(ResolutionIncompleteReason::OpenBoundary {
+            semantic: boundary,
+            status: brokk_bifrost_analysis::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+        }));
+
+        // Real producer details cross the decoder into the same metadata
+        // predicate used before empty_target's lexical replacement.
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_rows::RustCrateRows;
+        let rows = RustCrateRows::new(&proof.ready);
+        let details: Vec<String> = proof.ready.inventory.connection().prepare_cached(
+            "SELECT json(gap.detail) FROM rust_crate_gaps gap JOIN selected_rust_unit_summaries selected ON selected.topology_id=gap.topology_id WHERE gap.subject='crate::Heap' AND gap.gap_kind='open_export_inventory'").unwrap().query_map([],|row|row.get(0)).unwrap().collect::<std::result::Result<_,_>>().unwrap();
+        assert!(!details.is_empty());
+        let (decoded, coverage) = rows.inventory_route_coverage_for_test(details).unwrap();
+        assert!(
+            matches!(decoded, ResolutionCompletion::Incomplete(_)),
+            "the honest external boundary is NOT lexical Complete"
+        );
+        assert_eq!(coverage, Coverage::KnownComplete);
+        let routes = rows
+            .import_route_coverage_for_test(blob, scope, "Heap", &cancellation)
+            .unwrap()
+            .unwrap();
+        assert_eq!(routes.coverage, Coverage::KnownComplete);
+        assert!(routes.paths.contains(&path));
+
+        for (label, extra) in [
+            (
+                "cfg",
+                "#[cfg(unknown_build_flag)] use std::sync::Arc as Heap;",
+            ),
+            ("unplaced", "mod absent; use crate::absent::Other as Heap;"),
+            (
+                "ambiguity",
+                "mod left { pub type Candidate = u8; } mod right { pub type Candidate = u16; } use crate::left::Candidate as Heap; use crate::right::Candidate as Heap;",
+            ),
+            ("unrelated-glob", "use engine::model::*;"),
+            ("empty-glob", "mod empty {} use crate::empty::*;"),
+        ] {
+            let mut negative = RustRootResolutionOperationFixture::new();
+            negative.replace_persisted_consumer_source(&format!(
+                "use std::boxed::Box as Heap;\n{extra}\npub fn guard(_: Heap<u8>) {{}}\n"
+            ));
+            let operation = negative.open_ready(&cancellation);
+            assert!(matches!(
+                operation
+                    .rust_test_crate_context(negative.profile.clone(), &cancellation)
+                    .unwrap(),
+                SelectedRustFileContextOutcome::Ready { .. }
+            ));
+            let (blob,scope): (i64,u32) = operation.ready.inventory.connection().query_row(
+                "SELECT mount.blob_id,route.root_scope FROM selected_resolution_mounts mount JOIN resolution_root_imports route ON route.blob_id=mount.blob_id WHERE mount.persisted_relative_path=?1 AND route.bound_name='Heap' ORDER BY route.import_site LIMIT 1",
+                [RUST_ROOT_CONSUMER_PATH], |row|Ok((row.get(0)?,row.get(1)?))).unwrap();
+            let rows = RustCrateRows::new(&operation.ready);
+            let route = rows
+                .import_route_coverage_for_test(blob, scope, "Heap", &cancellation)
+                .unwrap()
+                .unwrap();
+            assert!(
+                route.paths.contains(&path),
+                "{label}: known alternative must survive"
+            );
+            if matches!(label, "unrelated-glob" | "empty-glob") {
+                let actual = brokk_bifrost_analysis::analyzer::store::resolution_operation::imports::named_routes(
+                    operation.ready.inventory.connection(),blob,scope,"Heap",&cancellation).unwrap().unwrap();
+                assert!(
+                    actual.iter().any(|row| row.kind == "glob"),
+                    "{label}: scope must include a same-scope glob"
+                );
+                assert_eq!(
+                    route.coverage,
+                    Coverage::KnownComplete,
+                    "{label}: explicit named Type import shadows same-scope globs"
+                );
+                assert_eq!(route.paths, vec![path.clone()]);
+                // A glob-only scope with no named binding for the name stays Incomplete.
+                let glob_only = rows
+                    .import_route_coverage_for_test(blob, scope, "UnboundByName", &cancellation)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(glob_only.coverage, Coverage::Incomplete);
+                assert!(glob_only.paths.is_empty());
+            } else {
+                let details = operation.ready.inventory.connection().prepare_cached(
+                    "SELECT json(gap.detail) FROM rust_crate_gaps gap JOIN selected_rust_unit_summaries selected ON selected.topology_id=gap.topology_id WHERE gap.subject IN ('crate','crate::Heap','crate::absent') AND gap.gap_kind IN ('open_export_inventory','unknown_activation','unplaced_module','duplicate_placement')").unwrap().query_map([],|row|row.get::<_,String>(0)).unwrap().collect::<std::result::Result<Vec<_>,_>>().unwrap();
+                assert!(
+                    !details.is_empty(),
+                    "{label}: actual producer evidence required"
+                );
+                let (completion, covered) =
+                    rows.inventory_route_coverage_for_test(details).unwrap();
+                assert_eq!(
+                    covered,
+                    Coverage::Incomplete,
+                    "{label}: mixed obligations cannot disappear: {completion:?}"
+                );
+                assert!(matches!(completion, ResolutionCompletion::Incomplete(_)));
+            }
+            let stop = CancellationToken::new();
+            stop.cancel();
+            assert!(
+                rows.import_route_coverage_for_test(blob, scope, "Heap", &stop)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
+        // A cfg-gated named import beside a same-scope glob does not shadow the
+        // glob in every cfg context; the competing glob demand keeps coverage Incomplete.
+        let mut cfg_with_glob = RustRootResolutionOperationFixture::new();
+        cfg_with_glob.replace_persisted_consumer_source(
+            "#[cfg(not(test))] use std::boxed::Box as Heap;\nuse engine::model::*;\npub fn guard(_: Heap<u8>) {}\n",
+        );
+        let operation = cfg_with_glob.open_ready(&cancellation);
+        assert!(matches!(
+            operation
+                .rust_test_crate_context(cfg_with_glob.profile.clone(), &cancellation)
+                .unwrap(),
+            SelectedRustFileContextOutcome::Ready { .. }
+        ));
+        let (blob, scope): (i64, u32) = operation
+            .ready
+            .inventory
+            .connection()
+            .query_row(
+                "SELECT mount.blob_id, route.root_scope FROM selected_resolution_mounts mount JOIN resolution_root_imports route ON route.blob_id=mount.blob_id WHERE mount.persisted_relative_path=?1 AND route.bound_name='Heap' ORDER BY route.import_site LIMIT 1",
+                [RUST_ROOT_CONSUMER_PATH],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let rows = RustCrateRows::new(&operation.ready);
+        let route = rows
+            .import_route_coverage_for_test(blob, scope, "Heap", &cancellation)
+            .unwrap()
+            .unwrap();
+        assert!(route.paths.contains(&path));
+        assert_eq!(
+            route.coverage,
+            Coverage::Incomplete,
+            "cfg-gated named import beside competing glob must stay Incomplete: {route:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14063: an undecided crate-root extern alias of std published the spelled root route as KnownComplete"
+    )]
+    pub(crate) fn undecided_absolute_std_root_keeps_route_coverage_incomplete() {
+        use brokk_bifrost_analysis::analyzer::resolution::FactResolutionAnswer;
+        use brokk_bifrost_analysis::analyzer::store::language_support::{
+            SelectedExternalRouteCoverage as Coverage, SelectedTypeHeadSource,
+        };
+        let cancellation = CancellationToken::new();
+        // `::std::boxed` is the positioned prefix of the Box terminal; its own
+        // root is the route-less spelling `[std]` under the Absolute anchor.
+        let routes_of_prefix = |extra: &str| {
+            let mut fixture = RustRootResolutionOperationFixture::new();
+            fixture.replace_persisted_consumer_source(&format!(
+                "{RUST_ROOT_CONSUMER_SOURCE}{extra}\ntype Probe = ::std::boxed::Box<u8>;\n"
+            ));
+            let facts = &fixture.consumer_facts;
+            let prefixes = facts
+                .identifiers
+                .iter()
+                .filter(|id| {
+                    id.role == ResolutionIdentifierRole::Reference
+                        && id.namespace == ResolutionNamespace::Type
+                        && facts.names[id.name.index()].spelling == "boxed"
+                })
+                .collect::<Vec<_>>();
+            let [prefix] = prefixes.as_slice() else {
+                panic!("expected one positioned boxed prefix: {prefixes:?}");
+            };
+            let site = &facts.sites[prefix.site.index()];
+            let locator = SelectedSemanticLocator::for_reference_range_in_namespace(
+                "rust",
+                RUST_ROOT_CONSUMER_PATH,
+                site.start_byte,
+                site.end_byte,
+                ResolutionNamespace::Type,
+            );
+            let mut operation = fixture.open_ready(&cancellation);
+            let answer = operation
+                .resolve_rust_reference_for_caller_bounded(
+                    Path::new(RUST_ROOT_CONSUMER_PATH),
+                    &locator,
+                    ReceiverAnalysisBudget::default(),
+                    &cancellation,
+                    &mut SelectedResolutionContextMetrics,
+                    &mut ResolutionBatchMetrics::default(),
+                )
+                .unwrap();
+            let BoundedResolution::Complete {
+                value:
+                    SelectedRustCallerReferenceOutcome::Operation(
+                        SelectedResolutionOperationOutcome::Native(
+                            SelectedResolutionLocated::Found(answers),
+                        ),
+                    ),
+                ..
+            } = answer
+            else {
+                panic!("{extra}: the prefix request must complete");
+            };
+            let resolution: FactResolutionAnswer = only_rust_point_answer(answers).resolution;
+            let ready: &dyn SelectedTypeHeadSource = &operation.ready;
+            let mut rows = Vec::new();
+            if let ResolutionCompletion::Incomplete(reasons) = resolution.binding().completion() {
+                for reason in reasons {
+                    if let ResolutionIncompleteReason::OpenBoundary { semantic, .. } = reason {
+                        let row = ready.external_type_import_routes(*semantic);
+                        if row.coverage != Coverage::Unrecorded {
+                            rows.push((row.coverage, row.paths));
+                        }
+                    }
+                }
+            }
+            rows
+        };
+        let std_boxed = vec!["std".to_owned(), "boxed".to_owned()];
+        let decided = routes_of_prefix("");
+        assert!(
+            decided.contains(&(Coverage::KnownComplete, vec![std_boxed.clone()])),
+            "control: the decided standard root publishes its spelled route: {decided:?}"
+        );
+        let undecided = routes_of_prefix("#[cfg(unknown_build_flag)] extern crate engine as std;");
+        assert!(
+            undecided
+                .iter()
+                .all(|(coverage, _)| *coverage != Coverage::KnownComplete),
+            "an undecided std root cannot certify std::boxed: {undecided:?}"
         );
     }
 

@@ -241,6 +241,7 @@ fn go_selected_inverse_for_inner(
     let mut answer = EdgeDerivationResult {
         edges: Vec::new(),
         completeness: EdgeCompleteness::Complete,
+        advisory_inactive_cfg_sites: Vec::new(),
         provenance: EdgeProvenance::Inverse,
         generation: go.inner.project().analysis_generation(),
     };
@@ -444,6 +445,7 @@ fn go_selected_inverse_in_context(
             EdgeDerivationResult {
                 edges: Vec::new(),
                 completeness: EdgeCompleteness::Complete,
+                advisory_inactive_cfg_sites: Vec::new(),
                 provenance: EdgeProvenance::Inverse,
                 generation,
             },
@@ -924,6 +926,15 @@ fn project_confirmed_references(
         if let brokk_bifrost_analysis::analyzer::resolution::fact_resolution::go_methods::GoMethodSatisfaction::Inconclusive(reason) =
             interface.outcome
         {
+            // The family's embedding clause admits every interface with any
+            // embedding for every target name. When such an interface does
+            // not itself declare the target, and no resolved embedding
+            // promoted it, the target cannot be invoked through it; an open
+            // unprovided endpoint leaves no known route to the target and
+            // must not turn an otherwise exact answer into uncertainty.
+            if !interface.has_known_target_route() {
+                continue;
+            }
             reasons.push(EdgeIncompleteReason::UsageAnalysisFailed {
                 reason_kind: "interface_method_satisfaction_inconclusive".to_owned(),
                 reason: format!("{}: {reason}", interface.name),
@@ -1113,6 +1124,7 @@ fn project_confirmed_references(
         } else {
             EdgeCompleteness::Incomplete { reasons }
         },
+        advisory_inactive_cfg_sites: Vec::new(),
         provenance: EdgeProvenance::Inverse,
         generation,
     })
@@ -1844,6 +1856,94 @@ func (*Concrete) Required(struct { X int `json:"x"` }, string) {}
             "a comparable mismatch disproves coupling: {family:?}"
         );
         drop(request);
+        let references = inverse(&analyzer, &target);
+        assert_eq!(
+            references.completeness,
+            EdgeCompleteness::Complete,
+            "{references:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#6436: a declared target must not gate when the receiver already mismatches another declared method of an unprovided embedding"
+    )]
+    fn selected_go_method_family_unprovided_embedded_interface_decides_a_known_mismatch() {
+        let (fixture, analyzer) = transitive_fixture(&[(
+            "a.go",
+            r#"package example
+
+import "net/http"
+
+type ResponseWriter interface {
+	http.ResponseWriter
+	BindWith(string)
+	Status() int
+}
+
+type Context struct{}
+func (*Context) BindWith(string) {}
+"#,
+        )]);
+        let target = target_at(&analyzer, &fixture, "a.go", "BindWith");
+        let references = inverse(&analyzer, &target);
+        assert_eq!(
+            references.completeness,
+            EdgeCompleteness::Complete,
+            "{references:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#10106: an unprovided embedded interface keeps a declared target's compatible receiver open"
+    )]
+    fn selected_go_method_family_unprovided_embedded_interface_keeps_a_compatible_receiver_open() {
+        let (fixture, analyzer) = transitive_fixture(&[(
+            "a.go",
+            r#"package example
+
+import "net/http"
+
+type ResponseWriter interface {
+	http.ResponseWriter
+	BindWith(string)
+	Status() int
+}
+
+type Context struct{}
+func (*Context) BindWith(string) {}
+func (*Context) Status() int { return 0 }
+"#,
+        )]);
+        let target = target_at(&analyzer, &fixture, "a.go", "BindWith");
+        let references = inverse(&analyzer, &target);
+        assert!(
+            matches!(references.completeness, EdgeCompleteness::Incomplete { .. }),
+            "{references:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#6436: an interface admitted only by an unprovided embedding cannot route the target and does not gate the reverse answer"
+    )]
+    fn selected_go_method_family_unprovided_embedding_only_interface_does_not_gate() {
+        let (fixture, analyzer) = transitive_fixture(&[(
+            "a.go",
+            r#"package example
+
+import "net/http"
+
+type ResponseWriter interface {
+	http.ResponseWriter
+}
+
+type Context struct{}
+func (*Context) BindWith(string) {}
+"#,
+        )]);
+        let target = target_at(&analyzer, &fixture, "a.go", "BindWith");
         let references = inverse(&analyzer, &target);
         assert_eq!(
             references.completeness,

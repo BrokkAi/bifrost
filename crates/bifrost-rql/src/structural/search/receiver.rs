@@ -102,8 +102,11 @@ pub(super) fn receiver_evidence_expansions(
                 factory,
             };
             expansions.push(PipelineExpansion {
-                value: PipelineValue::ReceiverEvidence(evidence.clone()),
-                trace: vec![(PipelineTraceValue::ReceiverEvidence(evidence), None)],
+                value: PipelineValue::ReceiverEvidence(Box::new(evidence.clone())),
+                trace: vec![(
+                    PipelineTraceValue::ReceiverEvidence(Box::new(evidence)),
+                    None,
+                )],
                 call_path_evidence: None,
                 budgeted: false,
             });
@@ -891,13 +894,13 @@ pub(super) fn receiver_analysis_expansions(
         }
         let (value, trace) = if operation == ReceiverQueryOperation::MemberTargets {
             (
-                PipelineValue::MemberTargetAnalysis(value.clone()),
-                PipelineTraceValue::MemberTargetAnalysis(value),
+                PipelineValue::MemberTargetAnalysis(Box::new(value.clone())),
+                PipelineTraceValue::MemberTargetAnalysis(Box::new(value)),
             )
         } else {
             (
-                PipelineValue::ReceiverAnalysis(value.clone()),
-                PipelineTraceValue::ReceiverAnalysis(value),
+                PipelineValue::ReceiverAnalysis(Box::new(value.clone())),
+                PipelineTraceValue::ReceiverAnalysis(Box::new(value)),
             )
         };
         expansions.push(PipelineExpansion {
@@ -1004,6 +1007,8 @@ impl<'f> MemberFormStep<'f> {
                 sites.sort();
                 sites.dedup();
                 CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,

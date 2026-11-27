@@ -488,7 +488,7 @@ pub struct DefinitionLookupOutcome {
     /// Physical sites supplied by the resolver; nominal units remain grouped.
     pub selected_sites: Vec<NavigationTarget>,
     pub inventory_evidence:
-        Option<crate::analyzer::store::resolution_operation::ReferenceInventoryCompleteness>,
+        Option<brokk_bifrost_store_api::selection::ReferenceInventoryCompleteness>,
     /// Query-local evidence; absence does not certify deterministic incompleteness.
     pub incomplete_evidence: Option<DefinitionLookupEvidence>,
     /// Explicit declarations proved by an activated semantic model.
@@ -503,12 +503,12 @@ pub struct DefinitionLookupOutcome {
 
 #[derive(Debug, Clone)]
 pub struct DefinitionLookupEvidence {
-    pub completion: crate::analyzer::resolution::ResolutionCompletion,
+    pub completion: brokk_bifrost_store_api::resolution::ResolutionCompletion,
     pub reasons: Vec<DefinitionLookupReason>,
     /// The `UnsupportedSemantic` reasons of `completion` whose minting site
     /// declared them snapshot-determined. Any other `UnsupportedSemantic` is a
     /// request-dependent or unaudited stop (#11510).
-    pub snapshot_stops: Vec<crate::analyzer::resolution::SemanticId>,
+    pub snapshot_stops: Vec<brokk_bifrost_store_api::resolution::SemanticId>,
 }
 
 #[derive(Debug, Clone)]
@@ -529,7 +529,7 @@ pub enum DefinitionLookupReason {
     /// associates evidence; determinism belongs to the typed cause, not the
     /// association. Snapshot provenance alone is not a certificate (#11510).
     QueryRead {
-        semantic: crate::analyzer::resolution::SemanticId,
+        semantic: brokk_bifrost_store_api::resolution::SemanticId,
         cause: crate::analyzer::i_analyzer::QueryReadIncomplete,
     },
 }
@@ -546,15 +546,17 @@ impl DefinitionLookupOutcome {
         use brokk_bifrost_core::hash::allocated_vec_slot_bytes;
         use brokk_bifrost_core::retention_budget::RetainedBytes;
         let completion =
-            |completion: &crate::analyzer::resolution::ResolutionCompletion| match completion {
-                crate::analyzer::resolution::ResolutionCompletion::Complete => 0,
-                crate::analyzer::resolution::ResolutionCompletion::Incomplete(reasons) => {
-                    allocation_size(
+            |completion: &brokk_bifrost_store_api::resolution::ResolutionCompletion| {
+                match completion {
+                    brokk_bifrost_store_api::resolution::ResolutionCompletion::Complete => 0,
+                    brokk_bifrost_store_api::resolution::ResolutionCompletion::Incomplete(
+                        reasons,
+                    ) => allocation_size(
                         reasons.len()
                             * std::mem::size_of::<
-                                crate::analyzer::resolution::ResolutionIncompleteReason,
+                                brokk_bifrost_store_api::resolution::ResolutionIncompleteReason,
                             >(),
-                    )
+                    ),
                 }
             };
         let Self {
@@ -609,12 +611,16 @@ impl DefinitionLookupOutcome {
                 .iter()
                 .map(|target| target.code_unit.retained_bytes())
                 .sum::<usize>()
-            + inventory_evidence.as_ref().map_or(0, |inventory| match inventory {
-                crate::analyzer::store::resolution_operation::ReferenceInventoryCompleteness::Incomplete(
+            + inventory_evidence
+                .as_ref()
+                .map_or(0, |inventory| {
+                    match inventory {
+                brokk_bifrost_store_api::selection::ReferenceInventoryCompleteness::Incomplete(
                     reasons,
                 ) => completion(reasons),
                 _ => 0,
-            })
+            }
+                })
             + evidence
             + allocated_vec_slot_bytes(modeled_definitions)
             + modeled_definitions
@@ -627,7 +633,10 @@ impl DefinitionLookupOutcome {
                 allocation_size(site.path.capacity()) + allocation_size(site.text.capacity())
             })
             + allocated_vec_slot_bytes(definitions)
-            + definitions.iter().map(RetainedBytes::retained_bytes).sum::<usize>()
+            + definitions
+                .iter()
+                .map(RetainedBytes::retained_bytes)
+                .sum::<usize>()
             + lexical
             + allocated_vec_slot_bytes(diagnostics)
             + diagnostics
@@ -695,6 +704,334 @@ impl CallEvidence {
     }
 }
 
+/// Preserve one native reason's producer attribution before identities are
+/// projected or deduplicated. The callback must return evidence for exactly the
+/// requested semantic; absence remains an operational provider stop.
+pub fn resolution_reason_incomplete_read(
+    reason: &brokk_bifrost_store_api::resolution::ResolutionIncompleteReason,
+    producer_read: impl FnOnce(
+        brokk_bifrost_store_api::resolution::SemanticId,
+    ) -> Option<crate::analyzer::i_analyzer::QueryReadIncomplete>,
+) -> crate::analyzer::i_analyzer::QueryReadIncomplete {
+    resolution_reason_read(reason, producer_read, |read| read)
+}
+
+fn resolution_reason_read<R>(
+    reason: &brokk_bifrost_store_api::resolution::ResolutionIncompleteReason,
+    producer_read: impl FnOnce(brokk_bifrost_store_api::resolution::SemanticId) -> Option<R>,
+    fallback: impl FnOnce(crate::analyzer::QueryReadIncomplete) -> R,
+) -> R {
+    use crate::analyzer::i_analyzer::QueryReadIncomplete;
+    use crate::analyzer::read_ledger::DerivationExecutionCause as Cause;
+    use brokk_bifrost_store_api::resolution::ResolutionIncompleteReason as Native;
+
+    let (label, cause, semantic) = match reason {
+        Native::Cancelled => ("cancelled", Cause::Cancelled, None),
+        Native::ReceiverBudgetExhausted(_) => {
+            ("resolution_receiver_budget_exhausted", Cause::Budget, None)
+        }
+        Native::TimeBudgetExceeded(_) => ("resolution_time_budget_exceeded", Cause::Budget, None),
+        Native::UnsupportedSemantic(semantic) => (
+            "resolution_unsupported_semantic",
+            Cause::Provider,
+            Some(*semantic),
+        ),
+        Native::ReceiverSubclassObligation(semantic) => (
+            "resolution_receiver_subclass_obligation",
+            Cause::Provider,
+            Some(*semantic),
+        ),
+        Native::CyclicPrefixDependency(semantic) => (
+            "resolution_cyclic_prefix_dependency",
+            Cause::Provider,
+            Some(*semantic),
+        ),
+        Native::OpenBoundary { semantic, .. } => {
+            ("resolution_open_boundary", Cause::Provider, Some(*semantic))
+        }
+        Native::CyclicExpansion(_) => ("resolution_cyclic_expansion", Cause::Provider, None),
+        Native::InconsistentPrecedence(semantic) => (
+            "resolution_inconsistent_precedence",
+            Cause::Provider,
+            Some(*semantic),
+        ),
+        Native::OverlayFrontierUnknown(semantic) => (
+            "resolution_overlay_frontier_unknown",
+            Cause::Provider,
+            Some(*semantic),
+        ),
+        Native::InactiveCfgTarget(semantic) => (
+            "resolution_inactive_cfg_target",
+            Cause::Provider,
+            Some(*semantic),
+        ),
+        Native::StoredGap { semantic, origin } => {
+            if let Some(read) = producer_read(*semantic) {
+                return read;
+            }
+            // A persisted gap's typed origin is classified by the closed
+            // determinism function, never by its label.
+            return fallback(QueryReadIncomplete::GapOrigin(*origin));
+        }
+        Native::Unclassified(semantic) => {
+            ("resolution_unclassified", Cause::Provider, Some(*semantic))
+        }
+        Native::UnmountedFile { .. } => ("resolution_unmounted_file", Cause::Provider, None),
+    };
+    if let Some(semantic) = semantic
+        && let Some(read) = producer_read(semantic)
+    {
+        return read;
+    }
+    fallback(QueryReadIncomplete::ProofStopped {
+        reason: label,
+        cause: Some(cause),
+    })
+}
+
+/// Required assembly state for one call scan, never a cross-request cache.
+/// Canonical observations survive recomputation; output handles own their charge.
+#[doc(hidden)]
+pub struct CallReadPool<'a> {
+    budget: &'a brokk_bifrost_core::retention_budget::RetentionBudget,
+    producers: crate::hash::HashMap<
+        brokk_bifrost_store_api::resolution::SemanticId,
+        Option<super::call_relations::CallRelationRead>,
+    >,
+    fallbacks: crate::hash::HashMap<
+        brokk_bifrost_store_api::resolution::ResolutionIncompleteReason,
+        super::call_relations::CallRelationRead,
+    >,
+    index_charge: brokk_bifrost_core::retention_budget::AllocationCharge,
+    index_bytes: usize,
+}
+impl<'a> CallReadPool<'a> {
+    pub fn new(budget: &'a brokk_bifrost_core::retention_budget::RetentionBudget) -> Self {
+        Self {
+            budget,
+            producers: Default::default(),
+            fallbacks: Default::default(),
+            index_charge: Default::default(),
+            index_bytes: 0,
+        }
+    }
+    pub fn contains_producer(
+        &self,
+        semantic: brokk_bifrost_store_api::resolution::SemanticId,
+    ) -> bool {
+        self.producers.contains_key(&semantic)
+    }
+    pub fn record_producer(
+        &mut self,
+        semantic: brokk_bifrost_store_api::resolution::SemanticId,
+        read: Option<QueryReadIncomplete>,
+    ) {
+        if self.contains_producer(semantic) {
+            return;
+        }
+        self.producers.insert(
+            semantic,
+            read.map(|read| super::call_relations::CallRelationRead::new(read, self.budget)),
+        );
+        self.charge_index();
+    }
+    fn charge_index(&mut self) {
+        use brokk_bifrost_core::{
+            hash::allocated_table_slot_bytes, retention_budget::AllocationCharge,
+        };
+        let bytes = allocated_table_slot_bytes::<(
+            brokk_bifrost_store_api::resolution::SemanticId,
+            Option<super::call_relations::CallRelationRead>,
+        )>(self.producers.capacity())
+        .saturating_add(allocated_table_slot_bytes::<(
+            brokk_bifrost_store_api::resolution::ResolutionIncompleteReason,
+            super::call_relations::CallRelationRead,
+        )>(self.fallbacks.capacity()));
+        if bytes != self.index_bytes {
+            // The table has already resized; its old charge is no longer live.
+            // Release it before reclamation for the replacement can evict entries.
+            drop(std::mem::take(&mut self.index_charge));
+            self.index_charge = AllocationCharge::acquire_required_with_control(self.budget, bytes);
+            self.index_bytes = bytes;
+        }
+    }
+    pub fn completion_reads(
+        &mut self,
+        completion: &brokk_bifrost_store_api::resolution::ResolutionCompletion,
+    ) -> Vec<super::call_relations::CallRelationRead> {
+        let brokk_bifrost_store_api::resolution::ResolutionCompletion::Incomplete(reasons) =
+            completion
+        else {
+            return Vec::new();
+        };
+        let reads = reasons
+            .iter()
+            .map(|reason| {
+                resolution_reason_read(
+                    reason,
+                    |semantic| self.producers.get(&semantic).and_then(Clone::clone),
+                    |read| {
+                        self.fallbacks
+                            .entry(*reason)
+                            .or_insert_with(|| {
+                                super::call_relations::CallRelationRead::new(read, self.budget)
+                            })
+                            .clone()
+                    },
+                )
+            })
+            .collect();
+        self.charge_index();
+        reads
+    }
+}
+
+/// Preserve every raw reason through the shared classifier.
+pub fn resolution_completion_incomplete_reads(
+    completion: &brokk_bifrost_store_api::resolution::ResolutionCompletion,
+    mut producer_read: impl FnMut(
+        brokk_bifrost_store_api::resolution::SemanticId,
+    ) -> Option<QueryReadIncomplete>,
+) -> Vec<QueryReadIncomplete> {
+    let brokk_bifrost_store_api::resolution::ResolutionCompletion::Incomplete(reasons) = completion
+    else {
+        return Vec::new();
+    };
+    reasons
+        .iter()
+        .map(|reason| resolution_reason_incomplete_read(reason, &mut producer_read))
+        .collect()
+}
+
+#[cfg(test)]
+mod call_read_sharing_tests {
+    use super::*;
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: replacing a call-read index charge evicted warm entries that still fit"
+    )]
+    fn growing_call_read_index_keeps_fitting_warm_entries() {
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+        use brokk_bifrost_store_api::resolution::SemanticId;
+
+        // Measure the real owner charges rather than pin allocator/table sizes.
+        let probe = RetentionBudget::for_test_capacity(1024 * 1024);
+        let warm = probe.region::<u64, u64>("warm", None);
+        drop(warm.insert(1, 2));
+        probe.run_pending_tasks();
+        let warm_bytes = probe.accounted_bytes();
+        let mut measured = CallReadPool::new(&probe);
+        for key in ["one", "two", "three", "four"] {
+            measured.record_producer(SemanticId::for_test(key), None);
+        }
+        let index_bytes = measured.index_charge.bytes();
+        assert!(warm_bytes > 0 && index_bytes > 0);
+
+        let owner = RetentionBudget::for_test_capacity(warm_bytes + index_bytes);
+        let warm = owner.region::<u64, u64>("warm", None);
+        drop(warm.insert(1, 2));
+        owner.run_pending_tasks();
+        let mut pool = CallReadPool::new(&owner);
+        for key in ["one", "two", "three"] {
+            pool.record_producer(SemanticId::for_test(key), None);
+        }
+        let old_capacity = pool.producers.capacity();
+        pool.record_producer(SemanticId::for_test("four"), None);
+        assert!(pool.producers.capacity() > old_capacity);
+        owner.run_pending_tasks();
+        assert_eq!(pool.index_charge.bytes(), index_bytes);
+        assert!(
+            warm.get(&1).is_some(),
+            "the resized index and warm entry fit"
+        );
+        assert_eq!(warm.stats().evictions, 0);
+        assert_eq!(owner.accounted_bytes(), warm_bytes + index_bytes);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: inheriting diagnostics deep-cloned source evidence and lost its retained charge"
+    )]
+    fn shared_call_reads_keep_one_charged_backing_until_the_last_handle() {
+        use crate::analyzer::{
+            resolution::{ResolutionCompletion, ResolutionIncompleteReason, SemanticId},
+            usages::call_relations::{CallRelationDiagnostic, CallRelationDiagnosticPayload},
+        };
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+        let owner = RetentionBudget::new(1024 * 1024);
+        let semantic = SemanticId::for_test("shared source spelling");
+        let text =
+            serde_json::json!({"lowering":{"site":{"spelling":"x".repeat(3999)}}}).to_string();
+        let completion =
+            ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(
+                semantic,
+            )]);
+        let mut pool = CallReadPool::new(&owner);
+        pool.record_producer(
+            semantic,
+            Some(QueryReadIncomplete::SemanticEvidenceUnavailable(
+                text.clone().into(),
+            )),
+        );
+        let reads = pool.completion_reads(&completion);
+        let observation = reads[0].observation();
+        let diagnostic = CallRelationDiagnostic::analysis_failed(
+            CallRelationDiagnosticPayload::Failure {
+                reason: crate::analyzer::usages::call_relations::CallRelationFailure::Unavailable,
+            },
+            "caller".into(),
+            "native_call_resolution_incomplete".into(),
+        )
+        .with_incomplete_reads(reads);
+        let charged = owner.accounted_bytes();
+        assert!(charged > text.len() as u64);
+        let copies = vec![diagnostic.clone(); 64];
+        assert_eq!(owner.accounted_bytes(), charged);
+        let original = diagnostic.incomplete_reads[0].as_ref();
+        for copy in &copies {
+            assert_eq!(copy.incomplete_reads[0].observation(), observation);
+            assert!(std::ptr::eq(copy.incomplete_reads[0].as_ref(), original));
+        }
+        pool.record_producer(
+            semantic,
+            Some(QueryReadIncomplete::SemanticEvidenceUnavailable(
+                text.into(),
+            )),
+        );
+        assert_eq!(
+            pool.completion_reads(&completion)[0].observation(),
+            observation,
+            "recomputation must reuse the canonical observation"
+        );
+        assert_eq!(owner.accounted_bytes(), charged);
+        assert_eq!(
+            format!("{:?}", diagnostic.incomplete_reads[0]),
+            format!("{original:?}"),
+            "identity and accounting must never enter Debug"
+        );
+        {
+            let distinct = diagnostic
+                .clone()
+                .with_read_causes(vec![original.clone()], &owner);
+            let mut repeated = vec![diagnostic.clone(), distinct, diagnostic.clone()];
+            CallRelationDiagnostic::deduplicate(&mut repeated);
+            assert_eq!(
+                repeated.len(),
+                2,
+                "early dedup must retain distinct equal-text observations"
+            );
+        }
+        assert_eq!(owner.accounted_bytes(), charged);
+        drop(pool);
+        drop(copies);
+        let last = diagnostic.incomplete_reads[0].clone();
+        drop(diagnostic);
+        assert!(owner.accounted_bytes() > 0);
+        drop(last);
+        assert_eq!(owner.accounted_bytes(), 0);
+    }
+}
+
 impl DefinitionLookupEvidence {
     /// Classify each gap at the typed resolver boundary. Consumers transport
     /// these stops without interpreting a diagnostic code or message.
@@ -703,9 +1040,9 @@ impl DefinitionLookupEvidence {
     ) -> impl Iterator<Item = crate::analyzer::i_analyzer::QueryReadIncomplete> + '_ {
         use crate::analyzer::i_analyzer::{DETERMINISTIC_PROOF_STOP_LABELS, QueryReadIncomplete};
         use crate::analyzer::read_ledger::DerivationExecutionCause as Cause;
-        use crate::analyzer::resolution::{
-            ResolutionCompletion, ResolutionIncompleteReason as Native,
-        };
+
+        use brokk_bifrost_store_api::resolution::ResolutionCompletion;
+        use brokk_bifrost_store_api::resolution::ResolutionIncompleteReason as Native;
         let native = match &self.completion {
             ResolutionCompletion::Complete => None,
             ResolutionCompletion::Incomplete(reasons) => Some(reasons),
@@ -714,60 +1051,31 @@ impl DefinitionLookupEvidence {
             .into_iter()
             .flat_map(|reasons| reasons.iter())
             .map(|reason| {
-                let (label, cause) = match reason {
-                    Native::Cancelled => ("cancelled", Cause::Cancelled),
-                    Native::ReceiverBudgetExhausted(_) => {
-                        ("resolution_receiver_budget_exhausted", Cause::Budget)
-                    }
-                    Native::TimeBudgetExceeded(_) => {
-                        ("resolution_time_budget_exceeded", Cause::Budget)
-                    }
+                // Preserve the definition boundary's existing certificate
+                // policy while sharing native cause classification with calls.
+                let certificate = match reason {
                     Native::UnsupportedSemantic(semantic)
-                    | Native::ReceiverSubclassObligation(semantic) => {
+                    | Native::ReceiverSubclassObligation(semantic)
+                    | Native::StoredGap { semantic, .. } => {
                         // One certificate covers exactly its own gap. A mixed
                         // completion retains every other uncertified stop.
-                        if let Some(certificate) =
-                            self.reasons.iter().find_map(|reason| match reason {
-                                DefinitionLookupReason::QueryRead {
-                                    semantic: candidate,
-                                    cause,
-                                } if candidate == semantic
-                                    && matches!(cause.base_cause(),
-                                    QueryReadIncomplete::ProofStopped { reason, cause: None }
-                                    if DETERMINISTIC_PROOF_STOP_LABELS.contains(reason)) =>
-                                {
-                                    Some(cause)
-                                }
-                                _ => None,
-                            })
-                        {
-                            return certificate.clone();
-                        }
-                        let label = if matches!(reason, Native::UnsupportedSemantic(_)) {
-                            "resolution_unsupported_semantic"
-                        } else {
-                            "resolution_receiver_subclass_obligation"
-                        };
-                        (label, Cause::Provider)
+                        self.reasons.iter().find_map(|reason| match reason {
+                            DefinitionLookupReason::QueryRead {
+                                semantic: candidate,
+                                cause,
+                            } if candidate == semantic
+                                && matches!(cause.base_cause(),
+                                QueryReadIncomplete::ProofStopped { reason, cause: None }
+                                if DETERMINISTIC_PROOF_STOP_LABELS.contains(reason)) =>
+                            {
+                                Some(cause)
+                            }
+                            _ => None,
+                        })
                     }
-                    Native::CyclicPrefixDependency(_) => {
-                        ("resolution_cyclic_prefix_dependency", Cause::Provider)
-                    }
-                    Native::OpenBoundary { .. } => ("resolution_open_boundary", Cause::Provider),
-                    Native::CyclicExpansion(_) => ("resolution_cyclic_expansion", Cause::Provider),
-                    Native::InconsistentPrecedence(_) => {
-                        ("resolution_inconsistent_precedence", Cause::Provider)
-                    }
-                    Native::OverlayFrontierUnknown(_) => {
-                        ("resolution_overlay_frontier_unknown", Cause::Provider)
-                    }
-                    Native::Unclassified(_) => ("resolution_unclassified", Cause::Provider),
-                    Native::UnmountedFile { .. } => ("resolution_unmounted_file", Cause::Provider),
+                    _ => None,
                 };
-                QueryReadIncomplete::ProofStopped {
-                    reason: label,
-                    cause: Some(cause),
-                }
+                resolution_reason_incomplete_read(reason, |_| certificate.cloned())
             })
             .chain(self.reasons.iter().map(|reason| {
                 let (label, cause) = match reason {
@@ -869,7 +1177,7 @@ impl DefinitionLookupOutcome {
     pub fn add_incomplete_reason(&mut self, reason: DefinitionLookupReason) {
         self.incomplete_evidence
             .get_or_insert_with(|| DefinitionLookupEvidence {
-                completion: crate::analyzer::resolution::ResolutionCompletion::Complete,
+                completion: brokk_bifrost_store_api::resolution::ResolutionCompletion::Complete,
                 reasons: Vec::new(),
                 snapshot_stops: Vec::new(),
             })
@@ -1826,7 +2134,7 @@ pub enum CallApplicationKind {
 #[derive(Debug, Clone)]
 #[doc(hidden)]
 pub struct NativeResolutionCompletion {
-    pub completion: crate::analyzer::resolution::ResolutionCompletion,
+    pub completion: brokk_bifrost_store_api::resolution::ResolutionCompletion,
     pub identities: crate::analyzer::resolution::selected_context::SelectedContextIdentities,
 }
 
@@ -2368,9 +2676,9 @@ pub fn rust_closed_world_for_diagnostic_kind(kind: &str) -> Option<RustClosedWor
         // lifetime binder the route named, which is what `Adjudicated` means,
         // and the binder is never a CodeUnit in any language.
         | LOCAL_VARIABLE_REFERENCE_DIAGNOSTIC_KIND
-        // `rust::native_points::claim_external_route_head` emits it for a path
-        // head the crate rows bind to a workspace crate's root: the resolver
-        // named what the head binds, and a crate root is never a CodeUnit.
+        // `rust::native_points` projects it for a path head the selected
+        // resolver classified as a workspace crate's root: the resolver named
+        // what the head binds, and a crate root is never a CodeUnit.
         | RUST_WORKSPACE_CRATE_NAMESPACE_DIAGNOSTIC_KIND => Some(RustClosedWorld::Adjudicated),
         RUST_NO_INDEXED_DEFINITION_DIAGNOSTIC_KIND | RUST_NO_TYPED_PROJECTION_DIAGNOSTIC_KIND => {
             Some(RustClosedWorld::SelectionComplete)
@@ -2672,7 +2980,7 @@ pub trait DefinitionBatchResolver<'a> {
     /// Frame dependent reads with the selected operation this resolver retains.
     fn enter_dependent_read_frame(
         &self,
-    ) -> crate::analyzer::store::Result<Option<OperationReadFrame<'_>>> {
+    ) -> brokk_bifrost_store_api::error::Result<Option<OperationReadFrame<'_>>> {
         Ok(None)
     }
 
@@ -2683,7 +2991,7 @@ pub trait DefinitionBatchResolver<'a> {
     fn with_dependent_dispatch(
         &mut self,
         continuation: &mut DependentDispatchContinuation<'_>,
-    ) -> crate::analyzer::store::Result<()> {
+    ) -> brokk_bifrost_store_api::error::Result<()> {
         let frame = self.enter_dependent_read_frame()?;
         continuation(frame, &mut independent_external_class_call_identity);
         Ok(())
@@ -3070,6 +3378,18 @@ pub fn resolve_definition_batch_with_source(
     resolve_definition_batch_with_source_tree(analyzer, requests, file, source, None)
 }
 
+/// [`resolve_definition_batch_with_source`] that stops when `cancellation`
+/// fires, reporting the unanswered requests as cancelled.
+pub fn resolve_definition_batch_with_source_within(
+    analyzer: &dyn IAnalyzer,
+    requests: Vec<DefinitionLookupRequest>,
+    file: ProjectFile,
+    source: Arc<str>,
+    cancellation: &CancellationToken,
+) -> Vec<DefinitionLookupOutcome> {
+    resolve_source_batch(analyzer, requests, file, source, None, Some(cancellation))
+}
+
 /// Resolve declarations using an already parsed requesting file when available.
 /// The supplied tree must describe `source` exactly.
 pub fn resolve_definition_batch_with_source_tree(
@@ -3078,6 +3398,17 @@ pub fn resolve_definition_batch_with_source_tree(
     file: ProjectFile,
     source: Arc<str>,
     primary_tree: Option<Tree>,
+) -> Vec<DefinitionLookupOutcome> {
+    resolve_source_batch(analyzer, requests, file, source, primary_tree, None)
+}
+
+fn resolve_source_batch(
+    analyzer: &dyn IAnalyzer,
+    requests: Vec<DefinitionLookupRequest>,
+    file: ProjectFile,
+    source: Arc<str>,
+    primary_tree: Option<Tree>,
+    cancellation: Option<&CancellationToken>,
 ) -> Vec<DefinitionLookupOutcome> {
     // Recorded per analyzer instance through the test-hook counter on
     // `analyzer` itself, rather than a process-wide static: a static here was
@@ -3094,7 +3425,7 @@ pub fn resolve_definition_batch_with_source_tree(
     let mut context =
         definition_batch_context_with_source(analyzer, scope.token(), file.clone(), source);
     context.primary_source_tree = primary_tree.map(|tree| (file, tree));
-    resolve_definition_requests(analyzer, token, &mut context, requests, None, None)
+    resolve_definition_requests(analyzer, token, &mut context, requests, cancellation, None)
 }
 
 fn definition_batch_context_with_source<'a, 'token>(
@@ -3574,10 +3905,32 @@ pub fn resolve_definition_batch_with_source_and_cancellation(
     source: Arc<str>,
     cancellation: &CancellationToken,
 ) -> Vec<DefinitionLookupOutcome> {
+    resolve_definition_batch_with_source_tree_and_cancellation(
+        analyzer,
+        requests,
+        file,
+        source,
+        None,
+        cancellation,
+    )
+}
+
+/// Resolve declarations with an already parsed requesting file, observing
+/// `cancellation`. The supplied tree must describe `source` exactly.
+pub fn resolve_definition_batch_with_source_tree_and_cancellation(
+    analyzer: &dyn IAnalyzer,
+    requests: Vec<DefinitionLookupRequest>,
+    file: ProjectFile,
+    source: Arc<str>,
+    primary_tree: Option<Tree>,
+    cancellation: &CancellationToken,
+) -> Vec<DefinitionLookupOutcome> {
     let scope = AnalyzerQueryScope::new(analyzer);
     let token = scope.token();
     let scope = AnalyzerQueryScope::new(analyzer);
-    let mut context = definition_batch_context_with_source(analyzer, scope.token(), file, source);
+    let mut context =
+        definition_batch_context_with_source(analyzer, scope.token(), file.clone(), source);
+    context.primary_source_tree = primary_tree.map(|tree| (file, tree));
     resolve_definition_requests(
         analyzer,
         token,
@@ -3672,13 +4025,22 @@ impl<'a> ScalarCallTargetSession<'a> {
     pub(crate) fn with_dependent_dispatch(
         &mut self,
         continuation: &mut DependentDispatchContinuation<'_>,
-    ) -> crate::analyzer::store::Result<()> {
+    ) -> brokk_bifrost_store_api::error::Result<()> {
         match self.resolver.as_deref_mut() {
             Some(resolver) => resolver.with_dependent_dispatch(continuation),
             None => {
                 continuation(None, &mut independent_external_class_call_identity);
                 Ok(())
             }
+        }
+    }
+
+    pub(crate) fn enter_dependent_read_frame(
+        &self,
+    ) -> brokk_bifrost_store_api::error::Result<Option<OperationReadFrame<'_>>> {
+        match self.resolver.as_deref() {
+            Some(resolver) => resolver.enter_dependent_read_frame(),
+            None => Ok(None),
         }
     }
 
@@ -4717,7 +5079,7 @@ pub fn resolve_one_with_evidence<'a>(
         }
     }
 
-    let refuse = |error: crate::analyzer::store::StoreError| {
+    let refuse = |error: brokk_bifrost_store_api::error::StoreError| {
         crate::analyzer::i_analyzer::join_execution_dependence(analyzer);
         diagnostic_outcome(
             DefinitionLookupStatus::Unavailable,
@@ -5599,9 +5961,9 @@ mod tests {
         use super::{DefinitionLookupEvidence, DefinitionLookupReason};
         use crate::analyzer::i_analyzer::QueryReadIncomplete;
         use crate::analyzer::read_ledger::DerivationExecutionCause as Cause;
-        use crate::analyzer::resolution::{
-            ResolutionCompletion, ResolutionIncompleteReason as Native, SemanticId,
-        };
+        use brokk_bifrost_store_api::resolution::ResolutionCompletion;
+        use brokk_bifrost_store_api::resolution::ResolutionIncompleteReason as Native;
+        use brokk_bifrost_store_api::resolution::SemanticId;
         let first = SemanticId::for_test("certified origin");
         let second = SemanticId::for_test("uncertified sibling");
         let certificate = |semantic, reason| DefinitionLookupReason::QueryRead {
@@ -5636,6 +5998,51 @@ mod tests {
         evidence.completion =
             ResolutionCompletion::incomplete([Native::ReceiverBudgetExhausted(first)]);
         assert_eq!(evidence.execution_cause(), Some(Cause::Budget));
+    }
+
+    #[test]
+    #[hardwon("#14199: projecting native reasons lost their individual read causes")]
+    fn native_read_attribution_stays_with_its_own_reason() {
+        use crate::analyzer::read_ledger::DerivationExecutionCause as Cause;
+        use brokk_bifrost_store_api::resolution::ResolutionIncompleteReason as Native;
+        use brokk_bifrost_store_api::resolution::SemanticId;
+
+        let certified = SemanticId::for_test("certified call reason");
+        let sibling = SemanticId::for_test("uncertified call reason");
+        let content = QueryReadIncomplete::SemanticEvidenceGap("audited selected inputs".into());
+        let reads = [
+            Native::UnsupportedSemantic(certified),
+            Native::UnsupportedSemantic(sibling),
+        ]
+        .iter()
+        .map(|reason| {
+            resolution_reason_incomplete_read(reason, |semantic| {
+                (semantic == certified).then(|| content.clone())
+            })
+        })
+        .collect::<Vec<_>>();
+        assert_eq!(reads[0], content);
+        assert_eq!(reads[1].execution_cause(), Some(Cause::Provider));
+
+        for (reason, expected) in [
+            (Native::Cancelled, Cause::Cancelled),
+            (Native::ReceiverBudgetExhausted(certified), Cause::Budget),
+            (Native::TimeBudgetExceeded(certified), Cause::Budget),
+        ] {
+            let read = resolution_reason_incomplete_read(&reason, |_| {
+                panic!("an operational stop does not ask for a semantic certificate")
+            });
+            assert_eq!(read.execution_cause(), Some(expected));
+        }
+
+        let read =
+            resolution_reason_incomplete_read(&Native::UnsupportedSemantic(certified), |_| {
+                Some(QueryReadIncomplete::ProofStopped {
+                    reason: "not_a_registered_certificate",
+                    cause: None,
+                })
+            });
+        assert_eq!(read.execution_cause(), Some(Cause::Provider));
     }
 
     use super::*;
@@ -5885,13 +6292,13 @@ pub fn assert_prepared_dispatch_recovers_from_frame_entry_error(
         }
         fn enter_dependent_read_frame(
             &self,
-        ) -> crate::analyzer::store::Result<Option<OperationReadFrame<'_>>> {
+        ) -> brokk_bifrost_store_api::error::Result<Option<OperationReadFrame<'_>>> {
             assert!(
                 self.tree_seen.get(),
                 "the actual parser tree must precede the fault"
             );
             if self.fail.get() {
-                return Err(crate::analyzer::store::StoreError::new(FAULT));
+                return Err(brokk_bifrost_store_api::error::StoreError::new(FAULT));
             }
             let frame = self.real.enter_dependent_read_frame()?;
             self.frame_seen.set(frame.is_some());
@@ -6041,7 +6448,7 @@ pub fn assert_prepared_dispatch_recovers_from_frame_entry_error(
 #[doc(hidden)]
 pub mod test_support;
 
-pub use crate::analyzer::resolution::diagnostic_kinds::GO_LITERAL_OWNER_UNRESOLVED_DIAGNOSTIC_KIND;
+pub use brokk_bifrost_store_api::diagnostic_kinds::GO_LITERAL_OWNER_UNRESOLVED_DIAGNOSTIC_KIND;
 
 #[cfg(test)]
 mod tree_memo_input_tests {
@@ -6113,16 +6520,16 @@ mod native_point_identity {
         diagnostics
     );
     impl NativePointRegistryIndependent
-        for crate::analyzer::store::resolution_operation::ReferenceInventoryCompleteness
+        for brokk_bifrost_store_api::selection::ReferenceInventoryCompleteness
     {
         fn registry_independent(&self) -> bool {
-            use crate::analyzer::store::resolution_operation::ReferenceInventoryCompleteness;
+            use brokk_bifrost_store_api::selection::ReferenceInventoryCompleteness;
             match self {
                 ReferenceInventoryCompleteness::Certified
                 | ReferenceInventoryCompleteness::Unavailable => true,
                 ReferenceInventoryCompleteness::Incomplete(completion) => matches!(
                     completion,
-                    crate::analyzer::resolution::ResolutionCompletion::Complete
+                    brokk_bifrost_store_api::resolution::ResolutionCompletion::Complete
                 ),
             }
         }
@@ -6132,7 +6539,7 @@ mod native_point_identity {
             // Native reasons can carry identities owned by one selected operation.
             matches!(
                 self.completion,
-                crate::analyzer::resolution::ResolutionCompletion::Complete
+                brokk_bifrost_store_api::resolution::ResolutionCompletion::Complete
             )
         }
     }

@@ -1,10 +1,11 @@
 use crate::analyzer::common::display_identifier_for_target;
-use crate::analyzer::store::StoreError;
+use crate::analyzer::semantic_model::ActiveSemanticModelSnapshot;
 use crate::analyzer::usages::FuzzyResult;
+use crate::analyzer::usages::call_conversion::{ConversionUnknown, LocalAssignmentProverResult};
 use crate::analyzer::{
     CloneSmell, CloneSmellWeights, CodeBaseMetrics, CodeUnit, CodeUnitType, CommentDensityStats,
     DeclarationInfo, ExceptionHandlingAnalysis, ExceptionSmellWeights, ImportAnalysisProvider,
-    ParseError, Project, ProjectFile, SearchSymbolCandidate, SemanticDiagnosticReport,
+    ParseError, Project, ProjectFile, Range, SearchSymbolCandidate, SemanticDiagnosticReport,
     TestAssertionAnalysis, TestAssertionSmell, TestAssertionWeights, TestDetectionProvider,
     TypeAliasProvider, TypeHierarchyProvider, metrics_from_declarations,
 };
@@ -16,6 +17,8 @@ pub(crate) use brokk_bifrost_core::analyzer::code_unit_index::default_parent_fq_
 use brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing;
 pub use brokk_bifrost_core::analyzer::query_batch::QueryBatch;
 pub use brokk_bifrost_core::analyzer::query_token::{QueryScope, QueryToken};
+use brokk_bifrost_jvm::java::structural::JavaCallResultUse;
+use brokk_bifrost_store_api::error::StoreError;
 use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use std::any::Any;
 use std::cmp::Ordering;
@@ -62,6 +65,41 @@ pub struct PersistedImportGraphRefresh {
     pub recomputed_imports: usize,
     pub recomputed_edges: usize,
 }
+
+/// What one refresh attempt consumed, and whether it left a durable graph for the current
+/// workspace identity. The work is charged either way: a refresh that lost every publish
+/// race still resolved files and edges.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct PersistedImportGraphRefreshOutcome {
+    pub work: PersistedImportGraphRefresh,
+    /// `false` means this analyzer cannot prove a complete persistent update.
+    pub durable: bool,
+    /// Set when the plan's stale files did not fit the file allowance. The refused
+    /// attempt resolved nothing, so `work` holds only what an earlier attempt
+    /// consumed.
+    pub refused: Option<PersistedImportGraphRefusal>,
+    /// The store failure that ended the refresh after `work` was consumed. The caller
+    /// charges the work and then reports the failure.
+    pub error: Option<StoreError>,
+}
+
+/// A refresh refused for its file allowance: the stale files its plan needed,
+/// measured against the stored graph `base`, its (content, resolver) identity
+/// or `None` when no graph was stored. While the stored base is unchanged, a
+/// caller with a smaller allowance need not ask again; another publication
+/// changes the base and with it the need.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersistedImportGraphRefusal {
+    pub files: usize,
+    pub base: PersistedImportGraphBase,
+}
+
+/// A stored import graph's (content, resolver) identity, or `None` when no
+/// graph is stored.
+#[doc(hidden)]
+pub type PersistedImportGraphBase = Option<([u8; 32], [u8; 32])>;
 
 /// One indexed adjacency read from the persistent workspace import graph.
 #[doc(hidden)]
@@ -293,6 +331,12 @@ macro_rules! forward_query_read_ledger {
             $crate::analyzer::IAnalyzer::selected_workspace_snapshots_for_reads(&self.inner)
         }
 
+        fn request_workspace_snapshots_for_reads(
+            &self,
+        ) -> Option<std::sync::Arc<$crate::analyzer::store::WorkspaceSnapshots>> {
+            $crate::analyzer::IAnalyzer::request_workspace_snapshots_for_reads(&self.inner)
+        }
+
         #[cfg(any(test, feature = "test-support"))]
         fn selected_receiver_proofs_after_transfer_batch_for_test(
             &self,
@@ -324,6 +368,10 @@ macro_rules! forward_query_read_ledger {
                 question,
                 cancellation,
             )
+        }
+
+        fn request_memo_owner_id(&self) -> u64 {
+            $crate::analyzer::IAnalyzer::request_memo_owner_id(&self.inner)
         }
 
         fn read_ledger_attached(&self) -> bool {
@@ -863,8 +911,8 @@ fn compile_search_pattern(normalized: &str) -> Option<(String, Regex)> {
 }
 
 pub use brokk_bifrost_core::analyzer::query_read_incomplete::{
-    AttributedQueryReadIncomplete, DETERMINISTIC_PROOF_STOP_LABELS, LookupOutcome,
-    QueryLookupProvenance, QueryReadIncomplete, SELECTED_PATTERN_ALIAS_LIMIT_REASON,
+    AttributedQueryReadIncomplete, CERTIFIED_GAP_ORIGIN_STOP, DETERMINISTIC_PROOF_STOP_LABELS,
+    LookupOutcome, QueryLookupProvenance, QueryReadIncomplete, SELECTED_PATTERN_ALIAS_LIMIT_REASON,
 };
 
 /// Own a lookup's read completion, including identity probes and memo replay.
@@ -1067,6 +1115,17 @@ impl Drop for ProductEntryGuard {
     }
 }
 
+pub(crate) fn in_quiet_read_verification() -> bool {
+    current_query_context().is_some_and(|context| context.quiet_verification)
+}
+
+pub(crate) fn next_request_memo_owner_id() -> u64 {
+    static NEXT_OWNER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT_OWNER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    assert_ne!(id, 0, "request memo owner identity exhausted");
+    id
+}
+
 /// Returns the scoped outer request; never creates a request.
 pub fn current_outer_request() -> Option<Arc<OuterRequest>> {
     current_query_context().map(|context| Arc::clone(&context.outer_request))
@@ -1085,8 +1144,11 @@ pub enum RequestWorkspaceSelectionError {
 /// Retaining the source prevents its address from being reused in the request.
 #[derive(Debug)]
 struct RequestWorkspaceSelection {
-    owner: Arc<arc_swap::ArcSwap<crate::analyzer::store::WorkspaceSnapshots>>,
-    snapshots: Arc<crate::analyzer::store::WorkspaceSnapshots>,
+    owner: Arc<arc_swap::ArcSwap<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>>,
+    snapshots: Arc<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>,
+    /// Holds the selected revisions against cache collection for the whole
+    /// request, and is released when the request's state drops (#13570).
+    _pin: Option<crate::analyzer::store::RevisionPin>,
 }
 
 // This private owner is the single production binding extractor. Readers use
@@ -1094,7 +1156,7 @@ struct RequestWorkspaceSelection {
 impl brokk_bifrost_core::analyzer::outer_request::WorkspaceEntryBinding
     for RequestWorkspaceSelection
 {
-    type Binding = Arc<crate::analyzer::store::WorkspaceSnapshots>;
+    type Binding = Arc<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>;
 
     fn binding(&self) -> &Self::Binding {
         &self.snapshots
@@ -1104,8 +1166,11 @@ impl brokk_bifrost_core::analyzer::outer_request::WorkspaceEntryBinding
 /// Read the eagerly bound request selection, including on transported workers.
 /// No request or binding is a design error; never manufacture a replacement.
 pub(crate) fn request_workspace_snapshots(
-    source: &Arc<arc_swap::ArcSwap<crate::analyzer::store::WorkspaceSnapshots>>,
-) -> Result<Arc<crate::analyzer::store::WorkspaceSnapshots>, RequestWorkspaceSelectionError> {
+    source: &Arc<arc_swap::ArcSwap<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>>,
+) -> Result<
+    Arc<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>,
+    RequestWorkspaceSelectionError,
+> {
     let request = current_outer_request();
     debug_assert!(request.is_some(), "selected read has no query context");
     let request = request.ok_or(RequestWorkspaceSelectionError::MissingRequest)?;
@@ -1136,6 +1201,15 @@ pub fn refuse_request_row_read_reuse() {
     );
     let contexts: Vec<_> = current_query_contexts().collect();
     for_each_unshadowed_active_ledger(&contexts, |ledger| ledger.refuse_read_reuse());
+}
+
+/// Whether `reason` describes an input the current outer request pinned
+/// ([`OuterRequest::pin_read_incompleteness`]). Such a reason is execution
+/// dependent for every later request, but it is not a transient failure of
+/// the request that pinned it.
+pub fn current_request_pins_read_incompleteness(reason: &QueryReadIncomplete) -> bool {
+    current_outer_request()
+        .is_some_and(|request| request.pins_read_incompleteness(reason.base_cause()))
 }
 
 /// Record that the current request read an input it pinned but a later request
@@ -1223,6 +1297,7 @@ pub struct AnalyzerQueryContext {
     request_cache_domain: Option<Arc<RequestCacheDomain>>,
     retained_fill_domain: Arc<std::sync::OnceLock<Arc<RequestCacheDomain>>>,
     fill_local_memos: Option<FillLocalMemos>,
+    quiet_verification: bool,
     completion: Mutex<QueryCompletion>,
     /// Keyed by the base interpretation's durable key, a value: handle
     /// equality is allocation identity, and a selected alternate's base
@@ -1235,15 +1310,16 @@ pub struct AnalyzerQueryContext {
     >,
     pub(crate) ownership_files: Mutex<
         std::collections::HashMap<
-            crate::analyzer::semantic::SemanticArtifactMaterializationId,
+            crate::analyzer::semantic::service::OwnershipFileMemoKey,
             Arc<crate::analyzer::semantic::service::OwnershipFileSlot>,
         >,
     >,
-    // The key's interpretation names the acquiring authority, so ownership
-    // and executable entries for one base retain their independent receipts.
+    // The key's interpretation names the acquiring authority and its model view
+    // scopes entries to the effective semantic-model snapshot and overlay, so
+    // ownership and executable entries retain independent per-view receipts.
     pub(crate) ownership_procedures: Mutex<
         std::collections::HashMap<
-            crate::analyzer::semantic::DurableProcedureKey,
+            crate::analyzer::semantic::service::OwnershipProcedureMemoKey,
             crate::analyzer::semantic::service::QueryOwnershipProcedure,
         >,
     >,
@@ -1359,6 +1435,28 @@ pub struct PolicyCompletionOwner {
     pending: Mutex<Option<Box<dyn std::any::Any + Send>>>,
 }
 
+thread_local! {
+    /// Monotonic counter of incomplete-read or store-error events recorded on
+    /// this thread. Lets request-local memo fills check whether *this* fill
+    /// recorded any incompleteness without opening a new `AnalyzerQueryScope`
+    /// across every delegate.
+    static THREAD_READ_INCOMPLETE_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn note_thread_read_incomplete() {
+    THREAD_READ_INCOMPLETE_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
+}
+
+/// Run `fill` and report whether it completed without recording any read
+/// incompleteness or store error on the current thread.
+#[doc(hidden)]
+pub fn observe_thread_read_completeness<T>(fill: impl FnOnce() -> T) -> (T, bool) {
+    let before = THREAD_READ_INCOMPLETE_EPOCH.with(std::cell::Cell::get);
+    let value = fill();
+    let after = THREAD_READ_INCOMPLETE_EPOCH.with(std::cell::Cell::get);
+    (value, after == before)
+}
+
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
     static POLICY_COMPLETION_INSTALL_COUNTER: std::cell::RefCell<Option<Arc<AtomicUsize>>> = const {
@@ -1449,6 +1547,7 @@ impl PolicyCompletionOwner {
 #[doc(hidden)]
 pub struct CapturedCause {
     reason: QueryReadIncomplete,
+    content_owner: Option<Arc<dyn super::query_content::OwnedQueryContentGap>>,
     order_key: std::sync::OnceLock<Box<[u8]>>,
     replay_key: std::sync::OnceLock<Option<Arc<[u8]>>>,
     computations: std::sync::atomic::AtomicUsize,
@@ -1465,10 +1564,49 @@ impl CapturedCause {
     pub fn new(reason: QueryReadIncomplete) -> Arc<Self> {
         Arc::new(Self {
             reason,
+            content_owner: None,
             order_key: std::sync::OnceLock::new(),
             replay_key: std::sync::OnceLock::new(),
             computations: std::sync::atomic::AtomicUsize::new(0),
         })
+    }
+
+    pub(super) fn owned(owner: Arc<dyn super::query_content::OwnedQueryContentGap>) -> Arc<Self> {
+        Arc::new(Self {
+            reason: owner.reason().clone(),
+            content_owner: Some(owner),
+            order_key: std::sync::OnceLock::new(),
+            replay_key: std::sync::OnceLock::new(),
+            computations: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    pub(super) fn content_owner(
+        &self,
+    ) -> Option<&Arc<dyn super::query_content::OwnedQueryContentGap>> {
+        self.content_owner.as_ref()
+    }
+
+    pub(super) fn retained_heap(
+        cause: &Arc<Self>,
+        heap: &mut brokk_bifrost_store_api::cache_budget::RetainedHeap,
+    ) {
+        // Freeze both keys before any admission charge, including singletons.
+        cause.order_key();
+        cause.replay_key();
+        heap.arc(cause, |cause, heap| {
+            heap.add_allocation(cause.order_key().len());
+            if let Some(key) = cause.replay_key() {
+                heap.arc(key, |_, _| {});
+            }
+            super::query_content::retained_reason(&cause.reason, heap);
+            if let Some(owner) = &cause.content_owner {
+                heap.arc(owner, |owner, heap| {
+                    owner.retained_heap(heap);
+                    heap.arc(owner.inputs(), |inputs, heap| inputs.retained_heap(heap));
+                });
+            }
+        });
     }
 
     #[doc(hidden)]
@@ -1543,15 +1681,31 @@ impl CapturedCause {
 /// Distinct causes in first-seen order. Keyed causes are found through a hash
 /// index and confirmed by full equality; causes without a replay key (operational
 /// stops) keep the exact linear comparison, so membership equals `Vec::contains`.
-#[derive(Debug, Default)]
-struct CapturedSet {
-    items: Vec<Arc<CapturedCause>>,
+#[derive(Clone, Debug, Default)]
+pub(super) struct CapturedSet {
+    pub(super) items: Vec<Arc<CapturedCause>>,
     keyed: std::collections::HashMap<Arc<[u8]>, Vec<usize>>,
     unkeyed: Vec<usize>,
 }
 
 impl CapturedSet {
-    fn insert(&mut self, cause: &Arc<CapturedCause>) {
+    pub(super) fn retained_heap(
+        &self,
+        heap: &mut brokk_bifrost_store_api::cache_budget::RetainedHeap,
+    ) {
+        heap.vec(&self.items);
+        heap.map(&self.keyed);
+        heap.vec(&self.unkeyed);
+        for (key, bucket) in &self.keyed {
+            heap.arc(key, |_, _| {});
+            heap.vec(bucket);
+        }
+        for cause in &self.items {
+            CapturedCause::retained_heap(cause, heap);
+        }
+    }
+
+    pub(super) fn insert(&mut self, cause: &Arc<CapturedCause>) {
         let at = self.items.len();
         match cause.replay_key() {
             Some(key) => {
@@ -1589,6 +1743,8 @@ struct QueryCompletion {
     /// Only file-cache builders capture every reason, so a stable first reason
     /// cannot conceal a later transient failure when deciding cache admission.
     captured: Option<CapturedSet>,
+    coverage: super::query_content::CauseCoverage,
+    store_events: Vec<super::query_content::StoreCompletionEvent>,
     proof_attempt: bool,
 }
 
@@ -1602,22 +1758,44 @@ impl QueryCompletion {
 
     fn capture(&mut self, cause: &Arc<CapturedCause>) {
         if let Some(captured) = &mut self.captured {
+            self.coverage.observe(cause);
             captured.insert(cause);
         }
     }
 
     fn record_store_error(&mut self, error: RecordedStoreError) {
         if self.captured.is_some() {
-            self.capture(&CapturedCause::new(QueryReadIncomplete::StoreFailure(
+            self.capture_raw_store(&CapturedCause::new(QueryReadIncomplete::StoreFailure(
                 error.error().clone(),
             )));
         }
         self.store_errors.push(error);
     }
 
+    fn capture_raw_store(&mut self, cause: &Arc<CapturedCause>) {
+        debug_assert!(matches!(
+            cause.reason(),
+            QueryReadIncomplete::StoreFailure(_)
+        ));
+        if self.captured.is_some() {
+            super::query_content::StoreCompletionEvent::Raw(Arc::clone(cause))
+                .record_into(&mut self.store_events);
+        }
+        self.capture(cause);
+    }
+
     /// Record an already-interned cause. Its keys were computed when it was
     /// first created; nothing here recomputes them.
     fn record_interned(&mut self, cause: Arc<CapturedCause>) {
+        if self.captured.is_some()
+            && matches!(
+                cause.reason().base_cause(),
+                QueryReadIncomplete::StoreFailure(_)
+            )
+        {
+            super::query_content::StoreCompletionEvent::Typed(Arc::clone(&cause))
+                .record_into(&mut self.store_events);
+        }
         self.capture(&cause);
         self.first = Some(match self.first.take() {
             None => cause,
@@ -1638,19 +1816,44 @@ impl QueryCompletion {
 }
 
 impl AnalyzerQueryContext {
+    pub(crate) fn same_outer_request(&self, request: &Arc<OuterRequest>) -> bool {
+        Arc::ptr_eq(&self.outer_request, request)
+    }
+
     /// Decide this analyzer source's selection at query entry. Nested scopes
     /// and attached workers share the outer request's first capture.
+    ///
+    /// With a `store`, the selected revisions are pinned against cache
+    /// collection for the whole request. A request whose pin cannot be taken
+    /// reports the store failure instead of reading unpinned revisions. A
+    /// selection that collection retired is reported as the typed
+    /// `RevisionRetired` failure and never swapped for the current head: the
+    /// analyzer's other state was computed for the old revision, so only a
+    /// rebuilt analyzer may answer at the new one. The service layer treats it
+    /// as a stale snapshot and reloads.
     pub(crate) fn bind_workspace_snapshots(
         &self,
-        source: &Arc<arc_swap::ArcSwap<crate::analyzer::store::WorkspaceSnapshots>>,
+        source: &Arc<arc_swap::ArcSwap<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>>,
+        store: Option<&crate::analyzer::store::AnalyzerStore>,
     ) {
         if self.outer_request.is_closed() {
             return;
         }
         self.outer_request
-            .bind_workspace_selection(Arc::as_ptr(source) as usize, || RequestWorkspaceSelection {
-                owner: Arc::clone(source),
-                snapshots: source.load_full(),
+            .bind_workspace_selection(Arc::as_ptr(source) as usize, || {
+                let snapshots = source.load_full();
+                let pin = store.and_then(|store| match store.pin_revisions(&snapshots) {
+                    Ok(pin) => Some(pin),
+                    Err(error) => {
+                        self.record_store_error(error);
+                        None
+                    }
+                });
+                RequestWorkspaceSelection {
+                    owner: Arc::clone(source),
+                    snapshots,
+                    _pin: pin,
+                }
             });
     }
 
@@ -1661,6 +1864,7 @@ impl AnalyzerQueryContext {
             outer_request: OuterRequest::new(),
             retained_fill_domain: Arc::default(),
             fill_local_memos: None,
+            quiet_verification: in_quiet_read_verification(),
             request_cache_domain: None,
             ..Self::default()
         }
@@ -1695,6 +1899,7 @@ impl Default for AnalyzerQueryContext {
                 .map(|context| context.retained_fill_domain.clone())
                 .unwrap_or_default(),
             fill_local_memos: None,
+            quiet_verification: in_quiet_read_verification(),
             enclosing: current_query_context(),
             completion: Mutex::default(),
             selected_procedures: Mutex::default(),
@@ -1894,6 +2099,20 @@ impl AnalyzerSnapshotCaches {
     /// records what a host activated against one snapshot -- so it is minted
     /// fresh, exactly as it was before this change.
     pub(crate) fn carry_content_keyed_values_forward(&self) -> Self {
+        self.with_semantic_models(
+            self.semantic_models
+                .new_for_updated_snapshot(&self.retention_budget),
+        )
+    }
+
+    pub(crate) fn clone_for_pack_activation(&self) -> Self {
+        self.with_semantic_models(self.semantic_models.clone_for_pack_activation())
+    }
+
+    fn with_semantic_models(
+        &self,
+        semantic_models: crate::analyzer::semantic_model::SemanticModelRuntimeCache,
+    ) -> Self {
         Self {
             retention_budget: self.retention_budget.clone(),
             artifact_digests: Arc::clone(&self.artifact_digests),
@@ -1901,9 +2120,7 @@ impl AnalyzerSnapshotCaches {
             derived_layers: Arc::clone(&self.derived_layers),
             usage_graphs: Arc::clone(&self.usage_graphs),
             java_usage_evidence: Arc::clone(&self.java_usage_evidence),
-            semantic_models: self
-                .semantic_models
-                .new_for_updated_snapshot(&self.retention_budget),
+            semantic_models,
             runtime_syntax: self.runtime_syntax.clone(),
         }
     }
@@ -2004,6 +2221,16 @@ impl AnalyzerSnapshotCaches {
                 &self.retention_budget,
             )
         })
+    }
+
+    /// Publish a model snapshot on this analyzer as an activation would.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn publish_semantic_model_snapshot_for_test(
+        &self,
+        snapshot: &Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>,
+    ) {
+        self.semantic_models.publish_snapshot_for_test(snapshot);
     }
 
     pub fn bind_host_activation_context(
@@ -2547,6 +2774,7 @@ impl AnalyzerQueryContext {
     }
 
     fn append_store_error(&self, error: RecordedStoreError) {
+        note_thread_read_incomplete();
         self.lock_completion().record_store_error(error);
     }
 
@@ -2646,10 +2874,18 @@ impl AnalyzerQueryContext {
         cause: &Arc<CapturedCause>,
         store_error: Option<&RecordedStoreError>,
     ) {
-        let reason = cause.reason();
-        if reason.is_execution_dependent()
-            && let Some(ledger) = &self.read_ledger
-        {
+        if let Some(ledger) = &self.read_ledger {
+            Self::record_incomplete_ledger_effects(&self.outer_request, ledger, cause.reason());
+        }
+        self.append_read_incomplete(Arc::clone(cause), store_error);
+    }
+
+    fn record_incomplete_ledger_effects(
+        outer_request: &OuterRequest,
+        ledger: &crate::analyzer::ReadLedger,
+        reason: &QueryReadIncomplete,
+    ) {
+        if reason.is_execution_dependent() {
             brokk_bifrost_core::profiling::note_with(|| {
                 format!(
                     "policy.units unbounded origin={}:{} cause=read_incomplete detail={reason:?}",
@@ -2657,21 +2893,30 @@ impl AnalyzerQueryContext {
                     line!(),
                 )
             });
-            ledger.mark_execution_dependent();
-            ledger.join_verdict(
-                brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
-                    brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::Other,
-                ),
-            );
+            if outer_request.pins_read_incompleteness(reason.base_cause()) {
+                // The request pinned the input this reason describes, so every
+                // read of it in this request reports the same reason: the
+                // answer holds for this request and for no other (#14711).
+                ledger.mark_request_pinned_dependences(1);
+                ledger.join_verdict(
+                    brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                        brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::RequestPinned,
+                    ),
+                );
+            } else {
+                ledger.mark_execution_dependent();
+                ledger.join_verdict(
+                    brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                        brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::Other,
+                    ),
+                );
+            }
         }
         // Whether or not an error record accompanies it, an attributed store
         // failure leaves a product that no other consumer may reuse (#11534).
-        if matches!(reason.base_cause(), QueryReadIncomplete::StoreFailure(_))
-            && let Some(ledger) = &self.read_ledger
-        {
+        if matches!(reason.base_cause(), QueryReadIncomplete::StoreFailure(_)) {
             ledger.record_store_failure();
         }
-        self.append_read_incomplete(Arc::clone(cause), store_error);
     }
 
     // Captured channels own ledger effects on replay. Completion storage and
@@ -2681,6 +2926,7 @@ impl AnalyzerQueryContext {
         cause: Arc<CapturedCause>,
         store_error: Option<&RecordedStoreError>,
     ) {
+        note_thread_read_incomplete();
         let mut completion = self.lock_completion();
         if let Some(record) = store_error {
             completion.store_errors.push(record.clone());
@@ -2820,9 +3066,22 @@ pub fn current_captured_proof_stop() -> Option<QueryReadIncomplete> {
 /// A proof stop outside an attempt has no enclosing proof to make incomplete.
 #[doc(hidden)]
 pub fn record_proof_incomplete_on_current_contexts(reason: QueryReadIncomplete) {
-    assert!(matches!(reason, QueryReadIncomplete::ProofStopped { .. }));
+    // A typed gap origin reaches proof contexts as itself, so its certified
+    // replay key survives into the receipt; completed_proof reads it as a stop.
+    assert!(matches!(
+        reason,
+        QueryReadIncomplete::ProofStopped { .. } | QueryReadIncomplete::GapOrigin(_)
+    ));
     if current_query_contexts().any(|context| context.lock_completion().proof_attempt) {
         record_query_incomplete_on_current_contexts(reason);
+    }
+}
+
+pub fn record_proof_semantic_gap_on_current_contexts(detail: Box<str>) {
+    if current_query_contexts().any(|context| context.lock_completion().proof_attempt) {
+        record_query_incomplete_on_current_contexts(QueryReadIncomplete::SemanticEvidenceGap(
+            detail,
+        ));
     }
 }
 
@@ -2836,9 +3095,44 @@ pub fn record_current_query_incomplete(reason: QueryReadIncomplete) {
 pub(crate) fn record_query_incomplete_on_current_contexts(reason: QueryReadIncomplete) {
     // One interned cause for every enclosing scope: its keys are computed at
     // most once however deeply captures nest.
-    let cause = CapturedCause::new(reason);
-    visit_query_incomplete_contexts(cause.reason(), |context, _, store_error| {
-        context.record_read_incomplete_with_store_error(&cause, store_error);
+    record_cause_on_current_contexts(&CapturedCause::new(reason));
+}
+
+pub(super) fn record_cause_on_current_contexts(cause: &Arc<CapturedCause>) {
+    let mut consumers = Vec::new();
+    visit_query_incomplete_contexts(cause.reason(), |context, reason, store_error| {
+        if reason.is_execution_dependent()
+            && let Some(ledger) = context.read_ledger()
+        {
+            consumers.push((Arc::clone(&context.outer_request), Arc::clone(ledger)));
+        }
+        context.append_read_incomplete(Arc::clone(cause), store_error);
+    });
+    if !consumers.is_empty() {
+        // A shadowed parent receives the active capture's channels when the
+        // capture closes. Mark each active destination only once.
+        let contexts = current_query_contexts().collect::<Vec<_>>();
+        for_each_unshadowed_active_ledger(&contexts, |ledger| {
+            if let Some((request, _)) = consumers
+                .iter()
+                .find(|(_, consumer)| std::ptr::eq(consumer.as_ref(), ledger))
+            {
+                AnalyzerQueryContext::record_incomplete_ledger_effects(
+                    request,
+                    ledger,
+                    cause.reason(),
+                );
+            }
+        });
+    }
+}
+
+pub(super) fn import_cause_coverage(cause: &Arc<CapturedCause>) {
+    visit_completion_contexts(cause.reason(), |context| {
+        let mut completion = context.lock_completion();
+        if completion.captured.is_some() {
+            completion.coverage.observe(cause);
+        }
     });
 }
 
@@ -2875,8 +3169,9 @@ pub fn record_captured_read_incomplete_for_test(reason: QueryReadIncomplete) {
 
 fn visit_query_incomplete_contexts(
     reason: &QueryReadIncomplete,
-    record: impl Fn(&AnalyzerQueryContext, &QueryReadIncomplete, Option<&RecordedStoreError>),
+    mut record: impl FnMut(&AnalyzerQueryContext, &QueryReadIncomplete, Option<&RecordedStoreError>),
 ) {
+    note_thread_read_incomplete();
     // Completion's aggregate verdict is independent of ledger channels:
     // structural incomplete causes can conservatively veto an evaluation
     // without adding a read dependence. Preserve that existing join on both
@@ -2909,9 +3204,23 @@ fn visit_query_incomplete_contexts(
         }
         _ => None,
     };
+    let stopped_at_advisory_read = visit_completion_contexts(reason, |context| {
+        record(context, reason, attributed_store_error.as_ref());
+    });
+    // An advisory capture owns the failure until its receipt is replayed; the
+    // replay reaches this function again and registers it then.
+    if !stopped_at_advisory_read && let Some(record) = &attributed_store_error {
+        PolicyCompletionOwner::record(record);
+    }
+}
+
+fn visit_completion_contexts(
+    reason: &QueryReadIncomplete,
+    mut record: impl FnMut(&AnalyzerQueryContext),
+) -> bool {
     let mut stopped_at_advisory_read = false;
     for context in current_query_contexts() {
-        record(&context, reason, attributed_store_error.as_ref());
+        record(&context);
         stopped_at_advisory_read =
             context.completion_boundary == Some(QueryCompletionBoundary::AdvisoryRead);
         if stopped_at_advisory_read
@@ -2923,16 +3232,20 @@ fn visit_query_incomplete_contexts(
             break;
         }
     }
-    // An advisory capture owns the failure until its receipt is replayed; the
-    // replay reaches this function again and registers it then.
-    if !stopped_at_advisory_read && let Some(record) = &attributed_store_error {
-        PolicyCompletionOwner::record(record);
-    }
+    stopped_at_advisory_read
 }
 
 pub(crate) fn record_store_error_on_current_contexts(error: StoreError) {
     visit_store_error_contexts(error, |context, error| {
         context.record_store_error_record(error)
+    });
+}
+
+pub(crate) fn replay_captured_store_cause(cause: &Arc<CapturedCause>, error: StoreError) {
+    visit_store_error_contexts(error, |context, record| {
+        let mut completion = context.lock_completion();
+        completion.store_errors.push(record);
+        completion.capture_raw_store(cause);
     });
 }
 
@@ -2944,6 +3257,7 @@ fn visit_store_error_contexts(
     error: StoreError,
     record: impl Fn(&AnalyzerQueryContext, RecordedStoreError),
 ) {
+    note_thread_read_incomplete();
     let error = RecordedStoreError::new(error);
     let mut stopped_at_advisory_read = false;
     for context in current_query_contexts() {
@@ -3062,8 +3376,10 @@ pub fn project_source_file_inventory_where(
     hides: impl Fn(&brokk_bifrost_core::analyzer::project::WorkspaceFileOmission) -> bool,
 ) -> QueryBatch<ProjectFile> {
     let project = analyzer.project();
-    let (listed, omissions) = match project.all_files_with_omissions() {
-        Ok(files) => files,
+    // The listing and the rules that select from it are acquired together, so
+    // no language's selection pairs this listing with another walk's rules.
+    let observed = match project.all_files_with_ignore_observation() {
+        Ok(observed) => observed,
         Err(error) => {
             analyzer.record_query_failure(StoreError::new(format!(
                 "listing source inventory under {:?}: {error}",
@@ -3072,6 +3388,7 @@ pub fn project_source_file_inventory_where(
             return QueryBatch::incomplete(Vec::new(), 0);
         }
     };
+    let (listed, omissions) = observed.listing.clone();
     let mut inventory = QueryBatch::complete(Vec::new(), listed.len());
     let languages = analyzer.languages();
     inventory.incomplete_reasons.extend(
@@ -3082,12 +3399,20 @@ pub fn project_source_file_inventory_where(
             .map(brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason::WorkspaceFileOmission),
     );
     inventory.complete = inventory.incomplete_reasons.is_empty();
+    // The captured rules are applied to the listing once, not once per language.
+    let selection = brokk_bifrost_core::analyzer::project::observed_selection(project, &observed);
     for language in languages {
         if super::languages::language_support(language).is_none() {
             continue;
         }
-        match project.analyzable_files_from(&listed, language) {
-            Ok(files) => inventory.rows.extend(files),
+        match &selection {
+            Ok(observation) => inventory.rows.extend(
+                observation
+                    .selected
+                    .iter()
+                    .filter(|file| file.language() == language)
+                    .cloned(),
+            ),
             Err(error) => {
                 analyzer.record_query_failure(StoreError::new(format!(
                     "listing {language:?} source inventory under {:?}: {error}",
@@ -3159,6 +3484,158 @@ fn effective_semantic_model_overlay<A: IAnalyzer + ?Sized>(
     }
 }
 
+/// The identity of the semantic-model inputs `analyzer`'s current request
+/// reads: the snapshot the request pinned, or the current publication when it
+/// pinned none, or `None` when it reads no models. Records no read (#14951).
+///
+/// A memo keyed by this and the analyzer input epoch must read the epoch
+/// FIRST: a publication replaces the snapshot and then advances the epoch, so
+/// an identity read after the epoch belongs to that epoch or to a later one,
+/// whose advance retires the entry.
+#[doc(hidden)]
+pub fn request_model_input_identity(
+    analyzer: &dyn IAnalyzer,
+) -> Option<crate::analyzer::semantic::StableDigest> {
+    active_query_model_or_snapshot(analyzer.active_query_semantic_model_snapshot(), || {
+        analyzer
+            .snapshot_caches()
+            .and_then(AnalyzerSnapshotCaches::active_semantic_model_snapshot)
+    })
+    .map(|snapshot| snapshot.input_identity())
+}
+
+/// The active semantic models `analyzer`'s current request sees: the snapshot
+/// the request pinned, or the current publication when it pinned none, or an
+/// explicit absence bound to `analyzer`'s host-aware no-model digest. Records
+/// no read; callers that branch on these models must record the model read
+/// themselves (#13601).
+#[doc(hidden)]
+pub fn request_classification_models(
+    analyzer: &dyn IAnalyzer,
+) -> brokk_bifrost_store::analyzer::store::resolution_operation::SelectedClassificationModels {
+    use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedClassificationModels;
+    match active_query_model_or_snapshot(analyzer.active_query_semantic_model_snapshot(), || {
+        analyzer
+            .snapshot_caches()
+            .and_then(AnalyzerSnapshotCaches::active_semantic_model_snapshot)
+    }) {
+        Some(snapshot) => {
+            SelectedClassificationModels::Active(Arc::clone(snapshot.active_models()))
+        }
+        None => SelectedClassificationModels::Absent(Some(analyzer.model_set_digest(None))),
+    }
+}
+
+/// Sample model identity for memo bookkeeping. The proof records any model
+/// facts or pending publication it actually consumes.
+pub(crate) fn unattributed_semantic_model_state_for_memo(
+    analyzer: &dyn IAnalyzer,
+) -> (
+    crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead,
+    Option<Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>>,
+) {
+    let (overlay, snapshot, _) = unattributed_semantic_model_state_for_memo_with_seq(analyzer);
+    (overlay, snapshot)
+}
+
+/// Atomically sample the effective overlay, snapshot, and per-analyzer live
+/// publication sequence for memo lookup and stability verification (#15503).
+/// The sequence is `Some(seq)` only when the request reads unpinned live state
+/// from `analyzer`'s own publication cache, and `None` when pinned by an
+/// active query scope (so unrelated workspaces never invalidate pinned fills).
+pub(crate) fn unattributed_semantic_model_state_for_memo_with_seq(
+    analyzer: &dyn IAnalyzer,
+) -> (
+    crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead,
+    Option<Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>>,
+    Option<u64>,
+) {
+    use crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead;
+    let query_overlay_read = analyzer.active_query_semantic_model_overlay_read();
+    let query_overlay = analyzer.active_query_semantic_model_overlay();
+    let query_snapshot = analyzer.active_query_semantic_model_snapshot();
+    if let Some(caches) = analyzer.snapshot_caches() {
+        caches
+            .semantic_models
+            .memo_view_state(query_overlay_read, query_overlay, query_snapshot)
+    } else {
+        let overlay = query_overlay_read.unwrap_or_else(|| match query_overlay.flatten() {
+            Some(overlay) => SemanticModelOverlayRead::Published(overlay),
+            None => SemanticModelOverlayRead::NotSelected,
+        });
+        let snapshot = query_snapshot.flatten();
+        (overlay, snapshot, None)
+    }
+}
+
+/// The model view of one memo lookup, fixed from key selection through the
+/// fill (#14951). An unpinned request reads the current publication at every
+/// read, so a publication between choosing the key and reading the models
+/// would store the newer models' answer under the older identity. Holding the
+/// pin for the fill makes the key describe exactly what the fill reads.
+pub struct RequestModelView<'a> {
+    _pin: Option<AnalyzerQueryScope<'a>>,
+    identity: Option<crate::analyzer::semantic::StableDigest>,
+}
+
+impl RequestModelView<'_> {
+    pub fn identity(&self) -> Option<crate::analyzer::semantic::StableDigest> {
+        self.identity
+    }
+}
+
+/// Pin the request's models for a memo lookup and name them. A request whose
+/// models are pending, or whose effective overlay is not its snapshot's own (a
+/// frozen overlay over the current publication or over an outer snapshot
+/// pin), has no nameable view: the caller computes without the memo.
+pub fn pin_request_model_view(
+    analyzer: &dyn IAnalyzer,
+) -> Result<RequestModelView<'_>, IncompatibleSelectedModelSnapshot> {
+    // Choosing a model view is a model dependency: an epoch-only fill that
+    // reaches a model-keyed lookup must fail the guard warm or cold.
+    brokk_bifrost_core::analyzer::carried_context::debug_assert_model_reads_allowed();
+    // Pending models have no identity: a model-free view would serve them a
+    // warm answer without the native read that reports them pending. Checked
+    // before the pin, which would otherwise freeze the absence.
+    if matches!(
+        effective_semantic_model_overlay(analyzer),
+        crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead::Pending(_)
+    ) {
+        return Err(IncompatibleSelectedModelSnapshot);
+    }
+    let pin = AnalyzerQueryScope::pin_selected_model_snapshot(analyzer)?;
+    // Again under the pin: an activation can select models between the check
+    // above and the pin without publishing a snapshot or advancing the epoch,
+    // and the key, the frozen selection and the fill must agree.
+    if matches!(
+        effective_semantic_model_overlay(analyzer),
+        crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead::Pending(_)
+    ) {
+        return Err(IncompatibleSelectedModelSnapshot);
+    }
+    // An inner frozen overlay can override the overlay of an outer snapshot
+    // pin, which the pin above accepts as it is. The identity names only the
+    // snapshot's own overlay, so any other effective overlay is unnameable.
+    if let Some(overlay) = analyzer.active_query_semantic_model_overlay() {
+        let snapshot = analyzer.active_query_semantic_model_snapshot().flatten();
+        let own = snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.semantic_model_overlay());
+        let same = match (overlay.as_ref(), own) {
+            (None, None) => true,
+            (Some(effective), Some(own)) => Arc::ptr_eq(effective, own),
+            _ => false,
+        };
+        if !same {
+            return Err(IncompatibleSelectedModelSnapshot);
+        }
+    }
+    Ok(RequestModelView {
+        _pin: pin,
+        identity: request_model_input_identity(analyzer),
+    })
+}
+
 fn active_query_model_or_snapshot<T>(
     active_query: Option<Option<Arc<T>>>,
     snapshot: impl FnOnce() -> Option<Arc<T>>,
@@ -3194,7 +3671,409 @@ pub struct ReferenceNamesInFilesResult {
     pub by_name: HashMap<String, ProjectFile>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttributeTypeStatus {
+    Resolved,
+    Ambiguous,
+    Incomplete,
+    Unsupported,
+}
+
+#[derive(Debug, Clone)]
+pub struct AttributeTypeResolution {
+    pub status: AttributeTypeStatus,
+    pub fq_name: Option<String>,
+    /// The workspace declaration, when the attribute class is in source.
+    pub source_declaration: Option<CodeUnit>,
+    pub reason: Option<String>,
+}
+
+impl AttributeTypeResolution {
+    pub fn gap(status: AttributeTypeStatus, reason: impl Into<String>) -> Self {
+        Self {
+            status,
+            fq_name: None,
+            source_declaration: None,
+            reason: Some(reason.into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum JavaAnnotationTypeStatus {
+    Resolved,
+    Ambiguous,
+    Blocked,
+    Incomplete,
+    Unsupported,
+    Cancelled,
+}
+
+/// Which tier decided a resolved annotation's qualified name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum JavaAnnotationTypeRoute {
+    /// A workspace `annotation_type_declaration` with an exact indexed range.
+    SourceDeclaration,
+    /// A single-type import that no workspace type reads or owns a prefix of.
+    SingleTypeImport,
+    /// A qualified name whose head is not a type in scope.
+    QualifiedName,
+}
+
+impl JavaAnnotationTypeRoute {
+    pub const LABELS: &'static [&'static str] =
+        &["source_declaration", "single_type_import", "qualified_name"];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SourceDeclaration => Self::LABELS[0],
+            Self::SingleTypeImport => Self::LABELS[1],
+            Self::QualifiedName => Self::LABELS[2],
+        }
+    }
+}
+
+/// The external declaration that publishes a route-resolved annotation type.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum JavaAnnotationArtifact {
+    SourceJar {
+        artifact_path: String,
+        source_path: String,
+    },
+    ClassFile {
+        artifact_path: String,
+        class_entry: String,
+    },
+    SemanticPack {
+        pack_id: String,
+        declaration_id: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct JavaAnnotationTypeResolution {
+    pub status: JavaAnnotationTypeStatus,
+    pub reason: Option<String>,
+    pub route: Option<JavaAnnotationTypeRoute>,
+    pub fq_name: Option<String>,
+    pub source_declaration: Option<CodeUnit>,
+    pub declaration_range: Option<Range>,
+    pub artifact: Option<JavaAnnotationArtifact>,
+}
+
+impl JavaAnnotationTypeResolution {
+    pub fn gap(status: JavaAnnotationTypeStatus, reason: impl Into<String>) -> Self {
+        Self {
+            status,
+            reason: Some(reason.into()),
+            route: None,
+            fq_name: None,
+            source_declaration: None,
+            declaration_range: None,
+            artifact: None,
+        }
+    }
+}
+
+/// The relation of a caught type to `System.Exception`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatchTypeRelation {
+    SystemException,
+    NotSystemException,
+    Unknown,
+}
+
+impl CatchTypeRelation {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SystemException => "system_exception",
+            Self::NotSystemException => "not_system_exception",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// All structured facts needed by catch-all policies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatchFacts {
+    pub body: crate::analyzer::structural::failure_handlers::HandlerBodyShape,
+    pub caught_type: Option<String>,
+    pub caught_type_relation: CatchTypeRelation,
+    pub has_filter: bool,
+    pub rethrow: crate::analyzer::structural::failure_handlers::HandlerRethrowKind,
+    pub type_reason: Option<&'static str>,
+}
+
+/// Target-axis coverage established by the language build provider.
+#[derive(Debug, Clone)]
+pub enum BuildTargetScope {
+    Any,
+    Only(Vec<String>),
+    Unknown,
+}
+/// Selected configuration and file constraints, independent of language syntax.
+#[derive(Debug, Clone)]
+pub struct FileBuildConfiguration {
+    pub os: String,
+    pub arch: String,
+    pub cgo_enabled: bool,
+    pub tags: Vec<String>,
+    pub os_source: &'static str,
+    pub arch_source: &'static str,
+    pub constraint: Option<String>,
+    pub included: Option<bool>,
+    pub os_scope: BuildTargetScope,
+    pub arch_scope: BuildTargetScope,
+}
+
+pub type NativeFunctionValueObligations = Option<
+    Vec<
+        Option<brokk_bifrost_core::analyzer::structural::native_obligation::NativeResultObligation>,
+    >,
+>;
+
+/// One bounded C/C++ range-fact lookup, or the cause it stopped.
+pub type CppRangeFactResult = Result<
+    brokk_bifrost_core::analyzer::cpp_facts::CppRangeFactOutcome,
+    crate::analyzer::read_ledger::DerivationExecutionCause,
+>;
+
 pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
+    /// Optional native language evidence; None means no provider.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn selected_callable_result_type_identities(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _file: &ProjectFile,
+        _member: &crate::analyzer::semantic_model::overlay::ModelSymbolRef,
+        _cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Option<(
+        Option<(
+            Vec<Option<crate::analyzer::resolution::CanonicalTypeIdentity>>,
+            usize,
+        )>,
+        crate::analyzer::reuse_verdict::ReuseVerdict,
+    )> {
+        None
+    }
+
+    /// Optional native language evidence; None means no provider.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn explicit_binding_type_identity(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _file: &ProjectFile,
+        _source: &str,
+        _binding: brokk_bifrost_core::analyzer::model::Range,
+        _cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Option<(
+        brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution<
+            Option<crate::analyzer::resolution::CanonicalTypeIdentity>,
+        >,
+        crate::analyzer::reuse_verdict::ReuseVerdict,
+    )> {
+        None
+    }
+
+    /// Optional native language evidence; None means no provider.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn assignment_conversion_types_identical(
+        &self,
+        _result: Option<crate::analyzer::resolution::CanonicalTypeIdentity>,
+        _binding: Option<crate::analyzer::resolution::CanonicalTypeIdentity>,
+    ) -> Option<bool> {
+        None
+    }
+
+    /// Optional native language evidence; None means no provider.
+    #[allow(clippy::too_many_arguments)]
+    fn native_error_bound_function_value_obligations(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _file: &ProjectFile,
+        _exact_source: &str,
+        _range: brokk_bifrost_core::analyzer::model::Range,
+        _binding: &crate::analyzer::lexical_definitions::LexicalDefinition,
+        _callable_range: brokk_bifrost_core::analyzer::model::Range,
+        _cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Option<NativeFunctionValueObligations> {
+        None
+    }
+
+    /// Optional native language evidence; None means no provider.
+    #[allow(clippy::too_many_arguments)]
+    fn native_error_function_value_obligations(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _file: &ProjectFile,
+        _range: brokk_bifrost_core::analyzer::model::Range,
+        _cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Option<NativeFunctionValueObligations> {
+        None
+    }
+
+    /// Optional native language evidence; None means no provider.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn native_obligation_exclusion(
+        &self,
+        _owner_fqn: &str,
+        _member: &str,
+    ) -> Option<Option<&'static str>> {
+        None
+    }
+
+    /// Optional native language evidence; None means no provider.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn native_error_result_obligation(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _target: &CodeUnit,
+        _result_ordinal: u32,
+    ) -> Option<
+        Option<brokk_bifrost_core::analyzer::structural::native_obligation::NativeResultObligation>,
+    > {
+        None
+    }
+
+    fn failure_handler_file_body_shapes(
+        &self,
+        _workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
+        _file: &ProjectFile,
+        _syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        _cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Option<(
+        crate::hash::HashMap<
+            brokk_bifrost_core::analyzer::model::Range,
+            Vec<crate::analyzer::structural::failure_handlers::NativeFailureBranch>,
+        >,
+        crate::analyzer::reuse_verdict::ReuseVerdict,
+    )> {
+        None
+    }
+    fn build_configuration(
+        &self,
+        _token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+        _file: &ProjectFile,
+    ) -> Option<Option<crate::analyzer::i_analyzer::FileBuildConfiguration>> {
+        None
+    }
+    /// Facts for a selected catch clause. Absence means unsupported language capability.
+    fn catch_facts(
+        &self,
+        _workspace: &dyn IAnalyzer,
+        _file: &ProjectFile,
+        _syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        _catch: brokk_bifrost_core::analyzer::model::Range,
+        _regions: &brokk_bifrost_core::analyzer::structural::conditional_regions::ConditionalRegions,
+    ) -> Option<CatchFacts> {
+        None
+    }
+
+    /// Resolve a selected attribute or annotation type using this language's authority.
+    /// `None` means the capability is absent; unresolved answers remain `Some`.
+    fn resolve_attribute_type(
+        &self,
+        _workspace: &dyn IAnalyzer,
+        _token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+        _file: &ProjectFile,
+        _source: &str,
+        _attribute: tree_sitter::Node<'_>,
+    ) -> Option<AttributeTypeResolution> {
+        None
+    }
+
+    /// Resolve the type named by the one annotation AST at `annotation_range`
+    /// in this source snapshot. `None` means the capability is absent;
+    /// unresolved answers remain `Some` with a non-resolved status.
+    fn resolve_annotation_type(
+        &self,
+        _workspace: &dyn IAnalyzer,
+        _file: &ProjectFile,
+        _source: &str,
+        _annotation_range: &Range,
+        _cancellation: &CancellationToken,
+    ) -> Option<JavaAnnotationTypeResolution> {
+        None
+    }
+
+    /// Classify the result use of a call whose syntax alone cannot decide it
+    /// because it is the body of an expression lambda. `remaining_work` is the
+    /// caller's traversal budget; `None` is an explicit missing proof (budget,
+    /// cancellation, unresolved declaration, or an absent capability), never a
+    /// retained-result verdict.
+    #[allow(clippy::too_many_arguments)]
+    fn java_expression_lambda_result_use(
+        &self,
+        _workspace: &dyn IAnalyzer,
+        _snapshot: Option<&ActiveSemanticModelSnapshot>,
+        _file: &ProjectFile,
+        _source: &str,
+        _range: Range,
+        _remaining_work: &mut usize,
+        _cancellation: &CancellationToken,
+    ) -> Option<JavaCallResultUse> {
+        None
+    }
+
+    /// A parser snapshot of `source` that proves local assignment conversions.
+    /// An analyzer without the capability answers `UnsupportedLanguage`, so
+    /// an absent prover is an open proof and never an empty complete one.
+    fn local_assignment_conversion_prover<'a>(
+        &'a self,
+        _workspace: &'a dyn IAnalyzer,
+        _file: &ProjectFile,
+        _source: &str,
+    ) -> LocalAssignmentProverResult<'a> {
+        Err(ConversionUnknown::UnsupportedLanguage)
+    }
+
+    /// Whether any candidate lies in the reverse dependency cone of the targets.
+    /// Absence of this capability is distinct from an unavailable cone.
+    fn reverse_dependency_cone(
+        &self,
+        _targets: &[ProjectFile],
+        _candidates: &[ProjectFile],
+    ) -> Option<Result<bool, String>> {
+        None
+    }
+
+    /// Declarations matching `fq_name` restricted to `languages`.
+    ///
+    /// Multi-language analyzers override this to query only the delegates for
+    /// `languages` instead of fanning out across every language in the
+    /// workspace.
+    fn get_definitions_for_languages(
+        &self,
+        languages: &[crate::analyzer::Language],
+        fq_name: &str,
+    ) -> Vec<CodeUnit> {
+        if languages.is_empty() {
+            return Vec::new();
+        }
+        let supported = self.languages();
+        if !supported.is_empty() {
+            if supported
+                .iter()
+                .all(|language| languages.contains(language))
+            {
+                return self.get_definitions(fq_name);
+            }
+            if !supported
+                .iter()
+                .any(|language| languages.contains(language))
+            {
+                return Vec::new();
+            }
+        }
+        self.get_definitions(fq_name)
+            .into_iter()
+            .filter(|unit| languages.contains(&unit.source().language()))
+            .collect()
+    }
+
     /// Conservative whole-file authority for a selected canonical parser span.
     /// Implementations must check the expected publication before recording it.
     fn certify_selected_source_file(
@@ -3216,7 +4095,7 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
     fn certify_selected_configuration(
         &self,
         _language: crate::analyzer::Language,
-        _snapshot: &crate::analyzer::store::WorkspaceSnapshotId,
+        _snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
         _input_identity: &[u8; 32],
         _connection: &rusqlite::Connection,
     ) -> crate::analyzer::store::resolution_operation::ConfigurationCertificate {
@@ -3255,7 +4134,8 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
     fn dynamic_import_sources(
         &self,
         _seed_files: Option<&[ProjectFile]>,
-    ) -> std::result::Result<Vec<(String, String)>, crate::analyzer::store::StoreError> {
+    ) -> std::result::Result<Vec<(String, String)>, brokk_bifrost_store_api::error::StoreError>
+    {
         Ok(Vec::new())
     }
 
@@ -3362,10 +4242,100 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         None
     }
 
+    /// The C/C++ source view of this analyzer. `None` means no C/C++ analyzer
+    /// is mounted; the view answers include-closure and hierarchy questions.
+    fn cpp_source(&self) -> Option<&dyn brokk_bifrost_cpp::graph_support::CppSource> {
+        None
+    }
+
+    /// Scalar types proved for one procedure's bindings by an analyzer that
+    /// needs file-wide facts beyond the prepared tree. `None` means this
+    /// analyzer has no such producer.
+    fn file_declared_scalar_types(
+        &self,
+        _file: &ProjectFile,
+        _procedure: &crate::analyzer::semantic::ProcedureHandle,
+        _prepared: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+    ) -> Option<crate::analyzer::declared_scalar::DeclaredScalarBindings> {
+        None
+    }
+
+    /// Local-initializer access candidates for one C/C++ procedure. `None`
+    /// means no C/C++ analyzer is mounted.
+    fn cpp_initializer_candidates(
+        &self,
+        _workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
+        _procedure: &crate::analyzer::semantic::ProcedureHandle,
+        _cancellation: Option<&CancellationToken>,
+    ) -> Option<brokk_bifrost_core::analyzer::cpp_facts::CppInitializerCandidates> {
+        None
+    }
+
+    /// Plain-assignment candidates for one C/C++ procedure. `None` means no
+    /// C/C++ analyzer is mounted.
+    fn c_assignment_candidates(
+        &self,
+        _workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
+        _procedure: &crate::analyzer::semantic::ProcedureHandle,
+        _cancellation: Option<&CancellationToken>,
+    ) -> Option<crate::analyzer::assignment_facts::CAssignmentCandidates> {
+        None
+    }
+
+    /// Overwritten-local candidates for one C/C++ procedure. `None` means no
+    /// C/C++ analyzer is mounted.
+    fn cpp_overwritten_local_candidates(
+        &self,
+        _workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
+        _procedure: &crate::analyzer::semantic::ProcedureHandle,
+        _cancellation: Option<&CancellationToken>,
+    ) -> Option<crate::analyzer::assignment_facts::OverwrittenLocalCandidates> {
+        None
+    }
+
+    /// Direct provenance for one C/C++ source anchor. `modeled_key` is the
+    /// exact resolver-owned model key when the query already selected one
+    /// through `call_bindings`. `None` means no C/C++ analyzer is mounted.
+    fn cpp_provenance_for_anchor(
+        &self,
+        _workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
+        _procedure: &crate::analyzer::semantic::ProcedureHandle,
+        _anchor: brokk_bifrost_core::analyzer::model::Range,
+        _rule: brokk_bifrost_core::analyzer::cpp_facts::CppProvenanceRule,
+        _modeled_key: Option<&crate::analyzer::usages::effects::ModeledProcedureKey>,
+        _cancellation: Option<&CancellationToken>,
+    ) -> Option<brokk_bifrost_core::analyzer::cpp_facts::CppProvenanceOutcome> {
+        None
+    }
+
+    /// Qualify one exact selected range against a direct C/C++ range rule.
+    /// `None` means no C/C++ analyzer is mounted.
+    fn cpp_range_fact(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _rule: brokk_bifrost_core::analyzer::cpp_facts::CppRangeRule,
+        _file: &ProjectFile,
+        _range: brokk_bifrost_core::analyzer::model::Range,
+        _cancellation: Option<&CancellationToken>,
+    ) -> Option<CppRangeFactResult> {
+        None
+    }
+
+    /// Prove the native `[[nodiscard]]` obligation of one resolved C/C++
+    /// callable result. `None` means no C/C++ analyzer is mounted.
+    fn cpp_native_result_obligation(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _target: &CodeUnit,
+        _result_ordinal: u32,
+    ) -> Option<brokk_bifrost_core::analyzer::cpp_facts::CppNativeObligationProof> {
+        None
+    }
+
     /// Read bounded presentation proofs from the same selected publication.
     fn dependency_file_locations(
         &self,
-    ) -> crate::analyzer::store::Result<
+    ) -> brokk_bifrost_store_api::error::Result<
         Vec<(
             String,
             crate::analyzer::semantic_model::DependencyEvidenceLocation,
@@ -3378,8 +4348,9 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
     /// This method must never discover files or prepare dependency artifacts.
     fn dependency_file_evidence(
         &self,
-    ) -> crate::analyzer::store::Result<crate::analyzer::semantic_model::DependencyFileEvidence>
-    {
+    ) -> brokk_bifrost_store_api::error::Result<
+        crate::analyzer::semantic_model::DependencyFileEvidence,
+    > {
         Err(StoreError::new(
             "static dependency evidence is unavailable for this analyzer",
         ))
@@ -3554,7 +4525,16 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
     #[doc(hidden)]
     fn selected_workspace_snapshots_for_reads(
         &self,
-    ) -> Option<Arc<crate::analyzer::store::WorkspaceSnapshots>> {
+    ) -> Option<Arc<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>> {
+        None
+    }
+
+    /// The selection pinned at request entry, never the current publication.
+    /// Missing request/selection authority refuses verification.
+    #[doc(hidden)]
+    fn request_workspace_snapshots_for_reads(
+        &self,
+    ) -> Option<Arc<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>> {
         None
     }
 
@@ -3566,7 +4546,7 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         _file: &ProjectFile,
         _question: &crate::analyzer::semantic::read_ledger::SelectedReceiverProofQuestion,
         _cancellation: &crate::CancellationToken,
-    ) -> crate::analyzer::store::Result<
+    ) -> brokk_bifrost_store_api::error::Result<
         Option<crate::analyzer::semantic::read_ledger::SelectedReceiverProofAnswer>,
     > {
         self.refuse_read_reuse();
@@ -3581,7 +4561,7 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         _file: &ProjectFile,
         questions: &[crate::analyzer::semantic::read_ledger::SelectedReceiverProofQuestion],
         _cancellation: &crate::CancellationToken,
-    ) -> crate::analyzer::store::Result<
+    ) -> brokk_bifrost_store_api::error::Result<
         Vec<Option<crate::analyzer::semantic::read_ledger::SelectedReceiverProofAnswer>>,
     > {
         self.refuse_read_reuse();
@@ -3605,6 +4585,12 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
     /// must cost one relaxed atomic load and no allocation.
     fn read_ledger_attached(&self) -> bool {
         false
+    }
+
+    /// Identity of the query owner across the lifetime of a request memo.
+    #[doc(hidden)]
+    fn request_memo_owner_id(&self) -> u64 {
+        0
     }
 
     /// Read-only fallback destinations for the active-ledger key check.
@@ -3837,6 +4823,15 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
     /// initialization instead of double-building, and calling this on an
     /// already-warm analyzer generation is free. The default warms nothing.
     fn warm_query_indexes(&self) {}
+
+    /// [`Self::warm_query_indexes`], returning only when every publication
+    /// the warm makes has committed: nothing it starts outlives the call. The
+    /// hosted resident server runs it on a snapshot before installing it, so
+    /// no warm publishes while a later read runs (#15007). The default suits
+    /// analyzers whose warm already completes on the calling thread.
+    fn warm_query_indexes_to_completion(&self) {
+        self.warm_query_indexes();
+    }
 
     /// Whether every index `warm_query_indexes` would build is already built
     /// for this analyzer generation. Analyzers with nothing to warm are
@@ -4269,6 +5264,7 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         &self,
     ) -> crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead {
         use crate::analyzer::semantic_model::runtime::SemanticModelOverlayRead;
+        brokk_bifrost_core::analyzer::carried_context::debug_assert_model_reads_allowed();
         let read = effective_semantic_model_overlay(self);
         if crate::analyzer::read_attribution_records_reads(|| self.read_ledger_attached()) {
             let hash = match &read {
@@ -4297,6 +5293,7 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
     fn active_semantic_model_snapshot(
         &self,
     ) -> Option<Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>> {
+        brokk_bifrost_core::analyzer::carried_context::debug_assert_model_reads_allowed();
         let snapshot =
             active_query_model_or_snapshot(self.active_query_semantic_model_snapshot(), || {
                 self.snapshot_caches()
@@ -4478,7 +5475,8 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
     }
 
     /// Incrementally refresh the durable import graph after a content change.
-    /// `None` means this analyzer cannot prove a complete persistent update.
+    /// A non-durable outcome means this analyzer cannot prove a complete persistent update;
+    /// its work is still consumed budget.
     #[doc(hidden)]
     fn refresh_persisted_import_graph(
         &self,
@@ -4486,7 +5484,14 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         _cancellation: Option<&CancellationToken>,
         _max_files: usize,
         _max_edges: usize,
-    ) -> Result<Option<PersistedImportGraphRefresh>, StoreError> {
+    ) -> Result<PersistedImportGraphRefreshOutcome, StoreError> {
+        Ok(PersistedImportGraphRefreshOutcome::default())
+    }
+
+    /// The stored import graph's (content, resolver) identity, the base a
+    /// refresh plan is measured against; `None` when no graph is stored.
+    #[doc(hidden)]
+    fn persisted_import_graph_base(&self) -> Result<PersistedImportGraphBase, StoreError> {
         Ok(None)
     }
 
@@ -4822,6 +5827,11 @@ pub trait AnalyzerTestHooks {
         0
     }
 
+    #[doc(hidden)]
+    fn csharp_unseen_branch_query_count_for_test(&self) -> usize {
+        0
+    }
+
     /// Batched import-target prefetches issued by candidate discovery (#1748):
     /// one per language group per request, against the per-candidate
     /// `definition_candidates` reads the batch replaces.
@@ -5082,6 +6092,22 @@ enum AttributionFrame {
 
 use brokk_bifrost_core::analyzer::carried_context::{self, CarriedContextGuard};
 
+impl brokk_bifrost_core::analyzer::memo_attribution::ReadReuseRefusal for AttributionFrame {
+    fn refuse_read_reuse(&self) {
+        match self {
+            Self::Ledgers(ledgers) => {
+                for (ledger, _) in ledgers {
+                    ledger.refuse_read_reuse();
+                }
+            }
+            Self::Broadcast => {
+                let contexts = current_query_contexts().collect::<Vec<_>>();
+                for_each_unshadowed_active_ledger(&contexts, |ledger| ledger.refuse_read_reuse());
+            }
+        }
+    }
+}
+
 impl carried_context::ExecutionAttribution for AttributionFrame {
     #[track_caller]
     fn mark_execution_dependent(&self) {
@@ -5120,6 +6146,8 @@ pub fn read_attribution_fallback_count() -> u64 {
 pub struct ReadAttribution {
     frame: AttributionFrame,
     request_state: Option<Arc<AnalyzerRequestState>>,
+    /// The request's single private listing observation, shared with workers.
+    request_listings: carried_context::RequestListingsHandle,
 }
 
 impl ReadAttribution {
@@ -5137,6 +6165,7 @@ impl ReadAttribution {
         Self {
             frame,
             request_state: carried_context::request_state::<AnalyzerRequestState>(),
+            request_listings: carried_context::RequestListingsHandle::current(),
         }
     }
 
@@ -5148,6 +6177,7 @@ impl ReadAttribution {
         Self {
             frame: AttributionFrame::Ledgers(Vec::new()),
             request_state: carried_context::request_state::<AnalyzerRequestState>(),
+            request_listings: carried_context::RequestListingsHandle::current(),
         }
     }
 
@@ -5156,6 +6186,7 @@ impl ReadAttribution {
         Self {
             frame: AttributionFrame::Broadcast,
             request_state: carried_context::request_state::<AnalyzerRequestState>(),
+            request_listings: carried_context::RequestListingsHandle::current(),
         }
     }
 
@@ -5165,8 +6196,9 @@ impl ReadAttribution {
             _guard: Some(carried_context::push_with_execution_attribution(Arc::new(
                 self.frame.clone(),
             ))),
-            _request_state: carried_context::push_request_state_with_completion(
+            _request_state: carried_context::push_request_state_with_completion_and_listings(
                 self.request_state.as_ref().map(Arc::clone),
+                &self.request_listings,
             ),
         }
     }
@@ -5196,7 +6228,8 @@ fn query_attribution(context: &Arc<AnalyzerQueryContext>) -> ReadAttributionGuar
         ledgers.push((Arc::clone(ledger), std::thread::current().id()));
         AttributionFrame::Ledgers(ledgers)
     });
-    let path_modules = carried_context::request_state::<AnalyzerRequestState>()
+    let parent = carried_context::request_state::<AnalyzerRequestState>();
+    let path_modules = parent
         .filter(|state| {
             state
                 .context
@@ -5209,12 +6242,16 @@ fn query_attribution(context: &Arc<AnalyzerQueryContext>) -> ReadAttributionGuar
     ReadAttributionGuard {
         _guard: frame
             .map(|frame| carried_context::push_with_execution_attribution(Arc::new(frame))),
-        _request_state: carried_context::push_request_state_with_completion(Some(Arc::new(
-            AnalyzerRequestState {
+        _request_state: {
+            let state = Some(Arc::new(AnalyzerRequestState {
                 path_modules,
                 context: Some(Arc::clone(context)),
-            },
-        ))),
+            }));
+            carried_context::push_request_state_with_completion_and_listings(
+                state,
+                context.outer_request.listings(),
+            )
+        },
     }
 }
 
@@ -5570,6 +6607,17 @@ impl<'a> AnalyzerQueryScope<'a> {
         causes
     }
 
+    #[cfg(test)]
+    pub(crate) fn captured_completion(&self) -> super::query_content::CapturedCompletion {
+        let causes = self.captured_causes();
+        let completion = self.context.lock_completion();
+        super::query_content::CapturedCompletion {
+            causes,
+            coverage: completion.coverage.clone(),
+            store_events: completion.store_events.clone(),
+        }
+    }
+
     /// Open a request boundary that memoizes identifier candidate results
     /// without retaining the analyzer's other request caches on this thread.
     /// This is for census work that repeats the same bounded store lookup
@@ -5734,6 +6782,11 @@ impl<'a> AnalyzerQueryScope<'a> {
 
     pub fn store_error(&self) -> Option<StoreError> {
         self.context.store_error()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recorded_store_errors(&self) -> Vec<RecordedStoreError> {
+        self.context.recorded_store_errors()
     }
 
     /// The original operational failure under this scope's completion owner.
@@ -5902,6 +6955,21 @@ pub(super) fn capture_with_read_registration<T, G>(
     register: impl FnOnce(Arc<AnalyzerQueryContext>) -> G,
     query: impl FnOnce() -> T,
 ) -> (T, Arc<crate::analyzer::ReadLedger>) {
+    let (captured, context) = new_registered_read_capture(enclosing);
+    let result = capture_registered_reads(context, register, query);
+    (result, captured)
+}
+
+fn new_registered_read_capture(
+    enclosing: Option<&Arc<crate::analyzer::ReadLedger>>,
+) -> (Arc<crate::analyzer::ReadLedger>, Arc<AnalyzerQueryContext>) {
+    let (captured, context) = new_read_capture(enclosing);
+    (captured, Arc::new(context))
+}
+
+fn new_read_capture(
+    enclosing: Option<&Arc<crate::analyzer::ReadLedger>>,
+) -> (Arc<crate::analyzer::ReadLedger>, AnalyzerQueryContext) {
     let captured = Arc::new(crate::analyzer::ReadLedger::new());
     let context = match enclosing {
         Some(enclosing) => AnalyzerQueryContext::with_nested_read_ledger(
@@ -5910,8 +6978,7 @@ pub(super) fn capture_with_read_registration<T, G>(
         ),
         None => AnalyzerQueryContext::with_read_ledger(Arc::clone(&captured)),
     };
-    let result = capture_registered_reads(Arc::new(context), register, query);
-    (result, captured)
+    (captured, context)
 }
 
 /// Internal memo partition: isolate channel writes while preserving completion
@@ -5922,26 +6989,13 @@ pub(super) fn capture_memo_partition_with_registration<T, G>(
     register: impl FnOnce(Arc<AnalyzerQueryContext>) -> G,
     query: impl FnOnce() -> T,
 ) -> (T, Arc<crate::analyzer::ReadLedger>) {
-    let captured = Arc::new(crate::analyzer::ReadLedger::new());
-    let mut context = match enclosing {
-        Some(enclosing) => AnalyzerQueryContext::with_nested_read_ledger(
-            Arc::clone(&captured),
-            Arc::clone(enclosing),
-        ),
-        None => AnalyzerQueryContext::with_read_ledger(Arc::clone(&captured)),
-    };
+    let (captured, mut context) = new_read_capture(enclosing);
     context.completion = Mutex::new(QueryCompletion::capturing());
     context.completion_boundary = Some(QueryCompletionBoundary::AdvisoryRead);
     let context = Arc::new(context);
     let result = capture_registered_reads(Arc::clone(&context), register, query);
-    let causes = context
-        .lock_completion()
-        .captured
-        .as_ref()
-        .expect("a memo partition captures completion")
-        .items
-        .clone();
-    crate::analyzer::common::replay_captured_causes(&causes);
+    let completion = captured_context_completion(&context);
+    completion.replay();
     (result, captured)
 }
 
@@ -5972,19 +7026,55 @@ fn capture_registered_reads<T, G>(
     register: impl FnOnce(Arc<AnalyzerQueryContext>) -> G,
     query: impl FnOnce() -> T,
 ) -> T {
-    let _attribution = query_attribution(&context);
-    let _registration = register(Arc::clone(&context));
-    query()
+    capture_registered_reads_then(context, register, query, std::convert::identity)
+}
+
+fn capture_registered_reads_then<T, G, R>(
+    context: Arc<AnalyzerQueryContext>,
+    register: impl FnOnce(Arc<AnalyzerQueryContext>) -> G,
+    query: impl FnOnce() -> T,
+    finish: impl FnOnce(T) -> R,
+) -> R {
+    let (_attribution, registered) = enter_read_capture(&context);
+    let registration = register(registered);
+    let result = query();
+    drop(registration);
+    // Final observations belong to the same context after actual teardown.
+    finish(result)
+}
+
+fn enter_read_capture(
+    context: &Arc<AnalyzerQueryContext>,
+) -> (ReadAttributionGuard, Arc<AnalyzerQueryContext>) {
+    (query_attribution(context), Arc::clone(context))
 }
 
 /// Capture catalog composition without requiring an analyzer handle. The
 /// transported query context remains the owner of completion and attribution.
+fn captured_context_completion(
+    context: &AnalyzerQueryContext,
+) -> super::query_content::CapturedCompletion {
+    let completion = context.lock_completion();
+    let mut causes = completion
+        .captured
+        .as_ref()
+        .expect("capturing completion")
+        .items
+        .clone();
+    causes.sort_by(|a, b| a.order_key().cmp(b.order_key()));
+    super::query_content::CapturedCompletion {
+        causes,
+        coverage: completion.coverage.clone(),
+        store_events: completion.store_events.clone(),
+    }
+}
+
 pub(crate) fn capture_current_query_reads<T>(
     query: impl FnOnce() -> T,
 ) -> (
     T,
     Arc<crate::analyzer::ReadLedger>,
-    Vec<QueryReadIncomplete>,
+    super::query_content::CapturedCompletion,
 ) {
     let enclosing = current_thread_read_ledger();
     let context = std::cell::OnceCell::new();
@@ -5996,18 +7086,8 @@ pub(crate) fn capture_current_query_reads<T>(
         },
         query,
     );
-    let mut causes = context
-        .get()
-        .expect("registered capture")
-        .lock_completion()
-        .captured
-        .as_ref()
-        .expect("capturing completion")
-        .items
-        .clone();
-    causes.sort_by(|left, right| left.order_key().cmp(right.order_key()));
-    let reasons = causes.iter().map(|cause| cause.reason().clone()).collect();
-    (result, reads, reasons)
+    let completion = captured_context_completion(context.get().expect("registered capture"));
+    (result, reads, completion)
 }
 
 /// Replay all dependencies of a completed query into its current caller.
@@ -6233,11 +7313,339 @@ pub fn capture_query_reads_deferred<T>(
     capture_with_read_ledger_scope(analyzer, enclosing.as_ref(), query)
 }
 
+/// Provisional evidence of one isolated receipt or input probe.
+/// Store errors are retained independently of completion and acknowledgment.
+pub(crate) struct LocalVerificationEvidence {
+    pub(crate) completion: super::query_content::CapturedCompletion,
+    pub(crate) incomplete: Vec<QueryReadIncomplete>,
+    store_errors: Vec<RecordedStoreError>,
+    channels: brokk_bifrost_core::analyzer::memo_attribution::ReadChannels,
+    verdict: brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict,
+    cancelled: bool,
+}
+
+impl LocalVerificationEvidence {
+    /// Gates shared by whole dependency verification and strict input probes.
+    pub(crate) fn is_safe(&self) -> bool {
+        self.store_errors.is_empty()
+            && self.verdict.is_content()
+            && !self.cancelled
+            && read_channels_allow_content(self.channels)
+    }
+
+    /// Output ownership can cover typed content causes, never a raw refusal.
+    pub(crate) fn allows_owned_output(&self) -> bool {
+        self.is_safe() && read_channels_allow_strict_replay(self.channels)
+    }
+
+    fn allows_input(&self) -> bool {
+        self.allows_owned_output() && self.incomplete.is_empty()
+    }
+}
+
+// Whole dependency verification may consume a completed child's persistence
+// refusal: its canonical output identity still names that partial content.
+// All operational channels veto both whole and strict verification.
+fn read_channels_allow_content(
+    channels: brokk_bifrost_core::analyzer::memo_attribution::ReadChannels,
+) -> bool {
+    channels.is_bounded() && !channels.store_failed && channels.explicit_verdict.is_content()
+}
+
+fn read_channels_allow_strict_replay(
+    channels: brokk_bifrost_core::analyzer::memo_attribution::ReadChannels,
+) -> bool {
+    read_channels_allow_content(channels) && channels.persistence_refusals == 0
+}
+
+fn register_captured_scope<'a>(
+    analyzer: &'a dyn IAnalyzer,
+    context: Arc<AnalyzerQueryContext>,
+) -> AnalyzerQueryScope<'a> {
+    analyzer.begin_query(&context);
+    let owns_outer_request = context.enclosing.is_none();
+    AnalyzerQueryScope {
+        analyzer,
+        context,
+        attribution: None,
+        _request_state: path_module_request_state(),
+        owns_outer_request,
+    }
+}
+
+/// Own every provisional channel across acquisition, work and capture teardown.
+/// Work, deadlines and cancellation still belong to the running request.
+pub(crate) fn capture_quiet_read_verification<T>(
+    analyzer: &dyn IAnalyzer,
+    work: impl FnOnce() -> T,
+) -> (T, LocalVerificationEvidence) {
+    let evaluation = Arc::new(carried_context::EvaluationExecution::default());
+    let _evaluation = evaluation.install();
+    // Registration itself can report stored update or inventory failures directly
+    // to the active policy owner, before the probe's callback runs.
+    let completion_owner = Arc::new(PolicyCompletionOwner::default());
+    let _completion_owner = completion_owner.install();
+    let reads = Arc::new(crate::analyzer::ReadLedger::new());
+    let mut context = AnalyzerQueryContext::with_read_ledger(Arc::clone(&reads));
+    context.quiet_verification = true;
+    context.completion = Mutex::new(QueryCompletion::capturing());
+    context.completion_boundary = Some(QueryCompletionBoundary::AdvisoryRead);
+    let context = Arc::new(context);
+    // Empty the caller's destinations before installing the LOCAL ledger.
+    // Nested ordinary captures may forward to this ledger, never its caller.
+    // Keep it installed through actual opener/work/teardown and discard its
+    // keys after taking only the canonical channel snapshot below.
+    let _attribution = ReadAttribution::for_receipt_verification().install();
+    let cancellation = analyzer.active_query_cancellation();
+    let (result, cancelled) = capture_registered_reads_then(
+        Arc::clone(&context),
+        |registered| register_captured_scope(analyzer, registered),
+        work,
+        |result| {
+            let cancelled = analyzer
+                .active_query_cancellation()
+                .is_some_and(|token| token.is_cancelled())
+                || cancellation
+                    .as_ref()
+                    .is_some_and(CancellationToken::is_cancelled);
+            if cancelled {
+                record_current_query_incomplete(QueryReadIncomplete::Cancelled);
+            }
+            (result, cancelled)
+        },
+    );
+    let completion = captured_context_completion(&context);
+    let mut store_errors = context.recorded_store_errors();
+    for error in completion_owner.errors() {
+        if !store_errors.iter().any(|seen| seen.id() == error.id()) {
+            store_errors.push(error);
+        }
+    }
+    let evidence = LocalVerificationEvidence {
+        incomplete: completion.reasons(),
+        completion,
+        store_errors,
+        channels: reads.channels(),
+        verdict: evaluation.verdict(),
+        cancelled,
+    };
+    (result, evidence)
+}
+
+/// Strict admission for policy replay, memo fills and individual input probes.
+pub(crate) fn with_quiet_read_verification<T>(
+    analyzer: &dyn IAnalyzer,
+    work: impl FnOnce() -> T,
+) -> (T, bool) {
+    let (result, evidence) = capture_quiet_read_verification(analyzer, work);
+    (result, evidence.allows_input())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn quiet_read_verification_for_test<T>(
+    analyzer: &dyn IAnalyzer,
+    work: impl FnOnce() -> T,
+) -> T {
+    capture_quiet_read_verification(analyzer, work).0
+}
+
+// Capture final completion after the registered analyzer guard's teardown,
+// while the independently installed capture context still owns attribution.
+fn capture_with_completion<T>(
+    analyzer: &dyn IAnalyzer,
+    enclosing: Option<&Arc<crate::analyzer::ReadLedger>>,
+    work: impl FnOnce() -> T,
+) -> (
+    T,
+    Arc<crate::analyzer::ReadLedger>,
+    super::query_content::CapturedCompletion,
+) {
+    let context = std::cell::OnceCell::new();
+    let (result, reads) = capture_with_read_registration(
+        enclosing,
+        |registered| {
+            *registered.lock_completion() = QueryCompletion::capturing();
+            context
+                .set(Arc::clone(&registered))
+                .expect("one completion capture");
+            register_captured_scope(analyzer, registered)
+        },
+        work,
+    );
+    let completion = captured_context_completion(context.get().expect("registered completion"));
+    (result, reads, completion)
+}
+
+// Forward stored update/inventory errors and any typed reasons emitted directly
+// on `registered` during `begin_query` or `end_query` teardown to enclosing
+// contexts without re-marking read ledgers (`forward_captured_query_reads` owns
+// ledger channels). Errors recorded via `current_query_contexts()` inside the
+// memo body already reached enclosing contexts and are deduplicated by
+// `StoreErrorId` (or idempotent cause insertion) so nothing is emitted twice.
+fn forward_registered_query_completion(registered: &AnalyzerQueryContext) {
+    let (store_errors, store_events, causes) = {
+        let completion = registered.lock_completion();
+        let causes = completion
+            .captured
+            .as_ref()
+            .expect("capturing completion")
+            .items
+            .clone();
+        (
+            completion.store_errors.clone(),
+            completion.store_events.clone(),
+            causes,
+        )
+    };
+    if store_errors.is_empty() && causes.is_empty() {
+        return;
+    }
+    for record in &store_errors {
+        // Only raw store errors carry `StoreCompletionEvent::Raw`. Attributed
+        // typed store failures enter `store_errors` only via
+        // `visit_query_incomplete_contexts`, which already walked enclosing
+        // contexts up to `AdvisoryRead`/`PolicyEvaluation` and are covered by
+        // the typed-cause loop below.
+        let Some(cause) = store_events.iter().find_map(|event| match event {
+            super::query_content::StoreCompletionEvent::Raw(cause)
+                if cause.reason() == &QueryReadIncomplete::StoreFailure(record.error().clone()) =>
+            {
+                Some(Arc::clone(cause))
+            }
+            _ => None,
+        }) else {
+            debug_assert!(
+                registered
+                    .enclosing
+                    .as_ref()
+                    .is_none_or(|enclosing| enclosing
+                        .lock_completion()
+                        .store_errors
+                        .iter()
+                        .any(|existing| existing.id() == record.id())),
+                "attributed store error {record:?} on a memo context did not reach its enclosing context"
+            );
+            continue;
+        };
+        let mut stopped_at_advisory_read = false;
+        for ancestor in std::iter::successors(registered.enclosing.clone(), |context| {
+            context.enclosing.clone()
+        }) {
+            {
+                let mut completion = ancestor.lock_completion();
+                if !completion
+                    .store_errors
+                    .iter()
+                    .any(|existing| existing.id() == record.id())
+                {
+                    completion.store_errors.push(record.clone());
+                    completion.capture_raw_store(&cause);
+                }
+            }
+            stopped_at_advisory_read =
+                ancestor.completion_boundary == Some(QueryCompletionBoundary::AdvisoryRead);
+            if stopped_at_advisory_read {
+                break;
+            }
+        }
+        if !stopped_at_advisory_read {
+            carried_context::join_evaluation_verdict(
+                brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                    brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::Other,
+                ),
+            );
+            PolicyCompletionOwner::record(record);
+        }
+    }
+    for cause in &causes {
+        let covered_by_raw_store = store_events.iter().any(|event| {
+            matches!(
+                event,
+                super::query_content::StoreCompletionEvent::Raw(raw) if Arc::ptr_eq(raw, cause)
+            )
+        });
+        if covered_by_raw_store {
+            continue;
+        }
+        let mut stopped_at_advisory_read = false;
+        for ancestor in std::iter::successors(registered.enclosing.clone(), |context| {
+            context.enclosing.clone()
+        }) {
+            ancestor.append_read_incomplete(Arc::clone(cause), None);
+            stopped_at_advisory_read =
+                ancestor.completion_boundary == Some(QueryCompletionBoundary::AdvisoryRead);
+            if stopped_at_advisory_read
+                || ancestor.completion_boundary == Some(QueryCompletionBoundary::PolicyEvaluation)
+                || (ancestor.completion_boundary
+                    == Some(QueryCompletionBoundary::CandidateClassification)
+                    && !cause.reason().is_execution_dependent())
+            {
+                break;
+            }
+        }
+        if !stopped_at_advisory_read && !cause.reason().has_stable_replay_reason() {
+            carried_context::join_evaluation_verdict(
+                brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                    brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause::Other,
+                ),
+            );
+        }
+    }
+}
+
+pub(crate) fn capture_memo_query_completion<T>(
+    analyzer: &dyn IAnalyzer,
+    work: impl FnOnce() -> T,
+) -> (
+    T,
+    Arc<crate::analyzer::ReadLedger>,
+    super::query_content::CapturedCompletion,
+) {
+    let enclosing = analyzer.current_thread_read_ledger();
+    let context = std::cell::OnceCell::new();
+    let (result, reads) = capture_with_read_registration(
+        enclosing.as_ref(),
+        |registered| {
+            *registered.lock_completion() = QueryCompletion::capturing();
+            context
+                .set(Arc::clone(&registered))
+                .expect("one completion capture");
+            register_captured_scope(analyzer, registered)
+        },
+        work,
+    );
+    let registered = context.get().expect("registered completion");
+    forward_registered_query_completion(registered);
+    let completion = captured_context_completion(registered);
+    if let Some(enclosing) = enclosing {
+        forward_captured_query_reads(&enclosing, &reads);
+    }
+    (result, reads, completion)
+}
+
+pub(crate) fn capture_query_completion<T>(
+    analyzer: &dyn IAnalyzer,
+    work: impl FnOnce() -> T,
+) -> (
+    T,
+    Arc<crate::analyzer::ReadLedger>,
+    super::query_content::CapturedCompletion,
+) {
+    let enclosing = analyzer.current_thread_read_ledger();
+    let (result, reads, completion) = capture_with_completion(analyzer, enclosing.as_ref(), work);
+    if let Some(enclosing) = enclosing {
+        forward_captured_query_reads(&enclosing, &reads);
+    }
+    (result, reads, completion)
+}
+
 /// Read dependencies and incomplete reasons produced by one query-local read.
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct QueryReadReceipt {
     reads: QueryReceiptReads,
+    completion: super::query_content::CapturedCompletion,
     incomplete: Vec<QueryReadIncomplete>,
 }
 
@@ -6280,41 +7688,7 @@ impl QueryReadReceipt {
     /// Census owned heaps, excluding this receipt's inline value/Arc header.
     /// Shared ledgers and project paths are counted once in the caller's walk.
     #[doc(hidden)]
-    pub fn retained_heap(&self, heap: &mut crate::analyzer::store::cache_budget::RetainedHeap) {
-        use crate::analyzer::store::cache_budget::RetainedHeap;
-
-        fn retained_file(file: &ProjectFile, heap: &mut RetainedHeap) {
-            let (owner, root, path_capacity) = file.retained_parts();
-            heap.arc(owner, |_, heap| {
-                heap.add_allocation(path_capacity);
-                heap.arc(root, |_, _| {});
-            });
-        }
-
-        fn retained_plain_reason(reason: &QueryReadIncomplete, heap: &mut RetainedHeap) {
-            match reason {
-                QueryReadIncomplete::Attributed(_) => {
-                    unreachable!("lookup provenance rejects nested annotations")
-                }
-                QueryReadIncomplete::Cancelled
-                | QueryReadIncomplete::InternalInvariant(_)
-                | QueryReadIncomplete::SemanticModelsPending
-                | QueryReadIncomplete::ProofStopped {
-                    reason: _,
-                    cause: _,
-                } => {}
-                QueryReadIncomplete::StructureUnavailable(file) => retained_file(file, heap),
-                QueryReadIncomplete::SemanticEvidenceUnavailable(reason)
-                | QueryReadIncomplete::ArtifactUnavailable(reason)
-                | QueryReadIncomplete::SemanticEvidenceGap(reason) => {
-                    heap.add_allocation(reason.len())
-                }
-                QueryReadIncomplete::StoreFailure(error) => {
-                    heap.add_allocation(error.retained_message_capacity());
-                }
-            }
-        }
-
+    pub fn retained_heap(&self, heap: &mut brokk_bifrost_store_api::cache_budget::RetainedHeap) {
         match &self.reads {
             QueryReceiptReads::Captured(reads) => {
                 heap.arc(reads, |reads, heap| reads.retained_heap(heap));
@@ -6324,7 +7698,7 @@ impl QueryReadReceipt {
                 heap.arc(&retained.reads.keys, |keys, heap| {
                     heap.add_entries(keys.len());
                     for key in keys {
-                        crate::analyzer::store::cache_budget::retained_read_key(heap, key);
+                        brokk_bifrost_store_api::cache_budget::retained_read_key(heap, key);
                     }
                 });
                 for refusal in [
@@ -6338,41 +7712,22 @@ impl QueryReadReceipt {
                 }
             }
         }
+        self.completion.retained_heap(heap);
         heap.vec(&self.incomplete);
         for reason in &self.incomplete {
-            match reason {
-                QueryReadIncomplete::Attributed(shared) => {
-                    heap.arc(shared, |data, heap| {
-                        let QueryLookupProvenance {
-                            file,
-                            byte_span: _,
-                            name,
-                            tier: _,
-                        } = data.lookup();
-                        retained_file(file, heap);
-                        heap.add_allocation(name.len());
-                        // The constructor forbids nested annotations. Charge its
-                        // one cause while the attribution still owns the census.
-                        retained_plain_reason(data.cause(), heap);
-                    });
-                }
-                _ => retained_plain_reason(reason, heap),
-            }
+            super::query_content::retained_reason(reason, heap);
         }
     }
 
     /// Run `read` and record every read key and incomplete reason it causes.
     pub fn capture<T>(analyzer: &dyn IAnalyzer, read: impl FnOnce() -> T) -> (T, Self) {
-        let ((result, incomplete), reads) = capture_query_reads(analyzer, || {
-            let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
-            let result = read();
-            (result, scope.captured_read_incompleteness())
-        });
+        let (result, reads, completion) = capture_query_completion(analyzer, read);
         (
             result,
             Self {
                 reads: QueryReceiptReads::Captured(reads),
-                incomplete,
+                incomplete: completion.reasons(),
+                completion,
             },
         )
     }
@@ -6380,19 +7735,65 @@ impl QueryReadReceipt {
     /// Capture one component without publishing its reads or incompleteness.
     /// The consumer replays only components that decide its answer.
     pub fn capture_deferred<T>(analyzer: &dyn IAnalyzer, read: impl FnOnce() -> T) -> (T, Self) {
+        Self::capture_deferred_configured(analyzer, read, |_| {})
+    }
+
+    fn capture_deferred_configured<T>(
+        analyzer: &dyn IAnalyzer,
+        read: impl FnOnce() -> T,
+        configure: impl FnOnce(&mut AnalyzerQueryContext),
+    ) -> (T, Self) {
         // The deferred ledger must be INSIDE its completion boundary: a
         // Provider/store cause marks that ledger before the advisory boundary
         // stops propagation to the parent. Its channels are then authoritative.
-        let scope = AnalyzerQueryScope::for_advisory_read(analyzer);
-        let (result, reads) = capture_query_reads_deferred(analyzer, read);
-        let incomplete = scope.captured_read_incompleteness();
+        let enclosing = analyzer.current_thread_read_ledger();
+        let reads = Arc::new(crate::analyzer::ReadLedger::new());
+        let mut context = match enclosing {
+            Some(enclosing) => {
+                AnalyzerQueryContext::with_nested_read_ledger(Arc::clone(&reads), enclosing)
+            }
+            None => AnalyzerQueryContext::with_read_ledger(Arc::clone(&reads)),
+        };
+        context.completion = Mutex::new(QueryCompletion::capturing());
+        context.completion_boundary = Some(QueryCompletionBoundary::AdvisoryRead);
+        configure(&mut context);
+        let context = Arc::new(context);
+        let result = capture_registered_reads(
+            Arc::clone(&context),
+            |registered| register_captured_scope(analyzer, registered),
+            read,
+        );
+        let completion = captured_context_completion(&context);
         (
             result,
             Self {
                 reads: QueryReceiptReads::Captured(reads),
-                incomplete,
+                incomplete: completion.reasons(),
+                completion,
             },
         )
+    }
+
+    /// Run an admission check in isolation. Its reads verify the memo's
+    /// dependencies. The original receipt remains the authority for replay.
+    pub(crate) fn inspect<T>(analyzer: &dyn IAnalyzer, inspect: impl FnOnce() -> T) -> Option<T> {
+        use brokk_bifrost_core::analyzer::carried_context::EvaluationExecution;
+        let _attribution = ReadAttribution::for_receipt_verification().install();
+        let evaluation = Arc::new(EvaluationExecution::default());
+        let _evaluation = evaluation.install();
+        // Registration can report a store error directly to the policy owner.
+        let completion_owner = Arc::new(PolicyCompletionOwner::default());
+        let _completion_owner = completion_owner.install();
+        let (result, probe) = Self::capture_deferred_configured(analyzer, inspect, |context| {
+            context.quiet_verification = true;
+        });
+        let channels = probe.channels();
+        (probe.reusable()
+            && completion_owner.errors().is_empty()
+            && channels.persistence_refusals == 0
+            && channels.explicit_verdict.is_content()
+            && evaluation.verdict().is_content())
+        .then_some(result)
     }
 
     /// Append a deferred component without publishing it to an enclosing query.
@@ -6406,6 +7807,7 @@ impl QueryReadReceipt {
             unreachable!("deferred receipts are extended before any retain_root")
         };
         forward_captured_query_reads(enclosing, captured);
+        self.completion.extend(&component.completion);
         for reason in &component.incomplete {
             if !self.incomplete.contains(reason) {
                 self.incomplete.push(reason.clone());
@@ -6433,9 +7835,7 @@ impl QueryReadReceipt {
                 replay_shared_query_read_receipt(analyzer, &reads.keys, reads.channels);
             }
         }
-        for reason in &self.incomplete {
-            replay_captured_query_incomplete(reason.clone());
-        }
+        self.completion.replay_query_completion();
     }
 
     /// Owned storage a retained receipt keeps alive: its read set, with the
@@ -6444,19 +7844,18 @@ impl QueryReadReceipt {
         let reads_bytes = match &self.reads {
             QueryReceiptReads::Captured(reads) => reads.retained_snapshot_bytes(),
             QueryReceiptReads::Retained(_) => {
-                let mut heap = crate::analyzer::store::cache_budget::RetainedHeap::default();
+                let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::default();
                 self.retained_heap(&mut heap);
                 return std::mem::size_of::<Self>().saturating_add(heap.bytes());
             }
         };
-        std::mem::size_of::<Self>()
-            + reads_bytes
-            + self.incomplete.capacity() * std::mem::size_of::<QueryReadIncomplete>()
-            + self
-                .incomplete
-                .iter()
-                .map(QueryReadIncomplete::retained_payload_bytes)
-                .sum::<usize>()
+        let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::default();
+        self.completion.retained_heap(&mut heap);
+        heap.vec(&self.incomplete);
+        for reason in &self.incomplete {
+            super::query_content::retained_reason(reason, &mut heap);
+        }
+        std::mem::size_of::<Self>() + reads_bytes + heap.total()
     }
 
     /// Whether this capture has no incomplete reasons and only bounded reads.
@@ -6468,6 +7867,122 @@ impl QueryReadReceipt {
             }
     }
 
+    /// A closed component may be retained by a caller with its own input
+    /// currency and memory admission checks.
+    #[doc(hidden)]
+    pub fn reusable_closed_component(&self) -> bool {
+        self.incomplete.is_empty() && self.content_reads_bounded()
+    }
+
+    fn channels(&self) -> brokk_bifrost_core::analyzer::memo_attribution::ReadChannels {
+        match &self.reads {
+            QueryReceiptReads::Captured(reads) => reads.channels(),
+            QueryReceiptReads::Retained(retained) => retained.reads.channels,
+        }
+    }
+
+    /// Cross-check shared admission against the full, outer proof receipt.
+    pub(crate) fn reusable_for_retained_drop_proof(&self) -> bool {
+        let channels = self.channels();
+        channels.is_bounded()
+            && !channels.store_failed
+            && channels.persistence_refusals == 0
+            && channels.explicit_verdict.is_content()
+            && self
+                .incomplete
+                .iter()
+                .all(QueryReadIncomplete::has_stable_replay_reason)
+    }
+
+    /// Retain an unsupported Provider stop only in the current request.
+    pub(crate) fn reusable_for_stopped_drop_proof(&self) -> bool {
+        use crate::analyzer::read_ledger::DerivationExecutionCause;
+        use brokk_bifrost_core::analyzer::query_read_incomplete::REQUEST_REUSABLE_PROVIDER_PROOF_STOP_LABELS;
+        use brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind;
+        use brokk_bifrost_core::analyzer::reuse_verdict::ExecutionCause;
+        use brokk_bifrost_core::analyzer::structural::resolution::ResolutionGapOrigin;
+
+        let channels = self.channels();
+        // Admit registered unsupported-operation Provider stops.
+        // UnsupportedExpression is the typed origin native resolution now
+        // records for the same unsupported operation (#15593). It is stable
+        // within the request whose memo key fences input publications; it is
+        // still operational for retained and persisted reuse. Other origins
+        // remain ineligible here. Transient resolver, lease, store, and
+        // inventory-acquisition stops (such as
+        // `"incomplete"` or `"drop_inventory_unavailable"`) fail closed and retry.
+        let unsupported_provider_stop = |reason: &QueryReadIncomplete| {
+            matches!(
+                reason.base_cause(),
+                QueryReadIncomplete::ProofStopped {
+                    reason,
+                    cause: Some(DerivationExecutionCause::Provider),
+                } if REQUEST_REUSABLE_PROVIDER_PROOF_STOP_LABELS.contains(reason)
+            ) || matches!(
+                reason.base_cause(),
+                QueryReadIncomplete::GapOrigin(ResolutionGapOrigin::Extracted(
+                    ResolutionGapKind::UnsupportedExpression
+                ))
+            )
+        };
+        channels.unattributed_reads == 0
+            && channels.budget_dependences == 0
+            && !channels.reuse_refused
+            && !channels.store_failed
+            && channels.persistence_refusals == 0
+            && !matches!(
+                channels.explicit_verdict.cause(),
+                Some(ExecutionCause::ConfiguredCap | ExecutionCause::BudgetRefusal)
+            )
+            && self.incomplete.iter().any(unsupported_provider_stop)
+            && self.incomplete.iter().all(|reason| {
+                unsupported_provider_stop(reason)
+                    || (!matches!(
+                        reason.base_cause(),
+                        QueryReadIncomplete::ArtifactUnavailable(_)
+                    ) && reason.has_stable_replay_reason())
+            })
+    }
+
+    /// Retain complete, persistence-refused proofs only within their request.
+    /// Hits replay the exact refusal channels so enclosing receipts cannot persist.
+    pub(crate) fn reusable_for_persistence_refused_drop_proof(&self) -> bool {
+        let channels = self.channels();
+        self.incomplete.is_empty()
+            && channels.unattributed_reads == 0
+            && channels.execution_dependences == 0
+            && channels.budget_dependences == 0
+            && !channels.store_failed
+            && channels.explicit_verdict.is_content()
+            && (channels.reuse_refused || channels.persistence_refusals > 0)
+    }
+
+    pub(crate) fn content_reads_bounded(&self) -> bool {
+        let channels = self.channels();
+        read_channels_allow_strict_replay(channels)
+    }
+
+    pub(crate) fn completion(&self) -> &super::query_content::CapturedCompletion {
+        &self.completion
+    }
+
+    /// Test-only: report every coverage event with whether it has a content owner.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn completion_ownership_for_test(&self) -> Vec<(QueryReadIncomplete, bool)> {
+        self.completion
+            .coverage
+            .events()
+            .map(|cause| (cause.reason().clone(), cause.content_owner().is_some()))
+            .collect()
+    }
+
+    pub(crate) fn captured_keys(&self) -> Vec<crate::analyzer::ReadKey> {
+        match &self.reads {
+            QueryReceiptReads::Captured(reads) => reads.keys(),
+            QueryReceiptReads::Retained(retained) => retained.reads.keys.to_vec(),
+        }
+    }
     /// Inspect the named inputs of a bounded, complete receipt without replay.
     /// Captured DAGs use the ledger's existing temporary uniqueness walk;
     /// retained receipts borrow their immutable canonical keys directly.
@@ -6520,7 +8035,7 @@ impl QueryReadReceipt {
         };
         let (keys, gather_work) = captured.unordered_keys_with_work();
         let (keys, digest, canonical_work) =
-            brokk_bifrost_store::analyzer::read_ledger::retained_read_set(keys);
+            brokk_bifrost_store_api::read_ledger::retained_read_set(keys);
         let reads = brokk_bifrost_core::analyzer::memo_attribution::CapturedMemoReads {
             runtime_cache_touched: captured.runtime_cache_touched(),
             keys,
@@ -6835,6 +8350,16 @@ pub(crate) fn record_unattributed_reads(
         return;
     }
     record_unattributed_on_active_ledgers(&fallback_contexts(), count);
+}
+
+/// Query-borrowed selected services refuse only the current consuming request.
+/// An absent transport is not permission to enumerate analyzer-attached siblings.
+pub(crate) fn refuse_current_read_reuse() {
+    if carried_context::refuse_read_reuse() {
+        return;
+    }
+    let contexts = current_query_contexts().collect::<Vec<_>>();
+    for_each_unshadowed_active_ledger(&contexts, |ledger| ledger.refuse_read_reuse());
 }
 
 #[track_caller]
@@ -7319,7 +8844,9 @@ mod read_ledger_scope_tests {
             Cause::SemanticEvidenceUnavailable("missing".into()),
             Cause::ArtifactUnavailable("missing".into()),
             Cause::SemanticEvidenceGap("gap".into()),
-            Cause::StoreFailure(crate::analyzer::store::StoreError::new("receipt error")),
+            Cause::StoreFailure(brokk_bifrost_store_api::error::StoreError::new(
+                "receipt error",
+            )),
             Cause::ProofStopped {
                 reason: super::DETERMINISTIC_PROOF_STOP_LABELS[0],
                 cause: None,
@@ -7396,6 +8923,250 @@ mod read_ledger_scope_tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#12820: query receipt replay promoted a raw store error to primary typed completion or erased an equal typed origin"
+    )]
+    fn query_receipt_store_origins_preserve_completion_and_identity() {
+        use super::{
+            AnalyzerQueryScope, CapturedCause, IAnalyzer, QueryReadIncomplete as Cause,
+            QueryReadReceipt, capture_query_reads,
+        };
+        use crate::analyzer::{MultiAnalyzer, store::StoreError};
+        type Boundary = for<'a> fn(&'a dyn IAnalyzer) -> AnalyzerQueryScope<'a>;
+        let boundaries: [(&str, Boundary); 4] = [
+            ("advisory", |analyzer| {
+                AnalyzerQueryScope::for_advisory_read(analyzer)
+            }),
+            ("candidate", |analyzer| {
+                AnalyzerQueryScope::capturing_candidate_classification(analyzer)
+            }),
+            ("policy", |analyzer| {
+                let scope = AnalyzerQueryScope::for_policy_evaluation(analyzer);
+                scope.context.lock_completion().captured = Some(Default::default());
+                scope
+            }),
+            ("ordinary", |analyzer| {
+                AnalyzerQueryScope::capturing_read_incompleteness(analyzer)
+            }),
+        ];
+        let error = StoreError::new("raw and typed store origin");
+        let gap = Cause::SemanticEvidenceGap("stable typed gap".into());
+        let attributed =
+            Cause::StoreFailure(error.clone()).attributed(super::QueryLookupProvenance {
+                file: super::ProjectFile::new(std::env::current_dir().unwrap(), "Lookup.java"),
+                byte_span: 12..19,
+                name: "Missing".into(),
+                tier: "same-package",
+            });
+        for (name, boundary) in boundaries {
+            for typed in [
+                None,
+                Some(Cause::StoreFailure(error.clone())),
+                Some(attributed.clone()),
+            ] {
+                for raw_first in [false, true] {
+                    let run = |route: &str| {
+                        let analyzer = MultiAnalyzer::default();
+                        let emit = || {
+                            if raw_first {
+                                analyzer.record_query_failure(error.clone());
+                            }
+                            if let Some(typed) = &typed {
+                                analyzer.record_query_incomplete(typed.clone());
+                            }
+                            analyzer.record_query_incomplete(gap.clone());
+                            if !raw_first {
+                                analyzer.record_query_failure(error.clone());
+                            }
+                        };
+                        let receipt = if route == "fresh" {
+                            None
+                        } else {
+                            let (_, receipt) = QueryReadReceipt::capture_deferred(&analyzer, emit);
+                            let original = receipt.completion().clone();
+                            let receipt = match route {
+                                "deferred" => receipt,
+                                "recaptured" => {
+                                    QueryReadReceipt::capture_deferred(&analyzer, || {
+                                        receipt.replay(&analyzer)
+                                    })
+                                    .1
+                                }
+                                "extended" => {
+                                    let (_, mut combined) =
+                                        QueryReadReceipt::capture_deferred(&analyzer, || ());
+                                    combined.extend(&receipt);
+                                    combined
+                                }
+                                _ => unreachable!(),
+                            };
+                            let captured = receipt.completion();
+                            assert_eq!(captured.causes.len(), original.causes.len());
+                            for (before, after) in original.causes.iter().zip(&captured.causes) {
+                                assert!(
+                                    Arc::ptr_eq(before, after),
+                                    "presentation cause Arc must survive {route}"
+                                );
+                                assert_eq!(before.key_computations(), after.key_computations());
+                            }
+                            assert_eq!(
+                                captured.store_events.len(),
+                                if typed.is_some() { 2 } else { 1 }
+                            );
+                            for (before, after) in
+                                original.store_events.iter().zip(&captured.store_events)
+                            {
+                                use super::super::query_content::StoreCompletionEvent::{
+                                    Raw, Typed,
+                                };
+                                match (before, after) {
+                                    (Raw(before), Raw(after)) | (Typed(before), Typed(after)) => {
+                                        assert!(
+                                            Arc::ptr_eq(before, after),
+                                            "store-event Arc must survive {route}"
+                                        );
+                                    }
+                                    _ => panic!(
+                                        "store origin or first-seen order changed on {route}"
+                                    ),
+                                }
+                            }
+                            Some(receipt)
+                        };
+                        let owner = Arc::new(super::PolicyCompletionOwner::default());
+                        let _owner = owner.install();
+                        let parent = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+                        let child = boundary(&analyzer);
+                        let (_, reads) = capture_query_reads(&analyzer, || {
+                            if let Some(receipt) = &receipt {
+                                receipt.replay(&analyzer);
+                            } else {
+                                emit();
+                            }
+                        });
+                        let expected = typed.clone().unwrap_or_else(|| gap.clone());
+                        assert_eq!(
+                            child.read_completion(),
+                            Err(expected),
+                            "{name}, {route}, raw_first={raw_first}"
+                        );
+                        let child_causes = child.captured_read_incompleteness();
+                        assert!(child_causes.contains(&Cause::StoreFailure(error.clone())));
+                        assert!(child_causes.contains(&gap));
+                        if let Some(typed) = &typed {
+                            assert!(child_causes.contains(typed));
+                        }
+                        // The equal bare reason is presented once even though
+                        // the raw and explicitly typed events both survive.
+                        assert_eq!(
+                            child_causes
+                                .iter()
+                                .filter(|cause| **cause == Cause::StoreFailure(error.clone()))
+                                .count(),
+                            1
+                        );
+                        let parent_errors = parent.context.recorded_store_errors();
+                        let child_errors = child.context.recorded_store_errors();
+                        let owned = owner.errors();
+                        for record in &owned {
+                            assert!(record.originated_in(&owner));
+                            assert!(child_errors.iter().any(|child| child.id() == record.id()));
+                        }
+                        owner.acknowledge();
+                        assert!(owned.iter().all(|record| {
+                            record
+                                .0
+                                .acknowledged
+                                .load(std::sync::atomic::Ordering::Acquire)
+                        }));
+                        let shared = parent_errors
+                            .iter()
+                            .map(|parent| {
+                                child_errors.iter().any(|child| parent.id() == child.id())
+                            })
+                            .collect::<Vec<_>>();
+                        let identity_shape = child_errors
+                            .iter()
+                            .map(|first| {
+                                child_errors
+                                    .iter()
+                                    .map(|second| first.id() == second.id())
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect::<Vec<_>>();
+                        let ids = child_errors
+                            .iter()
+                            .map(|record| record.id())
+                            .collect::<Vec<_>>();
+                        (
+                            (
+                                reads.channels(),
+                                reads.keys(),
+                                parent.read_completion(),
+                                child.read_completion(),
+                                parent.captured_read_incompleteness(),
+                                child_causes,
+                                parent_errors
+                                    .iter()
+                                    .map(|record| record.error().clone())
+                                    .collect::<Vec<_>>(),
+                                child_errors
+                                    .iter()
+                                    .map(|record| record.error().clone())
+                                    .collect::<Vec<_>>(),
+                                owned
+                                    .iter()
+                                    .map(|record| record.error().clone())
+                                    .collect::<Vec<_>>(),
+                                shared,
+                                identity_shape,
+                            ),
+                            ids,
+                        )
+                    };
+                    let (fresh, fresh_ids) = run("fresh");
+                    for route in ["deferred", "recaptured", "extended"] {
+                        let (replayed, replay_ids) = run(route);
+                        assert_eq!(
+                            fresh, replayed,
+                            "{name}, {route}, raw_first={raw_first}, typed={typed:?}"
+                        );
+                        assert!(
+                            fresh_ids.iter().all(|fresh| !replay_ids.contains(fresh)),
+                            "independent consumers get fresh store-error identities"
+                        );
+                    }
+                }
+            }
+        }
+        // Store-event metadata is bounded by distinct origins/reasons even
+        // when the same error is reported repeatedly before presentation dedup.
+        let mut completion = super::QueryCompletion::capturing();
+        let raw = CapturedCause::new(Cause::StoreFailure(error.clone()));
+        let typed = CapturedCause::new(Cause::StoreFailure(error));
+        let charge = |completion: &super::QueryCompletion| {
+            let captured = super::super::query_content::CapturedCompletion {
+                causes: completion.captured.as_ref().unwrap().items.clone(),
+                coverage: completion.coverage.clone(),
+                store_events: completion.store_events.clone(),
+            };
+            let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::allocated();
+            captured.retained_heap(&mut heap);
+            heap.total()
+        };
+        completion.capture_raw_store(&raw);
+        completion.record_interned(Arc::clone(&typed));
+        let before = charge(&completion);
+        for _ in 0..10_000 {
+            completion.capture_raw_store(&raw);
+            completion.record_interned(Arc::clone(&typed));
+        }
+        assert_eq!(charge(&completion), before);
+        assert_eq!(completion.store_events.len(), 2);
+        assert_eq!(completion.captured.unwrap().items.len(), 1);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#12792: channel-authoritative replay must preserve completion boundaries and store identities"
     )]
     fn captured_receipt_replay_preserves_boundaries_and_store_identity() {
@@ -7426,7 +9197,9 @@ mod read_ledger_scope_tests {
                     reason: "resolution_open_boundary",
                     cause: Some(DerivationExecutionCause::Provider),
                 },
-                Cause::StoreFailure(crate::analyzer::store::StoreError::new("receipt store")),
+                Cause::StoreFailure(brokk_bifrost_store_api::error::StoreError::new(
+                    "receipt store",
+                )),
             ] {
                 let run = |replay| {
                     let analyzer = MultiAnalyzer::default();
@@ -7722,7 +9495,7 @@ mod read_ledger_scope_tests {
             AttributedQueryReadIncomplete, ProjectFile, QueryLookupProvenance, QueryReadIncomplete,
             QueryReadReceipt, QueryReceiptReads,
         };
-        use crate::analyzer::store::cache_budget::RetainedHeap;
+        use brokk_bifrost_store_api::cache_budget::RetainedHeap;
         use std::mem::{size_of, size_of_val};
 
         let file = ProjectFile::new(std::env::current_dir().unwrap(), "Lookup.rs");
@@ -7748,6 +9521,7 @@ mod read_ledger_scope_tests {
         let receipts = [0, 1].map(|_| {
             Arc::new(QueryReadReceipt {
                 reads: QueryReceiptReads::Captured(Arc::clone(&reads)),
+                completion: Default::default(),
                 incomplete: vec![reason.clone()],
             })
         });
@@ -7806,7 +9580,8 @@ mod read_ledger_scope_tests {
             AnalyzerQueryScope, IAnalyzer, QueryReadIncomplete, QueryReadReceipt,
             QueryReceiptReads, capture_query_reads_deferred, replay_query_reads,
         };
-        use crate::analyzer::{MultiAnalyzer, store::cache_budget::RetainedHeap};
+        use crate::analyzer::MultiAnalyzer;
+        use brokk_bifrost_store_api::cache_budget::RetainedHeap;
         let analyzer = MultiAnalyzer::default();
         let read_origin = std::panic::Location::caller();
         let execution_origin = std::panic::Location::caller();
@@ -8189,8 +9964,8 @@ mod read_ledger_scope_tests {
             AnalyzerQueryScope, RequestWorkspaceSelectionError, request_workspace_snapshots,
         };
         use crate::analyzer::MultiAnalyzer;
-        use crate::analyzer::store::{GenerationId, WorkspaceId, WorkspaceSnapshotId};
         use brokk_bifrost_core::analyzer::carried_context::CarriedContext;
+        use brokk_bifrost_store_api::snapshot::{GenerationId, WorkspaceId, WorkspaceSnapshotId};
 
         let workspace_id = WorkspaceId::for_session();
         let snapshots = |revision| {
@@ -8223,7 +9998,7 @@ mod read_ledger_scope_tests {
         let context_after_close = {
             let outer = AnalyzerQueryScope::new(&analyzer);
             // This is the eager bind performed by TreeSitterAnalyzer::begin_query.
-            outer.context.bind_workspace_snapshots(&source);
+            outer.context.bind_workspace_snapshots(&source, None);
             source.store(Arc::clone(&second));
             // The first read occurs after publication; it must still see S1.
             assert!(Arc::ptr_eq(
@@ -8232,8 +10007,8 @@ mod read_ledger_scope_tests {
             ));
             {
                 let nested = AnalyzerQueryScope::new(&analyzer);
-                nested.context.bind_workspace_snapshots(&source);
-                nested.context.bind_workspace_snapshots(&other_source);
+                nested.context.bind_workspace_snapshots(&source, None);
+                nested.context.bind_workspace_snapshots(&other_source, None);
                 assert!(Arc::ptr_eq(
                     &request_workspace_snapshots(&source).unwrap(),
                     &first
@@ -8249,7 +10024,7 @@ mod read_ledger_scope_tests {
                     || {
                         carried.run(|| {
                             let nested = AnalyzerQueryScope::new(&analyzer);
-                            nested.context.bind_workspace_snapshots(&source);
+                            nested.context.bind_workspace_snapshots(&source, None);
                             assert_eq!(*request_workspace_snapshots(&source).unwrap(), *first);
                         });
                     },
@@ -8266,7 +10041,7 @@ mod read_ledger_scope_tests {
                     .spawn(|| {
                         let worker =
                             AnalyzerQueryScope::with_outer_request(&analyzer, Arc::clone(&request));
-                        worker.context.bind_workspace_snapshots(&source);
+                        worker.context.bind_workspace_snapshots(&source, None);
                         assert_eq!(*request_workspace_snapshots(&source).unwrap(), *first);
                     })
                     .join()
@@ -8281,7 +10056,7 @@ mod read_ledger_scope_tests {
             );
         });
         let next = AnalyzerQueryScope::new(&analyzer);
-        next.context.bind_workspace_snapshots(&source);
+        next.context.bind_workspace_snapshots(&source, None);
         assert!(Arc::ptr_eq(
             &request_workspace_snapshots(&source).unwrap(),
             &second
@@ -8425,7 +10200,7 @@ mod read_ledger_scope_tests {
     #[test]
     fn retained_fill_path_module_failures_are_isolated_both_ways() {
         use super::{AnalyzerQueryScope, path_module_request_failure_cell};
-        use crate::analyzer::store::StoreError;
+        use brokk_bifrost_store_api::error::StoreError;
         let analyzer = crate::analyzer::MultiAnalyzer::default();
         let _outer = AnalyzerQueryScope::new(&analyzer);
         let outer = path_module_request_failure_cell(crate::Language::JavaScript).unwrap();
@@ -9298,6 +11073,28 @@ mod memo_handle_tests {
             "a concurrent sibling owns neither failure channel"
         );
         assert!(outer.context.unacknowledged_store_error().is_none());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13871: an admission probe's store error escaped to the enclosing policy"
+    )]
+    fn inspect_keeps_discarded_store_failure_out_of_the_enclosing_policy() {
+        let analyzer = MultiAnalyzer::default();
+        let owner = Arc::new(PolicyCompletionOwner::default());
+        let _owner = owner.install();
+        let _policy = AnalyzerQueryScope::for_policy_evaluation(&analyzer);
+        let failed = QueryReadReceipt::inspect(&analyzer, || {
+            // Registration uses this direct path to report stored failures.
+            super::current_query_context()
+                .unwrap()
+                .record_store_error(StoreError::new("discarded admission probe"));
+            1
+        });
+        assert_eq!(failed, None);
+        assert!(owner.errors().is_empty());
+        assert_eq!(QueryReadReceipt::inspect(&analyzer, || 2), Some(2));
+        assert!(owner.errors().is_empty());
     }
 
     #[test]
@@ -10315,6 +12112,14 @@ mod listing_cell_receipt_tests {
         });
 
         let changed = BTreeSet::from([ProjectFile::new(project.root(), ".bifrostignore")]);
+        // Pending revalidation with unchanged rules preserves the listing pair's
+        // Arc storage allocations as well as view_stamp and walk lineage.
+        project.revalidate_symlink_omissions(&changed);
+        let (same_rules_filled, _) = captured_by(&registries, || cell.listing(project).unwrap());
+        assert!(Arc::ptr_eq(&old.0, &same_rules_filled.0));
+        assert!(Arc::ptr_eq(&old.1, &same_rules_filled.1));
+        assert_eq!(project.view_stamp(), generic);
+
         std::fs::write(
             project.root().join(".bifrostignore"),
             "another-nonmatching-pattern\n",
@@ -10362,8 +12167,16 @@ mod listing_cell_receipt_tests {
         assert_ne!(repeated, pending);
         assert!(direct_reads.is_bounded());
         assert_eq!(filled.0, direct.0);
-        assert!(Arc::ptr_eq(&old.0, &filled.0));
-        assert!(Arc::ptr_eq(&old.1, &filled.1));
+        assert_eq!(filled.0, old.0);
+        assert_eq!(filled.1, old.1);
+        // Changing .bifrostignore moves the rules digest even when every listed
+        // decision stays equal, so the cache rotates the pair's Arc identities
+        // to stop `old` from binding to the newer rules (#13095), while keeping
+        // view_stamp and walk lineage unchanged.
+        assert!(!Arc::ptr_eq(&old.0, &filled.0));
+        assert!(!Arc::ptr_eq(&old.1, &filled.1));
+        assert!(project.bind_listing(&old).is_err());
+        assert!(project.bind_listing(&filled).is_ok());
         assert!(Arc::ptr_eq(&filled.0, &hit.0));
         assert_eq!(project.view_stamp(), generic);
         assert_eq!(project.file_listing_stamp(), repeated);
@@ -10907,5 +12720,224 @@ mod captured_cause_tests {
                 .collect::<Vec<_>>(),
             dedup
         );
+    }
+}
+
+#[cfg(test)]
+mod request_listing_transport_tests {
+    use super::*;
+    use crate::analyzer::Language;
+    use brokk_bifrost_core::analyzer::project::{
+        FilesystemProject, IgnoreTestEnvironment, age_ignore_test_inputs,
+    };
+    use brokk_bifrost_core::analyzer::project_reads::measure_project_io;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#13095: ReadAttribution workers allocated their own listing holder instead of sharing the request's single observation"
+    )]
+    fn read_attribution_workers_share_the_requests_single_listing_observation() {
+        let temp = tempfile::tempdir().unwrap();
+        let _env = IgnoreTestEnvironment::new(&temp.path().join("home"));
+        let root = temp.path().join("repo");
+        let repo = git2::Repository::init(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        // A materialized submodule leaves the receipt structurally unknown, so
+        // every reader must observe privately.
+        let mut index = repo.index().unwrap();
+        index
+            .add(&git2::IndexEntry {
+                ctime: git2::IndexTime::new(0, 0),
+                mtime: git2::IndexTime::new(0, 0),
+                dev: 0,
+                ino: 0,
+                mode: 0o160000,
+                uid: 0,
+                gid: 0,
+                file_size: 0,
+                id: git2::Oid::from_str("1111111111111111111111111111111111111111").unwrap(),
+                flags: 0,
+                flags_extended: 0,
+                path: b"submodule".to_vec(),
+            })
+            .unwrap();
+        index.write().unwrap();
+        age_ignore_test_inputs(&root);
+        let project = FilesystemProject::new(&root).unwrap();
+        project.all_files_with_omissions().unwrap(); // the seed belongs to construction
+
+        let _request = path_module_request_state().expect("a fresh request scope");
+        let attribution = ReadAttribution::for_request();
+        let walks: usize = std::thread::scope(|scope| {
+            (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let _installed = attribution.install();
+                        measure_project_io(|| project.analyzable_files(Language::Rust).unwrap())
+                            .1
+                            .walks
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .sum()
+        });
+        assert_eq!(walks, 1);
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: an independent request opened inside another served the enclosing request's older files and matcher"
+    )]
+    fn an_independent_nested_request_gets_its_own_listing_holder() {
+        let temp = tempfile::tempdir().unwrap();
+        let _env = IgnoreTestEnvironment::new(&temp.path().join("home"));
+        let root = temp.path().join("repo");
+        git2::Repository::init(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(root.join(".bifrostignore"), "nothing.rs\n").unwrap();
+        age_ignore_test_inputs(&root);
+        let project = FilesystemProject::new(&root).unwrap();
+        project.all_files_with_omissions().unwrap(); // the seed belongs to construction
+
+        let outer = Arc::new(AnalyzerQueryContext::root());
+        let _outer = outer.enter();
+        assert_eq!(project.analyzable_files(Language::Rust).unwrap().len(), 1);
+        // An unreported ignore edit, then an independent request.
+        std::fs::write(root.join(".bifrostignore"), "a.rs\nmore\n").unwrap();
+        age_ignore_test_inputs(&root);
+        let nested = Arc::new(AnalyzerQueryContext::root());
+        let _nested = nested.enter();
+        let selected = project.analyzable_files(Language::Rust).unwrap();
+        assert!(selected.is_empty(), "{selected:?}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: a request re-entered without an overlapping guard, or on another thread, lost its listing holder and walked again"
+    )]
+    fn reentry_within_one_request_observes_the_workspace_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let _env = IgnoreTestEnvironment::new(&temp.path().join("home"));
+        let root = temp.path().join("repo");
+        let repo = git2::Repository::init(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        // A materialized submodule leaves the receipt structurally unknown, so
+        // every reader must observe privately.
+        let mut index = repo.index().unwrap();
+        index
+            .add(&git2::IndexEntry {
+                ctime: git2::IndexTime::new(0, 0),
+                mtime: git2::IndexTime::new(0, 0),
+                dev: 0,
+                ino: 0,
+                mode: 0o160000,
+                uid: 0,
+                gid: 0,
+                file_size: 0,
+                id: git2::Oid::from_str("1111111111111111111111111111111111111111").unwrap(),
+                flags: 0,
+                flags_extended: 0,
+                path: b"submodule".to_vec(),
+            })
+            .unwrap();
+        index.write().unwrap();
+        age_ignore_test_inputs(&root);
+        let project = FilesystemProject::new(&root).unwrap();
+        project.all_files_with_omissions().unwrap(); // the seed belongs to construction
+
+        let request = Arc::new(AnalyzerQueryContext::root());
+        let walk = || {
+            measure_project_io(|| project.analyzable_files(Language::Rust).unwrap())
+                .1
+                .walks
+        };
+        let first = {
+            let _entered = request.enter();
+            walk()
+        };
+        // Non-overlapping re-entry on this thread, then on another thread.
+        let second = {
+            let _entered = request.enter();
+            walk()
+        };
+        let third = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _entered = request.enter();
+                    walk()
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!((first, second, third), (1, 0, 0));
+    }
+
+    #[test]
+    #[hardwon(
+        "#13095: a clean worker reattached with with_outer_request lost the request's listing holder and walked again"
+    )]
+    fn a_clean_worker_attached_to_an_outer_request_reuses_its_observation() {
+        let temp = tempfile::tempdir().unwrap();
+        let _env = IgnoreTestEnvironment::new(&temp.path().join("home"));
+        let root = temp.path().join("repo");
+        let repo = git2::Repository::init(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        // A materialized submodule leaves the receipt structurally unknown, so
+        // every reader must observe privately.
+        let mut index = repo.index().unwrap();
+        index
+            .add(&git2::IndexEntry {
+                ctime: git2::IndexTime::new(0, 0),
+                mtime: git2::IndexTime::new(0, 0),
+                dev: 0,
+                ino: 0,
+                mode: 0o160000,
+                uid: 0,
+                gid: 0,
+                file_size: 0,
+                id: git2::Oid::from_str("1111111111111111111111111111111111111111").unwrap(),
+                flags: 0,
+                flags_extended: 0,
+                path: b"submodule".to_vec(),
+            })
+            .unwrap();
+        index.write().unwrap();
+        age_ignore_test_inputs(&root);
+        let project = FilesystemProject::new(&root).unwrap();
+        project.all_files_with_omissions().unwrap(); // the seed belongs to construction
+
+        let request = Arc::new(AnalyzerQueryContext::root());
+        let walk = || {
+            measure_project_io(|| project.analyzable_files(Language::Rust).unwrap())
+                .1
+                .walks
+        };
+        let first = {
+            let _entered = request.enter();
+            walk()
+        };
+        // A clean worker attaches the same outer request in a new context, as
+        // AnalyzerQueryScope::with_outer_request does.
+        let attached = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let context = Arc::new(AnalyzerQueryContext {
+                        outer_request: Arc::clone(&request.outer_request),
+                        ..Default::default()
+                    });
+                    let _entered = context.enter();
+                    walk()
+                })
+                .join()
+                .unwrap()
+        });
+        assert_eq!((first, attached), (1, 0));
     }
 }

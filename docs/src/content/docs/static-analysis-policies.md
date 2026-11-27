@@ -4310,7 +4310,8 @@ first, then hinted policies from longest to shortest; hints never change the rep
 `--policy-deadlines-ms <path>` reads a JSON object mapping non-empty policy IDs
 to integer milliseconds of at least 1, at most 256 entries; a relative path is
 read from the current directory. Each listed policy
-stops at its own deadline, counted from when its evaluation starts: it ends
+stops when the run has spent that long on it, counting the time to prepare
+the policy and to evaluate it but not the time it waits for a worker: it ends
 `inconclusive` with reason `rule_deadline_exceeded`, the exit status is 2, and
 `execution.timed_out_policy_ids` lists it, while the other policies keep
 running. A policy without an entry runs until the batch finishes.

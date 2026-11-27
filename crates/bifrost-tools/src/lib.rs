@@ -8,12 +8,12 @@ pub mod diff_scoring;
 pub mod file_tools;
 pub mod function_sources;
 pub mod model_context;
-pub mod program_point_selection;
+pub use brokk_bifrost_analysis::program_point_selection;
 pub mod relevance;
 pub mod result_incomplete;
 pub mod searchtools;
 pub mod searchtools_render;
-pub mod site_context;
+pub use brokk_bifrost_analysis::site_context;
 pub mod symbol_rename;
 
 #[cfg(any(test, feature = "test-support"))]

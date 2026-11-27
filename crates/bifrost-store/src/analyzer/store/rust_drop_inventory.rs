@@ -6,9 +6,11 @@
 use super::resolution::with_resolution_read_progress_handler;
 use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest;
-use rusqlite::{params, types::ValueRef};
+use rusqlite::{Connection, OptionalExtension, params, types::ValueRef};
 
-use super::{AnalyzerStore, Result, StoreError, WorkspaceSnapshots};
+use super::resolution_selection::SelectedResolutionMountInventory;
+use super::rust_unit_summaries::RustSummaryCurrentness;
+use super::{AnalyzerStore, Result, StoreError, WorkspaceSnapshotId, WorkspaceSnapshots};
 use crate::analyzer::canonical_hash::CanonicalHasher;
 
 /// Selected nominal identity, independent of summary content and source offsets.
@@ -39,16 +41,10 @@ pub enum RustDropInventoryReason {
     Cancelled,
 }
 
-fn digest(bytes: Vec<u8>) -> Result<StableDigest> {
-    Ok(StableDigest::from_array(bytes.try_into().map_err(
-        |_| StoreError::corrupt("Rust Drop inventory identity is not a 32-byte digest"),
-    )?))
-}
-
 /// One census macro boundary as the answer queries emit it (columns 6 to 9 of a
 /// kind 2 row). `None` for any column means the file was extracted before the
 /// path was recorded, and nothing about it can be certified.
-pub(super) struct RustCensusMacroBoundary {
+struct RustCensusMacroBoundary {
     absolute: Option<bool>,
     shadow_possible: Option<bool>,
     path: Option<Vec<String>>,
@@ -56,7 +52,7 @@ pub(super) struct RustCensusMacroBoundary {
 }
 
 impl RustCensusMacroBoundary {
-    pub(super) fn from_row(row: &rusqlite::Row<'_>) -> Result<Self> {
+    fn from_row(row: &rusqlite::Row<'_>) -> Result<Self> {
         Ok(Self {
             absolute: row.get(6)?,
             shadow_possible: row.get(7)?,
@@ -76,14 +72,14 @@ impl RustCensusMacroBoundary {
     /// census open. Without a selected standard library the audit does not
     /// apply, and every other shape (absolute path, possible import shadow,
     /// open crate environment, unknown path) fails closed.
-    pub(super) fn is_item_free(&self, selected_stdlib_revision: Option<&str>) -> bool {
+    fn is_item_free(&self, selected_stdlib_revision: Option<&str>) -> bool {
         use brokk_bifrost_rust::macro_matcher::{
             StandardMacroAuthority, StandardMacroIdentity, StandardMacroResolution,
             certify_standard_macro,
         };
         /// The structured census queries already exclude source shadows, open
-        /// environments and qualified roots owned by selected Cargo dependencies,
-        /// so the syntactic path decides.
+        /// environments and qualified roots owned by selected Cargo dependencies.
+        /// The caller separately checks the selected Cargo configuration.
         struct ClosedCrate;
         impl StandardMacroAuthority for ClosedCrate {
             fn resolution(&self) -> StandardMacroResolution<'_> {
@@ -117,6 +113,90 @@ impl RustCensusMacroBoundary {
     }
 }
 
+const CONFIGURATION_DIRECTORY_SQL: &str =
+    "SELECT walk.configuration_directory FROM selected_rust_unit_summaries AS unit
+     CROSS JOIN rust_resolution_unit_summary_walk_receipts AS walk
+       ON walk.summary_id = unit.summary_id
+     WHERE unit.unit_key = ?1";
+
+/// Only consult the crate's selected Cargo configuration if a macro
+/// otherwise qualifies for the item-free audit. An open or unproven extern
+/// prelude can rebind both a qualified root and the implicit std prelude
+/// (#14451). Feature completeness cannot introduce new extern names.
+pub(super) fn census_item_free_macro<'a>(
+    conn: &'a Connection,
+    snapshot: Option<&'a WorkspaceSnapshotId>,
+    owning_unit: StableDigest,
+    stdlib_revision: Option<&'a str>,
+) -> impl FnMut(&rusqlite::Row<'_>) -> Result<bool> + 'a {
+    let mut extern_prelude_closed = None;
+    move |row| {
+        if !RustCensusMacroBoundary::from_row(row)?.is_item_free(stdlib_revision) {
+            return Ok(false);
+        }
+        if let Some(closed) = extern_prelude_closed {
+            return Ok(closed);
+        }
+        let closed = if let Some(snapshot) = snapshot {
+            let directory: Option<String> = conn
+                .prepare_cached(CONFIGURATION_DIRECTORY_SQL)?
+                .query_row([owning_unit.as_bytes().as_slice()], |row| row.get(0))
+                .optional()?;
+            if let Some(directory) = directory {
+                let directory = std::path::Path::new(&directory);
+                super::rust_acquired_cargo_config::configuration_at_directory(
+                    conn,
+                    snapshot,
+                    &super::dependency_file_evidence::NonQueryEvidenceReadRecorder,
+                    directory,
+                )?
+                .is_some_and(|configuration| !configuration.has_extern_flags(directory))
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        extern_prelude_closed = Some(closed);
+        Ok(closed)
+    }
+}
+
+/// Whether a changed path is an input of the selected unit: an active member,
+/// any recorded input file (inactive placements and probe paths included), its
+/// manifest, or a non-source configuration file, unless the overlay matches
+/// the selected bytes.
+const OVERLAY_AFFECTS_SQL: &str = "SELECT EXISTS(
+               SELECT 1 FROM selected_rust_unit_summaries u
+               WHERE u.unit_key=?1
+                 AND NOT EXISTS(SELECT 1 FROM workspace_file_versions live
+                     WHERE live.workspace_id=u.workspace_id AND live.lang=u.lang
+                       AND live.generation=u.generation AND live.rel_path=?2
+                       AND live.valid_from<=u.revision
+                       AND (live.valid_until IS NULL OR u.revision<live.valid_until)
+                       AND live.blob_oid=?3)
+                 AND (EXISTS(SELECT 1 FROM resolution_unit_summary_members m
+                              WHERE m.summary_id=u.summary_id AND m.rel_path=?2)
+                   OR EXISTS(SELECT 1 FROM resolution_unit_summary_input_files f
+                              WHERE f.summary_id=u.summary_id AND f.rel_path=?2)
+                   OR EXISTS(SELECT 1 FROM workspace_file_versions manifest
+                              WHERE manifest.file_version_id=u.manifest_file_version_id
+                                AND manifest.rel_path=?2)
+                   OR EXISTS(SELECT 1 FROM workspace_file_versions configuration
+                              WHERE configuration.workspace_id=u.workspace_id
+                                AND configuration.lang=u.lang
+                                AND configuration.generation=u.generation
+                                AND configuration.rel_path=?2
+                                AND configuration.valid_from<=u.revision
+                                AND (configuration.valid_until IS NULL OR u.revision<configuration.valid_until)
+                                AND configuration.input_kind<>'source')))";
+
+fn digest(bytes: Vec<u8>) -> Result<StableDigest> {
+    Ok(StableDigest::from_array(bytes.try_into().map_err(
+        |_| StoreError::corrupt("Rust Drop inventory identity is not a 32-byte digest"),
+    )?))
+}
+
 impl AnalyzerStore {
     /// Whether one changed overlay path is an input to this canonical crate.
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -128,41 +208,16 @@ impl AnalyzerStore {
         overlay_oid: &git2::Oid,
     ) -> Result<bool> {
         let conn = self.read_conn_for_workspace(snapshots)?;
-        conn.prepare_cached(
-            "SELECT EXISTS(
-               SELECT 1 FROM selected_rust_unit_summaries u
-               WHERE u.unit_key=?1
-                 AND NOT EXISTS(SELECT 1 FROM workspace_file_versions live
-                     WHERE live.workspace_id=u.workspace_id AND live.lang=u.lang
-                       AND live.generation=u.generation AND live.rel_path=?2
-                       AND live.valid_from<=u.revision
-                       AND (live.valid_until IS NULL OR u.revision<live.valid_until)
-                       AND live.blob_oid=?3)
-                 AND (EXISTS(SELECT 1 FROM resolution_unit_summary_members m
-                              WHERE m.summary_id=u.summary_id AND m.rel_path=?2)
-                   OR EXISTS(SELECT 1 FROM rust_crate_broad_placements p
-                              WHERE p.topology_id=u.topology_id AND p.rel_path=?2)
-                   OR EXISTS(SELECT 1 FROM workspace_file_versions manifest
-                              WHERE manifest.file_version_id=u.manifest_file_version_id
-                                AND manifest.rel_path=?2)
-                   OR EXISTS(SELECT 1 FROM workspace_file_versions configuration
-                              WHERE configuration.workspace_id=u.workspace_id
-                                AND configuration.lang=u.lang
-                                AND configuration.generation=u.generation
-                                AND configuration.rel_path=?2
-                                AND configuration.valid_from<=u.revision
-                                AND (configuration.valid_until IS NULL OR u.revision<configuration.valid_until)
-                                AND configuration.input_kind<>'source')))",
-        )?
-        .query_row(
-            params![
-                owning_unit.as_bytes().as_slice(),
-                rel_path,
-                overlay_oid.to_string()
-            ],
-            |row| row.get(0),
-        )
-        .map_err(Into::into)
+        conn.prepare_cached(OVERLAY_AFFECTS_SQL)?
+            .query_row(
+                params![
+                    owning_unit.as_bytes().as_slice(),
+                    rel_path,
+                    overlay_oid.to_string()
+                ],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
     }
 
     /// Select one owning unit and nominal placement. The configuration digest
@@ -226,12 +281,16 @@ pub enum RustDropInventory {
 }
 
 /// Compact crate evidence held by the per-request memo, keyed by selected
-/// snapshot, owning unit and configuration. Contains no source text.
+/// snapshot, owning unit and configuration. Contains no source text and no
+/// currentness verdict: each answer takes the verdict of its own selection.
 #[derive(Debug, Clone)]
 pub struct RustDropCrateInventory {
     owning_unit: StableDigest,
     config_digest: StableDigest,
     reason: Option<RustDropInventoryReason>,
+    /// The scanned summary's digest. An answer certifies absence only under a
+    /// Current verdict for exactly this publication.
+    summary_digest: StableDigest,
     crate_digest: StableDigest,
     subjects: std::collections::HashSet<(Box<str>, StableDigest)>,
     witnesses: std::collections::HashMap<(StableDigest, Box<str>, StableDigest), StableDigest>,
@@ -246,6 +305,11 @@ impl brokk_bifrost_core::retention_budget::RetainedBytes for RustDropCrateInvent
 }
 
 impl RustDropCrateInventory {
+    /// The scanned summary's digest, which a Current verdict must certify.
+    pub fn summary_digest(&self) -> StableDigest {
+        self.summary_digest
+    }
+
     /// Rows retained after the streamed crate scan has finished.
     pub fn retained_rows(&self) -> usize {
         1 + self.subjects.len() + self.witnesses.len() + self.unverified_subjects.len()
@@ -270,8 +334,43 @@ impl RustDropCrateInventory {
         heap.total()
     }
 
-    /// Assemble a subject-bound answer without reading the store.
-    pub fn answer_for(&self, subject: &RustDropInventorySubject) -> RustDropInventory {
+    /// Assemble a subject-bound answer without reading the store. `current`
+    /// is the caller's verdict now ([`rust_summary_current_digest`]); without
+    /// one for the scanned summary only positive witnesses and content
+    /// reasons stand, and absence stays Unknown.
+    pub fn answer_for(
+        &self,
+        subject: &RustDropInventorySubject,
+        current: Option<StableDigest>,
+    ) -> RustDropInventory {
+        self.answer_with(subject, current != Some(self.summary_digest))
+    }
+
+    /// Whether this subject's answer depends on a verdict at all: only an
+    /// otherwise certified absence does. A positive witness and every content
+    /// or subject reason stand without one.
+    pub fn absence_needs_verdict(&self, subject: &RustDropInventorySubject) -> bool {
+        matches!(
+            self.answer_with(subject, false),
+            RustDropInventory::Absent { .. }
+        )
+    }
+
+    /// Whether only the missing Current verdict turned this subject's
+    /// absence into Unknown. Measures what the full-unit gate withholds.
+    pub fn negative_withheld_by_currentness(
+        &self,
+        subject: &RustDropInventorySubject,
+        current: Option<StableDigest>,
+    ) -> bool {
+        current != Some(self.summary_digest) && self.absence_needs_verdict(subject)
+    }
+
+    fn answer_with(
+        &self,
+        subject: &RustDropInventorySubject,
+        currentness_refused: bool,
+    ) -> RustDropInventory {
         assert_eq!(self.owning_unit, subject.owning_unit);
         assert_eq!(self.config_digest, subject.config_digest);
         let mut hasher = CanonicalHasher::new(b"bifrost:rust-drop-impl-inventory:v1");
@@ -311,6 +410,11 @@ impl RustDropCrateInventory {
                     .contains(&(subject.module_path.clone(), subject.identity_digest)))
                 .then_some(RustDropInventoryReason::OwnerMissing)
             })
+            // The verdict only withholds an absence: every content and
+            // subject-specific reason above keeps its own label and digest.
+            .or_else(|| {
+                currentness_refused.then_some(RustDropInventoryReason::PublicationIncomplete)
+            })
         {
             hasher.field("unknown", format!("{reason:?}").as_bytes());
             RustDropInventory::Unknown {
@@ -326,36 +430,49 @@ impl RustDropCrateInventory {
     }
 }
 
-impl AnalyzerStore {
-    pub fn rust_drop_inventory_answer(
-        &self,
-        snapshots: &WorkspaceSnapshots,
-        subject: &RustDropInventorySubject,
-        selected_stdlib_revision: Option<&str>,
-        cancellation: &CancellationToken,
-        charge_row: impl FnMut(),
-    ) -> Result<Option<(RustDropInventory, usize)>> {
-        let Some((inventory, rows)) = self.rust_drop_inventory_crate(
-            snapshots,
-            subject.owning_unit,
-            subject.config_digest,
-            selected_stdlib_revision,
-            cancellation,
-            charge_row,
-        )?
-        else {
-            return Ok(None);
-        };
-        if !inventory.stopped
-            && !inventory
-                .subjects
-                .contains(&(subject.module_path.clone(), subject.identity_digest))
-        {
-            return Ok(None);
-        }
-        Ok(Some((inventory.answer_for(subject), rows)))
-    }
+/// The owning unit's Current verdict on `selection`, as the summary digest it
+/// certifies, or None when it is Stale or Unavailable or no selection could be
+/// borrowed. The census readers scan on the snapshot reader; both connections
+/// read the same integrity-filtered selected publication, and a reader accepts
+/// the verdict only when this digest equals the summary it scanned, so a
+/// verdict for any other publication withholds absence instead of
+/// certifying it. Cancellation is an error.
+pub fn rust_summary_current_digest(
+    selection: Option<&SelectedResolutionMountInventory<'_>>,
+    owning_unit: StableDigest,
+    cancellation: &CancellationToken,
+) -> Result<Option<StableDigest>> {
+    let Some(selection) = selection else {
+        return Ok(None);
+    };
+    Ok(
+        match selection.rust_summary_currentness(owning_unit.as_bytes(), cancellation)? {
+            RustSummaryCurrentness::Current { summary_digest } => {
+                Some(StableDigest::from_array(summary_digest))
+            }
+            RustSummaryCurrentness::Stale | RustSummaryCurrentness::Unavailable => None,
+        },
+    )
+}
 
+/// Whether a verdict may still be returned on `selection`: neither its own
+/// selected read nor the caller has been cancelled. A verdict reused from a
+/// memo must pass the same check a fresh one makes, so warm and cold answers
+/// both stop. Cancellation is an error.
+pub fn check_selected_verdict_read(
+    selection: &SelectedResolutionMountInventory<'_>,
+    cancellation: &CancellationToken,
+) -> Result<()> {
+    if cancellation.is_cancelled() || selection.selected_read_cancellation().is_cancelled() {
+        return Err(StoreError::cancelled("Rust summary verdict read cancelled"));
+    }
+    Ok(())
+}
+
+impl AnalyzerStore {
+    /// Scan one selected owning crate. The census holds no verdict: each
+    /// answer certifies absence only under its caller's Current verdict for
+    /// the scanned summary digest (see [`RustDropCrateInventory::answer_for`]).
     #[allow(clippy::too_many_arguments)]
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn rust_drop_inventory_crate(
@@ -367,23 +484,30 @@ impl AnalyzerStore {
         cancellation: &CancellationToken,
         mut charge_row: impl FnMut(),
     ) -> Result<Option<(RustDropCrateInventory, usize)>> {
-        let conn = self.read_conn_for_workspace(snapshots)?;
-        let mut charged = 0;
         let mut inventory = RustDropCrateInventory {
             owning_unit,
             config_digest,
             reason: None,
+            summary_digest: StableDigest::from_array([0; 32]),
             crate_digest: StableDigest::from_array([0; 32]),
             subjects: std::collections::HashSet::new(),
             witnesses: std::collections::HashMap::new(),
             unverified_subjects: std::collections::HashSet::new(),
             stopped: false,
         };
+        let conn = self.read_conn_for_workspace(snapshots)?;
+        let mut charged = 0;
         let mut placement_digests = Vec::new();
         let result = with_resolution_read_progress_handler(&conn, cancellation, |conn| {
             let mut statement =
                 conn.prepare_cached(include_str!("rust_drop_inventory_answer.sql"))?;
             let mut rows = statement.query(params![owning_unit.as_bytes().as_slice()])?;
+            let mut item_free_macro = census_item_free_macro(
+                conn,
+                snapshots.get("rust"),
+                owning_unit,
+                selected_stdlib_revision,
+            );
             let mut semantic_rows: Vec<[u8; 32]> = Vec::new();
             let mut placement = Vec::new();
             let mut header = 0;
@@ -450,6 +574,7 @@ impl AnalyzerStore {
                 match row_kind {
                     0 => {
                         header += 1;
+                        inventory.summary_digest = digest(row.get(2)?)?;
                         let subjects: Vec<(Box<str>, String)> =
                             serde_json::from_str(&row.get::<_, String>(9)?).map_err(|error| {
                                 StoreError::corrupt(format!(
@@ -476,8 +601,7 @@ impl AnalyzerStore {
                                 .insert((module, StableDigest::from_array(bytes)));
                         }
                         // The summary's `complete` flag (column 4) is not a gate:
-                        // besides topology completeness, which is gated directly
-                        // below, it folds unresolved imports, re-exports, open
+                        // it folds unresolved imports, re-exports, open
                         // export inventories, visibility and unavailable
                         // dependency summaries. Impls are enumerated from each
                         // member's census and every impl's subject and trait
@@ -493,9 +617,7 @@ impl AnalyzerStore {
                         // on the aggregate flag would therefore withhold every
                         // local Drop proof when an unrelated dependency is
                         // unavailable.
-                        if row.get::<_, String>(5)? != "complete"
-                            || row.get::<_, String>(7)? != "complete"
-                        {
+                        if row.get::<_, String>(5)? != "complete" {
                             put(6, RustDropInventoryReason::PublicationIncomplete);
                         }
                     }
@@ -521,10 +643,7 @@ impl AnalyzerStore {
                     2 => {
                         let kind = row.get::<_, i64>(4)?;
                         // Only a macro boundary (kind 0) can be certified item-free.
-                        if kind != 0
-                            || !RustCensusMacroBoundary::from_row(row)?
-                                .is_item_free(selected_stdlib_revision)
-                        {
+                        if kind != 0 || !item_free_macro(row)? {
                             put(2, RustDropInventoryReason::Boundary(kind as u8));
                         }
                     }
@@ -593,7 +712,6 @@ impl AnalyzerStore {
                             put(3, RustDropInventoryReason::ModuleUniverseOpen);
                         }
                     }
-                    7 => put(3, RustDropInventoryReason::ModuleUniverseOpen),
                     8 => put(4, RustDropInventoryReason::UnpairedImpl),
                     10 => {}
                     11 => {
@@ -712,6 +830,253 @@ mod macro_boundary_tests {
                 _ => open.environment_open = Some(true),
             }
             assert!(!open.is_item_free(Some(AUDITED)), "field {field}");
+        }
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl AnalyzerStore {
+    /// Temporary oracle while topologies are still written: for every selected
+    /// unit, the topology values the Drop and Copy readers stop reading against
+    /// the summary values that replace them. Gap rows keep their multiplicity
+    /// because each one enters the Drop crate digest; the Copy header hashes the
+    /// topology digest and inventory flag, so the summary's one
+    /// context-publication read and its context inventory flag must carry the
+    /// same values. Returns the units and topology gap rows checked and a
+    /// description of each mismatch.
+    #[doc(hidden)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only frozen topology comparison"
+    )]
+    pub fn rust_summary_topology_parity_for_test(
+        &self,
+        snapshots: &WorkspaceSnapshots,
+    ) -> Result<(usize, usize, Vec<String>)> {
+        let conn = self.read_conn_for_workspace(snapshots)?;
+        let mut statement = conn.prepare_cached(
+            "SELECT hex(u.unit_key), t.publication_state,
+               (SELECT json_group_array(json_array(gap_kind, subject)) FROM (
+                  SELECT gap_kind, subject FROM rust_crate_gaps AS g
+                  WHERE g.topology_id = u.topology_id ORDER BY 1, 2)),
+               (SELECT json_group_array(json_array(gap_kind, subject)) FROM (
+                  SELECT gap_kind, subject FROM rust_resolution_unit_summary_all_gaps AS g
+                  WHERE g.summary_id = u.summary_id AND g.gap_kind <> 'conditional_binding'
+                  ORDER BY 1, 2)),
+               (SELECT json_group_array(source.rel_path)
+                FROM rust_crate_container_sources AS source
+                WHERE source.topology_id = u.topology_id AND NOT EXISTS (
+                  SELECT 1 FROM resolution_unit_summary_members AS m
+                  WHERE m.summary_id = u.summary_id AND m.blob_id = source.blob_id
+                    AND m.rel_path = source.rel_path)),
+               (SELECT json_group_array(hex(r.digest))
+                FROM resolution_unit_summary_reads AS r
+                WHERE r.summary_id = u.summary_id AND r.kind = 'context_publication'),
+               hex(t.topology_digest), t.inventory_complete, c.inventory_complete
+             FROM selected_rust_unit_summaries AS u
+             LEFT JOIN rust_crate_topologies AS t ON t.topology_id = u.topology_id
+             LEFT JOIN rust_resolution_unit_summary_contexts AS c ON c.summary_id = u.summary_id
+             ORDER BY u.unit_key",
+        )?;
+        let mut units = 0;
+        let mut gap_rows = 0;
+        let mut mismatches = Vec::new();
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            units += 1;
+            let unit: String = row.get(0)?;
+            let state: Option<String> = row.get(1)?;
+            let (topology_gaps, summary_gaps): (String, String) = (row.get(2)?, row.get(3)?);
+            let omitted: String = row.get(4)?;
+            gap_rows += serde_json::from_str::<Vec<serde_json::Value>>(&topology_gaps)
+                .map_err(|error| StoreError::corrupt(error.to_string()))?
+                .len();
+            if state.as_deref() != Some("complete") {
+                mismatches.push(format!("{unit}: topology state {state:?}"));
+            }
+            if topology_gaps != summary_gaps {
+                mismatches.push(format!(
+                    "{unit}: topology gaps {topology_gaps} != summary gaps {summary_gaps}"
+                ));
+            }
+            if omitted != "[]" {
+                mismatches.push(format!("{unit}: container sources omitted {omitted}"));
+            }
+            let publications: String = row.get(5)?;
+            let topology_digest: Option<String> = row.get(6)?;
+            if topology_digest
+                .as_ref()
+                .is_none_or(|digest| publications != format!("[\"{digest}\"]"))
+            {
+                mismatches.push(format!(
+                    "{unit}: context publication reads {publications} != topology digest {topology_digest:?}"
+                ));
+            }
+            let (topology_inventory, context_inventory): (Option<i64>, Option<i64>) =
+                (row.get(7)?, row.get(8)?);
+            if topology_inventory != context_inventory {
+                mismatches.push(format!(
+                    "{unit}: topology inventory {topology_inventory:?} != context inventory {context_inventory:?}"
+                ));
+            }
+        }
+        Ok((units, gap_rows, mismatches))
+    }
+}
+
+/// Every topology-owned table a statement reads, through views included, as
+/// SQLite's authorizer reports them while preparing it. A query plan names
+/// tables by alias, so plan text alone cannot rule out a topology read.
+#[cfg(test)]
+pub(in crate::analyzer::store) fn topology_tables_read(
+    conn: &rusqlite::Connection,
+    sql: &str,
+) -> std::collections::BTreeSet<String> {
+    use rusqlite::hooks::{AuthAction, Authorization};
+    let reads = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+    let sink = std::sync::Arc::clone(&reads);
+    super::connection_authorizer::compose_guard(conn, move |ctx| {
+        if let AuthAction::Read { table_name, .. } = ctx.action
+            && table_name.starts_with("rust_crate_")
+        {
+            sink.lock().unwrap().insert(table_name.to_owned());
+        }
+        Authorization::Allow
+    })
+    .unwrap();
+    conn.prepare(sql)
+        .unwrap_or_else(|error| panic!("prepare {sql}: {error}"));
+    conn.authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> Authorization>)
+        .unwrap();
+    std::mem::take(&mut *reads.lock().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+    use brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest;
+    use brokk_bifrost_test_macros::hardwon;
+
+    use super::super::AnalyzerStore;
+    use super::{
+        RustDropCrateInventory, RustDropInventory, RustDropInventoryReason,
+        RustDropInventorySubject,
+    };
+
+    #[test]
+    #[hardwon(
+        "#11173: a refused Current verdict replaced the subject's UnverifiedImplItems reason"
+    )]
+    fn refused_verdict_withholds_only_an_absence() {
+        let subject = |identity: u8| RustDropInventorySubject {
+            owning_unit: StableDigest::from_array([1; 32]),
+            module_path: "crate".into(),
+            identity_digest: StableDigest::from_array([identity; 32]),
+            config_digest: StableDigest::from_array([3; 32]),
+        };
+        let (clean, unverified, missing) = (subject(10), subject(11), subject(12));
+        let scanned = StableDigest::from_array([5; 32]);
+        let inventory = RustDropCrateInventory {
+            owning_unit: clean.owning_unit,
+            config_digest: clean.config_digest,
+            reason: None,
+            summary_digest: scanned,
+            crate_digest: StableDigest::from_array([4; 32]),
+            subjects: [clean.clone(), unverified.clone()]
+                .into_iter()
+                .map(|subject| (subject.module_path, subject.identity_digest))
+                .collect(),
+            witnesses: Default::default(),
+            unverified_subjects: [(
+                unverified.owning_unit,
+                unverified.module_path.clone(),
+                unverified.identity_digest,
+            )]
+            .into(),
+            stopped: false,
+        };
+        let reason = |answer| match answer {
+            RustDropInventory::Unknown { reason, .. } => Some(reason),
+            RustDropInventory::Absent { .. } => None,
+            RustDropInventory::Present { .. } => panic!("no witness: {answer:?}"),
+        };
+        // One census answered under each verdict in turn, as memo hits are:
+        // Current for the scanned summary, no verdict, and a verdict for
+        // another publication. The census itself carries no verdict.
+        let other = StableDigest::from_array([6; 32]);
+        for (current, refused) in [(Some(scanned), false), (None, true), (Some(other), true)] {
+            // Subject-specific reasons the scan proved are kept either way.
+            assert_eq!(
+                reason(inventory.answer_for(&unverified, current)),
+                Some(RustDropInventoryReason::UnverifiedImplItems)
+            );
+            assert_eq!(
+                reason(inventory.answer_for(&missing, current)),
+                Some(RustDropInventoryReason::OwnerMissing)
+            );
+            assert!(!inventory.negative_withheld_by_currentness(&unverified, current));
+            // Only the otherwise certified absence is withheld.
+            assert_eq!(
+                reason(inventory.answer_for(&clean, current)),
+                refused.then_some(RustDropInventoryReason::PublicationIncomplete),
+                "{current:?}"
+            );
+            assert_eq!(
+                inventory.negative_withheld_by_currentness(&clean, current),
+                refused
+            );
+        }
+    }
+
+    /// Drop's question, answer and overlay statements read only selected
+    /// summary rows: no topology table (directly or through a view) and no
+    /// scan of every unit's summary rows, under both statistics states.
+    #[test]
+    fn drop_inventory_statements_read_no_topology_rows() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        store
+            .select_writer_workspace_snapshots(&conn, &Default::default())
+            .unwrap();
+        let statements = [
+            ("answer", include_str!("rust_drop_inventory_answer.sql")),
+            ("question", include_str!("rust_drop_inventory_question.sql")),
+            ("overlay", super::OVERLAY_AFFECTS_SQL),
+            (
+                "configuration directory",
+                super::CONFIGURATION_DIRECTORY_SQL,
+            ),
+        ];
+        for (name, sql) in statements {
+            let tables = super::topology_tables_read(&conn, sql);
+            assert!(tables.is_empty(), "{name} reads topology tables {tables:?}");
+        }
+        // The statistics-free state must be installed before ANALYZE runs.
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            for (name, sql) in statements {
+                let mut explain = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+                let unbound = explain.parameter_count();
+                let plan = explain
+                    .query_map(
+                        rusqlite::params_from_iter(std::iter::repeat_n(
+                            rusqlite::types::Null,
+                            unbound,
+                        )),
+                        |row| row.get::<_, String>(3),
+                    )
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                for step in &plan {
+                    assert!(
+                        !(step.starts_with("SCAN")
+                            && (step.contains("rust_resolution_unit_summary_")
+                                || step.contains("resolution_unit_summary_"))),
+                        "{name} {state:?}: {step}: {plan:?}"
+                    );
+                }
+            }
         }
     }
 }

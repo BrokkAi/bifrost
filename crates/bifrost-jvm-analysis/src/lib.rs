@@ -81,6 +81,43 @@ fn __brokk_bifrost_language_supports_v1()
 #[cfg(any(test, feature = "test-support"))]
 pub mod native_resolution_test_support {
     pub use crate::analyzer::jvm::jmod_artifact::test_module_info_class_bytes as jmod_module_info_class_bytes;
+    /// The Java analyzer's JVM external-index production diagnostics, for a
+    /// failing assertion. Only an external miss builds this index, and any of
+    /// its diagnostics turns that miss into `ExternalDeclaredUnindexed`.
+    /// `retained` is the index the miss read, or "unbuilt" when its fill was
+    /// not kept: a fill with an execution-dependent gap is refused (#8201).
+    /// `fresh` is built now from the current configuration and project,
+    /// outside this analyzer's slot, which shows whether that index's gap
+    /// still occurs. The process-wide memo can answer it only with an earlier
+    /// build of the same declared inputs that had no execution-dependent gap.
+    /// The index excludes JDK JMOD sets, which reach queries through the
+    /// activated model, so it says nothing about an open model read.
+    pub fn java_external_index_diagnostics(
+        analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+    ) -> String {
+        let Some(java) = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
+            crate::analyzer::java::JavaAnalyzer,
+        >(analyzer) else {
+            return "no Java analyzer".to_owned();
+        };
+        let retained = java
+            .external_index
+            .retained(java)
+            .map(|index| format!("{:#?}", index.production_diagnostics()));
+        let project =
+            brokk_bifrost_analysis::analyzer::workspace::generation_dependency_discovery_project(
+                java,
+            );
+        let fresh = crate::analyzer::jvm::external::JvmExternalDeclarationIndex::build_for_project(
+            &java.java_config,
+            project.as_ref(),
+        );
+        format!(
+            "retained: {}\nfresh: {:#?}",
+            retained.as_deref().unwrap_or("unbuilt"),
+            fresh.production_diagnostics()
+        )
+    }
     /// Test-only fixed owner evidence, deliberately without the scala library.
     /// This is not a product model: it isolates default-provider scope replay.
     pub fn scala_library_scope_fixture(
@@ -131,6 +168,7 @@ pub mod native_resolution_test_support {
             )
             .unwrap();
         let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),

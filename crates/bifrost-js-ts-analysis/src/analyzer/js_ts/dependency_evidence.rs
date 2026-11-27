@@ -2337,7 +2337,7 @@ fn exact_npm_version(raw: &str) -> Option<String> {
     brokk_bifrost_js_ts::npm_version::normalize_exact_npm_version(raw).ok()
 }
 
-pub use brokk_bifrost_js_ts::npm_version::{NpmVersionError, NpmVersionRange};
+pub use brokk_bifrost_js_ts::npm_version::{NPM_ECOSYSTEM, NpmVersionError, NpmVersionRange};
 
 /// Apply an npm predicate to one shared evidence row, without discovery or joins.
 /// `None` retains uncertainty for incomplete, non-exact or other-ecosystem facts.
@@ -2349,7 +2349,7 @@ pub fn npm_dependency_version_matches(
     range: &NpmVersionRange,
 ) -> Result<Option<bool>, NpmVersionError> {
     use brokk_bifrost_analysis::analyzer::semantic_model::DependencyEvidenceKind;
-    if row.ecosystem != "npm"
+    if row.ecosystem != NPM_ECOSYSTEM
         || !row.complete
         || !matches!(
             row.kind,

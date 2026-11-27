@@ -140,12 +140,7 @@ fn reaches_no_symlink(root: &Path, rel_path: &Path, clean: &mut HashSet<PathBuf>
             Ok(_) => {
                 clean.insert(prefix.clone());
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
+            Err(error) if crate::path_utils::is_removed_path_error(&error) => {
                 return true;
             }
             Err(_) => return false,

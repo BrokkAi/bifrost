@@ -2470,16 +2470,11 @@ fn record_projection_diagnostic(
         PolicyDiagnosticImpact::RunIncomplete,
         crate::finding::PolicyDiagnosticExecutionCause::Known(None),
     );
-    if let Some(diagnostic) = super::evaluator::incomplete_run_diagnostic(code, message) {
-        *diagnostics_truncated |= insert_policy_diagnostic_bounded(
-            diagnostics,
-            diagnostic.with_execution_cause(None),
-            budget.max_diagnostics(),
-        );
-    } else {
-        diagnostics.record_omitted_severity(PolicyDiagnosticSeverity::Warning);
-        *diagnostics_truncated = true;
-    }
+    *diagnostics_truncated |= insert_policy_diagnostic_bounded(
+        diagnostics,
+        super::evaluator::incomplete_run_diagnostic(code, message).with_execution_cause(None),
+        budget.max_diagnostics(),
+    );
 }
 
 #[derive(Debug)]

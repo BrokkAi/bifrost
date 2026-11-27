@@ -3,30 +3,34 @@
 //! The legacy workspace graph remains in the parent module. This module owns
 //! the selected canonical path so its eventual cutover is a module operation.
 
-use crate::analyzer::resolution::reference_vocabulary::WithheldReference;
 use crate::analyzer::store::resolution_operation::graph_stage::{
     GraphBuildSelectionUnavailable, GraphSkippedCallers, certify_graph_callers,
 };
+use brokk_bifrost_store_api::reference_vocabulary::WithheldReference;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::super::inverted_edges::MAX_CALLSITES;
 use super::super::{ReferenceKind, UsageHitKind, UsageHitSurface, UsageProof};
 use super::*;
+use crate::analyzer::resolution::ResolutionBatchMetrics;
 #[cfg(any(test, feature = "test-support"))]
 use crate::analyzer::resolution::{
-    BindingFragmentId, FactReferenceEdgeCatalog, FactReferenceEdgeDeclarationDomain,
-    FactReferenceEdgeDomainStatus, FactResolutionSource, SelectedFactResolutionSnapshot,
-    stage_selected_reference_edge_batches, validate_selected_reference_edge_coverage,
+    FactReferenceEdgeCatalog, FactReferenceEdgeDeclarationDomain, FactReferenceEdgeDomainStatus,
+    FactResolutionSource, SelectedFactResolutionSnapshot, stage_selected_reference_edge_batches,
+    validate_selected_reference_edge_coverage,
 };
-use crate::analyzer::resolution::{ResolutionBatchMetrics, ResolutionCompletion};
-use crate::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome;
-use crate::analyzer::store::{Result as StoreResult, StoreError};
+use crate::analyzer::store::Result as StoreResult;
 use crate::analyzer::structural::reference_edges::{
     EdgeCompleteness, EdgeIncompleteReason, ReferenceEdgeRow,
 };
 use crate::analyzer::structural::{EdgeAxis, EdgeProvenance};
 use brokk_bifrost_core::analyzer::usages::inverted_edges::UsageReferenceKind;
 use brokk_bifrost_core::analyzer::usages::model::ReferenceFacets;
+use brokk_bifrost_store_api::error::StoreError;
+#[cfg(any(test, feature = "test-support"))]
+use brokk_bifrost_store_api::resolution::BindingFragmentId;
+use brokk_bifrost_store_api::resolution::ResolutionCompletion;
+use brokk_bifrost_store_api::selection::SelectedResolutionOperationOutcome;
 
 /// Canonical-only metadata layered over the unchanged legacy graph catalog.
 ///

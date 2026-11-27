@@ -65,7 +65,7 @@ package consumer; import api.ImportedTarget; class ImportedUser { int read(Impor
 
 <!-- code-query-case:field-read:expected -->
 ```json
-{"results":[{"enclosing_declaration":{"end_line":1,"fq_name":"User.read","kind":"function","language":"java","path":"User.java","signature":"(Target)","start_line":1},"language":"java","path":"User.java","proof":"proven","provenance":[{"seed":{"end_line":1,"kind":"class","path":"Target.java","result_type":"structural_match","start_line":1},"steps":[{"op":"enclosing_decl","result":{"end_line":1,"fq_name":"Target","kind":"class","path":"Target.java","result_type":"declaration","start_line":1}},{"op":"members","result":{"end_line":1,"fq_name":"Target.status","kind":"field","path":"Target.java","result_type":"declaration","start_line":1}},{"op":"references_of","result":{"path":"User.java","proof":"proven","range":{"end_column":60,"end_line":1,"start_column":54,"start_line":1},"reference_facets":{"known":[],"undecided":["field_read","field_write","static_reference"]},"result_type":"reference_site","target_fq_name":"Target.status"}}]}],"range":{"end_column":60,"end_line":1,"start_column":54,"start_line":1},"reference_facets":{"known":[],"undecided":["field_read","field_write","static_reference"]},"result_type":"reference_site","target":{"end_line":1,"fq_name":"Target.status","kind":"field","language":"java","path":"Target.java","signature":"int status;","start_line":1},"usage_kind":"reference"}],"truncated":false}
+{"results":[{"enclosing_declaration":{"end_line":1,"fq_name":"User.read","kind":"function","language":"java","path":"User.java","signature":"(Target)","start_line":1},"language":"java","path":"User.java","proof":"proven","provenance":[{"seed":{"end_line":1,"kind":"class","path":"Target.java","result_type":"structural_match","start_line":1},"steps":[{"op":"enclosing_decl","result":{"end_line":1,"fq_name":"Target","kind":"class","path":"Target.java","result_type":"declaration","start_line":1}},{"op":"members","result":{"end_line":1,"fq_name":"Target.status","kind":"field","path":"Target.java","result_type":"declaration","start_line":1}},{"op":"references_of","result":{"path":"User.java","proof":"proven","range":{"end_column":60,"end_line":1,"start_column":54,"start_line":1},"reference_facets":{"known":["field_read"],"undecided":["static_reference"]},"result_type":"reference_site","target_fq_name":"Target.status"}}]}],"range":{"end_column":60,"end_line":1,"start_column":54,"start_line":1},"reference_facets":{"known":["field_read"],"undecided":["static_reference"]},"result_type":"reference_site","target":{"end_line":1,"fq_name":"Target.status","kind":"field","language":"java","path":"Target.java","signature":"int status;","start_line":1},"usage_kind":"reference"}],"truncated":false}
 ```
 
 ## Reference Filters
@@ -281,10 +281,10 @@ Accepted kinds are `method_call`, `constructor_call`, `field_read`, `field_write
                   "start_line": 1
                 },
                 "reference_facets": {
-                  "known": [],
+                  "known": [
+                    "field_read"
+                  ],
                   "undecided": [
-                    "field_read",
-                    "field_write",
                     "static_reference"
                   ]
                 },
@@ -346,33 +346,86 @@ To inspect all direct members of a type without attributing nested member bodies
       "message": "uses omitted 2 candidate reference sites in User.java because the structured usage analyzer did not confirm every exact edge",
       "step_index": 2,
       "step_op": "uses"
-    },
-    {
-      "code": "reference_kind_undecided",
-      "impact": "incomplete",
-      "incompleteness": "content",
-      "language": "java",
-      "message": "reference sites without a classified kind could not be excluded for requested kinds [\"field_read\"]: [\"User.java:1@53\"]",
-      "step_index": 2,
-      "step_op": "uses"
-    },
-    {
-      "cause_codes": [
-        "uses_candidate_unresolved",
-        "uses_definition_projection_missing",
-        "reference_kind_undecided"
-      ],
-      "code": "step_produced_no_rows",
-      "impact": "advisory",
-      "incompleteness": "content",
-      "language": "workspace",
-      "message": "step `uses` produced 0 rows from 1 input row(s) after incomplete step execution",
-      "no_rows_reason": "incomplete",
-      "step_index": 2,
-      "step_op": "uses"
     }
   ],
-  "results": [],
+  "results": [
+    {
+      "end_line": 1,
+      "fq_name": "Target.status",
+      "kind": "field",
+      "language": "java",
+      "path": "Target.java",
+      "provenance": [
+        {
+          "seed": {
+            "end_line": 1,
+            "kind": "class",
+            "path": "User.java",
+            "result_type": "structural_match",
+            "start_line": 1
+          },
+          "steps": [
+            {
+              "op": "enclosing_decl",
+              "result": {
+                "end_line": 1,
+                "fq_name": "User",
+                "kind": "class",
+                "path": "User.java",
+                "result_type": "declaration",
+                "start_line": 1
+              }
+            },
+            {
+              "op": "members",
+              "result": {
+                "end_line": 1,
+                "fq_name": "User.read",
+                "kind": "function",
+                "path": "User.java",
+                "result_type": "declaration",
+                "start_line": 1
+              }
+            },
+            {
+              "op": "uses",
+              "result": {
+                "end_line": 1,
+                "fq_name": "Target.status",
+                "kind": "field",
+                "path": "Target.java",
+                "result_type": "declaration",
+                "start_line": 1
+              },
+              "via": {
+                "path": "User.java",
+                "proof": "proven",
+                "range": {
+                  "end_column": 60,
+                  "end_line": 1,
+                  "start_column": 54,
+                  "start_line": 1
+                },
+                "reference_facets": {
+                  "known": [
+                    "field_read"
+                  ],
+                  "undecided": [
+                    "static_reference"
+                  ]
+                },
+                "result_type": "reference_site",
+                "target_fq_name": "Target.status"
+              }
+            }
+          ]
+        }
+      ],
+      "result_type": "declaration",
+      "signature": "int status;",
+      "start_line": 1
+    }
+  ],
   "truncated": false
 }
 ```
@@ -462,7 +515,7 @@ The packaged Java fixture makes the composition executable: the reference is in 
 
 <!-- code-query-case:reference-import:expected -->
 ```json
-{"results":[{"language":"java","package_fq":"api","package_syntactic":true,"path":"api/ImportedTarget.java","provenance":[{"seed":{"end_line":1,"kind":"class","path":"api/ImportedTarget.java","result_type":"structural_match","start_line":1},"steps":[{"op":"enclosing_decl","result":{"end_line":1,"fq_name":"api.ImportedTarget","kind":"class","path":"api/ImportedTarget.java","result_type":"declaration","start_line":1}},{"op":"members","result":{"end_line":1,"fq_name":"api.ImportedTarget.value","kind":"field","path":"api/ImportedTarget.java","result_type":"declaration","start_line":1}},{"op":"references_of","result":{"path":"consumer/ImportedUser.java","proof":"proven","range":{"end_column":120,"end_line":1,"start_column":115,"start_line":1},"reference_facets":{"known":[],"undecided":["field_read","field_write","static_reference"]},"result_type":"reference_site","target_fq_name":"api.ImportedTarget.value"}},{"op":"file_of","result":{"path":"consumer/ImportedUser.java","result_type":"file"}},{"op":"imports_of","result":{"path":"api/ImportedTarget.java","result_type":"file"}}]}],"result_type":"file"}],"truncated":false}
+{"results":[{"language":"java","package_fq":"api","package_syntactic":true,"path":"api/ImportedTarget.java","provenance":[{"seed":{"end_line":1,"kind":"class","path":"api/ImportedTarget.java","result_type":"structural_match","start_line":1},"steps":[{"op":"enclosing_decl","result":{"end_line":1,"fq_name":"api.ImportedTarget","kind":"class","path":"api/ImportedTarget.java","result_type":"declaration","start_line":1}},{"op":"members","result":{"end_line":1,"fq_name":"api.ImportedTarget.value","kind":"field","path":"api/ImportedTarget.java","result_type":"declaration","start_line":1}},{"op":"references_of","result":{"path":"consumer/ImportedUser.java","proof":"proven","range":{"end_column":120,"end_line":1,"start_column":115,"start_line":1},"reference_facets":{"known":["field_read"],"undecided":["static_reference"]},"result_type":"reference_site","target_fq_name":"api.ImportedTarget.value"}},{"op":"file_of","result":{"path":"consumer/ImportedUser.java","result_type":"file"}},{"op":"imports_of","result":{"path":"api/ImportedTarget.java","result_type":"file"}}]}],"result_type":"file"}],"truncated":false}
 ```
 
 Repeat `importers-of` or `imports-of` for additional direct hops. Reference traversal proves the symbol edge; import traversal then reports project-file relationships from the reference's file.

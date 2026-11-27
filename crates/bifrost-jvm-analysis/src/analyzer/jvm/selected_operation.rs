@@ -32,9 +32,29 @@ pub(crate) struct SelectedJvmRecipe<'a, A: LanguageAdapter> {
 
 impl<'a, A: LanguageAdapter> SelectedJvmRecipe<'a, A> {
     pub(crate) fn new(inner: &'a TreeSitterAnalyzer<A>) -> Result<Self> {
-        let selected = ["java", "kotlin", "scala"].map(str::to_owned);
-        let snapshots = inner.selected_workspace_snapshots_for_current_languages(&selected)?;
+        let snapshots = match inner.pinned_jvm_workspace_snapshots() {
+            Some(pinned) => WorkspaceSnapshots::clone(pinned.as_ref()),
+            None => {
+                // Standalone non-composite analyzer fallback: select current
+                // JVM heads once and retain that map for this operation.
+                let selected = ["java", "kotlin", "scala"].map(str::to_owned);
+                inner.selected_workspace_snapshots_for_current_languages(&selected)?
+            }
+        };
         Ok(Self { inner, snapshots })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn from_snapshots(
+        inner: &'a TreeSitterAnalyzer<A>,
+        snapshots: WorkspaceSnapshots,
+    ) -> Self {
+        Self { inner, snapshots }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn into_snapshots(self) -> WorkspaceSnapshots {
+        self.snapshots
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -73,14 +93,18 @@ impl<'a, A: LanguageAdapter> SelectedJvmRecipe<'a, A> {
         .filter(|(storage, _)| snapshots.contains_key(*storage))
         .map(|(storage, language)| SelectedResolutionLanguage::new(storage, language))
         .collect::<Vec<_>>();
-        let input = SelectedResolutionOperationInput::new(
-            inner.project(),
-            inner.workspace_id(),
-            snapshots,
-            &languages,
-            &masks,
-        )
-        .with_content_mounts(content_mounts);
+        let input =
+            brokk_bifrost_analysis::analyzer::native_points::with_request_hierarchy_crosswalks(
+                inner,
+                SelectedResolutionOperationInput::new(
+                    inner.project(),
+                    inner.workspace_id(),
+                    snapshots,
+                    &languages,
+                    &masks,
+                )
+                .with_content_mounts(content_mounts),
+            );
         Ok(
             match inner
                 .analyzer_store()
@@ -216,5 +240,117 @@ impl<A: LanguageAdapter>
 
     fn replay(&mut self, receipt: &Self::Receipt) {
         receipt.replay(self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyzer::java::JavaAnalyzer;
+    use crate::analyzer::kotlin::KotlinAnalyzer;
+    use brokk_bifrost_analysis::analyzer::IAnalyzer;
+    use brokk_bifrost_analysis::analyzer::multi_analyzer::{AnalyzerDelegate, MultiAnalyzer};
+    use brokk_bifrost_analysis::analyzer::native_points::native_point_operation_inputs;
+    use brokk_bifrost_analysis::analyzer::store::AnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_shared_store;
+    use brokk_bifrost_core::analyzer::ProjectFile;
+    use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
+    use brokk_bifrost_core::analyzer::project::{Project, TestProject};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn pinned_jvm_selection_survives_candidate_head_advance() {
+        let dir = tempfile::tempdir().unwrap();
+        let java_path = dir.path().join("A.java");
+        let kotlin_path = dir.path().join("B.kt");
+        std::fs::write(
+            &java_path,
+            "public class A { public int f() { return 1; } }\n",
+        )
+        .unwrap();
+        std::fs::write(&kotlin_path, "class B { fun g(): Int = 1 }\n").unwrap();
+
+        let project = Arc::new(TestProject::with_languages(
+            dir.path().to_path_buf(),
+            BTreeSet::from([Language::Java, Language::Kotlin]),
+        ));
+        let store = Arc::new(AnalyzerStore::open_ephemeral().unwrap());
+        let ctx = store_context_from_shared_store(project.as_ref(), Arc::clone(&store), false);
+
+        let java = JavaAnalyzer::new_with_config_store_context(
+            Arc::clone(&project) as Arc<dyn Project>,
+            AnalyzerConfig::default(),
+            ctx.clone(),
+            None,
+        )
+        .unwrap();
+        let kotlin = KotlinAnalyzer::new_with_config_store_context(
+            Arc::clone(&project) as Arc<dyn Project>,
+            AnalyzerConfig::default(),
+            ctx.clone(),
+            None,
+        )
+        .unwrap();
+
+        let old_composite = MultiAnalyzer::new(BTreeMap::from([
+            (Language::Java, AnalyzerDelegate::new(java)),
+            (Language::Kotlin, AnalyzerDelegate::new(kotlin)),
+        ]));
+        let old_java = old_composite
+            .delegates()
+            .get(&Language::Java)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<JavaAnalyzer>()
+            .unwrap();
+        let old_recipe = SelectedJvmRecipe::new(old_java.inner())
+            .unwrap()
+            .into_snapshots();
+        let (old_native, _) = native_point_operation_inputs(old_java.inner()).unwrap();
+        assert_eq!(old_recipe.len(), 2);
+        assert_eq!(*old_native, old_recipe);
+
+        // Advance both Java and Kotlin heads in the shared store via a new
+        // composite candidate.
+        std::fs::write(
+            &java_path,
+            "public class A { public int f() { return 2; } }\n",
+        )
+        .unwrap();
+        std::fs::write(&kotlin_path, "class B { fun g(): Int = 2 }\n").unwrap();
+        let changed = BTreeSet::from([
+            ProjectFile::new(dir.path(), "A.java"),
+            ProjectFile::new(dir.path(), "B.kt"),
+        ]);
+        let new_composite = old_composite.update(&changed);
+        let new_java = new_composite
+            .delegates()
+            .get(&Language::Java)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<JavaAnalyzer>()
+            .unwrap();
+        let new_recipe = SelectedJvmRecipe::new(new_java.inner())
+            .unwrap()
+            .into_snapshots();
+        let (new_native, _) = native_point_operation_inputs(new_java.inner()).unwrap();
+        assert_eq!(*new_native, new_recipe);
+        assert_ne!(
+            new_recipe.get("java").unwrap().revision,
+            old_recipe.get("java").unwrap().revision
+        );
+        assert_ne!(
+            new_recipe.get("kotlin").unwrap().revision,
+            old_recipe.get("kotlin").unwrap().revision
+        );
+
+        // An in-flight JVM query holding `old_composite` must still read the
+        // old pinned JVM snapshot map, NOT the advanced candidate heads.
+        let still_old_recipe = SelectedJvmRecipe::new(old_java.inner())
+            .unwrap()
+            .into_snapshots();
+        let (still_old_native, _) = native_point_operation_inputs(old_java.inner()).unwrap();
+        assert_eq!(still_old_recipe, old_recipe);
+        assert_eq!(*still_old_native, old_recipe);
     }
 }

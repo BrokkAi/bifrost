@@ -96,6 +96,7 @@
     "semantic_workspace_required": "semantic",
     "stable_anchor_unavailable": "semantic",
     "statement_reachability_derivation_incomplete": "semantic",
+    "source_admission_refused": "semantic",
     "step_produced_no_rows": "semantic",
     "structural_role_coverage_incomplete": "semantic",
     "taint_finding_truncated": "execution",
@@ -185,5 +186,14 @@
     "execution_cause": null,
     "meaning": "Whole-query advisory naming an authored step that turned input rows into none; the policy evaluator never forwards it",
     "precedent": "broad_query: a whole-execution advisory dropped by adapt_query_diagnostics"
+  },
+  "issue_14646_extension": {
+    "issue": 14646,
+    "code": "source_admission_refused",
+    "classification": "semantic",
+    "impact": "run_incomplete",
+    "execution_cause": null,
+    "meaning": "One source file in the query's seed scope that source admission refused (structural line, proof, or size budget) and that was therefore never searched; withheld_rows_path names it",
+    "precedent": "missing_structural_adapter: a per-file content gap with withheld_rows_path"
   }
 }

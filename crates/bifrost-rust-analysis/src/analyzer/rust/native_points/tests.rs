@@ -37,6 +37,136 @@ use std::path::Path;
 use std::sync::Arc;
 
 #[test]
+#[hardwon("#14961: staged macros reopened the whole Rust inventory to read each caller's coverage")]
+fn dispatch_topology_coverage_retains_its_receipt_after_macro_staging() {
+    use crate::analyzer::rust::RustDispatchTopologyCoverage;
+    use brokk_bifrost_analysis::analyzer::i_analyzer::{AnalyzerQueryScope, capture_query_reads};
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionStageOutcome;
+    use brokk_bifrost_analysis::analyzer::store::resolution_selection::take_selection_read_count_for_test;
+    use brokk_bifrost_analysis::analyzer::{ReadKey, read_ledger::LookupKind};
+
+    let mut fixture = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"stage_coverage\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .file("src/lib.rs", "mod first; mod second; mod third;\n");
+    let callers = ["src/first.rs", "src/second.rs", "src/third.rs"];
+    for (index, caller) in callers.iter().enumerate() {
+        fixture = fixture.file(
+            *caller,
+            format!(
+                "macro_rules! identity {{ ($value:expr) => {{ $value }}; }}\n\
+                 pub fn target() {{}}\npub fn caller() {{ identity!({index}); target(); }}\n"
+            ),
+        );
+    }
+    let project = fixture.build();
+    let workspace = project.certified_workspace_analyzer(Default::default());
+    let analyzer = workspace.analyzer();
+    let rust = resolve_analyzer::<RustAnalyzer>(analyzer).unwrap();
+    let cancellation = CancellationToken::new();
+    let _query = AnalyzerQueryScope::new(analyzer);
+    let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+        factory.open(&cancellation).unwrap()
+    else {
+        panic!("fixture opens");
+    };
+    take_selection_read_count_for_test();
+
+    for caller in callers {
+        let file = project.file(caller);
+        let before_stage = operation.ready.inventory.staged_read_epoch();
+        assert!(matches!(
+            operation
+                .prepare_selected_macro_frontiers_for_files(&[file.rel_path()], &cancellation)
+                .unwrap(),
+            SelectedResolutionStageOutcome::Ready
+        ));
+        assert_ne!(operation.ready.inventory.staged_read_epoch(), before_stage);
+        assert_eq!(
+            take_selection_read_count_for_test(),
+            0,
+            "{caller}: macro stage"
+        );
+        let _frame = factory.operation_read_frame(&operation).unwrap();
+        let (result, reads) = capture_query_reads(analyzer, || {
+            rust.selected_dispatch_topology_coverage(&file, &cancellation)
+        });
+        let coverage = result.expect("coverage on the dispatch inventory");
+        assert!(matches!(coverage, RustDispatchTopologyCoverage::Complete));
+        assert_eq!(reads.persistence_refusals(), 0, "{:?}", reads.keys());
+        assert!(
+            reads.keys().iter().any(|key| {
+                matches!(key, ReadKey::Lookup { kind: LookupKind::Derivation(kind), .. }
+                    if kind.0 == "derivation:rust_file_topology_coverage:v1")
+            }),
+            "{:?}",
+            reads.keys()
+        );
+        assert_eq!(
+            take_selection_read_count_for_test(),
+            0,
+            "{caller}: coverage read"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#14961: a withdrawn Rust topology could mix live owners with stale selected placements")]
+fn dispatch_topology_coverage_rejects_same_revision_withdrawal() {
+    use crate::analyzer::rust::RustDispatchTopologyCoverage;
+    use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+    use brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture;
+    use brokk_bifrost_semantic::analyzer::semantic::derivation::{
+        IncompleteReason, UnavailableCause,
+    };
+
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"mixed_coverage\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .file("src/lib.rs", "pub fn caller() {}\n")
+        .build();
+    let workspace = project.certified_workspace_analyzer(Default::default());
+    let analyzer = workspace.analyzer();
+    let rust = resolve_analyzer::<RustAnalyzer>(analyzer).unwrap();
+    let file = project.file("src/lib.rs");
+    let cancellation = CancellationToken::new();
+    let _query = AnalyzerQueryScope::new(analyzer);
+    let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) =
+        factory.open(&cancellation).unwrap()
+    else {
+        panic!("fixture opens");
+    };
+    let read = || {
+        let _frame = factory.operation_read_frame(&operation).unwrap();
+        rust.selected_dispatch_topology_coverage(&file, &cancellation)
+    };
+    assert!(matches!(read(), Ok(RustDispatchTopologyCoverage::Complete)));
+
+    // The crate publication and its unit summaries are replaced in separate
+    // transactions. Simulate the gap, while keeping this operation's TEMP rows.
+    workspace.store().unwrap().execute_selection_publication(|conn| {
+        let _fixture = Fixture::new(conn);
+        assert_eq!(conn.execute(
+            "DELETE FROM rust_crate_versions WHERE valid_until IS NULL
+             AND topology_id IN (SELECT topology_id FROM rust_crate_topologies WHERE crate_name='mixed_coverage')",
+            []
+        ).unwrap(), 1);
+    });
+    assert!(matches!(
+        read(),
+        Err(UnavailableCause::Incomplete(
+            IncompleteReason::InventoryStale
+        ))
+    ));
+}
+
+#[test]
 #[hardwon("#5231: prefetched calls changed operation ordinals in public binding diagnostics")]
 fn incomplete_binding_diagnostics_do_not_depend_on_operation_ordinals() {
     use brokk_bifrost_analysis::analyzer::resolution::model::ResolutionIncompleteReason as Reason;
@@ -549,7 +679,7 @@ fn native_definition_retains_canonical_ambiguity_when_display_units_coincide() {
             Vec::new(),
             left.enumeration.clone(),
             Vec::new(),
-            Vec::new(),
+            Default::default(),
             left.resolution.clone(),
             left.definitions.clone(),
             left.lexical_definitions.clone(),
@@ -572,6 +702,7 @@ fn native_definition_retains_canonical_ambiguity_when_display_units_coincide() {
         ResolutionCompletion::Complete,
         false,
         false,
+        false,
     );
     assert_eq!(single.status, DefinitionLookupStatus::Resolved);
     assert_eq!(single.definitions.len(), 1);
@@ -579,6 +710,7 @@ fn native_definition_retains_canonical_ambiguity_when_display_units_coincide() {
         &left_site,
         vec![left, right],
         ResolutionCompletion::Complete,
+        false,
         false,
         false,
     );
@@ -1334,6 +1466,7 @@ fn native_imported_enum_has_no_bare_callable_value() {
 #[test]
 #[hardwon("28289e10b43a: macro evidence was lost from an open export inventory")]
 #[hardwon("#7040: a public diagnostic exposed a store-local blob row id")]
+#[hardwon("#14199: public macro evidence exposed a parser-local occurrence ID")]
 fn native_open_export_inventory_carries_macro_evidence() {
     let source = "mod provider { generate!(); } use crate::provider::Missing;";
     let query = |unrelated_first| {
@@ -1442,7 +1575,10 @@ fn native_open_export_inventory_carries_macro_evidence() {
     let evidence = &detail["evidence"][0];
     assert_eq!(evidence["member_path"], "src/lib.rs", "{detail}");
     assert!(evidence.get("member_blob").is_none(), "{detail}");
-    assert!(evidence["invocation_occurrence"].is_u64(), "{detail}");
+    assert!(evidence.get("invocation_occurrence").is_none(), "{detail}");
+    assert_eq!(evidence["invocation"]["path"], "src/lib.rs", "{detail}");
+    assert_eq!(evidence["invocation"]["line"], 1, "{detail}");
+    assert_eq!(evidence["invocation"]["column"], 16, "{detail}");
     assert_eq!(evidence["replay_covered"], false, "{detail}");
 }
 
@@ -6457,4 +6593,744 @@ fn explicit_external_import_decides_route_head_under_attribute_frontier() {
             assert_eq!(outcome.status, expected, "{label}, {name}: {outcome:#?}");
         }
     }
+}
+
+#[test]
+#[hardwon(
+    "#10741: rejected macro-front restore left staged macro head bridges without prepared_files"
+)]
+fn macro_front_rejected_restore_rolls_back_stage_and_latches_stale() {
+    use brokk_bifrost_analysis::analyzer::resolution::ResolutionBatchMetrics;
+    use brokk_bifrost_analysis::analyzer::resolution::SelectedSemanticLocator;
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+        SelectedResolutionContextMetrics, SelectedResolutionOperationOutcome,
+        SelectedResolutionStageOutcome, SelectedRustCallerReferenceOutcome,
+        macro_front_last_reason_for_test, set_after_macro_restore_hook_for_test,
+    };
+    use brokk_bifrost_analysis::analyzer::store::resolution_selection::{
+        SelectedResolutionStale, set_force_selection_fingerprint_mismatch_for_test,
+    };
+
+    let defs = "macro_rules! dispatch { ($($path:ident)::* ($dt:expr) ($($args:expr),*)) => {{ match $dt { 0 => $($path)::*::<i8>($($args),*), _ => $($path)::*::<i16>($($args),*), } }}; }\n";
+    let source = "#[macro_use] mod defs;\npub struct Tensor;\nimpl Tensor { pub fn datum_type(&self) -> u8 { 0 } }\npub fn permute<T>(_dt: u8, _t: &Tensor) {}\npub fn caller(t: &Tensor) { let _x = dispatch!(permute(t.datum_type())(t)); }\n";
+    let fixture = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname=\"t10741_restore\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        )
+        .file("src/defs.rs", defs)
+        .file("src/lib.rs", source)
+        .build();
+    let rust = RustAnalyzer::new(fixture.project_dyn());
+    let analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer = &rust;
+    let cancellation = CancellationToken::new();
+    let open = || {
+        let report = rust.open_selected_rust_operation(&cancellation);
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) = report.outcome.unwrap()
+        else {
+            panic!("fixture opens");
+        };
+        let operation = (*operation).with_macro_frontier_reads(Box::new(analyzer));
+        assert!(
+            operation
+                .ensure_selected_rust_inputs(&cancellation)
+                .unwrap()
+        );
+        operation
+    };
+    // First open publishes the immutable capsule (advancing data_version);
+    // second open retains the pristine macro front in RetainedMacroFrontier.
+    for _ in 0..2 {
+        let operation = open();
+        assert!(matches!(
+            operation
+                .prepare_selected_macro_frontiers_for_files(
+                    &[Path::new("src/lib.rs")],
+                    &cancellation
+                )
+                .unwrap(),
+            SelectedResolutionStageOutcome::Ready
+        ));
+        operation.observe_macro_retention_result(true);
+    }
+
+    let mut operation = open();
+    let pristine = operation.macro_front_state_digest_for_test().unwrap();
+    struct ResetRestoreHook;
+    impl Drop for ResetRestoreHook {
+        fn drop(&mut self) {
+            set_after_macro_restore_hook_for_test(None);
+        }
+    }
+    let _reset_restore = ResetRestoreHook;
+    let store = Arc::clone(rust.analyzer_store());
+    set_after_macro_restore_hook_for_test(Some(Box::new(move || {
+        store.advance_data_version_for_test();
+    })));
+    struct ResetSelectionMismatch;
+    impl Drop for ResetSelectionMismatch {
+        fn drop(&mut self) {
+            set_force_selection_fingerprint_mismatch_for_test(false);
+        }
+    }
+    let _reset_mismatch = ResetSelectionMismatch;
+    // A real selection change is what rejects a restored front; the data
+    // version alone is a drift probe.
+    set_force_selection_fingerprint_mismatch_for_test(true);
+    let first = operation
+        .prepare_selected_macro_frontiers_for_files(&[Path::new("src/lib.rs")], &cancellation)
+        .unwrap();
+    drop(_reset_restore);
+    assert!(matches!(
+        first,
+        SelectedResolutionStageOutcome::Stale(SelectedResolutionStale::MountInventoryChanged)
+    ));
+    assert_eq!(
+        macro_front_last_reason_for_test(),
+        Some("restore_data_version_changed")
+    );
+    assert_eq!(
+        operation
+            .macro_stage_producer_and_path_counts_for_test()
+            .unwrap(),
+        (0, 0),
+        "rejected retention restore must roll back all restored stage rows"
+    );
+    assert_eq!(
+        operation.macro_front_state_digest_for_test().unwrap(),
+        pristine,
+        "rejected retention restore must leave stage and ready bookkeeping clean"
+    );
+
+    // Reusing the same operation after Stale must return Stale immediately
+    // rather than panicking on duplicate macro head checkpoints.
+    let second = operation
+        .prepare_selected_macro_frontiers_for_files(&[Path::new("src/lib.rs")], &cancellation)
+        .unwrap();
+    assert!(matches!(
+        second,
+        SelectedResolutionStageOutcome::Stale(SelectedResolutionStale::MountInventoryChanged)
+    ));
+
+    let item_start = source.rfind("permute").unwrap();
+    let locator = SelectedSemanticLocator::for_reference_range(
+        "rust",
+        "src/lib.rs",
+        item_start,
+        item_start + "permute".len(),
+    );
+    let mut context_metrics = SelectedResolutionContextMetrics;
+    let mut point_metrics = ResolutionBatchMetrics::default();
+    let bounded = operation
+        .resolve_rust_reference_for_caller_bounded(
+            Path::new("src/lib.rs"),
+            &locator,
+            ReceiverAnalysisBudget::default(),
+            &cancellation,
+            &mut context_metrics,
+            &mut point_metrics,
+        )
+        .unwrap();
+    assert!(matches!(
+        bounded,
+        BoundedResolution::Complete {
+            value: SelectedRustCallerReferenceOutcome::Operation(
+                SelectedResolutionOperationOutcome::Stale(
+                    SelectedResolutionStale::MountInventoryChanged
+                )
+            ),
+            ..
+        }
+    ));
+}
+
+#[test]
+#[hardwon(
+    "#15515: a publication that only advances main.data_version must not reject a certified macro front"
+)]
+fn macro_front_restore_tolerates_unrelated_data_version_advance() {
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+        SelectedResolutionStageOutcome, set_after_macro_restore_hook_for_test,
+    };
+
+    let defs = "macro_rules! dispatch { ($($path:ident)::* ($dt:expr) ($($args:expr),*)) => {{ match $dt { 0 => $($path)::*::<i8>($($args),*), _ => $($path)::*::<i16>($($args),*), } }}; }\n";
+    let source = "#[macro_use] mod defs;\npub struct Tensor;\nimpl Tensor { pub fn datum_type(&self) -> u8 { 0 } }\npub fn permute<T>(_dt: u8, _t: &Tensor) {}\npub fn caller(t: &Tensor) { let _x = dispatch!(permute(t.datum_type())(t)); }\n";
+    let fixture = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname=\"t15515_restore\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        )
+        .file("src/defs.rs", defs)
+        .file("src/lib.rs", source)
+        .build();
+    let rust = RustAnalyzer::new(fixture.project_dyn());
+    let analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer = &rust;
+    let cancellation = CancellationToken::new();
+    let open = || {
+        let report = rust.open_selected_rust_operation(&cancellation);
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) = report.outcome.unwrap()
+        else {
+            panic!("fixture opens");
+        };
+        let operation = (*operation).with_macro_frontier_reads(Box::new(analyzer));
+        assert!(
+            operation
+                .ensure_selected_rust_inputs(&cancellation)
+                .unwrap()
+        );
+        operation
+    };
+    // First open publishes the immutable capsule (advancing data_version);
+    // second open retains the pristine macro front in RetainedMacroFrontier.
+    for _ in 0..2 {
+        let operation = open();
+        assert!(matches!(
+            operation
+                .prepare_selected_macro_frontiers_for_files(
+                    &[Path::new("src/lib.rs")],
+                    &cancellation
+                )
+                .unwrap(),
+            SelectedResolutionStageOutcome::Ready
+        ));
+        operation.observe_macro_retention_result(true);
+    }
+
+    // A retained hit restores the front with no drift. This is the state the
+    // unrelated publication must leave intact.
+    let reference = open();
+    assert!(matches!(
+        reference
+            .prepare_selected_macro_frontiers_for_files(&[Path::new("src/lib.rs")], &cancellation)
+            .unwrap(),
+        SelectedResolutionStageOutcome::Ready
+    ));
+    let restored = reference.macro_front_state_digest_for_test().unwrap();
+    drop(reference);
+
+    let operation = open();
+    struct ResetRestoreHook;
+    impl Drop for ResetRestoreHook {
+        fn drop(&mut self) {
+            set_after_macro_restore_hook_for_test(None);
+        }
+    }
+    let _reset_restore = ResetRestoreHook;
+    let store = Arc::clone(rust.analyzer_store());
+    set_after_macro_restore_hook_for_test(Some(Box::new(move || {
+        store.advance_data_version_for_test();
+    })));
+    let advanced = operation
+        .prepare_selected_macro_frontiers_for_files(&[Path::new("src/lib.rs")], &cancellation)
+        .unwrap();
+    drop(_reset_restore);
+    assert!(
+        matches!(advanced, SelectedResolutionStageOutcome::Ready),
+        "an unrelated data-version advance must not reject the restored front"
+    );
+    assert_eq!(
+        operation.macro_front_state_digest_for_test().unwrap(),
+        restored,
+        "the benign advance must keep the restored frontier state"
+    );
+
+    // The operation is not latched stale: it still answers on the same front.
+    assert!(matches!(
+        operation
+            .prepare_selected_macro_frontiers_for_files(&[Path::new("src/lib.rs")], &cancellation)
+            .unwrap(),
+        SelectedResolutionStageOutcome::Ready
+    ));
+}
+
+#[test]
+#[hardwon("#10741: mid-overlay cancellation left staged macro head bridges without prepared_files")]
+fn cancelled_macro_overlay_rolls_back_partial_stage_for_reuse() {
+    use brokk_bifrost_analysis::analyzer::resolution::ResolutionBatchMetrics;
+    use brokk_bifrost_analysis::analyzer::resolution::SelectedSemanticLocator;
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+        SelectedResolutionContextMetrics, SelectedResolutionOperationOutcome,
+        SelectedResolutionStageOutcome, SelectedRustCallerReferenceOutcome,
+        set_after_macro_head_admit_hook_for_test,
+    };
+
+    let defs = "macro_rules! dispatch { ($($path:ident)::* ($dt:expr) ($($args:expr),*)) => {{ match $dt { 0 => $($path)::*::<i8>($($args),*), _ => $($path)::*::<i16>($($args),*), } }}; }\n";
+    let src_a = "pub struct TensorA;\nimpl TensorA { pub fn datum_type(&self) -> u8 { 0 } }\npub fn permute_a<T>(_dt: u8, _t: &TensorA) {}\npub fn fa(t: &TensorA) { let _x = dispatch!(permute_a(t.datum_type())(t)); }\n";
+    let src_b = "pub struct TensorB;\nimpl TensorB { pub fn datum_type(&self) -> u8 { 0 } }\npub fn permute_b<T>(_dt: u8, _t: &TensorB) {}\npub fn fb(t: &TensorB) { let _x = dispatch!(permute_b(t.datum_type())(t)); }\n";
+    let fixture = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname=\"t10741_cancel\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        )
+        .file("src/defs.rs", defs)
+        .file(
+            "src/lib.rs",
+            "#[macro_use] mod defs; pub mod a; pub mod b;\n",
+        )
+        .file("src/a.rs", src_a)
+        .file("src/b.rs", src_b)
+        .build();
+    let rust = RustAnalyzer::new(fixture.project_dyn());
+    let analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer = &rust;
+    let open_cancel = CancellationToken::new();
+    let report = rust.open_selected_rust_operation(&open_cancel);
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) = report.outcome.unwrap() else {
+        panic!("fixture opens");
+    };
+    let mut operation = (*operation).with_macro_frontier_reads(Box::new(analyzer));
+    assert!(operation.ensure_selected_rust_inputs(&open_cancel).unwrap());
+
+    // Cancel immediately after src/a.rs admits its macro head pair, before
+    // src/b.rs completes. Without atomic rollback, src/a.rs's staged bridge
+    // remains in temp.selected_resolution_stage_paths while prepared_files
+    // stays empty, causing the next call on the same operation to panic.
+    struct ResetHeadAdmitHook;
+    impl Drop for ResetHeadAdmitHook {
+        fn drop(&mut self) {
+            set_after_macro_head_admit_hook_for_test(None);
+        }
+    }
+    let _reset_admit = ResetHeadAdmitHook;
+    let first_cancel = CancellationToken::new();
+    let trigger_cancel = first_cancel.clone();
+    set_after_macro_head_admit_hook_for_test(Some(Box::new(move || {
+        trigger_cancel.cancel();
+    })));
+    let cancelled = operation
+        .prepare_selected_macro_frontiers_for_files(
+            &[Path::new("src/a.rs"), Path::new("src/b.rs")],
+            &first_cancel,
+        )
+        .unwrap();
+    drop(_reset_admit);
+    assert!(matches!(
+        cancelled,
+        SelectedResolutionStageOutcome::Cancelled
+    ));
+    assert_eq!(
+        operation
+            .macro_stage_producer_and_path_counts_for_test()
+            .unwrap(),
+        (0, 0),
+        "cancelled overlay transition must roll back all partial stage rows"
+    );
+
+    // Reusing the same operation with a fresh token must succeed cleanly.
+    let second_cancel = CancellationToken::new();
+    let ready = operation
+        .prepare_selected_macro_frontiers_for_files(
+            &[Path::new("src/a.rs"), Path::new("src/b.rs")],
+            &second_cancel,
+        )
+        .unwrap();
+    assert!(matches!(ready, SelectedResolutionStageOutcome::Ready));
+
+    let a_start = src_a.rfind("permute_a").unwrap();
+    let locator = SelectedSemanticLocator::for_reference_range(
+        "rust",
+        "src/a.rs",
+        a_start,
+        a_start + "permute_a".len(),
+    );
+    let mut context_metrics = SelectedResolutionContextMetrics;
+    let mut point_metrics = ResolutionBatchMetrics::default();
+    let resolved = operation
+        .resolve_rust_reference_for_caller_bounded(
+            Path::new("src/a.rs"),
+            &locator,
+            ReceiverAnalysisBudget::default(),
+            &second_cancel,
+            &mut context_metrics,
+            &mut point_metrics,
+        )
+        .unwrap();
+    assert!(matches!(
+        resolved,
+        BoundedResolution::Complete {
+            value: SelectedRustCallerReferenceOutcome::Operation(
+                SelectedResolutionOperationOutcome::Native(_)
+            ),
+            ..
+        }
+    ));
+}
+
+#[test]
+#[hardwon(
+    "#10741: reusing a SelectedResolutionOperation after Stale must return Stale on every entry point"
+)]
+fn post_stale_selected_operation_returns_stale_without_running_again() {
+    use brokk_bifrost_analysis::analyzer::resolution::ResolutionBatchMetrics;
+    use brokk_bifrost_analysis::analyzer::resolution::SelectedSemanticLocator;
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+        SelectedResolutionContextMetrics, SelectedResolutionOperationOutcome,
+        SelectedResolutionStageOutcome, SelectedRustCallerReferenceOutcome,
+    };
+    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionStale;
+
+    let source = "macro_rules! identity { ($v:expr) => { $v }; }\npub struct Item;\npub fn f() { let _ = identity!(Item); }\n";
+    let fixture = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname=\"t10741_stale\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        )
+        .file("src/lib.rs", source)
+        .build();
+    let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let project = Arc::new(MacroGenerationProject {
+        delegate: fixture.project_dyn(),
+        epoch: epoch.clone(),
+    });
+    let rust = RustAnalyzer::new(project);
+    let analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer = &rust;
+    let cancellation = CancellationToken::new();
+    let report = rust.open_selected_rust_operation(&cancellation);
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) = report.outcome.unwrap() else {
+        panic!("fixture opens");
+    };
+    let mut operation = (*operation).with_macro_frontier_reads(Box::new(analyzer));
+    assert!(
+        operation
+            .ensure_selected_rust_inputs(&cancellation)
+            .unwrap()
+    );
+
+    // Advance analysis generation to make this operation stale, then restore
+    // epoch back to 0 to prove later calls return the latched terminal Stale
+    // rather than re-running against the poisoned operation.
+    epoch.store(1, std::sync::atomic::Ordering::Relaxed);
+    let first = operation
+        .prepare_selected_macro_frontiers_for_files(&[Path::new("src/lib.rs")], &cancellation)
+        .unwrap();
+    assert!(matches!(
+        first,
+        SelectedResolutionStageOutcome::Stale(
+            SelectedResolutionStale::TransientAnalysisGeneration {
+                expected: 0,
+                actual: 1
+            }
+        )
+    ));
+    epoch.store(0, std::sync::atomic::Ordering::Relaxed);
+
+    let second = operation
+        .prepare_selected_macro_frontiers_for_files(&[Path::new("src/lib.rs")], &cancellation)
+        .unwrap();
+    assert!(matches!(
+        second,
+        SelectedResolutionStageOutcome::Stale(
+            SelectedResolutionStale::TransientAnalysisGeneration {
+                expected: 0,
+                actual: 1
+            }
+        )
+    ));
+
+    let item_start = source.rfind("Item").unwrap();
+    let locator = SelectedSemanticLocator::for_reference_range(
+        "rust",
+        "src/lib.rs",
+        item_start,
+        item_start + "Item".len(),
+    );
+    let mut context_metrics = SelectedResolutionContextMetrics;
+    let mut point_metrics = ResolutionBatchMetrics::default();
+    let single = operation
+        .resolve_rust_reference_for_caller_bounded(
+            Path::new("src/lib.rs"),
+            &locator,
+            ReceiverAnalysisBudget::default(),
+            &cancellation,
+            &mut context_metrics,
+            &mut point_metrics,
+        )
+        .unwrap();
+    assert!(matches!(
+        single,
+        BoundedResolution::Complete {
+            value: SelectedRustCallerReferenceOutcome::Operation(
+                SelectedResolutionOperationOutcome::Stale(
+                    SelectedResolutionStale::TransientAnalysisGeneration {
+                        expected: 0,
+                        actual: 1
+                    }
+                )
+            ),
+            ..
+        }
+    ));
+
+    let batch = operation
+        .resolve_rust_references_for_caller_bounded_per_locator(
+            Path::new("src/lib.rs"),
+            &[&locator],
+            ReceiverAnalysisBudget::default(),
+            &cancellation,
+        )
+        .unwrap();
+    assert_eq!(batch.len(), 1);
+    assert!(matches!(
+        batch[0],
+        BoundedResolution::Complete {
+            value: SelectedRustCallerReferenceOutcome::Operation(
+                SelectedResolutionOperationOutcome::Stale(
+                    SelectedResolutionStale::TransientAnalysisGeneration {
+                        expected: 0,
+                        actual: 1
+                    }
+                )
+            ),
+            ..
+        }
+    ));
+
+    // Even with a cancelled token, bounded wrappers must preserve the latched
+    // Stale verdict rather than letting ResolutionSession::finish replace it
+    // with BoundedResolution::Cancelled.
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let mut cancelled_context_metrics = SelectedResolutionContextMetrics;
+    let mut cancelled_point_metrics = ResolutionBatchMetrics::default();
+    let single_cancelled = operation
+        .resolve_rust_reference_for_caller_bounded(
+            Path::new("src/lib.rs"),
+            &locator,
+            ReceiverAnalysisBudget::default(),
+            &cancelled,
+            &mut cancelled_context_metrics,
+            &mut cancelled_point_metrics,
+        )
+        .unwrap();
+    assert!(matches!(
+        single_cancelled,
+        BoundedResolution::Complete {
+            value: SelectedRustCallerReferenceOutcome::Operation(
+                SelectedResolutionOperationOutcome::Stale(
+                    SelectedResolutionStale::TransientAnalysisGeneration {
+                        expected: 0,
+                        actual: 1
+                    }
+                )
+            ),
+            ..
+        }
+    ));
+    let batch_cancelled = operation
+        .resolve_rust_references_for_caller_bounded_per_locator(
+            Path::new("src/lib.rs"),
+            &[&locator],
+            ReceiverAnalysisBudget::default(),
+            &cancelled,
+        )
+        .unwrap();
+    assert_eq!(batch_cancelled.len(), 1);
+    assert!(matches!(
+        batch_cancelled[0],
+        BoundedResolution::Complete {
+            value: SelectedRustCallerReferenceOutcome::Operation(
+                SelectedResolutionOperationOutcome::Stale(
+                    SelectedResolutionStale::TransientAnalysisGeneration {
+                        expected: 0,
+                        actual: 1
+                    }
+                )
+            ),
+            ..
+        }
+    ));
+    // The generic (language-neutral) bounded queries share the same latch:
+    // no site lookup runs and a cancelled token does not replace Stale.
+    let declaration_cancelled = operation
+        .resolve_source_declaration_candidate_bounded(
+            &locator,
+            ReceiverAnalysisBudget::default(),
+            &cancelled,
+        )
+        .unwrap();
+    assert!(matches!(
+        declaration_cancelled,
+        BoundedResolution::Complete {
+            value: SelectedResolutionOperationOutcome::Stale(
+                SelectedResolutionStale::TransientAnalysisGeneration {
+                    expected: 0,
+                    actual: 1
+                }
+            ),
+            ..
+        }
+    ));
+}
+
+#[test]
+#[hardwon(
+    "#10741: a crate stage lost after a committed macro transition left the frontier marked prepared"
+)]
+fn lost_crate_stage_after_committed_macro_frontier_returns_stale() {
+    use brokk_bifrost_analysis::analyzer::resolution::ResolutionBatchMetrics;
+    use brokk_bifrost_analysis::analyzer::resolution::SelectedSemanticLocator;
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+        SelectedResolutionContextMetrics, SelectedResolutionOperationOutcome,
+        SelectedResolutionStageOutcome, SelectedRustCallerReferenceOutcome,
+    };
+    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionStale;
+
+    let source = "macro_rules! identity { ($v:expr) => { $v }; }\npub struct Item;\npub fn f() { let _ = identity!(Item); }\n";
+    let fixture = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname=\"t10741_lost\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        )
+        .file("src/lib.rs", source)
+        .build();
+    let rust = RustAnalyzer::new(fixture.project_dyn());
+    let analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer = &rust;
+    let cancellation = CancellationToken::new();
+    let report = rust.open_selected_rust_operation(&cancellation);
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) = report.outcome.unwrap() else {
+        panic!("fixture opens");
+    };
+    let mut operation = (*operation).with_macro_frontier_reads(Box::new(analyzer));
+    assert!(
+        operation
+            .ensure_selected_rust_inputs(&cancellation)
+            .unwrap()
+    );
+    let caller = Path::new("src/lib.rs");
+    let prepared = operation
+        .prepare_selected_macro_frontiers_for_files(&[caller], &cancellation)
+        .unwrap();
+    assert!(matches!(prepared, SelectedResolutionStageOutcome::Ready));
+    assert!(
+        operation
+            .macro_stage_producer_and_path_counts_for_test()
+            .unwrap()
+            .0
+            > 0,
+        "the committed transition staged macro rows"
+    );
+
+    // The enclosing crate stage is rolled back after the macro transition
+    // committed. The frontier is still listed as checked, so without the loss
+    // check a retry with a fresh token would answer Ready from missing rows.
+    operation.mark_stage_transaction_lost_for_test();
+    let fresh = CancellationToken::new();
+    let retried = operation
+        .prepare_selected_macro_frontiers_for_files(&[caller], &fresh)
+        .unwrap();
+    assert!(matches!(
+        retried,
+        SelectedResolutionStageOutcome::Stale(SelectedResolutionStale::MountInventoryChanged)
+    ));
+    let item_start = source.rfind("Item").unwrap();
+    let locator = SelectedSemanticLocator::for_reference_range(
+        "rust",
+        "src/lib.rs",
+        item_start,
+        item_start + "Item".len(),
+    );
+    let resolved = operation
+        .resolve_rust_reference_for_caller_bounded(
+            caller,
+            &locator,
+            ReceiverAnalysisBudget::default(),
+            &fresh,
+            &mut SelectedResolutionContextMetrics,
+            &mut ResolutionBatchMetrics::default(),
+        )
+        .unwrap();
+    assert!(matches!(
+        resolved,
+        BoundedResolution::Complete {
+            value: SelectedRustCallerReferenceOutcome::Operation(
+                SelectedResolutionOperationOutcome::Stale(
+                    SelectedResolutionStale::MountInventoryChanged
+                )
+            ),
+            ..
+        }
+    ));
+}
+
+#[test]
+#[hardwon(
+    "#10741: duplicate and unnormalized caller paths must deduplicate before preparing macro overlays"
+)]
+fn macro_overlay_normalizes_and_deduplicates_duplicate_file_paths() {
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+        SelectedResolutionStageOutcome, take_macro_frontier_cache_counts_for_test,
+    };
+
+    let source = "macro_rules! identity { ($v:expr) => { $v }; }\npub struct Item;\npub fn f() { let _ = identity!(Item); }\n";
+    let fixture = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname=\"t10741_dedup\"\nversion=\"0.1.0\"\nedition=\"2024\"\n",
+        )
+        .file("src/lib.rs", source)
+        .build();
+    let rust = RustAnalyzer::new(fixture.project_dyn());
+    let analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer = &rust;
+    let cancellation = CancellationToken::new();
+    let open = || {
+        let report = rust.open_selected_rust_operation(&cancellation);
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) = report.outcome.unwrap()
+        else {
+            panic!("fixture opens");
+        };
+        let operation = (*operation).with_macro_frontier_reads(Box::new(analyzer));
+        assert!(
+            operation
+                .ensure_selected_rust_inputs(&cancellation)
+                .unwrap()
+        );
+        operation
+    };
+    let operation = open();
+    let _ = take_macro_frontier_cache_counts_for_test();
+    // Requesting only "./src/lib.rs" must still stage the macro overlay for
+    // "src/lib.rs" (not miss the mount lookup) and populate canonical sets.
+    let outcome = operation
+        .prepare_selected_macro_frontiers_for_files(
+            &[Path::new("./src/lib.rs"), Path::new("src/lib.rs")],
+            &cancellation,
+        )
+        .unwrap();
+    assert!(matches!(outcome, SelectedResolutionStageOutcome::Ready));
+    assert!(
+        operation
+            .macro_stage_producer_and_path_counts_for_test()
+            .unwrap()
+            .0
+            > 0,
+        "canonicalized ./src/lib.rs must stage macro rows"
+    );
+    assert_eq!(take_macro_frontier_cache_counts_for_test().1, 1);
+    // A subsequent request with canonical "src/lib.rs" must hit the
+    // normalized checked_macro_frontier_files set with zero new preparations.
+    let again = operation
+        .prepare_selected_macro_frontiers_for_files(&[Path::new("src/lib.rs")], &cancellation)
+        .unwrap();
+    assert!(matches!(again, SelectedResolutionStageOutcome::Ready));
+    assert_eq!(take_macro_frontier_cache_counts_for_test().1, 0);
+    operation.observe_macro_retention_result(true);
+    drop(operation);
+
+    // Retained front captured from "./src/lib.rs" must hit for "src/lib.rs"
+    // and populate checked_macro_frontier_files with the normalized path.
+    let _ = take_macro_frontier_cache_counts_for_test();
+    let second = open();
+    assert!(matches!(
+        second
+            .prepare_selected_macro_frontiers_for_files(&[Path::new("src/lib.rs")], &cancellation)
+            .unwrap(),
+        SelectedResolutionStageOutcome::Ready
+    ));
+    assert_eq!(take_macro_frontier_cache_counts_for_test().0, 1);
+    assert!(matches!(
+        second
+            .prepare_selected_macro_frontiers_for_files(&[Path::new("src/lib.rs")], &cancellation)
+            .unwrap(),
+        SelectedResolutionStageOutcome::Ready
+    ));
+    assert_eq!(take_macro_frontier_cache_counts_for_test().1, 0);
 }

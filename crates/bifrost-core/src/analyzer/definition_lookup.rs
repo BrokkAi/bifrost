@@ -499,14 +499,15 @@ pub trait BoundedDefinitionLookup {
 }
 
 /// The canonical order definition-lookup results are published in: by source
-/// path, then fq name, then signature, so a `dedup` after it collapses the
-/// same declaration reached through two shards or two spellings.
+/// path, then fq name, signature, and full identity (including Cargo placement).
+/// This groups the same declaration when reached through multiple lookup paths.
 pub fn sort_units(units: &mut [CodeUnit]) {
     units.sort_by(|left, right| {
         rel_path_string(left.source())
             .cmp(&rel_path_string(right.source()))
             .then_with(|| left.fq_name().cmp(&right.fq_name()))
             .then_with(|| left.signature().cmp(&right.signature()))
+            .then_with(|| left.cmp(right))
     });
 }
 

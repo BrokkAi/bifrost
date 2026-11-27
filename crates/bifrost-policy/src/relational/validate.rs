@@ -503,8 +503,15 @@ fn validate_relation(
         }
         IrRelationOp::Project { input, columns } => {
             let input_schema = &input_relation(plan, *input).schema;
+            let mut outputs = HashSet::new();
             for projection in columns {
                 column_type(input_schema, &projection.source)?;
+                if !outputs.insert(&projection.output) {
+                    return Err(RelationalAssertionPlanError::DuplicateProjectionColumn {
+                        relation: relation.name.clone(),
+                        column: projection.output.to_string(),
+                    });
+                }
             }
         }
         IrRelationOp::Filter { input, predicates } => {

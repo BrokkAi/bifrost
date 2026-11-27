@@ -205,6 +205,8 @@ enum RuntimeValueDestination {
     Return {
         slot: ResolutionTypeSlotId,
     },
+    /// A call argument expression lowered through the runtime-value graph.
+    Argument(PendingArgument),
 }
 
 /// One lowered ordinary parameter a callable-parameter row can name, with the
@@ -411,7 +413,7 @@ pub(crate) struct RustResolutionBuilder<'source> {
     // imports in this blob have been collected. Literal seeds are never here.
     pending_primitive_seeds: Vec<PendingPrimitiveSeed>,
     pending_primitive_nominal_slots: Vec<(ResolutionTypeSlotId, ResolutionTypeSlotId)>,
-    extern_crate_bindings: Vec<(ResolutionScopeId, ResolutionNameId)>,
+    extern_crate_bindings: Vec<(ResolutionScopeId, ResolutionNameId, bool)>,
     inherent_impls: HashMap<usize, InherentImplContext>,
     /// Canonical token ranges for one selected macro input. Re-parsing an
     /// expression fragment can split a lexical numeric token into tuple-field
@@ -1475,6 +1477,10 @@ impl<'source> RustResolutionBuilder<'source> {
                     self.lower_scoped_expression_reference(node);
                 }
             }
+            "integer_literal" | "float_literal" | "boolean_literal" | "char_literal"
+            | "string_literal" | "raw_string_literal" => {
+                self.discharge_pending_runtime_values(node, None);
+            }
             "self" => self.lower_self_expression_reference(node),
             "field_expression" => self.lower_value_field_expression(node),
             "struct_expression" => self.lower_struct_initializer_fields(node),
@@ -1859,11 +1865,14 @@ impl<'source> RustResolutionBuilder<'source> {
         &mut self,
         node: Node<'_>,
     ) -> Option<ResolutionTypeSlotId> {
-        let reference = self.add_scoped_identifier(
+        let Some(reference) = self.add_scoped_identifier(
             node,
             ResolutionSiteKind::ValueReference,
             ResolutionNamespace::Value,
-        )?;
+        ) else {
+            self.discharge_pending_runtime_values(node, None);
+            return None;
+        };
         // A qualified value needs an output projection for the typed member
         // route to discharge its QualifiedReference obligation. Without it,
         // even an exact enum owner leaves `Enum::Variant` incomplete.
@@ -1879,6 +1888,7 @@ impl<'source> RustResolutionBuilder<'source> {
             .push(BindingProjectionFact::target_declared_value_type(
                 reference, output,
             ));
+        self.discharge_pending_runtime_values(node, Some(output));
         Some(output)
     }
 
@@ -4382,7 +4392,7 @@ impl<'source> RustResolutionBuilder<'source> {
         let mut shadowing = self
             .extern_crate_bindings
             .iter()
-            .copied()
+            .map(|&(scope, name, _)| (scope, name))
             .collect::<HashSet<_>>();
         for binder in &self.facts.binders {
             if let Some(name) = names_by_site[binder.declaration.index()] {
@@ -6404,8 +6414,8 @@ impl<'source> RustResolutionBuilder<'source> {
         {
             return;
         }
-        let mut locally_bound = false;
-        if let Some((matched, proofs, transcribed_paths)) =
+        let mut local_authority = None;
+        if let Some((matched, proofs, transcribed_paths, authority)) =
             self.match_visible_macro_invocation(node, source_position)
         {
             match matched {
@@ -6452,9 +6462,13 @@ impl<'source> RustResolutionBuilder<'source> {
                     return;
                 }
                 Err(crate::macro_matcher::MacroMatchError::NoArmMatched) => return,
-                Err(_) => locally_bound = true,
+                Err(_) => local_authority = Some(authority),
             }
         }
+        let fallback_kind = local_authority
+            .as_ref()
+            .map(unknown_macro_meaning)
+            .unwrap_or(ResolutionGapKind::UnsupportedExpression);
         let item_position = matches!(
             source_position,
             RustItemMacroSourcePosition::DirectItem | RustItemMacroSourcePosition::ItemStatement
@@ -6498,11 +6512,11 @@ impl<'source> RustResolutionBuilder<'source> {
                     .reference_enumeration_gaps
                     .push(ResolutionReferenceEnumerationGapFact {
                         site,
-                        kind: ResolutionGapKind::UnsupportedExpression,
+                        kind: fallback_kind,
                     });
             }
         } else if enumerated {
-            let candidate = if locally_bound || ambiguous_export {
+            let candidate = if local_authority.is_some() || ambiguous_export {
                 None
             } else {
                 self.lower_macro_type_candidate(node)
@@ -6510,10 +6524,10 @@ impl<'source> RustResolutionBuilder<'source> {
             self.discharge_pending_runtime_values(node, candidate);
             self.discharge_pending_argument(node, candidate);
             if candidate.is_none() {
-                self.add_semantic_gap(node, ResolutionGapKind::UnsupportedExpression);
+                self.add_semantic_gap(node, fallback_kind);
             }
         } else {
-            self.add_local_gap(node, ResolutionGapKind::UnsupportedExpression);
+            self.add_local_gap(node, fallback_kind);
         }
         if unproven_activation {
             // All obligations on this invocation share its native frontier.
@@ -7473,6 +7487,7 @@ impl<'source> RustResolutionBuilder<'source> {
         Result<crate::macro_matcher::MacroArmMatch, crate::macro_matcher::MacroMatchError>,
         MacroExpansionProofs,
         crate::macro_matcher::MacroTranscribedOutput,
+        LocalMacroAuthority,
     )> {
         let (definition, transcribers, mut proofs, no_item_arms) = if let Some(name) =
             rust_unqualified_macro_invocation_name(node, self.source)
@@ -7549,7 +7564,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     })
             })
             .unwrap_or_default();
-        Some((matched, proofs, transcribed_output))
+        Some((matched, proofs, transcribed_output, LocalMacroAuthority))
     }
 
     fn macro_transcriber_parse_context(
@@ -8183,7 +8198,8 @@ impl<'source> RustResolutionBuilder<'source> {
     /// import site states and which `cr_source_imports` requires.
     ///
     /// A plain `extern crate` names a crate alias the selected Cargo topology
-    /// owns, and this fragment still states nothing about it.
+    /// owns. Its import site still supplies the native binder scope needed to
+    /// attach that alias to the correct module or block.
     fn lower_extern_crate_declaration(
         &mut self,
         node: Node<'_>,
@@ -8198,18 +8214,21 @@ impl<'source> RustResolutionBuilder<'source> {
             );
             if let Some(name) = projected.import.binding_name().named() {
                 let name = self.intern_guarded(name);
-                self.extern_crate_bindings.push((root_scope, name));
+                self.extern_crate_bindings.push((
+                    root_scope,
+                    name,
+                    projected.cfg_condition == RustCfgCondition::Always,
+                ));
             }
+            self.add_site(node, ResolutionSiteKind::ImportDeclaration, root_scope);
             if projected.import.is_macro_use {
-                self.add_site(node, ResolutionSiteKind::ImportDeclaration, root_scope);
                 needs_enumeration_gap = true;
             }
         }
-        // A structured plain `extern crate` declaration is fully represented
-        // by the shared import projection and Cargo route facts. It does not
-        // name an in-workspace declaration site. Macro-use imports still have
-        // an open macro surface, and malformed/unprojected declarations stay
-        // conservative.
+        // The import site supplies ownership, not an in-workspace declaration
+        // target. Plain imports use their shared projection and Cargo route
+        // facts; macro-use imports still have an open macro surface, and
+        // malformed/unprojected declarations stay conservative.
         if needs_enumeration_gap {
             self.add_enumeration_gap(node, ResolutionGapKind::UnsupportedScopeOrBinder);
         }
@@ -8514,20 +8533,17 @@ impl<'source> RustResolutionBuilder<'source> {
     }
 
     fn lower_glob_import_demands(&mut self) {
-        // An unconditional named import wins in every selected cfg context.
-        // Conditional imports keep their glob alternatives until selection.
+        // Only syntactically Type-only unconditional `extern crate` bindings
+        // are known at parse time to occupy Type without ever releasing it to a
+        // same-scope glob. Ordinary `use` leaves emit speculative demands in
+        // all three namespaces, so keep same-scope glob alternatives until
+        // selected namespace precedence resolves which namespaces each explicit
+        // import actually binds.
         let explicit_demands = self
-            .facts
-            .root_import_demands
+            .extern_crate_bindings
             .iter()
-            .filter(|demand| !self.conditional_imports.contains(&demand.import_site))
-            .map(|demand| {
-                (
-                    self.facts.sites[demand.import_site.index()].scope,
-                    demand.namespace,
-                    demand.name,
-                )
-            })
+            .filter(|&&(_, _, unconditional)| unconditional)
+            .map(|&(scope, name, _)| (scope, ResolutionNamespace::Type, name))
             .collect::<HashSet<_>>();
         let rooted_references = self
             .facts
@@ -8686,7 +8702,7 @@ impl<'source> RustResolutionBuilder<'source> {
     fn lower_pattern_scrutinee(&mut self, value: Node<'_>) -> ResolutionTypeSlotId {
         let slot = self.pattern_scrutinee_slot(value);
         let site = self.facts.type_slots[slot.index()].site;
-        self.queue_scrutinee_value(
+        self.queue_runtime_value(
             value,
             PendingRuntimeValue {
                 site,
@@ -8735,29 +8751,6 @@ impl<'source> RustResolutionBuilder<'source> {
             role: ResolutionTypeSlotRole::ExpressionValue,
         });
         slot
-    }
-
-    /// Queue a scrutinee's value. A member chain such as `&mut self.mode` is
-    /// the common scrutinee, and an initializer's runtime value treats it as
-    /// unknown, so it pends on the member chain's lowering instead.
-    fn queue_scrutinee_value(&mut self, value: Node<'_>, pending: PendingRuntimeValue) {
-        let entries = rust_runtime_value_entries(value, self.source);
-        if let [entry] = &entries[..]
-            && entry.node.kind() == "field_expression"
-            && !entry.node.is_missing()
-            && !entry.node.is_error()
-        {
-            let adjustments = self.runtime_value_adjustments(&entry.adjustments);
-            self.pending_runtime_values
-                .entry(entry.node.id())
-                .or_default()
-                .push(PendingRuntimeValue {
-                    adjustments,
-                    ..pending
-                });
-        } else {
-            self.queue_runtime_value(value, pending);
-        }
     }
 
     /// Queue the value of a `match` whose arms bind names. The arms are
@@ -9129,6 +9122,15 @@ impl<'source> RustResolutionBuilder<'source> {
 
     fn queue_runtime_value(&mut self, value: Node<'_>, pending: PendingRuntimeValue) {
         let entries = rust_runtime_value_entries(value, self.source);
+        if entries.is_empty() {
+            // An all-diverging expression (for example every match/if branch
+            // returning) leaves no runtime-value entries. Keep a call argument
+            // slot gap-fed rather than producerless.
+            if matches!(pending.destination, RuntimeValueDestination::Argument(_)) {
+                self.connect_runtime_value(value, pending, None);
+            }
+            return;
+        }
         let mut binary_operands = vec![[None; 2]; entries.len()];
         for (index, entry) in entries.iter().enumerate() {
             if let Some(parent) = entry.parent
@@ -9261,6 +9263,10 @@ impl<'source> RustResolutionBuilder<'source> {
                         });
                     self.connect_runtime_value(entry.node, next, Some(output));
                 }
+                RuntimeValueEntryKind::LogicalBool => {
+                    let output = self.lower_logical_binary_bool(entry.node);
+                    self.connect_runtime_value(entry.node, next, Some(output));
+                }
                 RuntimeValueEntryKind::Producer => self
                     .pending_runtime_values
                     .entry(entry.node.id())
@@ -9274,6 +9280,33 @@ impl<'source> RustResolutionBuilder<'source> {
                 }
             }
         }
+    }
+
+    /// Lower a short-circuiting logical `&&` or `||` expression to an intrinsic
+    /// primitive `bool` value slot. Rust does not overload `&&`/`||`, and their
+    /// static type is always built-in `bool` even when an operand diverges or a
+    /// local type shadows the name `bool`.
+    fn lower_logical_binary_bool(&mut self, node: Node<'_>) -> ResolutionTypeSlotId {
+        let binary_site = self.add_site(
+            node,
+            ResolutionSiteKind::BinaryExpression,
+            self.current_scope(),
+        );
+        let output = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
+            .expect("Rust resolution type-slot count exceeds u32");
+        self.facts.type_slots.push(ResolutionTypeSlotFact {
+            id: output,
+            site: binary_site,
+            role: ResolutionTypeSlotRole::ExpressionValue,
+        });
+        let name = self.intern_guarded("bool");
+        self.facts.intrinsic_type_seeds.push(IntrinsicTypeSeedFact {
+            output,
+            name,
+            kind: IntrinsicTypeKind::Primitive,
+            indirection: 0,
+        });
+        output
     }
 
     fn discharge_pending_runtime_values(
@@ -9296,6 +9329,7 @@ impl<'source> RustResolutionBuilder<'source> {
         pending: PendingRuntimeValue,
         produced: Option<ResolutionTypeSlotId>,
     ) {
+        let has_produced = produced.is_some();
         let mut input = produced.unwrap_or_else(|| {
             let site = self.add_site(
                 node,
@@ -9310,13 +9344,6 @@ impl<'source> RustResolutionBuilder<'source> {
                 site,
                 role: ResolutionTypeSlotRole::ExpressionValue,
             });
-            if !matches!(
-                pending.destination,
-                RuntimeValueDestination::BinaryOperand { .. }
-            ) {
-                self.add_semantic_gap_at_site(site, ResolutionGapKind::UnsupportedExpression);
-                return value;
-            }
             match rust_literal_type(node, self.source) {
                 Some(RustLiteralType::Exact {
                     primitive,
@@ -9329,31 +9356,34 @@ impl<'source> RustResolutionBuilder<'source> {
                         kind: IntrinsicTypeKind::Primitive,
                         indirection: 0,
                     });
-                    if reference_layers != 0 {
-                        let borrowed =
-                            ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
-                                .expect("Rust type-slot count exceeds u32");
-                        self.facts.type_slots.push(ResolutionTypeSlotFact {
-                            id: borrowed,
-                            site,
-                            role: ResolutionTypeSlotRole::ExpressionValue,
-                        });
-                        self.facts.type_transfers.push(ResolutionTypeTransferFact {
-                            input: value,
-                            output: borrowed,
-                            kind: ResolutionTypeTransferKind::AddressOf,
-                            indirection_delta: reference_layers,
-                            reference_indirection_delta: reference_layers,
-                            value_transform: ResolutionTypeTransferValueTransform::ToRuntime {
-                                addressable: false,
-                            },
-                        });
-                        return borrowed;
-                    }
+                    let runtime = ResolutionTypeSlotId::try_from_index(self.facts.type_slots.len())
+                        .expect("Rust type-slot count exceeds u32");
+                    self.facts.type_slots.push(ResolutionTypeSlotFact {
+                        id: runtime,
+                        site,
+                        role: ResolutionTypeSlotRole::ExpressionValue,
+                    });
+                    self.facts.type_transfers.push(ResolutionTypeTransferFact {
+                        input: value,
+                        output: runtime,
+                        kind: if reference_layers == 0 {
+                            ResolutionTypeTransferKind::ExpressionResult
+                        } else {
+                            ResolutionTypeTransferKind::AddressOf
+                        },
+                        indirection_delta: reference_layers,
+                        reference_indirection_delta: reference_layers,
+                        value_transform: ResolutionTypeTransferValueTransform::ToRuntime {
+                            addressable: false,
+                        },
+                    });
+                    return runtime;
                 }
-                Some(RustLiteralType::InferredNumeric) => {
-                    self.add_semantic_gap_at_site(site, ResolutionGapKind::AmbiguousNumericLiteral)
-                }
+                Some(RustLiteralType::InferredNumeric) => self.add_semantic_gap_at_site(
+                    site,
+                    unsuffixed_numeric_literal(node, self.source)
+                        .unwrap_or(ResolutionGapKind::UnsupportedExpression),
+                ),
                 _ => self.add_semantic_gap_at_site(site, ResolutionGapKind::UnsupportedExpression),
             }
             value
@@ -9474,6 +9504,20 @@ impl<'source> RustResolutionBuilder<'source> {
                     indirection_delta: 0,
                     reference_indirection_delta: 0,
                     value_transform: ResolutionTypeTransferValueTransform::Preserve,
+                });
+            }
+            RuntimeValueDestination::Argument(argument) => {
+                self.facts.type_transfers.push(ResolutionTypeTransferFact {
+                    input,
+                    output: argument.argument,
+                    kind: ResolutionTypeTransferKind::Argument,
+                    indirection_delta: argument.reference_layers,
+                    reference_indirection_delta: argument.reference_layers,
+                    value_transform: if argument.reference_layers == 0 && has_produced {
+                        ResolutionTypeTransferValueTransform::Preserve
+                    } else {
+                        ResolutionTypeTransferValueTransform::ToRuntime { addressable: false }
+                    },
                 });
             }
         }
@@ -10515,9 +10559,28 @@ impl<'source> RustResolutionBuilder<'source> {
                         "one Rust argument expression feeds one argument slot"
                     );
                 }
+                "match_expression" | "if_expression"
+                    if !operand.is_missing()
+                        && !operand.is_error()
+                        && !operand.has_error()
+                        && !rust_conditional_has_cfg_arm(operand, self.source) =>
+                {
+                    self.queue_runtime_value(
+                        operand,
+                        PendingRuntimeValue {
+                            site: call,
+                            destination: RuntimeValueDestination::Argument(pending),
+                            adjustments: Vec::new(),
+                        },
+                    );
+                }
                 "scoped_identifier" => {
                     let produced = self.lower_scoped_expression_reference(operand);
                     self.connect_argument(operand, pending, produced);
+                }
+                "binary_expression" if rust_is_logical_binary_expression(operand) => {
+                    let produced = self.lower_logical_binary_bool(operand);
+                    self.connect_argument(operand, pending, Some(produced));
                 }
                 _ => self.connect_argument(operand, pending, None),
             }
@@ -10589,7 +10652,11 @@ impl<'source> RustResolutionBuilder<'source> {
                     });
                 }
                 Some(RustLiteralType::InferredNumeric) => {
-                    self.add_semantic_gap_at_site(site, ResolutionGapKind::AmbiguousNumericLiteral);
+                    self.add_semantic_gap_at_site(
+                        site,
+                        unsuffixed_numeric_literal(operand, self.source)
+                            .unwrap_or(ResolutionGapKind::UnsupportedExpression),
+                    );
                 }
                 // A closure's type is anonymous, and its signature is inferred
                 // from the parameter it is passed to: the gap names that
@@ -10622,8 +10689,10 @@ impl<'source> RustResolutionBuilder<'source> {
             kind: ResolutionTypeTransferKind::Argument,
             indirection_delta: pending.reference_layers,
             reference_indirection_delta: pending.reference_layers,
-            // A borrow is a fresh reference value, not the operand's place.
-            value_transform: if pending.reference_layers == 0 {
+            // An existing unborrowed expression keeps its value category and
+            // place. Fallback inputs are fresh, non-addressable argument values
+            // (or gap-bearing slots); a written borrow creates a fresh reference.
+            value_transform: if pending.reference_layers == 0 && produced.is_some() {
                 ResolutionTypeTransferValueTransform::Preserve
             } else {
                 ResolutionTypeTransferValueTransform::ToRuntime { addressable: false }
@@ -10640,14 +10709,29 @@ impl<'source> RustResolutionBuilder<'source> {
                 .child_by_field_name("type")
                 .expect("generic constructor has a head");
         }
-        match path.kind() {
-            "identifier" | "type_identifier" => {
-                self.lower_runtime_value_reference(path);
+        let reference = match path.kind() {
+            "identifier" | "type_identifier" => Some(self.add_identifier(
+                path,
+                ResolutionSiteKind::ValueReference,
+                ResolutionIdentifierRole::Reference,
+                ResolutionNamespace::Value,
+                self.current_scope(),
+            )),
+            "scoped_identifier" | "scoped_type_identifier" => self.add_scoped_identifier(
+                path,
+                ResolutionSiteKind::ValueReference,
+                ResolutionNamespace::Value,
+            ),
+            _ => {
+                self.add_local_gap(path, ResolutionGapKind::UnsupportedExpression);
+                None
             }
-            "scoped_identifier" | "scoped_type_identifier" => {
-                self.lower_scoped_expression_reference(path);
-            }
-            _ => self.add_local_gap(path, ResolutionGapKind::UnsupportedExpression),
+        };
+        if let Some(reference) = reference {
+            // A tuple pattern looks up its constructor in the value namespace,
+            // but selects its type identity rather than constructing a value.
+            // Payload constructors therefore need no runtime-value projection.
+            self.add_type_reference_identity(path, reference);
         }
     }
 
@@ -11012,7 +11096,11 @@ impl<'source> RustResolutionBuilder<'source> {
                 // The method is retained by the caller. Atomic literals have
                 // no identifier operands; only the receiver type is unknown.
                 let site = self.add_site(value, ResolutionSiteKind::Literal, self.current_scope());
-                self.add_semantic_gap_at_site(site, ResolutionGapKind::UnsupportedExpression);
+                self.add_semantic_gap_at_site(
+                    site,
+                    unsupported_literal_receiver(value)
+                        .unwrap_or(ResolutionGapKind::UnsupportedExpression),
+                );
                 None
             }
             // Any other computed receiver (an index, a cast, a block): the
@@ -11043,7 +11131,7 @@ impl<'source> RustResolutionBuilder<'source> {
         qualifier: ResolutionTypeSlotId,
         reference: ResolutionSiteId,
     ) {
-        if rust_binary_operator(value).is_some() {
+        if rust_binary_operator(value).is_some() || rust_is_logical_binary_expression(value) {
             self.queue_runtime_value(
                 value,
                 PendingRuntimeValue {
@@ -11098,7 +11186,11 @@ impl<'source> RustResolutionBuilder<'source> {
         }
         // The gap describes the receiver's value, not the member's
         // enumeration: the member reference itself is published.
-        self.add_semantic_gap_at_site(reference, ResolutionGapKind::UnsupportedExpression);
+        // Array-literal certification: deliberately separable from atomic receivers.
+        self.add_semantic_gap_at_site(
+            reference,
+            unsupported_literal_receiver(value).unwrap_or(ResolutionGapKind::UnsupportedExpression),
+        );
     }
 
     fn discharge_pending_receivers(
@@ -11608,8 +11700,102 @@ fn rust_borrow_operand(node: Node<'_>) -> Option<Node<'_>> {
         .filter(|operand| !operand.is_missing() && !operand.is_error())
 }
 
+/// The branch expression inside an `else_clause`, skipping comment extras.
+fn rust_else_clause_body(alternative: Node<'_>) -> Node<'_> {
+    if alternative.kind() == "else_clause" {
+        let mut cursor = alternative.walk();
+        alternative
+            .named_children(&mut cursor)
+            .find(|child| !child.is_extra())
+            .unwrap_or(alternative)
+    } else {
+        alternative
+    }
+}
+
+/// Whether a conditional expression (`match` or `if`) contains any `#[cfg(...)]`
+/// (or malformed) attribute on a `match_arm` along its value-producing branches.
+/// Runtime-value joining does not evaluate arm-level `#[cfg]` activation, so
+/// arguments with cfg-gated arms stay gap-fed and fail closed.
+fn rust_conditional_has_cfg_arm(root: Node<'_>, source: &str) -> bool {
+    let mut stack = vec![root];
+    while let Some(raw) = stack.pop() {
+        let node = rust_receiver_operand(raw);
+        if node.kind() == "reference_expression" {
+            if let Some(operand) = rust_borrow_operand(node) {
+                stack.push(operand);
+            }
+            continue;
+        }
+        if let Some(operand) = rust_unwrap_operand(node, source) {
+            stack.push(operand);
+            continue;
+        }
+        match node.kind() {
+            "block" => {
+                if let Some(tail) = rust_block_tail_expression(node) {
+                    stack.push(tail);
+                }
+            }
+            "if_expression" => {
+                if let Some(consequence) = node.child_by_field_name("consequence") {
+                    stack.push(consequence);
+                }
+                if let Some(alternative) = node.child_by_field_name("alternative") {
+                    stack.push(rust_else_clause_body(alternative));
+                }
+            }
+            "binary_expression" if rust_binary_operator(node).is_some() => {
+                if let Some(left) = node.child_by_field_name("left") {
+                    stack.push(left);
+                }
+                if let Some(right) = node.child_by_field_name("right") {
+                    stack.push(right);
+                }
+            }
+            "match_expression" => {
+                if let Some(body) = node.child_by_field_name("body") {
+                    let mut cursor = body.walk();
+                    for child in body.named_children(&mut cursor) {
+                        if child.kind() != "match_arm" {
+                            continue;
+                        }
+                        let Some(effective) = rust_effective_attributes(
+                            crate::syntax::outer_attributes(child),
+                            source,
+                        ) else {
+                            return true;
+                        };
+                        if effective.iter().any(|entry| {
+                            entry.path.len() == 1
+                                && entry.path[0].kind() == "identifier"
+                                && matches!(
+                                    rust_node_text(entry.path[0], source)
+                                        .trim()
+                                        .strip_prefix("r#")
+                                        .unwrap_or_else(|| {
+                                            rust_node_text(entry.path[0], source).trim()
+                                        }),
+                                    "cfg" | "cfg_attr"
+                                )
+                        }) {
+                            return true;
+                        }
+                        if let Some(value) = child.child_by_field_name("value") {
+                            stack.push(value);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 enum RuntimeValueEntryKind {
     Binary(ResolutionBinaryOperator),
+    LogicalBool,
     Producer,
     Unknown,
     Join,
@@ -11643,24 +11829,26 @@ fn rust_binary_operator(node: Node<'_>) -> Option<ResolutionBinaryOperator> {
     })
 }
 
-/// The pattern a parenthesized pattern wraps. tree-sitter-rust parses `(p)` as
-/// a `tuple_pattern` with one pattern child and no `,` token; `(p,)` keeps the
-/// comma and is a 1-tuple.
-fn rust_parenthesized_pattern_inner(node: Node<'_>) -> Option<Node<'_>> {
-    if node.kind() != "tuple_pattern" {
-        return None;
+use crate::syntax::rust_parenthesized_pattern_inner;
+/// Whether `node` is a well-formed short-circuiting logical `&&` or `||`
+/// binary expression, whose Rust result type is always built-in `bool`.
+fn rust_is_logical_binary_expression(node: Node<'_>) -> bool {
+    if node.kind() != "binary_expression" || node.has_error() || node.is_missing() {
+        return false;
     }
-    let mut cursor = node.walk();
-    let mut inner = None;
-    for child in node.children(&mut cursor) {
-        if child.kind() == "," {
-            return None;
-        }
-        if child.is_named() && !child.is_extra() && inner.replace(child).is_some() {
-            return None;
-        }
+    let Some(left) = node.child_by_field_name("left") else {
+        return false;
+    };
+    let Some(right) = node.child_by_field_name("right") else {
+        return false;
+    };
+    if left.is_missing() || left.is_error() || right.is_missing() || right.is_error() {
+        return false;
     }
-    inner
+    matches!(
+        node.child_by_field_name("operator").map(|op| op.kind()),
+        Some("&&" | "||")
+    )
 }
 
 /// Whether a pattern is parenthesized around a single binder, with or without
@@ -11765,11 +11953,7 @@ fn rust_runtime_value_entries<'tree>(
                         children.push(consequence);
                     }
                     if let Some(alternative) = node.child_by_field_name("alternative") {
-                        children.push(if alternative.kind() == "else_clause" {
-                            alternative.named_child(0).unwrap_or(alternative)
-                        } else {
-                            alternative
-                        });
+                        children.push(rust_else_clause_body(alternative));
                     }
                 }
                 "match_expression" => {
@@ -11805,11 +11989,24 @@ fn rust_runtime_value_entries<'tree>(
             RuntimeValueEntryKind::Unknown
         } else if let Some(operator) = rust_binary_operator(node) {
             RuntimeValueEntryKind::Binary(operator)
+        } else if rust_is_logical_binary_expression(node) {
+            RuntimeValueEntryKind::LogicalBool
         } else if !children.is_empty() {
             RuntimeValueEntryKind::Join
         } else if matches!(
             node.kind(),
-            "call_expression" | "identifier" | "struct_expression" | "macro_invocation"
+            "call_expression"
+                | "field_expression"
+                | "identifier"
+                | "scoped_identifier"
+                | "struct_expression"
+                | "macro_invocation"
+                | "integer_literal"
+                | "float_literal"
+                | "boolean_literal"
+                | "char_literal"
+                | "string_literal"
+                | "raw_string_literal"
         ) {
             RuntimeValueEntryKind::Producer
         } else {
@@ -12455,7 +12652,7 @@ pub(crate) fn rust_effective_attributes<'tree>(
 /// none of these attributes expands to code. `test`, `global_allocator` and
 /// `alloc_error_handler` are absent because they are prelude attribute macros
 /// that an import can shadow.
-const RUST_INERT_BUILTIN_ATTRIBUTES: &[&str] = &[
+pub(crate) const RUST_INERT_BUILTIN_ATTRIBUTES: &[&str] = &[
     "allow",
     "warn",
     "deny",
@@ -12799,7 +12996,7 @@ pub(crate) fn rust_item_has_generated_surface_boundary(node: Node<'_>, source: &
 /// Whether an attribute path is scoped under one of the tools rustc
 /// registers (`rustfmt`, `clippy`, `diagnostic`), read from the path's
 /// root segment.
-fn rust_tool_attribute_path(path: &[Node<'_>], source: &str) -> bool {
+pub(crate) fn rust_tool_attribute_path(path: &[Node<'_>], source: &str) -> bool {
     path.len() > 1
         && path[0].kind() == "identifier"
         && matches!(
@@ -16721,7 +16918,7 @@ fn caller() {
         assert_eq!(references, ["READY", "COUNTER", "COUNTER", "COUNTER"]);
         assert_eq!(
             gap_inventory(&facts, source),
-            [("1", ResolutionGapKind::AmbiguousNumericLiteral)]
+            [("1", ResolutionGapKind::UnsuffixedIntegerLiteral)]
         );
         assert_eq!(facts.local_writes.len(), 1);
     }
@@ -16862,6 +17059,30 @@ fn caller(value: Item) {}
             gap_inventory(&facts, source).is_empty(),
             "{:?}",
             gap_inventory(&facts, source)
+        );
+
+        // A missing structured projection must not acquire a synthetic
+        // binder scope merely because the syntax is a plain extern item.
+        let declaration = tree.root_node().named_child(0).expect("extern item");
+        assert_eq!(declaration.kind(), "extern_crate_declaration");
+        let mut unprojected = super::RustResolutionBuilder::new(tree.root_node(), source);
+        unprojected.lower_extern_crate_declaration(declaration, &[]);
+        assert!(
+            unprojected
+                .facts
+                .reference_enumeration_gaps
+                .iter()
+                .any(|gap| {
+                    gap.kind == ResolutionGapKind::UnsupportedScopeOrBinder
+                        && unprojected.facts.sites[gap.site.index()].start_byte == extern_start
+                })
+        );
+        assert!(
+            unprojected
+                .facts
+                .sites
+                .iter()
+                .all(|site| site.kind != ResolutionSiteKind::ImportDeclaration)
         );
 
         let macro_source = "#[macro_use] extern crate engine;";
@@ -17076,6 +17297,290 @@ fn caller(value: Item) {}
         assert!(facts.gaps.iter().any(|gap| {
             gap.site == array.id && gap.kind == ResolutionGapKind::UnsupportedExpression
         }));
+    }
+
+    #[test]
+    fn match_and_if_call_arguments_route_through_runtime_value_joins() {
+        use super::ResolutionTypeTransferValueTransform;
+        let source = concat!(
+            "pub struct Item;\n",
+            "pub fn take<T>(_: T) -> T { loop {} }\n",
+            "pub fn caller(flag: bool, other: bool, a: Item, b: Item) {\n",
+            "    take(match flag { true => a, false => b });\n",
+            "    take(&match flag { true => a, false => b });\n",
+            "    take(if flag { a } else { b });\n",
+            "    take(if flag { a } else /* fallback */ { b });\n",
+            "    take(match flag { true => a, false => return });\n",
+            "    take(match flag { true => take(match other { true => a, false => b }), false => b });\n",
+            "}\n",
+        );
+        let tree = parse_rust_tree_for_test(source).expect("fixture parses");
+        let facts = extract_rust_resolution_facts(tree.root_node(), source);
+        let unsupported = facts
+            .gaps
+            .iter()
+            .filter(|gap| gap.kind == ResolutionGapKind::UnsupportedExpression)
+            .collect::<Vec<_>>();
+        assert!(
+            unsupported.is_empty(),
+            "modeled match/if call arguments must not emit UnsupportedExpression gaps: {unsupported:?}"
+        );
+        let mut args = facts
+            .call_arguments
+            .iter()
+            .map(|argument| {
+                let transfer = facts
+                    .type_transfers
+                    .iter()
+                    .find(|transfer| transfer.output == argument.value)
+                    .expect("each argument slot has one producer");
+                let input = facts.type_slots[transfer.input.index()];
+                let site = &facts.sites[input.site.index()];
+                let join_inputs = facts
+                    .type_transfers
+                    .iter()
+                    .filter(|incoming| {
+                        incoming.output == transfer.input
+                            && incoming.kind == ResolutionTypeTransferKind::ValueJoin
+                    })
+                    .count();
+                (
+                    source_text(&facts, source, argument.call),
+                    site.kind,
+                    transfer.indirection_delta,
+                    transfer.reference_indirection_delta,
+                    transfer.value_transform,
+                    join_inputs,
+                )
+            })
+            .collect::<Vec<_>>();
+        args.sort_unstable_by_key(|row| row.0);
+        assert_eq!(
+            args,
+            [
+                (
+                    "take(&match flag { true => a, false => b })",
+                    ResolutionSiteKind::ConditionalExpression,
+                    1,
+                    1,
+                    ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
+                    2,
+                ),
+                (
+                    "take(if flag { a } else /* fallback */ { b })",
+                    ResolutionSiteKind::ConditionalExpression,
+                    0,
+                    0,
+                    ResolutionTypeTransferValueTransform::Preserve,
+                    2,
+                ),
+                (
+                    "take(if flag { a } else { b })",
+                    ResolutionSiteKind::ConditionalExpression,
+                    0,
+                    0,
+                    ResolutionTypeTransferValueTransform::Preserve,
+                    2,
+                ),
+                (
+                    "take(match flag { true => a, false => b })",
+                    ResolutionSiteKind::ConditionalExpression,
+                    0,
+                    0,
+                    ResolutionTypeTransferValueTransform::Preserve,
+                    2,
+                ),
+                (
+                    "take(match flag { true => a, false => return })",
+                    ResolutionSiteKind::ValueReference,
+                    0,
+                    0,
+                    ResolutionTypeTransferValueTransform::Preserve,
+                    0,
+                ),
+                (
+                    "take(match flag { true => take(match other { true => a, false => b }), false => b })",
+                    ResolutionSiteKind::ConditionalExpression,
+                    0,
+                    0,
+                    ResolutionTypeTransferValueTransform::Preserve,
+                    2,
+                ),
+                (
+                    "take(match other { true => a, false => b })",
+                    ResolutionSiteKind::ConditionalExpression,
+                    0,
+                    0,
+                    ResolutionTypeTransferValueTransform::Preserve,
+                    2,
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn match_and_if_call_arguments_fail_closed_on_diverging_empty_or_incomplete_branches() {
+        let source = concat!(
+            "pub struct Item;\n",
+            "pub enum Empty {}\n",
+            "pub fn take<T>(_: T) {}\n",
+            "pub fn caller(flag: bool, empty: Empty, a: Item) {\n",
+            "    take(match flag { true => return, false => return });\n",
+            "    take(if flag { return; } else { return; });\n",
+            "    take(match empty {});\n",
+            "    take(if flag { a });\n",
+            "    take(match flag { true => a, false => [1u8] });\n",
+            "}\n",
+        );
+        let tree = parse_rust_tree_for_test(source).expect("fixture parses");
+        let facts = extract_rust_resolution_facts(tree.root_node(), source);
+        let mut by_call = facts
+            .call_arguments
+            .iter()
+            .map(|argument| {
+                let transfer = facts
+                    .type_transfers
+                    .iter()
+                    .find(|transfer| transfer.output == argument.value)
+                    .expect("every argument slot keeps an explicit producer");
+                let input = facts.type_slots[transfer.input.index()];
+                let direct_gap = facts
+                    .gaps
+                    .iter()
+                    .find(|gap| gap.site == input.site)
+                    .map(|gap| gap.kind);
+                let join_arm_gaps = facts
+                    .type_transfers
+                    .iter()
+                    .filter(|incoming| {
+                        incoming.output == transfer.input
+                            && incoming.kind == ResolutionTypeTransferKind::ValueJoin
+                    })
+                    .filter_map(|incoming| {
+                        let arm_site = facts.type_slots[incoming.input.index()].site;
+                        facts
+                            .gaps
+                            .iter()
+                            .find(|gap| gap.site == arm_site)
+                            .map(|gap| gap.kind)
+                    })
+                    .collect::<Vec<_>>();
+                (
+                    source_text(&facts, source, argument.call),
+                    facts.sites[input.site.index()].kind,
+                    direct_gap,
+                    join_arm_gaps,
+                )
+            })
+            .collect::<Vec<_>>();
+        by_call.sort_unstable_by_key(|row| row.0);
+        assert_eq!(
+            by_call,
+            [
+                (
+                    "take(if flag { a })",
+                    ResolutionSiteKind::ConditionalExpression,
+                    None,
+                    vec![ResolutionGapKind::UnsupportedExpression],
+                ),
+                (
+                    "take(if flag { return; } else { return; })",
+                    ResolutionSiteKind::UnsupportedExpression,
+                    Some(ResolutionGapKind::UnsupportedExpression),
+                    vec![],
+                ),
+                (
+                    "take(match empty {})",
+                    ResolutionSiteKind::UnsupportedExpression,
+                    Some(ResolutionGapKind::UnsupportedExpression),
+                    vec![],
+                ),
+                (
+                    "take(match flag { true => a, false => [1u8] })",
+                    ResolutionSiteKind::ConditionalExpression,
+                    None,
+                    vec![ResolutionGapKind::UnsupportedExpression],
+                ),
+                (
+                    "take(match flag { true => return, false => return })",
+                    ResolutionSiteKind::UnsupportedExpression,
+                    Some(ResolutionGapKind::UnsupportedExpression),
+                    vec![],
+                ),
+            ]
+        );
+
+        let recovered_source = concat!(
+            "pub struct Item;\n",
+            "pub fn take<T>(_: T) {}\n",
+            "pub fn caller(flag: bool, a: Item) {\n",
+            "    take(match flag { true => a, false => });\n",
+            "}\n",
+        );
+        let recovered_tree =
+            parse_rust_tree_for_test(recovered_source).expect("recovered fixture parses");
+        assert!(recovered_tree.root_node().has_error());
+        let recovered_facts =
+            extract_rust_resolution_facts(recovered_tree.root_node(), recovered_source);
+        let arg = recovered_facts
+            .call_arguments
+            .iter()
+            .find(|argument| {
+                source_text(&recovered_facts, recovered_source, argument.call).starts_with("take(")
+            })
+            .expect("recovered call keeps argument slot");
+        let transfer = recovered_facts
+            .type_transfers
+            .iter()
+            .find(|transfer| transfer.output == arg.value)
+            .expect("recovered argument keeps explicit producer");
+        let input = recovered_facts.type_slots[transfer.input.index()];
+        assert_eq!(
+            recovered_facts.sites[input.site.index()].kind,
+            ResolutionSiteKind::UnsupportedExpression,
+            "recovered match argument with parse error must stay gap-fed"
+        );
+        assert!(recovered_facts.gaps.iter().any(|gap| {
+            gap.site == input.site && gap.kind == ResolutionGapKind::UnsupportedExpression
+        }));
+
+        let cfg_source = concat!(
+            "pub struct Item;\n",
+            "pub struct Other;\n",
+            "pub fn take<T>(_: T) {}\n",
+            "pub fn caller(flag: bool, a: Item, b: Other) {\n",
+            "    take(match flag { #[cfg(any())] true => b, _ => a });\n",
+            "    take(match flag { #[r#cfg(any())] true => b, _ => return });\n",
+            "    take(if flag { (match flag { #[cfg(any())] true => b, _ => return })? } else { return });\n",
+            "}\n",
+        );
+        let cfg_tree = parse_rust_tree_for_test(cfg_source).expect("cfg fixture parses");
+        let cfg_facts = extract_rust_resolution_facts(cfg_tree.root_node(), cfg_source);
+        let cfg_args = cfg_facts
+            .call_arguments
+            .iter()
+            .filter(|argument| {
+                source_text(&cfg_facts, cfg_source, argument.call).starts_with("take(")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(cfg_args.len(), 3);
+        for cfg_arg in cfg_args {
+            let cfg_transfer = cfg_facts
+                .type_transfers
+                .iter()
+                .find(|transfer| transfer.output == cfg_arg.value)
+                .expect("cfg argument keeps explicit producer");
+            let cfg_input = cfg_facts.type_slots[cfg_transfer.input.index()];
+            assert_eq!(
+                cfg_facts.sites[cfg_input.site.index()].kind,
+                ResolutionSiteKind::UnsupportedExpression,
+                "match argument with #[cfg] arm (direct or beneath unwrap) must stay gap-fed: {}",
+                source_text(&cfg_facts, cfg_source, cfg_arg.call)
+            );
+            assert!(cfg_facts.gaps.iter().any(|gap| {
+                gap.site == cfg_input.site && gap.kind == ResolutionGapKind::UnsupportedExpression
+            }));
+        }
     }
 
     /// A callable whose result is one of its own type parameters publishes the
@@ -17294,6 +17799,8 @@ fn caller(value: Item) {}
             "    take(1);\n",
             "    take(2.5);\n",
             "    take(0x1f32);\n",
+            "    take(1widget);\n",
+            "    take(2.5widget);\n",
             "    take(b\"bytes\");\n",
             "    take(b'b');\n",
             "    take(|value| value);\n",
@@ -17343,19 +17850,31 @@ fn caller(value: Item) {}
                 "1",
                 None,
                 0,
-                Some(ResolutionGapKind::AmbiguousNumericLiteral),
+                Some(ResolutionGapKind::UnsuffixedIntegerLiteral),
             ),
             (
                 "2.5",
                 None,
                 0,
-                Some(ResolutionGapKind::AmbiguousNumericLiteral),
+                Some(ResolutionGapKind::UnsuffixedFloatLiteral),
             ),
             (
                 "0x1f32",
                 None,
                 0,
-                Some(ResolutionGapKind::AmbiguousNumericLiteral),
+                Some(ResolutionGapKind::UnsuffixedIntegerLiteral),
+            ),
+            (
+                "1widget",
+                None,
+                0,
+                Some(ResolutionGapKind::UnsupportedExpression),
+            ),
+            (
+                "2.5widget",
+                None,
+                0,
+                Some(ResolutionGapKind::UnsupportedExpression),
             ),
             (
                 "b\"bytes\"",
@@ -17378,6 +17897,133 @@ fn caller(value: Item) {}
         ];
         expected.sort_unstable_by_key(|argument| argument.0);
         assert_eq!(arguments, expected);
+    }
+
+    #[test]
+    fn logical_binary_expressions_seed_intrinsic_bool_and_lower_operand_calls() {
+        let source = concat!(
+            "pub fn foo() -> bool { true }\n",
+            "pub fn bar() -> bool { false }\n",
+            "pub fn take<T>(_: T) {}\n",
+            "pub fn caller(a: bool, b: bool) -> bool {\n",
+            "    let short_and = false && panic!();\n",
+            "    let short_or = true || panic!();\n",
+            "    let both = foo() && bar();\n",
+            "    let borrowed = &(a || b);\n",
+            "    let diverge_lhs = (return true) && b;\n",
+            "    let diverge_rhs = a && return false;\n",
+            "    take(false && panic!());\n",
+            "    take(&(a || b));\n",
+            "    take(foo() && bar());\n",
+            "    let eq_control = a == b;\n",
+            "    let _ = (short_and, short_or, both, borrowed, diverge_lhs, diverge_rhs, eq_control);\n",
+            "    true\n",
+            "}\n",
+        );
+        let tree = parse_rust_tree_for_test(source).expect("fixture parses");
+        let facts = extract_rust_resolution_facts(tree.root_node(), source);
+
+        let mut seeded = facts
+            .intrinsic_type_seeds
+            .iter()
+            .filter(|seed| {
+                let slot = facts.type_slots[seed.output.index()];
+                facts.sites[slot.site.index()].kind == ResolutionSiteKind::BinaryExpression
+            })
+            .map(|seed| {
+                let slot = facts.type_slots[seed.output.index()];
+                (
+                    source_text(&facts, source, slot.site),
+                    facts.names[seed.name.index()].spelling.as_str(),
+                    seed.kind,
+                    seed.indirection,
+                )
+            })
+            .collect::<Vec<_>>();
+        seeded.sort_unstable();
+        assert_eq!(
+            seeded,
+            [
+                (
+                    "(return true) && b",
+                    "bool",
+                    IntrinsicTypeKind::Primitive,
+                    0
+                ),
+                ("a && return false", "bool", IntrinsicTypeKind::Primitive, 0),
+                ("a || b", "bool", IntrinsicTypeKind::Primitive, 0),
+                ("a || b", "bool", IntrinsicTypeKind::Primitive, 0),
+                ("false && panic!()", "bool", IntrinsicTypeKind::Primitive, 0),
+                ("false && panic!()", "bool", IntrinsicTypeKind::Primitive, 0),
+                ("foo() && bar()", "bool", IntrinsicTypeKind::Primitive, 0),
+                ("foo() && bar()", "bool", IntrinsicTypeKind::Primitive, 0),
+                ("true || panic!()", "bool", IntrinsicTypeKind::Primitive, 0),
+            ]
+        );
+
+        // Non-logical `==` must not receive a logical-bool seed.
+        let eq_site = facts
+            .sites
+            .iter()
+            .find(|site| &source[site.start_byte..site.end_byte] == "a == b")
+            .expect("comparison expression keeps its unsupported site");
+        assert!(facts.gaps.iter().any(|gap| {
+            gap.site == eq_site.id && gap.kind == ResolutionGapKind::UnsupportedExpression
+        }));
+
+        // Calls inside both `let` and call-argument `foo() && bar()` must still lower as calls.
+        let foo_calls = facts
+            .calls
+            .iter()
+            .filter(|call| source_text(&facts, source, call.call) == "foo()")
+            .count();
+        let bar_calls = facts
+            .calls
+            .iter()
+            .filter(|call| source_text(&facts, source, call.call) == "bar()")
+            .count();
+        assert_eq!(
+            foo_calls, 2,
+            "foo() inside both let and call-arg && must lower"
+        );
+        assert_eq!(
+            bar_calls, 2,
+            "bar() inside both let and call-arg && must lower"
+        );
+
+        // Borrowed call argument `take(&(a || b))` preserves the reference layer.
+        let borrowed_arg = facts
+            .call_arguments
+            .iter()
+            .find(|arg| source_text(&facts, source, arg.call) == "take(&(a || b))")
+            .expect("borrowed logical call argument");
+        let borrowed_transfer = facts
+            .type_transfers
+            .iter()
+            .find(|transfer| transfer.output == borrowed_arg.value)
+            .expect("borrowed logical argument transfer");
+        assert_eq!(borrowed_transfer.indirection_delta, 1);
+        assert_eq!(borrowed_transfer.reference_indirection_delta, 1);
+    }
+
+    #[test]
+    fn malformed_logical_binary_expression_fails_closed() {
+        let source = "pub fn broken(a: bool) { let x = a && ; let _ = x; }\n";
+        let tree = parse_rust_tree_for_test(source).expect("fixture parses with recovery");
+        assert!(tree.root_node().has_error());
+        let facts = extract_rust_resolution_facts(tree.root_node(), source);
+        let binary_seeds = facts
+            .intrinsic_type_seeds
+            .iter()
+            .filter(|seed| {
+                let slot = facts.type_slots[seed.output.index()];
+                facts.sites[slot.site.index()].kind == ResolutionSiteKind::BinaryExpression
+            })
+            .count();
+        assert_eq!(
+            binary_seeds, 0,
+            "malformed logical binary expression must not seed intrinsic bool"
+        );
     }
 
     /// A unit struct marks its value item as its own zero-argument
@@ -17642,7 +18288,7 @@ fn caller(values: Vec<i32>) {
         assert_eq!(
             gap_inventory(&facts, source),
             [
-                ("0", ResolutionGapKind::UnsupportedExpression),
+                ("0", ResolutionGapKind::UnsuffixedIntegerLiteral),
                 ("|x| x", ResolutionGapKind::UnsupportedExpression),
                 ("x", ResolutionGapKind::InferredType),
                 ("x", ResolutionGapKind::UnsupportedExpression),
@@ -17726,7 +18372,7 @@ fn caller(value: Option<i32>) -> i32 {
         assert_eq!(
             gap_inventory(&facts, source),
             [
-                ("0", ResolutionGapKind::UnsupportedExpression),
+                ("0", ResolutionGapKind::UnsuffixedIntegerLiteral),
                 ("Some(x) if x > 0", ResolutionGapKind::UnsupportedExpression),
             ],
             "the outer initializer and unmodeled pattern input stay explicit"
@@ -17827,7 +18473,7 @@ fn caller(first: Option<i32>, second: Option<i32>) {
         assert_eq!(
             gap_inventory(&facts, source),
             [
-                ("0", ResolutionGapKind::UnsupportedExpression),
+                ("0", ResolutionGapKind::UnsuffixedIntegerLiteral),
                 ("Some(x)", ResolutionGapKind::UnsupportedExpression),
                 ("Some(x)", ResolutionGapKind::UnsupportedExpression),
             ],
@@ -19573,6 +20219,100 @@ generate_test!(Foo, self, self.bar);
             "the raw type name is a reference even when its canonical spelling is primitive-like: {facts:#?}"
         );
     }
+
+    #[test]
+    fn function_shape_survives_trailing_send_and_lifetime_bounds() {
+        let source = r#"
+struct Connection;
+struct Error;
+struct Result<T>(T);
+fn submit_database_write<T, F>(label: &'static str, operation: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+{
+    loop {}
+}
+"#;
+        let tree = parse_rust_tree_for_test(source).expect("fixture parses");
+        assert!(!tree.root_node().has_error());
+        let facts = extract_rust_resolution_facts(tree.root_node(), source);
+        assert_eq!(
+            facts.function_shapes.len(),
+            1,
+            "the FnOnce bound publishes one shape: {:#?}",
+            facts.function_shapes
+        );
+        let shape = &facts.function_shapes[0];
+        assert_eq!(shape.parameters.len(), 1);
+        assert!(shape.result.is_some());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15458: a `&self.field` borrow initializer lowered as UnsupportedExpression"
+    )]
+    fn field_expression_initializers_keep_their_runtime_value() {
+        for (source, expression) in [
+            (
+                "struct Tx; struct Page { transaction: Tx } impl Page { fn flush(&mut self) { let tx = &self.transaction; } }",
+                "self.transaction",
+            ),
+            (
+                "struct Tx; struct Page { transaction: Tx } impl Page { fn flush(&mut self) { let tx = &mut self.transaction; } }",
+                "self.transaction",
+            ),
+            (
+                "struct B; struct A { b: B } struct C { a: A } impl C { fn f(&mut self) { let tx = self.a.b; } }",
+                "self.a.b",
+            ),
+            (
+                "struct W(u8); impl W { fn f(&self) { let tx = self.0; } }",
+                "self.0",
+            ),
+            (
+                "struct B; impl B { fn unwrap(self) -> B { self } } struct W { opt: B } impl W { fn f(&mut self) { let tx = self.opt.unwrap(); } }",
+                "self.opt",
+            ),
+            (
+                "struct B; struct W { a: B, b: B } impl W { fn f(&mut self, c: bool) { let tx = if c { &self.a } else { &self.b }; } }",
+                "self.a",
+            ),
+            (
+                "struct Tx; struct Page { transaction: Tx } impl Page { fn flush(&mut self) { let mut tx; tx = &self.transaction; } }",
+                "self.transaction",
+            ),
+            (
+                "struct B; struct W { a: B } fn apply<F: Fn() -> B>(f: F) {} impl W { fn f(&mut self) { apply(move || self.a); } }",
+                "self.a",
+            ),
+        ] {
+            let tree = parse_rust_tree_for_test(source).expect("fixture parses");
+            assert!(!tree.root_node().has_error(), "{source}");
+            let facts = extract_rust_resolution_facts(tree.root_node(), source);
+            let gaps = gap_inventory(&facts, source);
+            assert!(
+                !gaps.iter().any(|(text, kind)| {
+                    *kind == ResolutionGapKind::UnsupportedExpression && text.contains(expression)
+                }),
+                "the field initializer must not be an unsupported expression: {source}: {gaps:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_field_expression_initializer_discharges_its_pending_value() {
+        // Extraction completing proves the finish-time pending-value invariant.
+        let source = "struct W { a: u8 } impl W { fn f(&mut self) { let tx = self.; } }";
+        let tree = parse_rust_tree_for_test(source).expect("fixture parses");
+        let facts = extract_rust_resolution_facts(tree.root_node(), source);
+        let gaps = gap_inventory(&facts, source);
+        assert!(
+            gaps.iter()
+                .any(|(_, kind)| *kind == ResolutionGapKind::MalformedSyntax),
+            "{gaps:?}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -19851,5 +20591,73 @@ mod qs3_resolution_contract {
                 .any(|gap| matches!(gap.route(), Some(ResolutionRouteGap::UnknownBinder { .. })));
             assert_eq!(unknown_binder, !empty, "{source}: {gaps:?}");
         }
+    }
+}
+
+// Constructed only by match_visible_macro_invocation after definition resolution.
+struct LocalMacroAuthority;
+
+fn unknown_macro_meaning(_: &LocalMacroAuthority) -> ResolutionGapKind {
+    ResolutionGapKind::UnknownMacroMeaning
+}
+
+fn unsupported_literal_receiver(node: Node<'_>) -> Option<ResolutionGapKind> {
+    let atomic = |node: Node<'_>| {
+        matches!(
+            node.kind(),
+            "string_literal"
+                | "raw_string_literal"
+                | "char_literal"
+                | "integer_literal"
+                | "float_literal"
+                | "boolean_literal"
+        )
+    };
+    let qualifies = atomic(node)
+        || (node.kind() == "array_expression" && node.child_by_field_name("length").is_none() && {
+            let mut cursor = node.walk();
+            let mut elements = node
+                .named_children(&mut cursor)
+                .filter(|child| !child.is_extra())
+                .peekable();
+            elements.peek().is_some() && elements.all(atomic)
+        });
+    qualifies.then_some(ResolutionGapKind::UnsupportedLiteralReceiver)
+}
+
+// Sole producer of certified numeric gap kinds. Public core vocabulary cannot
+// enforce this boundary; certified_numeric_gap_emitters_are_audited guards it.
+fn unsuffixed_numeric_literal(node: Node<'_>, source: &str) -> Option<ResolutionGapKind> {
+    // These classify the value of an AST-selected numeric token, not source
+    // syntax. The typer's InferredNumeric also covers unknown suffixes; those
+    // must remain Provider rather than acquiring unsuffixed certification.
+    static TOKENS: std::sync::LazyLock<Result<regex::RegexSet, regex::Error>> =
+        std::sync::LazyLock::new(|| {
+            regex::RegexSet::new([
+                r"^(?:[0-9][0-9_]*|0x_*[0-9a-fA-F][0-9a-fA-F_]*|0b_*[01][01_]*|0o_*[0-7][0-7_]*)$",
+                r"^[0-9][0-9_]*(?:\.(?:[0-9][0-9_]*)?)?(?:[eE][+-]?_*[0-9][0-9_]*)?$",
+            ])
+        });
+    let class = match node.kind() {
+        "integer_literal" => 0,
+        "float_literal" => 1,
+        _ => return None,
+    };
+    if !TOKENS
+        .as_ref()
+        .ok()?
+        .matches(rust_node_text(node, source))
+        .matched(class)
+    {
+        return None;
+    }
+    match (node.kind(), rust_literal_type(node, source)) {
+        ("integer_literal", Some(RustLiteralType::InferredNumeric)) => {
+            Some(ResolutionGapKind::UnsuffixedIntegerLiteral)
+        }
+        ("float_literal", Some(RustLiteralType::InferredNumeric)) => {
+            Some(ResolutionGapKind::UnsuffixedFloatLiteral)
+        }
+        _ => None,
     }
 }

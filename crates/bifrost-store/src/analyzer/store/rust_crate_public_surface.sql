@@ -13,7 +13,7 @@ SELECT selected.crate_key, selected.module_path, selected.namespace, selected.na
            AND bridge.source_site = selected.declaration_site
            AND properties.declaration_kind IN (1, 4, 5))
 FROM (
-  SELECT exports.*
+  SELECT exports.crate_key, exports.module_path, exports.namespace, exports.name, exports.origin, exports.visibility, exports.restricted_module_path, exports.declaration_blob_id, exports.declaration_site
   FROM cr_surface_frontier AS frontier
   CROSS JOIN cr_exports AS exports
     ON exports.crate_key = frontier.crate_key

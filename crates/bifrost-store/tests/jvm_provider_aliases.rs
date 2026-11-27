@@ -1,5 +1,4 @@
 //! Shared-store publication lifecycle and retention across projection identities.
-use brokk_bifrost_store::analyzer::resolution::ResolutionDiagnostics;
 use brokk_bifrost_store::analyzer::store::jvm_external_publication::{
     JvmExternalProjection, JvmExternalPublication, jvm_external_projection_identity,
     jvm_external_provider_id, jvm_external_provider_id_for_identity,
@@ -14,27 +13,6 @@ use rusqlite::{params, types::Value};
 fn __brokk_bifrost_store_language_supports_v1()
 -> &'static brokk_bifrost_store::analyzer::store::StoreLanguageTable {
     unreachable!("publication fixtures do not request language hooks")
-}
-
-// The store library declares resolution diagnostics as a link-time extern.
-// Its cfg(test) stand-in is absent from an integration-test build, and the
-// analysis assembly that defines the real recorder must not be linked here.
-// A standalone store fixture has no recorder, so diagnostics are off.
-struct StandaloneResolutionDiagnostics;
-
-impl ResolutionDiagnostics for StandaloneResolutionDiagnostics {
-    fn recording(&self) -> bool {
-        false
-    }
-
-    fn native_rejection_projection_active(&self) -> bool {
-        false
-    }
-}
-
-#[unsafe(no_mangle)]
-fn __brokk_bifrost_resolution_diagnostics_v1() -> &'static dyn ResolutionDiagnostics {
-    &StandaloneResolutionDiagnostics
 }
 
 fn projection(artifact: &str) -> JvmExternalProjection {
@@ -106,7 +84,7 @@ fn legacy_parent_and_sealed_parent_are_distinct_states() {
         JvmExternalPublication::Available
     );
     let sealed = jvm_external_provider_id("sealed-artifact");
-    store.conn.execute(move |conn| -> Result<()> {
+    store.conn.execute_fixture(move |conn| -> Result<()> {
         let state: String = conn.query_row("SELECT publication_state FROM jvm_external_provider_publications WHERE provider_id=?1", [&sealed], |row| row.get(0))?;
         assert_eq!(state, "sealed");
         assert!(conn.execute("INSERT INTO jvm_external_owners(provider_id,owner_fqn,callables_complete,values_complete,types_complete,supertypes_complete) VALUES(?1,'other.Owner',0,0,0,0)", [&sealed]).is_err());
@@ -136,7 +114,7 @@ fn certified_publication_replaces_uncertified_inventory() {
         .publish_jvm_external_inventory_facts("artifact".into(), &types, &[], true)
         .unwrap();
     let provider = jvm_external_provider_id("artifact");
-    store.conn.execute({ let provider = provider.clone(); move |conn| -> Result<()> {
+    store.conn.execute_fixture({ let provider = provider.clone(); move |conn| -> Result<()> {
         conn.execute("INSERT INTO jvm_external_owner_supertypes(provider_id,owner_fqn,supertype_fqn,ordinal) VALUES(?1,'example.Old','example.Base',0)", [&provider])?;
         conn.execute("INSERT INTO jvm_external_owner_members(provider_id,owner_fqn,ordinal,member_name,member_kind,visibility,is_static,signature_present,callable_family_complete,non_overridable,is_abstract,parameters_jsonb) VALUES(?1,'example.Old',0,'old','method','public',0,0,0,NULL,0,jsonb('[]'))", [&provider])?;
         Ok(())
@@ -237,7 +215,7 @@ fn identities_coexist_then_republish_after_retention_with_pinned_reader() {
         .unwrap();
     // A second binary uses the same schema with a different projection identity.
     let second = previous.clone();
-    store.conn.execute(move |conn| -> Result<()> {
+    store.conn.execute_fixture(move |conn| -> Result<()> {
         conn.execute("INSERT INTO jvm_external_provider_publications(provider_id,semantic_sha256,source_identity,projection_identity,publication_state) VALUES(?1,'artifact','',?2,'uncertified')", params![second, identity])?;
         conn.execute("INSERT INTO jvm_external_owners(provider_id,owner_fqn,callables_complete,values_complete,types_complete,supertypes_complete) VALUES(?1,'example.Owner',1,1,1,1)", [second])?;
         Ok(())
@@ -274,7 +252,7 @@ fn identities_coexist_then_republish_after_retention_with_pinned_reader() {
     let sealed_unavailable = store
         .jvm_external_provider_inventory_digest(&third)
         .unwrap();
-    store.conn.execute(move |conn| -> Result<()> {
+    store.conn.execute_fixture(move |conn| -> Result<()> {
         conn.execute("INSERT INTO jvm_external_provider_publications(provider_id,semantic_sha256,source_identity,projection_identity,publication_state,projected_rows_sha256,owner_count,member_count,supertype_count) VALUES(?1,'artifact','third',?2,'sealed',zeroblob(32),0,0,0)", params![third, identity])?;
         Ok(())
     }).unwrap();

@@ -7,14 +7,15 @@ use crate::analyzer::store::model_catalog::semantic_catalog_question;
 use crate::analyzer::store::semantic_composition::{
     ComposedGroupCacheKey, CompositionDiscoveryCacheKey, CompositionLookup,
     RequestSourceAnchorsKey, SearchCandidate, SearchCandidateStream, SearchGroup,
-    SemanticOverlayBuildIdentity,
 };
 use brokk_bifrost_semantic::analyzer::semantic_model::catalog::{
     CatalogError, statements as questions,
 };
 use brokk_bifrost_semantic::analyzer::semantic_model::runtime::FamilyOpen;
+use brokk_bifrost_store_api::catalog_params as named_params;
+use brokk_bifrost_store_api::model_catalog::{CatalogParam, CatalogRowError, CatalogValueType};
+use brokk_bifrost_store_api::semantic_composition::SemanticOverlayBuildIdentity;
 use composition::{CompositionGroupKey, RowCompositionReads};
-use rusqlite::named_params;
 
 #[derive(Default)]
 struct BackingKeyMemo {
@@ -259,8 +260,8 @@ pub(super) struct OwnerQualification {
 
 pub(super) fn reduce_owner_qualification_row(
     qualifications: &mut HashMap<(String, String), OwnerQualification>,
-    row: &crate::analyzer::store::model_catalog::OwnedCatalogRow<'_>,
-) -> rusqlite::Result<()> {
+    row: &brokk_bifrost_store_api::model_catalog::OwnedCatalogRow<'_>,
+) -> Result<(), CatalogRowError> {
     let id: String = row.get("record_id")?;
     let language: String = row.get("language")?;
     let address = (
@@ -335,8 +336,8 @@ pub(super) struct RowOverlay {
 /// Full backing identity: canonical scope plus frozen build and reader binding.
 pub(super) struct EffectiveSearchInputs {
     scope: composition::CompositionScopeIdentity,
-    build: crate::analyzer::store::semantic_composition::SemanticOverlayBuildIdentity,
-    binding: Option<crate::analyzer::store::model_catalog::ReaderBinding>,
+    build: brokk_bifrost_store_api::semantic_composition::SemanticOverlayBuildIdentity,
+    binding: Option<brokk_bifrost_store_api::model_catalog::ReaderBinding>,
 }
 
 impl EffectiveSearchInputs {
@@ -537,7 +538,7 @@ impl RowOverlay {
         struct Language<'a> {
             anchors: locations::SourceAnchorView<'a>,
             open: Option<FamilyOpen>,
-            retention: Option<Option<crate::analyzer::store::model_catalog::ReaderBinding>>,
+            retention: Option<Option<brokk_bifrost_store_api::model_catalog::ReaderBinding>>,
         }
         let mut languages: HashMap<&str, Language<'_>> = HashMap::default();
         let mut probes = Vec::with_capacity(keys.len());
@@ -1132,7 +1133,7 @@ impl RowOverlay {
     fn retention_binding(
         &self,
         language: Option<&str>,
-    ) -> Option<crate::analyzer::store::model_catalog::ReaderBinding> {
+    ) -> Option<brokk_bifrost_store_api::model_catalog::ReaderBinding> {
         if language.is_some_and(|language| {
             brokk_bifrost_core::analyzer::model::semantic_pack_realm(language) != "jvm"
         }) {
@@ -1150,7 +1151,7 @@ impl RowOverlay {
     fn jvm_retention(
         &self,
         language: Option<&str>,
-    ) -> Option<Option<crate::analyzer::store::model_catalog::ReaderBinding>> {
+    ) -> Option<Option<brokk_bifrost_store_api::model_catalog::ReaderBinding>> {
         if language.is_some_and(|language| {
             brokk_bifrost_core::analyzer::model::semantic_pack_realm(language) != "jvm"
         }) {
@@ -1164,7 +1165,7 @@ impl RowOverlay {
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn effective_search_inputs(
         &self,
-        key: &crate::analyzer::store::semantic_composition::SearchCandidateKey,
+        key: &brokk_bifrost_store_api::semantic_composition::SearchCandidateKey,
     ) -> EffectiveSearchInputs {
         // Binding discovery records its reads for this asking request, even on hits.
         self.active().question_row_owners(key.realm.as_deref());
@@ -1738,7 +1739,7 @@ impl RowOverlay {
         statement_name: &str,
         statement: &str,
         key: impl std::fmt::Debug,
-        params: &[(&str, &dyn rusqlite::ToSql)],
+        params: &[(&str, CatalogParam<'_>)],
         realm: Option<&str>,
     ) -> Vec<String> {
         self.candidate_ids_with_reads(
@@ -1758,7 +1759,7 @@ impl RowOverlay {
         statement_name: &str,
         statement: &str,
         key: impl std::fmt::Debug,
-        params: &[(&str, &dyn rusqlite::ToSql)],
+        params: &[(&str, CatalogParam<'_>)],
     ) -> Vec<String> {
         lookup_question(
             open,
@@ -1919,6 +1920,7 @@ impl RowOverlay {
         &self,
         analyzer: &dyn IAnalyzer,
         changed: &brokk_bifrost_core::analyzer::changed_paths::ChangedPaths,
+        cross_file_anchors: &HashSet<String>,
     ) -> bool {
         // An incomplete definition lookup cannot certify an unchanged fallback.
         // Refusing carry leaves the next generation Pending for its normal warm.
@@ -1930,6 +1932,7 @@ impl RowOverlay {
                     &self.generated,
                     &self.generated_relations,
                     changed,
+                    cross_file_anchors,
                 )
             }),
             Ok(Ok(true))
@@ -2395,7 +2398,7 @@ impl RowOverlay {
         // A stream belongs to its family and, when JVM rows contribute,
         // to the request owner binding it read through.
         let binding = self.jvm_retention(realm)?;
-        let key = crate::analyzer::store::semantic_composition::SearchCandidateKey {
+        let key = brokk_bifrost_store_api::semantic_composition::SearchCandidateKey {
             realm: realm.map(str::to_owned),
             build: self.build_identity,
             jvm_binding: binding,
@@ -2729,7 +2732,7 @@ impl RowOverlay {
             Ok(owner) => owner,
             Err(_) => return consume(Vec::new(), false),
         };
-        let key = crate::analyzer::store::semantic_composition::SearchCandidateKey {
+        let key = brokk_bifrost_store_api::semantic_composition::SearchCandidateKey {
             realm: realm.map(str::to_owned),
             build: self.build_identity,
             jvm_binding: Some(owner.binding),
@@ -3820,7 +3823,7 @@ impl RowOverlay {
         &self,
         name: &str,
         statement: &str,
-        bindings: &[(&str, &dyn rusqlite::ToSql)],
+        bindings: &[(&str, CatalogParam<'_>)],
     ) -> Vec<(Arc<ActiveSemanticModelShard>, Arc<T>)> {
         let reads = self.reads();
         let rows = activation_owner_question(
@@ -3830,9 +3833,10 @@ impl RowOverlay {
             reads.raw_rows_for_overlay(statement, bindings, &self.active().shards, |row| {
                 let json: String = row.get("record_json")?;
                 let record: T = serde_json::from_str(&json).map_err(|error| {
-                    rusqlite::Error::FromSqlConversionFailure(
+                    CatalogRowError::conversion(
                         row.column_index("record_json").expect("record column"),
-                        rusqlite::types::Type::Text,
+                        "record_json",
+                        CatalogValueType::Text,
                         Box::new(error),
                     )
                 })?;
@@ -3890,7 +3894,7 @@ impl RowOverlay {
         &self,
         name: &str,
         statement: &str,
-        bindings: &[(&str, &dyn rusqlite::ToSql)],
+        bindings: &[(&str, CatalogParam<'_>)],
     ) -> Vec<Arc<CollectionFlowContract>> {
         self.contract_records::<crate::analyzer::semantic_model::CollectionFlowFact>(
             name, statement, bindings,
@@ -3949,7 +3953,7 @@ impl RowOverlay {
         &self,
         name: &str,
         statement: &str,
-        bindings: &[(&str, &dyn rusqlite::ToSql)],
+        bindings: &[(&str, CatalogParam<'_>)],
     ) -> Vec<Arc<DeferredYieldContract>> {
         self.contract_records::<crate::analyzer::semantic_model::DeferredYieldFact>(
             name, statement, bindings,
@@ -4015,9 +4019,10 @@ impl RowOverlay {
                     let json: String = row.get("exposure_json")?;
                     let exposure: RuntimeGlobalExposure =
                         serde_json::from_str(&json).map_err(|error| {
-                            rusqlite::Error::FromSqlConversionFailure(
+                            CatalogRowError::conversion(
                                 row.column_index("exposure_json").expect("exposure column"),
-                                rusqlite::types::Type::Text,
+                                "exposure_json",
+                                CatalogValueType::Text,
                                 Box::new(error),
                             )
                         })?;

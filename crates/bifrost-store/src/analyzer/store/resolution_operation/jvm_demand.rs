@@ -540,10 +540,45 @@ impl JvmDemandState<'_, '_, '_> {
         if let Some(bindings) = self.import_bindings.borrow().get(&key) {
             return Ok(Some(bindings.clone()));
         }
-        let Some(bindings) =
-            jvm_import_bindings_for_lookup(self.operation, mount, lookup, self.cancellation)?
-        else {
-            return Ok(None);
+        // A file's prepared context owns this answer per lookup, and a
+        // restored snapshot carries it to the request's other point
+        // operations. Without it every operation walked every root import half
+        // of the file once per lookup (#14711).
+        let record = self
+            .operation
+            .ready
+            .inventory
+            .mount_record_by_ordinal(mount)?;
+        let prepared = self.operation.jvm_prepared_file_context(
+            record.semantic_language(),
+            record.persisted_relative_path(),
+        );
+        let bindings = match prepared {
+            Some(prepared) => {
+                let semantic = lookup.semantic(&self.operation.ready.shared_names());
+                let Some(bindings) = self.operation.jvm_on_demand_bindings(
+                    &prepared,
+                    semantic,
+                    lookup,
+                    self.cancellation,
+                )?
+                else {
+                    return Ok(None);
+                };
+                bindings.to_vec()
+            }
+            None => {
+                let Some(bindings) = jvm_import_bindings_for_lookup(
+                    self.operation,
+                    mount,
+                    lookup,
+                    self.cancellation,
+                )?
+                else {
+                    return Ok(None);
+                };
+                bindings
+            }
         };
         if self.cancellation.is_cancelled() {
             return Ok(None);
@@ -3012,12 +3047,7 @@ impl<'a, 'store, 'input> JvmRules<'a, 'store, 'input> {
         // and Java competing projection belong to Part 2.
         if source.language != Language::Java
             || source.mount != self.state.caller
-            || !self
-                .state
-                .operation
-                .ready
-                .selected_jvm_external_providers()
-                .is_empty()
+            || !self.state.operation.jvm_external_provider_ids()?.is_empty()
         {
             return Ok(Some((Vec::new(), BTreeSet::new())));
         }

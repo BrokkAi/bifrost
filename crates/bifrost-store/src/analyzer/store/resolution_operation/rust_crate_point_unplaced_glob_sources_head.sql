@@ -1,5 +1,5 @@
 -- The `unplaced_module` gap rows of every module that the module at ?1
--- (topology) and ?2 (module path) reaches through glob imports, itself
+-- (summary) and ?2 (module path) reaches through glob imports, itself
 -- included. A name absent from a glob source's persisted export set is a
 -- proven absence only while the selected root still places that source. When
 -- the selection unplaced it (`rust_selected_module_placements_fill.sql`), its
@@ -32,7 +32,7 @@ SELECT DISTINCT json(reached.detail) FROM (
  WITH RECURSIVE walk(summary_id, unit_key, module_path) AS (
   SELECT unit.summary_id, unit.unit_key, ?2
   FROM selected_rust_unit_summaries AS unit
-  WHERE unit.topology_id=?1
+  WHERE unit.summary_id=?1
     AND EXISTS(SELECT 1 FROM temp.selected_rust_unplaced_gaps)
   UNION
   SELECT target.summary_id, target.unit_key, glob.target_module_path
@@ -41,16 +41,3 @@ SELECT DISTINCT json(reached.detail) FROM (
    ON glob.summary_id=walk.summary_id AND glob.module_path=walk.module_path
   CROSS JOIN selected_rust_unit_summaries AS target
    ON target.unit_key=glob.target_unit_key
-  WHERE EXISTS(SELECT 1 FROM temp.selected_rust_unplaced_gaps AS unplaced
-               WHERE unplaced.summary_id=walk.summary_id AND unplaced.subject=walk.module_path)
-     OR EXISTS(SELECT 1 FROM temp.rust_unit_summary_placements AS placed
-               CROSS JOIN main.resolution_unit_summary_members AS member
-                ON member.summary_id=placed.summary_id AND member.member_ordinal=placed.member_ordinal
-               WHERE placed.summary_id=walk.summary_id AND placed.module_path=walk.module_path
-                 AND (EXISTS(SELECT 1 FROM temp.selected_resolution_overlay_masks AS mask
-                             WHERE mask.storage_language='rust'
-                               AND mask.persisted_relative_path=member.rel_path)
-                   OR EXISTS(SELECT 1 FROM temp.selected_resolution_content_mounts AS mount
-                             WHERE mount.storage_language='rust'
-                               AND mount.persisted_relative_path=member.rel_path)))
-     OR 

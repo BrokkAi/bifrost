@@ -148,9 +148,15 @@ impl PythonLexical {
         self.selects_only_import(event)
             && self.observation.reference.is_some()
             && !self.proofs.open_scopes.contains(&scope)
-            && self.proofs.source_completion.as_ref().is_none_or(|completion| *completion == crate::analyzer::resolution::ResolutionCompletion::Complete)
-            && !rows.import_positions.iter().any(|(site, owner, _)| *owner == scope && rows.imports.iter().any(|import| import.import_site.get() == *site && import.form == brokk_bifrost_core::analyzer::resolution_facts::PythonNativeImportForm::Star))
-            && rows.events.iter().find(|writer| writer.event == event).is_some_and(|writer| {
+            && self
+                .proofs
+                .source_completion
+                .as_ref()
+                .is_none_or(|completion| {
+                    *completion == crate::analyzer::resolution::ResolutionCompletion::Complete
+                })
+            && rows.star_import_positions_in(scope).next().is_none()
+            && rows.event(event).is_some_and(|writer| {
                 writer.kind == ResolutionBindingEventKind::Import
                     && writer.execution_scope == scope
                     && writer.execution_scope == self.observation.execution_scope.get()
@@ -177,19 +183,15 @@ pub(crate) fn project_alternatives(
         .filter(|selected| !removed.contains(&selected.occurrence))
         .map(|selected| selected.occurrence)
         .collect::<Vec<_>>();
-    let Some(writer) = surviving
-        .first()
-        .and_then(|event| rows.events.iter().find(|row| row.event == *event))
-    else {
+    let Some(writer) = surviving.first().and_then(|event| rows.event(*event)) else {
         return Ok(false);
     };
     let slot = writer.slot;
     if removed.is_empty()
         || state.selection.selected.iter().any(|selected| {
             !rows
-                .events
-                .iter()
-                .any(|event| event.event == selected.occurrence && event.slot == slot)
+                .event(selected.occurrence)
+                .is_some_and(|event| event.slot == slot)
         })
     {
         return Ok(false);
@@ -202,11 +204,7 @@ pub(crate) fn project_alternatives(
         .equivalent_writers
         .iter()
         .flat_map(|occurrence| {
-            let event = rows
-                .events
-                .iter()
-                .find(|event| event.event == *occurrence)
-                .expect("retained projected writer");
+            let event = rows.event(*occurrence).expect("retained projected writer");
             guard_chain(rows, event.target)
                 .into_iter()
                 .filter(move |guard| guard.execution_scope.get() == event.execution_scope)
@@ -244,11 +242,9 @@ pub(crate) fn project_alternatives(
             continue;
         }
         let entry = rows
-            .events
-            .iter()
+            .slot_events(slot)
             .filter(|event| {
-                event.slot == slot
-                    && event.execution_scope == family.execution_scope.get()
+                event.execution_scope == family.execution_scope.get()
                     && guard_chain(rows, event.target)
                         .iter()
                         .any(|guard| guard.site == family.site)
@@ -260,7 +256,7 @@ pub(crate) fn project_alternatives(
         for arm in &arms {
             let mut coverage = TemporalSelection::new(Region::default());
             let mut writes = Vec::new();
-            for event in rows.events.iter().filter(|event| event.slot == slot) {
+            for event in rows.slot_events(slot) {
                 budget.step()?;
                 if !(state.proofs.removed_writers.contains(&event.event)
                     || state.proofs.equivalent_writers.contains(&event.event))
@@ -373,21 +369,26 @@ fn fixed_writer_identity(
     {
         return WriterIdentity::Open;
     }
-    let slot = rows
-        .slots
-        .iter()
-        .find(|slot| slot.scope == scope && slot.name == name);
-    let writers = rows
-        .events
-        .iter()
+    let slot = rows.slot_named(scope, name);
+    let writers = slot
+        .into_iter()
+        .flat_map(|slot| rows.slot_events(slot.slot))
         .filter(|event| {
-            slot.is_some_and(|slot| event.slot == slot.slot)
-                && event.kind != ResolutionBindingEventKind::Annotation
+            event.kind != ResolutionBindingEventKind::Annotation
                 && Some(event.event) != observation.pending_event
                 && !proofs.removed_writers.contains(&event.event)
         })
         .collect::<Vec<_>>();
-    let stars = rows.import_positions.iter().filter(|(site, owner, _)| *owner == scope && rows.imports.iter().any(|import| import.import_site.get() == *site && import.form == brokk_bifrost_core::analyzer::resolution_facts::PythonNativeImportForm::Star) && !proofs.absent_star_members.iter().any(|(absent,n)| absent == site && n == name)).map(|(site,_,_)| *site).collect::<Vec<_>>();
+    let stars = rows
+        .star_import_positions_in(scope)
+        .filter(|(site, _, _)| {
+            !proofs
+                .absent_star_members
+                .iter()
+                .any(|(absent, n)| absent == site && n == name)
+        })
+        .map(|(site, _, _)| *site)
+        .collect::<Vec<_>>();
     let equivalent = !writers.is_empty()
         && stars.is_empty()
         && writers
@@ -411,10 +412,7 @@ fn fixed_writer_identity(
                 return WriterIdentity::Open;
             }
             if event.execution_scope != scope
-                && rows
-                    .scopes
-                    .iter()
-                    .any(|row| row.scope == scope && row.parent.is_none())
+                && rows.scope(scope).is_some_and(|row| row.parent.is_none())
                 && brokk_bifrost_python::intrinsics::builtin(name).is_some()
                 && (event.execution_scope != observation.execution_scope.get()
                     || event.commit_byte > observation.point_byte)
@@ -422,11 +420,10 @@ fn fixed_writer_identity(
                 return WriterIdentity::BuiltinFallback;
             }
             let fixed = event.kind != ResolutionBindingEventKind::Import
-                || rows.imports.iter().any(|import| {
-                    import.binding_event == Some(event.event)
-                        && proofs
-                            .conditional_imports
-                            .contains(&import.import_site.get())
+                || rows.event_imports(event.event).any(|import| {
+                    proofs
+                        .conditional_imports
+                        .contains(&import.import_site.get())
                 });
             if !fixed {
                 debug_assert_eq!(event.kind, ResolutionBindingEventKind::Import);
@@ -462,25 +459,16 @@ pub(crate) fn fixed_parameter<'a>(
     name: &str,
     proofs: &PythonBindingProofs,
 ) -> Option<&'a crate::analyzer::store::python_binding_rows::BindingEvent> {
-    let observation = Observation::from(
-        *rows
-            .observations
-            .iter()
-            .find(|row| row.reference.get() == reference)?,
-    );
+    let observation = Observation::from(*rows.observation(reference)?);
     let scope = observation.execution_scope.get();
     if directive(rows, scope, name).is_some()
         || fixed_writer_identity(rows, scope, name, proofs, &observation) != WriterIdentity::Fixed
     {
         return None;
     }
-    let slot = rows
-        .slots
-        .iter()
-        .find(|slot| slot.scope == scope && slot.name == name)?;
-    rows.events.iter().find(|event| {
-        event.slot == slot.slot && event.kind == ResolutionBindingEventKind::Parameter
-    })
+    let slot = rows.slot_named(scope, name)?;
+    rows.slot_events(slot.slot)
+        .find(|event| event.kind == ResolutionBindingEventKind::Parameter)
 }
 
 pub(crate) fn lexical_selection(
@@ -490,10 +478,7 @@ pub(crate) fn lexical_selection(
     profile: PythonBindingProfile,
     proofs: PythonBindingProofs,
 ) -> Option<PythonLexical> {
-    let observation = *rows
-        .observations
-        .iter()
-        .find(|observation| observation.reference.get() == reference_site)?;
+    let observation = *rows.observation(reference_site)?;
     let (region, _) = guard_region(
         rows,
         reference_site,
@@ -514,7 +499,7 @@ pub(crate) fn lexical_selection(
         if let Some(slot) = redirect
             .fact
             .target
-            .and_then(|target| rows.slots.iter().find(|slot| slot.slot == target.get()))
+            .and_then(|target| rows.slot(target.get()))
         {
             start_scope = slot.scope;
         } else {
@@ -544,9 +529,7 @@ pub(crate) fn module_selection(
     proofs: PythonBindingProofs,
 ) -> PythonLexical {
     assert!(
-        rows.scopes
-            .iter()
-            .any(|row| row.scope == scope && row.parent.is_none()),
+        rows.scope(scope).is_some_and(|row| row.parent.is_none()),
         "module selection requires source-root authority, not an environment container"
     );
     completed_scope_selection(rows, scope, name, profile, proofs)
@@ -558,40 +541,29 @@ pub(crate) fn module_initialization_event(
     rows: &PythonBindingRows,
     import_site: u32,
 ) -> Option<&crate::analyzer::store::python_binding_rows::BindingEvent> {
-    let import = rows.imports.iter().find(|import| {
-        import.import_site.get() == import_site
-            && import.form
-                == brokk_bifrost_core::analyzer::resolution_facts::PythonNativeImportForm::From
+    let import = rows.import(import_site).filter(|import| {
+        import.form == brokk_bifrost_core::analyzer::resolution_facts::PythonNativeImportForm::From
     })?;
-    let event = rows
-        .events
-        .iter()
-        .find(|event| Some(event.event) == import.binding_event)?;
+    let event = rows.event(import.binding_event?)?;
     // Class bodies execute as part of their enclosing invocation; a function
     // remains a deferred boundary even when it contains another class body.
     let execution = find_scope_in_chain(
         Some(ResolutionScopeId::new(event.execution_scope)),
         |scope| {
-            rows.scopes
-                .iter()
-                .find(|row| row.scope == scope.get())
+            rows.scope(scope.get())
                 .expect("retained execution scope")
                 .parent
                 .map(ResolutionScopeId::new)
         },
         |scope| {
             !rows
-                .scopes
-                .iter()
-                .find(|row| row.scope == scope.get())
+                .scope(scope.get())
                 .expect("retained execution scope")
                 .class_body
         },
     )
     .expect("execution scope chain reaches the module");
-    rows.scopes
-        .iter()
-        .find(|scope| scope.scope == execution.get())?
+    rows.scope(execution.get())?
         .parent
         .is_none()
         .then_some(event)
@@ -604,7 +576,7 @@ pub(crate) fn initializing_module_selection(
     profile: PythonBindingProfile,
     proofs: PythonBindingProofs,
 ) -> Option<PythonLexical> {
-    let root = rows.scopes.iter().find(|scope| scope.parent.is_none())?;
+    let root = rows.root_scope()?;
     let event = module_initialization_event(rows, import_site)?;
     let (region, guard_open) = guard_region(rows, import_site, profile, &proofs, &[]);
     let open = guard_open || region.is_none() || !guard_chain(rows, import_site).is_empty();
@@ -641,9 +613,7 @@ pub(crate) fn class_selection(
     proofs: PythonBindingProofs,
 ) -> PythonLexical {
     assert!(
-        rows.scopes
-            .iter()
-            .any(|row| row.scope == scope && row.parent.is_some()),
+        rows.scope(scope).is_some_and(|row| row.parent.is_some()),
         "class dictionary has its own source scope"
     );
     assert!(
@@ -693,12 +663,7 @@ fn directive<'a>(
     scope: u32,
     name: &str,
 ) -> Option<&'a crate::analyzer::store::python_binding_rows::BindingDirective> {
-    rows.directives.iter().find(|directive| {
-        directive.name == name
-            && rows.observations.iter().any(|row| {
-                row.reference == directive.fact.reference && row.execution_scope.get() == scope
-            })
-    })
+    rows.directive_in(scope, name)
 }
 
 pub(crate) fn lexical_parent(
@@ -712,37 +677,23 @@ pub(crate) fn lexical_parent(
     if let Some(redirect) = directive(rows, scope, &state.name) {
         let target = redirect.fact.target?;
         let target = rows
-            .slots
-            .iter()
-            .find(|slot| slot.slot == target.get())
+            .slot(target.get())
             .expect("retained directive target")
             .scope;
         if target != scope {
             return Some(target);
         }
     }
-    let parent = rows
-        .scopes
-        .iter()
-        .find(|row| row.scope == scope)
-        .expect("selected scope")
-        .parent;
+    let parent = rows.scope(scope).expect("selected scope").parent;
     if parent.is_some()
         && rows
-            .slots
-            .iter()
-            .any(|slot| slot.scope == scope && slot.name == state.name && !slot.whole_scope)
+            .slots_named(scope, &state.name)
+            .any(|slot| !slot.whole_scope)
     {
         // The supported ordered cells are module/class cells. A class-local
         // hole uses globals (LOAD_NAME), while a free class-body name can use
         // an enclosing function cell (LOAD_CLASSDEREF). No private scope walk.
-        return Some(
-            rows.scopes
-                .iter()
-                .find(|row| row.parent.is_none())
-                .expect("source module scope")
-                .scope,
-        );
+        return Some(rows.root_scope().expect("source module scope").scope);
     }
     parent
 }
@@ -752,9 +703,7 @@ pub(crate) fn lexical_slot<'a>(
     rows: &'a PythonBindingRows,
     scope: u32,
 ) -> Option<&'a crate::analyzer::store::python_binding_rows::BindingSlot> {
-    rows.slots
-        .iter()
-        .find(|slot| slot.scope == scope && slot.name == state.name)
+    rows.slot_named(scope, &state.name)
 }
 
 pub(crate) fn lexical_tier(
@@ -792,9 +741,7 @@ pub(crate) fn lexical_tier(
         && find_scope_in_chain(
             Some(state.observation.execution_scope),
             |id| {
-                rows.scopes
-                    .iter()
-                    .find(|row| row.scope == id.get())
+                rows.scope(id.get())
                     .expect("retained execution scope")
                     .parent
                     .map(ResolutionScopeId::new)
@@ -802,9 +749,7 @@ pub(crate) fn lexical_tier(
             |id| {
                 id.get() == scope
                     || !rows
-                        .scopes
-                        .iter()
-                        .find(|row| row.scope == id.get())
+                        .scope(id.get())
                         .expect("retained execution scope")
                         .class_body
             },
@@ -813,10 +758,7 @@ pub(crate) fn lexical_tier(
         .get()
             != scope;
     if (deferred_external || state.observation.kind == ResolutionBindingObservationKind::Deferred)
-        && rows
-            .scopes
-            .iter()
-            .any(|row| row.scope == scope && row.parent.is_none())
+        && rows.scope(scope).is_some_and(|row| row.parent.is_none())
     {
         state.deferred_module_scope = Some(scope);
     }
@@ -831,11 +773,10 @@ pub(crate) fn lexical_tier(
         .iter()
         .enumerate()
         .find_map(|(index, guard)| {
-            rows.events
-                .iter()
+            slot.into_iter()
+                .flat_map(|slot| rows.slot_events(slot.slot))
                 .find(|event| {
-                    slot.is_some_and(|slot| slot.slot == event.slot)
-                        && event.kind == ResolutionBindingEventKind::Iteration
+                    event.kind == ResolutionBindingEventKind::Iteration
                         && event.execution_scope == state.observation.execution_scope.get()
                         && guard.kind == PythonNativeGuardKind::LoopBody
                         && guard_chain(rows, event.target)
@@ -852,57 +793,54 @@ pub(crate) fn lexical_tier(
     // A nested def that writes through global is already an other-scope writer
     // in the cell inventory; it needs no special case here.
     let loop_carried = |site, point| {
-        rows.loop_regions.iter().any(|(execution, region)| {
-            *execution == state.observation.execution_scope.get()
-                && region.contains(&state.observation.point_byte)
-                && region.contains(&point)
-                && iteration_reset.is_none_or(|(_, reset)| region.start > reset.entry_byte)
-        }) || guard_chain(rows, site).iter().any(|writer| {
-            writer.kind == PythonNativeGuardKind::LoopBody
-                && carried_guards.iter().any(|observed| {
-                    matches!(
-                        observed.kind,
-                        PythonNativeGuardKind::LoopBody | PythonNativeGuardKind::LoopElse
-                    ) && observed.site == writer.site
-                        && observed.execution_scope == writer.execution_scope
-                })
-        })
-    };
-    state.selection.open |= rows.events.iter().any(|event| {
-        slot.is_some_and(|slot| slot.slot == event.slot)
-            && event.kind != ResolutionBindingEventKind::Annotation
-            && loop_carried(event.target, event.entry_byte)
-    }) || rows.imports.iter().any(|import| {
-        import.form == brokk_bifrost_core::analyzer::resolution_facts::PythonNativeImportForm::Star
-            && !state
-                .proofs
-                .absent_star_members
-                .iter()
-                .any(|(site, name)| *site == import.import_site.get() && *name == state.name)
-            && rows.import_positions.iter().any(|(site, owner, point)| {
-                *site == import.import_site.get() && *owner == scope && loop_carried(*site, *point)
+        rows.loop_regions_in(state.observation.execution_scope.get())
+            .any(|region| {
+                region.contains(&state.observation.point_byte)
+                    && region.contains(&point)
+                    && iteration_reset.is_none_or(|(_, reset)| region.start > reset.entry_byte)
             })
+            || guard_chain(rows, site).iter().any(|writer| {
+                writer.kind == PythonNativeGuardKind::LoopBody
+                    && carried_guards.iter().any(|observed| {
+                        matches!(
+                            observed.kind,
+                            PythonNativeGuardKind::LoopBody | PythonNativeGuardKind::LoopElse
+                        ) && observed.site == writer.site
+                            && observed.execution_scope == writer.execution_scope
+                    })
+            })
+    };
+    state.selection.open |= slot.into_iter().any(|slot| {
+        rows.slot_events(slot.slot).any(|event| {
+            event.kind != ResolutionBindingEventKind::Annotation
+                && loop_carried(event.target, event.entry_byte)
+        })
+    }) || rows.star_imports().any(|import| {
+        !state
+            .proofs
+            .absent_star_members
+            .iter()
+            .any(|(site, name)| *site == import.import_site.get() && *name == state.name)
+            && rows
+                .import_position(import.import_site.get())
+                .is_some_and(|(site, owner, point)| *owner == scope && loop_carried(*site, *point))
     });
     // A completed module precedes this invocation even if the function body
     // occurs earlier in the file. Keep source order within each execution;
     // writers from unrelated invocations are still Unordered below.
     let invocation_start = if deferred_external && state.proofs.completed_scopes.contains(&scope) {
-        rows.events
-            .iter()
-            .map(|event| event.commit_byte)
-            .max()
+        rows.latest_commit_byte()
             .unwrap_or(0)
             .checked_add(1)
             .expect("Python invocation coordinate")
     } else {
         state.proofs.initialization_start.unwrap_or(0)
     };
-    let mut events = rows
-        .events
-        .iter()
+    let mut events = slot
+        .into_iter()
+        .flat_map(|slot| rows.slot_events(slot.slot))
         .filter(|event| {
-            slot.is_some_and(|slot| event.slot == slot.slot)
-                && Some(event.event) != state.observation.pending_event
+            Some(event.event) != state.observation.pending_event
                 && !state.proofs.removed_writers.contains(&event.event)
         })
         .flat_map(|event| {
@@ -959,12 +897,11 @@ pub(crate) fn lexical_tier(
                 }
             };
             let activation = event.kind != ResolutionBindingEventKind::Import
-                || rows.imports.iter().any(|import| {
-                    import.binding_event == Some(event.event)
-                        && state
-                            .proofs
-                            .conditional_imports
-                            .contains(&import.import_site.get())
+                || rows.event_imports(event.event).any(|import| {
+                    state
+                        .proofs
+                        .conditional_imports
+                        .contains(&import.import_site.get())
                 });
             let earlier = shared_loop
                 .zip(region.as_ref())
@@ -1014,20 +951,11 @@ pub(crate) fn lexical_tier(
             with_earlier_iteration(primary, earlier)
         })
         .collect::<Vec<_>>();
-    for &(import_site, import_scope, point) in &rows.import_positions {
-        if import_scope != scope {
-            continue;
-        }
-        let import = rows
-            .imports
-            .iter()
-            .find(|row| row.import_site.get() == import_site)
-            .expect("retained import metadata");
-        if import.form
-            != brokk_bifrost_core::analyzer::resolution_facts::PythonNativeImportForm::Star
-        {
-            continue;
-        }
+    assert!(
+        !rows.scope_misses_import_metadata(scope),
+        "retained import metadata"
+    );
+    for &(import_site, import_scope, point) in rows.star_import_positions_in(scope) {
         let import_guards = guard_chain(rows, import_site);
         if iteration_reset.is_some_and(|(index, reset)| {
             import_scope == reset.execution_scope
@@ -1064,10 +992,7 @@ pub(crate) fn lexical_tier(
         }
         for route in routes {
             assert!(
-                !rows
-                    .events
-                    .iter()
-                    .any(|event| event.event == route.occurrence),
+                rows.event(route.occurrence).is_none(),
                 "route occurrence aliases source event: {route:?}"
             );
             let (region, open) = guard_region(
@@ -1139,14 +1064,13 @@ pub(crate) fn lexical_tier(
                     .contains(&selected.occurrence)
             }))
         && state.selection.selected.iter().any(|selected| {
-            rows.events.iter().any(|event| {
-                event.event == selected.occurrence
-                    && event.kind == ResolutionBindingEventKind::Import
-            }) || state
-                .proofs
-                .route_bindings
-                .iter()
-                .any(|route| route.occurrence == selected.occurrence)
+            rows.event(selected.occurrence)
+                .is_some_and(|event| event.kind == ResolutionBindingEventKind::Import)
+                || state
+                    .proofs
+                    .route_bindings
+                    .iter()
+                    .any(|route| route.occurrence == selected.occurrence)
         })
     {
         state.selection.open = true;
@@ -1176,11 +1100,7 @@ pub(crate) fn outer_can_compete(state: &PythonLexical) -> bool {
 }
 
 fn guard_chain(rows: &PythonBindingRows, site: u32) -> Vec<&PythonNativeGuardFact> {
-    let mut guard = rows
-        .site_guards
-        .iter()
-        .find(|row| row.site.get() == site)
-        .map(|row| row.guard);
+    let mut guard = rows.site_guard(site);
     let mut result = Vec::new();
     while let Some(id) = guard {
         let row = rows.guards.get(id as usize).expect("dense guard authority");
@@ -1218,11 +1138,7 @@ fn guard_region(
                 let arm = row.kind == PythonNativeGuardKind::IfTrue;
                 let truth = row
                     .predicate
-                    .and_then(|site| {
-                        rows.predicates
-                            .iter()
-                            .find(|predicate| predicate.predicate == site)
-                    })
+                    .and_then(|site| rows.predicate(site.get()))
                     .and_then(|predicate| match predicate.kind {
                         PythonNativePredicateKind::True => Some(true),
                         PythonNativePredicateKind::False => Some(false),
@@ -1380,25 +1296,13 @@ pub(crate) fn import_dominates(
     profile: PythonBindingProfile,
     budget: &mut impl TemporalBudget,
 ) -> Result<bool, Stop> {
-    let Some(import) = rows
-        .imports
-        .iter()
-        .find(|row| row.import_site.get() == import_site)
-    else {
+    let Some(import) = rows.import(import_site) else {
         return Ok(false);
     };
-    let Some(event) = rows
-        .events
-        .iter()
-        .find(|row| Some(row.event) == import.binding_event)
-    else {
+    let Some(event) = import.binding_event.and_then(|event| rows.event(event)) else {
         return Ok(false);
     };
-    let Some(observed) = rows
-        .observations
-        .iter()
-        .find(|row| row.reference.get() == reference_site)
-    else {
+    let Some(observed) = rows.observation(reference_site) else {
         return Ok(false);
     };
     if event.commit_byte > observed.point_byte

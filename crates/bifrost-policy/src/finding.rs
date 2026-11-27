@@ -6191,6 +6191,10 @@ impl PolicyFinding {
         self.inline_suppression = Some(inline_suppression);
     }
 
+    pub(crate) fn clear_inline_suppression(&mut self) {
+        self.inline_suppression = None;
+    }
+
     /// Whether a suppression record, an inline directive or a scope entry
     /// accepted this finding. The baseline claims only findings none of these
     /// claimed.
@@ -6261,7 +6265,6 @@ impl PolicyFinding {
         Ok(())
     }
 
-    #[cfg(test)]
     pub(crate) fn clear_baseline(&mut self) {
         self.baseline = None;
     }
@@ -6711,22 +6714,36 @@ fn bound_obligation_group_key(value: &str) -> String {
     value[..end].to_owned()
 }
 
-/// How a run's endpoints were scoped against a requested changed range.
+/// How a run's roots or endpoints were scoped against a request restriction.
 ///
-/// A `changed-range` run bound sinks only in the procedures it examined, so an empty
-/// result says nothing about sinks outside them. A `workspace` run considered
-/// every endpoint; `widened` then names why the request did not narrow it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// - `changed-range`: bound sinks only in the procedures it examined, so an
+///   empty result says nothing about sinks outside them.
+/// - `selected-roots`: restricted eligible positive starting roots to the exact
+///   sorted, deduplicated workspace-relative `seed_files` (explicit `[]` for an
+///   empty selection). Describes positive starting roots, not finding locations.
+/// - `workspace`: considered the whole workspace; `widened` names why the
+///   request did not narrow it, and `fallback_origin` carries typed attribution
+///   when a resident selected-roots request fell back to whole-repository
+///   evaluation.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyRunScope {
-    kind: PolicyRunScopeKind,
-    /// Procedure source ranges overlapping a changed hunk, in path/range order.
-    /// An empty array explicitly states that no procedure was in scope.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    examined_procedures: Option<Vec<PolicySourceLocation>>,
-    /// Each selector or engine that kept this run from the requested range,
-    /// with the reason.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    widened: Vec<String>,
+    payload: PolicyRunScopePayload,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PolicyRunScopePayload {
+    Workspace {
+        widened: Vec<String>,
+        fallback_origin: Option<PolicyRunScopeFallbackOrigin>,
+    },
+    ChangedRange {
+        examined_procedures: Vec<PolicySourceLocation>,
+        widened: Vec<String>,
+    },
+    #[allow(dead_code)] // Constructed via PolicyRunScope::selected_roots (Slice B).
+    SelectedRoots {
+        seed_files: Vec<WorkspaceRelativePath>,
+    },
 }
 
 /// The kinds of [`PolicyRunScope`].
@@ -6735,15 +6752,99 @@ pub struct PolicyRunScope {
 pub enum PolicyRunScopeKind {
     Workspace,
     ChangedRange,
+    SelectedRoots,
+}
+
+/// Typed attribution for a `workspace` scope that fell back from a narrower
+/// request mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PolicyRunScopeFallbackOrigin {
+    ResidentSelectedRoots,
+}
+
+struct SerializeWorkspacePathSlice<'a>(&'a [WorkspaceRelativePath]);
+
+impl Serialize for SerializeWorkspacePathSlice<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for path in self.0 {
+            seq.serialize_element(path.as_str())?;
+        }
+        seq.end()
+    }
+}
+
+impl Serialize for PolicyRunScope {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.payload {
+            PolicyRunScopePayload::Workspace {
+                widened,
+                fallback_origin,
+            } => {
+                let mut field_count = 1;
+                if !widened.is_empty() {
+                    field_count += 1;
+                }
+                if fallback_origin.is_some() {
+                    field_count += 1;
+                }
+                let mut state = serializer.serialize_struct("PolicyRunScope", field_count)?;
+                state.serialize_field("kind", &PolicyRunScopeKind::Workspace)?;
+                if !widened.is_empty() {
+                    state.serialize_field("widened", widened)?;
+                }
+                if let Some(origin) = fallback_origin {
+                    state.serialize_field("fallback_origin", origin)?;
+                }
+                state.end()
+            }
+            PolicyRunScopePayload::ChangedRange {
+                examined_procedures,
+                widened,
+            } => {
+                let field_count = if widened.is_empty() { 2 } else { 3 };
+                let mut state = serializer.serialize_struct("PolicyRunScope", field_count)?;
+                state.serialize_field("kind", &PolicyRunScopeKind::ChangedRange)?;
+                state.serialize_field("examined_procedures", examined_procedures)?;
+                if !widened.is_empty() {
+                    state.serialize_field("widened", widened)?;
+                }
+                state.end()
+            }
+            PolicyRunScopePayload::SelectedRoots { seed_files } => {
+                let mut state = serializer.serialize_struct("PolicyRunScope", 2)?;
+                state.serialize_field("kind", &PolicyRunScopeKind::SelectedRoots)?;
+                state.serialize_field("seed_files", &SerializeWorkspacePathSlice(seed_files))?;
+                state.end()
+            }
+        }
+    }
 }
 
 impl PolicyRunScope {
     /// A run that considered every endpoint of the workspace.
     pub(crate) const fn workspace(widened: Vec<String>) -> Self {
         Self {
-            kind: PolicyRunScopeKind::Workspace,
-            examined_procedures: None,
-            widened,
+            payload: PolicyRunScopePayload::Workspace {
+                widened,
+                fallback_origin: None,
+            },
+        }
+    }
+
+    /// A resident selected-roots request that fell back to whole-repository
+    /// evaluation for this policy, carrying typed resident-fallback attribution
+    /// alongside its widening reasons.
+    #[allow(dead_code)] // Consumed by Slice B (coordinator.rs) on integration.
+    pub(crate) fn resident_workspace_fallback(mut widened: Vec<String>) -> Self {
+        tighten_vec(&mut widened);
+        Self {
+            payload: PolicyRunScopePayload::Workspace {
+                widened,
+                fallback_origin: Some(PolicyRunScopeFallbackOrigin::ResidentSelectedRoots),
+            },
         }
     }
 
@@ -6753,30 +6854,135 @@ impl PolicyRunScope {
         widened: Vec<String>,
     ) -> Self {
         Self {
-            kind: PolicyRunScopeKind::ChangedRange,
-            examined_procedures: Some(examined_procedures),
-            widened,
+            payload: PolicyRunScopePayload::ChangedRange {
+                examined_procedures,
+                widened,
+            },
         }
     }
 
+    /// A run whose eligible positive starting roots were restricted to
+    /// `seed_files` in a resident workspace evaluation.
+    ///
+    /// Paths are canonicalized into exact sorted, deduplicated order; an empty
+    /// selection is preserved explicitly as `seed_files: []`.
+    #[allow(dead_code)] // Consumed by Slice B (coordinator.rs) on integration.
+    pub(crate) fn selected_roots(
+        seed_files: impl IntoIterator<Item = WorkspaceRelativePath>,
+    ) -> Self {
+        let mut seed_files: Vec<WorkspaceRelativePath> = seed_files.into_iter().collect();
+        seed_files.sort();
+        seed_files.dedup();
+        tighten_vec(&mut seed_files);
+        Self {
+            payload: PolicyRunScopePayload::SelectedRoots { seed_files },
+        }
+    }
+
+    /// Construct a `selected-roots` scope while reserving its mandatory roster
+    /// against `budget` before execution or emission.
+    ///
+    /// Refuses with [`PolicyRunError::RetainedReportBytesExceeded`] if the
+    /// mandatory roster plus minimal `PolicyRun` overhead does not fit; never
+    /// omits, truncates, or leaves the roster unaccounted.
+    #[allow(dead_code)] // Consumed by Slice B (coordinator.rs) on integration.
+    pub(crate) fn try_selected_roots(
+        seed_files: impl IntoIterator<Item = WorkspaceRelativePath>,
+        budget: &PolicyBudget,
+    ) -> Result<Self, PolicyRunError> {
+        let scope = Self::selected_roots(seed_files);
+        scope.validate_against_budget(budget)?;
+        Ok(scope)
+    }
+
+    /// Reserve this scope's mandatory retained bytes against a single policy's
+    /// report budget before execution or emission.
+    #[allow(dead_code)] // Consumed by Slice B (coordinator.rs) on integration.
+    pub(crate) fn validate_against_budget(
+        &self,
+        budget: &PolicyBudget,
+    ) -> Result<(), PolicyRunError> {
+        let required = size_of::<PolicyRun>()
+            .checked_add(retained_extra(self))
+            .ok_or(PolicyRunError::RetainedReportBytesExceeded {
+                max: budget.max_retained_report_bytes(),
+            })?;
+        if required > budget.max_retained_report_bytes() {
+            return Err(PolicyRunError::RetainedReportBytesExceeded {
+                max: budget.max_retained_report_bytes(),
+            });
+        }
+        Ok(())
+    }
+
     pub const fn kind(&self) -> PolicyRunScopeKind {
-        self.kind
+        match self.payload {
+            PolicyRunScopePayload::Workspace { .. } => PolicyRunScopeKind::Workspace,
+            PolicyRunScopePayload::ChangedRange { .. } => PolicyRunScopeKind::ChangedRange,
+            PolicyRunScopePayload::SelectedRoots { .. } => PolicyRunScopeKind::SelectedRoots,
+        }
     }
 
     pub fn examined_procedures(&self) -> &[PolicySourceLocation] {
-        self.examined_procedures.as_deref().unwrap_or_default()
+        match &self.payload {
+            PolicyRunScopePayload::ChangedRange {
+                examined_procedures,
+                ..
+            } => examined_procedures,
+            PolicyRunScopePayload::Workspace { .. }
+            | PolicyRunScopePayload::SelectedRoots { .. } => &[],
+        }
+    }
+
+    /// Exact sorted, deduplicated workspace-relative positive starting roots
+    /// for a `selected-roots` scope (empty slice for other scope kinds).
+    pub fn seed_files(&self) -> &[WorkspaceRelativePath] {
+        match &self.payload {
+            PolicyRunScopePayload::SelectedRoots { seed_files } => seed_files,
+            PolicyRunScopePayload::Workspace { .. }
+            | PolicyRunScopePayload::ChangedRange { .. } => &[],
+        }
     }
 
     pub fn widened(&self) -> &[String] {
-        &self.widened
+        match &self.payload {
+            PolicyRunScopePayload::Workspace { widened, .. }
+            | PolicyRunScopePayload::ChangedRange { widened, .. } => widened,
+            PolicyRunScopePayload::SelectedRoots { .. } => &[],
+        }
+    }
+
+    /// Typed fallback attribution for a `workspace` scope, when present.
+    pub const fn fallback_origin(&self) -> Option<PolicyRunScopeFallbackOrigin> {
+        match self.payload {
+            PolicyRunScopePayload::Workspace {
+                fallback_origin, ..
+            } => fallback_origin,
+            PolicyRunScopePayload::ChangedRange { .. }
+            | PolicyRunScopePayload::SelectedRoots { .. } => None,
+        }
+    }
+
+    /// Whether this scope represents a resident selected-roots request that
+    /// fell back to whole-workspace evaluation.
+    pub const fn is_resident_workspace_fallback(&self) -> bool {
+        matches!(
+            self.fallback_origin(),
+            Some(PolicyRunScopeFallbackOrigin::ResidentSelectedRoots)
+        )
     }
 }
 
 impl RetainedSize for PolicyRunScope {
     fn retained_size(&self) -> usize {
-        size_of::<Self>()
-            .saturating_add(retained_extra(&self.examined_procedures))
-            .saturating_add(retained_extra(&self.widened))
+        size_of::<Self>().saturating_add(match &self.payload {
+            PolicyRunScopePayload::Workspace { widened, .. } => retained_extra(widened),
+            PolicyRunScopePayload::ChangedRange {
+                examined_procedures,
+                widened,
+            } => retained_extra(examined_procedures).saturating_add(retained_extra(widened)),
+            PolicyRunScopePayload::SelectedRoots { seed_files } => retained_extra(seed_files),
+        })
     }
 }
 
@@ -7451,14 +7657,30 @@ impl PolicyRun {
         self.engine.as_ref()
     }
 
-    /// Record how this run's endpoints were scoped.
+    /// Record how this run's roots or endpoints were scoped, refreshing the
+    /// run's retained byte accounting to include the mandatory scope roster.
     pub(crate) fn with_scope(mut self, scope: Option<PolicyRunScope>) -> Self {
         self.scope = scope;
+        self.refresh_retained_bytes();
         self
     }
 
-    /// How this run's endpoints were scoped, when the request named a changed
-    /// range.
+    /// Record how this run's roots or endpoints were scoped and verify the
+    /// combined run still fits `budget` before streaming or emission.
+    #[allow(dead_code)] // Consumed by Slice B (coordinator.rs) on integration.
+    pub(crate) fn try_with_scope(
+        mut self,
+        scope: Option<PolicyRunScope>,
+        budget: &PolicyBudget,
+    ) -> Result<Self, PolicyRunError> {
+        self.scope = scope;
+        self.refresh_retained_bytes();
+        self.validate_against_budget(budget)?;
+        Ok(self)
+    }
+
+    /// How this run's roots or endpoints were scoped, when restricted or
+    /// widened from a request restriction.
     pub fn scope(&self) -> Option<&PolicyRunScope> {
         self.scope.as_ref()
     }
@@ -7661,6 +7883,17 @@ impl PolicyRun {
         findings
     }
 
+    /// Copy the shell without cloning the findings that still need acceptance
+    /// decisions from the coordinator.
+    pub(crate) fn report_skeleton(&mut self) -> Self {
+        let findings = std::mem::take(&mut self.findings);
+        let mut skeleton = self.clone();
+        self.findings = findings;
+        skeleton.work.retained_findings = 0;
+        skeleton.refresh_retained_bytes();
+        skeleton
+    }
+
     pub fn diagnostics(&self) -> &[PolicyDiagnostic] {
         &self.diagnostics
     }
@@ -7757,6 +7990,7 @@ impl PolicyRun {
     ///
     /// This run-level marker only applies to an `Inconclusive` run. The
     /// evaluator handles explicit may publication before finalizing completion.
+    ///
     /// A `Failed` or `Unsupported` run is an engine outcome rather than a policy verdict, and
     /// no authored preference may launder one into a gate the batch passes.
     pub(crate) fn apply_unknown_verdict(
@@ -7808,6 +8042,73 @@ impl PolicyRun {
             });
         }
         Ok(())
+    }
+
+    /// Retain per-root coverage details after the run-level verdict has
+    /// claimed its slot. Keep causes and truncation even for omitted details.
+    pub(crate) fn retain_selected_root_diagnostics(
+        &mut self,
+        diagnostics: impl IntoIterator<Item = PolicyDiagnostic>,
+        budget: &PolicyBudget,
+    ) {
+        let original_count = self.diagnostics.len();
+        let mut bytes = self.retained_size();
+        let mut byte_truncated = false;
+        for diagnostic in diagnostics {
+            self.diagnostic_causes.insert_with_execution_cause(
+                diagnostic.code(),
+                diagnostic.impact(),
+                diagnostic.execution_cause,
+            );
+            let next_bytes = bytes.saturating_add(diagnostic.retained_size());
+            if self.diagnostics.len() < budget.max_diagnostics()
+                && next_bytes <= budget.max_retained_report_bytes()
+            {
+                self.diagnostics.push(diagnostic);
+                bytes = next_bytes;
+            } else {
+                byte_truncated |= next_bytes > budget.max_retained_report_bytes();
+                self.diagnostics_truncated = true;
+                self.worst_omitted_diagnostic_severity = self
+                    .worst_omitted_diagnostic_severity
+                    .max(Some(diagnostic.severity()));
+            }
+        }
+        tighten_vec(&mut self.diagnostics);
+        // The refusal itself needs space. Preserve the original diagnostics
+        // and count the refusal when there is space even without the details.
+        const RETAINED_BYTES_REFUSAL: &str = "report/retained_bytes";
+        if byte_truncated
+            && !self
+                .budget_refusals
+                .iter()
+                .any(|lane| lane == RETAINED_BYTES_REFUSAL)
+        {
+            let refusal = RETAINED_BYTES_REFUSAL.to_owned();
+            let refusal_bytes = refusal.retained_size();
+            bytes = self.retained_size();
+            while bytes.saturating_add(refusal_bytes) > budget.max_retained_report_bytes()
+                && self.diagnostics.len() > original_count
+            {
+                let dropped = self
+                    .diagnostics
+                    .pop()
+                    .expect("an optional diagnostic remains");
+                bytes = bytes.saturating_sub(dropped.retained_size());
+                self.worst_omitted_diagnostic_severity = self
+                    .worst_omitted_diagnostic_severity
+                    .max(Some(dropped.severity()));
+            }
+            if bytes.saturating_add(refusal_bytes) <= budget.max_retained_report_bytes() {
+                self.budget_refusals.push(refusal);
+                tighten_vec(&mut self.budget_refusals);
+                self.budget_refusals.sort();
+            }
+        }
+        self.diagnostics.sort_by(compare_policy_diagnostics);
+        self.diagnostics.dedup();
+        tighten_vec(&mut self.diagnostics);
+        self.refresh_retained_bytes();
     }
 
     pub(crate) fn replace_incomplete_reason(

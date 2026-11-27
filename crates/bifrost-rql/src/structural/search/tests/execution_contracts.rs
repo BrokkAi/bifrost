@@ -186,8 +186,8 @@ fn reused_file_inventory_replays_scope_to_each_consumer() {
             inventory.files(&analyzer, || analyzer.analyzed_files()),
             &analyzer,
             None,
-            &mut diagnostics,
-        );
+        )
+        .publish_residual(&mut diagnostics);
         diagnostics
     });
     assert!(
@@ -247,13 +247,8 @@ fn subset_preflight_receipt_rejects_added_and_removed_dialect_files() {
         // An uncaptured preflight must use only its supplied file list.
         let listings_before = analyzer.project().workspace_file_listing_count();
         let mut uncaptured = Vec::new();
-        relation_capabilities::preflight(
-            &query.plan,
-            &files,
-            analyzer,
-            Some(workspace),
-            &mut uncaptured,
-        );
+        relation_capabilities::preflight(&query.plan, &files, analyzer, Some(workspace))
+            .publish_residual(&mut uncaptured);
         assert_eq!(
             analyzer.project().workspace_file_listing_count(),
             listings_before,
@@ -274,13 +269,8 @@ fn subset_preflight_receipt_rejects_added_and_removed_dialect_files() {
                     files.clone()
                 });
                 let mut diagnostics = Vec::new();
-                relation_capabilities::preflight(
-                    &query.plan,
-                    files,
-                    analyzer,
-                    Some(workspace),
-                    &mut diagnostics,
-                );
+                relation_capabilities::preflight(&query.plan, files, analyzer, Some(workspace))
+                    .publish_residual(&mut diagnostics);
                 diagnostics
             });
             let reads = receipt.keys();

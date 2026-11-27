@@ -85,13 +85,17 @@ type ReferenceSpellingReadMemo = super::selected_read_memo::ExactReadMemo<
 pub struct AuthorityRequestMemo {
     /// Canonical content reached by this query. Supplemental aliases are never
     /// reused inside the query; cleanup leaves their high-water counters intact.
-    pub(super) canonical_digests:
-        HashMap<crate::analyzer::resolution::ResolutionIdentityDigestKey, [u8; 32]>,
+    canonical_digests: HashMap<crate::analyzer::resolution::ResolutionIdentityDigestKey, [u8; 32]>,
+    /// Stage-allocated keys currently cached in `canonical_digests`, tracked so
+    /// unit resets clear only the finished unit's staged entries in O(staged).
+    stage_canonical_digest_keys: Vec<crate::analyzer::resolution::ResolutionIdentityDigestKey>,
     /// Content-only proof identities, bounded to the owning selected request.
-    pub(super) proof_digests: super::selected_read_memo::ExactReadMemo<
+    proof_digests: super::selected_read_memo::ExactReadMemo<
         crate::analyzer::resolution::ResolutionIdentityDigestKey,
         [u8; 32],
     >,
+    /// Stage-allocated keys currently cached in `proof_digests`.
+    stage_proof_digest_keys: Vec<crate::analyzer::resolution::ResolutionIdentityDigestKey>,
     mounts: HashSet<(SelectedResolutionMountOrdinal, i64)>,
     semantic_identities: HashMap<(i64, u32), Option<[u8; 32]>>,
     node_identities: HashMap<(i64, u32), Option<[u8; 32]>>,
@@ -108,6 +112,57 @@ pub struct AuthorityRequestMemo {
 }
 
 impl AuthorityRequestMemo {
+    pub(super) fn canonical_digest(
+        &self,
+        key: &crate::analyzer::resolution::ResolutionIdentityDigestKey,
+    ) -> Option<[u8; 32]> {
+        self.canonical_digests.get(key).copied()
+    }
+
+    pub(super) fn insert_canonical_digest(
+        &mut self,
+        key: crate::analyzer::resolution::ResolutionIdentityDigestKey,
+        digest: [u8; 32],
+    ) -> Option<[u8; 32]> {
+        let previous = self.canonical_digests.insert(key, digest);
+        if previous.is_none() && is_stage_digest_key(&key) {
+            self.stage_canonical_digest_keys.push(key);
+        }
+        previous
+    }
+
+    pub(super) fn proof_digest(
+        &self,
+        key: &crate::analyzer::resolution::ResolutionIdentityDigestKey,
+    ) -> Option<[u8; 32]> {
+        self.proof_digests.get(key).copied()
+    }
+
+    pub(super) fn insert_proof_digest(
+        &mut self,
+        key: crate::analyzer::resolution::ResolutionIdentityDigestKey,
+        digest: [u8; 32],
+    ) -> bool {
+        let was_present = self.proof_digests.get(&key).is_some();
+        let admitted = self.proof_digests.insert_bounded(key, digest);
+        if admitted && !was_present && is_stage_digest_key(&key) {
+            self.stage_proof_digest_keys.push(key);
+        }
+        admitted
+    }
+
+    /// Drop cached digests for stage-allocated coordinates whose temp rows were
+    /// removed by `SelectedResolutionStage::clear_facts`. Ordinary-catalog and
+    /// shared-name digests remain valid across macro-overlay resets.
+    pub(super) fn clear_stage_digests(&mut self) {
+        for key in self.stage_canonical_digest_keys.drain(..) {
+            self.canonical_digests.remove(&key);
+        }
+        for key in self.stage_proof_digest_keys.drain(..) {
+            self.proof_digests.remove_weighed(&key, 0);
+        }
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn semantic_site_memo_counts_for_test(&self) -> (usize, usize) {
         self.semantic_sites.bounded_counts()
@@ -117,6 +172,17 @@ impl AuthorityRequestMemo {
     pub(super) fn reference_spelling_memo_counts_for_test(&self) -> (usize, usize) {
         self.reference_lookup_spellings.bounded_counts()
     }
+}
+
+fn is_stage_digest_key(key: &crate::analyzer::resolution::ResolutionIdentityDigestKey) -> bool {
+    use crate::analyzer::resolution::ResolutionIdentityDigestKey as Key;
+    let local_key = match *key {
+        Key::Semantic(id) => id.local_key(),
+        Key::Node(id) => id.local_key(),
+        Key::Path(id) => id.local_key(),
+        Key::Fragment(_) => None,
+    };
+    local_key.is_some_and(|key| !super::resolution_stage::allocation::is_ordinary_key(key))
 }
 
 #[doc(hidden)]
@@ -437,11 +503,17 @@ impl<'project> SelectedResolutionAuthority<'project> {
                         Ok((
                             SemanticId::local(mount.ordinal().get(), key),
                             BindingNodeId::local(mount.ordinal().get(), key),
-                            namespace_from_code(row.get(1)?),
+                            row.get::<_, i64>(1)?,
                         ))
                     },
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            let rows = rows
+                .into_iter()
+                .map(|(semantic, node, namespace)| {
+                    namespace_from_code(namespace).map(|namespace| (semantic, node, namespace))
+                })
+                .collect::<StoreResult<Vec<_>>>()?;
             Ok((key, rows, false))
         })?;
         let Some((key, rows, hit)) = result else {
@@ -705,21 +777,34 @@ impl<'project> SelectedResolutionAuthority<'project> {
         cancellation: &CancellationToken,
     ) -> StoreResult<Option<Vec<RootExportHalf>>> {
         self.read_authority(mount, cancellation, |conn| {
-            Ok(conn
+            let rows = conn
                 .prepare_cached(authority_rows::ROOT_EXPORT_HALVES_SQL)?
                 .query_map(rusqlite::params![mount.blob_id(), site.get()], |row| {
-                    Ok(RootExportHalf {
-                        recipe:
-                            super::resolution_prepare::resolution_rows::decode_stored_lookup_recipe(
-                                row.get(0)?,
-                                row.get(1)?,
-                                &row.get::<_, String>(2)?,
-                                row.get(4)?,
-                            ),
-                        canonical_export_shape: row.get::<_, Option<bool>>(3)?.unwrap_or(false),
-                    })
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<bool>>(3)?,
+                        row.get::<_, [u8; 32]>(4)?,
+                    ))
                 })?
-                .collect::<rusqlite::Result<Vec<_>>>()?)
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut halves = Vec::with_capacity(rows.len());
+            for (semantic_language, namespace, spelling, canonical_export_shape, name_digest) in
+                rows
+            {
+                halves.push(RootExportHalf {
+                    recipe:
+                        super::resolution_prepare::resolution_rows::decode_stored_lookup_recipe(
+                            semantic_language,
+                            namespace,
+                            &spelling,
+                            name_digest,
+                        )?,
+                    canonical_export_shape: canonical_export_shape.unwrap_or(false),
+                });
+            }
+            Ok(halves)
         })
     }
 
@@ -729,19 +814,29 @@ impl<'project> SelectedResolutionAuthority<'project> {
         cancellation: &CancellationToken,
     ) -> StoreResult<Option<Vec<ResolutionLookupSemanticRecipe>>> {
         self.read_authority(mount, cancellation, |conn| {
-            Ok(conn
+            let rows = conn
                 .prepare_cached(authority_rows::LOOKUP_RECIPES_SQL)?
                 .query_map([mount.blob_id()], |row| {
-                    Ok(
-                        super::resolution_prepare::resolution_rows::decode_stored_lookup_recipe(
-                            row.get(0)?,
-                            row.get(1)?,
-                            &row.get::<_, String>(2)?,
-                            row.get(3)?,
-                        ),
-                    )
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, [u8; 32]>(3)?,
+                    ))
                 })?
-                .collect::<rusqlite::Result<Vec<_>>>()?)
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut recipes = Vec::with_capacity(rows.len());
+            for (semantic_language, namespace, spelling, name_digest) in rows {
+                recipes.push(
+                    super::resolution_prepare::resolution_rows::decode_stored_lookup_recipe(
+                        semantic_language,
+                        namespace,
+                        &spelling,
+                        name_digest,
+                    )?,
+                );
+            }
+            Ok(recipes)
         })
     }
 
@@ -1117,5 +1212,51 @@ impl<'project> SelectedResolutionAuthority<'project> {
             Ok(_) if cancellation.is_cancelled() => Ok(None),
             Ok(value) => Ok(Some(value)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyzer::resolution::ResolutionIdentityDigestKey;
+
+    #[test]
+    fn clear_stage_digests_evicts_only_tracked_stage_entries() {
+        let mut memo = AuthorityRequestMemo::default();
+        let stage_key = super::super::resolution_stage::allocation::BASE as u32;
+        let ordinary_node = ResolutionIdentityDigestKey::Node(BindingNodeId::local(1, 7));
+        let staged_node = ResolutionIdentityDigestKey::Node(BindingNodeId::local(1, stage_key));
+        let staged_semantic =
+            ResolutionIdentityDigestKey::Semantic(SemanticId::local(1, stage_key + 1));
+
+        assert_eq!(memo.insert_canonical_digest(ordinary_node, [1; 32]), None);
+        assert_eq!(memo.insert_canonical_digest(staged_node, [2; 32]), None);
+        // Re-inserting the same stage key must not duplicate its tracking entry.
+        assert_eq!(
+            memo.insert_canonical_digest(staged_node, [2; 32]),
+            Some([2; 32])
+        );
+        assert_eq!(memo.stage_canonical_digest_keys.len(), 1);
+
+        assert!(memo.insert_proof_digest(ordinary_node, [3; 32]));
+        assert!(memo.insert_proof_digest(staged_semantic, [4; 32]));
+        assert!(memo.insert_proof_digest(staged_semantic, [4; 32]));
+        assert_eq!(memo.stage_proof_digest_keys.len(), 1);
+
+        memo.clear_stage_digests();
+
+        assert_eq!(memo.canonical_digest(&ordinary_node), Some([1; 32]));
+        assert_eq!(memo.canonical_digest(&staged_node), None);
+        assert_eq!(memo.proof_digest(&ordinary_node), Some([3; 32]));
+        assert_eq!(memo.proof_digest(&staged_semantic), None);
+        assert!(memo.stage_canonical_digest_keys.is_empty());
+        assert!(memo.stage_proof_digest_keys.is_empty());
+
+        // Re-inserting a stage key after reset is tracked again and cleared on the next reset.
+        assert_eq!(memo.insert_canonical_digest(staged_node, [5; 32]), None);
+        assert_eq!(memo.stage_canonical_digest_keys.len(), 1);
+        memo.clear_stage_digests();
+        assert_eq!(memo.canonical_digest(&staged_node), None);
+        assert_eq!(memo.canonical_digest(&ordinary_node), Some([1; 32]));
     }
 }

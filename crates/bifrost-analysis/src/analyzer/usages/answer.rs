@@ -69,6 +69,7 @@ pub fn usage_answer_digest(query: &QueryResult, overload: &CodeUnit) -> StableDi
         result,
         proof_authority,
         graph_failure,
+        advisory_diagnostics,
     } = query;
     let mut hasher = CanonicalHasher::new(b"bifrost-read-ledger:usage-answer:v2");
     hasher.field("overload", overload.declaration_id().as_str().as_bytes());
@@ -209,6 +210,13 @@ pub fn usage_answer_digest(query: &QueryResult, overload: &CodeUnit) -> StableDi
             hasher.field("limit", &(*limit as u64).to_be_bytes());
             hash_hits(&mut hasher, "sample_hits", Some(sample_hits));
         }
+    }
+    if !advisory_diagnostics.is_empty() {
+        let mut advisories = advisory_diagnostics.iter().collect::<Vec<_>>();
+        advisories.sort_by_key(|d| (&d.fq_name, &d.strategy, &d.reason_kind, &d.reason));
+        hasher.sequence("advisory_diagnostics", &advisories, |h, d| {
+            hash_diagnostic(h, d)
+        });
     }
     StableDigest::from_array(hasher.finish())
 }

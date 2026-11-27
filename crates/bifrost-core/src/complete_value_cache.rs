@@ -580,12 +580,27 @@ impl<V: Clone> Flight<V> {
     /// concurrent [`Self::fence`] either happens first or after the value is
     /// stored.
     pub(crate) fn complete_with(&self, publish: impl FnOnce(bool) -> V) -> V {
+        match self.try_complete_with(|fenced| Ok::<_, std::convert::Infallible>(publish(fenced))) {
+            Ok(value) => value,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Reject the flight if publication cannot retain its value, returning the
+    /// unpublished value to its producer without sharing it with followers.
+    pub(crate) fn try_complete_with<E>(
+        &self,
+        publish: impl FnOnce(bool) -> Result<V, E>,
+    ) -> Result<V, E> {
         let mut state = self.lock();
         let FlightState::Running { fenced } = *state else {
             panic!("a flight publishes once, while it runs");
         };
         let value = publish(fenced);
-        *state = FlightState::Completed(value.clone());
+        *state = match &value {
+            Ok(value) => FlightState::Completed(value.clone()),
+            Err(_) => FlightState::Rejected,
+        };
         value
     }
 

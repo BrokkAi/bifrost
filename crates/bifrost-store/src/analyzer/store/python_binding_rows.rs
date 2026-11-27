@@ -73,6 +73,259 @@ pub(crate) struct PythonBindingRows {
     pub(crate) loop_regions: Vec<(u32, std::ops::Range<usize>)>,
     module_statements: Vec<(usize, usize)>,
     pub(crate) builtin_type_unshadowed: bool,
+    index: BindingRowIndex,
+}
+
+/// Positions into the unkeyed lookups of [`PythonBindingRows`], built once per
+/// load. Lexical selection runs once for every reference of a blob (module
+/// initialization order), so a linear scan per lookup made one large module
+/// quadratic (#14593). Each position list keeps the original row order within
+/// a key, so a lookup visits rows in the same order as a filter over the rows.
+#[derive(Debug, Default)]
+struct BindingRowIndex {
+    /// `slots` positions ordered by (scope, name, position).
+    slots_by_scope_name: Vec<u32>,
+    /// `events` positions ordered by (slot, position).
+    events_by_slot: Vec<u32>,
+    /// `events` positions ordered by event ID.
+    events_by_id: Vec<u32>,
+    /// `imports` positions with a binding event, ordered by (event, position).
+    imports_by_event: Vec<u32>,
+    /// (execution scope of the directive's observation, `directives`
+    /// position), ordered by (scope, name, position).
+    directives_by_scope_name: Vec<(u32, u32)>,
+    /// `loop_regions` positions ordered by (execution scope, position).
+    loop_regions_by_scope: Vec<u32>,
+    /// `import_positions` positions of star imports, ordered by (owning
+    /// scope, position).
+    star_import_positions_by_scope: Vec<u32>,
+    /// Owning scopes, ascending, with a positioned import that has no
+    /// retained import metadata.
+    scopes_missing_import_metadata: Vec<u32>,
+    /// `imports` positions of star imports, in row order.
+    star_imports: Vec<u32>,
+    root_scope: Option<u32>,
+    latest_commit_byte: Option<usize>,
+}
+
+fn position(index: usize) -> u32 {
+    u32::try_from(index).expect("Python binding row position fits u32")
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// References whose binding the module initialization walk selected on
+    /// this thread. A test reads it to see where a cancelled walk stopped.
+    pub(crate) static INITIALIZATION_REFERENCES_VISITED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Module initialization walks on this thread whose lexical selections a
+    /// test forces to stop on budget.
+    static FORCED_INITIALIZATION_BUDGET_STOPS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Make the next `walks` module initialization walks on this thread stop
+/// every lexical selection on budget, as an exhausted session budget does.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn force_initialization_budget_stops_for_test(walks: usize) {
+    FORCED_INITIALIZATION_BUDGET_STOPS.with(|stops| stops.set(walks));
+}
+
+/// Whether the walk starting now must stop its selections on budget; uses up
+/// one forced walk.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn take_forced_initialization_budget_stop() -> bool {
+    FORCED_INITIALIZATION_BUDGET_STOPS.with(|stops| {
+        let remaining = stops.get();
+        stops.set(remaining.saturating_sub(1));
+        remaining > 0
+    })
+}
+
+/// Return and reset this thread's count of references that module
+/// initialization walks visited.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn take_initialization_references_visited_for_test() -> usize {
+    INITIALIZATION_REFERENCES_VISITED.with(|visited| visited.replace(0))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Rows the lookups below inspected on this thread: binary-search probes
+    /// plus the rows a range yields. Tests read it to bound lookup work.
+    static LOOKUP_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Edges the module initialization walk added or expanded on this thread.
+    pub(crate) static INITIALIZATION_EDGES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// Return and reset this thread's count of rows inspected by binding-row
+/// lookups.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn take_lookup_steps_for_test() -> usize {
+    LOOKUP_STEPS.with(|steps| steps.replace(0))
+}
+
+/// Return and reset this thread's count of module initialization edges.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn take_initialization_edges_for_test() -> usize {
+    INITIALIZATION_EDGES.with(|edges| edges.replace(0))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn count_lookup_steps(steps: usize) {
+    LOOKUP_STEPS.with(|counter| counter.set(counter.get() + steps));
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn count_lookup_steps(_: usize) {}
+
+/// The row whose key equals `key` in rows sorted by strictly ascending key.
+fn by_key<T>(rows: &[T], key: u32, key_of: impl Fn(&T) -> u32) -> Option<&T> {
+    // Count every row the search compares.
+    let key_of = |row: &T| {
+        count_lookup_steps(1);
+        key_of(row)
+    };
+    let index = rows.partition_point(|row| key_of(row) < key);
+    rows.get(index).filter(|row| key_of(row) == key)
+}
+
+/// The positions in `index` whose rows compare equal to the probe, where
+/// `compare` orders a position's row against the probe.
+fn index_range(index: &[u32], compare: impl Fn(u32) -> std::cmp::Ordering) -> &[u32] {
+    // Count every row the search compares, then every row the range yields.
+    let compare = |at: u32| {
+        count_lookup_steps(1);
+        compare(at)
+    };
+    let start = index.partition_point(|&at| compare(at) == std::cmp::Ordering::Less);
+    let end =
+        start + index[start..].partition_point(|&at| compare(at) != std::cmp::Ordering::Greater);
+    count_lookup_steps(end - start);
+    &index[start..end]
+}
+
+impl BindingRowIndex {
+    /// None when `cancellation` fires between passes; each pass is linear or
+    /// a sort over one table of the blob.
+    fn new(rows: &PythonBindingRows, cancellation: &CancellationToken) -> Option<Self> {
+        let positions = |len: usize| (0..len).map(position).collect::<Vec<_>>();
+        let pass = || (!cancellation.is_cancelled()).then_some(());
+        let mut slots_by_scope_name = positions(rows.slots.len());
+        slots_by_scope_name.sort_by(|&left, &right| {
+            let (left_row, right_row) = (&rows.slots[left as usize], &rows.slots[right as usize]);
+            (left_row.scope, left_row.name.as_str(), left).cmp(&(
+                right_row.scope,
+                right_row.name.as_str(),
+                right,
+            ))
+        });
+        pass()?;
+        let mut events_by_slot = positions(rows.events.len());
+        events_by_slot.sort_by_key(|&at| (rows.events[at as usize].slot, at));
+        pass()?;
+        let mut events_by_id = positions(rows.events.len());
+        events_by_id.sort_by_key(|&at| rows.events[at as usize].event);
+        pass()?;
+        let mut imports_by_event = (0..rows.imports.len())
+            .filter(|&at| rows.imports[at].binding_event.is_some())
+            .map(position)
+            .collect::<Vec<_>>();
+        imports_by_event.sort_by_key(|&at| (rows.imports[at as usize].binding_event, at));
+        pass()?;
+        let import_form = |site: u32| {
+            by_key(&rows.imports, site, |import| import.import_site.get()).map(|import| import.form)
+        };
+        let mut star_import_positions_by_scope = (0..rows.import_positions.len())
+            .filter(|&at| {
+                import_form(rows.import_positions[at].0) == Some(PythonNativeImportForm::Star)
+            })
+            .map(position)
+            .collect::<Vec<_>>();
+        star_import_positions_by_scope
+            .sort_by_key(|&at| (rows.import_positions[at as usize].1, at));
+        pass()?;
+        let mut scopes_missing_import_metadata = rows
+            .import_positions
+            .iter()
+            .filter(|(site, _, _)| import_form(*site).is_none())
+            .map(|(_, scope, _)| *scope)
+            .collect::<Vec<_>>();
+        scopes_missing_import_metadata.sort_unstable();
+        scopes_missing_import_metadata.dedup();
+        pass()?;
+        let mut loop_regions_by_scope = positions(rows.loop_regions.len());
+        loop_regions_by_scope.sort_by_key(|&at| (rows.loop_regions[at as usize].0, at));
+        pass()?;
+        // A directive without a retained observation names no scope.
+        let mut directives_by_scope_name = (0..rows.directives.len())
+            .filter_map(|at| {
+                by_key(
+                    &rows.observations,
+                    rows.directives[at].fact.reference.get(),
+                    |row| row.reference.get(),
+                )
+                .map(|observation| (observation.execution_scope.get(), position(at)))
+            })
+            .collect::<Vec<_>>();
+        directives_by_scope_name.sort_by(|&(left_scope, left), &(right_scope, right)| {
+            (
+                left_scope,
+                rows.directives[left as usize].name.as_str(),
+                left,
+            )
+                .cmp(&(
+                    right_scope,
+                    rows.directives[right as usize].name.as_str(),
+                    right,
+                ))
+        });
+        let star_imports = (0..rows.imports.len())
+            .filter(|&at| rows.imports[at].form == PythonNativeImportForm::Star)
+            .map(position)
+            .collect();
+        let root_scope = rows
+            .scopes
+            .iter()
+            .position(|scope| scope.parent.is_none())
+            .map(position);
+        let latest_commit_byte = rows.events.iter().map(|event| event.commit_byte).max();
+        pass()?;
+        Some(Self {
+            slots_by_scope_name,
+            events_by_slot,
+            events_by_id,
+            imports_by_event,
+            directives_by_scope_name,
+            loop_regions_by_scope,
+            star_import_positions_by_scope,
+            scopes_missing_import_metadata,
+            star_imports,
+            root_scope,
+            latest_commit_byte,
+        })
+    }
+
+    fn retained(&self, heap: &mut super::cache_budget::RetainedHeap) {
+        heap.vec(&self.slots_by_scope_name);
+        heap.vec(&self.events_by_slot);
+        heap.vec(&self.events_by_id);
+        heap.vec(&self.imports_by_event);
+        heap.vec(&self.directives_by_scope_name);
+        heap.vec(&self.loop_regions_by_scope);
+        heap.vec(&self.star_import_positions_by_scope);
+        heap.vec(&self.scopes_missing_import_metadata);
+        heap.vec(&self.star_imports);
+    }
 }
 
 impl super::cache_budget::RetainedBytes for PythonBindingRows {
@@ -91,6 +344,7 @@ impl super::cache_budget::RetainedBytes for PythonBindingRows {
         heap.vec(&self.import_positions);
         heap.vec(&self.loop_regions);
         heap.vec(&self.module_statements);
+        self.index.retained(&mut heap);
         for slot in &self.slots {
             heap.add(heap.allocation_bytes(slot.name.capacity()));
         }
@@ -860,7 +1114,196 @@ pub(crate) fn assignment_alias_source_site(
         .optional()?)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static FULL_READS_ON_THREAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many whole-blob binding-row reads ([`PythonBindingRows::read`]) this
+/// thread has made. Thread-local so that tests running in parallel do not see
+/// each other's reads.
+#[cfg(any(test, feature = "test-support"))]
+pub fn full_reads_on_this_thread_for_test() -> usize {
+    FULL_READS_ON_THREAD.with(std::cell::Cell::get)
+}
+
 impl PythonBindingRows {
+    /// Keyed lookups binary-search their rows. `read` loads each keyed table
+    /// ORDER BY its primary key, so every keyed vector ascends strictly. This
+    /// returns the first table and adjacent key pair that break that order.
+    pub(crate) fn key_order_violation(&self) -> Option<(&'static str, u32, u32)> {
+        fn descent<T>(
+            table: &'static str,
+            rows: &[T],
+            key_of: impl Fn(&T) -> u32,
+        ) -> Option<(&'static str, u32, u32)> {
+            rows.windows(2)
+                .map(|pair| (key_of(&pair[0]), key_of(&pair[1])))
+                .find(|(left, right)| left >= right)
+                .map(|(left, right)| (table, left, right))
+        }
+        descent("scopes", &self.scopes, |row| row.scope)
+            .or_else(|| descent("slots", &self.slots, |row| row.slot))
+            .or_else(|| {
+                descent("observations", &self.observations, |row| {
+                    row.reference.get()
+                })
+            })
+            .or_else(|| {
+                descent("directives", &self.directives, |row| {
+                    row.fact.reference.get()
+                })
+            })
+            .or_else(|| descent("guards", &self.guards, |row| row.id))
+            .or_else(|| descent("site_guards", &self.site_guards, |row| row.site.get()))
+            .or_else(|| descent("predicates", &self.predicates, |row| row.predicate.get()))
+            .or_else(|| descent("imports", &self.imports, |row| row.import_site.get()))
+            .or_else(|| descent("import_positions", &self.import_positions, |row| row.0))
+    }
+
+    pub(crate) fn scope(&self, scope: u32) -> Option<&BindingScope> {
+        by_key(&self.scopes, scope, |row| row.scope)
+    }
+
+    /// The first source-root scope, as `scopes.iter().find(no parent)` reads it.
+    pub(crate) fn root_scope(&self) -> Option<&BindingScope> {
+        self.index.root_scope.map(|at| &self.scopes[at as usize])
+    }
+
+    pub(crate) fn slot(&self, slot: u32) -> Option<&BindingSlot> {
+        by_key(&self.slots, slot, |row| row.slot)
+    }
+
+    /// Slots of `name` in `scope`, in row order.
+    pub(crate) fn slots_named<'a>(
+        &'a self,
+        scope: u32,
+        name: &str,
+    ) -> impl Iterator<Item = &'a BindingSlot> + use<'a> {
+        index_range(&self.index.slots_by_scope_name, |at| {
+            let row = &self.slots[at as usize];
+            (row.scope, row.name.as_str()).cmp(&(scope, name))
+        })
+        .iter()
+        .map(|&at| &self.slots[at as usize])
+    }
+
+    pub(crate) fn slot_named(&self, scope: u32, name: &str) -> Option<&BindingSlot> {
+        self.slots_named(scope, name).next()
+    }
+
+    /// Events of `slot`, in row order.
+    pub(crate) fn slot_events(&self, slot: u32) -> impl Iterator<Item = &BindingEvent> + '_ {
+        index_range(&self.index.events_by_slot, |at| {
+            self.events[at as usize].slot.cmp(&slot)
+        })
+        .iter()
+        .map(|&at| &self.events[at as usize])
+    }
+
+    pub(crate) fn event(&self, event: u32) -> Option<&BindingEvent> {
+        index_range(&self.index.events_by_id, |at| {
+            self.events[at as usize].event.cmp(&event)
+        })
+        .first()
+        .map(|&at| &self.events[at as usize])
+    }
+
+    /// The latest commit point of any event in this blob.
+    pub(crate) fn latest_commit_byte(&self) -> Option<usize> {
+        self.index.latest_commit_byte
+    }
+
+    pub(crate) fn observation(&self, reference: u32) -> Option<&ResolutionBindingObservationFact> {
+        by_key(&self.observations, reference, |row| row.reference.get())
+    }
+
+    /// The first directive, in row order, that names `name` and whose
+    /// observation executes in `scope`.
+    pub(crate) fn directive_in(&self, scope: u32, name: &str) -> Option<&BindingDirective> {
+        let index = &self.index.directives_by_scope_name;
+        let key = |&(directive_scope, at): &(u32, u32)| {
+            count_lookup_steps(1);
+            (directive_scope, self.directives[at as usize].name.as_str())
+        };
+        let start = index.partition_point(|entry| key(entry) < (scope, name));
+        index
+            .get(start)
+            .filter(|entry| key(entry) == (scope, name))
+            .map(|&(_, at)| &self.directives[at as usize])
+    }
+
+    /// The innermost guard of `site`.
+    pub(crate) fn site_guard(&self, site: u32) -> Option<u32> {
+        by_key(&self.site_guards, site, |row| row.site.get()).map(|row| row.guard)
+    }
+
+    pub(crate) fn predicate(&self, predicate: u32) -> Option<&PythonNativePredicateFact> {
+        by_key(&self.predicates, predicate, |row| row.predicate.get())
+    }
+
+    pub(crate) fn import(&self, site: u32) -> Option<&PythonNativeImportFact> {
+        by_key(&self.imports, site, |row| row.import_site.get())
+    }
+
+    /// Imports bound by `event`, in row order.
+    pub(crate) fn event_imports(
+        &self,
+        event: u32,
+    ) -> impl Iterator<Item = &PythonNativeImportFact> + '_ {
+        index_range(&self.index.imports_by_event, |at| {
+            self.imports[at as usize].binding_event.cmp(&Some(event))
+        })
+        .iter()
+        .map(|&at| &self.imports[at as usize])
+    }
+
+    /// Star imports, in row order.
+    pub(crate) fn star_imports(&self) -> impl Iterator<Item = &PythonNativeImportFact> + '_ {
+        self.index
+            .star_imports
+            .iter()
+            .map(|&at| &self.imports[at as usize])
+    }
+
+    /// `(import site, owning scope, position)` of star imports owned by
+    /// `scope`, in row order.
+    pub(crate) fn star_import_positions_in(
+        &self,
+        scope: u32,
+    ) -> impl Iterator<Item = &(u32, u32, usize)> + '_ {
+        index_range(&self.index.star_import_positions_by_scope, |at| {
+            self.import_positions[at as usize].1.cmp(&scope)
+        })
+        .iter()
+        .map(|&at| &self.import_positions[at as usize])
+    }
+
+    /// Whether `scope` owns a positioned import with no retained metadata.
+    pub(crate) fn scope_misses_import_metadata(&self, scope: u32) -> bool {
+        by_key(&self.index.scopes_missing_import_metadata, scope, |&row| {
+            row
+        })
+        .is_some()
+    }
+
+    /// Loop spans that execute in `scope`, in row order.
+    pub(crate) fn loop_regions_in(
+        &self,
+        scope: u32,
+    ) -> impl Iterator<Item = &std::ops::Range<usize>> + '_ {
+        index_range(&self.index.loop_regions_by_scope, |at| {
+            self.loop_regions[at as usize].0.cmp(&scope)
+        })
+        .iter()
+        .map(|&at| &self.loop_regions[at as usize].1)
+    }
+
+    /// The position row of `site`, if the import is positioned.
+    pub(crate) fn import_position(&self, site: u32) -> Option<&(u32, u32, usize)> {
+        by_key(&self.import_positions, site, |row| row.0)
+    }
+
     pub(crate) fn module_statement_start(&self, point: usize) -> Option<usize> {
         let index = self
             .module_statements
@@ -875,17 +1318,13 @@ impl PythonBindingRows {
         find_scope_in_chain(
             Some(ResolutionScopeId::new(scope)),
             |id| {
-                self.scopes
-                    .iter()
-                    .find(|row| row.scope == id.get())
+                self.scope(id.get())
                     .expect("retained scope")
                     .parent
                     .map(ResolutionScopeId::new)
             },
             |id| {
-                self.scopes
-                    .iter()
-                    .find(|row| row.scope == id.get())
+                self.scope(id.get())
                     .is_some_and(|row| row.parent.is_none() || !row.class_body)
             },
         )
@@ -946,6 +1385,8 @@ impl PythonBindingRows {
         blob: i64,
         cancellation: &CancellationToken,
     ) -> Result<Option<Self>> {
+        #[cfg(any(test, feature = "test-support"))]
+        FULL_READS_ON_THREAD.with(|reads| reads.set(reads.get() + 1));
         let mut result = Self::default();
         macro_rules! read {
             ($sql:expr,$field:ident,$convert:expr) => {{
@@ -1165,6 +1606,17 @@ impl PythonBindingRows {
         if cancellation.is_cancelled() {
             return Ok(None);
         }
+        debug_assert_eq!(
+            result.key_order_violation(),
+            None,
+            "Python binding rows of blob {blob} must load in primary-key order"
+        );
+        // Sorting the index takes time proportional to the blob; a request
+        // cancelled meanwhile must not admit these rows to the shared cache.
+        let Some(index) = BindingRowIndex::new(&result, cancellation) else {
+            return Ok(None);
+        };
+        result.index = index;
         Ok(Some(result))
     }
 }
@@ -1468,6 +1920,297 @@ impl super::python_unit_summaries::PythonEnvironmentPublication {
     }
 }
 
+/// Binding rows that the production parser and binding publication produce for
+/// one module, read back through `read` from a fresh store. Only the binding
+/// tables and the module's loop spans are written, so foreign keys to the
+/// resolution bundle's site rows are off in this private store. Loop spans come
+/// from the parsed `for`/`while` statements; with no owner rows, `read`
+/// assigns every loop to the module scope.
+#[cfg(test)]
+fn published_test_rows(source: &str) -> PythonBindingRows {
+    use brokk_bifrost_core::analyzer::structural::kinds::NormalizedKind;
+    let directory = tempfile::tempdir().unwrap();
+    let store = AnalyzerStore::open_persistent(&directory.path().join("rows.db")).unwrap();
+    let project = brokk_bifrost_core::analyzer::project::TestProject::new(
+        directory.path(),
+        brokk_bifrost_core::analyzer::Language::Python,
+    );
+    let file = brokk_bifrost_core::analyzer::ProjectFile::new(directory.path(), "module.py");
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_python::LANGUAGE.into())
+        .unwrap();
+    let tree = parser.parse(source, None).unwrap();
+    let parsed =
+        brokk_bifrost_python::declarations::parse_python_file(&project, &file, source, &tree);
+    let mut nodes = vec![serde_json::json!([
+        NormalizedKind::Module as u8,
+        null,
+        null,
+        0,
+        source.len(),
+        null,
+        null,
+        null,
+        0
+    ])];
+    let mut cursor = tree.walk();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        let kind = match node.kind() {
+            "for_statement" => Some(NormalizedKind::ForLoop),
+            "while_statement" => Some(NormalizedKind::WhileLoop),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            nodes.push(serde_json::json!([
+                kind as u8,
+                null,
+                null,
+                node.start_byte(),
+                node.end_byte(),
+                null,
+                null,
+                0,
+                0
+            ]));
+        }
+        stack.extend(node.children(&mut cursor));
+    }
+    let structural = serde_json::Value::Array(nodes).to_string();
+    store
+        .conn
+        .execute_fixture(move |conn| -> Result<PythonBindingRows> {
+            conn.pragma_update(None, "foreign_keys", false)?;
+            let cancellation = CancellationToken::default();
+            let tx = conn.transaction()?;
+            tx.prepare_cached("INSERT INTO blobs(blob_oid,lang) VALUES(?1,'python')")?
+                .execute(["b".repeat(40)])?;
+            let blob = tx.last_insert_rowid();
+            publish(&tx, blob, &parsed.resolution_facts, &cancellation)?;
+            // Import positions come from the resolution bundle, which this
+            // store does not hold. Position every published import in the
+            // module scope, plus one site with no import metadata.
+            tx.prepare_cached(
+                "INSERT INTO resolution_root_imports(blob_id,import_site,root_scope,anchor,position,kind)
+                 SELECT ?1,import_site,root.scope,'lexical',import_site,'named'
+                 FROM python_binding_imports
+                 JOIN resolution_binding_scopes root ON root.blob_id=?1 AND root.parent_scope IS NULL
+                 WHERE python_binding_imports.blob_id=?1
+                 UNION ALL
+                 SELECT ?1,(SELECT max(import_site)+1 FROM python_binding_imports WHERE blob_id=?1),
+                     root.scope,'lexical',0,'named'
+                 FROM resolution_binding_scopes root WHERE root.blob_id=?1 AND root.parent_scope IS NULL",
+            )?
+            .execute([blob])?;
+            tx.prepare_cached(
+                "INSERT INTO source_structural_facts(blob_id,nodes,roles,occurrence_roles,role_coverage)
+                 VALUES(?1,jsonb(?2),jsonb('[]'),jsonb('[]'),jsonb('[]'))",
+            )?
+            .execute(params![blob, structural])?;
+            tx.commit()?;
+            Ok(PythonBindingRows::read(conn, blob, &cancellation)?.expect("published rows"))
+        })
+        .unwrap()
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    use super::*;
+
+    /// Lookups binary-search rows on the assumption that `read` loads each
+    /// keyed table in ascending key order. A changed ORDER BY would silently
+    /// return wrong rows, so compare every lookup with a scan of real rows.
+    #[test]
+    fn binding_row_lookups_agree_with_their_rows() {
+        let rows = published_test_rows(
+            r#"
+from os.path import *
+import sys
+from typing import TYPE_CHECKING
+if TYPE_CHECKING:
+    from collections import OrderedDict
+counter = 0
+class Box:
+    size = 1
+    def grow(self, step):
+        global counter
+        counter += step
+        for item in range(step):
+            if item:
+                self.size = item
+            else:
+                del item
+        return [value for value in range(self.size)]
+def outer(flag):
+    total = 0
+    def inner():
+        nonlocal total
+        total += 1
+        return total
+    while flag:
+        try:
+            flag = inner()
+        except ValueError as error:
+            flag = error
+    return sys, join, counter
+"#,
+        );
+        assert_eq!(rows.key_order_violation(), None);
+        for (label, empty) in [
+            ("scopes", rows.scopes.is_empty()),
+            ("slots", rows.slots.is_empty()),
+            ("events", rows.events.is_empty()),
+            ("observations", rows.observations.is_empty()),
+            ("directives", rows.directives.is_empty()),
+            ("guards", rows.guards.is_empty()),
+            ("site guards", rows.site_guards.is_empty()),
+            ("predicates", rows.predicates.is_empty()),
+            ("imports", rows.imports.is_empty()),
+            ("loop regions", rows.loop_regions.is_empty()),
+            ("star imports", rows.star_imports().next().is_none()),
+        ] {
+            assert!(!empty, "the fixture must exercise {label}: {rows:#?}");
+        }
+        let root = rows.root_scope().unwrap().scope;
+        assert!(rows.star_import_positions_in(root).next().is_some());
+        assert!(rows.scope_misses_import_metadata(root));
+        fn same_rows<'a, T: 'a>(
+            lookup: impl Iterator<Item = &'a T>,
+            scan: impl Iterator<Item = &'a T>,
+        ) -> bool {
+            lookup
+                .map(std::ptr::from_ref)
+                .eq(scan.map(std::ptr::from_ref))
+        }
+        for row in &rows.scopes {
+            assert!(std::ptr::eq(rows.scope(row.scope).unwrap(), row));
+        }
+        assert!(same_rows(
+            rows.root_scope().into_iter(),
+            rows.scopes
+                .iter()
+                .find(|row| row.parent.is_none())
+                .into_iter()
+        ));
+        for row in &rows.slots {
+            assert!(std::ptr::eq(rows.slot(row.slot).unwrap(), row));
+            assert!(same_rows(
+                rows.slots_named(row.scope, &row.name),
+                rows.slots
+                    .iter()
+                    .filter(|slot| slot.scope == row.scope && slot.name == row.name)
+            ));
+            assert!(same_rows(
+                rows.slot_events(row.slot),
+                rows.events.iter().filter(|event| event.slot == row.slot)
+            ));
+        }
+        for row in &rows.events {
+            assert!(std::ptr::eq(rows.event(row.event).unwrap(), row));
+            assert!(same_rows(
+                rows.event_imports(row.event),
+                rows.imports
+                    .iter()
+                    .filter(|import| import.binding_event == Some(row.event))
+            ));
+        }
+        assert_eq!(
+            rows.latest_commit_byte(),
+            rows.events.iter().map(|event| event.commit_byte).max()
+        );
+        for row in &rows.observations {
+            assert!(std::ptr::eq(
+                rows.observation(row.reference.get()).unwrap(),
+                row
+            ));
+        }
+        for row in &rows.directives {
+            let scope = rows
+                .observation(row.fact.reference.get())
+                .unwrap()
+                .execution_scope
+                .get();
+            assert!(same_rows(
+                rows.directive_in(scope, &row.name).into_iter(),
+                rows.directives
+                    .iter()
+                    .find(|directive| {
+                        directive.name == row.name
+                            && rows
+                                .observation(directive.fact.reference.get())
+                                .is_some_and(|observation| {
+                                    observation.execution_scope.get() == scope
+                                })
+                    })
+                    .into_iter()
+            ));
+        }
+        for row in &rows.site_guards {
+            assert_eq!(rows.site_guard(row.site.get()), Some(row.guard));
+        }
+        for row in &rows.predicates {
+            assert!(std::ptr::eq(
+                rows.predicate(row.predicate.get()).unwrap(),
+                row
+            ));
+        }
+        for row in &rows.imports {
+            assert!(std::ptr::eq(
+                rows.import(row.import_site.get()).unwrap(),
+                row
+            ));
+        }
+        assert!(same_rows(
+            rows.star_imports(),
+            rows.imports
+                .iter()
+                .filter(|import| import.form == PythonNativeImportForm::Star)
+        ));
+        for row in &rows.import_positions {
+            assert!(std::ptr::eq(rows.import_position(row.0).unwrap(), row));
+        }
+        for (scope, _) in &rows.loop_regions {
+            assert!(same_rows(
+                rows.loop_regions_in(*scope),
+                rows.loop_regions
+                    .iter()
+                    .filter(|(execution, _)| execution == scope)
+                    .map(|(_, region)| region)
+            ));
+        }
+        for row in &rows.import_positions {
+            assert!(same_rows(
+                rows.star_import_positions_in(row.1),
+                rows.import_positions.iter().filter(|(site, owner, _)| {
+                    *owner == row.1
+                        && rows.imports.iter().any(|import| {
+                            import.import_site.get() == *site
+                                && import.form == PythonNativeImportForm::Star
+                        })
+                })
+            ));
+            assert_eq!(
+                rows.scope_misses_import_metadata(row.1),
+                rows.import_positions.iter().any(|(site, owner, _)| {
+                    *owner == row.1
+                        && !rows
+                            .imports
+                            .iter()
+                            .any(|import| import.import_site.get() == *site)
+                })
+            );
+        }
+        // Absent keys find nothing.
+        let missing = u32::MAX;
+        assert!(rows.scope(missing).is_none() && rows.slot(missing).is_none());
+        assert!(rows.event(missing).is_none() && rows.observation(missing).is_none());
+        assert!(rows.site_guard(missing).is_none() && rows.import(missing).is_none());
+        assert!(rows.slot_events(missing).next().is_none());
+        assert!(rows.slots_named(missing, "counter").next().is_none());
+    }
+}
+
 #[cfg(test)]
 mod cache_tests {
     use super::super::cache_budget::{RetainedBytes, StoreCacheBudget};
@@ -1532,7 +2275,7 @@ mod cache_tests {
                 workspace_id: super::super::WorkspaceId("e".repeat(64)),
                 lang: "python".to_owned(), generation: super::super::GenerationId(0), revision: 1,
             };
-            conn.execute("INSERT INTO workspace_revisions VALUES(?1,'python',0,1)", [snapshot.workspace_id.as_str()])?;
+            conn.execute("INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1,'python',0,1)", [snapshot.workspace_id.as_str()])?;
             conn.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from,valid_until) VALUES(?1,'python',0,'a.py',?2,?3,1,2)", params![snapshot.workspace_id.as_str(), "a".repeat(40), "0".repeat(64)])?;
             let cancellation = CancellationToken::default();
             assert!(PythonBindingRows::load(conn, &cache, blob, None, &cancellation)?.is_some());
@@ -1677,7 +2420,7 @@ mod cache_tests {
                     workspace_id: super::super::WorkspaceId("e".repeat(64)),
                     lang: "python".to_owned(), generation: super::super::GenerationId(0), revision: 1,
                 };
-                conn.execute("INSERT INTO workspace_revisions VALUES(?1,'python',0,1)", [snapshot.workspace_id.as_str()])?;
+                conn.execute("INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1,'python',0,1)", [snapshot.workspace_id.as_str()])?;
                 for path in ["a.py", "alias.py"] {
                     conn.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from,valid_until) VALUES(?1,'python',0,?2,?3,?4,1,2)", params![snapshot.workspace_id.as_str(), path, "a".repeat(40), "0".repeat(64)])?;
                 }

@@ -25,6 +25,7 @@
 //! Everything else -- artifacts, scopes, models, policy, configuration, epoch
 //! -- is an identity comparison against what the head publishes.
 
+use crate::analyzer::i_analyzer::with_quiet_read_verification;
 use crate::analyzer::semantic::read_ledger::{
     FactSubject, StoredSemanticIrPublicationAnswer, StoredSemanticIrPublicationQuestion,
     WorkspaceFactFamily,
@@ -158,6 +159,15 @@ pub struct UpdatePathEffects {
 pub enum UpdateEffects {
     Paths(UpdatePathEffects),
     AllMayHaveChanged(&'static str),
+    /// The producer rebuilt source selection beyond the supplied paths, or
+    /// could not complete the source update. Path-local reuse is unavailable.
+    UnboundedSources(&'static str),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum UpdateUncertainty {
+    DerivedEffects,
+    SourcePaths,
 }
 
 impl UpdateEffects {
@@ -182,12 +192,14 @@ impl UpdateEffects {
                 Self::Paths(paths)
             }
             Self::Paths(_) => Self::AllMayHaveChanged("delegate did not report update effects"),
-            other @ Self::AllMayHaveChanged(_) => other,
+            other @ (Self::AllMayHaveChanged(_) | Self::UnboundedSources(_)) => other,
         }
     }
 
     pub fn combine(&mut self, other: Self) {
         match (&mut *self, other) {
+            (Self::UnboundedSources(_), _) => {}
+            (_, other @ Self::UnboundedSources(_)) => *self = other,
             (Self::Paths(paths), Self::Paths(additional)) => {
                 paths.affected.extend(additional.affected);
                 paths.selected_keys.extend(additional.selected_keys);
@@ -245,7 +257,7 @@ pub(crate) enum UpdateDecision<'a> {
         base: &'a WorkspaceAnalyzer,
         head: &'a WorkspaceAnalyzer,
         prepared: Box<ChangedFacts>,
-        analysis_epochs: HashMap<String, crate::analyzer::store::GenerationId>,
+        analysis_epochs: HashMap<String, brokk_bifrost_store_api::snapshot::GenerationId>,
     },
     AllMayHaveChanged(&'static str),
 }
@@ -282,11 +294,11 @@ impl<'a> UpdateDecision<'a> {
         if FORCE_FULL_UPDATE_DELTA.get() {
             return Self::AllMayHaveChanged("differential reference");
         }
-        let UpdateEffects::Paths(mut paths) = effects else {
-            let UpdateEffects::AllMayHaveChanged(reason) = effects else {
-                unreachable!()
-            };
-            return Self::AllMayHaveChanged(reason);
+        let mut paths = match effects {
+            UpdateEffects::Paths(paths) => paths,
+            UpdateEffects::AllMayHaveChanged(reason) | UpdateEffects::UnboundedSources(reason) => {
+                return Self::AllMayHaveChanged(reason);
+            }
         };
         let transition_paths = paths
             .selected_keys
@@ -455,6 +467,28 @@ pub struct AnalyzedBlobCandidate {
 /// Reached through [`IAnalyzer::workspace_fact_indexes`], one per language,
 /// exactly as `structural_fact_providers` reaches the per-language structural
 /// providers.
+/// The inputs one language's generation recorded (#15006). See
+/// [`WorkspaceFactIndex::recorded_revision_inputs`].
+#[derive(Debug, Clone, Default)]
+pub struct RecordedRevisionInputs {
+    /// Inputs that were present, each with the blob of the bytes the
+    /// generation read: analyzed sources, sources whose admission was refused,
+    /// and configuration inputs.
+    pub present: Vec<(ProjectFile, Oid)>,
+    /// Present configuration and signature inputs retained by this generation,
+    /// each with the blob OID of the bytes the generation read.
+    pub present_configuration: Vec<(ProjectFile, Oid)>,
+    /// Configuration candidates the generation probed and found absent.
+    pub absent: Vec<ProjectFile>,
+    /// Package-identity configuration inputs retained as SHA-256 digests on
+    /// the generation state (for example Go/Rust manifest identity digests).
+    pub package_identity_digests: Vec<(ProjectFile, [u8; 32])>,
+    /// Whether every external discovery read (Cargo home, ancestor
+    /// configuration, including recorded absences) still matches, evaluated
+    /// when this value was produced.
+    pub external_unchanged: bool,
+}
+
 pub trait WorkspaceFactIndex: Send + Sync {
     /// The language whose analyzed content this index describes.
     fn fact_index_language(&self) -> Language;
@@ -471,6 +505,22 @@ pub trait WorkspaceFactIndex: Send + Sync {
     /// withdrawn proof can be rebuilt, so the update must run.
     fn hiding_omission_hidden(&self) -> bool {
         false
+    }
+
+    fn rust_named_declaration_placement_digest(&self, _name: &str) -> Option<StableDigest> {
+        None
+    }
+
+    fn rust_member_ancestor_placement_digest(
+        &self,
+        _owner: &str,
+        _identifier: Option<&str>,
+    ) -> Option<StableDigest> {
+        None
+    }
+
+    fn rust_declaration_placement_digest(&self, _file: &ProjectFile) -> Option<StableDigest> {
+        None
     }
 
     /// Replay the shared declaration and structural-parent facts, before any
@@ -526,13 +576,13 @@ pub trait WorkspaceFactIndex: Send + Sync {
 
     fn projection_generations(
         &self,
-    ) -> Option<&HashMap<String, crate::analyzer::store::GenerationId>> {
+    ) -> Option<&HashMap<String, brokk_bifrost_store_api::snapshot::GenerationId>> {
         None
     }
 
     fn projection_snapshots(
         &self,
-    ) -> Option<std::sync::Arc<crate::analyzer::store::WorkspaceSnapshots>> {
+    ) -> Option<std::sync::Arc<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>> {
         None
     }
 
@@ -549,7 +599,7 @@ pub trait WorkspaceFactIndex: Send + Sync {
         _file: &ProjectFile,
         _oid: Oid,
         _read: &crate::analyzer::store::UpdateProjectionRead<'_>,
-    ) -> Option<Vec<crate::analyzer::store::IndexEntryDigest>> {
+    ) -> Option<Vec<brokk_bifrost_store_api::IndexEntryDigest>> {
         None
     }
 
@@ -613,11 +663,40 @@ pub trait WorkspaceFactIndex: Send + Sync {
         Some(Vec::new())
     }
 
+    /// Every input this generation recorded, read from retained state and
+    /// checked against nothing, so an engine-owned revision update can compare
+    /// each one with the commit it claims (#15006). `None` means the generation
+    /// cannot enumerate its inputs (a store failure, or a capturing language
+    /// whose build recorded no configuration), which must never read as "no
+    /// inputs".
+    fn recorded_revision_inputs(&self) -> Option<RecordedRevisionInputs> {
+        None
+    }
+
+    /// Re-list every input kind this language generation reads against
+    /// `relisted` and verify exact equality with the generation's pinned
+    /// `workspace_file_versions` rows, refused sources, signature inputs,
+    /// configuration presence/absence, and package-identity digests (#15006).
+    fn verify_closing_revision_inputs(
+        &self,
+        _relisted: &std::collections::BTreeSet<ProjectFile>,
+    ) -> Result<(), String> {
+        Err("cannot verify closing revision inputs".into())
+    }
+
+    /// Present configuration paths recorded by this generation, including
+    /// package-identity inputs. Reads retained state only, without checking
+    /// current disk contents, so a fence can recognize deleted directories.
+    /// None means the generation could not capture its configuration inputs.
+    fn retained_configuration_input_paths(&self) -> Option<Vec<ProjectFile>> {
+        Some(Vec::new())
+    }
+
     /// Every source-admission refusal persisted for the selected revision,
     /// with the blob identity recorded at admission time.
     fn refused_source_blobs(
         &self,
-    ) -> Result<Vec<(ProjectFile, Oid)>, crate::analyzer::store::StoreError>;
+    ) -> Result<Vec<(ProjectFile, Oid)>, brokk_bifrost_store_api::error::StoreError>;
 
     /// Every `(family, key, digest)` the facts of `file`'s `blob` contribute to the
     /// name-keyed indexes a [`ReadKey::Index`] probes.
@@ -630,7 +709,7 @@ pub trait WorkspaceFactIndex: Send + Sync {
         &self,
         file: &ProjectFile,
         blob: Oid,
-    ) -> Option<Vec<crate::analyzer::store::IndexEntryDigest>>;
+    ) -> Option<Vec<brokk_bifrost_store_api::IndexEntryDigest>>;
 
     /// Test-only detail for a [`Self::blob_index_keys`] answer of `None`.
     ///
@@ -662,7 +741,64 @@ pub trait WorkspaceFactIndex: Send + Sync {
         file: &ProjectFile,
         blob: Oid,
         source: &str,
-    ) -> Option<Vec<crate::analyzer::store::IndexEntryDigest>>;
+    ) -> Option<Vec<brokk_bifrost_store_api::IndexEntryDigest>>;
+
+    /// The workspace-relative paths this language's include-driven claim
+    /// inference resolved against when it last derived the adopted set (every
+    /// workspace file whose extension no language claims, #1837) that answer
+    /// the include demand that derivation recorded: as it listed them, not as
+    /// the workspace lists them now. Empty for a language that infers no
+    /// claims.
+    fn demanded_claimable_paths(&self) -> std::sync::Arc<HashSet<Box<str>>> {
+        std::sync::Arc::default()
+    }
+
+    /// Whether this language's last claim derivation read every frontier
+    /// file's imports. When it did not, its adopted set, demand and claimable
+    /// paths may all be short, and nothing built on them is complete.
+    fn claim_derivation_complete(&self) -> bool {
+        true
+    }
+
+    /// The `.bifrostignore` rules digest this language's last claim
+    /// derivation filtered its adoption with, or `None` for a language that
+    /// infers no claims.
+    fn claim_ignore_rules_digest(&self) -> Option<[u8; 32]> {
+        None
+    }
+
+    /// Whether a file at `rel_path` could answer the include demand this
+    /// language's last claim derivation recorded. False is the load-bearing
+    /// answer: no include could reach such a file, so its presence cannot
+    /// change what is adopted. A language that cannot say answers true.
+    fn claim_demanded(&self, _rel_path: &str) -> bool {
+        true
+    }
+
+    /// The file names that end some include demand key this language's last
+    /// claim derivation recorded. A key is a path suffix, so a path whose file
+    /// name is not listed cannot answer [`Self::claim_demanded`]; one lookup
+    /// screens a listing before the per-suffix check. `None` screens nothing.
+    fn claim_demand_file_names(&self) -> Option<HashSet<&str>> {
+        None
+    }
+
+    /// Which of `files`' blobs the store holds this language's complete
+    /// facts for at this analyzer's generation, in one set query.
+    ///
+    /// Facts are keyed by content, so a blob in the answer was adopted by some
+    /// run in this generation, not necessarily at that path or by the base;
+    /// a blob outside it was not published by any. Only a claim-inferring
+    /// language is asked.
+    fn stored_fact_blobs(
+        &self,
+        _files: &[(ProjectFile, Oid)],
+    ) -> Result<HashSet<Oid>, brokk_bifrost_store_api::error::StoreError> {
+        Err(brokk_bifrost_store_api::error::StoreError::new(format!(
+            "{:?} publishes no stored-fact membership",
+            self.fact_index_language()
+        )))
+    }
 
     /// Process-local identity of the fact store owning snapshot revisions.
     /// Clones share this identity; independent ephemeral stores do not.
@@ -672,7 +808,9 @@ pub trait WorkspaceFactIndex: Send + Sync {
 
     /// Exact selected snapshots covered by this delegate's listing proof.
     /// An empty or unknown proof cannot certify a definition inventory.
-    fn definition_inventory_snapshots(&self) -> Option<crate::analyzer::store::ListedSnapshots> {
+    fn definition_inventory_snapshots(
+        &self,
+    ) -> Option<brokk_bifrost_store_api::snapshot::ListedSnapshots> {
         None
     }
 
@@ -710,7 +848,11 @@ pub trait WorkspaceFactIndex: Send + Sync {
 /// digest so an unrelated revision can verify the same bucket at head.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefinitionInventorySnapshot {
-    delegates: Vec<(Language, usize, crate::analyzer::store::ListedSnapshots)>,
+    delegates: Vec<(
+        Language,
+        usize,
+        brokk_bifrost_store_api::snapshot::ListedSnapshots,
+    )>,
 }
 
 impl DefinitionInventorySnapshot {
@@ -858,6 +1000,11 @@ pub struct ChangedDelta {
     /// Languages whose identity inputs other than the analyzed file set
     /// differ between the two ends, or cannot be compared.
     identity_inputs_moved: Vec<Language>,
+    /// The `.bifrostignore` rules differ between the two ends, or one end's
+    /// rules could not be read. A committed-tree comparison classifies the
+    /// committed paths with the head's rules, which are the committed tree's
+    /// only when the two rule sets are the same (#14737).
+    ignore_rules_moved: bool,
     /// An end of a warm comparison is a project that layers request overlays,
     /// whether or not a buffer is open now. Two analyzers of one session can
     /// share a mutable overlay project, so both observe the buffers as they
@@ -878,6 +1025,7 @@ impl ChangedDelta {
             languages_without_index: Vec::new(),
             refused_sources_incomplete: false,
             identity_inputs_moved: Vec::new(),
+            ignore_rules_moved: false,
             unfrozen_overlays: false,
             without_base: false,
         }
@@ -919,6 +1067,7 @@ impl ChangedDelta {
         self.identity_inputs_moved
             .extend(later.identity_inputs_moved.iter().copied());
         self.refused_sources_incomplete |= later.refused_sources_incomplete;
+        self.ignore_rules_moved |= later.ignore_rules_moved;
         self.unfrozen_overlays |= later.unfrozen_overlays;
         self.without_base |= later.without_base;
         self.unenumerated.sort();
@@ -931,12 +1080,14 @@ impl ChangedDelta {
     }
 
     /// Whether every changed blob's facts were enumerated, every language the
-    /// two analyzers serve published a fact index, no identity input moved,
-    /// and neither end is a project that layers request overlays.
+    /// two analyzers serve published a fact index, no identity input or
+    /// ignore rule moved, and neither end is a project that layers request
+    /// overlays.
     pub fn is_complete(&self) -> bool {
         self.unenumerated.is_empty()
             && self.languages_without_index.is_empty()
             && self.identity_inputs_moved.is_empty()
+            && !self.ignore_rules_moved
             && !self.unfrozen_overlays
             && !self.refused_sources_incomplete
             && !self.without_base
@@ -980,17 +1131,31 @@ impl ChangedDelta {
         &mut self,
         language: Language,
         rel_path: &str,
-        base: Option<Option<Vec<crate::analyzer::store::IndexEntryDigest>>>,
-        head: Option<Option<Vec<crate::analyzer::store::IndexEntryDigest>>>,
+        base: Option<Option<Vec<brokk_bifrost_store_api::IndexEntryDigest>>>,
+        head: Option<Option<Vec<brokk_bifrost_store_api::IndexEntryDigest>>>,
     ) {
         self.paths
             .entry(language)
             .or_default()
             .insert(Box::from(rel_path));
+        self.record_key_difference(language, rel_path, base, head);
+    }
+
+    /// The key half of [`Self::record_index_difference`], for a path whose
+    /// facts may differ although the path itself is not a change: an unclaimed
+    /// file both sides hold that only the base may have adopted.
+    #[allow(clippy::type_complexity)]
+    fn record_key_difference(
+        &mut self,
+        language: Language,
+        rel_path: &str,
+        base: Option<Option<Vec<brokk_bifrost_store_api::IndexEntryDigest>>>,
+        head: Option<Option<Vec<brokk_bifrost_store_api::IndexEntryDigest>>>,
+    ) {
         if matches!(base, Some(None)) || matches!(head, Some(None)) {
             self.unenumerated.push((language, Box::from(rel_path)));
         }
-        let to_map = |entries: Option<Option<Vec<crate::analyzer::store::IndexEntryDigest>>>| {
+        let to_map = |entries: Option<Option<Vec<brokk_bifrost_store_api::IndexEntryDigest>>>| {
             entries
                 .flatten()
                 .unwrap_or_default()
@@ -1423,7 +1588,9 @@ impl ChangedFacts {
     /// published no index key to miss. (Reclamation cannot make that second
     /// case wrong: rows are reclaimed when a generation moves, and a
     /// generation move rotates the analysis epoch that every reusable unit's
-    /// key carries.)
+    /// key carries.) A base path whose extension no language claims has no
+    /// language in the listing; [`Self::record_unclaimed_base_paths`] decides
+    /// it from the adopting language's own evidence.
     ///
     /// The difference also covers the non-source inputs the head read: the
     /// package-identity inputs (`go.mod`, `Cargo.toml`) and the selected
@@ -1490,20 +1657,50 @@ impl ChangedFacts {
             .iter()
             .map(|(rel_path, blob)| (rel_path.clone(), *blob))
             .collect::<HashMap<Box<str>, Oid>>();
+        let committed_rules =
+            committed_ignore_rules_match(head, &root, base_blobs, &base_blob_by_path, base_source);
+        facts.delta.ignore_rules_moved = committed_rules.is_none();
+        let committed_ignores = |rel_path: &str| {
+            committed_rules
+                .as_ref()
+                .is_some_and(|rules| rules.is_ignored_path(Path::new(rel_path)))
+        };
         let mut base_by_language: HashMap<Language, HashSet<Box<str>>> = HashMap::default();
+        // Committed paths whose extension no language claims, which only an
+        // include-driven adoption makes analyzed (#1837); collected only for a
+        // head that indexes a language adopting them.
+        let infers_claims = crate::analyzer::languages::claim_inferring_languages()
+            .iter()
+            .any(|language| head_indexes.contains_key(language));
+        let mut unclaimed = Vec::new();
         for (rel_path, blob) in base_blobs {
             let file = ProjectFile::new(root.clone(), Path::new(rel_path.as_ref()).to_path_buf());
             let language = file.language();
-            let ignored = match project.is_bifrostignored(Path::new(rel_path.as_ref())) {
-                Ok(ignored) => ignored,
-                Err(error) => {
-                    head.analyzer()
-                        .record_query_failure(std::io::Error::other(error).into());
-                    facts.delta.refused_sources_incomplete = true;
-                    continue;
+            // An ignored unclaimed path is still an include candidate: claim
+            // resolution reads every claimable file and filters ignored ones
+            // only from what it adopts.
+            if language == Language::None {
+                if infers_claims && file.has_unclaimed_extension() {
+                    unclaimed.push((rel_path.as_ref(), *blob, file));
                 }
+                continue;
+            }
+            // The committed tree analyzes what its own rules admit. A head
+            // whose project applies other rules (a scoped file set bypasses
+            // them) is compared against that, not against itself.
+            let ignored = match &committed_rules {
+                Some(rules) => rules.is_ignored_path(Path::new(rel_path.as_ref())),
+                None => match project.is_bifrostignored(Path::new(rel_path.as_ref())) {
+                    Ok(ignored) => ignored,
+                    Err(error) => {
+                        head.analyzer()
+                            .record_query_failure(std::io::Error::other(error).into());
+                        facts.delta.refused_sources_incomplete = true;
+                        continue;
+                    }
+                },
             };
-            if language == Language::None || ignored {
+            if ignored {
                 continue;
             }
             let Some(index) = head_indexes.get(&language) else {
@@ -1560,6 +1757,18 @@ impl ChangedFacts {
                 .record_index_difference(language, rel_path, base_entries, head_entries);
         }
 
+        facts.record_unclaimed_base_paths(
+            &unclaimed,
+            &head_indexes,
+            &head_by_language,
+            &refused_by_language,
+            &mut base_by_language,
+            &base_blob_by_path,
+            &committed_ignores,
+            head,
+            base_source,
+        );
+
         for (language, blobs) in &head_by_language {
             let base_paths = base_by_language.get(language);
             for (rel_path, (file, blob)) in blobs {
@@ -1605,6 +1814,265 @@ impl ChangedFacts {
         facts.delta.languages_without_index.sort();
         facts.delta.languages_without_index.dedup();
         facts
+    }
+
+    /// Classify the committed paths no extension claims, for each language
+    /// that adopts such files by resolving its own sources' includes (#1837).
+    ///
+    /// The listing says nothing about whether the base adopted one (#14737),
+    /// and the head's adoption is no evidence of the base's: a fragment the
+    /// head first includes has the same blob on both sides. So the evidence
+    /// here only ever adds a change, and never cancels one.
+    ///
+    /// * A path the head holds with the committed blob contributes the head's
+    ///   keys as additions, because the base may not have adopted it, but is
+    ///   not a changed path: with every other path equal the committed tree
+    ///   adopts it too (below), and any other difference is a changed path of
+    ///   its own.
+    /// * Otherwise, a blob the store holds the language's facts for may have
+    ///   been adopted by the base, so its keys are enumerated as removed.
+    ///   Facts are keyed by content, so the base need not be the run that
+    ///   published them (an empty `.gitkeep` shares its blob with any empty
+    ///   header); a spurious removal costs only reuse. For the same reason
+    ///   the stored keys never cancel the head's: a path the head holds with
+    ///   another blob contributes its stored keys and the head's keys both.
+    /// * A blob without stored facts was published by no run in this
+    ///   generation, so the base did not adopt it -- the same premise a
+    ///   deleted blob's keys rest on.
+    ///
+    /// Which paths are changed, rather than only contributing keys, is what a
+    /// HEAD publication needs. With every other path equal, adoption is a
+    /// pure function of the analyzed sources and the claimable set, and a
+    /// claimable path that answers none of the head's recorded include demand
+    /// can neither be adopted nor change a resolution. So the committed tree
+    /// can adopt what the head did not only when the two claimable sets
+    /// differ in a demanded path, in either direction:
+    ///
+    /// * a committed path the head holds with another blob, or a demanded
+    ///   committed path the head did not have when it derived its adoption
+    ///   (deleted), is a changed path;
+    /// * a demanded claimable head path the committed tree does not list, and
+    ///   that the head does not analyze, is a changed path: include
+    ///   resolution falls back to a unique candidate, so an extra untracked
+    ///   candidate can stop the head from adopting a committed fragment.
+    ///
+    /// A path the head still has and could claim is not a change by itself;
+    /// a file read of a path the head does not analyze already fails on the
+    /// head's own path map.
+    #[allow(clippy::too_many_arguments)]
+    fn record_unclaimed_base_paths(
+        &mut self,
+        unclaimed: &[(&str, Oid, ProjectFile)],
+        head_indexes: &HashMap<Language, &dyn WorkspaceFactIndex>,
+        head_by_language: &HashMap<Language, HashMap<Box<str>, (ProjectFile, Oid)>>,
+        refused_by_language: &HashMap<Language, HashMap<Box<str>, Oid>>,
+        base_by_language: &mut HashMap<Language, HashSet<Box<str>>>,
+        base_blob_by_path: &HashMap<Box<str>, Oid>,
+        committed_ignores: &dyn Fn(&str) -> bool,
+        head: &WorkspaceAnalyzer,
+        base_source: &dyn Fn(Oid) -> Option<String>,
+    ) {
+        // Moved rules already make the delta incomplete, and an incomplete
+        // delta is discarded by every caller, so no fragment's keys or stored
+        // facts could serve a reuse: none are read.
+        if self.delta.ignore_rules_moved {
+            return;
+        }
+        for language in crate::analyzer::languages::claim_inferring_languages() {
+            let Some(index) = head_indexes.get(language) else {
+                continue;
+            };
+            // A request overlay can report a source's blob while the claims
+            // the analyzer retains came from other bytes, in either direction:
+            // its blobs are no evidence of what was adopted. Like a warm
+            // comparison over an overlay project, this one is incomplete.
+            if head.analyzer().project().overlay_content().is_some() {
+                self.delta.unfrozen_overlays = true;
+                continue;
+            }
+            let analyzed = head_by_language.get(language);
+            let head_blob = |rel_path: &str| {
+                analyzed
+                    .and_then(|blobs| blobs.get(rel_path))
+                    .map(|(_, blob)| *blob)
+                    .or_else(|| {
+                        refused_by_language
+                            .get(language)
+                            .and_then(|blobs| blobs.get(rel_path).copied())
+                    })
+            };
+            if !index.claim_derivation_complete() {
+                self.delta.refused_sources_incomplete = true;
+                continue;
+            }
+            let demanded_claimable = index.demanded_claimable_paths();
+            let demand_names = index.claim_demand_file_names();
+            let claim_demanded = |rel_path: &str| {
+                demand_names.as_ref().is_none_or(|names| {
+                    std::path::Path::new(rel_path)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| names.contains(name))
+                }) && index.claim_demanded(rel_path)
+            };
+            // Adoption is a pure function of the analyzed sources and the
+            // demanded claimable set. When neither moved, the committed tree
+            // adopts exactly what the head does, so no stored evidence is
+            // needed: a fragment the head holds with the committed blob is
+            // unchanged, and nothing else of it is adopted on either side.
+            if !self.adoption_inputs_moved(
+                *language,
+                unclaimed,
+                analyzed,
+                refused_by_language.get(language),
+                &demanded_claimable,
+                &claim_demanded,
+                base_blob_by_path,
+                committed_ignores,
+            ) {
+                for (rel_path, blob, _) in unclaimed {
+                    if head_blob(rel_path) == Some(*blob) {
+                        base_by_language
+                            .entry(*language)
+                            .or_default()
+                            .insert(Box::<str>::from(*rel_path));
+                    }
+                }
+                continue;
+            }
+            for rel_path in demanded_claimable.iter() {
+                if !base_blob_by_path.contains_key(rel_path) && head_blob(rel_path).is_none() {
+                    self.delta
+                        .paths
+                        .entry(*language)
+                        .or_default()
+                        .insert(rel_path.clone());
+                }
+            }
+            let mut asked = Vec::new();
+            for entry in unclaimed {
+                let (rel_path, blob, _) = entry;
+                if head_blob(rel_path) != Some(*blob) {
+                    asked.push(entry);
+                    continue;
+                }
+                // The committed tree cannot have adopted what its own rules
+                // ignore; the head pass counts it as added.
+                if committed_ignores(rel_path) {
+                    continue;
+                }
+                base_by_language
+                    .entry(*language)
+                    .or_default()
+                    .insert(Box::<str>::from(*rel_path));
+                let head_entries = analyzed
+                    .and_then(|blobs| blobs.get(*rel_path))
+                    .map(|(head_file, head_blob)| index.blob_index_keys(head_file, *head_blob));
+                self.delta
+                    .record_key_difference(*language, rel_path, None, head_entries);
+            }
+            if asked.is_empty() {
+                continue;
+            }
+            // A path the committed rules ignore was never analyzed there, so
+            // it has no base facts to look for; it still counts below as an
+            // include candidate.
+            let stored = match index.stored_fact_blobs(
+                &asked
+                    .iter()
+                    .filter(|(rel_path, _, _)| !committed_ignores(rel_path))
+                    .map(|(_, blob, file)| (file.clone(), *blob))
+                    .collect::<Vec<_>>(),
+            ) {
+                Ok(stored) => stored,
+                Err(error) => {
+                    head.analyzer().record_query_failure(error);
+                    self.delta.unenumerated.extend(
+                        asked
+                            .iter()
+                            .map(|(rel_path, _, _)| (*language, Box::<str>::from(*rel_path))),
+                    );
+                    continue;
+                }
+            };
+            for (rel_path, blob, file) in asked {
+                let held = head_blob(rel_path).is_some();
+                let deleted =
+                    !held && claim_demanded(rel_path) && !demanded_claimable.contains(*rel_path);
+                if stored.contains(blob) && !committed_ignores(rel_path) {
+                    let keys = base_source(*blob)
+                        .and_then(|source| index.stored_blob_index_keys(file, *blob, &source));
+                    if held {
+                        let head_entries = analyzed.and_then(|blobs| blobs.get(*rel_path)).map(
+                            |(head_file, head_blob)| index.blob_index_keys(head_file, *head_blob),
+                        );
+                        base_by_language
+                            .entry(*language)
+                            .or_default()
+                            .insert(Box::<str>::from(*rel_path));
+                        self.delta
+                            .record_index_difference(*language, rel_path, Some(keys), None);
+                        self.delta
+                            .record_key_difference(*language, rel_path, None, head_entries);
+                    } else if deleted {
+                        self.delta
+                            .record_index_difference(*language, rel_path, Some(keys), None);
+                    } else {
+                        self.delta
+                            .record_key_difference(*language, rel_path, Some(keys), None);
+                    }
+                } else if deleted {
+                    self.delta
+                        .paths
+                        .entry(*language)
+                        .or_default()
+                        .insert(Box::<str>::from(*rel_path));
+                }
+            }
+        }
+    }
+
+    /// Whether anything include-driven adoption reads differs between the
+    /// committed tree and the head: an analyzed file of `language` (a source
+    /// or an adopted fragment, whose includes adopt more) or a refused one
+    /// that the committed tree does not hold with the same blob, a committed
+    /// path of the language that already changed, a demanded claimable path
+    /// only one side has, the ignore rules, or an analyzed file the committed
+    /// rules ignore.
+    #[allow(clippy::too_many_arguments)]
+    fn adoption_inputs_moved(
+        &self,
+        language: Language,
+        unclaimed: &[(&str, Oid, ProjectFile)],
+        analyzed: Option<&HashMap<Box<str>, (ProjectFile, Oid)>>,
+        refused: Option<&HashMap<Box<str>, Oid>>,
+        demanded_claimable: &HashSet<Box<str>>,
+        claim_demanded: &dyn Fn(&str) -> bool,
+        base_blob_by_path: &HashMap<Box<str>, Oid>,
+        committed_ignores: &dyn Fn(&str) -> bool,
+    ) -> bool {
+        let committed_with =
+            |rel_path: &str, blob: Oid| base_blob_by_path.get(rel_path) == Some(&blob);
+        self.delta
+            .paths
+            .get(&language)
+            .is_some_and(|paths| !paths.is_empty())
+            || analyzed.is_some_and(|blobs| {
+                blobs.iter().any(|(rel_path, (_, blob))| {
+                    !committed_with(rel_path, *blob) || committed_ignores(rel_path)
+                })
+            })
+            || refused.is_some_and(|blobs| {
+                blobs.iter().any(|(rel_path, blob)| {
+                    !committed_with(rel_path, *blob) || committed_ignores(rel_path)
+                })
+            })
+            || demanded_claimable
+                .iter()
+                .any(|rel_path| !base_blob_by_path.contains_key(rel_path))
+            || unclaimed.iter().any(|(rel_path, _, _)| {
+                !demanded_claimable.contains(*rel_path) && claim_demanded(rel_path)
+            })
     }
 
     /// What moved between this comparison's head and itself: nothing.
@@ -1684,6 +2152,90 @@ impl ChangedFacts {
     /// How many paths changed, over every language.
     pub fn changed_path_count(&self) -> usize {
         self.delta.changed_path_count()
+    }
+}
+
+/// Whether the committed tree's `.bifrostignore` rules are the head's.
+///
+/// A committed-tree comparison asks the head whether a committed path is
+/// ignored, so it classifies the committed tree with the head's rules. That
+/// is the committed tree's own answer only when both trees hold the same
+/// rules: an uncommitted or nested `.bifrostignore` that hides a committed
+/// path would otherwise drop it from the difference, in any language
+/// (#14737). The committed rules are compiled from the committed blobs by the
+/// same matcher that compiles the head's, as a revision image's are, and the
+/// two rule digests are compared. Any read failure is a mismatch. The
+/// committed matcher is returned when the rules agree, so the comparison can
+/// ask the committed tree's own rules about a path.
+fn committed_ignore_rules_match(
+    head: &WorkspaceAnalyzer,
+    root: &Path,
+    base_blobs: &[(Box<str>, Oid)],
+    base_blob_by_path: &HashMap<Box<str>, Oid>,
+    base_source: &dyn Fn(Oid) -> Option<String>,
+) -> Option<brokk_bifrost_core::analyzer::project::BifrostIgnoreMatcher> {
+    let project = head.analyzer().project();
+    let head_rules = match project.ignore_rules_digest() {
+        Ok(digest) => digest,
+        Err(error) => {
+            head.analyzer()
+                .record_query_failure(std::io::Error::other(error).into());
+            return None;
+        }
+    };
+    // The rules digest names only directories that hold rules, so the
+    // committed rule files alone compile the committed tree's digest; a tree
+    // without one costs this scan of the listing and nothing else.
+    let committed_files = base_blobs
+        .iter()
+        .filter(|(rel_path, _)| {
+            Path::new(rel_path.as_ref()).file_name()
+                == Some(std::ffi::OsStr::new(
+                    brokk_bifrost_core::analyzer::project::BIFROST_IGNORE_FILE_NAME,
+                ))
+        })
+        .map(|(rel_path, _)| {
+            ProjectFile::new(
+                root.to_path_buf(),
+                Path::new(rel_path.as_ref()).to_path_buf(),
+            )
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    let committed_rules = brokk_bifrost_core::analyzer::project::BifrostIgnoreMatcher::build_with(
+        root,
+        &committed_files,
+        |path| {
+            let rel_path = path
+                .strip_prefix(root)
+                .expect("ignore-file candidates are the project root joined with a relative path");
+            let rel_path = crate::path_utils::rel_path_string(&ProjectFile::new(
+                root.to_path_buf(),
+                rel_path.to_path_buf(),
+            ));
+            match base_blob_by_path.get(rel_path.as_str()) {
+                Some(blob) => base_source(*blob).map(Some).ok_or_else(|| {
+                    std::io::Error::other(format!("committed ignore file {rel_path} is unreadable"))
+                }),
+                None => Ok(None),
+            }
+        },
+    );
+    match committed_rules {
+        // A claim derivation filtered its adoption with the rules it read
+        // then, which need not be the project's current ones.
+        Ok(rules) => (rules.rules_digest() == head_rules
+            && head
+                .analyzer()
+                .workspace_fact_indexes()
+                .into_iter()
+                .filter_map(|index| index.claim_ignore_rules_digest())
+                .all(|digest| digest == rules.rules_digest()))
+        .then_some(rules),
+        Err(error) => {
+            head.analyzer()
+                .record_query_failure(std::io::Error::other(error).into());
+            None
+        }
     }
 }
 
@@ -1922,21 +2474,125 @@ impl SummaryAnswers for NoSummaryAnswers {
 /// one registry per (domain, analyzer), charged to that analyzer's owner.
 pub type OwnedLookupMemo = brokk_bifrost_core::domain_memo::DomainMemoRegistry;
 
+/// A replay's content answer and the independent admission of its evidence.
+/// Only a successful probe may report a genuine absence. In particular, a
+/// failed probe is never the cold-summary `Answer(None)` result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookupReplayAnswer {
+    Answer(Option<StableDigest>),
+    Unavailable,
+}
+
+// Distinct proof questions share identity encoding but cannot share admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LookupReplayRoute {
+    Generic,
+    Outgoing,
+}
+
 /// Replayed lookup answers, keyed by the question and its replay limits.
 ///
 /// Verification asks the same question once per unit that recorded it, and a
 /// policy with many units asks it many times. The memo is the caller's, not a
 /// global cache, so its lifetime is exactly one head evaluation and no answer
 /// outlives the workspace it was computed against.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct OutgoingCoverageKey {
+    question: LookupQuestion,
+    limits: LookupReplayLimits,
+}
+
+impl OutgoingCoverageKey {
+    fn new(question: LookupQuestion, limits: LookupReplayLimits) -> Self {
+        Self { question, limits }
+    }
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for OutgoingCoverageKey {
+    fn retained_bytes(&self) -> usize {
+        let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::allocated();
+        brokk_bifrost_store_api::cache_budget::retained_lookup_question(&mut heap, &self.question);
+        // `limits` is Copy (inline scalars only), covered by `size_of::<Self>()`.
+        std::mem::size_of::<Self>().saturating_add(heap.bytes())
+    }
+}
+
+#[derive(Debug)]
+struct OutgoingCoverageEntry {
+    identity: StableDigest,
+    coverage: crate::analyzer::query_content::CauseCoverage,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for OutgoingCoverageEntry {
+    fn retained_bytes(&self) -> usize {
+        (std::mem::size_of::<Self>()
+            - std::mem::size_of::<crate::analyzer::query_content::CauseCoverage>())
+        .saturating_add(self.coverage.retained_bytes())
+    }
+}
+
+#[derive(Default)]
 pub struct LookupMemo {
     drop_inventory: Option<OwnedLookupMemo>,
-    answers:
-        HashMap<(LookupKind, LookupQuestion, Option<LookupReplayLimits>), Option<StableDigest>>,
+    answers: HashMap<
+        (
+            LookupReplayRoute,
+            LookupKind,
+            LookupQuestion,
+            Option<LookupReplayLimits>,
+        ),
+        LookupReplayAnswer,
+    >,
+    /// Paid answers and live witnesses for successful outgoing lookups. A
+    /// cached byte verdict does not authorize reuse after its JVM registration
+    /// changes, and region eviction drops the digest and its witnesses together.
+    outgoing_coverage_region: Option<
+        brokk_bifrost_core::retention_budget::BudgetRegion<
+            OutgoingCoverageKey,
+            OutgoingCoverageEntry,
+        >,
+    >,
+    lookups_replayed: usize,
+    max_replays: Option<usize>,
+    replay_budget_exceeded: bool,
     replay_elapsed: Duration,
     selection_request:
         Option<std::sync::Arc<brokk_bifrost_core::analyzer::outer_request::OuterRequest>>,
     raw_blobs: HashMap<(Language, Box<str>), Result<Option<Oid>, ()>>,
+    /// Content-gap acquisitions already verified in this pass; callers that
+    /// share a fill share one verdict instead of re-hashing per caller.
+    verified_inputs: crate::analyzer::query_content::VerifiedInputs,
+}
+
+impl std::fmt::Debug for LookupMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LookupMemo")
+            .field("drop_inventory", &self.drop_inventory)
+            .field("answers", &self.answers)
+            .field(
+                "outgoing_coverage_region",
+                &self
+                    .outgoing_coverage_region
+                    .as_ref()
+                    .map(|region| (region.name(), region.namespace(), region.stats())),
+            )
+            .field("lookups_replayed", &self.lookups_replayed)
+            .field("max_replays", &self.max_replays)
+            .field("replay_budget_exceeded", &self.replay_budget_exceeded)
+            .field("replay_elapsed", &self.replay_elapsed)
+            .field("selection_request", &self.selection_request)
+            .field("raw_blobs", &self.raw_blobs)
+            .field("verified_inputs", &self.verified_inputs)
+            .finish()
+    }
+}
+
+impl Drop for LookupMemo {
+    fn drop(&mut self) {
+        if let Some(region) = &self.outgoing_coverage_region {
+            region.invalidate_all();
+        }
+    }
 }
 
 impl LookupMemo {
@@ -1944,43 +2600,307 @@ impl LookupMemo {
         Self::default()
     }
 
-    fn external_selection_answer(
+    /// Create a memo that refuses any replay miss once `max_replays` replays
+    /// have already been executed, so mid-unit cache evictions or refused
+    /// admissions cannot push a verification pass past its replay budget.
+    pub fn with_max_replays(max_replays: usize) -> Self {
+        let mut memo = Self::default();
+        memo.max_replays = Some(max_replays);
+        memo
+    }
+
+    /// Whether a replay miss was refused because `max_replays` was already
+    /// reached.
+    pub fn replay_budget_exceeded(&self) -> bool {
+        self.replay_budget_exceeded
+    }
+
+    fn try_record_lookup_replay(&mut self, kind: LookupKind) -> bool {
+        if self
+            .max_replays
+            .is_some_and(|limit| self.lookups_replayed >= limit)
+        {
+            self.replay_budget_exceeded = true;
+            return false;
+        }
+        self.lookups_replayed += 1;
+        count_lookup_replay(kind);
+        true
+    }
+
+    fn external_selection_answer<'a>(
         &mut self,
-        authorities: &[&dyn brokk_bifrost_core::analyzer::external_selection::ExternalSelectionAuthority],
+        analyzer: &dyn crate::analyzer::IAnalyzer,
+        authorities: impl FnOnce() -> Vec<
+            &'a dyn brokk_bifrost_core::analyzer::external_selection::ExternalSelectionAuthority,
+        >,
         question: &LookupQuestion,
         cancellation: &CancellationToken,
-    ) -> Option<StableDigest> {
+    ) -> LookupReplayAnswer {
         use brokk_bifrost_core::analyzer::external_selection::SelectionRetry;
         use brokk_bifrost_core::analyzer::outer_request::OuterRequest;
-        let key = (LookupKind::ExternalSelection, question.clone(), None);
+        let key = (
+            LookupReplayRoute::Generic,
+            LookupKind::ExternalSelection,
+            question.clone(),
+            None,
+        );
         if let Some(answer) = self.answers.get(&key) {
             return *answer;
         }
-        count_lookup_replay(LookupKind::ExternalSelection);
-        let request = self.selection_request.get_or_insert_with(OuterRequest::new);
-        let answer = if let LookupQuestion::ExternalSelection { question_digest } = question {
-            authorities
-                .iter()
-                .find_map(|authority| {
-                    authority
-                        .questions()
-                        .into_iter()
-                        .find(|q| q.digest == *question_digest)
-                        .map(|q| {
-                            authority.answer(request, &q, &SelectionRetry::default(), cancellation)
-                        })
-                })
-                .and_then(Result::ok)
-                .filter(|a| a.replayable())
-                .map(|a| StableDigest::from_array(a.answer_digest))
-        } else {
-            None
-        };
-        if cancellation.is_cancelled() {
-            return None;
+        if !self.try_record_lookup_replay(LookupKind::ExternalSelection) {
+            return LookupReplayAnswer::Unavailable;
         }
-        self.answers.insert(key, answer);
+        let ((answer, cancelled), admissible) = with_quiet_read_verification(analyzer, || {
+            let request = self.selection_request.get_or_insert_with(OuterRequest::new);
+            let authorities = authorities();
+            let answer = if let LookupQuestion::ExternalSelection { question_digest } = question {
+                authorities
+                    .iter()
+                    .find_map(|authority| {
+                        authority
+                            .questions()
+                            .into_iter()
+                            .find(|q| q.digest == *question_digest)
+                            .map(|q| {
+                                authority.answer(
+                                    request,
+                                    &q,
+                                    &SelectionRetry::default(),
+                                    cancellation,
+                                )
+                            })
+                    })
+                    .and_then(Result::ok)
+                    .filter(|a| a.replayable())
+                    .map(|a| StableDigest::from_array(a.answer_digest))
+            } else {
+                None
+            };
+            (answer, cancellation.is_cancelled())
+        });
+        let answer = if admissible && !cancelled {
+            LookupReplayAnswer::Answer(answer)
+        } else {
+            LookupReplayAnswer::Unavailable
+        };
+        // A cancelled external selection has always been retryable in this memo.
+        if !cancelled {
+            self.answers.insert(key, answer);
+        }
         answer
+    }
+
+    fn derivation_answer(
+        &mut self,
+        head: &WorkspaceAnalyzer,
+        kind: LookupKind,
+        question: &LookupQuestion,
+        limits: LookupReplayLimits,
+    ) -> LookupReplayAnswer {
+        let key = (
+            LookupReplayRoute::Generic,
+            kind,
+            question.clone(),
+            Some(limits),
+        );
+        if let Some(answer) = self.answers.get(&key) {
+            return *answer;
+        }
+        if !self.try_record_lookup_replay(kind) {
+            return LookupReplayAnswer::Unavailable;
+        }
+        let started = Instant::now();
+        let (answer, admissible) =
+            with_quiet_read_verification(head.analyzer(), || match (kind, question) {
+                (LookupKind::Derivation(kind), LookupQuestion::Derivation(question)) => {
+                    use crate::analyzer::derivation_host::{ReplayResult, VerifiedReplay};
+                    match head.replay_derivation_for_verification(kind, question) {
+                        VerifiedReplay::Answer(ReplayResult::Identity(identity)) => {
+                            LookupReplayAnswer::Answer(Some(identity.0))
+                        }
+                        VerifiedReplay::Answer(ReplayResult::Missing(_)) => {
+                            LookupReplayAnswer::Answer(None)
+                        }
+                        VerifiedReplay::Inadmissible => LookupReplayAnswer::Unavailable,
+                    }
+                }
+                _ => LookupReplayAnswer::Answer(None),
+            });
+        self.replay_elapsed += started.elapsed();
+        let answer = if admissible {
+            answer
+        } else {
+            LookupReplayAnswer::Unavailable
+        };
+        // A clean missing recipe/answer remains retryable; failed evidence can
+        // never become an admitted success merely by hitting the memo.
+        if !matches!(answer, LookupReplayAnswer::Answer(None)) {
+            self.answers.insert(key, answer);
+        }
+        answer
+    }
+
+    fn callees_answer(
+        &mut self,
+        head: &WorkspaceAnalyzer,
+        question: &LookupQuestion,
+        limits: LookupReplayLimits,
+    ) -> LookupReplayAnswer {
+        let key = (
+            LookupReplayRoute::Outgoing,
+            LookupKind::Callees,
+            question.clone(),
+            Some(limits),
+        );
+        if let Some(answer) = self.answers.get(&key) {
+            debug_assert_eq!(*answer, LookupReplayAnswer::Unavailable);
+            return *answer;
+        }
+        let coverage_key = OutgoingCoverageKey::new(question.clone(), limits);
+        if let Some(retained) = self
+            .outgoing_coverage_region
+            .as_ref()
+            .and_then(|region| region.get(&coverage_key))
+        {
+            // A complete outgoing answer carries no completion witnesses, so its
+            // currentness check reads nothing. The enclosing verification scope
+            // already checks head registration and cancellation; opening a
+            // nested quiet registration here would only repeat that work for an
+            // empty check on every shared hit.
+            if retained.coverage.owners().next().is_none() {
+                return LookupReplayAnswer::Answer(Some(retained.identity));
+            }
+            let (current, admissible) = with_quiet_read_verification(head.analyzer(), || {
+                retained
+                    .coverage
+                    .inputs_current(head.analyzer(), &mut self.verified_inputs)
+            });
+            if current && admissible {
+                return LookupReplayAnswer::Answer(Some(retained.identity));
+            }
+            // The stale witness can never validate again after its registration
+            // is replaced or invalidated; drop it from the region so the next
+            // lookup in this pass recomputes and can cache a fresh acquisition.
+            drop(retained);
+            if let Some(region) = &self.outgoing_coverage_region {
+                region.invalidate(&coverage_key);
+            }
+            return LookupReplayAnswer::Unavailable;
+        }
+        if !self.try_record_lookup_replay(LookupKind::Callees) {
+            return LookupReplayAnswer::Unavailable;
+        }
+        let started = Instant::now();
+        let verified_inputs = &mut self.verified_inputs;
+        let mut coverage = None;
+        let (answer, admissible) = with_quiet_read_verification(head.analyzer(), || {
+            // Acquisition, declaration lookup and guard teardown stay strict;
+            // only the outgoing owner may certify its own typed completion.
+            let scope = AnalyzerQueryScope::new(head.analyzer());
+            let Some(caller) = replayed_declaration(head.analyzer(), question) else {
+                return LookupReplayAnswer::Answer(None);
+            };
+            match CallRelationService::verify_outgoing_answer(
+                head.analyzer(),
+                scope.token(),
+                &caller,
+                limits.call_relations,
+                None,
+                verified_inputs,
+            ) {
+                crate::analyzer::usages::call_relations::OutgoingReplay::Identity(
+                    identity,
+                    witnesses,
+                ) => {
+                    coverage = Some((identity, witnesses));
+                    LookupReplayAnswer::Answer(Some(identity))
+                }
+                crate::analyzer::usages::call_relations::OutgoingReplay::Unavailable => {
+                    LookupReplayAnswer::Unavailable
+                }
+            }
+        });
+        self.replay_elapsed += started.elapsed();
+        let answer = if admissible {
+            answer
+        } else {
+            LookupReplayAnswer::Unavailable
+        };
+        match answer {
+            LookupReplayAnswer::Answer(None) => {}
+            LookupReplayAnswer::Answer(Some(_)) => {
+                let (identity, coverage) =
+                    coverage.expect("admissible outgoing identity carries its coverage");
+                if let Some(store) = head.store() {
+                    let region = self.outgoing_coverage_region.get_or_insert_with(|| {
+                        store
+                            .retention_budget()
+                            .region("lookup-outgoing-coverage", None)
+                    });
+                    match region.insert(coverage_key, OutgoingCoverageEntry { identity, coverage })
+                    {
+                        // Drop the caller handle immediately so the region owns
+                        // the sole reference and eviction frees the charge and
+                        // witnesses together.
+                        brokk_bifrost_core::retention_budget::BudgetedValue::Retained(retained) => {
+                            drop(retained);
+                        }
+                        // Budget refusal means this outgoing answer is not
+                        // retained: return the answer for this lookup without
+                        // keeping uncharged coverage in the memo, so a later
+                        // lookup recomputes.
+                        brokk_bifrost_core::retention_budget::BudgetedValue::RequestOwned {
+                            value,
+                            cause: _,
+                        } => drop(value),
+                    }
+                }
+            }
+            LookupReplayAnswer::Unavailable => {
+                if let Some(region) = &self.outgoing_coverage_region {
+                    region.invalidate(&coverage_key);
+                }
+                self.answers.insert(key, answer);
+            }
+        }
+        answer
+    }
+
+    /// Exercise the dedicated owner alongside the generic strict reader in
+    /// real language integration regressions.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn outgoing_answer_for_test(
+        &mut self,
+        head: &WorkspaceAnalyzer,
+        question: &LookupQuestion,
+        limits: LookupReplayLimits,
+    ) -> LookupReplayAnswer {
+        self.callees_answer(head, question, limits)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn evict_outgoing_coverage_for_test(&self) {
+        if let Some(region) = &self.outgoing_coverage_region {
+            region.evict_all_for_test();
+        }
+    }
+
+    /// Test-only: drive one captured receipt's coverage currentness through
+    /// this pass's VerifiedInputs.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn receipt_inputs_current_for_test(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        receipt: &crate::analyzer::i_analyzer::QueryReadReceipt,
+    ) -> bool {
+        receipt
+            .completion()
+            .coverage
+            .inputs_current(analyzer, &mut self.verified_inputs)
     }
 
     /// The head's blob at one recorded path, read at most once per head
@@ -2005,13 +2925,25 @@ impl LookupMemo {
             })
     }
 
-    /// How many distinct question-and-limit combinations this memo has answered.
+    /// Resident entries currently held across the answer map and the bounded
+    /// outgoing-coverage region. Use [`Self::lookups_replayed`] for replay work
+    /// accounting and budgets, which must remain monotonic under eviction.
     pub fn len(&self) -> usize {
         self.answers.len()
+            + self
+                .outgoing_coverage_region
+                .as_ref()
+                .map_or(0, |region| region.stats().entries)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.answers.is_empty()
+        self.len() == 0
+    }
+
+    /// Monotonic count of lookup replays executed by this memo, independent of
+    /// whether the resulting entry fit in or remained resident in any cache.
+    pub fn lookups_replayed(&self) -> usize {
+        self.lookups_replayed
     }
 
     /// Time spent executing distinct lookup replays against the workspace.
@@ -2027,7 +2959,7 @@ impl LookupMemo {
         question: &LookupQuestion,
         limits: LookupReplayLimits,
         summaries: &dyn SummaryAnswers,
-    ) -> Option<StableDigest> {
+    ) -> LookupReplayAnswer {
         let read_ledger_attached = crate::analyzer::read_attribution_records_reads(|| {
             head.analyzer().read_ledger_attached()
         });
@@ -2038,10 +2970,74 @@ impl LookupMemo {
             !read_ledger_attached,
             "lookup verification is outside product captures"
         );
-        if let Some(answer) = self.answers.get(&(kind, question.clone(), Some(limits))) {
+        self.answer_for_verification(head, kind, question, limits, summaries)
+    }
+
+    // Rust declaration placement reads check already-materialized SQLite
+    // topology metadata rather than opening or parsing source files. Verify
+    // them directly and cache per question without charging the file-opening
+    // `max_replays` (`max_scanned_files`) budget, so verifying cached per-file
+    // or declaration-index units cannot widen spuriously.
+    fn rust_declaration_placement_answer(
+        &mut self,
+        head: &WorkspaceAnalyzer,
+        question: &LookupQuestion,
+        limits: LookupReplayLimits,
+        summaries: &dyn SummaryAnswers,
+    ) -> LookupReplayAnswer {
+        let key = (
+            LookupReplayRoute::Generic,
+            LookupKind::RustDeclarationPlacements,
+            question.clone(),
+            Some(limits),
+        );
+        if let Some(answer) = self.answers.get(&key) {
             return *answer;
         }
-        count_lookup_replay(kind);
+        count_lookup_replay(LookupKind::RustDeclarationPlacements);
+        let started = Instant::now();
+        let (answer, admissible) = with_quiet_read_verification(head.analyzer(), || {
+            replay_lookup(
+                head,
+                LookupKind::RustDeclarationPlacements,
+                question,
+                limits,
+                summaries,
+            )
+        });
+        self.replay_elapsed += started.elapsed();
+        let answer = if admissible {
+            LookupReplayAnswer::Answer(answer)
+        } else {
+            LookupReplayAnswer::Unavailable
+        };
+        if !matches!(answer, LookupReplayAnswer::Unavailable) {
+            self.answers.insert(key, answer);
+        }
+        answer
+    }
+
+    // The public entry checks product captures. Actual verification already
+    // owns an isolated provisional ledger and uses the same computation here.
+    fn answer_for_verification(
+        &mut self,
+        head: &WorkspaceAnalyzer,
+        kind: LookupKind,
+        question: &LookupQuestion,
+        limits: LookupReplayLimits,
+        summaries: &dyn SummaryAnswers,
+    ) -> LookupReplayAnswer {
+        if let Some(answer) = self.answers.get(&(
+            LookupReplayRoute::Generic,
+            kind,
+            question.clone(),
+            Some(limits),
+        )) {
+            return *answer;
+        }
+        if !self.try_record_lookup_replay(kind) {
+            return LookupReplayAnswer::Unavailable;
+        }
         let started = Instant::now();
         if kind == LookupKind::WorkspaceFact
             && let LookupQuestion::WorkspaceFact {
@@ -2052,9 +3048,10 @@ impl LookupMemo {
                 subject: FactSubject::Whole,
             } = question
         {
-            let pair =
+            let (pair, admissible) = with_quiet_read_verification(head.analyzer(), || {
                 super::workspace_authority::workspace_file_set_answers(head.analyzer().project())
-                    .ok();
+                    .ok()
+            });
             for (family, answer) in [
                 (
                     WorkspaceFactFamily::WorkspaceFileListing,
@@ -2067,6 +3064,7 @@ impl LookupMemo {
             ] {
                 self.answers.insert(
                     (
+                        LookupReplayRoute::Generic,
                         kind,
                         LookupQuestion::WorkspaceFact {
                             family,
@@ -2075,45 +3073,68 @@ impl LookupMemo {
                         },
                         Some(limits),
                     ),
-                    answer,
+                    if admissible {
+                        LookupReplayAnswer::Answer(answer)
+                    } else {
+                        LookupReplayAnswer::Unavailable
+                    },
                 );
             }
             self.replay_elapsed += started.elapsed();
-            return self.answers[&(kind, question.clone(), Some(limits))];
+            return self.answers[&(
+                LookupReplayRoute::Generic,
+                kind,
+                question.clone(),
+                Some(limits),
+            )];
         }
-        let answer = if matches!(
-            kind,
-            LookupKind::RustDropInventory | LookupKind::RustDropSubject
-        ) {
-            crate::analyzer::languages::language_support_for_hook(
-                Language::Rust,
-                "replay_owned_lookup",
-            )
-            .and_then(|support| {
-                // The head's own owner pays for the inventories it keeps.
-                if self.drop_inventory.is_none() {
-                    self.drop_inventory = head
-                        .store()
-                        .map(|store| OwnedLookupMemo::new(store.retention_budget()));
-                }
-                let memo = self.drop_inventory.as_ref()?;
-                support.replay_owned_lookup(
-                    head,
-                    kind,
-                    question,
-                    limits.semantic.nested_entries,
-                    memo,
+        let (answer, admissible) = with_quiet_read_verification(head.analyzer(), || {
+            if matches!(
+                kind,
+                LookupKind::RustDropInventory | LookupKind::RustDropSubject
+            ) {
+                crate::analyzer::languages::language_support_for_hook(
+                    Language::Rust,
+                    "replay_owned_lookup",
                 )
-            })
+                .and_then(|support| {
+                    // The head's own owner pays for the inventories it keeps.
+                    if self.drop_inventory.is_none() {
+                        self.drop_inventory = head
+                            .store()
+                            .map(|store| OwnedLookupMemo::new(store.retention_budget()));
+                    }
+                    let memo = self.drop_inventory.as_ref()?;
+                    support.replay_owned_lookup(
+                        head,
+                        kind,
+                        question,
+                        limits.semantic.nested_entries,
+                        memo,
+                    )
+                })
+            } else {
+                replay_lookup(head, kind, question, limits, summaries)
+            }
+        });
+        let answer = if admissible {
+            LookupReplayAnswer::Answer(answer)
         } else {
-            replay_lookup(head, kind, question, limits, summaries)
+            LookupReplayAnswer::Unavailable
         };
         self.replay_elapsed += started.elapsed();
         // Usages returns None for a refused coverage certificate as well as
         // a missing declaration. A refused query never becomes a memo fill.
-        if kind != LookupKind::Usages || answer.is_some() {
-            self.answers
-                .insert((kind, question.clone(), Some(limits)), answer);
+        if kind != LookupKind::Usages || matches!(answer, LookupReplayAnswer::Answer(Some(_))) {
+            self.answers.insert(
+                (
+                    LookupReplayRoute::Generic,
+                    kind,
+                    question.clone(),
+                    Some(limits),
+                ),
+                answer,
+            );
         }
         answer
     }
@@ -2208,6 +3229,23 @@ pub fn replay_lookup(
     let scope = AnalyzerQueryScope::new(analyzer);
     let token = scope.token();
     match kind {
+        LookupKind::RustDeclarationPlacements => {
+            let index = analyzer
+                .workspace_fact_indexes()
+                .into_iter()
+                .find(|index| index.fact_index_language() == Language::Rust)?;
+            match question {
+                LookupQuestion::File { rel_path } => {
+                    let file = analyzed_file(analyzer, rel_path)?;
+                    index.rust_declaration_placement_digest(&file)
+                }
+                LookupQuestion::Name {
+                    language: Some(Language::Rust),
+                    name,
+                } => index.rust_named_declaration_placement_digest(name),
+                _ => None,
+            }
+        }
         LookupKind::SelectedReceiverProof => {
             let LookupQuestion::SelectedReceiverProof(question) = question else {
                 debug_assert!(false, "a selected receiver proof needs its typed question");
@@ -2270,7 +3308,7 @@ pub fn replay_lookup(
         LookupKind::RustMacroInvocations => {
             let analyzer = head.analyzer();
             let store = head.store()?;
-            let snapshots = analyzer.selected_workspace_snapshots_for_reads()?;
+            let snapshots = analyzer.request_workspace_snapshots_for_reads()?;
             let cancellation = analyzer.active_query_cancellation().unwrap_or_default();
             store
                 .rust_macro_invocations_answer(snapshots.as_ref(), question, &cancellation)
@@ -2402,18 +3440,37 @@ pub fn replay_lookup(
             Some(match language {
                 Some(language) => {
                     let indexes = analyzer.workspace_fact_indexes();
-                    let index = indexes
+                    match indexes
                         .into_iter()
-                        .find(|index| index.fact_index_language() == *language)?;
-                    match kind {
-                        LookupKind::Definitions => index.definition_answer_digest(name),
-                        LookupKind::IdentifierCandidates => {
-                            index.identifier_candidate_answer_digest(name)
+                        .find(|index| index.fact_index_language() == *language)
+                    {
+                        Some(index) => match kind {
+                            // Replay scoped definition reads through the same
+                            // delegate projection that `get_definitions_for_languages`
+                            // recorded (for example, C++ relational declarations
+                            // such as macro-composed fields that are not persisted
+                            // on the inner fact index).
+                            LookupKind::Definitions => {
+                                crate::analyzer::read_ledger::declaration_set_digest(
+                                    &analyzer.get_definitions_for_languages(&[*language], name),
+                                )
+                            }
+                            LookupKind::IdentifierCandidates => {
+                                index.identifier_candidate_answer_digest(name)
+                            }
+                            LookupKind::ShortNameCandidates => {
+                                index.short_name_candidate_answer_digest(name)
+                            }
+                            _ => unreachable!("the match admits only name lookup kinds"),
+                        },
+                        // A workspace with no delegate for `language` answers
+                        // any name lookup in that language with an empty set;
+                        // if a later revision adds that language, its delegate
+                        // and fact index appear and re-evaluate the digest.
+                        None if !analyzer.languages().contains(language) => {
+                            crate::analyzer::read_ledger::declaration_set_digest(&[])
                         }
-                        LookupKind::ShortNameCandidates => {
-                            index.short_name_candidate_answer_digest(name)
-                        }
-                        _ => unreachable!("the match admits only name lookup kinds"),
+                        None => return None,
                     }
                 }
                 None => match kind {
@@ -2479,14 +3536,16 @@ pub fn replay_lookup(
         }
         LookupKind::Callees => {
             let unit = replayed_declaration(analyzer, question)?;
-            let result = CallRelationService::outgoing_bounded(
-                analyzer,
-                token,
-                &unit,
-                limits.call_relations,
-                None,
-            );
-            Some(crate::analyzer::usages::call_relations::call_relation_answer_digest(&result))
+            Some(
+                CallRelationService::outgoing_with_identity(
+                    analyzer,
+                    token,
+                    &unit,
+                    limits.call_relations,
+                    None,
+                )
+                .1,
+            )
         }
         LookupKind::Usages => {
             let unit = replayed_declaration(analyzer, question)?;
@@ -2586,6 +3645,13 @@ fn answer_workspace_fact(
 ) -> Option<StableDigest> {
     let analyzer = head.analyzer();
     match family {
+        WorkspaceFactFamily::SelectedSourceMembership => {
+            let FactSubject::File { rel_path } = subject else {
+                return None;
+            };
+            super::languages::selected_source_membership_support(language)?
+                .replay(analyzer, rel_path)
+        }
         WorkspaceFactFamily::SelectedDependencyEvidence => {
             // Overlay evidence has a lease UUID, not a reusable content identity.
             if !matches!(subject, FactSubject::Whole)
@@ -2593,7 +3659,7 @@ fn answer_workspace_fact(
             {
                 return None;
             }
-            let snapshots = analyzer.selected_workspace_snapshots_for_reads()?;
+            let snapshots = analyzer.request_workspace_snapshots_for_reads()?;
             head.store()?
                 .selected_dependency_evidence_digest(
                     &snapshots,
@@ -2668,6 +3734,23 @@ fn answer_workspace_fact(
                 ),
                 _ => None,
             }
+        }
+        WorkspaceFactFamily::RustMemberAncestorPlacement => {
+            if language != Language::Rust {
+                return None;
+            }
+            let (owner, identifier) = match subject {
+                FactSubject::NamedMember { owner, member } => {
+                    (owner.as_ref(), Some(member.as_ref()))
+                }
+                FactSubject::Named { name } => (name.as_ref(), None),
+                _ => return None,
+            };
+            analyzer
+                .workspace_fact_indexes()
+                .into_iter()
+                .find(|index| index.fact_index_language() == language)?
+                .rust_member_ancestor_placement_digest(owner, identifier)
         }
         WorkspaceFactFamily::PathSyntheticModules => {
             let index = analyzer
@@ -3161,8 +4244,8 @@ pub struct HeadInputs {
 /// Whether a recorded read set still holds on the head workspace.
 ///
 /// `Changed` names the key that failed as well as the reason, because a reason
-/// alone cannot be acted on: the whole point of recording reads at funnel
-/// granularity is that a verdict says which input moved.
+/// alone cannot be acted on: the verdict identifies which input changed or
+/// could not be verified.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReadVerdict {
     Unchanged,
@@ -3172,7 +4255,7 @@ pub enum ReadVerdict {
     Changed(Box<ChangedRead>),
 }
 
-/// Which recorded read no longer holds, and why.
+/// Which recorded read changed or could not be verified, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChangedRead {
     pub reason: InvalidationReason,
@@ -3184,7 +4267,7 @@ impl ReadVerdict {
         matches!(self, Self::Unchanged)
     }
 
-    /// The read that moved, when one did.
+    /// The read that changed or could not be verified, when any did.
     pub fn changed(&self) -> Option<&ChangedRead> {
         match self {
             Self::Unchanged => None,
@@ -3257,20 +4340,66 @@ pub fn verify_read_set_for_artifact(
     summaries: &dyn SummaryAnswers,
     memo: &mut LookupMemo,
 ) -> ReadVerdict {
-    for key in keys {
-        match verify_read_key(
-            artifact, head, changed, inputs, key, limits, summaries, memo,
-        ) {
-            KeyVerdict::Unchanged => {}
-            KeyVerdict::Changed(reason) | KeyVerdict::MissingEvidence(reason) => {
-                return ReadVerdict::Changed(Box::new(ChangedRead {
-                    reason,
-                    key: key.clone(),
-                }));
+    // Isolate the entire verification pass, including fingerprint-only keys.
+    // Query setup observes stored head failures and live cancellation without
+    // attributing either probe-local evidence to the caller's computation.
+    let (verdict, admissible) = with_quiet_read_verification(head.analyzer(), || {
+        for key in keys {
+            // Stop at the first key started after cancellation; the token is
+            // sampled inside the quiet scope, so only probe-local evidence
+            // observes it. `None` reports the stop to the code below.
+            if head
+                .analyzer()
+                .active_query_cancellation()
+                .is_some_and(|token| token.is_cancelled())
+            {
+                return None;
+            }
+            match verify_read_key(
+                artifact, head, changed, inputs, key, limits, summaries, memo,
+            ) {
+                KeyVerdict::Unchanged => {}
+                KeyVerdict::Changed(reason) | KeyVerdict::MissingEvidence(reason) => {
+                    return Some(ReadVerdict::Changed(Box::new(ChangedRead {
+                        reason,
+                        key: key.clone(),
+                    })));
+                }
             }
         }
+        Some(ReadVerdict::Unchanged)
+    });
+    let stopped = verdict.is_none();
+    let verdict = verdict.unwrap_or(ReadVerdict::Unchanged);
+    // Missing reverse-dependency or content-identity evidence already refuses
+    // more widely than an unavailable verification: it tells policy reuse to
+    // give up slicing and evaluate the whole policy. Keep it even when the
+    // scope is inadmissible.
+    if let ReadVerdict::Changed(changed) = &verdict
+        && matches!(
+            changed.reason,
+            InvalidationReason::ReverseDependencyEvidenceMissing { .. }
+                | InvalidationReason::ContentIdentityEvidenceMissing { .. }
+        )
+    {
+        return verdict;
     }
-    ReadVerdict::Unchanged
+    if stopped || !admissible {
+        let key = match &verdict {
+            ReadVerdict::Changed(changed) => Some(&changed.key),
+            ReadVerdict::Unchanged => keys.last(),
+        };
+        if let Some(key) = key {
+            return ReadVerdict::Changed(Box::new(ChangedRead {
+                reason: InvalidationReason::VerificationUnavailable {
+                    artifact,
+                    dependency: key.canonical_digest(),
+                },
+                key: key.clone(),
+            }));
+        }
+    }
+    verdict
 }
 
 /// How the head relates to the base tree a recorded selection read describes.
@@ -3477,6 +4606,8 @@ pub fn verify_selection_reads(
 pub enum KeyVerdict {
     Unchanged,
     Changed(InvalidationReason),
+    /// This input could not be proved. The reason distinguishes an optional
+    /// refused replay from missing evidence that requires global recomputation.
     MissingEvidence(InvalidationReason),
 }
 
@@ -3556,17 +4687,28 @@ pub fn verify_read_key(
             digest,
         } => {
             let answer = memo.external_selection_answer(
-                &head.analyzer().external_selection_authorities(),
+                head.analyzer(),
+                || head.analyzer().external_selection_authorities(),
                 question,
                 &head
                     .analyzer()
                     .active_query_cancellation()
                     .unwrap_or_default(),
             );
-            (answer != Some(*digest)).then(|| InvalidationReason::DependencyChanged {
-                artifact,
-                dependency: key.canonical_digest(),
-            })
+            match answer {
+                LookupReplayAnswer::Unavailable => {
+                    Some(InvalidationReason::VerificationUnavailable {
+                        artifact,
+                        dependency: key.canonical_digest(),
+                    })
+                }
+                LookupReplayAnswer::Answer(answer) => {
+                    (answer != Some(*digest)).then(|| InvalidationReason::DependencyChanged {
+                        artifact,
+                        dependency: key.canonical_digest(),
+                    })
+                }
+            }
         }
         // A procedure-summary read is the one lookup whose absence is not
         // evidence of a change. A head that has not solved anything
@@ -3577,32 +4719,38 @@ pub fn verify_read_key(
         // dependency instead is the closure the recorder names beside the
         // summary: one `Artifact` key per member, verified by fingerprint
         // against what the head would derive from those files now. So an
-        // absent or unanswerable summary lookup holds, and only a head
-        // that does retain a summary under the recorded identity, with
-        // different content, reports a change.
+        // admissible cold summary absence holds. A failed probe never proves
+        // that absence; a retained admissible summary with different content
+        // reports a content change.
         ReadKey::Lookup {
             kind: LookupKind::ProcedureSummary,
             question,
             digest,
-        } => match memo.answer(
+        } => match memo.answer_for_verification(
             head,
             LookupKind::ProcedureSummary,
             question,
             limits,
             summaries,
         ) {
-            None => None,
-            Some(replayed) if replayed == crate::analyzer::read_ledger::absent_summary_digest() => {
+            LookupReplayAnswer::Unavailable => Some(InvalidationReason::VerificationUnavailable {
+                artifact,
+                dependency: key.canonical_digest(),
+            }),
+            LookupReplayAnswer::Answer(None) => None,
+            LookupReplayAnswer::Answer(Some(replayed))
+                if replayed == crate::analyzer::read_ledger::absent_summary_digest() =>
+            {
                 None
             }
-            Some(replayed) if replayed != *digest => {
+            LookupReplayAnswer::Answer(Some(replayed)) if replayed != *digest => {
                 Some(InvalidationReason::DependencyFingerprintChanged {
                     artifact,
                     before: *digest,
                     after: replayed,
                 })
             }
-            Some(_) => None,
+            LookupReplayAnswer::Answer(Some(_)) => None,
         },
         ReadKey::Lookup {
             kind,
@@ -3610,43 +4758,65 @@ pub fn verify_read_key(
             digest,
         } => match kind {
             LookupKind::Derivation(_) => {
-                // Bind derived replay answers to the same limits as every
-                // ordinary lookup, including any usage work reached inside it.
-                let answer = if let Some(Some(answer)) =
-                    memo.answers.get(&(*kind, question.clone(), Some(limits)))
-                {
-                    Some(*answer)
-                } else {
-                    count_lookup_replay(*kind);
-                    let started = Instant::now();
-                    let answer = match (kind, question) {
-                        (LookupKind::Derivation(kind), LookupQuestion::Derivation(question)) => {
-                            match head.replay_derivation(*kind, question) {
-                                crate::analyzer::derivation_host::ReplayResult::Identity(
-                                    identity,
-                                ) => Some(identity.0),
-                                crate::analyzer::derivation_host::ReplayResult::Missing(_) => None,
-                            }
-                        }
-                        _ => None,
-                    };
-                    memo.replay_elapsed += started.elapsed();
-                    if let Some(identity) = answer {
-                        memo.answers
-                            .insert((*kind, question.clone(), Some(limits)), Some(identity));
-                    }
-                    answer
-                };
+                let answer = memo.derivation_answer(head, *kind, question, limits);
                 match answer {
-                    Some(after) if after != *digest => {
+                    LookupReplayAnswer::Answer(Some(after)) if after != *digest => {
                         Some(InvalidationReason::DependencyFingerprintChanged {
                             artifact,
                             before: *digest,
                             after,
                         })
                     }
-                    Some(_) => None,
-                    None => Some(InvalidationReason::ReverseDependencyEvidenceMissing { artifact }),
+                    LookupReplayAnswer::Answer(Some(_)) => None,
+                    LookupReplayAnswer::Answer(None) => {
+                        Some(InvalidationReason::ReverseDependencyEvidenceMissing { artifact })
+                    }
+                    LookupReplayAnswer::Unavailable => {
+                        Some(InvalidationReason::VerificationUnavailable {
+                            artifact,
+                            dependency: key.canonical_digest(),
+                        })
+                    }
+                }
+            }
+            LookupKind::Callees => match memo.callees_answer(head, question, limits) {
+                LookupReplayAnswer::Answer(None) => {
+                    Some(InvalidationReason::ReverseDependencyEvidenceMissing { artifact })
+                }
+                LookupReplayAnswer::Unavailable => {
+                    Some(InvalidationReason::VerificationUnavailable {
+                        artifact,
+                        dependency: key.canonical_digest(),
+                    })
+                }
+                LookupReplayAnswer::Answer(Some(replayed)) if replayed != *digest => {
+                    Some(InvalidationReason::DependencyFingerprintChanged {
+                        artifact,
+                        before: *digest,
+                        after: replayed,
+                    })
+                }
+                LookupReplayAnswer::Answer(Some(_)) => None,
+            },
+            LookupKind::RustDeclarationPlacements => {
+                match memo.rust_declaration_placement_answer(head, question, limits, summaries) {
+                    LookupReplayAnswer::Answer(None) => {
+                        Some(InvalidationReason::ReverseDependencyEvidenceMissing { artifact })
+                    }
+                    LookupReplayAnswer::Unavailable => {
+                        Some(InvalidationReason::VerificationUnavailable {
+                            artifact,
+                            dependency: key.canonical_digest(),
+                        })
+                    }
+                    LookupReplayAnswer::Answer(Some(replayed)) if replayed != *digest => {
+                        Some(InvalidationReason::DependencyFingerprintChanged {
+                            artifact,
+                            before: *digest,
+                            after: replayed,
+                        })
+                    }
+                    LookupReplayAnswer::Answer(Some(_)) => None,
                 }
             }
             LookupKind::SelectedReceiverProof
@@ -3674,7 +4844,6 @@ pub fn verify_read_key(
             | LookupKind::DeclarationCandidates
             | LookupKind::SignatureMetadata
             | LookupKind::Callers
-            | LookupKind::Callees
             | LookupKind::Usages
             | LookupKind::ReferenceCandidates
             | LookupKind::Descendants
@@ -3684,16 +4853,24 @@ pub fn verify_read_key(
             | LookupKind::ArgumentClasses
             | LookupKind::ConditionalDispatch
             | LookupKind::WorkspaceFact => {
-                match memo.answer(head, *kind, question, limits, summaries) {
-                    None => Some(InvalidationReason::ReverseDependencyEvidenceMissing { artifact }),
-                    Some(replayed) if replayed != *digest => {
+                match memo.answer_for_verification(head, *kind, question, limits, summaries) {
+                    LookupReplayAnswer::Answer(None) => {
+                        Some(InvalidationReason::ReverseDependencyEvidenceMissing { artifact })
+                    }
+                    LookupReplayAnswer::Unavailable => {
+                        Some(InvalidationReason::VerificationUnavailable {
+                            artifact,
+                            dependency: key.canonical_digest(),
+                        })
+                    }
+                    LookupReplayAnswer::Answer(Some(replayed)) if replayed != *digest => {
                         Some(InvalidationReason::DependencyFingerprintChanged {
                             artifact,
                             before: *digest,
                             after: replayed,
                         })
                     }
-                    Some(_) => None,
+                    LookupReplayAnswer::Answer(Some(_)) => None,
                 }
             }
             LookupKind::ProcedureSummary | LookupKind::ExternalSelection => {
@@ -3756,7 +4933,8 @@ pub fn verify_read_key(
     };
     match reason {
         None => KeyVerdict::Unchanged,
-        Some(reason @ InvalidationReason::ContentIdentityEvidenceMissing { .. })
+        Some(reason @ InvalidationReason::VerificationUnavailable { .. })
+        | Some(reason @ InvalidationReason::ContentIdentityEvidenceMissing { .. })
         | Some(reason @ InvalidationReason::ReverseDependencyEvidenceMissing { .. }) => {
             KeyVerdict::MissingEvidence(reason)
         }
@@ -3907,14 +5085,14 @@ mod tests {
         }
         fn refused_source_blobs(
             &self,
-        ) -> Result<Vec<(ProjectFile, Oid)>, crate::analyzer::store::StoreError> {
+        ) -> Result<Vec<(ProjectFile, Oid)>, brokk_bifrost_store_api::error::StoreError> {
             Ok(Vec::new())
         }
         fn blob_index_keys(
             &self,
             _: &ProjectFile,
             blob: Oid,
-        ) -> Option<Vec<crate::analyzer::store::IndexEntryDigest>> {
+        ) -> Option<Vec<brokk_bifrost_store_api::IndexEntryDigest>> {
             self.rows
                 .iter()
                 .find(|(id, _)| *id == blob)
@@ -3929,7 +5107,7 @@ mod tests {
             file: &ProjectFile,
             blob: Oid,
             _: &str,
-        ) -> Option<Vec<crate::analyzer::store::IndexEntryDigest>> {
+        ) -> Option<Vec<brokk_bifrost_store_api::IndexEntryDigest>> {
             self.blob_index_keys(file, blob)
         }
     }
@@ -4033,8 +5211,13 @@ mod tests {
         let verify = |result: &CallRelationResult| {
             let mut memo = LookupMemo::new();
             memo.answers.insert(
-                (LookupKind::Callers, question.clone(), Some(limits)),
-                Some(call_relation_answer_digest(result)),
+                (
+                    LookupReplayRoute::Generic,
+                    LookupKind::Callers,
+                    question.clone(),
+                    Some(limits),
+                ),
+                LookupReplayAnswer::Answer(Some(call_relation_answer_digest(result))),
             );
             verify_read_set(
                 &head,
@@ -4132,6 +5315,272 @@ mod tests {
             configuration: digest,
             epoch: digest,
         }
+    }
+
+    #[test]
+    #[hardwon(
+        "#12820: a quiet verification probe leaked the head's stored update error into the caller's policy completion owner"
+    )]
+    fn fingerprint_only_receipt_refuses_stored_workspace_update_failure() {
+        let (_root, head) = workspace_fixture("");
+        let WorkspaceAnalyzer::Multi(analyzer) = head else {
+            unreachable!("fixture builds a multi-analyzer");
+        };
+        let head = WorkspaceAnalyzer::Multi(Box::new(analyzer.failed_update(
+            std::io::Error::other("failed workspace update"),
+            &std::collections::BTreeSet::new(),
+        )));
+        use crate::analyzer::i_analyzer::PolicyCompletionOwner;
+        use crate::analyzer::{AnalyzerQueryScope, EvaluationExecution, IAnalyzer, ReadLedger};
+        let caller = crate::analyzer::multi_analyzer::MultiAnalyzer::default();
+        let execution = Arc::new(EvaluationExecution::default());
+        let _execution = execution.install();
+        let owner = Arc::new(PolicyCompletionOwner::default());
+        let _owner = owner.install();
+        let ledger = Arc::new(ReadLedger::new());
+        let _reads = AnalyzerQueryScope::with_read_ledger(&caller, Arc::clone(&ledger));
+        let outer = AnalyzerQueryScope::capturing_read_incompleteness(&caller);
+        let error = brokk_bifrost_store_api::error::StoreError::new("existing caller failure");
+        caller.record_query_failure(error.clone());
+        let reasons = outer.captured_read_incompleteness();
+        let channels = ledger.channels();
+        let errors = owner
+            .errors()
+            .iter()
+            .map(|error| error.id())
+            .collect::<Vec<_>>();
+        let caller_verdict = execution.verdict();
+        let inputs = inputs();
+        for key in [
+            ReadKey::Models(inputs.models),
+            ReadKey::Configuration(inputs.configuration),
+            ReadKey::Epoch(inputs.epoch),
+        ] {
+            let verdict = verify_read_set(
+                &head,
+                &ChangedFacts::between(&head, &head),
+                &inputs,
+                std::slice::from_ref(&key),
+                LookupReplayLimits::default(),
+                &NoSummaryAnswers,
+                &mut LookupMemo::new(),
+            );
+            let ReadVerdict::Changed(changed) = verdict else {
+                panic!("failed head must refuse fingerprint verification: {key:?}");
+            };
+            assert_eq!(changed.key, key);
+            assert!(matches!(
+                changed.reason,
+                InvalidationReason::VerificationUnavailable { .. }
+            ));
+            assert_eq!(outer.captured_read_incompleteness(), reasons);
+            assert_eq!(outer.store_error(), Some(error.clone()));
+            assert_eq!(ledger.channels(), channels);
+            assert!(ledger.keys().is_empty());
+            assert_eq!(
+                owner
+                    .errors()
+                    .iter()
+                    .map(|error| error.id())
+                    .collect::<Vec<_>>(),
+                errors
+            );
+            assert_eq!(execution.verdict(), caller_verdict);
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#12820: an inadmissible verification scope narrowed missing artifact evidence to unit-only refusal"
+    )]
+    fn missing_artifact_evidence_survives_inadmissible_scope() {
+        let (_root, head) = workspace_fixture("");
+        let WorkspaceAnalyzer::Multi(analyzer) = head else {
+            unreachable!("fixture builds a multi-analyzer");
+        };
+        let head = WorkspaceAnalyzer::Multi(Box::new(analyzer.failed_update(
+            std::io::Error::other("failed workspace update"),
+            &std::collections::BTreeSet::new(),
+        )));
+        let key = ReadKey::Artifact {
+            id: DerivedArtifactId::semantic_artifact(StableDigest::sha256(b"artifact")),
+            rel_path: Some("unindexed.py".into()),
+        };
+        let artifact = DerivedArtifactId::new(
+            DerivedArtifactKind::PolicyEvaluationUnit,
+            read_set_digest(std::slice::from_ref(&key)).digest(),
+        );
+        let verdict = verify_read_set_for_artifact(
+            artifact,
+            &head,
+            &ChangedFacts::between(&head, &head),
+            &inputs(),
+            std::slice::from_ref(&key),
+            LookupReplayLimits::default(),
+            &NoSummaryAnswers,
+            &mut LookupMemo::new(),
+        );
+        let changed = verdict
+            .changed()
+            .expect("missing artifact must refuse reuse");
+        assert_eq!(changed.key, key);
+        assert_eq!(
+            changed.reason,
+            InvalidationReason::ReverseDependencyEvidenceMissing { artifact }
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#12820: the inadmissible-scope check replaced missing content-identity evidence with VerificationUnavailable, keeping a sliced policy evaluation"
+    )]
+    fn missing_content_identity_evidence_survives_inadmissible_scope() {
+        let (root, head) = workspace_fixture("def before():\n    pass\n");
+        let WorkspaceAnalyzer::Multi(analyzer) = head else {
+            unreachable!("fixture builds a multi-analyzer");
+        };
+        let head = WorkspaceAnalyzer::Multi(Box::new(analyzer.failed_update(
+            std::io::Error::other("failed workspace update"),
+            &std::collections::BTreeSet::new(),
+        )));
+        let base = workspace(root.path(), None);
+        let changed = ChangedFacts::between(&base, &head);
+        let key = ReadKey::index(IndexFamily::DefinitionExact, b"before");
+        let artifact = DerivedArtifactId::new(
+            DerivedArtifactKind::PolicyEvaluationUnit,
+            read_set_digest(std::slice::from_ref(&key)).digest(),
+        );
+        let verdict = verify_read_set_for_artifact(
+            artifact,
+            &head,
+            &changed,
+            &inputs(),
+            std::slice::from_ref(&key),
+            LookupReplayLimits::default(),
+            &NoSummaryAnswers,
+            &mut LookupMemo::new(),
+        );
+        let changed = verdict
+            .changed()
+            .expect("incomplete index evidence must refuse reuse");
+        assert_eq!(changed.key, key);
+        assert!(matches!(
+            changed.reason,
+            InvalidationReason::ContentIdentityEvidenceMissing { .. }
+        ));
+    }
+
+    #[test]
+    #[hardwon("#12820: cancelled receipt verification continued probing later file keys")]
+    fn cancelled_receipt_stops_before_file_probe() {
+        let (root, head) = workspace_fixture("");
+        let inputs = inputs();
+        let file = ProjectFile::new(root.path(), "uncached.py");
+        file.write("pass\n").unwrap();
+        let keys = [
+            ReadKey::Models(inputs.models),
+            ReadKey::Configuration(inputs.configuration),
+            ReadKey::Epoch(inputs.epoch),
+            ReadKey::File {
+                language: Language::Python,
+                rel_path: "uncached.py".into(),
+                blob: Oid::hash_object(git2::ObjectType::Blob, b"pass\n").unwrap(),
+                parse_variant: brokk_bifrost_core::gitblob::ParseVariant::Empty,
+            },
+        ];
+        let changed = ChangedFacts::between(&head, &head);
+        assert!(changed.head_blob(Language::Python, "uncached.py").is_none());
+        let mut memo = LookupMemo::new();
+        // Prove this key would populate the raw-file memo without cancellation.
+        assert!(
+            verify_read_set(
+                &head,
+                &changed,
+                &inputs,
+                &keys,
+                LookupReplayLimits::default(),
+                &NoSummaryAnswers,
+                &mut memo,
+            )
+            .is_unchanged()
+        );
+        assert_eq!(memo.raw_blobs.len(), 1);
+        let cancellation = CancellationToken::default();
+        let _scope = AnalyzerQueryScope::with_cancellation(head.analyzer(), &cancellation);
+        cancellation.cancel();
+        let mut memo = LookupMemo::new();
+        let verdict = verify_read_set(
+            &head,
+            &changed,
+            &inputs,
+            &keys,
+            LookupReplayLimits::default(),
+            &NoSummaryAnswers,
+            &mut memo,
+        );
+        assert!(matches!(
+            verdict
+                .changed()
+                .expect("cancelled verification must refuse reuse")
+                .reason,
+            InvalidationReason::VerificationUnavailable { .. }
+        ));
+        assert!(
+            memo.raw_blobs.is_empty(),
+            "cancelled pass probed a later file"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#10470: a provisional verifier ledger was confused with an ordinary product capture"
+    )]
+    fn verifier_local_capture_keeps_public_product_guard_and_generic_computation() {
+        let (_root, head) = workspace_fixture("def before():\n    pass\n");
+        let question = LookupQuestion::WorkspaceFact {
+            family: WorkspaceFactFamily::WorkspaceFileInventory,
+            language: Language::None,
+            subject: FactSubject::Whole,
+        };
+        let limits = LookupReplayLimits::default();
+        let digest = super::super::workspace_authority::workspace_file_set_answers(
+            head.analyzer().project(),
+        )
+        .unwrap()
+        .inventory;
+        let key = ReadKey::lookup(LookupKind::WorkspaceFact, question.clone(), digest);
+        let mut memo = LookupMemo::new();
+        for _ in 0..2 {
+            assert!(
+                verify_read_set(
+                    &head,
+                    &ChangedFacts::between(&head, &head),
+                    &inputs(),
+                    std::slice::from_ref(&key),
+                    limits,
+                    &NoSummaryAnswers,
+                    &mut memo
+                )
+                .is_unchanged(),
+                "actual verifier's provisional ledger is not a product capture"
+            );
+        }
+        let (guarded, reads) = crate::analyzer::capture_query_reads(head.analyzer(), || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                LookupMemo::new().answer(
+                    &head,
+                    LookupKind::WorkspaceFact,
+                    &question,
+                    limits,
+                    &NoSummaryAnswers,
+                )
+            }))
+        });
+        assert!(
+            reads.unattributed_reads() > 0,
+            "the public product-capture guard remains active"
+        );
+        assert_eq!(guarded.is_err(), cfg!(debug_assertions));
     }
 
     #[test]
@@ -4500,6 +5949,9 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12820: external selection successful memo fills lost failed probe admission"
+    )]
     fn external_selection_replay_requires_replayable_current_answers() {
         use brokk_bifrost_core::analyzer::external_selection::{
             ExternalSelectionAuthority, ExternalSelectionQuestion, ExternalSelectionQuestionKind,
@@ -4510,14 +5962,18 @@ mod tests {
             Arc,
             atomic::{AtomicUsize, Ordering},
         };
-        struct Authority {
+        struct Authority<'a> {
+            failure: Option<(
+                &'a dyn crate::analyzer::IAnalyzer,
+                crate::analyzer::QueryReadIncomplete,
+            )>,
             complete: bool,
             verified: bool,
             only_replayable_gaps: bool,
             stale: bool,
             calls: AtomicUsize,
         }
-        impl ExternalSelectionAuthority for Authority {
+        impl ExternalSelectionAuthority for Authority<'_> {
             fn basis(
                 &self,
                 _question: &brokk_bifrost_core::analyzer::external_selection::ExternalSelectionQuestion,
@@ -4549,6 +6005,9 @@ mod tests {
                 _cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
             ) -> Result<Arc<VerifiedSelection>, SelectionRefused> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
+                if let Some((analyzer, reason)) = &self.failure {
+                    analyzer.record_query_incomplete(reason.clone());
+                }
                 if self.stale {
                     return Err(SelectionRefused::Stale);
                 }
@@ -4564,6 +6023,7 @@ mod tests {
                 }))
             }
         }
+        let (_root, head) = workspace_fixture("def before():\n    pass\n");
         let question = LookupQuestion::ExternalSelection {
             question_digest: [3; 32],
         };
@@ -4579,6 +6039,7 @@ mod tests {
             (true, true, false, true),
         ] {
             let authority = Authority {
+                failure: None,
                 complete,
                 verified,
                 only_replayable_gaps,
@@ -4591,11 +6052,12 @@ mod tests {
             for _ in 0..2 {
                 assert_eq!(
                     memo.external_selection_answer(
-                        &[&authority],
+                        head.analyzer(),
+                        || vec![&authority],
                         &question,
                         &CancellationToken::default()
                     ),
-                    expected
+                    LookupReplayAnswer::Answer(expected)
                 );
             }
             assert_eq!(authority.calls.load(Ordering::SeqCst), 1);
@@ -4603,12 +6065,47 @@ mod tests {
         }
         assert_eq!(
             LookupMemo::new().external_selection_answer(
-                &[],
+                head.analyzer(),
+                Vec::new,
                 &question,
                 &CancellationToken::default()
             ),
-            None
+            LookupReplayAnswer::Answer(None)
         );
+        for reason in [
+            crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                "selection probe unavailable".into(),
+            ),
+            crate::analyzer::QueryReadIncomplete::StoreFailure(
+                brokk_bifrost_store_api::error::StoreError::new("selection probe store failure"),
+            ),
+        ] {
+            let authority = Authority {
+                failure: Some((head.analyzer(), reason)),
+                complete: true,
+                verified: true,
+                only_replayable_gaps: false,
+                stale: false,
+                calls: AtomicUsize::new(0),
+            };
+            let mut memo = LookupMemo::new();
+            for attempt in 0..2 {
+                let (answer, admissible) = with_quiet_read_verification(head.analyzer(), || {
+                    memo.external_selection_answer(
+                        head.analyzer(),
+                        || vec![&authority],
+                        &question,
+                        &CancellationToken::default(),
+                    )
+                });
+                assert!(admissible, "the outer probe must remain clean");
+                assert_eq!(
+                    answer,
+                    LookupReplayAnswer::Unavailable,
+                    "dirty external answer became clean on attempt {attempt}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4825,6 +6322,7 @@ mod tests {
                 seed_parse_variant: None,
                 key: key.clone(),
                 product_kind: "rows".into(),
+                peak_tracked_bytes: None,
                 product: "{\"rows\":[]}".into(),
                 read_set_digest: *read_set_digest(&reads).digest().as_bytes(),
                 reads: reads.clone(),

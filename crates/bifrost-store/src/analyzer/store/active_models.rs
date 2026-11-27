@@ -1,10 +1,12 @@
+use crate::analyzer::store::model_catalog::CatalogRowReaderStoreExt;
 mod rows;
 use brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError;
 use brokk_bifrost_semantic::analyzer::semantic_model::catalog::rows::SemanticPayloadFamily;
 use brokk_bifrost_semantic::analyzer::semantic_model::catalog::statements;
+use brokk_bifrost_store_api::catalog_params as named_params;
+use brokk_bifrost_store_api::model_catalog::{CatalogRowError, CatalogValueType};
 #[doc(hidden)]
 pub use rows::shard_record_order_key;
-use rusqlite::named_params;
 
 use crate::CancellationToken;
 use crate::analyzer::canonical_hash::{CanonicalHasher, parse_lower_sha256};
@@ -64,7 +66,8 @@ impl ActivatedProcedureSummary {
         target: &UnmaterializedExternalTarget,
     ) -> Option<UnmaterializedExternalSummaryCallShapeBinding> {
         let content = parse_lower_sha256(&self.record.content_sha256)?;
-        if self.record.model_id != format!("{}#{}", self.shard.manifest.pack_id, self.record.id)
+        if target.is_target_identity_only()
+            || self.record.model_id != format!("{}#{}", self.shard.manifest.pack_id, self.record.id)
             || self.record.contract_version == 0
             || !target
                 .language()
@@ -565,6 +568,16 @@ impl std::ops::Deref for ActiveSemanticModelShard {
     }
 }
 
+/// Payload rule shared by active JVM shards and pinned catalog rows, whose
+/// metadata stores the canonical catalog payload name.
+#[doc(hidden)]
+pub fn jvm_request_owns_payload(payload_kind: &str) -> bool {
+    payload_kind
+        != brokk_bifrost_semantic::analyzer::semantic_model::catalog::payload_kind_name(
+            crate::analyzer::semantic_model::PayloadKind::GeneratorRules,
+        )
+}
+
 impl ActiveSemanticModelShard {
     /// The request owner supplies JVM-family shard rows: a JVM-realm shard
     /// whose source kind the request's external selection admits. Generator
@@ -573,8 +586,11 @@ impl ActiveSemanticModelShard {
     /// activation owner whatever their source kind (#9559).
     pub fn request_owned(&self) -> bool {
         semantic_pack_realm(&self.manifest.language) == "jvm"
-            && self.descriptor.payload_kind
-                != crate::analyzer::semantic_model::PayloadKind::GeneratorRules
+            && jvm_request_owns_payload(
+                brokk_bifrost_semantic::analyzer::semantic_model::catalog::payload_kind_name(
+                    self.descriptor.payload_kind,
+                ),
+            )
             && matches!(
                 self.source_kind,
                 CatalogPackSourceKind::Generated
@@ -717,11 +733,41 @@ impl Default for ActivationExclusions {
     }
 }
 
+/// Weak handle to an owner-budgeted `declares_type_root` memo region.
+/// Holding a weak region avoids a reference cycle when the activation itself
+/// is retained inside the same [`brokk_bifrost_core::retention_budget::RetentionBudget`].
+pub struct TypeRootMemoHandle {
+    model_set_hash: Arc<str>,
+    region: brokk_bifrost_core::retention_budget::WeakBudgetRegion<(Arc<str>, Box<str>), bool>,
+}
+
+impl std::fmt::Debug for TypeRootMemoHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TypeRootMemoHandle")
+            .field("model_set_hash", &self.model_set_hash)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TypeRootMemoHandle {
+    fn retained_bytes(&self) -> u64 {
+        use brokk_bifrost_core::retention_budget::RetainedBytes;
+        (std::mem::size_of::<Self>()
+            + self
+                .model_set_hash
+                .retained_bytes()
+                .saturating_sub(std::mem::size_of::<Arc<str>>())) as u64
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ResolvedActiveSemanticModels {
     host_activation: Arc<crate::analyzer::semantic_model::HostActivationContext>,
     /// Activation-local content-keyed bits for composed-search table relevance.
     pub search_fill_relevance: Arc<std::sync::Mutex<HashMap<String, bool>>>,
+    /// Optional weak handle to the owner-budgeted `declares_type_root` memo
+    /// region for row-backed shards; decoded shards answer from `indexes.type_roots`.
+    type_root_memo: Option<Arc<TypeRootMemoHandle>>,
     /// Pure digest of the immutable physical request-owned shard view.
     pub request_view_digest: std::sync::OnceLock<[u8; 32]>,
     pub preparation_failures: Vec<
@@ -737,6 +783,10 @@ pub struct ResolvedActiveSemanticModels {
     #[doc(hidden)]
     request_source: Option<Arc<dyn RequestRowReaderSource>>,
     pub shards: Vec<Arc<ActiveSemanticModelShard>>,
+    /// Each shard's `inventory_provider_id`, by position. An id is a digest of
+    /// the shard's manifest, and every typed source gates its providers several
+    /// times, so hashing them on each gate dominated JVM point resolution (#15340).
+    inventory_provider_ids: Arc<[String]>,
     pub indexes: MatcherIndexes,
     pub extraction_gaps: Vec<Arc<ActivePackExtractionGap>>,
     pub extraction_gaps_by_declaration: HashMap<String, Vec<usize>>,
@@ -863,6 +913,10 @@ impl ResolvedActiveSemanticModels {
         excluded_shards: ActivationExclusions,
         report: SemanticModelActivationReport,
     ) -> Self {
+        let inventory_provider_ids = shards
+            .iter()
+            .map(|shard| shard.inventory_provider_id())
+            .collect();
         Self {
             host_activation: Default::default(),
             active_model_set_hash,
@@ -870,6 +924,7 @@ impl ResolvedActiveSemanticModels {
             test_question_reader: None,
             source_reader,
             shards,
+            inventory_provider_ids,
             indexes,
             extraction_gaps,
             extraction_gaps_by_declaration,
@@ -880,6 +935,7 @@ impl ResolvedActiveSemanticModels {
             request_source: None,
             request_view_digest: Default::default(),
             search_fill_relevance: Default::default(),
+            type_root_memo: Default::default(),
             preparation_failures: Vec::new(),
         }
     }
@@ -907,14 +963,27 @@ impl ResolvedActiveSemanticModels {
         shard_owner_index(shard, Some(0), request_index) == Some(0)
     }
 
+    /// Each shard with its inventory provider id.
+    pub fn shards_with_inventory_provider_ids(
+        &self,
+    ) -> impl Iterator<Item = (&ActiveSemanticModelShard, &str)> {
+        assert_eq!(self.shards.len(), self.inventory_provider_ids.len());
+        self.shards
+            .iter()
+            .zip(self.inventory_provider_ids.iter())
+            .map(|(shard, id)| {
+                debug_assert_eq!(*id, shard.inventory_provider_id());
+                (shard.as_ref(), id.as_str())
+            })
+    }
+
     /// Admit request-owned inventory only after publication by this request.
     /// Ownership is conservative: any request-owned shard naming an id gates it.
     pub fn gate_inventory_providers(&self, providers: &mut Vec<String>) -> Option<FamilyOpen> {
         let owned = self
-            .shards
-            .iter()
-            .filter(|shard| shard.request_owned())
-            .map(|shard| shard.inventory_provider_id())
+            .shards_with_inventory_provider_ids()
+            .filter(|(shard, _)| shard.request_owned())
+            .map(|(_, id)| id)
             .collect::<std::collections::HashSet<_>>();
         if owned.is_empty() {
             return None;
@@ -1114,6 +1183,19 @@ impl ResolvedActiveSemanticModels {
         frozen
     }
 
+    /// Attach the owner-budgeted region that caches row-backed
+    /// [`Self::declares_type_root`] answers for this activation.
+    #[doc(hidden)]
+    pub fn attach_type_root_memo(
+        &mut self,
+        region: &brokk_bifrost_core::retention_budget::BudgetRegion<(Arc<str>, Box<str>), bool>,
+    ) {
+        self.type_root_memo = Some(Arc::new(TypeRootMemoHandle {
+            model_set_hash: Arc::from(self.active_model_set_hash.as_str()),
+            region: region.downgrade(),
+        }));
+    }
+
     /// Add a row-question owner without changing the immutable selected model
     /// set. Only fixture construction may install this failure-injection seam.
     #[cfg(any(test, feature = "test-support"))]
@@ -1124,6 +1206,7 @@ impl ResolvedActiveSemanticModels {
     ) -> Self {
         let mut active = self.clone();
         active.test_question_reader = Some(TestQuestionReader(reader));
+        active.type_root_memo = None;
         active
     }
 
@@ -1349,8 +1432,8 @@ impl ResolvedActiveSemanticModels {
                         named_params! { ":source_db": source, ":shard_key": identity.shard_key },
                         &CancellationToken::new(),
                     ).and_then(|rows| rows.iter().map(|row| {
-                        Ok((row.get::<_, String>("model_id").map_err(|error| CatalogError::sqlite("read summary shard order", error))?,
-                            row.get::<_, String>("record_id").map_err(|error| CatalogError::sqlite("read summary shard order", error))?))
+                        Ok((row.get::<_, String>("model_id").map_err(|error| super::model_catalog::catalog_row_error("read summary shard order", error))?,
+                            row.get::<_, String>("record_id").map_err(|error| super::model_catalog::catalog_row_error("read summary shard order", error))?))
                     }).collect::<Result<Vec<_>, CatalogError>>()),
                 )
             };
@@ -1526,8 +1609,20 @@ impl ResolvedActiveSemanticModels {
     /// Generator-rule shards are activation-owned, so this reads only the
     /// activation reader and serves overlay construction as well.
     pub fn generator_rules(&self) -> FamilyRows<Vec<ActivatedSemanticModelRecord<GeneratorRule>>> {
+        self.try_generator_rules(|_| true)
+            .unwrap_or_else(|error| panic!("active semantic question RULES_BY_SHARD: {error:?}"))
+    }
+
+    #[doc(hidden)]
+    pub fn try_generator_rules(
+        &self,
+        selects_language: impl Fn(&str) -> bool,
+    ) -> Result<FamilyRows<Vec<ActivatedSemanticModelRecord<GeneratorRule>>>, CatalogError> {
         let mut result = FamilyRows::complete(Vec::new());
         for shard in self.shards.iter() {
+            if !selects_language(&shard.manifest.language) {
+                continue;
+            }
             let records = match &shard.decoded {
                 Some(decoded) => decoded
                     .payload()
@@ -1539,13 +1634,16 @@ impl ResolvedActiveSemanticModels {
                 None if shard.descriptor.payload_kind
                     == crate::analyzer::semantic_model::PayloadKind::GeneratorRules =>
                 {
-                    match self.shard_records(shard, "RULES_BY_SHARD", statements::RULES_BY_SHARD) {
+                    let mut mark_open = |open| {
+                        let previous = result.jvm_open.get_or_insert(open);
+                        *previous = previous.merge(open);
+                        Vec::new()
+                    };
+                    match self.try_shard_records(shard, statements::RULES_BY_SHARD) {
                         Ok(records) => records,
-                        Err(open) => {
-                            let previous = result.jvm_open.get_or_insert(open);
-                            *previous = previous.merge(open);
-                            continue;
-                        }
+                        Err(CatalogError::FamilyOpen(open)) => mark_open(open),
+                        Err(CatalogError::Cancelled) => mark_open(FamilyOpen::jvm_cancelled()),
+                        Err(error) => return Err(error),
                     }
                 }
                 None => Vec::new(),
@@ -1559,7 +1657,7 @@ impl ResolvedActiveSemanticModels {
                     }),
             );
         }
-        result
+        Ok(result)
     }
 
     pub fn activation_report(&self) -> &SemanticModelActivationReport {
@@ -1588,11 +1686,22 @@ impl ResolvedActiveSemanticModels {
     }
 
     pub fn retained_bytes(&self) -> u64 {
+        let provider_ids = self
+            .inventory_provider_ids
+            .iter()
+            .map(|id| (std::mem::size_of::<String>() + id.capacity()) as u64)
+            .sum::<u64>();
         self.report
             .retained_bytes
+            .saturating_add(provider_ids)
             .saturating_add(self.excluded_shards.retained_bytes())
             // The activation and its carried publication inputs each own a copy.
             .saturating_add(brokk_bifrost_semantic::analyzer::semantic_model::dependency::preparation_failures_retained_bytes(&self.preparation_failures).saturating_mul(2))
+            .saturating_add(
+                self.type_root_memo
+                    .as_deref()
+                    .map_or(0, TypeRootMemoHandle::retained_bytes),
+            )
     }
 
     pub fn types_with_id(&self, id: &str) -> SemanticModelMatch<TypeFact> {
@@ -1616,6 +1725,99 @@ impl ResolvedActiveSemanticModels {
             ));
         }
         self.type_match(posting)
+    }
+
+    /// Whether an active pack declares a type named `root` or below the dotted
+    /// root `root`. Decoded shards answer from the root set built with the matcher
+    /// postings; row-backed shards from one indexed range over the declaration
+    /// names, cached under the owner's retention budget when attached. An open
+    /// family contributes nothing and is never cached, so the answer never claims
+    /// a declaration it did not read.
+    pub fn declares_type_root(&self, root: &str) -> bool {
+        if self.indexes.type_roots.contains(root) {
+            return true;
+        }
+        if !self.has_row_backed_shards() {
+            return false;
+        }
+        if let Some((model_set_hash, region)) = self.type_root_memo.as_deref().and_then(|memo| {
+            memo.region
+                .upgrade()
+                .map(|region| (&memo.model_set_hash, region))
+        }) {
+            let key = (Arc::clone(model_set_hash), Box::<str>::from(root));
+            if let Some(known) = region.get(&key) {
+                return *known;
+            }
+            let (declared, cacheable) = self.read_row_backed_declares_type_root(root);
+            if cacheable {
+                let _ = region.insert(key, declared);
+            }
+            return declared;
+        }
+        self.read_row_backed_declares_type_root(root).0
+    }
+
+    fn read_row_backed_declares_type_root(&self, root: &str) -> (bool, bool) {
+        let low = format!("{root}.");
+        let high = format!("{root}/");
+        let decode_guard =
+            |row: &crate::analyzer::store::model_catalog::OwnedCatalogRow<'_>|
+             -> Result<Option<DeclarationGuard>, CatalogRowError> {
+            let Some(raw) = row.get::<_, Option<String>>("guard_json")? else {
+                return Ok(None);
+            };
+            serde_json::from_str::<DeclarationGuard>(&raw)
+                .map(Some)
+                .map_err(|error| {
+                    CatalogRowError::conversion(
+                        row.column_index("guard_json").expect("guard JSON column"),
+                        "guard_json",
+                        CatalogValueType::Text,
+                        Box::new(error),
+                    )
+                })
+        };
+        let probe = self.merged_question::<Option<DeclarationGuard>>(
+            "TYPE_ROOT_PRESENT",
+            statements::TYPE_ROOT_PRESENT,
+            self.activation_row_owners(),
+            root,
+            named_params! { ":root": root, ":low": low, ":high": high },
+            None,
+            |_, _| None,
+            decode_guard,
+        );
+        let all_row_backed = self.shards.iter().all(|shard| shard.decoded.is_none());
+        if probe.rows.is_empty() && all_row_backed {
+            return (false, probe.jvm_open.is_none());
+        }
+        if probe
+            .rows
+            .iter()
+            .any(|row| !row.shard.guard_excludes(row.record.as_ref().as_ref()))
+        {
+            return (true, probe.jvm_open.is_none());
+        }
+        // The LIMIT 1 witness was either excluded by its declaration guard or
+        // belonged to a decoded shard discarded by merged_question in a mixed
+        // activation; scan the full root range so any unexcluded row-backed
+        // declaration still counts as present.
+        let all = self.merged_question::<Option<DeclarationGuard>>(
+            "TYPE_ROOT_PRESENT_ALL",
+            statements::TYPE_ROOT_PRESENT_ALL,
+            self.activation_row_owners(),
+            root,
+            named_params! { ":root": root, ":low": low, ":high": high },
+            None,
+            |_, _| None,
+            decode_guard,
+        );
+        let declared = all
+            .rows
+            .iter()
+            .any(|row| !row.shard.guard_excludes(row.record.as_ref().as_ref()));
+        (declared, probe.jvm_open.is_none() && all.jvm_open.is_none())
     }
 
     pub fn types_named(&self, name: &str) -> SemanticModelMatch<TypeFact> {
@@ -2110,6 +2312,18 @@ impl ResolvedActiveSemanticModels {
         realm: &str,
         id: &str,
     ) -> SemanticModelMatch<GeneratorRule> {
+        self.try_rules_with_id_for_realm(realm, id)
+            .unwrap_or_else(|error| {
+                panic!("active semantic question RULES_BY_ID, key {id:?}: {error:?}")
+            })
+    }
+
+    #[doc(hidden)]
+    pub fn try_rules_with_id_for_realm(
+        &self,
+        realm: &str,
+        id: &str,
+    ) -> Result<SemanticModelMatch<GeneratorRule>, CatalogError> {
         let posting = self.indexes.rules_by_id.get(id).map(|addresses| {
             addresses
                 .iter()
@@ -2121,16 +2335,14 @@ impl ResolvedActiveSemanticModels {
                 .collect::<Vec<_>>()
         });
         if self.has_row_backed_shards() {
-            return self.rule_question_for_realm(
+            return self.try_rule_question_for_realm(
                 Some(realm),
-                "RULES_BY_ID",
                 statements::RULES_BY_ID,
-                id,
                 named_params! { ":id": id },
                 posting.as_ref(),
             );
         }
-        self.rule_match(posting.as_ref())
+        Ok(self.rule_match(posting.as_ref()))
     }
 
     pub fn procedure_summaries_for(
@@ -2259,6 +2471,9 @@ impl ResolvedActiveSemanticModels {
         &self,
         target: &UnmaterializedExternalTarget,
     ) -> ProcedureSummaryMatch {
+        if target.is_target_identity_only() {
+            return empty_procedure_match();
+        }
         let key = ProcedureSummaryMemberKey::new(
             target.language().semantic_pack_label(),
             target.owner_fqn(),
@@ -2986,6 +3201,8 @@ pub struct MatcherIndexes {
     admission: MatcherPostingAdmission,
     types_by_id: HashMap<String, Vec<RecordAddress>>,
     types_by_name: HashMap<String, Vec<RecordAddress>>,
+    /// First dotted segment of every decoded Rust pack type name or alias.
+    type_roots: std::collections::HashSet<Box<str>>,
     members_by_id: HashMap<String, Vec<RecordAddress>>,
     members_by_owner_name: HashMap<String, HashMap<String, Vec<RecordAddress>>>,
     relations_by_id: HashMap<String, Vec<RecordAddress>>,
@@ -3023,6 +3240,7 @@ impl MatcherIndexes {
             admission: matcher_posting_admission(active),
             types_by_id: map_with_capacity(active.len()),
             types_by_name: map_with_capacity(active.len()),
+            type_roots: Default::default(),
             members_by_id: map_with_capacity(active.len()),
             members_by_owner_name: map_with_capacity(active.len()),
             relations_by_id: map_with_capacity(active.len()),
@@ -3080,6 +3298,21 @@ impl MatcherIndexes {
                         &mut working_bytes,
                         limits,
                     )?;
+                    // Only Rust packs declare Rust import roots.
+                    if active_shard.manifest.language == "rust" {
+                        for name in std::iter::once(&fact.name).chain(&fact.aliases) {
+                            let root = name.split_once('.').map_or(name.as_str(), |(root, _)| root);
+                            if !indexes.type_roots.contains(root) {
+                                charge_index_entry(
+                                    root.len().saturating_add(size_of::<Box<str>>()),
+                                    &mut entries,
+                                    &mut working_bytes,
+                                    limits,
+                                )?;
+                                indexes.type_roots.insert(root.into());
+                            }
+                        }
+                    }
                     for alias in &fact.aliases {
                         insert_posting(
                             &mut indexes.types_by_name,
@@ -4342,6 +4575,9 @@ pub type ExternalCallTypeBindings = Box<[(Box<str>, crate::analyzer::semantic_mo
 /// the documented match identity.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct UnmaterializedExternalTarget {
+    /// This target identifies a Rust external callee but does not prove the
+    /// declaration needed to admit authored procedure summaries.
+    pub target_identity_only: bool,
     /// Query-local proof of the selected implicit instance receiver route.
     pub implicit_receiver: bool,
     pub receiver_adjustment_call: Option<crate::analyzer::semantic::StableDigest>,
@@ -4612,6 +4848,7 @@ impl UnmaterializedExternalTarget {
                 .is_none_or(|owner| owner == owner_fqn.as_ref())
         );
         Self {
+            target_identity_only: false,
             implicit_receiver: false,
             receiver_adjustment_call: None,
             unadmitted_receiver_deref: false,
@@ -4636,6 +4873,15 @@ impl UnmaterializedExternalTarget {
             formal_locator: None,
             locator,
         }
+    }
+
+    pub const fn with_target_identity_only(mut self) -> Self {
+        self.target_identity_only = true;
+        self
+    }
+
+    pub const fn is_target_identity_only(&self) -> bool {
+        self.target_identity_only
     }
 
     /// Construct a target whose receiver and arity came from the exact source

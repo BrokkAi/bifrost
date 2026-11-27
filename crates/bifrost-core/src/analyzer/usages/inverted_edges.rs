@@ -1308,6 +1308,24 @@ mod class_range_index_properties {
         }
     }
 
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14310: the unsupported indexed-inventory default returned no incomplete reason"
+    )]
+    fn unsupported_indexed_inventory_names_its_unknown_domain() {
+        let index = FakeIndex {
+            project: TestProject::new(std::env::temp_dir(), Language::Java),
+            file: file(),
+            units: Vec::new(),
+        };
+        let inventory = index.indexed_source_files();
+        assert!(!inventory.complete);
+        assert_eq!(
+            inventory.incomplete_reasons,
+            vec![crate::analyzer::query_batch::QueryIncompleteReason::unknown_inventory()]
+        );
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(64))]
 

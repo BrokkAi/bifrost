@@ -6,6 +6,7 @@
 //! bulk store reads, which need `PythonAnalyzer`'s own cells and
 //! `TreeSitterAnalyzer`.
 
+use super::bundle_fill;
 use crate::analyzer::python::PythonAnalyzer;
 
 use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
@@ -51,12 +52,12 @@ impl ImportAnalysisProvider for PythonAnalyzer {
         &self,
         file: &ProjectFile,
     ) -> Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>> {
-        {
+        bundle_fill("imported_code_units", || {
             let scope = AnalyzerQueryScope::new(self);
             let token = scope.token();
             super::read_memo(
                 self,
-                &self.imported_code_units,
+                &self.memos().imported_code_units,
                 file.clone(),
                 || {
                     Arc::new(brokk_bifrost_core::retention_budget::Accounted::uncharged(
@@ -69,25 +70,27 @@ impl ImportAnalysisProvider for PythonAnalyzer {
                     brokk_bifrost_core::analyzer::weighted_cache::weight_code_unit_set_ref(units)
                 },
             )
-        }
+        })
     }
 
     fn referencing_files_of(&self, file: &ProjectFile) -> HashSet<ProjectFile> {
-        let value = super::read_memo(
-            self,
-            &self.referencing_files,
-            file.clone(),
-            || {
-                Arc::new(
-                    self.build_reverse_import_index()
-                        .get(file)
-                        .map(|files| (**files).clone())
-                        .unwrap_or_default(),
-                )
-            },
-            super::weight_project_file_set,
-        );
-        (*value).clone()
+        bundle_fill("referencing_files", || {
+            let value = super::read_memo(
+                self,
+                &self.memos().referencing_files,
+                file.clone(),
+                || {
+                    Arc::new(
+                        self.build_reverse_import_index()
+                            .get(file)
+                            .map(|files| (**files).clone())
+                            .unwrap_or_default(),
+                    )
+                },
+                super::weight_project_file_set,
+            );
+            (*value).clone()
+        })
     }
 
     fn import_info_of(&self, token: QueryToken<'_>, file: &ProjectFile) -> Vec<ImportInfo> {

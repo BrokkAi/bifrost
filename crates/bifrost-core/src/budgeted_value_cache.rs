@@ -214,6 +214,19 @@ where
             }
         })
     }
+    /// Publish only if the value can be retained. Return ownership on refusal
+    /// so the producer can use its result and followers can proceed on their own.
+    pub fn publish_retained(self, value: V) -> Result<BudgetedValue<V>, V> {
+        self.flight.try_complete_with(|fenced| {
+            if fenced {
+                return Err(value);
+            }
+            self.region
+                .try_insert(self.key.clone(), value)
+                .map(BudgetedValue::Retained)
+                .map_err(|(value, _cause)| value)
+        })
+    }
     /// Publish a complete shared-allocation value that stays revivable after
     /// eviction while a holder keeps its allocation (`BudgetRegion::insert_shared`).
     pub fn publish_shared(self, value: V) -> BudgetedValue<V>
@@ -281,6 +294,35 @@ mod tests {
         fn allocation_charge(&self) -> &AllocationCharge {
             &self.0
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "ed045af1b6ca: refused Rust flow fills could duplicate large values under local memory pressure"
+    )]
+    fn retained_publication_returns_the_original_value_under_local_pressure() {
+        let budget = RetentionBudget::for_test_capacity(4_096);
+        let cache = BudgetedValueCache::new(budget.region::<Key, String>("retained-only", None));
+        let key = Key(1);
+        let token = CancellationToken::new();
+        let required = AllocationCharge::acquire_required(&budget, 3_900);
+        let (BudgetedValueAcquisition::Leader { permit }, _) = cache.acquire(&key, &token) else {
+            panic!("first request must lead");
+        };
+        let result = "the original value".to_owned();
+        let address = result.as_ptr();
+        let returned = match permit.publish_retained(result) {
+            Ok(_) => panic!("the required allocation leaves no room for a cache entry"),
+            Err(returned) => returned,
+        };
+        assert_eq!(returned.as_ptr(), address);
+        assert!(cache.get_ready(&key, &token).is_none());
+        drop(required);
+        let (BudgetedValueAcquisition::Leader { permit }, _) = cache.acquire(&key, &token) else {
+            panic!("the refused flight must permit a new leader");
+        };
+        assert!(permit.publish_retained(returned).is_ok());
+        assert_eq!(cache.get_ready(&key, &token).unwrap().as_ptr(), address);
     }
 
     #[brokk_bifrost_test_macros::hardwon(
@@ -356,6 +398,57 @@ mod tests {
             cache.get_ready(&key, &token).is_none(),
             "last holder dropped"
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#11173: a cancelled capture leader must not poison a live follower"
+    )]
+    fn cancelled_leader_is_abandoned_and_follower_recomputes_complete_value() {
+        let budget = RetentionBudget::for_test_capacity(4_096);
+        let cache =
+            BudgetedValueCache::new(budget.region::<Key, Vec<u64>>("cancelled-leader", None));
+        let key = Key(7);
+        let leader_token = CancellationToken::new();
+        let (BudgetedValueAcquisition::Leader { permit }, _) = cache.acquire(&key, &leader_token)
+        else {
+            panic!("first capture must lead");
+        };
+        let follower_cache = cache.clone();
+        let follower_key = key.clone();
+        let follower = thread::spawn(move || {
+            let own_token = CancellationToken::new();
+            let (BudgetedValueAcquisition::Leader { permit }, wait) =
+                follower_cache.acquire(&follower_key, &own_token)
+            else {
+                panic!("a live follower must retry the abandoned capture under its own token");
+            };
+            assert!(!own_token.is_cancelled());
+            let complete = vec![11, 22, 33];
+            drop(permit.publish_complete(complete.clone()));
+            (complete, wait)
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while cache.waiters_for_test(&key) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "follower did not join the in-flight capture"
+            );
+            thread::yield_now();
+        }
+        // Cancellation/incompleteness belongs to this leader. Do not publish
+        // it as a value or deterministic rejection; dropping retries followers.
+        leader_token.cancel();
+        drop(permit);
+        let (complete, wait) = follower.join().expect("follower capture");
+        assert_eq!(complete, vec![11, 22, 33]);
+        assert_eq!(wait.waits, 1);
+        let (BudgetedValueAcquisition::Cached { value }, _) =
+            cache.acquire(&key, &CancellationToken::new())
+        else {
+            panic!("the follower's full answer must be ready");
+        };
+        assert_eq!(&*value, &vec![11, 22, 33]);
     }
 
     #[brokk_bifrost_test_macros::hardwon(

@@ -22,7 +22,7 @@ fn subtree_has_bounded_call_step(plan: &PhysicalQueryPlan, root: PhysicalQueryNo
 fn branch_code_languages(
     plan: &PhysicalQueryPlan,
     root: PhysicalQueryNodeId,
-) -> Option<BTreeSet<Language>> {
+) -> Option<BTreeSet<(Language, bool)>> {
     let mut selected = BTreeSet::new();
     let mut seen = HashSet::default();
     let mut pending = vec![root];
@@ -30,14 +30,16 @@ fn branch_code_languages(
         if !seen.insert(node) {
             continue;
         }
-        let languages = match plan.logical_node(node).operator() {
-            LogicalQueryOperator::Seed(seed) => &seed.languages,
-            LogicalQueryOperator::OccurrenceSeed(seed) => &seed.languages,
-            LogicalQueryOperator::ScopeSeed(seed) => &seed.languages,
-            LogicalQueryOperator::BindingSeed(seed) => &seed.languages,
-            LogicalQueryOperator::GenerationSiteSeed(seed) => &seed.languages,
-            LogicalQueryOperator::ExportSeed(seed) => &seed.languages,
-            LogicalQueryOperator::PathSeed(seed) => &seed.languages,
+        // Whether the seed is structural decides how it selects files: by
+        // owner (adopted include fragments included) or by extension.
+        let (languages, structural) = match plan.logical_node(node).operator() {
+            LogicalQueryOperator::Seed(seed) => (&seed.languages, true),
+            LogicalQueryOperator::OccurrenceSeed(seed) => (&seed.languages, false),
+            LogicalQueryOperator::ScopeSeed(seed) => (&seed.languages, false),
+            LogicalQueryOperator::BindingSeed(seed) => (&seed.languages, false),
+            LogicalQueryOperator::GenerationSiteSeed(seed) => (&seed.languages, false),
+            LogicalQueryOperator::ExportSeed(seed) => (&seed.languages, false),
+            LogicalQueryOperator::PathSeed(seed) => (&seed.languages, false),
             LogicalQueryOperator::Step { .. }
             | LogicalQueryOperator::CallReachability { .. }
             | LogicalQueryOperator::Limit { .. }
@@ -53,7 +55,7 @@ fn branch_code_languages(
         if languages.is_empty() {
             return None;
         }
-        selected.extend(languages.iter().copied());
+        selected.extend(languages.iter().map(|language| (*language, structural)));
     }
     Some(selected)
 }
@@ -63,12 +65,12 @@ fn branch_code_languages(
 fn branch_has_applicable_language(
     plan: &PhysicalQueryPlan,
     root: PhysicalQueryNodeId,
-    scanned_languages: &HashSet<Language>,
+    scanned_languages: &super::ScannedLanguages,
 ) -> bool {
     branch_code_languages(plan, root).is_none_or(|languages| {
         languages
             .iter()
-            .any(|language| scanned_languages.contains(language))
+            .any(|(language, structural)| scanned_languages.contains(*language, *structural))
     })
 }
 
@@ -107,25 +109,57 @@ pub(super) fn execute_plan(
         let profiling = state.profile.is_some();
         if let LogicalQueryOperator::CallReachability { sources, .. } =
             plan.logical_node(current_node_id).operator()
-            && let Some((rows, result)) =
-                state
-                    .scope
-                    .reachability_operands
-                    .as_ref()
-                    .and_then(|operands| {
-                        operands
-                            .sources
-                            .get(&units::reachability_operands::operand_key(sources))
-                    })
+            && let Some(source) = state
+                .scope
+                .reachability_operands
+                .as_ref()
+                .and_then(|operands| {
+                    operands
+                        .sources
+                        .get(&units::reachability_operands::operand_key(sources))
+                })
         {
-            let rows = rows.clone();
             // Keep operand diagnostics relative to this physical plan. The
             // enclosing leaf adds its authored path once, alongside traces.
-            diagnostics.extend(result.diagnostics.clone());
-            prepared_input = Some(PlanExecution::new(
-                rows,
-                result.completion != CodeQueryCompletion::Complete,
-            ));
+            diagnostics.extend(source.result.diagnostics.clone());
+            let result_incomplete = source.result.completion != CodeQueryCompletion::Complete;
+            let mut input = PlanExecution::new(
+                Vec::new(),
+                source.execution.is_truncated(),
+                MemoryReservation::empty(),
+            );
+            if Arc::ptr_eq(&source.budget, &state.memory_budget) {
+                if !input.clone_rows(
+                    &source.execution.rows,
+                    &state.memory_budget,
+                    &mut state.seed_cache,
+                    diagnostics,
+                    "reachability_replay",
+                ) {
+                    state.mark_execution_dependent();
+                }
+            } else {
+                match retry_after_seed_eviction(&mut state.seed_cache, || {
+                    units::bind_pipeline_rows_to_budget(
+                        std::slice::from_ref(&source.execution.rows),
+                        &state.memory_budget,
+                    )
+                }) {
+                    Ok((mut operands, reservation)) => {
+                        input.rows = operands.pop().expect("one prepared source");
+                        input.reservation = reservation;
+                    }
+                    Err(exceeded) => {
+                        input.mark_truncated();
+                        push_memory_budget_diagnostic(diagnostics, exceeded, "reachability_replay");
+                        state.mark_execution_dependent();
+                    }
+                }
+            }
+            input.withholding.has_unmapped_withheld_rows = (input.is_truncated()
+                || result_incomplete)
+                && units::plan_contains_difference(sources);
+            prepared_input = Some(input);
             continuations.push(UnaryPlanContinuation {
                 node_id: current_node_id,
                 terminal_cap: current_terminal_cap,
@@ -170,8 +204,10 @@ pub(super) fn execute_plan(
     let profiling = state.profile.is_some();
     let mut execution = if let Some(input) = prepared_input {
         input
-    } else if let Some(operands) = state.scope.intersect_operands() {
-        let LogicalQueryOperator::Set { op, .. } = plan.logical_node(current_node_id).operator()
+    } else if let Some(operands) = state.scope.take_intersect_operands() {
+        let LogicalQueryOperator::Set {
+            op, authored_path, ..
+        } = plan.logical_node(current_node_id).operator()
         else {
             panic!("prefix continuation requires a set cut");
         };
@@ -179,19 +215,27 @@ pub(super) fn execute_plan(
             operands.len(),
             plan.node(current_node_id).dependencies().len()
         );
-        let (mut rows, _) = combine_set_rows(*op, operands.to_vec(), profiling);
-        state.budget.pipeline_rows = state.budget.pipeline_rows.saturating_add(rows.len());
-        state.step_outputs[current_node_id.index()] = rows.len() as u64;
-        let truncated = if let Some(cap) = current_terminal_cap
-            && rows.len() > cap
+        let (mut execution, _) = combine_set_rows(*op, operands, profiling, state, diagnostics);
+        apply_refused_difference(
+            state,
+            authored_path,
+            &mut execution.rows,
+            &mut execution.withholding,
+        );
+        execution.release_discarded_rows();
+        state.budget.pipeline_rows = state
+            .budget
+            .pipeline_rows
+            .saturating_add(execution.rows.len());
+        state.step_outputs[current_node_id.index()] = execution.rows.len() as u64;
+        if let Some(cap) = current_terminal_cap
+            && execution.rows.len() > cap
         {
-            rows.truncate(cap);
+            execution.truncate_rows(cap);
             push_truncation_diagnostic(diagnostics, &state.budget, cap);
-            true
-        } else {
-            false
-        };
-        PlanExecution::new(rows, truncated)
+            execution.mark_truncated();
+        }
+        execution
     } else {
         execute_plan_node(
             plan,
@@ -206,8 +250,22 @@ pub(super) fn execute_plan(
             None,
         )
     };
-    if !passes_input_rows_through(plan.logical_node(current_node_id).operator()) {
-        forget_withheld_rows_paths(&mut diagnostics[chain_diagnostic_start..]);
+    if !passes_input_rows_through(plan, current_node_id) {
+        if matches!(
+            plan.logical_node(current_node_id).operator(),
+            LogicalQueryOperator::Seed(_)
+        ) {
+            // A qualifying-type gap at one site only affects that site's own
+            // match decision; preserve its path so an enclosing union can still
+            // discharge the same site from another branch.
+            for diagnostic in &mut diagnostics[chain_diagnostic_start..] {
+                if diagnostic.code != CodeQueryDiagnosticCode::QualifyingTypeUnresolved {
+                    diagnostic.withheld_rows_path = None;
+                }
+            }
+        } else {
+            forget_withheld_rows_paths(&mut diagnostics[chain_diagnostic_start..]);
+        }
     }
 
     while let Some(continuation) = continuations.pop() {
@@ -215,7 +273,13 @@ pub(super) fn execute_plan(
             .dependency_started
             .map(elapsed_ns)
             .unwrap_or_default();
-        if !passes_input_rows_through(plan.logical_node(continuation.node_id).operator()) {
+        let operator = plan.logical_node(continuation.node_id).operator();
+        if matches!(operator, LogicalQueryOperator::CallReachability { .. })
+            && let Some(obligations) = state.capability_obligations
+        {
+            obligations.prefix_child(0, &mut diagnostics[chain_diagnostic_start..]);
+        }
+        if !passes_input_rows_through(plan, continuation.node_id) {
             forget_withheld_rows_paths(&mut diagnostics[chain_diagnostic_start..]);
         }
         execution = execute_plan_node(
@@ -238,18 +302,159 @@ pub(super) fn execute_plan(
     execution
 }
 
-/// Whether every row an operator outputs is either one it produced itself or
-/// an input row it passed through unchanged (#5451).
-///
-/// A diagnostic's `withheld_rows_path` is a statement about the rows of the
-/// step that raised it. It stays true of the query's rows only while every
-/// later operator passes rows through; an operator that derives new rows from
-/// its inputs, or keeps some according to another input, can put a gap
-/// upstream into rows of any file.
-fn passes_input_rows_through(operator: &LogicalQueryOperator) -> bool {
+/// Whether a filter or projection demands lazy workspace-wide occurrence
+/// target resolution (`target_id` / `target_kind` / `target_count`), which
+/// makes row survival/values depend on declarations in other files.
+fn filter_reads_occurrence_target(predicates: &[crate::query::QueryRowPredicate]) -> bool {
+    predicates.iter().any(|predicate| {
+        super::pipeline::is_occurrence_target_field(&predicate.field)
+            || matches!(
+                &predicate.operand,
+                crate::query::QueryRowPredicateOperand::Field(field)
+                    if super::pipeline::is_occurrence_target_field(field)
+            )
+    })
+}
+
+fn project_reads_occurrence_target(columns: &[crate::query::QueryRowProjectionColumn]) -> bool {
+    columns
+        .iter()
+        .any(|column| super::pipeline::is_occurrence_target_field(&column.source))
+}
+
+/// The existing Except attribution rules also admit lexical binding-use
+/// traversal, subject to the operand's separate Rust macro check.
+pub(super) fn step_preserves_except_withheld_rows_path(step: &QueryStep) -> bool {
+    match step {
+        QueryStep::Filter(predicates) => !filter_reads_occurrence_target(predicates),
+        QueryStep::Project(columns) => !project_reads_occurrence_target(columns),
+        QueryStep::OccurrencesIn(_)
+        | QueryStep::BindingOf(_)
+        | QueryStep::BindingUses
+        | QueryStep::FileOf
+        | QueryStep::BindingOccurrence
+        | QueryStep::PythonVariableOf
+        | QueryStep::PythonVariablePeers
+        | QueryStep::PythonVariableDefinitions
+        | QueryStep::PythonMissingSelf
+        | QueryStep::IdenticalOperands => true,
+        _ => false,
+    }
+}
+
+/// Procedure lookup, including declaration lookup and executable selection,
+/// only needs the seed file for these languages.
+pub(crate) fn is_strictly_file_local_procedure_language(language: Language) -> bool {
+    matches!(
+        language,
+        Language::Java
+            | Language::JavaScript
+            | Language::TypeScript
+            | Language::Php
+            | Language::Ruby
+            | Language::Kotlin
+    )
+}
+
+/// The redundant Boolean return producer and its environment reads are
+/// confined to the seed file for these audited languages.
+pub(crate) fn is_strictly_file_local_redundant_boolean_branch_language(language: Language) -> bool {
+    matches!(
+        language,
+        Language::Java
+            | Language::JavaScript
+            | Language::TypeScript
+            | Language::Php
+            | Language::Ruby
+            | Language::Kotlin
+            | Language::Scala
+    )
+}
+
+/// Whether both row presence and values stay local through an audited step.
+pub(crate) fn step_is_value_local(
+    step: &QueryStep,
+    covered_languages: impl FnOnce() -> Vec<Language>,
+) -> bool {
+    use crate::query::BranchRelationKind;
+
+    match step {
+        QueryStep::ProcedureOf => {
+            let languages = covered_languages();
+            !languages.is_empty()
+                && languages
+                    .into_iter()
+                    .all(is_strictly_file_local_procedure_language)
+        }
+        QueryStep::BranchRelations(filter)
+            if filter.relations.as_slice() == [BranchRelationKind::RedundantBooleanReturn] =>
+        {
+            let languages = covered_languages();
+            !languages.is_empty()
+                && languages
+                    .into_iter()
+                    .all(is_strictly_file_local_redundant_boolean_branch_language)
+        }
+        QueryStep::FailureHandlerState => {
+            let languages = covered_languages();
+            !languages.is_empty()
+                && languages
+                    .into_iter()
+                    .all(super::failure_handler_state::is_syntax_local_catch_language)
+        }
+        QueryStep::BindingUses => false,
+        _ => step_preserves_except_withheld_rows_path(step),
+    }
+}
+
+/// Whether a structural seed can decide every row from its own file.
+pub(crate) fn seed_is_value_local(seed: &CodeQuerySeed) -> bool {
+    if seed.constrains_qualifying_type()
+        || seed.constrains_callable_signature()
+        || seed.constrains_language_rule()
+    {
+        return false;
+    }
+    let covers_language = |predicate: fn(Language) -> bool| {
+        if seed.languages.is_empty() {
+            Language::ANALYZABLE.into_iter().any(predicate)
+        } else {
+            seed.languages.iter().copied().any(predicate)
+        }
+    };
+    if seed.inside_decl.is_some()
+        && covers_language(super::relations::declaration_owner_may_be_non_lexical)
+    {
+        return false;
+    }
+    !(seed.mentions_kind(NormalizedKind::Call)
+        && covers_language(|language| {
+            crate::analyzer::languages::language_knowledge(language)
+                .is_some_and(|knowledge| knowledge.has_resolution_decided_applications())
+        }))
+}
+
+/// Upstream file attribution survives only if all rows the gap could affect,
+/// including changes to their values, still lie in the named file.
+fn passes_input_rows_through(plan: &PhysicalQueryPlan, node: PhysicalQueryNodeId) -> bool {
+    if let LogicalQueryOperator::Step { step, .. } = plan.logical_node(node).operator() {
+        return step_preserves_except_withheld_rows_path(step)
+            || step_is_value_local(step, || {
+                branch_code_languages(plan, node).map_or_else(Vec::new, |languages| {
+                    languages
+                        .into_iter()
+                        .map(|(language, _)| language)
+                        .collect()
+                })
+            });
+    }
+    operator_preserves_except_withheld_rows_path(plan.logical_node(node).operator())
+}
+
+fn operator_preserves_except_withheld_rows_path(operator: &LogicalQueryOperator) -> bool {
     match operator {
-        LogicalQueryOperator::Seed(_)
-        | LogicalQueryOperator::OccurrenceSeed(_)
+        LogicalQueryOperator::Seed(seed) => seed_is_value_local(seed),
+        LogicalQueryOperator::OccurrenceSeed(_)
         | LogicalQueryOperator::ScopeSeed(_)
         | LogicalQueryOperator::BindingSeed(_)
         | LogicalQueryOperator::GenerationSiteSeed(_)
@@ -258,9 +463,7 @@ fn passes_input_rows_through(operator: &LogicalQueryOperator) -> bool {
         | LogicalQueryOperator::ConfigurationFactsSeed(_)
         | LogicalQueryOperator::DependencyEvidenceSeed(_)
         | LogicalQueryOperator::Limit { .. } => true,
-        LogicalQueryOperator::Step { step, .. } => {
-            matches!(step, QueryStep::Filter(_) | QueryStep::Project(_))
-        }
+        LogicalQueryOperator::Step { step, .. } => step_preserves_except_withheld_rows_path(step),
         LogicalQueryOperator::Set { op, .. } => *op == SetOperator::Union,
         LogicalQueryOperator::CallReachability { .. }
         | LogicalQueryOperator::Correlate { .. }
@@ -268,11 +471,535 @@ fn passes_input_rows_through(operator: &LogicalQueryOperator) -> bool {
     }
 }
 
-/// Withdraw the file attribution of diagnostics whose rows a later operator
-/// no longer passes through.
+/// Withdraw attribution of the withheld rows when a later operator no longer
+/// passes them through. The origin of the upstream diagnostic still holds.
 fn forget_withheld_rows_paths(diagnostics: &mut [CodeQueryDiagnostic]) {
     for diagnostic in diagnostics {
         diagnostic.withheld_rows_path = None;
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExceptIncompleteExclusion {
+    None,
+    RetainCompleteBindings(HashSet<BindingKey>),
+    WithholdPaths(HashSet<String>),
+    WithholdPathsOrRetainBindings {
+        paths: HashSet<String>,
+        retained_bindings: HashMap<String, HashSet<BindingKey>>,
+    },
+    GlobalClear,
+}
+
+/// Receipts certify one binding-use traversal. Each other operator in
+/// the branch must preserve that proof or select only among those rows.
+fn branch_uses_binding_receipts(plan: &PhysicalQueryPlan, mut node: PhysicalQueryNodeId) -> bool {
+    let mut saw_binding_uses = false;
+    loop {
+        let dependencies = plan.node(node).dependencies();
+        match plan.logical_node(node).operator() {
+            LogicalQueryOperator::BindingSeed(_) => {
+                return saw_binding_uses && dependencies.is_empty();
+            }
+            LogicalQueryOperator::Limit { .. }
+            | LogicalQueryOperator::Step {
+                step: QueryStep::Filter(_) | QueryStep::Project(_),
+                ..
+            } => {}
+            LogicalQueryOperator::Step {
+                step: QueryStep::BindingOf(_),
+                ..
+            } if !saw_binding_uses => {}
+            LogicalQueryOperator::Step {
+                step: QueryStep::BindingUses,
+                ..
+            } if !saw_binding_uses => saw_binding_uses = true,
+            _ => return false,
+        }
+        let [dependency] = dependencies else {
+            return false;
+        };
+        node = *dependency;
+    }
+}
+
+struct BindingSeedFilterChain<'a> {
+    seed: &'a crate::query::BindingSeed,
+    filters: Vec<&'a [crate::query::QueryRowPredicate]>,
+}
+
+fn branch_binding_seed_filter_chain(
+    plan: &PhysicalQueryPlan,
+    mut node: PhysicalQueryNodeId,
+) -> Option<BindingSeedFilterChain<'_>> {
+    let mut filters = Vec::new();
+    loop {
+        match (
+            plan.logical_node(node).operator(),
+            plan.node(node).dependencies(),
+        ) {
+            (LogicalQueryOperator::BindingSeed(seed), []) => {
+                return Some(BindingSeedFilterChain { seed, filters });
+            }
+            (
+                LogicalQueryOperator::Step {
+                    step: QueryStep::Filter(predicates),
+                    ..
+                },
+                [input],
+            ) => {
+                filters.push(predicates.as_slice());
+                node = *input;
+            }
+            _ => return None,
+        }
+    }
+}
+
+struct BindingSeedExclusion<'a> {
+    chain: BindingSeedFilterChain<'a>,
+    identity_gap_paths: HashMap<&'a str, bool>,
+}
+
+impl<'a> BindingSeedExclusion<'a> {
+    fn from_branch(
+        plan: &'a PhysicalQueryPlan,
+        node: PhysicalQueryNodeId,
+        gaps: impl Iterator<Item = &'a CodeQueryDiagnostic>,
+    ) -> Option<Self> {
+        let chain = branch_binding_seed_filter_chain(plan, node)?;
+        let mut identity_gap_paths = HashMap::default();
+        for gap in gaps {
+            let path = gap.withheld_rows_path.as_deref()?;
+            WorkspaceRelativePath::new(path).ok()?;
+            *identity_gap_paths.entry(path).or_insert(true) &=
+                gap.code == CodeQueryDiagnosticCode::EnvironmentDerivationIncomplete;
+        }
+        Some(Self {
+            chain,
+            identity_gap_paths,
+        })
+    }
+
+    fn certifies(
+        &self,
+        row: &PipelineRow,
+        binding: &BindingValue,
+        receipts: &environment::BindingReceipts,
+        analyzer: &dyn IAnalyzer,
+    ) -> Option<bool> {
+        let path = except_row_path(row)?;
+        // This strict chain is independently file-local even when
+        // a sibling BindingUses branch requires workspace authority.
+        Some(
+            self.identity_gap_paths
+                .get(path.as_str())
+                .is_none_or(|&identity_only| {
+                    identity_only
+                        && receipts.has_seed_gap_for(binding)
+                        && self.chain.excludes(analyzer, binding)
+                }),
+        )
+    }
+}
+
+impl BindingSeedFilterChain<'_> {
+    fn excludes(&self, analyzer: &dyn IAnalyzer, binding: &BindingValue) -> bool {
+        use pipeline::BindingPredicateDecision::DefinitelyFalse;
+
+        binding.canonical_row().logical_anchor.is_some()
+            && (pipeline::binding_seed_invariant_decision(binding, &self.seed.filter)
+                == DefinitelyFalse
+                || self.filters.iter().any(|predicates| {
+                    pipeline::binding_filter_invariant_decision(analyzer, binding, predicates)
+                        == DefinitelyFalse
+                }))
+    }
+}
+
+fn except_incomplete_exclusion(
+    plan: &PhysicalQueryPlan,
+    node_id: PhysicalQueryNodeId,
+    right_deps: &[PhysicalQueryNodeId],
+    right_diagnostics: &[Vec<CodeQueryDiagnostic>],
+    right_receipts: &[environment::BindingReceipts],
+    left_rows: &[PipelineRow],
+    analyzer: &dyn IAnalyzer,
+) -> ExceptIncompleteExclusion {
+    use ExceptIncompleteExclusion::{
+        GlobalClear, RetainCompleteBindings, WithholdPaths, WithholdPathsOrRetainBindings,
+    };
+
+    if right_diagnostics.iter().any(|branch| {
+        matches!(
+            code_query_completion(false, branch),
+            CodeQueryCompletion::ProvenSubset { .. } | CodeQueryCompletion::Cancelled
+        ) || branch
+            .iter()
+            .any(|gap| gap.impact == CodeQueryDiagnosticImpact::DeclaredNonExhaustive)
+    }) {
+        return GlobalClear;
+    }
+    let incomplete = right_diagnostics
+        .iter()
+        .enumerate()
+        .flat_map(|(index, branch)| {
+            branch
+                .iter()
+                .filter(|gap| gap.impact == CodeQueryDiagnosticImpact::Incomplete)
+                .map(move |gap| (index, gap))
+        });
+    if incomplete.clone().next().is_none() {
+        return ExceptIncompleteExclusion::None;
+    }
+
+    let mut incomplete_branches = Vec::new();
+    let mut use_receipt_eligible = vec![false; right_diagnostics.len()];
+    let mut seed_chains: Vec<_> = (0..right_diagnostics.len()).map(|_| None).collect();
+    for (index, branch) in right_diagnostics.iter().enumerate() {
+        let mut gaps = branch
+            .iter()
+            .filter(|gap| gap.impact == CodeQueryDiagnosticImpact::Incomplete)
+            .peekable();
+        if gaps.peek().is_some() {
+            incomplete_branches.push(index);
+            seed_chains[index] =
+                BindingSeedExclusion::from_branch(plan, right_deps[index], gaps.clone());
+            use_receipt_eligible[index] = branch_uses_binding_receipts(plan, right_deps[index])
+                && gaps.all(|gap| {
+                    matches!(
+                        gap.code,
+                        CodeQueryDiagnosticCode::OccurrenceResolutionIncomplete
+                            | CodeQueryDiagnosticCode::OccurrenceRoleUnsupported
+                            | CodeQueryDiagnosticCode::EnvironmentAxisUnsupported
+                            | CodeQueryDiagnosticCode::EnvironmentDerivationIncomplete
+                            | CodeQueryDiagnosticCode::EnvironmentBoundedWorkLimit
+                    )
+                });
+        }
+    }
+    let receipt_eligible =
+        |index: usize| use_receipt_eligible[index] || seed_chains[index].is_some();
+    let binding_receipt = |row: &PipelineRow, branches: &[usize]| {
+        let PipelineValue::Binding(binding) = &row.value else {
+            return None;
+        };
+        let key = binding.set_difference_key();
+        let mut complete = true;
+        for &index in branches {
+            let receipts = &right_receipts[index];
+            complete &= if let Some(seed) = &seed_chains[index] {
+                seed.certifies(row, binding, receipts, analyzer)?
+            } else {
+                *receipts.uses.get(&key)?
+            };
+        }
+        Some((key, complete))
+    };
+    // Attributed gaps have already crossed only file-local operators. A
+    // file-bearing set key limits every affected row's presence and value
+    // to the same file as the gap.
+    let can_attribute_paths = except_key_names_its_file(plan.logical_node(node_id).output_kind())
+        && file_local_exclusion_operands(plan, node_id);
+    if can_attribute_paths {
+        let mut incomplete_branches_for_path: HashMap<String, Vec<usize>> = HashMap::default();
+        let all_paths_attributed = incomplete.clone().all(|(index, gap)| {
+            let Some(path) = gap
+                .withheld_rows_path
+                .as_deref()
+                .and_then(|path| WorkspaceRelativePath::new(path).ok())
+            else {
+                return false;
+            };
+            let branches = incomplete_branches_for_path
+                .entry(path.as_str().to_owned())
+                .or_default();
+            if branches.last() != Some(&index) {
+                branches.push(index);
+            }
+            true
+        });
+        if all_paths_attributed {
+            // Every left row needs a receipt from each incomplete branch
+            // that can affect its file.
+            let mut retained_bindings: HashMap<_, HashSet<_>> = incomplete_branches_for_path
+                .iter()
+                .filter(|(_, branches)| branches.iter().all(|&index| receipt_eligible(index)))
+                .map(|(path, _)| (path.clone(), HashSet::default()))
+                .collect();
+            let paths = incomplete_branches_for_path.keys().cloned().collect();
+            for row in left_rows {
+                let Some(path) = except_row_path(row) else {
+                    return GlobalClear;
+                };
+                if let Some(retained) = retained_bindings.get_mut(path.as_str()) {
+                    match binding_receipt(row, &incomplete_branches_for_path[path.as_str()]) {
+                        Some((key, true)) => {
+                            retained.insert(key);
+                        }
+                        Some((_, false)) => {}
+                        None => {
+                            retained_bindings.remove(path.as_str());
+                        }
+                    }
+                }
+            }
+            return if retained_bindings.is_empty() {
+                WithholdPaths(paths)
+            } else {
+                WithholdPathsOrRetainBindings {
+                    paths,
+                    retained_bindings,
+                }
+            };
+        }
+    }
+
+    if incomplete_branches
+        .iter()
+        .all(|&index| receipt_eligible(index))
+    {
+        let mut retained_bindings = HashSet::default();
+        for row in left_rows {
+            match binding_receipt(row, &incomplete_branches) {
+                Some((key, true)) => {
+                    retained_bindings.insert(key);
+                }
+                Some((_, false)) => {}
+                None => return GlobalClear,
+            }
+        }
+        RetainCompleteBindings(retained_bindings)
+    } else {
+        GlobalClear
+    }
+}
+
+/// All exclusion operands must be value-local. The plan validates matching
+/// row domains across operands, but a union can carry multiple kinds.
+fn file_local_exclusion_operands(plan: &PhysicalQueryPlan, except: PhysicalQueryNodeId) -> bool {
+    let mut pending: Vec<_> = plan
+        .node(except)
+        .dependencies()
+        .iter()
+        .skip(1)
+        .map(|&operand| (operand, true))
+        .collect();
+    while let Some((node, check_kind)) = pending.pop() {
+        let logical = plan.logical_node(node);
+        if !operator_preserves_except_withheld_rows_path(logical.operator())
+            || (check_kind && !except_key_names_its_file(logical.output_kind()))
+        {
+            return false;
+        }
+        if matches!(
+            logical.operator(),
+            LogicalQueryOperator::Step {
+                step: QueryStep::BindingUses,
+                ..
+            }
+        ) && branch_code_languages(plan, node).is_none_or(|languages| {
+            languages
+                .iter()
+                .any(|(language, _)| *language == Language::Rust)
+        }) {
+            // Rust macro expansion can affect the evidence for a lexical use.
+            return false;
+        }
+        // Only union, filter and project can propagate a mixed row domain.
+        let check_child_kind = check_kind
+            && matches!(
+                logical.operator(),
+                LogicalQueryOperator::Set {
+                    op: SetOperator::Union,
+                    ..
+                } | LogicalQueryOperator::Step {
+                    step: QueryStep::Filter(_) | QueryStep::Project(_),
+                    ..
+                }
+            );
+        pending.extend(
+            plan.node(node)
+                .dependencies()
+                .iter()
+                .map(|&child| (child, check_child_kind)),
+        );
+    }
+    true
+}
+
+fn apply_refused_difference(
+    state: &mut QueryExecutionState<'_>,
+    authored_path: &[usize],
+    rows: &mut Vec<PipelineRow>,
+    removed: &mut DifferenceWithholding,
+) -> usize {
+    let Some(differences) = state.refused_differences.filter(|map| !map.is_empty()) else {
+        return 0;
+    };
+    let prefix = &state.authored_plan_prefix;
+    let withholding = if prefix.is_empty() {
+        differences.get(authored_path)
+    } else {
+        differences.get(&[prefix.as_slice(), authored_path].concat())
+    };
+    let Some(withholding) = withholding else {
+        return 0;
+    };
+    if withholding.global {
+        state.refused_difference_global_clear = true;
+        removed.has_unmapped_withheld_rows = true;
+        removed.retain_rows(rows, |_| false)
+    } else {
+        let (discarded, cleared_globally) = withhold_except_paths_checked(
+            rows,
+            |_, path| withholding.paths.contains(path),
+            removed,
+        );
+        if cleared_globally {
+            state.refused_difference_global_clear = true;
+        }
+        discarded
+    }
+}
+
+/// Merge both physical union implementations in authored arm order. Ordinary
+/// dedup still merges the evidence of duplicates that can actually contribute.
+fn merge_union_arms(
+    branches: &mut [PlanExecution],
+    varies_representative: bool,
+    withholding: &mut DifferenceWithholding,
+) -> usize {
+    if branches.iter().all(|arm| arm.withholding.is_empty()) {
+        return 0;
+    }
+
+    let mut emitted_keys = HashSet::default();
+    let mut discarded = 0;
+    for arm in branches {
+        let before = arm.rows.len();
+        if varies_representative && withholding.has_unmapped_withheld_rows {
+            arm.rows.clear();
+        } else {
+            arm.rows.retain(|row| {
+                let key = row.value.key();
+                if varies_representative && withholding.withheld_union_keys.contains_key(&key) {
+                    return false;
+                }
+                emitted_keys.insert(key);
+                true
+            });
+            withholding.withheld_union_keys.extend(
+                arm.withholding
+                    .withheld_union_keys
+                    .drain()
+                    .filter(|(key, _)| !emitted_keys.contains(key)),
+            );
+            withholding.has_unmapped_withheld_rows |= arm.withholding.has_unmapped_withheld_rows;
+        }
+        discarded += before - arm.rows.len();
+    }
+    if !varies_representative {
+        // Presence is monotonic. Only keys still absent can affect a
+        // representative-sensitive union farther up the plan.
+        withholding
+            .withheld_union_keys
+            .retain(|key, _| !emitted_keys.contains(key));
+    }
+    discarded
+}
+
+fn merge_set_executions(
+    op: SetOperator,
+    mut branches: Vec<PlanExecution>,
+    varies_representative: bool,
+    right_complete: bool,
+    profiling: bool,
+    state: &mut QueryExecutionState<'_>,
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+) -> (PlanExecution, Option<super::pipeline::SetMergeMeasurement>) {
+    let mut withholding = DifferenceWithholding::default();
+    let discarded = if op == SetOperator::Union {
+        merge_union_arms(&mut branches, varies_representative, &mut withholding)
+    } else {
+        let (left, right) = branches.split_first_mut().expect("set has a left operand");
+        withholding = std::mem::take(&mut left.withholding);
+        if op == SetOperator::Intersect {
+            propagate_intersection_withholding(left, right, &mut withholding);
+        } else if right_complete && !withholding.withheld_union_keys.is_empty() {
+            let excluded = right
+                .iter()
+                .flat_map(|arm| arm.rows.iter().map(|row| row.value.set_difference_key()))
+                .collect::<HashSet<_>>();
+            withholding
+                .withheld_union_keys
+                .retain(|key, binding| !match binding {
+                    Some(binding) => excluded.contains(&PipelineKey::Binding(binding.clone())),
+                    None => excluded.contains(key),
+                });
+        }
+        0
+    };
+    // Representative filtering happens before the metered set merge. Return
+    // the pruned branches' row bytes before it reserves a merge index.
+    if discarded != 0 {
+        for branch in &mut branches {
+            branch.release_discarded_rows();
+        }
+    }
+    let (mut execution, mut measurement) =
+        combine_set_rows(op, branches, profiling, state, diagnostics);
+    if let Some(measurement) = &mut measurement {
+        measurement.rows_discarded += discarded;
+    }
+    // A refused exclusion index leaves the difference undecided. A later arm
+    // cannot safely supply a different representative for those lost rows.
+    if op == SetOperator::Except && execution.is_truncated() {
+        withholding.has_unmapped_withheld_rows = true;
+    }
+    execution.withholding = withholding;
+    (execution, measurement)
+}
+
+fn propagate_intersection_withholding(
+    left: &PlanExecution,
+    right: &[PlanExecution],
+    withholding: &mut DifferenceWithholding,
+) {
+    withholding.has_unmapped_withheld_rows |= right
+        .iter()
+        .any(|arm| arm.withholding.has_unmapped_withheld_rows);
+    if right
+        .iter()
+        .all(|arm| arm.withholding.withheld_union_keys.is_empty())
+    {
+        return;
+    }
+
+    // A missing right candidate can withhold a proven left representative.
+    // Only keys still possible in every right operand can cause that loss.
+    let right_keys = right
+        .iter()
+        .map(|arm| {
+            arm.rows
+                .iter()
+                .map(|row| row.value.key())
+                .collect::<HashSet<_>>()
+        })
+        .collect::<Vec<_>>();
+    for row in &left.rows {
+        let key = row.value.key();
+        if right
+            .iter()
+            .any(|arm| arm.withholding.withheld_union_keys.contains_key(&key))
+            && right.iter().zip(&right_keys).all(|(arm, keys)| {
+                keys.contains(&key)
+                    || arm.withholding.withheld_union_keys.contains_key(&key)
+                    || arm.is_truncated()
+            })
+        {
+            withholding.record(&row.value);
+        }
     }
 }
 
@@ -337,7 +1064,7 @@ fn execute_plan_node(
                     &mut terminations,
                     QueryOperatorTermination::CancellationBeforeWork,
                 );
-                PlanExecution::cancelled(Vec::new())
+                PlanExecution::cancelled()
             } else {
                 let execution =
                     execute_occurrence_seed(seed, terminal_cap, state, limits, diagnostics);
@@ -364,7 +1091,7 @@ fn execute_plan_node(
                     &mut terminations,
                     QueryOperatorTermination::CancellationBeforeWork,
                 );
-                PlanExecution::cancelled(Vec::new())
+                PlanExecution::cancelled()
             } else {
                 let execution = execute_environment_seed(
                     EnvironmentSeedKind::Scopes(&seed.filter),
@@ -398,7 +1125,7 @@ fn execute_plan_node(
                     &mut terminations,
                     QueryOperatorTermination::CancellationBeforeWork,
                 );
-                PlanExecution::cancelled(Vec::new())
+                PlanExecution::cancelled()
             } else {
                 let execution = execute_environment_seed(
                     EnvironmentSeedKind::Bindings(&seed.filter),
@@ -435,7 +1162,7 @@ fn execute_plan_node(
                     &mut terminations,
                     QueryOperatorTermination::CancellationBeforeWork,
                 );
-                PlanExecution::cancelled(Vec::new())
+                PlanExecution::cancelled()
             } else {
                 let execution = execute_materialization_seed(
                     MaterializationSeedKind::GenerationSites(&seed.filter),
@@ -469,7 +1196,7 @@ fn execute_plan_node(
                     &mut terminations,
                     QueryOperatorTermination::CancellationBeforeWork,
                 );
-                PlanExecution::cancelled(Vec::new())
+                PlanExecution::cancelled()
             } else {
                 let execution = execute_materialization_seed(
                     MaterializationSeedKind::Exports(&seed.filter),
@@ -503,7 +1230,7 @@ fn execute_plan_node(
                     &mut terminations,
                     QueryOperatorTermination::CancellationBeforeWork,
                 );
-                PlanExecution::cancelled(Vec::new())
+                PlanExecution::cancelled()
             } else {
                 let execution = execute_path_seed(
                     &seed.filter,
@@ -552,7 +1279,7 @@ fn execute_plan_node(
                     &mut terminations,
                     QueryOperatorTermination::CancellationBeforeWork,
                 );
-                PlanExecution::cancelled(Vec::new())
+                PlanExecution::cancelled()
             } else {
                 let execution = execute_configuration_facts_seed(
                     seed,
@@ -576,7 +1303,12 @@ fn execute_plan_node(
         }
         (
             PhysicalQueryOperator::CallReachability,
-            LogicalQueryOperator::CallReachability { sinks, depth, .. },
+            LogicalQueryOperator::CallReachability {
+                sinks,
+                depth,
+                authored_path,
+                ..
+            },
         ) => {
             let child = dependency_execution
                 .expect("call reachability has a source dependency")
@@ -588,6 +1320,7 @@ fn execute_plan_node(
                     token,
                     child,
                     sinks,
+                    authored_path,
                     *depth,
                     state,
                     limits,
@@ -606,7 +1339,7 @@ fn execute_plan_node(
                     &mut terminations,
                     QueryOperatorTermination::CancellationBeforeWork,
                 );
-                PlanExecution::cancelled(Vec::new())
+                PlanExecution::cancelled()
             } else {
                 let execution = execute_seed(seed, terminal_cap, state, limits, diagnostics);
                 if terminal_cap.is_some_and(|cap| execution.rows.len() >= cap) {
@@ -663,6 +1396,19 @@ fn execute_plan_node(
                     ..child
                 }
             } else {
+                if let Some(obligations) = state.capability_obligations {
+                    let node = plan.logical_node(node_id);
+                    obligations.install(
+                        &state.authored_plan_prefix,
+                        node.authored_step_branch(),
+                        node.authored_step_index()
+                            .expect("an authored step records its index"),
+                        diagnostics,
+                    );
+                    // Preflight coverage is separate from row-dependent step
+                    // diagnostics and keeps its normal presentation identity.
+                    own_diagnostic_start = diagnostics.len();
+                }
                 if matches!(step, QueryStep::ImportsOf | QueryStep::ImportersOf) {
                     let languages = if step == &QueryStep::ImportersOf {
                         // Reverse imports cover every possible importing source,
@@ -670,7 +1416,14 @@ fn execute_plan_node(
                         Language::ANALYZABLE.to_vec()
                     } else {
                         branch_code_languages(plan, node_id)
-                            .map(|languages| languages.into_iter().collect::<Vec<_>>())
+                            .map(|languages| {
+                                let mut languages = languages
+                                    .into_iter()
+                                    .map(|(language, _)| language)
+                                    .collect::<Vec<_>>();
+                                languages.dedup();
+                                languages
+                            })
                             .unwrap_or_else(|| Language::ANALYZABLE.to_vec())
                     };
                     if let Err(error) = state.analyzer.require_workspace_languages(&languages) {
@@ -682,6 +1435,23 @@ fn execute_plan_node(
                 let mut instrumentation = profiling.then(QueryStepInstrumentation::default);
                 let depth_answer_start = state.depth_answers.len();
                 let child_truncated = child.is_truncated();
+                let mut withholding = child.withholding;
+                if !matches!(step, QueryStep::Filter(_) | QueryStep::Project(_)) {
+                    withholding.lose_key_mapping();
+                }
+                let demand = if state.scope.branch_path().is_empty()
+                    && plan.node(plan.root()).dependencies().first() == Some(&node_id)
+                    && matches!(step, QueryStep::ControlRelations(filter)
+                    if filter.relations.as_slice() == [brokk_bifrost_core::analyzer::structural::control_relation::ControlRelationKind::Reaches]
+                        && (filter.exit_partitions.is_empty()
+                            || filter.exit_partitions.contains(
+                                &brokk_bifrost_core::analyzer::structural::control_relation::ControlExitPartition::DERIVED_TODAY
+                            ))) {
+                    state.scope.control_reaches_demand.clone()
+                } else {
+                    None
+                };
+                let applied_demand = std::cell::Cell::new(false);
                 let mut stepped = apply_plan_step(
                     step,
                     token,
@@ -690,6 +1460,7 @@ fn execute_plan_node(
                     *final_in_authored_suffix,
                     child.rows,
                     child_truncated,
+                    child.reservation,
                     state,
                     limits,
                     plan.logical_node(node_id)
@@ -697,6 +1468,7 @@ fn execute_plan_node(
                         .step_output_cap(terminal_cap),
                     diagnostics,
                     instrumentation.as_mut(),
+                    demand.as_ref().map(|demand| (demand, &applied_demand)),
                 );
                 if let Some(key) = plan.logical_node(node_id).depth_bound_key() {
                     let key = state.scope.depth_bound_key(key);
@@ -730,7 +1502,7 @@ fn execute_plan_node(
                 attribute_step_diagnostics(
                     plan.logical_node(node_id).authored_step_index(),
                     step,
-                    input_rows,
+                    (!applied_demand.get()).then_some(input_rows),
                     &stepped,
                     state,
                     own_diagnostic_start,
@@ -739,6 +1511,7 @@ fn execute_plan_node(
                 if child_truncated {
                     stepped.mark_truncated();
                 }
+                stepped.withholding = withholding;
                 stepped
             }
         }
@@ -752,7 +1525,7 @@ fn execute_plan_node(
             let parallel = execute_parallel_seed_union(
                 plan,
                 token,
-                physical_node.dependencies(),
+                node_id,
                 state,
                 limits,
                 terminal_cap,
@@ -787,7 +1560,12 @@ fn execute_plan_node(
             PhysicalQueryOperator::SequentialUnion
             | PhysicalQueryOperator::SequentialIntersection
             | PhysicalQueryOperator::SequentialExcept,
-            LogicalQueryOperator::Set { op, .. },
+            LogicalQueryOperator::Set {
+                op,
+                authored_path,
+                varies_representative,
+                ..
+            },
         ) => {
             if state
                 .cancellation
@@ -798,7 +1576,7 @@ fn execute_plan_node(
                     &mut terminations,
                     QueryOperatorTermination::CancellationBeforeWork,
                 );
-                PlanExecution::cancelled(Vec::new())
+                PlanExecution::cancelled()
             } else {
                 debug_assert_eq!(
                     physical_operator,
@@ -809,6 +1587,16 @@ fn execute_plan_node(
                     }
                 );
                 let dependencies = physical_node.dependencies();
+                let child_has_refused_difference = |state: &QueryExecutionState<'_>, index| {
+                    state.refused_differences.is_some_and(|differences| {
+                        differences.keys().any(|path| {
+                            path.strip_prefix(state.authored_plan_prefix.as_slice())
+                                .and_then(|path| path.strip_prefix(authored_path.as_ref()))
+                                .and_then(|child_path| child_path.first())
+                                .is_some_and(|&child| child == index)
+                        })
+                    })
+                };
                 let applicable: Vec<_> = dependencies
                     .iter()
                     .map(|dependency| {
@@ -816,17 +1604,19 @@ fn execute_plan_node(
                     })
                     .collect();
                 let mut remaining_applicable = applicable.iter().filter(|value| **value).count();
-                let mut branch_rows = Vec::with_capacity(dependencies.len());
+                let mut branches = Vec::with_capacity(dependencies.len());
                 // Each branch's diagnostics stay in their own vector until the
                 // retry pass below decides which attempt survives; they are
                 // appended in branch order afterwards.
                 let mut branch_diagnostics: Vec<Vec<CodeQueryDiagnostic>> =
                     Vec::with_capacity(dependencies.len());
+                let mut branch_binding_receipts = Vec::new();
                 let mut branch_attempts: Vec<BranchAttempt> =
                     Vec::with_capacity(dependencies.len());
                 let mut cancelled_child = None;
                 let mut complete_prefix = true;
                 let mut empty_operand = false;
+                let mut byte_refusal = false;
                 for (index, dependency) in dependencies.iter().copied().enumerate() {
                     let mut branch_limits = fair_branch_limits(
                         &state.budget,
@@ -856,16 +1646,31 @@ fn execute_plan_node(
                     let dependency_started = profiling.then(Instant::now);
                     let outer_depth_answers = std::mem::take(&mut state.depth_answers);
                     let outer_depth_status = state.depth_bound_status.take();
-                    let mut child = execute_plan(
-                        plan,
-                        token,
-                        dependency,
-                        state,
-                        branch_limits,
-                        None,
-                        &mut child_diagnostics,
-                        profile_branch,
-                    );
+                    let outer_receipts = (*op == SetOperator::Except).then(|| {
+                        state
+                            .environment_cache
+                            .take_binding_receipts(state.analyzer)
+                    });
+                    let mut child = {
+                        let mut scoped = state.enter_isolated_reporting_scope();
+                        execute_plan(
+                            plan,
+                            token,
+                            dependency,
+                            &mut scoped,
+                            branch_limits,
+                            None,
+                            &mut child_diagnostics,
+                            profile_branch,
+                        )
+                    };
+                    if let Some(outer_receipts) = outer_receipts {
+                        branch_binding_receipts.push(
+                            state
+                                .environment_cache
+                                .replace_binding_receipts(state.analyzer, outer_receipts),
+                        );
+                    }
                     let child_depth_answers =
                         std::mem::replace(&mut state.depth_answers, outer_depth_answers);
                     let child_depth_status = state.depth_bound_status.take();
@@ -889,7 +1694,7 @@ fn execute_plan_node(
                     input_rows = input_rows.saturating_add(child.rows.len());
                     rows_visited = rows_visited.saturating_add(child.rows.len());
                     let prefix_started = profiling.then(Instant::now);
-                    prefix_branch_rows(&mut child.rows, index);
+                    prefix_branch_rows(&mut child, index, state, &mut child_diagnostics);
                     prefix_branch_diagnostics(&mut child_diagnostics, index);
                     if let Some(started) = prefix_started {
                         merge_ns = merge_ns.saturating_add(elapsed_ns(started));
@@ -907,14 +1712,15 @@ fn execute_plan_node(
                     // every evaluated operand has complete coverage. Otherwise
                     // preserve the ordinary merge and starved-branch retry.
                     complete_prefix &= !child.is_truncated()
+                        && child.withholding.is_empty()
+                        && !child_has_refused_difference(state, index)
                         && !child_diagnostics.iter().any(|diagnostic| {
                             diagnostic.impact == CodeQueryDiagnosticImpact::Incomplete
                         });
-                    // A seed-narrowed except is one unit of a whole execution
-                    // whose minuend can be non-empty in another file. That
-                    // execution evaluates the subtrahends over this file too,
-                    // so the unit must, or its summed work and diagnostics
-                    // would understate the whole run's.
+                    // A complete empty operand in a seed scope may have
+                    // matches elsewhere in the workspace. Keep evaluating
+                    // the other operands to report their coverage over these
+                    // seeds, as a whole run with those matches would.
                     let ends_operator = complete_prefix
                         && !child.is_cancelled()
                         && child.rows.is_empty()
@@ -922,10 +1728,12 @@ fn execute_plan_node(
                         && match op {
                             SetOperator::Intersect => {
                                 state.scope.intersect_prefix_capture().is_none()
+                                    && state.scope.seed_files().is_none()
                             }
                             SetOperator::Except => state.scope.seed_files().is_none(),
                             SetOperator::Union => true,
                         };
+                    byte_refusal = child_diagnostics.iter().any(is_pipeline_byte_refusal);
                     branch_diagnostics.push(child_diagnostics);
                     if child.is_cancelled() {
                         push_operator_termination(
@@ -945,7 +1753,10 @@ fn execute_plan_node(
                         depth_answers: child_depth_answers,
                     });
                     state.pin_rows_if_retaining(&child.rows);
-                    branch_rows.push(child.rows);
+                    branches.push(child);
+                    if byte_refusal {
+                        break;
+                    }
                     if ends_operator {
                         empty_operand = true;
                         if index + 1 < dependencies.len() {
@@ -996,7 +1807,7 @@ fn execute_plan_node(
                         break;
                     }
                 }
-                if cancelled_child.is_none() && !empty_operand {
+                if cancelled_child.is_none() && !empty_operand && !byte_refusal {
                     // Branch 0 ran under a share of the leftovers computed
                     // before any branch had run, so a dominant first branch
                     // starves against branches that then leave their share
@@ -1045,16 +1856,29 @@ fn execute_plan_node(
                         let dependency_started = profiling.then(Instant::now);
                         let outer_depth_answers = std::mem::take(&mut state.depth_answers);
                         let outer_depth_status = state.depth_bound_status.take();
-                        let mut child = execute_plan(
-                            plan,
-                            token,
-                            dependencies[index],
-                            state,
-                            retry_limits,
-                            None,
-                            &mut retry_diagnostics,
-                            profile_branch,
-                        );
+                        let outer_receipts = (*op == SetOperator::Except).then(|| {
+                            state
+                                .environment_cache
+                                .take_binding_receipts(state.analyzer)
+                        });
+                        let mut child = {
+                            let mut scoped = state.enter_isolated_reporting_scope();
+                            execute_plan(
+                                plan,
+                                token,
+                                dependencies[index],
+                                &mut scoped,
+                                retry_limits,
+                                None,
+                                &mut retry_diagnostics,
+                                profile_branch,
+                            )
+                        };
+                        let retry_receipts = outer_receipts.map(|outer_receipts| {
+                            state
+                                .environment_cache
+                                .replace_binding_receipts(state.analyzer, outer_receipts)
+                        });
                         let child_depth_answers =
                             std::mem::replace(&mut state.depth_answers, outer_depth_answers);
                         let child_depth_status = state.depth_bound_status.take();
@@ -1069,7 +1893,7 @@ fn execute_plan_node(
                         }
                         rows_visited = rows_visited.saturating_add(child.rows.len());
                         let prefix_started = profiling.then(Instant::now);
-                        prefix_branch_rows(&mut child.rows, index);
+                        prefix_branch_rows(&mut child, index, state, &mut retry_diagnostics);
                         prefix_branch_diagnostics(&mut retry_diagnostics, index);
                         if let Some(started) = prefix_started {
                             merge_ns = merge_ns.saturating_add(elapsed_ns(started));
@@ -1080,6 +1904,9 @@ fn execute_plan_node(
                                 QueryOperatorTermination::DependencyCancelled,
                             );
                             branch_diagnostics[index] = retry_diagnostics;
+                            if let Some(receipts) = retry_receipts {
+                                branch_binding_receipts[index] = receipts;
+                            }
                             branch_attempts[index].depth_bound_status = child_depth_status;
                             branch_attempts[index].depth_answers = child_depth_answers;
                             cancelled_child = Some(child);
@@ -1091,16 +1918,25 @@ fn execute_plan_node(
                         // so a retry against an already-spent row budget can
                         // return less than the first attempt did. Keep the
                         // attempt that saw more of the branch.
-                        if child.is_truncated() && child.rows.len() <= branch_rows[index].len() {
+                        if retry_diagnostics.iter().any(is_pipeline_byte_refusal) {
+                            byte_refusal = true;
+                            branch_attempts[index].truncated = true;
+                            branch_diagnostics[index].extend(retry_diagnostics);
+                            break;
+                        }
+                        if child.is_truncated() && child.rows.len() <= branches[index].rows.len() {
                             continue;
                         }
                         input_rows = input_rows
-                            .saturating_sub(branch_rows[index].len())
+                            .saturating_sub(branches[index].rows.len())
                             .saturating_add(child.rows.len());
                         branch_attempts[index].truncated = child.is_truncated();
                         state.pin_rows_if_retaining(&child.rows);
-                        branch_rows[index] = child.rows;
+                        branches[index] = child;
                         branch_diagnostics[index] = retry_diagnostics;
+                        if let Some(receipts) = retry_receipts {
+                            branch_binding_receipts[index] = receipts;
+                        }
                         branch_attempts[index].starved = false;
                         branch_attempts[index].depth_bound_status = child_depth_status;
                         branch_attempts[index].depth_answers = child_depth_answers;
@@ -1116,7 +1952,10 @@ fn execute_plan_node(
                     source = plan.node(source).dependencies()[0];
                 }
                 if *op == SetOperator::Except && node_id == source {
-                    let complete_empty = branch_rows.first().is_some_and(Vec::is_empty)
+                    let complete_empty = branches
+                        .first()
+                        .is_some_and(|arm| arm.rows.is_empty() && arm.withholding.is_empty())
+                        && !child_has_refused_difference(state, 0)
                         && branch_attempts
                             .first()
                             .is_some_and(|attempt| !attempt.truncated)
@@ -1134,52 +1973,43 @@ fn execute_plan_node(
                     );
                 }
                 let truncated = branch_attempts.iter().any(|attempt| attempt.truncated);
-                // A scoped BindingUses query can withhold just the binders
-                // whose reference scope is incomplete. Other incomplete
-                // exclusion branches have no per-binding coverage, so none
-                // of their difference rows can support a negative finding.
                 let incomplete_exclusion = if *op != SetOperator::Except {
-                    None
-                } else if branch_attempts
-                    .iter()
-                    .skip(1)
-                    .any(|attempt| attempt.truncated)
-                {
-                    Some(false)
-                } else {
-                    let incomplete = branch_diagnostics
+                    ExceptIncompleteExclusion::None
+                } else if byte_refusal
+                    || branch_attempts
                         .iter()
                         .skip(1)
-                        .flatten()
-                        .filter(|diagnostic| {
-                            diagnostic.impact == CodeQueryDiagnosticImpact::Incomplete
-                        })
-                        .collect::<Vec<_>>();
-                    if incomplete.is_empty() {
-                        None
-                    } else {
-                        let scope_diagnostics = incomplete.iter().all(|diagnostic| {
-                            matches!(
-                                diagnostic.code,
-                                CodeQueryDiagnosticCode::OccurrenceResolutionIncomplete
-                                    | CodeQueryDiagnosticCode::OccurrenceRoleUnsupported
-                                    | CodeQueryDiagnosticCode::EnvironmentAxisUnsupported
-                                    | CodeQueryDiagnosticCode::EnvironmentDerivationIncomplete
-                                    | CodeQueryDiagnosticCode::EnvironmentBoundedWorkLimit
-                            )
-                        });
-                        let left_bindings_are_covered = branch_rows.first().is_some_and(|rows| {
-                            rows.iter().all(|row| match &row.value {
-                                PipelineValue::Binding(binding) => state
-                                    .environment_cache
-                                    .binding_use_completeness(state.analyzer, binding)
-                                    .is_some(),
-                                _ => false,
-                            })
-                        });
-                        Some(scope_diagnostics && left_bindings_are_covered)
-                    }
+                        .any(|attempt| attempt.truncated)
+                {
+                    ExceptIncompleteExclusion::GlobalClear
+                } else {
+                    except_incomplete_exclusion(
+                        plan,
+                        node_id,
+                        &dependencies[1..],
+                        branch_diagnostics.get(1..).unwrap_or_default(),
+                        branch_binding_receipts.get(1..).unwrap_or_default(),
+                        branches
+                            .first()
+                            .map_or(&[], |branch| branch.rows.as_slice()),
+                        state.analyzer,
+                    )
                 };
+                let arm_complete = |index: usize| {
+                    !child_has_refused_difference(state, index)
+                        && !branch_attempts[index].truncated
+                        && code_query_completion(false, &branch_diagnostics[index])
+                            == CodeQueryCompletion::Complete
+                };
+                let left_complete = incomplete_exclusion == ExceptIncompleteExclusion::None
+                    || (!branch_attempts.is_empty() && arm_complete(0));
+                let right_complete = *op == SetOperator::Except
+                    && !byte_refusal
+                    && branch_attempts.len() == dependencies.len()
+                    && branches
+                        .first()
+                        .is_some_and(|arm| !arm.withholding.withheld_union_keys.is_empty())
+                    && (1..branch_attempts.len()).all(arm_complete);
                 let qualifying_diagnostic_start = diagnostics.len();
                 for mut branch in branch_diagnostics {
                     diagnostics.append(&mut branch);
@@ -1187,30 +2017,63 @@ fn execute_plan_node(
                 work_started = profiling.then(|| state_execution_work_snapshot(state));
                 cache_started = state.cache_profile;
                 own_diagnostic_start = diagnostics.len();
-                if let Some(child) = cancelled_child {
+                if let Some(mut child) = cancelled_child {
                     disposition = QueryOperatorDisposition::Skipped;
+                    if *op == SetOperator::Except {
+                        child.truncate_rows(0);
+                    }
                     child
                 } else if node_id == plan.node(plan.root()).dependencies()[0]
                     && let Some(capture) = state.scope.intersect_prefix_capture()
                 {
-                    *capture.lock().expect("prefix capture lock is not poisoned") =
-                        Some(branch_rows);
-                    PlanExecution::new(Vec::new(), truncated)
+                    // Continuations consume only complete prefix products.
+                    // Move each admitted branch with its live reservation.
+                    let has_withholding = branches.iter().any(|arm| !arm.withholding.is_empty());
+                    if !has_withholding {
+                        *capture.lock().expect("prefix capture lock is not poisoned") =
+                            Some(branches);
+                    }
+                    PlanExecution::new(
+                        Vec::new(),
+                        truncated || has_withholding,
+                        MemoryReservation::empty(),
+                    )
                 } else {
                     let merge_started = profiling.then(Instant::now);
                     if let Some(sites) = state
                         .sink_demand
                         .as_ref()
                         .and_then(|demand| demand.for_node(node_id))
-                        && let Some(first) = branch_rows.first_mut()
+                        && let Some(first) = branches.first_mut()
                     {
                         // Full dependency rows still decide identity-based
                         // intersection/exclusion. Only demanded left rows can
                         // contribute terminal endpoints to the result.
-                        first.retain(|row| sites.contains(&row.value));
+                        first.rows.retain(|row| sites.contains(&row.value));
+                        first.release_discarded_rows();
                     }
-                    let (mut rows, merge_measurement) =
-                        combine_set_rows(*op, branch_rows, profiling);
+                    let (mut merged, merge_measurement) = if byte_refusal
+                        && *op != SetOperator::Union
+                        && branches.len() < dependencies.len()
+                    {
+                        let mut execution = PlanExecution::truncated();
+                        execution.withholding.has_unmapped_withheld_rows = *op
+                            == SetOperator::Except
+                            || branches.iter().any(|arm| !arm.withholding.is_empty());
+                        (execution, None)
+                    } else {
+                        merge_set_executions(
+                            *op,
+                            branches,
+                            *varies_representative,
+                            right_complete,
+                            profiling,
+                            state,
+                            diagnostics,
+                        )
+                    };
+                    let rows = &mut merged.rows;
+                    let withholding = &mut merged.withholding;
                     if *op == SetOperator::Union {
                         discharge_decided_qualifying_sites(
                             rows.iter().filter_map(qualifying_pipeline_site),
@@ -1218,27 +2081,51 @@ fn execute_plan_node(
                             qualifying_diagnostic_start,
                         );
                     }
-                    let incomplete_rows_discarded = match incomplete_exclusion {
-                        Some(true) => {
-                            let before = rows.len();
-                            rows.retain(|row| match &row.value {
-                                PipelineValue::Binding(binding) => {
-                                    state
-                                        .environment_cache
-                                        .binding_use_completeness(state.analyzer, binding)
-                                        == Some(true)
-                                }
-                                _ => false,
-                            });
-                            before.saturating_sub(rows.len())
+                    if !left_complete && incomplete_exclusion != ExceptIncompleteExclusion::None {
+                        withholding.has_unmapped_withheld_rows = true;
+                    }
+                    let binding_is_retained =
+                        |row: &PipelineRow, retained: &HashSet<BindingKey>| {
+                            matches!(&row.value, PipelineValue::Binding(binding)
+                                if retained.contains(&binding.set_difference_key()))
+                        };
+                    let mut incomplete_rows_discarded = match incomplete_exclusion {
+                        ExceptIncompleteExclusion::RetainCompleteBindings(retained_bindings) => {
+                            withholding.retain_rows(rows, |row| {
+                                binding_is_retained(row, &retained_bindings)
+                            })
                         }
-                        Some(false) => {
-                            let count = rows.len();
-                            rows.clear();
-                            count
+                        ExceptIncompleteExclusion::WithholdPaths(paths) => {
+                            withhold_except_paths_checked(
+                                rows,
+                                |_, path| paths.contains(path),
+                                withholding,
+                            )
+                            .0
                         }
-                        None => 0,
+                        ExceptIncompleteExclusion::WithholdPathsOrRetainBindings {
+                            paths,
+                            retained_bindings,
+                        } => {
+                            withhold_except_paths_checked(
+                                rows,
+                                |row, path| {
+                                    paths.contains(path)
+                                        && !retained_bindings.get(path).is_some_and(|retained| {
+                                            binding_is_retained(row, retained)
+                                        })
+                                },
+                                withholding,
+                            )
+                            .0
+                        }
+                        ExceptIncompleteExclusion::GlobalClear => {
+                            withholding.retain_rows(rows, |_| false)
+                        }
+                        ExceptIncompleteExclusion::None => 0,
                     };
+                    incomplete_rows_discarded +=
+                        apply_refused_difference(state, authored_path, rows, withholding);
                     if let Some(started) = merge_started {
                         merge_ns = merge_ns.saturating_add(elapsed_ns(started));
                     }
@@ -1266,7 +2153,11 @@ fn execute_plan_node(
                         );
                         rows.truncate(cap);
                     }
-                    PlanExecution::new(rows, truncated)
+                    if truncated {
+                        merged.mark_truncated();
+                    }
+                    merged.release_discarded_rows();
+                    merged
                 }
             }
         }
@@ -1308,7 +2199,7 @@ fn execute_plan_node(
                 rows_discarded = Some(child.rows.len() - *count);
                 push_operator_termination(&mut terminations, QueryOperatorTermination::ResultLimit);
                 push_truncation_diagnostic(diagnostics, &state.budget, *count);
-                child.rows.truncate(*count);
+                child.truncate_rows(*count);
                 child.mark_configured_cap();
             }
             child
@@ -1327,7 +2218,7 @@ fn execute_plan_node(
                     &mut terminations,
                     QueryOperatorTermination::CancellationBeforeWork,
                 );
-                PlanExecution::cancelled(Vec::new())
+                PlanExecution::cancelled()
             } else {
                 // The code input is branch 0 and the configuration input is
                 // branch 1, in both row provenance and diagnostics. Each runs
@@ -1348,16 +2239,19 @@ fn execute_plan_node(
                         branch.push(index);
                     }
                     let dependency_started = profiling.then(Instant::now);
-                    let mut child = execute_plan(
-                        plan,
-                        token,
-                        dependency,
-                        state,
-                        branch_limits,
-                        None,
-                        &mut child_diagnostics,
-                        profile_branch,
-                    );
+                    let mut child = {
+                        let mut scoped = state.enter_isolated_reporting_scope();
+                        execute_plan(
+                            plan,
+                            token,
+                            dependency,
+                            &mut scoped,
+                            branch_limits,
+                            None,
+                            &mut child_diagnostics,
+                            profile_branch,
+                        )
+                    };
                     if let Some(started) = dependency_started {
                         dependency_execution_ns =
                             dependency_execution_ns.saturating_add(elapsed_ns(started));
@@ -1368,7 +2262,7 @@ fn execute_plan_node(
                     }
                     input_rows = input_rows.saturating_add(child.rows.len());
                     rows_visited = rows_visited.saturating_add(child.rows.len());
-                    prefix_branch_rows(&mut child.rows, index);
+                    prefix_branch_rows(&mut child, index, state, &mut child_diagnostics);
                     prefix_branch_diagnostics(&mut child_diagnostics, index);
                     diagnostics.append(&mut child_diagnostics);
                     if child.is_cancelled() {
@@ -1391,7 +2285,9 @@ fn execute_plan_node(
                 } else {
                     let configuration = inputs.pop().expect("the configuration input ran");
                     let code = inputs.pop().expect("the code input ran");
-                    let execution = match logical_operator {
+                    let has_withholding =
+                        !code.withholding.is_empty() || !configuration.withholding.is_empty();
+                    let mut execution = match logical_operator {
                         LogicalQueryOperator::Correlate {
                             relation: CrossDomainRelation::DependencyConfiguration(relation),
                             configuration_seeds,
@@ -1442,6 +2338,7 @@ fn execute_plan_node(
                         ),
                         _ => unreachable!("cross-domain physical operators run cross-domain nodes"),
                     };
+                    execution.withholding.has_unmapped_withheld_rows |= has_withholding;
                     if terminal_cap.is_some_and(|cap| execution.rows.len() >= cap) {
                         push_operator_termination(
                             &mut terminations,
@@ -1538,6 +2435,8 @@ fn execute_plan_node(
             result_cancelled: execution.is_cancelled(),
         });
     }
+    #[cfg(test)]
+    super::seed_memo_lifetime_tests::observe_operator(physical_operator, &execution, state);
     execution
 }
 
@@ -1591,7 +2490,7 @@ fn retry_can_progress(
 pub(super) fn execute_parallel_seed_union(
     plan: &PhysicalQueryPlan,
     token: QueryToken<'_>,
-    dependencies: &[PhysicalQueryNodeId],
+    node_id: PhysicalQueryNodeId,
     state: &mut QueryExecutionState<'_>,
     limits: CodeQueryExecutionLimits,
     terminal_cap: Option<usize>,
@@ -1599,12 +2498,23 @@ pub(super) fn execute_parallel_seed_union(
     profile_branch: &Option<Vec<usize>>,
     profiling: bool,
 ) -> ParallelUnionExecution {
+    let dependencies = plan.node(node_id).dependencies();
+    let LogicalQueryOperator::Set {
+        varies_representative,
+        ..
+    } = plan.logical_node(node_id).operator()
+    else {
+        unreachable!("parallel union implements a set operator");
+    };
     debug_assert_eq!(dependencies.len(), 2);
     debug_assert!(dependencies.iter().all(|dependency| matches!(
         plan.node(*dependency).operator(),
         PhysicalQueryOperator::SeedScan
     )));
     debug_assert_ne!(dependencies[0], dependencies[1]);
+
+    // The workers share this grant but have disjoint memo state.
+    state.evict_seed_cache();
 
     let coordinator = FairSeedBudgetCoordinator::new(
         state.budget,
@@ -1624,6 +2534,13 @@ pub(super) fn execute_parallel_seed_union(
     let environment_cache = state.environment_cache.fork_empty();
     let scheduler_workers = state.scheduler_workers;
     let base_budget = state.budget;
+    let shared_memory_budget = state.memory_budget.clone();
+    let memory_peak = state.memory_peak.clone();
+    // A branch starts with the parent's target identity and refresh refusal.
+    let import_refresh_refusal = state.import_refresh_refusal;
+    let refused_differences = state.refused_differences;
+    let authored_plan_prefix = &state.authored_plan_prefix;
+    let capability_obligations = state.capability_obligations;
     let base_profile_branch = profile_branch.as_deref().unwrap_or_default().to_vec();
     let scheduled = BoundedReadyScheduler::new(scheduler_workers).run(
         dependencies.len(),
@@ -1639,14 +2556,21 @@ pub(super) fn execute_parallel_seed_union(
                     workspace: None,
                     cancellation,
                     scope: scope.clone(),
+                    refused_differences,
+                    authored_plan_prefix: authored_plan_prefix.clone(),
+                    capability_obligations,
+                    refused_difference_global_clear: false,
                     scanned_languages: scanned_languages.clone(),
                     step_outputs: vec![0; plan.node_count()],
                     candidate_sites: HashSet::default(),
                     receiver_budget_override,
                     budget: base_budget,
+                    memory_budget: shared_memory_budget.clone(),
+                    memory_peak: memory_peak.clone(),
                     // Parallel union dependencies are seed scans only.
                     depth_bound_status: None,
                     depth_answers: Vec::new(),
+                    seed_memo_enabled: true,
                     seed_cache: CaptureScopedMemo::default(),
                     // Parallel branches dedupe shared per-file charges
                     // through the coordinator ledger, not this one.
@@ -1683,6 +2607,7 @@ pub(super) fn execute_parallel_seed_union(
                     call_shape_work: CodeQuerySemanticWork::default(),
                     import_graph: None,
                     import_graph_content: None,
+                    import_refresh_refusal,
                     direct_import_layer: None,
                     direct_import_layer_content: None,
                     deferred_derived_builds: HashSet::default(),
@@ -1694,6 +2619,7 @@ pub(super) fn execute_parallel_seed_union(
                     access_mode,
                     access_failure: None,
                     parallel_seed_budget: Some(lease.clone()),
+                    java_write_sites: Default::default(),
                     scheduler_workers,
                     reuse: ReuseVerdict::Content,
                 };
@@ -1756,9 +2682,6 @@ pub(super) fn execute_parallel_seed_union(
                     execution,
                     candidate_sites: std::mem::take(&mut branch_state.candidate_sites),
                     diagnostics: branch_diagnostics,
-                    seed_cache: branch_state
-                        .seed_cache
-                        .read_mut(&memo_attribution(branch_state.analyzer), std::mem::take),
                     cache_profile: branch_state.cache_profile,
                     operators,
                     access_path,
@@ -1785,7 +2708,7 @@ pub(super) fn execute_parallel_seed_union(
     }
 
     let mut input_rows = 0usize;
-    let mut branch_rows = Vec::with_capacity(dependencies.len());
+    let mut branches = Vec::with_capacity(dependencies.len());
     let mut truncated = false;
     let mut cancelled_child = None;
     let prefix_started = profiling.then(Instant::now);
@@ -1794,23 +2717,18 @@ pub(super) fn execute_parallel_seed_union(
         input_rows = input_rows.saturating_add(result.execution.rows.len());
         let contributes_to_public_prefix = cancelled_child.is_none();
         if contributes_to_public_prefix {
-            prefix_branch_rows(&mut result.execution.rows, branch);
+            prefix_branch_rows(
+                &mut result.execution,
+                branch,
+                state,
+                &mut result.diagnostics,
+            );
             prefix_branch_diagnostics(&mut result.diagnostics, branch);
             diagnostics.append(&mut result.diagnostics);
             truncated |= result.execution.is_truncated();
         }
 
         state.candidate_sites.extend(result.candidate_sites);
-        for (key, cached) in result.seed_cache {
-            assert!(
-                state
-                    .seed_cache
-                    .read_mut(&memo_attribution(state.analyzer), |cache| cache
-                        .insert(key, cached))
-                    .is_none(),
-                "parallel union eligibility requires distinct seed cache keys"
-            );
-        }
         if let (Some(parent), Some(branch_cache)) = (&mut state.cache_profile, result.cache_profile)
         {
             *parent = parent.saturating_add(branch_cache);
@@ -1830,7 +2748,7 @@ pub(super) fn execute_parallel_seed_union(
             if result.execution.is_cancelled() {
                 cancelled_child = Some(result.execution);
             } else {
-                branch_rows.push(result.execution.rows);
+                branches.push(result.execution);
             }
         }
     }
@@ -1852,8 +2770,16 @@ pub(super) fn execute_parallel_seed_union(
     }
 
     let merge_started = profiling.then(Instant::now);
-    let (mut rows, merge_measurement) =
-        combine_set_rows(SetOperator::Union, branch_rows, profiling);
+    let (mut execution, merge_measurement) = merge_set_executions(
+        SetOperator::Union,
+        branches,
+        *varies_representative,
+        false,
+        profiling,
+        state,
+        diagnostics,
+    );
+    let rows = &mut execution.rows;
     discharge_decided_qualifying_sites(
         rows.iter().filter_map(qualifying_pipeline_site),
         diagnostics,
@@ -1880,8 +2806,12 @@ pub(super) fn execute_parallel_seed_union(
         );
         rows.truncate(cap);
     }
+    if truncated {
+        execution.mark_truncated();
+    }
+    execution.release_discarded_rows();
     ParallelUnionExecution {
-        execution: PlanExecution::new(rows, truncated),
+        execution,
         input_rows,
         rows_visited: input_rows,
         rows_discarded,
@@ -1980,6 +2910,7 @@ pub(super) fn append_diagnostic_terminations(
             | CodeQueryDiagnosticCode::UsesIndexedSourceUnavailable
             | CodeQueryDiagnosticCode::UsesTargetRangeUnavailable
             | CodeQueryDiagnosticCode::SemanticResultsOmitted
+            | CodeQueryDiagnosticCode::SourceAdmissionRefused
             | CodeQueryDiagnosticCode::SemanticAnalysisPartial
             | CodeQueryDiagnosticCode::SemanticPackAcquisitionPending
             | CodeQueryDiagnosticCode::SemanticPackActivationFailed
@@ -2081,7 +3012,7 @@ pub(super) fn append_diagnostic_terminations(
 fn attribute_step_diagnostics(
     authored_step_index: Option<usize>,
     step: &QueryStep,
-    input_rows: usize,
+    advisory_input_rows: Option<usize>,
     stepped: &PlanExecution,
     state: &QueryExecutionState<'_>,
     own_diagnostic_start: usize,
@@ -2095,6 +3026,9 @@ fn attribute_step_diagnostics(
             diagnostic.step_op = Some(step_op.to_string());
         }
     }
+    let Some(input_rows) = advisory_input_rows else {
+        return;
+    };
     if input_rows == 0
         || !stepped.rows.is_empty()
         || stepped.is_cancelled()
@@ -2132,6 +3066,8 @@ fn attribute_step_diagnostics(
         )
     };
     diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
@@ -2241,4 +3177,53 @@ pub(super) fn discharge_decided_qualifying_sites(
                         })
             })
     });
+}
+
+#[cfg(test)]
+mod diagnostic_origin_tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#15246: clearing withheld row attribution must preserve the diagnostic origin")]
+    fn forgetting_withheld_paths_preserves_origins() {
+        let mut diagnostic: CodeQueryDiagnostic = serde_json::from_value(serde_json::json!({
+            "code": "semantic_analysis_partial", "impact": "incomplete",
+            "incompleteness": "content", "language": "python",
+            "message": "partial source",
+            "withheld_rows_path": "f.py"
+        }))
+        .unwrap();
+        diagnostic = CodeQueryDiagnostic::new(diagnostic);
+        let origin_paths = DiagnosticOriginPaths::single_portable_path("f.py");
+        assert_eq!(diagnostic.origin_paths(), &origin_paths);
+        forget_withheld_rows_paths(std::slice::from_mut(&mut diagnostic));
+        assert_eq!(diagnostic.withheld_rows_path, None);
+        assert_eq!(diagnostic.origin_paths(), &origin_paths);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15379: a limit can hide a candidate from a binding seed"
+    )]
+    fn binding_seed_exclusion_rejects_a_physical_limit() {
+        // The authoring surface only allows Limit at the root. Exercise its
+        // effect directly on the physical chain recognized by Except.
+        let query = CodeQuery::from_sexp("(limit 1 (bindings))").unwrap();
+        let plan = PhysicalQueryPlan::select(LogicalQueryPlan::lower(&query).unwrap());
+        assert!(matches!(
+            plan.logical_node(plan.root()).operator(),
+            LogicalQueryOperator::Limit { .. }
+        ));
+        let [seed] = plan.node(plan.root()).dependencies() else {
+            panic!("Limit has one input");
+        };
+        assert!(branch_binding_seed_filter_chain(&plan, *seed).is_some());
+        assert!(branch_binding_seed_filter_chain(&plan, plan.root()).is_none());
+    }
 }

@@ -11,7 +11,7 @@ use crate::analyzer::semantic_model::validate::ValidationLimits;
 use crate::analyzer::semantic_model::validate::is_canonical_relative_path;
 use crate::analyzer::semantic_model::validate::rust_reexport_target_segment_valid;
 
-use crate::analyzer::semantic_model::validate::validate_pack_locally_with_census;
+use crate::analyzer::semantic_model::validate::validate_pack_locally_with_refusals;
 
 use brokk_bifrost_core::analyzer::canonical_hash::hash_domain_bytes;
 
@@ -136,6 +136,16 @@ pub struct SourceInputFile {
 }
 
 impl CompiledPackManifest {
+    /// The Rust release this pack's standard library was extracted from, as its
+    /// `rust` toolchain constraint states it (for example `1.100.0-nightly`).
+    pub fn rust_toolchain_release(&self) -> Option<&str> {
+        self.compatibility
+            .toolchains
+            .iter()
+            .find(|constraint| constraint.name == "rust")
+            .map(|constraint| constraint.requirement.trim_start_matches('='))
+    }
+
     pub fn matches_generated_identity(
         &self,
         producer_name: &str,
@@ -645,19 +655,27 @@ impl Default for DecodeLimits {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum ArtifactError {
     LimitExceeded(&'static str),
-    InvalidJson(String),
+    InvalidJson(serde_json::Error),
     UnsupportedVersion(u32),
     ContractV1LifecycleClaims,
     NonCanonical,
     InvalidDescriptor(String),
-    SizeMismatch { expected: u64, actual: u64 },
+    SizeMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    DeclaredRawSizeExceeded {
+        expected: u64,
+        observed_at_least: u64,
+    },
     DigestMismatch(&'static str),
     SemanticValidation(Vec<Diagnostic>),
-    Decompression(String),
-    Allocation,
+    ValidationRefusal(Vec<Diagnostic>),
+    Decompression(std::io::Error),
+    Allocation(std::collections::TryReserveError),
     TrailingCompressedData,
 }
 
@@ -684,14 +702,24 @@ impl fmt::Display for ArtifactError {
                     "size mismatch: expected {expected}, found {actual}"
                 )
             }
+            Self::DeclaredRawSizeExceeded {
+                expected,
+                observed_at_least,
+            } => write!(
+                formatter,
+                "inflated size exceeds declared {expected} bytes: observed at least {observed_at_least}"
+            ),
             Self::DigestMismatch(kind) => write!(formatter, "{kind} digest mismatch"),
+            Self::ValidationRefusal(diagnostics) => write!(
+                formatter,
+                "artifact validation refused by limits: {diagnostics:?}"
+            ),
             Self::SemanticValidation(diagnostics) => write!(
                 formatter,
-                "artifact failed semantic validation with {} diagnostic(s)",
-                diagnostics.len()
+                "artifact failed semantic validation: {diagnostics:?}"
             ),
             Self::Decompression(error) => write!(formatter, "DEFLATE decode failed: {error}"),
-            Self::Allocation => formatter.write_str("artifact allocation failed"),
+            Self::Allocation(_) => formatter.write_str("artifact allocation failed"),
             Self::TrailingCompressedData => {
                 formatter.write_str("compressed shard has trailing data")
             }
@@ -699,7 +727,16 @@ impl fmt::Display for ArtifactError {
     }
 }
 
-impl std::error::Error for ArtifactError {}
+impl std::error::Error for ArtifactError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidJson(source) => Some(source),
+            Self::Decompression(source) => Some(source),
+            Self::Allocation(source) => Some(source),
+            _ => None,
+        }
+    }
+}
 
 pub fn decode_manifest(
     bytes: &[u8],
@@ -716,9 +753,17 @@ pub fn decode_manifest_with_census(
     if bytes.len() > limits.max_manifest_bytes {
         return Err(ArtifactError::LimitExceeded("manifest byte limit"));
     }
-    let manifest: CompiledPackManifest = serde_json::from_slice(bytes)
-        .map_err(|error| ArtifactError::InvalidJson(error.to_string()))?;
-    require_version(manifest.schema_version)?;
+    // Newer formats may add fields rejected by this version's strict wire
+    // shape. Establish compatibility before assigning schema-defect authority.
+    #[derive(Deserialize)]
+    struct ManifestVersion {
+        schema_version: u32,
+    }
+    let version: ManifestVersion =
+        serde_json::from_slice(bytes).map_err(ArtifactError::InvalidJson)?;
+    require_version(version.schema_version)?;
+    let manifest: CompiledPackManifest =
+        serde_json::from_slice(bytes).map_err(ArtifactError::InvalidJson)?;
     require_rust_approximation_schema(manifest.schema_version, &manifest.provenance)?;
     require_rust_reexport_schema(
         manifest.schema_version,
@@ -965,7 +1010,7 @@ pub fn decode_shard_with_census(
     }
     let shard = compiled_from_wire(wire);
     let authored = authored_pack_from_compiled_shard(&shard);
-    let (diagnostics, census) = validate_pack_locally_with_census(
+    let (diagnostics, census, refused) = validate_pack_locally_with_refusals(
         &authored,
         ValidationLimits {
             max_shards: 1,
@@ -975,6 +1020,9 @@ pub fn decode_shard_with_census(
             max_depth: limits.max_depth,
         },
     );
+    if refused {
+        return Err(ArtifactError::ValidationRefusal(diagnostics));
+    }
     if !diagnostics.is_empty() {
         return Err(ArtifactError::SemanticValidation(diagnostics));
     }
@@ -1078,8 +1126,7 @@ pub fn read_shard_wire(
     }
     let wire: WireCompiledShard = {
         let _scope = brokk_bifrost_core::profiling::scope("semantic_pack.parse_shard_json");
-        serde_json::from_slice(&raw)
-            .map_err(|error| ArtifactError::InvalidJson(error.to_string()))?
+        serde_json::from_slice(&raw).map_err(ArtifactError::InvalidJson)?
     };
     require_version(wire.schema_version)?;
     require_rust_approximation_schema(wire.schema_version, &wire.provenance)?;
@@ -1275,23 +1322,30 @@ fn inflate_bounded(
     let mut output = Vec::new();
     output
         .try_reserve(capacity.min(16 * 1024))
-        .map_err(|_| ArtifactError::Allocation)?;
+        .map_err(ArtifactError::Allocation)?;
     let mut buffer = [0u8; 16 * 1024];
     loop {
+        // Read at most one byte beyond the declaration: that byte proves a
+        // content defect, independently of the caller's decode budget.
+        let probe = capacity
+            .saturating_sub(output.len())
+            .saturating_add(1)
+            .min(buffer.len());
         let read = decoder
-            .read(&mut buffer)
-            .map_err(|error| ArtifactError::Decompression(error.to_string()))?;
+            .read(&mut buffer[..probe])
+            .map_err(ArtifactError::Decompression)?;
         if read == 0 {
             break;
         }
-        if output.len().saturating_add(read) > capacity
-            || output.len().saturating_add(read) > limits.max_raw_shard_bytes
-        {
-            return Err(ArtifactError::LimitExceeded("raw shard byte limit"));
+        if output.len().saturating_add(read) > capacity {
+            return Err(ArtifactError::DeclaredRawSizeExceeded {
+                expected: declared_raw_size,
+                observed_at_least: (output.len() as u64).saturating_add(read as u64),
+            });
         }
         output
             .try_reserve(read)
-            .map_err(|_| ArtifactError::Allocation)?;
+            .map_err(ArtifactError::Allocation)?;
         output.extend_from_slice(&buffer[..read]);
     }
     if decoder.total_in() != bytes.len() as u64 {
@@ -1364,8 +1418,7 @@ fn validate_descriptor(
 
 #[doc(hidden)]
 pub fn canonical_json<T: Serialize>(value: &T) -> Result<Vec<u8>, ArtifactError> {
-    crate::analyzer::semantic_model::compact_json_bytes(value)
-        .map_err(|error| ArtifactError::InvalidJson(error.to_string()))
+    crate::analyzer::semantic_model::compact_json_bytes(value).map_err(ArtifactError::InvalidJson)
 }
 
 #[doc(hidden)]
@@ -1617,6 +1670,19 @@ pub(crate) fn shard_inventory(shard: &CompiledShard) -> (Vec<String>, Vec<String
 
     use crate::analyzer::semantic_model::csmi::CsmiTypeExpression;
     let (mut defined, mut referenced) = payload_inventory(&shard.payload);
+    if shard.schema_version >= RUST_INHERENT_IMPL_BOUNDS_MIN_SCHEMA_VERSION
+        && let CompiledPayload::DeclarationFacts { members, .. } = &shard.payload
+    {
+        let mut self_arg_refs = HashSet::new();
+        for fact in members {
+            if let Some(arguments) = &fact.inherent_impl_self_arguments {
+                for argument in arguments {
+                    collect_declared_type_refs(argument, &mut self_arg_refs);
+                }
+            }
+        }
+        referenced.extend(self_arg_refs);
+    }
     if let Some(payload) = &shard.conditional_type_refinements {
         let mut pending = Vec::new();
         for fact in &payload.refinements {
@@ -1793,6 +1859,12 @@ pub fn payload_inventory(payload: &CompiledPayload) -> (Vec<String>, Vec<String>
             for fact in members {
                 defined.insert(fact.id.clone());
                 referenced.insert(fact.owner.clone());
+                if let Some(bounds) = &fact.inherent_impl_bounds {
+                    for bound in bounds {
+                        collect_declared_type_refs(&bound.subject, &mut referenced);
+                        collect_implemented_trait_refs(&bound.bound, &mut referenced);
+                    }
+                }
                 if let Some(trait_type) = &fact.implemented_trait {
                     collect_declared_type_refs(trait_type, &mut referenced);
                 }
@@ -2124,9 +2196,12 @@ fn validate_text(
     field: &'static str,
 ) -> Result<(), ArtifactError> {
     census.max_text_bytes = census.max_text_bytes.max(value.len());
-    if value.is_empty() || value.len() > limits.max_text_bytes || value.contains('\0') {
+    if value.len() > limits.max_text_bytes {
+        return Err(ArtifactError::LimitExceeded(field));
+    }
+    if value.is_empty() || value.contains('\0') {
         return Err(ArtifactError::InvalidDescriptor(format!(
-            "{field} is empty, too long, or contains NUL"
+            "{field} is empty or contains NUL"
         )));
     }
     Ok(())

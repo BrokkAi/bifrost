@@ -870,7 +870,15 @@ fn load_rows(
             member,
             atom,
             status,
-            guard_only: row.get(15)?,
+            guard_only: match row.get::<_, i64>(15)? {
+                0 => false,
+                1 => true,
+                other => {
+                    return Err(StoreError::corrupt(format!(
+                        "invalid class-set guard_only {other}"
+                    )));
+                }
+            },
         });
     }
     if rows.len() != expected_count {
@@ -1519,6 +1527,58 @@ mod tests {
             MAX_CLASS_SET_ROOT_RETAINED_BYTES,
             &CancellationToken::new(),
         )
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15587: a persisted guard_only outside {0,1} was read as a boolean instead of failing closed"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn corrupt_guard_only_fails_closed_while_the_check_constraint_exists() {
+        let store = store_with_blob();
+        let expected = result(1);
+        assert!(
+            store
+                .publish_finding_free_class_set_root_result(
+                    expected.clone(),
+                    &CancellationToken::new(),
+                )
+                .unwrap()
+        );
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+                .unwrap();
+            conn.execute(
+                "UPDATE class_set_finding_free_root_rows SET guard_only=2 WHERE row_ordinal=(SELECT MIN(row_ordinal) FROM class_set_finding_free_root_rows)",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA ignore_check_constraints=OFF")
+                .unwrap();
+        }
+        // The public lookup reports a corrupt persisted row as a validation
+        // rejection (fail closed), never as a hit; the decoder's own error is
+        // the corrupt-store error with the offending value.
+        assert_eq!(
+            load(&store, &expected.key).unwrap(),
+            ClassSetRootResultLookup::Rejected(ClassSetRootResultRejection::Validation)
+        );
+        let mut conn = store.read_conn().unwrap();
+        let tx = conn.transaction().unwrap();
+        let error = load_result(
+            &tx,
+            &expected.key,
+            MAX_CLASS_SET_ROOT_ROWS,
+            MAX_CLASS_SET_ROOT_RETAINED_BYTES,
+            &CancellationToken::new(),
+        )
+        .expect_err("a corrupt guard_only must fail the decoder");
+        assert!(error.is_corrupt(), "{error:?}");
+        assert!(error.to_string().contains("guard_only 2"), "{error}");
     }
 
     #[test]

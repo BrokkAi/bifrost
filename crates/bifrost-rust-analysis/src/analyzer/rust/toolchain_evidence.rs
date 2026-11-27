@@ -39,8 +39,7 @@ use crate::analyzer::semantic_model::{
 };
 use crate::analyzer::topology::DependencyScope;
 
-/// Toolchain and build-target rows; the package is always `rust`.
-pub const RUST_TOOLCHAIN_ECOSYSTEM: &str = "rust-toolchain";
+pub use brokk_bifrost_rust::ecosystem::RUST_TOOLCHAIN_ECOSYSTEM;
 
 /// Whether `path` is a rustup toolchain file.
 pub(super) fn rust_toolchain_input(path: &Path) -> bool {

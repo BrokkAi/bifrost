@@ -1,16 +1,16 @@
 -- One selected owning crate. Every arm is restricted by the selected unit key.
 -- The reader folds rows in this order and never retains a crate-sized index.
+-- Topology positions 3 and 6 stay NULL: the fold hashes no header column, and
+-- its lifecycle check reads the selected summary. Closure of the expected
+-- member set is the caller's Current verdict, not a row of this statement.
 WITH selected AS MATERIALIZED (
-  SELECT u.summary_id, u.topology_id, u.unit_key,
+  SELECT u.summary_id, u.unit_key,
          u.workspace_id, u.lang, u.generation, u.revision,
          s.summary_digest,
          s.complete AS summary_complete, s.publication_state AS summary_state,
-         t.topology_digest, t.inventory_complete AS topology_complete,
-         t.publication_state AS topology_state,
          COALESCE(c.inventory_complete, 0) AS context_complete
   FROM selected_rust_unit_summaries AS u
   JOIN resolution_unit_summaries AS s ON s.summary_id = u.summary_id
-  JOIN rust_crate_topologies AS t ON t.topology_id = u.topology_id
   LEFT JOIN rust_resolution_unit_summary_contexts AS c ON c.summary_id = u.summary_id
   WHERE u.unit_key = ?1
 ), members AS MATERIALIZED (
@@ -70,6 +70,7 @@ WITH selected AS MATERIALIZED (
     ON target_member.summary_id = target_unit.summary_id
    AND target_member.member_ordinal = target_export.declaration_member_ordinal
   LEFT JOIN resolution_rust_declaration_authorities AS target_authority
+    INDEXED BY resolution_rust_declaration_authorities_source_site
     ON target_authority.blob_id = target_member.blob_id
    AND target_authority.source_site = target_export.declaration_site
   LEFT JOIN source_rust_declaration_properties AS subject_kind
@@ -114,9 +115,9 @@ WITH selected AS MATERIALIZED (
   ) AS open
 )
 SELECT 0 AS row_kind,
-       s.unit_key, s.summary_digest, s.topology_digest,
-       s.summary_complete, s.summary_state, s.topology_complete,
-       s.topology_state, s.context_complete,
+       s.unit_key, s.summary_digest, NULL,
+       s.summary_complete, s.summary_state, NULL,
+       s.summary_state, s.context_complete,
        (SELECT json_group_array(json_array(target.module_path, hex(identity.identity_digest)))
         FROM rust_resolution_unit_summary_exports AS target
         JOIN resolution_identities AS identity ON identity.id = target.identity_id
@@ -142,11 +143,14 @@ SELECT 2, m.rel_path, hex(m.blob_oid), b.ordinal, b.kind, b.start_byte,
          -- A Cargo dependency can own a standard-looking extern-prelude root
          -- without any source import, including a renamed path dependency.
          OR EXISTS (SELECT 1 FROM selected AS s
-                    JOIN rust_crate_dependencies AS dependency
-                      ON dependency.topology_id = s.topology_id
-                     AND dependency.extern_name = json_extract(b.macro_path, '$[0]')
+                    CROSS JOIN resolution_unit_summary_dependency_names AS name
+                      ON name.summary_id = s.summary_id
+                     AND name.name = json_extract(b.macro_path, '$[0]')
+                    LEFT JOIN resolution_unit_summary_dependencies AS dependency
+                      ON dependency.summary_id = s.summary_id
+                     AND dependency.dependency_ordinal = name.dependency_ordinal
                     WHERE json_array_length(b.macro_path) = 2
-                      AND dependency.boundary <> 'std') END,
+                      AND dependency.boundary IS NOT 'standard') END,
        NULL, NULL, NULL, NULL
 FROM members AS m
 JOIN source_rust_impl_census_boundaries AS b ON b.blob_id = m.blob_id
@@ -156,14 +160,7 @@ SELECT 3, m.rel_path, hex(m.blob_oid), impl.declaration_id,
        (SELECT count(*) FROM pairs AS p
         WHERE p.summary_id = m.summary_id AND p.member_ordinal = m.member_ordinal
           AND p.impl_declaration_id = impl.declaration_id),
-       (SELECT count(*) FROM rust_crate_inherent_impls AS h
-        JOIN selected AS s ON s.topology_id = h.topology_id
-        WHERE h.impl_blob_id = m.blob_id
-          AND h.impl_declaration_id = impl.declaration_id),
-       (SELECT count(*) FROM rust_crate_unresolved_inherent_impls AS h
-        JOIN selected AS s ON s.topology_id = h.topology_id
-        WHERE h.impl_blob_id = m.blob_id
-          AND h.impl_declaration_id = impl.declaration_id),
+       NULL, NULL,
        impl.negation_occurrence_id IS NOT NULL, NULL, NULL, NULL, NULL, NULL
 FROM members AS m
 JOIN source_rust_impl_items AS impl ON impl.blob_id = m.blob_id
@@ -184,11 +181,11 @@ SELECT 4, m.rel_path, p.trait_unit, p.trait_module,
           WHERE child.blob_id=m.blob_id AND child.owner_declaration_id=p.impl_declaration_id
             AND cu.unit_key IS NULL
        ) THEN 2 ELSE EXISTS(SELECT 1 FROM source_rust_item_body_children child
-          JOIN source_rust_declaration_properties method
+          CROSS JOIN source_rust_declaration_properties method
             ON method.blob_id=child.blob_id AND method.declaration_id=child.declaration_id
            AND method.declaration_kind IN (6, 7)
-          JOIN source_declaration_units du ON du.blob_id=child.blob_id AND du.declaration_id=child.declaration_id
-          JOIN code_units cu ON cu.blob_id=du.blob_id AND cu.unit_key=du.unit_key
+          CROSS JOIN source_declaration_units du ON du.blob_id=child.blob_id AND du.declaration_id=child.declaration_id
+          CROSS JOIN code_units cu ON cu.blob_id=du.blob_id AND cu.unit_key=du.unit_key
           WHERE child.blob_id=m.blob_id AND child.owner_declaration_id=p.impl_declaration_id AND cu.identifier='drop') END,
        p.subject_state,
        p.subject_unit, p.subject_module, p.subject_identity,
@@ -202,17 +199,19 @@ UNION ALL
 SELECT 5, g.gap_kind, g.subject, NULL, NULL, NULL, NULL,
        NULL, NULL, NULL, NULL, NULL, NULL, NULL
 FROM selected AS s
-JOIN rust_crate_gaps AS g ON g.topology_id = s.topology_id
+-- The two tables of rust_resolution_unit_summary_all_gaps, each sought by its
+-- (summary_id, gap_kind, subject) key. The outer ORDER BY otherwise lets the
+-- planner walk the (gap_kind, subject, summary_id) index over every unit.
+CROSS JOIN rust_resolution_unit_summary_gaps AS g NOT INDEXED
+  ON g.summary_id = s.summary_id
+ AND g.gap_kind <> 'conditional_binding'
 UNION ALL
-SELECT 7, source.rel_path, NULL, NULL, NULL, NULL, NULL,
+SELECT 5, g.gap_kind, g.subject, NULL, NULL, NULL, NULL,
        NULL, NULL, NULL, NULL, NULL, NULL, NULL
 FROM selected AS s
-CROSS JOIN rust_crate_container_sources AS source
-  ON source.topology_id = s.topology_id
-WHERE NOT EXISTS (
-  SELECT 1 FROM resolution_unit_summary_members AS m
-  WHERE m.summary_id = s.summary_id AND m.blob_id = source.blob_id
-    AND m.rel_path = source.rel_path)
+CROSS JOIN rust_resolution_unit_summary_public_surface_gaps AS g
+  ON g.summary_id = s.summary_id
+ AND g.gap_kind <> 'conditional_binding'
 UNION ALL
 SELECT 8, e.owner_module_path, e.source_relation_key,
        e.impl_declaration_id, e.endpoint_role, NULL, NULL,

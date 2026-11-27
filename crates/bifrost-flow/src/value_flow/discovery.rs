@@ -265,9 +265,12 @@ pub fn discover_contextual_closure<P: ValueFlowProvider>(
     };
     let mut pending = vec![(root.clone(), OracleCallContext::empty())];
     let mut queued = HashSet::default();
-    queued.insert((root.durable_key(), OracleCallContext::empty()));
+    let initial_root_key = root.durable_key();
+    queued.insert((initial_root_key.clone(), OracleCallContext::empty()));
+    let mut selecting_root = true;
     let mut acquired = HashSet::default();
     while let Some((procedure, context)) = pending.pop() {
+        let popped_is_root = std::mem::take(&mut selecting_root);
         if cancellation.is_cancelled() {
             result.status = result.status.merge(SemanticInputStatus::Cancelled);
             break;
@@ -298,6 +301,10 @@ pub fn discover_contextual_closure<P: ValueFlowProvider>(
             break;
         };
         let key = procedure.durable_key();
+        if popped_is_root && key != initial_root_key {
+            queued.remove(&(initial_root_key.clone(), OracleCallContext::empty()));
+            queued.insert((key.clone(), OracleCallContext::empty()));
+        }
         if !acquired.contains(&key) {
             if let Err(refused) =
                 brokk_bifrost_core::analyzer::work_budget::LimitedCounter::from_usage(
@@ -373,9 +380,8 @@ pub fn discover_contextual_closure<P: ValueFlowProvider>(
                         candidate.target(),
                         &mut SemanticRequest::new(semantic_budget, cancellation),
                     )?;
-                    result.status = result
-                        .status
-                        .merge(SemanticInputStatus::from_outcome(&selected));
+                    let selected_status = SemanticInputStatus::from_outcome(&selected);
+                    result.status = result.status.merge(selected_status);
                     let Some(target) = selected.available_value().cloned() else {
                         continue;
                     };
@@ -403,7 +409,9 @@ pub fn discover_contextual_closure<P: ValueFlowProvider>(
                         &context,
                         &mut SemanticRequest::new(semantic_budget, cancellation),
                     )?;
-                    let binding_status = status.merge(SemanticInputStatus::from_outcome(&bindings));
+                    let binding_status = status
+                        .merge(selected_status)
+                        .merge(SemanticInputStatus::from_outcome(&bindings));
                     result.status = result.status.merge(binding_status);
                     if let Some(binding) = bindings.available_value().cloned() {
                         result
@@ -584,7 +592,7 @@ pub fn discover_closure_with_cuts<P: ValueFlowProvider, C: ClosureCutDecider>(
     let context = OracleCallContext::empty();
     let mount = root.artifact().key().mount();
 
-    let root_key = root.durable_key();
+    let mut root_key = root.durable_key();
     let mut pending = vec![root.clone()];
     // Keyed on the durable key, not the handle: `ProcedureHandle` equality
     // compares the owning `Arc<SemanticArtifact>` by pointer, and the
@@ -602,17 +610,31 @@ pub fn discover_closure_with_cuts<P: ValueFlowProvider, C: ClosureCutDecider>(
     // and unprocessed, which is exactly what the assertion rejects.
     let mut queued: HashSet<DurableProcedureKey> = HashSet::default();
     queued.insert(root_key.clone());
+    let mut selecting_root = true;
     // `CallSiteId` indexes its own procedure's dense call-site table, so the
     // caller has to be part of the key: without it, two callers whose call
     // sites share an index and a callee collapse to one entry and the second
-    // caller's bindings are silently dropped from the plan.
-    let mut seen_bindings: HashSet<(DurableProcedureKey, CallSiteId, DurableProcedureKey)> =
-        HashSet::default();
+    // caller's bindings are silently dropped from the plan. Track whether the
+    // first attempt mounted a binding payload (`Mounted(index)`) or produced
+    // no payload/error (`CoverageOnly(status)`) so duplicate arms merge into
+    // `closure.bindings[index]` only when a payload exists and never let a
+    // later `Complete` duplicate erase an earlier no-payload/error verdict.
+    enum SeenBindingSlot {
+        Mounted(usize),
+        CoverageOnly(SemanticInputStatus),
+    }
+    let mut seen_bindings: HashMap<
+        (DurableProcedureKey, CallSiteId, DurableProcedureKey),
+        SeenBindingSlot,
+    > = HashMap::default();
     // Which call sites queued each procedure, so the cap can name the calls
     // whose entered candidates were never processed.
     let mut queued_by: HashMap<DurableProcedureKey, Vec<(DurableProcedureKey, CallSiteId)>> =
         HashMap::default();
     let mut hydrated_surfaces = HashMap::<DurableProcedureKey, HydratedProcedureSurface>::default();
+    let mut snapshot_index_by_key: HashMap<DurableProcedureKey, usize> = HashMap::default();
+    let mut nominated_status: HashMap<DurableProcedureKey, (ProcedureHandle, SemanticInputStatus)> =
+        HashMap::default();
 
     let mut closure = DiscoveredClosure {
         procedures: Vec::new(),
@@ -629,6 +651,8 @@ pub fn discover_closure_with_cuts<P: ValueFlowProvider, C: ClosureCutDecider>(
     };
 
     while let Some(procedure) = pending.pop() {
+        let popped_key = procedure.durable_key();
+        let popped_is_root = std::mem::take(&mut selecting_root);
         // Anchor every popped handle to the provider's canonical artifact
         // instance, so every handle the walk mints beneath it (call sites,
         // snapshots) belongs to one instance (#2289). The default provider
@@ -637,18 +661,42 @@ pub fn discover_closure_with_cuts<P: ValueFlowProvider, C: ClosureCutDecider>(
             &provider.canonical_procedure(&procedure),
             &mut SemanticRequest::new(semantic_budget, cancellation),
         )?;
+        let mut selected_status = SemanticInputStatus::from_outcome(&selected);
+        if let Some((_, previous_status)) = nominated_status.remove(&popped_key) {
+            selected_status = selected_status.merge(previous_status);
+        }
         let Some(selected_procedure) = selected.available_value().cloned() else {
             closure.skipped.push((
                 procedure,
                 SkipReason::RelationsUnavailable {
-                    status: SemanticInputStatus::from_outcome(&selected),
+                    status: selected_status,
                 },
             ));
             continue;
         };
         let procedure = selected_procedure;
         let procedure_key = procedure.durable_key();
+        if procedure_key != popped_key
+            && let Some((_, previous_status)) = nominated_status.remove(&procedure_key)
+        {
+            selected_status = selected_status.merge(previous_status);
+        }
+        if popped_is_root && procedure_key != root_key {
+            queued.remove(&root_key);
+            queued.insert(procedure_key.clone());
+            root_key = procedure_key.clone();
+        }
         if seen.contains(&procedure_key) {
+            if let Some(&index) = snapshot_index_by_key.get(&procedure_key) {
+                closure.snapshots[index].merge_status(selected_status);
+            } else if !selected_status.is_complete() {
+                closure.skipped.push((
+                    procedure,
+                    SkipReason::RelationsUnavailable {
+                        status: selected_status,
+                    },
+                ));
+            }
             continue;
         }
         // An ordinarily reached procedure supersedes an identity-only surface
@@ -663,6 +711,12 @@ pub fn discover_closure_with_cuts<P: ValueFlowProvider, C: ClosureCutDecider>(
         {
             closure.reuse.join_in(refused.reuse_verdict());
             closure.truncated = true;
+            if !selected_status.is_complete() {
+                nominated_status
+                    .entry(procedure_key)
+                    .and_modify(|(_, existing)| *existing = existing.merge(selected_status))
+                    .or_insert_with(|| (procedure.clone(), selected_status));
+            }
             // Keep the refused procedure with the other queued work so the
             // truncation pass marks every call site whose entered candidate
             // was not processed, including the candidate that tripped the cap.
@@ -688,6 +742,14 @@ pub fn discover_closure_with_cuts<P: ValueFlowProvider, C: ClosureCutDecider>(
                 if is_root {
                     return Err(error);
                 }
+                if !selected_status.is_complete() {
+                    closure.skipped.push((
+                        procedure.clone(),
+                        SkipReason::RelationsUnavailable {
+                            status: selected_status,
+                        },
+                    ));
+                }
                 closure.skipped.push((
                     procedure.clone(),
                     SkipReason::ProviderError {
@@ -697,7 +759,7 @@ pub fn discover_closure_with_cuts<P: ValueFlowProvider, C: ClosureCutDecider>(
                 continue;
             }
         };
-        let status = SemanticInputStatus::from_outcome(&outcome);
+        let status = selected_status.merge(SemanticInputStatus::from_outcome(&outcome));
         let Some(snapshot) = outcome.available_value().cloned() else {
             closure.skipped.push((
                 procedure.clone(),
@@ -705,9 +767,11 @@ pub fn discover_closure_with_cuts<P: ValueFlowProvider, C: ClosureCutDecider>(
             ));
             continue;
         };
+        let snapshot_index = closure.snapshots.len();
         if is_root {
-            closure.root_snapshot = Some(closure.snapshots.len());
+            closure.root_snapshot = Some(snapshot_index);
         }
+        snapshot_index_by_key.insert(procedure_key.clone(), snapshot_index);
         closure.procedures.push(procedure.clone());
         closure
             .snapshots
@@ -725,13 +789,14 @@ pub fn discover_closure_with_cuts<P: ValueFlowProvider, C: ClosureCutDecider>(
                 &child,
                 &mut SemanticRequest::new(semantic_budget, cancellation),
             )?;
+            let child_status = SemanticInputStatus::from_outcome(&selected);
             if let Some(child) = selected.available_value().cloned() {
-                lexical_descendants.push(child);
+                lexical_descendants.push((child, child_status));
             } else {
                 closure.skipped.push((
                     child,
                     SkipReason::RelationsUnavailable {
-                        status: SemanticInputStatus::from_outcome(&selected),
+                        status: child_status,
                     },
                 ));
             }
@@ -767,13 +832,19 @@ pub fn discover_closure_with_cuts<P: ValueFlowProvider, C: ClosureCutDecider>(
                     .iter()
                     .map(|surface| surface.procedure.durable_key()),
             );
-            reserved.extend(lexical_descendants.iter().map(ProcedureHandle::durable_key));
+            reserved.extend(
+                lexical_descendants
+                    .iter()
+                    .map(|(descendant, _)| descendant.durable_key()),
+            );
             if reserved.len() <= limits.max_procedures {
                 cuts.accept_staged_cut();
+                let mut surface_snapshot = surface.snapshot;
+                surface_snapshot.merge_status(status);
                 *closure
                     .snapshots
                     .last_mut()
-                    .expect("the retained procedure snapshot was just appended") = surface.snapshot;
+                    .expect("the retained procedure snapshot was just appended") = surface_snapshot;
                 for (call, coverage) in surface.coverage {
                     let previous = closure
                         .coverage
@@ -798,8 +869,18 @@ pub fn discover_closure_with_cuts<P: ValueFlowProvider, C: ClosureCutDecider>(
                         hydrated_surfaces.entry(surface_key).or_insert(surface);
                     }
                 }
-                for descendant in lexical_descendants {
+                for (descendant, descendant_status) in lexical_descendants {
                     let key = descendant.durable_key();
+                    if let Some(&index) = snapshot_index_by_key.get(&key) {
+                        closure.snapshots[index].merge_status(descendant_status);
+                    } else {
+                        nominated_status
+                            .entry(key.clone())
+                            .and_modify(|(_, existing)| {
+                                *existing = existing.merge(descendant_status)
+                            })
+                            .or_insert_with(|| (descendant.clone(), descendant_status));
+                    }
                     hydrated_surfaces.remove(&key);
                     if queued.insert(key) {
                         pending.push(descendant);
@@ -861,6 +942,7 @@ pub fn discover_closure_with_cuts<P: ValueFlowProvider, C: ClosureCutDecider>(
                     candidate.target(),
                     &mut SemanticRequest::new(semantic_budget, cancellation),
                 )?;
+                let selected_status = SemanticInputStatus::from_outcome(&selected);
                 let Some(target) = selected.available_value().cloned() else {
                     closure
                         .coverage
@@ -868,7 +950,7 @@ pub fn discover_closure_with_cuts<P: ValueFlowProvider, C: ClosureCutDecider>(
                         .expect("dispatch coverage exists")
                         .bindings
                         .push(BindingCoverage::Answered {
-                            status: SemanticInputStatus::from_outcome(&selected),
+                            status: dispatch_status.merge(selected_status),
                         });
                     continue;
                 };
@@ -880,24 +962,61 @@ pub fn discover_closure_with_cuts<P: ValueFlowProvider, C: ClosureCutDecider>(
                 ) {
                     Ok(candidate) => candidate,
                     Err(error) => {
-                        closure
+                        let coverage = closure
                             .coverage
                             .get_mut(&coverage_key)
-                            .expect("dispatch coverage exists")
-                            .bindings
-                            .push(BindingCoverage::ProviderError {
-                                detail: error.to_string(),
+                            .expect("dispatch coverage exists");
+                        if !selected_status.is_complete() {
+                            coverage.bindings.push(BindingCoverage::Answered {
+                                status: dispatch_status.merge(selected_status),
                             });
+                        }
+                        coverage.bindings.push(BindingCoverage::ProviderError {
+                            detail: error.to_string(),
+                        });
                         continue;
                     }
                 };
                 let candidate = &candidate;
                 let target_key = target.durable_key();
                 if target_key.0.mount() != mount {
+                    let coverage = closure
+                        .coverage
+                        .get_mut(&coverage_key)
+                        .expect("dispatch coverage exists");
+                    coverage.has_uncovered_boundary = true;
+                    if !selected_status.is_complete() {
+                        coverage.bindings.push(BindingCoverage::Answered {
+                            status: dispatch_status.merge(selected_status),
+                        });
+                    }
                     continue;
                 }
-                if !seen_bindings.insert((procedure_key.clone(), call.id(), target_key.clone())) {
-                    continue;
+                let binding_key = (procedure_key.clone(), call.id(), target_key.clone());
+                match seen_bindings.get_mut(&binding_key) {
+                    Some(SeenBindingSlot::Mounted(index)) => {
+                        let dup_status = dispatch_status.merge(selected_status);
+                        closure.bindings[*index].merge_status(dup_status);
+                        closure
+                            .coverage
+                            .get_mut(&coverage_key)
+                            .expect("dispatch initialized this call's coverage")
+                            .bindings
+                            .push(BindingCoverage::Answered { status: dup_status });
+                        continue;
+                    }
+                    Some(SeenBindingSlot::CoverageOnly(prior_status)) => {
+                        let merged = prior_status.merge(dispatch_status).merge(selected_status);
+                        *prior_status = merged;
+                        closure
+                            .coverage
+                            .get_mut(&coverage_key)
+                            .expect("dispatch initialized this call's coverage")
+                            .bindings
+                            .push(BindingCoverage::Answered { status: merged });
+                        continue;
+                    }
+                    None => {}
                 }
                 let outcome = provider.call_bindings(
                     &call,
@@ -908,18 +1027,27 @@ pub fn discover_closure_with_cuts<P: ValueFlowProvider, C: ClosureCutDecider>(
                 let outcome = match outcome {
                     Ok(outcome) => outcome,
                     Err(error) => {
-                        closure
+                        let slot_status = dispatch_status.merge(selected_status);
+                        seen_bindings
+                            .insert(binding_key, SeenBindingSlot::CoverageOnly(slot_status));
+                        let coverage = closure
                             .coverage
                             .get_mut(&coverage_key)
-                            .expect("dispatch initialized this call's coverage")
-                            .bindings
-                            .push(BindingCoverage::ProviderError {
-                                detail: error.to_string(),
+                            .expect("dispatch initialized this call's coverage");
+                        if !selected_status.is_complete() {
+                            coverage.bindings.push(BindingCoverage::Answered {
+                                status: slot_status,
                             });
+                        }
+                        coverage.bindings.push(BindingCoverage::ProviderError {
+                            detail: error.to_string(),
+                        });
                         continue;
                     }
                 };
-                let status = dispatch_status.merge(SemanticInputStatus::from_outcome(&outcome));
+                let status = dispatch_status
+                    .merge(selected_status)
+                    .merge(SemanticInputStatus::from_outcome(&outcome));
                 closure
                     .coverage
                     .get_mut(&coverage_key)
@@ -927,6 +1055,8 @@ pub fn discover_closure_with_cuts<P: ValueFlowProvider, C: ClosureCutDecider>(
                     .bindings
                     .push(BindingCoverage::Answered { status });
                 if let Some(binding) = outcome.available_value().cloned() {
+                    let index = closure.bindings.len();
+                    seen_bindings.insert(binding_key, SeenBindingSlot::Mounted(index));
                     closure.bindings.push(ValueFlowInput::new(binding, status));
                     closure
                         .coverage
@@ -941,7 +1071,9 @@ pub fn discover_closure_with_cuts<P: ValueFlowProvider, C: ClosureCutDecider>(
                         .entry(target_key.clone())
                         .or_default()
                         .push((procedure_key.clone(), call_row.id));
-                    call_descendants.push(target.clone());
+                    call_descendants.push((target.clone(), selected_status));
+                } else {
+                    seen_bindings.insert(binding_key, SeenBindingSlot::CoverageOnly(status));
                 }
             }
         }
@@ -968,7 +1100,11 @@ pub fn discover_closure_with_cuts<P: ValueFlowProvider, C: ClosureCutDecider>(
                 .iter()
                 .map(|surface| surface.procedure.durable_key()),
         );
-        reserved.extend(lexical_descendants.iter().map(ProcedureHandle::durable_key));
+        reserved.extend(
+            lexical_descendants
+                .iter()
+                .map(|(descendant, _)| descendant.durable_key()),
+        );
         let cut = requested_cut && reserved.len() <= limits.max_procedures;
         if cut {
             cuts.accept_staged_cut();
@@ -985,8 +1121,16 @@ pub fn discover_closure_with_cuts<P: ValueFlowProvider, C: ClosureCutDecider>(
         if !cut {
             lexical_descendants.append(&mut call_descendants);
         }
-        for descendant in lexical_descendants {
+        for (descendant, descendant_status) in lexical_descendants {
             let key = descendant.durable_key();
+            if let Some(&index) = snapshot_index_by_key.get(&key) {
+                closure.snapshots[index].merge_status(descendant_status);
+            } else {
+                nominated_status
+                    .entry(key.clone())
+                    .and_modify(|(_, existing)| *existing = existing.merge(descendant_status))
+                    .or_insert_with(|| (descendant.clone(), descendant_status));
+            }
             // Ordinary lexical/call reachability upgrades a previously staged
             // identity surface to a full discovery pass.
             hydrated_surfaces.remove(&key);
@@ -1024,6 +1168,11 @@ pub fn discover_closure_with_cuts<P: ValueFlowProvider, C: ClosureCutDecider>(
             );
         }
         closure.boundaries.extend(surface.boundaries);
+        let mut surface_snapshot = surface.snapshot;
+        if let Some((_, previous_status)) = nominated_status.remove(&key) {
+            surface_snapshot.merge_status(previous_status);
+        }
+        snapshot_index_by_key.insert(key.clone(), closure.snapshots.len());
         let previous = closure
             .certified_dispatch_reads
             .insert(key, surface.dispatch_reads);
@@ -1032,8 +1181,20 @@ pub fn discover_closure_with_cuts<P: ValueFlowProvider, C: ClosureCutDecider>(
             "one deferred surface has one dispatch-read contract"
         );
         closure.procedures.push(surface.procedure.clone());
-        closure.snapshots.push(surface.snapshot);
+        closure.snapshots.push(surface_snapshot);
         closure.summary_cuts.push(surface.procedure);
+    }
+
+    if !nominated_status.is_empty() {
+        let mut stranded: Vec<_> = nominated_status.into_iter().collect();
+        stranded.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        for (key, (handle, status)) in stranded {
+            if !status.is_complete() && !snapshot_index_by_key.contains_key(&key) {
+                closure
+                    .skipped
+                    .push((handle, SkipReason::RelationsUnavailable { status }));
+            }
+        }
     }
 
     if closure.truncated {
@@ -1087,11 +1248,13 @@ mod tests {
         DispatchUnavailable,
         DispatchError,
         SkipHelperRelations,
+        FirstNestedSelectionUnknown,
     }
 
     struct ControlledProvider<'a> {
         inner: WorkspaceValueFlowProvider<'a>,
         mode: ProviderMode,
+        nested_selection_calls: Cell<usize>,
     }
 
     impl ValueFlowProvider for ControlledProvider<'_> {
@@ -1128,6 +1291,23 @@ mod tests {
             procedure: &ProcedureHandle,
             _request: &mut SemanticRequest<'_>,
         ) -> Result<SemanticOutcome<ProcedureHandle>, Self::Error> {
+            if self.mode == ProviderMode::FirstNestedSelectionUnknown
+                && handle_name(procedure) == "nested"
+            {
+                let call_index = self.nested_selection_calls.get();
+                self.nested_selection_calls.set(call_index + 1);
+                if call_index == 0 {
+                    return Ok(SemanticOutcome::ExceededBudget {
+                        partial: Some(procedure.clone()),
+                        exceeded: crate::analyzer::semantic::SemanticBudgetExceeded::new(
+                            crate::analyzer::semantic::SemanticBudgetDimension::OwnedTextBytes,
+                            5,
+                            10,
+                        ),
+                        work: Default::default(),
+                    });
+                }
+            }
             // This test provider has no candidate alternates.
             Ok(SemanticOutcome::Complete {
                 value: procedure.clone(),
@@ -1165,10 +1345,12 @@ mod tests {
                     work: SemanticWork::default(),
                 }),
                 ProviderMode::DispatchError => Err("dispatch failed"),
-                ProviderMode::SkipHelperRelations => Ok(self
-                    .inner
-                    .resolve_call(call, request)
-                    .expect("fixture dispatch lookup succeeds")),
+                ProviderMode::SkipHelperRelations | ProviderMode::FirstNestedSelectionUnknown => {
+                    Ok(self
+                        .inner
+                        .resolve_call(call, request)
+                        .expect("fixture dispatch lookup succeeds"))
+                }
             }
         }
 
@@ -1259,6 +1441,7 @@ mod tests {
         let provider = ControlledProvider {
             inner: WorkspaceValueFlowProvider::new(workspace, ValueFlowCache::default()),
             mode,
+            nested_selection_calls: Cell::new(0),
         };
         let cancellation = CancellationToken::default();
         let mut budget = SemanticBudget::default();
@@ -1866,6 +2049,7 @@ mod tests {
         let provider = ControlledProvider {
             inner: WorkspaceValueFlowProvider::new(&workspace, ValueFlowCache::default()),
             mode: ProviderMode::SkipHelperRelations,
+            nested_selection_calls: Cell::new(0),
         };
         let mut cuts = StagedNamedCut {
             name: "a",
@@ -2031,5 +2215,357 @@ mod tests {
         );
         assert_eq!(coverage.bindings.len(), 1, "{coverage:?}");
         assert_eq!(coverage.entered.len(), 1, "{coverage:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15452: lexical-child partial selection status must survive worklist deduplication"
+    )]
+    fn lexical_child_partial_selection_status_survives_dedup() {
+        let (_project, workspace, root) = fixture(
+            concat!(
+                "def main():\n",
+                "    def nested():\n",
+                "        return 1\n",
+                "    return nested()\n",
+            ),
+            "main",
+        );
+        let closure =
+            discover_with_mode(&workspace, &root, ProviderMode::FirstNestedSelectionUnknown);
+        let nested_index = closure
+            .procedures
+            .iter()
+            .position(|procedure| handle_name(procedure) == "nested")
+            .expect("nested lexical child enters the closure");
+        assert!(
+            matches!(
+                closure.snapshots[nested_index].status(),
+                SemanticInputStatus::ExceededBudget { .. }
+            ),
+            "partial status from lexical-child nomination must not be dropped when deduplicated: {closure:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15452: discovery preserves coverage-only dedup slots without letting later Complete duplicates erase original no-payload verdicts, carries DispatchStatus::Unavailable independently, and surfaces stranded non-Complete nominations"
+    )]
+    fn discovery_preserves_coverage_only_dedup_slot_unavailable_dispatch_and_stranded_status() {
+        use crate::analyzer::semantic::{
+            DispatchResult, SemanticBudgetDimension, SemanticBudgetExceeded,
+        };
+
+        struct DuplicateNoPayloadProvider<'a> {
+            inner: WorkspaceValueFlowProvider<'a>,
+            canonical_target: ProcedureHandle,
+            second_target: ProcedureHandle,
+            duplicate_call_count: Cell<usize>,
+        }
+
+        impl ValueFlowProvider for DuplicateNoPayloadProvider<'_> {
+            type Error = &'static str;
+
+            fn selected_executable_procedure(
+                &self,
+                procedure: &ProcedureHandle,
+                _request: &mut SemanticRequest<'_>,
+            ) -> Result<SemanticOutcome<ProcedureHandle>, Self::Error> {
+                let target = if procedure == &self.second_target {
+                    self.canonical_target.clone()
+                } else {
+                    procedure.clone()
+                };
+                Ok(SemanticOutcome::Complete {
+                    value: target,
+                    work: SemanticWork::default(),
+                })
+            }
+
+            fn procedure_snapshot(
+                &self,
+                procedure: &ProcedureHandle,
+                context: &OracleCallContext,
+                request: &mut SemanticRequest<'_>,
+            ) -> Result<SemanticOutcome<ValueFlowSnapshot>, Self::Error> {
+                Ok(self
+                    .inner
+                    .procedure_snapshot(procedure, context, request)
+                    .expect("fixture snapshot"))
+            }
+
+            fn resolve_call(
+                &self,
+                call: &CallSiteHandle,
+                request: &mut SemanticRequest<'_>,
+            ) -> Result<SemanticOutcome<DispatchResult>, Self::Error> {
+                use crate::analyzer::semantic::oracle::{
+                    OracleRelationArena, OracleRelationId, OracleRelationOwner,
+                    OracleRelationRecord,
+                };
+                let outcome = self
+                    .inner
+                    .resolve_call(call, request)
+                    .expect("fixture dispatch");
+                Ok(outcome.map(|dispatch| {
+                    let limits = crate::analyzer::semantic::OracleLimits::default();
+                    let first = dispatch
+                        .candidates()
+                        .first()
+                        .expect("fixture dispatch has one candidate");
+                    let evidence: Vec<_> = first
+                        .provenance()
+                        .iter()
+                        .flat_map(|rel| rel.record().evidence().iter().cloned())
+                        .collect();
+                    let r1 = OracleRelationRecord::dispatch_candidate(
+                        self.canonical_target.clone(),
+                        evidence.clone(),
+                        limits,
+                    )
+                    .expect("record 1");
+                    let r2 = OracleRelationRecord::dispatch_candidate(
+                        self.second_target.clone(),
+                        evidence,
+                        limits,
+                    )
+                    .expect("record 2");
+                    let arena = OracleRelationArena::new(
+                        OracleRelationOwner::Dispatch(call.clone()),
+                        vec![r1, r2],
+                        limits,
+                    )
+                    .expect("shared arena");
+                    let mut c1 = first.clone();
+                    c1.target = self.canonical_target.clone();
+                    c1.provenance = vec![arena.handle(OracleRelationId::new(0)).unwrap()].into();
+                    let mut c2 = first.clone();
+                    c2.target = self.second_target.clone();
+                    c2.provenance = vec![arena.handle(OracleRelationId::new(1)).unwrap()].into();
+                    DispatchResult::new(
+                        call,
+                        vec![c1, c2],
+                        dispatch.boundaries().to_vec(),
+                        dispatch.coverage(),
+                        limits,
+                    )
+                    .expect(
+                        "two distinct candidates sharing one arena build a valid DispatchResult",
+                    )
+                }))
+            }
+
+            fn call_bindings(
+                &self,
+                _call: &CallSiteHandle,
+                _candidate: &DispatchCandidate,
+                _context: &OracleCallContext,
+                _request: &mut SemanticRequest<'_>,
+            ) -> Result<SemanticOutcome<CallBindings>, Self::Error> {
+                let count = self.duplicate_call_count.get();
+                self.duplicate_call_count.set(count + 1);
+                // First attempt produces NO payload (`Unknown { partial: None }`);
+                // the duplicate arm must hit the coverage-only slot without
+                // re-calling `call_bindings` and without letting its Complete
+                // selection erase the original Unknown verdict.
+                Ok(SemanticOutcome::Unknown {
+                    partial: None,
+                    work: SemanticWork::default(),
+                })
+            }
+        }
+
+        // 1. Coverage-only dedup slot preserves original no-payload Unknown verdict.
+        let (project, workspace, root) = fixture(
+            concat!(
+                "def helper_a():\n",
+                "    return 1\n",
+                "def main():\n",
+                "    return helper_a()\n",
+            ),
+            "main",
+        );
+        let helper_a = root
+            .artifact()
+            .procedures()
+            .iter()
+            .find(|proc| procedure_name(proc) == "helper_a")
+            .and_then(|proc| root.artifact().procedure_handle(proc.id()))
+            .expect("helper_a exists");
+        // Second materialization of the exact same file yields a distinct Arc
+        // handle (`alias_helper_a != helper_a`) with the identical DurableProcedureKey.
+        let alias_ws = project.workspace_analyzer(AnalyzerConfig::default());
+        let alias_art = alias_ws
+            .materialize_program_semantics(
+                &project.file("app.py"),
+                &mut SemanticRequest::new(
+                    &mut SemanticBudget::default(),
+                    &CancellationToken::default(),
+                ),
+            )
+            .expect("materialize alias")
+            .available_value()
+            .cloned()
+            .expect("alias artifact");
+        let alias_helper_a = alias_art
+            .procedure_handle(helper_a.id())
+            .expect("alias helper_a");
+        assert_ne!(helper_a, alias_helper_a);
+        assert_eq!(helper_a.durable_key(), alias_helper_a.durable_key());
+        let provider = DuplicateNoPayloadProvider {
+            inner: WorkspaceValueFlowProvider::new(&workspace, ValueFlowCache::default()),
+            canonical_target: helper_a,
+            second_target: alias_helper_a,
+            duplicate_call_count: Cell::new(0),
+        };
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let closure = discover_closure_with(
+            &provider,
+            &root,
+            ClosureLimits { max_procedures: 10 },
+            &mut budget,
+            &cancellation,
+        )
+        .expect("discovery succeeds");
+        assert_eq!(
+            provider.duplicate_call_count.get(),
+            1,
+            "duplicate candidate must hit the coverage-only slot without calling call_bindings twice"
+        );
+        assert!(closure.bindings.is_empty());
+        let coverage = closure
+            .coverage
+            .values()
+            .next()
+            .expect("call site has coverage");
+        assert_eq!(coverage.bindings.len(), 2, "{coverage:?}");
+        assert!(
+            coverage.bindings.iter().all(|binding| matches!(
+                binding,
+                BindingCoverage::Answered {
+                    status: SemanticInputStatus::Unknown
+                }
+            )),
+            "later Complete duplicate must not erase original no-payload Unknown verdict: {coverage:?}"
+        );
+
+        // 2. DispatchStatus::Unavailable carries ExceededBudget independently.
+        struct UnavailableBudgetDispatch<'a> {
+            inner: WorkspaceValueFlowProvider<'a>,
+        }
+        impl ValueFlowProvider for UnavailableBudgetDispatch<'_> {
+            type Error = &'static str;
+            fn selected_executable_procedure(
+                &self,
+                procedure: &ProcedureHandle,
+                _request: &mut SemanticRequest<'_>,
+            ) -> Result<SemanticOutcome<ProcedureHandle>, Self::Error> {
+                Ok(SemanticOutcome::Complete {
+                    value: procedure.clone(),
+                    work: SemanticWork::default(),
+                })
+            }
+            fn procedure_snapshot(
+                &self,
+                procedure: &ProcedureHandle,
+                context: &OracleCallContext,
+                request: &mut SemanticRequest<'_>,
+            ) -> Result<SemanticOutcome<ValueFlowSnapshot>, Self::Error> {
+                Ok(self
+                    .inner
+                    .procedure_snapshot(procedure, context, request)
+                    .expect("fixture snapshot"))
+            }
+            fn resolve_call(
+                &self,
+                _call: &CallSiteHandle,
+                _request: &mut SemanticRequest<'_>,
+            ) -> Result<SemanticOutcome<DispatchResult>, Self::Error> {
+                Ok(SemanticOutcome::ExceededBudget {
+                    partial: None,
+                    exceeded: SemanticBudgetExceeded::new(
+                        SemanticBudgetDimension::OwnedTextBytes,
+                        1,
+                        2,
+                    ),
+                    work: SemanticWork::default(),
+                })
+            }
+            fn call_bindings(
+                &self,
+                call: &CallSiteHandle,
+                candidate: &DispatchCandidate,
+                context: &OracleCallContext,
+                request: &mut SemanticRequest<'_>,
+            ) -> Result<SemanticOutcome<CallBindings>, Self::Error> {
+                Ok(self
+                    .inner
+                    .call_bindings(call, candidate, context, request)
+                    .expect("fixture bindings"))
+            }
+        }
+        let unavail_provider = UnavailableBudgetDispatch {
+            inner: WorkspaceValueFlowProvider::new(&workspace, ValueFlowCache::default()),
+        };
+        let unavail_closure = discover_closure_with(
+            &unavail_provider,
+            &root,
+            ClosureLimits { max_procedures: 10 },
+            &mut SemanticBudget::default(),
+            &cancellation,
+        )
+        .expect("discovery with unavailable dispatch succeeds");
+        let unavail_cov = unavail_closure
+            .coverage
+            .values()
+            .next()
+            .expect("call site has unavailable coverage");
+        assert!(
+            matches!(
+                unavail_cov.dispatch,
+                DispatchStatus::Unavailable {
+                    status: SemanticInputStatus::ExceededBudget { .. }
+                }
+            ),
+            "DispatchStatus::Unavailable must carry typed ExceededBudget independently: {unavail_cov:?}"
+        );
+
+        // 3. Stranded non-Complete nominated_status at procedure cap survives in closure.skipped.
+        let (_project2, workspace2, root2) = fixture(
+            concat!(
+                "def main():\n",
+                "    def nested():\n",
+                "        return 1\n",
+                "    return nested()\n",
+            ),
+            "main",
+        );
+        let cap_provider = ControlledProvider {
+            inner: WorkspaceValueFlowProvider::new(&workspace2, ValueFlowCache::default()),
+            mode: ProviderMode::FirstNestedSelectionUnknown,
+            nested_selection_calls: Cell::new(0),
+        };
+        let capped = discover_closure_with(
+            &cap_provider,
+            &root2,
+            ClosureLimits { max_procedures: 1 },
+            &mut SemanticBudget::default(),
+            &cancellation,
+        )
+        .expect("capped discovery succeeds");
+        assert!(capped.truncated);
+        assert!(
+            capped.skipped.iter().any(|(proc, reason)| {
+                handle_name(proc) == "nested"
+                    && matches!(
+                        reason,
+                        SkipReason::RelationsUnavailable {
+                            status: SemanticInputStatus::ExceededBudget { .. }
+                        }
+                    )
+            }),
+            "stranded non-Complete nomination must survive in closure.skipped: {capped:?}"
+        );
     }
 }

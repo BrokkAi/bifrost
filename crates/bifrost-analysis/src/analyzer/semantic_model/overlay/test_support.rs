@@ -40,6 +40,7 @@ pub fn overlay(
         rust_cargo_graph: None,
         row_source: None,
         selected_source: None,
+        generated_carry: Default::default(),
         declared_type_names: Default::default(),
         active_model_set_hash: "test".to_string(),
         model_member_cache: brokk_bifrost_core::budgeted_value_cache::BudgetedValueCache::new(
@@ -350,7 +351,7 @@ pub fn assert_indexed_binding_questions(
     realm: Option<&str>,
     rows: Option<&std::sync::atomic::AtomicUsize>,
 ) -> (
-    crate::analyzer::store::semantic_composition::SearchCandidateKey,
+    brokk_bifrost_store_api::semantic_composition::SearchCandidateKey,
     [u8; 32],
 ) {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -374,8 +375,8 @@ pub fn assert_indexed_binding_questions(
         });
     assert!(complete);
     assert!(!symbols.is_empty());
-    use crate::analyzer::store::cache_budget::RetainedBytes;
-    use crate::analyzer::store::semantic_composition::SearchCandidateKey;
+    use brokk_bifrost_store_api::cache_budget::RetainedBytes;
+    use brokk_bifrost_store_api::semantic_composition::SearchCandidateKey;
     let owner = overlay
         .active
         .request_source()
@@ -510,7 +511,7 @@ pub fn assert_reactivated_binding_questions(
     published: &SemanticModelOverlay,
     realm: Option<&str>,
     previous: &(
-        crate::analyzer::store::semantic_composition::SearchCandidateKey,
+        brokk_bifrost_store_api::semantic_composition::SearchCandidateKey,
         [u8; 32],
     ),
 ) {
@@ -522,7 +523,7 @@ pub fn assert_reactivated_binding_questions(
         .jvm_reader(&overlay.active)
         .unwrap();
     assert_ne!(previous.0.jvm_binding.as_ref(), Some(&owner.binding));
-    let key = crate::analyzer::store::semantic_composition::SearchCandidateKey {
+    let key = brokk_bifrost_store_api::semantic_composition::SearchCandidateKey {
         realm: realm.map(str::to_owned),
         build: overlay.build_identity,
         jvm_binding: Some(owner.binding),

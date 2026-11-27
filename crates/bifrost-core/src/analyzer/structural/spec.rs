@@ -558,6 +558,18 @@ pub trait StructuralSpec: Send + Sync + 'static {
         true
     }
 
+    /// An optional orthogonal normalized kind this AST node also satisfies
+    /// alongside its primary kind (for example, an initialized Rust
+    /// `const_item` or `static_item` whose primary kind is `Assignment` and
+    /// which is also a `Declaration`). Neither kind may satisfy the other.
+    fn secondary_kind(
+        &self,
+        _node: Node<'_>,
+        _primary_kind: NormalizedKind,
+    ) -> Option<NormalizedKind> {
+        None
+    }
+
     /// Source-local statement aggregation is unsupported unless the adapter
     /// supplies grammar roles and the evidence absent from normalized kinds.
     fn statement_fact_syntax(
@@ -1268,6 +1280,7 @@ pub struct RoleSink<'a> {
     call_site_context: Option<&'a CallSiteContext>,
     source_facts: &'a mut dyn SourceOccurrenceSink,
     name: Option<SourceOccurrenceId>,
+    extra_names: Vec<SourceOccurrenceId>,
     roles: Vec<PendingRoleTarget>,
     occurrence_roles: Vec<PendingOccurrenceRole>,
     coverage: Vec<(Role, RoleCoverage, Option<Span>)>,
@@ -1286,6 +1299,7 @@ pub enum CoveredChildDisposition<'tree> {
 
 pub type RoleSinkParts = (
     Option<SourceOccurrenceId>,
+    Vec<SourceOccurrenceId>,
     Vec<PendingRoleTarget>,
     Vec<PendingOccurrenceRole>,
     Vec<(Role, RoleCoverage, Option<Span>)>,
@@ -1366,6 +1380,7 @@ impl<'a> RoleSink<'a> {
             source,
             source_facts,
             name: None,
+            extra_names: Vec::new(),
             roles: Vec::new(),
             occurrence_roles: Vec::new(),
             coverage: Vec::new(),
@@ -1428,6 +1443,7 @@ impl<'a> RoleSink<'a> {
     pub fn into_parts(self) -> RoleSinkParts {
         (
             self.name,
+            self.extra_names,
             self.roles,
             self.occurrence_roles,
             self.coverage,
@@ -1464,6 +1480,23 @@ impl<'a> RoleSink<'a> {
     /// Set the fact's own name from the given node's span.
     pub fn set_name(&mut self, name_node: Node<'_>) {
         self.name = Some(self.source_facts.intern_node(name_node));
+        self.extra_names.clear();
+    }
+
+    /// Record a bound name on a binding fact in source order. The first call
+    /// sets the primary `name`; subsequent distinct occurrences append to
+    /// `extra_names` (so single-name bindings keep `extra_names` empty).
+    pub fn add_name(&mut self, name_node: Node<'_>) {
+        let occ = self.source_facts.intern_node(name_node);
+        match self.name {
+            None => self.name = Some(occ),
+            Some(existing) if existing == occ => {}
+            Some(_) => {
+                if !self.extra_names.contains(&occ) {
+                    self.extra_names.push(occ);
+                }
+            }
+        }
     }
 
     /// Attach a role edge without a derived name.

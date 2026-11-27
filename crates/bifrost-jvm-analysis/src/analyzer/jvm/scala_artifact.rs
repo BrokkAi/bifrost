@@ -906,6 +906,7 @@ fn scala_entry_facts(
         routed.push(MemberFact {
             target_independent: None,
             inherent_impl_self_arguments: None,
+            inherent_impl_bounds: None,
             implemented_trait: None,
             self_form: None,
             non_overridable: None,
@@ -961,6 +962,7 @@ fn empty_constructor_fact(owner: &TypeFact, name: String) -> MemberFact {
     MemberFact {
         target_independent: None,
         inherent_impl_self_arguments: None,
+        inherent_impl_bounds: None,
         implemented_trait: None,
         self_form: None,
         non_overridable: None,

@@ -9,9 +9,9 @@ pub use unit_kinds::UnitSummaryKind;
 
 use brokk_bifrost_core::retention_budget::RetentionBudget;
 use brokk_bifrost_semantic::analyzer::semantic::derivation::{
-    Demanded, DerivationAuthority, DerivationEngine, DerivationKind, DerivationKindId,
-    DerivationQuestion, DerivationRevision, Handle, OutputIdentity, ReplayedDemand,
-    UnavailableCause,
+    CaptureHook, Demanded, DerivationAuthority, DerivationEngine, DerivationKind, DerivationKindId,
+    DerivationQuestion, DerivationRevision, Handle, IncompleteReason, OutputIdentity,
+    ReplayedDemand, ReuseValidity, UnavailableCause,
 };
 use brokk_bifrost_store::analyzer::store::reader_binding::ReaderBinding;
 use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperation;
@@ -25,12 +25,13 @@ use crate::analyzer::i_analyzer::{AnalyzerQueryScope, capture_query_reads_deferr
 use authority::AnalyzerAuthority;
 use brokk_bifrost_core::analyzer::model::Language;
 use brokk_bifrost_core::attribution::{self, CoverageClass};
-use brokk_bifrost_store::analyzer::store::WorkspaceSnapshotId;
 use brokk_bifrost_store::analyzer::store::resolution::resolution_bundle_epoch;
 use brokk_bifrost_store::analyzer::store::rust_unit_summaries::rust_unit_summary_derivation_identity;
 use brokk_bifrost_store::analyzer::store::unit_summaries::{
-    UnitLive, UnitSummaryReconciliation, live_unit_summary,
+    UnitSummaryReconciliation, live_unit_summary,
 };
+use brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId;
+use brokk_bifrost_store_api::unit_summary::UnitLive;
 
 #[derive(Clone, Copy)]
 struct HostPointers {
@@ -153,6 +154,12 @@ pub fn with_current_analyzer<T>(f: impl FnOnce(&dyn IAnalyzer) -> T) -> T {
     f(unsafe { &*analyzer })
 }
 
+pub(super) fn try_with_current_analyzer<T>(f: impl FnOnce(&dyn IAnalyzer) -> T) -> Option<T> {
+    let host = HOST.with(|host| host.borrow().last().copied())?;
+    // SAFETY: HostGuard pops the pointer before the borrowed analyzer can drop.
+    Some(f(unsafe { &*host.analyzer }))
+}
+
 /// Run `f` with the selected inventory the current demand reads through.
 pub fn with_bound_inventory<T>(f: impl FnOnce(&SelectedResolutionMountInventory<'_>) -> T) -> T {
     let inventory = current_host()
@@ -171,6 +178,7 @@ pub fn head_read_verifies_for_test(
     read: &brokk_bifrost_semantic::analyzer::semantic::read_ledger::ReadKey,
 ) -> (bool, bool) {
     use brokk_bifrost_semantic::analyzer::semantic::derivation::BaseInputs;
+    let _scope = AnalyzerQueryScope::new(analyzer);
     let _host = HostGuard::enter_test(analyzer);
     let binding = ReaderBinding::unestablished();
     let base = VerifyHeadIdentityBaseInputs;
@@ -178,6 +186,14 @@ pub fn head_read_verifies_for_test(
         base.unchanged(read, &binding, &binding, &AnalyzerAuthority::Main),
         base.unchanged_without_stage(read, &binding, &binding, &AnalyzerAuthority::Main),
     )
+}
+
+/// Install the analyzer owner for a test of the ordinary derivation engine.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn with_derivation_host_for_test<T>(analyzer: &dyn IAnalyzer, run: impl FnOnce() -> T) -> T {
+    let _host = HostGuard::enter_test(analyzer);
+    run()
 }
 
 /// Run `f` with the reader binding the current demand was bound under. The
@@ -210,6 +226,43 @@ fn binding_remains_current() -> bool {
     }
 }
 
+fn binding_unavailable_for_analyzer(
+    analyzer: &dyn IAnalyzer,
+    error: brokk_bifrost_store::analyzer::store::StoreError,
+) -> UnavailableCause {
+    if error.is_sqlite_interrupted()
+        && analyzer
+            .active_query_cancellation()
+            .is_some_and(|token| token.is_cancelled())
+    {
+        UnavailableCause::Cancelled
+    } else {
+        read_frame::binding_unavailable(error)
+    }
+}
+
+fn binding_for_kind(
+    analyzer: &dyn IAnalyzer,
+    inventory: &SelectedResolutionMountInventory<'_>,
+    kind: DerivationKindId,
+) -> Result<ReaderBinding, UnavailableCause> {
+    if AnalyzerAuthority::is_rust_topology_coverage(kind) {
+        let binding = inventory
+            .rust_topology_coverage_binding()
+            .map_err(|error| binding_unavailable_for_analyzer(analyzer, error))?;
+        if !binding.is_established() {
+            return Err(UnavailableCause::Incomplete(
+                IncompleteReason::InventoryStale,
+            ));
+        }
+        Ok(binding)
+    } else {
+        inventory
+            .derivation_reader_binding()
+            .map_err(|error| binding_unavailable_for_analyzer(analyzer, error))
+    }
+}
+
 pub struct AnalyzerDerivations {
     engine: DerivationEngine<ReaderBinding, AnalyzerAuthority>,
     declared_route_recipes: Mutex<Vec<(Language, Option<RouteRecipeOpener>)>>,
@@ -217,6 +270,7 @@ pub struct AnalyzerDerivations {
 
 pub type RouteRecipeOpener = fn(
     &dyn IAnalyzer,
+    &brokk_bifrost_store_api::snapshot::WorkspaceSnapshots,
     &mut dyn FnMut(&SelectedResolutionMountInventory<'_>),
 ) -> Result<(), UnavailableCause>;
 
@@ -237,6 +291,13 @@ pub enum ReplayMissing {
 pub enum ReplayResult {
     Identity(OutputIdentity),
     Missing(ReplayMissing),
+}
+
+/// Admission is separate from a safe missing answer: quiet operational failure
+/// must remain unavailable even when a later recipe check also fails.
+pub(crate) enum VerifiedReplay {
+    Answer(ReplayResult),
+    Inadmissible,
 }
 
 impl AnalyzerDerivations {
@@ -310,6 +371,67 @@ impl AnalyzerDerivations {
         kind: DerivationKindId,
         question: &DerivationQuestion,
     ) -> ReplayResult {
+        match self.with_replay_inventory(
+            analyzer,
+            kind,
+            question,
+            |inventory, binding, authority| {
+                let answer = match self.replay_bound(inventory, binding, authority, kind, question)
+                {
+                    VerifiedReplay::Answer(answer) => answer,
+                    VerifiedReplay::Inadmissible => ReplayResult::Missing(ReplayMissing::Refused),
+                };
+                VerifiedReplay::Answer(answer)
+            },
+        ) {
+            VerifiedReplay::Answer(answer) => answer,
+            VerifiedReplay::Inadmissible => unreachable!("ordinary replay has no quiet admission"),
+        }
+    }
+
+    pub(crate) fn replay_for_verification(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        kind: DerivationKindId,
+        question: &DerivationQuestion,
+    ) -> VerifiedReplay {
+        self.with_replay_inventory(analyzer, kind, question, |inventory, binding, authority| {
+            let mut answer = None;
+            // Acquisition and recipe teardown stay outside this completed-output
+            // owner, under the policy memo's strict verification scope.
+            let admissible = AnalyzerCapture::<ReaderBinding, AnalyzerAuthority>::new().verify(
+                binding,
+                &authority,
+                &mut || {
+                    answer = Some(self.replay_bound(
+                        inventory,
+                        binding,
+                        authority.clone(),
+                        kind,
+                        question,
+                    ));
+                    true
+                },
+            );
+            if admissible {
+                answer.expect("verification capture runs replay")
+            } else {
+                VerifiedReplay::Inadmissible
+            }
+        })
+    }
+
+    fn with_replay_inventory(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        kind: DerivationKindId,
+        question: &DerivationQuestion,
+        mut replay: impl FnMut(
+            &SelectedResolutionMountInventory<'_>,
+            &ReaderBinding,
+            AnalyzerAuthority,
+        ) -> VerifiedReplay,
+    ) -> VerifiedReplay {
         use ReplayMissing as Missing;
         // Decided before any compute can run: a memory-only kind has no bound
         // operation here, and its compute would panic without one.
@@ -318,13 +440,13 @@ impl AnalyzerDerivations {
         )
         .is_some_and(|family| family.memory_only)
         {
-            return ReplayResult::Missing(Missing::MemoryOnly);
+            return VerifiedReplay::Answer(ReplayResult::Missing(Missing::MemoryOnly));
         }
         if read_frame::active() || rust_selected_operation_active() {
-            return ReplayResult::Missing(Missing::ActiveSelection);
+            return VerifiedReplay::Answer(ReplayResult::Missing(Missing::ActiveSelection));
         }
         let Some(language) = question.language.as_ref() else {
-            return ReplayResult::Missing(Missing::NoRecipe);
+            return VerifiedReplay::Answer(ReplayResult::Missing(Missing::NoRecipe));
         };
         let opener = self
             .declared_route_recipes
@@ -334,29 +456,35 @@ impl AnalyzerDerivations {
             .find(|(registered, open)| registered == language && open.is_some())
             .and_then(|(_, open)| *open);
         let Some(opener) = opener else {
-            return ReplayResult::Missing(Missing::NoRecipe);
+            return VerifiedReplay::Answer(ReplayResult::Missing(Missing::NoRecipe));
         };
-        let before = analyzer.selected_workspace_snapshots_for_reads();
-        let mut result = ReplayResult::Missing(Missing::RecipeUnavailable);
-        let opened = opener(analyzer, &mut |inventory| {
-            let matches_head = before.as_ref().is_some_and(|snapshots| {
-                inventory.languages().is_ok_and(|languages| {
-                    languages.iter().all(|selected| {
-                        snapshots
-                            .values()
-                            .any(|snapshot| snapshot == &selected.snapshot_id())
-                    })
+        let Some(before) = analyzer.request_workspace_snapshots_for_reads() else {
+            return VerifiedReplay::Answer(ReplayResult::Missing(Missing::ChangedHead));
+        };
+        let mut result = VerifiedReplay::Answer(ReplayResult::Missing(Missing::RecipeUnavailable));
+        let opened = opener(analyzer, &before, &mut |inventory| {
+            // Once a callback rejects evidence, no later callback or teardown
+            // outcome can turn that rejection into a clean missing answer.
+            if matches!(result, VerifiedReplay::Inadmissible) {
+                return;
+            }
+
+            let matches_head = inventory.languages().is_ok_and(|languages| {
+                languages.iter().all(|selected| {
+                    before
+                        .values()
+                        .any(|snapshot| snapshot == &selected.snapshot_id())
                 })
             });
             if !matches_head {
-                result = ReplayResult::Missing(Missing::ChangedHead);
+                result = VerifiedReplay::Answer(ReplayResult::Missing(Missing::ChangedHead));
                 return;
             }
             let _lease = match inventory.derivation_read() {
                 Ok(lease) => lease,
                 Err(_) => return,
             };
-            let Ok(binding) = inventory.derivation_reader_binding() else {
+            let Ok(binding) = binding_for_kind(analyzer, inventory, kind) else {
                 return;
             };
             let authority = AnalyzerAuthority::for_kind(&binding, kind);
@@ -365,51 +493,85 @@ impl AnalyzerDerivations {
                     inventory.proves_configuration_route_recipe(&binding)
                 }
                 AnalyzerAuthority::Main => inventory.proves_declared_rust_route_recipe(&binding),
+                AnalyzerAuthority::PublishedRustTopology => true,
                 _ => false,
             };
             if !proved {
                 return;
             }
             let _host = HostGuard::enter(analyzer, inventory, &binding);
-            let ((answer, reasons), receipt) = capture_query_reads_deferred(analyzer, || {
+            result = replay(inventory, &binding, authority);
+        });
+        if matches!(result, VerifiedReplay::Inadmissible) {
+            return result;
+        }
+        if opened.is_err() {
+            return VerifiedReplay::Answer(ReplayResult::Missing(Missing::RecipeUnavailable));
+        }
+        result
+    }
+
+    fn replay_bound(
+        &self,
+        inventory: &SelectedResolutionMountInventory<'_>,
+        binding: &ReaderBinding,
+        authority: AnalyzerAuthority,
+        kind: DerivationKindId,
+        question: &DerivationQuestion,
+    ) -> VerifiedReplay {
+        let ((answer, reasons), receipt) = with_current_analyzer(|analyzer| {
+            capture_query_reads_deferred(analyzer, || {
                 let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
                 let answer = self
                     .engine
                     .replay(kind, question, binding.clone(), authority);
                 (answer, scope.captured_read_incompleteness())
-            });
-            let unstable_reason = reasons
-                .iter()
-                .any(|reason| capture::stable_reason(reason).is_none());
-            if receipt.reuse_refused()
-                || receipt.persistence_refusals() != 0
-                || receipt.unattributed_reads() != 0
-                || receipt.execution_dependences() != 0
-                || unstable_reason
-                || !inventory.derivation_read_still_bound(&binding)
-            {
-                result = ReplayResult::Missing(Missing::Refused);
-                return;
-            }
-            result = match answer {
-                ReplayedDemand::Available {
-                    identity,
-                    retained: true,
-                    ..
-                } => ReplayResult::Identity(identity),
-                ReplayedDemand::Unavailable(UnavailableCause::ValidationFailed) => {
-                    ReplayResult::Missing(Missing::InvalidQuestion)
-                }
-                _ => ReplayResult::Missing(Missing::Refused),
-            };
+            })
         });
-        if opened.is_err() {
-            return ReplayResult::Missing(Missing::RecipeUnavailable);
+        let unstable_reason = reasons
+            .iter()
+            .any(|reason| capture::stable_reason(reason).is_none());
+        if receipt.reuse_refused()
+            || receipt.persistence_refusals() != 0
+            || receipt.unattributed_reads() != 0
+            || receipt.execution_dependences() != 0
+            || unstable_reason
+            || !inventory.derivation_read_still_bound(binding)
+        {
+            return VerifiedReplay::Inadmissible;
         }
-        if before.is_none() || before != analyzer.selected_workspace_snapshots_for_reads() {
-            return ReplayResult::Missing(Missing::ChangedHead);
-        }
-        result
+        VerifiedReplay::Answer(match answer {
+            ReplayedDemand::Available {
+                identity,
+                retained: true,
+                validity: ReuseValidity::Reusable,
+                ..
+            } => ReplayResult::Identity(identity),
+            ReplayedDemand::Unavailable(UnavailableCause::ValidationFailed) => {
+                ReplayResult::Missing(ReplayMissing::InvalidQuestion)
+            }
+            _ => ReplayResult::Missing(ReplayMissing::Refused),
+        })
+    }
+
+    /// Replace one real opener so integration tests exercise acquisition and
+    /// teardown failures through the ordinary workspace replay dispatcher.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn replace_declared_route_recipe_opener_for_test(
+        &self,
+        language: Language,
+        opener: RouteRecipeOpener,
+    ) {
+        let mut recipes = self
+            .declared_route_recipes
+            .lock()
+            .expect("recipe registry poisoned");
+        let (_, registered) = recipes
+            .iter_mut()
+            .find(|(registered, open)| *registered == language && open.is_some())
+            .expect("test replaces an existing language recipe");
+        *registered = Some(opener);
     }
 
     pub fn demand<D: DerivationKind>(
@@ -425,17 +587,21 @@ impl AnalyzerDerivations {
         // it, or reading the binding, makes the demand unavailable.
         let _lease = match inventory.derivation_read() {
             Ok(lease) => lease,
-            Err(error) => return Demanded::Unavailable(read_frame::binding_unavailable(error)),
+            Err(error) => {
+                return Demanded::Unavailable(binding_unavailable_for_analyzer(analyzer, error));
+            }
         };
-        let binding = match inventory.derivation_reader_binding() {
+        let binding = match binding_for_kind(analyzer, inventory, D::ID) {
             Ok(binding) => binding,
-            Err(error) => return Demanded::Unavailable(read_frame::binding_unavailable(error)),
+            Err(cause) => return Demanded::Unavailable(cause),
         };
         let authority = AnalyzerAuthority::for_kind(&binding, D::ID);
         let _host = HostGuard::enter(analyzer, inventory, &binding);
         let admitted = matches!(
             authority,
-            AnalyzerAuthority::Main | AnalyzerAuthority::ConfigurationOnly
+            AnalyzerAuthority::Main
+                | AnalyzerAuthority::ConfigurationOnly
+                | AnalyzerAuthority::PublishedRustTopology
         ) && D::question(key).language.as_ref().is_some_and(|language| {
             self.declared_route_recipes
                 .lock()
@@ -446,6 +612,7 @@ impl AnalyzerDerivations {
             AnalyzerAuthority::ConfigurationOnly => {
                 inventory.proves_configuration_route_recipe(&binding)
             }
+            AnalyzerAuthority::PublishedRustTopology => true,
             _ => inventory.proves_declared_rust_route_recipe(&binding),
         };
         let answer = self.engine.demand::<D>(key, binding, authority);
@@ -478,16 +645,16 @@ impl AnalyzerDerivations {
         let _lease = match inventory.derivation_read() {
             Ok(lease) => lease,
             Err(error) => {
-                return ReplayedDemand::Unavailable(read_frame::binding_unavailable(error));
+                return ReplayedDemand::Unavailable(binding_unavailable_for_analyzer(
+                    analyzer, error,
+                ));
             }
         };
-        let binding = match inventory.derivation_reader_binding() {
+        let binding = match binding_for_kind(analyzer, inventory, kind) {
             Ok(binding) => binding,
-            Err(error) => {
-                return ReplayedDemand::Unavailable(read_frame::binding_unavailable(error));
-            }
+            Err(cause) => return ReplayedDemand::Unavailable(cause),
         };
-        let authority = AnalyzerAuthority::for_kind(&binding, kind);
+        let authority = AnalyzerAuthority::for_selected_question(&binding, kind);
         let _host = HostGuard::enter(analyzer, inventory, &binding);
         self.engine.replay(kind, question, binding, authority)
     }
@@ -501,11 +668,13 @@ impl AnalyzerDerivations {
         let inventory = &operation.ready.inventory;
         let _lease = match inventory.derivation_read() {
             Ok(lease) => lease,
-            Err(error) => return Demanded::Unavailable(read_frame::binding_unavailable(error)),
+            Err(error) => {
+                return Demanded::Unavailable(binding_unavailable_for_analyzer(analyzer, error));
+            }
         };
-        let binding = match inventory.derivation_reader_binding() {
+        let binding = match binding_for_kind(analyzer, inventory, D::ID) {
             Ok(binding) => binding,
-            Err(error) => return Demanded::Unavailable(read_frame::binding_unavailable(error)),
+            Err(cause) => return Demanded::Unavailable(cause),
         };
         let authority = AnalyzerAuthority::for_kind(&binding, D::ID);
         let _host = HostGuard::enter_operation(analyzer, operation, &binding);
@@ -536,62 +705,58 @@ impl AnalyzerDerivations {
         operation: &SelectedResolutionOperation<'_, '_>,
         receipt: &crate::analyzer::i_analyzer::QueryReadReceipt,
     ) -> bool {
-        use crate::analyzer::i_analyzer::{QueryReadReceipt, ReadAttribution};
-        use brokk_bifrost_core::analyzer::carried_context::EvaluationExecution;
+        use crate::analyzer::i_analyzer::{QueryReadReceipt, with_quiet_read_verification};
         use brokk_bifrost_semantic::analyzer::semantic::derivation::{
             BaseInputs, RecordedReadError, verify_recorded_read,
         };
 
-        // Read attribution, completion and evaluation evidence have separate
-        // owners. Isolate all three, including acquisition of the read lease.
-        let _attribution = ReadAttribution::for_receipt_verification().install();
-        let evaluation = Arc::new(EvaluationExecution::default());
-        let _evaluation = evaluation.install();
-        let (current, probe) = QueryReadReceipt::capture_deferred(analyzer, || {
-            let inventory = &operation.ready.inventory;
-            let Some(_lease) = inventory.derivation_read().ok() else {
-                return false;
-            };
-            let Ok(binding) = inventory.derivation_reader_binding() else {
-                return false;
-            };
-            let _host = HostGuard::enter_operation(analyzer, operation, &binding);
-            let cancelled = || {
-                analyzer
-                    .active_query_cancellation()
-                    .is_some_and(|token| token.is_cancelled())
-            };
-            if cancelled() {
-                return false;
-            }
-            let authority = AnalyzerAuthority::for_binding(&binding);
-            let current = receipt.keys_satisfy(|read| {
-                !cancelled()
-                    && verify_recorded_read(
-                        read,
-                        |kind, question| {
-                            self.engine
-                                .verify_erased(
-                                    kind,
-                                    question,
-                                    binding.clone(),
-                                    AnalyzerAuthority::for_kind(&binding, kind),
-                                )
-                                // A receipt needs only the verified output identity;
-                                // it does not retain a revision-closure stamp.
-                                .map(|identity| (identity, false))
-                                .ok_or(RecordedReadError::Changed)
-                        },
-                        |read| {
-                            VerifyHeadIdentityBaseInputs
-                                .unchanged(read, &binding, &binding, &authority)
-                        },
-                    )
-                    .is_ok()
-            });
-            current && binding_remains_current() && !cancelled()
+        let ((current, probe), admissible) = with_quiet_read_verification(analyzer, || {
+            QueryReadReceipt::capture_deferred(analyzer, || {
+                let inventory = &operation.ready.inventory;
+                let Some(_lease) = inventory.derivation_read().ok() else {
+                    return false;
+                };
+                let Ok(binding) = inventory.derivation_reader_binding() else {
+                    return false;
+                };
+                let _host = HostGuard::enter_operation(analyzer, operation, &binding);
+                let cancelled = || {
+                    analyzer
+                        .active_query_cancellation()
+                        .is_some_and(|token| token.is_cancelled())
+                };
+                if cancelled() {
+                    return false;
+                }
+                let authority = AnalyzerAuthority::for_binding(&binding);
+                let current = receipt.keys_satisfy(|read| {
+                    !cancelled()
+                        && verify_recorded_read(
+                            read,
+                            |kind, question| {
+                                self.engine
+                                    .verify_erased(
+                                        kind,
+                                        question,
+                                        binding.clone(),
+                                        AnalyzerAuthority::for_kind(&binding, kind),
+                                    )
+                                    // A receipt needs only the verified output identity;
+                                    // it does not retain a revision-closure stamp.
+                                    .map(|identity| (identity, false))
+                                    .ok_or(RecordedReadError::Changed)
+                            },
+                            |read| {
+                                VerifyHeadIdentityBaseInputs
+                                    .unchanged(read, &binding, &binding, &authority)
+                            },
+                        )
+                        .is_ok()
+                });
+                current && binding_remains_current() && !cancelled()
+            })
         });
-        current && probe.reusable() && evaluation.verdict().is_content()
+        current && probe.reusable() && admissible
     }
 
     /// Forget Rust unit summaries a reconcile pass changed or closed.
@@ -613,6 +778,23 @@ impl AnalyzerDerivations {
         {
             self.engine.forget::<UnitSummaryKind>(key);
         }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn verify_erased_for_test(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        inventory: &SelectedResolutionMountInventory<'_>,
+        kind: DerivationKindId,
+        question: &DerivationQuestion,
+    ) -> Option<brokk_bifrost_semantic::analyzer::semantic::derivation::OutputIdentity> {
+        let _lease = inventory.derivation_read().ok()?;
+        let binding = binding_for_kind(analyzer, inventory, kind).ok()?;
+        let _host = HostGuard::enter(analyzer, inventory, &binding);
+        let authority = AnalyzerAuthority::for_kind(&binding, kind);
+        self.engine
+            .verify_erased(kind, question, binding.clone(), authority)
     }
 
     pub fn counters(
@@ -648,6 +830,20 @@ pub fn selected_rust_snapshot(
         .find(|language| language.semantic_language() == Language::Rust)
         .map(|language| language.snapshot_id())
         .ok_or_else(|| "no selected Rust snapshot".to_string())
+}
+
+/// Read the selected Rust snapshot while preserving typed store failures.
+pub fn selected_rust_snapshot_store(
+    inventory: &SelectedResolutionMountInventory<'_>,
+) -> brokk_bifrost_store::analyzer::store::Result<WorkspaceSnapshotId> {
+    inventory
+        .languages()?
+        .iter()
+        .find(|language| language.semantic_language() == Language::Rust)
+        .map(|language| language.snapshot_id())
+        .ok_or_else(|| {
+            brokk_bifrost_store::analyzer::store::StoreError::new("no selected Rust snapshot")
+        })
 }
 
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -1242,7 +1438,7 @@ mod integration_tests {
         ReuseValidity, Verification,
     };
     use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedResolutionOperationInput;
-    use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionOverlayMask;
+    use brokk_bifrost_store_api::selection::SelectedResolutionOverlayMask;
     use brokk_bifrost_test_macros::hardwon;
 
     struct BaseInputProbe;
@@ -2183,10 +2379,12 @@ mod integration_tests {
             selection: Some([3; 32]),
             query_domain: 4,
             operation: None,
-            snapshot: Some(crate::analyzer::store::WorkspaceSnapshotId {
-                workspace_id: crate::analyzer::store::WorkspaceId("question-control".to_string()),
+            snapshot: Some(brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId {
+                workspace_id: brokk_bifrost_store_api::snapshot::WorkspaceId(
+                    "question-control".to_string(),
+                ),
                 lang: "rust".to_string(),
-                generation: crate::analyzer::store::GenerationId(1),
+                generation: brokk_bifrost_store_api::snapshot::GenerationId(1),
                 revision: 1,
             }),
         };
@@ -2384,6 +2582,485 @@ mod integration_tests {
             validity,
             ReuseValidity::NotReusable(NotReusableCause::UnprovedStage)
         );
+    }
+
+    #[test]
+    fn selected_question_certifies_published_rust_summary_across_capsule_stage_but_refuses_arbitrary_temp_write()
+     {
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::ReplayedDemand;
+
+        let fixture = SelectionFixture::with_blob_writer(
+            AnalyzerStore::open_ephemeral().unwrap(),
+            0,
+            "rust",
+            Language::Rust,
+            false,
+            false,
+            |_, _, _, _, _| {},
+        );
+        let inventory = fixture.open_ready(&[]);
+        inventory.note_stage_content_commit();
+        let analyzer = MultiAnalyzer::default();
+        let host = AnalyzerDerivations::new(&RetentionBudget::for_test_capacity(1_000_000));
+        let question = UnitSummaryKind::question(&[7; 32]);
+        assert!(matches!(
+            host.demand_selected_question(&analyzer, &inventory, UnitSummaryKind::ID, &question),
+            ReplayedDemand::Available { retained: true, .. }
+        ));
+        inventory
+            .with_owned_temp_write(|conn| {
+                Ok(conn
+                    .execute_batch("CREATE TEMP TABLE published_summary_tamper(value INTEGER)")?)
+            })
+            .unwrap();
+        assert!(matches!(
+            host.demand_selected_question(&analyzer, &inventory, UnitSummaryKind::ID, &question),
+            ReplayedDemand::Available {
+                retained: false,
+                validity: ReuseValidity::NotReusable(NotReusableCause::UnprovedStage),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn selected_read_derivation_receipts_track_wal_withdraw_republish_and_deliberate_pause() {
+        use brokk_bifrost_semantic::analyzer::semantic::read_ledger::{LookupKind, ReadKey};
+        use brokk_bifrost_store::analyzer::store::selected_read::SelectedRead;
+        use brokk_bifrost_store::analyzer::store::selected_read::queries::rust::{
+            RustSummaryDependencyBoundary, RustSummaryDependencyKey,
+        };
+        use rusqlite::params;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("wal-receipt-audit.db");
+        let fixture = SelectionFixture::with_blob_writer(
+            AnalyzerStore::open_persistent(&db_path).unwrap(),
+            0,
+            "rust",
+            Language::Rust,
+            false,
+            false,
+            |_, _, _, _, _| {},
+        );
+        let unit_key = [7_u8; 32];
+        let digest_v1 = [1_u8; 32];
+        let digest_v2 = [2_u8; 32];
+        let generation = fixture.snapshots["rust"].generation.get();
+        let epoch = resolution_bundle_epoch(Language::Rust).to_owned();
+        fixture.store.conn.execute(move |conn| {
+            let _fixture =
+                brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(conn);
+            conn.execute(
+                "INSERT INTO resolution_unit_summaries(
+                    summary_id, lang, unit_kind, unit_key, summary_digest, producer_epoch,
+                    derivation_identity, complete, output_digest, publication_state
+                 ) VALUES (1001, 'rust', 'rust_crate', ?1, ?2, ?3, ?4, 1, ?2, 'complete')",
+                params![
+                    unit_key,
+                    digest_v1,
+                    epoch,
+                    rust_unit_summary_derivation_identity()
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO resolution_unit_summary_versions(
+                    workspace_id, lang, generation, unit_key, valid_from, summary_id, profile_digest
+                 ) VALUES (?1, 'rust', ?2, ?3, 1, 1001, zeroblob(32))",
+                params![
+                    crate::analyzer::store_support::selection_test_support::WORKSPACE_ID,
+                    generation,
+                    unit_key
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rust_crate_topologies(
+                    topology_id, topology_digest, crate_key, producer_epoch, target_kind,
+                    crate_name, edition, prelude, cfg_atoms, inventory_complete,
+                    export_surface_digest, publication_state
+                 ) VALUES (1001, ?1, ?2, 'rust-resolution-epoch', 'lib', 'audit_crate', '2021',
+                           'std', jsonb('[]'), 1, ?1, 'complete')",
+                params![digest_v1, unit_key],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rust_resolution_unit_summary_versions(
+                    workspace_id, lang, generation, unit_key, valid_from, summary_id,
+                    manifest_file_version_id, topology_id
+                 ) VALUES (?1, 'rust', ?2, ?3, 1, 1001, NULL, 1001)",
+                params![
+                    crate::analyzer::store_support::selection_test_support::WORKSPACE_ID,
+                    generation,
+                    unit_key
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rust_resolution_unit_summary_walk_state(
+                    summary_id, forced, walk_unbounded, depth_capped
+                 ) VALUES (1001, 0, 0, 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO resolution_unit_summary_dependencies(
+                    summary_id, dependency_ordinal, dependency_unit_key,
+                    consumed_interface_digest, boundary
+                 ) VALUES (1001, 0, zeroblob(32), zeroblob(32), 'external')",
+                [],
+            )
+            .unwrap();
+            for dep_name in ["dep_a", "dep_b", "dep_c"] {
+                conn.execute(
+                    "INSERT INTO resolution_unit_summary_dependency_names(
+                        summary_id, role, name, dependency_ordinal
+                     ) VALUES (1001, 'normal', ?1, 0)",
+                    [dep_name],
+                )
+                .unwrap();
+            }
+        });
+
+        let inventory = fixture.open_ready(&[]);
+        inventory.stamp_declared_rust_route_recipe();
+        let stage_lease = inventory
+            .derivation_read()
+            .unwrap()
+            .expect("stage read lease");
+        let analyzer = MultiAnalyzer::default();
+        let services = crate::analyzer::selected_services::AnalyzerSelectedServices(&analyzer);
+        let warm_read = SelectedRead::from_inventory(&inventory, &services);
+        let fresh_read = || SelectedRead::from_inventory(&inventory, &services);
+        let query_boundary = |read: &SelectedRead<'_>, name: &str| {
+            let ledger = Arc::new(ReadLedger::new());
+            let answer = {
+                let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&ledger));
+                read.selection::<RustSummaryDependencyBoundary>(&RustSummaryDependencyKey {
+                    summary_id: 1001,
+                    owner_unit_key: unit_key,
+                    name: name.into(),
+                })
+                .unwrap()
+            };
+            (answer, ledger)
+        };
+        let unit_summary_keys = |ledger: &ReadLedger| -> Vec<ReadKey> {
+            ledger
+                .keys()
+                .iter()
+                .filter(|key| {
+                    matches!(
+                        key,
+                        ReadKey::Lookup {
+                            kind: LookupKind::Derivation(UnitSummaryKind::ID),
+                            ..
+                        }
+                    )
+                })
+                .cloned()
+                .collect()
+        };
+
+        // 1. Prime retained UnitSummary receipt under the active stage.
+        let (warm_a, warm_a_ledger) = query_boundary(&warm_read, "dep_a");
+        let (fresh_a, fresh_a_ledger) = query_boundary(&fresh_read(), "dep_a");
+        assert_eq!(warm_a.as_deref(), Some("external"));
+        assert_eq!(warm_a, fresh_a);
+        assert!(!warm_a_ledger.reuse_refused());
+        assert!(!fresh_a_ledger.reuse_refused());
+        let v1_keys = unit_summary_keys(&warm_a_ledger);
+        assert_eq!(v1_keys.len(), 1);
+        assert_eq!(v1_keys, unit_summary_keys(&fresh_a_ledger));
+
+        // 2. Deliberate stage pause with no commit/DML: a fresh demand sees no
+        //    lease and refuses reuse; warm_read must NOT replay the prior
+        //    retained derivation_receipts proof.
+        inventory.pause_stage_read().unwrap();
+        let (warm_paused, warm_paused_ledger) = query_boundary(&warm_read, "dep_b");
+        let (fresh_paused, fresh_paused_ledger) = query_boundary(&fresh_read(), "dep_b");
+        assert_eq!(warm_paused, fresh_paused);
+        assert!(
+            fresh_paused_ledger.reuse_refused(),
+            "fresh demand under deliberate pause cannot certify retained evidence"
+        );
+        assert_eq!(
+            warm_paused_ledger.reuse_refused(),
+            fresh_paused_ledger.reuse_refused(),
+            "warm cache must not replay retained receipt across deliberate stage pause"
+        );
+        inventory.resume_stage_read().unwrap();
+
+        // 3. Re-warm under active stage, then withdraw the published summary on
+        //    a separate writer connection. While the stage snapshot is pinned,
+        //    both warm and fresh still observe v1.
+        let (warm_pinned_before, warm_pinned_before_ledger) = query_boundary(&warm_read, "dep_a");
+        assert_eq!(warm_pinned_before.as_deref(), Some("external"));
+        assert!(!warm_pinned_before_ledger.reuse_refused());
+        assert_eq!(unit_summary_keys(&warm_pinned_before_ledger), v1_keys);
+
+        fixture.store.conn.execute(|conn| {
+            let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(conn);
+            conn.execute(
+                "UPDATE resolution_unit_summaries
+                 SET publication_state = 'building', output_digest = NULL
+                 WHERE summary_id = 1001",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE resolution_unit_summary_dependencies SET boundary = 'workspace' WHERE summary_id = 1001",
+                [],
+            )
+            .unwrap();
+        });
+        let (warm_still_pinned, warm_still_pinned_ledger) = query_boundary(&warm_read, "dep_a");
+        let (fresh_still_pinned, fresh_still_pinned_ledger) =
+            query_boundary(&fresh_read(), "dep_a");
+        assert_eq!(warm_still_pinned.as_deref(), Some("external"));
+        assert_eq!(warm_still_pinned, fresh_still_pinned);
+        assert_eq!(unit_summary_keys(&warm_still_pinned_ledger), v1_keys);
+        assert_eq!(unit_summary_keys(&fresh_still_pinned_ledger), v1_keys);
+
+        // 4. Pause/resume advances the WAL snapshot: query a different
+        //    dependency name preserving the same UnitSummaryKind question and
+        //    confirm both SQL answer and recorded derivation identity match
+        //    a fresh demand for the withdrawn summary.
+        inventory.pause_stage_read().unwrap();
+        inventory.resume_stage_read().unwrap();
+        let (warm_withdrawn, warm_withdrawn_ledger) = query_boundary(&warm_read, "dep_b");
+        let (fresh_withdrawn, fresh_withdrawn_ledger) = query_boundary(&fresh_read(), "dep_b");
+        assert_eq!(warm_withdrawn.as_deref(), Some("workspace"));
+        assert_eq!(warm_withdrawn, fresh_withdrawn);
+        assert_eq!(
+            warm_withdrawn_ledger.reuse_refused(),
+            fresh_withdrawn_ledger.reuse_refused()
+        );
+        let withdrawn_keys = unit_summary_keys(&warm_withdrawn_ledger);
+        assert_eq!(withdrawn_keys.len(), 1);
+        assert_eq!(withdrawn_keys, unit_summary_keys(&fresh_withdrawn_ledger));
+        assert_ne!(
+            withdrawn_keys, v1_keys,
+            "withdrawn summary must record a new absent derivation identity, not replay v1"
+        );
+
+        // 5. Republish with a distinct output_digest (v2) on the separate
+        //    writer, advance snapshot, and verify warm and fresh match v2.
+        fixture.store.conn.execute(move |conn| {
+            let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(conn);
+            conn.execute(
+                "UPDATE resolution_unit_summaries
+                 SET publication_state = 'complete', output_digest = ?1
+                 WHERE summary_id = 1001",
+                [digest_v2],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rust_resolution_unit_summary_walk_state(
+                    summary_id, forced, walk_unbounded, depth_capped
+                 ) VALUES (1001, 0, 0, 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE resolution_unit_summary_dependencies SET boundary = 'external' WHERE summary_id = 1001",
+                [],
+            )
+            .unwrap();
+        });
+        inventory.pause_stage_read().unwrap();
+        inventory.resume_stage_read().unwrap();
+        let (warm_v2, warm_v2_ledger) = query_boundary(&warm_read, "dep_c");
+        let (fresh_v2, fresh_v2_ledger) = query_boundary(&fresh_read(), "dep_c");
+        assert_eq!(warm_v2.as_deref(), Some("external"));
+        assert_eq!(warm_v2, fresh_v2);
+        assert!(!warm_v2_ledger.reuse_refused());
+        assert!(!fresh_v2_ledger.reuse_refused());
+        let v2_keys = unit_summary_keys(&warm_v2_ledger);
+        assert_eq!(v2_keys.len(), 1);
+        assert_eq!(v2_keys, unit_summary_keys(&fresh_v2_ledger));
+        assert_ne!(v2_keys, v1_keys);
+        assert_ne!(v2_keys, withdrawn_keys);
+        drop(stage_lease);
+    }
+
+    #[test]
+    fn capture_project_overlay_oids_retires_selection_stable_receipts_and_memos() {
+        use brokk_bifrost_core::analyzer::project::OverlayProject;
+        use brokk_bifrost_store::analyzer::store::selected_read::SelectedRead;
+        use brokk_bifrost_store::analyzer::store::selected_read::queries::rust::{
+            RustSummaryDependencyBoundary, RustSummaryDependencyKey,
+        };
+        use rusqlite::params;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("overlay-retire-audit.db");
+        let fixture = SelectionFixture::with_blob_writer(
+            AnalyzerStore::open_persistent(&db_path).unwrap(),
+            0,
+            "rust",
+            Language::Rust,
+            false,
+            false,
+            |_, _, _, _, _| {},
+        );
+        let unit_key = [9_u8; 32];
+        let digest = [3_u8; 32];
+        let generation = fixture.snapshots["rust"].generation.get();
+        let epoch = resolution_bundle_epoch(Language::Rust).to_owned();
+        fixture.store.conn.execute(move |conn| {
+            let _fixture =
+                brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(conn);
+            conn.execute(
+                "INSERT INTO resolution_unit_summaries(
+                    summary_id, lang, unit_kind, unit_key, summary_digest, producer_epoch,
+                    derivation_identity, complete, output_digest, publication_state
+                 ) VALUES (1002, 'rust', 'rust_crate', ?1, ?2, ?3, ?4, 1, ?2, 'complete')",
+                params![
+                    unit_key,
+                    digest,
+                    epoch,
+                    rust_unit_summary_derivation_identity()
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO resolution_unit_summary_versions(
+                    workspace_id, lang, generation, unit_key, valid_from, summary_id, profile_digest
+                 ) VALUES (?1, 'rust', ?2, ?3, 1, 1002, zeroblob(32))",
+                params![
+                    crate::analyzer::store_support::selection_test_support::WORKSPACE_ID,
+                    generation,
+                    unit_key
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rust_crate_topologies(
+                    topology_id, topology_digest, crate_key, producer_epoch, target_kind,
+                    crate_name, edition, prelude, cfg_atoms, inventory_complete,
+                    export_surface_digest, publication_state
+                 ) VALUES (1002, ?1, ?2, 'rust-resolution-epoch', 'lib', 'overlay_crate', '2021',
+                           'std', jsonb('[]'), 1, ?1, 'complete')",
+                params![digest, unit_key],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rust_resolution_unit_summary_versions(
+                    workspace_id, lang, generation, unit_key, valid_from, summary_id,
+                    manifest_file_version_id, topology_id
+                 ) VALUES (?1, 'rust', ?2, ?3, 1, 1002, NULL, 1002)",
+                params![
+                    crate::analyzer::store_support::selection_test_support::WORKSPACE_ID,
+                    generation,
+                    unit_key
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO rust_resolution_unit_summary_walk_state(
+                    summary_id, forced, walk_unbounded, depth_capped
+                 ) VALUES (1002, 0, 0, 0)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO resolution_unit_summary_dependencies(
+                    summary_id, dependency_ordinal, dependency_unit_key,
+                    consumed_interface_digest, boundary
+                 ) VALUES (1002, 0, zeroblob(32), zeroblob(32), 'external')",
+                [],
+            )
+            .unwrap();
+            for dep_name in ["dep_a", "dep_b"] {
+                conn.execute(
+                    "INSERT INTO resolution_unit_summary_dependency_names(
+                        summary_id, role, name, dependency_ordinal
+                     ) VALUES (1002, 'normal', ?1, 0)",
+                    [dep_name],
+                )
+                .unwrap();
+            }
+        });
+
+        let inventory = fixture.open_ready(&[]);
+        inventory.stamp_declared_rust_route_recipe();
+        let stage_lease = inventory
+            .derivation_read()
+            .unwrap()
+            .expect("stage read lease");
+        let analyzer = MultiAnalyzer::default();
+        let services = crate::analyzer::selected_services::AnalyzerSelectedServices(&analyzer);
+        let warm_read = SelectedRead::from_inventory(&inventory, &services);
+        let fresh_read = || SelectedRead::from_inventory(&inventory, &services);
+        let query_boundary = |read: &SelectedRead<'_>, name: &str| {
+            let ledger = Arc::new(ReadLedger::new());
+            let answer = {
+                let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&ledger));
+                read.selection::<RustSummaryDependencyBoundary>(&RustSummaryDependencyKey {
+                    summary_id: 1002,
+                    owner_unit_key: unit_key,
+                    name: name.into(),
+                })
+                .unwrap()
+            };
+            (answer, ledger)
+        };
+
+        // Prime both answer memo ("dep_a") and derivation_receipts memo (UnitSummaryKind).
+        let (warm_before, warm_before_ledger) = query_boundary(&warm_read, "dep_a");
+        assert_eq!(warm_before.as_deref(), Some("external"));
+        assert!(!warm_before_ledger.reuse_refused());
+        assert_eq!(warm_before_ledger.persistence_refusals(), 0);
+
+        // Capturing project overlays clears derivation_binding and
+        // declared_rust_route_recipe; neither the answer memo ("dep_a") nor the
+        // derivation_receipts memo ("dep_b") may replay the old retained receipt.
+        let project_root = tempfile::tempdir().unwrap();
+        let overlay_project = OverlayProject::new(Arc::new(TestProject::new(
+            project_root.path(),
+            Language::Rust,
+        )));
+        assert!(overlay_project.set(
+            project_root.path().join("Cargo.toml"),
+            "[package]\nname = \"edited\"\n".to_owned(),
+        ));
+        inventory
+            .capture_project_overlay_oids(&overlay_project)
+            .unwrap();
+
+        let (_, warm_same_key_ledger) = query_boundary(&warm_read, "dep_a");
+        let (_, fresh_same_key_ledger) = query_boundary(&fresh_read(), "dep_a");
+        assert!(
+            fresh_same_key_ledger.reuse_refused()
+                || fresh_same_key_ledger.persistence_refusals() > 0,
+            "clearing declared_rust_route_recipe via capture_project_overlay_oids must refuse retention"
+        );
+        assert_eq!(
+            warm_same_key_ledger.reuse_refused(),
+            fresh_same_key_ledger.reuse_refused(),
+            "warm answer memo must not replay old retained receipt after capture_project_overlay_oids"
+        );
+        assert_eq!(
+            warm_same_key_ledger.persistence_refusals(),
+            fresh_same_key_ledger.persistence_refusals(),
+            "warm answer memo must match fresh persistence refusals after capture_project_overlay_oids"
+        );
+
+        let (_, warm_diff_key_ledger) = query_boundary(&warm_read, "dep_b");
+        let (_, fresh_diff_key_ledger) = query_boundary(&fresh_read(), "dep_b");
+        assert_eq!(
+            warm_diff_key_ledger.reuse_refused(),
+            fresh_diff_key_ledger.reuse_refused(),
+            "warm derivation_receipts memo must not replay old retained receipt after capture_project_overlay_oids"
+        );
+        assert_eq!(
+            warm_diff_key_ledger.persistence_refusals(),
+            fresh_diff_key_ledger.persistence_refusals(),
+            "warm derivation_receipts memo must match fresh persistence refusals after capture_project_overlay_oids"
+        );
+        drop(stage_lease);
     }
 
     struct PauseRead;
@@ -2652,6 +3329,12 @@ mod integration_tests {
                  VALUES(?1,'rust',?2,?3,2,1001,NULL,1001)",
                 params![crate::analyzer::store_support::selection_test_support::WORKSPACE_ID, generation, unit_key],
             ).unwrap();
+            let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(conn);
+            conn.execute(
+                "INSERT INTO rust_resolution_unit_summary_walk_state(summary_id,forced,walk_unbounded,depth_capped)
+                 VALUES(1001,0,0,0)",
+                [],
+            ).unwrap();
         });
         first.snapshots.get_mut("rust").unwrap().revision = 2;
         let changed = first.open_ready(&[]);
@@ -2767,6 +3450,8 @@ mod integration_tests {
             conn.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id,profile_digest) VALUES(?1,'rust',?2,?3,2,1001,zeroblob(32))", params![crate::analyzer::store_support::selection_test_support::WORKSPACE_ID, generation, unit_key]).unwrap();
             conn.execute("INSERT INTO rust_crate_topologies(topology_id,topology_digest,crate_key,producer_epoch,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,export_surface_digest,publication_state) VALUES(1001,?1,?1,'rust-resolution-epoch','lib','added','2021','std',jsonb('[]'),1,?1,'complete')", params![unit_key]).unwrap();
             conn.execute("INSERT INTO rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id,manifest_file_version_id,topology_id) VALUES(?1,'rust',?2,?3,2,1001,NULL,1001)", params![crate::analyzer::store_support::selection_test_support::WORKSPACE_ID, generation, unit_key]).unwrap();
+            let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(conn);
+            conn.execute("INSERT INTO rust_resolution_unit_summary_walk_state(summary_id,forced,walk_unbounded,depth_capped) VALUES(1001,0,0,0)", []).unwrap();
         });
         let analyzer = MultiAnalyzer::default();
         let budget = RetentionBudget::for_test_capacity(1_000_000);

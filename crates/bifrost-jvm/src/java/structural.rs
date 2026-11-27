@@ -341,6 +341,9 @@ pub const JAVA_KIND_TABLE: &[(&str, NormalizedKind)] = &[
     ("array_access", NormalizedKind::Subscript),
     ("array_creation_expression", NormalizedKind::ArrayCreation),
     ("unary_expression", NormalizedKind::UnaryExpression),
+    // `x++`, `--x`: the grammar gives this node no fields, so its roles are
+    // attached from its children below.
+    ("update_expression", NormalizedKind::UnaryExpression),
     ("synchronized_statement", NormalizedKind::Lock),
     ("line_comment", NormalizedKind::Comment),
     ("block_comment", NormalizedKind::Comment),
@@ -438,9 +441,22 @@ pub fn expression_name_node<'tree>(expression: Node<'tree>) -> Option<Node<'tree
 }
 
 fn attach_decorators(sink: &mut RoleSink<'_>, declaration: Node<'_>) {
+    let owner = if declaration.kind() == "variable_declarator" {
+        let Some(parent) = declaration.parent().filter(|parent| {
+            matches!(
+                parent.kind(),
+                "field_declaration" | "constant_declaration" | "local_variable_declaration"
+            )
+        }) else {
+            return;
+        };
+        parent
+    } else {
+        declaration
+    };
     attach_decorators_under(
         sink,
-        declaration,
+        owner,
         "modifiers",
         &["annotation", "marker_annotation"],
         expression_name_node,
@@ -759,6 +775,20 @@ impl StructuralSpec for JavaStructuralSpec {
         } else {
             kind
         }
+    }
+
+    fn secondary_kind(
+        &self,
+        node: Node<'_>,
+        primary_kind: NormalizedKind,
+    ) -> Option<NormalizedKind> {
+        // An initialized Java `variable_declarator` (field, interface constant,
+        // or local) keeps primary kind `Assignment` for `:left`/`:right`
+        // queries and also satisfies `Declaration` (#15165). Uninitialized
+        // declarators refine to `Declaration` alone, and `assignment_expression`
+        // stays `Assignment` alone.
+        (primary_kind == NormalizedKind::Assignment && node.kind() == "variable_declarator")
+            .then_some(NormalizedKind::Declaration)
     }
 
     fn statement_fact_syntax(
@@ -1173,6 +1203,35 @@ impl StructuralSpec for JavaStructuralSpec {
         };
         attach_field_roles(sink, node, fields, expression_name_node);
         match kind {
+            // `return_statement` has no fields either: its one optional named
+            // child is the returned expression.
+            NormalizedKind::Return => {
+                if let Some(value) = named_children_iter(node).find(|child| !child.is_extra()) {
+                    attach_role_with_derived_name(
+                        sink,
+                        Role::Value,
+                        java_expression_target(value),
+                        expression_name_node,
+                    );
+                }
+            }
+            NormalizedKind::UnaryExpression if node.kind() == "update_expression" => {
+                let mut cursor = node.walk();
+                if let Some(operator) = node
+                    .children(&mut cursor)
+                    .find(|child| matches!(child.kind(), "++" | "--"))
+                {
+                    sink.role_named(Role::Operator, operator, operator);
+                }
+                if let Some(operand) = named_children_iter(node).find(|child| !child.is_extra()) {
+                    attach_role_with_derived_name(
+                        sink,
+                        Role::Operand,
+                        java_expression_target(operand),
+                        expression_name_node,
+                    );
+                }
+            }
             NormalizedKind::Lock => {
                 if let Some(value) = named_children_iter(node)
                     .find(|child| child.kind() == "parenthesized_expression")
@@ -1180,7 +1239,7 @@ impl StructuralSpec for JavaStructuralSpec {
                     attach_role_with_derived_name(
                         sink,
                         Role::Value,
-                        brokk_bifrost_core::analyzer::tree_walk::expression_target_node(value),
+                        java_expression_target(value),
                         expression_name_node,
                     );
                 }
@@ -1313,6 +1372,7 @@ impl StructuralSpec for JavaStructuralSpec {
                             expression_name_node,
                         );
                     }
+                    attach_decorators(sink, node);
                 }
                 "assignment_expression" => {
                     if let Some(left) = node.child_by_field_name("left") {
@@ -2166,4 +2226,13 @@ impl brokk_bifrost_core::analyzer::statement_facts::producer::StatementFactSynta
     fn name<'tree>(&self, node: Node<'tree>) -> Option<Node<'tree>> {
         expression_name_node(node)
     }
+}
+
+/// The expression inside any parentheses around `node`, skipping comments: a
+/// comment is a named extra, so `(/* note */ obj.field)` would otherwise
+/// unwrap to the comment.
+fn java_expression_target(node: Node<'_>) -> Node<'_> {
+    brokk_bifrost_core::analyzer::tree_walk::unwrap_parenthesized_expression_with(node, |node| {
+        named_children_iter(node).find(|child| !child.is_extra())
+    })
 }

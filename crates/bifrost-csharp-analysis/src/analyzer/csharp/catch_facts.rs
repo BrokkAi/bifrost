@@ -8,10 +8,6 @@ use crate::analyzer::csharp::external::CSharpExternalTypeLookup;
 
 use brokk_bifrost_analysis::analyzer::structural::failure_handlers::CSharpCatchBodyFacts;
 
-use brokk_bifrost_analysis::analyzer::structural::failure_handlers::HandlerBodyShape;
-
-use brokk_bifrost_analysis::analyzer::structural::failure_handlers::HandlerRethrowKind;
-
 use brokk_bifrost_analysis::analyzer::structural::failure_handlers::csharp_catch_body_facts;
 
 use brokk_bifrost_core::analyzer::model::CodeUnit;
@@ -34,34 +30,9 @@ use tree_sitter::Node;
 
 const SYSTEM_EXCEPTION: &str = "System.Exception";
 
-/// The relation of a caught type to `System.Exception`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CSharpCatchTypeRelation {
-    SystemException,
-    NotSystemException,
-    Unknown,
-}
-
-impl CSharpCatchTypeRelation {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::SystemException => "system_exception",
-            Self::NotSystemException => "not_system_exception",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
-/// All structured facts needed by catch-all policies.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CSharpCatchFacts {
-    pub body: HandlerBodyShape,
-    pub caught_type: Option<String>,
-    pub caught_type_relation: CSharpCatchTypeRelation,
-    pub has_filter: bool,
-    pub rethrow: HandlerRethrowKind,
-    pub type_reason: Option<&'static str>,
-}
+pub use brokk_bifrost_analysis::analyzer::i_analyzer::{
+    CatchFacts as CSharpCatchFacts, CatchTypeRelation as CSharpCatchTypeRelation,
+};
 
 /// Resolve the exact C# catch clause selected by a normalized structural fact.
 ///

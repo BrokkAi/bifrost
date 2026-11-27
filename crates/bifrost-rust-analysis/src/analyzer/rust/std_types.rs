@@ -55,8 +55,12 @@ use brokk_bifrost_analysis::analyzer::semantic_model::{
     ResolvedActiveSemanticModels, SemanticModelOverlay, SemanticModelOverlayBuildError,
 };
 
+use brokk_bifrost_analysis::analyzer::derivation_host::{read_frame, rust_route_question_identity};
 use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
 use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
+use brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::RetainedRustOperationFrame;
+use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventory;
 use brokk_bifrost_analysis::analyzer::usages::call_conversion::RustPrimitive;
 use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
 use brokk_bifrost_core::cancellation::CancellationToken;
@@ -78,6 +82,7 @@ use brokk_bifrost_rust::prelude::{
 use brokk_bifrost_rust::rust_unwrap_operand;
 use brokk_bifrost_rust::structural::{call_function_target, rust_method_call_parts};
 use brokk_bifrost_rust::syntax::{item_has_path_attribute, outer_attributes};
+use brokk_bifrost_semantic::analyzer::semantic::derivation::UnavailableCause;
 use tree_sitter::{Node, Tree};
 
 use brokk_bifrost_core::analyzer::CodeUnitIndex;
@@ -91,11 +96,9 @@ use crate::analyzer::rust::semantic::named_children;
 
 use brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery;
 
-use brokk_bifrost_analysis::analyzer::languages::ExternalCalleeFileEvidence;
-
-use brokk_bifrost_analysis::analyzer::languages::{ExternalCalleeSite, ImportedExternalCallee};
+use brokk_bifrost_analysis::analyzer::languages::ImportedExternalCallee;
 use brokk_bifrost_analysis::analyzer::resolution::ExternalMemberIdentity;
-use brokk_bifrost_analysis::analyzer::usages::get_definition::ExactExternalCallProof;
+use brokk_bifrost_analysis::analyzer::usages::get_definition::CallApplicationKind;
 
 use brokk_bifrost_analysis::analyzer::lexical_definitions::LexicalBindingResolution;
 
@@ -161,6 +164,36 @@ impl<T> RustProofAttempt<T> {
     }
 }
 
+/// Outcome of resolving or instantiating a pack-declared tuple field's type
+/// from a destructured parameter's written formal annotation (#12805).
+/// Keeps fixed-limit, budget, and cancellation stops distinct from
+/// content-level absence so callers never erase a limit/operational stop into
+/// `Unknown` or fall through to an unrelated lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TupleFieldTypeResolution {
+    Resolved(TypeRef),
+    ContentUnknown,
+    FixedLimit,
+    BudgetExhausted,
+    Cancelled,
+}
+
+fn classify_tuple_field_proof_stop(
+    reason: &'static str,
+    cause: Option<DerivationExecutionCause>,
+) -> TupleFieldTypeResolution {
+    match cause {
+        Some(DerivationExecutionCause::Cancelled) => TupleFieldTypeResolution::Cancelled,
+        Some(
+            DerivationExecutionCause::Budget
+            | DerivationExecutionCause::Provider
+            | DerivationExecutionCause::Snapshot,
+        ) => TupleFieldTypeResolution::BudgetExhausted,
+        None if reason == "depth_limit" => TupleFieldTypeResolution::FixedLimit,
+        None => TupleFieldTypeResolution::ContentUnknown,
+    }
+}
+
 pub(crate) fn incomplete_proof(reason: &'static str) {
     debug_assert!(
         brokk_bifrost_analysis::analyzer::i_analyzer::DETERMINISTIC_PROOF_STOP_LABELS
@@ -168,6 +201,15 @@ pub(crate) fn incomplete_proof(reason: &'static str) {
         "unregistered deterministic proof stop {reason:?}"
     );
     record_proof_stop(reason, None);
+}
+
+pub(crate) fn incomplete_proof_with_gap(reason: &'static str, gap_detail: Option<Box<str>>) {
+    incomplete_proof(reason);
+    if let Some(detail) = gap_detail {
+        brokk_bifrost_analysis::analyzer::i_analyzer::record_proof_semantic_gap_on_current_contexts(
+            detail,
+        );
+    }
 }
 
 pub(crate) fn operational_proof_stop(reason: &'static str, cause: DerivationExecutionCause) {
@@ -205,14 +247,20 @@ pub(crate) fn selected_import_infos(
         .expect("Rust import proof requires Rust analyzer");
         // Admit routes against this operation's content; a cold miss certifies
         // membership through the distinct Main reader before replaying here.
-        let _frame = rust.operation_read_frame(operation)?;
-        let routes = rust
-            .file_routes(file, Some(&|| !cancellation.is_cancelled()))
-            .map_err(|error| {
-                brokk_bifrost_analysis::analyzer::store::StoreError::new(format!(
-                    "Rust import membership unavailable: {error:?}"
-                ))
-            })?;
+        let _frame = rust.retained_operation_read_frame(operation)?;
+        let routes = match rust.file_routes(file, Some(&|| !cancellation.is_cancelled())) {
+            Ok(routes) => routes,
+            // A stopped route read is a cancelled proof, not a store failure:
+            // the empty read below records it as cancelled.
+            Err(brokk_bifrost_rust::graph_support::RustCargoRouteError::Cancelled) => {
+                return Ok(None);
+            }
+            Err(error) => {
+                return Err(brokk_bifrost_analysis::analyzer::store::StoreError::new(
+                    format!("Rust import membership unavailable: {error:?}"),
+                ));
+            }
+        };
         let host = rust
             .inner
             .derivations()
@@ -606,25 +654,29 @@ pub(crate) fn observe_proof_resolution(resolution: &BoundedResolution<Definition
         BoundedResolution::Cancelled { .. } => {
             operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled)
         }
-        BoundedResolution::Complete { value, .. } => match value.status {
-            DefinitionLookupStatus::Resolved
-            | DefinitionLookupStatus::NotAReference
-            | DefinitionLookupStatus::NoDefinition
-            | DefinitionLookupStatus::UnresolvableImportBoundary
-            | DefinitionLookupStatus::Ambiguous => {}
-            DefinitionLookupStatus::Unavailable => unavailable_proof_input("unavailable"),
-            DefinitionLookupStatus::Cancelled => {
-                operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled)
-            }
-            DefinitionLookupStatus::ExceededBudget(_) => {
-                operational_proof_stop("exceeded_budget", DerivationExecutionCause::Budget)
-            }
-            // The aggregate status does not certify why resolution was incomplete (#11408).
-            DefinitionLookupStatus::Incomplete => observe_incomplete_lookup(value),
-            DefinitionLookupStatus::UnsupportedLanguage => incomplete_proof("unsupported_language"),
-            DefinitionLookupStatus::InvalidLocation => incomplete_proof("invalid_location"),
-            DefinitionLookupStatus::NotFound => incomplete_proof("not_found"),
-        },
+        BoundedResolution::Complete { value, .. } => observe_complete_proof_resolution(value),
+    }
+}
+
+pub(crate) fn observe_complete_proof_resolution(value: &DefinitionLookupOutcome) {
+    match value.status {
+        DefinitionLookupStatus::Resolved
+        | DefinitionLookupStatus::NotAReference
+        | DefinitionLookupStatus::NoDefinition
+        | DefinitionLookupStatus::UnresolvableImportBoundary
+        | DefinitionLookupStatus::Ambiguous => {}
+        DefinitionLookupStatus::Unavailable => unavailable_proof_input("unavailable"),
+        DefinitionLookupStatus::Cancelled => {
+            operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled)
+        }
+        DefinitionLookupStatus::ExceededBudget(_) => {
+            operational_proof_stop("exceeded_budget", DerivationExecutionCause::Budget)
+        }
+        // The aggregate status does not certify why resolution was incomplete (#11408).
+        DefinitionLookupStatus::Incomplete => observe_incomplete_lookup(value),
+        DefinitionLookupStatus::UnsupportedLanguage => incomplete_proof("unsupported_language"),
+        DefinitionLookupStatus::InvalidLocation => incomplete_proof("invalid_location"),
+        DefinitionLookupStatus::NotFound => incomplete_proof("not_found"),
     }
 }
 
@@ -633,6 +685,8 @@ fn observe_incomplete_lookup(value: &DefinitionLookupOutcome) {
     if let Some(evidence) = &value.incomplete_evidence {
         for reason in evidence.incomplete_reads() {
             observed = true;
+            // A GapOrigin passes through typed, so its certified replay key
+            // reaches the receipt; completed_proof reads it as a stop.
             brokk_bifrost_analysis::analyzer::i_analyzer::record_proof_incomplete_on_current_contexts(reason);
         }
     }
@@ -693,11 +747,31 @@ pub(crate) fn completed_proof<T>(
     let stop = scope
         .captured_read_incompleteness()
         .into_iter()
-        .filter(|reason| {
-            matches!(
-                reason,
-                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped { .. }
-            )
+        .filter_map(|reason| {
+            use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
+            match reason {
+                QueryReadIncomplete::ProofStopped { .. } => Some(reason),
+                // The origin annotates an unsupported semantic: the proof
+                // stops on it, with the cause the origin certifies. A
+                // certified origin has no execution cause, so it stops under
+                // a registered deterministic label: an unregistered label
+                // with no cause reads as a provider stop, and would then
+                // outrank a later budget or cancellation stop in the merge.
+                // An uncertified origin keeps its provider cause, and its
+                // label stays unregistered so older binaries refuse it.
+                QueryReadIncomplete::GapOrigin(_) => Some(match reason.execution_cause() {
+                    None => QueryReadIncomplete::ProofStopped {
+                        reason:
+                            brokk_bifrost_analysis::analyzer::i_analyzer::CERTIFIED_GAP_ORIGIN_STOP,
+                        cause: None,
+                    },
+                    cause => QueryReadIncomplete::ProofStopped {
+                        reason: "resolution_unsupported_semantic",
+                        cause,
+                    },
+                }),
+                _ => None,
+            }
         })
         .reduce(|first, next| {
             brokk_bifrost_analysis::analyzer::QueryReadIncomplete::merge_optional(
@@ -903,19 +977,6 @@ impl RustValueClass {
     fn is_inert(self) -> bool {
         self != Self::Unknown
     }
-
-    fn from_std(value: RustStdValue) -> Self {
-        match value {
-            RustStdValue::StdType("String") => Self::String,
-            RustStdValue::StdType(name) => {
-                // Every other reviewed std type carries type arguments, which
-                // a bare std value does not name.
-                debug_assert!(rust_std_type_fact(name).is_some());
-                Self::Unknown
-            }
-            RustStdValue::Primitive(_) => Self::Inert,
-        }
-    }
 }
 
 // Keep only the typed member descriptor from successful resolver selection,
@@ -948,8 +1009,10 @@ struct RustSource {
     _source_owner: brokk_bifrost_core::retention_budget::BudgetedValue<
         brokk_bifrost_analysis::analyzer::usages::rust_source::PreparedRustSource,
     >,
+    receiver_facts: std::cell::OnceCell<Arc<super::semantic::RustReceiverTypeFacts>>,
     expression_classes: RustProofMemo<RustValueClass>,
     modeled_call_shapes: RustProofMemo<Option<RustModeledCallShape>>,
+    external_calls: RustProofMemo<Option<Arc<ImportedExternalCallee>>>,
     #[cfg(test)]
     expression_class_evaluations: Cell<usize>,
     #[cfg(test)]
@@ -958,6 +1021,8 @@ struct RustSource {
     modeled_call_shape_evaluations: Cell<usize>,
     #[cfg(test)]
     modeled_call_shape_evaluation_limit: Cell<Option<usize>>,
+    #[cfg(test)]
+    external_call_evaluations: Cell<usize>,
 }
 
 impl RustSource {
@@ -967,6 +1032,15 @@ impl RustSource {
 
     fn tree(&self) -> &Tree {
         self.prepared.tree()
+    }
+
+    fn receiver_facts(&self) -> &Arc<super::semantic::RustReceiverTypeFacts> {
+        self.receiver_facts.get_or_init(|| {
+            Arc::new(super::semantic::RustReceiverTypeFacts::from_tree(
+                self.text(),
+                self.tree(),
+            ))
+        })
     }
 
     // Only the retained source tree can supply stable IDs to these memos.
@@ -994,6 +1068,10 @@ pub(crate) struct RustTypeProof<'a, R: RustTypeProofResolver = FactoryRustTypePr
 }
 
 pub(crate) trait RustTypeProofResolver {
+    fn route_read_frame(&self) -> Result<super::RetainedOperationReadFrame<'_>, ()>;
+
+    fn with_drop_read_frame(&self, run: &mut dyn FnMut() -> bool) -> bool;
+
     fn absolute_external_components(
         &self,
         _file: &ProjectFile,
@@ -1051,18 +1129,6 @@ pub(crate) trait RustTypeProofResolver {
         callee_start_byte: usize,
     ) -> Option<ImportedExternalCallee>;
 
-    fn external_call_identity(
-        &self,
-        file: &ProjectFile,
-        source: &str,
-        tree: &Tree,
-        site: &ResolvedReferenceSite,
-        callee_start_byte: usize,
-    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::oracle::dispatch::ResolverOwnedExternalCalleeIdentity>{
-        self.external_call(file, source, tree, site, callee_start_byte)?
-            .external_callee_identity
-    }
-
     fn cancellation(&self) -> Option<&brokk_bifrost_core::cancellation::CancellationToken>;
 
     fn budget(&self) -> ReceiverAnalysisBudget {
@@ -1071,6 +1137,14 @@ pub(crate) trait RustTypeProofResolver {
 }
 
 impl<T: RustTypeProofResolver + ?Sized> RustTypeProofResolver for &T {
+    fn route_read_frame(&self) -> Result<super::RetainedOperationReadFrame<'_>, ()> {
+        (**self).route_read_frame()
+    }
+
+    fn with_drop_read_frame(&self, run: &mut dyn FnMut() -> bool) -> bool {
+        (**self).with_drop_read_frame(run)
+    }
+
     fn glob_name_absent(
         &self,
         file: &ProjectFile,
@@ -1162,6 +1236,97 @@ type RustProofOperation<'a> =
         'a,
     >;
 
+/// The selected glob question's answer and the reads that established it.
+/// A consumer owns replay, so an optional proof can retain a refusal without
+/// making its surrounding strict acquisition fail before admission.
+pub(crate) struct RustGlobNameAbsenceProof {
+    pub answer: brokk_bifrost_rust::graph_support::RustGlobNameAbsence,
+    pub receipt: QueryReadReceipt,
+}
+
+pub(crate) fn selected_glob_name_absence(
+    analyzer: &dyn IAnalyzer,
+    operation: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'_, '_>,
+    file: &ProjectFile,
+    declaration_start_byte: usize,
+    segments: &[String],
+    namespace: brokk_bifrost_rust::graph_support::RustGlobNamespace,
+    name: &str,
+) -> RustGlobNameAbsenceProof {
+    use brokk_bifrost_rust::graph_support::{RustFactSource, RustGlobNameAbsence};
+    let (answer, receipt) = QueryReadReceipt::capture_deferred(analyzer, || {
+        let rust = resolve_analyzer::<RustAnalyzer>(analyzer).expect("Rust proof requires Rust");
+        let Ok(_frame) = rust
+            .retained_operation_read_frame(operation)
+            .map_err(|error| rust.inner.record_store_error(error))
+        else {
+            return RustGlobNameAbsence::Incomplete;
+        };
+        rust.local_glob_name_absence(file, declaration_start_byte, segments, namespace, name)
+    });
+    RustGlobNameAbsenceProof { answer, receipt }
+}
+
+fn proof_route_read_frame<'store>(
+    analyzer: &dyn IAnalyzer,
+    operation: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'store, '_>,
+) -> Result<super::RetainedOperationReadFrame<'store>, ()> {
+    let rust = resolve_analyzer::<RustAnalyzer>(analyzer).expect("Rust proof requires Rust");
+    rust.retained_operation_read_frame(operation)
+        .map_err(|error| {
+            rust.inner.record_store_error(error);
+            unavailable_proof_input("operation_read_frame_unavailable");
+        })
+}
+
+type DropRouteInventory<'store> = (
+    read_frame::ReadFrameIdentity,
+    std::rc::Rc<SelectedResolutionMountInventory<'store>>,
+);
+
+fn drop_route_inventory<'store>(
+    rust: &RustAnalyzer,
+    operation: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'store, '_>,
+) -> Result<DropRouteInventory<'store>, UnavailableCause> {
+    let identity = rust.operation_route_identity(operation).map_err(|error| {
+        let cause = read_frame::binding_unavailable(error.clone());
+        rust.inner.record_store_error(error);
+        unavailable_proof_input("operation_read_frame_unavailable");
+        cause
+    })?;
+    Ok((identity, std::rc::Rc::clone(&operation.ready.inventory)))
+}
+
+fn with_drop_route_frame<'store>(
+    rust: &'store RustAnalyzer,
+    snapshot: Option<&WorkspaceSnapshotId>,
+    acquire: impl FnOnce(
+        &RetainedRustOperationFrame,
+    ) -> Result<DropRouteInventory<'store>, UnavailableCause>,
+    published_cancellation: Option<&CancellationToken>,
+    run: &mut dyn FnMut() -> bool,
+) -> bool {
+    let activity = RetainedRustOperationFrame::enter();
+    let Some(snapshot) = snapshot else {
+        // There is still an owner proof to run. With no Rust snapshot a
+        // route question cannot borrow or open another selection.
+        return run();
+    };
+    let identity = rust_route_question_identity(rust, rust.analyzer_store(), snapshot.clone());
+    let activity = &activity;
+    let open_published = published_cancellation
+        .filter(|_| activity.allows_deferred_open())
+        .map(|cancellation| {
+            move || rust.require_rust_inventory_for_frame(cancellation, Some(activity))
+        });
+    read_frame::with_deferred_operation_read_frame(
+        identity,
+        || acquire(activity),
+        open_published,
+        run,
+    )
+}
+
 fn selected_glob_name_absent(
     analyzer: &dyn IAnalyzer,
     operation: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'_, '_>,
@@ -1170,15 +1335,28 @@ fn selected_glob_name_absent(
     namespace: brokk_bifrost_rust::graph_support::RustGlobNamespace,
     name: &str,
 ) -> bool {
-    use brokk_bifrost_rust::graph_support::{RustFactSource, RustGlobNameAbsence};
-    let rust = resolve_analyzer::<RustAnalyzer>(analyzer).expect("Rust proof requires Rust");
-    let Ok(_frame) = rust
-        .operation_read_frame(operation)
-        .map_err(|error| rust.inner.record_store_error(error))
-    else {
+    let Some(path) = import.path.as_ref() else {
         return false;
     };
-    rust.local_glob_name_absence(file, import, namespace, name) == RustGlobNameAbsence::ClosedAbsent
+    let proof = selected_glob_name_absence(
+        analyzer,
+        operation,
+        file,
+        path.declaration_start_byte,
+        &path.segments,
+        namespace,
+        name,
+    );
+    proof.receipt.replay(analyzer);
+    proof.answer == brokk_bifrost_rust::graph_support::RustGlobNameAbsence::ClosedAbsent
+}
+
+struct RustProofOperationAttempt<'a> {
+    result: Result<
+        Box<RustProofOperation<'a>>,
+        crate::analyzer::rust::native_points::RustDefinitionOperationOpenFailure,
+    >,
+    reads: QueryReadReceipt,
 }
 
 pub(crate) struct FactoryRustTypeProofResolver<'a> {
@@ -1186,7 +1364,7 @@ pub(crate) struct FactoryRustTypeProofResolver<'a> {
     definition_operation_factory:
         crate::analyzer::rust::native_points::RustDefinitionOperationFactory<'a>,
     // Structural facts do not need a selected declaration reader.
-    operation: RefCell<Option<RustProofOperation<'a>>>,
+    operation: RefCell<Option<RustProofOperationAttempt<'a>>>,
     budget: ReceiverAnalysisBudget,
     cancellation: Option<CancellationToken>,
 }
@@ -1198,63 +1376,93 @@ impl<'a> FactoryRustTypeProofResolver<'a> {
         std::cell::RefMut<'_, RustProofOperation<'a>>,
         crate::analyzer::rust::native_points::RustDefinitionOperationOpenFailure,
     > {
+        self.operation_with_frame(None)
+    }
+
+    fn operation_with_frame(
+        &self,
+        frame: Option<&RetainedRustOperationFrame>,
+    ) -> Result<
+        std::cell::RefMut<'_, RustProofOperation<'a>>,
+        crate::analyzer::rust::native_points::RustDefinitionOperationOpenFailure,
+    > {
         use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
         let mut operation = self.operation.borrow_mut();
         if operation.is_none() {
-            let cancellation = self.cancellation.clone().unwrap_or_default();
-            let cpu = crate::profiling::enabled().then(crate::profiling::thread_cpu_time);
-            let opened = self.factory().open(&cancellation);
-            if let Some(cpu) = cpu {
-                crate::profiling::note(format!(
-                    "inert_drop.factory_open calls=1 cpu_ns={}",
-                    crate::profiling::thread_cpu_time()
-                        .saturating_sub(cpu)
-                        .as_nanos()
-                ));
-            }
-            match opened {
-                Ok(SelectedResolutionOperationOpenOutcome::Ready(opened)) => {
-                    *operation = Some(*opened)
+            // One query-local attempt, including a typed unavailable/stale
+            // result. Every leaf replays the opening premise and stop instead
+            // of retrying the same immutable selected inputs.
+            let (result, reads) = QueryReadReceipt::capture_deferred(self.analyzer, || {
+                let cancellation = self
+                    .cancellation
+                    .clone()
+                    .or_else(|| self.analyzer.active_query_cancellation())
+                    .unwrap_or_default();
+                let cpu = crate::profiling::enabled().then(crate::profiling::thread_cpu_time);
+                let opened = self.factory().open_with_frame(&cancellation, frame);
+                if let Some(cpu) = cpu {
+                    crate::profiling::note(format!(
+                        "inert_drop.factory_open calls=1 cpu_ns={}",
+                        crate::profiling::thread_cpu_time()
+                            .saturating_sub(cpu)
+                            .as_nanos()
+                    ));
                 }
-                outcome => {
-                    // The eager open this replaced recorded the same stop when
-                    // the operation could not open, so a caller that maps the
-                    // failure to None still leaves the proof incomplete.
-                    use crate::analyzer::rust::native_points::RustDefinitionOperationOpenFailure;
-                    if let Err(error) = &outcome {
-                        self.analyzer.record_query_incomplete(
-                            brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StoreFailure(
-                                error.clone(),
-                            ),
-                        );
+                match opened {
+                    Ok(SelectedResolutionOperationOpenOutcome::Ready(mut opened)) => {
+                        opened.release_rust_operation_activity();
+                        Ok(opened)
                     }
-                    let failure = RustDefinitionOperationOpenFailure::from_open_outcome(outcome);
-                    match &failure {
-                        RustDefinitionOperationOpenFailure::Cancelled => {
-                            operational_proof_stop(
-                                "analyzer_unavailable",
-                                DerivationExecutionCause::Cancelled,
+                    outcome => {
+                        use crate::analyzer::rust::native_points::RustDefinitionOperationOpenFailure;
+                        if let Err(error) = &outcome {
+                            self.analyzer.record_query_incomplete(
+                                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StoreFailure(
+                                    error.clone(),
+                                ),
                             );
                         }
-                        RustDefinitionOperationOpenFailure::StoreError(_) => {
-                            operational_proof_stop(
-                                "analyzer_unavailable",
-                                DerivationExecutionCause::Provider,
-                            );
+                        let failure =
+                            RustDefinitionOperationOpenFailure::from_open_outcome(outcome);
+                        match &failure {
+                            RustDefinitionOperationOpenFailure::Cancelled => {
+                                operational_proof_stop(
+                                    "analyzer_unavailable",
+                                    DerivationExecutionCause::Cancelled,
+                                );
+                            }
+                            RustDefinitionOperationOpenFailure::StoreError(_) => {
+                                operational_proof_stop(
+                                    "analyzer_unavailable",
+                                    DerivationExecutionCause::Provider,
+                                );
+                            }
+                            RustDefinitionOperationOpenFailure::Unavailable(_)
+                            | RustDefinitionOperationOpenFailure::Stale(_) => {
+                                unavailable_proof_input("analyzer_unavailable");
+                            }
                         }
-                        RustDefinitionOperationOpenFailure::Unavailable(_)
-                        | RustDefinitionOperationOpenFailure::Stale(_) => {
-                            unavailable_proof_input("analyzer_unavailable");
-                        }
+                        Err(failure)
                     }
-                    return Err(failure);
                 }
-            }
+            });
+            *operation = Some(RustProofOperationAttempt { result, reads });
+        }
+        let attempt = operation
+            .as_ref()
+            .expect("selected proof operation was attempted");
+        attempt.reads.replay(self.analyzer);
+        if let Err(failure) = &attempt.result {
+            return Err(failure.clone());
         }
         Ok(std::cell::RefMut::map(operation, |operation| {
             operation
                 .as_mut()
-                .expect("selected proof operation was opened")
+                .expect("selected proof operation was attempted")
+                .result
+                .as_mut()
+                .expect("selected proof operation is ready")
+                .as_mut()
         }))
     }
 
@@ -1264,6 +1472,58 @@ impl<'a> FactoryRustTypeProofResolver<'a> {
 }
 
 impl RustTypeProofResolver for FactoryRustTypeProofResolver<'_> {
+    fn route_read_frame(&self) -> Result<super::RetainedOperationReadFrame<'_>, ()> {
+        if self
+            .cancellation
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+            || self
+                .analyzer
+                .active_query_cancellation()
+                .is_some_and(|token| token.is_cancelled())
+        {
+            operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled);
+            return Err(());
+        }
+        proof_route_read_frame(self.analyzer, &*self.operation().map_err(|_| ())?)
+    }
+
+    fn with_drop_read_frame(&self, run: &mut dyn FnMut() -> bool) -> bool {
+        use crate::analyzer::rust::native_points::RustDefinitionOperationOpenFailure;
+        let rust =
+            resolve_analyzer::<RustAnalyzer>(self.analyzer).expect("Rust proof requires Rust");
+        let cancellation = self
+            .cancellation
+            .clone()
+            .or_else(|| self.analyzer.active_query_cancellation())
+            .unwrap_or_default();
+        let published = self.operation.borrow().is_none().then_some(&cancellation);
+        with_drop_route_frame(
+            rust,
+            self.factory().rust_snapshot(),
+            |frame| {
+                if self
+                    .analyzer
+                    .active_query_cancellation()
+                    .is_some_and(|token| token.is_cancelled())
+                {
+                    return Err(UnavailableCause::Cancelled);
+                }
+                let operation =
+                    self.operation_with_frame(Some(frame))
+                        .map_err(|failure| match failure {
+                            RustDefinitionOperationOpenFailure::Cancelled => {
+                                UnavailableCause::Cancelled
+                            }
+                            _ => UnavailableCause::ValidationFailed,
+                        })?;
+                drop_route_inventory(rust, &operation)
+            },
+            published,
+            run,
+        )
+    }
+
     fn glob_name_absent(
         &self,
         file: &ProjectFile,
@@ -1384,7 +1644,7 @@ impl RustTypeProofResolver for FactoryRustTypeProofResolver<'_> {
             callee_start_byte,
             self.factory(),
             &mut *self.operation().ok()?,
-            None,
+            self.cancellation.as_ref(),
         )
     }
 
@@ -1410,6 +1670,45 @@ struct SelectedRustTypeProofResolver<'analyzer, 'factory, 'selection, 'operation
 }
 
 impl RustTypeProofResolver for SelectedRustTypeProofResolver<'_, '_, '_, '_, '_> {
+    fn route_read_frame(&self) -> Result<super::RetainedOperationReadFrame<'_>, ()> {
+        if self
+            .cancellation
+            .is_some_and(CancellationToken::is_cancelled)
+            || self
+                .analyzer
+                .active_query_cancellation()
+                .is_some_and(|token| token.is_cancelled())
+        {
+            operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled);
+            return Err(());
+        }
+        proof_route_read_frame(self.analyzer, &self.operation.borrow())
+    }
+
+    fn with_drop_read_frame(&self, run: &mut dyn FnMut() -> bool) -> bool {
+        let rust =
+            resolve_analyzer::<RustAnalyzer>(self.analyzer).expect("Rust proof requires Rust");
+        with_drop_route_frame(
+            rust,
+            self.factory.rust_snapshot(),
+            |_| {
+                if self
+                    .cancellation
+                    .is_some_and(CancellationToken::is_cancelled)
+                    || self
+                        .analyzer
+                        .active_query_cancellation()
+                        .is_some_and(|token| token.is_cancelled())
+                {
+                    return Err(UnavailableCause::Cancelled);
+                }
+                drop_route_inventory(rust, &self.operation.borrow())
+            },
+            None,
+            run,
+        )
+    }
+
     fn glob_name_absent(
         &self,
         file: &ProjectFile,
@@ -1463,6 +1762,7 @@ impl RustTypeProofResolver for SelectedRustTypeProofResolver<'_, '_, '_, '_, '_>
             expression,
             self.factory,
             &mut operation,
+            self.cancellation,
         )
     }
     fn select_member(
@@ -1547,12 +1847,13 @@ pub(crate) fn model_proof_resolver<
         'analyzer,
     >,
     operation: &'operation mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, 'selection>,
+    cancellation: Option<&'operation brokk_bifrost_core::cancellation::CancellationToken>,
 ) -> Option<Box<dyn RustTypeProofResolver + 'operation>> {
     Some(Box::new(SelectedRustTypeProofResolver {
         analyzer,
         factory,
         operation: RefCell::new(operation),
-        cancellation: None,
+        cancellation,
     }))
 }
 
@@ -1598,36 +1899,18 @@ fn resolve_external_call<'analyzer, 'factory, 'selection>(
 ) -> Option<ImportedExternalCallee> {
     let scope = AnalyzerQueryScope::new(analyzer);
     let token = scope.token();
-    crate::analyzer::rust::external_calls::resolve_exact_rust_external_call_with_operation(
+    crate::analyzer::rust::external_calls::resolve_rust_external_call_with_operation(
         analyzer,
         token,
         file,
         source,
         tree,
         site,
-        || None,
+        callee_start_byte,
         cancellation,
         factory,
-        &mut *operation,
+        operation,
     )
-    .map(|(proof, identity)| ImportedExternalCallee::proven(proof, identity))
-    .or_else(|| {
-        let file_evidence = ExternalCalleeFileEvidence::default();
-        let external_site = ExternalCalleeSite {
-            source,
-            tree,
-            callee_start_byte,
-            file_evidence: &file_evidence,
-        };
-        crate::analyzer::rust::expand_rust_imported_external_callee_with_operation(
-            analyzer,
-            file,
-            "",
-            Some(&external_site),
-            factory,
-            operation,
-        )
-    })
 }
 
 /// The standard `Result` variant named by a pattern constructor.
@@ -1769,14 +2052,97 @@ fn standard_result_type_path<R: RustTypeProofResolver>(
 }
 
 impl<'a> RustTypeProof<'a, FactoryRustTypeProofResolver<'a>> {
+    pub(crate) fn standard_root(
+        &self,
+        file: &ProjectFile,
+        root: brokk_bifrost_rust::ownership::RustStandardRoot,
+    ) -> (
+        Option<brokk_bifrost_rust::ownership::RustStandardRoot>,
+        QueryReadReceipt,
+    ) {
+        QueryReadReceipt::capture_deferred(self.analyzer, || {
+            let _attempt =
+                brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::capturing_proof_completion(
+                    self.analyzer,
+                );
+            let operation = self.resolver.operation().ok()?;
+            super::external_calls::selected_standard_root(
+                self.analyzer,
+                &operation,
+                file,
+                root.name(),
+                self.resolver.cancellation.as_ref(),
+            )
+        })
+    }
+
+    pub(crate) fn with_cancellation(mut self, cancellation: &CancellationToken) -> Self {
+        self.resolver.cancellation = match self.resolver.cancellation.take() {
+            Some(existing) => Some(existing.combined_with(cancellation)),
+            None => Some(cancellation.clone()),
+        };
+        self
+    }
+
+    /// Preserve the selected answer and the operation-open receipt together.
+    /// The ownership caller decides whether this optional need was served.
+    pub(crate) fn glob_name_absence(
+        &self,
+        file: &ProjectFile,
+        declaration_start_byte: usize,
+        segments: &[String],
+        namespace: brokk_bifrost_rust::graph_support::RustGlobNamespace,
+        name: &str,
+    ) -> RustGlobNameAbsenceProof {
+        let (answer, receipt) = QueryReadReceipt::capture_deferred(self.analyzer, || {
+            let _attempt =
+                brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::capturing_proof_completion(
+                    self.analyzer,
+                );
+            let Ok(operation) = self.resolver.operation() else {
+                return brokk_bifrost_rust::graph_support::RustGlobNameAbsence::Incomplete;
+            };
+            let proof = selected_glob_name_absence(
+                self.analyzer,
+                &operation,
+                file,
+                declaration_start_byte,
+                segments,
+                namespace,
+                name,
+            );
+            proof.receipt.replay(self.analyzer);
+            proof.answer
+        });
+        RustGlobNameAbsenceProof { answer, receipt }
+    }
+
+    /// A proof under the active query's cancellation, if the query has one.
     pub(crate) fn new(analyzer: &'a dyn IAnalyzer) -> Option<Self> {
+        Self::for_request(analyzer, None)
+    }
+
+    /// A proof whose lookups, including the macro-identity walks behind
+    /// standard-macro checks, observe `cancellation` and the active query's
+    /// token, so cancelling either the caller's request or the enclosing
+    /// query stops the proof.
+    pub(crate) fn for_request(
+        analyzer: &'a dyn IAnalyzer,
+        cancellation: Option<CancellationToken>,
+    ) -> Option<Self> {
+        let cancellation = match (cancellation, analyzer.active_query_cancellation()) {
+            (Some(request), Some(active)) => Some(active.combined_with(&request)),
+            (request, active) => request.or(active),
+        };
         let initialized = (|| {
             let rust = resolve_analyzer::<RustAnalyzer>(analyzer)?;
-            let cancellation = CancellationToken::default();
+            // Construction only checks that the factory can serve; the
+            // resolver opens each operation under `cancellation` and a
+            // cancelled proof stops as cancelled, not as unavailable.
             let factory =
                 crate::analyzer::rust::native_points::RustDefinitionOperationFactory::new(
                     analyzer,
-                    &cancellation,
+                    &CancellationToken::default(),
                 )?;
             Some((rust, factory))
         })();
@@ -1793,7 +2159,7 @@ impl<'a> RustTypeProof<'a, FactoryRustTypeProofResolver<'a>> {
                 definition_operation_factory: factory,
                 operation: RefCell::new(None),
                 budget: INTERACTIVE_TYPE_LOOKUP_BUDGET,
-                cancellation: None,
+                cancellation,
             },
         })
     }
@@ -1871,8 +2237,10 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             file: file.clone(),
             prepared,
             _source_owner: source,
+            receiver_facts: std::cell::OnceCell::new(),
             expression_classes: RefCell::new(HashMap::new()),
             modeled_call_shapes: RefCell::new(HashMap::new()),
+            external_calls: RefCell::new(HashMap::new()),
             #[cfg(test)]
             expression_class_evaluations: Cell::new(0),
             #[cfg(test)]
@@ -1881,6 +2249,8 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             modeled_call_shape_evaluations: Cell::new(0),
             #[cfg(test)]
             modeled_call_shape_evaluation_limit: Cell::new(None),
+            #[cfg(test)]
+            external_call_evaluations: Cell::new(0),
         })
     }
 
@@ -2236,6 +2606,10 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
 
     /// The class of the declared type `ty`, written in `source`.
     fn type_class(&self, source: &RustSource, ty: Node<'_>, depth: usize) -> RustValueClass {
+        // Compound types recurse once per element, so each step polls.
+        if self.proof_cancelled() {
+            return RustValueClass::Unknown;
+        }
         if depth == 0 {
             incomplete_proof("depth_limit");
             return RustValueClass::Unknown;
@@ -2311,7 +2685,8 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                 return RustValueClass::Unknown;
             }
             return if fact.name == "String" {
-                RustValueClass::String
+                self.intrinsic_std_owned_value_class_by_name("alloc.string.String")
+                    .unwrap_or(RustValueClass::Unknown)
             } else {
                 RustValueClass::Inert
             };
@@ -2351,7 +2726,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         let Some((owner, arguments)) = self.nominal_type_owner(source, ty) else {
             return RustValueClass::Unknown;
         };
-        let Some(declaration) = self
+        let Some(symbol) = self
             .analyzer
             .semantic_model_overlay_read()
             .published()
@@ -2360,8 +2735,17 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                     .symbols_named_in_family(&owner, "rust", SemanticModelNamespace::TypeOrModule)
                     .unique()
             })
-            .and_then(|symbol| self.modeled_inert_drop_glue_owner(&symbol))
         else {
+            return RustValueClass::Unknown;
+        };
+        if arguments.is_empty()
+            && Self::intrinsic_std_owned_value_class_kind(&symbol.qualified_name).is_some()
+        {
+            return self
+                .intrinsic_std_owned_value_class(&symbol)
+                .unwrap_or(RustValueClass::Unknown);
+        }
+        let Some(declaration) = self.modeled_inert_drop_glue_owner(&symbol) else {
             return RustValueClass::Unknown;
         };
         let written_inert = arguments
@@ -2388,6 +2772,158 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             RustValueClass::Inert
         } else {
             RustValueClass::Unknown
+        }
+    }
+
+    fn intrinsic_std_owned_value_class_kind(name: &str) -> Option<RustValueClass> {
+        match name {
+            "std.string.String" | "alloc.string.String" => Some(RustValueClass::String),
+            "std.path.Path" | "std.path.PathBuf" => Some(RustValueClass::Inert),
+            _ => None,
+        }
+    }
+
+    fn intrinsic_std_owned_value_candidates(
+        name: &str,
+    ) -> Option<(RustValueClass, &'static [&'static str])> {
+        match name {
+            "std.string.String" | "alloc.string.String" => Some((
+                RustValueClass::String,
+                &["alloc.string.String", "std.string.String"],
+            )),
+            "std.path.Path" => Some((RustValueClass::Inert, &["std.path.Path"])),
+            "std.path.PathBuf" => Some((RustValueClass::Inert, &["std.path.PathBuf"])),
+            _ => None,
+        }
+    }
+
+    fn std_value_class(&self, value: RustStdValue) -> RustValueClass {
+        match value {
+            RustStdValue::StdType("String") => self
+                .intrinsic_std_owned_value_class_by_name("alloc.string.String")
+                .unwrap_or(RustValueClass::Unknown),
+            RustStdValue::StdType(name) => {
+                // Every other reviewed std type carries type arguments, which
+                // a bare std value does not name.
+                debug_assert!(rust_std_type_fact(name).is_some());
+                RustValueClass::Unknown
+            }
+            RustStdValue::Primitive(_) => RustValueClass::Inert,
+        }
+    }
+
+    /// Verifies one resolved Rust model symbol for an intrinsic standard owned
+    /// type via an authoritative owning-record read from the active semantic
+    /// models. Fails closed to `None` on ambiguous provenance, non-Rust
+    /// language, missing active models, open/missing owning-record reads, or
+    /// any scoped `drop_review` / `drop_effects`.
+    fn intrinsic_std_owned_symbol_is_clean(
+        &self,
+        symbol: &SemanticModelSymbol,
+    ) -> Option<RustValueClass> {
+        let class = Self::intrinsic_std_owned_value_class_kind(&symbol.qualified_name)?;
+        if symbol.provenance.ambiguous || symbol.language != Language::Rust.config_label() {
+            return None;
+        }
+        let active = self.analyzer.active_semantic_models()?;
+        let declaration =
+            brokk_bifrost_analysis::analyzer::semantic_model::overlay::owner_declaration(
+                &active, symbol,
+            )?;
+        if let Some(semantics) = declaration.value_semantics.as_ref() {
+            if semantics.drop_review.is_some() {
+                incomplete_proof("drop_review_scope_admission_pending");
+                return None;
+            }
+            if semantics.drop_effects.is_some() {
+                return None;
+            }
+        }
+        Some(class)
+    }
+
+    /// Standard non-generic owned types with inert drop glue, requiring an
+    /// authoritative owning-record read on both `symbol` and every canonical
+    /// identity (including singleton names like `std.path.Path`/`PathBuf` as
+    /// well as sibling pairs like `alloc.string.String`/`std.string.String`)
+    /// so duplicate-name conflicts, open canonical-name lookups, or separate
+    /// declarations cannot hide a scoped `drop_review` or `drop_effects`.
+    fn intrinsic_std_owned_value_class(
+        &self,
+        symbol: &SemanticModelSymbol,
+    ) -> Option<RustValueClass> {
+        let class = self.intrinsic_std_owned_symbol_is_clean(symbol)?;
+        let (_, candidates) = Self::intrinsic_std_owned_value_candidates(&symbol.qualified_name)?;
+        self.verify_intrinsic_std_owned_candidates(
+            candidates,
+            Some((symbol.id.as_str(), symbol.provenance.pack_digest.as_str())),
+        )?;
+        Some(class)
+    }
+
+    /// Name-based counterpart to [`Self::intrinsic_std_owned_value_class`] for
+    /// written prelude `String` and `TypeRef::Named` standard owned types.
+    /// Distinguishes verified absence (`NotSelected`, or closed `Published`
+    /// overlay where every canonical name is `Empty` or verified clean through
+    /// [`Self::intrinsic_std_owned_symbol_is_clean`]) from `Pending`, `Open`,
+    /// `Conflict`, or an open/missing owning-record read, all of which fail
+    /// closed to `None`.
+    fn intrinsic_std_owned_value_class_by_name(&self, name: &str) -> Option<RustValueClass> {
+        let (class, candidates) = Self::intrinsic_std_owned_value_candidates(name)?;
+        self.verify_intrinsic_std_owned_candidates(candidates, None)?;
+        Some(class)
+    }
+
+    fn verify_intrinsic_std_owned_candidates(
+        &self,
+        candidates: &[&str],
+        already_verified: Option<(&str, &str)>,
+    ) -> Option<()> {
+        use brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlayDisposition;
+        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::SemanticModelOverlayRead;
+
+        match self.analyzer.semantic_model_overlay_read() {
+            SemanticModelOverlayRead::NotSelected => {
+                // Only name-based lookups may observe legitimate packless absence;
+                // a symbol-backed lookup must have a published overlay.
+                already_verified.is_none().then_some(())
+            }
+            read @ SemanticModelOverlayRead::Pending(_) => {
+                let _ = read.published();
+                None
+            }
+            SemanticModelOverlayRead::Published(overlay) => {
+                let mut checked: Vec<(String, String)> = already_verified
+                    .map(|(id, digest)| vec![(id.to_owned(), digest.to_owned())])
+                    .unwrap_or_default();
+                for &candidate in candidates {
+                    let matched = overlay.symbols_named_in_family(
+                        candidate,
+                        "rust",
+                        SemanticModelNamespace::TypeOrModule,
+                    );
+                    match matched.disposition {
+                        SemanticModelOverlayDisposition::Empty => {}
+                        SemanticModelOverlayDisposition::Unique => {
+                            let symbol = matched.records.into_iter().next()?;
+                            if !checked.iter().any(|(id, digest)| {
+                                id == &symbol.id && digest == &symbol.provenance.pack_digest
+                            }) {
+                                self.intrinsic_std_owned_symbol_is_clean(&symbol)?;
+                                checked.push((
+                                    symbol.id.clone(),
+                                    symbol.provenance.pack_digest.clone(),
+                                ));
+                            }
+                        }
+                        SemanticModelOverlayDisposition::Conflict
+                        | SemanticModelOverlayDisposition::Open(_) => {
+                            return None;
+                        }
+                    }
+                }
+                Some(())
+            }
         }
     }
 
@@ -2519,10 +3055,15 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             return false;
         }
         let Some(inventory) = self.drop_inventory else {
-            incomplete_proof("drop_inventory_unavailable");
+            incomplete_proof(
+                brokk_bifrost_core::analyzer::query_read_incomplete::RUST_DROP_INVENTORY_UNAVAILABLE_REASON,
+            );
             return false;
         };
-        if !inventory(unit, source.text(), item.byte_range()) {
+        let inventory_absent = self
+            .resolver
+            .with_drop_read_frame(&mut || inventory(unit, source.text(), item.byte_range()));
+        if !inventory_absent {
             return false;
         }
         let Some(body) = item.child_by_field_name("body") else {
@@ -2612,6 +3153,10 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                     "uncached expression proof count {evaluations} exceeded limit {limit}"
                 );
             }
+        }
+        // Array and tuple elements recurse once per element, so each step polls.
+        if self.proof_cancelled() {
+            return RustValueClass::Unknown;
         }
         // Remaining depth is part of the key: never restart a nested proof's allowance.
         let (attempt, receipt) = QueryReadReceipt::capture(self.analyzer, || {
@@ -2730,12 +3275,72 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
     /// arguments: a `Vec` needs exactly one, inert, so a custom allocator
     /// argument or an inferred element type stays unproven. The call's own
     /// arguments are consumed by the call and never reach the result.
+    fn cached_external_call(
+        &self,
+        source: &RustSource,
+        call: Node<'_>,
+        name: Node<'_>,
+    ) -> Option<Arc<ImportedExternalCallee>> {
+        let key = (call.id(), name.id());
+        if let Some((cached, receipt)) = source
+            .external_calls
+            .borrow()
+            .get(&key)
+            .filter(|_| source.owns_node(call))
+        {
+            receipt.replay(self.analyzer);
+            return cached.clone();
+        }
+        #[cfg(test)]
+        {
+            source
+                .external_call_evaluations
+                .set(source.external_call_evaluations.get() + 1);
+        }
+        let text = source.node_text(name)?.to_owned();
+        let site = ResolvedReferenceSite {
+            path: text.clone(),
+            text,
+            range: node_range(name),
+            focus_start_byte: name.start_byte(),
+            focus_end_byte: name.end_byte(),
+        };
+        let (value, receipt) = QueryReadReceipt::capture(self.analyzer, || {
+            self.resolver
+                .external_call(
+                    &source.file,
+                    source.text(),
+                    source.tree(),
+                    &site,
+                    call.start_byte(),
+                )
+                .map(Arc::new)
+        });
+        if source.owns_node(call)
+            && !self
+                .resolver
+                .cancellation()
+                .is_some_and(CancellationToken::is_cancelled)
+            && !receipt
+                .incomplete_reasons()
+                .iter()
+                .any(|reason| reason.is_execution_dependent())
+        {
+            source
+                .external_calls
+                .borrow_mut()
+                .insert(key, (value.clone(), receipt));
+        }
+        value
+    }
+
     fn std_self_constructor_class(
         &self,
         source: &RustSource,
         call: Node<'_>,
         function: Node<'_>,
         depth: usize,
+        resolved_external: &mut Option<(Option<Arc<ImportedExternalCallee>>, QueryReadReceipt)>,
     ) -> Option<RustValueClass> {
         if function.kind() != "scoped_identifier" {
             return None;
@@ -2767,20 +3372,19 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         // survives next to an explicit unindexed `use other::String`, which
         // shadows the prelude, so the prelude route runs only when no
         // external identity claims the call.
-        let site = ResolvedReferenceSite {
-            path: function_name.to_owned(),
-            text: function_name.to_owned(),
-            range: node_range(name),
-            focus_start_byte: name.start_byte(),
-            focus_end_byte: name.end_byte(),
+        let external = if let Some((cached, receipt)) = resolved_external.as_ref() {
+            receipt.replay(self.analyzer);
+            cached.clone()
+        } else {
+            let (computed, receipt) = QueryReadReceipt::capture(self.analyzer, || {
+                self.cached_external_call(source, call, name)
+            });
+            *resolved_external = Some((computed.clone(), receipt));
+            computed
         };
-        let identity = self.resolver.external_call_identity(
-            &source.file,
-            source.text(),
-            source.tree(),
-            &site,
-            call.start_byte(),
-        );
+        let identity = external
+            .as_deref()
+            .and_then(|callee| callee.external_callee_identity.as_ref());
         let external_owner = identity.is_some();
         let type_name = if let Some(identity) = identity {
             if identity.member() != function_name {
@@ -2829,7 +3433,8 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         // Dropping the result drops the elements it will hold, so an inferred
         // element type proves nothing (`let mut v = Vec::new(); v.push(guard)`).
         Some(if type_fact.name == "String" {
-            RustValueClass::String
+            self.intrinsic_std_owned_value_class_by_name("alloc.string.String")
+                .unwrap_or(RustValueClass::Unknown)
         } else {
             RustValueClass::Inert
         })
@@ -2930,7 +3535,10 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         let mut callables = vec![(closure, body)];
         while let Some((callable, body)) = callables.pop() {
             let Ok(free) = rust_callable_free_variables(
-                callable,
+                brokk_bifrost_semantic::analyzer::semantic::lowering::ContextualWork {
+                    item: callable,
+                    context: source.tree(),
+                },
                 body,
                 &source.prepared,
                 None,
@@ -3049,7 +3657,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             "+" if self.expression_class(source, left, depth - 1) == RustValueClass::String
                 && self.expression_class(source, right, depth - 1) == RustValueClass::Str =>
             {
-                RustValueClass::from_std(RUST_STD_STRING_ADD_STR)
+                self.std_value_class(RUST_STD_STRING_ADD_STR)
             }
             _ => RustValueClass::Unknown,
         }
@@ -3254,13 +3862,22 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                 RustValueClass::Unknown
             };
         }
-        if let Some(class) = self.std_self_constructor_class(source, call, function, depth) {
+        let mut resolved_external: Option<(Option<Arc<ImportedExternalCallee>>, QueryReadReceipt)> =
+            None;
+        if let Some(class) =
+            self.std_self_constructor_class(source, call, function, depth, &mut resolved_external)
+        {
             return class;
         }
-        if self.is_modeled_env_var_call(source, call) {
+        if self.is_modeled_env_var_call(source, call, &mut resolved_external) {
             return RustValueClass::EnvVarResult;
         }
-        if let Some(class) = self.modeled_call_result_class(source, call, depth) {
+        if let Some(class) = self.modeled_call_result_class_with_external(
+            source,
+            call,
+            depth,
+            resolved_external.as_ref(),
+        ) {
             return class;
         }
         let arity = call
@@ -3276,7 +3893,9 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                     && source.node_text(method) == Some("unwrap")
                     && arity == 0
                 {
-                    return RustValueClass::String;
+                    return self
+                        .intrinsic_std_owned_value_class_by_name("alloc.string.String")
+                        .unwrap_or(RustValueClass::Unknown);
                 }
                 if let Some(receiver) = match receiver_class {
                     RustValueClass::Str => Some(RustStdReceiver::Str),
@@ -3287,14 +3906,14 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                         .node_text(method)
                         .and_then(|method| rust_std_method_fact(receiver, method, arity))
                         .map_or(RustValueClass::Unknown, |fact| {
-                            RustValueClass::from_std(fact.result)
+                            self.std_value_class(fact.result)
                         });
                 }
                 method
             }
             "scoped_identifier" => {
                 if let Some(fact) = self.prelude_type_associated_fact(source, function, arity) {
-                    return RustValueClass::from_std(fact.result);
+                    return self.std_value_class(fact.result);
                 }
                 function
             }
@@ -3475,7 +4094,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         );
 
         let mut returned =
-            applicability.receiver_type(&selected_source.file, selected_source.text(), written)?;
+            self.lower_modeled_type_bounded(&mut applicability, &selected_source, written)?;
         // Keep only direct, non-generic workspace nominals from this SAME
         // written return. The existing residual proof owns resolution; this
         // reader does not infer a name, descend into a generic, or relax the
@@ -3611,7 +4230,12 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
     /// `Result` type but leaves generic arguments untyped. Its Rust API
     /// contract fixes the success payload as `String`, which lets a following
     /// structured `Result::unwrap()` reach the existing `String::len` fact.
-    fn is_modeled_env_var_call(&self, source: &RustSource, call: Node<'_>) -> bool {
+    fn is_modeled_env_var_call(
+        &self,
+        source: &RustSource,
+        call: Node<'_>,
+        resolved_external: &mut Option<(Option<Arc<ImportedExternalCallee>>, QueryReadReceipt)>,
+    ) -> bool {
         let Some(function) = call
             .child_by_field_name("function")
             .map(call_function_target)
@@ -3621,33 +4245,32 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         if function.kind() != "scoped_identifier" {
             return false;
         }
+        if !call
+            .child_by_field_name("arguments")
+            .is_some_and(|arguments| named_children(arguments).len() == 1)
+        {
+            return false;
+        }
         let Some(name) = function.child_by_field_name("name") else {
             return false;
         };
-        let Some(text) = source.node_text(name) else {
+        let external = if let Some((cached, receipt)) = resolved_external.as_ref() {
+            receipt.replay(self.analyzer);
+            cached.clone()
+        } else {
+            let (computed, receipt) = QueryReadReceipt::capture(self.analyzer, || {
+                self.cached_external_call(source, call, name)
+            });
+            *resolved_external = Some((computed.clone(), receipt));
+            computed
+        };
+        let Some(identity) = external
+            .as_deref()
+            .and_then(|callee| callee.external_callee_identity.as_ref())
+        else {
             return false;
         };
-        let site = ResolvedReferenceSite {
-            path: text.to_owned(),
-            text: text.to_owned(),
-            range: node_range(name),
-            focus_start_byte: name.start_byte(),
-            focus_end_byte: name.end_byte(),
-        };
-        let Some(identity) = self.resolver.external_call_identity(
-            &source.file,
-            source.text(),
-            source.tree(),
-            &site,
-            call.start_byte(),
-        ) else {
-            return false;
-        };
-        identity.owner_fqn() == "std.env"
-            && identity.member() == "var"
-            && call
-                .child_by_field_name("arguments")
-                .is_some_and(|arguments| named_children(arguments).len() == 1)
+        identity.owner_fqn() == "std.env" && identity.member() == "var"
     }
 
     /// The reviewed fact for `Owner::function(..)` written with `arity`
@@ -3687,6 +4310,16 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         call: Node<'_>,
         depth: usize,
     ) -> Option<RustModeledCallShape> {
+        self.modeled_call_shape_with_external(source, call, depth, None)
+    }
+
+    fn modeled_call_shape_with_external(
+        &self,
+        source: &RustSource,
+        call: Node<'_>,
+        depth: usize,
+        precomputed_external: Option<&(Option<Arc<ImportedExternalCallee>>, QueryReadReceipt)>,
+    ) -> Option<RustModeledCallShape> {
         let key = (call.id(), depth);
         if let Some((shape, receipt)) = source
             .modeled_call_shapes
@@ -3709,7 +4342,9 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             }
         }
         let (attempt, receipt) = QueryReadReceipt::capture(self.analyzer, || {
-            self.completed_attempt(|| self.modeled_call_shape_uncached(source, call, depth))
+            self.completed_attempt(|| {
+                self.modeled_call_shape_uncached(source, call, depth, precomputed_external)
+            })
         });
         let shape = attempt.into_value();
         if source.owns_node(call)
@@ -3731,14 +4366,19 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         source: &RustSource,
         call: Node<'_>,
         depth: usize,
+        precomputed_external: Option<&(Option<Arc<ImportedExternalCallee>>, QueryReadReceipt)>,
     ) -> Option<RustModeledCallShape> {
         if depth == 0 {
             incomplete_proof("depth_limit");
             return None;
         }
+        let next_depth =
+            current_modeled_receiver_depth().map_or(depth - 1, |rem| rem.min(depth - 1));
+        let _depth_guard = ModeledReceiverDepthGuard::enter(next_depth);
         let function = call_function_target(call.child_by_field_name("function")?);
         let arity = named_children(call.child_by_field_name("arguments")?).len();
-        let (owner, member, has_receiver, receiver_steps, descriptor) = match function.kind() {
+        let (owner, member, has_receiver, arity, receiver_steps, descriptor) = match function.kind()
+        {
             "field_expression" => {
                 let (receiver, name) = rust_method_call_parts(function)?;
                 let owner = self.receiver_owner_bounded(source, receiver, depth - 1)?;
@@ -3752,22 +4392,33 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                     &active,
                     &self.resolver,
                 );
-                let application =
-                    super::semantic::RustReceiverTypeFacts::from_tree(source.text(), source.tree())
-                        .declared_receiver_type(source.text(), source.tree(), receiver)
-                        .and_then(|ty| applicability.receiver_type(&source.file, source.text(), ty))
-                        .or_else(|| self.modeled_receiver_type_bounded(source, receiver, depth - 1))
-                        .or_else(|| {
-                            overlay
-                                .symbols_named_in_family(
-                                    &owner.key(),
-                                    "rust",
-                                    SemanticModelNamespace::TypeOrModule,
-                                )
-                                .unique()
-                                .as_ref()
-                                .map(|owner| applicability.abstract_receiver(owner))
-                        })?;
+                let declared_application = source
+                    .receiver_facts()
+                    .declared_receiver_type(source.text(), source.tree(), receiver)
+                    .and_then(|ty| self.lower_modeled_type_bounded(&mut applicability, source, ty));
+                if brokk_bifrost_analysis::analyzer::i_analyzer::current_captured_proof_stop()
+                    .is_some()
+                {
+                    return None;
+                }
+                let application = declared_application
+                    .or_else(|| self.modeled_receiver_type_bounded(source, receiver, depth - 1));
+                if brokk_bifrost_analysis::analyzer::i_analyzer::current_captured_proof_stop()
+                    .is_some()
+                {
+                    return None;
+                }
+                let application = application.or_else(|| {
+                    overlay
+                        .symbols_named_in_family(
+                            &owner.key(),
+                            "rust",
+                            SemanticModelNamespace::TypeOrModule,
+                        )
+                        .unique()
+                        .as_ref()
+                        .map(|owner| applicability.abstract_receiver(owner))
+                })?;
                 let site = ResolvedReferenceSite {
                     path: member.to_owned(),
                     text: member.to_owned(),
@@ -3789,38 +4440,38 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                     owner.owner,
                     member.to_owned(),
                     true,
+                    arity,
                     owner.receiver_steps,
                     owner.external_member_identity,
                 )
             }
             "identifier" | "scoped_identifier" => {
                 let name = function.child_by_field_name("name").unwrap_or(function);
-                let text = source.node_text(name)?.to_owned();
-                let site = ResolvedReferenceSite {
-                    path: text.clone(),
-                    text,
-                    range: node_range(name),
-                    focus_start_byte: name.start_byte(),
-                    focus_end_byte: name.end_byte(),
+                let selected = if let Some((cached, receipt)) = precomputed_external {
+                    receipt.replay(self.analyzer);
+                    cached.clone()?
+                } else {
+                    self.cached_external_call(source, call, name)?
                 };
-                let selected = self.resolver.external_call(
-                    &source.file,
-                    source.text(),
-                    source.tree(),
-                    &site,
-                    call.start_byte(),
-                )?;
-                let identity = selected.external_callee_identity?;
+                let identity = selected.external_callee_identity.as_ref()?;
+                let (has_receiver, arity, receiver_steps, descriptor) =
+                    if let Some(proof) = selected.exact_external_call.as_ref() {
+                        (
+                            matches!(proof.call_application, CallApplicationKind::BoundReceiver),
+                            usize::try_from(proof.parameter_count).ok()?,
+                            proof.receiver_adjustments.len(),
+                            proof.external_member_identity().cloned(),
+                        )
+                    } else {
+                        (false, arity, 0, None)
+                    };
                 (
                     identity.owner_fqn().to_owned(),
                     identity.member().to_owned(),
-                    false,
-                    0,
-                    selected
-                        .exact_external_call
-                        .as_ref()
-                        .and_then(ExactExternalCallProof::external_member_identity)
-                        .cloned(),
+                    has_receiver,
+                    arity,
+                    receiver_steps,
+                    descriptor,
                 )
             }
             _ => return None,
@@ -3869,6 +4520,10 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         call: Node<'_>,
         depth: usize,
     ) -> Option<CloneSelection> {
+        if call_function_target(call.child_by_field_name("function")?).kind() != "field_expression"
+        {
+            return Some(CloneSelection::NotCloneCall);
+        }
         let RustModeledCallShape {
             owner,
             member,
@@ -4198,13 +4853,36 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             .map(|proof| proof.returned)
     }
 
+    fn modeled_call_return_type_with_external(
+        &self,
+        source: &RustSource,
+        call: Node<'_>,
+        depth: usize,
+        precomputed_external: Option<&(Option<Arc<ImportedExternalCallee>>, QueryReadReceipt)>,
+    ) -> Option<TypeRef> {
+        self.modeled_call_return_with_external(source, call, depth, precomputed_external)
+            .map(|proof| proof.returned)
+    }
+
     fn modeled_call_return(
         &self,
         source: &RustSource,
         call: Node<'_>,
         depth: usize,
     ) -> Option<RustModeledCallReturn> {
-        match self.completed_attempt(|| self.modeled_call_return_type_inner(source, call, depth)) {
+        self.modeled_call_return_with_external(source, call, depth, None)
+    }
+
+    fn modeled_call_return_with_external(
+        &self,
+        source: &RustSource,
+        call: Node<'_>,
+        depth: usize,
+        precomputed_external: Option<&(Option<Arc<ImportedExternalCallee>>, QueryReadReceipt)>,
+    ) -> Option<RustModeledCallReturn> {
+        match self.completed_attempt(|| {
+            self.modeled_call_return_type_inner(source, call, depth, precomputed_external)
+        }) {
             RustProofAttempt::Complete(returned) => returned,
             RustProofAttempt::Incomplete { .. } => None,
         }
@@ -4227,20 +4905,125 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
     ) -> Option<(TypeRef, usize)> {
         let function = call.child_by_field_name("function")?;
         let function = call_function_target(function);
-        let mut actual = if has_receiver {
-            let (receiver, _) = rust_method_call_parts(function)?;
-            super::semantic::RustReceiverTypeFacts::from_tree(source.text(), source.tree())
+        let method_receiver = has_receiver
+            .then(|| rust_method_call_parts(function))
+            .flatten();
+        let mut actual = if let Some((receiver, _)) = method_receiver {
+            let declared_actual = source
+                .receiver_facts()
                 .declared_receiver_type(source.text(), source.tree(), receiver)
-                .and_then(|ty| applicability.receiver_type(&source.file, source.text(), ty))
-                .or_else(|| self.modeled_receiver_type_bounded(source, receiver, depth - 1))
-                .unwrap_or(TypeRef::Unknown)
+                .and_then(|ty| self.lower_modeled_type_bounded(applicability, source, ty));
+            if brokk_bifrost_analysis::analyzer::i_analyzer::current_captured_proof_stop().is_some()
+            {
+                return None;
+            }
+            let actual = declared_actual
+                .or_else(|| self.modeled_receiver_type_bounded(source, receiver, depth - 1));
+            if brokk_bifrost_analysis::analyzer::i_analyzer::current_captured_proof_stop().is_some()
+            {
+                return None;
+            }
+            let actual = actual.unwrap_or(TypeRef::Unknown);
+            normalized_receiver_application(self.analyzer, actual)?
         } else {
-            function
+            let qual_lowered = function
                 .child_by_field_name("path")
-                .and_then(|ty| applicability.receiver_type(&source.file, source.text(), ty))
-                .unwrap_or_else(|| applicability.abstract_receiver(owner_symbol))
+                .and_then(|ty| self.lower_qualifier_type_bounded(applicability, source, ty));
+            if brokk_bifrost_analysis::analyzer::i_analyzer::current_captured_proof_stop().is_some()
+            {
+                return None;
+            }
+            let mut qual_actual =
+                qual_lowered.unwrap_or_else(|| applicability.abstract_receiver(owner_symbol));
+            qual_actual = normalized_receiver_application(self.analyzer, qual_actual)?;
+            if has_receiver
+                && let Some(arg0) = call
+                    .child_by_field_name("arguments")
+                    .and_then(|args| args.named_child(0))
+            {
+                let receiver_facts = source.receiver_facts();
+                let explicit_self = (|| {
+                    let declared_self_ty =
+                        receiver_facts.declared_receiver_type(source.text(), source.tree(), arg0);
+                    let mut self_ty = if let Some(ty) = declared_self_ty {
+                        self.lower_modeled_type_bounded(applicability, source, ty)
+                    } else {
+                        let mut inner = arg0;
+                        let mut ref_layers = 0usize;
+                        loop {
+                            if inner.kind() == "parenthesized_expression"
+                                && let Some(child) = inner.named_child(0)
+                            {
+                                inner = child;
+                                continue;
+                            }
+                            if inner.kind() == "reference_expression"
+                                && let Some(child) =
+                                    brokk_bifrost_rust::ownership::rust_reference_expression_value(
+                                        inner,
+                                    )
+                            {
+                                ref_layers += 1;
+                                inner = child;
+                                continue;
+                            }
+                            break;
+                        }
+                        let mut modeled =
+                            self.modeled_receiver_type_bounded(source, inner, depth - 1)?;
+                        for _ in 0..ref_layers {
+                            modeled = TypeRef::ByRef {
+                                element: Box::new(modeled),
+                                reference_kind:
+                                    crate::analyzer::semantic_model::TypeRefReferenceKind::Lvalue,
+                            };
+                        }
+                        Some(modeled)
+                    }?;
+                    self_ty = normalized_receiver_application(self.analyzer, self_ty)?;
+                    if declared_self_ty.is_some() {
+                        let mut unwrapped = arg0;
+                        while unwrapped.kind() == "parenthesized_expression" {
+                            let Some(child) = unwrapped.named_child(0) else {
+                                break;
+                            };
+                            unwrapped = child;
+                        }
+                        if unwrapped.kind() == "reference_expression"
+                            || receiver_facts
+                                .implicit_receiver_is_borrowed(source.tree(), unwrapped)
+                        {
+                            self_ty = TypeRef::ByRef {
+                                element: Box::new(self_ty),
+                                reference_kind:
+                                    crate::analyzer::semantic_model::TypeRefReferenceKind::Lvalue,
+                            };
+                        }
+                    }
+                    Some(self_ty)
+                })();
+                if let Some(self_ty) = explicit_self {
+                    let mut qual_nominal = &qual_actual;
+                    while let TypeRef::ByRef { element, .. } = qual_nominal {
+                        qual_nominal = element;
+                    }
+                    let mut self_nominal = &self_ty;
+                    while let TypeRef::ByRef { element, .. } = self_nominal {
+                        self_nominal = element;
+                    }
+                    let qual_owner = applicability.owner(qual_nominal);
+                    let self_owner = applicability.owner(self_nominal);
+                    qual_actual = match (qual_owner, self_owner) {
+                        (Some(q), Some(s)) if q.id == s.id => {
+                            applicability.merge_receiver_applications(&qual_actual, &self_ty)?
+                        }
+                        (_, Some(_)) => self_ty,
+                        _ => qual_actual,
+                    };
+                }
+            }
+            qual_actual
         };
-        actual = normalized_receiver_application(self.analyzer, actual)?;
         debug_assert!(
             receiver_steps <= brokk_bifrost_analysis::analyzer::store::language_support::MAX_EXPLICIT_RECEIVER_STEPS
         );
@@ -4252,13 +5035,11 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         // expression, including `self` with its implicit borrow, is not
         // followed.
         let mut written_reference_layers = 0;
-        if has_receiver {
-            let (mut receiver, _) = rust_method_call_parts(function)?;
+        if let Some((mut receiver, _)) = method_receiver {
             while receiver.kind() == "parenthesized_expression" {
                 receiver = receiver.named_child(0)?;
             }
-            let facts =
-                super::semantic::RustReceiverTypeFacts::from_tree(source.text(), source.tree());
+            let facts = source.receiver_facts();
             let (text, tree) = (source.text(), source.tree());
             let direct = |node: Node<'_>| {
                 node.kind() == "call_expression" || facts.binding_has_written_type(text, tree, node)
@@ -4301,6 +5082,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         source: &RustSource,
         call: Node<'_>,
         depth: usize,
+        precomputed_external: Option<&(Option<Arc<ImportedExternalCallee>>, QueryReadReceipt)>,
     ) -> Option<RustModeledCallReturn> {
         let RustModeledCallShape {
             owner,
@@ -4309,7 +5091,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             arity,
             receiver_steps,
             selected_external_descriptor,
-        } = self.modeled_call_shape(source, call, depth)?;
+        } = self.modeled_call_shape_with_external(source, call, depth, precomputed_external)?;
         let overlay = self.analyzer.semantic_model_overlay_read().published()?;
         let parameter_count = u32::try_from(arity).ok()?;
         let candidates =
@@ -4355,8 +5137,14 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             &active,
             &self.resolver,
         );
+        let call_target = call_function_target(call.child_by_field_name("function")?);
         let arguments = named_children(call.child_by_field_name("arguments")?);
-        let actual = if let [argument] = arguments.as_slice() {
+        let ordinary_arguments = if has_receiver && call_target.kind() != "field_expression" {
+            arguments.get(1..).unwrap_or_default()
+        } else {
+            arguments.as_slice()
+        };
+        let actual = if let [argument] = ordinary_arguments {
             self.exact_model_argument_type(source, *argument, depth.saturating_sub(1))
         } else {
             None
@@ -4522,24 +5310,106 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             // the selected impl (impl Get<i32> for Wrapper<String>), not from
             // the receiver, so only Self binds there, and a return that still
             // names a parameter is Unknown.
-            let receiver_is_owner =
-                matches!(&actual, TypeRef::Declared { id, .. } if id == &owner_symbol.id);
+            let receiver_is_owner = applicability
+                .owner(&actual)
+                .is_some_and(|receiver| receiver.id == owner_symbol.id);
+            let mut remaining_nodes = super::trait_applicability::MAX_BOUNDED_SUBSTITUTION_NODES;
             let mut bindings = HashMap::new();
             if receiver_is_owner {
-                let TypeRef::Declared { arguments, .. } = &mut actual else {
-                    unreachable!("checked above");
-                };
-                super::trait_applicability::complete_type_arguments(&declaration, arguments)?;
-                if arguments.len() != declaration.type_parameters.len() {
-                    return None;
+                match &mut actual {
+                    TypeRef::Declared { arguments, .. } => {
+                        match super::trait_applicability::complete_type_arguments_bounded(
+                            &declaration,
+                            arguments,
+                            &mut remaining_nodes,
+                        ) {
+                            Ok(()) => {}
+                            Err(
+                                super::trait_applicability::BoundedCompletionError::NodeLimitExceeded,
+                            ) => {
+                                incomplete_proof("depth_limit");
+                                return None;
+                            }
+                            Err(
+                                super::trait_applicability::BoundedCompletionError::ArityMismatch,
+                            ) => return None,
+                        }
+                        if arguments.len() != declaration.type_parameters.len() {
+                            return None;
+                        }
+                        if !has_receiver
+                            && let Some(member_fact) = applicability.member(callable)
+                            && member_fact.implemented_trait.is_none()
+                            && let Some(impl_args) =
+                                member_fact.inherent_impl_self_arguments.as_ref()
+                            && impl_args.len() == arguments.len()
+                        {
+                            // A selected specialized inherent impl (e.g.
+                            // `impl<T> Vec<T, Global>::new` or `Box<T, Global>::new`)
+                            // fixes its concrete ground self-arguments when the call
+                            // site wrote a bare path (`#14617`, `#15332`).
+                            for (arg_slot, impl_arg) in arguments.iter_mut().zip(impl_args) {
+                                if *arg_slot == TypeRef::Unknown
+                                    && !impl_arg.contains_unknown()
+                                    && !type_ref_mentions_type_parameter(impl_arg)
+                                {
+                                    *arg_slot = impl_arg.clone();
+                                }
+                            }
+                            // Infer omitted bare-path type parameters from by-value
+                            // call arguments (e.g. `Box::new(String::new())` -> `Box<String, Global>`).
+                            if depth > 1
+                                && let Some(sig) = member_fact.signature.as_ref()
+                                && !sig.parameters.iter().any(|param| param.variadic)
+                                && let Some(call_args_node) = call.child_by_field_name("arguments")
+                            {
+                                let call_args = named_children(call_args_node);
+                                if call_args.len() == sig.parameters.len() {
+                                    for (formal, actual_arg) in sig.parameters.iter().zip(call_args)
+                                    {
+                                        if let TypeRef::TypeParameter { name } = &formal.r#type
+                                            && !sig.type_parameters.iter().any(|p| p == name)
+                                            && let Some(slot_idx) = impl_args.iter().position(|p| {
+                                                matches!(p, TypeRef::TypeParameter { name: n } if n == name)
+                                            })
+                                            && arguments[slot_idx] == TypeRef::Unknown
+                                            && let Some(inferred) = self.exact_model_argument_type(
+                                                source,
+                                                actual_arg,
+                                                depth - 1,
+                                            )
+                                            && !matches!(inferred, TypeRef::Unknown)
+                                        {
+                                            arguments[slot_idx] = inferred;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        bindings.extend(
+                            declaration
+                                .type_parameters
+                                .iter()
+                                .cloned()
+                                .zip(arguments.iter().cloned()),
+                        );
+                    }
+                    TypeRef::Slice { element } if declaration.type_parameters.len() == 1 => {
+                        bindings
+                            .insert(declaration.type_parameters[0].clone(), (**element).clone());
+                    }
+                    TypeRef::FixedArray { element, .. }
+                        if matches!(declaration.type_parameters.len(), 1 | 2) =>
+                    {
+                        bindings
+                            .insert(declaration.type_parameters[0].clone(), (**element).clone());
+                        if declaration.type_parameters.len() == 2 {
+                            bindings
+                                .insert(declaration.type_parameters[1].clone(), TypeRef::Unknown);
+                        }
+                    }
+                    _ => return None,
                 }
-                bindings.extend(
-                    declaration
-                        .type_parameters
-                        .iter()
-                        .cloned()
-                        .zip(arguments.iter().cloned()),
-                );
             }
             // Explicit callable parameters are independent of owner parameters.
             // Keep the wrapper to read its arguments, then normalize only the
@@ -4550,13 +5420,27 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                 // Signature parameters omit lifetimes, as do stored argument facts.
                 let arguments = super::trait_applicability::source_type_arguments(arguments);
                 if arguments.len() == parameters.len() {
-                    bindings.extend(parameters.iter().cloned().zip(arguments.into_iter().map(
-                        |argument| {
-                            applicability
-                                .receiver_type(&source.file, source.text(), argument)
-                                .unwrap_or(TypeRef::Unknown)
-                        },
-                    )));
+                    for (param, argument) in parameters.iter().zip(arguments) {
+                        let lowered = match applicability.receiver_type_bounded_nodes(
+                            &source.file,
+                            source.text(),
+                            source.tree(),
+                            argument,
+                            &mut remaining_nodes,
+                        ) {
+                            Ok(ty) => ty.unwrap_or(TypeRef::Unknown),
+                            Err(
+                                super::trait_applicability::BoundedCompletionError::NodeLimitExceeded,
+                            ) => {
+                                incomplete_proof("depth_limit");
+                                return None;
+                            }
+                            Err(
+                                super::trait_applicability::BoundedCompletionError::ArityMismatch,
+                            ) => TypeRef::Unknown,
+                        };
+                        bindings.insert(param.clone(), lowered);
+                    }
                 }
             }
             // A trait method's `Self::Item` return names its associated type at
@@ -4583,6 +5467,26 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                 );
             }
             bindings.insert("Self".into(), actual);
+            let binding_sizes: std::collections::HashMap<_, _> = bindings
+                .iter()
+                .map(|(name, ty)| {
+                    (
+                        name.as_str(),
+                        super::trait_applicability::bounded_type_node_size(ty, remaining_nodes),
+                    )
+                })
+                .collect();
+            let Ok((expanded_nodes, _)) =
+                super::trait_applicability::bounded_substituted_node_count(
+                    &returned,
+                    &binding_sizes,
+                    remaining_nodes,
+                )
+            else {
+                incomplete_proof("depth_limit");
+                return None;
+            };
+            remaining_nodes = remaining_nodes.saturating_sub(expanded_nodes);
             let mut returned = super::trait_applicability::substitute(&returned, &bindings, 16)?;
             if type_ref_mentions_type_parameter(&returned) {
                 return None;
@@ -4595,10 +5499,20 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                     brokk_bifrost_analysis::analyzer::semantic_model::overlay::owner_declaration(
                         &active, &symbol,
                     )?;
-                super::trait_applicability::complete_type_arguments(
+                match super::trait_applicability::complete_type_arguments_bounded(
                     &returned_declaration,
                     arguments,
-                )?;
+                    &mut remaining_nodes,
+                ) {
+                    Ok(()) => {}
+                    Err(super::trait_applicability::BoundedCompletionError::NodeLimitExceeded) => {
+                        incomplete_proof("depth_limit");
+                        return None;
+                    }
+                    Err(super::trait_applicability::BoundedCompletionError::ArityMismatch) => {
+                        return None;
+                    }
+                }
             }
             return Some(returned);
         }
@@ -4625,12 +5539,63 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         file: &ProjectFile,
         expression: Node<'_>,
     ) -> Option<TypeRef> {
+        let depth = current_modeled_receiver_depth().unwrap_or(PROOF_DEPTH);
+        if depth == 0 {
+            incomplete_proof("depth_limit");
+            return None;
+        }
         let source = self.source(file)?;
         let expression = source
             .tree()
             .root_node()
             .named_descendant_for_byte_range(expression.start_byte(), expression.end_byte())?;
-        self.modeled_receiver_type_bounded(&source, expression, PROOF_DEPTH)
+        self.modeled_receiver_type_bounded(&source, expression, depth)
+    }
+
+    fn lower_modeled_type_bounded<'tree>(
+        &self,
+        applicability: &mut super::trait_applicability::ModelApplicability<'_, '_>,
+        source: &'tree RustSource,
+        ty: Node<'tree>,
+    ) -> Option<TypeRef> {
+        let mut remaining_nodes = super::trait_applicability::MAX_BOUNDED_SUBSTITUTION_NODES;
+        match applicability.receiver_type_bounded_nodes(
+            &source.file,
+            source.text(),
+            source.tree(),
+            ty,
+            &mut remaining_nodes,
+        ) {
+            Ok(ty) => ty,
+            Err(super::trait_applicability::BoundedCompletionError::NodeLimitExceeded) => {
+                incomplete_proof("depth_limit");
+                None
+            }
+            Err(super::trait_applicability::BoundedCompletionError::ArityMismatch) => None,
+        }
+    }
+
+    fn lower_qualifier_type_bounded<'tree>(
+        &self,
+        applicability: &mut super::trait_applicability::ModelApplicability<'_, '_>,
+        source: &'tree RustSource,
+        raw_qualifier: Node<'tree>,
+    ) -> Option<TypeRef> {
+        let mut remaining_nodes = super::trait_applicability::MAX_BOUNDED_SUBSTITUTION_NODES;
+        match applicability.qualifier_receiver_type_bounded_nodes(
+            &source.file,
+            source.text(),
+            source.tree(),
+            raw_qualifier,
+            &mut remaining_nodes,
+        ) {
+            Ok(ty) => ty,
+            Err(super::trait_applicability::BoundedCompletionError::NodeLimitExceeded) => {
+                incomplete_proof("depth_limit");
+                None
+            }
+            Err(super::trait_applicability::BoundedCompletionError::ArityMismatch) => None,
+        }
     }
 
     fn modeled_receiver_type_bounded<'tree>(
@@ -4639,7 +5604,9 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         mut expression: Node<'tree>,
         depth: usize,
     ) -> Option<TypeRef> {
+        let depth = current_modeled_receiver_depth().map_or(depth, |rem| rem.min(depth));
         for depth in (1..=depth).rev() {
+            let _depth_guard = ModeledReceiverDepthGuard::enter(depth - 1);
             if let Some(operand) = rust_unwrap_operand(expression, source.text()) {
                 // Preserve the language's existing standard payload projection.
                 // A nonstandard carrier instead needs its exact modeled return.
@@ -4734,8 +5701,15 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                             &active,
                             &self.resolver,
                         );
-                        let typed = applicability.receiver_type(&source.file, source.text(), ty);
+                        let typed = self.lower_modeled_type_bounded(&mut applicability, source, ty);
                         return if brokk_bifrost_analysis::analyzer::i_analyzer::current_captured_proof_stop().is_some() { None } else { typed };
+                    }
+                    match self.destructured_tuple_parameter_field_type(source, expression) {
+                        TupleFieldTypeResolution::Resolved(field_ty) => return Some(field_ty),
+                        TupleFieldTypeResolution::FixedLimit
+                        | TupleFieldTypeResolution::BudgetExhausted
+                        | TupleFieldTypeResolution::Cancelled => return None,
+                        TupleFieldTypeResolution::ContentUnknown => {}
                     }
                     expression = self.binding_initializer(source, expression)?;
                 }
@@ -4786,6 +5760,9 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         if let Some(ty) = self.modeled_call_return_type(source, call, depth) {
             return Some(ty);
         }
+        if brokk_bifrost_analysis::analyzer::i_analyzer::current_captured_proof_stop().is_some() {
+            return None;
+        }
         if matches!(function.kind(), "identifier" | "scoped_identifier") {
             // Keep concrete free and associated source applications only after the same complete
             // syntax, positional arity and nongeneric declaration proof used
@@ -4826,22 +5803,28 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             &active,
             &self.resolver,
         );
-        let ty = applicability.receiver_type(
-            &declaration_source.file,
-            declaration_source.text(),
-            returned,
-        )?;
+        let ty =
+            self.lower_modeled_type_bounded(&mut applicability, &declaration_source, returned)?;
         (!type_ref_mentions_type_parameter(&ty)).then_some(ty)
     }
 
     /// The drop class of the model's structured return type.
-    fn modeled_call_result_class(
+    fn modeled_call_result_class_with_external(
         &self,
         source: &RustSource,
         call: Node<'_>,
         depth: usize,
+        precomputed_external: Option<&(Option<Arc<ImportedExternalCallee>>, QueryReadReceipt)>,
     ) -> Option<RustValueClass> {
-        self.type_ref_class(&self.modeled_call_return_type(source, call, depth)?, depth)
+        self.type_ref_class(
+            &self.modeled_call_return_type_with_external(
+                source,
+                call,
+                depth,
+                precomputed_external,
+            )?,
+            depth,
+        )
     }
 
     /// The drop class of a model's structured type. References, pointers,
@@ -4876,52 +5859,45 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             TypeRef::Named {
                 name, arguments, ..
             } if arguments.is_empty() => {
-                match name.as_str() {
-                    "std.string.String" => Some(RustValueClass::String),
-                    "std.path.Path" | "std.path.PathBuf" => Some(RustValueClass::Inert),
-                    _ => {
-                        // These are model type identities, not source type syntax.
-                        let primitive = name
-                            .strip_prefix("std.primitive.")
-                            .or_else(|| name.strip_prefix("core.primitive."))
-                            .unwrap_or(name);
-                        matches!(
-                            primitive,
-                            "bool"
-                                | "char"
-                                | "i8"
-                                | "i16"
-                                | "i32"
-                                | "i64"
-                                | "i128"
-                                | "isize"
-                                | "u8"
-                                | "u16"
-                                | "u32"
-                                | "u64"
-                                | "u128"
-                                | "usize"
-                                | "f16"
-                                | "f32"
-                                | "f64"
-                                | "f128"
-                        )
-                        .then_some(RustValueClass::Inert)
-                        .or_else(|| {
-                            let symbol = self
-                                .analyzer
-                                .semantic_model_overlay_read()
-                                .published()?
-                                .symbols_named_in_family(
-                                    name,
-                                    "rust",
-                                    SemanticModelNamespace::TypeOrModule,
-                                )
-                                .unique()?;
-                            self.modeled_type_ref_class(&symbol, &[], depth)
-                        })
-                    }
+                if Self::intrinsic_std_owned_value_class_kind(name).is_some() {
+                    return self.intrinsic_std_owned_value_class_by_name(name);
                 }
+                // These are model type identities, not source type syntax.
+                let primitive = name
+                    .strip_prefix("std.primitive.")
+                    .or_else(|| name.strip_prefix("core.primitive."))
+                    .unwrap_or(name);
+                matches!(
+                    primitive,
+                    "bool"
+                        | "char"
+                        | "i8"
+                        | "i16"
+                        | "i32"
+                        | "i64"
+                        | "i128"
+                        | "isize"
+                        | "u8"
+                        | "u16"
+                        | "u32"
+                        | "u64"
+                        | "u128"
+                        | "usize"
+                        | "f16"
+                        | "f32"
+                        | "f64"
+                        | "f128"
+                )
+                .then_some(RustValueClass::Inert)
+                .or_else(|| {
+                    let symbol = self
+                        .analyzer
+                        .semantic_model_overlay_read()
+                        .published()?
+                        .symbols_named_in_family(name, "rust", SemanticModelNamespace::TypeOrModule)
+                        .unique()?;
+                    self.modeled_type_ref_class(&symbol, &[], depth)
+                })
             }
             TypeRef::Named {
                 name, arguments, ..
@@ -4955,6 +5931,15 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         arguments: &[TypeRef],
         depth: usize,
     ) -> Option<RustValueClass> {
+        // Standard non-generic owned types with inert drop glue (matching
+        // `TypeRef::Named` above) so `TypeRef::Declared` from generic
+        // substitution resolves consistently, while respecting any explicit
+        // scoped `drop_review` or `drop_effects` on the activated declaration.
+        if arguments.is_empty()
+            && Self::intrinsic_std_owned_value_class_kind(&symbol.qualified_name).is_some()
+        {
+            return self.intrinsic_std_owned_value_class(symbol);
+        }
         // The standard carrier itself has no user destructor; only its
         // contained type arguments contribute drop glue. This is the same
         // intrinsic fact used for written Option/Result types.
@@ -4991,8 +5976,11 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         receiver: Node<'s>,
     ) -> Option<Node<'s>> {
         if receiver.kind() == "self" {
-            return super::semantic::RustReceiverTypeFacts::from_tree(source.text(), source.tree())
-                .declared_receiver_type(source.text(), source.tree(), receiver);
+            return source.receiver_facts().declared_receiver_type(
+                source.text(),
+                source.tree(),
+                receiver,
+            );
         }
         if receiver.kind() != "identifier" {
             return None;
@@ -5012,11 +6000,397 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             definition.declaration_range.start_byte,
             definition.declaration_range.end_byte,
         )?;
-        binding_pattern_owner(
+        let owner = binding_pattern_owner(
             declaration,
             definition.name_range.start_byte..definition.name_range.end_byte,
-        )?
-        .child_by_field_name("type")
+        )?;
+        owner.child_by_field_name("pattern").filter(|pattern| {
+            pattern_is_direct_binding(
+                *pattern,
+                definition.name_range.start_byte..definition.name_range.end_byte,
+            )
+        })?;
+        owner.child_by_field_name("type")
+    }
+
+    /// Instantiate a pack-declared tuple field's [`TypeRef`] using the written
+    /// formal type annotation (e.g. `Query<String>` -> `T = String`), returning
+    /// a typed refusal so fixed node/depth limits, budget exhaustion, and
+    /// cancellation stay distinct from content-level absence (#12805).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn substitute_tuple_field_from_formal(
+        &self,
+        file: &ProjectFile,
+        source: &str,
+        tree: &tree_sitter::Tree,
+        formal: Node<'_>,
+        overlay: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlay,
+        active: &brokk_bifrost_analysis::analyzer::semantic_model::ResolvedActiveSemanticModels,
+        symbol: &brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol,
+        owner: &brokk_bifrost_analysis::analyzer::semantic_model::TypeFact,
+        raw_field_type: &TypeRef,
+    ) -> TupleFieldTypeResolution {
+        use super::trait_applicability::{
+            BoundedArgSize, BoundedCompletionError, MAX_BOUNDED_SUBSTITUTION_NODES,
+            bounded_substituted_node_count, bounded_type_node_size,
+        };
+
+        let active_cancellation = self.analyzer.active_query_cancellation();
+        for token in self
+            .resolver
+            .cancellation()
+            .into_iter()
+            .chain(active_cancellation.as_ref())
+        {
+            if token.is_cancelled() {
+                operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled);
+                return TupleFieldTypeResolution::Cancelled;
+            }
+            if token.soft_deadline_passed() {
+                operational_proof_stop("cancelled_or_deadline", DerivationExecutionCause::Budget);
+                return TupleFieldTypeResolution::BudgetExhausted;
+            }
+        }
+        let mut remaining_nodes = MAX_BOUNDED_SUBSTITUTION_NODES;
+        let mut bounded_error = None;
+        let attempt = completed_proof(self.analyzer, self.resolver.cancellation(), || {
+            let mut applicability = super::trait_applicability::ModelApplicability::new(
+                self.analyzer,
+                self.rust,
+                overlay,
+                active,
+                &self.resolver,
+            );
+            match applicability.nominal_receiver_type_bounded_nodes(
+                file,
+                source,
+                tree,
+                formal,
+                &mut remaining_nodes,
+            ) {
+                Ok(ty) => ty,
+                Err(err) => {
+                    bounded_error = Some(err);
+                    None
+                }
+            }
+        });
+        // Preserve operational stops (cancellation / budget / provider) ahead
+        // of fixed-limit errors when both occurred during formal lowering.
+        if let RustProofAttempt::Incomplete {
+            reason,
+            cause: Some(cause),
+            ..
+        } = attempt
+        {
+            operational_proof_stop(reason, cause);
+            return classify_tuple_field_proof_stop(reason, Some(cause));
+        }
+        match bounded_error {
+            Some(BoundedCompletionError::NodeLimitExceeded) => {
+                incomplete_proof("depth_limit");
+                return TupleFieldTypeResolution::FixedLimit;
+            }
+            Some(BoundedCompletionError::ArityMismatch) => {
+                return TupleFieldTypeResolution::ContentUnknown;
+            }
+            None => {}
+        }
+        let (formal_symbol, formal_ty) = match attempt {
+            RustProofAttempt::Incomplete { reason, cause, .. } => {
+                if let Some(cause) = cause {
+                    operational_proof_stop(reason, cause);
+                } else {
+                    incomplete_proof(reason);
+                }
+                return classify_tuple_field_proof_stop(reason, cause);
+            }
+            RustProofAttempt::Complete(Some(pair)) => pair,
+            RustProofAttempt::Complete(None) => return TupleFieldTypeResolution::ContentUnknown,
+        };
+        let TypeRef::Declared { id, arguments, .. } = &formal_ty else {
+            return TupleFieldTypeResolution::ContentUnknown;
+        };
+        if id != &symbol.id
+            || formal_symbol.provenance.pack_digest != symbol.provenance.pack_digest
+            || arguments.len() != owner.type_parameters.len()
+        {
+            return TupleFieldTypeResolution::ContentUnknown;
+        }
+        let mut arg_sizes =
+            std::collections::HashMap::with_capacity(owner.type_parameters.len() + 1);
+        for (name, arg) in owner.type_parameters.iter().zip(arguments.iter()) {
+            if arg_sizes
+                .insert(name.as_str(), bounded_type_node_size(arg, remaining_nodes))
+                .is_some()
+            {
+                return TupleFieldTypeResolution::ContentUnknown;
+            }
+        }
+        arg_sizes.insert("Self", bounded_type_node_size(&formal_ty, remaining_nodes));
+        let (expanded_nodes, raw_incomplete) =
+            match bounded_substituted_node_count(raw_field_type, &arg_sizes, remaining_nodes) {
+                Ok(counted) => counted,
+                Err(()) => {
+                    incomplete_proof("depth_limit");
+                    return TupleFieldTypeResolution::FixedLimit;
+                }
+            };
+        if raw_incomplete {
+            return TupleFieldTypeResolution::ContentUnknown;
+        }
+        if expanded_nodes > remaining_nodes {
+            incomplete_proof("depth_limit");
+            return TupleFieldTypeResolution::FixedLimit;
+        }
+        let mut bindings =
+            std::collections::HashMap::with_capacity(owner.type_parameters.len() + 1);
+        for (name, arg) in owner.type_parameters.iter().zip(arguments.iter()) {
+            if matches!(
+                arg_sizes.get(name.as_str()),
+                Some(BoundedArgSize::Complete(_))
+            ) {
+                bindings.insert(name.clone(), arg.clone());
+            }
+        }
+        if matches!(arg_sizes.get("Self"), Some(BoundedArgSize::Complete(_))) {
+            bindings.insert("Self".to_owned(), formal_ty.clone());
+        }
+        let Some(substituted) = raw_field_type.substitute(&bindings, 16) else {
+            if super::trait_applicability::contains_unsupported_substitution_shape(raw_field_type) {
+                return TupleFieldTypeResolution::ContentUnknown;
+            }
+            incomplete_proof("depth_limit");
+            return TupleFieldTypeResolution::FixedLimit;
+        };
+        match bounded_type_node_size(&substituted, remaining_nodes) {
+            BoundedArgSize::Complete(_) => TupleFieldTypeResolution::Resolved(substituted),
+            BoundedArgSize::Incomplete(_) => TupleFieldTypeResolution::ContentUnknown,
+            BoundedArgSize::LimitExceeded => {
+                incomplete_proof("depth_limit");
+                TupleFieldTypeResolution::FixedLimit
+            }
+        }
+    }
+
+    fn destructured_tuple_parameter_field_type(
+        &self,
+        source: &RustSource,
+        identifier: Node<'_>,
+    ) -> TupleFieldTypeResolution {
+        if identifier.kind() != "identifier" {
+            return TupleFieldTypeResolution::ContentUnknown;
+        }
+        let Some(name) = source.node_text(identifier) else {
+            return TupleFieldTypeResolution::ContentUnknown;
+        };
+        let Some(LexicalBindingResolution::Parameter(definition)) = resolve_lexical_binding(
+            Language::Rust,
+            source.tree().root_node(),
+            source.text(),
+            identifier.start_byte(),
+            identifier.end_byte(),
+            name,
+        ) else {
+            return TupleFieldTypeResolution::ContentUnknown;
+        };
+        let Some(declaration) = source.tree().root_node().named_descendant_for_byte_range(
+            definition.declaration_range.start_byte,
+            definition.declaration_range.end_byte,
+        ) else {
+            return TupleFieldTypeResolution::ContentUnknown;
+        };
+        let Some(binder_node) = source.tree().root_node().named_descendant_for_byte_range(
+            definition.name_range.start_byte,
+            definition.name_range.end_byte,
+        ) else {
+            return TupleFieldTypeResolution::ContentUnknown;
+        };
+        let Some(owner) = binding_pattern_owner(
+            declaration,
+            definition.name_range.start_byte..definition.name_range.end_byte,
+        ) else {
+            return TupleFieldTypeResolution::ContentUnknown;
+        };
+        self.destructured_tuple_parameter_field_type_at_decl(source, owner, binder_node)
+    }
+
+    pub(crate) fn destructured_tuple_parameter_field_type_at_ranges(
+        &self,
+        file: &ProjectFile,
+        decl_range: std::ops::Range<usize>,
+        binder_range: std::ops::Range<usize>,
+    ) -> TupleFieldTypeResolution {
+        let active_cancellation = self.analyzer.active_query_cancellation();
+        for token in self
+            .resolver
+            .cancellation()
+            .into_iter()
+            .chain(active_cancellation.as_ref())
+        {
+            if token.is_cancelled() {
+                operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled);
+                return TupleFieldTypeResolution::Cancelled;
+            }
+            if token.soft_deadline_passed() {
+                operational_proof_stop("cancelled_or_deadline", DerivationExecutionCause::Budget);
+                return TupleFieldTypeResolution::BudgetExhausted;
+            }
+        }
+        let rust_source = match completed_proof(self.analyzer, self.resolver.cancellation(), || {
+            self.source(file)
+        }) {
+            RustProofAttempt::Complete(Some(source)) => source,
+            RustProofAttempt::Incomplete { reason, cause, .. } => {
+                if let Some(cause) = cause {
+                    operational_proof_stop(reason, cause);
+                } else {
+                    incomplete_proof(reason);
+                }
+                return classify_tuple_field_proof_stop(reason, cause);
+            }
+            RustProofAttempt::Complete(None) => {
+                return TupleFieldTypeResolution::ContentUnknown;
+            }
+        };
+        let Some(decl) = rust_source
+            .tree()
+            .root_node()
+            .named_descendant_for_byte_range(decl_range.start, decl_range.end)
+        else {
+            return TupleFieldTypeResolution::ContentUnknown;
+        };
+        let Some(binder) = rust_source
+            .tree()
+            .root_node()
+            .named_descendant_for_byte_range(binder_range.start, binder_range.end)
+        else {
+            return TupleFieldTypeResolution::ContentUnknown;
+        };
+        self.destructured_tuple_parameter_field_type_at_decl(&rust_source, decl, binder)
+    }
+
+    fn destructured_tuple_parameter_field_type_at_decl(
+        &self,
+        source: &RustSource,
+        owner: Node<'_>,
+        binder_node: Node<'_>,
+    ) -> TupleFieldTypeResolution {
+        let active_cancellation = self.analyzer.active_query_cancellation();
+        for token in self
+            .resolver
+            .cancellation()
+            .into_iter()
+            .chain(active_cancellation.as_ref())
+        {
+            if token.is_cancelled() {
+                operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled);
+                return TupleFieldTypeResolution::Cancelled;
+            }
+            if token.soft_deadline_passed() {
+                operational_proof_stop("cancelled_or_deadline", DerivationExecutionCause::Budget);
+                return TupleFieldTypeResolution::BudgetExhausted;
+            }
+        }
+        if owner.kind() != "parameter" {
+            return TupleFieldTypeResolution::ContentUnknown;
+        }
+        let Some(pattern) = owner.child_by_field_name("pattern") else {
+            return TupleFieldTypeResolution::ContentUnknown;
+        };
+        if pattern.kind() != "tuple_struct_pattern" {
+            return TupleFieldTypeResolution::ContentUnknown;
+        }
+        let Some(formal) = owner.child_by_field_name("type") else {
+            return TupleFieldTypeResolution::ContentUnknown;
+        };
+        let Some(constructor) = pattern.child_by_field_name("type") else {
+            return TupleFieldTypeResolution::ContentUnknown;
+        };
+        let mut cursor = pattern.walk();
+        let fields = pattern
+            .children(&mut cursor)
+            .filter(|child| {
+                (child.is_named() || child.kind() == "_")
+                    && !child.is_extra()
+                    && child.id() != constructor.id()
+            })
+            .collect::<Vec<_>>();
+        if fields
+            .iter()
+            .any(|field| field.kind() == "remaining_field_pattern")
+        {
+            return TupleFieldTypeResolution::ContentUnknown;
+        }
+        let binder_range = binder_node.byte_range();
+        let Some((ordinal, field_pattern)) = fields
+            .iter()
+            .enumerate()
+            .find(|(_, field)| pattern_is_direct_binding(**field, binder_range.clone()))
+        else {
+            return TupleFieldTypeResolution::ContentUnknown;
+        };
+        let mut cursor_node = binder_node;
+        while cursor_node.id() != field_pattern.id() {
+            let Some(parent) = cursor_node.parent() else {
+                return TupleFieldTypeResolution::ContentUnknown;
+            };
+            if super::semantic::pattern_binds_by_reference(parent) {
+                return TupleFieldTypeResolution::ContentUnknown;
+            }
+            cursor_node = parent;
+        }
+        let lookup_attempt = completed_proof(self.analyzer, self.resolver.cancellation(), || {
+            let overlay = self.analyzer.semantic_model_overlay_read().published()?;
+            let active = self.analyzer.active_semantic_models()?;
+            let (ctor_owner, ctor_args) = self.nominal_type_owner(source, constructor)?;
+            if !ctor_args.is_empty() {
+                return None;
+            }
+            let symbol =
+                crate::analyzer::rust::crate_identity::RustOverlayCrates::new(Some(&overlay))
+                    .referenceable_owner(&ctor_owner)?;
+            let owner_decl =
+                brokk_bifrost_analysis::analyzer::semantic_model::overlay::owner_declaration(
+                    &active, &symbol,
+                )?;
+            let layout = owner_decl
+                .tuple_fields
+                .as_ref()
+                .filter(|layout| layout.is_complete())?;
+            if fields.len() != layout.arity as usize {
+                return None;
+            }
+            let field_type = match layout.fields.get(ordinal)? {
+                brokk_bifrost_analysis::analyzer::semantic_model::TupleFieldSlot::Public {
+                    r#type,
+                    ..
+                } => r#type.clone(),
+                _ => return None,
+            };
+            Some((overlay, active, symbol, owner_decl, field_type))
+        });
+        let (overlay, active, symbol, owner_decl, r#type) = match lookup_attempt {
+            RustProofAttempt::Incomplete { reason, cause, .. } => {
+                return classify_tuple_field_proof_stop(reason, cause);
+            }
+            RustProofAttempt::Complete(Some(found)) => found,
+            RustProofAttempt::Complete(None) => return TupleFieldTypeResolution::ContentUnknown,
+        };
+        // Always resolve the formal through `substitute_tuple_field_from_formal`
+        // so reference/alias formals (`fn f(Query(x): &Query)`) and mismatched
+        // formal constructors are rejected even when the field type is concrete.
+        self.substitute_tuple_field_from_formal(
+            &source.file,
+            source.text(),
+            source.tree(),
+            formal,
+            &overlay,
+            &active,
+            &symbol,
+            &owner_decl,
+            &r#type,
+        )
     }
 
     /// The initializer of a local binding, when the receiver is that binding.
@@ -5046,12 +6420,15 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             definition.declaration_range.start_byte,
             definition.declaration_range.end_byte,
         )?;
-        binding_pattern_owner(
-            declaration,
-            definition.name_range.start_byte..definition.name_range.end_byte,
-        )
-        .filter(|owner| owner.kind() == "let_declaration")?
-        .child_by_field_name("value")
+        let name_range = definition.name_range.start_byte..definition.name_range.end_byte;
+        binding_pattern_owner(declaration, name_range.clone())
+            .filter(|owner| {
+                owner.kind() == "let_declaration"
+                    && owner.child_by_field_name("pattern").is_some_and(|pattern| {
+                        pattern_is_direct_binding(pattern, name_range.clone())
+                    })
+            })?
+            .child_by_field_name("value")
     }
 
     /// The canonical owner path, dot-joined, of the type a method receiver
@@ -5074,6 +6451,9 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         member: &str,
     ) -> bool {
         let scope = AnalyzerQueryScope::new(self.analyzer);
+        let Ok(_frame) = self.resolver.route_read_frame() else {
+            return false;
+        };
         let span = node_range(invocation);
         let mut special_dispatch_memos =
             brokk_bifrost_analysis::analyzer::usages::call_relations::SpecialDispatchMemos::default(
@@ -5242,6 +6622,12 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                         .clone(),
                 ))
             }
+            TypeRef::Slice { .. } => {
+                Some(RustReceiverOwner::Path("core.primitive.slice".to_owned()))
+            }
+            TypeRef::FixedArray { .. } => {
+                Some(RustReceiverOwner::Path("core.primitive.array".to_owned()))
+            }
             _ => None,
         }
     }
@@ -5309,7 +6695,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         let primitive_identity = loop {
             match ty.kind() {
                 "reference_type" => ty = ty.child_by_field_name("type")?,
-                "generic_type" => {
+                "generic_type" | "generic_type_with_turbofish" => {
                     arguments = super::trait_applicability::source_type_arguments(
                         ty.child_by_field_name("type_arguments")?,
                     );
@@ -5318,7 +6704,7 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                 "primitive_type" => {
                     break Some(format!("std.primitive.{}", source.node_text(ty)?));
                 }
-                "array_type" => {
+                "array_type" | "slice_type" => {
                     arguments.push(ty.child_by_field_name("element")?);
                     let primitive = if let Some(length) = ty.child_by_field_name("length") {
                         arguments.push(length);
@@ -5499,6 +6885,19 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
     }
 
     /// Prove only the exact value selected by the cleanup gap's source mapping.
+    /// Whether this proof's request stopped. A stopped proof records the stop
+    /// so its answer stays incomplete and is not cached.
+    fn proof_cancelled(&self) -> bool {
+        let cancelled = self
+            .resolver
+            .cancellation()
+            .is_some_and(CancellationToken::is_cancelled);
+        if cancelled {
+            operational_proof_stop("cancelled", DerivationExecutionCause::Cancelled);
+        }
+        cancelled
+    }
+
     fn procedure_drops_are_inert(
         &self,
         file: &ProjectFile,
@@ -5535,6 +6934,9 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                 .map(named_children)
                 .unwrap_or_default();
             for parameter in parameters {
+                if self.proof_cancelled() {
+                    return false;
+                }
                 let inert = match parameter.kind() {
                     "self_parameter" => {
                         // A borrowed receiver drops nothing; the remaining
@@ -5573,6 +6975,9 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             };
             let mut pending = vec![body];
             while let Some(node) = pending.pop() {
+                if self.proof_cancelled() {
+                    return false;
+                }
                 if node != body && is_procedure_boundary(node.kind()) {
                     continue;
                 }
@@ -5622,6 +7027,20 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
         {
             return if owner.kind() == "let_declaration" {
                 self.let_class(&rust_source, owner, PROOF_DEPTH).is_inert()
+            } else if owner
+                .child_by_field_name("pattern")
+                .is_some_and(|pattern| !pattern_is_direct_binding(pattern, node.byte_range()))
+            {
+                match self.destructured_tuple_parameter_field_type_at_decl(
+                    &rust_source,
+                    owner,
+                    node,
+                ) {
+                    TupleFieldTypeResolution::Resolved(field_ty) => self
+                        .type_ref_class(&field_ty, PROOF_DEPTH)
+                        .is_some_and(RustValueClass::is_inert),
+                    _ => false,
+                }
             } else {
                 owner
                     .child_by_field_name("type")
@@ -5722,14 +7141,16 @@ fn standard_drop_with_proof(
 }
 
 /// Whether the exact value mapped to `callable` in `source` has inert drop glue.
+/// The proof runs under the requesting caller's `cancellation`.
 pub(crate) fn procedure_drops_run_no_user_code(
     analyzer: &dyn IAnalyzer,
+    cancellation: &CancellationToken,
     file: &ProjectFile,
     source: &Arc<str>,
     callable: ByteRange<usize>,
     inventory: Option<&DropInventoryProof<'_>>,
 ) -> bool {
-    RustTypeProof::new(analyzer).is_some_and(|mut proof| {
+    RustTypeProof::for_request(analyzer, Some(cancellation.clone())).is_some_and(|mut proof| {
         proof.drop_inventory = inventory;
         proof.procedure_drops_are_inert(file, source, callable)
     })
@@ -5739,12 +7160,13 @@ pub(crate) fn procedure_drops_run_no_user_code(
 /// the same AST range. Unknown or custom Try carriers keep their obligation.
 pub(crate) fn try_residual_drop_runs_no_user_code(
     analyzer: &dyn IAnalyzer,
+    cancellation: &CancellationToken,
     file: &ProjectFile,
     source: &Arc<str>,
     expression: ByteRange<usize>,
     inventory: &DropInventoryProof<'_>,
 ) -> bool {
-    let Some(mut proof) = RustTypeProof::new(analyzer) else {
+    let Some(mut proof) = RustTypeProof::for_request(analyzer, Some(cancellation.clone())) else {
         return false;
     };
     proof.drop_inventory = Some(inventory);
@@ -5935,26 +7357,57 @@ pub(crate) fn rust_method_receiver_owner_attempt_with_operation<'analyzer, 'fact
     })
 }
 
+thread_local! {
+    static REMAINING_MODELED_RECEIVER_DEPTH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+struct ModeledReceiverDepthGuard(Option<usize>);
+
+impl ModeledReceiverDepthGuard {
+    fn enter(remaining: usize) -> Self {
+        let previous = REMAINING_MODELED_RECEIVER_DEPTH.with(|slot| slot.replace(Some(remaining)));
+        Self(previous)
+    }
+}
+
+impl Drop for ModeledReceiverDepthGuard {
+    fn drop(&mut self) {
+        REMAINING_MODELED_RECEIVER_DEPTH.with(|slot| slot.set(self.0));
+    }
+}
+
+fn current_modeled_receiver_depth() -> Option<usize> {
+    REMAINING_MODELED_RECEIVER_DEPTH.with(std::cell::Cell::get)
+}
+
 pub(crate) fn rust_modeled_receiver_type_with_operation<'analyzer>(
     analyzer: &'analyzer dyn IAnalyzer,
     file: &ProjectFile,
     expression: Node<'_>,
     factory: &crate::analyzer::rust::native_points::RustDefinitionOperationFactory<'analyzer>,
     operation: &mut brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperation<'analyzer, '_>,
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
 ) -> Option<TypeRef> {
-    let rust = resolve_analyzer::<RustAnalyzer>(analyzer)?;
-    let proof = RustTypeProof {
-        drop_inventory: None,
-        analyzer,
-        rust,
-        resolver: SelectedRustTypeProofResolver {
+    if current_modeled_receiver_depth() == Some(0) {
+        incomplete_proof("depth_limit");
+        return None;
+    }
+    completed_proof(analyzer, cancellation, || {
+        let rust = resolve_analyzer::<RustAnalyzer>(analyzer)?;
+        let proof = RustTypeProof {
+            drop_inventory: None,
             analyzer,
-            factory,
-            operation: RefCell::new(operation),
-            cancellation: None,
-        },
-    };
-    proof.modeled_receiver_type(file, expression)
+            rust,
+            resolver: SelectedRustTypeProofResolver {
+                analyzer,
+                factory,
+                operation: RefCell::new(operation),
+                cancellation,
+            },
+        };
+        proof.modeled_receiver_type(file, expression)
+    })
+    .into_value()
 }
 
 /// Resolve a declared type reached by the receiver-facts traversal with the
@@ -6128,6 +7581,23 @@ pub(crate) fn prelude_item_identity_of(
     outcome: &DefinitionLookupOutcome,
     namespace: &str,
 ) -> Option<(String, String)> {
+    let evidence = prelude_item_evidence_of(outcome)?;
+    (evidence["namespace"].as_str() == Some(namespace))
+        .then(|| {
+            Some((
+                evidence["crate"].as_str()?.to_owned(),
+                evidence["name"].as_str()?.to_owned(),
+            ))
+        })
+        .flatten()
+}
+
+/// Selected implicit-prelude authority, including its edition and namespace.
+/// The native producer checks the declared edition and scope precedence before
+/// emitting this evidence; consumers do not infer membership from a spelling.
+pub(crate) fn prelude_item_evidence_of(
+    outcome: &DefinitionLookupOutcome,
+) -> Option<serde_json::Value> {
     if outcome.status != DefinitionLookupStatus::UnresolvableImportBoundary
         || !outcome.definitions.is_empty()
         || outcome.lexical_definition.is_some()
@@ -6148,15 +7618,7 @@ pub(crate) fn prelude_item_identity_of(
     }
     let evidence: serde_json::Value =
         serde_json::from_str(&reason.message).expect("a Rust prelude reason carries JSON evidence");
-    let standard = matches!(evidence["crate"].as_str(), Some("std" | "core"));
-    (standard && evidence["namespace"].as_str() == Some(namespace))
-        .then(|| {
-            Some((
-                evidence["crate"].as_str()?.to_owned(),
-                evidence["name"].as_str()?.to_owned(),
-            ))
-        })
-        .flatten()
+    matches!(evidence["crate"].as_str(), Some("std" | "core")).then_some(evidence)
 }
 
 /// What one reviewed std operation transfers at its call (#3757).
@@ -6796,6 +8258,45 @@ pub(super) fn binding_pattern_owner<'t>(
     None
 }
 
+/// True only when `pattern` directly binds one identifier (through optional
+/// `mut` or parentheses), never a destructuring pattern such as
+/// `Query(file_name)` or `(a, b)`.
+fn direct_pattern_binding(mut pattern: Node<'_>) -> Option<Node<'_>> {
+    loop {
+        match pattern.kind() {
+            "identifier" | "_" => return Some(pattern),
+            "parenthesized_pattern" => {
+                pattern = pattern.named_child(0)?;
+            }
+            "tuple_pattern" => {
+                pattern = brokk_bifrost_rust::syntax::rust_parenthesized_pattern_inner(pattern)?;
+            }
+            "mut_pattern" => {
+                let mut cursor = pattern.walk();
+                let mut inner = pattern
+                    .named_children(&mut cursor)
+                    .filter(|child| child.kind() != "mutable_specifier");
+                let (Some(only), None) = (inner.next(), inner.next()) else {
+                    return None;
+                };
+                pattern = only;
+            }
+            _ => return None,
+        }
+    }
+}
+
+pub(super) fn pattern_is_simple_direct_binding(pattern: Node<'_>) -> bool {
+    direct_pattern_binding(pattern).is_some()
+}
+
+/// True only when `pattern` directly binds `name` (through optional `mut` or
+/// parentheses), never when `name` is nested inside a destructuring pattern
+/// such as `Query(file_name)` or `(a, b)`.
+pub(super) fn pattern_is_direct_binding(pattern: Node<'_>, name: std::ops::Range<usize>) -> bool {
+    direct_pattern_binding(pattern).is_some_and(|binder| binder.byte_range() == name)
+}
+
 fn is_procedure_boundary(kind: &str) -> bool {
     matches!(
         kind,
@@ -7165,7 +8666,12 @@ pub(super) fn receiver_type_parameter_dependency(
                                     &active,
                                     &proof.resolver,
                                 );
-                            applicability.receiver_type(file, source.text(), argument)
+                            applicability.receiver_type(
+                                file,
+                                source.text(),
+                                source.tree(),
+                                argument,
+                            )
                         })
                         .collect::<Option<Vec<_>>>()?;
                     return Some(TypeRef::Named {
@@ -7550,7 +9056,7 @@ mod tests {
         let mut option = rust_type("std.option.Option", "enum");
         option["type_parameters"] = serde_json::json!(["T"]);
         let model = serde_json::json!({
-            "schema_version": 32,
+            "schema_version": 45,
             "pack_id": "fixture.rust-wrapper-reference",
             "version": "1.0.0",
             "producer": { "name": "rust-type-proof-test", "version": "1.0.0" },
@@ -7570,6 +9076,8 @@ mod tests {
                     "name":"unwrap", "member_kind":"method", "visibility":"public",
                     "callable_family_complete":true, "receiver":{"pointer":false},
                     "self_form":{"kind":"value"},
+                    "inherent_impl_self_arguments":[{"kind":"type_parameter","name":"T"}],
+                    "inherent_impl_bounds":[],
                     "signature":{"parameters":[],"returns":{"kind":"type_parameter","name":"T"}},
                     "locator":{"kind":"artifact","path":"library/core/src/option.rs","symbol":"std.option.Option.unwrap"}
                 }], "relations": [] }
@@ -7783,6 +9291,8 @@ mod tests {
                 proof.workspace_definition(&source, method)
             })
         });
+        // Awaited receiver typing can depend on provider knowledge. Its
+        // UnsupportedExpression origin remains operational.
         assert!(
             matches!(
                 attempt,
@@ -7794,17 +9304,70 @@ mod tests {
             ),
             "{attempt:?}"
         );
+        // The receipt retains the uncertified typed origin.
         assert!(
             receipt.incomplete_reasons().iter().any(|reason| matches!(
                 reason,
-                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::ProofStopped {
-                    reason: "resolution_unsupported_semantic",
-                    cause: Some(DerivationExecutionCause::Provider)
-                }
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::GapOrigin(origin)
+                    if !brokk_bifrost_core::analyzer::structural::resolution::gap_origin_is_deterministic(origin)
             )),
             "{:?}",
             receipt.incomplete_reasons()
         );
+    }
+
+    /// A certified gap origin is content. An operational stop recorded in the
+    /// same proof, before or after it, must decide the attempt's cause.
+    #[test]
+    fn certified_gap_origin_yields_to_an_operational_stop() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::CERTIFIED_GAP_ORIGIN_STOP;
+        use brokk_bifrost_analysis::analyzer::{MultiAnalyzer, QueryReadIncomplete};
+        use brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind;
+        use brokk_bifrost_core::analyzer::structural::resolution::ResolutionGapOrigin;
+        let analyzer = MultiAnalyzer::default();
+        let _request = AnalyzerQueryScope::new(&analyzer);
+        let certified = || {
+            analyzer.record_query_incomplete(QueryReadIncomplete::GapOrigin(
+                ResolutionGapOrigin::Extracted(ResolutionGapKind::UnsupportedLiteralReceiver),
+            ))
+        };
+        let content = completed_proof(&analyzer, None, || {
+            certified();
+            Some(1)
+        });
+        assert!(
+            matches!(
+                content,
+                RustProofAttempt::Incomplete {
+                    reason: CERTIFIED_GAP_ORIGIN_STOP,
+                    cause: None,
+                    ..
+                }
+            ),
+            "{content:?}"
+        );
+        for certified_first in [true, false] {
+            let attempt = completed_proof(&analyzer, None, || {
+                if certified_first {
+                    certified();
+                }
+                operational_proof_stop("cancelled_or_deadline", DerivationExecutionCause::Budget);
+                if !certified_first {
+                    certified();
+                }
+                Some(2)
+            });
+            assert!(
+                matches!(
+                    attempt,
+                    RustProofAttempt::Incomplete {
+                        cause: Some(DerivationExecutionCause::Budget),
+                        ..
+                    }
+                ),
+                "certified first: {certified_first}: {attempt:?}"
+            );
+        }
     }
 
     #[test]
@@ -8444,6 +10007,44 @@ mod tests {
         )));
     }
 
+    #[test]
+    #[hardwon(
+        "#14334: unavailable selected operations were reopened for every primitive glob name"
+    )]
+    fn type_proof_replays_one_failed_selected_operation() {
+        let fixture =
+            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "pub fn subject() {}")]);
+        let analyzer = fixture.analyzer.analyzer();
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let cancellation = CancellationToken::default();
+        let proof = RustTypeProof::new(analyzer)
+            .expect("Rust proof factory")
+            .with_cancellation(&cancellation);
+        crate::analyzer::rust::native_points::reset_rust_definition_overlay_preparation_count_for_test();
+        cancellation.cancel();
+        let mut first = None;
+        for _ in 0..2 {
+            let (cancelled, reads) = QueryReadReceipt::capture_deferred(analyzer, || {
+                let _attempt = AnalyzerQueryScope::capturing_proof_completion(analyzer);
+                matches!(proof.resolver.operation(), Err(crate::analyzer::rust::native_points::RustDefinitionOperationOpenFailure::Cancelled))
+            });
+            assert!(cancelled);
+            assert!(reads.incomplete_reasons().iter().any(|reason| {
+                reason.execution_cause() == Some(DerivationExecutionCause::Cancelled)
+            }));
+            if let Some(first) = first.as_ref() {
+                assert_eq!(reads.incomplete_reasons(), first);
+            } else {
+                first = Some(reads.incomplete_reasons().to_vec());
+            }
+        }
+        assert_eq!(
+            crate::analyzer::rust::native_points::rust_definition_overlay_preparation_count_for_test(),
+            1,
+            "one failed open and its stop are reused for every leaf"
+        );
+    }
+
     #[hardwon("#4626: same-file type-proof leaves reused query-local macro frontier state")]
     #[test]
     fn type_proof_shares_one_selected_operation_across_leaves() {
@@ -8575,6 +10176,841 @@ pub fn run() { let first = Item; let second = Item; }
 
     fn activate_deref_fixture(fixture: &AnalyzerFixture, summary: Option<bool>, certified: bool) {
         deref_models::activate(fixture.analyzer.analyzer(), summary, certified);
+    }
+
+    #[test]
+    fn guard_storage_exclusivity_reads_reviewed_model_claims_and_rejects_destructured_binders() {
+        use brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::{
+            GuardInteriorMutability, GuardStorageExclusivity,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            CancellationToken, SemanticBudget, SemanticRequest,
+        };
+
+        let source = r#"
+struct Query<T>(T);
+fn probe(mut input: std::string::String, Query(extracted): Query<std::string::String>) {
+    let mut s: std::string::String = input;
+    let (grouped): std::string::String = s;
+    let (tuple_elem,): (std::string::String,) = (grouped,);
+    let p: std::path::PathBuf = std::path::PathBuf::from(tuple_elem);
+    let _ = (p, extracted);
+}
+"#;
+        let fixture = AnalyzerFixture::new(&[("lib.rs", source)]);
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+
+        // Control 1: older schema 45 omitting `storage_exclusivity` -> `Unknown`
+        // for both syntax expressions and `TypeRef::Named` / `TypeRef::Declared`.
+        deref_models::activate_with_owned_carrier_claims(
+            fixture.analyzer.analyzer(),
+            Some(true),
+            true,
+            false,
+        );
+        {
+            let proof = RustTypeProof::new(fixture.analyzer.analyzer()).unwrap();
+            let rust_source = proof.source(&file).unwrap();
+            let cancellation = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let mut request = SemanticRequest::new(&mut budget, &cancellation);
+            let s_pos = source.find("let mut s:").unwrap() + 8;
+            let s_node = rust_source
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(s_pos, s_pos + 1)
+                .unwrap();
+            assert_eq!(
+                proof.guard_expression_storage_for_test(&rust_source, s_node, &mut request),
+                GuardStorageExclusivity::Unknown,
+                "schema 45 omitted storage_exclusivity must stay Unknown"
+            );
+            let named_string = TypeRef::Named {
+                name: "alloc.string.String".into(),
+                arguments: Vec::new(),
+                nullable: false,
+            };
+            assert_eq!(
+                guard_stability::type_ref_storage_exclusivity(
+                    fixture.analyzer.analyzer(),
+                    &named_string,
+                    &mut request,
+                ),
+                GuardStorageExclusivity::Unknown,
+                "schema 45 omitted storage_exclusivity must stay Unknown for TypeRef::Named"
+            );
+            let string_symbol = fixture
+                .analyzer
+                .analyzer()
+                .semantic_model_overlay_read()
+                .published()
+                .unwrap()
+                .symbols_named_in_family(
+                    "alloc.string.String",
+                    "rust",
+                    SemanticModelNamespace::TypeOrModule,
+                )
+                .unique()
+                .unwrap();
+            let declared_string = TypeRef::Declared {
+                id: string_symbol.id.clone(),
+                arguments: Vec::new(),
+                nullable: false,
+            };
+            assert_eq!(
+                guard_stability::type_ref_storage_exclusivity(
+                    fixture.analyzer.analyzer(),
+                    &declared_string,
+                    &mut request,
+                ),
+                GuardStorageExclusivity::Unknown,
+                "schema 45 omitted storage_exclusivity must stay Unknown for TypeRef::Declared"
+            );
+        }
+
+        // Control 2: schema `STORAGE_EXCLUSIVITY_MIN_SCHEMA_VERSION` declaration that
+        // carries `interior_mutability: absent` but omits optional `storage_exclusivity`
+        // must ALSO fail closed to `GuardStorageExclusivity::Unknown`.
+        {
+            use brokk_bifrost_semantic::analyzer::semantic_model::STORAGE_EXCLUSIVITY_MIN_SCHEMA_VERSION;
+            let mut string_ty = rust_type("alloc.string.String", "struct");
+            string_ty["aliases"] = serde_json::json!(["std.string.String"]);
+            string_ty["value_semantics"] = serde_json::json!({
+                "interior_mutability": {"kind": "absent"}
+            });
+            let pack = serde_json::json!({
+                "schema_version": STORAGE_EXCLUSIVITY_MIN_SCHEMA_VERSION,
+                "pack_id": "fixture.storage-omitted",
+                "version": "1.0.0",
+                "producer": {"name": "test", "version": "1.0.0"},
+                "language": "rust",
+                "ecosystem": "cargo",
+                "compatibility": {"toolchains": []},
+                "provenance": {"source": "test-only omitted storage_exclusivity"},
+                "license": "NOASSERTION",
+                "completeness": "complete",
+                "safety": {"generated_code_only": false, "review_required": false},
+                "shards": [{
+                    "id": "fixture.declarations",
+                    "activation": [{}],
+                    "payload": {
+                        "kind": "declaration_facts",
+                        "types": [
+                            rust_type("alloc", "module"),
+                            rust_type("alloc.string", "module"),
+                            string_ty,
+                            rust_type("std", "module"),
+                            rust_type("std.string", "module")
+                        ],
+                        "members": [],
+                        "relations": []
+                    }
+                }]
+            });
+            activate_model_pack(&fixture, pack, "fixture.storage-omitted", "app");
+            let proof = RustTypeProof::new(fixture.analyzer.analyzer()).unwrap();
+            let rust_source = proof.source(&file).unwrap();
+            let cancellation = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let mut request = SemanticRequest::new(&mut budget, &cancellation);
+            let s_pos = source.find("let mut s:").unwrap() + 8;
+            let s_node = rust_source
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(s_pos, s_pos + 1)
+                .unwrap();
+            assert_eq!(
+                proof.guard_expression_storage_for_test(&rust_source, s_node, &mut request),
+                GuardStorageExclusivity::Unknown,
+                "new-schema declaration omitting storage_exclusivity must stay Unknown"
+            );
+            assert_eq!(
+                proof.guard_expression_interior_for_test(&rust_source, s_node),
+                GuardInteriorMutability::Absent,
+                "interior_mutability: absent is still read independently"
+            );
+            let string_symbol = fixture
+                .analyzer
+                .analyzer()
+                .semantic_model_overlay_read()
+                .published()
+                .unwrap()
+                .symbols_named_in_family(
+                    "alloc.string.String",
+                    "rust",
+                    SemanticModelNamespace::TypeOrModule,
+                )
+                .unique()
+                .unwrap();
+            let declared_string = TypeRef::Declared {
+                id: string_symbol.id.clone(),
+                arguments: Vec::new(),
+                nullable: false,
+            };
+            assert_eq!(
+                guard_stability::type_ref_storage_exclusivity(
+                    fixture.analyzer.analyzer(),
+                    &declared_string,
+                    &mut request,
+                ),
+                GuardStorageExclusivity::Unknown,
+                "new-schema TypeRef::Declared omitting storage_exclusivity must stay Unknown"
+            );
+        }
+
+        // With reviewed `storage_exclusivity: exclusive` + `interior_mutability: absent` (schema 46):
+        deref_models::activate_with_owned_carrier_claims(
+            fixture.analyzer.analyzer(),
+            Some(true),
+            true,
+            true,
+        );
+        {
+            let proof = RustTypeProof::new(fixture.analyzer.analyzer()).unwrap();
+            let rust_source = proof.source(&file).unwrap();
+            let cancellation = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let mut request = SemanticRequest::new(&mut budget, &cancellation);
+
+            let s_pos = source.find("let mut s:").unwrap() + 8;
+            let s_node = rust_source
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(s_pos, s_pos + 1)
+                .unwrap();
+            assert_eq!(
+                proof.guard_expression_storage_for_test(&rust_source, s_node, &mut request),
+                GuardStorageExclusivity::Exclusive,
+                "reviewed String local must prove Exclusive storage"
+            );
+            assert_eq!(
+                proof.guard_expression_interior_for_test(&rust_source, s_node),
+                GuardInteriorMutability::Absent,
+                "reviewed String local must prove Absent interior mutability"
+            );
+
+            let input_pos = source.find("mut input:").unwrap() + 4;
+            let input_node = rust_source
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(input_pos, input_pos + 5)
+                .unwrap();
+            assert_eq!(
+                proof.guard_expression_storage_for_test(&rust_source, input_node, &mut request),
+                GuardStorageExclusivity::Exclusive,
+                "mut parameter binding must still resolve its declared type"
+            );
+            assert_eq!(
+                proof.guard_expression_interior_for_test(&rust_source, input_node),
+                GuardInteriorMutability::Absent,
+                "mut parameter binding must prove Absent interior mutability"
+            );
+
+            let p_pos = source.find("let p:").unwrap() + 4;
+            let p_node = rust_source
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(p_pos, p_pos + 1)
+                .unwrap();
+            assert_eq!(
+                proof.guard_expression_storage_for_test(&rust_source, p_node, &mut request),
+                GuardStorageExclusivity::Exclusive,
+                "reviewed PathBuf local must prove Exclusive storage"
+            );
+
+            let grouped_pos = source.find("let (grouped):").unwrap() + "let (".len();
+            let grouped_node = rust_source
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(grouped_pos, grouped_pos + "grouped".len())
+                .unwrap();
+            assert_eq!(
+                proof.guard_expression_storage_for_test(&rust_source, grouped_node, &mut request),
+                GuardStorageExclusivity::Exclusive,
+                "parenthesized direct binder `let (grouped): String` must read its annotation"
+            );
+
+            let tuple_pos = source.find("let (tuple_elem,):").unwrap() + "let (".len();
+            let tuple_node = rust_source
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(tuple_pos, tuple_pos + "tuple_elem".len())
+                .unwrap();
+            assert_eq!(
+                proof.guard_expression_storage_for_test(&rust_source, tuple_node, &mut request),
+                GuardStorageExclusivity::Unknown,
+                "one-element tuple destructuring `let (tuple_elem,): (String,)` must stay Unknown"
+            );
+
+            // Destructured binder `Query(extracted): Query<std::string::String>` must NOT
+            // read the outer wrapper type `Query<...>` in direct syntax helpers.
+            let ext_pos = source.find("Query(extracted)").unwrap() + 6;
+            let ext_node = rust_source
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(ext_pos, ext_pos + "extracted".len())
+                .unwrap();
+            assert!(
+                proof
+                    .declared_binding_type(&rust_source, ext_node)
+                    .is_none(),
+                "destructured binder must not read outer wrapper type"
+            );
+            assert_eq!(
+                proof.guard_expression_storage_for_test(&rust_source, ext_node, &mut request),
+                GuardStorageExclusivity::Unknown,
+                "destructured binder must return Unknown for direct syntax storage"
+            );
+        }
+    }
+
+    #[test]
+    fn destructured_local_binding_never_inherits_initializer_receiver_type() {
+        let source = r#"
+fn make_wrapper() -> holder::Wrapper<std::string::String> { todo!() }
+fn probe() {
+    let holder::Wrapper(value): holder::Wrapper<std::string::String> = make_wrapper();
+    let _ = value;
+}
+"#;
+        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        let mut wrapper = rust_type("holder.Wrapper", "struct");
+        wrapper["type_parameters"] = serde_json::json!(["T"]);
+        wrapper["type_parameter_kinds"] = serde_json::json!(["type"]);
+        let mut string_ty = rust_type("alloc.string.String", "struct");
+        string_ty["aliases"] = serde_json::json!(["std.string.String"]);
+        let pack = serde_json::json!({
+            "schema_version": 45,
+            "pack_id": "fixture.destructured-local-init",
+            "version": "1.0.0",
+            "producer": {"name": "test", "version": "1.0.0"},
+            "language": "rust",
+            "ecosystem": "cargo",
+            "compatibility": {"toolchains": []},
+            "provenance": {"source": "test-only destructured local initializer"},
+            "license": "NOASSERTION",
+            "completeness": "complete",
+            "safety": {"generated_code_only": false, "review_required": false},
+            "shards": [{
+                "id": "fixture.declarations",
+                "activation": [{}],
+                "payload": {
+                    "kind": "declaration_facts",
+                    "types": [
+                        rust_type("alloc", "module"),
+                        rust_type("alloc.string", "module"),
+                        string_ty,
+                        rust_type("std", "module"),
+                        rust_type("std.string", "module"),
+                        rust_type("holder", "module"),
+                        wrapper
+                    ],
+                    "members": [],
+                    "relations": []
+                }
+            }]
+        });
+        activate_model_pack(&fixture, pack, "fixture.destructured-local-init", "app");
+        let proof = RustTypeProof::new(fixture.analyzer.analyzer()).unwrap();
+        let rust_source = proof.source(&file).unwrap();
+        let use_pos = source.find("let _ = value;").unwrap() + "let _ = ".len();
+        let value_use = rust_source
+            .tree()
+            .root_node()
+            .named_descendant_for_byte_range(use_pos, use_pos + "value".len())
+            .unwrap();
+        assert!(
+            proof.binding_initializer(&rust_source, value_use).is_none(),
+            "destructured local must not inherit the outer let initializer"
+        );
+        assert!(
+            proof
+                .modeled_receiver_type_bounded(&rust_source, value_use, PROOF_DEPTH)
+                .is_none(),
+            "destructured local must not inherit Wrapper<String> as its receiver type"
+        );
+    }
+
+    #[test]
+    fn guard_storage_exclusivity_unannotated_shadowing_let_never_inherits_outer_binding() {
+        use brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardStorageExclusivity;
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            CancellationToken, SemanticBudget, SemanticRequest,
+        };
+
+        let source = r#"
+fn probe(
+    value: std::string::String,
+    mut other: std::string::String,
+    aliased: &mut std::string::String,
+) {
+    {
+        let value = &mut other;
+        let _ = value;
+    }
+    {
+        let value = aliased;
+        let _ = value;
+    }
+    {
+        let value;
+        value = other;
+        let _ = value;
+    }
+    {
+        let value = value;
+        let _ = value;
+    }
+}
+"#;
+        let fixture = AnalyzerFixture::new(&[("lib.rs", source)]);
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        deref_models::activate_with_owned_carrier_claims(
+            fixture.analyzer.analyzer(),
+            Some(true),
+            true,
+            true,
+        );
+        let proof = RustTypeProof::new(fixture.analyzer.analyzer()).unwrap();
+        let rust_source = proof.source(&file).unwrap();
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+
+        let binder_at = |marker: &str| {
+            let start = source.find(marker).expect("marker present") + "let ".len();
+            rust_source
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(start, start + "value".len())
+                .expect("binder node")
+        };
+
+        assert_eq!(
+            proof.guard_expression_storage_for_test(
+                &rust_source,
+                binder_at("let value = &mut other;"),
+                &mut request,
+            ),
+            GuardStorageExclusivity::NotExclusive,
+            "unannotated shadowing `let value = &mut other;` must derive NotExclusive from its initializer, never Exclusive from the shadowed parameter"
+        );
+        assert_eq!(
+            proof.guard_expression_storage_for_test(
+                &rust_source,
+                binder_at("let value = aliased;"),
+                &mut request,
+            ),
+            GuardStorageExclusivity::NotExclusive,
+            "unannotated shadowing `let value = aliased;` must derive NotExclusive from aliased"
+        );
+        assert_eq!(
+            proof.guard_expression_storage_for_test(
+                &rust_source,
+                binder_at("let value;"),
+                &mut request,
+            ),
+            GuardStorageExclusivity::Unknown,
+            "unannotated uninitialized shadowing `let value;` must stay Unknown"
+        );
+        assert_eq!(
+            proof.guard_expression_storage_for_test(
+                &rust_source,
+                binder_at("let value = value;"),
+                &mut request,
+            ),
+            GuardStorageExclusivity::Exclusive,
+            "shadowing `let value = value;` derives Exclusive from its own RHS initializer"
+        );
+    }
+
+    #[test]
+    fn guard_storage_and_interior_bound_geometric_default_expansion() {
+        use brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::{
+            GuardInteriorMutability, GuardStorageExclusivity,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            CancellationToken, SemanticBudget, SemanticRequest,
+        };
+        use brokk_bifrost_semantic::analyzer::semantic_model::STORAGE_EXCLUSIVITY_MIN_SCHEMA_VERSION;
+
+        let source = r#"
+fn make_blowup() -> holder::Blowup<u8> {
+    todo!()
+}
+fn make_small() -> holder::Small<u8> {
+    todo!()
+}
+fn probe(blowup: holder::Blowup<u8>, small: holder::Small<u8>) {
+    let from_blowup = make_blowup();
+    let from_small = make_small();
+    let from_method = blowup.as_owned();
+    let from_static = holder::Blowup::<u8>::make();
+    let from_small_method = small.as_owned();
+    let from_small_static = holder::Small::<u8>::make();
+    let _ = (
+        blowup,
+        small,
+        from_blowup,
+        from_small,
+        from_method,
+        from_static,
+        from_small_method,
+        from_small_static,
+    );
+}
+"#;
+        let fixture = AnalyzerFixture::new(&[("lib.rs", source)]);
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+
+        let mut type_params = vec!["T0".to_owned()];
+        let mut type_param_kinds = vec!["type".to_owned()];
+        let mut defaults: Vec<serde_json::Value> = vec![serde_json::Value::Null];
+        for i in 1..=20 {
+            let prev = format!("T{}", i - 1);
+            type_params.push(format!("T{i}"));
+            type_param_kinds.push("type".to_owned());
+            defaults.push(serde_json::json!({
+                "kind": "type",
+                "type": {
+                    "kind": "tuple",
+                    "elements": [
+                        {"kind": "type_parameter", "name": prev},
+                        {"kind": "type_parameter", "name": prev}
+                    ]
+                }
+            }));
+        }
+        let mut blowup = rust_type("holder.Blowup", "struct");
+        let blowup_id = blowup["id"].as_str().unwrap().to_owned();
+        blowup["type_parameters"] = serde_json::json!(&type_params);
+        blowup["type_parameter_kinds"] = serde_json::json!(type_param_kinds);
+        blowup["type_parameter_defaults"] = serde_json::json!(defaults);
+        blowup["value_semantics"] = serde_json::json!({
+            "interior_mutability": {"kind": "absent"},
+            "storage_exclusivity": {"kind": "exclusive"}
+        });
+
+        let mut small = rust_type("holder.Small", "struct");
+        let small_id = small["id"].as_str().unwrap().to_owned();
+        small["type_parameters"] = serde_json::json!(["T0", "T1"]);
+        small["type_parameter_kinds"] = serde_json::json!(["type", "type"]);
+        small["type_parameter_defaults"] = serde_json::json!([
+            serde_json::Value::Null,
+            {
+                "kind": "type",
+                "type": {
+                    "kind": "tuple",
+                    "elements": [
+                        {"kind": "type_parameter", "name": "T0"},
+                        {"kind": "type_parameter", "name": "T0"}
+                    ]
+                }
+            }
+        ]);
+        small["value_semantics"] = serde_json::json!({
+            "interior_mutability": {"kind": "absent"},
+            "storage_exclusivity": {"kind": "exclusive"}
+        });
+
+        let make_method = |owner_id: &str,
+                           owner_name: &str,
+                           params: &[String],
+                           name: &str,
+                           has_self: bool| {
+            let self_args: Vec<serde_json::Value> = params
+                .iter()
+                .map(|p| serde_json::json!({"kind": "type_parameter", "name": p}))
+                .collect();
+            let mut member = serde_json::json!({
+                "id": format!("member.fixture.{}-{}", owner_name.to_lowercase().replace('.', "-"), name),
+                "owner": owner_id,
+                "name": name,
+                "member_kind": "method",
+                "visibility": "public",
+                "is_static": !has_self,
+                "callable_family_complete": true,
+                "inherent_impl_self_arguments": self_args,
+                "inherent_impl_bounds": [],
+                "signature": {
+                    "parameters": [],
+                    "returns": {
+                        "kind": "declared",
+                        "id": owner_id,
+                        "arguments": [{"kind": "type_parameter", "name": "T0"}]
+                    }
+                },
+                "locator": {"kind": "artifact", "path": "holder.json", "symbol": format!("{owner_name}.{name}")}
+            });
+            if has_self {
+                member["receiver"] = serde_json::json!({"pointer": false});
+                member["self_form"] = serde_json::json!({"kind": "shared"});
+            }
+            member
+        };
+        let small_params = vec!["T0".to_owned(), "T1".to_owned()];
+
+        let pack = serde_json::json!({
+            "schema_version": STORAGE_EXCLUSIVITY_MIN_SCHEMA_VERSION,
+            "pack_id": "fixture.guard-geometric-defaults",
+            "version": "1.0.0",
+            "producer": {"name": "test", "version": "1.0.0"},
+            "language": "rust",
+            "ecosystem": "cargo",
+            "compatibility": {"toolchains": []},
+            "provenance": {"source": "test-only guard geometric default bounds"},
+            "license": "NOASSERTION",
+            "completeness": "complete",
+            "safety": {"generated_code_only": false, "review_required": false},
+            "shards": [{
+                "id": "fixture.declarations",
+                "activation": [{}],
+                "payload": {
+                    "kind": "declaration_facts",
+                    "types": [rust_type("holder", "module"), blowup, small],
+                    "members": [
+                        make_method(&blowup_id, "holder.Blowup", &type_params, "as_owned", true),
+                        make_method(&blowup_id, "holder.Blowup", &type_params, "make", false),
+                        make_method(&small_id, "holder.Small", &small_params, "as_owned", true),
+                        make_method(&small_id, "holder.Small", &small_params, "make", false),
+                    ],
+                    "relations": []
+                }
+            }]
+        });
+        activate_model_pack(&fixture, pack, "fixture.guard-geometric-defaults", "app");
+
+        let proof = RustTypeProof::new(fixture.analyzer.analyzer()).unwrap();
+        let rust_source = proof.source(&file).unwrap();
+        assert!(!rust_source.tree().root_node().has_error());
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+
+        let use_node = |ident: &str| {
+            let tuple_start = source.find("let _ = (").expect("tuple line");
+            let offset = source[tuple_start..]
+                .find(ident)
+                .expect("identifier in tuple");
+            let start = tuple_start + offset;
+            rust_source
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(start, start + ident.len())
+                .expect("identifier node")
+        };
+
+        assert_eq!(
+            proof.guard_expression_storage_for_test(&rust_source, use_node("blowup"), &mut request),
+            GuardStorageExclusivity::Unknown,
+            "annotated geometric-default modeled type must fail closed to Unknown without OOM"
+        );
+        assert_eq!(
+            proof.guard_expression_interior_for_test(&rust_source, use_node("blowup")),
+            GuardInteriorMutability::Unknown,
+            "interior-mutability check on geometric-default modeled type must fail closed to Unknown"
+        );
+        assert_eq!(
+            proof.guard_expression_storage_for_test(
+                &rust_source,
+                use_node("from_blowup"),
+                &mut request,
+            ),
+            GuardStorageExclusivity::Unknown,
+            "call-return geometric-default modeled type must also fail closed to Unknown"
+        );
+        assert_eq!(
+            proof.guard_expression_interior_for_test(&rust_source, use_node("from_blowup")),
+            GuardInteriorMutability::Unknown,
+            "interior-mutability check on call-return geometric-default modeled type must fail closed"
+        );
+        assert_eq!(
+            proof.guard_expression_storage_for_test(&rust_source, use_node("small"), &mut request),
+            GuardStorageExclusivity::Exclusive,
+            "positive control: small bounded default still proves Exclusive storage"
+        );
+        assert_eq!(
+            proof.guard_expression_interior_for_test(&rust_source, use_node("small")),
+            GuardInteriorMutability::Absent,
+            "positive control: small bounded default still proves Absent interior mutability"
+        );
+        assert_eq!(
+            proof.guard_expression_storage_for_test(
+                &rust_source,
+                use_node("from_small"),
+                &mut request,
+            ),
+            GuardStorageExclusivity::Exclusive,
+            "positive control: call-return small bounded default still proves Exclusive storage"
+        );
+        assert_eq!(
+            proof.guard_expression_interior_for_test(&rust_source, use_node("from_small")),
+            GuardInteriorMutability::Absent,
+            "positive control: call-return small bounded default still proves Absent interior mutability"
+        );
+        assert_eq!(
+            proof.guard_expression_storage_for_test(
+                &rust_source,
+                use_node("from_method"),
+                &mut request,
+            ),
+            GuardStorageExclusivity::Unknown,
+            "modeled method call on geometric-default receiver must fail closed to Unknown without OOM"
+        );
+        assert_eq!(
+            proof.guard_expression_interior_for_test(&rust_source, use_node("from_method")),
+            GuardInteriorMutability::Unknown,
+            "interior-mutability check on modeled method geometric-default return must fail closed"
+        );
+        assert_eq!(
+            proof.guard_expression_storage_for_test(
+                &rust_source,
+                use_node("from_static"),
+                &mut request,
+            ),
+            GuardStorageExclusivity::Unknown,
+            "modeled static call with geometric-default qualifier/return must fail closed to Unknown without OOM"
+        );
+        assert_eq!(
+            proof.guard_expression_interior_for_test(&rust_source, use_node("from_static")),
+            GuardInteriorMutability::Unknown,
+            "interior-mutability check on modeled static geometric-default return must fail closed"
+        );
+        assert_eq!(
+            proof.guard_expression_storage_for_test(
+                &rust_source,
+                use_node("from_small_method"),
+                &mut request,
+            ),
+            GuardStorageExclusivity::Exclusive,
+            "positive control: modeled method on Small<u8> still proves Exclusive storage"
+        );
+        assert_eq!(
+            proof.guard_expression_interior_for_test(&rust_source, use_node("from_small_method")),
+            GuardInteriorMutability::Absent,
+            "positive control: modeled method on Small<u8> still proves Absent interior mutability"
+        );
+        assert_eq!(
+            proof.guard_expression_storage_for_test(
+                &rust_source,
+                use_node("from_small_static"),
+                &mut request,
+            ),
+            GuardStorageExclusivity::Exclusive,
+            "positive control: modeled static Small::<u8>::make() still proves Exclusive storage"
+        );
+        assert_eq!(
+            proof.guard_expression_interior_for_test(&rust_source, use_node("from_small_static")),
+            GuardInteriorMutability::Absent,
+            "positive control: modeled static Small::<u8>::make() still proves Absent interior mutability"
+        );
+    }
+
+    #[test]
+    fn guard_type_ref_storage_handles_declared_primitives_and_fixed_arrays() {
+        use brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::GuardStorageExclusivity;
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            CancellationToken, SemanticBudget, SemanticRequest,
+        };
+        use brokk_bifrost_semantic::analyzer::semantic_model::STORAGE_EXCLUSIVITY_MIN_SCHEMA_VERSION;
+
+        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", "fn f() {}")]);
+        let mut wrapper = rust_type("holder.Wrapper", "struct");
+        wrapper["type_parameters"] = serde_json::json!(["T"]);
+        wrapper["type_parameter_kinds"] = serde_json::json!(["type"]);
+        wrapper["value_semantics"] = serde_json::json!({
+            "storage_exclusivity": {
+                "kind": "depends_on_type_arguments",
+                "which": [0]
+            }
+        });
+        let pack = serde_json::json!({
+            "schema_version": STORAGE_EXCLUSIVITY_MIN_SCHEMA_VERSION,
+            "pack_id": "fixture.storage-primitives-fixed-array",
+            "version": "1.0.0",
+            "producer": {"name": "test", "version": "1.0.0"},
+            "language": "rust",
+            "ecosystem": "cargo",
+            "compatibility": {"toolchains": []},
+            "provenance": {"source": "test-only declared primitive and fixed array storage"},
+            "license": "NOASSERTION",
+            "completeness": "complete",
+            "safety": {"generated_code_only": false, "review_required": false},
+            "shards": [{
+                "id": "fixture.declarations",
+                "activation": [{}],
+                "payload": {
+                    "kind": "declaration_facts",
+                    "types": [
+                        rust_type("core", "module"),
+                        rust_type("core.primitive", "module"),
+                        rust_type("core.primitive.u8", "struct"),
+                        rust_type("holder", "module"),
+                        wrapper
+                    ],
+                    "members": [],
+                    "relations": []
+                }
+            }]
+        });
+        activate_model_pack(
+            &fixture,
+            pack,
+            "fixture.storage-primitives-fixed-array",
+            "app",
+        );
+        let analyzer = fixture.analyzer.analyzer();
+        let overlay = analyzer.semantic_model_overlay_read().published().unwrap();
+        let u8_sym = overlay
+            .symbols_named_in_family(
+                "core.primitive.u8",
+                "rust",
+                SemanticModelNamespace::TypeOrModule,
+            )
+            .unique()
+            .unwrap();
+        let wrapper_sym = overlay
+            .symbols_named_in_family(
+                "holder.Wrapper",
+                "rust",
+                SemanticModelNamespace::TypeOrModule,
+            )
+            .unique()
+            .unwrap();
+
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+
+        let declared_u8 = TypeRef::Declared {
+            id: u8_sym.id.clone(),
+            arguments: Vec::new(),
+            nullable: false,
+        };
+        assert_eq!(
+            guard_stability::type_ref_storage_exclusivity(analyzer, &declared_u8, &mut request),
+            GuardStorageExclusivity::Exclusive,
+            "TypeRef::Declared(core.primitive.u8) must retain intrinsic Exclusive storage"
+        );
+
+        let wrapped_fixed_array = TypeRef::Declared {
+            id: wrapper_sym.id.clone(),
+            arguments: vec![TypeRef::FixedArray {
+                element: Box::new(declared_u8),
+                length: "4".into(),
+            }],
+            nullable: false,
+        };
+        assert_eq!(
+            guard_stability::type_ref_storage_exclusivity(
+                analyzer,
+                &wrapped_fixed_array,
+                &mut request,
+            ),
+            GuardStorageExclusivity::Exclusive,
+            "DependsOnTypeArguments wrapper over FixedArray<[u8; 4]> must prove Exclusive storage"
+        );
     }
 
     fn deref_fixture_call(
@@ -8761,12 +11197,15 @@ pub fn run() { let first = Item; let second = Item; }
                     .unwrap();
             }
             let request = SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
                 approximate_standard_libraries: if pinned {
                     vec![]
                 } else {
-                    vec![ApproximateSemanticModelExpectation { reasons: brokk_bifrost_semantic::analyzer::semantic_model::ApproximationReasons::only(brokk_bifrost_semantic::analyzer::semantic_model::ApproximationReason::TargetUnknown),
+                    vec![ApproximateSemanticModelExpectation {
+                        pinned_release: None,
+                        reasons: brokk_bifrost_semantic::analyzer::semantic_model::ApproximationReasons::only(brokk_bifrost_semantic::analyzer::semantic_model::ApproximationReason::TargetUnknown),
                         language: "rust".into(),
                         ecosystem: "cargo".into(),
                         selection: ApproximateStandardLibrarySelection::Pack(
@@ -10170,6 +12609,128 @@ fn probe(x: &dyn Returns) {
         );
     }
 
+    /// A drop proof classifies the `String` that `format!` returns, which asks
+    /// the macro-identity walk whether this `format` is the standard one. The
+    /// walk visits every file that could import a workspace `format` macro.
+    /// The proof built its own resolver with no cancellation, so a policy
+    /// request whose stop fired kept that walk running for minutes. The
+    /// request's token must reach the walk: a cancelled request resolves no
+    /// import routes, while the same proof uncancelled does.
+    #[test]
+    #[hardwon("#14830: a Rust drop proof's macro walk ignored the request's cancellation")]
+    fn cancelled_drop_proof_runs_no_macro_walk() {
+        use crate::analyzer::semantic::{SemanticBudget, SemanticRequest};
+        use brokk_bifrost_analysis::analyzer::languages::LanguageSupport;
+        use brokk_bifrost_rust::graph_support::RustFactSource;
+        const SOURCE: &str = "pub mod shadow;\npub mod user;\nuse crate::user::other;\n\
+            pub fn run(message: &str) { let rendered = format!(\"{}\", message); other(&rendered); }\n";
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", SOURCE)
+            .file(
+                "src/shadow.rs",
+                "use crate::user::other;\nmacro_rules! format { ($($t:tt)*) => { () }; }\n",
+            )
+            .file(
+                "src/user.rs",
+                "use crate::shadow;\npub fn other(_: &str) { let _ = format!(\"x\"); }\n",
+            )
+            .build();
+        let (workspace, _analyzer) =
+            crate::analyzer::rust::test_support::certified_analyzer(project.root());
+        let rust = resolve_analyzer::<RustAnalyzer>(workspace.analyzer()).unwrap();
+        let file = ProjectFile::new(project.root().to_path_buf(), "src/lib.rs");
+        let start = SOURCE.find("pub fn run").unwrap();
+        let callable = start..SOURCE.len() - 1;
+        let source: Arc<str> = Arc::from(SOURCE);
+        let routes_for = |token: &CancellationToken| {
+            let mut budget = SemanticBudget::default();
+            let mut request = SemanticRequest::new(&mut budget, token);
+            let before = rust.walk_caches().route_resolutions();
+            let inert = crate::analyzer::rust::RustSupport.procedure_drops_run_no_user_code(
+                &workspace,
+                &mut request,
+                &file,
+                &source,
+                callable.clone(),
+            );
+            (inert, rust.walk_caches().route_resolutions() - before)
+        };
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        let (inert, routes_after_stop) = routes_for(&cancelled);
+        let (_, routes_uncancelled) = routes_for(&CancellationToken::default());
+        assert!(!inert, "a cancelled request proves nothing");
+        assert!(
+            routes_uncancelled > 0,
+            "the fixture must reach the macro-identity walk"
+        );
+        assert_eq!(
+            routes_after_stop, 0,
+            "a cancelled request's drop proof must not walk macro routes \
+             ({routes_uncancelled} routes when uncancelled)"
+        );
+    }
+
+    /// The hook-level test above stops at source preparation. This one
+    /// cancels after the proof has prepared its source and before its
+    /// standard-macro check, so it fails if the macro dispatch ever builds
+    /// its walk without the proof's token again.
+    #[test]
+    #[hardwon("#14830: a Rust drop proof's macro walk ignored the request's cancellation")]
+    fn standard_macro_check_stops_with_its_proof_token() {
+        use brokk_bifrost_rust::graph_support::RustFactSource;
+        const SOURCE: &str = "pub mod shadow;\npub mod user;\nuse crate::user::other;\n\
+            pub fn run(message: &str) { let rendered = format!(\"{}\", message); other(&rendered); }\n";
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", SOURCE)
+            .file(
+                "src/shadow.rs",
+                "use crate::user::other;\nmacro_rules! format { ($($t:tt)*) => { () }; }\n",
+            )
+            .file(
+                "src/user.rs",
+                "use crate::shadow;\npub fn other(_: &str) { let _ = format!(\"x\"); }\n",
+            )
+            .build();
+        let (workspace, _analyzer) =
+            crate::analyzer::rust::test_support::certified_analyzer(project.root());
+        let rust = resolve_analyzer::<RustAnalyzer>(workspace.analyzer()).unwrap();
+        let file = ProjectFile::new(project.root().to_path_buf(), "src/lib.rs");
+        let start = SOURCE.find("format!").unwrap();
+        let routes_for = |cancel_before_check: bool| {
+            let token = CancellationToken::default();
+            let proof = RustTypeProof::for_request(workspace.analyzer(), Some(token.clone()))
+                .expect("Rust proof");
+            let prepared = proof.source(&file).expect("prepared source");
+            let invocation = prepared
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(start, start + 1)
+                .and_then(|node| {
+                    std::iter::successors(Some(node), |node| node.parent())
+                        .find(|node| node.kind() == "macro_invocation")
+                })
+                .expect("format! invocation");
+            if cancel_before_check {
+                token.cancel();
+            }
+            let before = rust.walk_caches().route_resolutions();
+            proof.standard_macro_matches(&prepared, invocation, "alloc", "format");
+            rust.walk_caches().route_resolutions() - before
+        };
+        let routes_after_stop = routes_for(true);
+        let routes_uncancelled = routes_for(false);
+        assert!(
+            routes_uncancelled > 0,
+            "the fixture must reach the macro-identity walk"
+        );
+        assert_eq!(
+            routes_after_stop, 0,
+            "a cancelled proof's macro check must not walk macro routes \
+             ({routes_uncancelled} routes when uncancelled)"
+        );
+    }
+
     #[test]
     #[hardwon("#12038: receiver merge must retain an inert constructor's selected Drop inventory")]
     fn merged_inert_constructor_keeps_inventory_authority() {
@@ -10195,6 +12756,407 @@ fn probe(x: &dyn Returns) {
                 proof.completed_attempt(|| Some(proof.call_class(&prepared, call, PROOF_DEPTH)));
             assert_eq!(actual.into_value(), Some(RustValueClass::Inert));
         });
+    }
+
+    #[test]
+    #[hardwon("#14842: owner Drop proofs paid for an unused route reader or were skipped")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test-only statement subscription"
+    )]
+    fn owner_drop_inventory_defers_routes_and_requires_a_compatible_absence_verdict() {
+        use crate::analyzer::semantic::{SemanticBudget, SemanticRequest};
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome;
+        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionUnavailable;
+        use brokk_bifrost_core::cache_db::sql_profile::subscribe_test_statements;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for (text, absent) in [
+            ("pub struct Trivial(u64);", true),
+            (
+                "pub struct Trivial(u64); impl Drop for Trivial { fn drop(&mut self) {} }",
+                false,
+            ),
+        ] {
+            let fixture = merged_receiver_fixture(text);
+            let analyzer = fixture.analyzer.analyzer();
+            let query = AnalyzerQueryScope::capturing_proof_completion(analyzer);
+            let rust = resolve_analyzer::<RustAnalyzer>(analyzer).unwrap();
+            let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+            let unit = rust
+                .declarations(&file)
+                .into_iter()
+                .find(|unit| unit.identifier() == "Trivial")
+                .unwrap();
+            let cancellation = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let mut request = SemanticRequest::new(&mut budget, &cancellation);
+            let reads = Arc::new(AtomicUsize::new(0));
+            let _subscription = subscribe_test_statements(
+                &rust.analyzer_store().read_conn().unwrap(),
+                Arc::new({
+                    let reads = Arc::clone(&reads);
+                    move |sql| {
+                        if sql == "BEGIN DEFERRED" {
+                            reads.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }),
+            );
+            crate::analyzer::rust::with_drop_inventory(
+                &fixture.analyzer,
+                &mut request,
+                |inventory| {
+                    let mut proof = RustTypeProof::new(analyzer).unwrap();
+                    proof.drop_inventory = Some(inventory);
+                    assert_eq!(
+                        proof.workspace_type_is_inert(&unit, PROOF_DEPTH),
+                        absent,
+                        "{text}: {:?}",
+                        query.captured_read_incompleteness(),
+                    );
+                    assert!(proof.resolver.operation.borrow().is_none());
+                    if !absent {
+                        // The census already answers the subject without a verdict.
+                        reads.store(0, Ordering::Relaxed);
+                        assert!(!proof.workspace_type_is_inert(&unit, PROOF_DEPTH));
+                        assert_eq!(reads.load(Ordering::Relaxed), 0);
+                        assert!(proof.resolver.operation.borrow().is_none());
+                    }
+                    drop(proof);
+
+                    let SelectedResolutionOperationOpenOutcome::Ready(operation) = rust
+                        .open_selected_rust_operation(&cancellation)
+                        .outcome
+                        .unwrap()
+                    else {
+                        panic!("fixture requires one selected Rust operation");
+                    };
+                    let _activity = operation.enter_retained_rust_operation_frame();
+                    let mut proof = RustTypeProof::new(analyzer).unwrap();
+                    proof.drop_inventory = Some(inventory);
+                    assert!(matches!(
+                        proof.resolver.factory().open(&cancellation).unwrap(),
+                        SelectedResolutionOperationOpenOutcome::Unavailable(
+                            SelectedResolutionUnavailable::NestedRustOperation
+                        )
+                    ));
+                    reads.store(0, Ordering::Relaxed);
+                    assert!(!proof.workspace_type_is_inert(&unit, PROOF_DEPTH));
+                    assert_eq!(reads.load(Ordering::Relaxed), 0);
+                    // The Drop proof must not spend a selected read on this
+                    // route question. A refused nested open may be retained as
+                    // a typed attempt so later leaves replay that stop, while
+                    // a published answer leaves no attempt at all.
+                    if let Some(attempt) = proof.resolver.operation.borrow().as_ref() {
+                        let failure = match attempt.result.as_ref() {
+                            Ok(_) => panic!("a refused nested open is never ready"),
+                            Err(failure) => failure,
+                        };
+                        assert!(
+                            matches!(
+                                failure,
+                                crate::analyzer::rust::native_points::RustDefinitionOperationOpenFailure::Unavailable(
+                                    reason
+                                ) if reason == "NestedRustOperation"
+                            ),
+                            "{failure:?}"
+                        );
+                    }
+                },
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14842: nested Drop queries did not borrow their proof's selection in both lookup orders"
+    )]
+    fn nested_drop_inventory_uses_proof_operation_in_both_orders() {
+        use crate::analyzer::semantic::{SemanticBudget, SemanticRequest};
+        use brokk_bifrost_analysis::analyzer::derivation_host::{
+            read_frame, rust_route_question_identity,
+        };
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+            SelectedResolutionOperationOpenOutcome, rust_selected_operation_active,
+        };
+        use brokk_bifrost_analysis::analyzer::store::resolution_selection::{
+            SelectedResolutionLanguage, SelectedResolutionUnavailable,
+        };
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::UnavailableCause;
+
+        let text = "pub struct Trivial(u64); fn probe() -> Trivial { Trivial(1) }";
+        let fixture = merged_receiver_fixture(text);
+        let analyzer = fixture.analyzer.analyzer();
+        let _query = AnalyzerQueryScope::new(analyzer);
+        let rust = resolve_analyzer::<RustAnalyzer>(analyzer).unwrap();
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        let unit = rust
+            .declarations(&file)
+            .into_iter()
+            .find(|unit| unit.identifier() == "Trivial")
+            .unwrap();
+        let snapshots = rust.inner.selected_workspace_snapshots();
+        let snapshot = snapshots["rust"].clone();
+        let mut other_operation =
+            rust_route_question_identity(rust, rust.analyzer_store(), snapshot.clone());
+        other_operation.operation = Some(0);
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        crate::analyzer::rust::with_drop_inventory(
+            &fixture.analyzer,
+            &mut request,
+            |drop_inventory| {
+                for lookup_first in [false, true] {
+                    let selected = Cell::new(None);
+                    let nested = |unit: &CodeUnit, source: &str, range| {
+                        assert!(rust_selected_operation_active());
+                        let identity = rust
+                            .with_rust_route_inventory(snapshot.clone(), |inventory| {
+                                Ok(std::ptr::from_ref(inventory) as usize)
+                            })
+                            .expect("the Drop callback can borrow its operation");
+                        assert!(rust.file_routes(&file, None).unwrap().is_complete());
+                        assert_eq!(
+                            read_frame::with_query_read_frame(
+                                other_operation.clone(),
+                                || panic!("nested query cannot open an independent inventory"),
+                                || read_frame::with_read_frame(
+                                    &other_operation,
+                                    || panic!(
+                                        "nested question cannot open an independent inventory"
+                                    ),
+                                    |_| (),
+                                ),
+                            ),
+                            Err(UnavailableCause::MissingOperationReadFrame),
+                        );
+                        let report = rust.open_selected_rust_operation(&cancellation);
+                        assert!(!report.store_open_attempted);
+                        assert!(matches!(
+                            report.outcome.unwrap(),
+                            SelectedResolutionOperationOpenOutcome::Unavailable(
+                                SelectedResolutionUnavailable::NestedRustOperation
+                            )
+                        ));
+                        let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
+                        let input =
+                            rust.selected_resolution_operation_input(&snapshots, &languages, &[]);
+                        assert!(matches!(
+                            rust.analyzer_store()
+                                .open_selected_resolution_operation(input, &cancellation)
+                                .unwrap(),
+                            SelectedResolutionOperationOpenOutcome::Unavailable(
+                                SelectedResolutionUnavailable::NestedRustOperation
+                            )
+                        ));
+                        if let Some(previous) = selected.replace(Some(identity)) {
+                            assert_eq!(previous, identity);
+                        }
+                        drop_inventory(unit, source, range)
+                    };
+                    let mut proof = RustTypeProof::new(analyzer).unwrap();
+                    proof.drop_inventory = Some(&nested);
+                    let source = proof.source(&file).unwrap();
+                    let lookup = || {
+                        let callable = named_children(source.tree().root_node())
+                            .into_iter()
+                            .find(|node| node.kind() == "function_item")
+                            .unwrap();
+                        assert!(
+                            proof
+                                .resolve(
+                                    &source,
+                                    callable.child_by_field_name("return_type").unwrap()
+                                )
+                                .is_some()
+                        );
+                    };
+                    if lookup_first {
+                        lookup();
+                    }
+                    assert!(proof.workspace_type_is_inert(&unit, PROOF_DEPTH));
+                    if !lookup_first {
+                        lookup();
+                    }
+                    assert!(proof.workspace_type_is_inert(&unit, PROOF_DEPTH));
+                    let retained = proof.resolver.operation.borrow();
+                    let operation = retained
+                        .as_ref()
+                        .expect("proof still owns the opened operation")
+                        .result
+                        .as_ref()
+                        .expect("opened operation is ready");
+                    assert_eq!(
+                        selected.get(),
+                        Some(std::rc::Rc::as_ptr(&operation.ready.inventory) as usize)
+                    );
+                    assert!(!rust_selected_operation_active());
+                    assert!(
+                        rust.with_rust_route_inventory(snapshot.clone(), |_| Ok(()))
+                            .is_ok()
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
+    #[hardwon("#14842: a retained vec proof reopened clean routes and refused body-only overlays")]
+    fn first_vec_lookup_proves_inert_drop_with_one_selection() {
+        use crate::inline_project::InlineTestProject;
+        use brokk_bifrost_analysis::analyzer::store::resolution_selection::take_selection_open_counts_for_test;
+        use brokk_bifrost_core::analyzer::project::OverlayProject;
+
+        let disk_text = "pub fn probe() { let _values = vec![0u8]; }";
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='overlay_vec'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", disk_text)
+            .build();
+        let (_workspace, base) =
+            crate::analyzer::rust::test_support::certified_analyzer(fixture.root());
+        let file = fixture.file("src/lib.rs");
+        let check = |analyzer: &RustAnalyzer, text: &str, case: &str| {
+            let proof = RustTypeProof::new(analyzer).expect("standalone Rust proof");
+            let source = proof.source(&file).expect("selected source");
+            assert_eq!(source.text(), text, "{case}");
+            let procedure = source.tree().root_node().named_child(0).unwrap();
+            assert!(proof.resolver.operation.borrow().is_none(), "{case}");
+            take_selection_open_counts_for_test();
+            let attempt = proof.completed_attempt(|| {
+                Some(proof.procedure_drops_are_inert(
+                    &file,
+                    &Arc::from(text),
+                    procedure.byte_range(),
+                ))
+            });
+            assert!(
+                matches!(attempt, RustProofAttempt::Complete(Some(true))),
+                "{case}: {attempt:?}"
+            );
+            let (fresh, reused) = take_selection_open_counts_for_test();
+            assert_eq!(
+                fresh + reused,
+                1,
+                "{case}: file routes borrow the proof's only selection"
+            );
+        };
+        check(&base, disk_text, "clean checkout");
+
+        let overlay = OverlayProject::new(fixture.project_dyn());
+        let overlay_text = "pub fn probe() { let _values = vec![1u8]; }";
+        assert!(overlay.set(file.abs_path(), overlay_text.to_owned()));
+        let analyzer = base.clone_with_project(Arc::new(overlay.snapshot()));
+        check(&analyzer, overlay_text, "body-only overlay");
+    }
+
+    #[test]
+    #[hardwon("#14842: restoring a point lookup's scope refused a later overlay vec proof")]
+    fn overlay_vec_drop_proof_survives_a_preceding_nominal_lookup() {
+        use crate::inline_project::InlineTestProject;
+        use brokk_bifrost_core::analyzer::project::OverlayProject;
+
+        let disk = "struct Input; fn probe(_: Input) { let _values = vec![0u8]; }";
+        let overlay_text = "struct Input; fn probe(_: Input) { let _values = vec![1u8]; }";
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='lookup_order'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", disk)
+            .build();
+        let (_workspace, base) =
+            crate::analyzer::rust::test_support::certified_analyzer(fixture.root());
+        let file = fixture.file("src/lib.rs");
+        let overlay = OverlayProject::new(fixture.project_dyn());
+        assert!(overlay.set(file.abs_path(), overlay_text.to_owned()));
+        let analyzer = base.clone_with_project(Arc::new(overlay.snapshot()));
+        for lookup_first in [false, true] {
+            let proof = RustTypeProof::new(&analyzer).unwrap();
+            let source = proof.source(&file).unwrap();
+            assert_eq!(source.text(), overlay_text);
+            let procedure = source.tree().root_node().named_child(1).unwrap();
+            let parameter = procedure
+                .child_by_field_name("parameters")
+                .unwrap()
+                .named_child(0)
+                .unwrap();
+            let ty = parameter.child_by_field_name("type").unwrap();
+            let initializer = procedure
+                .child_by_field_name("body")
+                .unwrap()
+                .named_child(0)
+                .unwrap()
+                .child_by_field_name("value")
+                .unwrap();
+            let lookup = || {
+                assert_eq!(
+                    proof.resolve(&source, ty).unwrap().status,
+                    DefinitionLookupStatus::Resolved
+                );
+                let retained = proof.resolver.operation.borrow();
+                let inventory = &retained
+                    .as_ref()
+                    .unwrap()
+                    .result
+                    .as_ref()
+                    .unwrap()
+                    .ready
+                    .inventory;
+                let (content_epoch, direct_epoch) = inventory.staged_read_epoch();
+                assert_eq!(
+                    content_epoch, 0,
+                    "point lookup must leave no published stage"
+                );
+                assert!(direct_epoch > 0, "point lookup must write its scope");
+            };
+            if lookup_first {
+                lookup();
+            }
+            let attempt = proof.completed_attempt(|| {
+                Some(proof.procedure_drops_are_inert(
+                    &file,
+                    &Arc::from(overlay_text),
+                    initializer.byte_range(),
+                ))
+            });
+            assert!(
+                matches!(attempt, RustProofAttempt::Complete(Some(true))),
+                "lookup_first={lookup_first}: {attempt:?}"
+            );
+            if !lookup_first {
+                lookup();
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#14842: framing Drop queries must preserve the zero-open primitive proof path")]
+    fn primitive_drop_proof_never_opens_selected_operation() {
+        use super::super::native_points::{
+            reset_rust_definition_operation_open_count_for_test,
+            rust_definition_operation_open_count_for_test,
+        };
+
+        let text = "fn probe() { 1u8; }";
+        let fixture = merged_receiver_fixture(text);
+        let analyzer = fixture.analyzer.analyzer();
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        let start = text.find("1u8").unwrap();
+        reset_rust_definition_operation_open_count_for_test();
+        assert!(procedure_drops_run_no_user_code(
+            analyzer,
+            &CancellationToken::default(),
+            &file,
+            &Arc::from(text),
+            start..start + "1u8".len(),
+            Some(&|_, _, _| panic!("primitive proof has no Drop inventory question")),
+        ));
+        assert_eq!(rust_definition_operation_open_count_for_test(), 0);
     }
 
     #[test]
@@ -10402,6 +13364,7 @@ fn probe() { Factory::borrowed(&Factory); Factory::borrowed(&Other); }
             .receiver_type(
                 &declared_source.file,
                 declared_source.text(),
+                declared_source.tree(),
                 declaration.child_by_field_name("return_type").unwrap(),
             )
             .expect("BASE shared signature path must retain the result application");
@@ -10904,7 +13867,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         let known = typed(
             json!({"kind":"named","name":"core.io.error.Result","arguments":[{"kind":"named","name":"bool"}]}),
         );
-        assert_eq!(
+        assert!(
             select_opaque_application(
                 analyzer,
                 &file,
@@ -10914,9 +13877,8 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                 "core.io.error.Result",
                 &known
             )
-            .expect("known arguments retain their existing selection")
-            .owner,
-            "core.result.Result"
+            .is_none(),
+            "missing impl facts also refuse concrete arguments (#14450)"
         );
         let nested = typed(
             json!({"kind":"named","name":"std.vec.Vec","arguments":[{"kind":"named","name":"core.io.error.Result","arguments":[{"kind":"type_parameter","name":"T"}]}]}),
@@ -11002,13 +13964,46 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         .unwrap();
         let blanket = json!([{"kind":"type_parameter","name":"R"}]);
         let specialized = json!([{"kind":"named","name":"u8"}]);
-        // Each case edits the `only` member: the impl arguments it records and
-        // whether the model claims the whole callable family.
-        for (impl_arguments, family_complete, selects) in [
-            (Some(&blanket), true, true),
-            (Some(&specialized), true, false),
-            (Some(&blanket), false, false),
-            (None, true, false),
+        let empty_bounds = json!([]);
+        let unproved_bounds = json!([{
+            "subject": {"kind": "type_parameter", "name": "R"},
+            "bound": {"trait_type": {"kind": "named", "name": "core.fmt.Debug"}},
+            "maybe": false
+        }]);
+        // Each case edits the `only` member: its impl self arguments, its impl
+        // bounds, and whether the model claims the whole callable family.
+        for (impl_arguments, impl_bounds, family_complete, expected_stop) in [
+            (Some(&blanket), Some(&empty_bounds), true, None),
+            (
+                Some(&blanket),
+                None,
+                true,
+                Some("external_inherent_impl_bound_unproved"),
+            ),
+            (
+                Some(&blanket),
+                Some(&unproved_bounds),
+                true,
+                Some("external_inherent_impl_bound_unproved"),
+            ),
+            (
+                Some(&specialized),
+                Some(&empty_bounds),
+                true,
+                Some("external_receiver_type_arguments_unknown"),
+            ),
+            (
+                Some(&blanket),
+                Some(&empty_bounds),
+                false,
+                Some("external_receiver_type_arguments_unknown"),
+            ),
+            (
+                None,
+                None,
+                true,
+                Some("external_receiver_type_arguments_unknown"),
+            ),
         ] {
             let mut pack = opaque_receiver_pack();
             pack["schema_version"] = json!(45);
@@ -11021,6 +14016,9 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             only["callable_family_complete"] = json!(family_complete);
             if let Some(arguments) = impl_arguments {
                 only["inherent_impl_self_arguments"] = arguments.clone();
+            }
+            if let Some(bounds) = impl_bounds {
+                only["inherent_impl_bounds"] = bounds.clone();
             }
             let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
             activate_model_pack(&fixture, pack, "fixture.rust-opaque-receiver", "std");
@@ -11037,25 +14035,27 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                     &partial,
                 )
             });
-            let case =
-                format!("impl arguments {impl_arguments:?}, family complete {family_complete}");
-            if selects {
-                let RustProofAttempt::Complete(Some(selected)) = attempt else {
-                    panic!("a recorded blanket impl selects the member: {case}");
-                };
-                assert_eq!(selected.owner, "std.fs.Partial", "{case}");
-            } else {
-                assert!(
-                    matches!(
-                        attempt,
-                        RustProofAttempt::Incomplete {
-                            value: None,
-                            reason: "external_receiver_type_arguments_unknown",
-                            cause: None
-                        }
-                    ),
-                    "the member stays an incomplete selection: {case}"
-                );
+            let case = format!(
+                "impl arguments {impl_arguments:?}, impl bounds {impl_bounds:?}, family complete {family_complete}"
+            );
+            match expected_stop {
+                None => {
+                    let RustProofAttempt::Complete(Some(selected)) = attempt else {
+                        panic!("a recorded unbounded blanket impl selects the member: {case}");
+                    };
+                    assert_eq!(selected.owner, "std.fs.Partial", "{case}");
+                }
+                Some(expected_reason) => {
+                    let RustProofAttempt::Incomplete {
+                        value: None,
+                        reason,
+                        ..
+                    } = attempt
+                    else {
+                        panic!("the member stays an incomplete selection: {case}: {attempt:?}");
+                    };
+                    assert_eq!(reason, expected_reason, "{case}");
+                }
             }
         }
         // The compiler refuses evidence that cannot describe the owner.
@@ -11079,6 +14079,115 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             format!("{diagnostics:?}").contains("declaration.inherent_impl_self_arguments_arity"),
             "{diagnostics:#?}"
         );
+
+        let mut bounds_without_args = opaque_receiver_pack();
+        bounds_without_args["schema_version"] = json!(45);
+        bounds_without_args["shards"][0]["payload"]["members"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|member| member["name"] == "only")
+            .unwrap()["inherent_impl_bounds"] = json!([]);
+        let diagnostics = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&bounds_without_args).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .expect_err("generic inherent_impl_bounds requires inherent_impl_self_arguments");
+        assert!(
+            format!("{diagnostics:?}")
+                .contains("declaration.inherent_impl_bounds_without_self_arguments"),
+            "{diagnostics:#?}"
+        );
+
+        let mut bounds_old_schema = opaque_receiver_pack();
+        bounds_old_schema["schema_version"] = json!(44);
+        let unwrap = bounds_old_schema["shards"][0]["payload"]["types"]
+            .as_array_mut()
+            .unwrap();
+        let _ = unwrap;
+        bounds_old_schema["shards"][0]["payload"]["members"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "id": "member.error.plain",
+                "owner": "type.fixture.std-io-error",
+                "name": "plain",
+                "member_kind": "method",
+                "visibility": "public",
+                "inherent_impl_bounds": [],
+                "signature": {"parameters": []},
+                "locator": {"kind": "artifact", "path": "library/std/src/lib.rs", "symbol": "std.io.Error.plain"}
+            }));
+        let diagnostics = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&bounds_old_schema).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .expect_err("inherent_impl_bounds requires schema 45");
+        assert!(
+            format!("{diagnostics:?}").contains("declaration.inherent_impl_bounds_schema_version"),
+            "{diagnostics:#?}"
+        );
+
+        for invalid_bound in [
+            json!({
+                "subject": {"kind": "type_parameter", "name": "Self"},
+                "bound": {
+                    "is_negative": true,
+                    "trait_type": {"kind": "named", "name": "core.fmt.Debug"}
+                },
+                "maybe": false
+            }),
+            json!({
+                "subject": {"kind": "type_parameter", "name": "Self"},
+                "bound": {
+                    "type_parameters": ["U"],
+                    "self_pattern": {"kind": "parameter", "name": "U"},
+                    "trait_type": {"kind": "named", "name": "core.fmt.Debug"}
+                },
+                "maybe": false
+            }),
+            json!({
+                "subject": {"kind": "type_parameter", "name": "Self"},
+                "bound": {
+                    "bounds": [{
+                        "subject": {"kind": "type_parameter", "name": "Self"},
+                        "bound": {"trait_type": {"kind": "named", "name": "core.fmt.Debug"}},
+                        "maybe": false
+                    }],
+                    "trait_type": {"kind": "named", "name": "core.fmt.Debug"}
+                },
+                "maybe": false
+            }),
+        ] {
+            let mut unsupported_form = opaque_receiver_pack();
+            unsupported_form["schema_version"] = json!(45);
+            unsupported_form["shards"][0]["payload"]["members"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "id": "member.error.unsupported",
+                    "owner": "type.fixture.std-io-error",
+                    "name": "unsupported",
+                    "member_kind": "method",
+                    "visibility": "public",
+                    "inherent_impl_bounds": [invalid_bound],
+                    "signature": {"parameters": []},
+                    "locator": {"kind": "artifact", "path": "library/std/src/lib.rs", "symbol": "std.io.Error.unsupported"}
+                }));
+            let diagnostics = compile_source(
+                SourceFormat::Json,
+                &serde_json::to_vec(&unsupported_form).unwrap(),
+                &CompilerOptions::default(),
+            )
+            .expect_err("unsupported inherent_impl_bounds predicate form must be rejected");
+            assert!(
+                format!("{diagnostics:?}")
+                    .contains("declaration.inherent_impl_bound_unsupported_form"),
+                "{diagnostics:#?}"
+            );
+        }
     }
 
     #[test]
@@ -11213,18 +14322,30 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
             let mut shape = rust_type("std.fs.Shape", "type_alias");
             shape["type_parameters"] = json!(["T"]);
             shape["alias_target"] = shape_target;
+            let mut io_error = rust_type("std.io.Error", "struct");
+            io_error["implemented_traits_complete"] = json!(true);
+            io_error["implemented_traits"] =
+                json!([{"trait_type": {"kind": "named", "name": "core.fmt.Debug"}}]);
+            let mut bool_prim = rust_type("core.primitive.bool", "struct");
+            bool_prim["implemented_traits_complete"] = json!(true);
+            bool_prim["implemented_traits"] =
+                json!([{"trait_type": {"kind": "named", "name": "core.fmt.Debug"}}]);
+            let mut debug_trait = rust_type("core.fmt.Debug", "trait");
+            debug_trait["generic_trait_impls_complete"] = json!(true);
             let pack = json!({
-                "schema_version":32,"pack_id":"fixture.rust-alias-receiver","version":"1.0.0",
+                "schema_version":45,"pack_id":"fixture.rust-alias-receiver","version":"1.0.0",
                 "producer":{"name":"rust-type-proof-test","version":"1.0.0"},"language":"rust","ecosystem":"cargo",
                 "compatibility":{"toolchains":[]},"provenance":{"source":"synthetic alias receiver regression"},"license":"NOASSERTION","completeness":"complete",
                 "safety":{"generated_code_only":false,"review_required":false},
                 "shards":[{"id":"declarations.alias-receiver","activation":[{}],"payload":{
-                    "kind":"declaration_facts","types":[rust_type("std","module"),rust_type("std.fs","module"),rust_type("std.io","module"),rust_type("std.io.Error","struct"),rust_type("core","module"),rust_type("core.io","module"),rust_type("core.io.error","module"),rust_type("core.result","module"),result,alias,outer,shape],
+                    "kind":"declaration_facts","types":[rust_type("std","module"),rust_type("std.fs","module"),rust_type("std.io","module"),io_error,rust_type("core","module"),rust_type("core.fmt","module"),debug_trait,rust_type("core.primitive","module"),bool_prim,rust_type("core.io","module"),rust_type("core.io.error","module"),rust_type("core.result","module"),result,alias,outer,shape],
                     "members":[
                         {"id":"member.fixture.exists","owner":"type.fixture.std-fs","name":"exists","member_kind":"function","visibility":"public","is_static":true,"callable_family_complete":true,
                          "signature":{"parameters":[{"name":"path","type":{"kind":"named","name":"str"}}],"returns":{"kind":"named","name":if nested {"std.fs.Outer"} else {"core.io.error.Result"},"arguments":[{"kind":"named","name":"bool"}]}},
                          "locator":{"kind":"artifact","path":"library/std/src/lib.rs","symbol":"std.fs.exists"}},
                         {"id":"member.fixture.unwrap","owner":"type.fixture.core-result-result","name":"unwrap","member_kind":"method","visibility":"public","callable_family_complete":true,"receiver":{"pointer":false},"self_form":{"kind":"value"},
+                         "inherent_impl_self_arguments":[{"kind":"type_parameter","name":"T"},{"kind":"type_parameter","name":"E"}],
+                         "inherent_impl_bounds":[{"subject":{"kind":"type_parameter","name":"E"},"bound":{"trait_type":{"kind":"named","name":"core.fmt.Debug"}},"maybe":false}],
                          "signature":{"parameters":[],"returns":{"kind":"type_parameter","name":"T"}},
                          "locator":{"kind":"artifact","path":"library/core/src/result.rs","symbol":"core.result.Result.unwrap"}}
                     ],"relations":[]
@@ -11515,6 +14636,1709 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     }
 
     #[test]
+    fn intrinsic_std_owned_types_honor_scoped_drop_review_and_drop_effects_across_all_forms() {
+        let source = Arc::<str>::from(
+            "fn run(prelude_str: String, qualified_str: std::string::String, path_buf: std::path::PathBuf) {\n\
+                 let _ = (prelude_str, qualified_str, path_buf, String::new());\n\
+             }\n",
+        );
+
+        let build_std_pack = |pack_id: &str, value_semantics: Option<serde_json::Value>| {
+            let mut string_ty = rust_type("alloc.string.String", "struct");
+            string_ty["aliases"] = serde_json::json!(["std.string.String"]);
+            let mut path_buf_ty = rust_type("std.path.PathBuf", "struct");
+            if let Some(semantics) = value_semantics {
+                string_ty["value_semantics"] = semantics.clone();
+                path_buf_ty["value_semantics"] = semantics;
+            }
+            serde_json::json!({
+                "schema_version": 31,
+                "pack_id": pack_id,
+                "version": "1.0.0",
+                "producer": {"name": "test", "version": "1.0.0"},
+                "language": "rust",
+                "ecosystem": "cargo",
+                "compatibility": {"toolchains": []},
+                "provenance": {"source": "test-only std owned drop review"},
+                "license": "NOASSERTION",
+                "completeness": "complete",
+                "safety": {"generated_code_only": false, "review_required": false},
+                "shards": [{
+                    "id": "fixture.declarations",
+                    "activation": [{}],
+                    "payload": {
+                        "kind": "declaration_facts",
+                        "types": [
+                            rust_type("alloc", "module"),
+                            rust_type("alloc.string", "module"),
+                            string_ty,
+                            rust_type("std", "module"),
+                            rust_type("std.string", "module"),
+                            rust_type("std.path", "module"),
+                            path_buf_ty
+                        ],
+                        "members": [],
+                        "relations": []
+                    }
+                }]
+            })
+        };
+
+        fn find_type_node<'s>(rust_source: &'s RustSource, source: &str, marker: &str) -> Node<'s> {
+            let offset = source.find(marker).expect("marker present");
+            let type_start = offset + marker.find(':').unwrap() + 2;
+            let type_end = offset + marker.len();
+            rust_source
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(type_start, type_end)
+                .expect("type node")
+        }
+        fn find_call_node<'s>(rust_source: &'s RustSource, source: &str, call: &str) -> Node<'s> {
+            let start = source.find(call).expect("call present");
+            rust_source
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(start, start + call.len())
+                .expect("call node")
+        }
+
+        // 1. Active stdlib pack with scoped `drop_review` on String and PathBuf:
+        //    written prelude String, written qualified String/PathBuf, TypeRef::Named,
+        //    TypeRef::Declared, and String::new() must ALL fail closed and record
+        //    `drop_review_scope_admission_pending`.
+        {
+            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+            let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+            let reviewed = serde_json::json!({
+                "drop_glue": "inert",
+                "drop_review": {
+                    "scope": {
+                        "kind": "cargo",
+                        "package": "std",
+                        "version": "1.0.0",
+                        "source_sha256": "a".repeat(64),
+                        "enabled_features": [],
+                        "target": "x86_64-unknown-linux-gnu",
+                        "cfgs": []
+                    },
+                    "review": {
+                        "source": "test-only scope fixture",
+                        "revision": "fixture-v1",
+                        "source_digests": ["a".repeat(64)]
+                    }
+                }
+            });
+            activate_model_pack(
+                &fixture,
+                build_std_pack("fixture.std-drop-review", Some(reviewed)),
+                "fixture.std-drop-review",
+                "std",
+            );
+            let analyzer = fixture.analyzer.analyzer();
+            let proof = RustTypeProof::new(analyzer).unwrap();
+            let rust_source = proof.source(&file).unwrap();
+            let overlay = analyzer.semantic_model_overlay_read().published().unwrap();
+            let string_sym = overlay
+                .symbols_named_in_family(
+                    "alloc.string.String",
+                    "rust",
+                    SemanticModelNamespace::TypeOrModule,
+                )
+                .unique()
+                .unwrap();
+            let path_buf_sym = overlay
+                .symbols_named_in_family(
+                    "std.path.PathBuf",
+                    "rust",
+                    SemanticModelNamespace::TypeOrModule,
+                )
+                .unique()
+                .unwrap();
+
+            for (label, node) in [
+                (
+                    "prelude String",
+                    find_type_node(&rust_source, &source, "prelude_str: String"),
+                ),
+                (
+                    "qualified std::string::String",
+                    find_type_node(&rust_source, &source, "qualified_str: std::string::String"),
+                ),
+                (
+                    "qualified std::path::PathBuf",
+                    find_type_node(&rust_source, &source, "path_buf: std::path::PathBuf"),
+                ),
+            ] {
+                let attempt = completed_proof(analyzer, None, || {
+                    Some(proof.type_class(&rust_source, node, PROOF_DEPTH))
+                });
+                assert!(
+                    matches!(
+                        attempt,
+                        RustProofAttempt::Incomplete {
+                            value: Some(RustValueClass::Unknown),
+                            reason: "drop_review_scope_admission_pending",
+                            ..
+                        }
+                    ),
+                    "{label} must honor scoped drop_review: {attempt:?}"
+                );
+            }
+
+            let string_new_call = find_call_node(&rust_source, &source, "String::new()");
+            let call_attempt = completed_proof(analyzer, None, || {
+                Some(proof.expression_class(&rust_source, string_new_call, PROOF_DEPTH))
+            });
+            assert!(
+                matches!(
+                    call_attempt,
+                    RustProofAttempt::Incomplete {
+                        value: Some(RustValueClass::Unknown),
+                        reason: "drop_review_scope_admission_pending",
+                        ..
+                    }
+                ),
+                "String::new() must honor scoped drop_review: {call_attempt:?}"
+            );
+
+            for (label, ty) in [
+                (
+                    "TypeRef::Named(alloc.string.String)",
+                    TypeRef::Named {
+                        name: "alloc.string.String".into(),
+                        arguments: Vec::new(),
+                        nullable: false,
+                    },
+                ),
+                (
+                    "TypeRef::Named(std.string.String)",
+                    TypeRef::Named {
+                        name: "std.string.String".into(),
+                        arguments: Vec::new(),
+                        nullable: false,
+                    },
+                ),
+                (
+                    "TypeRef::Named(std.path.PathBuf)",
+                    TypeRef::Named {
+                        name: "std.path.PathBuf".into(),
+                        arguments: Vec::new(),
+                        nullable: false,
+                    },
+                ),
+                (
+                    "TypeRef::Declared(String)",
+                    TypeRef::Declared {
+                        id: string_sym.id.clone(),
+                        arguments: Vec::new(),
+                        nullable: false,
+                    },
+                ),
+                (
+                    "TypeRef::Declared(PathBuf)",
+                    TypeRef::Declared {
+                        id: path_buf_sym.id.clone(),
+                        arguments: Vec::new(),
+                        nullable: false,
+                    },
+                ),
+            ] {
+                let attempt =
+                    completed_proof(analyzer, None, || proof.type_ref_class(&ty, PROOF_DEPTH));
+                assert!(
+                    matches!(
+                        attempt,
+                        RustProofAttempt::Incomplete {
+                            value: None,
+                            reason: "drop_review_scope_admission_pending",
+                            ..
+                        }
+                    ),
+                    "{label} must honor scoped drop_review: {attempt:?}"
+                );
+            }
+        }
+
+        // 2. Active stdlib pack with explicit `drop_effects` (`memory_or_refcount_release` +
+        //    scoped `drop_review`): all forms must fail closed to Unknown / None.
+        {
+            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+            let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+            let effects = serde_json::json!({
+                "drop_effects": {
+                    "kind": "memory_or_refcount_release",
+                    "payloads": [],
+                    "field_types": [],
+                    "internal_field_coverage": "reviewed_transitive",
+                    "allocator_assumption": "global_memory_release_only"
+                },
+                "drop_review": {
+                    "scope": {
+                        "kind": "cargo",
+                        "package": "std",
+                        "version": "1.0.0",
+                        "source_sha256": "b".repeat(64),
+                        "enabled_features": [],
+                        "target": "x86_64-unknown-linux-gnu",
+                        "cfgs": []
+                    },
+                    "review": {
+                        "source": "test-only drop_effects fixture",
+                        "revision": "fixture-v1",
+                        "source_digests": ["b".repeat(64)]
+                    }
+                }
+            });
+            activate_model_pack(
+                &fixture,
+                build_std_pack("fixture.std-drop-effects", Some(effects)),
+                "fixture.std-drop-effects",
+                "std",
+            );
+            let analyzer = fixture.analyzer.analyzer();
+            let proof = RustTypeProof::new(analyzer).unwrap();
+            let rust_source = proof.source(&file).unwrap();
+            assert_eq!(
+                proof.type_class(
+                    &rust_source,
+                    find_type_node(&rust_source, &source, "prelude_str: String"),
+                    PROOF_DEPTH
+                ),
+                RustValueClass::Unknown
+            );
+            assert_eq!(
+                proof.type_class(
+                    &rust_source,
+                    find_type_node(&rust_source, &source, "qualified_str: std::string::String"),
+                    PROOF_DEPTH
+                ),
+                RustValueClass::Unknown
+            );
+            assert_eq!(
+                proof.type_class(
+                    &rust_source,
+                    find_type_node(&rust_source, &source, "path_buf: std::path::PathBuf"),
+                    PROOF_DEPTH
+                ),
+                RustValueClass::Unknown
+            );
+            assert_eq!(
+                proof.type_ref_class(
+                    &TypeRef::Named {
+                        name: "std.string.String".into(),
+                        arguments: Vec::new(),
+                        nullable: false,
+                    },
+                    PROOF_DEPTH
+                ),
+                None
+            );
+            assert_eq!(
+                proof.type_ref_class(
+                    &TypeRef::Named {
+                        name: "std.path.PathBuf".into(),
+                        arguments: Vec::new(),
+                        nullable: false,
+                    },
+                    PROOF_DEPTH
+                ),
+                None
+            );
+        }
+
+        // 3. Verified clean absence (active stdlib pack without drop_review/drop_effects)
+        //    and NotSelected (packless analyzer) both classify String and PathBuf cleanly.
+        {
+            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+            let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+            let analyzer = fixture.analyzer.analyzer();
+            let proof = RustTypeProof::new(analyzer).unwrap();
+            let rust_source = proof.source(&file).unwrap();
+            assert_eq!(
+                proof.type_class(
+                    &rust_source,
+                    find_type_node(&rust_source, &source, "prelude_str: String"),
+                    PROOF_DEPTH
+                ),
+                RustValueClass::String,
+                "packless NotSelected analyzer still classifies prelude String"
+            );
+            assert_eq!(
+                proof.type_ref_class(
+                    &TypeRef::Named {
+                        name: "std.path.PathBuf".into(),
+                        arguments: Vec::new(),
+                        nullable: false,
+                    },
+                    PROOF_DEPTH
+                ),
+                Some(RustValueClass::Inert),
+                "packless NotSelected analyzer still classifies Named PathBuf"
+            );
+
+            activate_model_pack(
+                &fixture,
+                build_std_pack("fixture.std-clean", None),
+                "fixture.std-clean",
+                "std",
+            );
+            let proof = RustTypeProof::new(analyzer).unwrap();
+            let rust_source = proof.source(&file).unwrap();
+            assert_eq!(
+                proof.type_class(
+                    &rust_source,
+                    find_type_node(&rust_source, &source, "prelude_str: String"),
+                    PROOF_DEPTH
+                ),
+                RustValueClass::String
+            );
+            assert_eq!(
+                proof.type_class(
+                    &rust_source,
+                    find_type_node(&rust_source, &source, "qualified_str: std::string::String"),
+                    PROOF_DEPTH
+                ),
+                RustValueClass::String
+            );
+            assert_eq!(
+                proof.type_class(
+                    &rust_source,
+                    find_type_node(&rust_source, &source, "path_buf: std::path::PathBuf"),
+                    PROOF_DEPTH
+                ),
+                RustValueClass::Inert
+            );
+            assert_eq!(
+                proof.type_ref_class(
+                    &TypeRef::Named {
+                        name: "alloc.string.String".into(),
+                        arguments: Vec::new(),
+                        nullable: false,
+                    },
+                    PROOF_DEPTH
+                ),
+                Some(RustValueClass::String)
+            );
+        }
+
+        // 4. Separate `std.string.String` (clean) and `alloc.string.String` (scoped drop_review)
+        //    declarations: `TypeRef::Declared(std.string.String)` and written `std::string::String`
+        //    must BOTH inspect the sibling identity and fail closed.
+        {
+            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+            let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+            let mut alloc_string = rust_type("alloc.string.String", "struct");
+            alloc_string["value_semantics"] = serde_json::json!({
+                "drop_glue": "inert",
+                "drop_review": {
+                    "scope": {
+                        "kind": "cargo",
+                        "package": "alloc",
+                        "version": "1.0.0",
+                        "source_sha256": "c".repeat(64),
+                        "enabled_features": [],
+                        "target": "x86_64-unknown-linux-gnu",
+                        "cfgs": []
+                    },
+                    "review": {
+                        "source": "test-only split sibling review",
+                        "revision": "fixture-v1",
+                        "source_digests": ["c".repeat(64)]
+                    }
+                }
+            });
+            let std_string = rust_type("std.string.String", "struct");
+            let split_pack = serde_json::json!({
+                "schema_version": 31,
+                "pack_id": "fixture.std-split-string",
+                "version": "1.0.0",
+                "producer": {"name": "test", "version": "1.0.0"},
+                "language": "rust",
+                "ecosystem": "cargo",
+                "compatibility": {"toolchains": []},
+                "provenance": {"source": "test-only split String declarations"},
+                "license": "NOASSERTION",
+                "completeness": "complete",
+                "safety": {"generated_code_only": false, "review_required": false},
+                "shards": [{
+                    "id": "fixture.declarations",
+                    "activation": [{}],
+                    "payload": {
+                        "kind": "declaration_facts",
+                        "types": [
+                            rust_type("alloc", "module"),
+                            rust_type("alloc.string", "module"),
+                            alloc_string,
+                            rust_type("std", "module"),
+                            rust_type("std.string", "module"),
+                            std_string
+                        ],
+                        "members": [],
+                        "relations": []
+                    }
+                }]
+            });
+            activate_model_pack(&fixture, split_pack, "fixture.std-split-string", "std");
+            let analyzer = fixture.analyzer.analyzer();
+            let proof = RustTypeProof::new(analyzer).unwrap();
+            let rust_source = proof.source(&file).unwrap();
+            let overlay = analyzer.semantic_model_overlay_read().published().unwrap();
+            let std_sym = overlay
+                .symbols_named_in_family(
+                    "std.string.String",
+                    "rust",
+                    SemanticModelNamespace::TypeOrModule,
+                )
+                .unique()
+                .unwrap();
+
+            let declared_attempt = completed_proof(analyzer, None, || {
+                proof.type_ref_class(
+                    &TypeRef::Declared {
+                        id: std_sym.id.clone(),
+                        arguments: Vec::new(),
+                        nullable: false,
+                    },
+                    PROOF_DEPTH,
+                )
+            });
+            assert!(
+                matches!(
+                    declared_attempt,
+                    RustProofAttempt::Incomplete {
+                        value: None,
+                        reason: "drop_review_scope_admission_pending",
+                        ..
+                    }
+                ),
+                "TypeRef::Declared(std.string.String) must check sibling alloc.string.String drop_review: {declared_attempt:?}"
+            );
+
+            let written_attempt = completed_proof(analyzer, None, || {
+                Some(proof.type_class(
+                    &rust_source,
+                    find_type_node(&rust_source, &source, "qualified_str: std::string::String"),
+                    PROOF_DEPTH,
+                ))
+            });
+            assert!(
+                matches!(
+                    written_attempt,
+                    RustProofAttempt::Incomplete {
+                        value: Some(RustValueClass::Unknown),
+                        reason: "drop_review_scope_admission_pending",
+                        ..
+                    }
+                ),
+                "written std::string::String must check sibling alloc.string.String drop_review: {written_attempt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn intrinsic_std_owned_types_fail_closed_on_open_pending_and_missing_owning_record_reads() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
+            CatalogError, CatalogOptions, SemanticPackCatalog, SessionPackSource,
+            SessionPackSourceKind, statements,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::{
+            FamilyOpen, SemanticModelActivationEvidence, SemanticModelActivationRequest,
+            SemanticModelOverlayRead, SemanticModelRuntimeLimits, SemanticModelRuntimeOutcome,
+            acquire_active_semantic_models,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            CatalogCoordinate, CompilerOptions, SourceFormat, compile_source,
+        };
+        use brokk_bifrost_analysis::analyzer::store::model_catalog::{
+            CatalogParam, CatalogRowError, CatalogRowReader, OwnedCatalogRows, catalog_row_error,
+        };
+        use std::sync::Mutex;
+
+        #[derive(Clone, Copy)]
+        enum FaultMode {
+            None,
+            TypesByIdOnly,
+            AllQueries,
+        }
+
+        struct OwnerReadFault {
+            mode: Mutex<FaultMode>,
+        }
+
+        impl CatalogRowReader for OwnerReadFault {
+            fn row_error(&self, operation: &'static str, error: CatalogRowError) -> CatalogError {
+                catalog_row_error(operation, error)
+            }
+
+            fn owned_rows(
+                &self,
+                statement: &str,
+                _bindings: &[(&str, CatalogParam<'_>)],
+                _cancellation: &CancellationToken,
+            ) -> Result<OwnedCatalogRows, CatalogError> {
+                let fail = match *self.mode.lock().unwrap() {
+                    FaultMode::None => false,
+                    FaultMode::TypesByIdOnly => {
+                        statement.contains(statements::TYPES_BY_ID.trim_end().trim_end_matches(';'))
+                    }
+                    FaultMode::AllQueries => true,
+                };
+                if fail {
+                    return Err(CatalogError::FamilyOpen(FamilyOpen::jvm(
+                        "simulated open read",
+                    )));
+                }
+                Ok(OwnedCatalogRows {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                })
+            }
+        }
+
+        let source = Arc::<str>::from(
+            "fn run(prelude_str: String, qualified_str: std::string::String, path_buf: std::path::PathBuf) {\n\
+                 let _ = (prelude_str, qualified_str, path_buf);\n\
+             }\n",
+        );
+        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        let analyzer = fixture.analyzer.analyzer();
+
+        let mut string_ty = rust_type("alloc.string.String", "struct");
+        string_ty["aliases"] = serde_json::json!(["std.string.String"]);
+        let pack = serde_json::json!({
+            "schema_version": 31,
+            "pack_id": "fixture.std-row-backed",
+            "version": "1.0.0",
+            "producer": {"name": "test", "version": "1.0.0"},
+            "language": "rust",
+            "ecosystem": "cargo",
+            "compatibility": {"toolchains": []},
+            "provenance": {"source": "test-only row-backed std"},
+            "license": "NOASSERTION",
+            "completeness": "complete",
+            "safety": {"generated_code_only": false, "review_required": false},
+            "shards": [{
+                "id": "fixture.declarations",
+                "activation": [{"package": {"name": "app"}}],
+                "payload": {
+                    "kind": "declaration_facts",
+                    "types": [
+                        rust_type("alloc", "module"),
+                        rust_type("alloc.string", "module"),
+                        string_ty,
+                        rust_type("std", "module"),
+                        rust_type("std.string", "module"),
+                        rust_type("std.path", "module"),
+                        rust_type("std.path.PathBuf", "struct")
+                    ],
+                    "members": [],
+                    "relations": []
+                }
+            }]
+        });
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let compiled = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&pack).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        catalog
+            .register_compiled_pack(
+                &compiled,
+                &SessionPackSource {
+                    kind: SessionPackSourceKind::EphemeralWorkspace,
+                    source_id: "test-only row-backed std".into(),
+                },
+            )
+            .unwrap();
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation:
+                brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
+            bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            approximate_standard_libraries: Vec::new(),
+            evidence: vec![SemanticModelActivationEvidence {
+                language: "rust".into(),
+                ecosystem: "cargo".into(),
+                package: Some(CatalogCoordinate {
+                    name: "app".into(),
+                    version: Some(semver::Version::new(0, 1, 0)),
+                }),
+                module: None,
+                toolchain: None,
+                target: None,
+                configuration: None,
+                production_input_digest: None,
+                verified_raw_artifacts: Vec::new(),
+            }],
+            controls: Vec::new(),
+            limits: SemanticModelRuntimeLimits::default(),
+        };
+        let SemanticModelRuntimeOutcome::Ready { snapshot, .. } = acquire_active_semantic_models(
+            analyzer,
+            &catalog,
+            None,
+            &request,
+            &CancellationToken::new(),
+        ) else {
+            panic!("row-backed std declaration pack must activate");
+        };
+        assert!(
+            snapshot
+                .active_models()
+                .shards()
+                .iter()
+                .any(|shard| shard.decoded.is_none()),
+            "fault test must exercise row-backed owner_declaration reads"
+        );
+
+        let fault = Arc::new(OwnerReadFault {
+            mode: Mutex::new(FaultMode::TypesByIdOnly),
+        });
+        let faulted_snapshot = snapshot.test_with_question_reader(fault.clone());
+
+        let proof = RustTypeProof::new(analyzer).unwrap();
+        let rust_source = proof.source(&file).unwrap();
+        let find_type_node = |marker: &str| {
+            let offset = source.find(marker).expect("marker present");
+            let type_start = offset + marker.find(':').unwrap() + 2;
+            let type_end = offset + marker.len();
+            rust_source
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(type_start, type_end)
+                .expect("type node")
+        };
+        let prelude_node = find_type_node("prelude_str: String");
+        let qualified_node = find_type_node("qualified_str: std::string::String");
+        let path_buf_node = find_type_node("path_buf: std::path::PathBuf");
+
+        let clean_overlay = analyzer.semantic_model_overlay_read().published().unwrap();
+        let string_sym = clean_overlay
+            .symbols_named_in_family(
+                "alloc.string.String",
+                "rust",
+                SemanticModelNamespace::TypeOrModule,
+            )
+            .unique()
+            .unwrap();
+        let path_buf_sym = clean_overlay
+            .symbols_named_in_family(
+                "std.path.PathBuf",
+                "rust",
+                SemanticModelNamespace::TypeOrModule,
+            )
+            .unique()
+            .unwrap();
+
+        // 1. Open `owner_declaration` read (TYPES_BY_ID fails while symbols_named succeeds):
+        //    NONE of the forms may treat `owner_declaration(...) == None` as verified absence.
+        {
+            let _scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+                analyzer,
+                Some(Arc::clone(&faulted_snapshot)),
+            );
+            let direct = completed_proof(analyzer, None, || {
+                proof.intrinsic_std_owned_value_class(&string_sym)
+            });
+            assert!(
+                matches!(direct, RustProofAttempt::Incomplete { value: None, .. }),
+                "open owner_declaration must fail closed for String symbol: {direct:?}"
+            );
+            assert_eq!(
+                proof.type_class(&rust_source, prelude_node, PROOF_DEPTH),
+                RustValueClass::Unknown,
+                "written prelude String must fail closed when owner_declaration is open"
+            );
+            assert_eq!(
+                proof.type_class(&rust_source, qualified_node, PROOF_DEPTH),
+                RustValueClass::Unknown,
+                "written qualified String must fail closed when owner_declaration is open"
+            );
+            assert_eq!(
+                proof.type_class(&rust_source, path_buf_node, PROOF_DEPTH),
+                RustValueClass::Unknown,
+                "written qualified PathBuf must fail closed when owner_declaration is open"
+            );
+            assert_eq!(
+                proof.type_ref_class(
+                    &TypeRef::Named {
+                        name: "alloc.string.String".into(),
+                        arguments: Vec::new(),
+                        nullable: false,
+                    },
+                    PROOF_DEPTH
+                ),
+                None,
+                "TypeRef::Named(String) must fail closed when owner_declaration is open"
+            );
+            assert_eq!(
+                proof.type_ref_class(
+                    &TypeRef::Declared {
+                        id: path_buf_sym.id.clone(),
+                        arguments: Vec::new(),
+                        nullable: false,
+                    },
+                    PROOF_DEPTH
+                ),
+                None,
+                "TypeRef::Declared(PathBuf) must fail closed when owner_declaration is open"
+            );
+        }
+
+        // 2. Open overlay lookup (`symbols_named_in_family` itself returns Open):
+        *fault.mode.lock().unwrap() = FaultMode::AllQueries;
+        {
+            let _scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+                analyzer,
+                Some(Arc::clone(&faulted_snapshot)),
+            );
+            assert_eq!(
+                proof.type_class(&rust_source, prelude_node, PROOF_DEPTH),
+                RustValueClass::Unknown,
+                "written prelude String must fail closed on open overlay lookup"
+            );
+            assert_eq!(
+                proof.type_ref_class(
+                    &TypeRef::Named {
+                        name: "std.path.PathBuf".into(),
+                        arguments: Vec::new(),
+                        nullable: false,
+                    },
+                    PROOF_DEPTH
+                ),
+                None,
+                "TypeRef::Named(PathBuf) must fail closed on open overlay lookup"
+            );
+        }
+
+        // 3. Pending overlay read (`SemanticModelOverlayRead::Pending`):
+        {
+            let _scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(analyzer, None);
+            assert!(
+                matches!(
+                    analyzer.semantic_model_overlay_read(),
+                    SemanticModelOverlayRead::Pending(_)
+                ),
+                "test must exercise SemanticModelOverlayRead::Pending"
+            );
+            assert_eq!(
+                proof.type_class(&rust_source, prelude_node, PROOF_DEPTH),
+                RustValueClass::Unknown,
+                "written prelude String must fail closed on Pending overlay read"
+            );
+            assert_eq!(
+                proof.type_ref_class(
+                    &TypeRef::Named {
+                        name: "alloc.string.String".into(),
+                        arguments: Vec::new(),
+                        nullable: false,
+                    },
+                    PROOF_DEPTH
+                ),
+                None,
+                "TypeRef::Named(String) must fail closed on Pending overlay read"
+            );
+        }
+
+        // 4. Missing owning record (mismatched pack_digest) and ambiguous provenance:
+        {
+            let mut missing_owner = (*string_sym).clone();
+            missing_owner.provenance.pack_digest = "0".repeat(64);
+            assert_eq!(
+                proof.intrinsic_std_owned_value_class(&missing_owner),
+                None,
+                "missing owning declaration record must fail closed"
+            );
+
+            let mut ambiguous = (*string_sym).clone();
+            ambiguous.provenance.ambiguous = true;
+            assert_eq!(
+                proof.intrinsic_std_owned_value_class(&ambiguous),
+                None,
+                "ambiguous symbol provenance must fail closed"
+            );
+        }
+
+        // 5. Recovery: closed read returns clean classifications with complete proofs.
+        *fault.mode.lock().unwrap() = FaultMode::None;
+        {
+            let _scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+                analyzer,
+                Some(Arc::clone(&faulted_snapshot)),
+            );
+            let recovered_string = completed_proof(analyzer, None, || {
+                Some(proof.type_class(&rust_source, prelude_node, PROOF_DEPTH))
+            });
+            assert!(
+                matches!(
+                    recovered_string,
+                    RustProofAttempt::Complete(Some(RustValueClass::String))
+                ),
+                "recovered prelude String must complete cleanly: {recovered_string:?}"
+            );
+            let recovered_path_buf = completed_proof(analyzer, None, || {
+                Some(proof.type_class(&rust_source, path_buf_node, PROOF_DEPTH))
+            });
+            assert!(
+                matches!(
+                    recovered_path_buf,
+                    RustProofAttempt::Complete(Some(RustValueClass::Inert))
+                ),
+                "recovered PathBuf must complete cleanly: {recovered_path_buf:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn singleton_std_path_buf_declared_fails_closed_on_canonical_conflict_open_and_constructor_returns()
+     {
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
+            CatalogOptions, SemanticPackCatalog, SessionPackSource, SessionPackSourceKind,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::{
+            SemanticModelActivationEvidence, SemanticModelActivationRequest,
+            SemanticModelRuntimeLimits, SemanticModelRuntimeOutcome,
+            acquire_active_semantic_models,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            CatalogCoordinate, CompilerOptions, SourceFormat, compile_source,
+        };
+
+        let source = Arc::<str>::from(
+            "use std::path::Path;\nfn run(value: &str) {\n    let _ = Path::new(\"/srv\").join(value);\n}\n",
+        );
+
+        let build_path_join_pack =
+            |pack_id: &str,
+             path_buf_types: Vec<serde_json::Value>,
+             join_return: serde_json::Value,
+             activation: serde_json::Value| {
+                let mut types = vec![
+                    rust_type("std", "module"),
+                    rust_type("std.path", "module"),
+                    rust_type("std.path.Path", "struct"),
+                ];
+                types.extend(path_buf_types);
+                let path_new = rust_path_constructor();
+                let mut path_join = rust_path_method();
+                path_join["signature"]["returns"] = join_return;
+                serde_json::json!({
+                    "schema_version": 31,
+                    "pack_id": pack_id,
+                    "version": "1.0.0",
+                    "producer": {"name": "test", "version": "1.0.0"},
+                    "language": "rust",
+                    "ecosystem": "cargo",
+                    "compatibility": {"toolchains": []},
+                    "provenance": {"source": "test-only singleton PathBuf provenance"},
+                    "license": "NOASSERTION",
+                    "completeness": "complete",
+                    "safety": {"generated_code_only": false, "review_required": false},
+                    "shards": [{
+                        "id": "fixture.declarations",
+                        "activation": [activation],
+                        "payload": {
+                            "kind": "declaration_facts",
+                            "types": types,
+                            "members": [path_new, path_join],
+                            "relations": []
+                        }
+                    }]
+                })
+            };
+
+        fn find_join_call<'s>(rust_source: &'s RustSource, source: &str) -> Node<'s> {
+            let start = source.find("Path::new(\"/srv\").join(value)").unwrap();
+            let end = start + "Path::new(\"/srv\").join(value)".len();
+            rust_source
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(start, end)
+                .unwrap()
+        }
+
+        // (a) Singleton canonical-name Conflict: two `std.path.PathBuf` declarations
+        //     with different stable IDs (one clean, one carrying scoped `drop_review`).
+        //     Even though the clean ID is `Unique` via `symbols_with_id_in_family`,
+        //     `TypeRef::Declared(clean_id)` AND a modeled `Path::join` returning it
+        //     must BOTH fail closed.
+        {
+            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+            let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+            let mut clean_pb = rust_type("std.path.PathBuf", "struct");
+            clean_pb["id"] = serde_json::json!("type.fixture.std-path-path-buf-clean");
+            let mut reviewed_pb = rust_type("std.path.PathBuf", "struct");
+            reviewed_pb["id"] = serde_json::json!("type.fixture.std-path-path-buf-reviewed");
+            reviewed_pb["value_semantics"] = serde_json::json!({
+                "drop_glue": "inert",
+                "drop_review": {
+                    "scope": {
+                        "kind": "cargo",
+                        "package": "std",
+                        "version": "1.0.0",
+                        "source_sha256": "d".repeat(64),
+                        "enabled_features": [],
+                        "target": "x86_64-unknown-linux-gnu",
+                        "cfgs": []
+                    },
+                    "review": {
+                        "source": "test-only PathBuf conflict fixture",
+                        "revision": "fixture-v1",
+                        "source_digests": ["d".repeat(64)]
+                    }
+                }
+            });
+            let pack = build_path_join_pack(
+                "fixture.pathbuf-conflict",
+                vec![clean_pb, reviewed_pb],
+                serde_json::json!({"kind": "declared", "id": "type.fixture.std-path-path-buf-clean"}),
+                serde_json::json!({}),
+            );
+            activate_model_pack(&fixture, pack, "fixture.pathbuf-conflict", "std");
+            let analyzer = fixture.analyzer.analyzer();
+            let overlay = analyzer.semantic_model_overlay_read().published().unwrap();
+            let clean_sym = overlay
+                .symbols_with_id_in_family("type.fixture.std-path-path-buf-clean", "rust")
+                .unique()
+                .expect("clean PathBuf ID must remain Unique");
+            assert_eq!(clean_sym.qualified_name, "std.path.PathBuf");
+
+            let proof = RustTypeProof::new(analyzer).unwrap();
+            let rust_source = proof.source(&file).unwrap();
+            assert_eq!(
+                proof.type_ref_class(
+                    &TypeRef::Declared {
+                        id: clean_sym.id.clone(),
+                        arguments: Vec::new(),
+                        nullable: false,
+                    },
+                    PROOF_DEPTH,
+                ),
+                None,
+                "singleton PathBuf TypeRef::Declared must fail closed on canonical-name Conflict"
+            );
+            assert_eq!(
+                proof.expression_class(
+                    &rust_source,
+                    find_join_call(&rust_source, &source),
+                    PROOF_DEPTH
+                ),
+                RustValueClass::Unknown,
+                "modeled Path::new().join() returning clean PathBuf ID must fail closed under canonical-name Conflict"
+            );
+        }
+
+        // (b) Canonical-name Open while ID + owner reads stay closed:
+        //     `owner_declaration` reads `active_models` directly (closed) while
+        //     `overlay.symbols_named_in_family` checks the active query cancellation
+        //     in `RowCompositionReads::raw_rows` and returns `Open`. Proves removing
+        //     the singleton early return makes `intrinsic_std_owned_value_class`
+        //     fail closed for `std.path.PathBuf` when the canonical-name lookup is Open.
+        {
+            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+            let analyzer = fixture.analyzer.analyzer();
+            let pb_ty = rust_type("std.path.PathBuf", "struct");
+            let pb_id = pb_ty["id"].as_str().unwrap().to_owned();
+            let pack = build_path_join_pack(
+                "fixture.pathbuf-name-open",
+                vec![pb_ty],
+                serde_json::json!({"kind": "declared", "id": pb_id}),
+                serde_json::json!({"package": {"name": "app"}}),
+            );
+            let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+            let compiled = compile_source(
+                SourceFormat::Json,
+                &serde_json::to_vec(&pack).unwrap(),
+                &CompilerOptions::default(),
+            )
+            .unwrap();
+            catalog
+                .register_compiled_pack(
+                    &compiled,
+                    &SessionPackSource {
+                        kind: SessionPackSourceKind::EphemeralWorkspace,
+                        source_id: "test-only name-open PathBuf".into(),
+                    },
+                )
+                .unwrap();
+            let request = SemanticModelActivationRequest {
+                release_selection: Default::default(),
+                host_activation:
+                    brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
+                bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+                approximate_standard_libraries: Vec::new(),
+                evidence: vec![SemanticModelActivationEvidence {
+                    language: "rust".into(),
+                    ecosystem: "cargo".into(),
+                    package: Some(CatalogCoordinate {
+                        name: "app".into(),
+                        version: Some(semver::Version::new(0, 1, 0)),
+                    }),
+                    module: None,
+                    toolchain: None,
+                    target: None,
+                    configuration: None,
+                    production_input_digest: None,
+                    verified_raw_artifacts: Vec::new(),
+                }],
+                controls: Vec::new(),
+                limits: SemanticModelRuntimeLimits::default(),
+            };
+            let SemanticModelRuntimeOutcome::Ready { snapshot, .. } =
+                acquire_active_semantic_models(
+                    analyzer,
+                    &catalog,
+                    None,
+                    &request,
+                    &CancellationToken::new(),
+                )
+            else {
+                panic!("row-backed PathBuf pack must activate");
+            };
+            assert!(
+                snapshot
+                    .active_models()
+                    .shards()
+                    .iter()
+                    .any(|shard| shard.decoded.is_none()),
+                "canonical-name Open test must exercise a row-backed overlay"
+            );
+            let overlay = analyzer.semantic_model_overlay_read().published().unwrap();
+            let pb_sym = overlay
+                .symbols_with_id_in_family(&pb_id, "rust")
+                .unique()
+                .expect("PathBuf ID lookup must be closed and Unique");
+            let proof = RustTypeProof::new(analyzer).unwrap();
+
+            // Fresh row-backed overlay without warm name cache, under a cancelled
+            // query scope: `owner_declaration` (closed) succeeds, while
+            // `symbols_named_in_family` returns `Open`.
+            let fresh_overlay = Arc::new(
+                SemanticModelOverlay::build(
+                    analyzer,
+                    snapshot.active_models(),
+                    &CancellationToken::new(),
+                    u64::MAX,
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+                )
+                .expect("build fresh row-backed overlay"),
+            );
+            let cancelled = CancellationToken::default();
+            cancelled.cancel();
+            {
+                let _overlay_scope = AnalyzerQueryScope::with_semantic_model_overlay(
+                    analyzer,
+                    Some(Arc::clone(&fresh_overlay)),
+                );
+                let _cancel_scope = AnalyzerQueryScope::with_cancellation(analyzer, &cancelled);
+                assert_eq!(
+                    proof.intrinsic_std_owned_symbol_is_clean(&pb_sym),
+                    Some(RustValueClass::Inert),
+                    "owner_declaration read for pb_sym must remain closed in this setup"
+                );
+                assert!(
+                    matches!(
+                        fresh_overlay
+                            .symbols_named_in_family(
+                                "std.path.PathBuf",
+                                "rust",
+                                SemanticModelNamespace::TypeOrModule,
+                            )
+                            .disposition,
+                        brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlayDisposition::Open(_)
+                    ),
+                    "canonical-name lookup must be Open under cancelled row read"
+                );
+                let attempt = completed_proof(analyzer, None, || {
+                    proof.intrinsic_std_owned_value_class(&pb_sym)
+                });
+                assert!(
+                    matches!(attempt, RustProofAttempt::Incomplete { value: None, .. }),
+                    "singleton PathBuf intrinsic_std_owned_value_class must fail closed when canonical-name lookup is Open: {attempt:?}"
+                );
+            }
+
+            // Recovery once uncancelled:
+            let recovered = completed_proof(analyzer, None, || {
+                proof.intrinsic_std_owned_value_class(&pb_sym)
+            });
+            assert!(
+                matches!(
+                    recovered,
+                    RustProofAttempt::Complete(Some(RustValueClass::Inert))
+                ),
+                "recovered PathBuf must complete cleanly: {recovered:?}"
+            );
+        }
+
+        // (c) Modeled Path::new().join() constructor/method return with scoped `drop_review`
+        //     on `std.path.PathBuf` must fail closed and record `drop_review_scope_admission_pending`.
+        {
+            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+            let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+            let mut reviewed_pb = rust_type("std.path.PathBuf", "struct");
+            reviewed_pb["value_semantics"] = serde_json::json!({
+                "drop_glue": "inert",
+                "drop_review": {
+                    "scope": {
+                        "kind": "cargo",
+                        "package": "std",
+                        "version": "1.0.0",
+                        "source_sha256": "e".repeat(64),
+                        "enabled_features": [],
+                        "target": "x86_64-unknown-linux-gnu",
+                        "cfgs": []
+                    },
+                    "review": {
+                        "source": "test-only Path::join drop_review",
+                        "revision": "fixture-v1",
+                        "source_digests": ["e".repeat(64)]
+                    }
+                }
+            });
+            let pack = build_path_join_pack(
+                "fixture.pathbuf-join-review",
+                vec![reviewed_pb],
+                serde_json::json!({"kind": "named", "name": "std.path.PathBuf"}),
+                serde_json::json!({}),
+            );
+            activate_model_pack(&fixture, pack, "fixture.pathbuf-join-review", "std");
+            let analyzer = fixture.analyzer.analyzer();
+            let proof = RustTypeProof::new(analyzer).unwrap();
+            let rust_source = proof.source(&file).unwrap();
+            let attempt = completed_proof(analyzer, None, || {
+                Some(proof.expression_class(
+                    &rust_source,
+                    find_join_call(&rust_source, &source),
+                    PROOF_DEPTH,
+                ))
+            });
+            assert!(
+                matches!(
+                    attempt,
+                    RustProofAttempt::Incomplete {
+                        value: Some(RustValueClass::Unknown),
+                        reason: "drop_review_scope_admission_pending",
+                        ..
+                    }
+                ),
+                "Path::new().join() returning PathBuf under drop_review must fail closed: {attempt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tuple_field_substitution_bounds_geometric_defaults_and_preserves_typed_stops() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::catalog::{
+            CatalogError, CatalogOptions, SemanticPackCatalog, SessionPackSource,
+            SessionPackSourceKind,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::runtime::{
+            FamilyOpen, SemanticModelActivationEvidence, SemanticModelActivationRequest,
+            SemanticModelRuntimeLimits, SemanticModelRuntimeOutcome,
+            acquire_active_semantic_models,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            CatalogCoordinate, CompilerOptions, SourceFormat, compile_source,
+        };
+        use brokk_bifrost_analysis::analyzer::store::model_catalog::{
+            CatalogParam, CatalogRowError, CatalogRowReader, OwnedCatalogRows, catalog_row_error,
+        };
+
+        let source = Arc::<str>::from(
+            "fn blowup(holder::Blowup(x): holder::Blowup<u8>) { let _ = x; }\n\
+             fn simple(holder::Query(y): holder::Query<u8>) { let _ = y; }\n",
+        );
+
+        let mut type_params = vec!["T0".to_owned()];
+        let mut type_param_kinds = vec!["type".to_owned()];
+        let mut defaults: Vec<serde_json::Value> = vec![serde_json::Value::Null];
+        for i in 1..=20 {
+            let prev = format!("T{}", i - 1);
+            type_params.push(format!("T{i}"));
+            type_param_kinds.push("type".to_owned());
+            defaults.push(serde_json::json!({
+                "kind": "type",
+                "type": {
+                    "kind": "tuple",
+                    "elements": [
+                        {"kind": "type_parameter", "name": prev},
+                        {"kind": "type_parameter", "name": prev}
+                    ]
+                }
+            }));
+        }
+        let mut blowup = rust_type("holder.Blowup", "struct");
+        blowup["type_parameters"] = serde_json::json!(&type_params);
+        blowup["type_parameter_kinds"] = serde_json::json!(type_param_kinds);
+        blowup["type_parameter_defaults"] = serde_json::json!(defaults);
+        let blowup_id = blowup["id"].as_str().unwrap().to_owned();
+        blowup["tuple_fields"] = serde_json::json!({
+            "arity": 1,
+            "fields": [{"kind": "public", "ordinal": 0, "id": "member.fixture.holder-blowup-0", "type": {"kind": "type_parameter", "name": "T20"}}]
+        });
+        let mut query = rust_type("holder.Query", "struct");
+        let query_id = query["id"].as_str().unwrap().to_owned();
+        query["type_parameters"] = serde_json::json!(["T"]);
+        query["type_parameter_kinds"] = serde_json::json!(["type"]);
+        query["tuple_fields"] = serde_json::json!({
+            "arity": 1,
+            "fields": [{"kind": "public", "ordinal": 0, "id": "member.fixture.holder-query-0", "type": {"kind": "type_parameter", "name": "T"}}]
+        });
+
+        let pack = serde_json::json!({
+            "schema_version": 45,
+            "pack_id": "fixture.geometric-defaults",
+            "version": "1.0.0",
+            "producer": {"name": "test", "version": "1.0.0"},
+            "language": "rust",
+            "ecosystem": "cargo",
+            "compatibility": {"toolchains": []},
+            "provenance": {"source": "test-only geometric default bounds"},
+            "license": "NOASSERTION",
+            "completeness": "complete",
+            "safety": {"generated_code_only": false, "review_required": false},
+            "shards": [{
+                "id": "fixture.declarations",
+                "activation": [{"package": {"name": "app"}}],
+                "payload": {
+                    "kind": "declaration_facts",
+                    "types": [
+                        rust_type("holder", "module"),
+                        blowup,
+                        query
+                    ],
+                    "members": [
+                        {
+                            "id": "member.fixture.holder-blowup-0",
+                            "owner": blowup_id,
+                            "name": "0",
+                            "member_kind": "field",
+                            "visibility": "public",
+                            "locator": {"kind": "artifact", "path": "holder.json", "symbol": "holder.Blowup.0"}
+                        },
+                        {
+                            "id": "member.fixture.holder-query-0",
+                            "owner": query_id,
+                            "name": "0",
+                            "member_kind": "field",
+                            "visibility": "public",
+                            "locator": {"kind": "artifact", "path": "holder.json", "symbol": "holder.Query.0"}
+                        }
+                    ],
+                    "relations": []
+                }
+            }]
+        });
+
+        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", &source)]);
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        let analyzer = fixture.analyzer.analyzer();
+
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let compiled = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&pack).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        catalog
+            .register_compiled_pack(
+                &compiled,
+                &SessionPackSource {
+                    kind: SessionPackSourceKind::EphemeralWorkspace,
+                    source_id: "test-only geometric defaults".into(),
+                },
+            )
+            .unwrap();
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation:
+                brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
+            bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            approximate_standard_libraries: Vec::new(),
+            evidence: vec![SemanticModelActivationEvidence {
+                language: "rust".into(),
+                ecosystem: "cargo".into(),
+                package: Some(CatalogCoordinate {
+                    name: "app".into(),
+                    version: Some(semver::Version::new(0, 1, 0)),
+                }),
+                module: None,
+                toolchain: None,
+                target: None,
+                configuration: None,
+                production_input_digest: None,
+                verified_raw_artifacts: Vec::new(),
+            }],
+            controls: Vec::new(),
+            limits: SemanticModelRuntimeLimits::default(),
+        };
+        let SemanticModelRuntimeOutcome::Ready { snapshot, .. } = acquire_active_semantic_models(
+            analyzer,
+            &catalog,
+            None,
+            &request,
+            &CancellationToken::new(),
+        ) else {
+            panic!("geometric default pack must activate");
+        };
+
+        let blowup_decl_start = source
+            .find("holder::Blowup(x): holder::Blowup<u8>")
+            .unwrap();
+        let blowup_decl_end = blowup_decl_start + "holder::Blowup(x): holder::Blowup<u8>".len();
+        let blowup_binder_start = blowup_decl_start + "holder::Blowup(".len();
+
+        let query_decl_start = source.find("holder::Query(y): holder::Query<u8>").unwrap();
+        let query_decl_end = query_decl_start + "holder::Query(y): holder::Query<u8>".len();
+        let query_binder_start = query_decl_start + "holder::Query(".len();
+
+        let proof = RustTypeProof::new(analyzer).unwrap();
+
+        // 1. Geometric defaults T0..T20 stop early BEFORE cloning > 2M nodes and return FixedLimit.
+        assert_eq!(
+            proof.destructured_tuple_parameter_field_type_at_ranges(
+                &file,
+                blowup_decl_start..blowup_decl_end,
+                blowup_binder_start..blowup_binder_start + 1,
+            ),
+            TupleFieldTypeResolution::FixedLimit,
+            "geometric default chain must stop early with typed FixedLimit"
+        );
+
+        // 2. Simple Query<u8> resolves cleanly to core.primitive.u8.
+        assert_eq!(
+            proof.destructured_tuple_parameter_field_type_at_ranges(
+                &file,
+                query_decl_start..query_decl_end,
+                query_binder_start..query_binder_start + 1,
+            ),
+            TupleFieldTypeResolution::Resolved(TypeRef::Named {
+                name: "core.primitive.u8".into(),
+                arguments: Vec::new(),
+                nullable: false,
+            })
+        );
+
+        // 3. Cancelled token returns typed Cancelled.
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        assert_eq!(
+            RustTypeProof::new(analyzer)
+                .unwrap()
+                .with_cancellation(&cancelled)
+                .destructured_tuple_parameter_field_type_at_ranges(
+                    &file,
+                    query_decl_start..query_decl_end,
+                    query_binder_start..query_binder_start + 1,
+                ),
+            TupleFieldTypeResolution::Cancelled
+        );
+
+        // 4. Soft-deadline-expired token returns typed BudgetExhausted.
+        let expired = CancellationToken::default().with_soft_deadline(std::time::Instant::now());
+        assert_eq!(
+            RustTypeProof::new(analyzer)
+                .unwrap()
+                .with_cancellation(&expired)
+                .destructured_tuple_parameter_field_type_at_ranges(
+                    &file,
+                    query_decl_start..query_decl_end,
+                    query_binder_start..query_binder_start + 1,
+                ),
+            TupleFieldTypeResolution::BudgetExhausted
+        );
+
+        // 5. Row-backed FamilyOpen operational stop during lookup returns typed BudgetExhausted.
+        struct AlwaysOpen;
+        impl CatalogRowReader for AlwaysOpen {
+            fn row_error(&self, operation: &'static str, error: CatalogRowError) -> CatalogError {
+                catalog_row_error(operation, error)
+            }
+
+            fn owned_rows(
+                &self,
+                _statement: &str,
+                _bindings: &[(&str, CatalogParam<'_>)],
+                _cancellation: &CancellationToken,
+            ) -> Result<OwnedCatalogRows, CatalogError> {
+                Err(CatalogError::FamilyOpen(FamilyOpen::jvm(
+                    "simulated operational stop",
+                )))
+            }
+        }
+        let faulted = snapshot.test_with_question_reader(Arc::new(AlwaysOpen));
+        let _scope =
+            AnalyzerQueryScope::with_active_semantic_model_snapshot(analyzer, Some(faulted));
+        assert_eq!(
+            proof.destructured_tuple_parameter_field_type_at_ranges(
+                &file,
+                query_decl_start..query_decl_end,
+                query_binder_start..query_binder_start + 1,
+            ),
+            TupleFieldTypeResolution::BudgetExhausted,
+            "captured operational stop must propagate as typed BudgetExhausted, not ContentUnknown"
+        );
+
+        // 6. Missing/unavailable source file during `self.source(file)` preserves
+        //    its operational Provider stop (`BudgetExhausted`), never flattening to ContentUnknown.
+        let missing_file = ProjectFile::new(fixture.project_root(), "nonexistent.rs");
+        let missing_attempt = completed_proof(analyzer, None, || {
+            Some(proof.destructured_tuple_parameter_field_type_at_ranges(&missing_file, 0..1, 0..1))
+        });
+        assert!(
+            matches!(
+                missing_attempt,
+                RustProofAttempt::Incomplete {
+                    reason: "source_unavailable",
+                    cause: Some(DerivationExecutionCause::Provider),
+                    value: Some(TupleFieldTypeResolution::BudgetExhausted),
+                }
+            ),
+            "unavailable source during tuple-field resolution must propagate typed Provider stop: {missing_attempt:?}"
+        );
+    }
+
+    #[test]
+    fn destructured_tuple_field_rejects_mismatched_pack_provenance_sharing_declaration_id() {
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            CatalogCoordinate, CatalogOptions, CompilerOptions, SemanticModelActivationEvidence,
+            SemanticModelActivationRequest, SemanticModelRuntimeLimits,
+            SemanticModelRuntimeOutcome, SemanticPackCatalog, SessionPackSource,
+            SessionPackSourceKind, SourceFormat, acquire_active_semantic_models, compile_source,
+        };
+
+        let make_pack = |pack_id: &str, module: &str| {
+            serde_json::json!({
+                "schema_version": 30,
+                "pack_id": pack_id,
+                "version": "1.0.0",
+                "producer": {"name": "test", "version": "1.0.0"},
+                "language": "rust",
+                "ecosystem": "cargo",
+                "compatibility": {"toolchains": []},
+                "provenance": {"source": format!("test-only pack provenance {pack_id}")},
+                "license": "NOASSERTION",
+                "completeness": "complete",
+                "safety": {"generated_code_only": false, "review_required": false},
+                "shards": [{
+                    "id": "fixture.declarations",
+                    "activation": [{"package": {"name": "app"}}],
+                    "payload": {
+                        "kind": "declaration_facts",
+                        "types": [
+                            {
+                                "id": format!("type.{module}.module"),
+                                "name": module,
+                                "type_kind": "module",
+                                "visibility": "public",
+                                "locator": {"kind": "artifact", "path": format!("{module}.json"), "symbol": module}
+                            },
+                            {
+                                "id": "type.shared.query",
+                                "name": format!("{module}.Query"),
+                                "type_kind": "struct",
+                                "visibility": "public",
+                                "type_parameters": ["T"],
+                                "tuple_fields": {
+                                    "arity": 1,
+                                    "fields": [{
+                                        "kind": "public",
+                                        "ordinal": 0,
+                                        "id": "member.shared.query-0",
+                                        "type": {"kind": "type_parameter", "name": "T"}
+                                    }]
+                                },
+                                "locator": {"kind": "artifact", "path": format!("{module}.json"), "symbol": format!("{module}.Query")}
+                            }
+                        ],
+                        "members": [{
+                            "id": "member.shared.query-0",
+                            "owner": "type.shared.query",
+                            "name": "0",
+                            "member_kind": "field",
+                            "visibility": "public",
+                            "locator": {"kind": "artifact", "path": format!("{module}.json"), "symbol": format!("{module}.Query.0")}
+                        }],
+                        "relations": []
+                    }
+                }]
+            })
+        };
+
+        // 1. Direct pack_digest guard inside `substitute_tuple_field_from_formal`:
+        //    with one clean active pack defining `holder_a.Query<T>(T)`, matching
+        //    provenance resolves `u8`, while a constructor symbol carrying the same
+        //    declaration ID from a different `pack_digest` fails closed with
+        //    `ContentUnknown`.
+        let single_source = "fn matched(holder_a::Query(y): holder_a::Query<u8>) {}\n";
+        let single_fixture =
+            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", single_source)]);
+        let single_file = ProjectFile::new(single_fixture.project_root(), "lib.rs");
+        let single_analyzer = single_fixture.analyzer.analyzer();
+        let single_catalog =
+            SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let compiled_a = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&make_pack("test.pack.a", "holder_a")).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        single_catalog
+            .register_compiled_pack(
+                &compiled_a,
+                &SessionPackSource {
+                    kind: SessionPackSourceKind::EphemeralWorkspace,
+                    source_id: "test.pack.a".into(),
+                },
+            )
+            .unwrap();
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation:
+                brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
+            bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            approximate_standard_libraries: Vec::new(),
+            evidence: vec![SemanticModelActivationEvidence {
+                language: "rust".into(),
+                ecosystem: "cargo".into(),
+                package: Some(CatalogCoordinate {
+                    name: "app".into(),
+                    version: Some(semver::Version::new(0, 1, 0)),
+                }),
+                module: None,
+                toolchain: None,
+                target: None,
+                configuration: None,
+                production_input_digest: None,
+                verified_raw_artifacts: Vec::new(),
+            }],
+            controls: Vec::new(),
+            limits: SemanticModelRuntimeLimits::default(),
+        };
+        let SemanticModelRuntimeOutcome::Ready { snapshot, .. } = acquire_active_semantic_models(
+            single_analyzer,
+            &single_catalog,
+            None,
+            &request,
+            &CancellationToken::new(),
+        ) else {
+            panic!("single pack must activate");
+        };
+        let overlay = snapshot.semantic_model_overlay().unwrap();
+        let active = snapshot.active_models();
+        let symbol = crate::analyzer::rust::crate_identity::RustOverlayCrates::new(Some(overlay))
+            .referenceable_owner("holder_a.Query")
+            .expect("holder_a.Query selected");
+        let owner = brokk_bifrost_analysis::analyzer::semantic_model::overlay::owner_declaration(
+            active, &symbol,
+        )
+        .expect("holder_a.Query declaration");
+        let raw_field_type = TypeRef::TypeParameter { name: "T".into() };
+        let proof = RustTypeProof::new(single_analyzer).unwrap();
+        let rust_source = proof.source(&single_file).unwrap();
+        let formal_start = single_source.find("holder_a::Query<u8>").unwrap();
+        let formal_node = rust_source
+            .tree()
+            .root_node()
+            .named_descendant_for_byte_range(
+                formal_start,
+                formal_start + "holder_a::Query<u8>".len(),
+            )
+            .expect("formal type node");
+
+        assert_eq!(
+            proof.substitute_tuple_field_from_formal(
+                &single_file,
+                rust_source.text(),
+                rust_source.tree(),
+                formal_node,
+                overlay,
+                active,
+                &symbol,
+                &owner,
+                &raw_field_type,
+            ),
+            TupleFieldTypeResolution::Resolved(TypeRef::Named {
+                name: "core.primitive.u8".into(),
+                arguments: Vec::new(),
+                nullable: false,
+            })
+        );
+
+        let mut other_pack_symbol = (*symbol).clone();
+        other_pack_symbol.provenance.pack_digest = "different-pack-digest".into();
+        assert_eq!(
+            proof.substitute_tuple_field_from_formal(
+                &single_file,
+                rust_source.text(),
+                rust_source.tree(),
+                formal_node,
+                overlay,
+                active,
+                &other_pack_symbol,
+                &owner,
+                &raw_field_type,
+            ),
+            TupleFieldTypeResolution::ContentUnknown,
+            "mismatched pack_digest must refuse substitution even when declaration IDs match"
+        );
+
+        // 2. End-to-end: two active packs reusing the same declaration ID under
+        //    different qualified names fail closed instead of cross-substituting.
+        let dual_source = "fn mismatched(holder_a::Query(x): holder_b::Query<u8>) {}\n";
+        let dual_fixture =
+            AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", dual_source)]);
+        let dual_file = ProjectFile::new(dual_fixture.project_root(), "lib.rs");
+        let dual_analyzer = dual_fixture.analyzer.analyzer();
+        let dual_catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        for (pack_id, module) in [("test.pack.a", "holder_a"), ("test.pack.b", "holder_b")] {
+            let compiled = compile_source(
+                SourceFormat::Json,
+                &serde_json::to_vec(&make_pack(pack_id, module)).unwrap(),
+                &CompilerOptions::default(),
+            )
+            .unwrap();
+            dual_catalog
+                .register_compiled_pack(
+                    &compiled,
+                    &SessionPackSource {
+                        kind: SessionPackSourceKind::EphemeralWorkspace,
+                        source_id: pack_id.into(),
+                    },
+                )
+                .unwrap();
+        }
+        let SemanticModelRuntimeOutcome::Ready { .. } = acquire_active_semantic_models(
+            dual_analyzer,
+            &dual_catalog,
+            None,
+            &request,
+            &CancellationToken::new(),
+        ) else {
+            panic!("two packs sharing declaration ID must activate");
+        };
+        let mismatch_decl = "holder_a::Query(x): holder_b::Query<u8>";
+        let mismatch_start = dual_source.find(mismatch_decl).unwrap();
+        let mismatch_binder = mismatch_start + "holder_a::Query(".len();
+        let dual_proof = RustTypeProof::new(dual_analyzer).unwrap();
+        assert_eq!(
+            dual_proof.destructured_tuple_parameter_field_type_at_ranges(
+                &dual_file,
+                mismatch_start..mismatch_start + mismatch_decl.len(),
+                mismatch_binder..mismatch_binder + 1,
+            ),
+            TupleFieldTypeResolution::ContentUnknown,
+            "cross-pack constructor/formal pair sharing declaration ID must fail closed"
+        );
+    }
+
+    #[test]
     #[hardwon(
         "#10879: step 0b merge found inventory Ok(None) mapped to a deterministic not_absent"
     )]
@@ -11550,6 +16374,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                         None,
                         &cancellation,
                         || panic!("cancelled scan must not read a row"),
+                        |_| panic!("a cancelled answer must not read a verdict"),
                     )
                     .unwrap();
                 let cause = answer.expect_err("cancelled inventory carries its stop cause");
@@ -12020,6 +16845,7 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
         let callable = value.byte_range();
         assert!(procedure_drops_run_no_user_code(
             fixture.analyzer.analyzer(),
+            &CancellationToken::default(),
             &file,
             &source,
             callable,
@@ -13394,6 +18220,995 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                 .iter()
                 .all(|(_, _, class, expected)| class.is_inert() == *expected),
             "{observed:#?}"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14450: workspace impl scan used HashSet order to choose between a positive match and a malformed candidate"
+    )]
+    fn external_workspace_impl_scan_dominates_malformed_candidate_deterministically() {
+        let make_pack = || {
+            serde_json::json!({
+                "schema_version": 45,
+                "pack_id": "fixture.issue-14450-f4",
+                "version": "1.0.0",
+                "producer": {
+                    "name": "bifrost-rustdoc-json",
+                    "version": concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-16")
+                },
+                "language": "rust",
+                "ecosystem": "cargo",
+                "compatibility": { "toolchains": [] },
+                "provenance": { "source": "unit test #14450 finding 4" },
+                "license": "NOASSERTION",
+                "completeness": "complete",
+                "safety": { "generated_code_only": false, "review_required": false },
+                "shards": [{
+                    "id": "declarations.f4",
+                    "activation": [{ "targets": [], "configurations": [] }],
+                    "payload": {
+                        "kind": "declaration_facts",
+                        "types": [
+                            {
+                                "id": "type.f4.std",
+                                "name": "std",
+                                "type_kind": "module",
+                                "visibility": "public",
+                                "locator": { "kind": "artifact", "path": "f4.json", "symbol": "std" }
+                            },
+                            {
+                                "id": "type.f4.ext",
+                                "name": "std.ext_f4",
+                                "type_kind": "module",
+                                "visibility": "public",
+                                "locator": { "kind": "artifact", "path": "f4.json", "symbol": "std.ext_f4" }
+                            },
+                            {
+                                "id": "type.f4.marker",
+                                "name": "std.ext_f4.Marker",
+                                "type_kind": "trait",
+                                "visibility": "public",
+                                "generic_trait_impls_complete": true,
+                                "locator": { "kind": "artifact", "path": "f4.json", "symbol": "std.ext_f4.Marker" }
+                            },
+                            {
+                                "id": "type.f4.target",
+                                "name": "std.ext_f4.Target",
+                                "type_kind": "struct",
+                                "visibility": "public",
+                                "implemented_traits_complete": true,
+                                "locator": { "kind": "artifact", "path": "f4.json", "symbol": "std.ext_f4.Target" }
+                            },
+                            {
+                                "id": "type.f4.other",
+                                "name": "std.ext_f4.Other",
+                                "type_kind": "struct",
+                                "visibility": "public",
+                                "implemented_traits_complete": true,
+                                "locator": { "kind": "artifact", "path": "f4.json", "symbol": "std.ext_f4.Other" }
+                            }
+                        ],
+                        "members": [],
+                        "relations": []
+                    }
+                }]
+            })
+        };
+
+        let matching_src = "impl std::ext_f4::Marker for std::ext_f4::Target {}\n";
+        let unrelated_src = "pub struct Other;\nimpl Other { pub fn noop(&self) {} }\n";
+        let manifest = "[package]\nname = \"f4\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Rust,
+            &[
+                ("Cargo.toml", manifest),
+                ("src/lib.rs", "pub mod a_match;\npub mod z_unrelated;\n"),
+                ("src/a_match.rs", matching_src),
+                ("src/z_unrelated.rs", unrelated_src),
+            ],
+        );
+        activate_model_pack(&fixture, make_pack(), "fixture.issue-14450-f4", "std");
+        let analyzer = fixture.analyzer.analyzer();
+        let rust = resolve_analyzer::<RustAnalyzer>(analyzer).expect("Rust analyzer");
+        let overlay = analyzer.semantic_model_overlay().expect("overlay");
+        let active = analyzer.active_semantic_models().expect("active models");
+        let marker = overlay
+            .symbols_named_for("std.ext_f4.Marker", "rust")
+            .unique()
+            .expect("Marker");
+        let target = overlay
+            .symbols_named_for("std.ext_f4.Target", "rust")
+            .unique()
+            .expect("Target");
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let cancellation = CancellationToken::new();
+        let factory = crate::analyzer::rust::native_points::RustDefinitionOperationFactory::new(
+            analyzer,
+            &cancellation,
+        )
+        .expect("factory");
+        let mut operation = match factory.open(&cancellation).expect("open") {
+            brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(op) => op,
+            _ => panic!("operation not ready"),
+        };
+        let resolver = SelectedRustTypeProofResolver {
+            analyzer,
+            factory: &factory,
+            operation: RefCell::new(&mut operation),
+            cancellation: Some(&cancellation),
+        };
+        let model = crate::analyzer::rust::trait_applicability::ModelApplicability::new(
+            analyzer, rust, &overlay, &active, &resolver,
+        );
+        let identity =
+            crate::analyzer::rust::trait_applicability::TraitIdentity::Model(marker.id.clone());
+        let a_missing = ProjectFile::new(fixture.project_root(), "src/a_missing.rs");
+        let z_missing = ProjectFile::new(fixture.project_root(), "src/z_missing.rs");
+        let match_file = ProjectFile::new(fixture.project_root(), "src/a_match.rs");
+        let unrelated_file = ProjectFile::new(fixture.project_root(), "src/z_unrelated.rs");
+
+        // Positive match dominates unavailable prepared syntax regardless of sort order.
+        assert_eq!(
+            crate::analyzer::rust::trait_applicability::workspace_impls_may_apply(
+                analyzer,
+                rust,
+                &[a_missing.clone(), match_file.clone()],
+                &identity,
+                &target,
+                &model,
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            crate::analyzer::rust::trait_applicability::workspace_impls_may_apply(
+                analyzer,
+                rust,
+                &[match_file.clone(), z_missing.clone()],
+                &identity,
+                &target,
+                &model,
+            ),
+            Some(true)
+        );
+        // Without a positive match, an unavailable file dominates absence and fails closed.
+        assert_eq!(
+            crate::analyzer::rust::trait_applicability::workspace_impls_may_apply(
+                analyzer,
+                rust,
+                &[a_missing, unrelated_file.clone()],
+                &identity,
+                &target,
+                &model,
+            ),
+            None
+        );
+        // Clean unrelated impl proves absence.
+        assert_eq!(
+            crate::analyzer::rust::trait_applicability::workspace_impls_may_apply(
+                analyzer,
+                rust,
+                &[unrelated_file],
+                &identity,
+                &target,
+                &model,
+            ),
+            Some(false)
+        );
+        // Full external scan finds the matching workspace impl deterministically.
+        assert_eq!(
+            crate::analyzer::rust::trait_applicability::external_workspace_impl_may_apply(
+                analyzer, rust, &marker, &target, &model,
+            ),
+            Some(true)
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14450: scoped receiver fallback dropped explicit cancellation token after merging #14842"
+    )]
+    fn scoped_receiver_fallback_preserves_explicit_cancellation_token() {
+        let pack = serde_json::json!({
+            "schema_version": 2,
+            "pack_id": "fixture.issue-14450-f5",
+            "version": "1.0.0",
+            "producer": { "name": "rust-type-proof-test", "version": "1.0.0" },
+            "language": "rust",
+            "ecosystem": "cargo",
+            "compatibility": { "bifrost": "*", "toolchains": [] },
+            "provenance": { "source": "unit test #14450 finding 5" },
+            "license": "NOASSERTION",
+            "completeness": "complete",
+            "safety": { "generated_code_only": false, "review_required": false },
+            "shards": [{
+                "id": "declarations.f5",
+                "activation": [{ "targets": [], "configurations": [] }],
+                "payload": {
+                    "kind": "declaration_facts",
+                    "types": [
+                        rust_type("std", "module"),
+                        rust_type("std.path", "module"),
+                        rust_type("std.path.Path", "struct"),
+                        rust_type("std.path.PathBuf", "struct")
+                    ],
+                    "members": [
+                        rust_path_constructor(),
+                        rust_path_method(),
+                        {
+                            "id": "member.fixture.std-path-pathbuf-push",
+                            "owner": "type.fixture.std-path-pathbuf",
+                            "name": "push",
+                            "member_kind": "method",
+                            "visibility": "public",
+                            "is_static": false,
+                            "callable_family_complete": true,
+                            "signature": {
+                                "parameters": [{
+                                    "name": "path",
+                                    "type": { "kind": "named", "name": "untyped" }
+                                }],
+                                "returns": { "kind": "named", "name": "std.path.PathBuf" }
+                            },
+                            "locator": {
+                                "kind": "artifact",
+                                "path": "library/std/src/path.rs",
+                                "symbol": "std.path.PathBuf.push"
+                            }
+                        }
+                    ],
+                    "relations": []
+                }
+            }]
+        });
+        let source = concat!(
+            "fn f() {\n",
+            "    std::path::PathBuf::push(&std::path::Path::new(\"a\").join(\"b\"), \"c\");\n",
+            "}\n",
+        );
+        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        activate_model_pack(&fixture, pack, "fixture.issue-14450-f5", "std");
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        let analyzer = fixture.analyzer.analyzer();
+        let rust = resolve_analyzer::<RustAnalyzer>(analyzer).expect("Rust analyzer");
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let prepared = rust.prepared_syntax(scope.token(), &file).expect("syntax");
+        let tree = prepared.tree();
+        let push_start = source.find("::push").expect("push") + 2;
+        let push_end = push_start + "push".len();
+        let site = ResolvedReferenceSite {
+            path: "push".into(),
+            text: "push".into(),
+            range: Range {
+                start_byte: push_start,
+                end_byte: push_end,
+                start_line: 2,
+                end_line: 2,
+            },
+            focus_start_byte: push_start,
+            focus_end_byte: push_end,
+        };
+        let join_start = source.find("std::path::Path::new").expect("inner call");
+        let join_end = source.find(", \"c\"").expect("inner call end");
+        let inner_call = tree
+            .root_node()
+            .named_descendant_for_byte_range(join_start, join_end)
+            .expect("inner call node");
+
+        let live_token = CancellationToken::new();
+        let factory = crate::analyzer::rust::native_points::RustDefinitionOperationFactory::new(
+            analyzer,
+            &live_token,
+        )
+        .expect("factory");
+        let mut operation = match factory.open(&live_token).expect("open") {
+            brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(op) => op,
+            _ => panic!("operation not ready"),
+        };
+
+        let active_ty = rust_modeled_receiver_type_with_operation(
+            analyzer,
+            &file,
+            inner_call,
+            &factory,
+            &mut operation,
+            Some(&live_token),
+        );
+        assert!(
+            active_ty.is_some(),
+            "active token must prove inner call type"
+        );
+        let active_call =
+            crate::analyzer::rust::external_calls::exact_rust_external_type_call_with_operation(
+                analyzer,
+                &file,
+                source,
+                tree,
+                &site,
+                &factory,
+                &mut operation,
+                Some(&live_token),
+            );
+        assert!(active_call.is_some(), "active token must prove scoped call");
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let cancelled_ty = rust_modeled_receiver_type_with_operation(
+            analyzer,
+            &file,
+            inner_call,
+            &factory,
+            &mut operation,
+            Some(&cancelled),
+        );
+        assert!(
+            cancelled_ty.is_none(),
+            "cancelled explicit token must abort rust_modeled_receiver_type_with_operation"
+        );
+        let cancelled_call =
+            crate::analyzer::rust::external_calls::exact_rust_external_type_call_with_operation(
+                analyzer,
+                &file,
+                source,
+                tree,
+                &site,
+                &factory,
+                &mut operation,
+                Some(&cancelled),
+            );
+        assert!(
+            cancelled_call.is_none(),
+            "cancelled explicit token must abort exact_rust_external_type_call_with_operation"
+        );
+        let live_resolver =
+            model_proof_resolver(analyzer, &factory, &mut operation, Some(&live_token))
+                .expect("live model_proof_resolver");
+        assert!(
+            live_resolver.cancellation().is_some(),
+            "model_proof_resolver must carry explicit live token"
+        );
+        assert!(
+            live_resolver
+                .modeled_receiver_type(&file, inner_call)
+                .is_some(),
+            "live model_proof_resolver must prove inner call type"
+        );
+        drop(live_resolver);
+        let cancelled_resolver =
+            model_proof_resolver(analyzer, &factory, &mut operation, Some(&cancelled))
+                .expect("cancelled model_proof_resolver");
+        assert!(
+            cancelled_resolver
+                .cancellation()
+                .is_some_and(CancellationToken::is_cancelled),
+            "model_proof_resolver must preserve explicit cancelled token"
+        );
+        assert!(
+            cancelled_resolver
+                .modeled_receiver_type(&file, inner_call)
+                .is_none(),
+            "cancelled model_proof_resolver must abort modeled_receiver_type during explicit-self selection"
+        );
+    }
+
+    #[test]
+    fn modeled_member_a3_preserves_trait_visible_only_through_use_import() {
+        use crate::analyzer::rust::modeled_members::select;
+        use serde_json::json;
+
+        let build_pack = || {
+            let mut pack = opaque_receiver_pack();
+            let declarations = &mut pack["shards"][0]["payload"];
+            let types = declarations["types"].as_array_mut().unwrap();
+            let mut widget = rust_type("std.fs.Widget", "struct");
+            widget["hierarchy"] = json!([
+                {"hierarchy_kind": "implements", "target": {"kind": "named", "name": "std.fs.Picked"}}
+            ]);
+            let trait_type = rust_type("std.fs.Picked", "trait");
+            let trait_id = trait_type["id"].as_str().unwrap().to_owned();
+            types.extend([widget, trait_type]);
+            let members = declarations["members"].as_array_mut().unwrap();
+            members.push(json!({
+                "id": "test.member.picked.only",
+                "owner": trait_id,
+                "name": "only",
+                "member_kind": "method",
+                "visibility": "public",
+                "is_static": true,
+                "callable_family_complete": true,
+                "signature": {"parameters": []},
+                "locator": {
+                    "kind": "artifact",
+                    "path": "test-only/picked.rs",
+                    "symbol": "std.fs.Picked.only"
+                }
+            }));
+            pack
+        };
+
+        for (with_use, expected_owner) in [(true, Some("std.fs.Picked")), (false, None)] {
+            let source = if with_use {
+                "use std::fs::Picked;\nfn probe() { std::fs::Widget::only(); std::fs::Widget::missing(); }\n"
+            } else {
+                "fn probe() { std::fs::Widget::only(); std::fs::Widget::missing(); }\n"
+            };
+            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+            activate_model_pack(
+                &fixture,
+                build_pack(),
+                "fixture.rust-opaque-receiver",
+                "std",
+            );
+            let analyzer = fixture.analyzer.analyzer();
+            let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+            let cancellation = CancellationToken::default();
+            let factory =
+                crate::analyzer::rust::native_points::RustDefinitionOperationFactory::new(
+                    analyzer,
+                    &cancellation,
+                )
+                .unwrap();
+            let mut operation = match factory.open(&cancellation).unwrap() {
+                brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
+                _ => panic!("selected fixture operation must open"),
+            };
+
+            // Negative case first: `missing` is not on Widget or any implemented trait,
+            // so the A3 fast path must return None before walking file imports.
+            let missing_start = source.find("::missing").unwrap() + 2;
+            let missing_site = ResolvedReferenceSite {
+                path: "missing".into(),
+                text: "missing".into(),
+                range: Range {
+                    start_byte: missing_start,
+                    end_byte: missing_start + "missing".len(),
+                    start_line: if with_use { 2 } else { 1 },
+                    end_line: if with_use { 2 } else { 1 },
+                },
+                focus_start_byte: missing_start,
+                focus_end_byte: missing_start + "missing".len(),
+            };
+            let missing_selected = select(
+                analyzer,
+                &file,
+                source,
+                &missing_site,
+                "std.fs.Widget",
+                false,
+                0,
+                &factory,
+                &mut operation,
+                None,
+                None,
+                Some(&cancellation),
+            );
+            assert!(
+                missing_selected.is_none(),
+                "absent member must return None (with_use={with_use})"
+            );
+            {
+                let memo = factory
+                    .modeled_import_scope_memo()
+                    .lock()
+                    .expect("import memo");
+                assert_eq!(
+                    memo.visible_import_misses, 0,
+                    "A3 pre-check must reject unimplemented member before resolving imports"
+                );
+                assert_eq!(memo.visible_import_hits, 0);
+            }
+
+            // Positive/control case: `only` is on `std.fs.Picked`, visible ONLY via `use`.
+            let only_start = source.find("::only").unwrap() + 2;
+            let only_site = ResolvedReferenceSite {
+                path: "only".into(),
+                text: "only".into(),
+                range: Range {
+                    start_byte: only_start,
+                    end_byte: only_start + 4,
+                    start_line: if with_use { 2 } else { 1 },
+                    end_line: if with_use { 2 } else { 1 },
+                },
+                focus_start_byte: only_start,
+                focus_end_byte: only_start + 4,
+            };
+            let selected = select(
+                analyzer,
+                &file,
+                source,
+                &only_site,
+                "std.fs.Widget",
+                false,
+                0,
+                &factory,
+                &mut operation,
+                None,
+                None,
+                Some(&cancellation),
+            );
+            assert_eq!(
+                selected.as_ref().map(|member| member.owner.as_str()),
+                expected_owner,
+                "trait visible only through `use` must resolve iff imported (with_use={with_use})"
+            );
+        }
+    }
+
+    #[test]
+    fn modeled_member_visible_import_memo_replays_exact_receipt_and_deduplicates_imports() {
+        use crate::analyzer::rust::modeled_members::select;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{QueryReadReceipt, capture_query_reads};
+        use serde_json::json;
+
+        let build_pack = || {
+            let mut pack = opaque_receiver_pack();
+            let declarations = &mut pack["shards"][0]["payload"];
+            let types = declarations["types"].as_array_mut().unwrap();
+            let mut widget = rust_type("std.fs.Widget", "struct");
+            widget["hierarchy"] = json!([
+                {"hierarchy_kind": "implements", "target": {"kind": "named", "name": "std.fs.Picked"}}
+            ]);
+            let trait_type = rust_type("std.fs.Picked", "trait");
+            let other_trait = rust_type("std.fs.OtherTrait", "trait");
+            let trait_id = trait_type["id"].as_str().unwrap().to_owned();
+            types.extend([widget, trait_type, other_trait]);
+            let members = declarations["members"].as_array_mut().unwrap();
+            members.push(json!({
+                "id": "test.member.picked.only",
+                "owner": trait_id,
+                "name": "only",
+                "member_kind": "method",
+                "visibility": "public",
+                "is_static": true,
+                "callable_family_complete": true,
+                "signature": {"parameters": []},
+                "locator": {
+                    "kind": "artifact",
+                    "path": "test-only/picked.rs",
+                    "symbol": "std.fs.Picked.only"
+                }
+            }));
+            pack
+        };
+
+        for (label, source) in [
+            (
+                "complete_imports",
+                "use std::fs::{Picked, OtherTrait};\nuse std::path::Path;\nfn probe() { std::fs::Widget::only(); std::fs::Widget::only(); }\n",
+            ),
+            (
+                "unresolved_external_import",
+                "use unknown_external_crate::Cipher;\nuse std::fs::{Picked, OtherTrait};\nfn probe() { std::fs::Widget::only(); std::fs::Widget::only(); }\n",
+            ),
+        ] {
+            let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+            activate_model_pack(
+                &fixture,
+                build_pack(),
+                "fixture.rust-opaque-receiver",
+                "std",
+            );
+            let analyzer = fixture.analyzer.analyzer();
+            let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+            let cancellation = CancellationToken::default();
+
+            let first_start = source.find("::only").unwrap() + 2;
+            let second_start = source.rfind("::only").unwrap() + 2;
+            assert_ne!(first_start, second_start);
+            let make_site = |start: usize| ResolvedReferenceSite {
+                path: "only".into(),
+                text: "only".into(),
+                range: Range {
+                    start_byte: start,
+                    end_byte: start + 4,
+                    start_line: 3,
+                    end_line: 3,
+                },
+                focus_start_byte: start,
+                focus_end_byte: start + 4,
+            };
+            let site_a = make_site(first_start);
+            let site_b = make_site(second_start);
+
+            let factory =
+                crate::analyzer::rust::native_points::RustDefinitionOperationFactory::new(
+                    analyzer,
+                    &cancellation,
+                )
+                .unwrap();
+            let mut operation = match factory.open(&cancellation).unwrap() {
+                brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
+                _ => panic!("selected fixture operation must open"),
+            };
+
+            let ((cold_selected, cold_receipt), cold_reads) = capture_query_reads(analyzer, || {
+                QueryReadReceipt::capture(analyzer, || {
+                    select(
+                        analyzer,
+                        &file,
+                        source,
+                        &site_a,
+                        "std.fs.Widget",
+                        false,
+                        0,
+                        &factory,
+                        &mut operation,
+                        None,
+                        None,
+                        Some(&cancellation),
+                    )
+                })
+            });
+            let ((warm_selected, warm_receipt), warm_reads) = capture_query_reads(analyzer, || {
+                QueryReadReceipt::capture(analyzer, || {
+                    select(
+                        analyzer,
+                        &file,
+                        source,
+                        &site_b,
+                        "std.fs.Widget",
+                        false,
+                        0,
+                        &factory,
+                        &mut operation,
+                        None,
+                        None,
+                        Some(&cancellation),
+                    )
+                })
+            });
+
+            {
+                let memo = factory
+                    .modeled_import_scope_memo()
+                    .lock()
+                    .expect("import memo");
+                assert_eq!(
+                    memo.visible_import_misses, 1,
+                    "{label}: first call must populate visible-import memo"
+                );
+                assert_eq!(
+                    memo.visible_import_hits, 1,
+                    "{label}: second call at same visible-import scope must hit memo"
+                );
+            }
+
+            // Fresh factory control for site_b to confirm warm hit matches an unmemoized cold call.
+            let fresh_factory =
+                crate::analyzer::rust::native_points::RustDefinitionOperationFactory::new(
+                    analyzer,
+                    &cancellation,
+                )
+                .unwrap();
+            let mut fresh_operation = match fresh_factory.open(&cancellation).unwrap() {
+                brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
+                _ => panic!("fresh selected fixture operation must open"),
+            };
+            let (fresh_selected, fresh_receipt) = QueryReadReceipt::capture(analyzer, || {
+                select(
+                    analyzer,
+                    &file,
+                    source,
+                    &site_b,
+                    "std.fs.Widget",
+                    false,
+                    0,
+                    &fresh_factory,
+                    &mut fresh_operation,
+                    None,
+                    None,
+                    Some(&cancellation),
+                )
+            });
+
+            assert_eq!(
+                cold_selected.as_ref().map(|m| m.owner.as_str()),
+                Some("std.fs.Picked"),
+                "{label}: cold call must select Picked::only"
+            );
+            assert_eq!(
+                warm_selected.as_ref().map(|m| (
+                    &m.owner,
+                    &m.external_member_identity,
+                    m.explicit_self_verified
+                )),
+                cold_selected.as_ref().map(|m| (
+                    &m.owner,
+                    &m.external_member_identity,
+                    m.explicit_self_verified
+                )),
+                "{label}: memo hit must return identical SelectedMember"
+            );
+            assert_eq!(
+                warm_selected.as_ref().map(|m| (
+                    &m.owner,
+                    &m.external_member_identity,
+                    m.explicit_self_verified
+                )),
+                fresh_selected.as_ref().map(|m| (
+                    &m.owner,
+                    &m.external_member_identity,
+                    m.explicit_self_verified
+                )),
+                "{label}: memo hit must match fresh cold selection"
+            );
+            assert_eq!(
+                warm_reads.keys(),
+                cold_reads.keys(),
+                "{label}: memo hit must replay exact same ReadKey set as cold miss"
+            );
+            assert_eq!(
+                warm_receipt.digest(),
+                cold_receipt.digest(),
+                "{label}: memo hit must replay exact same ReadSetDigest as cold miss"
+            );
+            assert_eq!(
+                warm_receipt.digest(),
+                fresh_receipt.digest(),
+                "{label}: memo hit must match fresh factory ReadSetDigest"
+            );
+            assert_eq!(
+                warm_receipt.incomplete_reasons(),
+                cold_receipt.incomplete_reasons(),
+                "{label}: memo hit must replay exact same incomplete_reasons as cold miss"
+            );
+            assert_eq!(
+                warm_receipt.incomplete_reasons(),
+                fresh_receipt.incomplete_reasons(),
+                "{label}: memo hit must match fresh factory incomplete_reasons"
+            );
+        }
+    }
+
+    #[test]
+    fn rust_source_external_call_memo_deduplicates_call_class_and_replays_exact_receipt() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{QueryReadReceipt, capture_query_reads};
+        use serde_json::json;
+
+        let source = "use std::path::Path;\nfn probe() { let _ = Path::new(\"root\"); }\n";
+        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let pack = json!({
+            "schema_version": 32,
+            "pack_id": "fixture.rust-path-owner",
+            "version": "1.0.0",
+            "producer": { "name": "rust-type-proof-test", "version": "1.0.0" },
+            "language": "rust",
+            "ecosystem": "cargo",
+            "compatibility": { "toolchains": [] },
+            "provenance": { "source": "synthetic path owner" },
+            "license": "NOASSERTION",
+            "completeness": "complete",
+            "safety": { "generated_code_only": false, "review_required": false },
+            "shards": [{
+                "id": "declarations.path",
+                "activation": [{}],
+                "payload": {
+                    "kind": "declaration_facts",
+                    "types": [
+                        rust_type("std", "module"),
+                        rust_type("std.path", "module"),
+                        rust_type("std.path.Path", "struct"),
+                        rust_type("std.path.PathBuf", "struct")
+                    ],
+                    "members": [rust_path_constructor(), rust_path_method()],
+                    "relations": []
+                }
+            }]
+        });
+        activate_model_pack(&fixture, pack, "fixture.rust-path-owner", "std");
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        let analyzer = fixture.analyzer.analyzer();
+        let cancellation = CancellationToken::new();
+        let factory = crate::analyzer::rust::native_points::RustDefinitionOperationFactory::new(
+            analyzer,
+            &cancellation,
+        )
+        .expect("Rust definition factory");
+        let mut operation = match factory.open(&cancellation).expect("selected Rust opening") {
+            brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) => operation,
+            _ => panic!("selected Rust operation unavailable"),
+        };
+        let proof = RustTypeProof {
+            drop_inventory: None,
+            analyzer,
+            rust: resolve_analyzer::<RustAnalyzer>(analyzer).expect("Rust analyzer"),
+            resolver: SelectedRustTypeProofResolver {
+                analyzer,
+                factory: &factory,
+                operation: RefCell::new(&mut operation),
+                cancellation: Some(&cancellation),
+            },
+        };
+
+        let rust_source = proof.source(&file).expect("prepared Rust source");
+        let call_text = "Path::new(\"root\")";
+        let call_start = source.find(call_text).expect("call text");
+        let call = rust_source
+            .tree()
+            .root_node()
+            .named_descendant_for_byte_range(call_start, call_start + call_text.len())
+            .expect("call node");
+        assert_eq!(call.kind(), "call_expression");
+
+        let class = proof.expression_class(&rust_source, call, PROOF_DEPTH);
+        assert!(
+            matches!(class, RustValueClass::Inert | RustValueClass::Unknown),
+            "unexpected expression_class={class:?}"
+        );
+        assert_eq!(
+            rust_source.external_call_evaluations.get(),
+            1,
+            "call_class must evaluate external_call at most once per call site instead of 3x"
+        );
+
+        // Verify direct cached_external_call memo hit replays exact QueryReadReceipt as cold miss.
+        let fresh_source = proof.source(&file).expect("fresh Rust source");
+        let fresh_call = fresh_source
+            .tree()
+            .root_node()
+            .named_descendant_for_byte_range(call_start, call_start + call_text.len())
+            .expect("fresh call node");
+        let function = fresh_call
+            .child_by_field_name("function")
+            .expect("function");
+        let ((cold_external, cold_receipt), cold_reads) = capture_query_reads(analyzer, || {
+            QueryReadReceipt::capture(analyzer, || {
+                proof.cached_external_call(&fresh_source, fresh_call, function)
+            })
+        });
+        assert_eq!(fresh_source.external_call_evaluations.get(), 1);
+        let ((warm_external, warm_receipt), warm_reads) = capture_query_reads(analyzer, || {
+            QueryReadReceipt::capture(analyzer, || {
+                proof.cached_external_call(&fresh_source, fresh_call, function)
+            })
+        });
+        assert_eq!(
+            fresh_source.external_call_evaluations.get(),
+            1,
+            "second cached_external_call must hit RustSource::external_calls memo"
+        );
+        assert_eq!(
+            cold_reads.keys(),
+            warm_reads.keys(),
+            "cached_external_call memo hit must replay exact same ReadKey set as cold miss"
+        );
+        assert_eq!(
+            cold_external.as_deref().map(|e| (
+                e.exact_external_call.as_ref().map(|p| p.canonical_callee()),
+                &e.external_callee_identity
+            )),
+            warm_external.as_deref().map(|e| (
+                e.exact_external_call.as_ref().map(|p| p.canonical_callee()),
+                &e.external_callee_identity
+            )),
+            "cached_external_call memo hit must return identical ImportedExternalCallee"
+        );
+        assert_eq!(
+            cold_receipt.digest(),
+            warm_receipt.digest(),
+            "cached_external_call memo hit must replay exact same ReadSetDigest as cold miss"
+        );
+        assert_eq!(
+            cold_receipt.incomplete_reasons(),
+            warm_receipt.incomplete_reasons(),
+            "cached_external_call memo hit must replay exact same incomplete_reasons as cold miss"
+        );
+    }
+
+    #[test]
+    fn resolve_rust_external_call_matches_exact_and_caches_receiver_facts() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+        use serde_json::json;
+
+        let source = "use std::path::Path;\nfn probe() { let _ = Path::new(\"root\"); }\n";
+        let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("lib.rs", source)]);
+        let pack = json!({
+            "schema_version": 32,
+            "pack_id": "fixture.rust-path-owner",
+            "version": "1.0.0",
+            "producer": { "name": "rust-type-proof-test", "version": "1.0.0" },
+            "language": "rust",
+            "ecosystem": "cargo",
+            "compatibility": { "toolchains": [] },
+            "provenance": { "source": "synthetic path owner" },
+            "license": "NOASSERTION",
+            "completeness": "complete",
+            "safety": { "generated_code_only": false, "review_required": false },
+            "shards": [{
+                "id": "declarations.path",
+                "activation": [{}],
+                "payload": {
+                    "kind": "declaration_facts",
+                    "types": [
+                        rust_type("std", "module"),
+                        rust_type("std.path", "module"),
+                        rust_type("std.path.Path", "struct"),
+                        rust_type("std.path.PathBuf", "struct")
+                    ],
+                    "members": [rust_path_constructor(), rust_path_method()],
+                    "relations": []
+                }
+            }]
+        });
+        activate_model_pack(&fixture, pack, "fixture.rust-path-owner", "std");
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        let analyzer = fixture.analyzer.analyzer();
+        let cancellation = CancellationToken::new();
+        let factory = crate::analyzer::rust::native_points::RustDefinitionOperationFactory::new(
+            analyzer,
+            &cancellation,
+        )
+        .expect("Rust definition factory");
+        let mut operation = match factory.open(&cancellation).expect("selected Rust opening") {
+            brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedResolutionOperationOpenOutcome::Ready(operation) => *operation,
+            _ => panic!("selected Rust operation unavailable"),
+        };
+
+        let rust = resolve_analyzer::<RustAnalyzer>(analyzer).expect("Rust analyzer");
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let prepared = rust
+            .inner
+            .prepared_syntax(scope.token(), &file)
+            .expect("prepared syntax tree");
+        let facts_first = factory.receiver_facts(&file, &prepared);
+        let facts_second = factory.receiver_facts(&file, &prepared);
+        assert!(
+            Arc::ptr_eq(&facts_first, &facts_second),
+            "factory.receiver_facts must reuse cached Arc<RustReceiverTypeFacts> for the same prepared tree"
+        );
+
+        let call_start = source.find("Path::new").expect("Path::new");
+        let site = ResolvedReferenceSite {
+            path: "Path::new".into(),
+            text: "Path::new".into(),
+            range: Range {
+                start_byte: call_start,
+                end_byte: call_start + "Path::new".len(),
+                start_line: 2,
+                end_line: 2,
+            },
+            focus_start_byte: call_start,
+            focus_end_byte: call_start + "Path::new".len(),
+        };
+        let unified =
+            crate::analyzer::rust::external_calls::resolve_rust_external_call_with_operation(
+                analyzer,
+                scope.token(),
+                &file,
+                source,
+                prepared.tree(),
+                &site,
+                call_start,
+                Some(&cancellation),
+                &factory,
+                &mut operation,
+            );
+        let exact =
+            crate::analyzer::rust::external_calls::exact_rust_external_type_call_with_operation(
+                analyzer,
+                &file,
+                source,
+                prepared.tree(),
+                &site,
+                &factory,
+                &mut operation,
+                Some(&cancellation),
+            );
+        assert!(
+            unified.is_some(),
+            "single-pass external call must resolve Path::new"
+        );
+        assert!(
+            exact.is_some(),
+            "exact external call must resolve Path::new"
+        );
+        assert_eq!(
+            unified
+                .as_ref()
+                .and_then(|e| e.external_callee_identity.as_ref()),
+            exact.as_ref().map(|(_, identity)| identity),
+            "resolve_rust_external_call_with_operation must match exact_rust_external_type_call_with_operation"
         );
     }
 }

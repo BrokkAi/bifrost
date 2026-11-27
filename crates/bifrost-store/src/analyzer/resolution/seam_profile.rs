@@ -361,6 +361,7 @@ seam_methods! {
     BasePreservationTerminalOwner => "base_preservation_terminal_owner", "SelectedTypedFactSource";
     ImplicitBaseInputs => "implicit_base_inputs", "SelectedTypedFactSource";
     ImplicitAppendedBase => "implicit_appended_base", "SelectedTypedFactSource";
+    ClassifyRustUnseededReference => "classify_rust_unseeded_reference", "SelectedTypedFactSource";
     JvmExternalOwnerIsIndexed => "jvm_external_owner_is_indexed", "SelectedTypedFactSource";
     BinaryOperationTypeProvider => "binary_operation_type_provider", "SelectedTypedFactSource";
     SelectedTypeHeads => "selected_type_heads", "SelectedTypedFactSource";
@@ -2335,6 +2336,21 @@ where
         outcome
     }
 
+    fn classify_rust_unseeded_reference(
+        &self,
+        reference: SemanticId,
+        cancellation: &CancellationToken,
+    ) -> StoreResult<Option<super::model::RustUnseededReferenceClassification>> {
+        record_call(SeamMethod::ClassifyRustUnseededReference, 1);
+        let outcome = self
+            .inner
+            .classify_rust_unseeded_reference(reference, cancellation);
+        if let Ok(Some(_)) = &outcome {
+            record_rows(SeamMethod::ClassifyRustUnseededReference, 1);
+        }
+        outcome
+    }
+
     fn intrinsic_member_inventory(
         &self,
         owner: SemanticId,
@@ -3440,9 +3456,10 @@ mod tests {
         // reader; #12159 adds the conditional nominal-constructor reader;
         // #12070 adds the trailing implicit-base read; #12159 adds closure binder
         // and function shape readers.
-        // H's selected receiver/source readers and #13081's
-        // receiver-participation capability are both counted.
-        assert_eq!(typed.len(), 134, "SelectedTypedFactSource: {typed:?}");
+        // H's selected receiver/source readers, #13081's
+        // receiver-participation capability and #13601's unseeded Rust root
+        // classification are all counted.
+        assert_eq!(typed.len(), 135, "SelectedTypedFactSource: {typed:?}");
 
         let forwarded = SeamMethod::ALL
             .iter()
@@ -3486,9 +3503,10 @@ mod tests {
         // type heads and binary-operation page reader; #12159 profiles the
         // conditional nominal-constructor reader; #12070 profiles the trailing
         // implicit-base read; #12159 adds closure binder and function shape readers.
-        // H's selected receiver/source readers and #13081's
-        // receiver-participation capability are both counted.
-        assert_eq!(METHOD_COUNT, 168);
+        // H's selected receiver/source readers, #13081's
+        // receiver-participation capability and #13601's unseeded Rust root
+        // classification are all counted.
+        assert_eq!(METHOD_COUNT, 169);
     }
 
     #[cfg(test)]

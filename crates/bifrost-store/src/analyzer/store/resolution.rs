@@ -1622,13 +1622,10 @@ impl AnalyzerStore {
             // epoch; withdraw them so no reader finds one before the next
             // reconcile derives the units again.
             let _cascade = super::sealed_families::CascadeDelete::new(&tx);
-            if tx.execute(
+            tx.execute(
                 super::unit_summaries::DELETE_LANGUAGE_VERSIONS_SQL,
                 [&storage_language],
-            )? > 0
-            {
-                tx.execute(super::unit_summaries::DELETE_UNBOUND_SUMMARIES_SQL, [])?;
-            }
+            )?;
             #[cfg(any(test, debug_assertions, feature = "test-support"))]
             drop(_cascade);
             tx.commit()?;
@@ -1792,16 +1789,27 @@ impl<'connection> ResolutionReadCancellationGuard<'connection> {
     }
 }
 
-pub(super) fn with_resolution_progress_handler<T>(
-    conn: &mut Connection,
+/// Interrupt every statement of `conn` once `cancellation` fires, checked every
+/// `RESOLUTION_SQLITE_PROGRESS_QUANTUM` VM steps (SQLITE_INTERRUPT). The handler
+/// stays until `clear_cancellation_progress_handler` or the connection closes.
+pub(super) fn install_cancellation_progress_handler(
+    conn: &Connection,
     cancellation: &CancellationToken,
-    job: impl FnOnce(&mut Connection) -> Result<T>,
-) -> Result<T> {
+) -> Result<()> {
     let callback_cancellation = cancellation.clone();
     conn.progress_handler(
         RESOLUTION_SQLITE_PROGRESS_QUANTUM,
         Some(move || callback_cancellation.is_cancelled()),
     )?;
+    Ok(())
+}
+
+pub(super) fn with_resolution_progress_handler<T>(
+    conn: &mut Connection,
+    cancellation: &CancellationToken,
+    job: impl FnOnce(&mut Connection) -> Result<T>,
+) -> Result<T> {
+    install_cancellation_progress_handler(conn, cancellation)?;
     let result = catch_unwind(AssertUnwindSafe(|| job(conn)));
     let cleanup = conn.progress_handler(0, None::<fn() -> bool>);
     match result {
@@ -2014,7 +2022,8 @@ pub(super) fn insert_prepared_bundle_tx(
     if cancellation.is_cancelled() {
         return Ok(false);
     }
-    tx.execute("DELETE FROM surface_sets WHERE blob_id=?1", [blob_id])?;
+    super::sealed_families::prepare_cached(tx, "DELETE FROM surface_sets WHERE blob_id=?1")?
+        .execute([blob_id])?;
     let count_columns = RESOLUTION_MANIFEST_COUNT_COLUMNS.join(", ");
     let value_count = 5 + RESOLUTION_MANIFEST_COUNT_COLUMNS.len() + 2;
     let placeholders = (1..=value_count)
@@ -2043,7 +2052,8 @@ pub(super) fn insert_prepared_bundle_tx(
         bundle.payload_bytes,
     )?));
     assert_eq!(manifest_values.len(), value_count);
-    tx.execute(&manifest_sql, params_from_iter(&manifest_values))?;
+    super::sealed_families::prepare_cached(tx, &manifest_sql)?
+        .execute(params_from_iter(&manifest_values))?;
 
     let mut interner = IdentityInterner::default();
     for (spec, rows) in PreparedResolutionBundleRows::family_specs()
@@ -2117,10 +2127,11 @@ pub(super) fn insert_prepared_bundle_tx(
     let payload_bytes: i64 = tx
         .prepare_cached(resolution_manifest::COMPLETE_PUBLICATION_PAYLOAD_BYTES_SQL)?
         .query_row([blob_id], |row| row.get(0))?;
-    tx.execute(
+    super::sealed_families::prepare_cached(
+        tx,
         "UPDATE resolution_fragment_interiors SET payload_bytes = ?2 WHERE blob_id = ?1",
-        params![blob_id, payload_bytes],
-    )?;
+    )?
+    .execute(params![blob_id, payload_bytes])?;
     super::publication::seal(tx, "resolution_fragment_interiors", "blob_id", blob_id, &[])?;
     Ok(true)
 }
@@ -2196,6 +2207,8 @@ fn insert_row_families(
     }
     if !insert_json_rows(
         tx,
+        "resolution_sites",
+        "insert_resolution_sites",
         "INSERT INTO resolution_sites(
            blob_id, site, role, namespace, site_kind, start_byte, end_byte,
            unqualified, owner, receiver_origin, go_spelling_namespace, go_definition_namespaces, go_package_qualifier, prefix
@@ -2239,6 +2252,8 @@ fn insert_row_families(
     };
     if !insert_json_rows(
         tx,
+        "resolution_paths",
+        "insert_resolution_paths",
         "INSERT INTO resolution_paths(
            blob_id, path, start_node, start_lead_local, start_lead_identity,
            start_lead_scoped, end_node, end_lead_local, end_lead_identity,
@@ -2303,12 +2318,13 @@ fn insert_row_families(
     Ok(true)
 }
 
-/// Transport one table's rows in insertion order, bounded by SQLite's actual
-/// connection length limit. Measure encoded bytes, rather than guessing a row
-/// count: path bodies and spellings have variable lengths. The one parameter
-/// does not grow the bound-variable count. Nothing survives this publication.
+/// Transport one table's rows in insertion order using the writer chunk
+/// target and SQLite's connection length limit. Path bodies and spellings
+/// have variable encoded lengths. Nothing survives this publication.
 fn insert_json_rows<R: serde::Serialize>(
     tx: &Transaction<'_>,
+    table: &str,
+    statement_name: &str,
     sql: &str,
     rows: impl Iterator<Item = R>,
     cancellation: &CancellationToken,
@@ -2316,35 +2332,24 @@ fn insert_json_rows<R: serde::Serialize>(
     if cancellation.is_cancelled() {
         return Ok(false);
     }
-    let limit = usize::try_from(tx.limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH)?)
-        .expect("SQLite's length limit is nonnegative");
-    let mut statement = tx.prepare_cached(sql)?;
-    let mut batch = String::from("[");
-    for row in rows {
-        let row = serde_json::to_string(&row).expect("publication values serialize as JSON");
-        // Include the separating comma and closing bracket in the measurement.
-        if batch.len() > 1 && batch.len() + row.len() + 2 > limit {
+    let mut statement = super::sealed_families::prepare_cached(tx, sql)?;
+    if !super::for_each_json_array_batch_with_target(
+        tx,
+        table,
+        statement_name,
+        super::WRITER_JSON_ARRAY_BATCH_TARGET_BYTES,
+        rows,
+        |batch| {
             if cancellation.is_cancelled() {
                 return Ok(false);
             }
-            batch.push(']');
-            statement.execute([&batch])?;
-            batch.clear();
-            batch.push('[');
-        }
-        if batch.len() > 1 {
-            batch.push(',');
-        }
-        batch.push_str(&row);
-    }
-    if cancellation.is_cancelled() {
+            statement.execute([batch])?;
+            Ok(true)
+        },
+    )? {
         return Ok(false);
     }
-    if batch.len() > 1 {
-        batch.push(']');
-        statement.execute([&batch])?;
-    }
-    Ok(true)
+    Ok(!cancellation.is_cancelled())
 }
 
 /// Write the blob's `resolution_gaps` and `resolution_gap_reasons` rows
@@ -2374,6 +2379,8 @@ fn insert_gap_rows(
     }
     if !insert_json_rows(
         tx,
+        "resolution_gap_reasons",
+        "insert_resolution_gap_reasons",
         "INSERT INTO resolution_gap_reasons(blob_id, reason, site, origin) SELECT json_extract(value, '$[0]'),
                 json_extract(value, '$[1]'),
                 json_extract(value, '$[2]'),
@@ -2390,6 +2397,8 @@ fn insert_gap_rows(
     }
     if !insert_json_rows(
         tx,
+        "resolution_gaps",
+        "insert_resolution_gaps",
         "INSERT INTO resolution_gaps(blob_id, covers, subject, lookup, gap, reason) SELECT json_extract(value, '$[0]'),
                 json_extract(value, '$[1]'),
                 json_extract(value, '$[2]'),
@@ -2451,6 +2460,8 @@ fn insert_typed_fact_rows(
 
     if !insert_json_rows(
         tx,
+        "resolution_type_frontiers",
+        "insert_resolution_type_frontiers",
         "INSERT INTO resolution_type_frontiers(blob_id, slot, role, identity_reference) SELECT json_extract(value, '$[0]'),
                 json_extract(value, '$[1]'),
                 json_extract(value, '$[2]'),
@@ -3205,45 +3216,113 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13454: oversized resolution JSON batches amplify SQLite allocations"
+    )]
     fn json_publication_chunks_preserve_sqlite_values_and_rowids() {
-        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        use super::super::{
+            WRITER_JSON_ARRAY_BATCH_TARGET_BYTES as TARGET, observe_json_publication_batches,
+        };
+        use brokk_bifrost_core::analyzer::store_error::StoreErrorKind;
+        use std::sync::{Arc, Mutex};
+
+        const INSERT: &str = "INSERT INTO batched(ordinal,body,optional,flag) SELECT value->>0,jsonb(value->>1),value->>2,value->>3 FROM json_each(?1)";
+        let mut connection = Connection::open_in_memory().unwrap();
         connection.execute_batch("CREATE TABLE batched(id INTEGER PRIMARY KEY, ordinal INTEGER, body BLOB, optional TEXT, flag INTEGER);
                                   CREATE TABLE single(id INTEGER PRIMARY KEY, ordinal INTEGER, body BLOB, optional TEXT, flag INTEGER);").unwrap();
         let tx = connection.transaction().unwrap();
-        let text =
-            serde_json::to_string(&["quotes\" and slashes\\ and unicode \u{00e9}"; 8]).unwrap();
-        for ordinal in 0..10 {
-            tx.execute(
-                "INSERT INTO single(ordinal,body,optional,flag) VALUES(?1,jsonb(?2),?3,?4)",
-                params![ordinal, text, Option::<String>::None, ordinal % 2 == 0],
+        let detail =
+            serde_json::to_string(&"quotes\" and slashes\\ and unicode \u{00e9}".repeat(38_000))
+                .unwrap();
+        let large = serde_json::to_string(&"x".repeat(TARGET)).unwrap();
+        let rows = (0..8)
+            .map(|ordinal| (ordinal, &detail, None::<String>, ordinal % 2 == 0))
+            .chain([
+                (8, &large, Some("large".into()), true),
+                (9, &detail, None, false),
+            ])
+            .collect::<Vec<_>>();
+        let expected_sizes: Vec<_> = [
+            &rows[..2],
+            &rows[2..4],
+            &rows[4..6],
+            &rows[6..8],
+            &rows[8..9],
+            &rows[9..],
+        ]
+        .into_iter()
+        .map(|chunk| serde_json::to_string(chunk).unwrap().len())
+        .collect();
+        assert!(expected_sizes[..4].iter().all(|&bytes| bytes <= TARGET));
+        assert!(serde_json::to_string(&rows[..3]).unwrap().len() > TARGET);
+        assert!(expected_sizes[4] > TARGET);
+        tx.execute(
+            &INSERT.replace("INTO batched", "INTO single"),
+            [serde_json::to_string(&rows).unwrap()],
+        )
+        .unwrap();
+
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&sizes);
+        let trace = observe_json_publication_batches(&tx, "INSERT INTO batched", move |bytes| {
+            captured.lock().unwrap().push(bytes);
+        });
+        let publish = |rows: &[(i32, &String, Option<String>, bool)],
+                       cancellation: &CancellationToken| {
+            insert_json_rows(
+                &tx,
+                "batched",
+                "insert_batched",
+                INSERT,
+                rows.iter(),
+                cancellation,
             )
-            .unwrap();
-        }
-        // This is deliberately below the encoded batch size, above every
-        // individual row and SQL statement. Exercise the real SQLite boundary.
-        let previous = tx
-            .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1024)
-            .unwrap();
-        assert!(insert_json_rows(&tx,
-            "INSERT INTO batched(ordinal,body,optional,flag) SELECT json_extract(value,'$[0]'),jsonb(json_extract(value,'$[1]')),json_extract(value,'$[2]'),json_extract(value,'$[3]') FROM json_each(?1)",
-            (0..10).map(|ordinal| (ordinal, &text, Option::<String>::None, ordinal % 2 == 0)),
-            &CancellationToken::new()).unwrap());
-        tx.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, previous)
-            .unwrap();
-        let count: i64 = tx
-            .query_row("SELECT count(*) FROM batched", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(count, 10, "the chunked writer must run");
-        let different: i64 = tx
-            .query_row(
+        };
+        assert!(publish(&[], &CancellationToken::new()).unwrap());
+        assert!(sizes.lock().unwrap().is_empty());
+        assert!(publish(&rows, &CancellationToken::new()).unwrap());
+        assert_eq!(*sizes.lock().unwrap(), expected_sizes);
+        assert_eq!(
+            tx.query_row("SELECT count(*) FROM batched", [], |r| r.get::<_, usize>(0))
+                .unwrap(),
+            rows.len()
+        );
+        assert_eq!(
+            tx.query_row(
                 "SELECT count(*) FROM (SELECT * FROM single EXCEPT SELECT * FROM batched)",
                 [],
-                |row| row.get(0),
+                |r| r.get::<_, usize>(0),
             )
+            .unwrap(),
+            0,
+            "raw JSONB, nulls, flags and rowids must agree"
+        );
+        drop(trace);
+
+        tx.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, TARGET as i32)
             .unwrap();
+        let error = publish(&rows[8..9], &CancellationToken::new()).unwrap_err();
+        assert_eq!(error.kind(), StoreErrorKind::ValueTooLarge);
+        let message = error.to_string();
+        assert!(
+            message.contains("table: batched, statement: insert_batched"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("bound bytes: {}", expected_sizes[4])),
+            "{message}"
+        );
+
+        tx.execute("DELETE FROM batched", []).unwrap();
+        let cancellation = CancellationToken::new();
+        let signal = cancellation.clone();
+        let _trace =
+            observe_json_publication_batches(&tx, "INSERT INTO batched", move |_| signal.cancel());
+        assert!(!publish(&rows[..8], &cancellation).unwrap());
         assert_eq!(
-            different, 0,
-            "JSONB bytes, nulls, booleans and rowids are identical"
+            tx.query_row("SELECT count(*) FROM batched", [], |r| r.get::<_, usize>(0))
+                .unwrap(),
+            2
         );
     }
 

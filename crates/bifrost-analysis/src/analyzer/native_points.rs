@@ -4,22 +4,26 @@ use crate::CancellationToken;
 use crate::analyzer::Language;
 use crate::analyzer::languages::BoundedReceiverQuery;
 use crate::analyzer::resolution::{
-    FactProjectedTypeNodeForm, FactProjectedTypeShape, FactResolutionAnswer, ResolutionCompletion,
-    ResolutionIncompleteReason, ResolutionSlotValue, SemanticId,
+    FactProjectedTypeNodeForm, FactProjectedTypeShape, FactResolutionAnswer,
 };
+use brokk_bifrost_store_api::resolution::ResolutionCompletion;
+use brokk_bifrost_store_api::resolution::ResolutionIncompleteReason;
+use brokk_bifrost_store_api::resolution::ResolutionSlotValue;
+use brokk_bifrost_store_api::resolution::SemanticId;
 
 use crate::analyzer::resolution::{SelectedResolutionContextSet, SelectedSemanticLocator};
-use crate::analyzer::store::WorkspaceSnapshots;
 use crate::analyzer::store::resolution_operation::{
     ProjectedNativeMemberContext, SelectedNativeDefinition, SelectedNativeDefinitions,
     SelectedNativeNamedArgument, SelectedNativeReferenceTypes, SelectedNativeReferenceUnits,
     SelectedNativeTypes, SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
 };
+use brokk_bifrost_store_api::snapshot::WorkspaceSnapshots;
 
 use crate::analyzer::store::resolution_operation::{
-    SelectedResolutionContextMetrics, SelectedResolutionLocated, SelectedResolutionOperation,
-    SelectedResolutionOperationOutcome,
+    SelectedResolutionContextMetrics, SelectedResolutionOperation,
 };
+use brokk_bifrost_store_api::selection::SelectedResolutionLocated;
+use brokk_bifrost_store_api::selection::SelectedResolutionOperationOutcome;
 
 use crate::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
 use crate::analyzer::store::resolution_selection::SelectedResolutionLanguage;
@@ -125,7 +129,7 @@ struct NativePointEnvironment {
     generation: u64,
     snapshots: std::sync::Arc<WorkspaceSnapshots>,
     languages: Vec<SelectedResolutionLanguage>,
-    overlays: Vec<crate::analyzer::store::resolution_selection::SelectedResolutionOverlayMask>,
+    overlays: Vec<brokk_bifrost_store_api::selection::SelectedResolutionOverlayMask>,
     mounts:
         Vec<crate::analyzer::store::resolution_selection::SelectedResolutionContentMountRequest>,
 }
@@ -153,7 +157,7 @@ impl NativePointBatch {
         file: crate::analyzer::ProjectFile,
         source: std::sync::Arc<str>,
         cancellation: Option<&CancellationToken>,
-    ) -> crate::analyzer::store::Result<Option<Self>> {
+    ) -> brokk_bifrost_store_api::error::Result<Option<Self>> {
         let Some(scope) = analyzer.workspace_content_identity() else {
             return Ok(None);
         };
@@ -445,7 +449,9 @@ impl NativePointValue {
 }
 
 /// Preserve typed resolution invalidation at every native error boundary.
-pub(crate) fn native_store_error_kind(error: &crate::analyzer::store::StoreError) -> &'static str {
+pub(crate) fn native_store_error_kind(
+    error: &brokk_bifrost_store_api::error::StoreError,
+) -> &'static str {
     if error.is_stale_resolution() {
         "native_stale"
     } else {
@@ -726,7 +732,7 @@ pub fn selected_value_type_for_barrier(
     answer: &FactResolutionAnswer,
     query_result_slot: Option<SemanticId>,
 ) -> Result<
-    Option<crate::analyzer::resolution::ResolutionTypeRef>,
+    Option<brokk_bifrost_store_api::resolution::ResolutionTypeRef>,
     crate::analyzer::semantic::ValueTypeBarrierReason,
 > {
     let mut selection = BarrierValueTypeSelection::default();
@@ -739,7 +745,7 @@ pub fn selected_value_type_for_barrier(
 #[derive(Default)]
 #[doc(hidden)]
 pub struct BarrierValueTypeSelection {
-    selected: Option<crate::analyzer::resolution::ResolutionTypeRef>,
+    selected: Option<brokk_bifrost_store_api::resolution::ResolutionTypeRef>,
     incomplete: bool,
 }
 
@@ -750,7 +756,7 @@ impl BarrierValueTypeSelection {
         answer: &FactResolutionAnswer,
         query_result_slot: Option<SemanticId>,
     ) -> Result<
-        Option<crate::analyzer::resolution::ResolutionTypeRef>,
+        Option<brokk_bifrost_store_api::resolution::ResolutionTypeRef>,
         crate::analyzer::semantic::ValueTypeBarrierReason,
     > {
         use crate::analyzer::semantic::ValueTypeBarrierReason::{AmbiguousType, IncompleteType};
@@ -796,7 +802,7 @@ impl BarrierValueTypeSelection {
     pub fn finish(
         self,
     ) -> Result<
-        Option<crate::analyzer::resolution::ResolutionTypeRef>,
+        Option<brokk_bifrost_store_api::resolution::ResolutionTypeRef>,
         crate::analyzer::semantic::ValueTypeBarrierReason,
     > {
         if self.incomplete {
@@ -823,9 +829,9 @@ pub struct SelectedNativeImportModel {
     #[doc(hidden)]
     pub symbol: std::sync::Arc<crate::analyzer::semantic_model::SemanticModelSymbol>,
     #[doc(hidden)]
-    pub source_token: crate::analyzer::resolution::SemanticId,
+    pub source_token: brokk_bifrost_store_api::resolution::SemanticId,
     #[doc(hidden)]
-    pub gap_reason: crate::analyzer::resolution::SemanticId,
+    pub gap_reason: brokk_bifrost_store_api::resolution::SemanticId,
 }
 
 struct NativePointReference<'a> {
@@ -844,17 +850,24 @@ pub fn native_point_operation_inputs<A: LanguageAdapter>(
         std::sync::Arc<WorkspaceSnapshots>,
         Vec<SelectedResolutionLanguage>,
     ),
-    crate::analyzer::store::StoreError,
+    brokk_bifrost_store_api::error::StoreError,
 > {
     let language = inner.adapter().language();
     if matches!(
         language,
         Language::Java | Language::Kotlin | Language::Scala
     ) {
-        let storage_languages = ["java", "kotlin", "scala"].map(str::to_owned);
-        let snapshots = std::sync::Arc::new(
-            inner.selected_workspace_snapshots_for_current_languages(&storage_languages)?,
-        );
+        let snapshots = match inner.pinned_jvm_workspace_snapshots() {
+            Some(pinned) => pinned,
+            None => {
+                // Standalone non-composite analyzer fallback: select current
+                // JVM heads once for this whole operation.
+                let storage_languages = ["java", "kotlin", "scala"].map(str::to_owned);
+                std::sync::Arc::new(
+                    inner.selected_workspace_snapshots_for_current_languages(&storage_languages)?,
+                )
+            }
+        };
         let languages = [
             ("java", Language::Java),
             ("kotlin", Language::Kotlin),
@@ -868,6 +881,8 @@ pub fn native_point_operation_inputs<A: LanguageAdapter>(
         .collect();
         Ok((snapshots, languages))
     } else {
+        // #14426: direct operation openers can run before a query exists.
+        // Keep one lifecycle selection for this operation until entry owns it.
         let snapshots = inner.selected_workspace_snapshots();
         let languages = vec![SelectedResolutionLanguage::with_epoch(
             language.config_label(),
@@ -899,7 +914,7 @@ pub fn native_point_operation_open_count_for_test() -> usize {
 pub fn open_native_point_operation<'a, A: LanguageAdapter>(
     inner: &'a TreeSitterAnalyzer<A>,
     cancellation: &CancellationToken,
-) -> crate::analyzer::store::Result<SelectedResolutionOperationOpenOutcome<'a, 'a>> {
+) -> brokk_bifrost_store_api::error::Result<SelectedResolutionOperationOpenOutcome<'a, 'a>> {
     open_native_point_operation_with_input(inner, cancellation, |input| input)
 }
 
@@ -908,7 +923,7 @@ pub fn open_native_point_operation_with_services<'a, A: LanguageAdapter>(
     inner: &'a TreeSitterAnalyzer<A>,
     services: &'a dyn crate::analyzer::store::resolution_operation::SelectedAnalyzerServices,
     cancellation: &CancellationToken,
-) -> crate::analyzer::store::Result<SelectedResolutionOperationOpenOutcome<'a, 'a>> {
+) -> brokk_bifrost_store_api::error::Result<SelectedResolutionOperationOpenOutcome<'a, 'a>> {
     open_native_point_operation_with_input(inner, cancellation, |input| {
         input.with_analyzer(services)
     })
@@ -921,7 +936,7 @@ pub fn open_native_point_operation_with_input<'a, A: LanguageAdapter>(
     prepare_input: impl for<'selection> FnOnce(
         SelectedResolutionOperationInput<'a, 'selection>,
     ) -> SelectedResolutionOperationInput<'a, 'selection>,
-) -> crate::analyzer::store::Result<SelectedResolutionOperationOpenOutcome<'a, 'a>> {
+) -> brokk_bifrost_store_api::error::Result<SelectedResolutionOperationOpenOutcome<'a, 'a>> {
     #[cfg(any(test, feature = "test-support"))]
     NATIVE_POINT_OPERATION_OPEN_COUNT.with(|count| count.set(count.get().saturating_add(1)));
     let language = inner.adapter().language();
@@ -931,7 +946,7 @@ pub fn open_native_point_operation_with_input<'a, A: LanguageAdapter>(
         .any(|selected| selected.semantic_language() == language)
     {
         return Ok(SelectedResolutionOperationOpenOutcome::Unavailable(
-            crate::analyzer::store::resolution_selection::SelectedResolutionUnavailable::MissingWorkspaceSnapshot {
+            brokk_bifrost_store_api::selection::SelectedResolutionUnavailable::MissingWorkspaceSnapshot {
                 storage_language: language.config_label().to_owned(),
             },
         ));
@@ -952,17 +967,385 @@ pub fn open_native_point_operation_with_input<'a, A: LanguageAdapter>(
                 return Ok(SelectedResolutionOperationOpenOutcome::Cancelled);
             }
         };
-    let input = SelectedResolutionOperationInput::new(
-        inner.project(),
-        inner.workspace_id(),
-        snapshots.as_ref(),
-        &languages,
-        &masks,
-    )
-    .with_content_mounts(content_mounts);
+    let input = with_request_hierarchy_crosswalks(
+        inner,
+        SelectedResolutionOperationInput::new(
+            inner.project(),
+            inner.workspace_id(),
+            snapshots.as_ref(),
+            &languages,
+            &masks,
+        )
+        .with_content_mounts(content_mounts),
+    );
     inner
         .analyzer_store()
         .open_selected_resolution_operation(prepare_input(input), cancellation)
+}
+
+brokk_bifrost_core::domain_memo_set! {
+    /// Mount crosswalks that this request's selected operations built
+    /// (#14616). A Python class question opens its own operation, so without
+    /// reuse one policy run projected a generated file's crosswalk once per
+    /// class in it. The memo is request-scoped (it dies with the analyzer's
+    /// query read cache) and its region is charged to the analyzer's retention
+    /// budget.
+    struct HierarchyCrosswalks {
+        entries: brokk_bifrost_core::domain_memo::ReplayingRegion<
+            RequestHierarchyCrosswalkKey,
+            PublishedHierarchyCrosswalk,
+        >,
+    }
+}
+
+/// A crosswalk's key within the outer request that built it. Overlapping
+/// requests on one analyzer share the query's memo registry, and a build may
+/// read request-pinned inputs, so another request never reuses it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RequestHierarchyCrosswalkKey {
+    request: u64,
+    key: crate::analyzer::store::resolution_operation::native_units::HierarchyCrosswalkKey,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for RequestHierarchyCrosswalkKey {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<u64>() + self.key.retained_bytes()
+    }
+}
+
+/// A complete crosswalk with the read receipt of the build that made it.
+struct PublishedHierarchyCrosswalk {
+    crosswalk: std::sync::Arc<
+        dyn crate::analyzer::store::resolution_operation::native_units::HeldHierarchyCrosswalk,
+    >,
+    receipt: crate::analyzer::common::QueryCacheBuildReceipt,
+}
+
+/// A published crosswalk as an operation holds it: the budgeted handle keeps
+/// its bytes charged until the operation drops it.
+struct LeasedHierarchyCrosswalk {
+    published: brokk_bifrost_core::retention_budget::BudgetedValue<PublishedHierarchyCrosswalk>,
+    /// The read capture its receipt last reached. A walk asks one capture
+    /// for many classes of a file, and replaying the receipt again there
+    /// would visit every key once per class.
+    replayed_into: std::sync::Mutex<std::sync::Weak<crate::analyzer::ReadLedger>>,
+    /// Reusable only in the capture that built it, replaying its receipt on
+    /// every reuse: the receipt carries that capture's unattributed mark,
+    /// which another capture must not inherit.
+    capture_bound: bool,
+}
+
+impl LeasedHierarchyCrosswalk {
+    /// A crosswalk whose reads the current capture already holds: the build
+    /// forwarded them, or the memo hit replayed them.
+    fn new(
+        published: brokk_bifrost_core::retention_budget::BudgetedValue<PublishedHierarchyCrosswalk>,
+        capture_bound: bool,
+    ) -> Self {
+        Self {
+            published,
+            capture_bound,
+            replayed_into: std::sync::Mutex::new(
+                crate::analyzer::i_analyzer::current_thread_read_ledger()
+                    .map_or_else(std::sync::Weak::new, |ledger| {
+                        std::sync::Arc::downgrade(&ledger)
+                    }),
+            ),
+        }
+    }
+}
+
+impl crate::analyzer::store::resolution_operation::native_units::HeldHierarchyCrosswalk
+    for LeasedHierarchyCrosswalk
+{
+    fn crosswalk(
+        &self,
+    ) -> &crate::analyzer::store::resolution_operation::native_units::HierarchyCrosswalk {
+        self.published.crosswalk.crosswalk()
+    }
+    fn reusable(&self) -> bool {
+        !self.capture_bound
+            || crate::analyzer::i_analyzer::current_thread_read_ledger().is_some_and(|current| {
+                self.replayed_into
+                    .lock()
+                    .expect("crosswalk replay record poisoned")
+                    .upgrade()
+                    .is_some_and(|built_in| std::sync::Arc::ptr_eq(&built_in, &current))
+            })
+    }
+    fn holdable(&self) -> bool {
+        matches!(
+            self.published,
+            brokk_bifrost_core::retention_budget::BudgetedValue::Retained(_)
+        )
+    }
+    fn replay(&self) {
+        let current = crate::analyzer::i_analyzer::current_thread_read_ledger();
+        let mut replayed_into = self
+            .replayed_into
+            .lock()
+            .expect("crosswalk replay record poisoned");
+        if let Some(current) = &current
+            && !self.capture_bound
+            && replayed_into
+                .upgrade()
+                .is_some_and(|last| std::sync::Arc::ptr_eq(&last, current))
+        {
+            return;
+        }
+        self.published.receipt.replay();
+        *replayed_into = current.map_or_else(std::sync::Weak::new, |ledger| {
+            std::sync::Arc::downgrade(&ledger)
+        });
+    }
+}
+impl brokk_bifrost_core::domain_memo::ReplayEntry for PublishedHierarchyCrosswalk {}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for PublishedHierarchyCrosswalk {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.crosswalk.crosswalk().retained_bytes()
+            + self.receipt.allocated_bytes()
+    }
+}
+
+/// The share handed to every selected operation this analyzer opens: its
+/// request's memo, or within no request a memo of the operation's own.
+struct RequestHierarchyCrosswalks<'a> {
+    analyzer: &'a dyn crate::analyzer::IAnalyzer,
+    memo: std::sync::Arc<HierarchyCrosswalks>,
+    request: u64,
+}
+
+impl crate::analyzer::store::resolution_operation::native_units::HierarchyCrosswalkShare
+    for RequestHierarchyCrosswalks<'_>
+{
+    /// Restore the crosswalk another operation of this request built,
+    /// replaying that build's reads into the caller's ledger, or build it,
+    /// keeping its receipt, and publish it when the build is complete.
+    fn crosswalk(
+        &self,
+        key: Option<
+            crate::analyzer::store::resolution_operation::native_units::HierarchyCrosswalkKey,
+        >,
+        build: &mut dyn FnMut() -> brokk_bifrost_store_api::error::Result<
+            crate::analyzer::store::resolution_operation::native_units::HierarchyCrosswalkBuild,
+        >,
+    ) -> brokk_bifrost_store_api::error::Result<
+        crate::analyzer::store::resolution_operation::native_units::HierarchyCrosswalkBuild,
+    > {
+        use crate::analyzer::store::resolution_operation::native_units::HierarchyCrosswalkBuild;
+        use brokk_bifrost_core::retention_budget::BudgetedValue;
+        let key = key.map(|key| RequestHierarchyCrosswalkKey {
+            request: self.request,
+            key,
+        });
+        if let Some(published) = key.as_ref().and_then(|key| {
+            self.memo
+                .entries
+                .get(key, |published| published.receipt.replay())
+        }) {
+            return Ok(HierarchyCrosswalkBuild::Ready(std::sync::Arc::new(
+                LeasedHierarchyCrosswalk::new(BudgetedValue::Retained(published), false),
+            )));
+        }
+        let (built, receipt) =
+            crate::analyzer::common::capture_query_cache_build(self.analyzer, build);
+        let crosswalk = match built? {
+            HierarchyCrosswalkBuild::Ready(crosswalk) => crosswalk,
+            stopped => return Ok(stopped),
+        };
+        // A build that depended on budget, cancellation or a store failure is
+        // used once: a later lookup builds afresh and sees the failure or stop
+        // as it is then.
+        if !receipt.request_memo_admissible() {
+            return Ok(HierarchyCrosswalkBuild::Ready(crosswalk));
+        }
+        // A build whose reads were not all attributed is never published, and
+        // is reused only in the capture that built it, replaying its receipt
+        // there each time: another capture must not inherit the mark.
+        if receipt.unattributed_reads() > 0 {
+            return Ok(HierarchyCrosswalkBuild::Ready(std::sync::Arc::new(
+                LeasedHierarchyCrosswalk::new(
+                    BudgetedValue::request_only(PublishedHierarchyCrosswalk { crosswalk, receipt }),
+                    true,
+                ),
+            )));
+        }
+        let published = PublishedHierarchyCrosswalk { crosswalk, receipt };
+        // A complete build is published; a private build stays with this
+        // operation. A refused or closed region returns the build
+        // request-owned; either way the operation holds it with its receipt.
+        let held = match key {
+            Some(key) => self.memo.entries.insert(key, published),
+            None => BudgetedValue::request_only(published),
+        };
+        Ok(HierarchyCrosswalkBuild::Ready(std::sync::Arc::new(
+            LeasedHierarchyCrosswalk::new(held, false),
+        )))
+    }
+}
+
+/// Give a selected operation the crosswalks of the analyzer's active outer
+/// request. Within no request the operation gets a memo of its own, charged
+/// to the analyzer's budget.
+#[doc(hidden)]
+pub fn with_request_hierarchy_crosswalks<'a, 'selection, A: LanguageAdapter>(
+    inner: &'a TreeSitterAnalyzer<A>,
+    input: SelectedResolutionOperationInput<'a, 'selection>,
+) -> SelectedResolutionOperationInput<'a, 'selection> {
+    let request = crate::analyzer::i_analyzer::current_outer_request();
+    let memo = match (
+        inner.active_query_request_memo::<HierarchyCrosswalks>(),
+        &request,
+    ) {
+        (Some(memo), Some(_)) => memo,
+        _ => inner.standalone_request_memo::<HierarchyCrosswalks>(),
+    };
+    input.with_hierarchy_crosswalks(std::sync::Arc::new(RequestHierarchyCrosswalks {
+        analyzer: inner,
+        memo,
+        request: request.map_or(0, |request| request.id()),
+    }))
+}
+
+brokk_bifrost_core::domain_memo_set! {
+    /// Pure persisted reads that this request's selected point operations
+    /// made (#15340). Every JVM call site opens its own operation, and without
+    /// reuse each one reread the same rows of the file it resolves in: on one
+    /// Scala file of 159 call sites, 145,734 reference local-path evidence
+    /// reads for 1,693 distinct sites. A call-target batch is too small an
+    /// owner, because one file's sites reach the resolver through several
+    /// batches. The memo is request-scoped (it dies with the analyzer's query
+    /// read cache) and its region is charged to the analyzer's retention
+    /// budget.
+    struct RequestPointReads {
+        entries: brokk_bifrost_core::domain_memo::ReplayingRegion<
+            RequestPointReadKey,
+            PublishedPointRead,
+        >,
+    }
+}
+
+/// A point read's key within the outer request that made it. Overlapping
+/// requests on one analyzer share the query's memo registry, and a read
+/// may depend on request-pinned inputs, so another request never reuses it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RequestPointReadKey {
+    request: u64,
+    key: crate::analyzer::store::resolution_operation::PointReadKey,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for RequestPointReadKey {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<u64>() + self.key.retained_bytes()
+    }
+}
+
+/// One read's rows with the read receipt of the operation that made it.
+struct PublishedPointRead {
+    rows: crate::analyzer::store::resolution_operation::PointReadRows,
+    receipt: crate::analyzer::common::QueryCacheBuildReceipt,
+}
+impl brokk_bifrost_core::domain_memo::ReplayEntry for PublishedPointRead {}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for PublishedPointRead {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of_val(&self.receipt)
+            + self.rows.retained_bytes()
+            + self.receipt.allocated_bytes()
+    }
+}
+
+/// The share handed to a native point's selected operation: its request's
+/// point reads.
+struct RequestPointReadShare<'a> {
+    analyzer: &'a dyn crate::analyzer::IAnalyzer,
+    memo: std::sync::Arc<RequestPointReads>,
+    request: u64,
+}
+
+impl crate::analyzer::store::resolution_operation::PointReadShare for RequestPointReadShare<'_> {
+    /// Return the rows another operation of this request read, replaying that
+    /// read's receipt into the caller's ledger, or read them, keeping the
+    /// receipt, and publish them when the read is complete. The caller gets
+    /// its own copy either way, so an eviction never frees rows in use.
+    fn rows(
+        &self,
+        key: crate::analyzer::store::resolution_operation::PointReadKey,
+        read: &mut dyn FnMut() -> brokk_bifrost_store_api::error::Result<
+            Option<crate::analyzer::store::resolution_operation::PointReadRows>,
+        >,
+    ) -> brokk_bifrost_store_api::error::Result<
+        Option<crate::analyzer::store::resolution_operation::PointReadRows>,
+    > {
+        let key = RequestPointReadKey {
+            request: self.request,
+            key,
+        };
+        if let Some(published) = self
+            .memo
+            .entries
+            .get(&key, |published| published.receipt.replay())
+        {
+            #[cfg(any(test, feature = "test-support"))]
+            REQUEST_POINT_READ_HITS.with(|hits| hits.set(hits.get() + 1));
+            return Ok(Some(published.rows.clone()));
+        }
+        let (rows, receipt) =
+            crate::analyzer::common::capture_query_cache_build(self.analyzer, read);
+        let Some(rows) = rows? else {
+            return Ok(None);
+        };
+        // A read that depended on budget, cancellation or a store failure, or
+        // whose reads were not all attributed, serves only its own operation.
+        if receipt.request_memo_admissible() && receipt.unattributed_reads() == 0 {
+            // A refused or closed region keeps nothing; the caller has its rows.
+            drop(self.memo.entries.insert(
+                key,
+                PublishedPointRead {
+                    rows: rows.clone(),
+                    receipt,
+                },
+            ));
+        }
+        Ok(Some(rows))
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static REQUEST_POINT_READ_HITS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The active request's published point reads, and the hits this thread has
+/// taken from any request's since the process started.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn request_point_read_counts_for_test<A: LanguageAdapter>(
+    inner: &TreeSitterAnalyzer<A>,
+) -> (usize, usize) {
+    (
+        inner
+            .active_query_request_memo::<RequestPointReads>()
+            .map_or(0, |memo| memo.entries.stats().entries),
+        REQUEST_POINT_READ_HITS.with(Cell::get),
+    )
+}
+
+/// The point reads of the analyzer's active outer request, for one selected
+/// operation. Within no request an operation shares nothing.
+fn request_point_reads<'a, A: LanguageAdapter>(
+    inner: &TreeSitterAnalyzer<A>,
+    analyzer: &'a dyn crate::analyzer::IAnalyzer,
+) -> Option<std::sync::Arc<dyn crate::analyzer::store::resolution_operation::PointReadShare + 'a>> {
+    let memo = inner.active_query_request_memo::<RequestPointReads>()?;
+    let request = crate::analyzer::i_analyzer::current_outer_request()?;
+    Some(std::sync::Arc::new(RequestPointReadShare {
+        analyzer,
+        memo,
+        request: request.id(),
+    }))
 }
 
 #[doc(hidden)]
@@ -974,7 +1357,7 @@ pub fn resolve_native_definition_bounded<A: LanguageAdapter>(
         &SelectedResolutionOperation<'_, '_>,
         &str,
         &CancellationToken,
-    ) -> crate::analyzer::store::Result<NativePointContext>,
+    ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
     after_open: impl FnOnce(),
 ) -> BoundedResolution<DefinitionLookupOutcome> {
     match resolve_native_definition_answer_bounded(
@@ -1012,7 +1395,7 @@ pub fn resolve_native_definition_answer_bounded<A: LanguageAdapter, T>(
         &SelectedResolutionOperation<'_, '_>,
         &str,
         &CancellationToken,
-    ) -> crate::analyzer::store::Result<NativePointContext>,
+    ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
     after_open: impl FnOnce(),
     project: impl FnOnce(&SelectedNativeReferenceUnits) -> T,
 ) -> BoundedResolution<(DefinitionLookupOutcome, Option<T>)> {
@@ -1042,7 +1425,7 @@ pub fn resolve_native_definition_bounded_in_batch<A: LanguageAdapter>(
         &SelectedResolutionOperation<'_, '_>,
         &str,
         &CancellationToken,
-    ) -> crate::analyzer::store::Result<NativePointContext>,
+    ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
     after_open: impl FnOnce(),
 ) -> BoundedResolution<DefinitionLookupOutcome> {
     match resolve_native_definition_reference(
@@ -1085,7 +1468,7 @@ pub fn resolve_native_definition_answer_bounded_in_batch<A: LanguageAdapter, T>(
         &SelectedResolutionOperation<'_, '_>,
         &str,
         &CancellationToken,
-    ) -> crate::analyzer::store::Result<NativePointContext>,
+    ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
     after_open: impl FnOnce(),
     project: impl FnOnce(&SelectedNativeReferenceUnits) -> T,
 ) -> BoundedResolution<(DefinitionLookupOutcome, Option<T>)> {
@@ -1110,7 +1493,7 @@ fn resolve_native_definition_reference<A: LanguageAdapter, T>(
         &SelectedResolutionOperation<'_, '_>,
         &str,
         &CancellationToken,
-    ) -> crate::analyzer::store::Result<NativePointContext>,
+    ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
     after_open: impl FnOnce(),
     project: impl FnOnce(&SelectedNativeReferenceUnits) -> T,
 ) -> BoundedResolution<(DefinitionLookupOutcome, Option<T>)> {
@@ -1157,7 +1540,7 @@ fn resolve_native_definition_reference<A: LanguageAdapter, T>(
             }
         },
         |site, kind, message, certificate| {
-            use crate::analyzer::store::resolution_operation::ReferenceInventoryCompleteness;
+            use brokk_bifrost_store_api::selection::ReferenceInventoryCompleteness;
             let mut outcome = unavailable_definition(site, kind, message);
             outcome.inventory_evidence = certificate.clone();
             match certificate {
@@ -1230,7 +1613,7 @@ fn resolve_native_point_bounded<A: LanguageAdapter, T, O>(
         &SelectedResolutionOperation<'_, '_>,
         &str,
         &CancellationToken,
-    ) -> crate::analyzer::store::Result<NativePointContext>,
+    ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
     after_open: impl FnOnce(),
     resolve: impl FnOnce(
         SelectedResolutionOperation<'_, '_>,
@@ -1238,10 +1621,10 @@ fn resolve_native_point_bounded<A: LanguageAdapter, T, O>(
         &SelectedSemanticLocator,
         &CancellationToken,
         Option<(
-            crate::analyzer::resolution::SemanticId,
-            crate::analyzer::resolution::SemanticId,
+            brokk_bifrost_store_api::resolution::SemanticId,
+            brokk_bifrost_store_api::resolution::SemanticId,
         )>,
-    ) -> crate::analyzer::store::Result<
+    ) -> brokk_bifrost_store_api::error::Result<
         BoundedResolution<SelectedResolutionOperationOutcome<SelectedResolutionLocated<T>>>,
     >,
     adapt: impl FnOnce(
@@ -1253,7 +1636,7 @@ fn resolve_native_point_bounded<A: LanguageAdapter, T, O>(
         &ResolvedReferenceSite,
         &str,
         String,
-        Option<crate::analyzer::store::resolution_operation::ReferenceInventoryCompleteness>,
+        Option<brokk_bifrost_store_api::selection::ReferenceInventoryCompleteness>,
     ) -> O,
 ) -> BoundedResolution<O> {
     let NativePointReference {
@@ -1280,7 +1663,7 @@ fn resolve_native_point_bounded<A: LanguageAdapter, T, O>(
             "selected native declaration identities are not authoritative".into(),
         );
     }
-    let attempt = || -> Result<_, crate::analyzer::store::StoreError> {
+    let attempt = || -> Result<_, brokk_bifrost_store_api::error::StoreError> {
         let language = inner.adapter().language();
         #[cfg(any(test, feature = "test-support"))]
         let frozen = batch.filter(|batch| batch.current(query.analyzer));
@@ -1336,6 +1719,10 @@ fn resolve_native_point_bounded<A: LanguageAdapter, T, O>(
         )
         .with_content_mounts(content_mounts)
         .with_analyzer(&services);
+        let input = match request_point_reads(inner, query.analyzer) {
+            Some(share) => input.with_point_reads(share),
+            None => input,
+        };
         let operation = match inner
             .analyzer_store()
             .open_selected_resolution_operation(input, &cancellation)?
@@ -2223,7 +2610,7 @@ fn record_native_callable_applicability(
     analyzer: &dyn crate::analyzer::IAnalyzer,
     answer: &crate::analyzer::resolution::FactResolutionAnswer,
     definitions: &std::collections::HashMap<
-        crate::analyzer::resolution::SemanticId,
+        brokk_bifrost_store_api::resolution::SemanticId,
         crate::analyzer::CodeUnit,
     >,
     member_contexts: &[ProjectedNativeMemberContext],
@@ -2287,7 +2674,7 @@ pub fn resolve_native_type_bounded<A: LanguageAdapter>(
         &SelectedResolutionOperation<'_, '_>,
         &str,
         &CancellationToken,
-    ) -> crate::analyzer::store::Result<NativePointContext>,
+    ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
     after_open: impl FnOnce(),
 ) -> BoundedResolution<TypeLookupOutcome> {
     // A plain type lookup consumes the rendered result only. Keep static-term
@@ -2335,7 +2722,7 @@ pub fn resolve_native_observed_value_type_bounded<A: LanguageAdapter>(
         &SelectedResolutionOperation<'_, '_>,
         &str,
         &CancellationToken,
-    ) -> crate::analyzer::store::Result<NativePointContext>,
+    ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
     translate: impl FnOnce(
         &SelectedNativeReferenceTypes,
     ) -> crate::analyzer::semantic::ObservedValueType,
@@ -2391,7 +2778,7 @@ pub fn resolve_native_expression_value_type_bounded<A: LanguageAdapter>(
         &SelectedResolutionOperation<'_, '_>,
         &str,
         &CancellationToken,
-    ) -> crate::analyzer::store::Result<NativePointContext>,
+    ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
     after_open: impl FnOnce(),
 ) -> BoundedResolution<NativeExpressionValueTypeLookup> {
     resolve_native_expression_type_projection_bounded(
@@ -2418,7 +2805,7 @@ pub fn resolve_native_call_argument_type_bounded<A: LanguageAdapter>(
         &SelectedResolutionOperation<'_, '_>,
         &str,
         &CancellationToken,
-    ) -> crate::analyzer::store::Result<NativePointContext>,
+    ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
     after_open: impl FnOnce(),
 ) -> BoundedResolution<NativeExpressionValueTypeLookup> {
     resolve_native_expression_type_projection_bounded(
@@ -2445,7 +2832,7 @@ pub fn resolve_native_expression_value_type_bounded_in_batch<A: LanguageAdapter>
         &SelectedResolutionOperation<'_, '_>,
         &str,
         &CancellationToken,
-    ) -> crate::analyzer::store::Result<NativePointContext>,
+    ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
     after_open: impl FnOnce(),
 ) -> BoundedResolution<NativeExpressionValueTypeLookup> {
     resolve_native_expression_type_projection_bounded(
@@ -2472,7 +2859,7 @@ pub fn resolve_native_call_argument_type_bounded_in_batch<A: LanguageAdapter>(
         &SelectedResolutionOperation<'_, '_>,
         &str,
         &CancellationToken,
-    ) -> crate::analyzer::store::Result<NativePointContext>,
+    ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
     after_open: impl FnOnce(),
 ) -> BoundedResolution<NativeExpressionValueTypeLookup> {
     resolve_native_expression_type_projection_bounded(
@@ -2496,7 +2883,7 @@ fn resolve_native_expression_type_projection_bounded<A: LanguageAdapter>(
         &SelectedResolutionOperation<'_, '_>,
         &str,
         &CancellationToken,
-    ) -> crate::analyzer::store::Result<NativePointContext>,
+    ) -> brokk_bifrost_store_api::error::Result<NativePointContext>,
     after_open: impl FnOnce(),
 ) -> BoundedResolution<NativeExpressionValueTypeLookup> {
     let query = reference.query;
@@ -2544,8 +2931,8 @@ fn resolve_native_expression_type_projection_bounded<A: LanguageAdapter>(
 fn project_native_static_type(
     answer: &SelectedNativeReferenceTypes,
 ) -> Option<crate::analyzer::semantic_model::TypeRef> {
-    use crate::analyzer::resolution::SemanticId;
     use crate::analyzer::semantic_model::TypeRef;
+    use brokk_bifrost_store_api::resolution::SemanticId;
     let SelectedNativeTypes::Ready {
         nominal,
         intrinsic,
@@ -3103,16 +3490,16 @@ fn adapt_type_answer_with_spelling(
 fn render_projected_type_shape(
     shape: &FactProjectedTypeShape,
     nominal: &[(
-        crate::analyzer::resolution::SemanticId,
+        brokk_bifrost_store_api::resolution::SemanticId,
         SelectedNativeDefinition,
     )],
     intrinsic: &[crate::analyzer::resolution::FactIntrinsicTypeDescriptor],
     external_owners: &[(
-        crate::analyzer::resolution::SemanticId,
+        brokk_bifrost_store_api::resolution::SemanticId,
         crate::analyzer::resolution::ExternalOwnerIdentity,
     )],
 ) -> Option<(String, Vec<crate::analyzer::CodeUnit>)> {
-    use crate::analyzer::resolution::SemanticId;
+    use brokk_bifrost_store_api::resolution::SemanticId;
 
     let mut definitions = std::collections::BTreeMap::<String, crate::analyzer::CodeUnit>::new();
     let spelling = render_type_shape_with(shape, |node, rendered| {
@@ -3187,7 +3574,7 @@ pub fn render_type_shape_with(
     shape: &FactProjectedTypeShape,
     render: impl FnMut(
         &crate::analyzer::resolution::FactProjectedTypeNode,
-        &std::collections::HashMap<crate::analyzer::resolution::SemanticId, String>,
+        &std::collections::HashMap<brokk_bifrost_store_api::resolution::SemanticId, String>,
     ) -> Option<String>,
 ) -> Option<String> {
     crate::analyzer::resolution::fact_resolution::fold_projected_type_shape_with(shape, render)

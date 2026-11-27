@@ -50,16 +50,13 @@ mod rust_indirect_table_tests {
         let routes = conn
             .prepare(
                 "SELECT route.target_module_path, route.target_name
-                 FROM rust_crate_root_references AS route
-                 JOIN rust_crate_topologies AS owner USING(topology_id)
+                 FROM rust_placement_root_routes AS route
+                 JOIN rust_resolution_unit_summary_contexts AS owner USING(summary_id)
+                 JOIN rust_placement_root_route_publications AS publication USING(authority_digest)
                  WHERE owner.crate_name='client' AND owner.target_kind='lib'
-                   AND route.target_crate_key=?1
+                   AND route.target_unit_key=?1
                    AND route.target_module_path='crate' AND route.target_name='exported'
-                   AND route.blob_id=(
-                     SELECT source.blob_id FROM rust_crate_container_sources AS source
-                     WHERE source.topology_id=route.topology_id
-                       AND source.rel_path='client/src/lib.rs'
-                   )",
+                   AND route.rel_path='client/src/lib.rs'",
             )
             .unwrap()
             .query_map([api_key], |row| {
@@ -68,6 +65,17 @@ mod rust_indirect_table_tests {
             .unwrap()
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
+        let coverage_count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM rust_placement_root_route_publications",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            coverage_count, 1,
+            "expected closed coverage for the macro prefix"
+        );
         assert_eq!(routes, [("crate".into(), "exported".into())]);
     }
 
@@ -114,14 +122,15 @@ SELECT
  EXISTS(
    SELECT 1
    FROM selected_rust_container_placements AS placement
-   JOIN rust_crate_dependencies AS dependency USING(topology_id)
+   JOIN selected_rust_unit_summaries AS selected ON selected.summary_id=placement.summary_id
+   JOIN rust_crate_dependencies AS dependency ON dependency.topology_id=selected.topology_id
    WHERE placement.mount_ordinal=?1 AND dependency.extern_name=?2
  ),
  EXISTS(
    SELECT 1
    FROM selected_rust_container_placements AS placement
    JOIN rust_crate_versions AS current_version
-     ON current_version.topology_id=placement.topology_id
+     ON current_version.topology_id=(SELECT topology_id FROM selected_rust_unit_summaries WHERE summary_id=placement.summary_id)
     AND current_version.valid_until IS NULL
     AND current_version.manifest_file_version_id IS NOT NULL
    JOIN selected_rust_crates AS sibling

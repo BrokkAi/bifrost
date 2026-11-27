@@ -5423,27 +5423,27 @@ pub(super) fn validate_dependency_evidence_filter(
     }
     let go_ecosystem = matches!(
         filter.ecosystems.as_slice(),
-        [ecosystem] if ecosystem == brokk_bifrost_go_analysis::analyzer::GO_MODULE_ECOSYSTEM
-            || ecosystem == brokk_bifrost_go_analysis::analyzer::GO_TOOLCHAIN_ECOSYSTEM
+        [ecosystem] if ecosystem == brokk_bifrost_go::version::GO_MODULE_ECOSYSTEM
+            || ecosystem == brokk_bifrost_go::version::GO_TOOLCHAIN_ECOSYSTEM
     );
     let ruby_ecosystem = matches!(
         filter.ecosystems.as_slice(),
-        [ecosystem] if ecosystem == brokk_bifrost_ruby_analysis::analyzer::RUBYGEMS_ECOSYSTEM
-            || ecosystem == brokk_bifrost_ruby_analysis::analyzer::RUBY_TOOLCHAIN_ECOSYSTEM
+        [ecosystem] if ecosystem == brokk_bifrost_ruby::version::RUBYGEMS_ECOSYSTEM
+            || ecosystem == brokk_bifrost_ruby::version::RUBY_TOOLCHAIN_ECOSYSTEM
     );
     let composer_ecosystem = matches!(
         filter.ecosystems.as_slice(),
-        [ecosystem] if ecosystem == brokk_bifrost_php_analysis::analyzer::COMPOSER_ECOSYSTEM
-            || ecosystem == brokk_bifrost_php_analysis::analyzer::PHP_TOOLCHAIN_ECOSYSTEM
+        [ecosystem] if ecosystem == brokk_bifrost_php::version::COMPOSER_ECOSYSTEM
+            || ecosystem == brokk_bifrost_php::version::PHP_TOOLCHAIN_ECOSYSTEM
     );
     let maven_ecosystem = matches!(
         filter.ecosystems.as_slice(),
-        [ecosystem] if ecosystem == brokk_bifrost_jvm_analysis::analyzer::MAVEN_ECOSYSTEM
-            || ecosystem == brokk_bifrost_jvm_analysis::analyzer::JVM_TOOLCHAIN_ECOSYSTEM
+        [ecosystem] if ecosystem == brokk_bifrost_jvm::version::MAVEN_ECOSYSTEM
+            || ecosystem == brokk_bifrost_jvm::version::JVM_TOOLCHAIN_ECOSYSTEM
     );
     if !filter.version_ranges.is_empty()
         && filter.ecosystems != ["cargo"]
-        && filter.ecosystems != [brokk_bifrost_rust_analysis::analyzer::RUST_TOOLCHAIN_ECOSYSTEM]
+        && filter.ecosystems != [brokk_bifrost_rust::ecosystem::RUST_TOOLCHAIN_ECOSYSTEM]
         && filter.ecosystems != ["npm"]
         && filter.ecosystems != ["nuget"]
         && !go_ecosystem
@@ -5472,9 +5472,7 @@ pub(super) fn validate_dependency_evidence_filter(
         ));
     }
     for (index, association) in filter.lock_associations.iter().enumerate() {
-        if !brokk_bifrost_rust_analysis::analyzer::CARGO_LOCK_ASSOCIATIONS
-            .contains(&association.as_str())
-        {
+        if !brokk_bifrost_rust::ecosystem::CARGO_LOCK_ASSOCIATIONS.contains(&association.as_str()) {
             return Err(QueryError::new(
                 index_path(&child_path(path, "lock_associations"), index),
                 "unknown Cargo lock association",
@@ -5483,33 +5481,20 @@ pub(super) fn validate_dependency_evidence_filter(
     }
     for (index, range) in filter.version_ranges.iter().enumerate() {
         let error = if filter.ecosystems == ["npm"] {
-            brokk_bifrost_js_ts_analysis::dependency_evidence::NpmVersionRange::parse(range)
+            brokk_bifrost_js_ts::npm_version::NpmVersionRange::parse(range)
                 .err()
                 .map(|e| e.to_string())
         } else if filter.ecosystems == ["nuget"] {
-            brokk_bifrost_csharp_analysis::dependency_evidence::NugetVersionRange::parse(range)
-                .err()
+            brokk_bifrost_csharp::nuget_version::NugetVersionRange::parse(range).err()
         } else if go_ecosystem {
-            brokk_bifrost_go_analysis::analyzer::GoVersionRange::parse(&filter.ecosystems[0], range)
-                .err()
+            brokk_bifrost_go::version::GoVersionRange::parse(&filter.ecosystems[0], range).err()
         } else if ruby_ecosystem {
-            brokk_bifrost_ruby_analysis::analyzer::RubyVersionRange::parse(
-                &filter.ecosystems[0],
-                range,
-            )
-            .err()
+            brokk_bifrost_ruby::version::RubyVersionRange::parse(&filter.ecosystems[0], range).err()
         } else if composer_ecosystem {
-            brokk_bifrost_php_analysis::analyzer::ComposerVersionRange::parse(
-                &filter.ecosystems[0],
-                range,
-            )
-            .err()
+            brokk_bifrost_php::version::ComposerVersionRange::parse(&filter.ecosystems[0], range)
+                .err()
         } else if maven_ecosystem {
-            brokk_bifrost_jvm_analysis::analyzer::MavenVersionRange::parse(
-                &filter.ecosystems[0],
-                range,
-            )
-            .err()
+            brokk_bifrost_jvm::version::MavenVersionRange::parse(&filter.ecosystems[0], range).err()
         } else {
             semver::VersionReq::parse(range)
                 .err()

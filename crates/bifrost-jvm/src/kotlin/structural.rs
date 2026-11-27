@@ -158,6 +158,20 @@ fn span_from(first: Node<'_>, last: Node<'_>) -> Span {
     brokk_bifrost_core::analyzer::common::span_from_nodes(first, last)
 }
 
+fn is_kotlin_wildcard(node: Node<'_>, source: &str) -> bool {
+    node.utf8_text(source.as_bytes())
+        .is_ok_and(|text| text == "_")
+}
+
+fn add_kotlin_binding_names(sink: &mut RoleSink<'_>, binding: Node<'_>) {
+    let source = sink.source();
+    for name in kotlin_binding_name_nodes(binding) {
+        if !is_kotlin_wildcard(name, source) {
+            sink.add_name(name);
+        }
+    }
+}
+
 /// The named node an annotation applies, skipping a `@file:`-style use-site
 /// target.
 fn annotation_subject<'tree>(annotation: Node<'tree>) -> Option<Node<'tree>> {
@@ -601,7 +615,11 @@ impl StructuralSpec for KotlinStructuralSpec {
 
     fn extra_emitted_kinds(&self) -> &'static [NormalizedKind] {
         // Refinement and embedded-leaf outputs beyond the grammar kind table.
-        &[NormalizedKind::Method, NormalizedKind::Throw]
+        &[
+            NormalizedKind::Declaration,
+            NormalizedKind::Method,
+            NormalizedKind::Throw,
+        ]
     }
 
     fn kind_table(&self) -> &'static [(&'static str, NormalizedKind)] {
@@ -621,8 +639,26 @@ impl StructuralSpec for KotlinStructuralSpec {
                 NormalizedKind::Method
             }
             NormalizedKind::Return if is_throw_jump(node) => NormalizedKind::Throw,
+            NormalizedKind::Assignment
+                if node.kind() == "property_declaration" && property_value_node(node).is_none() =>
+            {
+                NormalizedKind::Declaration
+            }
             _ => kind,
         }
+    }
+
+    fn secondary_kind(
+        &self,
+        node: Node<'_>,
+        primary_kind: NormalizedKind,
+    ) -> Option<NormalizedKind> {
+        // An initialized Kotlin `property_declaration` keeps primary kind
+        // `Assignment` for `:left`/`:right` queries and also satisfies
+        // `Declaration` (#15165). Uninitialized properties refine to
+        // `Declaration` alone, and `assignment` stays `Assignment` alone.
+        (primary_kind == NormalizedKind::Assignment && node.kind() == "property_declaration")
+            .then_some(NormalizedKind::Declaration)
     }
 
     fn should_extract(&self, node: Node<'_>, kind: NormalizedKind) -> bool {
@@ -637,10 +673,6 @@ impl StructuralSpec for KotlinStructuralSpec {
             // `break`/`continue` share `jump_expression` with `return`/`throw`
             // but are neither.
             NormalizedKind::Return => is_return_or_throw_jump(node),
-            // A property that binds nothing is a declaration, not an assignment.
-            NormalizedKind::Assignment => {
-                node.kind() != "property_declaration" || property_value_node(node).is_some()
-            }
             _ => true,
         }
     }
@@ -742,15 +774,26 @@ impl StructuralSpec for KotlinStructuralSpec {
                 }
                 attach_decorators(sink, node);
             }
+            NormalizedKind::Declaration => {
+                if node.kind() == "property_declaration" {
+                    if let Some(binding) = kotlin_binding_node(node) {
+                        add_kotlin_binding_names(sink, binding);
+                    }
+                } else if let Some(name) = declaration_name_node(node) {
+                    sink.set_name(name);
+                }
+                attach_decorators(sink, node);
+            }
             NormalizedKind::Assignment => match node.kind() {
                 "property_declaration" => {
                     if let Some(binding) = kotlin_binding_node(node) {
+                        let source = sink.source();
                         attach_role_with_derived_name(sink, Role::Left, binding, |binding| {
-                            kotlin_binding_name_nodes(binding).into_iter().next()
+                            kotlin_binding_name_nodes(binding)
+                                .into_iter()
+                                .find(|name| !is_kotlin_wildcard(*name, source))
                         });
-                        if let Some(name) = kotlin_binding_name_nodes(binding).into_iter().next() {
-                            sink.set_name(name);
-                        }
+                        add_kotlin_binding_names(sink, binding);
                     }
                     if let Some(value) = property_value_node(node) {
                         attach_role_with_derived_name(
@@ -760,6 +803,7 @@ impl StructuralSpec for KotlinStructuralSpec {
                             expression_name_node,
                         );
                     }
+                    attach_decorators(sink, node);
                 }
                 _ => {
                     if let Some(left) = first_named_child(node) {

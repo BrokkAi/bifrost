@@ -207,3 +207,67 @@ fn sinks_that_survive_leave_the_plans_arm_without_propagated_source_gaps() {
         outcome.messages()
     );
 }
+
+#[brokk_bifrost_test_macros::hardwon(
+    "#14989: taint policy through mounted unmodeled external-crate call reports Incomplete with typed reason"
+)]
+#[test]
+fn taint_policy_through_mounted_unmodeled_external_call_is_inconclusive() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname=\"probe14989\"\nversion=\"0.1.0\"\nedition=\"2021\"\n\n[dependencies]\nserde_json = \"1\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "use serde_json::to_value as external_call;\n\
+             pub fn source_14989() -> i32 { 1 }\n\
+             pub fn sink_14989(_: i32) {}\n\
+             pub fn probe() { let v = external_call(source_14989()); sink_14989(v); }\n",
+        )
+        .build();
+    let analyzer = project.workspace_analyzer(AnalyzerConfig {
+        parallelism: Some(1),
+        ..AnalyzerConfig::default()
+    });
+    let policy_text = r#"(policy :schema-version 1 :id "test.issue-14989" :name "External boundary taint"
+      :message "tainted data reached sink" :severity warning
+      :analysis (analysis :type taint :mode may
+        :sources (endpoint-set :entries [
+          (source :id input :display-name "input" :categories [input.user]
+            :selector (rql :schema-version 1 (language rust (call :callee (name "source_14989"))))
+            :bind return-value :labels [attacker-controlled])])
+        :sinks (endpoint-set :entries [
+          (sink :id out :display-name "out" :categories [data.sensitive]
+            :selector (rql :schema-version 1 (language rust
+              (call-argument :formal-index 0
+                (call-bindings (call-shape (call :callee (name "sink_14989")))))))
+            :dangerous-operand (argument :index 0) :accepts [attacker-controlled])])))"#;
+    let registry = registry_for(policy_text);
+    let budget = PolicyBudget::builder().build().expect("default budget");
+    let evaluator = super::super::with_composition_taint_engine_for_test(|| {
+        ProductionTaintPolicyEvaluator::prepare(
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            registry.policies(),
+            &analyzer,
+            Ok(None),
+            None,
+            &budget,
+        )
+    });
+    let payloads = evaluator.prepared.lock().expect("prepared payloads");
+    let [(_, payload)] = payloads.iter().collect::<Vec<_>>()[..] else {
+        panic!("one taint policy produces one payload");
+    };
+    assert!(
+        matches!(payload.completion, PolicyRunCompletion::Inconclusive { .. }),
+        "expected Inconclusive taint policy through unmodeled serde_json::to_value, got {:?} with diagnostics {:?}",
+        payload.completion,
+        payload.diagnostics
+    );
+    assert!(
+        !payload.diagnostics.is_empty(),
+        "expected typed diagnostic cause for unmodeled external call, got {:?}",
+        payload.diagnostics
+    );
+}

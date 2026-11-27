@@ -28,7 +28,7 @@ impl TypedBodyDecoder for StageBodyDecoder {
     fn signed_semantic(self, cell: i64) -> SemanticId {
         codec::decode_semantic(cell)
     }
-    fn completion(self, body: Option<&str>) -> ResolutionCompletion {
+    fn completion(self, body: Option<&str>) -> Result<ResolutionCompletion> {
         codec::decode_completion(body)
     }
 }
@@ -792,7 +792,7 @@ pub fn decode_frontier(row: &Row<'_>) -> Result<LoweredTypedFrontier> {
             ALL_RESOLUTION_TYPE_SLOT_ROLES,
             row.get("role")?,
             "stage frontier role",
-        ),
+        )?,
     );
     let node: Option<i64> = row.get("identity_reference_node")?;
     Ok(match node {
@@ -807,7 +807,7 @@ pub fn decode_frontier(row: &Row<'_>) -> Result<LoweredTypedFrontier> {
 #[doc(hidden)]
 pub fn decode_transfer(row: &Row<'_>) -> Result<LoweredTypeTransfer> {
     let completion: Option<String> = row.get("completion_json")?;
-    Ok(typed_rows::decode_type_transfer_fields(
+    typed_rows::decode_type_transfer_fields(
         row_semantic(row, "source_slot")?,
         row_semantic(row, "rule")?,
         row_semantic(row, "target_slot")?,
@@ -815,8 +815,8 @@ pub fn decode_transfer(row: &Row<'_>) -> Result<LoweredTypeTransfer> {
         row.get("indirection_delta")?,
         row.get("reference_indirection_delta")?,
         row.get("value_transform")?,
-        codec::decode_completion(completion.as_deref()),
-    ))
+        codec::decode_completion(completion.as_deref())?,
+    )
 }
 #[doc(hidden)]
 pub fn decode_binary_operation(row: &Row<'_>) -> Result<LoweredBinaryOperation> {
@@ -828,12 +828,12 @@ pub fn decode_binary_operation(row: &Row<'_>) -> Result<LoweredBinaryOperation> 
             brokk_bifrost_core::analyzer::resolution_facts::ALL_RESOLUTION_BINARY_REFERENCES,
             row.get("right_reference")?,
             "binary RHS reference",
-        ),
+        )?,
         operator: from_code(
             brokk_bifrost_core::analyzer::resolution_facts::ALL_RESOLUTION_BINARY_OPERATORS,
             row.get("operator")?,
             "binary operator",
-        ),
+        )?,
     })
 }
 #[doc(hidden)]
@@ -845,7 +845,7 @@ pub fn decode_type_production(row: &Row<'_>) -> Result<LoweredTypeProduction> {
             ALL_RESOLUTION_TYPE_CONSTRUCTOR_KINDS,
             row.get("constructor")?,
             "stage type production constructor",
-        ),
+        )?,
         length: row.get("length_token")?,
     })
 }
@@ -856,12 +856,12 @@ fn decode_type_component(row: &Row<'_>) -> Result<LoweredTypeComponent> {
             ALL_RESOLUTION_TYPE_CONSTRUCTOR_KINDS,
             row.get("constructor")?,
             "stage type component constructor",
-        ),
+        )?,
         from_code(
             ALL_RESOLUTION_TYPE_COMPONENT_KINDS,
             row.get("kind")?,
             "stage type component kind",
-        ),
+        )?,
         row_semantic(row, "component_slot")?,
     ))
 }
@@ -922,13 +922,13 @@ pub fn decode_intrinsic(row: &Row<'_>) -> Result<LoweredIntrinsicSeed> {
     let values: String = row.get("possible_values_json")?;
     let completion: Option<String> = row.get("completion_json")?;
     let spelling: String = row.get("spelling")?;
-    Ok(typed_rows::decode_intrinsic_seed_fields(
+    typed_rows::decode_intrinsic_seed_fields(
         row_semantic(row, "slot")?,
         row.get("kind")?,
         &spelling,
         typed_rows::decode_intrinsic_values(StageBodyDecoder, &values),
-        codec::decode_completion(completion.as_deref()),
-    ))
+        codec::decode_completion(completion.as_deref())?,
+    )
 }
 
 fn decode_intrinsic_type_descriptor(row: &Row<'_>) -> Result<LoweredIntrinsicTypeDescriptor> {
@@ -938,26 +938,26 @@ fn decode_intrinsic_type_descriptor(row: &Row<'_>) -> Result<LoweredIntrinsicTyp
             ALL_INTRINSIC_TYPE_KINDS,
             row.get("kind")?,
             "stage intrinsic type kind",
-        ),
+        )?,
         row.get::<_, String>("spelling")?,
     ))
 }
 #[doc(hidden)]
 pub fn decode_projection(row: &Row<'_>) -> Result<LoweredBindingProjection> {
-    Ok(typed_rows::decode_binding_projection_fields(
+    typed_rows::decode_binding_projection_fields(
         row_semantic(row, "reference")?,
         row_semantic(row, "output_slot")?,
         row.get("kind")?,
-    ))
+    )
 }
 
 #[doc(hidden)]
 pub fn decode_declaration_type(row: &Row<'_>) -> Result<LoweredDeclarationTypeProperty> {
-    Ok(typed_rows::decode_declaration_type_fields(
+    typed_rows::decode_declaration_type_fields(
         row_semantic(row, "definition")?,
         row_semantic(row, "slot")?,
         row.get("role")?,
-    ))
+    )
 }
 fn decode_visibility(row: &Row<'_>) -> Result<LoweredDeclarationVisibilityProperty> {
     let visibility: String = row.get("visibility")?;
@@ -971,11 +971,19 @@ fn decode_visibility(row: &Row<'_>) -> Result<LoweredDeclarationVisibilityProper
             row,
             "boundary_template",
         )?)),
-        kind => panic!("stage access boundary kind is valid: {kind:?}"),
+        kind => {
+            return Err(StoreError::corrupt(format!(
+                "stage access boundary kind {kind:?} is outside its vocabulary"
+            )));
+        }
     };
     Ok(LoweredDeclarationVisibilityProperty::new(
         row_semantic(row, "definition")?,
-        DeclaredVisibility::from_label(&visibility).expect("stage visibility is valid"),
+        DeclaredVisibility::from_label(&visibility).ok_or_else(|| {
+            StoreError::corrupt(format!(
+                "stage visibility {visibility:?} is outside its vocabulary"
+            ))
+        })?,
     )
     .with_boundary(boundary))
 }
@@ -998,7 +1006,7 @@ fn decode_member_owner(row: &Row<'_>) -> Result<LoweredMemberOwnerProperty> {
     let access: String = row.get("member_access")?;
     let compatibility: String = row.get("qualifier_compatibility")?;
     let member_name: String = row.get("member_name")?;
-    Ok(typed_rows::decode_member_owner_fields(
+    typed_rows::decode_member_owner_fields(
         row_semantic(row, "definition")?,
         row_semantic(row, "owner_definition")?,
         codec::decode_node(row.get("owner_scope_head_node")?),
@@ -1006,26 +1014,26 @@ fn decode_member_owner(row: &Row<'_>) -> Result<LoweredMemberOwnerProperty> {
         &kind,
         &access,
         &compatibility,
-    ))
+    )
 }
 #[doc(hidden)]
 pub fn decode_deferred_owner(row: &Row<'_>) -> Result<LoweredDeferredMemberOwner> {
     let body: String = row.get("body_json")?;
-    Ok(typed_rows::decode_deferred_owner_body(
+    typed_rows::decode_deferred_owner_body(
         StageBodyDecoder,
         row_semantic(row, "definition")?,
         row_semantic(row, "lookup")?,
         &body,
-    ))
+    )
 }
 fn decode_construction_requirement(
     row: &Row<'_>,
 ) -> Result<LoweredConstructionRequirementProperty> {
-    Ok(typed_rows::decode_construction_requirement_fields(
+    typed_rows::decode_construction_requirement_fields(
         row_semantic(row, "definition")?,
         row_semantic(row, "required_owner_definition")?,
         row.get("kind")?,
-    ))
+    )
 }
 fn decode_supertype(
     row: &Row<'_>,
@@ -1064,28 +1072,28 @@ fn decode_supertype(
             frontier,
             row.get("kind")?,
             row.get("parent_ordinal")?,
-        ),
+        )?,
         host.semantic_language(),
     )
     .with_source_arguments(&arguments))
 }
 fn decode_property_gap(row: &Row<'_>) -> Result<LoweredDefinitionPropertyGap> {
-    Ok(typed_rows::decode_definition_property_gap_fields(
+    typed_rows::decode_definition_property_gap_fields(
         row_semantic(row, "definition")?,
         row.get("kind")?,
         row_semantic(row, "frontier")?,
         row_semantic(row, "reason")?,
         row.get("source_site")?,
-    ))
+    )
 }
 #[doc(hidden)]
 pub fn decode_signature(row: &Row<'_>) -> Result<LoweredCallableSignatureProperty> {
     let body: String = row.get("body_json")?;
-    Ok(typed_rows::decode_callable_signature_body(
+    typed_rows::decode_callable_signature_body(
         StageBodyDecoder,
         row_semantic(row, "definition")?,
         &body,
-    ))
+    )
 }
 
 pub(in crate::analyzer::store) const VISIT_TYPED_FRONTIER_PAGES_SQL: &str = "SELECT fact.* FROM json_each(?1) request CROSS JOIN temp.selected_resolution_stage_type_frontiers fact ON fact.slot_key IS request.value->>0 AND fact.slot_shared IS request.value->>1 JOIN temp.selected_resolution_scope_mounts scope ON scope.mount_ordinal=fact.host_ordinal";
@@ -1838,7 +1846,7 @@ pub fn decode_call_obligation(row: &Row<'_>) -> Result<LoweredCallApplicabilityO
         .ok_or_else(|| {
             StoreError::corrupt(format!("unknown selected language {language_label:?}"))
         })?;
-    Ok(typed_rows::decode_call_obligation_body(
+    typed_rows::decode_call_obligation_body(
         StageBodyDecoder,
         language,
         row_semantic(row, "callee_reference")?,
@@ -1851,7 +1859,7 @@ pub fn decode_call_obligation(row: &Row<'_>) -> Result<LoweredCallApplicabilityO
         &type_arguments,
         &rules,
         completion.as_deref(),
-    ))
+    )
 }
 
 pub(in crate::analyzer::store) const VISIT_CALL_APPLICABILITY_PAGES_FOR_CALLEE_REFERENCES_SQL:
@@ -1941,7 +1949,7 @@ fn read_stage_rows<T>(
 }
 
 fn decode_route(row: &Row<'_>) -> Result<LoweredQualifiedSeededRoute> {
-    Ok(typed_rows::decode_qualified_route_parts(
+    typed_rows::decode_qualified_route_parts(
         row_semantic(row, "reference")?,
         row.get("precedence_ordinal")?,
         row_semantic(row, "qualifier_slot")?,
@@ -1952,7 +1960,7 @@ fn decode_route(row: &Row<'_>) -> Result<LoweredQualifiedSeededRoute> {
         row.get("projection_kind")?,
         row_semantic(row, "coarse_gap_reason")?,
         row.get::<_, i64>("open_member_surface")? != 0,
-    ))
+    )
 }
 
 fn visit_route_rows(
@@ -2340,7 +2348,7 @@ pub fn visit_gap_reason_provenance_pages_for_reasons(
                     .expect("stage gap source site fits"),
                 super::super::resolution_prepare::resolution_rows::gap_origin_from_code(
                     row.get("origin")?,
-                ),
+                )?,
             ))
         },
         |_, _| {},

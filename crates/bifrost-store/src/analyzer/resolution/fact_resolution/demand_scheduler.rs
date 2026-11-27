@@ -8490,6 +8490,8 @@ mod tests {
      {
         struct Provider<'a> {
             key: ReferenceKey,
+            delayed: bool,
+            identities: &'a SelectedContextIdentities,
             cancellation: &'a CancellationToken,
             cancel_at_admission: bool,
             resumes: usize,
@@ -8499,7 +8501,10 @@ mod tests {
         }
         impl RootProvider for Provider<'_> {
             fn discover(&mut self, _: &RelationKey) -> StoreResult<RootDiscovery> {
-                unreachable!("test supplies root plan");
+                assert!(self.delayed, "other modes supply the root plan");
+                Ok(RootDiscovery::AlreadyReady {
+                    completion: ResolutionCompletion::Complete,
+                })
             }
             fn close(
                 &mut self,
@@ -8538,13 +8543,25 @@ mod tests {
                     } => {
                         continuation.assert_current(provenance);
                         assert_eq!(key, self.key);
-                        assert!(
-                            answer
-                                .query_obligations
-                                .iter()
-                                .any(|obligation| obligation.kind == "cycle-scope"),
-                            "{answer:?}"
-                        );
+                        if self.delayed {
+                            // The real prerequisite uses the empty fact source.
+                            assert!(answer.binding().targets().is_empty());
+                            assert_eq!(
+                                answer.completion(),
+                                &ResolutionCompletion::incomplete([
+                                    ResolutionIncompleteReason::UnsupportedSemantic(key.reference),
+                                ]),
+                                "{answer:?}"
+                            );
+                        } else {
+                            assert!(
+                                answer
+                                    .query_obligations
+                                    .iter()
+                                    .any(|obligation| obligation.kind == "cycle-scope"),
+                                "{answer:?}"
+                            );
+                        }
                         if let Some(reason) = self.incomplete_reason {
                             assert!(answer.binding().targets().is_empty());
                             assert_ne!(answer.completion(), &ResolutionCompletion::Complete);
@@ -8552,13 +8569,22 @@ mod tests {
                             if let Some(additional) = self.additional_reason {
                                 assert!(answer.completion().contains_reason(additional));
                             }
-                        } else {
+                        } else if !self.delayed {
                             assert_eq!(
                                 answer.binding().targets(),
                                 &[SemanticId::for_test("selected-reference-target")]
                             );
                         }
                         self.resumes += 1;
+                        if self.delayed {
+                            use crate::analyzer::store::resolution_operation::demand_closure::ContextAssociation;
+                            ContextAssociation::ExternalTypeImport {
+                                lookup: SemanticId::shared_name(crate::analyzer::resolution::SharedNameId::interned(1)),
+                                boundary: SemanticId::local(0,113),
+                                paths: vec![vec!["std".into(),"boxed".into(),"Box".into()]],
+                                coverage: crate::analyzer::store::language_support::SelectedExternalRouteCoverage::Incomplete,
+                            }.record_rust_for_test(self.identities);
+                        }
                         Ok(CloseProgress::Ready(RootClosure::Published(
                             answer.completion().clone(),
                         )))
@@ -8569,7 +8595,7 @@ mod tests {
                 }
             }
         }
-        for mode in 0..5 {
+        for mode in 0..7 {
             with_resources(|resources| {
                 let key =
                     ReferenceKey::caller(SemanticId::for_test("selected-reference-prerequisite"));
@@ -8596,16 +8622,18 @@ mod tests {
                     "dependency",
                     "closed-input",
                 ));
-                scheduler.tasks[task]
-                    .frame
-                    .as_mut()
-                    .unwrap()
-                    .evaluation
-                    .as_mut()
-                    .unwrap()
-                    .query_obligations
-                    .node(QueryNode::Lexical(key.reference))
-                    .union(&scope);
+                if mode < 5 {
+                    scheduler.tasks[task]
+                        .frame
+                        .as_mut()
+                        .unwrap()
+                        .evaluation
+                        .as_mut()
+                        .unwrap()
+                        .query_obligations
+                        .node(QueryNode::Lexical(key.reference))
+                        .union(&scope);
+                }
                 if mode == 0 {
                     let mut answer = empty_fact_resolution_answer(
                         ResolutionCompletion::Complete,
@@ -8688,8 +8716,16 @@ mod tests {
                 }
                 scheduler.runnable.clear();
                 scheduler.runnable.push_back(Runnable::Relation(relation));
+                if mode >= 5 {
+                    // Install the wait first, then let the existing prerequisite
+                    // run when the driver resumes the scheduler.
+                    scheduler.runnable.push_back(Runnable::Task(task));
+                }
+                let identities = SelectedContextIdentities::new();
                 let mut provider = Provider {
                     key,
+                    delayed: mode >= 5,
+                    identities: &identities,
                     cancellation: resources.session.cancellation,
                     cancel_at_admission: mode == 2,
                     resumes: 0,
@@ -8704,14 +8740,52 @@ mod tests {
                     additional_reason: (mode == 4)
                         .then_some(ResolutionIncompleteReason::UnsupportedSemantic(missing)),
                 };
+                if mode >= 5 {
+                    // Stop at the real Reference suspension BEFORE any terminal
+                    // reply. inner is the existing scheduler seam; unlike its
+                    // outer cancellation guard it intentionally keeps this wait.
+                    let mut active = HashSet::default();
+                    let mut qualified = HashSet::default();
+                    let SchedulerOutcome::Ready(waiting) = drive_scheduler_inner(
+                        resources,
+                        scheduler,
+                        &mut provider,
+                        Vec::new(),
+                        |s| s.relations[relation].close_reference.is_some(),
+                        &mut active,
+                        &mut qualified,
+                    )
+                    .unwrap() else {
+                        panic!("parent is suspended")
+                    };
+                    scheduler = *waiting;
+                    assert!(scheduler.relations[relation].pending > 0);
+                    assert!(scheduler.tasks[task].answer.is_none());
+                    assert!(
+                        matches!(scheduler.runnable.front(), Some(Runnable::Task(id)) if *id == task)
+                    );
+                    assert!(!scheduler.relations[relation].closed);
+                    assert_eq!(provider.resumes, 0);
+                    assert_eq!(identities.external_type_import_routes(SemanticId::local(0,113)).coverage,
+                        crate::analyzer::store::language_support::SelectedExternalRouteCoverage::Unrecorded);
+                    assert!(active.contains(&endpoint));
+                    scheduler.close_waiters = active;
+                    if mode == 6 {
+                        resources.session.cancellation.cancel();
+                    }
+                }
                 let outcome =
                     drive_scheduler(resources, scheduler, &mut provider, Vec::new(), |s| {
                         s.relations[relation].closed
                     })
                     .unwrap();
                 match (mode, outcome) {
-                    (0, SchedulerOutcome::Ready(s)) => {
+                    (0 | 5, SchedulerOutcome::Ready(s)) => {
                         assert_eq!(s.task_ids.len(), 1);
+                        assert!(
+                            s.tasks[task].answer.is_some(),
+                            "resume must consume the prerequisite answer"
+                        );
                         assert_eq!(provider.resumes, 1);
                         assert!(!provider.abandoned);
                     }
@@ -8729,13 +8803,25 @@ mod tests {
                         assert!(!provider.abandoned);
                         assert_eq!(provider.resumes, 1);
                     }
-                    (2, SchedulerOutcome::Terminal(BatchOutcome::Cancelled(_))) => {
+                    (2 | 6, SchedulerOutcome::Terminal(BatchOutcome::Cancelled(_))) => {
                         assert!(provider.abandoned);
                         assert_eq!(provider.resumes, 0);
                     }
                     _ => panic!(
                         "expected terminal memo, cyclic incompleteness or admission cancellation"
                     ),
+                }
+                if mode >= 5 {
+                    assert_eq!(
+                        identities
+                            .external_type_import_routes(SemanticId::local(0, 113))
+                            .coverage,
+                        if mode == 5 {
+                            crate::analyzer::store::language_support::SelectedExternalRouteCoverage::Incomplete
+                        } else {
+                            crate::analyzer::store::language_support::SelectedExternalRouteCoverage::Unrecorded
+                        }
+                    );
                 }
             });
         }

@@ -317,9 +317,22 @@ mod tests {
             ClassRangeIndex::from_class_spans([(link, node_range(tree.root_node()))]);
         let line_starts = compute_line_starts(&source);
         let nodes = HashSet::from_iter(["app.Link.deep".to_owned(), "app.Link.end".to_owned()]);
+        // #15528: this worker's stack bound is a recursion guard, not a product
+        // stack budget. The scan itself is iterative: `walk` is a worklist and
+        // `receiver_type_declaration` walks the field chain in a loop, and its
+        // `receiver_type_fqn` fallback is never entered for this input.
+        // Resolving the deep call still reaches ordinary analyzer frames: the
+        // terminal member lookup reads the store-backed callable facts through
+        // `ScalaRelationalCallableFacts::facts_for_declaration`, and this
+        // worker peaks between 112 and 120 KiB on Linux in the dev profile.
+        // MSVC frames are larger, so a 128 KiB worker overflows on Windows.
+        // 512 KiB leaves room for that bounded chain and still fails a
+        // per-level recursion using more than about 170 bytes per frame; the
+        // #6942 recursion was far above that, overflowing a 128 KiB worker at
+        // this depth.
         std::thread::scope(|scope| {
             std::thread::Builder::new()
-                .stack_size(128 * 1024)
+                .stack_size(512 * 1024)
                 .spawn_scoped(scope, || {
                     let query = AnalyzerQueryScope::new(&analyzer);
                     let terminal_catalog =

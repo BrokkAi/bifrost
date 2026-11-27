@@ -1,5 +1,6 @@
 //! Receiver evidence for admission of deferred Rust inherent members.
 
+use super::super::rust_unit_summaries::RustSummaryCurrentness;
 use super::*;
 use crate::analyzer::resolution::MAX_TYPED_FACT_REQUESTS_PER_BATCH;
 use crate::analyzer::resolution::fact_source::DeferredMemberReceiverType;
@@ -10,9 +11,11 @@ use brokk_bifrost_core::analyzer::resolution_facts::IntrinsicTypeKind;
 // certificate open, including a possibly unresolved Deref implementation.
 // Declaration kinds 0, 1 and 2 are owned structs, enums and unions. An alias
 // or trait-bound identity does not identify the crate owning the actual type.
+// Each owning publication must close the census on its own rows and be
+// Current with the selected digest, which certifies its expected sources.
 pub(in crate::analyzer::store) const RECEIVER_CENSUS: &str = r#"
 SELECT
-  summary.publication_state='complete' AND topology.publication_state='complete'
+  summary.publication_state='complete'
   AND NOT EXISTS (
     SELECT 1 FROM resolution_unit_summary_members m
     LEFT JOIN source_fact_manifests facts ON facts.blob_id=m.blob_id
@@ -26,12 +29,8 @@ SELECT
       OR NOT EXISTS (SELECT 1 FROM temp.selected_resolution_mounts selected
         WHERE selected.blob_id=m.blob_id AND selected.persisted_relative_path=m.rel_path
           AND selected.semantic_language='rust')))
-  AND NOT EXISTS (SELECT 1 FROM rust_crate_gaps gap WHERE gap.topology_id=unit.topology_id
+  AND NOT EXISTS (SELECT 1 FROM rust_resolution_unit_summary_all_gaps gap WHERE gap.summary_id=unit.summary_id
     AND gap.gap_kind IN ('unsupported_manifest','unknown_activation','unplaced_module','duplicate_placement'))
-  AND NOT EXISTS (SELECT 1 FROM rust_crate_container_sources source
-    WHERE source.topology_id=unit.topology_id AND NOT EXISTS (
-      SELECT 1 FROM resolution_unit_summary_members m WHERE m.summary_id=unit.summary_id
-        AND m.blob_id=source.blob_id AND m.rel_path=source.rel_path))
   AND NOT EXISTS (SELECT 1 FROM rust_resolution_unit_summary_trait_endpoints endpoint
     WHERE endpoint.summary_id=unit.summary_id AND (endpoint.endpoint_state<>'resolved'
       OR NOT EXISTS (SELECT 1 FROM rust_resolution_unit_summary_trait_endpoints other
@@ -47,7 +46,8 @@ SELECT
           AND inherent.impl_declaration_id=impl.declaration_id)
       AND NOT EXISTS (SELECT 1 FROM rust_resolution_unit_summary_trait_endpoints endpoint
         WHERE endpoint.summary_id=m.summary_id AND endpoint.member_ordinal=m.member_ordinal
-          AND endpoint.impl_declaration_id=impl.declaration_id))
+          AND endpoint.impl_declaration_id=impl.declaration_id)),
+  unit.unit_key, summary.summary_digest
 FROM temp.selected_resolution_mounts owner_mount
 CROSS JOIN resolution_rust_declaration_authorities owner
   ON owner.blob_id=owner_mount.blob_id AND owner.semantic_key=?2
@@ -61,7 +61,6 @@ CROSS JOIN rust_resolution_unit_summary_exports export
   ON export.summary_id=unit.summary_id AND export.declaration_member_ordinal=owner_member.member_ordinal
   AND export.declaration_site=owner.source_site AND export.namespace='type' AND export.origin='declaration'
 CROSS JOIN resolution_unit_summaries summary ON summary.summary_id=unit.summary_id
-CROSS JOIN rust_crate_topologies topology ON topology.topology_id=unit.topology_id
 WHERE owner_mount.mount_ordinal=?1 AND owner_mount.semantic_language='rust'
 "#;
 
@@ -156,26 +155,41 @@ pub(super) fn participation(
         else {
             return Ok((!cancellation.is_cancelled()).then_some(participation));
         };
-        let Some(closed) = source.read_statement(cancellation, |connection| {
+        let Some(owners) = source.read_statement(cancellation, |connection| {
             let mut statement = connection.prepare_cached(RECEIVER_CENSUS)?;
             let mut rows = statement.query(rusqlite::params![mount.get(), key])?;
-            let mut found = false;
+            let mut owners = Vec::new();
             while let Some(row) = rows.next()? {
                 if cancellation.is_cancelled() {
                     return Ok(None);
                 }
-                found = true;
                 if !row.get::<_, bool>(0)? {
-                    return Ok(Some(false));
+                    return Ok(Some(None));
                 }
+                owners.push((row.get::<_, [u8; 32]>(1)?, row.get::<_, [u8; 32]>(2)?));
             }
-            Ok(Some(found))
+            Ok(Some((!owners.is_empty()).then_some(owners)))
         })?
         else {
             return Ok(None);
         };
-        if !closed {
+        let Some(mut owners) = owners else {
             return Ok(Some(participation));
+        };
+        owners.sort_unstable();
+        owners.dedup();
+        for (unit_key, digest) in owners {
+            let current = match source
+                .selection
+                .rust_summary_currentness(&unit_key, cancellation)
+            {
+                Err(error) if error.is_cancelled() => return Ok(None),
+                verdict => verdict?,
+            };
+            if !matches!(current, RustSummaryCurrentness::Current { summary_digest } if summary_digest == digest)
+            {
+                return Ok(Some(participation));
+            }
         }
     }
     let receiver_ids = receivers

@@ -106,11 +106,17 @@ fn signature_storage_is_charged_before_admitting_a_unit_slice() {
         Some("()".to_owned()),
         false,
     );
-    let mut store = ByteBoundedStore::<u8, Arc<[CodeUnit]>>::new(4096);
-    store.retain(0, Arc::from([small.clone()]));
-    store.retain(1, Arc::from([large]));
+    let mut store = ByteBoundedStore::<
+        u8,
+        Arc<[brokk_bifrost_core::analyzer::PhysicalDeclarationKey]>,
+    >::new(4096);
+    store.retain(0, Arc::from([small.physical_declaration_key()]));
+    store.retain(1, Arc::from([large.physical_declaration_key()]));
     assert!(store.get(&1).is_none());
-    assert_eq!(store.get(&0).unwrap().as_ref(), &[small]);
+    assert_eq!(
+        store.get(&0).unwrap().as_ref(),
+        &[small.physical_declaration_key()]
+    );
 }
 
 #[test]

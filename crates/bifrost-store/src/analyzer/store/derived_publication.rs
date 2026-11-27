@@ -494,6 +494,7 @@ impl<'a> DerivedProducts<'a> {
         &self,
         tx: &Transaction<'_>,
         replacement: DerivedReplacement,
+        surfaces: &mut surface_relations::SurfaceBatch,
         cancellation: &CancellationToken,
     ) -> Result<PersistedMutationCost> {
         if replacement.resolution.is_none() && replacement.semantic_ir.is_none() {
@@ -517,7 +518,7 @@ impl<'a> DerivedProducts<'a> {
                 tx.execute("UPDATE blobs SET cascade_logical_rows = NULL, cascade_payload_bytes = NULL WHERE id = ?1", [blob_id])?;
             }
             let (_, cost) =
-                surface_relations::ensure_surface_set_for_publication_tx(tx, self.source)?;
+                surfaces.ensure_tx(tx, blob_id, self.source.key(), self.source.generation())?;
             return Ok(cost);
         }
         if cancellation.is_cancelled() {
@@ -526,16 +527,17 @@ impl<'a> DerivedProducts<'a> {
         let blob_id = self.source.blob_id;
         let key = &self.source.key;
         if replacement.resolution.is_some() {
+            unit_summaries::withdraw_versions_of_replaced_blob(
+                tx,
+                &key.oid.to_string(),
+                &key.lang,
+                key.variant,
+            )?;
             {
                 let _cascade = sealed_families::CascadeDelete::new(tx);
                 if let Some(support) = store_language_support(self.resolution.semantic_language()) {
                     support.retire_native_resolution_rows(tx, blob_id)?;
                 }
-            }
-            {
-                let _cascade = sealed_families::CascadeDelete::new(tx);
-                tx.prepare_cached(unit_summaries::WITHDRAW_VERSIONS_OF_REPLACED_BLOB_SQL)?
-                    .execute(params![key.oid.to_string(), key.lang, key.variant])?;
             }
             csharp_compilation::extent::before_blob_delete(tx, key)?;
             {
@@ -593,8 +595,7 @@ impl<'a> DerivedProducts<'a> {
         // Cached cascade costs cover the old derived products, so invalidate the
         // accounting cache without changing the source's publication witness.
         tx.execute("UPDATE blobs SET cascade_logical_rows = NULL, cascade_payload_bytes = NULL WHERE id = ?1", [blob_id])?;
-        let (_, surface_cost) =
-            surface_relations::ensure_surface_set_for_publication_tx(tx, self.source)?;
+        let (_, surface_cost) = surfaces.ensure_tx(tx, blob_id, key, self.source.generation())?;
         csharp_compilation::extent::content_available(tx, &key.lang, blob_id)?;
         Ok(surface_cost)
     }

@@ -351,15 +351,22 @@ fn attach_import_modules(sink: &mut RoleSink<'_>, import: Node<'_>) {
     }
 }
 
+fn is_go_blank_identifier(node: Node<'_>, source: &str) -> bool {
+    node.kind() == "identifier"
+        && node
+            .utf8_text(source.as_bytes())
+            .is_ok_and(|text| text == "_")
+}
+
 fn attach_role_target<'tree>(
     sink: &mut RoleSink<'_>,
     role: Role,
     target: Node<'tree>,
-    first_name: &mut Option<Node<'tree>>,
+    names: &mut Vec<Node<'tree>>,
 ) {
     attach_role_with_derived_name(sink, role, target, expression_name_node);
-    if first_name.is_none() {
-        *first_name = expression_name_node(target);
+    if let Some(name) = expression_name_node(target) {
+        names.push(name);
     }
 }
 
@@ -367,35 +374,35 @@ fn attach_role_targets<'tree>(
     sink: &mut RoleSink<'_>,
     role: Role,
     target: Node<'tree>,
-) -> Option<Node<'tree>> {
-    let mut first_name = None;
+) -> Vec<Node<'tree>> {
+    let mut names = Vec::new();
     if target.kind() == "expression_list" {
         for index in 0..target.named_child_count() {
             let Some(child) = target.named_child(index) else {
                 continue;
             };
-            attach_role_target(sink, role, child, &mut first_name);
+            attach_role_target(sink, role, child, &mut names);
         }
     } else {
-        attach_role_target(sink, role, target, &mut first_name);
+        attach_role_target(sink, role, target, &mut names);
     }
-    first_name
+    names
 }
 
 fn attach_name_field_targets<'tree>(
     sink: &mut RoleSink<'_>,
     role: Role,
     node: Node<'tree>,
-) -> Option<Node<'tree>> {
-    let mut first_name = None;
+) -> Vec<Node<'tree>> {
+    let mut names = Vec::new();
     let mut cursor = node.walk();
     for name in node.children_by_field_name("name", &mut cursor) {
         if !name.is_named() {
             continue;
         }
-        attach_role_target(sink, role, name, &mut first_name);
+        attach_role_target(sink, role, name, &mut names);
     }
-    first_name
+    names
 }
 
 fn attach_value_field_targets<'tree>(
@@ -403,9 +410,19 @@ fn attach_value_field_targets<'tree>(
     role: Role,
     node: Node<'tree>,
     field: &str,
-) -> Option<Node<'tree>> {
+) -> Vec<Node<'tree>> {
     node.child_by_field_name(field)
-        .and_then(|target| attach_role_targets(sink, role, target))
+        .map(|target| attach_role_targets(sink, role, target))
+        .unwrap_or_default()
+}
+
+fn add_go_binding_names(sink: &mut RoleSink<'_>, names: Vec<Node<'_>>) {
+    let source = sink.source();
+    for name in names {
+        if !is_go_blank_identifier(name, source) {
+            sink.add_name(name);
+        }
+    }
 }
 
 static GO_OCCURRENCE_ROLE_SUPPORT: OccurrenceRoleSupport = OccurrenceRoleSupport::NONE
@@ -584,10 +601,40 @@ impl StructuralSpec for GoStructuralSpec {
         crate::parse::go_reparse_grammar_gap(source, tree, cancellation)
     }
 
-    fn should_extract(&self, node: Node<'_>, kind: NormalizedKind) -> bool {
-        kind != NormalizedKind::Assignment
-            || !matches!(node.kind(), "var_spec" | "const_spec")
-            || node.child_by_field_name("value").is_some()
+    fn refine_kind(
+        &self,
+        node: Node<'_>,
+        kind: NormalizedKind,
+        _enclosing: Option<NormalizedKind>,
+        _source: &str,
+        _context: &brokk_bifrost_core::analyzer::structural::callable::CallSiteContext,
+    ) -> NormalizedKind {
+        // An uninitialized `var_spec` or `const_spec` (for example `var x int`
+        // or an implicit-iota `const` entry) emits only `Declaration` (#15165).
+        if kind == NormalizedKind::Assignment
+            && matches!(node.kind(), "var_spec" | "const_spec")
+            && node.child_by_field_name("value").is_none()
+        {
+            NormalizedKind::Declaration
+        } else {
+            kind
+        }
+    }
+
+    fn secondary_kind(
+        &self,
+        node: Node<'_>,
+        primary_kind: NormalizedKind,
+    ) -> Option<NormalizedKind> {
+        // Initialized Go `var_spec` and `const_spec` bindings keep primary
+        // kind `Assignment` for `:left`/`:right` queries and also satisfy
+        // `Declaration` (#15165). Pure `assignment_statement` reassignments
+        // and `short_var_declaration` (`:=`, which can reassign an existing
+        // variable alongside a new one in the same block) stay `Assignment`
+        // alone at the syntax layer.
+        (primary_kind == NormalizedKind::Assignment
+            && matches!(node.kind(), "var_spec" | "const_spec"))
+        .then_some(NormalizedKind::Declaration)
     }
 
     fn supports_role(&self, role: Role) -> bool {
@@ -663,18 +710,23 @@ impl StructuralSpec for GoStructuralSpec {
             | NormalizedKind::Method
             | NormalizedKind::Class
             | NormalizedKind::Declaration => {
-                if let Some(name) = node.child_by_field_name("name") {
+                if matches!(node.kind(), "var_spec" | "const_spec") {
+                    let mut cursor = node.walk();
+                    let names: Vec<_> = node
+                        .children_by_field_name("name", &mut cursor)
+                        .filter(|name| name.is_named())
+                        .collect();
+                    add_go_binding_names(sink, names);
+                } else if let Some(name) = node.child_by_field_name("name") {
                     sink.set_name(name);
                 }
             }
             NormalizedKind::Assignment => {
-                let first_left_name = match node.kind() {
+                let left_names = match node.kind() {
                     "var_spec" | "const_spec" => attach_name_field_targets(sink, Role::Left, node),
                     _ => attach_value_field_targets(sink, Role::Left, node, "left"),
                 };
-                if let Some(name) = first_left_name {
-                    sink.set_name(name);
-                }
+                add_go_binding_names(sink, left_names);
                 match node.kind() {
                     "var_spec" | "const_spec" => {
                         attach_value_field_targets(sink, Role::Right, node, "value");

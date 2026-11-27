@@ -148,6 +148,26 @@ fn argument_row_id(group_id: &str, index: usize) -> String {
     digest.finish().to_string()
 }
 
+/// The callee token of the call site that `call_id` belongs to: the range
+/// [`call_shape_for_call`] reports as `callee_range`, without deriving the
+/// shape. A consumer uses it to name the callees of many calls before it
+/// derives any shape.
+pub fn call_site_callee_range(facts: &FileFacts, call_id: u32) -> Option<Range> {
+    facts
+        .node(call_id)
+        .kind
+        .satisfies(NormalizedKind::Call)
+        .then(|| site_callee_range(facts, application_root(facts, call_id)))
+        .flatten()
+}
+
+fn site_callee_range(facts: &FileFacts, site_call_id: u32) -> Option<Range> {
+    facts
+        .node(site_call_id)
+        .name
+        .map(|span| super::range_for_span(facts, span))
+}
+
 /// Derive the call shape of the call site `call_id` belongs to.
 ///
 /// Returns `None` when `call_id` is not a call node. When `call_id` is one
@@ -184,7 +204,7 @@ pub fn call_shape_for_call(
     let site_id = digest.finish().to_string();
     let site_ast_id = ast_id(content_identity, site_call_id);
 
-    let callee_range = call.name.map(|span| super::range_for_span(facts, span));
+    let callee_range = site_callee_range(facts, site_call_id);
     // A written callee is its token; a Ruby writer or element access derives
     // `attr=`, `[]` or `[]=` from the token it records (`CalleeSpelling`).
     let callee_name = facts

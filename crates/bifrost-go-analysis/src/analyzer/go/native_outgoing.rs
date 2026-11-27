@@ -786,8 +786,7 @@ fn resolve_outgoing(
         // left unvisited, so a stopped session skips them. It still ends in
         // `finish_native`, which revalidates the selection: kept sites must
         // not come from a stale selection.
-        let stopped = session.is_stopped();
-        if !stopped && !receiver_candidate_calls.is_empty() {
+        if !session.is_stopped() && !receiver_candidate_calls.is_empty() {
             let prepared =
                 operation.go_file_import_context(context.context_id, &caller_path, cancellation)?;
             for (call_index, unmodeled, unavailable) in receiver_candidate_calls {
@@ -816,9 +815,11 @@ fn resolve_outgoing(
                         session.charge_work(&hook_work);
                         match answer {
                             BoundedResolution::Complete { value, .. } => value,
-                            BoundedResolution::Exceeded { .. } => {
-                                result.truncated = true;
-                                None
+                            BoundedResolution::Exceeded { limit, .. } => {
+                                // Completed nested work can fit exactly. The
+                                // refused step still stops the outgoing session.
+                                session.mark_exceeded(limit);
+                                break;
                             }
                             BoundedResolution::Unavailable { .. } => {
                                 result.truncated = true;
@@ -826,7 +827,7 @@ fn resolve_outgoing(
                             }
                             BoundedResolution::Cancelled { .. } => {
                                 result.cancelled = true;
-                                None
+                                break;
                             }
                         }
                     } else { None }
@@ -846,6 +847,7 @@ fn resolve_outgoing(
                 }
             }
         }
+        let stopped = session.is_stopped() || result.cancelled;
         for (index, shape) in shapes.iter().enumerate() {
             if !stopped
                 && shape.coverage.is_exact()
@@ -1292,6 +1294,67 @@ mod tests {
         assert_eq!(site.callee.source(), &fixture.file("service_linux.go"));
         assert_eq!(site.kind, CallSyntaxKind::Method);
         assert_eq!(site.proof, UsageProof::Proven);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "06027e7e1d56: exact-fit Go receiver Exceeded left no budget refusal"
+    )]
+    fn native_outgoing_retains_exact_fit_receiver_budget_refusal() {
+        use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverBudgetLimit;
+
+        let fixture = InlineTestProject::with_language(Language::Go)
+            .file("go.mod", "module example.test/calls\n\ngo 1.22\n")
+            .file(
+                "client.go",
+                "package client\nimport \"os\"\nfunc Caller(f *os.File) { f.Close() }\n",
+            )
+            .build();
+        let go = GoAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::go::persist_live_go_sources_for_test(&go);
+        let caller = go
+            .declarations(&fixture.file("client.go"))
+            .into_iter()
+            .find(|unit| unit.identifier() == "Caller")
+            .expect("caller declaration");
+        let limits = CallRelationLimits {
+            max_files: 1,
+            max_source_bytes: go.indexed_source(caller.source()).unwrap().len(),
+            max_candidates: 16,
+        };
+        let run = |budget| outgoing(&go, &go, &caller, limits, budget, &CancellationToken::new());
+        let limited = run(ReceiverAnalysisBudget {
+            max_resolution_rounds: 0,
+            ..ReceiverAnalysisBudget::default()
+        });
+        assert_eq!(limited.work.scanned_source_bytes, limits.max_source_bytes);
+        assert!(limited.truncated, "{limited:?}");
+        assert!(
+            limited.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code == CallRelationDiagnosticCode::BudgetExhausted
+                    && matches!(
+                        &diagnostic.facts.payload,
+                        CallRelationDiagnosticPayload::GoBudget {
+                            limit: ReceiverBudgetLimit::ResolutionRounds,
+                            work,
+                        } if work.resolution_rounds == 0
+                    )
+            }),
+            "{limited:?}"
+        );
+
+        let retried = run(ReceiverAnalysisBudget::default());
+        assert!(!retried.truncated, "{retried:?}");
+        assert!(
+            retried.diagnostics.iter().any(|diagnostic| {
+                matches!(
+                    &diagnostic.facts.payload,
+                    CallRelationDiagnosticPayload::GoExternalReceiver { target }
+                        if target == "os.File.Close"
+                )
+            }),
+            "{retried:?}"
+        );
     }
 
     #[test]

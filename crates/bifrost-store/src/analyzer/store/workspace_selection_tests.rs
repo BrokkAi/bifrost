@@ -73,7 +73,7 @@ fn selection_fixture() -> (tempfile::TempDir, AnalyzerStore, Connection, String,
         for revision in [1, 3] {
             writer
                 .execute(
-                    "INSERT INTO workspace_revisions VALUES(?1,'rust',0,?2)",
+                    "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1,'rust',0,?2)",
                     params![id, revision],
                 )
                 .unwrap();
@@ -341,6 +341,14 @@ fn workspace_selection_external_mutation_matrix() {
 )]
 fn workspace_selection_without_rust_snapshot_does_no_rust_work() {
     let (_temp, store, writer, workspace, _other) = selection_fixture();
+    // Revision pins (#13570) refuse a snapshot whose revision row is absent, and
+    // the fixture registers only Rust revisions.
+    writer
+        .execute(
+            "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1,'java',0,3)",
+            params![workspace],
+        )
+        .unwrap();
     let snapshot = |lang: &str| {
         (
             lang.to_owned(),
@@ -421,6 +429,14 @@ fn workspace_selection_without_rust_snapshot_does_no_rust_work() {
     // non-Rust selection has to clear the rows the memo knows nothing about.
     // A fresh store whose Rust producer epoch is the one a selection requires.
     let (_temp, store, writer, workspace, _other) = selection_fixture();
+    for revision in [1, 3] {
+        writer
+            .execute(
+                "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1,'java',0,?2)",
+                params![workspace, revision],
+            )
+            .unwrap();
+    }
     let bundle_epoch = resolution::resolution_bundle_epoch(Language::Rust);
     writer
         .execute(
@@ -542,7 +558,7 @@ replacement_test!(
 );
 replacement_test!(
     workspace_selection_replace_dependency_unique_key,
-    "INSERT OR REPLACE INTO resolution_unit_summary_dependencies SELECT summary_id,1,dependency_unit_key,consumed_output_digest,'standard',NULL FROM resolution_unit_summary_dependencies WHERE summary_id=1"
+    "INSERT OR REPLACE INTO resolution_unit_summary_dependencies SELECT summary_id,1,dependency_unit_key,consumed_interface_digest,'standard',NULL FROM resolution_unit_summary_dependencies WHERE summary_id=1"
 );
 replacement_test!(
     workspace_selection_replace_rust_linkage,
@@ -615,3 +631,97 @@ replacement_test!(
     workspace_selection_update_replace_header_unique_key,
     "PRAGMA foreign_keys=OFF; INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state) SELECT 3,'python',unit_kind,unit_key,zeroblob(32),producer_epoch,derivation_identity,complete,output_digest,publication_state FROM resolution_unit_summaries WHERE summary_id=1; UPDATE OR REPLACE resolution_unit_summaries SET summary_digest=(SELECT summary_digest FROM resolution_unit_summaries WHERE summary_id=1) WHERE summary_id=3"
 );
+
+#[test]
+#[hardwon("#13871: Drop proof memo keys must refuse an in-flight store write")]
+fn rust_drop_proof_publication_stamp_tracks_local_writer_lock() {
+    let mut store = AnalyzerStore::open_ephemeral().unwrap();
+    let (before, data_version) = store.rust_drop_proof_publication_stamp().unwrap();
+    assert_eq!(data_version, 0);
+    // A named database is still process-private if its temp directory is owned by the store.
+    store.db_path = Some(store.readers.source.clone());
+    assert_eq!(store.rust_drop_proof_publication_stamp(), Some((before, 0)));
+    assert!(store.data_version_witness.lock().unwrap().is_none());
+    {
+        let _writer = store.conn.lock().unwrap();
+        assert_eq!(store.rust_drop_proof_publication_stamp(), None);
+    }
+    let (after_lock, data_version) = store.rust_drop_proof_publication_stamp().unwrap();
+    assert!(after_lock > before);
+    assert_eq!(data_version, 0);
+
+    store.conn.execute(|_| {});
+    assert!(store.rust_drop_proof_publication_stamp().unwrap().0 > after_lock);
+}
+
+#[test]
+#[hardwon("#13871: same-process persistent store handles must observe one Drop proof write epoch")]
+fn rust_drop_proof_publication_stamp_is_shared_by_persistent_handles() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("cache.db");
+    let writer = AnalyzerStore::open_persistent(&path).unwrap();
+    let reader = Arc::new(AnalyzerStore::open_persistent(&path).unwrap());
+    let before = reader.rust_drop_proof_publication_stamp().unwrap();
+    assert_eq!(
+        writer.rust_drop_proof_publication_stamp().unwrap().0,
+        before.0
+    );
+
+    let peer = Arc::clone(&reader);
+    writer.conn.execute(move |_| {
+        assert_eq!(peer.rust_drop_proof_publication_stamp(), None);
+    });
+    let after = reader.rust_drop_proof_publication_stamp().unwrap();
+    assert!(after.0 > before.0);
+    // SQLite only guarantees comparison of data_version on the same connection.
+    assert_eq!(
+        writer.rust_drop_proof_publication_stamp().unwrap().0,
+        after.0
+    );
+}
+
+#[test]
+#[hardwon("#13871: a writer outside the shared actor did not invalidate Drop proof stamps")]
+fn rust_drop_proof_publication_stamp_observes_external_commit() {
+    let (_directory, store, _, _, _) = selection_fixture();
+    assert!(store.data_version_witness.lock().unwrap().is_none());
+    let before = store.rust_drop_proof_publication_stamp().unwrap();
+
+    let external = Connection::open(store.db_path().unwrap()).unwrap();
+    external
+        .execute_batch("CREATE TABLE external_drop_publication_probe (value INTEGER)")
+        .unwrap();
+
+    let after = store.rust_drop_proof_publication_stamp().unwrap();
+    assert_eq!(after.0, before.0);
+    assert_ne!(after.1, before.1);
+    assert_eq!(store.rust_drop_proof_publication_stamp(), Some(after));
+}
+
+#[test]
+#[hardwon("#13871: replacing a failed data-version witness could reuse its connection-local stamp")]
+fn rust_drop_proof_publication_stamp_retires_failed_witness() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    let (_directory, store, _, _, _) = selection_fixture();
+    let before = store.rust_drop_proof_publication_stamp().unwrap();
+    store
+        .data_version_witness
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Pragma {
+                pragma_name: "data_version",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))
+        .unwrap();
+
+    assert_eq!(store.rust_drop_proof_publication_stamp(), None);
+    assert!(store.data_version_witness.lock().unwrap().is_none());
+    let reopened = store.rust_drop_proof_publication_stamp().unwrap();
+    assert!(reopened.0 > before.0);
+}

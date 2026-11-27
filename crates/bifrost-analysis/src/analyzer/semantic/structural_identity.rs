@@ -137,4 +137,13 @@ impl StructuralNodeIndex {
             .copied()
             .map(|node_id| StructuralNodeIdentity::new(self.content, node_id))
     }
+
+    #[doc(hidden)]
+    pub fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(
+            brokk_bifrost_core::hash::allocated_table_slot_bytes::<(usize, u32)>(
+                self.node_ids.capacity(),
+            ),
+        )
+    }
 }

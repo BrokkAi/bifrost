@@ -207,7 +207,7 @@ pub(in crate::analyzer::store) fn visit_frontier_completion(
                             ResolutionSiteId::new(
                                 u32::try_from(site).expect("source site fits u32"),
                             ),
-                            gap_origin_from_code(origin),
+                            gap_origin_from_code(origin)?,
                         )
                         .with_staged_producer_reference(producer_has_reference != 0),
                     );

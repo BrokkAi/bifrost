@@ -194,3 +194,25 @@ pub(super) fn with_local_glob_demand_fault<T>(
     let _reset = Reset;
     run()
 }
+
+thread_local! {
+    pub(super) static UNAVAILABLE_DECLARATION_FACTS: std::cell::RefCell<Option<ProjectFile>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn with_unavailable_declaration_facts<T>(
+    file: ProjectFile,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            UNAVAILABLE_DECLARATION_FACTS.with(|slot| {
+                slot.take();
+            });
+        }
+    }
+    UNAVAILABLE_DECLARATION_FACTS.with(|slot| assert!(slot.replace(Some(file)).is_none()));
+    let _reset = Reset;
+    run()
+}

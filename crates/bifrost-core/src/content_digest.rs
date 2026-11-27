@@ -17,7 +17,7 @@ const ABSENT_WINDOWS_CHANGE_TIME_NS: i128 = -116_444_736_000_000_000 * 100;
 /// Open a regular file without blocking on Unix special files, including a
 /// FIFO installed between the metadata check and open.
 pub fn open_regular_file(path: &Path) -> std::io::Result<File> {
-    let reject = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file");
+    let reject = crate::contained_read::NonRegularFile::error;
     if !std::fs::metadata(path)?.is_file() {
         return Err(reject());
     }

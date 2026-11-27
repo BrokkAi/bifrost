@@ -12,6 +12,7 @@ use super::semantic_composition::{
     SourceAnchors,
 };
 use crate::analyzer::resolution::SharedNameId;
+use crate::analyzer::semantic::partial_flow::fixpoint::ParseTimePartialFlowCache;
 use brokk_bifrost_core::retention_budget::{
     BudgetRegion, BudgetedValue, RegionStats, Retained, RetentionBudget,
 };
@@ -29,9 +30,100 @@ impl RetainedBytes for PythonBindingRowsKey {
         std::mem::size_of::<Self>()
     }
 }
-impl RetainedBytes for SharedNameId {
+
+use super::rust_crates::derivation::foreign_capture::ForeignEvidenceArena;
+use super::rust_crates::derivation::{SummaryDigest, TopologyDigest};
+use brokk_bifrost_core::retention_budget::RefusalCause;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct RustEvidenceKey {
+    consumer: [u8; 32],
+    content: TopologyDigest,
+    evidence: [u8; 32],
+}
+impl RetainedBytes for RustEvidenceKey {
     fn retained_bytes(&self) -> usize {
-        std::mem::size_of_val(self)
+        std::mem::size_of::<Self>()
+    }
+}
+#[derive(Clone, Debug)]
+pub(super) struct RustForeignWitness {
+    pub(super) keys: Vec<super::rust_crates::derivation::foreign_capture::LookupKey>,
+    pub(super) key_digests: Vec<[u8; 32]>,
+    pub(super) digest: [u8; 32],
+}
+impl RetainedBytes for RustForeignWitness {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.keys.retained_bytes() - std::mem::size_of_val(&self.keys)
+            + self.key_digests.retained_bytes()
+            - std::mem::size_of_val(&self.key_digests)
+    }
+}
+pub(super) struct RustFrontierEvidence<'a> {
+    pub(super) raw_input: [u8; 32],
+    pub(super) content_key: TopologyDigest,
+    pub(super) reads: &'a [super::rust_crates::derivation::TopologyRead],
+    pub(super) witnesses: &'a [super::rust_crates::derivation::foreign_capture::WitnessEvidence],
+    pub(super) identities: Vec<([u8; 32], Option<SummaryDigest>)>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct RustContentFrontier {
+    pub(super) workspace: super::WorkspaceId,
+    pub(super) generation: super::GenerationId,
+    pub(super) raw_input: [u8; 32],
+    pub(super) content_key: TopologyDigest,
+    pub(super) publication_context: Option<[u8; 32]>,
+    // Immutable content identities, never a retained owner-to-dense-id map.
+    pub(super) identities: Vec<([u8; 32], Option<SummaryDigest>)>,
+    // Selection IDs are attempt-local. Only logical units and availability
+    // survive requests, so a probe must select and validate them anew.
+    pub(super) availability: Vec<(
+        [u8; 32],
+        super::rust_crates::derivation::TopologyAvailability,
+        super::unit_summaries::ReadKind,
+    )>,
+    evidence: RustEvidenceKey,
+    // Member descriptors are small; all key and footprint backing lives in
+    // the one consumer arena bound by `evidence`.
+    pub(super) readers: Vec<(
+        [u8; 32],
+        super::rust_crates::derivation::foreign_capture::Reader,
+        [u8; 32],
+    )>,
+}
+impl RetainedBytes for RustContentFrontier {
+    fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        std::mem::size_of::<Self>()
+            + allocation_size(self.workspace.0.capacity())
+            + allocation_size(
+                self.identities.capacity()
+                    * std::mem::size_of::<([u8; 32], Option<SummaryDigest>)>(),
+            )
+            + allocation_size(
+                self.availability.capacity()
+                    * std::mem::size_of::<(
+                        [u8; 32],
+                        super::rust_crates::derivation::TopologyAvailability,
+                        super::unit_summaries::ReadKind,
+                    )>(),
+            )
+            + self.readers.retained_bytes()
+            - std::mem::size_of_val(&self.readers)
+    }
+}
+
+/// Acquiring the exact arena is mandatory even for a disjointness shortcut.
+/// Retained handles keep evicted backing charged until the caller drops it.
+pub(super) struct RustRetainedFrontier {
+    header: Retained<RustContentFrontier>,
+    pub(super) evidence: Retained<ForeignEvidenceArena>,
+}
+impl std::ops::Deref for RustRetainedFrontier {
+    type Target = RustContentFrontier;
+    fn deref(&self) -> &Self::Target {
+        &self.header
     }
 }
 
@@ -42,6 +134,16 @@ impl RetainedBytes for SharedNameId {
 /// same eviction order.
 #[derive(Clone)]
 pub struct StoreCacheBudget {
+    pub(super) owner: RetentionBudget,
+    pub(super) rust_staged_memory: Arc<super::rust_unit_summaries::staged::StagedMemory>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) rust_staged_measurements:
+        Arc<std::sync::Mutex<Vec<super::rust_unit_summaries::staged::StagedMeasurement>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) rust_staged_requests:
+        Arc<std::sync::Mutex<Vec<super::rust_unit_summaries::staged::RequestPressureMeasurement>>>,
+    #[doc(hidden)]
+    pub parse_time_partial_flows: ParseTimePartialFlowCache,
     pub pinned_readers: BudgetRegion<u64, super::model_catalog::PreparedPinnedReader>,
     pub composed_search_inputs: brokk_bifrost_core::budgeted_value_cache::BudgetedValueCache<
         [u8; 32],
@@ -56,6 +158,36 @@ pub struct StoreCacheBudget {
     rust_macro_include_overlays: BudgetRegion<[u8; 32], PreparedMacroIncludeOverlay>,
     python_binding_rows: BudgetRegion<PythonBindingRowsKey, PythonBindingRows>,
     last_temp_schemas: BudgetRegion<LastTempKey, LastTemp>,
+    rust_foreign_witnesses: BudgetRegion<RustEvidenceKey, ForeignEvidenceArena>,
+    rust_content_frontiers: BudgetRegion<[u8; 32], RustContentFrontier>,
+    pub(super) rust_verification:
+        Option<Arc<super::rust_crates::derivation::ForeignVerificationMemo>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) rust_verification_events:
+        Arc<std::sync::Mutex<Vec<super::rust_crates::derivation::ForeignVerificationEvent>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) rust_publication_events:
+        Arc<std::sync::Mutex<Vec<super::rust_crates::derivation::SelectedPublicationEvent>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) rust_content_consumer_query_observation: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) rust_content_consumer_query_events:
+        Arc<std::sync::Mutex<Vec<super::rust_crates::RustContentConsumerQueryEvent>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) rust_derive_events:
+        Arc<std::sync::Mutex<Vec<super::rust_crates::derivation::DeriveEvent>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) rust_s1_events: Arc<std::sync::Mutex<Vec<super::rust_crates::S1Event>>>,
+    pub(super) rust_seed_statements: Arc<super::rust_crates::derivation::SeedStatements>,
+    // Iterations and VM steps of the carried-reuse batch statement.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) rust_carried_reuse_stats: Arc<[std::sync::atomic::AtomicU64; 2]>,
+    // Reloads, verified hits, live acquisitions, peak live acquisitions.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) rust_frontier_counts: Arc<[std::sync::atomic::AtomicU64; 4]>,
+    // Target rows read to build each pass's scheduled-unit set.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) rust_scheduled_unit_rows: Arc<std::sync::atomic::AtomicU64>,
     composition_stats: Arc<CompositionCacheCounters>,
     #[cfg(any(test, feature = "test-support"))]
     allocated: Arc<std::sync::atomic::AtomicI64>,
@@ -77,6 +209,13 @@ impl std::fmt::Debug for StoreCacheBudget {
 impl StoreCacheBudget {
     pub fn new(budget: &RetentionBudget) -> Self {
         Self {
+            owner: budget.clone(),
+            rust_staged_memory: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            rust_staged_measurements: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            rust_staged_requests: Arc::default(),
+            parse_time_partial_flows: ParseTimePartialFlowCache::new(budget),
             pinned_readers: budget.region("store.pinned-readers", Some(8)),
             composed_search_inputs:
                 brokk_bifrost_core::budgeted_value_cache::BudgetedValueCache::new(
@@ -91,6 +230,28 @@ impl StoreCacheBudget {
             rust_macro_include_overlays: budget.region("store.rust-macro-include-overlays", None),
             python_binding_rows: budget.region("store.python-binding-rows", None),
             last_temp_schemas: budget.region("store.last-temp-schemas", None),
+            rust_foreign_witnesses: budget.region("store.rust-frontier-evidence", None),
+            rust_content_frontiers: budget.region("store.rust-content-frontiers", None),
+            rust_verification: None,
+            #[cfg(any(test, feature = "test-support"))]
+            rust_verification_events: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            rust_publication_events: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            rust_content_consumer_query_observation: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            rust_content_consumer_query_events: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            rust_derive_events: Arc::default(),
+            rust_seed_statements: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            rust_carried_reuse_stats: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            rust_s1_events: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            rust_frontier_counts: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            rust_scheduled_unit_rows: Arc::default(),
             composition_stats: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             allocated: Arc::default(),
@@ -103,10 +264,23 @@ impl StoreCacheBudget {
         }
     }
 
+    pub(super) fn owner(&self) -> &RetentionBudget {
+        &self.owner
+    }
+
     /// Every region's statistics, in a fixed order.
     pub fn region_stats(&self) -> Vec<(&'static str, RegionStats)> {
         vec![
+            self.parse_time_partial_flows.stats(),
             (self.pinned_readers.name(), self.pinned_readers.stats()),
+            (
+                self.rust_foreign_witnesses.name(),
+                self.rust_foreign_witnesses.stats(),
+            ),
+            (
+                self.rust_content_frontiers.name(),
+                self.rust_content_frontiers.stats(),
+            ),
             (
                 self.composed_search_inputs.region().name(),
                 self.composed_search_inputs.region().stats(),
@@ -344,584 +518,9 @@ impl StoreCacheBudget {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct OwnerSlot {
-    identity: usize,
-    bytes: usize,
-    expanded: bool,
-}
+pub use brokk_bifrost_store_api::cache_budget::RetainedHeap;
 
-#[derive(Default)]
-struct OwnerRegistry {
-    slots: Box<[OwnerSlot]>,
-    len: usize,
-}
-
-impl OwnerRegistry {
-    fn index(&self, identity: usize) -> usize {
-        // Mix allocation alignment bits before probing the power-of-two table.
-        let mut hash = identity as u64;
-        hash ^= hash >> 30;
-        hash = hash.wrapping_mul(0xbf58476d1ce4e5b9);
-        hash ^= hash >> 27;
-        hash = hash.wrapping_mul(0x94d049bb133111eb);
-        hash ^= hash >> 31;
-        let mut index = hash as usize & (self.slots.len() - 1);
-        while self.slots[index].identity != 0 && self.slots[index].identity != identity {
-            index = (index + 1) & (self.slots.len() - 1);
-        }
-        index
-    }
-
-    fn get(&self, identity: usize) -> Option<usize> {
-        if self.slots.is_empty() {
-            return None;
-        }
-        let slot = self.slots[self.index(identity)];
-        (slot.identity != 0).then_some(slot.bytes)
-    }
-}
-
-/// Temporary census for a single value. Aliases of shared immutable backing
-/// allocations are charged once, not once per Arc handle. This set dies at the
-/// end of weighing and is never retained by the store. Collection elements and
-/// distinct Arc allocations contribute entries; other visits use `add_entries`.
-#[derive(Default)]
-pub struct RetainedHeap {
-    allocation_estimator: Option<fn(usize) -> usize>,
-    bytes: usize,
-    entries: usize,
-    shared: OwnerRegistry,
-    owner: Option<usize>,
-    exclusive_bytes: usize,
-    limit: Option<usize>,
-    scratch_bytes: usize,
-    refused: bool,
-    #[cfg(test)]
-    registry_allocations: usize,
-}
-impl RetainedHeap {
-    /// Census allocated storage for a pure evictable cache. The default and
-    /// bounded constructors keep the unrounded refusing-admission computation.
-    pub fn allocated() -> Self {
-        Self {
-            allocation_estimator: Some(brokk_bifrost_core::allocation_size::allocation_size),
-            ..Self::default()
-        }
-    }
-    pub fn allocation_bytes(&self, bytes: usize) -> usize {
-        self.allocation_estimator
-            .map_or(bytes, |estimate| estimate(bytes))
-    }
-    pub fn add_allocation(&mut self, bytes: usize) {
-        self.add(self.allocation_bytes(bytes));
-    }
-    /// One allowance covers retained payload and live census scratch together.
-    /// A refusal is terminal; callers must keep all recorded owners alive until
-    /// this census is dropped, including when visiting another result.
-    pub fn bounded(limit: usize) -> Self {
-        Self {
-            limit: Some(limit),
-            ..Self::default()
-        }
-    }
-
-    pub const fn is_refused(&self) -> bool {
-        self.refused
-    }
-    pub fn refuse(&mut self) {
-        self.refused = true;
-    }
-    pub const fn scratch_bytes(&self) -> usize {
-        self.scratch_bytes
-    }
-    pub fn owner_count(&self) -> usize {
-        self.shared.len
-    }
-
-    /// The live joint charge, or refusal. Ordinary byte getters remain payload
-    /// censuses and exclude this temporary registry's storage.
-    pub fn retained_total(&self) -> Option<usize> {
-        if self.refused {
-            None
-        } else {
-            self.bytes.checked_add(self.scratch_bytes)
-        }
-    }
-
-    pub fn remaining_bytes(&self) -> usize {
-        if self.refused {
-            return 0;
-        }
-        self.limit.map_or(usize::MAX, |limit| {
-            limit.saturating_sub(self.bytes.saturating_add(self.scratch_bytes))
-        })
-    }
-
-    fn fits(&mut self, additional: usize) -> bool {
-        if self.refused {
-            return false;
-        }
-        if self.limit.is_some_and(|limit| {
-            self.bytes
-                .checked_add(self.scratch_bytes)
-                .and_then(|bytes| bytes.checked_add(additional))
-                .is_none_or(|bytes| bytes > limit)
-        }) {
-            self.refused = true;
-            return false;
-        }
-        true
-    }
-
-    /// Admit scratch BEFORE allocation. Release only after its allocation drops.
-    pub fn reserve_scratch(&mut self, bytes: usize) -> bool {
-        if !self.fits(bytes) {
-            return false;
-        }
-        let Some(total) = self.scratch_bytes.checked_add(bytes) else {
-            self.refused = true;
-            return false;
-        };
-        self.scratch_bytes = total;
-        true
-    }
-
-    pub fn release_scratch(&mut self, bytes: usize) {
-        self.scratch_bytes = self
-            .scratch_bytes
-            .checked_sub(bytes)
-            .expect("only live funded scratch can be released");
-    }
-
-    fn register(&mut self, identity: usize, bytes: usize, prepaid: usize, expanded: bool) -> bool {
-        let bytes = self.allocation_bytes(bytes);
-        assert_ne!(identity, 0, "allocation identities are non-null");
-        assert!(
-            prepaid <= self.scratch_bytes,
-            "prepaid storage must remain funded"
-        );
-        assert!(
-            bytes <= prepaid || prepaid == 0,
-            "allocation cannot exceed its preflighted storage"
-        );
-        if self.refused {
-            return false;
-        }
-        if let Some(previous) = self.shared.get(identity) {
-            let additional = bytes.saturating_sub(previous).saturating_sub(prepaid);
-            if !self.fits(additional) {
-                return false;
-            }
-            let index = self.shared.index(identity);
-            let first_expansion = expanded && !self.shared.slots[index].expanded;
-            self.shared.slots[index].expanded |= expanded;
-            let additional = bytes.saturating_sub(previous);
-            self.shared.slots[index].bytes = previous.saturating_add(additional);
-            self.bytes = self.bytes.saturating_add(additional);
-            self.release_scratch(prepaid);
-            return first_expansion;
-        }
-        let additional = bytes.saturating_sub(prepaid);
-        if !self.fits(additional) {
-            return false;
-        }
-        if self.shared.len >= self.shared.slots.len() / 2 {
-            let Some(capacity) = self.shared.slots.len().max(2).checked_mul(2) else {
-                self.refused = true;
-                return false;
-            };
-            let Some(storage) = capacity.checked_mul(std::mem::size_of::<OwnerSlot>()) else {
-                self.refused = true;
-                return false;
-            };
-            // Both tables coexist while rehashing. Include the new payload in
-            // this peak check before allocating even the census replacement.
-            let Some(peak) = storage.checked_add(additional) else {
-                self.refused = true;
-                return false;
-            };
-            if !self.fits(peak) || !self.reserve_scratch(storage) {
-                return false;
-            }
-            #[cfg(test)]
-            {
-                self.registry_allocations += 1;
-            }
-            let mut slots = Box::<[OwnerSlot]>::new_uninit_slice(capacity);
-            for slot in &mut slots {
-                slot.write(OwnerSlot::default());
-            }
-            // SAFETY: every slot was initialized above; initialization cannot panic.
-            let slots = unsafe { slots.assume_init() };
-            let mut replacement = OwnerRegistry {
-                slots,
-                len: self.shared.len,
-            };
-            for slot in self.shared.slots.iter().filter(|slot| slot.identity != 0) {
-                let index = replacement.index(slot.identity);
-                replacement.slots[index] = *slot;
-            }
-            let old = std::mem::replace(&mut self.shared, replacement);
-            let old_bytes = std::mem::size_of_val(old.slots.as_ref());
-            drop(old);
-            self.release_scratch(old_bytes);
-        }
-        let index = self.shared.index(identity);
-        self.shared.slots[index] = OwnerSlot {
-            identity,
-            bytes,
-            expanded,
-        };
-        self.shared.len += 1;
-        self.bytes = self.bytes.saturating_add(bytes);
-        self.release_scratch(prepaid);
-        true
-    }
-
-    /// Visit one actual allocation, whose byte weight already includes its
-    /// inline storage. Child owners must be visited independently.
-    pub fn allocation(&mut self, identity: usize, bytes: usize) -> bool {
-        bytes != 0 && self.register(identity, bytes, 0, true)
-    }
-
-    /// Transfer already-funded allocation storage from scratch to its actual
-    /// owner record. `actual_bytes` must not exceed the PREALLOCATION grant.
-    /// Use exact boxed storage, or validate the allocator's capacity against
-    /// that grant; this method never admits an excess after allocation.
-    /// On refusal the prepaid charge remains until the caller drops storage
-    /// and releases it. Rehashing is itself prepaid while this storage lives.
-    pub fn adopt_allocation(
-        &mut self,
-        identity: usize,
-        actual_bytes: usize,
-        prepaid: usize,
-    ) -> bool {
-        assert!(
-            actual_bytes <= prepaid,
-            "adoption requires its preallocation grant"
-        );
-        if actual_bytes == 0 {
-            self.release_scratch(prepaid);
-            return false;
-        }
-        // Funding storage is not a visit of its children. The later ordinary
-        // owner walk must still descend once, including into borrowed semantic
-        // owners that were not copied by the metadata allocation.
-        self.register(identity, actual_bytes, prepaid, false)
-    }
-
-    /// A Weak pins the control allocation but not the value's owned children.
-    /// A later Arc visit expands this SAME record instead of hiding its heap.
-    pub fn weak_allocation(&mut self, identity: usize, bytes: usize) {
-        if identity != usize::MAX {
-            self.register(identity, bytes, 0, false);
-        }
-    }
-
-    pub fn add(&mut self, bytes: usize) {
-        if !self.fits(bytes) {
-            return;
-        }
-        self.bytes = self.bytes.saturating_add(bytes);
-        if let Some(owner) = self.owner {
-            let index = self.shared.index(owner);
-            let retained = &mut self.shared.slots[index].bytes;
-            *retained = retained.saturating_add(bytes);
-        } else {
-            self.exclusive_bytes = self.exclusive_bytes.saturating_add(bytes);
-        }
-    }
-    pub fn exclusive_bytes(&self) -> usize {
-        self.exclusive_bytes
-    }
-    /// Owner identities remain valid only while the measured owners are live.
-    pub fn shared_allocations(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.shared
-            .slots
-            .iter()
-            .filter(|slot| slot.identity != 0)
-            .map(|slot| (slot.identity, slot.bytes))
-    }
-    pub fn add_entries(&mut self, entries: usize) {
-        if !self.refused {
-            self.entries = self.entries.saturating_add(entries);
-        }
-    }
-    pub fn totals(self) -> (usize, usize) {
-        (self.bytes, self.entries)
-    }
-    pub fn bytes(&self) -> usize {
-        self.bytes
-    }
-    pub fn total(self) -> usize {
-        self.bytes
-    }
-    pub fn slice<T>(&mut self, slice: &[T]) {
-        self.add_allocation(std::mem::size_of_val(slice));
-        self.add_entries(slice.len());
-    }
-    /// Census a borrowed view of one independently owned Box allocation.
-    /// The caller keeps its owner alive until the pointer record is removed.
-    /// Empty slices have no allocation identity.
-    pub fn owned_slice<T>(&mut self, slice: &[T]) {
-        let bytes = std::mem::size_of_val(slice);
-        if bytes == 0 {
-            return;
-        }
-        let identity = slice.as_ptr().cast::<()>() as usize;
-        if self.register(identity, bytes, 0, true) {
-            self.add_entries(slice.len());
-        }
-    }
-
-    pub fn vec<T>(&mut self, values: &Vec<T>) {
-        self.add_allocation(values.capacity().saturating_mul(std::mem::size_of::<T>()));
-        self.add_entries(values.len());
-    }
-    pub fn map<K, V, S>(&mut self, values: &std::collections::HashMap<K, V, S>) {
-        self.add_entries(values.len());
-        self.add_allocation(brokk_bifrost_semantic::analyzer::semantic::service::retained_hash_table_bytes::<(K, V)>(values.capacity()));
-    }
-    pub fn hash_set<T, S>(&mut self, values: &std::collections::HashSet<T, S>) {
-        self.add_entries(values.len());
-        self.add_allocation(
-            brokk_bifrost_semantic::analyzer::semantic::service::retained_hash_table_bytes::<T>(
-                values.capacity(),
-            ),
-        );
-    }
-    pub fn arc<T: ?Sized>(&mut self, value: &Arc<T>, charge: impl FnOnce(&T, &mut Self)) {
-        let identity = Arc::as_ptr(value).cast::<()>() as usize;
-        let bytes =
-            std::mem::size_of_val(&**value).saturating_add(2 * std::mem::size_of::<usize>());
-        if self.register(identity, bytes, 0, true) {
-            let previous_owner = self.owner.replace(identity);
-            self.add_entries(1);
-            charge(value, self);
-            self.owner = previous_owner;
-        }
-    }
-    fn btree_nodes<T>(&mut self, entries: usize) {
-        self.add_entries(entries);
-        // Existing conservative node model: eleven key slots, twelve child
-        // pointers and header, allowing one node per five retained entries.
-        self.add(entries.div_ceil(5).saturating_mul(
-            self.allocation_bytes(
-                11 * std::mem::size_of::<T>() + 14 * std::mem::size_of::<usize>(),
-            ),
-        ));
-    }
-    pub fn btree_set<T>(&mut self, values: &std::collections::BTreeSet<T>) {
-        self.btree_nodes::<T>(values.len());
-    }
-    pub fn btree_map<K, V>(&mut self, values: &std::collections::BTreeMap<K, V>) {
-        self.btree_nodes::<(K, V)>(values.len());
-    }
-}
-
-impl brokk_bifrost_semantic::analyzer::semantic::service::RetentionCensusSink for RetainedHeap {
-    fn allocation(&mut self, identity: usize, bytes: usize) -> bool {
-        RetainedHeap::allocation(self, identity, bytes)
-    }
-    fn exclusive(&mut self, bytes: usize) {
-        RetainedHeap::add(self, bytes);
-    }
-    fn reserve_scratch(&mut self, bytes: usize) -> bool {
-        RetainedHeap::reserve_scratch(self, bytes)
-    }
-    fn release_scratch(&mut self, bytes: usize) {
-        RetainedHeap::release_scratch(self, bytes);
-    }
-    fn is_refused(&self) -> bool {
-        RetainedHeap::is_refused(self)
-    }
-    fn refuse(&mut self) {
-        RetainedHeap::refuse(self);
-    }
-    fn weak_allocation(&mut self, identity: usize, bytes: usize) {
-        RetainedHeap::weak_allocation(self, identity, bytes);
-    }
-}
-
-/// Census one read key's owned allocations. The enclosing collection charges
-/// the key's inline storage and the collection's own capacity separately.
-pub fn retained_read_key(heap: &mut RetainedHeap, key: &crate::analyzer::read_ledger::ReadKey) {
-    use crate::analyzer::read_ledger::{FactSubject, LookupQuestion, ReadKey};
-    match key {
-        ReadKey::File { rel_path, .. } | ReadKey::PathAbsent { rel_path, .. } => {
-            heap.add(heap.allocation_bytes(rel_path.len()));
-            heap.add_entries(1);
-        }
-        ReadKey::Index { key, .. } => {
-            heap.add(heap.allocation_bytes(key.len()));
-            heap.add_entries(1);
-        }
-        ReadKey::Lookup { question, .. } => match question {
-            LookupQuestion::CertifiedDefinition {
-                name, delegates, ..
-            } => {
-                heap.add(
-                    heap.allocation_bytes(name.len())
-                        .saturating_add(heap.allocation_bytes(
-                            delegates.capacity() * std::mem::size_of::<crate::analyzer::Language>(),
-                        )),
-                );
-                heap.add_entries(2);
-            }
-            LookupQuestion::SelectedReceiverProof(question) => {
-                let source = question.source();
-                heap.add(
-                    source
-                        .rel_path
-                        .len()
-                        .saturating_add(source.storage_language.len())
-                        .saturating_add(source.producer_epoch.len()),
-                );
-                heap.add_entries(3);
-            }
-            LookupQuestion::StoredSemanticIrPublication(question) => {
-                heap.add(
-                    heap.allocation_bytes(question.rel_path.len())
-                        .saturating_add(heap.allocation_bytes(question.storage_language.len())),
-                );
-                heap.add_entries(2);
-            }
-            // #9737 M3: persisted derivation replay is not available yet.
-            LookupQuestion::Derivation(question) => {
-                if let Some(path) = &question.rel_path {
-                    heap.add(heap.allocation_bytes(path.len()));
-                    heap.add_entries(1);
-                }
-                if let Some(name) = &question.name {
-                    heap.add(heap.allocation_bytes(name.len()));
-                    heap.add_entries(1);
-                }
-            }
-            LookupQuestion::StructuralName { name, .. }
-            | LookupQuestion::StructuralRoleName { name, .. } => {
-                heap.add(heap.allocation_bytes(name.len()));
-                heap.add_entries(1);
-            }
-            LookupQuestion::StructuralRecovered { .. }
-            | LookupQuestion::ExternalSelection { .. } => {}
-            LookupQuestion::RustDropSubject { rel_path, .. } => {
-                heap.add(heap.allocation_bytes(rel_path.len()));
-                heap.add_entries(1);
-            }
-            LookupQuestion::RustDropInventory {
-                module_path,
-                rel_path,
-                ..
-            } => {
-                heap.add(
-                    heap.allocation_bytes(module_path.len())
-                        + heap.allocation_bytes(rel_path.len()),
-                );
-                heap.add_entries(1);
-            }
-            LookupQuestion::RustMacroInvocations {
-                module_path,
-                macro_name,
-                ..
-            } => {
-                heap.add(
-                    heap.allocation_bytes(module_path.len())
-                        + heap.allocation_bytes(macro_name.len()),
-                );
-                heap.add_entries(2);
-            }
-            LookupQuestion::RustCopyAbsence { module_path, .. } => {
-                heap.add(heap.allocation_bytes(module_path.len()));
-                heap.add_entries(1);
-            }
-            LookupQuestion::Name { name, .. } => {
-                heap.add(heap.allocation_bytes(name.len()));
-                heap.add_entries(1);
-            }
-            LookupQuestion::Declaration {
-                rel_path,
-                fq_name,
-                signature,
-                ..
-            } => {
-                heap.add(
-                    heap.allocation_bytes(rel_path.len())
-                        .saturating_add(heap.allocation_bytes(fq_name.len())),
-                );
-                heap.add_entries(2);
-                if let Some(signature) = signature {
-                    heap.add(heap.allocation_bytes(signature.capacity()));
-                    heap.add_entries(1);
-                }
-            }
-            LookupQuestion::RustPlacedDeclaration { rel_path, .. }
-            | LookupQuestion::File { rel_path }
-            | LookupQuestion::CallSite { rel_path, .. } => {
-                heap.add(heap.allocation_bytes(rel_path.len()));
-                heap.add_entries(1);
-            }
-            LookupQuestion::ReceiverCallSite {
-                rel_path,
-                receiver_class,
-                ..
-            } => {
-                heap.add(
-                    heap.allocation_bytes(rel_path.len())
-                        .saturating_add(heap.allocation_bytes(receiver_class.len())),
-                );
-                heap.add_entries(2);
-            }
-            LookupQuestion::Summary { .. } => {}
-            LookupQuestion::WorkspaceFact { subject, .. } => {
-                let mut string = |value: &str| {
-                    heap.add(heap.allocation_bytes(value.len()));
-                    heap.add_entries(1);
-                };
-                match subject {
-                    FactSubject::Whole | FactSubject::Class { .. } => {}
-                    FactSubject::File { rel_path } => string(rel_path),
-                    FactSubject::Named { name } => string(name),
-                    FactSubject::NamedMember { owner, member } => {
-                        string(owner);
-                        string(member);
-                    }
-                    FactSubject::ClassMember { member, .. } => string(member),
-                    FactSubject::NameGroupMember { names, member } => {
-                        string(member);
-                        for name in names {
-                            string(name);
-                        }
-                        heap.vec(names);
-                    }
-                    FactSubject::FileNamedMember {
-                        rel_path,
-                        owner,
-                        member,
-                        ..
-                    } => {
-                        string(rel_path);
-                        string(owner);
-                        string(member);
-                    }
-                }
-            }
-        },
-        ReadKey::Artifact { rel_path, .. } => {
-            if let Some(path) = rel_path {
-                heap.add(heap.allocation_bytes(path.len()));
-                heap.add_entries(1);
-            }
-        }
-        ReadKey::Scope { languages, .. } => {
-            heap.slice(languages);
-        }
-        ReadKey::Models(_)
-        | ReadKey::Policy { .. }
-        | ReadKey::Configuration(_)
-        | ReadKey::Epoch(_) => {}
-    }
-}
+pub use brokk_bifrost_store_api::cache_budget::{retained_lookup_question, retained_read_key};
 
 #[derive(Default)]
 struct CompositionCacheCounters {
@@ -942,138 +541,470 @@ pub struct CompositionCacheStats {
     pub retained_bytes: u64,
 }
 
+impl StoreCacheBudget {
+    #[cfg(test)]
+    pub(super) fn for_rust_request(&self, owner: &RetentionBudget) -> Self {
+        self.for_rust_request_with_memory(owner, Arc::default())
+    }
+
+    pub(super) fn for_rust_request_with_memory(
+        &self,
+        owner: &RetentionBudget,
+        memory: Arc<super::rust_unit_summaries::staged::StagedMemory>,
+    ) -> Self {
+        let mut request = self.clone();
+        request.rust_staged_memory = memory;
+        request.rust_verification = Some(Arc::new(
+            super::rust_crates::derivation::ForeignVerificationMemo::new(owner),
+        ));
+        request
+    }
+
+    pub(super) fn advance_rust_frontier_identities(
+        &self,
+        snapshot: &super::WorkspaceSnapshotId,
+        consumer: [u8; 32],
+        expected: &RustContentFrontier,
+        identities: Vec<([u8; 32], Option<SummaryDigest>)>,
+    ) {
+        let Some(current) = self.rust_content_frontier(snapshot, &consumer) else {
+            return;
+        };
+        if current.raw_input != expected.raw_input
+            || current.content_key != expected.content_key
+            || current.header.evidence != expected.evidence
+            || current.readers != expected.readers
+            || current.availability != expected.availability
+        {
+            return;
+        }
+        let mut next = (*current.header).clone();
+        next.identities = identities;
+        drop(self.rust_content_frontiers.insert(consumer, next));
+    }
+
+    pub(super) fn rust_content_frontier(
+        &self,
+        snapshot: &super::WorkspaceSnapshotId,
+        consumer: &[u8; 32],
+    ) -> Option<RustRetainedFrontier> {
+        let frontier = self.rust_content_frontiers.get(consumer)?;
+        if frontier.workspace != snapshot.workspace_id || frontier.generation != snapshot.generation
+        {
+            self.rust_content_frontiers.invalidate(consumer);
+            return None;
+        }
+        if frontier.evidence.consumer != *consumer
+            || frontier.evidence.content != frontier.content_key
+        {
+            return None;
+        }
+        let evidence = self.rust_foreign_witnesses.get(&frontier.evidence)?;
+        if !evidence.matches_members(&frontier.readers) {
+            return None;
+        }
+        Some(RustRetainedFrontier {
+            header: frontier,
+            evidence,
+        })
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn rust_foreign_witness(
+        &self,
+        consumer: [u8; 32],
+        unit: [u8; 32],
+        reader: super::rust_crates::derivation::foreign_capture::Reader,
+        expected_digest: &[u8; 32],
+    ) -> Option<RustForeignWitness> {
+        let header = self.rust_content_frontiers.get(&consumer)?;
+        self.rust_foreign_witnesses.get(&header.evidence)?.witness(
+            unit,
+            reader,
+            expected_digest,
+            None,
+        )
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn rust_scheduled_unit_rows_for_test(&self) -> u64 {
+        self.rust_scheduled_unit_rows
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn rust_frontier_counts_for_test(&self) -> [u64; 2] {
+        std::array::from_fn(|index| {
+            self.rust_frontier_counts[index].load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn reset_rust_frontier_acquisition_peak_for_test(&self) {
+        use std::sync::atomic::Ordering;
+        assert_eq!(self.rust_frontier_counts[2].load(Ordering::SeqCst), 0);
+        self.rust_frontier_counts[3].store(0, Ordering::SeqCst);
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn rust_frontier_acquisition_peak_for_test(&self) -> u64 {
+        self.rust_frontier_counts[3].load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub(super) fn build_rust_frontier(
+        snapshot: &super::WorkspaceSnapshotId,
+        consumer: [u8; 32],
+        evidence: RustFrontierEvidence<'_>,
+    ) -> std::result::Result<(RustContentFrontier, ForeignEvidenceArena), RefusalCause> {
+        let RustFrontierEvidence {
+            raw_input,
+            content_key,
+            reads,
+            witnesses,
+            identities,
+        } = evidence;
+        let identity_units: std::collections::BTreeSet<_> =
+            identities.iter().map(|(unit, _)| *unit).collect();
+        let read_units: std::collections::BTreeSet<_> =
+            reads.iter().map(|read| read.unit_key).collect();
+        assert_eq!(
+            identity_units.len(),
+            identities.len(),
+            "one captured identity per read unit"
+        );
+        assert_eq!(
+            identity_units, read_units,
+            "captured identities cover the recorded frontier"
+        );
+        let (arena, digest) = ForeignEvidenceArena::build(witnesses)?;
+        let evidence = RustEvidenceKey {
+            consumer,
+            content: content_key,
+            evidence: digest,
+        };
+        let mut readers: Vec<_> = witnesses
+            .iter()
+            .map(|w| (w.unit_key, w.reader, w.digest))
+            .collect();
+        readers.sort_unstable();
+        assert!(
+            readers
+                .windows(2)
+                .all(|pair| (pair[0].0, pair[0].1) != (pair[1].0, pair[1].1))
+        );
+        let mut availability: Vec<_> = reads
+            .iter()
+            .map(|read| (read.unit_key, read.availability, read.kind))
+            .collect();
+        availability.sort_unstable_by_key(|read| read.0);
+        Ok((
+            RustContentFrontier {
+                workspace: snapshot.workspace_id.clone(),
+                generation: snapshot.generation,
+                raw_input,
+                content_key,
+                publication_context: None,
+                identities,
+                availability,
+                readers,
+                evidence,
+            },
+            arena,
+        ))
+    }
+
+    pub(super) fn acquire_rust_frontier(
+        &self,
+        snapshot: &super::WorkspaceSnapshotId,
+        consumer: &[u8; 32],
+        content: &TopologyDigest,
+    ) -> Option<super::rust_frontier_evidence::AcquiredFrontier> {
+        let retained = self.rust_content_frontier(snapshot, consumer)?;
+        if &retained.content_key != content {
+            return None;
+        }
+        Some(super::rust_frontier_evidence::AcquiredFrontier::new(
+            self,
+            *consumer,
+            BudgetedValue::Retained(retained.header),
+            BudgetedValue::Retained(retained.evidence),
+        ))
+    }
+
+    pub(super) fn admit_rust_frontier(
+        &self,
+        consumer: [u8; 32],
+        frontier: RustContentFrontier,
+        arena: ForeignEvidenceArena,
+    ) -> super::rust_frontier_evidence::AcquiredFrontier {
+        assert_eq!(frontier.evidence.consumer, consumer);
+        assert!(arena.matches_members(&frontier.readers));
+        let evidence = self.rust_foreign_witnesses.insert(frontier.evidence, arena);
+        let frontier = match &evidence {
+            BudgetedValue::Retained(_) => self.rust_content_frontiers.insert(consumer, frontier),
+            BudgetedValue::RequestOwned { cause, .. } => BudgetedValue::RequestOwned {
+                value: brokk_bifrost_core::retention_budget::RequestOwned::new(frontier),
+                cause: *cause,
+            },
+        };
+        super::rust_frontier_evidence::AcquiredFrontier::new(self, consumer, frontier, evidence)
+    }
+
+    pub(super) fn remember_rust_content_frontier(
+        &self,
+        snapshot: &super::WorkspaceSnapshotId,
+        consumer: [u8; 32],
+        evidence: RustFrontierEvidence<'_>,
+    ) -> std::result::Result<(), RefusalCause> {
+        let (frontier, arena) = Self::build_rust_frontier(snapshot, consumer, evidence)?;
+        let admitted = self.admit_rust_frontier(consumer, frontier, arena);
+        match (&admitted.frontier, &admitted.evidence) {
+            (BudgetedValue::Retained(_), BudgetedValue::Retained(_)) => Ok(()),
+            (BudgetedValue::RequestOwned { cause, .. }, _)
+            | (_, BudgetedValue::RequestOwned { cause, .. }) => Err(*cause),
+        }
+    }
+
+    pub(super) fn forget_rust_content_frontier(
+        &self,
+        snapshot: &super::WorkspaceSnapshotId,
+        consumer: &[u8; 32],
+        content: &TopologyDigest,
+    ) {
+        if let Some(frontier) = self.rust_content_frontiers.get(consumer)
+            && frontier.workspace == snapshot.workspace_id
+            && frontier.generation == snapshot.generation
+            && &frontier.content_key == content
+        {
+            self.rust_content_frontiers.invalidate(consumer);
+        }
+    }
+
+    pub(super) fn note_rust_content_frontier_context(
+        &self,
+        snapshot: &super::WorkspaceSnapshotId,
+        consumer: &[u8; 32],
+        content_key: &TopologyDigest,
+        context: [u8; 32],
+    ) {
+        let Some(frontier) = self.rust_content_frontier(snapshot, consumer) else {
+            return;
+        };
+        if &frontier.content_key != content_key {
+            return;
+        }
+        let mut updated = (*frontier.header).clone();
+        updated.publication_context = Some(context);
+        self.rust_content_frontiers.insert(*consumer, updated);
+    }
+    #[cfg(test)]
+    pub(super) fn rust_content_frontier_context_matches(
+        &self,
+        snapshot: &super::WorkspaceSnapshotId,
+        consumer: &[u8; 32],
+        content_key: &TopologyDigest,
+        context: &[u8; 32],
+    ) -> bool {
+        self.rust_content_frontier(snapshot, consumer)
+            .is_some_and(|frontier| {
+                &frontier.content_key == content_key
+                    && frontier.publication_context.as_ref() == Some(context)
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::RetainedHeap;
-    use std::sync::Arc;
+    use super::{SummaryDigest, TopologyDigest};
 
     #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#9925: joined input census allocated replacement owner tables before admitting their live peak"
-    )]
-    fn bounded_owner_registry_preflights_replacement_and_stops_after_refusal() {
-        let owners = [Arc::new(1u64), Arc::new(2u64), Arc::new(3u64)];
-        let mut reference = RetainedHeap::bounded(usize::MAX);
-        for owner in &owners {
-            reference.arc(owner, |_, _| {});
-        }
-        let final_bytes = reference.retained_total().expect("unlimited census");
-        // Final storage fits, but the previous table must remain live during
-        // replacement. Refusing that peak must happen BEFORE allocation.
-        let mut tight = RetainedHeap::bounded(final_bytes);
-        tight.arc(&owners[0], |_, _| {});
-        tight.arc(&owners[1], |_, _| {});
-        let allocations_before = tight.registry_allocations;
-        let scratch_before = tight.scratch_bytes();
-        tight.arc(&owners[2], |_, _| {
-            panic!("refused owner must not be visited")
-        });
-        assert!(tight.is_refused());
-        assert_eq!(tight.retained_total(), None);
-        assert_eq!(tight.remaining_bytes(), 0);
-        assert_eq!(tight.registry_allocations, allocations_before);
-        assert_eq!(tight.scratch_bytes(), scratch_before);
-        tight.arc(&owners[0], |_, _| panic!("terminal census must not resume"));
-        let extra = vec![4u64, 5].into_boxed_slice();
-        tight.owned_slice(&extra);
-        assert_eq!(tight.registry_allocations, allocations_before);
-    }
-
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#9925: a weak control record must not hide a later strong owner's heap or charge aliases twice"
-    )]
-    fn bounded_census_expands_weak_controls_and_adopts_prepaid_storage() {
-        let owner = Arc::new(vec![1u64, 2].into_boxed_slice());
-        let weak = Arc::downgrade(&owner);
-        let mut joined = RetainedHeap::bounded(usize::MAX);
-        joined.weak_allocation(
-            weak.as_ptr() as usize,
-            std::mem::size_of_val(owner.as_ref()) + 2 * std::mem::size_of::<usize>(),
+    fn empty_frontier_evidence_is_budgeted_scoped_and_not_revived_after_eviction() {
+        use super::{RustFrontierEvidence, StoreCacheBudget};
+        use crate::analyzer::store::{GenerationId, WorkspaceId, WorkspaceSnapshotId};
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+        let budget = RetentionBudget::for_test_capacity(1024 * 1024);
+        let cache = StoreCacheBudget::new(&budget);
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId("a".repeat(64)),
+            lang: "rust".into(),
+            generation: GenerationId::from_persisted(0),
+            revision: 1,
+        };
+        let consumer = [1; 32];
+        let remember = |cache: &StoreCacheBudget| {
+            cache.remember_rust_content_frontier(
+                &snapshot,
+                consumer,
+                RustFrontierEvidence {
+                    raw_input: [2; 32],
+                    content_key: TopologyDigest([3; 32]),
+                    reads: &[],
+                    witnesses: &[],
+                    identities: Vec::new(),
+                },
+            )
+        };
+        remember(&cache).unwrap();
+        cache.rust_content_frontiers.run_pending_tasks();
+        assert!(cache.rust_content_frontiers.stats().accounted_bytes > 0);
+        let proof = cache.rust_content_frontier(&snapshot, &consumer).unwrap();
+        assert_eq!(proof.raw_input, [2; 32]);
+        assert!(proof.availability.is_empty() && proof.readers.is_empty());
+        drop(proof);
+        assert!(!cache.rust_content_frontier_context_matches(
+            &snapshot,
+            &consumer,
+            &TopologyDigest([3; 32]),
+            &[4; 32]
+        ));
+        cache.note_rust_content_frontier_context(
+            &snapshot,
+            &consumer,
+            &TopologyDigest([3; 32]),
+            [4; 32],
         );
-        let mut visits = 0;
-        let alias = Arc::clone(&owner);
-        for alias in [&owner, &alias] {
-            joined.arc(alias, |values, heap| {
-                visits += 1;
-                heap.owned_slice(values);
-            });
-        }
-        assert_eq!(visits, 1);
-        let mut direct = RetainedHeap::default();
-        direct.arc(&owner, |values, heap| heap.owned_slice(values));
-        assert_eq!(joined.bytes(), direct.bytes());
-        assert_eq!(joined.owner_count(), direct.owner_count());
+        assert!(cache.rust_content_frontier_context_matches(
+            &snapshot,
+            &consumer,
+            &TopologyDigest([3; 32]),
+            &[4; 32]
+        ));
+        let reopened = StoreCacheBudget::new(&budget);
+        assert!(
+            reopened
+                .rust_content_frontier(&snapshot, &consumer)
+                .is_none()
+        );
+        cache.rust_content_frontiers.evict_all_for_test();
+        assert!(cache.rust_content_frontier(&snapshot, &consumer).is_none());
+        remember(&cache).unwrap();
+        let mut changed = snapshot.clone();
+        changed.generation = GenerationId::from_persisted(1);
+        assert!(cache.rust_content_frontier(&changed, &consumer).is_none());
+        assert!(cache.rust_content_frontier(&snapshot, &consumer).is_none());
+        let refused = StoreCacheBudget::new(&RetentionBudget::retain_nothing());
+        assert!(remember(&refused).is_err());
+        assert!(
+            refused
+                .rust_content_frontier(&snapshot, &consumer)
+                .is_none()
+        );
+    }
 
-        let bytes = 7;
-        assert!(joined.reserve_scratch(bytes));
-        let allocation = vec![0u8; bytes].into_boxed_slice();
-        let payload_before = joined.bytes();
-        assert!(joined.adopt_allocation(allocation.as_ptr() as usize, allocation.len(), bytes));
-        assert_eq!(joined.bytes(), payload_before + bytes);
-        // Prepaying an allocation must not hide its as-yet-unvisited children.
-        assert!(joined.allocation(allocation.as_ptr() as usize, bytes));
-        assert!(!joined.allocation(allocation.as_ptr() as usize, bytes));
-        let retained = joined.retained_total();
-        joined.owned_slice(&allocation);
-        assert_eq!(joined.retained_total(), retained);
-
-        let mut refused = RetainedHeap::bounded(bytes);
-        assert!(refused.reserve_scratch(bytes));
-        let allocation = vec![0u8; bytes].into_boxed_slice();
-        assert!(!refused.adopt_allocation(allocation.as_ptr() as usize, bytes, bytes));
-        assert!(refused.is_refused());
-        assert_eq!(refused.registry_allocations, 0);
-        assert_eq!(refused.scratch_bytes(), bytes);
-        drop(allocation);
-        refused.release_scratch(bytes);
-        assert_eq!(refused.scratch_bytes(), 0);
+    fn foreign_witness_fixture() -> (
+        super::StoreCacheBudget,
+        crate::analyzer::store::WorkspaceSnapshotId,
+    ) {
+        use crate::analyzer::store::rust_crates::derivation::{
+            TopologyAvailability, TopologyRead,
+            foreign_capture::{LookupKey, Reader, WitnessEvidence},
+        };
+        use crate::analyzer::store::unit_summaries::ReadKind;
+        use crate::analyzer::store::{GenerationId, WorkspaceId, WorkspaceSnapshotId};
+        let budget =
+            brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1024 * 1024);
+        let cache = super::StoreCacheBudget::new(&budget);
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId("a".repeat(64)),
+            lang: "rust".into(),
+            generation: GenerationId::from_persisted(0),
+            revision: 1,
+        };
+        cache
+            .remember_rust_content_frontier(
+                &snapshot,
+                [1; 32],
+                super::RustFrontierEvidence {
+                    raw_input: [5; 32],
+                    content_key: TopologyDigest([4; 32]),
+                    identities: vec![([2; 32], Some(SummaryDigest([8; 32])))],
+                    reads: &[TopologyRead {
+                        unit_key: [2; 32],
+                        selected: Some(7),
+                        availability: TopologyAvailability::Present,
+                        kind: ReadKind::ClosureBindings,
+                    }],
+                    witnesses: &[WitnessEvidence {
+                        reader: Reader::CrateName,
+                        unit_key: [2; 32],
+                        keys: vec![LookupKey::Unit { unit_key: [2; 32] }],
+                        key_digests: Vec::new(),
+                        digest: [3; 32],
+                    }],
+                },
+            )
+            .unwrap();
+        (cache, snapshot)
     }
 
     #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#9925: context Box allocation ownership must agree across joined retained censuses"
-    )]
-    fn owned_slice_records_preserve_parent_owner_charge() {
-        let owner: Arc<Box<[u64]>> = Arc::new(vec![1, 2].into_boxed_slice());
-        let mut heap = RetainedHeap::default();
-        heap.arc(&owner, |values, heap| {
-            heap.add(1);
-            heap.owned_slice(values);
-            heap.add(2);
-            heap.owned_slice(values);
-            heap.owned_slice::<u64>(&[]);
-        });
-        let records: Vec<_> = heap.shared_allocations().collect();
-        assert_eq!(records.len(), 2);
-        let parent = std::mem::size_of_val(owner.as_ref()) + 2 * std::mem::size_of::<usize>() + 3;
-        let child = std::mem::size_of_val(owner.as_ref().as_ref());
-        assert!(records.contains(&(Arc::as_ptr(&owner) as usize, parent)));
-        assert!(records.contains(&(owner.as_ref().as_ptr() as usize, child)));
-        assert_eq!(heap.bytes(), parent + child);
-        assert_eq!(heap.exclusive_bytes(), 0);
+    fn frontier_arena_binding_eviction_and_caller_held_charge() {
+        let (cache, snapshot) = foreign_witness_fixture();
+        let old = cache.rust_content_frontier(&snapshot, &[1; 32]).unwrap();
+        let key = old.header.evidence;
+        let (unit, reader, digest) = old.readers[0];
+        assert!(old.evidence.witness(unit, reader, &digest, None).is_some());
+        let mut replacement = (*old.header).clone();
+        replacement.evidence.evidence = [9; 32];
+        cache.rust_content_frontiers.insert([1; 32], replacement);
+        assert!(
+            cache.rust_content_frontier(&snapshot, &[1; 32]).is_none(),
+            "a header cannot vouch for absent or older backing"
+        );
+        let mut mismatched = (*old.header).clone();
+        mismatched.readers[0].2 = [88; 32];
+        cache.rust_content_frontiers.insert([1; 32], mismatched);
+        assert!(
+            cache.rust_content_frontier(&snapshot, &[1; 32]).is_none(),
+            "a header cannot omit or replace an arena member"
+        );
+        cache
+            .rust_content_frontiers
+            .insert([1; 32], (*old.header).clone());
+        assert!(cache.rust_content_frontier(&snapshot, &[1; 32]).is_some());
+        cache.rust_foreign_witnesses.evict_all_for_test();
+        assert!(cache.rust_content_frontier(&snapshot, &[1; 32]).is_none());
+        assert!(cache.rust_foreign_witnesses.get(&key).is_none());
+        let held = cache.rust_foreign_witnesses.stats();
+        assert!(
+            held.deferred_bytes > 0,
+            "an evicted arena remains charged to its caller"
+        );
+        assert!(old.evidence.witness(unit, reader, &digest, None).is_some());
+        drop(old);
+        cache.rust_foreign_witnesses.run_pending_tasks();
+        assert_eq!(cache.rust_foreign_witnesses.stats().accounted_bytes, 0);
     }
 
     #[test]
-    fn retained_heap_counts_aliased_allocations_and_entries_once() {
-        let values = Arc::new(vec![1u64, 2]);
-        let alias = Arc::clone(&values);
-        let mut heap = RetainedHeap::default();
-        let mut visits = 0;
-        for value in [&values, &alias] {
-            heap.arc(value, |values, heap| {
-                visits += 1;
-                heap.vec(values);
-                heap.add_entries(3);
-            });
-        }
-        let (bytes, entries) = heap.totals();
-        let mut single = RetainedHeap::default();
-        single.arc(&values, |values, heap| heap.vec(values));
-        assert_eq!(bytes, single.total());
-        assert_eq!(entries, 6); // One Arc, two elements, three explicit visits.
-        assert_eq!(visits, 1);
+    fn frontier_header_refusal_does_not_authorize_orphaned_payload() {
+        let (cache, snapshot) = foreign_witness_fixture();
+        let frontier = cache.rust_content_frontier(&snapshot, &[1; 32]).unwrap();
+        let mut replacement = cache.clone();
+        replacement.rust_content_frontiers =
+            brokk_bifrost_core::retention_budget::RetentionBudget::retain_nothing()
+                .region("refused-headers", None);
+        let refused = replacement
+            .rust_content_frontiers
+            .insert([1; 32], (*frontier.header).clone());
+        assert!(matches!(
+            refused,
+            brokk_bifrost_core::retention_budget::BudgetedValue::RequestOwned { .. }
+        ));
+        assert!(
+            replacement
+                .rust_foreign_witnesses
+                .get(&frontier.header.evidence)
+                .is_some()
+        );
+        assert!(
+            replacement
+                .rust_content_frontier(&snapshot, &[1; 32])
+                .is_none()
+        );
     }
+
     #[test]
     fn composed_search_inputs_single_flight_failure_and_budget_lifecycle() {
         use super::super::semantic_composition::*;
@@ -1108,7 +1039,9 @@ mod tests {
         };
         let key = [1; 32];
         let token = CancellationToken::new();
-        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(4096);
+        // A private process-required account: the global one carries other
+        // tests' interner charges, which would crowd these entries out (#14755).
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(4096);
         let owner = StoreCacheBudget::new(&budget);
         let cache = &owner.composed_search_inputs;
         // Failed fills abandon their permit; the next request can lead again.
@@ -1169,7 +1102,7 @@ mod tests {
         assert!(cache.region().stats().evictions > 0);
         // A small budget cannot retain an oversized fill across requests.
         let tiny = StoreCacheBudget::new(
-            &brokk_bifrost_core::retention_budget::RetentionBudget::new(1),
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1),
         );
         let BudgetedValueAcquisition::Leader { permit } =
             tiny.composed_search_inputs.acquire(&key, &token).0

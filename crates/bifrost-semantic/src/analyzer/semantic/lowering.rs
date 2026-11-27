@@ -3089,8 +3089,52 @@ impl<'a> ProcedureLoweringSession<'a> {
         node: Node<'_>,
         effects: Vec<SemanticEffect>,
     ) -> Result<ProgramPointId, ProcedureLoweringError> {
-        let metadata = self.add_node_mapping(builder, node)?;
+        self.add_node_point_with_ast_identity(builder, node, effects, None)
+    }
+
+    /// Construct only the canonical execution point for a structural site.
+    #[doc(hidden)]
+    pub fn add_node_point_with_ast_identity(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'_>,
+        effects: Vec<SemanticEffect>,
+        identity: Option<StructuralNodeIdentity>,
+    ) -> Result<ProgramPointId, ProcedureLoweringError> {
+        let metadata = self.add_node_mapping_with_ast_identity(builder, node, identity)?;
         self.add_point(builder, metadata, effects)
+    }
+
+    /// Attest another syntax site's actual execution at an existing point.
+    /// The point's anchor, effects, and source occurrence remain unchanged.
+    #[doc(hidden)]
+    pub fn record_node_point_source(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'_>,
+        point: ProgramPointId,
+        identity: StructuralNodeIdentity,
+    ) -> Result<(), ProcedureLoweringError> {
+        let existing = self.metadata(point)?;
+        if builder.source_mapping(existing.source).ast_identity == Some(identity) {
+            return Ok(());
+        }
+        // An alias describes source coordinates, not another execution.
+        // Do not advance the occurrence counter: later real operations at
+        // this span must keep their original anchors.
+        let anchor = source_anchor(node, 0).map_err(ProcedureLoweringError::Invalid)?;
+        let source = self.add_mapping_with_ast_identity(
+            builder,
+            anchor,
+            SourceMappingKind::Exact,
+            Some(identity),
+        )?;
+        builder.add_program_point_source(crate::analyzer::semantic::ProgramPointSourceSite {
+            source: source.source,
+            evidence: source.evidence,
+            point,
+        })?;
+        Ok(())
     }
 
     #[doc(hidden)]
@@ -3841,6 +3885,7 @@ impl<'a> ProcedureLoweringSession<'a> {
             SemanticGapKind::ExceededBudget,
             Some(exceeded),
             SemanticGapDischarge::None,
+            CallTargetDispatch::Unspecified,
             detail,
         )
         .map(|_| ())
@@ -3942,15 +3987,19 @@ impl<'a> ProcedureLoweringSession<'a> {
             kind,
             callable_detail,
         )?;
-        let gap = self.add_gap(
+        let subject = SemanticGapSubject::CallSite(call_site);
+        self.add_gap_with_exact_impacts_and_discharge(
             builder,
             point,
-            SemanticGapSubject::CallSite(call_site),
+            subject,
             SemanticCapability::Calls,
+            SemanticGapImpacts::for_gap(SemanticCapability::Calls, subject),
             kind,
+            None,
+            SemanticGapDischarge::None,
+            dispatch,
             call_detail,
         )?;
-        builder.set_call_target_dispatch(gap, dispatch);
         Ok(())
     }
 
@@ -4092,6 +4141,7 @@ impl<'a> ProcedureLoweringSession<'a> {
             kind,
             None,
             SemanticGapDischarge::ModeledEffectPartition,
+            CallTargetDispatch::Unspecified,
             detail,
         )
     }
@@ -4120,6 +4170,7 @@ impl<'a> ProcedureLoweringSession<'a> {
             kind,
             None,
             SemanticGapDischarge::ModeledEffectPartition,
+            CallTargetDispatch::Unspecified,
             detail,
         )
     }
@@ -4147,6 +4198,7 @@ impl<'a> ProcedureLoweringSession<'a> {
             kind,
             None,
             discharge,
+            CallTargetDispatch::Unspecified,
             detail,
         )
     }
@@ -4162,12 +4214,13 @@ impl<'a> ProcedureLoweringSession<'a> {
         kind: SemanticGapKind,
         budget: Option<SemanticBudgetExceeded>,
         discharge: SemanticGapDischarge,
+        dispatch: CallTargetDispatch,
         detail: impl Into<Box<str>>,
     ) -> Result<SemanticGapId, ProcedureLoweringError> {
         let metadata = self.metadata(point)?;
         let id = SemanticGapId::try_from_index(self.next_gap)
             .map_err(|_| ProcedureLoweringError::Invalid("too many semantic gaps".into()))?;
-        builder.add_gap(SemanticGap {
+        let gap = SemanticGap {
             id,
             point,
             subject,
@@ -4176,11 +4229,22 @@ impl<'a> ProcedureLoweringSession<'a> {
             kind,
             budget,
             discharge,
-            dispatch: Default::default(),
+            dispatch,
             detail: detail.into(),
             source: metadata.source,
             evidence: metadata.evidence,
-        })?;
+        };
+        // Recording a gap is idempotent. An adapter that reaches the same
+        // unsupported construct more than once at one fact (several spread
+        // elements of one array literal, say) states the same outcome each
+        // time, and the IR holds one row per scoped fact. Only a record equal
+        // in every field is the same statement: a different outcome, impact
+        // set, discharge or detail is added as its own row, which validation
+        // rejects, because flow consumers select gaps by those fields.
+        if let Some(recorded) = builder.recorded_gap(&gap) {
+            return Ok(recorded);
+        }
+        builder.add_gap(gap)?;
         self.next_gap += 1;
         self.append_effect(builder, point, SemanticEffect::Gap { gap: id })?;
         Ok(id)

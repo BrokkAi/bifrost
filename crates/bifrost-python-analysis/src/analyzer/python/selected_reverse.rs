@@ -177,6 +177,7 @@ pub(super) fn project_reverse(
                 } else {
                     EdgeCompleteness::Incomplete { reasons }
                 },
+                advisory_inactive_cfg_sites: Vec::new(),
                 provenance: EdgeProvenance::Inverse,
                 generation,
             },

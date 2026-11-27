@@ -2380,6 +2380,21 @@ fn portable_rel_path(path: &Path) -> String {
         .join("/")
 }
 
+pub(crate) struct CSharpCompilationInventory {
+    pub(crate) membership: Option<CSharpCompilationMembershipOpenCause>,
+    pub(crate) other_obligations: Vec<String>,
+}
+
+impl CSharpCompilationInventory {
+    pub(crate) fn into_obligations(self) -> Vec<String> {
+        let mut reasons = self.other_obligations;
+        reasons.extend(self.membership.map(open_membership_evidence));
+        reasons.sort();
+        reasons.dedup();
+        reasons
+    }
+}
+
 impl CSharpAnalyzer {
     /// Selected compilation configurations for a tool result, read outside policy units.
     pub fn selected_usage_graph_configurations(
@@ -2579,19 +2594,18 @@ impl CSharpAnalyzer {
     /// Request-owned evidence for definitions and decided-negative legacy answers.
     /// Missing declarations can come from any open reachable inventory, even when
     /// no candidate exists to trigger compilation_visibility.
-    pub(crate) fn compilation_inventory_obligations(
+    pub(crate) fn compilation_inventory(
         &self,
         reference: &ProjectFile,
-    ) -> Option<Vec<String>> {
-        let mut reasons = self
-            .compilation_membership_completeness()
-            .cause()
-            .map(open_membership_evidence)
-            .into_iter()
-            .collect::<Vec<_>>();
+    ) -> Option<CSharpCompilationInventory> {
+        let mut inventory = CSharpCompilationInventory {
+            membership: self.compilation_membership_completeness().cause(),
+            other_obligations: Vec::new(),
+        };
+        let reasons = &mut inventory.other_obligations;
         let Some(selection) = self.selected_compilations()? else {
             reasons.push("selected C# compilation inventory is unavailable".into());
-            return Some(reasons);
+            return Some(inventory);
         };
         if selection.membership_capped() {
             reasons.extend(
@@ -2600,13 +2614,13 @@ impl CSharpAnalyzer {
                     .filter(|gap| csharp_compilation::is_membership_cap(&gap.code))
                     .map(|gap| format!("{} at {}: {}", gap.code, gap.path, gap.evidence)),
             );
-            return Some(reasons);
+            return Some(inventory);
         }
         let Some(membership) =
             self.record_membership_read(selection.compilations_of(&rel_path_string(reference)))?
         else {
             reasons.push("caller is not selected by the C# compilation inventory".into());
-            return Some(reasons);
+            return Some(inventory);
         };
         for open in membership.open {
             for region in open.regions.iter() {
@@ -2633,9 +2647,16 @@ impl CSharpAnalyzer {
                 }
             }
         }
-        reasons.sort();
-        reasons.dedup();
-        Some(reasons)
+        Some(inventory)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compilation_inventory_obligations(
+        &self,
+        reference: &ProjectFile,
+    ) -> Option<Vec<String>> {
+        self.compilation_inventory(reference)
+            .map(CSharpCompilationInventory::into_obligations)
     }
 
     /// For each of `files`, the global-using sources compiled with it, and
@@ -2858,6 +2879,7 @@ fn omission_reason_label(
         Reason::NonUtf8GitPath => "non_utf8_git_path",
         Reason::Symlink => "symlink",
         Reason::SymlinkToDirectory => "symlink_to_directory",
+        Reason::DanglingSymlink => "dangling_symlink",
         Reason::UnreadableSymlink => "unreadable_symlink",
         Reason::NonRegular => "non_regular",
         Reason::NonUtf8Name => "non_utf8_name",
@@ -7417,6 +7439,13 @@ mod tests {
                 .compilations_of("Append/Source.cs")
                 .unwrap()
                 .unwrap();
+            let snapshot = analyzer.inner.selected_workspace_snapshots();
+            let captured = analyzer
+                .inner
+                .analyzer_store()
+                .csharp_selected_compilation_set(snapshot.get("csharp").unwrap())
+                .unwrap()
+                .unwrap();
             let owners = membership
                 .proven
                 .iter()
@@ -7424,7 +7453,7 @@ mod tests {
                     let environment = analyzer
                         .inner
                         .analyzer_store()
-                        .csharp_owner_environment(id)
+                        .csharp_owner_environment(captured, id)
                         .unwrap()
                         .unwrap();
                     SymbolEnvironment {

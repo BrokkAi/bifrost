@@ -5,17 +5,25 @@ use crate::{BIFROST_IGNORE_FILE_NAME, Project, ProjectFile};
 use brokk_bifrost_core::analyzer::project::AnalyzerOwnedPaths;
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use notify::{
-    Config, Event, EventKind, EventKindMask, PathOp, PollWatcher, RecommendedWatcher, Watcher,
+    Config, Event, EventKind, EventKindMask, PathOp, PollWatcher, RecommendedWatcher,
+    RecursiveMode, WatchPathConfig, Watcher,
 };
 use std::mem;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Own reads can flood inotify's queue; a Rescan remains correct if events are lost.
 /// The Access discard in `handle_event` is defense only.
+/// Never follow symlinks during recursive walks or polling scans (#14789).
 fn watcher_config() -> Config {
-    Config::default().with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE)
+    Config::default()
+        .with_event_kinds(EventKindMask::CORE | EventKindMask::ACCESS_CLOSE)
+        .with_follow_symlinks(false)
+}
+
+fn non_recursive_watch_config() -> WatchPathConfig {
+    WatchPathConfig::new(RecursiveMode::NonRecursive).with_dereference_symlinks(false)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -25,6 +33,22 @@ pub struct ChangeDelta {
     pub revalidate_listing: bool,
     /// An ignore-rule input (`.git/info/exclude`) changed, not only the index.
     pub ignore_input_changed: bool,
+}
+
+impl ChangeDelta {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.files.is_empty()
+            && !self.requires_full_refresh
+            && !self.revalidate_listing
+            && !self.ignore_input_changed
+    }
+
+    pub(crate) fn merge(&mut self, newer: Self) {
+        self.files.extend(newer.files);
+        self.requires_full_refresh |= newer.requires_full_refresh;
+        self.revalidate_listing |= newer.revalidate_listing;
+        self.ignore_input_changed |= newer.ignore_input_changed;
+    }
 }
 
 #[derive(Default)]
@@ -38,10 +62,19 @@ struct PendingChanges {
 
 pub struct ProjectChangeWatcher {
     _watcher: WatcherBackend,
+    exclude_authority: Option<PathBuf>,
     exclude_directory: Option<PathBuf>,
+    index_authority: Option<PathBuf>,
     index_directory: Option<PathBuf>,
     recursive_exclude_ancestor: Option<PathBuf>,
+    /// Set per Git watch authority when it was missing or unsafe during
+    /// re-arming so later owner-side `rearm_exclude_watch` calls restore
+    /// monitoring once that authority returns as a real directory.
+    retry_exclude_authority: bool,
+    retry_index_authority: bool,
     pending: Arc<Mutex<PendingChanges>>,
+    #[cfg(test)]
+    rearm_failure: Option<String>,
 }
 
 enum WatcherBackend {
@@ -92,6 +125,7 @@ impl ProjectChangeWatcher {
         claimed_files: &[ProjectFile],
         create_backend: impl FnOnce(&Arc<Mutex<PendingChanges>>) -> Result<WatcherBackend, String>,
     ) -> Result<Self, String> {
+        ensure_real_directory(project.root())?;
         let pending = Arc::new(Mutex::new(PendingChanges::default()));
         let mut watcher = create_backend(&pending)?;
         let recursive_roots = match &mut watcher {
@@ -105,21 +139,27 @@ impl ProjectChangeWatcher {
                 watch_project_paths(_watcher, project.as_ref(), claimed_files)?
             }
         };
-        let exclude_directory = git_info_directory(project.as_ref());
+        let exclude_target = git_exclude_target(project.as_ref());
+        let index_target = git_index_target(project.as_ref());
         // Minimal recursive roots are disjoint, so at most one can contain
         // info. Keep only that path, rather than duplicating all source roots.
         let recursive_exclude_ancestor = recursive_roots.into_iter().find(|root| {
-            exclude_directory
+            exclude_target
                 .as_ref()
-                .is_some_and(|info| info.starts_with(root))
+                .is_some_and(|target| target.watch_target.starts_with(root))
         });
         Ok(Self {
             _watcher: watcher,
-            index_directory: git_index_path(project.as_ref())
-                .and_then(|path| path.parent().map(Path::to_path_buf)),
-            exclude_directory,
+            exclude_authority: exclude_target.as_ref().map(|t| t.authority_root.clone()),
+            exclude_directory: exclude_target.map(|t| t.watch_target),
+            index_authority: index_target.as_ref().map(|t| t.authority_root.clone()),
+            index_directory: index_target.map(|t| t.watch_target),
             recursive_exclude_ancestor,
+            retry_exclude_authority: false,
+            retry_index_authority: false,
             pending,
+            #[cfg(test)]
+            rearm_failure: None,
         })
     }
 
@@ -128,33 +168,77 @@ impl ProjectChangeWatcher {
     pub(crate) fn rearm_exclude_watch(&mut self) -> Result<(), String> {
         // Consume only the current request. Events during registration must
         // remain pending; a registration failure restores the consumed request.
-        let rearm = mem::take(
+        let triggered_by_event = mem::take(
             &mut self
                 .pending
                 .lock()
                 .expect("project watcher pending state poisoned")
                 .rearm_exclude_watch,
         );
-        if !rearm {
+        let prev_retry_exclude = mem::take(&mut self.retry_exclude_authority);
+        let prev_retry_index = mem::take(&mut self.retry_index_authority);
+        if !triggered_by_event && !prev_retry_exclude && !prev_retry_index {
             return Ok(());
         }
+        let mut next_retry_exclude = false;
+        let mut next_retry_index = false;
+        let mut any_authority_restored = false;
         let result = (|| {
-            for directory in [
-                self.exclude_directory.as_deref(),
-                self.index_directory.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let path = existing_exclude_watch_directory(directory)?;
-                let mode = if self.recursive_exclude_ancestor.as_ref() == Some(&path) {
-                    notify::RecursiveMode::Recursive
+            #[cfg(test)]
+            if let Some(error) = self.rearm_failure.take() {
+                return Err(error);
+            }
+            for (is_exclude, authority, directory, was_retrying) in [
+                (
+                    true,
+                    self.exclude_authority.as_deref(),
+                    self.exclude_directory.as_deref(),
+                    prev_retry_exclude,
+                ),
+                (
+                    false,
+                    self.index_authority.as_deref(),
+                    self.index_directory.as_deref(),
+                    prev_retry_index,
+                ),
+            ] {
+                if !triggered_by_event && !was_retrying {
+                    continue;
+                }
+                let (Some(authority), Some(directory)) = (authority, directory) else {
+                    continue;
+                };
+                // If the saved Git authority disappeared or gained a symlink
+                // component, do not wedge incremental source delivery in an
+                // error loop or re-register an unsafe watch. Record per-authority
+                // retry so a later owner-side call restores monitoring once that
+                // authority comes back as a real directory.
+                if ensure_real_directory(authority).is_err() {
+                    if is_exclude {
+                        next_retry_exclude = true;
+                    } else {
+                        next_retry_index = true;
+                    }
+                    if triggered_by_event {
+                        let mut state = self
+                            .pending
+                            .lock()
+                            .expect("project watcher pending state poisoned");
+                        state.requires_full_refresh = true;
+                        state.revalidate_listing = true;
+                    }
+                    continue;
+                }
+                let path = existing_bounded_watch_directory(authority, directory)?;
+                let is_recursive = self.recursive_exclude_ancestor.as_ref() == Some(&path);
+                let config = if is_recursive {
+                    WatchPathConfig::new(RecursiveMode::Recursive)
                 } else {
-                    notify::RecursiveMode::NonRecursive
+                    non_recursive_watch_config()
                 };
                 match &mut self._watcher {
-                    WatcherBackend::Recommended { _watcher } => _watcher.watch(&path, mode),
-                    WatcherBackend::Poll { _watcher } => _watcher.watch(&path, mode),
+                    WatcherBackend::Recommended { _watcher } => _watcher.watch_with(&path, config),
+                    WatcherBackend::Poll { _watcher } => _watcher.watch_with(&path, config),
                 }
                 .map_err(|error| {
                     format!(
@@ -162,14 +246,36 @@ impl ProjectChangeWatcher {
                         path.display()
                     )
                 })?;
+                if was_retrying {
+                    any_authority_restored = true;
+                }
             }
             Ok(())
         })();
         if result.is_err() {
-            self.pending
-                .lock()
-                .expect("project watcher pending state poisoned")
-                .rearm_exclude_watch = true;
+            if triggered_by_event {
+                self.pending
+                    .lock()
+                    .expect("project watcher pending state poisoned")
+                    .rearm_exclude_watch = true;
+            }
+            self.retry_exclude_authority = prev_retry_exclude || next_retry_exclude;
+            self.retry_index_authority = prev_retry_index || next_retry_index;
+        } else {
+            self.retry_exclude_authority = next_retry_exclude;
+            self.retry_index_authority = next_retry_index;
+            if any_authority_restored {
+                // Refs, index, or info/exclude may have changed while the Git
+                // authority was absent; force full refresh + listing + ignore
+                // revalidation on recovery.
+                let mut state = self
+                    .pending
+                    .lock()
+                    .expect("project watcher pending state poisoned");
+                state.requires_full_refresh = true;
+                state.revalidate_listing = true;
+                state.ignore_input_changed = true;
+            }
         }
         result
     }
@@ -187,6 +293,75 @@ impl ProjectChangeWatcher {
             revalidate_listing: mem::take(&mut pending.revalidate_listing),
             ignore_input_changed: mem::take(&mut pending.ignore_input_changed),
         }
+    }
+
+    /// Snapshot queued paths for timing preflight without consuming delivery.
+    /// Events arriving afterward still belong to the final fence's fresh gate.
+    pub(crate) fn pending_delta(&self) -> ChangeDelta {
+        let pending = self
+            .pending
+            .lock()
+            .expect("project watcher pending state poisoned");
+        ChangeDelta {
+            files: pending.files.clone(),
+            requires_full_refresh: pending.requires_full_refresh,
+            revalidate_listing: pending.revalidate_listing,
+            ignore_input_changed: pending.ignore_input_changed,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn accumulator_for_tests() -> Self {
+        let config = Config::default()
+            .with_follow_symlinks(false)
+            .with_poll_interval(Duration::from_secs(24 * 60 * 60));
+        let watcher = PollWatcher::new(|_: notify::Result<Event>| {}, config)
+            .expect("an unwatched poll watcher must start");
+        Self {
+            _watcher: WatcherBackend::Poll { _watcher: watcher },
+            exclude_authority: None,
+            exclude_directory: None,
+            index_authority: None,
+            index_directory: None,
+            recursive_exclude_ancestor: None,
+            retry_exclude_authority: false,
+            retry_index_authority: false,
+            pending: Arc::new(Mutex::new(PendingChanges::default())),
+            rearm_failure: None,
+        }
+    }
+
+    /// Drive one full scan of a polling backend and block until it finishes,
+    /// so polling tests never sleep on the poll interval.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn poll_once_for_tests(&self) {
+        if let WatcherBackend::Poll { _watcher } = &self._watcher {
+            _watcher.poll_blocking().expect("poll watcher cycle");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deliver_event_for_tests(&self, project: &Arc<dyn Project>, event: Event) {
+        event_handler(project, &self.pending)(Ok(event));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_rearm_for_test(&mut self) {
+        self.pending.lock().unwrap().rearm_exclude_watch = true;
+        self.rearm_failure = Some("test watch registration failed".to_string());
+    }
+
+    /// Return a test delivery without overwriting newly arrived events.
+    #[cfg(test)]
+    pub(crate) fn restore_changed_files(&self, delta: ChangeDelta) {
+        let mut pending = self
+            .pending
+            .lock()
+            .expect("project watcher pending state poisoned");
+        pending.files.extend(delta.files);
+        pending.requires_full_refresh |= delta.requires_full_refresh;
+        pending.revalidate_listing |= delta.revalidate_listing;
+        pending.ignore_input_changed |= delta.ignore_input_changed;
     }
 
     #[cfg(test)]
@@ -219,6 +394,16 @@ impl ProjectChangeWatcher {
             || pending.requires_full_refresh
             || pending.revalidate_listing
             || !pending.files.is_empty()
+            || (self.retry_exclude_authority
+                && self
+                    .exclude_authority
+                    .as_deref()
+                    .is_some_and(|authority| ensure_real_directory(authority).is_ok()))
+            || (self.retry_index_authority
+                && self
+                    .index_authority
+                    .as_deref()
+                    .is_some_and(|authority| ensure_real_directory(authority).is_ok()))
     }
 }
 
@@ -229,8 +414,8 @@ fn event_handler(
     let pending_for_callback = Arc::clone(pending);
     let project_for_callback = Arc::clone(project);
     let owned_paths = watcher_owned_paths(project.as_ref());
-    let exclude_directory = git_info_directory(project.as_ref());
-    let index_path = git_index_path(project.as_ref());
+    let exclude_directory = git_exclude_target(project.as_ref()).map(|t| t.event_path);
+    let index_path = git_index_target(project.as_ref()).map(|t| t.event_path);
     move |result: notify::Result<Event>| {
         brokk_bifrost_analysis::analyzer::without_project_reads(|| match result {
             Ok(event) => handle_event_with_exclude_directory(
@@ -286,8 +471,12 @@ fn handle_event(
         owned_paths,
         pending,
         event,
-        git_info_directory(project.as_ref()).as_deref(),
-        git_index_path(project.as_ref()).as_deref(),
+        git_exclude_target(project.as_ref())
+            .map(|t| t.event_path)
+            .as_deref(),
+        git_index_target(project.as_ref())
+            .map(|t| t.event_path)
+            .as_deref(),
     );
 }
 
@@ -403,7 +592,13 @@ fn handle_event_with_exclude_directory(
     let project_paths = paths
         .iter()
         .copied()
-        .filter(|path| !owned_paths.contains(path))
+        .filter(|path| {
+            !owned_paths.contains(path)
+                && !matches!(
+                    classify_contained_path(project.root(), path),
+                    ContainedPathState::SymlinkAncestor
+                )
+        })
         .collect::<Vec<_>>();
     if listing_may_change(&event, &project_paths)
         && !project_paths.is_empty()
@@ -422,6 +617,14 @@ fn handle_event_with_exclude_directory(
                 state.files.insert(project_file);
             }
             PathDisposition::IgnoredInternal => {}
+            PathDisposition::IgnoreInputRefresh => {
+                let mut state = pending
+                    .lock()
+                    .expect("project watcher pending state poisoned");
+                state.requires_full_refresh = true;
+                state.revalidate_listing = true;
+                state.ignore_input_changed = true;
+            }
             PathDisposition::RefreshFallback => saw_refresh_fallback_path = true,
         }
     }
@@ -473,11 +676,21 @@ fn update_listing_incrementally(project: &dyn Project, event: &Event, paths: &[&
     );
     membership_event
         && paths.iter().all(|path| {
+            if path.file_name() == Some(std::ffi::OsStr::new(GITIGNORE_FILE_NAME)) {
+                return false;
+            }
+            if matches!(
+                classify_contained_path(project.root(), path),
+                ContainedPathState::Outside
+                    | ContainedPathState::SymlinkAncestor
+                    | ContainedPathState::SymlinkLeaf
+                    | ContainedPathState::Error
+            ) {
+                return false;
+            }
             let path = path.to_path_buf().normalize();
-            path.file_name() != Some(std::ffi::OsStr::new(GITIGNORE_FILE_NAME))
-                && path
-                    .strip_prefix(project.root())
-                    .is_ok_and(|rel_path| project.update_cached_listing_for_path(rel_path))
+            path.strip_prefix(project.root())
+                .is_ok_and(|rel_path| project.update_cached_listing_for_path(rel_path))
         })
 }
 
@@ -510,25 +723,470 @@ const GIT_REF_STATE_FILE_NAMES: [&str; 4] = ["HEAD", "packed-refs", "MERGE_HEAD"
 const GIT_REFS_DIR_NAME: &str = "refs";
 const GIT_DIR_NAME: &str = ".git";
 
-fn git_index_path(project: &dyn Project) -> Option<PathBuf> {
-    let repo = brokk_bifrost_core::gitblob::discover(project.root())?;
-    let index = repo.index().ok()?;
-    Some(index.path()?.to_path_buf().normalize())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContainedPathState {
+    Outside,
+    SymlinkAncestor,
+    SymlinkLeaf,
+    RealDirectory,
+    RealNonDirectory,
+    Missing,
+    Error,
 }
 
-fn git_info_directory(project: &dyn Project) -> Option<PathBuf> {
-    brokk_bifrost_core::gitblob::discover(project.root())
-        .map(|repo| repo.commondir().join("info").normalize())
-}
-
-fn existing_exclude_watch_directory(info: &Path) -> Result<PathBuf, String> {
-    let mut directory = info.to_path_buf();
-    while !directory.is_dir() {
-        if !directory.pop() {
-            return Err("Git info directory has no existing parent".into());
+/// Verify that `root` is an absolute path to a real directory with zero
+/// symlink or `..` components anywhere from the filesystem root down to `root`.
+fn ensure_real_directory(root: &Path) -> Result<(), String> {
+    if !root.is_absolute() {
+        return Err(format!(
+            "Refusing to watch non-absolute directory {}",
+            root.display()
+        ));
+    }
+    let mut current = PathBuf::new();
+    for component in root.components() {
+        match component {
+            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            Component::RootDir => current.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "Refusing to watch directory with parent traversal {}",
+                    root.display()
+                ));
+            }
+            Component::Normal(segment) => {
+                current.push(segment);
+                let metadata = std::fs::symlink_metadata(&current).map_err(|err| {
+                    format!(
+                        "Failed to inspect watched directory component {}: {err}",
+                        current.display()
+                    )
+                })?;
+                if metadata.file_type().is_symlink() {
+                    return Err(format!(
+                        "Refusing to watch directory through symlinked component {}",
+                        current.display()
+                    ));
+                }
+                if !metadata.file_type().is_dir() {
+                    return Err(format!(
+                        "Refusing to watch non-directory component {}",
+                        current.display()
+                    ));
+                }
+            }
         }
     }
-    Ok(directory)
+    let metadata = std::fs::symlink_metadata(root).map_err(|err| {
+        format!(
+            "Failed to inspect watched directory {}: {err}",
+            root.display()
+        )
+    })?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "Refusing to watch symlinked directory {}",
+            root.display()
+        ));
+    }
+    if !metadata.file_type().is_dir() {
+        return Err(format!(
+            "Refusing to watch non-directory path {}",
+            root.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Inspect `candidate` relative to an already-verified `authority_root`
+/// component-by-component using `symlink_metadata`, without resolving `..`
+/// across symlinks or `stat`ing any symlink target.
+fn classify_relative_contained_path(authority_root: &Path, candidate: &Path) -> ContainedPathState {
+    let Ok(rel) = candidate.strip_prefix(authority_root) else {
+        return ContainedPathState::Outside;
+    };
+    let mut segments = Vec::new();
+    for component in rel.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(segment) => segments.push(segment),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return ContainedPathState::Outside;
+            }
+        }
+    }
+    if segments.is_empty() {
+        return ContainedPathState::RealDirectory;
+    }
+
+    let mut current = authority_root.to_path_buf();
+    let last_index = segments.len() - 1;
+    for (index, segment) in segments.into_iter().enumerate() {
+        current.push(segment);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                let file_type = meta.file_type();
+                if file_type.is_symlink() {
+                    return if index == last_index {
+                        ContainedPathState::SymlinkLeaf
+                    } else {
+                        ContainedPathState::SymlinkAncestor
+                    };
+                }
+                if index == last_index {
+                    return if file_type.is_dir() {
+                        ContainedPathState::RealDirectory
+                    } else {
+                        ContainedPathState::RealNonDirectory
+                    };
+                }
+                if !file_type.is_dir() {
+                    return ContainedPathState::Missing;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return ContainedPathState::Missing;
+            }
+            Err(_) => return ContainedPathState::Error,
+        }
+    }
+    ContainedPathState::Error
+}
+
+/// Inspect `candidate` relative to `authority_root` component-by-component
+/// using `symlink_metadata`, verifying `authority_root` first.
+fn classify_contained_path(authority_root: &Path, candidate: &Path) -> ContainedPathState {
+    if ensure_real_directory(authority_root).is_err() {
+        return ContainedPathState::Error;
+    }
+    classify_relative_contained_path(authority_root, candidate)
+}
+
+fn is_relative_contained_real_directory(authority_root: &Path, candidate: &Path) -> bool {
+    matches!(
+        classify_relative_contained_path(authority_root, candidate),
+        ContainedPathState::RealDirectory
+    )
+}
+
+struct GitWatchTarget {
+    authority_root: PathBuf,
+    watch_target: PathBuf,
+    event_path: PathBuf,
+}
+
+/// Walk `target` (absolute, or relative to `base`) component-by-component
+/// verifying every traversed component via `symlink_metadata` is a real
+/// directory (never a symlink). Because each pushed component is verified
+/// before any subsequent `..` pops it, `..` can never pivot across a symlink.
+fn resolve_real_directory_no_symlinks(base: &Path, target: &Path) -> Result<PathBuf, String> {
+    let mut current = if target.is_absolute() {
+        PathBuf::new()
+    } else {
+        ensure_real_directory(base)?;
+        base.to_path_buf()
+    };
+    for component in target.components() {
+        match component {
+            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            Component::RootDir => current.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !current.pop() {
+                    return Err(format!(
+                        "Refusing to traverse above filesystem root for {}",
+                        target.display()
+                    ));
+                }
+            }
+            Component::Normal(segment) => {
+                current.push(segment);
+                let metadata = std::fs::symlink_metadata(&current).map_err(|err| {
+                    format!(
+                        "Failed to inspect directory component {}: {err}",
+                        current.display()
+                    )
+                })?;
+                if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+                    return Err(format!(
+                        "Refusing to traverse non-directory or symlink component {}",
+                        current.display()
+                    ));
+                }
+            }
+        }
+    }
+    ensure_real_directory(&current)?;
+    Ok(current)
+}
+
+fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn bytes_to_path_buf(bytes: &[u8]) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(bytes).ok().map(PathBuf::from)
+    }
+}
+
+struct GitAuthorities {
+    gitdir: PathBuf,
+    commondir: PathBuf,
+}
+
+fn is_non_symlink_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file())
+}
+
+fn is_non_symlink_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir())
+}
+
+fn is_symlink_entry(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+/// Confirm `dir` has the minimal primary Git directory structure using
+/// `symlink_metadata` only, without opening `.git/config`, `.git/info/grafts`,
+/// `.git/shallow`, or `.git/index`.
+fn is_valid_primary_gitdir_no_follow(dir: &Path) -> bool {
+    is_non_symlink_regular_file(&dir.join("HEAD"))
+        && is_non_symlink_directory(&dir.join("objects"))
+        && is_non_symlink_directory(&dir.join("refs"))
+}
+
+/// Read the first line of a small Git pointer file (`gitdir:` / `commondir`)
+/// through `open_regular_file_without_symlinks` (`O_NOFOLLOW` + `openat`
+/// component walk on Unix; reparse-point check on Windows).
+fn read_first_line_without_symlinks(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut file = brokk_bifrost_core::host_input::open_regular_file_without_symlinks(path).ok()?;
+    let mut raw = Vec::new();
+    file.by_ref().take(64 * 1024).read_to_end(&mut raw).ok()?;
+    let first_line = raw.split(|&b| b == b'\n').next()?;
+    Some(first_line.to_vec())
+}
+
+/// Resolve a file path (absolute, or relative to `base`) component-by-component
+/// with zero symlinks in any ancestor directory and verifying the final leaf is
+/// a non-symlink regular file.
+fn resolve_real_file_no_symlinks(base: &Path, target: &Path) -> Result<PathBuf, String> {
+    let parent = target.parent().ok_or_else(|| {
+        format!(
+            "Refusing Git backlink path without parent: {}",
+            target.display()
+        )
+    })?;
+    let file_name = target.file_name().ok_or_else(|| {
+        format!(
+            "Refusing Git backlink path without filename: {}",
+            target.display()
+        )
+    })?;
+    let resolved_parent = if parent.as_os_str().is_empty() {
+        ensure_real_directory(base)?;
+        base.to_path_buf()
+    } else {
+        resolve_real_directory_no_symlinks(base, parent)?
+    };
+    let candidate = resolved_parent.join(file_name);
+    if !is_non_symlink_regular_file(&candidate) {
+        return Err(format!(
+            "Refusing non-regular or symlinked Git backlink target {}",
+            candidate.display()
+        ));
+    }
+    Ok(candidate)
+}
+
+/// Authenticate a `.git` regular-file pointer as a genuine linked worktree:
+/// - `dot_git` (`<ancestor>/.git`) starts with `gitdir: <target>`
+/// - `<target>` resolves with zero symlinks to a real directory `gitdir`
+/// - `gitdir/HEAD` is a non-symlink regular file
+/// - `gitdir/gitdir` is a non-symlink regular file whose resolved path matches
+///   `dot_git` (reciprocal worktree backlink, rejecting crafted pointers to
+///   arbitrary external real Git repositories)
+/// - `gitdir/commondir` is a non-symlink regular file resolving with zero
+///   symlinks to a primary Git directory `commondir` whose `worktrees/<name>`
+///   directly equals `gitdir`.
+fn resolve_linked_worktree_authorities(ancestor: &Path, dot_git: &Path) -> Option<GitAuthorities> {
+    let first_line = read_first_line_without_symlinks(dot_git)?;
+    let rest = first_line.strip_prefix(b"gitdir:")?;
+    let trimmed = trim_ascii_whitespace(rest);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let target_path = bytes_to_path_buf(trimmed)?;
+    let gitdir = resolve_real_directory_no_symlinks(ancestor, &target_path).ok()?;
+    if !is_non_symlink_regular_file(&gitdir.join("HEAD")) {
+        return None;
+    }
+
+    let backlink_line = read_first_line_without_symlinks(&gitdir.join("gitdir"))?;
+    let backlink_trimmed = trim_ascii_whitespace(&backlink_line);
+    if backlink_trimmed.is_empty() {
+        return None;
+    }
+    let backlink_path = bytes_to_path_buf(backlink_trimmed)?;
+    let resolved_backlink = resolve_real_file_no_symlinks(&gitdir, &backlink_path).ok()?;
+    if resolved_backlink != dot_git {
+        return None;
+    }
+
+    let commondir_line = read_first_line_without_symlinks(&gitdir.join("commondir"))?;
+    let commondir_trimmed = trim_ascii_whitespace(&commondir_line);
+    if commondir_trimmed.is_empty() {
+        return None;
+    }
+    let common_path = bytes_to_path_buf(commondir_trimmed)?;
+    let commondir = resolve_real_directory_no_symlinks(&gitdir, &common_path).ok()?;
+    if gitdir.parent() != Some(commondir.join("worktrees").as_path()) {
+        return None;
+    }
+    if std::fs::symlink_metadata(commondir.join("commondir")).is_ok() {
+        return None;
+    }
+    if !is_valid_primary_gitdir_no_follow(&commondir) {
+        return None;
+    }
+
+    Some(GitAuthorities { gitdir, commondir })
+}
+
+/// Discover `(gitdir, commondir)` purely via no-follow `symlink_metadata` and
+/// `open_regular_file_without_symlinks`, without calling `libgit2`
+/// (`gitblob::discover` / `Repository::open`), so internal `.git/config`,
+/// `.git/info/grafts`, `.git/shallow`, or `.git/index` symlinks are never
+/// opened, empty `.git/` placeholders cannot cause an unvalidated parent climb,
+/// and crafted external `gitdir:`/`commondir` pointers are refused.
+fn discover_safe_git_authorities(project: &dyn Project) -> Option<GitAuthorities> {
+    ensure_real_directory(project.root()).ok()?;
+    for ancestor in project.root().ancestors() {
+        let dot_git = ancestor.join(GIT_DIR_NAME);
+        match std::fs::symlink_metadata(&dot_git) {
+            Ok(meta) if meta.file_type().is_symlink() => return None,
+            Ok(meta) if meta.file_type().is_file() => {
+                return resolve_linked_worktree_authorities(ancestor, &dot_git);
+            }
+            Ok(meta) if meta.file_type().is_dir() => {
+                // Reject plain `.git/` directories that carry a `commondir`
+                // redirect or symlinked core entries (`HEAD`/`objects`/`refs`).
+                if std::fs::symlink_metadata(dot_git.join("commondir")).is_ok()
+                    || is_symlink_entry(&dot_git.join("HEAD"))
+                    || is_symlink_entry(&dot_git.join("objects"))
+                    || is_symlink_entry(&dot_git.join("refs"))
+                {
+                    return None;
+                }
+                if is_valid_primary_gitdir_no_follow(&dot_git) {
+                    return Some(GitAuthorities {
+                        gitdir: dot_git.clone(),
+                        commondir: dot_git,
+                    });
+                }
+                // Empty/non-repo placeholder `.git/` directory: continue
+                // climbing under the exact same no-symlink validation rules.
+                continue;
+            }
+            Ok(_) => return None,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn git_exclude_target(project: &dyn Project) -> Option<GitWatchTarget> {
+    let authorities = discover_safe_git_authorities(project)?;
+    let authority_root = authorities.commondir;
+    let info = authority_root.join("info");
+    Some(GitWatchTarget {
+        authority_root,
+        watch_target: info.clone(),
+        event_path: info,
+    })
+}
+
+fn git_index_target(project: &dyn Project) -> Option<GitWatchTarget> {
+    let authorities = discover_safe_git_authorities(project)?;
+    let authority_root = authorities.gitdir;
+    // Compute `.git/index` directly from the verified real `gitdir` without
+    // opening `.git/index`. Watching `authority_root` non-recursively still
+    // observes a symlinked `.git/index` being replaced by a real index later.
+    let index_path = authority_root.join("index");
+    Some(GitWatchTarget {
+        authority_root: authority_root.clone(),
+        watch_target: authority_root,
+        event_path: index_path,
+    })
+}
+
+#[cfg(test)]
+fn git_index_path(project: &dyn Project) -> Option<PathBuf> {
+    git_index_target(project).map(|target| target.event_path)
+}
+
+/// Resolve the deepest existing real directory along `authority_root..=target`
+/// without following any symlink or climbing above `authority_root`.
+fn existing_bounded_watch_directory(
+    authority_root: &Path,
+    target: &Path,
+) -> Result<PathBuf, String> {
+    ensure_real_directory(authority_root)?;
+    let rel = target.strip_prefix(authority_root).map_err(|_| {
+        format!(
+            "Git watch target {} escapes authority {}",
+            target.display(),
+            authority_root.display()
+        )
+    })?;
+    let mut deepest = authority_root.to_path_buf();
+    let mut current = authority_root.to_path_buf();
+    for component in rel.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(segment) => {
+                current.push(segment);
+                match std::fs::symlink_metadata(&current) {
+                    Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_dir() => {
+                        deepest = current.clone();
+                    }
+                    _ => break,
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "Git watch target {} contains forbidden traversal component",
+                    target.display()
+                ));
+            }
+        }
+    }
+    Ok(deepest)
 }
 
 /// Classify a path that lives inside a `.git` directory of the watched tree,
@@ -566,6 +1224,7 @@ fn git_directory_entry_disposition(relative: &Path) -> GitInternalPath {
 enum PathDisposition {
     ProjectFile(ProjectFile),
     IgnoredInternal,
+    IgnoreInputRefresh,
     RefreshFallback,
 }
 
@@ -574,6 +1233,26 @@ fn classify_project_path(
     owned_paths: &AnalyzerOwnedPaths,
     path: &Path,
 ) -> PathDisposition {
+    let state = classify_contained_path(project.root(), path);
+    match state {
+        ContainedPathState::SymlinkAncestor => return PathDisposition::IgnoredInternal,
+        ContainedPathState::SymlinkLeaf => {
+            let is_ignore_input = path.file_name().is_some_and(|name| {
+                name == BIFROST_IGNORE_FILE_NAME || name == GITIGNORE_FILE_NAME
+            });
+            return if is_ignore_input {
+                PathDisposition::IgnoreInputRefresh
+            } else {
+                PathDisposition::RefreshFallback
+            };
+        }
+        ContainedPathState::Outside | ContainedPathState::Error => {
+            return PathDisposition::RefreshFallback;
+        }
+        ContainedPathState::RealDirectory
+        | ContainedPathState::RealNonDirectory
+        | ContainedPathState::Missing => {}
+    }
     let path = path.to_path_buf().normalize();
     let Ok(rel_path) = path.strip_prefix(project.root()) else {
         return PathDisposition::RefreshFallback;
@@ -595,7 +1274,11 @@ fn classify_project_path(
         Ok(false) => {}
         Err(_) => return PathDisposition::RefreshFallback,
     }
-    if file.exists() && project.is_gitignored(rel_path) {
+    let exists = matches!(
+        state,
+        ContainedPathState::RealDirectory | ContainedPathState::RealNonDirectory
+    );
+    if exists && project.is_gitignored(rel_path) {
         return PathDisposition::RefreshFallback;
     }
 
@@ -623,6 +1306,7 @@ fn watch_project_paths(
     project: &dyn Project,
     claimed_files: &[ProjectFile],
 ) -> Result<Vec<PathBuf>, String> {
+    ensure_real_directory(project.root())?;
     let recursive_roots = watch_roots(project, claimed_files)?;
     let mut operations = Vec::new();
 
@@ -632,8 +1316,7 @@ fn watch_project_paths(
     // directory holding one gets its own non-recursive watch, as does each
     // directory holding a `.bifrostignore`, and the root.
     let languages = project.analyzer_languages();
-    let mut configuration_directories = crate::hash::HashSet::default();
-    configuration_directories.insert(project.root().to_path_buf());
+    let mut candidate_config_directories = crate::hash::HashSet::default();
     for file in project
         .all_files()
         .map_err(|err| format!("Failed to list workspace files for watcher setup: {err}"))?
@@ -651,17 +1334,28 @@ fn watch_project_paths(
                 .parent()
                 .expect("workspace file must have a parent")
                 .to_path_buf();
+            candidate_config_directories.insert(directory);
+        }
+    }
+    let mut configuration_directories = crate::hash::HashSet::default();
+    configuration_directories.insert(project.root().to_path_buf());
+    for directory in candidate_config_directories {
+        if is_relative_contained_real_directory(project.root(), &directory) {
             configuration_directories.insert(directory);
         }
     }
-    if let Some(info) = git_info_directory(project) {
+    if let Some(exclude) = git_exclude_target(project) {
         // Setup never creates watched directories; owner-side re-arming uses
-        // this same resolution after directory creation or replacement.
-        configuration_directories.insert(existing_exclude_watch_directory(&info)?);
+        // this same bounded no-follow resolution after directory creation or replacement.
+        configuration_directories.insert(existing_bounded_watch_directory(
+            &exclude.authority_root,
+            &exclude.watch_target,
+        )?);
     }
-    if let Some(index) = git_index_path(project) {
-        configuration_directories.insert(existing_exclude_watch_directory(
-            index.parent().expect("index has a parent"),
+    if let Some(index) = git_index_target(project) {
+        configuration_directories.insert(existing_bounded_watch_directory(
+            &index.authority_root,
+            &index.watch_target,
         )?);
     }
     for directory in configuration_directories {
@@ -669,7 +1363,7 @@ fn watch_project_paths(
             .iter()
             .any(|root| directory.starts_with(root))
         {
-            operations.push(PathOp::watch_non_recursive(directory));
+            operations.push(PathOp::Watch(directory, non_recursive_watch_config()));
         }
     }
 
@@ -691,7 +1385,8 @@ fn watch_roots(
     project: &dyn Project,
     claimed_files: &[ProjectFile],
 ) -> Result<Vec<PathBuf>, String> {
-    let mut directories = Vec::new();
+    ensure_real_directory(project.root())?;
+    let mut candidates = crate::hash::HashSet::default();
     for language in project.analyzer_languages() {
         let files = project
             .analyzable_files(language)
@@ -702,7 +1397,7 @@ fn watch_roots(
                 .parent()
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| project.root().to_path_buf());
-            directories.push(dir);
+            candidates.insert(dir);
         }
     }
     for file in claimed_files {
@@ -711,7 +1406,7 @@ fn watch_roots(
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| project.root().to_path_buf());
-        directories.push(dir);
+        candidates.insert(dir);
     }
     // Signature files (Ruby `sig/**/*.rbs`, #12967) type sources but are not
     // sources; their root directory is watched recursively, so a file added
@@ -722,7 +1417,7 @@ fn watch_roots(
         .all_files()
         .map_err(|err| format!("Failed to list workspace files for watcher setup: {err}"))?
     {
-        directories.extend(
+        candidates.extend(
             languages
                 .iter()
                 .filter_map(|language| language_signature_input_root(*language, &file))
@@ -730,10 +1425,13 @@ fn watch_roots(
         );
     }
 
-    let project_configuration = project.root().join(crate::gitblob::PROJECT_DIR_NAME);
-    if project_configuration.is_dir() {
-        directories.push(project_configuration);
-    }
+    candidates.insert(project.root().join(crate::gitblob::PROJECT_DIR_NAME));
+
+    // Validate each unique candidate directory once rather than once per file.
+    let mut directories: Vec<PathBuf> = candidates
+        .into_iter()
+        .filter(|dir| is_relative_contained_real_directory(project.root(), dir))
+        .collect();
 
     if directories.is_empty() {
         return Ok(vec![project.root().to_path_buf()]);
@@ -777,6 +1475,7 @@ mod tests {
     #[test]
     #[hardwon("#12889: our own reads overflowed the inotify queue and forced a full rescan")]
     fn watcher_registers_mutation_bits_without_read_access_bits() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let temp = TempDir::new().unwrap();
         for n in 0..3 {
             let dir = temp.path().join(format!("d{n}"));
@@ -842,7 +1541,7 @@ mod tests {
     type InotifyFdMasks = (i32, Vec<InotifyWatchMask>);
 
     #[cfg(target_os = "linux")]
-    fn inotify_fd_masks() -> Vec<InotifyFdMasks> {
+    pub(super) fn inotify_fd_masks() -> Vec<InotifyFdMasks> {
         fs::read_dir("/proc/self/fd")
             .unwrap()
             .filter_map(Result::ok)
@@ -879,7 +1578,13 @@ mod tests {
             .collect()
     }
 
-    pub(super) fn project_with_files(paths: &[&str]) -> (TempDir, Arc<dyn Project>) {
+    pub(super) struct ProjectWithFilesGuard {
+        _ignore_home: crate::test_ignore_home::IsolatedIgnoreHome,
+        _temp: TempDir,
+    }
+
+    pub(super) fn project_with_files(paths: &[&str]) -> (ProjectWithFilesGuard, Arc<dyn Project>) {
+        let ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let temp = TempDir::new().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let files = paths
@@ -888,7 +1593,13 @@ mod tests {
             .collect::<Vec<_>>();
         brokk_bifrost_analysis::test_support::write_fixture_files(&root, &files);
         let project = Arc::new(FilesystemProject::new(root).unwrap()) as Arc<dyn Project>;
-        (temp, project)
+        (
+            ProjectWithFilesGuard {
+                _ignore_home: ignore_home,
+                _temp: temp,
+            },
+            project,
+        )
     }
 
     #[derive(Default)]
@@ -1098,6 +1809,7 @@ mod tests {
     fn ignore_membership_info_exclude_reaches_update() {
         use crate::WorkspaceFileListingCache;
         use notify::event::DataChange;
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let temp = TempDir::new().unwrap();
         let root = temp.path().canonicalize().unwrap().normalize();
         let repo = git2::Repository::init(&root).unwrap();
@@ -1144,11 +1856,9 @@ mod tests {
             return;
         }
         use crate::WorkspaceFileListingCache;
-        use brokk_bifrost_core::analyzer::project::{
-            IgnoreTestEnvironment, age_ignore_test_inputs,
-        };
+        use brokk_bifrost_core::analyzer::project::age_ignore_test_inputs;
         let temp = TempDir::new().unwrap();
-        let _env = IgnoreTestEnvironment::new(&temp.path().join("home"));
+        let _env = crate::test_ignore_home::IsolatedIgnoreHome::in_dir(&temp.path().join("home"));
         let root = temp.path().join("repo");
         std::fs::create_dir(&root).unwrap();
         let root = root.canonicalize().unwrap().normalize();
@@ -1205,6 +1915,7 @@ mod tests {
     #[test]
     #[hardwon("#13071: external index lockfiles must not turn receipt checks into full refreshes")]
     fn ignore_membership_external_index_lock_is_churn() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, repo) = exclude_watch_fixture();
         let mut index = repo.index().unwrap();
         index.add_path(std::path::Path::new("src/main.rs")).unwrap();
@@ -1269,6 +1980,7 @@ mod tests {
     #[test]
     #[hardwon("#12752: the watcher never subscribed to the git exclude directory")]
     fn ignore_membership_real_subdirectory_exclude_watch() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (_temp, repo) = exclude_watch_fixture();
         assert_real_exclude_watch(
             repo.workdir().unwrap(),
@@ -1279,6 +1991,7 @@ mod tests {
     #[test]
     #[hardwon("#12752: the watcher never subscribed to the git exclude directory")]
     fn ignore_membership_real_worktree_exclude_watch() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let (temp, repo) = exclude_watch_fixture();
         let mut index = repo.index().unwrap();
         index.add_path(std::path::Path::new("src/main.rs")).unwrap();
@@ -1295,6 +2008,7 @@ mod tests {
     #[test]
     #[hardwon("#12752: a git info directory created after watcher start was never watched")]
     fn ignore_membership_real_info_directory_recreation() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         fn drain(watcher: &mut ProjectChangeWatcher, _expected: &ProjectFile) {
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             loop {
@@ -1348,9 +2062,7 @@ mod tests {
         use notify::event::DataChange;
 
         // Host-global Git input parents can churn while other workers build.
-        let home = TempDir::new().unwrap();
-        let _environment =
-            brokk_bifrost_core::analyzer::project::IgnoreTestEnvironment::new(home.path());
+        let _environment = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let temp = TempDir::new().unwrap();
         let root = temp.path().canonicalize().unwrap().normalize();
         fs::create_dir_all(root.join("src")).unwrap();
@@ -1455,6 +2167,7 @@ mod tests {
         use crate::WorkspaceFileListingCache;
         use notify::event::{DataChange, RenameMode};
 
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let temp = TempDir::new().unwrap();
         let root = temp.path().canonicalize().unwrap().normalize();
         fs::create_dir_all(root.join("src")).unwrap();
@@ -1728,6 +2441,7 @@ mod tests {
     #[test]
     #[hardwon("#1848: Git bookkeeping events caused a self-sustaining workspace scan loop")]
     fn git_bookkeeping_in_a_watched_repository_never_walks_the_workspace() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let temp = TempDir::new().unwrap();
         let root = temp.path().canonicalize().unwrap().normalize();
         fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
@@ -1888,6 +2602,7 @@ mod tests {
     #[test]
     #[hardwon("86e7440a87d3: empty source workspaces still watch the project root")]
     fn watch_roots_fall_back_to_project_root_when_no_analyzable_files_exist() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
         let temp = TempDir::new().unwrap();
         let root = temp.path().canonicalize().unwrap();
         fs::write(root.join(".gitignore"), "").unwrap();
@@ -2037,6 +2752,1548 @@ mod tests {
     }
 }
 
+/// #14789 regression tests: the watcher must never follow a symlink out of
+/// the checkout. The inotify backend walked escaping directory symlinks and
+/// registered watches on the outside tree; the polling backend additionally
+/// opened and hashed outside files because it runs with
+/// `with_compare_contents(true)`.
+///
+/// The leak detector is an independent inotify observer over the outside
+/// tree, configured with ACCESS_OPEN so any open or read of an outside path
+/// is recorded. Every test positively calibrates the observer (a deliberate
+/// read of a calibration file must be seen) before trusting its silence, and
+/// the inotify tests additionally compare `/proc/self/fdinfo` watch inodes
+/// before and after the project watcher starts.
+#[cfg(all(test, target_os = "linux"))]
+mod symlink_containment_tests {
+    use super::tests::inotify_fd_masks;
+    use super::{ProjectChangeWatcher, watch_roots};
+    use crate::analyzer::{Language, TestProject};
+    use crate::{FilesystemProject, Project, ProjectFile};
+    use brokk_bifrost_test_macros::hardwon;
+    use notify::event::{CreateKind, RemoveKind};
+    use notify::{Config, Event, EventKind, EventKindMask, RecommendedWatcher, Watcher};
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, mpsc};
+    use std::time::{Duration, Instant};
+    use tempfile::TempDir;
+
+    /// An independent inotify watcher over the outside tree that records every
+    /// path that is opened. Silence is meaningful only after calibration.
+    struct AccessObserver {
+        _watcher: RecommendedWatcher,
+        opened: mpsc::Receiver<Vec<PathBuf>>,
+    }
+
+    fn access_observer(outside: &Path) -> AccessObserver {
+        let (sender, opened) = mpsc::channel();
+        let mut watcher = RecommendedWatcher::new(
+            move |result: notify::Result<Event>| {
+                if let Ok(event) = result
+                    && matches!(event.kind, EventKind::Access(_))
+                {
+                    let _ = sender.send(event.paths);
+                }
+            },
+            Config::default()
+                .with_event_kinds(EventKindMask::ACCESS_OPEN | EventKindMask::ALL_ACCESS),
+        )
+        .expect("observer watcher must start");
+        watcher
+            .watch(outside, notify::RecursiveMode::Recursive)
+            .expect("observer watch must register");
+        AccessObserver {
+            _watcher: watcher,
+            opened,
+        }
+    }
+
+    fn drain_opened(observer: &AccessObserver) -> Vec<PathBuf> {
+        observer.opened.try_iter().flatten().collect()
+    }
+
+    /// Prove the observer catches opens of the calibration file, then leave it
+    /// drained so any later event is a leak.
+    fn calibrate_observer(observer: &AccessObserver, calibration: &Path) {
+        fs::read(calibration).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if drain_opened(observer)
+                .iter()
+                .any(|path| path == calibration)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the observer never saw the calibration read of {}",
+                calibration.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Discard late close events from the calibration reads.
+        std::thread::sleep(Duration::from_millis(300));
+        drain_opened(observer);
+    }
+
+    fn inode_of(path: &Path) -> u64 {
+        fs::metadata(path).unwrap().ino()
+    }
+
+    /// The inotify fds in this process that watch any of the given inodes.
+    fn fds_watching(inodes: &[u64]) -> BTreeSet<i32> {
+        inotify_fd_masks()
+            .into_iter()
+            .filter(|(_, watches)| watches.iter().any(|(_, ino, _)| inodes.contains(ino)))
+            .map(|(fd, _)| fd)
+            .collect()
+    }
+
+    /// A project with real sources and pre-existing escaping symlinks inside
+    /// the recursive source root, next to a separate outside tree holding a
+    /// sentinel file. The project is constructed after the symlinks exist, so
+    /// its listing records them as omissions.
+    struct EscapeFixture {
+        _ignore_home: crate::test_ignore_home::IsolatedIgnoreHome,
+        temp: TempDir,
+        root: PathBuf,
+        outside: PathBuf,
+        sentinel: PathBuf,
+        calibration: PathBuf,
+        project: Arc<dyn Project>,
+    }
+
+    fn escape_fixture() -> EscapeFixture {
+        let ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = TempDir::new().unwrap();
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(outside.join("lib")).unwrap();
+        fs::write(outside.join("lib/sentinel.py"), "secret = 'do not read'\n").unwrap();
+        fs::write(outside.join("calibration.txt"), "calibration\n").unwrap();
+        let root = temp.path().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let root = root.canonicalize().unwrap();
+        let outside = outside.canonicalize().unwrap();
+        // Isolate the fixture from any ancestor repository of the build host.
+        git2::Repository::init(&root).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("src/outside-link")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("lib/sentinel.py"),
+            root.join("src/outside-file.py"),
+        )
+        .unwrap();
+        let project = Arc::new(FilesystemProject::new(root.clone()).unwrap()) as Arc<dyn Project>;
+        EscapeFixture {
+            _ignore_home: ignore_home,
+            temp,
+            root,
+            sentinel: outside.join("lib/sentinel.py"),
+            calibration: outside.join("calibration.txt"),
+            outside,
+            project,
+        }
+    }
+
+    /// Wait until the watcher reports both control files, accumulating every
+    /// file it reports along the way.
+    fn wait_for_controls(
+        watcher: &ProjectChangeWatcher,
+        controls: &[ProjectFile],
+    ) -> Vec<ProjectFile> {
+        let mut delivered = Vec::new();
+        let mut log = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let delta = watcher.take_changed_files();
+            log.push(format!(
+                "files={:?} full={} revalidate={}",
+                delta
+                    .files
+                    .iter()
+                    .map(|file| file.rel_path().to_path_buf())
+                    .collect::<Vec<_>>(),
+                delta.requires_full_refresh,
+                delta.revalidate_listing
+            ));
+            delivered.extend(delta.files);
+            if controls.iter().all(|file| delivered.contains(file)) {
+                return delivered;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "positive control files were never delivered: {controls:?}; log={log:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn assert_no_link_path(delivered: &[ProjectFile]) {
+        for file in delivered {
+            let spelled = file.abs_path().to_string_lossy().replace('\\', "/");
+            assert!(
+                !spelled.contains("outside-link")
+                    && !spelled.contains("dynamic")
+                    && !spelled.contains("moved-file")
+                    && !spelled.contains("moved-dir"),
+                "an escaping symlink path was reported as a project file: {}",
+                file.abs_path().display()
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14789: the inotify watcher descended escaping directory symlinks and watched outside files"
+    )]
+    fn recommended_watcher_never_watches_outside_symlink_targets() {
+        let fixture = escape_fixture();
+        let outside_inodes = [
+            inode_of(&fixture.outside),
+            inode_of(&fixture.outside.join("lib")),
+        ];
+        let observer = access_observer(&fixture.outside);
+        calibrate_observer(&observer, &fixture.calibration);
+        let observer_fds = fds_watching(&outside_inodes);
+        assert!(
+            !observer_fds.is_empty(),
+            "the observer must hold inotify watches on the outside tree"
+        );
+
+        let watcher = ProjectChangeWatcher::start(Arc::clone(&fixture.project)).unwrap();
+
+        // Positive control: wait until the project watcher has actually
+        // installed an inotify watch on the newly created real subdirectory
+        // before writing into it (notify processes IN_CREATE|IN_ISDIR on its
+        // event thread).
+        let inner = fixture.root.join("src/inner");
+        fs::create_dir_all(&inner).unwrap();
+        let inner_inode = [inode_of(&inner)];
+        let inner_deadline = Instant::now() + Duration::from_secs(5);
+        while fds_watching(&inner_inode).is_empty() {
+            assert!(
+                Instant::now() < inner_deadline,
+                "the project watcher never registered an inotify watch on newly created real dir {}",
+                inner.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let control = ProjectFile::new(fixture.root.clone(), "src/control-first.rs");
+        fs::write(control.abs_path(), "fn control() {}\n").unwrap();
+        let delivered = wait_for_controls(&watcher, &[control]);
+        assert_no_link_path(&delivered);
+
+        // Dynamic escaping symlinks: created and moved in while watching.
+        std::os::unix::fs::symlink(&fixture.outside, fixture.root.join("src/dynamic-link"))
+            .unwrap();
+        std::os::unix::fs::symlink(&fixture.sentinel, fixture.root.join("src/dynamic-file.py"))
+            .unwrap();
+        let staged = fixture.temp.path().join("moved-file.py");
+        std::os::unix::fs::symlink(&fixture.sentinel, &staged).unwrap();
+        fs::rename(&staged, fixture.root.join("src/moved-file.py")).unwrap();
+        let staged_dir = fixture.temp.path().join("moved-dir");
+        std::os::unix::fs::symlink(&fixture.outside, &staged_dir).unwrap();
+        fs::rename(&staged_dir, fixture.root.join("src/moved-dir")).unwrap();
+
+        // inotify delivers in order: once this second control arrives from the
+        // dynamically added directory, the symlink events before it were
+        // processed.
+        let after = ProjectFile::new(fixture.root.clone(), "src/inner/after.rs");
+        fs::write(after.abs_path(), "fn after() {}\n").unwrap();
+        let delivered = wait_for_controls(&watcher, &[after]);
+        assert_no_link_path(&delivered);
+
+        std::thread::sleep(Duration::from_millis(500));
+        let stray = watcher.take_changed_files();
+        assert_no_link_path(&stray.files.iter().cloned().collect::<Vec<_>>());
+        assert_eq!(
+            fds_watching(&outside_inodes),
+            observer_fds,
+            "the project watcher registered inotify watches on the outside tree"
+        );
+        let opened = drain_opened(&observer);
+        assert!(
+            opened.is_empty(),
+            "the project watcher opened outside paths: {opened:?}"
+        );
+
+        // Mutating the outside target must not reach the watcher at all.
+        fs::write(&fixture.sentinel, "secret = 'mutated'\n").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let delta = watcher.take_changed_files();
+        assert!(
+            delta.files.is_empty(),
+            "an outside mutation reached the watcher: {delta:?}"
+        );
+        assert!(
+            !delta.requires_full_refresh,
+            "an outside mutation forced a refresh: {delta:?}"
+        );
+        assert!(!delta.revalidate_listing && !delta.ignore_input_changed);
+    }
+
+    #[test]
+    #[hardwon(
+        "#14789: the polling watcher opened and hashed outside files reached through symlinks"
+    )]
+    fn polling_watcher_never_reads_outside_symlink_targets() {
+        let fixture = escape_fixture();
+        let observer = access_observer(&fixture.outside);
+        calibrate_observer(&observer, &fixture.calibration);
+
+        // Registration performs the initial poll scan synchronously.
+        let watcher =
+            ProjectChangeWatcher::start_polling_for_tests(Arc::clone(&fixture.project)).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let opened = drain_opened(&observer);
+        assert!(
+            opened.is_empty(),
+            "the polling watcher read outside paths at startup: {opened:?}"
+        );
+
+        // Dynamic escaping symlinks plus a real edit, found by one scan.
+        std::os::unix::fs::symlink(&fixture.outside, fixture.root.join("src/dynamic-link"))
+            .unwrap();
+        std::os::unix::fs::symlink(&fixture.sentinel, fixture.root.join("src/dynamic-file.py"))
+            .unwrap();
+        let control = ProjectFile::new(fixture.root.clone(), "src/main.rs");
+        fs::write(control.abs_path(), "fn main() { let edited = 1; }\n").unwrap();
+        let mut delivered = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            watcher.poll_once_for_tests();
+            let delta = watcher.take_changed_files();
+            delivered.extend(delta.files);
+            if delivered.contains(&control) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "an edit to a real inside file was not detected"
+            );
+        }
+        watcher.poll_once_for_tests();
+        delivered.extend(watcher.take_changed_files().files);
+        assert_no_link_path(&delivered);
+        let opened = drain_opened(&observer);
+        assert!(
+            opened.is_empty(),
+            "the polling watcher read outside paths after symlink creation: {opened:?}"
+        );
+
+        // Mutating the outside target must neither be re-read nor reported.
+        fs::write(&fixture.sentinel, "secret = 'mutated'\n").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        drain_opened(&observer); // our own write opened the sentinel
+        watcher.poll_once_for_tests();
+        watcher.poll_once_for_tests();
+        std::thread::sleep(Duration::from_millis(100));
+        let opened = drain_opened(&observer);
+        assert!(
+            opened.is_empty(),
+            "the polling watcher re-read the outside target: {opened:?}"
+        );
+        let delta = watcher.take_changed_files();
+        assert!(
+            delta.files.is_empty() && !delta.requires_full_refresh,
+            "an outside edit must not reach the project: {delta:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14789: watch roots accepted a symlinked .bifrost and symlinked candidate directories"
+    )]
+    fn watch_roots_skip_symlinked_and_escaping_directories() {
+        let fixture = escape_fixture();
+        // A Bifrost configuration directory that is a symlink out of the tree.
+        let outside_config = fixture.temp.path().join("outside-config");
+        fs::create_dir_all(&outside_config).unwrap();
+        fs::write(outside_config.join("suppressions.json"), "{}\n").unwrap();
+        std::os::unix::fs::symlink(&outside_config, fixture.root.join(".bifrost")).unwrap();
+        // Claimed files below a symlinked leaf dir, a symlinked intermediate
+        // ancestor, a `..` parent traversal, and a real directory.
+        let through_symlink_leaf =
+            ProjectFile::new(fixture.root.clone(), "src/outside-link/fragment.cc");
+        let through_symlink_ancestor =
+            ProjectFile::new(fixture.root.clone(), "src/outside-link/lib/fragment.cc");
+        let parent_traversal =
+            ProjectFile::new(fixture.root.clone(), "src/../outside-config/fragment.cc");
+        let real = ProjectFile::new(fixture.root.clone(), "src/real/fragment.cc");
+        fs::create_dir_all(fixture.root.join("src/real")).unwrap();
+        fs::write(real.abs_path(), "int fragment() { return 1; }\n").unwrap();
+
+        let roots = watch_roots(
+            fixture.project.as_ref(),
+            &[
+                through_symlink_leaf,
+                through_symlink_ancestor,
+                parent_traversal,
+                real,
+            ],
+        )
+        .unwrap();
+        assert!(
+            !roots
+                .iter()
+                .any(|root| root == &fixture.root.join(".bifrost")),
+            "a symlinked .bifrost must not be a watch root: {roots:?}"
+        );
+        assert!(
+            !roots
+                .iter()
+                .any(|root| root.starts_with(fixture.root.join("src/outside-link"))),
+            "a symlinked ancestor or leaf must not produce a watch root: {roots:?}"
+        );
+        assert!(
+            !roots
+                .iter()
+                .any(|root| root.to_string_lossy().contains("outside-config")),
+            "a `..` traversal must not produce a watch root: {roots:?}"
+        );
+        assert!(
+            roots.iter().any(|root| root == &fixture.root.join("src")),
+            "real source roots stay watched: {roots:?}"
+        );
+        // Raw parent-traversal paths pointing at an *existing* real directory
+        // must still be rejected by the containment check itself (not merely
+        // because the normalized target happened to be absent).
+        assert!(
+            !super::is_relative_contained_real_directory(
+                &fixture.root,
+                &fixture.root.join("src/../src/real"),
+            ),
+            "raw `..` traversal to an existing directory must be rejected"
+        );
+        assert!(
+            !super::is_relative_contained_real_directory(
+                &fixture.root,
+                &fixture.root.join("src/outside-link/../real"),
+            ),
+            "raw `..` traversal across a symlink to an existing directory must be rejected"
+        );
+        assert!(
+            super::is_relative_contained_real_directory(
+                &fixture.root,
+                &fixture.root.join("src/real"),
+            ),
+            "direct real directory inside root must be accepted"
+        );
+
+        // Runtime proof: starting the watcher with `.bifrost -> outside-config`
+        // neither registers an inotify watch on nor opens `outside-config`.
+        fs::write(outside_config.join("calibration.txt"), "cal\n").unwrap();
+        let outside_config = outside_config.canonicalize().unwrap();
+        let config_inodes = [inode_of(&outside_config)];
+        let observer = access_observer(&outside_config);
+        calibrate_observer(&observer, &outside_config.join("calibration.txt"));
+        let observer_fds = fds_watching(&config_inodes);
+        let _watcher = ProjectChangeWatcher::start(Arc::clone(&fixture.project)).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            fds_watching(&config_inodes),
+            observer_fds,
+            "the watcher registered a watch on the symlinked .bifrost target"
+        );
+        assert!(
+            drain_opened(&observer).is_empty(),
+            "the watcher opened files inside the symlinked .bifrost target"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14789: a symlinked .git entry made the watcher register watches outside the checkout"
+    )]
+    fn symlinked_git_directory_disables_git_watches() {
+        struct PlainProject {
+            root: PathBuf,
+            files: Vec<ProjectFile>,
+        }
+        impl Project for PlainProject {
+            fn root(&self) -> &Path {
+                &self.root
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(self.files.iter().cloned().collect())
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                [Language::Rust].into_iter().collect()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(if language == Language::Rust {
+                    self.files.iter().cloned().collect()
+                } else {
+                    BTreeSet::new()
+                })
+            }
+            fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
+                self.files
+                    .iter()
+                    .find(|file| file.rel_path() == rel_path)
+                    .cloned()
+            }
+        }
+
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let root = root.canonicalize().unwrap();
+        git2::Repository::init(&root).unwrap();
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        // Move the real gitdir out of the checkout and replace it with a
+        // symlink: `gitblob::discover` follows it, so Git watches must be
+        // refused even when the project does not invoke `git status`.
+        let outside_git = temp.path().join("outside-git");
+        fs::rename(root.join(".git"), &outside_git).unwrap();
+        let outside_git = outside_git.canonicalize().unwrap();
+        std::os::unix::fs::symlink(&outside_git, root.join(".git")).unwrap();
+        let project = Arc::new(PlainProject {
+            files: vec![ProjectFile::new(root.clone(), "src/main.rs")],
+            root: root.clone(),
+        }) as Arc<dyn Project>;
+
+        let gitdir_inodes = [inode_of(&outside_git), inode_of(&outside_git.join("info"))];
+        let observer = access_observer(&outside_git);
+        calibrate_observer(&observer, &outside_git.join("info/exclude"));
+        let observer_fds = fds_watching(&gitdir_inodes);
+        assert!(!observer_fds.is_empty());
+
+        let watcher = ProjectChangeWatcher::start(Arc::clone(&project)).unwrap();
+        // Repository discovery reads the gitdir even when its watches are
+        // refused; those opens are not part of the leak check.
+        std::thread::sleep(Duration::from_millis(300));
+        drain_opened(&observer);
+        assert_eq!(
+            fds_watching(&gitdir_inodes),
+            observer_fds,
+            "the project watcher registered inotify watches inside the outside gitdir"
+        );
+
+        fs::write(outside_git.join("info/exclude"), "*.rs\n").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let delta = watcher.take_changed_files();
+        assert!(
+            delta.files.is_empty() && !delta.requires_full_refresh && !delta.revalidate_listing,
+            "an outside Git input reached the watcher: {delta:?}"
+        );
+        assert!(!delta.ignore_input_changed);
+    }
+
+    #[test]
+    #[hardwon("#14789: a symlinked .git/info made the exclude watch follow it out of the gitdir")]
+    fn git_info_symlink_is_bounded_to_the_git_authority_at_startup() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let root = root.canonicalize().unwrap();
+        git2::Repository::init(&root).unwrap();
+        let info = root.join(".git/info");
+        fs::create_dir_all(&info).unwrap();
+        let outside_info = temp.path().join("outside-info");
+        fs::create_dir_all(&outside_info).unwrap();
+        fs::write(outside_info.join("exclude"), "# outside\n").unwrap();
+        fs::write(outside_info.join("calibration.txt"), "calibration\n").unwrap();
+        let outside_info = outside_info.canonicalize().unwrap();
+        fs::remove_dir_all(&info).unwrap();
+        std::os::unix::fs::symlink(&outside_info, &info).unwrap();
+        let project = Arc::new(FilesystemProject::new(root.clone()).unwrap()) as Arc<dyn Project>;
+
+        let outside_inodes = [inode_of(&outside_info)];
+        let observer = access_observer(&outside_info);
+        calibrate_observer(&observer, &outside_info.join("calibration.txt"));
+        let observer_fds = fds_watching(&outside_inodes);
+        assert!(!observer_fds.is_empty());
+
+        let watcher = ProjectChangeWatcher::start(Arc::clone(&project)).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        drain_opened(&observer);
+        assert_eq!(
+            fds_watching(&outside_inodes),
+            observer_fds,
+            "the exclude watch escaped through the .git/info symlink"
+        );
+
+        fs::write(outside_info.join("exclude"), "*.rs\n").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let delta = watcher.take_changed_files();
+        assert!(
+            delta.files.is_empty() && !delta.requires_full_refresh && !delta.revalidate_listing,
+            "an outside exclude file reached the watcher: {delta:?}"
+        );
+        assert!(!delta.ignore_input_changed);
+    }
+
+    #[test]
+    #[hardwon(
+        "#14789: re-arming the exclude watch followed a .git/info symlink swapped in at runtime"
+    )]
+    fn rearm_after_info_symlink_swap_stays_bounded_to_the_git_authority() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let root = root.canonicalize().unwrap();
+        git2::Repository::init(&root).unwrap();
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        let project = Arc::new(FilesystemProject::new(root.clone()).unwrap()) as Arc<dyn Project>;
+        let mut watcher = ProjectChangeWatcher::start(Arc::clone(&project)).unwrap();
+
+        let outside_info = temp.path().join("outside-info");
+        fs::create_dir_all(&outside_info).unwrap();
+        fs::write(outside_info.join("exclude"), "# outside\n").unwrap();
+        fs::write(outside_info.join("calibration.txt"), "calibration\n").unwrap();
+        let outside_info = outside_info.canonicalize().unwrap();
+        let outside_inodes = [inode_of(&outside_info)];
+        let observer = access_observer(&outside_info);
+        calibrate_observer(&observer, &outside_info.join("calibration.txt"));
+        let observer_fds = fds_watching(&outside_inodes);
+        assert!(!observer_fds.is_empty());
+
+        // Replace the real info directory with an escaping symlink, deliver
+        // the removal event that schedules the re-arm, then re-arm.
+        fs::remove_dir_all(root.join(".git/info")).unwrap();
+        std::os::unix::fs::symlink(&outside_info, root.join(".git/info")).unwrap();
+        watcher.deliver_event_for_tests(
+            &project,
+            Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(root.join(".git/info")),
+        );
+        watcher.rearm_exclude_watch().unwrap();
+        // Drain the revalidation flags scheduled by the `.git/info` removal
+        // event itself before mutating the outside target.
+        let _ = watcher.take_changed_files();
+        assert_eq!(
+            fds_watching(&outside_inodes),
+            observer_fds,
+            "re-arming followed the .git/info symlink out of the gitdir"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        let opened = drain_opened(&observer);
+        assert!(
+            opened.is_empty(),
+            "re-arming opened paths inside the symlinked .git/info target: {opened:?}"
+        );
+
+        fs::write(outside_info.join("exclude"), "*.rs\n").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let delta = watcher.take_changed_files();
+        assert!(
+            delta.files.is_empty() && !delta.requires_full_refresh && !delta.revalidate_listing,
+            "an outside exclude file reached the watcher after re-arming: {delta:?}"
+        );
+        assert!(!delta.ignore_input_changed);
+    }
+
+    #[test]
+    #[hardwon("#14789: a symlinked project root must be refused, not followed")]
+    fn symlinked_project_root_is_refused() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let root = root.canonicalize().unwrap();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(&root, &link).unwrap();
+        let project = Arc::new(TestProject::new(&link, Language::Rust)) as Arc<dyn Project>;
+        let result = ProjectChangeWatcher::start(project);
+        assert!(result.is_err(), "a symlinked project root must be refused");
+    }
+
+    #[test]
+    #[hardwon(
+        "#14789: replacing a tracked file with a symlink must drop it without reading the target"
+    )]
+    fn replacing_a_tracked_file_with_a_symlink_invalidates_the_listing_without_reads() {
+        use crate::WorkspaceFileListingCache;
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = TempDir::new().unwrap();
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(outside.join("lib")).unwrap();
+        fs::write(outside.join("lib/sentinel.py"), "secret = 'do not read'\n").unwrap();
+        fs::write(outside.join("calibration.txt"), "calibration\n").unwrap();
+        let outside = outside.canonicalize().unwrap();
+        let sentinel = outside.join("lib/sentinel.py");
+        let root = temp.path().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/tracked.rs"), "fn tracked() {}\n").unwrap();
+        let root = root.canonicalize().unwrap();
+        let repository = git2::Repository::init(&root).unwrap();
+        let mut index = repository.index().unwrap();
+        index.add_path(Path::new("src/tracked.rs")).unwrap();
+        index.write().unwrap();
+        drop(index);
+        drop(repository);
+        let cache = Arc::new(WorkspaceFileListingCache::new(root.clone()));
+        let project: Arc<dyn Project> = Arc::new(
+            FilesystemProject::with_cached_listing(root.clone(), Arc::clone(&cache)).unwrap(),
+        );
+        let tracked = ProjectFile::new(root.clone(), "src/tracked.rs");
+        assert!(cache.files().unwrap().contains(&tracked));
+        let walks = cache.walk_count();
+
+        let observer = access_observer(&outside);
+        calibrate_observer(&observer, &outside.join("calibration.txt"));
+
+        // Replace the tracked file with an escaping directory symlink, then
+        // deliver the watcher events for that replacement.
+        fs::remove_file(tracked.abs_path()).unwrap();
+        std::os::unix::fs::symlink(&outside, tracked.abs_path()).unwrap();
+        let watcher = ProjectChangeWatcher::accumulator_for_tests();
+        watcher.deliver_event_for_tests(
+            &project,
+            Event::new(EventKind::Remove(RemoveKind::File)).add_path(tracked.abs_path()),
+        );
+        watcher.deliver_event_for_tests(
+            &project,
+            Event::new(EventKind::Create(CreateKind::File)).add_path(tracked.abs_path()),
+        );
+
+        let delta = watcher.take_changed_files();
+        assert!(
+            !delta.files.contains(&tracked),
+            "a symlink leaf must not be delivered as a project file"
+        );
+        assert!(
+            delta.requires_full_refresh,
+            "replacing a real file with a symlink must refresh fully"
+        );
+        let listing = cache.files().unwrap();
+        assert!(
+            !listing.contains(&tracked),
+            "the invalidated listing must drop the replaced file"
+        );
+        assert!(
+            cache.walk_count() > walks,
+            "the listing must have been invalidated and rebuilt"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        let opened = drain_opened(&observer);
+        assert!(
+            opened.is_empty(),
+            "handling the symlink read its target: {opened:?}"
+        );
+        // Also verify a regular-file symlink replacement invalidates the cache
+        // without opening the target file.
+        let tracked2 = ProjectFile::new(root.clone(), "src/tracked2.rs");
+        fs::write(tracked2.abs_path(), "fn tracked2() {}\n").unwrap();
+        project.invalidate_cached_file_listing();
+        assert!(cache.files().unwrap().contains(&tracked2));
+        let walks2 = cache.walk_count();
+        fs::remove_file(tracked2.abs_path()).unwrap();
+        std::os::unix::fs::symlink(&sentinel, tracked2.abs_path()).unwrap();
+        watcher.deliver_event_for_tests(
+            &project,
+            Event::new(EventKind::Modify(notify::event::ModifyKind::Name(
+                notify::event::RenameMode::Any,
+            )))
+            .add_path(tracked2.abs_path()),
+        );
+        let delta2 = watcher.take_changed_files();
+        assert!(!delta2.files.contains(&tracked2));
+        assert!(delta2.requires_full_refresh);
+        let _ = cache.files().unwrap();
+        assert!(cache.walk_count() > walks2);
+        std::thread::sleep(Duration::from_millis(200));
+        let opened2 = drain_opened(&observer);
+        assert!(
+            opened2.is_empty(),
+            "handling the file symlink read its target: {opened2:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon("#14789: a project root reached through a symlinked ancestor must be refused")]
+    fn symlinked_project_root_ancestor_is_refused() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = TempDir::new().unwrap();
+        let real_parent = temp.path().join("real-parent");
+        let real_repo = real_parent.join("repo");
+        fs::create_dir_all(real_repo.join("src")).unwrap();
+        fs::write(real_repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let real_parent = real_parent.canonicalize().unwrap();
+        let link_parent = temp.path().join("link-parent");
+        std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
+        let through_link_repo = link_parent.join("repo");
+        let project =
+            Arc::new(TestProject::new(&through_link_repo, Language::Rust)) as Arc<dyn Project>;
+        assert!(
+            ProjectChangeWatcher::start(project).is_err(),
+            "a project root reached through a symlinked ancestor must be refused"
+        );
+    }
+
+    #[test]
+    #[hardwon("#14789: a symlinked .git/index must not be opened during watcher startup")]
+    fn symlinked_git_index_is_never_opened_at_startup() {
+        struct PlainProject {
+            root: PathBuf,
+            files: Vec<ProjectFile>,
+        }
+        impl Project for PlainProject {
+            fn root(&self) -> &Path {
+                &self.root
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(self.files.iter().cloned().collect())
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                [Language::Rust].into_iter().collect()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(if language == Language::Rust {
+                    self.files.iter().cloned().collect()
+                } else {
+                    BTreeSet::new()
+                })
+            }
+            fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
+                self.files
+                    .iter()
+                    .find(|file| file.rel_path() == rel_path)
+                    .cloned()
+            }
+        }
+
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = TempDir::new().unwrap();
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let sentinel = outside.join("secret-index");
+        fs::write(&sentinel, "secret\n").unwrap();
+        let calibration = outside.join("calibration.txt");
+        fs::write(&calibration, "calibration\n").unwrap();
+        let outside = outside.canonicalize().unwrap();
+        let sentinel = outside.join("secret-index");
+        let calibration = outside.join("calibration.txt");
+
+        let root = temp.path().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let root = root.canonicalize().unwrap();
+        git2::Repository::init(&root).unwrap();
+        let index_link = root.join(".git/index");
+        let _ = fs::remove_file(&index_link);
+        std::os::unix::fs::symlink(&sentinel, &index_link).unwrap();
+
+        let observer = access_observer(&outside);
+        calibrate_observer(&observer, &calibration);
+
+        let project = Arc::new(PlainProject {
+            files: vec![ProjectFile::new(root.clone(), "src/main.rs")],
+            root: root.clone(),
+        }) as Arc<dyn Project>;
+        let outside_inodes = [inode_of(&outside)];
+        let observer_fds = fds_watching(&outside_inodes);
+        let watcher = ProjectChangeWatcher::start(Arc::clone(&project)).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let opened = drain_opened(&observer);
+        assert!(
+            opened.is_empty(),
+            "watcher startup opened the symlinked .git/index target: {opened:?}"
+        );
+        assert_eq!(
+            fds_watching(&outside_inodes),
+            observer_fds,
+            "watcher registered a watch on the outside directory of a symlinked .git/index"
+        );
+        // Mutating the outside target directly must not trigger watcher events.
+        fs::write(&sentinel, "mutated\n").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let delta = watcher.take_changed_files();
+        assert!(
+            !delta.revalidate_listing && !delta.requires_full_refresh && delta.files.is_empty(),
+            "mutating symlinked .git/index target reached watcher: {delta:?}"
+        );
+        // Replacing the symlinked `.git/index` with a real index file must
+        // still be observed by the `.git` parent watch.
+        fs::remove_file(&index_link).unwrap();
+        fs::write(&index_link, "real-index\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if watcher.take_changed_files().revalidate_listing {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "replacing symlinked .git/index with a real file did not revalidate listing"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14789: a nested project must check ancestor .git symlinks before discovery opens them"
+    )]
+    fn nested_project_under_symlinked_ancestor_git_never_opens_outside_gitdir() {
+        struct PlainProject {
+            root: PathBuf,
+            files: Vec<ProjectFile>,
+        }
+        impl Project for PlainProject {
+            fn root(&self) -> &Path {
+                &self.root
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(self.files.iter().cloned().collect())
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                [Language::Rust].into_iter().collect()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(if language == Language::Rust {
+                    self.files.iter().cloned().collect()
+                } else {
+                    BTreeSet::new()
+                })
+            }
+            fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
+                self.files
+                    .iter()
+                    .find(|file| file.rel_path() == rel_path)
+                    .cloned()
+            }
+        }
+
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = TempDir::new().unwrap();
+        let repo = temp.path().join("repo");
+        let sub = repo.join("packages/app");
+        fs::create_dir_all(sub.join("src")).unwrap();
+        fs::write(sub.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let repo = repo.canonicalize().unwrap();
+        let sub = sub.canonicalize().unwrap();
+        git2::Repository::init(&repo).unwrap();
+        let outside_git = temp.path().join("outside-git");
+        fs::rename(repo.join(".git"), &outside_git).unwrap();
+        let outside_git = outside_git.canonicalize().unwrap();
+        std::os::unix::fs::symlink(&outside_git, repo.join(".git")).unwrap();
+
+        let gitdir_inodes = [inode_of(&outside_git), inode_of(&outside_git.join("info"))];
+        let observer = access_observer(&outside_git);
+        calibrate_observer(&observer, &outside_git.join("info/exclude"));
+        let observer_fds = fds_watching(&gitdir_inodes);
+
+        let project = Arc::new(PlainProject {
+            files: vec![ProjectFile::new(sub.clone(), "src/main.rs")],
+            root: sub,
+        }) as Arc<dyn Project>;
+        // Prove the watcher's own Git discovery checks ancestor `.git` entries
+        // via symlink_metadata before calling `gitblob::discover`, opening
+        // nothing inside `outside-git`.
+        assert!(super::git_exclude_target(project.as_ref()).is_none());
+        assert!(super::git_index_path(project.as_ref()).is_none());
+        std::thread::sleep(Duration::from_millis(200));
+        let opened = drain_opened(&observer);
+        assert!(
+            opened.is_empty(),
+            "watcher Git discovery opened outside gitdir through ancestor .git symlink: {opened:?}"
+        );
+        // Starting the full watcher also installs zero watches on `outside-git`
+        // (note: `AnalyzerOwnedPaths::new` in `bifrost-core` separately calls
+        // `gitblob::discover` outside this watcher module).
+        let _watcher = ProjectChangeWatcher::start(project).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            fds_watching(&gitdir_inodes),
+            observer_fds,
+            "nested project watched outside gitdir through ancestor .git symlink"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14789: a disappearing or symlinked Git authority must not wedge incremental delivery"
+    )]
+    fn disappearing_or_symlinked_git_authority_preserves_incremental_delivery() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let root = root.canonicalize().unwrap();
+        git2::Repository::init(&root).unwrap();
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        let project = Arc::new(FilesystemProject::new(root.clone()).unwrap()) as Arc<dyn Project>;
+        let mut watcher = ProjectChangeWatcher::start(Arc::clone(&project)).unwrap();
+
+        let outside_git = temp.path().join("outside-git");
+        fs::create_dir_all(outside_git.join("info")).unwrap();
+        let outside_git = outside_git.canonicalize().unwrap();
+        let outside_inodes = [inode_of(&outside_git), inode_of(&outside_git.join("info"))];
+        let observer = access_observer(&outside_git);
+        fs::write(outside_git.join("calibration.txt"), "cal\n").unwrap();
+        calibrate_observer(&observer, &outside_git.join("calibration.txt"));
+        let observer_fds = fds_watching(&outside_inodes);
+
+        // Replace `.git` with a symlink out of the checkout, then trigger
+        // re-arming. Re-arming must succeed (no error loop), mark a full
+        // refresh + revalidation, and never watch the outside gitdir.
+        fs::remove_dir_all(root.join(".git")).unwrap();
+        std::os::unix::fs::symlink(&outside_git, root.join(".git")).unwrap();
+        watcher.deliver_event_for_tests(
+            &project,
+            Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(root.join(".git")),
+        );
+        watcher
+            .rearm_exclude_watch()
+            .expect("symlinked Git authority must not fail re-arming");
+        assert_eq!(
+            fds_watching(&outside_inodes),
+            observer_fds,
+            "re-arming watched the symlinked .git target"
+        );
+        let delta = watcher.take_changed_files();
+        assert!(delta.requires_full_refresh && delta.revalidate_listing);
+
+        // Removing `.git` altogether also succeeds without wedging delivery.
+        fs::remove_file(root.join(".git")).unwrap();
+        watcher.deliver_event_for_tests(
+            &project,
+            Event::new(EventKind::Remove(RemoveKind::Folder)).add_path(root.join(".git")),
+        );
+        watcher
+            .rearm_exclude_watch()
+            .expect("missing Git authority must not fail re-arming");
+        let _ = watcher.take_changed_files();
+
+        // Subsequent edits in still-watched source directories still arrive.
+        let edited = ProjectFile::new(root.clone(), "src/main.rs");
+        fs::write(edited.abs_path(), "fn main() { let still_works = 1; }\n").unwrap();
+        let delivered = wait_for_controls(&watcher, &[edited]);
+        assert!(!delivered.is_empty());
+
+        // Drain any asynchronous inotify event from removing `.git` before
+        // asserting `has_pending()` stays quiet while the authority is absent.
+        watcher
+            .rearm_exclude_watch()
+            .expect("absent Git authority re-arm must still succeed");
+        let _ = watcher.take_changed_files();
+        assert!(
+            !watcher.has_pending(),
+            "missing Git authority must not spin has_pending() while absent"
+        );
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        assert!(
+            watcher.has_pending(),
+            "restored Git authority must expose pending retry to the session owner"
+        );
+        watcher
+            .rearm_exclude_watch()
+            .expect("restored real Git authority must re-arm cleanly");
+        let restored = watcher.take_changed_files();
+        assert!(
+            restored.requires_full_refresh
+                && restored.revalidate_listing
+                && restored.ignore_input_changed,
+            "restoring Git authority must schedule full refresh, listing, and ignore revalidation: {restored:?}"
+        );
+        fs::write(root.join(".git/info/exclude"), "*.tmp\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let delta = watcher.take_changed_files();
+            if delta.revalidate_listing && delta.ignore_input_changed {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "restored Git authority did not resume observing .git/info/exclude"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14789: a .git gitdir or commondir pointer through a symlink must be refused before discovery"
+    )]
+    fn gitdir_and_commondir_pointers_through_symlinks_are_refused_before_discovery() {
+        struct PlainProject {
+            root: PathBuf,
+            files: Vec<ProjectFile>,
+        }
+        impl Project for PlainProject {
+            fn root(&self) -> &Path {
+                &self.root
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(self.files.iter().cloned().collect())
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                [Language::Rust].into_iter().collect()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(if language == Language::Rust {
+                    self.files.iter().cloned().collect()
+                } else {
+                    BTreeSet::new()
+                })
+            }
+            fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
+                self.files
+                    .iter()
+                    .find(|file| file.rel_path() == rel_path)
+                    .cloned()
+            }
+        }
+
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = TempDir::new().unwrap();
+        let temp_root = temp.path().canonicalize().unwrap();
+        let outside_git = temp_root.join("outside-git");
+        fs::create_dir_all(&outside_git).unwrap();
+        git2::Repository::init_bare(&outside_git).unwrap();
+        let link_to_git = temp_root.join("link-to-git");
+        std::os::unix::fs::symlink(&outside_git, &link_to_git).unwrap();
+
+        let gitdir_inodes = [inode_of(&outside_git), inode_of(&outside_git.join("info"))];
+        let observer = access_observer(&outside_git);
+        calibrate_observer(&observer, &outside_git.join("info/exclude"));
+        let observer_fds = fds_watching(&gitdir_inodes);
+
+        // Case 1: regular `.git` file pointing `gitdir:` through a symlink.
+        let repo1 = temp_root.join("repo-gitdir-link");
+        fs::create_dir_all(repo1.join("src")).unwrap();
+        fs::write(repo1.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(
+            repo1.join(".git"),
+            format!("gitdir: {}\n", link_to_git.display()),
+        )
+        .unwrap();
+        let project1 = Arc::new(PlainProject {
+            files: vec![ProjectFile::new(repo1.clone(), "src/main.rs")],
+            root: repo1,
+        }) as Arc<dyn Project>;
+        assert!(super::git_exclude_target(project1.as_ref()).is_none());
+        assert!(super::git_index_path(project1.as_ref()).is_none());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            drain_opened(&observer).is_empty(),
+            "gitdir pointer through symlink opened outside gitdir"
+        );
+        let _w1 = ProjectChangeWatcher::start(project1).unwrap();
+        assert_eq!(
+            fds_watching(&gitdir_inodes),
+            observer_fds,
+            "gitdir pointer through symlink registered watch on outside gitdir"
+        );
+        drain_opened(&observer);
+
+        // Case 2: real worktree gitdir whose `commondir` points through a symlink.
+        let wt_gitdir = temp_root.join("real-wt-gitdir");
+        fs::create_dir_all(&wt_gitdir).unwrap();
+        fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            wt_gitdir.join("commondir"),
+            format!("{}\n", link_to_git.display()),
+        )
+        .unwrap();
+        let repo2 = temp_root.join("repo-commondir-link");
+        fs::create_dir_all(repo2.join("src")).unwrap();
+        fs::write(repo2.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(
+            repo2.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+        let project2 = Arc::new(PlainProject {
+            files: vec![ProjectFile::new(repo2.clone(), "src/main.rs")],
+            root: repo2,
+        }) as Arc<dyn Project>;
+        assert!(super::git_exclude_target(project2.as_ref()).is_none());
+        assert!(super::git_index_path(project2.as_ref()).is_none());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            drain_opened(&observer).is_empty(),
+            "commondir pointer through symlink opened outside gitdir"
+        );
+        let _w2 = ProjectChangeWatcher::start(project2).unwrap();
+        assert_eq!(
+            fds_watching(&gitdir_inodes),
+            observer_fds,
+            "commondir pointer through symlink registered watch on outside gitdir"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14789: creating a symlinked .gitignore or .bifrostignore must refresh without reading its target"
+    )]
+    fn creating_symlinked_ignore_input_schedules_refresh_without_reads() {
+        let fixture = escape_fixture();
+        let observer = access_observer(&fixture.outside);
+        calibrate_observer(&observer, &fixture.calibration);
+
+        let watcher = ProjectChangeWatcher::accumulator_for_tests();
+        for name in [".gitignore", ".bifrostignore"] {
+            let link_path = fixture.root.join(name);
+            std::os::unix::fs::symlink(&fixture.sentinel, &link_path).unwrap();
+            watcher.deliver_event_for_tests(
+                &fixture.project,
+                Event::new(EventKind::Create(CreateKind::File)).add_path(link_path),
+            );
+            let delta = watcher.take_changed_files();
+            assert!(
+                delta.requires_full_refresh
+                    && delta.revalidate_listing
+                    && delta.ignore_input_changed,
+                "creating symlinked {name} must schedule full refresh + ignore revalidation: {delta:?}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let opened = drain_opened(&observer);
+        assert!(
+            opened.is_empty(),
+            "handling symlinked ignore input opened its target: {opened:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14789: an empty sub/.git directory must not let Git discovery follow a parent symlink"
+    )]
+    fn empty_dot_git_dir_cannot_bypass_parent_git_symlink_or_pointer() {
+        struct PlainProject {
+            root: PathBuf,
+            files: Vec<ProjectFile>,
+        }
+        impl Project for PlainProject {
+            fn root(&self) -> &Path {
+                &self.root
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(self.files.iter().cloned().collect())
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                [Language::Rust].into_iter().collect()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(if language == Language::Rust {
+                    self.files.iter().cloned().collect()
+                } else {
+                    BTreeSet::new()
+                })
+            }
+            fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
+                self.files
+                    .iter()
+                    .find(|file| file.rel_path() == rel_path)
+                    .cloned()
+            }
+        }
+
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = TempDir::new().unwrap();
+        let temp_root = temp.path().canonicalize().unwrap();
+        let outside_git = temp_root.join("outside-git");
+        fs::create_dir_all(&outside_git).unwrap();
+        git2::Repository::init_bare(&outside_git).unwrap();
+        let link_to_git = temp_root.join("link-to-git");
+        std::os::unix::fs::symlink(&outside_git, &link_to_git).unwrap();
+
+        let gitdir_inodes = [inode_of(&outside_git), inode_of(&outside_git.join("info"))];
+        let observer = access_observer(&outside_git);
+        calibrate_observer(&observer, &outside_git.join("info/exclude"));
+        let observer_fds = fds_watching(&gitdir_inodes);
+
+        // Case A: empty real `sub/.git/` under parent `.git -> outside_git`.
+        let parent_a = temp_root.join("parent-a");
+        let sub_a = parent_a.join("sub");
+        fs::create_dir_all(sub_a.join("src")).unwrap();
+        fs::create_dir_all(sub_a.join(".git")).unwrap();
+        fs::write(sub_a.join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::os::unix::fs::symlink(&outside_git, parent_a.join(".git")).unwrap();
+        let project_a = Arc::new(PlainProject {
+            files: vec![ProjectFile::new(sub_a.clone(), "src/main.rs")],
+            root: sub_a,
+        }) as Arc<dyn Project>;
+        assert!(super::git_exclude_target(project_a.as_ref()).is_none());
+        assert!(super::git_index_path(project_a.as_ref()).is_none());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            drain_opened(&observer).is_empty(),
+            "empty sub/.git let discovery open parent symlinked .git"
+        );
+        let _wa = ProjectChangeWatcher::start(project_a).unwrap();
+        assert_eq!(
+            fds_watching(&gitdir_inodes),
+            observer_fds,
+            "empty sub/.git registered watch on parent symlinked .git"
+        );
+        drain_opened(&observer);
+
+        // Case B: empty real `sub/.git/` under parent `.git` regular file
+        // containing `gitdir: link_to_git`.
+        let parent_b = temp_root.join("parent-b");
+        let sub_b = parent_b.join("sub");
+        fs::create_dir_all(sub_b.join("src")).unwrap();
+        fs::create_dir_all(sub_b.join(".git")).unwrap();
+        fs::write(sub_b.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(
+            parent_b.join(".git"),
+            format!("gitdir: {}\n", link_to_git.display()),
+        )
+        .unwrap();
+        let project_b = Arc::new(PlainProject {
+            files: vec![ProjectFile::new(sub_b.clone(), "src/main.rs")],
+            root: sub_b,
+        }) as Arc<dyn Project>;
+        assert!(super::git_exclude_target(project_b.as_ref()).is_none());
+        assert!(super::git_index_path(project_b.as_ref()).is_none());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            drain_opened(&observer).is_empty(),
+            "empty sub/.git let discovery open parent gitdir pointer through symlink"
+        );
+        let _wb = ProjectChangeWatcher::start(project_b).unwrap();
+        assert_eq!(
+            fds_watching(&gitdir_inodes),
+            observer_fds,
+            "empty sub/.git registered watch on parent gitdir pointer target"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#14789: crafted external gitdir/commondir pointers without a reciprocal worktree backlink must be refused"
+    )]
+    fn crafted_external_gitdir_or_commondir_without_backlink_is_refused() {
+        struct PlainProject {
+            root: PathBuf,
+            files: Vec<ProjectFile>,
+        }
+        impl Project for PlainProject {
+            fn root(&self) -> &Path {
+                &self.root
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(self.files.iter().cloned().collect())
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                [Language::Rust].into_iter().collect()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(if language == Language::Rust {
+                    self.files.iter().cloned().collect()
+                } else {
+                    BTreeSet::new()
+                })
+            }
+            fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
+                self.files
+                    .iter()
+                    .find(|file| file.rel_path() == rel_path)
+                    .cloned()
+            }
+        }
+
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = TempDir::new().unwrap();
+        let temp_root = temp.path().canonicalize().unwrap();
+        let victim = temp_root.join("victim-repo");
+        fs::create_dir_all(victim.join("src")).unwrap();
+        fs::write(victim.join("src/main.rs"), "fn victim() {}\n").unwrap();
+        let victim_repo = git2::Repository::init(&victim).unwrap();
+        let mut idx = victim_repo.index().unwrap();
+        idx.add_path(Path::new("src/main.rs")).unwrap();
+        let tree_id = idx.write_tree().unwrap();
+        let tree = victim_repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("test", "test@example.com").unwrap();
+        victim_repo
+            .commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
+        let victim_git = victim.join(".git");
+        let victim_inodes = [inode_of(&victim_git), inode_of(&victim_git.join("info"))];
+        let observer = access_observer(&victim_git);
+        calibrate_observer(&observer, &victim_git.join("info/exclude"));
+        let observer_fds = fds_watching(&victim_inodes);
+
+        // Case A: untrusted checkout `.git` file pointing to external real victim `.git`.
+        let hostile_a = temp_root.join("hostile-gitdir");
+        fs::create_dir_all(hostile_a.join("src")).unwrap();
+        fs::write(hostile_a.join("src/main.rs"), "fn main() {}\n").unwrap();
+        fs::write(
+            hostile_a.join(".git"),
+            format!("gitdir: {}\n", victim_git.display()),
+        )
+        .unwrap();
+        let project_a = Arc::new(PlainProject {
+            files: vec![ProjectFile::new(hostile_a.clone(), "src/main.rs")],
+            root: hostile_a,
+        }) as Arc<dyn Project>;
+        assert!(super::git_exclude_target(project_a.as_ref()).is_none());
+        assert!(super::git_index_path(project_a.as_ref()).is_none());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            drain_opened(&observer).is_empty(),
+            "hostile external gitdir opened victim .git"
+        );
+        let _wa = ProjectChangeWatcher::start(project_a).unwrap();
+        assert_eq!(
+            fds_watching(&victim_inodes),
+            observer_fds,
+            "hostile external gitdir registered watches on victim .git"
+        );
+        drain_opened(&observer);
+
+        // Case B: plain checkout `.git/` dir with `.git/commondir` pointing to victim `.git`.
+        let hostile_b = temp_root.join("hostile-commondir");
+        fs::create_dir_all(hostile_b.join("src")).unwrap();
+        fs::write(hostile_b.join("src/main.rs"), "fn main() {}\n").unwrap();
+        git2::Repository::init(&hostile_b).unwrap();
+        fs::write(
+            hostile_b.join(".git/commondir"),
+            format!("{}\n", victim_git.display()),
+        )
+        .unwrap();
+        let project_b = Arc::new(PlainProject {
+            files: vec![ProjectFile::new(hostile_b.clone(), "src/main.rs")],
+            root: hostile_b,
+        }) as Arc<dyn Project>;
+        assert!(super::git_exclude_target(project_b.as_ref()).is_none());
+        assert!(super::git_index_path(project_b.as_ref()).is_none());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            drain_opened(&observer).is_empty(),
+            "hostile .git/commondir opened victim .git"
+        );
+        let _wb = ProjectChangeWatcher::start(project_b).unwrap();
+        assert_eq!(
+            fds_watching(&victim_inodes),
+            observer_fds,
+            "hostile .git/commondir registered watches on victim .git"
+        );
+
+        // Positive control: a legitimate linked worktree with reciprocal backlink
+        // still discovers both `commondir` and the worktree `gitdir`.
+        let linked = temp_root.join("real-linked-worktree");
+        victim_repo.worktree("real-wt", &linked, None).unwrap();
+        let linked_project: Arc<dyn Project> =
+            Arc::new(FilesystemProject::new(linked.clone()).unwrap());
+        let exclude = super::git_exclude_target(linked_project.as_ref())
+            .expect("legitimate linked worktree must resolve commondir exclude target");
+        assert_eq!(exclude.authority_root, victim_git);
+        let index = super::git_index_path(linked_project.as_ref())
+            .expect("legitimate linked worktree must resolve worktree index path");
+        assert_eq!(index, victim_git.join("worktrees/real-wt/index"));
+    }
+
+    #[test]
+    #[hardwon(
+        "#14789: internal .git/config and .git/info symlinks must never be opened during Git authority discovery"
+    )]
+    fn git_internal_symlinks_config_and_info_are_never_opened_at_startup() {
+        struct PlainProject {
+            root: PathBuf,
+            files: Vec<ProjectFile>,
+        }
+        impl Project for PlainProject {
+            fn root(&self) -> &Path {
+                &self.root
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(self.files.iter().cloned().collect())
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                [Language::Rust].into_iter().collect()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(if language == Language::Rust {
+                    self.files.iter().cloned().collect()
+                } else {
+                    BTreeSet::new()
+                })
+            }
+            fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
+                self.files
+                    .iter()
+                    .find(|file| file.rel_path() == rel_path)
+                    .cloned()
+            }
+        }
+
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = TempDir::new().unwrap();
+        let temp_root = temp.path().canonicalize().unwrap();
+        let outside = temp_root.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let secret_config = outside.join("secret-config");
+        fs::write(&secret_config, "[core]\n\trepositoryformatversion = 0\n").unwrap();
+        fs::write(outside.join("grafts"), "# grafts\n").unwrap();
+        fs::write(outside.join("exclude"), "# exclude\n").unwrap();
+        let calibration = outside.join("calibration.txt");
+        fs::write(&calibration, "calibration\n").unwrap();
+
+        let repo = temp_root.join("repo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+        git2::Repository::init(&repo).unwrap();
+        fs::remove_file(repo.join(".git/config")).unwrap();
+        std::os::unix::fs::symlink(&secret_config, repo.join(".git/config")).unwrap();
+        fs::remove_dir_all(repo.join(".git/info")).unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join(".git/info")).unwrap();
+
+        let observer = access_observer(&outside);
+        calibrate_observer(&observer, &calibration);
+
+        let project = Arc::new(PlainProject {
+            files: vec![ProjectFile::new(repo.clone(), "src/main.rs")],
+            root: repo.clone(),
+        }) as Arc<dyn Project>;
+        // Call the watcher's Git authority helpers directly (without
+        // `FilesystemProject::new`'s `bifrost-core` repository discovery) and
+        // assert ZERO opens on `outside/secret-config`, `outside/grafts`, or
+        // `outside/exclude`.
+        let exclude = super::git_exclude_target(project.as_ref())
+            .expect("real .git dir still resolves exclude target bounded to .git");
+        assert_eq!(exclude.authority_root, repo.join(".git"));
+        assert_eq!(
+            super::existing_bounded_watch_directory(&exclude.authority_root, &exclude.watch_target)
+                .unwrap(),
+            repo.join(".git")
+        );
+        let index = super::git_index_path(project.as_ref())
+            .expect("real .git dir still resolves index path");
+        assert_eq!(index, repo.join(".git/index"));
+        std::thread::sleep(Duration::from_millis(300));
+        let opened = drain_opened(&observer);
+        assert!(
+            opened.is_empty(),
+            "watcher Git discovery opened internal .git/config or .git/info symlink targets: {opened:?}"
+        );
+    }
+}
+
 /// Operation-sequence properties for the change accumulator.
 ///
 /// `PendingChanges` is meant to be a commutative, idempotent monoid over
@@ -2063,19 +4320,15 @@ mod tests {
 #[cfg(test)]
 mod pending_changes_properties {
     use super::tests::project_with_files;
-    use super::{
-        AnalyzerOwnedPaths, ChangeDelta, PendingChanges, ProjectChangeWatcher, WatcherBackend,
-        handle_event,
-    };
+    use super::{AnalyzerOwnedPaths, ChangeDelta, ProjectChangeWatcher, handle_event};
     use crate::{Project, ProjectFile};
     use notify::event::{AccessKind, CreateKind, DataChange, ModifyKind, RemoveKind, RenameMode};
-    use notify::{Config, Event, EventKind, PollWatcher};
+    use notify::{Event, EventKind};
     use proptest::prelude::*;
     use std::collections::BTreeSet;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     /// Cases per property. Classifying a tracked path costs two whole-workspace
     /// walks (`is_bifrostignored` and `is_gitignored` each read the listing),
@@ -2156,16 +4409,7 @@ mod pending_changes_properties {
     /// `take_changed_files` under test is the shipped drain while the pending
     /// state receives only the events a property feeds it.
     fn accumulator() -> ProjectChangeWatcher {
-        let config = Config::default().with_poll_interval(Duration::from_secs(24 * 60 * 60));
-        let watcher = PollWatcher::new(|_: notify::Result<Event>| {}, config)
-            .expect("an unwatched poll watcher must start");
-        ProjectChangeWatcher {
-            _watcher: WatcherBackend::Poll { _watcher: watcher },
-            exclude_directory: None,
-            index_directory: None,
-            recursive_exclude_ancestor: None,
-            pending: Arc::new(Mutex::new(PendingChanges::default())),
-        }
+        ProjectChangeWatcher::accumulator_for_tests()
     }
 
     /// The path shapes the watcher classifies differently from one another.
@@ -2612,7 +4856,10 @@ mod pending_changes_properties {
             |(script in event_script(), split in any::<prop::sample::Index>())| {
                 let events = script_events(&script);
                 apply(&project, &watcher, &events);
+                let peek = watcher.pending_delta();
+                prop_assert_eq!(watcher.pending_delta(), peek.clone());
                 let first = watcher.take_changed_files();
+                prop_assert_eq!(peek, first.clone());
 
                 prop_assert!(!watcher.has_pending(), "residue after a drain of {:?}", script);
                 apply(&project, &watcher, &[]);

@@ -1,3 +1,5 @@
+#[path = "../../../../test-support/ignore_home.rs"]
+pub mod ignore_home;
 #[path = "../../../../test-support/inline_project.rs"]
 mod inline_project;
 #[allow(dead_code)]
@@ -9,7 +11,7 @@ pub mod mcp_wire;
 #[path = "../../../../test-support/policy_report.rs"]
 pub mod policy_report;
 #[path = "../../../../test-support/scratch_cache.rs"]
-mod scratch_cache;
+pub(crate) mod scratch_cache;
 
 pub use inline_project::{BuiltInlineTestProject, InlineTestProject};
 pub use scratch_cache::FixtureCorpus;

@@ -7,6 +7,7 @@ import {
   publishOrRecover,
   publishTarball,
   releaseEntries,
+  tarballServed,
 } from "../scripts/publish-release.mjs";
 import { tarballBasename } from "../scripts/package-release.mjs";
 
@@ -38,6 +39,36 @@ test("does not treat other npm view errors as a missing version", () => {
         stderr: "npm error code E401\n",
       })),
     /npm view.*failed/s,
+  );
+});
+
+test("counts a version as available only once its tarball is served", async () => {
+  const url = "https://registry.npmjs.org/@brokkai/bifrost/-/bifrost-0.15.4.tgz";
+  const view = () => ({ status: 0, stdout: `${url}\n`, stderr: "" });
+  const served = (fetchTarball) => tarballServed("@brokkai/bifrost", "0.15.4", view, fetchTarball);
+
+  const failedLookup = () => ({ status: 1, stdout: "", stderr: "npm error code E503\n" });
+  assert.equal(
+    await tarballServed("@brokkai/bifrost", "0.15.4", failedLookup, async () => {
+      assert.fail("a failed lookup has no tarball to request");
+    }),
+    false,
+  );
+  assert.equal(await served(async () => ({ ok: false, status: 404 })), false);
+  assert.equal(await served(async () => ({ ok: false, status: 503 })), false);
+  assert.equal(
+    await served(async () => {
+      throw new Error("connection reset");
+    }),
+    false,
+  );
+  assert.equal(
+    await served(async (requested, options) => {
+      assert.equal(requested, url);
+      assert.equal(options.method, "HEAD");
+      return { ok: true, status: 200 };
+    }),
+    true,
   );
 });
 

@@ -126,6 +126,17 @@ impl TierDemand {
             .any(|key| entries.key_counts.contains_key(key))
     }
 
+    /// The file name every key recorded at `tier` ends with. A key is a path
+    /// suffix, so only a file with one of these names can satisfy it.
+    pub(crate) fn key_file_names(&self, tier: InformationTier) -> crate::hash::HashSet<&str> {
+        self.by_tier
+            .get(&tier)
+            .into_iter()
+            .flat_map(|entries| entries.key_counts.keys())
+            .filter_map(|key| std::path::Path::new(key).file_name()?.to_str())
+            .collect()
+    }
+
     /// Fold `other` into this record, source by source. Used where the runtime
     /// state of a two-pass build is folded into one generation's state.
     pub(crate) fn absorb(&mut self, other: TierDemand) {

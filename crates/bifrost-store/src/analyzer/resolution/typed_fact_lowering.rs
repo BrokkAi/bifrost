@@ -3878,7 +3878,7 @@ pub(super) fn lower_typed_resolution_facts_with_identities(
             seen_projections.insert(fact),
             "duplicate binding projection: {fact:?}"
         );
-        validate_projection(fact, &index, facts);
+        validate_projection(fact, &index, facts, language);
         projections.push(LoweredBindingProjection::new(
             identities.source_reference_semantic(fact.reference),
             identities.type_slot_semantic(fact.output),
@@ -6223,6 +6223,7 @@ fn validate_projection(
     fact: BindingProjectionFact,
     index: &TypedFactIndex<'_>,
     facts: &FileResolutionFacts,
+    language: Language,
 ) {
     let reference = index.reference_identifier(fact.reference);
     let reference_site = index.site(fact.reference);
@@ -6237,6 +6238,13 @@ fn validate_projection(
     let callable_type_or_value_reference = fact.kind.is_callable_result()
         && reference.namespace == ResolutionNamespace::TypeOrValue
         && reference_site.kind == ResolutionSiteKind::CallableReference;
+    let value_constructor_identity =
+        is_rust_value_constructor_identity(language, fact.kind, reference.namespace);
+    if value_constructor_identity {
+        assert_eq!(reference_site.kind, ResolutionSiteKind::ValueReference);
+        assert_eq!(output.site, fact.reference);
+        assert!(facts.calls.iter().all(|call| call.callee != fact.reference));
+    }
     let non_invoking_constructor_reference = fact.kind
         == BindingProjectionKind::BindingOnlyMemberReference
         && reference.namespace == ResolutionNamespace::Constructor;
@@ -6276,6 +6284,7 @@ fn validate_projection(
             // class object. Selection still determines the declaration kind.
             || (fact.kind == BindingProjectionKind::TargetTypeOrDeclaredValueType
                 && reference.namespace == ResolutionNamespace::Value)
+            || value_constructor_identity
             || non_invoking_constructor_reference
             || bare_term_binding
             || callable_value_reference
@@ -6310,6 +6319,19 @@ fn validate_projection(
             "call-result projection is not attached to its call: {fact:?}"
         );
     }
+}
+
+// Rust tuple patterns resolve constructors in the value namespace, but project
+// their owning type identity without constructing a runtime value. Projection
+// intent and lookup namespace are independent for this non-invoking use.
+fn is_rust_value_constructor_identity(
+    language: Language,
+    kind: BindingProjectionKind,
+    namespace: ResolutionNamespace,
+) -> bool {
+    language == Language::Rust
+        && kind == BindingProjectionKind::TargetTypeIdentity
+        && namespace == ResolutionNamespace::Value
 }
 
 const fn projection_contract(
@@ -6729,6 +6751,9 @@ fn assert_source_lowerable_qualified_routes(
             lookup_routes(projection_routes[0].namespace)
         } else if kind.is_bare_term_binding() {
             &[(0, ResolutionNamespace::Callable)]
+        } else if is_rust_value_constructor_identity(language, kind, projection_routes[0].namespace)
+        {
+            lookup_routes(ResolutionNamespace::Value)
         } else {
             lookup_routes(projection_contract(kind).0)
         };
@@ -7260,6 +7285,10 @@ const fn gap_kind_rank(kind: ResolutionGapKind) -> u8 {
         ResolutionGapKind::UnsupportedExpressionType => 21,
         ResolutionGapKind::FileProgramEvidence => 22,
         ResolutionGapKind::CompilationImportsUnenumerated => 23,
+        ResolutionGapKind::UnsupportedLiteralReceiver => 24,
+        ResolutionGapKind::UnknownMacroMeaning => 25,
+        ResolutionGapKind::UnsuffixedIntegerLiteral => 26,
+        ResolutionGapKind::UnsuffixedFloatLiteral => 27,
     }
 }
 
@@ -7659,7 +7688,7 @@ mod tests {
             kind: BindingProjectionKind::BindingOnlyMemberReference,
         };
         let index = TypedFactIndex::new(&facts);
-        validate_projection(projection, &index, &facts);
+        validate_projection(projection, &index, &facts, Language::Java);
     }
 
     fn initialization_facts() -> FileResolutionFacts {

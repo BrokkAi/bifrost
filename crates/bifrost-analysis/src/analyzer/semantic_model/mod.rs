@@ -31,6 +31,7 @@ pub mod alias_resolution;
 pub mod endpoint_projections;
 #[doc(hidden)]
 pub mod overlay;
+pub(crate) use overlay::OverlayIdentity;
 pub mod python_runtime_bases;
 #[doc(hidden)]
 pub mod runtime;

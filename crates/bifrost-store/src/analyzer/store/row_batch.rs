@@ -18,7 +18,7 @@ use crate::CancellationToken;
 /// Rows per statement, largest first. A blob's rows go out in as many
 /// 64-row statements as fit, then 8-row ones, then single rows, so a table
 /// prepares at most three statements and few rows go out alone.
-const ROWS_PER_STATEMENT: [usize; 3] = [64, 8, 1];
+pub(crate) const ROWS_PER_STATEMENT: [usize; 3] = [64, 8, 1];
 
 /// SQLite's default ceiling on bound parameters per statement
 /// (SQLITE_MAX_VARIABLE_NUMBER in the bundled build).
@@ -122,7 +122,7 @@ pub(crate) fn insert_rows(
             continue;
         }
         let sql = format!("{insert_prefix} {}", vec![row_sql; rows].join(", "));
-        let mut statement = conn.prepare_cached(&sql)?;
+        let mut statement = super::sealed_families::prepare_cached(conn, &sql)?;
         let mut chunks = rest.chunks_exact(width);
         for chunk in chunks.by_ref() {
             if cancellation.is_cancelled() {

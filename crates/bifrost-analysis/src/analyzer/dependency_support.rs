@@ -8,9 +8,9 @@ use crate::CancellationToken;
 use crate::analyzer::semantic_model::ExternalDiscoveryRead;
 use crate::analyzer::semantic_model::{
     ArtifactProducerLimits, BoundedProducerDiagnostics, DependencyPackDiagnostic,
-    DependencyPackDiagnosticSeverity, DependencyPackLimits, DependencyPackProduction,
-    DependencyProvenance, ExactArtifact, Locator, ProducerDiagnostic, ProducerDiagnosticSeverity,
-    SuppressedDiagnostics, read_exact_artifact_while,
+    DependencyPackDiagnosticFields, DependencyPackDiagnosticSeverity, DependencyPackLimits,
+    DependencyPackProduction, DependencyProvenance, ExactArtifact, Locator, ProducerDiagnostic,
+    ProducerDiagnosticSeverity, SuppressedDiagnostics, read_exact_artifact_while,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -26,6 +26,10 @@ impl ExternalDiscoveryReads {
     pub fn refuse_unbounded_project_reads(&mut self) {
         self.refused = true;
         self.complete = false;
+    }
+
+    pub fn is_refused(&self) -> bool {
+        self.refused
     }
 }
 
@@ -77,6 +81,23 @@ impl ExternalDiscoveryCapture {
         }
     }
 
+    /// A new recording capture, even when the current thread is not inside
+    /// [`capture_external_discovery_reads`].
+    pub fn new_recording() -> Self {
+        Self {
+            reads: Some(Arc::default()),
+        }
+    }
+
+    /// Clone the reads recorded so far in this capture, if it is recording.
+    pub fn snapshot(&self) -> Option<ExternalDiscoveryReads> {
+        self.reads.as_ref().map(|reads| {
+            let mut snapshot = lock(reads).clone();
+            dedup_external_discovery_reads(&mut snapshot.keys);
+            snapshot
+        })
+    }
+
     /// Append a joined worker's reads, and its refusal, to this capture. A
     /// worker cannot declare the discovery complete; only the capturing
     /// thread can.
@@ -91,6 +112,7 @@ impl ExternalDiscoveryCapture {
         );
         let mut reads = lock(reads);
         reads.keys.extend(fork.keys);
+        dedup_external_discovery_reads(&mut reads.keys);
         if fork.refused {
             reads.refused = true;
             reads.complete = false;
@@ -141,10 +163,63 @@ pub fn capture_external_discovery_reads<T>(f: impl FnOnce() -> T) -> (T, Externa
         let _installed = capture.install();
         f()
     };
-    let reads = std::mem::take(&mut *lock(
+    let mut reads = std::mem::take(&mut *lock(
         capture.reads.as_ref().expect("capture was just created"),
     ));
+    dedup_external_discovery_reads(&mut reads.keys);
     (result, reads)
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum ExternalDiscoveryReadDedupKey {
+    AbsentFile(PathBuf),
+    File(PathBuf, crate::analyzer::semantic::ids::StableDigest, u64),
+    PathObservation(
+        PathBuf,
+        crate::analyzer::semantic_model::PathObservationOp,
+        crate::analyzer::semantic::ids::StableDigest,
+    ),
+    Observed(crate::analyzer::semantic::ids::StableDigest),
+    OverBudgetFile(PathBuf, u64),
+    Environment(Box<str>, Option<std::ffi::OsString>, Option<PathBuf>),
+    Unverifiable(crate::analyzer::semantic_model::UnverifiableDiscoveryRead),
+}
+
+impl ExternalDiscoveryReadDedupKey {
+    fn from_read(read: &ExternalDiscoveryRead) -> Self {
+        match read {
+            ExternalDiscoveryRead::AbsentFile { absolute_path } => {
+                Self::AbsentFile(absolute_path.clone())
+            }
+            ExternalDiscoveryRead::File {
+                absolute_path,
+                content,
+                size,
+                ..
+            } => Self::File(absolute_path.clone(), *content, *size),
+            ExternalDiscoveryRead::PathObservation {
+                absolute_path,
+                op,
+                digest,
+            } => Self::PathObservation(absolute_path.clone(), *op, *digest),
+            ExternalDiscoveryRead::Observed { identity, .. } => Self::Observed(*identity),
+            ExternalDiscoveryRead::OverBudgetFile {
+                absolute_path,
+                size,
+            } => Self::OverBudgetFile(absolute_path.clone(), *size),
+            ExternalDiscoveryRead::Environment {
+                name,
+                value,
+                working_directory,
+            } => Self::Environment(name.clone(), value.clone(), working_directory.clone()),
+            ExternalDiscoveryRead::Unverifiable(kind) => Self::Unverifiable(*kind),
+        }
+    }
+}
+
+pub fn dedup_external_discovery_reads(keys: &mut Vec<ExternalDiscoveryRead>) {
+    let mut seen = std::collections::HashSet::with_capacity(keys.len());
+    keys.retain(|read| seen.insert(ExternalDiscoveryReadDedupKey::from_read(read)));
 }
 
 pub fn report_external_discovery_read(read: ExternalDiscoveryRead) {
@@ -173,6 +248,35 @@ pub fn report_path_observation(
         }
         _ => refuse_external_discovery_reads(),
     }
+}
+
+/// Looks up a host tool that discovery would execute, with stat calls only
+/// (see [`observe_host_tool`](crate::analyzer::semantic_model::observe_host_tool)),
+/// against this process's PATH, which a child that inherits PATH searches.
+/// Both absent and present lookups report their receipts (PATH, earlier absent
+/// candidates, and for present tools the resolved candidate's canonical path
+/// outside /proc and /dev). An unknown answer refuses the external reads.
+pub fn observe_host_tool_for_discovery(
+    executable: &Path,
+) -> crate::analyzer::semantic_model::HostToolLookup {
+    use crate::analyzer::semantic_model::HostToolLookup;
+    let path_var = std::env::var_os("PATH");
+    let lookup =
+        crate::analyzer::semantic_model::observe_host_tool(executable, path_var.as_deref());
+    match &lookup {
+        HostToolLookup::Absent(missing) => {
+            for receipt in missing.receipts() {
+                report_external_discovery_read(receipt.clone());
+            }
+        }
+        HostToolLookup::Present(found) => {
+            for receipt in found.receipts() {
+                report_external_discovery_read(receipt.clone());
+            }
+        }
+        HostToolLookup::Unknown => refuse_external_discovery_reads(),
+    }
+    lookup
 }
 
 pub fn refuse_external_discovery_reads() {
@@ -259,7 +363,7 @@ pub(crate) fn dependency_producer_diagnostic(
     path: &Path,
     producer: ProducerDiagnostic,
 ) -> DependencyPackDiagnostic {
-    DependencyPackDiagnostic {
+    DependencyPackDiagnostic::new(DependencyPackDiagnosticFields {
         severity: match producer.severity {
             ProducerDiagnosticSeverity::Warning => DependencyPackDiagnosticSeverity::Warning,
             ProducerDiagnosticSeverity::Error => DependencyPackDiagnosticSeverity::Error,
@@ -268,7 +372,7 @@ pub(crate) fn dependency_producer_diagnostic(
         dependency_id: None,
         location: Some(path.to_string_lossy().into_owned()),
         message: producer.message,
-    }
+    })
 }
 
 #[doc(hidden)]
@@ -277,7 +381,27 @@ pub fn dependency_diagnostic(
     path: Option<&Path>,
     message: impl Into<String>,
 ) -> DependencyPackDiagnostic {
-    DependencyPackDiagnostic {
+    DependencyPackDiagnostic::new(dependency_error_fields(code, path, message))
+}
+
+/// [`dependency_diagnostic`] for an emission site that meets the precondition
+/// of [`DependencyPackDiagnostic::recorded_reads`]. State at the call site why
+/// every input consulted before it is recorded.
+#[doc(hidden)]
+pub fn recorded_reads_diagnostic(
+    code: &str,
+    path: Option<&Path>,
+    message: impl Into<String>,
+) -> DependencyPackDiagnostic {
+    DependencyPackDiagnostic::recorded_reads(dependency_error_fields(code, path, message))
+}
+
+fn dependency_error_fields(
+    code: &str,
+    path: Option<&Path>,
+    message: impl Into<String>,
+) -> DependencyPackDiagnosticFields {
+    DependencyPackDiagnosticFields {
         severity: DependencyPackDiagnosticSeverity::Error,
         code: code.to_owned(),
         dependency_id: None,
@@ -759,5 +883,83 @@ mod tests {
             });
         });
         assert_eq!(reads.keys.len(), 1);
+    }
+
+    #[test]
+    fn dedup_external_discovery_reads_preserves_first_seen_order_across_all_variants() {
+        use super::dedup_external_discovery_reads;
+        use crate::analyzer::semantic::ids::StableDigest;
+        use crate::analyzer::semantic_model::{
+            ExternalObservation, ExternalVerifier, PathObservationOp, UnverifiableDiscoveryRead,
+        };
+        use std::sync::Arc;
+
+        struct AlwaysMatch;
+        impl ExternalObservation for AlwaysMatch {
+            fn still_matches(&self) -> bool {
+                true
+            }
+        }
+
+        // Discovery keys need absolute paths; `/a.go` has no drive on Windows.
+        let root = std::env::temp_dir();
+        let file_a = ExternalDiscoveryRead::file(&root.join("a.go"), b"package a");
+        let file_b = ExternalDiscoveryRead::file(&root.join("b.go"), b"package b");
+        let absent = ExternalDiscoveryRead::AbsentFile {
+            absolute_path: root.join("missing"),
+        };
+        let path_obs = ExternalDiscoveryRead::PathObservation {
+            absolute_path: root.join("dir"),
+            op: PathObservationOp::ListNames,
+            digest: StableDigest::sha256(b"entries"),
+        };
+        let observed = ExternalDiscoveryRead::Observed {
+            identity: StableDigest::sha256(b"obs"),
+            verifier: ExternalVerifier(Arc::new(AlwaysMatch)),
+        };
+        let over_budget = ExternalDiscoveryRead::OverBudgetFile {
+            absolute_path: root.join("huge"),
+            size: 999,
+        };
+        let env = ExternalDiscoveryRead::Environment {
+            name: "GOOS".into(),
+            value: Some("linux".into()),
+            working_directory: None,
+        };
+        let unverifiable =
+            ExternalDiscoveryRead::Unverifiable(UnverifiableDiscoveryRead::ExternalCacheWalk);
+
+        let mut keys = vec![
+            file_a.clone(),
+            absent.clone(),
+            file_a.clone(),
+            path_obs.clone(),
+            observed.clone(),
+            over_budget.clone(),
+            env.clone(),
+            unverifiable.clone(),
+            file_b.clone(),
+            absent.clone(),
+            path_obs.clone(),
+            observed.clone(),
+            over_budget.clone(),
+            env.clone(),
+            unverifiable.clone(),
+            file_b.clone(),
+        ];
+        dedup_external_discovery_reads(&mut keys);
+        assert_eq!(
+            keys,
+            vec![
+                file_a,
+                absent,
+                path_obs,
+                observed,
+                over_budget,
+                env,
+                unverifiable,
+                file_b,
+            ]
+        );
     }
 }

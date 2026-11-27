@@ -8,8 +8,14 @@
 //! because the cache GC in `cache_gc` deletes blobs and cannot call the store;
 //! every other caller is in the store crate.
 
-use crate::gitblob::ParseVariant;
-use rusqlite::{Transaction, params};
+use crate::gitblob::{BlobKey, ParseVariant};
+use rusqlite::{Connection, Transaction, params};
+
+macro_rules! blob_file_version_key {
+    () => {
+        "fv.blob_oid = ?1 AND fv.lang = ?2 AND fv.generation = ?3 AND fv.input_kind = 'source'"
+    };
+}
 
 /// The blob row `blobs` is the variant the file version aliased `fv` selects:
 /// its C# compilation decision when it has one, otherwise the empty variant.
@@ -52,8 +58,9 @@ macro_rules! definition_inventory_blob_ready {
 pub const DEFINITION_INVENTORY_PROMOTE_BLOB_SQL: &str = concat!(
     "UPDATE main.workspace_file_versions AS fv
  SET definition_inventory_state = 'known'
- WHERE fv.blob_oid = ?1 AND fv.lang = ?2 AND fv.generation = ?3 AND fv.input_kind = 'source'
- AND fv.definition_inventory_state = 'blob_pending' AND ",
+ WHERE ",
+    blob_file_version_key!(),
+    " AND fv.definition_inventory_state = 'blob_pending' AND ",
     definition_inventory_blob_ready!()
 );
 
@@ -62,8 +69,9 @@ pub const DEFINITION_INVENTORY_PROMOTE_BLOB_SQL: &str = concat!(
 pub const DEFINITION_INVENTORY_DEMOTE_BLOB_SQL: &str = concat!(
     "UPDATE main.workspace_file_versions AS fv
  SET definition_inventory_state = 'blob_pending'
- WHERE fv.blob_oid = ?1 AND fv.lang = ?2 AND fv.generation = ?3 AND fv.input_kind = 'source'
- AND fv.definition_inventory_state = 'known' AND NOT ",
+ WHERE ",
+    blob_file_version_key!(),
+    " AND fv.definition_inventory_state = 'known' AND NOT ",
     definition_inventory_blob_ready!()
 );
 
@@ -80,12 +88,78 @@ pub const DEFINITION_INVENTORY_DEMOTE_BLOB_SQL: &str = concat!(
 /// the others still mount a blob that was not touched. `?4` is the deleted
 /// blob's `parse_variant`, matched against the same selected-variant
 /// expression the readiness predicate uses.
-pub const DEFINITION_INVENTORY_WITHDRAW_NAMES_SQL: &str = "UPDATE main.workspace_file_versions AS fv
+pub const DEFINITION_INVENTORY_WITHDRAW_NAMES_SQL: &str = concat!(
+    "UPDATE main.workspace_file_versions AS fv
  SET definition_inventory_state = 'names_withdrawn'
- WHERE fv.blob_oid = ?1 AND fv.lang = ?2 AND fv.generation = ?3 AND fv.input_kind = 'source'
- AND fv.definition_inventory_state IS NOT NULL AND fv.definition_inventory_state <> 'names_withdrawn'
+ WHERE ",
+    blob_file_version_key!(),
+    " AND fv.definition_inventory_state IS NOT NULL AND fv.definition_inventory_state <> 'names_withdrawn'
  AND COALESCE((SELECT decisions.decision_digest FROM main.csharp_file_version_decisions AS decisions
-   WHERE decisions.file_version_id = fv.file_version_id), x'') = ?4";
+   WHERE decisions.file_version_id = fv.file_version_id), x'') = ?4"
+);
+
+/// Definition name rows a blob cascade deletes and file versions it probes.
+/// Count versions before the state and parse-variant filters. For C#,
+/// conservatively count all three active-deletion probes: the candidate
+/// lookup, the DELETE predicate, and the inventory withdrawal. The selected
+/// set trigger walks both revision ranges on an inventory state update.
+/// Count from the lower bound because the upper bound can be a filter.
+#[doc(hidden)]
+pub fn definition_inventory_withdrawal_rows(
+    conn: &Connection,
+    key: &BlobKey,
+    generation: i64,
+    blob_id: i64,
+    row_budget: usize,
+) -> rusqlite::Result<usize> {
+    const BASE_ROWS: &str = concat!(
+        "SELECT (SELECT count(*) FROM (
+                  SELECT 1 FROM workspace_file_definition_name_rows WHERE blob_id = ?4 LIMIT ?5))
+              + (CASE ?2 WHEN 'csharp' THEN 3 ELSE 1 END)
+                * (SELECT count(*) FROM (SELECT 1 FROM main.workspace_file_versions AS fv WHERE ",
+        blob_file_version_key!(),
+        " LIMIT ?5))"
+    );
+    let oid = key.oid.to_string();
+    let mut rows: usize = conn.prepare_cached(BASE_ROWS)?.query_row(
+        (&oid, &key.lang, generation, blob_id, row_budget + 1),
+        |row| row.get(0),
+    )?;
+    if rows > row_budget {
+        return Ok(rows);
+    }
+
+    const WITHDRAWN_VERSIONS: &str = concat!(
+        "SELECT fv.workspace_id, fv.valid_from FROM main.workspace_file_versions AS fv WHERE ",
+        blob_file_version_key!(),
+        " AND fv.definition_inventory_state IS NOT NULL
+          AND fv.definition_inventory_state <> 'names_withdrawn'
+          AND COALESCE((SELECT decisions.decision_digest FROM main.csharp_file_version_decisions AS decisions
+                       WHERE decisions.file_version_id = fv.file_version_id), x'') = ?4"
+    );
+    let mut versions = conn.prepare_cached(WITHDRAWN_VERSIONS)?;
+    let mut versions = versions.query((&oid, &key.lang, generation, key.variant))?;
+    let mut revisions = conn.prepare_cached(
+        "SELECT count(*) FROM (
+           SELECT 1 FROM main.workspace_selected_set_completeness
+           WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3 AND revision >= ?4
+           LIMIT ?5)",
+    )?;
+    while let Some(version) = versions.next()? {
+        let workspace: String = version.get(0)?;
+        let valid_from: i64 = version.get(1)?;
+        let limit = (row_budget - rows) / 2 + 1;
+        let count: usize = revisions.query_row(
+            (workspace, &key.lang, generation, valid_from, limit),
+            |row| row.get(0),
+        )?;
+        rows += 2 * count;
+        if rows > row_budget {
+            break;
+        }
+    }
+    Ok(rows)
+}
 
 /// Writer 3: call it in the transaction that deletes a blob row, for each
 /// generation the delete removed and with the deleted row's parse variant,

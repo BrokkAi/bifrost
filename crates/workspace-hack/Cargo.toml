@@ -24,6 +24,7 @@ allocator-api2 = { version = "0.2" }
 bit-set = { version = "0.8" }
 bit-vec = { version = "0.8" }
 bitflags = { version = "2", default-features = false, features = ["serde"] }
+cap-std = { version = "4" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 either = { version = "1", default-features = false, features = ["use_std"] }
 foldhash = { version = "0.2" }
@@ -40,7 +41,6 @@ quote = { version = "1", default-features = false, features = ["proc-macro"] }
 regex = { version = "1" }
 regex-automata = { version = "0.4", default-features = false, features = ["dfa", "hybrid", "meta", "nfa", "perf", "std", "unicode"] }
 regex-syntax = { version = "0.8" }
-rusqlite = { version = "0.40", default-features = false, features = ["backup", "bundled", "cache", "fallible_uint", "functions", "hooks", "limits", "trace"] }
 schemars = { version = "1", features = ["chrono04"] }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
 serde_core = { version = "1", features = ["alloc", "rc"] }
@@ -65,21 +65,13 @@ syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-trai
 
 [target.x86_64-unknown-linux-gnu.dependencies]
 bitflags = { version = "2", default-features = false, features = ["std"] }
-linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "ioctl", "no_std", "prctl"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 rustix = { version = "1", features = ["fs", "process", "stdio", "termios", "time"] }
-
-[target.x86_64-unknown-linux-gnu.build-dependencies]
-cc = { version = "1", default-features = false, features = ["parallel"] }
 
 [target.aarch64-unknown-linux-gnu.dependencies]
 bitflags = { version = "2", default-features = false, features = ["std"] }
-linux-raw-sys = { version = "0.12", default-features = false, features = ["auxvec", "elf", "errno", "general", "ioctl", "no_std", "prctl"] }
 mio = { version = "1", features = ["net", "os-ext"] }
 rustix = { version = "1", features = ["fs", "process", "stdio", "termios", "time"] }
-
-[target.aarch64-unknown-linux-gnu.build-dependencies]
-cc = { version = "1", default-features = false, features = ["parallel"] }
 
 [target.x86_64-apple-darwin.dependencies]
 bitflags = { version = "2", default-features = false, features = ["std"] }
@@ -88,7 +80,6 @@ libc = { version = "0.2", features = ["extra_traits"] }
 rustix = { version = "1", features = ["fs", "process", "stdio", "termios", "time"] }
 
 [target.x86_64-apple-darwin.build-dependencies]
-cc = { version = "1", default-features = false, features = ["parallel"] }
 libc = { version = "0.2" }
 
 [target.aarch64-apple-darwin.dependencies]
@@ -98,7 +89,6 @@ libc = { version = "0.2", features = ["extra_traits"] }
 rustix = { version = "1", features = ["fs", "process", "stdio", "termios", "time"] }
 
 [target.aarch64-apple-darwin.build-dependencies]
-cc = { version = "1", default-features = false, features = ["parallel"] }
 libc = { version = "0.2" }
 
 [target.x86_64-pc-windows-msvc.dependencies]
@@ -106,7 +96,6 @@ windows-sys-4db8c43aad08e7ae = { package = "windows-sys", version = "0.60", feat
 windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
 [target.x86_64-pc-windows-msvc.build-dependencies]
-cc = { version = "1", default-features = false, features = ["parallel"] }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std"] }
 
 [target.aarch64-pc-windows-msvc.dependencies]
@@ -114,11 +103,10 @@ windows-sys-4db8c43aad08e7ae = { package = "windows-sys", version = "0.60", feat
 windows-sys-d4189bed749088b6 = { package = "windows-sys", version = "0.61", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Kernel", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
 [target.aarch64-pc-windows-msvc.build-dependencies]
-cc = { version = "1", default-features = false, features = ["parallel"] }
 getrandom-9fbad63c4bcf4a8f = { package = "getrandom", version = "0.4", default-features = false, features = ["std"] }
 
 ### END HAKARI SECTION
 
 # Generated cargo-machete exemptions; run node scripts/public/workspace-hack.mjs.
 [package.metadata.cargo-machete]
-ignored = ["aho-corasick","allocator-api2","bit-set","bit-vec","bitflags","cc","chrono","either","errno","foldhash","getrandom-468e82937335b1c9","getrandom-9fbad63c4bcf4a8f","hashbrown","idna","indexmap","libc","linux-raw-sys","lzma-rust2","memchr","mio","num-traits","percent-encoding","proc-macro2","quote","regex","regex-automata","regex-syntax","rusqlite","rustix","schemars","serde","serde_core","serde_json","simd-adler32","smallvec","syn-7b89eefb6aaa9bf3","syn-f595c2ba2a3f28df","toml_edit","tracing","url","windows-sys-4db8c43aad08e7ae","windows-sys-d4189bed749088b6"]
+ignored = ["aho-corasick","allocator-api2","bit-set","bit-vec","bitflags","cap-std","chrono","either","errno","foldhash","getrandom-468e82937335b1c9","getrandom-9fbad63c4bcf4a8f","hashbrown","idna","indexmap","libc","lzma-rust2","memchr","mio","num-traits","percent-encoding","proc-macro2","quote","regex","regex-automata","regex-syntax","rustix","schemars","serde","serde_core","serde_json","simd-adler32","smallvec","syn-7b89eefb6aaa9bf3","syn-f595c2ba2a3f28df","toml_edit","tracing","url","windows-sys-4db8c43aad08e7ae","windows-sys-d4189bed749088b6"]

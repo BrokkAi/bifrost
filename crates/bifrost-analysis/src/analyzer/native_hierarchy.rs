@@ -1,6 +1,5 @@
 //! Shared conversion of native parent evidence to public hierarchy answers.
-use crate::analyzer::resolution::{ClassifiedSupertypeKind, ResolutionCompletion};
-use crate::analyzer::store::Result;
+use crate::analyzer::resolution::ClassifiedSupertypeKind;
 use crate::analyzer::store::resolution_operation::direct_supertypes::DirectSupertypeAnswer;
 use crate::analyzer::store::resolution_operation::*;
 use brokk_bifrost_core::analyzer::capabilities::{
@@ -10,6 +9,8 @@ use brokk_bifrost_core::analyzer::model::CodeUnit;
 use brokk_bifrost_core::analyzer::structural::resolution::MemberFamilyReason;
 use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
 use brokk_bifrost_core::cancellation::CancellationToken;
+use brokk_bifrost_store_api::error::Result;
+use brokk_bifrost_store_api::resolution::ResolutionCompletion;
 use std::collections::HashMap;
 
 /// Language rules for external roots and unread member inventories.

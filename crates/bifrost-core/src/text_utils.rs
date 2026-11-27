@@ -59,17 +59,61 @@ pub fn line_column_for_offset(
     line_starts: &[usize],
     offset: usize,
 ) -> (usize, usize) {
-    let bounded = offset.min(content.len());
-    let mut boundary = bounded;
-    while boundary > 0 && !content.is_char_boundary(boundary) {
-        boundary -= 1;
+    LineColumnCursor::new(content, line_starts).position(offset)
+}
+
+/// Convert nondecreasing byte offsets without recounting a line's prefix.
+/// Each affected line is traversed only up to its last requested character.
+/// Like `line_column_for_offset`, offsets clamp to EOF and snap to UTF-8
+/// boundaries. The source and its canonical line index are borrowed.
+pub struct LineColumnCursor<'a> {
+    content: &'a str,
+    line_starts: &'a [usize],
+    boundary: usize,
+    line_index: usize,
+    column: usize,
+    #[cfg(test)]
+    inspected_bytes: usize,
+}
+
+impl<'a> LineColumnCursor<'a> {
+    pub fn new(content: &'a str, line_starts: &'a [usize]) -> Self {
+        Self {
+            content,
+            line_starts,
+            boundary: 0,
+            line_index: 0,
+            column: 1,
+            #[cfg(test)]
+            inspected_bytes: 0,
+        }
     }
-    let line_index = find_line_index_for_offset(line_starts, boundary);
-    let line_start = line_starts.get(line_index).copied().unwrap_or(0);
-    let column = content
-        .get(line_start..boundary)
-        .map_or(1, |prefix| prefix.chars().count() + 1);
-    (line_index + 1, column)
+
+    pub fn position(&mut self, offset: usize) -> (usize, usize) {
+        let mut boundary = offset.min(self.content.len());
+        while boundary > 0 && !self.content.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        debug_assert!(
+            boundary >= self.boundary,
+            "column cursor offsets must be ordered"
+        );
+        let line_index = find_line_index_for_offset(self.line_starts, boundary);
+        if line_index != self.line_index {
+            self.boundary = self.line_starts.get(line_index).copied().unwrap_or(0);
+            self.column = 1;
+            self.line_index = line_index;
+        }
+        self.column = self.content.get(self.boundary..boundary).map_or(1, |part| {
+            #[cfg(test)]
+            {
+                self.inspected_bytes += part.len();
+            }
+            self.column + part.chars().count()
+        });
+        self.boundary = boundary;
+        (line_index + 1, self.column)
+    }
 }
 
 /// Extract the alphanumeric/underscore identifier surrounding `offset` in
@@ -420,6 +464,20 @@ mod tests {
     use brokk_bifrost_test_macros::hardwon;
 
     #[test]
+    #[hardwon("#14199: distinct diagnostic sites repeatedly counted the same long-line prefix")]
+    fn ordered_columns_count_a_long_unicode_line_once() {
+        let source = "a\u{e9}\u{1f600}".repeat(4096);
+        let starts = compute_line_starts(&source);
+        let mut cursor = super::LineColumnCursor::new(&source, &starts);
+        for (column, (offset, _)) in source.char_indices().enumerate() {
+            assert_eq!(cursor.position(offset), (1, column + 1));
+            assert_eq!(cursor.position(offset), (1, column + 1));
+        }
+        assert_eq!(cursor.position(source.len() + 1), (1, 3 * 4096 + 1));
+        assert_eq!(cursor.inspected_bytes, source.len());
+    }
+
+    #[test]
     #[hardwon(
         "cb3037430087: retrying a rejected UTF-8 word candidate advanced into the code point"
     )]
@@ -725,6 +783,7 @@ mod text_utils_properties {
         fn line_lookups_agree_with_the_line_table(content in content()) {
             let starts = compute_line_starts(&content);
 
+            let mut cursor = super::LineColumnCursor::new(&content, &starts);
             for offset in char_boundaries(&content) {
                 let index = find_line_index_for_offset(&starts, offset);
                 prop_assert!(
@@ -743,6 +802,7 @@ mod text_utils_properties {
                 }
 
                 let (line, column) = line_column_for_offset(&content, &starts, offset);
+                prop_assert_eq!(cursor.position(offset), (line, column));
                 prop_assert_eq!(
                     line,
                     index + 1,

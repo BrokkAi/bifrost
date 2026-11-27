@@ -8,6 +8,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use super::registry::PolicyRegistryLimits;
+use brokk_bifrost_core::execution_memory_budget::{
+    DEFAULT_POLICY_EXECUTION_MEMORY_LIMIT_BYTES, DEFAULT_REQUEST_EXECUTION_MEMORY_LIMIT_BYTES,
+    configured_limits,
+};
 use brokk_bifrost_flow::dataflow::SolverBudgetDimension;
 use brokk_bifrost_rql::structural::{
     CodeQueryExecutionLimits, CodeQuerySemanticLimits, CodeQuerySemanticRowLimits,
@@ -270,6 +274,7 @@ impl Default for PolicyBudget {
                 max_call_scanned_source_bytes: CodeQueryExecutionLimits::default()
                     .max_call_scanned_source_bytes,
                 max_pipeline_rows: MAX_PIPELINE_ROWS,
+                max_pipeline_bytes: DEFAULT_POLICY_EXECUTION_MEMORY_LIMIT_BYTES,
                 semantic: CodeQuerySemanticLimits::default(),
                 typestate: CodeQueryTypestateLimits::default(),
                 value_flow: Default::default(),
@@ -306,6 +311,11 @@ impl Default for PolicyBudget {
 impl PolicyBudget {
     pub fn builder() -> PolicyBudgetBuilder {
         PolicyBudgetBuilder::default()
+    }
+
+    /// Fixed tracked execution memory allowance for one policy.
+    pub const fn max_pipeline_bytes(&self) -> usize {
+        self.query.max_pipeline_bytes
     }
 
     /// The query limits one policy query runs under, with this budget's row
@@ -553,6 +563,7 @@ impl PolicyBudget {
 #[derive(Debug, Clone, Copy)]
 pub struct PolicyBatchBudget {
     max_policies: usize,
+    max_request_execution_bytes: usize,
     max_retained_report_bytes: usize,
     max_serialized_report_bytes: usize,
     per_policy: PolicyBudget,
@@ -562,6 +573,7 @@ impl Default for PolicyBatchBudget {
     fn default() -> Self {
         Self {
             max_policies: MAX_POLICIES_PER_BATCH,
+            max_request_execution_bytes: DEFAULT_REQUEST_EXECUTION_MEMORY_LIMIT_BYTES,
             max_retained_report_bytes: MAX_RETAINED_REPORT_BYTES_PER_BATCH,
             max_serialized_report_bytes: MAX_SERIALIZED_REPORT_BYTES_PER_BATCH,
             per_policy: PolicyBudget::default(),
@@ -570,6 +582,18 @@ impl Default for PolicyBatchBudget {
 }
 
 impl PolicyBatchBudget {
+    pub fn from_process_defaults() -> Self {
+        let limits = configured_limits();
+        let mut budget = Self::default();
+        budget.per_policy.query.max_pipeline_bytes = limits.policy_limit_bytes;
+        budget.max_request_execution_bytes = limits.request_limit_bytes;
+        budget
+    }
+
+    pub const fn max_request_execution_bytes(&self) -> usize {
+        self.max_request_execution_bytes
+    }
+
     pub fn builder() -> PolicyBatchBudgetBuilder {
         PolicyBatchBudgetBuilder::default()
     }
@@ -590,6 +614,7 @@ impl PolicyBatchBudget {
         let mut caps = BTreeMap::new();
         grant_caps!(caps, "batch.", self, PolicyBatchBudget {
             max_policies,
+            max_request_execution_bytes,
             max_retained_report_bytes,
             max_serialized_report_bytes,
         }; per_policy);
@@ -627,6 +652,7 @@ impl PolicyBatchBudget {
             max_call_scanned_files,
             max_call_scanned_source_bytes,
             max_pipeline_rows,
+            max_pipeline_bytes,
         }; semantic, typestate, value_flow, taint);
         grant_caps!(caps, "semantic.", query.semantic, CodeQuerySemanticLimits {
             max_materialized_files,
@@ -860,6 +886,11 @@ macro_rules! policy_budget_setter {
 }
 
 impl PolicyBudgetBuilder {
+    pub fn with_max_pipeline_bytes(mut self, value: usize) -> Self {
+        self.budget.query.max_pipeline_bytes = value;
+        self
+    }
+
     /// Supply explicit query limits. The scan-file and scan-byte caps are
     /// honored as supplied, including fields filled by Rust struct defaults;
     /// only budgets without this override receive census-sized scan grants.
@@ -1073,6 +1104,11 @@ macro_rules! batch_budget_setter {
 }
 
 impl PolicyBatchBudgetBuilder {
+    pub fn with_max_request_execution_bytes(mut self, value: usize) -> Self {
+        self.budget.max_request_execution_bytes = value;
+        self
+    }
+
     batch_budget_setter!(
         with_max_policies,
         max_policies,

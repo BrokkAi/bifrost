@@ -16,7 +16,6 @@ use super::occurrences::OccurrenceRole;
 use super::resolution::EnvironmentAxis;
 use super::routes::{IdentityAxis, RouteHopKind};
 use crate::analyzer::content_identity::WorkspaceContentIdentity;
-use crate::analyzer::store::StoreError;
 use crate::analyzer::tree_sitter_analyzer::{
     LanguageAdapter, PreparedSourceFailure, PreparedSyntaxLimitedOutcome, PreparedSyntaxTree,
     StructuralSnapshotKey, TreeSitterAnalyzer,
@@ -27,9 +26,10 @@ use crate::cancellation::CancellationToken;
 use brokk_bifrost_core::retention_budget::{
     AllocationCharge, BudgetRegion, RetentionBudget, SharedAllocation,
 };
+use brokk_bifrost_store_api::error::StoreError;
 use rayon::prelude::*;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
@@ -101,6 +101,12 @@ pub trait StructuralFactProvider: Send + Sync {
     /// Every analyzed file of this provider's language, unsorted; callers
     /// order for determinism.
     fn structural_files(&self) -> Vec<ProjectFile>;
+
+    /// Whether this provider claimed a file whose extension is unregistered.
+    /// Selected seeds use this in addition to extension-based routing.
+    fn structural_claims_file(&self, _file: &ProjectFile) -> bool {
+        false
+    }
 
     /// Measure `files` without hydrating any source or acquiring any fact.
     ///
@@ -325,6 +331,16 @@ pub trait StructuralFactProvider: Send + Sync {
         false
     }
 
+    /// Observe strict selected-file seed-domain coverage for `selected_files`
+    /// at this provider's authority, returning any typed incompleteness gaps
+    /// for refused or unindexed-overlay files in the selection.
+    fn structural_selected_seed_domain_proof(
+        &self,
+        _selected_files: &[ProjectFile],
+    ) -> StructuralSeedDomainProof {
+        StructuralSeedDomainProof::default()
+    }
+
     /// The selected file input used by a narrowed posting-index read, even
     /// when a negative posting answer avoids hydrating that file's facts.
     /// A provider unable to name it makes that consumer refuse reuse.
@@ -337,6 +353,22 @@ pub trait StructuralFactProvider: Send + Sync {
     fn snapshot_structural_index_cache(&self) -> Option<&StructuralFactSnapshotCache> {
         None
     }
+}
+
+/// Strict selected-file seed-domain observation for one provider invocation,
+/// shared by posting-index and scan execution.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StructuralSeedDomainProof {
+    /// Typed incompleteness gaps covering refused files in the requested
+    /// selected seed domain.
+    pub gaps: Vec<crate::analyzer::QueryReadIncomplete>,
+    /// Selected files whose absence is already accounted for by a gap in
+    /// `gaps` (such as a recorded source-admission refusal) and that have no
+    /// indexed structural facts to scan.
+    pub excluded_selected_files: Vec<ProjectFile>,
+    /// Whether the selected domain contains an unindexed overlay whose live
+    /// buffer must be scanned rather than answered from a warmed posting index.
+    pub requires_scan: bool,
 }
 
 /// Where one structural-facts lookup was satisfied. This distinguishes the
@@ -802,7 +834,7 @@ impl<A: LanguageAdapter> TreeSitterAnalyzer<A> {
             };
 
             match read {
-                Some(crate::analyzer::store::StructuralFactRowsRead::Ready(rows)) => {
+                Some(brokk_bifrost_store_api::structural_vocabulary::StructuralFactRowsRead::Ready(rows)) => {
                     let facts = match FileFacts::from_persisted_rows(source.to_owned(), rows) {
                         Ok(facts) => {
                             Arc::new(facts.with_parse_identity(self.adapter().language(), variant))
@@ -817,13 +849,13 @@ impl<A: LanguageAdapter> TreeSitterAnalyzer<A> {
                     self.structural_cache().record_hydration();
                     return Ok((facts, StructuralFactsCacheOutcome::PersistedHydration));
                 }
-                Some(crate::analyzer::store::StructuralFactRowsRead::Exceeded { .. }) => {
+                Some(brokk_bifrost_store_api::structural_vocabulary::StructuralFactRowsRead::Exceeded { .. }) => {
                     unreachable!("unbounded canonical structural facts load exceeded")
                 }
-                Some(crate::analyzer::store::StructuralFactRowsRead::Cancelled) => {
+                Some(brokk_bifrost_store_api::structural_vocabulary::StructuralFactRowsRead::Cancelled) => {
                     return Err((None, StructuralFactsCacheOutcome::Unavailable));
                 }
-                Some(crate::analyzer::store::StructuralFactRowsRead::Unavailable) | None => {}
+                Some(brokk_bifrost_store_api::structural_vocabulary::StructuralFactRowsRead::Unavailable) | None => {}
             }
 
             if let Some(state) = self.cached_canonical_source_state(file, source) {
@@ -864,11 +896,11 @@ impl<A: LanguageAdapter> TreeSitterAnalyzer<A> {
                     usize::MAX,
                     None,
                 ) {
-                    Ok(crate::analyzer::store::StructuralFactRowsRead::Ready(rows)) => Some(rows),
-                    Ok(crate::analyzer::store::StructuralFactRowsRead::Unavailable) => None,
+                    Ok(brokk_bifrost_store_api::structural_vocabulary::StructuralFactRowsRead::Ready(rows)) => Some(rows),
+                    Ok(brokk_bifrost_store_api::structural_vocabulary::StructuralFactRowsRead::Unavailable) => None,
                     Ok(
-                        crate::analyzer::store::StructuralFactRowsRead::Exceeded { .. }
-                        | crate::analyzer::store::StructuralFactRowsRead::Cancelled,
+                        brokk_bifrost_store_api::structural_vocabulary::StructuralFactRowsRead::Exceeded { .. }
+                        | brokk_bifrost_store_api::structural_vocabulary::StructuralFactRowsRead::Cancelled,
                     ) => unreachable!("an unbounded, uncancellable read cannot stop early"),
                     Err(error) => {
                         self.record_store_error(
@@ -958,6 +990,123 @@ impl<A: LanguageAdapter> TreeSitterAnalyzer<A> {
     fn owns_structural_file(&self, file: &ProjectFile) -> bool {
         self.adapter_owns_file(file, &self.live_path_snapshot())
     }
+
+    fn overlay_file_matches_indexed_oid(&self, file: &ProjectFile) -> bool {
+        let snapshot = self.live_path_snapshot();
+        self.project().read_source(file).ok().is_some_and(|source| {
+            git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes())
+                .ok()
+                .is_some_and(|oid| snapshot.validated_oid_for_path(file) == Some(oid))
+        })
+    }
+
+    fn observe_selected_structural_seed_domain(
+        &self,
+        files: &[ProjectFile],
+    ) -> StructuralSeedDomainProof {
+        let mut proof = StructuralSeedDomainProof::default();
+        if files.is_empty() {
+            return proof;
+        }
+        let overlays = self.project().overlay_content();
+        let all_indexed_without_overlays =
+            overlays.is_none() && self.workspace_package_inventory_complete();
+        let mut refusals_loaded: Option<
+            Result<Vec<crate::analyzer::tree_sitter_analyzer::SourceAdmissionRefusalRow>, ()>,
+        > = None;
+        // Classify each selected overlay once (reading and hashing its buffer
+        // is not free). An overlay whose buffer differs from the indexed blob
+        // is scanned; one that matches joins the batched analyzed check below
+        // and is scanned only if that blob is not analyzed.
+        let selected_overlays = files
+            .iter()
+            .filter(|file| {
+                overlays.as_ref().is_some_and(|overlays| {
+                    overlays.entries().iter().any(|(path, _)| path == *file)
+                })
+            })
+            .map(|file| (file, self.overlay_file_matches_indexed_oid(file)))
+            .collect::<HashMap<_, _>>();
+        // One parsed-blob query for every selected file that is not a changed
+        // overlay, recording the same read keys as per-file `is_analyzed`.
+        let candidates = files
+            .iter()
+            .filter(|file| selected_overlays.get(file) != Some(&false))
+            .cloned()
+            .collect::<Vec<_>>();
+        let analyzed = crate::analyzer::CodeUnitIndex::retain_analyzed(self, &candidates)
+            .into_iter()
+            .collect::<HashSet<_>>();
+        let scanned_overlays = selected_overlays
+            .into_iter()
+            .filter(|(file, matches_oid)| !matches_oid || !analyzed.contains(*file))
+            .map(|(file, _)| file)
+            .collect::<HashSet<_>>();
+        for file in files {
+            if scanned_overlays.contains(file) {
+                // An unindexed overlay has live buffer content that must be
+                // scanned rather than answered from a stale warmed posting
+                // index. The scan extracts facts from the live buffer and
+                // records its content-keyed ReadKey::File{blob: overlay_oid};
+                // if the buffer itself cannot be read or parsed, the scan path
+                // emits a typed omission gap and marks execution dependence.
+                proof.requires_scan = true;
+                continue;
+            }
+            if analyzed.contains(file) || all_indexed_without_overlays {
+                continue;
+            }
+            let refusals = refusals_loaded.get_or_insert_with(|| {
+                match self.selected_source_admission_refusals() {
+                    Ok(rows) => Ok(rows),
+                    Err(error) => {
+                        self.record_store_error(error.clone());
+                        let gap = crate::analyzer::QueryReadIncomplete::StoreFailure(error);
+                        self.record_query_incomplete(gap.clone());
+                        proof.gaps.push(gap);
+                        Err(())
+                    }
+                }
+            });
+            if let Ok(rows) = refusals
+                && let Some(row) = rows.iter().find(|row| &row.file == file)
+            {
+                let gap = query_incomplete_for_refusal_row(row);
+                self.record_query_incomplete(gap.clone());
+                proof.gaps.push(gap);
+                proof.excluded_selected_files.push(file.clone());
+            }
+        }
+        proof
+    }
+}
+
+fn query_incomplete_for_refusal_row(
+    row: &crate::analyzer::tree_sitter_analyzer::SourceAdmissionRefusalRow,
+) -> crate::analyzer::QueryReadIncomplete {
+    let code = serde_json::from_str::<serde_json::Value>(&row.reason)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("code")
+                .and_then(|code| code.as_str())
+                .map(str::to_owned)
+        });
+    match code.as_deref() {
+        Some("binary" | "structural_line") => {
+            crate::analyzer::QueryReadIncomplete::StructureUnavailable(row.file.clone())
+        }
+        Some("budget") => crate::analyzer::QueryReadIncomplete::SemanticEvidenceGap(
+            format!(
+                "fixed source admission limit for {:?}: {}",
+                row.file, row.reason
+            )
+            .into_boxed_str(),
+        ),
+        _ => crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+            format!("{:?}: {}", row.file, row.reason).into_boxed_str(),
+        ),
+    }
 }
 
 impl<A: LanguageAdapter> StructuralFactProvider for TreeSitterAnalyzer<A> {
@@ -975,6 +1124,12 @@ impl<A: LanguageAdapter> StructuralFactProvider for TreeSitterAnalyzer<A> {
 
     fn structural_files(&self) -> Vec<ProjectFile> {
         self.all_files()
+    }
+
+    fn structural_claims_file(&self, file: &ProjectFile) -> bool {
+        self.adapter().claims_included_files()
+            && file.has_unclaimed_extension()
+            && self.owns_structural_file(file)
     }
 
     /// Measure the files from their own on-disk lengths, and the workspace
@@ -1286,18 +1441,18 @@ impl<A: LanguageAdapter> StructuralFactProvider for TreeSitterAnalyzer<A> {
                     }
                 };
                 let rows = match read {
-                    crate::analyzer::store::StructuralFactRowsRead::Ready(rows) => rows,
-                    crate::analyzer::store::StructuralFactRowsRead::Exceeded {
+                    brokk_bifrost_store_api::structural_vocabulary::StructuralFactRowsRead::Ready(rows) => rows,
+                    brokk_bifrost_store_api::structural_vocabulary::StructuralFactRowsRead::Exceeded {
                         minimum_work_items,
                     } => {
                         return StructuralFactsLimitedOutcome::Exceeded {
                             minimum_fact_nodes: minimum_work_items,
                         };
                     }
-                    crate::analyzer::store::StructuralFactRowsRead::Cancelled => {
+                    brokk_bifrost_store_api::structural_vocabulary::StructuralFactRowsRead::Cancelled => {
                         return StructuralFactsLimitedOutcome::Cancelled;
                     }
-                    crate::analyzer::store::StructuralFactRowsRead::Unavailable => {
+                    brokk_bifrost_store_api::structural_vocabulary::StructuralFactRowsRead::Unavailable => {
                         if cancellation.is_some_and(CancellationToken::is_cancelled) {
                             return StructuralFactsLimitedOutcome::Cancelled;
                         }
@@ -1528,6 +1683,13 @@ impl<A: LanguageAdapter> StructuralFactProvider for TreeSitterAnalyzer<A> {
 
     fn structural_inventory_complete(&self) -> bool {
         self.indexed_source_inventory_complete()
+    }
+
+    fn structural_selected_seed_domain_proof(
+        &self,
+        selected_files: &[ProjectFile],
+    ) -> StructuralSeedDomainProof {
+        self.observe_selected_structural_seed_domain(selected_files)
     }
 
     fn structural_file_read_key(&self, file: &ProjectFile) -> Option<crate::analyzer::ReadKey> {

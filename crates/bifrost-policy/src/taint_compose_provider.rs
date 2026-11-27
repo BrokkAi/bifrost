@@ -36,7 +36,6 @@ use brokk_bifrost_analysis::analyzer::workspace_authority::{
 };
 use brokk_bifrost_core::retention_budget::SelfCharged;
 use brokk_bifrost_flow::composition::LocalTransferDiscovery;
-use brokk_bifrost_rust_analysis::analyzer::rust::semantic::canonical_returned_field_member;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -146,6 +145,10 @@ type ConditionalPartialFlows = Vec<(Option<TaintEdgeFunction>, Arc<ProcedurePart
 
 type ProcedureMemo<T, K = ExactProcedureIdentity> = RefCell<HashMap<K, AdmittedReplayEntry<T>>>;
 type ModeProcedureKey = (ExactProcedureIdentity, GuardProjectionMode);
+type SweepProcedureKey = (
+    ExactProcedureIdentity,
+    Option<brokk_bifrost_analysis::analyzer::semantic::StableDigest>,
+);
 type PayloadProcedureKey = (
     ExactProcedureIdentity,
     Option<brokk_bifrost_analysis::analyzer::semantic::StableDigest>,
@@ -168,11 +171,11 @@ pub(crate) struct ProviderInputBacking {
     pub(crate) call_storage_indexes: PayloadProcedureMemo<Arc<CallStorageRelationIndex>>,
     pub(crate) filtered_flows: PayloadProcedureMemo<Arc<ProcedurePartialFlows>>,
     /// Openness per procedure, decided once per compile.
-    pub(crate) openness_memo: ProcedureMemo<Openness, ModeProcedureKey>,
+    pub(crate) openness_memo: PayloadProcedureMemo<Openness>,
     /// The gap sweep of each procedure whose partial flows the search read.
     /// It runs at that read, before the openness decision needs it, so the
     /// procedure's refinement calls join its file's next dispatch batch.
-    pub(crate) sweeps: ProcedureMemo<ProcedureOpenness>,
+    pub(crate) sweeps: ProcedureMemo<ProcedureOpenness, SweepProcedureKey>,
     /// Query-local certificates emitted only by actual interior requests.
     pub(crate) value_obligation_accounting: RefCell<
         HashMap<ExactProcedureIdentity, Box<[brokk_bifrost_analysis::analyzer::semantic::GapKey]>>,
@@ -429,13 +432,13 @@ impl ProviderInputBacking {
         retained_procedure_memo(
             &self.openness_memo,
             heap,
-            |key, heap| retained_exact_procedure_key(&key.0, heap),
+            retained_payload_key,
             |openness, heap| openness.retained_heap(heap),
         );
         retained_procedure_memo(
             &self.sweeps,
             heap,
-            retained_exact_procedure_key,
+            |key, heap| retained_exact_procedure_key(&key.0, heap),
             |sweep, heap| heap.vec(&sweep.relevant_gaps),
         );
 
@@ -1909,6 +1912,7 @@ impl<'a> PolicyCompositionProvider<'a> {
         snapshot: &brokk_bifrost_analysis::analyzer::semantic::ValueFlowSnapshot,
         request: &mut SemanticRequest<'_>,
     ) -> Result<Arc<CallStorageRelationIndex>, TaintPolicyCompileError> {
+        let projection_id = self.projection_identity(procedure, request)?;
         let hits = Cell::new(0);
         let request = RefCell::new(request);
         let cached = read_shared(
@@ -1917,7 +1921,7 @@ impl<'a> PolicyCompositionProvider<'a> {
             &hits,
             (
                 procedure.exact_identity(),
-                snapshot.payload_projection().identity,
+                projection_id,
                 self.plan.value_flow().guard_projection_mode(),
             ),
             |f| f(request.borrow_mut().budget),
@@ -2253,20 +2257,32 @@ impl<'a> PolicyCompositionProvider<'a> {
             .clone()
     }
 
+    fn projection_identity(
+        &self,
+        handle: &ProcedureHandle,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<
+        Option<brokk_bifrost_analysis::analyzer::semantic::StableDigest>,
+        TaintPolicyCompileError,
+    > {
+        let projection = self
+            .discovery
+            .payload_projection_identity(handle, request)?;
+        self.discovery
+            .require_outcome(&projection, "projection identity")?;
+        Ok(projection.available_value().copied().flatten())
+    }
+
     fn payload_flow_key(
         &self,
         key: &DurableProcedureKey,
         request: &mut SemanticRequest<'_>,
     ) -> Result<PayloadProcedureKey, TaintPolicyCompileError> {
         let handle = self.procedure(key, request)?;
-        let projection = self
-            .discovery
-            .payload_projection_identity(&handle, request)?;
-        self.discovery
-            .require_outcome(&projection, "payload projection identity")?;
+        let projection_id = self.projection_identity(&handle, request)?;
         Ok((
             handle.exact_identity(),
-            projection.available_value().copied().flatten(),
+            projection_id,
             self.plan.value_flow().guard_projection_mode(),
         ))
     }
@@ -2403,8 +2419,21 @@ impl PolicyCompositionProvider<'_> {
         handle
             .validate_durable_locator(procedure)
             .map_err(TaintPolicyCompileError::CandidateLocatorRefusal)?;
-        let outcome = file_local_procedure_relations(&handle, &OracleCallContext::empty(), request)
-            .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string()))?;
+        let bypass =
+            brokk_bifrost_flow::composition::LocalTransferDiscovery::bypasses_stored_flows(
+                &self.discovery,
+                &handle,
+                request,
+            )?;
+        self.discovery
+            .require_outcome(&bypass, "stored interior projection")?;
+        let outcome = if bypass.available_value().copied().unwrap_or(false) {
+            self.discovery
+                .procedure_snapshot(&handle, &OracleCallContext::empty(), request)?
+        } else {
+            file_local_procedure_relations(&handle, &OracleCallContext::empty(), request)
+                .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string()))?
+        };
         let Some(snapshot) = outcome.available_value() else {
             self.interior_cost.record(interior_cpu_start);
             return Ok(vec![
@@ -3128,7 +3157,8 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
             .project()
             .read_source(&file)
             .ok()?;
-        canonical_returned_field_member(&source, procedure, declared)
+        language_support_for_hook(Language::Rust, "canonical_returned_field_member")?
+            .canonical_returned_field_member(&source, procedure, declared)
     }
 
     fn has_value_type_barriers(&self) -> bool {
@@ -3568,7 +3598,14 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
                     let handle = self.procedure(procedure, request)?;
                     let mut fixpoint_request =
                         request.staged_with_execution_budget(&self.execution_budget);
-                    let outcome = if projection_key.1.is_some() {
+                    let bypass = brokk_bifrost_flow::composition::LocalTransferDiscovery::bypasses_stored_flows(
+                        &self.discovery,
+                        &handle,
+                        &mut fixpoint_request,
+                    )?;
+                    self.discovery
+                        .require_outcome(&bypass, "barrier projection bypass")?;
+                    let outcome = if bypass.available_value().copied().unwrap_or(false) {
                         self.discovery.procedure_snapshot(
                             &handle,
                             &OracleCallContext::empty(),
@@ -3640,7 +3677,14 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
                 if projection_key.2 == GuardProjectionMode::PolicyProvedOnly {
                     let mut fixpoint_request =
                         request.staged_with_execution_budget(&self.execution_budget);
-                    let outcome = if projection_key.1.is_some() {
+                    let bypass = brokk_bifrost_flow::composition::LocalTransferDiscovery::bypasses_stored_flows(
+                        &self.discovery,
+                        &handle,
+                        &mut fixpoint_request,
+                    )?;
+                    self.discovery
+                        .require_outcome(&bypass, "policy-proved projection bypass")?;
+                    let outcome = if bypass.available_value().copied().unwrap_or(false) {
                         self.discovery.procedure_snapshot(
                             &handle,
                             &OracleCallContext::empty(),
@@ -3709,7 +3753,15 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
                 }
                 let mut fixpoint_request =
                     request.staged_with_execution_budget(&self.execution_budget);
-                let outcome = if projection_key.1.is_some() {
+                let bypass =
+                    brokk_bifrost_flow::composition::LocalTransferDiscovery::bypasses_stored_flows(
+                        &self.discovery,
+                        &handle,
+                        &mut fixpoint_request,
+                    )?;
+                self.discovery
+                    .require_outcome(&bypass, "conditional projection bypass")?;
+                let outcome = if bypass.available_value().copied().unwrap_or(false) {
                     self.discovery.procedure_snapshot(
                         &handle,
                         &OracleCallContext::empty(),
@@ -3871,8 +3923,21 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
                 .map(|flows| (Some(function.clone()), flows)),
             );
         }
-        let outcome = file_local_procedure_relations(&handle, &OracleCallContext::empty(), request)
-            .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string()))?;
+        let bypass =
+            brokk_bifrost_flow::composition::LocalTransferDiscovery::bypasses_stored_flows(
+                &self.discovery,
+                &handle,
+                request,
+            )?;
+        self.discovery
+            .require_outcome(&bypass, "conditional stored interior projection")?;
+        let outcome = if bypass.available_value().copied().unwrap_or(false) {
+            self.discovery
+                .procedure_snapshot(&handle, &OracleCallContext::empty(), request)?
+        } else {
+            file_local_procedure_relations(&handle, &OracleCallContext::empty(), request)
+                .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string()))?
+        };
         for (function, kills) in partitions.groups {
             let flows = if let Some(snapshot) = outcome.available_value() {
                 brokk_bifrost_flow::composition::interior_source_root_products(
@@ -4012,14 +4077,14 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
         procedure: &DurableProcedureKey,
         request: &mut SemanticRequest<'_>,
     ) -> Result<Openness, Self::Error> {
-        let identity = self.procedure(procedure, request)?.exact_identity();
+        let projection_key = self.payload_flow_key(procedure, request)?;
         let hits = Cell::new(0);
         let request = RefCell::new(request);
         let cached = read_shared(
             self.workspace.analyzer(),
             &self.inputs.openness_memo,
             &hits,
-            (identity, self.plan.value_flow().guard_projection_mode()),
+            projection_key,
             |f| f(request.borrow_mut().budget),
             || {
                 let mut request_ref = request.borrow_mut();
@@ -4483,13 +4548,17 @@ impl PolicyCompositionProvider<'_> {
         handle: &ProcedureHandle,
         request: &mut SemanticRequest<'_>,
     ) -> Result<ProcedureOpenness, TaintPolicyCompileError> {
+        let key = (
+            handle.exact_identity(),
+            self.projection_identity(handle, request)?,
+        );
         let hits = Cell::new(0);
         let request = RefCell::new(request);
         let cached = read_shared(
             self.workspace.analyzer(),
             &self.inputs.sweeps,
             &hits,
-            handle.exact_identity(),
+            key,
             |f| f(request.borrow_mut().budget),
             || {
                 let mut request_ref = request.borrow_mut();

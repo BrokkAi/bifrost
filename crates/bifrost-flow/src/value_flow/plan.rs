@@ -263,6 +263,10 @@ impl<T> ValueFlowInput<T> {
     pub fn into_parts(self) -> (T, SemanticInputStatus) {
         (self.value, self.status)
     }
+
+    pub(crate) fn merge_status(&mut self, other: SemanticInputStatus) {
+        self.status = self.status.merge(other);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -2899,7 +2903,13 @@ fn stable_procedure_digest(procedure: &ProcedureHandle) -> StableDigest {
                 let alternate = procedure
                     .artifact()
                     .procedure(procedure.id())
-                    .and_then(|base| base.candidate_macro_alternate_materialization_id())
+                    .and_then(|base| {
+                        base.candidate_macro_alternate_materialization_id()
+                            .or_else(|| {
+                                base.lexical_ownership_alternate()
+                                    .map(|alternate| alternate.parts_materialization_id())
+                            })
+                    })
                     .expect("a candidate-alternate handle has alternate materialization content");
                 digest.push(b"alternate_materialization");
                 digest.push(alternate.as_bytes());
@@ -8936,6 +8946,168 @@ mod tests {
 
     fn propagation_hash_trace(plan: &ValueFlowPlan) -> StableDigest {
         plan.propagation_semantics_digest()
+    }
+
+    #[test]
+    fn lexical_ownership_preserves_existing_procedure_digest_encoding() {
+        use crate::analyzer::semantic::{
+            ProcedureInterpretation, SemanticArtifact, SourceMappingId, SourceMappingKind,
+        };
+
+        // Freeze the pre-lexical byte format independently of the new authority.
+        // This identity contract covers each existing base and macro body below.
+        let existing_digest = |procedure: &ProcedureHandle| {
+            stable_digest(b"bifrost.value-flow.procedure-input.v1", |digest| {
+                digest.push(procedure.artifact().key().fingerprint().as_bytes());
+                digest.push(procedure.artifact().materialization_id().as_bytes());
+                digest.push(&procedure.id().get().to_le_bytes());
+                digest.push(match procedure.interpretation() {
+                    ProcedureInterpretation::Base => b"base",
+                    ProcedureInterpretation::CandidateAlternate => b"candidate_alternate",
+                    ProcedureInterpretation::ExecutableAlternate => b"executable_alternate",
+                });
+                digest.push(stable_locator_digest(procedure.semantics().locator()).as_bytes());
+                match procedure.interpretation() {
+                    ProcedureInterpretation::Base => digest.push(b"base_materialization"),
+                    ProcedureInterpretation::CandidateAlternate => {
+                        digest.push(b"alternate_materialization");
+                        digest.push(
+                            procedure
+                                .artifact()
+                                .procedure(procedure.id())
+                                .unwrap()
+                                .candidate_macro_alternate_materialization_id()
+                                .unwrap()
+                                .as_bytes(),
+                        );
+                    }
+                    ProcedureInterpretation::ExecutableAlternate => {
+                        digest.push(b"executable_materialization");
+                        digest.push(procedure.semantics().parts_materialization_id().as_bytes());
+                    }
+                }
+            })
+        };
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "lib.rs",
+                r#"
+pub fn plain(x: i32) -> i32 { x }
+pub fn macro_only(x: i32) { log::info!("{}", x); }
+pub fn mixed(x: i32) -> i32 { log::info!("{}", x); plain(x) }
+pub fn glob_only() {}
+"#,
+            )
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &project.file("lib.rs"),
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        // Ordinary materialization decodes base rows. Prepare the actual
+        // stored macro bodies through their existing query-owned boundary.
+        for procedure in artifact.procedures() {
+            let base = artifact.procedure_handle(procedure.id()).unwrap();
+            assert_eq!(stable_procedure_digest(&base), existing_digest(&base));
+        }
+        let any_base = artifact
+            .procedure_handle(artifact.procedures()[0].id())
+            .unwrap();
+        let artifact = workspace
+            .stored_candidate_macro_artifact(
+                &any_base,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap()
+            .available_value()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .artifact
+            .clone();
+        let mut macro_bodies = 0;
+        for procedure in artifact.procedures() {
+            let base = artifact.procedure_handle(procedure.id()).unwrap();
+            assert_eq!(stable_procedure_digest(&base), existing_digest(&base));
+            if procedure.candidate_macro_alternate().is_some() {
+                macro_bodies += 1;
+                let alternate = artifact.candidate_alternate_handle(procedure.id()).unwrap();
+                assert_eq!(
+                    stable_procedure_digest(&alternate),
+                    existing_digest(&alternate)
+                );
+            }
+        }
+        assert_eq!(
+            macro_bodies, 2,
+            "macro-only and mixed-call bodies are both pinned"
+        );
+        let mixed = brokk_bifrost_analysis::test_support::procedure_named(&artifact, "mixed");
+        assert!(
+            mixed.call_sites().len() > 1,
+            "the mixed case retains an ordinary call"
+        );
+
+        let target = brokk_bifrost_analysis::test_support::procedure_named(&artifact, "glob_only");
+        let mut parts = brokk_bifrost_analysis::test_support::minimal_semantic_procedure(
+            target.id(),
+            target.locator().clone(),
+            target.kind(),
+        );
+        parts.properties = target.properties();
+        parts.lexical_parent = target.lexical_parent();
+        parts.source_mappings[0].kind = SourceMappingKind::Synthetic;
+        let census = crate::analyzer::semantic::ir::measure_procedure_work(&parts);
+        let projected = Arc::new(
+            SemanticArtifact::try_lexical_ownership_projection(
+                artifact.clone(),
+                parts,
+                census,
+                &mut SemanticBudget::default(),
+                &cancellation,
+            )
+            .unwrap(),
+        );
+        let base = projected.procedure_handle(target.id()).unwrap();
+        let lexical = projected.candidate_alternate_handle(target.id()).unwrap();
+        assert!(
+            projected
+                .procedure(target.id())
+                .unwrap()
+                .candidate_macro_alternate()
+                .is_none()
+        );
+        assert!(
+            projected
+                .procedure(target.id())
+                .unwrap()
+                .executable_alternate()
+                .is_none()
+        );
+        assert_eq!(
+            lexical
+                .semantics()
+                .source_mapping(SourceMappingId::new(0))
+                .unwrap()
+                .kind,
+            SourceMappingKind::Synthetic,
+            "the handle must select its lexical body, not the base"
+        );
+        assert_ne!(
+            lexical.semantics().parts_materialization_id(),
+            base.semantics().parts_materialization_id()
+        );
+        assert_ne!(
+            stable_procedure_digest(&lexical),
+            stable_procedure_digest(&base)
+        );
     }
 
     #[test]

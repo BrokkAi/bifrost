@@ -2491,7 +2491,10 @@ impl PolicyReportDocument {
     // #11997 assigned schema 24 above #13037's 23. The endpoint-role
     // inconclusive/unresolved reporting in this batch is the next change, so
     // it keeps schema 25, strictly above every landed version.
-    pub const SCHEMA_VERSION: u32 = 25;
+    // #13095 Slice 2: additive runs[].scope.kind = "selected-roots" (seed_files)
+    // and typed resident-fallback attribution on workspace scope. Coordinator
+    // assigns the final number on the final base before integration.
+    pub const SCHEMA_VERSION: u32 = 26;
 
     #[cfg(test)]
     pub(crate) fn try_new(
@@ -2925,7 +2928,7 @@ impl std::error::Error for PolicyReportDocumentError {}
 
 const SKELETON_ALLOWANCE_PER_INPUT: usize = 8 * 1024;
 const EMERGENCY_DIAGNOSTIC_ALLOWANCE: usize = 4 * 1024;
-const PER_POLICY_INCOMPLETE_REASON_ALLOWANCE: usize = 256;
+pub(crate) const PER_POLICY_INCOMPLETE_REASON_ALLOWANCE: usize = 256;
 
 /// Incrementally bounded, transactionally retaining report assembler.
 pub struct PolicyReportBuilder {
@@ -2934,6 +2937,7 @@ pub struct PolicyReportBuilder {
     execution: PolicyExecutionMetadata,
     expected_inputs: usize,
     registered_inputs: usize,
+    input_skeleton_allowance: usize,
     outstanding_skeleton_allowance: usize,
     emergency_allowance: usize,
     rules: Vec<PolicyRuleDescriptor>,
@@ -2983,16 +2987,7 @@ impl PolicyReportBuilder {
         }
         let rules = Vec::with_capacity(expected_inputs);
         let runs = Vec::with_capacity(expected_inputs);
-        suppressions.sort_by(compare_suppression_reviews);
-        if suppressions
-            .windows(2)
-            .any(|reviews| compare_suppression_reviews(&reviews[0], &reviews[1]).is_eq())
-        {
-            return Err(PolicyReportBuilderError::DuplicateSuppressionReview);
-        }
-        super::finding::tighten_vec(&mut suppressions);
-        scope.sort_by(compare_scope_reviews);
-        super::finding::tighten_vec(&mut scope);
+        Self::canonicalize_audits(&mut suppressions, &mut scope)?;
         let diagnostics = Vec::with_capacity(expected_inputs);
         let input_skeleton_allowance = expected_inputs
             .checked_mul(SKELETON_ALLOWANCE_PER_INPUT)
@@ -3051,6 +3046,7 @@ impl PolicyReportBuilder {
             execution: PolicyExecutionMetadata::default(),
             expected_inputs,
             registered_inputs: 0,
+            input_skeleton_allowance: SKELETON_ALLOWANCE_PER_INPUT,
             outstanding_skeleton_allowance,
             emergency_allowance: EMERGENCY_DIAGNOSTIC_ALLOWANCE,
             rules,
@@ -3063,6 +3059,126 @@ impl PolicyReportBuilder {
             omitted_diagnostics_lower_bound: 0,
             worst_omitted_diagnostic_severity: None,
         })
+    }
+
+    /// Stage audits for the resident transaction. Registration charges the
+    /// actual inputs below; the conservative input allowance was checked in
+    /// preflight before evaluation and is replaced by those known inputs here.
+    pub(crate) fn new_resident_admission(
+        budget: PolicyBatchBudget,
+        expected_inputs: usize,
+        evaluation: PolicyReportEvaluationContext,
+        mut suppressions: Vec<PolicySuppressionReview>,
+        mut scope: Vec<PolicyScopeReview>,
+    ) -> Result<Self, PolicyReportBuilderError> {
+        let mut builder = Self::new_with_suppression_audit(
+            budget,
+            expected_inputs,
+            evaluation,
+            Vec::new(),
+            Vec::new(),
+        )?;
+        Self::canonicalize_audits(&mut suppressions, &mut scope)?;
+        builder.input_skeleton_allowance = 0;
+        builder.outstanding_skeleton_allowance =
+            PolicyExecutionMetadata::maximum_retained_size(expected_inputs);
+        builder.suppressions = suppressions;
+        builder.scope = scope;
+        Ok(builder)
+    }
+
+    fn canonicalize_audits(
+        suppressions: &mut Vec<PolicySuppressionReview>,
+        scope: &mut Vec<PolicyScopeReview>,
+    ) -> Result<(), PolicyReportBuilderError> {
+        suppressions.sort_by(compare_suppression_reviews);
+        if suppressions
+            .windows(2)
+            .any(|reviews| compare_suppression_reviews(&reviews[0], &reviews[1]).is_eq())
+        {
+            return Err(PolicyReportBuilderError::DuplicateSuppressionReview);
+        }
+        super::finding::tighten_vec(suppressions);
+        scope.sort_by(compare_scope_reviews);
+        super::finding::tighten_vec(scope);
+        Ok(())
+    }
+
+    /// Check the mandatory rule and scoped run with the same accounting as
+    /// registration, including report metadata and outstanding input slots.
+    pub(crate) fn reserve_mandatory_policy_scope(
+        &mut self,
+        policy: &LoadedPolicy,
+        scope: &super::finding::PolicyRunScope,
+    ) -> Result<(), PolicyReportBuilderError> {
+        let budget = self.budget.per_policy();
+        scope
+            .validate_against_budget(budget)
+            .map_err(PolicyReportBuilderError::RunBudgetViolation)?;
+        let descriptor = PolicyRuleDescriptor::from_loaded(policy);
+        let run = PolicyRun::try_new(
+            descriptor.policy_id().clone(),
+            descriptor.policy_hash(),
+            descriptor.analysis_type(),
+            PolicyRunCompletion::Complete,
+            Vec::new(),
+            Vec::new(),
+            false,
+            super::finding::PolicyWorkReport::default(),
+            budget,
+        )
+        .and_then(|run| run.try_with_scope(Some(scope.clone()), budget))
+        .map_err(PolicyReportBuilderError::RunBudgetViolation)?;
+        self.register_policy(descriptor, run)
+    }
+
+    /// A later mandatory skeleton can displace subjects from an earlier run.
+    pub(crate) fn register_resident_policy(
+        &mut self,
+        descriptor: PolicyRuleDescriptor,
+        run: PolicyRun,
+    ) -> Result<(), PolicyReportBuilderError> {
+        self.register_resident_input(|builder| {
+            builder.register_policy(descriptor.clone(), run.clone())
+        })
+    }
+
+    pub(crate) fn register_resident_primary_diagnostic(
+        &mut self,
+        diagnostic: PolicyReportDiagnostic,
+    ) -> Result<(), PolicyReportBuilderError> {
+        self.register_resident_input(|builder| {
+            builder.register_primary_diagnostic(diagnostic.clone())
+        })
+    }
+
+    fn register_resident_input(
+        &mut self,
+        mut register: impl FnMut(&mut Self) -> Result<(), PolicyReportBuilderError>,
+    ) -> Result<(), PolicyReportBuilderError> {
+        let mut trim_index = self.runs.len();
+        loop {
+            match register(self) {
+                Err(error @ PolicyReportBuilderError::BatchRetentionExceeded { .. }) => {
+                    while trim_index > 0 && !self.omit_resident_subject(trim_index - 1) {
+                        trim_index -= 1;
+                    }
+                    if trim_index == 0 {
+                        return Err(error);
+                    }
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn omit_resident_subject(&mut self, index: usize) -> bool {
+        if !self.runs[index].omit_last_subject() {
+            return false;
+        }
+        let bytes = self.policy_retained_bytes(&self.runs, index);
+        self.runs[index].set_retained_report_bytes(bytes);
+        true
     }
 
     /// Atomically register the rule descriptor and its already bounded minimal run.
@@ -3130,7 +3246,7 @@ impl PolicyReportBuilder {
             .expect("newly inserted run exists");
         let next_reserved = self
             .outstanding_skeleton_allowance
-            .saturating_sub(SKELETON_ALLOWANCE_PER_INPUT);
+            .saturating_sub(self.input_skeleton_allowance);
         loop {
             let policy_bytes = rules[policy_index]
                 .retained_size()
@@ -3171,7 +3287,7 @@ impl PolicyReportBuilder {
         runs[run_index] = run;
         let next_reserved = self
             .outstanding_skeleton_allowance
-            .saturating_sub(SKELETON_ALLOWANCE_PER_INPUT);
+            .saturating_sub(self.input_skeleton_allowance);
         self.ensure_batch_fit(&rules, &runs, &self.diagnostics, next_reserved, true)?;
         self.rules = rules;
         self.runs = runs;
@@ -3199,7 +3315,7 @@ impl PolicyReportBuilder {
         super::finding::tighten_vec(&mut diagnostics);
         let next_reserved = self
             .outstanding_skeleton_allowance
-            .saturating_sub(SKELETON_ALLOWANCE_PER_INPUT);
+            .saturating_sub(self.input_skeleton_allowance);
         self.ensure_batch_fit(&self.rules, &self.runs, &diagnostics, next_reserved, true)?;
         self.diagnostics = diagnostics;
         self.consume_input_slot();
@@ -3536,7 +3652,7 @@ impl PolicyReportBuilder {
         self.registered_inputs += 1;
         self.outstanding_skeleton_allowance = self
             .outstanding_skeleton_allowance
-            .saturating_sub(SKELETON_ALLOWANCE_PER_INPUT);
+            .saturating_sub(self.input_skeleton_allowance);
     }
 
     fn ensure_evaluation_ready(&self) -> Result<(), PolicyReportBuilderError> {
@@ -5622,6 +5738,243 @@ mod tests {
         // an oversized review here.
         let review = PolicyBaselineReview::new(&"x".repeat(10_000), &document, Vec::new());
         assert_review_over_budget(review, |builder, review| builder.set_baseline(review));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "212aa264d54f: audit admission could spend the finding omission envelope"
+    )]
+    fn resident_finding_omissions_fit_with_the_registered_reviews() {
+        let (descriptor, mut run) = report_skeleton();
+        let finding = report_finding(&loaded_match_policy());
+        run.replace_findings(vec![finding]);
+        let shell = run.report_skeleton();
+        let review = PolicyPackActivationReview::new_with_mode(
+            "x".repeat(10_000),
+            PolicyDependencyPackActivationMode::Default,
+            Vec::new(),
+            true,
+            Vec::new(),
+        );
+        let mut probe = PolicyReportBuilder::new(PolicyBatchBudget::default(), 1).unwrap();
+        probe.set_packs(review.clone()).unwrap();
+        probe
+            .register_resident_policy(descriptor.clone(), shell.clone())
+            .unwrap();
+        let shell_bytes = report_storage_size(
+            &probe.evaluation,
+            &probe.rules,
+            &probe.runs,
+            &probe.suppressions,
+            &probe.scope,
+            &probe.diagnostics,
+        ) + probe.reviews_extra()
+            + probe.outstanding_skeleton_allowance
+            + probe.emergency_allowance;
+        let mut envelope = shell.clone();
+        envelope.reserve_admission_metadata(
+            &run.findings().iter().collect::<Vec<_>>(),
+            &[
+                "policy/evaluator_retention",
+                "policy/findings",
+                "policy/retained_report_bytes",
+                "batch/retained_report_bytes",
+            ],
+        );
+        let metadata = envelope.retained_size() - shell.retained_size();
+        let build = |bytes| {
+            let mut builder = PolicyReportBuilder::new(batch_budget_capped_at(bytes), 1).unwrap();
+            builder.set_packs(review.clone()).unwrap();
+            builder
+                .register_resident_policy(descriptor.clone(), shell.clone())
+                .unwrap();
+            builder
+        };
+        let mut runs = std::collections::HashMap::from([(run.policy_id().clone(), run)]);
+        assert!(matches!(
+            build(shell_bytes).fit_resident_finding_metadata(&runs),
+            Err(PolicyReportBuilderError::BatchRetentionExceeded { .. })
+        ));
+        let mut builder = build(shell_bytes + metadata);
+        builder.fit_resident_finding_metadata(&runs).unwrap();
+        let findings = runs.values_mut().next().unwrap().take_findings();
+        assert_eq!(
+            builder
+                .retain_policy_findings(vec![findings])
+                .unwrap()
+                .len(),
+            1
+        );
+        let report = builder.finish().unwrap();
+        assert_eq!(report.runs()[0].work().omitted_findings_lower_bound(), 1);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "212aa264d54f: typestate subject detail could crowd out a top-level review"
+    )]
+    fn resident_reviews_precede_typestate_subject_detail() {
+        let (descriptor, run) = report_skeleton();
+        let review = PolicyPackActivationReview::new_with_mode(
+            "x".repeat(12_000),
+            PolicyDependencyPackActivationMode::Default,
+            Vec::new(),
+            true,
+            Vec::new(),
+        );
+        let mut probe = PolicyReportBuilder::new(PolicyBatchBudget::default(), 1).unwrap();
+        probe
+            .register_resident_policy(descriptor.clone(), run.clone())
+            .unwrap();
+        let mandatory = report_storage_size(
+            &probe.evaluation,
+            &probe.rules,
+            &probe.runs,
+            &probe.suppressions,
+            &probe.scope,
+            &probe.diagnostics,
+        ) + probe.outstanding_skeleton_allowance
+            + probe.emergency_allowance;
+        let budget = batch_budget_capped_at(mandatory + retained_extra(&review) + 1_400);
+        let run = resident_subject_fixture(run);
+        let mut too_late = PolicyReportBuilder::new(budget, 1).unwrap();
+        too_late
+            .register_policy(descriptor.clone(), run.clone())
+            .unwrap();
+        assert!(matches!(
+            too_late.set_packs(review.clone()),
+            Err(PolicyReportBuilderError::BatchRetentionExceeded { .. })
+        ));
+
+        let mut builder = PolicyReportBuilder::new(budget, 1).unwrap();
+        builder.set_packs(review).unwrap();
+        builder.register_resident_policy(descriptor, run).unwrap();
+        let report = builder.finish().unwrap();
+        let run = &report.runs()[0];
+        assert!(report.packs().is_some());
+        assert!(
+            matches!(run.completion(), PolicyRunCompletion::Inconclusive { reasons, .. } if reasons.contains(&PolicyIncompleteReason::PartialDiscovery))
+        );
+        assert!((1..64).contains(&run.subjects().unwrap().entries.len()));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "400d74045b41: later primary diagnostics could not reclaim optional subjects"
+    )]
+    fn resident_primary_diagnostics_displace_earlier_subject_detail() {
+        let (descriptor, run) = report_skeleton();
+        let diagnostic = PolicyReportDiagnostic::try_new(
+            PolicyReportDiagnosticCode::PolicyLoadFailed,
+            PolicyDiagnosticSeverity::Error,
+            "x".repeat(3800),
+            Some(PolicySourceIdentity::new("invalid.rqlp")),
+            None,
+            Vec::new(),
+            RelatedLocationOmissions::Known(0),
+        )
+        .unwrap();
+        let review = PolicyPackActivationReview::new_with_mode(
+            "x".repeat(15_000),
+            PolicyDependencyPackActivationMode::Default,
+            Vec::new(),
+            true,
+            Vec::new(),
+        );
+        let mut probe = PolicyReportBuilder::new_resident_admission(
+            PolicyBatchBudget::default(),
+            2,
+            default_test_evaluation_context(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        probe.set_packs(review.clone()).unwrap();
+        probe
+            .register_resident_policy(descriptor.clone(), run.clone())
+            .unwrap();
+        probe
+            .register_primary_diagnostic(diagnostic.clone())
+            .unwrap();
+        let mandatory = report_storage_size(
+            &probe.evaluation,
+            &probe.rules,
+            &probe.runs,
+            &probe.suppressions,
+            &probe.scope,
+            &probe.diagnostics,
+        ) + probe.reviews_extra()
+            + probe.outstanding_skeleton_allowance
+            + probe.emergency_allowance;
+        let mut builder = PolicyReportBuilder::new_resident_admission(
+            batch_budget_capped_at(mandatory + 1_400),
+            2,
+            default_test_evaluation_context(),
+            Vec::new(),
+            Vec::new(),
+        )
+        .unwrap();
+        builder.set_packs(review).unwrap();
+        builder
+            .register_resident_policy(descriptor, resident_subject_fixture(run))
+            .unwrap();
+        assert!(matches!(
+            builder.register_primary_diagnostic(diagnostic.clone()),
+            Err(PolicyReportBuilderError::BatchRetentionExceeded { .. })
+        ));
+        builder
+            .register_resident_primary_diagnostic(diagnostic)
+            .unwrap();
+        let report = builder.finish().unwrap();
+        assert_eq!(
+            report.diagnostics()[0].code(),
+            PolicyReportDiagnosticCode::PolicyLoadFailed
+        );
+        assert!(report.packs().is_some());
+        assert!((1..64).contains(&report.runs()[0].subjects().unwrap().entries.len()));
+    }
+
+    fn resident_subject_fixture(run: PolicyRun) -> PolicyRun {
+        use crate::budget::PolicyBudget;
+        use crate::finding::{
+            FurtherFindingsAbsent, PolicySubjectVerdict, PolicySubjectVerdicts, SubjectEnumeration,
+            SubjectSelectorEnumeration, SubjectVerdict,
+        };
+        use crate::finding_identity::AnalysisSubjectRef;
+
+        let entries = (0..64)
+            .map(|i| {
+                let path = format!("src/source_{i:02}.rs");
+                PolicySubjectVerdict {
+                    selector: "src".to_owned(),
+                    location: PolicySourceLocation::span(
+                        WorkspaceRelativePath::new(path).unwrap(),
+                        PolicyByteSpan::new(0, 1).unwrap(),
+                        PolicyDisplayRegion::new(1, 1, 1, 2).unwrap(),
+                    ),
+                    verdict: SubjectVerdict::Selected {
+                        bindings: 1,
+                        subject_keys: vec![
+                            AnalysisSubjectRef::try_new("bifrost", format!("subject-{i}")).unwrap(),
+                        ],
+                        findings: Vec::new(),
+                        further_findings_absent: FurtherFindingsAbsent::Complete,
+                        finding_location_bound: None,
+                    },
+                }
+            })
+            .collect();
+        run.with_subjects(
+            PolicySubjectVerdicts::new(
+                vec![SubjectSelectorEnumeration {
+                    selector: "src".to_owned(),
+                    enumeration: SubjectEnumeration::Certified,
+                }],
+                entries,
+            ),
+            &PolicyBudget::default(),
+        )
+        .unwrap()
     }
 
     #[path = "retained_size_contract_tests.rs"]

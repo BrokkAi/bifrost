@@ -900,6 +900,7 @@ int run(const char* p) {
                             status: Some(DefinitionLookupStatus::UnresolvableImportBoundary),
                             boundary: Some(BoundaryStatus::ExternalIndexed),
                             boundaries: vec![CallDispatchBoundaryKind::External {
+                                from_import_boundary: false,
                                 callee_text: Some(proof.canonical_callee().into()),
                                 normalized_static_owner: None,
                                 external_callee_identity: None,
@@ -1637,6 +1638,7 @@ int caller() { return local_target(1); }
                 .expect("semantic-pack catalog");
             let cancellation = CancellationToken::new();
             let activation = SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
@@ -1706,6 +1708,7 @@ int caller() { return local_target(1); }
                 assert_eq!(
                     lookup.boundaries,
                     vec![CallDispatchBoundaryKind::External {
+                        from_import_boundary: true,
                         callee_text: Some(proof.canonical_callee().into()),
                         normalized_static_owner: None,
                         external_callee_identity: Some(ResolverOwnedExternalCalleeIdentity::new(

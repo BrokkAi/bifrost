@@ -1,7 +1,7 @@
 //! Query-time Python string-format checks over structural call and binary rows.
 
 use super::environment::EnvironmentTraversalCache;
-use super::python_rule_facts::{builtin_identity_at_identifier, make_row, row_range};
+use super::python_rule_facts::{SourceLines, builtin_identity_at_identifier, make_row};
 use super::python_variables::{PythonInitializerFailure, PythonInitializerProof};
 use super::*;
 use crate::analyzer::structural::lexical_environment::{
@@ -813,7 +813,7 @@ fn rows_for_states_with_anchors<const N: usize>(
                 IssueState::Clear => ("no_issue", "proven", true, None),
                 IssueState::Unknown(reason) => ("unknown", "none", false, Some(reason.to_owned())),
             };
-            let range = row_range(seed.facts.source(), anchor.clone());
+            let range = SourceLines::of_facts(&seed.facts).row_range(anchor.clone());
             let value = make_row(
                 Incompleteness::Content,
                 relation,

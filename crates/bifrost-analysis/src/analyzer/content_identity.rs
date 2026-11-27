@@ -222,7 +222,7 @@ pub(crate) fn fold_listing_omissions(
     StableDigest::from_array(hasher.finish())
 }
 
-pub use crate::analyzer::store::file_set_identity::{
+pub use brokk_bifrost_store_api::file_set_identity::{
     FILE_SET_DOMAIN, OVERLAID_BY_PROJECT, analyzed_file_set_digest,
     analyzed_file_set_digest_with_overlays,
 };
@@ -232,32 +232,6 @@ mod tests {
     use super::*;
     use crate::test_support::synthetic_oid as oid;
     use brokk_bifrost_test_macros::hardwon;
-
-    #[test]
-    fn a_file_set_digest_is_a_function_of_the_set_and_not_of_its_order() {
-        let forward = analyzed_file_set_digest([
-            ("src/a.rs".to_string(), oid(1)),
-            ("src/b.rs".to_string(), oid(2)),
-        ]);
-        let reversed = analyzed_file_set_digest([
-            ("src/b.rs".to_string(), oid(2)),
-            ("src/a.rs".to_string(), oid(1)),
-        ]);
-        assert_eq!(forward, reversed);
-    }
-
-    #[test]
-    fn moving_content_between_two_paths_changes_the_file_set_digest() {
-        let before = analyzed_file_set_digest([
-            ("src/a.rs".to_string(), oid(1)),
-            ("src/b.rs".to_string(), oid(2)),
-        ]);
-        let after = analyzed_file_set_digest([
-            ("src/a.rs".to_string(), oid(2)),
-            ("src/b.rs".to_string(), oid(1)),
-        ]);
-        assert_ne!(before, after);
-    }
 
     #[cfg(unix)]
     #[hardwon(

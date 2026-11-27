@@ -7,7 +7,7 @@ const OID: &str = "2222222222222222222222222222222222222222";
 fn root(conn: &Connection, revision: i64) {
     let tx = conn.unchecked_transaction().unwrap();
     tx.execute(
-        "INSERT OR IGNORE INTO workspace_revisions VALUES(?1,'java',1,?2)",
+        "INSERT OR IGNORE INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1,'java',1,?2)",
         rusqlite::params![OWNER, revision],
     )
     .unwrap();
@@ -167,7 +167,7 @@ fn configured_file_version_pins_only_its_published_variant() {
     let mut conn = Connection::open_in_memory().unwrap();
     cache_db::configure_connection(&mut conn).unwrap();
     cache_db::migrate(&mut conn).unwrap();
-    conn.execute_batch("INSERT INTO workspace_revisions VALUES(printf('%064d',0),'csharp',1,1);
+    conn.execute_batch("INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(printf('%064d',0),'csharp',1,1);
         INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from)
         VALUES(printf('%064d',0),'csharp',1,'App.cs',printf('%040d',1),printf('%064d',0),1);
         INSERT INTO csharp_file_version_decisions(file_version_id,decision_digest,assignment_digest) VALUES(1,zeroblob(32),zeroblob(32));").unwrap();

@@ -30,6 +30,9 @@ use brokk_bifrost_core::analyzer::source_facts::{
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 use brokk_bifrost_rust::hierarchy::RustHierarchySourceFacts;
 
+pub(crate) const RUST_HIERARCHY_DECLARATIONS_SQL: &str = "SELECT d.declaration_id, d.occurrence_id, d.name_occurrence_id, d.start_byte, d.end_byte, d.lexical_identifier FROM source_declarations d WHERE d.blob_id = ?1 ORDER BY d.declaration_id";
+pub(crate) const RUST_HIERARCHY_IMPL_SPANS_SQL: &str = "SELECT i.declaration_id, d.start_byte, d.end_byte FROM source_rust_impl_items i JOIN source_declarations d ON d.blob_id = i.blob_id AND d.declaration_id = i.declaration_id WHERE i.blob_id = ?1";
+
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter;
 
 use brokk_bifrost_analysis::analyzer::store::source_facts::rust_items::RUST_ITEM_SOURCE_FACTS_VERSION;
@@ -1629,13 +1632,7 @@ impl RustSourceStorage for AnalyzerStore {
             let mut declarations = Vec::new();
             let mut declaration_spans = Vec::new();
             let mut lexical_identifiers = Vec::new();
-            let mut statement = tx.prepare_cached(
-                "SELECT d.declaration_id, d.occurrence_id, d.name_occurrence_id,
-                        json_extract(a.spans, '$[' || d.occurrence_id || '][0]'),
-                        json_extract(a.spans, '$[' || d.occurrence_id || '][1]'), d.lexical_identifier
-                   FROM source_declarations d JOIN source_occurrence_arenas a USING(blob_id)
-                  WHERE d.blob_id = ?1 ORDER BY d.declaration_id",
-            )?;
+            let mut statement = tx.prepare_cached(RUST_HIERARCHY_DECLARATIONS_SQL)?;
             let mut rows = statement.query([blob_id])?;
             while let Some(row) = rows.next()? {
                 if !keep_going() {
@@ -1737,15 +1734,7 @@ impl RustSourceStorage for AnalyzerStore {
                 return Ok(None);
             }
             let mut impl_spans = HashMap::default();
-            let mut statement = tx.prepare_cached(
-                "SELECT d.declaration_id, o.start_byte, o.end_byte
-                 FROM source_declarations d
-                 JOIN source_occurrences o ON o.blob_id = d.blob_id
-                  AND o.occurrence_id = d.occurrence_id
-                 JOIN source_rust_impl_items i ON i.blob_id = d.blob_id
-                  AND i.declaration_id = d.declaration_id
-                 WHERE d.blob_id = ?1",
-            )?;
+            let mut statement = tx.prepare_cached(RUST_HIERARCHY_IMPL_SPANS_SQL)?;
             let mut rows = statement.query([blob_id])?;
             while let Some(row) = rows.next()? {
                 if !keep_going() {
@@ -2436,5 +2425,216 @@ impl brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedMacr
         invocation: brokk_bifrost_core::analyzer::source_facts::SourceOccurrenceId,
     ) -> Result<brokk_bifrost_rust::macro_matcher::RustMacroItemContainer> {
         rust_macro_item_container(connection, blob_id, invocation)
+    }
+}
+
+#[cfg(test)]
+mod hierarchy_span_query_tests {
+    use super::{RUST_HIERARCHY_DECLARATIONS_SQL, RUST_HIERARCHY_IMPL_SPANS_SQL};
+    use brokk_bifrost_core::cache_db::open_unified_connection;
+    use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+    use rusqlite::params;
+
+    #[test]
+    fn rust_hierarchy_declaration_and_impl_span_queries_seek_inline_without_arena() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let conn = open_unified_connection(&dir.path().join("hierarchy-spans.db"))
+            .expect("open unified cache db");
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")
+            .expect("disable fk for focused fixture");
+
+        // Blob 1: 3 declarations (2 impl items) + matching occurrence arena.
+        conn.execute(
+            "INSERT INTO source_occurrence_arenas(blob_id, spans) VALUES(1, jsonb(?1))",
+            ["[[0,15,1,1,0],[20,40,2,2,0],[50,90,3,5,0],[55,60,3,3,0]]"],
+        )
+        .unwrap();
+        for (decl_id, occ_id, name_occ, start, end, kind, ident) in [
+            (
+                0i64,
+                0i64,
+                None::<i64>,
+                0i64,
+                15i64,
+                None::<&str>,
+                None::<&str>,
+            ),
+            (1, 1, None, 20, 40, None, None),
+            (
+                2,
+                2,
+                Some(3),
+                50,
+                90,
+                Some("block_local_item"),
+                Some("inner"),
+            ),
+        ] {
+            let (nsb, neb, nsl, nel) = if name_occ.is_some() {
+                (Some(55i64), Some(60i64), Some(3i64), Some(3i64))
+            } else {
+                (None, None, None, None)
+            };
+            conn.execute(
+                "INSERT INTO source_declarations(
+                    blob_id, declaration_id, occurrence_id, name_occurrence_id,
+                    lexical_kind, lexical_identifier,
+                    start_byte, end_byte, start_line, end_line,
+                    name_start_byte, name_end_byte, name_start_line, name_end_line,
+                    provenance
+                 ) VALUES(1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, 1, ?8, ?9, ?10, ?11, 0)",
+                params![
+                    decl_id, occ_id, name_occ, kind, ident, start, end, nsb, neb, nsl, nel
+                ],
+            )
+            .unwrap();
+        }
+        for decl_id in [0i64, 2i64] {
+            conn.execute(
+                "INSERT INTO source_rust_impl_items(blob_id, declaration_id, context_occurrence_id)
+                 VALUES(1, ?1, 0)",
+                params![decl_id],
+            )
+            .unwrap();
+        }
+        // Blob 2: multi-blob isolation decoy.
+        conn.execute(
+            "INSERT INTO source_occurrence_arenas(blob_id, spans) VALUES(2, jsonb('[[500,600,10,10,0]]'))",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO source_declarations(
+                blob_id, declaration_id, occurrence_id, name_occurrence_id,
+                lexical_kind, lexical_identifier,
+                start_byte, end_byte, start_line, end_line, provenance
+             ) VALUES(2, 0, 0, NULL, NULL, NULL, 500, 600, 10, 10, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO source_rust_impl_items(blob_id, declaration_id, context_occurrence_id)
+             VALUES(2, 0, 0)",
+            [],
+        )
+        .unwrap();
+
+        type DeclRow = (i64, i64, Option<i64>, i64, i64, Option<String>);
+        let read_decls = |sql: &str, blob_id: i64| -> Vec<DeclRow> {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map([blob_id], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let legacy_decl_sql = "SELECT d.declaration_id, d.occurrence_id, d.name_occurrence_id,
+                json_extract(a.spans, '$[' || d.occurrence_id || '][0]'),
+                json_extract(a.spans, '$[' || d.occurrence_id || '][1]'), d.lexical_identifier
+           FROM source_declarations d JOIN source_occurrence_arenas a USING(blob_id)
+          WHERE d.blob_id = ?1 ORDER BY d.declaration_id";
+        assert_eq!(
+            read_decls(RUST_HIERARCHY_DECLARATIONS_SQL, 1),
+            read_decls(legacy_decl_sql, 1)
+        );
+        assert_eq!(
+            read_decls(RUST_HIERARCHY_DECLARATIONS_SQL, 2),
+            read_decls(legacy_decl_sql, 2)
+        );
+        assert!(read_decls(RUST_HIERARCHY_DECLARATIONS_SQL, 999).is_empty());
+
+        let read_impls = |sql: &str, blob_id: i64| -> Vec<(i64, usize, usize)> {
+            let mut rows = conn
+                .prepare(sql)
+                .unwrap()
+                .query_map([blob_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            rows.sort_unstable();
+            rows
+        };
+        let legacy_impl_sql = "SELECT d.declaration_id, o.start_byte, o.end_byte
+            FROM source_declarations d
+            JOIN source_occurrences o ON o.blob_id = d.blob_id AND o.occurrence_id = d.occurrence_id
+            JOIN source_rust_impl_items i ON i.blob_id = d.blob_id AND i.declaration_id = d.declaration_id
+            WHERE d.blob_id = ?1";
+        assert_eq!(
+            read_impls(RUST_HIERARCHY_IMPL_SPANS_SQL, 1),
+            read_impls(legacy_impl_sql, 1)
+        );
+        assert_eq!(
+            read_impls(RUST_HIERARCHY_IMPL_SPANS_SQL, 2),
+            read_impls(legacy_impl_sql, 2)
+        );
+        assert!(read_impls(RUST_HIERARCHY_IMPL_SPANS_SQL, 999).is_empty());
+
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            let decl_plan: Vec<String> = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {RUST_HIERARCHY_DECLARATIONS_SQL}"
+                ))
+                .unwrap()
+                .query_map([1i64], |row| row.get(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                decl_plan
+                    .iter()
+                    .any(|step| step.contains("SEARCH d USING PRIMARY KEY (blob_id=?)")),
+                "{state:?}: {decl_plan:#?}"
+            );
+            assert!(
+                decl_plan.iter().all(|step| {
+                    !step.contains("SCAN")
+                        && !step.contains("AUTOMATIC")
+                        && !step.contains("source_occurrence_arenas")
+                        && !step.contains("json_each")
+                }),
+                "{state:?}: {decl_plan:#?}"
+            );
+
+            let impl_plan: Vec<String> = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {RUST_HIERARCHY_IMPL_SPANS_SQL}"
+                ))
+                .unwrap()
+                .query_map([1i64], |row| row.get(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                impl_plan
+                    .iter()
+                    .any(|step| step.contains("SEARCH i USING PRIMARY KEY")),
+                "{state:?}: {impl_plan:#?}"
+            );
+            assert!(
+                impl_plan
+                    .iter()
+                    .any(|step| step.contains("SEARCH d USING PRIMARY KEY")),
+                "{state:?}: {impl_plan:#?}"
+            );
+            assert!(
+                impl_plan.iter().all(|step| {
+                    !step.contains("SCAN")
+                        && !step.contains("AUTOMATIC")
+                        && !step.contains("source_occurrence_arenas")
+                        && !step.contains("json_each")
+                }),
+                "{state:?}: {impl_plan:#?}"
+            );
+        }
     }
 }

@@ -38,9 +38,9 @@
 WITH RECURSIVE modules(module_path, blob_id, scope_ordinal, rel_path,
                        placement, module_dir, path_dir, activation, depth,
                        mount_blob_id, mount_start_byte, parent_path, frontier,
-                       path_candidate) AS (
+                       path_candidate, site_key, parent_site_key, site_id) AS (
   SELECT 'crate', blobs.id, 0, files.rel_path, 'root', cr_parent(files.rel_path),
-         cr_parent(files.rel_path), 1, 0, NULL, NULL, NULL, 1, NULL
+         cr_parent(files.rel_path), 1, 0, NULL, NULL, NULL, 1, NULL, 'r', NULL, NULL
   FROM selected_workspace_file_versions AS files
   LEFT JOIN blobs ON blobs.blob_oid = files.blob_oid AND blobs.lang = files.lang
             AND blobs.generation = files.generation AND blobs.parse_variant = x''
@@ -112,7 +112,8 @@ WITH RECURSIVE modules(module_path, blob_id, scope_ordinal, rel_path,
          END END,
          parent.depth + 1,
          NULL, NULL, parent.module_path,
-         parent.frontier = 1 AND parent.activation = 1, NULL
+         parent.frontier = 1 AND parent.activation = 1, NULL,
+         parent.site_key || '/s' || scopes.ordinal, parent.site_key, declarations.declaration_id
   FROM modules AS parent
   CROSS JOIN source_rust_module_scopes AS scopes
     ON scopes.blob_id = parent.blob_id AND scopes.parent_ordinal = parent.scope_ordinal
@@ -170,7 +171,9 @@ WITH RECURSIVE modules(module_path, blob_id, scope_ordinal, rel_path,
          parent.blob_id, route_declaration.start_byte, parent.module_path,
          parent.frontier = 1 AND parent.activation = 1,
          -- Must stay identical to the selected-file join below.
-         cr_module_candidates(parent.module_dir, parent.path_dir, declarations.module_name, declarations.path_attribute)
+         cr_module_candidates(parent.module_dir, parent.path_dir, declarations.module_name, declarations.path_attribute),
+         parent.site_key || '/m' || routes.ordinal || ':' || COALESCE(files.file_version_id, ''),
+         parent.site_key, routes.declaration_id
   FROM modules AS parent
   CROSS JOIN source_rust_module_routes AS routes
     ON routes.blob_id = parent.blob_id AND routes.scope_ordinal = parent.scope_ordinal
@@ -200,7 +203,8 @@ WITH RECURSIVE modules(module_path, blob_id, scope_ordinal, rel_path,
          -- an included file as Rust tokens whatever its name, so an unselected
          -- target such as gen.inc is unproven, not absent.
          CASE WHEN cr_join(cr_parent(parent.rel_path), edge.relative_path) IS NULL THEN NULL
-              ELSE json_array(cr_join(cr_parent(parent.rel_path), edge.relative_path)) END
+              ELSE json_array(cr_join(cr_parent(parent.rel_path), edge.relative_path)) END,
+         parent.site_key || '/e' || edge.ordinal, parent.site_key, edge.invocation_occurrence_id
   FROM modules AS parent
   CROSS JOIN rust_include_edges AS edge ON edge.blob_id = parent.blob_id
   LEFT JOIN source_rust_module_scopes AS scope
@@ -223,44 +227,22 @@ WITH RECURSIVE modules(module_path, blob_id, scope_ordinal, rel_path,
       WHERE inner_scope.blob_id = parent.blob_id AND inner_scope.parent_ordinal = parent.scope_ordinal
         AND edge.include_start BETWEEN inner_declaration.body_start_byte AND inner_declaration.body_end_byte - 1)
 
-),
--- One file reached from two module files is two modules, not an ambiguity.
--- rustc compiles the file once per placement, and the two results are distinct
--- modules with distinct paths, distinct items and distinct type identities, so
--- the walk publishes a row for each. The ambiguity the crate rows cannot hold
--- is two files under one module path (`foo.rs` and `foo/mod.rs` both present),
--- which the caller detects by counting placements per module path; this walk
--- does not label it, because a module path can also repeat through an
--- `include!`, which is the same module.
--- Several include routes can reach the same source file in the same module.
--- That is one crate member: its source facts are keyed by blob and module,
--- and the member tables cannot represent duplicate copies of the same row.
--- GROUP BY the columns the walk's row set is defined on: `path_candidate` is
--- carried as an array of arrays per group and never splits a row, because two cfg
--- branches may name different candidates that reach one mounted blob. The
--- outer SELECT flattens it into one array that lists each candidate once, since
--- two placements of a row can share a candidate (`a.rs` of `mod a;` and of
--- `#[path = "a.rs"] mod a;`).
--- The ORDER BY names output positions (1 module_path, 2 blob_id, 3 scope_ordinal,
--- 4 rel_path, 5 placement, 6 mount blob, 7 mount start, 8 activation,
--- 9 parent_path, 10 frontier, 11 depth_capped) so that each group is one row
--- in a total order.
-walk(module_path, blob_id, scope_ordinal, rel_path, placement, mount_blob_id,
-     mount_start_byte, activation, parent_path, frontier, depth_capped, path_candidates) AS (
-SELECT module_path, blob_id, scope_ordinal, rel_path, placement,
-       CASE WHEN placement = 'include' AND activation = 1 AND depth < 256 THEN NULL ELSE mount_blob_id END,
-       CASE WHEN placement = 'include' AND activation = 1 AND depth < 256 THEN NULL ELSE mount_start_byte END,
-       CASE WHEN activation <> 1 THEN activation
-            WHEN depth = 256 THEN -1
-            ELSE activation END,
-       parent_path, frontier, depth = 256 AS depth_capped,
-       json_group_array(DISTINCT json(path_candidate)) FILTER (WHERE path_candidate IS NOT NULL)
-FROM modules GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
 )
-SELECT module_path, blob_id, scope_ordinal, rel_path, placement, mount_blob_id, mount_start_byte,
-       activation, parent_path, frontier, depth_capped,
-       (SELECT json_group_array(DISTINCT candidate.value)
-        FROM json_each(walk.path_candidates) AS placed
-        CROSS JOIN json_each(placed.value) AS candidate)
-FROM walk
-ORDER BY 1, 4, 5, 6, 7, 8, 10, 11, 2, 3, 9
+-- Each row is one occurrence: one way the walk reached a module or included
+-- file. `site_key` names the occurrence by the chain of declaring sites from
+-- the root (scope, route and file, or include edge ordinals), so it is unique
+-- within one walk and `parent_site_key` names the occurrence that declared it.
+-- Both are attempt-local join keys built from integers only; nothing reads
+-- their structure. `site_id` is the dense declaration of a module (an inline
+-- `mod m { .. }` or a `mod m;` route) or the invocation occurrence of an
+-- `include!`, and NULL for the crate root. An include edge recorded without
+-- its invocation occurrence keeps a NULL `site_id`.
+--
+-- The caller groups the occurrences into the legacy walk rows (`WalkGrouper`):
+-- one file reached from two module files is two modules, several include
+-- routes reaching the same file in the same module are one member, and
+-- `path_candidate` never splits a row.
+SELECT module_path, blob_id, scope_ordinal, rel_path, placement, mount_blob_id,
+       mount_start_byte, activation, parent_path, frontier, depth, path_candidate,
+       site_key, parent_site_key, site_id
+FROM modules

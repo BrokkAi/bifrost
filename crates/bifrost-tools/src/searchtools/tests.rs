@@ -1336,6 +1336,213 @@ fn issue_1228_navigation_cancellation_reaches_rust_resolution() {
     );
 }
 
+/// A Python module of generated decoders, each reading the module-level
+/// `DecoderError` in a handler. Positioned imports, a `global` directive per
+/// function, loops and calls on unknown values all grow with the module, so
+/// per-reference work proportional to the module shows. A star import would
+/// leave the module attribute space open and skip the initialization walk.
+struct DecoderModule {
+    _temp: tempfile::TempDir,
+    analyzer: brokk_bifrost_python_analysis::analyzer::python::PythonAnalyzer,
+    class_line: usize,
+    /// One `DecoderError` reference per function. Each request resolves a
+    /// fresh one, so no answer from an earlier request stands in for the walk.
+    sites: std::vec::IntoIter<(usize, usize)>,
+}
+
+impl DecoderModule {
+    fn new(functions: usize) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let mut source = String::new();
+        for index in 0..functions {
+            source.push_str(&format!("import json as json_{index}\n"));
+        }
+        source.push_str("counter = 0\n");
+        let class_line = source.lines().count() + 1;
+        source.push_str("class DecoderError(ValueError):\n    pass\n\n");
+        let mut sites = Vec::new();
+        for index in 0..functions {
+            let next = (index + 1) % functions;
+            source.push_str(&format!(
+                "def decode_{index}(value):\n    global counter\n    total = counter\n    \
+                 for item in value:\n        try:\n            return decode_{next}(value(item))\n"
+            ));
+            sites.push((source.lines().count() + 1, "        except ".len() + 1));
+            source.push_str(&format!(
+                "        except DecoderError as error:\n            return json_{index}.dumps(error)\n\n"
+            ));
+        }
+        ProjectFile::new(root.clone(), "decoders.py")
+            .write(&source)
+            .unwrap();
+        let analyzer =
+            brokk_bifrost_python_analysis::analyzer::python::PythonAnalyzer::from_project(
+                brokk_bifrost_core::analyzer::project::TestProject::new(root, Language::Python),
+            );
+        Self {
+            _temp: temp,
+            analyzer,
+            class_line,
+            sites: sites.into_iter(),
+        }
+    }
+
+    fn resolve(
+        &mut self,
+        cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+    ) -> crate::searchtools::navigation::GetDefinitionResult {
+        let (line, column) = self.sites.next().expect("a fresh reference per request");
+        crate::searchtools::navigation::get_definitions_by_location_with_cancellation(
+            &self.analyzer,
+            crate::searchtools::navigation::GetDefinitionParams {
+                references: vec![crate::searchtools::navigation::DefinitionReferenceQuery {
+                    path: "decoders.py".to_string(),
+                    line: Some(line),
+                    column: Some(column),
+                }],
+            },
+            cancellation,
+        )
+    }
+
+    fn resolved(&self, result: &crate::searchtools::navigation::GetDefinitionResult) -> bool {
+        result.results.len() == 1
+            && result.results[0].definitions.iter().any(|definition| {
+                definition.name == "DecoderError" && definition.start_line == self.class_line
+            })
+    }
+}
+
+/// Resolving one Python reference inside a function selects a binding at every
+/// reference of its module to order module initialization. That walk scanned
+/// the module's rows for each reference: 17 s for one reference in a 1.67 MB
+/// generated module. Count its work, the rows its lookups inspect and the
+/// edges it adds, at three sizes; a per-reference scan quadruples either.
+#[brokk_bifrost_test_macros::hardwon(
+    "#14593: the Python initialization walk scanned the module per reference, 17 s per lookup"
+)]
+#[test]
+fn python_initialization_walk_stays_near_linear_in_module_size() {
+    use brokk_bifrost_analysis::analyzer::store::python_binding_rows::{
+        take_initialization_edges_for_test, take_initialization_references_visited_for_test,
+        take_lookup_steps_for_test,
+    };
+    const SIZES: [usize; 3] = [128, 256, 512];
+    let work = SIZES.map(|functions| {
+        let mut module = DecoderModule::new(functions);
+        let warm = module.resolve(None);
+        assert!(module.resolved(&warm), "{warm:#?}");
+        take_lookup_steps_for_test();
+        take_initialization_edges_for_test();
+        take_initialization_references_visited_for_test();
+        let measured = module.resolve(None);
+        assert!(module.resolved(&measured), "{measured:#?}");
+        let visited = take_initialization_references_visited_for_test();
+        assert!(
+            visited > functions,
+            "the walk visits every reference: {visited}"
+        );
+        (
+            visited,
+            take_lookup_steps_for_test(),
+            take_initialization_edges_for_test(),
+        )
+    });
+    for pair in work.windows(2) {
+        let (
+            (smaller_references, smaller_steps, smaller_edges),
+            (larger_references, larger_steps, larger_edges),
+        ) = (pair[0], pair[1]);
+        assert!(10 * larger_references >= 19 * smaller_references);
+        // Bound each kind of work on its own, so one cannot mask the other.
+        assert!(smaller_edges > 0, "the fixture must build edges: {work:?}");
+        for (smaller, larger, kind) in [
+            (smaller_steps, larger_steps, "lookup steps"),
+            (smaller_edges, larger_edges, "edges"),
+        ] {
+            assert!(
+                larger as f64 <= 2.5 * smaller as f64,
+                "doubling the module should keep the initialization walk's {kind} near linear: \
+                 (references, lookup steps, edges) per size {work:?}"
+            );
+        }
+    }
+}
+
+/// A cancellation that lands inside the initialization walk must end it at the
+/// next reference, not after the rest of the module, and must leave nothing
+/// for a later request.
+#[brokk_bifrost_test_macros::hardwon(
+    "#14607: the Python initialization walk ignored cancellation for the rest of a large module"
+)]
+#[test]
+fn python_initialization_walk_stops_where_cancellation_lands() {
+    use brokk_bifrost_analysis::analyzer::store::python_binding_rows::take_initialization_references_visited_for_test as take_visited;
+    use brokk_bifrost_core::cancellation::CancellationToken;
+
+    let mut module = DecoderModule::new(200);
+    let warm = module.resolve(None);
+    assert!(module.resolved(&warm), "{warm:#?}");
+    take_visited();
+    let complete = module.resolve(None);
+    assert!(module.resolved(&complete), "{complete:#?}");
+    let total = take_visited();
+    assert!(total > 200, "the walk visits every reference: {total}");
+
+    // The smallest check budget whose cancellation reaches the walk.
+    let (mut reaches_walk, mut before_walk) = (1usize << 16, 0usize);
+    module.resolve(Some(&CancellationToken::cancel_after_checks_for_test(
+        reaches_walk,
+    )));
+    assert!(
+        take_visited() > 0,
+        "the check budget must reach the initialization walk"
+    );
+    while reaches_walk - before_walk > 1 {
+        let checks = before_walk + (reaches_walk - before_walk) / 2;
+        module.resolve(Some(&CancellationToken::cancel_after_checks_for_test(
+            checks,
+        )));
+        if take_visited() > 0 {
+            reaches_walk = checks;
+        } else {
+            before_walk = checks;
+        }
+    }
+    // References differ slightly in the checks before the walk, so step the
+    // budget up until this reference's walk is entered.
+    let (cancellation, stopped, visited) = (reaches_walk..reaches_walk + 64)
+        .find_map(|checks| {
+            let cancellation = CancellationToken::cancel_after_checks_for_test(checks);
+            let stopped = module.resolve(Some(&cancellation));
+            let visited = take_visited();
+            (visited > 0).then_some((cancellation, stopped, visited))
+        })
+        .expect("a budget near the first one that reached the walk reaches it again");
+    assert!(cancellation.cancel_after_checks_tripped_for_test());
+    assert!(
+        visited > 0 && visited < total / 2,
+        "the walk must stop at the reference where cancellation lands: \
+         visited {visited} of {total} at {reaches_walk} checks"
+    );
+    assert!(
+        stopped.results[0]
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == "cancelled"),
+        "{stopped:#?}"
+    );
+
+    let after = module.resolve(None);
+    assert!(module.resolved(&after), "{after:#?}");
+    assert_eq!(
+        take_visited(),
+        total,
+        "a later request walks the module again"
+    );
+}
+
 #[test]
 fn terminal_navigation_status_cannot_be_resolved_by_semantic_overlay() {
     use brokk_bifrost_analysis::analyzer::semantic_model::catalog::CatalogCoordinate;
@@ -1441,6 +1648,7 @@ fn terminal_navigation_status_cannot_be_resolved_by_semantic_overlay() {
         )
         .expect("register semantic-model fixture");
     let request = SemanticModelActivationRequest {
+        release_selection: Default::default(),
         host_activation:
             brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
         approximate_standard_libraries: Vec::new(),

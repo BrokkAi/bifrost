@@ -66,8 +66,24 @@ pub struct RustDependencyPackAdapter;
 /// #11269 records structural Type/Const generic kinds; old productions cannot
 /// certify that a dependent claim selects only type arguments.
 /// #12734 records each item's rustdoc stability.
+/// #14450 records inherent impl self arguments, header trait bounds, and negative Sized impls.
 pub(crate) const RUST_PACK_PRODUCER_VERSION: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-15");
+    concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-16");
+
+/// Minimum `+rust-pack-<N>` producer revision whose `implemented_traits_complete`
+/// inventory retains synthetic `impl !Sized` on nongeneric structs (#14450).
+pub(crate) const RUST_NEGATIVE_SIZED_MIN_PRODUCER_REVISION: u32 = 16;
+
+pub(crate) fn rustdoc_producer_retains_negative_sized(producer_version: &str) -> bool {
+    producer_version
+        .split_once('+')
+        .and_then(|(_, metadata)| {
+            metadata
+                .split('.')
+                .find_map(|field| field.strip_prefix("rust-pack-")?.parse::<u32>().ok())
+        })
+        .is_some_and(|revision| revision >= RUST_NEGATIVE_SIZED_MIN_PRODUCER_REVISION)
+}
 
 impl DependencyPackAdapter for RustDependencyPackAdapter {
     fn adapter_name(&self) -> &str {
@@ -790,6 +806,7 @@ mod tests {
             assert!(prepared.complete, "{:#?}", prepared.diagnostics);
             let request = prepared
                 .compose_activation_request(SemanticModelActivationRequest {
+                    release_selection: Default::default(),
                     host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                     approximate_standard_libraries: Vec::new(),
                     bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
@@ -954,6 +971,7 @@ mod tests {
 
         let request = second
             .compose_activation_request(SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
@@ -1107,6 +1125,7 @@ mod tests {
         ] {
             let request = outcome
                 .compose_activation_request(SemanticModelActivationRequest {
+                    release_selection: Default::default(),
                     host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                     approximate_standard_libraries: Vec::new(),
                     bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),

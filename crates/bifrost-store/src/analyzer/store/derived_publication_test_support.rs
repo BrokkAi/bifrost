@@ -55,6 +55,7 @@ const DERIVED_TABLES: &[&str] = &[
     "candidate_macro_semantic_ir_points",
     "candidate_macro_semantic_ir_ports",
     "candidate_macro_semantic_ir_procedures",
+    "candidate_macro_semantic_ir_program_point_sources",
     "candidate_macro_semantic_ir_receiver_type_facts",
     "candidate_macro_semantic_ir_result_type_classes",
     "candidate_macro_semantic_ir_scope_ends",
@@ -184,6 +185,9 @@ const DERIVED_TABLES: &[&str] = &[
     "rust_crate_trait_impls",
     "rust_crate_unresolved_inherent_impls",
     "rust_crate_unresolved_trait_impls",
+    "rust_placement_root_route_publications",
+    "rust_placement_root_route_seals",
+    "rust_placement_root_routes",
     "semantic_ir_allocations",
     "semantic_ir_blocks",
     "semantic_ir_call_arguments",
@@ -230,6 +234,7 @@ const DERIVED_TABLES: &[&str] = &[
     "semantic_ir_points",
     "semantic_ir_ports",
     "semantic_ir_procedures",
+    "semantic_ir_program_point_sources",
     "semantic_ir_publications",
     "semantic_ir_receiver_type_facts",
     "semantic_ir_result_type_classes",
@@ -341,6 +346,8 @@ fn assert_derived_table_boundary(conn: &Connection) {
         "python_import_module_operands".to_owned(),
         "python_package_path_extensions".to_owned(),
         "resolution_binding_scopes".to_owned(),
+        "rust_placement_root_route_publications".to_owned(),
+        "rust_placement_root_route_seals".to_owned(),
     ];
     let mut derived = BTreeSet::new();
     while let Some(table) = pending.pop() {
@@ -468,6 +475,7 @@ pub fn audit_selected_publication(
                     prepared,
                     CancellationToken::default(),
                 )
+                .map(|(outcome, _)| outcome)
             },
         )
         .unwrap();

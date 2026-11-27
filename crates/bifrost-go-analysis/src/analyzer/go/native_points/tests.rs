@@ -1101,6 +1101,7 @@ fn go_native_point_binds_standard_package_and_external_member_identity() {
     let workspace = fixture.workspace_analyzer(config.clone());
     let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
     let activation = SemanticModelActivationRequest {
+        release_selection: Default::default(),
         host_activation:
             brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
         approximate_standard_libraries: Vec::new(),
@@ -1551,6 +1552,7 @@ func useUnknown[T interface{ Release() error }](receiver T) {
     let workspace = fixture.workspace_analyzer(config.clone());
     let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
     let activation = SemanticModelActivationRequest {
+        release_selection: Default::default(),
         host_activation:
             brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
         approximate_standard_libraries: Vec::new(),
@@ -2904,6 +2906,7 @@ func run(opts *Options) { c, err := opts.Client(); _, _ = c, err }
     let workspace = fixture.workspace_analyzer(config.clone());
     let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
     let activation = SemanticModelActivationRequest {
+        release_selection: Default::default(),
         host_activation:
             brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
         approximate_standard_libraries: Vec::new(),
@@ -4743,6 +4746,7 @@ func shutdown(inner pluginClient) { inner.Shutdown() }
         let workspace = fixture.workspace_analyzer(config.clone());
         let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
         let activation = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
@@ -5028,6 +5032,7 @@ func f(p string) {
                 &catalog,
                 None,
                 &SemanticModelActivationRequest {
+                    release_selection: Default::default(),
                     host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                     approximate_standard_libraries: vec![],
                     bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
@@ -5429,4 +5434,236 @@ fn go_model_scope_preserves_outer_selection_and_lazy_receiver() {
     );
     let refused = complete(ReceiverRequest::resolve_definition(&mut lazy, query));
     assert_eq!(refused.status, DefinitionLookupStatus::Unavailable);
+}
+
+#[test]
+fn go_native_point_resolution_with_request_owned_jvm_model_and_no_analyzer_succeeds() {
+    use brokk_bifrost_analysis::analyzer::semantic_model::{
+        CatalogOptions, CompilerOptions, FamilyOpen, SemanticModelActivationEvidence,
+        SemanticModelActivationRequest, SemanticModelOverlay, SemanticModelRuntimeLimits,
+        SemanticPackCatalog, SessionPackSource, SessionPackSourceKind, SourceFormat,
+        acquire_active_semantic_models, compile_source,
+    };
+    use brokk_bifrost_analysis::analyzer::store::model_catalog::RefusingRowReaderSource;
+    use brokk_bifrost_core::retention_budget::RetentionBudget;
+
+    const CALLER: &str = "pkg/consumer.go";
+    let go_declarations = serde_json::json!({
+        "schema_version": 8,
+        "pack_id": "test.go-with-jvm-refusing-source",
+        "version": "0.1.0",
+        "producer": {"name": "bifrost-engine-test", "version": "0.1.0"},
+        "language": "go",
+        "ecosystem": "go-stdlib",
+        "compatibility": {"toolchains": []},
+        "provenance": {"source": "https://pkg.go.dev/path/filepath", "revision": "go1.22"},
+        "license": "BSD-3-Clause",
+        "completeness": "partial",
+        "safety": {"generated_code_only": false, "review_required": false},
+        "shards": [{
+            "id": "test.go-with-jvm-refusing-source.shard",
+            "activation": [{"configurations": ["test.go-with-jvm-refusing-source"]}],
+            "payload": {
+                "kind": "declaration_facts",
+                "types": [{
+                    "id": "test.filepath", "name": "path/filepath", "type_kind": "module",
+                    "visibility": "public", "aliases": ["filepath"],
+                    "locator": {"kind": "artifact", "path": "path/filepath/test.go", "symbol": "path/filepath"}
+                }],
+                "members": [{
+                    "id": "test.filepath.base", "owner": "test.filepath", "name": "Base",
+                    "member_kind": "function", "visibility": "public", "is_static": true,
+                    "callable_family_complete": true,
+                    "signature": {
+                        "parameters": [{"name": "path", "type": {"kind": "named", "name": "string"}}],
+                        "returns": {"kind": "named", "name": "string"}
+                    },
+                    "locator": {"kind": "artifact", "path": "path/filepath/test.go", "symbol": "path/filepath.Base"}
+                }]
+            }
+        }]
+    });
+    let java_declarations = serde_json::json!({
+        "schema_version": 8,
+        "pack_id": "test.java.request-owned-companion",
+        "version": "0.1.0",
+        "producer": {"name": "bifrost-engine-test", "version": "0.1.0"},
+        "language": "java",
+        "ecosystem": "maven",
+        "compatibility": {"toolchains": []},
+        "provenance": {"source": "test", "revision": "1"},
+        "license": "Apache-2.0",
+        "completeness": "partial",
+        "safety": {"generated_code_only": false, "review_required": false},
+        "shards": [{
+            "id": "test.java.request-owned-companion.shard",
+            "activation": [{"configurations": ["test.java-request-owned-companion"]}],
+            "payload": {
+                "kind": "declaration_facts",
+                "types": [{
+                    "id": "test.java.box", "name": "example.Box", "type_kind": "class",
+                    "visibility": "public",
+                    "locator": {"kind": "artifact", "path": "example/Box.class", "symbol": "example.Box"}
+                }]
+            }
+        }]
+    });
+    let go_pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&go_declarations).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let java_pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&java_declarations).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let source = r#"package consumer
+import "path/filepath"
+func f(p string) {
+    base := filepath.Base(p)
+    _ = base
+}
+"#;
+    let fixture = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.test/native\n\ngo 1.22\n")
+        .file(CALLER, source)
+        .build();
+    let mut config = AnalyzerConfig::default();
+    config.go.dependency_discovery.mode = GoDependencyDiscoveryMode::Disabled;
+    let workspace = fixture.workspace_analyzer(config);
+    let cancellation = CancellationToken::default();
+    let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+    catalog
+        .register_session_pack(
+            &go_pack,
+            &SessionPackSource {
+                kind: SessionPackSourceKind::Embedded,
+                source_id: "test:go-with-jvm-refusing-source".into(),
+            },
+        )
+        .unwrap();
+    catalog
+        .register_session_pack(
+            &java_pack,
+            &SessionPackSource {
+                kind: SessionPackSourceKind::Embedded,
+                source_id: "test:java-request-owned-companion".into(),
+            },
+        )
+        .unwrap();
+    let activation = acquire_active_semantic_models(
+        workspace.analyzer(),
+        &catalog,
+        None,
+        &SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation:
+                brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
+            approximate_standard_libraries: vec![],
+            bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+            evidence: vec![
+                SemanticModelActivationEvidence {
+                    language: "go".into(),
+                    ecosystem: "go-stdlib".into(),
+                    configuration: Some("test.go-with-jvm-refusing-source".into()),
+                    package: None,
+                    module: None,
+                    toolchain: None,
+                    target: None,
+                    production_input_digest: None,
+                    verified_raw_artifacts: Vec::new(),
+                },
+                SemanticModelActivationEvidence {
+                    language: "java".into(),
+                    ecosystem: "maven".into(),
+                    configuration: Some("test.java-request-owned-companion".into()),
+                    package: None,
+                    module: None,
+                    toolchain: None,
+                    target: None,
+                    production_input_digest: None,
+                    verified_raw_artifacts: Vec::new(),
+                },
+            ],
+            controls: vec![],
+            limits: SemanticModelRuntimeLimits::default(),
+        },
+        &cancellation,
+    );
+    let brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelRuntimeOutcome::Ready {
+        active,
+        ..
+    } = activation
+    else {
+        panic!("expected Ready activation, got {activation:?}");
+    };
+    let mut active_with_refusing_jvm = (*active).clone();
+    assert!(
+        active_with_refusing_jvm
+            .shards()
+            .iter()
+            .any(|shard| shard.request_owned()),
+        "activation must include a request-owned JVM shard"
+    );
+    active_with_refusing_jvm
+        .install_request_source(Some(Arc::new(RefusingRowReaderSource {
+            reason: FamilyOpen::jvm("several JVM selection configurations"),
+        })))
+        .unwrap();
+    let analyzer = workspace.analyzer();
+    let overlay = Arc::new(
+        SemanticModelOverlay::build(
+            analyzer,
+            &Arc::new(active_with_refusing_jvm),
+            &cancellation,
+            u64::MAX,
+            &RetentionBudget::for_test_capacity(64 * 1024 * 1024),
+        )
+        .unwrap(),
+    );
+    let file = fixture.file(CALLER);
+    let GoNativePointRequestOpen::Ready(mut request) = GoNativePointRequest::open(
+        resolve_analyzer::<GoAnalyzer>(analyzer).unwrap(),
+        Some(overlay),
+        &cancellation,
+    )
+    .unwrap() else {
+        panic!("native Go request must open");
+    };
+    let mut observed = false;
+    let site = site_for(source, "base");
+    let outcome = request.resolve_type_with_evidence(
+        BoundedReceiverQuery {
+            analyzer,
+            file: &file,
+            source,
+            tree: None,
+            site: &site,
+            budget: ReceiverAnalysisBudget::default(),
+            cancellation: None,
+        },
+        |native| {
+            observed = true;
+            assert!(
+                !native.answer.projected_frontiers().is_empty(),
+                "{:?}",
+                native.answer
+            );
+            for frontier in native.answer.projected_frontiers() {
+                assert_eq!(
+                    frontier.completion(),
+                    &ResolutionCompletion::Complete,
+                    "modeled Go base must stay complete: {frontier:?}"
+                );
+                assert!(!frontier.possible_values().is_empty(), "{frontier:?}");
+            }
+        },
+    );
+    assert!(
+        observed,
+        "Go native point resolution must complete without panicking: {outcome:?}"
+    );
 }

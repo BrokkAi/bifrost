@@ -2221,19 +2221,22 @@ impl FactResolutionOperation<'_> {
         let mut closed_interfaces = Vec::new();
         let mut unclosed_interfaces = Vec::new();
         for &owner in interfaces {
-            if evaluation
-                .close_hierarchy_owner_roots(&BTreeSet::from([owner]), provider.as_mut())?
-            {
-                closed_interfaces.push(owner);
-            } else {
-                unclosed_interfaces.push(GoInterfaceSatisfaction {
-                    owner,
-                    methods: Vec::new(),
-                    candidate_receivers: Vec::new(),
-                    outcome: GoMethodSatisfaction::Inconclusive(
-                        "interface method-set endpoint closure is incomplete or cancelled",
-                    ),
-                });
+            match evaluation.close_hierarchy_owner_roots_accepting_published(
+                &BTreeSet::from([owner]),
+                provider.as_mut(),
+            )? {
+                HierarchyOwnerClosure::Complete => closed_interfaces.push((owner, true)),
+                HierarchyOwnerClosure::PublishedOpen => closed_interfaces.push((owner, false)),
+                HierarchyOwnerClosure::Unavailable => {
+                    unclosed_interfaces.push(GoInterfaceSatisfaction {
+                        owner,
+                        methods: Vec::new(),
+                        candidate_receivers: Vec::new(),
+                        outcome: GoMethodSatisfaction::Inconclusive(
+                            "interface method-set endpoint closure is incomplete or cancelled",
+                        ),
+                    });
+                }
             }
         }
         let mut result = Vec::new();
@@ -3116,7 +3119,7 @@ impl FactEvaluation<'_, '_> {
         &mut self,
         target: SemanticId,
         lookup: SemanticId,
-        interfaces: &[SemanticId],
+        interfaces: &[(SemanticId, bool)],
         states: &StateMap,
         method_identity: &mut impl FnMut(SemanticId) -> StoreResult<Option<(String, i64)>>,
         provider: &mut dyn DemandRootProvider,
@@ -3144,7 +3147,8 @@ impl FactEvaluation<'_, '_> {
                 .filter_map(|row| {
                     let owner = row.get(self.session).row().owner_definition();
                     interfaces
-                        .contains(&owner)
+                        .iter()
+                        .any(|&(interface, _)| interface == owner)
                         .then_some(GoInterfaceSatisfaction {
                             owner,
                             methods: vec![target],
@@ -3161,7 +3165,7 @@ impl FactEvaluation<'_, '_> {
             .map(ResolutionSlotValue::type_object)
             .collect::<Vec<_>>();
         let mut result = Vec::new();
-        for &owner in interfaces {
+        for &(owner, closure_complete) in interfaces {
             if !self.close_hierarchy_owner_roots(&BTreeSet::from([owner]), provider)? {
                 return Ok(result);
             }
@@ -3170,6 +3174,11 @@ impl FactEvaluation<'_, '_> {
             else {
                 return Ok(result);
             };
+            // A published closure that carried open route evidence keeps the
+            // interface's method set open even when every known owner was
+            // enumerated. A receiver that already mismatches a known method
+            // still disproves satisfaction in `go_check_receiver_interface`.
+            let complete = complete && closure_complete;
             let matches = required_methods
                 .iter()
                 .filter(|origin| origin.method.callable_lookup == lookup)

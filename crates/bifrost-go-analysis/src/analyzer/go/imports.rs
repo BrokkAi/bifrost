@@ -7,7 +7,7 @@
 //! Go crate along with the file list and workspace path index it needs.
 use brokk_bifrost_analysis::analyzer::semantic::StableDigest;
 use brokk_bifrost_analysis::analyzer::workspace_authority::{AuthorityInputs, memo_attribution};
-use brokk_bifrost_analysis::analyzer::{FactSubject, Language};
+use brokk_bifrost_analysis::analyzer::{FactSubject, IAnalyzer, Language};
 
 use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
 
@@ -153,6 +153,22 @@ impl ImportAnalysisProvider for GoAnalyzer {
         file: &ProjectFile,
         imports: &[ImportInfo],
     ) -> Option<HashSet<ProjectFile>> {
+        if !self.workspace_package_inventory_complete() {
+            let index = self.workspace_path_index();
+            if !brokk_bifrost_go::packages::go_package_identity_available(file)
+                || imports.iter().filter_map(go_import_path).any(|path| {
+                    index
+                        .unavailable_import_targets(file, &path)
+                        .next()
+                        .is_some()
+                })
+            {
+                self.record_query_incomplete(brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    format!("Go import authority unavailable for {file:?}").into_boxed_str(),
+                ));
+                return None;
+            }
+        }
         let tables = self.import_tables();
         let mut resolved: HashSet<ProjectFile> = HashSet::default();
         let mut unresolved: Vec<String> = Vec::new();
@@ -232,6 +248,11 @@ impl ImportAnalysisProvider for GoAnalyzer {
         imports: &[ImportInfo],
         target: &ProjectFile,
     ) -> ImportReachability {
+        if !brokk_bifrost_go::packages::go_package_identity_available(source_file)
+            || !brokk_bifrost_go::packages::go_package_identity_available(target)
+        {
+            return ImportReachability::Unknown;
+        }
         let facts = self.import_facts();
         let target_package = facts.package_of(target);
         let target_parent = parent_path_key(target);
@@ -365,20 +386,36 @@ impl GoAnalyzer {
         &self,
         token: QueryToken<'_>,
         file: &ProjectFile,
-    ) -> (HashMap<String, Vec<String>>, Vec<String>) {
-        brokk_bifrost_go::imports::go_definition_import_namespaces(
+    ) -> brokk_bifrost_go::imports::GoDefinitionImportNamespaces {
+        let namespaces = brokk_bifrost_go::imports::go_definition_import_namespaces(
             &self.inner,
             &self.workspace_path_index(),
             |candidate| self.package_clause_of(candidate),
             file,
             &self.inner.import_info_of(token, file),
-        )
+        );
+        for target in &namespaces.unavailable_targets {
+            self.record_query_incomplete(
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    format!("Go package identity unavailable for {target:?}").into_boxed_str(),
+                ),
+            );
+        }
+        namespaces
     }
 
     /// Canonical package identity (import path) of a file, taken from any of
     /// its persisted package-clause fact. This remains available in the
     /// file-dependency build, which intentionally omits declarations.
     pub(crate) fn go_package_of(&self, file: &ProjectFile) -> Option<String> {
+        if !brokk_bifrost_go::packages::go_package_identity_available(file) {
+            self.record_query_incomplete(
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    format!("Go package identity unavailable for {file:?}").into_boxed_str(),
+                ),
+            );
+            return None;
+        }
         let declared = self.inner.content_qualifier_of(file)?;
         (!declared.is_empty()).then(|| {
             self.workspace_path_index()
@@ -409,6 +446,11 @@ impl GoAnalyzer {
                     || {
                         let completion_scope =
                             AnalyzerQueryScope::capturing_read_incompleteness(self);
+                        if !self.workspace_package_inventory_complete() {
+                            self.record_query_incomplete(brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                                "Go package inventory is incomplete".into(),
+                            ));
+                        }
                         let files = self.inner.all_files();
                         let mut package_of_file: HashMap<ProjectFile, String> = HashMap::default();
                         for file in &files {

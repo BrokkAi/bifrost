@@ -42,14 +42,47 @@ impl RegistryWrite {
 #[derive(Default)]
 pub(super) struct Registry {
     states: RefCell<HashMap<String, ModuleState>>,
-    initialization: RefCell<HashMap<i64, Initialization>>,
+    initialization: RefCell<HashMap<i64, super::SharedInitialization>>,
     preparations: RefCell<HashMap<EndpointSignature, Preparation>>,
     children: RefCell<HashMap<(String, String), Vec<String>>>,
 }
 
-struct Initialization {
+pub(super) struct Initialization {
     references: HashMap<u32, Option<usize>>,
     latest: HashMap<u32, HashMap<String, usize>>,
+    /// The session scope steps the walk was admitted; a reuse charges them
+    /// again, so a capped session completes the same with or without it.
+    steps: usize,
+    /// The allocation census of the maps, taken once before admission.
+    retained: usize,
+}
+
+impl Initialization {
+    /// The allocation census of the walk's maps: hash-table buckets of every
+    /// map and the heap of each written name.
+    fn census(
+        references: &HashMap<u32, Option<usize>>,
+        latest: &HashMap<u32, HashMap<String, usize>>,
+    ) -> usize {
+        let mut heap = crate::analyzer::store::cache_budget::RetainedHeap::allocated();
+        heap.map(references);
+        heap.map(latest);
+        for names in latest.values() {
+            heap.map(names);
+            for name in names.keys() {
+                heap.add_allocation(name.capacity());
+            }
+        }
+        heap.bytes()
+    }
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for Initialization {
+    /// Taken by the walk, so admission does not traverse the maps under the
+    /// budget's admission lock.
+    fn retained_bytes(&self) -> usize {
+        self.retained
+    }
 }
 
 struct Preparation {
@@ -189,7 +222,7 @@ impl PythonRules<'_, '_, '_> {
         let mount = SelectedMountTable::new(&self.ready.inventory)
             .mount_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
         let module =
-            cached_module_site(self.ready.inventory.connection(), blob, &self.module_sites)?
+            cached_module_site(self.ready.inventory.connection(), blob, self.module_sites)?
                 .ok_or_else(|| {
                     StoreError::corrupt("a registry write's source has no module declaration")
                 })?;
@@ -221,10 +254,13 @@ impl PythonRules<'_, '_, '_> {
                 return Ok(ModuleState::Open(owner));
             }
             if !top_level {
-                if self.registry_function_unreferenced(blob, registry, &rows)? {
-                    continue;
+                // A cancelled walk leaves the module open, like the check above.
+                match self.function_initialization_start(blob, registry, &rows)? {
+                    InitializationStart::Never => continue,
+                    InitializationStart::From(_) | InitializationStart::Cancelled => {
+                        return Ok(ModuleState::Open(owner));
+                    }
                 }
-                return Ok(ModuleState::Open(owner));
             }
             if key_written {
                 return Ok(ModuleState::Open(owner));
@@ -309,30 +345,78 @@ impl PythonRules<'_, '_, '_> {
 
     /// Earliest module reference that can lead to this function running during
     /// initialization. The full blob result belongs to this operation's rules,
-    /// never to a retained selection.
+    /// never to a retained selection. A cancelled walk memoizes nothing.
     pub(super) fn function_initialization_start(
         &self,
         blob: i64,
         reference: u32,
         rows: &PythonBindingRows,
-    ) -> Result<Option<usize>> {
+    ) -> Result<InitializationStart> {
         if !self
             .module_registry
             .initialization
             .borrow()
             .contains_key(&blob)
         {
-            let result = self.build_initialization(blob, rows)?;
+            // A complete walk built by an earlier forward operation of this
+            // selected operation is the same walk; see PythonInitializationMemo.
+            let shared = self.initializations.get(blob);
+            let result = match shared {
+                Some(result) => {
+                    // Charge the walk's steps in one charge that leaves the
+                    // state the walk's own steps would; a session the replay
+                    // exhausts is cancelled, as the walk's would be.
+                    if !self.session.scope_steps_in_bulk(result.steps) {
+                        return Ok(InitializationStart::Cancelled);
+                    }
+                    result
+                }
+                None => {
+                    let Some((result, complete)) = self.build_initialization(blob, rows)? else {
+                        return Ok(InitializationStart::Cancelled);
+                    };
+                    // The passes after the last poll do not check the token;
+                    // a walk the deadline overtook publishes nothing. Only a
+                    // complete walk is offered to the memo, the second time
+                    // this operation needs the blob's walk, and only once.
+                    let walked_before = self.initializations.record_walk(blob);
+                    let offer = complete
+                        && walked_before
+                        && !self.cancellation.is_cancelled()
+                        && self.initializations.take_offer(blob);
+                    if offer {
+                        let result = self.initializations.insert(
+                            blob,
+                            result,
+                            self.ready.store.retention_budget(),
+                        );
+                        // Admission censuses a large module and can outlast
+                        // the deadline; a walk admitted after it is dropped.
+                        if self.cancellation.is_cancelled() {
+                            self.initializations.invalidate(blob);
+                        }
+                        result
+                    } else {
+                        brokk_bifrost_core::retention_budget::BudgetedValue::request_only(result)
+                    }
+                }
+            };
             self.module_registry
                 .initialization
                 .borrow_mut()
                 .insert(blob, result);
         }
-        Ok(self.module_registry.initialization.borrow()[&blob]
-            .references
-            .get(&reference)
-            .copied()
-            .unwrap_or(Some(0)))
+        Ok(
+            match self.module_registry.initialization.borrow()[&blob]
+                .references
+                .get(&reference)
+                .copied()
+                .unwrap_or(Some(0))
+            {
+                Some(point) => InitializationStart::From(point),
+                None => InitializationStart::Never,
+            },
+        )
     }
 
     pub(super) fn initialization_has_later(
@@ -349,8 +433,15 @@ impl PythonRules<'_, '_, '_> {
             .is_some_and(|latest| *latest > point)
     }
 
+    /// None when the operation is cancelled during the walk. The flag is false
+    /// when any lexical selection stopped on the session budget, which leaves
+    /// that reference undecided and so depends on the session that ran it.
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    fn build_initialization(&self, blob: i64, rows: &PythonBindingRows) -> Result<Initialization> {
+    fn build_initialization(
+        &self,
+        blob: i64,
+        rows: &PythonBindingRows,
+    ) -> Result<Option<(Initialization, bool)>> {
         let connection = self.ready.inventory.connection();
         let references = connection.prepare_cached(
             "SELECT observed.reference, CASE WHEN sites.owner>=0 THEN sites.owner END, name.spelling, EXISTS(SELECT 1 FROM resolution_call_obligations call WHERE call.blob_id=semantic.blob_id AND call.callee_reference=semantic.semantic_key)
@@ -482,16 +573,35 @@ impl PythonRules<'_, '_, '_> {
         // Applying a decorator passes the newly created function as a value,
         // including call-shaped expressions, before its module name is bound.
         let mut edges = vec![Vec::new(); functions.len() + 1];
+        let mut complete = true;
+        let mut steps = 0;
+        #[cfg(any(test, feature = "test-support"))]
+        let forced_budget_stop =
+            crate::analyzer::store::python_binding_rows::take_forced_initialization_budget_stop();
+        #[cfg(not(any(test, feature = "test-support")))]
+        let forced_budget_stop = false;
+        // An undecided reference can reach every referenced function. Keep one
+        // flag per calling function and the earliest such module point instead
+        // of one edge per pair, which was quadratic in a large module (#14593).
+        let mut reaches_referenced = vec![false; functions.len()];
+        let mut module_reaches_referenced: Option<usize> = None;
         for (index, function) in functions.iter().enumerate() {
             if let Some(point) = function
                 .authored
                 .and_then(|site| decorator_points.get(&site))
             {
                 let caller = enclosing[&function.execution_scope];
+                count_initialization_edges(1);
                 edges[caller.unwrap_or(functions.len())].push((index, point.unwrap_or(0)));
             }
         }
         for (site, _owner, name, call) in &references {
+            if self.cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            crate::analyzer::store::python_binding_rows::INITIALIZATION_REFERENCES_VISITED
+                .with(|visited| visited.set(visited.get() + 1));
             let Some(observed) = observations.get(site) else {
                 continue;
             };
@@ -519,16 +629,29 @@ impl PythonRules<'_, '_, '_> {
                     PythonBindingProfile::Runtime,
                     PythonBindingProofs::default(),
                 ) {
-                    let mut budget = SessionBudget {
-                        session: self.session,
-                        cancellation: self.cancellation,
-                    };
-                    python_lexical::select_lexical(
-                        &mut selection,
-                        rows,
-                        &mut budget,
-                        self.cancellation,
-                    )?;
+                    if forced_budget_stop {
+                        python_lexical::select_lexical(
+                            &mut selection,
+                            rows,
+                            &mut ExhaustedBudget,
+                            self.cancellation,
+                        )?;
+                    } else {
+                        let mut budget = CountedBudget {
+                            inner: SessionBudget {
+                                session: self.session,
+                                cancellation: self.cancellation,
+                            },
+                            steps: &mut steps,
+                        };
+                        python_lexical::select_lexical(
+                            &mut selection,
+                            rows,
+                            &mut budget,
+                            self.cancellation,
+                        )?;
+                    }
+                    complete &= selection.selection.stopped.is_none();
                     binding_open =
                         selection.selection.open || selection.selection.selected.is_empty();
                 } else {
@@ -542,26 +665,51 @@ impl PythonRules<'_, '_, '_> {
             let undecided =
                 name.is_none() || (binding_open && !unshadowed_builtin) || (*call && !known);
 
-            let targets = if undecided {
-                referenced_functions.as_slice()
-            } else {
-                name.as_deref()
-                    .and_then(|name| by_name.get(name))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[])
-            };
-            for &index in targets {
-                if functions[index].target != *site {
-                    edges[caller.unwrap_or(functions.len())].push((index, observed.point_byte));
+            // `references` excludes write targets, so no reference is the
+            // name token of a function it reaches.
+            if undecided {
+                match caller {
+                    Some(caller) => reaches_referenced[caller] = true,
+                    None => {
+                        module_reaches_referenced = Some(
+                            module_reaches_referenced.map_or(observed.point_byte, |point| {
+                                point.min(observed.point_byte)
+                            }),
+                        );
+                    }
                 }
+                continue;
+            }
+            for &index in name
+                .as_deref()
+                .and_then(|name| by_name.get(name))
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                debug_assert_ne!(functions[index].target, *site);
+                count_initialization_edges(1);
+                edges[caller.unwrap_or(functions.len())].push((index, observed.point_byte));
             }
         }
         // All module edges are seeds. Process points in ascending order so each
         // function is settled once, with its earliest reachable module point.
         let mut starts = vec![None; functions.len()];
+        // A function's start is the earliest seed that reaches it, so a later
+        // seed of the same target and repeated edges add nothing.
+        // A selection that stopped on cancellation must not settle any start.
+        if self.cancellation.is_cancelled() {
+            return Ok(None);
+        }
         let mut seeds = std::mem::take(&mut edges[functions.len()]);
+        if let Some(point) = module_reaches_referenced {
+            count_initialization_edges(referenced_functions.len());
+            seeds.extend(referenced_functions.iter().map(|&index| (index, point)));
+        }
         seeds.sort_unstable_by_key(|&(_, point)| point);
         let mut work = Vec::new();
+        // The first expansion settles every referenced function within that
+        // seed's walk, so later expansions would push only settled functions.
+        let mut referenced_expanded = false;
         for (target, point) in seeds {
             work.push(target);
             while let Some(index) = work.pop() {
@@ -574,7 +722,20 @@ impl PythonRules<'_, '_, '_> {
                         work.push(target);
                     }
                 }
+                if reaches_referenced[index] && !referenced_expanded {
+                    referenced_expanded = true;
+                    count_initialization_edges(referenced_functions.len());
+                    work.extend(
+                        referenced_functions
+                            .iter()
+                            .copied()
+                            .filter(|&target| starts[target].is_none()),
+                    );
+                }
             }
+        }
+        if self.cancellation.is_cancelled() {
+            return Ok(None);
         }
         let references = rows
             .observations
@@ -597,18 +758,16 @@ impl PythonRules<'_, '_, '_> {
                 .or_insert(0);
             *point = (*point).max(event.commit_byte);
         }
-        Ok(Initialization { references, latest })
-    }
-
-    fn registry_function_unreferenced(
-        &self,
-        blob: i64,
-        registry: u32,
-        rows: &PythonBindingRows,
-    ) -> Result<bool> {
-        Ok(self
-            .function_initialization_start(blob, registry, rows)?
-            .is_none())
+        let retained = Initialization::census(&references, &latest);
+        Ok(Some((
+            Initialization {
+                references,
+                latest,
+                steps,
+                retained,
+            },
+            complete,
+        )))
     }
 
     pub(super) fn module_has_registry(&self, container: &str) -> Result<bool> {
@@ -996,4 +1155,53 @@ pub(in crate::analyzer::store::resolution_operation) fn deferred_registry_obliga
             "",
         )
     }))
+}
+
+/// Counts edges the initialization walk adds or expands, for tests that bound
+/// its work.
+#[cfg(any(test, feature = "test-support"))]
+fn count_initialization_edges(edges: usize) {
+    crate::analyzer::store::python_binding_rows::INITIALIZATION_EDGES
+        .with(|counted| counted.set(counted.get() + edges));
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn count_initialization_edges(_: usize) {}
+
+/// When a function can first run during its module's initialization.
+pub(super) enum InitializationStart {
+    /// No initialization path reaches the function.
+    Never,
+    /// The earliest module point from which initialization can reach it.
+    From(usize),
+    /// The operation was cancelled during the walk; nothing is known.
+    Cancelled,
+}
+
+/// A session budget that is already used up, for the test hook that stops an
+/// initialization walk's selections on budget.
+struct ExhaustedBudget;
+
+impl crate::analyzer::resolution::temporal_binding::TemporalBudget for ExhaustedBudget {
+    fn step(
+        &mut self,
+    ) -> std::result::Result<(), crate::analyzer::resolution::temporal_binding::Stop> {
+        Err(crate::analyzer::resolution::temporal_binding::Stop::Budget)
+    }
+}
+
+/// The session budget of one lexical selection, counting the steps it admits.
+struct CountedBudget<'a, 'b> {
+    inner: SessionBudget<'a>,
+    steps: &'b mut usize,
+}
+
+impl crate::analyzer::resolution::temporal_binding::TemporalBudget for CountedBudget<'_, '_> {
+    fn step(
+        &mut self,
+    ) -> std::result::Result<(), crate::analyzer::resolution::temporal_binding::Stop> {
+        self.inner.step()?;
+        *self.steps += 1;
+        Ok(())
+    }
 }

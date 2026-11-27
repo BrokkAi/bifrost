@@ -1121,6 +1121,7 @@ mod tests {
             &catalog,
             None,
             &SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
@@ -1202,6 +1203,7 @@ mod tests {
             facts: Arc::clone(&facts),
             fact_match,
             python_import: None,
+            memory: Default::default(),
         });
         let mut ordinary = (*seed).clone();
         ordinary.fact_match.selected_pattern_source = Default::default();
@@ -1213,8 +1215,15 @@ mod tests {
             plain.key(),
             "proof is not part of row identity"
         );
+        use super::super::{MemoryBudgetExceeded, MemoryReservation, SeedMemo};
+        type Merge = fn(
+            &mut PipelineValue,
+            PipelineValue,
+            &mut MemoryReservation,
+            &mut SeedMemo,
+        ) -> Result<(), MemoryBudgetExceeded>;
         for merge in [
-            PipelineValue::merge_evidence as fn(&mut PipelineValue, PipelineValue),
+            PipelineValue::merge_evidence as Merge,
             PipelineValue::merge_intersect_evidence,
         ] {
             for (mut left, right) in [
@@ -1222,7 +1231,13 @@ mod tests {
                 (plain.clone(), admitted.clone()),
                 (admitted.clone(), admitted.clone()),
             ] {
-                merge(&mut left, right);
+                merge(
+                    &mut left,
+                    right,
+                    &mut MemoryReservation::empty(),
+                    &mut SeedMemo::default(),
+                )
+                .unwrap();
                 let evidence = detailed_evidence_for_pipeline_value(0, &left, Some(source), None);
                 let SelectedPatternSourceEvidence::Admitted(retained) =
                     &evidence.selected_pattern_source
@@ -1249,8 +1264,20 @@ mod tests {
                     admitted.clone(),
                 ),
             ] {
-                merge(&mut left, right);
-                merge(&mut left, plain.clone());
+                merge(
+                    &mut left,
+                    right,
+                    &mut MemoryReservation::empty(),
+                    &mut SeedMemo::default(),
+                )
+                .unwrap();
+                merge(
+                    &mut left,
+                    plain.clone(),
+                    &mut MemoryReservation::empty(),
+                    &mut SeedMemo::default(),
+                )
+                .unwrap();
                 let evidence = detailed_evidence_for_pipeline_value(0, &left, Some(source), None);
                 assert!(matches!(
                     evidence.selected_pattern_source,

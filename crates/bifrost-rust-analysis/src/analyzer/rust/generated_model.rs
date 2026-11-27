@@ -116,9 +116,12 @@ pub(crate) fn bind_generated_functions(
     }
 }
 
-fn reference_path(mut node: Node<'_>) -> Node<'_> {
+pub(crate) fn reference_path(mut node: Node<'_>) -> Node<'_> {
     while let Some(parent) = node.parent() {
-        if !matches!(parent.kind(), "scoped_identifier" | "generic_function") {
+        if !matches!(
+            parent.kind(),
+            "scoped_identifier" | "scoped_type_identifier" | "generic_function" | "generic_type"
+        ) {
             break;
         }
         node = parent;

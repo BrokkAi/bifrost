@@ -234,15 +234,19 @@ pub enum RustMacroCallCandidate {
     Formatting(RustFormattingMacro),
     Logging(RustLoggingMacro),
     Value(RustValueMacro),
+    AddressOf,
 }
 
 /// Keep executable base lowering opaque for non-std qualified candidates.
 pub fn rust_macro_call_candidate(path: Node<'_>, source: &str) -> Option<RustMacroCallCandidate> {
     let segments = crate::graph_support::rust_path_segments(path)?;
-    // matches! is not a call. Executable lowering keeps every spelling opaque; its
-    // guarded alternate lowers it as an intrinsic once std/core identity is proved.
+    // Intrinsic macros are not calls. Keep every spelling opaque in the base;
+    // only their identity-admitted alternate can realize the intrinsic.
     if segments.last().is_some_and(|name| {
-        strip_raw_identifier_prefix(node_text(source, *name).unwrap_or_default()) == "matches"
+        matches!(
+            strip_raw_identifier_prefix(node_text(source, *name).unwrap_or_default()),
+            "matches" | "addr_of" | "addr_of_mut"
+        )
     }) {
         return None;
     }
@@ -272,6 +276,9 @@ pub fn rust_macro_syntax_candidate(path: Node<'_>, source: &str) -> Option<RustM
     let segments = crate::graph_support::rust_path_segments(path)?;
     let terminal = segments.last()?;
     let name = strip_raw_identifier_prefix(node_text(source, *terminal)?);
+    if matches!(name, "addr_of" | "addr_of_mut") {
+        return Some(RustMacroCallCandidate::AddressOf);
+    }
     if rust_value_macro(name).is_some() && segments.len() > 1 {
         let owner = strip_raw_identifier_prefix(node_text(source, segments[0])?);
         if segments.len() != 2 || !matches!(owner, "std" | "core" | "alloc") {

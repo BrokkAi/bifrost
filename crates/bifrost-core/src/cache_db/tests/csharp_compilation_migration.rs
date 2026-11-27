@@ -6,7 +6,7 @@ use super::*;
 )]
 fn configuration_presence_upgrade_fences_empty_probe_rows() {
     let mut conn = test_connection_through_262();
-    conn.execute_batch("INSERT INTO workspace_revisions VALUES(printf('%064d',0),'csharp',1,1);
+    conn.execute_batch("INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(printf('%064d',0),'csharp',1,1);
         INSERT INTO workspace_file_versions(workspace_id,lang,generation,input_kind,rel_path,blob_oid,valid_from)
         VALUES(printf('%064d',0),'csharp',1,'configuration','Directory.Build.props','e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',1),
               (printf('%064d',0),'csharp',1,'configuration','sub/Directory.Build.props',printf('%040d',1),1);").unwrap();
@@ -44,7 +44,7 @@ fn csharp_compilation_rows_are_deleted_before_migration_217_removes_sets() {
     conn.pragma_update(None, "user_version", PRE_MIGRATION_VERSION)
         .unwrap();
     conn.execute_batch(
-        "INSERT INTO workspace_revisions VALUES(printf('%064d', 0), 'csharp', 0, 1);
+        "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(printf('%064d', 0), 'csharp', 0, 1);
          INSERT INTO csharp_compilation_sets
              (set_id, workspace_id, lang, generation, derivation_version, input_digest,
               output_digest, membership_complete, gaps)
@@ -98,7 +98,7 @@ fn csharp_variant_rows_enforce_their_parent_foreign_keys() {
         )
         .is_err()
     );
-    conn.execute_batch("INSERT INTO workspace_revisions VALUES(printf('%064d',0),'csharp',1,1);
+    conn.execute_batch("INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(printf('%064d',0),'csharp',1,1);
       INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from)
       VALUES(printf('%064d',0),'csharp',1,'App.cs',printf('%040d',1),printf('%064d',0),1);
       INSERT INTO blobs(blob_oid,lang,generation) VALUES(printf('%040d',1),'csharp',1);
@@ -115,7 +115,7 @@ fn compilation_using_extent_migration_preserves_inputs_and_enforces_lifetimes() 
     }
     conn.pragma_update(None, "user_version", 225).unwrap();
     conn.execute_batch(
-        "INSERT INTO workspace_revisions VALUES(printf('%064d',0),'csharp',1,1);
+        "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(printf('%064d',0),'csharp',1,1);
          INSERT INTO workspace_file_versions(file_version_id,workspace_id,lang,generation,
              rel_path,blob_oid,projection_digest,valid_from)
          VALUES(1,printf('%064d',0),'csharp',1,'Global.cs',printf('%040d',1),printf('%064d',0),1);
@@ -437,6 +437,21 @@ fn structural_role_name_migration_preserves_read_ids_on_upgrade_and_downgrade_re
         .expect("selected receiver proof read keys migration 0491");
     reopened
         .execute_batch(selected_receiver_receipts.sql)
+        .unwrap();
+    // 0546 rebuilds both read ledgers again to admit the decided Boolean. The
+    // earlier replays leave the pre-0546 shape, which the runner treats as a schema
+    // that is not the current one and replaces. Replay 0546's own read-ledger
+    // rebuild too, so the shape is current and every row has to survive.
+    let decided_keys = POST_BASELINE_MIGRATIONS
+        .iter()
+        .find(|migration| migration.version == 546)
+        .expect("symbolic gap references migration 0546");
+    let rebuild_start = decided_keys
+        .sql
+        .find("CREATE TABLE \"policy_read_keys_macro_new\"")
+        .expect("0546 rebuilds the read ledgers last");
+    reopened
+        .execute_batch(&decided_keys.sql[rebuild_start..])
         .unwrap();
     migrate(&mut reopened).unwrap();
     check_rows(&reopened);

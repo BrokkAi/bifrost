@@ -35,6 +35,7 @@ use brokk_bifrost_core::analyzer::model::ProjectFile;
 use brokk_bifrost_core::analyzer::model::Range;
 
 use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+pub use brokk_bifrost_core::analyzer::cpp_facts::CppProvenanceOutcome;
 use brokk_bifrost_core::analyzer::cpp_facts::{
     CppProvenanceFact, CppProvenanceRule, CppProvenanceStorage,
 };
@@ -51,13 +52,6 @@ use crate::analyzer::cpp::semantic::cpp_declarator_initializer;
 use crate::analyzer::cpp::semantic::cpp_local_declarators;
 
 const MAX_SOURCE_BYTES: usize = 1_048_576;
-
-#[derive(Debug, Clone)]
-pub struct CppProvenanceOutcome {
-    pub fact: Option<CppProvenanceFact>,
-    pub complete: bool,
-    pub reason: Option<&'static str>,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BaseType {

@@ -3109,6 +3109,8 @@ helper::wrap! {
         {
             // Deliberate damaged-cache input, impossible through the sealed writer.
             let conn = store.conn.lock().unwrap();
+            let _fixture =
+                brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
             conn.execute_batch("DROP TRIGGER source_import_segments_no_delete_after_seal")
                 .unwrap();
             conn.execute("DELETE FROM source_import_segments", [])
@@ -3567,6 +3569,413 @@ helper::wrap! {
         );
     }
 
+    /// Store-global tables: singleton sequences and generations, per-language
+    /// epochs, and `resolution_identities`, which stores each shared name once
+    /// per store rather than once per blob. Writing the seed blob may fill
+    /// them, and replicating its rows must leave them unchanged.
+    const STORE_GLOBAL_TABLES: &[&str] = &[
+        "analysis_generation_sequence",
+        "blob_publication_witness_sequence",
+        "cache_state",
+        "jvm_external_inventory_generation",
+        "reference_fact_epochs",
+        "resolution_identities",
+        "resolution_identity_recipe_generation",
+        "resolution_producer_epochs",
+        "ruby_signature_collection_epoch",
+        "selected_publication_sequences",
+    ];
+
+    /// The result of `clone_seed_blob_rows`. The test checks it after foreign
+    /// keys are enabled again.
+    struct CloneReport {
+        /// Each table's row count before and after replication.
+        counts: Vec<(String, i64, i64)>,
+        cloned: HashSet<String>,
+        unsupported: Vec<String>,
+    }
+
+    /// Copy every row that the production writer wrote for the only blob in a
+    /// fresh store to `clone_oids`, inside SQLite. A planner test with a large
+    /// cardinality then keeps the real writer's row shapes and exact table
+    /// counts without thousands of full prepare and persist cycles (#14693).
+    /// The seed must be the only blob in the store. After replication, every
+    /// non-empty table must be either cloned or listed in
+    /// `STORE_GLOBAL_TABLES`, and every cloned table must hold exactly
+    /// `1 + clone_oids.len()` times its seed rows. A table that this helper
+    /// cannot clone, or a trigger that writes extra rows, therefore fails the
+    /// test instead of leaving the clones partial.
+    fn replicate_persisted_blob_rows(
+        store: &AnalyzerStore,
+        seed_oid: git2::Oid,
+        clone_oids: &[git2::Oid],
+    ) {
+        let seed_oid = seed_oid.to_string();
+        let clone_oids: Vec<String> = clone_oids.iter().map(ToString::to_string).collect();
+        let copies = i64::try_from(clone_oids.len()).unwrap() + 1;
+        let (report, fk_violations) = store.conn.execute_fixture(move |conn| {
+            conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+            let report = clone_seed_blob_rows(conn, &seed_oid, &clone_oids);
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            let fk_violations = conn
+                .prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            (report, fk_violations)
+        });
+        let report = report.unwrap();
+        assert!(
+            fk_violations.is_empty(),
+            "replicated production rows must satisfy all foreign keys: {fk_violations:?}"
+        );
+        assert!(
+            report.unsupported.is_empty(),
+            "seed rows this helper cannot clone: {:?}",
+            report.unsupported
+        );
+        let wrong_counts: Vec<_> = report
+            .counts
+            .iter()
+            .filter(|(table, before, after)| {
+                let expected = if report.cloned.contains(table) {
+                    before * copies
+                } else {
+                    *before
+                };
+                *after != expected
+            })
+            .collect();
+        assert!(
+            wrong_counts.is_empty(),
+            "each cloned table must hold {copies} copies of its seed rows and every other table \
+             must be unchanged (table, before, after): {wrong_counts:?}"
+        );
+        let uncloned: Vec<_> = report
+            .counts
+            .iter()
+            .filter(|(table, before, _)| {
+                *before > 0
+                    && !report.cloned.contains(table)
+                    && !STORE_GLOBAL_TABLES.contains(&table.as_str())
+            })
+            .collect();
+        assert!(
+            uncloned.is_empty(),
+            "seed rows in tables that were not cloned (table, before, after): {uncloned:?}"
+        );
+    }
+
+    fn clone_seed_blob_rows(
+        conn: &mut rusqlite::Connection,
+        seed_oid: &str,
+        clone_oids: &[String],
+    ) -> rusqlite::Result<CloneReport> {
+        /// Non-hidden columns as (name, declared type, primary-key position).
+        fn columns(
+            conn: &rusqlite::Connection,
+            table: &str,
+        ) -> rusqlite::Result<Vec<(String, String, i64)>> {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_xinfo(\"{table}\")"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows
+                .into_iter()
+                .filter(|(_, _, _, hidden)| *hidden == 0)
+                .map(|(name, col_type, pk, _)| (name, col_type, pk))
+                .collect())
+        }
+
+        /// Insert one copy of every seed row that `from` selects as `src`,
+        /// owned by the new row ID `owner`. A rowid-alias surrogate key gets
+        /// fresh values above the table's maximum, recorded in
+        /// `temp._clone_ids` so that child rows can follow their parent.
+        /// Returns that key column, if the table has one.
+        fn clone_rows(
+            conn: &rusqlite::Connection,
+            table: &str,
+            from: &str,
+            owner: &str,
+            overrides: &[(&str, String)],
+        ) -> rusqlite::Result<Option<String>> {
+            let cols = columns(conn, table)?;
+            let key = match cols.iter().filter(|(_, _, pk)| *pk > 0).collect::<Vec<_>>()[..] {
+                [(name, col_type, 1)]
+                    if col_type.eq_ignore_ascii_case("INTEGER") && name != "blob_id" =>
+                {
+                    Some(name.clone())
+                }
+                _ => None,
+            };
+            let override_for = |name: &str| {
+                overrides
+                    .iter()
+                    .find(|(column, _)| *column == name)
+                    .map(|(_, expr)| expr.clone())
+            };
+            let mut new_key = None;
+            if let Some(key) = &key {
+                let base: i64 = conn.query_row(
+                    &format!("SELECT COALESCE(MAX(\"{key}\"), 0) FROM \"{table}\""),
+                    [],
+                    |row| row.get(0),
+                )?;
+                let expr = override_for(key).unwrap_or_else(|| {
+                    format!("{base} + ROW_NUMBER() OVER (ORDER BY {owner}, src.\"{key}\")")
+                });
+                conn.execute(
+                    &format!(
+                        "INSERT INTO temp._clone_ids(tbl, old_id, new_id)
+                         SELECT ?1, src.\"{key}\", {expr} {from}"
+                    ),
+                    [table],
+                )?;
+                new_key = Some(expr);
+            }
+            let names = cols
+                .iter()
+                .map(|(name, _, _)| format!("\"{name}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let values = cols
+                .iter()
+                .map(|(name, _, _)| {
+                    if key.as_ref() == Some(name) {
+                        new_key.clone().unwrap()
+                    } else {
+                        override_for(name).unwrap_or_else(|| format!("src.\"{name}\""))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            conn.execute(
+                &format!("INSERT INTO \"{table}\"({names}) SELECT {values} {from}"),
+                [],
+            )?;
+            Ok(key)
+        }
+
+        let tx = conn.transaction()?;
+        let tables: Vec<String> = tx
+            .prepare(
+                "SELECT name FROM sqlite_master
+                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+                 ORDER BY name",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let count = |table: &str| -> rusqlite::Result<i64> {
+            tx.query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |row| {
+                row.get(0)
+            })
+        };
+        let before = tables
+            .iter()
+            .map(|table| count(table))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let seed_blob_id: i64 = tx.query_row(
+            "SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = 'rust' AND parse_variant = x''",
+            [seed_oid],
+            |row| row.get(0),
+        )?;
+        let max_blob_id: i64 = tx.query_row("SELECT MAX(id) FROM blobs", [], |row| row.get(0))?;
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS temp._clone_blobs;
+             CREATE TEMP TABLE _clone_blobs(blob_id INTEGER PRIMARY KEY, blob_oid TEXT NOT NULL);
+             DROP TABLE IF EXISTS temp._clone_ids;
+             CREATE TEMP TABLE _clone_ids(
+               tbl TEXT NOT NULL, old_id INTEGER NOT NULL, new_id INTEGER NOT NULL,
+               PRIMARY KEY(tbl, new_id));",
+        )?;
+        {
+            let mut insert_clone =
+                tx.prepare("INSERT INTO temp._clone_blobs(blob_id, blob_oid) VALUES(?1, ?2)")?;
+            for (blob_id, oid) in (max_blob_id + 1..).zip(clone_oids) {
+                insert_clone.execute(params![blob_id, oid])?;
+            }
+        }
+
+        // Tables without a `blob_id` column belong to a blob only through a
+        // foreign key to a parent's surrogate key, as `surface_ids` does
+        // through `surface_sets.set_id`. Map each parent to those children.
+        /// A child table's foreign key to a parent table. A composite key is
+        /// listed once, by its first column.
+        struct ChildKey {
+            table: String,
+            column: String,
+            to: Option<String>,
+            composite: bool,
+        }
+        let mut children: HashMap<String, Vec<ChildKey>> = HashMap::default();
+        let mut has_blob_id = HashSet::default();
+        let mut unsupported = Vec::new();
+        for table in &tables {
+            if columns(&tx, table)?
+                .iter()
+                .any(|(name, _, _)| name == "blob_id")
+            {
+                has_blob_id.insert(table.clone());
+                continue;
+            }
+            let fks: Vec<(i64, i64, String, String, Option<String>)> = tx
+                .prepare(&format!("PRAGMA foreign_key_list(\"{table}\")"))?
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            for (id, _, parent, from, to) in fks.iter().filter(|fk| fk.1 == 0) {
+                let composite = fks.iter().any(|fk| fk.0 == *id && fk.1 > 0);
+                children.entry(parent.clone()).or_default().push(ChildKey {
+                    table: table.clone(),
+                    column: from.clone(),
+                    to: to.clone(),
+                    composite,
+                });
+            }
+        }
+
+        // Production write order: `blobs`, base blob tables, `blob_meta` and
+        // its manifests, `source_*` / `resolution_*` child tables (whose
+        // triggers check `blob_meta`), per-family `*_manifests`, and the
+        // top-level seal manifests last. Children follow their parent.
+        let rank = |name: &str| match name {
+            "blobs" => 0u8,
+            "blob_meta" => 2,
+            "blob_optional_fact_manifest" | "blob_reference_fact_manifests" => 3,
+            "source_fact_manifests" | "resolution_fragment_interiors" | "surface_sets" => 6,
+            n if n.ends_with("_manifests") || n.ends_with("_manifest") => 5,
+            n if n.starts_with("source_") || n.starts_with("resolution_") => 4,
+            _ => 1,
+        };
+        let mut owned: Vec<&String> = tables
+            .iter()
+            .filter(|table| *table == "blobs" || has_blob_id.contains(*table))
+            .collect();
+        owned.sort_by_key(|table| (rank(table), *table));
+
+        let mut cloned = HashSet::default();
+        for table in owned {
+            let seed_filter = if table == "blobs" { "id" } else { "blob_id" };
+            let has_seed_rows: bool = tx.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM \"{table}\" WHERE {seed_filter} = ?1)"),
+                [seed_blob_id],
+                |row| row.get(0),
+            )?;
+            if !has_seed_rows {
+                continue;
+            }
+            // Sealed manifests are written as 'building' and then sealed, as
+            // the writer does; a clone's publication witness is the one its
+            // own `blob_meta` row received.
+            let seal_staged = matches!(
+                table.as_str(),
+                "source_fact_manifests" | "resolution_fragment_interiors"
+            );
+            let mut overrides = vec![(seed_filter, "c.blob_id".to_owned())];
+            if table == "blobs" {
+                overrides.push(("blob_oid", "c.blob_oid".to_owned()));
+            }
+            if seal_staged {
+                overrides.push(("publication_state", "'building'".to_owned()));
+            }
+            if table != "blob_meta" {
+                overrides.push((
+                    "publication_witness",
+                    "(SELECT meta.publication_witness FROM blob_meta AS meta \
+                     WHERE meta.blob_id = c.blob_id)"
+                        .to_owned(),
+                ));
+            }
+            let from = format!(
+                "FROM \"{table}\" AS src CROSS JOIN temp._clone_blobs AS c \
+                 WHERE src.{seed_filter} = {seed_blob_id}"
+            );
+            let mut parents = Vec::new();
+            if let Some(key) = clone_rows(&tx, table, &from, "c.blob_id", &overrides)? {
+                parents.push((table.clone(), key));
+            }
+            if seal_staged {
+                tx.execute(
+                    &format!(
+                        "UPDATE \"{table}\" SET publication_state = 'complete'
+                         WHERE blob_id IN (SELECT blob_id FROM temp._clone_blobs)"
+                    ),
+                    [],
+                )?;
+            }
+            cloned.insert(table.clone());
+            while let Some((parent, key)) = parents.pop() {
+                for ChildKey {
+                    table: child,
+                    column,
+                    to,
+                    composite,
+                } in children.get(&parent).into_iter().flatten()
+                {
+                    // The final count check keeps an empty child table empty.
+                    if count(child)? == 0 {
+                        continue;
+                    }
+                    if *composite {
+                        unsupported.push(format!("{child}: composite foreign key to {parent}"));
+                        continue;
+                    }
+                    if to.as_ref().is_some_and(|to| *to != key) {
+                        unsupported.push(format!("{child}: foreign key to {parent}.{to:?}"));
+                        continue;
+                    }
+                    if !cloned.insert(child.clone()) {
+                        unsupported.push(format!("{child}: more than one cloned parent"));
+                        continue;
+                    }
+                    let from = format!(
+                        "FROM \"{child}\" AS src JOIN temp._clone_ids AS m \
+                         ON m.tbl = '{parent}' AND m.old_id = src.\"{column}\""
+                    );
+                    let overrides = [(column.as_str(), "m.new_id".to_owned())];
+                    if let Some(key) = clone_rows(&tx, child, &from, "m.new_id", &overrides)? {
+                        parents.push((child.clone(), key));
+                    }
+                }
+            }
+        }
+        let counts = tables
+            .iter()
+            .zip(before)
+            .map(|(table, before)| Ok((table.clone(), before, count(table)?)))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        tx.execute_batch("DROP TABLE temp._clone_blobs; DROP TABLE temp._clone_ids;")?;
+        tx.commit()?;
+        Ok(CloneReport {
+            counts,
+            cloned,
+            unsupported,
+        })
+    }
+
     #[test]
     #[expect(
         clippy::disallowed_methods,
@@ -3600,26 +4009,44 @@ helper::wrap! {
             .map(|index| oid_for(format!("canonical generic import plan blob {index}").as_bytes()))
             .collect();
         let requested: Vec<_> = oids.iter().take(900).map(ToString::to_string).collect();
-        let prepared = oids
-            .iter()
-            .map(|oid| {
-                AnalyzerStore::prepare_parsed_blob(
-                    &brokk_bifrost_core::gitblob::BlobKey::unvaried(*oid, "rust"),
-                    generation,
-                    &RustAdapter::for_tests(),
-                    Arc::new(state.clone()),
-                )
-            })
-            .collect::<Result<Vec<_>>>()
-            .unwrap();
+        // Persist one real seed blob through the production writer, then clone
+        // its production-written SQLite rows to the remaining 4,095 blob IDs.
+        // Replicating inside SQLite preserves the exact 4,096-blob cardinality
+        // and real-writer row shapes without repeating 4,096 full prepare +
+        // persist cycles (#14693, #14704).
+        let seed_oid = oids[0];
+        let prepared = vec![
+            AnalyzerStore::prepare_parsed_blob(
+                &brokk_bifrost_core::gitblob::BlobKey::unvaried(seed_oid, "rust"),
+                generation,
+                &RustAdapter::for_tests(),
+                Arc::new(state.clone()),
+            )
+            .unwrap(),
+        ];
         let (outcomes, stats) =
             store.persist_prepared_blobs(prepared, PersistBatchTargets::PRODUCTION);
-        assert_eq!(stats.committed_blobs, oids.len());
+        assert_eq!(
+            stats.committed_blobs, 1,
+            "seed blob must go through the real writer: {stats:?}"
+        );
         assert_eq!(
             stats.failed_blobs, 0,
-            "persisted canonical import rows: {stats:?}"
+            "persisted canonical import seed rows: {stats:?}"
         );
         assert!(outcomes.iter().all(|outcome| outcome.error.is_none()));
+        replicate_persisted_blob_rows(&store, seed_oid, &oids[1..]);
+        {
+            let conn = store.read_conn().unwrap();
+            let blob_count: usize = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM blobs WHERE lang = 'rust' AND parse_variant = x''",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(blob_count, oids.len());
+        }
 
         let placeholders = chunk_placeholders(&requested);
         assert_eq!(requested.len(), 900);
@@ -3680,29 +4107,32 @@ helper::wrap! {
                     .values()
                     .all(|route| route.item_macros.len() == 1 && route.item_macros[0].exported)
             );
-            let properties = store
-                .rust_declaration_properties(
-                    &brokk_bifrost_core::gitblob::BlobKey::unvaried(oids[0], "rust"),
-                    generation,
-                    &RustAdapter::for_tests(),
-                    &file,
-                    &|| true,
-                )
-                .unwrap()
-                .unwrap();
-            assert_eq!(properties.len(), 5);
-            assert_eq!(
-                properties
-                    .iter()
-                    .find(|(unit, _)| unit.identifier() == "Tuple")
+            // The persisted seed and a replicated clone must both decode.
+            for oid in [oids[0], oids[1]] {
+                let properties = store
+                    .rust_declaration_properties(
+                        &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "rust"),
+                        generation,
+                        &RustAdapter::for_tests(),
+                        &file,
+                        &|| true,
+                    )
                     .unwrap()
-                    .1
-                    .value_constructor
-                    .as_ref()
-                    .unwrap()
-                    .field_visibilities,
-                [RustVisibility::Public, RustVisibility::Private]
-            );
+                    .unwrap();
+                assert_eq!(properties.len(), 5);
+                assert_eq!(
+                    properties
+                        .iter()
+                        .find(|(unit, _)| unit.identifier() == "Tuple")
+                        .unwrap()
+                        .1
+                        .value_constructor
+                        .as_ref()
+                        .unwrap()
+                        .field_visibilities,
+                    [RustVisibility::Public, RustVisibility::Private]
+                );
+            }
             let conn = store.read_conn().unwrap();
             let blob_id: i64 = conn
                 .query_row(

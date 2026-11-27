@@ -132,7 +132,7 @@ mod js_ts_extraction_root {
             .unwrap();
         assert!(read.facts.declarations.is_empty());
         assert!(read.facts.types.is_empty());
-        store.conn.execute(|conn| {
+        store.conn.execute_fixture(|conn| {
         assert!(conn.execute("UPDATE source_js_ts_manifests SET payload_bytes = payload_bytes", []).is_err());
         assert!(conn.execute("UPDATE blob_meta SET js_ts_source_version = NULL", []).is_err());
         conn.execute_batch("DROP TRIGGER source_js_ts_manifests_no_delete_after_seal; DELETE FROM source_js_ts_manifests;")?;
@@ -168,7 +168,7 @@ mod js_ts_extraction_root {
                 .unwrap();
             store
                 .conn
-                .execute(|conn| {
+                .execute_fixture(|conn| {
                     conn.execute_batch("DROP TRIGGER source_js_ts_types_no_update_after_seal;")?;
                     assert!(conn.execute(corruption, []).is_err());
                     conn.execute_batch("PRAGMA ignore_check_constraints=ON;")?;

@@ -2536,6 +2536,7 @@ fn model_declared_class_inventory(
             .unwrap();
     }
     let request = SemanticModelActivationRequest {
+        release_selection: Default::default(),
         host_activation:
             brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
         approximate_standard_libraries: Vec::new(),
@@ -3660,7 +3661,7 @@ fn java_import_context_snapshot_certificate() {
     let scope = AnalyzerQueryScope::new(&analyzer);
     let memo = analyzer
         .inner
-        .active_query_request_memo::<JavaImportContextSnapshots>()
+        .active_query_request_memo::<crate::analyzer::jvm::native_points::JvmImportContextSnapshots>()
         .unwrap();
     for (index, &offset) in points.iter().enumerate() {
         let (warm, reads) = resolve(offset);
@@ -3818,7 +3819,7 @@ fn java_import_context_snapshot_keeps_traced_and_untraced_contexts_apart() {
     let _scope = AnalyzerQueryScope::new(&analyzer);
     let memo = analyzer
         .inner
-        .active_query_request_memo::<JavaImportContextSnapshots>()
+        .active_query_request_memo::<crate::analyzer::jvm::native_points::JvmImportContextSnapshots>()
         .unwrap();
     let untraced_site = site(source);
     let untraced = resolve_java_type_bounded(
@@ -3881,7 +3882,9 @@ fn java_import_context_snapshot_operation_ordering() {
     };
     let publish = || {
         let operation = open();
-        let key = operation.jvm_import_context_snapshot_key(Language::Java, CALLER_PATH);
+        let key = operation
+            .jvm_import_context_snapshot_key(Language::Java, CALLER_PATH)
+            .unwrap();
         let (JavaImportContext::Ready { context, .. }, snapshot) = operation
             .jvm_import_context_with_snapshot(Language::Java, CALLER_PATH, &cancellation)
             .unwrap()
@@ -4322,4 +4325,252 @@ fn jvm_operation_lines_cover_every_request_range_exactly() {
     }
     // Opened while no request is: a warm-up or a path no tool call covers.
     lookup();
+}
+
+/// Resolve `names` in one request, and check that every point after the first
+/// restores the file's import context and answers exactly as a cold request.
+fn assert_points_restore_one_import_context<A>(
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
+    inner: &brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer<A>,
+    file: &brokk_bifrost_core::analyzer::model::ProjectFile,
+    source: &str,
+    names: &[&str],
+) where
+    A: brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter,
+{
+    use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+    use brokk_bifrost_analysis::analyzer::native_points::probe_native_definition;
+    use brokk_bifrost_core::analyzer::usages::reference_site::SourceLocationRequest;
+
+    let resolve = |name: &str| {
+        let start = source.rfind(name).unwrap();
+        let request = SourceLocationRequest {
+            file: file.clone(),
+            line: None,
+            column: None,
+            start_byte: Some(start),
+            end_byte: Some(start + name.len()),
+        };
+        let outcome = complete(
+            probe_native_definition(
+                analyzer,
+                &request,
+                source,
+                Default::default(),
+                &CancellationToken::new(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            outcome.status,
+            DefinitionLookupStatus::Resolved,
+            "{name}: {outcome:#?}"
+        );
+        format!("{outcome:?}")
+    };
+    let cold: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let _scope = AnalyzerQueryScope::new(analyzer);
+            resolve(name)
+        })
+        .collect();
+    let _scope = AnalyzerQueryScope::new(analyzer);
+    let memo = inner
+        .active_query_request_memo::<crate::analyzer::jvm::native_points::JvmImportContextSnapshots>()
+        .unwrap();
+    for (index, name) in names.iter().enumerate() {
+        assert_eq!(resolve(name), cold[index], "{name}");
+        assert_eq!(memo.entries.stats().entries, 1, "{name}");
+        assert_eq!(
+            memo.restores.load(std::sync::atomic::Ordering::Relaxed),
+            index,
+            "{name}: every point after the first restores the published context"
+        );
+    }
+}
+
+/// Resolve `names` twice in one request, each point in its own operation, and
+/// check that the second pass takes the first pass's pure persisted reads from
+/// the request (#15340) and answers exactly as a cold request.
+fn assert_points_share_point_reads<A>(
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
+    inner: &brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer<A>,
+    file: &brokk_bifrost_core::analyzer::model::ProjectFile,
+    source: &str,
+    names: &[&str],
+) -> usize
+where
+    A: brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter,
+{
+    use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+    use brokk_bifrost_analysis::analyzer::native_points::{
+        probe_native_definition, request_point_read_counts_for_test,
+    };
+    use brokk_bifrost_core::analyzer::usages::reference_site::SourceLocationRequest;
+
+    let resolve = |name: &str| {
+        let start = source.rfind(name).unwrap();
+        let request = SourceLocationRequest {
+            file: file.clone(),
+            line: None,
+            column: None,
+            start_byte: Some(start),
+            end_byte: Some(start + name.len()),
+        };
+        format!(
+            "{:?}",
+            complete(
+                probe_native_definition(
+                    analyzer,
+                    &request,
+                    source,
+                    Default::default(),
+                    &CancellationToken::new(),
+                )
+                .unwrap(),
+            )
+        )
+    };
+    let cold: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let _scope = AnalyzerQueryScope::new(analyzer);
+            resolve(name)
+        })
+        .collect();
+    let (_, hits_before) = request_point_read_counts_for_test(inner);
+    let _scope = AnalyzerQueryScope::new(analyzer);
+    for (index, name) in names.iter().enumerate() {
+        assert_eq!(resolve(name), cold[index], "{name}");
+    }
+    let (published, hits_first) = request_point_read_counts_for_test(inner);
+    assert!(published > 0, "the first pass publishes its point reads");
+    for (index, name) in names.iter().enumerate() {
+        assert_eq!(resolve(name), cold[index], "{name}: second pass");
+    }
+    let (republished, hits_second) = request_point_read_counts_for_test(inner);
+    assert_eq!(
+        republished, published,
+        "the second pass reads no row the first pass published"
+    );
+    assert!(
+        hits_second > hits_first && hits_first >= hits_before,
+        "the second pass takes its rows from the request: {hits_before} {hits_first} {hits_second}"
+    );
+    published
+}
+
+const WILDCARD_IMPORT_CALLS: [&str; 3] = ["first", "second", "third"];
+const WILDCARD_IMPORT_PACKS: &str = r#"{"schema_version":1,"ecosystems":[],"enable":[]}"#;
+
+fn hermetic_empty_jvm_repository() -> (tempfile::TempDir, AnalyzerConfig) {
+    let empty_repository = tempfile::tempdir().unwrap();
+    let mut config = brokk_bifrost_analysis::test_support::hermetic_jvm_config();
+    config.jvm.external_dependencies.repository_roots = vec![empty_repository.path().to_path_buf()];
+    config.jvm.external_dependencies.gradle_cache_roots =
+        vec![empty_repository.path().to_path_buf()];
+    (empty_repository, config)
+}
+
+/// A Scala file whose three calls bind through one wildcard import.
+fn scala_wildcard_import_calls() -> (
+    tempfile::TempDir,
+    BuiltInlineTestProject,
+    crate::analyzer::ScalaAnalyzer,
+    &'static str,
+    &'static str,
+) {
+    let source = "package use\n\nimport dep.Helper._\n\nobject Use {\n  def run(): Int = first() + second() + third()\n}\n";
+    let path = "src/main/scala/use/Use.scala";
+    let fixture = InlineTestProject::with_language(Language::Scala)
+        .file(path, source)
+        .file(
+            "src/main/scala/dep/Helper.scala",
+            "package dep\n\nobject Helper {\n  def first(): Int = 1\n  def second(): Int = 2\n  def third(): Int = 3\n}\n",
+        )
+        .file(".bifrost/packs.json", WILDCARD_IMPORT_PACKS)
+        .build();
+    let (repository, config) = hermetic_empty_jvm_repository();
+    let analyzer = crate::analyzer::ScalaAnalyzer::new_with_config(fixture.project_dyn(), config);
+    let _inventory = analyzer.external_declaration_index();
+    (repository, fixture, analyzer, path, source)
+}
+
+/// A Kotlin file whose three calls bind through one star import.
+fn kotlin_wildcard_import_calls() -> (
+    tempfile::TempDir,
+    BuiltInlineTestProject,
+    crate::analyzer::KotlinAnalyzer,
+    &'static str,
+    &'static str,
+) {
+    let source = "package use\n\nimport dep.*\n\nfun run(): Int = first() + second() + third()\n";
+    let path = "src/main/kotlin/use/Use.kt";
+    let fixture = InlineTestProject::with_language(Language::Kotlin)
+        .file(path, source)
+        .file(
+            "src/main/kotlin/dep/Helper.kt",
+            "package dep\n\nfun first(): Int = 1\nfun second(): Int = 2\nfun third(): Int = 3\n",
+        )
+        .file(".bifrost/packs.json", WILDCARD_IMPORT_PACKS)
+        .build();
+    let (repository, config) = hermetic_empty_jvm_repository();
+    let analyzer = crate::analyzer::KotlinAnalyzer::new_with_config(fixture.project_dyn(), config);
+    let _inventory = analyzer.external_declaration_index();
+    (repository, fixture, analyzer, path, source)
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#14711: each Kotlin or Scala point rebuilt its whole file's import context, so one file's call targets used a rule's entire deadline"
+)]
+fn kotlin_and_scala_points_restore_one_import_context_per_request() {
+    let (_repository, fixture, analyzer, path, source) = scala_wildcard_import_calls();
+    assert_points_restore_one_import_context(
+        &analyzer,
+        analyzer.tree_sitter_analyzer(),
+        &fixture.file(path),
+        source,
+        &WILDCARD_IMPORT_CALLS,
+    );
+    let (_repository, fixture, analyzer, path, source) = kotlin_wildcard_import_calls();
+    assert_points_restore_one_import_context(
+        &analyzer,
+        analyzer.tree_sitter_analyzer(),
+        &fixture.file(path),
+        source,
+        &WILDCARD_IMPORT_CALLS,
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#15340: every Kotlin or Scala point operation reread the pure persisted rows of the file it resolves in, 93% of one request's SQL reads"
+)]
+fn kotlin_and_scala_points_share_point_reads_per_request() {
+    let (_repository, fixture, analyzer, path, source) = scala_wildcard_import_calls();
+    let scala_reads = assert_points_share_point_reads(
+        &analyzer,
+        analyzer.tree_sitter_analyzer(),
+        &fixture.file(path),
+        source,
+        &WILDCARD_IMPORT_CALLS,
+    );
+    assert!(
+        scala_reads > 0,
+        "the Scala request publishes the point reads its later points reuse"
+    );
+    let (_repository, fixture, analyzer, path, source) = kotlin_wildcard_import_calls();
+    let kotlin_reads = assert_points_share_point_reads(
+        &analyzer,
+        analyzer.tree_sitter_analyzer(),
+        &fixture.file(path),
+        source,
+        &WILDCARD_IMPORT_CALLS,
+    );
+    assert!(
+        kotlin_reads > 0,
+        "the Kotlin request publishes the point reads its later points reuse"
+    );
 }

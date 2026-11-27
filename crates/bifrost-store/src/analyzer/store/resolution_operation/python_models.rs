@@ -309,9 +309,14 @@ impl super::python_demand::PythonRules<'_, '_, '_> {
         let (constructed_class, exact) = if allocators.is_empty() {
             (Some(token), true)
         } else if let [allocator] = allocators.as_slice() {
-            let analyzer = self.ready.analyzer.expect("model authority");
-            let authority = analyzer.model_authority().expect("model authority");
-            let active = analyzer.active_models().expect("active models");
+            let Some(analyzer) = self.ready.analyzer else {
+                return Ok(None);
+            };
+            let (Some(authority), Some(active)) =
+                (analyzer.model_authority(), analyzer.active_models())
+            else {
+                return Ok(None);
+            };
             let results = authority
                 .model_callable_results(
                     &allocator.member,

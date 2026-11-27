@@ -16,6 +16,8 @@ use crate::analyzer::store::LimitedQueryRows;
 use crate::analyzer::{
     CodeUnit, FqName, IAnalyzer, Language, Project, ProjectFile, Range, SummaryFileProjection,
 };
+use brokk_bifrost_store_api::cache_budget::RetainedHeap;
+use brokk_bifrost_store_api::cache_budget::retained_read_key;
 
 use brokk_bifrost_core::analyzer::reuse_verdict::{
     CarriesReuseVerdict, ExecutionCause, ReuseVerdict,
@@ -227,36 +229,36 @@ impl<T> ReplayableQueryCacheValue<T> {
 impl QueryCacheBuildReceipt {
     /// Raw: compared with `MAX_REPLAYABLE_RECEIPT_BYTES`, unchanged until the R follow-up.
     fn retained_bytes(&self) -> usize {
-        let mut heap = crate::analyzer::store::cache_budget::RetainedHeap::default();
-        heap.slice(&self.keys);
-        for key in self.keys.iter() {
-            crate::analyzer::store::cache_budget::retained_read_key(&mut heap, key);
-        }
-        std::mem::size_of::<QueryCacheBuildReceipt>()
-            + heap.total()
-            + self
-                .reasons
-                .iter()
-                .map(|reason| std::mem::size_of_val(reason) + reason.retained_payload_bytes())
-                .sum::<usize>()
+        self.bytes_with_heap(RetainedHeap::default())
     }
-}
 
-impl QueryCacheBuildReceipt {
     /// Allocated: the region charge.
     pub fn allocated_bytes(&self) -> usize {
-        let mut heap = crate::analyzer::store::cache_budget::RetainedHeap::allocated();
+        self.bytes_with_heap(RetainedHeap::allocated())
+    }
+
+    fn bytes_with_heap(&self, mut heap: RetainedHeap) -> usize {
+        self.retain_completion(&mut heap);
         heap.slice(&self.keys);
         for key in self.keys.iter() {
-            crate::analyzer::store::cache_budget::retained_read_key(&mut heap, key);
+            retained_read_key(&mut heap, key);
         }
-        std::mem::size_of::<QueryCacheBuildReceipt>()
-            + heap.total()
-            + self
-                .reasons
-                .iter()
-                .map(|reason| std::mem::size_of_val(reason) + reason.allocated_payload_bytes())
-                .sum::<usize>()
+        self.retain_reasons(&mut heap);
+        std::mem::size_of::<QueryCacheBuildReceipt>() + heap.total()
+    }
+
+    fn retain_completion(&self, heap: &mut RetainedHeap) {
+        if let Some(completion) = &self.completion {
+            heap.add_allocation(std::mem::size_of_val(completion.as_ref()));
+            completion.retained_heap(heap);
+        }
+    }
+
+    fn retain_reasons(&self, heap: &mut RetainedHeap) {
+        heap.vec(&self.reasons);
+        for reason in &self.reasons {
+            super::query_content::retained_reason(reason, heap);
+        }
     }
 }
 
@@ -266,21 +268,83 @@ const MAX_REPLAYABLE_RECEIPT_BYTES: usize = 1 << 20;
 /// unattributed crossing is kept and replayed on every hit: the enclosing
 /// ledger, not this cell, refuses durable reuse of such an answer.
 fn replayable_receipt_admitted(receipt: &QueryCacheBuildReceipt) -> bool {
+    replayable_receipt_admitted_labeled(receipt, "unlabeled", || "-".to_owned())
+}
+
+fn replayable_receipt_admitted_labeled(
+    receipt: &QueryCacheBuildReceipt,
+    producer: &str,
+    subject: impl FnOnce() -> String,
+) -> bool {
     if receipt.channels.reuse_refused {
         return false;
     }
     let receipt_bytes = receipt.retained_bytes();
     if receipt_bytes > MAX_REPLAYABLE_RECEIPT_BYTES {
         crate::profiling::note_with(|| {
-            format!(
-                "policy.units unbounded origin={}:{} cause=cache_fill receipt_bytes={receipt_bytes} cap={MAX_REPLAYABLE_RECEIPT_BYTES}",
-                file!(),
-                line!()
-            )
+            oversized_receipt_note(receipt, receipt_bytes, producer, &subject())
         });
         return false;
     }
     true
+}
+
+fn oversized_receipt_note(
+    receipt: &QueryCacheBuildReceipt,
+    receipt_bytes: usize,
+    producer: &str,
+    subject: &str,
+) -> String {
+    use crate::analyzer::read_ledger::{LookupKind, ReadKey};
+    use std::fmt::Write as _;
+
+    let mut heap = RetainedHeap::default();
+    receipt.retain_completion(&mut heap);
+    let completion_bytes = heap.bytes();
+    let mut buckets = HashMap::<_, (usize, usize)>::default();
+    for key in receipt.keys.iter() {
+        let kind = match key {
+            ReadKey::File { .. } => ("file", ""),
+            ReadKey::Index { .. } => ("index", ""),
+            ReadKey::PathAbsent { .. } => ("path_absent", ""),
+            ReadKey::Lookup {
+                kind: LookupKind::Derivation(id),
+                ..
+            } => ("derivation.", id.0),
+            ReadKey::Lookup { kind, .. } => ("lookup.", kind.stable_label()),
+            ReadKey::Artifact { .. } => ("artifact", ""),
+            ReadKey::Scope { .. } => ("scope", ""),
+            ReadKey::Models(_) => ("models", ""),
+            ReadKey::Policy { .. } => ("policy", ""),
+            ReadKey::Configuration(_) => ("configuration", ""),
+            ReadKey::Epoch(_) => ("epoch", ""),
+        };
+        let before = heap.bytes();
+        retained_read_key(&mut heap, key);
+        let (count, bytes) = buckets.entry(kind).or_default();
+        *count += 1;
+        *bytes += std::mem::size_of::<ReadKey>() + heap.bytes() - before;
+    }
+    let before_reasons = heap.bytes();
+    receipt.retain_reasons(&mut heap);
+    let reasons_bytes = heap.bytes() - before_reasons;
+    let mut buckets = buckets.into_iter().collect::<Vec<_>>();
+    buckets.sort_unstable_by_key(|(kind, (_, bytes))| (std::cmp::Reverse(*bytes), *kind));
+
+    let total_keys = receipt.keys.len();
+    let mut note = format!(
+        "policy.units unbounded origin={}:{} cause=cache_fill receipt_bytes={receipt_bytes} cap={MAX_REPLAYABLE_RECEIPT_BYTES} producer={producer} subject={subject:?} total_keys={total_keys} reasons_bytes={reasons_bytes} completion_bytes={completion_bytes} key_kinds=[",
+        file!(),
+        line!()
+    );
+    for (index, ((kind, detail), (count, bytes))) in buckets.into_iter().take(8).enumerate() {
+        if index > 0 {
+            note.push(',');
+        }
+        write!(note, "{kind}{detail}:{count}:{bytes}").expect("write to String");
+    }
+    note.push(']');
+    note
 }
 
 impl<T> std::ops::Deref for ReplayableQueryCacheValue<T> {
@@ -349,6 +413,7 @@ pub fn replayable_query_cache_cell<T: Clone + Send + Sync + 'static>(
 pub struct QueryCacheBuildReceipt {
     keys: Arc<[crate::analyzer::ReadKey]>,
     reasons: Vec<crate::analyzer::QueryReadIncomplete>,
+    completion: Option<Box<super::query_content::CapturedCompletion>>,
     channels: brokk_bifrost_core::analyzer::memo_attribution::ReadChannels,
     runtime_cache_touched: bool,
 }
@@ -373,6 +438,19 @@ impl CarriesReuseVerdict for QueryCacheBuildReceipt {
 }
 
 impl QueryCacheBuildReceipt {
+    fn from_capture(
+        reads: &crate::analyzer::ReadLedger,
+        completion: super::query_content::CapturedCompletion,
+    ) -> Self {
+        Self {
+            keys: Arc::from(reads.keys()),
+            reasons: completion.reasons(),
+            completion: (!completion.is_empty()).then(|| Box::new(completion)),
+            channels: reads.channels(),
+            runtime_cache_touched: reads.runtime_cache_touched(),
+        }
+    }
+
     pub fn stable_reasons(&self) -> &[crate::analyzer::QueryReadIncomplete] {
         debug_assert!(!self.has_unpinned_execution_dependences());
         &self.reasons
@@ -403,10 +481,12 @@ impl QueryCacheBuildReceipt {
     /// [`Self::has_execution_dependences`] instead.
     pub fn has_unpinned_execution_dependences(&self) -> bool {
         self.channels.unpinned_execution_dependences() > 0
-            || self
-                .reasons
-                .iter()
-                .any(|reason| reason.is_execution_dependent())
+            || self.reasons.iter().any(|reason| {
+                reason.is_execution_dependent()
+                    && !crate::analyzer::i_analyzer::current_request_pins_read_incompleteness(
+                        reason,
+                    )
+            })
     }
 
     /// Request memos may retain deterministic refusals and request-pinned
@@ -428,6 +508,37 @@ impl QueryCacheBuildReceipt {
             && !self.channels.reuse_refused
     }
 
+    /// A complete, content-only fill whose receipt alone exceeds
+    /// `MAX_REPLAYABLE_RECEIPT_BYTES`: every other refusal reason, an
+    /// execution, budget or request-pinned dependence, refused reuse or an
+    /// unattributed crossing, disqualifies it.
+    fn refused_only_by_receipt_size(&self) -> bool {
+        self.is_complete()
+            && self.completion.is_none()
+            && self.reuse_verdict().is_content()
+            && !self.channels.reuse_refused
+            && self.channels.unattributed_reads == 0
+            && self.retained_bytes() > MAX_REPLAYABLE_RECEIPT_BYTES
+    }
+
+    /// The receipt of a fill retained under one covering read: a fact whose
+    /// answer digest certifies the whole value.
+    fn covering(&self, read: crate::analyzer::ReadKey) -> Self {
+        debug_assert!(self.completion.is_none());
+        Self {
+            keys: Arc::from([read]),
+            reasons: Vec::new(),
+            completion: None,
+            // A cold caller whose ledger refused to persist the answer must
+            // not become a warm caller that persists it.
+            channels: brokk_bifrost_core::analyzer::memo_attribution::ReadChannels {
+                persistence_refusals: self.channels.persistence_refusals,
+                ..Default::default()
+            },
+            runtime_cache_touched: self.runtime_cache_touched,
+        }
+    }
+
     pub fn unattributed_reads(&self) -> usize {
         self.channels.unattributed_reads
     }
@@ -436,7 +547,9 @@ impl QueryCacheBuildReceipt {
         if self.runtime_cache_touched {
             crate::analyzer::i_analyzer::record_runtime_cache_touch_on_current_contexts();
         }
-        replay_captured_query_read_incompleteness(&self.reasons);
+        if let Some(completion) = &self.completion {
+            completion.replay();
+        }
         crate::analyzer::i_analyzer::replay_query_read_receipt_on_current_contexts(
             &self.keys,
             self.channels,
@@ -483,7 +596,7 @@ pub fn replay_captured_causes(
     for cause in causes {
         match cause.reason() {
             crate::analyzer::QueryReadIncomplete::StoreFailure(error) => {
-                crate::analyzer::i_analyzer::replay_captured_store_error(error.clone())
+                crate::analyzer::i_analyzer::replay_captured_store_cause(cause, error.clone())
             }
             _ => crate::analyzer::i_analyzer::replay_captured_cause(cause),
         }
@@ -495,19 +608,11 @@ pub fn capture_query_cache_build<T>(
     analyzer: &dyn IAnalyzer,
     build: impl FnOnce() -> T,
 ) -> (T, QueryCacheBuildReceipt) {
-    let ((value, reasons), reads) = crate::analyzer::capture_query_reads(analyzer, || {
-        let scope = crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
-        let value = build();
-        (value, scope.captured_read_incompleteness())
-    });
+    let (value, reads, completion) =
+        crate::analyzer::i_analyzer::capture_query_completion(analyzer, build);
     (
         value,
-        QueryCacheBuildReceipt {
-            keys: Arc::from(reads.keys()),
-            reasons,
-            channels: reads.channels(),
-            runtime_cache_touched: reads.runtime_cache_touched(),
-        },
+        QueryCacheBuildReceipt::from_capture(&reads, completion),
     )
 }
 
@@ -515,13 +620,9 @@ pub fn capture_query_cache_build<T>(
 pub fn capture_current_query_cache_build<T>(
     build: impl FnOnce() -> T,
 ) -> (T, QueryCacheBuildReceipt) {
-    let (value, reads, reasons) = crate::analyzer::i_analyzer::capture_current_query_reads(build);
-    let receipt = QueryCacheBuildReceipt {
-        keys: Arc::from(reads.keys()),
-        reasons,
-        channels: reads.channels(),
-        runtime_cache_touched: reads.runtime_cache_touched(),
-    };
+    let (value, reads, completion) =
+        crate::analyzer::i_analyzer::capture_current_query_reads(build);
+    let receipt = QueryCacheBuildReceipt::from_capture(&reads, completion);
     receipt.replay();
     (value, receipt)
 }
@@ -674,7 +775,10 @@ pub fn replayable_query_cache_fill<T>(
         });
     let mut incomplete = false;
     for reason in incompleteness {
-        incomplete |= reason.is_execution_dependent();
+        // A reason of an input the request pinned is forwarded as a
+        // request-pinned dependence, not as a failed fill (#14711).
+        incomplete |= reason.is_execution_dependent()
+            && !crate::analyzer::i_analyzer::current_request_pins_read_incompleteness(&reason);
         analyzer.record_query_incomplete(reason);
     }
     let snapshot_changed = analyzer.project().analysis_generation() != generation_before;
@@ -729,17 +833,39 @@ pub fn complete_replayable_query_cache_value<T>(
     analyzer: &dyn IAnalyzer,
     build: impl FnOnce() -> T,
 ) -> Result<ReplayableQueryCacheValue<T>, ReplayableQueryCacheValue<T>> {
-    capture_replayable_query_cache_value(analyzer, || complete_query_cache_fill(analyzer, build))
+    complete_replayable_query_cache_value_labeled(analyzer, "unlabeled", || "-".to_owned(), build)
+}
+
+/// Complete-only cache value with a profiling label for oversized receipts.
+#[doc(hidden)]
+pub fn complete_replayable_query_cache_value_labeled<T>(
+    analyzer: &dyn IAnalyzer,
+    producer: &str,
+    subject: impl FnOnce() -> String,
+    build: impl FnOnce() -> T,
+) -> Result<ReplayableQueryCacheValue<T>, ReplayableQueryCacheValue<T>> {
+    capture_replayable_query_cache_value_labeled(analyzer, producer, subject, || {
+        complete_query_cache_fill(analyzer, build)
+    })
 }
 
 pub(crate) fn capture_replayable_query_cache_value<T>(
     analyzer: &dyn IAnalyzer,
     build: impl FnOnce() -> Result<T, T>,
 ) -> Result<ReplayableQueryCacheValue<T>, ReplayableQueryCacheValue<T>> {
+    capture_replayable_query_cache_value_labeled(analyzer, "unlabeled", || "-".to_owned(), build)
+}
+
+fn capture_replayable_query_cache_value_labeled<T>(
+    analyzer: &dyn IAnalyzer,
+    producer: &str,
+    subject: impl FnOnce() -> String,
+    build: impl FnOnce() -> Result<T, T>,
+) -> Result<ReplayableQueryCacheValue<T>, ReplayableQueryCacheValue<T>> {
     let (attempt, receipt) = capture_query_cache_build(analyzer, build);
     let admitted = attempt.is_ok()
         && !receipt.has_execution_dependences()
-        && replayable_receipt_admitted(&receipt);
+        && replayable_receipt_admitted_labeled(&receipt, producer, subject);
     let value = attempt.unwrap_or_else(std::convert::identity);
     let receipt = Arc::new(receipt);
     let entry = |value| ReplayableQueryCacheValue {
@@ -839,8 +965,16 @@ pub type ReplayableDescendantMemo = ReplayableQueryCache<
     Option<brokk_bifrost_core::analyzer::capabilities::DirectDescendantIndex>,
 >;
 
+/// A descendant memo keyed by `K`: the index variant, or a language's richer
+/// key such as the variant and the model view.
 #[doc(hidden)]
-pub fn new_replayable_descendant_memo() -> ReplayableDescendantMemo {
+pub fn new_replayable_descendant_memo<K>() -> ReplayableQueryCache<
+    K,
+    Option<brokk_bifrost_core::analyzer::capabilities::DirectDescendantIndex>,
+>
+where
+    K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
+{
     build_replayable_query_cache(
         |value: &Option<brokk_bifrost_core::analyzer::capabilities::DirectDescendantIndex>| {
             value
@@ -919,23 +1053,124 @@ pub fn complete_descendant_query(
     brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer,
     brokk_bifrost_core::analyzer::capabilities::Cancelled,
 > {
+    complete_covered_descendant_query(
+        analyzer,
+        scope,
+        code_unit,
+        memo,
+        scope.variant(),
+        build,
+        record_complete,
+        None::<
+            fn(
+                &brokk_bifrost_core::analyzer::capabilities::DirectDescendantIndex,
+            ) -> Option<crate::analyzer::ReadKey>,
+        >,
+    )
+}
+
+/// [`complete_descendant_query`] for a language whose whole-workspace index is
+/// certified by one workspace fact. A complete whole-workspace fill whose
+/// receipt is over the replay cap is retained with `cover`'s read in place of
+/// its receipt, so later requests reuse it instead of rebuilding the index for
+/// each class (#14951). `cover` must name a fact whose answer digest is taken
+/// over the whole index: a consumer that replays the read is verified by
+/// recomputing that fact. A provider without a cover passes `None`. `cover`
+/// returns `None` when it stops early, for
+/// example on the scope's cancellation; the fill is then not retained. Only
+/// the whole-workspace variant is covered; a
+/// filtered answer also depends on the caller's file predicate, which no
+/// such digest covers.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn complete_covered_descendant_query<K>(
+    analyzer: &dyn IAnalyzer,
+    scope: &brokk_bifrost_core::analyzer::capabilities::DescendantIndexScope<'_>,
+    code_unit: &brokk_bifrost_core::analyzer::CodeUnit,
+    memo: &ReplayableQueryCache<
+        K,
+        Option<brokk_bifrost_core::analyzer::capabilities::DirectDescendantIndex>,
+    >,
+    key: K,
+    build: impl Fn() -> Option<brokk_bifrost_core::analyzer::capabilities::DirectDescendantIndex>,
+    record_complete: impl FnOnce(&crate::hash::HashSet<brokk_bifrost_core::analyzer::CodeUnit>),
+    cover: Option<
+        impl FnOnce(
+            &brokk_bifrost_core::analyzer::capabilities::DirectDescendantIndex,
+        ) -> Option<crate::analyzer::ReadKey>,
+    >,
+) -> Result<
+    brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer,
+    brokk_bifrost_core::analyzer::capabilities::Cancelled,
+>
+where
+    K: Clone + Eq + std::hash::Hash + Send + Sync + 'static,
+{
     use brokk_bifrost_core::analyzer::capabilities::{
         Cancelled, HierarchyAnswer, HierarchyOpenReason,
     };
     let answer = if scope.cancellation().is_cancelled() {
         None
     } else {
-        let entry = if let Some(entry) = memo.get(&scope.variant()) {
+        let entry = if let Some(entry) = memo.get(&key) {
             entry.receipt.replay();
             entry
         } else {
+            let generation = analyzer.project().analysis_generation();
             match replayable_descendant_fill(analyzer, scope, &build) {
                 Ok(entry) => {
                     let entry = Arc::new(entry);
-                    memo.insert(scope.variant(), Arc::clone(&entry));
+                    memo.insert(key, Arc::clone(&entry));
                     entry
                 }
-                Err(entry) => Arc::new(entry),
+                Err(mut entry) => {
+                    // This request already recorded the full receipt while it
+                    // built; later hits replay only the covering read. The
+                    // covering receipt is complete exactly when the full one
+                    // is, so this request answers from the retained entry.
+                    // Providers without a cover skip the receipt sizing.
+                    let cover = cover.filter(|_| {
+                        scope.variant()
+                            == brokk_bifrost_core::analyzer::capabilities::DescendantIndexVariant::WholeWorkspace
+                            && !scope.cancellation().is_cancelled()
+                            && entry.receipt.refused_only_by_receipt_size()
+                    });
+                    let covered = cover.is_some();
+                    let read = cover.and_then(|cover| entry.value.as_ref().and_then(cover));
+                    // Revalidate as the fill did: a generation change or a
+                    // cancellation of the scope or of the enclosing request
+                    // during the cover invalidates the index, which is then
+                    // neither retained nor served.
+                    let request_cancelled = analyzer
+                        .active_query_cancellation()
+                        .is_some_and(|cancellation| cancellation.is_cancelled());
+                    let valid = analyzer.project().analysis_generation() == generation
+                        && !scope.cancellation().is_cancelled()
+                        && !request_cancelled;
+                    if covered && !valid {
+                        // The scope's own cancellation is reported below. The
+                        // enclosing request's keeps its typed cause even when
+                        // the scope (a whole-workspace query) cannot be
+                        // cancelled.
+                        if request_cancelled {
+                            analyzer.record_query_incomplete(
+                                crate::analyzer::i_analyzer::QueryReadIncomplete::Cancelled,
+                            );
+                        }
+                        entry.value = None;
+                    }
+                    match read.filter(|_| valid) {
+                        Some(read) => {
+                            let covered = Arc::new(ReplayableQueryCacheValue {
+                                receipt: Arc::new(entry.receipt.covering(read)),
+                                value: entry.value,
+                            });
+                            memo.insert(key, Arc::clone(&covered));
+                            covered
+                        }
+                        None => Arc::new(entry),
+                    }
+                }
             }
         };
         // The receipt decides retention, not availability. A stopped class
@@ -1297,13 +1532,15 @@ pub fn dependency_pack_warning(
     location: &Path,
     message: String,
 ) -> crate::analyzer::semantic_model::DependencyPackDiagnostic {
-    crate::analyzer::semantic_model::DependencyPackDiagnostic {
-        severity: crate::analyzer::semantic_model::DependencyPackDiagnosticSeverity::Warning,
-        code: code.to_owned(),
-        dependency_id: None,
-        location: Some(location.display().to_string()),
-        message,
-    }
+    crate::analyzer::semantic_model::DependencyPackDiagnostic::new(
+        crate::analyzer::semantic_model::DependencyPackDiagnosticFields {
+            severity: crate::analyzer::semantic_model::DependencyPackDiagnosticSeverity::Warning,
+            code: code.to_owned(),
+            dependency_id: None,
+            location: Some(location.display().to_string()),
+            message,
+        },
+    )
 }
 
 #[doc(hidden)]
@@ -1963,7 +2200,7 @@ mod tests {
                             }
                             super::ReuseVerdict::ExecutionDependent(_) => {
                                 crate::analyzer::i_analyzer::record_store_error_on_current_contexts(
-                                    crate::analyzer::store::StoreError::new(
+                                    brokk_bifrost_store_api::error::StoreError::new(
                                         "initializer's own failure",
                                     ),
                                 );
@@ -2071,7 +2308,7 @@ mod tests {
                     // The fault belongs to the initializer's own reads. A clean
                     // independent fill under a failed parent is valid (#11701).
                     crate::analyzer::i_analyzer::record_store_error_on_current_contexts(
-                        crate::analyzer::store::StoreError::new("leader's own failed read"),
+                        brokk_bifrost_store_api::error::StoreError::new("leader's own failed read"),
                     );
                     assert!(scope.store_error().is_some());
                     assert!(brokk_bifrost_core::analyzer::carried_context::request_store_failed());
@@ -2143,7 +2380,7 @@ mod tests {
             let outer = AnalyzerQueryScope::new(&analyzer);
             assert!(outer.store_error().is_none());
             crate::analyzer::i_analyzer::record_store_error_on_current_contexts(
-                crate::analyzer::store::StoreError::new("failed parent"),
+                brokk_bifrost_store_api::error::StoreError::new("failed parent"),
             );
             assert!(
                 outer.store_error().is_some(),
@@ -2306,9 +2543,9 @@ mod tests {
     )]
     fn descendant_fill_rejects_invalid_values_before_any_consumer_replays() {
         use crate::analyzer::read_ledger::DerivationExecutionCause;
-        use crate::analyzer::store::StoreError;
         use crate::analyzer::{OverlayProject, QueryReadIncomplete, TestProject};
         use brokk_bifrost_core::analyzer::capabilities::DescendantIndexScope;
+        use brokk_bifrost_store_api::error::StoreError;
         use std::sync::Arc;
 
         let root = tempfile::tempdir().unwrap();
@@ -2398,14 +2635,107 @@ mod tests {
     }
 
     #[test]
+    fn oversized_receipt_note_reports_largest_key_kinds() {
+        use super::super::query_content::CapturedCompletion;
+        use super::{MAX_REPLAYABLE_RECEIPT_BYTES, QueryCacheBuildReceipt, oversized_receipt_note};
+        use crate::analyzer::QueryReadIncomplete;
+        use crate::analyzer::read_ledger::{IndexFamily, LookupKind, LookupQuestion, ReadKey};
+        use brokk_bifrost_semantic::analyzer::semantic::{
+            StableDigest, derivation::DerivationKindId, invalidation::DerivedArtifactId,
+        };
+
+        let digest = StableDigest::sha256("fixture");
+        let lookup = |kind, path: &str| {
+            ReadKey::lookup(
+                kind,
+                LookupQuestion::RustPlacedDeclaration {
+                    blob: [0; 20],
+                    declaration: 0,
+                    rel_path: path.into(),
+                },
+                digest,
+            )
+        };
+        let chunk = "x".repeat(MAX_REPLAYABLE_RECEIPT_BYTES);
+        let reasons = vec![QueryReadIncomplete::SemanticEvidenceGap("reason".into())];
+        let mut receipt = QueryCacheBuildReceipt {
+            keys: vec![
+                ReadKey::Epoch(digest),
+                ReadKey::Models(digest),
+                ReadKey::Configuration(digest),
+                ReadKey::Policy {
+                    semantic_hash: digest,
+                    source: digest,
+                },
+                ReadKey::artifact(DerivedArtifactId::semantic_artifact(digest), Some("a.rs")),
+                ReadKey::index(IndexFamily::DefinitionIdentifier, b"name".as_slice()),
+                ReadKey::path_absent(Language::Rust, "missing.rs"),
+                lookup(
+                    LookupKind::Derivation(DerivationKindId("test_derivation")),
+                    "some.rs",
+                ),
+                lookup(LookupKind::DeclarationFacts, &chunk),
+                lookup(LookupKind::DeclarationFacts, "src/lib.rs"),
+            ]
+            .into(),
+            completion: Some(Box::new(CapturedCompletion::unowned(&reasons))),
+            reasons,
+            channels: Default::default(),
+            runtime_cache_touched: false,
+        };
+        let receipt_bytes = receipt.retained_bytes();
+        assert!(receipt_bytes > MAX_REPLAYABLE_RECEIPT_BYTES);
+        let note =
+            oversized_receipt_note(&receipt, receipt_bytes, "producer_name", "src/test file.rs");
+        assert!(note.starts_with("policy.units unbounded origin="), "{note}");
+        assert!(note.contains(&format!(
+            " cause=cache_fill receipt_bytes={receipt_bytes} cap={MAX_REPLAYABLE_RECEIPT_BYTES} producer=producer_name subject=\"src/test file.rs\" total_keys=10 reasons_bytes="
+        )), "{note}");
+        assert!(note.contains(" completion_bytes="), "{note}");
+        let histogram = note
+            .split_once(" key_kinds=[")
+            .unwrap()
+            .1
+            .strip_suffix(']')
+            .unwrap();
+        let buckets: Vec<_> = histogram.split(',').collect();
+        assert_eq!(buckets.len(), 8);
+        assert_eq!(
+            buckets[0],
+            format!(
+                "lookup.declaration_facts:2:{}",
+                2 * std::mem::size_of::<ReadKey>() + chunk.len() + "src/lib.rs".len()
+            )
+        );
+        assert!(
+            buckets
+                .iter()
+                .any(|bucket| bucket.starts_with("derivation.test_derivation:1:"))
+        );
+        receipt.keys = receipt
+            .keys
+            .iter()
+            .rev()
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        assert_eq!(
+            note,
+            oversized_receipt_note(&receipt, receipt_bytes, "producer_name", "src/test file.rs")
+        );
+    }
+
+    #[test]
     #[hardwon("#10984: attributed receipt admission omitted the Arc allocation counters")]
     fn replayable_receipt_admission_caps_bytes_and_keeps_unattributed_reads() {
-        use super::{QueryCacheBuildReceipt, replayable_receipt_admitted};
+        use super::super::query_content::CapturedCompletion;
+        use super::{QueryCacheBuildReceipt, RetainedHeap, replayable_receipt_admitted};
         use crate::analyzer::QueryReadIncomplete;
         use std::sync::Arc;
 
         let mut receipt = QueryCacheBuildReceipt {
             keys: Arc::default(),
+            completion: Default::default(),
             reasons: vec![QueryReadIncomplete::SemanticEvidenceGap("x".into())],
             channels: Default::default(),
             runtime_cache_touched: false,
@@ -2447,11 +2777,19 @@ mod tests {
         let arc_header = 2 * size_of::<usize>();
         assert!(arc_header > 0);
         assert!(receipt.keys.is_empty());
+        let completion = CapturedCompletion::unowned(&[QueryReadIncomplete::SemanticEvidenceGap(
+            "captured".into(),
+        )]);
+        let mut completion_heap = RetainedHeap::default();
+        completion.retained_heap(&mut completion_heap);
+        let completion_bytes = size_of_val(&completion) + completion_heap.total();
+        receipt.completion = Some(Box::new(completion));
         let payload_only_fixed = size_of::<QueryCacheBuildReceipt>()
             + size_of::<QueryReadIncomplete>()
             + size_of_val(payload.as_ref())
             + owned_lookup.file.retained_heap_bytes()
-            + owned_lookup.name.len();
+            + owned_lookup.name.len()
+            + completion_bytes;
         let padding = super::MAX_REPLAYABLE_RECEIPT_BYTES - payload_only_fixed;
         // The complete requested layout fits exactly at the cap in this control.
         receipt.reasons = vec![
@@ -2481,6 +2819,7 @@ mod tests {
             receipt: Arc::new(QueryCacheBuildReceipt {
                 keys: Arc::default(),
                 reasons,
+                completion: None,
                 channels,
                 runtime_cache_touched: false,
             }),
@@ -2534,6 +2873,11 @@ mod tests {
             value: Arc::new(vec![1]),
             receipt: Arc::new(QueryCacheBuildReceipt {
                 keys: Arc::default(),
+                completion: Some(Box::new(
+                    super::super::query_content::CapturedCompletion::unowned(&[
+                        QueryReadIncomplete::SemanticEvidenceGap("publisher".into()),
+                    ]),
+                )),
                 reasons: vec![QueryReadIncomplete::SemanticEvidenceGap("publisher".into())],
                 channels: Default::default(),
                 runtime_cache_touched: false,

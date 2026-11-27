@@ -13,10 +13,14 @@
 //!
 //! [`verify_read_set`]: brokk_bifrost_analysis::analyzer::verify_read_set
 
+use brokk_bifrost_analysis::analyzer::store::cache_budget::{RetainedHeap, retained_read_key};
 use brokk_bifrost_analysis::gitblob::ParseVariant;
+use brokk_bifrost_core::execution_memory_budget::{
+    ExecutionMemoryBudget, MemoryPressureEvictor, MemoryReservation, RequestMemoryBudget,
+};
 use brokk_bifrost_core::lever_tokens::{LeverIdentity, LeverTokens};
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
-use serde::{Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Duration;
@@ -244,11 +248,20 @@ pub(crate) enum PolicyUnitProduct {
     AssertFile(AssertFileProduct),
     Root(RootProduct),
     Selector(Box<SelectorProduct>),
-    Prefix(String),
+    Prefix(String, usize),
     Output(String),
 }
 
 impl PolicyUnitProduct {
+    pub(crate) fn peak_tracked_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Rows(rows) => Some(rows.budgeted_work.peak_tracked_bytes),
+            Self::Selector(selector) => Some(selector.rows.budgeted_work.peak_tracked_bytes),
+            Self::Prefix(_, peak) => Some(*peak),
+            Self::AssertFile(_) | Self::Root(_) | Self::Output(_) => None,
+        }
+    }
+
     /// The rendered rows this product carries, or `None` when it carries a
     /// product of another shape.
     ///
@@ -261,7 +274,7 @@ impl PolicyUnitProduct {
             Self::AssertFile(_)
             | Self::Root(_)
             | Self::Selector(_)
-            | Self::Prefix(_)
+            | Self::Prefix(..)
             | Self::Output(_) => None,
         }
     }
@@ -274,7 +287,7 @@ impl PolicyUnitProduct {
             Self::Rows(_)
             | Self::Root(_)
             | Self::Selector(_)
-            | Self::Prefix(_)
+            | Self::Prefix(..)
             | Self::Output(_) => None,
         }
     }
@@ -287,7 +300,7 @@ impl PolicyUnitProduct {
             Self::Rows(_)
             | Self::AssertFile(_)
             | Self::Selector(_)
-            | Self::Prefix(_)
+            | Self::Prefix(..)
             | Self::Output(_) => None,
         }
     }
@@ -300,7 +313,7 @@ impl PolicyUnitProduct {
             Self::Rows(_)
             | Self::AssertFile(_)
             | Self::Root(_)
-            | Self::Prefix(_)
+            | Self::Prefix(..)
             | Self::Output(_) => None,
         }
     }
@@ -312,7 +325,7 @@ impl PolicyUnitProduct {
             Self::AssertFile(_) => "assert_file",
             Self::Root(_) => "root",
             Self::Selector(_) => "selector",
-            Self::Prefix(_) => "prefix",
+            Self::Prefix(..) => "prefix",
             Self::Output(_) => "output",
         }
     }
@@ -367,6 +380,8 @@ impl AssertFileRetention {
 /// file contributes no findings at all.
 #[derive(Debug, Clone, Serialize)]
 pub struct AssertFileProduct {
+    #[serde(skip)]
+    pub memory_budget_refused: bool,
     pub retention: AssertFileRetention,
     pub findings: Vec<PolicyFinding>,
     pub unconcluded: Vec<PolicyIncompleteReason>,
@@ -454,13 +469,6 @@ pub(crate) struct SelectorProduct {
     pub semantic: SemanticBudgetReplay,
     pub materialized_files: u64,
     pub traversal_steps: u64,
-}
-
-impl SelectorProduct {
-    /// Incompatible retained selector JSON must trigger fresh execution.
-    fn decode_retained(json: &str) -> Option<Box<Self>> {
-        serde_json::from_str(json).ok()
-    }
 }
 
 /// One selected site, over identities a second checkout resolves the same way.
@@ -701,6 +709,7 @@ impl<'de> Visitor<'de> for AssertFileProductVisitor<'_> {
             }
         }
         let product = AssertFileProduct {
+            memory_budget_refused: false,
             retention: retention.ok_or_else(|| de::Error::missing_field("retention"))?,
             findings: findings.ok_or_else(|| de::Error::missing_field("findings"))?,
             unconcluded: unconcluded.ok_or_else(|| de::Error::missing_field("unconcluded"))?,
@@ -822,8 +831,13 @@ impl PolicyUnit {
         &self.key
     }
 
+    #[cfg(test)]
     pub(crate) const fn product(&self) -> &PolicyUnitProduct {
         &self.product
+    }
+
+    pub(crate) fn into_product_and_reads(self) -> (PolicyUnitProduct, Vec<ReadKey>) {
+        (self.product, self.reads)
     }
 
     pub fn reads(&self) -> &[ReadKey] {
@@ -889,18 +903,41 @@ pub trait PolicyUnitStore: Send {
         Ok(())
     }
 
-    fn lookup(&self, key: &PolicyUnitKey) -> Option<&PolicyUnit>;
+    fn prefetch_with_peak_limit(
+        &mut self,
+        keys: &[PolicyUnitKey],
+        budget: &PolicyBudget,
+        row_node_count: Option<usize>,
+        _max_peak: usize,
+    ) -> Result<(), PolicyUnitStoreError> {
+        self.prefetch(keys, budget, row_node_count)
+    }
+
+    /// Read a unit for a consumer. An optional cache miss may read through
+    /// to the durable store and return an owned product without retaining it.
+    fn load(
+        &mut self,
+        key: &PolicyUnitKey,
+        budget: &PolicyBudget,
+        memory: &ExecutionMemoryBudget,
+        row_node_count: Option<usize>,
+    ) -> Result<Option<PolicyUnit>, PolicyUnitStoreError>;
+
     fn publish(&mut self, unit: PolicyUnit);
+
+    fn request_memory_budget(&self) -> Option<Arc<RequestMemoryBudget>> {
+        None
+    }
 
     /// Record that the unit under `key`, verified from `verified_on`, holds on
     /// `snapshots` too.
     ///
-    /// Applies only while the unit this store holds is still attested on
-    /// `verified_on`: verification proved its answers there equal its answers
-    /// on `snapshots`, and says nothing about a unit holding other answers.
+    /// The buffered unit may have changed while its reads were verified.
+    /// Bind the proof to the exact read digest and starting snapshot.
     fn attest(
         &mut self,
         key: &PolicyUnitKey,
+        verified_read_digest: ReadSetDigest,
         verified_on: StableDigest,
         snapshots: &[StableDigest],
     );
@@ -939,8 +976,14 @@ impl InMemoryPolicyUnitStore {
 }
 
 impl PolicyUnitStore for InMemoryPolicyUnitStore {
-    fn lookup(&self, key: &PolicyUnitKey) -> Option<&PolicyUnit> {
-        self.units.get(key)
+    fn load(
+        &mut self,
+        key: &PolicyUnitKey,
+        _budget: &PolicyBudget,
+        _memory: &ExecutionMemoryBudget,
+        _row_node_count: Option<usize>,
+    ) -> Result<Option<PolicyUnit>, PolicyUnitStoreError> {
+        Ok(self.units.get(key).cloned())
     }
 
     fn publish(&mut self, unit: PolicyUnit) {
@@ -950,10 +993,12 @@ impl PolicyUnitStore for InMemoryPolicyUnitStore {
     fn attest(
         &mut self,
         key: &PolicyUnitKey,
+        verified_read_digest: ReadSetDigest,
         verified_on: StableDigest,
         snapshots: &[StableDigest],
     ) {
         if let Some(unit) = self.units.get_mut(key)
+            && unit.read_digest == verified_read_digest
             && unit.snapshots.contains(&verified_on)
         {
             unit.attest(snapshots);
@@ -977,142 +1022,428 @@ impl PolicyUnitStore for InMemoryPolicyUnitStore {
 /// in one database transaction.
 pub struct PersistedPolicyUnitStore {
     store: Arc<AnalyzerStore>,
-    loaded: HashMap<PolicyUnitKey, PolicyUnit>,
-    pending: Vec<PolicyUnit>,
+    buffers: Arc<UnitBuffers>,
+    memory: Option<Arc<ExecutionMemoryBudget>>,
     attestations: Vec<PolicyUnitAttestation>,
     published: usize,
 }
 
+#[derive(Default)]
+struct UnitBuffers(Mutex<BufferedUnits>);
+
+impl std::fmt::Debug for UnitBuffers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("policy unit buffers")
+    }
+}
+
+#[derive(Default)]
+struct BufferedUnits {
+    loaded: HashMap<PolicyUnitKey, Arc<BufferedUnit>>,
+    // Store a monotonic sequence number so `flush` writes units in exact
+    // publication order (e.g. diff base before head), not random HashMap order.
+    pending: HashMap<PolicyUnitKey, (u64, Arc<BufferedUnit>)>,
+    next_pending_order: u64,
+    // A prefetch may have been evicted or larger than the optional cache.
+    read_through: bool,
+}
+
+struct BufferedUnit {
+    row: PolicyUnitRow,
+    _reservation: Option<MemoryReservation>,
+}
+
+impl MemoryPressureEvictor for UnitBuffers {
+    fn evict(&self) {
+        let mut buffers = self.0.lock().expect("policy unit buffers poisoned");
+        buffers.loaded = HashMap::new();
+        buffers.read_through = true;
+    }
+
+    fn evict_more(&self) {
+        let mut buffers = self.0.lock().expect("policy unit buffers poisoned");
+        buffers.pending = HashMap::new();
+    }
+}
+
 impl PersistedPolicyUnitStore {
     pub fn new(store: Arc<AnalyzerStore>) -> Self {
+        Self::with_request_budget(store, None)
+    }
+
+    pub fn with_request_budget(
+        store: Arc<AnalyzerStore>,
+        request: Option<Arc<RequestMemoryBudget>>,
+    ) -> Self {
+        let buffers = Arc::new(UnitBuffers::default());
+        let memory = request.map(|request| {
+            let evictor: Arc<dyn MemoryPressureEvictor> = buffers.clone();
+            request.set_evictor(Arc::downgrade(&evictor));
+            ExecutionMemoryBudget::new(request.capacity_bytes(), Some(request))
+        });
         Self {
             store,
-            loaded: HashMap::new(),
-            pending: Vec::new(),
+            buffers,
+            memory,
             attestations: Vec::new(),
             published: 0,
         }
     }
 
-    /// Write every buffered publication, in one transaction, and then every
-    /// buffered attestation.
-    ///
-    /// The caller decides when: a cancelled or deadline-terminated run flushes
-    /// nothing, because its units describe work that stopped early and nothing
-    /// downstream can tell that from work that finished. Returns how many
-    /// units were published.
+    fn buffer(&self, key: &PolicyUnitKey, mut row: PolicyUnitRow) -> Option<Arc<BufferedUnit>> {
+        // Allow the base and head to extend the same read proof while it is
+        // buffered, charging that allocation before it becomes resident.
+        row.snapshots.reserve_exact(2);
+        let reservation = match &self.memory {
+            Some(memory) => Some(
+                memory
+                    .try_reserve_optional(policy_unit_memory_bytes(key, &row))
+                    .ok()?,
+            ),
+            None => None,
+        };
+        Some(Arc::new(BufferedUnit {
+            row,
+            _reservation: reservation,
+        }))
+    }
+
+    /// Write every buffered publication in one transaction, then attest.
     pub fn flush(&mut self) -> Result<usize, PolicyUnitStoreError> {
-        let written = self.flush_units()?;
-        // After the units, so that a unit this run published and a later
-        // policy of the same run verified on another snapshot is in the store
-        // when its attestation names it.
-        let attestations = std::mem::take(&mut self.attestations);
-        self.store
-            .attest_policy_units(attestations)
-            .map_err(|error| PolicyUnitStoreError::new(format!("{error}")))?;
-        Ok(written)
-    }
-
-    fn flush_units(&mut self) -> Result<usize, PolicyUnitStoreError> {
-        if self.pending.is_empty() {
-            return Ok(0);
-        }
-        let rows = self
-            .pending
-            .drain(..)
-            .map(|unit| unit_row(&unit))
-            .collect::<Result<Vec<_>, _>>()?;
-        let written = self
-            .store
-            .publish_policy_units(rows)
-            .map_err(|error| PolicyUnitStoreError::new(format!("{error}")))?;
+        let pending = {
+            let mut buffers = self.buffers.0.lock().expect("policy unit buffers poisoned");
+            buffers.loaded = HashMap::new();
+            buffers.read_through = true;
+            std::mem::take(&mut buffers.pending)
+        };
+        let mut pending = pending.into_values().collect::<Vec<_>>();
+        pending.sort_unstable_by_key(|(order, _)| *order);
+        let rows = pending
+            .into_iter()
+            .map(|(_, unit)| {
+                // Load and publication only borrow these handles within the batch
+                // store lock, so the drained entry is the sole owner here.
+                let BufferedUnit { row, _reservation } =
+                    Arc::into_inner(unit).expect("no outstanding policy unit loaders at flush");
+                row
+            })
+            .collect::<Vec<_>>();
+        let written = if rows.is_empty() {
+            0
+        } else {
+            self.store
+                .publish_policy_units(rows)
+                .map_err(|error| PolicyUnitStoreError::new(format!("{error}")))?
+        };
         self.published += written;
+        self.store
+            .attest_policy_units(std::mem::take(&mut self.attestations))
+            .map_err(|error| PolicyUnitStoreError::new(format!("{error}")))?;
         Ok(written)
     }
 
-    /// How many units this store has written.
     pub const fn published(&self) -> usize {
         self.published
     }
 
-    /// The store these units are published to and read from.
     pub const fn store(&self) -> &Arc<AnalyzerStore> {
         &self.store
     }
+
+    fn read_rows_bounded(
+        &self,
+        keys: &[PolicyUnitRowKey],
+        max_peak: usize,
+        max_batch_bytes: Option<usize>,
+    ) -> Result<(Vec<Option<PolicyUnitRow>>, bool), PolicyUnitStoreError> {
+        self.store
+            .policy_units_for_keys_with_limits(keys, Some(max_peak), max_batch_bytes)
+            .map_err(|error| PolicyUnitStoreError::new(format!("{error}")))
+    }
+}
+
+fn policy_unit_row_bytes(row: &PolicyUnitRow) -> usize {
+    let mut heap = RetainedHeap::allocated();
+    heap.add(size_of::<PolicyUnitRow>());
+    match &row.key.partition {
+        PolicyUnitPartitionRow::Whole | PolicyUnitPartitionRow::Operand { .. } => {}
+        PolicyUnitPartitionRow::Seed { rel_path, .. }
+        | PolicyUnitPartitionRow::Binding { rel_path, .. }
+        | PolicyUnitPartitionRow::AssertFile { rel_path, .. }
+        | PolicyUnitPartitionRow::Root { rel_path, .. }
+        | PolicyUnitPartitionRow::Selector { rel_path, .. }
+        | PolicyUnitPartitionRow::Prefix { rel_path, .. }
+        | PolicyUnitPartitionRow::Output { rel_path, .. } => {
+            heap.add_allocation(rel_path.capacity())
+        }
+    }
+    for text in [
+        &row.key.policy_semantic_hash,
+        &row.key.family,
+        &row.key.configuration_fingerprint,
+        &row.key.active_model_set_hash,
+        &row.key.engine_epoch,
+        &row.product_kind,
+        &row.product,
+    ] {
+        heap.add_allocation(text.capacity());
+    }
+    match &row.key.partition {
+        PolicyUnitPartitionRow::Binding { binding, .. } => heap.add_allocation(binding.capacity()),
+        PolicyUnitPartitionRow::AssertFile { subjects, .. } => {
+            heap.add_allocation(subjects.capacity())
+        }
+        PolicyUnitPartitionRow::Root {
+            locator,
+            compilation,
+            ..
+        } => {
+            heap.add_allocation(locator.capacity());
+            heap.add_allocation(compilation.capacity());
+        }
+        PolicyUnitPartitionRow::Selector { selector, .. } => {
+            heap.add_allocation(selector.capacity())
+        }
+        PolicyUnitPartitionRow::Prefix { cut, input, .. } => {
+            heap.add_allocation(cut.capacity());
+            heap.add_allocation(input.capacity());
+        }
+        PolicyUnitPartitionRow::Output {
+            anchor,
+            compilation,
+            ..
+        } => {
+            heap.add_allocation(anchor.capacity());
+            heap.add_allocation(compilation.capacity());
+        }
+        PolicyUnitPartitionRow::Operand { question } => heap.add_allocation(question.capacity()),
+        PolicyUnitPartitionRow::Whole | PolicyUnitPartitionRow::Seed { .. } => {}
+    }
+    heap.vec(&row.reads);
+    for read in &row.reads {
+        retained_read_key(&mut heap, read);
+    }
+    heap.vec(&row.snapshots);
+    heap.total()
+}
+
+fn policy_unit_memory_bytes(key: &PolicyUnitKey, row: &PolicyUnitRow) -> usize {
+    let mut heap = RetainedHeap::allocated();
+    heap.add(
+        size_of::<BufferedUnit>().saturating_sub(size_of::<PolicyUnitRow>())
+            + 2 * size_of::<usize>(),
+    );
+    // Cover either map's hash bucket, including capacity and control slack.
+    heap.add(2 * (size_of::<PolicyUnitKey>() + size_of::<(u64, Arc<BufferedUnit>)>() + 1));
+    let path_bytes = match &key.partition {
+        UnitPartition::Whole | UnitPartition::Operand { .. } => 0,
+        UnitPartition::Binding {
+            rel_path, binding, ..
+        } => rel_path.len().saturating_add(binding.len()),
+        UnitPartition::Seed { rel_path, .. }
+        | UnitPartition::AssertFile { rel_path, .. }
+        | UnitPartition::Root { rel_path, .. }
+        | UnitPartition::Selector { rel_path, .. }
+        | UnitPartition::Prefix { rel_path, .. }
+        | UnitPartition::Output { rel_path, .. } => rel_path.len(),
+    };
+    // Both keys own the seed path. The stored key projects the digests and
+    // family into strings, and a binding key additionally owns its name.
+    heap.add_allocation(path_bytes);
+    heap.total().saturating_add(policy_unit_row_bytes(row))
 }
 
 impl PolicyUnitStore for PersistedPolicyUnitStore {
+    fn request_memory_budget(&self) -> Option<Arc<RequestMemoryBudget>> {
+        self.memory
+            .as_ref()
+            .and_then(|budget| budget.shared())
+            .cloned()
+    }
+
     fn prefetch(
         &mut self,
         keys: &[PolicyUnitKey],
         budget: &PolicyBudget,
         row_node_count: Option<usize>,
     ) -> Result<(), PolicyUnitStoreError> {
-        let wanted = keys
-            .iter()
-            .filter(|key| !self.loaded.contains_key(key))
-            .cloned()
-            .collect::<Vec<_>>();
+        self.prefetch_with_peak_limit(keys, budget, row_node_count, budget.max_pipeline_bytes())
+    }
+
+    fn prefetch_with_peak_limit(
+        &mut self,
+        keys: &[PolicyUnitKey],
+        _budget: &PolicyBudget,
+        _row_node_count: Option<usize>,
+        max_peak: usize,
+    ) -> Result<(), PolicyUnitStoreError> {
+        let wanted = {
+            let buffers = self.buffers.0.lock().expect("policy unit buffers poisoned");
+            keys.iter()
+                .filter(|key| {
+                    !buffers.loaded.contains_key(*key) && !buffers.pending.contains_key(*key)
+                })
+                .collect::<Vec<_>>()
+        };
         if wanted.is_empty() {
             return Ok(());
         }
-        let rows = wanted.iter().map(row_key).collect::<Vec<_>>();
-        let answers = self
-            .store
-            .policy_units_for_keys(&rows)
-            .map_err(|error| PolicyUnitStoreError::new(format!("{error}")))?;
+        let max_peak = max_peak.min(
+            self.memory
+                .as_ref()
+                .and_then(|memory| memory.shared())
+                .map_or(usize::MAX, |shared| shared.capacity_bytes()),
+        );
+        let max_batch_bytes = self
+            .memory
+            .as_ref()
+            .map(|memory| memory.available_optional_bytes());
+        if max_batch_bytes == Some(0) {
+            self.buffers
+                .0
+                .lock()
+                .expect("policy unit buffers poisoned")
+                .read_through = true;
+            return Ok(());
+        }
+        let rows = wanted.iter().map(|key| row_key(key)).collect::<Vec<_>>();
+        let (answers, truncated) = self.read_rows_bounded(&rows, max_peak, max_batch_bytes)?;
+        if truncated {
+            self.buffers
+                .0
+                .lock()
+                .expect("policy unit buffers poisoned")
+                .read_through = true;
+        }
         for (key, answer) in wanted.into_iter().zip(answers) {
-            let Some(row) = answer else {
-                continue;
-            };
-            // Product shapes evolve with the policy substrate (#10985, #11321). A
-            // retained incompatible JSON product is a miss, so execution can
-            // rebuild it rather than turn a cache upgrade into a store error.
-            let product = if row.product_kind == "selector" {
-                let Some(product) = SelectorProduct::decode_retained(&row.product) else {
-                    continue;
-                };
-                PolicyUnitProduct::Selector(product)
+            let Some(row) = answer else { continue };
+            let unit = self.buffer(key, row);
+            let mut buffers = self.buffers.0.lock().expect("policy unit buffers poisoned");
+            if let Some(unit) = unit {
+                buffers.loaded.insert(key.clone(), unit);
             } else {
-                match product_of_row(&row, budget) {
-                    Ok(product) => product,
-                    Err(_) if missing_legacy_diagnostic_cause(&row) => continue,
-                    Err(error) => return Err(error),
-                }
-            };
-            self.loaded.insert(
-                key.clone(),
-                unit_of_row_with_product(key, row, product, row_node_count)?,
-            );
+                buffers.read_through = true;
+            }
         }
         Ok(())
     }
 
-    fn lookup(&self, key: &PolicyUnitKey) -> Option<&PolicyUnit> {
-        self.loaded.get(key)
+    fn load(
+        &mut self,
+        key: &PolicyUnitKey,
+        budget: &PolicyBudget,
+        memory: &ExecutionMemoryBudget,
+        row_node_count: Option<usize>,
+    ) -> Result<Option<PolicyUnit>, PolicyUnitStoreError> {
+        let (cached, read_through) = {
+            let buffers = self.buffers.0.lock().expect("policy unit buffers poisoned");
+            (
+                buffers
+                    .pending
+                    .get(key)
+                    .map(|(_, unit)| unit)
+                    .or_else(|| buffers.loaded.get(key))
+                    .cloned(),
+                buffers.read_through,
+            )
+        };
+        if let Some(cached) = cached {
+            return decode_retained_unit(key, &cached.row, budget, memory, row_node_count);
+        }
+        if !read_through {
+            return Ok(None);
+        }
+        let max_peak = budget
+            .max_pipeline_bytes()
+            .min(memory.local_capacity_bytes())
+            .min(
+                memory
+                    .shared()
+                    .map_or(usize::MAX, |shared| shared.capacity_bytes()),
+            )
+            .min(
+                self.memory
+                    .as_ref()
+                    .and_then(|store_memory| store_memory.shared())
+                    .map_or(usize::MAX, |shared| shared.capacity_bytes()),
+            );
+        let max_row_bytes = match &self.memory {
+            Some(store_memory) => memory
+                .available_optional_bytes()
+                .min(store_memory.available_optional_bytes()),
+            None => memory.available_optional_bytes(),
+        };
+        if max_row_bytes == 0 {
+            return Ok(None);
+        }
+        let (mut rows, _) =
+            self.read_rows_bounded(&[row_key(key)], max_peak, Some(max_row_bytes))?;
+        let Some(row) = rows.pop().flatten() else {
+            return Ok(None);
+        };
+        let _reservation = if let Some(store_memory) = &self.memory {
+            match store_memory.try_reserve_optional(policy_unit_row_bytes(&row)) {
+                Ok(reservation) => Some(reservation),
+                Err(_) => return Ok(None),
+            }
+        } else {
+            None
+        };
+        decode_retained_unit(key, &row, budget, memory, row_node_count)
     }
 
     fn publish(&mut self, unit: PolicyUnit) {
-        self.loaded.insert(unit.key.clone(), unit.clone());
-        self.pending.push(unit);
+        let row = match unit_row(&unit) {
+            Ok(row) => row,
+            Err(error) => {
+                brokk_bifrost_analysis::profiling::note_with(|| {
+                    format!("policy.units publish_failed={error}")
+                });
+                return;
+            }
+        };
+        if let Some(buffered) = self.buffer(&unit.key, row) {
+            let mut buffers = self.buffers.0.lock().expect("policy unit buffers poisoned");
+            let order = buffers.next_pending_order;
+            buffers.next_pending_order = buffers.next_pending_order.wrapping_add(1);
+            buffers.pending.insert(unit.key, (order, buffered));
+        }
     }
 
     fn attest(
         &mut self,
         key: &PolicyUnitKey,
+        verified_read_digest: ReadSetDigest,
         verified_on: StableDigest,
         snapshots: &[StableDigest],
     ) {
-        let Some(unit) = self.loaded.get_mut(key) else {
+        let mut buffers = self.buffers.0.lock().expect("policy unit buffers poisoned");
+        let BufferedUnits {
+            loaded, pending, ..
+        } = &mut *buffers;
+        let Some(unit) = pending
+            .get_mut(key)
+            .map(|(_, unit)| unit)
+            .or_else(|| loaded.get_mut(key))
+        else {
             return;
         };
-        if !unit.snapshots.contains(&verified_on) {
+        let unit = Arc::get_mut(unit).expect("exclusive policy unit store access");
+        if &unit.row.read_set_digest != verified_read_digest.digest().as_bytes()
+            || !unit.row.snapshots.contains(verified_on.as_bytes())
+        {
             return;
         }
-        unit.attest(snapshots);
+        for snapshot in snapshots {
+            if unit.row.snapshots.len() < unit.row.snapshots.capacity()
+                && !unit.row.snapshots.contains(snapshot.as_bytes())
+            {
+                unit.row.snapshots.push(*snapshot.as_bytes());
+            }
+        }
         self.attestations.push(PolicyUnitAttestation {
             key: row_key(key),
-            read_set_digest: *unit.read_digest.digest().as_bytes(),
+            read_set_digest: unit.row.read_set_digest,
             verified_on: *verified_on.as_bytes(),
             snapshots: snapshots
                 .iter()
@@ -1120,6 +1451,36 @@ impl PolicyUnitStore for PersistedPolicyUnitStore {
                 .collect(),
         });
     }
+}
+
+fn decode_retained_unit(
+    key: &PolicyUnitKey,
+    row: &PolicyUnitRow,
+    budget: &PolicyBudget,
+    memory: &ExecutionMemoryBudget,
+    row_node_count: Option<usize>,
+) -> Result<Option<PolicyUnit>, PolicyUnitStoreError> {
+    if let Some(peak) = row.peak_tracked_bytes {
+        if !usize::try_from(peak).is_ok_and(|peak| {
+            crate::unit_execution::unit_byte_grant_fits(memory, budget.max_pipeline_bytes(), peak)
+        }) {
+            return Ok(None);
+        }
+    } else if matches!(row.product_kind.as_str(), "rows" | "selector" | "prefix") {
+        return Ok(None);
+    }
+    let product = match product_of_row(row, budget) {
+        Ok(product) => product,
+        // Older selector and diagnostic shapes can be recomputed in place.
+        Err(_) if row.product_kind == "selector" || missing_legacy_diagnostic_cause(row) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    if product.peak_tracked_bytes().map(|peak| peak as u64) != row.peak_tracked_bytes {
+        return Ok(None);
+    }
+    unit_of_row_with_product(key.clone(), row, product, row_node_count).map(Some)
 }
 
 /// The store's spelling of one unit key.
@@ -1227,6 +1588,63 @@ pub fn row_key(key: &PolicyUnitKey) -> PolicyUnitRowKey {
     }
 }
 
+// RQL deliberately omits internal origin provenance from its wire diagnostics.
+// Carry it alongside the row product at the policy store boundary.
+pub(crate) fn serialize_policy_unit_rows(rows: &UnitExecutionResult) -> serde_json::Result<String> {
+    use brokk_bifrost_rql::structural::DiagnosticOriginPaths;
+    #[derive(Serialize)]
+    struct Product<'a> {
+        #[serde(flatten)]
+        rows: &'a UnitExecutionResult,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        diagnostic_origins: Vec<(usize, &'a DiagnosticOriginPaths)>,
+    }
+    let diagnostic_origins = rows
+        .diagnostics
+        .iter()
+        .enumerate()
+        .filter_map(|(index, diagnostic)| {
+            let origin = diagnostic.origin_paths();
+            (*origin != DiagnosticOriginPaths::Global).then_some((index, origin))
+        })
+        .collect();
+    serde_json::to_string(&Product {
+        rows,
+        diagnostic_origins,
+    })
+}
+
+pub(crate) fn deserialize_policy_unit_rows(json: &str) -> serde_json::Result<UnitExecutionResult> {
+    use brokk_bifrost_rql::structural::DiagnosticOriginPaths;
+    #[derive(Deserialize)]
+    struct Product {
+        #[serde(flatten)]
+        rows: UnitExecutionResult,
+        #[serde(default)]
+        diagnostic_origins: Vec<(usize, DiagnosticOriginPaths)>,
+    }
+    let Product {
+        mut rows,
+        diagnostic_origins,
+    } = serde_json::from_str(json)?;
+    let mut previous = None;
+    for (index, origin) in diagnostic_origins {
+        if previous.is_some_and(|previous| index <= previous) {
+            return Err(de::Error::custom(
+                "policy unit diagnostic origins are not in index order",
+            ));
+        }
+        let diagnostic = rows.diagnostics.get_mut(index).ok_or_else(|| {
+            <serde_json::Error as de::Error>::custom(
+                "policy unit diagnostic origin has no diagnostic",
+            )
+        })?;
+        diagnostic.set_origin_paths(origin);
+        previous = Some(index);
+    }
+    Ok(rows)
+}
+
 /// One unit as the row the store writes.
 fn unit_row(unit: &PolicyUnit) -> Result<PolicyUnitRow, PolicyUnitStoreError> {
     assert_eq!(
@@ -1235,11 +1653,11 @@ fn unit_row(unit: &PolicyUnit) -> Result<PolicyUnitRow, PolicyUnitStoreError> {
         "only an exhaustive unit is publishable, and the schema says so too"
     );
     let product = match &unit.product {
-        PolicyUnitProduct::Rows(rows) => serde_json::to_string(rows),
+        PolicyUnitProduct::Rows(rows) => serialize_policy_unit_rows(rows),
         PolicyUnitProduct::AssertFile(product) => serde_json::to_string(product),
         PolicyUnitProduct::Root(product) => serde_json::to_string(product),
         PolicyUnitProduct::Selector(product) => serde_json::to_string(product),
-        PolicyUnitProduct::Prefix(product) => Ok(product.clone()),
+        PolicyUnitProduct::Prefix(product, _) => Ok(product.clone()),
         PolicyUnitProduct::Output(product) => Ok(product.clone()),
     }
     .map_err(|error| {
@@ -1249,6 +1667,10 @@ fn unit_row(unit: &PolicyUnit) -> Result<PolicyUnitRow, PolicyUnitStoreError> {
         seed_parse_variant: unit.seed_parse_variant,
         key: row_key(&unit.key),
         product_kind: unit.product.stable_label().to_string(),
+        peak_tracked_bytes: unit
+            .product
+            .peak_tracked_bytes()
+            .map(|peak| u64::try_from(peak).expect("usize fits u64")),
         product,
         read_set_digest: *unit.read_digest.digest().as_bytes(),
         reads: unit.reads.clone(),
@@ -1263,7 +1685,7 @@ fn unit_row(unit: &PolicyUnit) -> Result<PolicyUnitRow, PolicyUnitStoreError> {
 /// The product one stored row carries.
 ///
 /// Reusing a unit against a workspace also needs its read set, which is what
-/// [`unit_of_row`] adds around this. `budget` is the reading run's, because an
+/// [`unit_of_row_with_product`] adds around this. `budget` is the reading run's, because an
 /// assert unit's product carries findings and a finding's caps are stated in a
 /// budget: a product stored under a wider budget than this run allows is a load
 /// error rather than a finding this run would never have retained.
@@ -1313,7 +1735,7 @@ fn product_of_row(
     budget: &PolicyBudget,
 ) -> Result<PolicyUnitProduct, PolicyUnitStoreError> {
     let product = match row.product_kind.as_str() {
-        "rows" => serde_json::from_str(&row.product).map(PolicyUnitProduct::Rows),
+        "rows" => deserialize_policy_unit_rows(&row.product).map(PolicyUnitProduct::Rows),
         "assert_file" => {
             let mut deserializer = serde_json::Deserializer::from_str(&row.product);
             AssertFileProductSeed::new(budget)
@@ -1327,7 +1749,15 @@ fn product_of_row(
                 .map(PolicyUnitProduct::Root)
         }
         "selector" => serde_json::from_str(&row.product).map(PolicyUnitProduct::Selector),
-        "prefix" => return Ok(PolicyUnitProduct::Prefix(row.product.clone())),
+        "prefix" => {
+            let peak = row
+                .peak_tracked_bytes
+                .and_then(|peak| usize::try_from(peak).ok())
+                .ok_or_else(|| {
+                    PolicyUnitStoreError::new("prefix has no valid replay peak".to_owned())
+                })?;
+            return Ok(PolicyUnitProduct::Prefix(row.product.clone(), peak));
+        }
         "output" => return Ok(PolicyUnitProduct::Output(row.product.clone())),
         other => {
             return Err(PolicyUnitStoreError::new(format!(
@@ -1354,13 +1784,19 @@ pub fn unit_of_row(
     budget: &PolicyBudget,
     row_node_count: Option<usize>,
 ) -> Result<PolicyUnit, PolicyUnitStoreError> {
-    let product = product_of_row(&row, budget)?;
-    unit_of_row_with_product(key, row, product, row_node_count)
+    decode_retained_unit(
+        &key,
+        &row,
+        budget,
+        &ExecutionMemoryBudget::unlimited(),
+        row_node_count,
+    )?
+    .ok_or_else(|| PolicyUnitStoreError::new("policy unit cannot be replayed".to_string()))
 }
 
 fn unit_of_row_with_product(
     key: PolicyUnitKey,
-    row: PolicyUnitRow,
+    row: &PolicyUnitRow,
     product: PolicyUnitProduct,
     row_node_count: Option<usize>,
 ) -> Result<PolicyUnit, PolicyUnitStoreError> {
@@ -1378,10 +1814,11 @@ fn unit_of_row_with_product(
         key,
         None,
         product,
-        row.reads,
+        row.reads.clone(),
         BudgetMode::Exhaustive,
         row.snapshots
-            .into_iter()
+            .iter()
+            .copied()
             .map(StableDigest::from_array)
             .collect(),
     );
@@ -1554,25 +1991,110 @@ impl UnitSnapshots {
 /// cannot leak a provisional product into a later attempt.
 #[derive(Debug, Default)]
 pub(crate) struct StagedUnits {
-    units: HashMap<PolicyUnitKey, PolicyUnit>,
+    buffer: Arc<StagedUnitBuffer>,
+}
+
+#[derive(Debug, Default)]
+struct StagedUnitBuffer(Mutex<StagedUnitMap>);
+
+#[derive(Debug, Default)]
+struct StagedUnitMap {
+    units: HashMap<PolicyUnitKey, StagedUnit>,
+    evicted: bool,
+}
+
+#[derive(Debug)]
+struct StagedUnit {
+    unit: PolicyUnit,
+    _reservation: Option<Arc<MemoryReservation>>,
 }
 
 #[derive(Default)]
-struct PendingPolicyPublications {
-    units: Vec<PolicyUnit>,
-    lists: Vec<(PolicyId, Vec<PolicyUnitKey>)>,
+struct PendingPolicyPublications(Arc<PendingPublicationBuffer>);
+
+type PolicyUnitLists = Vec<(PolicyId, Vec<PolicyUnitKey>)>;
+
+#[derive(Debug, Default)]
+struct PendingPublicationBuffer(Mutex<PendingPublications>);
+
+#[derive(Debug, Default)]
+struct PendingPublications {
+    units: Vec<StagedUnit>,
+    lists: PolicyUnitLists,
+}
+
+impl MemoryPressureEvictor for StagedUnitBuffer {
+    fn evict(&self) {
+        let mut staged = self.0.lock().expect("staged policy units poisoned");
+        if !staged.units.is_empty() {
+            staged.evicted = true;
+            staged.units = HashMap::new();
+        }
+    }
+}
+
+impl MemoryPressureEvictor for PendingPublicationBuffer {
+    fn evict(&self) {
+        *self.0.lock().expect("pending publications poisoned") = PendingPublications::default();
+    }
 }
 
 impl StagedUnits {
-    pub(crate) fn stage(&mut self, unit: PolicyUnit) {
+    pub(crate) fn register_eviction(&self, budget: &ExecutionMemoryBudget) {
+        let evictor: Arc<dyn MemoryPressureEvictor> = self.buffer.clone();
+        budget.register_evictor(Arc::downgrade(&evictor));
+    }
+
+    pub(crate) fn stage(&mut self, unit: PolicyUnit, reservation: Option<Arc<MemoryReservation>>) {
+        let key = unit.key.clone();
+        let staged = StagedUnit {
+            unit,
+            _reservation: reservation,
+        };
         assert!(
-            self.units.insert(unit.key.clone(), unit).is_none(),
+            self.buffer
+                .0
+                .lock()
+                .expect("staged policy units poisoned")
+                .units
+                .insert(key, staged)
+                .is_none(),
             "one policy attempt cannot recompute the same unit key twice"
         );
     }
 
-    pub(crate) fn get(&self, key: &PolicyUnitKey) -> Option<&PolicyUnit> {
-        self.units.get(key)
+    pub(crate) fn get(&self, key: &PolicyUnitKey) -> Option<PolicyUnit> {
+        self.buffer
+            .0
+            .lock()
+            .expect("staged policy units poisoned")
+            .units
+            .get(key)
+            .map(|staged| staged.unit.clone())
+    }
+
+    pub(crate) fn was_evicted(&self) -> bool {
+        self.buffer
+            .0
+            .lock()
+            .expect("staged policy units poisoned")
+            .evicted
+    }
+
+    fn drain(self) -> StagedUnitMap {
+        std::mem::take(&mut *self.buffer.0.lock().expect("staged policy units poisoned"))
+    }
+}
+
+/// The relational fold can release provisional products retained by earlier
+/// bindings if it needs their headroom.
+pub(crate) fn allow_pending_publication_eviction(budget: &ExecutionMemoryBudget) {
+    if let Some(owner) =
+        brokk_bifrost_analysis::analyzer::i_analyzer::PolicyCompletionOwner::current()
+    {
+        let evictor: Arc<dyn MemoryPressureEvictor> =
+            owner.with_pending::<PendingPolicyPublications, _>(|pending| pending.0.clone());
+        budget.register_evictor(Arc::downgrade(&evictor));
     }
 }
 
@@ -1597,6 +2119,9 @@ pub struct PolicyIncrementalContext<'a> {
     /// time a unit computed on the head asks. Unused when the two snapshots
     /// are one, because `changed` already says exactly that.
     head_unchanged: OnceLock<ChangedFacts>,
+    /// Embedded-template files in the current workspace snapshot, computed at
+    /// most once per request when a sliced query covers a template language.
+    embedded_template_files: OnceLock<Option<Vec<brokk_bifrost_core::analyzer::ProjectFile>>>,
     snapshots: UnitSnapshots,
     inputs: WorkspaceUnitInputs,
     base: IncrementalBaseState,
@@ -1664,6 +2189,7 @@ impl<'a> PolicyIncrementalContext<'a> {
             workspace,
             changed,
             head_unchanged: OnceLock::new(),
+            embedded_template_files: OnceLock::new(),
             snapshots,
             inputs,
             base,
@@ -1686,6 +2212,41 @@ impl<'a> PolicyIncrementalContext<'a> {
     /// sliced (the change took it under the cap) is evaluated whole anyway.
     /// Whole evaluation is the reference answer, so a wrong prediction loses
     /// reuse, never correctness.
+    pub(crate) fn embedded_template_files(
+        &self,
+        analyzer: &dyn brokk_bifrost_analysis::IAnalyzer,
+    ) -> Option<&[brokk_bifrost_core::analyzer::ProjectFile]> {
+        self.embedded_template_files
+            .get_or_init(|| {
+                let files = brokk_bifrost_rql::structural::workspace_template_listing(
+                    Some(self.workspace),
+                    analyzer,
+                )
+                .ok()?;
+                Some(
+                    files
+                        .iter()
+                        .filter(|file| {
+                            file.rel_path()
+                                .extension()
+                                .and_then(|ext| ext.to_str())
+                                .is_some_and(|ext| {
+                                    brokk_bifrost_core::analyzer::Language::ANALYZABLE
+                                        .iter()
+                                        .any(|language| {
+                                            language.reference_only_sibling_extensions().iter().any(
+                                                |embedding| ext.eq_ignore_ascii_case(embedding),
+                                            )
+                                        })
+                                })
+                        })
+                        .cloned()
+                        .collect(),
+                )
+            })
+            .as_deref()
+    }
+
     pub fn with_base_review(mut self, review: Option<&PolicyIncrementalReview>) -> Self {
         if let Some(review) = review.filter(|review| review.base == IncrementalBaseState::Evaluated)
         {
@@ -1902,9 +2463,10 @@ impl<'a> PolicyIncrementalContext<'a> {
     pub(crate) fn commit_units(
         &self,
         policy_id: PolicyId,
-        mut staged: StagedUnits,
+        staged: StagedUnits,
         keys: Vec<PolicyUnitKey>,
     ) {
+        let mut staged = staged.drain();
         let mut seen = HashSet::with_capacity(keys.len());
         let mut committed = Vec::with_capacity(staged.units.len());
         for key in &keys {
@@ -1924,19 +2486,28 @@ impl<'a> PolicyIncrementalContext<'a> {
             brokk_bifrost_analysis::analyzer::i_analyzer::PolicyCompletionOwner::current()
         {
             owner.with_pending::<PendingPolicyPublications, _>(|pending| {
+                let mut pending = pending.0.0.lock().expect("pending publications poisoned");
                 pending.units.extend(committed);
-                pending.lists.push((policy_id, keys));
+                if !staged.evicted {
+                    pending.lists.push((policy_id, keys));
+                }
             });
         } else {
-            self.publish_completed_units(committed, vec![(policy_id, keys)]);
+            let lists = if staged.evicted {
+                Vec::new()
+            } else {
+                vec![(policy_id, keys)]
+            };
+            self.publish_completed_units(committed, lists);
         }
     }
 
     pub(crate) fn commit_publishable_units(
         &self,
-        mut staged: StagedUnits,
+        staged: StagedUnits,
         seed_order: &[PolicyUnitKey],
     ) {
+        let mut staged = staged.drain();
         let mut committed = Vec::new();
         for key in seed_order {
             if let Some(unit) = staged.units.remove(key) {
@@ -1951,7 +2522,13 @@ impl<'a> PolicyIncrementalContext<'a> {
             brokk_bifrost_analysis::analyzer::i_analyzer::PolicyCompletionOwner::current()
         {
             owner.with_pending::<PendingPolicyPublications, _>(|pending| {
-                pending.units.extend(committed)
+                pending
+                    .0
+                    .0
+                    .lock()
+                    .expect("pending publications poisoned")
+                    .units
+                    .extend(committed)
             });
         } else {
             self.publish_completed_units(committed, Vec::new());
@@ -1962,7 +2539,9 @@ impl<'a> PolicyIncrementalContext<'a> {
         &self,
         owner: &brokk_bifrost_analysis::analyzer::i_analyzer::PolicyCompletionOwner,
     ) {
-        let pending = owner.with_pending::<PendingPolicyPublications, _>(std::mem::take);
+        let pending = owner.with_pending::<PendingPolicyPublications, _>(|pending| {
+            std::mem::take(&mut *pending.0.0.lock().expect("pending publications poisoned"))
+        });
         if owner.errors().is_empty() {
             self.publish_completed_units(pending.units, pending.lists);
         }
@@ -1970,11 +2549,12 @@ impl<'a> PolicyIncrementalContext<'a> {
 
     fn publish_completed_units(
         &self,
-        units: Vec<PolicyUnit>,
+        units: Vec<StagedUnit>,
         lists: Vec<(PolicyId, Vec<PolicyUnitKey>)>,
     ) {
         let mut store = self.store.lock().expect("policy-unit store mutex poisoned");
-        for unit in units {
+        for StagedUnit { unit, _reservation } in units {
+            drop(_reservation);
             store.publish(unit);
         }
         self.units
@@ -2411,7 +2991,10 @@ pub fn capture_and_store_policy_unit_for_test<T>(
         storage.publish(PolicyUnit::new(
             key,
             None,
-            PolicyUnitProduct::Prefix(serde_json::to_string(label).expect("JSON policy product")),
+            PolicyUnitProduct::Prefix(
+                serde_json::to_string(label).expect("JSON policy product"),
+                0,
+            ),
             reads,
             BudgetMode::Exhaustive,
             vec![digest],
@@ -2423,10 +3006,109 @@ pub fn capture_and_store_policy_unit_for_test<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn load_unit(
+        store: &mut PersistedPolicyUnitStore,
+        key: &PolicyUnitKey,
+    ) -> Result<Option<PolicyUnit>, PolicyUnitStoreError> {
+        store.load(
+            key,
+            &PolicyBudget::default(),
+            &ExecutionMemoryBudget::unlimited(),
+            None,
+        )
+    }
+
     use crate::retained::RetainedSize;
     use brokk_bifrost_analysis::analyzer::IndexFamily;
     use brokk_bifrost_analysis::{AnalyzerConfig, FilesystemProject};
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#15246: a warm relational binding must preserve file and family capability origins")]
+    fn persisted_row_unit_replays_diagnostic_origins() {
+        use brokk_bifrost_rql::structural::{DiagnosticLanguageFamily, DiagnosticOriginPaths};
+
+        let digest = StableDigest::sha256("relational origins");
+        let key = PolicyUnitKey {
+            policy: PolicySemanticHash::from_lower_hex(&digest.to_string()).unwrap(),
+            family: PolicyAnalysisType::Assertion,
+            partition: UnitPartition::Whole,
+            configuration: digest,
+            models: digest,
+            epoch: digest,
+        };
+        let diagnostic: CodeQueryDiagnostic = serde_json::from_value(serde_json::json!({
+            "incompleteness": "content",
+            "code": "recovered_syntax_incomplete",
+            "impact": "incomplete",
+            "language": "go",
+            "message": "test origin"
+        }))
+        .unwrap();
+        let origins = [
+            DiagnosticOriginPaths::single_portable_path("foreign.py"),
+            DiagnosticOriginPaths::LanguageFamily(DiagnosticLanguageFamily::Go),
+            DiagnosticOriginPaths::Global,
+        ];
+        let diagnostics = origins
+            .iter()
+            .map(|origin| {
+                let mut diagnostic = diagnostic.clone();
+                diagnostic.set_origin_paths(origin.clone());
+                diagnostic
+            })
+            .collect();
+        let rows = UnitExecutionResult {
+            except_left_complete_empty: None,
+            rows: Vec::new(),
+            diagnostics,
+            work: Default::default(),
+            budgeted_work: Default::default(),
+            completion: CodeQueryCompletion::Incomplete {
+                codes: vec![brokk_bifrost_rql::CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete],
+            },
+            depth_bound_status: None,
+            depth_answers: Vec::new(),
+            reuse: Default::default(),
+            truncated: false,
+            memory_reservation: None,
+        };
+        let mut stored = unit_row(&PolicyUnit::new(
+            key,
+            None,
+            PolicyUnitProduct::Rows(rows.clone()),
+            Vec::new(),
+            BudgetMode::Exhaustive,
+            vec![digest],
+        ))
+        .unwrap();
+        let replayed = product_of_row(&stored, &PolicyBudget::default())
+            .unwrap()
+            .into_rows()
+            .unwrap();
+        assert_eq!(
+            replayed
+                .diagnostics
+                .iter()
+                .map(CodeQueryDiagnostic::origin_paths)
+                .collect::<Vec<_>>(),
+            origins.iter().collect::<Vec<_>>(),
+        );
+        // The RQL wire format is unchanged, and old policy products read as
+        // Global until the current policy epoch publishes new products.
+        stored.product = serde_json::to_string(&rows).unwrap();
+        let legacy = product_of_row(&stored, &PolicyBudget::default())
+            .unwrap()
+            .into_rows()
+            .unwrap();
+        assert!(
+            legacy
+                .diagnostics
+                .iter()
+                .all(|diagnostic| { diagnostic.origin_paths() == &DiagnosticOriginPaths::Global })
+        );
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -2473,39 +3155,43 @@ mod tests {
             .find(|procedure| procedure.kind() == ProcedureKind::Function)
             .unwrap();
         let procedure = artifact.procedure_handle(procedure.id()).unwrap();
-        for (source_bytes, expected) in [
-            (source.len(), Ownership::Unknown),
-            (source.len() * 3, Ownership::Move),
-        ] {
-            let mut limits = SemanticBudget::default().limits();
-            limits.source_bytes = source_bytes;
-            let mut budget = SemanticBudget::new(limits).unwrap();
-            // An already retained containing source leaves less room than the
-            // selected declaration needs, despite the per-file cap allowing it.
-            let containing_source = Arc::new(());
-            budget.hold_source(&containing_source, 1).unwrap();
-            let starting_residency = budget.resident();
-            let mut request = SemanticRequest::new(&mut budget, &cancellation);
-            assert_eq!(
-                support
-                    .ownership_class_of_call_result(&workspace, &procedure, &mut request)
-                    .unwrap(),
-                expected
-            );
-            if expected == Ownership::Unknown {
-                assert!(
-                    request.stop_observed(),
-                    "refusal must leave the proof incomplete"
-                );
+        {
+            let _scope =
+                brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
+            for (source_bytes, expected) in [
+                (source.len(), Ownership::Unknown),
+                (source.len() * 3, Ownership::Move),
+            ] {
+                let mut limits = SemanticBudget::default().limits();
+                limits.source_bytes = source_bytes;
+                let mut budget = SemanticBudget::new(limits).unwrap();
+                // An already retained containing source leaves less room than the
+                // selected declaration needs, despite the per-file cap allowing it.
+                let containing_source = Arc::new(());
+                budget.hold_source(&containing_source, 1).unwrap();
+                let starting_residency = budget.resident();
+                let mut request = SemanticRequest::new(&mut budget, &cancellation);
                 assert_eq!(
-                    request.budget.first_refusal().unwrap().exceeded.dimension(),
-                    SemanticBudgetDimension::SourceBytes
+                    support
+                        .ownership_class_of_call_result(&workspace, &procedure, &mut request)
+                        .unwrap(),
+                    expected
                 );
-            } else {
-                assert!(!request.stop_observed());
-                assert!(request.budget.first_refusal().is_none());
+                if expected == Ownership::Unknown {
+                    assert!(
+                        request.stop_observed(),
+                        "refusal must leave the proof incomplete"
+                    );
+                    assert_eq!(
+                        request.budget.first_refusal().unwrap().exceeded.dimension(),
+                        SemanticBudgetDimension::SourceBytes
+                    );
+                } else {
+                    assert!(!request.stop_observed());
+                    assert!(request.budget.first_refusal().is_none());
+                }
+                assert_eq!(request.budget.resident(), starting_residency);
             }
-            assert_eq!(request.budget.resident(), starting_residency);
         }
 
         // This old complete row records only the containing source's byte,
@@ -2529,6 +3215,7 @@ mod tests {
             old_key.clone(),
             None,
             PolicyUnitProduct::Rows(UnitExecutionResult {
+                memory_reservation: None,
                 except_left_complete_empty: None,
                 rows: Vec::new(),
                 work: old_work,
@@ -2567,15 +3254,17 @@ mod tests {
             )
             .unwrap();
         assert!(
-            retained.lookup(&old_key).is_some(),
+            load_unit(&mut retained, &old_key).unwrap().is_some(),
             "the old complete receipt must actually be stored"
         );
         assert!(
-            retained.lookup(&current_key).is_none(),
+            load_unit(&mut retained, &current_key).unwrap().is_none(),
             "old source census must not serve the new epoch as complete"
         );
 
         let prove = |workspace: &WorkspaceAnalyzer| {
+            let _scope =
+                brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
             let mut limits = SemanticBudget::default().limits();
             limits.source_bytes = source.len();
             let mut budget = SemanticBudget::new(limits).unwrap();
@@ -2656,6 +3345,7 @@ mod tests {
                     key.clone(),
                     Some(ParseVariant::Empty),
                     PolicyUnitProduct::AssertFile(AssertFileProduct {
+                        memory_budget_refused: false,
                         retention: AssertFileRetention::None,
                         findings: Vec::new(),
                         unconcluded: Vec::new(),
@@ -2688,21 +3378,237 @@ mod tests {
         retained
             .prefetch(&keys[..2], &PolicyBudget::default(), None)
             .expect("incompatible row is a miss");
-        assert!(retained.lookup(&keys[0]).is_none());
+        assert!(load_unit(&mut retained, &keys[0]).unwrap().is_none());
+        retained
+            .prefetch(&keys[2..], &PolicyBudget::default(), None)
+            .unwrap();
         assert!(
-            retained
-                .prefetch(&keys[2..], &PolicyBudget::default(), None)
-                .is_err(),
+            load_unit(&mut retained, &keys[2]).is_err(),
             "a present but invalid cause is corruption, never an upgrade miss"
         );
-        let PolicyUnitProduct::AssertFile(product) =
-            &retained.lookup(&keys[1]).expect("current row").product
+        let PolicyUnitProduct::AssertFile(product) = &load_unit(&mut retained, &keys[1])
+            .unwrap()
+            .expect("current row")
+            .product
         else {
             panic!("assert product");
         };
         assert_eq!(
             product.diagnostics[0].incompleteness,
             brokk_bifrost_rql::Incompleteness::ConfiguredCap
+        );
+    }
+
+    #[test]
+    #[hardwon("#15280: batch unit buffers could consume all live policy headroom")]
+    fn live_policy_pressure_evicts_loaded_before_pending_units() {
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+            .file("lib.py", "pass")
+            .build();
+        let workspace = WorkspaceAnalyzer::build_persisted(
+            Arc::new(FilesystemProject::new(fixture.root()).unwrap()),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let sqlite = Arc::clone(workspace.store().unwrap());
+        let digest = StableDigest::sha256("pressure");
+        let key = |contents| PolicyUnitKey {
+            policy: PolicySemanticHash::from_lower_hex(&format!("{:064x}", 1)).unwrap(),
+            family: PolicyAnalysisType::Match,
+            partition: UnitPartition::Operand {
+                question: StableDigest::sha256(contents),
+            },
+            configuration: digest,
+            models: digest,
+            epoch: digest,
+        };
+        let existing = key("existing");
+        let pending = key("pending");
+        let product = |key| {
+            PolicyUnit::new(
+                key,
+                None,
+                PolicyUnitProduct::Prefix("{}".to_owned(), 0),
+                Vec::new(),
+                BudgetMode::Exhaustive,
+                vec![digest],
+            )
+        };
+        let request = RequestMemoryBudget::new(16 * 1024);
+        let mut store =
+            PersistedPolicyUnitStore::with_request_budget(sqlite, Some(request.clone()));
+        store.publish(product(existing.clone()));
+        assert_eq!(store.flush().unwrap(), 1);
+        store
+            .prefetch(
+                std::slice::from_ref(&existing),
+                &PolicyBudget::default(),
+                None,
+            )
+            .unwrap();
+        store.publish(product(pending.clone()));
+        let pending_bytes = {
+            let buffers = store.buffers.0.lock().unwrap();
+            assert_eq!(buffers.loaded.len(), 1);
+            buffers.pending[&pending]
+                .1
+                ._reservation
+                .as_ref()
+                .unwrap()
+                .bytes()
+        };
+        let live = ExecutionMemoryBudget::new(request.capacity_bytes(), Some(request.clone()));
+        let charge = live
+            .try_reserve(request.capacity_bytes() - pending_bytes)
+            .unwrap();
+        {
+            let buffers = store.buffers.0.lock().unwrap();
+            assert!(buffers.loaded.is_empty());
+            assert!(buffers.pending.contains_key(&pending));
+        }
+        assert!(
+            load_unit(&mut store, &existing).unwrap().is_none(),
+            "read through refuses to allocate while the request budget is full"
+        );
+        assert!(
+            load_unit(&mut store, &pending).unwrap().is_some(),
+            "pending is visible within the batch"
+        );
+        drop(charge);
+        let charge = live.try_reserve(request.capacity_bytes() / 2).unwrap();
+        assert!(
+            load_unit(&mut store, &existing).unwrap().is_some(),
+            "read through succeeds once request headroom returns"
+        );
+        drop(charge);
+        let charge = live.try_reserve(request.capacity_bytes()).unwrap();
+        assert!(load_unit(&mut store, &existing).unwrap().is_none());
+        assert!(load_unit(&mut store, &pending).unwrap().is_none());
+        drop(charge);
+        assert!(load_unit(&mut store, &existing).unwrap().is_some());
+        assert!(load_unit(&mut store, &pending).unwrap().is_none());
+        assert_eq!(
+            store.flush().unwrap(),
+            0,
+            "evicted optional publications stay unflushed"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#15280: read-through fallback must bound payload size and apply shared request peak limits"
+    )]
+    fn persisted_unit_store_read_through_bounds_payload_and_shared_peak() {
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+            .file("lib.py", "pass")
+            .build();
+        let workspace = WorkspaceAnalyzer::build_persisted(
+            Arc::new(FilesystemProject::new(fixture.root()).unwrap()),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let sqlite = Arc::clone(workspace.store().unwrap());
+        let digest = StableDigest::sha256("read-through-bounds");
+        let make_key = |contents| PolicyUnitKey {
+            policy: PolicySemanticHash::from_lower_hex(&format!("{:064x}", 2)).unwrap(),
+            family: PolicyAnalysisType::Match,
+            partition: UnitPartition::Operand {
+                question: StableDigest::sha256(contents),
+            },
+            configuration: digest,
+            models: digest,
+            epoch: digest,
+        };
+        let large_payload_key = make_key("large-payload");
+        let large_peak_key = PolicyUnitKey {
+            policy: PolicySemanticHash::from_lower_hex(&format!("{:064x}", 2)).unwrap(),
+            family: PolicyAnalysisType::Match,
+            partition: UnitPartition::Whole,
+            configuration: digest,
+            models: digest,
+            epoch: digest,
+        };
+        let large_json = format!("{{\"pad\":\"{}\"}}", "x".repeat(10 * 1024));
+        let mut writer = PersistedPolicyUnitStore::new(Arc::clone(&sqlite));
+        writer.publish(PolicyUnit::new(
+            large_payload_key.clone(),
+            None,
+            PolicyUnitProduct::Prefix(large_json, 0),
+            Vec::new(),
+            BudgetMode::Exhaustive,
+            vec![digest],
+        ));
+        let large_peak_row = {
+            let mut row = unit_row(&PolicyUnit::new(
+                large_peak_key.clone(),
+                None,
+                PolicyUnitProduct::Rows(UnitExecutionResult {
+                    memory_reservation: None,
+                    except_left_complete_empty: None,
+                    rows: Vec::new(),
+                    work: Default::default(),
+                    budgeted_work: brokk_bifrost_rql::CodeQueryBudgetedWork {
+                        peak_tracked_bytes: 8 * 1024,
+                        ..Default::default()
+                    },
+                    completion: CodeQueryCompletion::Complete,
+                    depth_bound_status: None,
+                    depth_answers: Vec::new(),
+                    diagnostics: Vec::new(),
+                    truncated: false,
+                    reuse: Default::default(),
+                }),
+                Vec::new(),
+                BudgetMode::Exhaustive,
+                vec![digest],
+            ))
+            .unwrap();
+            // Keep valid JSONB with an invalid Rows schema so decoding would
+            // return Err if SQLite materialized it.
+            row.product = "{\"invalid\":true}".to_owned();
+            row
+        };
+        assert_eq!(writer.flush().unwrap(), 1);
+        assert_eq!(
+            sqlite.publish_policy_units(vec![large_peak_row]).unwrap(),
+            1
+        );
+
+        // 1. Read-through refuses payloads larger than remaining request headroom.
+        let request = RequestMemoryBudget::new(16 * 1024);
+        let mut store = PersistedPolicyUnitStore::with_request_budget(
+            Arc::clone(&sqlite),
+            Some(request.clone()),
+        );
+        store.flush().unwrap(); // sets read_through = true with empty buffers
+        let live = ExecutionMemoryBudget::new(request.capacity_bytes(), Some(request.clone()));
+        let charge = live.try_reserve(12 * 1024).unwrap();
+        assert!(
+            store
+                .load(&large_payload_key, &PolicyBudget::default(), &live, None)
+                .unwrap()
+                .is_none(),
+            "10 KiB payload must not be materialized with only 4 KiB request headroom"
+        );
+        drop(charge);
+        assert!(
+            store
+                .load(&large_payload_key, &PolicyBudget::default(), &live, None)
+                .unwrap()
+                .is_some(),
+            "10 KiB payload loads once headroom is available"
+        );
+
+        // 2. Read-through applies shared request capacity to max_peak before SQLite materializes.
+        let small_request = RequestMemoryBudget::new(4 * 1024);
+        let small_live = ExecutionMemoryBudget::new(usize::MAX, Some(small_request));
+        let mut unbounded_store = PersistedPolicyUnitStore::new(sqlite);
+        unbounded_store.flush().unwrap(); // sets read_through = true
+        assert!(
+            unbounded_store
+                .load(&large_peak_key, &PolicyBudget::default(), &small_live, None)
+                .expect("oversized peak must be skipped in SQL before decoding")
+                .is_none()
         );
     }
 
@@ -2768,28 +3674,34 @@ mod tests {
                     workspace.analyzer(),
                 );
             let mut staged = StagedUnits::default();
-            staged.stage(PolicyUnit::new(
-                key.clone(),
+            staged.stage(
+                PolicyUnit::new(
+                    key.clone(),
+                    None,
+                    PolicyUnitProduct::Rows(brokk_bifrost_rql::structural::UnitExecutionResult {
+                        memory_reservation: None,
+                        except_left_complete_empty: None,
+                        rows: Vec::new(),
+                        work: Default::default(),
+                        budgeted_work: Default::default(),
+                        depth_bound_status: None,
+                        depth_answers: Vec::new(),
+                        completion: brokk_bifrost_rql::structural::CodeQueryCompletion::Complete,
+                        diagnostics: Vec::new(),
+                        truncated: false,
+                        reuse: Default::default(),
+                    }),
+                    Vec::new(),
+                    BudgetMode::Exhaustive,
+                    vec![snapshot],
+                ),
                 None,
-                PolicyUnitProduct::Rows(brokk_bifrost_rql::structural::UnitExecutionResult {
-                    except_left_complete_empty: None,
-                    rows: Vec::new(),
-                    work: Default::default(),
-                    budgeted_work: Default::default(),
-                    depth_bound_status: None,
-                    depth_answers: Vec::new(),
-                    completion: brokk_bifrost_rql::structural::CodeQueryCompletion::Complete,
-                    diagnostics: Vec::new(),
-                    truncated: false,
-                    reuse: Default::default(),
-                }),
-                Vec::new(),
-                BudgetMode::Exhaustive,
-                vec![snapshot],
-            ));
+            );
             context.commit_units(PolicyId::new(id).unwrap(), staged, vec![key.clone()]);
             assert!(
-                store.lock().unwrap().lookup(&key).is_none(),
+                load_unit(&mut store.lock().unwrap(), &key)
+                    .unwrap()
+                    .is_none(),
                 "provisional units are invisible"
             );
             assert!(
@@ -2809,7 +3721,12 @@ mod tests {
                 );
             }
             context.complete_policy_publications(&owner);
-            assert_eq!(store.lock().unwrap().lookup(&key).is_some(), !fail);
+            assert_eq!(
+                load_unit(&mut store.lock().unwrap(), &key)
+                    .unwrap()
+                    .is_some(),
+                !fail
+            );
             owner.acknowledge();
             keys.push(key);
         }
@@ -2818,9 +3735,21 @@ mod tests {
             1,
             "only healthy units reach SQLite"
         );
-        assert!(store.lock().unwrap().lookup(&keys[0]).is_none());
-        assert!(store.lock().unwrap().lookup(&keys[1]).is_none());
-        assert!(store.lock().unwrap().lookup(&keys[2]).is_some());
+        assert!(
+            load_unit(&mut store.lock().unwrap(), &keys[0])
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            load_unit(&mut store.lock().unwrap(), &keys[1])
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            load_unit(&mut store.lock().unwrap(), &keys[2])
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(context.published_units().len(), 1);
     }
 
@@ -2829,7 +3758,7 @@ mod tests {
         // An older shape may have fields the current decoder no longer knows,
         // or lack mandatory fields. Neither is an evaluation failure.
         for json in [r#"{"sites":[],"legacy_rows":[]}"#, r#"{"sites":[]}"#] {
-            assert!(SelectorProduct::decode_retained(json).is_none());
+            assert!(serde_json::from_str::<SelectorProduct>(json).is_err());
         }
     }
 
@@ -3032,6 +3961,7 @@ mod tests {
             WorkspaceUnitInputs::of(&head, None, None).unit_key(policy, UnitPartition::Whole),
             None,
             PolicyUnitProduct::AssertFile(AssertFileProduct {
+                memory_budget_refused: false,
                 retention: AssertFileRetention::None,
                 findings: Vec::new(),
                 unconcluded: Vec::new(),

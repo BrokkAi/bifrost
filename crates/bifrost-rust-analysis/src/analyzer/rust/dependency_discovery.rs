@@ -12,6 +12,7 @@ use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_analysis::analyzer::dependency_support::cancelled_dependency_evidence_diagnostic;
 
 use brokk_bifrost_analysis::analyzer::dependency_support::dependency_diagnostic as diagnostic;
+use brokk_bifrost_analysis::analyzer::dependency_support::recorded_reads_diagnostic;
 
 use brokk_bifrost_analysis::analyzer::dependency_support::dependency_provenance_entry;
 
@@ -676,7 +677,9 @@ pub(super) fn resolve_rust_semantic_pack_dependencies_with_configuration(
         let evidence = evidence_paths_from_root(project.root(), configured);
         if dependencies_considered.saturating_add(evidence.packages.len()) > limits.max_dependencies
         {
-            diagnostics.push(diagnostic(
+            // Recorded reads: the configured evidence's package count against the limits;
+            // carry compares both configuration and limits.
+            diagnostics.push(recorded_reads_diagnostic(
                 "limit.dependencies",
                 None,
                 format!(
@@ -715,6 +718,23 @@ pub(super) fn resolve_rust_semantic_pack_dependencies_with_configuration(
             cancellation,
             recorded,
         );
+    // Acquisition already bounds the declaration rows and their bytes. Retain
+    // only Cargo aliases as boundary evidence before strict activation drops
+    // declarations that lack a matching exact lock coordinate.
+    let mut declared_crate_roots: Vec<_> = lock_outcome
+        .dependencies
+        .iter()
+        .filter(|row| {
+            row.provenance
+                .iter()
+                .any(|entry| entry.key == "evidence.kind" && entry.value == "declared")
+        })
+        .flat_map(|row| row.provenance.iter())
+        .filter(|entry| entry.key == "cargo.alias")
+        .map(|entry| brokk_bifrost_rust::cargo_manifest::normalize_crate_name(&entry.value))
+        .collect();
+    declared_crate_roots.sort_unstable();
+    declared_crate_roots.dedup();
     if !cancelled {
         let (mut locked, lock_diagnostics, lock_cancelled) =
             super::file_dependency_evidence::cargo_lock_activation_rows_from_outcome(lock_outcome);
@@ -737,7 +757,16 @@ pub(super) fn resolve_rust_semantic_pack_dependencies_with_configuration(
             cancellation,
             &configuration,
         ) {
-            Ok(stdlib) => {
+            Ok(RustStdlibBinding::OtherRelease { channel }) => {
+                stdlib_expectation =
+                    Some(StandardLibraryPackExpectation::approximate_other_release(
+                        Language::Rust,
+                        RUST_STDLIB_PACK_ID,
+                        channel,
+                        RustStdlibApproximation::PinnedOtherRelease.reasons(),
+                    ));
+            }
+            Ok(RustStdlibBinding::Pack(stdlib)) => {
                 let mut expectation = StandardLibraryPackExpectation::declared(
                     Language::Rust,
                     RUST_STDLIB_PACK_ID,
@@ -793,23 +822,23 @@ pub(super) fn resolve_rust_semantic_pack_dependencies_with_configuration(
             dependencies_resolved: dependencies.len(),
             informational_evidence: Vec::new(),
         },
-        // Approximate models can supply positive declarations, but an unpinned
-        // toolchain does not establish an exact, complete dependency boundary.
+        // An approximate standard library is complete: the workspace declared
+        // what it declared, and the approximate shard bit keeps every
+        // exact-identity consumer from treating the binding as exact (#13869).
         complete: diagnostics
             .iter()
             .all(|entry| entry.code == "rust.stdlib.mixed_compile_contexts")
-            && !cancelled
-            && !stdlib_expectation.as_ref().is_some_and(|expectation| {
-                matches!(
-                    expectation.selection,
-                    crate::analyzer::semantic_model::StandardLibraryPackSelection::Unpinned
-                )
-            }),
+            && !cancelled,
         dependencies,
         diagnostics,
         suppressed_diagnostics,
         cancelled,
     };
+    if !declared_crate_roots.is_empty() {
+        outcome.profile.informational_evidence.push(
+            crate::analyzer::semantic_model::DependencyDiscoveryInformationalEvidence::RustDeclaredCrateRoots(declared_crate_roots),
+        );
+    }
     if let Some(expectation) = stdlib_expectation {
         outcome.expect_standard_library_pack(expectation);
     }
@@ -845,7 +874,7 @@ fn resolve_rust_stdlib_dependency(
     limits: &DependencyPackLimits,
     evidence_bytes_read: &mut u64,
     cancellation: Option<&CancellationToken>,
-) -> Result<RustStdlibResolution, DependencyPackDiagnostic> {
+) -> Result<RustStdlibBinding, DependencyPackDiagnostic> {
     let acquired = super::cargo_configuration_acquisition::acquire(project, &[], limits);
     resolve_rust_stdlib_dependency_with_configuration(
         project,
@@ -856,44 +885,13 @@ fn resolve_rust_stdlib_dependency(
     )
 }
 
-/// The Cargo discovery diagnostics that are a function of the reads discovery
-/// records, so a discovery reporting only these can carry (#13517). An
-/// allow-list: every other kind refuses.
-///
-/// The five `rust.toolchain.*` kinds come from `rust-toolchain.toml` in
-/// `resolve_rust_stdlib_dependency_with_configuration`. A missing file records
-/// an absent-file read for it and for the legacy `rust-toolchain`; any other
-/// metadata failure calls `refuse_external_discovery_reads` first and is not
-/// listed. The content kinds are decided from bytes read through
-/// `read_external_evidence_file_with_budget`, which records the file read with
-/// its content digest, plus the pinned channel constant of the running binary.
-///
-/// `limit.dependencies` is a count check on a dependency list built from those
-/// recorded reads and the project snapshots, against `limits.max_dependencies`
-/// (the limits are a function of the configuration, which carry compares).
-/// `rust.lockfile.ambiguous_activation` is decided from the explicitly selected
-/// Cargo.toml and Cargo.lock snapshots alone; a snapshot read that fails or
-/// gives no snapshot is an unattributed project read, which refuses carry.
-pub(crate) fn diagnostic_follows_recorded_reads(code: &str) -> bool {
-    matches!(
-        code,
-        "rust.toolchain.missing"
-            | "rust.toolchain.invalid_utf8"
-            | "rust.toolchain.invalid_toml"
-            | "rust.toolchain.stdlib_channel_mismatch"
-            | "rust.toolchain.unknown_host"
-            | "limit.dependencies"
-            | "rust.lockfile.ambiguous_activation"
-    )
-}
-
 fn resolve_rust_stdlib_dependency_with_configuration(
     project: &dyn Project,
     limits: &DependencyPackLimits,
     evidence_bytes_read: &mut u64,
     cancellation: Option<&CancellationToken>,
     configuration: &brokk_bifrost_rust::cargo_config::RustCargoConfiguration,
-) -> Result<RustStdlibResolution, DependencyPackDiagnostic> {
+) -> Result<RustStdlibBinding, DependencyPackDiagnostic> {
     let path = project.root().join("rust-toolchain.toml");
     match std::fs::metadata(&path) {
         Ok(metadata) if !metadata.is_file() => {
@@ -933,7 +931,9 @@ fn resolve_rust_stdlib_dependency_with_configuration(
                     ));
                 }
             }
-            return Err(diagnostic(
+            // Recorded reads: both toolchain files were recorded absent above; any other
+            // metadata failure refused the external reads.
+            return Err(recorded_reads_diagnostic(
                 "rust.toolchain.missing",
                 Some(&path),
                 format!(
@@ -958,43 +958,35 @@ fn resolve_rust_stdlib_dependency_with_configuration(
         cancellation,
     )?;
     let source = std::str::from_utf8(artifact.bytes()).map_err(|error| {
-        diagnostic(
+        // Recorded reads: decided from the bytes read_external_evidence_file_with_budget recorded.
+        recorded_reads_diagnostic(
             "rust.toolchain.invalid_utf8",
             Some(&path),
             format!("rust-toolchain.toml is not UTF-8: {error}"),
         )
     })?;
     let file: RustToolchainFile = toml::from_str(source).map_err(|error| {
-        diagnostic(
+        // Recorded reads: decided from the bytes read_external_evidence_file_with_budget recorded.
+        recorded_reads_diagnostic(
             "rust.toolchain.invalid_toml",
             Some(&path),
             format!("could not decode rust-toolchain.toml: {error}"),
         )
     })?;
-    let host = file
-        .toolchain
-        .channel
-        .strip_prefix(RUST_STDLIB_TOOLCHAIN_CHANNEL)
-        .and_then(|suffix| suffix.strip_prefix('-'));
-    if file.toolchain.channel != RUST_STDLIB_TOOLCHAIN_CHANNEL && host.is_none() {
-        return Err(diagnostic(
-            "rust.toolchain.stdlib_channel_mismatch",
-            Some(&path),
-            format!(
-                "Rust standard-library pack requires exact channel {}; configured channel {} does not select it",
-                RUST_STDLIB_TOOLCHAIN_CHANNEL, file.toolchain.channel
-            ),
-        ));
-    }
-    if host.is_some_and(|host| {
-        brokk_bifrost_rust::cargo_config::builtin_target_platform(host).is_none()
-    }) {
-        return Err(diagnostic(
+    let declared = RustToolchainChannel::parse(&file.toolchain.channel);
+    if let Some(host) = declared.host
+        && brokk_bifrost_rust::cargo_config::builtin_target_platform(host).is_none()
+    {
+        // Recorded reads: the recorded toolchain file against the builtin target table.
+        return Err(recorded_reads_diagnostic(
             "rust.toolchain.unknown_host",
             Some(&path),
             format!("toolchain host suffix is not a known target triple: {host:?}"),
         ));
     }
+    // Approximate release binding must preserve the same target refusals as
+    // exact binding; a readable channel cannot launder unsupported targets.
+    let host = declared.host;
     let activation = rust_stdlib_targets(
         project,
         host,
@@ -1003,6 +995,14 @@ fn resolve_rust_stdlib_dependency_with_configuration(
         cancellation,
         configuration,
     )?;
+    if declared.release != RUST_STDLIB_TOOLCHAIN_CHANNEL {
+        // The declaration is readable and names another release (#13869). The
+        // pack is the nearest known standard-library surface, but it was not
+        // extracted from this release, so no dependency row claims it.
+        return Ok(RustStdlibBinding::OtherRelease {
+            channel: declared.release.to_owned(),
+        });
+    }
     let version = semver::Version::parse(RUST_STDLIB_TOOLCHAIN_VERSION)
         .expect("pinned Rust toolchain version is valid semver");
     let mut dependency = ResolvedDependency {
@@ -1073,10 +1073,10 @@ fn resolve_rust_stdlib_dependency_with_configuration(
             Some(reason)
         }
     };
-    Ok(RustStdlibResolution {
+    Ok(RustStdlibBinding::Pack(Box::new(RustStdlibResolution {
         dependency,
         approximation,
-    })
+    })))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1087,6 +1087,7 @@ enum RustHostUnitCensus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RustStdlibApproximation {
+    PinnedOtherRelease,
     UnknownHost,
     MixedCompileContexts,
     StdlibRebuilt,
@@ -1100,6 +1101,9 @@ impl RustStdlibApproximation {
     /// target unknown are `TargetUnknown` alone.
     fn reasons(self) -> ApproximationReasons {
         match self {
+            Self::PinnedOtherRelease => {
+                ApproximationReasons::only(ApproximationReason::StdlibReleaseDiffers)
+            }
             Self::UnknownHost | Self::MixedCompileContexts => {
                 ApproximationReasons::only(ApproximationReason::TargetUnknown)
             }
@@ -1123,6 +1127,109 @@ enum RustStdlibActivation {
 struct RustStdlibResolution {
     dependency: ResolvedDependency,
     approximation: Option<RustStdlibApproximation>,
+}
+
+/// What discovery learned from a readable toolchain declaration.
+enum RustStdlibBinding {
+    /// The declaration names the release the pack was extracted from.
+    Pack(Box<RustStdlibResolution>),
+    /// The declaration names another release. Discovery records an
+    /// approximate expectation and no dependency row or diagnostic.
+    OtherRelease { channel: String },
+}
+
+#[cfg(test)]
+impl RustStdlibBinding {
+    fn into_pack(self) -> RustStdlibResolution {
+        match self {
+            Self::Pack(resolution) => *resolution,
+            Self::OtherRelease { channel } => {
+                panic!("expected the pack's release, found {channel}")
+            }
+        }
+    }
+}
+
+/// A `rust-toolchain.toml` `channel` value, split the way rustup reads it:
+/// `<channel>[-<date>][-<host triple>]`, where `<channel>` is `stable`, `beta`,
+/// `nightly`, or a release number. The split classifies a TOML string value; it
+/// does not scan source text.
+#[derive(Debug, PartialEq, Eq)]
+struct RustToolchainChannel<'a> {
+    /// The release part: channel, optional date or prerelease, no host.
+    release: &'a str,
+    /// The text after the release part, which must be a target triple. A
+    /// channel name that is not a known release shape (a linked toolchain)
+    /// has no host part.
+    host: Option<&'a str>,
+}
+
+impl<'a> RustToolchainChannel<'a> {
+    fn parse(declared: &'a str) -> Self {
+        let release_len = Self::release_len(declared).unwrap_or(declared.len());
+        let (release, rest) = declared.split_at(release_len);
+        Self {
+            release,
+            host: rest.strip_prefix('-'),
+        }
+    }
+
+    /// The length of the leading release, or `None` if `declared` does not
+    /// begin with a shape rustup defines.
+    fn release_len(declared: &str) -> Option<usize> {
+        let ends_release = |rest: &str| rest.is_empty() || rest.starts_with('-');
+        for word in ["stable", "beta", "nightly"] {
+            if let Some(rest) = declared.strip_prefix(word)
+                && ends_release(rest)
+            {
+                let dated = rest
+                    .strip_prefix('-')
+                    .is_some_and(|rest| Self::starts_with_date(rest) && ends_release(&rest[10..]));
+                return Some(word.len() + if dated { 11 } else { 0 });
+            }
+        }
+        let bytes = declared.as_bytes();
+        let mut end = 0;
+        let mut numbers = 0;
+        while numbers < 3 {
+            let digits = bytes[end..]
+                .iter()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            if digits == 0 {
+                break;
+            }
+            end += digits;
+            numbers += 1;
+            if bytes.get(end) == Some(&b'.') && bytes.get(end + 1).is_some_and(u8::is_ascii_digit) {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        if numbers < 2 || !ends_release(&declared[end..]) {
+            return None;
+        }
+        if let Some(rest) = declared[end..].strip_prefix("-beta.") {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0 && ends_release(&rest[digits..]) {
+                return Some(end + "-beta.".len() + digits);
+            }
+        }
+        Some(end)
+    }
+
+    fn starts_with_date(text: &str) -> bool {
+        text.len() >= 10
+            && text.is_char_boundary(10)
+            && text[..10]
+                .bytes()
+                .enumerate()
+                .all(|(index, byte)| match index {
+                    4 | 7 => byte == b'-',
+                    _ => byte.is_ascii_digit(),
+                })
+    }
 }
 
 /// One owner of the workspace-wide exactness decision. Until per-unit
@@ -2247,6 +2354,7 @@ fn cancelled_diagnostic(path: Option<&Path>) -> DependencyPackDiagnostic {
 
 #[cfg(test)]
 mod tests {
+    use crate::analyzer::semantic_model::StandardLibraryPackSelection;
     use brokk_bifrost_analysis::IAnalyzer;
     use std::collections::HashMap;
     use std::fs;
@@ -2642,6 +2750,33 @@ mod tests {
     }
 
     #[test]
+    fn unlocked_cargo_declarations_are_boundary_evidence_without_activation() {
+        use crate::analyzer::semantic_model::DependencyDiscoveryEvidence;
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("Cargo.toml"), "[package]\nname = \"probe\"\nversion = \"0.1.0\"\n[dependencies]\nrenamed-json = { package = \"serde_json\", version = \"1\" }\n").unwrap();
+        let project = TestProject::new(root.path().to_path_buf(), Language::Rust);
+        let outcome = resolve_rust_semantic_pack_dependencies(
+            &RustAnalyzerConfig::default(),
+            &project,
+            &DependencyPackLimits::default(),
+            None,
+        );
+        assert!(outcome.complete, "{outcome:#?}");
+        assert!(
+            outcome.dependencies.is_empty(),
+            "an unlocked declaration cannot activate: {outcome:#?}"
+        );
+        let retained = DependencyDiscoveryEvidence::from_outcome(&outcome);
+        assert!(retained.declares_module_path("renamed_json"));
+        assert!(
+            !retained.declares_module_path("serde_json"),
+            "the Cargo alias owns the source root"
+        );
+        assert!(!retained.declares_module_path("not_declared"));
+        assert!(!retained.truncated());
+    }
+
+    #[test]
     fn public_discovery_reports_complete_exact_dependency() {
         let fixture = EvidenceFixture::new();
         fixture.write_exact_toolchain();
@@ -2852,7 +2987,8 @@ mod tests {
                 &mut 0,
                 None,
             )
-            .unwrap();
+            .unwrap()
+            .into_pack();
             if config.is_some_and(|config| config.contains("build-std")) {
                 assert_eq!(
                     resolved.approximation,
@@ -2965,6 +3101,7 @@ mod tests {
                 &acquired.configuration,
             )
             .unwrap()
+            .into_pack()
         };
         let root_only = resolve();
         assert_eq!(
@@ -3220,7 +3357,8 @@ mod tests {
             None,
         );
 
-        assert!(!outcome.complete);
+        // An approximate standard library is complete (#13869).
+        assert!(outcome.complete);
         assert!(outcome.dependencies.is_empty());
         assert!(outcome.diagnostics.is_empty());
         let expectation = outcome.standard_library_pack_expectations().next().unwrap();
@@ -3233,16 +3371,129 @@ mod tests {
             "a missing toolchain file knows neither the version nor the target"
         );
         assert_eq!(expectation.pack_id, RUST_STDLIB_PACK_ID);
+        assert_eq!(
+            expectation.selection,
+            StandardLibraryPackSelection::Unpinned
+        );
     }
 
-    #[test]
-    fn non_exact_rust_toolchain_is_attributable_and_does_not_emit_stdlib_dependency() {
+    fn discover_with_toolchain_channel(channel: &str) -> DependencyDiscoveryOutcome {
         let fixture = EvidenceFixture::new();
         fs::write(
             fixture._root.path().join("rust-toolchain.toml"),
-            "[toolchain]\nchannel = \"nightly\"\n",
+            format!("[toolchain]\nchannel = \"{channel}\"\n"),
         )
         .unwrap();
+        let project = TestProject::new(fixture._root.path().to_path_buf(), Language::Rust);
+        resolve_rust_semantic_pack_dependencies(
+            &RustAnalyzerConfig::default(),
+            &project,
+            &DependencyPackLimits::default(),
+            None,
+        )
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13869: a readable pin of another release binds the standard library approximately"
+    )]
+    fn other_release_toolchain_is_approximate_complete_and_emits_no_dependency() {
+        for (channel, release) in [
+            ("1.99.1", "1.99.1"),
+            ("1.94.1", "1.94.1"),
+            ("1.77", "1.77"),
+            ("1.94.1-x86_64-unknown-linux-gnu", "1.94.1"),
+            ("1.77.0-x86_64-pc-windows-msvc", "1.77.0"),
+            ("1.78.0-beta.2", "1.78.0-beta.2"),
+            ("stable", "stable"),
+            ("stable-x86_64-unknown-linux-gnu", "stable"),
+            ("beta", "beta"),
+            ("beta-2026-08-01", "beta-2026-08-01"),
+            ("nightly", "nightly"),
+            ("nightly-2026-09-01", "nightly-2026-09-01"),
+            (
+                "nightly-2026-09-01-x86_64-unknown-linux-gnu",
+                "nightly-2026-09-01",
+            ),
+            ("my-linked-toolchain", "my-linked-toolchain"),
+            ("1.99.1.2", "1.99.1.2"),
+        ] {
+            let outcome = discover_with_toolchain_channel(channel);
+            assert!(outcome.complete, "{channel}");
+            assert!(outcome.dependencies.is_empty(), "{channel}");
+            assert!(outcome.diagnostics.is_empty(), "{channel}");
+            let expectations = outcome
+                .standard_library_pack_expectations()
+                .collect::<Vec<_>>();
+            assert_eq!(expectations.len(), 1, "{channel}");
+            assert!(expectations[0].approximate(), "{channel}");
+            assert_eq!(
+                expectations[0].approximation,
+                Some(ApproximationReasons::only(
+                    ApproximationReason::StdlibReleaseDiffers
+                )),
+                "{channel}"
+            );
+            assert_eq!(expectations[0].pack_id, RUST_STDLIB_PACK_ID);
+            assert_eq!(
+                expectations[0].selection,
+                StandardLibraryPackSelection::PinnedOtherRelease {
+                    channel: release.to_owned()
+                },
+                "{channel}"
+            );
+        }
+    }
+
+    #[test]
+    fn unreadable_or_host_unknown_toolchain_is_still_refused() {
+        for (channel, code) in [
+            ("1.99.1-unknown-host", "rust.toolchain.unknown_host"),
+            ("stable-not-a-triple", "rust.toolchain.unknown_host"),
+            (
+                "nightly-2026-09-01-not-a-triple",
+                "rust.toolchain.unknown_host",
+            ),
+        ] {
+            let outcome = discover_with_toolchain_channel(channel);
+            assert!(!outcome.complete, "{channel}");
+            assert_eq!(outcome.diagnostics[0].code, code, "{channel}");
+            let expectation = outcome.standard_library_pack_expectations().next().unwrap();
+            assert!(!expectation.approximate(), "{channel}");
+            assert!(
+                matches!(
+                    expectation.selection,
+                    StandardLibraryPackSelection::NotSelected { .. }
+                ),
+                "{channel}"
+            );
+        }
+        let fixture = EvidenceFixture::new();
+        for (name, body, code) in [
+            (
+                "rust-toolchain.toml",
+                "[toolchain]\npath = \"/opt/rust\"\n",
+                "rust.toolchain.invalid_toml",
+            ),
+            (
+                "rust-toolchain.toml",
+                "not toml [",
+                "rust.toolchain.invalid_toml",
+            ),
+        ] {
+            fs::write(fixture._root.path().join(name), body).unwrap();
+            let project = TestProject::new(fixture._root.path().to_path_buf(), Language::Rust);
+            let outcome = resolve_rust_semantic_pack_dependencies(
+                &RustAnalyzerConfig::default(),
+                &project,
+                &DependencyPackLimits::default(),
+                None,
+            );
+            assert!(!outcome.complete, "{body}");
+            assert_eq!(outcome.diagnostics[0].code, code, "{body}");
+        }
+        fs::remove_file(fixture._root.path().join("rust-toolchain.toml")).unwrap();
+        fs::write(fixture._root.path().join("rust-toolchain"), "1.94.1\n").unwrap();
         let project = TestProject::new(fixture._root.path().to_path_buf(), Language::Rust);
         let outcome = resolve_rust_semantic_pack_dependencies(
             &RustAnalyzerConfig::default(),
@@ -3250,23 +3501,39 @@ mod tests {
             &DependencyPackLimits::default(),
             None,
         );
-
         assert!(!outcome.complete);
-        assert!(outcome.dependencies.is_empty());
-        assert_eq!(
-            outcome.diagnostics[0].code,
-            "rust.toolchain.stdlib_channel_mismatch"
-        );
-        assert!(
-            outcome.diagnostics[0]
-                .message
-                .contains(RUST_STDLIB_TOOLCHAIN_CHANNEL)
-        );
-        assert!(
-            outcome.diagnostics[0]
-                .message
-                .contains("configured channel nightly")
-        );
+        assert_eq!(outcome.diagnostics[0].code, "rust.toolchain.legacy_pin");
+    }
+
+    #[test]
+    fn toolchain_channel_splits_release_and_host_the_way_rustup_reads_it() {
+        for (declared, release, host) in [
+            ("nightly-2026-08-24", "nightly-2026-08-24", None),
+            (
+                "nightly-2026-08-24-x86_64-unknown-linux-gnu",
+                "nightly-2026-08-24",
+                Some("x86_64-unknown-linux-gnu"),
+            ),
+            ("1.94.1", "1.94.1", None),
+            ("1.94", "1.94", None),
+            (
+                "1.94.1-aarch64-apple-darwin",
+                "1.94.1",
+                Some("aarch64-apple-darwin"),
+            ),
+            ("1.78.0-beta.3", "1.78.0-beta.3", None),
+            ("stable", "stable", None),
+            ("stablex", "stablex", None),
+            ("nightly-2026-0x-01", "nightly", Some("2026-0x-01")),
+            ("1", "1", None),
+            ("custom-name", "custom-name", None),
+        ] {
+            assert_eq!(
+                RustToolchainChannel::parse(declared),
+                RustToolchainChannel { release, host },
+                "{declared}"
+            );
+        }
     }
 
     #[test]
@@ -3510,6 +3777,7 @@ mod tests {
         let request = prepared
             .compose_activation_request(
                 crate::analyzer::semantic_model::SemanticModelActivationRequest {
+                    release_selection: Default::default(),
                     host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                     approximate_standard_libraries: Vec::new(),
                     bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
@@ -3747,7 +4015,7 @@ fn rustdoc_provenance_probe_does_not_decode_the_item_index() {
 #[cfg(test)]
 mod approximation_reason_tests {
     use super::RustStdlibApproximation::{
-        BuildModeUnknown, MixedCompileContexts, StdlibRebuilt, UnknownHost,
+        BuildModeUnknown, MixedCompileContexts, PinnedOtherRelease, StdlibRebuilt, UnknownHost,
     };
     use super::{ApproximationReason, ApproximationReasons};
 
@@ -3759,6 +4027,11 @@ mod approximation_reason_tests {
         let target = ApproximationReasons::only(ApproximationReason::TargetUnknown);
         assert_eq!(UnknownHost.reasons(), target);
         assert_eq!(MixedCompileContexts.reasons(), target);
+        assert_eq!(
+            PinnedOtherRelease.reasons(),
+            ApproximationReasons::only(ApproximationReason::StdlibReleaseDiffers),
+        );
+        assert!(!PinnedOtherRelease.reasons().target_unknown_only());
         for cause in [StdlibRebuilt, BuildModeUnknown] {
             let reasons = cause.reasons();
             assert!(reasons.contains(ApproximationReason::TargetUnknown));

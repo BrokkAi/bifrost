@@ -28,17 +28,15 @@ pub(super) const NAMING: &str = include_str!("rust_crate_point_naming.sql");
 /// content mount has no file version and an unselected file has no mount.
 pub(super) const FILE_BLOB_AND_MOUNT: &str = "SELECT (SELECT blobs.id FROM selected_workspace_file_versions AS files CROSS JOIN blobs ON blobs.lang=files.lang AND blobs.blob_oid=files.blob_oid AND blobs.parse_variant=files.parse_variant WHERE files.lang='rust' AND files.rel_path=?1), mount.mount_ordinal, mount.semantic_language FROM (SELECT 1) AS requested LEFT JOIN temp.selected_resolution_mounts AS mount ON mount.storage_language='rust' AND mount.persisted_relative_path=?1";
 pub(super) const FILE_BLOB: &str = "SELECT blobs.id FROM selected_workspace_file_versions AS files CROSS JOIN blobs ON blobs.lang=files.lang AND blobs.blob_oid=files.blob_oid AND blobs.parse_variant=files.parse_variant WHERE files.lang='rust' AND files.rel_path=?1";
-pub(super) const MACRO_IMPORT_TARGET_RANGE: &str = "SELECT
- json_extract(spans, '$[' || ?2 || '][0]'),
- json_extract(spans, '$[' || ?2 || '][1]')
- FROM source_occurrence_arenas WHERE blob_id = ?1";
+pub(super) const MACRO_IMPORT_TARGET_ARENA: &str =
+    super::super::source_facts::SOURCE_OCCURRENCE_ARENA_SPANS_JSON_SQL;
 #[doc(hidden)]
 pub const SELECT_IMPORTED_MACRO_DEFINITION: &str = r#"
 WITH RECURSIVE selected_members(
- workspace_id, generation, summary_id, member_ordinal, blob_id
+ workspace_id, generation, summary_id, unit_key, member_ordinal, blob_id, producer_blob_id
 ) AS MATERIALIZED (
- SELECT owner.workspace_id, owner.generation, owner.summary_id,
-        member.member_ordinal, (SELECT attachment.blob_id FROM temp.selected_unit_member_blobs AS attachment WHERE attachment.summary_id=member.summary_id AND attachment.member_ordinal=member.member_ordinal)
+ SELECT owner.workspace_id, owner.generation, owner.summary_id, owner.unit_key,
+        member.member_ordinal, blob.id, member.blob_id
  FROM selected_workspace_file_versions AS files
  CROSS JOIN main.blobs AS blob
   ON blob.lang=files.lang AND blob.blob_oid=files.blob_oid AND blob.parse_variant=files.parse_variant
@@ -48,13 +46,12 @@ WITH RECURSIVE selected_members(
  CROSS JOIN selected_rust_unit_summaries AS owner
   ON owner.summary_id=member.summary_id
  WHERE files.lang='rust' AND files.rel_path=?1
-), imported_routes(
- workspace_id, generation, target_unit_key, target_module_path, target_name,
- local_extent, is_glob
-) AS (
+), named_routes AS MATERIALIZED (
  SELECT DISTINCT owner_member.workspace_id, owner_member.generation, route.target_unit_key,
         route.target_module_path, route.target_name,
-        COALESCE(source.local_end-source.local_start, 9223372036854775807), 0
+        COALESCE(source.local_end-source.local_start, 9223372036854775807) AS local_extent,
+        route.summary_id, owner_member.unit_key, route.module_path, route.bound_name,
+        route.binder_scope, owner_member.blob_id, owner_member.producer_blob_id
  FROM selected_members AS owner_member
  CROSS JOIN source_rust_import_targets AS source
   ON source.blob_id=owner_member.blob_id AND source.is_glob=0
@@ -70,6 +67,75 @@ WITH RECURSIVE selected_members(
  WHERE source.owner_start<=?2 AND ?2<source.owner_end
   AND (source.local_start IS NULL
        OR (source.local_start<=?2 AND ?2<source.local_end))
+), named_gap_sites(
+ local_extent, summary_id, unit_key, module_path, bound_name,
+ binder_scope, blob_id, producer_blob_id, has_any_route
+) AS (
+ SELECT local_extent, summary_id, unit_key, module_path, bound_name,
+        binder_scope, blob_id, producer_blob_id, 1
+ FROM named_routes
+ UNION
+ -- Include active explicit macro-eligible imports even when no macro endpoint
+ -- has been proven yet, so an open inventory at the named binding still
+ -- competes ahead of any same-scope glob and prevents false Missing results.
+ SELECT COALESCE(source.local_end-source.local_start, 9223372036854775807),
+        owner_member.summary_id, owner_member.unit_key, placement.module_path,
+        source.bound_name, source.native_scope,
+        owner_member.blob_id, owner_member.producer_blob_id,
+        EXISTS(
+         SELECT 1 FROM main.rust_resolution_unit_summary_import_routes AS any_route
+          INDEXED BY rust_resolution_unit_summary_import_routes_site
+         WHERE any_route.summary_id=owner_member.summary_id
+          AND any_route.member_ordinal=owner_member.member_ordinal
+          AND any_route.import_id=source.source_import_id
+          AND any_route.route_ordinal=source.ordinal
+          AND any_route.module_path=placement.module_path
+        )
+ FROM selected_members AS owner_member
+ CROSS JOIN source_rust_import_targets AS source
+  ON source.blob_id=owner_member.blob_id AND source.is_glob=0
+ AND source.is_extern_crate=0
+ AND (source.imported_name IS NULL OR source.imported_name<>'self')
+ AND source.bound_name=?3 AND source.native_scope IS NOT NULL
+ CROSS JOIN source_imports AS import_decl
+  ON import_decl.blob_id=source.blob_id AND import_decl.import_id=source.source_import_id
+ CROSS JOIN main.rust_resolution_unit_summary_contexts AS ctx
+  ON ctx.summary_id=owner_member.summary_id
+ CROSS JOIN temp.rust_unit_summary_placements AS placement
+  ON placement.summary_id=owner_member.summary_id
+ AND placement.member_ordinal=owner_member.member_ordinal
+ AND placement.scope_ordinal IS NOT NULL
+ CROSS JOIN source_rust_module_scopes AS scope
+  ON scope.blob_id=owner_member.producer_blob_id AND scope.ordinal=placement.scope_ordinal
+ CROSS JOIN source_fact_manifests AS manifest
+  ON manifest.blob_id=scope.blob_id
+ LEFT JOIN source_rust_module_declarations AS decl
+  ON decl.blob_id=scope.blob_id AND decl.declaration_id=scope.declaration_id
+ WHERE owner_member.blob_id=owner_member.producer_blob_id
+  AND source.owner_start<=?2 AND ?2<source.owner_end
+  AND (source.local_start IS NULL
+       OR (source.local_start<=?2 AND ?2<source.local_end))
+  AND cr_cfg(source.cfg_condition, json(ctx.cfg_atoms))=1
+  AND import_decl.declaration_start_byte>=COALESCE(decl.body_start_byte, 0)
+  AND import_decl.declaration_end_byte<=COALESCE(decl.body_end_byte, manifest.source_bytes)
+  AND NOT EXISTS(
+   SELECT 1 FROM source_rust_module_scopes AS inner_scope
+   CROSS JOIN source_rust_module_declarations AS inner_decl
+    ON inner_decl.blob_id=inner_scope.blob_id
+   AND inner_decl.declaration_id=inner_scope.declaration_id
+   WHERE inner_scope.blob_id=scope.blob_id AND inner_scope.ordinal<>scope.ordinal
+    AND inner_decl.body_start_byte>=COALESCE(decl.body_start_byte, 0)
+    AND inner_decl.body_end_byte<=COALESCE(decl.body_end_byte, manifest.source_bytes)
+    AND import_decl.declaration_start_byte>=inner_decl.body_start_byte
+    AND import_decl.declaration_end_byte<=inner_decl.body_end_byte
+  )
+), imported_routes(
+ workspace_id, generation, target_unit_key, target_module_path, target_name,
+ local_extent, is_glob
+) AS (
+ SELECT workspace_id, generation, target_unit_key, target_module_path, target_name,
+        local_extent, 0
+ FROM named_routes
  UNION ALL
  SELECT DISTINCT owner_member.workspace_id, owner_member.generation, route.target_unit_key,
         route.target_module_path, ?3,
@@ -123,15 +189,78 @@ WITH RECURSIVE selected_members(
   ON bridge.blob_id=member.blob_id AND bridge.source_site=export.declaration_site
 )
 SELECT rel_path, declaration_id, local_extent, is_glob
-FROM candidates ORDER BY local_extent, is_glob, rel_path, declaration_id
+FROM candidates
+UNION ALL
+-- A gap at a named binding competes at the same rank as its proven endpoints.
+SELECT DISTINCT NULL, NULL, route.local_extent, 0
+FROM named_gap_sites AS route
+CROSS JOIN main.rust_resolution_unit_summary_gaps AS gap
+ ON gap.summary_id=route.summary_id AND gap.gap_kind='open_export_inventory'
+ AND gap.subject=route.module_path || '::' || route.bound_name
+CROSS JOIN json_each(gap.detail,'$.evidence') AS evidence
+WHERE json_extract(evidence.value,'$.subject_level')='binding'
+ AND json_extract(evidence.value,'$.namespace')='macro'
+ AND json_extract(evidence.value,'$.reason')='OpenBoundary'
+ AND (
+  (json_extract(evidence.value,'$.member_blob')=route.producer_blob_id
+   AND json_extract(evidence.value,'$.binder_scope')=route.binder_scope)
+  OR (json_extract(evidence.value,'$.member_blob')=0
+   AND json_extract(evidence.value,'$.binder_scope')=0
+   AND EXISTS(SELECT 1 FROM source_rust_module_scopes AS scope
+     WHERE scope.blob_id=route.blob_id AND scope.resolution_scope=route.binder_scope))
+ )
+ -- Exclude only the self-dependency proved to be this exact invocation's own
+ -- unopened expansion output when the named import already proved a route (so
+ -- an unproven named import like `use std::take;` keeps its open boundary even
+ -- when the current invocation also opened the module). Use SQLite `IS` so a
+ -- NULL `$.inventory` never turns `NOT (...)` into NULL.
+ AND NOT (
+  route.has_any_route=1
+  AND route.blob_id=route.producer_blob_id
+  AND json_extract(evidence.value,'$.boundary') IS 'workspace_local'
+  AND json_extract(evidence.value,'$.inventory.reason') IS 'UnsupportedMacroGeneratedModule'
+  AND json_extract(evidence.value,'$.inventory.unit_key') IS hex(route.unit_key)
+  AND json_extract(evidence.value,'$.inventory.member_blob') IS route.producer_blob_id
+  AND json_extract(evidence.value,'$.inventory.invocation_occurrence') IS NOT NULL
+  AND EXISTS(SELECT 1 FROM source_rust_macro_invocations AS current_invocation
+    WHERE current_invocation.blob_id=route.blob_id
+     AND current_invocation.occurrence_id=json_extract(evidence.value,'$.inventory.invocation_occurrence')
+     AND current_invocation.start_byte=?2
+     AND current_invocation.macro_name=?3)
+ )
+ORDER BY local_extent, is_glob, rel_path, declaration_id
 "#;
-pub(super) const BOUNDARY_IMPORT_NAMES: &str = r#"
+/// Shared SQL join fragment enforcing that a Rust import-boundary token is a
+/// named (`'named'`) import rather than a glob (`'star'`) import shared across
+/// unrelated demands in the same scope (#15447).
+macro_rules! named_import_token_join {
+    ($blob:literal, $key:literal) => {
+        concat!(
+            "CROSS JOIN resolution_semantic_catalog AS token_catalog\n",
+            "  ON token_catalog.blob_id=",
+            $blob,
+            " AND token_catalog.local_key=",
+            $key,
+            "\n AND token_catalog.import_route_kind='named'\n",
+        )
+    };
+}
+pub(super) use named_import_token_join;
+
+// Only a named import token (`import_route_kind = 'named'`) may claim a
+// sibling named import's external path; a glob (`'star'`) token is shared
+// across every unresolved demand in the scope and must never steal sibling
+// named imports (#15447).
+pub(super) const BOUNDARY_IMPORT_NAMES: &str = concat!(
+    r#"
 SELECT DISTINCT json((SELECT json_group_array(segment) FROM (
   SELECT segment FROM source_rust_import_module_segments
   WHERE blob_id=import.blob_id AND import_ordinal=import.ordinal ORDER BY ordinal
-))), import.imported_name
+))), import.imported_name, import.local_start IS NOT NULL
 FROM temp.selected_resolution_mounts AS mount
-CROSS JOIN resolution_paths AS binding
+"#,
+    named_import_token_join!("mount.blob_id", "?2"),
+    r#"CROSS JOIN resolution_paths AS binding
   ON binding.blob_id=mount.blob_id AND binding.end_node=-1
  AND binding.start_node<>-1 AND binding.end_open_tail=1
  AND json_extract(binding.end_fixed_key,'$[#-2][0]')=?2
@@ -142,6 +271,7 @@ CROSS JOIN resolution_node_catalog AS scope
 CROSS JOIN source_rust_import_targets AS import
   ON import.blob_id=scope.blob_id AND import.native_scope=scope.source_scope
  AND import.bound_name=identity.spelling AND import.is_glob=0
+ AND import.is_extern_crate=0
 CROSS JOIN main.resolution_unit_summary_members AS member
   ON (SELECT attachment.blob_id FROM temp.selected_unit_member_blobs AS attachment WHERE attachment.summary_id=member.summary_id AND attachment.member_ordinal=member.member_ordinal)=mount.blob_id AND member.rel_path=mount.persisted_relative_path
 CROSS JOIN selected_rust_unit_summary_route_owners AS owner
@@ -156,14 +286,15 @@ CROSS JOIN main.rust_resolution_unit_summary_gaps AS gap
 CROSS JOIN json_each(gap.detail, '$.evidence') AS evidence
   ON evidence.value ->> 'import_ordinal'=import.ordinal
 WHERE mount.mount_ordinal=?1 AND import.imported_name IS NOT NULL
-"#;
+"#,
+);
 pub(super) const CFG: &str = "SELECT json(contexts.cfg_atoms), contexts.target_kind
  FROM selected_rust_unit_summaries AS units
  CROSS JOIN main.rust_resolution_unit_summary_contexts AS contexts
   ON contexts.summary_id=units.summary_id
  WHERE units.unit_key=?1";
 pub(super) const CRATE: &str =
-    "SELECT topology_id, summary_id FROM selected_rust_unit_summaries WHERE unit_key = ?1";
+    "SELECT summary_id FROM selected_rust_unit_summaries WHERE unit_key = ?1";
 pub(super) const CRATE_KEYS: &str =
     "SELECT unit_key FROM selected_rust_unit_summaries ORDER BY unit_key";
 pub(super) const CRATE_MEMBER_FILES: &str = "SELECT members.rel_path
@@ -230,10 +361,9 @@ pub(super) const FILE_CRATES: &str = "SELECT units.unit_key, manifest.rel_path, 
  ORDER BY units.unit_key";
 /// Enumerate a crate and its workspace dependency crates from live summaries.
 /// Rust placements supply the module path/scope route; the shared member row
-/// supplies the selected source file. `topology_id` is only the Rust-owned
-/// crosswalk retained by the point-context API.
+/// supplies the selected source file. The handle is the exact selected summary.
 pub(super) const MODULES: &str =
-    "SELECT units.topology_id, placement.module_path, members.blob_id, members.rel_path,
+    "SELECT units.summary_id, placement.module_path, members.blob_id, members.rel_path,
  scopes.resolution_scope, contexts.edition,
  mount.mount_ordinal, mount.blob_id,
  (contexts.target_kind='detached' AND EXISTS(
@@ -261,7 +391,7 @@ LEFT JOIN temp.selected_resolution_mounts AS mount
 WHERE root.summary_id=?1 AND scopes.resolution_scope IS NOT NULL
 ORDER BY units.unit_key, placement.module_path, members.rel_path,
          scopes.resolution_scope, placement.member_ordinal";
-pub(super) const MODULE_PLACEMENTS: &str = "SELECT topology_id, container_path, placement_blob
+pub(super) const MODULE_PLACEMENTS: &str = "SELECT summary_id, container_path, placement_blob
      FROM selected_rust_container_placements
      WHERE placement_blob=?1 AND container_path=?2";
 // Unchanged imports retain their exact indexed binder lookup. When the
@@ -275,7 +405,7 @@ pub(super) const NAMED: &str =
   ON member.summary_id=unit.summary_id AND member.blob_id=?3
  CROSS JOIN main.rust_resolution_unit_summary_import_routes AS route
   ON route.summary_id=unit.summary_id AND route.member_ordinal=member.member_ordinal
- WHERE ?7=?3 AND unit.topology_id=?1 AND route.module_path=?2
+ WHERE ?7=?3 AND unit.summary_id=?1 AND route.module_path=?2
   AND route.binder_scope=?4 AND route.bound_name=?5 AND route.namespace=?6
  UNION ALL
  SELECT route.target_unit_key, route.target_module_path, selected.imported_name
@@ -287,7 +417,7 @@ pub(super) const NAMED: &str =
   ON route.summary_id=unit.summary_id AND route.member_ordinal=member.member_ordinal
  CROSS JOIN source_rust_import_targets AS selected
   ON selected.blob_id=?7 AND selected.ordinal=route.route_ordinal
- WHERE ?7<>?3 AND unit.topology_id=?1 AND route.module_path=?2
+ WHERE ?7<>?3 AND unit.summary_id=?1 AND route.module_path=?2
   AND route.binder_scope=?4 AND route.namespace=?6 AND selected.bound_name=?5";
 // The name a single-segment `use` spells at its root. `use serde as s;` and
 // `use serde::{self as s};` state no module segment, so the import's target
@@ -297,7 +427,7 @@ pub(super) const NAMED: &str =
 pub(super) const IMPORT_ROOT_NAME: &str = "SELECT source.imported_name
  FROM source_rust_import_targets AS source
  WHERE source.blob_id=?1 AND source.native_scope=?2 AND source.bound_name=?3
-  AND source.is_glob=0 AND source.imported_name IS NOT NULL
+  AND source.is_glob=0 AND source.is_extern_crate=0 AND source.imported_name IS NOT NULL
   AND NOT EXISTS(SELECT 1 FROM source_rust_import_module_segments AS segment
                  WHERE segment.blob_id=source.blob_id
                    AND segment.import_ordinal=source.ordinal)";
@@ -311,7 +441,109 @@ pub(super) const GLOBS: &str = "SELECT route.target_unit_key, route.target_modul
   ON member.summary_id=unit.summary_id AND member.blob_id=?3
  CROSS JOIN main.rust_resolution_unit_summary_glob_imports AS route
   ON route.summary_id=unit.summary_id AND route.member_ordinal=member.member_ordinal
- WHERE unit.topology_id=?1 AND route.module_path=?2 AND route.binder_scope=?4";
+ WHERE unit.summary_id=?1 AND route.module_path=?2 AND route.binder_scope=?4";
+/// Whether an active explicit named import in the same owner shadows a glob
+/// demand in namespace `?6` for name `?7`.
+///
+/// Matches `cr_binding_import_releases_namespace`: an active `extern crate` or
+/// grouped `self` import (`use dep::{self as Alias};`) shadows only `type`; an
+/// active ordinary `use` shadows `?6` if it binds `?6`, binds no namespace at
+/// all (unresolved explicit import shadows globs in all namespaces), or -- for
+/// an indexed glob (`?8=1`) with no name-only overlay rename -- did not admit
+/// any `glob` binding alternative in `?6` (for example while its own target
+/// inventory in `?6` is still open). For module-scope globs (`?5=1`), checks
+/// every member placed in the module so `include!()` files do not split
+/// shadowing, and reads `bound_name` from each member's selected blob (or `?9`
+/// for local scopes) so a name-only overlay rename does not shadow the old
+/// alias.
+pub(super) const GLOB_SHADOWED_BY_EXPLICIT_IMPORT: &str =
+    "WITH explicit_imports(member_ordinal, import_id, route_ordinal, is_extern_crate, imported_name, renamed_overlay) AS (
+ SELECT member.member_ordinal, named.source_import_id, named.ordinal, named.is_extern_crate,
+        named.imported_name,
+        CASE WHEN CASE WHEN member.blob_id=?3 THEN ?9 ELSE COALESCE(
+         (SELECT mount.blob_id FROM temp.selected_resolution_mounts AS mount
+          WHERE mount.storage_language='rust'
+           AND mount.persisted_relative_path=member.rel_path),
+         member.blob_id
+        ) END<>member.blob_id THEN 1 ELSE 0 END
+ FROM temp.rust_unit_summary_placements AS placement
+ CROSS JOIN main.resolution_unit_summary_members AS member
+  ON member.summary_id=placement.summary_id AND member.member_ordinal=placement.member_ordinal
+ CROSS JOIN source_rust_module_scopes AS scope
+  ON scope.blob_id=member.blob_id AND scope.ordinal=placement.scope_ordinal
+ CROSS JOIN source_rust_import_targets AS named
+  ON named.blob_id=member.blob_id AND named.native_scope=scope.resolution_scope
+ AND named.is_glob=0
+ CROSS JOIN source_rust_import_targets AS selected
+  ON selected.blob_id=CASE WHEN member.blob_id=?3 THEN ?9 ELSE COALESCE(
+   (SELECT mount.blob_id FROM temp.selected_resolution_mounts AS mount
+    WHERE mount.storage_language='rust'
+     AND mount.persisted_relative_path=member.rel_path),
+   member.blob_id
+  ) END
+ AND selected.ordinal=named.ordinal AND selected.is_glob=0 AND selected.bound_name=?7
+ CROSS JOIN main.rust_resolution_unit_summary_contexts AS ctx
+  ON ctx.summary_id=placement.summary_id
+ WHERE ?5=1 AND placement.summary_id=?1 AND placement.module_path=?2
+  AND placement.scope_ordinal IS NOT NULL AND scope.resolution_scope IS NOT NULL
+  AND cr_cfg(named.cfg_condition, json(ctx.cfg_atoms))=1
+ UNION ALL
+ SELECT member.member_ordinal, named.source_import_id, named.ordinal, named.is_extern_crate,
+        named.imported_name, CASE WHEN ?9<>?3 THEN 1 ELSE 0 END
+ FROM main.resolution_unit_summary_members AS member
+ CROSS JOIN source_rust_import_targets AS named
+  ON named.blob_id=member.blob_id AND named.native_scope=?4 AND named.is_glob=0
+ CROSS JOIN source_rust_import_targets AS selected
+  ON selected.blob_id=?9 AND selected.ordinal=named.ordinal AND selected.is_glob=0
+ AND selected.bound_name=?7
+ CROSS JOIN main.rust_resolution_unit_summary_contexts AS ctx
+  ON ctx.summary_id=member.summary_id
+ WHERE ?5=0 AND member.summary_id=?1 AND member.blob_id=?3
+  AND cr_cfg(named.cfg_condition, json(ctx.cfg_atoms))=1
+), glob_admitted(admitted) AS (
+ SELECT CASE WHEN ?5=1 THEN EXISTS(
+  SELECT 1 FROM main.rust_resolution_unit_summary_binding_owners AS owner
+   INDEXED BY rust_summary_module_owner
+  CROSS JOIN main.rust_resolution_unit_summary_binding_alternatives AS alt
+   INDEXED BY rust_summary_alternatives_owner
+   ON alt.summary_id=owner.summary_id AND alt.owner_handle=owner.owner_handle
+  WHERE owner.summary_id=?1 AND owner.module_path=?2 AND owner.kind='module'
+   AND alt.namespace=?6 AND alt.name=?7 AND alt.origin='glob'
+ ) ELSE EXISTS(
+  SELECT 1 FROM main.resolution_unit_summary_members AS member
+  CROSS JOIN main.rust_resolution_unit_summary_binding_owners AS owner
+   INDEXED BY rust_summary_local_owner
+   ON owner.summary_id=member.summary_id AND owner.module_path=?2
+  AND owner.member_ordinal=member.member_ordinal AND owner.native_scope=?4
+  AND owner.kind='local'
+  CROSS JOIN main.rust_resolution_unit_summary_binding_alternatives AS alt
+   INDEXED BY rust_summary_alternatives_owner
+   ON alt.summary_id=owner.summary_id AND alt.owner_handle=owner.owner_handle
+  WHERE member.summary_id=?1 AND member.blob_id=?3
+   AND alt.namespace=?6 AND alt.name=?7 AND alt.origin='glob'
+ ) END
+)
+SELECT EXISTS(
+ SELECT 1 FROM explicit_imports AS named
+ WHERE ((named.is_extern_crate=1 OR named.imported_name='self') AND ?6='type')
+  OR (named.is_extern_crate=0 AND COALESCE(named.imported_name, '')<>'self' AND (
+   EXISTS(
+    SELECT 1 FROM main.rust_resolution_unit_summary_import_routes AS same_ns
+     INDEXED BY rust_resolution_unit_summary_import_routes_site
+    WHERE same_ns.summary_id=?1 AND same_ns.member_ordinal=named.member_ordinal
+     AND same_ns.import_id=named.import_id AND same_ns.route_ordinal=named.route_ordinal
+     AND same_ns.module_path=?2 AND same_ns.namespace=?6
+   )
+   OR NOT EXISTS(
+    SELECT 1 FROM main.rust_resolution_unit_summary_import_routes AS other_ns
+     INDEXED BY rust_resolution_unit_summary_import_routes_site
+    WHERE other_ns.summary_id=?1 AND other_ns.member_ordinal=named.member_ordinal
+     AND other_ns.import_id=named.import_id AND other_ns.route_ordinal=named.route_ordinal
+     AND other_ns.module_path=?2 AND other_ns.namespace<>?6
+   )
+   OR (?8=1 AND named.renamed_overlay=0 AND NOT (SELECT admitted FROM glob_admitted))
+  ))
+)";
 pub(super) const SCOPES: &str = include_str!("rust_crate_point_scopes.sql");
 /// The validity rule of one target unit, for the key `keys.unit_key`, at the
 /// requester `owner`'s revision. It restates `selected_rust_unit_summaries`
@@ -332,7 +564,6 @@ AND target_version.valid_from<=owner.revision
 AND (target_version.valid_until IS NULL OR owner.revision<target_version.valid_until)
 CROSS JOIN main.resolution_unit_summaries AS target_summary
  ON target_summary.summary_id=target_version.summary_id
-AND target_summary.lang='rust' AND target_summary.unit_kind='rust_crate'
 AND target_summary.publication_state='complete' AND target_summary.derivation_identity={derivation_identity_param}
 CROSS JOIN main.resolution_producer_epochs AS epoch
  ON epoch.lang=target_version.lang AND epoch.producer_epoch=target_summary.producer_epoch
@@ -341,21 +572,115 @@ CROSS JOIN main.rust_resolution_unit_summary_contexts AS target_context
 CROSS JOIN main.rust_resolution_unit_summary_versions AS target
  ON target.workspace_id=target_version.workspace_id AND target.lang=target_version.lang
 AND target.generation=target_version.generation AND target.unit_key=target_version.unit_key
-AND target.valid_from=target_version.valid_from AND target.summary_id=target_version.summary_id"
+AND target.valid_from=target_version.valid_from AND {integrity}",
+        integrity = super::super::rust_crates::derivation::selected_publication_rows_sql!(@integrity
+            "target", "target_version", "target_summary", "keys.unit_key"
+        )
     )
 }
 
 /// The point dependency query: the owner's dependency keys under an extern name,
-/// then each target's topology. The owner and key CTEs live in
+/// then each target's summary. The owner and key CTEs live in
 /// rust_crate_point_dependency.sql.
+/// Seek the dependency row by owner and key, then subtract admitted keys as a
+/// set so SQLite need not build automatic indexes on either key set.
 #[doc(hidden)]
 pub static DEPENDENCY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
-        "{}SELECT target.topology_id\nFROM owner\nCROSS JOIN dependency_keys AS keys\n{}",
+        "{}, admitted AS MATERIALIZED (
+         SELECT keys.unit_key,target.summary_id FROM owner CROSS JOIN dependency_keys AS keys
+         {}
+         ), unavailable AS (
+         SELECT keys.unit_key FROM owner CROSS JOIN dependency_keys AS keys
+         CROSS JOIN main.resolution_unit_summary_dependencies AS dependency
+          ON dependency.summary_id=owner.summary_id AND dependency.dependency_unit_key=keys.unit_key
+         WHERE dependency.boundary='workspace'
+         EXCEPT SELECT unit_key FROM admitted
+         ) SELECT summary_id,NULL FROM admitted
+         UNION ALL
+         SELECT NULL,unit_key FROM unavailable",
         include_str!("rust_crate_point_dependency.sql"),
         target_unit_joins("?3")
     )
 });
+
+/// Outcome of point dependency admission for one `(owner, extern_name)` pair.
+pub(super) struct SelectedDependencySummaries {
+    pub(super) targets: Vec<i64>,
+    pub(super) unavailable_local: Vec<Vec<u8>>,
+}
+
+/// Admission returns every indexed target and every unavailable local key.
+/// A dropped or legitimately unavailable publication cannot turn a local
+/// workspace dependency into an external import, including when another target
+/// under the same spelling was admitted. This is the existing point query, with
+/// no extra integrity query on intact requests.
+pub(super) fn selected_dependency_summaries(
+    conn: &rusqlite::Connection,
+    owner: i64,
+    name: &str,
+) -> Result<SelectedDependencySummaries> {
+    let mut statement = conn.prepare_cached(DEPENDENCY.as_str())?;
+    let mut rows = statement.query(params![
+        owner,
+        name,
+        super::super::rust_unit_summaries::rust_unit_summary_derivation_identity()
+    ])?;
+    let mut targets = Vec::new();
+    let mut unavailable_local = Vec::new();
+    while let Some(row) = rows.next()? {
+        match (
+            row.get::<_, Option<i64>>(0)?,
+            row.get::<_, Option<Vec<u8>>>(1)?,
+        ) {
+            (Some(summary), None) => targets.push(summary),
+            (None, Some(key)) => unavailable_local.push(key),
+            other => unreachable!(
+                "dependency admission returns one target or unavailable local key: {other:?}"
+            ),
+        }
+    }
+    Ok(SelectedDependencySummaries {
+        targets,
+        unavailable_local,
+    })
+}
+
+/// A local workspace dependency has no admissible selected publication (either
+/// legitimately unavailable, such as an escaping target root, or a damaged
+/// crosswalk/publication). Keep the route incomplete and never treat it as an
+/// external import boundary.
+pub(super) fn unavailable_local_dependency(
+    identities: &SelectedContextIdentities,
+    name: &str,
+    keys: &[Vec<u8>],
+) -> ResolutionCompletion {
+    let mut units: Vec<String> = keys
+        .iter()
+        .map(|key| key.iter().map(|b| format!("{b:02x}")).collect())
+        .collect();
+    units.sort_unstable();
+    units.dedup();
+    let evidence = serde_json::json!({
+        "evidence": [{
+            "reason": "UnavailableLocalDependency",
+            "name": name,
+            "units": units,
+        }]
+    })
+    .to_string();
+    let mut digest = CanonicalHasher::new(b"bifrost-rust-unavailable-local-dependency:v1");
+    digest.field("evidence", evidence.as_bytes());
+    ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(
+        identities.named_semantic(
+            digest.finish(),
+            "resolution_input_unavailable",
+            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+            &evidence,
+        ),
+    )])
+}
+
 pub(super) const PARENT: &str = "SELECT CASE container.parent_container_path WHEN '' THEN 'crate' ELSE container.parent_container_path END
  FROM selected_rust_unit_summaries AS unit
  CROSS JOIN main.resolution_unit_summary_containers AS container
@@ -366,7 +691,7 @@ pub(super) const PARENT: &str = "SELECT CASE container.parent_container_path WHE
  AND attributes.kind='module'
  CROSS JOIN main.resolution_unit_summary_placements AS placement
   ON placement.summary_id=container.summary_id AND placement.container_path=container.container_path
- WHERE unit.topology_id=?1
+ WHERE unit.summary_id=?1
  LIMIT 1";
 
 pub(super) fn macro_gated_unmounted_file_details(
@@ -405,9 +730,9 @@ pub(super) fn macro_gated_route_boundary(
     }))
 }
 
-/// The topology of a route target's unit, or `None` when this selection holds
+/// The summary of a route target's unit, or `None` when this selection holds
 /// no summary for that unit. The caller decides what the absence means.
-pub(super) fn selected_crate_topology(
+pub(super) fn selected_crate_summary(
     conn: &rusqlite::Connection,
     unit_key: &[u8],
 ) -> Result<Option<i64>> {
@@ -480,14 +805,25 @@ pub(super) fn generated_item_surface_boundary(
             "reason": "GeneratedItemSurface", "semantic": semantic.to_string(),
         }]})
         .to_string();
-        details.push((internal_key,
-            serde_json::json!({
-                "evidence": [{
-                    "reason": "GeneratedItemSurface",
-                    "semantic": super::native_units::public_diagnostic_identity("GeneratedItemSurface", None, None, super::native_units::selected_public_diagnostic_site(ready, *semantic)?.as_ref()),
-                }]
-            })
-            .to_string(),
+        // Keep source provenance private until the shared public renderer
+        // can consult the call scan's admitted selected-OID source view.
+        let mut evidence = serde_json::json!({
+            "reason": "GeneratedItemSurface",
+            "semantic": "GeneratedItemSurface",
+        });
+        if let Some((ordinal, site)) =
+            super::native_units::selected_public_diagnostic_site_key(ready, *semantic)?
+        {
+            let mount = ready
+                .inventory
+                .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
+            evidence["member_blob"] = serde_json::json!(mount.blob_id());
+            evidence["rel_path"] = serde_json::json!(mount.persisted_relative_path());
+            evidence["declaration_site"] = serde_json::json!(site);
+        }
+        details.push((
+            internal_key,
+            serde_json::json!({"evidence": [evidence]}).to_string(),
         ));
     }
     details.sort_unstable();
@@ -615,17 +951,17 @@ pub(super) const IMPORT_MODULE_PREFIX_STARTS: &str = concat!(
     "WITH binding(target_crate_key, target_module_path, target_name) AS (",
     " SELECT imports.target_unit_key, imports.target_module_path, imports.target_name",
     " FROM selected_rust_unit_summaries AS unit CROSS JOIN main.resolution_unit_summary_members AS member ON member.summary_id=unit.summary_id AND member.blob_id=?3 CROSS JOIN main.rust_resolution_unit_summary_import_routes AS imports ON imports.summary_id=unit.summary_id AND imports.member_ordinal=member.member_ordinal",
-    " WHERE ?7=?3 AND unit.topology_id=?1 AND imports.module_path=?2",
+    " WHERE ?7=?3 AND unit.summary_id=?1 AND imports.module_path=?2",
     " AND imports.binder_scope=?4 AND imports.bound_name=?5 AND imports.namespace=?6",
     " UNION ALL",
     " SELECT imports.target_unit_key, imports.target_module_path, selected.imported_name",
     " FROM selected_rust_unit_summaries AS unit CROSS JOIN main.resolution_unit_summary_members AS member ON member.summary_id=unit.summary_id AND member.blob_id=?3 CROSS JOIN main.rust_resolution_unit_summary_import_routes AS imports ON imports.summary_id=unit.summary_id AND imports.member_ordinal=member.member_ordinal",
     " CROSS JOIN source_rust_import_targets AS selected",
     " ON selected.blob_id=?7 AND selected.ordinal=imports.route_ordinal",
-    " WHERE ?7<>?3 AND unit.topology_id=?1 AND imports.module_path=?2",
+    " WHERE ?7<>?3 AND unit.summary_id=?1 AND imports.module_path=?2",
     " AND imports.binder_scope=?4 AND imports.namespace=?6 AND selected.bound_name=?5",
     ")",
-    " SELECT DISTINCT target.topology_id, binding.target_module_path, binding.target_name",
+    " SELECT DISTINCT target.summary_id, binding.target_module_path, binding.target_name",
     " FROM binding",
     " CROSS JOIN selected_rust_unit_summaries AS target ON target.unit_key=binding.target_crate_key"
 );
@@ -682,41 +1018,98 @@ pub const MACRO_GATED_UNMOUNTED_FILE_SQL_FOR_TEST: &str = MACRO_GATED_UNMOUNTED_
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub const INACTIVE_CFG_UNMOUNTED_FILE_SQL_FOR_TEST: &str = INACTIVE_CFG_UNMOUNTED_FILE;
-/// Source gap conditions: derive-helper names of module-level declarations,
-/// directly proven inactive macro inputs, and built-in derive names. A NULL
-/// helper is an inactive-input proof.
-/// The derive-helper attribute names of the module-level declarations a
-/// lookup reached, with the open binder gap the producer left on each
-/// declaration site (origin ?1) and every placement of the declaration.
+/// Source gap conditions from module-level derive helpers (origin ?1),
+/// built-in derives (origin ?3), and proven inactive macro inputs or
+/// file-backed modules (origin ?4 for modules). A NULL name is a cfg proof.
 ///
-/// `?2` is a JSON array of `[mount_ordinal, reason]` pairs naming what the
-/// lookup reached: a `null` reason names every candidate declaration of the
-/// mount's blob, a number names the one declaration whose gap carries that
-/// reason. A blob holds few derive-helper declarations and the partial index
-/// reads only them, so both forms cost one seek per reached mount.
-pub(super) const DERIVE_HELPER_CONDITIONS: &str = "SELECT mount.mount_ordinal, gap.reason,
- helper.value, placement.topology_id, placement.container_path
+/// `?2` is a JSON array of `[mount_ordinal, reason]` pairs. Concrete reasons
+/// seek the gap PK. A null reason enumerates candidates from the mount's
+/// partial frontier indexes or the gap PK prefix for modules. Each pair
+/// contributes independently, including repeated and mixed pairs.
+pub(in crate::analyzer::store) const DERIVE_HELPER_CONDITIONS: &str = "SELECT mount.mount_ordinal, gap.reason,
+ helper.value, placement.summary_id, placement.container_path
+ FROM json_each(?2) AS reached
+ CROSS JOIN temp.selected_resolution_mounts AS mount
+  ON mount.mount_ordinal=reached.value->>0
+ CROSS JOIN main.resolution_gap_reasons AS gap NOT INDEXED
+  ON gap.blob_id=mount.blob_id AND gap.reason=reached.value->>1 AND gap.origin=?1
+ CROSS JOIN main.source_native_declaration_bridges AS bridge
+  ON bridge.blob_id=gap.blob_id AND bridge.source_site=gap.site
+ CROSS JOIN main.source_rust_declaration_properties AS property
+  ON property.blob_id=bridge.blob_id AND property.declaration_id=bridge.declaration_id
+ AND property.derive_helper_attributes IS NOT NULL
+ CROSS JOIN resolution_rust_declaration_authorities AS authority
+  ON authority.blob_id=bridge.blob_id AND authority.semantic_key=bridge.source_site
+ CROSS JOIN selected_rust_container_placements AS placement
+  ON placement.mount_ordinal=mount.mount_ordinal
+  AND placement.module_declaration IS authority.module_declaration
+ CROSS JOIN json_each(property.derive_helper_attributes) AS helper
+ WHERE mount.storage_language='rust' AND reached.value->>1 IS NOT NULL AND property.nearest_declaration_boundary=0
+ UNION ALL
+SELECT mount.mount_ordinal, gap.reason,
+ helper.value, placement.summary_id, placement.container_path
  FROM json_each(?2) AS reached
  CROSS JOIN temp.selected_resolution_mounts AS mount
   ON mount.mount_ordinal=reached.value->>0
  CROSS JOIN source_rust_declaration_properties AS property
   INDEXED BY source_rust_declaration_properties_derive_helpers
   ON property.blob_id=mount.blob_id AND property.derive_helper_attributes IS NOT NULL
- CROSS JOIN json_each(property.derive_helper_attributes) AS helper
  CROSS JOIN source_native_declaration_bridges AS bridge
   ON bridge.blob_id=property.blob_id AND bridge.declaration_id=property.declaration_id
  CROSS JOIN resolution_gap_reasons AS gap
   ON gap.blob_id=bridge.blob_id AND gap.site=bridge.source_site AND gap.origin=?1
-  AND (reached.value->>1 IS NULL OR gap.reason=reached.value->>1)
  CROSS JOIN resolution_rust_declaration_authorities AS authority
   ON authority.blob_id=bridge.blob_id AND authority.semantic_key=bridge.source_site
  CROSS JOIN selected_rust_container_placements AS placement
   ON placement.mount_ordinal=mount.mount_ordinal
   AND placement.module_declaration IS authority.module_declaration
- WHERE mount.storage_language='rust' AND property.nearest_declaration_boundary=0
+ CROSS JOIN json_each(property.derive_helper_attributes) AS helper
+ WHERE mount.storage_language='rust' AND reached.value->>1 IS NULL AND property.nearest_declaration_boundary=0
  UNION ALL
  -- A macro input in a proven-inactive source placement cannot add names or
  -- members. A NULL helper denotes this direct cfg proof, not a helper lookup.
+ SELECT mount.mount_ordinal, gap.reason, NULL, 0, ''
+ FROM json_each(?2) AS reached
+ CROSS JOIN temp.selected_resolution_mounts AS mount
+  ON mount.mount_ordinal=reached.value->>0
+ CROSS JOIN main.resolution_gap_reasons AS gap NOT INDEXED
+  ON gap.blob_id=mount.blob_id AND gap.reason=reached.value->>1
+ CROSS JOIN main.source_rust_macro_inputs AS input
+  INDEXED BY source_rust_macro_inputs_conditional_frontier
+  ON input.blob_id=gap.blob_id AND input.native_gap_site=gap.site
+ AND input.cfg_condition<>'always' AND input.native_gap_site IS NOT NULL
+ WHERE mount.storage_language='rust' AND reached.value->>1 IS NOT NULL
+  AND CASE WHEN gap.reason=reached.value->>1 THEN EXISTS (
+   SELECT 1 FROM selected_workspace_file_versions AS file
+   CROSS JOIN main.blobs AS blob
+    ON blob.lang=file.lang AND blob.blob_oid=file.blob_oid
+   AND blob.parse_variant=file.parse_variant AND blob.generation=file.generation
+   CROSS JOIN selected_rust_unit_summaries AS selected
+   CROSS JOIN main.resolution_unit_summary_members AS member
+    INDEXED BY resolution_unit_summary_members_path
+    ON member.rel_path=file.rel_path AND member.summary_id=(selected.summary_id + 0)
+   CROSS JOIN temp.selected_unit_member_blobs AS attachment
+    ON attachment.summary_id=+selected.summary_id
+   AND attachment.member_ordinal=member.member_ordinal AND attachment.blob_id=blob.id
+   WHERE file.lang='rust' AND file.rel_path=mount.persisted_relative_path AND blob.id=input.blob_id)
+  AND NOT EXISTS (
+   SELECT 1 FROM selected_workspace_file_versions AS file
+   CROSS JOIN main.blobs AS blob
+    ON blob.lang=file.lang AND blob.blob_oid=file.blob_oid
+   AND blob.parse_variant=file.parse_variant AND blob.generation=file.generation
+   CROSS JOIN selected_rust_unit_summaries AS selected
+   CROSS JOIN main.resolution_unit_summary_members AS member
+    INDEXED BY resolution_unit_summary_members_path
+    ON member.rel_path=file.rel_path AND member.summary_id=(selected.summary_id + 0)
+   CROSS JOIN temp.selected_unit_member_blobs AS attachment
+    ON attachment.summary_id=+selected.summary_id
+   AND attachment.member_ordinal=member.member_ordinal AND attachment.blob_id=blob.id
+   LEFT JOIN main.rust_resolution_unit_summary_contexts AS context
+    ON context.summary_id=selected.summary_id
+   WHERE file.lang='rust' AND file.rel_path=mount.persisted_relative_path AND blob.id=input.blob_id
+    AND CASE WHEN context.summary_id IS NULL THEN -1
+             ELSE cr_cfg(input.cfg_condition,json(context.cfg_atoms)) END<>0) END
+ UNION ALL
  SELECT mount.mount_ordinal, gap.reason, NULL, 0, ''
  FROM json_each(?2) AS reached
  CROSS JOIN temp.selected_resolution_mounts AS mount
@@ -728,47 +1121,44 @@ pub(super) const DERIVE_HELPER_CONDITIONS: &str = "SELECT mount.mount_ordinal, g
  CROSS JOIN main.resolution_gap_reasons AS gap
   INDEXED BY resolution_gap_reasons_site
   ON gap.blob_id=input.blob_id AND gap.site=input.native_gap_site
-  AND (reached.value->>1 IS NULL OR gap.reason=reached.value->>1)
- WHERE mount.storage_language='rust'
-  AND EXISTS (
+ WHERE mount.storage_language='rust' AND reached.value->>1 IS NULL
+  AND CASE WHEN reached.value->>1 IS NULL THEN EXISTS (
    SELECT 1 FROM selected_workspace_file_versions AS file
    CROSS JOIN main.blobs AS blob
     ON blob.lang=file.lang AND blob.blob_oid=file.blob_oid
    AND blob.parse_variant=file.parse_variant AND blob.generation=file.generation
+   CROSS JOIN selected_rust_unit_summaries AS selected
    CROSS JOIN main.resolution_unit_summary_members AS member
     INDEXED BY resolution_unit_summary_members_path
-    ON member.rel_path=file.rel_path
+    ON member.rel_path=file.rel_path AND member.summary_id=(selected.summary_id + 0)
    CROSS JOIN temp.selected_unit_member_blobs AS attachment
-    ON attachment.summary_id=member.summary_id
+    ON attachment.summary_id=+selected.summary_id
    AND attachment.member_ordinal=member.member_ordinal AND attachment.blob_id=blob.id
-   CROSS JOIN selected_rust_unit_summaries AS selected
-    ON selected.summary_id=member.summary_id
    WHERE file.lang='rust' AND file.rel_path=mount.persisted_relative_path AND blob.id=input.blob_id)
   AND NOT EXISTS (
    SELECT 1 FROM selected_workspace_file_versions AS file
    CROSS JOIN main.blobs AS blob
     ON blob.lang=file.lang AND blob.blob_oid=file.blob_oid
    AND blob.parse_variant=file.parse_variant AND blob.generation=file.generation
+   CROSS JOIN selected_rust_unit_summaries AS selected
    CROSS JOIN main.resolution_unit_summary_members AS member
     INDEXED BY resolution_unit_summary_members_path
-    ON member.rel_path=file.rel_path
+    ON member.rel_path=file.rel_path AND member.summary_id=(selected.summary_id + 0)
    CROSS JOIN temp.selected_unit_member_blobs AS attachment
-    ON attachment.summary_id=member.summary_id
+    ON attachment.summary_id=+selected.summary_id
    AND attachment.member_ordinal=member.member_ordinal AND attachment.blob_id=blob.id
-   CROSS JOIN selected_rust_unit_summaries AS selected
-    ON selected.summary_id=member.summary_id
    LEFT JOIN main.rust_resolution_unit_summary_contexts AS context
     ON context.summary_id=selected.summary_id
    WHERE file.lang='rust' AND file.rel_path=mount.persisted_relative_path AND blob.id=input.blob_id
     AND CASE WHEN context.summary_id IS NULL THEN -1
-             ELSE cr_cfg(input.cfg_condition,json(context.cfg_atoms)) END<>0)
+             ELSE cr_cfg(input.cfg_condition,json(context.cfg_atoms)) END<>0) END
  UNION ALL
  -- A file-backed module with an inactive cfg cannot place another file.
  -- Only the declaration's placement reason is eligible: malformed modules
  -- have a separate synthetic site with no declaration bridge. Require a
  -- selected membership and a false predicate in every membership; a missing
  -- context is unknown and must retain the boundary.
- -- The summary records configuration OIDs and the topology digest as UnitRead
+ -- The summary records configuration OIDs and the summary digest as UnitRead
  -- inputs (rust_unit_summaries::read_rows and context_publication). Selection
  -- fingerprints bind the revision and blob/producer identities. Inventory Drop
  -- clears request stage producers through CLEAR_REQUEST_SQL, including their
@@ -778,47 +1168,88 @@ pub(super) const DERIVE_HELPER_CONDITIONS: &str = "SELECT mount.mount_ordinal, g
  FROM json_each(?2) AS reached
  CROSS JOIN temp.selected_resolution_mounts AS mount
   ON mount.mount_ordinal=reached.value->>0
- CROSS JOIN main.resolution_gap_reasons AS gap
+ CROSS JOIN main.resolution_gap_reasons AS gap NOT INDEXED
   ON gap.blob_id=mount.blob_id AND gap.origin=?4
-  AND (reached.value->>1 IS NULL OR gap.reason=reached.value->>1)
+  AND gap.reason=reached.value->>1
  CROSS JOIN main.source_native_declaration_bridges AS bridge
   ON bridge.blob_id=gap.blob_id AND bridge.source_site=gap.site
  CROSS JOIN main.source_rust_declaration_properties AS property
   ON property.blob_id=bridge.blob_id AND property.declaration_id=bridge.declaration_id
-  AND property.declaration_kind=5 -- RustDeclarationKind::ExternalModule (source_facts.rs decode)
- WHERE mount.storage_language='rust'
-  AND EXISTS (
+ WHERE mount.storage_language='rust' AND reached.value->>1 IS NOT NULL
+  AND CASE WHEN property.declaration_kind=5 THEN EXISTS (
    SELECT 1 FROM selected_workspace_file_versions AS file
    CROSS JOIN main.blobs AS blob
     ON blob.lang=file.lang AND blob.blob_oid=file.blob_oid
    AND blob.parse_variant=file.parse_variant AND blob.generation=file.generation
+   CROSS JOIN selected_rust_unit_summaries AS selected
    CROSS JOIN main.resolution_unit_summary_members AS member
     INDEXED BY resolution_unit_summary_members_path
-    ON member.rel_path=file.rel_path
+    ON member.rel_path=file.rel_path AND member.summary_id=(selected.summary_id + 0)
    CROSS JOIN temp.selected_unit_member_blobs AS attachment
-    ON attachment.summary_id=member.summary_id
+    ON attachment.summary_id=+selected.summary_id
    AND attachment.member_ordinal=member.member_ordinal AND attachment.blob_id=blob.id
-   CROSS JOIN selected_rust_unit_summaries AS selected
-    ON selected.summary_id=member.summary_id
    WHERE file.lang='rust' AND file.rel_path=mount.persisted_relative_path AND blob.id=gap.blob_id)
   AND NOT EXISTS (
    SELECT 1 FROM selected_workspace_file_versions AS file
    CROSS JOIN main.blobs AS blob
     ON blob.lang=file.lang AND blob.blob_oid=file.blob_oid
    AND blob.parse_variant=file.parse_variant AND blob.generation=file.generation
+   CROSS JOIN selected_rust_unit_summaries AS selected
    CROSS JOIN main.resolution_unit_summary_members AS member
     INDEXED BY resolution_unit_summary_members_path
-    ON member.rel_path=file.rel_path
+    ON member.rel_path=file.rel_path AND member.summary_id=(selected.summary_id + 0)
    CROSS JOIN temp.selected_unit_member_blobs AS attachment
-    ON attachment.summary_id=member.summary_id
+    ON attachment.summary_id=+selected.summary_id
    AND attachment.member_ordinal=member.member_ordinal AND attachment.blob_id=blob.id
-   CROSS JOIN selected_rust_unit_summaries AS selected
-    ON selected.summary_id=member.summary_id
    LEFT JOIN main.rust_resolution_unit_summary_contexts AS context
     ON context.summary_id=selected.summary_id
    WHERE file.lang='rust' AND file.rel_path=mount.persisted_relative_path AND blob.id=gap.blob_id
     AND CASE WHEN context.summary_id IS NULL THEN -1
-             ELSE cr_cfg(property.cfg_condition,json(context.cfg_atoms)) END<>0)
+             ELSE cr_cfg(property.cfg_condition,json(context.cfg_atoms)) END<>0) END
+ UNION ALL
+ SELECT mount.mount_ordinal, gap.reason, NULL, 0, ''
+ FROM json_each(?2) AS reached
+ CROSS JOIN temp.selected_resolution_mounts AS mount
+  ON mount.mount_ordinal=reached.value->>0
+ -- NOT INDEXED still permits a covering index on a WITHOUT ROWID table.
+ CROSS JOIN main.resolution_gap_reasons AS gap
+  INDEXED BY sqlite_autoindex_resolution_gap_reasons_1
+  ON gap.blob_id=mount.blob_id AND gap.origin=?4
+ CROSS JOIN main.source_native_declaration_bridges AS bridge
+  ON bridge.blob_id=gap.blob_id AND bridge.source_site=gap.site
+ CROSS JOIN main.source_rust_declaration_properties AS property
+  ON property.blob_id=bridge.blob_id AND property.declaration_id=bridge.declaration_id
+ WHERE mount.storage_language='rust' AND reached.value->>1 IS NULL
+  AND CASE WHEN property.declaration_kind=5 THEN EXISTS (
+   SELECT 1 FROM selected_workspace_file_versions AS file
+   CROSS JOIN main.blobs AS blob
+    ON blob.lang=file.lang AND blob.blob_oid=file.blob_oid
+   AND blob.parse_variant=file.parse_variant AND blob.generation=file.generation
+   CROSS JOIN selected_rust_unit_summaries AS selected
+   CROSS JOIN main.resolution_unit_summary_members AS member
+    INDEXED BY resolution_unit_summary_members_path
+    ON member.rel_path=file.rel_path AND member.summary_id=(selected.summary_id + 0)
+   CROSS JOIN temp.selected_unit_member_blobs AS attachment
+    ON attachment.summary_id=+selected.summary_id
+   AND attachment.member_ordinal=member.member_ordinal AND attachment.blob_id=blob.id
+   WHERE file.lang='rust' AND file.rel_path=mount.persisted_relative_path AND blob.id=gap.blob_id)
+  AND NOT EXISTS (
+   SELECT 1 FROM selected_workspace_file_versions AS file
+   CROSS JOIN main.blobs AS blob
+    ON blob.lang=file.lang AND blob.blob_oid=file.blob_oid
+   AND blob.parse_variant=file.parse_variant AND blob.generation=file.generation
+   CROSS JOIN selected_rust_unit_summaries AS selected
+   CROSS JOIN main.resolution_unit_summary_members AS member
+    INDEXED BY resolution_unit_summary_members_path
+    ON member.rel_path=file.rel_path AND member.summary_id=(selected.summary_id + 0)
+   CROSS JOIN temp.selected_unit_member_blobs AS attachment
+    ON attachment.summary_id=+selected.summary_id
+   AND attachment.member_ordinal=member.member_ordinal AND attachment.blob_id=blob.id
+   LEFT JOIN main.rust_resolution_unit_summary_contexts AS context
+    ON context.summary_id=selected.summary_id
+   WHERE file.lang='rust' AND file.rel_path=mount.persisted_relative_path AND blob.id=gap.blob_id
+    AND CASE WHEN context.summary_id IS NULL THEN -1
+             ELSE cr_cfg(property.cfg_condition,json(context.cfg_atoms)) END<>0) END
  UNION ALL
  -- A declaration whose only generated surface is built-in derives keeps that
  -- surface gap (origin ?3) on its declaration site. Each derive name closes
@@ -826,25 +1257,44 @@ pub(super) const DERIVE_HELPER_CONDITIONS: &str = "SELECT mount.mount_ordinal, g
  -- built-in derive, which adds one impl of a reviewed trait and no name
  -- (#11325).
  SELECT mount.mount_ordinal, gap.reason,
- derive.value, placement.topology_id, placement.container_path
+ derive.value, placement.summary_id, placement.container_path
+ FROM json_each(?2) AS reached
+ CROSS JOIN temp.selected_resolution_mounts AS mount
+  ON mount.mount_ordinal=reached.value->>0
+ CROSS JOIN main.resolution_gap_reasons AS gap NOT INDEXED
+  ON gap.blob_id=mount.blob_id AND gap.reason=reached.value->>1 AND gap.origin=?3
+ CROSS JOIN main.source_native_declaration_bridges AS bridge
+  ON bridge.blob_id=gap.blob_id AND bridge.source_site=gap.site
+ CROSS JOIN main.source_rust_declaration_properties AS property
+  ON property.blob_id=bridge.blob_id AND property.declaration_id=bridge.declaration_id
+ AND property.builtin_derives IS NOT NULL
+ CROSS JOIN resolution_rust_declaration_authorities AS authority
+  ON authority.blob_id=bridge.blob_id AND authority.semantic_key=bridge.source_site
+ CROSS JOIN selected_rust_container_placements AS placement
+  ON placement.mount_ordinal=mount.mount_ordinal
+  AND placement.module_declaration IS authority.module_declaration
+ CROSS JOIN json_each(property.builtin_derives) AS derive
+ WHERE mount.storage_language='rust' AND reached.value->>1 IS NOT NULL AND property.nearest_declaration_boundary=0
+ UNION ALL
+ SELECT mount.mount_ordinal, gap.reason,
+ derive.value, placement.summary_id, placement.container_path
  FROM json_each(?2) AS reached
  CROSS JOIN temp.selected_resolution_mounts AS mount
   ON mount.mount_ordinal=reached.value->>0
  CROSS JOIN source_rust_declaration_properties AS property
   INDEXED BY source_rust_declaration_properties_builtin_derives
   ON property.blob_id=mount.blob_id AND property.builtin_derives IS NOT NULL
- CROSS JOIN json_each(property.builtin_derives) AS derive
  CROSS JOIN source_native_declaration_bridges AS bridge
   ON bridge.blob_id=property.blob_id AND bridge.declaration_id=property.declaration_id
  CROSS JOIN resolution_gap_reasons AS gap
   ON gap.blob_id=bridge.blob_id AND gap.site=bridge.source_site AND gap.origin=?3
-  AND (reached.value->>1 IS NULL OR gap.reason=reached.value->>1)
  CROSS JOIN resolution_rust_declaration_authorities AS authority
   ON authority.blob_id=bridge.blob_id AND authority.semantic_key=bridge.source_site
  CROSS JOIN selected_rust_container_placements AS placement
   ON placement.mount_ordinal=mount.mount_ordinal
   AND placement.module_declaration IS authority.module_declaration
- WHERE mount.storage_language='rust' AND property.nearest_declaration_boundary=0
+ CROSS JOIN json_each(property.builtin_derives) AS derive
+ WHERE mount.storage_language='rust' AND reached.value->>1 IS NULL AND property.nearest_declaration_boundary=0
  ORDER BY 1, 2, 3, 4, 5";
 pub(super) const EXTERNAL_BINDING: &str = concat!(
     include_str!("rust_crate_point_targets.sql"),
@@ -871,14 +1321,14 @@ pub(super) const CONTAINER_DECLARATION: &str = "SELECT CASE parent.container_pat
  CROSS JOIN source_rust_module_inventory AS declaration
   ON declaration.blob_id=(SELECT attachment.blob_id FROM temp.selected_unit_member_blobs AS attachment WHERE attachment.summary_id=member.summary_id AND attachment.member_ordinal=member.member_ordinal)
  AND declaration.parent_scope_ordinal=(SELECT dense.dense_id FROM temp.surface_dense AS dense WHERE dense.blob_id=(SELECT attachment.blob_id FROM temp.selected_unit_member_blobs AS attachment WHERE attachment.summary_id=member.summary_id AND attachment.member_ordinal=member.member_ordinal) AND dense.id_space=7 AND dense.surface_ordinal=parent.scope_surface_ordinal)
- WHERE unit.topology_id=?1
+ WHERE unit.summary_id=?1
   AND CASE parent.container_path WHEN '' THEN 'crate' ELSE parent.container_path END || '::' || declaration.module_name=?2";
-pub(super) const DEFINITION_MODULE: &str = "SELECT selected.topology_id, modules.module_path
+pub(super) const DEFINITION_MODULE: &str = "SELECT selected.summary_id, modules.module_path
  FROM source_native_declaration_bridges AS bridge
  CROSS JOIN source_declaration_units AS mapping
   ON mapping.blob_id=bridge.blob_id AND mapping.declaration_id=bridge.declaration_id
  CROSS JOIN code_units AS unit ON unit.blob_id=mapping.blob_id AND unit.unit_key=mapping.unit_key
- CROSS JOIN selected_rust_unit_summaries AS selected ON selected.topology_id=?3
+ CROSS JOIN selected_rust_unit_summaries AS selected ON selected.summary_id=?3
  CROSS JOIN main.rust_unit_summary_containers AS modules
   ON modules.summary_id=selected.summary_id
  AND modules.module_path=?4 || '::' || unit.identifier
@@ -887,7 +1337,7 @@ pub(super) const DEFINITION_MODULE: &str = "SELECT selected.topology_id, modules
 /// cross-file passthrough invocation: `DEFINITION_MODULE` for a
 /// `rust_crate_macro_items` row. `?1`/`?2` are the item's blob and declaration
 /// replay's declaration, `?3`/`?4` the module that holds it, `?5` its name.
-pub(super) const MACRO_ITEM_MODULE: &str = "SELECT unit.topology_id, modules.module_path
+pub(super) const MACRO_ITEM_MODULE: &str = "SELECT unit.summary_id, modules.module_path
  FROM selected_rust_unit_summaries AS unit
  CROSS JOIN main.resolution_unit_summary_members AS member
   ON member.summary_id=unit.summary_id AND (SELECT attachment.blob_id FROM temp.selected_unit_member_blobs AS attachment WHERE attachment.summary_id=member.summary_id AND attachment.member_ordinal=member.member_ordinal)=?1
@@ -896,7 +1346,7 @@ pub(super) const MACRO_ITEM_MODULE: &str = "SELECT unit.topology_id, modules.mod
  CROSS JOIN main.rust_unit_summary_containers AS modules
   ON modules.summary_id=unit.summary_id
  AND modules.module_path=item.module_path || '::' || item.name
- WHERE unit.topology_id=?3 AND item.module_path=?4 AND item.namespace='type' AND item.name=?5
+ WHERE unit.summary_id=?3 AND item.module_path=?4 AND item.namespace='type' AND item.name=?5
   AND item.declaration_id=?2 AND item.module_item=1";
 /// The byte range of the name declaration replay recorded for one of its
 /// declarations, in the host file's coordinates, and whether it declares a
@@ -912,18 +1362,18 @@ pub(super) const MACRO_ITEM_NAME_RANGE: &str = "SELECT declaration.name_start_by
   ON properties.blob_id=declaration.blob_id AND properties.declaration_id=declaration.declaration_id
  WHERE declaration.blob_id=?1 AND declaration.declaration_id=?2";
 /// The container of the module an item macro declares, as a crate row, in
-/// module `?2` of topology `?1` under the name `?3` (`rust_crate_macro_items`,
+/// module `?2` of summary `?1` under the name `?3` (`rust_crate_macro_items`,
 /// `module_item`). A bare path prefix is looked up in its own module, and such
 /// a module has no lexical binder there, so a prefix that names one starts its
 /// route here.
-pub(super) const NAMED_MACRO_MODULE: &str = "SELECT unit.topology_id, modules.module_path
+pub(super) const NAMED_MACRO_MODULE: &str = "SELECT unit.summary_id, modules.module_path
  FROM selected_rust_unit_summaries AS unit
  CROSS JOIN main.rust_resolution_unit_summary_generated_names AS item
   ON item.summary_id=unit.summary_id
  CROSS JOIN main.rust_unit_summary_containers AS modules
   ON modules.summary_id=unit.summary_id
  AND modules.module_path=item.module_path || '::' || item.name
- WHERE unit.topology_id=?1 AND item.module_path=?2
+ WHERE unit.summary_id=?1 AND item.module_path=?2
   AND item.namespace='type' AND item.name=?3 AND item.module_item=1";
 /// Whether any selected crate declared an item for a cross-file passthrough
 /// invocation. A request with none has no host to stage.
@@ -972,19 +1422,24 @@ pub(super) const PUBLISHED_ROOT_REEXPORT: &str = concat!(
     include_str!("rust_crate_published_bindings.sql"),
     include_str!("rust_crate_published_macro_prelude.sql"),
     include_str!("rust_crate_published_targets.sql"),
-    "SELECT DISTINCT topology_id FROM targets WHERE module_path='crate' AND name='self' ORDER BY 1"
+    "SELECT DISTINCT summary_id FROM targets WHERE module_path='crate' AND name='self' ORDER BY 1"
 );
 pub(super) const PUBLISHED_MODULE_PREFIX_ROUTE: &str = concat!(
     include_str!("rust_crate_published_bindings.sql"),
     include_str!("rust_crate_published_macro_prelude.sql"),
     include_str!("rust_crate_published_targets.sql"),
-    "SELECT DISTINCT targets.topology_id,",
+    "SELECT DISTINCT targets.summary_id,",
     " CASE WHEN targets.name='self' THEN targets.module_path",
     " ELSE targets.module_path || '::' || targets.name END AS container_path",
     " FROM targets",
-    " CROSS JOIN rust_crate_containers AS container ON container.topology_id=targets.topology_id",
+    // The module containers of the selected unit's summary (written one to one from the
+    // summary containers). A summary outside the current selection has no summary here,
+    // the same currency guard the published binding rows apply.
+    " CROSS JOIN selected_rust_unit_summaries AS target_unit ON target_unit.summary_id=targets.summary_id",
+    " CROSS JOIN rust_resolution_unit_summary_container_attributes AS container",
+    " ON container.summary_id=target_unit.summary_id",
     " AND container.kind='module'",
-    " AND container.container_path=CASE WHEN targets.name='self' THEN targets.module_path",
+    " AND container.module_path=CASE WHEN targets.name='self' THEN targets.module_path",
     " ELSE targets.module_path || '::' || targets.name END ORDER BY 1,2"
 );
 #[doc(hidden)]
@@ -992,6 +1447,8 @@ pub const PUBLISHED_OPEN_INVENTORY: &str = concat!(
     include_str!("rust_crate_published_bindings.sql"),
     include_str!("rust_crate_published_macro_prelude.sql"),
     include_str!("rust_crate_published_targets.sql"),
+    include_str!("rust_crate_uncovered_root_imports.sql"),
+    include_str!("rust_crate_published_inventory_blockers.sql"),
     include_str!("rust_crate_published_inventory.sql"),
     "UNION ALL\n",
     // The unplaced-glob-source arm. Its two halves surround the predicate that
@@ -1000,9 +1457,45 @@ pub const PUBLISHED_OPEN_INVENTORY: &str = concat!(
     // module owners only: its `?5` and `?6` are the requester, and it has no
     // scoped form.
     include_str!("rust_crate_point_unplaced_glob_sources_head.sql"),
-    "0\n OR ",
+    include_str!("rust_crate_unplaced_glob_predicate_head.sql"),
+    " 0\n OR ",
+    include_str!("rust_crate_unplaced_glob_predicate_tail.sql"),
     include_str!("rust_crate_point_unplaced_glob_sources_tail.sql"),
-    "\n) SELECT DISTINCT * FROM details ORDER BY 1"
+    "\n) SELECT DISTINCT details.*,NULL,NULL FROM details
+ UNION ALL SELECT NULL,mismatch,NULL FROM blocker_count_mismatches
+ UNION ALL SELECT NULL,NULL,",
+    include_str!("rust_crate_stale_foreign_blocker_row.sql"),
+    "
+ FROM stale_foreign_blockers
+ ORDER BY 1,2,3"
+);
+pub(in crate::analyzer::store) const PUBLISHED_OPEN_INVENTORY_WITH_CONSULTED_UNITS: &str = concat!(
+    include_str!("rust_crate_published_bindings.sql"),
+    include_str!("rust_crate_published_macro_prelude.sql"),
+    include_str!("rust_crate_published_targets.sql"),
+    include_str!("rust_crate_uncovered_root_imports.sql"),
+    include_str!("rust_crate_published_inventory_blockers.sql"),
+    include_str!("rust_crate_unplaced_glob_walk_head.sql"),
+    include_str!("rust_crate_unplaced_glob_predicate_head.sql"),
+    " 0\n OR ",
+    include_str!("rust_crate_unplaced_glob_predicate_tail.sql"),
+    include_str!("rust_crate_unplaced_glob_walk_edges_head.sql"),
+    include_str!("rust_crate_unplaced_glob_predicate_head.sql"),
+    " 0\n OR ",
+    include_str!("rust_crate_unplaced_glob_predicate_tail.sql"),
+    include_str!("rust_crate_published_consulted_units.sql"),
+    include_str!("rust_crate_published_inventory.sql"),
+    "UNION ALL
+ SELECT DISTINCT json(gap.detail) FROM unplaced_glob_walk AS walk
+ CROSS JOIN temp.selected_rust_unplaced_gaps AS gap
+  ON gap.summary_id=walk.summary_id AND gap.subject=walk.module_path
+) SELECT DISTINCT details.*,NULL,NULL,NULL FROM details
+ UNION ALL SELECT NULL,mismatch,NULL,NULL FROM blocker_count_mismatches
+ UNION ALL SELECT NULL,NULL,",
+    include_str!("rust_crate_stale_foreign_blocker_row.sql"),
+    ",NULL FROM stale_foreign_blockers
+ UNION ALL SELECT NULL,NULL,NULL,unit_key FROM consulted_units
+ ORDER BY 1,2,3,4"
 );
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -1015,27 +1508,31 @@ pub(super) const PUBLISHED_BINDING_EXACT: &str = concat!(
     include_str!("rust_crate_published_bindings.sql"),
     include_str!("rust_crate_published_exact.sql")
 );
+const PUBLISHED_BINDING_EXACT_WITH_UNITS: &str = concat!(
+    include_str!("rust_crate_published_bindings.sql"),
+    include_str!("rust_crate_published_exact_with_units.sql")
+);
 /// A listed certificate, its completeness, and the accessible endpoints. An
-/// endpoint keeps a NULL topology when its target unit is not selected.
+/// endpoint keeps a NULL summary when its target unit is not selected.
 pub(super) type PublishedBindingExact = (bool, Vec<(Option<i64>, String, String)>);
 
 pub(super) fn published_binding_exact(
     conn: &rusqlite::Connection,
-    topology: i64,
+    crate_summary: i64,
     path: &str,
     namespace: &str,
     name: &str,
-    requester_topology: i64,
+    requester_crate_summary: i64,
     requester_path: &str,
 ) -> Result<Option<PublishedBindingExact>> {
     let mut answer: Option<PublishedBindingExact> = None;
     for row in conn.prepare_cached(PUBLISHED_BINDING_EXACT)?.query_map(
         params![
-            topology,
+            crate_summary,
             path,
             namespace,
             name,
-            requester_topology,
+            requester_crate_summary,
             requester_path
         ],
         |row| {
@@ -1047,12 +1544,16 @@ pub(super) fn published_binding_exact(
             ))
         },
     )? {
-        let (complete, topology, path, name) = row?;
+        let (complete, crate_summary, path, name) = row?;
         let (certificate_complete, endpoints) =
             answer.get_or_insert_with(|| (complete, Vec::new()));
         debug_assert_eq!(*certificate_complete, complete);
         if let Some(path) = path {
-            endpoints.push((topology, path, name.expect("an endpoint has a target name")));
+            endpoints.push((
+                crate_summary,
+                path,
+                name.expect("an endpoint has a target name"),
+            ));
         }
     }
     Ok(answer)
@@ -1061,21 +1562,21 @@ pub(super) fn published_binding_exact(
 /// Module and crate-root continuations admitted for one binding and requester.
 pub(super) fn published_module_starts(
     conn: &rusqlite::Connection,
-    topology: i64,
+    crate_summary: i64,
     path: &str,
     name: &str,
-    requester_topology: i64,
+    requester_crate_summary: i64,
     requester_path: &str,
 ) -> Result<Vec<(i64, String)>> {
     Ok(conn
         .prepare_cached(PUBLISHED_MODULE_PREFIX_ROUTE)?
         .query_map(
             params![
-                topology,
+                crate_summary,
                 path,
                 "type",
                 name,
-                requester_topology,
+                requester_crate_summary,
                 requester_path
             ],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -1085,36 +1586,39 @@ pub(super) fn published_module_starts(
 /// Whether a module, or a module its glob imports reach, holds a gap on one
 /// name: a declaration or import whose cfg activation is unknown, a module that
 /// is unplaced or duplicated, an unresolved visibility, or an open inventory
-/// for the name. `?1` and `?2` are the glob target's topology and module path,
+/// for the name. `?1` and `?2` are the glob target's summary and module path,
 /// `?3` the name; the gap kinds are the ones the producer ties to a name.
 /// Every glob import of a module counts, private or public: following more
 /// globs only refuses more. A closure unit that is not selected cannot be
 /// read, which also counts as a gap. Block and function scoped globs never
 /// re-export, so only module scope (`binder_scope=0`) is followed. A
 /// `UNION` key bounds the recursion; no Rust recursion or depth limit is used.
-pub(super) const GLOB_CLOSURE_NAME_GAP: &str = "WITH RECURSIVE closure(unit_key,module_path) AS (
- SELECT unit.unit_key,?2 FROM selected_rust_unit_summaries unit WHERE unit.topology_id=?1
+pub(in crate::analyzer::store) const GLOB_CLOSURE_NAME_GAP_WITH_UNITS: &str = "WITH RECURSIVE closure(unit_key,module_path) AS (
+ SELECT unit.unit_key,?2 FROM selected_rust_unit_summaries unit WHERE unit.summary_id=?1
  UNION
  SELECT glob.target_unit_key,glob.target_module_path
  FROM closure CROSS JOIN selected_rust_unit_summaries unit ON unit.unit_key=closure.unit_key
  CROSS JOIN main.rust_resolution_unit_summary_glob_imports glob ON glob.summary_id=unit.summary_id
  AND glob.module_path=closure.module_path AND glob.binder_scope=0
 )
-SELECT 1 FROM closure LEFT JOIN selected_rust_unit_summaries unit ON unit.unit_key=closure.unit_key
+SELECT 0 AS row_kind,unit_key FROM closure
+UNION SELECT 1,NULL WHERE EXISTS(
+ SELECT 1 FROM closure LEFT JOIN selected_rust_unit_summaries unit ON unit.unit_key=closure.unit_key
  WHERE unit.summary_id IS NULL
-UNION ALL
-SELECT 1 FROM closure CROSS JOIN selected_rust_unit_summaries unit ON unit.unit_key=closure.unit_key
+) OR EXISTS(
+ SELECT 1 FROM closure CROSS JOIN selected_rust_unit_summaries unit ON unit.unit_key=closure.unit_key
  CROSS JOIN main.rust_resolution_unit_summary_gaps gap ON gap.summary_id=unit.summary_id
  AND gap.subject=closure.module_path || '::' || ?3
- AND gap.gap_kind IN ('unknown_activation','unplaced_module','duplicate_placement','unresolved_visibility','open_export_inventory')";
-pub(super) const BINDING_TARGET_TOPOLOGY: &str = "SELECT topology_id
+ AND gap.gap_kind IN ('unknown_activation','unplaced_module','duplicate_placement','unresolved_visibility','open_export_inventory')
+) ORDER BY 1,2";
+pub(super) const BINDING_TARGET_TOPOLOGY: &str = "SELECT summary_id
  FROM selected_rust_unit_summaries WHERE unit_key=unhex(?1)";
 pub(super) const BINDING_INVENTORY: &str = concat!(
     "SELECT json_object('evidence',json_group_array(json(evidence.value)))
  FROM selected_rust_unit_summaries unit CROSS JOIN main.rust_resolution_unit_summary_gaps gap
  ON gap.summary_id=unit.summary_id AND gap.gap_kind='open_export_inventory' AND gap.subject=?2 || '::' || ?4
  CROSS JOIN json_each(gap.detail,'$.evidence') evidence
- WHERE unit.topology_id=?1 AND json_extract(evidence.value,'$.member_blob')=?5
+ WHERE unit.summary_id=?1 AND json_extract(evidence.value,'$.member_blob')=?5
  AND json_extract(evidence.value,'$.binder_scope')=?6
  AND json_extract(evidence.value,'$.reason') IN ('InconsistentPrecedence','CyclicExpansion','OpenBoundary','UnsupportedImportTarget','UnsupportedGlobConflictVisibility')
  AND (?3='' OR json_extract(evidence.value,'$.namespace') IS NULL OR json_extract(evidence.value,'$.namespace')=?3)
@@ -1123,7 +1627,7 @@ pub(super) const BINDING_INVENTORY: &str = concat!(
  SELECT json(gap.detail) FROM selected_rust_unit_summaries unit
  CROSS JOIN main.rust_resolution_unit_summary_gaps gap ON gap.summary_id=unit.summary_id
  AND gap.subject=?2 AND gap.gap_kind IN ('open_export_inventory','unknown_activation','unresolved_visibility')
- WHERE unit.topology_id=?1 AND EXISTS(
+ WHERE unit.summary_id=?1 AND EXISTS(
  SELECT 1 FROM main.rust_resolution_unit_summary_gaps scoped
  CROSS JOIN json_each(scoped.detail,'$.evidence') evidence
  WHERE scoped.summary_id=unit.summary_id AND scoped.gap_kind='open_export_inventory' AND scoped.subject=?2 || '::' || ?4
@@ -1135,17 +1639,23 @@ pub(super) const BINDING_INVENTORY: &str = concat!(
     // scope (`?5` member blob or `?6` binder scope nonzero) never stops the
     // walk on the enclosing module's explicit binding.
     include_str!("rust_crate_point_unplaced_glob_sources_head.sql"),
-    "(?5<>0 OR ?6<>0)\n OR ",
+    include_str!("rust_crate_unplaced_glob_predicate_head.sql"),
+    " (?5<>0 OR ?6<>0)\n OR ",
+    include_str!("rust_crate_unplaced_glob_predicate_tail.sql"),
     include_str!("rust_crate_point_unplaced_glob_sources_tail.sql")
 );
 pub(super) const UNKNOWN_IMPORT_INVENTORY: &str = "SELECT json_object('evidence',json_group_array(json(evidence.value)))
  FROM selected_rust_unit_summaries AS unit
+ -- Drive separate primary-key seeks for the module and binding subjects.
+ CROSS JOIN (SELECT 0 AS binding UNION ALL SELECT 1) AS subject_kind
  CROSS JOIN main.rust_resolution_unit_summary_gaps AS gap
   ON gap.summary_id=unit.summary_id AND gap.gap_kind IN ('unknown_activation','open_export_inventory')
+  AND gap.subject=CASE subject_kind.binding WHEN 0 THEN ?2 ELSE ?2 || '::' || ?3 END
  CROSS JOIN json_each(gap.detail,'$.evidence') AS evidence
- WHERE unit.topology_id=?1 AND gap.subject IN (?2, ?2 || '::' || ?3)
+ WHERE unit.summary_id=?1
  AND (gap.gap_kind='unknown_activation' AND json_extract(evidence.value,'$.import_ordinal') IS NOT NULL
  AND ((?5=0 AND ?6=0) OR (json_extract(evidence.value,'$.member_blob')=?5 AND json_extract(evidence.value,'$.binder_scope')=?6))
+ AND (json_extract(evidence.value,'$.namespace') IS NULL OR json_extract(evidence.value,'$.namespace')=?4)
  OR (json_extract(evidence.value,'$.member_blob')=?5
  AND json_extract(evidence.value,'$.binder_scope')=?6
  AND json_extract(evidence.value,'$.reason') IN ('InconsistentPrecedence','CyclicExpansion','OpenBoundary','UnsupportedImportTarget','UnsupportedGlobConflictVisibility')
@@ -1154,13 +1664,14 @@ pub(super) const UNKNOWN_IMPORT_INVENTORY: &str = "SELECT json_object('evidence'
 #[doc(hidden)]
 pub const UNINDEXED_SCOPE: &str = concat!(
     include_str!("rust_crate_point_targets.sql"),
+    include_str!("rust_crate_uncovered_root_imports.sql"),
     include_str!("rust_crate_point_unindexed_scope.sql"),
 );
 pub(super) const OPEN_ROUTE: &str = "SELECT json(gap.detail)
  FROM selected_rust_unit_summaries AS unit
  CROSS JOIN main.rust_resolution_unit_summary_gaps AS gap
   ON gap.summary_id=unit.summary_id
- WHERE unit.topology_id=?1
+ WHERE unit.summary_id=?1
   AND gap.gap_kind IN ('unknown_activation','unplaced_module','duplicate_placement')
   AND gap.subject=?2 || '::' || ?3
  UNION ALL
@@ -1173,12 +1684,12 @@ pub(super) const OPEN_ROUTE: &str = "SELECT json(gap.detail)
  FROM selected_rust_unit_summaries AS unit
  CROSS JOIN temp.selected_rust_unplaced_gaps AS gap
   ON gap.summary_id=unit.summary_id
- WHERE unit.topology_id=?1 AND gap.subject IN (?2 || '::' || ?3, ?2)";
+ WHERE unit.summary_id=?1 AND gap.subject IN (?2 || '::' || ?3, ?2)";
 pub(in crate::analyzer::store) const GAP_DETAILS: &str =
     include_str!("rust_crate_point_gap_details.sql");
-pub(super) const IMPORT_INVENTORY: &str = "SELECT json_array(imports.native_scope, imports.bound_name, imports.imported_name, imports.is_glob, imports.leading_absolute, imports.is_extern_crate, imports.is_macro_use, imports.visibility, imports.cfg_condition, imports.owner_module, imports.local_start IS NOT NULL, json((SELECT json_group_array(segment) FROM (SELECT segment FROM source_rust_import_module_segments WHERE blob_id=imports.blob_id AND import_ordinal=imports.ordinal ORDER BY ordinal)))) FROM source_rust_import_targets AS imports WHERE imports.blob_id=?1 ORDER BY imports.ordinal";
-pub(super) const OVERLAY_IMPORT_TARGETS: &str = r#"SELECT DISTINCT target.topology_id, route.target_module_path, route.namespace,
- owner.topology_id, route.module_path
+pub(super) const IMPORT_INVENTORY: &str = "SELECT json_array(imports.native_scope, imports.bound_name, imports.imported_name, imports.is_glob, imports.leading_absolute, imports.is_extern_crate, imports.is_macro_use, imports.macro_use_scope, json(imports.macro_use_names), imports.visibility, imports.cfg_condition, imports.owner_module, imports.local_start IS NOT NULL, json((SELECT json_group_array(segment) FROM (SELECT segment FROM source_rust_import_module_segments WHERE blob_id=imports.blob_id AND import_ordinal=imports.ordinal ORDER BY ordinal)))) FROM source_rust_import_targets AS imports WHERE imports.blob_id=?1 ORDER BY imports.ordinal";
+pub(super) const OVERLAY_IMPORT_TARGETS: &str = r#"SELECT DISTINCT target.summary_id, route.target_module_path, route.namespace,
+ owner.summary_id, route.module_path
  -- Rust-only derived-from blob until #11183 M3 converts Rust child rows
  FROM main.resolution_unit_summary_members AS member
  CROSS JOIN selected_rust_unit_summaries AS owner ON owner.summary_id=member.summary_id
@@ -1336,10 +1847,10 @@ pub(super) const GAPS: &str = "SELECT gap.gap_kind, gap.subject, json(gap.detail
  FROM selected_rust_unit_summaries AS unit
  CROSS JOIN main.rust_resolution_unit_summary_gaps AS gap
   ON gap.summary_id=unit.summary_id
- WHERE unit.topology_id=?1";
-/// How many of the requested crate keys are a synthetic `detached` topology.
+ WHERE unit.summary_id=?1";
+/// How many of the requested crate keys are a synthetic `detached` summary.
 ///
-/// A file Cargo never described still gets a crate row, a topology of its own
+/// A file Cargo never described still gets a crate row, a summary of its own
 /// holding only that file, so its dependency closure is that file. That is not
 /// a scope, it is the absence of one, and narrowing to it would hide every
 /// answer the lexical route finds in a workspace with no manifest. A request
@@ -1367,7 +1878,7 @@ pub(super) const CLEAR_SCOPE_MOUNTS: &str = "DELETE FROM temp.selected_resolutio
 /// The statement drives from the live summary closure to its member files to the
 /// selection's `UNIQUE(storage_language, persisted_relative_path)` index, so
 /// it costs one primary-key range per summary and one index seek per member
-/// file rather than a pass over the selection or Rust topology sources.
+/// file rather than a pass over the selection or Rust summary sources.
 #[doc(hidden)]
 pub const CLOSURE_SCOPE_MOUNTS: &str =
     "INSERT INTO temp.selected_resolution_scope_mounts(mount_ordinal)
@@ -1444,7 +1955,7 @@ pub fn rust_context_bridge_peak_for_test() -> usize {
 
 #[doc(hidden)]
 pub struct Module {
-    pub(super) topology: i64,
+    pub(super) crate_summary: i64,
     pub(super) path: String,
     pub(super) blob: i64,
     /// The file this module's container source places, as the crate rows
@@ -1456,16 +1967,16 @@ pub struct Module {
     pub(super) edition: String,
     /// This module's file is in the workspace and in no Cargo target of it.
     ///
-    /// The derivation gives such a file its own synthetic `detached` topology
+    /// The derivation gives such a file its own synthetic `detached` summary
     /// whose `crate` root holds only that file, so the file still has a crate
     /// row and still answers `crate::`-rooted routes -- from a crate Cargo
     /// never described. The second half of the test is deliberate: when the
-    /// workspace declares no Cargo target at all, one detached topology per
+    /// workspace declares no Cargo target at all, one detached summary per
     /// file is the model, not a gap, and the lexical route carries that
     /// workspace. It is a file left out of a build that exists that nothing
     /// can answer for.
     pub(super) unmounted: bool,
-    /// The module topology is a requested root or a selected Cargo dependency
+    /// The module summary is a requested root or a selected Cargo dependency
     /// of one of those roots.
     pub(super) requested: bool,
     pub(super) overlay_completion: ResolutionCompletion,
@@ -1476,7 +1987,7 @@ impl Module {
     #[doc(hidden)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        topology: i64,
+        crate_summary: i64,
         path: String,
         blob: i64,
         rel_path: String,
@@ -1489,7 +2000,7 @@ impl Module {
         overlay_completion: ResolutionCompletion,
     ) -> Self {
         Self {
-            topology,
+            crate_summary,
             path,
             blob,
             rel_path,
@@ -1710,11 +2221,11 @@ impl SelectedResolutionOperation<'_, '_> {
             .map(|language| language.snapshot_id());
         let mut membership_complete = !cancellation.is_cancelled();
         if let Some(snapshot) = snapshot {
-            // Workspace-wide: a selected unit that is partial for any cause (inventory
-            // error, forced, depth cap, unpublished facts) can own a file it does not
-            // list. Intentionally unavailable targets are not published units, so they
-            // never appear here; the per-file availability below attributes them.
-            membership_complete &= matches!(super::super::rust_unit_summaries::rust_selected_units_known(self.ready.inventory.connection(), &snapshot)?, super::super::rust_unit_summaries::RustSelectedUnitsPublication::Published { partial } if partial.is_empty());
+            // Path-scoped: only partial selected units whose scope can affect
+            // `caller` mark membership incomplete. Intentionally unavailable
+            // targets are not published units, so they never appear here; the
+            // per-file availability below attributes them.
+            membership_complete &= matches!(self.ready.inventory.rust_selected_units_known_for_path(&snapshot, &selected_path_key(caller))?, super::super::rust_unit_summaries::RustSelectedUnitsPublication::Published { partial } if partial.is_empty());
             for (unit, state) in super::super::rust_unit_summaries::rust_file_unit_availability(
                 self.ready.inventory.connection(),
                 &snapshot,
@@ -1731,8 +2242,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     }
                 );
             }
-            membership_complete &= AnalyzerStore::rust_source_listing_complete_on_connection(
-                self.ready.inventory.connection(),
+            membership_complete &= self.ready.inventory.rust_source_listing_complete(
                 &snapshot,
                 super::super::rust_source_listing_derivation_identity(),
             )?;
@@ -2043,8 +2553,15 @@ impl SelectedResolutionOperation<'_, '_> {
             return Ok(SelectedRustContextOutcome::Cancelled);
         }
         let keys = self.rust_selected_crate_keys(cancellation)?;
-        let sources = self.mounts()?;
-        self.rust_context_for_crate_keys(keys, sources, cancellation)
+        let sources = self
+            .ready
+            .recorded_read()
+            .mounts_for_language(Language::Rust)?;
+        let sources = sources
+            .iter()
+            .map(|mount| operation_mount_record(mount))
+            .collect::<Vec<_>>();
+        self.rust_context_for_crate_keys(keys, &sources, cancellation)
     }
 
     /// Every selected crate key, in crate-key order.
@@ -2253,16 +2770,16 @@ impl SelectedResolutionOperation<'_, '_> {
         // Every scope-head comparison below asks the blob that owns the node,
         // because a node id is that blob's catalog position now.
         let persisted = self.ready.lexical_source();
-        let (topology, summary_id): (i64, i64) = conn
+        let crate_summary: i64 = conn
             .prepare_cached(CRATE)?
-            .query_row([crate_key.as_slice()], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            .query_row([crate_key.as_slice()], |row| row.get(0))?;
         let mut modules = Vec::new();
         let mut module_mounts = Vec::new();
         let mut statement = conn.prepare_cached(MODULES)?;
         // The module rows carry their own mount: the selection indexes the
         // path they name, so SQLite joins it here instead of Rust asking one
         // question per module, once per crate.
-        let rows = statement.query_map([summary_id], |row| {
+        let rows = statement.query_map([crate_summary], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
@@ -2281,7 +2798,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 return Ok(SelectedRustContextOutcome::Cancelled);
             }
             let (
-                topology,
+                crate_summary,
                 path,
                 blob,
                 rel_path,
@@ -2300,7 +2817,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 let fragment = mount.fragment();
                 module_mounts.push(mount);
                 modules.push(Module {
-                    topology,
+                    crate_summary,
                     path,
                     blob,
                     rel_path: rel_path.clone(),
@@ -2421,49 +2938,63 @@ impl SelectedResolutionOperation<'_, '_> {
             if cancellation.is_cancelled() {
                 return Ok(SelectedRustContextOutcome::Cancelled);
             }
-            let (identity, scope, token, demand, route, anchor, anchor_semantic, is_import) =
-                match half {
-                    SelectedRootPathHalf::Import {
-                        identity,
-                        source_scope_head,
-                        token,
-                        demand,
-                        route,
-                        anchor,
-                        anchor_semantic,
-                        ..
-                    } => (
-                        *identity,
-                        *source_scope_head,
-                        *token,
-                        *demand,
-                        route,
-                        *anchor,
-                        *anchor_semantic,
-                        true,
-                    ),
-                    SelectedRootPathHalf::Reference {
-                        identity,
-                        source_scope_head,
-                        token,
-                        demand,
-                        route,
-                        anchor,
-                        anchor_semantic,
-                        prefix_reference: None,
-                        ..
-                    } => (
-                        *identity,
-                        *source_scope_head,
-                        *token,
-                        *demand,
-                        route,
-                        *anchor,
-                        *anchor_semantic,
-                        false,
-                    ),
-                    _ => continue,
-                };
+            let (
+                identity,
+                scope,
+                token,
+                demand,
+                route,
+                anchor,
+                anchor_semantic,
+                is_import,
+                is_wildcard_precedence,
+            ) = match half {
+                SelectedRootPathHalf::Import {
+                    identity,
+                    source_scope_head,
+                    token,
+                    demand,
+                    route,
+                    anchor,
+                    anchor_semantic,
+                    precedence,
+                    ..
+                } => (
+                    *identity,
+                    *source_scope_head,
+                    *token,
+                    *demand,
+                    route,
+                    *anchor,
+                    *anchor_semantic,
+                    true,
+                    precedence.first().is_some_and(|step| {
+                        step.tier == brokk_bifrost_core::analyzer::structural::resolution::PrecedenceTier::WildcardImport
+                    }),
+                ),
+                SelectedRootPathHalf::Reference {
+                    identity,
+                    source_scope_head,
+                    token,
+                    demand,
+                    route,
+                    anchor,
+                    anchor_semantic,
+                    prefix_reference: None,
+                    ..
+                } => (
+                    *identity,
+                    *source_scope_head,
+                    *token,
+                    *demand,
+                    route,
+                    *anchor,
+                    *anchor_semantic,
+                    false,
+                    false,
+                ),
+                _ => continue,
+            };
             let Some(demand) = recipes.get(&(identity.fragment(), demand)).cloned() else {
                 continue;
             };
@@ -2510,95 +3041,30 @@ impl SelectedResolutionOperation<'_, '_> {
                 let mut targets = Vec::new();
                 let mut route_completion = module.overlay_completion.clone();
                 if is_import {
-                    let mut matched_scope = false;
-                    for raw in (super::rust_crate_rows::RustCrateRows { ready: &self.ready })
-                        .module_import_scopes(module.blob, module.scope.get())?
-                    {
-                        if cancellation.is_cancelled() {
-                            return Ok(SelectedRustContextOutcome::Cancelled);
-                        }
-                        if !persisted.node_is_scope_head_in(
-                            &scope_ordinals,
-                            scope,
-                            module.fragment,
-                            ResolutionScopeId::new(raw),
-                        ) {
-                            continue;
-                        }
-                        matched_scope = true;
-                        let mut named = conn.prepare_cached(NAMED)?;
-                        for row in named.query_map(
-                            params![
-                                module.topology,
-                                module.path,
-                                module.blob,
-                                raw,
-                                demand.spelling(),
-                                namespace(demand.namespace()),
-                                if module.overlay_completion == ResolutionCompletion::Complete {
-                                    module.selected_blob
-                                } else {
-                                    module.blob
-                                }
-                            ],
-                            |row| {
-                                Ok((
-                                    row.get::<_, Vec<u8>>(0)?,
-                                    row.get::<_, String>(1)?,
-                                    row.get::<_, String>(2)?,
-                                ))
+                    match (super::rust_crate_rows::RustCrateRows { ready: &self.ready })
+                        .resolve_import_half_targets(
+                            module,
+                            token,
+                            is_wildcard_precedence,
+                            &demand,
+                            &route,
+                            |raw| {
+                                persisted.node_is_scope_head_in(
+                                    &scope_ordinals,
+                                    scope,
+                                    module.fragment,
+                                    raw,
+                                )
                             },
+                            &mut targets,
+                            &mut route_completion,
+                            None,
+                            None,
+                            cancellation,
                         )? {
-                            let (key, path, name) = row?;
-                            match selected_crate_topology(conn, &key)? {
-                                Some(id) => targets.push((id, path, name)),
-                                None => {
-                                    route_completion =
-                                        route_completion.combine(&unselected_target_boundary(
-                                            &self.ready.context_identities,
-                                            &key,
-                                        ));
-                                }
-                            }
-                        }
-                        let mut globs = conn.prepare_cached(GLOBS)?;
-                        for row in globs.query_map(
-                            params![module.topology, module.path, module.blob, raw],
-                            |row| {
-                                Ok((
-                                    row.get::<_, Vec<u8>>(0)?,
-                                    row.get::<_, String>(1)?,
-                                    row.get::<_, String>(2)?,
-                                ))
-                            },
-                        )? {
-                            let (key, path, segments) = row?;
-                            let segments: Vec<String> = serde_json::from_str(&segments)
-                                .map_err(|error| StoreError::corrupt(error.to_string()))?;
-                            if !segments
-                                .iter()
-                                .map(String::as_str)
-                                .eq(route.iter().map(|recipe| recipe.spelling()))
-                            {
-                                continue;
-                            }
-                            match selected_crate_topology(conn, &key)? {
-                                Some(id) => {
-                                    targets.push((id, path, demand.spelling().to_owned()));
-                                }
-                                None => {
-                                    route_completion =
-                                        route_completion.combine(&unselected_target_boundary(
-                                            &self.ready.context_identities,
-                                            &key,
-                                        ));
-                                }
-                            }
-                        }
-                    }
-                    if !matched_scope && module.overlay_completion == ResolutionCompletion::Complete
-                    {
-                        continue;
+                        Some(true) => {}
+                        Some(false) => continue,
+                        None => return Ok(SelectedRustContextOutcome::Cancelled),
                     }
                 } else if persisted.node_is_scope_head_in(
                     &scope_ordinals,
@@ -2609,7 +3075,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     for (id, path) in (super::rust_crate_rows::RustCrateRows { ready: &self.ready })
                         .crate_route(
                             module,
-                            module.topology,
+                            module.crate_summary,
                             module.path.clone(),
                             &route,
                             demand.spelling(),
@@ -2667,7 +3133,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     for (id, path) in (super::rust_crate_rows::RustCrateRows { ready: &self.ready })
                         .crate_route(
                             module,
-                            module.topology,
+                            module.crate_summary,
                             module.path.clone(),
                             &route,
                             demand.spelling(),
@@ -2692,18 +3158,18 @@ impl SelectedResolutionOperation<'_, '_> {
                 targets.sort_unstable();
                 route_reached_a_target |= !targets.is_empty();
                 let before = descriptors.len();
-                for (target_topology, path, name) in targets {
+                for (target_crate_summary, path, name) in targets {
                     let rows = super::rust_crate_rows::RustCrateRows { ready: &self.ready };
                     let binding_inventory = rows.crate_binding_inventory(
                         module,
-                        target_topology,
+                        target_crate_summary,
                         &path,
                         namespace(demand.namespace()),
                         &name,
                     )?;
                     let exports = rows.crate_exports_from_inventory(
                         module,
-                        target_topology,
+                        target_crate_summary,
                         &path,
                         namespace(demand.namespace()),
                         &name,
@@ -2720,7 +3186,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     // inventory does not reopen a found name.
                     let mut inventory = rows.crate_inventory_completion(
                         module,
-                        target_topology,
+                        target_crate_summary,
                         &path,
                         namespace(demand.namespace()),
                         &name,
@@ -2728,7 +3194,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     if exports.is_empty() {
                         let bindings = rows.crate_external_bindings(
                             module,
-                            target_topology,
+                            target_crate_summary,
                             &path,
                             demand.namespace(),
                             &name,
@@ -2756,7 +3222,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     for RustCrateExport {
                         blob,
                         declaration,
-                        topology: export_topology,
+                        crate_summary: export_crate_summary,
                         module_path: export_module_path,
                         mount,
                         ..
@@ -2798,7 +3264,7 @@ impl SelectedResolutionOperation<'_, '_> {
                             &demand,
                             mounts.mount_by_ordinal(mount)?.fragment(),
                             site,
-                            export_topology,
+                            export_crate_summary,
                             &export_module_path,
                             &binding_completion,
                             cancellation,
@@ -2810,6 +3276,7 @@ impl SelectedResolutionOperation<'_, '_> {
                             route_completion =
                                 route_completion.combine(&unlowered_export_declaration(
                                     &self.ready.context_identities,
+                                    blob,
                                     mounts.mount_by_ordinal(mount)?.persisted_relative_path(),
                                     site,
                                 ));
@@ -2831,7 +3298,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 // route head and the workspace, not about one module
                 // placement: a file compiled into this crate and into a crate
                 // it depends on asks it once per placement, and only the
-                // placement whose topology declares the dependency can bind
+                // placement whose summary declares the dependency can bind
                 // the root. Claiming the boundary per placement said a
                 // workspace crate left the workspace. The question is the
                 // half's, so the answer is too. The point route's copy of this
@@ -2868,13 +3335,16 @@ impl SelectedResolutionOperation<'_, '_> {
         }
         let mut completion = source_completion;
         let mut owned_reasons = Vec::new();
-        for row in conn.prepare_cached(GAPS)?.query_map([topology], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })? {
+        for row in conn
+            .prepare_cached(GAPS)?
+            .query_map([crate_summary], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+        {
             let (kind, subject, detail) = row?;
             if matches!(
                 kind.as_str(),
@@ -2981,29 +3451,12 @@ impl SelectedResolutionOperation<'_, '_> {
                         .expect("prefix route recipe")
                 })
                 .collect::<Vec<_>>();
-            let prefix_import_scope = lexical_scope_head
-                .map(|scope_head| {
-                    let Some((fragment, scope)) = scope_ordinals
-                        .get(&scope_head)
-                        .expect("prefix lexical scope was batched")
-                        .as_ref()
-                    else {
-                        panic!("prefix lexical scope must have source scope authority")
-                    };
-                    assert_eq!(*fragment, identity.fragment());
-                    scope.get()
-                })
-                .unwrap_or_else(|| {
-                    let Some((fragment, source_scope)) = scope_ordinals
-                        .get(source_scope_head)
-                        .expect("reference source scope was batched")
-                        .as_ref()
-                    else {
-                        panic!("reference source scope must have source scope authority")
-                    };
-                    assert_eq!(*fragment, identity.fragment());
-                    source_scope.get()
-                });
+            let prefix_import_scope = resolve_prefix_source_scope(
+                &scope_ordinals,
+                identity.fragment(),
+                *lexical_scope_head,
+                *source_scope_head,
+            );
             let before = additions.len();
             // A crate-declared macro item this request did not stage: the
             // name exists and binds nothing here, which the dead end names.
@@ -3042,25 +3495,36 @@ impl SelectedResolutionOperation<'_, '_> {
                     let mut continuation = resolved.completion.combine(&module.overlay_completion);
                     let mut starts = Vec::new();
                     if *anchor == ResolutionRootImportAnchor::Absolute {
-                        starts.push((module.topology, module.path.clone()));
+                        starts.push((module.crate_summary, module.path.clone()));
                     } else if let Some(name) = prefix_names.get(prefix) {
                         // The native half consumes its positioned prefix before
                         // exposing the remaining route. A prefix that is not a
                         // type can name a module through a dependency or a
                         // named import, so consult its selected route here.
-                        for row in conn.prepare_cached(DEPENDENCY.as_str())?.query_map(
-                            params![module.topology,name,super::super::rust_unit_summaries::rust_unit_summary_derivation_identity()],
-                            |row| row.get::<_,i64>(0),
-                        )? { starts.push((row?,"crate".to_owned())); }
+                        let dependency =
+                            selected_dependency_summaries(conn, module.crate_summary, name)?;
+                        for summary in dependency.targets {
+                            starts.push((summary, "crate".to_owned()));
+                        }
+                        if !dependency.unavailable_local.is_empty() {
+                            continuation = continuation.combine(&unavailable_local_dependency(
+                                &self.ready.context_identities,
+                                name,
+                                &dependency.unavailable_local,
+                            ));
+                        }
                         starts.extend(published_module_starts(
                             conn,
-                            module.topology,
+                            module.crate_summary,
                             &module.path,
                             name,
-                            module.topology,
+                            module.crate_summary,
                             &module.path,
                         )?);
-                        let mut import_scopes = vec![prefix_import_scope, module.scope.get()];
+                        let mut import_scopes = vec![
+                            prefix_import_scope.unwrap_or(module.scope).get(),
+                            module.scope.get(),
+                        ];
                         import_scopes.sort_unstable();
                         import_scopes.dedup();
                         for import_scope in import_scopes {
@@ -3068,7 +3532,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                 .prepare_cached(IMPORT_MODULE_PREFIX_STARTS)?
                                 .query_map(
                                     params![
-                                        module.topology,
+                                        module.crate_summary,
                                         module.path,
                                         module.blob,
                                         import_scope,
@@ -3085,13 +3549,13 @@ impl SelectedResolutionOperation<'_, '_> {
                                     },
                                 )?
                                 .collect::<rusqlite::Result<Vec<_>>>()?;
-                            for (topology, path, target_name) in bindings {
+                            for (crate_summary, path, target_name) in bindings {
                                 starts.extend(published_module_starts(
                                     conn,
-                                    topology,
+                                    crate_summary,
                                     &path,
                                     &target_name,
-                                    module.topology,
+                                    module.crate_summary,
                                     &module.path,
                                 )?);
                             }
@@ -3101,7 +3565,7 @@ impl SelectedResolutionOperation<'_, '_> {
                         // route's copy is in `rust_demand/rows.rs`.
                         for row in conn
                             .prepare_cached(NAMED_MACRO_MODULE)?
-                            .query_map(params![module.topology, module.path, name], |row| {
+                            .query_map(params![module.crate_summary, module.path, name], |row| {
                                 Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
                             })?
                         {
@@ -3166,7 +3630,7 @@ impl SelectedResolutionOperation<'_, '_> {
                         for RustCrateExport {
                             blob,
                             declaration,
-                            topology: export_topology,
+                            crate_summary: export_crate_summary,
                             module_path: export_module_path,
                             mount,
                             ..
@@ -3208,7 +3672,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                 &demand,
                                 mounts.mount_by_ordinal(mount)?.fragment(),
                                 site,
-                                export_topology,
+                                export_crate_summary,
                                 &export_module_path,
                                 &continuation,
                                 cancellation,
@@ -3220,6 +3684,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                 unstaged_items =
                                     unstaged_items.combine(&unlowered_export_declaration(
                                         &self.ready.context_identities,
+                                        blob,
                                         mounts.mount_by_ordinal(mount)?.persisted_relative_path(),
                                         site,
                                     ));
@@ -3285,7 +3750,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                 params![
                                     target_module.selected_blob,
                                     source_site.get(),
-                                    target_module.topology,
+                                    target_module.crate_summary,
                                     target_module.path
                                 ],
                                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
@@ -3322,7 +3787,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                     for RustCrateExport {
                                         blob,
                                         declaration,
-                                        topology: export_topology,
+                                        crate_summary: export_crate_summary,
                                         module_path: export_module_path,
                                         mount,
                                         ..
@@ -3367,7 +3832,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                             &demand,
                                             mounts.mount_by_ordinal(mount)?.fragment(),
                                             site,
-                                            export_topology,
+                                            export_crate_summary,
                                             &export_module_path,
                                             &continuation,
                                             cancellation,
@@ -3379,6 +3844,7 @@ impl SelectedResolutionOperation<'_, '_> {
                                             unstaged_items = unstaged_items.combine(
                                                 &unlowered_export_declaration(
                                                     &self.ready.context_identities,
+                                                    blob,
                                                     mounts
                                                         .mount_by_ordinal(mount)?
                                                         .persisted_relative_path(),
@@ -3455,11 +3921,25 @@ impl SelectedResolutionOperation<'_, '_> {
             {
                 let mut completion = resolved.completion.combine(&unstaged_items);
                 if external_prefix {
+                    let status = if matches!(
+                        &resolved.completion,
+                        ResolutionCompletion::Incomplete(reasons)
+                            if reasons.iter().any(|reason| matches!(
+                                reason,
+                                ResolutionIncompleteReason::OpenBoundary {
+                                    status: crate::analyzer::structural::BoundaryStatus::ExternalUnknown,
+                                    ..
+                                }
+                            ))
+                    ) {
+                        crate::analyzer::structural::BoundaryStatus::ExternalUnknown
+                    } else {
+                        crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed
+                    };
                     completion = completion.combine(&ResolutionCompletion::incomplete([
                         ResolutionIncompleteReason::OpenBoundary {
                             semantic: *token,
-                            status:
-                                crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+                            status,
                         },
                     ]));
                 } else {
@@ -3594,9 +4074,26 @@ impl SelectedResolutionOperation<'_, '_> {
     fn crate_context_from_bridges(
         &self,
         identities: SelectedContextIdentities,
-        bridges: Vec<SelectedRootBridgeDescriptor>,
+        mut bridges: Vec<SelectedRootBridgeDescriptor>,
         completion: &ResolutionCompletion,
     ) -> Result<SelectedResolutionContextSet> {
+        use crate::analyzer::resolution::model::RustRouteTopology;
+        let mut topologies = HashMap::default();
+        for bridge in &bridges {
+            if let Some(topology) = bridge.rust_route_topology {
+                topologies
+                    .entry((bridge.source_import_token(), bridge.target_definition()))
+                    .and_modify(|prior: &mut RustRouteTopology| *prior = prior.combine(topology))
+                    .or_insert(topology);
+            }
+        }
+        for bridge in &mut bridges {
+            if bridge.rust_route_topology.is_some() {
+                bridge.rust_route_topology = topologies
+                    .get(&(bridge.source_import_token(), bridge.target_definition()))
+                    .copied();
+            }
+        }
         let mut by_fragment: HashMap<_, Vec<_>> = HashMap::default();
         for bridge in bridges {
             by_fragment
@@ -3696,6 +4193,8 @@ pub(super) fn deadend(
     )
 }
 
+pub(super) const ROOT_ROUTE_COVERAGE_UNAVAILABLE: &str = "RustPlacementRootCoverageUnavailable";
+
 pub(super) fn inventory_reason(identities: &SelectedContextIdentities, detail: &str) -> SemanticId {
     let mut digest = CanonicalHasher::new(b"bifrost-rust-unsupported-macro-module:v1");
     // Filtered inventory queries can render the same evidence with different
@@ -3730,9 +4229,55 @@ pub(super) fn inventory_reason(identities: &SelectedContextIdentities, detail: &
         crate::analyzer::resolution::ReasonDeterminism::Unaudited,
             "a glob conflict group with mixed member visibility, whose export depends on rustc's import resolution order",
         )
+    } else if value["evidence"].as_array().is_some_and(|items| {
+        matches!(items.as_slice(), [item] if item["reason"].as_str() == Some("UnknownActivation"))
+    }) {
+        identities.named_semantic(
+            digest.finish(),
+            "UnknownActivation",
+            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+            &canonical,
+        )
+    } else if value["evidence"].as_array().is_some_and(|items| {
+        matches!(items.as_slice(), [item]
+            if item["reason"].as_str() == Some("OpenBoundary")
+                && item["inventory"]["reason"].as_str() == Some(ROOT_ROUTE_COVERAGE_UNAVAILABLE))
+    }) {
+        identities.named_semantic(
+            digest.finish(),
+            ROOT_ROUTE_COVERAGE_UNAVAILABLE,
+            crate::analyzer::resolution::ReasonDeterminism::Unaudited,
+            &canonical,
+        )
     } else {
         identities.semantic(digest.finish())
     }
+}
+
+/// Resolve the source-scope ordinal for a positioned prefix reference.
+///
+/// Prefers `lexical_scope_head` when it carries a source scope in `fragment`;
+/// staged macro-expanded scope nodes may have no `source_scope` (`Some(None)`),
+/// in which case this falls back to `source_scope_head` and finally to `None`
+/// (callers then use the enclosing `module.scope`).
+pub(super) fn resolve_prefix_source_scope(
+    scope_ordinals: &super::super::resolution_lexical::NodeSourceScopes,
+    fragment: BindingFragmentId,
+    lexical_scope_head: Option<BindingNodeId>,
+    source_scope_head: BindingNodeId,
+) -> Option<ResolutionScopeId> {
+    let lookup = |node: BindingNodeId, label: &str| {
+        scope_ordinals
+            .get(&node)
+            .unwrap_or_else(|| panic!("{label} was batched"))
+            .map(|(node_fragment, scope)| {
+                assert_eq!(node_fragment, fragment);
+                scope
+            })
+    };
+    lexical_scope_head
+        .and_then(|head| lookup(head, "prefix lexical scope"))
+        .or_else(|| lookup(source_scope_head, "reference source scope"))
 }
 
 /// The incompleteness of a crate-declared macro item (`rust_crate_macro_items`)
@@ -3856,7 +4401,7 @@ impl RoutePrefixClass {
 }
 
 /// The crates of the Rust standard distribution, as a route head names them.
-const STANDARD_CRATES: [&str; 3] = ["std", "core", "alloc"];
+pub(super) const STANDARD_CRATES: [&str; 3] = ["std", "core", "alloc"];
 /// Rust's primitive type names. A prefix spelled so and bound to nothing
 /// names the primitive; a declaration of the same name would bind it.
 const PRIMITIVE_TYPES: [&str; 19] = [
@@ -3905,7 +4450,7 @@ const STD_PRELUDE: [&str; 37] = [
     "PartialOrd",
 ];
 /// How the selected crates declare a crate name: `workspace`, `external` or
-/// `std` (`rust_crate_dependencies.boundary`).
+/// `standard` (`resolution_unit_summary_dependencies.boundary`).
 const DEPENDENCY_BOUNDARY: &str = "SELECT dependency.boundary
  FROM selected_rust_unit_summaries AS unit
  CROSS JOIN main.rust_unit_summary_dependency_names AS name
@@ -4252,6 +4797,21 @@ fn prefix_targets_are_universe_entries(
 /// bound to nothing is an extern-prelude crate name only when it is the head.
 /// `rel_path` is the reference's file, whose open inventories
 /// (`GAP_DETAILS`) name the reasons an open glob target gives.
+/// The route-prefix class of a persisted `resolution_unit_summary_dependencies.boundary`
+/// tag. The column's CHECK admits exactly these three tags; any other tag is a
+/// corrupt row, never a crate class.
+fn route_prefix_class_for_boundary(boundary: &str) -> Result<RoutePrefixClass> {
+    match boundary {
+        "workspace" => Ok(RoutePrefixClass::WorkspaceCrate),
+        // Preserve pre-M2a classification for persisted `standard` rows outside
+        // `STANDARD_CRATES` so `route_dead_end` reason identities stay unchanged.
+        "external" | "standard" => Ok(RoutePrefixClass::ExternalCrate),
+        other => Err(StoreError::corrupt(format!(
+            "invalid persisted dependency boundary {other:?}"
+        ))),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
 pub(super) fn classify_route_prefix(
@@ -4288,11 +4848,10 @@ pub(super) fn classify_route_prefix(
             .prepare_cached(DEPENDENCY_BOUNDARY)?
             .query_row([name], |row| row.get(0))
             .optional()?;
-        Ok(boundary.map(|boundary| match boundary.as_str() {
-            "workspace" => RoutePrefixClass::WorkspaceCrate,
-            "std" => RoutePrefixClass::Std,
-            _ => RoutePrefixClass::ExternalCrate,
-        }))
+        boundary
+            .as_deref()
+            .map(route_prefix_class_for_boundary)
+            .transpose()
     };
     if !has_targets && let Some(spelling) = spelling {
         if let Some(class) = crate_class(spelling)? {
@@ -4331,7 +4890,7 @@ pub(super) fn classify_route_prefix(
                     if let (Some(ordinal), Some(key)) = (semantic.ordinal(), semantic.local_key())
                         && let Some((origin, _)) = persisted_gap_frontier(ready, ordinal, key)?
                     {
-                        prelude_gap |= crate::analyzer::store::resolution_prepare::resolution_rows::gap_origin_from_code(origin)
+                        prelude_gap |= crate::analyzer::store::resolution_prepare::resolution_rows::gap_origin_from_code(origin)?
                             == crate::analyzer::resolution::LoweringGapOrigin::ExternalPreludeBoundary;
                     }
                 }
@@ -4458,25 +5017,46 @@ pub(super) fn prefix_bound_in_the_crate(
 /// declared, so the walk is not a proved absence; this names why it is open.
 pub(super) fn unlowered_export_declaration(
     identities: &SelectedContextIdentities,
+    producer_blob: i64,
     rel_path: &str,
     site: u32,
 ) -> ResolutionCompletion {
-    let evidence = serde_json::json!({
+    // Preserve the canonical path/site key. The SQLite row ID belongs only
+    // to the private rendering recipe, never the reason's content identity.
+    let mut evidence = serde_json::json!({
         "evidence": [{
             "reason": "UnloweredExportedDeclaration",
             "rel_path": rel_path,
             "declaration_site": site,
         }]
-    })
-    .to_string();
+    });
     let mut digest = CanonicalHasher::new(b"bifrost-rust-unlowered-export:v1");
-    digest.field("evidence", evidence.as_bytes());
+    digest.field("evidence", evidence.to_string().as_bytes());
+    let digest = digest.finish();
+    evidence["evidence"][0]["member_blob"] = serde_json::json!(producer_blob);
+    // Export readers join both path and blob to the selected mount table,
+    // whose UNIQUE(language, path) admits one producer per path in a context.
+    // Assert that invariant before named_semantic's first-evidence insertion.
+    debug_assert!(
+        {
+            match identities.named_reason(identities.semantic(digest)) {
+                Some((_, prior)) => {
+                    serde_json::from_str::<serde_json::Value>(&prior)
+                        .expect("unlowered export evidence is JSON")["evidence"][0]["member_blob"]
+                        .as_i64()
+                        == Some(producer_blob)
+                }
+                None => true,
+            }
+        },
+        "one unlowered export identity cannot name two selected producer blobs"
+    );
     ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(
         identities.named_semantic(
-            digest.finish(),
+            digest,
             UNLOWERED_EXPORT_REASON,
             crate::analyzer::resolution::ReasonDeterminism::Unaudited,
-            &evidence,
+            &evidence.to_string(),
         ),
     )])
 }
@@ -4543,12 +5123,12 @@ pub(super) fn unavailable_absolute_root(
     )])
 }
 
-/// A crate's edition and implicit prelude kind, from its topology row.
+/// A crate's edition and implicit prelude kind, from its summary row.
 pub(super) const TOPOLOGY_PRELUDE: &str = "SELECT contexts.edition, contexts.prelude
  FROM selected_rust_unit_summaries AS unit
  CROSS JOIN main.rust_resolution_unit_summary_contexts AS contexts
   ON contexts.summary_id=unit.summary_id
- WHERE unit.topology_id = ?1";
+ WHERE unit.summary_id = ?1";
 
 /// The open boundary for an unqualified name that falls through every scope
 /// of a crate whose implicit prelude supplies it: a semantic naming the
@@ -4558,7 +5138,7 @@ pub(super) const TOPOLOGY_PRELUDE: &str = "SELECT contexts.edition, contexts.pre
 pub(super) fn prelude_boundary(
     conn: &rusqlite::Connection,
     identities: &SelectedContextIdentities,
-    topology: i64,
+    crate_summary: i64,
     demand: &ResolutionLookupSemanticRecipe,
 ) -> Result<Option<SemanticId>> {
     use brokk_bifrost_rust::prelude::{
@@ -4572,7 +5152,7 @@ pub(super) fn prelude_boundary(
     };
     let (edition, prelude): (String, String) = conn
         .prepare_cached(TOPOLOGY_PRELUDE)?
-        .query_row([topology], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        .query_row([crate_summary], |row| Ok((row.get(0)?, row.get(1)?)))?;
     let edition = RustEdition::from_crate_row(&edition).expect("schema checks the edition");
     let prelude = match prelude.as_str() {
         "std" => RustPreludeCrate::Std,
@@ -4622,7 +5202,7 @@ fn append_export_bridges(
     demand: &ResolutionLookupSemanticRecipe,
     target_fragment: BindingFragmentId,
     site: u32,
-    topology: i64,
+    crate_summary: i64,
     export_module_path: &str,
     continuation: &ResolutionCompletion,
     cancellation: &CancellationToken,
@@ -4632,7 +5212,7 @@ fn append_export_bridges(
     // what names the mount that declares it.
     let declaring = modules.iter().filter(|module| {
         module.fragment == target_fragment
-            && module.topology == topology
+            && module.crate_summary == crate_summary
             && (module.path == export_module_path
                 || demand.namespace() == ResolutionNamespace::Macro)
     });
@@ -4668,7 +5248,11 @@ fn append_export_bridges(
     {
         return Ok(None);
     }
-    out.extend(assembly.descriptors);
+    out.extend(assembly.descriptors.into_iter().map(|mut bridge| {
+        bridge.rust_route_topology =
+            Some(crate::analyzer::resolution::model::RustRouteTopology::exact(crate_summary));
+        bridge
+    }));
     Ok(Some(lowered))
 }
 
@@ -4849,8 +5433,8 @@ pub(super) fn sql_pins() -> Vec<(&'static str, &'static str, usize)> {
         ("rust_point_cfg", CFG, 1),
         (
             "rust_point_macro_import_target_range",
-            MACRO_IMPORT_TARGET_RANGE,
-            2,
+            MACRO_IMPORT_TARGET_ARENA,
+            1,
         ),
         (
             "rust_point_imported_macro_definition",
@@ -4871,6 +5455,16 @@ pub(super) fn sql_pins() -> Vec<(&'static str, &'static str, usize)> {
             2,
         ),
         ("rust_point_globs", GLOBS, 4),
+        (
+            "rust_point_glob_shadowed_by_explicit_import",
+            GLOB_SHADOWED_BY_EXPLICIT_IMPORT,
+            9,
+        ),
+        (
+            "rust_point_unconditional_type_import_shadows_glob",
+            super::rust_crate_rows::UNCONDITIONAL_TYPE_IMPORT_SHADOWS_GLOB,
+            3,
+        ),
         ("rust_point_scopes", SCOPES, 2),
         ("rust_point_dependency", DEPENDENCY.as_str(), 3),
         ("rust_point_dependency_boundary", DEPENDENCY_BOUNDARY, 1),
@@ -4884,6 +5478,11 @@ pub(super) fn sql_pins() -> Vec<(&'static str, &'static str, usize)> {
             "rust_published_module_prefix",
             PUBLISHED_MODULE_PREFIX_ROUTE,
             6,
+        ),
+        (
+            "rust_absolute_root_imports",
+            super::rust_crate_rows::ABSOLUTE_ROOT_IMPORTS,
+            2,
         ),
         (
             "rust_point_module_import_prefix_starts",
@@ -5165,7 +5764,7 @@ impl<'a, 'store> super::RustForwardBuildView<'a, 'store> {
         // them back, so they are accounted to it. An unaccounted temp write
         // reads as somebody else's, and the selection is discarded with its
         // retained operation when the inventory drops.
-        self.inventory.with_owned_temp_write(|conn| {
+        self.inventory.with_owned_scope_write(|conn| {
             conn.prepare_cached(CLEAR_SCOPE_MOUNTS)?.execute([])?;
             conn.prepare_cached(CLOSURE_SCOPE_MOUNTS)?
                 .execute([&keys])?;
@@ -5177,6 +5776,258 @@ impl<'a, 'store> super::RustForwardBuildView<'a, 'store> {
             inventory: self.inventory,
         }))
     }
+}
+
+/// The selector count is a live validity condition, not a debug invariant.
+/// Stale inventory retains its original root blocker reasons for completion;
+/// callers proving absence must refuse it.
+pub(super) enum PublishedInventory {
+    Current(Vec<String>),
+    Stale {
+        mismatches: Vec<String>,
+        causes: Vec<String>,
+    },
+}
+
+pub(super) fn published_inventory(
+    conn: &rusqlite::Connection,
+    crate_summary: i64,
+    module: &str,
+    namespace: &str,
+    name: &str,
+    requester: i64,
+    requester_path: &str,
+) -> Result<PublishedInventory> {
+    let mut statement = conn.prepare_cached(PUBLISHED_OPEN_INVENTORY)?;
+    let mut rows = statement.query(params![
+        crate_summary,
+        module,
+        namespace,
+        name,
+        requester,
+        requester_path
+    ])?;
+    let mut details = Vec::new();
+    let mut mismatches = Vec::new();
+    let mut causes = Vec::new();
+    while let Some(row) = rows.next()? {
+        match (
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ) {
+            (Some(detail), None, None) => details.push(detail),
+            (None, Some(mismatch), None) => mismatches.push(mismatch),
+            (None, None, Some(cause)) => causes.push(cause),
+            other => unreachable!("inventory rows have one detail, mismatch or cause: {other:?}"),
+        }
+    }
+    Ok(if mismatches.is_empty() {
+        debug_assert!(
+            causes.is_empty(),
+            "current inventory has stale causes: {causes:?}"
+        );
+        PublishedInventory::Current(details)
+    } else {
+        assert!(
+            !causes.is_empty(),
+            "a foreign blocker mismatch has a root cause: {mismatches:?}"
+        );
+        // A stale selector cannot erase independent request-time obligations,
+        // including EditedMacroHost. Its macro cause has an empty invocation
+        // name: the existing symbolic reader treats that key as unavailable,
+        // keeping it unanchored rather than discharging a stale obligation.
+        causes.extend(details);
+        PublishedInventory::Stale { mismatches, causes }
+    })
+}
+
+fn published_inventory_with_consulted_units(
+    conn: &rusqlite::Connection,
+    crate_summary: i64,
+    module: &str,
+    namespace: &str,
+    name: &str,
+    requester: i64,
+    requester_path: &str,
+) -> Result<(PublishedInventory, BTreeSet<[u8; 32]>)> {
+    let mut statement = conn.prepare_cached(PUBLISHED_OPEN_INVENTORY_WITH_CONSULTED_UNITS)?;
+    let mut rows = statement.query(params![
+        crate_summary,
+        module,
+        namespace,
+        name,
+        requester,
+        requester_path
+    ])?;
+    let mut details = Vec::new();
+    let mut mismatches = Vec::new();
+    let mut causes = Vec::new();
+    let mut units = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        match (
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<Vec<u8>>>(3)?,
+        ) {
+            (Some(detail), None, None, None) => details.push(detail),
+            (None, Some(mismatch), None, None) => mismatches.push(mismatch),
+            (None, None, Some(cause), None) => causes.push(cause),
+            (None, None, None, Some(key)) => {
+                units.insert(glob_evidence_unit_key(key)?);
+            }
+            other => {
+                unreachable!("inventory rows have one detail, mismatch, cause or unit: {other:?}")
+            }
+        }
+    }
+    let inventory = if mismatches.is_empty() {
+        debug_assert!(
+            causes.is_empty(),
+            "current inventory has stale causes: {causes:?}"
+        );
+        PublishedInventory::Current(details)
+    } else {
+        assert!(
+            !causes.is_empty(),
+            "a foreign blocker mismatch has a root cause: {mismatches:?}"
+        );
+        // A stale selector cannot erase independent request-time obligations,
+        // including EditedMacroHost. Its macro cause has an empty invocation
+        // name: the existing symbolic reader treats that key as unavailable,
+        // keeping it unanchored rather than discharging a stale obligation.
+        causes.extend(details);
+        PublishedInventory::Stale { mismatches, causes }
+    };
+    Ok((inventory, units))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn local_glob_stale_causes_for_test(
+    conn: &rusqlite::Connection,
+    summary: i64,
+    module: &str,
+    namespace: &str,
+    name: &str,
+) -> Result<Option<Vec<String>>> {
+    let (inventory, _) = published_inventory_with_consulted_units(
+        conn, summary, module, namespace, name, summary, module,
+    )?;
+    Ok(match inventory {
+        PublishedInventory::Stale { causes, .. } => Some(causes),
+        PublishedInventory::Current(_) => None,
+    })
+}
+
+fn glob_evidence_unit_key(bytes: Vec<u8>) -> Result<[u8; 32]> {
+    bytes.try_into().map_err(|bytes: Vec<u8>| {
+        StoreError::corrupt(format!(
+            "Rust glob evidence unit key has {} bytes",
+            bytes.len()
+        ))
+    })
+}
+
+struct GlobBinding {
+    complete: bool,
+    has_endpoints: bool,
+}
+
+fn published_binding_exact_with_units(
+    conn: &rusqlite::Connection,
+    crate_summary: i64,
+    module: &str,
+    namespace: &str,
+    name: &str,
+    requester: i64,
+    requester_path: &str,
+) -> Result<(Option<GlobBinding>, BTreeSet<[u8; 32]>)> {
+    let mut statement = conn.prepare_cached(PUBLISHED_BINDING_EXACT_WITH_UNITS)?;
+    let mut rows = statement.query(params![
+        crate_summary,
+        module,
+        namespace,
+        name,
+        requester,
+        requester_path
+    ])?;
+    let mut answer = None;
+    let mut units = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        let complete: bool = row.get(0)?;
+        let path: Option<String> = row.get(2)?;
+        let unit_key: Option<Vec<u8>> = row.get(4)?;
+        let binding = answer.get_or_insert(GlobBinding {
+            complete,
+            has_endpoints: false,
+        });
+        debug_assert_eq!(binding.complete, complete);
+        binding.has_endpoints |= path.is_some();
+        if let Some(unit_key) = unit_key {
+            units.insert(glob_evidence_unit_key(unit_key)?);
+        }
+    }
+    Ok((answer, units))
+}
+
+fn glob_closure_name_gap_with_units(
+    conn: &rusqlite::Connection,
+    target: i64,
+    module: &str,
+    name: &str,
+) -> Result<(bool, BTreeSet<[u8; 32]>, bool)> {
+    let mut statement = conn.prepare_cached(GLOB_CLOSURE_NAME_GAP_WITH_UNITS)?;
+    let mut rows = statement.query(params![target, module, name])?;
+    let mut has_gap = false;
+    let mut units = BTreeSet::new();
+    let mut unrecordable_dependency = false;
+    while let Some(row) = rows.next()? {
+        match (row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?) {
+            (0, Some(key)) => {
+                units.insert(glob_evidence_unit_key(key)?);
+            }
+            (0, None) => unrecordable_dependency = true,
+            (1, None) => has_gap = true,
+            other => unreachable!("unexpected glob closure row: {other:?}"),
+        }
+    }
+    Ok((has_gap, units, unrecordable_dependency))
+}
+
+pub(in crate::analyzer::store) const LOCAL_GLOB_NAME_ROUTES: &str =
+    "SELECT owner.unit_key, owner.summary_id, route.module_path,
+                    route.target_unit_key, target.summary_id,
+                    route.target_module_path, source.cfg_condition
+ FROM main.resolution_unit_summary_members member INDEXED BY resolution_unit_summary_members_path
+ CROSS JOIN selected_rust_unit_summaries owner USING(summary_id)
+ CROSS JOIN temp.selected_unit_member_blobs attachment
+   ON attachment.summary_id=member.summary_id AND attachment.member_ordinal=member.member_ordinal
+ CROSS JOIN source_imports import ON import.blob_id=attachment.blob_id
+ CROSS JOIN source_rust_import_targets source ON source.blob_id=import.blob_id
+   AND source.source_import_id=import.import_id
+ LEFT JOIN main.rust_resolution_unit_summary_glob_imports route
+   ON route.summary_id=member.summary_id AND route.member_ordinal=member.member_ordinal
+   AND route.source_import_id=import.import_id AND route.route_ordinal=source.ordinal
+ LEFT JOIN selected_rust_unit_summaries target ON target.unit_key=route.target_unit_key
+ WHERE member.rel_path=?1 AND import.declaration_start_byte=?2 AND import.is_wildcard=1
+   AND json((SELECT json_group_array(segment ORDER BY ordinal) FROM source_import_segments
+             WHERE blob_id=import.blob_id AND import_id=import.import_id))=json(?3)
+ ORDER BY owner.unit_key, member.member_ordinal, import.import_id,
+          source.ordinal, route.module_path, route.binder_scope,
+          route.target_unit_key, route.target_module_path, source.cfg_condition";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RustLocalGlobNameAbsenceEvidence {
+    pub answer: brokk_bifrost_rust::graph_support::RustGlobNameAbsence,
+    /// Every unit key consulted directly, transitively, or negatively, in
+    /// ascending byte order. When there are no routes, this is empty.
+    /// Callers still need to union the selected owners via RustSelectedFileUnitSet.
+    pub consulted_unit_keys: BTreeSet<[u8; 32]>,
+    pub stale_foreign_blockers: bool,
+    pub stale_mismatches: Vec<String>,
+    pub unrecordable_dependency: bool,
 }
 
 impl crate::analyzer::store::AnalyzerStore {
@@ -5191,67 +6042,80 @@ impl crate::analyzer::store::AnalyzerStore {
         namespace: brokk_bifrost_rust::graph_support::RustGlobNamespace,
         name: &str,
     ) -> Result<brokk_bifrost_rust::graph_support::RustGlobNameAbsence> {
+        let evidence = Self::rust_local_glob_name_absence_with_evidence(
+            conn, file, start, segments, namespace, name,
+        )?;
+        if evidence.stale_foreign_blockers {
+            return Err(StoreError::stale_generation(format!(
+                "Rust blocker selector count mismatch: {:?}",
+                evidence.stale_mismatches
+            )));
+        }
+        Ok(evidence.answer)
+    }
+
+    /// Read the absence answer and all selected and negative unit dependencies.
+    pub fn rust_local_glob_name_absence_with_evidence(
+        conn: &rusqlite::Connection,
+        file: &str,
+        start: usize,
+        segments: &[String],
+        namespace: brokk_bifrost_rust::graph_support::RustGlobNamespace,
+        name: &str,
+    ) -> Result<RustLocalGlobNameAbsenceEvidence> {
         use brokk_bifrost_rust::graph_support::RustGlobNameAbsence as Answer;
         let namespace = namespace.as_str();
         let segments = serde_json::to_string(segments).expect("import path is strings");
         let routes = conn
-            .prepare_cached(
-                "SELECT owner.topology_id, route.module_path, target.topology_id,
-                    route.target_module_path, source.cfg_condition
- FROM selected_rust_unit_summaries owner
- JOIN main.resolution_unit_summary_members member USING(summary_id)
- JOIN temp.selected_unit_member_blobs attachment
-   ON attachment.summary_id=member.summary_id AND attachment.member_ordinal=member.member_ordinal
- JOIN source_imports import ON import.blob_id=attachment.blob_id
- JOIN source_rust_import_targets source ON source.blob_id=import.blob_id
-   AND source.source_import_id=import.import_id
- LEFT JOIN main.rust_resolution_unit_summary_glob_imports route
-   ON route.summary_id=member.summary_id AND route.member_ordinal=member.member_ordinal
-   AND route.source_import_id=import.import_id AND route.route_ordinal=source.ordinal
- LEFT JOIN selected_rust_unit_summaries target ON target.unit_key=route.target_unit_key
- WHERE member.rel_path=?1 AND import.declaration_start_byte=?2 AND import.is_wildcard=1
-   AND json((SELECT json_group_array(segment ORDER BY ordinal) FROM source_import_segments
-             WHERE blob_id=import.blob_id AND import_id=import.import_id))=json(?3)",
-            )?
+            .prepare_cached(LOCAL_GLOB_NAME_ROUTES)?
             .query_map(params![file, start, segments], |row| {
                 Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<i64>>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, String>(4)?,
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<Vec<u8>>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, String>(6)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut evidence = RustLocalGlobNameAbsenceEvidence {
+            answer: Answer::ExternalGlobInventoryUnavailable,
+            consulted_unit_keys: BTreeSet::new(),
+            stale_foreign_blockers: false,
+            stale_mismatches: Vec::new(),
+            unrecordable_dependency: false,
+        };
         if routes.is_empty() {
-            return Ok(Answer::ExternalGlobInventoryUnavailable);
+            return Ok(evidence);
         }
+
+        let mut external_unavailable = false;
+        let mut incomplete = false;
         let mut present = false;
-        for (requester, requester_path, target, module, cfg) in routes {
+        for (owner, requester, requester_path, target_key, target, module, cfg) in routes {
+            evidence
+                .consulted_unit_keys
+                .insert(glob_evidence_unit_key(owner)?);
+            if let Some(key) = target_key {
+                evidence
+                    .consulted_unit_keys
+                    .insert(glob_evidence_unit_key(key)?);
+            } else if requester_path.is_some() {
+                evidence.unrecordable_dependency = true;
+            }
             let (Some(requester_path), Some(target), Some(module)) =
                 (requester_path, target, module)
             else {
-                return Ok(Answer::ExternalGlobInventoryUnavailable);
+                external_unavailable = true;
+                continue;
             };
             if cfg != "always" {
-                return Ok(Answer::Incomplete);
+                incomplete = true;
+                continue;
             }
-            // This relation follows recursive glob obligations with UNION keys;
-            // no Rust recursion or arbitrary depth bound is introduced here.
-            if conn
-                .prepare_cached(PUBLISHED_OPEN_INVENTORY)?
-                .exists(params![
-                    target,
-                    module,
-                    namespace,
-                    name,
-                    requester,
-                    requester_path
-                ])?
-            {
-                return Ok(Answer::ExternalGlobInventoryUnavailable);
-            }
-            match published_binding_exact(
+            let (inventory, units) = published_inventory_with_consulted_units(
                 conn,
                 target,
                 &module,
@@ -5259,11 +6123,45 @@ impl crate::analyzer::store::AnalyzerStore {
                 name,
                 requester,
                 &requester_path,
-            )? {
-                Some((true, endpoints)) => {
-                    present |= !endpoints.is_empty();
+            )?;
+            evidence.consulted_unit_keys.extend(units);
+            match inventory {
+                PublishedInventory::Stale { mismatches, .. } => {
+                    evidence.stale_foreign_blockers = true;
+                    evidence.stale_mismatches.extend(mismatches);
+                    continue;
                 }
-                Some((false, _)) => return Ok(Answer::Incomplete),
+                PublishedInventory::Current(details) if !details.is_empty() => {
+                    let mut only_unknown_activation = true;
+                    for detail in details {
+                        let detail: serde_json::Value = serde_json::from_str(&detail)
+                            .map_err(|error| StoreError::corrupt(error.to_string()))?;
+                        let items = super::super::rust_crates::derivation::gap_evidence(&detail)?;
+                        only_unknown_activation &=
+                            matches!(items, [item] if item["reason"] == "UnknownActivation");
+                    }
+                    external_unavailable |= !only_unknown_activation;
+                    incomplete |= only_unknown_activation;
+                    continue;
+                }
+                PublishedInventory::Current(_) => {}
+            }
+            if evidence.stale_foreign_blockers || external_unavailable {
+                continue;
+            }
+            let (binding, units) = published_binding_exact_with_units(
+                conn,
+                target,
+                &module,
+                namespace,
+                name,
+                requester,
+                &requester_path,
+            )?;
+            evidence.consulted_unit_keys.extend(units);
+            match binding {
+                Some(binding) if binding.complete => present |= binding.has_endpoints,
+                Some(_) => incomplete = true,
                 None => {
                     // Unlisted names are absent only in a closed owner. A
                     // missing owner is a missing publication, never emptiness.
@@ -5271,31 +6169,38 @@ impl crate::analyzer::store::AnalyzerStore {
                         .prepare_cached(
                             "SELECT owner.closed FROM selected_rust_unit_summaries unit
  JOIN rust_resolution_unit_summary_binding_owners owner USING(summary_id)
- WHERE unit.topology_id=?1 AND owner.kind='module' AND owner.module_path=?2",
+ WHERE unit.summary_id=?1 AND owner.kind='module' AND owner.module_path=?2",
                         )?
                         .query_row(params![target, module], |row| row.get(0))
                         .optional()?;
                     if closed != Some(true) {
-                        return Ok(Answer::Incomplete);
+                        incomplete = true;
+                        continue;
                     }
                     // A name no lookup demanded has no certificate and no
                     // blocker, so `closed` cannot see a binding-level gap on
                     // it: the producer ties such a gap to a name only when the
                     // name is demanded. Read the gaps of the closure directly.
-                    if conn
-                        .prepare_cached(GLOB_CLOSURE_NAME_GAP)?
-                        .exists(params![target, module, name])?
-                    {
-                        return Ok(Answer::Incomplete);
-                    }
+                    let (has_gap, units, unrecordable) =
+                        glob_closure_name_gap_with_units(conn, target, &module, name)?;
+                    evidence.consulted_unit_keys.extend(units);
+                    evidence.unrecordable_dependency |= unrecordable;
+                    incomplete |= has_gap;
                 }
             }
         }
-        Ok(if present {
+        evidence.answer = if evidence.stale_foreign_blockers {
+            Answer::Incomplete
+        } else if external_unavailable {
+            Answer::ExternalGlobInventoryUnavailable
+        } else if incomplete {
+            Answer::Incomplete
+        } else if present {
             Answer::Present
         } else {
             Answer::ClosedAbsent
-        })
+        };
+        Ok(evidence)
     }
 }
 
@@ -5350,5 +6255,74 @@ mod gap_detail_memo_tests {
         assert_eq!(hit_decision, miss_decision);
         assert_eq!(hit_examined, miss_examined);
         assert_eq!(hit_examined, ["first", "matching"]);
+    }
+}
+
+#[cfg(test)]
+mod persisted_boundary_tests {
+    use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15587: an unrecognized persisted dependency boundary classified a crate prefix as external"
+    )]
+    fn corrupt_dependency_boundary_fails_closed_through_the_production_query() {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TABLE selected_rust_unit_summaries AS SELECT 1 AS summary_id",
+        )
+        .unwrap();
+        let insert = |ordinal: i64, name: &str, boundary: &str| {
+            conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+                .unwrap();
+            conn.execute(
+                "INSERT INTO resolution_unit_summary_dependencies(summary_id, dependency_ordinal, dependency_unit_key, consumed_interface_digest, boundary)
+                 VALUES(1, ?1, ?3, zeroblob(32), ?2)",
+                params![ordinal, boundary, [ordinal as u8 + 1; 32].as_slice()],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA ignore_check_constraints=OFF")
+                .unwrap();
+            conn.execute(
+                "INSERT INTO resolution_unit_summary_dependency_names(summary_id, role, name, dependency_ordinal) VALUES(1, 'extern', ?2, ?1)",
+                params![ordinal, name],
+            )
+            .unwrap();
+        };
+        insert(0, "ws_crate", "workspace");
+        insert(1, "ext_crate", "external");
+        insert(2, "std_crate", "standard");
+        insert(3, "bad_crate", "corrupt_boundary");
+        insert(4, "short_std_crate", "std");
+        let classify = |name: &str| -> Result<Option<RoutePrefixClass>> {
+            let boundary: Option<String> = conn
+                .prepare_cached(DEPENDENCY_BOUNDARY)?
+                .query_row([name], |row| row.get(0))
+                .optional()?;
+            boundary
+                .as_deref()
+                .map(route_prefix_class_for_boundary)
+                .transpose()
+        };
+        assert_eq!(
+            classify("ws_crate").unwrap(),
+            Some(RoutePrefixClass::WorkspaceCrate)
+        );
+        assert_eq!(
+            classify("ext_crate").unwrap(),
+            Some(RoutePrefixClass::ExternalCrate)
+        );
+        assert_eq!(
+            classify("std_crate").unwrap(),
+            Some(RoutePrefixClass::ExternalCrate)
+        );
+        let error = classify("short_std_crate").unwrap_err();
+        assert!(error.is_corrupt(), "{error:?}");
+        assert_eq!(classify("absent").unwrap(), None);
+        let error = classify("bad_crate").unwrap_err();
+        assert!(error.is_corrupt(), "{error:?}");
+        assert!(error.to_string().contains("corrupt_boundary"), "{error}");
     }
 }

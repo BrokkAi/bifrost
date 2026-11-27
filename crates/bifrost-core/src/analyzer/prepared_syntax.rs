@@ -17,6 +17,7 @@ use tree_sitter::{Node, Tree};
 
 use crate::analyzer::model::{CodeUnit, ImportInfo, LanguageDialect, Range};
 use crate::analyzer::project::OverlayRevision;
+use crate::retention_budget::{AllocationCharge, LazyRetentionCharge, SelfCharged};
 
 /// Source-local preprocessing evidence produced once before parsing. It travels
 /// with that tree through the existing bounded syntax cache; it is not a second
@@ -114,6 +115,8 @@ pub struct PreparedSyntaxTree {
     dialect: LanguageDialect,
     origin: PreparedSourceOrigin,
     overlay_revision: Option<OverlayRevision>,
+    // Drop after the tree and source backing.
+    retention_charge: LazyRetentionCharge,
 }
 
 impl PreparedSyntaxTree {
@@ -146,7 +149,16 @@ impl PreparedSyntaxTree {
             dialect,
             origin,
             overlay_revision,
+            retention_charge: LazyRetentionCharge::default(),
         }
+    }
+
+    pub fn ensure_retention_charge(
+        &self,
+        owner_id: u64,
+        acquire: impl FnOnce() -> AllocationCharge,
+    ) -> bool {
+        self.retention_charge.ensure_charged(owner_id, acquire)
     }
 
     pub fn with_parse_variant(mut self, variant: crate::gitblob::ParseVariant) -> Self {
@@ -231,7 +243,7 @@ impl PreparedSyntaxTree {
         let range = self
             .source
             .index()?
-            .declaration_ranges(code_unit)?
+            .declaration_ranges(code_unit.physical_unit())?
             .first()?;
         self.tree
             .root_node()
@@ -241,7 +253,7 @@ impl PreparedSyntaxTree {
     pub fn direct_children(&self, owner: &CodeUnit) -> &[CodeUnit] {
         self.source
             .index()
-            .and_then(|index| index.direct_children(owner))
+            .and_then(|index| index.direct_children(owner.physical_unit()))
             .unwrap_or_default()
     }
 
@@ -259,5 +271,11 @@ impl PreparedSyntaxTree {
 
     pub const fn overlay_revision(&self) -> Option<OverlayRevision> {
         self.overlay_revision
+    }
+}
+
+impl SelfCharged for PreparedSyntaxTree {
+    fn allocation_charge(&self) -> &AllocationCharge {
+        self.retention_charge.allocation_charge()
     }
 }

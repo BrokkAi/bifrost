@@ -5,8 +5,11 @@ import { fileURLToPath } from "node:url";
 
 import { PLATFORMS, ROOT_PACKAGE, tarballBasename, versionFromTag } from "./package-release.mjs";
 
-const VISIBILITY_ATTEMPTS = 20;
+// npm served large platform packages 7 to 11 minutes after accepting them in
+// v0.15.3 and v0.15.4, so a five-minute budget failed nearly every release.
+const VISIBILITY_BUDGET_MS = 30 * 60_000;
 const VISIBILITY_DELAY_MS = 15_000;
+const TARBALL_REQUEST_TIMEOUT_MS = 30_000;
 export const DSH_PACKAGE = "@brokkai/dsh-plugin-bifrost";
 export const RELEASE_PACKAGES = [
   ...PLATFORMS.map((platform) => platform.packageName),
@@ -72,15 +75,72 @@ function delay(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
+// npm can list a version while its tarball still returns 404: v0.15.4's root
+// package failed every post-release install that way. A failed request is
+// retried by the caller's visibility budget, so only a served tarball counts.
+export async function tarballServed(
+  packageName,
+  version,
+  spawnProcess = spawnSync,
+  fetchTarball = fetch,
+) {
+  const result = spawnProcess(
+    "npm",
+    ["view", `${packageName}@${version}`, "dist.tarball", "--registry=https://registry.npmjs.org"],
+    { encoding: "utf8" },
+  );
+  if (result.error) throw result.error;
+  const url = result.stdout.trim();
+  if (result.status !== 0 || url === "") {
+    process.stderr.write(`npm view ${packageName}@${version} dist.tarball failed:\n${result.stderr}\n`);
+    return false;
+  }
+  if (!url.startsWith("https://registry.npmjs.org/")) {
+    throw new Error(`npm view ${packageName}@${version} returned tarball: ${url}`);
+  }
+  try {
+    const response = await fetchTarball(url, {
+      method: "HEAD",
+      signal: AbortSignal.timeout(TARBALL_REQUEST_TIMEOUT_MS),
+    });
+    return response.ok;
+  } catch (error) {
+    process.stderr.write(`tarball request for ${packageName}@${version} failed: ${error.message}\n`);
+    return false;
+  }
+}
+
 async function waitForVersion(packageName, version) {
-  for (let attempt = 1; attempt <= VISIBILITY_ATTEMPTS; attempt += 1) {
-    if (packageExists(packageName, version)) return;
-    if (attempt < VISIBILITY_ATTEMPTS) {
-      process.stderr.write(`waiting for ${packageName}@${version} (${attempt}/${VISIBILITY_ATTEMPTS})\n`);
-      await delay(VISIBILITY_DELAY_MS);
-    }
+  // A deadline rather than an attempt count: slow tarball requests must not
+  // stretch one wait past the share of the job timeout it was given.
+  const started = Date.now();
+  for (let attempt = 1; ; attempt += 1) {
+    if (packageExists(packageName, version) && (await tarballServed(packageName, version))) return;
+    const elapsedMs = Date.now() - started;
+    if (elapsedMs + VISIBILITY_DELAY_MS >= VISIBILITY_BUDGET_MS) break;
+    process.stderr.write(
+      `waiting for ${packageName}@${version} (attempt ${attempt}, ${Math.round(elapsedMs / 1000)}s elapsed)\n`,
+    );
+    await delay(VISIBILITY_DELAY_MS);
   }
   throw new Error(`${packageName}@${version} did not become available from npm`);
+}
+
+// Returns false when npm reported a failure that may still have been accepted,
+// so the caller must wait for the version before relying on it.
+export function attemptPublish(
+  entry,
+  version,
+  packageExistsFn = packageExists,
+  publishTarballFn = publishTarball,
+  writeError = (message) => process.stderr.write(message),
+) {
+  if (packageExistsFn(entry.packageName, version)) return true;
+  if (publishTarballFn(entry.tarball)) return true;
+  writeError(
+    `npm publish did not complete for ${entry.packageName}@${version}; checking whether the registry accepted it\n`,
+  );
+  return false;
 }
 
 export async function publishOrRecover(
@@ -91,11 +151,7 @@ export async function publishOrRecover(
   waitForVersionFn = waitForVersion,
   writeError = (message) => process.stderr.write(message),
 ) {
-  if (packageExistsFn(entry.packageName, version)) return;
-  if (publishTarballFn(entry.tarball)) return;
-  writeError(
-    `npm publish did not complete for ${entry.packageName}@${version}; checking whether the registry accepted it\n`,
-  );
+  if (attemptPublish(entry, version, packageExistsFn, publishTarballFn, writeError)) return;
   await waitForVersionFn(entry.packageName, version);
 }
 
@@ -114,8 +170,10 @@ async function main() {
     return;
   }
 
+  // The parallel wait below covers uploads that reported a failure, so failed
+  // uploads cannot stack one visibility budget each.
   for (const entry of platformEntries) {
-    await publishOrRecover(entry, version);
+    attemptPublish(entry, version);
   }
   await Promise.all(platformEntries.map((entry) => waitForVersion(entry.packageName, version)));
 

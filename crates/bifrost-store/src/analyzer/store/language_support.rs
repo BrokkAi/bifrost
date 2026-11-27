@@ -28,20 +28,7 @@ pub trait NamespaceDefinitionClassifier {
 
 pub type NamespaceDefinitionProvider = fn() -> Box<dyn NamespaceDefinitionClassifier>;
 
-/// Exact head identity selected by the native operation. Generic applications
-/// are deliberately excluded until their selected structure is available.
-#[derive(Clone)]
-pub enum SelectedTypeOwner {
-    Source(brokk_bifrost_core::analyzer::model::CodeUnit),
-    Model(crate::analyzer::semantic_model::ModelSymbolRef),
-    Intrinsic(crate::analyzer::resolution::universe::UniverseEntry),
-    ExternalPath(Vec<String>),
-}
-
-pub struct BinaryOperationTypeProof {
-    pub value: Option<crate::analyzer::resolution::ResolutionSlotValue>,
-    pub completion: crate::analyzer::resolution::ResolutionCompletion,
-}
+pub use brokk_bifrost_store_api::selection::{BinaryOperationTypeProof, SelectedTypeOwner};
 
 /// Operation-owned language typing. Languages without a provider retain an
 /// unproven result; absence never certifies an empty complete value set.
@@ -118,6 +105,35 @@ pub struct SelectedNominalHeadDeclaration {
         Option<brokk_bifrost_core::analyzer::rust_facts::RustDeclarationKind>,
     pub identity: brokk_bifrost_core::analyzer::model::DeclarationId,
     pub declaration: brokk_bifrost_core::analyzer::model::CodeUnit,
+}
+
+/// Coverage of a committed, request-owned direct external-route read.
+/// This is independent of lexical binding completion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedExternalRouteCoverage {
+    #[default]
+    Unrecorded,
+    KnownComplete,
+    Incomplete,
+}
+
+impl SelectedExternalRouteCoverage {
+    pub(crate) fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Incomplete, _) | (_, Self::Incomplete) => Self::Incomplete,
+            (Self::KnownComplete, _) | (_, Self::KnownComplete) => Self::KnownComplete,
+            _ => Self::Unrecorded,
+        }
+    }
+}
+
+/// One atomic snapshot of the existing selected external-route association.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct SelectedExternalTypeRoutes {
+    pub paths: Vec<Vec<String>>,
+    pub coverage: SelectedExternalRouteCoverage,
 }
 
 /// Generic operation accessors; language hooks interpret the selected values.
@@ -263,6 +279,16 @@ pub trait SelectedTypeHeadSource {
         &self,
         semantic: crate::analyzer::resolution::SemanticId,
     ) -> Option<(&'static str, std::sync::Arc<str>)>;
+    fn external_type_import_routes(
+        &self,
+        semantic: crate::analyzer::resolution::SemanticId,
+    ) -> SelectedExternalTypeRoutes {
+        SelectedExternalTypeRoutes {
+            paths: self.cached_external_type_import_paths(semantic),
+            coverage: SelectedExternalRouteCoverage::Unrecorded,
+        }
+    }
+    // Raw data only. Authority consumers use the atomic coverage-aware row.
     fn cached_external_type_import_paths(
         &self,
         semantic: crate::analyzer::resolution::SemanticId,
@@ -378,6 +404,7 @@ pub struct SelectedWrapperPath {
 
 /// Evidence for one boundary; canonical proven routes also discharge prefixes.
 pub struct SelectedWrapperBoundary {
+    pub coverage: SelectedExternalRouteCoverage,
     pub semantic: crate::analyzer::resolution::SemanticId,
     pub canonical_proven_paths: Vec<Vec<String>>,
     pub paths: Vec<SelectedWrapperPath>,
@@ -408,6 +435,14 @@ pub trait StoreLanguageSupport: Send + Sync {
 
     /// Install a language-owned provider on native point operations.
     fn demand_installer(&self) -> Option<super::resolution_operation::NativeDemandInstaller> {
+        None
+    }
+
+    /// Selected declaration-placement provider for languages whose files can be
+    /// mounted at a module path outside their physical path.
+    fn declaration_placement_provider(
+        &self,
+    ) -> Option<&'static dyn super::declaration_placements::DeclarationPlacementProvider> {
         None
     }
 
@@ -542,6 +577,7 @@ pub trait StoreLanguageSupport: Send + Sync {
             boundaries
                 .iter()
                 .map(|&semantic| SelectedWrapperBoundary {
+                    coverage: SelectedExternalRouteCoverage::Unrecorded,
                     semantic,
                     canonical_proven_paths: Vec::new(),
                     paths: vec![SelectedWrapperPath {

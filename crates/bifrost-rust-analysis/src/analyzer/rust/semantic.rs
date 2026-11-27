@@ -238,6 +238,55 @@ fn selected_nominal_source_matches_range(
 /// Version of the query-time Drop inventory proof protocol.
 pub const RUST_DROP_INVENTORY_PROOF_VERSION: u32 = 1;
 
+/// Run `scan` with the workspace's selected Rust inventory, which supplies the
+/// owner's Current verdict for the Drop and Copy census readers: the active
+/// read frame's inventory when it matches, otherwise a fresh one when no Rust
+/// selected operation owns this thread. When no selection can be borrowed the
+/// scan still runs without a verdict, so sound positives stay and absence
+/// stays Unknown. Only cancellation stops it: the request's `cancellation`
+/// also governs opening a fresh inventory.
+pub fn with_rust_verdict_selection<T>(
+    workspace: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    scan: impl FnOnce(
+        Option<&brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'_>>,
+    ) -> T,
+) -> Result<T, brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause> {
+    use brokk_bifrost_analysis::analyzer::derivation_host::{
+        read_frame, rust_route_question_identity,
+    };
+    use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
+    use brokk_bifrost_semantic::analyzer::semantic::derivation::UnavailableCause;
+    if cancellation.is_cancelled() {
+        return Err(DerivationExecutionCause::Cancelled);
+    }
+    let rust = crate::analyzer::multi_analyzer::resolve_analyzer::<crate::analyzer::RustAnalyzer>(
+        workspace.analyzer(),
+    );
+    let snapshot = workspace
+        .analyzer()
+        .selected_workspace_snapshots_for_reads()
+        .and_then(|snapshots| snapshots.get("rust").cloned());
+    let (Some(rust), Some(snapshot)) = (rust, snapshot) else {
+        return Ok(scan(None));
+    };
+    let mut scan = Some(scan);
+    // An unavailable selection (including a Rust selected operation that
+    // registered no read frame, #14842) withholds only the verdict.
+    let identity = rust_route_question_identity(rust, rust.analyzer_store(), snapshot);
+    match read_frame::with_published_read_frame(
+        &identity,
+        || rust.require_selected_rust_route_inventory(cancellation),
+        |inventory| scan.take().expect("one scan per selection")(Some(inventory)),
+    ) {
+        Ok(result) => Ok(result),
+        Err(UnavailableCause::Cancelled) => Err(DerivationExecutionCause::Cancelled),
+        Err(_) => Ok(scan.take().expect("the selection refused before the scan")(
+            None,
+        )),
+    }
+}
+
 // Selection is its own recorded answer: another target can gain this source
 // without changing any rows in the former owner's Drop inventory.
 fn selected_drop_subject(
@@ -349,7 +398,7 @@ pub fn rust_drop_inventory_proof(
             DerivationExecutionCause::Provider,
         ));
     };
-    let Some(snapshots) = analyzer.selected_workspace_snapshots_for_reads() else {
+    let Some(snapshots) = analyzer.request_workspace_snapshots_for_reads() else {
         super::std_types::unavailable_proof_input("drop_inventory_snapshots_unavailable");
         return Ok(RustDropInventoryProof::Stopped(
             DerivationExecutionCause::Provider,
@@ -380,6 +429,12 @@ pub fn rust_drop_inventory_proof(
     };
     if let Some(overlays) = overlays {
         for (file, _, oid) in overlays.entries_with_blob_ids() {
+            // One overlay entry is one store read; poll before each.
+            if request.cancellation.is_cancelled() {
+                return Ok(RustDropInventoryProof::Stopped(
+                    DerivationExecutionCause::Cancelled,
+                ));
+            }
             request.budget.charge_work(SemanticWork {
                 nested_entries: 1,
                 ..SemanticWork::default()
@@ -441,6 +496,7 @@ pub fn rust_drop_inventory_proof(
                     ..SemanticWork::default()
                 });
             },
+            drop_inventory::workspace_verdict(workspace, request.cancellation),
         )
         .map_err(|error| drop_store_failure(analyzer, error))?;
     if let Some(cpu) = cpu {
@@ -456,16 +512,15 @@ pub fn rust_drop_inventory_proof(
             DerivationExecutionCause::Cancelled,
         ));
     }
-    if analyzer.selected_workspace_snapshots_for_reads().as_deref() != Some(snapshots.as_ref()) {
-        super::std_types::unavailable_proof_input("drop_inventory_snapshots_changed");
-        return Ok(RustDropInventoryProof::Stopped(
-            DerivationExecutionCause::Provider,
-        ));
-    }
     let answer = match answer {
         Ok(answer) => answer,
         Err(cause) => return Ok(RustDropInventoryProof::Stopped(cause)),
     };
+    if answer.withheld_negative {
+        crate::profiling::note_with(|| {
+            "inert_drop.negative_withheld_by_currentness calls=1".to_owned()
+        });
+    }
     if answer.admit(request.budget).is_err() {
         return Ok(RustDropInventoryProof::Stopped(
             DerivationExecutionCause::Budget,
@@ -840,10 +895,7 @@ fn selected_nominal_annotation_ownership(
         unavailable("rust_copy.target_unavailable");
         return Ok(local);
     };
-    let Some(snapshots) = workspace
-        .analyzer()
-        .selected_workspace_snapshots_for_reads()
-    else {
+    let Some(snapshots) = workspace.analyzer().request_workspace_snapshots_for_reads() else {
         unavailable("rust_copy.target_unavailable");
         return Ok(local);
     };
@@ -867,6 +919,7 @@ fn selected_nominal_annotation_ownership(
     let answer = store
         .rust_copy_absence_answer(
             snapshots.as_ref(),
+            Some(&operation.ready.inventory),
             &question,
             stdlib_revision.as_deref(),
             cancellation,
@@ -878,13 +931,17 @@ fn selected_nominal_annotation_ownership(
             },
         )
         .map_err(|error| SemanticProviderError::internal(error.to_string()))?;
-    match answer {
-        Some((
+    if answer.is_some_and(|read| read.negative_withheld_by_currentness) {
+        crate::profiling::note_with(|| {
+            "inert_copy.negative_withheld_by_currentness calls=1".to_owned()
+        });
+    }
+    match answer.map(|read| read.answer) {
+        Some(
             brokk_bifrost_analysis::analyzer::store::rust_copy_absence::RustCopyAbsence::Absent {
                 digest,
             },
-            _,
-        )) => {
+        ) => {
             workspace.analyzer().record_read(
                 brokk_bifrost_analysis::analyzer::read_ledger::ReadKey::lookup(
                     brokk_bifrost_analysis::analyzer::read_ledger::LookupKind::RustCopyAbsence,
@@ -894,12 +951,11 @@ fn selected_nominal_annotation_ownership(
             );
             Ok(Ownership::Move)
         }
-        Some((
+        Some(
             brokk_bifrost_analysis::analyzer::store::rust_copy_absence::RustCopyAbsence::Unknown(
                 reason,
             ),
-            _,
-        )) => {
+        ) => {
             unavailable(reason.label());
             Ok(local)
         }
@@ -2163,6 +2219,8 @@ mod selected_call_result_ownership_tests {
                 )
                 .unwrap();
             let artifact = outcome.available_value().unwrap();
+            let _scope =
+                brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
             for name in ["subject", "self_return"] {
                 let procedure = artifact
                     .procedures()
@@ -2227,6 +2285,8 @@ mod selected_call_result_ownership_tests {
                     .unwrap();
                 let callee = current_artifact.procedure_handle(receiver.id()).unwrap();
                 let mut budget = SemanticBudget::default();
+                let _updated_scope =
+                    brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(updated.analyzer());
                 assert_eq!(
                     selected_formal_ownership(
                         &updated,
@@ -2260,6 +2320,8 @@ mod selected_call_result_ownership_tests {
             )
             .unwrap();
         let artifact = outcome.available_value().unwrap();
+        let _boundary_scope =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
         for name in ["borrowed_mut", "typed", "default_move"] {
             let procedure = artifact
                 .procedures()
@@ -2390,6 +2452,7 @@ use brokk_bifrost_rust::format_args::{
     RustFormattingMacro, RustMacroCallCandidate, RustValueMacro, rust_macro_call_candidate,
     rust_macro_syntax_candidate,
 };
+use brokk_bifrost_rust::lexical_scope::RustSyntaxRange;
 use brokk_bifrost_rust::lexical_scope::{
     RustLexicalCaches, RustPatternName, RustPlainScope, RustValueName,
     let_condition_visibility_end, rust_pattern_binding_identifiers,
@@ -2616,6 +2679,7 @@ enum RustMacroDisposition<'tree> {
     Opaque,
     Builtin(RustMacroCallCandidate),
     Matches(MatchesOperands<'tree>),
+    AddressOf,
 }
 
 fn rust_matches_operands<'tree>(
@@ -2683,6 +2747,10 @@ fn rust_macro_disposition<'tree, E>(
                 },
             )
     });
+    if candidate == Some(RustMacroCallCandidate::AddressOf) {
+        check()?;
+        return Ok(RustMacroDisposition::AddressOf);
+    }
     if matches!(
         candidate,
         Some(RustMacroCallCandidate::Value(RustValueMacro::Matches))
@@ -2780,6 +2848,12 @@ impl_program_semantics_provider!(RustAnalyzer, RustSemanticLowerer);
 #[doc(hidden)]
 pub struct RustSemanticLowerer;
 
+#[cfg(test)]
+thread_local! {
+    static RUST_NATIVE_LOWERINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RUST_FILE_INPUT_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl ProgramSemanticsLowerer for RustSemanticLowerer {
     fn identity(&self) -> SemanticAdapterIdentity {
         SemanticAdapterIdentity::for_adapter(
@@ -2805,6 +2879,8 @@ impl ProgramSemanticsLowerer for RustSemanticLowerer {
         cancellation: &CancellationToken,
         memory_owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
     ) -> Result<SemanticOutcome<Vec<ProcedureSemanticsParts>>, SemanticProviderError> {
+        #[cfg(test)]
+        RUST_NATIVE_LOWERINGS.with(|count| count.set(count.get() + 1));
         lower_rust_file(
             file,
             prepared,
@@ -2851,6 +2927,52 @@ fn lower_rust_file(
     )
 }
 
+type OperandNodeMap<'tree> = HashMap<(usize, usize), RootedNode<'tree>>;
+type OperandChildrenMap<'tree> = HashMap<usize, Vec<RootedNode<'tree>>>;
+type RetainedInputsOutcome<R> = Result<
+    SemanticOutcome<(R, Option<Box<ownership_inputs::RetainedRustFileInputs>>)>,
+    SemanticProviderError,
+>;
+
+fn build_operand_views<'tree>(
+    operand_forest: &'tree brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxForest,
+    payload_charge: &mut brokk_bifrost_semantic::analyzer::semantic::lowering::ProvenanceCharge,
+) -> (OperandNodeMap<'tree>, OperandChildrenMap<'tree>) {
+    // The previous ExactSizeIterator collect reserved for all admitted roots.
+    // Keep that capacity policy, including duplicate range keys, and capture
+    // the physical tree in the value rather than guessing it from that key.
+    let roots = operand_forest.trees().len();
+    let planned = if roots == 0 { 0 } else { roots.max(3) };
+    payload_charge.set_bytes(rooted_operand_map_bytes(planned));
+    let mut operand_nodes: HashMap<(usize, usize), RootedNode<'tree>> =
+        HashMap::with_capacity_and_hasher(roots, Default::default());
+    payload_charge.adjust(
+        rooted_operand_map_bytes(planned),
+        rooted_operand_map_bytes(operand_nodes.capacity()),
+    );
+    let mut operand_children: HashMap<usize, Vec<RootedNode<'tree>>> = HashMap::default();
+    for tree in operand_forest.trees() {
+        let root = tree.root();
+        operand_nodes.insert(
+            (root.start_byte(), root.end_byte()),
+            RootedNode {
+                item: root,
+                context: &tree.tree,
+            },
+        );
+        let children = operand_children.entry(tree.anchor).or_default();
+        brokk_bifrost_semantic::analyzer::semantic::lowering::push_contextual_work(
+            children,
+            &mut |previous, next| payload_charge.adjust(previous, next),
+            RootedNode {
+                item: root,
+                context: &tree.tree,
+            },
+        );
+    }
+    (operand_nodes, operand_children)
+}
+
 fn with_rust_file_inputs<R>(
     file: &ProjectFile,
     prepared: &PreparedSyntaxTree,
@@ -2866,6 +2988,62 @@ fn with_rust_file_inputs<R>(
         &CancellationToken,
     ) -> Result<SemanticOutcome<R>, SemanticProviderError>,
 ) -> Result<SemanticOutcome<R>, SemanticProviderError> {
+    with_rust_file_inputs_inner(
+        file,
+        prepared,
+        None,
+        budget,
+        cancellation,
+        memory_owner,
+        run,
+    )
+    .map(|outcome| outcome.map(|(value, _)| value))
+}
+
+fn with_rust_file_inputs_retaining<R>(
+    file: &ProjectFile,
+    prepared: &std::sync::Arc<PreparedSyntaxTree>,
+    budget: &SemanticBudget,
+    cancellation: &CancellationToken,
+    memory_owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    run: impl for<'inputs, 'tree> FnOnce(
+        &'tree PreparedSyntaxTree,
+        RustProcedureInputs<'inputs, 'tree>,
+        &Vec<ProcedureSpec<'tree>>,
+        SemanticWork,
+        &SemanticBudget,
+        &CancellationToken,
+    ) -> Result<SemanticOutcome<R>, SemanticProviderError>,
+) -> RetainedInputsOutcome<R> {
+    with_rust_file_inputs_inner(
+        file,
+        prepared,
+        Some(prepared),
+        budget,
+        cancellation,
+        memory_owner,
+        run,
+    )
+}
+
+fn with_rust_file_inputs_inner<R>(
+    file: &ProjectFile,
+    prepared: &PreparedSyntaxTree,
+    retain_prepared: Option<&std::sync::Arc<PreparedSyntaxTree>>,
+    budget: &SemanticBudget,
+    cancellation: &CancellationToken,
+    memory_owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    run: impl for<'inputs, 'tree> FnOnce(
+        &'tree PreparedSyntaxTree,
+        RustProcedureInputs<'inputs, 'tree>,
+        &Vec<ProcedureSpec<'tree>>,
+        SemanticWork,
+        &SemanticBudget,
+        &CancellationToken,
+    ) -> Result<SemanticOutcome<R>, SemanticProviderError>,
+) -> RetainedInputsOutcome<R> {
+    #[cfg(test)]
+    RUST_FILE_INPUT_PREPARATIONS.with(|count| count.set(count.get() + 1));
     // One scope index serves every procedure of this file. Lowering runs only
     // when the file changes and its rows are persisted, so retaining the index
     // past this call would buy no reuse; warm query callers keep theirs in the
@@ -2944,39 +3122,9 @@ fn with_rust_file_inputs<R>(
     // declared before those buffers, so all buffers drop before it on any exit.
     let mut payload_charge =
         brokk_bifrost_semantic::analyzer::semantic::lowering::ProvenanceCharge::new(memory_owner);
-    // The previous ExactSizeIterator collect reserved for all admitted roots.
-    // Keep that capacity policy, including duplicate range keys, and capture
-    // the physical tree in the value rather than guessing it from that key.
-    let roots = operand_forest.trees().len();
-    let planned = if roots == 0 { 0 } else { roots.max(3) };
-    payload_charge.set_bytes(rooted_operand_map_bytes(planned));
-    let mut operand_nodes: HashMap<(usize, usize), RootedNode<'_>> =
-        HashMap::with_capacity_and_hasher(roots, Default::default());
-    payload_charge.adjust(
-        rooted_operand_map_bytes(planned),
-        rooted_operand_map_bytes(operand_nodes.capacity()),
-    );
-    let mut operand_children: HashMap<usize, Vec<RootedNode<'_>>> = HashMap::default();
-    for tree in operand_forest.trees() {
-        let root = tree.root();
-        operand_nodes.insert(
-            (root.start_byte(), root.end_byte()),
-            RootedNode {
-                item: root,
-                context: &tree.tree,
-            },
-        );
-        let children = operand_children.entry(tree.anchor).or_default();
-        brokk_bifrost_semantic::analyzer::semantic::lowering::push_contextual_work(
-            children,
-            &mut |previous, next| payload_charge.adjust(previous, next),
-            RootedNode {
-                item: root,
-                context: &tree.tree,
-            },
-        );
-    }
-    let (inventory, mut initial_work) = match enumerate_procedures(
+    let (operand_nodes, operand_children) =
+        build_operand_views(&operand_forest, &mut payload_charge);
+    let (inventory, mut initial_work, inventory_work) = match enumerate_procedures(
         prepared,
         &operand_forest,
         &plain_scope,
@@ -2986,14 +3134,16 @@ fn with_rust_file_inputs<R>(
         cancellation,
         memory_owner,
         &mut payload_charge,
-    )?
-    .into_lowering_input()
-    {
-        ProcedureLoweringInput::Complete {
+    )? {
+        ProcedureInventoryOutcome::Complete {
             value,
             initial_work,
-        } => (value, initial_work),
-        ProcedureLoweringInput::Stopped(outcome) => {
+            inventory_work,
+        } => (value, initial_work, inventory_work),
+        stopped => {
+            let ProcedureLoweringInput::Stopped(outcome) = stopped.into_lowering_input() else {
+                unreachable!("non-complete enumeration must stop");
+            };
             return Ok(outcome.map(|_| unreachable!("stopped preparation has no value")));
         }
     };
@@ -3011,7 +3161,7 @@ fn with_rust_file_inputs<R>(
                 spec.callable.id(),
                 RustNestedProcedureTarget {
                     id: spec.id,
-                    captures: spec.captures.clone(),
+                    captures: spec.captures.iter().map(RustCaptureBinding::from).collect(),
                     capture_unresolved: spec.capture_unresolved,
                 },
             )
@@ -3025,6 +3175,7 @@ fn with_rust_file_inputs<R>(
     let structural_hooks = brokk_bifrost_rust::structural::RustStructuralFileHooks {
         scope: &plain_scope,
     };
+    let mut structural_identity_stop = None;
     let structural_node_index = match StructuralNodeIndex::for_source_with_forest(
         &RUST_STRUCTURAL_SPEC,
         prepared,
@@ -3041,7 +3192,14 @@ fn with_rust_file_inputs<R>(
             });
             Some(index)
         }
-        StructuralNodeIndexOutcome::Exceeded { .. } => None,
+        StructuralNodeIndexOutcome::Exceeded { minimum_work_items } => {
+            structural_identity_stop = Some(SemanticBudgetExceeded::new(
+                SemanticBudgetDimension::NestedEntries,
+                budget.limits().nested_entries,
+                minimum_work_items,
+            ));
+            None
+        }
         StructuralNodeIndexOutcome::Cancelled => {
             return Ok(SemanticOutcome::Cancelled {
                 partial: None,
@@ -3059,6 +3217,7 @@ fn with_rust_file_inputs<R>(
             exported_macro_definitions: &exported_macro_definitions,
             procedure_targets: &procedure_targets,
             structural_node_index: structural_node_index.as_ref(),
+            structural_identity_stop,
             operand_nodes: &operand_nodes,
             operand_children: &operand_children,
         },
@@ -3066,9 +3225,303 @@ fn with_rust_file_inputs<R>(
         initial_work,
         budget,
         cancellation,
-    );
+    )?;
     debug_assert_eq!(lexical_caches.scope_index_builds(), 1);
-    outcome
+    match outcome {
+        SemanticOutcome::Complete { value, work } => {
+            let retained = if let Some(prepared_arc) = retain_prepared {
+                drop(operand_nodes);
+                drop(operand_children);
+                drop(payload_charge);
+                let owners =
+                    ownership_inputs::physical_tree_owners(prepared.tree(), &operand_forest);
+                let owned_specs = specs
+                    .into_iter()
+                    .map(|spec| ownership_inputs::OwnedProcedureSpec::of(spec, &owners))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice();
+                let macro_data =
+                    exported_macro_definitions.into_data(prepared.tree(), &operand_forest);
+                let ownership_facts = ownership.into_facts();
+                let scope_projection = plain_scope.projection(prepared);
+                drop(plain_scope);
+                ownership_inputs::RetainedRustFileInputs::try_retain(
+                    std::sync::Arc::clone(prepared_arc),
+                    operand_forest,
+                    scope_projection,
+                    facts,
+                    ownership_facts,
+                    macro_data,
+                    procedure_targets,
+                    structural_node_index,
+                    structural_identity_stop,
+                    owned_specs,
+                    inventory_work,
+                    budget.limits().nested_entries,
+                    memory_owner,
+                )
+            } else {
+                None
+            };
+            Ok(SemanticOutcome::Complete {
+                value: (value, retained),
+                work,
+            })
+        }
+        other => Ok(other.map(|_| unreachable!("stopped lowering has no retained inputs"))),
+    }
+}
+
+/// Reproduce the supplied native representation, including a guarded sibling
+/// only when that native artifact already carries it. Persisted base rows omit
+/// guarded bodies, while a fresh in-memory native artifact may retain them.
+/// During replay the shared artifact records the original target as Base and
+/// keeps every sibling's original shape, even when a sibling is requested next.
+fn lower_native_reconstruction_procedure<'tree>(
+    prepared: &'tree PreparedSyntaxTree,
+    inputs: RustProcedureInputs<'_, 'tree>,
+    spec: &ProcedureSpec<'tree>,
+    budget: &SemanticBudget,
+    cancellation: &CancellationToken,
+    artifact: &crate::analyzer::semantic::SemanticArtifact,
+) -> Result<(ProcedureSemanticsParts, SemanticWork), RustLoweringError> {
+    let native = artifact
+        .procedure(spec.id)
+        .expect("unchanged source enumerates the native procedure domain");
+    if native.candidate_macro_alternate().is_some() {
+        return lower_procedure(prepared, inputs, spec, budget, cancellation);
+    }
+    let mut native_candidates = LoweredCandidates::default();
+    lower_procedure_with_macro_pass(
+        prepared,
+        inputs,
+        spec,
+        budget,
+        cancellation,
+        RustMacroPass::Base,
+        &mut native_candidates,
+        None,
+    )
+}
+
+fn ownership_prepared_syntax(
+    workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
+    rust: &super::RustAnalyzer,
+    base: &crate::analyzer::semantic::ProcedureHandle,
+    file: &ProjectFile,
+    request: &SemanticRequest<'_>,
+) -> SemanticOutcome<std::sync::Arc<PreparedSyntaxTree>> {
+    use crate::analyzer::i_analyzer::{AnalyzerQueryScope, QueryReadIncomplete};
+    use crate::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedOutcome;
+    use brokk_bifrost_core::analyzer::query_token::QueryScope;
+    let scope = AnalyzerQueryScope::new(rust);
+    let max_source_bytes = SemanticBudget::producer().remaining().source_bytes;
+    let prepared = match rust.inner.prepared_syntax_limited_cancellable(
+        scope.token(),
+        file,
+        max_source_bytes,
+        Some(request.cancellation),
+    ) {
+        PreparedSyntaxLimitedOutcome::Available(_, prepared) => prepared,
+        PreparedSyntaxLimitedOutcome::Cancelled => {
+            return SemanticOutcome::Cancelled {
+                partial: None,
+                work: SemanticWork::default(),
+            };
+        }
+        PreparedSyntaxLimitedOutcome::Unavailable
+        | PreparedSyntaxLimitedOutcome::Refused(_)
+        | PreparedSyntaxLimitedOutcome::Exceeded(_) => {
+            workspace
+                .analyzer()
+                .record_query_incomplete(QueryReadIncomplete::StructureUnavailable(file.clone()));
+            return SemanticOutcome::Unknown {
+                partial: None,
+                work: SemanticWork::default(),
+            };
+        }
+    };
+    if prepared.source_sha256() != *base.artifact().key().revision().content().as_bytes() {
+        workspace.analyzer().record_query_incomplete(
+            QueryReadIncomplete::SemanticEvidenceUnavailable(
+                "ownership syntax differs from base artifact".into(),
+            ),
+        );
+        return SemanticOutcome::Unknown {
+            partial: None,
+            work: SemanticWork::default(),
+        };
+    }
+    SemanticOutcome::Complete {
+        value: prepared,
+        work: SemanticWork::default(),
+    }
+}
+
+/// Nominate possible pointer-write paths using an already-built `RustPlainScope`.
+/// This grants no standard identity or Write fact.
+fn pointer_write_candidates_with_scope<'tree>(
+    prepared: &'tree PreparedSyntaxTree,
+    scope: &RustPlainScope<'tree>,
+    base: &crate::analyzer::semantic::ProcedureHandle,
+    cancellation: &CancellationToken,
+) -> SemanticOutcome<Vec<Node<'tree>>> {
+    let mut work = SemanticWork::default();
+    let mut charge = |entries| {
+        let observed = SemanticWork {
+            nested_entries: entries,
+            ..SemanticWork::default()
+        };
+        work = work.conservative_add(observed);
+        if cancellation.is_cancelled() {
+            Err(())
+        } else {
+            Ok(())
+        }
+    };
+    let scan = (|| -> Result<_, ()> {
+        charge(0)?;
+        let mut candidates = Vec::new();
+        if base.semantics().call_sites().is_empty() {
+            return Ok(candidates);
+        }
+        let root = prepared.tree().root_node();
+        for call in base.semantics().call_sites() {
+            charge(1)?;
+            let Some(mapping) = base.semantics().source_mapping(call.source) else {
+                continue;
+            };
+            let span = mapping.locator.anchor().span();
+            let Some(node) = root
+                .descendant_for_byte_range(span.start_byte() as usize, span.end_byte() as usize)
+            else {
+                continue;
+            };
+            let Some(function) = node.child_by_field_name("function") else {
+                continue;
+            };
+            let path = call_function_target(function);
+            let Some(segments) =
+                brokk_bifrost_rust::graph_support::rust_path_segments_bounded(path, &mut charge)?
+            else {
+                continue;
+            };
+            let Some(&terminal) = segments.last() else {
+                continue;
+            };
+            let Some(name) = node_text(prepared.source(), terminal) else {
+                continue;
+            };
+            if segments.len() == 1 && scope.local_binding_at(path, &mut charge)?.is_some() {
+                continue;
+            }
+            if matches!(name, "write" | "write_unaligned") {
+                candidates.push(path);
+                continue;
+            }
+            if segments.len() != 1 {
+                continue;
+            }
+            let mut imported_write = false;
+            let kind = scope.value_at_with_import_path(path, &mut charge, &mut |path| {
+                imported_write = path
+                    .last()
+                    .is_some_and(|name| matches!(name.as_str(), "write" | "write_unaligned"));
+            })?;
+            if matches!(kind, RustValueName::Import) && imported_write {
+                candidates.push(path);
+            }
+        }
+        Ok(candidates)
+    })();
+    match scan {
+        Ok(value) => SemanticOutcome::Complete { value, work },
+        Err(()) => SemanticOutcome::Cancelled {
+            partial: None,
+            work,
+        },
+    }
+}
+
+/// Nominate possible pointer-write paths from existing call rows and structured
+/// import syntax. This grants no standard identity or Write fact.
+fn pointer_write_candidates<'tree>(
+    rust: &super::RustAnalyzer,
+    prepared: &'tree PreparedSyntaxTree,
+    base: &crate::analyzer::semantic::ProcedureHandle,
+    request: &mut SemanticRequest<'_>,
+) -> SemanticOutcome<Vec<Node<'tree>>> {
+    use brokk_bifrost_rust::graph_support::RustSource;
+    if request.cancellation.is_cancelled() {
+        return SemanticOutcome::Cancelled {
+            partial: None,
+            work: SemanticWork::default(),
+        };
+    }
+    if base.semantics().call_sites().is_empty() {
+        return SemanticOutcome::Complete {
+            value: Vec::new(),
+            work: SemanticWork::default(),
+        };
+    }
+    let mut scope_work = SemanticWork::default();
+    let scope = match RustPlainScope::new_bounded(prepared, rust.lexical_caches(), &mut |entries| {
+        let observed = SemanticWork {
+            nested_entries: entries,
+            ..SemanticWork::default()
+        };
+        scope_work = scope_work.conservative_add(observed);
+        if request.cancellation.is_cancelled() {
+            Err(())
+        } else {
+            Ok(())
+        }
+    }) {
+        Ok(scope) => scope,
+        Err(()) => {
+            request.budget.charge_work(scope_work);
+            return SemanticOutcome::Cancelled {
+                partial: None,
+                work: scope_work,
+            };
+        }
+    };
+    let outcome = pointer_write_candidates_with_scope(prepared, &scope, base, request.cancellation);
+    let total_work = scope_work.conservative_add(outcome.work());
+    request.budget.charge_work(total_work);
+    match outcome {
+        SemanticOutcome::Complete { value, .. } => SemanticOutcome::Complete {
+            value,
+            work: total_work,
+        },
+        SemanticOutcome::Cancelled { .. } => SemanticOutcome::Cancelled {
+            partial: None,
+            work: total_work,
+        },
+        other => other,
+    }
+}
+
+/// Native rows nominate layout demand, not a type identity. Macro guards can
+/// expose additional demand that exists only in the guarded body.
+fn pointer_layout_demand(base: &crate::analyzer::semantic::ProcedureHandle) -> bool {
+    let body = base.semantics();
+    body.pointer_accesses()
+        .iter()
+        .any(|access| access.width == PointerAccessWidth::Unknown)
+        || body
+            .pointer_origins()
+            .iter()
+            .any(|origin| origin.byte_extent.is_none())
+        || body.incomplete_facts().iter().any(|fact| {
+            matches!(
+                fact.reason,
+                SemanticIncompleteReason::Pointer(
+                    PointerIncompleteReason::UnknownLayout
+                        | PointerIncompleteReason::UnknownAllocationExtent
+                )
+            )
+        })
 }
 
 /// Query-only lowering: no result from this function enters the native IR
@@ -3076,14 +3529,13 @@ fn with_rust_file_inputs<R>(
 pub(super) fn ownership_file_base(
     workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
     base: &crate::analyzer::semantic::ProcedureHandle,
+    admitted: &crate::analyzer::semantic::service::SelectedProcedureHandle,
     request: &mut SemanticRequest<'_>,
 ) -> Result<
     SemanticOutcome<Option<crate::analyzer::semantic::service::OwnershipFileBuild>>,
     SemanticProviderError,
 > {
-    use crate::analyzer::i_analyzer::{AnalyzerQueryScope, QueryReadIncomplete};
     use crate::analyzer::semantic::{SemanticArtifact, SemanticArtifactBuildError};
-    use brokk_bifrost_core::analyzer::query_token::QueryScope;
     let Some(rust) = crate::analyzer::multi_analyzer::resolve_analyzer::<super::RustAnalyzer>(
         workspace.analyzer(),
     ) else {
@@ -3097,27 +3549,10 @@ pub(super) fn ownership_file_base(
         workspace.analyzer().project().root().to_path_buf(),
         key.path().as_path(),
     );
-    let scope = AnalyzerQueryScope::new(rust);
-    let Some(prepared) = rust.inner.prepared_syntax(scope.token(), &file) else {
-        workspace
-            .analyzer()
-            .record_query_incomplete(QueryReadIncomplete::StructureUnavailable(file));
-        return Ok(SemanticOutcome::Unknown {
-            partial: None,
-            work: SemanticWork::default(),
-        });
+    let prepared = match ownership_prepared_syntax(workspace, rust, base, &file, request) {
+        SemanticOutcome::Complete { value, .. } => value,
+        stopped => return Ok(stopped.map(|_| unreachable!("stopped syntax has no base"))),
     };
-    if prepared.source_sha256() != *key.revision().content().as_bytes() {
-        workspace.analyzer().record_query_incomplete(
-            QueryReadIncomplete::SemanticEvidenceUnavailable(
-                "ownership syntax differs from base artifact".into(),
-            ),
-        );
-        return Ok(SemanticOutcome::Unknown {
-            partial: None,
-            work: SemanticWork::default(),
-        });
-    }
     let calls = base.semantics().call_sites().iter().filter_map(|call| {
         base.semantics().source_mapping(call.source).map(|mapping| {
             (
@@ -3126,69 +3561,80 @@ pub(super) fn ownership_file_base(
             )
         })
     });
-    let guards = lexical_guard_calls(
-        prepared.tree().root_node(),
-        prepared.source(),
-        base.semantics().locator().anchor().span().start_byte() as usize,
-        calls,
-    );
-    if guards.is_empty() {
+    let guards =
+        if admitted.side == crate::analyzer::semantic::service::CandidateProcedureSide::Alternate {
+            Vec::new()
+        } else {
+            lexical_guard_calls(
+                prepared.tree().root_node(),
+                prepared.source(),
+                base.semantics().locator().anchor().span().start_byte() as usize,
+                calls,
+            )
+        };
+    use brokk_bifrost_rust::graph_support::RustSource;
+
+    let layout_demand = (pointer_layout_demand(&admitted.handle) || !guards.is_empty())
+        && brokk_bifrost_rust::lexical_scope::has_glob_imports_in_tree_with(
+            rust.lexical_caches(),
+            prepared.tree().root_node(),
+            prepared.source(),
+        );
+    let has_demand = if !guards.is_empty() || layout_demand {
+        true
+    } else {
+        match pointer_write_candidates(rust, &prepared, base, request) {
+            SemanticOutcome::Complete { value, .. } => !value.is_empty(),
+            stopped => {
+                return Ok(stopped.map(|_| unreachable!("cancelled nomination has no candidates")));
+            }
+        }
+    };
+    if !has_demand {
         return Ok(SemanticOutcome::Complete {
             value: None,
-            work: SemanticWork::default(),
-        });
-    }
-    if !super::candidate_macro_admission::audited_item_free_stdlib_selected(workspace.analyzer()) {
-        workspace
-            .analyzer()
-            .record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
-                "ownership macro has no selected audited stdlib".into(),
-            ));
-        return Ok(SemanticOutcome::Unknown {
-            partial: None,
             work: SemanticWork::default(),
         });
     }
     let mut native_work = Vec::new();
     let mut native_rows = Vec::new();
     let mut native_peaks = Vec::new();
-    let mut target_extra = SemanticWork::default();
-    let outcome = lower_rust_file(
+    let outcome = with_rust_file_inputs_retaining(
         &file,
         &prepared,
         request.budget,
         request.cancellation,
         rust.inner.analyzer_store().retention_budget(),
-        |prepared, inputs, spec, budget, cancellation| {
-            if spec.id == base.id() {
-                let built = lower_lexical_procedure_accounted(
-                    prepared,
-                    inputs,
-                    spec,
-                    budget,
-                    cancellation,
-                )?;
-                native_work.push(built.native_work);
-                native_rows.push(built.native_rows);
-                native_peaks.push(built.native_peak);
-                target_extra = built.work.saturating_sub(built.native_work);
-                Ok((built.parts, built.work))
-            } else {
-                let (lowered, peak) = budget.with_admission_peak(|budget| {
-                    lower_procedure(prepared, inputs, spec, budget, cancellation)
-                });
-                let (parts, work) = lowered?;
-                native_rows.push(crate::analyzer::semantic::ir::measure_procedure_work(
-                    &parts,
-                ));
-                native_work.push(work);
-                native_peaks.push(peak);
-                Ok((parts, work))
-            }
+        |prepared, inputs, specs, initial_work, budget, cancellation| {
+            lower_procedure_batch(
+                specs,
+                initial_work,
+                budget,
+                cancellation,
+                |spec, budget, cancellation| {
+                    let (lowered, peak) = budget.with_admission_peak(|budget| {
+                        lower_native_reconstruction_procedure(
+                            prepared,
+                            inputs,
+                            spec,
+                            budget,
+                            cancellation,
+                            base.artifact(),
+                        )
+                    });
+                    let (parts, work) = lowered?;
+                    native_rows.push(crate::analyzer::semantic::ir::measure_procedure_work(
+                        &parts,
+                    ));
+                    native_work.push(work);
+                    native_peaks.push(peak);
+                    Ok((parts, work))
+                },
+            )
         },
     )?;
     let work = outcome.work();
-    let mut parts = match outcome {
+    let (parts, retained_inputs) = match outcome {
         SemanticOutcome::Complete { value, .. } => value,
         other => {
             request.budget.charge_work(work);
@@ -3205,14 +3651,9 @@ pub(super) fn ownership_file_base(
         .iter()
         .copied()
         .fold(SemanticWork::default(), SemanticWork::conservative_add);
-    let prepass_work = work.saturating_sub(sum_work.conservative_add(target_extra));
-    let Some((alternate, records)) =
-        parts[base.id().index()].take_candidate_macro_alternate_parts()
-    else {
-        return Err(SemanticProviderError::internal(
-            "cold demand lost its target alternate",
-        ));
-    };
+    let prepass_work = work.saturating_sub(sum_work);
+    // Every optional guard and type proof belongs to the subsequent target
+    // capture. The shared file always contains only its native interpretation.
     let mut staged = request.budget.clone();
     let mut artifact = match SemanticArtifact::try_new_with_budget(
         key.clone(),
@@ -3246,35 +3687,6 @@ pub(super) fn ownership_file_base(
     );
     artifact.charge_guarded_arena(rust.inner.analyzer_store().retention_budget());
     let artifact = std::sync::Arc::new(artifact);
-    let target = match SemanticArtifact::try_ownership_projection(
-        artifact.clone(),
-        alternate,
-        records,
-        native_rows[base.id().index()],
-        &mut request.budget.clone(),
-        request.cancellation,
-    ) {
-        Ok(mut target) => {
-            target.charge_guarded_arena(rust.inner.analyzer_store().retention_budget());
-            std::sync::Arc::new(target)
-        }
-        Err(SemanticArtifactBuildError::ExceededBudget(exceeded)) => {
-            return Ok(SemanticOutcome::ExceededBudget {
-                partial: None,
-                exceeded,
-                work,
-            });
-        }
-        Err(SemanticArtifactBuildError::Cancelled) => {
-            return Ok(SemanticOutcome::Cancelled {
-                partial: None,
-                work,
-            });
-        }
-        Err(SemanticArtifactBuildError::Invalid(error)) => {
-            return Err(SemanticProviderError::internal(error.to_string()));
-        }
-    };
     if request.cancellation.is_cancelled() {
         return Ok(SemanticOutcome::Cancelled {
             partial: None,
@@ -3303,14 +3715,11 @@ pub(super) fn ownership_file_base(
                 native_rows,
                 native_peaks,
                 prepass_work,
+                prepared_inputs: retained_inputs
+                    .map(|inputs| inputs as Box<dyn std::any::Any + Send + Sync>),
                 metadata_charge,
             }),
-            target: Some(
-                crate::analyzer::semantic::service::OwnershipProcedureBuild {
-                    artifact: target,
-                    work,
-                },
-            ),
+            target: None,
         }),
         work,
     })
@@ -3319,15 +3728,14 @@ pub(super) fn ownership_file_base(
 pub(super) fn ownership_procedure_interpretation(
     workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
     base: &crate::analyzer::semantic::ProcedureHandle,
+    admitted: &crate::analyzer::semantic::service::SelectedProcedureHandle,
     shared: &crate::analyzer::semantic::service::OwnershipFileBase,
     request: &mut SemanticRequest<'_>,
 ) -> Result<
-    SemanticOutcome<Option<crate::analyzer::semantic::service::SelectedProcedureHandle>>,
+    SemanticOutcome<Option<crate::analyzer::semantic::service::OwnershipProcedureSelection>>,
     SemanticProviderError,
 > {
-    use crate::analyzer::i_analyzer::{AnalyzerQueryScope, QueryReadIncomplete};
     use crate::analyzer::semantic::{SemanticArtifact, SemanticArtifactBuildError};
-    use brokk_bifrost_core::analyzer::query_token::QueryScope;
     let Some(rust) = crate::analyzer::multi_analyzer::resolve_analyzer::<super::RustAnalyzer>(
         workspace.analyzer(),
     ) else {
@@ -3341,27 +3749,30 @@ pub(super) fn ownership_procedure_interpretation(
         workspace.analyzer().project().root().to_path_buf(),
         key.path().as_path(),
     );
-    let scope = AnalyzerQueryScope::new(rust);
-    let Some(prepared) = rust.inner.prepared_syntax(scope.token(), &file) else {
-        workspace
-            .analyzer()
-            .record_query_incomplete(QueryReadIncomplete::StructureUnavailable(file));
-        return Ok(SemanticOutcome::Unknown {
-            partial: None,
-            work: SemanticWork::default(),
-        });
+    let prepared = match ownership_prepared_syntax(workspace, rust, base, &file, request) {
+        SemanticOutcome::Complete { value, .. } => value,
+        stopped => return Ok(stopped.map(|_| unreachable!("stopped syntax has no target"))),
     };
-    if prepared.source_sha256() != *key.revision().content().as_bytes() {
-        workspace.analyzer().record_query_incomplete(
-            QueryReadIncomplete::SemanticEvidenceUnavailable(
-                "ownership syntax differs from base artifact".into(),
-            ),
-        );
-        return Ok(SemanticOutcome::Unknown {
-            partial: None,
-            work: SemanticWork::default(),
-        });
-    }
+    // The kernel carries its original selection and admission receipt.
+    // Repeating selection here would admit its arena again on the staged
+    // budget and contaminate the native file's shared capture.
+    let admitted_records =
+        if admitted.side == crate::analyzer::semantic::service::CandidateProcedureSide::Alternate {
+            Some(
+                admitted
+                    .handle
+                    .artifact()
+                    .procedure(base.id())
+                    .expect("selected procedure exists")
+                    .candidate_macro_alternate()
+                    .expect("an admitted alternate has macro authority")
+                    .1
+                    .to_vec()
+                    .into_boxed_slice(),
+            )
+        } else {
+            None
+        };
     let calls = base.semantics().call_sites().iter().filter_map(|call| {
         base.semantics().source_mapping(call.source).map(|mapping| {
             (
@@ -3370,35 +3781,69 @@ pub(super) fn ownership_procedure_interpretation(
             )
         })
     });
-    let guards = lexical_guard_calls(
-        prepared.tree().root_node(),
-        prepared.source(),
-        base.semantics().locator().anchor().span().start_byte() as usize,
-        calls,
-    );
-    if guards.is_empty() {
-        return Ok(SemanticOutcome::Complete {
-            value: None,
-            work: SemanticWork::default(),
-        });
-    }
-    if !super::candidate_macro_admission::audited_item_free_stdlib_selected(workspace.analyzer()) {
-        workspace
-            .analyzer()
-            .record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
-                "ownership macro has no selected audited stdlib".into(),
-            ));
-        return Ok(SemanticOutcome::Unknown {
-            partial: None,
-            work: SemanticWork::default(),
-        });
+    let mut guards = if admitted_records.is_some() {
+        Vec::new()
+    } else {
+        lexical_guard_calls(
+            prepared.tree().root_node(),
+            prepared.source(),
+            base.semantics().locator().anchor().span().start_byte() as usize,
+            calls,
+        )
+    };
+    use brokk_bifrost_rust::graph_support::RustSource;
+
+    let layout_demand = (pointer_layout_demand(&admitted.handle) || !guards.is_empty())
+        && brokk_bifrost_rust::lexical_scope::has_glob_imports_in_tree_with(
+            rust.lexical_caches(),
+            prepared.tree().root_node(),
+            prepared.source(),
+        );
+    let prechecked_writes = if guards.is_empty() && !layout_demand {
+        let candidates = match pointer_write_candidates(rust, &prepared, base, request) {
+            SemanticOutcome::Complete { value, .. } => value,
+            stopped => {
+                return Ok(stopped.map(|_| unreachable!("cancelled nomination has no candidates")));
+            }
+        };
+        if candidates.is_empty() {
+            return Ok(SemanticOutcome::Complete {
+                value: None,
+                work: SemanticWork::default(),
+            });
+        }
+        Some(candidates)
+    } else {
+        None
+    };
+    let mut context =
+        crate::analyzer::semantic::service::ExecutableRuleContext::new(workspace.analyzer());
+    let guard_proof = prove_ownership_lexical_guards(
+        workspace,
+        &mut context,
+        base,
+        &file,
+        &prepared,
+        &guards,
+        request,
+    )?;
+    let guards_refused = match guard_proof {
+        SemanticOutcome::Complete { value, .. } => !value,
+        stopped => return Ok(stopped.map(|_| unreachable!("stopped optional guards have no body"))),
+    };
+    if guards_refused {
+        guards.clear();
     }
     let outcome = reconstruct_rust_target_parts(
+        workspace,
+        &mut context,
         base,
+        admitted,
         shared,
         &file,
         &prepared,
         &guards,
+        prechecked_writes.as_deref(),
         request,
         rust.inner.analyzer_store().retention_budget(),
     )?;
@@ -3408,27 +3853,47 @@ pub(super) fn ownership_procedure_interpretation(
             value: Some(parts), ..
         } => parts,
         SemanticOutcome::Complete { value: None, .. } => {
-            return Ok(SemanticOutcome::Complete { value: None, work });
+            return Ok(if guards_refused {
+                SemanticOutcome::Unknown {
+                    partial: None,
+                    work,
+                }
+            } else {
+                SemanticOutcome::Complete { value: None, work }
+            });
         }
         other => return Ok(other.map(|_| unreachable!("stopped reconstruction has no body"))),
     };
-    let records = guards
-        .iter()
-        .map(|(call, anchor, _)| CandidateRecord {
-            anchor: *anchor,
-            base_call: *call,
-            realization: CandidateRealization::LexicalNoItemsIntroduced,
-        })
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
-    let artifact = match SemanticArtifact::try_ownership_projection(
-        shared.artifact.clone(),
-        alternate,
-        records,
-        shared.native_rows[base.id().index()],
-        &mut request.budget.clone(),
-        request.cancellation,
-    ) {
+    let records = admitted_records.unwrap_or_else(|| {
+        guards
+            .iter()
+            .map(|(call, anchor, _)| CandidateRecord {
+                anchor: *anchor,
+                base_call: *call,
+                realization: CandidateRealization::LexicalNoItemsIntroduced,
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    });
+    let projected = if records.is_empty() {
+        SemanticArtifact::try_lexical_ownership_projection(
+            shared.artifact.clone(),
+            alternate,
+            shared.native_rows[base.id().index()],
+            &mut request.budget.clone(),
+            request.cancellation,
+        )
+    } else {
+        SemanticArtifact::try_ownership_projection(
+            shared.artifact.clone(),
+            alternate,
+            records,
+            shared.native_rows[base.id().index()],
+            &mut request.budget.clone(),
+            request.cancellation,
+        )
+    };
+    let artifact = match projected {
         Ok(mut artifact) => {
             artifact.charge_guarded_arena(rust.inner.analyzer_store().retention_budget());
             std::sync::Arc::new(artifact)
@@ -3450,169 +3915,338 @@ pub(super) fn ownership_procedure_interpretation(
             return Err(SemanticProviderError::internal(error.to_string()));
         }
     };
-    admit_ownership_procedure(
-        workspace,
-        base,
-        &crate::analyzer::semantic::service::OwnershipProcedureBuild { artifact, work },
-        request,
-    )
+    let handle = artifact
+        .candidate_alternate_handle(base.id())
+        .expect("ownership target exists");
+    if handle.semantics().parts_materialization_id()
+        == admitted.handle.semantics().parts_materialization_id()
+    {
+        return Ok(if guards_refused {
+            SemanticOutcome::Unknown {
+                partial: None,
+                work,
+            }
+        } else {
+            SemanticOutcome::Complete { value: None, work }
+        });
+    }
+    if let Err(exceeded) = request.budget.charge_complete_artifact(&artifact) {
+        return Ok(SemanticOutcome::ExceededBudget {
+            partial: None,
+            exceeded,
+            work,
+        });
+    }
+    let selected = crate::analyzer::semantic::service::SelectedProcedureHandle {
+        handle,
+        side: crate::analyzer::semantic::service::CandidateProcedureSide::Alternate,
+        refusals: Vec::new(),
+    };
+    Ok(SemanticOutcome::Complete {
+        value: Some(context.ownership_selection(selected)),
+        work,
+    })
+}
+
+/// Admit the same all-or-none guard group before its single target lowering.
+/// A refused optional group cannot erase an independent useful layout proof.
+#[allow(clippy::too_many_arguments)]
+fn prove_ownership_lexical_guards(
+    workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
+    context: &mut crate::analyzer::semantic::service::ExecutableRuleContext<'_>,
+    base: &crate::analyzer::semantic::ProcedureHandle,
+    file: &ProjectFile,
+    prepared: &PreparedSyntaxTree,
+    guards: &[(CallSiteId, CandidateAnchor, Node<'_>)],
+    request: &mut SemanticRequest<'_>,
+) -> Result<SemanticOutcome<bool>, SemanticProviderError> {
+    use crate::analyzer::i_analyzer::{AnalyzerQueryScope, QueryReadIncomplete};
+    use crate::analyzer::languages::{
+        CandidateMacroAdmissionRequest, CandidateMacroDecision, CandidateMacroInvocation,
+        CandidateMacroRealization, CandidateMacroRefusal,
+    };
+    use crate::analyzer::semantic::service::ExecutableRuleOutcome;
+    use brokk_bifrost_core::analyzer::query_token::QueryScope;
+    if guards.is_empty() {
+        return Ok(SemanticOutcome::Complete {
+            value: true,
+            work: SemanticWork::default(),
+        });
+    }
+    context
+        .capture(request, |analyzer, request| {
+            let scope = AnalyzerQueryScope::new(analyzer);
+            let candidates = guards
+                .iter()
+                .map(|(region, anchor, _)| CandidateMacroInvocation {
+                    region: *region,
+                    anchor: *anchor,
+                    realization: CandidateMacroRealization::LexicalNoItemsIntroduced,
+                })
+                .collect::<Vec<_>>();
+            let answers = super::candidate_macro_admission::admit_procedure_candidates(
+                CandidateMacroAdmissionRequest {
+                    analyzer: workspace.analyzer(),
+                    token: scope.token(),
+                    file,
+                    head: base.artifact().key(),
+                    procedure: base.id(),
+                    candidates: &candidates,
+                    syntax: prepared,
+                    cancellation: request.cancellation,
+                },
+            );
+            assert_eq!(
+                answers.len(),
+                candidates.len(),
+                "each guard receives an admission answer"
+            );
+            if request.cancellation.is_cancelled()
+                || answers.iter().any(|answer| {
+                    answer.reads.incomplete_reasons().iter().any(|reason| {
+                        reason.execution_cause()
+                            == Some(
+                                crate::analyzer::read_ledger::DerivationExecutionCause::Cancelled,
+                            )
+                    })
+                })
+            {
+                return Ok(SemanticOutcome::Cancelled {
+                    partial: None,
+                    work: SemanticWork::default(),
+                });
+            }
+            if answers.iter().any(|answer| {
+                answer.reads.incomplete_reasons().iter().any(|reason| {
+                    reason.execution_cause()
+                        == Some(crate::analyzer::read_ledger::DerivationExecutionCause::Budget)
+                })
+            }) {
+                // The receipt may describe another bounded proof's stop, with
+                // no resident-dimension witness in this semantic ledger. Keep
+                // its typed Budget evidence; do not invent an exceeded limit.
+                // The existing rule judge forwards any actual local refusal.
+                return Ok(SemanticOutcome::Unknown {
+                    partial: None,
+                    work: SemanticWork::default(),
+                });
+            }
+            let pending = answers.iter().any(|answer| {
+                matches!(
+                    answer.decision,
+                    CandidateMacroDecision::Refused(CandidateMacroRefusal::Route(_))
+                ) || answer
+                    .reads
+                    .incomplete_reasons()
+                    .iter()
+                    .any(|reason| reason.is_execution_dependent())
+            });
+            let value = if pending {
+                analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
+                    reason: "ownership macro route proof unavailable",
+                    cause: Some(crate::analyzer::read_ledger::DerivationExecutionCause::Provider),
+                });
+                ExecutableRuleOutcome::Pending
+            } else if answers
+                .iter()
+                .all(|answer| matches!(answer.decision, CandidateMacroDecision::Admitted { .. }))
+            {
+                ExecutableRuleOutcome::Realized(())
+            } else {
+                let decisions = candidates
+                    .iter()
+                    .zip(&answers)
+                    .map(|(candidate, answer)| (candidate.anchor, &answer.decision))
+                    .collect::<Vec<_>>();
+                analyzer.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
+                    ownership_lexical_guard_refusal_detail(&decisions).into(),
+                ));
+                ExecutableRuleOutcome::Opaque
+            };
+            Ok(SemanticOutcome::Complete {
+                value,
+                work: SemanticWork::default(),
+            })
+        })
+        .map(|outcome| outcome.map(|admitted| admitted.is_some()))
+}
+
+/// Certify actual standard-call candidates through the same query-local proof
+/// session used by demanded primitive heads. Spelling alone certifies nothing.
+#[allow(clippy::too_many_arguments)]
+fn prove_ownership_standard_roots<'a, 'tree>(
+    workspace: &'a crate::analyzer::workspace::WorkspaceAnalyzer,
+    file: &ProjectFile,
+    inputs: RustProcedureInputs<'_, 'tree>,
+    guards: &[(CallSiteId, CandidateAnchor, Node<'tree>)],
+    write_candidates: &[Node<'tree>],
+    resolver: &mut Option<Option<super::std_types::RustTypeProof<'a>>>,
+    context: &mut crate::analyzer::semantic::service::ExecutableRuleContext<'_>,
+    request: &mut SemanticRequest<'_>,
+) -> Result<
+    SemanticOutcome<Vec<brokk_bifrost_rust::ownership::RustStandardRoot>>,
+    SemanticProviderError,
+> {
+    use crate::analyzer::semantic::service::ExecutableRuleOutcome;
+    use brokk_bifrost_rust::ownership::RustStandardRoot;
+    let root_demands = inputs.ownership.with_lexical_no_items_guards(
+        &guards.iter().map(|(_, _, node)| *node).collect::<Vec<_>>(),
+        &[],
+        || {
+            [RustStandardRoot::Std, RustStandardRoot::Core]
+                .into_iter()
+                .filter(|root| {
+                    write_candidates.iter().any(|path| {
+                        ["write", "write_unaligned"].iter().any(|member| {
+                            inputs
+                                .ownership
+                                .resolves_standard_path(*path, &[root.name(), "ptr", member])
+                        })
+                    })
+                })
+                .collect::<Vec<_>>()
+        },
+    );
+    let mut roots = Vec::new();
+    for root in root_demands {
+        let outcome = context.capture(request, |analyzer, request| {
+            let resolver = resolver.get_or_insert_with(|| {
+                super::std_types::RustTypeProof::new(workspace.analyzer())
+                    .map(|proof| proof.with_cancellation(request.cancellation))
+            });
+            let Some(resolver) = resolver.as_ref() else {
+                super::std_types::unavailable_proof_input("standard root proof unavailable");
+                return Ok(SemanticOutcome::Complete {
+                    value: ExecutableRuleOutcome::Pending,
+                    work: SemanticWork::default(),
+                });
+            };
+            let (answer, receipt) = resolver.standard_root(file, root);
+            let cancelled = receipt.incomplete_reasons().iter().any(|reason| {
+                reason.execution_cause()
+                    == Some(crate::analyzer::read_ledger::DerivationExecutionCause::Cancelled)
+            });
+            let pending = receipt.incomplete_reasons().iter().any(|reason| {
+                reason.execution_cause()
+                    == Some(crate::analyzer::read_ledger::DerivationExecutionCause::Provider)
+            });
+            receipt.replay(analyzer);
+            if cancelled {
+                return Ok(SemanticOutcome::Cancelled {
+                    partial: None,
+                    work: SemanticWork::default(),
+                });
+            }
+            let value = match answer {
+                Some(root) => ExecutableRuleOutcome::Realized(root),
+                None if pending => ExecutableRuleOutcome::Pending,
+                None => ExecutableRuleOutcome::Opaque,
+            };
+            Ok(SemanticOutcome::Complete {
+                value,
+                work: SemanticWork::default(),
+            })
+        })?;
+        match outcome {
+            SemanticOutcome::Complete {
+                value: Some(root), ..
+            } => roots.push(root),
+            SemanticOutcome::Complete { value: None, .. } => {}
+            other => {
+                return Ok(other.map(|_| unreachable!("stopped root proof has no certificate")));
+            }
+        }
+    }
+    Ok(SemanticOutcome::Complete {
+        value: roots,
+        work: SemanticWork::default(),
+    })
 }
 
 /// Reconstruct one requested body from the caller's held source, replaying
 /// native batch work in order. The caller freezes and admits the returned parts.
+#[allow(clippy::too_many_arguments)]
 fn reconstruct_rust_target_parts<'tree>(
+    workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
+    context: &mut crate::analyzer::semantic::service::ExecutableRuleContext<'_>,
     base: &crate::analyzer::semantic::ProcedureHandle,
+    admitted: &crate::analyzer::semantic::service::SelectedProcedureHandle,
     shared: &crate::analyzer::semantic::service::OwnershipFileBase,
     file: &ProjectFile,
     prepared: &'tree PreparedSyntaxTree,
     guards: &[(CallSiteId, CandidateAnchor, Node<'tree>)],
+    write_candidates: Option<&[Node<'tree>]>,
     request: &mut SemanticRequest<'_>,
     memory_owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
 ) -> Result<SemanticOutcome<Option<ProcedureSemanticsParts>>, SemanticProviderError> {
     let started = std::time::Instant::now();
-    let outcome = with_rust_file_inputs(
-        file,
-        prepared,
-        request.budget,
-        request.cancellation,
-        memory_owner,
-        |prepared, inputs, specs, initial_work, budget, cancellation| {
-            brokk_bifrost_core::profiling::note_with(|| {
-                format!(
-                    "rust.ownership.prepass micros={} target={}",
-                    started.elapsed().as_micros(),
-                    base.id()
+    let reconstruction_budget = request.budget.clone();
+    let cancellation = request.cancellation;
+    let guard_anchors = guards
+        .iter()
+        .map(|(call, anchor, node)| (*call, *anchor, RustSyntaxRange::of(*node)))
+        .collect::<Vec<_>>();
+    let write_candidate_anchors = write_candidates.map(|nodes| {
+        nodes
+            .iter()
+            .map(|node| RustSyntaxRange::of(*node))
+            .collect::<Vec<_>>()
+    });
+    let retained = shared
+        .prepared_inputs
+        .as_deref()
+        .and_then(|inputs| inputs.downcast_ref::<ownership_inputs::RetainedRustFileInputs>())
+        .filter(|inputs| inputs.can_replay(prepared, shared.prepass_work, &reconstruction_budget));
+    let outcome = if let Some(retained) = retained {
+        retained.with_borrowed_inputs(memory_owner, |prepared, inputs, specs| {
+            reconstruct_rust_target_parts_with_inputs(
+                workspace,
+                context,
+                base,
+                admitted,
+                shared,
+                file,
+                prepared,
+                inputs,
+                specs,
+                shared.prepass_work,
+                &guard_anchors,
+                write_candidate_anchors.as_deref(),
+                &reconstruction_budget,
+                cancellation,
+                request,
+                started,
+            )
+        })?
+    } else {
+        with_rust_file_inputs(
+            file,
+            prepared,
+            &reconstruction_budget,
+            cancellation,
+            memory_owner,
+            |prepared, inputs, specs, initial_work, budget, cancellation| {
+                reconstruct_rust_target_parts_with_inputs(
+                    workspace,
+                    context,
+                    base,
+                    admitted,
+                    shared,
+                    file,
+                    prepared,
+                    inputs,
+                    ownership_inputs::RustFileSpecs::Cold(specs),
+                    initial_work,
+                    &guard_anchors,
+                    write_candidate_anchors.as_deref(),
+                    budget,
+                    cancellation,
+                    request,
+                    started,
                 )
-            });
-            let mut observed = initial_work;
-            let mut traversal = SemanticWork::default();
-            let mut target = None;
-            for spec in specs {
-                if cancellation.is_cancelled() {
-                    return Ok(SemanticOutcome::Cancelled {
-                        partial: None,
-                        work: observed,
-                    });
-                }
-                let mut stage = budget.clone();
-                if let Err(exceeded) = stage.admit(observed.saturating_sub(traversal)) {
-                    return Ok(SemanticOutcome::ExceededBudget {
-                        partial: None,
-                        exceeded,
-                        work: observed,
-                    });
-                }
-                stage.charge_work(traversal);
-                let index = spec.id.index();
-                let native = if shared.native_peaks[index].replayable
-                    && stage.replay_product_fits(crate::analyzer::semantic::SemanticBudgetReplay {
-                        resident_peak: shared.native_peaks[index].required,
-                        ..Default::default()
-                    }) {
-                    Ok(shared.native_work[index])
-                } else {
-                    // A rejected receipt replays no speculative refusal. Only
-                    // this bounded cold body establishes the exact stopped work.
-                    lower_procedure(prepared, inputs, spec, &stage, cancellation)
-                        .map(|(_, work)| work)
-                };
-                let mut body_work = match native {
-                    Ok(work) => work,
-                    Err(RustLoweringError::Cancelled(work)) => {
-                        return Ok(SemanticOutcome::Cancelled {
-                            partial: None,
-                            work: observed.conservative_add(*work),
-                        });
-                    }
-                    Err(RustLoweringError::Budget(exceeded, work)) => {
-                        let work = observed.conservative_add(*work);
-                        let exceeded = budget.check_admission(work).err().unwrap_or(exceeded);
-                        return Ok(SemanticOutcome::ExceededBudget {
-                            partial: None,
-                            exceeded,
-                            work,
-                        });
-                    }
-                    Err(RustLoweringError::Invalid(detail)) => {
-                        return Err(SemanticProviderError::internal(detail));
-                    }
-                };
-                let mut body_census = shared.native_rows[index];
-                if spec.id == base.id() {
-                    let mut alternate_budget = stage.clone();
-                    if let Err(exceeded) = alternate_budget.admit(body_census) {
-                        return Ok(SemanticOutcome::ExceededBudget {
-                            partial: None,
-                            exceeded,
-                            work: observed.conservative_add(body_work),
-                        });
-                    }
-                    let mut candidates = LoweredCandidates::default();
-                    let lowered = inputs.ownership.with_lexical_no_items_guards(
-                        &guards.iter().map(|(_, _, node)| *node).collect::<Vec<_>>(),
-                        || {
-                            lower_procedure_with_macro_pass(
-                                prepared,
-                                inputs,
-                                spec,
-                                &alternate_budget,
-                                cancellation,
-                                RustMacroPass::Alternate,
-                                &mut candidates,
-                            )
-                        },
-                    );
-                    match lowered {
-                        Ok((parts, mut extra)) => {
-                            extra.procedures = 0;
-                            extra.nested_entries =
-                                extra.nested_entries.saturating_add(guards.len());
-                            let mut census =
-                                crate::analyzer::semantic::ir::measure_procedure_work(&parts);
-                            census.procedures = 0;
-                            census.nested_entries =
-                                census.nested_entries.saturating_add(guards.len());
-                            body_work = body_work.conservative_add(extra);
-                            body_census = body_census.conservative_add(census);
-                            target = Some(parts);
-                        }
-                        Err(RustLoweringError::Cancelled(work)) => {
-                            return Ok(SemanticOutcome::Cancelled {
-                                partial: None,
-                                work: observed.conservative_add(body_work).conservative_add(*work),
-                            });
-                        }
-                        Err(RustLoweringError::Budget(exceeded, work)) => {
-                            let work = observed.conservative_add(body_work).conservative_add(*work);
-                            let exceeded = budget.check_admission(work).err().unwrap_or(exceeded);
-                            return Ok(SemanticOutcome::ExceededBudget {
-                                partial: None,
-                                exceeded,
-                                work,
-                            });
-                        }
-                        Err(RustLoweringError::Invalid(detail)) => {
-                            return Err(SemanticProviderError::internal(detail));
-                        }
-                    }
-                }
-                traversal = traversal.conservative_add(body_work.saturating_sub(body_census));
-                let candidate = observed.conservative_add(body_work);
-                if let Err(exceeded) = budget.check_admission(candidate.saturating_sub(traversal)) {
-                    return Ok(SemanticOutcome::ExceededBudget {
-                        partial: None,
-                        exceeded,
-                        work: candidate,
-                    });
-                }
-                observed = candidate;
-            }
-            Ok(SemanticOutcome::Complete {
-                value: target.expect("demanded target enumerated"),
-                work: observed,
-            })
-        },
-    )?;
+            },
+        )?
+    };
     let work = outcome.work();
     let alternate = match outcome {
         SemanticOutcome::Complete { value, .. } => value,
@@ -3621,7 +4255,10 @@ fn reconstruct_rust_target_parts<'tree>(
             return Ok(other.map(|_| unreachable!("stopped target has no alternate")));
         }
     };
-    let mut extra = crate::analyzer::semantic::ir::measure_procedure_work(&alternate);
+    let mut extra = alternate.as_ref().map_or(
+        SemanticWork::default(),
+        crate::analyzer::semantic::ir::measure_procedure_work,
+    );
     extra.procedures = 0;
     extra.nested_entries = extra.nested_entries.saturating_add(guards.len());
     let census = shared
@@ -3631,8 +4268,393 @@ fn reconstruct_rust_target_parts<'tree>(
         .fold(extra, SemanticWork::conservative_add);
     request.budget.charge_work(work.saturating_sub(census));
     Ok(SemanticOutcome::Complete {
-        value: Some(alternate),
+        value: alternate,
         work,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_rust_target_parts_with_inputs<'tree>(
+    workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
+    context: &mut crate::analyzer::semantic::service::ExecutableRuleContext<'_>,
+    base: &crate::analyzer::semantic::ProcedureHandle,
+    admitted: &crate::analyzer::semantic::service::SelectedProcedureHandle,
+    shared: &crate::analyzer::semantic::service::OwnershipFileBase,
+    file: &ProjectFile,
+    prepared: &'tree PreparedSyntaxTree,
+    inputs: RustProcedureInputs<'_, 'tree>,
+    specs: ownership_inputs::RustFileSpecs<'_, 'tree>,
+    initial_work: SemanticWork,
+    guard_anchors: &[(CallSiteId, CandidateAnchor, RustSyntaxRange)],
+    write_candidate_anchors: Option<&[RustSyntaxRange]>,
+    budget: &SemanticBudget,
+    cancellation: &CancellationToken,
+    request: &SemanticRequest<'_>,
+    started: std::time::Instant,
+) -> Result<SemanticOutcome<Option<ProcedureSemanticsParts>>, SemanticProviderError> {
+    brokk_bifrost_core::profiling::note_with(|| {
+        format!(
+            "rust.ownership.prepass micros={} target={}",
+            started.elapsed().as_micros(),
+            base.id()
+        )
+    });
+    let root = prepared.tree().root_node();
+    let guards = guard_anchors
+        .iter()
+        .map(|(call, anchor, range)| (*call, *anchor, range.resolve(root)))
+        .collect::<Vec<_>>();
+    let mut observed = initial_work;
+    let mut traversal = SemanticWork::default();
+    let mut target = None;
+    let mut target_spec_index = None;
+    for spec_index in 0..specs.len() {
+        if cancellation.is_cancelled() {
+            return Ok(SemanticOutcome::Cancelled {
+                partial: None,
+                work: observed,
+            });
+        }
+        let mut stage = budget.clone();
+        if let Err(exceeded) = stage.admit(observed.saturating_sub(traversal)) {
+            return Ok(SemanticOutcome::ExceededBudget {
+                partial: None,
+                exceeded,
+                work: observed,
+            });
+        }
+        stage.charge_work(traversal);
+        let spec_id = specs.id(spec_index);
+        if spec_id == base.id() {
+            target_spec_index = Some(spec_index);
+        }
+        let index = spec_id.index();
+        let native = if shared.native_peaks[index].replayable
+            && stage.replay_product_fits(crate::analyzer::semantic::SemanticBudgetReplay {
+                resident_peak: shared.native_peaks[index].required,
+                ..Default::default()
+            }) {
+            Ok(shared.native_work[index])
+        } else {
+            // A rejected receipt replays no speculative refusal. Only
+            // this bounded cold body establishes the exact stopped work.
+            let spec = specs.get(spec_index);
+            lower_native_reconstruction_procedure(
+                prepared,
+                inputs,
+                &spec,
+                &stage,
+                cancellation,
+                &shared.artifact,
+            )
+            .map(|(_, work)| work)
+        };
+        let body_work = match native {
+            Ok(work) => work,
+            Err(RustLoweringError::Cancelled(work)) => {
+                return Ok(SemanticOutcome::Cancelled {
+                    partial: None,
+                    work: observed.conservative_add(*work),
+                });
+            }
+            Err(RustLoweringError::Budget(exceeded, work)) => {
+                let work = observed.conservative_add(*work);
+                let exceeded = budget.check_admission(work).err().unwrap_or(exceeded);
+                return Ok(SemanticOutcome::ExceededBudget {
+                    partial: None,
+                    exceeded,
+                    work,
+                });
+            }
+            Err(RustLoweringError::Invalid(detail)) => {
+                return Err(SemanticProviderError::internal(detail));
+            }
+        };
+        let body_census = shared.native_rows[index];
+        traversal = traversal.conservative_add(body_work.saturating_sub(body_census));
+        let candidate = observed.conservative_add(body_work);
+        if let Err(exceeded) = budget.check_admission(candidate.saturating_sub(traversal)) {
+            return Ok(SemanticOutcome::ExceededBudget {
+                partial: None,
+                exceeded,
+                work: candidate,
+            });
+        }
+        observed = candidate;
+    }
+    let spec_index = target_spec_index.expect("demanded target enumerated");
+    let mut alternate_budget = budget.clone();
+    if let Err(exceeded) = alternate_budget.admit(observed.saturating_sub(traversal)) {
+        return Ok(SemanticOutcome::ExceededBudget {
+            partial: None,
+            exceeded,
+            work: observed,
+        });
+    }
+    alternate_budget.charge_work(traversal);
+    let mut target_work = SemanticWork::default();
+    let write_candidates = if let Some(anchors) = write_candidate_anchors {
+        anchors
+            .iter()
+            .map(|range| range.resolve(root))
+            .collect::<Vec<_>>()
+    } else {
+        match pointer_write_candidates_with_scope(prepared, inputs.plain_scope, base, cancellation)
+        {
+            SemanticOutcome::Complete { value, work } => {
+                target_work = target_work.conservative_add(work);
+                value
+            }
+            SemanticOutcome::Cancelled { work, .. } => {
+                return Ok(SemanticOutcome::Cancelled {
+                    partial: None,
+                    work: observed.conservative_add(work),
+                });
+            }
+            other => {
+                return Ok(other
+                    .map(|_| unreachable!("pointer write nomination only completes or cancels")));
+            }
+        }
+    };
+    let mut resolver = None;
+    let proof = prove_ownership_standard_roots(
+        workspace,
+        file,
+        inputs,
+        &guards,
+        &write_candidates,
+        &mut resolver,
+        context,
+        &mut request.staged(&mut alternate_budget),
+    )?;
+    target_work = target_work.conservative_add(proof.work());
+    let standard_roots = match proof {
+        SemanticOutcome::Complete { value, .. } => value,
+        SemanticOutcome::Cancelled { .. } => {
+            return Ok(SemanticOutcome::Cancelled {
+                partial: None,
+                work: observed.conservative_add(target_work),
+            });
+        }
+        SemanticOutcome::ExceededBudget { exceeded, .. } => {
+            return Ok(SemanticOutcome::ExceededBudget {
+                partial: None,
+                exceeded,
+                work: observed.conservative_add(target_work),
+            });
+        }
+        SemanticOutcome::Unknown { .. } => {
+            return Ok(SemanticOutcome::Unknown {
+                partial: None,
+                work: observed.conservative_add(target_work),
+            });
+        }
+        SemanticOutcome::Ambiguous { .. }
+        | SemanticOutcome::Unproven { .. }
+        | SemanticOutcome::Unsupported { .. } => {
+            unreachable!("standard-root proof returns only a certificate or an operational stop")
+        }
+    };
+    let mut target_census = SemanticWork::default();
+    if !guards.is_empty() || pointer_layout_demand(&admitted.handle) || !standard_roots.is_empty() {
+        use crate::analyzer::semantic::service::ExecutableRuleOutcome;
+        use brokk_bifrost_rust::graph_support::{RustGlobNameAbsence, RustGlobNamespace};
+        use brokk_bifrost_rust::lexical_scope::RustGlobTypeName;
+        let spec = specs.get(spec_index);
+        let mut candidates = LoweredCandidates::default();
+        let mut answers = HashMap::<RustGlobTypeName, bool>::default();
+        let mut proof_budget = alternate_budget.clone();
+        let mut proof_request = request.staged(&mut proof_budget);
+        let mut prove =
+            |declaration_tree: usize, key: &RustGlobTypeName| -> Result<bool, RustLoweringError> {
+                if declaration_tree != prepared.tree().root_node().id() {
+                    // Fragment-local globs have no selected publication in
+                    // the primary file. Preserve OpenGlobInventory.
+                    return Ok(false);
+                }
+                if let Some(&answer) = answers.get(key) {
+                    return Ok(answer);
+                }
+                let outcome = context
+                    .capture(&mut proof_request, |analyzer, request| {
+                        let resolver = resolver.get_or_insert_with(|| {
+                            super::std_types::RustTypeProof::new(workspace.analyzer())
+                                .map(|proof| proof.with_cancellation(request.cancellation))
+                        });
+                        let Some(resolver) = resolver.as_ref() else {
+                            super::std_types::unavailable_proof_input(
+                                "primitive glob export proof unavailable",
+                            );
+                            return Ok(SemanticOutcome::Complete {
+                                value: ExecutableRuleOutcome::Pending,
+                                work: SemanticWork::default(),
+                            });
+                        };
+                        let proof = resolver.glob_name_absence(
+                            file,
+                            key.declaration_start_byte,
+                            &key.path,
+                            RustGlobNamespace::Type,
+                            &key.name,
+                        );
+                        let cancelled = proof.receipt.incomplete_reasons().iter().any(|reason| {
+                            reason.execution_cause()
+                            == Some(
+                                crate::analyzer::read_ledger::DerivationExecutionCause::Cancelled,
+                            )
+                        });
+                        let pending = proof.receipt.incomplete_reasons().iter().any(|reason| {
+                            reason.execution_cause()
+                            == Some(
+                                crate::analyzer::read_ledger::DerivationExecutionCause::Provider,
+                            )
+                        });
+                        proof.receipt.replay(analyzer);
+                        if cancelled {
+                            return Ok(SemanticOutcome::Cancelled {
+                                partial: None,
+                                work: SemanticWork::default(),
+                            });
+                        }
+                        let value = if pending {
+                            ExecutableRuleOutcome::Pending
+                        } else {
+                            match proof.answer {
+                                RustGlobNameAbsence::ClosedAbsent => {
+                                    ExecutableRuleOutcome::Realized(())
+                                }
+                                RustGlobNameAbsence::Present
+                                | RustGlobNameAbsence::ExternalGlobInventoryUnavailable => {
+                                    ExecutableRuleOutcome::Opaque
+                                }
+                                RustGlobNameAbsence::Incomplete => {
+                                    super::std_types::unavailable_proof_input(
+                                        "primitive glob export proof unavailable",
+                                    );
+                                    ExecutableRuleOutcome::Pending
+                                }
+                            }
+                        };
+                        Ok(SemanticOutcome::Complete {
+                            value,
+                            work: SemanticWork::default(),
+                        })
+                    })
+                    .map_err(|error| RustLoweringError::Invalid(error.to_string()))?;
+                let answer = match outcome {
+                    SemanticOutcome::Complete { value, .. } => value.is_some(),
+                    SemanticOutcome::Cancelled { work, .. } => {
+                        return Err(RustLoweringError::Cancelled(Box::new(work)));
+                    }
+                    SemanticOutcome::ExceededBudget { exceeded, work, .. } => {
+                        return Err(RustLoweringError::Budget(exceeded, Box::new(work)));
+                    }
+                    SemanticOutcome::Unknown { .. } => false,
+                    _ => unreachable!("optional glob proof returns a decision or operational stop"),
+                };
+                answers.insert(key.clone(), answer);
+                Ok(answer)
+            };
+        let oracle = std::cell::RefCell::new(&mut prove as &mut RustPrimitiveGlobProof<'_>);
+        let lowered = inputs.ownership.with_lexical_no_items_guards(
+            &guards.iter().map(|(_, _, node)| *node).collect::<Vec<_>>(),
+            &standard_roots,
+            || {
+                lower_procedure_with_macro_pass(
+                    prepared,
+                    inputs,
+                    &spec,
+                    &alternate_budget,
+                    cancellation,
+                    if admitted.side
+                        == crate::analyzer::semantic::service::CandidateProcedureSide::Alternate
+                        || !guards.is_empty()
+                    {
+                        RustMacroPass::Alternate
+                    } else {
+                        RustMacroPass::Base
+                    },
+                    &mut candidates,
+                    Some(&oracle),
+                )
+            },
+        );
+        let realized_glob = answers.values().any(|answer| *answer);
+        match lowered {
+            Ok((parts, extra))
+                if admitted.side
+                    != crate::analyzer::semantic::service::CandidateProcedureSide::Alternate
+                    && !guards.is_empty()
+                    && candidates
+                        .calls
+                        .iter()
+                        .map(|call| {
+                            CandidateAnchor::of_call(&parts, *call)
+                                .expect("an alternate candidate call has a source")
+                        })
+                        .chain(candidates.intrinsics.iter().copied())
+                        .any(|anchor| !guards.iter().any(|(_, guard, _)| *guard == anchor)) =>
+            {
+                // The guard proofs admit only the guards' own identities. The
+                // alternate pass realizes every syntactic candidate, so any other
+                // realization was never proved and the body cannot be selected.
+                return Ok(SemanticOutcome::Unknown {
+                    partial: None,
+                    work: observed
+                        .conservative_add(target_work)
+                        .conservative_add(extra),
+                });
+            }
+            Ok((parts, mut extra)) => {
+                extra.procedures = 0;
+                extra.nested_entries = extra.nested_entries.saturating_add(guards.len());
+                let mut census = crate::analyzer::semantic::ir::measure_procedure_work(&parts);
+                census.procedures = 0;
+                census.nested_entries = census.nested_entries.saturating_add(guards.len());
+                target_work = target_work.conservative_add(extra);
+                target_census = target_census.conservative_add(census);
+                if !guards.is_empty() || realized_glob || !standard_roots.is_empty() {
+                    target = Some(parts);
+                }
+            }
+            Err(RustLoweringError::Cancelled(work)) => {
+                return Ok(SemanticOutcome::Cancelled {
+                    partial: None,
+                    work: observed
+                        .conservative_add(target_work)
+                        .conservative_add(*work),
+                });
+            }
+            Err(RustLoweringError::Budget(exceeded, work)) => {
+                let work = observed
+                    .conservative_add(target_work)
+                    .conservative_add(*work);
+                let exceeded = budget.check_admission(work).err().unwrap_or(exceeded);
+                return Ok(SemanticOutcome::ExceededBudget {
+                    partial: None,
+                    exceeded,
+                    work,
+                });
+            }
+            Err(RustLoweringError::Invalid(detail)) => {
+                return Err(SemanticProviderError::internal(detail));
+            }
+        }
+    }
+    traversal = traversal.conservative_add(target_work.saturating_sub(target_census));
+    let candidate = observed.conservative_add(target_work);
+    if let Err(exceeded) = budget.check_admission(candidate.saturating_sub(traversal)) {
+        return Ok(SemanticOutcome::ExceededBudget {
+            partial: None,
+            exceeded,
+            work: candidate,
+        });
+    }
+    observed = candidate;
+    Ok(SemanticOutcome::Complete {
+        value: target,
+        work: observed,
     })
 }
 
@@ -3665,27 +4687,10 @@ pub(super) fn admit_ownership_procedure(
         workspace.analyzer().project().root().to_path_buf(),
         key.path().as_path(),
     );
-    let scope = AnalyzerQueryScope::new(rust);
-    let Some(prepared) = rust.inner.prepared_syntax(scope.token(), &file) else {
-        workspace
-            .analyzer()
-            .record_query_incomplete(QueryReadIncomplete::StructureUnavailable(file));
-        return Ok(SemanticOutcome::Unknown {
-            partial: None,
-            work: SemanticWork::default(),
-        });
+    let prepared = match ownership_prepared_syntax(workspace, rust, base, &file, request) {
+        SemanticOutcome::Complete { value, .. } => value,
+        stopped => return Ok(stopped.map(|_| unreachable!("stopped syntax has no admission"))),
     };
-    if prepared.source_sha256() != *key.revision().content().as_bytes() {
-        workspace.analyzer().record_query_incomplete(
-            QueryReadIncomplete::SemanticEvidenceUnavailable(
-                "ownership syntax differs from base artifact".into(),
-            ),
-        );
-        return Ok(SemanticOutcome::Unknown {
-            partial: None,
-            work: SemanticWork::default(),
-        });
-    }
     let calls = base.semantics().call_sites().iter().filter_map(|call| {
         base.semantics().source_mapping(call.source).map(|mapping| {
             (
@@ -3746,6 +4751,7 @@ pub(super) fn admit_ownership_procedure(
             }
         })
         .collect::<Vec<_>>();
+    let scope = AnalyzerQueryScope::new(rust);
     let answers = super::candidate_macro_admission::admit_procedure_candidates(
         CandidateMacroAdmissionRequest {
             analyzer: workspace.analyzer(),
@@ -3843,27 +4849,10 @@ fn legacy_ownership_procedure_interpretation(
         workspace.analyzer().project().root().to_path_buf(),
         key.path().as_path(),
     );
-    let scope = AnalyzerQueryScope::new(rust);
-    let Some(prepared) = rust.inner.prepared_syntax(scope.token(), &file) else {
-        workspace
-            .analyzer()
-            .record_query_incomplete(QueryReadIncomplete::StructureUnavailable(file));
-        return Ok(SemanticOutcome::Unknown {
-            partial: None,
-            work: SemanticWork::default(),
-        });
+    let prepared = match ownership_prepared_syntax(workspace, rust, base, &file, request) {
+        SemanticOutcome::Complete { value, .. } => value,
+        stopped => return Ok(stopped.map(|_| unreachable!("stopped syntax has no admission"))),
     };
-    if prepared.source_sha256() != *key.revision().content().as_bytes() {
-        workspace.analyzer().record_query_incomplete(
-            QueryReadIncomplete::SemanticEvidenceUnavailable(
-                "ownership syntax differs from base artifact".into(),
-            ),
-        );
-        return Ok(SemanticOutcome::Unknown {
-            partial: None,
-            work: SemanticWork::default(),
-        });
-    }
     let calls = base.semantics().call_sites().iter().filter_map(|call| {
         base.semantics().source_mapping(call.source).map(|mapping| {
             (
@@ -3895,18 +4884,158 @@ fn legacy_ownership_procedure_interpretation(
             work: SemanticWork::default(),
         });
     }
-    let outcome = lower_rust_file(
+    let guard_anchors = guards
+        .iter()
+        .map(|(call, anchor, node)| (*call, *anchor, RustSyntaxRange::of(*node)))
+        .collect::<Vec<_>>();
+    let outcome = with_rust_file_inputs(
         &file,
         &prepared,
         request.budget,
         request.cancellation,
         rust.inner.analyzer_store().retention_budget(),
-        |prepared, inputs, spec, budget, cancellation| {
-            if spec.id == base.id() {
-                lower_lexical_procedure(prepared, inputs, spec, budget, cancellation)
-            } else {
-                lower_procedure(prepared, inputs, spec, budget, cancellation)
+        |prepared, inputs, specs, initial_work, budget, cancellation| {
+            let native = lower_procedure_batch(
+                specs,
+                initial_work,
+                budget,
+                cancellation,
+                |spec, budget, cancellation| {
+                    lower_native_reconstruction_procedure(
+                        prepared,
+                        inputs,
+                        spec,
+                        budget,
+                        cancellation,
+                        base.artifact(),
+                    )
+                },
+            )?;
+            let mut observed = native.work();
+            let mut parts = match native {
+                SemanticOutcome::Complete { value, .. } => value,
+                other => return Ok(other),
+            };
+            let native_census = parts.iter().fold(SemanticWork::default(), |work, part| {
+                work.conservative_add(crate::analyzer::semantic::ir::measure_procedure_work(part))
+            });
+            let mut traversal = observed.saturating_sub(native_census);
+            let mut alternate_budget = budget.clone();
+            if let Err(exceeded) = alternate_budget.admit(native_census) {
+                return Ok(SemanticOutcome::ExceededBudget {
+                    partial: None,
+                    exceeded,
+                    work: observed,
+                });
             }
+            alternate_budget.charge_work(traversal);
+            let mut target_work = match pointer_write_candidates_with_scope(
+                prepared,
+                inputs.plain_scope,
+                base,
+                cancellation,
+            ) {
+                SemanticOutcome::Complete { work, .. } => work,
+                SemanticOutcome::Cancelled { work, .. } => {
+                    return Ok(SemanticOutcome::Cancelled {
+                        partial: None,
+                        work: observed.conservative_add(work),
+                    });
+                }
+                other => {
+                    return Ok(other.map(|_| {
+                        unreachable!("pointer write nomination only completes or cancels")
+                    }));
+                }
+            };
+            let root = prepared.tree().root_node();
+            let resolved_guards = guard_anchors
+                .iter()
+                .map(|(call, anchor, range)| (*call, *anchor, range.resolve(root)))
+                .collect::<Vec<_>>();
+            let spec = specs
+                .iter()
+                .find(|spec| spec.id == base.id())
+                .expect("demanded target enumerated");
+            let mut alternate_candidates = LoweredCandidates::default();
+            let lowered = inputs.ownership.with_lexical_no_items_guards(
+                &resolved_guards
+                    .iter()
+                    .map(|(_, _, node)| *node)
+                    .collect::<Vec<_>>(),
+                &[],
+                || {
+                    lower_procedure_with_macro_pass(
+                        prepared,
+                        inputs,
+                        spec,
+                        &alternate_budget,
+                        cancellation,
+                        RustMacroPass::Alternate,
+                        &mut alternate_candidates,
+                        None,
+                    )
+                },
+            );
+            let (alternate, mut extra) = match lowered {
+                Ok(result) => result,
+                Err(RustLoweringError::Cancelled(work)) => {
+                    return Ok(SemanticOutcome::Cancelled {
+                        partial: None,
+                        work: observed
+                            .conservative_add(target_work)
+                            .conservative_add(*work),
+                    });
+                }
+                Err(RustLoweringError::Budget(exceeded, work)) => {
+                    let work = observed
+                        .conservative_add(target_work)
+                        .conservative_add(*work);
+                    let exceeded = budget.check_admission(work).err().unwrap_or(exceeded);
+                    return Ok(SemanticOutcome::ExceededBudget {
+                        partial: None,
+                        exceeded,
+                        work,
+                    });
+                }
+                Err(RustLoweringError::Invalid(detail)) => {
+                    return Err(SemanticProviderError::internal(detail));
+                }
+            };
+            extra.procedures = 0;
+            extra.nested_entries = extra.nested_entries.saturating_add(resolved_guards.len());
+            let mut extra_census =
+                crate::analyzer::semantic::ir::measure_procedure_work(&alternate);
+            extra_census.procedures = 0;
+            extra_census.nested_entries = extra_census
+                .nested_entries
+                .saturating_add(resolved_guards.len());
+            target_work = target_work.conservative_add(extra);
+            traversal = traversal.conservative_add(target_work.saturating_sub(extra_census));
+            let candidate = observed.conservative_add(target_work);
+            if let Err(exceeded) = budget.check_admission(candidate.saturating_sub(traversal)) {
+                return Ok(SemanticOutcome::ExceededBudget {
+                    partial: None,
+                    exceeded,
+                    work: candidate,
+                });
+            }
+            observed = candidate;
+            let mut records = resolved_guards
+                .iter()
+                .map(|(call, anchor, _)| CandidateRecord {
+                    anchor: *anchor,
+                    base_call: *call,
+                    realization: CandidateRealization::LexicalNoItemsIntroduced,
+                })
+                .collect::<Vec<_>>();
+            records.sort_unstable_by_key(|record| (record.base_call, record.anchor));
+            parts[base.id().index()]
+                .attach_candidate_macro_alternate(alternate, records.into_boxed_slice());
+            Ok(SemanticOutcome::Complete {
+                value: parts,
+                work: observed,
+            })
         },
     )?;
     let work = outcome.work();
@@ -3978,6 +5107,7 @@ fn legacy_ownership_procedure_interpretation(
             }
         })
         .collect::<Vec<_>>();
+    let scope = AnalyzerQueryScope::new(rust);
     let answers = super::candidate_macro_admission::admit_procedure_candidates(
         CandidateMacroAdmissionRequest {
             analyzer: workspace.analyzer(),
@@ -4091,14 +5221,31 @@ struct ProcedureSpec<'tree, C = &'tree tree_sitter::Tree> {
 struct RustCaptureSpec<'tree> {
     name: Box<str>,
     declaration_start: usize,
-    reference: Node<'tree>,
+    reference: RootedNode<'tree>,
     mode: CaptureMode,
 }
 
 #[derive(Clone)]
-struct RustNestedProcedureTarget<'tree> {
+struct RustCaptureBinding {
+    name: Box<str>,
+    declaration_start: usize,
+    mode: CaptureMode,
+}
+
+impl From<&RustCaptureSpec<'_>> for RustCaptureBinding {
+    fn from(capture: &RustCaptureSpec<'_>) -> Self {
+        Self {
+            name: capture.name.clone(),
+            declaration_start: capture.declaration_start,
+            mode: capture.mode.clone(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RustNestedProcedureTarget {
     id: ProcedureId,
-    captures: Box<[RustCaptureSpec<'tree>]>,
+    captures: Box<[RustCaptureBinding]>,
     capture_unresolved: bool,
 }
 
@@ -4425,7 +5572,10 @@ fn populate_rust_capture_specs<'tree>(
             continue;
         }
         let free_variables = rust_callable_free_variables(
-            child.callable,
+            RootedNode {
+                item: child.callable,
+                context: child.owner,
+            },
             child.body,
             prepared,
             Some(forest),
@@ -4461,7 +5611,10 @@ fn populate_rust_capture_specs<'tree>(
             pending.push((
                 variable.name,
                 variable.declaration_start,
-                variable.reference,
+                RootedNode {
+                    item: variable.reference,
+                    context: variable.reference_owner,
+                },
                 owner,
             ));
         }
@@ -4491,7 +5644,7 @@ fn populate_rust_capture_specs<'tree>(
                 if !is_rust_closure_callable(target.callable) {
                     break;
                 }
-                let mode = rust_capture_mode(target.callable, reference);
+                let mode = rust_capture_mode(target.callable, reference.item);
                 let capture = RustCaptureSpec {
                     name: name.clone(),
                     declaration_start,
@@ -4871,9 +6024,17 @@ enum RustAssignmentTarget {
     Unsupported,
 }
 
+type RustPrimitiveGlobProof<'a> = dyn FnMut(
+        usize,
+        &brokk_bifrost_rust::lexical_scope::RustGlobTypeName,
+    ) -> Result<bool, RustLoweringError>
+    + 'a;
+
 struct LoweringContext<'tree, 'targets> {
     macro_pass: RustMacroPass,
     candidate_sites: &'targets mut LoweredCandidates,
+    primitive_glob_proof:
+        Option<&'targets std::cell::RefCell<&'targets mut RustPrimitiveGlobProof<'targets>>>,
     source_root: Node<'tree>,
     current_tree: &'tree tree_sitter::Tree,
     memory_owner: &'targets brokk_bifrost_core::retention_budget::RetentionBudget,
@@ -4896,7 +6057,7 @@ struct LoweringContext<'tree, 'targets> {
     /// leaves unresolved. They keep a closure capture's source available, but
     /// prove no guarded tuple-struct projection binder.
     tentative_bindings: HashSet<ValueId>,
-    procedure_targets: &'targets HashMap<usize, RustNestedProcedureTarget<'tree>>,
+    procedure_targets: &'targets HashMap<usize, RustNestedProcedureTarget>,
     /// Exact declared or structurally inferred type evidence for bindings.
     value_types: HashMap<ValueId, RustValueType<'tree>>,
     /// Primitive scalar types that make comparison and Boolean truth tests
@@ -4916,6 +6077,14 @@ struct LoweringContext<'tree, 'targets> {
     exceptional_exit: ProgramPointId,
     cleanup_gap_exit_points: HashSet<(ProgramPointId, SemanticGapSubject)>,
     addressed_stack_places: HashSet<SemanticPlace>,
+    raw_address_operands: HashSet<usize>,
+    /// Operand roots of every `matches!` invocation, recorded in both passes. The
+    /// alternate lowers `matches!` as an intrinsic and admission cannot descend
+    /// through one, so no address macro nested in these operands is a candidate.
+    intrinsic_operand_roots: HashSet<usize>,
+    /// Assignment counts by target name, per declaring block, for the
+    /// reference-conversion expected-type check.
+    block_assignment_counts: HashMap<usize, HashMap<&'tree str, usize>>,
     deferred_binding_regions: HashMap<ValueId, CleanupRegionId>,
     addressed_field_places: HashMap<(SemanticPlace, SemanticLocator), MemoryLocationId>,
     inferred_types: std::cell::RefCell<Vec<RustValueType<'tree>>>,
@@ -4926,8 +6095,8 @@ struct LoweringContext<'tree, 'targets> {
     definitely_primitive: HashSet<ValueId>,
     footprint_capture_refused: bool,
     /// What this file states about its own functions, structs, and destructors.
-    facts: &'targets RustFileFacts<'tree>,
-    ownership: &'targets RustOwnershipIndex<'tree, 'tree>,
+    facts: &'targets RustFileFacts,
+    ownership: &'targets RustOwnershipIndex<'tree, 'targets>,
     exported_macro_definitions: &'targets ExportedMacroDefinitions<'tree>,
     structural_node_index: Option<&'targets StructuralNodeIndex>,
     /// The struct or array shape each value provably holds, which is what lets
@@ -5194,6 +6363,26 @@ impl RustValueShape {
         }
         shape
     }
+
+    fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        let mut bytes = 0usize;
+        let mut current = self;
+        loop {
+            match current {
+                Self::Reference(inner) => {
+                    bytes = bytes.saturating_add(allocation_size(std::mem::size_of::<Self>()));
+                    current = inner;
+                }
+                Self::Struct(name) => {
+                    bytes = bytes.saturating_add(allocation_size(name.len()));
+                    break;
+                }
+                Self::Tuple(_) | Self::Array { .. } => break,
+            }
+        }
+        bytes
+    }
 }
 
 /// A container whose indexing is std's or the language's own, so a non-literal
@@ -5245,11 +6434,43 @@ enum RustLiteralScalarKind {
 enum RustPointerPointee<'tree> {
     Type(Node<'tree>),
     Byte,
+    /// A proven raw pointer whose pointee has no exact declared layout.
+    Unknown,
+}
+
+/// Byte sizes whose value has no target-layout input. Callers must prove the
+/// source binding first; pointer-width and nominal types have no entry here.
+const RUST_SIZED_PRIMITIVE_LAYOUTS: &[(&str, u128)] = &[
+    ("i8", 1),
+    ("u8", 1),
+    ("bool", 1),
+    ("i16", 2),
+    ("u16", 2),
+    ("i32", 4),
+    ("u32", 4),
+    ("f32", 4),
+    ("char", 4),
+    ("i64", 8),
+    ("u64", 8),
+    ("f64", 8),
+    ("i128", 16),
+    ("u128", 16),
+    ("f128", 16),
+];
+
+fn rust_sized_primitive_bytes(name: &str) -> Option<u128> {
+    RUST_SIZED_PRIMITIVE_LAYOUTS
+        .iter()
+        .find_map(|&(candidate, bytes)| (candidate == name).then_some(bytes))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PendingPointerFactTransfer {
     projected: bool,
+    /// The target is the address of the source's pointee (`addr_of!(*b)`,
+    /// `&raw const *b`, `&*b`): it aliases what the source points to but owns
+    /// nothing, so ownership facts arrive as a plain alias.
+    address_only: bool,
     target: ValueId,
     point: ProgramPointId,
     metadata: PointMetadata,
@@ -5301,11 +6522,12 @@ struct RustTupleLetProof<'tree> {
 struct RustProcedureInputs<'inputs, 'tree> {
     memory_owner: &'inputs brokk_bifrost_core::retention_budget::RetentionBudget,
     plain_scope: &'inputs RustPlainScope<'tree>,
-    facts: &'inputs RustFileFacts<'tree>,
-    ownership: &'inputs RustOwnershipIndex<'tree, 'tree>,
+    facts: &'inputs RustFileFacts,
+    ownership: &'inputs RustOwnershipIndex<'tree, 'inputs>,
     exported_macro_definitions: &'inputs ExportedMacroDefinitions<'tree>,
-    procedure_targets: &'inputs HashMap<usize, RustNestedProcedureTarget<'tree>>,
+    procedure_targets: &'inputs HashMap<usize, RustNestedProcedureTarget>,
     structural_node_index: Option<&'inputs StructuralNodeIndex>,
+    structural_identity_stop: Option<SemanticBudgetExceeded>,
     operand_children: &'inputs HashMap<usize, Vec<RootedNode<'tree>>>,
     operand_nodes: &'inputs HashMap<(usize, usize), RootedNode<'tree>>,
 }
@@ -5326,6 +6548,7 @@ fn lower_procedure<'tree>(
         cancellation,
         RustMacroPass::Base,
         &mut candidates,
+        None,
     )?;
     if !candidates.calls.is_empty() {
         let mut alternate_candidates = LoweredCandidates::default();
@@ -5341,6 +6564,7 @@ fn lower_procedure<'tree>(
             cancellation,
             RustMacroPass::Alternate,
             &mut alternate_candidates,
+            None,
         )
         .map_err(|error| match error {
             RustLoweringError::Cancelled(alternate_work) => {
@@ -5467,12 +6691,10 @@ fn ownership_lexical_guard_refusal_detail(
     )
 }
 
+#[cfg(test)]
 struct LexicalProcedureAccounting {
     parts: ProcedureSemanticsParts,
     work: SemanticWork,
-    native_work: SemanticWork,
-    native_rows: SemanticWork,
-    native_peak: crate::analyzer::semantic::SemanticAdmissionPeak,
 }
 
 #[cfg(test)]
@@ -5487,6 +6709,7 @@ fn lower_lexical_procedure<'tree>(
         .map(|built| (built.parts, built.work))
 }
 
+#[cfg(test)]
 fn lower_lexical_procedure_accounted<'tree>(
     prepared: &'tree PreparedSyntaxTree,
     inputs: RustProcedureInputs<'_, 'tree>,
@@ -5495,7 +6718,7 @@ fn lower_lexical_procedure_accounted<'tree>(
     cancellation: &CancellationToken,
 ) -> Result<LexicalProcedureAccounting, RustLoweringError> {
     let mut candidates = LoweredCandidates::default();
-    let (native, native_peak) = budget.with_admission_peak(|budget| {
+    let (native, _native_peak) = budget.with_admission_peak(|budget| {
         lower_procedure_with_macro_pass(
             prepared,
             inputs,
@@ -5504,11 +6727,10 @@ fn lower_lexical_procedure_accounted<'tree>(
             cancellation,
             RustMacroPass::Base,
             &mut candidates,
+            None,
         )
     });
     let (mut base, mut work) = native?;
-    let native_work = work;
-    let native_rows = crate::analyzer::semantic::ir::measure_procedure_work(&base);
     // Keep executable candidates independent of the new ownership proof.
     let lexical_guards = if candidates.calls.is_empty() {
         lexical_guard_calls(
@@ -5535,6 +6757,7 @@ fn lower_lexical_procedure_accounted<'tree>(
                     .iter()
                     .map(|(_, _, node)| *node)
                     .collect::<Vec<_>>(),
+                &[],
                 || {
                     lower_procedure_with_macro_pass(
                         prepared,
@@ -5544,6 +6767,7 @@ fn lower_lexical_procedure_accounted<'tree>(
                         cancellation,
                         RustMacroPass::Alternate,
                         &mut alternate_candidates,
+                        None,
                     )
                 },
             )
@@ -5581,23 +6805,21 @@ fn lower_lexical_procedure_accounted<'tree>(
             work = work.conservative_add(alternate_work);
         }
     }
-    Ok(LexicalProcedureAccounting {
-        parts: base,
-        work,
-        native_work,
-        native_rows,
-        native_peak,
-    })
+    Ok(LexicalProcedureAccounting { parts: base, work })
 }
 
-fn lower_procedure_with_macro_pass<'tree>(
+#[allow(clippy::too_many_arguments)]
+fn lower_procedure_with_macro_pass<'tree, 'targets>(
     prepared: &'tree PreparedSyntaxTree,
-    inputs: RustProcedureInputs<'_, 'tree>,
+    inputs: RustProcedureInputs<'targets, 'tree>,
     spec: &ProcedureSpec<'tree>,
-    budget: &SemanticBudget,
-    cancellation: &CancellationToken,
+    budget: &'targets SemanticBudget,
+    cancellation: &'targets CancellationToken,
     macro_pass: RustMacroPass,
-    candidate_sites: &mut LoweredCandidates,
+    candidate_sites: &'targets mut LoweredCandidates,
+    primitive_glob_proof: Option<
+        &'targets std::cell::RefCell<&'targets mut RustPrimitiveGlobProof<'targets>>,
+    >,
 ) -> Result<(ProcedureSemanticsParts, SemanticWork), RustLoweringError> {
     let RustProcedureInputs {
         memory_owner: _,
@@ -5607,6 +6829,7 @@ fn lower_procedure_with_macro_pass<'tree>(
         exported_macro_definitions,
         procedure_targets,
         structural_node_index,
+        structural_identity_stop,
         operand_nodes,
         operand_children,
     } = inputs;
@@ -5646,6 +6869,7 @@ fn lower_procedure_with_macro_pass<'tree>(
     let mut context = LoweringContext {
         macro_pass,
         candidate_sites,
+        primitive_glob_proof,
         source: prepared.source(),
         source_root: prepared.tree().root_node(),
         current_tree: spec.owner,
@@ -5680,6 +6904,9 @@ fn lower_procedure_with_macro_pass<'tree>(
         exceptional_exit,
         cleanup_gap_exit_points: HashSet::default(),
         addressed_stack_places: HashSet::default(),
+        raw_address_operands: HashSet::default(),
+        intrinsic_operand_roots: HashSet::default(),
+        block_assignment_counts: HashMap::default(),
         deferred_binding_regions: HashMap::default(),
         addressed_field_places: HashMap::default(),
         inferred_types: std::cell::RefCell::default(),
@@ -5724,6 +6951,16 @@ fn lower_procedure_with_macro_pass<'tree>(
         pointer_pointees_by_value: HashMap::default(),
         pointer_fact_targets_by_source: HashMap::default(),
     };
+    if let Some(exceeded) = structural_identity_stop {
+        context.session.record_exceeded_budget_gap(
+            &mut builder,
+            entry,
+            SemanticGapSubject::Procedure,
+            SemanticCapability::ProgramPoints,
+            exceeded,
+            "the structural identity inventory did not complete",
+        )?;
+    }
     context.emit_procedure_inputs(&mut builder, entry, spec.callable)?;
     context.emit_capture_inputs(&mut builder, entry, spec)?;
     let body_scope = if !context.parameter_values.is_empty() {
@@ -6906,7 +8143,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             return Ok(());
         };
         for (index, capture) in spec.captures.iter().enumerate() {
-            let metadata = self.value_mapping(builder, capture.reference)?;
+            let metadata = self.value_mapping(builder, capture.reference.item)?;
             let value = self.session.add_value_with_metadata(
                 builder,
                 metadata,
@@ -7044,7 +8281,19 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             } else if matches!(node.kind(), "parameter" | "self_parameter") {
                 self.session.footprint_refuse_subtree_for_scoped(node);
             }
-            let metadata = self.value_mapping(builder, node)?;
+            let identity = self
+                .structural_node_index
+                .and_then(|index| index.identity(node));
+            let metadata = self
+                .session
+                .add_node_mapping_with_ast_identity(builder, node, identity)?;
+            self.record_source_point(builder, node, entry)?;
+            if let Some(name) = node
+                .child_by_field_name("pattern")
+                .and_then(identity_binding_identifier)
+            {
+                self.record_source_point(builder, name, entry)?;
+            }
             let place = self.local_binding_place(builder, metadata.source);
             let parameter_name = slot.unique_name().map(Box::<str>::from);
             let passing_mode = slot.passing_mode;
@@ -7743,19 +8992,34 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
 
     fn add_stack_pointer_origin(
         &mut self,
+        builder: &mut ProcedureCfgBuilder,
         place: SemanticPlace,
         byte_extent: Option<u128>,
         point: ProgramPointId,
         metadata: PointMetadata,
-    ) -> PointerOriginId {
-        brokk_bifrost_semantic::analyzer::semantic::lowering::intern_stack_pointer_origin(
-            &mut self.pointer_origins,
-            &mut self.pointer_origins_by_place,
-            place,
-            byte_extent,
-            point,
-            metadata,
-        )
+    ) -> Result<PointerOriginId, RustLoweringError> {
+        let previous_count = self.pointer_origins.len();
+        let origin =
+            brokk_bifrost_semantic::analyzer::semantic::lowering::intern_stack_pointer_origin(
+                &mut self.pointer_origins,
+                &mut self.pointer_origins_by_place,
+                place,
+                byte_extent,
+                point,
+                metadata,
+            );
+        // An interned origin keeps its first source and extent. Record the
+        // missing extent there once, rather than on each subsequent alias.
+        if origin.index() == previous_count && byte_extent.is_none() {
+            self.add_incomplete_fact(
+                builder,
+                point,
+                SemanticIncompleteSubject::PointerOrigin(origin),
+                SemanticIncompleteReason::Pointer(PointerIncompleteReason::UnknownAllocationExtent),
+                metadata,
+            )?;
+        }
+        Ok(origin)
     }
 
     fn add_allocation_pointer_origin(
@@ -7824,6 +9088,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .or_default();
         let transfer = PendingPointerFactTransfer {
             projected: false,
+            address_only: false,
             target,
             point,
             metadata,
@@ -7840,6 +9105,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             OwnerOrigin(PointerOriginId),
             OwnerLifetime(PointerInvalidationTarget, PointerInvalidationCause),
             PointeeByte,
+            PointeeUnknown,
             PointeeType(usize),
             ManuallyDrop,
         }
@@ -7875,6 +9141,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     source,
                     match pointee {
                         RustPointerPointee::Byte => Fact::PointeeByte,
+                        RustPointerPointee::Unknown => Fact::PointeeUnknown,
                         RustPointerPointee::Type(node) => Fact::PointeeType(node.id()),
                     },
                 );
@@ -7891,9 +9158,32 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 .cloned()
                 .unwrap_or_default();
             for transfer in targets {
+                // An address of the pointee aliases the owned allocation at its
+                // start; it never owns it, so it carries no owner lifetime and no
+                // ManuallyDrop, and a later drop of it invalidates nothing.
+                let fact = if transfer.address_only {
+                    match fact {
+                        // A Box or Vec owner dereferences to its allocation's
+                        // start. A ManuallyDrop wrapper inherits that ownership
+                        // for lifecycle tracking but dereferences to the owner
+                        // it wraps, so its address reaches no allocation.
+                        Fact::OwnerOrigin(origin)
+                            if !self.manually_drop_values.contains(&value) =>
+                        {
+                            Fact::Alias(origin, PointerByteOffset::Exact(0))
+                        }
+                        Fact::OwnerOrigin(_) | Fact::OwnerLifetime(..) | Fact::ManuallyDrop => {
+                            continue;
+                        }
+                        other => other,
+                    }
+                } else {
+                    fact
+                };
                 let mut fact = if transfer.projected {
                     match fact {
                         Fact::Alias(origin, _) => Fact::Alias(origin, PointerByteOffset::Unknown),
+                        Fact::PointeeByte | Fact::PointeeType(_) => Fact::PointeeUnknown,
                         other => other,
                     }
                 } else {
@@ -7916,7 +9206,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         self.pointer_owner_lifetimes
                             .insert(transfer.target, (target, cause));
                     }
-                    Fact::PointeeByte | Fact::PointeeType(_) => {
+                    Fact::PointeeByte | Fact::PointeeUnknown | Fact::PointeeType(_) => {
                         let declared = match self.value_types.get(&transfer.target) {
                             Some(RustValueType::Declared(ty)) if ty.kind() == "pointer_type" => {
                                 ty.child_by_field_name("type").map(RustPointerPointee::Type)
@@ -7925,6 +9215,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         };
                         let pointee = declared.unwrap_or_else(|| match fact {
                             Fact::PointeeByte => RustPointerPointee::Byte,
+                            Fact::PointeeUnknown => RustPointerPointee::Unknown,
                             Fact::PointeeType(node_id) => {
                                 let Some(RustPointerPointee::Type(node)) =
                                     self.pointer_pointees_by_value.get(&value).copied()
@@ -7942,6 +9233,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                             .insert(transfer.target, pointee);
                         fact = match pointee {
                             RustPointerPointee::Byte => Fact::PointeeByte,
+                            RustPointerPointee::Unknown => Fact::PointeeUnknown,
                             RustPointerPointee::Type(node) => Fact::PointeeType(node.id()),
                         };
                     }
@@ -8044,6 +9336,131 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         Ok(())
     }
 
+    /// The standard conversion proves a raw result even when local type
+    /// inference cannot recover the reference's referent or its layout.
+    fn reference_pointee(&self, node: Node<'tree>) -> RustPointerPointee<'tree> {
+        match self
+            .expression_type(node)
+            .and_then(|ty| self.dereferenced_type(ty))
+        {
+            Some(RustValueType::Declared(ty)) => RustPointerPointee::Type(ty),
+            _ => RustPointerPointee::Unknown,
+        }
+    }
+
+    /// Whether `function` names `core`/`std` `ptr::from_ref` or `ptr::from_mut`.
+    /// A local, parameter or captured value of the same name shadows the import.
+    fn is_standard_reference_conversion(&self, function: Node<'tree>) -> bool {
+        self.binding_value(function).is_none()
+            && ["from_ref", "from_mut"].iter().any(|member| {
+                ["core", "std"].iter().any(|owner| {
+                    self.ownership
+                        .resolves_standard_path(function, &[owner, "ptr", member])
+                })
+            })
+    }
+
+    /// Whether a bare callee identifier names its import rather than a value
+    /// item of the same name (a nested `fn`, `const` or `static`), which takes
+    /// precedence at the call. Paths with a qualifier are not bare.
+    fn bare_call_names_import(
+        &self,
+        builder: &mut ProcedureCfgBuilder,
+        path: Node<'tree>,
+    ) -> Result<bool, RustLoweringError> {
+        Ok(path.kind() != "identifier"
+            || matches!(self.value_name_kind(builder, path)?, RustValueName::Import))
+    }
+
+    /// Whether a `ptr::from_ref`/`from_mut` call infers `T` from its argument
+    /// alone. Deref coercion (`&Box<T>` to `&T`) needs an expected type: a
+    /// turbofish, a typed binding, or a typed context such as a return or an
+    /// argument. Without one, `T` is the referent and the result addresses the
+    /// argument's own storage. Accepted shapes are the initializer of an
+    /// unannotated `let` and the sole assignment to an unannotated, uninitialized
+    /// `let` (a later assignment would see the type the first one fixed).
+    fn reference_conversion_infers_from_argument(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        function: Node<'tree>,
+    ) -> Result<bool, RustLoweringError> {
+        if function.kind() == "generic_function" {
+            return Ok(false);
+        }
+        let Some(parent) = function
+            .parent()
+            .and_then(|call| call.parent().map(|parent| (call, parent)))
+        else {
+            return Ok(false);
+        };
+        let (call, parent) = parent;
+        match parent.kind() {
+            "let_declaration" => Ok(parent.child_by_field_name("value") == Some(call)
+                && parent.child_by_field_name("type").is_none()),
+            "assignment_expression" => {
+                if parent.child_by_field_name("right") != Some(call) {
+                    return Ok(false);
+                }
+                let Some(target) = parent
+                    .child_by_field_name("left")
+                    .filter(|left| left.kind() == "identifier")
+                else {
+                    return Ok(false);
+                };
+                let Some(declaration) = self
+                    .binding_value(target)
+                    .and_then(|binding| self.binding_nodes.get(&binding))
+                    .and_then(|name| name.parent())
+                    .filter(|declaration| declaration.kind() == "let_declaration")
+                else {
+                    return Ok(false);
+                };
+                if declaration.child_by_field_name("type").is_some()
+                    || declaration.child_by_field_name("value").is_some()
+                {
+                    return Ok(false);
+                }
+                let strip = brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix;
+                let (Some(scope), Some(name)) = (
+                    declaration.parent(),
+                    node_text(self.source, target).map(strip),
+                ) else {
+                    return Ok(false);
+                };
+                if !self.block_assignment_counts.contains_key(&scope.id()) {
+                    // One charged, cancellable walk per declaring block counts, for
+                    // every name, the assignments whose target mentions it: plain,
+                    // raw (`r#p`) and destructuring (`(p, q) = ...`) spellings alike.
+                    // A macro's token tree can hide an assignment (`dbg!(p = q)`),
+                    // so every mention inside one counts too. Over-counting only
+                    // refuses more.
+                    let mut counts = HashMap::default();
+                    let mut pending = vec![(scope, false)];
+                    while let Some((node, in_target)) = pending.pop() {
+                        charge_rust_tuple_work(builder, self.session.cancellation(), 1)?;
+                        let in_target = in_target || node.kind() == "token_tree";
+                        if in_target
+                            && node.kind() == "identifier"
+                            && let Some(assigned) = node_text(self.source, node).map(strip)
+                        {
+                            *counts.entry(assigned).or_insert(0usize) += 1;
+                        }
+                        let left = (node.kind() == "assignment_expression")
+                            .then(|| node.child_by_field_name("left"))
+                            .flatten();
+                        pending.extend(
+                            node.named_children(&mut node.walk())
+                                .map(|child| (child, in_target || Some(child) == left)),
+                        );
+                    }
+                    self.block_assignment_counts.insert(scope.id(), counts);
+                }
+                Ok(self.block_assignment_counts[&scope.id()].get(name) == Some(&1))
+            }
+            _ => Ok(false),
+        }
+    }
+
     fn pointer_pointee(&self, node: Node<'tree>) -> Option<RustPointerPointee<'tree>> {
         let node = unwrap_attributes(node);
         if let Some(value) = self.expression_values.get(&node.id()).copied()
@@ -8067,6 +9484,16 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             return None;
         }
         let function = call_function_target(node.child_by_field_name("function")?);
+        // A bare callee can be shadowed by a value item (a nested `fn`) that only
+        // the charged lowering lookup sees, so only a qualified path is classified
+        // here; a bare conversion's pointee comes from its lowered result.
+        if function.kind() != "identifier" && self.is_standard_reference_conversion(function) {
+            // The result is a raw pointer, but before lowering proves the
+            // referent coercion-free its pointee may differ from the argument's
+            // referent (`&Box<T>` deref-coerces to `&T`).
+            return Some(RustPointerPointee::Unknown);
+        }
+
         if self
             .ownership
             .resolves_standard_path(function, &["core", "alloc", "alloc"])
@@ -8118,7 +9545,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     fn pointer_pointee_type(&self, node: Node<'tree>) -> Option<Node<'tree>> {
         match self.pointer_pointee(node)? {
             RustPointerPointee::Type(type_node) => Some(type_node),
-            RustPointerPointee::Byte => None,
+            RustPointerPointee::Byte | RustPointerPointee::Unknown => None,
         }
     }
 
@@ -8126,13 +9553,94 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         self.pointer_pointee(node).is_some()
     }
 
-    fn pointer_width_for_expression(&self, node: Node<'tree>) -> PointerAccessWidth {
-        self.pointer_pointee(node)
-            .and_then(|pointee| match pointee {
-                RustPointerPointee::Type(type_node) => rust_type_byte_size(self.source, type_node),
-                RustPointerPointee::Byte => Some(1),
-            })
-            .map_or(PointerAccessWidth::Unknown, PointerAccessWidth::Exact)
+    fn pointer_width_for_expression(
+        &self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+    ) -> Result<PointerAccessWidth, RustLoweringError> {
+        let size = match self.pointer_pointee(node) {
+            Some(RustPointerPointee::Type(type_node)) => self.type_byte_size(builder, type_node)?,
+            Some(RustPointerPointee::Byte) => Some(1),
+            Some(RustPointerPointee::Unknown) | None => None,
+        };
+        Ok(size.map_or(PointerAccessWidth::Unknown, PointerAccessWidth::Exact))
+    }
+
+    // Access widths, origin extents and byte offsets share this proof. A
+    // primitive token's spelling alone cannot establish its type identity.
+    fn type_byte_size(
+        &self,
+        builder: &mut ProcedureCfgBuilder,
+        mut ty: Node<'tree>,
+    ) -> Result<Option<u128>, RustLoweringError> {
+        let mut multiplier = 1u128;
+        loop {
+            charge_rust_tuple_work(builder, self.session.cancellation(), 1)?;
+            match ty.kind() {
+                "primitive_type" => {
+                    let Some(size) =
+                        node_text(self.source, ty).and_then(rust_sized_primitive_bytes)
+                    else {
+                        return Ok(None);
+                    };
+                    let mut stopped = None;
+                    let mut prove =
+                        |declaration, key: &brokk_bifrost_rust::lexical_scope::RustGlobTypeName| {
+                            let proof = self.primitive_glob_proof.expect("selected glob proof");
+                            match (proof.borrow_mut())(declaration, key) {
+                                Ok(answer) => answer,
+                                Err(error) => {
+                                    stopped = Some(error);
+                                    false
+                                }
+                            }
+                        };
+                    let binding = self
+                        .ownership
+                        .primitive_type_binding_with_glob_absence_bounded(
+                            ty,
+                            |work| {
+                                charge_rust_tuple_work(builder, self.session.cancellation(), work)
+                            },
+                            self.primitive_glob_proof
+                                .map(|_| &mut prove as &mut dyn FnMut(usize, &_) -> bool),
+                        )?;
+                    if let Some(error) = stopped {
+                        return Err(match error {
+                            RustLoweringError::Cancelled(work) => RustLoweringError::Cancelled(
+                                Box::new(builder.prospective_work().conservative_add(*work)),
+                            ),
+                            RustLoweringError::Budget(exceeded, work) => RustLoweringError::Budget(
+                                exceeded,
+                                Box::new(builder.prospective_work().conservative_add(*work)),
+                            ),
+                            error => error,
+                        });
+                    }
+                    if binding != brokk_bifrost_rust::ownership::RustPrimitiveTypeBinding::Unbound {
+                        return Ok(None);
+                    }
+                    return Ok(size.checked_mul(multiplier));
+                }
+                "array_type" => {
+                    let (Some(element), Some(length)) = (
+                        ty.child_by_field_name("element"),
+                        ty.child_by_field_name("length"),
+                    ) else {
+                        return Ok(None);
+                    };
+                    let Some(length) = rust_integer_literal_value(self.source, length) else {
+                        return Ok(None);
+                    };
+                    let Some(product) = multiplier.checked_mul(length) else {
+                        return Ok(None);
+                    };
+                    multiplier = product;
+                    ty = element;
+                }
+                _ => return Ok(None),
+            }
+        }
     }
 
     fn index_local_binding(
@@ -8144,7 +9652,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         initializer: Option<RootedNode<'tree>>,
     ) -> Result<ValueId, RustLoweringError> {
         let text = node_text(self.source, name).expect("pattern binding has source text");
-        let metadata = self.value_mapping(builder, name)?;
+        let identity = self
+            .structural_node_index
+            .and_then(|index| index.identity(name));
+        let metadata = self
+            .session
+            .add_node_mapping_with_ast_identity(builder, name, identity)?;
         let place = self.local_binding_place(builder, metadata.source);
         let value =
             self.session
@@ -8933,17 +10446,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         )
     }
 
-    fn capture_source_value(&self, capture: &RustCaptureSpec<'_>) -> Option<ValueId> {
-        self.local_declaration_value(&capture.name, capture.declaration_start)
-            .or_else(|| {
-                (capture.name.as_ref() == "self")
-                    .then_some(self.receiver)
-                    .flatten()
-            })
-            .or_else(|| self.parameters.get(&capture.name).copied())
+    fn capture_source_value(&self, name: &str, declaration_start: usize) -> Option<ValueId> {
+        self.local_declaration_value(name, declaration_start)
+            .or_else(|| (name == "self").then_some(self.receiver).flatten())
+            .or_else(|| self.parameters.get(name).copied())
             .or_else(|| {
                 self.captured_binding_sources
-                    .get(&(capture.name.clone(), capture.declaration_start))
+                    .get(&(Box::<str>::from(name), declaration_start))
                     .copied()
             })
     }
@@ -9037,7 +10546,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         &self,
         node: Node<'tree>,
         name: &str,
-    ) -> Option<&RustStaticDeclaration<'tree>> {
+    ) -> Option<&RustStaticDeclaration> {
         let mut best = None;
         let mut best_scope_width = usize::MAX;
         let mut ambiguous = false;
@@ -9075,7 +10584,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         if let Some(location) = self.static_locations.get(&declaration_start).copied() {
             return Ok(Some(location));
         }
-        let anchor = source_anchor(declaration.name_node, 0).map_err(RustLoweringError::Invalid)?;
+        let anchor = source_anchor(declaration.name_node.resolve(self.plain_scope.root()), 0)
+            .map_err(RustLoweringError::Invalid)?;
         let member = DeclarationSegment::named(
             DeclarationSegmentKind::Namespace,
             format!("rust-static:{name}"),
@@ -9342,7 +10852,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                             .copied()
                             .flatten()
                     })
-                    .map(RustValueType::Declared),
+                    .map(|anchor| RustValueType::Declared(anchor.resolve(self.plain_scope.root()))),
                 _ => None,
             };
             values.insert(current.id(), ty);
@@ -10232,7 +11742,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         base: Node<'tree>,
         field: Node<'tree>,
         owner: &'tree tree_sitter::Tree,
-    ) -> Option<RustFieldDeclaration<'tree>> {
+    ) -> Option<RustFieldDeclaration> {
         let shape = self.expression_shape_with_owner(base, owner)?;
         let RustValueShape::Struct(name) = shape.through_references() else {
             return None;
@@ -10257,7 +11767,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .struct_field_lists
             .get(&owner)
             .copied()
-            .flatten()?;
+            .flatten()?
+            .resolve(self.plain_scope.root());
         Some(
             named_children(body)
                 .into_iter()
@@ -10562,7 +12073,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         if self.ownership.resolved_local_nominal_start(owner)? != declaration.owner_start {
             return None;
         }
-        declaration.declared_type
+        declaration
+            .declared_type
+            .map(|anchor| anchor.resolve(self.plain_scope.root()))
     }
 
     /// An integer constant whose bare name provably denotes the file's own
@@ -11526,7 +13039,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 RustValueName::Callable(_) | RustValueName::PreludeCallable => {
                     SemanticValueKind::Callable
                 }
-                RustValueName::Static | RustValueName::Unknown => {
+                RustValueName::Static | RustValueName::Import | RustValueName::Unknown => {
                     rust_literal_value_kind(self.source, node).unwrap_or(kind)
                 }
             }
@@ -11537,12 +13050,17 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         } else {
             rust_literal_value_kind(self.source, node).unwrap_or(kind)
         };
+        let identity = self
+            .structural_node_index
+            .and_then(|index| index.identity(node));
         let value = self.session.cached_node_value(
             builder,
             &mut self.expression_values,
             node,
             kind,
-            |session, builder, node| session.add_node_mapping(builder, node),
+            |session, builder, node| {
+                session.add_node_mapping_with_ast_identity(builder, node, identity)
+            },
         )?;
         if node.kind() == "reference_expression" {
             use crate::analyzer::semantic::ActualBorrowKind;
@@ -11570,9 +13088,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let Some(name) = node_text(self.source, node) else {
             return Ok(RustValueName::Unknown);
         };
+        let normalized = name.strip_prefix("r#").unwrap_or(name);
         if self.local_at(name, node.start_byte()).is_some()
+            || self.local_at(normalized, node.start_byte()).is_some()
             || self.parameters.contains_key(name)
+            || self.parameters.contains_key(normalized)
             || self.captured_bindings.contains_key(name)
+            || self.captured_bindings.contains_key(normalized)
         {
             return Ok(RustValueName::Unknown);
         }
@@ -11653,11 +13175,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .into_iter()
             .flatten()
         {
-            let candidate_owner =
-                self.plain_scope
-                    .owner_item_at(candidate.owner, owner, &mut |entries| {
-                        charge_rust_tuple_work(builder, self.session.cancellation(), entries)
-                    })?;
+            let candidate_owner = self.plain_scope.owner_item_at(
+                candidate.owner.resolve(self.plain_scope.root()),
+                owner,
+                &mut |entries| {
+                    charge_rust_tuple_work(builder, self.session.cancellation(), entries)
+                },
+            )?;
             if candidate_owner.is_some_and(|item| item.id() == owner_item.id()) {
                 if selected_constant.is_some() {
                     return Ok(false);
@@ -11668,12 +13192,20 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let Some(constant) = selected_constant else {
             return Ok(false);
         };
-        if outer_attributes(constant.implementation).next().is_some()
-            || outer_attributes(constant.item).next().is_some()
+        if outer_attributes(constant.implementation.resolve(self.plain_scope.root()))
+            .next()
+            .is_some()
+            || outer_attributes(constant.item.resolve(self.plain_scope.root()))
+                .next()
+                .is_some()
         {
             return Ok(false);
         }
-        let Some(ty) = constant.item.child_by_field_name("type") else {
+        let Some(ty) = constant
+            .item
+            .resolve(self.plain_scope.root())
+            .child_by_field_name("type")
+        else {
             return Ok(false);
         };
         const_type_is_identity_free(ty, self.source, |leaf| {
@@ -11771,7 +13303,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     && !self.captured_bindings.contains_key(name)
                     && self
                         .facts
-                        .locally_proven_value_item(node, name)
+                        .locally_proven_value_item(self.plain_scope.root(), node, name)
                         .is_some_and(|item| {
                             item.kind() == "struct_item"
                                 && item.child_by_field_name("body").is_none()
@@ -11813,7 +13345,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         {
             return false;
         }
-        let Some(item) = self.facts.locally_proven_value_item(function, name) else {
+        let Some(item) =
+            self.facts
+                .locally_proven_value_item(self.plain_scope.root(), function, name)
+        else {
             return false;
         };
         let signature = match item.kind() {
@@ -11906,7 +13441,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             )?;
             if self
                 .facts
-                .locally_proven_value_item(node, name)
+                .locally_proven_value_item(self.plain_scope.root(), node, name)
                 .map(|item| item.kind())
                 != Some("static_item")
             {
@@ -11965,7 +13500,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     }
                     // A static reaches here only when `static_location` selected
                     // no declaration, so it has no producer either.
-                    RustValueName::Unknown | RustValueName::Static => {
+                    RustValueName::Unknown | RustValueName::Import | RustValueName::Static => {
                         self.session.record_gap(
                         builder,
                         point,
@@ -11982,7 +13517,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             if node.kind() == "identifier"
                 && matches!(
                     self.facts
-                        .locally_proven_value_item(node, name)
+                        .locally_proven_value_item(self.plain_scope.root(), node, name)
                         .map(|item| item.kind()),
                     Some("function_item" | "const_item")
                 )
@@ -13086,7 +14621,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }
             return self.session.add_target_edge(builder, entry, next);
         };
-        let binding = self.point(builder, node, Vec::new())?;
+        let binding = self.source_point(builder, node, Vec::new())?;
         let mut initialized = binding;
         let mut accounted_binding = false;
         let mut established_binding = false;
@@ -13281,6 +14816,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         } else {
             self.session.add_target_edge(builder, initialized, next)?;
         }
+        self.record_let_binding_sources(builder, node, binding)?;
         stack.push(Work::Expression {
             node: value,
             entry,
@@ -13506,6 +15042,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }
             kind if is_runtime_leaf(kind) => {
                 let value = self.expression_value(builder, node, expression_value_kind(node))?;
+                self.record_source_point(builder, node, entry)?;
+                if node.kind() == "scoped_identifier" {
+                    let terminal = rust_callable_anchor(node);
+                    self.record_source_point(builder, terminal, entry)?;
+                }
                 // A path callee is a function item or a place, neither of
                 // which creates a temporary to destroy after invocation.
                 let mut callee = node;
@@ -13943,9 +15484,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     ) -> Result<(), RustLoweringError> {
         let left = required_field(node, "left")?;
         let right = required_field(node, "right")?;
-        let terminal = self.point(builder, node, Vec::new())?;
+        let terminal = self.source_point(builder, node, Vec::new())?;
         let value = self.expression_value(builder, right, expression_value_kind(right))?;
         let (target, mut evaluations) = self.assignment_target(builder, left, terminal, scope)?;
+        if matches!(&target, RustAssignmentTarget::Binding(_)) {
+            self.record_source_point(builder, left, terminal)?;
+        }
         self.write_assignment_target(builder, terminal, target, right, value)?;
         if left.kind() == "field_expression" {
             self.record_field_access(builder, left, terminal)?;
@@ -14011,7 +15555,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             let pointer =
                 self.expression_value(builder, pointer_node, expression_value_kind(pointer_node))?;
             if self.is_raw_pointer_expression(pointer_node) {
-                let width = self.pointer_width_for_expression(pointer_node);
+                let width = self.pointer_width_for_expression(builder, pointer_node)?;
                 let metadata = self.metadata(terminal)?;
                 self.add_pointer_access(
                     terminal,
@@ -14321,6 +15865,140 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         }
     }
 
+    /// The single operand of an address macro whose place has a shape this unit
+    /// can realize: fields over a bound local or a dereference. The answer is
+    /// syntactic and binding-based, so it is the same in both passes and the
+    /// base keeps a candidate wherever the alternate may realize one. An
+    /// indexed place is never a candidate; it stays an opaque call rather than
+    /// being evaluated as a value read. Whether each field step is inline can
+    /// depend on facts only the alternate has (`(*a).f` once `a`'s pointee is
+    /// known), so that proof gates realization, not candidacy.
+    fn realizable_address_operand(&mut self, node: Node<'tree>) -> Option<RootedNode<'tree>> {
+        // A name this file binds (`macro_rules! addr_of`) is opaque in both
+        // passes; as a runtime candidate its refusal would discard the
+        // procedure's other admitted macros.
+        if self.within_intrinsic_operand(node) || self.macro_is_locally_bound(node) {
+            return None;
+        }
+        // A qualified spelling is a standard candidate only under a std/core
+        // root; `crate::addr_of!` names this crate's own macro, which admission
+        // refuses, so as a candidate it would veto the procedure's other macros.
+        let qualified_root_is_standard = node
+            .child_by_field_name("macro")
+            .and_then(brokk_bifrost_rust::graph_support::rust_path_segments)
+            .is_some_and(|segments| {
+                segments.len() == 1
+                    || segments.first().is_some_and(|root| {
+                        matches!(
+                        node_text(self.source, *root).map(
+                            brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix
+                        ),
+                        Some("std" | "core")
+                    )
+                    })
+            });
+        if !qualified_root_is_standard {
+            return None;
+        }
+        let operand = brokk_bifrost_rust::declarations::rust_macro_invocation_arguments(node)
+            .and_then(|tokens| self.operand_children.get(&tokens.id()))
+            .and_then(|operands| match operands.as_slice() {
+                [operand] => Some(*operand),
+                _ => None,
+            })?;
+        let previous = self.current_tree;
+        self.enter_work_context(operand.context);
+        let mut base = Some(peel_rust_parentheses(operand.item));
+        while let Some(field) = base.filter(|node| node.kind() == "field_expression") {
+            base = field
+                .child_by_field_name("value")
+                .map(peel_rust_parentheses);
+        }
+        let supported = base.is_some_and(|base| {
+            self.binding_value(base)
+                .is_some_and(|binding| self.binding_places.contains_key(&binding))
+                || rust_dereference_operand(base).is_some()
+        });
+        self.enter_work_context(previous);
+        supported.then_some(operand)
+    }
+
+    /// Whether every field step of an address macro operand is an inline
+    /// projection. A candidate that fails this stays a runtime candidate, paired
+    /// with its base call, and admission refuses it.
+    fn address_operand_fields_are_inline(&mut self, operand: RootedNode<'tree>) -> bool {
+        let previous = self.current_tree;
+        self.enter_work_context(operand.context);
+        let mut place = peel_rust_parentheses(operand.item);
+        let mut inline = true;
+        while place.kind() == "field_expression" && inline {
+            inline = self.addressed_field_is_inline(place);
+            match place.child_by_field_name("value") {
+                Some(value) => place = peel_rust_parentheses(value),
+                None => inline = false,
+            }
+        }
+        self.enter_work_context(previous);
+        inline
+    }
+
+    /// Whether a macro invocation names a macro this file binds, the same
+    /// lexical check macro disposition applies in both passes.
+    fn macro_is_locally_bound(&self, node: Node<'tree>) -> bool {
+        let lexical_context = self
+            .source_root
+            .descendant_for_byte_range(node.start_byte(), node.end_byte())
+            .expect("macro fragment retains its original source range");
+        brokk_bifrost_rust::macro_matcher::macro_invocation_is_locally_bound_with_roots(
+            node,
+            self.current_tree.root_node(),
+            self.source,
+            self.exported_macro_definitions,
+            lexical_context,
+            self.source_root,
+            &mut || Ok::<(), std::convert::Infallible>(()),
+        )
+        .unwrap_or_else(|never| match never {})
+    }
+
+    /// Whether `node` lies in an operand of a macro the alternate lowers as an
+    /// intrinsic, counting the operand root itself.
+    fn within_intrinsic_operand(&self, mut node: Node<'tree>) -> bool {
+        loop {
+            if self.intrinsic_operand_roots.contains(&node.id()) {
+                return true;
+            }
+            let Some(parent) = node.parent() else {
+                return false;
+            };
+            node = parent;
+        }
+    }
+
+    /// Whether every field step from `node` up to its raw address is an inline
+    /// projection of the same storage, with no autoderef between them.
+    fn raw_projection_is_inline(&self, mut node: Node<'tree>) -> bool {
+        loop {
+            if self.raw_address_operands.contains(&node.id()) {
+                return true;
+            }
+            let Some(parent) = node.parent() else {
+                return false;
+            };
+            match parent.kind() {
+                "reference_expression" => return true,
+                "parenthesized_expression" => node = parent,
+                "field_expression" if parent.child_by_field_name("value") == Some(node) => {
+                    if !self.addressed_field_is_inline(parent) {
+                        return false;
+                    }
+                    node = parent;
+                }
+                _ => return false,
+            }
+        }
+    }
+
     fn addressed_field_is_inline(&self, field: Node<'tree>) -> bool {
         let Some(base) = field.child_by_field_name("value") else {
             return false;
@@ -14376,121 +16054,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         )?;
         let metadata = self.metadata(terminal)?;
         if node.kind() == "reference_expression" {
-            let mut base = peel_rust_parentheses(value);
-            let mut projections = Vec::new();
-            while base.kind() == "field_expression" {
-                projections.push(base);
-                base = peel_rust_parentheses(required_field(base, "value")?);
-            }
-            if let Some(binding) = self.binding_value(base)
-                && let Some(base_place) = self.binding_places.get(&binding).cloned()
-                && projections
-                    .iter()
-                    .all(|field| self.addressed_field_is_inline(*field))
-            {
-                self.addressed_stack_places.insert(base_place.clone());
-                let mut place = base_place;
-                let mut base_value = binding;
-                for projection in projections.iter().rev() {
-                    let field = required_field(*projection, "field")?;
-                    let base_node = required_field(*projection, "value")?;
-                    let (member, resolved, exact_member_key) =
-                        self.memory_member_locator(base_node, field)?;
-                    let key = (place.clone(), member.clone());
-                    let location = if let Some(location) = self.addressed_field_places.get(&key) {
-                        *location
-                    } else {
-                        let location = self.session.add_memory_location(
-                            builder,
-                            terminal,
-                            MemoryLocationKind::Field {
-                                base: base_value,
-                                member,
-                            },
-                        )?;
-                        self.addressed_field_places.insert(key, location);
-                        location
-                    };
-                    // Taking a field's address accesses no memory, so it needs
-                    // no field-identity gap even when the field is unresolved.
-                    // The structured key makes the location exact, and each
-                    // load or store of the field keeps its own gap. An
-                    // exact-field gap here would sit on a point with no field
-                    // access, which the gap contract rejects.
-                    assert!(
-                        resolved || exact_member_key,
-                        "an inline addressed field has a structured member key"
-                    );
-                    place = SemanticPlace::MemoryLocation(location);
-                    base_value = self.expression_value(
-                        builder,
-                        *projection,
-                        expression_value_kind(*projection),
-                    )?;
-                }
-                let extent = if projections.is_empty() {
-                    self.value_types.get(&binding).and_then(|ty| match ty {
-                        RustValueType::Declared(ty) => rust_type_byte_size(self.source, *ty),
-                        RustValueType::Borrowed { .. }
-                        | RustValueType::LiteralScalar(_)
-                        | RustValueType::ArrayOf(_)
-                        | RustValueType::InferredBorrowed { .. } => None,
-                    })
-                } else {
-                    None
-                };
-                let origin = self.add_stack_pointer_origin(place, extent, terminal, metadata);
-                self.add_pointer_alias(
-                    terminal,
-                    target,
-                    origin,
-                    PointerByteOffset::Exact(0),
-                    PointerRelationStrength::Must,
-                    metadata,
-                );
-            } else if let Some(pointer) = rust_dereference_operand(base)
-                && projections
-                    .iter()
-                    .all(|field| self.addressed_field_is_inline(*field))
-            {
-                let pointer = self
-                    .binding_value(peel_rust_parentheses(pointer))
-                    .map(Ok)
-                    .unwrap_or_else(|| {
-                        self.expression_value(builder, pointer, expression_value_kind(pointer))
-                    })?;
-                self.append_effect(
-                    builder,
-                    terminal,
-                    SemanticEffect::ValueFlow {
-                        kind: ValueFlowKind::Local,
-                        source: pointer,
-                        target,
-                    },
-                )?;
-                self.pointer_fact_targets_by_source
-                    .entry(pointer)
-                    .or_default()
-                    .push(PendingPointerFactTransfer {
-                        target,
-                        point: terminal,
-                        metadata,
-                        projected: !projections.is_empty(),
-                    });
-                self.propagate_pointer_facts_to_targets(pointer);
-            } else {
-                // Temporary extension and unknown dereference storage cannot be
-                // guessed from the lifetime of the resulting reference value.
-                self.add_incomplete_fact(
-                    builder,
-                    terminal,
-                    SemanticIncompleteSubject::Value(target),
-                    SemanticIncompleteReason::Pointer(
-                        PointerIncompleteReason::UnsupportedOperation,
-                    ),
-                    metadata,
-                )?;
-            }
+            self.emit_address_of_facts(builder, terminal, value, target)?;
         } else {
             self.register_pointer_fact_target(source, target, terminal, metadata);
         }
@@ -14503,6 +16067,137 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             next: EdgeTarget::normal(terminal),
             scope,
         });
+        Ok(())
+    }
+
+    /// Ordinary and raw borrows, including admitted addr_of macros, address
+    /// the exact same storage. A reborrow retains the existing pointee origin.
+    fn emit_address_of_facts(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        terminal: ProgramPointId,
+        value: Node<'tree>,
+        target: ValueId,
+    ) -> Result<(), RustLoweringError> {
+        let metadata = self.metadata(terminal)?;
+        let mut base = peel_rust_parentheses(value);
+        let mut projections = Vec::new();
+        while base.kind() == "field_expression" {
+            projections.push(base);
+            base = peel_rust_parentheses(required_field(base, "value")?);
+        }
+        if let Some(binding) = self.binding_value(base)
+            && let Some(base_place) = self.binding_places.get(&binding).cloned()
+            && projections
+                .iter()
+                .all(|field| self.addressed_field_is_inline(*field))
+        {
+            self.addressed_stack_places.insert(base_place.clone());
+            let mut place = base_place;
+            let mut base_value = binding;
+            for projection in projections.iter().rev() {
+                let field = required_field(*projection, "field")?;
+                let base_node = required_field(*projection, "value")?;
+                let (member, resolved, exact_member_key) =
+                    self.memory_member_locator(base_node, field)?;
+                let key = (place.clone(), member.clone());
+                let location = if let Some(location) = self.addressed_field_places.get(&key) {
+                    *location
+                } else {
+                    let location = self.session.add_memory_location(
+                        builder,
+                        terminal,
+                        MemoryLocationKind::Field {
+                            base: base_value,
+                            member,
+                        },
+                    )?;
+                    self.addressed_field_places.insert(key, location);
+                    location
+                };
+                // Taking a field's address accesses no memory, so it needs
+                // no field-identity gap even when the field is unresolved.
+                // The structured key makes the location exact, and each
+                // load or store of the field keeps its own gap. An
+                // exact-field gap here would sit on a point with no field
+                // access, which the gap contract rejects.
+                assert!(
+                    resolved || exact_member_key,
+                    "an inline addressed field has a structured member key"
+                );
+                place = SemanticPlace::MemoryLocation(location);
+                base_value = self.expression_value(
+                    builder,
+                    *projection,
+                    expression_value_kind(*projection),
+                )?;
+            }
+            let extent = if projections.is_empty() {
+                match self.value_types.get(&binding).copied() {
+                    Some(RustValueType::Declared(ty)) => self.type_byte_size(builder, ty)?,
+                    Some(
+                        RustValueType::Borrowed { .. }
+                        | RustValueType::LiteralScalar(_)
+                        | RustValueType::ArrayOf(_)
+                        | RustValueType::InferredBorrowed { .. },
+                    )
+                    | None => None,
+                }
+            } else {
+                None
+            };
+            let origin =
+                self.add_stack_pointer_origin(builder, place, extent, terminal, metadata)?;
+            self.add_pointer_alias(
+                terminal,
+                target,
+                origin,
+                PointerByteOffset::Exact(0),
+                PointerRelationStrength::Must,
+                metadata,
+            );
+        } else if let Some(pointer) = rust_dereference_operand(base)
+            && projections
+                .iter()
+                .all(|field| self.addressed_field_is_inline(*field))
+        {
+            let pointer = self
+                .binding_value(peel_rust_parentheses(pointer))
+                .map(Ok)
+                .unwrap_or_else(|| {
+                    self.expression_value(builder, pointer, expression_value_kind(pointer))
+                })?;
+            self.append_effect(
+                builder,
+                terminal,
+                SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::Local,
+                    source: pointer,
+                    target,
+                },
+            )?;
+            self.pointer_fact_targets_by_source
+                .entry(pointer)
+                .or_default()
+                .push(PendingPointerFactTransfer {
+                    target,
+                    point: terminal,
+                    metadata,
+                    projected: !projections.is_empty(),
+                    address_only: true,
+                });
+            self.propagate_pointer_facts_to_targets(pointer);
+        } else {
+            // Temporary extension and unknown dereference storage cannot be
+            // guessed from the lifetime of the resulting reference value.
+            self.add_incomplete_fact(
+                builder,
+                terminal,
+                SemanticIncompleteSubject::Value(target),
+                SemanticIncompleteReason::Pointer(PointerIncompleteReason::UnsupportedOperation),
+                metadata,
+            )?;
+        }
         Ok(())
     }
 
@@ -14581,9 +16276,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
 
     /// Return whether this dereference constructs a raw address or an ordinary
     /// reference, and whether fields project the dereference's storage.
-    fn addressed_place_context(mut node: Node<'_>) -> Option<(bool, bool)> {
+    fn addressed_place_context(&self, mut node: Node<'_>) -> Option<(bool, bool)> {
         let mut projected = false;
-        while let Some(parent) = node.parent() {
+        loop {
+            // Native macro operands have their own syntax trees. Only operands
+            // of the guarded address realization establish this place context.
+            if self.raw_address_operands.contains(&node.id()) {
+                return Some((true, projected));
+            }
+            let parent = node.parent()?;
             match parent.kind() {
                 "reference_expression" if parent.child_by_field_name("value") == Some(node) => {
                     let raw = (0..parent.child_count()).any(|index| {
@@ -14601,7 +16302,6 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 _ => return None,
             }
         }
-        None
     }
 
     fn raw_pointer_dereference(
@@ -14617,10 +16317,45 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .expect("a raw pointer dereference has a structured operand");
         let terminal = self.point(builder, node, Vec::new())?;
         let pointer = self.expression_value(builder, operand, expression_value_kind(operand))?;
-        let width = self.pointer_width_for_expression(operand);
         let metadata = self.metadata(terminal)?;
-        match Self::addressed_place_context(node) {
-            Some((true, _)) => {}
+        let context = match self.addressed_place_context(node) {
+            // A field step through a reference or a user `Deref` loads the
+            // stored pointer before projecting (`(*p).f` with `p: *const &T`),
+            // so only an inline projection keeps the dereference load-free.
+            Some((true, true)) if !self.raw_projection_is_inline(node) => Some((false, true)),
+            context => context,
+        };
+        // Forming a raw address reads nothing, so it consults no layout proof.
+        let width = if matches!(context, Some((true, _))) {
+            PointerAccessWidth::Unknown
+        } else {
+            self.pointer_width_for_expression(builder, operand)?
+        };
+        match context {
+            Some((true, _)) => {
+                // Forming a raw address evaluates the pointer expression but
+                // neither reads its pointee nor loads a value from storage.
+                let result = self.expression_value(builder, node, SemanticValueKind::Address)?;
+                self.append_effect(
+                    builder,
+                    terminal,
+                    SemanticEffect::ValueFlow {
+                        kind: ValueFlowKind::Local,
+                        source: pointer,
+                        target: result,
+                    },
+                )?;
+                self.register_pointer_fact_target(pointer, result, terminal, metadata);
+                self.propagate_pointer_facts_to_targets(pointer);
+                self.session.add_target_edge(builder, terminal, next)?;
+                stack.push(Work::Expression {
+                    node: operand,
+                    entry,
+                    next: EdgeTarget::normal(terminal),
+                    scope,
+                });
+                return Ok(());
+            }
             Some((false, true)) => self.add_pointer_access(
                 terminal,
                 pointer,
@@ -14749,10 +16484,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     /// that lowering writes beside it.
     fn record_field_access(
         &mut self,
-        builder: &ProcedureCfgBuilder,
+        builder: &mut ProcedureCfgBuilder,
         node: Node<'tree>,
         point: ProgramPointId,
     ) -> Result<(), RustLoweringError> {
+        self.record_source_point(builder, node, point)?;
         let field = required_field(node, "field")?;
         self.session
             .record_implicit_access(builder, node, point, false);
@@ -14776,7 +16512,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     ) -> Result<(), RustLoweringError> {
         let base = required_field(node, "value")?;
         let field = required_field(node, "field")?;
-        let access = self.point(builder, node, Vec::new())?;
+        let access = self.source_point(builder, node, Vec::new())?;
         let result = self.expression_value(builder, node, expression_value_kind(node))?;
         let base_value = self.expression_value(builder, base, expression_value_kind(base))?;
         let (member, resolved, exact_member_key) = self.memory_member_locator(base, field)?;
@@ -14788,19 +16524,55 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 member,
             },
         )?;
+        // Only an inline projection keeps a raw address load-free. A step
+        // through a stored reference (`outer.link.field` with `link: &Inner`)
+        // must load that reference to form the final address.
+        let raw_address = matches!(self.addressed_place_context(node), Some((true, _)))
+            && self.raw_projection_is_inline(node);
         if !resolved {
-            self.add_field_identity_gap(builder, access, location, exact_member_key)?;
-        }
-        self.append_effect(
-            builder,
-            access,
-            SemanticEffect::MemoryLoad {
-                kind: MemoryAccessKind::Field,
+            // The exact-key partition describes the field access at this point.
+            // A raw address performs no access, so it keeps the conservative gap.
+            self.add_field_identity_gap(
+                builder,
+                access,
                 location,
-                result,
-            },
-        )?;
-        self.record_field_access(builder, node, access)?;
+                exact_member_key && !raw_address,
+            )?;
+        }
+        if raw_address {
+            // A raw field address projects storage; it never fetches the value
+            // held in that storage. Keep its address dependence without a read.
+            self.append_effect(
+                builder,
+                access,
+                SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::AddressOf,
+                    source: base_value,
+                    target: result,
+                },
+            )?;
+            self.session
+                .footprint_register(node, BoundaryDisposition::Lowered);
+            self.session.footprint_consume_subtree(
+                field,
+                if field.kind() == "integer_literal" {
+                    BranchClass::Literal
+                } else {
+                    BranchClass::Identifier
+                },
+            );
+        } else {
+            self.append_effect(
+                builder,
+                access,
+                SemanticEffect::MemoryLoad {
+                    kind: MemoryAccessKind::Field,
+                    location,
+                    result,
+                },
+            )?;
+            self.record_field_access(builder, node, access)?;
+        }
         // Projecting a field of a struct this file declares is the language's
         // own projection: no autoderef step reaches a user `Deref`, and the
         // projection itself cannot abort. Any other base keeps both claims.
@@ -14864,10 +16636,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 result,
             },
         )?;
-        if self.pointer_pointee_type(*base).is_some() {
+        if let Some(element) = self.pointer_pointee_type(*base) {
             let width = self
-                .pointer_pointee_type(*base)
-                .and_then(|element| rust_type_byte_size(self.source, element))
+                .type_byte_size(builder, element)?
                 .map_or(PointerAccessWidth::Unknown, PointerAccessWidth::Exact);
             let aliases = self
                 .pointer_origins_by_pointer
@@ -15007,7 +16778,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         pointer_node,
                         expression_value_kind(pointer_node),
                     )?;
-                    let width = self.pointer_width_for_expression(pointer_node);
+                    let width = self.pointer_width_for_expression(builder, pointer_node)?;
                     let metadata = self.metadata(boundary)?;
                     self.add_pointer_access(
                         boundary,
@@ -15038,6 +16809,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         result,
                     },
                 )?;
+                if left.kind() == "field_expression" {
+                    self.record_source_point(builder, left, boundary)?;
+                }
                 result
             }
             RustAssignmentTarget::Unsupported => {
@@ -15848,7 +17622,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .footprint_register(node, BoundaryDisposition::Lowered);
         let value_node = first_named_child(node);
         let terminal = if value_node.is_some() {
-            self.point(builder, node, Vec::new())?
+            self.source_point(builder, node, Vec::new())?
         } else {
             entry
         };
@@ -15878,6 +17652,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             )?;
         }
         self.append_effect(builder, terminal, SemanticEffect::ProcedureReturn { value })?;
+        self.record_source_point(builder, node, terminal)?;
         self.abrupt(builder, terminal, scope, CompletionKind::Return, None)?;
         if let Some(value_node) = value_node {
             stack.push(Work::Expression {
@@ -16274,8 +18049,26 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         };
         let address_of_name = brokk_bifrost_rust::graph_support::rust_path_segments(path)
             .and_then(|segments| segments.last().copied())
-            .and_then(|segment| node_text(self.source, segment));
+            .and_then(|segment| node_text(self.source, segment))
+            .map(brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix);
         let address_of_candidate = matches!(address_of_name, Some("addr_of" | "addr_of_mut"));
+        // Both passes record matches! operand roots, so the address-macro
+        // realizability below answers the same in the base and the alternate.
+        if rust_macro_syntax_candidate(path, self.source)
+            == Some(RustMacroCallCandidate::Value(RustValueMacro::Matches))
+            && let Some(operands) = self.matches_operands(node)
+        {
+            self.intrinsic_operand_roots.extend(
+                [
+                    Some(operands.scrutinee),
+                    Some(operands.pattern),
+                    operands.guard,
+                ]
+                .into_iter()
+                .flatten()
+                .map(|operand| operand.item.id()),
+            );
+        }
         let disposition = rust_macro_disposition(
             RootedNode {
                 item: node,
@@ -16296,13 +18089,79 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 }
             },
         )?;
+        if matches!(disposition, RustMacroDisposition::AddressOf)
+            && let Some(operand) = self.realizable_address_operand(node)
+            && self.address_operand_fields_are_inline(operand)
+        {
+            let macro_tree = self.current_tree;
+            self.enter_work_context(operand.context);
+            let lowered = (|| -> Result<bool, RustLoweringError> {
+                self.enter_work_context(macro_tree);
+                self.session
+                    .footprint_register(node, BoundaryDisposition::Lowered);
+                self.candidate_sites.intrinsics.push(CandidateAnchor {
+                    start_byte: u32::try_from(node.start_byte()).expect("source offsets fit u32"),
+                    end_byte: u32::try_from(node.end_byte()).expect("source offsets fit u32"),
+                });
+                let terminal = self.point(builder, node, Vec::new())?;
+                self.enter_work_context(operand.context);
+                let source = self.expression_value(
+                    builder,
+                    operand.item,
+                    expression_value_kind(operand.item),
+                )?;
+                self.enter_work_context(macro_tree);
+                let target = self.expression_value(builder, node, SemanticValueKind::Address)?;
+                self.enter_work_context(operand.context);
+                self.append_effect(
+                    builder,
+                    terminal,
+                    SemanticEffect::ValueFlow {
+                        kind: ValueFlowKind::AddressOf,
+                        source,
+                        target,
+                    },
+                )?;
+                self.emit_address_of_facts(builder, terminal, operand.item, target)?;
+                let pointee = rust_dereference_operand(peel_rust_parentheses(operand.item))
+                    .and_then(|pointer| self.pointer_pointee(pointer))
+                    .or_else(|| match self.expression_type(operand.item) {
+                        Some(RustValueType::Declared(ty)) => Some(RustPointerPointee::Type(ty)),
+                        _ => None,
+                    })
+                    .unwrap_or(RustPointerPointee::Unknown);
+                self.pointer_pointees_by_value.insert(target, pointee);
+                self.propagate_pointer_facts_to_targets(target);
+                self.raw_address_operands.insert(operand.item.id());
+                self.session.add_target_edge(builder, terminal, next)?;
+                stack.push_with_context(
+                    Work::Expression {
+                        node: operand.item,
+                        entry,
+                        next: EdgeTarget::normal(terminal),
+                        scope,
+                    },
+                    operand.context,
+                );
+                Ok(true)
+            })();
+            self.enter_work_context(macro_tree);
+            if lowered? {
+                return Ok(());
+            }
+        }
         if let RustMacroDisposition::Matches(operands) = disposition {
             return self.matches_intrinsic(builder, node, operands, entry, next, scope, stack);
         }
         // A matches! with native operands is a candidate even when this file binds
         // the name: it stays an opaque call in both passes and admission refuses
         // it with the identity it proves (LocallyBound), so the row keeps a reason.
+        // An address macro the alternate cannot realize (unsupported operand, or
+        // nested in a matches! operand, which admission cannot descend) is an
+        // ordinary opaque call in both passes: as a runtime candidate, its refusal
+        // would discard every other admitted interpretation in the procedure.
         let candidate_site = rust_macro_call_candidate(path, self.source).is_none()
+            && !(address_of_candidate && self.realizable_address_operand(node).is_none())
             && rust_macro_syntax_candidate(path, self.source).is_some()
             && (!brokk_bifrost_rust::macro_matcher::invocation_names_matches(node, self.source)
                 || self.matches_operands(node).is_some());
@@ -16675,6 +18534,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         );
         let mut vector_element_count = None;
         let parsed = match candidate {
+            RustMacroCallCandidate::AddressOf => unreachable!("address macro is an intrinsic"),
             RustMacroCallCandidate::Value(RustValueMacro::Matches) => {
                 unreachable!("matches! is lowered as an intrinsic, never as a call")
             }
@@ -17495,7 +19355,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         scope: ScopeFrameId,
         stack: &mut WorkStack<'_, 'tree>,
     ) -> Result<(), RustLoweringError> {
-        let invoke = self.point(builder, node, Vec::new())?;
+        let invoke = self.source_point(builder, node, Vec::new())?;
         let normal = self.point(builder, node, Vec::new())?;
         let exceptional = self.point(builder, node, Vec::new())?;
         let function = required_field(node, "function")?;
@@ -17908,6 +19768,17 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             || self
                 .ownership
                 .resolves_standard_path(path, &["std", "ptr", "read_unaligned"]);
+        // A value binding takes precedence over a directly imported function.
+        let is_write = self.binding_value(path).is_none()
+            && ["write", "write_unaligned"].iter().any(|member| {
+                ["core", "std"].iter().any(|owner| {
+                    self.ownership
+                        .resolves_certified_standard_path(path, &[owner, "ptr", member])
+                })
+            })
+            && self.bare_call_names_import(builder, path)?;
+        let is_from_reference = self.is_standard_reference_conversion(path)
+            && self.bare_call_names_import(builder, path)?;
         let is_from_raw_parts = self
             .ownership
             .resolves_standard_path(path, &["core", "slice", "from_raw_parts"])
@@ -17991,7 +19862,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             );
         let modeled_raw_pointer_arguments = is_read
             || is_read_unaligned
+            || is_write
             || is_from_raw_parts
+            || is_from_reference
             || is_alloc
             || is_dealloc
             || is_box_new
@@ -17999,13 +19872,19 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             || is_box_from_raw
             || is_drop
             || is_forget;
-        if !modeled_raw_pointer_receiver && !modeled_raw_pointer_arguments {
-            for (argument, value) in arguments.iter().zip(argument_values) {
-                if self
-                    .expression_type(*argument)
-                    .is_some_and(|ty| matches!(ty, RustValueType::Declared(node) if node.kind() == "pointer_type"))
-                {
-                    self.add_incomplete_fact(builder,
+        if is_write || (!modeled_raw_pointer_receiver && !modeled_raw_pointer_arguments) {
+            // Only the write destination is modeled. A pointer-valued payload
+            // still escapes through memory without a modeled value flow.
+            for (argument, value) in arguments
+                .iter()
+                .zip(argument_values)
+                .skip(usize::from(is_write))
+            {
+                // Inferred raw pointers (such as a conversion result bound without
+                // an annotation) escape exactly like declared ones.
+                if self.is_raw_pointer_expression(*argument) {
+                    self.add_incomplete_fact(
+                        builder,
                         invoke,
                         SemanticIncompleteSubject::Value(*value),
                         SemanticIncompleteReason::Pointer(PointerIncompleteReason::ExternalEscape),
@@ -18027,11 +19906,16 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             )?;
         }
 
-        if is_read || is_read_unaligned {
+        if is_read || is_read_unaligned || is_write {
             if let (Some(argument), Some(pointer)) = (arguments.first(), argument_values.first()) {
-                let width = self.pointer_width_for_expression(*argument);
+                let width = self.pointer_width_for_expression(builder, *argument)?;
                 let pointer = self.binding_value(*argument).unwrap_or(*pointer);
-                self.add_pointer_access(invoke, pointer, PointerAccessKind::Read, width, metadata);
+                let kind = if is_write {
+                    PointerAccessKind::Write
+                } else {
+                    PointerAccessKind::Read
+                };
+                self.add_pointer_access(invoke, pointer, kind, width, metadata);
                 if width == PointerAccessWidth::Unknown {
                     self.add_incomplete_fact(
                         builder,
@@ -18041,6 +19925,48 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         metadata,
                     )?;
                 }
+            }
+        } else if is_from_reference {
+            if let ([argument], [source]) = (arguments, argument_values) {
+                // Deref coercion (`&Box<T>` to `&T`) makes the result address the
+                // deref target, not the argument's storage. It cannot happen when
+                // `T` is inferred from the argument alone, or when the referent has
+                // a proven sized primitive or array layout (no `Deref` to coerce
+                // through). Any other argument escapes into an unmodeled result.
+                let coercion_free = self
+                    .reference_conversion_infers_from_argument(builder, function)?
+                    || match self.reference_pointee(*argument) {
+                        RustPointerPointee::Type(referent) => {
+                            self.type_byte_size(builder, referent)?.is_some()
+                        }
+                        RustPointerPointee::Byte | RustPointerPointee::Unknown => false,
+                    };
+                if !coercion_free {
+                    self.add_incomplete_fact(
+                        builder,
+                        invoke,
+                        SemanticIncompleteSubject::Value(*source),
+                        SemanticIncompleteReason::Pointer(PointerIncompleteReason::ExternalEscape),
+                        metadata,
+                    )?;
+                    return Ok(());
+                }
+                let source = self.binding_value(*argument).unwrap_or(*source);
+                let metadata = self.metadata(normal)?;
+                // The conversion result exists only on the normal continuation.
+                self.append_effect(
+                    builder,
+                    normal,
+                    SemanticEffect::ValueFlow {
+                        kind: ValueFlowKind::Local,
+                        source,
+                        target: result,
+                    },
+                )?;
+                self.register_pointer_fact_target(source, result, normal, metadata);
+                self.propagate_pointer_facts_to_targets(source);
+                let pointee = self.reference_pointee(*argument);
+                self.pointer_pointees_by_value.insert(result, pointee);
             }
         } else if is_from_raw_parts {
             if let ([pointer_node, _length_node], [pointer, length]) = (arguments, argument_values)
@@ -18058,17 +19984,16 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     self.value_types
                         .insert(result, RustValueType::Declared(pointer_type));
                 }
-                let width = self
-                    .pointer_pointee_type(*pointer_node)
-                    .and_then(|element| {
-                        rust_type_byte_size(self.source, element).map(|multiplier| {
-                            PointerAccessWidth::ValueTimes {
-                                value: *length,
-                                multiplier,
-                            }
-                        })
-                    });
-                let width = width.unwrap_or(PointerAccessWidth::Unknown);
+                let width = match self.pointer_pointee_type(*pointer_node) {
+                    Some(element) => self.type_byte_size(builder, element)?.map(|multiplier| {
+                        PointerAccessWidth::ValueTimes {
+                            value: *length,
+                            multiplier,
+                        }
+                    }),
+                    None => None,
+                }
+                .unwrap_or(PointerAccessWidth::Unknown);
                 let pointer = self.binding_value(*pointer_node).unwrap_or(*pointer);
                 self.add_pointer_access(invoke, pointer, PointerAccessKind::Read, width, metadata);
                 if width == PointerAccessWidth::Unknown {
@@ -18170,18 +20095,21 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 metadata,
             )?;
         } else if is_box_new {
-            let byte_extent = arguments
+            let byte_extent = match arguments
                 .first()
                 .and_then(|argument| self.expression_type(*argument))
-                .and_then(|ty| match ty {
-                    RustValueType::Declared(type_node) => {
-                        rust_type_byte_size(self.source, type_node)
-                    }
+            {
+                Some(RustValueType::Declared(type_node)) => {
+                    self.type_byte_size(builder, type_node)?
+                }
+                Some(
                     RustValueType::Borrowed { .. }
                     | RustValueType::LiteralScalar(_)
                     | RustValueType::ArrayOf(_)
-                    | RustValueType::InferredBorrowed { .. } => None,
-                });
+                    | RustValueType::InferredBorrowed { .. },
+                )
+                | None => None,
+            };
             let origin = self.add_allocation_pointer_origin(
                 builder,
                 result,
@@ -18263,7 +20191,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     | RustValueType::ArrayOf(_)
                     | RustValueType::InferredBorrowed { .. } => None,
                 })
-                .and_then(|type_node| rust_type_byte_size(self.source, type_node));
+                .map(|type_node| self.type_byte_size(builder, type_node))
+                .transpose()?
+                .flatten();
             if let Some(pointee) = arguments.first().and_then(|argument| {
                 self.expression_type(*argument)
                     .and_then(|type_node| match type_node {
@@ -18533,7 +20463,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             } else if receiver_is_raw_pointer
                 && matches!(method, "read" | "read_unaligned" | "as_ref")
             {
-                let width = self.pointer_width_for_expression(receiver_node);
+                let width = self.pointer_width_for_expression(builder, receiver_node)?;
                 self.add_pointer_access(
                     invoke,
                     receiver_value,
@@ -18600,14 +20530,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 )?;
                 if let Some(offset_node) = arguments.first() {
                     let offset_value = argument_values.first().copied();
-                    let element_size =
-                        self.pointer_pointee(receiver_node)
-                            .and_then(|pointee| match pointee {
-                                RustPointerPointee::Type(element) => {
-                                    rust_type_byte_size(self.source, element)
-                                }
-                                RustPointerPointee::Byte => Some(1),
-                            });
+                    let element_size = match self.pointer_pointee(receiver_node) {
+                        Some(RustPointerPointee::Type(element)) => {
+                            self.type_byte_size(builder, element)?
+                        }
+                        Some(RustPointerPointee::Byte) => Some(1),
+                        Some(RustPointerPointee::Unknown) | None => None,
+                    };
                     let base_aliases = self
                         .pointer_origins_by_pointer
                         .get(&receiver_value)
@@ -18784,7 +20713,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let mut capture_environment_unresolved = false;
         if let Some(environment) = environment {
             for (index, capture) in target.captures.iter().enumerate() {
-                let captured = self.capture_source_value(capture);
+                let captured = self.capture_source_value(&capture.name, capture.declaration_start);
                 debug_assert!(
                     captured.is_some(),
                     "missing Rust capture source: name={} declaration_start={} closure={:?}",
@@ -19074,6 +21003,68 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     ) -> Result<ProgramPointId, RustLoweringError> {
         self.session
             .add_node_point(builder, unwrap_attributes(node), effects)
+    }
+
+    fn source_point(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        effects: Vec<SemanticEffect>,
+    ) -> Result<ProgramPointId, RustLoweringError> {
+        let node = unwrap_attributes(node);
+        let identity = self
+            .structural_node_index
+            .and_then(|index| index.identity(node));
+        self.session
+            .add_node_point_with_ast_identity(builder, node, effects, identity)
+    }
+
+    fn record_source_point(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        point: ProgramPointId,
+    ) -> Result<(), RustLoweringError> {
+        let node = unwrap_attributes(node);
+        if let Some(identity) = self
+            .structural_node_index
+            .and_then(|index| index.identity(node))
+        {
+            self.session
+                .record_node_point_source(builder, node, point, identity)?;
+        }
+        Ok(())
+    }
+
+    fn record_let_binding_sources(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        first: ProgramPointId,
+    ) -> Result<(), RustLoweringError> {
+        let Some(pattern) = node.child_by_field_name("pattern") else {
+            return Ok(());
+        };
+        let binders = rust_pattern_binding_identifiers(pattern)
+            .into_iter()
+            .filter_map(|name| {
+                let text = node_text(self.source, name)?;
+                self.local_declaration_value(text, name.start_byte())
+                    .map(|value| (value, name))
+            })
+            .collect::<HashMap<_, _>>();
+        let mut seen = HashSet::default();
+        let sites = builder
+            .assignment_points_since(first)
+            .filter_map(|(value, point)| {
+                let node = *binders.get(&value)?;
+                seen.insert((node.id(), point)).then_some((node, point))
+            })
+            .collect::<Vec<_>>();
+        for (node, point) in sites {
+            self.record_source_point(builder, node, point)?;
+        }
+        Ok(())
     }
 
     fn value_mapping(
@@ -19461,25 +21452,6 @@ fn rust_generic_type_argument(type_node: Node<'_>, index: usize) -> Option<Node<
         .nth(index)
 }
 
-fn rust_type_byte_size(source: &str, ty: Node<'_>) -> Option<u128> {
-    match ty.kind() {
-        "primitive_type" => match node_text(source, ty)?.trim() {
-            "i8" | "u8" | "bool" => Some(1),
-            "i16" | "u16" => Some(2),
-            "i32" | "u32" | "f32" | "char" => Some(4),
-            "i64" | "u64" | "f64" => Some(8),
-            "i128" | "u128" | "f128" => Some(16),
-            _ => None,
-        },
-        "array_type" => {
-            let element = ty.child_by_field_name("element")?;
-            let length = rust_integer_literal_value(source, ty.child_by_field_name("length")?)?;
-            rust_type_byte_size(source, element)?.checked_mul(length)
-        }
-        _ => None,
-    }
-}
-
 /// The `Self` type of the `impl` block this callable is declared in.
 /// Whether this expression is written by the assignment that contains it.
 ///
@@ -19567,7 +21539,7 @@ pub(crate) fn rust_declared_receiver_mode(
 
 /// What one struct declaration in this file states about one of its fields.
 #[derive(Debug, Clone)]
-struct RustFieldDeclaration<'tree> {
+struct RustFieldDeclaration {
     /// The field's own `field_identifier`, which is the identity two
     /// occurrences of that field must agree on to name one memory location.
     anchor: SourceAnchor,
@@ -19578,7 +21550,7 @@ struct RustFieldDeclaration<'tree> {
     /// access path resolve its next selector.
     shape: Option<RustValueShape>,
     /// The declared field type, from which a container's std identity is read.
-    declared_type: Option<Node<'tree>>,
+    declared_type: Option<RustSyntaxRange>,
     /// Where the declaring struct starts, so a type path that resolves to a
     /// different declaration of the same bare name takes none of its fields.
     owner_start: usize,
@@ -19586,10 +21558,11 @@ struct RustFieldDeclaration<'tree> {
 
 /// One `const` item of an inherent implementation, before its owner is
 /// resolved.
-struct RustAssociatedConstant<'tree> {
-    implementation: Node<'tree>,
-    owner: Node<'tree>,
-    item: Node<'tree>,
+#[derive(Debug, Clone)]
+struct RustAssociatedConstant {
+    implementation: RustSyntaxRange,
+    owner: RustSyntaxRange,
+    item: RustSyntaxRange,
 }
 
 /// Everything one Rust file states that every procedure lowered from it reads.
@@ -19598,7 +21571,8 @@ struct RustAssociatedConstant<'tree> {
 /// file at a time and never consults another. That is the same posture the
 /// Python adapter's `instance_field_proofs` takes, and it is stated here so a
 /// reader does not mistake any of these for a whole-crate proof.
-struct RustFileFacts<'tree> {
+#[derive(Debug, Clone)]
+struct RustFileFacts {
     /// Names that an item or `use` below file scope also binds, so a bare use
     /// of one proves no root item. An import this table cannot list, such as a
     /// glob outside any `mod`, could bind any name.
@@ -19610,19 +21584,19 @@ struct RustFileFacts<'tree> {
     integer_constants: HashMap<Box<str>, Option<u128>>,
     /// One unambiguous same-file bare function name and its declared return
     /// type. Duplicate names retain `None` rather than selecting by spelling.
-    function_return_types: HashMap<Box<str>, Option<Node<'tree>>>,
+    function_return_types: HashMap<Box<str>, Option<RustSyntaxRange>>,
     /// Same-file `fn` names whose declared return type owns no `Drop`.
     non_dropping_return_functions: HashMap<Box<str>, bool>,
     /// Every `(struct, field)` this file declares. `None` marks a pair the
     /// file states more than once, which no longer picks a declaration.
-    struct_fields: HashMap<(Box<str>, Box<str>), Option<RustFieldDeclaration<'tree>>>,
+    struct_fields: HashMap<(Box<str>, Box<str>), Option<RustFieldDeclaration>>,
     /// Unambiguous named-field struct bodies, including empty field sets.
     /// Kept only for this file lowering; duplicate declarations retain None.
-    struct_field_lists: HashMap<Box<str>, Option<Node<'tree>>>,
+    struct_field_lists: HashMap<Box<str>, Option<RustSyntaxRange>>,
     /// Same-module enum variants with no payload. Duplicates are ambiguous.
     unit_enum_variants: HashMap<(Box<str>, Box<str>, usize), bool>,
     /// Inherent associated `const` items by written owner spelling and name.
-    associated_constants: HashMap<(Box<str>, Box<str>), Vec<RustAssociatedConstant<'tree>>>,
+    associated_constants: HashMap<(Box<str>, Box<str>), Vec<RustAssociatedConstant>>,
     /// Qualified paths this file's top-level `use` items bind, keyed by the
     /// bound terminal name. `None` marks a name bound by more than one item,
     /// which no longer proves one path.
@@ -19637,24 +21611,214 @@ struct RustFileFacts<'tree> {
     /// Source-declared types for parameters, locals, statics, and constants.
     /// These are per-file facts reused by receiver matching and remain tied to
     /// this file's syntax tree.
-    typed_bindings: Vec<RustTypedBinding<'tree>>,
+    typed_bindings: Vec<RustTypedBinding>,
     /// Structured same-file static declarations and their lexical item scopes.
-    static_declarations: Vec<RustStaticDeclaration<'tree>>,
+    static_declarations: Vec<RustStaticDeclaration>,
     /// The value-namespace facts of every lexical item scope that declares a
     /// value item or a use, keyed by the scope node. One file prescan serves
     /// every procedure.
-    value_item_scopes: HashMap<usize, ValueItemScope<'tree>>,
+    value_item_scopes: HashMap<usize, ValueItemScope>,
     /// For every identifier node, the key in `value_item_scopes` of its nearest
     /// enclosing scope that has facts and is reachable by unqualified lookup,
     /// or `None` when there is none.
     identifier_scopes: HashMap<usize, Option<usize>>,
 }
 
-impl<'tree> RustFileFacts<'tree> {
+impl RustFileFacts {
+    fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        use brokk_bifrost_core::hash::allocated_table_slot_bytes;
+        let str_bytes = |text: &str| allocation_size(text.len());
+        let opt_path_bytes = |path: &Option<Vec<Box<str>>>| {
+            path.as_ref().map_or(0, |segments| {
+                allocation_size(
+                    segments
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Box<str>>()),
+                )
+                .saturating_add(
+                    segments
+                        .iter()
+                        .map(|segment| str_bytes(segment))
+                        .sum::<usize>(),
+                )
+            })
+        };
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_add(allocated_table_slot_bytes::<Box<str>>(
+                self.nested_item_names.capacity(),
+            ))
+            .saturating_add(
+                self.nested_item_names
+                    .iter()
+                    .map(|name| str_bytes(name))
+                    .sum::<usize>(),
+            )
+            .saturating_add(allocated_table_slot_bytes::<(Box<str>, Option<u128>)>(
+                self.integer_constants.capacity(),
+            ))
+            .saturating_add(
+                self.integer_constants
+                    .keys()
+                    .map(|name| str_bytes(name))
+                    .sum::<usize>(),
+            )
+            .saturating_add(allocated_table_slot_bytes::<(
+                Box<str>,
+                Option<RustSyntaxRange>,
+            )>(self.function_return_types.capacity()))
+            .saturating_add(
+                self.function_return_types
+                    .keys()
+                    .map(|name| str_bytes(name))
+                    .sum::<usize>(),
+            )
+            .saturating_add(allocated_table_slot_bytes::<(Box<str>, bool)>(
+                self.non_dropping_return_functions.capacity(),
+            ))
+            .saturating_add(
+                self.non_dropping_return_functions
+                    .keys()
+                    .map(|name| str_bytes(name))
+                    .sum::<usize>(),
+            )
+            .saturating_add(allocated_table_slot_bytes::<(
+                (Box<str>, Box<str>),
+                Option<RustFieldDeclaration>,
+            )>(self.struct_fields.capacity()))
+            .saturating_add(allocated_table_slot_bytes::<(
+                Box<str>,
+                Option<RustSyntaxRange>,
+            )>(self.struct_field_lists.capacity()))
+            .saturating_add(
+                self.struct_field_lists
+                    .keys()
+                    .map(|name| str_bytes(name))
+                    .sum::<usize>(),
+            )
+            .saturating_add(allocated_table_slot_bytes::<(
+                (Box<str>, Box<str>, usize),
+                bool,
+            )>(self.unit_enum_variants.capacity()))
+            .saturating_add(
+                self.unit_enum_variants
+                    .keys()
+                    .map(|(owner, variant, _)| str_bytes(owner).saturating_add(str_bytes(variant)))
+                    .sum::<usize>(),
+            )
+            .saturating_add(allocated_table_slot_bytes::<(
+                (Box<str>, Box<str>),
+                Vec<RustAssociatedConstant>,
+            )>(self.associated_constants.capacity()))
+            .saturating_add(allocated_table_slot_bytes::<(
+                Box<str>,
+                Option<Vec<Box<str>>>,
+            )>(self.use_bindings.capacity()))
+            .saturating_add(allocated_table_slot_bytes::<(
+                Box<str>,
+                Option<Vec<Box<str>>>,
+            )>(self.receiver_use_bindings.capacity()))
+            .saturating_add(allocated_table_slot_bytes::<Box<str>>(
+                self.shadowed_type_names.capacity(),
+            ))
+            .saturating_add(
+                self.shadowed_type_names
+                    .iter()
+                    .map(|name| str_bytes(name))
+                    .sum::<usize>(),
+            )
+            .saturating_add(allocation_size(
+                self.typed_bindings
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<RustTypedBinding>()),
+            ))
+            .saturating_add(
+                self.typed_bindings
+                    .iter()
+                    .map(|binding| str_bytes(&binding.name))
+                    .sum::<usize>(),
+            )
+            .saturating_add(allocation_size(
+                self.static_declarations
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<RustStaticDeclaration>()),
+            ))
+            .saturating_add(
+                self.static_declarations
+                    .iter()
+                    .map(|decl| str_bytes(&decl.name))
+                    .sum::<usize>(),
+            )
+            .saturating_add(allocated_table_slot_bytes::<(usize, ValueItemScope)>(
+                self.value_item_scopes.capacity(),
+            ))
+            .saturating_add(allocated_table_slot_bytes::<(usize, Option<usize>)>(
+                self.identifier_scopes.capacity(),
+            ));
+        for ((owner, field), decl) in &self.struct_fields {
+            bytes = bytes
+                .saturating_add(str_bytes(owner))
+                .saturating_add(str_bytes(field));
+            if let Some(shape) = decl.as_ref().and_then(|decl| decl.shape.as_ref()) {
+                bytes = bytes.saturating_add(shape.retained_bytes());
+            }
+        }
+        for ((owner, name), items) in &self.associated_constants {
+            bytes = bytes
+                .saturating_add(str_bytes(owner))
+                .saturating_add(str_bytes(name))
+                .saturating_add(allocation_size(
+                    items
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<RustAssociatedConstant>()),
+                ));
+        }
+        for (name, path) in &self.use_bindings {
+            bytes = bytes
+                .saturating_add(str_bytes(name))
+                .saturating_add(opt_path_bytes(path));
+        }
+        for (name, path) in &self.receiver_use_bindings {
+            bytes = bytes
+                .saturating_add(str_bytes(name))
+                .saturating_add(opt_path_bytes(path));
+        }
+        for scope in self.value_item_scopes.values() {
+            bytes = bytes
+                .saturating_add(allocated_table_slot_bytes::<(
+                    Box<str>,
+                    Option<RustSyntaxRange>,
+                )>(scope.declarations.capacity()))
+                .saturating_add(
+                    scope
+                        .declarations
+                        .keys()
+                        .map(|name| str_bytes(name))
+                        .sum::<usize>(),
+                )
+                .saturating_add(allocated_table_slot_bytes::<Box<str>>(
+                    scope.use_names.capacity(),
+                ))
+                .saturating_add(
+                    scope
+                        .use_names
+                        .iter()
+                        .map(|name| str_bytes(name))
+                        .sum::<usize>(),
+                );
+        }
+        bytes
+    }
+
     /// The fn, const or static item that an unqualified read of `name` at
     /// `node` provably denotes, or `None` when a use, an unexpanded macro, an
     /// attribute, a duplicate or an `extern` declaration could bind it instead.
-    fn locally_proven_value_item(&self, node: Node<'tree>, name: &str) -> Option<Node<'tree>> {
+    fn locally_proven_value_item<'tree>(
+        &self,
+        root: Node<'tree>,
+        node: Node<'tree>,
+        name: &str,
+    ) -> Option<Node<'tree>> {
         // Associated items are not unqualified lexical bindings. Modules end
         // the lexical search; blocks inherit their enclosing item namespace.
         // The prescan stored the nearest scope with facts for every identifier
@@ -19676,18 +21840,18 @@ impl<'tree> RustFileFacts<'tree> {
             }
             current = facts.enclosing;
         }
-        nearest_item
+        nearest_item.map(|anchor: RustSyntaxRange| anchor.resolve(root))
     }
 }
 
 /// Lexical value-namespace facts for one item scope: a source file, a block,
 /// or the body of a `mod` item.
-#[derive(Default)]
-struct ValueItemScope<'tree> {
+#[derive(Debug, Clone, Default)]
+struct ValueItemScope {
     /// The fn, const, static or unit-struct items by name. `None` marks a name declared
     /// more than once or an item with an outer attribute, which could change
     /// or replace it.
-    declarations: HashMap<Box<str>, Option<Node<'tree>>>,
+    declarations: HashMap<Box<str>, Option<RustSyntaxRange>>,
     /// A glob use or an unexpanded macro invocation in item or statement
     /// position can bind any name in this scope, so no name is proven here.
     opaque_names: bool,
@@ -19710,7 +21874,7 @@ fn rust_value_item_scopes<'tree>(
     source: &'tree str,
     tree: &'tree tree_sitter::Tree,
 ) -> (
-    HashMap<usize, ValueItemScope<'tree>>,
+    HashMap<usize, ValueItemScope>,
     HashMap<usize, Option<usize>>,
 ) {
     let mut scopes = HashMap::default();
@@ -19804,7 +21968,7 @@ fn rust_value_item_scopes<'tree>(
                     .declarations
                     .entry(name.into())
                     .and_modify(|previous| *previous = None)
-                    .or_insert(proven);
+                    .or_insert(proven.map(RustSyntaxRange::of));
             }
             // An `extern` block binds its statics and functions in this scope
             // but states no body to prove, so each name is unproven.
@@ -19905,22 +22069,23 @@ fn rust_module_owner_id(node: Node<'_>) -> usize {
     current.id()
 }
 
-struct RustStaticDeclaration<'tree> {
+#[derive(Debug, Clone)]
+struct RustStaticDeclaration {
     name: Box<str>,
-    name_node: Node<'tree>,
-    scope: Node<'tree>,
+    name_node: RustSyntaxRange,
+    scope: RustSyntaxRange,
 }
 
 #[derive(Debug, Clone)]
-struct RustTypedBinding<'tree> {
+struct RustTypedBinding {
     name: Box<str>,
     declaration_start: usize,
     visible_from: usize,
     scope_start: usize,
     scope_end: usize,
     kind: RustTypedBindingKind,
-    declared_type: Option<Node<'tree>>,
-    initializer: Option<Node<'tree>>,
+    declared_type: Option<RustSyntaxRange>,
+    initializer: Option<RustSyntaxRange>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19930,32 +22095,95 @@ enum RustTypedBindingKind {
     StaticOrConst,
 }
 
-fn rust_file_facts<'tree>(prepared: &'tree PreparedSyntaxTree) -> RustFileFacts<'tree> {
+fn rust_file_facts(prepared: &PreparedSyntaxTree) -> RustFileFacts {
     rust_file_facts_from_tree(prepared.source(), prepared.tree())
 }
 
 fn rust_file_facts_from_tree<'tree>(
     source: &'tree str,
     tree: &'tree tree_sitter::Tree,
-) -> RustFileFacts<'tree> {
+) -> RustFileFacts {
     let mut integer_constants: HashMap<Box<str>, Option<u128>> = HashMap::default();
-    let mut function_return_types: HashMap<Box<str>, Option<Node<'tree>>> = HashMap::default();
+    let mut function_return_types: HashMap<Box<str>, Option<RustSyntaxRange>> = HashMap::default();
     let mut nested_item_names: HashSet<Box<str>> = HashSet::default();
     let mut nested_unlisted_import = false;
     let mut non_dropping_return_functions: HashMap<Box<str>, bool> = HashMap::default();
-    let mut struct_fields: HashMap<(Box<str>, Box<str>), Option<RustFieldDeclaration<'tree>>> =
+    let mut struct_fields: HashMap<(Box<str>, Box<str>), Option<RustFieldDeclaration>> =
         HashMap::default();
-    let mut struct_field_lists = HashMap::default();
+    let mut struct_field_lists: HashMap<Box<str>, Option<RustSyntaxRange>> = HashMap::default();
     let mut unit_enum_variants: HashMap<(Box<str>, Box<str>, usize), bool> = HashMap::default();
     let mut associated_constants = HashMap::default();
     let mut type_owner_counts: HashMap<(Box<str>, usize), usize> = HashMap::default();
     let mut use_bindings: HashMap<Box<str>, Option<Vec<Box<str>>>> = HashMap::default();
     let mut receiver_use_bindings: HashMap<Box<str>, Option<Vec<Box<str>>>> = HashMap::default();
     let mut shadowed_type_names: HashSet<Box<str>> = HashSet::default();
+    // Type-namespace items other than structs (aliases, enums, unions, traits)
+    // that can bind a struct's written name at some use site.
+    let mut non_struct_type_names: HashSet<Box<str>> = HashSet::default();
+    // Names any `use` in the file (at any depth) imports from outside this
+    // crate's own paths (`crate`, `super`, `self`, or a sibling inline `mod`),
+    // or renames with `as`, or imports through an out-of-line `mod`.
+    struct UnrenamedImport {
+        owner: usize,
+        is_module_level: bool,
+        terminal: Box<str>,
+        segments: Vec<Box<str>>,
+    }
+    struct UseGlob<'tree> {
+        owner: usize,
+        is_module_level: bool,
+        block: Option<Node<'tree>>,
+        module_path: Vec<Box<str>>,
+        is_leading_absolute: bool,
+    }
+    let mut foreign_imported_names: HashSet<Box<str>> = HashSet::default();
+    let mut unrenamed_imports: Vec<UnrenamedImport> = Vec::new();
+    let mut use_globs: Vec<UseGlob<'tree>> = Vec::new();
+    let mut inline_mods_by_parent: HashMap<usize, HashMap<Box<str>, Option<usize>>> =
+        HashMap::default();
+    let mut inline_mod_parent: HashMap<usize, usize> = HashMap::default();
+    let mut module_use_names: HashMap<usize, HashSet<Box<str>>> = HashMap::default();
+    let mut modules_with_macro_items: HashSet<usize> = HashSet::default();
+    // Per module, the type-namespace items and explicit imports it declares
+    // itself; an explicit name in a module shadows a glob import of that name.
+    let mut module_type_names: HashMap<usize, HashSet<Box<str>>> = HashMap::default();
+    // Modules with a glob import from outside this crate's own paths, and
+    // whether any block (a function body) has one.
+    let mut foreign_glob_modules: HashSet<usize> = HashSet::default();
+    // Type names written inside a function block that holds a foreign glob:
+    // a block-scoped glob can redirect only names resolved within its block.
+    let mut block_glob_type_names: HashSet<Box<str>> = HashSet::default();
+    // Glob-bearing function blocks collected during the main walk, then scanned
+    // once without re-entering nested blocks already visited.
+    let mut glob_block_ids: HashSet<usize> = HashSet::default();
+    let mut glob_blocks: Vec<Node<'tree>> = Vec::new();
+    use brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix;
+    let module_level = |node: Node<'_>| {
+        node.parent().is_some_and(|parent| {
+            parent.kind() == "source_file"
+                || (parent.kind() == "declaration_list"
+                    && parent
+                        .parent()
+                        .is_some_and(|owner| owner.kind() == "mod_item"))
+        })
+    };
     let mut typed_bindings = Vec::new();
     let mut static_declarations = Vec::new();
     let mut stack = vec![tree.root_node()];
     while let Some(node) = stack.pop() {
+        if matches!(
+            node.kind(),
+            "enum_item" | "struct_item" | "union_item" | "type_item" | "trait_item" | "mod_item"
+        ) && module_level(node)
+            && let Some(name) = node
+                .child_by_field_name("name")
+                .and_then(|name| node_text(source, name))
+        {
+            module_type_names
+                .entry(rust_module_owner_id(node))
+                .or_default()
+                .insert(strip_raw_identifier_prefix(name).into());
+        }
         if matches!(
             node.kind(),
             "enum_item" | "struct_item" | "union_item" | "type_item"
@@ -19991,6 +22219,7 @@ fn rust_file_facts_from_tree<'tree>(
                     node.child_by_field_name("body"),
                 ) {
                     shadowed_type_names.insert(owner.into());
+                    non_struct_type_names.insert(strip_raw_identifier_prefix(owner).into());
                     for variant in named_children(body) {
                         if variant.kind() != "enum_variant"
                             || variant.child_by_field_name("body").is_some()
@@ -20021,7 +22250,7 @@ fn rust_file_facts_from_tree<'tree>(
                         function_return_types
                             .entry(name.into())
                             .and_modify(|unique| *unique = None)
-                            .or_insert(return_type);
+                            .or_insert(return_type.map(RustSyntaxRange::of));
                     } else if !parent.is_some_and(|parent| {
                         parent.kind() == "declaration_list"
                             && parent.parent().is_some_and(|owner| {
@@ -20052,21 +22281,23 @@ fn rust_file_facts_from_tree<'tree>(
                         .entry(name.into())
                         .and_modify(|body| *body = None)
                         .or_insert_with(|| {
-                            node.child_by_field_name("body").filter(|body| {
-                                body.kind() == "field_declaration_list"
-                                    && node.child_by_field_name("type_parameters").is_none_or(
-                                        |parameters| {
-                                            named_children(parameters).into_iter().all(
-                                                |parameter| {
-                                                    matches!(
-                                                        parameter.kind(),
-                                                        "lifetime" | "lifetime_parameter"
-                                                    )
-                                                },
-                                            )
-                                        },
-                                    )
-                            })
+                            node.child_by_field_name("body")
+                                .filter(|body| {
+                                    body.kind() == "field_declaration_list"
+                                        && node.child_by_field_name("type_parameters").is_none_or(
+                                            |parameters| {
+                                                named_children(parameters).into_iter().all(
+                                                    |parameter| {
+                                                        matches!(
+                                                            parameter.kind(),
+                                                            "lifetime" | "lifetime_parameter"
+                                                        )
+                                                    },
+                                                )
+                                            },
+                                        )
+                                })
+                                .map(RustSyntaxRange::of)
                         });
                     let fields = node
                         .child_by_field_name("body")
@@ -20094,7 +22325,9 @@ fn rust_file_facts_from_tree<'tree>(
                                 shape: field
                                     .child_by_field_name("type")
                                     .and_then(|ty| rust_declared_type_shape(source, ty)),
-                                declared_type: field.child_by_field_name("type"),
+                                declared_type: field
+                                    .child_by_field_name("type")
+                                    .map(RustSyntaxRange::of),
                                 owner_start: node.start_byte(),
                             });
                         match struct_fields.entry((name.into(), field_name.into())) {
@@ -20121,7 +22354,7 @@ fn rust_file_facts_from_tree<'tree>(
                         scope_start,
                         scope_end,
                         kind: RustTypedBindingKind::Parameter,
-                        declared_type: node.child_by_field_name("type"),
+                        declared_type: node.child_by_field_name("type").map(RustSyntaxRange::of),
                         initializer: None,
                     });
                 }
@@ -20137,7 +22370,7 @@ fn rust_file_facts_from_tree<'tree>(
                         scope_start,
                         scope_end,
                         kind: RustTypedBindingKind::Parameter,
-                        declared_type: Some(declared_type),
+                        declared_type: Some(RustSyntaxRange::of(declared_type)),
                         initializer: None,
                     });
                 }
@@ -20155,8 +22388,8 @@ fn rust_file_facts_from_tree<'tree>(
                         scope_start,
                         scope_end,
                         kind: RustTypedBindingKind::Local,
-                        declared_type: node.child_by_field_name("type"),
-                        initializer: node.child_by_field_name("value"),
+                        declared_type: node.child_by_field_name("type").map(RustSyntaxRange::of),
+                        initializer: node.child_by_field_name("value").map(RustSyntaxRange::of),
                     });
                 }
             }
@@ -20193,7 +22426,7 @@ fn rust_file_facts_from_tree<'tree>(
                         scope_start,
                         scope_end,
                         kind: RustTypedBindingKind::StaticOrConst,
-                        declared_type: node.child_by_field_name("type"),
+                        declared_type: node.child_by_field_name("type").map(RustSyntaxRange::of),
                         initializer: None,
                     });
                 }
@@ -20208,8 +22441,8 @@ fn rust_file_facts_from_tree<'tree>(
                 {
                     static_declarations.push(RustStaticDeclaration {
                         name: name.into(),
-                        name_node,
-                        scope,
+                        name_node: RustSyntaxRange::of(name_node),
+                        scope: RustSyntaxRange::of(scope),
                     });
                 }
             }
@@ -20235,15 +22468,66 @@ fn rust_file_facts_from_tree<'tree>(
                                 .entry((owner.into(), name.into()))
                                 .or_insert_with(Vec::new)
                                 .push(RustAssociatedConstant {
-                                    implementation: node,
-                                    owner: owner_node,
-                                    item,
+                                    implementation: RustSyntaxRange::of(node),
+                                    owner: RustSyntaxRange::of(owner_node),
+                                    item: RustSyntaxRange::of(item),
                                 });
                         }
                     }
                 }
             }
             "use_declaration" => {
+                if let Some(clause) = node.child_by_field_name("argument") {
+                    let owner = rust_module_owner_id(node);
+                    let is_module_level = module_level(node);
+                    let parsed = rust_use_clause_field_bindings(clause, source);
+                    if !parsed.globs.is_empty() {
+                        let block = if is_module_level {
+                            None
+                        } else {
+                            let mut scope = node.parent();
+                            while let Some(current) =
+                                scope.filter(|current| current.kind() != "block")
+                            {
+                                scope = current.parent();
+                            }
+                            scope
+                        };
+                        for glob in parsed.globs {
+                            use_globs.push(UseGlob {
+                                owner,
+                                is_module_level,
+                                block,
+                                module_path: glob.module_path,
+                                is_leading_absolute: glob.is_leading_absolute,
+                            });
+                        }
+                    }
+                    if is_module_level {
+                        let type_names = module_type_names.entry(owner).or_default();
+                        let use_names = module_use_names.entry(owner).or_default();
+                        for binding in &parsed.bindings {
+                            let normalized: Box<str> =
+                                strip_raw_identifier_prefix(&binding.terminal).into();
+                            type_names.insert(normalized.clone());
+                            use_names.insert(normalized);
+                        }
+                    }
+                    for binding in parsed.bindings {
+                        let normalized: Box<str> =
+                            strip_raw_identifier_prefix(&binding.terminal).into();
+                        if binding.is_renamed || binding.is_leading_absolute {
+                            foreign_imported_names.insert(normalized);
+                        } else {
+                            unrenamed_imports.push(UnrenamedImport {
+                                owner,
+                                is_module_level,
+                                terminal: normalized,
+                                segments: binding.segments,
+                            });
+                        }
+                    }
+                }
                 if node
                     .parent()
                     .is_some_and(|parent| parent.kind() != "source_file")
@@ -20300,11 +22584,180 @@ fn rust_file_facts_from_tree<'tree>(
                     .and_then(|name| node_text(source, name))
                 {
                     shadowed_type_names.insert(name.into());
+                    if node.kind() == "mod_item" {
+                        if module_level(node) {
+                            let normalized: Box<str> = strip_raw_identifier_prefix(name).into();
+                            let parent = rust_module_owner_id(node);
+                            let children = inline_mods_by_parent.entry(parent).or_default();
+                            if node.child_by_field_name("body").is_none() {
+                                children.insert(normalized, None);
+                            } else {
+                                children
+                                    .entry(normalized)
+                                    .and_modify(|slot| *slot = None)
+                                    .or_insert(Some(node.id()));
+                                inline_mod_parent.insert(node.id(), parent);
+                            }
+                        }
+                    } else {
+                        non_struct_type_names.insert(strip_raw_identifier_prefix(name).into());
+                    }
                 }
+            }
+            "macro_invocation" if module_level(node) => {
+                modules_with_macro_items.insert(rust_module_owner_id(node));
             }
             _ => {}
         }
         stack.extend(named_children(node));
+    }
+
+    let root_module_id = tree.root_node().id();
+    let module_path_stays_within_inline_modules =
+        |owner: usize, is_module_level: bool, module_path: &[Box<str>]| -> bool {
+            let Some((first, rest)) = module_path.split_first() else {
+                return false;
+            };
+            let (mut current, mut allow_super, remaining): (usize, bool, &[Box<str>]) =
+                match &**first {
+                    "crate" => (root_module_id, false, rest),
+                    "self" => (owner, false, rest),
+                    "super" => {
+                        let Some(&parent) = inline_mod_parent.get(&owner) else {
+                            return false;
+                        };
+                        (parent, true, rest)
+                    }
+                    _ if is_module_level => (owner, false, module_path),
+                    _ => return false,
+                };
+            for segment in remaining {
+                if allow_super && &**segment == "super" {
+                    let Some(&parent) = inline_mod_parent.get(&current) else {
+                        return false;
+                    };
+                    current = parent;
+                    continue;
+                }
+                allow_super = false;
+                if matches!(&**segment, "crate" | "self" | "super") {
+                    return false;
+                }
+                if modules_with_macro_items.contains(&current) {
+                    return false;
+                }
+                let normalized = strip_raw_identifier_prefix(segment);
+                if module_use_names
+                    .get(&current)
+                    .is_some_and(|uses| uses.contains(normalized))
+                {
+                    return false;
+                }
+                let Some(next) = inline_mods_by_parent
+                    .get(&current)
+                    .and_then(|children| children.get(normalized))
+                    .copied()
+                    .flatten()
+                else {
+                    return false;
+                };
+                current = next;
+            }
+            !modules_with_macro_items.contains(&current)
+        };
+    for glob in use_globs {
+        let local_glob = !glob.is_leading_absolute
+            && module_path_stays_within_inline_modules(
+                glob.owner,
+                glob.is_module_level,
+                &glob.module_path,
+            );
+        if !local_glob {
+            if glob.is_module_level {
+                foreign_glob_modules.insert(glob.owner);
+            } else if let Some(block) = glob.block
+                && glob_block_ids.insert(block.id())
+            {
+                glob_blocks.push(block);
+            }
+        }
+    }
+    if !glob_blocks.is_empty() {
+        let mut visited_glob_blocks: HashSet<usize> = HashSet::default();
+        for block in glob_blocks {
+            if !visited_glob_blocks.insert(block.id()) {
+                continue;
+            }
+            let mut pending = vec![block];
+            while let Some(current) = pending.pop() {
+                if current.kind() == "type_identifier"
+                    && let Some(name) = node_text(source, current)
+                {
+                    block_glob_type_names.insert(strip_raw_identifier_prefix(name).into());
+                }
+                for child in named_children(current) {
+                    if child.kind() == "block" && !visited_glob_blocks.insert(child.id()) {
+                        continue;
+                    }
+                    pending.push(child);
+                }
+            }
+        }
+    }
+    for import in unrenamed_imports {
+        let local_import = import
+            .segments
+            .split_last()
+            .is_some_and(|(_, module_path)| {
+                module_path_stays_within_inline_modules(
+                    import.owner,
+                    import.is_module_level,
+                    module_path,
+                )
+            });
+        if !local_import {
+            foreign_imported_names.insert(import.terminal);
+        }
+    }
+
+    // Field facts are keyed by the struct's written name, so a name that another
+    // type item (`type S = &'static super::S;` in a nested module), a renamed
+    // import (`use super::Ref as S;`), or an import of another crate's or
+    // out-of-line module's item, at any depth, can also bind has no file-wide
+    // field table: the written type at a use site may select the other item.
+    // An unrenamed import through `crate`, `super` or `self` within this file
+    // names this file's own struct, or a same-named one, which the duplicate
+    // rule above already refuses. A foreign glob lists no names, so it can
+    // redirect any name in a module that has it and does not declare or
+    // explicitly import that name itself (an explicit item shadows a glob); a
+    // glob in a function block can redirect only the type names written in that
+    // block.
+    let mut ambiguous_struct_names = non_struct_type_names;
+    ambiguous_struct_names.extend(foreign_imported_names);
+    ambiguous_struct_names.extend(
+        struct_field_lists
+            .keys()
+            .filter(|name| {
+                let normalized = strip_raw_identifier_prefix(name);
+                block_glob_type_names.contains(normalized)
+                    || foreign_glob_modules.iter().any(|module| {
+                        !module_type_names
+                            .get(module)
+                            .is_some_and(|names| names.contains(normalized))
+                    })
+            })
+            .map(|name| Box::<str>::from(strip_raw_identifier_prefix(name)))
+            .collect::<Vec<_>>(),
+    );
+    for ((owner, _), declaration) in &mut struct_fields {
+        if ambiguous_struct_names.contains(strip_raw_identifier_prefix(owner)) {
+            *declaration = None;
+        }
+    }
+    for (owner, body) in &mut struct_field_lists {
+        if ambiguous_struct_names.contains(strip_raw_identifier_prefix(owner)) {
+            *body = None;
+        }
     }
 
     // A type-namespace item declared anywhere in this file may shadow a
@@ -20373,6 +22826,14 @@ pub(crate) struct RustSourceRange {
 }
 
 impl RustSourceRange {
+    fn from_syntax(anchor: RustSyntaxRange) -> Self {
+        let bytes = anchor.byte_range();
+        Self {
+            start: bytes.start,
+            end: bytes.end,
+        }
+    }
+
     fn of(node: Node<'_>) -> Self {
         Self {
             start: node.start_byte(),
@@ -20510,10 +22971,21 @@ const RUST_PRELUDE_MODEL_OWNERS: &[(&[&str], &str)] = &[
     (&["alloc", "string", "String"], "alloc.string.String"),
 ];
 
+pub(crate) enum RustReceiverOwnerQuery<'a, 'tree> {
+    NominalType(Node<'tree>),
+    SelectedMember {
+        member_node: Node<'tree>,
+        owner: &'a str,
+        has_receiver: bool,
+        parameter_count: u32,
+    },
+}
+
 enum RustReceiverTypeWork<'tree> {
     Expression(Node<'tree>),
     DeclaredType(Node<'tree>),
     ModelReceiverCall {
+        member_node: Node<'tree>,
         member: Box<str>,
         parameter_count: u32,
     },
@@ -20525,7 +22997,7 @@ impl RustReceiverTypeFacts {
         Self::from_file_facts(&facts)
     }
 
-    fn from_file_facts(facts: &RustFileFacts<'_>) -> Self {
+    fn from_file_facts(facts: &RustFileFacts) -> Self {
         let mut bindings: HashMap<Box<str>, Vec<RustReceiverBindingFact>> = HashMap::default();
         for binding in &facts.typed_bindings {
             bindings
@@ -20537,8 +23009,8 @@ impl RustReceiverTypeFacts {
                     scope_start: binding.scope_start,
                     scope_end: binding.scope_end,
                     kind: binding.kind,
-                    declared_type: binding.declared_type.map(RustSourceRange::of),
-                    initializer: binding.initializer.map(RustSourceRange::of),
+                    declared_type: binding.declared_type.map(RustSourceRange::from_syntax),
+                    initializer: binding.initializer.map(RustSourceRange::from_syntax),
                 });
         }
         Self {
@@ -20546,7 +23018,9 @@ impl RustReceiverTypeFacts {
             function_return_types: facts
                 .function_return_types
                 .iter()
-                .map(|(name, return_type)| (name.clone(), return_type.map(RustSourceRange::of)))
+                .map(|(name, return_type)| {
+                    (name.clone(), return_type.map(RustSourceRange::from_syntax))
+                })
                 .collect(),
             use_bindings: facts.receiver_use_bindings.clone(),
             shadowed_type_names: facts.shadowed_type_names.clone(),
@@ -20562,16 +23036,9 @@ impl RustReceiverTypeFacts {
         tree: &tree_sitter::Tree,
         expression: Node<'_>,
         overlay: &SemanticModelOverlay,
-        nominal_owner: &mut dyn FnMut(Node<'_>) -> Option<String>,
+        query: &mut dyn FnMut(RustReceiverOwnerQuery<'_, '_>) -> Option<String>,
     ) -> Option<String> {
-        self.owner_of_expression_with_ownership(
-            source,
-            tree,
-            expression,
-            overlay,
-            nominal_owner,
-            None,
-        )
+        self.owner_of_expression_with_ownership(source, tree, expression, overlay, query, None)
     }
 
     fn owner_of_expression_with_ownership(
@@ -20580,7 +23047,7 @@ impl RustReceiverTypeFacts {
         tree: &tree_sitter::Tree,
         expression: Node<'_>,
         overlay: &SemanticModelOverlay,
-        nominal_owner: &mut dyn FnMut(Node<'_>) -> Option<String>,
+        query: &mut dyn FnMut(RustReceiverOwnerQuery<'_, '_>) -> Option<String>,
         ownership: Option<&RustOwnershipIndex<'_, '_>>,
     ) -> Option<String> {
         if !self.has_unresolved_receiver_binding(source, expression) {
@@ -20652,10 +23119,11 @@ impl RustReceiverTypeFacts {
                                     results.push(None);
                                     continue;
                                 };
-                                let Some(member) = function
-                                    .child_by_field_name("field")
-                                    .and_then(|field| node_text(source, field))
-                                else {
+                                let Some(field) = function.child_by_field_name("field") else {
+                                    results.push(None);
+                                    continue;
+                                };
+                                let Some(member) = node_text(source, field) else {
                                     results.push(None);
                                     continue;
                                 };
@@ -20665,6 +23133,7 @@ impl RustReceiverTypeFacts {
                                     continue;
                                 };
                                 pending.push(RustReceiverTypeWork::ModelReceiverCall {
+                                    member_node: field,
                                     member: member.into(),
                                     parameter_count,
                                 });
@@ -20672,13 +23141,7 @@ impl RustReceiverTypeFacts {
                             } else if matches!(function.kind(), "identifier" | "scoped_identifier")
                             {
                                 match self.path_call_return_type(
-                                    source,
-                                    tree,
-                                    function,
-                                    node,
-                                    overlay,
-                                    nominal_owner,
-                                    ownership,
+                                    source, tree, function, node, overlay, query, ownership,
                                 ) {
                                     Some(owner) => results.push(Some(owner)),
                                     None => results.push(None),
@@ -20691,9 +23154,10 @@ impl RustReceiverTypeFacts {
                     }
                 }
                 RustReceiverTypeWork::DeclaredType(ty) => {
-                    results.push(nominal_owner(ty));
+                    results.push(query(RustReceiverOwnerQuery::NominalType(ty)));
                 }
                 RustReceiverTypeWork::ModelReceiverCall {
+                    member_node,
                     member,
                     parameter_count,
                 } => {
@@ -20701,9 +23165,18 @@ impl RustReceiverTypeFacts {
                         results.push(None);
                         continue;
                     };
+                    let Some(selected_owner) = query(RustReceiverOwnerQuery::SelectedMember {
+                        member_node,
+                        owner: &receiver_owner,
+                        has_receiver: true,
+                        parameter_count,
+                    }) else {
+                        results.push(None);
+                        continue;
+                    };
                     results.push(self.model_call_return_type(
                         overlay,
-                        &receiver_owner,
+                        &selected_owner,
                         &member,
                         true,
                         parameter_count,
@@ -20922,7 +23395,7 @@ impl RustReceiverTypeFacts {
         function: Node<'_>,
         call: Node<'_>,
         overlay: &SemanticModelOverlay,
-        nominal_owner: &mut dyn FnMut(Node<'_>) -> Option<String>,
+        query: &mut dyn FnMut(RustReceiverOwnerQuery<'_, '_>) -> Option<String>,
         ownership: Option<&RustOwnershipIndex<'_, '_>>,
     ) -> Option<String> {
         let segments = brokk_bifrost_rust::graph_support::rust_path_segments(function)?;
@@ -20932,6 +23405,7 @@ impl RustReceiverTypeFacts {
             .collect::<Option<Vec<_>>>()?;
         let call_start = call.start_byte();
         if names.len() > 1 {
+            let terminal = *segments.last()?;
             let member = names.last()?;
             let parameter_count = u32::try_from(call_arguments(call).len()).ok()?;
             if let Some(ownership) = ownership {
@@ -20939,12 +23413,13 @@ impl RustReceiverTypeFacts {
                     let mut expected = standard_owner_path.to_vec();
                     expected.push(member.as_str());
                     if ownership.resolves_standard_path(function, &expected)
-                        && let Some(return_owner) = self.model_call_return_type(
+                        && let Some(return_owner) = self.selected_static_model_call_return_type(
                             overlay,
+                            terminal,
                             model_owner,
                             member,
-                            false,
                             parameter_count,
+                            query,
                         )
                     {
                         return Some(return_owner);
@@ -20971,13 +23446,51 @@ impl RustReceiverTypeFacts {
                 );
             }
             let return_type = self.function_return_types.get(name.as_str())?.as_ref()?;
-            return rust_node_at_range(tree, *return_type).and_then(nominal_owner);
+            return rust_node_at_range(tree, *return_type)
+                .and_then(|ty| query(RustReceiverOwnerQuery::NominalType(ty)));
         }
+        let terminal = *segments.last()?;
         let mut full_path = self.qualified_path_segments(names, call_start)?;
         let member = full_path.pop()?;
         let owner = full_path.join(".");
         let parameter_count = u32::try_from(call_arguments(call).len()).ok()?;
-        self.model_call_return_type(overlay, &owner, &member, false, parameter_count)
+        self.selected_static_model_call_return_type(
+            overlay,
+            terminal,
+            &owner,
+            &member,
+            parameter_count,
+            query,
+        )
+    }
+
+    /// Return the modeled owner of a receiverless qualified call only after
+    /// type-owner member selection proves the callable (inherent impl bounds,
+    /// specialization, and absence of competing traits). Scoped receiverful
+    /// calls stay unresolved here and rely on the full selected call/result proof.
+    fn selected_static_model_call_return_type(
+        &self,
+        overlay: &SemanticModelOverlay,
+        terminal: Node<'_>,
+        owner: &str,
+        member: &str,
+        parameter_count: u32,
+        query: &mut dyn FnMut(RustReceiverOwnerQuery<'_, '_>) -> Option<String>,
+    ) -> Option<String> {
+        let owner_symbol = unique_rust_model_symbol(overlay, owner)?;
+        let selected_owner = match owner_symbol.kind {
+            SemanticModelSymbolKind::Module => owner_symbol.qualified_name.clone(),
+            SemanticModelSymbolKind::Struct
+            | SemanticModelSymbolKind::Enum
+            | SemanticModelSymbolKind::Union => query(RustReceiverOwnerQuery::SelectedMember {
+                member_node: terminal,
+                owner: &owner_symbol.qualified_name,
+                has_receiver: false,
+                parameter_count,
+            })?,
+            _ => return None,
+        };
+        self.model_call_return_type(overlay, &selected_owner, member, false, parameter_count)
     }
 
     fn model_call_return_type(
@@ -21140,6 +23653,176 @@ fn rust_use_clause_bindings(clause: Node<'_>, source: &str) -> Option<Vec<RustUs
         "use_list" => rust_use_list_bindings(clause, Vec::new(), source),
         _ => None,
     }
+}
+
+fn rust_use_path_segments_with_root(node: Node<'_>, source: &str) -> Option<(Vec<Box<str>>, bool)> {
+    if !matches!(
+        node.kind(),
+        "identifier" | "crate" | "self" | "super" | "scoped_identifier"
+    ) {
+        return None;
+    }
+    let segments = brokk_bifrost_rust::graph_support::rust_path_segments(node)?;
+    if segments
+        .iter()
+        .any(|segment| !matches!(segment.kind(), "identifier" | "crate" | "self" | "super"))
+    {
+        return None;
+    }
+    let leading_absolute =
+        brokk_bifrost_rust::graph_support::rust_outermost_path_is_leading_absolute(node);
+    let names = segments
+        .into_iter()
+        .map(|segment| {
+            Some(
+                source
+                    .get(segment.start_byte()..segment.end_byte())?
+                    .trim()
+                    .to_string()
+                    .into_boxed_str(),
+            )
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some((names, leading_absolute))
+}
+
+struct RustUseFieldBinding {
+    terminal: Box<str>,
+    segments: Vec<Box<str>>,
+    is_renamed: bool,
+    is_leading_absolute: bool,
+}
+
+struct RustUseFieldGlob {
+    module_path: Vec<Box<str>>,
+    is_leading_absolute: bool,
+}
+
+struct RustUseFieldClause {
+    bindings: Vec<RustUseFieldBinding>,
+    globs: Vec<RustUseFieldGlob>,
+}
+
+fn rust_use_clause_field_bindings(clause: Node<'_>, source: &str) -> RustUseFieldClause {
+    use brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix;
+    let mut pending = vec![(clause, Vec::<Box<str>>::new(), false)];
+    let mut bindings = Vec::new();
+    let mut globs = Vec::new();
+    while let Some((node, prefix, prefix_absolute)) = pending.pop() {
+        match node.kind() {
+            "use_as_clause" => {
+                let Some(alias) = node
+                    .child_by_field_name("alias")
+                    .and_then(|alias| node_text(source, alias))
+                else {
+                    continue;
+                };
+                if alias == "_" {
+                    continue;
+                }
+                let mut path = prefix;
+                let mut leading_absolute = prefix_absolute;
+                let mut target_is_self = false;
+                if let Some(target) = node.child_by_field_name("path") {
+                    if target.kind() == "self" {
+                        target_is_self = true;
+                    } else if let Some((segments, target_absolute)) =
+                        rust_use_path_segments_with_root(target, source)
+                    {
+                        leading_absolute |= path.is_empty() && target_absolute;
+                        path.extend(segments);
+                    }
+                }
+                let is_renamed = target_is_self
+                    || path.last().is_none_or(|last| {
+                        strip_raw_identifier_prefix(last) != strip_raw_identifier_prefix(alias)
+                    });
+                bindings.push(RustUseFieldBinding {
+                    terminal: alias.into(),
+                    segments: path,
+                    is_renamed,
+                    is_leading_absolute: leading_absolute,
+                });
+            }
+            "scoped_use_list" => {
+                let mut nested_prefix = prefix;
+                let mut nested_absolute = prefix_absolute;
+                if let Some(path) = node.child_by_field_name("path") {
+                    if let Some((segments, path_absolute)) =
+                        rust_use_path_segments_with_root(path, source)
+                    {
+                        nested_absolute |= nested_prefix.is_empty() && path_absolute;
+                        nested_prefix.extend(segments);
+                    } else {
+                        nested_absolute = true;
+                        nested_prefix.clear();
+                    }
+                } else if node.child(0).is_some_and(|child| child.kind() == "::") {
+                    nested_absolute = true;
+                }
+                if let Some(list) = node.child_by_field_name("list") {
+                    pending.push((list, nested_prefix, nested_absolute));
+                }
+            }
+            "use_list" => {
+                for child in named_children(node).into_iter().rev() {
+                    pending.push((child, prefix.clone(), prefix_absolute));
+                }
+            }
+            "use_wildcard" => {
+                let mut module_path = prefix;
+                let mut leading_absolute =
+                    prefix_absolute || node.child(0).is_some_and(|child| child.kind() == "::");
+                if let Some(target) = node.named_child(0) {
+                    if let Some((segments, target_absolute)) =
+                        rust_use_path_segments_with_root(target, source)
+                    {
+                        leading_absolute |= module_path.is_empty() && target_absolute;
+                        module_path.extend(segments);
+                    } else {
+                        leading_absolute = true;
+                        module_path.clear();
+                    }
+                }
+                globs.push(RustUseFieldGlob {
+                    module_path,
+                    is_leading_absolute: leading_absolute,
+                });
+            }
+            "identifier" => {
+                if let Some(name) = node_text(source, node) {
+                    let name: Box<str> = name.into();
+                    let mut path = prefix;
+                    path.push(name.clone());
+                    bindings.push(RustUseFieldBinding {
+                        terminal: name,
+                        segments: path,
+                        is_renamed: false,
+                        is_leading_absolute: prefix_absolute,
+                    });
+                }
+            }
+            "scoped_identifier" => {
+                if let Some((segments, path_absolute)) =
+                    rust_use_path_segments_with_root(node, source)
+                {
+                    let leading_absolute = prefix_absolute || (prefix.is_empty() && path_absolute);
+                    let mut path = prefix;
+                    path.extend(segments);
+                    if let Some(terminal) = path.last().cloned() {
+                        bindings.push(RustUseFieldBinding {
+                            terminal,
+                            segments: path,
+                            is_renamed: false,
+                            is_leading_absolute: leading_absolute,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    RustUseFieldClause { bindings, globs }
 }
 
 fn rust_receiver_use_alias_clause_bindings(
@@ -22240,6 +24923,90 @@ mod semantic_lowering_tests {
         );
     }
 
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "4633704f899f: range pruning must preserve guarded operands in base-only semantic IR"
+    )]
+    fn range_local_call_owners_cover_persisted_macro_operands_and_nested_procedures() {
+        let source = r#"
+fn helper() -> u8 { 1 }
+fn outer() {
+    log::info!("{}", matches!(helper(), 1));
+    fn inner() { helper(); }
+    let _ = || helper();
+}
+fn macro_closure() { let _ = matches!(|| helper(), _); }
+"#;
+        let procedures = lower_fixture(source);
+        let file = ProjectFile::new(std::env::temp_dir(), "capture.rs");
+        let key = semantic_artifact_key_from_content(
+            &file,
+            LanguageDialect::Standard(Language::Rust),
+            ContentIdentity::hash_bytes(source.as_bytes()),
+            None,
+            RustSemanticLowerer.identity(),
+        )
+        .expect("fixture artifact key");
+        let mut base_only = procedures.clone();
+        for parts in &mut base_only {
+            drop(parts.take_candidate_macro_alternate_parts());
+        }
+        let base_only =
+            SemanticArtifact::try_new(key.clone(), RustSemanticLowerer.capabilities(), base_only)
+                .expect("base-only IR validates");
+        let guarded =
+            SemanticArtifact::try_new(key, RustSemanticLowerer.capabilities(), procedures)
+                .expect("guarded IR validates");
+
+        for (prefix, kind, alternate_only) in [
+            ("matches!(helper()", ProcedureKind::Function, true),
+            ("fn inner() { helper()", ProcedureKind::LocalFunction, false),
+            ("let _ = || helper()", ProcedureKind::Closure, false),
+            ("matches!(|| helper()", ProcedureKind::Closure, false),
+        ] {
+            let start_byte = source.find(prefix).unwrap() + prefix.find("helper()").unwrap();
+            let end_byte = start_byte + "helper()".len();
+            let range = brokk_bifrost_core::analyzer::Range {
+                start_byte,
+                end_byte,
+                start_line: 0,
+                end_line: 0,
+            };
+            let owns_exact_call = |body: &ProcedureSemantics| {
+                body.call_sites().iter().any(|call| {
+                    let span = body
+                        .source_mapping(call.source)
+                        .unwrap()
+                        .locator
+                        .anchor()
+                        .span();
+                    span.start_byte() as usize == start_byte && span.end_byte() as usize == end_byte
+                })
+            };
+            let owners = guarded
+                .procedures()
+                .iter()
+                .filter(|base| {
+                    owns_exact_call(base)
+                        || base
+                            .candidate_macro_alternate()
+                            .is_some_and(|(alternate, _)| owns_exact_call(alternate))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(owners.len(), 1, "{prefix}");
+            let owner = owners[0];
+            assert_eq!(owner.kind(), kind, "{prefix}");
+            assert_eq!(!owns_exact_call(owner), alternate_only, "{prefix}");
+            for artifact in [&base_only, &guarded] {
+                let candidates = artifact.source_call_candidate_procedures(range, true);
+                assert!(candidates.contains(&owner.id()), "{prefix}: {candidates:?}");
+                if matches!(kind, ProcedureKind::LocalFunction) || prefix.starts_with("let") {
+                    assert_eq!(candidates, [owner.id()], "{prefix}");
+                }
+            }
+        }
+    }
+
     pub(super) fn prepare_fixture(source: &str) -> PreparedSyntaxTree {
         let mut parser = tree_sitter::Parser::new();
         parser
@@ -22358,12 +25125,53 @@ mod semantic_lowering_tests {
         .unwrap();
         assert_ne!(tight[0].partial.outcome, brokk_bifrost_semantic::analyzer::semantic::partial_flow::fixpoint::PartialFlowOutcome::Complete);
         assert_ne!(identity, tight[0].materialization_id());
-        // Same-key, same-span materializations must still distinguish alternate
-        // operand content even though their refused base rows are identical.
+        // Same-key, identical-base materializations must still distinguish
+        // guarded alternate content so the artifact fingerprint cannot drop
+        // the alternate section. We mutate only the detached guarded alternate
+        // on the same lowered fixture so the content-bound artifact key and
+        // every base row remain identical.
+        let mut alternate_changed_parts = lower_fixture(source);
+        let (mut alternate_parts, candidates) = alternate_changed_parts[0]
+            .take_candidate_macro_alternate_parts()
+            .expect("candidate macro alternate");
+        alternate_parts.properties.is_synthetic = !alternate_parts.properties.is_synthetic;
+        alternate_changed_parts[0].attach_candidate_macro_alternate(alternate_parts, candidates);
+        let alternate_changed = SemanticArtifact::try_new(
+            artifact.key().clone(),
+            RustSemanticLowerer.capabilities(),
+            alternate_changed_parts,
+        )
+        .unwrap();
+        assert_eq!(artifact.key(), alternate_changed.key());
+        assert_eq!(
+            artifact.procedures()[0].call_sites(),
+            alternate_changed.procedures()[0].call_sites()
+        );
+        assert_eq!(
+            artifact.procedures()[0].points(),
+            alternate_changed.procedures()[0].points()
+        );
+        assert_ne!(
+            artifact.materialization_id(),
+            alternate_changed.materialization_id()
+        );
+        assert_ne!(
+            artifact.procedures()[0].candidate_macro_alternate_materialization_id(),
+            alternate_changed.procedures()[0].candidate_macro_alternate_materialization_id()
+        );
         let changed_source = "fn example(x: &str, y: &str) { log::info!(\"{y}\"); }";
+        // The artifact key names the content its structural identities belong to.
+        let changed_key = semantic_artifact_key_from_content(
+            &file,
+            LanguageDialect::Standard(Language::Rust),
+            ContentIdentity::hash_bytes(changed_source.as_bytes()),
+            None,
+            RustSemanticLowerer.identity(),
+        )
+        .unwrap();
         let changed_artifact = Arc::new(
             SemanticArtifact::try_new(
-                artifact.key().clone(),
+                changed_key,
                 RustSemanticLowerer.capabilities(),
                 lower_fixture(changed_source),
             )
@@ -23585,6 +26393,949 @@ fn subject() { let _callback = opaque!(|| 1); }"#,
     }
 
     #[test]
+    #[hardwon("#4318: raw address macro operands were recorded as pointee reads")]
+    fn address_macro_reborrows_never_load_the_addressed_storage() {
+        for member in ["addr_of", "addr_of_mut"] {
+            for place in ["*p", "(*p).a", "x.a"] {
+                let parameter = if place == "x.a" { "x: P" } else { "p: *mut P" };
+                let source = format!(
+                    "struct P {{ a: i32 }} fn f({parameter}) {{ let q = core::ptr::{member}!({place}); }}"
+                );
+                let parts = lower_fixture(&source);
+                let (alternate, _) = parts[0].candidate_macro_alternate_parts().unwrap();
+                assert!(alternate.pointer_accesses.is_empty(), "{source}");
+                assert!(
+                    !alternate
+                        .points
+                        .iter()
+                        .flat_map(|point| &point.events)
+                        .any(|event| matches!(
+                            event.effect,
+                            SemanticEffect::ValueFlow {
+                                kind: ValueFlowKind::MemoryLoad { .. },
+                                ..
+                            } | SemanticEffect::MemoryLoad { .. }
+                        )),
+                    "{source}"
+                );
+                assert_artifact_builds(parts, &source);
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_origin_reborrow_access_is_located_at_the_final_dereference() {
+        for member in ["addr_of", "addr_of_mut"] {
+            let source = format!(
+                "fn f(p: *mut i32) {{ let q = core::ptr::{member}!(*p); unsafe {{ let value = *q; }} }}"
+            );
+            let parts = lower_fixture(&source);
+            let (alternate, _) = parts[0].candidate_macro_alternate_parts().unwrap();
+            let [access] = alternate.pointer_accesses.as_slice() else {
+                panic!("only *q is a read: {:?}", alternate.pointer_accesses);
+            };
+            assert_eq!(access.width, PointerAccessWidth::Exact(4));
+            let span = alternate.source_mappings[access.source.index()]
+                .locator
+                .anchor()
+                .span();
+            assert_eq!(
+                &source[span.start_byte() as usize..span.end_byte() as usize],
+                "*q"
+            );
+            assert_artifact_builds(parts, &source);
+        }
+    }
+
+    #[test]
+    #[hardwon("#4318: unsupported indexed address operands were evaluated as reads")]
+    fn indexed_address_macros_keep_the_opaque_incomplete_boundary() {
+        for member in ["addr_of", "addr_of_mut"] {
+            for place in ["array[index]", "(*p)[index]", "array[side_effect()]"] {
+                let source = format!(
+                    "fn f(array: [i32; 2], p: *const [i32; 2], index: usize) {{ let q = core::ptr::{member}!({place}); }}"
+                );
+                let parts = lower_fixture(&source);
+                let procedure = &parts[0];
+                assert!(procedure.pointer_origins.is_empty());
+                if let Some((alternate, records)) = procedure.candidate_macro_alternate_parts() {
+                    assert!(
+                        records
+                            .iter()
+                            .all(|record| record.realization != CandidateRealization::Intrinsic)
+                    );
+                    assert!(alternate.pointer_origins.is_empty());
+                    assert!(alternate.pointer_accesses.is_empty());
+                    assert!(
+                        !alternate.points.iter().flat_map(|point| &point.events).any(
+                            |event| matches!(
+                                event.effect,
+                                SemanticEffect::MemoryLoad { .. }
+                                    | SemanticEffect::ValueFlow {
+                                        kind: ValueFlowKind::MemoryLoad { .. },
+                                        ..
+                                    }
+                            )
+                        )
+                    );
+                }
+                assert!(procedure.incomplete_facts.iter().any(|fact| fact.reason
+                    == SemanticIncompleteReason::Pointer(
+                        PointerIncompleteReason::UnsupportedOperation
+                    )));
+                assert_artifact_builds(parts, &source);
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#4318: inferred raw pointer results silently lost their dereference accesses")]
+    fn inferred_address_and_conversion_results_keep_unknown_width_accesses() {
+        for (value, initializer) in [
+            ("1i32", "core::ptr::addr_of!(x)"),
+            ("1i32", "core::ptr::from_ref(&x)"),
+            ("make()", "core::ptr::from_ref(&x)"),
+            ("P { a: 1 }", "core::ptr::from_ref(&x.a)"),
+            ("P { a: 1 }", "core::ptr::from_mut(&mut x.a)"),
+        ] {
+            let source = format!(
+                "struct P {{ a: i32 }} fn f() {{ let mut x = {value}; let p = {initializer}; unsafe {{ let value = *p; }} }}"
+            );
+            let parts = lower_fixture(&source);
+            let procedure = parts[0]
+                .candidate_macro_alternate_parts()
+                .map_or(&parts[0], |(alternate, _)| alternate);
+            assert_eq!(procedure.pointer_origins.len(), 1, "{source}");
+            assert!(
+                procedure
+                    .pointer_accesses
+                    .iter()
+                    .any(|access| access.width == PointerAccessWidth::Unknown),
+                "{source}: {:?}",
+                procedure.pointer_accesses
+            );
+            assert!(
+                procedure.incomplete_facts.iter().any(|fact| fact.reason
+                    == SemanticIncompleteReason::Pointer(PointerIncompleteReason::UnknownLayout)),
+                "{source}"
+            );
+            // #14334: a typed access gap did not explain the origin's missing extent.
+            let origin = &procedure.pointer_origins[0];
+            assert!(
+                procedure.incomplete_facts.iter().any(|fact| {
+                    fact.subject == SemanticIncompleteSubject::PointerOrigin(origin.id)
+                        && fact.point == origin.point
+                        && fact.source == origin.source
+                        && fact.reason
+                            == SemanticIncompleteReason::Pointer(
+                                PointerIncompleteReason::UnknownAllocationExtent,
+                            )
+                }),
+                "{source}: {:?}",
+                procedure.incomplete_facts
+            );
+            assert_artifact_builds(parts, &source);
+        }
+        let source =
+            "fn f<T>() { let p: *const T = core::ptr::dangling(); unsafe { let value = *p; } }";
+        let parts = lower_fixture(source);
+        assert!(parts[0].pointer_origins.is_empty());
+        assert!(
+            parts[0]
+                .pointer_accesses
+                .iter()
+                .any(|access| access.width == PointerAccessWidth::Unknown)
+        );
+        assert!(parts[0].incomplete_facts.iter().any(|fact| fact.reason
+            == SemanticIncompleteReason::Pointer(PointerIncompleteReason::UnknownLayout)));
+        assert_artifact_builds(parts, source);
+    }
+
+    #[test]
+    #[hardwon("#4318: opaque address macros lost exact stack and field origins")]
+    fn address_macros_reuse_raw_borrow_places_only_in_guarded_alternates() {
+        for root in ["core", "std"] {
+            let source = format!(
+                "struct P {{ a: i32, b: i32 }} fn f() {{ let mut x = P {{ a: 1, b: 2 }}; let whole = {root}::ptr::addr_of_mut!(x); let a = {root}::ptr::addr_of!(x.a); let b = {root}::ptr::addr_of_mut!(x.b); }}"
+            );
+            let parts = lower_fixture(&source);
+            let base = &parts[0];
+            assert!(base.pointer_origins.is_empty());
+            let (alternate, records) = base
+                .candidate_macro_alternate_parts()
+                .expect("guarded address macros");
+            assert_eq!(records.len(), 3);
+            assert!(
+                records
+                    .iter()
+                    .all(|record| record.realization == CandidateRealization::Intrinsic)
+            );
+            assert_eq!(alternate.pointer_origins.len(), 3);
+            assert!(base.values.iter().chain(&alternate.values).all(|value| {
+                value.actual_borrow == crate::analyzer::semantic::ActualBorrowKind::Unknown
+            }));
+            assert_eq!(
+                alternate
+                    .pointer_origins
+                    .iter()
+                    .filter(|origin| matches!(
+                        origin.kind,
+                        PointerOriginKind::StackPlace {
+                            place: SemanticPlace::MemoryLocation(_)
+                        }
+                    ))
+                    .count(),
+                2
+            );
+            assert!(
+                alternate
+                    .pointer_aliases
+                    .iter()
+                    .all(|alias| alias.strength == PointerRelationStrength::Must
+                        && alias.byte_offset == PointerByteOffset::Exact(0))
+            );
+            assert_artifact_builds(parts, &source);
+        }
+        let source = "macro_rules! addr_of { ($x:expr) => { 0usize } } fn f() { let x = 1; let p = addr_of!(x); }";
+        let parts = lower_fixture(source);
+        assert!(parts[0].pointer_origins.is_empty());
+        if let Some((alternate, _)) = parts[0].candidate_macro_alternate_parts() {
+            assert!(alternate.pointer_origins.is_empty());
+        }
+        assert!(parts[0].incomplete_facts.iter().any(|fact| matches!(
+            fact.reason,
+            SemanticIncompleteReason::Pointer(PointerIncompleteReason::UnsupportedOperation)
+        )));
+        assert_artifact_builds(parts, source);
+    }
+
+    #[test]
+    #[hardwon(
+        "#13483: pointer-write identity ignored value shadows; #14334: primitive spelling hid layout shadowing"
+    )]
+    fn standard_pointer_write_accesses_require_proven_ownership() {
+        for root in ["std", "core"] {
+            for (member, kind, arguments) in [
+                ("write", PointerAccessKind::Write, "p, 42"),
+                ("write_unaligned", PointerAccessKind::Write, "p, 42"),
+                ("read", PointerAccessKind::Read, "p"),
+                ("read_unaligned", PointerAccessKind::Read, "p"),
+            ] {
+                for (prefix, path) in [
+                    (String::new(), format!("{root}::ptr::{member}")),
+                    (format!("use {root}::ptr as raw;"), format!("raw::{member}")),
+                    (format!("use {root}::ptr::{member};"), member.to_owned()),
+                    (
+                        format!("use {root}::ptr::{member} as store;"),
+                        "store".into(),
+                    ),
+                ] {
+                    let source = format!(
+                        "{prefix} fn f(p: *mut i32) {{ unsafe {{ {path}::<i32>({arguments}); }} }}"
+                    );
+                    let parts = lower_fixture(&source);
+                    let procedure = &parts[0];
+                    if kind == PointerAccessKind::Write {
+                        assert!(
+                            procedure.pointer_accesses.is_empty(),
+                            "native source has no selected standard-root certificate: {source}"
+                        );
+                        assert!(
+                            procedure.incomplete_facts.iter().any(|fact| matches!(
+                                fact.reason,
+                                SemanticIncompleteReason::Pointer(
+                                    PointerIncompleteReason::ExternalEscape
+                                )
+                            )),
+                            "unproved write keeps its pointer escape: {source}"
+                        );
+                        assert_artifact_builds(parts, &source);
+                        continue;
+                    }
+                    let [access] = procedure.pointer_accesses.as_slice() else {
+                        panic!(
+                            "expected one access: {source}: {:?}",
+                            procedure.pointer_accesses
+                        );
+                    };
+                    assert_eq!(access.kind, kind, "{source}");
+                    assert_eq!(access.width, PointerAccessWidth::Exact(4), "{source}");
+                    let pointer = procedure
+                        .values
+                        .iter()
+                        .find(|value| {
+                            matches!(&value.kind,
+                        SemanticValueKind::Parameter { name: Some(name), .. } if &**name == "p")
+                        })
+                        .unwrap()
+                        .id;
+                    assert_eq!(access.pointer, pointer, "{source}");
+                    assert!(
+                        !procedure.incomplete_facts.iter().any(|fact| matches!(
+                            fact.reason,
+                            SemanticIncompleteReason::Pointer(
+                                PointerIncompleteReason::ExternalEscape
+                            )
+                        )),
+                        "{source}"
+                    );
+                    assert_artifact_builds(parts, &source);
+                }
+            }
+            for member in ["write", "write_unaligned"] {
+                for prefix in [
+                    String::new(),
+                    format!(
+                        "mod {root} {{ pub mod ptr {{ pub fn {member}(p: *mut i32, value: i32) {{}} }} }}"
+                    ),
+                ] {
+                    let path = if prefix.is_empty() {
+                        "ptr".into()
+                    } else {
+                        format!("{root}::ptr")
+                    };
+                    let source = format!(
+                        "{prefix} fn f(p: *mut i32) {{ unsafe {{ {path}::{member}(p, 42); }} }}"
+                    );
+                    let parts = lower_fixture(&source);
+                    let f = parts
+                        .iter()
+                        .find(|part| part.locator.declaration().last_segment_name() == Some("f"))
+                        .unwrap();
+                    assert!(f.pointer_accesses.is_empty(), "{source}");
+                    assert_artifact_builds(parts, &source);
+                }
+                for source in [
+                    format!(
+                        "use {root}::ptr::{member}; fn f(p: *mut i32) {{ let {member} = |_: *mut i32, _: i32| {{}}; {member}(p, 42); }}"
+                    ),
+                    format!(
+                        "use {root}::ptr::{member}; fn f(p: *mut i32, {member}: fn(*mut i32, i32)) {{ {member}(p, 42); }}"
+                    ),
+                    format!(
+                        "use {root}::ptr::{member} as store; fn f(p: *mut i32) {{ let store = |_: *mut i32, _: i32| {{}}; store(p, 42); }}"
+                    ),
+                    format!(
+                        "use {root}::ptr::{member} as store; fn f(p: *mut i32, store: fn(*mut i32, i32)) {{ store(p, 42); }}"
+                    ),
+                    format!(
+                        "use {root}::ptr::{member}; fn f(p: *mut i32) {{ fn {member}(_: *mut i32, _: i32) {{}} {member}(p, 42); }}"
+                    ),
+                    format!(
+                        "use {root}::ptr::{member}; fn f(p: *mut i32) {{ const {member}: fn(*mut i32, i32) = |_, _| {{}}; {member}(p, 42); }}"
+                    ),
+                    format!(
+                        "use {root}::ptr::{member}; fn f(p: *mut i32) {{ static {member}: fn(*mut i32, i32) = |_, _| {{}}; {member}(p, 42); }}"
+                    ),
+                ] {
+                    let parts = lower_fixture(&source);
+                    let f = parts
+                        .iter()
+                        .find(|part| part.locator.declaration().last_segment_name() == Some("f"))
+                        .unwrap();
+                    assert!(f.pointer_accesses.is_empty(), "{source}");
+                    let call = f.call_sites.first().expect("shadowed write call");
+                    assert!(
+                        f.incomplete_facts.iter().any(|fact| {
+                            matches!(
+                                fact.reason,
+                                SemanticIncompleteReason::Pointer(
+                                    PointerIncompleteReason::ExternalEscape
+                                )
+                            ) && fact.subject
+                                == SemanticIncompleteSubject::Value(call.arguments[0].value)
+                        }),
+                        "a shadowed destination is unmodeled: {source}: {:?}",
+                        f.incomplete_facts
+                    );
+                    assert_artifact_builds(parts, &source);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#13483: pointer write payloads lost unmodeled escape incompleteness")]
+    fn unproved_pointer_writes_keep_destination_and_payload_escapes() {
+        for root in ["std", "core"] {
+            for member in ["write", "write_unaligned"] {
+                let source = format!(
+                    "fn f(slot: *mut *mut i32, p: *mut i32) {{ unsafe {{ {root}::ptr::{member}(slot, p); }} }}"
+                );
+                let parts = lower_fixture(&source);
+                let procedure = &parts[0];
+                let call = &procedure.call_sites[0];
+                assert!(
+                    procedure.pointer_accesses.is_empty(),
+                    "no native root certificate: {source}"
+                );
+                let escapes: Vec<_> = procedure
+                    .incomplete_facts
+                    .iter()
+                    .filter(|fact| {
+                        matches!(
+                            fact.reason,
+                            SemanticIncompleteReason::Pointer(
+                                PointerIncompleteReason::ExternalEscape
+                            )
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    escapes.len(),
+                    2,
+                    "both unmodeled destination and payload escape: {source}"
+                );
+                for argument in &call.arguments {
+                    assert!(
+                        escapes.iter().any(|escape| escape.point == call.point
+                            && escape.subject == SemanticIncompleteSubject::Value(argument.value)),
+                        "argument retains its unmodeled escape: {source}: {escapes:?}"
+                    );
+                }
+                assert_artifact_builds(parts, &source);
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#4318: from_ref and from_mut lost reference origins and pointee widths")]
+    fn reference_pointer_conversions_alias_without_new_storage() {
+        for (member, borrow) in [("from_ref", "&x"), ("from_mut", "&mut x")] {
+            for root in ["core", "std"] {
+                let source = format!(
+                    "fn f() -> *const i32 {{ let mut x: i32 = 1; let r = {borrow}; let p: *const i32 = {root}::ptr::{member}(r); unsafe {{ let live = *p; }} p }}"
+                );
+                let parts = lower_fixture(&source);
+                let procedure = &parts[0];
+                assert_eq!(procedure.pointer_origins.len(), 1);
+                let call = &procedure.call_sites[0];
+                let ControlContinuation::Target(normal) = call.normal_continuation else {
+                    panic!("reference conversion has a normal continuation");
+                };
+                let result = call.result.unwrap();
+                assert!(
+                    procedure.points[normal.index()].events.iter().any(|event| {
+                        matches!(event.effect, SemanticEffect::ValueFlow {
+                        kind: ValueFlowKind::Local, target, ..
+                    } if target == result)
+                    }),
+                    "conversion dependence belongs after the call, at {normal:?}"
+                );
+                assert!(
+                    procedure
+                        .pointer_aliases
+                        .iter()
+                        .any(|alias| { alias.point == normal && alias.pointer == result }),
+                    "conversion alias belongs after the call"
+                );
+                let origin = procedure.pointer_origins[0].id;
+                assert!(procedure.pointer_aliases.len() >= 3);
+                assert!(
+                    procedure
+                        .pointer_aliases
+                        .iter()
+                        .all(|alias| alias.origin == origin
+                            && alias.strength == PointerRelationStrength::Must
+                            && alias.byte_offset == PointerByteOffset::Exact(0))
+                );
+                assert!(
+                    procedure
+                        .pointer_accesses
+                        .iter()
+                        .any(|access| access.width == PointerAccessWidth::Exact(4))
+                );
+                assert_artifact_builds(parts, &source);
+            }
+            let source = format!(
+                "mod std {{ pub mod ptr {{ pub fn {member}(x: &i32) -> *const i32 {{ core::ptr::null() }} }} }} fn f() -> *const i32 {{ let x: i32 = 1; let r = &x; std::ptr::{member}(r) }}"
+            );
+            let parts = lower_fixture(&source);
+            let f = parts
+                .iter()
+                .find(|part| part.locator.declaration().last_segment_name() == Some("f"))
+                .unwrap();
+            assert_eq!(f.pointer_origins.len(), 1);
+            let result = f
+                .call_sites
+                .last()
+                .expect("shadowed call")
+                .result
+                .expect("pointer result");
+            assert!(
+                f.pointer_aliases
+                    .iter()
+                    .all(|alias| alias.pointer != result)
+            );
+            assert_artifact_builds(parts, &source);
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "fd1a82c124e0: review of #13502 found from_ref ignored value shadows and deref coercion, and inferred conversion results skipped call escapes"
+    )]
+    fn reference_conversions_fail_closed_on_shadows_coercions_and_inferred_escapes() {
+        let mut failures = Vec::new();
+        // A parameter shadows the imported conversion; calling it proves nothing
+        // about the returned pointer. A turbofish deref-coerces `&Box<i32>` to
+        // `&i32`, so the result addresses the heap, not the box's stack slot.
+        for source in [
+            "use core::ptr::from_ref as convert; fn f(convert: fn(&i32) -> *const i32) -> *const i32 { let x: i32 = 1; convert(&x) }",
+            "fn f() -> *const i32 { let x: Box<i32> = Box::new(1); core::ptr::from_ref::<i32>(&x) }",
+        ] {
+            let parts = lower_fixture(source);
+            let f = &parts[0];
+            let result = f
+                .call_sites
+                .last()
+                .expect("conversion call")
+                .result
+                .expect("pointer result");
+            if f.pointer_aliases
+                .iter()
+                .any(|alias| alias.pointer == result)
+            {
+                failures.push(format!(
+                    "a reference origin transfers to the result: {source}: {:?}",
+                    f.pointer_aliases
+                ));
+            }
+            assert_artifact_builds(parts, source);
+        }
+        // An unannotated conversion result is still a raw pointer, so passing it
+        // to an unmodeled callable escapes it.
+        let source = "fn sink(_: *const i32) {} fn f() { let x: i32 = 1; let p = core::ptr::from_ref(&x); sink(p); }";
+        let parts = lower_fixture(source);
+        let f = parts
+            .iter()
+            .find(|part| part.locator.declaration().last_segment_name() == Some("f"))
+            .unwrap();
+        let sink = f.call_sites.last().expect("sink call");
+        if !f.incomplete_facts.iter().any(|fact| {
+            fact.point == sink.point
+                && fact.subject == SemanticIncompleteSubject::Value(sink.arguments[0].value)
+                && fact.reason
+                    == SemanticIncompleteReason::Pointer(PointerIncompleteReason::ExternalEscape)
+        }) {
+            failures.push(format!(
+                "an inferred raw pointer argument does not escape: {source}: {:?}",
+                f.incomplete_facts
+            ));
+        }
+        assert_artifact_builds(parts, source);
+        // A nested value item of the same name (including raw spelling) shadows
+        // the import at a bare call.
+        for source in [
+            "use core::ptr::from_ref as convert; fn f() -> *const i32 { fn convert(_: &i32) -> *const i32 { core::ptr::null() } let x: i32 = 1; convert(&x) }",
+            "use core::ptr::from_ref as convert; fn f() -> *const i32 { fn r#convert(_: &i32) -> *const i32 { core::ptr::null() } let x: i32 = 1; convert(&x) }",
+        ] {
+            let parts = lower_fixture(source);
+            let f = parts
+                .iter()
+                .find(|part| part.locator.declaration().last_segment_name() == Some("f"))
+                .unwrap();
+            let result = f.call_sites.last().unwrap().result.unwrap();
+            if f.pointer_aliases
+                .iter()
+                .any(|alias| alias.pointer == result)
+            {
+                failures.push(format!(
+                    "a nested fn shadow still transfers the origin: {source}: {:?}",
+                    f.pointer_aliases
+                ));
+            }
+            assert_artifact_builds(parts, source);
+        }
+        // The same shadow returning a reference: dereferencing its result is not a
+        // raw pointer read, even before the call is lowered.
+        let source = "use core::ptr::from_ref as convert; fn f() -> i32 { fn convert(x: &i32) -> &i32 { x } let x = 1; unsafe { *convert(&x) } }";
+        let parts = lower_fixture(source);
+        let f = parts
+            .iter()
+            .find(|part| part.locator.declaration().last_segment_name() == Some("f"))
+            .unwrap();
+        if !f.pointer_accesses.is_empty() {
+            failures.push(format!(
+                "a shadowed conversion's result is read as a raw pointer: {source}: {:?}",
+                f.pointer_accesses
+            ));
+        }
+        assert_artifact_builds(parts, source);
+        // Without an expected type `T` is the referent, so an unknown referent
+        // type still transfers the origin (#4318's lifetime findings). An
+        // annotated binding supplies an expected type and may coerce.
+        for (source, transfers) in [
+            (
+                "fn f() { let x = make(); let p = core::ptr::from_ref(&x); }",
+                true,
+            ),
+            (
+                "fn f() { let p; { let x = make(); p = core::ptr::from_ref(&x); } }",
+                true,
+            ),
+            (
+                "fn f() { let x = make(); let p: *const i32 = core::ptr::from_ref(&x); }",
+                false,
+            ),
+            // An earlier write, spelled raw or destructured, fixes the type first.
+            (
+                "fn f() { let x: Box<i32> = Box::new(1); let mut p; p = core::ptr::null::<i32>(); r#p = core::ptr::from_ref(&x); }",
+                false,
+            ),
+            (
+                "fn f() { let x: Box<i32> = Box::new(1); let mut p; let q; (p, q) = (core::ptr::null::<i32>(), 1); p = core::ptr::from_ref(&x); }",
+                false,
+            ),
+            // An assignment inside a macro's token tree fixes the type too.
+            (
+                "fn f() { let b = Box::new(1i32); let mut p; let _ = dbg!(p = core::ptr::null::<i32>()); p = core::ptr::from_ref(&b); }",
+                false,
+            ),
+        ] {
+            let parts = lower_fixture(source);
+            let f = &parts[0];
+            let call = f
+                .call_sites
+                .iter()
+                .rev()
+                .find(|call| call.arguments.len() == 1)
+                .expect("conversion call");
+            let result = call.result.expect("pointer result");
+            if f.pointer_aliases
+                .iter()
+                .any(|alias| alias.pointer == result)
+                != transfers
+            {
+                failures.push(format!(
+                    "origin transfer should be {transfers}: {source}: {:?}",
+                    f.pointer_aliases
+                ));
+            }
+            assert_artifact_builds(parts, source);
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#13502: raw-spelled type aliases and type parameters shadowed primitive layout proofs"
+    )]
+    fn raw_spelled_type_shadows_withhold_primitive_pointer_widths() {
+        for source in [
+            "type r#u8 = u32; fn f(p: *mut u8) { unsafe { *p = 1; } }",
+            "fn f<r#u8>(p: *mut u8) { unsafe { let _ = *p; } }",
+        ] {
+            let parts = lower_fixture(source);
+            let f = parts
+                .iter()
+                .find(|part| part.locator.declaration().last_segment_name() == Some("f"))
+                .unwrap();
+            let [access] = f.pointer_accesses.as_slice() else {
+                panic!(
+                    "expected one pointer access: {source}: {:?}",
+                    f.pointer_accesses
+                );
+            };
+            assert_eq!(
+                access.width,
+                PointerAccessWidth::Unknown,
+                "raw-spelled type shadow must withhold primitive width: {source}"
+            );
+            assert_artifact_builds(parts, source);
+        }
+        let source =
+            "type r#u8 = [::core::primitive::u8; 8]; fn f(x: u8) { let _ = &raw const x; }";
+        let parts = lower_fixture(source);
+        let f = &parts[0];
+        assert!(
+            f.pointer_origins
+                .iter()
+                .all(|origin| origin.byte_extent.is_none()),
+            "raw-spelled primitive alias must not yield a one-byte extent: {:?}",
+            f.pointer_origins
+        );
+        assert_artifact_builds(parts, source);
+    }
+
+    #[test]
+    #[hardwon(
+        "fd1a82c124e0: review of #13502 found a raw tuple-field address kept a partitioned field gap without its load, failing IR validation"
+    )]
+    fn raw_tuple_field_addresses_build_valid_artifacts() {
+        for source in [
+            "fn f(t: (i32, i32)) { let _p = &raw const t.0; }",
+            "fn f(mut t: (i32, i32)) { let _p = &raw mut t.1; }",
+        ] {
+            let parts = lower_fixture(source);
+            assert_artifact_builds(parts, source);
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "fd1a82c124e0: review of #13502 found unrealized or matches!-nested address macros became candidates whose refusal discarded the procedure's other macros"
+    )]
+    fn address_macros_never_veto_other_candidates() {
+        // An unsupported (indexed) operand, and an address macro inside a
+        // matches! operand, stay ordinary opaque calls in the alternate, so the
+        // only candidate record left is the matches! intrinsic itself.
+        for source in [
+            "fn f(value: Option<u8>, array: [i32; 2]) { let m = matches!(value, Some(_)); let q = core::ptr::addr_of!(array[0]); }",
+            "fn f() { let x = 1i32; let m = matches!(core::ptr::addr_of!(x), _); }",
+            "fn f(value: Option<u8>, array: [i32; 2]) { let m = matches!(value, Some(_)); let q = core::ptr::r#addr_of!(array[0]); }",
+            "macro_rules! addr_of { ($x:expr) => { 0usize } } fn f(value: Option<u8>) { let x = 1i32; let m = matches!(value, Some(_)); let p = addr_of!(x); }",
+            "fn f(value: Option<u8>) { let x = 1i32; let m = matches!(value, Some(_)); let p = crate::addr_of!(x); }",
+        ] {
+            let parts = lower_fixture(source);
+            let (_, records) = parts[0]
+                .candidate_macro_alternate_parts()
+                .expect("the matches! alternate is attached");
+            assert_eq!(
+                records
+                    .iter()
+                    .map(|record| record.realization)
+                    .collect::<Vec<_>>(),
+                vec![CandidateRealization::Intrinsic],
+                "{source}: {records:?}"
+            );
+            assert_artifact_builds(parts, source);
+        }
+        // Whether `(*a).field` is inline is known only once the alternate knows
+        // `a`'s pointee; candidacy must not depend on it, or the alternate's
+        // realization has no base anchor and the whole alternate is dropped.
+        let source = "struct S { field: i32 } fn f(x: S) { let a = core::ptr::addr_of!(x); let b = unsafe { core::ptr::addr_of!((*a).field) }; }";
+        let parts = lower_fixture(source);
+        let (alternate, _) = parts[0]
+            .candidate_macro_alternate_parts()
+            .expect("a pass-dependent field proof keeps the alternate attached");
+        assert!(!alternate.pointer_origins.is_empty(), "{source}");
+        assert_artifact_builds(parts, source);
+    }
+
+    #[test]
+    #[hardwon(
+        "fd1a82c124e0: review of #13502 found addr_of!(*b) copied the Box's ownership, so dropping the raw pointer invalidated the live allocation"
+    )]
+    fn addresses_of_owned_pointees_own_nothing() {
+        // `p` aliases the Box's allocation but owns nothing: dropping `p` adds no
+        // owner-dropped invalidation beyond the Box's own end of scope.
+        let owner_drops = |source: &str| {
+            let parts = lower_fixture(source);
+            let procedure = parts[0]
+                .candidate_macro_alternate_parts()
+                .map_or(&parts[0], |(alternate, _)| alternate);
+            let count = procedure
+                .pointer_invalidations
+                .iter()
+                .filter(|invalidation| {
+                    invalidation.cause == PointerInvalidationCause::OwnerDropped
+                        && invalidation.strength == PointerRelationStrength::Must
+                })
+                .count();
+            assert_artifact_builds(parts, source);
+            count
+        };
+        for borrow in ["core::ptr::addr_of!(*b)", "&raw const *b"] {
+            let control = format!(
+                "fn f() {{ let b = Box::new(1i32); let p: *const i32 = {borrow}; unsafe {{ let v = *p; }} }}"
+            );
+            let dropped = format!(
+                "fn f() {{ let b = Box::new(1i32); let p: *const i32 = {borrow}; core::mem::drop(p); unsafe {{ let v = *p; }} }}"
+            );
+            assert_eq!(owner_drops(&dropped), owner_drops(&control), "{borrow}");
+        }
+        // Dereferencing a ManuallyDrop wrapper reaches the Box it wraps, not the
+        // Box's heap allocation, so its address adds no allocation alias.
+        let allocation_aliases = |source: &str| {
+            let parts = lower_fixture(source);
+            let procedure = parts[0]
+                .candidate_macro_alternate_parts()
+                .map_or(&parts[0], |(alternate, _)| alternate);
+            let count = procedure
+                .pointer_aliases
+                .iter()
+                .filter(|alias| {
+                    matches!(
+                        procedure.pointer_origins[alias.origin.index()].kind,
+                        PointerOriginKind::Allocation { .. }
+                    )
+                })
+                .count();
+            assert_artifact_builds(parts, source);
+            count
+        };
+        for borrow in ["core::ptr::addr_of!(*m)", "&raw const *m"] {
+            let control =
+                "fn f() { let b = Box::new(1u32); let m = core::mem::ManuallyDrop::new(b); }";
+            let wrapped = format!(
+                "fn f() {{ let b = Box::new(1u32); let m = core::mem::ManuallyDrop::new(b); let p = {borrow}; }}"
+            );
+            assert_eq!(
+                allocation_aliases(&wrapped),
+                allocation_aliases(control),
+                "{borrow}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "074aecd8459d: review of #13502 found a struct name shadowed by a type alias kept its inline field table, giving addr_of!(x.field) a stack origin"
+    )]
+    fn struct_names_shadowed_by_other_type_items_have_no_inline_fields() {
+        // `x: S` in `inner` is a reference alias, so `x.field` autoderefs into
+        // the static referent: neither the borrow nor the address macro may
+        // claim a field of the parameter's own stack storage.
+        for shadow in [
+            "type S = &'static super::S;",
+            "use super::Ref as S;",
+            "use super::{Ref as S, *};",
+            "use super::Ref as r#S;",
+            "use other_crate::S;",
+            "use ::other_crate::S;",
+            "use other_crate::*;",
+        ] {
+            let source = format!(
+                "struct S {{ field: i32 }} type Ref = &'static S; mod inner {{ {shadow} fn f(x: S) {{ let p = core::ptr::addr_of!(x.field); let q = &x.field; }} }}"
+            );
+            let parts = lower_fixture(&source);
+            let f = parts
+                .iter()
+                .find(|part| part.locator.declaration().last_segment_name() == Some("f"))
+                .unwrap();
+            let field_origin = |procedure: &ProcedureSemanticsParts| {
+                procedure.pointer_origins.iter().any(|origin| {
+                    matches!(
+                        origin.kind,
+                        PointerOriginKind::StackPlace {
+                            place: SemanticPlace::MemoryLocation(_)
+                        }
+                    )
+                })
+            };
+            assert!(!field_origin(f), "base: {source}: {:?}", f.pointer_origins);
+            if let Some((alternate, _)) = f.candidate_macro_alternate_parts() {
+                assert!(
+                    !field_origin(alternate),
+                    "alternate: {source}: {:?}",
+                    alternate.pointer_origins
+                );
+            }
+            assert_artifact_builds(parts, &source);
+        }
+        // A glob through this crate's own paths names this file's struct, and a
+        // foreign glob in another function's block reaches no use here, so the
+        // inline field origin is kept.
+        for source in [
+            "struct S { field: i32 } mod inner { use super::*; fn f(x: S) { let q = &x.field; } }",
+            "struct S { field: i32 } fn g() { use other_crate::*; } fn f(x: S) { let q = &x.field; }",
+            "mod cookie { pub struct S { pub field: i32 } } use cookie::S; fn f(x: S) { let q = &x.field; }",
+            "mod cookie { pub mod inner { pub struct S { pub field: i32 } } } use cookie::inner::S; fn f(x: S) { let q = &x.field; }",
+        ] {
+            let parts = lower_fixture(source);
+            let f = parts
+                .iter()
+                .find(|part| part.locator.declaration().last_segment_name() == Some("f"))
+                .unwrap();
+            assert!(
+                f.pointer_origins.iter().any(|origin| matches!(
+                    origin.kind,
+                    PointerOriginKind::StackPlace {
+                        place: SemanticPlace::MemoryLocation(_)
+                    }
+                )),
+                "the field origin is kept: {source}: {:?}",
+                f.pointer_origins
+            );
+            assert_artifact_builds(parts, source);
+        }
+        // A foreign glob in a block (including nested glob-bearing blocks) that
+        // writes `S`, a leading-absolute `::cookie::S` import, a `cookie::S`
+        // import in another module that does not own `mod cookie`, an import
+        // traversing a foreign re-export inside an inline module, or a
+        // block-scoped unqualified import through a shadowed module name can
+        // redirect `S`.
+        for source in [
+            "struct S { field: i32 } fn f() { use other_crate::*; let x: S = make(); let q = &x.field; }",
+            "struct S { field: i32 } fn f() { use other_crate::*; { use another_crate::*; { let x: S = make(); let q = &x.field; } } }",
+            "mod cookie { pub struct S { pub field: i32 } } use ::cookie::S; fn f(x: S) { let q = &x.field; }",
+            "mod cookie { pub struct S { pub field: i32 } } mod inner { use cookie::S; fn f(x: S) { let q = &x.field; } }",
+            "mod cookie { pub struct S { pub field: i32 } pub use other_crate::nested; } use cookie::nested::S; fn f(x: S) { let q = &x.field; }",
+            "mod cookie { pub struct S { pub field: i32 } pub use other_crate::nested; } use self::cookie::nested::S; fn f(x: S) { let q = &x.field; }",
+            "mod cookie { pub struct S { pub field: i32 } } fn f() { use dependency as cookie; use cookie::S; let x: S = dependency::make(); let q = &x.field; }",
+            "mod external; mod local { pub struct S { pub field: i32 } } mod cookie { pub use crate::external::*; } use cookie::S; fn f(x: S) { let q = &x.field; }",
+            "mod local { pub struct S { pub field: i32 } } mod cookie { pub use other_crate::S; } use cookie::S; fn f(x: S) { let q = &x.field; }",
+            "mod local { pub struct S { pub field: i32 } } mod cookie { include!(\"types.rs\"); } use cookie::S; fn f(x: S) { let q = &x.field; }",
+            "mod local { pub struct S { pub field: i32 } } mod cookie { include!(\"types.rs\"); } use cookie::*; fn f(x: S) { let q = &x.field; }",
+        ] {
+            let parts = lower_fixture(source);
+            let f = parts
+                .iter()
+                .find(|part| part.locator.declaration().last_segment_name() == Some("f"))
+                .unwrap();
+            assert!(
+                !f.pointer_origins.iter().any(|origin| matches!(
+                    origin.kind,
+                    PointerOriginKind::StackPlace {
+                        place: SemanticPlace::MemoryLocation(_)
+                    }
+                )),
+                "foreign import or block glob withholds S's fields: {source}: {:?}",
+                f.pointer_origins
+            );
+            assert_artifact_builds(parts, source);
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "a0dc313381e2: review of #13502 found a raw address through a reference field dropped the load of that reference"
+    )]
+    fn raw_field_addresses_through_reference_fields_keep_the_load() {
+        // `outer.link` holds a reference, so `&raw const outer.link.field`
+        // loads it before projecting `field`; only the final step is address-only.
+        let source = "struct Inner { field: i32 } struct Outer { link: &'static Inner } fn f(outer: Outer) { let p = &raw const outer.link.field; }";
+        let parts = lower_fixture(source);
+        let procedure = &parts[0];
+        assert!(
+            procedure
+                .points
+                .iter()
+                .flat_map(|point| &point.events)
+                .any(|event| matches!(
+                    event.effect,
+                    SemanticEffect::MemoryLoad {
+                        kind: MemoryAccessKind::Field,
+                        ..
+                    }
+                )),
+            "the reference stored in outer.link is loaded: {source}"
+        );
+        assert_artifact_builds(parts, source);
+    }
+
+    #[test]
+    #[hardwon(
+        "0b6aaf43a5b0: review of #13502 found a raw field address through a stored reference dropped the load of the reference"
+    )]
+    fn raw_field_addresses_through_stored_references_keep_the_load() {
+        // `(*p).0` with `p: *const &(i32, i32)` autoderefs the reference stored
+        // at `*p`, so forming the raw address reads the pointee of `p`.
+        let source = "fn f(p: *const &(i32, i32)) { let _q = unsafe { &raw const (*p).0 }; }";
+        let parts = lower_fixture(source);
+        assert!(
+            parts[0]
+                .pointer_accesses
+                .iter()
+                .any(|access| access.kind == PointerAccessKind::Read),
+            "the stored reference is read: {:?}",
+            parts[0].pointer_accesses
+        );
+        assert_artifact_builds(parts, source);
+    }
+
+    #[test]
     fn reference_origins_name_storage_and_casts_only_alias() {
         use crate::analyzer::semantic::ActualBorrowKind;
         for (borrow, expected_borrow) in [
@@ -24576,7 +28327,7 @@ fn local_comparison() { let a = Input { n: 1 }; let b = Input { n: 2 }; let equa
                 continue;
             };
             let item = facts
-                .locally_proven_value_item(node, name)
+                .locally_proven_value_item(tree.root_node(), node, name)
                 .expect("the outer item is proven");
             assert_eq!(
                 item.kind(),
@@ -26623,8 +30374,8 @@ fn rust_parameter_type_syntax(ty: Node<'_>) -> bool {
 }
 
 /// A callee path of plain segments (`m::f`, `crate::m::f`, `self::f`,
-/// `super::f`): no generic arguments, no qualified `<T as Trait>` segment and
-/// no macro metavariable.
+/// `super::f`, `::m::f`): no generic arguments, no qualified `<T as Trait>`
+/// segment and no macro metavariable.
 pub(crate) fn rust_plain_scoped_callee(function: Node<'_>) -> bool {
     if function.kind() != "scoped_identifier" {
         return false;
@@ -26640,7 +30391,11 @@ pub(crate) fn rust_plain_scoped_callee(function: Node<'_>) -> bool {
                     return false;
                 }
                 let Some(path) = segment.child_by_field_name("path") else {
-                    return false;
+                    // The grammar omits the path field at a leading ::.
+                    return !function.has_error()
+                        && brokk_bifrost_rust::graph_support::rust_outermost_path_is_leading_absolute(
+                            function,
+                        );
                 };
                 segment = path;
             }
@@ -26882,6 +30637,27 @@ pub mod drop_inventory {
     use brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest;
 
     type DropInventory = Accounted<RustDropCrateInventory>;
+    type SelectedInventory<'a> =
+        brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionMountInventory<'a>;
+
+    /// One crate scan, which holds no currentness verdict.
+    pub type DropFill =
+        brokk_bifrost_analysis::analyzer::store::Result<Option<(RustDropCrateInventory, usize)>>;
+    /// The owner's Current verdict as the summary digest it certifies.
+    pub type DropVerdict = brokk_bifrost_analysis::analyzer::store::Result<Option<StableDigest>>;
+    pub type DropVerdictRead<'s> = dyn FnMut(Option<&SelectedInventory<'_>>) -> DropVerdict + 's;
+
+    /// Read one verdict with the workspace's selected Rust inventory, as
+    /// [`super::with_rust_verdict_selection`] binds it.
+    pub fn workspace_verdict<'a>(
+        workspace: &'a WorkspaceAnalyzer,
+        cancellation: &'a CancellationToken,
+    ) -> impl FnOnce(&mut DropVerdictRead<'_>) -> Result<DropVerdict, DerivationExecutionCause> + 'a
+    {
+        move |read| {
+            super::with_rust_verdict_selection(workspace, cancellation, |selection| read(selection))
+        }
+    }
 
     /// The exact selected snapshot of one store: a hit is certified only for the
     /// same store and snapshots the fill read.
@@ -26943,6 +30719,71 @@ pub mod drop_inventory {
         }
     }
 
+    /// One owner's verdict for one scanned summary.
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    pub struct DropVerdictKey {
+        owner: StableDigest,
+        summary: StableDigest,
+    }
+    impl RetainedBytes for DropVerdictKey {
+        fn retained_bytes(&self) -> usize {
+            std::mem::size_of::<Self>()
+        }
+    }
+
+    /// The Current summary digest the verdict certified, if any.
+    #[derive(Clone, Copy)]
+    pub struct DropVerdictValue(Option<StableDigest>);
+    impl RetainedBytes for DropVerdictValue {
+        fn retained_bytes(&self) -> usize {
+            std::mem::size_of::<Self>()
+        }
+    }
+
+    /// The exact selected read a verdict was taken on: its store and its
+    /// established reader binding (reader request, transaction and snapshot
+    /// epochs, selection, data versions, scope and stage). A hit needs an equal
+    /// binding, so another frame, scope, overlay set or write never reuses it.
+    #[derive(Clone, PartialEq, Eq)]
+    pub struct DropVerdictAuthority {
+        store_owner: usize,
+        binding: brokk_bifrost_analysis::analyzer::store::reader_binding::ReaderBinding,
+    }
+    impl CertifiedAuthority for DropVerdictAuthority {
+        fn covers(&self, fill: &Self) -> bool {
+            self == fill
+        }
+    }
+    impl RetainedBytes for DropVerdictAuthority {
+        fn retained_bytes(&self) -> usize {
+            std::mem::size_of::<Self>()
+                + self
+                    .binding
+                    .retained_bytes()
+                    .saturating_sub(std::mem::size_of::<
+                        brokk_bifrost_analysis::analyzer::store::reader_binding::ReaderBinding,
+                    >())
+        }
+    }
+    impl CertificationWitness for DropVerdictAuthority {
+        type Authority = DropVerdictAuthority;
+        fn authority(&self) -> DropVerdictAuthority {
+            self.clone()
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    thread_local! {
+        static DROP_VERDICT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Test-support only: how many owner verdicts this thread evaluated, not
+    /// counting memo hits.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn drop_verdict_reads_for_test() -> usize {
+        DROP_VERDICT_READS.with(std::cell::Cell::get)
+    }
+
     brokk_bifrost_core::domain_memo_set! {
         /// Request-owned crate scans. Hits remain bound to the exact selected
         /// snapshot. An entry weighs a pointer: the inventory's own charge,
@@ -26953,6 +30794,7 @@ pub mod drop_inventory {
                 SharedAllocation<DropInventory>,
                 DropInventoryAuthority,
             >,
+            verdicts: CertifyingRegion<DropVerdictKey, DropVerdictValue, DropVerdictAuthority>,
         }
     }
     impl RustDropInventoryMemo {
@@ -26968,9 +30810,52 @@ pub mod drop_inventory {
         }
     }
 
+    /// Fill one crate inventory from the workspace's selected snapshots.
+    pub fn workspace_crate_inventory(
+        workspace: &WorkspaceAnalyzer,
+        subject: &brokk_bifrost_analysis::analyzer::store::rust_drop_inventory::RustDropInventorySubject,
+        cancellation: &CancellationToken,
+        mut charge: impl FnMut(),
+    ) -> Result<DropFill, DerivationExecutionCause> {
+        let store = workspace
+            .store()
+            .ok_or(DerivationExecutionCause::Provider)?;
+        let snapshots = workspace
+            .analyzer()
+            .selected_workspace_snapshots_for_reads()
+            .ok_or(DerivationExecutionCause::Provider)?;
+        let stdlib_revision =
+            super::super::candidate_macro_admission::selected_stdlib_revision(workspace.analyzer());
+        Ok(store.rust_drop_inventory_crate(
+            &snapshots,
+            subject.owning_unit,
+            subject.config_digest,
+            stdlib_revision.as_deref(),
+            cancellation,
+            &mut charge,
+        ))
+    }
+
+    /// The owner's Current verdict on the workspace's selected Rust inventory.
+    pub fn workspace_drop_verdict(
+        workspace: &WorkspaceAnalyzer,
+        owning_unit: StableDigest,
+        cancellation: &CancellationToken,
+    ) -> Result<DropVerdict, DerivationExecutionCause> {
+        workspace_verdict(workspace, cancellation)(&mut |selection| {
+            brokk_bifrost_analysis::analyzer::store::rust_drop_inventory::rust_summary_current_digest(
+                selection,
+                owning_unit,
+                cancellation,
+            )
+        })
+    }
+
     #[derive(Debug)]
     pub struct InventoryAnswer {
         pub value: brokk_bifrost_analysis::analyzer::store::rust_drop_inventory::RustDropInventory,
+        /// Absence that only the missing Current verdict turned into Unknown.
+        pub withheld_negative: bool,
         owner: std::sync::Arc<DropInventory>,
     }
 
@@ -27016,6 +30901,9 @@ pub mod drop_inventory {
             row_budget: usize,
             cut: &mut bool,
             charge: impl FnMut(),
+            with_verdict: impl FnOnce(
+                &mut DropVerdictRead<'_>,
+            ) -> Result<DropVerdict, DerivationExecutionCause>,
         ) -> brokk_bifrost_analysis::analyzer::store::Result<
             Option<brokk_bifrost_analysis::analyzer::store::rust_drop_inventory::RustDropInventory>,
         > {
@@ -27026,6 +30914,7 @@ pub mod drop_inventory {
                 stdlib_revision,
                 cancellation,
                 charge,
+                with_verdict,
             )?
             else {
                 return Ok(None);
@@ -27046,7 +30935,10 @@ pub mod drop_inventory {
             subject: &brokk_bifrost_analysis::analyzer::store::rust_drop_inventory::RustDropInventorySubject,
             stdlib_revision: Option<&str>,
             cancellation: &CancellationToken,
-            charge: impl FnMut(),
+            mut charge: impl FnMut(),
+            with_verdict: impl FnOnce(
+                &mut DropVerdictRead<'_>,
+            ) -> Result<DropVerdict, DerivationExecutionCause>,
         ) -> brokk_bifrost_analysis::analyzer::store::Result<
             Result<InventoryAnswer, DerivationExecutionCause>,
         > {
@@ -27060,45 +30952,120 @@ pub mod drop_inventory {
                 configuration: subject.config_digest,
                 stdlib_revision: stdlib_revision.map(str::to_owned),
             };
-            if let Some(hit) = self.inventories.get(&key, &proof) {
+            let inventory = if let Some(hit) = self.inventories.get(&key, &proof) {
                 crate::profiling::note_with(|| "inert_drop.inventory_hit calls=1".to_owned());
-                let inventory = std::sync::Arc::clone(hit.value().arc());
-                return Ok(Ok(InventoryAnswer {
-                    value: inventory.answer_for(subject),
-                    owner: inventory,
-                }));
-            }
-            crate::profiling::note_with(|| "inert_drop.inventory_fill calls=1".to_owned());
-            let Some((inventory, _)) = store.rust_drop_inventory_crate(
-                snapshots,
-                subject.owning_unit,
-                subject.config_digest,
-                stdlib_revision,
+                std::sync::Arc::clone(hit.value().arc())
+            } else {
+                crate::profiling::note_with(|| "inert_drop.inventory_fill calls=1".to_owned());
+                let Some((inventory, _)) = store.rust_drop_inventory_crate(
+                    snapshots,
+                    subject.owning_unit,
+                    subject.config_digest,
+                    stdlib_revision,
+                    cancellation,
+                    &mut charge,
+                )?
+                else {
+                    // The store withholds a scan when its selected publication is
+                    // missing or its configuration changed. Content negatives are
+                    // returned inside the inventory, never through this branch.
+                    return Ok(Err(DerivationExecutionCause::Provider));
+                };
+                // The owner's budget pays for the scan while any answer holds it. A
+                // refusal leaves it uncharged and request-only: the region refuses
+                // it and it never becomes a later hit.
+                let inventory =
+                    std::sync::Arc::new(Accounted::charged(store.retention_budget(), inventory));
+                if !cancellation.is_cancelled() {
+                    drop(self.inventories.insert(
+                        key,
+                        SharedAllocation::new(std::sync::Arc::clone(&inventory)),
+                        &proof,
+                    ));
+                }
+                inventory
+            };
+            // The memo keeps only the census. Only an otherwise certified absence
+            // needs a verdict, and it takes the verdict of the selection it is
+            // asked under: a hit asked with another frame, or with none, must
+            // not reuse one read on a different selection.
+            let current = if inventory.absence_needs_verdict(subject) {
+                match with_verdict(&mut |selection| {
+                    self.verdict(
+                        selection,
+                        subject.owning_unit,
+                        inventory.summary_digest(),
+                        cancellation,
+                    )
+                }) {
+                    Ok(Ok(current)) => current,
+                    // The caller's or the selection's own read was cancelled.
+                    Ok(Err(error)) if error.is_cancelled() => {
+                        return Ok(Err(DerivationExecutionCause::Cancelled));
+                    }
+                    Ok(Err(error)) => return Err(error),
+                    Err(cause) => return Ok(Err(cause)),
+                }
+            } else {
+                None
+            };
+            Ok(Ok(InventoryAnswer {
+                value: inventory.answer_for(subject, current),
+                withheld_negative: inventory.negative_withheld_by_currentness(subject, current),
+                owner: inventory,
+            }))
+        }
+
+        /// The owner's verdict on `selection`, reused for the rest of the
+        /// request only on an equal established reader binding. Without a
+        /// selection there is no verdict and nothing to cache.
+        fn verdict(
+            &self,
+            selection: Option<&SelectedInventory<'_>>,
+            owner: StableDigest,
+            summary: StableDigest,
+            cancellation: &CancellationToken,
+        ) -> DropVerdict {
+            use brokk_bifrost_semantic::analyzer::semantic::derivation::DerivationRevision as _;
+            let Some(selection) = selection else {
+                return Ok(None);
+            };
+            // Before the memo as well as before a fresh read: a cancelled
+            // selected read must not return a verdict it cached earlier.
+            brokk_bifrost_analysis::analyzer::store::rust_drop_inventory::check_selected_verdict_read(
+                selection,
                 cancellation,
-                charge,
-            )?
-            else {
-                // The store withholds a scan when its selected publication is
-                // missing or its configuration changed. Content negatives are
-                // returned inside the inventory, never through this branch.
-                return Ok(Err(DerivationExecutionCause::Provider));
+            )?;
+            let authority = DropVerdictAuthority {
+                store_owner: selection.store_identity(),
+                binding: selection.derivation_reader_binding()?,
             };
-            // The owner's budget pays for the scan while any answer holds it. A
-            // refusal leaves it uncharged and request-only: the region refuses
-            // it and it never becomes a later hit.
-            let inventory =
-                std::sync::Arc::new(Accounted::charged(store.retention_budget(), inventory));
-            let answer = InventoryAnswer {
-                value: inventory.answer_for(subject),
-                owner: std::sync::Arc::clone(&inventory),
-            };
-            if !cancellation.is_cancelled() {
-                drop(
-                    self.inventories
-                        .insert(key, SharedAllocation::new(inventory), &proof),
-                );
+            let certified = authority.binding.is_established();
+            let proof = CertificationProof::from_witness(&authority);
+            let key = DropVerdictKey { owner, summary };
+            if certified && let Some(hit) = self.verdicts.get(&key, &proof) {
+                let cached = hit.value().0;
+                // Again after the lookup: the selection may be cancelled while
+                // its binding was validated, as the fresh path checks after its
+                // read.
+                brokk_bifrost_analysis::analyzer::store::rust_drop_inventory::check_selected_verdict_read(
+                    selection,
+                    cancellation,
+                )?;
+                return Ok(cached);
             }
-            Ok(Ok(answer))
+            #[cfg(any(test, feature = "test-support"))]
+            DROP_VERDICT_READS.with(|count| count.set(count.get() + 1));
+            let current =
+                brokk_bifrost_analysis::analyzer::store::rust_drop_inventory::rust_summary_current_digest(
+                    Some(selection),
+                    owner,
+                    cancellation,
+                )?;
+            if certified && !cancellation.is_cancelled() {
+                drop(self.verdicts.insert(key, DropVerdictValue(current), &proof));
+            }
+            Ok(current)
         }
     }
 
@@ -27128,6 +31095,7 @@ pub mod drop_inventory {
                 None,
                 &cancellation,
                 || panic!("cancelled scan must not read a row"),
+                |_| panic!("a cancelled answer must not read a verdict"),
             )
             .unwrap()
             .is_err_and(|cause| cause == DerivationExecutionCause::Cancelled)
@@ -27166,7 +31134,7 @@ pub mod drop_inventory {
             end_byte,
         } = question
         {
-            let snapshots = head.analyzer().selected_workspace_snapshots_for_reads()?;
+            let snapshots = head.analyzer().request_workspace_snapshots_for_reads()?;
             let selection = super::selected_drop_subject(
                 head,
                 &snapshots,
@@ -27180,11 +31148,6 @@ pub mod drop_inventory {
                 .analyzer()
                 .active_query_cancellation()
                 .is_some_and(|c| c.is_cancelled())
-                || head
-                    .analyzer()
-                    .selected_workspace_snapshots_for_reads()?
-                    .as_ref()
-                    != snapshots.as_ref()
             {
                 return None;
             }
@@ -27206,7 +31169,7 @@ pub mod drop_inventory {
         };
         let analyzer = head.analyzer();
         let store = head.store()?;
-        let snapshots = analyzer.selected_workspace_snapshots_for_reads()?;
+        let snapshots = analyzer.request_workspace_snapshots_for_reads()?;
         let cancellation = analyzer.active_query_cancellation().unwrap_or_default();
         let subject = RustDropInventorySubject {
             owning_unit: *owning_unit,
@@ -27239,13 +31202,12 @@ pub mod drop_inventory {
                 row_budget,
                 &mut false,
                 || {},
+                workspace_verdict(head, &cancellation),
             )
             .ok()
             .flatten()
         })?;
-        if cancellation.is_cancelled()
-            || analyzer.selected_workspace_snapshots_for_reads()?.as_ref() != snapshots.as_ref()
-        {
+        if cancellation.is_cancelled() {
             return None;
         }
         // Unknown is a conservative answer that can itself be reused. Its
@@ -27438,6 +31400,8 @@ mod struct_literal_capture_tests {
         assert!(gaps > 0, "refusal must remain Open: {source}");
     }
 }
+
+mod ownership_inputs;
 
 #[cfg(test)]
 mod ownership_demand_tests;

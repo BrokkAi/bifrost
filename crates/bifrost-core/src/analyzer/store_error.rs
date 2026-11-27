@@ -20,6 +20,12 @@ pub enum StoreErrorKind {
     UnsupportedReadKey,
     /// The store is construction material and cannot publish yet.
     UnmintedPublication,
+    /// A revision the request names was retired by cache collection (#13570).
+    RevisionRetired,
+    /// SQLite reported SQLITE_TOOBIG: a bound or computed value exceeded the
+    /// connection's SQLITE_LIMIT_LENGTH, or a statement's text exceeded
+    /// SQLITE_LIMIT_SQL_LENGTH. Write context, when attached, names which.
+    ValueTooLarge,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +57,22 @@ impl StoreError {
             kind: StoreErrorKind::Generic,
             missing_required_source_facts: false,
         }
+    }
+
+    /// A reader named a revision that collection retired or removed. The
+    /// holder's analyzer is stale: it must rebuild at the current head.
+    #[doc(hidden)]
+    pub fn revision_retired(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: StoreErrorKind::RevisionRetired,
+            missing_required_source_facts: false,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn is_revision_retired(&self) -> bool {
+        self.kind == StoreErrorKind::RevisionRetired
     }
 
     #[doc(hidden)]
@@ -188,6 +210,26 @@ impl StoreError {
             missing_required_source_facts: self.missing_required_source_facts,
         }
     }
+
+    pub fn with_write_context(
+        self,
+        table: &str,
+        statement: &str,
+        bound_bytes: Option<usize>,
+    ) -> Self {
+        let size = match bound_bytes {
+            Some(bytes) => bytes.to_string(),
+            None => "unknown".to_owned(),
+        };
+        Self {
+            message: format!(
+                "{} [table: {table}, statement: {statement}, bound bytes: {size}]",
+                self.message
+            ),
+            kind: self.kind,
+            missing_required_source_facts: self.missing_required_source_facts,
+        }
+    }
 }
 
 impl fmt::Display for StoreError {
@@ -221,6 +263,11 @@ impl From<crate::cache_db::publication_lineage::PublicationLineageError> for Sto
 
 impl From<rusqlite::Error> for StoreError {
     fn from(err: rusqlite::Error) -> Self {
+        if let rusqlite::Error::FromSqlConversionFailure(_, _, ref inner) = err
+            && let Some(store_error) = inner.downcast_ref::<StoreError>()
+        {
+            return store_error.clone();
+        }
         let code = err.sqlite_error_code();
         let message = if let Some(sqlite) = err.sqlite_error() {
             format!(
@@ -239,6 +286,8 @@ impl From<rusqlite::Error> for StoreError {
                 Some(rusqlite::ErrorCode::ReadOnly | rusqlite::ErrorCode::DiskFull)
             ) {
                 StoreErrorKind::NotWritable
+            } else if code == Some(rusqlite::ErrorCode::TooBig) {
+                StoreErrorKind::ValueTooLarge
             } else if matches!(
                 err,
                 rusqlite::Error::InvalidColumnType(..)
@@ -259,5 +308,35 @@ impl From<rusqlite::Error> for StoreError {
 impl From<git2::Error> for StoreError {
     fn from(err: git2::Error) -> Self {
         Self::new(format!("analyzer store git error: {err}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use brokk_bifrost_test_macros::hardwon;
+
+    use super::{StoreError, StoreErrorKind};
+
+    #[hardwon("#14536: a too-big SQLite value lost its table, statement and size")]
+    #[test]
+    fn too_big_value_keeps_write_context() {
+        let conn = rusqlite::Connection::open_in_memory().expect("in-memory connection");
+        conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, 1000)
+            .expect("lower length limit");
+        conn.execute_batch("CREATE TABLE t(v TEXT)")
+            .expect("create table");
+        let big = "x".repeat(2000);
+        let err = conn
+            .execute("INSERT INTO t(v) VALUES (?1)", [&big])
+            .expect_err("over-limit insert must fail");
+        let error = StoreError::from(err).with_write_context("t", "insert_t", Some(2000));
+        assert_eq!(error.kind(), StoreErrorKind::ValueTooLarge);
+        let message = error.to_string();
+        assert!(
+            message.contains("table: t,")
+                && message.contains("statement: insert_t,")
+                && message.contains("bound bytes: 2000"),
+            "message must keep table, statement and byte count: {message}"
+        );
     }
 }

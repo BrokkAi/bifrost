@@ -16,6 +16,7 @@ You can print some of these lists from a binary:
 | `bifrost pack-engine-profile` | The pack schema versions this build reads and writes, as JSON. |
 | `bifrost-semantic-pack` with no arguments | The usage text for every authoring subcommand. |
 | `bifrost-semantic-pack list CATALOG --format json` | Every pack installed in a catalog. |
+| `bifrost-semantic-pack repair-quarantine CATALOG --dry-run` | Whether current validation can restore each quarantined pack, without changing database contents or object files. |
 
 ## Schema versions
 
@@ -80,7 +81,7 @@ of an older version parse every pack that it accepts by number.
 | 41 | Optional `Signature.bounds`: absent means unknown; a present list records all declared method type-parameter predicates. | `signature.bounds_schema_version` |
 | 43 | Optional `is_final` on type facts and generator type emissions. Both boolean values require 43; null/absence is unknown and allowed in older packs. New JVM `is_sealed` means restricted inheritance only. | `declaration.finality_schema_version` |
 | 44 | `target_independent: true` on a callable `MemberFact`, stating that a `callable_family_complete` claim holds for every target the declared toolchain builds for. Only authored packs may carry it; generated and extraction packs reject it. | `declaration.target_independent_schema_version`, `declaration.target_independent_without_family_complete`, `declaration.target_independent_on_generated_pack` |
-| 45 | Optional `inherent_impl_self_arguments` on a Rust inherent callable `MemberFact`: the type arguments of its declaring impl block. | `declaration.inherent_impl_self_arguments_schema_version`, `declaration.inherent_impl_self_arguments_owner`, `declaration.inherent_impl_self_arguments_arity` |
+| 45 | Optional `inherent_impl_self_arguments` and `inherent_impl_bounds` on a Rust inherent callable `MemberFact`: the type arguments and header trait bounds of its declaring impl block. | `declaration.inherent_impl_self_arguments_schema_version`, `declaration.inherent_impl_self_arguments_owner`, `declaration.inherent_impl_self_arguments_arity`, `declaration.inherent_impl_bounds_schema_version`, `declaration.inherent_impl_bounds_owner`, `declaration.inherent_impl_bounds_without_self_arguments` |
 
 A declaration payload can record its provider's `assembly_identity` and a
 `type_forwards` vector. Forward names retain CLR spelling, including generic
@@ -278,6 +279,7 @@ do not assert that a bound has been solved for an arbitrary receiver.
 | `callable_family_complete` | boolean | `false` | 2 | The pack contains every callable with this member's exact owner, name, receiver form, and declared arity; variadic signatures retain their fixed prefix and repeated final parameter. Rejected on a non-callable or on a member without a signature. |
 | `target_independent` | `true` | absent | 44 | The reviewed `callable_family_complete` claim holds for every target the declared toolchain builds for. Requires `callable_family_complete`; rejected on generated and extraction packs. |
 | `inherent_impl_self_arguments` | array of [`TypeRef`](#typeref) | absent | 45 | Rust only. The type arguments of the inherent impl block that declares this member, one per type parameter of the owner: `impl<R: Read> ZipArchive<R>` records one `type_parameter`, `impl Partial<u8>` records the named type. Absence means the impl block was not recorded. Rejected on a trait implementation member, on a non-callable, and when the argument count differs from the owner's type parameters. |
+| `inherent_impl_bounds` | array of [`GenericTraitBound`](#generictraitbound) | absent | 45 | Rust only. The trait bounds of the inherent impl block that declares this member beyond bounds already guaranteed by the owner's own declaration. `[]` certifies an unbounded impl block; absence means impl bounds were not recorded and leaves generic inherent applicability open. Rejected on a trait implementation member, on a non-callable, and on a generic owner without `inherent_impl_self_arguments`. |
 | `value_type` | [`TypeRef`](#typeref) | absent | 15 | Declared class of a modeled field value; requires a non-null nominal type without type arguments. |
 | `proxied_type` | [`TypeRef`](#typeref) | absent | 15 | Class used for member dispatch on a proxy field value. Requires `value_type` and the same nominal type shape. |
 | `exact_return_classes` | list of [`TypeRef`](#typeref) | `[]` | 16 | Exhaustive runtime classes returned by this member. Requires a signature and a constructor, method, function, static, or property member. Entries must be unique, non-null `named` or `declared` type references; declared IDs must name a type in this pack. |
@@ -1423,6 +1425,35 @@ their root port, and `targets_with_neutral_and_flow` counts targets that
 received both a summary-kind neutral row and a flow row; the flow wins, as in
 CodeQL.
 
+### Recover quarantined packs
+
+A catalog load failure caused by I/O, SQLite contention, a decode limit, or an
+unknown cause is retryable. It does not quarantine the pack. A quarantine is a
+content verdict supported by complete bytes: a digest mismatch or a proven
+decode/schema defect. Quarantine reports include a recovery command.
+
+To inspect quarantines left by an older binary, run
+`bifrost-semantic-pack repair-quarantine CATALOG --dry-run`. This opens the
+catalog read-only and fully validates the manifest and every shard with the
+current validator. It does not infer validity from historical error strings or
+old validation certificates. SQLite may create `catalog.db-wal` and
+`catalog.db-shm` sidecars during this read-only open, so preview requires write
+access to the catalog directory even though it does not write database contents
+or object files. Older catalog schemas require writable migration before preview.
+Run the same command without `--dry-run` to restore
+packs reported as `restorable`. Successful repair appends an audit event and
+repairs validation certificates while preserving existing shard and semantic row identities. It preserves existing provenance and does not
+recreate activations, approvals, or entitlement. You can repeat the command.
+
+Already-running Bifrost processes (MCP servers, LSP, CLI watchers) must be restarted after repair to see restored packs.
+
+A corrupt pack remains quarantined. An operational failure reports `unresolved`
+and leaves its state unchanged. Generated packs report that regeneration with
+current producer evidence is required; this command does not restore them.
+Concurrent changes to a publication also leave it unresolved for retry.
+`--format json` returns `dry_run`, `restart_notice`, and `packs`, each pack containing `manifest_digest`,
+`status` (`restorable`, `restored`, `content_defect`, or `unresolved`) and `detail`.
+
 ### Exit status
 
 | Command | 0 | 1 | 2 |
@@ -1430,6 +1461,7 @@ CodeQL.
 | `validate`, `lint` | Valid, with no diagnostics. | Invalid, or `lint` reported a warning. | Bad arguments or unreadable input. |
 | `csmi-check` | Valid. | Invalid. | Bad arguments or unreadable input. |
 | `compile` | Written. | The source is invalid; the validation report is printed. | Bad arguments, unreadable input, or a write conflict. |
+| `repair-quarantine` | Every quarantined pack validated or restored. | At least one content defect or unresolved pack. | Bad arguments or catalog inspection error. |
 | `list` | Complete inventory. | | Incomplete inventory, activation that did not produce a complete active set, bad activation file, or catalog error. |
 | `workspace-check` | Complete and every file valid. | A file is invalid. | Discovery is incomplete (limits, links, unreadable entries) while every discovered file is valid. |
 | `summary-corpus-join` | Round trip clean. | Round trip not clean. | Error. |

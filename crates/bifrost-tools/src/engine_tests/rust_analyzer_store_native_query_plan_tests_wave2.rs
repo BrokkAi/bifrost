@@ -6,7 +6,9 @@ mod rust_departing_wave2_root_tests {
 
     use brokk_bifrost_test_macros::hardwon;
 
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::native_query_plan_tests::shared_support::registry as registry;
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::native_query_plan_tests::shared_support::{
+        attach_rust_writer_stage, install_generated_views, registry,
+    };
     fn unindexed_main_tables(
         conn: &rusqlite::Connection,
         sql: &str,
@@ -105,7 +107,8 @@ mod rust_departing_wave2_root_tests {
         for schema in &registry.schemas {
             conn.execute_batch(schema).unwrap();
         }
-        brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::native_query_plan_tests::shared_support::install_generated_views(conn).unwrap();
+        install_generated_views(conn).unwrap();
+        let _staging = attach_rust_writer_stage(conn).unwrap();
         let (_, package_members_sql) = registry
             .statements
             .iter()

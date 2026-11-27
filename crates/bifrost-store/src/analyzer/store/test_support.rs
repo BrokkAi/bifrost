@@ -239,3 +239,32 @@ pub fn assert_rust_source_read_cancellation_retries<T>(
     let retried = read(&|| true).expect("retry Rust source-fact read");
     check_retry(&complete, &retried);
 }
+
+/// Exercise the internal ordinary Rust control observation with real read owners.
+pub fn ordinary_rust_path_present(
+    read: &selected_read::SelectedRead<'_>,
+    path: &str,
+) -> Result<bool> {
+    read.ordinary_rust_path_present(path)
+}
+
+/// Keep the same pinned selection and memo while removing all receipt services.
+pub fn selected_read_without_services<'a>(
+    read: &selected_read::SelectedRead<'a>,
+    refusal: Option<&'a dyn brokk_bifrost_core::analyzer::memo_attribution::ReadReuseRefusal>,
+) -> selected_read::SelectedRead<'a> {
+    read.without_services_for_test(refusal)
+}
+
+/// Number of registered query types with admitted memo entries.
+pub fn selected_read_memo_query_count(read: &selected_read::SelectedRead<'_>) -> usize {
+    read.memo_query_count_for_test()
+}
+
+/// Probe the actual operation-owned Rust receipt cache and attribution owner.
+pub fn operation_rust_path_present(
+    operation: &resolution_operation::SelectedResolutionOperation<'_, '_>,
+    path: &str,
+) -> Result<bool> {
+    operation.mount_table().path_selected("rust", path)
+}

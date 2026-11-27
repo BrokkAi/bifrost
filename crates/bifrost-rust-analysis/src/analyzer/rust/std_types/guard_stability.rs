@@ -7,7 +7,7 @@ use crate::analyzer::semantic::{
     BarrierObservation, ReceiverMode, SemanticRequest, SemanticValueKind, SourceMappingKind,
 };
 use crate::analyzer::semantic_model::{
-    GenericParameterDefault, GenericParameterKind, TypeInteriorMutability,
+    GenericParameterDefault, GenericParameterKind, TypeInteriorMutability, TypeStorageExclusivity,
 };
 
 pub(crate) fn for_observation(
@@ -57,6 +57,50 @@ pub(crate) fn for_observation(
         },
     )
     .unwrap_or(Interior::Unknown)
+}
+
+pub(crate) fn type_ref_interior_mutability(
+    analyzer: &dyn IAnalyzer,
+    ty: &TypeRef,
+    request: &mut SemanticRequest<'_>,
+) -> Interior {
+    if request.cancellation.is_cancelled() || !request.charge_execution_traversal(1) {
+        return Interior::Unknown;
+    }
+    let Some(mut proof) = RustTypeProof::new(analyzer) else {
+        return Interior::Unknown;
+    };
+    proof.resolver.cancellation = Some(request.cancellation.clone());
+    let result = proof.guard_type_ref_interior(ty, PROOF_DEPTH);
+    if request.cancellation.is_cancelled()
+        || brokk_bifrost_analysis::analyzer::i_analyzer::current_captured_proof_stop().is_some()
+    {
+        Interior::Unknown
+    } else {
+        result
+    }
+}
+
+pub(crate) fn type_ref_storage_exclusivity(
+    analyzer: &dyn IAnalyzer,
+    ty: &TypeRef,
+    request: &mut SemanticRequest<'_>,
+) -> Storage {
+    if request.cancellation.is_cancelled() || !request.charge_execution_traversal(1) {
+        return Storage::Unknown;
+    }
+    let Some(mut proof) = RustTypeProof::new(analyzer) else {
+        return Storage::Unknown;
+    };
+    proof.resolver.cancellation = Some(request.cancellation.clone());
+    let result = proof.guard_type_ref_storage(ty, PROOF_DEPTH, request);
+    if request.cancellation.is_cancelled()
+        || brokk_bifrost_analysis::analyzer::i_analyzer::current_captured_proof_stop().is_some()
+    {
+        Storage::Unknown
+    } else {
+        result
+    }
 }
 
 pub(crate) fn storage_exclusivity(
@@ -300,16 +344,26 @@ pub(crate) fn argument_nonmutating(
         analyzer,
         observation,
         request,
-        |proof, source, expression, _request| {
+        |proof, source, expression, request| {
             let ty = if expression.kind() == "parameter" {
                 expression.child_by_field_name("type")
+            } else if expression.kind() == "let_declaration" {
+                expression
+                    .child_by_field_name("pattern")
+                    .filter(|pattern| pattern_is_simple_direct_binding(*pattern))
+                    .and_then(|_| expression.child_by_field_name("type"))
             } else {
                 binding_pattern_owner(expression, expression.byte_range())
+                    .filter(|owner| {
+                        owner.child_by_field_name("pattern").is_some_and(|pattern| {
+                            pattern_is_direct_binding(pattern, expression.byte_range())
+                        })
+                    })
                     .and_then(|owner| owner.child_by_field_name("type"))
                     .or_else(|| proof.declared_binding_type(source, expression))
             }
             .ok_or(GuardBindingReason::UnknownBorrow)?;
-            proof.guard_argument_syntax_nonmutating(source, ty, PROOF_DEPTH)
+            proof.guard_argument_syntax_nonmutating(source, ty, PROOF_DEPTH, request)
         },
     )
     .unwrap_or(Err(GuardBindingReason::UnknownBorrow));
@@ -395,6 +449,25 @@ fn combine_storage(values: impl IntoIterator<Item = Storage>) -> Storage {
 }
 
 impl<R: RustTypeProofResolver> RustTypeProof<'_, R> {
+    #[cfg(test)]
+    pub(super) fn guard_expression_storage_for_test(
+        &self,
+        source: &RustSource,
+        expression: Node<'_>,
+        request: &mut SemanticRequest<'_>,
+    ) -> Storage {
+        self.guard_expression_storage(source, expression, PROOF_DEPTH, request)
+    }
+
+    #[cfg(test)]
+    pub(super) fn guard_expression_interior_for_test(
+        &self,
+        source: &RustSource,
+        expression: Node<'_>,
+    ) -> Interior {
+        self.guard_expression_interior(source, expression, PROOF_DEPTH)
+    }
+
     fn guard_expression_storage(
         &self,
         source: &RustSource,
@@ -408,23 +481,59 @@ impl<R: RustTypeProofResolver> RustTypeProof<'_, R> {
         {
             return Storage::Unknown;
         }
+        if matches!(expression.kind(), "parameter" | "let_declaration") {
+            let direct = expression
+                .child_by_field_name("pattern")
+                .is_some_and(pattern_is_simple_direct_binding);
+            if !direct {
+                return Storage::Unknown;
+            }
+            if let Some(ty) = expression.child_by_field_name("type") {
+                return self.guard_syntax_storage(source, ty, depth - 1, request);
+            }
+            if expression.kind() == "let_declaration"
+                && let Some(value) = expression.child_by_field_name("value")
+            {
+                return self.guard_expression_storage(source, value, depth - 1, request);
+            }
+            return Storage::Unknown;
+        }
+        if expression.kind() == "reference_expression" {
+            return Storage::NotExclusive;
+        }
+        if expression.kind() == "parenthesized_expression" {
+            return expression.named_child(0).map_or(Storage::Unknown, |inner| {
+                self.guard_expression_storage(source, inner, depth - 1, request)
+            });
+        }
         let owner = binding_pattern_owner(expression, expression.byte_range());
-        let declared = if expression.kind() == "parameter" {
-            expression.child_by_field_name("type")
-        } else {
+        let direct_owner = owner.filter(|owner| {
             owner
-                .and_then(|owner| owner.child_by_field_name("type"))
-                .or_else(|| self.declared_binding_type(source, expression))
-        };
-        if let Some(ty) = declared {
+                .child_by_field_name("pattern")
+                .is_some_and(|pattern| pattern_is_direct_binding(pattern, expression.byte_range()))
+        });
+        if owner.is_some() {
+            // At a binding's own declaration, lexical lookup resolves past the
+            // pattern to any shadowed outer binding. Never use lexical fallback
+            // here: read only this declaration's own annotation or initializer.
+            let Some(direct_owner) = direct_owner else {
+                // A destructuring binder (e.g. `Query(file_name): Query<String>`) has
+                // no direct type syntax here; the caller resolves its projected field
+                // type through `admit_selected_tuple_binding`.
+                return Storage::Unknown;
+            };
+            if let Some(ty) = direct_owner.child_by_field_name("type") {
+                return self.guard_syntax_storage(source, ty, depth - 1, request);
+            }
+            let Some(value) = direct_owner.child_by_field_name("value") else {
+                return Storage::Unknown;
+            };
+            return self.guard_expression_storage(source, value, depth - 1, request);
+        }
+        if let Some(ty) = self.declared_binding_type(source, expression) {
             return self.guard_syntax_storage(source, ty, depth - 1, request);
         }
-        // Infer an unannotated local from its own initializer, never a shadowed
-        // name outside the declaration. Selected types preserve reference form.
-        let value = owner
-            .and_then(|owner| owner.child_by_field_name("value"))
-            .unwrap_or(expression);
-        self.modeled_receiver_type_bounded(source, value, depth - 1)
+        self.modeled_receiver_type_bounded(source, expression, depth - 1)
             .map_or(Storage::Unknown, |ty| {
                 self.guard_type_ref_storage(&ty, depth - 1, request)
             })
@@ -471,17 +580,52 @@ impl<R: RustTypeProofResolver> RustTypeProof<'_, R> {
                         })
                         .unwrap_or(Storage::Unknown);
                 }
-                if ty.kind() == "primitive_type"
-                    && self.guard_syntax_interior(source, ty, depth - 1) == Interior::Absent
-                {
-                    Storage::Exclusive
+                if ty.kind() == "primitive_type" {
+                    if self.guard_syntax_interior(source, ty, depth - 1) == Interior::Absent {
+                        Storage::Exclusive
+                    } else {
+                        Storage::Unknown
+                    }
                 } else {
-                    // No ownership-by-name certificate for opaque heap/model types.
-                    Storage::Unknown
+                    self.guard_modeled_syntax_storage(source, ty, depth - 1, request)
                 }
             }
+            "generic_type" => self.guard_modeled_syntax_storage(source, ty, depth - 1, request),
             _ => Storage::Unknown,
         }
+    }
+
+    fn guard_modeled_syntax_storage(
+        &self,
+        source: &RustSource,
+        ty: Node<'_>,
+        depth: usize,
+        request: &mut SemanticRequest<'_>,
+    ) -> Storage {
+        let Some(overlay) = self.analyzer.semantic_model_overlay() else {
+            return Storage::Unknown;
+        };
+        let Some(active) = self.analyzer.active_semantic_models() else {
+            return Storage::Unknown;
+        };
+        let mut applicability = super::super::trait_applicability::ModelApplicability::new(
+            self.analyzer,
+            self.rust,
+            &overlay,
+            &active,
+            &self.resolver,
+        );
+        let mut remaining_nodes = super::super::trait_applicability::MAX_BOUNDED_SUBSTITUTION_NODES;
+        let Ok(Some(selected)) = applicability.receiver_type_bounded_nodes(
+            &source.file,
+            source.text(),
+            source.tree(),
+            ty,
+            &mut remaining_nodes,
+        ) else {
+            return Storage::Unknown;
+        };
+        self.guard_type_ref_storage(&selected, depth, request)
     }
 
     fn guard_type_ref_storage(
@@ -498,22 +642,98 @@ impl<R: RustTypeProofResolver> RustTypeProof<'_, R> {
         }
         match ty {
             TypeRef::ByRef { .. } | TypeRef::Pointer { .. } => Storage::NotExclusive,
-            TypeRef::Array { element } => self.guard_type_ref_storage(element, depth - 1, request),
+            TypeRef::Array { element } | TypeRef::FixedArray { element, .. } => {
+                self.guard_type_ref_storage(element, depth - 1, request)
+            }
             TypeRef::Tuple { elements } => combine_storage(
                 elements
                     .iter()
                     .map(|ty| self.guard_type_ref_storage(ty, depth - 1, request)),
             ),
-            _ => self
-                .analyzer
-                .semantic_model_overlay()
-                .map_or(Storage::Unknown, |overlay| {
-                    if is_intrinsic_primitive_type(&overlay, ty) {
-                        Storage::Exclusive
-                    } else {
-                        Storage::Unknown
+            TypeRef::Named {
+                name, arguments, ..
+            } => {
+                let Some(overlay) = self.analyzer.semantic_model_overlay() else {
+                    return Storage::Unknown;
+                };
+                if is_intrinsic_primitive_type(&overlay, ty) {
+                    return Storage::Exclusive;
+                }
+                let Some(symbol) = overlay
+                    .symbols_named_in_family(name, "rust", SemanticModelNamespace::TypeOrModule)
+                    .unique()
+                else {
+                    return Storage::Unknown;
+                };
+                self.guard_model_claim_storage(&symbol, arguments, depth - 1, request)
+            }
+            TypeRef::Declared { id, arguments, .. } => {
+                let Some(overlay) = self.analyzer.semantic_model_overlay() else {
+                    return Storage::Unknown;
+                };
+                if is_intrinsic_primitive_type(&overlay, ty) {
+                    return Storage::Exclusive;
+                }
+                let Some(symbol) = overlay.symbols_with_id_in_family(id, "rust").unique() else {
+                    return Storage::Unknown;
+                };
+                self.guard_model_claim_storage(&symbol, arguments, depth - 1, request)
+            }
+            _ => Storage::Unknown,
+        }
+    }
+
+    fn guard_model_claim_storage(
+        &self,
+        symbol: &SemanticModelSymbol,
+        arguments: &[TypeRef],
+        depth: usize,
+        request: &mut SemanticRequest<'_>,
+    ) -> Storage {
+        if depth == 0
+            || symbol.provenance.ambiguous
+            || request.cancellation.is_cancelled()
+            || !request.charge_execution_traversal(1)
+        {
+            return Storage::Unknown;
+        }
+        let Some(active) = self.analyzer.active_semantic_models() else {
+            return Storage::Unknown;
+        };
+        let Some(declaration) =
+            brokk_bifrost_analysis::analyzer::semantic_model::overlay::owner_declaration(
+                &active, symbol,
+            )
+        else {
+            return Storage::Unknown;
+        };
+        let claim = declaration
+            .value_semantics
+            .as_ref()
+            .and_then(|semantics| semantics.storage_exclusivity.as_ref());
+        match claim {
+            Some(TypeStorageExclusivity::Exclusive) => Storage::Exclusive,
+            Some(TypeStorageExclusivity::Shared) => Storage::NotExclusive,
+            Some(TypeStorageExclusivity::DependsOnTypeArguments { which }) => {
+                combine_storage(which.iter().map(|index| {
+                    let index = *index as usize;
+                    if declaration.type_parameter_kind(index) != GenericParameterKind::Type {
+                        return Storage::Unknown;
                     }
-                }),
+                    arguments
+                        .get(index)
+                        .or_else(|| {
+                            match declaration.type_parameter_defaults.get(index)?.as_ref()? {
+                                GenericParameterDefault::Type { r#type } => Some(r#type),
+                                _ => None,
+                            }
+                        })
+                        .map_or(Storage::Unknown, |ty| {
+                            self.guard_type_ref_storage(ty, depth - 1, request)
+                        })
+                }))
+            }
+            None => Storage::Unknown,
         }
     }
 
@@ -536,30 +756,48 @@ impl<R: RustTypeProofResolver> RustTypeProof<'_, R> {
                     self.guard_expression_interior(source, inner, depth - 1)
                 }),
             "parameter" => expression
-                .child_by_field_name("type")
+                .child_by_field_name("pattern")
+                .filter(|pattern| pattern_is_simple_direct_binding(*pattern))
+                .and_then(|_| expression.child_by_field_name("type"))
                 .map_or(Interior::Unknown, |ty| {
                     self.guard_syntax_interior(source, ty, depth - 1)
                 }),
+            "let_declaration" => {
+                if !expression
+                    .child_by_field_name("pattern")
+                    .is_some_and(pattern_is_simple_direct_binding)
+                {
+                    return Interior::Unknown;
+                }
+                if let Some(ty) = expression.child_by_field_name("type") {
+                    self.guard_syntax_interior(source, ty, depth - 1)
+                } else if let Some(value) = expression.child_by_field_name("value") {
+                    self.guard_expression_interior(source, value, depth - 1)
+                } else {
+                    Interior::Unknown
+                }
+            }
             "identifier" | "self" => {
                 // At its own declaration the name resolves past the `let`, so an
                 // unannotated declaration never takes a shadowed binding's type.
-                let declaration = binding_pattern_owner(expression, expression.byte_range())
-                    .filter(|owner| {
-                        owner.child_by_field_name("pattern").is_some_and(|pattern| {
-                            pattern.kind() == "identifier"
-                                && pattern.byte_range() == expression.byte_range()
-                        })
-                    });
+                let owner = binding_pattern_owner(expression, expression.byte_range());
+                let declaration = owner.filter(|owner| {
+                    owner.child_by_field_name("pattern").is_some_and(|pattern| {
+                        pattern_is_direct_binding(pattern, expression.byte_range())
+                    })
+                });
                 let declared = match declaration {
                     Some(owner) => owner.child_by_field_name("type"),
+                    None if owner.is_some() => None,
                     None => self.declared_binding_type(source, expression),
                 };
                 if let Some(ty) = declared {
                     return self.guard_syntax_interior(source, ty, depth - 1);
                 }
-                // An unannotated declaration has no type to read here, and the
-                // receiver-type lookup below resolves past the `let`.
-                if declaration.is_some() {
+                // An unannotated declaration (or destructured pattern binder)
+                // has no direct type syntax to read here, and receiver lookup
+                // resolves past the `let`.
+                if owner.is_some() {
                     return Interior::Unknown;
                 }
                 self.modeled_receiver_type_bounded(source, expression, depth - 1)
@@ -671,10 +909,17 @@ impl<R: RustTypeProofResolver> RustTypeProof<'_, R> {
             &active,
             &self.resolver,
         );
-        let selected = applicability.receiver_type(&source.file, source.text(), ty);
-        selected.map_or(Interior::Unknown, |ty| {
-            self.guard_type_ref_interior(&ty, depth)
-        })
+        let mut remaining_nodes = super::super::trait_applicability::MAX_BOUNDED_SUBSTITUTION_NODES;
+        let Ok(Some(selected)) = applicability.receiver_type_bounded_nodes(
+            &source.file,
+            source.text(),
+            source.tree(),
+            ty,
+            &mut remaining_nodes,
+        ) else {
+            return Interior::Unknown;
+        };
+        self.guard_type_ref_interior(&selected, depth)
     }
 
     fn guard_source_aggregate_interior(&self, unit: &CodeUnit, depth: usize) -> Interior {
@@ -749,6 +994,7 @@ impl<R: RustTypeProofResolver> RustTypeProof<'_, R> {
         source: &RustSource,
         ty: Node<'_>,
         depth: usize,
+        request: &mut SemanticRequest<'_>,
     ) -> Result<(), GuardBindingReason> {
         if depth == 0 || ty.has_error() {
             return Err(GuardBindingReason::UnknownBorrow);
@@ -777,31 +1023,58 @@ impl<R: RustTypeProofResolver> RustTypeProof<'_, R> {
             },
             "unit_type" | "never_type" | "function_type" => Ok(()),
             "tuple_type" => named_children(ty).into_iter().try_for_each(|inner| {
-                self.guard_argument_syntax_nonmutating(source, inner, depth - 1)
+                self.guard_argument_syntax_nonmutating(source, inner, depth - 1, request)
             }),
             "array_type" => self.guard_argument_syntax_nonmutating(
                 source,
                 ty.child_by_field_name("element")
                     .ok_or(GuardBindingReason::UnknownBorrow)?,
                 depth - 1,
+                request,
             ),
             "type_identifier" | "scoped_type_identifier" => {
-                let unit = self
-                    .workspace_definition(source, ty)
-                    .ok_or(GuardBindingReason::UnknownBorrow)?;
-                let cancellation = self
-                    .analyzer
-                    .active_query_cancellation()
-                    .unwrap_or_default();
-                self.with_guard_aggregate_fields(&unit, &cancellation, |source, fields| {
-                    fields.iter().try_for_each(|ty| {
-                        self.guard_argument_syntax_nonmutating(source, *ty, depth - 1)
-                    })
-                })
-                .unwrap_or(Err(GuardBindingReason::UnknownBorrow))
+                if let Some(unit) = self.workspace_definition(source, ty) {
+                    let cancellation = self
+                        .analyzer
+                        .active_query_cancellation()
+                        .unwrap_or_default();
+                    return self
+                        .with_guard_aggregate_fields(&unit, &cancellation, |source, fields| {
+                            fields.iter().try_for_each(|ty| {
+                                self.guard_argument_syntax_nonmutating(
+                                    source,
+                                    *ty,
+                                    depth - 1,
+                                    request,
+                                )
+                            })
+                        })
+                        .unwrap_or(Err(GuardBindingReason::UnknownBorrow));
+                }
+                self.guard_modeled_argument_nonmutating(source, ty, depth - 1, request)
+            }
+            "generic_type" => {
+                self.guard_modeled_argument_nonmutating(source, ty, depth - 1, request)
             }
             // Aliases, generic substitutions and unavailable payloads do not
             // certify that by-value access cannot carry a mutable capability.
+            _ => Err(GuardBindingReason::UnknownBorrow),
+        }
+    }
+
+    fn guard_modeled_argument_nonmutating(
+        &self,
+        source: &RustSource,
+        ty: Node<'_>,
+        depth: usize,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<(), GuardBindingReason> {
+        let storage = self.guard_modeled_syntax_storage(source, ty, depth, request);
+        let interior = self.guard_modeled_syntax_interior(source, ty, depth);
+        match (storage, interior) {
+            (Storage::Exclusive, Interior::Absent) => Ok(()),
+            (_, Interior::Present) => Err(GuardBindingReason::InteriorMutabilityPresent),
+            (Storage::NotExclusive, _) => Err(GuardBindingReason::StorageNotExclusive),
             _ => Err(GuardBindingReason::UnknownBorrow),
         }
     }
@@ -812,7 +1085,9 @@ impl<R: RustTypeProofResolver> RustTypeProof<'_, R> {
         }
         match ty {
             TypeRef::Pointer { .. } => Interior::Unknown,
-            TypeRef::ByRef { element, .. } | TypeRef::Array { element } => {
+            TypeRef::ByRef { element, .. }
+            | TypeRef::Array { element }
+            | TypeRef::FixedArray { element, .. } => {
                 self.guard_type_ref_interior(element, depth - 1)
             }
             TypeRef::Tuple { elements } => combine(

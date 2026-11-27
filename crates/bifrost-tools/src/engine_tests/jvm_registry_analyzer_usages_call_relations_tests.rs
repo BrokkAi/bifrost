@@ -156,6 +156,7 @@ fun caller(holder: Holder): String = holder.value.toString()
         assert_eq!(
             lookup.boundaries,
             vec![CallDispatchBoundaryKind::External {
+                from_import_boundary: true,
                 callee_text: Some("com.example.ext.Ext.wrap".into()),
                 normalized_static_owner: None,
                 external_callee_identity: None,

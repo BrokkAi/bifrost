@@ -317,7 +317,10 @@ jobs:
     name: build binary (x86_64-unknown-linux-gnu)
     needs: [preflight, notices]
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # The same release build as the cross-platform matrix, which allows 120.
+    # It took 38 minutes in v0.15.4 readiness 44684234834 and over 60 on
+    # slower hosted runners later the same day (#15127).
+    timeout-minutes: 120
     steps:
       - name: Checkout qualified source
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0

@@ -97,6 +97,7 @@ fn incomplete_symbol_index_still_reviews_later_go_summary_declarations() {
         &catalog,
         None,
         &SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: env!("CARGO_PKG_VERSION").parse().expect("crate version"),
@@ -135,6 +136,7 @@ fn incomplete_symbol_index_still_reviews_later_go_summary_declarations() {
         ecosystems: Vec::new(),
         workspace_models: Vec::new(),
         registration_evidence: Vec::new(),
+        release_selection: Default::default(),
         outcome: DependencyPackActivationOutcome {
             ecosystems: Vec::new(),
             runtime: Some(runtime),

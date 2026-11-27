@@ -37,6 +37,7 @@ use brokk_bifrost_analysis::analyzer::semantic_model::DependencyDiscoveryProfile
 use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackAdapter;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackDiagnostic;
+use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackDiagnosticFields;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackDiagnosticSeverity;
 
@@ -1932,12 +1933,14 @@ pub fn resolve_csharp_semantic_pack_dependencies(
     }
     let mut diagnostics: Vec<_> = diagnostic_messages
         .into_iter()
-        .map(|message| DependencyPackDiagnostic {
-            severity: DependencyPackDiagnosticSeverity::Error,
-            code: "csharp.dependency_unresolved".to_owned(),
-            dependency_id: None,
-            location: None,
-            message,
+        .map(|message| {
+            DependencyPackDiagnostic::new(DependencyPackDiagnosticFields {
+                severity: DependencyPackDiagnosticSeverity::Error,
+                code: "csharp.dependency_unresolved".to_owned(),
+                dependency_id: None,
+                location: None,
+                message,
+            })
         })
         .collect();
     if diagnostics.len() > limits.max_diagnostics {
@@ -2438,6 +2441,7 @@ impl CSharpAssemblyPackProducer {
                 members.push(MemberFact {
                     target_independent: None,
                     inherent_impl_self_arguments: None,
+                    inherent_impl_bounds: None,
                     implemented_trait: None,
                     self_form: None,
                     non_overridable: None,

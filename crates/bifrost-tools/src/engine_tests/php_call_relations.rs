@@ -55,6 +55,7 @@ function caller(string $input): string {
         assert_eq!(
             lookup.boundaries,
             vec![CallDispatchBoundaryKind::External {
+                from_import_boundary: true,
                 callee_text: None,
                 normalized_static_owner: None,
                 external_callee_identity: Some(ResolverOwnedExternalCalleeIdentity::new(

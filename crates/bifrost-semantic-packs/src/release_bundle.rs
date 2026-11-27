@@ -616,6 +616,8 @@ struct VerifiedBundleHeader {
 struct VerifiedStartupBundle {
     header: VerifiedBundleHeader,
     curated_manifests: Vec<(CompiledPackManifest, Vec<u8>)>,
+    checksum_text: String,
+    witness: brokk_bifrost_analysis::analyzer::packs_document::ReleaseBundleWitness,
 }
 
 /// Verify the startup envelope and assets consumed by installation. Reused
@@ -625,10 +627,17 @@ fn verify_release_bundle_for_startup(
     output_root: &Path,
     current_cache_version: u32,
 ) -> Result<VerifiedStartupBundle, BundleError> {
-    let index = read_release_bundle_index(output_root)?;
+    let (index, index_bytes) =
+        read_release_bundle_index_and_bytes(output_root, READABLE_RELEASE_BUNDLE_SCHEMA_VERSIONS)?;
     let generated_reuse =
         generated_production_reuse(&index.generated_productions, current_cache_version)?;
-    verify_selected_checksums(output_root, &index)?;
+    let checksum_text = verify_selected_checksums(output_root, &index, &index_bytes)?;
+    let witness =
+        brokk_bifrost_analysis::analyzer::packs_document::ReleaseBundleWitness::from_verified_bytes(
+            output_root.to_path_buf(),
+            &index_bytes,
+            checksum_text.as_bytes(),
+        );
     let rejects = verify_rejects(output_root, &index)?;
     let measurements_path = safe_asset_path(output_root, Path::new("measurements.json"))?;
     verify_measurements(&measurements_path, &index)?;
@@ -649,6 +658,8 @@ fn verify_release_bundle_for_startup(
             rejects,
         },
         curated_manifests,
+        checksum_text,
+        witness,
     })
 }
 
@@ -861,6 +872,23 @@ pub struct ReleasePackInstallation {
     pub pack_id: String,
     pub pack_version: String,
     pub manifest_digest: String,
+    pub source: DurablePackSource,
+    pub generated_production_digest: Option<String>,
+}
+
+impl ReleasePackInstallation {
+    pub fn selected_release_entry(
+        &self,
+    ) -> brokk_bifrost_analysis::analyzer::semantic_model::SelectedReleasePackEntry {
+        brokk_bifrost_analysis::analyzer::semantic_model::SelectedReleasePackEntry {
+            pack_id: self.pack_id.clone(),
+            pack_version: self.pack_version.clone(),
+            manifest_digest: self.manifest_digest.clone(),
+            source_kind: self.source.kind.as_str().to_owned(),
+            source_id: self.source.source_id.clone(),
+            generated_production_digest: self.generated_production_digest.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2506,6 +2534,7 @@ verified_raw_artifacts: (Some(
         })
         .collect();
     let request = SemanticModelActivationRequest {
+        release_selection: Default::default(),
         host_activation:
             brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
         approximate_standard_libraries: Vec::new(),
@@ -2960,6 +2989,13 @@ fn read_release_bundle_index_with_schemas(
     output_root: &Path,
     readable: &[u32],
 ) -> Result<ReleaseBundleIndex, BundleError> {
+    read_release_bundle_index_and_bytes(output_root, readable).map(|(index, _)| index)
+}
+
+fn read_release_bundle_index_and_bytes(
+    output_root: &Path,
+    readable: &[u32],
+) -> Result<(ReleaseBundleIndex, Vec<u8>), BundleError> {
     let index_path = safe_asset_path(output_root, Path::new("index.json"))?;
     let index_bytes = fs::read(&index_path)
         .map_err(|error| BundleError::new(format!("read {}: {error}", index_path.display())))?;
@@ -2968,7 +3004,7 @@ fn read_release_bundle_index_with_schemas(
     check_bundle_schema(index.schema_version, readable)?;
     ensure_unique_pack_identities(&index.packs)?;
     ensure_unique_generated_productions(&index.generated_productions)?;
-    Ok(index)
+    Ok((index, index_bytes))
 }
 
 /// Decide from the index alone whether each generated production can be
@@ -3657,13 +3693,34 @@ pub fn install_release_bundle_with_leases(
     catalog: &SemanticPackCatalog,
     coverage: &brokk_bifrost_analysis::analyzer::packs_document::ReleaseCoverage,
 ) -> Result<(Vec<ReleasePackInstallation>, Vec<CatalogLeaseToken>), BundleError> {
-    let (proof, tokens) = install_startup_bundle(
+    let (installations, tokens, _witness) =
+        install_release_bundle_with_leases_and_witness(bundle_root, catalog, coverage)?;
+    Ok((installations, tokens))
+}
+
+/// Install or exactly reuse the startup release, returning owned leases and
+/// the content-verified bundle witness bound to the exact `index.json` and
+/// `SHA256SUMS` bytes verified during bootstrap (#14481).
+#[cfg(feature = "download")]
+pub fn install_release_bundle_with_leases_and_witness(
+    bundle_root: &Path,
+    catalog: &SemanticPackCatalog,
+    coverage: &brokk_bifrost_analysis::analyzer::packs_document::ReleaseCoverage,
+) -> Result<
+    (
+        Vec<ReleasePackInstallation>,
+        Vec<CatalogLeaseToken>,
+        brokk_bifrost_analysis::analyzer::packs_document::ReleaseBundleWitness,
+    ),
+    BundleError,
+> {
+    let (proof, tokens, witness) = install_startup_bundle(
         bundle_root,
         catalog,
         GENERATED_PRODUCTION_CACHE_VERSION,
         coverage,
     )?;
-    Ok((proof.installations, tokens))
+    Ok((proof.installations, tokens, witness))
 }
 
 #[cfg(all(test, feature = "download"))]
@@ -3705,7 +3762,14 @@ fn install_startup_bundle(
     catalog: &SemanticPackCatalog,
     current_cache_version: u32,
     coverage: &brokk_bifrost_analysis::analyzer::packs_document::ReleaseCoverage,
-) -> Result<(BundleInstallationProof, Vec<CatalogLeaseToken>), BundleError> {
+) -> Result<
+    (
+        BundleInstallationProof,
+        Vec<CatalogLeaseToken>,
+        brokk_bifrost_analysis::analyzer::packs_document::ReleaseBundleWitness,
+    ),
+    BundleError,
+> {
     let verified = {
         let _scope =
             brokk_bifrost_analysis::profiling::scope("semantic_pack.release_bundle.verify_startup");
@@ -3714,14 +3778,15 @@ fn install_startup_bundle(
     let VerifiedStartupBundle {
         header,
         curated_manifests,
+        checksum_text,
+        witness,
     } = verified;
     let VerifiedBundleHeader {
         index,
         generated_reuse,
         rejects,
     } = header;
-    let checksums = fs::read_to_string(bundle_root.join("SHA256SUMS"))
-        .map_err(|error| BundleError::new(format!("read SHA256SUMS: {error}")))?
+    let checksums = checksum_text
         .lines()
         .map(|line| {
             let (digest, path) = line.split_once("  ").expect("verified SHA256SUMS line");
@@ -3831,6 +3896,8 @@ fn install_startup_bundle(
                 pack_id: pack.pack_id.clone(),
                 pack_version: pack.pack_version.clone(),
                 manifest_digest,
+                source,
+                generated_production_digest: None,
             });
         }
         // Keep the existing generated-production path in this bounded prototype.
@@ -3912,6 +3979,8 @@ fn install_startup_bundle(
                             pack_id: generated.pack_id.clone(),
                             pack_version: generated.pack_version.clone(),
                             manifest_digest: manifest.content_sha256,
+                            source,
+                            generated_production_digest: Some(generated.production_digest.clone()),
                         });
                         continue;
                     }
@@ -3956,6 +4025,8 @@ fn install_startup_bundle(
                 pack_id: generated.pack_id.clone(),
                 pack_version: generated.pack_version.clone(),
                 manifest_digest: installation.install.manifest_digest,
+                source,
+                generated_production_digest: Some(generated.production_digest.clone()),
             });
         }
         Ok(BundleInstallationProof {
@@ -3964,7 +4035,7 @@ fn install_startup_bundle(
         })
     })();
     match install {
-        Ok(proof) => Ok((proof, leases)),
+        Ok(proof) => Ok((proof, leases, witness)),
         Err(error) => match catalog.release_leases(&leases) {
             Ok(()) => Err(error),
             Err(release_error) => Err(BundleError::new(format!(
@@ -3991,6 +4062,61 @@ pub(crate) fn install_acquisition_bundle(
 }
 
 #[cfg(feature = "download")]
+fn curated_pack_satisfies_acquisition_request(
+    compiled: &CompiledSemanticModelPack,
+    request: &AcquisitionReceiptRequest,
+) -> bool {
+    let AcquisitionReceiptRequest::DeclaredPack(query) = request else {
+        return false;
+    };
+    if !matches!(
+        brokk_bifrost_analysis::analyzer::semantic_model::catalog::manifest_compatible(
+            &compiled.manifest,
+            query,
+        ),
+        Ok(true)
+    ) {
+        return false;
+    }
+    let limits = DecodeLimits::default();
+    compiled.shards.iter().any(|shard| {
+        let Ok(decoded) = brokk_bifrost_analysis::analyzer::semantic_model::decode_shard_for_manifest(
+            &compiled.manifest,
+            &shard.descriptor,
+            &shard.bytes,
+            &limits,
+        ) else {
+            return false;
+        };
+        decoded.activation().iter().any(|selector| {
+            matches!(
+                brokk_bifrost_analysis::analyzer::semantic_model::catalog::selector_matches(
+                    selector, query,
+                ),
+                Ok(true)
+            ) && (brokk_bifrost_analysis::analyzer::semantic_model::catalog::selector_binds_exact_coordinate(
+                selector, query,
+            ) || (query.production_input_digest.is_some()
+                && selector.production_input_digest == query.production_input_digest))
+        })
+    })
+}
+
+#[cfg(feature = "download")]
+fn generated_pack_satisfies_acquisition_request(
+    key: &GeneratedProductionKey,
+    compiled: &CompiledSemanticModelPack,
+    request: &AcquisitionReceiptRequest,
+) -> bool {
+    match request {
+        AcquisitionReceiptRequest::GeneratedProduction(requested_key) => key == requested_key,
+        AcquisitionReceiptRequest::DeclaredPack(_) => {
+            curated_pack_satisfies_acquisition_request(compiled, request)
+        }
+    }
+}
+
+#[cfg(feature = "download")]
 pub(crate) fn install_verified_acquisition_bundle(
     verified: VerifiedAcquisitionBundle,
     catalog: &SemanticPackCatalog,
@@ -4012,11 +4138,21 @@ pub(crate) fn install_verified_acquisition_bundle(
     for (position, compiled) in curated_packs {
         let pack = &bundle.index.packs[position];
         let rejects = &bundle.rejects.packs[position];
+        // Grant the independent-acquisition source prefix ONLY to curated packs
+        // that actually satisfy the declared dependency request (#14481). Other
+        // packs in the same language/ecosystem slice keep the standard `release:`
+        // prefix so acquiring dependency Y cannot leave an exempt bypass for an
+        // unrelated pack X.
+        let source_prefix = if curated_pack_satisfies_acquisition_request(&compiled, &request) {
+            brokk_bifrost_analysis::analyzer::semantic_model::ACQUIRED_RELEASE_SOURCE_PREFIX
+        } else {
+            "release:"
+        };
         let source = DurablePackSource {
             kind: DurablePackSourceKind::PreShipped,
             source_id: format!(
-                "release:{}@{}:{}",
-                pack.pack_id, pack.pack_version, pack.manifest.sha256
+                "{}{}@{}:{}",
+                source_prefix, pack.pack_id, pack.pack_version, pack.manifest.sha256
             ),
         };
         let (_, proof) = catalog
@@ -4043,10 +4179,23 @@ pub(crate) fn install_verified_acquisition_bundle(
             generated.schema_version,
         )
         .map_err(|error| BundleError::new(format!("invalid generated production key: {error}")))?;
+        // Grant the independent-acquisition generated prefix ONLY to generated
+        // packs that actually satisfy the acquisition request (#14481). Other
+        // generated packs in the same language/ecosystem slice keep the
+        // standard `release-generated:` prefix so acquiring dependency Y cannot
+        // leave an exempt bypass for an unrelated generated pack X.
+        let source_prefix = if generated_pack_satisfies_acquisition_request(
+            &key, &compiled, &request,
+        ) {
+            brokk_bifrost_analysis::analyzer::semantic_model::ACQUIRED_RELEASE_GENERATED_SOURCE_PREFIX
+        } else {
+            "release-generated:"
+        };
         let source = DurablePackSource {
             kind: DurablePackSourceKind::PreShipped,
             source_id: format!(
-                "release-generated:{}@{}:{}",
+                "{}{}@{}:{}",
+                source_prefix,
                 generated.source_pack_id,
                 generated.source_pack_version,
                 generated.production_digest
@@ -4131,6 +4280,8 @@ fn install_verified_release_bundle(
                     pack_id: pack.pack_id.clone(),
                     pack_version: pack.pack_version.clone(),
                     manifest_digest: installed.manifest_digest,
+                    source,
+                    generated_production_digest: None,
                 },
                 proof,
             ))
@@ -4195,6 +4346,8 @@ fn install_verified_release_bundle(
             pack_id: generated.pack_id.clone(),
             pack_version: generated.pack_version.clone(),
             manifest_digest: manifest_digest.clone(),
+            source,
+            generated_production_digest: Some(generated.production_digest.clone()),
         });
         sources.extend(generated_sources);
     }
@@ -4344,7 +4497,8 @@ fn verify_checksums(output_root: &Path, index: &ReleaseBundleIndex) -> Result<()
 fn verify_selected_checksums(
     output_root: &Path,
     index: &ReleaseBundleIndex,
-) -> Result<(), BundleError> {
+    index_bytes: &[u8],
+) -> Result<String, BundleError> {
     let checksum_path = safe_asset_path(output_root, Path::new("SHA256SUMS"))?;
     let checksum_text = fs::read_to_string(&checksum_path)
         .map_err(|error| BundleError::new(format!("read {}: {error}", checksum_path.display())))?;
@@ -4365,7 +4519,11 @@ fn verify_selected_checksums(
         validate_sha256("checksum", sha256)?;
         let asset_path = safe_asset_path(output_root, Path::new(path))?;
         if consumed.contains(path) {
-            let (actual_sha256, bytes) = sha256_file(&asset_path)?;
+            let (actual_sha256, bytes) = if path == "index.json" {
+                (sha256_bytes(index_bytes), index_bytes.len() as u64)
+            } else {
+                sha256_file(&asset_path)?
+            };
             hashed_bytes += bytes;
             if actual_sha256 != sha256 {
                 return Err(BundleError::new(format!(
@@ -4400,7 +4558,7 @@ fn verify_selected_checksums(
             duplicate_asset_hash_bytes
         );
     }
-    Ok(())
+    Ok(checksum_text)
 }
 
 fn verify_asset(output_root: &Path, asset: &ReleaseAsset) -> Result<Vec<u8>, BundleError> {
@@ -5250,6 +5408,9 @@ mod tests {
         }
 
         #[test]
+        #[hardwon(
+            "#14415: oversized cached manifests and shards blocked verified bundle reinstall"
+        )]
         fn corrupt_stored_object_refuses_reuse() {
             let fixture = tempdir().unwrap();
             let (input, _) =
@@ -5331,10 +5492,47 @@ mod tests {
                 &second,
                 &brokk_bifrost_analysis::analyzer::packs_document::ReleaseCoverage::WholeRelease,
             );
-            if let Ok((_, leases)) = result {
-                second.release_leases(&leases).unwrap();
-            }
+            let (_, leases) = result.unwrap();
+            second.release_leases(&leases).unwrap();
             assert!(second.object_read_count() > 0);
+            drop(second);
+
+            let connection = rusqlite::Connection::open(catalog_root.join("catalog.db")).unwrap();
+            let manifest_relative: String = connection.query_row(
+                "SELECT o.relative_path FROM catalog_packs p JOIN catalog_objects o ON o.stored_digest=p.manifest_object_digest WHERE p.manifest_digest=?1",
+                [&pack.manifest_content_sha256], |row| row.get(0),
+            ).unwrap();
+            drop(connection);
+            for relative in [relative, manifest_relative] {
+                let path = catalog_root.join(relative);
+                let original = fs::read(&path).unwrap();
+                let mut enlarged = original.clone();
+                enlarged.extend_from_slice(b"unexpected trailing object bytes");
+                fs::write(&path, enlarged).unwrap();
+                let catalog = SemanticPackCatalog::open(
+                    &catalog_root,
+                    CatalogOpenMode::ReadWrite,
+                    CatalogOptions::default(),
+                )
+                .unwrap();
+                let (_, leases) = install_release_bundle_with_leases(
+                    &bundle,
+                    &catalog,
+                    &brokk_bifrost_analysis::analyzer::packs_document::ReleaseCoverage::WholeRelease,
+                ).expect("verified bundle must replace oversized cached objects");
+                catalog.release_leases(&leases).unwrap();
+                assert_eq!(fs::read(&path).unwrap(), original);
+                let connection =
+                    rusqlite::Connection::open(catalog_root.join("catalog.db")).unwrap();
+                let quarantined: i64 = connection
+                    .query_row(
+                        "SELECT count(*) FROM catalog_packs WHERE state='quarantined'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(quarantined, 0);
+            }
         }
 
         #[test]
@@ -5539,6 +5737,7 @@ mod tests {
             )
             .unwrap();
             let request = SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
@@ -7735,6 +7934,7 @@ verified_raw_artifacts: (Some(artifact_sha256.to_owned())).into_iter().map(|sha2
         let SemanticModelResolutionOutcome::Ready(active) = resolve_active_semantic_models(
             &stale_catalog,
             &SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
@@ -8591,6 +8791,7 @@ verified_raw_artifacts: (query.artifact_sha256.clone()).into_iter().map(|sha256:
         let SemanticModelResolutionOutcome::Ready(active) = resolve_active_semantic_models(
             &catalog,
             &SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
@@ -8897,6 +9098,7 @@ verified_raw_artifacts: (Some(artifact_sha256)).into_iter().map(|sha256: String|
     ) -> SemanticModelActivationRequest {
         let version = Version::parse(version).unwrap();
         SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
@@ -9390,6 +9592,7 @@ verified_raw_artifacts: (Some(artifact_sha256)).into_iter().map(|sha256: String|
         let SemanticModelResolutionOutcome::Ready(active) = resolve_active_semantic_models(
             &catalog,
             &SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),

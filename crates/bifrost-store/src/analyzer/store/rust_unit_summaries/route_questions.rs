@@ -1,6 +1,7 @@
 use super::{check_rust_summary_selection, rust_unit_summary_derivation_identity};
 use crate::analyzer::store::resolution_operation::rust_crate_access::RustBlobActivity;
 use crate::analyzer::store::{self, AnalyzerStore, Result, StoreError, WorkspaceSnapshotId};
+use crate::hash::HashMap;
 use rusqlite::{Connection, OptionalExtension, params};
 
 /// Exact selected overlay-added edge membership check for a target file.
@@ -69,6 +70,14 @@ pub fn rust_unit_inputs(
         ))),
         None => Ok(None),
     }
+}
+
+pub fn published_unit_inputs_digest(
+    c: &Connection,
+    s: &WorkspaceSnapshotId,
+    unit: &[u8; 32],
+) -> Result<Option<[u8; 32]>> {
+    Ok(published_unit_inputs(c, s, unit)?.map(|(digest, _)| digest))
 }
 
 pub(super) fn published_unit_inputs(
@@ -165,7 +174,7 @@ pub(super) fn published_unit_inputs(
     INPUT_TRACE.with(|trace| trace.borrow_mut().clear());
     let mut hash = InputHasher(
         brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
-            b"derivation:rust_unit_inputs:v3",
+            b"derivation:rust_unit_inputs:v4",
         ),
     );
     hash.field("summary", &summary);
@@ -268,13 +277,15 @@ pub(super) fn published_unit_inputs(
     hash.sequence("file-activity", &file_activity);
     let mut placement_activity = rust_unit_placement_activity(c, s, unit)?
         .into_iter()
-        .map(|(path, module_path, activity)| {
+        .map(|(path, module_path, activity, selected, is_root)| {
             let mut row = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
                 b"rust-unit-input-placement-activity:v1",
             );
             row.field("path", path.as_bytes());
             row.field("module", module_path.as_bytes());
             row.field("activity", &[activity_code(activity)]);
+            row.field("selected", &[u8::from(selected)]);
+            row.field("declared-root", &[u8::from(is_root)]);
             row.finish().to_vec()
         })
         .collect::<Vec<_>>();
@@ -310,6 +321,7 @@ enum RouteQuestion {
     Dependents,
     FileUnits,
     BroadFileUnits,
+    DetachedFileUnits,
     PackageUnits,
     CrateNameUnits,
 }
@@ -322,12 +334,22 @@ fn route_sql(question: RouteQuestion) -> String {
         RouteQuestion::FileUnits => format!(
             "{LIVE} SELECT DISTINCT live.unit_key,m.rel_path FROM main.resolution_unit_summary_members m INDEXED BY resolution_unit_summary_members_path JOIN live ON live.summary_id=m.summary_id JOIN temp.selected_workspace_file_versions f ON f.workspace_id=live.workspace_id AND f.lang='rust' AND f.generation=live.generation AND f.rel_path=m.rel_path CROSS JOIN temp.selected_unit_member_blobs attachment ON attachment.summary_id=m.summary_id AND attachment.member_ordinal=m.member_ordinal JOIN main.blobs b ON b.id=attachment.blob_id AND b.blob_oid=f.blob_oid AND b.lang=f.lang AND b.generation=f.generation WHERE m.rel_path IN (SELECT value FROM json_each(?2)) ORDER BY live.unit_key,m.rel_path"
         ),
-        // Detached summaries describe source ownership for other consumers;
-        // they are not Cargo roots in the whole route index.
-        RouteQuestion::BroadFileUnits => format!(
-            "{}, broad_paths AS NOT MATERIALIZED (SELECT m.summary_id,m.rel_path FROM main.resolution_unit_summary_members m INDEXED BY resolution_unit_summary_members_path CROSS JOIN main.resolution_unit_summary_placements p ON p.summary_id=m.summary_id AND p.member_ordinal=m.member_ordinal WHERE m.rel_path=?2 UNION ALL SELECT i.summary_id,i.rel_path FROM main.resolution_unit_summary_input_files i INDEXED BY resolution_unit_summary_input_files_path CROSS JOIN main.rust_resolution_unit_summary_inactive_placements p ON p.summary_id=i.summary_id AND p.input_file_ordinal=i.input_ordinal WHERE i.rel_path=?2) SELECT DISTINCT live.unit_key FROM broad_paths p CROSS JOIN live ON live.summary_id=p.summary_id JOIN temp.selected_workspace_revisions sel ON sel.workspace_id=live.workspace_id AND sel.lang='rust' AND sel.generation=live.generation JOIN main.rust_crate_versions cv ON cv.workspace_id=live.workspace_id AND cv.lang='rust' AND cv.generation=live.generation AND cv.crate_key=live.unit_key AND cv.topology_id=live.topology_id AND cv.valid_from<=sel.revision AND (cv.valid_until IS NULL OR sel.revision<cv.valid_until) JOIN main.rust_crate_topologies t ON t.topology_id=cv.topology_id AND t.publication_state='complete' AND t.producer_epoch=(SELECT epoch FROM main.analysis_epochs WHERE lang='rust') JOIN main.rust_resolution_unit_summary_contexts ctx ON ctx.summary_id=live.summary_id WHERE p.rel_path=?2 AND ctx.target_kind<>'detached' ORDER BY live.unit_key",
-            live_not_materialized()
-        ),
+        RouteQuestion::BroadFileUnits | RouteQuestion::DetachedFileUnits => {
+            // A file's synthetic detached unit is not an ancestor witness.
+            let target = match question {
+                RouteQuestion::BroadFileUnits => "ctx.target_kind<>'detached'",
+                _ => "ctx.target_kind='detached' AND EXISTS (
+                    SELECT 1 FROM main.resolution_unit_summary_placements AS root
+                    JOIN main.resolution_unit_summary_members AS member USING(summary_id,member_ordinal)
+                    WHERE root.summary_id=live.summary_id AND root.container_path=''
+                      AND member.source_role='declared' AND member.rel_path<>?2
+                )",
+            };
+            format!(
+                "{}, broad_paths AS NOT MATERIALIZED (SELECT m.summary_id,m.rel_path FROM main.resolution_unit_summary_members m INDEXED BY resolution_unit_summary_members_path CROSS JOIN main.resolution_unit_summary_placements p ON p.summary_id=m.summary_id AND p.member_ordinal=m.member_ordinal WHERE m.rel_path=?2 UNION ALL SELECT i.summary_id,i.rel_path FROM main.resolution_unit_summary_input_files i INDEXED BY resolution_unit_summary_input_files_path CROSS JOIN main.rust_resolution_unit_summary_inactive_placements p ON p.summary_id=i.summary_id AND p.input_file_ordinal=i.input_ordinal WHERE i.rel_path=?2) SELECT DISTINCT live.unit_key FROM broad_paths p CROSS JOIN live ON live.summary_id=p.summary_id JOIN temp.selected_workspace_revisions sel ON sel.workspace_id=live.workspace_id AND sel.lang='rust' AND sel.generation=live.generation JOIN main.rust_crate_versions cv ON cv.workspace_id=live.workspace_id AND cv.lang='rust' AND cv.generation=live.generation AND cv.crate_key=live.unit_key AND cv.topology_id=live.topology_id AND cv.valid_from<=sel.revision AND (cv.valid_until IS NULL OR sel.revision<cv.valid_until) JOIN main.rust_crate_topologies t ON t.topology_id=cv.topology_id AND t.publication_state='complete' AND t.producer_epoch=(SELECT epoch FROM main.analysis_epochs WHERE lang='rust') JOIN main.rust_resolution_unit_summary_contexts ctx ON ctx.summary_id=live.summary_id WHERE p.rel_path=?2 AND {target} ORDER BY live.unit_key",
+                live_not_materialized()
+            )
+        }
         RouteQuestion::PackageUnits => format!(
             "{LIVE} SELECT live.unit_key,n.member_ordinal FROM main.rust_resolution_unit_summary_file_naming n INDEXED BY rust_resolution_unit_summary_file_naming_package JOIN live ON live.summary_id=n.summary_id JOIN main.resolution_unit_summary_members m ON m.summary_id=n.summary_id AND m.member_ordinal=n.member_ordinal JOIN temp.selected_workspace_file_versions f ON f.workspace_id=live.workspace_id AND f.lang='rust' AND f.generation=live.generation AND f.rel_path=m.rel_path CROSS JOIN temp.selected_unit_member_blobs attachment ON attachment.summary_id=m.summary_id AND attachment.member_ordinal=m.member_ordinal JOIN main.blobs b ON b.id=attachment.blob_id AND b.blob_oid=f.blob_oid AND b.lang=f.lang AND b.generation=f.generation WHERE n.package_path=?2 ORDER BY live.unit_key,n.member_ordinal"
         ),
@@ -430,11 +452,72 @@ pub fn explain_rust_route_questions(
 
 /// Selected Rust crate membership. A published summary with incomplete
 /// topology gives a partial answer; missing publication leaves it unavailable.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RustSelectedUnitsPublication {
     Published { partial: Vec<[u8; 32]> },
     Unpublished(Vec<[u8; 32]>),
 }
 
+type TopologyScope = Option<(i64, String, String)>;
+
+/// Successful answers for one continuously bound selection read.
+#[derive(Default)]
+pub(in crate::analyzer::store) struct RustMembershipAnswers {
+    publication: Option<RustSelectedUnitsPublication>,
+    listing_complete: Option<([u8; 32], bool)>,
+    topology_scopes: HashMap<[u8; 32], TopologyScope>,
+}
+
+impl RustMembershipAnswers {
+    pub(in crate::analyzer::store) fn publication(
+        &mut self,
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+    ) -> Result<RustSelectedUnitsPublication> {
+        if let Some(answer) = &self.publication {
+            return Ok(answer.clone());
+        }
+        let answer = rust_selected_units_known(conn, snapshot)?;
+        self.publication = Some(answer.clone());
+        Ok(answer)
+    }
+
+    pub(in crate::analyzer::store) fn publication_for_path(
+        &mut self,
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+        path: &str,
+    ) -> Result<RustSelectedUnitsPublication> {
+        let publication = self.publication(conn, snapshot)?;
+        filter_rust_selected_units_for_path(conn, snapshot, path, publication, |unit| {
+            if let Some(scope) = self.topology_scopes.get(unit) {
+                return Ok(scope.clone());
+            }
+            let scope = rust_selected_unit_topology_scope(conn, snapshot, unit)?;
+            self.topology_scopes.insert(*unit, scope.clone());
+            Ok(scope)
+        })
+    }
+
+    pub(in crate::analyzer::store) fn listing_complete(
+        &mut self,
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+        identity: [u8; 32],
+    ) -> Result<bool> {
+        if let Some((cached_identity, complete)) = self.listing_complete
+            && cached_identity == identity
+        {
+            return Ok(complete);
+        }
+        let complete =
+            AnalyzerStore::rust_source_listing_complete_on_connection(conn, snapshot, identity)?;
+        self.listing_complete = Some((identity, complete));
+        Ok(complete)
+    }
+}
+
+// INTERIM: universe stays on rust_crate_versions until the certified Rust discovery roster lands.
 pub fn rust_selected_units_known(
     c: &Connection,
     s: &WorkspaceSnapshotId,
@@ -459,12 +542,227 @@ pub fn rust_selected_units_known(
             }
         }
     }
+    // A complete selected summary's workspace dependency on a crate with no
+    // selected version means that child's membership is unknown unless it is a
+    // current intentionally-unavailable target: count any other unversioned
+    // child as unpublished so the closure is never reported known without it.
+    let mut unversioned_children = c.prepare_cached(
+        r#"SELECT DISTINCT dependency.dependency_unit_key
+ FROM temp.selected_workspace_revisions sel
+ JOIN main.resolution_unit_summary_versions v
+  ON v.workspace_id=sel.workspace_id AND v.lang=sel.lang
+ AND v.generation=sel.generation AND v.valid_from<=sel.revision
+ AND (v.valid_until IS NULL OR sel.revision<v.valid_until)
+ JOIN main.resolution_unit_summaries x ON x.summary_id=v.summary_id
+ JOIN main.resolution_producer_epochs e
+  ON e.lang=v.lang AND e.producer_epoch=x.producer_epoch
+ JOIN main.rust_resolution_unit_summary_versions rv
+  ON rv.workspace_id=v.workspace_id AND rv.lang=v.lang
+ AND rv.generation=v.generation AND rv.unit_key=v.unit_key
+ AND rv.valid_from=v.valid_from AND rv.summary_id=v.summary_id
+ JOIN main.rust_resolution_unit_summary_contexts ctx ON ctx.summary_id=v.summary_id
+ JOIN main.resolution_unit_summary_dependencies dependency
+  ON dependency.summary_id=v.summary_id AND dependency.boundary='workspace'
+ WHERE sel.lang='rust' AND sel.workspace_id=?1
+ AND x.lang='rust' AND x.unit_kind='rust_crate'
+ AND x.publication_state='complete' AND x.derivation_identity=?2
+ AND NOT EXISTS (
+  SELECT 1 FROM main.rust_crate_versions child
+  WHERE child.workspace_id=sel.workspace_id AND child.lang=sel.lang
+   AND child.generation=sel.generation AND child.crate_key=dependency.dependency_unit_key
+   AND child.valid_from<=sel.revision
+   AND (child.valid_until IS NULL OR sel.revision<child.valid_until))"#,
+    )?;
+    for child in unversioned_children.query_map(
+        params![
+            s.workspace_id.as_str(),
+            rust_unit_summary_derivation_identity()
+        ],
+        |r| r.get::<_, Vec<u8>>(0),
+    )? {
+        let child = key(child?)?;
+        if !matches!(
+            super::availability::rust_unit_availability(c, s, &child)?,
+            Some(super::RustUnitAvailability::IntentionallyUnavailable { .. })
+        ) {
+            unpublished.push(child);
+        }
+    }
     unpublished.sort_unstable();
+    unpublished.dedup();
     if !unpublished.is_empty() {
         return Ok(RustSelectedUnitsPublication::Unpublished(unpublished));
     }
     partial.sort_unstable();
     Ok(RustSelectedUnitsPublication::Published { partial })
+}
+
+fn rust_folded_path_under_dir(folded_path: &str, workspace_root_dir: &str) -> bool {
+    if workspace_root_dir.is_empty() {
+        return true;
+    }
+    let folded_dir = brokk_bifrost_rust::cargo_routes::rust_case_fold_key(workspace_root_dir);
+    folded_path == folded_dir
+        || folded_path
+            .strip_prefix(&folded_dir)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+const SELECTED_UNIT_TOPOLOGY_SCOPE: &str = r#"SELECT t.topology_id, t.broad_partial_scope, t.workspace_root_dir
+ FROM temp.selected_workspace_revisions sel
+ JOIN main.rust_crate_versions v
+  ON v.workspace_id = sel.workspace_id AND v.lang = sel.lang
+ AND v.generation = sel.generation AND v.crate_key = ?2
+ AND v.valid_from <= sel.revision
+ AND (v.valid_until IS NULL OR sel.revision < v.valid_until)
+ JOIN main.rust_crate_topologies t ON t.topology_id = v.topology_id
+ WHERE sel.lang = 'rust' AND sel.workspace_id = ?1
+ LIMIT 1"#;
+
+#[cfg(test)]
+pub(in crate::analyzer::store) fn rust_membership_sql_runs(conn: &Connection) -> (i32, i32) {
+    use rusqlite::StatementStatus::Run;
+    (
+        conn.prepare_cached(super::availability::NORMAL_AVAILABILITY)
+            .unwrap()
+            .get_status(Run),
+        conn.prepare_cached(SELECTED_UNIT_TOPOLOGY_SCOPE)
+            .unwrap()
+            .get_status(Run),
+    )
+}
+
+fn rust_selected_unit_topology_scope(
+    c: &Connection,
+    s: &WorkspaceSnapshotId,
+    unit: &[u8; 32],
+) -> Result<TopologyScope> {
+    let mut stmt = c.prepare_cached(SELECTED_UNIT_TOPOLOGY_SCOPE)?;
+    Ok(stmt
+        .query_row(params![s.workspace_id.as_str(), unit.as_slice()], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .optional()?)
+}
+
+fn rust_topology_probes_or_owns_path(
+    c: &Connection,
+    topology_id: i64,
+    path: &str,
+    folded_path: &str,
+) -> Result<bool> {
+    let probed: bool = c
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM main.rust_crate_path_probes WHERE topology_id = ?1 AND probe_key = ?2)",
+        )?
+        .query_row(params![topology_id, folded_path], |row| row.get(0))?;
+    if probed {
+        return Ok(true);
+    }
+    let owned: bool = c
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM main.rust_crate_container_sources WHERE topology_id = ?1 AND rel_path = ?2)",
+        )?
+        .query_row(params![topology_id, path], |row| row.get(0))?;
+    Ok(owned)
+}
+
+/// Path-scoped variant of `rust_selected_units_known`.
+///
+/// Preserves global `Unpublished` fail-closed semantics, has a zero-extra-SQL
+/// fast path when no selected units are partial, and otherwise filters `partial`
+/// to only those partial units whose `broad_partial_scope` can affect `path`.
+pub fn rust_selected_units_known_for_path(
+    c: &Connection,
+    s: &WorkspaceSnapshotId,
+    path: &str,
+) -> Result<RustSelectedUnitsPublication> {
+    let published = rust_selected_units_known(c, s)?;
+    filter_rust_selected_units_for_path(c, s, path, published, |unit| {
+        rust_selected_unit_topology_scope(c, s, unit)
+    })
+}
+
+fn filter_rust_selected_units_for_path(
+    c: &Connection,
+    s: &WorkspaceSnapshotId,
+    path: &str,
+    published: RustSelectedUnitsPublication,
+    mut partial_unit_scope: impl FnMut(&[u8; 32]) -> Result<TopologyScope>,
+) -> Result<RustSelectedUnitsPublication> {
+    let RustSelectedUnitsPublication::Published { partial } = published else {
+        return Ok(published);
+    };
+    if partial.is_empty() {
+        return Ok(RustSelectedUnitsPublication::Published {
+            partial: Vec::new(),
+        });
+    }
+    let folded_path = brokk_bifrost_rust::cargo_routes::rust_case_fold_key(path);
+    let mut affecting = Vec::new();
+    for unit in partial {
+        let Some((topology_id, scope, workspace_root_dir)) = partial_unit_scope(&unit)? else {
+            // Missing topology row: fail closed.
+            affecting.push(unit);
+            continue;
+        };
+        let affects = match scope.as_str() {
+            "global" => true,
+            "manifest" => {
+                if rust_folded_path_under_dir(&folded_path, &workspace_root_dir)
+                    || rust_topology_probes_or_owns_path(c, topology_id, path, &folded_path)?
+                {
+                    true
+                } else {
+                    let mut visited = std::collections::HashSet::new();
+                    let mut queue = std::collections::VecDeque::new();
+                    visited.insert(unit);
+                    queue.push_back(unit);
+                    let mut hit = false;
+                    while let Some(current) = queue.pop_front() {
+                        for (dep_key, _) in rust_unit_dependents(c, s, &current)? {
+                            if !visited.insert(dep_key) {
+                                continue;
+                            }
+                            let Some((dep_topology_id, dep_scope, dep_workspace_root_dir)) =
+                                rust_selected_unit_topology_scope(c, s, &dep_key)?
+                            else {
+                                hit = true;
+                                break;
+                            };
+                            if dep_scope == "global"
+                                || rust_folded_path_under_dir(&folded_path, &dep_workspace_root_dir)
+                                || rust_topology_probes_or_owns_path(
+                                    c,
+                                    dep_topology_id,
+                                    path,
+                                    &folded_path,
+                                )?
+                            {
+                                hit = true;
+                                break;
+                            }
+                            queue.push_back(dep_key);
+                        }
+                        if hit {
+                            break;
+                        }
+                    }
+                    hit
+                }
+            }
+            // Unexpected/unknown scope or 'none' on a partial unit: fail closed.
+            _ => true,
+        };
+        if affects {
+            affecting.push(unit);
+        }
+    }
+    Ok(RustSelectedUnitsPublication::Published { partial: affecting })
 }
 
 pub fn rust_unit_dependents(
@@ -493,6 +791,115 @@ pub fn rust_file_units(
         .into_iter()
         .map(|(unit, _)| unit)
         .collect())
+}
+
+/// The published owners visible in this operation's selected summaries.
+pub fn rust_selected_file_unit_keys(
+    c: &Connection,
+    s: &WorkspaceSnapshotId,
+    path: &str,
+) -> Result<Vec<[u8; 32]>> {
+    check(c, s)?;
+    let mut statement = c.prepare_cached(
+        "SELECT DISTINCT owner.unit_key FROM selected_rust_unit_summaries owner
+         JOIN main.resolution_unit_summary_members member USING(summary_id)
+         WHERE member.rel_path=?1 ORDER BY owner.unit_key",
+    )?;
+    statement
+        .query_map([path], |row| row.get::<_, Vec<u8>>(0))?
+        .map(|row| key(row?))
+        .collect()
+}
+
+pub(in crate::analyzer::store) const RUST_CONSULTED_UNIT_READS_PATHS_SQL: &str =
+    "WITH paths AS (SELECT value FROM json_each(?2))
+                 SELECT EXISTS(SELECT 1 FROM main.resolution_unit_summary_members
+                   WHERE summary_id=?1 AND rel_path IN paths)
+                 OR EXISTS(SELECT 1 FROM main.resolution_unit_summary_input_files
+                   WHERE summary_id=?1 AND rel_path IN paths)
+                 OR EXISTS(SELECT 1 FROM main.rust_resolution_unit_summary_gaps
+                   WHERE summary_id=?1
+                   AND gap_kind IN ('unknown_activation','unplaced_module','duplicate_placement'))
+                 OR EXISTS(SELECT 1 FROM main.rust_package_route_versions p
+                   JOIN main.rust_package_target_claims claim USING(route_set_id)
+                   WHERE p.workspace_id=?3 AND p.generation=?4 AND p.valid_from<=?5
+                   AND (p.valid_until IS NULL OR ?5<p.valid_until)
+                   AND claim.unit_key=?6 AND claim.rel_path IN paths)";
+
+/// Whether a source-path change can alter a consulted unit on this reader.
+pub fn rust_units_read_paths(
+    c: &Connection,
+    s: &WorkspaceSnapshotId,
+    unit_keys: &[[u8; 32]],
+    paths: &[String],
+) -> Result<bool> {
+    if paths.is_empty() || unit_keys.is_empty() {
+        return Ok(false);
+    }
+    check(c, s)?;
+    let paths = serde_json::to_string(paths).expect("paths serialize");
+    let mut selected =
+        c.prepare_cached("SELECT summary_id FROM selected_rust_unit_summaries WHERE unit_key=?1")?;
+    for unit in unit_keys {
+        let summary: Option<i64> = selected
+            .query_row([unit.as_slice()], |row| row.get(0))
+            .optional()?;
+        if let Some(summary) = summary {
+            // A gap belongs to this unit even when another unit lists the changed path.
+            if c.prepare_cached(RUST_CONSULTED_UNIT_READS_PATHS_SQL)?
+                .query_row(
+                    params![
+                        summary,
+                        paths,
+                        s.workspace_id.as_str(),
+                        s.generation.0,
+                        s.revision,
+                        unit.as_slice()
+                    ],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Ok(true);
+            }
+        } else {
+            // Only a positively classified external or standard dependency is
+            // independent of local source edits when its summary is absent.
+            let strictly_external = c
+                .prepare_cached(
+                    "WITH route_sets AS (
+                   SELECT route_set_id FROM main.rust_package_route_versions
+                   WHERE workspace_id=?1 AND generation=?2 AND valid_from<=?3
+                   AND (valid_until IS NULL OR ?3<valid_until)
+                 ), selected_references AS (
+                   SELECT dependency.boundary FROM selected_rust_unit_summaries owner
+                   JOIN main.resolution_unit_summary_dependencies dependency USING(summary_id)
+                   WHERE dependency.dependency_unit_key=?4
+                 )
+                 SELECT NOT EXISTS(SELECT 1 FROM main.rust_crate_versions
+                   WHERE workspace_id=?1 AND generation=?2 AND valid_from<=?3
+                   AND (valid_until IS NULL OR ?3<valid_until) AND crate_key=?4)
+                 AND NOT EXISTS(SELECT 1 FROM main.rust_package_target_claims
+                   WHERE unit_key=?4 AND route_set_id IN route_sets)
+                 AND NOT EXISTS(SELECT 1 FROM main.rust_package_unavailable_targets
+                   WHERE unit_key=?4 AND route_set_id IN route_sets)
+                 AND EXISTS(SELECT 1 FROM selected_references)
+                 AND NOT EXISTS(SELECT 1 FROM selected_references WHERE boundary='workspace')",
+                )?
+                .query_row(
+                    params![
+                        s.workspace_id.as_str(),
+                        s.generation.0,
+                        s.revision,
+                        unit.as_slice()
+                    ],
+                    |row| row.get::<_, bool>(0),
+                )?;
+            if !strictly_external {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The same selected membership seek for a set of paths, retaining the path
@@ -592,9 +999,28 @@ pub fn rust_broad_file_units(
     s: &WorkspaceSnapshotId,
     path: &str,
 ) -> Result<Vec<[u8; 32]>> {
+    rust_units_for_route_question(c, s, path, RouteQuestion::BroadFileUnits)
+}
+
+/// Detached units whose module walk placed `path` below their root, including
+/// inactive or undecided placements. The placement query proves activation.
+pub fn rust_detached_file_units(
+    c: &Connection,
+    s: &WorkspaceSnapshotId,
+    path: &str,
+) -> Result<Vec<[u8; 32]>> {
+    rust_units_for_route_question(c, s, path, RouteQuestion::DetachedFileUnits)
+}
+
+fn rust_units_for_route_question(
+    c: &Connection,
+    s: &WorkspaceSnapshotId,
+    path: &str,
+    question: RouteQuestion,
+) -> Result<Vec<[u8; 32]>> {
     check(c, s)?;
     let rows = c
-        .prepare_cached(&route_sql(RouteQuestion::BroadFileUnits))?
+        .prepare_cached(&route_sql(question))?
         .query_map(
             params![rust_unit_summary_derivation_identity(), path,],
             |r| r.get::<_, Vec<u8>>(0),
@@ -694,13 +1120,15 @@ pub fn rust_unit_file_activity(
 /// The activity of every stored placement of one selected live unit, by the
 /// placement grain of the single definition in `rust_file_activity.sql`
 /// (#11639): one verdict per (workspace-relative path, module path), where the
-/// module path is `crate` for the root. The route index matches each `mod`
-/// declaration to the placement it creates by the declared module name.
+/// module path is `crate` for the root. The first flag proves an active
+/// placement survives in the selected tree. The last flag identifies the
+/// declared root file, including when other files are included at `crate`.
+#[allow(clippy::type_complexity)]
 pub fn rust_unit_placement_activity(
     c: &Connection,
     s: &WorkspaceSnapshotId,
     unit: &[u8; 32],
-) -> Result<Vec<(String, String, RustBlobActivity)>> {
+) -> Result<Vec<(String, String, RustBlobActivity, bool, bool)>> {
     check(c, s)?;
     let live = live_not_materialized();
     let sql = format!(
@@ -719,7 +1147,27 @@ pub fn rust_unit_placement_activity(
  JOIN main.resolution_unit_summary_input_files input
   ON input.summary_id=inactive.summary_id AND input.input_ordinal=inactive.input_file_ordinal
  WHERE live.unit_key=?2
-), {} SELECT rel_path, module_path, activation FROM placement_activity ORDER BY rel_path, module_path",
+), {}
+ SELECT activity.rel_path, activity.module_path, activity.activation,
+        CASE WHEN activity.activation=1 THEN EXISTS (
+          SELECT 1
+          FROM temp.selected_resolution_mounts AS mount
+          CROSS JOIN main.resolution_unit_summary_members AS member
+            ON member.summary_id=activity.summary_id AND member.rel_path=mount.persisted_relative_path
+          CROSS JOIN temp.rust_unit_summary_placements AS placement
+            ON placement.summary_id=member.summary_id AND placement.member_ordinal=member.member_ordinal
+           AND placement.module_path=activity.module_path
+          WHERE mount.storage_language='rust' AND mount.persisted_relative_path=activity.rel_path
+        ) ELSE 0 END,
+        CASE WHEN activity.module_path='crate' THEN EXISTS (
+          SELECT 1 FROM main.resolution_unit_summary_members AS member
+          CROSS JOIN main.resolution_unit_summary_placements AS root
+            ON root.summary_id=member.summary_id AND root.member_ordinal=member.member_ordinal
+           AND root.container_path=''
+          WHERE member.summary_id=activity.summary_id AND member.rel_path=activity.rel_path
+            AND member.source_role='declared'
+        ) ELSE 0 END
+ FROM placement_activity AS activity ORDER BY activity.rel_path, activity.module_path",
         include_str!("../resolution_operation/rust_file_activity.sql")
     );
     c.prepare_cached(&sql)?
@@ -730,6 +1178,8 @@ pub fn rust_unit_placement_activity(
                     r.get(0)?,
                     r.get(1)?,
                     RustBlobActivity::from_activation(r.get(2)?),
+                    r.get(3)?,
+                    r.get(4)?,
                 ))
             },
         )?
@@ -829,4 +1279,300 @@ pub fn rust_crate_name_units(
     rows.into_iter()
         .map(|(k, t, p)| Ok((key(k)?, t, p)))
         .collect()
+}
+
+#[cfg(test)]
+mod selected_closure_tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+    #[test]
+    #[hardwon(
+        "#12820: a dependency edge to an unversioned child was dropped from the known-units count"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn selected_known_units_detects_unversioned_workspace_children() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cache.db");
+        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        // An independent writer, as in workspace_selection_tests: the store's
+        // own connection authorizes no direct writes to published rows.
+        let w = crate::cache_db::open_unified_connection(&path).unwrap();
+        let c = store.read_conn().unwrap();
+        crate::analyzer::store::ensure_revisioned_workspace_views(&c).unwrap();
+        let workspace = "a".repeat(64);
+        c.execute(
+            "INSERT INTO temp.selected_workspace_revisions VALUES (?1,'rust',0,1)",
+            [&workspace],
+        )
+        .unwrap();
+        w.execute(
+            "INSERT INTO main.analysis_epochs(lang,epoch,generation) VALUES ('rust','epoch',0)",
+            [],
+        )
+        .unwrap();
+        w.execute(
+            "INSERT INTO main.resolution_producer_epochs VALUES ('rust','epoch')",
+            [],
+        )
+        .unwrap();
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: crate::analyzer::store::WorkspaceId(workspace.clone()),
+            lang: "rust".into(),
+            generation: crate::analyzer::store::GenerationId(0),
+            revision: 1,
+        };
+        assert!(
+            matches!(rust_selected_units_known(&c,&snapshot).unwrap(),RustSelectedUnitsPublication::Published {partial} if partial.is_empty())
+        );
+        let parent = [b'p'; 32];
+        let child = [b'c'; 32];
+        let identity = rust_unit_summary_derivation_identity();
+        w.execute("INSERT INTO main.rust_crate_topologies(topology_id,topology_digest,crate_key,producer_epoch,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,export_surface_digest,publication_state,broad_complete) VALUES (1,?1,?2,'epoch','lib','parent','2021','std',jsonb('[]'),1,?1,'complete',1)",params![[1u8;32].as_slice(),parent.as_slice()]).unwrap();
+        w.execute("INSERT INTO main.rust_crate_versions(workspace_id,lang,generation,crate_key,valid_from,topology_id) VALUES (?1,'rust',0,?2,1,1)",params![workspace,parent.as_slice()]).unwrap();
+        w.execute("INSERT INTO main.resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state) VALUES (1,'rust','rust_crate',?1,?2,'epoch',?3,1,?2,'complete')",params![parent.as_slice(),[2u8;32].as_slice(),identity.as_slice()]).unwrap();
+        w.execute("INSERT INTO main.resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id) VALUES (?1,'rust',0,?2,1,1)",params![workspace,parent.as_slice()]).unwrap();
+        w.execute("INSERT INTO main.rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id,topology_id) VALUES (?1,'rust',0,?2,1,1,1)",params![workspace,parent.as_slice()]).unwrap();
+        w.execute("INSERT INTO main.rust_resolution_unit_summary_contexts(summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable,broad_complete) VALUES (1,'lib','parent','2021','std',jsonb('[]'),1,0,1)",[]).unwrap();
+        w.execute("INSERT INTO main.resolution_unit_summary_dependencies VALUES (1,0,?1,?2,'workspace',NULL)",params![child.as_slice(),[3u8;32].as_slice()]).unwrap();
+        assert!(
+            matches!(rust_selected_units_known(&c,&snapshot).unwrap(),RustSelectedUnitsPublication::Unpublished(keys) if keys==[child])
+        );
+        // A crate version without its summary remains unpublished as before.
+        w.execute("INSERT INTO main.rust_crate_topologies(topology_id,topology_digest,crate_key,producer_epoch,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,export_surface_digest,publication_state,broad_complete) SELECT 2,?1,?2,producer_epoch,target_kind,'child',edition,prelude,cfg_atoms,inventory_complete,export_surface_digest,publication_state,broad_complete FROM main.rust_crate_topologies WHERE topology_id=1",params![[4u8;32].as_slice(),child.as_slice()]).unwrap();
+        w.execute("INSERT INTO main.rust_crate_versions(workspace_id,lang,generation,crate_key,valid_from,topology_id) VALUES (?1,'rust',0,?2,1,2)",params![workspace,child.as_slice()]).unwrap();
+        assert!(
+            matches!(rust_selected_units_known(&c,&snapshot).unwrap(),RustSelectedUnitsPublication::Unpublished(keys) if keys==[child])
+        );
+        assert!(
+            c.prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .query([])
+                .unwrap()
+                .next()
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#12820: a dependency on an intentionally unavailable Rust target made selected units unpublished"
+    )]
+    fn selected_known_units_handles_intentionally_unavailable_child_availability() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cache.db");
+        let _store = AnalyzerStore::open_persistent(&path).unwrap();
+        let w = crate::cache_db::open_unified_connection(&path).unwrap();
+        let c = crate::cache_db::open_unified_connection(&path).unwrap();
+        crate::analyzer::store::ensure_revisioned_workspace_views(&c).unwrap();
+        let workspace = "a".repeat(64);
+        c.execute(
+            "INSERT INTO temp.selected_workspace_revisions VALUES (?1,'rust',0,1)",
+            [&workspace],
+        )
+        .unwrap();
+        w.execute(
+            "INSERT INTO main.analysis_epochs(lang,epoch,generation) VALUES ('rust','epoch',0)",
+            [],
+        )
+        .unwrap();
+        w.execute(
+            "INSERT INTO main.resolution_producer_epochs VALUES ('rust','epoch')",
+            [],
+        )
+        .unwrap();
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: crate::analyzer::store::WorkspaceId(workspace.clone()),
+            lang: "rust".into(),
+            generation: crate::analyzer::store::GenerationId(0),
+            revision: 1,
+        };
+        let parent = [b'p'; 32];
+        let child = [b'c'; 32];
+        let summary_identity = rust_unit_summary_derivation_identity();
+        let crate_identity = crate::analyzer::store::rust_crates::derivation_identity();
+        w.execute(
+            "INSERT INTO main.rust_crate_topologies(topology_id,topology_digest,crate_key,producer_epoch,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,export_surface_digest,publication_state,broad_complete) VALUES (1,?1,?2,'epoch','lib','parent','2021','std',jsonb('[]'),1,?1,'complete',1)",
+            params![[1u8; 32].as_slice(), parent.as_slice()],
+        )
+        .unwrap();
+        w.execute(
+            "INSERT INTO main.rust_crate_versions(workspace_id,lang,generation,crate_key,valid_from,topology_id) VALUES (?1,'rust',0,?2,1,1)",
+            params![workspace, parent.as_slice()],
+        )
+        .unwrap();
+        w.execute(
+            "INSERT INTO main.resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state) VALUES (1,'rust','rust_crate',?1,?2,'epoch',?3,1,?2,'complete')",
+            params![
+                parent.as_slice(),
+                [2u8; 32].as_slice(),
+                summary_identity.as_slice()
+            ],
+        )
+        .unwrap();
+        w.execute(
+            "INSERT INTO main.resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id) VALUES (?1,'rust',0,?2,1,1)",
+            params![workspace, parent.as_slice()],
+        )
+        .unwrap();
+        w.execute(
+            "INSERT INTO main.rust_resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,valid_from,summary_id,topology_id) VALUES (?1,'rust',0,?2,1,1,1)",
+            params![workspace, parent.as_slice()],
+        )
+        .unwrap();
+        w.execute(
+            "INSERT INTO main.rust_resolution_unit_summary_contexts(summary_id,target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,development_capable,broad_complete) VALUES (1,'lib','parent','2021','std',jsonb('[]'),1,0,1)",
+            [],
+        )
+        .unwrap();
+        w.execute(
+            "INSERT INTO main.resolution_unit_summary_dependencies VALUES (1,0,?1,?2,'workspace',NULL)",
+            params![child.as_slice(), [3u8; 32].as_slice()],
+        )
+        .unwrap();
+        w.execute(
+            "INSERT INTO main.workspace_revisions(workspace_id,lang,generation,revision) VALUES (?1,'rust',0,1),(?1,'rust',0,2)",
+            [&workspace],
+        )
+        .unwrap();
+        w.execute(
+            "INSERT INTO main.workspace_file_versions(file_version_id,workspace_id,lang,generation,rel_path,blob_oid,input_kind,valid_from,valid_until,file_present) VALUES (1,?1,'rust',0,'child/Cargo.toml',?2,'configuration',1,NULL,1)",
+            params![workspace, "0".repeat(40)],
+        )
+        .unwrap();
+        w.execute(
+            "INSERT INTO main.rust_package_route_versions(route_set_id,workspace_id,generation,manifest_path,manifest_file_version_id,valid_from,valid_until,derivation_identity,input_digest,output_digest) VALUES (1,?1,0,'child/Cargo.toml',1,1,NULL,?2,?3,?4)",
+            params![
+                workspace,
+                crate_identity.as_slice(),
+                [5u8; 32].as_slice(),
+                [6u8; 32].as_slice()
+            ],
+        )
+        .unwrap();
+        w.execute(
+            "INSERT INTO main.rust_package_unavailable_targets(route_set_id,unit_key,target_kind,target_name,declared_root,normalized_workspace_root,configuration_digest,reason) VALUES (1,?1,'lib','child','../shared.rs',NULL,?2,'outside_package_unsupported')",
+            params![child.as_slice(), [7u8; 32].as_slice()],
+        )
+        .unwrap();
+        w.execute(
+            "INSERT INTO main.rust_crate_reconciliations(workspace_id,generation,revision,derivation_identity) VALUES (?1,0,1,?2)",
+            params![workspace, crate_identity.as_slice()],
+        )
+        .unwrap();
+
+        w.execute(
+            "INSERT INTO main.workspace_heads(workspace_id,lang,generation,revision)
+             VALUES (?1,'rust',0,2)",
+            [&workspace],
+        )
+        .unwrap();
+        let file_availability = || {
+            super::super::rust_file_unit_availability_all(&c, &snapshot, "child/src/lib.rs")
+                .unwrap()
+        };
+        use super::super::{RustFileUnitAvailabilityEntry as Entry, RustUnitAvailability};
+        assert!(matches!(file_availability().as_slice(), [
+            (key, Entry::Available(RustUnitAvailability::IntentionallyUnavailable { .. }))
+        ] if *key == child));
+        // The strict lookup sees the owner's unavailable dependency. The
+        // glob lookup leaves that dependency to the consulted-unit receipts.
+        w.execute(
+            "INSERT INTO main.resolution_unit_summary_members
+             (summary_id, member_ordinal, rel_path, source_role)
+             VALUES (1, 0, 'parent/src/lib.rs', 'root')",
+            [],
+        )
+        .unwrap();
+        assert!(matches!(
+            super::super::rust_file_unit_availability(&c, &snapshot, "parent/src/lib.rs")
+                .unwrap()
+                .as_slice(),
+            [(key, RustUnitAvailability::IntentionallyUnavailable { .. })] if *key == child
+        ));
+        let direct = || {
+            super::super::rust_file_unit_availability_all(&c, &snapshot, "parent/src/lib.rs")
+                .unwrap()
+        };
+        assert!(direct().is_empty());
+
+        // (1) Current intentionally-unavailable child is not reported unpublished.
+        assert!(
+            matches!(
+                rust_selected_units_known(&c, &snapshot).unwrap(),
+                RustSelectedUnitsPublication::Published { partial } if partial.is_empty()
+            ),
+            "current intentionally-unavailable child must yield Published"
+        );
+
+        // (2) Non-current manifest makes availability Stale -> Unpublished([child]).
+        w.execute(
+            "UPDATE main.workspace_file_versions SET valid_from=2 WHERE file_version_id=1",
+            [],
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                rust_selected_units_known(&c, &snapshot).unwrap(),
+                RustSelectedUnitsPublication::Unpublished(keys) if keys == [child]
+            ),
+            "stale manifest for unavailable child must yield Unpublished([child])"
+        );
+
+        assert!(
+            matches!(file_availability().as_slice(), [
+            (key, Entry::Available(RustUnitAvailability::Stale))
+        ] if *key == child),
+            "a non-head selection must not treat a stale carrier as absent"
+        );
+
+        // Restore current manifest, then (3) remove reconciliation row -> Unpublished([child]).
+        w.execute(
+            "UPDATE main.workspace_file_versions SET valid_from=1 WHERE file_version_id=1",
+            [],
+        )
+        .unwrap();
+        w.execute("DELETE FROM main.rust_crate_reconciliations", [])
+            .unwrap();
+        assert!(
+            matches!(
+                rust_selected_units_known(&c, &snapshot).unwrap(),
+                RustSelectedUnitsPublication::Unpublished(keys) if keys == [child]
+            ),
+            "missing reconciliation row for unavailable child must yield Unpublished([child])"
+        );
+
+        // Neither failure has a target claim for this path. The live summary
+        // membership itself must keep both failures visible to the glob reader.
+        w.execute(
+            "UPDATE main.resolution_unit_summaries SET derivation_identity=zeroblob(32)
+             WHERE summary_id=1",
+            [],
+        )
+        .unwrap();
+        assert!(matches!(direct().as_slice(), [
+            (key, Entry::Available(RustUnitAvailability::Stale))
+        ] if *key == parent));
+        w.execute(
+            "DELETE FROM main.rust_resolution_unit_summary_versions WHERE summary_id=1",
+            [],
+        )
+        .unwrap();
+        assert!(matches!(direct().as_slice(), [
+            (key, Entry::Available(RustUnitAvailability::Unpublished))
+        ] if *key == parent));
+
+        assert!(
+            c.prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .query([])
+                .unwrap()
+                .next()
+                .unwrap()
+                .is_none()
+        );
+    }
 }

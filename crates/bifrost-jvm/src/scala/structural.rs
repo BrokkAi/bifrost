@@ -125,6 +125,8 @@ pub const SCALA_KIND_TABLE: &[(&str, NormalizedKind)] = &[
     // without the fact the extension parameter sat in the enclosing template's
     // scope and read as a member (#2925).
     ("extension_definition", NormalizedKind::Block),
+    ("val_declaration", NormalizedKind::Declaration),
+    ("var_declaration", NormalizedKind::Declaration),
     ("val_definition", NormalizedKind::Assignment),
     ("var_definition", NormalizedKind::Assignment),
     ("assignment_expression", NormalizedKind::Assignment),
@@ -371,6 +373,100 @@ fn pattern_name_node<'tree>(pattern: Node<'tree>) -> Option<Node<'tree>> {
         "identifiers" => first_named_child(current),
         "binding" => current.child_by_field_name("name"),
         _ => expression_name_node(current).or_else(|| first_named_child(current)),
+    }
+}
+
+/// Collect every bound identifier introduced by a Scala `val`/`var` binding
+/// pattern or declaration name list in source order, excluding wildcards,
+/// extractor/type heads, infix operators, named-pattern field labels, and
+/// stable-identifier constant matches inside compound patterns.
+fn add_scala_binding_names(sink: &mut RoleSink<'_>, root: Node<'_>, allow_uppercase_top: bool) {
+    let source = sink.source();
+    let mut seen_names = Vec::<&str>::new();
+    let mut stack = vec![(expression_target_node(root), allow_uppercase_top)];
+    while let Some((current, allow_uppercase)) = stack.pop() {
+        let current = expression_target_node(current);
+        match current.kind() {
+            "identifier" | "operator_identifier" => {
+                if let Ok(text) = current.utf8_text(source.as_bytes()) {
+                    let text = text.trim();
+                    let is_variable_pattern = allow_uppercase
+                        || text
+                            .chars()
+                            .next()
+                            .is_none_or(|first| !first.is_uppercase() && first != '`');
+                    if !text.is_empty()
+                        && text != "_"
+                        && is_variable_pattern
+                        && !seen_names.contains(&text)
+                    {
+                        seen_names.push(text);
+                        sink.add_name(current);
+                    }
+                }
+            }
+            "identifiers" => {
+                let mut cursor = current.walk();
+                let mut children: Vec<_> = current.named_children(&mut cursor).collect();
+                children.reverse();
+                for child in children {
+                    stack.push((child, allow_uppercase));
+                }
+            }
+            "binding" => {
+                if let Some(name) = current.child_by_field_name("name") {
+                    stack.push((name, true));
+                }
+            }
+            "typed_pattern" | "repeat_pattern" => {
+                if let Some(pattern) = current.child_by_field_name("pattern") {
+                    stack.push((pattern, false));
+                }
+            }
+            "capture_pattern" => {
+                if let Some(pattern) = current.child_by_field_name("pattern") {
+                    stack.push((pattern, false));
+                }
+                if let Some(name) = current.child_by_field_name("name") {
+                    stack.push((name, true));
+                }
+            }
+            "case_class_pattern" => {
+                let mut cursor = current.walk();
+                let mut patterns: Vec<_> = current
+                    .children_by_field_name("pattern", &mut cursor)
+                    .collect();
+                patterns.reverse();
+                for pattern in patterns {
+                    stack.push((pattern, false));
+                }
+            }
+            "infix_pattern" => {
+                if let Some(right) = current.child_by_field_name("right") {
+                    stack.push((right, false));
+                }
+                if let Some(left) = current.child_by_field_name("left") {
+                    stack.push((left, false));
+                }
+            }
+            "named_pattern" => {
+                let mut cursor = current.walk();
+                let mut children: Vec<_> = current.named_children(&mut cursor).skip(1).collect();
+                children.reverse();
+                for child in children {
+                    stack.push((child, false));
+                }
+            }
+            "tuple_pattern" | "alternative_pattern" | "named_tuple_pattern" => {
+                let mut cursor = current.walk();
+                let mut children: Vec<_> = current.named_children(&mut cursor).collect();
+                children.reverse();
+                for child in children {
+                    stack.push((child, false));
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -954,6 +1050,21 @@ impl StructuralSpec for ScalaStructuralSpec {
         }
     }
 
+    fn secondary_kind(
+        &self,
+        node: Node<'_>,
+        primary_kind: NormalizedKind,
+    ) -> Option<NormalizedKind> {
+        // Initialized Scala `val_definition` and `var_definition` nodes keep
+        // primary kind `Assignment` for `:left`/`:right` queries and also
+        // satisfy `Declaration` (#15165). Abstract `val_declaration` and
+        // `var_declaration` nodes emit `Declaration` alone, and
+        // `assignment_expression` stays `Assignment` alone.
+        (primary_kind == NormalizedKind::Assignment
+            && matches!(node.kind(), "val_definition" | "var_definition"))
+        .then_some(NormalizedKind::Declaration)
+    }
+
     fn should_extract(&self, node: Node<'_>, kind: NormalizedKind) -> bool {
         if kind == NormalizedKind::NumericLiteral {
             if node.kind() == "prefix_expression" {
@@ -1148,8 +1259,15 @@ impl StructuralSpec for ScalaStructuralSpec {
             NormalizedKind::Function
             | NormalizedKind::Method
             | NormalizedKind::Constructor
-            | NormalizedKind::Class => {
-                if let Some(name) = node.child_by_field_name("name") {
+            | NormalizedKind::Class
+            | NormalizedKind::Declaration => {
+                if matches!(node.kind(), "val_declaration" | "var_declaration") {
+                    let mut cursor = node.walk();
+                    let names: Vec<_> = node.children_by_field_name("name", &mut cursor).collect();
+                    for name in names {
+                        add_scala_binding_names(sink, name, true);
+                    }
+                } else if let Some(name) = node.child_by_field_name("name") {
                     sink.set_name(name);
                 }
                 attach_decorators(sink, node);
@@ -1161,9 +1279,7 @@ impl StructuralSpec for ScalaStructuralSpec {
                 "val_definition" | "var_definition" => {
                     if let Some(pattern) = node.child_by_field_name("pattern") {
                         attach_role_with_derived_name(sink, Role::Left, pattern, pattern_name_node);
-                        if let Some(name) = pattern_name_node(pattern) {
-                            sink.set_name(name);
-                        }
+                        add_scala_binding_names(sink, pattern, true);
                     }
                     if let Some(value) = node.child_by_field_name("value") {
                         let value = expression_target_node(value);
@@ -1174,6 +1290,7 @@ impl StructuralSpec for ScalaStructuralSpec {
                             expression_name_node,
                         );
                     }
+                    attach_decorators(sink, node);
                 }
                 _ => {
                     if let Some(left) = node.child_by_field_name("left") {

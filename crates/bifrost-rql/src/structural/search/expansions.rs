@@ -10,7 +10,9 @@ pub(crate) use crate::structural::reference_edges::reference_hits_for_target;
 use crate::structural::reference_edges::{
     reference_hit_for_target, reference_hits_from_bounded_sample,
 };
+use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
 use brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution;
+use std::borrow::Borrow;
 
 /// A portable exact source occurrence, independent of allocation and artifact handles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +46,11 @@ pub struct CallPathEdge {
     pub call_site: CallPathLocation,
     pub static_target: String,
     pub proof: StaticCallProof,
+    /// The closure the call is written in, when it sits in a closure nested in
+    /// `caller`. The edge is then a conservative may-reach: the path does not
+    /// prove that the closure is invoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_closure: Option<CallPathLocation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -218,6 +225,12 @@ impl CallPathEvidence {
                         valid_location(&edge.call_site)
                             && !edge.caller.is_empty()
                             && !edge.static_target.is_empty()
+                            && edge.via_closure.as_ref().is_none_or(|closure| {
+                                valid_location(closure)
+                                    && closure.rel_path == edge.call_site.rel_path
+                                    && closure.byte_span.start <= edge.call_site.byte_span.start
+                                    && edge.call_site.byte_span.end <= closure.byte_span.end
+                            })
                     })
                     && path.edges.first().is_some_and(|edge| {
                         edge.caller == path.root_identity
@@ -254,7 +267,8 @@ impl CallPathEvidence {
                 bytes = bytes
                     .saturating_add(edge.caller.capacity())
                     .saturating_add(edge.static_target.capacity())
-                    .saturating_add(location_heap(&edge.call_site));
+                    .saturating_add(location_heap(&edge.call_site))
+                    .saturating_add(edge.via_closure.as_ref().map_or(0, location_heap));
             }
         }
         if let CallPathCoverage::Incomplete(gaps) = &self.coverage {
@@ -302,6 +316,8 @@ fn finish_call_declaration_expansions(
     }
     diagnostics.extend(traversal_diagnostics);
     diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -369,6 +385,85 @@ fn proof_filter_omits_ambiguous_calls(
             .any(|diagnostic| diagnostic.code == CallRelationDiagnosticCode::TargetsAmbiguous)
 }
 
+struct CallRelationStops {
+    shared_budget: bool,
+    local_stop: bool,
+    cancelled: bool,
+    snapshot: bool,
+    operational: bool,
+}
+
+impl CallRelationStops {
+    fn stopped(&self) -> bool {
+        self.shared_budget || self.local_stop || self.cancelled
+    }
+
+    fn observe_local_cause(&mut self, cause: DiagnosticExecutionCause) {
+        self.operational = true;
+        self.local_stop |= cause == DiagnosticExecutionCause::Budget;
+        self.cancelled |= cause == DiagnosticExecutionCause::Cancelled;
+        self.snapshot |= cause == DiagnosticExecutionCause::Snapshot;
+    }
+}
+
+fn call_relation_stops(
+    result: &CallRelationResult,
+    diagnostics: impl IntoIterator<Item = impl Borrow<CodeQueryDiagnostic>>,
+    read_gaps: &[QueryReadIncomplete],
+    mut record_cause: impl FnMut(DiagnosticExecutionCause),
+) -> CallRelationStops {
+    let mut stops = CallRelationStops {
+        shared_budget: !result.budget_refusals.is_empty(),
+        local_stop: false,
+        cancelled: result.cancelled,
+        snapshot: false,
+        operational: !result.budget_refusals.is_empty() || result.cancelled,
+    };
+    for diagnostic in diagnostics {
+        let diagnostic = diagnostic.borrow();
+        if diagnostic.impact != CodeQueryDiagnosticImpact::Incomplete {
+            continue;
+        }
+        // Scan and relation admission refusals carry query grants. A
+        // CandidateLimit can instead cap the targets of a single lookup.
+        let shared_allowance = matches!(
+            diagnostic.code,
+            CodeQueryDiagnosticCode::ExecutionBudgetExhausted
+                | CodeQueryDiagnosticCode::SemanticBudgetExhausted
+        ) || diagnostic
+            .call_relation_facts
+            .as_ref()
+            .is_some_and(|facts| {
+                matches!(facts.code, CallRelationDiagnosticCode::ScanGrantRefused(_))
+                    || matches!(
+                        facts.facts.payload,
+                        brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationDiagnosticPayload::TooManyCandidates { .. }
+                    )
+            });
+        for cause in diagnostic
+            .incompleteness_inventory()
+            .filter_map(Incompleteness::execution_cause)
+        {
+            if shared_allowance && cause == DiagnosticExecutionCause::Budget {
+                stops.shared_budget = true;
+                stops.operational = true;
+            } else {
+                stops.observe_local_cause(cause);
+            }
+            record_cause(cause);
+        }
+    }
+    for gap in read_gaps {
+        if let Some(cause) = gap.execution_cause() {
+            stops.observe_local_cause(cause);
+            record_cause(cause);
+        } else {
+            record_cause(DiagnosticExecutionCause::Provider);
+        }
+    }
+    stops
+}
+
 pub(super) struct CallDepthProbeInput {
     enabled: bool,
     members: HashMap<CodeUnit, (DeclarationValue, usize)>,
@@ -433,6 +528,19 @@ impl CallDepthProbeInput {
         }
     }
 
+    fn observe_relation_stops(
+        result: &CallRelationResult,
+        diagnostics: impl IntoIterator<Item = impl Borrow<CodeQueryDiagnostic>>,
+        read_gaps: &[QueryReadIncomplete],
+        operational_causes: &mut Vec<DiagnosticExecutionCause>,
+    ) -> CallRelationStops {
+        call_relation_stops(result, diagnostics, read_gaps, |cause| {
+            if !operational_causes.contains(&cause) {
+                operational_causes.push(cause);
+            }
+        })
+    }
+
     fn observe_relation(
         &mut self,
         result: &CallRelationResult,
@@ -442,23 +550,19 @@ impl CallDepthProbeInput {
         if !self.enabled {
             return;
         }
-        self.budget_stopped |= !result.budget_refusals.is_empty();
-        self.cancelled |= result.cancelled;
-        for diagnostic in &result.diagnostics {
-            let mapped =
-                super::relations::map_call_relation_diagnostic("unknown", diagnostic.clone());
-            if mapped.impact == CodeQueryDiagnosticImpact::Incomplete
-                && let Some(cause) = mapped.incompleteness.execution_cause()
-                && !self.operational_causes.contains(&cause)
-            {
-                self.operational_causes.push(cause);
-            }
-        }
+        let diagnostics = result.diagnostics.iter().cloned().map(|diagnostic| {
+            super::relations::map_call_relation_diagnostic("unknown", diagnostic)
+        });
+        let stops =
+            Self::observe_relation_stops(result, diagnostics, &[], &mut self.operational_causes);
+        self.budget_stopped |= stops.shared_budget;
+        self.cancelled |= stops.cancelled;
         // Any partial bounded relation can omit members before they become
         // projectable sites, even when it also retains proven edges.
         // Diagnostic emission is deduplicated across operands; membership depends
         // on the retained raw relation and this operand's proof selection.
-        self.undecided |= call_depth_relation_is_unknown(result, incoming, &[])
+        self.undecided |= stops.stopped()
+            || call_depth_relation_is_unknown(result, incoming, &[])
             || proof_filter_omits_ambiguous_calls(result, proof);
     }
 }
@@ -792,15 +896,10 @@ pub(super) fn call_declaration_expansions(
     answer
 }
 
-fn depth_probe_budget_stopped(result: &CallRelationResult) -> bool {
-    result.truncated
-        || result.diagnostics.iter().any(|diagnostic| {
-            matches!(
-                diagnostic.code,
-                CallRelationDiagnosticCode::BudgetExhausted
-                    | CallRelationDiagnosticCode::CandidateLimit
-            )
-        })
+#[cfg(test)]
+thread_local! {
+    static NEXT_DEPTH_PROBE_RESULT: std::cell::RefCell<Option<CallRelationResult>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -845,14 +944,30 @@ fn cached_depth_probe_relation(
                 &mut diagnostics,
                 &mut None,
             );
+            #[cfg(test)]
+            let result = if let Some(result) = NEXT_DEPTH_PROBE_RESULT.take() {
+                diagnostics = result
+                    .diagnostics
+                    .iter()
+                    .cloned()
+                    .map(|diagnostic| {
+                        super::relations::map_call_relation_diagnostic("unknown", diagnostic)
+                    })
+                    .collect();
+                result
+            } else {
+                result
+            };
             let entry = Arc::new(CachedDepthProbeRelation {
                 result,
                 diagnostics,
                 read_gaps: read_scope.captured_read_incompleteness(),
             });
-            // A fair-share retry has a larger allowance: never admit an
-            // allowance-dependent partial answer, even without completion opt-in.
-            if !depth_probe_budget_stopped(&entry.result) {
+            // A fair-share retry has a larger allowance. Keep partial scans,
+            // snapshot errors, and execution-stopped relations out of the memo.
+            let stops =
+                call_relation_stops(&entry.result, &entry.diagnostics, &entry.read_gaps, |_| {});
+            if !entry.result.truncated && !stops.stopped() && !stops.snapshot {
                 entries.insert(key, Arc::clone(&entry));
             }
             entry
@@ -912,7 +1027,8 @@ pub(super) fn probe_call_depth_bound(
         let probe = cache
             .depth_probe
             .get_or_insert_with(|| Box::new(CallDepthProbeCache::default()));
-        for unit in frontier {
+        let mut frontier = frontier.into_iter();
+        for unit in frontier.by_ref() {
             let read_scope =
                 brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::for_advisory_read(analyzer);
             // Witness enumeration uses the same metered scan lanes in both modes.
@@ -929,38 +1045,12 @@ pub(super) fn probe_call_depth_bound(
                 cancellation,
             );
             let result = &cached.result;
-            for diagnostic in cached
-                .diagnostics
-                .iter()
-                .filter(|diagnostic| diagnostic.impact == CodeQueryDiagnosticImpact::Incomplete)
-            {
-                if let Some(cause) = diagnostic.incompleteness.execution_cause()
-                    && !depth_probe.operational_causes.contains(&cause)
-                {
-                    depth_probe.operational_causes.push(cause);
-                }
-            }
-            // Truncation also represents semantic omissions. The retry guard
-            // stays conservative, but coverage needs the actual typed refusal.
-            depth_probe.budget_stopped |= !result.budget_refusals.is_empty()
-                || cached.diagnostics.iter().any(|diagnostic| {
-                    diagnostic.impact == CodeQueryDiagnosticImpact::Incomplete
-                        && diagnostic.incompleteness.execution_cause()
-                            == Some(DiagnosticExecutionCause::Budget)
-                });
-            depth_probe.cancelled |= result.cancelled
-                || cached.diagnostics.iter().any(|diagnostic| {
-                    diagnostic.impact == CodeQueryDiagnosticImpact::Incomplete
-                        && diagnostic.incompleteness.execution_cause()
-                            == Some(DiagnosticExecutionCause::Cancelled)
-                });
             let mut diagnostics = cached.diagnostics.clone();
             if filter.proof == Some(UsageProof::Proven) {
                 mark_proven_call_ambiguity_incomplete(result, &mut diagnostics);
             }
             let mut uncertain = call_depth_relation_is_unknown(result, incoming, &diagnostics)
                 || proof_filter_omits_ambiguous_calls(result, filter.proof);
-            answer.budget_stopped |= depth_probe_budget_stopped(result);
             let source = units::bounded_member_row(unit);
             for site in &result.sites {
                 if filter.proof.is_some_and(|proof| proof != site.proof) {
@@ -979,34 +1069,37 @@ pub(super) fn probe_call_depth_bound(
                 }
             }
             let read_gaps = read_scope.captured_read_incompleteness();
-            for gap in &read_gaps {
-                let cause = gap
-                    .execution_cause()
-                    .unwrap_or(DiagnosticExecutionCause::Provider);
-                if !depth_probe.operational_causes.contains(&cause) {
-                    depth_probe.operational_causes.push(cause);
-                }
-                match gap.execution_cause() {
-                    Some(DiagnosticExecutionCause::Budget) => depth_probe.budget_stopped = true,
-                    Some(DiagnosticExecutionCause::Cancelled) => depth_probe.cancelled = true,
-                    _ => {}
-                }
-            }
-            if read_gaps
-                .iter()
-                .any(brokk_bifrost_analysis::analyzer::QueryReadIncomplete::is_execution_dependent)
+            let stops = CallDepthProbeInput::observe_relation_stops(
+                result,
+                &cached.diagnostics,
+                &read_gaps,
+                &mut depth_probe.operational_causes,
+            );
+            depth_probe.budget_stopped |= stops.shared_budget;
+            depth_probe.cancelled |= stops.cancelled;
+            answer.budget_stopped |= stops.shared_budget;
+            if stops.stopped()
+                || stops.operational
+                || read_gaps
+                    .iter()
+                    .any(QueryReadIncomplete::is_execution_dependent)
             {
                 analyzer.mark_execution_dependent();
                 cache.reuse.join_in(EXECUTION_DEPENDENT);
             }
-            uncertain |= !read_gaps.is_empty();
+            uncertain |= stops.stopped() || !read_gaps.is_empty();
             if uncertain {
                 answer.undecided_frontier.push(source);
             }
-            if answer.budget_stopped {
+            if stops.shared_budget || stops.cancelled {
                 break;
             }
         }
+        // These members were skipped after an execution stop. Reconciliation
+        // may reach the stopping member earlier from a different seed.
+        answer
+            .undecided_frontier
+            .extend(frontier.map(units::bounded_member_row));
     }
     let charged = budget.saturating_sub(before);
     brokk_bifrost_analysis::profiling::note_with(|| {
@@ -1027,6 +1120,145 @@ pub(super) fn probe_call_depth_bound(
 #[cfg(test)]
 mod depth_probe_tests {
     use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: depth and cached-frontier coverage lost sibling producer causes before normalization"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "fd5b25d8bb9f: intermediate budget/cancel causes did not set coverage stop flags"
+    )]
+    fn depth_probe_keeps_every_call_producer_cause() {
+        use brokk_bifrost_analysis::analyzer::QueryReadIncomplete as Read;
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::{
+            CallRelationDiagnosticPayload as Payload, CallRelationFailure,
+        };
+        let owner =
+            brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1024 * 1024);
+        let relation = CallRelationResult {
+            diagnostics: vec![
+                CallRelationDiagnostic::analysis_failed(
+                    Payload::Failure {
+                        reason: CallRelationFailure::Upstream {
+                            kind: "native_call_resolution_incomplete".into(),
+                        },
+                    },
+                    "caller".into(),
+                    "native_call_resolution_incomplete".into(),
+                )
+                .with_read_causes(
+                    vec![
+                        Read::ProofStopped {
+                            reason: "receiver limit",
+                            cause: Some(DiagnosticExecutionCause::Budget),
+                        },
+                        Read::SemanticEvidenceUnavailable("unclassified provider gap".into()),
+                        Read::Cancelled,
+                    ],
+                    &owner,
+                ),
+            ],
+            ..Default::default()
+        };
+        let mut input = CallDepthProbeInput::default();
+        input.observe_relation(&relation, false, None);
+        input.operational_causes.sort_unstable();
+        let mut expected = vec![
+            DiagnosticExecutionCause::Cancelled,
+            DiagnosticExecutionCause::Budget,
+            DiagnosticExecutionCause::Provider,
+        ];
+        expected.sort_unstable();
+        assert_eq!(input.operational_causes, expected);
+        assert!(!input.budget_stopped && input.cancelled);
+        // The same mixed record must survive at the exact depth bound, where
+        // the frontier reads the cached diagnostics before normalization.
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, CodeUnitType, MultiAnalyzer};
+        let analyzer = MultiAnalyzer::default();
+        let unit = CodeUnit::new(
+            ProjectFile::new(std::env::temp_dir(), "frontier.rs"),
+            CodeUnitType::Function,
+            "caller",
+            "caller",
+        );
+        let declaration = DeclarationValue::new(
+            unit.clone(),
+            Range {
+                start_byte: 0,
+                end_byte: 1,
+                start_line: 1,
+                end_line: 1,
+            },
+        );
+        let filter = CallTraversalFilter::default();
+        let step = QueryStep::Callees(filter.clone());
+        let mut cache = CallTraversalCache::default();
+        let mapped = super::super::relations::map_call_relation_diagnostic(
+            "rust",
+            relation.diagnostics[0].clone(),
+        );
+        cache
+            .depth_probe
+            .get_or_insert_with(Default::default)
+            .relations
+            .read_mut(&memo_attribution(&analyzer), |entries| {
+                entries.insert(
+                    (unit.clone(), false),
+                    Arc::new(CachedDepthProbeRelation {
+                        result: relation.clone(),
+                        diagnostics: vec![mapped],
+                        read_gaps: Vec::new(),
+                    }),
+                );
+            });
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        for _ in 0..2 {
+            let mut frontier = CallDepthProbeInput::default();
+            frontier
+                .members
+                .insert(unit.clone(), (declaration.clone(), filter.depth.get()));
+            let status = probe_call_depth_bound(
+                &analyzer,
+                scope.token(),
+                &step,
+                &filter,
+                &mut cache,
+                &mut CodeQueryExecutionBudget::default(),
+                CodeQueryExecutionLimits::default(),
+                None,
+                &mut frontier,
+            );
+            assert_eq!(status, DepthBoundStatus::Unknown);
+            frontier.operational_causes.sort_unstable();
+            assert_eq!(
+                frontier.operational_causes, expected,
+                "cached frontier dropped a producer cause"
+            );
+            assert!(!frontier.budget_stopped && frontier.cancelled);
+            let mut coverage = CallPathEvidence {
+                paths: Vec::new(),
+                coverage: CallPathCoverage::Complete,
+                operational_causes: Vec::new(),
+                truncated: false,
+            };
+            frontier.record_coverage(status, filter.depth, &mut coverage);
+            assert_eq!(coverage.operational_causes, expected);
+            let mut intermediate = CallPathEvidence {
+                paths: Vec::new(),
+                coverage: CallPathCoverage::Complete,
+                operational_causes: Vec::new(),
+                truncated: false,
+            };
+            input.record_coverage(status, filter.depth, &mut intermediate);
+            assert_eq!(intermediate.coverage, coverage.coverage);
+            assert_eq!(intermediate.operational_causes, coverage.operational_causes);
+            let CallPathCoverage::Incomplete(gaps) = intermediate.coverage else {
+                panic!("typed stops require incomplete coverage");
+            };
+            assert!(!gaps.contains(&CallPathGap::ExecutionBudget));
+            assert!(gaps.contains(&CallPathGap::Cancelled));
+        }
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -1116,6 +1348,9 @@ mod depth_probe_tests {
     #[brokk_bifrost_test_macros::hardwon(
         "#12410: a semantically truncated Go frontier was relabeled as a budget refusal"
     )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "06027e7e1d56: skipped depth-frontier members reconciled as NotReached"
+    )]
     fn semantic_go_frontier_truncation_is_not_a_budget_stop() {
         use brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationDiagnosticPayload;
         use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, CodeUnitType, MultiAnalyzer};
@@ -1136,13 +1371,27 @@ mod depth_probe_tests {
                 end_line: 1,
             },
         );
+        let later = CodeUnit::new(
+            unit.source().clone(),
+            CodeUnitType::Function,
+            "sample",
+            "later",
+        );
+        assert!(
+            unit < later,
+            "the first frontier member must stop the old loop"
+        );
+        let later_declaration = DeclarationValue::new(later.clone(), declaration.range);
         let scope = AnalyzerQueryScope::new(&analyzer);
         let filter = CallTraversalFilter::default();
         let step = QueryStep::Callees(filter.clone());
         let mut input = CallDepthProbeInput::default();
         input
             .members
-            .insert(unit.clone(), (declaration, filter.depth.get()));
+            .insert(unit.clone(), (declaration.clone(), filter.depth.get()));
+        input
+            .members
+            .insert(later.clone(), (later_declaration, filter.depth.get()));
         // Pin the typed Go receiver omission at the cached relation boundary;
         // it is truncated without any execution allowance being refused.
         let diagnostic = CallRelationDiagnostic::new(
@@ -1169,7 +1418,8 @@ mod depth_probe_tests {
             .get_or_insert_with(Default::default)
             .relations
             .read_mut(&memo_attribution(&analyzer), |entries| {
-                entries.insert((unit, false), Arc::new(cached));
+                entries.insert((unit.clone(), false), Arc::new(cached.clone()));
+                entries.insert((later, false), Arc::new(cached));
             });
         let status = probe_call_depth_bound(
             &analyzer,
@@ -1183,7 +1433,30 @@ mod depth_probe_tests {
             &mut input,
         );
         assert_eq!(status, DepthBoundStatus::Unknown);
-        assert!(input.answer.as_ref().unwrap().budget_stopped);
+        // The other seed has already accounted for the earlier frontier
+        // member at a smaller depth. The later one still needs an answer.
+        let mut other_seed = CallDepthProbeInput::default();
+        other_seed.members.insert(unit, (declaration, 0));
+        let other_status = probe_call_depth_bound(
+            &analyzer,
+            scope.token(),
+            &step,
+            &filter,
+            &mut cache,
+            &mut CodeQueryExecutionBudget::default(),
+            CodeQueryExecutionLimits::default(),
+            None,
+            &mut other_seed,
+        );
+        assert_eq!(other_status, DepthBoundStatus::NotReached);
+        assert_eq!(
+            units::reconciled_depth_status(&[
+                input.answer.as_ref().unwrap().clone(),
+                other_seed.answer.unwrap(),
+            ]),
+            Some(DepthBoundStatus::Unknown)
+        );
+        assert!(!input.answer.as_ref().unwrap().budget_stopped);
         assert!(!input.budget_stopped, "semantic omission spent no budget");
         let mut evidence = CallPathEvidence {
             paths: Vec::new(),
@@ -1222,6 +1495,96 @@ mod depth_probe_tests {
         };
         input.record_coverage(DepthBoundStatus::Unknown, filter.depth, &mut replayed);
         assert_eq!(replayed, evidence);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "06027e7e1d56: semantic truncation stopped probing later depth-frontier declarations"
+    )]
+    fn semantic_truncation_preserves_a_later_frontier_witness() {
+        use super::super::tests::inline_project::InlineTestProject;
+        use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
+
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "src/lib.rs",
+                "fn first() {}\nfn later() { leaf(); }\nfn leaf() {}\n",
+            )
+            .build();
+        let workspace = project.workspace_analyzer(Default::default());
+        let analyzer = workspace.analyzer();
+        let declarations = analyzer.declarations(&project.file("src/lib.rs"));
+        let unit = |name| {
+            declarations
+                .iter()
+                .find(|unit| unit.fq_name() == name)
+                .unwrap()
+        };
+        let first = unit("first");
+        let later = unit("later");
+        let leaf = unit("leaf");
+        assert!(first < later);
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let filter = CallTraversalFilter {
+            proof: Some(UsageProof::Proven),
+            ..Default::default()
+        };
+        let step = QueryStep::Callees(filter.clone());
+        let probe = |frontier: &[&CodeUnit]| {
+            let mut input = CallDepthProbeInput::default();
+            let mut indexed = IndexedDeclarations::default();
+            for unit in frontier {
+                let declaration = indexed.get(analyzer, unit).unwrap();
+                input
+                    .members
+                    .insert((*unit).clone(), (declaration, filter.depth.get()));
+            }
+            let mut cache = CallTraversalCache::default();
+            cache
+                .depth_probe
+                .get_or_insert_with(Default::default)
+                .relations
+                .read_mut(&memo_attribution(analyzer), |entries| {
+                    entries.insert(
+                        (first.clone(), false),
+                        Arc::new(CachedDepthProbeRelation {
+                            result: CallRelationResult {
+                                truncated: true,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }),
+                    );
+                });
+            let status = probe_call_depth_bound(
+                analyzer,
+                scope.token(),
+                &step,
+                &filter,
+                &mut cache,
+                &mut CodeQueryExecutionBudget::default(),
+                CodeQueryExecutionLimits::default(),
+                None,
+                &mut input,
+            );
+            (status, input.answer.unwrap())
+        };
+        let (whole_status, whole) = probe(&[first, later]);
+        assert_eq!(whole_status, DepthBoundStatus::Reached);
+        assert_eq!(
+            whole.frontier,
+            vec![(
+                units::bounded_member_row(later),
+                units::bounded_member_row(leaf)
+            )]
+        );
+        let (first_status, first_seed) = probe(&[first]);
+        assert_eq!(first_status, DepthBoundStatus::Unknown);
+        let (_, later_seed) = probe(&[later]);
+        assert_eq!(
+            units::reconciled_depth_status(&[first_seed, later_seed]),
+            Some(whole_status)
+        );
     }
 
     #[test]
@@ -1615,12 +1978,259 @@ mod depth_probe_tests {
         assert_eq!(replayed.coverage, evidence.coverage);
     }
 
+    fn local_budget_carrier() -> CallRelationDiagnostic {
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::{
+            CallRelationDiagnosticPayload, CallRelationFailure,
+        };
+        let owner =
+            brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1024 * 1024);
+        CallRelationDiagnostic::analysis_failed(
+            CallRelationDiagnosticPayload::Failure {
+                reason: CallRelationFailure::Upstream {
+                    kind: "native_call_resolution_incomplete".into(),
+                },
+            },
+            "middle".into(),
+            "native_call_resolution_incomplete".into(),
+        )
+        .with_read_causes(
+            vec![QueryReadIncomplete::ProofStopped {
+                reason: "receiver limit",
+                cause: Some(DiagnosticExecutionCause::Budget),
+            }],
+            &owner,
+        )
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "38875d4f1282: a producer-local budget failure was treated as shared exhaustion and cleared bounded rows"
+    )]
+    fn local_depth_probe_budget_keeps_bounded_rows_through_filter() {
+        use super::super::tests::inline_project::InlineTestProject;
+        use serde_json::json;
+
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "src/lib.rs",
+                "fn root() { middle(); }\nfn middle() { leaf(); }\nfn leaf() {}\n",
+            )
+            .build();
+        let workspace = project.workspace_analyzer(Default::default());
+        let analyzer = workspace.analyzer();
+        let query = CodeQuery::from_json(&json!({
+            "languages": ["rust"],
+            "match": {"kind": "function", "name": "root"},
+            "steps": [
+                {"op": "enclosing_decl"},
+                {"op": "callees", "depth": 1},
+                {"op": "filter", "where": [
+                    {"field": "fq_name", "op": "eq", "value": {"string": "middle"}}
+                ]}
+            ]
+        }))
+        .unwrap();
+        NEXT_DEPTH_PROBE_RESULT.set(Some(CallRelationResult {
+            diagnostics: vec![local_budget_carrier()],
+            ..Default::default()
+        }));
+        let result = execute_code_query_detailed_eager_index_in_scope(
+            analyzer,
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            &query,
+            CodeQueryExecutionLimits {
+                max_scanned_files: 16,
+                ..Default::default()
+            },
+            None,
+            CodeQueryExecutionScope::whole_workspace().with_depth_bound_status(true),
+        );
+        assert!(NEXT_DEPTH_PROBE_RESULT.take().is_none(), "probe must run");
+        assert_eq!(result.result.results.len(), 1, "{:?}", result.result);
+        let CodeQueryResultValue::Declaration { value } = &result.result.results[0].value else {
+            panic!("expected a bounded declaration");
+        };
+        assert_eq!(value.fq_name, "middle");
+        assert_eq!(
+            result.result.depth_bound_status,
+            Some(DepthBoundStatus::Unknown)
+        );
+        assert_eq!(result.result.completion(), CodeQueryCompletion::Complete);
+        let [answer] = result.depth_answers.as_slice() else {
+            panic!("one depth answer");
+        };
+        assert_eq!(answer.undecided_frontier.len(), 1);
+        assert!(!answer.budget_stopped);
+        assert!(
+            !result.reuse.is_content(),
+            "the local stop is execution-dependent"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "600795eddd22: a per-call Go candidate cap was treated as shared exhaustion"
+    )]
+    fn per_call_candidate_caps_keep_rows_and_later_frontier_witnesses() {
+        use super::super::tests::inline_project::InlineTestProject;
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationDiagnosticPayload;
+        use serde_json::json;
+
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "src/lib.rs",
+                "fn root() { first(); middle(); }\nfn first() {}\nfn middle() { leaf(); }\nfn leaf() {}\n",
+            )
+            .build();
+        let workspace = project.workspace_analyzer(Default::default());
+        let analyzer = workspace.analyzer();
+        let declarations = analyzer.declarations(&project.file("src/lib.rs"));
+        let named = |name| {
+            declarations
+                .iter()
+                .find(|unit| unit.fq_name() == name)
+                .unwrap()
+        };
+        let first = named("first");
+        let middle = named("middle");
+        let leaf = named("leaf");
+        assert!(first < middle);
+        let first_range = IndexedDeclarations::default()
+            .get(analyzer, first)
+            .unwrap()
+            .range;
+        let query = CodeQuery::from_json(&json!({
+            "languages": ["rust"],
+            "match": {"kind": "function", "name": "root"},
+            "steps": [
+                {"op": "enclosing_decl"},
+                {"op": "callees", "depth": 1},
+                {"op": "filter", "where": [
+                    {"field": "fq_name", "op": "eq", "value": {"string": "middle"}}
+                ]}
+            ]
+        }))
+        .unwrap();
+        for payload in [
+            CallRelationDiagnosticPayload::GoCandidateBound { limit: 1 },
+            CallRelationDiagnosticPayload::RustCandidateBound { limit: 1 },
+            CallRelationDiagnosticPayload::NavigationTruncated {
+                target: "first".into(),
+            },
+        ] {
+            NEXT_DEPTH_PROBE_RESULT.set(Some(CallRelationResult {
+                truncated: true,
+                diagnostics: vec![CallRelationDiagnostic::new(
+                    CallRelationDiagnosticCode::CandidateLimit,
+                    payload.at(first.source(), Some(first_range)),
+                    "first".into(),
+                )],
+                ..Default::default()
+            }));
+            let result = execute_code_query_detailed_eager_index_in_scope(
+                analyzer,
+                &brokk_bifrost_flow::FlowWorkspaceState::default(),
+                &query,
+                CodeQueryExecutionLimits::default(),
+                None,
+                CodeQueryExecutionScope::whole_workspace().with_depth_bound_status(true),
+            );
+            assert!(NEXT_DEPTH_PROBE_RESULT.take().is_none());
+            assert_eq!(result.result.results.len(), 1, "{:?}", result.result);
+            let CodeQueryResultValue::Declaration { value } = &result.result.results[0].value
+            else {
+                panic!("expected a bounded declaration");
+            };
+            assert_eq!(value.fq_name, "middle");
+            assert_eq!(result.result.completion(), CodeQueryCompletion::Complete);
+            assert_eq!(
+                result.result.depth_bound_status,
+                Some(DepthBoundStatus::Reached)
+            );
+            let [answer] = result.depth_answers.as_slice() else {
+                panic!("one depth answer");
+            };
+            assert_eq!(
+                answer.undecided_frontier,
+                [units::bounded_member_row(first)]
+            );
+            assert_eq!(
+                answer.frontier,
+                [(
+                    units::bounded_member_row(middle),
+                    units::bounded_member_row(leaf)
+                )]
+            );
+            assert!(!answer.budget_stopped);
+            assert!(!result.reuse.is_content());
+        }
+    }
+
+    #[test]
+    fn relation_wide_candidate_refusal_stops_the_depth_probe() {
+        use super::super::tests::inline_project::InlineTestProject;
+        use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
+
+        let project = InlineTestProject::with_language(Language::JavaScript)
+            .file(
+                "calls.js",
+                "function leaf() {}\nfunction middle() { leaf(); leaf(); }\n",
+            )
+            .build();
+        let workspace = project.workspace_analyzer(Default::default());
+        let analyzer = workspace.analyzer();
+        let middle = analyzer
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| unit.short_name() == "middle")
+            .unwrap();
+        let declaration = IndexedDeclarations::default()
+            .get(analyzer, &middle)
+            .unwrap();
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let filter = CallTraversalFilter::default();
+        let step = QueryStep::Callees(filter.clone());
+        let mut input = CallDepthProbeInput::default();
+        input
+            .members
+            .insert(middle, (declaration, filter.depth.get()));
+        let status = probe_call_depth_bound(
+            analyzer,
+            scope.token(),
+            &step,
+            &filter,
+            &mut CallTraversalCache::default(),
+            &mut CodeQueryExecutionBudget::default(),
+            CodeQueryExecutionLimits {
+                max_fact_nodes: 1,
+                ..Default::default()
+            },
+            None,
+            &mut input,
+        );
+        assert!(input.answer.as_ref().unwrap().budget_stopped);
+        let mut evidence = CallPathEvidence {
+            paths: Vec::new(),
+            coverage: CallPathCoverage::Complete,
+            operational_causes: Vec::new(),
+            truncated: false,
+        };
+        input.record_coverage(status, filter.depth, &mut evidence);
+        assert!(matches!(
+            evidence.coverage,
+            CallPathCoverage::Incomplete(gaps) if gaps.contains(&CallPathGap::ExecutionBudget)
+        ));
+    }
+
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "3b2d094964ec: a larger retry reused a budget-truncated frontier relation"
     )]
     #[brokk_bifrost_test_macros::hardwon(
         "#12410: a budget-stopped depth frontier became Content coverage"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "b3a48874e93b: depth-probe memo admitted a budget-stopped relation carried in AnalysisFailed"
     )]
     fn depth_probe_retries_with_a_larger_allowance() {
         use super::super::tests::inline_project::InlineTestProject;
@@ -1663,65 +2273,98 @@ mod depth_probe_tests {
             None,
         );
         assert!(!exhausted);
-        let stopped = probe_call_depth_bound(
-            analyzer,
-            scope.token(),
-            &step,
-            &filter,
-            &mut cache,
-            &mut CodeQueryExecutionBudget::default(),
-            CodeQueryExecutionLimits {
-                max_scanned_files: 0,
-                ..Default::default()
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationDiagnosticPayload;
+        let carrier = local_budget_carrier();
+        let go_budget = CallRelationDiagnostic::new(
+            CallRelationDiagnosticCode::BudgetExhausted,
+            CallRelationDiagnosticPayload::GoBudget {
+                limit: brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverBudgetLimit::ResolutionRounds,
+                work: Default::default(),
             },
-            None,
-            &mut input,
+            "middle".into(),
         );
-        assert_eq!(stopped, DepthBoundStatus::Unknown);
-        assert!(input.answer.as_ref().unwrap().budget_stopped);
-        let mut evidence = CallPathEvidence {
-            paths: Vec::new(),
-            coverage: CallPathCoverage::Complete,
-            operational_causes: Vec::new(),
-            truncated: false,
-        };
-        input.record_coverage(stopped, filter.depth, &mut evidence);
-        assert_eq!(
-            evidence.coverage,
-            CallPathCoverage::Incomplete(vec![
-                CallPathGap::DepthBoundReached,
-                CallPathGap::ExecutionBudget,
-            ])
-        );
-        assert_eq!(
-            probe_call_depth_bound(
+        for (max_scanned_files, injected_diagnostic) in
+            [(2, Some(carrier)), (2, Some(go_budget)), (0, None)]
+        {
+            let shared_budget = injected_diagnostic.is_none();
+            let mut expected_gaps = vec![CallPathGap::DepthBoundReached];
+            if shared_budget {
+                expected_gaps.push(CallPathGap::ExecutionBudget);
+            }
+
+            input = CallDepthProbeInput {
+                members: input.members,
+                ..Default::default()
+            };
+            let mut cache = CallTraversalCache::default();
+            NEXT_DEPTH_PROBE_RESULT.set(injected_diagnostic.map(|diagnostic| CallRelationResult {
+                diagnostics: vec![diagnostic],
+                ..Default::default()
+            }));
+            let stopped = probe_call_depth_bound(
                 analyzer,
                 scope.token(),
                 &step,
                 &filter,
                 &mut cache,
                 &mut CodeQueryExecutionBudget::default(),
-                CodeQueryExecutionLimits::default(),
+                CodeQueryExecutionLimits {
+                    max_scanned_files,
+                    ..Default::default()
+                },
                 None,
                 &mut input,
-            ),
-            DepthBoundStatus::Reached
-        );
-        assert!(!input.answer.as_ref().unwrap().budget_stopped);
-        let mut retried = CallPathEvidence {
-            paths: Vec::new(),
-            coverage: CallPathCoverage::Complete,
-            operational_causes: Vec::new(),
-            truncated: false,
-        };
-        input.record_coverage(DepthBoundStatus::Reached, filter.depth, &mut retried);
-        assert_eq!(
-            retried.coverage,
-            CallPathCoverage::Incomplete(vec![
-                CallPathGap::DepthBoundReached,
-                CallPathGap::ExecutionBudget
-            ])
-        );
+            );
+            assert_eq!(stopped, DepthBoundStatus::Unknown);
+            assert_eq!(input.answer.as_ref().unwrap().budget_stopped, shared_budget);
+            assert_eq!(input.budget_stopped, shared_budget);
+            let mut evidence = CallPathEvidence {
+                paths: Vec::new(),
+                coverage: CallPathCoverage::Complete,
+                operational_causes: Vec::new(),
+                truncated: false,
+            };
+            input.record_coverage(stopped, filter.depth, &mut evidence);
+            assert_eq!(
+                evidence.coverage,
+                CallPathCoverage::Incomplete(expected_gaps.clone())
+            );
+            assert_eq!(
+                evidence.operational_causes,
+                vec![DiagnosticExecutionCause::Budget]
+            );
+            let mut retry_budget = CodeQueryExecutionBudget::default();
+            assert_eq!(
+                probe_call_depth_bound(
+                    analyzer,
+                    scope.token(),
+                    &step,
+                    &filter,
+                    &mut cache,
+                    &mut retry_budget,
+                    CodeQueryExecutionLimits::default(),
+                    None,
+                    &mut input,
+                ),
+                DepthBoundStatus::Reached
+            );
+            assert!(
+                retry_budget.call_scanned_files > 0,
+                "retry must rescan the frontier"
+            );
+            assert!(!input.answer.as_ref().unwrap().budget_stopped);
+            let mut retried = CallPathEvidence {
+                paths: Vec::new(),
+                coverage: CallPathCoverage::Complete,
+                operational_causes: Vec::new(),
+                truncated: false,
+            };
+            input.record_coverage(DepthBoundStatus::Reached, filter.depth, &mut retried);
+            assert_eq!(
+                retried.coverage,
+                CallPathCoverage::Incomplete(expected_gaps)
+            );
+        }
 
         let cancellation = CancellationToken::new();
         cancellation.cancel();
@@ -1751,6 +2394,134 @@ mod depth_probe_tests {
                 CallPathGap::ExecutionBudget,
                 CallPathGap::Cancelled,
             ])
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14267: depth probes with operational Provider or Snapshot diagnostics failed to mark reuse execution-dependent or skip memoization"
+    )]
+    fn depth_probe_marks_operational_provider_and_snapshot_diagnostics_execution_dependent() {
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::{
+            CallRelationDiagnosticPayload as Payload, CallRelationFailure,
+        };
+        use brokk_bifrost_analysis::analyzer::{
+            AnalyzerQueryScope, CodeUnitType, MultiAnalyzer, QueryReadIncomplete as Read,
+        };
+        let owner =
+            brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1024 * 1024);
+        let analyzer = MultiAnalyzer::default();
+        let unit = CodeUnit::new(
+            ProjectFile::new(std::env::temp_dir(), "frontier_op.rs"),
+            CodeUnitType::Function,
+            "caller",
+            "caller",
+        );
+        let declaration = DeclarationValue::new(
+            unit.clone(),
+            Range {
+                start_byte: 0,
+                end_byte: 1,
+                start_line: 1,
+                end_line: 1,
+            },
+        );
+        let filter = CallTraversalFilter::default();
+        let step = QueryStep::Callees(filter.clone());
+        let scope = AnalyzerQueryScope::new(&analyzer);
+
+        // 1. Operational Provider diagnostic in depth probe marks reuse execution-dependent.
+        let provider_relation = CallRelationResult {
+            diagnostics: vec![
+                CallRelationDiagnostic::analysis_failed(
+                    Payload::Failure {
+                        reason: CallRelationFailure::Upstream {
+                            kind: "native_call_resolution_incomplete".into(),
+                        },
+                    },
+                    "caller".into(),
+                    "native_call_resolution_incomplete".into(),
+                )
+                .with_read_causes(
+                    vec![Read::ProofStopped {
+                        reason: "resolution_unsupported_semantic",
+                        cause: Some(DiagnosticExecutionCause::Provider),
+                    }],
+                    &owner,
+                ),
+            ],
+            ..Default::default()
+        };
+        NEXT_DEPTH_PROBE_RESULT.set(Some(provider_relation));
+        let mut cache = CallTraversalCache::default();
+        let mut input = CallDepthProbeInput::default();
+        input
+            .members
+            .insert(unit.clone(), (declaration.clone(), filter.depth.get()));
+        let status = probe_call_depth_bound(
+            &analyzer,
+            scope.token(),
+            &step,
+            &filter,
+            &mut cache,
+            &mut CodeQueryExecutionBudget::default(),
+            CodeQueryExecutionLimits::default(),
+            None,
+            &mut input,
+        );
+        assert_eq!(status, DepthBoundStatus::Unknown);
+        assert_eq!(cache.reuse, EXECUTION_DEPENDENT);
+
+        // 2. Operational Snapshot diagnostic marks reuse execution-dependent AND is not memoized.
+        let snapshot_relation = CallRelationResult {
+            diagnostics: vec![
+                CallRelationDiagnostic::analysis_failed(
+                    Payload::Failure {
+                        reason: CallRelationFailure::Upstream {
+                            kind: "native_stale".into(),
+                        },
+                    },
+                    "caller".into(),
+                    "native_stale".into(),
+                )
+                .with_read_causes(
+                    vec![Read::ProofStopped {
+                        reason: "snapshot_stale",
+                        cause: Some(DiagnosticExecutionCause::Snapshot),
+                    }],
+                    &owner,
+                ),
+            ],
+            ..Default::default()
+        };
+        NEXT_DEPTH_PROBE_RESULT.set(Some(snapshot_relation));
+        let mut snap_cache = CallTraversalCache::default();
+        let mut snap_input = CallDepthProbeInput::default();
+        snap_input
+            .members
+            .insert(unit.clone(), (declaration, filter.depth.get()));
+        let snap_status = probe_call_depth_bound(
+            &analyzer,
+            scope.token(),
+            &step,
+            &filter,
+            &mut snap_cache,
+            &mut CodeQueryExecutionBudget::default(),
+            CodeQueryExecutionLimits::default(),
+            None,
+            &mut snap_input,
+        );
+        assert_eq!(snap_status, DepthBoundStatus::Unknown);
+        assert_eq!(snap_cache.reuse, EXECUTION_DEPENDENT);
+        let memo_len = snap_cache
+            .depth_probe
+            .as_ref()
+            .unwrap()
+            .relations
+            .read(&memo_attribution(&analyzer), |entries| entries.len());
+        assert_eq!(
+            memo_len, 0,
+            "transient Snapshot failure must not be memoized"
         );
     }
 
@@ -1883,20 +2654,17 @@ pub(super) fn inbound_reference_expansions(
 ) -> (Vec<PipelineExpansion>, bool) {
     let inbound = &mut cache.inbound;
     inbound.read_mut(&memo_attribution(analyzer), |inbound| {
-    let cache_hit = inbound.contains_key(&declaration.unit);
-    let mut exhausted = cache_hit && cache.inbound_exhausted.contains(&declaration.unit);
-    if let Some(profile) = cache_profile {
-        if cache_hit {
-            profile.inbound_reference.record_hit(
-                Some(!cache.inbound_incomplete.contains(&declaration.unit)),
-                inbound.get(&declaration.unit).map_or(0, Vec::len),
-            );
-        } else {
+    let scan = if let Some(scan) = inbound.get(&declaration.unit) {
+        if let Some(profile) = cache_profile {
+            profile.inbound_reference.record_hit(Some(scan.complete()), scan.hits.len());
+        }
+        scan
+    } else {
+        if let Some(profile) = cache_profile {
             profile.inbound_reference.record_miss();
         }
-    }
-    if !cache_hit {
-        let diagnostic_start = diagnostics.len();
+        let mut scan_diagnostics = Vec::new();
+        let mut exhausted = false;
         let remaining_files = limits
             .max_scanned_files
             .saturating_sub(budget.scanned_files.saturating_add(budget.call_scanned_files));
@@ -1962,27 +2730,31 @@ pub(super) fn inbound_reference_expansions(
             query.scanned_source_bytes,
             examined_references,
         ) {
-            push_budget_diagnostic(diagnostics, budget, limits, Some(&reference_start), "reference_scan");
-            let diagnostic = diagnostics.iter_mut().find(|diagnostic| {
+            push_budget_diagnostic(&mut scan_diagnostics, budget, limits, Some(&reference_start), "reference_scan");
+            let diagnostic = scan_diagnostics.iter_mut().find(|diagnostic| {
                 diagnostic.branch.is_empty()
                     && diagnostic.code == CodeQueryDiagnosticCode::ExecutionBudgetExhausted
             }).expect("the rejected charge recorded its diagnostic");
             extend_budget_lane_witnesses(&mut diagnostic.exhausted_roots, admission_roots);
-            inbound.insert(declaration.unit.clone(), Vec::new());
-            if cache_profile.is_some() {
-                cache.inbound_incomplete.insert(declaration.unit.clone());
-            }
-            cache.inbound_exhausted.insert(declaration.unit.clone());
+            let scan = CachedReferenceScan {
+                hits: Vec::new(),
+                diagnostics: scan_diagnostics,
+                exhausted: true,
+            };
             if let Some(profile) = cache_profile {
                 profile.inbound_reference.record_build(Some(false));
             }
+            scan.replay_diagnostics(diagnostics);
+            cache.reporting.inbound.insert(declaration.unit.clone());
+            inbound.insert(declaration.unit.clone(), scan);
             return (Vec::new(), true);
         }
         let mut hits = Vec::new();
-        let report = cache.reported_inbound.insert(declaration.unit.clone());
-        if report && query.source_bytes_truncated {
+        if query.source_bytes_truncated {
             exhausted = true;
-            diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            scan_diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -2003,9 +2775,11 @@ pub(super) fn inbound_reference_expansions(
                 withheld_rows_path: None,
  step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
             }));
-        } else if report && query.candidate_files_truncated {
+        } else if query.candidate_files_truncated {
             exhausted = true;
-            diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            scan_diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -2031,36 +2805,100 @@ pub(super) fn inbound_reference_expansions(
             diagnostics: reasons,
             ..
         } = &query.result
-            && report
         {
-            diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-                has_non_utf8_refusal: false,
-                refusal_sites: Default::default(),
-                call_relation_facts: None,
-                uses_omissions: Vec::new(),
-                incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Provider),
-                related: Vec::new(),
-                source: None,
-                exhausted_roots: Vec::new(),
-                code: CodeQueryDiagnosticCode::ReferenceAnalysisFailed,
-                impact: CodeQueryDiagnosticImpact::Incomplete,
-                branch: Vec::new(),
-                language: crate::analyzer::common::language_for_file(declaration.unit.source())
-                    .config_label(),
-                message: brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
-                    format_args!(
-                        "references_of analysis is incomplete for {}: {reasons:?}",
-                        declaration.unit.fq_name()
+            let language = crate::analyzer::common::language_for_file(declaration.unit.source())
+                .config_label();
+            let (cfg_reasons, other_reasons): (Vec<_>, Vec<_>) = reasons
+                .iter()
+                .partition(|d| d.reason_kind == "inactive_cfg_target");
+            for reason in cfg_reasons {
+                scan_diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                    origin_paths: DiagnosticOriginPaths::Global,
+                    ambiguity_sites: Vec::new(),
+                    has_non_utf8_refusal: false,
+                    refusal_sites: Default::default(),
+                    call_relation_facts: None,
+                    uses_omissions: Vec::new(),
+                    incompleteness: brokk_bifrost_rql::Incompleteness::Content,
+                    related: Vec::new(),
+                    source: None,
+                    exhausted_roots: Vec::new(),
+                    code: CodeQueryDiagnosticCode::SemanticResultsOmitted,
+                    impact: CodeQueryDiagnosticImpact::Incomplete,
+                    branch: Vec::new(),
+                    language,
+                    message: reason.reason.clone(),
+                    withheld_rows_path: None,
+                    step_index: None,
+                    step_op: None,
+                    no_rows_reason: None,
+                    cause_codes: Vec::new(),
+                }));
+            }
+            if !other_reasons.is_empty() {
+                scan_diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                    origin_paths: DiagnosticOriginPaths::Global,
+                    ambiguity_sites: Vec::new(),
+                    has_non_utf8_refusal: false,
+                    refusal_sites: Default::default(),
+                    call_relation_facts: None,
+                    uses_omissions: Vec::new(),
+                    incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
+                        brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
                     ),
-                    format_args!(
-                        "references_of analysis is incomplete for {}",
-                        declaration.unit.fq_name()
+                    related: Vec::new(),
+                    source: None,
+                    exhausted_roots: Vec::new(),
+                    code: CodeQueryDiagnosticCode::ReferenceAnalysisFailed,
+                    impact: CodeQueryDiagnosticImpact::Incomplete,
+                    branch: Vec::new(),
+                    language,
+                    message: brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                        format_args!(
+                            "references_of analysis is incomplete for {}: {other_reasons:?}",
+                            declaration.unit.fq_name()
+                        ),
+                        format_args!(
+                            "references_of analysis is incomplete for {}",
+                            declaration.unit.fq_name()
+                        ),
+                        other_reasons.iter().copied(),
                     ),
-                    reasons.iter(),
-                ),
-                withheld_rows_path: None,
- step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
-            }));
+                    withheld_rows_path: None,
+                    step_index: None,
+                    step_op: None,
+                    no_rows_reason: None,
+                    cause_codes: Vec::new(),
+                }));
+            }
+        }
+        if !query.advisory_diagnostics.is_empty() {
+            let language = crate::analyzer::common::language_for_file(declaration.unit.source())
+                .config_label();
+            for advisory in &query.advisory_diagnostics {
+                scan_diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                    origin_paths: DiagnosticOriginPaths::Global,
+                    ambiguity_sites: Vec::new(),
+                    has_non_utf8_refusal: false,
+                    refusal_sites: Default::default(),
+                    call_relation_facts: None,
+                    uses_omissions: Vec::new(),
+                    incompleteness: brokk_bifrost_rql::Incompleteness::Content,
+                    related: Vec::new(),
+                    source: None,
+                    exhausted_roots: Vec::new(),
+                    code: CodeQueryDiagnosticCode::SemanticResultsOmitted,
+                    impact: CodeQueryDiagnosticImpact::Advisory,
+                    branch: Vec::new(),
+                    language,
+                    message: advisory.reason.clone(),
+                    withheld_rows_path: None,
+                    step_index: None,
+                    step_op: None,
+                    no_rows_reason: None,
+                    cause_codes: Vec::new(),
+                }));
+            }
         }
         match query.result {
             FuzzyResult::Success {
@@ -2090,40 +2928,45 @@ pub(super) fn inbound_reference_expansions(
                         UsageProof::Unproven,
                     )
                 }));
-                if report {
-                    let omitted = unproven_total_by_overload
-                        .values()
-                        .sum::<usize>()
-                        .saturating_sub(
-                            hits.iter()
-                                .filter(|hit| hit.proof == UsageProof::Unproven)
-                                .count(),
-                        );
-                    if omitted > 0 {
-                        diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-                has_non_utf8_refusal: false,
-                refusal_sites: Default::default(),
-                call_relation_facts: None,
-                uses_omissions: Vec::new(),
-                            incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Provider),
-                            related: Vec::new(),
-                            source: None,
-                            code: CodeQueryDiagnosticCode::ReferenceCandidatesOmitted,
-                            impact: CodeQueryDiagnosticImpact::Incomplete,
-                            branch: Vec::new(),
-                            language: crate::analyzer::common::language_for_file(
-                                declaration.unit.source(),
-                            )
-                            .config_label(),
-                            message: format!(
-                                "references_of omitted {omitted} unproven reference candidates for {}",
-                                declaration.unit.fq_name()
-                            ),
+                let omitted = unproven_total_by_overload
+                    .values()
+                    .sum::<usize>()
+                    .saturating_sub(
+                        hits.iter()
+                            .filter(|hit| hit.proof == UsageProof::Unproven)
+                            .count(),
+                    );
+                if omitted > 0 {
+                    scan_diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                        ambiguity_sites: Vec::new(),
+                        origin_paths: DiagnosticOriginPaths::Global,
+                        has_non_utf8_refusal: false,
+                        refusal_sites: Default::default(),
+                        call_relation_facts: None,
+                        uses_omissions: Vec::new(),
+                        incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
+                            brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
+                        ),
+                        related: Vec::new(),
+                        source: None,
+                        code: CodeQueryDiagnosticCode::ReferenceCandidatesOmitted,
+                        impact: CodeQueryDiagnosticImpact::Incomplete,
+                        branch: Vec::new(),
+                        language: crate::analyzer::common::language_for_file(
+                            declaration.unit.source(),
+                        )
+                        .config_label(),
+                        message: format!(
+                            "references_of omitted {omitted} unproven reference candidates for {}",
+                            declaration.unit.fq_name()
+                        ),
                         exhausted_roots: Vec::new(),
-                            withheld_rows_path: None,
- step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
-                        }));
-                    }
+                        withheld_rows_path: None,
+                        step_index: None,
+                        step_op: None,
+                        no_rows_reason: None,
+                        cause_codes: Vec::new(),
+                    }));
                 }
             }
             FuzzyResult::TooManyCallsites {
@@ -2139,77 +2982,76 @@ pub(super) fn inbound_reference_expansions(
                     limit,
                 ));
                 exhausted = true;
-                if report {
-                    diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-                has_non_utf8_refusal: false,
-                refusal_sites: Default::default(),
-                call_relation_facts: None,
-                uses_omissions: Vec::new(),
-                        incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Budget),
-                        related: Vec::new(),
-                        source: None,
-                        code: CodeQueryDiagnosticCode::ReferenceCallsiteLimit,
-                        impact: CodeQueryDiagnosticImpact::Incomplete,
-                        branch: Vec::new(),
-                        language: crate::analyzer::common::language_for_file(
-                            declaration.unit.source(),
-                        )
+                scan_diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                    ambiguity_sites: Vec::new(),
+                    origin_paths: DiagnosticOriginPaths::Global,
+                    has_non_utf8_refusal: false,
+                    refusal_sites: Default::default(),
+                    call_relation_facts: None,
+                    uses_omissions: Vec::new(),
+                    incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
+                        brokk_bifrost_rql::DiagnosticExecutionCause::Budget,
+                    ),
+                    related: Vec::new(),
+                    source: None,
+                    code: CodeQueryDiagnosticCode::ReferenceCallsiteLimit,
+                    impact: CodeQueryDiagnosticImpact::Incomplete,
+                    branch: Vec::new(),
+                    language: crate::analyzer::common::language_for_file(declaration.unit.source())
                         .config_label(),
-                        message: format!(
-                            "references_of found {total_callsites} call sites for {}, exceeding limit {limit}",
-                            declaration.unit.fq_name()
-                        ),
+                    message: format!(
+                        "references_of found {total_callsites} call sites for {}, exceeding limit {limit}",
+                        declaration.unit.fq_name()
+                    ),
                     exhausted_roots: Vec::new(),
-                        withheld_rows_path: None,
- step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
-                    }));
-                }
+                    withheld_rows_path: None,
+                    step_index: None,
+                    step_op: None,
+                    no_rows_reason: None,
+                    cause_codes: Vec::new(),
+                }));
             }
             FuzzyResult::Failure { reason, .. } => {
-                if report {
-                    diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-                has_non_utf8_refusal: false,
-                refusal_sites: Default::default(),
-                call_relation_facts: None,
-                uses_omissions: Vec::new(),
-                        incompleteness: brokk_bifrost_rql::Incompleteness::Operational(brokk_bifrost_rql::DiagnosticExecutionCause::Provider),
-                        related: Vec::new(),
-                        source: None,
-                        code: CodeQueryDiagnosticCode::ReferenceAnalysisFailed,
-                        impact: CodeQueryDiagnosticImpact::Incomplete,
-                        branch: Vec::new(),
-                        language: crate::analyzer::common::language_for_file(
-                            declaration.unit.source(),
-                        )
+                scan_diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                    ambiguity_sites: Vec::new(),
+                    origin_paths: DiagnosticOriginPaths::Global,
+                    has_non_utf8_refusal: false,
+                    refusal_sites: Default::default(),
+                    call_relation_facts: None,
+                    uses_omissions: Vec::new(),
+                    incompleteness: brokk_bifrost_rql::Incompleteness::Operational(
+                        brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
+                    ),
+                    related: Vec::new(),
+                    source: None,
+                    code: CodeQueryDiagnosticCode::ReferenceAnalysisFailed,
+                    impact: CodeQueryDiagnosticImpact::Incomplete,
+                    branch: Vec::new(),
+                    language: crate::analyzer::common::language_for_file(declaration.unit.source())
                         .config_label(),
-                        message: format!(
-                            "references_of does not support {}: {reason}",
-                            declaration.unit.fq_name()
-                        ),
-                        exhausted_roots: Vec::new(),
-                        withheld_rows_path: None,
- step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
-                    }));
-                }
+                    message: format!(
+                        "references_of does not support {}: {reason}",
+                        declaration.unit.fq_name()
+                    ),
+                    exhausted_roots: Vec::new(),
+                    withheld_rows_path: None,
+                    step_index: None,
+                    step_op: None,
+                    no_rows_reason: None,
+                    cause_codes: Vec::new(),
+                }));
             }
         }
-        let cache_complete = cache_profile.as_ref().map(|_| {
-            !exhausted
-                && !diagnostics[diagnostic_start..]
-                    .iter()
-                    .any(|diagnostic| diagnostic.impact == CodeQueryDiagnosticImpact::Incomplete)
-        });
-        if cache_complete == Some(false) {
-            cache.inbound_incomplete.insert(declaration.unit.clone());
-        }
-        if exhausted {
-            cache.inbound_exhausted.insert(declaration.unit.clone());
-        }
+        let scan = CachedReferenceScan { hits, diagnostics: scan_diagnostics, exhausted };
         if let Some(profile) = cache_profile {
-            profile.inbound_reference.record_build(cache_complete);
+            profile.inbound_reference.record_build(Some(scan.complete()));
         }
-        inbound.insert(declaration.unit.clone(), hits);
+        inbound.entry(declaration.unit.clone()).or_insert(scan)
+    };
+    if cache.reporting.inbound.insert(declaration.unit.clone()) {
+        scan.replay_diagnostics(diagnostics);
     }
+    let mut exhausted = scan.exhausted;
 
     let mut sites = Vec::new();
     let mut unclassified = Vec::new();
@@ -2218,10 +3060,7 @@ pub(super) fn inbound_reference_expansions(
         .enclosing
         .as_ref()
         .map(|pattern| EnclosingPatternEvaluator::new(analyzer, pattern));
-    for hit in inbound
-        .get(&declaration.unit)
-        .into_iter()
-        .flatten()
+    for hit in scan.hits.iter()
         .filter(|hit| reference_hit_matches(hit, filter, &mut unclassified))
     {
         if let Some(enclosing) = enclosing.as_mut() {
@@ -2267,6 +3106,8 @@ pub(super) fn inbound_reference_expansions(
             diagnostic.code != CodeQueryDiagnosticCode::ReferenceTargetsAmbiguous
         });
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -2300,7 +3141,7 @@ pub(super) fn inbound_reference_expansions(
         .into_iter()
         .filter_map(|site| match step {
             QueryStep::ReferencesOf(_) => {
-                Some(pipeline_expansion(PipelineValue::ReferenceSite(site)))
+                Some(pipeline_expansion(PipelineValue::ReferenceSite(Box::new(site))))
             }
             QueryStep::UsedBy(_) => site
                 .enclosing
@@ -2467,6 +3308,8 @@ pub(super) fn append_outbound_lookup_diagnostics(
 ) {
     if ambiguous_sites > 0 && ambiguous_candidates_complete {
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            origin_paths: DiagnosticOriginPaths::Global,
+            ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
             call_relation_facts: None,
@@ -2494,6 +3337,8 @@ pub(super) fn append_outbound_lookup_diagnostics(
     for (code, uses_omissions) in omissions {
         let omitted = uses_omissions.len();
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            origin_paths: DiagnosticOriginPaths::Global,
+            ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
             call_relation_facts: None,
@@ -2544,6 +3389,8 @@ pub(super) fn scan_outbound_reference_hits(
         diagnostics.push(super::QueryExecutionState::diagnostic(
             analyzer,
             CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -2620,6 +3467,8 @@ pub(super) fn scan_outbound_reference_hits(
     };
     let Ok(Some(tree)) = parsed else {
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            origin_paths: DiagnosticOriginPaths::Global,
+            ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
             call_relation_facts: None,
@@ -2679,6 +3528,8 @@ pub(super) fn scan_outbound_reference_hits(
             push_spent_budget_diagnostic(diagnostics, budget, limits, 2);
         } else {
             diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -2703,6 +3554,8 @@ pub(super) fn scan_outbound_reference_hits(
     if candidate_limit == 0 {
         exhausted = true;
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            origin_paths: DiagnosticOriginPaths::Global,
+            ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
             call_relation_facts: None,
@@ -2788,6 +3641,8 @@ pub(super) fn scan_outbound_reference_hits(
         } = &result.result
         {
             diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -2823,6 +3678,8 @@ pub(super) fn scan_outbound_reference_hits(
             exhausted = true;
             truncated_targets.insert(target.clone());
             diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,

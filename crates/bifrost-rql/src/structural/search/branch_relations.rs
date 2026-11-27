@@ -5,6 +5,7 @@ use super::super::branch_relations::{
     StorageField,
 };
 use super::super::provider::StructuralSyntaxLimitedOutcome;
+use super::bounded_file_lru::BoundedFileLru;
 use super::results::{
     CodeQueryBranchRelation, CodeQueryDiagnostic, CodeQueryDiagnosticCode,
     CodeQueryDiagnosticImpact, CodeQueryResultRef, DetailedCodeQueryKey,
@@ -32,22 +33,28 @@ const MAX_BRANCH_SOURCE_BYTES: usize = 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct BranchRelationTraversalCache {
-    syntax: CaptureScopedMemo<HashMap<ProjectFile, Arc<StructuralSyntaxLimitedOutcome>>>,
+    pub(super) reporting: BranchRelationReportingState,
+    syntax: CaptureScopedMemo<BoundedFileLru<ProjectFile, Arc<StructuralSyntaxLimitedOutcome>>>,
     reference_proofs: CaptureScopedMemo<HashMap<ProjectFile, Arc<ReferenceProofs>>>,
     scalar: CaptureScopedMemo<
         HashMap<ProcedureHandle, Result<Arc<ScalarConditionDerivation>, ScalarConditionGap>>,
     >,
     regions: CaptureScopedMemo<HashMap<ProjectFile, ConditionalRegions>>,
-    reported: HashSet<(ProjectFile, &'static str, &'static str)>,
     /// The execution dependences marked through this cache; the query joins it
     /// into its reuse verdict.
     pub(super) reuse: ReuseVerdict,
+}
+
+#[derive(Default)]
+pub(super) struct BranchRelationReportingState {
+    reported: HashSet<(ProjectFile, &'static str, &'static str)>,
 }
 
 impl BranchRelationTraversalCache {
     /// Drop the procedure-keyed scalar memo: its `ProcedureHandle` keys retain
     /// semantic artifacts, so it cannot outlive a released file window.
     pub(super) fn release_file_window(&mut self) {
+        self.syntax = CaptureScopedMemo::default();
         self.scalar = CaptureScopedMemo::default();
     }
 }
@@ -172,7 +179,8 @@ fn report(
     message: String,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) {
-    if DerivationExecutionCause::from_reason(cause).is_some() {
+    let execution_cause = DerivationExecutionCause::from_reason(cause);
+    if execution_cause.is_some() {
         brokk_bifrost_core::profiling::note_with(|| {
             format!(
                 "policy.units unbounded origin={}:{} cause=derivation detail={cause}",
@@ -183,10 +191,20 @@ fn report(
         analyzer.mark_execution_dependent();
         cache.reuse.join_in(EXECUTION_DEPENDENT);
     }
-    if cache.reported.insert((seed.file.clone(), relation, cause)) {
+    if cache
+        .reporting
+        .reported
+        .insert((seed.file.clone(), relation, cause))
+    {
         diagnostics.push(super::QueryExecutionState::diagnostic(
             analyzer,
             CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: if execution_cause.is_none() {
+                    DiagnosticOriginPaths::single_file(&seed.file)
+                } else {
+                    DiagnosticOriginPaths::Global
+                },
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -201,17 +219,17 @@ fn report(
                 message,
                 exhausted_roots: Vec::new(),
                 // A branch relation row is a row of its seed's file.
-                withheld_rows_path: Some(rel_path_string(&seed.file)),
+                withheld_rows_path: if execution_cause.is_none() {
+                    super::attributed_rows_path(&seed.file)
+                } else {
+                    None
+                },
                 step_index: None,
                 step_op: None,
                 no_rows_reason: None,
                 cause_codes: Vec::new(),
             }),
-            CodeQueryDiagnosticCode::from_execution_reason(
-                CodeQueryDiagnosticCode::BranchRelationDerivationIncomplete,
-                cause,
-            )
-            .1,
+            execution_cause,
         ));
     }
 }
@@ -330,7 +348,7 @@ pub(super) fn branch_relation_expansions(
     }
     let (syntax, failure) = match cache
         .syntax
-        .read(&memo_attribution(analyzer), |syntax| {
+        .read_mut(&memo_attribution(analyzer), |syntax| {
             syntax.get(&seed.file).cloned()
         })
         .expect("syntax was cached")
@@ -778,7 +796,7 @@ fn resolve_branch_references(
     seed: &SeedMatch,
     syntax: &PreparedSyntaxTree,
     env: &super::super::lexical_environment::EnvironmentFileResult,
-    syntax_cache: &mut HashMap<ProjectFile, Arc<StructuralSyntaxLimitedOutcome>>,
+    syntax_cache: &mut BoundedFileLru<ProjectFile, Arc<StructuralSyntaxLimitedOutcome>>,
     cancellation: Option<&CancellationToken>,
 ) -> ReferenceProofs {
     let collected = branch_relations::reference_sites(syntax, seed.language, &seed.facts, env);
@@ -801,7 +819,7 @@ pub(super) fn resolve_references_in_ranges(
     syntax: &PreparedSyntaxTree,
     env: &super::super::lexical_environment::EnvironmentFileResult,
     ranges: &[Range],
-    syntax_cache: &mut HashMap<ProjectFile, Arc<StructuralSyntaxLimitedOutcome>>,
+    syntax_cache: &mut BoundedFileLru<ProjectFile, Arc<StructuralSyntaxLimitedOutcome>>,
     cancellation: Option<&CancellationToken>,
 ) -> ReferenceProofs {
     let collected = branch_relations::reference_sites_in_ranges(
@@ -829,7 +847,7 @@ fn resolve_reference_sites(
     seed: &SeedMatch,
     syntax: &PreparedSyntaxTree,
     sites: Vec<ReferenceSite>,
-    syntax_cache: &mut HashMap<ProjectFile, Arc<StructuralSyntaxLimitedOutcome>>,
+    syntax_cache: &mut BoundedFileLru<ProjectFile, Arc<StructuralSyntaxLimitedOutcome>>,
     cancellation: Option<&CancellationToken>,
 ) -> ReferenceProofs {
     let mut proofs = ReferenceProofs::default();
@@ -899,7 +917,7 @@ fn branch_storage_field(
     support: &dyn crate::analyzer::languages::LanguageSupport,
     spec: &branch_relations::BranchCurrentObjectFields,
     target: &CodeUnit,
-    syntax_cache: &mut HashMap<ProjectFile, Arc<StructuralSyntaxLimitedOutcome>>,
+    syntax_cache: &mut BoundedFileLru<ProjectFile, Arc<StructuralSyntaxLimitedOutcome>>,
     cancellation: Option<&CancellationToken>,
 ) -> Option<StorageField> {
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
@@ -910,8 +928,10 @@ fn branch_storage_field(
         return None;
     }
     let file = target.source();
-    let syntax = syntax_cache.entry(file.clone()).or_insert_with(|| {
-        Arc::new(
+    let syntax = if let Some(cached) = syntax_cache.get(file) {
+        Arc::clone(cached)
+    } else {
+        let outcome = Arc::new(
             analyzer
                 .structural_fact_providers()
                 .into_iter()
@@ -919,8 +939,10 @@ fn branch_storage_field(
                 .map_or(StructuralSyntaxLimitedOutcome::Unavailable, |provider| {
                     provider.structural_syntax_limited(file, MAX_BRANCH_SOURCE_BYTES, cancellation)
                 }),
-        )
-    });
+        );
+        syntax_cache.insert(file.clone(), Arc::clone(&outcome));
+        outcome
+    };
     let StructuralSyntaxLimitedOutcome::Available(syntax) = syntax.as_ref() else {
         return None;
     };
@@ -1213,11 +1235,18 @@ fn scalar_condition_expansions(
                     "{RELATION} branch relation for {} is incomplete: {reason}",
                     rel_path_string(&seed.file)
                 );
-                if !diagnostics.iter().any(|diagnostic| {
+                let origin_paths = if incompleteness == Incompleteness::Content {
+                    DiagnosticOriginPaths::single_file(&seed.file)
+                } else {
+                    DiagnosticOriginPaths::Global
+                };
+                if let Some(existing) = diagnostics.iter_mut().find(|diagnostic| {
                     diagnostic.code == CodeQueryDiagnosticCode::BranchRelationDerivationIncomplete
                         && diagnostic.source == source
                         && diagnostic.message == message
                 }) {
+                    existing.origin_paths.merge(&origin_paths);
+                } else {
                     let mut diagnostic = super::incomplete_diagnostic(
                         CodeQueryDiagnosticCode::BranchRelationDerivationIncomplete,
                         incompleteness,
@@ -1226,12 +1255,15 @@ fn scalar_condition_expansions(
                         Vec::new(),
                     );
                     diagnostic.source = source;
+                    diagnostic.origin_paths = origin_paths;
                     diagnostic.related = match (reason, related) {
                         (derivation_reason::PARTIAL_PROCEDURE, Some((gaps, _)))
                         | (derivation_reason::PARTIAL_PRODUCER, Some((_, gaps))) => gaps.clone(),
                         _ => Vec::new(),
                     };
-                    diagnostic.withheld_rows_path = Some(rel_path_string(&seed.file));
+                    if incompleteness == Incompleteness::Content {
+                        diagnostic.withheld_rows_path = super::attributed_rows_path(&seed.file);
+                    }
                     diagnostics.push(diagnostic);
                 }
             }
@@ -1308,5 +1340,51 @@ pub(super) fn result_ref(value: &BranchRelationValue) -> CodeQueryResultRef {
         owner_id: value.row.owner_id.clone(),
         relation: value.row.relation,
         verdict: value.row.verdict,
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use crate::analyzer::ProjectFile;
+
+    #[test]
+    fn syntax_window_keeps_eight_files_and_release_preserves_reporting() {
+        let analyzer = crate::analyzer::MultiAnalyzer::default();
+        let mut cache = BranchRelationTraversalCache::default();
+        let file = |index: usize| {
+            ProjectFile::new(
+                std::env::temp_dir().join("branch-window"),
+                format!("f{index}.py"),
+            )
+        };
+        let first = file(0);
+        let last = file(8);
+        cache
+            .reporting
+            .reported
+            .insert((first.clone(), "relation", "cause"));
+        let reuse = cache.reuse;
+        for index in 0..9 {
+            let file = file(index);
+            cache
+                .syntax
+                .read_mut(&memo_attribution(&analyzer), |syntax| {
+                    syntax.insert(file, Arc::new(StructuralSyntaxLimitedOutcome::Unavailable));
+                });
+        }
+        assert_eq!(cache.syntax.account(|syntax| syntax.len()), 8);
+        assert!(cache.syntax.read(&memo_attribution(&analyzer), |syntax| {
+            !syntax.contains_key(&first) && syntax.contains_key(&last)
+        }));
+        cache.release_file_window();
+        assert_eq!(cache.syntax.account(|syntax| syntax.len()), 0);
+        assert!(
+            cache
+                .reporting
+                .reported
+                .contains(&(first, "relation", "cause"))
+        );
+        assert_eq!(cache.reuse, reuse);
     }
 }

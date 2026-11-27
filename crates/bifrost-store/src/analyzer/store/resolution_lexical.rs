@@ -12,6 +12,8 @@
 //! typed source and does not strengthen the legacy semantic contract. Commit D
 //! replaces the explicit typed-transfer error at the bottom of this module.
 
+const ORDINARY_SYNTHETIC_REFERENCE_SITES_SQL: &str = "SELECT s.site, s.namespace, c.source_occurrence, s.owner FROM resolution_sites s JOIN resolution_rust_reference_contexts c ON c.blob_id=s.blob_id AND c.semantic_key=s.site WHERE s.blob_id=?1 AND s.site IN (SELECT value FROM json_each(?2)) AND s.role=0 AND s.site_kind IS NULL";
+
 use super::resolution_stage::lexical_readers as stage;
 
 use std::cell::{Cell, OnceCell, RefCell};
@@ -1215,6 +1217,8 @@ pub struct SelectedResolutionLexicalSource<'selection, 'store> {
     /// Immutable SQL payloads demanded by this lexical source. Classification
     /// against mutable staged endpoints is recomputed after every lookup.
     reference_local_path_read_memo: std::rc::Rc<RefCell<ReferenceLocalPathReadMemo>>,
+    /// The outer request's share of those payloads, behind the memo above.
+    point_reads: Option<&'selection (dyn super::resolution_operation::PointReadShare + 'selection)>,
     /// Parsed candidate-path rows by content OID and path key, shared by the
     /// point operations of one native point batch (#8166). Fragment decoding,
     /// completion decisions and suppression stay per call.
@@ -1352,7 +1356,7 @@ impl<'selection, 'store> SelectedResolutionLexicalSource<'selection, 'store> {
                             ResolutionSiteId::new(site),
                             super::resolution_prepare::resolution_rows::gap_origin_from_code(
                                 origin,
-                            ),
+                            )?,
                         );
                         return Ok(Some(mounted_identity_digest(
                             b"semantic",
@@ -1557,17 +1561,49 @@ impl<'selection, 'store> SelectedResolutionLexicalSource<'selection, 'store> {
             let rows = if missing.is_empty() {
                 Some(Vec::new())
             } else {
-                self.authority.read_authority(&mount, cancellation, |connection| {
-                let mut statement = connection.prepare_cached(
-                    "SELECT s.site,s.namespace,json_extract(a.spans,'$['||c.source_occurrence||'][0]'),json_extract(a.spans,'$['||c.source_occurrence||'][1]'),s.owner \
-                     FROM resolution_sites s JOIN resolution_rust_reference_contexts c ON c.blob_id=s.blob_id AND c.semantic_key=s.site \
-                     JOIN source_occurrence_arenas a ON a.blob_id=s.blob_id \
-                     WHERE s.blob_id=?1 AND s.site IN (SELECT value FROM json_each(?2)) AND s.role=0 AND s.site_kind IS NULL"
-                )?;
-                Ok(statement.query_map(params![mount.blob_id(), serde_json::to_string(&missing).expect("reference keys serialize")], |row| {
-                    Ok((row.get::<_, u32>(0)?,row.get::<_,i64>(1)?,row.get::<_,usize>(2)?,row.get::<_,usize>(3)?,row.get::<_,Option<i64>>(4)?))
-                })?.collect::<rusqlite::Result<Vec<_>>>()?)
-            })?
+                self.authority
+                    .read_authority(&mount, cancellation, |connection| {
+                        let mut statement =
+                            connection.prepare_cached(ORDINARY_SYNTHETIC_REFERENCE_SITES_SQL)?;
+                        let rows = statement
+                            .query_map(
+                                params![
+                                    mount.blob_id(),
+                                    serde_json::to_string(&missing)
+                                        .expect("reference keys serialize")
+                                ],
+                                |row| {
+                                    Ok((
+                                        row.get::<_, u32>(0)?,
+                                        row.get::<_, i64>(1)?,
+                                        row.get::<_, i64>(2)?,
+                                        row.get::<_, Option<i64>>(3)?,
+                                    ))
+                                },
+                            )?
+                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                        if rows.is_empty() {
+                            return Ok(Vec::new());
+                        }
+                        let Some(spans) = super::source_facts::load_occurrence_arena_byte_spans(
+                            connection,
+                            mount.blob_id(),
+                        )?
+                        else {
+                            return Ok(Vec::new());
+                        };
+                        rows.into_iter()
+                            .map(|(site, namespace, occurrence, owner)| {
+                                let (start, end) =
+                                    super::source_facts::lookup_occurrence_byte_span(
+                                        &spans,
+                                        occurrence,
+                                        "synthetic reference span",
+                                    )?;
+                                Ok((site, namespace, start, end, owner))
+                            })
+                            .collect()
+                    })?
             };
             let names = self.authority.read_authority(&mount, cancellation, |connection| {
                 let mut statement = connection.prepare_cached(
@@ -1596,7 +1632,7 @@ impl<'selection, 'store> SelectedResolutionLexicalSource<'selection, 'store> {
                     SemanticId::local(ordinal.get(), key),
                     FactReferenceSiteMetadata::new(
                         ResolutionSiteId::new(key),
-                        namespace_from_code(namespace),
+                        namespace_from_code(namespace)?,
                         ResolutionSiteKind::SyntheticReference,
                         start,
                         end,
@@ -1718,19 +1754,21 @@ impl<'selection, 'store> SelectedResolutionLexicalSource<'selection, 'store> {
                     batch.answers()[input].reference(),
                     FactReferenceSiteMetadata::new(
                         ResolutionSiteId::new(site),
-                        namespace_from_code(namespace),
-                        from_code(ALL_RESOLUTION_SITE_KINDS, kind, "site kind"),
+                        namespace_from_code(namespace)?,
+                        from_code(ALL_RESOLUTION_SITE_KINDS, kind, "site kind")?,
                         start,
                         end,
                         unqualified,
                         owner,
-                        origin.map(|code| {
-                            from_code(
-                                ALL_RESOLUTION_CALLABLE_RECEIVER_ORIGINS,
-                                code,
-                                "receiver origin",
-                            )
-                        }),
+                        origin
+                            .map(|code| {
+                                from_code(
+                                    ALL_RESOLUTION_CALLABLE_RECEIVER_ORIGINS,
+                                    code,
+                                    "receiver origin",
+                                )
+                            })
+                            .transpose()?,
                     ),
                 );
             }
@@ -2470,6 +2508,14 @@ impl<'selection, 'store> SelectedResolutionLexicalSource<'selection, 'store> {
         self
     }
 
+    pub(crate) fn with_point_reads(
+        mut self,
+        share: Option<&'selection (dyn super::resolution_operation::PointReadShare + 'selection)>,
+    ) -> Self {
+        self.point_reads = share;
+        self
+    }
+
     pub(crate) fn with_jvm_root_presence_memo(
         mut self,
         memo: std::rc::Rc<RefCell<JvmRootPresenceReadMemo>>,
@@ -2505,6 +2551,7 @@ impl<'selection, 'store> SelectedResolutionLexicalSource<'selection, 'store> {
                 selection.staged_read_epoch(),
             ))),
             reference_local_path_read_memo: std::rc::Rc::default(),
+            point_reads: None,
             ordinary_completion_suppression: RefCell::new(None),
             unconditional_candidate_reasons: [OnceCell::new(), OnceCell::new()],
             unconditional_candidate_read_memo,
@@ -2690,7 +2737,7 @@ JOIN temp.selected_resolution_stage_recipes recipe
                 }
                 let position: usize = row.get(0)?;
                 let semantic = requests[position].semantic;
-                let recipe = decode_lookup_recipe(row.get(1)?, row.get(2)?, &row.get::<_, String>(3)?);
+                let recipe = decode_lookup_recipe(row.get(1)?, row.get(2)?, &row.get::<_, String>(3)?)?;
                 if let Some(previous) = stored.get(&semantic) {
                     if previous != &recipe {
                         return Err(invalid_fact(format!("selected semantic has conflicting lookup recipes: {semantic:?}, {previous:?}, {recipe:?}")));
@@ -4177,6 +4224,32 @@ JOIN temp.selected_resolution_stage_recipes recipe
         cancellation: &CancellationToken,
         visitor: &mut dyn FnMut(&[BatchCandidateMatch]) -> StoreResult<bool>,
     ) -> StoreResult<CandidatePageVisit> {
+        self.lazy_candidate_matches_with_stage(
+            direction,
+            requests,
+            scope,
+            maximum_page_rows,
+            resolution_session,
+            exclusions,
+            true,
+            cancellation,
+            visitor,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lazy_candidate_matches_with_stage(
+        &self,
+        direction: CandidateDirection,
+        requests: &[BatchCandidateRequest],
+        scope: Option<&[SelectedResolutionMountOrdinal]>,
+        maximum_page_rows: usize,
+        resolution_session: Option<&ResolutionSession>,
+        exclusions: Option<&mut ReverseCandidateGapExclusionPlan>,
+        include_stage: bool,
+        cancellation: &CancellationToken,
+        visitor: &mut dyn FnMut(&[BatchCandidateMatch]) -> StoreResult<bool>,
+    ) -> StoreResult<CandidatePageVisit> {
         assert!((1..=MAX_SOURCE_ROWS_PER_BATCH).contains(&maximum_page_rows));
         // An exclusion plan subtracts reasons from the completion and never
         // changes which candidates match, which is what the interior does too:
@@ -4229,6 +4302,9 @@ JOIN temp.selected_resolution_stage_recipes recipe
             if stopped {
                 return Ok(CandidatePageVisit::Stopped);
             }
+        }
+        if !include_stage {
+            return Ok(CandidatePageVisit::Exhausted);
         }
         let mut forward = |page: &[BatchCandidateMatch]| {
             for row in page {
@@ -4551,7 +4627,7 @@ JOIN temp.selected_resolution_stage_recipes recipe
                 {
                     break 'requests;
                 }
-                let offered_endpoint = decode_selected_endpoint(&context, row.node, &row.endpoint);
+                let offered_endpoint = decode_selected_endpoint(&context, row.node, &row.endpoint)?;
                 if !request.admits_candidate(&offered_endpoint) {
                     continue;
                 }
@@ -4728,37 +4804,84 @@ JOIN temp.selected_resolution_stage_recipes recipe
         HashMap<i64, ResolutionCompletion>,
         bool,
     )> {
-        let keys = json_array(keys.iter().copied());
+        use super::resolution_operation::{PointReadKey, PointReadRows, read_through_point_share};
+        use super::resolution_stage::StageFamily;
+        let sql = reference_gap_completions_sql();
+        let key_array = json_array(keys.iter().copied());
+        // A cancelled read still reports the gaps it reached.
+        let mut reached = Vec::new();
+        let mut read = || -> StoreResult<Option<Vec<(i64, i64, i64)>>> {
+            reached.clear();
+            let read = self.read_statement(cancellation, |conn| {
+                let mut statement = conn.prepare_cached(&sql)?;
+                let mut rows = statement.query(rusqlite::named_params! {
+                    ":blob":mount.blob_id(), ":host":mount.ordinal().get(), ":keys":key_array,
+                    ":mount_base":super::resolution_stage::codec::encode_semantic(SemanticId::local(mount.ordinal().get(),0)),
+                    ":qualified_origin":super::resolution_prepare::resolution_rows::gap_origin_code(crate::analyzer::resolution::LoweringGapOrigin::QualifiedReference),
+                    ":local_base":super::resolution_stage::codec::encode_semantic(SemanticId::local(0,0)),
+                })?;
+                while let Some(row) = rows.next()? {
+                    reached.push((row.get(0)?, row.get(1)?, row.get(2)?));
+                    if cancellation.is_cancelled() {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some(()))
+            })?;
+            Ok(read.map(|()| std::mem::take(&mut reached)))
+        };
+        // The statement also consults what this operation staged: a closed
+        // reason or a staged qualified route removes a gap. With neither,
+        // its answer follows from the selection and the blob alone.
+        let share = match self.point_reads {
+            Some(share)
+                if self
+                    .selection
+                    .stage_family_is_globally_empty(StageFamily::ClosedReasons)?
+                    && self
+                        .selection
+                        .stage_family_is_globally_empty(StageFamily::QualifiedRoutes)? =>
+            {
+                Some(share)
+            }
+            _ => None,
+        };
+        let rows = match share {
+            Some(share) => read_through_point_share(
+                share,
+                PointReadKey::reference_gaps(
+                    self.selection.routing_digest(),
+                    mount.ordinal(),
+                    mount.blob_id(),
+                    mount.blob_oid(),
+                    keys.to_vec(),
+                ),
+                &sql,
+                self.memo_connection_tag(),
+                &mut || Ok(read()?.map(PointReadRows::reference_gaps)),
+            )?
+            .map(PointReadRows::into_reference_gaps),
+            None => read()?,
+        };
+        let cancelled = rows.is_none();
         let mut fragment = ResolutionCompletion::Complete;
         let mut local = HashMap::<i64, ResolutionCompletion>::default();
-        let read = self.read_statement(cancellation, |conn| {
-            let sql = reference_gap_completions_sql();
-            let mut statement = conn.prepare_cached(&sql)?;
-            let mut rows = statement.query(rusqlite::named_params! {
-                ":blob":mount.blob_id(), ":host":mount.ordinal().get(), ":keys":keys,
-                ":mount_base":super::resolution_stage::codec::encode_semantic(SemanticId::local(mount.ordinal().get(),0)),
-                ":qualified_origin":super::resolution_prepare::resolution_rows::gap_origin_code(crate::analyzer::resolution::LoweringGapOrigin::QualifiedReference),
-                ":local_base":super::resolution_stage::codec::encode_semantic(SemanticId::local(0,0)),
-            })?;
-            while let Some(row) = rows.next()? {
-                let completion = ResolutionCompletion::incomplete([
-                    ResolutionIncompleteReason::UnsupportedSemantic(super::resolution_stage::codec::decode_semantic(row.get(2)?)),
-                ]);
-                if row.get::<_, i64>(0)? == 0 {
-                    fragment = fragment.combine(&completion);
-                } else {
-                    let previous = local
-                        .entry(row.get(1)?)
-                        .or_insert(ResolutionCompletion::Complete);
-                    *previous = previous.combine(&completion);
-                }
-                if cancellation.is_cancelled() {
-                    return Ok(None);
-                }
+        for (covers, subject, reason) in rows.unwrap_or(reached) {
+            let completion = ResolutionCompletion::incomplete([
+                ResolutionIncompleteReason::UnsupportedSemantic(
+                    super::resolution_stage::codec::decode_semantic(reason),
+                ),
+            ]);
+            if covers == 0 {
+                fragment = fragment.combine(&completion);
+            } else {
+                let previous = local
+                    .entry(subject)
+                    .or_insert(ResolutionCompletion::Complete);
+                *previous = previous.combine(&completion);
             }
-            Ok(Some(()))
-        })?;
-        Ok((fragment, local, read.is_none()))
+        }
+        Ok((fragment, local, cancelled))
     }
 
     /// Every reference-seed read of this source passes through here: both seam
@@ -4842,9 +4965,7 @@ JOIN temp.selected_resolution_stage_recipes recipe
                 return Ok(ReferenceSeedReadOutcome::cancelled(evidence));
             }
             let keys = members.iter().map(|(_, key)| *key).collect::<Vec<_>>();
-            let Some(sites) =
-                self.read_reference_site_rows(mount.blob_id(), &keys, cancellation)?
-            else {
+            let Some(sites) = self.read_reference_site_rows(mount, &keys, cancellation)? else {
                 return Ok(ReferenceSeedReadOutcome::cancelled(evidence));
             };
             let reference_keys = keys
@@ -4876,7 +4997,7 @@ JOIN temp.selected_resolution_stage_recipes recipe
                     ordinal.get(),
                     u32::try_from(key).expect("local reference key"),
                 );
-                let mut metadata = site.metadata(ordinal);
+                let mut metadata = site.metadata(ordinal)?;
                 let mut completion = completion;
                 if let Some(staged) = &result[position] {
                     if staged.node() != node || staged.fragment() != mount.fragment_id() {
@@ -4994,17 +5115,36 @@ JOIN temp.selected_resolution_stage_recipes recipe
 
     fn read_reference_site_rows(
         &self,
-        blob_id: i64,
+        mount: &SelectedResolutionMountRecord,
         keys: &[i64],
         cancellation: &CancellationToken,
     ) -> StoreResult<Option<HashMap<i64, RawSiteRow>>> {
-        let key_array = json_array(keys.iter().copied());
-        self.read_site_rows_with_sql(
+        use super::resolution_operation::{PointReadKey, PointReadRows, read_through_point_share};
+        let read = || {
+            let key_array = json_array(keys.iter().copied());
+            self.read_site_rows_with_sql(
+                REFERENCE_SITES_BY_KEY_SQL,
+                mount.blob_id(),
+                &key_array,
+                cancellation,
+            )
+        };
+        let Some(share) = self.point_reads else {
+            return read();
+        };
+        Ok(read_through_point_share(
+            share,
+            PointReadKey::reference_sites(
+                self.selection.routing_digest(),
+                mount.blob_id(),
+                mount.blob_oid(),
+                keys.to_vec(),
+            ),
             REFERENCE_SITES_BY_KEY_SQL,
-            blob_id,
-            &key_array,
-            cancellation,
-        )
+            self.memo_connection_tag(),
+            &mut || Ok(read()?.map(PointReadRows::reference_sites)),
+        )?
+        .map(PointReadRows::into_reference_sites))
     }
 
     /// One blob's site rows, by key, in one statement for the whole call.
@@ -5612,10 +5752,35 @@ JOIN temp.selected_resolution_stage_recipes recipe
         self.lazy_candidate_completion(direction, requests, None, None, cancellation)
     }
 
+    /// Match forward candidates from persisted base fragments only, excluding
+    /// staged rows in `temp.selected_resolution_stage_paths`.
+    pub(super) fn match_persisted_forward_candidates(
+        &self,
+        requests: &[BatchCandidateRequest],
+        cancellation: &CancellationToken,
+    ) -> StoreResult<BatchCandidateOutcome> {
+        self.materialize_candidate_matches_with_stage(
+            CandidateDirection::Forward,
+            requests,
+            false,
+            cancellation,
+        )
+    }
+
     fn materialize_candidate_matches(
         &self,
         direction: CandidateDirection,
         requests: &[BatchCandidateRequest],
+        cancellation: &CancellationToken,
+    ) -> StoreResult<BatchCandidateOutcome> {
+        self.materialize_candidate_matches_with_stage(direction, requests, true, cancellation)
+    }
+
+    fn materialize_candidate_matches_with_stage(
+        &self,
+        direction: CandidateDirection,
+        requests: &[BatchCandidateRequest],
+        include_stage: bool,
         cancellation: &CancellationToken,
     ) -> StoreResult<BatchCandidateOutcome> {
         let (mut completion, initially_cancelled) =
@@ -5624,13 +5789,14 @@ JOIN temp.selected_resolution_stage_recipes recipe
         let visit = if initially_cancelled {
             CandidatePageVisit::Cancelled
         } else {
-            self.lazy_candidate_matches(
+            self.lazy_candidate_matches_with_stage(
                 direction,
                 requests,
                 None,
                 MAX_SOURCE_ROWS_PER_BATCH,
                 None,
                 None,
+                include_stage,
                 cancellation,
                 &mut |page| {
                     matches.extend_from_slice(page);
@@ -5940,6 +6106,25 @@ pub(crate) struct RawReferenceLocalPathEvidence {
     reaches_package_root_scope: bool,
 }
 
+impl RawReferenceLocalPathEvidence {
+    /// The heap these rows own, for a retaining memo's weigher.
+    pub(crate) fn charge_retained(&self, heap: &mut super::cache_budget::RetainedHeap) {
+        heap.vec(&self.local_definitions);
+        heap.vec(&self.definition_endpoints);
+        heap.vec(&self.prefix_local_definitions);
+        heap.vec(&self.prefix_scope_spellings);
+        heap.add(
+            self.prefix_scope_spellings
+                .iter()
+                .map(|(_, spelling)| heap.allocation_bytes(spelling.capacity()))
+                .sum(),
+        );
+        heap.vec(&self.scope_endpoints);
+        heap.vec(&self.lexical_scopes);
+        heap.vec(&self.binding_candidates);
+    }
+}
+
 pub(crate) type ReferenceLocalPathReadMemo = ExactReadMemo<
     (SelectedResolutionMountOrdinal, i64, git2::Oid, i64),
     Option<RawReferenceLocalPathEvidence>,
@@ -5968,7 +6153,7 @@ fn read_reference_local_path_rows(
             return Ok(None);
         }
         let site = RawSiteRow::from_row(row)?;
-        let site_metadata = site.metadata(ordinal).ok_or_else(|| {
+        let site_metadata = site.metadata(ordinal)?.ok_or_else(|| {
             StoreError::corrupt(format!(
                 "selected reference site has no metadata: blob={blob_id}, site={}",
                 site.site
@@ -6096,10 +6281,36 @@ fn read_reference_local_path_evidence(
     let raw = if let Some(raw) = cached {
         raw
     } else {
-        let raw = read_reference_local_path_rows(statement, ordinal, blob_id, site, cancellation)?;
-        if cancellation.is_cancelled() {
+        let mut read = || -> StoreResult<Option<Option<RawReferenceLocalPathEvidence>>> {
+            let raw =
+                read_reference_local_path_rows(statement, ordinal, blob_id, site, cancellation)?;
+            Ok((!cancellation.is_cancelled()).then_some(raw))
+        };
+        let raw = match source.point_reads {
+            Some(share) => {
+                use super::resolution_operation::{
+                    PointReadKey, PointReadRows, read_through_point_share,
+                };
+                read_through_point_share(
+                    share,
+                    PointReadKey::reference_evidence(
+                        source.selection.routing_digest(),
+                        key.0,
+                        key.1,
+                        key.2,
+                        key.3,
+                    ),
+                    REFERENCE_LOCAL_PATH_EVIDENCE_SQL,
+                    source.memo_connection_tag(),
+                    &mut || Ok(read()?.map(PointReadRows::reference_evidence)),
+                )?
+                .map(PointReadRows::into_reference_evidence)
+            }
+            None => read()?,
+        };
+        let Some(raw) = raw else {
             return Ok(None);
-        }
+        };
         source
             .reference_local_path_read_memo
             .borrow_mut()
@@ -6418,9 +6629,7 @@ impl BatchResolutionFragmentSource for SelectedResolutionLexicalSource<'_, '_> {
             .selection
             .authority_request_memo()
             .borrow()
-            .proof_digests
-            .get(&key)
-            .copied()
+            .proof_digest(&key)
         {
             return Ok(Some(digest));
         }
@@ -6438,8 +6647,7 @@ impl BatchResolutionFragmentSource for SelectedResolutionLexicalSource<'_, '_> {
             self.selection
                 .authority_request_memo()
                 .borrow_mut()
-                .proof_digests
-                .insert_bounded(key, digest);
+                .insert_proof_digest(key, digest);
         }
         Ok(digest)
     }
@@ -6453,9 +6661,7 @@ impl BatchResolutionFragmentSource for SelectedResolutionLexicalSource<'_, '_> {
             .selection
             .authority_request_memo()
             .borrow()
-            .canonical_digests
-            .get(&key)
-            .copied()
+            .canonical_digest(&key)
         {
             return Ok(Some(digest));
         }
@@ -6464,8 +6670,7 @@ impl BatchResolutionFragmentSource for SelectedResolutionLexicalSource<'_, '_> {
             self.selection
                 .authority_request_memo()
                 .borrow_mut()
-                .canonical_digests
-                .insert(key, digest);
+                .insert_canonical_digest(key, digest);
         }
         Ok(digest)
     }
@@ -7358,7 +7563,7 @@ impl BatchResolutionFragmentSource for SelectedResolutionLexicalSource<'_, '_> {
                     *end_node,
                     body,
                     *activation,
-                ));
+                )?);
             }
         }
         // A persisted path carries the reasons of the gaps it passes; one the
@@ -8003,7 +8208,7 @@ mod site_row_memo_tests {
 
 /// One `resolution_sites` row as it comes off the statement.
 #[derive(Clone, Copy, Debug)]
-struct RawSiteRow {
+pub(crate) struct RawSiteRow {
     site: i64,
     role: i64,
     namespace: i64,
@@ -8063,18 +8268,20 @@ impl RawSiteRow {
     fn metadata(
         &self,
         ordinal: SelectedResolutionMountOrdinal,
-    ) -> Option<FactReferenceSiteMetadata> {
+    ) -> StoreResult<Option<FactReferenceSiteMetadata>> {
         use super::resolution_prepare::resolution_rows::{from_code, namespace_from_code};
         use brokk_bifrost_core::analyzer::resolution_facts::{
             ALL_RESOLUTION_CALLABLE_RECEIVER_ORIGINS, ALL_RESOLUTION_SITE_KINDS,
         };
 
-        let kind = self.site_kind?;
-        Some(
+        let Some(kind) = self.site_kind else {
+            return Ok(None);
+        };
+        Ok(Some(
             FactReferenceSiteMetadata::new(
                 ResolutionSiteId::new(u32::try_from(self.site).expect("source site")),
-                namespace_from_code(self.namespace),
-                from_code(ALL_RESOLUTION_SITE_KINDS, kind, "site kind"),
+                namespace_from_code(self.namespace)?,
+                from_code(ALL_RESOLUTION_SITE_KINDS, kind, "site kind")?,
                 usize::try_from(self.start_byte.expect("reference start"))
                     .expect("reference start"),
                 usize::try_from(self.end_byte.expect("reference end")).expect("reference end"),
@@ -8089,17 +8296,23 @@ impl RawSiteRow {
                         ))
                     }
                 }),
-                self.receiver_origin.map(|origin| {
-                    from_code(
-                        ALL_RESOLUTION_CALLABLE_RECEIVER_ORIGINS,
-                        origin,
-                        "receiver origin",
-                    )
-                }),
+                self.receiver_origin
+                    .map(|origin| {
+                        from_code(
+                            ALL_RESOLUTION_CALLABLE_RECEIVER_ORIGINS,
+                            origin,
+                            "receiver origin",
+                        )
+                    })
+                    .transpose()?,
             )
-            .with_go_spelling_namespace(self.go_spelling_namespace.map(namespace_from_code))
+            .with_go_spelling_namespace(
+                self.go_spelling_namespace
+                    .map(namespace_from_code)
+                    .transpose()?,
+            )
             .with_go_package_qualifier(self.go_package_qualifier),
-        )
+        ))
     }
 }
 
@@ -10573,7 +10786,8 @@ mod root_prefix_tests {
                         &context,
                         row.get(3).unwrap(),
                         &parse_endpoint_cells(&cells),
-                    );
+                    )
+                    .unwrap();
                     if ordinal < batch.len() {
                         assert!(
                             batch[ordinal].admits_candidate(&decoded),
@@ -11038,5 +11252,218 @@ impl CandidatePathReadMemo {
     pub(crate) fn counts_for_test(&self) -> (usize, usize, usize, usize) {
         let (fills, refusals) = self.rows.bounded_counts();
         (self.statements, fills, refusals, self.rows.weighed_bytes())
+    }
+}
+
+#[cfg(test)]
+mod occurrence_arena_synthetic_reference_tests {
+    use super::ORDINARY_SYNTHETIC_REFERENCE_SITES_SQL;
+    use crate::analyzer::store::AnalyzerStore;
+    use crate::analyzer::store::source_facts::{
+        SOURCE_OCCURRENCE_ARENA_SPANS_JSON_SQL, load_occurrence_arena_byte_spans,
+        lookup_occurrence_byte_span,
+    };
+    use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+    use rusqlite::params;
+
+    #[test]
+    fn ordinary_synthetic_reference_sites_seek_and_match_legacy_arena_join() {
+        let store = AnalyzerStore::open_ephemeral().expect("open store");
+        let conn = store.conn.lock().expect("store mutex");
+        let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")
+            .expect("disable fk for focused fixture");
+
+        // Blob 1: 3 sites (2 synthetic role=0 site_kind IS NULL, 1 non-synthetic).
+        conn.execute(
+            "INSERT INTO source_occurrence_arenas(blob_id, spans) VALUES(1, jsonb(?1))",
+            ["[[10,20,1,1,0],[30,45,2,2,0],[50,60,3,3,0]]"],
+        )
+        .unwrap();
+        for (site, site_kind, occ, owner) in [
+            (100i64, None::<i64>, 2i64, Some(7i64)),
+            (101, None, 0, None),
+            (102, Some(1), 1, None),
+        ] {
+            let (sb, eb, unq) = if site_kind.is_some() {
+                (Some(0i64), Some(1i64), Some(0i64))
+            } else {
+                (None, None, None)
+            };
+            conn.execute(
+                "INSERT INTO resolution_sites(blob_id, site, role, namespace, site_kind, start_byte, end_byte, unqualified, owner)
+                 VALUES(1, ?1, 0, 1, ?2, ?3, ?4, ?5, ?6)",
+                params![site, site_kind, sb, eb, unq, owner],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO resolution_rust_reference_contexts(blob_id, semantic_key, source_site, source_occurrence, module_context, module_declaration, cfg_condition)
+                 VALUES(1, ?1, ?1, ?2, 0, NULL, jsonb('[]'))",
+                params![site, occ],
+            )
+            .unwrap();
+        }
+        // Blob 2: multi-blob isolation decoy.
+        conn.execute(
+            "INSERT INTO source_occurrence_arenas(blob_id, spans) VALUES(2, jsonb(?1))",
+            ["[[900,999,9,9,0]]"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO resolution_sites(blob_id, site, role, namespace, site_kind, start_byte, end_byte, unqualified, owner)
+             VALUES(2, 100, 0, 1, NULL, NULL, NULL, NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO resolution_rust_reference_contexts(blob_id, semantic_key, source_site, source_occurrence, module_context, module_declaration, cfg_condition)
+             VALUES(2, 100, 100, 0, 0, NULL, jsonb('[]'))",
+            [],
+        )
+        .unwrap();
+        // Blob 3: missing source_occurrence_arenas row (inner join returns empty).
+        conn.execute(
+            "INSERT INTO resolution_sites(blob_id, site, role, namespace, site_kind, start_byte, end_byte, unqualified, owner)
+             VALUES(3, 100, 0, 1, NULL, NULL, NULL, NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO resolution_rust_reference_contexts(blob_id, semantic_key, source_site, source_occurrence, module_context, module_declaration, cfg_condition)
+             VALUES(3, 100, 100, 0, 0, NULL, jsonb('[]'))",
+            [],
+        )
+        .unwrap();
+        // Blob 4: out-of-range source_occurrence (must fail cleanly).
+        conn.execute(
+            "INSERT INTO source_occurrence_arenas(blob_id, spans) VALUES(4, jsonb('[[1,2,1,1,0]]'))",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO resolution_sites(blob_id, site, role, namespace, site_kind, start_byte, end_byte, unqualified, owner)
+             VALUES(4, 100, 0, 1, NULL, NULL, NULL, NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO resolution_rust_reference_contexts(blob_id, semantic_key, source_site, source_occurrence, module_context, module_declaration, cfg_condition)
+             VALUES(4, 100, 100, 5, 0, NULL, jsonb('[]'))",
+            [],
+        )
+        .unwrap();
+
+        let query_new = |blob_id: i64, sites_json: &str| {
+            let mut stmt = conn
+                .prepare_cached(ORDINARY_SYNTHETIC_REFERENCE_SITES_SQL)
+                .unwrap();
+            let raw = stmt
+                .query_map(params![blob_id, sites_json], |row| {
+                    Ok((
+                        row.get::<_, u32>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            if raw.is_empty() {
+                return Ok(Vec::new());
+            }
+            let Some(spans) = load_occurrence_arena_byte_spans(&conn, blob_id)? else {
+                return Ok(Vec::new());
+            };
+            raw.into_iter()
+                .map(|(site, ns, occ, owner)| {
+                    let (start, end) = lookup_occurrence_byte_span(&spans, occ, "synthetic")?;
+                    Ok((site, ns, start, end, owner))
+                })
+                .collect::<crate::analyzer::store::Result<Vec<_>>>()
+        };
+
+        let legacy_sql = "SELECT s.site, s.namespace, json_extract(a.spans,'$['||c.source_occurrence||'][0]'), json_extract(a.spans,'$['||c.source_occurrence||'][1]'), s.owner \
+                          FROM resolution_sites s JOIN resolution_rust_reference_contexts c ON c.blob_id=s.blob_id AND c.semantic_key=s.site \
+                          JOIN source_occurrence_arenas a ON a.blob_id=s.blob_id \
+                          WHERE s.blob_id=?1 AND s.site IN (SELECT value FROM json_each(?2)) AND s.role=0 AND s.site_kind IS NULL";
+        let legacy: Vec<(u32, i64, usize, usize, Option<i64>)> = conn
+            .prepare(legacy_sql)
+            .unwrap()
+            .query_map(params![1i64, "[100,101,102]"], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(query_new(1, "[100,101,102]").unwrap(), legacy);
+        assert_eq!(query_new(1, "[]").unwrap(), Vec::new());
+        assert_eq!(
+            query_new(2, "[100]").unwrap(),
+            vec![(100, 1, 900, 999, None)]
+        );
+        assert_eq!(query_new(3, "[100]").unwrap(), Vec::new());
+        assert!(query_new(4, "[100]").is_err());
+
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            let sites_plan: Vec<String> = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {ORDINARY_SYNTHETIC_REFERENCE_SITES_SQL}"
+                ))
+                .unwrap()
+                .query_map(params![1i64, "[100,101]"], |row| row.get(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                sites_plan
+                    .iter()
+                    .any(|step| step.contains("SEARCH s USING PRIMARY KEY")),
+                "{state:?}: {sites_plan:#?}"
+            );
+            assert!(
+                sites_plan
+                    .iter()
+                    .any(|step| step.contains("SEARCH c USING PRIMARY KEY")),
+                "{state:?}: {sites_plan:#?}"
+            );
+            assert!(
+                sites_plan.iter().all(|step| {
+                    !step.contains("AUTOMATIC")
+                        && !step.contains("source_occurrence_arenas")
+                        && !step.contains("SCAN s")
+                        && !step.contains("SCAN c")
+                }),
+                "{state:?}: {sites_plan:#?}"
+            );
+
+            let arena_plan: Vec<String> = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN {SOURCE_OCCURRENCE_ARENA_SPANS_JSON_SQL}"
+                ))
+                .unwrap()
+                .query_map([1i64], |row| row.get(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                arena_plan.iter().any(|step| step
+                    .contains("SEARCH source_occurrence_arenas USING PRIMARY KEY (blob_id=?)")),
+                "{state:?}: {arena_plan:#?}"
+            );
+            assert!(
+                arena_plan
+                    .iter()
+                    .all(|step| !step.contains("SCAN") && !step.contains("json_each")),
+                "{state:?}: {arena_plan:#?}"
+            );
+        }
     }
 }

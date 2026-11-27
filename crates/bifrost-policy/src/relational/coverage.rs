@@ -26,8 +26,14 @@
 //! them stopped against a budget, and the query envelope alone would read that
 //! run as exhaustive.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath;
+use brokk_bifrost_rql::structural::CodeQueryCompletion;
 use brokk_bifrost_rql::structural::search::{
-    CodeQueryRowCoverage, CodeQueryRowCoverageExtent, DetailedCodeQueryDomain, UnitRowItem,
+    CodeQueryDiagnostic, CodeQueryDiagnosticImpact, CodeQueryRowCoverage,
+    CodeQueryRowCoverageExtent, DetailedCodeQueryDomain, UnitRowEvidence, UnitRowItem,
 };
 
 use crate::definition::{PolicyAssertId, RowBindingName, RowGroupName};
@@ -147,6 +153,147 @@ pub struct RelationalInput<'a> {
     pub binding: &'a RowBindingName,
     pub rows: &'a [UnitRowItem],
     pub coverage: RelationCoverage,
+}
+
+/// Canonical file evidence for a file-local witness.
+pub(crate) struct FilePartitionedInput<'a> {
+    /// Coverage is partitioned only for strictly value-local inputs. Presence
+    /// assertions continue to use global coverage for absence obligations.
+    pub coverage: Option<FilePartitionedCoverage>,
+    pub evidence: &'a [UnitRowEvidence],
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct FilePartitionedCoverage {
+    global: RelationCoverage,
+    by_file: BTreeMap<Arc<str>, RelationCoverage>,
+}
+
+impl FilePartitionedCoverage {
+    pub(crate) fn from_query(
+        rows: &[UnitRowItem],
+        evidence: &[UnitRowEvidence],
+        completion: &CodeQueryCompletion,
+        truncated: bool,
+        diagnostics: &[CodeQueryDiagnostic],
+    ) -> Self {
+        let mut result = Self {
+            global: RelationCoverage::exhaustive(),
+            by_file: BTreeMap::new(),
+        };
+        let mut attributed_codes = BTreeSet::new();
+        for diagnostic in diagnostics {
+            match diagnostic.impact {
+                CodeQueryDiagnosticImpact::DeclaredNonExhaustive => {
+                    result.restrict(None, RelationCoverage::proven_subset());
+                    continue;
+                }
+                CodeQueryDiagnosticImpact::Incomplete => {}
+                _ => continue,
+            }
+            let file = diagnostic
+                .withheld_rows_path
+                .as_deref()
+                .and_then(|path| WorkspaceRelativePath::new(path).ok());
+            if file.is_some() {
+                attributed_codes.insert(diagnostic.code);
+            }
+            result.restrict(
+                file.as_ref().map(|path| Arc::from(path.as_str())),
+                RelationCoverage::incomplete(vec![crate::evaluator::incomplete_reason_for_code(
+                    &diagnostic.code,
+                )]),
+            );
+        }
+        match completion {
+            CodeQueryCompletion::Complete => {}
+            CodeQueryCompletion::Incomplete { codes }
+                if !codes.is_empty()
+                    && codes.iter().all(|code| attributed_codes.contains(code)) => {}
+            CodeQueryCompletion::ProvenSubset { .. } => {
+                result.restrict(None, RelationCoverage::proven_subset());
+            }
+            _ => result.restrict(
+                None,
+                RelationCoverage::incomplete(crate::evaluator::incomplete_reasons(completion)),
+            ),
+        }
+        if truncated {
+            result.restrict(None, RelationCoverage::row_budget());
+        }
+        if rows.len() != evidence.len() || evidence.iter().any(|row| row.nonportable_native_path) {
+            result.restrict(
+                None,
+                RelationCoverage::incomplete(vec![PolicyIncompleteReason::CapabilityIncomplete]),
+            );
+        }
+        for (index, row) in rows.iter().enumerate() {
+            if let Some(coverage) = &row.coverage {
+                result.restrict(
+                    evidence
+                        .get(index)
+                        .and_then(|evidence| row_file(row, evidence)),
+                    RelationCoverage::of_row(row.domain, coverage),
+                );
+            }
+        }
+        result
+    }
+
+    pub(super) fn restrict(&mut self, file: Option<Arc<str>>, coverage: RelationCoverage) {
+        if let Some(file) = file {
+            self.by_file
+                .entry(file)
+                .and_modify(|entry| *entry = entry.clone().meet(coverage.clone()))
+                .or_insert(coverage);
+        } else {
+            self.global = self.global.clone().meet(coverage);
+        }
+    }
+
+    pub(super) fn meet(mut self, other: &Self) -> Self {
+        self.restrict(None, other.global.clone());
+        for (file, coverage) in &other.by_file {
+            self.restrict(Some(file.clone()), coverage.clone());
+        }
+        self
+    }
+
+    pub(super) fn effective_for_file(&self, file: Option<&str>) -> RelationCoverage {
+        match file {
+            Some(file) => self.by_file.get(file).map_or_else(
+                || self.global.clone(),
+                |coverage| self.global.clone().meet(coverage.clone()),
+            ),
+            // A tuple without a proved file could be affected by any gap.
+            None => self
+                .by_file
+                .values()
+                .cloned()
+                .fold(self.global.clone(), RelationCoverage::meet),
+        }
+    }
+
+    pub(super) fn file_is_exhaustive(&self, file: Option<&str>) -> bool {
+        self.global.is_exhaustive()
+            && match file {
+                Some(file) => self
+                    .by_file
+                    .get(file)
+                    .is_none_or(RelationCoverage::is_exhaustive),
+                None => self.by_file.values().all(RelationCoverage::is_exhaustive),
+            }
+    }
+}
+
+/// The row and its finding anchor must name the same portable native file.
+pub(super) fn row_file(row: &UnitRowItem, evidence: &UnitRowEvidence) -> Option<Arc<str>> {
+    if evidence.nonportable_native_path || row.path != evidence.rel_path {
+        return None;
+    }
+    WorkspaceRelativePath::new(row.path.as_ref())
+        .ok()
+        .map(|path| Arc::from(path.as_str()))
 }
 
 /// What a relation's row set proves about the rows it does not contain, and

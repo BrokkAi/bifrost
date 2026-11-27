@@ -1,5 +1,8 @@
+#[path = "../../../test-support/ignore_home.rs"]
+mod ignore_home;
+
 use brokk_bifrost_analysis::{DependencyPackEcosystem, analyzer::ProjectFile};
-use brokk_bifrost_mcp::searchtools_service::SearchToolsService;
+use brokk_bifrost_mcp::searchtools_service::{SearchToolsService, SearchToolsServiceErrorCode};
 use brokk_bifrost_test_macros::hardwon;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -7,9 +10,15 @@ use std::collections::BTreeSet;
 fn wait_for_activation(service: &SearchToolsService) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
-        let status = service
-            .call_tool_value("get_active_workspace", json!({}))
-            .unwrap();
+        let status = match service.call_tool_value("get_active_workspace", json!({})) {
+            Ok(status) => status,
+            Err(error) if error.code == SearchToolsServiceErrorCode::WorkspaceUnavailable => {
+                assert!(std::time::Instant::now() < deadline, "{error}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            Err(error) => panic!("{error}"),
+        };
         if status["semantic_packs_ready"] == true {
             break;
         }
@@ -43,6 +52,7 @@ fn assert_calls(answer: &Value) {
 #[test]
 #[hardwon("#9840: a warm MCP update dropped published dependency evidence")]
 fn unrelated_edit_carries_cargo_evidence_until_manifest_changes() {
+    let _ignore_home = ignore_home::IsolatedIgnoreHome::new();
     // This integration test owns its process environment.
     unsafe { std::env::set_var("BIFROST_OPEN_PACKS_DISABLE", "1") };
     let temp = tempfile::tempdir().expect("workspace");
@@ -104,6 +114,7 @@ fn unrelated_edit_carries_cargo_evidence_until_manifest_changes() {
 #[test]
 #[hardwon("#9840: a second edit forgot an ecosystem still awaiting refresh")]
 fn consecutive_manifest_edits_keep_cargo_stale_until_publication() {
+    let _ignore_home = ignore_home::IsolatedIgnoreHome::new();
     unsafe { std::env::set_var("BIFROST_OPEN_PACKS_DISABLE", "1") };
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
@@ -150,6 +161,7 @@ fn consecutive_manifest_edits_keep_cargo_stale_until_publication() {
 #[test]
 #[hardwon("#9840: failed first discovery was never retried after a manifest fix")]
 fn failed_first_discovery_retries_after_manifest_fix() {
+    let _ignore_home = ignore_home::IsolatedIgnoreHome::new();
     unsafe { std::env::set_var("BIFROST_OPEN_PACKS_DISABLE", "1") };
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();

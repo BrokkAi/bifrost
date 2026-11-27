@@ -38,6 +38,28 @@ limits before publishing the artifact as immutable. A partially understood
 construct retains its facts and records a scoped gap; missing edges remain
 explicit.
 
+Source selection uses exact structural identities attested by the producer.
+A canonical operation can carry its identity in the point's source mapping;
+additional syntax sites can name that same physical point through relational
+source/evidence/point rows. These associations preserve the original point
+anchor and control-flow graph. One shared lookup reads both forms, deduplicates
+the same physical point and retains distinct executions as ambiguity. Missing
+or incomplete inventories never certify a unique selection.
+
+An operation's execution point differs from the point where a value is
+observed. A call's actual arguments and receiver are observed at invoke after
+point-local preparation and before call-edge transfer. This includes moves and
+copies that create fresh actuals at the invoke point. Results use the normal
+continuation after local effects; without a normal continuation there is no
+normal result observation. Argument count supplies no completion proof. Policy
+and flow-query consumers share these boundaries rather than inferring a phase
+from source-span coincidence.
+
+A policy source declared on a normal result begins after its producer completes.
+Uncertainty caused only by crossing that producer before its result exists does
+not qualify the new source. Uncertainty in source identification, downstream
+calls, storage, capabilities and budgets still qualifies the answer.
+
 Cleanup actions are represented by immutable procedure-local chains. A route
 refers to a segment by its inclusive head and exclusive ancestor stop, so
 routes can share prefixes without copying the actions they contain. A cleanup

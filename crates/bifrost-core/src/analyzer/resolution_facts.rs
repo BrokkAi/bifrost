@@ -2163,6 +2163,11 @@ labelled_enum! {
     /// Structured C# compilation-unit evidence of an unevaluated file program.
         FileProgramEvidence => "file_program_evidence",
         CompilationImportsUnenumerated => "compilation_imports_unenumerated",
+        UnsupportedLiteralReceiver => "unsupported_literal_receiver",
+        UnknownMacroMeaning => "unknown_macro_meaning",
+        UnsuffixedIntegerLiteral => "unsuffixed_integer_literal",
+        UnsuffixedFloatLiteral => "unsuffixed_float_literal",
+
     }
 }
 

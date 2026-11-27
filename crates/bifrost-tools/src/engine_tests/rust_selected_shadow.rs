@@ -261,7 +261,7 @@ mod tests {
                     kind: LookupKind::Derivation(kind),
                     question: LookupQuestion::Derivation(question),
                     ..
-                } if kind.0 == "derivation:rust_unit_inputs:v3" => question.subject,
+                } if kind.0 == "derivation:rust_unit_inputs:v4" => question.subject,
                 _ => None,
             })
             .collect::<std::collections::BTreeSet<_>>();
@@ -306,10 +306,14 @@ mod tests {
         )
         .unwrap();
         assert!(reopened.all_declarations().next().is_some());
-        assert_ne!(
+        let replayed = {
+            let _scope = AnalyzerQueryScope::new(&reopened);
             IAnalyzer::derivations(&reopened)
                 .unwrap()
-                .replay(&reopened, kind, &question),
+                .replay(&reopened, kind, &question)
+        };
+        assert_ne!(
+            replayed,
             brokk_bifrost_analysis::analyzer::derivation_host::ReplayResult::Identity(
                 brokk_bifrost_semantic::analyzer::semantic::derivation::OutputIdentity(digest)
             ),
@@ -700,7 +704,7 @@ mod tests {
                 "Cargo.toml",
                 "[package]\nname = \"rename_overlay\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
             )
-            .file("src/lib.rs", "pub fn target() {}\n")
+            .file("src/lib.rs", "pub fn target() {}\npub fn caller() {}\n")
             .build();
         let disk = RustAnalyzer::new(fixture.project_dyn());
         let file = fixture.file("src/lib.rs");
@@ -724,7 +728,7 @@ mod tests {
         let result = crate::symbol_rename::rename_symbol(
             &analyzer,
             request.as_ref(),
-            file,
+            file.clone(),
             RenameSelection::ByteOffset(source.find("target").expect("target declaration")),
             "renamed",
         )
@@ -738,6 +742,19 @@ mod tests {
             RustRenameSafetyOutcome::Safe,
             "hypothetical renamed bytes must validate against their live base, not themselves"
         );
+
+        assert!(overlay.set(file.abs_path(), format!("{source}pub fn added() {{}}\n"),));
+        let changed: Arc<dyn Project> = Arc::new(overlay.snapshot());
+        let analyzer = disk.clone_with_project(Arc::clone(&changed));
+        let refused = crate::symbol_rename::rename_symbol(
+            &analyzer,
+            changed.as_ref(),
+            file,
+            RenameSelection::ByteOffset(source.find("target").expect("target declaration")),
+            "renamed",
+        )
+        .expect_err("the initial inverse query cannot certify a changed Rust binding surface");
+        assert_eq!(refused.kind, "incomplete_analysis");
     }
 
     #[test]
@@ -1268,6 +1285,643 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn named_overlay_candidates(
+        editor: &RustAnalyzer,
+        target: &CodeUnit,
+        names: [&str; 2],
+    ) -> (Vec<String>, ResolutionCompletion) {
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+            SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+            SelectedRustBindingDefinitionOutcome,
+        };
+        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+
+        let cancellation = CancellationToken::default();
+        let snapshots = editor.inner.selected_workspace_snapshots();
+        let SelectedResolutionOverlayInputsOutcome::Ready {
+            masks,
+            content_mounts,
+        } = editor
+            .inner
+            .selected_rust_resolution_overlay_inputs(snapshots.as_ref(), &cancellation)
+            .unwrap()
+        else {
+            panic!("replacement must be admitted");
+        };
+        let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) = editor
+            .inner
+            .analyzer_store()
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    editor.inner.project(),
+                    editor.inner.workspace_id(),
+                    snapshots.as_ref(),
+                    &languages,
+                    &masks,
+                )
+                .with_content_mounts(content_mounts),
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("selected operation must open");
+        };
+        let SelectedRustBindingDefinitionOutcome::Found(target) = operation
+            .locate_rust_binding_definition(target, &cancellation)
+            .unwrap()
+        else {
+            panic!("selected declaration");
+        };
+        let (candidates, completion) = operation
+            .rust_row_binding_candidates(&target, &names.map(str::to_owned), &[], &cancellation)
+            .unwrap()
+            .expect("named reverse candidates");
+        (
+            candidates
+                .into_iter()
+                .map(|(_, locator)| locator.relative_path().to_owned())
+                .collect(),
+            completion,
+        )
+    }
+
+    #[test]
+    #[hardwon("#11173: rename spellings used to certify a newly added re-export")]
+    fn named_rust_overlay_does_not_certify_a_new_reexport() {
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='alias_overlay'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", "pub mod a;\nmod caller;\n")
+            .file("src/a.rs", "pub struct Foo;\n")
+            .file("src/caller.rs", "pub fn caller(_: crate::Alias) {}\n")
+            .build();
+        let disk = RustAnalyzer::new(fixture.project_dyn());
+        let target = disk
+            .declarations(&fixture.file("src/a.rs"))
+            .into_iter()
+            .find(|unit| unit.identifier() == "Foo")
+            .expect("placed Foo");
+        let overlay =
+            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
+        assert!(overlay.set(
+            fixture.file("src/lib.rs").abs_path(),
+            "pub mod a;\nmod caller;\npub use crate::a::Foo as Alias;\n".into()
+        ));
+        let editor = disk.clone_with_project(Arc::new(overlay.snapshot()));
+        let (_, completion) = named_overlay_candidates(&editor, &target, ["Foo", "Renamed"]);
+        assert!(
+            matches!(completion, ResolutionCompletion::Incomplete(_)),
+            "{completion:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon("#11173: symmetric spelling normalization accepted a swap")]
+    fn named_rust_overlay_does_not_certify_a_spelling_swap() {
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='swap_overlay'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                "pub mod a;\npub use crate::a::foo;\npub use crate::a::bar;\n",
+            )
+            .file("src/a.rs", "pub fn foo() {}\npub fn bar() {}\n")
+            .build();
+        let disk = RustAnalyzer::new(fixture.project_dyn());
+        let file = fixture.file("src/a.rs");
+        assert!(!disk.declarations(&file).is_empty());
+        let overlay =
+            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
+        assert!(overlay.set(file.abs_path(), "pub fn bar() {}\npub fn foo() {}\n".into()));
+        assert!(overlay.set(
+            fixture.file("src/lib.rs").abs_path(),
+            "pub mod a;\npub use crate::a::bar;\npub use crate::a::foo;\n".into()
+        ));
+        let editor = disk.clone_with_project(Arc::new(overlay.snapshot()));
+        let target = editor
+            .declarations(&file)
+            .into_iter()
+            .find(|unit| unit.identifier() == "bar")
+            .expect("placed bar");
+        let (_, completion) = named_overlay_candidates(&editor, &target, ["foo", "bar"]);
+        assert!(
+            matches!(completion, ResolutionCompletion::Incomplete(_)),
+            "{completion:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon("#11173: folding an explicit alias hid a new qualifier for an unchanged caller")]
+    fn named_rust_overlay_does_not_certify_a_changed_module_alias() {
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='module_alias_overlay'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                "pub mod a;\nmod caller;\npub use crate::a as Foo;\n",
+            )
+            .file("src/a.rs", "pub struct Foo;\n")
+            .file(
+                "src/caller.rs",
+                "pub fn caller(_: crate::Renamed::Foo) {}\n",
+            )
+            .build();
+        let disk = RustAnalyzer::new(fixture.project_dyn());
+        let target = disk
+            .declarations(&fixture.file("src/a.rs"))
+            .into_iter()
+            .find(|unit| unit.identifier() == "Foo")
+            .expect("placed Foo");
+        let overlay =
+            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
+        assert!(overlay.set(
+            fixture.file("src/lib.rs").abs_path(),
+            "pub mod a;\nmod caller;\npub use crate::a as Renamed;\n".into()
+        ));
+        let editor = disk.clone_with_project(Arc::new(overlay.snapshot()));
+        let (_, completion) = named_overlay_candidates(&editor, &target, ["Foo", "Renamed"]);
+        assert!(
+            matches!(completion, ResolutionCompletion::Incomplete(_)),
+            "{completion:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#11173: a spelling-only overlay retargeted an existing re-export to a different declaration"
+    )]
+    fn named_rust_overlay_keeps_retargeted_reexport_coverage_open() {
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='retargeted_reexport'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                "pub mod source;\nmod caller;\npub use crate::source::Foo as Alias;\n",
+            )
+            .file("src/source.rs", "pub struct Foo;\npub struct Renamed;\n")
+            .file("src/caller.rs", "pub fn caller(_: crate::Alias) {}\n")
+            .build();
+        let disk = RustAnalyzer::new(fixture.project_dyn());
+        let renamed = disk
+            .declarations(&fixture.file("src/source.rs"))
+            .into_iter()
+            .find(|unit| unit.identifier() == "Renamed")
+            .expect("placed Renamed");
+        let overlay =
+            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
+        assert!(overlay.set(
+            fixture.file("src/lib.rs").abs_path(),
+            "pub mod source;\nmod caller;\npub use crate::source::Renamed as Alias;\n".into(),
+        ));
+        let editor = disk.clone_with_project(Arc::new(overlay.snapshot()));
+        let (candidates, completion) =
+            named_overlay_candidates(&editor, &renamed, ["Foo", "Renamed"]);
+        assert!(
+            matches!(completion, ResolutionCompletion::Incomplete(_)),
+            "{completion:?}, {candidates:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#11173: a renamed declaration can shadow the glob destination of an unchanged alias"
+    )]
+    fn named_rust_overlay_keeps_glob_shadowed_alias_coverage_open() {
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='glob_shadowed_alias'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                "pub mod defaults;\npub mod api;\nmod caller;\n",
+            )
+            .file("src/defaults.rs", "pub fn new() {}\n")
+            .file(
+                "src/api.rs",
+                "pub use crate::defaults::*;\npub fn old() {}\n",
+            )
+            .file(
+                "src/caller.rs",
+                "use crate::api::new as alias;\npub fn f() { alias(); }\n",
+            )
+            .build();
+        let disk = RustAnalyzer::new(fixture.project_dyn());
+        let file = fixture.file("src/api.rs");
+        assert!(
+            disk.declarations(&file)
+                .iter()
+                .any(|unit| unit.identifier() == "old")
+        );
+        let overlay =
+            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
+        assert!(overlay.set(
+            file.abs_path(),
+            "pub use crate::defaults::*;\npub fn new() {}\n".into(),
+        ));
+        let editor = disk.clone_with_project(Arc::new(overlay.snapshot()));
+        let renamed = editor
+            .declarations(&file)
+            .into_iter()
+            .find(|unit| unit.identifier() == "new")
+            .expect("placed new");
+        let (candidates, completion) = named_overlay_candidates(&editor, &renamed, ["old", "new"]);
+        assert!(
+            matches!(completion, ResolutionCompletion::Incomplete(_)),
+            "{completion:?}, {candidates:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon("#11173: a rename can make a qualified call reach a new namespace")]
+    fn named_rust_overlay_nominates_calls_hidden_by_a_type_glob() {
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='namespace_rename'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", "pub mod types;\npub mod api;\nmod caller;\n")
+            .file(
+                "src/types.rs",
+                "#[allow(non_camel_case_types)]\npub type renamed = i32;\n",
+            )
+            .file("src/api.rs", "pub use crate::types::*;\npub fn foo() {}\n")
+            .file(
+                "src/caller.rs",
+                "pub fn call() { crate::api::renamed(); }\n",
+            )
+            .build();
+        let disk = RustAnalyzer::new(fixture.project_dyn());
+        let file = fixture.file("src/api.rs");
+        assert!(
+            disk.declarations(&file)
+                .iter()
+                .any(|unit| unit.identifier() == "foo")
+        );
+        let overlay =
+            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
+        assert!(overlay.set(
+            file.abs_path(),
+            "pub use crate::types::*;\npub fn renamed() {}\n".into(),
+        ));
+        let editor = disk.clone_with_project(Arc::new(overlay.snapshot()));
+        let renamed = editor
+            .declarations(&file)
+            .into_iter()
+            .find(|unit| unit.identifier() == "renamed")
+            .expect("placed renamed");
+        let (candidates, completion) =
+            named_overlay_candidates(&editor, &renamed, ["foo", "renamed"]);
+        assert_eq!(completion, ResolutionCompletion::Complete);
+        assert!(
+            candidates.iter().any(|path| path == "src/caller.rs"),
+            "{completion:?}, {candidates:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon("#11173: an unrelated edited module alias changed an unchanged caller's glob")]
+    fn named_rust_overlay_keeps_unrelated_module_alias_retarget_open() {
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='unrelated_module_alias'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                concat!(
+                    "pub mod defs;\npub mod facade;\nmod caller;\n",
+                    "pub mod ns {\n",
+                    "    pub mod old { pub fn x() -> u8 { 1 } }\n",
+                    "    pub mod new { pub use crate::facade::x; }\n",
+                    "}\n",
+                ),
+            )
+            .file("src/defs.rs", "pub fn old() -> u8 { 2 }\n")
+            .file(
+                "src/facade.rs",
+                "pub use crate::defs::old as x;\npub use crate::ns::old as m;\n",
+            )
+            .file(
+                "src/caller.rs",
+                "use crate::facade::m::*;\npub fn call() -> u8 { x() }\n",
+            )
+            .build();
+        let disk = RustAnalyzer::new(fixture.project_dyn());
+        let file = fixture.file("src/defs.rs");
+        assert!(
+            disk.declarations(&file)
+                .iter()
+                .any(|unit| unit.identifier() == "old")
+        );
+        let overlay =
+            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
+        assert!(overlay.set(file.abs_path(), "pub fn new() -> u8 { 2 }\n".into()));
+        assert!(overlay.set(
+            fixture.file("src/facade.rs").abs_path(),
+            "pub use crate::defs::new as x;\npub use crate::ns::new as m;\n".into(),
+        ));
+        let editor = disk.clone_with_project(Arc::new(overlay.snapshot()));
+        let renamed = editor
+            .declarations(&file)
+            .into_iter()
+            .find(|unit| unit.identifier() == "new")
+            .expect("placed new");
+        let (candidates, completion) = named_overlay_candidates(&editor, &renamed, ["old", "new"]);
+        assert!(
+            matches!(completion, ResolutionCompletion::Incomplete(_)),
+            "{completion:?}, {candidates:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon("#11173: an edited import acquired a pre-existing module in another namespace")]
+    fn named_rust_overlay_keeps_namespace_acquiring_reexport_open() {
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='namespace_acquisition'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                concat!(
+                    "pub mod defs;\npub mod facade;\npub mod caller;\n",
+                    "pub use crate::defs::*;\n",
+                    "pub mod new { pub use crate::facade::x; }\n",
+                    "pub mod fallback { pub mod m { pub fn x() -> u8 { 1 } } }\n",
+                    "pub mod bridge { pub use crate::facade::m::*; }\n",
+                ),
+            )
+            .file("src/defs.rs", "pub fn old() -> u8 { 2 }\n")
+            .file(
+                "src/facade.rs",
+                "pub use crate::defs::old as x;\npub use crate::fallback::*;\npub use crate::old as m;\n",
+            )
+            .file(
+                "src/caller.rs",
+                "use crate::bridge::*;\npub fn call() -> u8 { x() }\n",
+            )
+            .build();
+        let disk = RustAnalyzer::new(fixture.project_dyn());
+        let file = fixture.file("src/defs.rs");
+        assert!(
+            disk.declarations(&file)
+                .iter()
+                .any(|unit| unit.identifier() == "old")
+        );
+        let overlay =
+            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
+        assert!(overlay.set(file.abs_path(), "pub fn new() -> u8 { 2 }\n".into()));
+        assert!(overlay.set(
+            fixture.file("src/facade.rs").abs_path(),
+            "pub use crate::defs::new as x;\npub use crate::fallback::*;\npub use crate::new as m;\n".into(),
+        ));
+        let editor = disk.clone_with_project(Arc::new(overlay.snapshot()));
+        let renamed = editor
+            .declarations(&file)
+            .into_iter()
+            .find(|unit| unit.identifier() == "new")
+            .expect("placed new");
+        let (candidates, completion) = named_overlay_candidates(&editor, &renamed, ["old", "new"]);
+        assert!(
+            matches!(completion, ResolutionCompletion::Incomplete(_)),
+            "{completion:?}, {candidates:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon("#11173: a value exposure cannot certify a same-spelled type import")]
+    fn named_rust_overlay_keeps_cross_namespace_import_retarget_open() {
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='cross_namespace_retarget'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                concat!(
+                    "pub mod defs;\npub mod facade;\npub mod caller;\n",
+                    "pub mod fallback { pub mod m { pub use crate::facade::x; } }\n",
+                    "pub mod bridge { pub use crate::facade::m::*; }\n",
+                ),
+            )
+            .file("src/defs.rs", "pub fn old() -> u8 { 2 }\npub enum old { x() }\n")
+            .file(
+                "src/facade.rs",
+                "pub use crate::defs::old as x;\npub use crate::fallback::*;\npub use crate::defs::old as m;\n",
+            )
+            .file(
+                "src/caller.rs",
+                "use crate::bridge::*;\npub fn call() { let _ = x(); }\n",
+            )
+            .build();
+        let disk = RustAnalyzer::new(fixture.project_dyn());
+        let file = fixture.file("src/defs.rs");
+        assert_eq!(
+            disk.declarations(&file)
+                .iter()
+                .filter(|unit| unit.identifier() == "old")
+                .count(),
+            2
+        );
+        let overlay =
+            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
+        assert!(overlay.set(
+            file.abs_path(),
+            "pub fn new() -> u8 { 2 }\npub enum old { x() }\n".into()
+        ));
+        assert!(overlay.set(
+            fixture.file("src/facade.rs").abs_path(),
+            "pub use crate::defs::new as x;\npub use crate::fallback::*;\npub use crate::defs::new as m;\n".into(),
+        ));
+        let editor = disk.clone_with_project(Arc::new(overlay.snapshot()));
+        let renamed = editor
+            .declarations(&file)
+            .into_iter()
+            .find(|unit| unit.identifier() == "new")
+            .expect("placed new");
+        let (candidates, completion) = named_overlay_candidates(&editor, &renamed, ["old", "new"]);
+        assert!(
+            matches!(completion, ResolutionCompletion::Incomplete(_)),
+            "{completion:?}, {candidates:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon("#11173: topology and semantic summary row ids come from different key domains")]
+    fn named_rust_overlay_uses_unit_identity_across_summary_id_offset() {
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='rename_id_offset'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                "pub mod defs;\nmod caller;\npub use crate::defs::old as alias;\n",
+            )
+            .file("src/defs.rs", "pub fn old() {}\n")
+            .file("src/caller.rs", "pub fn caller() { crate::alias(); }\n")
+            .build();
+        let project = fixture.project_dyn();
+        let context =
+            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ephemeral_store_context(
+                project.as_ref(),
+            )
+            .unwrap();
+        // A prior non-Rust summary allocates from the shared summary table.
+        // It does not allocate a Rust topology row or participate in selection.
+        context
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "INSERT INTO resolution_unit_summaries(
+               summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,
+               derivation_identity,complete,publication_state)
+             VALUES(1000,'python','python_environment',zeroblob(32),zeroblob(32),
+               'test',zeroblob(32),0,'building')",
+            )
+            .unwrap();
+        let store = Arc::clone(&context.store);
+        let disk =
+            RustAnalyzer::new_with_config_store_context(project, Default::default(), context, None)
+                .unwrap();
+        let file = fixture.file("src/defs.rs");
+        assert!(
+            disk.declarations(&file)
+                .iter()
+                .any(|unit| unit.identifier() == "old")
+        );
+        let has_distinct_ids: bool = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(
+               SELECT 1 FROM rust_resolution_unit_summary_versions rust
+               JOIN resolution_unit_summary_versions shared
+                 USING(workspace_id,lang,generation,unit_key,valid_from)
+               JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
+               WHERE context.crate_name='rename_id_offset' AND shared.valid_until IS NULL
+                 AND rust.topology_id<>shared.summary_id)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            has_distinct_ids,
+            "test must exercise distinct topology and summary ids"
+        );
+        let overlay =
+            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
+        assert!(overlay.set(file.abs_path(), "pub fn new() {}\n".into()));
+        assert!(overlay.set(
+            fixture.file("src/lib.rs").abs_path(),
+            "pub mod defs;\nmod caller;\npub use crate::defs::new as alias;\n".into(),
+        ));
+        let editor = disk.clone_with_project(Arc::new(overlay.snapshot()));
+        let renamed = editor
+            .declarations(&file)
+            .into_iter()
+            .find(|unit| unit.identifier() == "new")
+            .expect("placed new");
+        let (candidates, completion) = named_overlay_candidates(&editor, &renamed, ["old", "new"]);
+        assert_eq!(completion, ResolutionCompletion::Complete, "{candidates:?}");
+        assert!(
+            candidates.iter().any(|path| path == "src/caller.rs"),
+            "{candidates:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon("#11173: rename counterfactuals must retain routes from unchanged alias callers")]
+    fn rust_rename_through_existing_reexport_keeps_unchanged_alias_caller() {
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='alias_rename'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                "pub mod a;\nmod caller;\npub use crate::a::Foo as Alias;\n",
+            )
+            .file("src/a.rs", "pub struct Foo;\n")
+            .file("src/caller.rs", "pub fn caller(_: crate::Alias) {}\n")
+            .build();
+        let analyzer = RustAnalyzer::new(fixture.project_dyn());
+        let target = analyzer
+            .declarations(&fixture.file("src/a.rs"))
+            .into_iter()
+            .find(|unit| unit.identifier() == "Foo")
+            .expect("placed Foo");
+        let cancellation = CancellationToken::default();
+        let RustSelectedReferenceIndexOutcome::Ready(index) =
+            build_rust_selected_reference_index(&analyzer, &cancellation)
+        else {
+            panic!("reference index");
+        };
+        let caller = fixture.file("src/caller.rs");
+        let answer = index.inverse_for(&target);
+        assert_eq!(
+            answer.completeness,
+            EdgeCompleteness::Complete,
+            "{answer:?}"
+        );
+        assert!(
+            answer
+                .edges
+                .iter()
+                .any(|edge| edge.site.file == caller && edge.proof == UsageProof::Proven),
+            "{answer:?}"
+        );
+        let result = native_rust_rename(
+            &analyzer,
+            fixture.project(),
+            &target,
+            "Renamed",
+            &cancellation,
+        )
+        .expect("rename keeps the alias and its caller");
+        assert_eq!(result.files.len(), 2, "{result:?}");
+        assert_eq!(
+            selected_rust_rename_shadow_result(&analyzer, fixture.project(), &result, "Renamed"),
+            RustRenameSafetyOutcome::Safe
+        );
+        let overlay =
+            brokk_bifrost_core::analyzer::project::OverlayProject::new(fixture.project_dyn());
+        assert!(overlay.set(
+            fixture.file("src/a.rs").abs_path(),
+            "pub struct Renamed;\n".into()
+        ));
+        assert!(overlay.set(
+            fixture.file("src/lib.rs").abs_path(),
+            "pub mod a;\nmod caller;\npub use crate::a::Renamed as Alias;\n".into(),
+        ));
+        let editor = analyzer.clone_with_project(Arc::new(overlay.snapshot()));
+        let renamed = editor
+            .declarations(&fixture.file("src/a.rs"))
+            .into_iter()
+            .find(|unit| unit.identifier() == "Renamed")
+            .expect("placed Renamed");
+        let (candidates, completion) =
+            named_overlay_candidates(&editor, &renamed, ["Foo", "Renamed"]);
+        assert_eq!(completion, ResolutionCompletion::Complete);
+        assert!(
+            candidates.iter().any(|path| path == "src/caller.rs"),
+            "{candidates:?}"
+        );
     }
 
     fn partition_binding_world(source: &str) -> SelectedRustBindingWorld {
@@ -3499,7 +4153,7 @@ impl SearchToolsService {
             IAnalyzer::snapshot_caches(analyzer)
                 .expect("snapshot caches")
                 .derivations()
-                .counters(DerivationKindId("derivation:rust_unit_routes:v1"))
+                .counters(DerivationKindId("derivation:rust_unit_routes:v2"))
         };
         eprintln!("ROUTE COUNTERS disk: {:?}", counters(&disk));
         eprintln!("ROUTE COUNTERS overlay: {:?}", counters(&selected));
@@ -3565,8 +4219,8 @@ impl SearchToolsService {
         const TOUCHED: usize = 2;
         // The kinds a route question can demand, by their registered ids.
         const KINDS: [&str; 5] = [
-            "derivation:rust_unit_routes:v1",
-            "derivation:rust_unit_inputs:v3",
+            "derivation:rust_unit_routes:v2",
+            "derivation:rust_unit_inputs:v4",
             "derivation:rust_unit_naming:v1",
             "derivation:rust_unit_package_rows:v1",
             "derivation:rust_broad_file_units:v1",
@@ -3656,7 +4310,7 @@ impl SearchToolsService {
         let large = overlay_work(12);
         assert_eq!(
             small[0],
-            ("derivation:rust_unit_routes:v1", 1, 1),
+            ("derivation:rust_unit_routes:v2", 1, 1),
             "the overlay request re-derives the touched unit's routes only: {small:?}"
         );
         assert_eq!(
@@ -4935,9 +5589,12 @@ impl SearchToolsService {
                 _ => None,
             })
             .expect("the negative records the file-units derivation");
-        let replayed = IAnalyzer::derivations(&mounted)
-            .expect("derivation host")
-            .replay(&mounted, kind, &question);
+        let replayed = {
+            let _scope = AnalyzerQueryScope::new(&mounted);
+            IAnalyzer::derivations(&mounted)
+                .expect("derivation host")
+                .replay(&mounted, kind, &question)
+        };
         assert_ne!(
             replayed,
             brokk_bifrost_analysis::analyzer::derivation_host::ReplayResult::Identity(

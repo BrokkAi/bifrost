@@ -5142,6 +5142,7 @@ mod tests {
         ] {
             let hierarchy_unenumerated = kind == DispatchBoundaryKind::HierarchyUnenumerated;
             let boundary = DispatchBoundary {
+                from_import_boundary: false,
                 kind,
                 external_callee_identity: None,
                 exact_external_target: None,

@@ -307,7 +307,7 @@ fn scala_file_facts(mut state: FileState) -> ScalaFileFacts {
         signatures: state.signatures,
         signature_metadata: state.signature_metadata,
         ranges: state.ranges,
-        children: state.children,
+        children: state.children.into_map(),
         scala_traits: state.scala_traits,
         type_aliases: state.type_aliases,
     }
@@ -1583,6 +1583,46 @@ impl ScalaAnalyzer {
         &self.java_config
     }
 
+    pub(crate) fn jvm_gap_inputs_registered(
+        &self,
+        inputs: &crate::analyzer::jvm::authority::JvmGapInputs,
+    ) -> bool {
+        inputs.registration_current_for_owner(
+            self,
+            &self.external_index,
+            self.inner.analyzer_store(),
+        )
+    }
+
+    pub(crate) fn jvm_gap_inputs_current(
+        &self,
+        inputs: &crate::analyzer::jvm::authority::JvmGapInputs,
+    ) -> bool {
+        inputs.current_for_owner(
+            self,
+            &self.external_index,
+            &self.java_config,
+            self.inner.analyzer_store(),
+        )
+    }
+
+    pub(crate) fn external_declaration_acquisition(
+        &self,
+    ) -> crate::analyzer::jvm::authority::JvmExternalAcquisition {
+        let acquisition = crate::analyzer::jvm::external::acquire_external_declaration_index(
+            self,
+            &self.external_index,
+            (
+                Language::Scala,
+                brokk_bifrost_analysis::analyzer::WorkspaceFactFamily::ScalaExternalIndex,
+            ),
+            &self.java_config,
+            self.inner.analyzer_store(),
+        );
+        crate::analyzer::jvm::external::QueryGapRecorder::new(self).whole_index(&acquisition.index);
+        acquisition
+    }
+
     pub(crate) fn external_declaration_index(&self) -> Arc<JvmExternalDeclarationIndex> {
         let index = crate::analyzer::jvm::external::get_or_build_external_declaration_index(
             self,
@@ -1604,11 +1644,9 @@ impl ScalaAnalyzer {
     /// why activation state arrives as a parameter.
     pub(crate) fn external_declarations(
         &self,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     ) -> JvmExternalDeclarations<'_> {
-        JvmExternalDeclarations::new(self.external_declaration_index(), packs)
+        JvmExternalDeclarations::acquired(self.external_declaration_acquisition(), packs)
     }
 
     /// How far a lookup for `name` from `file` could see past the workspace,
@@ -1628,9 +1666,22 @@ impl ScalaAnalyzer {
     pub fn external_boundary_evidence(
         &self,
         token: QueryToken<'_>,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: Option<Arc<brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlay>>,
+        file: &ProjectFile,
+        name: &str,
+    ) -> (BoundaryStatus, Option<String>) {
+        self.external_boundary_evidence_with_models(
+            token,
+            crate::analyzer::jvm::external::ConsumedJvmModels::unowned(packs),
+            file,
+            name,
+        )
+    }
+
+    pub(crate) fn external_boundary_evidence_with_models(
+        &self,
+        token: QueryToken<'_>,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         name: &str,
     ) -> (BoundaryStatus, Option<String>) {
@@ -1672,9 +1723,7 @@ impl ScalaAnalyzer {
     pub(crate) fn external_type_name(
         &self,
         token: QueryToken<'_>,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         spelling: &str,
     ) -> Option<String> {
@@ -1825,9 +1874,7 @@ impl ScalaAnalyzer {
     pub(crate) fn resolve_member_name_with_external(
         &self,
         token: QueryToken<'_>,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         raw_name: &str,
     ) -> Option<crate::analyzer::jvm::external::JvmExternalMember> {
@@ -2400,6 +2447,7 @@ impl CodeUnitIndex for ScalaAnalyzer {
     delegate_inner_methods! {
         fn owns_source_file(&self, file: &ProjectFile) -> bool;
         fn indexed_source_files(&self) -> brokk_bifrost_analysis::analyzer::QueryBatch<ProjectFile>;
+        fn known_refused_sources(&self) -> Vec<(Language, brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedFile)>;
     }
 
     delegate_inner_methods! {
@@ -2545,6 +2593,15 @@ impl CodeUnitIndex for ScalaAnalyzer {
 }
 
 impl IAnalyzer for ScalaAnalyzer {
+    fn file_declared_scalar_types(
+        &self,
+        _file: &ProjectFile,
+        procedure: &brokk_bifrost_analysis::analyzer::semantic::ProcedureHandle,
+        prepared: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+    ) -> Option<brokk_bifrost_analysis::analyzer::declared_scalar::DeclaredScalarBindings> {
+        Some(scala_declared_scalar_types(procedure, prepared))
+    }
+
     delegate_inner_procedure_fact_methods!();
 
     forward_relational_definition_batch!();
@@ -2699,6 +2756,7 @@ impl IAnalyzer for ScalaAnalyzer {
     fn external_dispatch_behavior_identity(
         &self,
     ) -> Option<brokk_bifrost_analysis::analyzer::semantic::StableDigest> {
+        let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(self);
         Some(
             self.external_declaration_index()
                 .dispatch_behavior_identity(),
@@ -2974,6 +3032,13 @@ impl brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerTestHooks for ScalaAn
 static SCALA_USAGE_STRATEGY: ScalaUsageGraphStrategy = ScalaUsageGraphStrategy::new();
 
 impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for ScalaAnalyzer {
+    fn set_pinned_jvm_workspace_snapshots(
+        &mut self,
+        snapshots: Arc<brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots>,
+    ) {
+        self.inner.set_pinned_jvm_workspace_snapshots(snapshots);
+    }
+
     fn analyzer(&self) -> &dyn IAnalyzer {
         self
     }
@@ -3512,9 +3577,9 @@ impl LanguageSupport for ScalaSupport {
 
         use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
         resolve_analyzer::<ScalaAnalyzer>(analyzer).map(|scala| {
-            scala.external_boundary_evidence(
+            scala.external_boundary_evidence_with_models(
                 token,
-                analyzer.semantic_model_overlay_read().published(),
+                crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
                 file,
                 name,
             )

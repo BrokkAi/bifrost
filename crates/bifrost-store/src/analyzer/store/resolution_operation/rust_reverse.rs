@@ -16,6 +16,14 @@ pub struct SelectedRustTargetReferences {
     /// The persisted gap sites that keep the search's inventory open.
     #[doc(hidden)]
     pub open_sites: Box<[crate::analyzer::resolution::reference_vocabulary::OpenInventorySite]>,
+    /// Set when the target itself is inactive under a satisfiable Rust `#[cfg(...)]`.
+    #[doc(hidden)]
+    pub inactive_cfg_target:
+        Option<crate::analyzer::resolution::reference_vocabulary::InactiveCfgSite>,
+    /// Candidate caller sites excluded because their Rust `#[cfg(...)]` is inactive (and satisfiable).
+    #[doc(hidden)]
+    pub inactive_cfg_sites:
+        Box<[crate::analyzer::resolution::reference_vocabulary::InactiveCfgSite]>,
     #[doc(hidden)]
     pub metrics: FactReverseResolutionMetrics,
 }
@@ -42,8 +50,15 @@ fn test_reverse_source_does_not_own_sql_reader() -> ! {
 /// One requested reference retains all of its selected root answers.
 #[doc(hidden)]
 pub enum ReferenceResolution {
-    Answered(Vec<FactResolutionAnswer>),
+    Answered(Vec<SelectedRustCallAnswer>),
     Omitted(ReferenceOmission),
+}
+
+/// The call recheck needs the fact answer and its original producer evidence.
+#[doc(hidden)]
+pub struct SelectedRustCallAnswer {
+    pub resolution: FactResolutionAnswer,
+    pub reasons: Vec<native_units::SelectedCallReason>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -57,6 +72,20 @@ pub enum ReferenceOmission {
 /// selected operation can authorize publication after its final authority check.
 #[doc(hidden)]
 pub trait SelectedRustReverseQueries {
+    /// Project each raw producer reason before public identities collapse.
+    fn diagnostic_read_causes(
+        &mut self,
+        reasons: &[native_units::SelectedCallReason],
+        sources: &dyn native_units::SelectedCallDiagnosticSources,
+    ) -> Result<
+        Option<
+            Vec<(
+                SemanticId,
+                brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete,
+            )>,
+        >,
+    >;
+
     /// Canonical declarations and intrinsic names, in input order. None stops
     /// publication; a missing per-item projection remains explicit evidence.
     fn diagnostic_definitions(

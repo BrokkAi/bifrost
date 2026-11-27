@@ -15,6 +15,9 @@ use crate::analyzer::java::source_facts::JavaSourceFacts;
 pub use crate::analyzer::java::annotation::JavaAnnotationArtifact;
 pub use crate::analyzer::java::annotation::JavaAnnotationTypeResolution;
 pub use crate::analyzer::java::annotation::JavaAnnotationTypeRoute;
+use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+use brokk_bifrost_analysis::analyzer::usages::call_conversion::LocalAssignmentProverResult;
+use brokk_bifrost_core::cancellation::CancellationToken;
 
 pub use crate::analyzer::java::annotation::JavaAnnotationTypeStatus;
 
@@ -268,7 +271,7 @@ pub struct JavaAnalyzer {
     // The inventory covers both source and external declarations. Its lifetime
     // must end whenever either input is renewed, including overlay clones.
     import_inventory: Arc<JavaImportInventoryMemo>,
-    java_config: brokk_bifrost_core::analyzer::config::JvmAnalyzerConfig,
+    pub(crate) java_config: brokk_bifrost_core::analyzer::config::JvmAnalyzerConfig,
     selection_authority: Arc<crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority>,
     pub(crate) external_index: crate::analyzer::jvm::authority::JvmExternalIndexSlot,
     // Each root's descendants follow external superclass edges as well as the
@@ -580,9 +583,22 @@ impl JavaAnalyzer {
     pub fn is_known_type_name_in_file(
         &self,
         token: QueryToken<'_>,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: Option<Arc<brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlay>>,
+        file: &ProjectFile,
+        raw_name: &str,
+    ) -> bool {
+        self.is_known_type_name_with_models(
+            token,
+            crate::analyzer::jvm::external::ConsumedJvmModels::unowned(packs),
+            file,
+            raw_name,
+        )
+    }
+
+    fn is_known_type_name_with_models(
+        &self,
+        token: QueryToken<'_>,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         raw_name: &str,
     ) -> bool {
@@ -611,12 +627,10 @@ impl JavaAnalyzer {
     /// type tier found nothing (#1900). A member the surface does not declare
     /// changes nothing, so a type whose pack declares no members leaves every
     /// member spelling exactly as unknown as it was before activation.
-    pub(crate) fn external_boundary_evidence(
+    pub(crate) fn external_boundary_evidence_with_models(
         &self,
         token: QueryToken<'_>,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         name: &str,
     ) -> (BoundaryStatus, Option<String>) {
@@ -655,9 +669,7 @@ impl JavaAnalyzer {
     pub(crate) fn resolved_callee_boundary_evidence(
         &self,
         token: QueryToken<'_>,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         canonical_callee: &str,
     ) -> (BoundaryStatus, Option<String>) {
@@ -689,7 +701,45 @@ impl JavaAnalyzer {
                 }
             };
         }
-        self.external_boundary_evidence(token, packs, file, canonical_callee)
+        self.external_boundary_evidence_with_models(token, packs, file, canonical_callee)
+    }
+
+    pub(crate) fn jvm_gap_inputs_registered(
+        &self,
+        inputs: &crate::analyzer::jvm::authority::JvmGapInputs,
+    ) -> bool {
+        inputs.registration_current_for_owner(
+            self,
+            &self.external_index,
+            self.inner.analyzer_store(),
+        )
+    }
+
+    pub(crate) fn jvm_gap_inputs_current(
+        &self,
+        inputs: &crate::analyzer::jvm::authority::JvmGapInputs,
+    ) -> bool {
+        inputs.current_for_owner(
+            self,
+            &self.external_index,
+            &self.java_config,
+            self.inner.analyzer_store(),
+        )
+    }
+
+    pub(crate) fn external_declaration_acquisition(
+        &self,
+    ) -> crate::analyzer::jvm::authority::JvmExternalAcquisition {
+        crate::analyzer::jvm::external::acquire_external_declaration_index(
+            self,
+            &self.external_index,
+            (
+                Language::Java,
+                brokk_bifrost_analysis::analyzer::WorkspaceFactFamily::JavaExternalDeclarations,
+            ),
+            &self.java_config,
+            self.inner.analyzer_store(),
+        )
     }
 
     pub(crate) fn external_declaration_index(&self) -> Arc<JvmExternalDeclarationIndex> {
@@ -710,18 +760,14 @@ impl JavaAnalyzer {
     /// publish (#1893).
     pub(crate) fn external_declarations(
         &self,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     ) -> JvmExternalDeclarations<'_> {
-        JvmExternalDeclarations::new(self.external_declaration_index(), packs)
+        JvmExternalDeclarations::acquired(self.external_declaration_acquisition(), packs)
     }
 
     pub(crate) fn external_declarations_for_source_jdk(
         &self,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         artifact_sha256: &str,
     ) -> JvmExternalDeclarations<'_> {
         self.external_declarations(packs)
@@ -1097,6 +1143,7 @@ impl CodeUnitIndex for JavaAnalyzer {
     delegate_inner_methods! {
         fn owns_source_file(&self, file: &ProjectFile) -> bool;
         fn indexed_source_files(&self) -> brokk_bifrost_analysis::analyzer::QueryBatch<ProjectFile>;
+        fn known_refused_sources(&self) -> Vec<(Language, brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedFile)>;
     }
 
     delegate_inner_methods! {
@@ -1243,6 +1290,55 @@ impl CodeUnitIndex for JavaAnalyzer {
 }
 
 impl IAnalyzer for JavaAnalyzer {
+    fn resolve_annotation_type(
+        &self,
+        workspace: &dyn IAnalyzer,
+        file: &ProjectFile,
+        source: &str,
+        annotation_range: &Range,
+        cancellation: &CancellationToken,
+    ) -> Option<JavaAnnotationTypeResolution> {
+        Some(resolve_java_annotation_type(
+            workspace,
+            file,
+            source,
+            annotation_range,
+            cancellation,
+        ))
+    }
+
+    fn java_expression_lambda_result_use(
+        &self,
+        workspace: &dyn IAnalyzer,
+        snapshot: Option<&ActiveSemanticModelSnapshot>,
+        file: &ProjectFile,
+        source: &str,
+        range: Range,
+        remaining_work: &mut usize,
+        cancellation: &CancellationToken,
+    ) -> Option<JavaCallResultUse> {
+        crate::analyzer::usages::get_definition::java::lambda::java_expression_lambda_result_use(
+            workspace,
+            snapshot,
+            file,
+            source,
+            range,
+            remaining_work,
+            cancellation,
+        )
+    }
+
+    fn local_assignment_conversion_prover<'a>(
+        &'a self,
+        workspace: &'a dyn IAnalyzer,
+        file: &ProjectFile,
+        source: &str,
+    ) -> LocalAssignmentProverResult<'a> {
+        Ok(Box::new(JavaLocalAssignmentConversionProver::new(
+            workspace, file, source,
+        )?))
+    }
+
     fn statement_source_facts(
         &self,
         file: &ProjectFile,
@@ -1480,6 +1576,7 @@ impl IAnalyzer for JavaAnalyzer {
     fn external_dispatch_behavior_identity(
         &self,
     ) -> Option<brokk_bifrost_analysis::analyzer::semantic::StableDigest> {
+        let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(self);
         Some(
             self.external_declaration_index()
                 .dispatch_behavior_identity(),
@@ -2026,6 +2123,13 @@ fn statement_nested_procedure(node: tree_sitter::Node<'_>) -> bool {
 }
 
 impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for JavaAnalyzer {
+    fn set_pinned_jvm_workspace_snapshots(
+        &mut self,
+        snapshots: Arc<brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots>,
+    ) {
+        self.inner.set_pinned_jvm_workspace_snapshots(snapshots);
+    }
+
     fn analyzer(&self) -> &dyn IAnalyzer {
         self
     }
@@ -2838,7 +2942,7 @@ impl LanguageSupport for JavaSupport {
         };
         java.resolve_member_name_with_external(
             scope.token(),
-            analyzer.semantic_model_overlay_read().published(),
+            crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
             file,
             spelling,
         )
@@ -3119,9 +3223,9 @@ impl LanguageSupport for JavaSupport {
 
         use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
         resolve_analyzer::<JavaAnalyzer>(analyzer).map(|java| {
-            java.external_boundary_evidence(
+            java.external_boundary_evidence_with_models(
                 token,
-                analyzer.semantic_model_overlay_read().published(),
+                crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
                 file,
                 name,
             )
@@ -3145,7 +3249,7 @@ impl LanguageSupport for JavaSupport {
         resolve_analyzer::<JavaAnalyzer>(analyzer).map(|java| {
             java.resolved_callee_boundary_evidence(
                 token,
-                analyzer.semantic_model_overlay_read().published(),
+                crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
                 file,
                 canonical_callee,
             )

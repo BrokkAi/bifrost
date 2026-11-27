@@ -14,6 +14,8 @@ pub(super) mod go_members;
 mod go_model;
 pub(super) mod java_access;
 pub(super) mod java_inheritance;
+#[cfg(test)]
+mod m2a_corrupt_tests;
 mod model_declarations;
 pub(super) mod rust_members;
 mod source_access;
@@ -352,6 +354,7 @@ pub struct SelectedResolutionTypedSource<'selection, 'store> {
     context_identities: crate::analyzer::resolution::SelectedContextIdentities,
     external_providers: Vec<String>,
     external_inventory_generation: Option<super::jvm_external_publication::PublicationClock>,
+    external_inventory_refusal: Option<crate::analyzer::semantic_model::FamilyOpen>,
     external_signature_memo_proof:
         std::cell::Cell<Option<super::jvm_external_publication::JvmInventoryMemoProof>>,
     external_provider_families: HashMap<String, ExternalProviderFamily>,
@@ -378,6 +381,7 @@ pub struct SelectedResolutionTypedSource<'selection, 'store> {
         String,
         Box<dyn super::language_support::NamespaceDefinitionClassifier>,
     )>,
+    selected_read: Option<super::selected_read::SelectedRead<'selection>>,
 }
 
 #[derive(Default)]
@@ -749,6 +753,7 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
             context_identities: crate::analyzer::resolution::SelectedContextIdentities::new(),
             external_providers: Vec::new(),
             external_inventory_generation: Default::default(),
+            external_inventory_refusal: None,
             external_signature_memo_proof: Default::default(),
             external_provider_families: HashMap::from([(
                 "jvm-intrinsic".to_owned(),
@@ -769,7 +774,16 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
                 .iter()
                 .map(|(language, _, provider)| (language.clone(), provider()))
                 .collect(),
+            selected_read: None,
         }
+    }
+
+    pub(super) fn with_selected_read(
+        mut self,
+        selected_read: Option<super::selected_read::SelectedRead<'selection>>,
+    ) -> Self {
+        self.selected_read = selected_read;
+        self
     }
 
     pub(super) fn with_binding_cache(
@@ -924,6 +938,14 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
         clock: Option<super::jvm_external_publication::PublicationClock>,
     ) -> Self {
         self.external_inventory_generation = clock;
+        self
+    }
+
+    pub(super) fn with_external_inventory_refusal(
+        mut self,
+        refusal: Option<crate::analyzer::semantic_model::FamilyOpen>,
+    ) -> Self {
+        self.external_inventory_refusal = refusal;
         self
     }
 
@@ -1407,7 +1429,7 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
                         semantic(3)?,
                         row.get(4)?,
                         row.get(5)?,
-                    ), producer_language,
+                    )?, producer_language,
                 ));
             }
             Ok(Some(JvmHierarchyCandidateRows { parents, aliases }))
@@ -1707,38 +1729,8 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
                 "{relation:?} has no membership writer in prepare_typed_fact_lookups, \
                  so a shared key for it would name no mount and answer nothing silently"
             );
-            let mut sql = shared_membership_sql(shared.len(), relation);
-            let mut parameters = Vec::with_capacity(shared.len() * 2);
-            for (ordinal, name) in &shared {
-                parameters.push(Value::Integer(
-                    i64::try_from(*ordinal).expect("request ordinal fits i64"),
-                ));
-                parameters.push(Value::Integer(i64::from(name.get())));
-            }
-            if let Some(session) = session {
-                sql.push_str(&format!(" LIMIT ?{}", parameters.len() + 1));
-                parameters.push(Value::Integer(
-                    i64::try_from(session.scope_lookahead_limit()).unwrap_or(i64::MAX),
-                ));
-            }
             let Some(rows) = self.read_statement(cancellation, |conn| {
-                let mut statement = conn.prepare_cached(&sql)?;
-                let mut rows = statement.query(params_from_iter(parameters.iter()))?;
-                let mut decoded = Vec::new();
-                while let Some(row) = rows.next()? {
-                    if cancellation.is_cancelled() {
-                        return Ok(None);
-                    }
-                    if !ResolutionSession::scope_step_with_optional_session(session) {
-                        return Ok(None);
-                    }
-                    decoded.push(RequestCoordinate::shared(
-                        usize_from_nonnegative(row, 0, "shared request ordinal")?,
-                        mount_ordinal(row, 1, "shared semantic mount")?,
-                        nonnegative_i64(row, 2, "shared semantic key")?,
-                    ));
-                }
-                Ok(Some(decoded))
+                read_shared_membership_batches(conn, relation, &shared, cancellation, session)
             })?
             else {
                 return Ok(None);
@@ -1908,8 +1900,72 @@ impl RequestCoordinate {
 /// against about 1.5 ms through the blob index. `ANALYZE` with the bounded
 /// analysis limit the store uses keeps the slow plan, so the plan is fixed
 /// here rather than left to statistics.
-pub(super) fn shared_membership_sql(requests: usize, relation: TypedFactRelation) -> String {
-    let values = values_sql(requests, 2);
+/// Read shared membership coordinates across JSON batches bounded by `conn`'s
+/// `SQLITE_LIMIT_LENGTH`.
+///
+/// `shared` must be in strictly ascending `request_ordinal` order (which
+/// `semantic_coordinates_in_session` guarantees from `enumerate()`). Because
+/// [`shared_membership_sql`] orders by `(request_ordinal, mount_ordinal)`,
+/// every row of an earlier batch strictly precedes every row of a later batch,
+/// and reading `session.scope_lookahead_limit()` before each batch enforces
+/// the same global limit as a single statement.
+fn read_shared_membership_batches(
+    conn: &Connection,
+    relation: TypedFactRelation,
+    shared: &[(usize, crate::analyzer::resolution::SharedNameId)],
+    cancellation: &CancellationToken,
+    session: Option<&ResolutionSession>,
+) -> StoreResult<Option<Vec<RequestCoordinate>>> {
+    debug_assert!(
+        shared.windows(2).all(|pair| pair[0].0 < pair[1].0),
+        "shared membership requests must be ordered by strictly ascending request_ordinal"
+    );
+    let mut sql = shared_membership_sql(relation);
+    if session.is_some() {
+        sql.push_str(" LIMIT ?2");
+    }
+    let mut statement = conn.prepare_cached(&sql)?;
+    let mut decoded = Vec::new();
+    let completed = super::for_each_json_array_batch(
+        conn,
+        TYPED_FACT_LOOKUP_FAMILY,
+        "shared_membership_sql",
+        shared.iter().map(|(ordinal, name)| {
+            (
+                i64::try_from(*ordinal).expect("request ordinal fits i64"),
+                i64::from(name.get()),
+            )
+        }),
+        |batch| {
+            if cancellation.is_cancelled() {
+                return Ok(false);
+            }
+            let mut rows = if let Some(session) = session {
+                let limit = i64::try_from(session.scope_lookahead_limit()).unwrap_or(i64::MAX);
+                statement.query(rusqlite::params![batch, limit])?
+            } else {
+                statement.query([batch])?
+            };
+            while let Some(row) = rows.next()? {
+                if cancellation.is_cancelled() {
+                    return Ok(false);
+                }
+                if !ResolutionSession::scope_step_with_optional_session(session) {
+                    return Ok(false);
+                }
+                decoded.push(RequestCoordinate::shared(
+                    usize_from_nonnegative(row, 0, "shared request ordinal")?,
+                    mount_ordinal(row, 1, "shared semantic mount")?,
+                    nonnegative_i64(row, 2, "shared semantic key")?,
+                ));
+            }
+            Ok(true)
+        },
+    )?;
+    Ok(completed.then_some(decoded))
+}
+
+pub(super) fn shared_membership_sql(relation: TypedFactRelation) -> String {
     // Supertype-name membership is reverse discovery: a dependent mount can
     // contain a child even when it is outside the root's dependency closure.
     let scope = if matches!(
@@ -1922,12 +1978,11 @@ pub(super) fn shared_membership_sql(requests: usize, relation: TypedFactRelation
              ON scope.mount_ordinal = m.mount_ordinal"
     };
     format!(
-        r#"WITH requested(request_ordinal, identity_id) AS (VALUES {values})
-           SELECT r.request_ordinal, m.mount_ordinal, membership.identity_id
-           FROM requested AS r
+        r#"SELECT r.value ->> 0, m.mount_ordinal, membership.identity_id
+           FROM json_each(?1) AS r
            CROSS JOIN main.{TYPED_FACT_LOOKUP_FAMILY} AS membership
              ON membership.relation = {relation}
-            AND membership.identity_id = r.identity_id
+            AND membership.identity_id = r.value ->> 1
            CROSS JOIN temp.selected_resolution_mounts AS m
                 INDEXED BY selected_resolution_mounts_blob_ordinal
              ON m.blob_id = membership.blob_id
@@ -1939,28 +1994,9 @@ pub(super) fn shared_membership_sql(requests: usize, relation: TypedFactRelation
             AND interior.producer_epoch = m.producer_epoch
             AND interior.interior_digest = m.interior_digest
             AND interior.publication_state = 'complete'
-           ORDER BY r.request_ordinal, m.mount_ordinal"#,
+           ORDER BY r.value ->> 0, m.mount_ordinal"#,
         relation = relation.code(),
     )
-}
-
-fn values_sql(rows: usize, arity: usize) -> String {
-    assert!(rows > 0);
-    let mut parameter = 1_usize;
-    (0..rows)
-        .map(|_| {
-            let row = (0..arity)
-                .map(|_| {
-                    let current = parameter;
-                    parameter += 1;
-                    format!("?{current}")
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("({row})")
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn invalid_fact(message: impl Into<String>) -> StoreError {
@@ -2557,7 +2593,7 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
                     fragment,
                     SemanticId::local(fragment.ordinal(), key),
                     brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteId::new(site),
-                    super::resolution_prepare::resolution_rows::gap_origin_from_code(origin),
+                    super::resolution_prepare::resolution_rows::gap_origin_from_code(origin)?,
                 ));
             }
             Ok(Some(result))
@@ -2849,6 +2885,28 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
             factory_unmodified: Some(factory_unmodified),
             completion,
         }))
+    }
+
+    fn classify_rust_unseeded_reference(
+        &self,
+        reference: SemanticId,
+        cancellation: &CancellationToken,
+    ) -> StoreResult<Option<crate::analyzer::resolution::model::RustUnseededReferenceClassification>>
+    {
+        if cancellation.is_cancelled() {
+            return Ok(Some(
+                crate::analyzer::resolution::model::RustUnseededReferenceClassification::Unclassified,
+            ));
+        }
+        let Some(selected_read) = &self.selected_read else {
+            return Ok(None);
+        };
+        selected_read
+            .classify_rust_unseeded_reference(
+                reference,
+                super::rust_unit_summaries::rust_unit_summary_derivation_identity(),
+            )
+            .map(Some)
     }
 
     fn implicit_base_inputs(
@@ -4241,7 +4299,7 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
                         row.get(0)?,
                         row.get(1)?,
                         row.get(2)?,
-                    ),
+                    )?,
                 ))
             },
             |visitor| {
@@ -4269,7 +4327,7 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
             cancellation, visitor, |source, cancellation| source.local_keys_by_mount(
                 references.as_slice(), TypedFactRelation::TypeIdentityObservationReference, cancellation,
             ), typed_rows::TYPE_FRONTIERS_BY_REFERENCE_SQL, |context, row| {
-                Ok(SelectedTypedRow::new(context.fragment, typed_rows::decode_type_frontier(context, row.get(0)?, row.get(1)?, row.get(2)?)))
+                Ok(SelectedTypedRow::new(context.fragment, typed_rows::decode_type_frontier(context, row.get(0)?, row.get(1)?, row.get(2)?)?))
             }, |visitor| super::resolution_stage::typed::visit_type_identity_observation_pages_for_references(
                 self.selection, references, cancellation, visitor,
             ),
@@ -4432,11 +4490,26 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
             visitor,
             |visitor| {
                 self.visit_typed_rows(&mounts, typed_rows::TYPE_PRODUCTIONS_BY_OUTPUT_SQL, cancellation, visitor, |context, row| {
+                let constructor: i64 = row.get(1)?;
+                let length: Option<String> = row.get(2)?;
+                // The `resolution_type_productions` compound CHECK: only
+                // constructors 3 and 4 persist, and exactly constructor 4
+                // carries a length token.
+                if constructor != 3 && constructor != 4 {
+                    return Err(StoreError::corrupt(format!(
+                        "stored type production constructor {constructor} is outside its persisted vocabulary"
+                    )));
+                }
+                if (constructor == 4) != length.is_some() {
+                    return Err(StoreError::corrupt(format!(
+                        "stored type production constructor {constructor} disagrees with length token presence"
+                    )));
+                }
                 Ok(SelectedTypedRow::new(context.fragment, LoweredTypeProduction {
                     output: context.semantic(row.get(0)?),
                     element: context.semantic(row.get(3)?),
-                    constructor: super::resolution_prepare::resolution_rows::from_code(brokk_bifrost_core::analyzer::resolution_facts::ALL_RESOLUTION_TYPE_CONSTRUCTOR_KINDS, row.get(1)?, "type production constructor"),
-                    length: row.get(2)?,
+                    constructor: super::resolution_prepare::resolution_rows::from_code(brokk_bifrost_core::analyzer::resolution_facts::ALL_RESOLUTION_TYPE_CONSTRUCTOR_KINDS, constructor, "type production constructor")?,
+                    length,
                 }))
             })
             },
@@ -4474,8 +4547,8 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
                     output: context.semantic(row.get(0)?),
                     left: context.semantic(row.get(1)?),
                     right: context.semantic(row.get(2)?),
-                    right_reference: super::resolution_prepare::resolution_rows::from_code(brokk_bifrost_core::analyzer::resolution_facts::ALL_RESOLUTION_BINARY_REFERENCES, row.get(4)?, "binary RHS reference"),
-                    operator: super::resolution_prepare::resolution_rows::from_code(brokk_bifrost_core::analyzer::resolution_facts::ALL_RESOLUTION_BINARY_OPERATORS, row.get(3)?, "binary operator"),
+                    right_reference: super::resolution_prepare::resolution_rows::from_code(brokk_bifrost_core::analyzer::resolution_facts::ALL_RESOLUTION_BINARY_REFERENCES, row.get(4)?, "binary RHS reference")?,
+                    operator: super::resolution_prepare::resolution_rows::from_code(brokk_bifrost_core::analyzer::resolution_facts::ALL_RESOLUTION_BINARY_OPERATORS, row.get(3)?, "binary operator")?,
                 }))
             })
             },
@@ -4522,7 +4595,7 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
                                 row.get(1)?,
                                 row.get(2)?,
                                 row.get(3)?,
-                            ),
+                            )?,
                         ))
                     },
                 )
@@ -5698,7 +5771,7 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
             cancellation, visitor, |source, cancellation| source.local_keys_by_mount(
                 definitions.as_slice(), TypedFactRelation::ConstructionRequirementDefinition, cancellation,
             ), typed_rows::CONSTRUCTION_REQUIREMENTS_BY_DEFINITION_SQL, |context, row| {
-                Ok(SelectedTypedRow::new(context.fragment, typed_rows::decode_construction_requirement(context, row.get(0)?, row.get(1)?, row.get(2)?)))
+                Ok(SelectedTypedRow::new(context.fragment, typed_rows::decode_construction_requirement(context, row.get(0)?, row.get(1)?, row.get(2)?)?))
             }, |visitor| super::resolution_stage::typed::visit_construction_requirement_pages_for_definitions(
                 self.selection, definitions, cancellation, visitor,
             ),
@@ -5830,7 +5903,7 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
                         row.get(2)?,
                         row.get(3)?,
                         row.get(4)?,
-                    ),
+                    )?,
                 ))
             },
             |visitor| {
@@ -5879,7 +5952,7 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
                                     row.get(2)?,
                                     row.get(3)?,
                                     row.get(4)?,
-                                ),
+                                )?,
                             ))
                         },
                     )
@@ -5967,7 +6040,7 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
                 let body: String = row.get(1)?;
                 Ok(SelectedTypedRow::new(
                     context.fragment,
-                    typed_rows::decode_callable_signature(context, row.get(0)?, &body),
+                    typed_rows::decode_callable_signature(context, row.get(0)?, &body)?,
                 ))
             },
             |visitor| {
@@ -6017,7 +6090,7 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
                             ),
                             super::resolution_prepare::resolution_rows::gap_origin_from_code(
                                 row.get(2)?,
-                            ),
+                            )?,
                         ))
                     },
                 )
@@ -6218,7 +6291,7 @@ fn decode_transfer(
             row.get(5)?,
             row.get(6)?,
             completion.as_deref(),
-        ),
+        )?,
     ))
 }
 
@@ -6238,7 +6311,7 @@ fn decode_intrinsic_seed(
             &spelling,
             &possible_values,
             completion.as_deref(),
-        ),
+        )?,
     ))
 }
 
@@ -6249,7 +6322,7 @@ fn decode_intrinsic_type_descriptor(
     let spelling: String = row.get(2)?;
     Ok(SelectedTypedRow::new(
         context.fragment,
-        typed_rows::decode_intrinsic_type_descriptor(context, row.get(0)?, row.get(1)?, &spelling),
+        typed_rows::decode_intrinsic_type_descriptor(context, row.get(0)?, row.get(1)?, &spelling)?,
     ))
 }
 
@@ -6259,7 +6332,7 @@ fn decode_binding_projection(
 ) -> StoreResult<SelectedTypedRow<LoweredBindingProjection>> {
     Ok(SelectedTypedRow::new(
         context.fragment,
-        typed_rows::decode_binding_projection(context, row.get(0)?, row.get(1)?, row.get(2)?),
+        typed_rows::decode_binding_projection(context, row.get(0)?, row.get(1)?, row.get(2)?)?,
     ))
 }
 
@@ -6289,7 +6362,7 @@ fn decode_qualified_route(
             row.get(7)?,
             row.get(8)?,
             row.get(9)?,
-        ),
+        )?,
     )
     .with_language(context.language))
 }
@@ -6300,7 +6373,7 @@ fn decode_declaration_type(
 ) -> StoreResult<SelectedTypedRow<LoweredDeclarationTypeProperty>> {
     Ok(SelectedTypedRow::new(
         context.fragment,
-        typed_rows::decode_declaration_type(context, row.get(0)?, row.get(1)?, row.get(2)?),
+        typed_rows::decode_declaration_type(context, row.get(0)?, row.get(1)?, row.get(2)?)?,
     ))
 }
 
@@ -6310,12 +6383,48 @@ fn decode_declaration_visibility(
 ) -> StoreResult<SelectedTypedRow<LoweredDeclarationVisibilityProperty>> {
     let label: String = row.get(1)?;
     use brokk_bifrost_core::analyzer::source_facts::DeclarationAccessBoundary;
+    // Mirror the `source_declaration_access_boundaries` compound CHECK: a
+    // package boundary carries a non-empty region and no template declaration;
+    // a template boundary carries a template declaration and no region.
     let boundary = match row.get::<_, Option<i64>>(2)? {
         None => None,
-        Some(0) => Some(DeclarationAccessBoundary::Package(row.get(3)?)),
-        Some(1) => Some(DeclarationAccessBoundary::Template(
-            context.semantic(row.get(4)?),
-        )),
+        Some(0) => {
+            let template: Option<i64> = row.get(4)?;
+            if template.is_some() {
+                return Err(StoreError::corrupt(format!(
+                    "stored package access boundary carries a template declaration: {template:?}"
+                )));
+            }
+            let region: Option<String> = row.get(3)?;
+            let Some(region) = region else {
+                return Err(StoreError::corrupt(
+                    "stored package access boundary has no package region",
+                ));
+            };
+            if region.is_empty() {
+                return Err(StoreError::corrupt(
+                    "stored package access boundary has an empty package region",
+                ));
+            }
+            Some(DeclarationAccessBoundary::Package(region))
+        }
+        Some(1) => {
+            let region: Option<String> = row.get(3)?;
+            if region.is_some() {
+                return Err(StoreError::corrupt(format!(
+                    "stored template access boundary carries a package region: {region:?}"
+                )));
+            }
+            let template: Option<i64> = row.get(4)?;
+            let Some(template) = template else {
+                return Err(StoreError::corrupt(
+                    "stored template access boundary has no template declaration",
+                ));
+            };
+            Some(DeclarationAccessBoundary::Template(
+                context.semantic(template),
+            ))
+        }
         kind => {
             return Err(invalid_fact(format!(
                 "stored access boundary kind {kind:?} is outside its vocabulary"
@@ -6377,7 +6486,7 @@ fn decode_member_owner(
             &kind,
             &access,
             &compatibility,
-        ),
+        )?,
     ))
 }
 
@@ -6388,7 +6497,7 @@ fn decode_deferred_member_owner(
     let body: String = row.get(2)?;
     Ok(SelectedTypedRow::new(
         context.fragment,
-        typed_rows::decode_deferred_member_owner(context, row.get(0)?, row.get(1)?, &body),
+        typed_rows::decode_deferred_member_owner(context, row.get(0)?, row.get(1)?, &body)?,
     ))
 }
 
@@ -6414,7 +6523,7 @@ fn decode_supertype(
             row.get(2)?,
             row.get(3)?,
             row.get(4)?,
-        ),
+        )?,
         context.language,
     )
     .with_source_arguments(&arguments);
@@ -6443,7 +6552,7 @@ fn decode_call_obligation(
             &type_arguments,
             &rules,
             completion.as_deref(),
-        ),
+        )?,
     ))
 }
 
@@ -7474,6 +7583,198 @@ mod guard_mutation_plan_tests {
                 assert_eq!(indexed,unindexed);
                 conn.execute_batch(include_str!("../../../../bifrost-core/migrations/cache/0418-python-member-any-writes.sql")).unwrap();
             }
+        });
+    }
+
+    #[test]
+    fn shared_membership_batches_preserve_global_order_and_limit_across_chunks() {
+        use super::{
+            RequestCoordinate, SelectedResolutionMountOrdinal, TypedFactRelation,
+            read_shared_membership_batches, shared_membership_sql,
+        };
+        use crate::CancellationToken;
+        use crate::analyzer::resolution::SharedNameId;
+        use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
+        use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+        use rusqlite::StatementStatus;
+
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        store.conn.execute_fixture(|conn| {
+            prepare_pin_context(conn);
+            conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+            let digest = [0xab_u8; 32];
+            for (blob_id, mount_ord) in [(1_i64, 1_u32), (2, 2), (3, 3), (4, 10), (5, 20)] {
+                conn.execute(
+                    "INSERT INTO temp.selected_resolution_mounts(
+                       mount_ordinal, blob_id, storage_language, semantic_language,
+                       producer_epoch, interior_digest, persisted_relative_path
+                     ) VALUES(?1, ?2, 'java', 'java', 'ep', ?3, ?4)",
+                    rusqlite::params![
+                        mount_ord,
+                        blob_id,
+                        digest.as_slice(),
+                        format!("src/M{mount_ord}.java"),
+                    ],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO temp.selected_resolution_scope_mounts(mount_ordinal) VALUES(?1)",
+                    [mount_ord],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO main.resolution_fragment_interiors(
+                       blob_id, lang, semantic_language, producer_epoch, interior_digest,
+                       expected_semantic_site_count, logical_rows, payload_bytes,
+                       publication_state
+                     ) VALUES(?1, 'java', 'java', 'ep', ?2, 0, 1, 0, 'complete')",
+                    rusqlite::params![blob_id, digest.as_slice()],
+                )
+                .unwrap();
+            }
+            let relation = TypedFactRelation::DeferredMemberOwnerLookup;
+            // Assign higher mount ordinals to ordinal 0 (chunk 1) and lower
+            // mount ordinals to later ordinals (chunk 2+) so mount ordinals
+            // interleave across chunks while global order stays (ordinal, mount).
+            // Insert enough requests so a 256-byte SQLITE_LIMIT_LENGTH (well
+            // above the 32-byte digest and json_each vtab DDL) splits into
+            // multiple chunks.
+            for (blob_id, identity_id) in [
+                (4_i64, 100_i64), // ord 0 -> mount 10
+                (5, 100),         // ord 0 -> mount 20
+                (1, 200),         // ord 2 -> mount 1
+                (2, 200),         // ord 2 -> mount 2
+                (3, 300),         // ord 10 -> mount 3
+                (4, 300),         // ord 10 -> mount 10
+                (1, 400),         // ord 40 (chunk 2+) -> mount 1
+                (2, 400),         // ord 40 (chunk 2+) -> mount 2
+                (3, 500),         // ord 41 (chunk 2+) -> mount 3
+                (5, 500),         // ord 41 (chunk 2+) -> mount 20
+            ] {
+                conn.execute(
+                    "INSERT INTO main.resolution_typed_fact_lookups(blob_id, relation, identity_id)
+                     VALUES(?1, ?2, ?3)",
+                    rusqlite::params![blob_id, relation.code(), identity_id],
+                )
+                .unwrap();
+            }
+
+            // Include ordinals 0, 2, 10 (numeric 2 < 10 vs lexicographic "10" < "2"),
+            // unmatched padding ordinals 11..40 so the serialized JSON array exceeds
+            // 256 bytes, and matched ordinals 40..=41 in chunk 2+.
+            let mut shared = vec![
+                (0_usize, SharedNameId::interned(100)),
+                (2, SharedNameId::interned(200)),
+                (10, SharedNameId::interned(300)),
+            ];
+            for ordinal in 11..40 {
+                shared.push((ordinal, SharedNameId::interned(9_000 + ordinal as i64)));
+            }
+            shared.push((40, SharedNameId::interned(400)));
+            shared.push((41, SharedNameId::interned(500)));
+
+            let expected = vec![
+                RequestCoordinate::shared(0, SelectedResolutionMountOrdinal::new(10), 100),
+                RequestCoordinate::shared(0, SelectedResolutionMountOrdinal::new(20), 100),
+                RequestCoordinate::shared(2, SelectedResolutionMountOrdinal::new(1), 200),
+                RequestCoordinate::shared(2, SelectedResolutionMountOrdinal::new(2), 200),
+                RequestCoordinate::shared(10, SelectedResolutionMountOrdinal::new(3), 300),
+                RequestCoordinate::shared(10, SelectedResolutionMountOrdinal::new(10), 300),
+                RequestCoordinate::shared(40, SelectedResolutionMountOrdinal::new(1), 400),
+                RequestCoordinate::shared(40, SelectedResolutionMountOrdinal::new(2), 400),
+                RequestCoordinate::shared(41, SelectedResolutionMountOrdinal::new(3), 500),
+                RequestCoordinate::shared(41, SelectedResolutionMountOrdinal::new(20), 500),
+            ];
+            let cancellation = CancellationToken::new();
+
+            // Run the production reader under default (1 chunk) and lowered
+            // SQLITE_LIMIT_LENGTH (256 bytes -> >= 2 chunks, safely above
+            // 32-byte blobs and json_each vtab DDL) and assert exact equality.
+            let default_limit = conn
+                .limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH)
+                .unwrap();
+            let unbounded_sql = shared_membership_sql(relation);
+            for (limit_bytes, expect_multi_chunk) in [(default_limit, false), (256, true)] {
+                conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, limit_bytes)
+                    .unwrap();
+
+                // Unbounded read preserves exact global (request_ordinal, mount_ordinal) order.
+                let runs_before = conn
+                    .prepare_cached(&unbounded_sql)
+                    .unwrap()
+                    .get_status(StatementStatus::Run);
+                let unbounded = read_shared_membership_batches(
+                    conn,
+                    relation,
+                    &shared,
+                    &cancellation,
+                    None,
+                )
+                .unwrap()
+                .expect("unbounded read completes");
+                let runs_after = conn
+                    .prepare_cached(&unbounded_sql)
+                    .unwrap()
+                    .get_status(StatementStatus::Run);
+                assert_eq!(unbounded, expected, "limit_bytes={limit_bytes}");
+                if expect_multi_chunk {
+                    assert!(
+                        runs_after - runs_before > 1,
+                        "lowered limit must execute multiple SQL chunks: runs={}",
+                        runs_after - runs_before
+                    );
+                }
+
+                // Exact-fit global budget succeeds with all 10 rows.
+                let exact_session = ResolutionSession::bounded_with_total_work(
+                    ReceiverAnalysisBudget::default(),
+                    expected.len(),
+                    Some(&cancellation),
+                );
+                let exact = read_shared_membership_batches(
+                    conn,
+                    relation,
+                    &shared,
+                    &cancellation,
+                    Some(&exact_session),
+                )
+                .unwrap()
+                .expect("exact-fit global limit completes");
+                assert_eq!(exact, expected, "limit_bytes={limit_bytes}");
+                assert_eq!(
+                    exact_session.scope_lookahead_limit(),
+                    1,
+                    "all 10 scope steps charged: limit_bytes={limit_bytes}"
+                );
+
+                // Global limit at 0, at the chunk-1/chunk-2 seam (6), or inside chunk 2 (7, 8, 9)
+                // stops the session identically to the single-statement query.
+                for budget_cap in [0_usize, 6, 7, 8, 9] {
+                    let capped_session = ResolutionSession::bounded_with_total_work(
+                        ReceiverAnalysisBudget::default(),
+                        budget_cap,
+                        Some(&cancellation),
+                    );
+                    let outcome = read_shared_membership_batches(
+                        conn,
+                        relation,
+                        &shared,
+                        &cancellation,
+                        Some(&capped_session),
+                    )
+                    .unwrap();
+                    assert!(
+                        outcome.is_none(),
+                        "budget_cap={budget_cap} < 10 must stop across chunks (limit_bytes={limit_bytes})"
+                    );
+                    assert!(
+                        capped_session.is_stopped(),
+                        "budget_cap={budget_cap} must mark session stopped (limit_bytes={limit_bytes})"
+                    );
+                }
+            }
+            conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, default_limit)
+                .unwrap();
         });
     }
 }

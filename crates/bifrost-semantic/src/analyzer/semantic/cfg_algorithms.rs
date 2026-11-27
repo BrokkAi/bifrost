@@ -1262,8 +1262,33 @@ fn dominates_with_parent<G: DenseBidirectionalGraph>(
     }
 }
 
+/// Privately cached dominance has no caller-supplied work limit.
+pub(crate) fn unbounded_dominators<G: DenseBidirectionalGraph>(
+    graph: &G,
+    entry: G::Node,
+) -> AlgorithmResult<Dominators<G::Node>, G::Node> {
+    let mut budget = CfgAlgorithmBudget::default();
+    let cancellation = CancellationToken::new();
+    dominators_impl::<G, true>(
+        graph,
+        entry,
+        &mut CfgAlgorithmRequest::new(&mut budget, &cancellation),
+    )
+}
+
 /// Cooper-Harvey-Kennedy iterative dominance over the nodes reachable from `entry`.
 pub fn dominators<G>(
+    graph: &G,
+    entry: G::Node,
+    request: &mut CfgAlgorithmRequest<'_>,
+) -> AlgorithmResult<Dominators<G::Node>, G::Node>
+where
+    G: DenseBidirectionalGraph,
+{
+    dominators_impl::<G, false>(graph, entry, request)
+}
+
+fn dominators_impl<G, const ORDER_BY_RPO: bool>(
     graph: &G,
     entry: G::Node,
     request: &mut CfgAlgorithmRequest<'_>,
@@ -1289,14 +1314,41 @@ where
     let mut immediate = vec![None::<usize>; graph.node_count()];
     immediate[entry_index] = Some(entry_index);
     let mut changed = true;
+    let mut ordered_predecessors = Vec::new();
     while changed {
         changed = false;
         for node in order.iter().copied().skip(1) {
             let index = required_index(graph, node)?;
             request.visit_node()?;
             let mut candidate = None::<usize>;
-            for (_, predecessor) in graph.predecessors(node) {
-                request.visit_edge()?;
+            let predecessors = graph.predecessors(node);
+            let order_predecessors = ORDER_BY_RPO && predecessors.len() > 1;
+            ordered_predecessors.clear();
+            if order_predecessors {
+                for (_, predecessor) in graph.predecessors(node) {
+                    request.visit_edge()?;
+                    let predecessor = required_index(graph, predecessor)?;
+                    if immediate[predecessor].is_some() {
+                        ordered_predecessors.push(predecessor);
+                    }
+                }
+                // Wide joins often receive edges from successive points of
+                // one chain. Folding toward the entry avoids walking that
+                // chain again from every later predecessor.
+                ordered_predecessors.sort_unstable_by_key(|&predecessor| {
+                    std::cmp::Reverse(rpo_position[predecessor])
+                });
+            }
+            let original = predecessors
+                .take(if order_predecessors { 0 } else { usize::MAX })
+                .map(|(_, predecessor)| predecessor);
+            let ordered = ordered_predecessors
+                .iter()
+                .map(|&index| required_node(graph, index));
+            for predecessor in ordered.chain(original) {
+                if !order_predecessors {
+                    request.visit_edge()?;
+                }
                 let predecessor_index = required_index(graph, predecessor)?;
                 if immediate[predecessor_index].is_none() {
                     continue;
@@ -2937,12 +2989,41 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15472: the shared exceptional exit repeated increasingly long dominator parent walks"
+    )]
+    fn private_dominance_on_an_exceptional_exit_chain_scales() {
+        for calls in [325, 650, 1300] {
+            let exit = calls + 1;
+            let edges = (0..calls)
+                .flat_map(|index| [(index, index + 1), (index, exit)])
+                .collect::<Vec<_>>();
+            let graph = DenseUsizeGraph::new(exit + 1, edges);
+            let cancellation = CancellationToken::default();
+            let mut baseline_budget = CfgAlgorithmBudget::default();
+            let baseline =
+                dominators(&graph, 0, &mut request(&mut baseline_budget, &cancellation)).unwrap();
+            let actual = unbounded_dominators(&graph, 0).unwrap();
+            assert_eq!(actual.immediate, baseline.immediate);
+            assert!(
+                actual.work().node_visits < 20 * calls,
+                "{calls}: {:?}",
+                actual.work()
+            );
+        }
+    }
+
+    #[test]
     fn dominance_on_a_loop_puts_the_header_over_the_body() {
         let graph = TestGraph::new(4, &[(0, 1, 0), (1, 2, 0), (1, 3, 0), (2, 1, 0)]);
         let cancellation = CancellationToken::default();
         let mut budget = CfgAlgorithmBudget::uniform(1_000);
         let dominance = dominators(&graph, 0, &mut request(&mut budget, &cancellation)).unwrap();
 
+        assert_eq!(
+            unbounded_dominators(&graph, 0).unwrap().immediate,
+            dominance.immediate,
+        );
         assert_eq!(dominance.immediate_dominator(&graph, 1), Some(0));
         assert_eq!(dominance.immediate_dominator(&graph, 2), Some(1));
         assert_eq!(dominance.immediate_dominator(&graph, 3), Some(1));

@@ -214,6 +214,17 @@ pub trait AuthorityRecorder<F, I>: MemoAttribution {
     fn record_authority(&self, family: &F, inputs: I, reads: CapturedMemoReads<Self::Key>);
 }
 
+/// A memo store whose whole value can be replaced without reading it. See
+/// [`WorkspaceAuthorityMemo::overwrite`].
+///
+/// `overwrite` must replace the whole value with the one given. It must not
+/// merge with, or otherwise depend on, the previous value: that would be a
+/// read-modify-write that records nothing.
+pub trait OverwriteMemo {
+    type Value;
+    fn overwrite(&self, value: Self::Value);
+}
+
 /// An authority read records a covering certificate on both hits and misses.
 #[derive(Clone, Debug, Default)]
 pub struct WorkspaceAuthorityMemo<M, F> {
@@ -245,6 +256,18 @@ impl<M, F> WorkspaceAuthorityMemo<M, F> {
         A: AuthorityRecorder<F, I>,
     {
         attribution.read_authority(&self.family, || read(&mut self.memo), inputs)
+    }
+
+    /// Replaces the memo's whole value with `value`, which the caller computed
+    /// before the call. The memo is not read and nothing leaves it, so the
+    /// write is not an input of any capture and records no read. A value that
+    /// depends on what the memo holds must be read through [`Self::read`]
+    /// first, which records that read.
+    pub fn overwrite(&self, value: M::Value)
+    where
+        M: OverwriteMemo,
+    {
+        self.memo.overwrite(value);
     }
 
     /// Byte/weight accounting only; this projection cannot return an answer.

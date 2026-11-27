@@ -377,15 +377,18 @@ mod tests {
                     .analyzer()
                     .test_hooks()
                     .reset_workspace_path_scan_count_for_test();
-                let first = memo
-                    .answer(
-                        &workspace,
-                        LookupKind::WorkspaceFact,
-                        &question,
-                        LookupReplayLimits::default(),
-                        &NoSummaryAnswers,
-                    )
-                    .unwrap();
+                let brokk_bifrost_analysis::analyzer::read_verification::LookupReplayAnswer::Answer(
+                    Some(first),
+                ) = memo.answer(
+                    &workspace,
+                    LookupKind::WorkspaceFact,
+                    &question,
+                    LookupReplayLimits::default(),
+                    &NoSummaryAnswers,
+                )
+                else {
+                    panic!("admitted workspace fact")
+                };
                 assert_eq!(
                     memo.answer(
                         &workspace,
@@ -394,7 +397,9 @@ mod tests {
                         LookupReplayLimits::default(),
                         &NoSummaryAnswers
                     ),
-                    Some(first)
+                    brokk_bifrost_analysis::analyzer::read_verification::LookupReplayAnswer::Answer(
+                        Some(first)
+                    )
                 );
                 assert_eq!(memo.len(), 1);
                 assert_eq!(

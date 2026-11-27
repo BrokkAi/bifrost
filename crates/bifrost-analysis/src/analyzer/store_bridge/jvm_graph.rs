@@ -13,12 +13,12 @@ use crate::analyzer::store::resolution_operation::jvm_context::{
 };
 use crate::analyzer::store::resolution_operation::jvm_demand::JvmForwardOperationContext;
 use crate::analyzer::store::resolution_operation::*;
-use crate::analyzer::store::resolution_selection::SelectedResolutionUnavailable;
 use crate::analyzer::store::*;
 use crate::analyzer::{IAnalyzer, Language, ProjectFile};
 use crate::hash::HashMap;
 use brokk_bifrost_core::analyzer::common::language_for_file;
 use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+use brokk_bifrost_store_api::selection::SelectedResolutionUnavailable;
 use std::collections::BTreeMap;
 
 type JvmBatchStager<'a> =

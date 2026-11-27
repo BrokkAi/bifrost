@@ -324,7 +324,14 @@ mod tests {
                     node,
                 };
                 let target = java
-                    .resolve_type_name_at(scope.token(), None, &file, &name, None, Some(&site))
+                    .resolve_type_name_at(
+                        scope.token(),
+                        crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
+                        &file,
+                        &name,
+                        None,
+                        Some(&site),
+                    )
                     .map(|target| match target {
                         JavaTypeResolution::Source(unit) => format!("source:{}", unit.fq_name()),
                         JavaTypeResolution::External(hit) => format!("external:{}", hit.fqn()),
@@ -426,7 +433,7 @@ mod tests {
         let name = JavaTypeName::from_components(vec!["Helper".to_owned()]).unwrap();
         let target = java.resolve_type_name_at(
             scope.token(),
-            None,
+            crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
             &project.file("Use.java"),
             &name,
             None,
@@ -519,7 +526,7 @@ mod tests {
                     for _ in 0..2 {
                         java.resolve_type_name_at(
                             capture.token(),
-                            None,
+                            crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
                             &file,
                             &name,
                             None,
@@ -568,7 +575,14 @@ mod tests {
             }));
         }
         let capture = AnalyzerQueryScope::capturing_read_incompleteness(java);
-        java.resolve_type_name_at(capture.token(), None, &file, &name, None, None);
+        java.resolve_type_name_at(
+            capture.token(),
+            crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
+            &file,
+            &name,
+            None,
+            None,
+        );
         assert!(
             capture
                 .captured_read_incompleteness()

@@ -151,7 +151,9 @@ fn run_pack_activation_policy(
     run_pack_activation_policy_with(command)
 }
 
-fn run_pack_activation_policy_with(mut command: Command) -> (Value, Value, Value) {
+fn run_pack_activation_policy_with(
+    mut command: common::ignore_home::IsolatedCommand,
+) -> (Value, Value, Value) {
     let mut child = command.spawn().expect("spawn pack activation MCP server");
     let mut stdin = child.stdin.take().expect("stdin");
     let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
@@ -247,7 +249,7 @@ fn server_with_java_on_path(
     root: &std::path::Path,
     jdk_home: &std::path::Path,
     java_home: Option<&str>,
-) -> Command {
+) -> common::ignore_home::IsolatedCommand {
     let launcher_dir = jdk_home.join("bin");
     fs::create_dir_all(&launcher_dir).expect("fake JDK bin directory");
     let launcher = launcher_dir.join(if cfg!(windows) { "java.exe" } else { "java" });
@@ -525,7 +527,9 @@ fn bifrost_searchtools_server_speaks_mcp_stdio() {
     )
     .expect("set remote default");
 
-    let mut command = Command::new(common::mcp_server::mcp_server_binary());
+    let mut command = common::ignore_home::IsolatedCommand::new(Command::new(
+        common::mcp_server::mcp_server_binary(),
+    ));
     command
         .arg("--root")
         .arg(fixture_root.path())
@@ -626,6 +630,8 @@ fn bifrost_searchtools_server_speaks_mcp_stdio() {
             "rename_symbol",
             "usage_graph",
             "refresh",
+            "update_paths",
+            "update_to_revision",
             "activate_workspace",
             "get_active_workspace",
             "list_function_sources",
@@ -1775,21 +1781,21 @@ fn bifrost_mcp_run_policy_uses_the_active_snapshot_and_durable_suppressions() {
     // per-policy splits inside each run's work: `evaluation.elapsed_ms`
     // (#2893), the four disjoint `units.*_ms` phases for a policy that ran
     // unit by unit, and one `cpu.<phase>.available` count per #9947 phase
-    // (0 when the phase was not sampled). With those metrics removed the
-    // report is the unattributed run's.
-    const POLICY_TIMING_METRICS: [&str; 5] = [
-        "evaluation.elapsed_ms",
-        "units.lookup_replay_ms",
-        "units.prefetch_ms",
-        "units.recompute_ms",
-        "units.verify_ms",
-    ];
-    const POLICY_CPU_AVAILABILITY_METRICS: [&str; 5] = [
-        "cpu.compilation.available",
-        "cpu.compilation_exclusive.available",
-        "cpu.output_recompute.available",
-        "cpu.refusal_fallback.available",
-        "cpu.selector_binding.available",
+    // (0 when the phase was not sampled), and the schedule-dependent
+    // `evaluation.peak_tracked_bytes` (#15244). With those metrics removed
+    // the report is the unattributed run's. Reports list metrics by name.
+    const POLICY_TIMING_METRICS: [(&str, &str); 11] = [
+        ("cpu.compilation.available", "count"),
+        ("cpu.compilation_exclusive.available", "count"),
+        ("cpu.output_recompute.available", "count"),
+        ("cpu.refusal_fallback.available", "count"),
+        ("cpu.selector_binding.available", "count"),
+        ("evaluation.elapsed_ms", "milliseconds"),
+        ("evaluation.peak_tracked_bytes", "bytes"),
+        ("units.lookup_replay_ms", "milliseconds"),
+        ("units.prefetch_ms", "milliseconds"),
+        ("units.recompute_ms", "milliseconds"),
+        ("units.verify_ms", "milliseconds"),
     ];
     let mut report_without_timings = attributed["report"].clone();
     let mut removed_timings = Vec::new();
@@ -1805,8 +1811,7 @@ fn bifrost_mcp_run_policy_uses_the_active_snapshot_and_durable_suppressions() {
                 .extract_if(.., |metric| {
                     POLICY_TIMING_METRICS
                         .iter()
-                        .chain(POLICY_CPU_AVAILABILITY_METRICS.iter())
-                        .any(|name| metric["name"] == *name)
+                        .any(|(name, _)| metric["name"] == *name)
                 })
                 .map(|metric| (metric["name"].clone(), metric["unit"].clone())),
         );
@@ -1827,14 +1832,9 @@ fn bifrost_mcp_run_policy_uses_the_active_snapshot_and_durable_suppressions() {
     }
     assert_eq!(
         removed_timings,
-        POLICY_CPU_AVAILABILITY_METRICS
+        POLICY_TIMING_METRICS
             .iter()
-            .map(|name| (json!(name), json!("count")))
-            .chain(
-                POLICY_TIMING_METRICS
-                    .iter()
-                    .map(|name| (json!(name), json!("milliseconds"))),
-            )
+            .map(|(name, unit)| (json!(name), json!(unit)))
             .collect::<Vec<_>>(),
         "{attributed}"
     );
@@ -3278,6 +3278,8 @@ fn bifrost_mcp_advertises_tool_effects_and_required_inputs() {
         ("search_symbols", true),
         ("get_summaries", true),
         ("refresh", false),
+        ("update_paths", false),
+        ("update_to_revision", false),
         ("activate_workspace", false),
     ] {
         let tool = tools
@@ -4839,7 +4841,9 @@ fn legacy_clients_never_see_a_result_type() {
 
 /// The tools whose `structuredContent` shapes are published as contracts.
 /// published tool answers with a shape that is not yet a declared contract.
-const OUTPUT_SCHEMA_TOOLS: [&str; 14] = [
+const OUTPUT_SCHEMA_TOOLS: [&str; 16] = [
+    "update_paths",
+    "update_to_revision",
     "analyze_diff",
     "get_symbol_locations",
     "get_symbol_ancestors",
@@ -4949,6 +4953,100 @@ fn output_schema_reaches_every_supported_revision() {
 
     drop(stdin);
     assert!(child.wait().expect("wait bifrost").success());
+}
+
+#[test]
+fn update_paths_transport_fences_edits_and_describes_its_result() {
+    let workspace = InlineTestProject::new()
+        .file("Fence.java", "class Fence { void before() {} }\n")
+        .build();
+    let mut child = mcp_server_command(workspace.root(), "searchtools", &[])
+        .spawn()
+        .expect("spawn mcp server");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut stderr = DrainedStderr::spawn(child.stderr.take().unwrap());
+    initialize_session(&mut stdin, &mut reader, &mut stderr);
+    let listed = round_trip(
+        &mut stdin,
+        &mut reader,
+        &mut stderr,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+    );
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let descriptor = tools
+        .iter()
+        .find(|tool| tool["name"] == "update_paths")
+        .unwrap();
+    assert!(
+        descriptor["description"]
+            .as_str()
+            .unwrap()
+            .contains("List every changed path")
+    );
+    assert_eq!(descriptor["annotations"]["readOnlyHint"], false);
+    assert!(
+        descriptor["inputSchema"]["properties"]["paths"]
+            .get("maxItems")
+            .is_none()
+    );
+    fs::write(
+        workspace.root().join("Fence.java"),
+        "class Fence { void after() {} }\n",
+    )
+    .unwrap();
+    let updated = call_tool(
+        &mut stdin,
+        &mut reader,
+        &mut stderr,
+        2,
+        "update_paths",
+        json!({"paths": vec!["Fence.java"; 1025]}),
+    );
+    assert_eq!(updated["result"]["isError"], false, "{updated}");
+    assert_structured_content_matches_advertised_schema(tools, "update_paths", &updated);
+    assert_eq!(
+        updated["result"]["structuredContent"],
+        json!({"applied_paths": ["Fence.java"]}),
+        "{updated}"
+    );
+    let found = call_tool(
+        &mut stdin,
+        &mut reader,
+        &mut stderr,
+        3,
+        "search_symbols",
+        json!({"patterns":["after"]}),
+    );
+    assert_eq!(
+        found["result"]["structuredContent"]["total_files"], 1,
+        "{found}"
+    );
+    assert!(
+        found["result"]["structuredContent"]["files"]
+            .to_string()
+            .contains("after"),
+        "{found}"
+    );
+    for (offset, arguments) in [
+        json!({}),
+        json!({"paths":[1]}),
+        json!({"paths":[""]}),
+        json!({"paths":["../outside"]}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let invalid = round_trip(
+            &mut stdin,
+            &mut reader,
+            &mut stderr,
+            common::mcp_wire::tool_call_request(10 + offset as i64, "update_paths", arguments),
+        );
+        assert_eq!(invalid["error"]["code"], -32602, "{invalid}");
+    }
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
 }
 
 #[cfg_attr(not(scheduled_tests), ignore = "scheduled-only")]
@@ -5174,20 +5272,22 @@ fn a_held_build_lock_is_reported_as_the_request_phase() {
     )
     .expect("edit lock fixture");
 
-    let mut child = Command::new(common::mcp_server::mcp_server_binary())
-        .arg("--root")
-        .arg(workspace.root())
-        .arg("--mcp")
-        .arg("searchtools")
-        // Long enough that it never fires: the lock is released as soon as the
-        // phase that names it arrives, so this test costs the fixture build
-        // plus a lock poll, not a budget.
-        .env(MCP_ANALYZER_REQUEST_BUDGET_SECS_ENV, "60")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bifrost");
+    let mut child = common::ignore_home::IsolatedCommand::new(Command::new(
+        common::mcp_server::mcp_server_binary(),
+    ))
+    .arg("--root")
+    .arg(workspace.root())
+    .arg("--mcp")
+    .arg("searchtools")
+    // Long enough that it never fires: the lock is released as soon as the
+    // phase that names it arrives, so this test costs the fixture build
+    // plus a lock poll, not a budget.
+    .env(MCP_ANALYZER_REQUEST_BUDGET_SECS_ENV, "60")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("spawn bifrost");
     let mut stdin = child.stdin.take().expect("stdin");
     let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
     let mut stderr = DrainedStderr::spawn(child.stderr.take().expect("stderr"));
@@ -5268,18 +5368,20 @@ fn a_cold_index_build_reports_and_clears_the_build_lock_holder() {
     let purpose = "building the analyzer for another worktree";
     let held = brokk_bifrost_core::cache_gc::AnalyzerCacheBuildLock::acquire(&db_path, purpose)
         .expect("hold the cold build lock");
-    let mut child = Command::new(common::mcp_server::mcp_server_binary())
-        .arg("--root")
-        .arg(workspace.root())
-        .arg("--mcp")
-        .arg("searchtools")
-        .env("BIFROST_CACHE_DIR", &cache_dir)
-        .env_remove(MCP_ANALYZER_REQUEST_BUDGET_SECS_ENV)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn bifrost");
+    let mut child = common::ignore_home::IsolatedCommand::new(Command::new(
+        common::mcp_server::mcp_server_binary(),
+    ))
+    .arg("--root")
+    .arg(workspace.root())
+    .arg("--mcp")
+    .arg("searchtools")
+    .env("BIFROST_CACHE_DIR", &cache_dir)
+    .env_remove(MCP_ANALYZER_REQUEST_BUDGET_SECS_ENV)
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .expect("spawn bifrost");
     let mut stdin = child.stdin.take().expect("stdin");
     let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
     let mut stderr = DrainedStderr::spawn(child.stderr.take().expect("stderr"));
@@ -6929,16 +7031,14 @@ fn codex_sandbox_metadata(root: &std::path::Path, thread_id: &str) -> Value {
     codex_search_symbols_call(0, root, thread_id, "unused")["params"]["_meta"].clone()
 }
 
-fn spawn_server(root: &std::path::Path, mode: &str, extra_args: &[&str]) -> std::process::Child {
-    let request_budget = FUNCTIONAL_TEST_MCP_REQUEST_BUDGET_SECS.to_string();
-    common::mcp_server::spawn_mcp_server(
-        common::mcp_server::mcp_server_binary(),
-        root,
-        mode,
-        extra_args,
-        &[(MCP_ANALYZER_REQUEST_BUDGET_SECS_ENV, &request_budget)],
-    )
-    .expect("spawn bifrost")
+fn spawn_server(
+    root: &std::path::Path,
+    mode: &str,
+    extra_args: &[&str],
+) -> common::ignore_home::IsolatedChild {
+    mcp_server_command(root, mode, extra_args)
+        .spawn()
+        .expect("spawn bifrost")
 }
 
 const PROFILED_STDERR_TAIL_BYTES: usize = 64 * 1024;
@@ -7086,15 +7186,19 @@ impl Read for ProfiledStderrDrain {
     }
 }
 
-fn mcp_server_command(root: &std::path::Path, mode: &str, extra_args: &[&str]) -> Command {
+fn mcp_server_command(
+    root: &std::path::Path,
+    mode: &str,
+    extra_args: &[&str],
+) -> common::ignore_home::IsolatedCommand {
     let request_budget = FUNCTIONAL_TEST_MCP_REQUEST_BUDGET_SECS.to_string();
-    common::mcp_server::mcp_server_command(
+    common::ignore_home::IsolatedCommand::new(common::mcp_server::mcp_server_command(
         common::mcp_server::mcp_server_binary(),
         root,
         mode,
         extra_args,
         &[(MCP_ANALYZER_REQUEST_BUDGET_SECS_ENV, &request_budget)],
-    )
+    ))
 }
 
 /// Bound execution in functional tests independently of preparation, which
@@ -7205,12 +7309,17 @@ fn light_lookup_overtakes_long_usage_scan() {
     // budget: the measured calls below keep their production interactive
     // budgets. Under concurrent suites the benchmark budget expired during
     // the warm-up (#10711).
-    let mut child = common::mcp_server::spawn_mcp_server_at_production_budget(
-        common::mcp_server::mcp_server_binary(),
-        workspace.root(),
-        "searchtools",
-    )
-    .expect("spawn bifrost");
+    let mut child =
+        common::ignore_home::IsolatedCommand::new(common::mcp_server::mcp_server_command(
+            common::mcp_server::mcp_server_binary(),
+            workspace.root(),
+            "searchtools",
+            &[],
+            &[],
+        ))
+        .env_remove(MCP_ANALYZER_REQUEST_BUDGET_SECS_ENV)
+        .spawn()
+        .expect("spawn bifrost");
     let mut stdin = child.stdin.take().expect("stdin");
     let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
     let mut stderr = DrainedStderr::spawn(child.stderr.take().expect("stderr"));
@@ -7304,8 +7413,10 @@ fn light_lookup_overtakes_long_usage_scan() {
     let _ = child.wait();
 }
 
-fn spawn_rootless_server(cwd: &std::path::Path, mode: &str) -> std::process::Child {
-    let mut command = Command::new(common::mcp_server::mcp_server_binary());
+fn spawn_rootless_server(cwd: &std::path::Path, mode: &str) -> common::ignore_home::IsolatedChild {
+    let mut command = common::ignore_home::IsolatedCommand::new(Command::new(
+        common::mcp_server::mcp_server_binary(),
+    ));
     // See `apply_test_request_budget`: a wire test asserts protocol behavior,
     // not cold-start latency.
     apply_test_request_budget(&mut command);
@@ -7320,10 +7431,12 @@ fn spawn_rootless_server(cwd: &std::path::Path, mode: &str) -> std::process::Chi
         .expect("spawn rootless bifrost")
 }
 
-fn spawn_server_no_args(cwd: &std::path::Path) -> std::process::Child {
+fn spawn_server_no_args(cwd: &std::path::Path) -> common::ignore_home::IsolatedChild {
     // No mode: the compatibility contract is MCP searchtools. No --root: the
     // server must default its root to the working directory.
-    let mut command = Command::new(common::mcp_server::mcp_server_binary());
+    let mut command = common::ignore_home::IsolatedCommand::new(Command::new(
+        common::mcp_server::mcp_server_binary(),
+    ));
     // See `apply_test_request_budget`: a wire test asserts protocol behavior,
     // not cold-start latency.
     apply_test_request_budget(&mut command);
@@ -7338,6 +7451,18 @@ fn spawn_server_no_args(cwd: &std::path::Path) -> std::process::Child {
 
 #[path = "server/measured_progress.rs"]
 mod measured_progress;
+
+#[path = "server/activation_reuse.rs"]
+mod activation_reuse;
+
+#[path = "../../../test-support/git.rs"]
+mod test_git;
+
+#[path = "server/manual_update_incomplete_diff.rs"]
+mod manual_update_incomplete_diff;
+
+#[path = "server/update_to_revision.rs"]
+mod update_to_revision;
 
 #[test]
 fn bifrost_mcp_cli_mode_is_rejected() {
@@ -8176,6 +8301,7 @@ fn legacy_request_metadata_cannot_authorize_rootless_workspace() {
 fn usage_scans_reject_malformed_scope_arguments() {
     use brokk_bifrost_mcp::searchtools_service::{SearchToolsService, SearchToolsServiceErrorCode};
 
+    let _ignore_home = common::ignore_home::IsolatedIgnoreHome::new();
     let project = InlineTestProject::with_language(Language::Rust)
         .file("main.rs", "pub struct Target;\n")
         .build();
@@ -8344,6 +8470,7 @@ fn active_workspace_reports_unavailable_semantic_activation() {
 fn symbol_sources_accepts_exact_source_byte_budget() {
     use brokk_bifrost_mcp::searchtools_service::SearchToolsService;
 
+    let _ignore_home = common::ignore_home::IsolatedIgnoreHome::new();
     let root = TempDir::new().expect("workspace");
     let mut symbols = Vec::new();
     for index in 0..16 {
@@ -8405,4 +8532,694 @@ fn list_function_sources_with_annotated_java_bound() {
     );
     drop(stdin);
     assert!(child.wait().expect("wait bifrost").success());
+}
+
+const RESIDENT_RUST_OWNER_CARGO_TOML: &str = r#"[package]
+name = "owner-index"
+version = "0.1.0"
+edition = "2024"
+"#;
+
+const RESIDENT_RUST_OWNER_LIB_RS: &str = r#"mod pricing;
+mod taxes;
+
+pub struct PriceCalculator {
+    pub subtotal: u64,
+}
+"#;
+
+const RESIDENT_RUST_OWNER_PRICING_RS: &str = r#"use super::PriceCalculator;
+
+impl PriceCalculator {
+    pub fn total() -> u64 {
+        10
+    }
+}
+"#;
+
+const RESIDENT_RUST_OWNER_TAXES_RS: &str = r#"use super::PriceCalculator;
+
+impl PriceCalculator {
+    pub fn total_tax() -> u64 {
+        2
+    }
+}
+"#;
+
+const RESIDENT_RUST_OWNER_POLICY: &str = r#"(policy
+  :schema-version 1
+  :id "test.resident.price-methods"
+  :name "PriceCalculator methods"
+  :message "matched PriceCalculator method"
+  :severity warning
+  :analysis (analysis
+    :type match
+    :selector (rql :schema-version 1
+      (language rust
+        (inside-decl
+          (class :name "PriceCalculator" :capture "owner" :has (declaration :name "subtotal"))
+          (method))))))
+"#;
+
+const RESIDENT_PY_EVAL_POLICY: &str = r#"(policy
+  :schema-version 1
+  :id "test.resident.py-eval"
+  :name "Python eval"
+  :message "matched python eval"
+  :severity warning
+  :analysis (analysis
+    :type match
+    :selector (rql :schema-version 1
+      (language python
+        (call :name "eval")))))
+"#;
+
+fn init_committed_git_repo(root: &std::path::Path) {
+    let repo = Repository::init(root).expect("init fixture git repo");
+    let mut index = repo.index().expect("fixture git index");
+    index
+        .add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+        .expect("stage fixture files");
+    index.write().expect("write fixture index");
+    let tree_id = index.write_tree().expect("write fixture tree");
+    let tree = repo.find_tree(tree_id).expect("find fixture tree");
+    let sig = Signature::now("Test User", "test@example.com").expect("git signature");
+    repo.commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])
+        .expect("initial commit");
+}
+
+fn spawn_watched_resident_server(
+    root: &std::path::Path,
+    cache_root: &std::path::Path,
+) -> (
+    common::ignore_home::IsolatedChild,
+    std::process::ChildStdin,
+    BufReader<std::process::ChildStdout>,
+    DrainedStderr,
+) {
+    let mut child = mcp_server_command(root, "searchtools", &[])
+        .env("BIFROST_MCP_FILE_WATCHER", "on")
+        .env("BIFROST_TIMING", "1")
+        .env("BIFROST_CACHE_ROOT", cache_root)
+        .spawn()
+        .expect("spawn watched resident mcp server");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut stderr = DrainedStderr::spawn(child.stderr.take().expect("stderr"));
+    initialize_session(&mut stdin, &mut reader, &mut stderr);
+    (child, stdin, reader, stderr)
+}
+
+fn sorted_projected_findings_json(report: &Value, seed_path: Option<&str>) -> String {
+    let mut findings: Vec<Value> = report["runs"][0]["findings"]
+        .as_array()
+        .expect("findings array")
+        .iter()
+        .filter(|finding| match seed_path {
+            Some(path) => finding["primary"]["path"].as_str() == Some(path),
+            None => true,
+        })
+        .cloned()
+        .collect();
+    findings.sort_by(|left, right| {
+        left["id"]
+            .as_str()
+            .unwrap_or_default()
+            .cmp(right["id"].as_str().unwrap_or_default())
+    });
+    serde_json::to_string(&findings).expect("serialize findings")
+}
+
+#[test]
+#[hardwon(
+    "#14240: a warm scoped Rust policy lost its crate-root owner outside the selected sources"
+)]
+fn resident_selected_roots_rust_nonlexical_owner_and_warm_sequence() {
+    let fixture = TempDir::new().expect("fixture dir");
+    let root = fixture.path();
+    fs::create_dir_all(root.join("src")).expect("src dir");
+    fs::create_dir_all(root.join("policies")).expect("policies dir");
+    fs::write(root.join("Cargo.toml"), RESIDENT_RUST_OWNER_CARGO_TOML).expect("Cargo.toml");
+    fs::write(root.join("src/lib.rs"), RESIDENT_RUST_OWNER_LIB_RS).expect("lib.rs");
+    fs::write(root.join("src/pricing.rs"), RESIDENT_RUST_OWNER_PRICING_RS).expect("pricing.rs");
+    fs::write(root.join("src/taxes.rs"), RESIDENT_RUST_OWNER_TAXES_RS).expect("taxes.rs");
+    fs::write(
+        root.join("policies/price-methods.rqlp"),
+        RESIDENT_RUST_OWNER_POLICY,
+    )
+    .expect("policy");
+    init_committed_git_repo(root);
+
+    // Independent fresh whole-U reference with its own cache and incremental: false.
+    let oracle_cache = TempDir::new().expect("oracle cache");
+    let (mut oracle_child, mut oracle_in, mut oracle_out, mut oracle_err) =
+        spawn_watched_resident_server(root, oracle_cache.path());
+    let oracle_reply = call_tool(
+        &mut oracle_in,
+        &mut oracle_out,
+        &mut oracle_err,
+        1,
+        "run_policy",
+        json!({
+            "policy_files": ["policies/price-methods.rqlp"],
+            "evaluation_date": "2026-11-19",
+            "fail_on": "warning",
+            "incremental": false
+        }),
+    );
+    assert_eq!(oracle_reply["result"]["isError"], false, "{oracle_reply}");
+    let oracle_content = &oracle_reply["result"]["structuredContent"];
+    assert_eq!(oracle_content["status"], "finding", "{oracle_reply}");
+    assert_eq!(oracle_content["exit_status"], 1, "{oracle_reply}");
+    assert_eq!(
+        oracle_content["report"]["runs"][0]["completion"]["type"], "complete",
+        "{oracle_reply}"
+    );
+    assert_eq!(
+        oracle_content["report"]["runs"][0]["findings"]
+            .as_array()
+            .expect("oracle findings")
+            .len(),
+        2,
+        "{oracle_reply}"
+    );
+    drop(oracle_in);
+    assert!(oracle_child.wait().expect("wait oracle").success());
+
+    // Warm resident server: S1 -> disjoint S2 -> whole.
+    let resident_cache = TempDir::new().expect("resident cache");
+    let (mut child, mut stdin, mut reader, mut stderr) =
+        spawn_watched_resident_server(root, resident_cache.path());
+    let pid = child.id();
+    let warm = call_tool(
+        &mut stdin,
+        &mut reader,
+        &mut stderr,
+        1,
+        "search_symbols",
+        json!({"patterns": ["PriceCalculator"]}),
+    );
+    assert_eq!(warm["result"]["isError"], false, "{warm}");
+    assert!(
+        warm.to_string().contains("PriceCalculator"),
+        "lib.rs must be indexed in resident: {warm}"
+    );
+    let builds_after_startup = stderr
+        .text_so_far()
+        .matches("WorkspaceAnalyzer::build")
+        .count();
+    assert!(
+        builds_after_startup >= 1,
+        "positive control: startup build must appear in timed stderr"
+    );
+
+    // S1: [Cargo.toml, src/pricing.rs] (excluding src/lib.rs).
+    let s1 = call_tool(
+        &mut stdin,
+        &mut reader,
+        &mut stderr,
+        2,
+        "run_policy",
+        json!({
+            "policy_files": ["policies/price-methods.rqlp"],
+            "selected_roots": ["Cargo.toml", "src/pricing.rs"],
+            "evaluation_date": "2026-11-19",
+            "fail_on": "warning"
+        }),
+    );
+    assert_eq!(s1["result"]["isError"], false, "{s1}");
+    let s1_content = &s1["result"]["structuredContent"];
+    assert_eq!(s1_content["status"], "finding", "{s1}");
+    assert_eq!(s1_content["exit_status"], 1, "{s1}");
+    assert_eq!(
+        s1_content["report"]["runs"][0]["completion"]["type"], "complete",
+        "{s1}"
+    );
+    assert_eq!(
+        s1_content["report"]["runs"][0]["scope"]["kind"], "selected-roots",
+        "{s1}"
+    );
+    assert_eq!(
+        s1_content["report"]["runs"][0]["scope"]["seed_files"],
+        json!(["Cargo.toml", "src/pricing.rs"]),
+        "{s1}"
+    );
+    assert_eq!(
+        s1_content["report"]["runs"][0]["diagnostics"]
+            .as_array()
+            .expect("s1 diagnostics")
+            .len(),
+        0,
+        "{s1}"
+    );
+    assert_eq!(
+        sorted_projected_findings_json(&s1_content["report"], None),
+        sorted_projected_findings_json(&oracle_content["report"], Some("src/pricing.rs")),
+        "S1 findings/evidence must match fresh whole-U projection byte-for-byte"
+    );
+    assert_eq!(child.id(), pid);
+    assert_eq!(
+        stderr
+            .text_so_far()
+            .matches("WorkspaceAnalyzer::build")
+            .count(),
+        builds_after_startup,
+        "S1 must execute on the resident analyzer without nested scoped builds"
+    );
+
+    // Disjoint S2: [Cargo.toml, src/taxes.rs] (excluding src/lib.rs).
+    let s2 = call_tool(
+        &mut stdin,
+        &mut reader,
+        &mut stderr,
+        3,
+        "run_policy",
+        json!({
+            "policy_files": ["policies/price-methods.rqlp"],
+            "selected_roots": ["Cargo.toml", "src/taxes.rs"],
+            "evaluation_date": "2026-11-19",
+            "fail_on": "warning"
+        }),
+    );
+    assert_eq!(s2["result"]["isError"], false, "{s2}");
+    let s2_content = &s2["result"]["structuredContent"];
+    assert_eq!(s2_content["status"], "finding", "{s2}");
+    assert_eq!(s2_content["exit_status"], 1, "{s2}");
+    assert_eq!(
+        s2_content["report"]["runs"][0]["completion"]["type"], "complete",
+        "{s2}"
+    );
+    assert_eq!(
+        s2_content["report"]["runs"][0]["scope"]["kind"], "selected-roots",
+        "{s2}"
+    );
+    assert_eq!(
+        s2_content["report"]["runs"][0]["scope"]["seed_files"],
+        json!(["Cargo.toml", "src/taxes.rs"]),
+        "{s2}"
+    );
+    assert_eq!(
+        s2_content["report"]["runs"][0]["diagnostics"]
+            .as_array()
+            .expect("s2 diagnostics")
+            .len(),
+        0,
+        "{s2}"
+    );
+    assert_eq!(
+        sorted_projected_findings_json(&s2_content["report"], None),
+        sorted_projected_findings_json(&oracle_content["report"], Some("src/taxes.rs")),
+        "S2 findings/evidence must match fresh whole-U projection byte-for-byte"
+    );
+    assert_eq!(child.id(), pid);
+    assert_eq!(
+        stderr
+            .text_so_far()
+            .matches("WorkspaceAnalyzer::build")
+            .count(),
+        builds_after_startup,
+        "S2 must execute on the resident analyzer without nested scoped builds"
+    );
+
+    // Whole run (absent selected_roots) on the same warm resident server.
+    let whole = call_tool(
+        &mut stdin,
+        &mut reader,
+        &mut stderr,
+        4,
+        "run_policy",
+        json!({
+            "policy_files": ["policies/price-methods.rqlp"],
+            "evaluation_date": "2026-11-19",
+            "fail_on": "warning"
+        }),
+    );
+    assert_eq!(whole["result"]["isError"], false, "{whole}");
+    let whole_content = &whole["result"]["structuredContent"];
+    assert_eq!(whole_content["status"], "finding", "{whole}");
+    assert_eq!(whole_content["exit_status"], 1, "{whole}");
+    assert_eq!(
+        whole_content["report"]["runs"][0]["completion"]["type"], "complete",
+        "{whole}"
+    );
+    assert!(
+        whole_content["report"]["runs"][0].get("scope").is_none()
+            || whole_content["report"]["runs"][0]["scope"].is_null(),
+        "absent selected_roots keeps legacy whole-workspace scope: {whole}"
+    );
+    assert_eq!(
+        sorted_projected_findings_json(&whole_content["report"], None),
+        sorted_projected_findings_json(&oracle_content["report"], None),
+        "warm whole run must match fresh whole-U reference byte-for-byte"
+    );
+    assert_eq!(child.id(), pid);
+    assert_eq!(
+        stderr
+            .text_so_far()
+            .matches("WorkspaceAnalyzer::build")
+            .count(),
+        builds_after_startup,
+        "warm whole run must reuse the resident analyzer"
+    );
+
+    drop(stdin);
+    assert!(child.wait().expect("wait resident").success());
+}
+
+#[test]
+fn resident_selected_roots_unrelated_refusal_does_not_block_while_selected_refusal_is_incomplete() {
+    let fixture = TempDir::new().expect("fixture dir");
+    let root = fixture.path();
+    fs::create_dir_all(root.join("src")).expect("src dir");
+    fs::create_dir_all(root.join("policies")).expect("policies dir");
+    fs::write(root.join("Cargo.toml"), RESIDENT_RUST_OWNER_CARGO_TOML).expect("Cargo.toml");
+    fs::write(root.join("src/lib.rs"), RESIDENT_RUST_OWNER_LIB_RS).expect("lib.rs");
+    fs::write(root.join("src/pricing.rs"), RESIDENT_RUST_OWNER_PRICING_RS).expect("pricing.rs");
+    fs::write(root.join("src/taxes.rs"), RESIDENT_RUST_OWNER_TAXES_RS).expect("taxes.rs");
+    // Stable binary-refused Python file elsewhere in the workspace.
+    fs::write(
+        root.join("broken.py"),
+        b"\xff\xfe\x00def broken(x):\n    eval(x)\n",
+    )
+    .expect("broken.py");
+    fs::write(
+        root.join("policies/price-methods.rqlp"),
+        RESIDENT_RUST_OWNER_POLICY,
+    )
+    .expect("rust policy");
+    fs::write(root.join("policies/py-eval.rqlp"), RESIDENT_PY_EVAL_POLICY).expect("py policy");
+    init_committed_git_repo(root);
+
+    let cache = TempDir::new().expect("cache root");
+    let (mut child, mut stdin, mut reader, mut stderr) =
+        spawn_watched_resident_server(root, cache.path());
+    let pid = child.id();
+    let warm = call_tool(
+        &mut stdin,
+        &mut reader,
+        &mut stderr,
+        1,
+        "search_symbols",
+        json!({"patterns": ["PriceCalculator"]}),
+    );
+    assert_eq!(warm["result"]["isError"], false, "{warm}");
+    let builds_after_startup = stderr
+        .text_so_far()
+        .matches("WorkspaceAnalyzer::build")
+        .count();
+    assert!(builds_after_startup >= 1);
+
+    // Unrelated binary-refused Python file must NOT block a selected Rust run.
+    let rust_selected = call_tool(
+        &mut stdin,
+        &mut reader,
+        &mut stderr,
+        2,
+        "run_policy",
+        json!({
+            "policy_files": ["policies/price-methods.rqlp"],
+            "selected_roots": ["Cargo.toml", "src/pricing.rs"],
+            "evaluation_date": "2026-11-19",
+            "fail_on": "warning"
+        }),
+    );
+    assert_eq!(rust_selected["result"]["isError"], false, "{rust_selected}");
+    let rust_content = &rust_selected["result"]["structuredContent"];
+    assert_eq!(rust_content["status"], "finding", "{rust_selected}");
+    assert_eq!(rust_content["exit_status"], 1, "{rust_selected}");
+    assert_eq!(
+        rust_content["report"]["runs"][0]["completion"]["type"], "complete",
+        "{rust_selected}"
+    );
+    assert_eq!(
+        rust_content["report"]["runs"][0]["scope"]["seed_files"],
+        json!(["Cargo.toml", "src/pricing.rs"]),
+        "{rust_selected}"
+    );
+    assert_eq!(
+        rust_content["report"]["runs"][0]["findings"]
+            .as_array()
+            .expect("findings")
+            .len(),
+        1,
+        "{rust_selected}"
+    );
+
+    // Selecting the refused Python file itself must yield typed incompleteness.
+    let py_refused = call_tool(
+        &mut stdin,
+        &mut reader,
+        &mut stderr,
+        3,
+        "run_policy",
+        json!({
+            "policy_files": ["policies/py-eval.rqlp"],
+            "selected_roots": ["broken.py"],
+            "evaluation_date": "2026-11-19",
+            "fail_on": "warning"
+        }),
+    );
+    assert_eq!(py_refused["result"]["isError"], false, "{py_refused}");
+    let py_content = &py_refused["result"]["structuredContent"];
+    assert_eq!(py_content["status"], "inconclusive", "{py_refused}");
+    assert_eq!(
+        py_content["report"]["runs"][0]["completion"]["type"], "inconclusive",
+        "refused selected file must yield typed incompleteness: {py_refused}"
+    );
+    assert!(
+        !py_content["report"]["runs"][0]["diagnostics"]
+            .as_array()
+            .expect("py_refused diagnostics")
+            .is_empty(),
+        "refused selected file must carry a typed diagnostic: {py_refused}"
+    );
+    assert_eq!(
+        py_content["report"]["runs"][0]["scope"]["kind"], "selected-roots",
+        "{py_refused}"
+    );
+    assert_eq!(
+        py_content["report"]["runs"][0]["scope"]["seed_files"],
+        json!(["broken.py"]),
+        "{py_refused}"
+    );
+    assert_eq!(child.id(), pid);
+    assert_eq!(
+        stderr
+            .text_so_far()
+            .matches("WorkspaceAnalyzer::build")
+            .count(),
+        builds_after_startup,
+        "neither call may build a nested scoped analyzer"
+    );
+
+    drop(stdin);
+    assert!(child.wait().expect("wait resident").success());
+}
+
+#[test]
+fn resident_selected_roots_rejects_diff_scoped_and_distinguishes_absent_from_empty() {
+    let fixture = TempDir::new().expect("fixture dir");
+    let root = fixture.path();
+    fs::create_dir_all(root.join("src")).expect("src dir");
+    fs::create_dir_all(root.join("policies")).expect("policies dir");
+    fs::write(root.join("Cargo.toml"), RESIDENT_RUST_OWNER_CARGO_TOML).expect("Cargo.toml");
+    fs::write(root.join("src/lib.rs"), RESIDENT_RUST_OWNER_LIB_RS).expect("lib.rs");
+    fs::write(root.join("src/pricing.rs"), RESIDENT_RUST_OWNER_PRICING_RS).expect("pricing.rs");
+    fs::write(root.join("src/taxes.rs"), RESIDENT_RUST_OWNER_TAXES_RS).expect("taxes.rs");
+    fs::write(
+        root.join("policies/price-methods.rqlp"),
+        RESIDENT_RUST_OWNER_POLICY,
+    )
+    .expect("policy");
+    init_committed_git_repo(root);
+
+    let cache = TempDir::new().expect("cache root");
+    let (mut child, mut stdin, mut reader, mut stderr) =
+        spawn_watched_resident_server(root, cache.path());
+    let pid = child.id();
+    let warm = call_tool(
+        &mut stdin,
+        &mut reader,
+        &mut stderr,
+        1,
+        "search_symbols",
+        json!({"patterns": ["PriceCalculator"]}),
+    );
+    assert_eq!(warm["result"]["isError"], false, "{warm}");
+    let builds_after_startup = stderr
+        .text_so_far()
+        .matches("WorkspaceAnalyzer::build")
+        .count();
+    assert!(builds_after_startup >= 1);
+
+    // selected_roots + diff_scoped rejected as invalid_params (-32602).
+    let mixed_diff_scoped = round_trip(
+        &mut stdin,
+        &mut reader,
+        &mut stderr,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "run_policy",
+                "arguments": {
+                    "policy_files": ["policies/price-methods.rqlp"],
+                    "selected_roots": ["src/pricing.rs"],
+                    "diff_base": "HEAD",
+                    "diff_scoped": true,
+                    "evaluation_date": "2026-11-19"
+                }
+            }
+        }),
+    );
+    assert_eq!(
+        mixed_diff_scoped["error"]["code"], -32602,
+        "{mixed_diff_scoped}"
+    );
+
+    // selected_roots + sources (non-empty AND explicit empty []) rejected as invalid_params (-32602).
+    for (id, sources_val) in [(3, json!(["src/pricing.rs"])), (9, json!([]))] {
+        let mixed_sources = round_trip(
+            &mut stdin,
+            &mut reader,
+            &mut stderr,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_policy",
+                    "arguments": {
+                        "policy_files": ["policies/price-methods.rqlp"],
+                        "selected_roots": ["src/pricing.rs"],
+                        "sources": sources_val,
+                        "evaluation_date": "2026-11-19"
+                    }
+                }
+            }),
+        );
+        assert_eq!(mixed_sources["error"]["code"], -32602, "{mixed_sources}");
+    }
+
+    // Outside workspace / directory / trailing slash / missing from generation rejected as invalid_params (-32602).
+    for (id, bad_path) in [
+        (4, "../outside.rs"),
+        (5, "src"),
+        (6, "src/missing.rs"),
+        (10, "src/pricing.rs/"),
+    ] {
+        let rejected = round_trip(
+            &mut stdin,
+            &mut reader,
+            &mut stderr,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "run_policy",
+                    "arguments": {
+                        "policy_files": ["policies/price-methods.rqlp"],
+                        "selected_roots": [bad_path],
+                        "evaluation_date": "2026-11-19"
+                    }
+                }
+            }),
+        );
+        assert_eq!(
+            rejected["error"]["code"], -32602,
+            "expected invalid_params for {bad_path}: {rejected}"
+        );
+    }
+
+    // Present-empty selected_roots: [] -> Complete with 0 findings and explicit empty seed_files.
+    let empty_selected = call_tool(
+        &mut stdin,
+        &mut reader,
+        &mut stderr,
+        7,
+        "run_policy",
+        json!({
+            "policy_files": ["policies/price-methods.rqlp"],
+            "selected_roots": [],
+            "evaluation_date": "2026-11-19",
+            "fail_on": "warning"
+        }),
+    );
+    assert_eq!(
+        empty_selected["result"]["isError"], false,
+        "{empty_selected}"
+    );
+    let empty_content = &empty_selected["result"]["structuredContent"];
+    assert_eq!(empty_content["status"], "clean", "{empty_selected}");
+    assert_eq!(empty_content["exit_status"], 0, "{empty_selected}");
+    assert_eq!(
+        empty_content["report"]["runs"][0]["completion"]["type"], "complete",
+        "{empty_selected}"
+    );
+    assert_eq!(
+        empty_content["report"]["runs"][0]["scope"]["kind"], "selected-roots",
+        "{empty_selected}"
+    );
+    assert_eq!(
+        empty_content["report"]["runs"][0]["scope"]["seed_files"],
+        json!([]),
+        "{empty_selected}"
+    );
+    assert_eq!(
+        empty_content["report"]["runs"][0]["findings"]
+            .as_array()
+            .expect("empty findings")
+            .len(),
+        0,
+        "{empty_selected}"
+    );
+
+    // Absent selected_roots -> whole workspace (2 findings, no selected-roots scope).
+    let absent_selected = call_tool(
+        &mut stdin,
+        &mut reader,
+        &mut stderr,
+        8,
+        "run_policy",
+        json!({
+            "policy_files": ["policies/price-methods.rqlp"],
+            "evaluation_date": "2026-11-19",
+            "fail_on": "warning"
+        }),
+    );
+    assert_eq!(
+        absent_selected["result"]["isError"], false,
+        "{absent_selected}"
+    );
+    let absent_content = &absent_selected["result"]["structuredContent"];
+    assert_eq!(absent_content["status"], "finding", "{absent_selected}");
+    assert_eq!(absent_content["exit_status"], 1, "{absent_selected}");
+    assert_eq!(
+        absent_content["report"]["runs"][0]["findings"]
+            .as_array()
+            .expect("whole findings")
+            .len(),
+        2,
+        "{absent_selected}"
+    );
+    assert!(
+        absent_content["report"]["runs"][0].get("scope").is_none()
+            || absent_content["report"]["runs"][0]["scope"].is_null(),
+        "{absent_selected}"
+    );
+
+    assert_eq!(child.id(), pid);
+    assert_eq!(
+        stderr
+            .text_so_far()
+            .matches("WorkspaceAnalyzer::build")
+            .count(),
+        builds_after_startup,
+        "no nested scoped analyzer may be built"
+    );
+
+    drop(stdin);
+    assert!(child.wait().expect("wait resident").success());
 }

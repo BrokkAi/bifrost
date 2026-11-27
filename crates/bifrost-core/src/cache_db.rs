@@ -88,7 +88,20 @@ const LEGACY_SEMANTIC_DB_FILE_NAME: &str = "semantic_cache.db";
 pub const LEGACY_ANALYZER_DB_FILE_NAME: &str = "analyzer_cache.db";
 /// The store file and the SQLite sidecars that belong to it.
 pub const STORE_FILE_SUFFIXES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
-const INITIAL_BUILD_LOCK_SUFFIX: &str = ".initial-build.lock";
+pub(crate) const INITIAL_BUILD_LOCK_SUFFIX: &str = ".initial-build.lock";
+/// Sidecar whose inode serializes summary passes across processes.
+pub const SUMMARY_PASS_LOCK_SUFFIX: &str = ".summary-pass.lock";
+
+// Ownership includes lock files, but SQLite copy/removal operations must keep
+// using STORE_FILE_SUFFIXES: unlinking a live lock would split its authority.
+fn open_store_file_suffixes() -> impl Iterator<Item = &'static str> {
+    STORE_FILE_SUFFIXES.into_iter().chain([
+        INITIAL_BUILD_LOCK_SUFFIX,
+        crate::cache_gc::BUILD_LOCK_HOLDER_SUFFIX,
+        crate::cache_gc::BUILD_LOCK_HOLDER_MARK_SUFFIX,
+        SUMMARY_PASS_LOCK_SUFFIX,
+    ])
+}
 /// Name prefix of a store copy staged for an upgrade, and of its SQLite
 /// sidecars. Nothing else in a cache directory starts with it.
 const STAGED_UPGRADE_PREFIX: &str = ".bifrost-cache-import";
@@ -213,6 +226,21 @@ pub fn test_pre_lookup_question_shapes_migration_version() -> i64 {
     POST_BASELINE_MIGRATIONS[index - 1].version
 }
 
+/// Registered predecessor of #13317's reloadable frontier evidence migration.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn test_pre_reloadable_frontier_evidence_migration_version() -> i64 {
+    let index = POST_BASELINE_MIGRATIONS
+        .iter()
+        .position(|migration| {
+            migration
+                .sql
+                .contains("CREATE TABLE rust_content_frontiers (")
+        })
+        .expect("registered reloadable frontier evidence migration");
+    POST_BASELINE_MIGRATIONS[index - 1].version
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub fn test_connection_through_migration(version: i64) -> Connection {
     disable_sqlite_memory_statistics();
@@ -230,6 +258,417 @@ pub fn test_connection_through_migration(version: i64) -> Connection {
     conn.pragma_update(None, "user_version", version)
         .expect("set historical schema version");
     conn
+}
+
+#[cfg(any(test, feature = "test-support"))]
+type SchemaObjectSql = (String, String);
+
+#[cfg(any(test, feature = "test-support"))]
+type SchemaDefinitionsByType =
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, SchemaObjectSql>>;
+
+#[cfg(any(test, feature = "test-support"))]
+fn schema_definitions_by_type(conn: &Connection) -> Result<SchemaDefinitionsByType> {
+    let mut by_type = SchemaDefinitionsByType::new();
+    for (object_type, name, raw_sql) in raw_schema_object_definitions(conn)? {
+        let normalized = normalize_schema_sql(&raw_sql);
+        by_type
+            .entry(object_type)
+            .or_default()
+            .insert(name, (raw_sql, normalized));
+    }
+    Ok(by_type)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn table_columns(conn: &Connection, table: &str, include_generated: bool) -> Result<Vec<String>> {
+    let sql = if include_generated {
+        "SELECT name FROM pragma_table_xinfo(?1) WHERE hidden IN (0, 2, 3) ORDER BY cid"
+    } else {
+        "SELECT name FROM pragma_table_xinfo(?1) WHERE hidden = 0 ORDER BY cid"
+    };
+    let mut statement = conn
+        .prepare(sql)
+        .map_err(|err| format!("cache DB table_xinfo error for {table}: {err}"))?;
+    statement
+        .query_map([table], |row| row.get(0))
+        .map_err(|err| format!("cache DB table_xinfo query error for {table}: {err}"))?
+        .collect::<std::result::Result<Vec<String>, _>>()
+        .map_err(|err| format!("cache DB table_xinfo row error for {table}: {err}"))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn table_is_without_rowid(conn: &Connection, table: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT wr != 0 FROM pragma_table_list(?1) WHERE schema = 'main' AND name = ?1",
+        [table],
+        |row| row.get(0),
+    )
+    .map_err(|err| format!("cache DB table_list error for {table}: {err}"))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn table_has_integer_primary_key(conn: &Connection, table: &str) -> Result<bool> {
+    let mut statement = conn
+        .prepare("SELECT type FROM pragma_table_xinfo(?1) WHERE pk > 0")
+        .map_err(|err| format!("cache DB table_xinfo pk error for {table}: {err}"))?;
+    let pk_types = statement
+        .query_map([table], |row| row.get::<_, String>(0))
+        .map_err(|err| format!("cache DB table_xinfo pk query error for {table}: {err}"))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|err| format!("cache DB table_xinfo pk row error for {table}: {err}"))?;
+    Ok(pk_types.len() == 1 && pk_types[0].eq_ignore_ascii_case("INTEGER"))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn unshadowed_rowid_alias(
+    target_columns: &[String],
+    source_columns: &[String],
+) -> Option<&'static str> {
+    ["_rowid_", "rowid", "oid"].into_iter().find(|alias| {
+        !target_columns
+            .iter()
+            .chain(source_columns.iter())
+            .any(|col| col.eq_ignore_ascii_case(alias))
+    })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn has_sqlite_sequence(conn: &Connection) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sqlite_sequence')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|err| format!("cache DB sqlite_sequence check error: {err}"))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn create_table_sql_uses_autoincrement(create_table_sql: &str) -> Result<bool> {
+    let probe = Connection::open_in_memory()
+        .map_err(|err| format!("cache DB autoincrement probe open error: {err}"))?;
+    probe
+        .execute_batch(create_table_sql)
+        .map_err(|err| format!("cache DB autoincrement probe create error: {err}"))?;
+    has_sqlite_sequence(&probe)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+struct RewindPragmaGuard<'a> {
+    conn: &'a mut Connection,
+    prior_foreign_keys: bool,
+    prior_legacy_alter_table: bool,
+    restored: bool,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl<'a> RewindPragmaGuard<'a> {
+    fn enter(conn: &'a mut Connection) -> Result<Self> {
+        let prior_foreign_keys: bool = conn
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .map_err(|err| format!("read foreign_keys pragma error: {err}"))?;
+        let prior_legacy_alter_table: bool = conn
+            .pragma_query_value(None, "legacy_alter_table", |row| row.get(0))
+            .map_err(|err| format!("read legacy_alter_table pragma error: {err}"))?;
+        let guard = Self {
+            conn,
+            prior_foreign_keys,
+            prior_legacy_alter_table,
+            restored: false,
+        };
+        guard
+            .conn
+            .pragma_update(None, "foreign_keys", false)
+            .map_err(|err| format!("disable foreign_keys for schema rewind error: {err}"))?;
+        guard
+            .conn
+            .pragma_update(None, "legacy_alter_table", true)
+            .map_err(|err| format!("enable legacy_alter_table for schema rewind error: {err}"))?;
+        Ok(guard)
+    }
+
+    fn restore(mut self) -> Result<()> {
+        self.restored = true;
+        let legacy_result = self
+            .conn
+            .pragma_update(None, "legacy_alter_table", self.prior_legacy_alter_table)
+            .map_err(|err| format!("restore legacy_alter_table pragma error: {err}"));
+        let fk_result = self
+            .conn
+            .pragma_update(None, "foreign_keys", self.prior_foreign_keys)
+            .map_err(|err| format!("restore foreign_keys pragma error: {err}"));
+        legacy_result.and(fk_result)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for RewindPragmaGuard<'_> {
+    fn drop(&mut self) {
+        if !self.restored {
+            let _ =
+                self.conn
+                    .pragma_update(None, "legacy_alter_table", self.prior_legacy_alter_table);
+            let _ = self
+                .conn
+                .pragma_update(None, "foreign_keys", self.prior_foreign_keys);
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn rewind_schema_in_transaction(
+    conn: &mut Connection,
+    target_conn: &Connection,
+    target_version: i64,
+) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    use std::collections::BTreeSet;
+
+    let target_defs = schema_definitions_by_type(target_conn)?;
+    let current_defs = schema_definitions_by_type(conn)?;
+    let tx = conn
+        .transaction()
+        .map_err(|err| format!("cache DB rewind transaction error: {err}"))?;
+
+    // Drop added or modified dependent objects before tables: triggers, views, indexes.
+    for (object_type, drop_keyword) in
+        [("trigger", "TRIGGER"), ("view", "VIEW"), ("index", "INDEX")]
+    {
+        if let Some(current_objects) = current_defs.get(object_type) {
+            let target_objects = target_defs.get(object_type);
+            for (name, (_, current_norm)) in current_objects {
+                let matches_target = target_objects
+                    .and_then(|map| map.get(name))
+                    .is_some_and(|(_, target_norm)| target_norm == current_norm);
+                if !matches_target {
+                    tx.execute_batch(&format!(
+                        "DROP {drop_keyword} IF EXISTS {};",
+                        quote_sqlite_identifier(name)
+                    ))
+                    .map_err(|err| {
+                        format!("cache DB rewind drop {object_type} {name} error: {err}")
+                    })?;
+                }
+            }
+        }
+    }
+
+    // Drop tables introduced after target_version.
+    if let Some(current_tables) = current_defs.get("table") {
+        let target_tables = target_defs.get("table");
+        for name in current_tables.keys() {
+            if !target_tables.is_some_and(|map| map.contains_key(name)) {
+                tx.execute_batch(&format!("DROP TABLE {};", quote_sqlite_identifier(name)))
+                    .map_err(|err| format!("cache DB rewind drop table {name} error: {err}"))?;
+            }
+        }
+    }
+
+    // Rebuild tables whose definition changed (e.g., added columns or constraint edits),
+    // preserving common ordinary target columns (copying from ordinary or generated
+    // source columns), implicit rowids when applicable, and sqlite_sequence high-water marks.
+    if let (Some(target_tables), Some(current_tables)) =
+        (target_defs.get("table"), current_defs.get("table"))
+    {
+        let route_input_intervals = "rust_package_route_input_versions";
+        let discard_route_input_witnesses = current_tables.contains_key(route_input_intervals)
+            && !target_tables.contains_key(route_input_intervals);
+        for (name, (target_raw, target_norm)) in target_tables {
+            let Some((_, current_norm)) = current_tables.get(name) else {
+                continue;
+            };
+            if current_norm == target_norm {
+                continue;
+            }
+            let target_ordinary = table_columns(target_conn, name, false)?;
+            let target_all = table_columns(target_conn, name, true)?;
+            let current_selectable = table_columns(&tx, name, true)?;
+            let current_selectable_set: BTreeSet<&str> =
+                current_selectable.iter().map(String::as_str).collect();
+            let common_columns: Vec<String> = target_ordinary
+                .into_iter()
+                .filter(|col| current_selectable_set.contains(col.as_str()))
+                .collect();
+            let implicit_rowid_alias = if !table_is_without_rowid(target_conn, name)?
+                && !table_is_without_rowid(&tx, name)?
+                && !table_has_integer_primary_key(target_conn, name)?
+            {
+                unshadowed_rowid_alias(&target_all, &current_selectable)
+            } else {
+                None
+            };
+            let saved_seq: Option<i64> = if has_sqlite_sequence(&tx)? {
+                tx.query_row(
+                    "SELECT seq FROM sqlite_sequence WHERE name = ?1",
+                    [name],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|err| format!("cache DB read sqlite_sequence error for {name}: {err}"))?
+            } else {
+                None
+            };
+            let target_uses_autoincrement =
+                saved_seq.is_some() && create_table_sql_uses_autoincrement(target_raw)?;
+
+            let temp_name = format!("__bifrost_rewind_{name}");
+            let quoted_name = quote_sqlite_identifier(name);
+            let quoted_temp = quote_sqlite_identifier(&temp_name);
+            tx.execute_batch(&format!(
+                "ALTER TABLE {quoted_name} RENAME TO {quoted_temp};"
+            ))
+            .map_err(|err| format!("cache DB rewind rename table {name} error: {err}"))?;
+            tx.execute_batch(target_raw)
+                .map_err(|err| format!("cache DB rewind recreate table {name} error: {err}"))?;
+
+            let mut col_exprs: Vec<String> = Vec::new();
+            if let Some(rowid_alias) = implicit_rowid_alias {
+                col_exprs.push(rowid_alias.to_string());
+            }
+            col_exprs.extend(
+                common_columns
+                    .iter()
+                    .map(|col| quote_sqlite_identifier(col)),
+            );
+            // Independent route input intervals have no legacy route_set_id.
+            // Their witnesses are disposable and the older writer rebuilds them.
+            let discard_rows = discard_route_input_witnesses
+                && matches!(
+                    name.as_str(),
+                    "rust_package_route_input_reads"
+                        | "rust_package_route_source_inputs"
+                        | "rust_package_route_unit_inputs"
+                );
+            if !discard_rows && !col_exprs.is_empty() {
+                let cols_csv = col_exprs.join(", ");
+                tx.execute_batch(&format!(
+                    "INSERT INTO {quoted_name} ({cols_csv}) SELECT {cols_csv} FROM {quoted_temp};"
+                ))
+                .map_err(|err| format!("cache DB rewind copy table {name} error: {err}"))?;
+            }
+
+            if target_uses_autoincrement && let Some(saved_seq) = saved_seq {
+                let current_seq: Option<i64> = tx
+                    .query_row(
+                        "SELECT seq FROM sqlite_sequence WHERE name = ?1",
+                        [name],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|err| {
+                        format!("cache DB read rebuilt sqlite_sequence error for {name}: {err}")
+                    })?;
+                match current_seq {
+                    Some(current) => {
+                        tx.execute(
+                            "UPDATE sqlite_sequence SET seq = ?1 WHERE name = ?2",
+                            rusqlite::params![saved_seq.max(current), name],
+                        )
+                        .map_err(|err| {
+                            format!("cache DB update sqlite_sequence error for {name}: {err}")
+                        })?;
+                    }
+                    None => {
+                        tx.execute(
+                            "INSERT INTO sqlite_sequence (name, seq) VALUES (?1, ?2)",
+                            rusqlite::params![name, saved_seq],
+                        )
+                        .map_err(|err| {
+                            format!("cache DB insert sqlite_sequence error for {name}: {err}")
+                        })?;
+                    }
+                }
+            }
+
+            tx.execute_batch(&format!("DROP TABLE {quoted_temp};"))
+                .map_err(|err| {
+                    format!("cache DB rewind drop temp table {temp_name} error: {err}")
+                })?;
+        }
+    }
+
+    // Recreate tables that existed at target_version and were later dropped.
+    if let Some(target_tables) = target_defs.get("table") {
+        let current_tables = current_defs.get("table");
+        for (name, (target_raw, _)) in target_tables {
+            if !current_tables.is_some_and(|map| map.contains_key(name)) {
+                tx.execute_batch(target_raw)
+                    .map_err(|err| format!("cache DB rewind create table {name} error: {err}"))?;
+            }
+        }
+    }
+
+    // Recreate any missing indexes, views, and triggers from target_version (including
+    // those dropped when their owning table was rebuilt).
+    let after_tables = schema_definitions_by_type(&tx)?;
+    for object_type in ["index", "view", "trigger"] {
+        if let Some(target_objects) = target_defs.get(object_type) {
+            let existing_objects = after_tables.get(object_type);
+            for (name, (target_raw, _)) in target_objects {
+                if !existing_objects.is_some_and(|map| map.contains_key(name)) {
+                    tx.execute_batch(target_raw).map_err(|err| {
+                        format!("cache DB rewind create {object_type} {name} error: {err}")
+                    })?;
+                }
+            }
+        }
+    }
+
+    tx.pragma_update(None, "user_version", target_version)
+        .map_err(|err| format!("cache DB rewind set user_version error: {err}"))?;
+    tx.commit()
+        .map_err(|err| format!("cache DB rewind commit error: {err}"))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn rewind_schema_to_reference(
+    conn: &mut Connection,
+    target_conn: &Connection,
+    target_version: i64,
+) {
+    assert!(
+        conn.is_autocommit(),
+        "test_rewind_schema_to_migration requires an autocommit connection (no active transaction)"
+    );
+    let current_version =
+        cache_migration_version(conn).expect("read current cache DB user_version");
+    assert!(
+        current_version >= target_version,
+        "cannot rewind cache DB from version {current_version} to newer version {target_version}"
+    );
+
+    let guard = RewindPragmaGuard::enter(conn).expect("configure pragmas for schema rewind");
+    let rewind_result = rewind_schema_in_transaction(guard.conn, target_conn, target_version);
+    guard
+        .restore()
+        .expect("restore pragmas after schema rewind");
+
+    rewind_result.expect("rewind cache DB schema to target migration");
+    assert_eq!(
+        cache_migration_version(conn).expect("read rewound cache DB user_version"),
+        target_version
+    );
+    assert_eq!(
+        schema_object_definitions(conn).expect("read rewound cache DB schema"),
+        schema_object_definitions(target_conn).expect("read target cache DB schema"),
+        "rewound cache DB schema must match migration {target_version}"
+    );
+}
+
+/// Rewind an open cache DB's schema back to registered migration `target_version`,
+/// preserving rows in tables that existed at `target_version`.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn test_rewind_schema_to_migration(conn: &mut Connection, target_version: i64) {
+    assert!(
+        target_version == BASELINE_MIGRATION_VERSION
+            || POST_BASELINE_MIGRATIONS
+                .iter()
+                .any(|migration| migration.version == target_version),
+        "cache DB rewind target version {target_version} is not a registered migration"
+    );
+    let target_conn = test_connection_through_migration(target_version);
+    rewind_schema_to_reference(conn, &target_conn, target_version);
 }
 
 /// Exercise registered forward SQL with FK enforcement still enabled, unlike normal upgrades.
@@ -1114,6 +1553,173 @@ const POST_BASELINE_MIGRATIONS: &[CacheMigration] = &[
         version: 518,
         sql: include_str!("../migrations/cache/0518-rust-function-shapes.sql"),
     },
+    // BREAKING: older writers do not maintain the per-unit claim projection.
+    CacheMigration {
+        version: 531,
+        sql: include_str!("../migrations/cache/0531-rust-incremental-target-claims.sql"),
+    },
+    // COMPATIBLE: indexes and planner statistics only; existing writers can maintain them.
+    CacheMigration {
+        version: 532,
+        sql: include_str!("../migrations/cache/0532-resolution-fragment-cascade-indexes.sql"),
+    },
+    // BREAKING #13639: older readers do not retain producer-attested AST point aliases.
+    CacheMigration {
+        version: 533,
+        sql: include_str!("../migrations/cache/0533-program-point-source-sites.sql"),
+    },
+    // COMPATIBLE: bindings and receipts cascade on teardown by older binaries.
+    // Missing receipts and stale manifest versions fail closed on selection.
+    CacheMigration {
+        version: 534,
+        sql: include_str!("../migrations/cache/0534-rust-unit-manifest-bindings.sql"),
+    },
+    // COMPATIBLE #14451 (migration 0542): one additive column that defaults to open. An older
+    // binary reads no new column; its topology inserts omit the column and so
+    // read as open, which withholds Drop and Copy absence for qualified
+    // standard macro roots (fail closed) until a current binary re-derives the
+    // topology. Bifrost has no minimum-compatibility fence; this is the whole
+    // older-binary behavior.
+    CacheMigration {
+        version: 542,
+        sql: include_str!("../migrations/cache/0542-rust-topology-extern-prelude.sql"),
+    },
+    // COMPATIBLE (#11173 M5, 0543): two columns on derived Rust summary rows
+    // (declaration_kind, exact_fqn/fqn_ambiguous). Old rows are withdrawn and rederived by
+    // token. Fence: an older binary opens its own versioned cache file and refuses this
+    // newer user_version as DatabaseTooFarAhead.
+    CacheMigration {
+        version: 543,
+        sql: include_str!("../migrations/cache/0543-rust-summary-symbolic-facts.sql"),
+    },
+    // COMPATIBLE (0544): a covering reverse index and two nullable input-value
+    // columns; old rows hold NULL and fail a carried-reuse check closed (#11173). Fence: an
+    // older binary opens its own versioned cache file and refuses this newer user_version as
+    // DatabaseTooFarAhead.
+    CacheMigration {
+        version: 544,
+        sql: include_str!("../migrations/cache/0544-unit-summary-consumed-reverse.sql"),
+    },
+    // COMPATIBLE (0545): one defaulted column on the Rust summary export rows
+    // and a swap of its two partial unique indexes; older INSERTs take the default and no key
+    // collides. Fence: an older binary opens its own versioned cache file and refuses this
+    // newer user_version as DatabaseTooFarAhead.
+    CacheMigration {
+        version: 545,
+        sql: include_str!("../migrations/cache/0545-rust-summary-export-surface.sql"),
+    },
+    // BREAKING (#11187, 0546): withdraws every Rust unit summary (old gap
+    // evidence cannot be translated), adds the gap reference relation, and rebuilds two
+    // summary tables to add locality CHECKs (the export rebuild keeps 0543's declaration_kind,
+    // 0545's surface column and its unique indexes). It also rebuilds policy_read_keys and
+    // class_set_summary_reads to admit macro inventory decided keys, preserving legacy NULL
+    // keys for unsupported-key decoding to reject on reuse. Older binaries open their own v<version>
+    // cache file and refuse this one as DatabaseTooFarAhead. The Rust unit-summary derivation
+    // version moves with it (no per-file product reads the rebuilt tables, so the resolution
+    // bundle epoch does not).
+    CacheMigration {
+        version: 546,
+        sql: include_str!("../migrations/cache/0546-rust-summary-gap-references.sql"),
+    },
+    // BREAKING user_version fence: old writers cannot populate Rust interfaces.
+    // The Rust summary derivation lever excludes old NULL-interface summaries;
+    // migration 0547 preserves all rows and other languages retain output_digest.
+    CacheMigration {
+        version: 547,
+        sql: include_str!("../migrations/cache/0547-rust-unit-summary-interface.sql"),
+    },
+    // BREAKING: Rust topology foreign coordinates become nullable symbolic references.
+    // All Rust derivations are withdrawn; old binaries refuse user_version 0548.
+    CacheMigration {
+        version: 548,
+        sql: include_str!("../migrations/cache/0548-rust-symbolic-topology-references.sql"),
+    },
+    // COMPATIBLE (#13317): typed durable Rust frontier proofs reload after eviction/reopen.
+    CacheMigration {
+        version: 549,
+        sql: include_str!("../migrations/cache/0549-rust-reloadable-frontier-evidence.sql"),
+    },
+    // COMPATIBLE #15006:
+    // additive tables for never-reused workspace revision high-water marks,
+    // explicit crash-recovery records for `update_to_revision` candidates, and
+    // their Rust feature-projection backup rows. Older binaries ignore these
+    // tables; on open, the high-water mark advances from max live
+    // `workspace_revisions.revision` and recovery discards only explicit
+    // `pending_candidate_revisions` rows whose OS owner lock is free.
+    CacheMigration {
+        version: 550,
+        sql: include_str!("../migrations/cache/0550-update-to-revision-candidate-isolation.sql"),
+    },
+    // COMPATIBLE (#14196): persist partial-unit scope and workspace root dir on
+    // `rust_crate_topologies` for path-scoped Rust route completeness.
+    CacheMigration {
+        version: 551,
+        sql: include_str!("../migrations/cache/0551-rust-broad-partial-scope.sql"),
+    },
+    // COMPATIBLE (#11173): additive recipe; absent state is Unknown and forces full derivation.
+    CacheMigration {
+        version: 552,
+        sql: include_str!("../migrations/cache/0552-rust-summary-walk-state.sql"),
+    },
+    // COMPATIBLE (#11173): additive walk evidence; missing receipts remain unavailable.
+    CacheMigration {
+        version: 553,
+        sql: include_str!("../migrations/cache/0553-rust-summary-walk-rows.sql"),
+    },
+    // COMPATIBLE (#11173): additive durable Rust manifest-set digest; missing/never_computed is unavailable.
+    CacheMigration {
+        version: 554,
+        sql: include_str!("../migrations/cache/0554-rust-summary-manifest-set.sql"),
+    },
+    // COMPATIBLE (#15280): legacy peak-bearing products are recomputed.
+    CacheMigration {
+        version: 556,
+        sql: include_str!("../migrations/cache/0556-policy-unit-peak-tracked-bytes.sql"),
+    },
+    // BREAKING: route input intervals and exact publication coverage require a new writer.
+    CacheMigration {
+        version: 558,
+        sql: include_str!("../migrations/cache/0558-rust-package-route-input-intervals.sql"),
+    },
+    // COMPATIBLE (#14875): additive nullable extern-crate macro_use scope columns; legacy NULL fails closed to All.
+    CacheMigration {
+        version: 560,
+        sql: include_str!("../migrations/cache/0560-rust-extern-macro-use-scope.sql"),
+    },
+    // COMPATIBLE (#15125): additive nullable per-reader footprint digest;
+    // legacy NULL rows miss and regenerate (never match), and current-producer
+    // rows with NULL footprint_digest fail StoreError::corrupt.
+    CacheMigration {
+        version: 562,
+        sql: include_str!("../migrations/cache/0562-rust-frontier-footprint-digest.sql"),
+    },
+    // BREAKING (#13570 slice b; migration 0563): reclaiming
+    // header state, `workspace_revisions.retiring` and AUTOINCREMENT headers. Older binaries
+    // open their own `v<version>` file and refuse this one as DatabaseTooFarAhead.
+    CacheMigration {
+        version: 563,
+        sql: include_str!("../migrations/cache/0563-closed-version-reclaim.sql"),
+    },
+    // COMPATIBLE (#14160): the new Rust producer seals its own inventory decisions.
+    CacheMigration {
+        version: 564,
+        sql: include_str!("../migrations/cache/0564-rust-summary-inventory-decisions.sql"),
+    },
+    // COMPATIBLE (#15545): drop the Rust gap reference endpoint index.
+    CacheMigration {
+        version: 567,
+        sql: include_str!("../migrations/cache/0567-drop-rust-gap-references-endpoint-index.sql"),
+    },
+    // COMPATIBLE (#11173): additive placement products and revision coverage.
+    CacheMigration {
+        version: 568,
+        sql: include_str!("../migrations/cache/0568-rust-per-placement-root-routes.sql"),
+    },
+    // COMPATIBLE (#15546): add the primary-key-ordered Rust frontier footprint table.
+    CacheMigration {
+        version: 569,
+        sql: include_str!("../migrations/cache/0569-rust-frontier-footprints-pk-order.sql"),
+    },
 ];
 
 static CACHE_DB_FILE_NAME: Lazy<String> =
@@ -1133,14 +1739,14 @@ static CURRENT_SCHEMA_OBJECTS: Lazy<Vec<(String, String, String)>> = Lazy::new(|
     schema_object_definitions(&conn).expect("read current schema objects")
 });
 // SHA-256 of `schema_object_definitions` for the schema produced by every
-// migration above, after `normalize_schema_sql` removes SQL whitespace.
+// migration above, after `normalize_schema_sql` canonicalizes SQL formatting.
 // A current store validates its actual schema against this
 // pinned identity without rebuilding all historical schemas in a second,
 // in-memory database on every process start. The regression test below derives
 // the value through SQLite and forces this constant to move with a migration.
-const CURRENT_SCHEMA_OBJECTS_SHA256: [u8; 32] = [
-    49, 131, 217, 235, 16, 236, 53, 230, 48, 148, 205, 226, 75, 179, 219, 54, 232, 148, 26, 154,
-    156, 64, 129, 157, 132, 251, 161, 55, 166, 85, 9, 201,
+pub(crate) const CURRENT_SCHEMA_OBJECTS_SHA256: [u8; 32] = [
+    106, 16, 78, 207, 105, 136, 191, 239, 129, 250, 125, 241, 237, 251, 230, 208, 90, 37, 148, 118,
+    211, 56, 228, 211, 249, 130, 192, 63, 2, 89, 79, 195,
 ];
 pub const SQLITE_MIN_VERSION: (u32, u32, u32) = (3, 43, 0);
 // One primary-repository cache is intentionally shared by every linked worktree.
@@ -1150,7 +1756,7 @@ pub const SQLITE_MIN_VERSION: (u32, u32, u32) = (3, 43, 0);
 // ordinary serialization into a permanently failed semantic index. Keep SQLite
 // as the cross-process arbiter, but give queued writers enough time to take their
 // turn instead of requiring per-worktree database copies.
-const BUSY_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const BUSY_TIMEOUT: Duration = Duration::from_secs(120);
 /// What a collection's own connections wait for the store's write lock.
 ///
 /// The timeout above is deliberately twice the 60-second MCP request budget,
@@ -1160,7 +1766,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(120);
 /// ordinary SQLite serialization into an unexplained request timeout (#3170).
 /// A collection has nothing to deliver and no caller to disappoint, so it
 /// waits briefly and collects on the next cadence instead.
-const COLLECTION_BUSY_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const COLLECTION_BUSY_TIMEOUT: Duration = Duration::from_secs(3);
 /// Per-connection prepared-statement cache capacity. rusqlite defaults to 16,
 /// which is far too small for our query surface: `format!`-spliced predicates
 /// and (now fixed-arity) `IN` lists produce dozens of distinct SQL shapes, and
@@ -1401,12 +2007,29 @@ fn open_store_connection(
 /// cannot be skipped by mistake.
 static OPEN_STORES: RwLock<Vec<OpenStore>> = RwLock::new(Vec::new());
 
+struct StagingDirEntry {
+    dir: PathBuf,
+    sidecars: [PathBuf; 3],
+    /// Permanent once confirmed marked on disk (or reserved as primary on open).
+    claimed: bool,
+    /// Number of concurrent claim attempts currently probing/creating this path.
+    in_flight: usize,
+}
+
 struct OpenStore {
     /// Canonical database path.
     db: PathBuf,
-    /// File names of the database and each of its sidecars, the cheap first
-    /// test of [`is_open_store_file`].
-    file_names: Vec<std::ffi::OsString>,
+    /// Canonical paths of the database and each of its sidecars.
+    files: Vec<PathBuf>,
+    /// The whole revision-lease namespace, including staging files.
+    lease_dir: PathBuf,
+    /// File-name prefix `<db_name>.rust-summary-staging` used to spot marked
+    /// staging directories and sidecars created by other processes after open
+    /// without any syscall on ordinary workspace paths.
+    staging_prefix: std::ffi::OsString,
+    /// Owned Rust summary staging directories (primary and any marked/claimed
+    /// numbered fallbacks) whose contents and lock sidecars belong to this store.
+    staging_dirs: Vec<StagingDirEntry>,
 }
 
 /// Open a SQLite database that Bifrost owns and record it in [`OPEN_STORES`].
@@ -1462,18 +2085,35 @@ fn register_open_store(stores: &mut Vec<OpenStore>, canonical: &Path) -> bool {
     if stores.iter().any(|store| store.db == canonical) {
         return false;
     }
-    let file_names = STORE_FILE_SUFFIXES
-        .iter()
-        .map(|suffix| {
-            store_file_with_suffix(canonical, suffix)
-                .file_name()
-                .expect("a canonical database path names a file")
-                .to_owned()
-        })
+    let files: Vec<PathBuf> = open_store_file_suffixes()
+        .map(|suffix| store_file_with_suffix(canonical, suffix))
         .collect();
+    let mut staging_dirs = Vec::new();
+    for attempt in 0..=RUST_SUMMARY_STAGING_FALLBACK_LIMIT {
+        let candidate = rust_summary_staging_directory_candidate(canonical, attempt);
+        let owned = std::fs::symlink_metadata(&candidate).is_ok()
+            && has_rust_summary_staging_marker(&candidate).unwrap_or(false);
+        if !owned {
+            continue;
+        }
+        let sidecars = rust_summary_staging_ownership_sidecar_paths(&candidate);
+        staging_dirs.push(StagingDirEntry {
+            dir: candidate,
+            sidecars,
+            claimed: true,
+            in_flight: 0,
+        });
+    }
+    let staging_prefix = rust_summary_staging_directory(canonical)
+        .file_name()
+        .expect("rust summary staging directory has a file name")
+        .to_os_string();
     stores.push(OpenStore {
         db: canonical.to_owned(),
-        file_names,
+        files,
+        lease_dir: crate::cache_leases::lease_dir(canonical),
+        staging_prefix,
+        staging_dirs,
     });
     true
 }
@@ -1498,33 +2138,50 @@ fn file_identity(path: &Path) -> Option<FileIdentity> {
     }
 }
 
-/// Every file of every store this process has opened whose database still
-/// exists, as canonical paths: the database, `-wal`, `-shm` and `-journal` of
-/// each. Sidecars may not exist.
+/// Canonical artifact paths for each registered store whose database still
+/// exists. The SQLite sidecars and entire lease directory may be absent.
 pub fn open_store_file_paths() -> Vec<PathBuf> {
-    OPEN_STORES
-        .read()
-        .expect("open store registry poisoned")
-        .iter()
-        .filter(|store| store.db.exists())
-        .flat_map(|store| {
-            STORE_FILE_SUFFIXES
+    let mut paths = Vec::new();
+    let stores = OPEN_STORES.read().expect("open store registry poisoned");
+    for store in stores.iter().filter(|store| store.db.exists()) {
+        paths.extend(store.files.iter().cloned());
+        paths.push(store.lease_dir.clone());
+        for entry in &store.staging_dirs {
+            paths.push(entry.dir.clone());
+            paths.extend(entry.sidecars.iter().cloned());
+        }
+        // Discover marked staging directories created by other processes after
+        // this process opened the store so git status/diff never sees them.
+        for attempt in 0..=RUST_SUMMARY_STAGING_FALLBACK_LIMIT {
+            let candidate = rust_summary_staging_directory_candidate(&store.db, attempt);
+            if store
+                .staging_dirs
                 .iter()
-                .map(|suffix| store_file_with_suffix(&store.db, suffix))
-        })
-        .collect()
+                .any(|entry| entry.dir == candidate)
+            {
+                continue;
+            }
+            if std::fs::symlink_metadata(&candidate).is_ok()
+                && has_rust_summary_staging_marker(&candidate).unwrap_or(false)
+            {
+                let sidecars = rust_summary_staging_ownership_sidecar_paths(&candidate);
+                paths.push(candidate);
+                paths.extend(sidecars);
+            }
+        }
+    }
+    paths
 }
 
-/// Whether `path` is the database, `-wal`, `-shm` or `-journal` of a store
-/// this process has opened.
+/// Whether `path` belongs to a store this process has opened: its database,
+/// SQLite sidecars, or revision-lease directory and everything beneath it.
 ///
-/// The workspace walk asks this for every entry, so the first test is the file
-/// name under a shared lock, with no system call: a file whose name no open
-/// store's file has is not one. On a name match the file is compared by
-/// identity, so another spelling of the same path (a symlinked directory, a
-/// relative path) is recognized and a same-named file elsewhere is not. A hard
-/// link or symlink to a store file under a different name is not recognized;
-/// Bifrost never creates one.
+/// The workspace walk asks this for every entry, so the first tests compare
+/// names under a shared lock, with no system call: the leaf name for SQLite
+/// files, and ancestor names for the lease directory. Only a name match needs
+/// an identity check, so symlinked directories and relative paths are recognized
+/// without hiding a same-named file elsewhere. A hard link or symlink to a store
+/// file under a different name is not recognized; Bifrost never creates one.
 pub fn is_open_store_file(path: &Path) -> bool {
     open_store_read_guard().is_open_store_file(path)
 }
@@ -1539,32 +2196,248 @@ pub(crate) fn open_store_read_guard() -> OpenStoreReadGuard {
 
 impl OpenStoreReadGuard {
     pub(crate) fn is_open_store_file(&self, path: &Path) -> bool {
+        // Lease records, locks, and owned Rust staging directories change on
+        // reads and reconciliation. Listing them as source can turn a one-file
+        // edit into extra publications (#13570). The namespace belongs to the
+        // same registered store, including not-yet-written staging paths; a
+        // symlink spelling is checked by directory identity.
+        if self.0.iter().any(|store| {
+            std::iter::once(&store.lease_dir)
+                .chain(store.staging_dirs.iter().map(|entry| &entry.dir))
+                .any(|dir| {
+                    path.ancestors()
+                        .filter(|ancestor| ancestor.file_name() == dir.file_name())
+                        .any(|ancestor| {
+                            store.db.exists()
+                                && (ancestor == dir.as_path()
+                                    || file_identity(ancestor).is_some_and(|identity| {
+                                        file_identity(dir).as_ref() == Some(&identity)
+                                    }))
+                        })
+                })
+        }) {
+            return true;
+        }
         let Some(name) = path.file_name() else {
             return false;
         };
-        let named: Vec<PathBuf> = self
+        let mut matching_files = self
             .0
             .iter()
-            .filter(|store| store.file_names.iter().any(|file| file.as_os_str() == name))
-            .map(|store| store.db.clone())
-            .collect();
-        if named.is_empty() {
-            return false;
+            .flat_map(|store| {
+                store
+                    .files
+                    .iter()
+                    .chain(
+                        store
+                            .staging_dirs
+                            .iter()
+                            .flat_map(|entry| entry.sidecars.iter()),
+                    )
+                    .map(move |file| (store, file))
+            })
+            .filter(|(_, file)| file.file_name() == Some(name))
+            .peekable();
+        if matching_files.peek().is_some()
+            && let Some(candidate) = file_identity(path)
+            && matching_files.any(|(store, file)| {
+                store.db.exists() && file_identity(file).as_ref() == Some(&candidate)
+            })
+        {
+            return true;
         }
-        let Some(candidate) = file_identity(path) else {
-            return false;
-        };
-        named.iter().filter(|db| db.exists()).any(|db| {
-            STORE_FILE_SUFFIXES.iter().any(|suffix| {
-                file_identity(&store_file_with_suffix(db, suffix)).as_ref() == Some(&candidate)
+        // Cross-process discovery: another process may create a marked primary
+        // or numbered fallback staging directory after this process opened the
+        // store. Keep ordinary workspace paths syscall-free by checking the
+        // `<db_name>.rust-summary-staging` prefix in memory first.
+        self.0.iter().any(|store| {
+            let prefix = store.staging_prefix.as_encoded_bytes();
+            let prefix_matches = path.ancestors().any(|ancestor| {
+                ancestor
+                    .file_name()
+                    .is_some_and(|component| component.as_encoded_bytes().starts_with(prefix))
+            });
+            if !prefix_matches || !store.db.exists() {
+                return false;
+            }
+            (0..=RUST_SUMMARY_STAGING_FALLBACK_LIMIT).any(|attempt| {
+                let candidate = rust_summary_staging_directory_candidate(&store.db, attempt);
+                let ancestor_match = path
+                    .ancestors()
+                    .filter(|ancestor| ancestor.file_name() == candidate.file_name())
+                    .any(|ancestor| {
+                        ancestor == candidate.as_path()
+                            || file_identity(ancestor).is_some_and(|identity| {
+                                file_identity(&candidate).as_ref() == Some(&identity)
+                            })
+                    });
+                if ancestor_match {
+                    return std::fs::symlink_metadata(&candidate).is_ok()
+                        && has_rust_summary_staging_marker(&candidate).unwrap_or(false);
+                }
+                let sidecars = rust_summary_staging_ownership_sidecar_paths(&candidate);
+                let sidecar_name_match = sidecars
+                    .iter()
+                    .any(|sidecar| sidecar.file_name() == Some(name));
+                if !sidecar_name_match {
+                    return false;
+                }
+                let Some(path_id) = file_identity(path) else {
+                    return false;
+                };
+                sidecars
+                    .iter()
+                    .any(|sidecar| file_identity(sidecar).as_ref() == Some(&path_id))
+                    && std::fs::symlink_metadata(&candidate).is_ok()
+                    && has_rust_summary_staging_marker(&candidate).unwrap_or(false)
             })
         })
+    }
+
+    pub(crate) fn is_open_store_contained(
+        &self,
+        checkout: &crate::contained_read::ContainedRoot,
+        rel_path: &Path,
+        metadata: &cap_std::fs::Metadata,
+    ) -> bool {
+        let joined = checkout.root().join(rel_path);
+        if self.0.iter().any(|store| {
+            std::iter::once(&store.lease_dir)
+                .chain(store.staging_dirs.iter().map(|entry| &entry.dir))
+                .any(|dir| {
+                    (joined.starts_with(dir) && store.db.exists())
+                        || rel_path
+                            .ancestors()
+                            .filter(|ancestor| ancestor.file_name() == dir.file_name())
+                            .any(|ancestor| {
+                                store.db.exists()
+                                    && contained_path_identity(checkout, ancestor).is_some_and(
+                                        |identity| file_identity(dir).as_ref() == Some(&identity),
+                                    )
+                            })
+                })
+        }) {
+            return true;
+        }
+        let Some(name) = rel_path.file_name() else {
+            return false;
+        };
+        let contained_file_id = || -> Option<FileIdentity> {
+            #[cfg(unix)]
+            {
+                use cap_std::fs::MetadataExt;
+                Some((metadata.dev(), metadata.ino()))
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = metadata;
+                checkout.canonical_path(rel_path).ok()
+            }
+        };
+        let mut matching_files = self
+            .0
+            .iter()
+            .flat_map(|store| {
+                store
+                    .files
+                    .iter()
+                    .chain(
+                        store
+                            .staging_dirs
+                            .iter()
+                            .flat_map(|entry| entry.sidecars.iter()),
+                    )
+                    .map(move |file| (store, file))
+            })
+            .filter(|(_, file)| file.file_name() == Some(name))
+            .peekable();
+        if matching_files.peek().is_some()
+            && let Some(candidate) = contained_file_id()
+            && matching_files.any(|(store, file)| {
+                store.db.exists() && file_identity(file).as_ref() == Some(&candidate)
+            })
+        {
+            return true;
+        }
+        self.0.iter().any(|store| {
+            let prefix = store.staging_prefix.as_encoded_bytes();
+            let prefix_matches = rel_path.ancestors().any(|ancestor| {
+                ancestor
+                    .file_name()
+                    .is_some_and(|component| component.as_encoded_bytes().starts_with(prefix))
+            });
+            if !prefix_matches || !store.db.exists() {
+                return false;
+            }
+            (0..=RUST_SUMMARY_STAGING_FALLBACK_LIMIT).any(|attempt| {
+                let candidate = rust_summary_staging_directory_candidate(&store.db, attempt);
+                let ancestor_match = joined.starts_with(&candidate)
+                    || rel_path
+                        .ancestors()
+                        .filter(|ancestor| ancestor.file_name() == candidate.file_name())
+                        .any(|ancestor| {
+                            contained_path_identity(checkout, ancestor).is_some_and(|identity| {
+                                file_identity(&candidate).as_ref() == Some(&identity)
+                            })
+                        });
+                if ancestor_match {
+                    return std::fs::symlink_metadata(&candidate).is_ok()
+                        && has_rust_summary_staging_marker(&candidate).unwrap_or(false);
+                }
+                let sidecars = rust_summary_staging_ownership_sidecar_paths(&candidate);
+                let sidecar_name_match = sidecars
+                    .iter()
+                    .any(|sidecar| sidecar.file_name() == Some(name));
+                if !sidecar_name_match {
+                    return false;
+                }
+                let Some(path_id) = contained_file_id() else {
+                    return false;
+                };
+                sidecars
+                    .iter()
+                    .any(|sidecar| file_identity(sidecar).as_ref() == Some(&path_id))
+                    && std::fs::symlink_metadata(&candidate).is_ok()
+                    && has_rust_summary_staging_marker(&candidate).unwrap_or(false)
+            })
+        })
+    }
+}
+
+fn contained_path_identity(
+    checkout: &crate::contained_read::ContainedRoot,
+    rel_path: &Path,
+) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        use cap_std::fs::MetadataExt;
+        let metadata = checkout.metadata(rel_path).ok()?;
+        Some((metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        checkout.canonical_path(rel_path).ok()
     }
 }
 
 pub fn open_unified_connection(db_path: &Path) -> Result<Connection> {
     let template_dir = crate::sqlite_template::template_dir();
     open_unified_connection_with_template_dir(db_path, template_dir.as_deref())
+}
+
+/// Return the writer's data version before configuration loads its schema.
+#[doc(hidden)]
+pub fn open_unified_connection_with_initial_data_version(
+    db_path: &Path,
+) -> Result<(Connection, i64)> {
+    let template_dir = crate::sqlite_template::template_dir();
+    open_unified_connection_with_snapshot(db_path, template_dir.as_deref(), main_data_version)
+}
+
+#[doc(hidden)]
+pub fn main_data_version(conn: &Connection) -> Result<i64> {
+    conn.pragma_query_value(Some("main"), "data_version", |row| row.get(0))
+        .map_err(|err| format!("cache DB SQLite error: {err}"))
 }
 
 /// [`open_unified_connection`] with the store-template directory as an
@@ -1575,29 +2448,97 @@ fn open_unified_connection_with_template_dir(
     db_path: &Path,
     template_dir: Option<&Path>,
 ) -> Result<Connection> {
+    open_unified_connection_with_snapshot(db_path, template_dir, |_| Ok(())).map(|(conn, ())| conn)
+}
+
+fn open_unified_connection_with_snapshot<T>(
+    db_path: &Path,
+    template_dir: Option<&Path>,
+    snapshot: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<(Connection, T)> {
+    let prepared = prepare_unified_cache_path(db_path)?;
+    open_unified_connection_unclassified(prepared, template_dir, snapshot)
+        .map_err(|error| cache_open_error(db_path, error))
+}
+
+fn cache_open_error(db_path: &Path, error: String) -> String {
+    match cache_write_denial(db_path) {
+        Some(denied) => cache_permission_denied_message(db_path, &denied),
+        None => error,
+    }
+}
+
+/// Prepare the same physical path and diagnostics for cold opens and writer reuse.
+#[doc(hidden)]
+pub fn prepare_unified_cache_path(db_path: &Path) -> Result<PathBuf> {
     {
         let _scope = crate::profiling::scope("cache_db.validate_filesystem");
         validate_writable_cache_filesystem(db_path)?;
     }
-    open_unified_connection_unclassified(db_path, template_dir).map_err(|error| {
-        match cache_write_denial(db_path) {
-            Some(denied) => cache_permission_denied_message(db_path, &denied),
-            None => error,
-        }
-    })
+    prepare_unified_cache_path_unclassified(db_path)
+        .map_err(|error| cache_open_error(db_path, error))
 }
 
-/// Open the workspace's shared cache database for a collection.
-///
-/// Identical to [`open_unified_connection`] except for how long the connection
-/// waits when another process holds the write lock: see
-/// [`COLLECTION_BUSY_TIMEOUT`]. Collection is the one writer that must yield
-/// to the live session rather than queue in front of it.
-pub fn open_collection_connection(db_path: &Path) -> Result<Connection> {
-    let conn = open_unified_connection(db_path)?;
-    conn.busy_timeout(COLLECTION_BUSY_TIMEOUT)
-        .map_err(|err| format!("cache DB SQLite error: {err}"))?;
+/// Open an existing, initialized cache for collection. Initialization,
+/// migration, and rebuilding an unrecognized schema belong to the store owner.
+pub(crate) fn open_collection_connection(
+    db_path: &Path,
+    timeout: Duration,
+) -> std::result::Result<Connection, crate::cache_gc::ForceGcError> {
+    ensure_safe_cache_path(db_path)?;
+    validate_writable_cache_filesystem(db_path)?;
+    let path = canonicalize_cache_db_parent(db_path)?;
+    // A writable SQLite handle may recover a hot rollback journal on
+    // its first read. Inspect the store read-only and hold the WAL
+    // snapshot until the collection connection has opened it too.
+    let mut probe = open_store_connection(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        ConnectionRole::Reader,
+    )?;
+    probe.busy_timeout(timeout)?;
+    let snapshot = probe.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    validate_collection_schema(&snapshot, &path)?;
+    let journal: String = snapshot.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    if journal != "wal" {
+        return Err(format!("cache GC requires a WAL store at {}", path.display()).into());
+    }
+    let conn = open_store_connection(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        ConnectionRole::Writer,
+    )
+    .map_err(|error| format!("cache DB SQLite error: {error}"))?;
+    // GC does not own the store. Its last close must leave a refused store's
+    // committed WAL frames alone, even if the original owner already exited.
+    conn.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )?;
+    conn.busy_timeout(timeout)
+        .map_err(|error| format!("cache DB busy-timeout configuration SQLite error: {error}"))?;
+    validate_collection_schema(&conn, &path)?;
+    configure_writer_pragmas(&conn, writer_page_cache_kib()?)?;
+    snapshot.commit()?;
     Ok(conn)
+}
+
+/// Recheck the recognized schema while claiming the store: another owner
+/// may have initialized a different schema while collection was waiting.
+pub(crate) fn validate_collection_schema(
+    conn: &Connection,
+    path: &Path,
+) -> std::result::Result<(), crate::cache_gc::ForceGcError> {
+    let version = cache_migration_version(conn)?;
+    if version != CURRENT_MIGRATION_VERSION || !current_schema_shape_is_valid(conn)? {
+        crate::profile_count!("cache_gc.refused.unrecognized_schema", 1);
+        return Err(crate::cache_gc::ForceGcError::UnrecognizedStoreSchema {
+            path: path.to_owned(),
+            version,
+        });
+    }
+    publication_lineage::require_publication_nonce(conn).map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 /// Set to `1` to leave SQLite's memory statistics on for this process.
@@ -1709,11 +2650,29 @@ mod test_process_sqlite {
 /// filesystem directly rather than interpreting any of the three messages.
 /// Only ever called on an already-failed open.
 fn cache_write_denial(db_path: &Path) -> Option<PathBuf> {
-    if db_path.is_file()
-        && let Err(error) = std::fs::OpenOptions::new().write(true).open(db_path)
-        && error.kind() == std::io::ErrorKind::PermissionDenied
-    {
-        return Some(db_path.to_path_buf());
+    if db_path.is_file() {
+        // Closing any raw descriptor for SQLite's database inode releases this
+        // process's POSIX record locks, including locks owned by live writers.
+        // Inspect Unix permissions without opening the database at all.
+        #[cfg(unix)]
+        let denied = {
+            use std::os::unix::ffi::OsStrExt;
+            let path = std::ffi::CString::new(db_path.as_os_str().as_bytes())
+                .expect("a filesystem path holds no NUL byte");
+            // SAFETY: path is NUL-terminated and remains alive during access.
+            (unsafe { libc::access(path.as_ptr(), libc::W_OK) }) != 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
+        };
+        // Windows locks belong to their handles; closing this probe cannot
+        // release another SQLite handle's locks.
+        #[cfg(not(unix))]
+        let denied = matches!(
+            std::fs::OpenOptions::new().write(true).open(db_path),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied
+        );
+        if denied {
+            return Some(db_path.to_path_buf());
+        }
     }
     let existing_ancestor = db_path.ancestors().skip(1).find(|path| path.is_dir())?;
     match tempfile::NamedTempFile::new_in(existing_ancestor) {
@@ -1748,10 +2707,7 @@ fn cache_permission_denied_message(db_path: &Path, denied: &Path) -> String {
     )
 }
 
-fn open_unified_connection_unclassified(
-    db_path: &Path,
-    template_dir: Option<&Path>,
-) -> Result<Connection> {
+fn prepare_unified_cache_path_unclassified(db_path: &Path) -> Result<PathBuf> {
     ensure_safe_cache_path(db_path)?;
     // Project-layout preparation can migrate the tracked `.bifrost/.gitignore`.
     // Serialize it separately from the database open: the cache directory may
@@ -1775,6 +2731,14 @@ fn open_unified_connection_unclassified(
         prepare_cache_db_path(db_path)?
     };
     ensure_safe_cache_path(&db_path)?;
+    Ok(db_path)
+}
+
+fn open_unified_connection_unclassified<T>(
+    db_path: PathBuf,
+    template_dir: Option<&Path>,
+    snapshot: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<(Connection, T)> {
     let process_local_open_lock = process_local_open_lock_cell(&db_path)?;
     let _process_local_open_guard = process_local_open_lock.lock().map_err(|_| {
         format!(
@@ -1813,11 +2777,13 @@ fn open_unified_connection_unclassified(
         )
         .map_err(|err| format!("cache DB SQLite error: {err}"))?
     };
-    {
+    let loaded = {
         let _scope = crate::profiling::scope("cache_db.configure_writer");
         install_busy_timeout(&conn)?;
+        let loaded = snapshot(&conn)?;
         configure_connection_after_busy_timeout(&mut conn)?;
-    }
+        loaded
+    };
     let initialized_before_open = {
         let _scope = crate::profiling::scope("cache_db.check_initialized");
         !seeded && unified_cache_initialized(&conn)?
@@ -1835,7 +2801,7 @@ fn open_unified_connection_unclassified(
     {
         eprintln!("Bifrost cache startup cleanup skipped: {error}");
     }
-    Ok(conn)
+    Ok((conn, loaded))
 }
 
 /// Refuse SQLite WAL placement on a network filesystem before a persisted
@@ -2004,6 +2970,23 @@ pub fn open_readonly_temp_connection(db_path: &Path) -> Result<Connection> {
 /// prevents their page cache from displacing interactive analyzer queries.
 pub fn open_streaming_readonly_connection(db_path: &Path) -> Result<Connection> {
     let conn = open_streaming_readonly_connection_before_query_only(db_path)?;
+    enable_streaming_readonly_query_only(&conn)?;
+    Ok(conn)
+}
+
+/// Open a dedicated, non-waiting reader for the persistent store's data version.
+#[doc(hidden)]
+pub fn open_data_version_witness_connection(db_path: &Path) -> Result<Connection> {
+    ensure_safe_cache_path(db_path)?;
+    let db_path = canonicalize_cache_db_parent(db_path)?;
+    let conn = open_store_connection(
+        &db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW | READER_THREADING,
+        ConnectionRole::SessionReader,
+    )
+    .map_err(|err| format!("cache DB data version witness SQLite error: {err}"))?;
+    conn.busy_timeout(Duration::ZERO)
+        .map_err(|err| format!("cache DB data version witness SQLite error: {err}"))?;
     enable_streaming_readonly_query_only(&conn)?;
     Ok(conn)
 }
@@ -2815,19 +3798,7 @@ fn install_busy_timeout(conn: &Connection) -> Result<()> {
 fn configure_connection_after_busy_timeout(conn: &mut Connection) -> Result<()> {
     register_seal_validation(conn)
         .map_err(|err| format!("cache DB seal validation registration error: {err}"))?;
-    let writer_page_cache_kib = match std::env::var(WRITER_PAGE_CACHE_ENV) {
-        Err(std::env::VarError::NotPresent) => WRITER_PAGE_CACHE_KIB,
-        value => {
-            let raw = value.map_err(|error| format!("{WRITER_PAGE_CACHE_ENV}: {error}"))?;
-            let kib = raw.parse::<i32>().ok().filter(|kib| *kib > 0).ok_or_else(|| {
-                format!(
-                    "{WRITER_PAGE_CACHE_ENV} must be a positive integer in KiB (at most {}), got {raw:?}",
-                    i32::MAX
-                )
-            })?;
-            -i64::from(kib)
-        }
-    };
+    let writer_page_cache_kib = writer_page_cache_kib()?;
     if conn.path().is_some_and(|path| !path.is_empty()) {
         // Page size is an optional performance tuning choice. Initialize it
         // before the first schema write, but do not rebuild an existing store
@@ -2844,6 +3815,27 @@ fn configure_connection_after_busy_timeout(conn: &mut Connection) -> Result<()> 
             ensure_wal_journal_mode(conn)
         })?;
     }
+    configure_writer_pragmas(conn, writer_page_cache_kib)
+}
+
+fn writer_page_cache_kib() -> Result<i64> {
+    let kib = match std::env::var(WRITER_PAGE_CACHE_ENV) {
+        Err(std::env::VarError::NotPresent) => WRITER_PAGE_CACHE_KIB,
+        value => {
+            let raw = value.map_err(|error| format!("{WRITER_PAGE_CACHE_ENV}: {error}"))?;
+            let kib = raw.parse::<i32>().ok().filter(|kib| *kib > 0).ok_or_else(|| {
+                format!(
+                    "{WRITER_PAGE_CACHE_ENV} must be a positive integer in KiB (at most {}), got {raw:?}",
+                    i32::MAX
+                )
+            })?;
+            -i64::from(kib)
+        }
+    };
+    Ok(kib)
+}
+
+fn configure_writer_pragmas(conn: &Connection, writer_page_cache_kib: i64) -> Result<()> {
     // Overwrite freed pages with zeros. This is not a privacy setting here; it
     // is what keeps a WAL checkpoint from failing with SQLITE_CORRUPT after a
     // transaction leaves a non-empty freelist under `auto_vacuum=INCREMENTAL`
@@ -2966,7 +3958,7 @@ fn ensure_incremental_auto_vacuum(
     }
     let schema_is_empty: bool = conn.query_row(
         "SELECT NOT EXISTS(
-           SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'
+           SELECT 1 FROM sqlite_schema WHERE substr(name, 1, 7) COLLATE NOCASE <> 'sqlite_'
          )",
         [],
         |row| row.get(0),
@@ -3003,7 +3995,7 @@ fn ensure_cache_page_size(conn: &Connection) -> std::result::Result<(), Initiali
 
     let schema_is_empty: bool = conn.query_row(
         "SELECT NOT EXISTS(
-           SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'
+           SELECT 1 FROM sqlite_schema WHERE substr(name, 1, 7) COLLATE NOCASE <> 'sqlite_'
          )",
         [],
         |row| row.get(0),
@@ -3080,6 +4072,54 @@ fn ensure_safe_cache_path(db_path: &Path) -> Result<()> {
     reject_symlink(db_path, "cache database")?;
     reject_symlink(&db_path.with_extension("db-wal"), "cache WAL")?;
     reject_symlink(&db_path.with_extension("db-shm"), "cache SHM")?;
+    Ok(())
+}
+
+/// A pass lock must have its own inode, never an alias to another held lock.
+#[doc(hidden)]
+pub fn reject_lock_file_aliases(path: &Path, label: &str) -> Result<()> {
+    reject_symlink(path, label)?;
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("cache lock I/O error: {error}")),
+    };
+    #[cfg(unix)]
+    let links = {
+        use std::os::unix::fs::MetadataExt;
+        metadata.nlink()
+    };
+    #[cfg(windows)]
+    let links = {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        let _ = metadata;
+        let file =
+            std::fs::File::open(path).map_err(|error| format!("cache lock I/O error: {error}"))?;
+        // SAFETY: this structure consists of integer fields, so zero is valid.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: file keeps the handle alive, and info is writable output.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(format!(
+                "cache lock I/O error: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        u64::from(info.nNumberOfLinks)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let links = {
+        let _ = metadata;
+        return Err("cache lock link counts are unsupported on this platform".into());
+    };
+    if links > 1 {
+        return Err(format!(
+            "refusing to use {label} with multiple hard links {}",
+            path.display()
+        ));
+    }
     Ok(())
 }
 
@@ -3190,6 +4230,20 @@ enum LockedMigrationOutcome {
     RebuildRequired,
 }
 
+fn check_supported_migration_version(conn: &Connection, supported_version: i64) -> Result<()> {
+    let user_version = cache_migration_version(conn)?;
+    if user_version > supported_version {
+        return Err(format!(
+            "cache DB migration error: DatabaseTooFarAhead: user_version {user_version} exceeds {supported_version} in {}. \
+             Each schema version has its own store file, so this file's contents contradict its name; \
+             moving it aside is safe and this build will import the newest compatible older store or \
+             start a fresh one.",
+            conn.path().unwrap_or("<in-memory>"),
+        ));
+    }
+    Ok(())
+}
+
 fn migrate_locked(
     conn: &mut Connection,
     rebuild_invalid_schema: bool,
@@ -3203,15 +4257,7 @@ fn migrate_locked(
             "cache DB migration user_version must not be negative: {user_version}"
         ));
     }
-    if user_version > CURRENT_MIGRATION_VERSION {
-        return Err(format!(
-            "cache DB migration error: DatabaseTooFarAhead: user_version {user_version} exceeds {CURRENT_MIGRATION_VERSION} in {}. \
-             Each schema version has its own store file, so this file's contents contradict its name; \
-             moving it aside is safe and this build will import the newest compatible older store or \
-             start a fresh one.",
-            tx.path().unwrap_or("<in-memory>"),
-        ));
-    }
+    check_supported_migration_version(&tx, CURRENT_MIGRATION_VERSION)?;
 
     let schema_objects = user_schema_objects(&tx)?;
     // A pre-publication F store already used schema version 325 for its C#
@@ -3355,6 +4401,9 @@ fn migrate_locked(
             tx.execute_batch(migration.sql).map_err(|err| {
                 format!("cache DB migration error applying version {version}: {err}")
             })?;
+            if version == 532 {
+                sample_cascade_index_statistics(&tx)?;
+            }
         }
         tx.pragma_update(None, "user_version", version)
             .map_err(|err| format!("cache DB migration error setting version {version}: {err}"))?;
@@ -3367,6 +4416,39 @@ fn migrate_locked(
     tx.commit()
         .map_err(|err| format!("cache DB migration commit error: {err}"))?;
     Ok(LockedMigrationOutcome::Complete)
+}
+
+fn sample_cascade_index_statistics(conn: &Connection) -> Result<()> {
+    // Partial statistics would suppress the full repair on writer open.
+    if crate::cache_gc::planner_statistics_row_count(conn)? == 0 {
+        return Ok(());
+    }
+    let previous_limit: i64 = conn
+        .pragma_query_value(None, "analysis_limit", |row| row.get(0))
+        .map_err(|err| format!("cache DB migration 532 analysis_limit: {err}"))?;
+    conn.pragma_update(
+        None,
+        "analysis_limit",
+        crate::cache_gc::PLANNER_ANALYSIS_LIMIT,
+    )
+    .map_err(|err| format!("cache DB migration 532 analysis_limit: {err}"))?;
+    let sample = conn.execute_batch(
+        "ANALYZE resolution_path_endpoint_headers_blob;
+         ANALYZE rust_crate_root_references_blob;
+         ANALYZE rust_crate_unresolved_trait_impls_impl;
+         ANALYZE policy_units_seed_blob;
+         ANALYZE rust_crate_binding_alternatives_declaration_blob;
+         ANALYZE rust_crate_binding_owners_blob;
+         ANALYZE rust_crate_binding_provenance_blob;
+         ANALYZE rust_crate_container_members_blob;
+         ANALYZE rust_crate_glob_imports_blob;
+         ANALYZE rust_crate_imports_blob;
+         ANALYZE rust_crate_inactive_placements_blob;",
+    );
+    let restore = conn.pragma_update(None, "analysis_limit", previous_limit);
+    sample
+        .and(restore)
+        .map_err(|err| format!("cache DB migration 532 planner statistics: {err}"))
 }
 
 /// Start a new store's collection cadence at its creation time.
@@ -3503,6 +4585,390 @@ fn delete_legacy_cache_if_idle(legacy_path: &Path) {
     }
 }
 
+/// Maximum numbered cache-filesystem sibling fallbacks (`<store>.rust-summary-staging.1`
+/// through `.<N>`) tried when the primary sibling cannot be claimed.
+///
+/// The cap bounds fallback probing on a hostile or blocked parent directory
+/// before falling back to a process-private temporary directory, keeps store
+/// retirement (`remove_idle_rust_summary_staging`) O(1) without scanning
+/// unrelated entries in the cache directory, and keeps fallback names short
+/// (+2..3 bytes) so staging paths stay friendly to SQLite's 512-byte path limit.
+pub const RUST_SUMMARY_STAGING_FALLBACK_LIMIT: usize = 16;
+
+/// Directory for the disposable Rust summary databases of one file-backed store.
+pub fn rust_summary_staging_directory(store: &Path) -> PathBuf {
+    store_file_with_suffix(store, ".rust-summary-staging")
+}
+
+/// Candidate directory for attempt `0` (`<store>.rust-summary-staging`) or
+/// numbered fallback sibling `1..=RUST_SUMMARY_STAGING_FALLBACK_LIMIT`
+/// (`<store>.rust-summary-staging.<attempt>`).
+pub fn rust_summary_staging_directory_candidate(store: &Path, attempt: usize) -> PathBuf {
+    let base = rust_summary_staging_directory(store);
+    if attempt == 0 {
+        base
+    } else {
+        store_file_with_suffix(&base, &format!(".{attempt}"))
+    }
+}
+
+/// Marker created with a Bifrost-owned Rust summary staging directory.
+pub const RUST_SUMMARY_STAGING_MARKER: &str = ".bifrost-rust-staging";
+
+/// An existing staging directory belongs to Bifrost only if it holds the marker.
+pub fn has_rust_summary_staging_marker(directory: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(directory) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    match std::fs::symlink_metadata(directory.join(RUST_SUMMARY_STAGING_MARKER)) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Sibling path used as the anchor for the staging directory's build lock.
+pub fn rust_summary_staging_ownership_anchor(directory: &Path) -> PathBuf {
+    store_file_with_suffix(directory, ".ownership")
+}
+
+/// Path of the cross-process lock file coordinating `directory`.
+pub fn rust_summary_staging_ownership_lock_path(directory: &Path) -> PathBuf {
+    store_file_with_suffix(
+        &rust_summary_staging_ownership_anchor(directory),
+        INITIAL_BUILD_LOCK_SUFFIX,
+    )
+}
+
+/// The three sibling ownership files created by `AnalyzerCacheBuildLock` for
+/// `directory`: lock, holder record, and holder mark lock.
+pub fn rust_summary_staging_ownership_sidecar_paths(directory: &Path) -> [PathBuf; 3] {
+    let anchor = rust_summary_staging_ownership_anchor(directory);
+    [
+        store_file_with_suffix(&anchor, INITIAL_BUILD_LOCK_SUFFIX),
+        store_file_with_suffix(&anchor, crate::cache_gc::BUILD_LOCK_HOLDER_SUFFIX),
+        store_file_with_suffix(&anchor, crate::cache_gc::BUILD_LOCK_HOLDER_MARK_SUFFIX),
+    ]
+}
+
+/// Keeps a staging directory and its ownership sidecars registered in
+/// [`OPEN_STORES`] while a claim is in flight so concurrent workspace walks
+/// never observe newly created staging artifacts. Call [`Self::commit`] once
+/// ownership is confirmed; dropping without committing rolls back only this
+/// in-flight claim without disturbing concurrent or already-claimed entries.
+pub struct RustSummaryStagingRegistrationGuard {
+    canonical_store: Option<PathBuf>,
+    directory: PathBuf,
+    committed: bool,
+}
+
+impl RustSummaryStagingRegistrationGuard {
+    /// Promote this in-flight staging claim to a permanent registration on the
+    /// open store.
+    pub fn commit(mut self) {
+        self.committed = true;
+        let Some(canonical_store) = self.canonical_store.as_ref() else {
+            return;
+        };
+        let mut stores = OPEN_STORES.write().expect("open store registry poisoned");
+        if let Some(store) = stores.iter_mut().find(|entry| &entry.db == canonical_store) {
+            if let Some(existing) = store
+                .staging_dirs
+                .iter_mut()
+                .find(|existing| existing.dir == self.directory)
+            {
+                existing.claimed = true;
+                existing.in_flight = existing.in_flight.saturating_sub(1);
+            } else {
+                store.staging_dirs.push(StagingDirEntry {
+                    sidecars: rust_summary_staging_ownership_sidecar_paths(&self.directory),
+                    dir: self.directory.clone(),
+                    claimed: true,
+                    in_flight: 0,
+                });
+            }
+        }
+    }
+}
+
+impl Drop for RustSummaryStagingRegistrationGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let Some(canonical_store) = self.canonical_store.as_ref() else {
+            return;
+        };
+        let Ok(mut stores) = OPEN_STORES.write() else {
+            return;
+        };
+        if let Some(store) = stores.iter_mut().find(|entry| &entry.db == canonical_store)
+            && let Some(index) = store
+                .staging_dirs
+                .iter()
+                .position(|existing| existing.dir == self.directory)
+        {
+            let existing = &mut store.staging_dirs[index];
+            existing.in_flight = existing.in_flight.saturating_sub(1);
+            if !existing.claimed && existing.in_flight == 0 {
+                store.staging_dirs.swap_remove(index);
+            }
+        }
+    }
+}
+
+/// Tentatively register `directory` and its ownership sidecars on the matching
+/// open store before creating lock files or the staging directory.
+pub fn begin_rust_summary_staging_claim(
+    store: &Path,
+    directory: &Path,
+) -> RustSummaryStagingRegistrationGuard {
+    let Ok(canonical_store) = store.canonicalize() else {
+        return RustSummaryStagingRegistrationGuard {
+            canonical_store: None,
+            directory: directory.to_path_buf(),
+            committed: false,
+        };
+    };
+    let mut stores = OPEN_STORES.write().expect("open store registry poisoned");
+    let registered =
+        if let Some(entry) = stores.iter_mut().find(|entry| entry.db == canonical_store) {
+            if let Some(existing) = entry
+                .staging_dirs
+                .iter_mut()
+                .find(|existing| existing.dir == directory)
+            {
+                existing.in_flight += 1;
+            } else {
+                entry.staging_dirs.push(StagingDirEntry {
+                    dir: directory.to_path_buf(),
+                    sidecars: rust_summary_staging_ownership_sidecar_paths(directory),
+                    claimed: false,
+                    in_flight: 1,
+                });
+            }
+            Some(canonical_store)
+        } else {
+            None
+        };
+    RustSummaryStagingRegistrationGuard {
+        canonical_store: registered,
+        directory: directory.to_path_buf(),
+        committed: false,
+    }
+}
+
+/// Register an already-marked Rust summary staging directory (such as a
+/// numbered fallback sibling) and its ownership sidecars on the matching open
+/// store so workspace walks continue to exclude live staging artifacts.
+pub fn register_rust_summary_staging_directory(store: &Path, directory: &Path) {
+    let Ok(canonical_store) = store.canonicalize() else {
+        return;
+    };
+    {
+        let stores = OPEN_STORES.read().expect("open store registry poisoned");
+        let Some(entry) = stores.iter().find(|entry| entry.db == canonical_store) else {
+            return;
+        };
+        if entry
+            .staging_dirs
+            .iter()
+            .any(|existing| existing.dir == directory && existing.claimed)
+        {
+            return;
+        }
+    }
+    let mut stores = OPEN_STORES.write().expect("open store registry poisoned");
+    if let Some(entry) = stores.iter_mut().find(|entry| entry.db == canonical_store) {
+        if let Some(existing) = entry
+            .staging_dirs
+            .iter_mut()
+            .find(|existing| existing.dir == directory)
+        {
+            existing.claimed = true;
+        } else {
+            entry.staging_dirs.push(StagingDirEntry {
+                dir: directory.to_path_buf(),
+                sidecars: rust_summary_staging_ownership_sidecar_paths(directory),
+                claimed: true,
+                in_flight: 0,
+            });
+        }
+    }
+}
+
+/// Try to claim a staged SQLite file without waiting for its pass or spool.
+/// The caller holds the directory's ownership lock and opens the probe without CREATE.
+pub fn begin_rust_summary_staging_probe(probe: &Connection) -> rusqlite::Result<()> {
+    probe.busy_timeout(Duration::ZERO)?;
+    probe.pragma_update(None, "synchronous", sqlite_synchronous())?;
+    probe.execute_batch("BEGIN EXCLUSIVE")
+}
+
+fn remove_idle_rust_summary_staging(store: &Path) -> Result<bool> {
+    for attempt in 0..=RUST_SUMMARY_STAGING_FALLBACK_LIMIT {
+        let directory = rust_summary_staging_directory_candidate(store, attempt);
+        if !remove_idle_rust_summary_staging_directory(store, &directory)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn remove_idle_rust_summary_staging_directory(store: &Path, directory: &Path) -> Result<bool> {
+    let cleanup_error = |error| format!("Rust summary staging cleanup at {directory:?}: {error}");
+    if !has_rust_summary_staging_marker(directory).map_err(cleanup_error)? {
+        return Ok(true);
+    }
+    let anchor = rust_summary_staging_ownership_anchor(directory);
+    let lock_path = store_file_with_suffix(&anchor, INITIAL_BUILD_LOCK_SUFFIX);
+    reject_lock_file_aliases(&lock_path, "Rust summary staging ownership lock")?;
+    let ownership = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| format!("cache DB I/O error opening {lock_path:?}: {error}"))?;
+    match ownership.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            eprintln!("Bifrost cache retirement deferred for {store:?}: busy {lock_path:?}");
+            return Ok(false);
+        }
+        Err(std::fs::TryLockError::Error(error)) => {
+            return Err(format!("cache DB I/O error locking {lock_path:?}: {error}"));
+        }
+    }
+
+    let mut databases = std::collections::BTreeSet::new();
+    let mut sidecars = Vec::new();
+    for entry in std::fs::read_dir(directory).map_err(cleanup_error)? {
+        let entry = entry.map_err(cleanup_error)?;
+        let name = entry.file_name();
+        let is_db_or_sidecar = name.to_str().is_some_and(|name| {
+            let base = STORE_FILE_SUFFIXES[1..]
+                .iter()
+                .find_map(|suffix| name.strip_suffix(suffix))
+                .unwrap_or(name);
+            (base.starts_with("pass-") || base.starts_with("unit-")) && base.ends_with(".sqlite")
+        });
+        if !is_db_or_sidecar {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() => {}
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(cleanup_error(error)),
+        }
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "sqlite")
+        {
+            databases.insert(path);
+        } else {
+            sidecars.push(path);
+        }
+    }
+
+    let mut busy = Vec::new();
+    for path in &databases {
+        let probe = match open_owned_sqlite(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        ) {
+            Ok(probe) => probe,
+            Err(_) if !path.try_exists().map_err(cleanup_error)? => continue,
+            Err(error) => {
+                return Err(format!("inspect Rust summary staging {path:?}: {error}"));
+            }
+        };
+        match begin_rust_summary_staging_probe(&probe) {
+            Ok(()) => probe.execute_batch("ROLLBACK"),
+            Err(error) if sqlite_is_busy_or_locked(&error) => {
+                busy.push(path.clone());
+                Ok(())
+            }
+            // As in pass reclamation, SQLite tests the file lock before
+            // reading page 1. A corrupt header can belong to a killed owner.
+            Err(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+                ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+        .and_then(|()| probe.close().map_err(|(_, error)| error))
+        .map_err(|error| format!("inspect Rust summary staging {path:?}: {error}"))?;
+    }
+    if !busy.is_empty() {
+        eprintln!("Bifrost cache retirement deferred for {store:?}: busy Rust staging {busy:?}");
+        return Ok(false);
+    }
+    // Unlink sidecars first. If one removal fails, a later sweep can
+    // still probe the corresponding database before continuing retirement.
+    for path in sidecars.into_iter().chain(databases) {
+        remove_retired_cache_file(&path)?;
+    }
+
+    let unrelated_entries = || {
+        std::fs::read_dir(directory)
+            .map_err(cleanup_error)?
+            .map(|entry| entry.map(|entry| entry.file_name()))
+            .filter(|entry| !matches!(entry, Ok(name) if name == RUST_SUMMARY_STAGING_MARKER))
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(cleanup_error)
+    };
+    let mut remaining = unrelated_entries()?;
+    if remaining.is_empty() {
+        let marker = directory.join(RUST_SUMMARY_STAGING_MARKER);
+        remove_retired_cache_file(&marker)?;
+        match std::fs::remove_dir(directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                // An unrelated entry arrived after the scan. Keep ownership
+                // so a later open can reuse this staging directory.
+                File::create_new(marker).map_err(cleanup_error)?;
+                remaining = unrelated_entries()?;
+            }
+            Err(error) => return Err(cleanup_error(error)),
+        }
+    }
+    if !remaining.is_empty() {
+        eprintln!(
+            "Bifrost cache retirement left unrelated Rust staging entries at {directory:?}: {remaining:?}"
+        );
+    }
+
+    // The caller holds the database's idle claim and any summary-pass lease.
+    // With no live pass or spool able to reach this lock and with ownership
+    // held here, unlinking the old inode cannot split staging ownership.
+    for suffix in [
+        crate::cache_gc::BUILD_LOCK_HOLDER_SUFFIX,
+        crate::cache_gc::BUILD_LOCK_HOLDER_MARK_SUFFIX,
+        INITIAL_BUILD_LOCK_SUFFIX,
+    ] {
+        remove_retired_cache_file(&store_file_with_suffix(&anchor, suffix))?;
+    }
+    Ok(true)
+}
+
+fn remove_retired_cache_file(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("cache DB I/O error removing {path:?}: {error}")),
+    }
+}
+
 /// Delete a store only while holding both its analyzer-build lock and an
 /// exclusive SQLite claim. A busy lock leaves every file in place for a later
 /// sweep; obsolete cache data must never interrupt a current-store open.
@@ -3584,9 +5050,50 @@ fn delete_store_if_idle(store: &Path) -> Result<bool> {
         }
     };
 
+    // A summary pass keeps this lease even between main-database transactions
+    // and while waiting for staging ownership. Keep the lease inode for any
+    // callers already waiting on it, and hold the claim through database unlink.
+    let summary_lock_path = store_file_with_suffix(store, SUMMARY_PASS_LOCK_SUFFIX);
+    reject_lock_file_aliases(&summary_lock_path, "summary pass lock")?;
+    let _summary_claim = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&summary_lock_path)
+    {
+        Ok(file) => match file.try_lock() {
+            Ok(()) => Some(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                eprintln!(
+                    "Bifrost cache retirement deferred for {store:?}: busy {summary_lock_path:?}"
+                );
+                return Ok(false);
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(format!(
+                    "cache DB I/O error locking {summary_lock_path:?}: {error}"
+                ));
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(format!(
+                "cache DB I/O error opening {summary_lock_path:?}: {error}"
+            ));
+        }
+    };
+    if !remove_idle_rust_summary_staging(store)? {
+        return Ok(false);
+    }
+
     // On Unix, keep the SQLite claim live through unlink. On Windows, the
     // delete claim denies new reads and writes while permitting deletion.
     // Delete the database last so a sidecar error leaves authoritative data.
+    crate::cache_gc::remove_gc_claim_release_markers(store).map_err(|error| {
+        format!(
+            "cache DB I/O error removing GC markers for {}: {error}",
+            store.display()
+        )
+    })?;
     for suffix in [
         crate::cache_gc::BUILD_LOCK_HOLDER_SUFFIX,
         crate::cache_gc::BUILD_LOCK_HOLDER_MARK_SUFFIX,
@@ -3595,28 +5102,9 @@ fn delete_store_if_idle(store: &Path) -> Result<bool> {
         "-journal",
         "",
     ] {
-        let path = store_file_with_suffix(store, suffix);
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!(
-                    "cache DB I/O error removing {}: {error}",
-                    path.display()
-                ));
-            }
-        }
+        remove_retired_cache_file(&store_file_with_suffix(store, suffix))?;
     }
-    match std::fs::remove_file(&lock_path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(format!(
-                "cache DB I/O error removing {}: {error}",
-                lock_path.display()
-            ));
-        }
-    }
+    remove_retired_cache_file(&lock_path)?;
     #[cfg(windows)]
     drop(delete_claim);
     #[cfg(not(windows))]
@@ -3689,7 +5177,7 @@ fn user_schema_objects(conn: &Connection) -> Result<Vec<(String, String)>> {
     let mut statement = conn
         .prepare(
             "SELECT type, name FROM sqlite_master
-             WHERE name NOT LIKE 'sqlite_%'
+             WHERE substr(name, 1, 7) COLLATE NOCASE <> 'sqlite_'
                AND type IN ('view', 'trigger', 'table')
              ORDER BY CASE type
                  WHEN 'trigger' THEN 0
@@ -3724,7 +5212,7 @@ fn raw_schema_object_definitions(conn: &Connection) -> Result<Vec<(String, Strin
     let mut statement = conn
         .prepare(
             "SELECT type, name, sql FROM sqlite_master
-             WHERE name NOT LIKE 'sqlite_%' AND sql IS NOT NULL
+             WHERE substr(name, 1, 7) COLLATE NOCASE <> 'sqlite_' AND sql IS NOT NULL
              ORDER BY type, name",
         )
         .map_err(|err| format!("cache DB SQLite error: {err}"))?;
@@ -3736,9 +5224,66 @@ fn raw_schema_object_definitions(conn: &Connection) -> Result<Vec<(String, Strin
 }
 
 fn normalize_schema_sql(sql: &str) -> String {
-    sql.chars()
-        .filter(|character| !character.is_whitespace())
-        .collect()
+    // Keep a separator between tokens that whitespace could otherwise fuse
+    // (for example, INT EGER and INTEGER). These delimiters cannot combine
+    // with neighboring tokens when outside quotes or comments.
+    let punctuation = |character| matches!(character, '(' | ')' | ',' | ';');
+    let mut normalized = String::with_capacity(sql.len());
+    let mut characters = sql.chars().peekable();
+    let mut pending_space = false;
+    while let Some(character) = characters.next() {
+        if character.is_ascii_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        if pending_space
+            && !punctuation(character)
+            && normalized
+                .chars()
+                .next_back()
+                .is_some_and(|previous| !punctuation(previous) && previous != '\n')
+        {
+            normalized.push(' ');
+        }
+        pending_space = false;
+        let delimiter = match character {
+            '\'' | '"' | '`' => character,
+            '[' => ']',
+            '-' if characters.next_if_eq(&'-').is_some() => {
+                normalized.push_str("--");
+                normalized.extend(characters.by_ref().take_while(|next| *next != '\n'));
+                normalized.push('\n');
+                continue;
+            }
+            '/' if characters.next_if_eq(&'*').is_some() => {
+                normalized.push_str("/*");
+                while let Some(next) = characters.next() {
+                    normalized.push(next);
+                    if next == '*' && characters.next_if_eq(&'/').is_some() {
+                        normalized.push('/');
+                        break;
+                    }
+                }
+                continue;
+            }
+            _ => {
+                normalized.push(character);
+                continue;
+            }
+        };
+        normalized.push(character);
+        while let Some(next) = characters.next() {
+            normalized.push(next);
+            if next == delimiter {
+                if delimiter != ']' && characters.next_if_eq(&delimiter).is_some() {
+                    normalized.push(delimiter);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    normalized
 }
 
 fn cache_migration_version(conn: &Connection) -> Result<i64> {
@@ -3834,6 +5379,7 @@ mod tests {
     use std::thread;
 
     use super::*;
+    use crate::path_normalization::NormalizePath;
 
     // These tests assert earlier migrations' data effects before 0419 deliberately
     // withdraws the derived families. Finish with migrate() after those assertions.
@@ -3977,16 +5523,48 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#14219: store lock sidecars escaped the owned-file registry")]
     fn open_store_files_are_recognized_by_identity_and_source_files_are_not() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().canonicalize().unwrap();
         let db_path = root.join("any-name.db");
         let _conn = open_unified_connection(&db_path).unwrap();
-        for suffix in ["", "-wal", "-shm"] {
+        for suffix in [
+            "",
+            "-wal",
+            "-shm",
+            INITIAL_BUILD_LOCK_SUFFIX,
+            crate::cache_gc::BUILD_LOCK_HOLDER_SUFFIX,
+            crate::cache_gc::BUILD_LOCK_HOLDER_MARK_SUFFIX,
+            SUMMARY_PASS_LOCK_SUFFIX,
+        ] {
             let file = store_file_with_suffix(&db_path, suffix);
+            // Lock sidecars are created after the database was registered.
+            if suffix.starts_with('.') {
+                std::fs::write(&file, []).unwrap();
+            }
             assert!(file.exists(), "{}", file.display());
             assert!(is_open_store_file(&file), "{}", file.display());
+            assert!(
+                open_store_file_paths().contains(&file),
+                "{}",
+                file.display()
+            );
         }
+        // Revision leases live in one directory of owner records, created
+        // lazily after the first listing (#13570, #14219).
+        let leases = crate::cache_leases::lease_dir(&db_path);
+        std::fs::create_dir(&leases).unwrap();
+        let lease = leases.join("owner.lock");
+        std::fs::write(&lease, []).unwrap();
+        for path in [&leases, &lease] {
+            assert!(is_open_store_file(path), "{}", path.display());
+        }
+        assert!(
+            open_store_file_paths().contains(&leases),
+            "{}",
+            leases.display()
+        );
         // Another spelling of the same path, through a symlinked directory.
         #[cfg(unix)]
         {
@@ -4003,6 +5581,79 @@ mod tests {
         std::fs::write(root.join("source.rs"), "fn main() {}\n").unwrap();
         assert!(!is_open_store_file(&root.join("source.rs")));
         assert!(!is_open_store_file(&root.join("missing")));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: revision lease records were discovered as workspace inputs"
+    )]
+    fn cache_leases_are_owned_store_artifacts() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("workspace");
+        std::fs::create_dir(&root).unwrap();
+        // Match the listing's canonical spelling: Windows canonicalize returns
+        // a verbatim `\\?\` root, while ProjectFile stores the normalized root.
+        let root = root.canonicalize().unwrap().normalize();
+        let db = root.join("local.db");
+        let _conn = open_unified_connection(&db).unwrap();
+        let registry = crate::cache_leases::LeaseRegistry::new(&db);
+        // Registry files are owned before the caller verifies its revision.
+        let lease = registry
+            .acquire([crate::cache_leases::RevisionKey {
+                workspace_id: "a".repeat(64),
+                lang: "rust".into(),
+                generation: 0,
+                revision: 1,
+            }])
+            .unwrap();
+        let directory = crate::cache_leases::lease_dir(&db);
+        assert!(is_open_store_file(&directory));
+        let files = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        assert!(files.iter().any(|file| file.extension().unwrap() == "json"));
+        assert!(files.iter().any(|file| file.extension().unwrap() == "lock"));
+        for file in files {
+            assert!(is_open_store_file(&file), "{}", file.display());
+        }
+        std::fs::create_dir(directory.join("nested")).unwrap();
+        let nested = directory.join("nested/generated.rs");
+        std::fs::write(&nested, "fn generated() {}\n").unwrap();
+        assert!(is_open_store_file(&nested));
+        let source = root.join("source.rs");
+        std::fs::write(&source, "fn source() {}\n").unwrap();
+        let elsewhere = root.join("elsewhere/local.db.leases");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let unrelated = elsewhere.join("real.rs");
+        std::fs::write(&unrelated, "fn real() {}\n").unwrap();
+        assert!(!is_open_store_file(&unrelated));
+        let listing =
+            crate::analyzer::project::collect_workspace_files_with_omissions(&root).unwrap();
+        assert!(listing.files.iter().any(|file| file.abs_path() == source));
+        assert!(
+            listing
+                .files
+                .iter()
+                .any(|file| file.abs_path() == unrelated)
+        );
+        assert!(
+            !listing
+                .files
+                .iter()
+                .any(|file| file.abs_path().starts_with(&directory))
+        );
+        assert!(listing.omissions.is_empty(), "{:?}", listing.omissions);
+        #[cfg(unix)]
+        {
+            let alias = temp.path().join("alias");
+            std::os::unix::fs::symlink(&root, &alias).unwrap();
+            assert!(is_open_store_file(&alias.join("local.db.leases")));
+            assert!(is_open_store_file(
+                &alias.join("local.db.leases/nested/generated.rs")
+            ));
+        }
+        drop(lease);
     }
 
     #[test]
@@ -5286,10 +6937,14 @@ mod tests {
         tempfile::NamedTempFile::new_in(directory).is_err()
     }
 
+    #[path = "closed_version_reclaim_migration.rs"]
+    mod closed_version_reclaim_migration;
     #[path = "cpp_class_templates.rs"]
     mod cpp_class_templates;
     #[path = "csharp_compilation_migration.rs"]
     mod csharp_compilation_migration;
+    #[path = "foreign_key_lookup_plans.rs"]
+    mod foreign_key_lookup_plans;
     #[path = "policy_unit_operands.rs"]
     mod policy_unit_operands;
     #[path = "resolution_schema.rs"]
@@ -5298,6 +6953,8 @@ mod tests {
     mod rust_crate_rows;
     #[path = "rust_item_macros.rs"]
     mod rust_item_macros;
+    #[path = "workspace_fact_family.rs"]
+    mod workspace_fact_family;
 
     #[path = "rust_macro_contexts.rs"]
     mod rust_macro_contexts;
@@ -5618,6 +7275,331 @@ mod tests {
         lock.unlock().unwrap();
     }
 
+    #[test]
+    #[hardwon(
+        "33617a10c849: version-keyed cache databases orphaned their staging, and sharing one directory exposed caller-owned directories"
+    )]
+    fn delete_store_defers_busy_rust_staging_and_retires_it_on_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let store = parent.join(cache_db_file_name_for_version(116));
+        Connection::open(&store)
+            .unwrap()
+            .execute_batch("CREATE TABLE obsolete(value TEXT) STRICT;")
+            .unwrap();
+        let staging = rust_summary_staging_directory(&store);
+        std::fs::create_dir(&staging).unwrap();
+        let marker = staging.join(RUST_SUMMARY_STAGING_MARKER);
+        File::create_new(&marker).unwrap();
+        let abandoned = staging.join("pass-abandoned.sqlite");
+        Connection::open(&abandoned)
+            .unwrap()
+            .execute_batch("CREATE TABLE staged(value);")
+            .unwrap();
+        let orphan_sidecar = staging.join("unit-abandoned.sqlite-journal");
+        std::fs::write(&orphan_sidecar, b"abandoned").unwrap();
+        let live = staging.join("unit-live.sqlite");
+        let spool = Connection::open(&live).unwrap();
+        spool
+            .execute_batch("CREATE TABLE staged(value); BEGIN EXCLUSIVE;")
+            .unwrap();
+        let unrelated = parent.join("rust-summary-staging");
+        std::fs::create_dir(&unrelated).unwrap();
+        let unrelated_file = unrelated.join("pass-caller-owned.sqlite");
+        std::fs::write(&unrelated_file, b"caller data").unwrap();
+
+        let summary_path = store_file_with_suffix(&store, SUMMARY_PASS_LOCK_SUFFIX);
+        let summary_lease = File::create(&summary_path).unwrap();
+        summary_lease.try_lock().unwrap();
+        let anchor = rust_summary_staging_ownership_anchor(&staging);
+        let ownership = crate::cache_gc::AnalyzerCacheBuildLock::try_acquire(&anchor, "test")
+            .unwrap()
+            .unwrap();
+        let lock = store_file_with_suffix(&anchor, INITIAL_BUILD_LOCK_SUFFIX);
+        let assert_deferred = || {
+            assert!(!delete_store_if_idle(&store).unwrap());
+            for path in [
+                &store,
+                &staging,
+                &marker,
+                &abandoned,
+                &orphan_sidecar,
+                &live,
+                &lock,
+            ] {
+                assert!(path.try_exists().unwrap(), "retirement removed {path:?}");
+            }
+        };
+        // A pass that has started but has yet to reach the staging lock.
+        assert_deferred();
+        drop(summary_lease);
+        // An active staging owner, then a spool that outlives lock ownership.
+        assert_deferred();
+        drop(ownership);
+        assert_deferred();
+        drop(spool);
+
+        assert!(delete_store_if_idle(&store).unwrap());
+        for path in [&store, &staging, &lock] {
+            assert!(!path.try_exists().unwrap(), "retirement left {path:?}");
+        }
+        assert!(summary_path.try_exists().unwrap());
+        assert_eq!(std::fs::read(unrelated_file).unwrap(), b"caller data");
+    }
+
+    #[test]
+    #[hardwon(
+        "9dde204c508d: staging retirement trusted a directory name and let an unrelated entry pin an expired store"
+    )]
+    fn delete_store_retires_only_marked_staging_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        for (name, owned) in [("unmarked.db", false), ("marked.db", true)] {
+            let store = parent.join(name);
+            Connection::open(&store)
+                .unwrap()
+                .execute_batch("CREATE TABLE obsolete(value TEXT) STRICT;")
+                .unwrap();
+            let staging = rust_summary_staging_directory(&store);
+            std::fs::create_dir(&staging).unwrap();
+            let pass = staging.join("pass-abandoned.sqlite");
+            Connection::open(&pass)
+                .unwrap()
+                .execute_batch("CREATE TABLE staged(value);")
+                .unwrap();
+            let marker = staging.join(RUST_SUMMARY_STAGING_MARKER);
+            let unrelated = staging.join(".DS_Store");
+            let anchor = rust_summary_staging_ownership_anchor(&staging);
+            if owned {
+                File::create_new(&marker).unwrap();
+                std::fs::write(&unrelated, b"unrelated").unwrap();
+                drop(
+                    crate::cache_gc::AnalyzerCacheBuildLock::try_acquire(&anchor, "test")
+                        .unwrap()
+                        .unwrap(),
+                );
+            }
+
+            assert!(delete_store_if_idle(&store).unwrap());
+            assert!(!store.try_exists().unwrap());
+            assert!(staging.is_dir());
+            let mut remaining = std::fs::read_dir(&staging)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>();
+            remaining.sort();
+            if owned {
+                assert_eq!(std::fs::read(&unrelated).unwrap(), b"unrelated");
+                assert_eq!(remaining, [unrelated, marker]);
+            } else {
+                Connection::open_with_flags(&pass, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap()
+                    .prepare("SELECT value FROM staged")
+                    .unwrap();
+                assert_eq!(remaining, [pass]);
+            }
+            for suffix in [
+                INITIAL_BUILD_LOCK_SUFFIX,
+                crate::cache_gc::BUILD_LOCK_HOLDER_SUFFIX,
+                crate::cache_gc::BUILD_LOCK_HOLDER_MARK_SUFFIX,
+            ] {
+                assert!(
+                    !store_file_with_suffix(&anchor, suffix)
+                        .try_exists()
+                        .unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#15089: numbered fallback staging siblings must be registered on OPEN_STORES and retired with their store"
+    )]
+    fn delete_store_retires_numbered_rust_staging_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let store = parent.join(cache_db_file_name_for_version(116));
+        {
+            let conn = open_owned_sqlite(
+                &store,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+            )
+            .unwrap();
+            conn.execute_batch("CREATE TABLE obsolete(value TEXT) STRICT;")
+                .unwrap();
+        }
+        // Leave primary unmarked with a caller file that retirement must never touch.
+        let primary = rust_summary_staging_directory(&store);
+        std::fs::create_dir(&primary).unwrap();
+        let caller_file = primary.join("pass-caller.sqlite");
+        std::fs::write(&caller_file, b"caller").unwrap();
+
+        // Create Bifrost-owned numbered fallback sibling `.1` with a live spool + ownership lock.
+        let fallback = rust_summary_staging_directory_candidate(&store, 1);
+        std::fs::create_dir(&fallback).unwrap();
+        let marker = fallback.join(RUST_SUMMARY_STAGING_MARKER);
+        File::create_new(&marker).unwrap();
+        register_rust_summary_staging_directory(&store, &fallback);
+        let anchor = rust_summary_staging_ownership_anchor(&fallback);
+        let lock = rust_summary_staging_ownership_lock_path(&fallback);
+        let ownership = crate::cache_gc::AnalyzerCacheBuildLock::try_acquire(&anchor, "test")
+            .unwrap()
+            .unwrap();
+        assert!(is_open_store_file(&fallback));
+        assert!(is_open_store_file(&lock));
+
+        let live = fallback.join("unit-live.sqlite");
+        let spool = Connection::open(&live).unwrap();
+        spool
+            .execute_batch("CREATE TABLE staged(value); BEGIN EXCLUSIVE;")
+            .unwrap();
+
+        // Busy ownership lock, then live spool, both defer retirement.
+        assert!(!delete_store_if_idle(&store).unwrap());
+        drop(ownership);
+        assert!(!delete_store_if_idle(&store).unwrap());
+        drop(spool);
+
+        assert!(delete_store_if_idle(&store).unwrap());
+        assert!(!store.try_exists().unwrap());
+        assert!(!fallback.try_exists().unwrap());
+        assert!(!lock.try_exists().unwrap());
+        assert!(primary.is_dir());
+        assert_eq!(std::fs::read(&caller_file).unwrap(), b"caller");
+    }
+
+    #[test]
+    #[hardwon(
+        "#15089: opening a store with an existing marked fallback staging sibling must immediately exclude its directory, spools, and locks"
+    )]
+    fn open_owned_sqlite_excludes_existing_marked_fallback_staging_and_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let store = parent.join("fresh-open.sqlite");
+        // Create store, unmarked primary, and marked fallback `.1` BEFORE
+        // opening via `open_owned_sqlite` (simulating a fresh process).
+        Connection::open(&store)
+            .unwrap()
+            .execute_batch("CREATE TABLE meta(value INTEGER);")
+            .unwrap();
+        let primary = rust_summary_staging_directory(&store);
+        std::fs::create_dir(&primary).unwrap();
+        let caller_file = primary.join("user.txt");
+        std::fs::write(&caller_file, b"keep").unwrap();
+
+        let fallback = rust_summary_staging_directory_candidate(&store, 1);
+        std::fs::create_dir(&fallback).unwrap();
+        File::create_new(fallback.join(RUST_SUMMARY_STAGING_MARKER)).unwrap();
+        let abandoned_spool = fallback.join("pass-abandoned.sqlite");
+        std::fs::write(&abandoned_spool, b"abandoned").unwrap();
+        let fallback_lock = rust_summary_staging_ownership_lock_path(&fallback);
+        std::fs::write(&fallback_lock, b"").unwrap();
+
+        let _conn = open_owned_sqlite(&store, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+        let open_paths = open_store_file_paths();
+        assert!(is_open_store_file(&fallback));
+        assert!(is_open_store_file(&abandoned_spool));
+        assert!(is_open_store_file(&fallback_lock));
+        assert!(open_paths.contains(&fallback));
+        assert!(open_paths.contains(&fallback_lock));
+        assert!(
+            !is_open_store_file(&primary),
+            "unmarked primary directory must not be hidden"
+        );
+        assert!(
+            !is_open_store_file(&caller_file),
+            "files inside an unmarked primary directory must not be hidden"
+        );
+        assert!(
+            !open_paths.contains(&primary),
+            "unmarked primary directory must not enter git ignore rules"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#15089: opening a store before primary staging exists must not hide a later user-created unmarked directory at that path"
+    )]
+    fn uncreated_primary_staging_path_remains_visible_if_user_creates_unmarked_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let store = parent.join("fresh-no-staging.sqlite");
+        let _conn = open_owned_sqlite(
+            &store,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        )
+        .unwrap();
+
+        let primary = rust_summary_staging_directory(&store);
+        std::fs::create_dir(&primary).unwrap();
+        let user_source = primary.join("src.rs");
+        std::fs::write(&user_source, b"pub fn keep() {}\n").unwrap();
+
+        let open_paths = open_store_file_paths();
+        assert!(!is_open_store_file(&primary));
+        assert!(!is_open_store_file(&user_source));
+        assert!(!open_paths.contains(&primary));
+    }
+
+    #[test]
+    #[hardwon(
+        "#15089: marked staging directories created by another process after store open must be excluded from workspace walks and git status"
+    )]
+    fn cross_process_marked_staging_created_after_open_is_excluded() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let store = parent.join("shared-cross-proc.sqlite");
+        let _conn = open_owned_sqlite(
+            &store,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE,
+        )
+        .unwrap();
+
+        // Simulate a second process creating marked primary and `.1` staging
+        // directories and locks after this process already registered the store.
+        let primary = rust_summary_staging_directory(&store);
+        std::fs::create_dir(&primary).unwrap();
+        File::create_new(primary.join(RUST_SUMMARY_STAGING_MARKER)).unwrap();
+        let primary_spool = primary.join("pass-other.sqlite");
+        std::fs::write(&primary_spool, b"spool").unwrap();
+        let primary_lock = rust_summary_staging_ownership_lock_path(&primary);
+        std::fs::write(&primary_lock, b"").unwrap();
+
+        let fallback = rust_summary_staging_directory_candidate(&store, 1);
+        std::fs::create_dir(&fallback).unwrap();
+        File::create_new(fallback.join(RUST_SUMMARY_STAGING_MARKER)).unwrap();
+        let fallback_spool = fallback.join("unit-other.sqlite");
+        std::fs::write(&fallback_spool, b"spool").unwrap();
+        let fallback_lock = rust_summary_staging_ownership_lock_path(&fallback);
+        std::fs::write(&fallback_lock, b"").unwrap();
+
+        // An unmarked `.2` directory created by a user must remain visible.
+        let unmarked = rust_summary_staging_directory_candidate(&store, 2);
+        std::fs::create_dir(&unmarked).unwrap();
+        let user_file = unmarked.join("lib.rs");
+        std::fs::write(&user_file, b"pub fn visible() {}\n").unwrap();
+
+        let open_paths = open_store_file_paths();
+        for excluded in [
+            &primary,
+            &primary_spool,
+            &primary_lock,
+            &fallback,
+            &fallback_spool,
+            &fallback_lock,
+        ] {
+            assert!(is_open_store_file(excluded), "{}", excluded.display());
+        }
+        assert!(open_paths.contains(&primary));
+        assert!(open_paths.contains(&primary_lock));
+        assert!(open_paths.contains(&fallback));
+        assert!(open_paths.contains(&fallback_lock));
+        assert!(!is_open_store_file(&unmarked));
+        assert!(!is_open_store_file(&user_file));
+        assert!(!open_paths.contains(&unmarked));
+    }
+
     /// A store this build imports: the pre-versioning file, at this schema.
     fn create_importable_store(cache_dir: &Path) {
         let legacy = cache_dir.join(LEGACY_CACHE_DB_FILE_NAME);
@@ -5636,6 +7618,35 @@ mod tests {
                 path
             })
             .collect()
+    }
+
+    #[test]
+    #[hardwon("#14766: importing a cache restored a GC lease that belonged only to the source")]
+    fn version_store_import_keeps_collection_pending_without_the_source_lease() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        create_importable_store(&root);
+        let source_path = root.join(LEGACY_CACHE_DB_FILE_NAME);
+        let source = open_unified_connection_with_template_dir(&source_path, None).unwrap();
+        let lease = now_unix_seconds() + 3600;
+        source.execute(
+            "UPDATE cache_state SET gc_claim_until = ?1, last_gc_at = 17, blobs_at_last_gc = 23",
+            [lease],
+        ).unwrap();
+
+        let destination = root.join(cache_db_file_name());
+        import_newest_older_store(&destination).unwrap();
+        let imported = Connection::open(&destination).unwrap();
+        let accounting = |conn: &Connection| -> (i64, i64, i64) {
+            conn.query_row(
+                "SELECT gc_claim_until, last_gc_at, blobs_at_last_gc FROM cache_state WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(accounting(&source), (lease, 17, 23));
+        assert_eq!(accounting(&imported), (1, 17, 23));
     }
 
     #[test]
@@ -7050,7 +9061,7 @@ mod tests {
         {
             conn.execute_batch(migration.sql).unwrap();
         }
-        conn.execute_batch("INSERT INTO workspace_revisions VALUES(printf('%064d',0),'go',0,1);
+        conn.execute_batch("INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(printf('%064d',0),'go',0,1);
           INSERT INTO go_context_selections VALUES(1,printf('%064d',0),'go',0,1,zeroblob(32),1);
           INSERT INTO go_context_publications VALUES(1,1,zeroblob(32),0,jsonb('[]'));
           INSERT INTO go_context_heads VALUES(1,1);
@@ -7560,6 +9571,80 @@ mod tests {
     }
 
     #[test]
+    fn rust_summary_export_surface_migration_preserves_populated_exports() {
+        let mut conn = create_current_baseline_without_migration();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 545) {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        let summary = 71;
+        conn.execute(
+            "INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(71,?1,'rust',0)",
+            [seeded_oid("rust")],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,member_count,output_digest,publication_state) VALUES(71,'rust','rust_crate',?1,?1,'preserved',?1,1,1,?1,'complete')",
+            [[71u8; 32].as_slice()]).unwrap();
+        // Two exports share every column but their origin: a declaration (unique on its
+        // placement) and an alias (unique on its target), the two partial unique keys.
+        conn.execute_batch("INSERT INTO resolution_unit_summary_members VALUES(71,0,71,'src/lib.rs','source',NULL,NULL);
+            INSERT INTO resolution_unit_summary_containers VALUES(71,'',NULL);
+            INSERT INTO rust_resolution_unit_summary_container_attributes(summary_id,container_path,kind) VALUES(71,'','module');
+            INSERT INTO resolution_unit_summary_dependencies VALUES(71,0,zeroblob(32),zeroblob(32),'workspace',NULL);
+            INSERT INTO resolution_identities(id,identity_digest) VALUES(1,zeroblob(32)),(2,x'0100000000000000000000000000000000000000000000000000000000000000');
+            INSERT INTO rust_resolution_unit_summary_exports(summary_id,module_path,namespace,name,identity_id,visibility,origin,declaration_member_ordinal,declaration_site,declaration_kind)
+              VALUES(71,'crate','type','Item',1,'public','declaration',0,10,'struct');
+            INSERT INTO rust_resolution_unit_summary_exports(summary_id,module_path,namespace,name,identity_id,visibility,origin,alias_dependency_ordinal,target_unit_key,alias_identity_id,target_module_path,target_name)
+              VALUES(71,'crate','type','Alias',2,'public','reexport',0,zeroblob(32),1,'crate','Item');").unwrap();
+        validate_foreign_keys(&conn).unwrap();
+        let rows = |conn: &Connection| -> Vec<(i64, String, String, i64)> {
+            conn.prepare("SELECT rowid,name,origin,identity_id FROM rust_resolution_unit_summary_exports ORDER BY rowid").unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).unwrap()
+                .collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let before = rows(&conn);
+        assert_eq!(before.len(), 2);
+        let migration = POST_BASELINE_MIGRATIONS
+            .iter()
+            .find(|m| m.version == 545)
+            .expect("0545 is registered");
+        // Applied like the real upgrade: in one transaction with foreign keys checked after.
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(migration.sql).unwrap();
+        validate_foreign_keys(&tx).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            rows(&conn),
+            before,
+            "row ids and values survive the column and index swap"
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM rust_resolution_unit_summary_exports WHERE surface = 'test'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            2,
+            "existing rows take the default surface"
+        );
+        // An older writer names no surface and still writes the test surface.
+        conn.execute("INSERT INTO rust_resolution_unit_summary_exports(summary_id,module_path,namespace,name,identity_id,visibility,origin,declaration_member_ordinal,declaration_site,declaration_kind) VALUES(?1,'crate','value','older',1,'public','declaration',0,11,'function')", [summary]).unwrap();
+        // The key still rejects a duplicate on one surface and admits the same placement on another.
+        conn.execute("INSERT INTO rust_resolution_unit_summary_exports(summary_id,module_path,namespace,name,identity_id,visibility,origin,declaration_member_ordinal,declaration_site,declaration_kind) VALUES(?1,'crate','type','Item',1,'public','declaration',0,10,'struct')", [summary]).expect_err("a duplicate declaration on the test surface");
+        conn.execute("INSERT INTO rust_resolution_unit_summary_exports(summary_id,module_path,namespace,name,identity_id,visibility,origin,declaration_member_ordinal,declaration_site,surface,declaration_kind) VALUES(?1,'crate','type','Item',1,'public','declaration',0,10,'production','struct')", [summary]).expect("the same declaration on the production surface");
+        conn.execute("INSERT INTO rust_resolution_unit_summary_exports(summary_id,module_path,namespace,name,identity_id,visibility,origin,alias_dependency_ordinal,target_unit_key,alias_identity_id,target_module_path,target_name,surface) VALUES(?1,'crate','type','Alias',2,'public','reexport',0,zeroblob(32),1,'crate','Item','production')", [summary]).expect("the same alias on the production surface");
+        conn.execute("INSERT INTO rust_resolution_unit_summary_exports(summary_id,module_path,namespace,name,identity_id,visibility,origin,declaration_member_ordinal,declaration_site,surface,declaration_kind) VALUES(?1,'crate','type','Other',1,'public','declaration',0,12,'other','struct')", [summary]).expect_err("the surface is a closed set");
+        validate_foreign_keys(&conn).unwrap();
+        // The store is at 0545; the schema check is against the chain's end, so apply the
+        // later migrations (0546 withdraws these Rust rows) before comparing.
+        for later in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version > 545) {
+            conn.execute_batch(later.sql).unwrap();
+        }
+        assert!(current_schema_is_valid(&conn).unwrap());
+    }
+
+    #[test]
     fn python_environment_migration_preserves_existing_summary_family() {
         let mut conn = create_current_baseline_without_migration();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
@@ -7599,7 +9684,7 @@ mod tests {
             rusqlite::params!["w".repeat(64),[71u8;32].as_slice()]).unwrap();
         validate_foreign_keys(&conn).unwrap();
         // Compare every old relation, including generated values and implicit rowids.
-        let tables = conn.prepare("SELECT name,sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").unwrap()
+        let tables = conn.prepare("SELECT name,sql FROM sqlite_master WHERE type='table' AND substr(name, 1, 7) COLLATE NOCASE <> 'sqlite_' ORDER BY name").unwrap()
             .query_map([], |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?))).unwrap()
             .collect::<rusqlite::Result<Vec<_>>>().unwrap();
         let read = |connection: &Connection, name: &str, definition: &str| {
@@ -8651,6 +10736,235 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: point publication fences followed diagnostic overflow payload in the rebuilt set rows"
+    )]
+    fn current_schema_selection_fences_precede_payload() {
+        let conn = create_current_baseline_without_migration();
+        for migration in POST_BASELINE_MIGRATIONS {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        let position = |table: &str, column: &str| {
+            conn.query_row(
+                "SELECT cid FROM pragma_table_info(?1) WHERE name=?2",
+                [table, column],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert!(
+            position("csharp_compilation_sets", "reclaiming")
+                < position("csharp_compilation_sets", "gaps")
+        );
+        assert!(
+            position("csharp_compilation_sets", "output_digest")
+                < position("csharp_compilation_sets", "gaps")
+        );
+        assert!(
+            position("dependency_evidence_sets", "reclaiming")
+                < position("dependency_evidence_sets", "input_digest")
+        );
+    }
+
+    #[test]
+    fn symbolic_summary_facts_migration_upgrades_old_store() {
+        let conn = create_current_baseline_without_migration();
+        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 543) {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        conn.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+            INSERT INTO rust_resolution_unit_summary_generated_names
+            VALUES(1,'crate',0,0,0,'type','X','public',NULL,0);",
+        )
+        .unwrap();
+        conn.execute_batch(
+            POST_BASELINE_MIGRATIONS
+                .iter()
+                .find(|migration| migration.version == 543)
+                .unwrap()
+                .sql,
+        )
+        .unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT count(declaration_kind) FROM rust_resolution_unit_summary_exports",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+        let generated: (Option<String>, i64) = conn
+            .query_row(
+                "SELECT exact_fqn,fqn_ambiguous FROM rust_resolution_unit_summary_generated_names",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(generated, (None, 0), "old generated FQN is unknown");
+        for conflict in ["", " ON CONFLICT DO NOTHING"] {
+            assert!(conn.execute_batch(&format!(
+                "INSERT INTO rust_resolution_unit_summary_generated_names
+                (summary_id,module_path,member_ordinal,invocation_occurrence_id,declaration_id,namespace,name,visibility,module_item,exact_fqn,fqn_ambiguous)
+                VALUES(1,'crate',0,0,0,'type','X','public',0,'X',1){conflict}"
+            )).is_err());
+            assert!(conn.execute_batch(&format!(
+                "INSERT INTO rust_resolution_unit_summary_exports
+                (summary_id,module_path,namespace,name,identity_id,visibility,origin,declaration_kind)
+                VALUES(1,'crate','type','X',1,'public','declaration','invalid'){conflict}"
+            )).is_err());
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "08bc3dc37b6f: deleting workspace revisions with a selected manifest binding failed its foreign key"
+    )]
+    fn manifest_binding_migration_preserves_selected_configuration() {
+        let previous = POST_BASELINE_MIGRATIONS
+            .windows(2)
+            .find(|pair| {
+                pair[1]
+                    .sql
+                    .contains("CREATE TABLE rust_unit_manifest_bindings")
+            })
+            .expect("registered additive manifest binding migration")[0]
+            .version;
+        let mut conn = test_connection_through_migration(previous);
+        conn.execute_batch(
+            "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(printf('%064x', 1), 'rust', 0, 1);
+             INSERT INTO workspace_heads VALUES(printf('%064x', 1), 'rust', 0, 1);
+             INSERT INTO workspace_file_versions
+                (file_version_id, workspace_id, lang, generation, rel_path, blob_oid,
+                 input_kind, valid_from, file_present)
+             VALUES(1, printf('%064x', 1), 'rust', 0, 'Cargo.toml', printf('%040x', 1),
+                    'configuration', 1, 1);",
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        assert!(current_schema_is_valid(&conn).unwrap());
+        let manifest: String = conn.query_row(
+            "SELECT rel_path FROM workspace_file_versions WHERE file_version_id=1 AND file_present=1",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(manifest, "Cargo.toml");
+        let bindings: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM rust_unit_manifest_bindings",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(bindings, 0, "discovery owns backfill");
+        let receipts: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM rust_unit_manifest_binding_receipts",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(receipts, 0, "only discovery can certify a roster");
+
+        conn.execute_batch(
+            "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(printf('%064x', 1), 'rust', 0, 2);
+             INSERT INTO rust_unit_manifest_bindings
+               (workspace_id, lang, generation, unit_key, valid_from, valid_until, manifest_file_version_id)
+             VALUES (printf('%064x', 1), 'rust', 0, zeroblob(32), 1, NULL, 1),
+                    (printf('%064x', 1), 'rust', 0, CAST(printf('%032x', 1) AS BLOB), 2, NULL, NULL);
+             INSERT INTO rust_unit_manifest_binding_receipts VALUES
+                (printf('%064x', 1), 'rust', 0, 1, 'cargo', zeroblob(32)),
+                (printf('%064x', 1), 'rust', 0, 2, 'detached', zeroblob(32));",
+        )
+        .unwrap();
+        // An older writer deletes the workspace parents without first
+        // removing the binding or receipt rows.
+        conn.execute_batch(
+            "DELETE FROM workspace_heads WHERE workspace_id = printf('%064x', 1);
+             DELETE FROM workspace_revisions WHERE workspace_id = printf('%064x', 1);",
+        )
+        .unwrap();
+        let survivors: (i64, i64, i64, i64) = conn.query_row(
+            "SELECT (SELECT count(*) FROM workspace_file_versions),
+                    (SELECT count(*) FROM rust_unit_manifest_binding_receipts),
+                    (SELECT count(*) FROM rust_unit_manifest_bindings WHERE manifest_file_version_id IS NOT NULL),
+                    (SELECT count(*) FROM rust_unit_manifest_bindings WHERE manifest_file_version_id IS NULL)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        ).unwrap();
+        assert_eq!(survivors, (0, 0, 0, 0));
+        validate_foreign_keys(&conn).unwrap();
+    }
+
+    #[test]
+    #[hardwon("#11173: a store already at 0549 skipped the lower-numbered walk-state migration")]
+    fn rust_summary_walk_state_upgrades_0549_store_and_invalidates_on_header_update() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cache.sqlite3");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            configure_connection(&mut conn).unwrap();
+            conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
+            for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version <= 549) {
+                conn.execute_batch(migration.sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 549).unwrap();
+            conn.execute_batch("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,publication_state,output_digest)
+                VALUES(1,'rust','rust_crate',zeroblob(32),zeroblob(32),'fixture',zeroblob(32),1,'complete',zeroblob(32));").unwrap();
+        }
+        // Exercise the production open/upgrade path, not an unconditional DDL
+        // replay: only versions above the recorded 0549 may be applied.
+        let conn = open_unified_connection(&path).unwrap();
+        assert_eq!(
+            cache_migration_version(&conn).unwrap(),
+            CURRENT_MIGRATION_VERSION
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM resolution_unit_summaries",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        validate_foreign_keys(&conn).unwrap();
+        let known = |conn: &Connection| {
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM rust_resolution_unit_summary_walk_state WHERE summary_id=1)",[],|row|row.get::<_,bool>(0)).unwrap()
+        };
+        let missing: (Option<bool>, Option<bool>, Option<bool>) = conn
+            .query_row(
+                "SELECT walk.forced,walk.walk_unbounded,walk.depth_capped
+             FROM resolution_unit_summaries summary
+             LEFT JOIN rust_resolution_unit_summary_walk_state walk USING(summary_id)
+             WHERE summary.summary_id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            missing,
+            (None, None, None),
+            "an upgraded historical summary has Unknown walk state"
+        );
+        conn.execute_batch("INSERT INTO rust_resolution_unit_summary_walk_state VALUES(1,1,1,0);")
+            .unwrap();
+        assert!(known(&conn));
+        // An old writer knows the header but cannot replace this new child.
+        conn.execute_batch(
+            "UPDATE resolution_unit_summaries SET complete=complete WHERE summary_id=1;",
+        )
+        .unwrap();
+        assert!(
+            !known(&conn),
+            "a header update without a replacement recipe must become Unknown"
+        );
+        conn.execute_batch("INSERT INTO rust_resolution_unit_summary_walk_state VALUES(1,0,0,1); DELETE FROM resolution_unit_summaries WHERE summary_id=1;").unwrap();
+        assert!(!known(&conn));
+        validate_foreign_keys(&conn).unwrap();
+    }
+
+    #[test]
     fn current_schema_digest_matches_the_baseline_chain() {
         let conn = create_current_baseline_without_migration();
         for migration in POST_BASELINE_MIGRATIONS {
@@ -8659,6 +10973,596 @@ mod tests {
         assert_eq!(
             schema_object_definitions_sha256(&conn).unwrap(),
             CURRENT_SCHEMA_OBJECTS_SHA256
+        );
+    }
+
+    #[test]
+    #[hardwon("#15545: dropping the gap endpoint index must preserve existing summary rows")]
+    fn rust_gap_endpoint_index_migration_preserves_rows_and_table_pages() {
+        const TABLE: &str = "rust_resolution_unit_summary_gap_references";
+        const INDEX: &str = "rust_resolution_unit_summary_gap_references_endpoint";
+        let mut conn = create_current_baseline_without_migration();
+        for migration in POST_BASELINE_MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version <= 564)
+        {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 564).unwrap();
+        conn.execute_batch(
+            "INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,publication_state)
+             VALUES(1,'rust','rust_crate',zeroblob(32),zeroblob(32),'fixture',zeroblob(32),0,'building');
+             INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,rel_path,source_role)
+             VALUES(1,0,'src/lib.rs','production');
+             INSERT INTO rust_resolution_unit_summary_gaps VALUES(1,'open_export_inventory','crate',jsonb('{}'));
+             WITH RECURSIVE fixture(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM fixture WHERE n<3000)
+             INSERT INTO rust_resolution_unit_summary_gap_references(summary_id,gap_kind,subject,evidence_ordinal,ref_role,ref_ordinal,ref_form,member_ordinal,coordinate_kind,coordinate,unit_key,module_path,kind,namespace,name,origin,macro_name,reason,replay_covered,decided,occurrences)
+             SELECT 1,'open_export_inventory','crate',n,'inventory',0,'local',0,'invocation',n,zeroblob(32),'crate','macro_invocation','macro','macro_'||n,'invocation','macro_'||n,'UnsupportedMacroGeneratedModule',0,0,1
+             FROM fixture;",
+        )
+        .unwrap();
+
+        let index_exists = |conn: &Connection| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                [INDEX],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+        };
+        let pages = |conn: &Connection, name| {
+            conn.query_row(
+                "SELECT count(*), coalesce(sum(pgsize),0) FROM dbstat WHERE name=?1",
+                [name],
+                |row| Ok((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?)),
+            )
+            .unwrap()
+        };
+        let rows = |conn: &Connection| {
+            let mut stmt = conn
+                .prepare(&format!("SELECT * FROM {TABLE} ORDER BY summary_id,gap_kind,subject,evidence_ordinal,ref_role,ref_ordinal"))
+                .unwrap();
+            let column_count = stmt.column_count();
+            stmt.query_map([], |row| {
+                (0..column_count)
+                    .map(|column| row.get::<_, rusqlite::types::Value>(column))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        assert!(index_exists(&conn));
+        let index_pages = pages(&conn, INDEX);
+        assert!(index_pages.0 > 0 && index_pages.1 > 0, "{index_pages:?}");
+        let table_pages = pages(&conn, TABLE);
+        let before = rows(&conn);
+        assert_eq!(before.len(), 3000);
+
+        migrate(&mut conn).unwrap();
+        assert!(
+            !index_exists(&conn),
+            "the obsolete endpoint index survived upgrade"
+        );
+        // SQLite drops only the index B-tree without rebuilding the WITHOUT ROWID table.
+        assert_eq!(pages(&conn, INDEX), (0, 0));
+        assert_eq!(pages(&conn, TABLE), table_pages);
+        assert!(
+            rows(&conn) == before,
+            "gap reference rows changed during upgrade"
+        );
+        verify_upgraded_store(&conn, Path::new("gap-references-0564")).unwrap();
+        assert_eq!(
+            cache_migration_version(&conn).unwrap(),
+            CURRENT_MIGRATION_VERSION
+        );
+    }
+
+    /// Every Rust unit summary and its children, in a store at the version before 0538.
+    /// One row per child table, written with the generic fixture values, so no cascade or
+    /// default can hide a table the migration forgets to clear.
+    #[test]
+    fn rust_summary_gap_reference_migration_withdraws_rust_summaries_and_only_those() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cache.sqlite3");
+        let predecessor_version = POST_BASELINE_MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version < 546)
+            .map(|migration| migration.version)
+            .max()
+            .expect("a migration immediately before 0546");
+        let shared = [
+            "resolution_unit_summary_consumed_units",
+            "resolution_unit_summary_containers",
+            "resolution_unit_summary_dependencies",
+            "resolution_unit_summary_dependency_names",
+            "resolution_unit_summary_exports",
+            "resolution_unit_summary_gaps",
+            "resolution_unit_summary_imports",
+            "resolution_unit_summary_input_files",
+            "resolution_unit_summary_members",
+            "resolution_unit_summary_placements",
+            "resolution_unit_summary_reads",
+        ];
+        let rust_tables: Vec<String> = {
+            let mut conn = Connection::open(&path).unwrap();
+            configure_connection(&mut conn).unwrap();
+            conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
+            for migration in POST_BASELINE_MIGRATIONS
+                .iter()
+                .filter(|migration| migration.version < 546)
+            {
+                conn.execute_batch(migration.sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", predecessor_version)
+                .unwrap();
+            conn.execute_batch("PRAGMA foreign_keys=OFF; PRAGMA ignore_check_constraints=ON;")
+                .unwrap();
+            // A Go summary that must survive, with one child in a shared table.
+            conn.execute_batch(
+                "INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state)
+                 VALUES(2,'go','go_package',zeroblob(32),x'0000000000000000000000000000000000000000000000000000000000000002','kept',zeroblob(32),1,zeroblob(32),'complete');",
+            )
+            .unwrap();
+            let insert_one_row = |table: &str| {
+                let columns: Vec<(String, String)> = conn
+                    .prepare(&format!("PRAGMA table_info({table})"))
+                    .unwrap()
+                    .query_map([], |row| Ok((row.get(1)?, row.get(2)?)))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                let names = columns
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let values = columns
+                    .iter()
+                    .map(|(name, kind)| match (name.as_str(), kind.as_str()) {
+                        // The recorded input value: its CHECK ties the kind to the value.
+                        ("input_value_kind", _) => "'absent'",
+                        ("input_value", _) => "NULL",
+                        (_, "INTEGER") => "1",
+                        (_, "BLOB") => "zeroblob(32)",
+                        (_, "TEXT") => "'fixture'",
+                        (_, other) => panic!("unexpected summary column type {other}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                conn.execute_batch(&format!("INSERT INTO {table}({names}) VALUES({values});"))
+                    .unwrap();
+            };
+            insert_one_row("resolution_unit_summary_members");
+            conn.execute_batch(
+                "UPDATE resolution_unit_summary_members SET summary_id = 2, blob_id = NULL;",
+            )
+            .unwrap();
+            conn.execute_batch(
+                "INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state)
+                 VALUES(1,'rust','rust_crate',zeroblob(32),x'0000000000000000000000000000000000000000000000000000000000000001','withdrawn',zeroblob(32),1,zeroblob(32),'complete');",
+            )
+            .unwrap();
+            let rust_tables: Vec<String> = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'rust_resolution_unit_summary_%' ORDER BY name")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            for table in shared
+                .iter()
+                .map(|table| table.to_string())
+                .chain(rust_tables.iter().cloned())
+            {
+                insert_one_row(&table);
+            }
+            // The Rust version rows name the Rust language; the generic value does not.
+            conn.execute_batch(
+                "INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,valid_until,summary_id)
+                 VALUES('w','rust',1,zeroblob(32),zeroblob(32),1,NULL,1);
+                 UPDATE rust_resolution_unit_summary_versions SET lang='rust', workspace_id='w', generation=1, unit_key=zeroblob(32), valid_from=1;",
+            )
+            .unwrap();
+            rust_tables
+        };
+
+        let mut conn = Connection::open(&path).unwrap();
+        configure_connection(&mut conn).unwrap();
+        migrate(&mut conn).unwrap();
+
+        let count = |table: &str| -> i64 {
+            conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+        for table in &rust_tables {
+            assert_eq!(
+                count(table),
+                0,
+                "{table} still holds a withdrawn Rust summary row"
+            );
+        }
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM resolution_unit_summaries WHERE lang = 'rust'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(count("resolution_unit_summary_versions"), 0);
+        for table in shared {
+            assert_eq!(
+                count(&format!("{table} WHERE summary_id = 1")),
+                0,
+                "{table} still holds a row of the withdrawn Rust summary"
+            );
+        }
+        // Another language's summary and its child are untouched.
+        assert_eq!(count("resolution_unit_summaries"), 1);
+        assert_eq!(
+            count("resolution_unit_summary_members WHERE summary_id = 2"),
+            1
+        );
+        assert_eq!(count("rust_resolution_unit_summary_gap_references"), 0);
+        validate_foreign_keys(&conn).unwrap();
+        assert_eq!(
+            schema_object_definitions_sha256(&conn).unwrap(),
+            CURRENT_SCHEMA_OBJECTS_SHA256
+        );
+        assert_eq!(
+            cache_migration_version(&conn).unwrap(),
+            CURRENT_MIGRATION_VERSION
+        );
+        assert!(current_schema_shape_is_valid(&conn).unwrap());
+    }
+
+    #[test]
+    fn rust_summary_locality_and_reference_checks_reject_mixed_forms() {
+        let conn = open_in_memory_cache();
+        conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        let export = |dependency: &str, member: &str| {
+            conn.execute_batch(&format!(
+                "INSERT INTO rust_resolution_unit_summary_exports(summary_id,module_path,namespace,name,identity_id,visibility,origin,declaration_member_ordinal,declaration_site,alias_dependency_ordinal,target_unit_key,alias_identity_id,target_module_path,target_name)
+                 VALUES(1,'crate','type','A',1,'public','reexport',{member},{member},{dependency},zeroblob(32),1,'crate','A');"
+            ))
+        };
+        assert!(
+            export("0", "NULL").is_ok(),
+            "a foreign alias has no declaration coordinate"
+        );
+        conn.execute_batch("DELETE FROM rust_resolution_unit_summary_exports;")
+            .unwrap();
+        assert!(
+            export("NULL", "3").is_ok(),
+            "an own re-export keeps its declaration"
+        );
+        conn.execute_batch("DELETE FROM rust_resolution_unit_summary_exports;")
+            .unwrap();
+        assert!(
+            export("0", "3").is_err(),
+            "a foreign alias cannot also be a local declaration"
+        );
+
+        let endpoint = |dependency: &str, member: &str, key: u32| {
+            conn.execute_batch(&format!(
+                "INSERT INTO rust_resolution_unit_summary_trait_endpoints(summary_id,member_ordinal,owner_module_path,source_relation_key,endpoint_role,endpoint_state,impl_site,target_unit_key,target_module_path,target_identity_id,local_target_member_ordinal,dependency_ordinal)
+                 VALUES(1,0,'crate',{key},'trait','resolved',0,zeroblob(32),'crate',1,{member},{dependency});"
+            ))
+        };
+        assert!(
+            endpoint("0", "NULL", 1).is_ok(),
+            "a foreign endpoint names a dependency"
+        );
+        assert!(
+            endpoint("NULL", "1", 2).is_ok(),
+            "an own endpoint names a member"
+        );
+        assert!(
+            endpoint("0", "2", 3).is_err(),
+            "an endpoint cannot be foreign and local"
+        );
+
+        let reference = |form: &str, role: &str, local: &str, inventory: &str| {
+            conn.execute_batch(&format!(
+                "DELETE FROM rust_resolution_unit_summary_gap_references;
+                 INSERT INTO rust_resolution_unit_summary_gap_references(summary_id,gap_kind,subject,evidence_ordinal,ref_role,ref_ordinal,ref_form,member_ordinal,coordinate_kind,coordinate,unit_key,module_path,kind,namespace,name,origin,macro_name,reason,replay_covered,decided,occurrences)
+                 VALUES(1,'open_export_inventory','crate',0,'{role}',0,'{form}',{local}zeroblob(32),'crate','macro_invocation','macro','m','invocation',{inventory});"
+            ))
+        };
+        // (member, kind, coordinate) are all present or all absent; the inventory fields
+        // belong to the inventory role; the count belongs to the owner's local row.
+        let own = "0,'invocation',5,";
+        let foreign = "NULL,NULL,NULL,";
+        let counted = "'m','UnsupportedMacroGeneratedModule',0,0,2";
+        let uncounted = "'m','UnsupportedMacroGeneratedModule',0,0,NULL";
+        for (form, role, local, inventory, accepted) in [
+            ("local", "inventory", own, counted, true),
+            ("foreign", "inventory", foreign, uncounted, true),
+            ("foreign", "inventory", foreign, counted, false),
+            ("local", "inventory", own, uncounted, false),
+            ("foreign", "inventory", own, uncounted, false),
+            ("local", "inventory", foreign, counted, false),
+            (
+                "foreign",
+                "target",
+                foreign,
+                "NULL,NULL,NULL,NULL,NULL",
+                true,
+            ),
+            ("foreign", "target", foreign, uncounted, false),
+        ] {
+            let inserted = reference(form, role, local, inventory);
+            assert_eq!(
+                inserted.is_ok(),
+                accepted,
+                "{form}/{role}/{local}/{inventory}: {inserted:?}"
+            );
+        }
+        // An invocation written with a path has no head name: an inventory key may carry the
+        // empty name, a target never does.
+        let unnamed = |role: &str, inventory: &str| {
+            conn.execute_batch(&format!(
+                "DELETE FROM rust_resolution_unit_summary_gap_references;
+                 INSERT INTO rust_resolution_unit_summary_gap_references(summary_id,gap_kind,subject,evidence_ordinal,ref_role,ref_ordinal,ref_form,unit_key,module_path,kind,namespace,name,origin,macro_name,reason,replay_covered,decided,occurrences)
+                 VALUES(1,'open_export_inventory','crate',0,'{role}',0,'foreign',zeroblob(32),'crate','macro_invocation','macro','','invocation',{inventory});"
+            ))
+        };
+        assert!(unnamed("inventory", "'','UnsupportedMacroGeneratedModule',0,0,NULL").is_ok());
+        assert!(unnamed("target", "NULL,NULL,NULL,NULL,NULL").is_err());
+    }
+
+    /// 0538 rebuilds the export table that 0537 gave a `surface` column. The column, its
+    /// default and CHECK, and both surface-keyed unique indexes must come out of the chain
+    /// exactly as 0537 left them. The rows themselves do not survive: 0538 withdraws every
+    /// Rust unit summary, so a `production` row written before it is gone afterwards.
+    #[test]
+    fn export_surface_column_and_indexes_survive_the_gap_reference_migration() {
+        let conn = create_current_baseline_without_migration();
+        for migration in POST_BASELINE_MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version < 546)
+        {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        let index_sql = |conn: &Connection, name: &str| -> String {
+            conn.query_row(
+                "SELECT sql FROM sqlite_master WHERE name = ?1",
+                [name],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        let indexes = [
+            "rust_summary_decl_export_endpoint",
+            "rust_summary_alias_export_endpoint",
+            "rust_resolution_unit_summary_exports_module",
+        ];
+        let from_0484: Vec<String> = indexes.iter().map(|name| index_sql(&conn, name)).collect();
+        for sql in &from_0484 {
+            assert!(
+                sql.contains("surface)"),
+                "0545 keys the index by surface: {sql}"
+            );
+        }
+        conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        let export = |surface: &str| {
+            format!(
+                "INSERT INTO rust_resolution_unit_summary_exports(summary_id,module_path,namespace,name,identity_id,visibility,origin,declaration_member_ordinal,declaration_site,surface,declaration_kind)
+                 VALUES(1,'crate','type','A',1,'public','declaration',0,3,'{surface}','struct');"
+            )
+        };
+        conn.execute_batch(&export("production")).unwrap();
+        for migration in POST_BASELINE_MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version >= 546)
+        {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        for (name, before) in indexes.iter().zip(&from_0484) {
+            assert_eq!(&index_sql(&conn, name), before, "{name} differs from 0545");
+        }
+        let (default, not_null): (String, i64) = conn
+            .query_row(
+                "SELECT dflt_value, \"notnull\" FROM pragma_table_info('rust_resolution_unit_summary_exports') WHERE name = 'surface'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((default.as_str(), not_null), ("'test'", 1));
+        // Withdrawn, as every Rust summary row is.
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM rust_resolution_unit_summary_exports",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        validate_foreign_keys(&conn).unwrap();
+        // The key still includes the surface: one row per surface, no duplicate within one.
+        conn.execute_batch(&export("production")).unwrap();
+        conn.execute_batch(&export("test")).unwrap();
+        assert!(
+            conn.execute_batch(&export("test")).is_err(),
+            "duplicate within one surface"
+        );
+        assert!(
+            conn.execute_batch(&export("other")).is_err(),
+            "surface CHECK"
+        );
+        assert_eq!(
+            schema_object_definitions_sha256(&conn).unwrap(),
+            CURRENT_SCHEMA_OBJECTS_SHA256
+        );
+    }
+
+    #[test]
+    #[hardwon("481bc04d0739: macro lookup keys could not persist in both read-key owners")]
+    fn macro_inventory_key_migration_preserves_legacy_and_admits_decided_in_both_owners() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure_connection(&mut conn).unwrap();
+        conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
+        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version <= 491) {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        conn.execute_batch("INSERT INTO policy_read_keys(read_id,key_digest,kind,family,rel_path,name,subject,digest)
+            VALUES(1,zeroblob(32),'lookup','rust_macro_invocations','crate','unknown',zeroblob(32),zeroblob(32)),
+                  (100,x'0200000000000000000000000000000000000000000000000000000000000000','models',NULL,NULL,NULL,NULL,zeroblob(32))").unwrap();
+        // Both rebuilt ledgers are populated, so the upgrade must keep every row.
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute_batch("INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(71,'1111111111111111111111111111111111111111','java',0);
+            INSERT INTO class_set_procedure_surfaces(
+               surface_id, surface_digest, procedure_lineage, owner_rel_path,
+               owner_blob_id, lang, artifact_public_identity, artifact_content_identity,
+               schema_version, local_structure_digest, behavior_read_digest,
+               carrier_semantics_digest, direct_calls_digest, call_count, binding_count,
+               entered_count, lexical_child_count, read_count, completion, published_at,
+               exact_behavior_digest, exact_provenance_digest
+             ) VALUES(43, zeroblob(32), zeroblob(32), 'Owner.java', 71, 'java',
+                      zeroblob(32), zeroblob(32), 1, zeroblob(32), zeroblob(32),
+                      zeroblob(32), zeroblob(32), 0, 0, 0, 0, 0, 'complete', 0,
+                      zeroblob(32), zeroblob(32));
+            INSERT INTO class_set_summaries(
+               summary_id, lookup_digest, procedure_lineage, owner_rel_path, owner_blob_id,
+               lang, artifact_public_identity, artifact_content_identity, schema_version,
+               semantics_digest, context_digest, behavior_read_digest, dependency_digest,
+               carrier_digest, field_slots_digest, entry_fact_ordinal, fact_count,
+               exit_count, reached_count, dependency_count, read_count, charge_count,
+               completion, budget_mode, output_digest, content_digest, published_at,
+               root_surface_digest, direct_calls_digest
+             ) VALUES(1, zeroblob(32), zeroblob(32), 'Owner.java', 71, 'java',
+                      zeroblob(32), zeroblob(32), 1, zeroblob(32), zeroblob(32),
+                      zeroblob(32), zeroblob(32), zeroblob(32), zeroblob(32),
+                      0, 1, 1, 0, 0, 2, 1, 'complete', 'exhaustive',
+                      zeroblob(32), zeroblob(32), 0, zeroblob(32), zeroblob(32));
+            INSERT INTO class_set_summary_reads(summary_id,read_ordinal,key_digest,kind,digest)
+            VALUES(1,0,zeroblob(32),'models',zeroblob(32)),
+                  (1,1,x'0200000000000000000000000000000000000000000000000000000000000000','models',zeroblob(32))").unwrap();
+        // 0468 admits a name-only JVM inventory lookup. The later 0538 rebuild
+        // must copy that shape unchanged and keep admitting it after upgrade.
+        conn.execute_batch("INSERT INTO policy_read_keys(read_id,key_digest,kind,family,name,digest)
+            VALUES(101,x'0300000000000000000000000000000000000000000000000000000000000000','lookup','derivation:jvm_external_provider_inventory:v1','provider',zeroblob(32));
+            INSERT INTO class_set_summary_reads(summary_id,read_ordinal,key_digest,kind,family,name,digest)
+            VALUES(1,100,x'0300000000000000000000000000000000000000000000000000000000000000','lookup','derivation:jvm_external_provider_inventory:v1','provider',zeroblob(32));
+            UPDATE class_set_summaries SET read_count=3 WHERE summary_id=1;").unwrap();
+        // A store through 0491 can hold all three selected-receiver questions.
+        // 0538 must retain every typed field and ordinary dispatch site as it
+        // widens only the macro-inventory CHECK on both ledgers.
+        conn.execute_batch("WITH questions(id,question) AS (VALUES
+                (201,'owner_application'),(202,'current_instance_transfer'),(203,'base_receiver_context'))
+            INSERT INTO policy_read_keys(read_id,key_digest,kind,family,languages,rel_path,blob_oid,
+                parse_variant_kind,digest,selected_receiver_question,selected_resolution_epoch,
+                selected_application_digest,selected_receiver_digest,selected_transfer_rule_digest,selected_reference_digest)
+            SELECT id,unhex(printf('%064x',id)),'lookup','selected_receiver_proof','rust','src/lib.rs',
+                printf('%040d',1),'empty',zeroblob(32),question,'selected-epoch',
+                CASE WHEN question<>'base_receiver_context' THEN zeroblob(32) END,
+                CASE WHEN question='current_instance_transfer' THEN zeroblob(32) END,
+                CASE WHEN question='current_instance_transfer' THEN zeroblob(32) END,
+                CASE WHEN question='base_receiver_context' THEN zeroblob(32) END FROM questions;
+            INSERT INTO policy_read_keys(read_id,key_digest,kind,family,languages,rel_path,name,subject,start_byte,end_byte,site_ordinal,digest)
+            VALUES(204,unhex(printf('%064x',204)),'lookup','procedure_dispatch','rust','src/lib.rs','call',zeroblob(32),0,1,7,zeroblob(32));
+            INSERT INTO class_set_summary_reads(summary_id,read_ordinal,key_digest,kind,family,languages,rel_path,name,blob_oid,subject,
+                parse_variant_kind,start_byte,end_byte,digest,site_ordinal,selected_receiver_question,selected_resolution_epoch,
+                selected_application_digest,selected_receiver_digest,selected_transfer_rule_digest,selected_reference_digest)
+            SELECT 1,read_id,key_digest,kind,family,languages,rel_path,name,blob_oid,subject,
+                parse_variant_kind,start_byte,end_byte,digest,site_ordinal,selected_receiver_question,selected_resolution_epoch,
+                selected_application_digest,selected_receiver_digest,selected_transfer_rule_digest,selected_reference_digest
+            FROM policy_read_keys WHERE read_id BETWEEN 201 AND 204;
+            UPDATE class_set_summaries SET read_count=7 WHERE summary_id=1;").unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        let receipt_rows = |conn: &Connection| {
+            [("policy_read_keys", "read_id"), ("class_set_summary_reads", "read_ordinal")]
+                .map(|(table, id)| {
+                    let mut statement=conn.prepare(&format!("SELECT {id},key_digest,kind,family,languages,rel_path,name,blob_oid,subject,
+                        parse_variant_kind,start_byte,end_byte,digest,site_ordinal,selected_receiver_question,selected_resolution_epoch,
+                        selected_application_digest,selected_receiver_digest,selected_transfer_rule_digest,selected_reference_digest
+                        FROM {table} WHERE {id} BETWEEN 201 AND 204 ORDER BY {id}")).unwrap();
+                    let width=statement.column_count();
+                    statement.query_map([],|row| (0..width).map(|column| row.get::<_,rusqlite::types::Value>(column)).collect::<rusqlite::Result<Vec<_>>>()).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
+                })
+        };
+        let receipts_before = receipt_rows(&conn);
+        let counts = |conn: &Connection| -> (i64, i64) {
+            let count = |table: &str| {
+                conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                    .unwrap()
+            };
+            (count("policy_read_keys"), count("class_set_summary_reads"))
+        };
+        let before = counts(&conn);
+        assert_eq!(before, (7, 7));
+        conn.pragma_update(None, "user_version", 491).unwrap();
+        migrate(&mut conn).unwrap();
+        assert_eq!(
+            counts(&conn),
+            before,
+            "the rebuild keeps every row of both ledgers"
+        );
+        assert_eq!(
+            receipt_rows(&conn),
+            receipts_before,
+            "0491 selected questions, dispatch sites and ledger identities survive the full upgrade"
+        );
+        validate_foreign_keys(&conn).unwrap();
+        verify_upgraded_store(&conn, Path::new("populated-0491-read-ledgers")).unwrap();
+        conn.execute_batch("INSERT INTO class_set_summary_reads(summary_id,read_ordinal,key_digest,kind,family,name,digest)
+            VALUES(1,101,x'0400000000000000000000000000000000000000000000000000000000000000','lookup','derivation:jvm_external_provider_inventory:v1','next-provider',zeroblob(32));").unwrap();
+        let legacy: Option<i64> = conn
+            .query_row(
+                "SELECT site_ordinal FROM policy_read_keys WHERE read_id=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy, None);
+        // These inserts isolate each owner's CHECK from unrelated product fixtures.
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        for decided in [0, 1, 2] {
+            for (table, identity) in [
+                ("policy_read_keys", "read_id"),
+                ("class_set_summary_reads", "summary_id,read_ordinal"),
+            ] {
+                let ids = if table == "policy_read_keys" {
+                    "?1"
+                } else {
+                    "1,?1"
+                };
+                let sql = format!("INSERT INTO {table}({identity},key_digest,kind,family,rel_path,name,subject,digest,site_ordinal)
+                    VALUES({ids},?2,'lookup','rust_macro_invocations','crate','unknown',zeroblob(32),zeroblob(32),?3)");
+                let result = conn.execute(
+                    &sql,
+                    rusqlite::params![decided + 2, vec![decided as u8 + 1; 32], decided],
+                );
+                assert_eq!(result.is_ok(), decided < 2, "{table}: {result:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rust_summary_gap_reference_store_is_fenced_from_the_previous_binary() {
+        let predecessor_version = POST_BASELINE_MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version < 546)
+            .map(|migration| migration.version)
+            .max()
+            .expect("a migration immediately before 0546");
+        // A previous binary opens only its own versioned file. A store this migration
+        // wrote declares a version above the previous binary's current one, and
+        // `newer_migration_version_is_refused_without_mutating_cache` shows that a
+        // store above a binary's current version is refused (DatabaseTooFarAhead).
+        assert!(546 > predecessor_version);
+        assert_ne!(
+            cache_db_file_name_for_version(predecessor_version),
+            cache_db_file_name_for_version(546)
+        );
+        assert_eq!(
+            store_file_version(&cache_db_file_name_for_version(546)),
+            Some(546)
         );
     }
 
@@ -8786,6 +11690,32 @@ mod tests {
     }
 
     #[test]
+    fn incremental_claim_projection_upgrades_a_0517_store() {
+        let mut conn = test_connection_through_migration(517);
+        assert!(!table_exists(&conn, "rust_workspace_claimed_paths").unwrap());
+        migrate(&mut conn).unwrap();
+        assert_eq!(
+            cache_migration_version(&conn).unwrap(),
+            CURRENT_MIGRATION_VERSION
+        );
+        assert!(current_schema_is_valid(&conn).unwrap());
+        for table in [
+            "rust_workspace_claimed_paths",
+            "rust_package_route_active_attempts",
+            "rust_package_route_input_versions",
+            "rust_package_route_publications",
+            "rust_package_route_unit_inputs",
+            "rust_package_route_input_reads",
+            "rust_package_route_source_inputs",
+        ] {
+            assert!(
+                table_exists(&conn, table).unwrap(),
+                "missing upgraded relation {table}"
+            );
+        }
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#10979: rebuilding a deleted workspace reused revision one in the same generation"
     )]
@@ -8795,7 +11725,7 @@ mod tests {
             conn.execute_batch(migration.sql).unwrap();
         }
         let workspace = "a".repeat(64);
-        let insert = "INSERT INTO workspace_revisions VALUES(?1, 'python', 0, 1)";
+        let insert = "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1, 'python', 0, 1)";
         conn.execute(insert, [&workspace]).unwrap();
         conn.execute_batch(
             POST_BASELINE_MIGRATIONS
@@ -8857,7 +11787,7 @@ mod tests {
                 .unwrap();
             let before = witness();
             conn.execute(
-                "INSERT OR REPLACE INTO workspace_revisions VALUES(?1, 'python', 0, 1)",
+                "INSERT OR REPLACE INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1, 'python', 0, 1)",
                 [&workspace],
             )
             .unwrap();
@@ -8898,7 +11828,7 @@ mod tests {
             conn.pragma_update(None, "recursive_triggers", recursive)
                 .unwrap();
             conn.execute(
-                "INSERT INTO workspace_revisions VALUES(?1,'python',0,1)",
+                "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1,'python',0,1)",
                 ["a".repeat(64)],
             )
             .unwrap();
@@ -8928,6 +11858,51 @@ mod tests {
     }
 
     #[test]
+    fn rust_interface_migration_preserves_populated_summaries_and_foreign_keys() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure_connection(&mut conn).unwrap();
+        conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
+        for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 547) {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 546).unwrap();
+        for (id, lang, kind) in [(1_i64, "rust", "rust_crate"), (2, "go", "go_package")] {
+            conn.execute("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,lookup_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state)
+                VALUES(?1,?2,?3,zeroblob(32),?4,?4,'old',zeroblob(32),1,?4,'complete')",
+                rusqlite::params![id, lang, kind, vec![id as u8;32]]).unwrap();
+        }
+        conn.execute("INSERT INTO resolution_unit_summary_consumed_units VALUES(2,zeroblob(32),?1,1,1,0,0,0,0,0)", [vec![1_u8;32]]).unwrap();
+        test_apply_migration(&conn, 547);
+        conn.pragma_update(None, "user_version", 547).unwrap();
+        validate_foreign_keys(&conn).unwrap();
+        let rows: Vec<(i64, Option<Vec<u8>>)> = conn.prepare("SELECT summary_id,interface_digest FROM resolution_unit_summaries ORDER BY summary_id").unwrap()
+            .query_map([], |r| Ok((r.get(0)?,r.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(
+            rows,
+            [(1, None), (2, Some(vec![2; 32]))],
+            "0539 preserves Rust NULLs and backfills unchanged non-Rust outputs"
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT consumed_summary_id FROM resolution_unit_summary_consumed_units",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert!(
+            conn.execute(
+                "UPDATE resolution_unit_summaries SET interface_digest=x'00' WHERE summary_id=1",
+                []
+            )
+            .is_err()
+        );
+        // Re-derivation after the version fence is exercised by the tools
+        // previous_summary_version_rederives_summary_representations test.
+    }
+
+    #[test]
     fn consumed_unit_migration_keeps_existing_summaries_reusable() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("cache.sqlite3");
@@ -8949,11 +11924,12 @@ mod tests {
             }
             conn.pragma_update(None, "user_version", predecessor_version)
                 .unwrap();
-            // Two summaries written before 0346, with distinct digests.
+            // Two summaries written before 0346, with distinct digests. They are Go
+            // summaries because migration 0538 withdraws every Rust unit summary.
             for (id, digest) in [(1_i64, [7u8; 32]), (2, [8; 32])] {
                 conn.execute(
                     "INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_version,complete,output_digest,publication_state)
-                     VALUES(?1,'rust','rust_crate',zeroblob(32),?2,'preserved',1,1,?2,'complete')",
+                     VALUES(?1,'go','go_package',zeroblob(32),?2,'preserved',1,1,?2,'complete')",
                     rusqlite::params![id, digest.as_slice()],
                 )
                 .unwrap();
@@ -9044,6 +12020,230 @@ mod tests {
             schema_object_definitions_sha256(&conn).unwrap(),
             CURRENT_SCHEMA_OBJECTS_SHA256
         );
+    }
+
+    const RUST_WALK_EVIDENCE_TABLES: &[&str] = &[
+        "rust_resolution_unit_summary_dependencies",
+        "rust_resolution_unit_summary_dropped_edges",
+        "rust_resolution_unit_summary_path_question_results",
+        "rust_resolution_unit_summary_path_questions",
+        "rust_resolution_unit_summary_walk_occurrences",
+        "rust_resolution_unit_summary_walk_receipts",
+        "rust_resolution_unit_summary_walk_rows",
+        "rust_resolution_unit_summary_walk_scopes",
+    ];
+
+    #[test]
+    fn rust_walk_evidence_upgrade_preserves_summaries_and_clears_evidence_by_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let predecessor = last_migration_before(553);
+        let source = temp
+            .path()
+            .join(cache_db_file_name_for_version(predecessor));
+        {
+            let mut conn = Connection::open(&source).unwrap();
+            configure_connection(&mut conn).unwrap();
+            conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
+            for migration in POST_BASELINE_MIGRATIONS
+                .iter()
+                .filter(|migration| migration.version <= predecessor)
+            {
+                conn.execute_batch(migration.sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", predecessor)
+                .unwrap();
+            conn.execute_batch(
+                "INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,publication_state)
+                 VALUES(1,'rust','rust_crate',zeroblob(32),zeroblob(32),'walk-fixture',zeroblob(32),0,'building'),
+                       (2,'rust','rust_crate',randomblob(32),randomblob(32),'walk-fixture',zeroblob(32),0,'building');
+                 INSERT INTO rust_resolution_unit_summary_walk_state VALUES(1,0,1,0),(2,1,0,1);",
+            )
+            .unwrap();
+        }
+        let path = temp.path().join(cache_db_file_name());
+        let mut upgraded = open_unified_connection(&path).unwrap();
+        verify_upgraded_store(&upgraded, &source).unwrap();
+        let fresh = open_in_memory_cache();
+        assert_eq!(
+            schema_object_definitions(&upgraded).unwrap(),
+            schema_object_definitions(&fresh).unwrap(),
+        );
+        assert_eq!(
+            upgraded
+                .query_row(
+                    "SELECT count(*) FROM resolution_unit_summaries WHERE producer_epoch='walk-fixture'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            2,
+            "both old summaries must survive the production upgrade",
+        );
+        let evidence_ids = |conn: &Connection, table: &str| {
+            conn.prepare(&format!(
+                "SELECT summary_id FROM {table} ORDER BY summary_id"
+            ))
+            .unwrap()
+            .query_map([], |row| row.get::<_, i64>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        for table in RUST_WALK_EVIDENCE_TABLES {
+            assert!(evidence_ids(&upgraded, table).is_empty(), "{table}");
+        }
+        const WALK_STATE: &str = "rust_resolution_unit_summary_walk_state";
+        assert_eq!(evidence_ids(&upgraded, WALK_STATE), [1, 2]);
+
+        let tx = upgraded.transaction().unwrap();
+        tx.execute_batch(
+            "INSERT INTO rust_resolution_unit_summary_walk_rows(summary_id,walk_ordinal,module_path,rel_path,placement,activation,frontier,depth_capped,source_oid,attachment,multiplicity)
+             SELECT summary_id,0,'crate','lib.rs','root',1,0,0,printf('%040x',1),'no_blob',1 FROM resolution_unit_summaries
+             UNION ALL
+             SELECT summary_id,1,'crate','included.rs','include',1,0,0,printf('%040x',2),'no_blob',1 FROM resolution_unit_summaries;
+             INSERT INTO rust_resolution_unit_summary_walk_occurrences(summary_id,placement_ordinal,walk_ordinal,parent_placement_ordinal,rel_path,path_role,source_site_kind,declaring_path,declaring_role,source_site_surface_ordinal,depth,activation)
+             SELECT summary_id,1,1,0,'included.rs','include','include_invocation','lib.rs','declared',0,1,1 FROM resolution_unit_summaries;
+             INSERT INTO rust_resolution_unit_summary_walk_occurrences(summary_id,placement_ordinal,walk_ordinal,rel_path,path_role,source_site_kind,depth,activation)
+             SELECT summary_id,0,0,'lib.rs','declared','root',0,1 FROM resolution_unit_summaries;
+             INSERT INTO rust_resolution_unit_summary_dependencies
+             SELECT summary_id,0,'dependency','normal',NULL,'unassigned' FROM resolution_unit_summaries;
+             INSERT INTO rust_resolution_unit_summary_dropped_edges
+             SELECT summary_id,0,'Cargo.toml','dep/Cargo.toml','dependency' FROM resolution_unit_summaries;
+             INSERT INTO rust_resolution_unit_summary_path_questions
+             SELECT summary_id,0,'walk','exact','included.rs',1,'covered' FROM resolution_unit_summaries;
+             INSERT INTO rust_resolution_unit_summary_path_question_results
+             SELECT summary_id,'walk','exact','included.rs','included.rs' FROM resolution_unit_summaries;
+             INSERT INTO rust_resolution_unit_summary_walk_scopes(summary_id,rel_path,source_role,placement_ordinal,scope_ordinal,scope_kind,source_oid,parse_variant)
+             SELECT summary_id,'lib.rs','declared',0,0,'module',printf('%040x',1),x'' FROM resolution_unit_summaries;
+             INSERT INTO rust_resolution_unit_summary_walk_scopes(summary_id,rel_path,source_role,placement_ordinal,scope_ordinal,scope_kind,source_oid,parse_variant,scope_surface_ordinal,parent_rel_path,parent_source_role,parent_placement_ordinal,parent_scope_ordinal)
+             SELECT summary_id,'lib.rs','declared',0,1,'enum',printf('%040x',1),x'',1,'lib.rs','declared',0,0 FROM resolution_unit_summaries;
+             INSERT INTO rust_resolution_unit_summary_walk_receipts
+             SELECT summary_id,1,1,'fixture','Cargo.toml','','lib.rs','target',NULL,1,1,NULL,2,2,2,1,1,1,1,
+                    zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),
+                    zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32)
+             FROM resolution_unit_summaries;",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        for column in [
+            "walk_digest",
+            "occurrence_digest",
+            "module_scope_digest",
+            "enum_scope_digest",
+            "question_digest",
+            "dependency_digest",
+            "dropped_edge_digest",
+            "witness_seal",
+        ] {
+            let result = upgraded.execute(
+                &format!(
+                    "UPDATE rust_resolution_unit_summary_walk_receipts
+                          SET {column}=zeroblob(31) WHERE summary_id=1"
+                ),
+                [],
+            );
+            assert!(
+                matches!(result, Err(rusqlite::Error::SqliteFailure(error, _))
+                    if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
+                "expected a digest width CHECK for {column}",
+            );
+        }
+        for invalid_scope in [
+            "scope_kind='declaration'",
+            "scope_ordinal=2,scope_kind='module'",
+            "parent_rel_path=NULL,parent_source_role=NULL,parent_placement_ordinal=NULL,parent_scope_ordinal=NULL",
+            "parent_placement_ordinal=1",
+            "parent_scope_ordinal=1",
+            "parent_rel_path='included.rs'",
+            "parent_source_role='include'",
+        ] {
+            let result = upgraded.execute(
+                &format!(
+                    "UPDATE rust_resolution_unit_summary_walk_scopes
+                          SET {invalid_scope} WHERE summary_id=1 AND scope_ordinal=1"
+                ),
+                [],
+            );
+            assert!(
+                matches!(result, Err(rusqlite::Error::SqliteFailure(error, _))
+                    if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
+                "expected a scope CHECK for {invalid_scope}",
+            );
+        }
+        for (path, role, placement) in [
+            ("missing.rs", "declared", 2),
+            ("other.rs", "declared", 0),
+            ("lib.rs", "include", 0),
+        ] {
+            let result = upgraded.execute(
+                "INSERT INTO rust_resolution_unit_summary_walk_scopes(
+                    summary_id,rel_path,source_role,placement_ordinal,scope_ordinal,scope_kind,source_oid,parse_variant
+                 ) VALUES(1,?1,?2,?3,0,'module',printf('%040x',3),x'')",
+                rusqlite::params![path, role, placement],
+            );
+            assert!(
+                matches!(result, Err(rusqlite::Error::SqliteFailure(error, _))
+                    if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
+                "a scope must match its placement's path and role: {path} {role} {placement}",
+            );
+        }
+
+        let tx = upgraded.transaction().unwrap();
+        // Placement 1 exists, but has no module scope to parent the enum.
+        tx.execute(
+            "UPDATE rust_resolution_unit_summary_walk_scopes
+             SET rel_path='included.rs',source_role='include',placement_ordinal=1,
+                 parent_rel_path='included.rs',parent_source_role='include',parent_placement_ordinal=1
+             WHERE summary_id=1 AND scope_ordinal=1",
+            [],
+        )
+        .unwrap();
+        assert!(
+            matches!(tx.commit(), Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
+            "the deferred scope-parent FK must reject an absent module at commit",
+        );
+
+        upgraded
+            .execute(
+                "UPDATE resolution_unit_summaries SET producer_epoch='replacement' WHERE summary_id=1",
+                [],
+            )
+            .unwrap();
+        for table in RUST_WALK_EVIDENCE_TABLES {
+            let ids = evidence_ids(&upgraded, table);
+            assert!(
+                !ids.is_empty() && ids.iter().all(|&id| id == 2),
+                "{table}: {ids:?}"
+            );
+        }
+        assert_eq!(evidence_ids(&upgraded, WALK_STATE), [2]);
+        let tx = upgraded.transaction().unwrap();
+        tx.execute(
+            "DELETE FROM resolution_unit_summaries WHERE summary_id=2",
+            [],
+        )
+        .unwrap();
+        for table in RUST_WALK_EVIDENCE_TABLES {
+            assert!(evidence_ids(&tx, table).is_empty(), "{table}");
+        }
+        assert!(evidence_ids(&tx, WALK_STATE).is_empty());
+        tx.rollback().unwrap();
+        validate_foreign_keys(&upgraded).unwrap();
+
+        // Rewind the populated evidence schema and preserve the older recipe.
+        // The helper drops dependent SQL objects before rebuilding any table.
+        test_rewind_schema_to_migration(&mut upgraded, predecessor);
+        assert_eq!(evidence_ids(&upgraded, WALK_STATE), [2]);
+        let state: (bool, bool, bool) = upgraded
+            .query_row(
+                "SELECT forced,walk_unbounded,depth_capped FROM rust_resolution_unit_summary_walk_state WHERE summary_id=2",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(state, (true, false, true));
+        validate_foreign_keys(&upgraded).unwrap();
     }
 
     /// The #12385 migrations that clear the JVM external projection: M1 adds the
@@ -11544,7 +14744,7 @@ INSERT INTO jvm_external_provider_publications VALUES('provider','source',zerobl
         }
         let workspace = "a".repeat(64);
         conn.execute(
-            "INSERT INTO rust_crate_reconciliations VALUES(?1,1,1,zeroblob(32))",
+            "INSERT INTO rust_crate_reconciliations(workspace_id,generation,revision,derivation_identity) VALUES(?1,1,1,zeroblob(32))",
             [&workspace],
         )
         .unwrap();
@@ -12599,11 +15799,136 @@ INSERT INTO jvm_external_provider_publications VALUES('provider','source',zerobl
         assert!(current_schema_is_valid(&conn).unwrap());
         conn.prepare("SELECT native_scope FROM source_rust_import_targets")
             .unwrap();
+        conn.prepare("SELECT macro_use_scope, macro_use_names FROM source_rust_import_targets")
+            .unwrap();
         migrate(&mut conn).unwrap();
         assert_eq!(
             conn.query_row("SELECT COUNT(*) FROM blobs", [], |row| row.get::<_, i64>(0))
                 .unwrap(),
             1
+        );
+    }
+
+    #[test]
+    fn rust_extern_macro_use_scope_migration_preserves_pre_migration_extern_crate_as_null() {
+        use crate::analyzer::rust_facts::{
+            RustExternMacroUseScope, decode_rust_extern_macro_use_scope,
+        };
+
+        let mut conn = create_current_baseline_without_migration();
+        for migration in POST_BASELINE_MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version < 560)
+        {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 559).unwrap();
+
+        conn.execute(
+            "INSERT INTO analysis_epochs(lang, epoch, generation) VALUES('rust', 'test', 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO blobs(blob_oid, lang, generation)
+             VALUES('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'rust', 0)",
+            [],
+        )
+        .unwrap();
+        let blob_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO blob_meta(
+               blob_id, lang, contains_tests, content_package,
+               stored_unit_count, range_count, signature_count,
+               signature_metadata_count, supertype_count, child_count,
+               import_statement_count, type_identifier_count, is_complete
+             ) VALUES(?1, 'rust', 0, '', 0, 0, 0, 0, 0, 0, 0, 0, 1)",
+            [blob_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO source_fact_manifests(
+               blob_id, facts_version, source_bytes, occurrence_count,
+               declaration_count, declaration_unit_count, node_count, role_count,
+               occurrence_role_count, logical_rows, payload_bytes, publication_state
+             ) VALUES(?1, 1, 24, 0, 0, 0, 0, 0, 0, 1, 0, 'building')",
+            [blob_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO source_imports(
+               blob_id, import_id, statement, is_wildcard, is_global, is_macro_use,
+               identifier, alias, path_kind, declaration_occurrence_id, target_occurrence_id,
+               alias_occurrence_id, declaration_start_byte, declaration_end_byte,
+               target_start_byte, target_end_byte, alias_start_byte, alias_end_byte
+             ) VALUES(?1, 0, 'extern crate dep as item;', 0, 0, 0, 'dep', 'item',
+                      'extern_crate', 1, 2, 3, 0, 24, 13, 16, 20, 24)",
+            [blob_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO source_import_segments(blob_id, import_id, ordinal, segment)
+             VALUES(?1, 0, 0, 'dep')",
+            [blob_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO source_rust_import_contexts(
+               blob_id, declaration_occurrence_id, owner_module, visibility, cfg_condition,
+               native_scope, declaration_start_byte, declaration_end_byte
+             ) VALUES(?1, 1, '', 'private', 'unknown_build_flag', 0, 0, 24)",
+            [blob_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO rust_import_targets(
+               blob_id, lang, ordinal, source_import_id, source_context_occurrence_id,
+               module_path, bound_name, imported_name, is_glob, visibility,
+               owner_module, owner_start, owner_end, cfg_condition,
+               is_extern_crate, is_macro_use, leading_absolute
+             ) VALUES(?1, 'rust', 0, 0, 1, '', 'item', NULL, NULL, NULL,
+                      NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+            [blob_id],
+        )
+        .unwrap();
+
+        migrate(&mut conn).unwrap();
+        assert_eq!(
+            cache_migration_version(&conn).unwrap(),
+            CURRENT_MIGRATION_VERSION
+        );
+        assert!(current_schema_is_valid(&conn).unwrap());
+
+        let (is_extern, is_macro_use, scope, names): (i64, i64, Option<i64>, Option<String>) = conn
+            .query_row(
+                "SELECT is_extern_crate, is_macro_use, macro_use_scope, json(macro_use_names)
+                 FROM source_rust_import_targets
+                 WHERE blob_id = ?1 AND ordinal = 0",
+                [blob_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((is_extern, is_macro_use, scope, names), (1, 0, None, None));
+        assert_eq!(
+            decode_rust_extern_macro_use_scope(true, false, scope, None).unwrap(),
+            RustExternMacroUseScope::All,
+            "legacy NULL macro_use_scope on extern crate must fail closed to All"
+        );
+        assert!(
+            conn.execute(
+                "UPDATE source_rust_import_contexts SET macro_use_scope = 3 WHERE blob_id = ?1",
+                [blob_id],
+            )
+            .is_err(),
+            "macro_use_scope CHECK must reject values outside 0..=2"
+        );
+        assert!(
+            conn.execute(
+                "UPDATE source_rust_import_contexts SET macro_use_names = jsonb('{}') WHERE blob_id = ?1",
+                [blob_id],
+            )
+            .is_err(),
+            "macro_use_names CHECK must reject non-array JSONB"
         );
     }
 
@@ -13747,6 +17072,18 @@ INSERT INTO jvm_external_provider_publications VALUES('provider','source',zerobl
     }
 
     #[test]
+    #[hardwon("#14925: schema rebuilding skipped user tables resembling SQLite internal names")]
+    fn current_cache_owner_rebuild_removes_a_nonreserved_sqlite_prefix_table() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        configure_connection(&mut conn).unwrap();
+        migrate(&mut conn).unwrap();
+        conn.execute_batch("CREATE TABLE sqliteCacheAudit(value INTEGER);")
+            .unwrap();
+
+        assert_pre_migration_schema_object_is_removed(&mut conn, "table", "sqliteCacheAudit");
+    }
+
+    #[test]
     fn pre_migration_cache_with_incomplete_table_shape_is_rebuilt() {
         let mut conn = create_current_baseline_without_migration();
         conn.execute_batch(
@@ -13803,6 +17140,40 @@ INSERT INTO jvm_external_provider_publications VALUES('provider','source',zerobl
             CURRENT_MIGRATION_VERSION
         );
         assert!(current_schema_is_valid(&conn).unwrap());
+    }
+
+    #[test]
+    fn symbolic_topology_migration_refuses_pre_0510_binary_without_mutating_store() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("mj-data").join("cache.sqlite3");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut conn = Connection::open(&path).unwrap();
+        configure_connection(&mut conn).unwrap();
+        conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
+        conn.pragma_update(None, "user_version", BASELINE_MIGRATION_VERSION)
+            .unwrap();
+        for migration in POST_BASELINE_MIGRATIONS
+            .iter()
+            .filter(|migration| migration.version <= 548)
+        {
+            test_apply_migration(&conn, migration.version);
+        }
+        conn.pragma_update(None, "user_version", 548).unwrap();
+        assert_eq!(cache_migration_version(&conn).unwrap(), 548);
+        conn.execute(
+            "INSERT INTO blobs(blob_oid,lang) VALUES(?1,'rust')",
+            ["f".repeat(40)],
+        )
+        .unwrap();
+        drop(conn);
+        let before = std::fs::read(&path).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        // The production guard, with the last migration known by the preceding binary.
+        let error = check_supported_migration_version(&conn, 547).unwrap_err();
+        assert!(error.contains("DatabaseTooFarAhead"), "{error}");
+        assert!(error.contains("user_version 548 exceeds 547"), "{error}");
+        drop(conn);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]
@@ -14367,6 +17738,7 @@ INSERT INTO jvm_external_provider_publications VALUES('provider','source',zerobl
             1
         );
     }
+
     #[test]
     fn shared_cache_writer_wait_budget_covers_large_repo_reconcile() {
         let temp = tempfile::tempdir().unwrap();
@@ -14427,5 +17799,305 @@ INSERT INTO jvm_external_provider_publications VALUES('provider','source',zerobl
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn rewind_schema_preserves_sequence_rowids_and_generated_columns() {
+        let target_conn = Connection::open_in_memory().unwrap();
+        target_conn
+            .execute_batch(
+                "CREATE TABLE seq_t (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL);
+                 CREATE TABLE non_auto_t (id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+                 CREATE TABLE gap_t (label TEXT NOT NULL);
+                 CREATE TABLE oid_t (oid TEXT NOT NULL);
+                 CREATE TABLE gen_t (base TEXT NOT NULL, derived TEXT NOT NULL);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE seq_t (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, extra INTEGER);
+             CREATE TABLE non_auto_t (id INTEGER PRIMARY KEY AUTOINCREMENT, label TEXT NOT NULL, extra INTEGER);
+             CREATE TABLE gap_t (label TEXT NOT NULL, extra INTEGER);
+             CREATE TABLE oid_t (oid TEXT NOT NULL, extra INTEGER);
+             CREATE TABLE gen_t (base TEXT NOT NULL, derived TEXT GENERATED ALWAYS AS (base || '_v2') VIRTUAL, extra INTEGER);
+             INSERT INTO seq_t (label, extra) VALUES ('a', 1), ('b', 2), ('c', 3);
+             DELETE FROM seq_t WHERE id = 3;
+             INSERT INTO non_auto_t (label, extra) VALUES ('x', 1), ('y', 2);
+             DELETE FROM non_auto_t WHERE id = 2;
+             INSERT INTO gap_t (_rowid_, label, extra) VALUES (10, 'first', 1), (42, 'second', 2);
+             INSERT INTO oid_t (_rowid_, oid, extra) VALUES (7, 'o1', 1), (19, 'o2', 2);
+             INSERT INTO gen_t (base, extra) VALUES ('alpha', 99);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+
+        rewind_schema_to_reference(&mut conn, &target_conn, 1);
+
+        let seq_rows: Vec<(i64, String)> = conn
+            .prepare("SELECT id, label FROM seq_t ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(seq_rows, vec![(1, "a".to_string()), (2, "b".to_string())]);
+        let seq_val: i64 = conn
+            .query_row(
+                "SELECT seq FROM sqlite_sequence WHERE name = 'seq_t'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(seq_val, 3);
+        conn.execute("INSERT INTO seq_t (label) VALUES ('d')", [])
+            .unwrap();
+        assert_eq!(conn.last_insert_rowid(), 4);
+
+        let non_auto_rows: Vec<(i64, String)> = conn
+            .prepare("SELECT id, label FROM non_auto_t ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(non_auto_rows, vec![(1, "x".to_string())]);
+        let non_auto_seq_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_sequence WHERE name = 'non_auto_t'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(non_auto_seq_count, 0);
+
+        let gap_rows: Vec<(i64, String)> = conn
+            .prepare("SELECT _rowid_, label FROM gap_t ORDER BY _rowid_")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            gap_rows,
+            vec![(10, "first".to_string()), (42, "second".to_string())]
+        );
+
+        let oid_rows: Vec<(i64, String)> = conn
+            .prepare("SELECT _rowid_, oid FROM oid_t ORDER BY _rowid_")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            oid_rows,
+            vec![(7, "o1".to_string()), (19, "o2".to_string())]
+        );
+
+        let gen_rows: Vec<(String, String)> = conn
+            .prepare("SELECT base, derived FROM gen_t")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            gen_rows,
+            vec![("alpha".to_string(), "alpha_v2".to_string())]
+        );
+
+        assert!(
+            conn.pragma_query_value(None, "foreign_keys", |row| row.get::<_, bool>(0))
+                .unwrap()
+        );
+        assert!(
+            !conn
+                .pragma_query_value(None, "legacy_alter_table", |row| row.get::<_, bool>(0))
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn migration_0551_backfills_broad_partial_scope_for_existing_rows() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE rust_crate_topologies(
+                topology_id INTEGER PRIMARY KEY,
+                broad_complete INTEGER NOT NULL DEFAULT 0 CHECK(broad_complete IN (0, 1))
+            ) STRICT;
+            INSERT INTO rust_crate_topologies(topology_id, broad_complete) VALUES (1, 0), (2, 1);
+            PRAGMA user_version = 550;",
+        )
+        .unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(include_str!(
+            "../migrations/cache/0551-rust-broad-partial-scope.sql"
+        ))
+        .unwrap();
+        tx.pragma_update(None, "user_version", 551).unwrap();
+        tx.commit().unwrap();
+        let rows: Vec<(i64, String, String)> = conn
+            .prepare("SELECT topology_id, broad_partial_scope, workspace_root_dir FROM rust_crate_topologies ORDER BY topology_id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (1, "global".to_string(), String::new()),
+                (2, "none".to_string(), String::new()),
+            ]
+        );
+    }
+
+    const LEGACY_RUST_FRONTIER_FIXTURE_SQL: &str = "INSERT INTO rust_crate_topologies(
+                    topology_id,topology_digest,crate_key,producer_epoch,target_kind,crate_name,
+                    edition,prelude,cfg_atoms,inventory_complete,export_surface_digest,publication_state
+                 ) VALUES(1,zeroblob(32),zeroblob(32),'fixture','lib','consumer',
+                    '2021','std',jsonb('[]'),1,zeroblob(32),'complete');
+                 INSERT INTO rust_content_frontiers(
+                    frontier_id,workspace_id,generation,consumer_unit,topology_id,
+                    raw_input,content_key,derivation_identity,captured_identities_digest,
+                    provider_count,reader_count,key_count,footprint_count
+                 ) VALUES(1,'0000000000000000000000000000000000000000000000000000000000000000',0,
+                    zeroblob(32),1,zeroblob(32),zeroblob(32),zeroblob(32),zeroblob(32),1,1,1,1);
+                 INSERT INTO rust_frontier_providers(
+                    provider_id,frontier_id,provider_unit,captured_publication_digest,availability,read_kind
+                 ) VALUES(1,1,zeroblob(32),zeroblob(32),'present','closure_bindings');
+                 INSERT INTO rust_frontier_readers(
+                    reader_id,provider_id,reader,expected_digest,key_count,footprint_complete,keys
+                 ) VALUES(1,1,'rust_crate_containers_all',zeroblob(32),1,1,jsonb('[]'));
+                 INSERT INTO rust_frontier_footprints(
+                    reader_id,ordinal,family,module_any,module_path,name_any,name
+                 ) VALUES(1,0,'containers',1,'',1,'');";
+
+    #[test]
+    fn rust_frontier_footprint_digest_upgrades_populated_pre_0562_store_with_null_sentinel() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cache.sqlite3");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            configure_connection(&mut conn).unwrap();
+            conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
+            let pre_0562_version = POST_BASELINE_MIGRATIONS
+                .iter()
+                .filter(|migration| migration.version < 562)
+                .map(|migration| migration.version)
+                .max()
+                .expect("a migration before 0562");
+            for migration in POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 562) {
+                conn.execute_batch(migration.sql).unwrap();
+            }
+            conn.pragma_update(None, "user_version", pre_0562_version)
+                .unwrap();
+            conn.execute_batch(LEGACY_RUST_FRONTIER_FIXTURE_SQL)
+                .unwrap();
+        }
+
+        let conn = open_unified_connection(&path).unwrap();
+        assert_eq!(
+            cache_migration_version(&conn).unwrap(),
+            CURRENT_MIGRATION_VERSION
+        );
+        verify_upgraded_store(&conn, &path).unwrap();
+        validate_foreign_keys(&conn).unwrap();
+
+        let legacy_digest: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT footprint_digest FROM rust_frontier_readers WHERE reader_id=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(
+            legacy_digest.is_none(),
+            "legacy upgraded rows must retain NULL footprint_digest (never backfilled)"
+        );
+        assert!(
+            conn.execute(
+                "UPDATE rust_frontier_readers SET footprint_digest=zeroblob(31) WHERE reader_id=1",
+                [],
+            )
+            .is_err(),
+            "CHECK constraint must reject non-32-byte footprint_digest"
+        );
+        assert_eq!(
+            conn.execute(
+                "UPDATE rust_frontier_readers SET footprint_digest=zeroblob(32) WHERE reader_id=1",
+                [],
+            )
+            .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    #[hardwon("#15546: upgrading a populated store must leave legacy footprint leaves untouched")]
+    fn rust_frontier_footprints_pk_order_0569_upgrades_populated_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cache.sqlite3");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            configure_connection(&mut conn).unwrap();
+            conn.execute_batch(BASELINE_SCHEMA_SQL).unwrap();
+            let pre_0569_migrations = POST_BASELINE_MIGRATIONS.iter().filter(|m| m.version < 569);
+            for migration in pre_0569_migrations.clone() {
+                conn.execute_batch(migration.sql).unwrap();
+            }
+            let pre_0569_version = pre_0569_migrations.map(|m| m.version).max().unwrap();
+            conn.pragma_update(None, "user_version", pre_0569_version)
+                .unwrap();
+            conn.execute_batch(LEGACY_RUST_FRONTIER_FIXTURE_SQL)
+                .unwrap();
+        }
+
+        let conn = open_unified_connection(&path).unwrap();
+        assert_eq!(
+            cache_migration_version(&conn).unwrap(),
+            CURRENT_MIGRATION_VERSION
+        );
+        verify_upgraded_store(&conn, &path).unwrap();
+        validate_foreign_keys(&conn).unwrap();
+        let count = |sql| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT count(*) FROM rust_frontier_footprints"), 1);
+        assert_eq!(
+            count(
+                "SELECT count(*) FROM rust_frontier_footprints
+            WHERE (reader_id,ordinal,family,module_any,module_path,name_any,name) =
+                  (1,0,'containers',1,'',1,'')"
+            ),
+            1
+        );
+        assert_eq!(count("SELECT count(*) FROM rust_frontier_footprints_v2"), 0);
+
+        let insert = "INSERT INTO rust_frontier_footprints_v2 VALUES(1,?1,?2,?3,?4,?5)";
+        assert_eq!(
+            conn.execute(insert, rusqlite::params!["containers", 1, "", 1, ""])
+                .unwrap(),
+            1
+        );
+        for (family, module_any, module, name_any, name) in [
+            ("unknown", 0, "crate", 0, "Thing"),
+            ("containers", 2, "", 0, "Thing"),
+            ("containers", 1, "crate", 0, "Thing"),
+            ("containers", 0, "crate", 2, ""),
+            ("containers", 0, "crate", 1, "Thing"),
+        ] {
+            let error = conn
+                .execute(
+                    insert,
+                    rusqlite::params![family, module_any, module, name_any, name],
+                )
+                .unwrap_err();
+            assert_eq!(
+                error.sqlite_error().unwrap().extended_code,
+                rusqlite::ffi::SQLITE_CONSTRAINT_CHECK
+            );
+        }
     }
 }

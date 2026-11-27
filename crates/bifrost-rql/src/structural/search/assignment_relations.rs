@@ -220,6 +220,8 @@ fn ordinary_assignment_relation_expansions<'a>(
     }
     if !unsupported.is_empty() {
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            origin_paths: DiagnosticOriginPaths::single_file(procedure.file()),
+            ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
             call_relation_facts: None,
@@ -277,6 +279,8 @@ fn ordinary_assignment_relation_expansions<'a>(
         diagnostics.push(super::QueryExecutionState::diagnostic(
             workspace.analyzer(),
             CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::single_file(procedure.file()),
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -645,24 +649,24 @@ fn dead_write_expansions<'a>(
         .materialized_outcome(procedure.file())
         .ok()
         .and_then(|outcome| {
-            debug_assert_eq!(
-                outcome
-                    .available_value()
-                    .expect("retained file artifact")
-                    .key(),
-                procedure.handle.artifact().key(),
+            let file_state = flow_state_cache.for_materialized_procedure(
+                workspace,
+                procedure.file(),
+                outcome,
+                &procedure.handle,
+                cancellation,
             );
-            // Keep the file outcome's completeness, but derive from the exact
-            // admitted ownership arena that minted this procedure handle.
-            let outcome = outcome.map(|_| procedure.handle.artifact().clone());
-            flow_state_cache
-                .for_materialized_procedure(
-                    workspace,
-                    procedure.file(),
-                    outcome,
-                    &procedure.handle,
-                    cancellation,
-                )
+            flow_state_cache.report_completeness(
+                workspace.analyzer(),
+                &procedure.wire_id(),
+                Some(procedure),
+                dialect.language(),
+                &file_state.completeness,
+                OVERWRITTEN_UNREAD_AXES,
+                file_state.generation,
+                diagnostics,
+            );
+            file_state
                 .procedures
                 .iter()
                 .find(|derived| derived.procedure == procedure.handle.id())
@@ -726,6 +730,7 @@ fn dead_write_expansions<'a>(
         );
         diagnostic.source = procedure.diagnostic_source();
         diagnostic.withheld_rows_path = Some(rel_path_string(procedure.file()));
+        diagnostic.origin_paths = DiagnosticOriginPaths::single_file(procedure.file());
         diagnostics.push(diagnostic);
     }
     if dialect.language() != Language::Rust {
@@ -765,6 +770,7 @@ fn dead_write_expansions<'a>(
             Vec::new(),
         );
         diagnostic.source = procedure.diagnostic_source();
+        diagnostic.origin_paths = DiagnosticOriginPaths::single_file(procedure.file());
         diagnostic.related = formal_sources
             .into_iter()
             .map(|source| CodeQueryRelatedSource {
@@ -989,6 +995,8 @@ fn overwritten_unread_expansions<'a>(
     );
     if !supports_relation(dialect, AssignmentRelationKind::OverwrittenUnread) {
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            origin_paths: DiagnosticOriginPaths::single_file(procedure.file()),
+            ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
             call_relation_facts: None,
@@ -1078,6 +1086,8 @@ fn overwritten_unread_expansions<'a>(
         diagnostics.push(super::QueryExecutionState::diagnostic(
             workspace.analyzer(),
             CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::single_file(procedure.file()),
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -1289,6 +1299,8 @@ fn overwritten_unread_expansions<'a>(
                     diagnostics.push(super::QueryExecutionState::diagnostic(
                         workspace.analyzer(),
                         CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                            origin_paths: DiagnosticOriginPaths::single_file(procedure.file()),
+                            ambiguity_sites: Vec::new(),
                             has_non_utf8_refusal: false,
                             refusal_sites: Default::default(),
                             call_relation_facts: None,
@@ -1522,6 +1534,7 @@ fn report_open_candidates(
             .cloned()
             .collect();
         diagnostic.withheld_rows_path = Some(rel_path_string(procedure.file()));
+        diagnostic.origin_paths = DiagnosticOriginPaths::single_file(procedure.file());
         diagnostics.push(diagnostic);
     }
 }
@@ -2638,16 +2651,174 @@ fn row(
     )))
 }
 
-use brokk_bifrost_cpp_analysis::analyzer::CAssignmentCandidate;
-use brokk_bifrost_cpp_analysis::analyzer::CAssignmentSyntaxVerdict;
-use brokk_bifrost_cpp_analysis::analyzer::c_assignment_candidates;
-use brokk_bifrost_cpp_analysis::analyzer::cpp_overwritten_local_candidates;
+use brokk_bifrost_analysis::analyzer::assignment_facts::{
+    CAssignmentCandidate, CAssignmentCandidates, CAssignmentSyntaxVerdict,
+    OverwrittenLocalCandidates,
+};
+use brokk_bifrost_analysis::analyzer::read_ledger::reason::CPP_ANALYZER_UNAVAILABLE;
+use brokk_bifrost_analysis::analyzer::semantic::ProcedureHandle;
+
+/// C/C++ candidates come from the mounted C/C++ analyzer. Without one the
+/// result is incomplete, never an empty complete answer.
+fn c_assignment_candidates(
+    workspace: &WorkspaceAnalyzer,
+    procedure: &ProcedureHandle,
+    cancellation: Option<&CancellationToken>,
+) -> CAssignmentCandidates {
+    workspace
+        .analyzer()
+        .c_assignment_candidates(workspace, procedure, cancellation)
+        .unwrap_or_else(|| CAssignmentCandidates {
+            rows: Vec::new(),
+            complete: false,
+            reason: Some(CPP_ANALYZER_UNAVAILABLE),
+        })
+}
+
+fn cpp_overwritten_local_candidates(
+    workspace: &WorkspaceAnalyzer,
+    procedure: &ProcedureHandle,
+    cancellation: Option<&CancellationToken>,
+) -> OverwrittenLocalCandidates {
+    workspace
+        .analyzer()
+        .cpp_overwritten_local_candidates(workspace, procedure, cancellation)
+        .unwrap_or_else(|| OverwrittenLocalCandidates {
+            rows: Vec::new(),
+            complete: false,
+            reason: Some(CPP_ANALYZER_UNAVAILABLE),
+        })
+}
 
 #[cfg(test)]
 mod tests {
     use super::super::tests::inline_project::InlineTestProject;
     use super::*;
     use crate::analyzer::AnalyzerConfig;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15151: dead-write silently dropped a flow artifact mismatch when no candidates existed"
+    )]
+    fn empty_dead_write_reports_flow_artifact_mismatch() {
+        let source = "fn f() {}\n";
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", source)
+            .file("src/other.rs", "fn other() {}\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let file = project.file("src/lib.rs");
+        let mut context = semantic::SemanticQueryContext::new(
+            &workspace,
+            None,
+            CodeQuerySemanticLimits::default(),
+        );
+        let [procedure]: [_; 1] = context
+            .procedure_of_source_range(
+                &file,
+                Range {
+                    start_byte: 3,
+                    end_byte: source.trim_end().len(),
+                    start_line: 1,
+                    end_line: 1,
+                },
+                ContentIdentity::hash_bytes(source.as_bytes()),
+            )
+            .try_into()
+            .expect("one exact function");
+        let foreign = context
+            .materialized_outcome(&project.file("src/other.rs"))
+            .unwrap();
+        assert!(foreign.is_complete());
+        assert_ne!(
+            foreign.available_value().unwrap().key(),
+            procedure.handle.artifact().key()
+        );
+        context.replace_materialized_outcome_for_test(&file, foreign);
+
+        let mut diagnostics = Vec::new();
+        let rows = dead_write_expansions(
+            &workspace,
+            &mut context,
+            &mut FlowStateTraversalCache::default(),
+            None,
+            &mut diagnostics,
+            &procedure,
+        );
+        assert!(rows.is_empty());
+        assert!(
+            diagnostics.iter().any(|d| d.code
+                == CodeQueryDiagnosticCode::FlowStateDerivationIncomplete
+                && d.impact == CodeQueryDiagnosticImpact::Incomplete),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13905: assignment flow can outlive its file artifact cache entry"
+    )]
+    fn overwritten_assignment_rebinds_after_artifact_eviction() {
+        let source = "fn f() -> i32 { let mut value = 1; value = 2; value }\n";
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("src/lib.rs", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let file = project.file("src/lib.rs");
+        let mut context = semantic::SemanticQueryContext::new(
+            &workspace,
+            None,
+            CodeQuerySemanticLimits::default(),
+        );
+        context.start_artifact_window(file.clone());
+        let [procedure]: [_; 1] = context
+            .procedure_of_source_range(
+                &file,
+                Range {
+                    start_byte: 3,
+                    end_byte: source.trim_end().len(),
+                    start_line: 1,
+                    end_line: 1,
+                },
+                ContentIdentity::hash_bytes(source.as_bytes()),
+            )
+            .try_into()
+            .expect("one exact function");
+        // A second analyzer rematerializes the same input independently,
+        // as a reload can after the original cache entry is evicted.
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let mut context = semantic::SemanticQueryContext::new(
+            &workspace,
+            None,
+            CodeQuerySemanticLimits::default(),
+        );
+        let reloaded = context.materialized_outcome(&file).unwrap();
+        let reloaded = reloaded.available_value().unwrap();
+        assert_eq!(reloaded.key(), procedure.handle.artifact().key());
+        assert!(!std::sync::Arc::ptr_eq(
+            reloaded,
+            procedure.handle.artifact()
+        ));
+
+        let mut diagnostics = Vec::new();
+        let rows = assignment_relation_expansions(
+            &workspace,
+            &mut context,
+            &mut FlowStateTraversalCache::default(),
+            None,
+            &mut diagnostics,
+            &procedure,
+            &AssignmentRelationFilter {
+                relations: vec![AssignmentRelationKind::OverwrittenUnread],
+            },
+        );
+        assert!(
+            rows.iter().any(|row| matches!(&row.value,
+                PipelineValue::AssignmentRelation(value) if value.verdict == "overwritten_unread"
+            )),
+            "{diagnostics:#?}"
+        );
+    }
 
     #[test]
     fn static_rhs_with_the_local_targets_spelling_stays_ambiguous() {

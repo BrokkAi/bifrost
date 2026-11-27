@@ -44,7 +44,7 @@ language server is a separate program; see [LSP Server](https://github.com/Brokk
 | Name | Expands to |
 | --- | --- |
 | `symbol` | Symbol navigation tools |
-| `workspace` | `refresh`, `activate_workspace`, `get_active_workspace` |
+| `workspace` | `refresh`, `update_paths`, `update_to_revision`, `activate_workspace`, `get_active_workspace` |
 | `diff` | Diff-review tools |
 | `extended` | Structural query, policy, and file-ranking tools |
 | `text` | Raw file reading and text search |
@@ -67,7 +67,7 @@ Rules:
 | --- | --- | --- | --- |
 | `BIFROST_MCP_REQUEST_BUDGET_SECS` | Positive integer (seconds) | Not set | Wall-clock budget for every tool call, including `run_policy` and the workspace tools. A value that is not a positive integer stops the server with a panic at the first tool call. |
 | `BIFROST_MCP_TASK_TTL_MS` | Integer of 1 or more (milliseconds) | `600000` (ten minutes) | Lifetime and execution deadline of an MCP Task. An invalid value prints a warning and uses the default. |
-| `BIFROST_MCP_FILE_WATCHER` | `on` or `off` | `on` | With `off`, the server does not watch the workspace for file changes. Call `refresh` to pick up edits. Any other value is a startup error. |
+| `BIFROST_MCP_FILE_WATCHER` | `on` or `off` | `on` | With `off`, the server does not watch the workspace for file changes. Call `update_to_revision` in Git-backed workspaces, `update_paths` with every changed path, or `refresh`, to pick up edits. Any other value is a startup error. |
 | `BIFROST_MCP_LOG` | `off`, `error`, `warn`, `info`, `debug`, `trace` | `warn` | How much of the MCP transport's diagnostic log reaches stderr. Any other value is a startup error. |
 
 The `bifrost` binary does not read `BIFROST_WORKSPACE_ROOT`. The packaged
@@ -129,7 +129,7 @@ budget covers readiness observation, the wait for an analyzer slot, and executio
 | --- | --- |
 | `BIFROST_MCP_REQUEST_BUDGET_SECS` is set | That many seconds, except `list_policies` |
 | Tool is `run_policy` | 240 seconds |
-| Tool is `refresh`, `activate_workspace`, `get_active_workspace`, or `update_paths` | No budget |
+| Tool is `refresh`, `update_paths`, `update_to_revision`, `activate_workspace`, `get_active_workspace`, or `list_policies` | No budget |
 | Any other call | 60 seconds |
 
 `list_policies` bypasses the request budget, including a configured budget.
@@ -169,9 +169,9 @@ stop and return partial results with `incomplete_reason: "time_budget"`.
 | Wait for a client's `roots/list` answer | 5 seconds |
 
 `list_policies` never waits for an analyzer slot. In single-workspace mode,
-the workspace tools (`refresh`, `activate_workspace`, `get_active_workspace`)
+the workspace tools (`refresh`, `update_paths`, `update_to_revision`, `activate_workspace`, `get_active_workspace`)
 also skip the analyzer slot and run one at a time. In named-workspace mode,
-`refresh` waits for a slot like other tools.
+`refresh`, `update_paths`, and `update_to_revision` wait for a slot like other tools.
 
 ### MCP Tasks
 
@@ -194,8 +194,8 @@ protocol details.
 | Capabilities | `tools`, `resources`, and the `io.modelcontextprotocol/tasks` extension (single-workspace mode only). Bifrost does not advertise `tools.listChanged`, because the tool list is fixed for the life of the process. |
 | Instructions | Routing text for the selected toolsets. A named-workspace server adds a sentence that tells the agent to set `workspace`. |
 | Resources | One resource: `bifrost://agent-guidance/agents.md` (`text/markdown`), the text shown on [Agent Instructions](/agents/) |
-| Annotations | Every tool has `readOnlyHint: true`, except `refresh` and `activate_workspace`, which have `readOnlyHint: false`. Every tool has `destructiveHint: false`, `idempotentHint: true`, and `openWorldHint: false`. |
-| Output schemas | JSON Schema 2020-12 `outputSchema` for `search_symbols`, `get_definitions_by_location`, `get_symbol_locations`, `get_symbol_ancestors`, `get_active_workspace`, `list_function_sources`, `analyze_diff`, `score_diff`, `blast_radius`, `cyclomatic_complexity`, `missing_tests`, `list_policies`, `report_test_assertion_smells`, and `report_structural_clone_smells`. Other tools return `structuredContent` without a published schema. |
+| Annotations | Every tool has `readOnlyHint: true`, except `refresh`, `update_paths`, `update_to_revision`, and `activate_workspace`, which have `readOnlyHint: false`. Every tool has `destructiveHint: false`, `idempotentHint: true`, and `openWorldHint: false`. |
+| Output schemas | JSON Schema 2020-12 `outputSchema` for `search_symbols`, `get_definitions_by_location`, `get_symbol_locations`, `get_symbol_ancestors`, `get_active_workspace`, `update_paths`, `update_to_revision`, `list_function_sources`, `analyze_diff`, `score_diff`, `blast_radius`, `cyclomatic_complexity`, `missing_tests`, `list_policies`, `report_test_assertion_smells`, and `report_structural_clone_smells`. Other tools return `structuredContent` without a published schema. |
 | Cache hints (`2026-07-28` clients) | `tools/list` is `private` for five minutes. The agent-guidance resource is `public` for one hour. Tool results are not cacheable. |
 
 ## Result conventions
@@ -523,8 +523,22 @@ lists symbols with more than 1,000 call sites (`fqn`, `total_callsites`,
 | Tool | Arguments | Output |
 | --- | --- | --- |
 | `refresh` | None | `analyzed_files`, `declarations`, `languages`. Returns not-ready without executing during initial preparation; retry it. When ready, rebuilds the code index from scratch. Normal calls already apply file changes that the watcher detects. |
+| `update_paths` | `paths` (required array of nonempty strings): workspace-relative changed files or directories, including deleted paths and ignore files. A directory name triggers a full refresh, including analyzer-owned ignored configuration inputs. An empty array names no edits. | `applied_paths`: sorted, deduplicated, normalized workspace-relative names the fence applied, which are the requested names plus concrete watcher-delivered names combined into the same update. A directory stays one name and is never expanded, and deleted names are kept. The list is an at-least set of applied scopes, not parsed coverage, and is empty when neither the request nor the applied watcher delta supplies a path scope. Computing it reads no analyzer state. Returns not-ready without executing during initial preparation; retry it. Success fences **at least these paths** before subsequent requests; the array never declares that only these paths changed. **List every changed path**: with the file watcher off (`BIFROST_MCP_FILE_WATCHER=off`, manual update mode) nothing else detects an omitted edit, so an incomplete list gives stale answers. **Git-backed callers should use `update_to_revision` instead** so Bifrost derives the exact diff from Git. With the watcher on, watcher delivery and receipt validation also pick up changes the array omits. Ignore edits rebuild membership through the listing's recorded inputs. Background analysis readiness is reported by normal query tools. If retained ignore state failed, is unavailable, or has an unconfirmed input receipt, the call returns an error directing the client to `refresh` for a full rebuild. No path-count or byte cap is imposed by this tool. |
+| `update_to_revision` | `to` (required 40-character lowercase hexadecimal Git commit SHA); `worktree` (optional boolean, default `false`) | `ok`, `revision`, `previous_revision`, `worktree`, `dirty_paths`, `changed_paths`. Moves a Git-backed workspace analyzer to the checked-out commit `to` by diffing the previously published commit's tree against `to` and revalidating analyzer-owned configuration inputs, transformed-path visible bytes, and tracked symlink targets. Returns not-ready during initial preparation. Refuses with `isError: true` and typed `_meta["io.bifrost/incomplete"]` (`completion.reasons` and `retryable`) without changing the published snapshot when the checkout cannot be certified cleanly (`worktree_dirty`, `head_mismatch`, `recorded_revision_unknown`, `revision_not_found`, `configuration_changed`, `submodule_present`, `selective_checkout`, `status_unknown`, `dirty_set_too_large`, `update_not_certified`, `worktree_changed`, `git_error`). Note: Git status and stat checks cannot detect a concurrent in-place edit that restores identical size, mtime, ctime, and inode within the filesystem timestamp tick. |
 | `activate_workspace` | `workspace_path` (string, required): absolute path | Same fields as `get_active_workspace`. Binds and starts preparation without waiting. Switches the active root, normalized to the enclosing Git root when one exists. It cannot bind a server that has no workspace yet; start the server with `--root` or let the client supply roots. Unavailable when client roots or Codex sandbox metadata control the workspace. |
 | `get_active_workspace` | None | `analyzer_ready`; `workspace_build` (`status`, `generation`, optional `phase` and `error`); `workspace_path`; `retiring_workspaces` (`root`, `generation`, `phase`); `usage_index_ready` (false while background usage analysis is catching up, so usage tools would wait); `semantic_packs_ready` (false while semantic packs are still resolving); `session_subset` when the session covers a named subset of files. |
+
+If an ignore-input receipt is unconfirmed only because a recorded file or
+directory timestamp is too recent, `update_paths` waits once for the two-second
+filesystem timestamp window plus a 100 ms margin during a read-only preflight.
+It checks again, then publishes one update with a freshly acquired listing and
+receipt. File fences stat retained inputs and ancestor candidates. Directory fences and
+queued full refreshes also discover candidates under the applicable Git ignore
+rules, pruning ignored subtrees while retaining tracked descendants. The
+preflight does not change the snapshot or dependency proofs.
+A second refusal, another cause,
+or a future timestamp requiring a longer wait still returns an error. Set
+`BIFROST_MCP_LOG=info` to see the fence's actual `waited_ms` in stderr diagnostics.
 
 ## diff toolset
 
@@ -774,6 +788,7 @@ workspace snapshot.
 | `policy_ids` | array of strings | As above | - | As above | `--policy-id` | Built-in policy IDs. The only way to select an opt-in policy. |
 | `policy_files` | array of strings | As above | - | 1 to 256 items; 1,024 bytes each; no duplicates | `--policy-file` | Workspace-relative `.rqlp` files, evaluated in the same batch. |
 | `sources` | array of strings | No | Whole workspace | No count limit | `--sources` (repeatable) | Files, directories, or globs selecting a scoped workspace, using the CLI's path normalization. Paths outside the workspace are refused. |
+| `selected_roots` | array of strings | No | Whole workspace (absent differs from `[]`) | Workspace-relative file paths; 1 to 1,024 bytes each | - | Resident selected positive starting root files evaluated on the active whole-workspace resident analyzer without building a separate scoped analyzer. Omitting `selected_roots` runs whole-workspace; `[]` selects zero positive roots for eligible policies. Eligible policies report `scope.kind: "selected-roots"`; policies requiring whole-workspace evaluation fall back to whole workspace with resident attribution. Cannot be combined with `sources`, `diff_base`, or `diff_scoped`. Per-run streaming is unavailable for these requests. Read the final response for the complete report. |
 | `inline_suppression_prefix` | string | No | `bifrost` | 1 to 32 ASCII letters, digits, underscores or hyphens | `--inline-suppression-prefix` | Prefix before `: ignore` in inline suppression comments. |
 | `evaluation_date` | string `YYYY-MM-DD` | Yes | - | - | `--evaluation-date` | UTC date for suppression expiry. |
 | `fail_on` | `never`, `finding`, `note`, `warning`, `error` | No | `warning` | - | `--fail-on` | Finding threshold for `status`. `finding` includes unrated findings. |
@@ -783,13 +798,16 @@ workspace snapshot.
 | `diff_base` | string | No | - | 1 to 256 bytes | `--diff-base` | Git revision. Bifrost also evaluates that revision, labels each finding new or persisting, and only new findings count toward `fail_on`. |
 | `incremental` | boolean | No | `true` | - | `--no-incremental` sets false | Reuse verified policy units from the analyzer cache. Findings and status are the same either way. |
 | `policy_cost_hints` | object | No | Empty | At most 256 entries; non-empty keys, non-negative integer milliseconds | `--policy-cost-hints <path>` (JSON file) | Parallel batches start unknown policies first, then hinted policies from longest to shortest; hints never change the report. |
-| `policy_deadlines_ms` | object | No | Empty | At most 256 entries; non-empty keys, integer milliseconds of at least 1 | `--policy-deadlines-ms <path>` (JSON file) | The most time each listed policy's evaluation may take, counted from when it starts. A policy that reaches its limit ends `inconclusive` with reason `rule_deadline_exceeded`, the exit status is 2, and `execution.timed_out_policy_ids` lists it; the other policies continue. The request budget still bounds the whole call. |
+| `policy_deadlines_ms` | object | No | Empty | At most 256 entries; non-empty keys, integer milliseconds of at least 1 | `--policy-deadlines-ms <path>` (JSON file) | The most time the call may spend on each listed policy: preparing it and evaluating it, not counting time it waits for a worker. A policy that reaches its limit ends `inconclusive` with reason `rule_deadline_exceeded`, the exit status is 2, and `execution.timed_out_policy_ids` lists it; the other policies continue. The request budget still bounds the whole call. |
 | `stream_runs` | boolean | No | `false` | Needs a `progressToken` | - | Send each policy's run when that policy finishes, before the result, as a `notifications/progress` whose `_meta["io.bifrost/policy-run"]` is `{policy_id, progress, run}`. `progress` is `completed`, `interrupted`, `timed_out` or `pending`. A streamed run is not yet reviewed: suppressions, the scope file, the baseline and the `diff_base` classification appear only in the final report, which stays authoritative. Delivery is best effort. A call run as an MCP task streams nothing. |
 | `include_stage_timings` | boolean | No | `false` | - | `--policy-timings` (CLI reports per-policy time instead) | Add a `stage_timings` field with wall-clock time per stage. |
 
 Source selections use the same isolated workspace projection as the CLI; they
 never filter an already computed whole-workspace report. The stdio transport
 has no finite request-size limit, and `sources` adds no separate item bound.
+
+Use `/` separators in `selected_roots` paths on Unix. Selecting a source
+excluded by `.gitignore` or `.bifrostignore` returns invalid params.
 
 Selector rules: values within one selector array form a union. Different
 selector arrays intersect: a built-in policy runs only when it matches every
@@ -799,10 +817,16 @@ category, or ID values are invalid-params errors. No other property is
 allowed.
 
 Output: `status` (`clean`, `inconclusive`, `finding`, `unreliable`), `exit_status` (`0`, `1`,
-`2`), `report` (the schema-25 policy report), `request_correlation_id`
+`2`), `report` (the schema-26 policy report), `request_correlation_id`
 (`sha256:` of the JSON-RPC request ID), and `stage_timings` when requested.
 An advisory inconclusive run gives `status: inconclusive` and `exit_status: 0`
-when no finding gates the report. Each run in `report.runs` has a `completion` state; see
+when no finding gates the report.
+The report's `evaluation.budget.batch_remaining_ms` records the caller's
+remaining request deadline: MCP returns a non-negative integer or `null`,
+while the CLI returns `null`. This runtime context can differ even between
+MCP calls. When comparing MCP and CLI reports, normalize only this field;
+`stage_timings` is a separate envelope sibling, outside the report.
+Each run in `report.runs` has a `completion` state; see
 [Agent Result Safety](/agent-result-safety/). With no budget configured, a
 synchronous call has 240 seconds. Run it as an MCP Task for a longer window.
 
@@ -862,9 +886,15 @@ is observed after its effects, and an argument or receiver is observed before th
 call. A position selects the innermost node of the right kind. If that node does
 not map to exactly one program point, the answer is `unsupported` with the reason
 (see below); the tool never picks the nearest point. Today only some language
-lowerings record the syntax identity a selection needs: C# invocations, Rust
-`await`, and Java formal parameters. A Rust call, argument, binding, return or
-field access cannot be selected yet (#13639).
+lowerings record the syntax identity a selection needs: C# invocations, Java
+formal parameters, and Rust calls, initialized bindings, formal parameters,
+returns, field operations and runtime leaf values, in addition to `await`.
+Argument indices name written argument positions, excluding the receiver. The
+selected argument or receiver is shown as its own source site and observed at
+the call before effects. Call results use the shared result-observation phase,
+normally the normal continuation after effects. Multiple physical executions,
+including a field read-modify-write, remain ambiguous; an unattested site never
+selects a nearby operation.
 
 The questions:
 
@@ -898,7 +928,11 @@ reached, and `completeness`.
   range, line and column range, `text`), a `step` kind that names the engine's
   hop, control edge or call, the hop's `proof` where the engine records one
   (`proven`, `complete`), the `summary` a model hop used, the `edge_in` kind for
-  control paths, and the `static_call` edge for call paths.
+  control paths, and the `static_call` edge for call paths. A `static_call`
+  edge whose call is written in a closure nested in its caller also has
+  `via_closure`, the closure's byte, line and column range in the same file.
+  That step is a may-reach: the engine does not establish that the closure is
+  invoked.
 - `granularity` is `point` for value flow and control paths. It is `callable`
   for `call_path`: the answer says that the origin's callable reaches the call,
   and says nothing about order from the selected position (#13528).
@@ -908,7 +942,7 @@ For a question outside what the tool answers, the result is `kind:
 `no_node_at_position`, `ambiguous`, `unsupported_node`, `file_not_analyzed` or
 `procedure_unavailable`), `point_count`, `control_path_across_procedures`,
 `composition_language`, `composition_no_rows`, `composition_exclusion`,
-`no_observable_value`, `plan_refused` or `call_path_endpoints`. It is never an
+`no_observable_value`, `ambiguous_operands`, `plan_refused` or `call_path_endpoints`. It is never an
 empty answer.
 
 ### get_symbol_locations

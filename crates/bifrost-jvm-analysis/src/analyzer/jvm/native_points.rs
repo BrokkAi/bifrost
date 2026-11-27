@@ -668,6 +668,7 @@ fn resolve_jvm_definition_answer_bounded<A: LanguageAdapter, T>(
         reference_namespace,
         |operation, path, cancellation| {
             prepare_definition_context(
+                inner,
                 operation,
                 language,
                 path,
@@ -945,7 +946,7 @@ fn project_kotlin_external_boundary(
                     return false;
                 };
                 let surface = kotlin.external_declarations(
-                    query.analyzer.semantic_model_overlay_read().published(),
+                    crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
                 );
                 let recorder = crate::analyzer::jvm::external::QueryGapRecorder::new(kotlin);
                 let Some(owner) = surface.or_record_miss(
@@ -1353,7 +1354,7 @@ fn scala_enclosing_external_supertype_names(
     >(query.analyzer) else {
         return Vec::new();
     };
-    let model = query.analyzer.semantic_model_overlay_read().published();
+    let model = crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer);
     let mut names = Vec::new();
     let mut ancestor = Some(focus);
     while let Some(node) = ancestor {
@@ -1771,9 +1772,9 @@ fn kotlin_external_type_route(
         return None;
     };
 
-    let (status, external_target) = kotlin.external_boundary_evidence(
+    let (status, external_target) = kotlin.external_boundary_evidence_with_models(
         token,
-        query.analyzer.semantic_model_overlay_read().published(),
+        crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
         query.file,
         &written,
     );
@@ -1813,9 +1814,9 @@ fn kotlin_external_member_target(
         KotlinReceiverOwner::Typed(owner) | KotlinReceiverOwner::Unproven(owner) => owner,
     };
     let definitions = AnalyzerDefinitionLookup::new(query.analyzer, Language::Kotlin);
-    let (_, owner_target) = kotlin.external_boundary_evidence(
+    let (_, owner_target) = kotlin.external_boundary_evidence_with_models(
         token,
-        query.analyzer.semantic_model_overlay_read().published(),
+        crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
         query.file,
         owner,
     );
@@ -1836,7 +1837,7 @@ fn kotlin_external_member_target(
     let member = kotlin
         .resolve_member_name_with_external(
             token,
-            query.analyzer.semantic_model_overlay_read().published(),
+            crate::analyzer::jvm::external::ConsumedJvmModels::read(query.analyzer),
             query.file,
             &spelling,
         )?
@@ -2210,6 +2211,8 @@ fn resolve_jvm_type_bounded<A: LanguageAdapter>(
         query,
         |operation, path, cancellation| {
             prepare_context(
+                inner,
+                query.analyzer,
                 operation,
                 language,
                 path,
@@ -2223,7 +2226,126 @@ fn resolve_jvm_type_bounded<A: LanguageAdapter>(
     )
 }
 
-fn prepare_definition_context(
+brokk_bifrost_core::domain_memo_set! {
+    /// Base JVM import contexts that this request's point operations built.
+    /// Every point opens its own selected operation, so without reuse a
+    /// request rebuilt one file's import context once per point: a policy run
+    /// over Java points (#8127), and a call-target batch over a Kotlin or
+    /// Scala file, where one point derives every on-demand and wildcard import
+    /// of the file (#14711). The memo is request-scoped (it dies with the
+    /// analyzer's query read cache) and bounded by retained bytes, so it never
+    /// grows with the workspace.
+    pub(crate) struct JvmImportContextSnapshots {
+        pub(crate) entries: brokk_bifrost_core::domain_memo::ReplayingRegion<
+            RequestImportContextKey,
+            PublishedJvmImportContext,
+        >,
+        ; test_only { pub(crate) restores: std::sync::atomic::AtomicUsize }
+    }
+}
+
+/// A snapshot's key within the outer request that built it. Overlapping
+/// requests on one analyzer share the query's memo registry, and a build that
+/// read a request-pinned JVM selection holds only for the request that pinned
+/// it (#14322), so another request never restores it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct RequestImportContextKey {
+    request: u64,
+    key: brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::JvmImportContextSnapshotKey,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for RequestImportContextKey {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<u64>() + self.key.retained_bytes()
+    }
+}
+
+/// A published snapshot with the read receipt of the cold build that made it.
+/// A hit replays the receipt, once, when the snapshot restores.
+pub(crate) struct PublishedJvmImportContext {
+    snapshot:
+        brokk_bifrost_analysis::analyzer::store::resolution_operation::jvm_context::JvmImportContextSnapshot,
+    receipt: brokk_bifrost_analysis::analyzer::common::QueryCacheBuildReceipt,
+}
+impl brokk_bifrost_core::domain_memo::ReplayEntry for PublishedJvmImportContext {}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for PublishedJvmImportContext {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of_val(self) - std::mem::size_of_val(&self.receipt)
+            + self.snapshot.retained_bytes()
+            + self.receipt.allocated_bytes()
+    }
+}
+
+/// One file's base import context in a JVM language, shared by the point
+/// operations of one request. When another point operation of this request
+/// already built it, restore that build and replay its read receipt, so the
+/// caller's ledger records the same reads as a cold build; otherwise build it
+/// cold and publish it. Every refusal falls back to the cold build.
+///
+/// `None` means the request keeps no snapshot memo, so nothing was built and
+/// the caller prepares the context it needs itself.
+pub(crate) fn request_base_import_context<A: LanguageAdapter>(
+    inner: &TreeSitterAnalyzer<A>,
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
+    operation: &SelectedResolutionOperation<'_, '_>,
+    language: Language,
+    path: &str,
+    cancellation: &CancellationToken,
+) -> Result<Option<JvmImportContext>> {
+    let (Some(snapshots), Some(request)) = (
+        inner.active_query_request_memo::<JvmImportContextSnapshots>(),
+        brokk_bifrost_analysis::analyzer::i_analyzer::current_outer_request(),
+    ) else {
+        return Ok(None);
+    };
+    let key = RequestImportContextKey {
+        request: request.id(),
+        key: operation.jvm_import_context_snapshot_key(language, path)?,
+    };
+    if let Some(published) = snapshots.entries.peek(&key) {
+        match operation.restore_jvm_import_context_snapshot(&published.snapshot)? {
+            Ok(context) => {
+                #[cfg(test)]
+                snapshots
+                    .restores
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                published.receipt.replay();
+                operation.profile_jvm_import_context_snapshot("restored");
+                return Ok(Some(context));
+            }
+            Err(refusal) => operation.profile_jvm_import_context_snapshot(("restore", refusal)),
+        }
+    }
+    let (built, receipt) =
+        brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(analyzer, || {
+            operation.jvm_import_context_with_snapshot(language, path, cancellation)
+        });
+    let (context, snapshot) = built?;
+    match snapshot {
+        // A build that depended on budget, cancellation or a provider failure
+        // is never retained (#8184). A request-pinned input holds for this
+        // request's memo, and a hit replays the whole receipt (#14322).
+        Ok(_) if !receipt.request_memo_admissible() => {
+            operation.profile_jvm_import_context_snapshot(("publish", "execution_dependent"));
+        }
+        Ok(snapshot) => {
+            // A refused or closed region leaves the build request-only.
+            drop(
+                snapshots
+                    .entries
+                    .insert(key, PublishedJvmImportContext { snapshot, receipt }),
+            );
+            operation.profile_jvm_import_context_snapshot("published");
+        }
+        Err(refusal) => operation.profile_jvm_import_context_snapshot(("publish", refusal)),
+    }
+    Ok(Some(context))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_definition_context<A: LanguageAdapter>(
+    inner: &TreeSitterAnalyzer<A>,
     operation: &SelectedResolutionOperation<'_, '_>,
     language: Language,
     path: &str,
@@ -2257,6 +2379,8 @@ fn prepare_definition_context(
         Some((route.clone(), symbol.clone()))
     });
     prepare_context(
+        inner,
+        query.analyzer,
         operation,
         language,
         path,
@@ -2267,7 +2391,10 @@ fn prepare_definition_context(
     )
 }
 
-fn prepare_context(
+#[allow(clippy::too_many_arguments)]
+fn prepare_context<A: LanguageAdapter>(
+    inner: &TreeSitterAnalyzer<A>,
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
     operation: &SelectedResolutionOperation<'_, '_>,
     language: Language,
     path: &str,
@@ -2279,6 +2406,13 @@ fn prepare_context(
         std::sync::Arc<brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelSymbol>,
     )>,
 ) -> Result<NativePointContext> {
+    // The named context below is assembled from the file's preparation, which
+    // the base context fills and the request's other points restore.
+    match request_base_import_context(inner, analyzer, operation, language, path, cancellation)? {
+        Some(JvmImportContext::Ready { .. }) | None => {}
+        Some(JvmImportContext::Unavailable) => return Ok(NativePointContext::Unavailable),
+        Some(JvmImportContext::Cancelled) => return Ok(NativePointContext::Cancelled),
+    }
     Ok(
         match operation.jvm_import_context_for_name(language, path, lookup, cancellation)? {
             JvmImportContext::Ready {

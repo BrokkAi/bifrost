@@ -23,40 +23,17 @@ use crate::analyzer::semantic_model::csmi::{CsmiArtifactDigest, CsmiDigestAlgori
 
 use super::workspace_inputs::{self, WorkspaceInputKind};
 use super::{
-    AnalyzerStore, Connection, Result, StoreError, WorkspaceConfigurationInput, WorkspaceSnapshotId,
+    AnalyzerStore, Connection, Result, StoreError, WorkspaceConfigurationInput,
+    WorkspaceProjectionIncarnation, WorkspaceSnapshotId,
 };
 
 const MAX_PUBLICATION_ROWS: usize = 250_000;
 const MAX_CELL_BYTES: usize = 1 << 20;
 const PYTHON_DECLARED_PROJECT_CONFIG_COVERAGE: &str = "resolver-affecting-config";
 
-/// A scalar handle. It is meaningful only together with the exact selected
-/// snapshot passed to `with_python_runtime_acquisition`.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[doc(hidden)]
-pub struct PythonRuntimeAcquisitionId(i64);
-
-impl PythonRuntimeAcquisitionId {
-    #[doc(hidden)]
-    pub fn get(self) -> i64 {
-        self.0
-    }
-}
-
-/// The durable acquisition and the workspace revision produced by its
-/// atomic publication.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[doc(hidden)]
-pub struct PythonRuntimeProviderPublication {
-    #[doc(hidden)]
-    pub acquisition_id: PythonRuntimeAcquisitionId,
-    #[doc(hidden)]
-    pub snapshot: WorkspaceSnapshotId,
-    /// Stable complete provider-input identity. Unlike acquisition_id this
-    /// value is safe to include in semantic snapshot/cache identity.
-    #[doc(hidden)]
-    pub evidence_digest: [u8; 32],
-}
+pub use brokk_bifrost_store_api::python_runtime::{
+    PythonRuntimeAcquisitionId, PythonRuntimeProviderPublication,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[doc(hidden)]
@@ -590,7 +567,7 @@ pub struct PythonRuntimeArtifactMemberRow {
 impl PythonRuntimeArtifactMemberRow {
     #[doc(hidden)]
     pub fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
-        Ok(Self {
+        let member = Self {
             member_id: row.get(0)?,
             artifact_id: row.get(1)?,
             archive_member_path: row.get(2)?,
@@ -601,7 +578,23 @@ impl PythonRuntimeArtifactMemberRow {
             member_role: row.get(7)?,
             status: row.get(8)?,
             diagnostic: row.get(9)?,
-        })
+        };
+        validate_member(
+            &member.status,
+            &member.member_role,
+            member.installed_path.as_deref(),
+            member.member_sha256.as_deref(),
+            member.installed_sha256.as_deref(),
+            member.installed_bytes_match,
+        )
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                8,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+        Ok(member)
     }
 }
 
@@ -881,6 +874,7 @@ impl AnalyzerStore {
     pub fn publish_python_runtime_providers(
         &self,
         base_snapshot: &WorkspaceSnapshotId,
+        incarnation: WorkspaceProjectionIncarnation,
         configuration_input: Option<WorkspaceConfigurationInput>,
         evidence_digest: [u8; 32],
         environments: Vec<PythonRuntimeEnvironmentInput>,
@@ -909,26 +903,8 @@ impl AnalyzerStore {
                     base_snapshot.lang
                 )));
             }
+            super::require_workspace_projection_incarnation(&tx, &base_snapshot, incarnation)?;
             super::require_current_generation(&tx, &base_snapshot.lang, base_snapshot.generation)?;
-            let revision_exists: bool = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM workspace_revisions
-                 WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3 AND revision = ?4)")?.query_row(
-                params![
-                    base_snapshot.workspace_id.as_str(),
-                    base_snapshot.lang,
-                    base_snapshot.generation.0,
-                    base_snapshot.revision,
-                ],
-                |row| row.get(0),
-            )?;
-            if !revision_exists {
-                return Err(StoreError::stale_generation(format!(
-                    "Python runtime provider base snapshot {}:{}:{}:{} was reclaimed",
-                    base_snapshot.workspace_id.as_str(),
-                    base_snapshot.lang,
-                    base_snapshot.generation.0,
-                    base_snapshot.revision,
-                )));
-            }
             let head: Option<i64> = tx.prepare_cached("SELECT revision FROM workspace_heads
                      WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3")?.query_row(
                     params![
@@ -1019,7 +995,7 @@ impl AnalyzerStore {
             }
             tx.commit()?;
             Ok(PythonRuntimeProviderPublication {
-                acquisition_id: PythonRuntimeAcquisitionId(acquisition_id),
+                acquisition_id: PythonRuntimeAcquisitionId::from_raw(acquisition_id),
                 snapshot,
                 evidence_digest,
             })
@@ -1031,7 +1007,6 @@ impl AnalyzerStore {
     /// semantic reader for its indexed SQL. The transaction pins both the
     /// generation check and every result row to one SQLite snapshot.
     #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn with_python_runtime_acquisition<T>(
         &self,
         acquisition_id: PythonRuntimeAcquisitionId,
@@ -1044,7 +1019,10 @@ impl AnalyzerStore {
                 selected_snapshot.lang
             )));
         }
-        let mut conn = self.read_conn()?;
+        let mut conn = self.revision_read(&super::WorkspaceSnapshots::from_iter([(
+            selected_snapshot.lang.clone(),
+            selected_snapshot.clone(),
+        )]))?;
         conn.with_read_transaction(|tx| {
         super::require_current_generation(
             tx,
@@ -1087,7 +1065,7 @@ impl AnalyzerStore {
             )?
             .query_row(
                 params![
-                    acquisition_id.0,
+                    acquisition_id.get(),
                     selected_snapshot.workspace_id.as_str(),
                     selected_snapshot.lang,
                     selected_snapshot.generation.0,
@@ -1098,7 +1076,7 @@ impl AnalyzerStore {
         if !acquisition_matches {
             return Err(StoreError::stale_resolution(format!(
                 "Python runtime acquisition {} does not belong to the selected workspace snapshot",
-                acquisition_id.0
+                acquisition_id.get()
             )));
         }
         let value = read(tx)?;
@@ -1387,6 +1365,14 @@ fn insert_artifacts(
                 .as_deref()
                 .map(stored_path)
                 .transpose()?;
+            validate_member(
+                member.status.as_sql(),
+                member.role.as_sql(),
+                installed_path.as_deref(),
+                member_sha256,
+                member.installed_sha256.as_deref(),
+                member.installed_bytes_match,
+            )?;
             check_cell(&archive_member_path)?;
             check_optional_cell(installed_path.as_deref())?;
             tx.prepare_cached(
@@ -1935,6 +1921,46 @@ fn check_optional_cell(value: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+fn validate_member(
+    status: &str,
+    role: &str,
+    installed_path: Option<&str>,
+    member_sha256: Option<&str>,
+    installed_sha256: Option<&str>,
+    bytes_match: Option<bool>,
+) -> Result<()> {
+    let valid_status = matches!(
+        status,
+        "bytes_matched"
+            | "stub_only"
+            | "missing_installed"
+            | "content_mismatch"
+            | "unsupported"
+            | "unresolved"
+    );
+    let valid_role = matches!(role, "runtime" | "stub" | "runtime_stub" | "other");
+    let valid_shape = (bytes_match != Some(true)
+        || (member_sha256.is_some() && installed_sha256 == member_sha256))
+        && (status == "unresolved" || member_sha256.is_some())
+        && (status != "bytes_matched"
+            || (matches!(role, "runtime" | "runtime_stub")
+                && installed_path.is_some()
+                && installed_sha256.is_some()
+                && bytes_match == Some(true)))
+        && (status != "stub_only" || matches!(role, "stub" | "runtime_stub"))
+        && (status != "missing_installed" || bytes_match == Some(false))
+        && (status != "content_mismatch"
+            || (installed_path.is_some()
+                && installed_sha256.is_some()
+                && bytes_match == Some(false)));
+    if !valid_status || !valid_role || !valid_shape {
+        return Err(StoreError::corrupt(format!(
+            "invalid Python runtime member status/shape {status:?}"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::test_support::*;
@@ -1946,6 +1972,61 @@ mod tests {
     use super::*;
     use crate::analyzer::store::WorkspaceId;
     use crate::analyzer::store::planner_statistics::tests::{explain_pin, pinned};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14727: runtime acquisitions could attach to a recreated projection"
+    )]
+    fn python_runtime_publication_rejects_recreated_projection() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = WorkspaceId("a".repeat(64));
+        let snapshot = empty_python_snapshot(&store, &workspace, "projection-aba");
+        let incarnation = store
+            .capture_workspace_projection_incarnation(&snapshot)
+            .unwrap();
+        let config = WorkspaceConfigurationInput::new(
+            ".bifrost/python-runtime-selection.json".into(),
+            Box::from(&b"{}"[..]),
+        );
+        assert_eq!(
+            super::super::workspace_inputs::projection_incarnation_tests::delete_projection_for_aba(
+                &store, &workspace
+            ),
+            1
+        );
+        assert_eq!(
+            empty_python_snapshot(&store, &workspace, "projection-aba"),
+            snapshot
+        );
+
+        let error = store
+            .publish_python_runtime_providers(
+                &snapshot,
+                incarnation,
+                Some(config),
+                [0xab; 32],
+                Vec::new(),
+                &CancellationToken::default(),
+            )
+            .expect_err("obsolete runtime acquisition must fail");
+        assert!(error.is_stale_generation(), "{error:?}");
+        assert!(
+            error.to_string().contains("captured incarnation"),
+            "{error:?}"
+        );
+        store.conn.execute(|conn| {
+            let rows: (i64, i64, i64) = conn
+                .query_row(
+                    "SELECT (SELECT count(*) FROM python_runtime_acquisitions),
+                        (SELECT count(*) FROM workspace_file_versions),
+                        (SELECT count(*) FROM workspace_revisions)",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(rows, (0, 0, 1));
+        });
+    }
 
     #[test]
     fn publication_is_idempotent_snapshot_bound_and_cascades_with_projection_drop() {
@@ -1963,6 +2044,9 @@ mod tests {
         let publication = store
             .publish_python_runtime_providers(
                 &base,
+                store
+                    .capture_workspace_projection_incarnation(&base)
+                    .unwrap(),
                 Some(config()),
                 digest,
                 Vec::new(),
@@ -1975,6 +2059,9 @@ mod tests {
         let repeated = store
             .publish_python_runtime_providers(
                 &publication.snapshot,
+                store
+                    .capture_workspace_projection_incarnation(&publication.snapshot)
+                    .unwrap(),
                 Some(config()),
                 digest,
                 Vec::new(),
@@ -2027,6 +2114,9 @@ mod tests {
         let publication = store
             .publish_python_runtime_providers(
                 &snapshot,
+                store
+                    .capture_workspace_projection_incarnation(&snapshot)
+                    .unwrap(),
                 None,
                 [0x33; 32],
                 Vec::new(),
@@ -2065,6 +2155,9 @@ mod tests {
         let publication = store
             .publish_python_runtime_providers(
                 &base_snapshot,
+                store
+                    .capture_workspace_projection_incarnation(&base_snapshot)
+                    .unwrap(),
                 None,
                 [0x66; 32],
                 vec![PythonRuntimeEnvironmentInput {
@@ -2396,6 +2489,149 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15587: persisted Python runtime member status and shape were read without the CHECK invariants"
+    )]
+    fn corrupt_member_status_and_shape_fail_closed_on_both_writer_and_reader() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace_id = WorkspaceId("f".repeat(64));
+        let snapshot =
+            empty_python_snapshot(&store, &workspace_id, "python-runtime-member-shape-v1");
+        let cancellation = CancellationToken::default();
+        let environment =
+            |status, role, installed_path: Option<&str>, matched| PythonRuntimeEnvironmentInput {
+                source_scope: PathBuf::from("."),
+                status: PythonRuntimeStatus::Incomplete,
+                diagnostic: None,
+                artifacts: vec![PythonRuntimeArtifactInput {
+                    purl: None,
+                    raw_version: None,
+                    archive_sha256: None,
+                    archive_path: PathBuf::from("/archives/example.whl"),
+                    installed_root: PathBuf::from("/site-packages"),
+                    status: PythonRuntimeStatus::Incomplete,
+                    diagnostic: None,
+                    members: vec![PythonRuntimeMemberInput {
+                        archive_member_path: PathBuf::from("example.py"),
+                        installed_path: installed_path.map(PathBuf::from),
+                        member_sha256: Some("a".repeat(64)),
+                        installed_sha256: installed_path.map(|_| "a".repeat(64)),
+                        installed_bytes_match: matched,
+                        role,
+                        status,
+                        diagnostic: None,
+                    }],
+                    providers: Vec::new(),
+                }],
+                frontiers: Vec::new(),
+                declared_environment: None,
+                project_config: None,
+            };
+        let publish = |environment| {
+            store.publish_python_runtime_providers(
+                &snapshot,
+                store
+                    .capture_workspace_projection_incarnation(&snapshot)
+                    .unwrap(),
+                None,
+                [0x66; 32],
+                vec![environment],
+                &cancellation,
+            )
+        };
+
+        // Writer: each shape the SQL CHECKs reject now fails as corrupt before SQL.
+        for (label, invalid) in [
+            (
+                "bytes_matched member with a stub-only role",
+                environment(
+                    PythonRuntimeStatus::BytesMatched,
+                    PythonRuntimeMemberRole::Stub,
+                    Some("/site-packages/example.py"),
+                    Some(true),
+                ),
+            ),
+            (
+                "stub_only member with a runtime-only role",
+                environment(
+                    PythonRuntimeStatus::StubOnly,
+                    PythonRuntimeMemberRole::Runtime,
+                    None,
+                    None,
+                ),
+            ),
+            (
+                "a status outside the member vocabulary",
+                environment(
+                    PythonRuntimeStatus::Cancelled,
+                    PythonRuntimeMemberRole::Runtime,
+                    None,
+                    None,
+                ),
+            ),
+        ] {
+            let error = publish(invalid).expect_err(label);
+            assert!(error.is_corrupt(), "{label}: {error:?}");
+        }
+
+        // Reader: a valid published row, then corrupt status and shape under the CHECKs.
+        let publication = publish(environment(
+            PythonRuntimeStatus::BytesMatched,
+            PythonRuntimeMemberRole::Runtime,
+            Some("/site-packages/example.py"),
+            Some(true),
+        ))
+        .expect("a well-formed bytes_matched member publishes");
+        let read_members = || {
+            store.with_python_runtime_acquisition(
+                publication.acquisition_id,
+                &publication.snapshot,
+                |tx| {
+                    let artifact_id: i64 = tx.query_row(
+                        "SELECT artifact_id FROM python_runtime_artifacts WHERE acquisition_id = ?1",
+                        [publication.acquisition_id.get()],
+                        |row| row.get(0),
+                    )?;
+                    let mut statement = tx.prepare(PYTHON_RUNTIME_ARTIFACT_MEMBERS_SQL)?;
+                    let rows = statement
+                        .query_map(
+                            rusqlite::params![publication.acquisition_id.get(), artifact_id],
+                            PythonRuntimeArtifactMemberRow::from_row,
+                        )?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok(rows)
+                },
+            )
+        };
+        assert_eq!(read_members().unwrap().len(), 1);
+        for damage in [
+            "INSERT INTO python_runtime_artifact_members (artifact_id, environment_id, acquisition_id, archive_member_path, member_role, status) SELECT artifact_id, environment_id, acquisition_id, 'corrupt.py', 'bogus_role', 'unresolved' FROM python_runtime_artifact_members LIMIT 1",
+            "UPDATE python_runtime_artifact_members SET status='bogus_status'",
+            "UPDATE python_runtime_artifact_members SET installed_bytes_match=NULL",
+            "UPDATE python_runtime_artifact_members SET status='stub_only'",
+        ] {
+            let rewrite = |sql: &str| {
+                let conn = store.conn.lock().unwrap();
+                conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+                    .unwrap();
+                conn.execute_batch(sql).unwrap();
+                conn.execute_batch("PRAGMA ignore_check_constraints=OFF")
+                    .unwrap();
+            };
+            rewrite(damage);
+            let error = read_members().unwrap_err();
+            assert!(error.is_corrupt(), "{damage}: {error:?}");
+            // Restore a valid row for the next damage.
+            rewrite(
+                "DELETE FROM python_runtime_artifact_members WHERE archive_member_path='corrupt.py'",
+            );
+            rewrite(
+                "UPDATE python_runtime_artifact_members SET status='bytes_matched', member_role='runtime', installed_bytes_match=1",
+            );
+        }
+    }
+
+    #[test]
     fn empty_member_digest_is_rejected_as_malformed_evidence() {
         let store = AnalyzerStore::open_ephemeral().unwrap();
         let workspace_id = WorkspaceId("e".repeat(64));
@@ -2436,6 +2672,9 @@ mod tests {
 
         let rejected = store.publish_python_runtime_providers(
             &snapshot,
+            store
+                .capture_workspace_projection_incarnation(&snapshot)
+                .unwrap(),
             None,
             [0x55; 32],
             vec![environment(Some(String::new()))],
@@ -2452,6 +2691,9 @@ mod tests {
         let publication = store
             .publish_python_runtime_providers(
                 &snapshot,
+                store
+                    .capture_workspace_projection_incarnation(&snapshot)
+                    .unwrap(),
                 None,
                 [0x55; 32],
                 vec![environment(None)],

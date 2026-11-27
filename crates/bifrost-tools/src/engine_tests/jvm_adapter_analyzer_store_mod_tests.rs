@@ -1879,6 +1879,8 @@ mod jvm_extraction_tests {
             .unwrap();
         {
             let conn = store.conn.lock().unwrap();
+            let _fixture =
+                brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
             conn.execute(
                 "UPDATE blob_meta SET is_complete = 0
                  WHERE blob_id = (SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = 'java')",

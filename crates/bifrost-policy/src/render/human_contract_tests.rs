@@ -417,3 +417,114 @@ fn exhausted_root_text_is_escaped() {
     assert!(text.contains("Budget:"), "{text:?}");
     assert!(!text.contains('\x1b'), "{text:?}");
 }
+
+#[test]
+fn human_renders_selected_roots_and_resident_fallback_while_preserving_legacy_bytes() {
+    use brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath;
+
+    let base_report = evaluated_report("export function other() {}\n");
+    let with_scope = |scope: Option<crate::PolicyRunScope>| -> PolicyReportDocument {
+        let run = base_report.runs()[0].clone().with_scope(scope);
+        PolicyReportDocument::try_new(
+            base_report.rules().to_vec(),
+            vec![run],
+            Vec::new(),
+            false,
+            0,
+            None,
+        )
+        .unwrap()
+    };
+
+    // Legacy Complete Workspace (no fallback_origin) and ChangedRange keep exact
+    // byte-for-byte output identical to an unscoped Complete report.
+    let unscoped_concise = render(&base_report, HumanRenderDetail::Concise);
+    let unscoped_verbose = render(&base_report, HumanRenderDetail::Verbose);
+    let legacy_ws = with_scope(Some(crate::PolicyRunScope::workspace(vec![
+        "selector widened".to_string(),
+    ])));
+    assert_eq!(
+        render(&legacy_ws, HumanRenderDetail::Concise),
+        unscoped_concise
+    );
+    assert_eq!(
+        render(&legacy_ws, HumanRenderDetail::Verbose),
+        unscoped_verbose
+    );
+    let legacy_range = with_scope(Some(crate::PolicyRunScope::changed_range(
+        Vec::new(),
+        Vec::new(),
+    )));
+    assert_eq!(
+        render(&legacy_range, HumanRenderDetail::Concise),
+        unscoped_concise
+    );
+    assert_eq!(
+        render(&legacy_range, HumanRenderDetail::Verbose),
+        unscoped_verbose
+    );
+
+    // Non-empty selected-roots surfaces in both concise and verbose even with 0 findings.
+    let selected = with_scope(Some(crate::PolicyRunScope::selected_roots([
+        WorkspaceRelativePath::new("src/b.rs").unwrap(),
+        WorkspaceRelativePath::new("src/a.rs").unwrap(),
+    ])));
+    let selected_concise = render(&selected, HumanRenderDetail::Concise);
+    assert!(
+        selected_concise.contains("Selected-roots coverage:"),
+        "{selected_concise}"
+    );
+    assert!(
+        selected_concise.contains("selected-roots: 2 seed files; src/a.rs; src/b.rs"),
+        "{selected_concise}"
+    );
+    let selected_verbose = render(&selected, HumanRenderDetail::Verbose);
+    assert!(
+        selected_verbose.contains("complete; selected-roots: 2 seed files; src/a.rs; src/b.rs"),
+        "{selected_verbose}"
+    );
+    assert!(
+        !selected_verbose.contains("; non-exhaustive"),
+        "{selected_verbose}"
+    );
+    assert!(
+        !selected_verbose.contains("; non-clean"),
+        "{selected_verbose}"
+    );
+
+    // Explicit-empty selected-roots states 0 seed files explicitly.
+    let empty_selected = with_scope(Some(crate::PolicyRunScope::selected_roots(Vec::new())));
+    let empty_concise = render(&empty_selected, HumanRenderDetail::Concise);
+    assert!(
+        empty_concise.contains("selected-roots: 0 seed files"),
+        "{empty_concise}"
+    );
+    let empty_verbose = render(&empty_selected, HumanRenderDetail::Verbose);
+    assert!(
+        empty_verbose.contains("complete; selected-roots: 0 seed files"),
+        "{empty_verbose}"
+    );
+
+    // Resident workspace fallback surfaces typed attribution in both styles.
+    let fallback = with_scope(Some(crate::PolicyRunScope::resident_workspace_fallback(
+        vec!["taint requires whole workspace".to_string()],
+    )));
+    let fallback_concise = render(&fallback, HumanRenderDetail::Concise);
+    assert!(
+        fallback_concise.contains(
+            "scope: workspace (resident fallback); widened: taint requires whole workspace"
+        ),
+        "{fallback_concise}"
+    );
+    assert!(
+        !fallback_concise.contains("Selected-roots coverage:"),
+        "{fallback_concise}"
+    );
+    let fallback_verbose = render(&fallback, HumanRenderDetail::Verbose);
+    assert!(
+        fallback_verbose.contains(
+            "complete; scope: workspace (resident fallback); widened: taint requires whole workspace"
+        ),
+        "{fallback_verbose}"
+    );
+}

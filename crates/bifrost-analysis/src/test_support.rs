@@ -275,6 +275,7 @@ pub fn activate_semantic_model_fixture(
     };
 
     let request = SemanticModelActivationRequest {
+        release_selection: Default::default(),
         host_activation:
             brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
         approximate_standard_libraries: Vec::new(),
@@ -465,6 +466,68 @@ pub fn minimal_semantic_procedure(
         },
     ]);
     parts
+}
+
+/// Build a complete wrapper over a same-key artifact with a nested budget stop.
+#[cfg(any(test, feature = "test-support"))]
+pub fn same_key_budget_gap_outcome(
+    clean: &crate::analyzer::semantic::ProcedureHandle,
+) -> crate::analyzer::semantic::SemanticOutcome<
+    std::sync::Arc<crate::analyzer::semantic::SemanticArtifact>,
+> {
+    use crate::analyzer::semantic::{
+        ProcedureId, SemanticArtifact, SemanticBudgetDimension, SemanticBudgetExceeded,
+        SemanticCapability, SemanticEffect, SemanticEvent, SemanticGap, SemanticGapDischarge,
+        SemanticGapId, SemanticGapImpacts, SemanticGapKind, SemanticGapSubject, SemanticOutcome,
+        SemanticWork,
+    };
+    use std::sync::Arc;
+
+    let semantics = clean.semantics();
+    let mut parts = minimal_semantic_procedure(
+        ProcedureId::new(0),
+        semantics.locator().clone(),
+        semantics.kind(),
+    );
+    let entry = &mut parts.points[0];
+    let id = SemanticGapId::new(0);
+    let capability = SemanticCapability::Assignments;
+    let subject = SemanticGapSubject::Point;
+    parts.gaps.push(SemanticGap {
+        id,
+        point: entry.id,
+        subject,
+        capability,
+        impacts: SemanticGapImpacts::for_gap(capability, subject),
+        kind: SemanticGapKind::ExceededBudget,
+        budget: Some(SemanticBudgetExceeded::new(
+            SemanticBudgetDimension::Procedures,
+            0,
+            1,
+        )),
+        dispatch: Default::default(),
+        discharge: SemanticGapDischarge::None,
+        detail: "fixture procedure budget stop".into(),
+        source: entry.source,
+        evidence: entry.evidence,
+    });
+    let mut events = entry.events.to_vec();
+    events.push(SemanticEvent::new(
+        SemanticEffect::Gap { gap: id },
+        entry.source,
+        entry.evidence,
+    ));
+    entry.events = events.into_boxed_slice();
+    let artifact = SemanticArtifact::try_new(
+        clean.artifact().key().clone(),
+        clean.artifact().capabilities().clone(),
+        vec![parts],
+    )
+    .expect("same-key budget-gap artifact validates");
+    SemanticOutcome::Complete {
+        value: Arc::new(artifact),
+        work: SemanticWork::default(),
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -927,6 +990,7 @@ pub fn go_semantic_model_activation_request(
     use semver::Version;
 
     SemanticModelActivationRequest {
+        release_selection: Default::default(),
         host_activation:
             brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
         approximate_standard_libraries: Vec::new(),

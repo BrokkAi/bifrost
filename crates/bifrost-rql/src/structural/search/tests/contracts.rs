@@ -7,6 +7,8 @@ fn diagnostic(
     impact: CodeQueryDiagnosticImpact,
 ) -> CodeQueryDiagnostic {
     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
@@ -287,6 +289,8 @@ fn shared_provenance_and_diagnostic_presentation_preserves_order_and_deduplicate
         Some("provenance: 3 paths (truncated); branches 1.0, 0")
     );
     let diagnostic = CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
@@ -575,6 +579,7 @@ fn diagnostic_codes_have_exhaustive_stable_impacts_and_completion() {
         (Code::UnsupportedStructuralFeature, Impact::Incomplete),
         (Code::StructuralRoleCoverageIncomplete, Impact::Incomplete),
         (Code::MissingStructuralAdapter, Impact::Incomplete),
+        (Code::SourceAdmissionRefused, Impact::Incomplete),
         (Code::RecoveredSyntaxIncomplete, Impact::Incomplete),
         (Code::UnsupportedImportAnalysis, Impact::Incomplete),
         (Code::DynamicImportTarget, Impact::Incomplete),
@@ -840,7 +845,7 @@ fn call_cache_profile_uses_typed_diagnostics_for_completeness() {
     };
     assert!(call_relation_result_complete(&advisory, true));
 
-    cache.reported_incoming.clear();
+    cache.reporting.reported_incoming.clear();
     cache
         .incoming
         .read_mut(&memo_attribution(&analyzer), |entries| {
@@ -872,7 +877,7 @@ fn call_cache_profile_uses_typed_diagnostics_for_completeness() {
             && diagnostic.impact == CodeQueryDiagnosticImpact::Incomplete
     }));
 
-    cache.reported_incoming.clear();
+    cache.reporting.reported_incoming.clear();
     cache
         .incoming
         .read_mut(&memo_attribution(&analyzer), |entries| {
@@ -1275,16 +1280,21 @@ fn outbound_uses_projection_reports_unindexed_target_and_suppresses_advisory() {
         .read_mut(&memo_attribution(&analyzer), |entries| {
             entries.insert(
                 file.clone(),
-                vec![ReferenceHit {
-                    file,
-                    range: declaration.range,
-                    enclosing_unit: caller,
-                    kind: brokk_bifrost_core::analyzer::usages::model::facets_from_classified(None),
-                    resolved: CodeUnit::file_scope(declaration.unit.source().clone()),
-                    confidence: 1_000_000,
-                    usage_kind: UsageHitKind::Reference,
-                    proof: UsageProof::Unproven,
-                }],
+                CachedReferenceScan {
+                    hits: vec![ReferenceHit {
+                        file,
+                        range: declaration.range,
+                        enclosing_unit: caller,
+                        kind: brokk_bifrost_core::analyzer::usages::model::facets_from_classified(
+                            None,
+                        ),
+                        resolved: CodeUnit::file_scope(declaration.unit.source().clone()),
+                        confidence: 1_000_000,
+                        usage_kind: UsageHitKind::Reference,
+                        proof: UsageProof::Unproven,
+                    }],
+                    ..Default::default()
+                },
             )
         });
     let mut diagnostics = vec![diagnostic(
@@ -1429,7 +1439,13 @@ fn m3_inbound_reference_distinguishes_missing_real_owner_from_file_scope() {
     missing_cache
         .inbound
         .read_mut(&memo_attribution(&analyzer), |entries| {
-            entries.insert(target.clone(), vec![reference_hit(missing_owner)])
+            entries.insert(
+                target.clone(),
+                CachedReferenceScan {
+                    hits: vec![reference_hit(missing_owner)],
+                    ..Default::default()
+                },
+            )
         });
     let mut diagnostics = vec![diagnostic(
         CodeQueryDiagnosticCode::ReferenceTargetsAmbiguous,
@@ -1466,7 +1482,10 @@ fn m3_inbound_reference_distinguishes_missing_real_owner_from_file_scope() {
         .read_mut(&memo_attribution(&analyzer), |entries| {
             entries.insert(
                 target.clone(),
-                vec![reference_hit(CodeUnit::file_scope(file.clone()))],
+                CachedReferenceScan {
+                    hits: vec![reference_hit(CodeUnit::file_scope(file.clone()))],
+                    ..Default::default()
+                },
             )
         });
     let mut diagnostics = Vec::new();
@@ -1996,4 +2015,382 @@ fn native_call_relation_budget_causes_survive_diagnostic_mapping() {
             "{code:?}"
         );
     }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#14199: selected call diagnostics lost per-reason producer causes"
+)]
+fn native_call_read_causes_survive_public_identity_collapse() {
+    let owner = brokk_bifrost_core::retention_budget::RetentionBudget::new(1024 * 1024);
+    use brokk_bifrost_analysis::analyzer::QueryReadIncomplete as Read;
+    use brokk_bifrost_analysis::analyzer::resolution::{
+        ResolutionCompletion, ResolutionIncompleteReason as Native, SemanticId,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::call_relations::{
+        CallRelationCanonicalTarget, CallRelationCompletion, CallRelationDiagnostic,
+        CallRelationDiagnosticCode as Code, CallRelationDiagnosticPayload as Payload,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::get_definition::resolution_completion_incomplete_reads;
+    let file = ProjectFile::new(std::env::temp_dir(), "producer-causes.rs");
+    let range = Range {
+        start_byte: 0,
+        end_byte: 1,
+        start_line: 1,
+        end_line: 1,
+    };
+    let certified = SemanticId::for_test("certified raw reason");
+    let sibling = SemanticId::for_test("unclassified raw sibling");
+    let completion = ResolutionCompletion::incomplete([
+        Native::UnsupportedSemantic(certified),
+        Native::UnsupportedSemantic(sibling),
+    ]);
+    let public = CallRelationCompletion::from_resolution(&completion, |_| {
+        CallRelationCanonicalTarget::Unavailable
+    });
+    assert!(matches!(&public, CallRelationCompletion::Incomplete(reasons) if reasons.len() == 1));
+    let diagnostic = CallRelationDiagnostic::analysis_failed(
+        Payload::RustSelectedIncomplete {
+            completion: public,
+            receivers: Vec::new(),
+        }
+        .at(&file, Some(range)),
+        "raw reason attribution".into(),
+        "native_call_resolution_incomplete".into(),
+    );
+    let content = Read::SemanticEvidenceGap("audited producer inputs".into());
+    let reads = resolution_completion_incomplete_reads(&completion, |id| {
+        (id == certified).then(|| content.clone())
+    });
+    assert_eq!(reads.len(), 2);
+    let mapped = super::super::relations::map_call_relation_diagnostic(
+        "rust",
+        diagnostic.clone().with_read_causes(reads.clone(), &owner),
+    );
+    assert_eq!(
+        mapped.incompleteness,
+        Incompleteness::Operational(DiagnosticExecutionCause::Provider)
+    );
+    let carried = mapped.call_relation_facts.as_ref().unwrap();
+    assert_eq!(carried.facts, diagnostic.facts);
+    assert_eq!(carried.incomplete_reads.len(), 2);
+    assert!(reads.iter().all(|read| {
+        carried
+            .incomplete_reads
+            .iter()
+            .any(|record| record.as_ref() == read)
+    }));
+    assert!(mapped.message.contains("audited producer inputs"));
+    assert!(mapped.message.contains("resolution_unsupported_semantic"));
+
+    let mixed = diagnostic.clone().with_read_causes(
+        vec![
+            content.clone(),
+            Read::Cancelled,
+            Read::SemanticEvidenceUnavailable("provider has no certificate".into()),
+            Read::ProofStopped {
+                reason: "receiver limit",
+                cause: Some(DiagnosticExecutionCause::Budget),
+            },
+        ],
+        &owner,
+    );
+    let normalized = super::super::normalize_query_diagnostics(vec![
+        super::super::relations::map_call_relation_diagnostic("rust", mixed),
+    ]);
+    assert_eq!(normalized.len(), 3);
+    assert_eq!(
+        serde_json::to_value(super::super::normalize_query_diagnostics(
+            normalized.clone()
+        ))
+        .unwrap(),
+        serde_json::to_value(&normalized).unwrap(),
+        "expanded cause copies must not inflate reads"
+    );
+    assert!(normalized.iter().all(|diagnostic| {
+        diagnostic
+            .call_relation_facts
+            .as_ref()
+            .unwrap()
+            .incomplete_reads
+            .len()
+            == 4
+    }));
+    let public = serde_json::to_value(&normalized).unwrap();
+    for cause in ["cancelled", "budget", "provider"] {
+        assert!(
+            public.as_array().unwrap().iter().any(|diagnostic| {
+                diagnostic["incompleteness"] == json!({ "operational": cause })
+            })
+        );
+    }
+
+    let stale = Read::StoreFailure(
+        brokk_bifrost_core::analyzer::store_error::StoreError::stale_resolution(
+            "original stale selection",
+        ),
+    );
+    for (read, expected) in [
+        (content.clone(), Incompleteness::Content),
+        (
+            Read::Cancelled,
+            Incompleteness::Operational(DiagnosticExecutionCause::Cancelled),
+        ),
+        (
+            Read::ProofStopped {
+                reason: "work limit",
+                cause: Some(DiagnosticExecutionCause::Budget),
+            },
+            Incompleteness::Operational(DiagnosticExecutionCause::Budget),
+        ),
+        (
+            stale,
+            Incompleteness::Operational(DiagnosticExecutionCause::Provider),
+        ),
+        (
+            Read::ProofStopped {
+                reason: "unaudited",
+                cause: None,
+            },
+            Incompleteness::Operational(DiagnosticExecutionCause::Provider),
+        ),
+    ] {
+        let mapped = super::super::relations::map_call_relation_diagnostic(
+            "rust",
+            diagnostic
+                .clone()
+                .with_read_causes(vec![read.clone()], &owner),
+        );
+        assert_eq!(mapped.incompleteness, expected);
+        assert_eq!(
+            mapped.call_relation_facts.unwrap().incomplete_reads,
+            vec![read]
+        );
+    }
+    let budget = CallRelationDiagnostic::new(
+        Code::BudgetExhausted,
+        Payload::BudgetOmitted {
+            subject: "call frontier".into(),
+        },
+        "budget event".into(),
+    )
+    .with_read_causes(vec![content], &owner);
+    assert_eq!(
+        super::super::relations::map_call_relation_diagnostic("rust", budget).incompleteness,
+        Incompleteness::Operational(DiagnosticExecutionCause::Budget)
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#14199: bounded diagnostic collisions dropped sibling read provenance"
+)]
+fn normalized_call_diagnostics_keep_omitted_read_provenance() {
+    let owner = brokk_bifrost_core::retention_budget::RetentionBudget::new(1024 * 1024);
+    use brokk_bifrost_analysis::analyzer::QueryReadIncomplete as Read;
+    use brokk_bifrost_analysis::analyzer::usages::call_relations::{
+        CallRelationCompletion, CallRelationDiagnostic, CallRelationDiagnosticPayload as Payload,
+    };
+    let file = ProjectFile::new(std::env::temp_dir(), "same-producer.rs");
+    let range = Range {
+        start_byte: 0,
+        end_byte: 1,
+        start_line: 1,
+        end_line: 1,
+    };
+    let producer = |detail: &str| {
+        let diagnostic = CallRelationDiagnostic::analysis_failed(
+            Payload::RustSelectedIncomplete {
+                completion: CallRelationCompletion::Incomplete(Vec::new()),
+                receivers: Vec::new(),
+            }
+            .at(&file, Some(range)),
+            "same source and semantic facts".into(),
+            "native_call_resolution_incomplete".into(),
+        )
+        .with_read_causes(
+            vec![Read::SemanticEvidenceUnavailable(
+                detail.repeat(5000).into(),
+            )],
+            &owner,
+        );
+        super::super::relations::map_call_relation_diagnostic("rust", diagnostic)
+    };
+    let first = producer("A");
+    let second = producer("B");
+    assert_eq!(
+        first.message, second.message,
+        "whole records exceed the same prose allowance"
+    );
+    assert!(first.message.contains("omitted_items=1"));
+    let mut third = producer("C");
+    third
+        .call_relation_facts
+        .as_mut()
+        .unwrap()
+        .incomplete_reads
+        .push(
+            brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationRead::new(
+                Read::SemanticEvidenceUnavailable("D".repeat(5000).into()),
+                &owner,
+            ),
+        );
+    third.message = third.call_relation_facts.as_ref().unwrap().message();
+    assert!(third.message.contains("omitted_items=2"));
+    assert_ne!(first.message, third.message);
+    let expected = [
+        first.call_relation_facts.as_ref().unwrap().incomplete_reads[0].clone(),
+        second
+            .call_relation_facts
+            .as_ref()
+            .unwrap()
+            .incomplete_reads[0]
+            .clone(),
+        third.call_relation_facts.as_ref().unwrap().incomplete_reads[0].clone(),
+        third.call_relation_facts.as_ref().unwrap().incomplete_reads[1].clone(),
+    ];
+    let equal_text_distinct = producer("A");
+    let replay = first.clone();
+    let replay_pair = third.clone();
+    let normalized = super::super::normalize_query_diagnostics(vec![
+        first,
+        second,
+        third,
+        replay,
+        replay_pair,
+        equal_text_distinct,
+    ]);
+    assert_eq!(normalized.len(), 1);
+    let retained = &normalized[0]
+        .call_relation_facts
+        .as_ref()
+        .unwrap()
+        .incomplete_reads;
+    assert_eq!(retained.len(), 5);
+    assert!(expected.iter().all(|read| retained.contains(read)));
+    assert_eq!(
+        retained
+            .iter()
+            .filter(|read| read.as_ref() == expected[0].as_ref())
+            .count(),
+        2,
+        "distinct equal-text observations must survive replay suppression"
+    );
+    let replayed = super::super::normalize_query_diagnostics(vec![normalized[0].clone(); 3]);
+    assert_eq!(
+        replayed[0]
+            .call_relation_facts
+            .as_ref()
+            .unwrap()
+            .incomplete_reads
+            .len(),
+        5
+    );
+    let serialized = serde_json::to_value(&normalized).unwrap();
+    let message = serialized[0]["message"].as_str().unwrap();
+    assert!(message.contains("total_items=5"), "{message}");
+    assert!(message.contains("omitted_items=5"), "{message}");
+    assert_eq!(
+        normalized[0].incompleteness,
+        Incompleteness::Operational(DiagnosticExecutionCause::Provider)
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#14199: certified call gaps panicked during query finalization as inherently operational"
+)]
+fn certified_call_gap_survives_query_finalization() {
+    use brokk_bifrost_analysis::analyzer::QueryReadIncomplete as Read;
+    use brokk_bifrost_analysis::analyzer::usages::call_relations::{
+        CallRelationCompletion, CallRelationDiagnostic, CallRelationDiagnosticPayload as Payload,
+    };
+
+    // Real issuers remain unaudited. Supply a certified producer at the native
+    // row boundary to exercise the query's full presentation/finalization path.
+    struct CertifiedGap;
+    impl QueryRowsFinalizer for CertifiedGap {
+        type Output = DetailedCodeQueryResult;
+        fn unexecuted(self, _: DetailedCodeQueryResult) -> Self::Output {
+            panic!("fixture must execute")
+        }
+        fn finish(
+            self,
+            mut rows: ExecutedQueryRows<'_>,
+            context: QueryFinalizationContext<'_, '_>,
+        ) -> Self::Output {
+            let diagnostic = CallRelationDiagnostic::analysis_failed(
+                Payload::RustSelectedIncomplete {
+                    completion: CallRelationCompletion::Incomplete(Vec::new()),
+                    receivers: Vec::new(),
+                }
+                .at(
+                    &ProjectFile::new(std::env::temp_dir(), "certified.rs"),
+                    Some(Range {
+                        start_byte: 0,
+                        end_byte: 1,
+                        start_line: 1,
+                        end_line: 1,
+                    }),
+                ),
+                "certified call gap".into(),
+                "native_call_resolution_incomplete".into(),
+            )
+            .with_read_causes(
+                vec![Read::SemanticEvidenceGap(
+                    "complete snapshot certificate".into(),
+                )],
+                &brokk_bifrost_core::retention_budget::RetentionBudget::new(1024 * 1024),
+            );
+            rows.diagnostics
+                .push(super::super::relations::map_call_relation_diagnostic(
+                    "rust", diagnostic,
+                ));
+            PresentQueryRows.finish(rows, context)
+        }
+    }
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("app.py", "def run(): pass\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_sexp("(language python (function))").unwrap();
+    let scope = AnalyzerQueryScope::new(workspace.analyzer());
+    let detailed = execute_query_rows_with_finalizer(
+        workspace.analyzer(),
+        scope.token(),
+        None,
+        Some(&workspace),
+        Some((&brokk_bifrost_flow::FlowWorkspaceState::new()).into()),
+        None,
+        0,
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+        None,
+        false,
+        UnionExecutionStrategy::Auto,
+        CODE_QUERY_SCHEDULER_WORKERS,
+        eager_structural_access_mode(),
+        OccurrenceDerivationOptions::IDENTITY_ONLY,
+        None,
+        None,
+        None,
+        CodeQueryExecutionScope::whole_workspace(),
+        None,
+        None,
+        EdgeTraversalCache::default(),
+        CertifiedGap,
+    );
+    assert_eq!(detailed.result.results.len(), 1);
+    assert_eq!(detailed.reuse, ReuseVerdict::Content);
+    assert_eq!(detailed.result.diagnostics.len(), 1);
+    let diagnostic = detailed.result.diagnostics.iter().next().unwrap();
+    assert_eq!(diagnostic.incompleteness(), Incompleteness::Content);
+    assert_eq!(diagnostic.incompleteness().execution_cause(), None);
+    assert!(matches!(
+        detailed.result.completion(),
+        CodeQueryCompletion::Incomplete { .. }
+    ));
+    let serialized = serde_json::to_value(&detailed.result).unwrap();
+    assert_eq!(serialized["diagnostics"][0]["incompleteness"], "content");
 }

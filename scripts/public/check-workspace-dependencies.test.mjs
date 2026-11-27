@@ -6,31 +6,31 @@ import { validateWorkspaceGraph } from "./check-workspace-dependencies.mjs";
 // Each extracted implementation adds one descriptor; its fixture package,
 // required edges, consumers and layer checks follow from this entry.
 const languageImplementations = [
-  { name: "brokk-bifrost-jvm-analysis", knowledge: "brokk-bifrost-jvm", extra: ["brokk-bifrost-semantic"], consumers: ["brokk-bifrost-tools", "brokk-bifrost-rql", "brokk-bifrost-semantic-packs"] },
-  { name: "brokk-bifrost-rust-analysis", knowledge: "brokk-bifrost-rust", extra: ["brokk-bifrost-semantic"], consumers: ["brokk-bifrost-tools", "brokk-bifrost-rql", "brokk-bifrost-semantic-packs", "brokk-bifrost-policy"] },
-  { name: "brokk-bifrost-go-analysis", knowledge: "brokk-bifrost-go", extra: ["brokk-bifrost-semantic"], consumers: ["brokk-bifrost-tools", "brokk-bifrost-rql", "brokk-bifrost-semantic-packs"] },
-  { name: "brokk-bifrost-cpp-analysis", knowledge: "brokk-bifrost-cpp", consumers: ["brokk-bifrost-tools", "brokk-bifrost-rql"] },
-  { name: "brokk-bifrost-js-ts-analysis", knowledge: "brokk-bifrost-js-ts", extra: ["brokk-bifrost-semantic"], consumers: ["brokk-bifrost-tools", "brokk-bifrost-rql", "brokk-bifrost-semantic-packs"] },
+  { name: "brokk-bifrost-jvm-analysis", knowledge: "brokk-bifrost-jvm", extra: ["brokk-bifrost-semantic"], consumers: ["brokk-bifrost-tools", "brokk-bifrost-semantic-packs"] },
+  { name: "brokk-bifrost-rust-analysis", knowledge: "brokk-bifrost-rust", extra: ["brokk-bifrost-semantic"], consumers: ["brokk-bifrost-tools", "brokk-bifrost-rql", "brokk-bifrost-semantic-packs"] },
+  { name: "brokk-bifrost-go-analysis", knowledge: "brokk-bifrost-go", extra: ["brokk-bifrost-semantic"], consumers: ["brokk-bifrost-tools", "brokk-bifrost-semantic-packs"] },
+  { name: "brokk-bifrost-cpp-analysis", knowledge: "brokk-bifrost-cpp", consumers: ["brokk-bifrost-tools"] },
+  { name: "brokk-bifrost-js-ts-analysis", knowledge: "brokk-bifrost-js-ts", extra: ["brokk-bifrost-semantic"], consumers: ["brokk-bifrost-tools", "brokk-bifrost-semantic-packs"] },
   {
     name: "brokk-bifrost-csharp-analysis",
     knowledge: "brokk-bifrost-csharp",
-    consumers: ["brokk-bifrost-tools", "brokk-bifrost-rql", "brokk-bifrost-semantic-packs"],
+    consumers: ["brokk-bifrost-tools", "brokk-bifrost-semantic-packs"],
   },
   {
     name: "brokk-bifrost-php-analysis",
     knowledge: "brokk-bifrost-php",
     extra: ["brokk-bifrost-semantic"],
-    consumers: ["brokk-bifrost-tools", "brokk-bifrost-rql", "brokk-bifrost-semantic-packs"],
+    consumers: ["brokk-bifrost-tools", "brokk-bifrost-semantic-packs"],
   },
   {
     name: "brokk-bifrost-python-analysis",
     knowledge: "brokk-bifrost-python",
-    consumers: ["brokk-bifrost-tools", "brokk-bifrost-rql", "brokk-bifrost-semantic-packs"],
+    consumers: ["brokk-bifrost-tools", "brokk-bifrost-semantic-packs"],
   },
   {
     name: "brokk-bifrost-ruby-analysis",
     knowledge: "brokk-bifrost-ruby",
-    consumers: ["brokk-bifrost-tools", "brokk-bifrost-rql", "brokk-bifrost-semantic-packs"],
+    consumers: ["brokk-bifrost-tools", "brokk-bifrost-semantic-packs"],
   },
 ];
 
@@ -42,6 +42,7 @@ function implementationDependencies(consumer) {
 
 const names = [
   "brokk-bifrost",
+  "brokk-bifrost-python-ext",
   "brokk-bifrost-core",
   "brokk-bifrost-cpp",
   "brokk-bifrost-csharp",
@@ -53,6 +54,7 @@ const names = [
   "brokk-bifrost-ruby",
   "brokk-bifrost-rust",
   "brokk-bifrost-semantic",
+  "brokk-bifrost-store-api",
   "brokk-bifrost-store",
   "brokk-bifrost-analysis",
   ...languageImplementations.map(({ name }) => name),
@@ -93,6 +95,7 @@ function metadata(overrides = {}) {
       dependency("brokk-bifrost-js-ts", "dev"),
       dependency("brokk-bifrost-jvm", "dev"),
     ],
+    "brokk-bifrost-python-ext": [{ ...dependency("brokk-bifrost", undefined, "*"), uses_default_features: false }],
     "brokk-bifrost-core": [],
     "brokk-bifrost-cpp": [dependency("brokk-bifrost-core")],
     "brokk-bifrost-csharp": [dependency("brokk-bifrost-core")],
@@ -115,10 +118,16 @@ function metadata(overrides = {}) {
       dependency("brokk-bifrost-ruby"),
       dependency("brokk-bifrost-rust"),
     ],
-    "brokk-bifrost-store": [dependency("brokk-bifrost-core")],
+    "brokk-bifrost-store-api": [
+      dependency("brokk-bifrost-core"),
+      dependency("brokk-bifrost-semantic"),
+      dependency("brokk-bifrost-core", "dev", "=0.8.12", ["test-support"]),
+    ],
+    "brokk-bifrost-store": [dependency("brokk-bifrost-core"), dependency("brokk-bifrost-store-api")],
     "brokk-bifrost-analysis": [
       dependency("brokk-bifrost-core"),
       dependency("brokk-bifrost-semantic"),
+      dependency("brokk-bifrost-store-api"),
       dependency("brokk-bifrost-store"),
       dependency("brokk-bifrost-cpp"),
       dependency("brokk-bifrost-csharp"),
@@ -152,6 +161,7 @@ function metadata(overrides = {}) {
       dependency("brokk-bifrost-flow"),
       dependency("brokk-bifrost-policy"),
       dependency("brokk-bifrost-rql"),
+      dependency("brokk-bifrost-tools"),
     ],
     "brokk-bifrost-mcp": [
       dependency("brokk-bifrost-core"),
@@ -182,7 +192,7 @@ function metadata(overrides = {}) {
   const packages = packageNames.map((name) => ({
     id: `path+file:///workspace/${name}#${name}@${versions[name] ?? "0.8.12"}`,
     name,
-    publish: name === "workspace-hack" ? [] : null,
+    publish: ["workspace-hack", "brokk-bifrost-python-ext"].includes(name) ? [] : null,
     version: versions[name] ?? "0.8.12",
     features: features[name] ?? {},
     dependencies: name === "workspace-hack" ? (dependencies[name] ?? []) : [
@@ -289,6 +299,7 @@ test("rejects a runtime dependency on a protocol host", () => {
           dependency("brokk-bifrost-flow"),
           dependency("brokk-bifrost-policy"),
           dependency("brokk-bifrost-rql"),
+          dependency("brokk-bifrost-tools"),
           dependency("brokk-bifrost-mcp"),
         ],
       },
@@ -307,6 +318,7 @@ test("rejects an analysis dependency on prebuilt semantic packs", () => {
           "brokk-bifrost-analysis": [
             dependency("brokk-bifrost-core"),
             dependency("brokk-bifrost-semantic"),
+            dependency("brokk-bifrost-store-api"),
             dependency("brokk-bifrost-store"),
             dependency("brokk-bifrost-cpp"),
             dependency("brokk-bifrost-csharp"),
@@ -434,6 +446,7 @@ test("rejects a missing required runtime dependency", () => {
       "brokk-bifrost-runtime must depend on workspace package brokk-bifrost-flow",
       "brokk-bifrost-runtime must depend on workspace package brokk-bifrost-policy",
       "brokk-bifrost-runtime must depend on workspace package brokk-bifrost-rql",
+      "brokk-bifrost-runtime must depend on workspace package brokk-bifrost-tools",
     ],
   );
 });
@@ -477,6 +490,7 @@ test("rejects a non-exact implementation dependency version", () => {
             dependency("brokk-bifrost-flow"),
             dependency("brokk-bifrost-policy"),
             dependency("brokk-bifrost-rql"),
+            dependency("brokk-bifrost-tools"),
           ],
         },
       }),
@@ -630,4 +644,35 @@ test("rejects the retired upstream LSP in the resolved registry closure", () => 
     name: "lsp-types",
   };
   assert.deepEqual(validateWorkspaceGraph(graph), []);
+});
+
+test("policy keeps language implementations in development dependencies only", () => {
+  const policy = metadata().packages.find((pkg) => pkg.name === "brokk-bifrost-policy");
+  assert.deepEqual(validateWorkspaceGraph(metadata({ dependencies: {
+    "brokk-bifrost-policy": [...policy.dependencies, dependency("brokk-bifrost-rust-analysis", "dev")],
+  } })), []);
+  assert.deepEqual(validateWorkspaceGraph(metadata({ dependencies: {
+    "brokk-bifrost-policy": [...policy.dependencies, dependency("brokk-bifrost-rust-analysis")],
+  } })), ["brokk-bifrost-policy must not depend on workspace package brokk-bifrost-rust-analysis"]);
+});
+
+test("RQL query execution keeps C++, Go, C#, JVM, Python, JS/TS, PHP and Ruby analysis in development dependencies only", () => {
+  const rql = metadata().packages.find((pkg) => pkg.name === "brokk-bifrost-rql");
+  for (const analysis of [
+    "brokk-bifrost-cpp-analysis",
+    "brokk-bifrost-go-analysis",
+    "brokk-bifrost-csharp-analysis",
+    "brokk-bifrost-jvm-analysis",
+    "brokk-bifrost-python-analysis",
+    "brokk-bifrost-js-ts-analysis",
+    "brokk-bifrost-php-analysis",
+    "brokk-bifrost-ruby-analysis",
+  ]) {
+    assert.deepEqual(validateWorkspaceGraph(metadata({ dependencies: {
+      "brokk-bifrost-rql": [...rql.dependencies, dependency(analysis, "dev")],
+    } })), []);
+    assert.deepEqual(validateWorkspaceGraph(metadata({ dependencies: {
+      "brokk-bifrost-rql": [...rql.dependencies, dependency(analysis)],
+    } })), [`brokk-bifrost-rql must not depend on workspace package ${analysis}`]);
+  }
 });

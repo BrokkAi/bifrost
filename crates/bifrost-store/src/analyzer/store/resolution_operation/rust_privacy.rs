@@ -42,9 +42,9 @@ pub struct RustSelectedDeclarationAuthorityFact {
     pub visibility: RustVisibility,
 }
 
-/// Attach the selected topology's crate and declaring-module coordinates to a
+/// Attach the selected summary's crate and declaring-module coordinates to a
 /// source-owned authority fact. The source identity and visibility remain
-/// exactly those returned by the canonical source-site bridge; topology only
+/// exactly those returned by the canonical source-site bridge; summary only
 /// supplies the lexical context needed to evaluate restricted visibility.
 #[doc(hidden)]
 pub fn rust_selected_declaration_authority(

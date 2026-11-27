@@ -2,14 +2,17 @@ use crate::analyzer::Language;
 #[cfg(test)]
 #[cfg(not(test))]
 use crate::analyzer::resolution::ResolutionLookupSemanticRecipe;
-use crate::analyzer::resolution::{ResolutionCompletion, ResolutionIncompleteReason, SemanticId};
+use brokk_bifrost_store_api::resolution::ResolutionCompletion;
+use brokk_bifrost_store_api::resolution::ResolutionIncompleteReason;
+use brokk_bifrost_store_api::resolution::SemanticId;
 
 use crate::analyzer::store::{
-    AnalyzerStore, PersistBatchTargets, WorkspaceConfigurationInput, WorkspaceFileRow, WorkspaceId,
+    AnalyzerStore, PersistBatchTargets, WorkspaceConfigurationInput, WorkspaceFileRow,
 };
 use crate::analyzer::store_support::rust_root_test_support::parsed_operation_state;
 use crate::analyzer::tree_sitter_analyzer::LanguageAdapter;
 use brokk_bifrost_core::analyzer::resolution_facts::FileResolutionFacts;
+use brokk_bifrost_store_api::snapshot::WorkspaceId;
 use git2::{ObjectType, Oid};
 
 use crate::analyzer::store::WorkspacePackageFileRow;
@@ -98,7 +101,7 @@ pub fn publish_shared_jvm_consumer<A: LanguageAdapter>(
     adapter: &A,
     configuration: &[WorkspaceConfigurationInput],
 ) -> (
-    crate::analyzer::store::WorkspaceSnapshotId,
+    brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
     FileResolutionFacts,
 ) {
     let generation = store

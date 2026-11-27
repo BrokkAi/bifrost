@@ -32,6 +32,7 @@ fn phase(event: &BuildProgressEvent) -> &'static str {
 
 #[test]
 fn measured_cold_refresh_matches_producers_and_warm_refresh_does_not_reparse() {
+    let _ignore_home = crate::common::ignore_home::IsolatedIgnoreHome::new();
     // Independent cache roots: observing the oracle must not warm the wire fixture.
     let oracle = fixture();
     let events = Arc::new(Mutex::new(Vec::<BuildProgressEvent>::new()));
@@ -298,6 +299,7 @@ fn measured_tasks_preserve_original_request_and_task_identity() {
 
 #[test]
 fn a_late_cancellation_of_a_not_ready_call_does_not_cancel_the_shared_build() {
+    let _ignore_home = crate::common::ignore_home::IsolatedIgnoreHome::new();
     let workspace = fixture();
     drop(
         SearchToolsService::new_manual_persisted_for_project(

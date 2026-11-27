@@ -59,7 +59,8 @@ pub struct RustDeclarationTypeIndex {
 
 /// Exact mounted declaration links, shared by annotation and macro readers.
 pub struct RustSourceDeclarationIndex {
-    declarations: HashMap<CodeUnit, Vec<SourceDeclarationId>>,
+    declarations:
+        HashMap<brokk_bifrost_core::analyzer::PhysicalDeclarationKey, Vec<SourceDeclarationId>>,
     units: HashMap<SourceDeclarationId, Vec<usize>>,
 }
 
@@ -78,7 +79,7 @@ impl RustSourceDeclarationIndex {
             }
             index
                 .declarations
-                .entry(unit.clone())
+                .entry(unit.physical_declaration_key())
                 .or_default()
                 .push(*declaration);
             index.units.entry(*declaration).or_default().push(position);
@@ -87,7 +88,9 @@ impl RustSourceDeclarationIndex {
     }
 
     pub fn declarations_for(&self, unit: &CodeUnit) -> &[SourceDeclarationId] {
-        self.declarations.get(unit).map_or(&[], Vec::as_slice)
+        self.declarations
+            .get(&unit.physical_declaration_key())
+            .map_or(&[], Vec::as_slice)
     }
 
     pub fn units_for<'a>(

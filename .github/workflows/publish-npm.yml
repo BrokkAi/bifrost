@@ -54,7 +54,8 @@ jobs:
   publish:
     name: publish exact qualified npm archives
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Covers three sequential 30-minute registry visibility waits plus uploads.
+    timeout-minutes: 120
     environment: npm-publish
     permissions:
       contents: read

@@ -17,12 +17,14 @@ use brokk_bifrost_core::analyzer::internal_memo_partitions;
 use brokk_bifrost_core::analyzer::memo_attribution::{
     CapturedMemoReads, ReplayingMemo, ReplayingMemoEntry,
 };
+use brokk_bifrost_core::analyzer::project::SelectedSourceMembership;
 use brokk_bifrost_core::analyzer::project_reads::{
     ErasedCapturedReads, OpaqueReadReceipt, ReadCapability,
 };
 use brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix;
+use brokk_bifrost_core::path_utils::workspace_relative_slash_path;
 use brokk_bifrost_core::retention_budget::{
     Accounted, BudgetRegion, BudgetedValue, RetainedBytes, RetentionBudget, SharedAllocation,
 };
@@ -38,7 +40,9 @@ use brokk_bifrost_core::analyzer::capabilities::{
 };
 use brokk_bifrost_core::analyzer::{CodeUnit, ProjectFile};
 
-use crate::graph_support::{RustCargoRouteError, RustFactSource};
+use crate::graph_support::{
+    RustCargoRouteError, RustFactSource, RustRoutedAnswer, source_membership_with_completion,
+};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 
 use crate::cache::{
@@ -65,16 +69,83 @@ use crate::usage::{
     Domain, ModuleKey, RustBindingSeeds, RustImportEdge, RustImportEdgeKind, RustImportExtent,
     RustMacroInvocationCandidate, RustMacroInvocationResolution, RustMacroInvocationRoute,
     RustMacroScopeEdge, RustMacroScopeKey, RustMacroScopeRanges, RustModuleAliasRoute,
-    RustOriginRoute, RustResolvedModuleRoute, RustRouteProvenance, RustSymbolIdentity,
-    RustSymbolNamespace, direct_import_scope_for_module_with_identity,
+    RustOriginRoute, RustReferenceNamespace, RustResolvedModuleRoute, RustRouteProvenance,
+    RustSymbolIdentity, RustSymbolNamespace, direct_import_scope_for_module_with_identity,
     edge_target_matches_exact_module_with, imported_identity_domain, module_route_for_identity,
     rust_mod_item_has_macro_use,
 };
 use crate::usage_queries::{RustImportBinding, RustUsageQueries};
-use brokk_bifrost_core::analyzer::rust_facts::RUST_OCCURRENCE_CODE;
+use brokk_bifrost_core::analyzer::rust_facts::{RUST_OCCURRENCE_CODE, RUST_OCCURRENCE_MACRO};
 
-/// One module's bindings are asked for by `(file, module)`.
-pub type RustModuleBindingKey = (ProjectFile, ModuleKey);
+fn is_include_macro_path(name: &str) -> bool {
+    name == "include" || name.ends_with("::include")
+}
+
+/// Textual-scope escape classification of one Rust macro declaration (#14196).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacroEscapeKind {
+    /// `#[macro_export]`, `#[cfg_attr(...)]`, non-inert/proc-macro attribute,
+    /// `#[proc_macro]`, Macro 2.0 `decl_macro`, or syntax unavailable: may be
+    /// visible cross-crate.
+    MayExportCrossCrate,
+    /// Non-`#[macro_export]` `macro_rules!` trapped inside an inline `mod` or
+    /// function/block/impl/trait in its declaring file with no escape path to
+    /// any other file. Provably unreachable from any `site_file != decl_file`
+    /// (even under `include!` or incomplete Cargo routes).
+    TrappedInDeclaringFile,
+    /// Non-`#[macro_export]` `macro_rules!` that can escape its declaring file
+    /// via textual `#[macro_use] mod` / child `mod` / `include!`, or same-crate
+    /// `use` re-export, but cannot cross a crate boundary (`rustc` E0364).
+    CrateLocal { may_reexport_via_use: bool },
+}
+
+impl MacroEscapeKind {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::MayExportCrossCrate, _) | (_, Self::MayExportCrossCrate) => {
+                Self::MayExportCrossCrate
+            }
+            (
+                Self::CrateLocal {
+                    may_reexport_via_use: left,
+                },
+                Self::CrateLocal {
+                    may_reexport_via_use: right,
+                },
+            ) => Self::CrateLocal {
+                may_reexport_via_use: left || right,
+            },
+            (local @ Self::CrateLocal { .. }, Self::TrappedInDeclaringFile)
+            | (Self::TrappedInDeclaringFile, local @ Self::CrateLocal { .. }) => local,
+            (Self::TrappedInDeclaringFile, Self::TrappedInDeclaringFile) => {
+                Self::TrappedInDeclaringFile
+            }
+        }
+    }
+}
+
+/// One file/module binding closure, optionally projected by exposed name and namespace.
+type RustModuleBindingKey = (ProjectFile, ModuleKey, Option<BindingName>);
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct BindingName {
+    name: String,
+    namespace: RustSymbolNamespace,
+}
+
+impl RetainedBytes for BindingName {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + crate::cache::string_bytes(&self.name)
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImportEdgeSelection {
+    All,
+    Named,
+    Namespace,
+    Glob,
+}
+
 type ModuleDeclarations = HashMap<String, Vec<ProjectFile>>;
 type OriginRouteMap = HashMap<String, Vec<RustOriginRoute>>;
 
@@ -290,7 +361,8 @@ type WalkEntry<K, T> = ReplayingMemoEntry<WalkValues<K, T>, OpaqueReadReceipt>;
 struct WalkValues<K, T> {
     values: Vec<(K, WalkState<T>)>,
     // The graph is charged once by the fill. Alias projections borrow that
-    // backing through Arcs; caller observations keep the charged fill alive.
+    // backing through Arcs; caller-held `Walked` values keep the charged fill
+    // alive until they drop, while walker observations record only status.
     graph: Option<Arc<CompletionGraph>>,
 }
 impl<K, T> std::ops::Deref for WalkValues<K, T> {
@@ -595,35 +667,29 @@ impl<T> WalkState<T> {
     }
 }
 
-trait CompletionOwner: Send + Sync {
+trait FillValue<T>: Send + Sync {
     fn completion_at(&self, index: usize) -> Option<&WalkCompletion>;
     fn closed_at(&self, index: usize) -> bool;
-}
-trait FillValue<T>: CompletionOwner {
     fn value_at(&self, index: usize) -> &T;
 }
-impl<K: Send + Sync, T: Send + Sync> CompletionOwner for WalkEntry<K, T> {
+impl<K: Send + Sync, T: Send + Sync> FillValue<T> for WalkEntry<K, T> {
     fn completion_at(&self, index: usize) -> Option<&WalkCompletion> {
         self.value()[index].1.completion()
     }
     fn closed_at(&self, index: usize) -> bool {
         self.value()[index].1.is_closed()
     }
-}
-impl<K: Send + Sync, T: Send + Sync> FillValue<T> for WalkEntry<K, T> {
     fn value_at(&self, index: usize) -> &T {
         self.value()[index].1.value()
     }
 }
-impl<T: Send + Sync> CompletionOwner for WalkState<T> {
+impl<T: Send + Sync> FillValue<T> for WalkState<T> {
     fn completion_at(&self, _: usize) -> Option<&WalkCompletion> {
         self.completion()
     }
     fn closed_at(&self, _: usize) -> bool {
         self.is_closed()
     }
-}
-impl<T: Send + Sync> FillValue<T> for WalkState<T> {
     fn value_at(&self, _: usize) -> &T {
         self.value()
     }
@@ -631,25 +697,69 @@ impl<T: Send + Sync> FillValue<T> for WalkState<T> {
 
 /// Aborted computations have no settled state and no region slot.
 struct UncapturedWalkValue<T>(T);
-impl<T: Send + Sync> CompletionOwner for UncapturedWalkValue<T> {
+impl<T: Send + Sync> FillValue<T> for UncapturedWalkValue<T> {
     fn completion_at(&self, _: usize) -> Option<&WalkCompletion> {
         None
     }
     fn closed_at(&self, _: usize) -> bool {
         false
     }
-}
-impl<T: Send + Sync> FillValue<T> for UncapturedWalkValue<T> {
     fn value_at(&self, _: usize) -> &T {
         &self.0
     }
 }
 
-/// An observation holds the charged fill, not an independently escaping
-/// receipt Arc. Eviction cannot release the charge before this holder drops.
-struct ObservedWalk {
-    owner: Arc<dyn CompletionOwner>,
-    index: usize,
+/// Monotone summary of typed completions observed by one `RustUsageWalks`.
+///
+/// Updated only from `LeafCompletion` and `Walked`'s immutable `WalkState`
+/// (`SettledClosed` or `SettledOpen` is fixed at construction; provisional
+/// cycle values have no completion and are never observed). Recording only
+/// this status lets `BudgetRegion` evict and reclaim observed open fills
+/// immediately instead of pinning their payloads for the walker's lifetime
+/// (#14196).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ObservedCompletion {
+    #[default]
+    Closed,
+    Open,
+    Aborted,
+}
+
+impl ObservedCompletion {
+    fn observe_open(self) -> Self {
+        match self {
+            Self::Closed => Self::Open,
+            Self::Open | Self::Aborted => self,
+        }
+    }
+
+    fn observe_aborted(self) -> Self {
+        Self::Aborted
+    }
+
+    fn observe_walk<T>(self, walked: &Walked<T>) -> Self {
+        if walked.completion().is_some_and(WalkCompletion::is_open) {
+            self.observe_open()
+        } else {
+            self
+        }
+    }
+
+    fn observe_leaf(self, completion: LeafCompletion) -> (Self, Vec<QueryReadIncomplete>) {
+        match completion {
+            LeafCompletion::Open(_) => (self.observe_open(), Vec::new()),
+            LeafCompletion::Aborted(reasons) => (self.observe_aborted(), reasons),
+            LeafCompletion::Closed => (self, Vec::new()),
+        }
+    }
+
+    fn is_closed(self) -> bool {
+        matches!(self, Self::Closed)
+    }
+
+    fn is_aborted(self) -> bool {
+        matches!(self, Self::Aborted)
+    }
 }
 
 /// A caller-held value. Retained fills remain charged through their last
@@ -974,6 +1084,25 @@ pub struct RustWalkCaches {
     route_resolutions: AtomicU64,
     route_memo_hits: AtomicU64,
     owner_roots: ReplayingWalkCache<ProjectFile, Vec<ProjectFile>>,
+    /// The transitive Cargo dependency closure of one target root, including
+    /// the root. Empty is unknown: a known closure always holds its own root.
+    dependency_closures: ReplayingWalkCache<ProjectFile, Vec<ProjectFile>>,
+    /// Whether any crate in a target root's dependency closure contains a
+    /// non-literal, qualified, or macro-nested `include!` (or could not be
+    /// proven free of one). `true` disables macro-root pruning for sites in
+    /// that target.
+    closure_dynamic_includes: ReplayingWalkCache<ProjectFile, bool>,
+    /// Whether any file in a site target root's crate (including literal
+    /// `include!` targets) has an unmodeled macro expansion boundary (an
+    /// item-level macro invocation, an expandable attribute/derive macro, or a
+    /// macro body/invocation containing a `mod` or `include` token), or could
+    /// not be proven free of one. `true` disables Tier 2 crate-local macro
+    /// pruning for that target.
+    site_crate_unmodeled_macro_expansions: ReplayingWalkCache<ProjectFile, bool>,
+    /// Textual-scope escape classification of one macro declaration.
+    macro_escape_kind: ReplayingWalkCache<CodeUnit, MacroEscapeKind>,
+    /// Files with an `include!` whose literal ends in one file name.
+    include_named: ReplayingWalkCache<String, Vec<ProjectFile>>,
     module_domains: ReplayingWalkCache<ModuleKey, Option<Vec<Domain>>>,
     alias_routes: ReplayingWalkCache<ModuleKey, Vec<RustModuleAliasRoute>>,
     forward_import_edges: ReplayingWalkCache<ProjectFile, Vec<RustImportEdge>>,
@@ -1006,6 +1135,31 @@ impl RustWalkCaches {
             owner_roots: ReplayingWalkCache::new(
                 budget,
                 "rust.walk.owner_roots",
+                weight_project_file_list,
+            ),
+            dependency_closures: ReplayingWalkCache::new(
+                budget,
+                "rust.walk.dependency_closures",
+                weight_project_file_list,
+            ),
+            closure_dynamic_includes: ReplayingWalkCache::new(
+                budget,
+                "rust.walk.closure_dynamic_includes",
+                |_, _| 0,
+            ),
+            site_crate_unmodeled_macro_expansions: ReplayingWalkCache::new(
+                budget,
+                "rust.walk.site_crate_unmodeled_macro_expansions",
+                |_, _| 0,
+            ),
+            macro_escape_kind: ReplayingWalkCache::new(
+                budget,
+                "rust.walk.macro_escape_kind",
+                |_, _| 0,
+            ),
+            include_named: ReplayingWalkCache::new(
+                budget,
+                "rust.walk.include_named",
                 weight_project_file_list,
             ),
             module_domains: ReplayingWalkCache::new(
@@ -1092,7 +1246,7 @@ impl RustWalkCaches {
 
     /// Each replaying walk cache's name and its count of reads answered from a
     /// kept fill, for the hit-path read parity test.
-    pub fn hit_counts(&self) -> [(&'static str, u64); 13] {
+    pub fn hit_counts(&self) -> [(&'static str, u64); 18] {
         macro_rules! hits {
             ($($cache:ident),*) => {
                 [$((self.$cache.name, self.$cache.hits.load(AtomicOrdering::Relaxed))),*]
@@ -1103,6 +1257,11 @@ impl RustWalkCaches {
             module_declarations,
             module_probes,
             owner_roots,
+            dependency_closures,
+            closure_dynamic_includes,
+            site_crate_unmodeled_macro_expansions,
+            macro_escape_kind,
+            include_named,
             module_domains,
             alias_routes,
             forward_import_edges,
@@ -1161,10 +1320,12 @@ pub struct RustUsageWalks<'a> {
     /// the proof for the syntax reads its walks make (issue #2414 step 3).
     token: QueryToken<'a>,
     queries: RustUsageQueries<'a>,
-    /// Typed open/aborted route reads observed by this request. Closed reads
-    /// need no retained observer entry. This derives negative-proof coverage,
-    /// not cache admission; each memo value carries its own completion.
-    observed: RefCell<HashMap<Option<[u8; 32]>, Option<ObservedWalk>>>,
+    /// Monotone status of typed open/aborted route reads observed by this
+    /// request. Closed reads leave the state unchanged, and observed open
+    /// fills are not retained. This derives negative-proof coverage and abort
+    /// suppression, not cache admission; each memo value carries its own
+    /// completion.
+    observed: Cell<ObservedCompletion>,
     /// Request-local suppression of failed file-route demands. Each later
     /// consumer replays the original failure into its own completion owner.
     /// These causes never enter the generation cache.
@@ -1191,6 +1352,7 @@ pub struct RustUsageWalks<'a> {
     binding_walk: RefCell<CycleWalk<RustModuleBindingKey, Arc<Vec<RustModuleBinding>>>>,
     /// How many times a fixed-point body ran, for the #1809 regression pin.
     computations: Cell<usize>,
+    target_binding_visits: Cell<usize>,
 }
 
 /// The state of one memoized fixed-point walk over a graph that can contain
@@ -1596,7 +1758,7 @@ impl<'a> RustUsageWalks<'a> {
             analyzer,
             token,
             queries: RustUsageQueries::new(analyzer),
-            observed: RefCell::new(HashMap::default()),
+            observed: Cell::new(ObservedCompletion::default()),
             failed_routes: RefCell::new(HashMap::default()),
             dependencies: RefCell::new(Vec::new()),
             files,
@@ -1606,6 +1768,7 @@ impl<'a> RustUsageWalks<'a> {
             alias_walk: RefCell::new(CycleWalk::default()),
             binding_walk: RefCell::new(CycleWalk::default()),
             computations: Cell::new(0),
+            target_binding_visits: Cell::new(0),
         })
     }
 
@@ -1623,42 +1786,41 @@ impl<'a> RustUsageWalks<'a> {
     }
 
     fn observe(&self, completion: LeafCompletion) -> Vec<QueryReadIncomplete> {
-        match completion {
-            LeafCompletion::Open(completion) => {
-                let digest = completion.digest();
-                self.observed
-                    .borrow_mut()
-                    .entry(Some(digest))
-                    .or_insert_with(|| {
-                        Some(ObservedWalk {
-                            owner: Arc::new(WalkState::settled((), completion)),
-                            index: 0,
-                        })
-                    });
-            }
-            LeafCompletion::Aborted(reasons) => {
-                self.observed.borrow_mut().insert(None, None);
-                return reasons;
-            }
-            LeafCompletion::Closed => {}
-        }
-        Vec::new()
+        let (next, reasons) = self.observed.get().observe_leaf(completion);
+        self.observed.set(next);
+        reasons
     }
 
-    fn observe_walk<T: 'static>(&self, walked: &Walked<T>) {
-        if let Some(completion) = walked.completion()
-            && completion.is_open()
-        {
-            let digest = completion.digest();
-            self.observed
-                .borrow_mut()
-                .entry(Some(digest))
-                .or_insert_with(|| {
-                    Some(ObservedWalk {
-                        owner: walked.fill.clone(),
-                        index: walked.index,
-                    })
-                });
+    fn observe_walk<T>(&self, walked: &Walked<T>) {
+        self.observed.set(self.observed.get().observe_walk(walked));
+    }
+
+    fn route_read_with_leaf_status<T>(
+        &self,
+        read: impl FnOnce() -> Result<T, RustCargoRouteError>,
+    ) -> Result<(T, bool), (RustCargoRouteError, Vec<QueryReadIncomplete>)> {
+        let mut read = Some(read);
+        let mut result = None;
+        let completion = self.analyzer.capture_leaf_completion(&mut || {
+            result = Some(read.take().expect("one route read")());
+        });
+        let result = result.expect("the completion capture ran its builder");
+        let leaf_closed = matches!(completion, LeafCompletion::Closed);
+        let mut reasons = self.observe(completion);
+        match result {
+            Ok(value) => Ok((value, leaf_closed)),
+            Err(error) => {
+                debug_assert!(
+                    !reasons.is_empty(),
+                    "a failed route read records its typed cause"
+                );
+                if reasons.is_empty() {
+                    reasons.push(missing_route_failure_cause());
+                    self.analyzer.replay_route_failure(&reasons);
+                    self.observed.set(self.observed.get().observe_aborted());
+                }
+                Err((error, reasons))
+            }
         }
     }
 
@@ -1666,25 +1828,8 @@ impl<'a> RustUsageWalks<'a> {
         &self,
         read: impl FnOnce() -> Result<T, RustCargoRouteError>,
     ) -> Result<T, (RustCargoRouteError, Vec<QueryReadIncomplete>)> {
-        let mut read = Some(read);
-        let mut result = None;
-        let completion = self.analyzer.capture_leaf_completion(&mut || {
-            result = Some(read.take().expect("one route read")());
-        });
-        let result = result.expect("the completion capture ran its builder");
-        let mut reasons = self.observe(completion);
-        result.map_err(|error| {
-            debug_assert!(
-                !reasons.is_empty(),
-                "a failed route read records its typed cause"
-            );
-            if reasons.is_empty() {
-                reasons.push(missing_route_failure_cause());
-                self.analyzer.replay_route_failure(&reasons);
-                self.observed.borrow_mut().insert(None, None);
-            }
-            (error, reasons)
-        })
+        self.route_read_with_leaf_status(read)
+            .map(|(value, _)| value)
     }
 
     pub fn package_files(&self) -> &RustPackageFileIndex<'a> {
@@ -1700,11 +1845,21 @@ impl<'a> RustUsageWalks<'a> {
         self.keep_going.is_some_and(|keep_going| !keep_going())
     }
 
+    /// Whether this demand has observed only closed route reads.
+    pub fn has_closed_reads(&self) -> bool {
+        self.observed.get().is_closed()
+    }
+
     /// How many times a cycle-closing recursion body ran on this walker. The
     /// #1809 regression pin: on a cyclic module graph this used to grow
     /// exponentially in the number of modules.
     pub fn recursion_computations(&self) -> usize {
         self.computations.get()
+    }
+
+    /// Number of binding records considered by import target expansion.
+    pub fn import_target_binding_visits(&self) -> usize {
+        self.target_binding_visits.get()
     }
 
     pub fn queries(&self) -> &RustUsageQueries<'a> {
@@ -1764,11 +1919,7 @@ impl<'a> RustUsageWalks<'a> {
     /// Coverage is derived from the typed route products this walker observed.
     /// A hit observes its own completion before returning its value.
     pub fn routes_are_complete(&self) -> bool {
-        self.observed.borrow().values().all(|observation| {
-            observation
-                .as_ref()
-                .is_some_and(|observed| observed.owner.closed_at(observed.index))
-        })
+        self.observed.get().is_closed()
     }
 
     pub(crate) fn walk_caches(&self) -> &RustWalkCaches {
@@ -1830,7 +1981,7 @@ impl<'a> RustUsageWalks<'a> {
                     WalkFill::Settled(value) if !pending.is_empty() => WalkFill::Provisional(value),
                     other => other,
                 };
-                let completion = if self.observed.borrow().contains_key(&None) {
+                let completion = if self.observed.get().is_aborted() {
                     None
                 } else {
                     completion
@@ -1880,6 +2031,15 @@ impl<'a> RustUsageWalks<'a> {
         routes.uses_rust_2015_edition(file) || !routes.is_complete()
     }
 
+    /// Whether `file`'s Cargo route answer is complete, `file` belongs to at
+    /// least one Cargo target, and every target holding `file` uses Rust 2018
+    /// or later. Detached, incomplete, mixed-edition, or 2015 files return
+    /// `false` so callers fail closed to the general path resolver.
+    pub fn file_is_provably_2018_plus_edition(&self, file: &ProjectFile) -> bool {
+        self.file_routes(file)
+            .file_is_provably_2018_plus_edition(file)
+    }
+
     /// The target relation of two files. `Disjoint` needs both answers
     /// complete.
     pub fn target_relation(
@@ -1915,15 +2075,33 @@ impl<'a> RustUsageWalks<'a> {
         ) != Some(false)
     }
 
-    /// The files that can name something in the target roots of `file`. A
-    /// partial list may omit files.
-    pub fn files_that_can_reference_target_of(&self, file: &ProjectFile) -> Vec<ProjectFile> {
-        self.route_read(|| {
+    /// The files that can name something in the target roots of `file`, with
+    /// completeness of the returned domain. An incomplete answer may omit
+    /// files and records its typed cause on the query scope.
+    pub fn files_that_can_reference_target_of(
+        &self,
+        file: &ProjectFile,
+    ) -> RustRoutedAnswer<Vec<ProjectFile>> {
+        match self.route_read_with_leaf_status(|| {
             self.analyzer
                 .files_that_can_reference_target_of(file, self.keep_going)
-        })
-        .map(|answer| answer.value)
-        .unwrap_or_default()
+        }) {
+            Ok((answer, leaf_closed)) => {
+                if !answer.complete && leaf_closed {
+                    let fallback = vec![QueryReadIncomplete::SemanticEvidenceGap(
+                        format!(
+                            "Rust route reachability is incomplete for {:?}",
+                            workspace_relative_slash_path(file.rel_path())
+                        )
+                        .into_boxed_str(),
+                    )];
+                    self.analyzer.replay_route_failure(&fallback);
+                    self.observed.set(self.observed.get().observe_aborted());
+                }
+                answer
+            }
+            Err(_) => RustRoutedAnswer::incomplete(Vec::new()),
+        }
     }
 
     /// Whether one of the file's units declares a dependency under this name
@@ -2011,15 +2189,21 @@ impl<'a> RustUsageWalks<'a> {
     /// it on the query scope (which rejects the enclosing result) unless the
     /// request was cancelled, which the walk's own polling reports.
     pub fn is_analyzed(&self, file: &ProjectFile) -> bool {
-        // Path inversions also produce speculative filenames. An incomplete
-        // package listing cannot promote those guesses into selected sources:
-        // only selected files may reach declaration-fact readers. Within the
-        // selection, missing route evidence still leaves membership unknown.
-        if !self.analyzer.is_selected_source(file) {
-            return false;
+        self.analyzed_candidate(file).value
+    }
+
+    fn analyzed_candidate(&self, file: &ProjectFile) -> RustRoutedAnswer<bool> {
+        match source_membership_with_completion(self.analyzer, file) {
+            SelectedSourceMembership::Selected(_) => self
+                .route_read(|| self.files.contains(file))
+                .map(|answer| RustRoutedAnswer {
+                    value: answer.value || !answer.complete,
+                    complete: answer.complete,
+                })
+                .unwrap_or_else(|_| RustRoutedAnswer::incomplete(true)),
+            SelectedSourceMembership::Absent => RustRoutedAnswer::complete(false),
+            SelectedSourceMembership::Unavailable => RustRoutedAnswer::incomplete(false),
         }
-        self.route_read(|| self.files.contains(file))
-            .map_or(true, |answer| answer.value || !answer.complete)
     }
 
     // ---------------------------------------------------------------- layer 1
@@ -2504,6 +2688,54 @@ impl<'a> RustUsageWalks<'a> {
         Ok(routes)
     }
 
+    /// Whether `first` belongs to `file`'s Rust 2018+ extern prelude: a
+    /// standard-library extern crate, a declared available Cargo dependency, or
+    /// a crate root reachable from `file` (which already scopes a package's own
+    /// library name to non-library targets).
+    fn is_in_extern_prelude(&self, file: &ProjectFile, first: &str) -> bool {
+        matches!(first, "std" | "core" | "alloc" | "proc_macro" | "test")
+            || self.has_available_declared_dependency(file, first) == Some(true)
+            || self.resolve_crate_root_file(file, first).is_some()
+    }
+
+    /// Whether any crate root owning `file` declares `extern crate X as <first>;`
+    /// (binding `<first>` at crate root to a different crate or `self`), or
+    /// whether crate-root bindings cannot be read (failing closed to `true`).
+    fn crate_root_has_extern_crate_alias_for(
+        &self,
+        file: &ProjectFile,
+        first: &str,
+    ) -> Result<bool, RustCargoRouteError> {
+        let roots = self.file_routes(file).target_roots(file);
+        if roots.is_empty() {
+            return Ok(true);
+        }
+        for root in &roots {
+            if !self.is_analyzed(root) || self.queries.facts_of(root)?.is_none() {
+                return Ok(true);
+            }
+            let root_package = &self.queries.path_identity_of(root).package;
+            let root_module = self.queries.module_key_of(root, root_package);
+            let bindings = self.queries.import_bindings_of(root)?;
+            let shadowed = bindings.iter().any(|binding| {
+                binding.is_extern_crate
+                    && !binding.extent.is_local_only()
+                    && binding.importer_module == root_module
+                    && binding.local_name.named().is_some_and(|local| {
+                        crate::imports::rust_binding_name_matches(local, first)
+                    })
+                    && !matches!(
+                        binding.path.as_slice(),
+                        [original] if crate::imports::rust_binding_name_matches(original, first)
+                    )
+            });
+            if shadowed {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// `RustModuleAliasRoutes::resolve_segments`: alias-aware module resolution.
     ///
     /// The longest alias prefix wins, and it is chosen WITHOUT domain
@@ -2524,15 +2756,32 @@ impl<'a> RustUsageWalks<'a> {
         // module with the same name as an ancestor alias owns that path in
         // Rust's module namespace, so the ancestor walk below must not reach
         // past it. Cargo paths keep their routed provenance.
-        if !segments.is_empty()
-            && !matches!(
-                segments.first().map(String::as_str),
-                Some("crate" | "self" | "super")
-            )
+        if let Some(first) = segments
+            .first()
+            .map(String::as_str)
+            .filter(|first| !matches!(*first, "crate" | "self" | "super"))
         {
             let direct = self.resolve_segments_plain(importing_file, importing_module, segments)?;
             if !direct.is_empty() {
                 return Ok(direct);
+            }
+            // In Rust 2018+, bare paths starting with an extern prelude crate
+            // resolve directly to the extern prelude unless shadowed in the
+            // importing module or by a crate-root `extern crate X as <first>`
+            // alias. Skip the ancestor `owner_candidates` loop so external
+            // paths stay O(1) per `(module, crate)` instead of synthesizing
+            // `ancestor::extern_crate::...` alias keys (#14196).
+            if self.file_is_provably_2018_plus_edition(importing_file)
+                && self.is_in_extern_prelude(importing_file, first)
+                && !self.crate_root_has_extern_crate_alias_for(importing_file, first)?
+            {
+                let importing_key = self.queries.module_key_of(importing_file, importing_module);
+                let local_child = importing_key.with_suffix(std::slice::from_ref(&segments[0]));
+                if self.module_package_is_provably_empty(&local_child.package())
+                    && self.alias_routes_at(&local_child)?.is_empty()
+                {
+                    return self.resolve_external_facade_segments(importing_file, segments);
+                }
             }
         }
         let crate_package = &self
@@ -2660,7 +2909,9 @@ impl<'a> RustUsageWalks<'a> {
         let mut module_files = vec![root_file];
         let mut module_routes = Vec::new();
         for segment in segments[1..].iter().filter(|segment| !segment.is_empty()) {
-            let exports = self.export_targets_from_files(self.analyzer, &module_files, segment)?;
+            let exports = self
+                .export_targets_from_files(self.analyzer, &module_files, segment)?
+                .ok_or(RustCargoRouteError::Cancelled)?;
             let mut next_files = Vec::new();
             let mut next_routes = Vec::new();
             for (target_file, target_name) in exports {
@@ -2719,86 +2970,26 @@ impl<'a> RustUsageWalks<'a> {
     }
 
     // -------------------------------------------------------------- layer 1b
-    // Physical ownership. The v1 build was a downward breadth-first walk from
-    // every crate root along `mod name;` edges, materialising a root set for
-    // every file in the workspace. Asking one file's question is an upward walk
-    // instead, bounded by module nesting depth.
-
-    /// The files `declaring_file` hands the module `declared` to.
-    fn module_child_files(
-        &self,
-        declaring_file: &ProjectFile,
-        declared: &ModuleKey,
-    ) -> Vec<ProjectFile> {
-        let mut children: Vec<ProjectFile> = self
-            .files_for_module(declared)
-            .iter()
-            .filter(|file| {
-                *file != declaring_file && self.physical_root_of(file).as_ref() == Some(declared)
-            })
-            .cloned()
-            .collect();
-        if let Some(physical_root) = self.physical_root_of(declaring_file)
-            && let Some(relative) = declared
-                .components
-                .strip_prefix(physical_root.components.as_slice())
-        {
-            children.extend(
-                self.probed_module_files_from_segments(declaring_file, relative)
-                    .iter()
-                    .filter(|file| *file != declaring_file && self.is_analyzed(file))
-                    .cloned(),
-            );
+    /// Possible declaring files, from the indexed parent module and the
+    /// physical path. Check their source availability for coverage. A candidate
+    /// does not witness any owner root.
+    fn parent_candidates_of(&self, file: &ProjectFile) -> RustRoutedAnswer<Vec<ProjectFile>> {
+        let identity = self.queries.path_identity_of(file);
+        let module = self.queries.module_key_of(file, &identity.package);
+        let mut candidates = path_parent_candidates(file);
+        let mut complete = true;
+        if let Some(parent) = module.parent() {
+            let indexed = self.files_for_module(&parent);
+            complete = indexed.is_closed();
+            candidates.extend(indexed.iter().cloned());
         }
-        children.sort();
-        children.dedup();
-        children
-    }
-
-    /// Every file `file` hands one of its `mod name;` declarations to.
-    fn child_files_of(&self, file: &ProjectFile) -> Result<Vec<ProjectFile>, RustCargoRouteError> {
-        let facts = self.queries.declaration_facts_of(file)?;
-        let mut children = Vec::new();
-        for (declaration, identity) in &facts.identities {
-            if identity.namespace != RustSymbolNamespace::Module
-                || !crate::graph_support::is_external_module_declaration(
-                    self.analyzer,
-                    declaration,
-                )?
-            {
-                continue;
-            }
-            let declared = identity
-                .module
-                .with_suffix(std::slice::from_ref(&identity.name));
-            children.extend(self.module_child_files(&identity.file, &declared));
-        }
-        children.sort();
-        children.dedup();
-        Ok(children)
-    }
-
-    /// A superset of the files that can declare `file` as one of their modules.
-    ///
-    /// Two sources, matching the two halves of the v1 child computation. The
-    /// module half is one indexed lookup: a file backed by module M is handed
-    /// out by a file backing M's parent. The path half has no index -- v1
-    /// derived those children from the declaring file's own path -- so it is
-    /// inverted here by walking `file`'s path back up, which yields at most
-    /// four candidate declaring files per directory level. Every candidate is
-    /// then verified against its real child set, so a superset is safe.
-    fn parent_candidates_of(&self, file: &ProjectFile) -> Vec<ProjectFile> {
-        let mut candidates: Vec<ProjectFile> = Vec::new();
-        if let Some(root) = self.physical_root_of(file)
-            && let Some(parent) = root.parent()
-        {
-            candidates.extend(self.files_for_module(&parent).iter().cloned());
-        }
-        candidates.extend(path_parent_candidates(file));
-        candidates.retain(|candidate| candidate != file && self.is_analyzed(candidate));
+        candidates.retain(|candidate| candidate != file);
         candidates.sort();
         candidates.dedup();
-        candidates
+        RustRoutedAnswer {
+            value: candidates,
+            complete,
+        }
     }
 
     /// The crate roots that own `file`, through any chain of `mod name;` edges.
@@ -2810,23 +3001,45 @@ impl<'a> RustUsageWalks<'a> {
             |c| &c.owner_roots,
             file,
             || {
+                let admission = self.analyzed_candidate(file);
+                let mut ownership_open = !admission.complete;
                 let mut roots = Vec::new();
-                let mut visited = HashSet::default();
-                let mut pending = vec![file.clone()];
-                while let Some(current) = pending.pop() {
-                    if self.cancelled() {
-                        break;
+                if admission.value {
+                    let routes = self.file_routes(file);
+                    let (mut witnessed, complete) = routes.owner_roots(file);
+                    ownership_open |= !complete;
+                    let identity = self.queries.path_identity_of(file);
+                    if complete && identity.package == identity.crate_root_package {
+                        roots.push(file.clone());
                     }
-                    if !visited.insert(current.clone()) {
-                        continue;
-                    }
-                    if self.is_actual_crate_root(&current) {
-                        roots.push(current.clone());
-                    }
-                    for parent in self.parent_candidates_of(&current) {
-                        if self.child_files_of(&parent)?.contains(&current) {
-                            pending.push(parent);
+                    let (detached, detached_complete) = routes.detached_owners();
+                    ownership_open |= !detached_complete;
+                    for (root, active) in detached {
+                        let identity = self.queries.path_identity_of(root);
+                        if *active && identity.package == identity.crate_root_package {
+                            witnessed.push(root.clone());
+                        } else {
+                            ownership_open = true;
                         }
+                    }
+                    for root in witnessed {
+                        if matches!(
+                            source_membership_with_completion(self.analyzer, &root),
+                            SelectedSourceMembership::Selected(_)
+                        ) {
+                            roots.push(root);
+                        } else {
+                            ownership_open = true;
+                        }
+                    }
+
+                    let parents = self.parent_candidates_of(file);
+                    ownership_open |= !parents.complete;
+                    for parent in parents.value {
+                        if self.cancelled() {
+                            return Err(RustCargoRouteError::Cancelled);
+                        }
+                        ownership_open |= !self.analyzed_candidate(&parent).complete;
                     }
                 }
                 if self.cancelled() {
@@ -2834,24 +3047,579 @@ impl<'a> RustUsageWalks<'a> {
                 }
                 roots.sort();
                 roots.dedup();
+                // A found root does not close ownership: another target that
+                // owns this module may sit outside the selection.
+                if ownership_open {
+                    self.analyzer
+                        .replay_route_failure(&[QueryReadIncomplete::SemanticEvidenceGap(
+                        format!(
+                            "Rust module ownership is incomplete in the selected sources for {:?}",
+                            workspace_relative_slash_path(file.rel_path())
+                        )
+                        .into_boxed_str(),
+                    )]);
+                }
                 Ok(WalkFill::settled(roots))
             },
         )
     }
 
-    /// The crate a file belongs to when no analyzed file roots that crate. The
-    /// v1 index precomputed this for every file; it reduces to one indexed
-    /// package lookup, because an actual crate root is by definition a file
-    /// whose package IS its crate root.
-    pub fn inferred_crate_of(&self, file: &ProjectFile) -> Option<String> {
-        let root = self.physical_root_of(file)?;
-        (!self.crate_is_rooted(&root.crate_root)).then_some(root.crate_root)
+    /// The transitive Cargo dependency closure of target root `root`, including
+    /// `root`, under the dependency classes each target kind may use. Empty is
+    /// unknown: one step of the walk had a partial or unrouted answer.
+    fn dependency_closure_of_root(
+        &self,
+        root: &ProjectFile,
+    ) -> Result<Walked<Vec<ProjectFile>>, RustCargoRouteError> {
+        self.cached_walk(
+            |c| &c.dependency_closures,
+            root,
+            || {
+                let mut closure = HashSet::default();
+                let mut pending = vec![root.clone()];
+                while let Some(current) = pending.pop() {
+                    if self.cancelled() {
+                        return Err(RustCargoRouteError::Cancelled);
+                    }
+                    if !closure.insert(current.clone()) {
+                        continue;
+                    }
+                    let Some(visible) = self.file_routes(&current).roots_visible_from(&current)
+                    else {
+                        return Ok(WalkFill::settled(Vec::new()));
+                    };
+                    pending.extend(visible.into_iter().filter(|root| !closure.contains(root)));
+                }
+                let mut closure = closure.into_iter().collect::<Vec<_>>();
+                closure.sort();
+                Ok(WalkFill::settled(closure))
+            },
+        )
     }
 
-    fn crate_is_rooted(&self, crate_root: &str) -> bool {
-        self.files_in_module_package(crate_root)
+    /// Whether any crate in `root`'s transitive Cargo dependency closure
+    /// contains a non-literal, qualified, or macro-nested `include!`, or
+    /// could not be proven free of one. Uses existing persisted macro-input,
+    /// literal-include, and identifier-occurrence facts without adding new
+    /// persisted fact rows.
+    fn closure_has_dynamic_include(
+        &self,
+        root: &ProjectFile,
+    ) -> Result<Walked<bool>, RustCargoRouteError> {
+        self.cached_walk(
+            |c| &c.closure_dynamic_includes,
+            root,
+            || {
+                let closure = self.dependency_closure_of_root(root)?;
+                if !closure.is_closed() || closure.is_empty() {
+                    return Ok(WalkFill::settled(true));
+                }
+                let snapshot = self.analyzer.live_blobs();
+                let mut include_candidates: HashMap<ProjectFile, u32> = HashMap::default();
+                for (oid, mask) in self.analyzer.rust_identifier_occurrence_blobs("include")? {
+                    if self.cancelled() {
+                        return Err(RustCargoRouteError::Cancelled);
+                    }
+                    if mask & (RUST_OCCURRENCE_CODE | RUST_OCCURRENCE_MACRO) == 0 {
+                        continue;
+                    }
+                    for file in snapshot.paths_for_oid(oid) {
+                        *include_candidates.entry(file).or_default() |= mask;
+                    }
+                }
+                if include_candidates.is_empty() {
+                    return Ok(WalkFill::settled(false));
+                }
+                let mut by_file_name: HashMap<String, Vec<ProjectFile>> = HashMap::default();
+                for file in include_candidates.keys() {
+                    if let Some(name) = file.rel_path().file_name().and_then(|n| n.to_str()) {
+                        by_file_name
+                            .entry(name.to_owned())
+                            .or_default()
+                            .push(file.clone());
+                    }
+                }
+                let mut pending = Vec::new();
+                let mut visited = HashSet::default();
+                for crate_root in closure.iter() {
+                    if self.cancelled() {
+                        return Err(RustCargoRouteError::Cancelled);
+                    }
+                    let Some(crate_files) = self
+                        .file_routes(crate_root)
+                        .files_in_target_root(crate_root)
+                    else {
+                        return Ok(WalkFill::settled(true));
+                    };
+                    for file in crate_files {
+                        if include_candidates.contains_key(&file) && visited.insert(file.clone()) {
+                            pending.push(file);
+                        }
+                    }
+                }
+                while let Some(file) = pending.pop() {
+                    if self.cancelled() {
+                        return Err(RustCargoRouteError::Cancelled);
+                    }
+                    let mask = include_candidates[&file];
+                    let (unmodeled, literal_names) =
+                        self.file_has_unmodeled_include(&file, mask)?;
+                    if unmodeled {
+                        return Ok(WalkFill::settled(true));
+                    }
+                    for name in literal_names {
+                        if let Some(targets) = by_file_name.get(&name) {
+                            for target in targets {
+                                if visited.insert(target.clone()) {
+                                    pending.push(target.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(WalkFill::settled(false))
+            },
+        )
+    }
+
+    fn file_has_unmodeled_include(
+        &self,
+        file: &ProjectFile,
+        mask: u32,
+    ) -> Result<(bool, Vec<String>), RustCargoRouteError> {
+        // Any `include` token inside a macro token tree (including `cfg_if!`,
+        // `macro_rules!` bodies, or metavariable forwarding like `load!(include)`)
+        // cannot be proven free of a dynamic `include!`.
+        if mask & RUST_OCCURRENCE_MACRO != 0 {
+            return Ok((true, Vec::new()));
+        }
+        let Some(usage) = self.queries().facts_of(file)? else {
+            return Ok((true, Vec::new()));
+        };
+        // Rebinding `include` under another local name (e.g. `use core::include as load`)
+        // lets this file or another file in the closure invoke it under that alias.
+        if usage.import_targets.iter().any(|import| {
+            import.imported_name.as_deref() == Some("include")
+                && import
+                    .bound_name
+                    .as_deref()
+                    .is_some_and(|bound| bound != "include")
+        }) {
+            return Ok((true, Vec::new()));
+        }
+        let hierarchy = self
+            .analyzer
+            .canonical_rust_hierarchy_source_facts(file, &|| !self.cancelled())?;
+        let literal_include_ids: HashSet<_> = usage
+            .include_edges
             .iter()
-            .any(|file| self.is_actual_crate_root(file))
+            .filter_map(|edge| edge.invocation_occurrence_id)
+            .collect();
+        for input in &hierarchy.items.macro_inputs {
+            let is_unmodeled_primary = match input.macro_name.as_deref() {
+                None => true,
+                Some(name) => {
+                    is_include_macro_path(name) && !literal_include_ids.contains(&input.invocation)
+                }
+            };
+            if is_unmodeled_primary {
+                return Ok((true, Vec::new()));
+            }
+        }
+        let literal_names = usage
+            .include_edges
+            .iter()
+            .map(|edge| edge.file_name.clone())
+            .collect();
+        Ok((false, literal_names))
+    }
+
+    /// Whether any file in `root`'s crate (including files spliced into it by
+    /// literal `include!`) has an unmodeled macro expansion boundary (an
+    /// item-level macro invocation other than a tracked literal `include!`, an
+    /// expandable procedural attribute or non-builtin derive macro, or a macro
+    /// definition/invocation containing a `mod` or `include` token), or could
+    /// not be proven free of one. Such expansions can emit
+    /// `#[path = "..."] #[macro_use] mod` without lowering Cargo route
+    /// completeness, so Tier 2 must fail closed.
+    fn site_crate_has_unmodeled_macro_expansion(
+        &self,
+        root: &ProjectFile,
+    ) -> Result<Walked<bool>, RustCargoRouteError> {
+        self.cached_walk(
+            |c| &c.site_crate_unmodeled_macro_expansions,
+            root,
+            || {
+                let Some(crate_files) = self.file_routes(root).files_in_target_root(root) else {
+                    return Ok(WalkFill::settled(true));
+                };
+                let mut pending = Vec::new();
+                let mut visited = HashSet::default();
+                for file in crate_files {
+                    if visited.insert(file.clone()) {
+                        pending.push(file);
+                    }
+                }
+                while let Some(file) = pending.pop() {
+                    if self.cancelled() {
+                        return Err(RustCargoRouteError::Cancelled);
+                    }
+                    let Some(usage) = self.queries().facts_of(&file)? else {
+                        return Ok(WalkFill::settled(true));
+                    };
+                    let mut literal_include_starts = HashSet::default();
+                    for edge in &usage.include_edges {
+                        literal_include_starts.insert(edge.include_start);
+                        let Some(target) = crate::usage_includes::resolve_include_target(
+                            &file,
+                            &edge.relative_path,
+                        ) else {
+                            return Ok(WalkFill::settled(true));
+                        };
+                        if visited.insert(target.clone()) {
+                            pending.push(target);
+                        }
+                    }
+                    let Some(prepared) = self.analyzer.prepared_syntax(self.token, &file) else {
+                        return Ok(WalkFill::settled(true));
+                    };
+                    if syntax_has_unmodeled_macro_expansion(
+                        prepared.tree().root_node(),
+                        prepared.source(),
+                        &literal_include_starts,
+                    ) {
+                        return Ok(WalkFill::settled(true));
+                    }
+                }
+                Ok(WalkFill::settled(false))
+            },
+        )
+    }
+
+    fn site_roots_have_unmodeled_macro_expansion(
+        &self,
+        site_roots: &[ProjectFile],
+    ) -> Result<bool, RustCargoRouteError> {
+        for site_root in site_roots {
+            let has_unmodeled = self.site_crate_has_unmodeled_macro_expansion(site_root)?;
+            if !has_unmodeled.is_closed() || *has_unmodeled {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `site_file` itself invokes a non-item macro (inside a function
+    /// or block body) that is not a known unshadowed standard macro. A
+    /// function-local procedural macro cannot export modules out of its own
+    /// function, but it can emit `#[path = "..."] #[macro_use] mod` into that
+    /// same function body.
+    fn site_file_has_unmodeled_local_macro_invocation(
+        &self,
+        site_file: &ProjectFile,
+    ) -> Result<bool, RustCargoRouteError> {
+        if !self.macro_use_extern_crate_bindings(site_file)?.is_empty() {
+            return Ok(true);
+        }
+        let Some(usage) = self.queries().facts_of(site_file)? else {
+            return Ok(true);
+        };
+        let Some(prepared) = self.analyzer.prepared_syntax(self.token, site_file) else {
+            return Ok(true);
+        };
+        let literal_include_starts: HashSet<usize> = usage
+            .include_edges
+            .iter()
+            .map(|edge| edge.include_start)
+            .collect();
+        let has_glob_import = usage.import_targets.iter().any(|import| import.is_glob);
+        let imported_names: HashSet<&str> = usage
+            .import_targets
+            .iter()
+            .filter_map(|import| import.bound_name.as_deref())
+            .collect();
+        Ok(syntax_has_unmodeled_local_macro_invocation(
+            prepared.tree().root_node(),
+            prepared.source(),
+            &literal_include_starts,
+            has_glob_import,
+            &imported_names,
+        ))
+    }
+
+    /// Classify whether `declaration` can escape its declaring file or crate
+    /// under Rust's textual macro-scope rules.
+    pub fn macro_escape_kind(
+        &self,
+        declaration: &CodeUnit,
+    ) -> Result<Walked<MacroEscapeKind>, RustCargoRouteError> {
+        self.cached_walk(
+            |c| &c.macro_escape_kind,
+            declaration,
+            || {
+                if self.cancelled() {
+                    return Err(RustCargoRouteError::Cancelled);
+                }
+                let decl_file = declaration.source();
+                let Some(prepared) = self.analyzer.prepared_syntax(self.token, decl_file) else {
+                    return Ok(WalkFill::settled(MacroEscapeKind::MayExportCrossCrate));
+                };
+                let ranges = self.analyzer.ranges(declaration);
+                if ranges.is_empty() {
+                    return Ok(WalkFill::settled(MacroEscapeKind::MayExportCrossCrate));
+                }
+                let root = prepared.tree().root_node();
+                let source = prepared.source();
+                let mut file_may_reexport: Option<bool> = None;
+                let mut combined: Option<MacroEscapeKind> = None;
+                for range in ranges {
+                    let kind = classify_macro_range_escape_kind(
+                        declaration,
+                        root,
+                        source,
+                        range,
+                        &mut file_may_reexport,
+                    );
+                    combined = Some(match combined {
+                        Some(existing) => existing.join(kind),
+                        None => kind,
+                    });
+                    if combined == Some(MacroEscapeKind::MayExportCrossCrate) {
+                        break;
+                    }
+                }
+                Ok(WalkFill::settled(
+                    combined.unwrap_or(MacroEscapeKind::MayExportCrossCrate),
+                ))
+            },
+        )
+    }
+
+    /// Whether `declaring_file` may be spliced by a literal `include!` naming
+    /// its file name or by a dynamic/unmodeled `include!` anywhere in the
+    /// dependency closure of `site_roots`.
+    fn file_may_be_included_by_site_roots(
+        &self,
+        declaring_file: &ProjectFile,
+        site_roots: &[ProjectFile],
+    ) -> Result<bool, RustCargoRouteError> {
+        let Some(file_name) = declaring_file
+            .rel_path()
+            .file_name()
+            .and_then(|name| name.to_str())
+        else {
+            return Ok(true);
+        };
+        let includers = self.cached_walk(
+            |c| &c.include_named,
+            &file_name.to_owned(),
+            || {
+                Ok::<_, RustCargoRouteError>(WalkFill::settled(
+                    self.queries().files_with_include_named(file_name)?,
+                ))
+            },
+        )?;
+        if !includers.is_closed() || !includers.is_empty() {
+            return Ok(true);
+        }
+        for site_root in site_roots {
+            let has_dynamic_include = self.closure_has_dynamic_include(site_root)?;
+            if !has_dynamic_include.is_closed() || *has_dynamic_include {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn file_may_reexport_macro_via_use(
+        &self,
+        file: &ProjectFile,
+    ) -> Result<bool, RustCargoRouteError> {
+        let Some(prepared) = self.analyzer.prepared_syntax(self.token, file) else {
+            return Ok(true);
+        };
+        Ok(file_has_item_use_or_macro(
+            prepared.tree().root_node(),
+            prepared.source(),
+        ))
+    }
+
+    /// Whether `declaration` can be visible at `site_file` whose target roots
+    /// are `site_roots` (from [`Self::macro_visibility_roots`]).
+    ///
+    /// Applies Rust's two-tier textual macro scope filter before falling back
+    /// to Cargo dependency-closure visibility:
+    /// - Tier 1 (`TrappedInDeclaringFile`): a non-`#[macro_export]`
+    ///   `macro_rules!` trapped inside an inline `mod` or body container in
+    ///   its declaring file cannot reach any other file, even under `include!`
+    ///   or incomplete Cargo routes.
+    /// - Tier 2 (`CrateLocal`): a non-`#[macro_export]` `macro_rules!` cannot
+    ///   cross a crate boundary (`rustc` E0364) and reaches other files only
+    ///   via textual `#[macro_use] mod` / child `mod`, same-crate `use`
+    ///   re-export, or `include!`.
+    /// - Tier 3 (`MayExportCrossCrate`): falls back to
+    ///   [`Self::declaration_may_be_visible_from`].
+    pub fn macro_declaration_may_be_visible_from(
+        &self,
+        site_file: &ProjectFile,
+        site_roots: Option<&[ProjectFile]>,
+        declaration: &CodeUnit,
+    ) -> Result<bool, RustCargoRouteError> {
+        let decl_file = declaration.source();
+        if decl_file == site_file {
+            return Ok(true);
+        }
+        match *self.macro_escape_kind(declaration)? {
+            MacroEscapeKind::TrappedInDeclaringFile => Ok(false),
+            MacroEscapeKind::CrateLocal {
+                may_reexport_via_use,
+            } => {
+                let Some(site_roots) = site_roots else {
+                    return Ok(true);
+                };
+                if self.file_may_be_included_by_site_roots(decl_file, site_roots)? {
+                    return Ok(true);
+                }
+                if self.site_roots_have_unmodeled_macro_expansion(site_roots)?
+                    || self.site_file_has_unmodeled_local_macro_invocation(site_file)?
+                {
+                    return Ok(true);
+                }
+                if !may_reexport_via_use {
+                    match self.macro_visible_ranges_of(declaration) {
+                        Ok(visible) => {
+                            if !visible.is_closed() {
+                                return Ok(true);
+                            }
+                            if visible.keys().any(|scope| scope.file == *site_file) {
+                                return Ok(true);
+                            }
+                            // Another file where the macro is textually visible
+                            // (for example a parent `lib.rs` with `#[macro_use]
+                            // mod macros; pub(crate) use m;`) can still
+                            // re-export it within the same crate.
+                            let mut other_visible_files: Vec<ProjectFile> = visible
+                                .keys()
+                                .filter(|scope| scope.file != *decl_file)
+                                .map(|scope| scope.file.clone())
+                                .collect();
+                            other_visible_files.sort();
+                            other_visible_files.dedup();
+                            let mut any_visible_may_reexport = false;
+                            for visible_file in &other_visible_files {
+                                if self.cancelled() {
+                                    return Err(RustCargoRouteError::Cancelled);
+                                }
+                                if self.file_may_reexport_macro_via_use(visible_file)? {
+                                    any_visible_may_reexport = true;
+                                    break;
+                                }
+                            }
+                            if !any_visible_may_reexport {
+                                return Ok(false);
+                            }
+                        }
+                        Err(RustCargoRouteError::Unavailable) => {
+                            // Incomplete module-declaration routes cannot prove
+                            // absence; fall through to the cross-crate check.
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                let declaring_routes = self.file_routes(decl_file);
+                let declaring_roots = declaring_routes.target_roots(decl_file);
+                if declaring_routes.is_complete()
+                    && !declaring_roots.is_empty()
+                    && !declaring_roots.iter().any(|root| site_roots.contains(root))
+                {
+                    return Ok(false);
+                }
+                Ok(true)
+            }
+            MacroEscapeKind::MayExportCrossCrate => {
+                self.declaration_may_be_visible_from(site_roots, decl_file)
+            }
+        }
+    }
+
+    /// The Cargo target roots a macro visibility proof at `site` starts from,
+    /// read once per proof. `None` is unknown (incomplete routes, or a site in
+    /// no Cargo target): every declaration then stays a candidate.
+    pub fn macro_visibility_roots(&self, site: &ProjectFile) -> Option<Vec<ProjectFile>> {
+        let routes = self.file_routes(site);
+        let roots = routes.target_roots(site);
+        (routes.is_complete() && !roots.is_empty()).then_some(roots)
+    }
+
+    /// Whether an item declared in `declaring_file` can be visible at a site
+    /// whose target roots are `site_roots` (from [`Self::macro_visibility_roots`]):
+    /// the two share a target root, or a root of the declaring file is in the
+    /// dependency closure of a site root. A macro reaches another crate only
+    /// along dependency edges (`#[macro_export]`, `#[macro_use] extern crate`,
+    /// a re-export) or by `include!`, so `false` proves it cannot bind at the
+    /// site. Every unknown answer, including a declaration in no Cargo target
+    /// or a crate in the site's closure with a non-literal `include!`, is `true`.
+    pub fn declaration_may_be_visible_from(
+        &self,
+        site_roots: Option<&[ProjectFile]>,
+        declaring_file: &ProjectFile,
+    ) -> Result<bool, RustCargoRouteError> {
+        let Some(site_roots) = site_roots else {
+            return Ok(true);
+        };
+        let declaring_routes = self.file_routes(declaring_file);
+        let declaring_roots = declaring_routes.target_roots(declaring_file);
+        if !declaring_routes.is_complete() || declaring_roots.is_empty() {
+            return Ok(true);
+        }
+        // The site's own target is the common case: no dependency walk needed.
+        if declaring_roots.iter().any(|root| site_roots.contains(root)) {
+            return Ok(true);
+        }
+        // `include!` splices a file into a host whatever target it belongs to,
+        // so any include naming its file name or dynamic include in the site's
+        // closure keeps the declaration.
+        if self.file_may_be_included_by_site_roots(declaring_file, site_roots)? {
+            return Ok(true);
+        }
+        for site_root in site_roots {
+            let closure = self.dependency_closure_of_root(site_root)?;
+            if !closure.is_closed()
+                || closure.is_empty()
+                || declaring_roots
+                    .iter()
+                    .any(|root| closure.binary_search(root).is_ok())
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Infer a detached crate only after the owner set and the root package
+    /// both establish absence.
+    fn inferred_crate_of(
+        &self,
+        file: &ProjectFile,
+        roots: &Walked<Vec<ProjectFile>>,
+    ) -> Result<Option<String>, RustCargoRouteError> {
+        if !roots.is_closed() || !roots.is_empty() {
+            return Ok(None);
+        }
+        let Some(root) = self.physical_root_of(file) else {
+            return Ok(None);
+        };
+        let candidates = self.files_in_module_package(&root.crate_root);
+        if !candidates.is_closed() {
+            return Ok(None);
+        }
+        for candidate in candidates.iter() {
+            let candidate_roots = self.owner_roots_of(candidate)?;
+            if !candidate_roots.is_closed() || candidate_roots.contains(candidate) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(root.crate_root))
     }
 
     pub fn owners_intersect(
@@ -2867,8 +3635,11 @@ impl<'a> RustUsageWalks<'a> {
         if !left_roots.is_empty() || !right_roots.is_empty() {
             Ok(left_roots.iter().any(|root| right_roots.contains(root)))
         } else {
-            let left_crate = self.inferred_crate_of(left);
-            Ok(left_crate.is_some() && left_crate == self.inferred_crate_of(right))
+            let left_crate = self.inferred_crate_of(left, &left_roots)?;
+            Ok(
+                left_crate.is_some()
+                    && left_crate == self.inferred_crate_of(right, &right_roots)?,
+            )
         }
     }
 
@@ -2881,7 +3652,8 @@ impl<'a> RustUsageWalks<'a> {
     }
 
     pub fn has_owners(&self, file: &ProjectFile) -> Result<bool, RustCargoRouteError> {
-        Ok(!self.owner_roots_of(file)?.is_empty() || self.inferred_crate_of(file).is_some())
+        let roots = self.owner_roots_of(file)?;
+        Ok(!roots.is_empty() || self.inferred_crate_of(file, &roots)?.is_some())
     }
 
     // ------------------------------------------------------- module domains
@@ -3417,6 +4189,7 @@ impl<'a> RustUsageWalks<'a> {
                         u32::try_from(ordinal)
                             .expect("one Rust file cannot contain more than u32 imports"),
                         binding,
+                        ImportEdgeSelection::All,
                         &mut edges,
                     )?;
                 }
@@ -3433,6 +4206,7 @@ impl<'a> RustUsageWalks<'a> {
         file: &ProjectFile,
         import_ordinal: u32,
         binding: &RustImportBinding,
+        selection: ImportEdgeSelection,
         edges: &mut Vec<RustImportEdge>,
     ) -> Result<(), RustCargoRouteError> {
         let owner = &binding.owner_module;
@@ -3494,7 +4268,12 @@ impl<'a> RustUsageWalks<'a> {
             .named()
             .expect("non-glob, non-underscore import edges have a local binding name")
             .to_string();
-        if !binding.is_extern_crate {
+        if !binding.is_extern_crate
+            && matches!(
+                selection,
+                ImportEdgeSelection::All | ImportEdgeSelection::Named
+            )
+        {
             for resolved in
                 self.resolve_segments(file, owner, &binding.path[..binding.path.len() - 1])?
             {
@@ -3510,16 +4289,21 @@ impl<'a> RustUsageWalks<'a> {
                 )?;
             }
         }
-        for resolved in self.resolve_segments(file, owner, &binding.path)? {
-            self.admit_import_edge(
-                edges,
-                template(
-                    resolved,
-                    RustImportEdgeKind::Namespace {
-                        local_name: local_name.clone(),
-                    },
-                ),
-            )?;
+        if matches!(
+            selection,
+            ImportEdgeSelection::All | ImportEdgeSelection::Namespace
+        ) {
+            for resolved in self.resolve_segments(file, owner, &binding.path)? {
+                self.admit_import_edge(
+                    edges,
+                    template(
+                        resolved,
+                        RustImportEdgeKind::Namespace {
+                            local_name: local_name.clone(),
+                        },
+                    ),
+                )?;
+            }
         }
         Ok(())
     }
@@ -3557,97 +4341,243 @@ impl<'a> RustUsageWalks<'a> {
         Ok(())
     }
 
-    /// Files that could import `identity`, before verification.
-    ///
-    /// `importer_reverse` was keyed by target file, but the persisted import
-    /// rows are keyed by the module path AS WRITTEN, and one module is written
-    /// five different ways by five different importers. So the candidate set is
-    /// the IntelliJ shape instead: the files whose text mentions a name the
-    /// importer must have written, plus the spellings that name no module at
-    /// all. Verification recomputes each candidate's forward edges.
+    /// Files whose structured imports may bind the identity, before resolution.
     pub fn importer_candidates_for(
         &self,
         identity: &RustSymbolIdentity,
     ) -> Result<Vec<ProjectFile>, RustCargoRouteError> {
+        self.binding_importer_candidates(identity)
+            .map(|(files, _)| files)
+    }
+
+    fn binding_importer_candidates(
+        &self,
+        identity: &RustSymbolIdentity,
+    ) -> Result<(Vec<ProjectFile>, Vec<ModuleKey>), RustCargoRouteError> {
         let mut candidates = self
             .queries
-            .files_mentioning(&identity.name, RUST_OCCURRENCE_CODE)?;
-        self.extend_module_importer_candidates(
-            &mut candidates,
-            &identity.module,
-            Some(&identity.file),
-        )?;
+            .files_importing_module_component(strip_raw_identifier_prefix(&identity.name))?;
+        let route_module = module_route_for_identity(identity);
+        let mut visited_modules: HashSet<_> = [identity.module.clone()].into_iter().collect();
+        let mut queue = VecDeque::from([(
+            identity.module.clone(),
+            Some(identity.file.clone()),
+            None::<String>,
+        )]);
+        if visited_modules.insert(route_module.clone()) {
+            queue.push_back((route_module, Some(identity.file.clone()), None));
+        }
+        // An inherited name asks which glob imports of this module also
+        // publish that alias. Those files are not themselves target importers.
+        let mut target_modules = Vec::new();
+        let mut visited_glob_sources = HashSet::default();
+        while let Some((module, target_file, inherited_name)) = queue.pop_front() {
+            let module_candidates =
+                self.module_importer_candidates(&module, target_file.as_ref())?;
+            if inherited_name.is_none() {
+                target_modules.push(module.clone());
+                candidates.extend(module_candidates.iter().cloned());
+            }
+            for candidate in module_candidates {
+                if self.cancelled() {
+                    return Err(RustCargoRouteError::Cancelled);
+                }
+                for binding in self.queries.import_bindings_of(&candidate)?.iter() {
+                    if !matches!(binding.extent, RustImportExtent::Module { .. }) {
+                        continue;
+                    }
+                    let (local_name, inherited_name) = if binding.local_name.is_glob() {
+                        let Some(name) = &inherited_name else {
+                            continue;
+                        };
+                        // A glob republishes the alias only if it imports the
+                        // module declaring it. It does not rename that alias.
+                        if !self.binding_path_targets_module(
+                            &candidate,
+                            binding,
+                            &binding.path,
+                            &module,
+                        )? {
+                            continue;
+                        }
+                        (name.as_str(), None)
+                    } else {
+                        let Some(name) = binding.local_name.named() else {
+                            continue;
+                        };
+                        if !self.binding_can_alias_module(&candidate, binding, &module)? {
+                            continue;
+                        }
+                        (name, inherited_name.clone())
+                    };
+                    let alias = binding
+                        .importer_module
+                        .with_suffix(&[local_name.to_owned()]);
+                    if let Some(name) = inherited_name {
+                        if visited_glob_sources.insert((alias.clone(), name.clone())) {
+                            queue.push_back((alias, None, Some(name)));
+                        }
+                    } else if visited_modules.insert(alias.clone()) {
+                        let owner = binding.importer_module.clone();
+                        let name = local_name.to_owned();
+                        queue.push_back((alias, None, None));
+                        if visited_glob_sources.insert((owner.clone(), name.clone())) {
+                            queue.push_back((owner, Some(candidate.clone()), Some(name)));
+                        }
+                    }
+                }
+            }
+        }
         candidates.push(identity.file.clone());
-        candidates.retain(|candidate| self.is_analyzed(candidate));
+        candidates.sort();
+        candidates.dedup();
+        let mut analyzed = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            if self.cancelled() {
+                return Err(RustCargoRouteError::Cancelled);
+            }
+            if self.is_analyzed(&candidate) {
+                analyzed.push(candidate);
+            }
+        }
+        Ok((analyzed, target_modules))
+    }
+
+    /// Candidate sources for bindings that name the module rather than the item.
+    fn module_importer_candidates(
+        &self,
+        module: &ModuleKey,
+        target_file: Option<&ProjectFile>,
+    ) -> Result<Vec<ProjectFile>, RustCargoRouteError> {
+        let mut candidates = Vec::new();
+        match module.components.last() {
+            Some(last) => {
+                for candidate in self
+                    .queries
+                    .files_importing_module_component(strip_raw_identifier_prefix(last))?
+                {
+                    if self.cancelled() {
+                        return Err(RustCargoRouteError::Cancelled);
+                    }
+                    for binding in self.queries.import_bindings_of(&candidate)?.iter() {
+                        if binding_names_module_component(binding, last)
+                            && self.binding_could_reach_module(&candidate, binding, module)?
+                        {
+                            candidates.push(candidate);
+                            break;
+                        }
+                    }
+                }
+            }
+            None => {
+                for candidate in self.queries.files_importing_module_path("crate")? {
+                    if self.cancelled() {
+                        return Err(RustCargoRouteError::Cancelled);
+                    }
+                    let path = self.queries.path_identity_of(&candidate);
+                    if self
+                        .queries
+                        .module_key_of(&candidate, &path.crate_root_package)
+                        == *module
+                        || match target_file {
+                            Some(target) => self.owners_intersect(&candidate, target)?,
+                            None => false,
+                        }
+                    {
+                        candidates.push(candidate);
+                    }
+                }
+                if let Some(file) = target_file {
+                    candidates.extend(self.files_that_can_reference_target_of(file).value);
+                }
+            }
+        }
+        candidates.extend(self.files_for_module(module).iter().cloned());
+        candidates.extend(self.parent_module_importer_candidates(module)?);
         candidates.sort();
         candidates.dedup();
         Ok(candidates)
     }
 
-    /// The candidate sources that do not depend on the imported name: a
-    /// namespace or glob importer writes the module, not the item.
-    fn extend_module_importer_candidates(
+    fn binding_can_alias_module(
         &self,
-        candidates: &mut Vec<ProjectFile>,
+        candidate: &ProjectFile,
+        binding: &RustImportBinding,
         module: &ModuleKey,
-        target_file: Option<&ProjectFile>,
-    ) -> Result<(), RustCargoRouteError> {
-        match module.components.last() {
-            // A structured import either imports the module by this name or
-            // writes a module path ending in it. Ordinary code mentions cannot
-            // produce an import edge and need not enter semantic verification.
-            Some(last) => {
-                for candidate in self.queries.files_importing_module_component(last)? {
-                    if self
-                        .queries
-                        .import_bindings_of(&candidate)?
-                        .iter()
-                        .any(|binding| {
-                            binding_names_module_component(binding, last)
-                                && self.binding_could_reach_module(&candidate, binding, module)
-                        })
-                    {
-                        candidates.push(candidate);
-                    }
-                }
+    ) -> Result<bool, RustCargoRouteError> {
+        let Some((last, prefix)) = binding.path.split_last() else {
+            return Ok(false);
+        };
+        let names_module = match module.components.last() {
+            Some(component) => {
+                crate::imports::rust_binding_name_matches(last, component)
+                    || (last == "self"
+                        && prefix.last().is_some_and(|part| {
+                            crate::imports::rust_binding_name_matches(part, component)
+                        }))
+                    || (last == "self" && prefix.is_empty() && binding.importer_module == *module)
+                    || (last == "self" || last == "super")
+                        && ancestor_relative_import_reaches(binding, module, true)
             }
-            // A crate root has no name to mention: `use crate::*` and
-            // `use other_crate;` are the shapes that reach it.
             None => {
-                candidates.extend(self.queries.files_importing_module_path("crate")?);
-                candidates.extend(
-                    target_file
-                        .into_iter()
-                        .flat_map(|file| self.files_that_can_reference_target_of(file)),
-                );
+                binding.is_extern_crate
+                    || binding.path.len() == 1
+                    || matches!(last.as_str(), "crate" | "self" | "super")
             }
+        };
+        if !names_module || !self.binding_could_reach_module(candidate, binding, module)? {
+            return Ok(false);
         }
-        // `self::` and `super::` name a module without spelling it. The first
-        // can only come from a file backing the module itself; the second is an
-        // indexed lookup over the written path, then a structured owner check.
-        candidates.extend(self.files_for_module(module).iter().cloned());
-        candidates.extend(self.parent_module_importer_candidates(module)?);
-        Ok(())
+        // A named item import may have exactly the same spelling as a module
+        // import. Follow the alias only when the path resolves as a module.
+        let path = if last == "self" && !prefix.is_empty() {
+            prefix
+        } else {
+            &binding.path
+        };
+        self.binding_path_targets_module(candidate, binding, path, module)
     }
 
-    /// Files with an exact `super` import whose lexical module is a child of
-    /// `module`.
-    ///
-    /// The inverted lookup is deliberately only the first step: `super` is
-    /// common across a workspace, but its meaning is completely determined by
-    /// the persisted import owner's composed module key. Inspecting those rows
-    /// is much cheaper than resolving every candidate's full forward edges.
+    fn binding_path_targets_module(
+        &self,
+        candidate: &ProjectFile,
+        binding: &RustImportBinding,
+        path: &[String],
+        module: &ModuleKey,
+    ) -> Result<bool, RustCargoRouteError> {
+        let routes = self.resolve_segments(candidate, &binding.owner_module, path)?;
+        if routes.iter().any(|route| route.target_module == *module) {
+            return Ok(true);
+        }
+        if routes.is_empty() || module.components.is_empty() {
+            return Ok(false);
+        }
+        // A written alias resolves to its underlying module key.
+        let aliases = self.alias_routes_at(module)?;
+        Ok(routes.iter().any(|route| {
+            aliases.iter().any(|alias| {
+                route.target_module == alias.target_module && route.target_file == alias.target_file
+            })
+        }))
+    }
+
+    /// Files with a relative import whose leading `super` qualifiers reach `module`.
     fn parent_module_importer_candidates(
         &self,
         module: &ModuleKey,
     ) -> Result<Vec<ProjectFile>, RustCargoRouteError> {
         let mut matching = Vec::new();
-        for candidate in self.queries.files_importing_module_path("super")? {
+        for candidate in self.queries.files_importing_from_parent()? {
+            if self.cancelled() {
+                return Err(RustCargoRouteError::Cancelled);
+            }
             let file_module = self.queries.module_key_of(
                 &candidate,
                 &self.queries.path_identity_of(&candidate).package,
             );
-            if file_module != *module && file_module.parent().as_ref() != Some(module) {
+            // A physical file can also declare the requested module inline.
+            // Compare both directions before checking each binding's owner.
+            if !file_module.contains(module) && !module.contains(&file_module) {
                 continue;
             }
             if self
@@ -3655,12 +4585,7 @@ impl<'a> RustUsageWalks<'a> {
                 .import_bindings_of(&candidate)?
                 .iter()
                 .any(|binding| {
-                    let imports_from_parent = if binding.local_name.is_glob() {
-                        binding.path.as_slice() == ["super"]
-                    } else {
-                        binding.path.len() == 2 && binding.path[0] == "super"
-                    };
-                    imports_from_parent && binding.importer_module.parent().as_ref() == Some(module)
+                    ancestor_relative_import_reaches(binding, module, binding.local_name.is_glob())
                 })
             {
                 matching.push(candidate);
@@ -3669,42 +4594,43 @@ impl<'a> RustUsageWalks<'a> {
         Ok(matching)
     }
 
-    /// Whether a binding's module-bearing path can reach `module` without
-    /// performing the full alias and file-resolution walk.
-    ///
-    /// Rooted paths have one structural interpretation, so a mismatch is a
-    /// proof that the binding is irrelevant. Bare paths may resolve through a
-    /// visible alias or an ancestor module and remain candidates for the full
-    /// verifier.
+    /// Bare paths can resolve through ancestor aliases. A rooted path can
+    /// reach a different physical module only through an alias prefix.
     fn binding_could_reach_module(
         &self,
         candidate: &ProjectFile,
         binding: &RustImportBinding,
         module: &ModuleKey,
-    ) -> bool {
+    ) -> Result<bool, RustCargoRouteError> {
         if !matches!(
             binding.path.first().map(String::as_str),
             Some("crate" | "self" | "super")
         ) {
-            return true;
+            return Ok(true);
         }
         let crate_package = &self.queries.path_identity_of(candidate).crate_root_package;
-        let module_path_end = if binding.local_name.is_glob() {
-            binding.path.len()
-        } else {
-            binding.path.len().saturating_sub(1)
-        };
-        [module_path_end, binding.path.len()]
-            .into_iter()
-            .filter(|end| *end > 0)
-            .any(|end| {
-                resolve_rust_module_segments_with_crate(
-                    &binding.owner_module,
-                    crate_package,
-                    &binding.path[..end],
-                )
-                .is_some_and(|resolved| self.queries.module_key_of(candidate, &resolved) == *module)
+        let path = binding.path.as_slice();
+        let prefix =
+            (!binding.local_name.is_glob() && path.len() > 1).then(|| &path[..path.len() - 1]);
+        let keys: Vec<_> = std::iter::once(path)
+            .chain(prefix)
+            .filter_map(|path| {
+                resolve_rust_module_segments_with_crate(&binding.owner_module, crate_package, path)
             })
+            .map(|resolved| self.queries.module_key_of(candidate, &resolved))
+            .collect();
+        if keys.contains(module) {
+            return Ok(true);
+        }
+        for mut key in keys {
+            while !key.components.is_empty() {
+                if !self.alias_routes_at(&key)?.is_empty() {
+                    return Ok(true);
+                }
+                key.components.pop();
+            }
+        }
+        Ok(false)
     }
 
     /// The import edges that bind `identity`, computed from candidate files
@@ -3722,7 +4648,13 @@ impl<'a> RustUsageWalks<'a> {
             identity,
             || {
                 let mut edges = Vec::new();
-                let candidates = self.importer_candidates_for(identity)?;
+                let (candidates, modules) = self.binding_importer_candidates(identity)?;
+                let target_last_components: HashSet<_> = modules
+                    .iter()
+                    .filter_map(|module| module.components.last())
+                    .map(|name| strip_raw_identifier_prefix(name))
+                    .collect();
+                let targets_crate_root = modules.iter().any(|module| module.components.is_empty());
                 brokk_bifrost_core::profiling::note_with(|| {
                     format!(
                         "rust binding identity={} candidates={}",
@@ -3734,11 +4666,53 @@ impl<'a> RustUsageWalks<'a> {
                     if self.cancelled() {
                         break;
                     }
+                    // Use the normal current-entry lookup and replay. A
+                    // miss leaves the full-file cache empty.
+                    if let Ok(cached) = self.caches.forward_import_edges.get_or_try_fill(
+                        &self.reads,
+                        &candidate,
+                        &|completion| self.analyzer.walk_completion_is_current(completion),
+                        || Err(()),
+                    ) {
+                        self.observe_walk(&cached);
+                        edges.extend(
+                            cached
+                                .iter()
+                                .filter(|edge| edge_binds_identity(edge, identity))
+                                .cloned(),
+                        );
+                        continue;
+                    }
+                    let mut candidate_edges = Vec::new();
+                    for (ordinal, binding) in self
+                        .queries
+                        .import_bindings_of(&candidate)?
+                        .iter()
+                        .enumerate()
+                    {
+                        if self.cancelled() {
+                            return Err(RustCargoRouteError::Cancelled);
+                        }
+                        if binding_could_bind_identity(
+                            binding,
+                            identity,
+                            &target_last_components,
+                            targets_crate_root,
+                        ) {
+                            self.append_forward_import_edges(
+                                &candidate,
+                                u32::try_from(ordinal)
+                                    .expect("one Rust file cannot contain more than u32 imports"),
+                                binding,
+                                ImportEdgeSelection::All,
+                                &mut candidate_edges,
+                            )?;
+                        }
+                    }
                     edges.extend(
-                        self.forward_import_edges_of(&candidate)?
-                            .iter()
-                            .filter(|edge| edge_binds_identity(edge, identity))
-                            .cloned(),
+                        candidate_edges
+                            .into_iter()
+                            .filter(|edge| edge_binds_identity(edge, identity)),
                     );
                 }
                 if self.cancelled() {
@@ -3755,11 +4729,8 @@ impl<'a> RustUsageWalks<'a> {
         &self,
         module: &ModuleKey,
     ) -> Result<Vec<ProjectFile>, RustCargoRouteError> {
-        let mut candidates = Vec::new();
-        // Every file backing the module can be a target, so a namespace import
-        // of it may be written from anywhere the module name occurs.
         let targets = self.files_for_module(module);
-        self.extend_module_importer_candidates(&mut candidates, module, targets.first())?;
+        let mut candidates = self.module_importer_candidates(module, targets.first())?;
         candidates.retain(|candidate| self.is_analyzed(candidate));
         candidates.sort();
         candidates.dedup();
@@ -3846,10 +4817,32 @@ impl<'a> RustUsageWalks<'a> {
         file: &ProjectFile,
         module: &ModuleKey,
     ) -> Result<Walked<Vec<RustModuleBinding>>, RustCargoRouteError> {
-        let key = (file.clone(), module.clone());
+        self.bindings_for(&(file.clone(), module.clone(), None))
+    }
+
+    fn bindings_at_name(
+        &self,
+        edge: &RustImportEdge,
+        name: &str,
+        namespace: RustSymbolNamespace,
+    ) -> Result<Walked<Vec<RustModuleBinding>>, RustCargoRouteError> {
+        self.bindings_for(&(
+            edge.target_file.clone(),
+            edge.target_module.clone(),
+            Some(BindingName {
+                name: name.to_owned(),
+                namespace,
+            }),
+        ))
+    }
+
+    fn bindings_for(
+        &self,
+        key: &RustModuleBindingKey,
+    ) -> Result<Walked<Vec<RustModuleBinding>>, RustCargoRouteError> {
         self.cached_walk(
             |c| &c.module_bindings,
-            &key,
+            key,
             || {
                 brokk_bifrost_core::profile_count!("closure.builds", 1);
                 // The v1 worklist seeded every declaration in the workspace
@@ -3859,10 +4852,10 @@ impl<'a> RustUsageWalks<'a> {
                 // half reproduces that.
                 match resolve_with_cycles_captured(
                     &self.binding_walk,
-                    &key,
+                    key,
                     &|| self.cancelled(),
-                    &|key| self.declared_bindings_at(&key.0, &key.1),
-                    &|key| self.compute_bindings_at(&key.0, &key.1),
+                    &|key| self.declared_bindings_at(&key.0, &key.1, key.2.as_ref()),
+                    &|key| self.compute_bindings_at(&key.0, &key.1, key.2.as_ref()),
                     &|build| self.capture_cycle(build),
                     &|parts| self.forward_partitions(parts),
                 )? {
@@ -3897,7 +4890,7 @@ impl<'a> RustUsageWalks<'a> {
                             value: value.as_ref().clone(),
                             also: settled
                                 .into_iter()
-                                .filter(|(settled_key, _)| *settled_key != key)
+                                .filter(|(settled_key, _)| settled_key != key)
                                 .map(|(key, bindings)| (key, bindings.as_ref().clone()))
                                 .collect(),
                         })
@@ -3913,15 +4906,11 @@ impl<'a> RustUsageWalks<'a> {
         &self,
         file: &ProjectFile,
         module: &ModuleKey,
+        demand: Option<&BindingName>,
     ) -> Result<Vec<RustModuleBinding>, RustCargoRouteError> {
         let mut bindings: Vec<RustModuleBinding> = Vec::new();
-        for (identity, domains) in self
-            .queries
-            .declaration_facts_of(file)?
-            .domains
-            .iter()
-            .filter(|(identity, _)| identity.module == *module)
-        {
+        let facts = self.queries.declaration_facts_of(file)?;
+        let mut push_domains = |(identity, domains): &(RustSymbolIdentity, Vec<Domain>)| {
             for domain in domains {
                 push_unique_binding(
                     &mut bindings,
@@ -3934,6 +4923,19 @@ impl<'a> RustUsageWalks<'a> {
                     },
                 );
             }
+        };
+        if let Some(demand) = demand {
+            if let Some(domains) = facts.domains_at_name(module, demand.namespace, &demand.name) {
+                push_domains(domains);
+            }
+        } else {
+            for entry in facts
+                .domains
+                .iter()
+                .filter(|(identity, _)| identity.module == *module)
+            {
+                push_domains(entry);
+            }
         }
         Ok(bindings)
     }
@@ -3942,9 +4944,10 @@ impl<'a> RustUsageWalks<'a> {
         &self,
         file: &ProjectFile,
         module: &ModuleKey,
+        demand: Option<&BindingName>,
     ) -> Result<Vec<RustModuleBinding>, RustCargoRouteError> {
         self.computations.set(self.computations.get() + 1);
-        let mut bindings = self.declared_bindings_at(file, module)?;
+        let mut bindings = self.declared_bindings_at(file, module, demand)?;
         let mut unconditional_declarations = HashSet::default();
         for binding in &bindings {
             // `macro_rules!` has its own lexical and export precedence; the
@@ -3957,8 +4960,31 @@ impl<'a> RustUsageWalks<'a> {
                 unconditional_declarations.insert((binding.name.clone(), binding.namespace));
             }
         }
-        for edge in self
-            .forward_import_edges_of(file)?
+        let full_edges;
+        let demanded_edges;
+        let edges: &[RustImportEdge] = if let Some(demand) = demand {
+            demanded_edges = self.forward_import_edges_selected(file, |binding| {
+                if binding.importer_module != *module
+                    || !matches!(binding.extent, RustImportExtent::Module { .. })
+                {
+                    return None;
+                }
+                if binding.local_name.is_glob() {
+                    Some(ImportEdgeSelection::Glob)
+                } else if !binding.is_extern_crate
+                    && binding.local_name.named() == Some(demand.name.as_str())
+                {
+                    Some(ImportEdgeSelection::Named)
+                } else {
+                    None
+                }
+            })?;
+            &demanded_edges
+        } else {
+            full_edges = self.forward_import_edges_of(file)?;
+            &full_edges
+        };
+        for edge in edges
             .iter()
             .filter(|edge| edge.propagate_alias && edge.importer_module == *module)
         {
@@ -3972,7 +4998,21 @@ impl<'a> RustUsageWalks<'a> {
                 | RustImportEdgeKind::Namespace { .. }
                 | RustImportEdgeKind::Qualified(_) => continue,
             };
-            for (target, incoming) in self.edge_targets(edge)? {
+            let targets = if let Some(demand) = demand {
+                if name.as_ref().is_some_and(|name| *name != demand.name) {
+                    continue;
+                }
+                let imported = match &edge.kind {
+                    RustImportEdgeKind::Named { imported_name, .. } => imported_name,
+                    RustImportEdgeKind::Glob => &demand.name,
+                    _ => unreachable!("only named and glob edges propagate bindings"),
+                };
+                let incoming = self.bindings_at_name(edge, imported, demand.namespace)?;
+                self.collect_edge_targets(edge, &incoming)
+            } else {
+                self.edge_targets(edge)?
+            };
+            for (target, incoming) in targets {
                 let bound_name = name.clone().unwrap_or_else(|| target.name.clone());
                 if unconditional_declarations.contains(&(bound_name.clone(), target.namespace)) {
                     continue;
@@ -3998,6 +5038,9 @@ impl<'a> RustUsageWalks<'a> {
                 );
             }
         }
+        if demand.is_some() && self.cancelled() {
+            return Err(RustCargoRouteError::Cancelled);
+        }
         Ok(bindings)
     }
 
@@ -4006,8 +5049,21 @@ impl<'a> RustUsageWalks<'a> {
         &self,
         edge: &RustImportEdge,
     ) -> Result<Vec<(RustSymbolIdentity, RustModuleBinding)>, RustCargoRouteError> {
-        Ok(self
-            .bindings_at(&edge.target_file, &edge.target_module)?
+        let bindings = self.bindings_at(&edge.target_file, &edge.target_module)?;
+        Ok(self.collect_edge_targets(edge, &bindings))
+    }
+
+    fn collect_edge_targets(
+        &self,
+        edge: &RustImportEdge,
+        bindings: &[RustModuleBinding],
+    ) -> Vec<(RustSymbolIdentity, RustModuleBinding)> {
+        self.target_binding_visits.set(
+            self.target_binding_visits
+                .get()
+                .saturating_add(bindings.len()),
+        );
+        bindings
             .iter()
             .filter(|binding| match &edge.kind {
                 RustImportEdgeKind::Named { imported_name, .. }
@@ -4015,18 +5071,8 @@ impl<'a> RustUsageWalks<'a> {
                 RustImportEdgeKind::Namespace { .. } | RustImportEdgeKind::Glob => true,
                 RustImportEdgeKind::Qualified(_) => false,
             })
-            .map(|binding| {
-                (
-                    RustSymbolIdentity {
-                        file: edge.target_file.clone(),
-                        module: edge.target_module.clone(),
-                        name: binding.name.clone(),
-                        namespace: binding.namespace,
-                    },
-                    binding.clone(),
-                )
-            })
-            .collect())
+            .map(|binding| (edge_target_identity(edge, binding), binding.clone()))
+            .collect()
     }
 
     /// The domain an imported name carries in the importing module, or `None`
@@ -4067,6 +5113,239 @@ impl<'a> RustUsageWalks<'a> {
             .then_some(effective))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn origin_routes_for_point(
+        &self,
+        file: &ProjectFile,
+        module: &ModuleKey,
+        byte: usize,
+        segments: &[&str],
+        namespace: RustReferenceNamespace,
+        provenance_admitted: impl Fn(RustRouteProvenance) -> bool,
+    ) -> Result<Vec<RustOriginRoute>, RustCargoRouteError> {
+        self.origin_routes_for_path(
+            file,
+            module,
+            segments,
+            namespace,
+            |extent| extent.contains(byte),
+            provenance_admitted,
+        )
+    }
+
+    pub(crate) fn origin_routes_for_module_name(
+        &self,
+        file: &ProjectFile,
+        module: &ModuleKey,
+        name: &str,
+        namespace: RustReferenceNamespace,
+    ) -> Result<Vec<RustOriginRoute>, RustCargoRouteError> {
+        self.origin_routes_for_path(file, module, &[name], namespace, |_| true, |_| true)
+    }
+
+    fn origin_routes_for_path(
+        &self,
+        file: &ProjectFile,
+        module: &ModuleKey,
+        segments: &[&str],
+        namespace: RustReferenceNamespace,
+        extent_admitted: impl Fn(&RustImportExtent) -> bool,
+        provenance_admitted: impl Fn(RustRouteProvenance) -> bool,
+    ) -> Result<Vec<RustOriginRoute>, RustCargoRouteError> {
+        let edges = self.forward_import_edges_selected(file, |binding| {
+            if binding.importer_module != *module || !extent_admitted(&binding.extent) {
+                return None;
+            }
+            match segments {
+                [_] if binding.local_name.is_glob() => Some(ImportEdgeSelection::Glob),
+                [name] if !binding.is_extern_crate && binding.local_name.named() == Some(*name) => {
+                    Some(ImportEdgeSelection::Named)
+                }
+                [alias, _] if binding.local_name.named() == Some(*alias) => {
+                    Some(ImportEdgeSelection::Namespace)
+                }
+                _ => None,
+            }
+        })?;
+        let mut routes = Vec::new();
+        for edge in edges.iter() {
+            if self.cancelled() {
+                return Err(RustCargoRouteError::Cancelled);
+            }
+            if edge.importer_module != *module
+                || !extent_admitted(&edge.extent)
+                || !provenance_admitted(edge.provenance)
+            {
+                continue;
+            }
+            let name = match (&edge.kind, segments) {
+                (
+                    RustImportEdgeKind::Named {
+                        local_name,
+                        imported_name,
+                    },
+                    [name],
+                ) if local_name == *name => imported_name.as_str(),
+                (RustImportEdgeKind::Namespace { local_name }, [alias, name])
+                    if local_name == *alias =>
+                {
+                    *name
+                }
+                (RustImportEdgeKind::Glob, [name]) => *name,
+                _ => continue,
+            };
+            for concrete in Self::binding_namespaces(namespace) {
+                let bindings = self.bindings_at_name(edge, name, concrete)?;
+                for (target, binding) in self.collect_edge_targets(edge, &bindings) {
+                    if let Some(route) = self.origin_route(edge, &target, binding)? {
+                        routes.push(route);
+                    }
+                }
+            }
+        }
+        if self.cancelled() {
+            return Err(RustCargoRouteError::Cancelled);
+        }
+        Ok(routes)
+    }
+
+    fn binding_namespaces(
+        namespace: RustReferenceNamespace,
+    ) -> impl Iterator<Item = RustSymbolNamespace> {
+        use RustSymbolNamespace::{Macro, Module, Type, Value};
+        [Type, Value, Macro, Module]
+            .into_iter()
+            .filter(move |kind| kind.accepts(namespace))
+    }
+
+    /// Resolve every selected authored route eagerly using the full walk's
+    /// edge producer. Alias resolution still reads the original import facts,
+    /// including binders that cannot themselves supply the demanded name.
+    /// No workspace edge is a valid outcome, for example for a library import.
+    fn forward_import_edges_selected(
+        &self,
+        file: &ProjectFile,
+        select: impl Fn(&RustImportBinding) -> Option<ImportEdgeSelection>,
+    ) -> Result<Vec<RustImportEdge>, RustCargoRouteError> {
+        self.analyzer.record_import_binding_inputs(file)?;
+        let mut edges = Vec::new();
+        for (ordinal, binding) in self.queries.import_bindings_of(file)?.iter().enumerate() {
+            if self.cancelled() {
+                return Err(RustCargoRouteError::Cancelled);
+            }
+            let Some(selection) = select(binding) else {
+                continue;
+            };
+            self.append_forward_import_edges(
+                file,
+                u32::try_from(ordinal).expect("one Rust file cannot contain more than u32 imports"),
+                binding,
+                selection,
+                &mut edges,
+            )?;
+        }
+        if self.cancelled() {
+            return Err(RustCargoRouteError::Cancelled);
+        }
+        Ok(edges)
+    }
+
+    /// Presence in the old file-wide route bucket suppresses the bare
+    /// reference-context fallback, even across lexical extents and namespaces.
+    pub fn has_any_origin_route_for_first_segment(
+        &self,
+        file: &ProjectFile,
+        name: &str,
+    ) -> Result<bool, RustCargoRouteError> {
+        let edges = self.forward_import_edges_selected(file, |binding| {
+            (binding.local_name.is_glob() || binding.local_name.named() == Some(name))
+                .then_some(ImportEdgeSelection::All)
+        })?;
+        for edge in edges.iter() {
+            if self.cancelled() {
+                return Err(RustCargoRouteError::Cancelled);
+            }
+            let imported = match &edge.kind {
+                RustImportEdgeKind::Named {
+                    local_name,
+                    imported_name,
+                } if local_name == name => imported_name,
+                RustImportEdgeKind::Glob => name,
+                RustImportEdgeKind::Namespace { local_name } if local_name == name => {
+                    let bindings = self.bindings_at(&edge.target_file, &edge.target_module)?;
+                    if self.edge_has_visible_binding(edge, &bindings)? {
+                        return Ok(true);
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            for concrete in Self::binding_namespaces(RustReferenceNamespace::Any) {
+                let bindings = self.bindings_at_name(edge, imported, concrete)?;
+                if self.edge_has_visible_binding(edge, &bindings)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn edge_has_visible_binding(
+        &self,
+        edge: &RustImportEdge,
+        bindings: &[RustModuleBinding],
+    ) -> Result<bool, RustCargoRouteError> {
+        for binding in bindings {
+            if self.cancelled() {
+                return Err(RustCargoRouteError::Cancelled);
+            }
+            if self
+                .effective_import_domain(
+                    &edge_target_identity(edge, binding),
+                    &binding.domain,
+                    edge,
+                )?
+                .is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn origin_route(
+        &self,
+        edge: &RustImportEdge,
+        target: &RustSymbolIdentity,
+        binding: RustModuleBinding,
+    ) -> Result<Option<RustOriginRoute>, RustCargoRouteError> {
+        let Some(domain) = self.effective_import_domain(target, &binding.domain, edge)? else {
+            return Ok(None);
+        };
+        let path = match &edge.kind {
+            RustImportEdgeKind::Named { local_name, .. } => vec![local_name.clone()],
+            RustImportEdgeKind::Namespace { local_name } => {
+                vec![local_name.clone(), target.name.clone()]
+            }
+            RustImportEdgeKind::Glob => vec![target.name.clone()],
+            RustImportEdgeKind::Unnamed { .. } => return Ok(None),
+            RustImportEdgeKind::Qualified(path) => path.clone(),
+        };
+        Ok(Some(RustOriginRoute {
+            import_ordinal: edge.import_ordinal,
+            importer_module: edge.importer_module.clone(),
+            extent: edge.extent.clone(),
+            path,
+            is_glob_import: matches!(&edge.kind, RustImportEdgeKind::Glob),
+            namespace: target.namespace,
+            origin: binding.origin,
+            domain,
+            route_files: binding.route_files,
+            provenance: edge.provenance,
+            cfg_condition: edge.cfg_condition.clone(),
+        }))
+    }
+
     /// `origin_routes_by_file`: the paths one file can write to reach a
     /// declaration, keyed by the path's first segment.
     pub fn origin_routes_of(
@@ -4084,42 +5363,9 @@ impl<'a> RustUsageWalks<'a> {
                         break;
                     }
                     for (target, binding) in self.edge_targets(edge)? {
-                        let Some(effective) =
-                            self.effective_import_domain(&target, &binding.domain, edge)?
-                        else {
-                            continue;
-                        };
-                        let path = match &edge.kind {
-                            RustImportEdgeKind::Named { local_name, .. } => {
-                                vec![local_name.clone()]
-                            }
-                            RustImportEdgeKind::Namespace { local_name } => {
-                                vec![local_name.clone(), target.name.clone()]
-                            }
-                            RustImportEdgeKind::Glob => vec![target.name.clone()],
-                            RustImportEdgeKind::Unnamed { .. } => continue,
-                            RustImportEdgeKind::Qualified(path) => path.clone(),
-                        };
-                        let first_segment = path
-                            .first()
-                            .expect("origin routes always have a non-empty path")
-                            .clone();
-                        routes
-                            .entry(first_segment)
-                            .or_default()
-                            .push(RustOriginRoute {
-                                import_ordinal: edge.import_ordinal,
-                                importer_module: edge.importer_module.clone(),
-                                extent: edge.extent.clone(),
-                                path,
-                                is_glob_import: matches!(&edge.kind, RustImportEdgeKind::Glob),
-                                namespace: target.namespace,
-                                origin: binding.origin,
-                                domain: effective,
-                                route_files: binding.route_files,
-                                provenance: edge.provenance,
-                                cfg_condition: edge.cfg_condition.clone(),
-                            });
+                        if let Some(route) = self.origin_route(edge, &target, binding)? {
+                            routes.entry(route.path[0].clone()).or_default().push(route);
+                        }
                     }
                 }
                 if self.cancelled() {
@@ -4155,9 +5401,23 @@ impl<'a> RustUsageWalks<'a> {
         else {
             return Ok(Vec::new());
         };
-        for declaration in self.macro_declarations_named(name)? {
+        let declarations = self.macro_declarations_named(name)?;
+        // Read the site's routes only when there is a candidate to check.
+        let site_roots = (!declarations.is_empty())
+            .then(|| self.macro_visibility_roots(file))
+            .flatten();
+        for declaration in declarations {
             if self.cancelled() {
                 return Err(RustCargoRouteError::Cancelled);
+            }
+            // A declaration whose crate or textual scope cannot reach the site
+            // has no `#[macro_use]` route here either; skip its module walk.
+            if !self.macro_declaration_may_be_visible_from(
+                file,
+                site_roots.as_deref(),
+                &declaration,
+            )? {
+                continue;
             }
             let identity = match self.macro_identity_of(&declaration)? {
                 Some(identity) => identity,
@@ -4411,9 +5671,10 @@ impl<'a> RustUsageWalks<'a> {
                     }
                 }
                 let module_files = [route.target_file];
-                for (target_file, target_name) in
-                    self.export_targets_from_files(self.analyzer, &module_files, name)?
-                {
+                let exports = self
+                    .export_targets_from_files(self.analyzer, &module_files, name)?
+                    .ok_or(RustCargoRouteError::Cancelled)?;
+                for (target_file, target_name) in exports {
                     for declaration in
                         self.analyzer
                             .declarations(&target_file)
@@ -4441,6 +5702,112 @@ impl<'a> RustUsageWalks<'a> {
         Ok(candidates)
     }
 
+    /// Base module key under which out-of-root external `mod` children of
+    /// `file` attach for one of `file`'s root identities. A crate root whose
+    /// physical root carries a file stem (`src/main.rs` -> `pkg.main`,
+    /// `build.rs` -> `pkg.build`) places its external submodules directly below
+    /// its crate root (`pkg::child`), matching `rust_container_placement_prefixes`.
+    fn macro_scope_submodule_base(
+        &self,
+        file: &ProjectFile,
+        root_module: &ModuleKey,
+        physical_root: &ModuleKey,
+    ) -> ModuleKey {
+        if *root_module == *physical_root
+            && !root_module.components.is_empty()
+            && self.is_actual_crate_root(file)
+        {
+            ModuleKey {
+                crate_root: root_module.crate_root.clone(),
+                components: Vec::new(),
+            }
+        } else {
+            root_module.clone()
+        }
+    }
+
+    /// Module roots under which `file` can appear in the macro scope graph: its
+    /// physical path identity plus every transitive `#[path]` / external `mod`
+    /// mount targeting `file`.
+    fn macro_scope_root_modules_of(
+        &self,
+        file: &ProjectFile,
+    ) -> Result<Vec<ModuleKey>, RustCargoRouteError> {
+        let mut visiting = HashSet::default();
+        self.collect_macro_scope_root_modules(file, &mut visiting)
+    }
+
+    fn collect_macro_scope_root_modules(
+        &self,
+        file: &ProjectFile,
+        visiting: &mut HashSet<ProjectFile>,
+    ) -> Result<Vec<ModuleKey>, RustCargoRouteError> {
+        if self.cancelled() {
+            return Err(RustCargoRouteError::Cancelled);
+        }
+        let physical_root = self
+            .queries
+            .module_key_of(file, &self.queries.path_identity_of(file).package);
+        let mut roots = vec![physical_root];
+        if !visiting.insert(file.clone()) {
+            return Ok(roots);
+        }
+        let result = (|| -> Result<Vec<ModuleKey>, RustCargoRouteError> {
+            let (targeting, complete) = self.module_declarations_targeting(file);
+            if !complete {
+                return Err(RustCargoRouteError::Unavailable);
+            }
+            for declaration in &targeting {
+                if self.cancelled() {
+                    return Err(RustCargoRouteError::Cancelled);
+                }
+                if declaration.declaring_file == *file
+                    || !self.owners_intersect(&declaration.declaring_file, file)?
+                {
+                    continue;
+                }
+                if visiting.contains(&declaration.declaring_file) {
+                    continue;
+                }
+                let parent_physical_root = self.queries.module_key_of(
+                    &declaration.declaring_file,
+                    &self
+                        .queries
+                        .path_identity_of(&declaration.declaring_file)
+                        .package,
+                );
+                let parent_roots =
+                    self.collect_macro_scope_root_modules(&declaration.declaring_file, visiting)?;
+                for declared in &declaration.declared_modules {
+                    let suffix = brokk_bifrost_core::analyzer::symbol_path::parse_symbol_path(
+                        brokk_bifrost_core::analyzer::Language::Rust,
+                        &declared.module_suffix,
+                    );
+                    if suffix.is_empty() {
+                        continue;
+                    }
+                    for parent_root in &parent_roots {
+                        let base = self.macro_scope_submodule_base(
+                            &declaration.declaring_file,
+                            parent_root,
+                            &parent_physical_root,
+                        );
+                        roots.push(base.with_suffix(&suffix));
+                    }
+                }
+            }
+            roots.sort_by(|left, right| {
+                left.crate_root
+                    .cmp(&right.crate_root)
+                    .then_with(|| left.components.cmp(&right.components))
+            });
+            roots.dedup();
+            Ok(roots)
+        })();
+        visiting.remove(file);
+        result
+    }
+
     /// One file's macro scope edges: the `mod` items it declares, with the
     /// bytes at which each becomes visible and whether it imports macros.
     ///
@@ -4456,12 +5823,17 @@ impl<'a> RustUsageWalks<'a> {
             file,
             || {
                 let mut edges = Vec::new();
+                let physical_root = self
+                    .queries
+                    .module_key_of(file, &self.queries.path_identity_of(file).package);
+                let root_modules = self.macro_scope_root_modules_of(file)?;
                 if let Some(prepared) = self.analyzer.prepared_syntax(self.token, file) {
                     let source = prepared.source();
-                    let root_module = self
-                        .queries
-                        .module_key_of(file, &self.queries.path_identity_of(file).package);
-                    let mut pending = vec![(prepared.tree().root_node(), root_module)];
+                    let mut pending = root_modules
+                        .iter()
+                        .cloned()
+                        .map(|root_module| (prepared.tree().root_node(), root_module))
+                        .collect::<Vec<_>>();
                     while let Some((node, owner)) = pending.pop() {
                         if self.cancelled() {
                             break;
@@ -4533,29 +5905,88 @@ impl<'a> RustUsageWalks<'a> {
                     if !self.owners_intersect(file, &declaration.target_file)? {
                         continue;
                     }
-                    let parent_module = self
-                        .queries
-                        .module_key_of(file, &declaration.declaring_module);
-                    let child_module = self.queries.module_key_of(
+                    let physical_child_module = self.queries.module_key_of(
                         &declaration.target_file,
                         &self
                             .queries
                             .path_identity_of(&declaration.target_file)
                             .package,
                     );
-                    edges.push(RustMacroScopeEdge {
-                        parent: RustMacroScopeKey {
-                            file: file.clone(),
-                            module: parent_module,
-                        },
-                        child: RustMacroScopeKey {
-                            file: declaration.target_file.clone(),
-                            module: child_module,
-                        },
-                        declaration_start: declaration.declaration_start_byte,
-                        visibility_start: declaration.visibility_start_byte,
-                        imports_macros: declaration.imports_macros,
-                    });
+                    // Mounted `#[path]` targets carry their declared module
+                    // identity under each root placement of `file` rather than
+                    // only its physical path identity (#14928). Each merged
+                    // declaration retains its own byte offset and `#[macro_use]`
+                    // metadata so sibling `#[path]` mounts of the same file do
+                    // not share declaration order or macro-use imports.
+                    let mut emitted_declared = false;
+                    for declared in &declaration.declared_modules {
+                        let suffix = brokk_bifrost_core::analyzer::symbol_path::parse_symbol_path(
+                            brokk_bifrost_core::analyzer::Language::Rust,
+                            &declared.module_suffix,
+                        );
+                        if let Some((_mod_name, inline_prefix)) = suffix.split_last() {
+                            emitted_declared = true;
+                            for root_module in &root_modules {
+                                let parent_module = root_module.with_suffix(inline_prefix);
+                                let parent = RustMacroScopeKey {
+                                    file: file.clone(),
+                                    module: parent_module,
+                                };
+                                let child_base = self.macro_scope_submodule_base(
+                                    file,
+                                    root_module,
+                                    &physical_root,
+                                );
+                                let mounted_child = child_base.with_suffix(&suffix);
+                                edges.push(RustMacroScopeEdge {
+                                    parent: parent.clone(),
+                                    child: RustMacroScopeKey {
+                                        file: declaration.target_file.clone(),
+                                        module: mounted_child.clone(),
+                                    },
+                                    declaration_start: declared.declaration_start_byte,
+                                    visibility_start: declared.visibility_start_byte,
+                                    imports_macros: declared.imports_macros,
+                                });
+                                // Shared target-dir submodules (e.g. `tests/common/mod.rs`
+                                // mounted as `mod common;` from `tests/t.rs`) keep their
+                                // physical path identity whose module components match the
+                                // mounted child under the target's parent directory root.
+                                if physical_child_module != mounted_child
+                                    && physical_child_module.components == mounted_child.components
+                                {
+                                    edges.push(RustMacroScopeEdge {
+                                        parent,
+                                        child: RustMacroScopeKey {
+                                            file: declaration.target_file.clone(),
+                                            module: physical_child_module.clone(),
+                                        },
+                                        declaration_start: declared.declaration_start_byte,
+                                        visibility_start: declared.visibility_start_byte,
+                                        imports_macros: declared.imports_macros,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if !emitted_declared {
+                        let parent_module = self
+                            .queries
+                            .module_key_of(file, &declaration.declaring_module);
+                        edges.push(RustMacroScopeEdge {
+                            parent: RustMacroScopeKey {
+                                file: file.clone(),
+                                module: parent_module,
+                            },
+                            child: RustMacroScopeKey {
+                                file: declaration.target_file.clone(),
+                                module: physical_child_module,
+                            },
+                            declaration_start: declaration.declaration_start_byte,
+                            visibility_start: declaration.visibility_start_byte,
+                            imports_macros: declaration.imports_macros,
+                        });
+                    }
                 }
                 edges.sort_by(|left, right| {
                     left.parent
@@ -4682,7 +6113,8 @@ impl<'a> RustUsageWalks<'a> {
 
     /// Scope edges whose child is `scope`. An inline module's parent is in the
     /// same file; a file-backed module's parent is one of the files backing the
-    /// module above it.
+    /// module above it, or any file declaring a `#[path = "..."] mod` that
+    /// targets `scope.file`.
     fn macro_scope_edges_into(
         &self,
         scope: &RustMacroScopeKey,
@@ -4691,6 +6123,15 @@ impl<'a> RustUsageWalks<'a> {
         if let Some(parent) = scope.module.parent() {
             declaring.extend(self.files_for_module(&parent).iter().cloned());
         }
+        let (targeting, targeting_complete) = self.module_declarations_targeting(&scope.file);
+        if !targeting_complete {
+            return Err(RustCargoRouteError::Unavailable);
+        }
+        declaring.extend(
+            targeting
+                .into_iter()
+                .map(|declaration| declaration.declaring_file),
+        );
         declaring.sort();
         declaring.dedup();
         let mut edges = Vec::new();
@@ -4977,10 +6418,64 @@ fn binding_names_module_component(binding: &RustImportBinding, component: &str) 
     binding
         .path
         .last()
-        .is_some_and(|path_component| path_component == component)
+        .is_some_and(|part| crate::imports::rust_binding_name_matches(part, component))
         || (!binding.local_name.is_glob()
             && binding.path.len() > 1
-            && binding.path[binding.path.len() - 2] == component)
+            && crate::imports::rust_binding_name_matches(
+                &binding.path[binding.path.len() - 2],
+                component,
+            ))
+}
+
+fn ancestor_relative_import_reaches(
+    binding: &RustImportBinding,
+    module: &ModuleKey,
+    module_path_only: bool,
+) -> bool {
+    let qualifiers = binding
+        .path
+        .iter()
+        .take_while(|part| matches!(part.as_str(), "self" | "super"));
+    let (length, depth) = qualifiers.fold((0, 0), |(length, depth), part| {
+        (length + 1, depth + usize::from(part == "super"))
+    });
+    depth != 0
+        && (length == binding.path.len() || (!module_path_only && length + 1 == binding.path.len()))
+        && module.contains(&binding.importer_module)
+        && module.components.len() + depth == binding.importer_module.components.len()
+}
+
+fn binding_could_bind_identity(
+    binding: &RustImportBinding,
+    identity: &RustSymbolIdentity,
+    target_last_components: &HashSet<&str>,
+    targets_crate_root: bool,
+) -> bool {
+    if binding.local_name.is_glob() {
+        return true;
+    }
+    let Some(last) = binding.path.last() else {
+        return false;
+    };
+    if crate::imports::rust_binding_name_matches(last, &identity.name) {
+        return true;
+    }
+    if matches!(binding.local_name, RustImportBindingName::Unnamed) {
+        return false;
+    }
+    let last = strip_raw_identifier_prefix(last);
+    matches!(last, "self" | "super" | "crate")
+        || target_last_components.contains(last)
+        || (targets_crate_root && (binding.is_extern_crate || binding.path.len() == 1))
+}
+
+fn edge_target_identity(edge: &RustImportEdge, binding: &RustModuleBinding) -> RustSymbolIdentity {
+    RustSymbolIdentity {
+        file: edge.target_file.clone(),
+        module: edge.target_module.clone(),
+        name: binding.name.clone(),
+        namespace: binding.namespace,
+    }
 }
 
 /// Whether a forward import edge binds one identity.
@@ -5076,6 +6571,709 @@ fn path_parent_candidates(file: &ProjectFile) -> Vec<ProjectFile> {
         }
     }
     candidates
+}
+
+fn classify_macro_range_escape_kind(
+    declaration: &CodeUnit,
+    root: tree_sitter::Node<'_>,
+    source: &str,
+    range: brokk_bifrost_core::analyzer::Range,
+    file_may_reexport: &mut Option<bool>,
+) -> MacroEscapeKind {
+    let Some(node) = rust_macro_definition_node_at_range(declaration, root, source, range) else {
+        return MacroEscapeKind::MayExportCrossCrate;
+    };
+    if macro_definition_may_export_cross_crate(node, source) {
+        return MacroEscapeKind::MayExportCrossCrate;
+    }
+
+    let decl_name = strip_raw_identifier_prefix(declaration.identifier());
+
+    // Tier 1: walk ancestors up to `source_file` looking for an inline `mod`
+    // or body container that traps this `macro_rules!` inside `decl_file`.
+    // Any ancestor with an expandable attribute (procedural attribute macro or
+    // `cfg_attr`, excluding plain `#[macro_use]` on a `mod_item`) can rewrite
+    // its body to add `#[macro_export]`, so classify as `MayExportCrossCrate`.
+    let mut trapped = false;
+    let mut current = node;
+    while let Some(ancestor) = crate::syntax::parent_outside_attributes(current) {
+        let unwrapped = crate::syntax::unwrap_attributes(ancestor);
+        if item_has_non_inert_non_builtin_attribute(unwrapped, source)
+            || container_has_expandable_inner_attribute(unwrapped, source)
+        {
+            return MacroEscapeKind::MayExportCrossCrate;
+        }
+        if !trapped {
+            trapped = match unwrapped.kind() {
+                "function_item" | "block" | "impl_item" | "trait_item" => {
+                    !body_container_has_escape(unwrapped, node, decl_name, source)
+                }
+                "mod_item" if unwrapped.child_by_field_name("body").is_some() => {
+                    !trapping_mod_has_escape(unwrapped, node, decl_name, source)
+                }
+                _ => false,
+            };
+        }
+        if unwrapped.kind() == "source_file" {
+            break;
+        }
+        current = unwrapped;
+    }
+    if trapped {
+        return MacroEscapeKind::TrappedInDeclaringFile;
+    }
+
+    // Tier 2: non-`#[macro_export]` `macro_rules!` can escape the file textually
+    // or via same-crate `use`, but cannot cross a crate boundary (`rustc` E0364).
+    let may_reexport_via_use =
+        *file_may_reexport.get_or_insert_with(|| file_has_item_use_or_macro(root, source));
+    MacroEscapeKind::CrateLocal {
+        may_reexport_via_use,
+    }
+}
+
+fn rust_macro_definition_node_at_range<'tree>(
+    declaration: &CodeUnit,
+    root: tree_sitter::Node<'tree>,
+    source: &str,
+    range: brokk_bifrost_core::analyzer::Range,
+) -> Option<tree_sitter::Node<'tree>> {
+    let mut node = root.descendant_for_byte_range(range.start_byte, range.end_byte)?;
+    let expected = strip_raw_identifier_prefix(declaration.identifier());
+    loop {
+        let unwrapped = crate::syntax::unwrap_attributes(node);
+        if unwrapped.kind() == "macro_definition" {
+            let name = unwrapped.child_by_field_name("name")?;
+            let actual = strip_raw_identifier_prefix(
+                crate::declarations::rust_node_text(name, source).trim(),
+            );
+            return (actual == expected).then_some(unwrapped);
+        }
+        if matches!(
+            unwrapped.kind(),
+            "function_item" | "decl_macro" | "macro_invocation" | "mod_item" | "source_file"
+        ) {
+            return None;
+        }
+        node = node.parent()?;
+    }
+}
+
+fn macro_definition_may_export_cross_crate(node: tree_sitter::Node<'_>, source: &str) -> bool {
+    if node.has_error() {
+        return true;
+    }
+    crate::syntax::outer_attributes(node).any(|attr| {
+        crate::syntax::attribute_item_has_path(attr, source, "macro_export")
+            || crate::syntax::attribute_item_has_path(attr, source, "cfg_attr")
+            || crate::resolution::rust_attribute_item_can_expand(attr, source)
+    })
+}
+
+fn attribute_disqualifies_trapping_root(attr: tree_sitter::Node<'_>, source: &str) -> bool {
+    crate::syntax::attribute_item_has_path(attr, source, "macro_use")
+        || crate::syntax::attribute_item_has_path(attr, source, "cfg_attr")
+        || crate::resolution::rust_attribute_item_can_expand(attr, source)
+}
+
+fn attribute_disqualifies_nested_inline_mod(attr: tree_sitter::Node<'_>, source: &str) -> bool {
+    if crate::syntax::attribute_item_has_path(attr, source, "cfg_attr") {
+        return true;
+    }
+    if crate::syntax::attribute_item_has_path(attr, source, "macro_use") {
+        // `#[macro_use]` on a descendant inline `mod` exports only into its
+        // parent module, which is still inside the outer trapping module.
+        return false;
+    }
+    crate::resolution::rust_attribute_item_can_expand(attr, source)
+}
+
+fn attr_may_expand_item_or_module(
+    attr: tree_sitter::Node<'_>,
+    allow_macro_use: bool,
+    source: &str,
+) -> bool {
+    if crate::syntax::attribute_item_has_path(attr, source, "cfg_attr") {
+        return true;
+    }
+    if allow_macro_use && crate::syntax::attribute_item_has_path(attr, source, "macro_use") {
+        return false;
+    }
+    crate::resolution::rust_attribute_item_can_expand(attr, source)
+}
+
+fn item_has_non_inert_non_builtin_attribute(node: tree_sitter::Node<'_>, source: &str) -> bool {
+    let allow_macro_use = node.kind() == "mod_item";
+    crate::syntax::outer_attributes(node)
+        .any(|attr| attr_may_expand_item_or_module(attr, allow_macro_use, source))
+}
+
+fn container_has_expandable_inner_attribute(node: tree_sitter::Node<'_>, source: &str) -> bool {
+    let (container, allow_macro_use) = match node.kind() {
+        "declaration_list" => {
+            let is_mod_body =
+                crate::syntax::parent_outside_attributes(node).is_some_and(|parent| {
+                    crate::syntax::unwrap_attributes(parent).kind() == "mod_item"
+                });
+            (node, is_mod_body)
+        }
+        "source_file" | "block" => (node, false),
+        _ => return false,
+    };
+    let mut cursor = container.walk();
+    container
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == "inner_attribute_item")
+        .any(|attr| attr_may_expand_item_or_module(attr, allow_macro_use, source))
+}
+
+/// Whether `macro_definition`'s transcriber token trees contain no `!`, `mod`,
+/// or `include` tokens (so invoking the trapped macro itself cannot expand into
+/// an aliased `include!`, another macro invocation, or a `mod` declaration).
+fn macro_definition_body_is_trapped_safe(node: tree_sitter::Node<'_>, source: &str) -> bool {
+    if node.kind() != "macro_definition" || node.has_error() {
+        return false;
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() != "macro_rule" {
+            continue;
+        }
+        let Some(right) = child.child_by_field_name("right") else {
+            return false;
+        };
+        if token_tree_contains_bang_mod_or_include(right, source) {
+            return false;
+        }
+    }
+    true
+}
+
+fn token_tree_contains_bang_mod_or_include(root: tree_sitter::Node<'_>, source: &str) -> bool {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.is_error() || node.is_missing() {
+            return true;
+        }
+        if node.kind() == "!"
+            || node.kind() == "mod"
+            || (crate::declarations::rust_identifier_like_node_kind(node.kind())
+                && strip_raw_identifier_prefix(crate::declarations::rust_node_text(node, source))
+                    == "include")
+        {
+            return true;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if !child.is_extra() {
+                pending.push(child);
+            }
+        }
+    }
+    false
+}
+
+/// Whether a non-item `macro_invocation` inside a trapping container is a safe
+/// unqualified call to the trapped macro itself (in textual scope after its
+/// definition, with no nested macro invocations, `mod`, or `include` tokens in
+/// its arguments). Any other macro invocation could be an aliased `include!`
+/// (e.g. `crate::inc!("part.rs")`) or a macro expanding to `mod` or `include!`.
+fn macro_invocation_is_safe_self_call(
+    invocation: tree_sitter::Node<'_>,
+    decl_node: tree_sitter::Node<'_>,
+    decl_name: &str,
+    decl_body_safe: bool,
+    source: &str,
+) -> bool {
+    if !decl_body_safe || decl_name == "include" || invocation.start_byte() < decl_node.end_byte() {
+        return false;
+    }
+    let Some(path) = invocation.child_by_field_name("macro") else {
+        return false;
+    };
+    if crate::graph_support::rust_path_is_leading_absolute(path) {
+        return false;
+    }
+    let Some(segments) = crate::graph_support::rust_path_segments(path) else {
+        return false;
+    };
+    let [single] = segments.as_slice() else {
+        return false;
+    };
+    if strip_raw_identifier_prefix(crate::declarations::rust_node_text(*single, source).trim())
+        != decl_name
+    {
+        return false;
+    }
+    let Some(arguments) = crate::declarations::rust_macro_invocation_arguments(invocation) else {
+        return false;
+    };
+    !token_tree_contains_bang_mod_or_include(arguments, source)
+}
+
+fn trapping_mod_has_escape(
+    module: tree_sitter::Node<'_>,
+    decl_node: tree_sitter::Node<'_>,
+    decl_name: &str,
+    source: &str,
+) -> bool {
+    if module.has_error() {
+        return true;
+    }
+    if crate::syntax::outer_attributes(module)
+        .any(|attr| attribute_disqualifies_trapping_root(attr, source))
+    {
+        return true;
+    }
+    let Some(body) = module.child_by_field_name("body") else {
+        return true;
+    };
+    let decl_body_safe = macro_definition_body_is_trapped_safe(decl_node, source);
+
+    enum TrappedScanFrame<'tree> {
+        ModuleItems {
+            body: tree_sitter::Node<'tree>,
+            is_trapping_root: bool,
+        },
+        NonItemSubtree(tree_sitter::Node<'tree>),
+    }
+
+    let mut pending = vec![TrappedScanFrame::ModuleItems {
+        body,
+        is_trapping_root: true,
+    }];
+    while let Some(frame) = pending.pop() {
+        match frame {
+            TrappedScanFrame::ModuleItems {
+                body,
+                is_trapping_root,
+            } => {
+                let mut cursor = body.walk();
+                for raw_child in body.named_children(&mut cursor) {
+                    if raw_child.is_error() || raw_child.is_missing() {
+                        return true;
+                    }
+                    if raw_child.kind() == "inner_attribute_item" {
+                        let disqualifies = if is_trapping_root {
+                            attribute_disqualifies_trapping_root(raw_child, source)
+                        } else {
+                            attribute_disqualifies_nested_inline_mod(raw_child, source)
+                        };
+                        if disqualifies {
+                            return true;
+                        }
+                        continue;
+                    }
+                    let item = crate::syntax::unwrap_attributes(raw_child);
+                    if item.is_error() || item.is_missing() {
+                        return true;
+                    }
+                    match item.kind() {
+                        "mod_item" => {
+                            let Some(inner_body) = item.child_by_field_name("body") else {
+                                return true;
+                            };
+                            if crate::syntax::outer_attributes(item)
+                                .any(|attr| attribute_disqualifies_nested_inline_mod(attr, source))
+                            {
+                                return true;
+                            }
+                            pending.push(TrappedScanFrame::ModuleItems {
+                                body: inner_body,
+                                is_trapping_root: false,
+                            });
+                        }
+                        "use_declaration" | "macro_invocation" => return true,
+                        "macro_definition" | "decl_macro" => {
+                            if item_has_non_inert_non_builtin_attribute(item, source)
+                                || !macro_definition_body_is_trapped_safe(item, source)
+                            {
+                                return true;
+                            }
+                        }
+                        _ => {
+                            if item_has_non_inert_non_builtin_attribute(item, source) {
+                                return true;
+                            }
+                            pending.push(TrappedScanFrame::NonItemSubtree(item));
+                        }
+                    }
+                }
+            }
+            TrappedScanFrame::NonItemSubtree(node) => {
+                let mut cursor = node.walk();
+                for raw_child in node.named_children(&mut cursor) {
+                    if raw_child.is_error() || raw_child.is_missing() {
+                        return true;
+                    }
+                    if raw_child.kind() == "inner_attribute_item" {
+                        if attribute_disqualifies_trapping_root(raw_child, source) {
+                            return true;
+                        }
+                        continue;
+                    }
+                    let inner = crate::syntax::unwrap_attributes(raw_child);
+                    if item_has_non_inert_non_builtin_attribute(inner, source) {
+                        return true;
+                    }
+                    match inner.kind() {
+                        "mod_item" => {
+                            let Some(inner_body) = inner.child_by_field_name("body") else {
+                                return true;
+                            };
+                            if crate::syntax::outer_attributes(inner)
+                                .any(|attr| attribute_disqualifies_nested_inline_mod(attr, source))
+                            {
+                                return true;
+                            }
+                            pending.push(TrappedScanFrame::ModuleItems {
+                                body: inner_body,
+                                is_trapping_root: false,
+                            });
+                        }
+                        "macro_invocation" => {
+                            if !macro_invocation_is_safe_self_call(
+                                inner,
+                                decl_node,
+                                decl_name,
+                                decl_body_safe,
+                                source,
+                            ) {
+                                return true;
+                            }
+                        }
+                        "use_declaration" => {
+                            if use_declaration_may_import_include(inner, source) {
+                                return true;
+                            }
+                        }
+                        "macro_definition" | "decl_macro" => {
+                            if !macro_definition_body_is_trapped_safe(inner, source) {
+                                return true;
+                            }
+                        }
+                        _ => pending.push(TrappedScanFrame::NonItemSubtree(inner)),
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn body_container_has_escape(
+    container: tree_sitter::Node<'_>,
+    decl_node: tree_sitter::Node<'_>,
+    decl_name: &str,
+    source: &str,
+) -> bool {
+    if container.has_error() || item_has_non_inert_non_builtin_attribute(container, source) {
+        return true;
+    }
+    let decl_body_safe = macro_definition_body_is_trapped_safe(decl_node, source);
+    let mut pending = vec![container];
+    while let Some(node) = pending.pop() {
+        let mut cursor = node.walk();
+        for raw_child in node.named_children(&mut cursor) {
+            if raw_child.is_error() || raw_child.is_missing() {
+                return true;
+            }
+            if raw_child.kind() == "inner_attribute_item" {
+                if attribute_disqualifies_trapping_root(raw_child, source) {
+                    return true;
+                }
+                continue;
+            }
+            let inner = crate::syntax::unwrap_attributes(raw_child);
+            if item_has_non_inert_non_builtin_attribute(inner, source) {
+                return true;
+            }
+            match inner.kind() {
+                "mod_item" => {
+                    if inner.child_by_field_name("body").is_none()
+                        || crate::syntax::outer_attributes(inner)
+                            .any(|attr| attribute_disqualifies_nested_inline_mod(attr, source))
+                    {
+                        return true;
+                    }
+                    pending.push(inner);
+                }
+                "macro_invocation" => {
+                    let in_item_list = crate::syntax::parent_outside_attributes(inner)
+                        .is_some_and(|parent| parent.kind() == "declaration_list");
+                    if in_item_list
+                        || !macro_invocation_is_safe_self_call(
+                            inner,
+                            decl_node,
+                            decl_name,
+                            decl_body_safe,
+                            source,
+                        )
+                    {
+                        return true;
+                    }
+                }
+                "use_declaration" => {
+                    if use_declaration_may_import_include(inner, source) {
+                        return true;
+                    }
+                }
+                "macro_definition" | "decl_macro" => {
+                    if !macro_definition_body_is_trapped_safe(inner, source) {
+                        return true;
+                    }
+                }
+                _ => pending.push(inner),
+            }
+        }
+    }
+    false
+}
+
+fn file_has_item_use_or_macro(root: tree_sitter::Node<'_>, source: &str) -> bool {
+    let mut pending = vec![root];
+    while let Some(container) = pending.pop() {
+        let mut cursor = container.walk();
+        for raw_child in container.named_children(&mut cursor) {
+            if raw_child.is_error() || raw_child.is_missing() {
+                return true;
+            }
+            if raw_child.kind() == "inner_attribute_item" {
+                if attribute_disqualifies_nested_inline_mod(raw_child, source) {
+                    return true;
+                }
+                continue;
+            }
+            let item = crate::syntax::unwrap_attributes(raw_child);
+            if item.is_error() || item.is_missing() {
+                return true;
+            }
+            match item.kind() {
+                "use_declaration" | "macro_invocation" => return true,
+                "mod_item" => {
+                    if let Some(body) = item.child_by_field_name("body") {
+                        if crate::syntax::outer_attributes(item)
+                            .any(|attr| attribute_disqualifies_nested_inline_mod(attr, source))
+                        {
+                            return true;
+                        }
+                        pending.push(body);
+                    } else if item_has_non_inert_non_builtin_attribute(item, source) {
+                        return true;
+                    }
+                }
+                _ => {
+                    if item_has_non_inert_non_builtin_attribute(item, source) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn use_declaration_may_import_include(node: tree_sitter::Node<'_>, source: &str) -> bool {
+    let mut pending = vec![node];
+    while let Some(current) = pending.pop() {
+        if current.is_error() || current.is_missing() || current.kind() == "use_wildcard" {
+            return true;
+        }
+        if crate::declarations::rust_identifier_like_node_kind(current.kind())
+            && strip_raw_identifier_prefix(crate::declarations::rust_node_text(current, source))
+                == "include"
+        {
+            return true;
+        }
+        let mut cursor = current.walk();
+        for child in current.named_children(&mut cursor) {
+            pending.push(child);
+        }
+    }
+    false
+}
+
+fn syntax_has_unmodeled_macro_expansion(
+    root: tree_sitter::Node<'_>,
+    source: &str,
+    literal_include_starts: &HashSet<usize>,
+) -> bool {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.is_error() || node.is_missing() {
+            return true;
+        }
+        if node.kind() == "inner_attribute_item" {
+            let parent = crate::syntax::parent_outside_attributes(node);
+            let allow_macro_use = parent
+                .and_then(crate::syntax::parent_outside_attributes)
+                .is_some_and(|owner| crate::syntax::unwrap_attributes(owner).kind() == "mod_item");
+            if attr_may_expand_item_or_module(node, allow_macro_use, source) {
+                return true;
+            }
+            continue;
+        }
+        let item = crate::syntax::unwrap_attributes(node);
+        if item.is_error() || item.is_missing() {
+            return true;
+        }
+        if item_has_non_inert_non_builtin_attribute(item, source) {
+            return true;
+        }
+        match item.kind() {
+            "macro_definition" | "decl_macro" => {
+                let shadows_standard_with_bang =
+                    item.child_by_field_name("name").is_some_and(|name| {
+                        let ident = strip_raw_identifier_prefix(
+                            crate::declarations::rust_node_text(name, source).trim(),
+                        );
+                        KNOWN_STANDARD_NON_MODULE_MACROS.contains(&ident)
+                    }) && !macro_definition_body_is_trapped_safe(item, source);
+                if shadows_standard_with_bang
+                    || node_token_trees_contain_mod_or_include(item, source)
+                {
+                    return true;
+                }
+            }
+            "macro_invocation" => {
+                if literal_include_starts.contains(&item.start_byte()) {
+                    continue;
+                }
+                let is_item_level =
+                    crate::syntax::parent_outside_attributes(item).is_some_and(|parent| {
+                        matches!(parent.kind(), "source_file" | "declaration_list")
+                    });
+                if is_item_level || node_token_trees_contain_mod_or_include(item, source) {
+                    return true;
+                }
+            }
+            _ => {
+                let mut cursor = item.walk();
+                for child in item.named_children(&mut cursor) {
+                    pending.push(child);
+                }
+            }
+        }
+    }
+    false
+}
+
+const KNOWN_STANDARD_NON_MODULE_MACROS: &[&str] = &[
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "cfg",
+    "column",
+    "compile_error",
+    "concat",
+    "dbg",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "env",
+    "eprint",
+    "eprintln",
+    "file",
+    "format",
+    "format_args",
+    "include_bytes",
+    "include_str",
+    "line",
+    "matches",
+    "module_path",
+    "option_env",
+    "panic",
+    "print",
+    "println",
+    "stringify",
+    "todo",
+    "unimplemented",
+    "unreachable",
+    "vec",
+    "write",
+    "writeln",
+];
+
+fn syntax_has_unmodeled_local_macro_invocation(
+    root: tree_sitter::Node<'_>,
+    source: &str,
+    literal_include_starts: &HashSet<usize>,
+    has_glob_import: bool,
+    imported_names: &HashSet<&str>,
+) -> bool {
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        if node.is_error() || node.is_missing() {
+            return true;
+        }
+        let item = crate::syntax::unwrap_attributes(node);
+        match item.kind() {
+            "macro_definition" | "decl_macro" => {}
+            "macro_invocation" => {
+                if literal_include_starts.contains(&item.start_byte()) {
+                    continue;
+                }
+                let Some(path) = item.child_by_field_name("macro") else {
+                    return true;
+                };
+                if crate::graph_support::rust_path_is_leading_absolute(path) {
+                    return true;
+                }
+                let Some(segments) = crate::graph_support::rust_path_segments(path) else {
+                    return true;
+                };
+                let [single] = segments.as_slice() else {
+                    return true;
+                };
+                let name = strip_raw_identifier_prefix(
+                    crate::declarations::rust_node_text(*single, source).trim(),
+                );
+                if !KNOWN_STANDARD_NON_MODULE_MACROS.contains(&name)
+                    || has_glob_import
+                    || imported_names.contains(name)
+                {
+                    return true;
+                }
+                let Some(arguments) = crate::declarations::rust_macro_invocation_arguments(item)
+                else {
+                    return true;
+                };
+                if token_tree_contains_bang_mod_or_include(arguments, source) {
+                    return true;
+                }
+            }
+            _ => {
+                let mut cursor = item.walk();
+                for child in item.named_children(&mut cursor) {
+                    pending.push(child);
+                }
+            }
+        }
+    }
+    false
+}
+
+fn node_token_trees_contain_mod_or_include(root: tree_sitter::Node<'_>, source: &str) -> bool {
+    let mut pending = vec![(root, false)];
+    while let Some((node, in_token_tree)) = pending.pop() {
+        let now_in_tree = in_token_tree || node.kind() == "token_tree";
+        if now_in_tree
+            && (node.kind() == "mod"
+                || (crate::declarations::rust_identifier_like_node_kind(node.kind())
+                    && strip_raw_identifier_prefix(crate::declarations::rust_node_text(
+                        node, source,
+                    )) == "include"))
+        {
+            return true;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            if !child.is_extra() {
+                pending.push((child, now_in_tree));
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -5458,6 +7656,31 @@ mod replaying_walk_cache_budget {
         fn replay(&self) {}
     }
 
+    struct OpenCompletion(WalkCauseKey);
+    impl OpenCompletion {
+        fn new(label: &[u8]) -> Self {
+            Self(WalkCauseKey::from_canonical_bytes(label.to_vec()))
+        }
+    }
+    impl WalkCompletionReceipt for OpenCompletion {
+        fn matches_binding(&self, _: &dyn std::any::Any) -> bool {
+            true
+        }
+        fn collect_causes(&self, into: &mut Vec<WalkCauseKey>) {
+            into.push(self.0.clone());
+        }
+        fn witness(&self) -> Option<&WalkCauseKey> {
+            Some(&self.0)
+        }
+        fn digest(&self) -> [u8; 32] {
+            walk_completion_digest(vec![self.0.clone()])
+        }
+        fn allocated_bytes(&self) -> usize {
+            32 + self.0.allocated_bytes()
+        }
+        fn replay(&self) {}
+    }
+
     #[test]
     fn evicting_a_cycle_fill_frees_its_shared_receipt() {
         let budget = RetentionBudget::for_test_capacity(CAPACITY);
@@ -5475,13 +7698,18 @@ mod replaying_walk_cache_budget {
                             reads: HashMap::default(),
                             direct: (0..6)
                                 .map(|key| {
-                                    (key, Some(vec![WalkCompletion::captured(ClosedCompletion)]))
+                                    (
+                                        key,
+                                        Some(vec![WalkCompletion::captured(OpenCompletion::new(
+                                            &[key],
+                                        ))]),
+                                    )
                                 })
                                 .collect(),
                             dependencies: HashMap::default(),
                         },
                     },
-                    Some(WalkCompletion::captured(ClosedCompletion)),
+                    Some(WalkCompletion::captured(OpenCompletion::new(b"root"))),
                 ))
             })
             .unwrap();
@@ -5519,28 +7747,154 @@ mod replaying_walk_cache_budget {
                 "transient selection adds no retained charge"
             );
         }
-        let observation = ObservedWalk {
-            owner: root.fill.clone(),
-            index: root.index,
-        };
-        drop((root, settled));
-        // Removing every region slot cannot release the charge while a request
-        // still observes this fill through the same strong owner used by Open.
+        // A caller holding `Walked` still keeps the charged fill pinned
+        // against eviction until `Walked` drops.
         let refused = AllocationCharge::acquire(&budget, 60_000);
         assert!(
             !refused.is_charged(),
-            "the observer still owns the charged backing"
+            "caller-held Walked still owns the charged backing"
         );
         drop(refused);
-        drop(observation);
-        // A charge that fits only once the receipt is freed. Reclaim must see
-        // that evicting the fill frees it, instead of refusing at once.
+        // Recording an observation keeps only status, never the charged fill,
+        // so once `Walked` drops eviction frees the fill and its receipt even
+        // while the open observation remains live (#14196).
+        let observation = ObservedCompletion::default().observe_walk(&root);
+        assert!(!observation.is_closed());
+        assert!(!observation.is_aborted());
+        drop((root, settled));
         let fresh = AllocationCharge::acquire(&budget, 60_000);
         assert!(
             fresh.is_charged(),
-            "evicting the fill frees its receipt; accounted {}",
+            "evicting the fill frees its receipt while observed; accounted {}",
             budget.accounted_bytes()
         );
+        assert!(!observation.is_closed());
+        assert!(!observation.is_aborted());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14196: observing many open fills pinned evicted payloads and exhausted the retention budget"
+    )]
+    fn observing_many_open_fills_does_not_pin_evicted_payloads() {
+        let budget = RetentionBudget::for_test_capacity(CAPACITY);
+        let cache = ReplayingWalkCache::<u16, Vec<u8>>::new(&budget, "test.walk.open", |_, v| {
+            v.len() as u32
+        });
+        let reads = ReadCapability::new(LargeReceipt);
+        let mut observed = ObservedCompletion::default();
+        for key in 0u16..32 {
+            let walked = cache
+                .get_or_try_fill(&reads, &key, &|_| true, || {
+                    let cause = format!("open-{key}");
+                    let completion =
+                        WalkCompletion::captured(OpenCompletion::new(cause.as_bytes()));
+                    if key % 2 == 0 {
+                        Ok::<_, std::convert::Infallible>((
+                            WalkFill::Settled(vec![key as u8; 50]),
+                            Some(completion),
+                        ))
+                    } else {
+                        let alias = 1000 + key;
+                        let mut direct = HashMap::default();
+                        direct.insert(key, Some(vec![completion.clone()]));
+                        direct.insert(alias, Some(vec![completion.clone()]));
+                        Ok((
+                            WalkFill::Group {
+                                value: vec![key as u8; 50],
+                                also: vec![(alias, vec![key as u8; 50])],
+                                completions: CycleCompletions {
+                                    reads: HashMap::default(),
+                                    direct,
+                                    dependencies: HashMap::default(),
+                                },
+                            },
+                            Some(completion),
+                        ))
+                    }
+                })
+                .unwrap();
+            assert!(!walked.is_closed());
+            observed = observed.observe_walk(&walked);
+            drop(walked);
+            assert!(
+                budget.accounted_bytes() <= CAPACITY,
+                "key {key}: evicted open fills must release their charge; accounted {}",
+                budget.accounted_bytes()
+            );
+        }
+        assert!(!observed.is_closed());
+        assert!(!observed.is_aborted());
+        let fresh = AllocationCharge::acquire(&budget, 60_000);
+        assert!(
+            fresh.is_charged(),
+            "observing 32 open fills must not pin any payload; accounted {}",
+            budget.accounted_bytes()
+        );
+    }
+
+    #[test]
+    fn observed_completion_lattice_transitions_and_abort_dominance() {
+        let closed_walk = Walked::request_state(WalkState::settled(
+            (),
+            WalkCompletion::captured(ClosedCompletion),
+        ));
+        let open_walk = Walked::request_state(WalkState::settled(
+            (),
+            WalkCompletion::captured(OpenCompletion::new(b"open")),
+        ));
+        let provisional_walk = Walked::request_state(WalkState::Provisional(()));
+        let uncaptured_walk = Walked::request_only(());
+
+        // Closed stays Closed across Closed, Provisional, and Uncaptured walks.
+        let mut state = ObservedCompletion::default();
+        assert!(state.is_closed());
+        assert!(!state.is_aborted());
+        state = state.observe_walk(&closed_walk);
+        state = state.observe_walk(&provisional_walk);
+        state = state.observe_walk(&uncaptured_walk);
+        let (next, reasons) = state.observe_leaf(LeafCompletion::Closed);
+        assert!(reasons.is_empty());
+        assert!(next.is_closed());
+        assert!(!next.is_aborted());
+
+        // Open transitions Closed -> Open, and Aborted dominates Open.
+        let open_from_walk = ObservedCompletion::default().observe_walk(&open_walk);
+        assert!(!open_from_walk.is_closed());
+        assert!(!open_from_walk.is_aborted());
+
+        let (open_from_leaf, reasons) = ObservedCompletion::default().observe_leaf(
+            LeafCompletion::Open(WalkCompletion::captured(OpenCompletion::new(b"leaf"))),
+        );
+        assert!(reasons.is_empty());
+        assert_eq!(open_from_leaf, ObservedCompletion::Open);
+
+        let (aborted_after_open, reasons) = open_from_walk
+            .observe_leaf(LeafCompletion::Aborted(vec![missing_route_failure_cause()]));
+        assert_eq!(reasons.len(), 1);
+        assert!(!aborted_after_open.is_closed());
+        assert!(aborted_after_open.is_aborted());
+
+        // Aborted stays Aborted across subsequent Open and Closed observations.
+        let aborted = ObservedCompletion::default().observe_aborted();
+        assert!(!aborted.is_closed());
+        assert!(aborted.is_aborted());
+        assert_eq!(
+            aborted.observe_walk(&open_walk),
+            ObservedCompletion::Aborted
+        );
+        assert_eq!(
+            aborted.observe_walk(&closed_walk),
+            ObservedCompletion::Aborted
+        );
+        let (still_aborted, reasons) = aborted.observe_leaf(LeafCompletion::Open(
+            WalkCompletion::captured(OpenCompletion::new(b"after-abort")),
+        ));
+        assert!(reasons.is_empty());
+        assert_eq!(still_aborted, ObservedCompletion::Aborted);
+        let (still_aborted, reasons) = aborted.observe_leaf(LeafCompletion::Closed);
+        assert!(reasons.is_empty());
+        assert_eq!(still_aborted, ObservedCompletion::Aborted);
     }
 }
 

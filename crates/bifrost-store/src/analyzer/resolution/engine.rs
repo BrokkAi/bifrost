@@ -175,6 +175,11 @@ impl ReferenceSearchAnswer {
     pub fn completion(&self) -> &ResolutionCompletion {
         &self.completion
     }
+
+    pub(crate) fn with_extra_completion(mut self, completion: &ResolutionCompletion) -> Self {
+        self.completion = self.completion.combine(completion);
+        self
+    }
 }
 
 #[derive(Debug)]
@@ -3668,6 +3673,7 @@ fn try_build_resolution_answer(
             })?;
         witnesses.push(
             ResolutionWitness::new(reference, candidate.target, steps, witness_completion)
+                .with_rust_route_topology(candidate.path.rust_route_topology)
                 .with_native_provenance(tracing.then(|| {
                     Box::new(super::model::NativeSelectionProvenance {
                         tier: candidate.path.native_trace_tier(),
@@ -3884,11 +3890,7 @@ fn clone_usize_with_poll(
     work: &mut usize,
 ) -> Option<Vec<usize>> {
     let mut cancelled = || selection_cancelled(work, cancellation);
-    super::model::clone_cells_with_poll(
-        values,
-        &mut super::model::copy_cell_with_poll::<usize, _>,
-        &mut cancelled,
-    )
+    super::model::clone_copy_slice_with_poll(values, &mut cancelled)
 }
 
 fn false_vector_with_poll(
@@ -4173,14 +4175,7 @@ where
     }
 }
 
-pub fn resolution_diagnostics() -> &'static dyn super::ResolutionDiagnostics {
-    unsafe extern "Rust" {
-        safe fn __brokk_bifrost_resolution_diagnostics_v1()
-        -> &'static dyn super::ResolutionDiagnostics;
-    }
-
-    __brokk_bifrost_resolution_diagnostics_v1()
-}
+pub use brokk_bifrost_store_api::resolution::resolution_diagnostics;
 
 #[cfg(test)]
 mod tests {

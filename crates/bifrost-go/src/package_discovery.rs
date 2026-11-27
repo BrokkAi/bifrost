@@ -261,51 +261,168 @@ pub fn go_discovery_domains(
     Ok(domains.into_values().collect())
 }
 
-/// The targets of the local `replace` directives in the `go.mod` of a domain
-/// without a `go.work`, in directory form (#11607).
+/// One local directory that a selected Go configuration file names for module
+/// graph loading: the target of a local `replace`, or a `use` member of a
+/// `go.work`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoLocalPathDirective {
+    /// `replace` or `use`.
+    pub directive: &'static str,
+    /// The configuration file that names it, workspace-relative.
+    pub file: PathBuf,
+    /// The target exactly as the file writes it.
+    pub written: String,
+    /// The target joined to the file's directory under the checkout root and
+    /// lexically normalized, as cmd/go does, so it is absolute when the root
+    /// is. It is a spelling and no permission: nothing here has touched the
+    /// path, and a consumer decides which authority, if any, may read it.
+    pub target: PathBuf,
+}
+
+/// Every local directory that module graph loading for one domain reads from
+/// the selected configuration, in file order (#11607, #15530).
 ///
-/// Without a workspace, Go applies `replace` only from the main module's
+/// A domain without a `go.work` takes `replace` only from the main module's
 /// `go.mod`, and module graph loading reads the `go.mod` of each replacement
 /// target even when no package is imported from it; the requirements in that
 /// file can change which version of another module is selected. A domain with a
-/// `go.work` is not covered: it is not export-verifiable (see
-/// `selected_domain_evidence` in bifrost-go-analysis).
+/// `go.work` takes the workspace's `use` members and `replace` directives, and
+/// the `replace` directives of every member module's `go.mod`.
 ///
-/// Paths are joined to `root` and lexically normalized, so they are absolute
-/// when `root` is. They include targets inside the checkout; the caller decides
-/// which of them its tree already pins. `inputs` are the selected configuration
-/// snapshots (workspace-relative path and source) that `go_discovery_domains`
-/// takes. `Err` names a `go.mod` that is not among them or cannot be parsed.
-pub fn go_module_local_replacement_directories(
+/// `inputs` are the selected configuration snapshots (workspace-relative path
+/// and source) that `go_discovery_domains` takes. `Err` names a configuration
+/// file that is not among them or cannot be parsed, or a domain that the
+/// configuration does not define.
+pub fn go_domain_local_path_directives(
     root: &std::path::Path,
     directory: &str,
+    work: &str,
     inputs: &[(PathBuf, String)],
-) -> Result<Vec<PathBuf>, String> {
-    use crate::build_files::{BuildFileLimits, GoDirective, parse_go_mod};
+) -> Result<Vec<GoLocalPathDirective>, String> {
+    use crate::build_files::{BuildFileLimits, GoDirective, parse_go_mod, parse_go_work};
     use brokk_bifrost_core::path_normalization::NormalizePath;
-    let relative = std::path::Path::new(directory).join("go.mod");
-    let (_, source) = inputs
-        .iter()
-        .find(|(path, _)| *path == relative)
-        .ok_or_else(|| format!("{relative:?} is not a selected configuration file"))?;
-    let document = parse_go_mod(source, &BuildFileLimits::default(), || false);
-    if !document.issues.is_empty() {
-        return Err(format!(
-            "invalid Go build file {relative:?}: {:?}",
-            document.issues
-        ));
+    let parse = |file: &std::path::Path| -> Result<Vec<GoLocalPathDirective>, String> {
+        let (_, source) = inputs
+            .iter()
+            .find(|(path, _)| path == file)
+            .ok_or_else(|| format!("{file:?} is not a selected configuration file"))?;
+        let limits = BuildFileLimits::default();
+        let document = if file.file_name().is_some_and(|name| name == "go.work") {
+            parse_go_work(source, &limits, || false)
+        } else {
+            parse_go_mod(source, &limits, || false)
+        };
+        if !document.issues.is_empty() {
+            return Err(format!(
+                "invalid Go build file {file:?}: {:?}",
+                document.issues
+            ));
+        }
+        let base = root.join(file.parent().expect("a configuration file has a parent"));
+        Ok(document
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let (directive, written) = match &entry.directive {
+                    GoDirective::Replace {
+                        source,
+                        local: true,
+                        ..
+                    } => ("replace", &source.value),
+                    GoDirective::Use(member) => ("use", &member.value),
+                    _ => return None,
+                };
+                Some(GoLocalPathDirective {
+                    directive,
+                    file: file.to_path_buf(),
+                    written: written.clone(),
+                    target: base.join(written).normalize(),
+                })
+            })
+            .collect())
+    };
+    if work.is_empty() {
+        return parse(&std::path::Path::new(directory).join("go.mod"));
     }
-    let base = root.join(directory);
-    Ok(document
-        .entries
-        .iter()
-        .filter_map(|entry| match &entry.directive {
-            GoDirective::Replace {
-                source,
-                local: true,
-                ..
-            } => Some(base.join(&source.value).normalize()),
-            _ => None,
-        })
-        .collect())
+    let domain = go_discovery_domains(root, inputs)?
+        .into_iter()
+        .find(|domain| domain.directory == directory && domain.gowork_path == work)
+        .ok_or_else(|| format!("{directory:?} with {work:?} is not a selected Go domain"))?;
+    // The go command reads the go.mod of every `use` member of the workspace
+    // file, including a member that has a go.work of its own and so belongs
+    // to another domain here. Those members join the domain's own modules.
+    let mut directives = parse(std::path::Path::new(work))?;
+    let mut manifests: Vec<PathBuf> = Vec::new();
+    let mut note = |manifest: PathBuf| {
+        if !manifests.contains(&manifest) {
+            manifests.push(manifest);
+        }
+    };
+    for directive in directives.iter().filter(|d| d.directive == "use") {
+        if let Ok(member) = directive.target.strip_prefix(root) {
+            let manifest = member.join("go.mod");
+            if inputs.iter().any(|(path, _)| *path == manifest) {
+                note(manifest);
+            }
+        }
+    }
+    for (module_directory, _) in &domain.modules {
+        note(std::path::Path::new(module_directory).join("go.mod"));
+    }
+    for manifest in manifests {
+        directives.extend(parse(&manifest)?);
+    }
+    Ok(directives)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    /// The go command reads the go.mod of every `use` member of the workspace
+    /// file, including one that has a go.work of its own and so is a member of
+    /// another domain here.
+    #[test]
+    #[hardwon(
+        "#15530: an outside replace in a member that has its own go.work was missed by the outer workspace domain"
+    )]
+    fn an_outer_workspace_checks_the_manifest_of_a_member_with_its_own_workspace() {
+        let input = |path: &str, source: &str| (PathBuf::from(path), source.to_owned());
+        let inputs = vec![
+            input("go.work", "go 1.23\n\nuse (\n\t./a\n\t./nested\n)\n"),
+            input("a/go.mod", "module example.com/a\n\ngo 1.23\n"),
+            input(
+                "nested/go.mod",
+                "module example.com/nested\n\ngo 1.23\n\nreplace example.com/ext => ../../outside\n",
+            ),
+            input("nested/go.work", "go 1.23\n\nuse .\n"),
+        ];
+        let root = std::path::Path::new("/ws");
+        let outer = go_domain_local_path_directives(root, "", "go.work", &inputs).unwrap();
+        let replaces = outer
+            .iter()
+            .filter(|directive| directive.directive == "replace")
+            .collect::<Vec<_>>();
+        assert_eq!(replaces.len(), 1, "{outer:?}");
+        assert_eq!(replaces[0].file, PathBuf::from("nested/go.mod"));
+        assert_eq!(replaces[0].target, PathBuf::from("/outside"));
+        // The member's own workspace still reads its own manifest.
+        let nested =
+            go_domain_local_path_directives(root, "nested", "nested/go.work", &inputs).unwrap();
+        assert!(
+            nested.iter().any(
+                |directive| directive.file == std::path::Path::new("nested/go.mod")
+                    && directive.directive == "replace"
+            ),
+            "{nested:?}"
+        );
+        // A manifest the checkout does not list is no manifest to read.
+        let without_nested = inputs
+            .iter()
+            .filter(|(path, _)| path != std::path::Path::new("nested/go.mod"))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(go_domain_local_path_directives(root, "", "go.work", &without_nested).is_ok());
+    }
 }

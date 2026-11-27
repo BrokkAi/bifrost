@@ -135,16 +135,20 @@ pub fn round_trip_when_ready_with_watchdog(
     loop {
         let response = round_trip_json_line(stdin, reader, stderr, payload.clone());
         let incomplete = &response["result"]["_meta"]["io.bifrost/incomplete"];
-        let preparing = incomplete["stage"] == "workspace_readiness"
-            && incomplete["completion"]["reasons"]
+        let has_reason = |expected: &str| {
+            incomplete["completion"]["reasons"]
                 .as_array()
-                .is_some_and(|reasons| {
-                    reasons.iter().any(|reason| reason == "workspace_not_ready")
-                });
-        let probing = payload["params"]["name"] == "get_active_workspace"
-            && response["result"]["structuredContent"]["analyzer_ready"] == false
-            && response["result"]["structuredContent"]["workspace_build"]["status"] != "failed";
-        if !preparing && !probing {
+                .is_some_and(|reasons| reasons.iter().any(|reason| reason == expected))
+        };
+        let preparing =
+            incomplete["stage"] == "workspace_readiness" && has_reason("workspace_not_ready");
+        let probing = payload["params"]["name"] == "get_active_workspace";
+        let status = &response["result"]["structuredContent"];
+        let analyzer_pending =
+            status["analyzer_ready"] == false && status["workspace_build"]["status"] != "failed";
+        let probe_busy = incomplete["stage"] == "workspace_activation" && has_reason("busy");
+        let retry = preparing || probing && (analyzer_pending || probe_busy);
+        if !retry {
             return response;
         }
         assert!(

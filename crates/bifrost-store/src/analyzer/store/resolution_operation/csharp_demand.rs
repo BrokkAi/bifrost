@@ -153,6 +153,7 @@ pub const CSHARP_DEMAND_INSTALLER: NativeDemandInstaller =
 
 impl DemandInstall for CSharpDemandInstaller {
     fn pre_admit(&self, ready: &ReadySelectedResolution<'_, '_>) -> Result<bool> {
+        let _read = ready.inventory.derivation_read()?;
         Ok(ready.certified_csharp_view()?.is_some())
     }
 
@@ -228,6 +229,9 @@ impl DemandInstall for CSharpDemandInstaller {
         if cancellation.is_cancelled() || session.is_some_and(|session| !session.scope_step()) {
             return Ok(NativeDemandPreparationOutcome::Cancelled);
         }
+        // C# publication reads can precede the host's read frame. Borrow its
+        // inventory stage or hold one only for this language hook.
+        let _read = operation.ready.inventory.derivation_read()?;
         let ready = &operation.ready;
         let available = match ready.snapshot("csharp") {
             Some(snapshot) => {
@@ -274,6 +278,9 @@ impl DemandInstall for CSharpDemandInstaller {
             preparation.is::<CSharpCallerDemand>(),
             "C# owns its caller preparation"
         );
+        // Keep the publication fence and all C# payload reads in one WAL
+        // snapshot; an enclosing inventory stage is borrowed without nesting.
+        let _read = request.ready.inventory.derivation_read()?;
         let NativeDemandPointRequest {
             ready,
             blueprint,
@@ -3517,6 +3524,7 @@ pub fn probe_references(
     cancellation: &CancellationToken,
 ) -> Result<Option<Vec<CSharpDemandProbe>>> {
     use super::demand::{ClosedForwardSource, ClosedRelations};
+    let _read = operation.ready.inventory.derivation_read()?;
     let ready = &operation.ready;
     let lexical = ready.lexical_source();
     let mut references = Vec::with_capacity(locators.len());
@@ -3620,7 +3628,7 @@ pub fn probe_references(
                     targets.sort_unstable();
                     targets.dedup();
                     let mut named_reasons =
-                        named_reason_details(ready, answer.binding().completion())?;
+                        named_reason_details(ready, answer.binding().completion(), cancellation)?;
                     // Level obligations accompany the binding as structured C# gaps.
                     // Their names belong to those records, even when the generic
                     // binding channel reports only the enclosing boundary.
@@ -3665,6 +3673,7 @@ pub fn probe_certified_reader_receipt(
     operation: &SelectedResolutionOperation<'_, '_>,
     caller: &str,
 ) -> Result<usize> {
+    let _read = operation.ready.inventory.derivation_read()?;
     let ready = &operation.ready;
     let certified = ready
         .certified_csharp_view()?

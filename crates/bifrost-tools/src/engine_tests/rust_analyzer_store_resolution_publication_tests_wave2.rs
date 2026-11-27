@@ -142,7 +142,7 @@ mod rust_departing_wave2_root_tests {
                         assert_eq!(
                         brokk_bifrost_analysis::analyzer::store::resolution_prepare::resolution_rows::namespace_from_code(
                             namespace
-                        ),
+                        ).unwrap(),
                         expected_namespace
                     );
                     }
@@ -371,6 +371,72 @@ mod rust_departing_wave2_root_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: stale Rust capsule replacement must clear only retired references to the old blob"
+    )]
+    fn stale_rust_capsule_republishes_before_gc() {
+        use brokk_bifrost_analysis::analyzer::store::resolution_publication::ResolutionCapsuleReferenceOwner;
+        crate::engine_tests::rust_analyzer_store_resolution_operation_tests::rust_departing_root_tests::with_dense_selected_macro_fixture(
+            |store, owner, fixtures| {
+                let fixture = fixtures.iter().find(|fixture| fixture.references.iter().all(|row| {
+                    !matches!(row.reference_owner, ResolutionCapsuleReferenceOwner::HostLocal(_))
+                })).expect("a capsule without a host-local def site");
+                let publish = |owner| ready(store.publish_selected_resolution_capsule(
+                    owner, &fixture.host_path, prepared_capsule(fixture), &CancellationToken::default(),
+                ).unwrap()).into_parts().0;
+                let old = publish(owner);
+                let blob_id = old.blob_id();
+                // Capsules normally have no standalone topology placement.
+                // Seed one retained direct referrer to exercise the replacement
+                // transaction's shared retirement guard and bounded drain.
+                let topology_id = store.conn.execute_fixture(move |conn| {
+                    let id = conn.query_row(
+                        "INSERT INTO rust_crate_topologies(topology_digest,crate_key,producer_epoch,
+                           target_kind,crate_name,edition,prelude,cfg_atoms,inventory_complete,
+                           export_surface_digest,publication_state,broad_complete)
+                         VALUES(randomblob(32),randomblob(32),'fixture','lib','capsule_fixture',
+                                '2021','std',jsonb('[]'),1,randomblob(32),'complete',1)
+                         RETURNING topology_id", [], |row| row.get::<_,i64>(0),
+                    ).unwrap();
+                    conn.execute(
+                        "INSERT INTO rust_crate_containers(topology_id,container_path,kind,placement)
+                         VALUES(?1,'crate','module','root')", [id],
+                    ).unwrap();
+                    conn.execute(
+                        "INSERT INTO rust_crate_container_members VALUES(?1,'crate',?2)",
+                        rusqlite::params![id,blob_id],
+                    ).unwrap();
+                    id
+                });
+                let epoch_a: String = store.conn.execute(|conn| conn.query_row(
+                    "SELECT epoch FROM analysis_epochs WHERE lang='rust'", [], |row| row.get(0),
+                ).unwrap());
+                let middle = store.ensure_language_epoch_value("rust", "capsule-epoch-b").unwrap();
+                let current = store.ensure_language_epoch_value("rust", &epoch_a).unwrap();
+                assert!(current.get() > middle.get());
+                let mut next = owner.clone();
+                next.generation = current;
+                let selected = next.clone();
+                store.conn.execute(move |conn| conn.execute(
+                    "INSERT INTO workspace_revisions(workspace_id,lang,generation,revision)
+                     VALUES(?1,?2,?3,?4)",
+                    rusqlite::params![selected.workspace_id.as_str(), selected.lang, selected.generation.get(), selected.revision],
+                )).unwrap();
+                let replacement = publish(&next);
+                assert_eq!(old.blob_oid(), replacement.blob_oid());
+                assert_ne!(blob_id, replacement.blob_id());
+                let retained: (String, i64) = store.conn.execute(move |conn| conn.query_row(
+                    "SELECT publication_state,
+                       (SELECT count(*) FROM rust_crate_container_members WHERE topology_id=?1)
+                     FROM rust_crate_topologies WHERE topology_id=?1", [topology_id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )).unwrap();
+                assert_eq!(retained, ("reclaiming".into(), 0));
+            },
+        );
+    }
+
+    #[test]
     fn headerless_capsule_costs_drive_oversize_progress_in_mixed_stale_cleanup() {
         crate::engine_tests::rust_analyzer_store_resolution_operation_tests::rust_departing_root_tests::with_dense_selected_macro_fixture(
             |store, owner, fixtures| {
@@ -414,7 +480,7 @@ mod rust_departing_wave2_root_tests {
                 let mut capsule_deleted = false;
                 loop {
                     let candidate: Option<(String, String, usize)> = store.conn.execute(|conn| {
-                        conn.query_row(stale_generation_blob_costs_sql(), [], |row| {
+                        conn.query_row(&stale_generation_blob_costs_sql(conn).unwrap(), [], |row| {
                             Ok((row.get(0)?, row.get(1)?, row.get(3)?))
                         })
                         .optional()

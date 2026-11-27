@@ -24,7 +24,7 @@ pub trait AnalyzerStoreEngineExt {
         state: Arc<FileState>,
         required_existing_additional_storage_languages: &[String],
         cancellation: &CancellationToken,
-        memory_owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        cache_budget: &cache_budget::StoreCacheBudget,
     ) -> Result<PreparedParsedBlobPreparation>;
 
     #[cfg(any(test, feature = "test-support"))]
@@ -70,7 +70,7 @@ impl AnalyzerStoreEngineExt for AnalyzerStore {
         state: Arc<FileState>,
         required_existing_additional_storage_languages: &[String],
         cancellation: &CancellationToken,
-        memory_owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
+        cache_budget: &cache_budget::StoreCacheBudget,
     ) -> Result<PreparedParsedBlobPreparation> {
         prepare_parsed_blob_at_generations(
             file,
@@ -81,7 +81,7 @@ impl AnalyzerStoreEngineExt for AnalyzerStore {
             state,
             required_existing_additional_storage_languages,
             cancellation,
-            memory_owner,
+            cache_budget,
         )
     }
 
@@ -164,7 +164,7 @@ impl AnalyzerStoreEngineExt for AnalyzerStore {
             Arc::new(state.clone()),
             &[],
             &CancellationToken::default(),
-            self.retention_budget(),
+            &self.cache_budget,
         )? {
             PreparedParsedBlobPreparation::Prepared(prepared) => *prepared,
             PreparedParsedBlobPreparation::Cancelled => {
@@ -224,7 +224,9 @@ pub fn prepare_parsed_blob<A: LanguageAdapter>(
         state,
         &[],
         &CancellationToken::default(),
-        &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
+        &cache_budget::StoreCacheBudget::new(
+            &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
+        ),
     )? {
         PreparedParsedBlobPreparation::Prepared(prepared) => Ok(*prepared),
         PreparedParsedBlobPreparation::Cancelled => {
@@ -246,11 +248,11 @@ fn test_blob_syntax<A: LanguageAdapter>(
     }
 }
 
-use crate::analyzer::resolution::BindingFragmentId;
 use crate::analyzer::resolution::lower_resolution_facts_with_identity_catalog;
 use crate::analyzer::store::resolution_prepare::ResolutionInteriorPreparation;
 use crate::analyzer::store::resolution_prepare::prepare_resolution_bundle_with_source_facts_and_epoch;
 use crate::analyzer::store::semantic_ir::PreparedSemanticIr;
+use brokk_bifrost_store_api::resolution::BindingFragmentId;
 
 use crate::hash::HashSet;
 
@@ -265,7 +267,32 @@ pub fn prepare_parsed_blob_at_generations<A: LanguageAdapter>(
     state: Arc<FileState>,
     required_existing_additional_storage_languages: &[String],
     cancellation: &CancellationToken,
-    memory_owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    cache_budget: &cache_budget::StoreCacheBudget,
+) -> Result<PreparedParsedBlobPreparation> {
+    prepare_parsed_blob_with_adapter(
+        file,
+        syntax,
+        key,
+        generations,
+        adapter,
+        state,
+        required_existing_additional_storage_languages,
+        cancellation,
+        cache_budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_parsed_blob_with_adapter(
+    file: &ProjectFile,
+    syntax: &PreparedSyntaxTree,
+    key: &BlobKey,
+    generations: &HashMap<String, GenerationId>,
+    adapter: &dyn LanguageAdapter,
+    state: Arc<FileState>,
+    required_existing_additional_storage_languages: &[String],
+    cancellation: &CancellationToken,
+    cache_budget: &cache_budget::StoreCacheBudget,
 ) -> Result<PreparedParsedBlobPreparation> {
     assert_eq!(
         key.variant,
@@ -495,7 +522,7 @@ pub fn prepare_parsed_blob_at_generations<A: LanguageAdapter>(
                 syntax,
                 key,
                 cancellation,
-                memory_owner,
+                cache_budget,
             )?
             else {
                 return Ok(PreparedParsedBlobPreparation::Cancelled);
@@ -526,7 +553,7 @@ pub fn prepare_parsed_blob_at_generations<A: LanguageAdapter>(
                 "duplicate prepared storage projection {projection_lang} for blob {oid}"
             )));
         }
-        let projection = prepare_parsed_blob_at_generations(
+        let projection = prepare_parsed_blob_with_adapter(
             file,
             syntax,
             &BlobKey {
@@ -539,7 +566,7 @@ pub fn prepare_parsed_blob_at_generations<A: LanguageAdapter>(
             Arc::clone(projection_state),
             &[],
             cancellation,
-            memory_owner,
+            cache_budget,
         )?;
         match projection {
             PreparedParsedBlobPreparation::Prepared(projection) => additional.push(*projection),
@@ -575,7 +602,7 @@ pub fn prepare_parsed_blob_at_generations<A: LanguageAdapter>(
         let mut projection_state = state.as_ref().clone();
         projection_state.source.clear();
         projection_state.additional_projections.clear();
-        let projection = prepare_parsed_blob_at_generations(
+        let projection = prepare_parsed_blob_with_adapter(
             file,
             syntax,
             &BlobKey {
@@ -588,7 +615,7 @@ pub fn prepare_parsed_blob_at_generations<A: LanguageAdapter>(
             Arc::new(projection_state),
             &[],
             cancellation,
-            memory_owner,
+            cache_budget,
         )?;
         match projection {
             PreparedParsedBlobPreparation::Prepared(projection) => additional.push(*projection),
@@ -793,7 +820,7 @@ pub fn prepare_parsed_blob_at_generations<A: LanguageAdapter>(
         }
     }
     let mut children = Vec::new();
-    for (parent, entries) in &state.children {
+    for (parent, entries) in state.children.iter() {
         stop_if_cancelled!();
         let Some(&parent_key) = unit_keys.get(parent) else {
             continue;
@@ -1207,7 +1234,7 @@ impl PythonEnvironmentPublicationEngineExt for PythonEnvironmentPublication {
             state,
             &[],
             &CancellationToken::default(),
-            self.store.retention_budget(),
+            &self.store.cache_budget,
         )?;
         let PreparedParsedBlobPreparation::Prepared(prepared) = prepared else {
             return Err(StoreError::new("native Python preparation was cancelled"));

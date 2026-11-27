@@ -1,6 +1,7 @@
 //! Request-owned JVM catalog reads over a pinned pair of WAL snapshots.
 use super::*;
 use crate::analyzer::store::active_models::CatalogShardDatabase;
+use crate::analyzer::store::active_models::jvm_request_owns_payload;
 use crate::analyzer::store::model_catalog::CatalogPackSourceKind;
 use brokk_bifrost_semantic::analyzer::semantic_model::artifact::manifest_content_digest;
 use rusqlite::types::Value;
@@ -26,6 +27,7 @@ pub enum ExpectedCatalogEntry {
     },
     SourceIdentity {
         producer: crate::analyzer::semantic_model::Producer,
+        schema_version: u32,
         source_identity: Option<String>,
     },
 }
@@ -52,10 +54,12 @@ impl std::fmt::Debug for ExpectedCatalogEntry {
                 .finish(),
             Self::SourceIdentity {
                 producer,
+                schema_version,
                 source_identity,
             } => f
                 .debug_tuple("SourceIdentity")
                 .field(producer)
+                .field(schema_version)
                 .field(source_identity)
                 .finish(),
             Self::MissingProduction => f.write_str("MissingProduction"),
@@ -123,6 +127,8 @@ pub struct PinnedCatalogReader {
     cancellation: CancellationToken,
     pool_return: Option<PinnedReaderPoolReturn>,
     pub membership: Vec<PinnedCatalogRow>,
+    /// Exact JMOD source aliases and whether the pinned catalog resolved them.
+    pub jdk_aliases: Vec<(String, bool)>,
     _session_catalog: Arc<Mutex<Option<SessionSemanticCatalog>>>,
     _ephemeral_root: Option<Arc<TempDir>>,
 }
@@ -309,6 +315,7 @@ impl PinnedCatalogSource {
             return Err(CatalogError::Unavailable.into());
         }
         let mut expanded = Vec::new();
+        let mut jdk_source_fallbacks = std::collections::HashSet::new();
         for entry in expected {
             if let ExpectedCatalogEntry::Dependency {
                 adapter,
@@ -337,42 +344,134 @@ impl PinnedCatalogSource {
                         } else {
                             self.available_manifest_on(&connection, &digest)?
                         };
+                        let allow_explicit_acquisition = dependency.evidence.package.is_some()
+                            || dependency.evidence.module.is_some()
+                            || dependency.evidence.toolchain.is_some()
+                            || dependency.evidence.production_input_digest.is_some();
                         let mut kinds = session
                             .iter()
-                            .filter(|pack| pack.manifest.content_sha256 == digest)
+                            .filter(|pack| {
+                                pack.manifest.content_sha256 == digest
+                                    && self.release_selection.admits_source(
+                                        &pack.manifest.pack_id,
+                                        &pack.manifest.version,
+                                        &digest,
+                                        CatalogPackSourceKind::from(pack.source.kind).as_str(),
+                                        &pack.source.source_id,
+                                        allow_explicit_acquisition,
+                                    )
+                            })
                             .map(|pack| pack.source.kind.into())
                             .collect::<Vec<CatalogPackSourceKind>>();
-                        {
-                            let mut statement = connection.prepare("SELECT DISTINCT source_kind FROM main.catalog_sources WHERE manifest_digest=?1 ORDER BY source_kind")
-                                .map_err(|error| CatalogError::sqlite("prepare provider sources", error))?;
-                            for kind in statement
-                                .query_map([&digest], |row| row.get::<_, String>(0))
-                                .map_err(|error| {
-                                    CatalogError::sqlite("query provider sources", error)
-                                })?
-                            {
-                                let kind = kind.map_err(|error| {
-                                    CatalogError::sqlite("read provider source", error)
-                                })?;
-                                use crate::analyzer::store::model_catalog::{
-                                    activation_catalog_kind,
-                                    parse_semantic_pack_activation_source_kind,
-                                };
-                                if let Some(kind) =
-                                    parse_semantic_pack_activation_source_kind(&kind)
-                                {
-                                    kinds.push(activation_catalog_kind(kind));
-                                }
-                            }
-                        }
                         if let Some(manifest) = manifest
                             && crate::analyzer::semantic_pack_realm(&manifest.language) == "jvm"
                         {
+                            {
+                                let mut statement = connection
+                                    .prepare("SELECT DISTINCT source_kind, source_id FROM main.catalog_sources WHERE manifest_digest=?1 ORDER BY source_kind, source_id")
+                                    .map_err(|error| CatalogError::sqlite("prepare provider sources", error))?;
+                                let source_rows = statement
+                                    .query_map([&digest], |row| {
+                                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                                    })
+                                    .map_err(|error| {
+                                        CatalogError::sqlite("query provider sources", error)
+                                    })?
+                                    .collect::<Result<Vec<_>, _>>()
+                                    .map_err(|error| {
+                                        CatalogError::sqlite("read provider source", error)
+                                    })?;
+                                let has_any_pre_shipped = source_rows.iter().any(|(k, _)| {
+                                    k == crate::analyzer::semantic_model::PRE_SHIPPED_SOURCE_KIND
+                                });
+                                let has_installed =
+                                    source_rows.iter().any(|(k, _)| k == "installed");
+                                let has_local_generated = source_rows.iter().any(|(k, id)| {
+                                    k == "generated" && id.starts_with("local-production:")
+                                });
+                                let has_acquired_generated = source_rows.iter().any(|(k, id)| {
+                                    k == crate::analyzer::semantic_model::PRE_SHIPPED_SOURCE_KIND
+                                        && id.starts_with(
+                                            crate::analyzer::semantic_model::ACQUIRED_RELEASE_GENERATED_SOURCE_PREFIX,
+                                        )
+                                });
+                                for (kind_str, source_id) in source_rows {
+                                    if kind_str == "generated"
+                                        && source_id.starts_with("local-production:")
+                                    {
+                                        continue;
+                                    }
+                                    use crate::analyzer::store::model_catalog::{
+                                        activation_catalog_kind,
+                                        parse_semantic_pack_activation_source_kind,
+                                    };
+                                    if let Some(kind) =
+                                        parse_semantic_pack_activation_source_kind(&kind_str)
+                                    {
+                                        let kind = activation_catalog_kind(kind);
+                                        let admitted = if kind == CatalogPackSourceKind::Generated
+                                            && self.release_selection.is_scoped()
+                                            && has_any_pre_shipped
+                                            && !has_installed
+                                            && !has_local_generated
+                                        {
+                                            (allow_explicit_acquisition
+                                                && has_acquired_generated
+                                                && !self
+                                                    .release_selection
+                                                    .owns_pack_id(&manifest.pack_id))
+                                                || self
+                                                    .release_selection
+                                                    .admits_startup_generated_alias(
+                                                        &manifest.pack_id,
+                                                        &manifest.version,
+                                                        &digest,
+                                                        &source_id,
+                                                    )
+                                        } else {
+                                            self.release_selection.admits_source(
+                                                &manifest.pack_id,
+                                                &manifest.version,
+                                                &digest,
+                                                kind.as_str(),
+                                                &source_id,
+                                                allow_explicit_acquisition,
+                                            )
+                                        };
+                                        if admitted && kind == CatalogPackSourceKind::Generated {
+                                            let production_digest = connection
+                                                .query_row(
+                                                    "SELECT production_digest
+                                                     FROM main.catalog_generated_productions
+                                                     WHERE manifest_digest = ?1
+                                                       AND 'production:' || production_digest = ?2",
+                                                    [&digest, &source_id],
+                                                    |row| row.get(0),
+                                                )
+                                                .optional()
+                                                .map_err(|error| {
+                                                    CatalogError::sqlite("read provider production alias", error)
+                                                })?
+                                                .ok_or_else(|| {
+                                                    CatalogError::Integrity(format!(
+                                                        "generated provider source {source_id} has no production for manifest {digest}"
+                                                    ))
+                                                })?;
+                                            expanded.push(ExpectedCatalogEntry::Production {
+                                                production_digest,
+                                            });
+                                        } else if admitted {
+                                            kinds.push(kind);
+                                        }
+                                    }
+                                }
+                            }
+                            kinds.sort_unstable();
+                            kinds.dedup();
                             for kind in kinds {
                                 if !matches!(
                                     kind,
-                                    CatalogPackSourceKind::Generated
-                                        | CatalogPackSourceKind::Installed
+                                    CatalogPackSourceKind::Installed
                                         | CatalogPackSourceKind::PreShipped
                                         | CatalogPackSourceKind::Embedded
                                 ) {
@@ -381,16 +480,33 @@ impl PinnedCatalogSource {
                                 // Selector-rejected shards remain in ActivationExclusions and pass
                                 // the bind's rule (ii); a partly selected curated provider answers
                                 // Open through the partial-selection guard (#10712).
-                                for shard in &manifest.shards {
-                                    if shard.payload_kind != crate::analyzer::semantic_model::PayloadKind::GeneratorRules {
-                                            expanded.push(ExpectedCatalogEntry::Shard { kind, manifest_digest: digest.clone(), shard_id: shard.shard_id.clone() });
-                                        }
+                                for shard in manifest.shards.iter().filter(|shard| {
+                                    jvm_request_owns_payload(payload_kind_name(shard.payload_kind))
+                                }) {
+                                    expanded.push(ExpectedCatalogEntry::Shard {
+                                        kind,
+                                        manifest_digest: digest.clone(),
+                                        shard_id: shard.shard_id.clone(),
+                                    });
                                 }
                             }
                         }
                     }
                 }
                 if !choice.settled {
+                    if choice.production.is_none()
+                        && let ExpectedCatalogEntry::SourceIdentity {
+                            source_identity: Some(identity),
+                            ..
+                        } = fallback.as_ref()
+                        && dependency.artifacts.iter().any(|artifact| {
+                            artifact.kind
+                                == crate::analyzer::semantic_model::ExternalArtifactKind::JdkJmodSet
+                        })
+                        && adapter.can_produce(dependency)
+                    {
+                        jdk_source_fallbacks.insert(identity.as_str());
+                    }
                     expanded.push(
                         choice
                             .production
@@ -448,6 +564,7 @@ impl PinnedCatalogSource {
                 ]),
                 ExpectedCatalogEntry::SourceIdentity {
                     producer,
+                    schema_version,
                     source_identity,
                 } => serde_json::json!([
                     "generated",
@@ -456,7 +573,8 @@ impl PinnedCatalogSource {
                     null,
                     source_identity,
                     producer.name,
-                    producer.version
+                    producer.version,
+                    schema_version
                 ]),
                 ExpectedCatalogEntry::MissingProduction => {
                     serde_json::json!(["generated", null, null, null, null, null, null])
@@ -466,6 +584,7 @@ impl PinnedCatalogSource {
             .collect::<Vec<_>>();
         let keys = serde_json::to_string(&keys).expect("membership keys serialize");
         type BoundShard = (
+            Option<String>,
             Option<String>,
             Option<String>,
             Option<String>,
@@ -479,14 +598,15 @@ impl PinnedCatalogSource {
                           value->>'$[0]' AS kind, value->>'$[1]' AS production,
                           value->>'$[2]' AS manifest, value->>'$[3]' AS shard,
                           value->>'$[4]' AS identity, value->>'$[5]' AS producer,
-                          value->>'$[6]' AS version FROM json_each(?1)
+                          value->>'$[6]' AS version, value->>'$[7]' AS producer_schema
+                   FROM json_each(?1)
                  ), resolved AS MATERIALIZED (
                    SELECT e.*, coalesce(e.production, gp.production_digest) AS resolved
                    FROM expected e
                    LEFT JOIN main.catalog_generated_source_identities ident
                      ON ident.source_identity=e.identity AND ident.producer_name=e.producer
-                    AND ident.producer_version=e.version AND ident.schema_version=?2
-                    AND ident.generated_cache_version=?3
+                    AND ident.producer_version=e.version AND ident.schema_version=e.producer_schema
+                    AND ident.generated_cache_version=?2
                    LEFT JOIN main.catalog_generated_productions gp
                      ON gp.production_digest=ident.production_digest
                     AND gp.producer_name=ident.producer_name
@@ -495,7 +615,8 @@ impl PinnedCatalogSource {
                  ), candidates AS MATERIALIZED (
                    SELECT e.ordinal,e.kind,e.resolved AS production,
                           coalesce(e.manifest,gp.manifest_digest) AS manifest,
-                          coalesce(e.shard,s.shard_id) AS shard, s.ordinal AS shard_ordinal
+                          coalesce(e.shard,s.shard_id) AS shard, s.ordinal AS shard_ordinal,
+                          s.payload_kind
                    FROM resolved e
                    LEFT JOIN main.catalog_generated_productions gp
                      ON gp.production_digest=e.resolved
@@ -505,7 +626,8 @@ impl PinnedCatalogSource {
                  SELECT c.ordinal,c.production,c.manifest,c.shard,
                         CASE WHEN c.kind IN ('embedded','ephemeral_workspace') THEN sp.state ELSE p.state END,
                         CASE WHEN c.kind IN ('embedded','ephemeral_workspace') THEN NULL ELSE p.completeness END,
-                        CASE WHEN c.kind IN ('embedded','ephemeral_workspace') THEN ss.shard_key ELSE s.shard_key END
+                        CASE WHEN c.kind IN ('embedded','ephemeral_workspace') THEN ss.shard_key ELSE s.shard_key END,
+                        c.payload_kind
                  FROM candidates c
                  LEFT JOIN main.catalog_packs p ON p.manifest_digest=c.manifest
                    AND c.kind NOT IN ('embedded','ephemeral_workspace')
@@ -518,29 +640,23 @@ impl PinnedCatalogSource {
                  ORDER BY c.ordinal,c.shard_ordinal"
             ).map_err(|error| CatalogError::sqlite("prepare batched pinned membership", error))?;
             let rows = statement
-                .query_map(
-                    params![
-                        keys,
-                        SEMANTIC_MODEL_SCHEMA_VERSION,
-                        GENERATED_PRODUCTION_CACHE_VERSION
-                    ],
-                    |row| {
-                        let state: Option<String> = row.get(4)?;
-                        Ok((
-                            row.get::<_, usize>(0)?,
-                            (
-                                row.get(1)?,
-                                row.get(2)?,
-                                row.get(3)?,
-                                state
-                                    .map(|state| -> rusqlite::Result<_> {
-                                        Ok((state, row.get(5)?, row.get(6)?))
-                                    })
-                                    .transpose()?,
-                            ),
-                        ))
-                    },
-                )
+                .query_map(params![keys, GENERATED_PRODUCTION_CACHE_VERSION], |row| {
+                    let state: Option<String> = row.get(4)?;
+                    Ok((
+                        row.get::<_, usize>(0)?,
+                        (
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(7)?,
+                            state
+                                .map(|state| -> rusqlite::Result<_> {
+                                    Ok((state, row.get(5)?, row.get(6)?))
+                                })
+                                .transpose()?,
+                        ),
+                    ))
+                })
                 .map_err(|error| CatalogError::sqlite("query batched pinned membership", error))?;
             for row in rows {
                 let (ordinal, shard) = row.map_err(|error| {
@@ -550,6 +666,7 @@ impl PinnedCatalogSource {
             }
         }
         let mut membership = Vec::with_capacity(expected.len());
+        let mut jdk_aliases = Vec::new();
         for (ordinal, entry) in expected.iter().enumerate() {
             if cancellation.is_cancelled() {
                 return Err(PinnedReaderError::Cancelled);
@@ -562,10 +679,21 @@ impl PinnedCatalogSource {
                 kind,
                 CatalogPackSourceKind::Embedded | CatalogPackSourceKind::EphemeralWorkspace
             );
-            for (production_digest, manifest_digest, shard_id, pack) in bound
+            let rows = bound
                 .remove(&ordinal)
-                .expect("one membership answer per expectation")
+                .expect("one membership answer per expectation");
+            if let ExpectedCatalogEntry::SourceIdentity {
+                source_identity: Some(identity),
+                ..
+            } = entry
+                && jdk_source_fallbacks.contains(identity.as_str())
             {
+                jdk_aliases.push((
+                    identity.clone(),
+                    rows.iter().any(|(production, ..)| production.is_some()),
+                ));
+            }
+            for (production_digest, manifest_digest, shard_id, catalog_payload, pack) in rows {
                 let production_digest = production_digest.as_deref();
                 let mut status = match pack.as_ref() {
                     None => PinnedCatalogStatus::Missing,
@@ -576,7 +704,11 @@ impl PinnedCatalogSource {
                     Some(_) => PinnedCatalogStatus::Present,
                 };
                 let mut manifest = None;
-                if status == PinnedCatalogStatus::Present {
+                // Production shards may be activation-owned even when they
+                // have no indexed rows. Verify the manifest before deciding.
+                if status == PinnedCatalogStatus::Present
+                    || (status == PinnedCatalogStatus::Missing && catalog_payload.is_some())
+                {
                     if session {
                         // Publication keys an immutable Arc by manifest content SHA.
                         // Recompute the content digest to bind all diagnostic and
@@ -617,33 +749,51 @@ impl PinnedCatalogSource {
                         status = PinnedCatalogStatus::Stale;
                     }
                 }
-                if status == PinnedCatalogStatus::Present {
-                    let admitted = manifest.as_ref().expect("present manifest");
-                    let verification = admitted
+                let descriptor = manifest.as_ref().and_then(|manifest| {
+                    manifest
                         .shards
                         .iter()
                         .find(|d| Some(d.shard_id.as_str()) == shard_id.as_deref())
-                        .ok_or(CatalogError::Unavailable)
-                        .and_then(|descriptor| {
-                            self.verify_on(
-                                &connection,
-                                admitted,
-                                descriptor,
-                                if session {
-                                    session_packs.iter().find(|p| {
-                                        p.manifest.content_sha256 == admitted.content_sha256
-                                    })
-                                } else {
-                                    None
-                                },
-                            )
-                        });
+                });
+                if let Some(catalog_payload) = catalog_payload.as_deref()
+                    && manifest.is_some()
+                {
+                    let verified_payload = descriptor.map(|d| payload_kind_name(d.payload_kind));
+                    if verified_payload != Some(catalog_payload) {
+                        status = PinnedCatalogStatus::Stale;
+                    } else if status != PinnedCatalogStatus::Stale
+                        && verified_payload
+                            .is_some_and(|payload| !jvm_request_owns_payload(payload))
+                    {
+                        continue;
+                    }
+                }
+                if status == PinnedCatalogStatus::Present {
+                    let admitted = manifest.as_ref().expect("present manifest");
+                    let verification =
+                        descriptor
+                            .ok_or(CatalogError::Unavailable)
+                            .and_then(|descriptor| {
+                                self.verify_on(
+                                    &connection,
+                                    admitted,
+                                    descriptor,
+                                    if session {
+                                        session_packs.iter().find(|p| {
+                                            p.manifest.content_sha256 == admitted.content_sha256
+                                        })
+                                    } else {
+                                        None
+                                    },
+                                )
+                            });
                     if let Err(error) = verification {
                         status = match error {
                             CatalogError::Unavailable => PinnedCatalogStatus::Missing,
-                            CatalogError::Integrity(_) | CatalogError::Artifact(_) => {
-                                PinnedCatalogStatus::Quarantined
-                            }
+                            CatalogError::StoredObjectSizeMismatch { .. }
+                            | CatalogError::Decode(_)
+                            | CatalogError::Integrity(_) => PinnedCatalogStatus::Stale,
+                            CatalogError::ContentDefect(_) => PinnedCatalogStatus::Quarantined,
                             error => return Err(error.into()),
                         };
                     }
@@ -695,6 +845,7 @@ impl PinnedCatalogSource {
                 .as_ref()
                 .map(|pool| (Arc::clone(pool), key, validation)),
             membership,
+            jdk_aliases,
             _session_catalog: Arc::clone(&self.session_catalog),
             _ephemeral_root: self._ephemeral_root.as_ref().map(Arc::clone),
         })
@@ -797,9 +948,22 @@ impl PinnedCatalogReader {
     pub fn owned_named_rows(
         &self,
         statement: &str,
-        bindings: &[(&str, &dyn rusqlite::ToSql)],
+        bindings: &[(
+            &str,
+            brokk_bifrost_store_api::model_catalog::CatalogParam<'_>,
+        )],
         cancellation: &CancellationToken,
-    ) -> Result<crate::analyzer::store::model_catalog::OwnedCatalogRows, PinnedReaderError> {
+    ) -> Result<brokk_bifrost_store_api::model_catalog::OwnedCatalogRows, PinnedReaderError> {
+        use brokk_bifrost_store::analyzer::store::model_catalog::{CatalogSqlParam, catalog_value};
+        let sql_values = bindings
+            .iter()
+            .map(|(_, value)| CatalogSqlParam(*value))
+            .collect::<Vec<_>>();
+        let bindings = bindings
+            .iter()
+            .zip(&sql_values)
+            .map(|((name, _), value)| (*name, value as &dyn rusqlite::ToSql))
+            .collect::<Vec<_>>();
         self.with_connection(cancellation, |connection| {
             let mut query = connection
                 .prepare_cached(statement)
@@ -810,7 +974,7 @@ impl PinnedCatalogReader {
                 .map(|name| (*name).to_owned())
                 .collect::<Vec<_>>();
             let mut cursor = query
-                .query(bindings)
+                .query(bindings.as_slice())
                 .map_err(|error| CatalogError::sqlite("query pinned catalog question", error))?;
             let mut rows = Vec::new();
             while let Some(row) = cursor
@@ -822,13 +986,13 @@ impl PinnedCatalogReader {
                 }
                 let mut values = Vec::with_capacity(columns.len());
                 for index in 0..columns.len() {
-                    values.push(row.get(index).map_err(|error| {
+                    values.push(row.get(index).map(catalog_value).map_err(|error| {
                         CatalogError::sqlite("read pinned catalog value", error)
                     })?);
                 }
                 rows.push(values);
             }
-            Ok(crate::analyzer::store::model_catalog::OwnedCatalogRows { columns, rows })
+            Ok(brokk_bifrost_store_api::model_catalog::OwnedCatalogRows { columns, rows })
         })
     }
 
@@ -1529,6 +1693,7 @@ mod tests {
             },
             ExpectedCatalogEntry::SourceIdentity {
                 producer: crate::analyzer::semantic_model::Producer::for_name("unkeyed-jdk"),
+                schema_version: SEMANTIC_MODEL_SCHEMA_VERSION,
                 source_identity: None,
             },
         ];

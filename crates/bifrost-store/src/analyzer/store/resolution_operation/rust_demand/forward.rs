@@ -21,7 +21,7 @@ use crate::analyzer::resolution::{
 /// A demand handle retains no file, crate, profile, or endpoint inventory.
 pub(crate) struct RustDemandPreparation {
     pub(crate) completion: ResolutionCompletion,
-    /// The Cargo topologies the request is made on behalf of, in topology
+    /// The Cargo topologies the request is made on behalf of, in summary
     /// order, or empty when it names no crate.
     ///
     /// A file compiled by two Cargo targets has one
@@ -162,11 +162,18 @@ impl<'a, 'store, 'input> PreparedForwardSource<'a, 'store, 'input> {
     }
 }
 
+// Each root half token names one exact reference or import recipe. Group
+// export proofs only within that half and canonical definition.
+pub(super) type RustExportTopologies = RefCell<
+    HashMap<(SemanticId, BindingNodeId), crate::analyzer::resolution::model::RustRouteTopology>,
+>;
+
 pub(crate) struct RustRules<'a, 'store, 'input> {
     pub(crate) prepared: &'a PreparedForwardSource<'a, 'store, 'input>,
     pub(crate) arena: &'a RefCell<ClosedRelations>,
     pub(crate) session: &'a ResolutionSession,
     pub(crate) cancellation: &'a CancellationToken,
+    export_topologies: RustExportTopologies,
 }
 
 pub(crate) type ForwardProvider<'a, 'store, 'input> =
@@ -186,6 +193,7 @@ impl<'a, 'store, 'input> ForwardProvider<'a, 'store, 'input> {
                 arena,
                 session,
                 cancellation,
+                export_topologies: Default::default(),
             },
             arena,
             paths: prepared.paths,
@@ -206,6 +214,25 @@ impl RustRules<'_, '_, '_> {
 }
 
 impl<'a, 'store, 'input> DemandRules for RustRules<'a, 'store, 'input> {
+    fn rust_export_topology(
+        &self,
+        source: &SelectedRootPathHalf,
+        export: &SelectedRootPathHalf,
+    ) -> Option<crate::analyzer::resolution::model::RustRouteTopology> {
+        let token = match source {
+            SelectedRootPathHalf::Import { token, .. }
+            | SelectedRootPathHalf::Reference { token, .. } => *token,
+            SelectedRootPathHalf::Export { .. } => unreachable!("a bridge starts at a source half"),
+        };
+        let SelectedRootPathHalf::Export { definition, .. } = export else {
+            unreachable!("a Rust export bridge ends at an export half");
+        };
+        self.export_topologies
+            .borrow()
+            .get(&(token, *definition))
+            .copied()
+    }
+
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn reverse_dependencies(
         &mut self,
@@ -407,6 +434,7 @@ impl<'a, 'store, 'input> DemandRules for RustRules<'a, 'store, 'input> {
             cancellation: self.cancellation,
             session: self.session,
             topologies: &self.prepared.demand.topologies,
+            export_topologies: &self.export_topologies,
         }
         .half(source, frame, scopes, lexical, inputs)
         .map(super::super::demand_closure::HalfRowsOutcome::Rows)
@@ -421,23 +449,8 @@ impl<'a, 'store, 'input> DemandRules for RustRules<'a, 'store, 'input> {
         &self,
         associations: &[super::super::demand_closure::ContextAssociation],
     ) {
-        use super::super::demand_closure::ContextAssociation;
         for association in associations {
-            match association {
-                ContextAssociation::ExternalTypeImport { boundary, paths } => self
-                    .prepared
-                    .ready
-                    .context_identities
-                    .record_rust_external_type_import_paths(*boundary, paths.iter().cloned()),
-                ContextAssociation::PreludeReference {
-                    reference,
-                    boundary,
-                } => self
-                    .prepared
-                    .ready
-                    .context_identities
-                    .record_rust_prelude_reference(*reference, *boundary),
-            }
+            association.record_rust(&self.prepared.ready.context_identities);
         }
     }
 

@@ -4,7 +4,9 @@ use super::source_facts::SOURCE_FACTS_VERSION;
 use crate::analyzer::canonical_hash::{CanonicalHasher, lower_hex_string};
 use brokk_bifrost_core::analyzer::Language;
 use brokk_bifrost_core::analyzer::go_facts::{GO_SOURCE_FACTS_VERSION, GO_SOURCE_HEADER_SQL};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::Value};
+use rusqlite::{
+    Connection, OptionalExtension, Transaction, TransactionBehavior, params, types::Value,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug)]
@@ -41,10 +43,11 @@ pub enum RelationSource {
     Materialized(&'static str),
 }
 impl RelationSource {
-    fn qualified_name(self, relation_name: &str) -> String {
+    fn sql_source(self, relation_name: &str) -> String {
         match self {
             Self::Table(table) => format!("main.{table}"),
-            Self::Derived(_) | Self::Materialized(_) => format!("temp.{relation_name}_source"),
+            Self::Derived(sql) => format!("({sql})"),
+            Self::Materialized(_) => format!("temp.{relation_name}_source"),
         }
     }
 }
@@ -532,6 +535,8 @@ pub static RUST_RELATIONS: &[Relation] = &[
             ("local_scope_end_byte", X),
             ("local_scope_occurrence_id", X),
             ("local_scope_start_byte", X),
+            ("macro_use_names", V),
+            ("macro_use_scope", V),
             ("native_scope", R(5)),
             ("owner_module", V),
             ("owner_scope_end_byte", X),
@@ -564,6 +569,8 @@ pub static RUST_RELATIONS: &[Relation] = &[
             ("leading_absolute", V),
             ("local_end", X),
             ("local_start", X),
+            ("macro_use_names", V),
+            ("macro_use_scope", V),
             ("module_path", V),
             ("native_scope", R(5)),
             ("ordinal", R(12)),
@@ -637,6 +644,40 @@ pub static RUST_RELATIONS: &[Relation] = &[
         membership: O(2, "declaration_id"),
         seed: Some("1"),
         columns: &[("context_occurrence_id", R(3)), ("declaration_id", R(2))],
+    },
+    Relation {
+        name: "surface_rust_source_rust_macro_ident_roles",
+        source: RelationSource::Table("source_rust_macro_ident_roles"),
+        language: "rust",
+        membership: O(2, "declaration_id"),
+        seed: None,
+        columns: &[
+            ("arm_ordinal", V),
+            ("declaration_id", R(2)),
+            ("name", V),
+            ("ordinal", V),
+            ("role", V),
+        ],
+    },
+    Relation {
+        name: "surface_rust_source_rust_macro_pattern_nodes",
+        source: RelationSource::Table("source_rust_macro_pattern_nodes"),
+        language: "rust",
+        membership: O(2, "declaration_id"),
+        seed: None,
+        columns: &[
+            ("arm_ordinal", V),
+            ("binding_name", V),
+            ("declaration_id", R(2)),
+            ("delimiter", V),
+            ("fragment_kind", V),
+            ("literal_kind", V),
+            ("literal_text", V),
+            ("node_kind", V),
+            ("operator", V),
+            ("ordinal", V),
+            ("separator", V),
+        ],
     },
     Relation {
         name: "surface_rust_source_rust_macro_inputs",
@@ -884,7 +925,7 @@ pub static RUST_RELATIONS: &[Relation] = &[
         language: "rust",
         membership: O(1, "semantic_key"),
         seed: Some(
-            "EXISTS(SELECT 1 FROM main.resolution_trait_implementations impl WHERE impl.blob_id=b.blob_id AND impl.impl_site=b.semantic_key)",
+            "b.semantic_key IN (SELECT impl.impl_site FROM main.resolution_trait_implementations impl WHERE impl.blob_id=?1)",
         ),
         columns: &[("semantic_key", R(1)), ("source_occurrence", R(3))],
     },
@@ -1247,6 +1288,8 @@ pub(super) fn surface_dense_sql() -> String {
 pub(super) fn create_summary_translation_views(conn: &Connection) -> rusqlite::Result<()> {
     let surface_dense = surface_dense_sql();
     let rust_list = lower_hex_string(&list_digest(RUST_RELATIONS));
+    let rust_derivation =
+        lower_hex_string(&super::rust_unit_summaries::rust_unit_summary_derivation_identity());
     let member_blobs = member_blob_translation_sql("temp.selected_workspace_file_versions");
     let go_list = lower_hex_string(&list_digest(GO_RELATIONS));
     let python_list = lower_hex_string(&list_digest(PYTHON_RELATIONS));
@@ -1255,7 +1298,35 @@ pub(super) fn create_summary_translation_views(conn: &Connection) -> rusqlite::R
     );
     let equal = member_input_equals_sql("members", "mounted_blob", &list);
     conn.execute_batch(&format!(
-        "CREATE TEMP VIEW IF NOT EXISTS selected_unit_member_blobs AS
+        "CREATE TEMP VIEW IF NOT EXISTS selected_rust_base_root_route_coverage AS
+         SELECT publication.authority_digest, publication.derivation_identity, publication.expected_file_count,
+                publication.workspace_id, publication.generation, publication.revision
+ FROM temp.selected_workspace_revisions AS selected
+ CROSS JOIN main.rust_placement_root_route_publications AS publication
+  USING(workspace_id,lang,generation,revision)
+ LEFT JOIN main.workspace_revision_incarnations AS incarnation
+  USING(workspace_id,lang,generation,revision)
+ WHERE selected.lang='rust' AND publication.incarnation=COALESCE(incarnation.incarnation,0)
+ AND publication.derivation_identity=x'{rust_derivation}'
+ AND NOT EXISTS(SELECT 1 FROM main.rust_package_route_active_attempts AS active
+                WHERE active.workspace_id=publication.workspace_id
+                  AND active.generation=publication.generation AND active.revision=publication.revision)
+ AND EXISTS(SELECT 1 FROM main.rust_unit_manifest_binding_receipts AS receipt
+            WHERE receipt.workspace_id=publication.workspace_id AND receipt.lang=publication.lang
+              AND receipt.generation=publication.generation AND receipt.revision=publication.revision
+              AND receipt.roster='cargo' AND receipt.derivation_identity=publication.derivation_identity)
+ AND EXISTS(SELECT 1 FROM main.rust_unit_manifest_binding_receipts AS receipt
+            WHERE receipt.workspace_id=publication.workspace_id AND receipt.lang=publication.lang
+              AND receipt.generation=publication.generation AND receipt.revision=publication.revision
+              AND receipt.roster='detached' AND receipt.derivation_identity=publication.derivation_identity);
+         CREATE TEMP VIEW IF NOT EXISTS selected_rust_root_route_coverage AS
+ SELECT authority_digest,derivation_identity,expected_file_count
+ FROM temp.selected_rust_base_root_route_coverage
+ WHERE NOT EXISTS(SELECT 1 FROM temp.selected_resolution_overlay_masks AS overlay
+                  WHERE overlay.storage_language='rust')
+ AND NOT EXISTS(SELECT 1 FROM temp.selected_resolution_mounts AS overlay
+                WHERE overlay.storage_language='rust' AND overlay.file_version_id IS NULL);
+         CREATE TEMP VIEW IF NOT EXISTS selected_unit_member_blobs AS
          {member_blobs};
          CREATE TEMP VIEW IF NOT EXISTS selected_unit_member_paths AS
          SELECT members.summary_id, members.member_ordinal, members.rel_path,
@@ -1410,22 +1481,6 @@ pub fn list_digest(relations: &[Relation]) -> [u8; 32] {
     h.finish()
 }
 
-// Dense source views are writer implementation details, not derivation
-// accessors. Only the ordinal views named by Relation::name are accessors.
-// Both the writer and those views read these generated SELECTs, so structured
-// range joins are defined once and run only inside generated views.
-fn create_source_views(conn: &Connection, relations: &[Relation]) -> rusqlite::Result<()> {
-    for r in relations {
-        if let RelationSource::Derived(sql) = r.source {
-            conn.execute_batch(&format!(
-                "DROP VIEW IF EXISTS temp.{name}_source; CREATE TEMP VIEW {name}_source AS {sql}",
-                name = r.name,
-            ))?;
-        }
-    }
-    Ok(())
-}
-
 // Schema construction and publication follow catalog order, so a projection
 // can consume an earlier projection. The SELECTs are never accessor definitions.
 fn create_materialized_sources(conn: &Connection, relations: &[Relation]) -> rusqlite::Result<()> {
@@ -1478,7 +1533,6 @@ fn publish_materialized_sources(
     relations: &[Relation],
     blobs: &[i64],
 ) -> rusqlite::Result<()> {
-    create_materialized_sources(conn, relations)?;
     for relation in relations {
         if let RelationSource::Materialized(sql) = relation.source {
             let mut delete = conn.prepare_cached(&format!(
@@ -1528,7 +1582,8 @@ fn publish_materialized_sources(
 /// A later fingerprint publication adds one transient blob and removes it again.
 pub fn publish_rust_consumer_projections(conn: &Connection, blobs: &[i64]) -> rusqlite::Result<()> {
     conn.execute_batch("SAVEPOINT rust_surface_projection_publication")?;
-    match publish_materialized_sources(conn, RUST_RELATIONS, blobs)
+    match create_materialized_sources(conn, RUST_RELATIONS)
+        .and_then(|()| publish_materialized_sources(conn, RUST_RELATIONS, blobs))
         .and_then(|()| record_published_blobs(conn, RUST_RELATIONS, blobs))
     {
         Ok(()) => conn.execute_batch("RELEASE rust_surface_projection_publication"),
@@ -1722,23 +1777,36 @@ pub(super) fn ensure_surface_set_tx(
     surface_publication_result(compute_surface_set_tx(tx, blob_id))
 }
 
-/// The writer already validated this exact publication in its transaction.
-/// Reuse its parent scalars instead of selecting the blob again.
-pub(super) fn ensure_surface_set_for_publication_tx(
-    tx: &rusqlite::Transaction<'_>,
-    publication: &super::SourcePublicationWitness,
-) -> rusqlite::Result<(Option<[u8; 32]>, super::PersistedMutationCost)> {
-    let key = publication.key();
-    let Some(description) = description(&key.lang) else {
-        return Ok((None, super::PersistedMutationCost::default()));
-    };
-    surface_publication_result(compute_surface_input_tx(
-        tx,
-        publication.blob_id(),
-        &key.oid.to_string(),
-        publication.generation().get(),
-        description,
-    ))
+/// Reuse the temporary projection schema while publishing a transaction's
+/// planned batch. Each fingerprint still stages and evicts one blob at a time.
+#[derive(Default)]
+pub(super) struct SurfaceBatch {
+    initialized: Vec<Language>,
+}
+
+impl SurfaceBatch {
+    pub(super) fn ensure_tx(
+        &mut self,
+        tx: &Transaction<'_>,
+        blob_id: i64,
+        key: &super::BlobKey,
+        generation: super::GenerationId,
+    ) -> rusqlite::Result<(Option<[u8; 32]>, super::PersistedMutationCost)> {
+        let Some(description) = description(&key.lang) else {
+            return Ok((None, super::PersistedMutationCost::default()));
+        };
+        if !self.initialized.contains(&description.language) {
+            create_materialized_sources(tx, description.relations)?;
+            self.initialized.push(description.language);
+        }
+        surface_publication_result(compute_surface_input_tx(
+            tx,
+            blob_id,
+            &key.oid.to_string(),
+            generation.get(),
+            description,
+        ))
+    }
 }
 
 fn surface_publication_result(
@@ -1763,17 +1831,14 @@ fn surface_input(
     // The resolution bundle must also match this binary's producer and the
     // store's active producer; complete interiors can survive an epoch advance.
     let blob = conn
-        .query_row(
-            "SELECT blob_oid,generation,lang FROM blobs WHERE id=?1",
-            [blob_id],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
-        )
+        .prepare_cached("SELECT blob_oid,generation,lang FROM blobs WHERE id=?1")?
+        .query_row([blob_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
         .optional()?;
     Ok(blob.and_then(|(oid, generation, language)| {
         description(&language).map(|description| (oid, generation, description))
@@ -1787,6 +1852,7 @@ fn compute_surface_set_tx(
     let Some((oid, generation, description)) = surface_input(tx, blob_id)? else {
         return Ok((None, super::PersistedMutationCost::default()));
     };
+    create_materialized_sources(tx, description.relations)?;
     compute_surface_input_tx(tx, blob_id, &oid, generation, description)
 }
 
@@ -1802,6 +1868,7 @@ pub fn ensure_surface_set_for_relations(
     let Some((oid, generation, description)) = surface_input(&tx, blob_id)? else {
         return Ok(None);
     };
+    create_materialized_sources(&tx, relations)?;
     let result = compute_surface_input_tx(
         &tx,
         blob_id,
@@ -1828,9 +1895,8 @@ fn admitted_surface_identity(
     description: &SurfaceDescription<'_>,
 ) -> rusqlite::Result<Option<SurfaceIdentity>> {
     let identity = {
-        conn.query_row(
-            &format!(
-                "SELECT b.generation,?4 AS source_facts_version,?3 AS go_source_version,
+        conn.prepare_cached(&format!(
+            "SELECT b.generation,?4 AS source_facts_version,?3 AS go_source_version,
                              i.producer_epoch,m.publication_witness
                       FROM ({header}) admitted
                       JOIN blobs b ON b.id=admitted.id
@@ -1841,8 +1907,9 @@ fn admitted_surface_identity(
                       WHERE b.id=?5 AND i.publication_state='complete'
                         AND i.producer_epoch=?6
                         AND m.publication_witness IS NOT NULL",
-                header = description.source_header
-            ),
+            header = description.source_header
+        ))?
+        .query_row(
             params![
                 oid,
                 generation,
@@ -1885,10 +1952,320 @@ fn compute_surface_input_tx(
     description: SurfaceDescription<'_>,
 ) -> rusqlite::Result<(Option<[u8; 32]>, super::PersistedMutationCost)> {
     let relations = description.relations;
-    create_materialized_sources(tx, relations)?;
     let result = stage_and_fingerprint_tx(tx, blob_id, oid, generation, description);
     evict_transient_blob(tx, relations, blob_id)?;
     result
+}
+
+fn encode_surface_row(row: Vec<Value>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for v in row {
+        match v {
+            Value::Null => bytes.push(0),
+            Value::Integer(n) => {
+                bytes.push(1);
+                bytes.extend(n.to_be_bytes());
+            }
+            Value::Real(n) => {
+                bytes.push(2);
+                bytes.extend(n.to_bits().to_be_bytes());
+            }
+            Value::Text(s) => {
+                bytes.push(3);
+                bytes.extend((s.len() as u64).to_be_bytes());
+                bytes.extend(s.as_bytes());
+            }
+            Value::Blob(b) => {
+                bytes.push(4);
+                bytes.extend((b.len() as u64).to_be_bytes());
+                bytes.extend(b);
+            }
+        }
+    }
+    bytes
+}
+
+// Keep the module-scope view on the one edited blob. Its rows are used
+// only in this per-file proof, so a transient index adds no access path.
+fn spelling_edit_module_scopes(query: &str) -> String {
+    query
+        .replace(
+            "main.rust_module_scopes AS module",
+            "(SELECT * FROM main.rust_module_scopes WHERE blob_id=?1) AS module",
+        )
+        .replace("ON module.blob_id=", "ON +module.blob_id=")
+}
+
+// Only terminal spellings may change. Qualifiers and explicit aliases
+// establish routes that unchanged files can name, so keep them exact.
+fn spelling_edit_column(relation: &str, column: &str) -> Option<&'static str> {
+    match (relation, column) {
+        ("surface_rust_source_declarations", "lexical_identifier")
+        | ("surface_rust_lexical_declarations", "spelling")
+        | ("surface_rust_units", "identifier" | "exact_fqn")
+        | ("surface_rust_resolution_inherent_implementations", "terminal_spelling")
+        | ("surface_rust_resolution_rust_structural_trait_impls", "trait_terminal_spelling")
+        | ("surface_rust_resolution_trait_implementations", "terminal_spelling") => Some("1"),
+        ("surface_rust_source_imports", "identifier") => {
+            Some("NOT b.is_wildcard AND b.path_kind IS NOT 'extern_crate'")
+        }
+        ("surface_rust_source_rust_import_targets", "imported_name") => {
+            Some("NOT b.is_glob AND NOT b.is_extern_crate")
+        }
+        ("surface_rust_source_rust_import_targets", "bound_name") => Some(
+            "NOT b.is_glob AND NOT b.is_extern_crate AND b.bound_name IS b.imported_name
+             AND NOT EXISTS(SELECT 1 FROM main.source_imports imported
+                WHERE imported.blob_id=b.blob_id AND imported.import_id=b.source_import_id
+                  AND imported.alias IS NOT NULL)",
+        ),
+        ("surface_rust_source_import_segments", "segment") => Some(
+            "EXISTS(SELECT 1 FROM main.source_imports imported
+                WHERE imported.blob_id=b.blob_id AND imported.import_id=b.import_id
+                  AND NOT imported.is_wildcard AND imported.path_kind IS NOT 'extern_crate'
+                  AND imported.identifier=b.segment)
+             AND NOT EXISTS(SELECT 1 FROM main.source_import_segments following
+                WHERE following.blob_id=b.blob_id AND following.import_id=b.import_id
+                  AND following.ordinal>b.ordinal)",
+        ),
+        _ => None,
+    }
+}
+
+// Use the producer's surface vocabulary and stable coordinates. Compare typed
+// rows as multisets, including ownership and cfg facts and duplicate imports.
+pub(super) fn rust_surface_is_spelling_edit(
+    conn: &Connection,
+    base: i64,
+    replacement: i64,
+    names: &[String; 2],
+) -> rusqlite::Result<bool> {
+    let [old_name, new_name] = names;
+    let digest = list_digest(RUST_RELATIONS);
+    let read_set = |blob| {
+        conn.prepare_cached(
+            "SELECT set_id FROM main.surface_sets WHERE blob_id=?1 AND list_digest=?2",
+        )?
+        .query_row(params![blob, digest], |r| r.get::<_, i64>(0))
+        .optional()
+    };
+    let (Some(base_set), Some(replacement_set)) = (read_set(base)?, read_set(replacement)?) else {
+        return Ok(false);
+    };
+    // The available macro facts are evidence of routing, not a proof that an
+    // edit preserves the transcriber. Leave changed macro files open.
+    for blob in [base, replacement] {
+        if conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM main.source_rust_macro_definitions WHERE blob_id=?1)
+                 OR EXISTS(SELECT 1 FROM main.source_rust_item_macro_expansions WHERE blob_id=?1)",
+            )?
+            .query_row([blob], |r| r.get::<_, bool>(0))?
+        {
+            return Ok(false);
+        }
+    }
+    for relation in RUST_RELATIONS {
+        let (space, owner) = relation.membership.parts();
+        let mut projections = vec!["owner.surface_ordinal".to_owned()];
+        let columns: Vec<_> = relation
+            .columns
+            .iter()
+            .filter(|(_, kind)| !matches!(kind, ColumnKind::Excluded))
+            .map(|&(column, kind)| (column, kind, spelling_edit_column(relation.name, column)))
+            .collect();
+        for &(column, kind, spelling) in &columns {
+            match kind {
+                ColumnKind::Excluded => unreachable!("excluded columns have no projection"),
+                ColumnKind::Ref(space) => projections.push(format!(
+                    "CASE WHEN b.{column}<0 THEN b.{column} ELSE
+                     (SELECT surface_ordinal FROM main.surface_ids WHERE set_id=?2
+                       AND id_space={space} AND dense_id=b.{column}) END"
+                )),
+                ColumnKind::IdentityRef => {
+                    projections.push(format!(
+                        "(SELECT CASE WHEN spelling IN (?3,?4) THEN json_array(semantic_language,namespace)
+                           ELSE id END FROM main.resolution_identities WHERE id=b.{column})"
+                    ));
+                    projections.push(format!(
+                        "EXISTS(SELECT 1 FROM main.resolution_identities
+                           WHERE id=b.{column} AND spelling=?4)"
+                    ));
+                }
+                ColumnKind::Value => {
+                    projections.push(format!("b.{column}"));
+                    if let Some(predicate) = spelling {
+                        projections.push(format!("CASE WHEN {predicate} THEN 1 ELSE 0 END"));
+                    }
+                }
+            }
+        }
+        let (prefix, source) = match relation.source {
+            RelationSource::Materialized(query) => {
+                let declarations = include_str!("surface_rust_lexical_declarations.sql");
+                let owners = include_str!("surface_rust_declaration_owners.sql").replace(
+                    "temp.surface_rust_lexical_declarations_source",
+                    "rename_lexical_declarations",
+                );
+                let owners = spelling_edit_module_scopes(&owners);
+                let imports =
+                    spelling_edit_module_scopes(include_str!("surface_rust_import_owners.sql"));
+                let query = query
+                    .replace(
+                        "temp.surface_rust_lexical_declarations_source",
+                        "rename_lexical_declarations",
+                    )
+                    .replace(
+                        "temp.surface_rust_declaration_owners_source",
+                        "rename_declaration_owners",
+                    )
+                    .replace(
+                        "temp.surface_rust_import_owners_source",
+                        "rename_import_owners",
+                    );
+                // The file-local parent CTE has no persistent index. Keep the
+                // durable node join keyed and avoid transient automatic indexes.
+                let query = if relation.name == "surface_rust_lexical_owners" {
+                    query
+                        .replace(
+                            "FROM hops JOIN main.resolution_node_catalog",
+                            "FROM hops CROSS JOIN main.resolution_node_catalog",
+                        )
+                        .replace(
+                            "JOIN main.source_rust_module_scopes AS module",
+                            "CROSS JOIN main.source_rust_module_scopes AS module",
+                        )
+                        .replace(
+                            "parents.blob_id=owners.blob_id AND parents.scope=owners.scope",
+                            "+parents.blob_id=owners.blob_id AND +parents.scope=owners.scope",
+                        )
+                } else {
+                    query
+                };
+                let query = if query.contains("main.rust_module_scopes AS module") {
+                    spelling_edit_module_scopes(&query)
+                } else {
+                    query
+                };
+                (
+                    format!(
+                        "WITH rename_lexical_declarations AS ({declarations}),
+                    rename_declaration_owners AS ({owners}), rename_import_owners AS ({imports})"
+                    ),
+                    format!("({query})"),
+                )
+            }
+            _ => (String::new(), relation.source.sql_source(relation.name)),
+        };
+        let parameters = if relation
+            .columns
+            .iter()
+            .any(|(_, k)| matches!(k, ColumnKind::IdentityRef))
+        {
+            4
+        } else {
+            2
+        };
+        // Computational relations already bind their fragment inside the
+        // CTE. Do not provoke an automatic index on that file-local result.
+        let blob = if matches!(relation.source, RelationSource::Materialized(_)) {
+            "+b.blob_id"
+        } else {
+            "b.blob_id"
+        };
+        let mut query = conn.prepare_cached(&format!(
+            "{prefix} SELECT {} FROM {source} b
+             CROSS JOIN main.surface_ids owner ON owner.set_id=?2 AND owner.id_space={space}
+             AND owner.dense_id=b.{owner} WHERE {blob}=?1",
+            projections.join(",")
+        ))?;
+        // Require the new spelling to be absent from every editable base slot.
+        // Folding the replacement's new spelling back to the old one then
+        // allows unchanged old spellings without admitting a swap or collision.
+        let mut read =
+            |blob: i64, set: i64, is_base: bool| -> rusqlite::Result<Option<Vec<Vec<u8>>>> {
+                let args = [
+                    Value::Integer(blob),
+                    Value::Integer(set),
+                    Value::Text(old_name.clone()),
+                    Value::Text(new_name.clone()),
+                ];
+                let mut rows = query.query(rusqlite::params_from_iter(&args[..parameters]))?;
+                let mut encoded = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let mut values = vec![row.get::<_, Value>(0)?];
+                    let mut has_new_spelling = false;
+                    let mut index = 1;
+                    for &(column, kind, spelling) in &columns {
+                        let mut normalized = row.get::<_, Value>(index)?;
+                        index += 1;
+                        if matches!(kind, ColumnKind::IdentityRef) {
+                            has_new_spelling |= row.get::<_, bool>(index)?;
+                            index += 1;
+                        } else if spelling.is_some() {
+                            let may_rename = row.get::<_, bool>(index)?;
+                            index += 1;
+                            if may_rename && let Value::Text(text) = &mut normalized {
+                                if column == "exact_fqn" {
+                                    // This is the stored CodeUnit name, not source syntax.
+                                    *text = text
+                                        .split('.')
+                                        .map(|part| {
+                                            if part == new_name.as_str() {
+                                                has_new_spelling = true;
+                                                old_name.as_str()
+                                            } else {
+                                                part
+                                            }
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(".");
+                                } else if text.as_str() == new_name.as_str() {
+                                    has_new_spelling = true;
+                                    text.clone_from(old_name);
+                                }
+                            }
+                        }
+                        values.push(normalized);
+                    }
+                    if is_base && has_new_spelling {
+                        return Ok(None);
+                    }
+                    encoded.push(encode_surface_row(values));
+                }
+                encoded.sort_unstable();
+                Ok(Some(encoded))
+            };
+        let Some(base_rows) = read(base, base_set, true)? else {
+            return Ok(false);
+        };
+        if Some(base_rows) != read(replacement, replacement_set, false)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+pub(super) fn seed_query_sql(r: &Relation) -> String {
+    let (_, owner) = r.membership.parts();
+    let cols = r
+        .columns
+        .iter()
+        .map(|(c, _)| format!("b.{c}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let seed = r.seed.unwrap_or("0");
+    format!(
+        "SELECT b.{owner}, ({seed}), {cols} FROM {} b WHERE b.blob_id=?1",
+        r.source.sql_source(r.name)
+    )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn relation_seed_query_sql(relations: &[Relation], name: &str) -> String {
+    let relation = relations
+        .iter()
+        .find(|relation| relation.name == name)
+        .unwrap_or_else(|| panic!("no surface relation named {name}"));
+    seed_query_sql(relation)
 }
 
 fn stage_and_fingerprint_tx(
@@ -1901,22 +2278,20 @@ fn stage_and_fingerprint_tx(
     let relations = description.relations;
     let identity = admitted_surface_identity(tx, blob_id, oid, generation, &description)?;
     let Some((generation, facts, go, epoch, witness)) = identity else {
-        tx.execute("DELETE FROM surface_sets WHERE blob_id=?1", [blob_id])?;
+        tx.prepare_cached("DELETE FROM surface_sets WHERE blob_id=?1")?
+            .execute([blob_id])?;
         return Ok((None, super::PersistedMutationCost::default()));
     };
     let digest = list_digest(relations);
     // Retire every list of stale facts; matching lists belong to other binaries
     // and must survive. The immediate transaction serializes concurrent writers.
-    tx.execute(
+    tx.prepare_cached(
         "DELETE FROM surface_sets WHERE blob_id=?1 AND (generation<>?2 OR source_facts_version<>?3 OR go_source_version IS NOT ?4 OR producer_epoch<>?5 OR publication_witness<>?6)",
-        params![blob_id,generation,facts,go,epoch,witness],
-    )?;
+    )?
+    .execute(params![blob_id,generation,facts,go,epoch,witness])?;
     if let Some(fingerprint) = tx
-        .query_row(
-            "SELECT fingerprint FROM surface_sets WHERE blob_id=?1 AND list_digest=?2",
-            params![blob_id, digest],
-            |row| row.get::<_, Vec<u8>>(0),
-        )
+        .prepare_cached("SELECT fingerprint FROM surface_sets WHERE blob_id=?1 AND list_digest=?2")?
+        .query_row(params![blob_id, digest], |row| row.get::<_, Vec<u8>>(0))
         .optional()?
     {
         let fingerprint = fingerprint
@@ -1924,28 +2299,18 @@ fn stage_and_fingerprint_tx(
             .expect("surface_sets constrains fingerprints to 32 bytes");
         return Ok((Some(fingerprint), super::PersistedMutationCost::default()));
     }
-    create_source_views(tx, relations)?;
     if let Err(error) = publish_materialized_sources(tx, relations, &[blob_id]) {
         if is_refusal(&error) {
-            tx.execute("DELETE FROM surface_sets WHERE blob_id=?1", [blob_id])?;
+            tx.prepare_cached("DELETE FROM surface_sets WHERE blob_id=?1")?
+                .execute([blob_id])?;
         }
         return Err(error);
     }
     let mut ids: BTreeMap<u32, BTreeSet<i64>> = BTreeMap::new();
     let mut rows = Vec::new();
     for r in relations {
-        let (space, owner) = r.membership.parts();
-        let cols = r
-            .columns
-            .iter()
-            .map(|(c, _)| format!("b.{c}"))
-            .collect::<Vec<_>>()
-            .join(",");
-        let seed = r.seed.unwrap_or("0");
-        let mut stmt = tx.prepare(&format!(
-            "SELECT b.{owner}, ({seed}), {cols} FROM {} b WHERE b.blob_id=?1",
-            r.source.qualified_name(r.name)
-        ))?;
+        let (space, _) = r.membership.parts();
+        let mut stmt = tx.prepare_cached(&seed_query_sql(r))?;
         let values = stmt
             .query_map([blob_id], |row| {
                 Ok((
@@ -2007,7 +2372,8 @@ fn stage_and_fingerprint_tx(
                             }
                         };
                         if !targets.contains(id) {
-                            tx.execute("DELETE FROM surface_sets WHERE blob_id=?1", [blob_id])?;
+                            tx.prepare_cached("DELETE FROM surface_sets WHERE blob_id=?1")?
+                                .execute([blob_id])?;
                             return Err(rusqlite::Error::UserFunctionError(Box::new(
                                 DanglingSurfaceRef {
                                     blob_id,
@@ -2071,33 +2437,7 @@ fn stage_and_fingerprint_tx(
         // deterministic multiset order, keeping duplicate rows in the fingerprint.
         let mut encoded = canonical
             .into_iter()
-            .map(|row| {
-                let mut bytes = Vec::new();
-                for v in row {
-                    match v {
-                        Value::Null => bytes.push(0),
-                        Value::Integer(n) => {
-                            bytes.push(1);
-                            bytes.extend(n.to_be_bytes());
-                        }
-                        Value::Real(n) => {
-                            bytes.push(2);
-                            bytes.extend(n.to_bits().to_be_bytes());
-                        }
-                        Value::Text(s) => {
-                            bytes.push(3);
-                            bytes.extend((s.len() as u64).to_be_bytes());
-                            bytes.extend(s.as_bytes());
-                        }
-                        Value::Blob(b) => {
-                            bytes.push(4);
-                            bytes.extend((b.len() as u64).to_be_bytes());
-                            bytes.extend(b);
-                        }
-                    }
-                }
-                bytes
-            })
+            .map(encode_surface_row)
             .collect::<Vec<_>>();
         encoded.sort();
         h.value(&(encoded.len() as u64).to_be_bytes());
@@ -2106,17 +2446,16 @@ fn stage_and_fingerprint_tx(
         }
     }
     let fingerprint = h.finish();
-    tx.execute("INSERT INTO surface_sets(blob_id,generation,source_facts_version,go_source_version,producer_epoch,publication_witness,list_digest,fingerprint) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![blob_id,generation,facts,go,epoch,witness,digest,fingerprint])?;
+    tx.prepare_cached("INSERT INTO surface_sets(blob_id,generation,source_facts_version,go_source_version,producer_epoch,publication_witness,list_digest,fingerprint) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?
+        .execute(params![blob_id,generation,facts,go,epoch,witness,digest,fingerprint])?;
     let cost = super::PersistedMutationCost {
         logical_rows: 1 + ranks.len(),
         payload_bytes: epoch.len() + 64,
     };
     let set = tx.last_insert_rowid();
+    let mut insert = tx.prepare_cached("INSERT INTO surface_ids VALUES(?1,?2,?3,?4)")?;
     for ((space, id), rank) in ranks {
-        tx.execute(
-            "INSERT INTO surface_ids VALUES(?1,?2,?3,?4)",
-            params![set, space, id, rank],
-        )?;
+        insert.execute(params![set, space, id, rank])?;
     }
     Ok((Some(fingerprint), cost))
 }
@@ -2595,5 +2934,596 @@ mod lexical_owner_plan_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod surface_owners_and_trait_context_plan_tests {
+    use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+    use brokk_bifrost_test_macros::hardwon;
+    use rusqlite::StatementStatus;
+
+    use super::super::AnalyzerStore;
+    use super::super::planner_statistics::pinned_plans::{
+        explain_pin, pinned, prepare_pin_context,
+    };
+    use super::*;
+
+    const DECLARATION_OWNERS: &str = "surface_rust_declaration_owners";
+    const REFERENCE_CONTEXTS: &str = "surface_rust_resolution_rust_reference_contexts";
+
+    fn setup_sql_fixture(conn: &Connection) {
+        conn.authorizer(
+            None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
+        )
+        .unwrap();
+        // The SQL fixtures exercise the production schema with hand-selected
+        // coordinates, including missing facts a complete publisher cannot emit.
+        conn.execute_batch(
+            "PRAGMA foreign_keys=OFF;
+             CREATE TEMP TABLE fixture_keys(id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+        create_materialized_sources(conn, RUST_RELATIONS).unwrap();
+    }
+
+    fn seed_sql_fixture(conn: &Connection, n: i64) {
+        conn.execute(
+            "WITH RECURSIVE keys(id) AS (VALUES(1) UNION ALL SELECT id+1 FROM keys WHERE id<?1)
+             INSERT INTO fixture_keys SELECT id FROM keys",
+            [n],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO blobs(id,blob_oid,lang) VALUES (1,printf('%040x',1),'rust'),(2,printf('%040x',2),'rust');
+             INSERT INTO source_rust_module_manifests
+               (blob_id,root_provenance,facts_version,root_occurrence_id,root_start_byte,root_end_byte)
+             VALUES (1,0,1,0,0,90),(2,0,1,0,0,90);
+             INSERT INTO source_rust_module_scopes(blob_id,ordinal,module_name,imports_macros)
+             VALUES (1,0,'',0),(2,0,'',0);
+
+             INSERT INTO source_declarations
+               (blob_id,declaration_id,occurrence_id,start_byte,end_byte,start_line,end_line,provenance)
+             SELECT blobs.id,fixture_keys.id,fixture_keys.id,10,11,1,1,0
+             FROM blobs CROSS JOIN fixture_keys;
+             INSERT INTO source_rust_declaration_properties(blob_id,declaration_id,visibility,cfg_condition)
+             SELECT blob_id,declaration_id,'private','true' FROM source_declarations;
+             INSERT INTO resolution_rust_declaration_authorities
+               (blob_id,semantic_key,source_site,declaration,module_context,cfg_condition)
+             SELECT blob_id,declaration_id,declaration_id,declaration_id,0,jsonb('[]')
+             FROM source_declarations;
+             INSERT INTO temp.surface_rust_lexical_declarations_source(blob_id,scope,semantic_key,namespace,spelling)
+             SELECT blobs.id,blobs.id*100,fixture_keys.id,'type','T'
+             FROM blobs CROSS JOIN fixture_keys;
+
+             INSERT INTO resolution_rust_reference_contexts
+               (blob_id,semantic_key,source_site,source_occurrence,module_context,cfg_condition)
+             SELECT blobs.id,fixture_keys.id,fixture_keys.id,fixture_keys.id+10,0,jsonb('[]')
+             FROM blobs CROSS JOIN fixture_keys;
+             INSERT INTO resolution_trait_implementations
+               (blob_id,relation_key,side,position,terminal_spelling,impl_site,impl_start_byte,impl_end_byte)
+             SELECT blobs.id,fixture_keys.id,'subject',0,'T',fixture_keys.id,10,11
+             FROM blobs CROSS JOIN fixture_keys WHERE fixture_keys.id % 2 = blobs.id % 2;",
+        )
+        .unwrap();
+    }
+
+    fn seal_sql_fixture(conn: &Connection) {
+        // Only the direct SQL fixtures bypass the manifest publication gate.
+        conn.execute_batch("DROP TRIGGER source_fact_manifests_must_start_building")
+            .unwrap();
+        conn.execute(
+            "INSERT INTO source_fact_manifests
+               (blob_id,facts_version,source_bytes,occurrence_count,declaration_count,
+                declaration_unit_count,node_count,role_count,occurrence_role_count,
+                logical_rows,payload_bytes,publication_state)
+             SELECT id,?1,100,0,0,0,0,0,0,1,0,'complete' FROM blobs",
+            [SOURCE_FACTS_VERSION],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    #[hardwon("#15469: per-blob Rust surface owners and trait seeds took quadratic VM work")]
+    fn surface_queries_scale_with_blob_rows() {
+        let queries = [
+            ("#8", pinned(DECLARATION_OWNERS)),
+            ("#9", pinned(REFERENCE_CONTEXTS)),
+        ];
+        let owners = &queries[0].1;
+        let contexts = &queries[1].1;
+        let root_only_blob = [Value::Integer(2)];
+        let mut failures = Vec::new();
+        let mut containment_failures = Vec::new();
+        for state in PlannerStatisticsState::BOTH {
+            let mut counts = [[0; 3]; 2];
+            for (size, n) in [1024, 2048, 4096].into_iter().enumerate() {
+                let store = AnalyzerStore::open_ephemeral().unwrap();
+                let conn = store.conn.lock().unwrap();
+                setup_sql_fixture(&conn);
+                seed_sql_fixture(&conn, n);
+                // Both blobs have the same declarations and owner incidence.
+                // Blob 1 adds two nested modules containing every declaration.
+                conn.execute_batch(
+                    "INSERT INTO source_rust_module_declarations
+                       (blob_id,declaration_id,module_name,body_occurrence_id,body_provenance,
+                        macro_use,test_gated,body_start_byte,body_end_byte)
+                     VALUES (1,10001,'outer',10001,0,0,0,5,80),
+                            (1,10002,'inner',10002,0,0,0,8,70);
+                     INSERT INTO source_rust_module_scopes
+                       (blob_id,ordinal,parent_ordinal,declaration_id,module_name,imports_macros)
+                     VALUES (1,1,0,10001,'outer',0),(1,2,1,10002,'inner',0);",
+                )
+                .unwrap();
+                seal_sql_fixture(&conn);
+                state.install(&conn);
+                let vm_steps = |sql: &str, params: &[Value]| {
+                    let mut statement = conn.prepare(sql).unwrap();
+                    let mut rows = statement.query(rusqlite::params_from_iter(params)).unwrap();
+                    let mut count = 0;
+                    while rows.next().unwrap().is_some() {
+                        count += 1;
+                    }
+                    drop(rows);
+                    assert_eq!(count, n, "{state}, N={n}, {params:?}: {sql}");
+                    statement.get_status(StatementStatus::VmStep)
+                };
+                let single_path = [
+                    vm_steps(&owners.sql, &owners.params),
+                    vm_steps(&owners.sql, &root_only_blob),
+                ];
+                conn.execute_batch(
+                    "INSERT INTO temp.surface_rust_lexical_declarations_source
+                       (blob_id,scope,semantic_key,namespace,spelling)
+                     SELECT blob_id,scope,semantic_key,'value',spelling
+                     FROM temp.surface_rust_lexical_declarations_source;",
+                )
+                .unwrap();
+                let two_paths = [
+                    vm_steps(&owners.sql, &owners.params),
+                    vm_steps(&owners.sql, &root_only_blob),
+                ];
+                // Extra paths cost lexical reads and deduplication in either
+                // blob. They must add no further work from the inline modules.
+                let additional_work =
+                    [two_paths[0] - single_path[0], two_paths[1] - single_path[1]];
+                eprintln!(
+                    "#8 {state:?} N={n} (nested, root-only) single path: {single_path:?}; two paths: {two_paths:?}; added: {additional_work:?}"
+                );
+                if additional_work[0] != additional_work[1] {
+                    containment_failures.push((state, n, additional_work));
+                }
+                counts[0][size] = two_paths[0];
+                counts[1][size] = vm_steps(&contexts.sql, &contexts.params);
+            }
+            for ((name, _), [small, medium, large]) in queries.iter().zip(counts) {
+                let ratios = [
+                    f64::from(medium) / f64::from(small),
+                    f64::from(large) / f64::from(medium),
+                ];
+                eprintln!(
+                    "{name} {state:?} VM steps: {small}, {medium}, {large}; ratios: {ratios:?}"
+                );
+                if ratios.iter().any(|&ratio| ratio >= 2.5) {
+                    failures.push((name, state, ratios));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "quadratic scaling: {failures:?}");
+        assert!(
+            containment_failures.is_empty(),
+            "duplicate lexical paths amplified module containment work: {containment_failures:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#15469: Rust surface plans scanned native owners and correlated trait implementation ranges"
+    )]
+    fn surface_queries_keep_blob_local_seeks() {
+        let queries = [
+            (
+                pinned(DECLARATION_OWNERS),
+                // The split drives one arm from native and builds the list
+                // once from native_owners. Neither is a repeated right scan.
+                &[
+                    "SCAN native LEFT-JOIN",
+                    "SCAN source_facts",
+                    "MATERIALIZE rust_module_scopes",
+                    "MATERIALIZE main.rust_module_scopes",
+                ][..],
+                &[
+                    "LIST SUBQUERY",
+                    "SEARCH source_facts USING PRIMARY KEY (blob_id=?)",
+                    "SEARCH manifest USING PRIMARY KEY (blob_id=?)",
+                    "SEARCH scope USING PRIMARY KEY (blob_id=?)",
+                    "SEARCH authority USING PRIMARY KEY (blob_id=? AND semantic_key=?)",
+                    "SEARCH declaration USING PRIMARY KEY (blob_id=? AND declaration_id=?)",
+                    "SEARCH impl_item USING PRIMARY KEY (blob_id=? AND declaration_id=?)",
+                    "SEARCH impl USING PRIMARY KEY (blob_id=? AND declaration=?)",
+                ][..],
+            ),
+            (
+                pinned(REFERENCE_CONTEXTS),
+                &["CORRELATED SCALAR SUBQUERY"][..],
+                &[
+                    "SEARCH b USING PRIMARY KEY (blob_id=?)",
+                    "LIST SUBQUERY",
+                    "SEARCH impl USING PRIMARY KEY (blob_id=?)",
+                ][..],
+            ),
+        ];
+        let mut failures = Vec::new();
+        for populated in [false, true] {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let conn = store.conn.lock().unwrap();
+            store
+                .select_writer_workspace_snapshots(&conn, &Default::default())
+                .unwrap();
+            prepare_pin_context(&conn);
+            if populated {
+                setup_sql_fixture(&conn);
+                seed_sql_fixture(&conn, 128);
+                seal_sql_fixture(&conn);
+            }
+            for state in PlannerStatisticsState::BOTH {
+                state.install(&conn);
+                for (query, forbidden, required) in &queries {
+                    let plan = explain_pin(&conn, query);
+                    let name = query.name.as_str();
+                    eprintln!("{name} {state:?} populated={populated}: {plan:#?}");
+                    for &step in *forbidden {
+                        if plan.iter().any(|detail| detail.contains(step)) {
+                            failures.push((name, populated, state, "unexpected", step));
+                        }
+                    }
+                    for &step in *required {
+                        if !plan.iter().any(|detail| detail.contains(step)) {
+                            failures.push((name, populated, state, "missing", step));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "plan regressions: {failures:#?}");
+    }
+
+    const LEGACY_OWNERS: &str = r#"WITH items AS (
+  SELECT blob_id, declaration_id FROM main.source_rust_declaration_properties WHERE blob_id=?1
+  UNION
+  SELECT blob_id, declaration FROM main.resolution_rust_declaration_authorities WHERE blob_id=?1
+  UNION
+  SELECT blob_id, declaration_id FROM main.source_rust_impl_items WHERE blob_id=?1
+), native_owners AS (
+  SELECT authority.blob_id, authority.declaration, lexical.scope
+  FROM main.resolution_rust_declaration_authorities AS authority
+  JOIN temp.surface_rust_lexical_declarations_source AS lexical
+    ON lexical.blob_id=authority.blob_id AND lexical.semantic_key=authority.semantic_key
+  WHERE authority.blob_id=?1
+)
+SELECT DISTINCT item.blob_id, item.declaration_id,
+       COALESCE(module.ordinal, 0) AS module_scope,
+       CASE WHEN impl_item.declaration_id IS NOT NULL THEN impl.enclosing_scope
+            ELSE native.scope END AS owner_scope
+FROM items AS item
+JOIN main.source_declarations AS declaration USING(blob_id, declaration_id)
+LEFT JOIN main.rust_module_scopes AS module
+  ON module.blob_id=item.blob_id AND declaration.start_byte>=module.body_start
+ AND declaration.end_byte<=module.body_end
+ AND NOT EXISTS(SELECT 1 FROM main.rust_module_scopes AS inner_module
+                WHERE inner_module.blob_id=item.blob_id
+                  AND declaration.start_byte>=inner_module.body_start
+                  AND declaration.end_byte<=inner_module.body_end
+                  AND inner_module.body_start>module.body_start)
+LEFT JOIN main.source_rust_impl_items AS impl_item
+  ON impl_item.blob_id=item.blob_id AND impl_item.declaration_id=item.declaration_id
+LEFT JOIN main.resolution_rust_impl_declarations AS impl
+  ON impl.blob_id=item.blob_id AND impl.declaration=item.declaration_id
+LEFT JOIN native_owners AS native
+  ON native.blob_id=item.blob_id AND native.declaration=item.declaration_id
+-- NULL impl.enclosing_scope is unknown, including replayed impls. Never infer
+-- its owner from the impl subject reference or replace it with a root identity.
+"#;
+    const LEGACY_TRAIT_SEED: &str = "EXISTS(SELECT 1 FROM main.resolution_trait_implementations impl WHERE impl.blob_id=b.blob_id AND impl.impl_site=b.semantic_key)";
+
+    type SurfaceRow = (i64, i64, i64, Option<i64>);
+    type Read = (Option<String>, String, String);
+
+    fn observed(conn: &Connection, sql: &str, blob: i64) -> (Vec<SurfaceRow>, BTreeSet<Read>) {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::{Arc, Mutex};
+        let reads = Arc::new(Mutex::new(BTreeSet::new()));
+        let recorded = Arc::clone(&reads);
+        conn.authorizer(Some(move |context: AuthContext<'_>| {
+            if let AuthAction::Read {
+                table_name,
+                column_name,
+            } = context.action
+            {
+                recorded.lock().unwrap().insert((
+                    context.database_name.map(str::to_owned),
+                    table_name.to_owned(),
+                    column_name.to_owned(),
+                ));
+            }
+            Authorization::Allow
+        }))
+        .unwrap();
+        let rows = query_surface_rows(conn, sql, blob);
+        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+            .unwrap();
+        (rows, Arc::into_inner(reads).unwrap().into_inner().unwrap())
+    }
+
+    fn query_surface_rows(conn: &Connection, sql: &str, blob: i64) -> Vec<SurfaceRow> {
+        conn.prepare(sql)
+            .unwrap()
+            .query_map([blob], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    #[hardwon(
+        "#15469: splitting Rust owners and trait seeds preserves row multiplicity and SQL reads"
+    )]
+    fn surface_queries_preserve_rows_and_authorizer_reads() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        setup_sql_fixture(&conn);
+        seed_sql_fixture(&conn, 9);
+        conn.execute_batch(
+            "UPDATE source_declarations SET start_byte=25,end_byte=26
+               WHERE blob_id=1 AND declaration_id=2;
+             UPDATE source_declarations SET start_byte=95,end_byte=96
+               WHERE blob_id=1 AND declaration_id=9;
+             INSERT INTO source_rust_module_declarations
+               (blob_id,declaration_id,module_name,body_occurrence_id,body_provenance,
+                macro_use,test_gated,body_start_byte,body_end_byte)
+             VALUES (1,21,'outer',21,0,0,0,15,80),
+                    (1,22,'inner',22,0,0,0,20,70),
+                    (1,23,'tied',23,0,0,0,20,60);
+             INSERT INTO source_rust_module_scopes
+               (blob_id,ordinal,parent_ordinal,declaration_id,module_name,imports_macros)
+             VALUES (1,1,0,21,'outer',0),(1,2,1,22,'inner',0),(1,3,1,23,'tied',0);
+             DELETE FROM temp.surface_rust_lexical_declarations_source
+               WHERE blob_id=1 AND semantic_key IN (3,8);
+             INSERT INTO temp.surface_rust_lexical_declarations_source
+             VALUES (1,101,2,'type','T'),(1,100,2,'value','T'),(1,101,2,'value','T');
+             INSERT INTO source_rust_impl_items(blob_id,declaration_id,context_occurrence_id)
+             VALUES (1,4,4),(1,5,5),(1,6,6);
+             INSERT INTO resolution_rust_impl_declarations
+             VALUES (1,4,140),(1,5,NULL),(1,7,170),(1,8,180);
+             INSERT INTO resolution_rust_declaration_authorities
+               (blob_id,semantic_key,source_site,declaration,module_context,cfg_condition)
+             VALUES (1,10,10,10,0,jsonb('[]'));
+             INSERT INTO temp.surface_rust_lexical_declarations_source
+             VALUES (1,100,10,'type','Missing');
+             INSERT INTO resolution_trait_implementations
+               (blob_id,relation_key,side,position,segment,terminal_spelling,impl_site,impl_start_byte,impl_end_byte)
+             VALUES (1,1,'subject',1,NULL,'T',1,10,11),(1,1,'trait',0,'m',NULL,1,10,11),
+                    (1,1,'trait',1,NULL,'Trait',1,10,11);",
+        )
+        .unwrap();
+        seal_sql_fixture(&conn);
+
+        let expected_owners = [
+            (1, 1, 0, Some(100)),
+            (1, 2, 2, Some(100)),
+            (1, 2, 2, Some(101)),
+            (1, 2, 3, Some(100)),
+            (1, 2, 3, Some(101)),
+            (1, 3, 0, None),
+            (1, 4, 0, Some(140)),
+            (1, 5, 0, None),
+            (1, 6, 0, None),
+            (1, 7, 0, Some(100)),
+            (1, 8, 0, None),
+            (1, 9, 0, Some(100)),
+        ];
+        let owners = pinned(DECLARATION_OWNERS);
+        let trait_contexts = pinned(REFERENCE_CONTEXTS);
+        let legacy_trait_contexts = format!(
+            "SELECT b.semantic_key, ({LEGACY_TRAIT_SEED}), b.semantic_key, b.source_occurrence
+             FROM main.resolution_rust_reference_contexts b WHERE b.blob_id=?1"
+        );
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            for (blob, expected) in [
+                (1, expected_owners.to_vec()),
+                (2, (1..=9).map(|id| (2, id, 0, Some(200))).collect()),
+            ] {
+                let (mut rows, reads) = observed(&conn, &owners.sql, blob);
+                let (mut legacy, legacy_reads) = observed(&conn, LEGACY_OWNERS, blob);
+                rows.sort_unstable();
+                legacy.sort_unstable();
+                assert_eq!(rows, expected, "{state}, blob {blob}");
+                assert_eq!(rows, legacy, "{state}, blob {blob}");
+                assert!(!reads.is_empty());
+                assert_eq!(reads, legacy_reads, "{state}, blob {blob}");
+            }
+            for (blob, has_impls) in [(1, true), (2, true), (2, false)] {
+                if !has_impls {
+                    conn.execute_batch(
+                        "SAVEPOINT empty_impls;
+                         DELETE FROM resolution_trait_implementations;",
+                    )
+                    .unwrap();
+                }
+                let expected = (1..=9)
+                    .map(|id| {
+                        (
+                            id,
+                            i64::from(has_impls && id % 2 == blob % 2),
+                            id,
+                            Some(id + 10),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let (rows, reads) = observed(&conn, &trait_contexts.sql, blob);
+                let (legacy, legacy_reads) = observed(&conn, &legacy_trait_contexts, blob);
+                assert_eq!(rows, expected, "{state}, blob {blob}, impls={has_impls}");
+                assert_eq!(rows, legacy, "{state}, blob {blob}, impls={has_impls}");
+                assert!(!reads.is_empty());
+                assert_eq!(
+                    reads, legacy_reads,
+                    "{state}, blob {blob}, impls={has_impls}"
+                );
+                if !has_impls {
+                    conn.execute_batch("ROLLBACK TO empty_impls; RELEASE empty_impls;")
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#15469: a warm Rust surface must rebuild its admitted IDs for the new list digest")]
+    fn rust_surface_publication_bypasses_legacy_list_digest() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let mut conn = store.conn.lock().unwrap();
+        setup_sql_fixture(&conn);
+        seed_sql_fixture(&conn, 2);
+        let epoch = resolution_bundle_epoch(Language::Rust);
+        conn.execute(
+            "INSERT OR REPLACE INTO resolution_producer_epochs(lang,producer_epoch) VALUES('rust',?1)",
+            [epoch],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO resolution_fragment_interiors
+               (blob_id,lang,semantic_language,producer_epoch,interior_digest,
+                expected_semantic_site_count,logical_rows,payload_bytes,publication_state)
+             VALUES (1,'rust','rust',?1,zeroblob(32),0,1,0,'complete')",
+            [epoch],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO blob_meta
+               (blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,
+                signature_count,signature_metadata_count,supertype_count,child_count,
+                import_statement_count,type_identifier_count,is_complete)
+             VALUES (1,'rust',0,'crate',0,0,0,0,0,0,0,0,1);
+             INSERT INTO source_rust_item_manifests
+               (blob_id,facts_version,logical_rows,payload_bytes,macro_facts_version,
+                type_forms_version,macro_contexts_version)
+             VALUES (1,2,1,0,1,1,1);
+             INSERT INTO source_rust_impl_census_files(blob_id,census_version,impl_count,boundary_count)
+             VALUES (1,1,1,0);
+             INSERT INTO source_rust_impl_items(blob_id,declaration_id,context_occurrence_id)
+             VALUES (1,2,0);
+             INSERT INTO resolution_rust_impl_declarations VALUES (1,2,42);
+             INSERT INTO resolution_node_catalog(blob_id,local_key,identity_digest,source_scope,kind)
+             VALUES (1,10,zeroblob(32),42,1);
+             DELETE FROM resolution_rust_declaration_authorities WHERE blob_id=1;
+             INSERT INTO resolution_sites(blob_id,site,role,namespace) VALUES (1,1,0,0);
+             INSERT INTO resolution_semantic_catalog(blob_id,local_key,identity_digest)
+             VALUES (1,1,zeroblob(32)),(1,2,unhex(printf('%064x',2)));
+             INSERT INTO source_occurrence_arenas VALUES (1,jsonb('[[10,11,1,1,0],[10,11,1,1,0]]'));
+             UPDATE resolution_rust_reference_contexts SET source_occurrence=1 WHERE blob_id=1;",
+        )
+        .unwrap();
+        seal_sql_fixture(&conn);
+        create_surface_views(&conn, RUST_RELATIONS).unwrap();
+        publish_rust_consumer_projections(&conn, &[1]).unwrap();
+
+        let mut legacy = RUST_RELATIONS.to_vec();
+        for relation in &mut legacy {
+            match relation.name {
+                DECLARATION_OWNERS => {
+                    relation.source = RelationSource::Materialized(LEGACY_OWNERS);
+                }
+                REFERENCE_CONTEXTS => relation.seed = Some(LEGACY_TRAIT_SEED),
+                _ => {}
+            }
+        }
+        let legacy_digest = list_digest(&legacy);
+        let current_digest = list_digest(RUST_RELATIONS);
+        assert_ne!(legacy_digest, current_digest);
+        assert!(
+            ensure_surface_set_for_relations(&mut conn, 1, &legacy)
+                .unwrap()
+                .is_some()
+        );
+        let legacy_id: i64 = conn
+            .query_row(
+                "SELECT set_id FROM surface_sets WHERE blob_id=1 AND list_digest=?1",
+                [legacy_digest.as_slice()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "UPDATE surface_sets SET fingerprint=zeroblob(32) WHERE set_id=?1",
+            [legacy_id],
+        )
+        .unwrap();
+
+        const OWNER_VIEW: &str = "SELECT blob_id,declaration_id,module_scope,owner_scope
+             FROM temp.surface_rust_declaration_owners WHERE blob_id=?1 ORDER BY declaration_id";
+        const CONTEXT_VIEW: &str =
+            "SELECT blob_id,surface_ordinal,semantic_key,source_occurrence
+             FROM temp.surface_rust_resolution_rust_reference_contexts WHERE blob_id=?1 ORDER BY surface_ordinal";
+        assert!(query_surface_rows(&conn, OWNER_VIEW, 1).is_empty());
+        assert!(query_surface_rows(&conn, CONTEXT_VIEW, 1).is_empty());
+        let fingerprint = ensure_surface_set(&mut conn, 1).unwrap().unwrap();
+        assert_ne!(fingerprint, [0; 32]);
+        let (set_id, stored_fingerprint): (i64, Vec<u8>) = conn
+            .query_row(
+                "SELECT set_id,fingerprint FROM surface_sets WHERE blob_id=1 AND list_digest=?1",
+                [current_digest.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_ne!(set_id, legacy_id);
+        assert_eq!(stored_fingerprint, fingerprint);
+        let ids = conn
+            .prepare(
+                "SELECT id_space,dense_id,surface_ordinal FROM surface_ids
+             WHERE set_id=?1 AND id_space IN (1,2,3,5,7) ORDER BY id_space,dense_id",
+            )
+            .unwrap()
+            .query_map([set_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            ids,
+            [
+                (1, 1, 0),
+                (2, 1, 0),
+                (2, 2, 1),
+                (3, 0, 0),
+                (3, 1, 1),
+                (5, 42, 0),
+                (7, 0, 0)
+            ]
+        );
+        assert_eq!(
+            query_surface_rows(&conn, OWNER_VIEW, 1),
+            [(1, 0, 0, None), (1, 1, 0, Some(0))]
+        );
+        assert_eq!(
+            query_surface_rows(&conn, CONTEXT_VIEW, 1),
+            [(1, 0, 0, Some(1))]
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT fingerprint FROM surface_sets WHERE set_id=?1",
+                [legacy_id],
+                |row| row.get::<_, Vec<u8>>(0)
+            )
+            .unwrap(),
+            [0; 32]
+        );
+        assert_eq!(ensure_surface_set(&mut conn, 1).unwrap(), Some(fingerprint));
     }
 }

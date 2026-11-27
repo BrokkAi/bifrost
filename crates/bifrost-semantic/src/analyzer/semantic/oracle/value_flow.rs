@@ -1249,7 +1249,9 @@ impl ValueFlowRelation {
                 let (location, endpoint) = match event.effect {
                     SemanticEffect::MemoryLoad { location, .. } => (location, &self.source),
                     SemanticEffect::MemoryStore { location, .. } => (location, &self.target),
-                    _ => unreachable!("validated memory relation has a memory event"),
+                    // Query-time payload and admitted-pattern projections ride
+                    // non-memory events and never carry runtime-class identity.
+                    _ => return false,
                 };
                 let procedure = self.point.procedure();
                 if matches!(
@@ -1587,6 +1589,7 @@ struct ValueFlowSnapshotBacking {
     /// Calls whose collection contract replaced their summary (#10989).
     collection_cells: Box<[CollectionCellBinding]>,
     payload_projection: super::SelectedPayloadProjection,
+    pattern_delta: super::SelectedPatternRelationDelta,
 }
 
 impl ValueFlowSnapshotBacking {
@@ -1600,6 +1603,7 @@ impl ValueFlowSnapshotBacking {
             member_receivers: l_member_receivers,
             collection_cells: l_collection_cells,
             payload_projection: l_payload_projection,
+            pattern_delta: l_pattern_delta,
             omission_causes: l_omission_causes,
         } = self;
         let Self {
@@ -1608,6 +1612,7 @@ impl ValueFlowSnapshotBacking {
             member_receivers: r_member_receivers,
             collection_cells: r_collection_cells,
             payload_projection: r_payload_projection,
+            pattern_delta: r_pattern_delta,
             omission_causes: r_omission_causes,
         } = other;
 
@@ -1628,6 +1633,7 @@ impl ValueFlowSnapshotBacking {
             && l_member_receivers == r_member_receivers
             && l_collection_cells == r_collection_cells
             && l_payload_projection == r_payload_projection
+            && l_pattern_delta == r_pattern_delta
             && l_omission_causes == r_omission_causes
     }
 }
@@ -1682,6 +1688,7 @@ impl ValueFlowSnapshotBacking {
                 }
             }
         }
+        bytes = bytes.saturating_add(self.pattern_delta.retained_bytes());
         bytes
     }
 }
@@ -1766,6 +1773,10 @@ impl ValueFlowSnapshot {
                 roots.push(RetainedNode::ValueFlowEndpoint(&relation.target));
             }
         }
+        for entry in &self.backing.pattern_delta.entries {
+            roots.push(RetainedNode::ValueFlowEndpoint(&entry.source));
+            roots.push(RetainedNode::ValueFlowEndpoint(&entry.target));
+        }
         visit_retained_allocations_from_roots(roots, census, family);
     }
 
@@ -1846,12 +1857,52 @@ impl ValueFlowSnapshot {
         execution_dependent: bool,
         payload_projection: super::SelectedPayloadProjection,
     ) -> Result<Self, OracleContractError> {
+        Self::with_selected_projections(
+            procedure,
+            context,
+            relations,
+            coverage,
+            limits,
+            discharged_gaps,
+            receivers,
+            collection_cells,
+            execution_dependent,
+            payload_projection,
+            Default::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_selected_projections(
+        procedure: ProcedureHandle,
+        context: OracleCallContext,
+        relations: Vec<ValueFlowRelation>,
+        coverage: CandidateCoverage,
+        limits: OracleLimits,
+        discharged_gaps: Vec<crate::analyzer::semantic::GapKey>,
+        receivers: Vec<MemberReceiverFlow>,
+        collection_cells: Vec<CollectionCellBinding>,
+        execution_dependent: bool,
+        payload_projection: super::SelectedPayloadProjection,
+        pattern_delta: super::SelectedPatternRelationDelta,
+    ) -> Result<Self, OracleContractError> {
         if (!payload_projection.affected() && !payload_projection.replacements.is_empty())
             || payload_projection
                 .replacements
                 .windows(2)
                 .any(|rows| (rows[0].point, rows[0].event) >= (rows[1].point, rows[1].event))
         {
+            return Err(OracleContractError::InvalidRelationIdentity);
+        }
+        super::pattern_projection::validate_pattern_delta_against_procedure(
+            &procedure,
+            &pattern_delta,
+        )?;
+        if pattern_delta.entries.iter().any(|entry| {
+            payload_projection
+                .replacement_at(entry.index.point, entry.index.placeholder_event)
+                .is_some()
+        }) {
             return Err(OracleContractError::InvalidRelationIdentity);
         }
         for binding in &collection_cells {
@@ -1868,6 +1919,7 @@ impl ValueFlowSnapshot {
                 member_receivers: Box::default(),
                 collection_cells: collection_cells.into_boxed_slice(),
                 payload_projection,
+                pattern_delta,
             }),
             selected_entry_gap: None,
             coverage,
@@ -1955,11 +2007,30 @@ impl ValueFlowSnapshot {
                         && !relation.strong_update
                         && !relation.direct_cell_overwrite
                 }),
-                None => {
-                    member_transfer
-                        || collection_cell_transfer
-                        || relation_matches_event(&procedure, relation, &event.effect, &mut chains)
-                }
+                None => match metadata
+                    .backing
+                    .pattern_delta
+                    .entry_at(relation.point.id(), relation.event_index)
+                {
+                    Some(entry) => {
+                        relation.kind == ValueFlowRelationKind::MemoryLoad
+                            && relation.source == entry.source
+                            && relation.target == entry.target
+                            && relation.transfer.is_none()
+                            && !relation.strong_update
+                            && !relation.direct_cell_overwrite
+                    }
+                    None => {
+                        member_transfer
+                            || collection_cell_transfer
+                            || relation_matches_event(
+                                &procedure,
+                                relation,
+                                &event.effect,
+                                &mut chains,
+                            )
+                    }
+                },
             };
             if !matches_selected_event || !relation.has_valid_memory_authority(&event.effect) {
                 return Err(OracleContractError::InvalidRelationIdentity);
@@ -2025,6 +2096,11 @@ impl ValueFlowSnapshot {
     /// This same selection decides the snapshot path and every derived key.
     pub fn payload_projection(&self) -> &super::SelectedPayloadProjection {
         &self.backing.payload_projection
+    }
+
+    /// Opt-in admitted-pattern relation delta carried by this snapshot.
+    pub fn pattern_delta(&self) -> &super::SelectedPatternRelationDelta {
+        &self.backing.pattern_delta
     }
 
     pub fn is_execution_dependent(&self) -> bool {
@@ -2145,6 +2221,10 @@ impl ValueFlowSnapshot {
                 relation.source.retained_artifacts(census);
                 relation.target.retained_artifacts(census);
             }
+        }
+        for entry in &self.backing.pattern_delta.entries {
+            entry.source.retained_artifacts(census);
+            entry.target.retained_artifacts(census);
         }
         for binding in &self.backing.collection_cells {
             census.procedure(binding.call.procedure());

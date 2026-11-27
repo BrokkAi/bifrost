@@ -22,8 +22,21 @@ pub(super) struct PythonImportCycleCache {
     content_identity: CaptureScopedMemo<Option<WorkspaceContentIdentity>>,
     identity_checked: CaptureScopedMemo<bool>,
     graph_ready: CaptureScopedMemo<bool>,
-    refresh_attempted: CaptureScopedMemo<bool>,
+    refresh: CaptureScopedMemo<GraphRefresh>,
     read_scope_recorded: CaptureScopedMemo<bool>,
+}
+
+/// Whether this step has planned a persisted graph refresh, and whether its
+/// file allowance refused one (with the refusal, when the refresh got far
+/// enough to plan).
+#[derive(Default, Clone, Copy)]
+enum GraphRefresh {
+    #[default]
+    NotAttempted,
+    Attempted,
+    OverBudget {
+        refusal: Option<brokk_bifrost_analysis::analyzer::PersistedImportGraphRefusal>,
+    },
 }
 
 pub(super) struct PythonReverseImportReachability {
@@ -79,7 +92,7 @@ pub(super) fn reverse_import_reachability(
             result.complete = false;
             break;
         }
-        let Some(adjacency) =
+        let Ok(adjacency) =
             read_reverse_adjacency(context, identity, &frontier, cache, diagnostics)
         else {
             result.complete = false;
@@ -230,13 +243,20 @@ pub(super) fn annotate_import_site(
             break;
         }
 
-        let Some(adjacency) =
-            read_reverse_adjacency(context, content_identity, &frontier, cache, diagnostics)
-        else {
-            traversal_incompleteness =
-                Incompleteness::Operational(DerivationExecutionCause::Provider);
-            incomplete = true;
-            break;
+        let adjacency = match read_reverse_adjacency(
+            context,
+            content_identity,
+            &frontier,
+            cache,
+            diagnostics,
+        ) {
+            Ok(adjacency) => adjacency,
+            // The read already reported its cause; the traversal summary keeps it.
+            Err(cause) => {
+                traversal_incompleteness = cause;
+                incomplete = true;
+                break;
+            }
         };
 
         context.budget.import_edges_resolved = context
@@ -371,17 +391,17 @@ pub(super) fn read_reverse_adjacency(
     frontier: &[ProjectFile],
     cache: &mut PythonImportCycleCache,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
-) -> Option<PersistedImportAdjacency> {
+) -> Result<PersistedImportAdjacency, Incompleteness> {
     let PythonImportCycleCache {
         read_scope_recorded,
         graph_ready,
-        refresh_attempted,
+        refresh,
         ..
     } = cache;
     let attribution = memo_attribution(context.analyzer);
     read_scope_recorded.read_mut(&attribution, |read_scope_recorded| {
         graph_ready.read_mut(&attribution, |graph_ready| {
-            refresh_attempted.read_mut(&attribution, |refresh_attempted| {
+            refresh.read_mut(&attribution, |refresh| {
     if !*read_scope_recorded
         && (brokk_bifrost_analysis::analyzer::read_attribution_records_reads(|| {
             context.analyzer.read_ledger_attached()
@@ -404,10 +424,26 @@ pub(super) fn read_reverse_adjacency(
         frontier,
         edge_limit,
     );
+    // A refusal holds only against the stored graph it was measured on: a graph
+    // another request published since may leave a refresh that fits.
+    if matches!(read, Ok(None))
+        && let GraphRefresh::OverBudget {
+            refusal: Some(refusal),
+        } = *refresh
+    {
+        match context.analyzer.persisted_import_graph_base() {
+            Ok(base) if base != refusal.base => *refresh = GraphRefresh::NotAttempted,
+            Ok(_) => {}
+            Err(error) => {
+                report_graph_read_error(context, error, diagnostics);
+                return Err(Incompleteness::Operational(DerivationExecutionCause::Provider));
+            }
+        }
+    }
     match read {
         Ok(Some(adjacency)) if context.analyzer.workspace_content_matches(identity) => {
             *graph_ready = true;
-            Some(adjacency)
+            Ok(adjacency)
         }
         Ok(Some(_)) => {
             context.analyzer.mark_execution_dependent();
@@ -416,10 +452,10 @@ pub(super) fn read_reverse_adjacency(
                 diagnostics,
                 Incompleteness::Operational(DerivationExecutionCause::Snapshot), "workspace content changed during Python import cycle read.",
             );
-            None
+            Err(Incompleteness::Operational(DerivationExecutionCause::Snapshot))
         }
-        Ok(None) if !*graph_ready && !*refresh_attempted => {
-            *refresh_attempted = true;
+        Ok(None) if !*graph_ready && matches!(*refresh, GraphRefresh::NotAttempted) => {
+            *refresh = GraphRefresh::Attempted;
             let max_files = context
                 .limits
                 .max_scanned_files
@@ -429,24 +465,44 @@ pub(super) fn read_reverse_adjacency(
                 .max_pipeline_rows
                 .saturating_sub(context.budget.import_edges_resolved);
             if max_files == 0 {
+                *refresh = GraphRefresh::OverBudget { refusal: None };
                 report_budget_exhausted(diagnostics, "file", context);
-                return None;
+                return Err(Incompleteness::Operational(DerivationExecutionCause::Budget));
             }
-            match context.analyzer.refresh_persisted_import_graph(
+            let refreshed = context.analyzer.refresh_persisted_import_graph(
                 identity,
                 context.cancellation,
                 max_files,
                 max_edges,
-            ) {
-                Ok(Some(refresh)) => {
-                    context.budget.import_files_resolved = context
-                        .budget
-                        .import_files_resolved
-                        .saturating_add(refresh.recomputed_files);
-                    context.budget.import_edges_resolved = context
-                        .budget
-                        .import_edges_resolved
-                        .saturating_add(refresh.recomputed_edges);
+            );
+            // A refresh that published nothing still resolved files and edges (#14219).
+            if let Ok(outcome) = &refreshed {
+                context.budget.import_files_resolved = context
+                    .budget
+                    .import_files_resolved
+                    .saturating_add(outcome.work.recomputed_files);
+                context.budget.import_edges_resolved = context
+                    .budget
+                    .import_edges_resolved
+                    .saturating_add(outcome.work.recomputed_edges);
+            }
+            // The stale graph needs more files than this allowance permits: a
+            // budget stop on the file lane, not an unavailable graph.
+            if let Ok(outcome) = &refreshed
+                && let Some(refusal) = outcome.refused
+            {
+                *refresh = GraphRefresh::OverBudget {
+                    refusal: Some(refusal),
+                };
+                report_refused_files(diagnostics, refusal.files, context);
+                return Err(Incompleteness::Operational(DerivationExecutionCause::Budget));
+            }
+            let refreshed = refreshed.and_then(|outcome| match outcome.error {
+                Some(error) => Err(error),
+                None => Ok(outcome),
+            });
+            match refreshed.map(|outcome| outcome.durable.then_some(outcome.work)) {
+                Ok(Some(_)) => {
                     if !context.analyzer.workspace_content_matches(identity) {
                         context.analyzer.mark_execution_dependent();
                         context.reuse.join_in(EXECUTION_DEPENDENT);
@@ -454,7 +510,7 @@ pub(super) fn read_reverse_adjacency(
                             diagnostics,
                             Incompleteness::Operational(DerivationExecutionCause::Snapshot), "workspace content changed while refreshing the Python import graph.",
                         );
-                        return None;
+                        return Err(Incompleteness::Operational(DerivationExecutionCause::Snapshot));
                     }
                     let refreshed_limit = context
                         .limits
@@ -470,7 +526,7 @@ pub(super) fn read_reverse_adjacency(
                             if context.analyzer.workspace_content_matches(identity) =>
                         {
                             *graph_ready = true;
-                            Some(adjacency)
+                            Ok(adjacency)
                         }
                         Ok(Some(_)) => {
                             context.analyzer.mark_execution_dependent();
@@ -479,18 +535,18 @@ pub(super) fn read_reverse_adjacency(
                                 diagnostics,
                                 Incompleteness::Operational(DerivationExecutionCause::Snapshot), "workspace content changed during Python import cycle read.",
                             );
-                            None
+                            Err(Incompleteness::Operational(DerivationExecutionCause::Snapshot))
                         }
                         Ok(None) => {
                             report_incomplete(
                                 diagnostics,
                                 Incompleteness::Operational(DerivationExecutionCause::Provider), "persisted Python import graph does not cover the current file.",
                             );
-                            None
+                            Err(Incompleteness::Operational(DerivationExecutionCause::Provider))
                         }
                         Err(error) => {
                             report_graph_read_error(context, error, diagnostics);
-                            None
+                            Err(Incompleteness::Operational(DerivationExecutionCause::Provider))
                         }
                     }
                 }
@@ -499,24 +555,33 @@ pub(super) fn read_reverse_adjacency(
                         diagnostics,
                         Incompleteness::Operational(DerivationExecutionCause::Provider), "persisted Python import graph is unavailable for this workspace.",
                     );
-                    None
+                    Err(Incompleteness::Operational(DerivationExecutionCause::Provider))
                 }
                 Err(error) => {
                     report_graph_read_error(context, error, diagnostics);
-                    None
+                    Err(Incompleteness::Operational(DerivationExecutionCause::Provider))
                 }
             }
+        }
+        // A refresh this step refused for its file allowance stops every later
+        // root on the same budget: the allowance only shrinks within a step.
+        Ok(None) if let GraphRefresh::OverBudget { refusal } = *refresh => {
+            match refusal {
+                Some(refusal) => report_refused_files(diagnostics, refusal.files, context),
+                None => report_budget_exhausted(diagnostics, "file", context),
+            }
+            Err(Incompleteness::Operational(DerivationExecutionCause::Budget))
         }
         Ok(None) => {
             report_incomplete(
                 diagnostics,
                 Incompleteness::Operational(DerivationExecutionCause::Provider), "persisted Python import graph does not cover the current file.",
             );
-            None
+            Err(Incompleteness::Operational(DerivationExecutionCause::Provider))
         }
         Err(error) => {
             report_graph_read_error(context, error, diagnostics);
-            None
+            Err(Incompleteness::Operational(DerivationExecutionCause::Provider))
         }
     }
     })
@@ -561,16 +626,6 @@ pub(super) fn report_budget_exhausted(
     dimension: &str,
     context: &mut PythonImportCycleContext<'_>,
 ) {
-    brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
-    // Persisted adjacency reports its row cap after the bounded store read.
-    context.reuse.join_in(EXECUTION_DEPENDENT);
-    let mut diagnostic = incomplete_diagnostic(
-        CodeQueryDiagnosticCode::ImportGraphBudgetExhausted,
-        Incompleteness::Operational(DerivationExecutionCause::Budget),
-        "python",
-        format!("Python import-cycle {dimension} budget was exhausted."),
-        Vec::new(),
-    );
     let (lane, charge) = match dimension {
         "file" => (
             "query/scanned_files",
@@ -582,6 +637,46 @@ pub(super) fn report_budget_exhausted(
         "edge" => ("query/pipeline_rows", None),
         _ => unreachable!("import cycle budgets are file or edge allowances"),
     };
+    push_budget_diagnostic(diagnostics, dimension, lane, charge, context);
+}
+
+/// A graph refresh that needed `refused` stale files beyond the file allowance:
+/// the charge names that whole batch, so a caller can see which allowance fits.
+fn report_refused_files(
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    refused: usize,
+    context: &mut PythonImportCycleContext<'_>,
+) {
+    let charge = CodeQueryExhaustedCharge {
+        attempted: context.budget.import_files_resolved.saturating_add(refused),
+        limit: context.limits.max_scanned_files,
+    };
+    push_budget_diagnostic(
+        diagnostics,
+        "file",
+        "query/scanned_files",
+        Some(charge),
+        context,
+    );
+}
+
+fn push_budget_diagnostic(
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    dimension: &str,
+    lane: &str,
+    charge: Option<CodeQueryExhaustedCharge>,
+    context: &mut PythonImportCycleContext<'_>,
+) {
+    brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+    // Persisted adjacency reports its row cap after the bounded store read.
+    context.reuse.join_in(EXECUTION_DEPENDENT);
+    let mut diagnostic = incomplete_diagnostic(
+        CodeQueryDiagnosticCode::ImportGraphBudgetExhausted,
+        Incompleteness::Operational(DerivationExecutionCause::Budget),
+        "python",
+        format!("Python import-cycle {dimension} budget was exhausted."),
+        Vec::new(),
+    );
     diagnostic.exhausted_roots.push(CodeQueryExhaustedRoot {
         path: ".".to_string(),
         procedure: None,
@@ -641,6 +736,8 @@ fn push_cycle_diagnostic(
         return;
     }
     diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,

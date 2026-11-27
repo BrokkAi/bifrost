@@ -1440,6 +1440,9 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
             selected_type::ExternalRoute::Unavailable => {
                 self.selected_type_stop(ConversionUnknown::BudgetExhausted)
             }
+            selected_type::ExternalRoute::Unproven => {
+                self.selected_type_stop(ConversionUnknown::AmbiguousBinding)
+            }
             _ => ConversionUnknown::GenericSubstitution,
         })?;
         if let selected_type::AliasTypeExpr::Reference { mutable, referent } = expression {
@@ -3061,6 +3064,85 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
         Ok(declaration)
     }
 
+    fn destructured_tuple_parameter_type(
+        &self,
+        node: Node<'tree>,
+        depth: usize,
+    ) -> Result<RustConversionType, ConversionUnknown> {
+        if node.kind() != "identifier" {
+            return Err(ConversionUnknown::UnsupportedExpression);
+        }
+        let cancellation = self
+            .analyzer
+            .active_query_cancellation()
+            .unwrap_or_default();
+        if cancellation.is_cancelled() {
+            return Err(self.selected_type_stop(ConversionUnknown::Cancelled));
+        }
+        if cancellation.soft_deadline_passed() {
+            return Err(self.selected_type_stop(ConversionUnknown::BudgetExhausted));
+        }
+        let name = rust_node_text(node, self.source).trim();
+        let Some(LexicalBindingResolution::Parameter(definition)) =
+            self.sources
+                .lexical_binding(self.analyzer, self.file, node, self.source, name)
+        else {
+            return Err(ConversionUnknown::UnresolvedSourceType);
+        };
+        let declaration = self
+            .root
+            .named_descendant_for_byte_range(
+                definition.declaration_range.start_byte,
+                definition.declaration_range.end_byte,
+            )
+            .filter(|candidate| {
+                candidate.start_byte() == definition.declaration_range.start_byte
+                    && candidate.end_byte() == definition.declaration_range.end_byte
+            })
+            .ok_or(ConversionUnknown::UnresolvedSourceType)?;
+        let binder_node = self
+            .root
+            .named_descendant_for_byte_range(
+                definition.name_range.start_byte,
+                definition.name_range.end_byte,
+            )
+            .ok_or(ConversionUnknown::UnresolvedSourceType)?;
+        let Some(proof) = super::std_types::RustTypeProof::new(self.analyzer) else {
+            return Err(if cancellation.is_cancelled() {
+                self.selected_type_stop(ConversionUnknown::Cancelled)
+            } else if cancellation.soft_deadline_passed() {
+                self.selected_type_stop(ConversionUnknown::BudgetExhausted)
+            } else {
+                ConversionUnknown::UnsupportedExpression
+            });
+        };
+        let proof = proof.with_cancellation(&cancellation);
+        let field_type = match proof.destructured_tuple_parameter_field_type_at_ranges(
+            self.file,
+            declaration.start_byte()..declaration.end_byte(),
+            binder_node.start_byte()..binder_node.end_byte(),
+        ) {
+            super::std_types::TupleFieldTypeResolution::Resolved(ty) => ty,
+            super::std_types::TupleFieldTypeResolution::ContentUnknown => {
+                return Err(ConversionUnknown::UnsupportedExpression);
+            }
+            super::std_types::TupleFieldTypeResolution::FixedLimit => {
+                return Err(self.selected_type_stop(ConversionUnknown::FixedLimit));
+            }
+            super::std_types::TupleFieldTypeResolution::BudgetExhausted => {
+                return Err(self.selected_type_stop(ConversionUnknown::BudgetExhausted));
+            }
+            super::std_types::TupleFieldTypeResolution::Cancelled => {
+                return Err(self.selected_type_stop(ConversionUnknown::Cancelled));
+            }
+        };
+        self.modeled_return_conversion_carrier::<RustConversionType>(
+            &field_type,
+            depth + 1,
+            &mut (),
+        )
+    }
+
     fn declared_value_item(
         &self,
         node: Node<'tree>,
@@ -3567,6 +3649,15 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
             },
             "identifier" | "scoped_identifier" => {
                 let Ok(declaration) = self.binding_declaration(node) else {
+                    match self.destructured_tuple_parameter_type(node, depth) {
+                        Ok(ty) => return DerefShape::from_exact(&ty),
+                        Err(
+                            ConversionUnknown::Cancelled
+                            | ConversionUnknown::BudgetExhausted
+                            | ConversionUnknown::FixedLimit,
+                        ) => return DerefShape::UNKNOWN,
+                        Err(_) => {}
+                    }
                     let Ok(resolved) = self.declared_value_item(node) else {
                         return DerefShape::UNKNOWN;
                     };
@@ -4071,7 +4162,8 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
                                     ) => RustEvaluationOperation::Ordinary,
                                     Err(
                                         reason @ (ConversionUnknown::Cancelled
-                                        | ConversionUnknown::BudgetExhausted),
+                                        | ConversionUnknown::BudgetExhausted
+                                        | ConversionUnknown::FixedLimit),
                                     ) => return Err(reason),
                                     Err(_) => return Err(ConversionUnknown::UnsupportedExpression),
                                 }
@@ -4484,6 +4576,17 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
                 let declaration = match self.binding_declaration(node) {
                     Ok(declaration) => declaration,
                     Err(_) => {
+                        match self.destructured_tuple_parameter_type(node, depth) {
+                            Ok(ty) => return Ok(ty),
+                            Err(
+                                err @ (ConversionUnknown::Cancelled
+                                | ConversionUnknown::BudgetExhausted
+                                | ConversionUnknown::FixedLimit),
+                            ) => {
+                                return Err(err);
+                            }
+                            Err(_) => {}
+                        }
                         let resolved = self.declared_value_item(node)?;
                         let item = resolved.node()?;
                         if is_mutable_static_item(item) {
@@ -8328,6 +8431,7 @@ mod tests {
             });
         }
         let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: vec![],
             bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
@@ -9436,6 +9540,183 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(projected.into_complete().unwrap(), strict);
+        });
+    }
+
+    #[test]
+    fn destructured_tuple_parameter_geometric_defaults_return_fixed_limit_without_fallback() {
+        let mut type_params = vec!["T0".to_owned()];
+        let mut type_param_kinds = vec!["type".to_owned()];
+        let mut defaults: Vec<serde_json::Value> = vec![serde_json::Value::Null];
+        for i in 1..=20 {
+            let prev = format!("T{}", i - 1);
+            type_params.push(format!("T{i}"));
+            type_param_kinds.push("type".to_owned());
+            defaults.push(serde_json::json!({
+                "kind": "type",
+                "type": {
+                    "kind": "tuple",
+                    "elements": [
+                        {"kind": "type_parameter", "name": prev},
+                        {"kind": "type_parameter", "name": prev}
+                    ]
+                }
+            }));
+        }
+        let pack = serde_json::json!({
+            "schema_version": 45,
+            "pack_id": "fixture.cc-geometric-defaults",
+            "version": "1.0.0",
+            "producer": {"name": "test", "version": "1.0.0"},
+            "language": "rust",
+            "ecosystem": "cargo",
+            "compatibility": {"toolchains": []},
+            "provenance": {"source": "test-only call_conversion geometric defaults"},
+            "license": "NOASSERTION",
+            "completeness": "complete",
+            "safety": {"generated_code_only": false, "review_required": false},
+            "shards": [{
+                "id": "fixture.declarations",
+                "activation": [{}],
+                "payload": {
+                    "kind": "declaration_facts",
+                    "types": [
+                        {
+                            "id": "holder",
+                            "name": "holder",
+                            "type_kind": "module",
+                            "visibility": "public",
+                            "locator": {"kind": "artifact", "path": "holder.json", "symbol": "holder"}
+                        },
+                        {
+                            "id": "type.fixture.holder-blowup",
+                            "name": "holder.Blowup",
+                            "type_kind": "struct",
+                            "visibility": "public",
+                            "type_parameters": type_params,
+                            "type_parameter_kinds": type_param_kinds,
+                            "type_parameter_defaults": defaults,
+                            "tuple_fields": {
+                                "arity": 1,
+                                "fields": [{"kind": "public", "ordinal": 0, "id": "member.fixture.holder-blowup-0", "type": {"kind": "type_parameter", "name": "T20"}}]
+                            },
+                            "locator": {"kind": "artifact", "path": "holder.json", "symbol": "holder.Blowup"}
+                        },
+                        {
+                            "id": "type.fixture.holder-query",
+                            "name": "holder.Query",
+                            "type_kind": "struct",
+                            "visibility": "public",
+                            "type_parameters": ["T"],
+                            "type_parameter_kinds": ["type"],
+                            "tuple_fields": {
+                                "arity": 1,
+                                "fields": [{"kind": "public", "ordinal": 0, "id": "member.fixture.holder-query-0", "type": {"kind": "type_parameter", "name": "T"}}]
+                            },
+                            "locator": {"kind": "artifact", "path": "holder.json", "symbol": "holder.Query"}
+                        }
+                    ],
+                    "members": [
+                        {
+                            "id": "member.fixture.holder-blowup-0",
+                            "owner": "type.fixture.holder-blowup",
+                            "name": "0",
+                            "member_kind": "field",
+                            "visibility": "public",
+                            "locator": {"kind": "artifact", "path": "holder.json", "symbol": "holder.Blowup.0"}
+                        },
+                        {
+                            "id": "member.fixture.holder-query-0",
+                            "owner": "type.fixture.holder-query",
+                            "name": "0",
+                            "member_kind": "field",
+                            "visibility": "public",
+                            "locator": {"kind": "artifact", "path": "holder.json", "symbol": "holder.Query.0"}
+                        }
+                    ],
+                    "relations": []
+                }
+            }]
+        });
+        // Define a same-named `const x: u8` so any accidental fallback to
+        // `declared_value_item` in `expression_type` or `expression_shape` is caught!
+        let source = r#"
+const x: u8 = 0;
+fn sink(_: u8) {}
+fn handler(holder::Blowup(x): holder::Blowup<u8>) {
+    sink(x);
+    let _ = *x;
+}
+fn ok_handler(holder::Query(y): holder::Query<u8>) {
+    sink(y);
+}
+"#;
+        with_model_source_context(&pack, source, |context| {
+            let x_pos = source.find("sink(x)").unwrap() + "sink(".len();
+            let x_node = context
+                .root
+                .named_descendant_for_byte_range(x_pos, x_pos + 1)
+                .unwrap();
+            assert_eq!(
+                context.expression_type(x_node, 0),
+                Err(ConversionUnknown::FixedLimit),
+                "geometric defaults must propagate FixedLimit, never UnsupportedExpression or const x fallback"
+            );
+            assert!(
+                matches!(
+                    context.expression_shape(x_node, 0).innermost,
+                    Innermost::Unknown
+                ),
+                "expression_shape must stay UNKNOWN on FixedLimit, never falling back to const x Builtin"
+            );
+            let deref_pos = source.find("*x").unwrap();
+            let deref_node = context
+                .root
+                .named_descendant_for_byte_range(deref_pos, deref_pos + 2)
+                .unwrap();
+            assert_eq!(
+                context.evaluation_performs_unsafe_operation(deref_node, 0),
+                Err(ConversionUnknown::FixedLimit),
+                "unary dereference precheck must preserve FixedLimit rather than downgrading to UnsupportedExpression"
+            );
+
+            let y_pos = source.find("sink(y)").unwrap() + "sink(".len();
+            let y_node = context
+                .root
+                .named_descendant_for_byte_range(y_pos, y_pos + 1)
+                .unwrap();
+
+            // Soft-deadline-expired active query cancellation -> BudgetExhausted (and does not poison cache).
+            let expired = brokk_bifrost_core::cancellation::CancellationToken::default()
+                .with_soft_deadline(std::time::Instant::now());
+            {
+                let _scope =
+                    AnalyzerQueryScope::independent_answer(context.analyzer, Some(&expired));
+                assert_eq!(
+                    context.expression_type(y_node, 0),
+                    Err(ConversionUnknown::BudgetExhausted),
+                    "expired deadline during tuple-field resolution must propagate BudgetExhausted"
+                );
+            }
+
+            // Cancelled active query cancellation -> Cancelled (and does not poison cache).
+            let cancelled = brokk_bifrost_core::cancellation::CancellationToken::default();
+            cancelled.cancel();
+            {
+                let _scope =
+                    AnalyzerQueryScope::independent_answer(context.analyzer, Some(&cancelled));
+                assert_eq!(
+                    context.expression_type(y_node, 0),
+                    Err(ConversionUnknown::Cancelled),
+                    "cancellation during tuple-field resolution must propagate Cancelled"
+                );
+            }
+
+            // Uncancelled call afterwards still resolves cleanly to u8.
+            assert_eq!(
+                context.expression_type(y_node, 0),
+                Ok(RustConversionType::Primitive(RustPrimitive::U8))
+            );
         });
     }
 }

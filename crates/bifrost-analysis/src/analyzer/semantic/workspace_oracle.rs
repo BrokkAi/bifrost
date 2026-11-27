@@ -4,7 +4,9 @@
 //! Workspace-backed implementations of the language-neutral semantic oracles.
 
 pub use brokk_bifrost_semantic::analyzer::semantic::workspace_oracle::*;
+mod admitted_pattern;
 mod argument_receivers;
+pub use admitted_pattern::{AdmittedPatternSemanticOracle, CombinedProjectionIdentity};
 pub(crate) mod conversions;
 pub use argument_receivers::{argument_classes_answer_digest, receiver_hypothesis};
 #[doc(hidden)]
@@ -153,7 +155,7 @@ impl SelectedPatternObservation {
     /// Census owned admission heaps, excluding this value's inline/Arc storage
     /// and semantic artifacts (which the artifact census accounts separately).
     #[doc(hidden)]
-    pub fn retained_heap(&self, heap: &mut crate::analyzer::store::cache_budget::RetainedHeap) {
+    pub fn retained_heap(&self, heap: &mut brokk_bifrost_store_api::cache_budget::RetainedHeap) {
         crate::analyzer::languages::retained_pattern_path(&self.projection.candidate.path, heap);
         self.projection.binding.retained_heap(heap);
         self.projection.receipt.retained_heap(heap);
@@ -615,6 +617,7 @@ impl<'a> WorkspaceSemanticOracle<'a> {
     }
 
     pub fn active_semantic_models(&self) -> Option<&Arc<ResolvedActiveSemanticModels>> {
+        brokk_bifrost_core::analyzer::carried_context::debug_assert_model_reads_allowed();
         self.workspace
             .analyzer()
             .record_read(crate::analyzer::ReadKey::Models(

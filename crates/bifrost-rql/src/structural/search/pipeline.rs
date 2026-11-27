@@ -51,6 +51,7 @@ struct PythonFactDiagnostics {
         &'static str,
         String,
         CodeQuerySourceSpan,
+        Option<String>,
     )>,
     source_cache: PipelineRenderCache,
 }
@@ -74,6 +75,7 @@ impl PythonFactDiagnostics {
                             diagnostic.language,
                             diagnostic.message.clone(),
                             source.clone(),
+                            diagnostic.withheld_rows_path.clone(),
                         )
                     })
                 })
@@ -117,7 +119,13 @@ impl PythonFactDiagnostics {
             ),
             value.row.language,
             message,
-            source,
+            (
+                source,
+                value
+                    .file_local_completeness
+                    .then(|| super::attributed_rows_path(&value.file))
+                    .flatten(),
+            ),
             diagnostics,
         );
     }
@@ -156,7 +164,7 @@ impl PythonFactDiagnostics {
                 "Python class hierarchy is open: {}",
                 value.reason.unwrap_or("unspecified reason")
             ),
-            source,
+            (source, None),
             diagnostics,
         );
     }
@@ -167,13 +175,21 @@ impl PythonFactDiagnostics {
         (code, incompleteness): (CodeQueryDiagnosticCode, Incompleteness),
         language: &'static str,
         message: String,
-        source: CodeQuerySourceSpan,
+        (source, withheld_rows_path): (CodeQuerySourceSpan, Option<String>),
         diagnostics: &mut Vec<CodeQueryDiagnostic>,
     ) {
-        let site = (code, language, message.clone(), source.clone());
+        let site = (
+            code,
+            language,
+            message.clone(),
+            source.clone(),
+            withheld_rows_path.clone(),
+        );
         let diagnostic = super::QueryExecutionState::diagnostic(
             analyzer,
             CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::single_portable_path(&source.path),
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -187,7 +203,7 @@ impl PythonFactDiagnostics {
                 language,
                 message,
                 exhausted_roots: Vec::new(),
-                withheld_rows_path: None,
+                withheld_rows_path,
                 step_index: None,
                 step_op: None,
                 no_rows_reason: None,
@@ -265,7 +281,7 @@ fn procedure_reference_expansions(
     let best = selected.iter().map(|reference| rank(reference)).min();
     selected.retain(|reference| Some(rank(reference)) == best);
     if selected.is_empty() && !references.is_empty() {
-        semantic.report_no_enclosing_procedure(file);
+        semantic.report_no_enclosing_procedure(file, false);
     }
     selected
         .into_iter()
@@ -400,6 +416,8 @@ fn possible_family_match_diagnostic(
         unreachable!("a possible family identity is a resolved qualified locator")
     };
     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
@@ -530,6 +548,9 @@ fn call_argument_row_bound(value: &CallBindingValue) -> bool {
         crate::analyzer::usages::call_binding::CallBindingCoverage::Exhaustive
     ) && !row.terminal
         && row.argument_id.is_some()
+        && row.formal_index.is_some()
+        && row.binding_kind
+            != Some(crate::analyzer::usages::call_binding::CallBindingKind::Receiver)
 }
 
 fn call_argument_filter_matches(value: &CallBindingValue, selector: &CallArgumentSelector) -> bool {
@@ -556,6 +577,8 @@ fn formal_annotation_undecided_diagnostic(
     let report = &value.site.report;
     let path = rel_path_string(&report.file);
     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
@@ -595,6 +618,8 @@ fn formal_name_unrecorded_diagnostic(value: &CallBindingValue, name: &str) -> Co
     let report = &value.site.report;
     let path = rel_path_string(&report.file);
     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
@@ -684,7 +709,7 @@ fn row_field_source<'a>(row: &'a PipelineRow, visible: &'a str) -> &'a str {
         .map_or(visible, |column| column.source.as_str())
 }
 
-fn is_occurrence_target_field(field: &str) -> bool {
+pub(super) fn is_occurrence_target_field(field: &str) -> bool {
     matches!(field, "target_id" | "target_kind" | "target_count")
 }
 
@@ -755,7 +780,7 @@ fn resolve_pipeline_occurrence_targets(
 }
 
 #[derive(Debug)]
-struct RowPredicateReason {
+pub(super) struct RowPredicateReason {
     ordinal: usize,
     field: String,
     sentinel: String,
@@ -763,13 +788,89 @@ struct RowPredicateReason {
 }
 
 #[derive(Debug)]
-enum RowPredicateMatch {
+pub(super) enum RowPredicateMatch {
     Match,
     NoMatch,
     Undecided(Vec<RowPredicateReason>),
 }
 
-fn row_predicates_match(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BindingPredicateDecision {
+    DefinitelyTrue,
+    DefinitelyFalse,
+    Unknown,
+}
+
+impl BindingPredicateDecision {
+    fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::DefinitelyFalse, _) | (_, Self::DefinitelyFalse) => Self::DefinitelyFalse,
+            (Self::DefinitelyTrue, Self::DefinitelyTrue) => Self::DefinitelyTrue,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+pub(super) fn binding_seed_invariant_decision(
+    binding: &BindingValue,
+    filter: &crate::query::BindingFilter,
+) -> BindingPredicateDecision {
+    use BindingPredicateDecision::*;
+    let row = binding.canonical_row();
+    // Matching the representative's hoisting does not prove that an omitted
+    // representative of the same key has the same hoisting.
+    if !filter.matches_identity(row.kind, &row.name) {
+        DefinitelyFalse
+    } else if filter.hoisting.is_empty() {
+        DefinitelyTrue
+    } else {
+        Unknown
+    }
+}
+
+pub(super) fn binding_filter_invariant_decision(
+    analyzer: &dyn IAnalyzer,
+    binding: &BindingValue,
+    predicates: &[QueryRowPredicate],
+) -> BindingPredicateDecision {
+    use BindingPredicateDecision::*;
+    let row = PipelineRow {
+        value: PipelineValue::Binding(BindingValue {
+            index: binding.canonical_index(),
+            shadowed: false,
+            reached_from: None,
+            ..binding.clone()
+        }),
+        call_path_evidence: None,
+        traces: Vec::new(),
+        provenance_truncated: false,
+        row_projection: Vec::new(),
+        tracked_bytes: 0,
+    };
+    // Filter IR is a conjunction of scalar predicates. A false conjunct is
+    // decisive even if other conjuncts refer to physical row properties.
+    let mut decision = DefinitelyTrue;
+    for predicate in predicates {
+        let answer = if matches!(predicate.field.as_str(), "name" | "kind")
+            && !matches!(predicate.operand, QueryRowPredicateOperand::Field(_))
+        {
+            match row_predicates_match(analyzer, &row, std::slice::from_ref(predicate)) {
+                Ok(RowPredicateMatch::Match) => DefinitelyTrue,
+                Ok(RowPredicateMatch::NoMatch) => DefinitelyFalse,
+                Ok(RowPredicateMatch::Undecided(_)) | Err(_) => Unknown,
+            }
+        } else {
+            Unknown
+        };
+        decision = decision.and(answer);
+        if decision == DefinitelyFalse {
+            break;
+        }
+    }
+    decision
+}
+
+pub(super) fn row_predicates_match(
     analyzer: &dyn IAnalyzer,
     row: &PipelineRow,
     predicates: &[QueryRowPredicate],
@@ -929,17 +1030,52 @@ fn row_predicates_match(
     })
 }
 
-fn record_row_local_step(row: &mut PipelineRow, step: &QueryStep) {
-    let value = pipeline_trace_value(&row.value)
-        .expect("every typed row domain has a detailed provenance value");
-    for trace in &mut row.traces {
-        trace.steps.push(PipelineTraceStep {
-            op: step.clone(),
-            value: value.clone(),
-            via: None,
-        });
-    }
+fn release_input_row(row: PipelineRow, input_reservation: &mut MemoryReservation) {
+    let bytes = row.tracked_bytes;
+    drop(row);
+    input_reservation.release(bytes);
 }
+
+fn retain_row_local_step(
+    mut row: PipelineRow,
+    step: &QueryStep,
+    op_bytes: usize,
+    input_reservation: &mut MemoryReservation,
+    output_reservation: &mut MemoryReservation,
+    memory_budget: &Arc<ExecutionMemoryBudget>,
+    seed_cache: &mut SeedMemo,
+) -> Result<PipelineRow, MemoryBudgetExceeded> {
+    if !row.traces.is_empty() {
+        let value = pipeline_trace_value(&row.value)
+            .expect("every typed row domain has a detailed provenance value");
+        let step = retain_trace_step(memory_budget, seed_cache, step, op_bytes, value, None)?;
+        for trace in &mut row.traces {
+            trace.push_step(memory_budget, seed_cache, step.clone())?;
+        }
+    }
+    let old_bytes = row.tracked_bytes;
+    let bytes = memory_accounting::compute_pipeline_row_tracked_bytes(
+        &row.value,
+        &row.traces,
+        &row.row_projection,
+        row.call_path_evidence.as_ref(),
+    );
+    reserve_query_bytes(
+        seed_cache,
+        output_reservation,
+        bytes.saturating_sub(old_bytes),
+    )?;
+    input_reservation.transfer_to(old_bytes.min(bytes), output_reservation);
+    input_reservation.release(old_bytes.saturating_sub(bytes));
+    row.tracked_bytes = bytes;
+    Ok(row)
+}
+
+/// One terminal step request and whether it narrowed any admitted procedure.
+pub(super) type ReachesStepDemand<'a> = (
+    &'a Result<Arc<super::ControlReachesDemand>, MemoryBudgetExceeded>,
+    &'a std::cell::Cell<bool>,
+);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_plan_step(
@@ -950,11 +1086,13 @@ pub(super) fn apply_plan_step(
     final_in_authored_suffix: bool,
     rows: Vec<PipelineRow>,
     input_truncated: bool,
+    mut input_reservation: MemoryReservation,
     state: &mut QueryExecutionState<'_>,
     limits: CodeQueryExecutionLimits,
     step_output_cap: StepOutputCap,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     instrumentation: Option<&mut QueryStepInstrumentation>,
+    reaches_demand: Option<ReachesStepDemand<'_>>,
 ) -> PlanExecution {
     // Each authored expansion has its own incoming-miss allowance. Outgoing
     // work and earlier expansions remain charged to the query-wide scan limit.
@@ -967,7 +1105,7 @@ pub(super) fn apply_plan_step(
         .cancellation
         .is_some_and(CancellationToken::is_cancelled)
     {
-        return PlanExecution::cancelled(Vec::new());
+        return PlanExecution::cancelled();
     }
     if matches!(step, QueryStep::CallSitesTo(_))
         && let Some(file) = state.call_cache.incoming_file.clone()
@@ -1043,7 +1181,7 @@ pub(super) fn apply_plan_step(
                 } else {
                     push_call_scan_budget_diagnostic(diagnostics, target.source());
                 }
-                return PlanExecution::truncated(Vec::new());
+                return PlanExecution::truncated();
             }
             if !answer.cancelled
                 && (state.budget.callers_scanned_files > limits.max_call_scanned_files
@@ -1051,17 +1189,25 @@ pub(super) fn apply_plan_step(
                         > limits.max_call_scanned_source_bytes)
             {
                 push_call_scan_budget_diagnostic(diagnostics, target.source());
-                return PlanExecution::truncated(Vec::new());
+                return PlanExecution::truncated();
             }
             if !answer.cancelled && !answer.budget_refusals.is_empty() {
+                let mut evidence = Vec::new();
                 push_call_relation_budget_diagnostics(
-                    diagnostics,
+                    &mut evidence,
                     &state.budget,
                     limits,
                     &relation_start,
                     &answer.budget_refusals,
                 );
+                state
+                    .call_cache
+                    .incoming_scan_refusals
+                    .insert(target.clone(), evidence);
+            } else {
+                state.call_cache.incoming_scan_refusals.remove(&target);
             }
+            state.call_cache.reporting.reported_incoming.remove(&target);
             state
                 .call_cache
                 .incoming
@@ -1082,6 +1228,13 @@ pub(super) fn apply_plan_step(
         if state.access_mode.permits_persisted_import_graph()
             && let Some(content_identity) = state.analyzer.workspace_content_identity()
         {
+            // The receipt pairs the target content identity with the refusal.
+            if state
+                .import_refresh_refusal
+                .is_some_and(|(cached_content, _)| cached_content != content_identity)
+            {
+                state.import_refresh_refusal = None;
+            }
             let mut seeds = rows
                 .iter()
                 .filter_map(|row| match &row.value {
@@ -1154,23 +1307,59 @@ pub(super) fn apply_plan_step(
                     let max_edges = limits
                         .max_pipeline_rows
                         .saturating_sub(state.budget.import_edges_resolved);
-                    match state.analyzer.refresh_persisted_import_graph(
-                        content_identity,
-                        state.cancellation,
-                        max_files,
-                        max_edges,
-                    ) {
-                        Ok(Some(refresh)) => {
-                            state.budget.import_files_resolved = state
-                                .budget
-                                .import_files_resolved
-                                .saturating_add(refresh.recomputed_files);
-                            state.budget.import_edges_resolved = state
-                                .budget
-                                .import_edges_resolved
-                                .saturating_add(refresh.recomputed_edges);
+                    // A refusal is reusable only against the same stored base
+                    // and while the remaining allowance is below the recorded need.
+                    let refused_before = match state.import_refresh_refusal {
+                        Some((_, refusal)) if max_files < refusal.files => state
+                            .analyzer
+                            .persisted_import_graph_base()
+                            .map(|base| base == refusal.base),
+                        _ => Ok(false),
+                    };
+                    let refreshed = match refused_before {
+                        Ok(true) => Ok(Default::default()),
+                        Ok(false) => state.analyzer.refresh_persisted_import_graph(
+                            content_identity,
+                            state.cancellation,
+                            max_files,
+                            max_edges,
+                        ),
+                        Err(error) => Err(error),
+                    };
+                    if let Ok(outcome) = &refreshed
+                        && let Some(refusal) = outcome.refused
+                    {
+                        state.import_refresh_refusal = Some((content_identity, refusal));
+                    } else if let Ok(outcome) = &refreshed
+                        && outcome.durable
+                    {
+                        state.import_refresh_refusal = None;
+                    }
+                    // A refresh that published nothing still resolved files and edges;
+                    // the fallback below starts from what is left (#14219).
+                    if let Ok(outcome) = &refreshed {
+                        state.budget.import_files_resolved = state
+                            .budget
+                            .import_files_resolved
+                            .saturating_add(outcome.work.recomputed_files);
+                        state.budget.import_edges_resolved = state
+                            .budget
+                            .import_edges_resolved
+                            .saturating_add(outcome.work.recomputed_edges);
+                    }
+                    // The refresh's store failure follows its charge.
+                    let refreshed = refreshed.and_then(|outcome| match outcome.error {
+                        Some(error) => Err(error),
+                        None => Ok(outcome),
+                    });
+                    match refreshed.map(|outcome| outcome.durable.then_some(outcome.work)) {
+                        Ok(Some(_)) => {
                             if state.analyzer.workspace_content_matches(content_identity) {
-                                let refreshed_edge_limit = edge_limit;
+                                // The refresh was charged above: what is left is less than
+                                // the allowance the first read used.
+                                let refreshed_edge_limit = limits
+                                    .max_pipeline_rows
+                                    .saturating_sub(state.budget.import_edges_resolved);
                                 match state.analyzer.read_persisted_import_adjacency(
                                     content_identity,
                                     direction,
@@ -1655,7 +1844,7 @@ pub(super) fn apply_plan_step(
                 .cancellation
                 .is_some_and(CancellationToken::is_cancelled)
             {
-                return PlanExecution::cancelled(Vec::new());
+                return PlanExecution::cancelled();
             }
             if graph_exhausted {
                 truncated = true;
@@ -1710,14 +1899,14 @@ pub(super) fn apply_plan_step(
     };
     let mut shape_context = if state.semantic.is_none()
         && matches!(step, QueryStep::CallShape)
-        && call_shape::has_candidate_macro_input(state.analyzer, &rows)
+        && call_shape::needs_semantic_context(state.analyzer, &rows)
     {
         (state.semantic_factory)()
     } else {
         None
     };
     state.call_cache.refusal_subject_limit = state.scope.refusal_subject_limit;
-    let (mut rows, mut exhausted, mut step_truncated) = apply_pipeline_step(
+    let (mut rows, output_reservation, mut exhausted, mut step_truncated) = apply_pipeline_step(
         state.analyzer,
         token,
         state.workspace,
@@ -1726,6 +1915,7 @@ pub(super) fn apply_plan_step(
         diagnostic_relation_predicates,
         state.call_binding_identity_request,
         rows,
+        &mut input_reservation,
         import_access,
         Some(&mut state.indexed_declarations),
         &mut state.reference_cache,
@@ -1768,6 +1958,9 @@ pub(super) fn apply_plan_step(
         &mut state.cache_profile,
         instrumentation,
         state.scope.sink_sites.as_deref(),
+        reaches_demand,
+        &state.memory_budget,
+        &mut state.seed_cache,
     );
     if let Some(semantic) = &mut shape_context {
         diagnostics.extend(semantic.take_diagnostics());
@@ -1788,6 +1981,8 @@ pub(super) fn apply_plan_step(
         state.import_graph = None;
         state.import_graph_content = None;
         diagnostics.push(super::QueryExecutionState::diagnostic(state.analyzer, CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -1821,7 +2016,10 @@ pub(super) fn apply_plan_step(
         if !final_in_authored_suffix {
             rows.clear();
         }
-        return PlanExecution::cancelled(rows);
+        let mut execution = PlanExecution::new(rows, true, output_reservation);
+        execution.release_discarded_rows();
+        execution.mark_cancelled();
+        return execution;
     }
     if exhausted {
         truncated = true;
@@ -1845,9 +2043,11 @@ pub(super) fn apply_plan_step(
         }
     }
     if exhausted && !final_in_authored_suffix {
-        return PlanExecution::halted_pipeline(rows);
+        return PlanExecution::halted_pipeline();
     }
-    PlanExecution::new(rows, truncated)
+    let mut execution = PlanExecution::new(rows, truncated, output_reservation);
+    execution.release_discarded_rows();
+    execution
 }
 
 fn fair_cap(current: usize, maximum: usize, remaining: usize) -> usize {
@@ -1863,6 +2063,7 @@ pub(super) fn fair_branch_limits(
         // Physical scan work is operational, outside content admission sharing.
         max_call_scanned_files: parent.max_call_scanned_files,
         max_call_scanned_source_bytes: parent.max_call_scanned_source_bytes,
+        max_pipeline_bytes: parent.max_pipeline_bytes,
         max_scanned_files: fair_cap(
             budget.scanned_files,
             parent.max_scanned_files,
@@ -1900,11 +2101,15 @@ pub(super) fn fair_branch_limits(
     }
 }
 
-pub(super) fn prefix_branch_rows(rows: &mut [PipelineRow], branch: usize) {
-    for row in rows {
-        for trace in &mut row.traces {
-            trace.branch.insert(0, branch);
-        }
+pub(super) fn prefix_branch_rows(
+    execution: &mut PlanExecution,
+    branch: usize,
+    state: &mut QueryExecutionState<'_>,
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+) {
+    if let Err(exceeded) = execution.prefix_trace_branches(&[branch], &mut state.seed_cache) {
+        push_memory_budget_diagnostic(diagnostics, exceeded, "set_branch_provenance");
+        state.mark_execution_dependent();
     }
 }
 
@@ -1921,109 +2126,168 @@ pub(super) struct SetMergeMeasurement {
 
 pub(super) fn combine_set_rows(
     op: SetOperator,
-    mut branches: Vec<Vec<PipelineRow>>,
+    mut branches: Vec<PlanExecution>,
     measure: bool,
-) -> (Vec<PipelineRow>, Option<SetMergeMeasurement>) {
+    state: &mut QueryExecutionState<'_>,
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+) -> (PlanExecution, Option<SetMergeMeasurement>) {
     let input_rows = if measure {
-        branches.iter().map(Vec::len).sum::<usize>()
+        branches.iter().map(|branch| branch.rows.len()).sum()
     } else {
-        0
+        0usize
     };
-    match op {
-        SetOperator::Union => {
-            let mut output = Vec::new();
-            let mut indexes = HashMap::default();
-            for branch in branches {
-                for row in branch {
-                    merge_pipeline_row(&mut output, &mut indexes, row);
-                }
-            }
-            let measurement = measure.then(|| SetMergeMeasurement {
-                rows_discarded: input_rows.saturating_sub(output.len()),
-                temporary_capacity_bytes_lower_bound: hash_capacity_bytes_lower_bound::<
-                    PipelineKey,
-                    usize,
-                >(indexes.capacity()),
-            });
-            (output, measurement)
-        }
-        SetOperator::Intersect => {
-            let first = branches.remove(0);
-            let mut later = branches
-                .into_iter()
-                .map(|branch| {
-                    branch
-                        .into_iter()
-                        .map(|row| (row.value.key(), row))
-                        .collect::<HashMap<_, _>>()
-                })
-                .collect::<Vec<_>>();
-            let mut output = Vec::new();
-            let mut indexes = HashMap::default();
-            for mut row in first {
-                let key = row.value.key();
-                let mut contributions = Vec::with_capacity(later.len());
-                let mut present = true;
-                for branch in &mut later {
-                    if let Some(contribution) = branch.remove(&key) {
-                        contributions.push(contribution);
-                    } else {
-                        present = false;
-                        break;
+    let mut output = Vec::new();
+    let mut rows_reservation = MemoryReservation::new(state.memory_budget.clone());
+    let mut index_reservation = MemoryReservation::new(state.memory_budget.clone());
+    for branch in &mut branches {
+        branch.reservation.take_into(&mut rows_reservation);
+    }
+    let mut index_capacity_bytes = 0u64;
+    let merge = (|| {
+        match op {
+            SetOperator::Union => {
+                let mut indexes = HashMap::default();
+                for branch in branches {
+                    for row in branch.rows {
+                        let charged = row.tracked_bytes;
+                        merge_pipeline_row_with_reserved_bytes(
+                            &mut output,
+                            &mut indexes,
+                            row,
+                            &mut rows_reservation,
+                            &mut index_reservation,
+                            charged,
+                            &mut state.seed_cache,
+                        )?;
                     }
                 }
-                if present {
-                    for contribution in contributions {
-                        row.value.merge_intersect_evidence(contribution.value);
-                        if let Some(evidence) = contribution.call_path_evidence {
-                            match &mut row.call_path_evidence {
-                                Some(existing) => existing.merge(evidence),
-                                slot @ None => *slot = Some(evidence),
+                index_capacity_bytes =
+                    hash_capacity_bytes_lower_bound::<PipelineKey, usize>(indexes.capacity());
+            }
+            SetOperator::Intersect => {
+                let first = branches.remove(0);
+                let mut later = Vec::with_capacity(branches.len());
+                for branch in branches {
+                    let mut by_key = HashMap::default();
+                    for row in branch.rows {
+                        let key = row.value.key();
+                        let index_bytes = memory_accounting::pipeline_key_bytes(&key);
+                        match by_key.entry(key) {
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                reserve_query_bytes(
+                                    &mut state.seed_cache,
+                                    &mut index_reservation,
+                                    index_bytes,
+                                )?;
+                                entry.insert(row);
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                                let replaced: PipelineRow = entry.insert(row);
+                                rows_reservation.release(replaced.tracked_bytes);
                             }
                         }
-                        row.traces.extend(contribution.traces);
-                        row.provenance_truncated |= contribution.provenance_truncated;
                     }
-                    merge_pipeline_row(&mut output, &mut indexes, row);
+                    index_capacity_bytes =
+                        index_capacity_bytes.saturating_add(hash_capacity_bytes_lower_bound::<
+                            PipelineKey,
+                            PipelineRow,
+                        >(
+                            by_key.capacity()
+                        ));
+                    later.push(by_key);
                 }
+                let mut indexes = HashMap::default();
+                for mut row in first.rows {
+                    let key = row.value.key();
+                    let mut charged = row.tracked_bytes;
+                    if later.iter().all(|branch| branch.contains_key(&key)) {
+                        for branch in &mut later {
+                            let contribution =
+                                branch.remove(&key).expect("intersection key was present");
+                            charged = charged.saturating_add(contribution.tracked_bytes);
+                            row.value.merge_intersect_evidence(
+                                contribution.value,
+                                &mut rows_reservation,
+                                &mut state.seed_cache,
+                            )?;
+                            if let Some(evidence) = contribution.call_path_evidence {
+                                match &mut row.call_path_evidence {
+                                    Some(existing) => existing.merge(evidence),
+                                    slot @ None => *slot = Some(evidence),
+                                }
+                            }
+                            row.traces.extend(contribution.traces);
+                            row.provenance_truncated |= contribution.provenance_truncated;
+                        }
+                        row.tracked_bytes = memory_accounting::compute_pipeline_row_tracked_bytes(
+                            &row.value,
+                            &row.traces,
+                            &row.row_projection,
+                            row.call_path_evidence.as_ref(),
+                        );
+                        merge_pipeline_row_with_reserved_bytes(
+                            &mut output,
+                            &mut indexes,
+                            row,
+                            &mut rows_reservation,
+                            &mut index_reservation,
+                            charged,
+                            &mut state.seed_cache,
+                        )?;
+                    } else {
+                        rows_reservation.release(charged);
+                    }
+                }
+                index_capacity_bytes =
+                    index_capacity_bytes
+                        .saturating_add(hash_capacity_bytes_lower_bound::<PipelineKey, usize>(
+                            indexes.capacity(),
+                        ));
             }
-            let measurement = measure.then(|| SetMergeMeasurement {
-                rows_discarded: input_rows.saturating_sub(output.len()),
-                temporary_capacity_bytes_lower_bound: later
-                    .iter()
-                    .map(|branch| {
-                        hash_capacity_bytes_lower_bound::<PipelineKey, PipelineRow>(
-                            branch.capacity(),
-                        )
-                    })
-                    .fold(0u64, u64::saturating_add)
-                    .saturating_add(hash_capacity_bytes_lower_bound::<PipelineKey, usize>(
-                        indexes.capacity(),
-                    )),
-            });
-            (output, measurement)
+            SetOperator::Except => {
+                let first = branches.remove(0);
+                let mut excluded = HashSet::default();
+                for branch in branches {
+                    for row in branch.rows {
+                        let key = row.value.set_difference_key();
+                        let charged = row.tracked_bytes;
+                        drop(row);
+                        rows_reservation.release(charged);
+                        if !excluded.contains(&key) {
+                            reserve_query_bytes(
+                                &mut state.seed_cache,
+                                &mut index_reservation,
+                                memory_accounting::pipeline_key_bytes(&key),
+                            )?;
+                            excluded.insert(key);
+                        }
+                    }
+                }
+                for row in first.rows {
+                    if !excluded.contains(&row.value.set_difference_key()) {
+                        output.push(row);
+                    }
+                }
+                index_capacity_bytes =
+                    hash_capacity_bytes_lower_bound::<PipelineKey, ()>(excluded.capacity());
+            }
         }
-        SetOperator::Except => {
-            let first = branches.remove(0);
-            let excluded = branches
-                .into_iter()
-                .flatten()
-                .map(|row| row.value.set_difference_key())
-                .collect::<HashSet<_>>();
-            let output = first
-                .into_iter()
-                .filter(|row| !excluded.contains(&row.value.set_difference_key()))
-                .collect::<Vec<_>>();
-            let measurement = measure.then(|| SetMergeMeasurement {
-                rows_discarded: input_rows.saturating_sub(output.len()),
-                temporary_capacity_bytes_lower_bound: hash_capacity_bytes_lower_bound::<
-                    PipelineKey,
-                    (),
-                >(excluded.capacity()),
-            });
-            (output, measurement)
+        Ok::<_, MemoryBudgetExceeded>(())
+    })();
+    if let Err(exceeded) = merge {
+        push_memory_budget_diagnostic(diagnostics, exceeded, "set_merge");
+        state.mark_execution_dependent();
+        if op == SetOperator::Except {
+            output.clear();
         }
     }
+    let measurement = measure.then(|| SetMergeMeasurement {
+        rows_discarded: input_rows.saturating_sub(output.len()),
+        temporary_capacity_bytes_lower_bound: index_capacity_bytes,
+    });
+    let mut execution = PlanExecution::new(output, merge.is_err(), rows_reservation);
+    execution.release_discarded_rows();
+    (execution, measurement)
 }
 
 pub(super) fn hash_capacity_bytes_lower_bound<K, V>(capacity: usize) -> u64 {
@@ -2056,6 +2320,8 @@ pub(super) fn invalid_plan_result(
         session_subset,
         diagnostics: normalize_query_diagnostics(vec![CodeQueryDiagnostic::new(
             CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -2369,6 +2635,8 @@ pub(super) fn query_analysis_context_error_result(
         session_subset,
         diagnostics: normalize_query_diagnostics(vec![CodeQueryDiagnostic::new(
             CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -2406,6 +2674,8 @@ pub(super) fn push_cancelled_diagnostic(diagnostics: &mut Vec<CodeQueryDiagnosti
     }
     push_diagnostic_with(diagnostics, || {
         CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            origin_paths: DiagnosticOriginPaths::Global,
+            ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
             call_relation_facts: None,
@@ -2456,6 +2726,7 @@ fn apply_pipeline_step<'a>(
     diagnostic_relation_predicates: &[QueryRowPredicate],
     identity_request: call_binding::CallBindingIdentityRequest,
     rows: Vec<PipelineRow>,
+    input_reservation: &mut MemoryReservation,
     import_graph: Option<DirectImportAccess<'_>>,
     indexed_declarations: Option<&mut IndexedDeclarations>,
     reference_cache: &mut ReferenceTraversalCache,
@@ -2511,7 +2782,10 @@ fn apply_pipeline_step<'a>(
     cache_profile: &mut Option<QueryCacheProfile>,
     instrumentation: Option<&mut QueryStepInstrumentation>,
     sink_sites: Option<&super::reached_sinks::ReachedSinkSites>,
-) -> (Vec<PipelineRow>, bool, bool) {
+    reaches_demand: Option<ReachesStepDemand<'_>>,
+    memory_budget: &Arc<ExecutionMemoryBudget>,
+    seed_cache: &mut SeedMemo,
+) -> (Vec<PipelineRow>, MemoryReservation, bool, bool) {
     let mut rows = rows;
     let target_rows = match step {
         QueryStep::OccurrenceTarget => rows
@@ -2566,7 +2840,7 @@ fn apply_pipeline_step<'a>(
             cancellation,
         )
     {
-        return (Vec::new(), true, false);
+        return (Vec::new(), MemoryReservation::empty(), true, false);
     }
 
     if matches!(step, QueryStep::CallBindings) {
@@ -2589,6 +2863,8 @@ fn apply_pipeline_step<'a>(
                 cancellation,
                 diagnostics,
                 instrumentation,
+                memory_budget,
+                seed_cache,
             )
         };
         return if let Some(sink) = isolated {
@@ -2620,6 +2896,8 @@ fn apply_pipeline_step<'a>(
             cancellation,
             diagnostics,
             instrumentation,
+            memory_budget,
+            seed_cache,
         );
     }
 
@@ -2631,6 +2909,7 @@ fn apply_pipeline_step<'a>(
         step,
         diagnostic_relation_predicates,
         rows,
+        input_reservation,
         import_graph,
         indexed_declarations,
         reference_cache,
@@ -2669,6 +2948,9 @@ fn apply_pipeline_step<'a>(
         cache_profile,
         instrumentation,
         sink_sites,
+        reaches_demand,
+        memory_budget,
+        seed_cache,
     )
 }
 
@@ -2727,7 +3009,9 @@ fn apply_identical_captures_pipeline_step(
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     mut instrumentation: Option<&mut QueryStepInstrumentation>,
-) -> (Vec<PipelineRow>, bool, bool) {
+    memory_budget: &Arc<ExecutionMemoryBudget>,
+    seed_cache: &mut SeedMemo,
+) -> (Vec<PipelineRow>, MemoryReservation, bool, bool) {
     use super::super::provider::StructuralSyntaxLimitedOutcome;
     use crate::analyzer::semantic::StableDigest;
     use brokk_bifrost_analysis::analyzer::structural::identity::{
@@ -2873,7 +3157,7 @@ fn apply_identical_captures_pipeline_step(
         }
         ranges.sort_by_key(|range| (range.start_byte, range.end_byte));
         ranges.dedup_by_key(|range| (range.start_byte, range.end_byte));
-        let mut syntax_cache = HashMap::default();
+        let mut syntax_cache = super::bounded_file_lru::BoundedFileLru::default();
         let proofs = branch_relations::resolve_references_in_ranges(
             analyzer,
             proof_seed,
@@ -2997,12 +3281,10 @@ fn apply_identical_captures_pipeline_step(
         }
     }
     let mut output = Vec::new();
+    let mut output_reservation = MemoryReservation::new(memory_budget.clone());
+    let mut index_reservation = MemoryReservation::new(memory_budget.clone());
     let mut indexes = HashMap::default();
     let mut exhausted = false;
-    let step = QueryStep::IdenticalCaptures {
-        left: left.to_owned(),
-        right: right.to_owned(),
-    };
     for (row, decision) in rows.into_iter().zip(decisions) {
         if !max_step_outputs.allows_next(output.len(), reuse, &mut exhausted) {
             break;
@@ -3023,6 +3305,8 @@ fn apply_identical_captures_pipeline_step(
                 };
                 push_diagnostic_with(diagnostics, || {
                     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                        origin_paths: DiagnosticOriginPaths::single_file(&seed.file),
+                        ambiguity_sites: Vec::new(),
                         has_non_utf8_refusal: false,
                         refusal_sites: Default::default(),
                         call_relation_facts: None,
@@ -3070,18 +3354,23 @@ fn apply_identical_captures_pipeline_step(
             instrumentation.relation_expansions =
                 instrumentation.relation_expansions.saturating_add(1);
         }
-        let traces = row
-            .traces
-            .into_iter()
-            .map(|trace| advance_pipeline_trace(trace, &step, &[]))
-            .collect();
-        insert_pipeline_row(
+        let traces = row.traces;
+        if let Err(exceeded) = insert_pipeline_row_budgeted(
             &mut output,
             &mut indexes,
             row.value,
             traces,
             row.provenance_truncated,
-        );
+            &mut output_reservation,
+            &mut index_reservation,
+            seed_cache,
+        ) {
+            push_memory_budget_diagnostic(diagnostics, exceeded, "identical_captures");
+            analyzer.mark_execution_dependent();
+            reuse.join_in(EXECUTION_DEPENDENT);
+            exhausted = true;
+            break;
+        }
     }
     if let Some(instrumentation) = instrumentation {
         let index_bytes = indexes.capacity().saturating_mul(
@@ -3090,7 +3379,7 @@ fn apply_identical_captures_pipeline_step(
         instrumentation.temporary_capacity_bytes_lower_bound =
             u64::try_from(index_bytes).unwrap_or(u64::MAX);
     }
-    (output, exhausted, false)
+    (output, output_reservation, exhausted, exhausted)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3111,7 +3400,9 @@ fn apply_call_bindings_pipeline_step(
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     instrumentation: Option<&mut QueryStepInstrumentation>,
-) -> (Vec<PipelineRow>, bool, bool) {
+    memory_budget: &Arc<ExecutionMemoryBudget>,
+    seed_cache: &mut SeedMemo,
+) -> (Vec<PipelineRow>, MemoryReservation, bool, bool) {
     let sink = call_cache.call_binding_receipts.clone();
     let mut captured = None;
     let diagnostics_before = diagnostics.len();
@@ -3132,6 +3423,8 @@ fn apply_call_bindings_pipeline_step(
         cancellation,
         diagnostics,
         instrumentation,
+        memory_budget,
+        seed_cache,
         sink.as_ref().map(|_| &mut captured),
     );
     if let Some(sink) = sink {
@@ -3174,13 +3467,15 @@ fn apply_call_bindings_pipeline_step_with_receipts(
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     instrumentation: Option<&mut QueryStepInstrumentation>,
+    memory_budget: &Arc<ExecutionMemoryBudget>,
+    seed_cache: &mut SeedMemo,
     mut receipts: Option<
         &mut Option<(
             brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt,
             brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt,
         )>,
     >,
-) -> (Vec<PipelineRow>, bool, bool) {
+) -> (Vec<PipelineRow>, MemoryReservation, bool, bool) {
     assert!(matches!(step, QueryStep::CallBindings));
     let rows = if let Some(owned) = &call_cache.owned_call_anchors {
         rows.into_iter()
@@ -3219,7 +3514,7 @@ fn apply_call_bindings_pipeline_step_with_receipts(
                     service.prefetch_call_bindings_with_receipts(memo, candidates)
                 });
             if receipts.is_none() {
-                return (Vec::new(), true, false);
+                return (Vec::new(), MemoryReservation::empty(), true, false);
             }
         } else if let Err(error) = call_cache
             .bindings
@@ -3229,6 +3524,8 @@ fn apply_call_bindings_pipeline_step_with_receipts(
         {
             push_diagnostic_with(diagnostics, || {
                 CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                    origin_paths: DiagnosticOriginPaths::Global,
+                    ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
                     call_relation_facts: None,
@@ -3251,13 +3548,15 @@ fn apply_call_bindings_pipeline_step_with_receipts(
                     cause_codes: Vec::new(),
                 })
             });
-            return (Vec::new(), true, false);
+            return (Vec::new(), MemoryReservation::empty(), true, false);
         }
     }
 
     let execute = || {
         let max_pipeline_rows = limits.max_pipeline_rows;
         let mut output = Vec::new();
+        let mut output_reservation = MemoryReservation::new(memory_budget.clone());
+        let mut index_reservation = MemoryReservation::new(memory_budget.clone());
         let mut indexes: HashMap<PipelineKey, usize> = HashMap::default();
         let mut exhausted = false;
         let mut instrumentation = instrumentation;
@@ -3269,7 +3568,7 @@ fn apply_call_bindings_pipeline_step_with_receipts(
                 break;
             }
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
-                return (output, true, false);
+                return (output, output_reservation, true, false);
             }
 
             let PipelineValue::CallShape(value) = &row.value else {
@@ -3295,6 +3594,8 @@ fn apply_call_bindings_pipeline_step_with_receipts(
             {
                 push_diagnostic_with(diagnostics, || {
                     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                        origin_paths: DiagnosticOriginPaths::Global,
+                        ambiguity_sites: Vec::new(),
                         has_non_utf8_refusal: false,
                         refusal_sites: Default::default(),
                         call_relation_facts: None,
@@ -3364,31 +3665,62 @@ fn apply_call_bindings_pipeline_step_with_receipts(
                 if !expansion.budgeted {
                     budget.pipeline_rows += 1;
                 }
-                let traces = row
-                    .traces
-                    .iter()
-                    .cloned()
-                    .map(|trace| advance_pipeline_trace(trace, step, &expansion.trace))
-                    .collect();
                 let key = expansion.value.key();
+                let trace_count = retained_expansion_traces(
+                    &row.traces,
+                    indexes.get(&key).map(|&idx| &output[idx]),
+                    None,
+                );
+                let traces = match link_expansion_traces(
+                    memory_budget,
+                    seed_cache,
+                    row.traces[..trace_count].iter(),
+                    step,
+                    memory_accounting::query_step_heap_bytes(step),
+                    expansion.trace,
+                    None,
+                ) {
+                    Ok(traces) => traces,
+                    Err(exceeded) => {
+                        push_memory_budget_diagnostic(diagnostics, exceeded, "call_bindings");
+                        analyzer.mark_execution_dependent();
+                        reuse.join_in(EXECUTION_DEPENDENT);
+                        exhausted = true;
+                        break 'rows;
+                    }
+                };
                 let path_evidence = expansion.call_path_evidence.or_else(|| {
                     (key == row.value.key())
                         .then(|| row.call_path_evidence.clone())
                         .flatten()
                 });
-                insert_pipeline_row(
+                let tracked_bytes = memory_accounting::compute_pipeline_row_tracked_bytes(
+                    &expansion.value,
+                    &traces,
+                    &[],
+                    path_evidence.as_ref(),
+                );
+                if let Err(exceeded) = merge_pipeline_row_budgeted(
                     &mut output,
                     &mut indexes,
-                    expansion.value,
-                    traces,
-                    row.provenance_truncated,
-                );
-                if let Some(evidence) = path_evidence {
-                    let target = &mut output[indexes[&key]].call_path_evidence;
-                    match target {
-                        Some(existing) => existing.merge(evidence),
-                        slot @ None => *slot = Some(evidence),
-                    }
+                    PipelineRow {
+                        value: expansion.value,
+                        traces,
+                        call_path_evidence: path_evidence,
+                        provenance_truncated: row.provenance_truncated
+                            || trace_count < row.traces.len(),
+                        row_projection: Vec::new(),
+                        tracked_bytes,
+                    },
+                    &mut output_reservation,
+                    &mut index_reservation,
+                    seed_cache,
+                ) {
+                    push_memory_budget_diagnostic(diagnostics, exceeded, "call_bindings");
+                    analyzer.mark_execution_dependent();
+                    reuse.join_in(EXECUTION_DEPENDENT);
+                    exhausted = true;
+                    break 'rows;
                 }
             }
             if row_exhausted {
@@ -3405,7 +3737,7 @@ fn apply_call_bindings_pipeline_step_with_receipts(
                 u64::try_from(index_bytes).unwrap_or(u64::MAX);
         }
 
-        (output, exhausted, false)
+        (output, output_reservation, exhausted, exhausted)
     };
     if let Some(receipts) = receipts {
         // Definition lookup is only the first part of binding construction.
@@ -3531,6 +3863,7 @@ fn apply_pipeline_step_general<'a>(
     step: &QueryStep,
     diagnostic_relation_predicates: &[QueryRowPredicate],
     rows: Vec<PipelineRow>,
+    input_reservation: &mut MemoryReservation,
     import_graph: Option<DirectImportAccess<'_>>,
     indexed_declarations: Option<&mut IndexedDeclarations>,
     reference_cache: &mut ReferenceTraversalCache,
@@ -3586,7 +3919,10 @@ fn apply_pipeline_step_general<'a>(
     cache_profile: &mut Option<QueryCacheProfile>,
     instrumentation: Option<&mut QueryStepInstrumentation>,
     sink_sites: Option<&super::reached_sinks::ReachedSinkSites>,
-) -> (Vec<PipelineRow>, bool, bool) {
+    reaches_demand: Option<ReachesStepDemand<'_>>,
+    memory_budget: &Arc<ExecutionMemoryBudget>,
+    seed_cache: &mut SeedMemo,
+) -> (Vec<PipelineRow>, MemoryReservation, bool, bool) {
     let max_pipeline_rows = limits.max_pipeline_rows;
     let mut python_fact_diagnostics = PythonFactDiagnostics::new(diagnostics);
     let has_input_rows = !rows.is_empty();
@@ -3603,6 +3939,8 @@ fn apply_pipeline_step_general<'a>(
         files
     });
     let mut output = Vec::new();
+    let mut output_reservation = MemoryReservation::new(memory_budget.clone());
+    let mut index_reservation = MemoryReservation::new(memory_budget.clone());
     let mut python_import_site_cache = super::python_imports::PythonImportSiteCache::default();
     let mut python_commented_out_code_cache =
         super::python_commented_out_code::PythonCommentedOutCodeCache::default();
@@ -3659,6 +3997,8 @@ fn apply_pipeline_step_general<'a>(
         {
             push_diagnostic_with(diagnostics, || {
                 CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                    origin_paths: DiagnosticOriginPaths::Global,
+                    ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
                     call_relation_facts: None,
@@ -3683,7 +4023,7 @@ fn apply_pipeline_step_general<'a>(
                 })
             });
         }
-        return (Vec::new(), true, false);
+        return (Vec::new(), output_reservation, true, false);
     }
     // A loaded policy leaves a locator unresolved only where its plan selects
     // no analyzed file (#8854). With no input row there is nothing for the
@@ -3698,6 +4038,8 @@ fn apply_pipeline_step_general<'a>(
     {
         push_diagnostic_with(diagnostics, || {
             CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -3716,7 +4058,7 @@ fn apply_pipeline_step_general<'a>(
  step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
         })
         });
-        return (Vec::new(), true, false);
+        return (Vec::new(), output_reservation, true, false);
     }
     if let QueryStep::ResolvedValue(filter) = step
         && ((has_input_rows && filter.resolves_to.effective_identity().is_none())
@@ -3724,6 +4066,8 @@ fn apply_pipeline_step_general<'a>(
     {
         push_diagnostic_with(diagnostics, || {
             CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -3747,7 +4091,7 @@ fn apply_pipeline_step_general<'a>(
                 cause_codes: Vec::new(),
             })
         });
-        return (Vec::new(), true, false);
+        return (Vec::new(), output_reservation, true, false);
     }
     let window_result_contract_artifacts = matches!(
         step,
@@ -3827,8 +4171,7 @@ fn apply_pipeline_step_general<'a>(
         details: BTreeSet<String>,
         sites: BTreeSet<String>,
     }
-    let mut undecided_predicate_sites: BTreeMap<(usize, String, String), UndecidedPredicateSites> =
-        BTreeMap::new();
+    let mut undecided_predicate_sites: BTreeMap<_, UndecidedPredicateSites> = BTreeMap::new();
     let window_result_contract_candidates = matches!(step, QueryStep::ResultContractCalls);
     let window_native_cpp_dispatch = matches!(step, QueryStep::CallResultObligations);
     let sort_result_contract_rows = window_result_contract_candidates
@@ -3860,6 +4203,36 @@ fn apply_pipeline_step_general<'a>(
     // Dropped upstream seeds can hide a shorter path or a frontier target's
     // bounded membership, even when this traversal itself finishes.
     call_depth_probe.undecided = input_incomplete;
+    if matches!(step, QueryStep::CallShape) {
+        call_cache
+            .bindings
+            .read_mut(&memo_attribution(analyzer), |memo| {
+                call_shape::prefetch_python_callees(
+                    analyzer,
+                    &rows,
+                    // No more rows than the step can still emit.
+                    max_step_outputs
+                        .maximum()
+                        .min(max_pipeline_rows.saturating_sub(budget.pipeline_rows)),
+                    memo,
+                    cancellation,
+                )
+            });
+    }
+    // Definition batches per file for this step's builtin rows (#14591).
+    let mut builtin_definitions = matches!(step, QueryStep::PythonBuiltinIdentity).then(|| {
+        python_rule_facts::PythonBuiltinDefinitions::for_rows(
+            rows.iter().filter_map(|row| match &row.value {
+                PipelineValue::Occurrence(value) => Some(&*value.row),
+                _ => None,
+            }),
+            max_step_outputs
+                .maximum()
+                .min(max_pipeline_rows.saturating_sub(budget.pipeline_rows)),
+            cancellation,
+        )
+    });
+    let op_bytes = memory_accounting::query_step_heap_bytes(step);
     let mut rows = rows.into_iter();
     // The strongest absent-member tier is known only after equal findings
     // from every procedure root have merged below.
@@ -3892,7 +4265,7 @@ fn apply_pipeline_step_general<'a>(
             }
             reuse.join_in(member_step.reuse);
             reuse.join_in(python_import_site_cache.reuse);
-            return (output, true, receiver_truncated);
+            return (output, output_reservation, true, receiver_truncated);
         }
         let mut opened_result_contract_file = false;
         if sort_artifact_rows {
@@ -3955,7 +4328,6 @@ fn apply_pipeline_step_general<'a>(
                     name: column.name.clone(),
                 })
                 .collect();
-            record_row_local_step(&mut row, step);
             if brokk_bifrost_core::analyzer::work_budget::LimitedCounter::from_usage(
                 budget.pipeline_rows,
                 max_pipeline_rows,
@@ -3967,12 +4339,41 @@ fn apply_pipeline_step_general<'a>(
                 break;
             }
             budget.pipeline_rows += 1;
-            output.push(row);
+            match retain_row_local_step(
+                row,
+                step,
+                op_bytes,
+                input_reservation,
+                &mut output_reservation,
+                memory_budget,
+                seed_cache,
+            ) {
+                Ok(row) => output.push(row),
+                Err(exceeded) => {
+                    push_memory_budget_diagnostic(diagnostics, exceeded, "pipeline_step");
+                    analyzer.mark_execution_dependent();
+                    reuse.join_in(EXECUTION_DEPENDENT);
+                    exhausted = true;
+                    break;
+                }
+            }
             continue;
         }
         if let QueryStep::Filter(predicates) = step {
+            let withheld_rows_path = || {
+                if predicates
+                    .iter()
+                    .any(|predicate| predicate_reads_occurrence_target(&row, predicate))
+                {
+                    return None;
+                }
+                super::attributed_rows_path(code_row_file(&row.value))
+            };
             match row_predicates_match(analyzer, &row, predicates) {
-                Ok(RowPredicateMatch::NoMatch) => continue,
+                Ok(RowPredicateMatch::NoMatch) => {
+                    release_input_row(row, input_reservation);
+                    continue;
+                }
                 Ok(RowPredicateMatch::Match) => {}
                 Ok(RowPredicateMatch::Undecided(reasons)) => {
                     let public = scalar_projection::PipelineScalarRow::new(analyzer, &row);
@@ -3991,21 +4392,34 @@ fn apply_pipeline_step_general<'a>(
                             range.end_column,
                         )
                     });
+                    let origin_path = attributed_rows_path(code_row_file(&row.value));
+                    let withheld_rows_path = withheld_rows_path();
                     for reason in reasons {
                         let group = undecided_predicate_sites
-                            .entry((reason.ordinal, reason.field, path.clone()))
+                            .entry((
+                                reason.ordinal,
+                                reason.field,
+                                path.clone(),
+                                withheld_rows_path.clone(),
+                                origin_path.clone(),
+                            ))
                             .or_default();
                         group.details.insert(reason.detail);
                         group
                             .sites
                             .insert(format!("{id} at {range:?}, actual={:?}", reason.sentinel));
                     }
+                    release_input_row(row, input_reservation);
                     continue;
                 }
                 Err(message) => {
                     exhausted = true;
                     push_diagnostic_with(diagnostics, || {
                         CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                            origin_paths: DiagnosticOriginPaths::single_file(code_row_file(
+                                &row.value,
+                            )),
+                            ambiguity_sites: Vec::new(),
                             has_non_utf8_refusal: false,
                             refusal_sites: Default::default(),
                             call_relation_facts: None,
@@ -4019,17 +4433,17 @@ fn apply_pipeline_step_general<'a>(
                             language: "workspace",
                             message: format!("filter could not read typed row evidence: {message}"),
                             exhausted_roots: Vec::new(),
-                            withheld_rows_path: None,
+                            withheld_rows_path: withheld_rows_path(),
                             step_index: None,
                             step_op: None,
                             no_rows_reason: None,
                             cause_codes: Vec::new(),
                         })
                     });
+                    release_input_row(row, input_reservation);
                     continue;
                 }
             }
-            record_row_local_step(&mut row, step);
             if brokk_bifrost_core::analyzer::work_budget::LimitedCounter::from_usage(
                 budget.pipeline_rows,
                 max_pipeline_rows,
@@ -4041,7 +4455,24 @@ fn apply_pipeline_step_general<'a>(
                 break;
             }
             budget.pipeline_rows += 1;
-            output.push(row);
+            match retain_row_local_step(
+                row,
+                step,
+                op_bytes,
+                input_reservation,
+                &mut output_reservation,
+                memory_budget,
+                seed_cache,
+            ) {
+                Ok(row) => output.push(row),
+                Err(exceeded) => {
+                    push_memory_budget_diagnostic(diagnostics, exceeded, "pipeline_step");
+                    analyzer.mark_execution_dependent();
+                    reuse.join_in(EXECUTION_DEPENDENT);
+                    exhausted = true;
+                    break;
+                }
+            }
             continue;
         }
         if query_step_requires_semantic(step)
@@ -4049,6 +4480,7 @@ fn apply_pipeline_step_general<'a>(
                 .as_mut()
                 .is_some_and(|semantic| !semantic_row_seed_generations_current(semantic, &row))
         {
+            release_input_row(row, input_reservation);
             continue;
         }
         let original_key = row.value.key();
@@ -4060,7 +4492,7 @@ fn apply_pipeline_step_general<'a>(
                             .as_mut()
                             .expect("semantic context exists")
                             .resolve_procedure_reference(reference)
-                            .map(SemanticPipelineValue::Procedure),
+                            .map(|value| SemanticPipelineValue::Procedure(Box::new(value))),
                     )
                 }
                 PipelineValue::Semantic(SemanticPipelineValue::ProgramPointReference(
@@ -4070,7 +4502,7 @@ fn apply_pipeline_step_general<'a>(
                         .as_mut()
                         .expect("semantic context exists")
                         .resolve_point_reference(reference)
-                        .map(SemanticPipelineValue::ProgramPoint),
+                        .map(|value| SemanticPipelineValue::ProgramPoint(Box::new(value))),
                 ),
                 PipelineValue::Semantic(SemanticPipelineValue::ControlEdgeReference(reference)) => {
                     Some(
@@ -4078,7 +4510,7 @@ fn apply_pipeline_step_general<'a>(
                             .as_mut()
                             .expect("semantic context exists")
                             .resolve_edge_reference(reference)
-                            .map(SemanticPipelineValue::ControlEdge),
+                            .map(|value| SemanticPipelineValue::ControlEdge(Box::new(value))),
                     )
                 }
                 _ => None,
@@ -4092,6 +4524,7 @@ fn apply_pipeline_step_general<'a>(
                         exhausted = true;
                         break;
                     }
+                    release_input_row(row, input_reservation);
                     continue;
                 };
                 row.value = PipelineValue::Semantic(loaded);
@@ -4216,6 +4649,8 @@ fn apply_pipeline_step_general<'a>(
                 None => {
                     push_diagnostic_with(diagnostics, || {
                         CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                        origin_paths: DiagnosticOriginPaths::Global,
+                        ambiguity_sites: Vec::new(),
                         has_non_utf8_refusal: false,
                         refusal_sites: Default::default(),
                         call_relation_facts: None,
@@ -4264,6 +4699,8 @@ fn apply_pipeline_step_general<'a>(
                             // empty keyed-read relation.
                             push_diagnostic_with(diagnostics, || {
                                 CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                                    origin_paths: DiagnosticOriginPaths::Global,
+                                    ambiguity_sites: Vec::new(),
                                     has_non_utf8_refusal: false,
                                     refusal_sites: Default::default(),
                                     call_relation_facts: None,
@@ -4328,6 +4765,7 @@ fn apply_pipeline_step_general<'a>(
                 });
             }
             if expansions.is_empty() {
+                release_input_row(row, input_reservation);
                 continue;
             }
             for expansion in expansions {
@@ -4352,23 +4790,33 @@ fn apply_pipeline_step_general<'a>(
                     break 'rows;
                 }
                 budget.pipeline_rows = budget.pipeline_rows.saturating_add(1);
-                insert_pipeline_row(
+                if let Err(exceeded) = insert_pipeline_row_budgeted(
                     &mut output,
                     &mut indexes,
                     expansion.value,
                     row.traces
                         .iter()
+                        .take(MAX_PROVENANCE_TRACES)
                         .cloned()
-                        .map(|trace| advance_pipeline_trace(trace, step, &expansion.trace))
                         .collect(),
                     row.provenance_truncated,
-                );
+                    &mut output_reservation,
+                    &mut index_reservation,
+                    seed_cache,
+                ) {
+                    push_memory_budget_diagnostic(diagnostics, exceeded, "pipeline_step");
+                    analyzer.mark_execution_dependent();
+                    reuse.join_in(EXECUTION_DEPENDENT);
+                    exhausted = true;
+                    break 'rows;
+                }
             }
             row_exhausted |= interrupted;
             if row_exhausted {
                 exhausted = true;
                 break 'rows;
             }
+            release_input_row(row, input_reservation);
             continue;
         }
         if let (
@@ -4414,23 +4862,46 @@ fn apply_pipeline_step_general<'a>(
                         .saturating_add(expansions.len());
                 }
                 for expansion in expansions {
-                    insert_pipeline_row(
-                        &mut output,
-                        &mut indexes,
-                        expansion.value,
-                        vec![advance_pipeline_trace(
-                            trace.clone(),
-                            step,
-                            &expansion.trace,
-                        )],
-                        row.provenance_truncated,
+                    let trace_count = retained_expansion_traces(
+                        std::slice::from_ref(trace),
+                        indexes.get(&expansion.value.key()).map(|&idx| &output[idx]),
+                        None,
                     );
+                    let result = link_expansion_traces(
+                        memory_budget,
+                        seed_cache,
+                        std::slice::from_ref(trace)[..trace_count].iter(),
+                        step,
+                        op_bytes,
+                        expansion.trace,
+                        None,
+                    )
+                    .and_then(|traces| {
+                        insert_pipeline_row_budgeted(
+                            &mut output,
+                            &mut indexes,
+                            expansion.value,
+                            traces,
+                            row.provenance_truncated || trace_count == 0,
+                            &mut output_reservation,
+                            &mut index_reservation,
+                            seed_cache,
+                        )
+                    });
+                    if let Err(exceeded) = result {
+                        push_memory_budget_diagnostic(diagnostics, exceeded, "pipeline_step");
+                        analyzer.mark_execution_dependent();
+                        reuse.join_in(EXECUTION_DEPENDENT);
+                        exhausted = true;
+                        break 'rows;
+                    }
                 }
                 if trace_exhausted {
                     exhausted = true;
                     break 'rows;
                 }
             }
+            release_input_row(row, input_reservation);
             continue;
         }
         let mut control_expansions = None;
@@ -4609,17 +5080,23 @@ fn apply_pipeline_step_general<'a>(
             (PipelineValue::StructuralMatch(seed), QueryStep::ProcedureOf) => {
                 let declaration =
                     exact_callable_declaration_value(analyzer, seed, &mut enclosing_declarations);
-                let mut semantic = semantic
+                let file_local_completeness =
+                    super::execution::is_strictly_file_local_procedure_language(seed.language);
+                let semantic = semantic
                     .as_mut()
-                    .expect("CFG query service exists for semantic steps")
-                    .cfg();
+                    .expect("CFG query service exists for semantic steps");
                 let procedures = match declaration {
-                    Some(declaration) => semantic.procedure_of_declaration(&declaration),
-                    None => semantic.procedure_of_match(seed),
+                    Some(declaration) => semantic.procedure_of_declaration_with_completeness(
+                        &declaration,
+                        file_local_completeness,
+                    ),
+                    None => {
+                        semantic.procedure_of_match_with_completeness(seed, file_local_completeness)
+                    }
                 };
                 procedures
                     .into_iter()
-                    .map(SemanticPipelineValue::Procedure)
+                    .map(|value| SemanticPipelineValue::Procedure(Box::new(value)))
                     .map(PipelineValue::Semantic)
                     .map(pipeline_expansion)
                     .collect()
@@ -4630,20 +5107,28 @@ fn apply_pipeline_step_general<'a>(
                 .cfg()
                 .program_point_of_match(seed)
                 .into_iter()
-                .map(SemanticPipelineValue::ProgramPoint)
+                .map(|value| SemanticPipelineValue::ProgramPoint(Box::new(value)))
                 .map(PipelineValue::Semantic)
                 .map(pipeline_expansion)
                 .collect(),
-            (PipelineValue::Declaration(declaration), QueryStep::ProcedureOf) => semantic
-                .as_mut()
-                .expect("CFG query service exists for semantic steps")
-                .cfg()
-                .procedure_of_declaration(declaration)
-                .into_iter()
-                .map(SemanticPipelineValue::Procedure)
-                .map(PipelineValue::Semantic)
-                .map(pipeline_expansion)
-                .collect(),
+            (PipelineValue::Declaration(declaration), QueryStep::ProcedureOf) => {
+                let language =
+                    crate::analyzer::common::language_for_file(declaration.unit.source());
+                let file_local_completeness =
+                    super::execution::is_strictly_file_local_procedure_language(language);
+                semantic
+                    .as_mut()
+                    .expect("CFG query service exists for semantic steps")
+                    .procedure_of_declaration_with_completeness(
+                        declaration,
+                        file_local_completeness,
+                    )
+                    .into_iter()
+                    .map(|value| SemanticPipelineValue::Procedure(Box::new(value)))
+                    .map(PipelineValue::Semantic)
+                    .map(pipeline_expansion)
+                    .collect()
+            }
             (
                 PipelineValue::Semantic(SemanticPipelineValue::Procedure(procedure)),
                 QueryStep::Callees(filter),
@@ -4671,7 +5156,7 @@ fn apply_pipeline_step_general<'a>(
                             edge.proof.label() == expected
                         }
                     })
-                    .map(|edge| SemanticPipelineValue::Procedure(edge.target))
+                    .map(|edge| SemanticPipelineValue::Procedure(Box::new(edge.target)))
                     .map(PipelineValue::Semantic)
                     .map(pipeline_expansion)
                     .collect()
@@ -4701,7 +5186,7 @@ fn apply_pipeline_step_general<'a>(
                 .cfg()
                 .program_point_by_id(procedure, id)
                 .into_iter()
-                .map(SemanticPipelineValue::ProgramPoint)
+                .map(|value| SemanticPipelineValue::ProgramPoint(Box::new(value)))
                 .map(PipelineValue::Semantic)
                 .map(pipeline_expansion)
                 .collect(),
@@ -4713,7 +5198,7 @@ fn apply_pipeline_step_general<'a>(
                 .expect("CFG query service exists for semantic steps")
                 .cfg()
                 .entry(procedure)
-                .map(SemanticPipelineValue::ProgramPoint)
+                .map(|value| SemanticPipelineValue::ProgramPoint(Box::new(value)))
                 .map(PipelineValue::Semantic)
                 .into_iter()
                 .map(pipeline_expansion)
@@ -4727,7 +5212,7 @@ fn apply_pipeline_step_general<'a>(
                 .cfg()
                 .exits(procedure)
                 .into_iter()
-                .map(SemanticPipelineValue::ProgramPoint)
+                .map(|value| SemanticPipelineValue::ProgramPoint(Box::new(value)))
                 .map(PipelineValue::Semantic)
                 .map(pipeline_expansion)
                 .collect(),
@@ -4740,7 +5225,7 @@ fn apply_pipeline_step_general<'a>(
                 .cfg()
                 .successor_edges(point, max_step_outputs.saturating_sub(output.len()))
                 .into_iter()
-                .map(SemanticPipelineValue::ControlEdge)
+                .map(|value| SemanticPipelineValue::ControlEdge(Box::new(value)))
                 .map(PipelineValue::Semantic)
                 .map(pipeline_expansion)
                 .collect(),
@@ -4753,7 +5238,7 @@ fn apply_pipeline_step_general<'a>(
                 .cfg()
                 .predecessor_edges(point, max_step_outputs.saturating_sub(output.len()))
                 .into_iter()
-                .map(SemanticPipelineValue::ControlEdge)
+                .map(|value| SemanticPipelineValue::ControlEdge(Box::new(value)))
                 .map(PipelineValue::Semantic)
                 .map(pipeline_expansion)
                 .collect(),
@@ -4765,7 +5250,7 @@ fn apply_pipeline_step_general<'a>(
                 .expect("CFG query service exists for semantic steps")
                 .cfg()
                 .edge_source(edge)
-                .map(SemanticPipelineValue::ProgramPoint)
+                .map(|value| SemanticPipelineValue::ProgramPoint(Box::new(value)))
                 .map(PipelineValue::Semantic)
                 .into_iter()
                 .map(pipeline_expansion)
@@ -4778,7 +5263,7 @@ fn apply_pipeline_step_general<'a>(
                 .expect("CFG query service exists for semantic steps")
                 .cfg()
                 .edge_target(edge)
-                .map(SemanticPipelineValue::ProgramPoint)
+                .map(|value| SemanticPipelineValue::ProgramPoint(Box::new(value)))
                 .map(PipelineValue::Semantic)
                 .into_iter()
                 .map(pipeline_expansion)
@@ -4791,7 +5276,7 @@ fn apply_pipeline_step_general<'a>(
                 .expect("typestate query service exists for semantic steps")
                 .typestate_findings(procedure, &traversal.protocol_ref)
                 .into_iter()
-                .map(SemanticPipelineValue::TypestateFinding)
+                .map(|value| SemanticPipelineValue::TypestateFinding(Box::new(value)))
                 .map(PipelineValue::Semantic)
                 .map(pipeline_expansion)
                 .collect(),
@@ -4857,6 +5342,7 @@ fn apply_pipeline_step_general<'a>(
                     .python_iterator_return_sets(procedure);
                 python_rule_facts::iterator_return_protocol_expansions(
                     analyzer,
+                    environment_cache,
                     workspace,
                     &class_sets,
                     cancellation,
@@ -4921,7 +5407,7 @@ fn apply_pipeline_step_general<'a>(
                     .typestate_witness_truncated(truncated_count);
                 witnesses
                     .into_iter()
-                    .map(SemanticPipelineValue::TypestateWitness)
+                    .map(|value| SemanticPipelineValue::TypestateWitness(Box::new(value)))
                     .map(PipelineValue::Semantic)
                     .map(pipeline_expansion)
                     .collect()
@@ -4934,7 +5420,7 @@ fn apply_pipeline_step_general<'a>(
                 .expect("value-flow witness projection retains its semantic context")
                 .value_flow_witnesses(endpoint, traversal)
                 .into_iter()
-                .map(SemanticPipelineValue::FlowWitness)
+                .map(|value| SemanticPipelineValue::FlowWitness(Box::new(value)))
                 .map(PipelineValue::Semantic)
                 .map(pipeline_expansion)
                 .collect(),
@@ -4944,7 +5430,7 @@ fn apply_pipeline_step_general<'a>(
                     .expect("absent-member witness projection retains its semantic context")
                     .absent_member_witnesses(finding, traversal)
                     .into_iter()
-                    .map(SemanticPipelineValue::AbsentMemberWitness)
+                    .map(|value| SemanticPipelineValue::AbsentMemberWitness(Box::new(value)))
                     .map(PipelineValue::Semantic)
                     .map(pipeline_expansion)
                     .collect()
@@ -5247,6 +5733,25 @@ fn apply_pipeline_step_general<'a>(
                 expansions
             }
             (PipelineValue::CallSite(site), QueryStep::CallInput(selector)) => {
+                // An unresolved (not external) target leaves the formals of
+                // written actuals unknown, so a formal selector over it cannot
+                // be answered: that is a content gap, not an advisory. An
+                // external library target keeps the advisory boundary.
+                let formal_binding_required =
+                    relations::call_input_requires_formal_binding(&site.0, selector);
+                if site.6.as_ref().is_some_and(|target| {
+                    target.boundary_kind.is_some_and(|kind| {
+                        kind != super::dispatch::DispatchBoundaryClass::External.label()
+                    })
+                }) && formal_binding_required
+                {
+                    record_semantic_omission(
+                        &mut semantic_omissions,
+                        &site.0.callee,
+                        "a retained call site's target is unresolved, so its formals are unknown",
+                    );
+                    continue;
+                }
                 if site
                     .6
                     .as_ref()
@@ -5254,6 +5759,8 @@ fn apply_pipeline_step_general<'a>(
                 {
                     push_diagnostic_with(diagnostics, || {
                         CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -5271,14 +5778,66 @@ fn apply_pipeline_step_general<'a>(
                     });
                     continue;
                 }
+                // Rust outgoing sites (the only producer that attaches source
+                // target evidence, `site.6`) are left unbound so call-sites-from
+                // and reachability never pay for formal layouts. Bind a resolved
+                // one here, with the shared rule the incoming direction and
+                // call_bindings use, the first time its inputs are asked for
+                // (#15017).
+                // Binding the retained candidate says nothing about dispatch
+                // candidates outside it, nor settles an unproven or partial
+                // target (an open or truncated candidate set, or one that is
+                // exhaustive but ambiguous).
+                let unsettled = site.has_unsettled_target_evidence();
+                let bound;
+                // Only a site with an exact semantic call point binds: without
+                // one, source dispatch may have answered for an enclosing call
+                // (a call inside a `const` block the lowering skips), and its
+                // target's formals would be pinned on the wrong actuals. Such a
+                // site stays unbound and reports the binding gap.
+                let site = if site.1 == CallBindingStatus::Unavailable
+                    && site.6.is_some()
+                    && site.3.is_some()
+                    && formal_binding_required
+                {
+                    let mut value = site.clone();
+                    value.1 = call_cache
+                        .bindings
+                        .read_mut(&memo_attribution(analyzer), |memo| {
+                            bind_call_site_arguments(analyzer, &mut value.0, memo)
+                        });
+                    if unsettled {
+                        // A positional slot names the same written actual for
+                        // every Rust candidate, but a formal name belongs to
+                        // this candidate only, so no row may carry it: name
+                        // selectors find nothing and index rows have no name.
+                        for argument in &mut value.0.arguments {
+                            argument.formal_name = None;
+                        }
+                    }
+                    bound = value;
+                    &bound
+                } else {
+                    site
+                };
                 let (expansions, binding_incomplete) = call_input_expansions(site, selector);
+                // The step stays incomplete for an unsettled target even when
+                // the retained candidate binds.
+                if site.1 == CallBindingStatus::Complete && unsettled {
+                    record_semantic_omission(
+                        &mut semantic_omissions,
+                        &site.0.callee,
+                        "a retained call site's dispatch target is not proven, complete and exhaustive",
+                    );
+                }
+                // Each gap is reported per site and the step continues: one
+                // site's gap must not drop the inputs of every later site.
                 if binding_incomplete {
                     record_semantic_omission(
                         &mut semantic_omissions,
                         &site.0.callee,
                         "a retained call site had no exact formal-parameter binding layout",
                     );
-                    row_exhausted = true;
                 }
                 expansions
             }
@@ -5547,7 +6106,7 @@ fn apply_pipeline_step_general<'a>(
                             limits,
                             cancellation,
                             diagnostics,
-                            &mut call_cache.reported_suppressed_shapes,
+                            &mut call_cache.reporting.reported_suppressed_shapes,
                             cache_profile,
                             &mut row_exhausted,
                         )
@@ -5580,7 +6139,7 @@ fn apply_pipeline_step_general<'a>(
                         limits,
                         cancellation,
                         diagnostics,
-                        &mut call_cache.reported_suppressed_shapes,
+                        &mut call_cache.reporting.reported_suppressed_shapes,
                         cache_profile,
                         &mut row_exhausted,
                     )
@@ -5605,7 +6164,11 @@ fn apply_pipeline_step_general<'a>(
                 )
             }
             (PipelineValue::StructuralMatch(seed), QueryStep::PythonAssertionContext) => {
-                python_rule_facts::python_assertion_context_expansions(analyzer, seed)
+                python_rule_facts::python_assertion_context_expansions(
+                    analyzer,
+                    environment_cache,
+                    seed,
+                )
             }
             (PipelineValue::StructuralMatch(seed), QueryStep::TupleReturnAssignment) => {
                 python_rule_facts::tuple_return_assignment_expansions(
@@ -5620,7 +6183,11 @@ fn apply_pipeline_step_general<'a>(
             (
                 PipelineValue::StructuralMatch(seed),
                 QueryStep::PythonImplicitStringConcatenation,
-            ) => python_rule_facts::implicit_string_concatenation_expansions(seed),
+            ) => python_rule_facts::implicit_string_concatenation_expansions(
+                analyzer,
+                environment_cache,
+                seed,
+            ),
             (PipelineValue::StructuralMatch(seed), QueryStep::PythonFormatIssues) => {
                 python_format_issues::expansions_for_seed(
                     analyzer,
@@ -5700,6 +6267,8 @@ fn apply_pipeline_step_general<'a>(
                         && diagnostic.message == "decorator_bindings retained one or more parameter rows whose decorator binding or parameter-port identity is incomplete"
                 }) {
                     push_diagnostic_with(diagnostics, || CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -5737,7 +6306,7 @@ fn apply_pipeline_step_general<'a>(
                             limits,
                             cancellation,
                             diagnostics,
-                            &mut call_cache.reported_suppressed_shapes,
+                            &mut call_cache.reporting.reported_suppressed_shapes,
                             cache_profile,
                             &mut row_exhausted,
                         )
@@ -5836,7 +6405,7 @@ fn apply_pipeline_step_general<'a>(
                             &outcome.site_ast_id,
                         )
                         .into_iter()
-                        .map(SemanticPipelineValue::CallResult)
+                        .map(|value| SemanticPipelineValue::CallResult(Box::new(value)))
                         .map(PipelineValue::Semantic)
                         .map(pipeline_expansion)
                         .collect()
@@ -5913,6 +6482,8 @@ fn apply_pipeline_step_general<'a>(
                             }) {
                                 push_diagnostic_with(diagnostics, || {
                                     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                                        origin_paths: DiagnosticOriginPaths::Global,
+                                        ambiguity_sites: Vec::new(),
                                         has_non_utf8_refusal: false,
                                         refusal_sites: Default::default(),
                                         call_relation_facts: None,
@@ -6529,6 +7100,7 @@ fn apply_pipeline_step_general<'a>(
                     environment_cache,
                     &value.row,
                     options.include_shadowed,
+                    true,
                     diagnostics,
                 )
             }
@@ -6536,7 +7108,14 @@ fn apply_pipeline_step_general<'a>(
                 python_rule_facts::builtin_identity_expansions(
                     analyzer,
                     environment_cache,
+                    builtin_definitions
+                        .as_mut()
+                        .expect("prepared for the builtin-identity step"),
                     value,
+                    cancellation,
+                    max_step_outputs
+                        .saturating_sub(output.len())
+                        .min(max_pipeline_rows.saturating_sub(budget.pipeline_rows)),
                     diagnostics,
                 )
             }
@@ -6664,18 +7243,29 @@ fn apply_pipeline_step_general<'a>(
             (PipelineValue::Declaration(declaration), QueryStep::PythonUselessClass) => {
                 python_rule_facts::useless_class_expansions(
                     analyzer,
+                    environment_cache,
                     declaration,
                     cancellation,
                     diagnostics,
                 )
             }
             (PipelineValue::Declaration(declaration), QueryStep::PythonAttributeShadowsMethod) => {
-                python_attribute_shadow::expansions(analyzer, declaration, cancellation)
+                python_attribute_shadow::expansions(
+                    analyzer,
+                    environment_cache,
+                    declaration,
+                    cancellation,
+                )
             }
             (
                 PipelineValue::Declaration(declaration),
                 QueryStep::PythonModificationOfDefaultValue,
-            ) => python_mutable_default::expansions(analyzer, declaration, cancellation),
+            ) => python_mutable_default::expansions(
+                analyzer,
+                environment_cache,
+                declaration,
+                cancellation,
+            ),
             (PipelineValue::Declaration(declaration), QueryStep::PythonOverlyComplexDelete) => {
                 let Some(semantic) = semantic.as_mut() else {
                     unreachable!("semantic query steps require a workspace-backed context");
@@ -6705,6 +7295,7 @@ fn apply_pipeline_step_general<'a>(
                 | QueryStep::PythonOverrides,
             ) => python_class_hierarchy::python_hierarchy_expansions_for_declaration(
                 analyzer,
+                environment_cache,
                 declaration,
                 step.clone(),
                 cancellation,
@@ -6987,14 +7578,55 @@ fn apply_pipeline_step_general<'a>(
                     procedure.wire_id(),
                     crate::analyzer::common::language_for_file(procedure.file()),
                 ));
+                let relations = match reaches_demand {
+                    Some((request, applied)) => {
+                        let token = cancellation.cloned().unwrap_or_default();
+                        let result = match request {
+                            Ok(demand) => control_relation_cache.for_demand(
+                                &procedure.handle,
+                                procedure.wire_path(),
+                                analyzer.project().analysis_generation(),
+                                demand,
+                                &token,
+                                memory_budget,
+                            ),
+                            Err(exceeded) => Err(*exceeded),
+                        };
+                        match result {
+                            Ok(relations) => {
+                                applied.set(true);
+                                relations
+                            }
+                            Err(exceeded) => {
+                                analyzer.mark_execution_dependent();
+                                reuse.join_in(EXECUTION_DEPENDENT);
+                                push_memory_budget_diagnostic(
+                                    diagnostics,
+                                    exceeded,
+                                    "control_reaches_demand",
+                                );
+                                exhausted = true;
+                                break 'rows;
+                            }
+                        }
+                    }
+                    None => control_relation_cache.for_procedure(
+                        analyzer,
+                        semantic
+                            .as_mut()
+                            .expect("control relations require semantic context"),
+                        procedure,
+                        analyzer.project().analysis_generation(),
+                        filter,
+                        cancellation,
+                    ),
+                };
                 control_expansions = Some(control_relation_expansions(
                     analyzer,
-                    semantic
-                        .as_mut()
-                        .expect("control relations require semantic context"),
                     control_relation_cache,
                     procedure,
                     filter,
+                    relations,
                     cancellation,
                     diagnostics,
                 ));
@@ -7358,6 +7990,7 @@ fn apply_pipeline_step_general<'a>(
                     // Only cancellation makes the derivation refuse; the
                     // surrounding loop's own cancellation check reports it,
                     // and an empty expansion list adds nothing meanwhile.
+                    release_input_row(row, input_reservation);
                     continue;
                 };
                 path_cache.report_completeness(analyzer, &value.file, &result, axes, diagnostics);
@@ -7524,15 +8157,43 @@ fn apply_pipeline_step_general<'a>(
                 .saturating_add(expansions.len());
         }
 
+        enum ProducedExpansion {
+            Ordinary(PipelineExpansion),
+            Control(control_relations::ControlRelationCandidate),
+        }
         let streaming_control = control_expansions.is_some();
         for (expansion_index, expansion) in expansions
             .into_iter()
-            .map(Ok)
-            .chain(control_expansions.into_iter().flatten())
+            .map(|expansion| Ok(ProducedExpansion::Ordinary(expansion)))
+            .chain(
+                control_expansions
+                    .into_iter()
+                    .flatten()
+                    .map(|result| result.map(ProducedExpansion::Control)),
+            )
             .enumerate()
         {
-            let expansion = match expansion {
-                Ok(expansion) => expansion,
+            let mut expansion = match expansion {
+                Ok(ProducedExpansion::Ordinary(expansion)) => expansion,
+                Ok(ProducedExpansion::Control(candidate)) => {
+                    let PipelineValue::Semantic(SemanticPipelineValue::Procedure(procedure)) =
+                        &row.value
+                    else {
+                        unreachable!("control relation rows expand from a procedure");
+                    };
+                    let value = candidate.project(procedure);
+                    let heap = memory_accounting::control_relation_heap(&value);
+                    match BudgetedArc::try_new(memory_budget, seed_cache, value, heap) {
+                        Ok(value) => pipeline_expansion(PipelineValue::ControlRelation(value)),
+                        Err(exceeded) => {
+                            push_memory_budget_diagnostic(diagnostics, exceeded, "pipeline_step");
+                            analyzer.mark_execution_dependent();
+                            reuse.join_in(EXECUTION_DEPENDENT);
+                            row_exhausted = true;
+                            break;
+                        }
+                    }
+                }
                 Err(stop) => {
                     // The lazy control expansion yields `Err` only from its
                     // cancellation/deadline stop (`ControlRelationExpansionStop`
@@ -7603,44 +8264,169 @@ fn apply_pipeline_step_general<'a>(
                     .and_modify(|existing| *existing = (*existing).min(rank))
                     .or_insert(rank);
             }
-            let traces = row
-                .traces
-                .iter()
-                .cloned()
-                .enumerate()
-                .map(|(trace_index, mut trace)| {
-                    if let Some(input_order) = &input_order {
-                        trace.window_order =
-                            Some((input_order[&original_key], expansion_index, trace_index));
-                    }
-                    advance_pipeline_trace(trace, step, &expansion.trace)
-                })
-                .collect();
             let key = expansion.value.key();
+            // Dispatch rows get their final root-specific key at insertion.
+            let existing = if matches!(expansion.value, PipelineValue::DispatchTarget(_)) {
+                None
+            } else {
+                indexes.get(&key).map(|&idx| &output[idx])
+            };
+            let window_order = input_order
+                .as_ref()
+                .map(|order| (order[&original_key], expansion_index));
+            let trace_count = retained_expansion_traces(&row.traces, existing, window_order);
+            let mut estimated_delta = row.traces[..trace_count]
+                .iter()
+                .map(|trace| trace.tracked_bytes)
+                .sum::<usize>();
+            if trace_count != 0 {
+                estimated_delta = estimated_delta
+                    .saturating_add(memory_accounting::expansion_step_bytes(
+                        op_bytes,
+                        &expansion.trace,
+                    ))
+                    .saturating_add(
+                        BudgetedArc::<PipelineTraceStepNode>::allocation_bytes(0)
+                            .saturating_mul(trace_count)
+                            .saturating_mul(expansion.trace.len()),
+                    );
+            }
+            if existing.is_none() {
+                estimated_delta = estimated_delta
+                    .saturating_add(std::mem::size_of::<PipelineRow>())
+                    .saturating_add(memory_accounting::pipeline_value_heap_bytes(
+                        &expansion.value,
+                    ))
+                    .saturating_add(memory_accounting::pipeline_key_bytes(&key));
+            }
+            if let Err(exceeded) = retry_after_seed_eviction(seed_cache, || {
+                let live_bytes = memory_budget.local_live_bytes();
+                let capacity_bytes = memory_budget.local_capacity_bytes();
+                if estimated_delta > 0
+                    && live_bytes.saturating_add(estimated_delta) > capacity_bytes
+                {
+                    Err(MemoryBudgetExceeded {
+                        scope:
+                            brokk_bifrost_core::execution_memory_budget::MemoryBudgetScope::Policy,
+                        attempted_bytes: estimated_delta,
+                        live_bytes,
+                        capacity_bytes,
+                    })
+                } else {
+                    Ok(())
+                }
+            }) {
+                push_memory_budget_diagnostic(diagnostics, exceeded, "pipeline_step");
+                analyzer.mark_execution_dependent();
+                reuse.join_in(EXECUTION_DEPENDENT);
+                row_exhausted = true;
+                break;
+            }
+            if let PipelineValue::StructuralMatch(seed) = &mut expansion.value
+                && seed.memory.owned.bytes() == 0
+            {
+                let mut charged = (**seed).clone();
+                let mut reservation = MemoryReservation::new(Arc::clone(memory_budget));
+                if let Err(exceeded) = charged.charge(&mut reservation, seed_cache) {
+                    push_memory_budget_diagnostic(diagnostics, exceeded, "pipeline_step");
+                    analyzer.mark_execution_dependent();
+                    reuse.join_in(EXECUTION_DEPENDENT);
+                    row_exhausted = true;
+                    break;
+                }
+                *seed = Arc::new(charged);
+                for (value, _) in &mut expansion.trace {
+                    if let PipelineTraceValue::StructuralMatch(traced) = value {
+                        *traced = Arc::clone(seed);
+                    }
+                }
+            }
+            let traces = match link_expansion_traces(
+                memory_budget,
+                seed_cache,
+                row.traces[..trace_count].iter(),
+                step,
+                op_bytes,
+                expansion.trace,
+                window_order,
+            ) {
+                Ok(traces) => traces,
+                Err(exceeded) => {
+                    push_memory_budget_diagnostic(diagnostics, exceeded, "pipeline_step");
+                    analyzer.mark_execution_dependent();
+                    reuse.join_in(EXECUTION_DEPENDENT);
+                    row_exhausted = true;
+                    break;
+                }
+            };
             let path_evidence = expansion.call_path_evidence.or_else(|| {
                 (key == row.value.key())
                     .then(|| row.call_path_evidence.clone())
                     .flatten()
             });
-            insert_pipeline_row(
+            let path_bytes = path_evidence
+                .as_ref()
+                .map_or(0, memory_accounting::call_path_evidence_bytes);
+            if let Err(exceeded) =
+                reserve_query_bytes(seed_cache, &mut output_reservation, path_bytes)
+            {
+                push_memory_budget_diagnostic(diagnostics, exceeded, "pipeline_step");
+                analyzer.mark_execution_dependent();
+                reuse.join_in(EXECUTION_DEPENDENT);
+                row_exhausted = true;
+                break;
+            }
+            if let Err(exceeded) = insert_pipeline_row_budgeted(
                 &mut output,
                 &mut indexes,
                 expansion.value,
                 traces,
-                row.provenance_truncated,
-            );
+                row.provenance_truncated || trace_count < row.traces.len(),
+                &mut output_reservation,
+                &mut index_reservation,
+                seed_cache,
+            ) {
+                output_reservation.release(path_bytes);
+                push_memory_budget_diagnostic(diagnostics, exceeded, "pipeline_step");
+                analyzer.mark_execution_dependent();
+                reuse.join_in(EXECUTION_DEPENDENT);
+                row_exhausted = true;
+                break;
+            }
             if let Some(evidence) = path_evidence {
-                let target = &mut output[indexes[&key]].call_path_evidence;
-                match target {
+                let target = &mut output[indexes[&key]];
+                let old_bytes = target
+                    .call_path_evidence
+                    .as_ref()
+                    .map_or(0, memory_accounting::call_path_evidence_bytes);
+                match &mut target.call_path_evidence {
                     Some(existing) => existing.merge(evidence),
                     slot @ None => *slot = Some(evidence),
                 }
+                let new_bytes = target
+                    .call_path_evidence
+                    .as_ref()
+                    .map_or(0, memory_accounting::call_path_evidence_bytes);
+                output_reservation.release((old_bytes + path_bytes).saturating_sub(new_bytes));
+                target.tracked_bytes = target.tracked_bytes - old_bytes + new_bytes;
             }
         }
+        release_input_row(row, input_reservation);
         if row_exhausted {
             exhausted = true;
             break;
         }
+    }
+
+    // The key ledger can refuse before this binding starts. Retain that
+    // stop even when its ordinary semantic admission yielded no procedure.
+    if let Some((Err(exceeded), _)) = reaches_demand
+        && !exhausted
+    {
+        analyzer.mark_execution_dependent();
+        reuse.join_in(EXECUTION_DEPENDENT);
+        push_memory_budget_diagnostic(diagnostics, *exceeded, "control_reaches_demand");
+        exhausted = true;
     }
 
     if let Some(semantic) = semantic.as_mut() {
@@ -7678,8 +8464,10 @@ fn apply_pipeline_step_general<'a>(
     if window_procedure_artifacts {
         output.sort_by_key(|row| output_order[&row.value.key()]);
     }
-    for ((ordinal, field, path), UndecidedPredicateSites { details, sites }) in
-        undecided_predicate_sites
+    for (
+        (ordinal, field, path, withheld_rows_path, origin_path),
+        UndecidedPredicateSites { details, sites },
+    ) in undecided_predicate_sites
     {
         let items = details
             .iter()
@@ -7688,6 +8476,11 @@ fn apply_pipeline_step_general<'a>(
             .collect::<Vec<_>>();
         push_diagnostic_with(diagnostics, || {
             CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: origin_path.as_deref().map_or(
+                    DiagnosticOriginPaths::Global,
+                    DiagnosticOriginPaths::single_portable_path,
+                ),
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -7711,7 +8504,7 @@ fn apply_pipeline_step_general<'a>(
                     items.iter(),
                 ),
                 exhausted_roots: Vec::new(),
-                withheld_rows_path: Some(path),
+                withheld_rows_path,
                 step_index: None,
                 step_op: None,
                 no_rows_reason: None,
@@ -7746,6 +8539,8 @@ fn apply_pipeline_step_general<'a>(
     if filter_witnessed_candidate && !filter_selected_candidate {
         push_diagnostic_with(diagnostics, || {
             CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -7780,6 +8575,8 @@ fn apply_pipeline_step_general<'a>(
     for language in unsupported_languages {
         push_diagnostic_with(diagnostics, || {
             CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -7818,6 +8615,8 @@ fn apply_pipeline_step_general<'a>(
                     paths.dedup();
                     push_diagnostic_with(diagnostics, || {
                         CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                            origin_paths: DiagnosticOriginPaths::Global,
+                            ambiguity_sites: Vec::new(),
                             has_non_utf8_refusal: false,
                             refusal_sites: Default::default(),
                             call_relation_facts: None,
@@ -7871,6 +8670,8 @@ fn apply_pipeline_step_general<'a>(
         diagnostics.push(super::QueryExecutionState::diagnostic(
             analyzer,
             CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -7945,25 +8746,94 @@ fn apply_pipeline_step_general<'a>(
         }
         join_depth_bound_status(depth_bound_status, Some(status));
     }
-    (output, exhausted, receiver_truncated)
+    drop(indexes);
+    drop(index_reservation);
+    (output, output_reservation, exhausted, receiver_truncated)
 }
 
-pub(super) fn advance_pipeline_trace(
-    mut trace: PipelineTrace,
-    step: &QueryStep,
-    expansion: &[(PipelineTraceValue, Option<PipelineVia>)],
-) -> PipelineTrace {
-    trace.steps.extend(
-        expansion
-            .iter()
-            .cloned()
-            .map(|(value, via)| PipelineTraceStep {
-                op: step.clone(),
-                value,
-                via,
-            }),
-    );
-    trace
+pub(super) fn retain_trace_step(
+    budget: &Arc<ExecutionMemoryBudget>,
+    seed_cache: &mut SeedMemo,
+    op: &QueryStep,
+    op_bytes: usize,
+    value: PipelineTraceValue,
+    via: Option<PipelineVia>,
+) -> Result<BudgetedArc<PipelineTraceStep>, MemoryBudgetExceeded> {
+    let value = match value {
+        PipelineTraceValue::PreparedSemantic(snapshot) => {
+            let heap = memory_accounting::semantic_trace_snapshot_heap(&snapshot);
+            PipelineTraceValue::Semantic(BudgetedArc::try_new(budget, seed_cache, *snapshot, heap)?)
+        }
+        other => other,
+    };
+    let heap = memory_accounting::pipeline_trace_step_bytes_with_op(op_bytes, &value, via.as_ref());
+    BudgetedArc::try_new(
+        budget,
+        seed_cache,
+        PipelineTraceStep {
+            op: Box::new(op.clone()),
+            value,
+            via,
+        },
+        heap,
+    )
+}
+
+fn link_expansion_traces<'a>(
+    budget: &Arc<ExecutionMemoryBudget>,
+    seed_cache: &mut SeedMemo,
+    source: impl ExactSizeIterator<Item = &'a PipelineTrace>,
+    op: &QueryStep,
+    op_bytes: usize,
+    expansion: Vec<(PipelineTraceValue, Option<PipelineVia>)>,
+    window_order: Option<(usize, usize)>,
+) -> Result<Vec<PipelineTrace>, MemoryBudgetExceeded> {
+    let mut traces = Vec::with_capacity(source.len());
+    if source.len() != 0 {
+        let shared_steps = expansion
+            .into_iter()
+            .map(|(value, via)| retain_trace_step(budget, seed_cache, op, op_bytes, value, via))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (trace_index, trace) in source.enumerate() {
+            let mut trace = trace.clone();
+            trace.tracked_bytes = trace.thin_bytes();
+            if let Some((input_index, expansion_index)) = window_order {
+                trace.window_order = Some((input_index, expansion_index, trace_index));
+            }
+            for step in &shared_steps {
+                trace.push_step(budget, seed_cache, step.clone())?;
+            }
+            traces.push(trace);
+        }
+    }
+    Ok(traces)
+}
+
+/// Count only incoming links that can survive a provenance merge. Windowed
+/// inputs can displace existing traces according to their original order.
+fn retained_expansion_traces(
+    traces: &[PipelineTrace],
+    existing: Option<&PipelineRow>,
+    window_order: Option<(usize, usize)>,
+) -> usize {
+    let limit = match (existing, window_order) {
+        (Some(existing), Some((input, expansion))) => {
+            return (0..traces.len().min(MAX_PROVENANCE_TRACES))
+                .take_while(|&index| {
+                    let earlier = existing.traces.partition_point(|trace| {
+                        trace
+                            .window_order
+                            .expect("windowed provenance has input order")
+                            <= (input, expansion, index)
+                    });
+                    earlier + index < MAX_PROVENANCE_TRACES
+                })
+                .count();
+        }
+        (Some(existing), None) => MAX_PROVENANCE_TRACES.saturating_sub(existing.traces.len()),
+        (None, _) => MAX_PROVENANCE_TRACES,
+    };
+    traces.len().min(limit)
 }
 
 #[test]

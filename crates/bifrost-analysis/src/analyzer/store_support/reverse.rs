@@ -1,7 +1,7 @@
 use crate::analyzer::IAnalyzer;
-use crate::analyzer::store::Result;
-use crate::analyzer::store::StoreError;
 use crate::analyzer::store::resolution_operation::reverse::*;
+use brokk_bifrost_store_api::error::Result;
+use brokk_bifrost_store_api::error::StoreError;
 
 use crate::analyzer::{CodeUnit, ProjectFile};
 #[cfg(any(test, feature = "test-support"))]

@@ -354,6 +354,8 @@ pub fn assert_deleting_side_table_marks_incomplete<A: LanguageAdapter>(
 
     {
         let conn = store.conn.lock().unwrap();
+        // The deliberate damage below writes sealed families directly.
+        let _fixture = brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(&conn);
         let count_sql = format!(
             "SELECT COUNT(*) FROM {table} WHERE blob_id = (SELECT id FROM blobs WHERE blob_oid = ?1 AND lang = ?2)"
         );
@@ -606,9 +608,10 @@ pub fn file_state_from_source<A: LanguageAdapter>(
 #[doc(hidden)]
 pub mod operation_fixture_support {
     use crate::CancellationToken;
-    use crate::analyzer::resolution::{BindingFragmentId, SelectedResolutionMountOrdinal};
+    use crate::analyzer::resolution::SelectedResolutionMountOrdinal;
     use crate::analyzer::store::resolution_lexical::SelectedResolutionLexicalSource;
     use brokk_bifrost_core::analyzer::project::AsProject;
+    use brokk_bifrost_store_api::resolution::BindingFragmentId;
 
     use crate::analyzer::resolution::{
         LoweredResolutionFactsWithIdentityCatalog, LoweredSemanticRole, SelectedSemanticLocator,
@@ -618,17 +621,18 @@ pub mod operation_fixture_support {
     use crate::analyzer::store::resolution_operation::*;
     use crate::analyzer::store::resolution_selection::{
         SelectedResolutionContentMountRequest, SelectedResolutionLanguage,
-        SelectedResolutionOverlayMask,
     };
-    use crate::analyzer::store::{
-        AnalyzerStore, GenerationId, Result, WorkspaceFileRow, WorkspaceId, WorkspaceSnapshotId,
-        WorkspaceSnapshots,
-    };
+    use crate::analyzer::store::{AnalyzerStore, WorkspaceFileRow};
     use crate::analyzer::tree_sitter_analyzer::LanguageAdapter;
     use crate::analyzer::{Language, Project, ProjectFile, TestProject};
     use brokk_bifrost_core::analyzer::project::{WorkspaceFileOmission, WorkspaceOverlayContent};
     use brokk_bifrost_core::analyzer::resolution_facts::{
         FileResolutionFacts, ResolutionIdentifierRole, ResolutionNamespace, ResolutionSiteId,
+    };
+    use brokk_bifrost_store_api::error::Result;
+    use brokk_bifrost_store_api::selection::SelectedResolutionOverlayMask;
+    use brokk_bifrost_store_api::snapshot::{
+        GenerationId, WorkspaceId, WorkspaceSnapshotId, WorkspaceSnapshots,
     };
 
     use git2::Oid;
@@ -1008,7 +1012,7 @@ pub mod operation_fixture_support {
         artifact: &LoweredResolutionFactsWithIdentityCatalog,
         site: ResolutionSiteId,
         role: LoweredSemanticRole,
-    ) -> crate::analyzer::resolution::SemanticId {
+    ) -> brokk_bifrost_store_api::resolution::SemanticId {
         crate::analyzer::resolution::test_support::lowered_semantic_at(
             artifact.lexical().semantics(),
             site,

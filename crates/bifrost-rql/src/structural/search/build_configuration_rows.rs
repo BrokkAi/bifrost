@@ -25,10 +25,10 @@ use crate::analyzer::semantic::LengthDelimitedDigest;
 use crate::analyzer::{IAnalyzer, Language, ProjectFile};
 use crate::path_utils::rel_path_string;
 use crate::path_utils::workspace_relative_slash_path;
-use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+
+use brokk_bifrost_analysis::analyzer::i_analyzer::{BuildTargetScope, FileBuildConfiguration};
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
-use brokk_bifrost_go_analysis::{GoAnalyzer, GoFileBuildConfiguration, GoTargetScope};
-use brokk_bifrost_rust_analysis::analyzer::RUST_TOOLCHAIN_ECOSYSTEM;
+use brokk_bifrost_rust::ecosystem::RUST_TOOLCHAIN_ECOSYSTEM;
 use brokk_bifrost_rust_analysis::analyzer::semantic_model::DependencyEvidence;
 
 const CONFIGURATION_ID_DOMAIN: &[u8] = b"bifrost.code_query.build_configuration.v1";
@@ -70,10 +70,7 @@ pub(super) fn build_configurations_of_file(
     if language == Language::Rust {
         return rust_rows(cache, analyzer, file, diagnostics);
     }
-    let go = (language == Language::Go)
-        .then(|| resolve_analyzer::<GoAnalyzer>(analyzer))
-        .flatten();
-    let Some(go) = go else {
+    let Some(configuration) = analyzer.build_configuration(token, file) else {
         report(
             cache,
             language,
@@ -88,7 +85,7 @@ pub(super) fn build_configurations_of_file(
         );
         return Vec::new();
     };
-    let Some(configuration) = go.file_build_configuration(token, file) else {
+    let Some(configuration) = configuration else {
         let path = rel_path_string(file);
         report(
             cache,
@@ -121,6 +118,8 @@ fn report(
         return;
     }
     diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: super::DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
@@ -144,13 +143,13 @@ fn report(
 
 fn go_row(
     file: &ProjectFile,
-    configuration: &GoFileBuildConfiguration,
+    configuration: &FileBuildConfiguration,
 ) -> CodeQueryBuildConfiguration {
-    let build = &configuration.selected.build;
+    let build = configuration;
     let mut digest = LengthDelimitedDigest::new(CONFIGURATION_ID_DOMAIN);
     digest.push(b"go");
-    digest.push(build.goos.as_bytes());
-    digest.push(build.goarch.as_bytes());
+    digest.push(build.os.as_bytes());
+    digest.push(build.arch.as_bytes());
     digest.push(&[u8::from(build.cgo_enabled)]);
     for tag in &build.tags {
         digest.push(tag.as_bytes());
@@ -160,27 +159,24 @@ fn go_row(
     let mut digest = LengthDelimitedDigest::new(ROW_ID_DOMAIN);
     digest.push(configuration_id.as_bytes());
     digest.push(path.as_bytes());
-    let (os_scope, os_values) = scope_columns(&configuration.goos_scope);
-    let (arch_scope, arch_values) = scope_columns(&configuration.goarch_scope);
+    let (os_scope, os_values) = scope_columns(&configuration.os_scope);
+    let (arch_scope, arch_values) = scope_columns(&configuration.arch_scope);
     CodeQueryBuildConfiguration {
         id: digest.finish().to_string(),
         configuration_id,
         language: Language::Go.config_label(),
         path,
         target: None,
-        os: Some(build.goos.clone()),
-        os_source: Some(configuration.selected.goos_source.label()),
-        arch: Some(build.goarch.clone()),
-        arch_source: Some(configuration.selected.goarch_source.label()),
+        os: Some(build.os.clone()),
+        os_source: Some(configuration.os_source),
+        arch: Some(build.arch.clone()),
+        arch_source: Some(configuration.arch_source),
         file_status: match configuration.included {
             Some(true) => "included",
             Some(false) => "excluded",
             None => "unknown",
         },
-        constraint: match &configuration.constraint {
-            Ok(expr) => expr.as_ref().map(|expr| expr.render()),
-            Err(directive) => Some(directive.clone()),
-        },
+        constraint: configuration.constraint.clone(),
         os_scope,
         os_values,
         arch_scope,
@@ -188,12 +184,12 @@ fn go_row(
     }
 }
 
-fn scope_columns(scope: &GoTargetScope) -> (&'static str, Option<String>) {
+fn scope_columns(scope: &BuildTargetScope) -> (&'static str, Option<String>) {
     match scope {
-        GoTargetScope::Any => ("any", None),
-        GoTargetScope::Only(values) if values.is_empty() => ("none", None),
-        GoTargetScope::Only(values) => ("restricted", Some(values.join(" "))),
-        GoTargetScope::Unknown => ("unknown", None),
+        BuildTargetScope::Any => ("any", None),
+        BuildTargetScope::Only(values) if values.is_empty() => ("none", None),
+        BuildTargetScope::Only(values) => ("restricted", Some(values.join(" "))),
+        BuildTargetScope::Unknown => ("unknown", None),
     }
 }
 

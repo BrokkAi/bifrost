@@ -206,7 +206,8 @@ fn stage_body_decoder_retains_raw_completion_and_independent_observation() {
             StageBodyDecoder,
             expected.definition(),
             &body,
-        );
+        )
+        .unwrap();
         assert_eq!(actual, expected);
     }
 }

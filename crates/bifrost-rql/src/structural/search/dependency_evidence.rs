@@ -2,6 +2,9 @@
 use super::*;
 use crate::query::{DependencyEvidenceFilter, DependencyEvidenceSeed};
 use brokk_bifrost_analysis::analyzer::semantic_model::{DependencyEvidence, DependencyEvidenceGap};
+use brokk_bifrost_csharp::nuget_version::NUGET_ECOSYSTEM;
+use brokk_bifrost_js_ts::npm_version::NPM_ECOSYSTEM;
+use brokk_bifrost_jvm::version::MavenVersionRange;
 
 #[derive(Debug, Clone)]
 pub(super) struct DependencyEvidenceValue {
@@ -29,55 +32,47 @@ fn axis(values: &[String], value: Option<&str>) -> bool {
 }
 enum VersionRange {
     Cargo(semver::VersionReq),
-    Npm(brokk_bifrost_js_ts_analysis::dependency_evidence::NpmVersionRange),
-    Nuget(brokk_bifrost_csharp_analysis::dependency_evidence::NugetVersionRange),
-    Go(brokk_bifrost_go_analysis::analyzer::GoVersionRange),
-    Ruby(brokk_bifrost_ruby_analysis::analyzer::RubyVersionRange),
-    Composer(brokk_bifrost_php_analysis::analyzer::ComposerVersionRange),
-    Maven(brokk_bifrost_jvm_analysis::analyzer::MavenVersionRange),
+    Npm(brokk_bifrost_js_ts::npm_version::NpmVersionRange),
+    Nuget(brokk_bifrost_csharp::nuget_version::NugetVersionRange),
+    Go(brokk_bifrost_go::version::GoVersionRange),
+    Ruby(brokk_bifrost_ruby::version::RubyVersionRange),
+    Composer(brokk_bifrost_php::version::ComposerVersionRange),
+    Maven(MavenVersionRange),
 }
 
 /// Parse one validated range with its ecosystem's own version semantics.
 fn version_range(ecosystem: &str, requirement: &str) -> VersionRange {
     match ecosystem {
         "npm" => VersionRange::Npm(
-            brokk_bifrost_js_ts_analysis::dependency_evidence::NpmVersionRange::parse(requirement)
+            brokk_bifrost_js_ts::npm_version::NpmVersionRange::parse(requirement)
                 .expect("validated npm range"),
         ),
         "nuget" => VersionRange::Nuget(
-            brokk_bifrost_csharp_analysis::dependency_evidence::NugetVersionRange::parse(
-                requirement,
-            )
-            .expect("validated NuGet range"),
+            brokk_bifrost_csharp::nuget_version::NugetVersionRange::parse(requirement)
+                .expect("validated NuGet range"),
         ),
-        brokk_bifrost_go_analysis::analyzer::GO_MODULE_ECOSYSTEM
-        | brokk_bifrost_go_analysis::analyzer::GO_TOOLCHAIN_ECOSYSTEM => VersionRange::Go(
-            brokk_bifrost_go_analysis::analyzer::GoVersionRange::parse(ecosystem, requirement)
+        brokk_bifrost_go::version::GO_MODULE_ECOSYSTEM
+        | brokk_bifrost_go::version::GO_TOOLCHAIN_ECOSYSTEM => VersionRange::Go(
+            brokk_bifrost_go::version::GoVersionRange::parse(ecosystem, requirement)
                 .expect("validated Go range"),
         ),
-        brokk_bifrost_ruby_analysis::analyzer::RUBYGEMS_ECOSYSTEM
-        | brokk_bifrost_ruby_analysis::analyzer::RUBY_TOOLCHAIN_ECOSYSTEM => VersionRange::Ruby(
-            brokk_bifrost_ruby_analysis::analyzer::RubyVersionRange::parse(ecosystem, requirement)
+        brokk_bifrost_ruby::version::RUBYGEMS_ECOSYSTEM
+        | brokk_bifrost_ruby::version::RUBY_TOOLCHAIN_ECOSYSTEM => VersionRange::Ruby(
+            brokk_bifrost_ruby::version::RubyVersionRange::parse(ecosystem, requirement)
                 .expect("validated Ruby range"),
         ),
-        brokk_bifrost_php_analysis::analyzer::COMPOSER_ECOSYSTEM
-        | brokk_bifrost_php_analysis::analyzer::PHP_TOOLCHAIN_ECOSYSTEM => VersionRange::Composer(
-            brokk_bifrost_php_analysis::analyzer::ComposerVersionRange::parse(
-                ecosystem,
-                requirement,
-            )
-            .expect("validated Composer range"),
+        brokk_bifrost_php::version::COMPOSER_ECOSYSTEM
+        | brokk_bifrost_php::version::PHP_TOOLCHAIN_ECOSYSTEM => VersionRange::Composer(
+            brokk_bifrost_php::version::ComposerVersionRange::parse(ecosystem, requirement)
+                .expect("validated Composer range"),
         ),
-        brokk_bifrost_jvm_analysis::analyzer::MAVEN_ECOSYSTEM
-        | brokk_bifrost_jvm_analysis::analyzer::JVM_TOOLCHAIN_ECOSYSTEM => VersionRange::Maven(
-            brokk_bifrost_jvm_analysis::analyzer::MavenVersionRange::parse(ecosystem, requirement)
-                .expect("validated Maven range"),
+        brokk_bifrost_jvm::version::MAVEN_ECOSYSTEM
+        | brokk_bifrost_jvm::version::JVM_TOOLCHAIN_ECOSYSTEM => VersionRange::Maven(
+            MavenVersionRange::parse(ecosystem, requirement).expect("validated Maven range"),
         ),
-        "cargo" | brokk_bifrost_rust_analysis::analyzer::RUST_TOOLCHAIN_ECOSYSTEM => {
-            VersionRange::Cargo(
-                semver::VersionReq::parse(requirement).expect("validated Cargo range"),
-            )
-        }
+        "cargo" | brokk_bifrost_rust::ecosystem::RUST_TOOLCHAIN_ECOSYSTEM => VersionRange::Cargo(
+            semver::VersionReq::parse(requirement).expect("validated Cargo range"),
+        ),
         _ => unreachable!("version range ecosystems are validated"),
     }
 }
@@ -194,6 +189,11 @@ fn requests_feature(row: &DependencyEvidence, features: &[String]) -> Result<boo
     Ok(false)
 }
 
+/// The exact version of a row the caller selected for a range, else `None`.
+fn selected(row: &DependencyEvidence, selected: bool) -> Option<&str> {
+    selected.then_some(row.exact_version.as_deref()).flatten()
+}
+
 fn version_matches(row: &DependencyEvidence, ranges: &[VersionRange]) -> Result<bool, String> {
     const NO_EXACT: &str = "no complete exact version evidence";
     if ranges.is_empty() {
@@ -208,34 +208,51 @@ fn version_matches(row: &DependencyEvidence, ranges: &[VersionRange]) -> Result<
     {
         return Err(NO_EXACT.into());
     }
+    // Ecosystem and row selection are decided on the row's scalars; the
+    // ecosystem crates own version grammar, order and exact-version matching.
     let mut matched = false;
     for range in ranges {
         matched |= match range {
-            VersionRange::Npm(range) => {
-                brokk_bifrost_js_ts_analysis::dependency_evidence::npm_dependency_version_matches(row, range)
-                    .map_err(|e| e.to_string())?
-                    .ok_or(NO_EXACT)?
-            }
-            VersionRange::Nuget(range) => {
-                brokk_bifrost_csharp_analysis::dependency_evidence::nuget_dependency_version_matches(row, range)?
-                    .ok_or(NO_EXACT)?
-            }
-            VersionRange::Go(range) => {
-                brokk_bifrost_go_analysis::analyzer::go_dependency_version_matches(row, range)?
-                    .ok_or(NO_EXACT)?
-            }
-            VersionRange::Ruby(range) => {
-                brokk_bifrost_ruby_analysis::analyzer::ruby_dependency_version_matches(row, range)?
-                    .ok_or(NO_EXACT)?
-            }
-            VersionRange::Composer(range) => {
-                brokk_bifrost_php_analysis::analyzer::composer_dependency_version_matches(
-                    row, range,
-                )?
-                .ok_or(NO_EXACT)?
-            }
+            VersionRange::Npm(range) => selected(row, row.ecosystem == NPM_ECOSYSTEM)
+                .map(|version| range.matches_exact(version))
+                .transpose()
+                .map_err(|e| e.to_string())?
+                .ok_or(NO_EXACT)?,
+            VersionRange::Nuget(range) => selected(row, row.ecosystem == NUGET_ECOSYSTEM)
+                .map(|version| range.matches_exact(version))
+                .transpose()?
+                .ok_or(NO_EXACT)?,
+            VersionRange::Go(range) => selected(
+                row,
+                row.ecosystem == range.ecosystem()
+                    && range.row_selects_version(&row.package, row.source.as_deref()),
+            )
+            .map(|version| range.matches_exact(version))
+            .transpose()?
+            .ok_or(NO_EXACT)?,
+            VersionRange::Ruby(range) => selected(
+                row,
+                row.ecosystem == range.ecosystem()
+                    && range.row_selects_version(
+                        row.conditions
+                            .iter()
+                            .map(|condition| (condition.kind.as_str(), condition.value.as_str())),
+                    ),
+            )
+            .map(|version| range.matches_exact(version))
+            .transpose()?
+            .ok_or(NO_EXACT)?,
+            VersionRange::Composer(range) => selected(
+                row,
+                row.ecosystem == range.ecosystem()
+                    && range.row_selects_version(row.source.as_deref()),
+            )
+            .and_then(|version| range.matches_exact(version))
+            .ok_or(NO_EXACT)?,
             VersionRange::Maven(range) => {
-                brokk_bifrost_jvm_analysis::analyzer::maven_dependency_version_matches(row, range)?
+                selected(row, MavenVersionRange::is_maven_ecosystem(&row.ecosystem))
+                    .map(|version| range.matches_exact(version))
+                    .transpose()?
                     .ok_or(NO_EXACT)?
             }
             VersionRange::Cargo(range) => {
@@ -250,6 +267,8 @@ fn version_matches(row: &DependencyEvidence, ranges: &[VersionRange]) -> Result<
 fn dependency_gap_diagnostic(gap: &DependencyEvidenceGap) -> CodeQueryDiagnostic {
     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
         // A dependency-evidence gap has no call-binding refusal site.
+        origin_paths: DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
@@ -296,7 +315,7 @@ pub(super) fn execute_dependency_evidence_seed(
         .cancellation
         .is_some_and(CancellationToken::is_cancelled)
     {
-        return PlanExecution::cancelled(Vec::new());
+        return PlanExecution::cancelled();
     }
     let cap = terminal_cap.unwrap_or(limits.max_pipeline_rows).min(
         limits
@@ -323,6 +342,8 @@ pub(super) fn execute_dependency_evidence_seed(
             diagnostics.push(super::QueryExecutionState::diagnostic(
                 state.analyzer,
                 CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                    origin_paths: DiagnosticOriginPaths::Global,
+                    ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
                     call_relation_facts: None,
@@ -346,7 +367,7 @@ pub(super) fn execute_dependency_evidence_seed(
                 }),
                 Some(DerivationExecutionCause::Provider),
             ));
-            return PlanExecution::truncated(Vec::new());
+            return PlanExecution::truncated();
         }
     };
     let mut incomplete = !evidence.complete();
@@ -360,6 +381,8 @@ pub(super) fn execute_dependency_evidence_seed(
             diagnostics.push(super::QueryExecutionState::diagnostic(
                 state.analyzer,
                 CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                    origin_paths: DiagnosticOriginPaths::Global,
+                    ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
                     call_relation_facts: None,
@@ -388,6 +411,8 @@ pub(super) fn execute_dependency_evidence_seed(
     };
     let mut rows = Vec::new();
     let mut indexes = HashMap::default();
+    let mut reservation = MemoryReservation::new(state.memory_budget.clone());
+    let mut index_reservation = MemoryReservation::new(state.memory_budget.clone());
     let mut truncated = incomplete;
     let mut missing_location_reported = false;
     for row in evidence.rows {
@@ -395,7 +420,7 @@ pub(super) fn execute_dependency_evidence_seed(
             .cancellation
             .is_some_and(CancellationToken::is_cancelled)
         {
-            return PlanExecution::cancelled(Vec::new());
+            return PlanExecution::cancelled();
         }
         let file = ProjectFile::new(state.analyzer.project().root(), row.build_file.clone());
         if !seed.where_globs.matches(&rel_path_string(&file)) {
@@ -407,6 +432,8 @@ pub(super) fn execute_dependency_evidence_seed(
             Err((predicate, reason)) => {
                 truncated = true;
                 diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                    origin_paths: DiagnosticOriginPaths::Global,
+                    ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
                     call_relation_facts: None,
@@ -437,6 +464,8 @@ pub(super) fn execute_dependency_evidence_seed(
             missing_location_reported = true;
             truncated = true;
             diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -463,7 +492,7 @@ pub(super) fn execute_dependency_evidence_seed(
             break;
         }
         state.budget.pipeline_rows = state.budget.pipeline_rows.saturating_add(1);
-        insert_pipeline_row(
+        if let Err(exceeded) = insert_pipeline_row_budgeted(
             &mut rows,
             &mut indexes,
             PipelineValue::DependencyEvidence(DependencyEvidenceValue {
@@ -473,9 +502,17 @@ pub(super) fn execute_dependency_evidence_seed(
             }),
             Vec::new(),
             false,
-        );
+            &mut reservation,
+            &mut index_reservation,
+            &mut state.seed_cache,
+        ) {
+            push_memory_budget_diagnostic(diagnostics, exceeded, "dependency_evidence");
+            state.mark_execution_dependent();
+            truncated = true;
+            break;
+        }
     }
-    PlanExecution::new(rows, truncated)
+    PlanExecution::new(rows, truncated, reservation)
 }
 pub(super) fn public_row(value: &DependencyEvidenceValue) -> results::CodeQueryDependencyEvidence {
     let row = &value.row;

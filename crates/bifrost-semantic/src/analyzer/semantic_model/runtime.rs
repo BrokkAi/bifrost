@@ -361,6 +361,10 @@ pub struct ApproximateSemanticModelExpectation {
     /// The dependency-pack ecosystem whose discovery recorded the expectation.
     pub ecosystem: String,
     pub selection: ApproximateStandardLibrarySelection,
+    /// The release the workspace pins when it is not the pack's (#13869).
+    /// Absent when the workspace pins nothing. Names the pinned release in
+    /// the activation explanation; the selection itself is unchanged.
+    pub pinned_release: Option<String>,
     /// Why the evidence is not exact. Discovery decides; the runtime only
     /// carries it onto the shards the expectation selects.
     pub reasons: ApproximationReasons,
@@ -395,10 +399,173 @@ impl ApproximateSemanticModelExpectation {
     }
 }
 
+/// Canonical catalog `source_kind` string for pre-shipped release entries.
+pub const PRE_SHIPPED_SOURCE_KIND: &str = "pre_shipped";
+
+/// Source ID prefix for curated packs installed by independent on-demand
+/// dependency acquisition (`install_acquisition_bundle`), kept distinct from
+/// startup release slots (`release:...`).
+pub const ACQUIRED_RELEASE_SOURCE_PREFIX: &str = "acquired-release:";
+
+/// Source ID prefix for generated productions installed by independent
+/// on-demand dependency acquisition (`install_acquisition_bundle`), kept
+/// distinct from startup release slots (`release-generated:...`).
+pub const ACQUIRED_RELEASE_GENERATED_SOURCE_PREFIX: &str = "acquired-release-generated:";
+
+/// One exact startup-release pack entry verified and installed by the host's
+/// release bootstrap (#14481).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SelectedReleasePackEntry {
+    pub pack_id: String,
+    pub pack_version: String,
+    /// Native compiled manifest content SHA-256 (`CompiledPackManifest::content_sha256`).
+    pub manifest_digest: String,
+    /// Canonical catalog `source_kind` string (e.g. `"pre_shipped"`).
+    pub source_kind: String,
+    pub source_id: String,
+    /// For generated startup productions from a release bundle, the production
+    /// digest that proved eligibility against the current runtime cache identity.
+    pub generated_production_digest: Option<String>,
+}
+
+/// Host-owned exact startup release selection (#14481).
+///
+/// Distinguishes ambient/library callers with no startup release selection
+/// authority (`Unscoped`) from an explicit startup release selection
+/// (`Selected`), which may legitimately be empty (for example when a release
+/// removes a pack, covers no packs for the workspace's languages, or open-pack
+/// acquisition missed).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub enum SemanticModelReleaseSelection {
+    /// No startup release selection authority was exercised. Ambient catalog
+    /// sources (including `PreShipped`) keep their unscoped behavior.
+    #[default]
+    Unscoped,
+    /// Exact startup release entries selected by the host, stored in canonical
+    /// sorted, deduplicated order. Startup `PreShipped` sources not in this
+    /// set are excluded before SQL row limits, validation, preparation, and
+    /// runtime selection. Local (`Installed`), workspace (`EphemeralWorkspace`,
+    /// `WorkspaceProduced`), locally generated (`Generated`), `Embedded`, and
+    /// independent explicit dependency acquisition (`acquired-release:` /
+    /// `acquired-release-generated:`) routes stay separate and are kept.
+    Selected(Vec<SelectedReleasePackEntry>),
+}
+
+impl SemanticModelReleaseSelection {
+    pub fn selected(mut entries: Vec<SelectedReleasePackEntry>) -> Self {
+        entries.sort();
+        entries.dedup();
+        Self::Selected(entries)
+    }
+
+    pub fn empty_selected() -> Self {
+        Self::Selected(Vec::new())
+    }
+
+    pub fn is_scoped(&self) -> bool {
+        matches!(self, Self::Selected(_))
+    }
+
+    pub fn entries(&self) -> Option<&[SelectedReleasePackEntry]> {
+        match self {
+            Self::Unscoped => None,
+            Self::Selected(entries) => Some(entries),
+        }
+    }
+
+    /// Whether `(source_kind, source_id)` belongs to an independent on-demand
+    /// dependency acquisition (`install_verified_acquisition_bundle`).
+    pub fn is_explicit_acquisition_source(source_kind: &str, source_id: &str) -> bool {
+        source_kind == PRE_SHIPPED_SOURCE_KIND
+            && (source_id.starts_with(ACQUIRED_RELEASE_SOURCE_PREFIX)
+                || source_id.starts_with(ACQUIRED_RELEASE_GENERATED_SOURCE_PREFIX))
+    }
+
+    /// Whether `(source_kind, source_id)` belongs to a startup release slot
+    /// owned by the host's startup release selection.
+    pub fn is_startup_release_source(source_kind: &str, source_id: &str) -> bool {
+        source_kind == PRE_SHIPPED_SOURCE_KIND
+            && !Self::is_explicit_acquisition_source(source_kind, source_id)
+    }
+
+    /// Whether an active startup release selection already owns `pack_id`.
+    pub fn owns_pack_id(&self, pack_id: &str) -> bool {
+        match self {
+            Self::Unscoped => false,
+            Self::Selected(entries) => entries.iter().any(|entry| entry.pack_id == pack_id),
+        }
+    }
+
+    /// Whether a startup-release-owned `generated` alias (`production:<digest>`)
+    /// is explicitly selected by this release selection.
+    pub fn admits_startup_generated_alias(
+        &self,
+        pack_id: &str,
+        pack_version: &str,
+        manifest_digest: &str,
+        source_id: &str,
+    ) -> bool {
+        match self {
+            Self::Unscoped => true,
+            Self::Selected(entries) => {
+                let Some(production_digest) = source_id.strip_prefix("production:") else {
+                    return false;
+                };
+                entries.iter().any(|entry| {
+                    entry.pack_id == pack_id
+                        && entry.pack_version == pack_version
+                        && entry.manifest_digest == manifest_digest
+                        && entry.generated_production_digest.as_deref() == Some(production_digest)
+                })
+            }
+        }
+    }
+
+    /// Whether a candidate row with this manifest and source identity is
+    /// admissible under this release selection.
+    ///
+    /// `allow_explicit_acquisition` is true only for explicit dependency
+    /// queries carrying `package`, `module`, `toolchain`, or
+    /// `production_input_digest` coordinates; ambient/broad scans pass `false`
+    /// so historical explicit dependency acquisitions never leak into broad
+    /// startup scans.
+    pub fn admits_source(
+        &self,
+        pack_id: &str,
+        pack_version: &str,
+        manifest_digest: &str,
+        source_kind: &str,
+        source_id: &str,
+        allow_explicit_acquisition: bool,
+    ) -> bool {
+        match self {
+            Self::Unscoped => true,
+            Self::Selected(entries) => {
+                if source_kind != PRE_SHIPPED_SOURCE_KIND {
+                    return true;
+                }
+                if Self::is_explicit_acquisition_source(source_kind, source_id) {
+                    return allow_explicit_acquisition && !self.owns_pack_id(pack_id);
+                }
+                entries.iter().any(|entry| {
+                    entry.pack_id == pack_id
+                        && entry.pack_version == pack_version
+                        && entry.manifest_digest == manifest_digest
+                        && entry.source_kind == source_kind
+                        && entry.source_id == source_id
+                })
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SemanticModelActivationRequest {
     /// Immutable host authority; never supplied by workspace configuration.
     pub host_activation: std::sync::Arc<super::approval::HostActivationContext>,
+    /// Host-owned exact startup release selection; never supplied by workspace
+    /// review controls or coordinate evidence (#14481).
+    pub release_selection: SemanticModelReleaseSelection,
     pub bifrost_version: Version,
     /// Approximate expectations are never exact workspace evidence.
     pub approximate_standard_libraries: Vec<ApproximateSemanticModelExpectation>,
@@ -1197,8 +1364,28 @@ pub fn runtime_request_key(request: &SemanticModelActivationRequest) -> Result<S
     controls.sort_unstable();
     controls.dedup();
     let mut hasher = Sha256::new();
-    hasher.update(b"bifrost.semantic-model.runtime-request.v7\0");
+    hasher.update(b"bifrost.semantic-model.runtime-request.v8\0");
     hasher.update(request.host_activation.identity().as_bytes());
+    match &request.release_selection {
+        SemanticModelReleaseSelection::Unscoped => {
+            hasher.update([0]);
+        }
+        SemanticModelReleaseSelection::Selected(entries) => {
+            hasher.update([1]);
+            let mut canonical = entries.clone();
+            canonical.sort();
+            canonical.dedup();
+            hasher.update((canonical.len() as u64).to_be_bytes());
+            for entry in &canonical {
+                hash_key_part(&mut hasher, &entry.pack_id);
+                hash_key_part(&mut hasher, &entry.pack_version);
+                hash_key_part(&mut hasher, &entry.manifest_digest);
+                hash_key_part(&mut hasher, entry.source_kind.as_str());
+                hash_key_part(&mut hasher, &entry.source_id);
+                hash_optional_key_part(&mut hasher, entry.generated_production_digest.as_deref());
+            }
+        }
+    }
     hash_key_part(&mut hasher, &request.bifrost_version.to_string());
     hasher.update(
         (crate::analyzer::semantic_model::SEMANTIC_MODEL_SUPPORTED_SCHEMA_VERSIONS.len() as u64)
@@ -1216,6 +1403,7 @@ pub fn runtime_request_key(request: &SemanticModelActivationRequest) -> Result<S
         hash_optional_key_part(&mut hasher, expectation.toolchain.as_deref());
         hash_key_part(&mut hasher, &expectation.language);
         hash_key_part(&mut hasher, &expectation.ecosystem);
+        hash_optional_key_part(&mut hasher, expectation.pinned_release.as_deref());
         hasher.update([expectation.reasons.bits()]);
         match &expectation.selection {
             ApproximateStandardLibrarySelection::Pack(pack_id) => {
@@ -2452,10 +2640,13 @@ pub fn catalog_miss_reason(miss: &CatalogMiss) -> String {
             shard_id: shard_id.clone(),
         }
         .to_string(),
+        CatalogMiss::RetryableLoad { source } => {
+            format!("catalog load unavailable; retry: {source}")
+        }
         CatalogMiss::NotFound => "catalog candidate disappeared before verified load".to_owned(),
         CatalogMiss::StaleGeneratedSelector { reason, .. }
         | CatalogMiss::SelectorOriginMismatch { reason, .. } => reason.clone(),
-        CatalogMiss::Quarantined { reason } | CatalogMiss::Incompatible { reason } => {
+        CatalogMiss::Quarantined { reason, .. } | CatalogMiss::Incompatible { reason } => {
             reason.clone()
         }
     }
@@ -2473,6 +2664,7 @@ mod semantic_diagnostic_runtime_tests {
             HostActivationContext, VerifiedFirstPartyReleaseInventory,
         };
         let mut request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: HostActivationContext::library_none(),
             bifrost_version: Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
             evidence: Vec::new(),
@@ -2520,6 +2712,7 @@ mod semantic_diagnostic_runtime_tests {
     #[hardwon("#6233: the activation request key ignored approximate stdlib expectations")]
     fn runtime_request_key_binds_canonical_approximate_expectations() {
         let mut request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: crate::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: Version::parse("0.12.0").unwrap(),
@@ -2529,6 +2722,7 @@ mod semantic_diagnostic_runtime_tests {
         };
         let exact_key = runtime_request_key(&request).unwrap();
         let expectation = ApproximateSemanticModelExpectation {
+            pinned_release: None,
             reasons: crate::analyzer::semantic_model::ApproximationReasons::only(
                 crate::analyzer::semantic_model::ApproximationReason::TargetUnknown,
             ),
@@ -2541,6 +2735,19 @@ mod semantic_diagnostic_runtime_tests {
             .approximate_standard_libraries
             .push(expectation.clone());
         let approximate_key = runtime_request_key(&request).unwrap();
+        // #13869: approximation causes participate in request identity even
+        // when the rest of the selected expectation is identical.
+        for reason in [
+            crate::analyzer::semantic_model::ApproximationReason::StdlibReleaseDiffers,
+            crate::analyzer::semantic_model::ApproximationReason::ToolchainVersionUnknown,
+        ] {
+            request.approximate_standard_libraries[0].reasons =
+                crate::analyzer::semantic_model::ApproximationReasons::only(reason);
+            let reason_key = runtime_request_key(&request).unwrap();
+            assert_ne!(exact_key, reason_key);
+            assert_ne!(approximate_key, reason_key);
+        }
+        request.approximate_standard_libraries[0].reasons = expectation.reasons;
         request.approximate_standard_libraries[0].toolchain = None;
         assert_ne!(approximate_key, runtime_request_key(&request).unwrap());
         request.approximate_standard_libraries[0].toolchain = Some("rust".into());
@@ -2550,11 +2757,23 @@ mod semantic_diagnostic_runtime_tests {
         assert_ne!(approximate_key, runtime_request_key(&request).unwrap());
         request.approximate_standard_libraries[0].reasons = original_reasons;
         assert_ne!(exact_key, approximate_key);
+        // #13869: the pinned release is part of the request identity.
+        let mut pinned_keys = Vec::new();
+        for release in ["1.94.1", "1.99.1"] {
+            request.approximate_standard_libraries[0].pinned_release = Some(release.to_owned());
+            let pinned_key = runtime_request_key(&request).unwrap();
+            assert_ne!(approximate_key, pinned_key);
+            assert!(!pinned_keys.contains(&pinned_key));
+            pinned_keys.push(pinned_key);
+        }
+        request.approximate_standard_libraries[0].pinned_release = None;
+        assert_eq!(approximate_key, runtime_request_key(&request).unwrap());
         request
             .approximate_standard_libraries
             .push(expectation.clone());
         assert_eq!(approximate_key, runtime_request_key(&request).unwrap());
         let other = ApproximateSemanticModelExpectation {
+            pinned_release: None,
             selection: ApproximateStandardLibrarySelection::Pack("test.other-stdlib".to_owned()),
             ..expectation.clone()
         };
@@ -2570,6 +2789,7 @@ mod semantic_diagnostic_runtime_tests {
     #[hardwon("#3815: cached pack activation ignored the supported schema and engine contract")]
     fn runtime_request_key_binds_engine_and_supported_schema_contract() {
         let request = |bifrost_version| SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: crate::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version,
@@ -3240,5 +3460,99 @@ mod raw_input_binding_tests {
             ),
             StrictActivationMismatchReason::GeneratedExtractionInputNotVerified { .. }
         ));
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14481: runtime_request_key must canonically bind exact release selection and distinguish Unscoped from Selected([])"
+    )]
+    #[test]
+    fn runtime_request_key_binds_canonical_release_selection() {
+        let base_request = || SemanticModelActivationRequest {
+            bifrost_version: Version::new(0, 15, 4),
+            evidence: vec![SemanticModelActivationEvidence {
+                ecosystem: "rust".into(),
+                language: "rust".into(),
+                package: None,
+                module: None,
+                toolchain: Some(CatalogCoordinate {
+                    name: "rustc".into(),
+                    version: Some(Version::parse("1.100.0-nightly").unwrap()),
+                }),
+                target: None,
+                configuration: None,
+                production_input_digest: None,
+                verified_raw_artifacts: Vec::new(),
+            }],
+            approximate_standard_libraries: Vec::new(),
+            controls: Vec::new(),
+            limits: SemanticModelRuntimeLimits::default(),
+            host_activation: std::sync::Arc::new(
+                crate::analyzer::semantic_model::HostActivationContext::default(),
+            ),
+            release_selection: SemanticModelReleaseSelection::Unscoped,
+        };
+        let entry_a = SelectedReleasePackEntry {
+            pack_id: "bifrost.rust-stdlib".into(),
+            pack_version: "1.100.0-nightly".into(),
+            manifest_digest: "a".repeat(64),
+            source_kind: PRE_SHIPPED_SOURCE_KIND.into(),
+            source_id: "release:bifrost.rust-stdlib".into(),
+            generated_production_digest: None,
+        };
+        let entry_b = SelectedReleasePackEntry {
+            pack_id: "bifrost.rust-stdlib".into(),
+            pack_version: "1.100.0-nightly".into(),
+            manifest_digest: "b".repeat(64),
+            source_kind: PRE_SHIPPED_SOURCE_KIND.into(),
+            source_id: "release:bifrost.rust-stdlib".into(),
+            generated_production_digest: None,
+        };
+        let entry_b_generated = SelectedReleasePackEntry {
+            pack_id: "bifrost.rust-stdlib".into(),
+            pack_version: "1.100.0-nightly".into(),
+            manifest_digest: "b".repeat(64),
+            source_kind: PRE_SHIPPED_SOURCE_KIND.into(),
+            source_id: "release-generated:bifrost.rust-stdlib".into(),
+            generated_production_digest: Some("c".repeat(64)),
+        };
+
+        let key_unscoped = runtime_request_key(&base_request()).unwrap();
+
+        let mut req_empty = base_request();
+        req_empty.release_selection = SemanticModelReleaseSelection::empty_selected();
+        let key_empty = runtime_request_key(&req_empty).unwrap();
+
+        let mut req_a = base_request();
+        req_a.release_selection = SemanticModelReleaseSelection::selected(vec![entry_a.clone()]);
+        let key_a = runtime_request_key(&req_a).unwrap();
+
+        let mut req_b = base_request();
+        req_b.release_selection = SemanticModelReleaseSelection::selected(vec![entry_b.clone()]);
+        let key_b = runtime_request_key(&req_b).unwrap();
+
+        let mut req_b_gen = base_request();
+        req_b_gen.release_selection =
+            SemanticModelReleaseSelection::selected(vec![entry_b_generated]);
+        let key_b_gen = runtime_request_key(&req_b_gen).unwrap();
+
+        let mut req_ab = base_request();
+        req_ab.release_selection =
+            SemanticModelReleaseSelection::selected(vec![entry_a.clone(), entry_b.clone()]);
+        let key_ab = runtime_request_key(&req_ab).unwrap();
+
+        let mut req_ba_dup = base_request();
+        req_ba_dup.release_selection = SemanticModelReleaseSelection::selected(vec![
+            entry_b.clone(),
+            entry_a.clone(),
+            entry_b,
+        ]);
+        let key_ba_dup = runtime_request_key(&req_ba_dup).unwrap();
+
+        assert_ne!(key_unscoped, key_empty);
+        assert_ne!(key_unscoped, key_a);
+        assert_ne!(key_empty, key_a);
+        assert_ne!(key_a, key_b);
+        assert_ne!(key_b, key_b_gen);
+        assert_eq!(key_ab, key_ba_dup);
     }
 }

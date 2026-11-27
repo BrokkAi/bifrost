@@ -13,7 +13,12 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use crate::analyzer::semantic::source_admission::SourceAdmissionRefusal;
 use crate::hash::{HashMap, HashSet};
 
-use super::{GenerationId, Result, StoreError, WorkspaceId, WorkspaceSnapshotId};
+use super::{AnalyzerStore, GenerationId, Result, StoreError, WorkspaceId, WorkspaceSnapshotId};
+
+pub use brokk_bifrost_store_api::snapshot::{
+    PinnedWorkspaceInputKind, PinnedWorkspaceInputRow, WorkspaceProjectionIncarnation,
+    WorkspaceProjectionIncarnations,
+};
 
 /// Exact input bytes retained independently of source extraction or Cargo parsing.
 #[derive(Clone)]
@@ -339,14 +344,16 @@ impl WorkspaceConfigurationInput {
     }
 
     pub(super) fn retain(&self, tx: &Transaction<'_>) -> Result<()> {
-        tx.execute(
+        let oid = self.content_oid.to_string();
+        let affected_computed = collect_computed_rust_manifest_set_digests_for_blob(tx, &oid)?;
+        let inserted = tx.execute(
             "INSERT OR IGNORE INTO workspace_input_sources(content_oid, source_bytes)
              VALUES(?1, ?2)",
-            params![self.content_oid.to_string(), &self.source_bytes],
+            params![&oid, &self.source_bytes],
         )?;
         let equal: bool = tx.query_row(
             "SELECT source_bytes = ?2 FROM workspace_input_sources WHERE content_oid = ?1",
-            params![self.content_oid.to_string(), &self.source_bytes],
+            params![&oid, &self.source_bytes],
             |row| row.get(0),
         )?;
         if !equal {
@@ -354,6 +361,9 @@ impl WorkspaceConfigurationInput {
                 "retained configuration bytes conflict for {} at {:?}",
                 self.content_oid, self.relative_path,
             )));
+        }
+        if inserted == 1 && !affected_computed.is_empty() {
+            recompute_rust_manifest_set_digests(tx, &affected_computed)?;
         }
         Ok(())
     }
@@ -1027,6 +1037,122 @@ pub(super) fn replace_workspace_input_partitions(
     )
 }
 
+fn workspace_projection_incarnation_on(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+) -> Result<Option<WorkspaceProjectionIncarnation>> {
+    // Active projections retain their first revision across edits. Candidate
+    // rollback and recreation can leave gaps in revision numbering. Teardown
+    // and stale generation reclamation remove the head.
+    let head = conn
+        .prepare_cached(
+            "SELECT head.revision, (
+                SELECT first.incarnation FROM workspace_revision_incarnations AS first
+                WHERE first.workspace_id = head.workspace_id AND first.lang = head.lang
+                  AND first.generation = head.generation
+                ORDER BY first.revision LIMIT 1
+             ) FROM workspace_heads AS head
+             WHERE head.workspace_id = ?1 AND head.lang = ?2 AND head.generation = ?3
+               AND EXISTS(
+                   SELECT 1 FROM workspace_revision_incarnations AS requested
+                   WHERE requested.workspace_id = ?1 AND requested.lang = ?2
+                     AND requested.generation = ?3 AND requested.revision = ?4
+               )",
+        )?
+        .query_row(
+            params![
+                snapshot.workspace_id.as_str(),
+                snapshot.lang,
+                snapshot.generation.0,
+                snapshot.revision,
+            ],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+        )
+        .optional()?;
+    let Some((head_revision, incarnation)) = head else {
+        return Ok(None);
+    };
+    let incarnation = incarnation.expect("a live workspace head has a first-revision incarnation");
+    Ok((snapshot.revision <= head_revision)
+        .then_some(WorkspaceProjectionIncarnation::from_persisted(incarnation)))
+}
+
+fn stale_workspace_projection(
+    snapshot: &WorkspaceSnapshotId,
+    captured: Option<WorkspaceProjectionIncarnation>,
+    current: Option<WorkspaceProjectionIncarnation>,
+) -> StoreError {
+    StoreError::stale_generation(format!(
+        "stale workspace projection at {}:{}:{}:{}: captured incarnation {:?}, current incarnation {:?}",
+        snapshot.workspace_id.as_str(),
+        snapshot.lang,
+        snapshot.generation.0,
+        snapshot.revision,
+        captured.map(WorkspaceProjectionIncarnation::get),
+        current.map(WorkspaceProjectionIncarnation::get),
+    ))
+}
+
+/// Capture before staging and carry the value into the publication transaction.
+pub(super) fn capture_workspace_projection_incarnation(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+) -> Result<WorkspaceProjectionIncarnation> {
+    workspace_projection_incarnation_on(conn, snapshot)?
+        .ok_or_else(|| stale_workspace_projection(snapshot, None, None))
+}
+
+/// Check before writing any rows derived from an earlier staging operation.
+#[doc(hidden)]
+pub fn require_workspace_projection_incarnation(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    captured: WorkspaceProjectionIncarnation,
+) -> Result<()> {
+    let current = workspace_projection_incarnation_on(conn, snapshot)?;
+    if current != Some(captured) {
+        return Err(stale_workspace_projection(
+            snapshot,
+            Some(captured),
+            current,
+        ));
+    }
+    Ok(())
+}
+
+impl AnalyzerStore {
+    /// Capture the live projection before staging rows for a later writer job.
+    #[doc(hidden)]
+    pub fn capture_workspace_projection_incarnation(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+    ) -> Result<WorkspaceProjectionIncarnation> {
+        let conn = self.checkout_read_conn()?;
+        capture_workspace_projection_incarnation(&conn, snapshot)
+    }
+
+    /// Capture all input delta bases in one read transaction before staging.
+    #[doc(hidden)]
+    pub fn capture_workspace_projection_incarnations(
+        &self,
+        snapshots: &super::WorkspaceSnapshots,
+    ) -> Result<WorkspaceProjectionIncarnations> {
+        let mut conn = self.checkout_read_conn()?;
+        let tx = conn.transaction()?;
+        let captured = snapshots
+            .iter()
+            .map(|(lang, snapshot)| {
+                Ok((
+                    lang.clone(),
+                    capture_workspace_projection_incarnation(&tx, snapshot)?,
+                ))
+            })
+            .collect::<Result<_>>()?;
+        tx.commit()?;
+        Ok(captured)
+    }
+}
+
 /// Allocate the revision after `head` and make it the generation's head. This
 /// is the one place a workspace revision is allocated. The caller closes and
 /// opens the file versions that revision carries; a file version still open
@@ -1038,10 +1164,13 @@ pub(super) fn open_workspace_revision(
     generation: GenerationId,
     head: Option<i64>,
 ) -> Result<i64> {
-    let revision = head
-        .unwrap_or(0)
-        .checked_add(1)
-        .expect("workspace revision fits i64");
+    let revision = super::candidate_isolation::allocate_revision_and_record_pending(
+        tx,
+        workspace_id,
+        lang,
+        generation,
+        head,
+    )?;
     tx.execute(
         "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision)
          VALUES(?1, ?2, ?3, ?4)",
@@ -1161,6 +1290,17 @@ pub(super) fn publish_workspace_input_changes(
         }
         _ => {
             let revision = open_workspace_revision(tx, workspace_id, lang, generation, head)?;
+            if lang == "rust" {
+                super::rust_placement_root_routes::revoke_from(
+                    tx,
+                    &WorkspaceSnapshotId {
+                        workspace_id: workspace_id.clone(),
+                        lang: lang.to_owned(),
+                        generation,
+                        revision,
+                    },
+                )?;
+            }
             {
                 let mut close = tx.prepare_cached(
                     "UPDATE workspace_file_versions SET valid_until = ?2
@@ -1253,6 +1393,16 @@ pub(super) fn publish_workspace_input_changes(
         generation,
         revision,
     };
+    if lang == "rust" {
+        maintain_rust_manifest_set_on_publish(
+            tx,
+            &snapshot,
+            head,
+            closed_ids,
+            replacements,
+            &inserted,
+        )?;
+    }
     super::dependency_file_evidence::publish_with_acquired(tx, &snapshot, effective_acquired)?;
     if lang == "rust"
         && previous_acquired_effect
@@ -1267,6 +1417,11 @@ pub(super) fn publish_workspace_input_changes(
         // withdraws the certificate and all FK-cascaded feature projections
         // before rediscovery is admitted.
         let _cascade = super::sealed_families::CascadeDelete::new(tx);
+        tx.prepare_cached(
+            "DELETE FROM rust_package_route_publications
+             WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3",
+        )?
+        .execute(params![workspace_id.as_str(), generation.get(), revision])?;
         tx.execute(
             "DELETE FROM rust_crate_reconciliations WHERE workspace_id=?1 AND generation=?2",
             params![workspace_id.as_str(), generation.get()],
@@ -1309,6 +1464,433 @@ pub(super) fn certify_unchanged_selected_set(
     if selected_set_complete(tx, previous)? || selected_decisions_complete(tx, snapshot)? {
         tx.execute("INSERT OR IGNORE INTO workspace_selected_set_completeness(workspace_id,lang,generation,revision) VALUES(?1,?2,?3,?4)",params![snapshot.workspace_id.as_str(), snapshot.lang, snapshot.generation.get(), snapshot.revision])?;
     }
+    Ok(())
+}
+
+/// Durable Rust manifest-set digest state for a snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::analyzer::store) enum RetainedManifestSet {
+    Recorded([u8; 32]),
+    Unavailable,
+}
+
+fn is_rust_manifest_path(rel_path: &str) -> bool {
+    rel_path == "Cargo.toml"
+        || rel_path
+            .rsplit_once('/')
+            .is_some_and(|(_, tail)| tail.eq_ignore_ascii_case("Cargo.toml"))
+}
+
+/// One-row warm reader for a Rust snapshot's retained manifest-set digest.
+/// Missing or `never_computed` rows return `RetainedManifestSet::Unavailable`,
+/// distinct from an empty manifest set's 32-byte digest (`Recorded`).
+pub(in crate::analyzer::store) fn read_rust_snapshot_manifest_set_digest(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+) -> Result<RetainedManifestSet> {
+    let digest: Option<Vec<u8>> = conn
+        .prepare_cached(
+            "SELECT manifest_set_digest
+             FROM main.rust_snapshot_manifest_set_digests
+             WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2 AND revision = ?3
+               AND state = 'computed'",
+        )?
+        .query_row(
+            params![
+                snapshot.workspace_id.as_str(),
+                snapshot.generation.get(),
+                snapshot.revision,
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match digest {
+        Some(bytes) => {
+            let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+                StoreError::new("rust_snapshot_manifest_set_digests digest must be 32 bytes")
+            })?;
+            Ok(RetainedManifestSet::Recorded(arr))
+        }
+        None => Ok(RetainedManifestSet::Unavailable),
+    }
+}
+
+fn rust_manifest_set_state(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+) -> Result<Option<String>> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT state
+             FROM main.rust_snapshot_manifest_set_digests
+             WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2 AND revision = ?3",
+        )?
+        .query_row(
+            params![
+                snapshot.workspace_id.as_str(),
+                snapshot.generation.get(),
+                snapshot.revision,
+            ],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn compute_rust_manifest_set_digest_from_manifest_versions(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+) -> Result<[u8; 32]> {
+    let mut retained = crate::analyzer::canonical_hash::CanonicalHasher::new(
+        b"rust-summary-retained-manifest-sources:v1",
+    );
+    let mut stmt = conn.prepare_cached(
+        "SELECT mv.rel_path, source.content_oid IS NOT NULL
+         FROM rust_workspace_manifest_versions AS mv
+         LEFT JOIN workspace_input_sources AS source
+           ON source.content_oid = mv.blob_oid
+         WHERE mv.workspace_id = ?1 AND mv.lang = 'rust' AND mv.generation = ?2
+           AND mv.valid_from <= ?3 AND (mv.valid_until IS NULL OR ?3 < mv.valid_until)
+           AND COALESCE(mv.file_present, 1) = 1
+         ORDER BY mv.rel_path",
+    )?;
+    let mut rows = stmt.query(params![
+        snapshot.workspace_id.as_str(),
+        snapshot.generation.get(),
+        snapshot.revision,
+    ])?;
+    while let Some(row) = rows.next()? {
+        retained.field("path", row.get::<_, String>(0)?.as_bytes());
+        retained.field("retained", &[u8::from(row.get::<_, bool>(1)?)]);
+    }
+    Ok(retained.finish())
+}
+
+fn rebuild_rust_manifest_versions(
+    tx: &Transaction<'_>,
+    workspace_id: &WorkspaceId,
+    generation: GenerationId,
+) -> Result<()> {
+    tx.prepare_cached(
+        "DELETE FROM rust_workspace_manifest_versions
+         WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2",
+    )?
+    .execute(params![workspace_id.as_str(), generation.get()])?;
+    tx.prepare_cached(
+        "INSERT INTO rust_workspace_manifest_versions(
+           file_version_id, workspace_id, lang, generation, input_kind, rel_path, blob_oid,
+           valid_from, valid_until, file_present
+         )
+         SELECT file_version_id, workspace_id, lang, generation, input_kind, rel_path, blob_oid,
+                valid_from, valid_until, file_present
+         FROM workspace_file_versions
+         WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2
+           AND (rel_path = 'Cargo.toml' OR rel_path LIKE '%/Cargo.toml')",
+    )?
+    .execute(params![workspace_id.as_str(), generation.get()])?;
+    Ok(())
+}
+
+fn copy_rust_manifest_set_digest_unchanged(
+    tx: &Transaction<'_>,
+    target: &WorkspaceSnapshotId,
+    source: &WorkspaceSnapshotId,
+) -> Result<bool> {
+    let copied = tx
+        .prepare_cached(
+            "INSERT OR IGNORE INTO rust_snapshot_manifest_set_digests(
+               workspace_id, lang, generation, revision, state, manifest_set_digest
+             )
+             SELECT workspace_id, lang, generation, ?4, 'computed', manifest_set_digest
+             FROM rust_snapshot_manifest_set_digests
+             WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2 AND revision = ?3
+               AND state = 'computed'",
+        )?
+        .execute(params![
+            source.workspace_id.as_str(),
+            source.generation.get(),
+            source.revision,
+            target.revision,
+        ])?;
+    Ok(copied == 1)
+}
+
+/// Preserves the durable Rust manifest-set digest across a metadata-only revision
+/// (such as `certify_rust_listing`) in O(1) without bumping `workspace_selection_epochs`.
+pub(super) fn certify_unchanged_rust_manifest_set(
+    tx: &Transaction<'_>,
+    snapshot: &WorkspaceSnapshotId,
+    previous: &WorkspaceSnapshotId,
+) -> Result<()> {
+    if copy_rust_manifest_set_digest_unchanged(tx, snapshot, previous)? {
+        return Ok(());
+    }
+    rebuild_rust_manifest_versions(tx, &snapshot.workspace_id, snapshot.generation)?;
+    let digest = compute_rust_manifest_set_digest_from_manifest_versions(tx, snapshot)?;
+    tx.prepare_cached(
+        "INSERT INTO rust_snapshot_manifest_set_digests(
+           workspace_id, lang, generation, revision, state, manifest_set_digest
+         ) VALUES(?1, 'rust', ?2, ?3, 'computed', ?4)
+         ON CONFLICT(workspace_id, lang, generation, revision)
+         DO UPDATE SET state = 'computed', manifest_set_digest = excluded.manifest_set_digest
+         WHERE state = 'never_computed'",
+    )?
+    .execute(params![
+        snapshot.workspace_id.as_str(),
+        snapshot.generation.get(),
+        snapshot.revision,
+        digest.as_slice(),
+    ])?;
+    Ok(())
+}
+
+/// Idempotent writer-side head-revision seed for upgraded or invalidated stores.
+/// Bounded to the given head revision; uses CAS on state and explicitly bumps
+/// `workspace_selection_epochs` when seeding a pre-existing revision that had no row.
+pub(in crate::analyzer::store) fn seed_rust_head_manifest_set_digest(
+    tx: &Transaction<'_>,
+    snapshot: &WorkspaceSnapshotId,
+) -> Result<[u8; 32]> {
+    if let RetainedManifestSet::Recorded(digest) =
+        read_rust_snapshot_manifest_set_digest(tx, snapshot)?
+    {
+        return Ok(digest);
+    }
+    let prior_state = rust_manifest_set_state(tx, snapshot)?;
+    rebuild_rust_manifest_versions(tx, &snapshot.workspace_id, snapshot.generation)?;
+    let digest = compute_rust_manifest_set_digest_from_manifest_versions(tx, snapshot)?;
+    let changed = tx
+        .prepare_cached(
+            "INSERT INTO rust_snapshot_manifest_set_digests(
+               workspace_id, lang, generation, revision, state, manifest_set_digest
+             ) VALUES(?1, 'rust', ?2, ?3, 'computed', ?4)
+             ON CONFLICT(workspace_id, lang, generation, revision)
+             DO UPDATE SET state = 'computed', manifest_set_digest = excluded.manifest_set_digest
+             WHERE state = 'never_computed'",
+        )?
+        .execute(params![
+            snapshot.workspace_id.as_str(),
+            snapshot.generation.get(),
+            snapshot.revision,
+            digest.as_slice(),
+        ])?;
+    if prior_state.is_none() && changed > 0 {
+        tx.prepare_cached(
+            "INSERT INTO workspace_selection_epochs(workspace_id, lang, generation, revision, epoch)
+             VALUES(?1, 'rust', ?2, ?3, 1)
+             ON CONFLICT(workspace_id, lang, generation, revision)
+             DO UPDATE SET epoch = workspace_selection_epochs.epoch + 1",
+        )?
+        .execute(params![
+            snapshot.workspace_id.as_str(),
+            snapshot.generation.get(),
+            snapshot.revision,
+        ])?;
+    }
+    Ok(digest)
+}
+
+fn collect_computed_rust_manifest_set_digests_for_blob(
+    tx: &Transaction<'_>,
+    content_oid: &str,
+) -> Result<Vec<(String, i64, i64)>> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT DISTINCT d.workspace_id, d.generation, d.revision
+         FROM rust_workspace_manifest_versions AS mv
+         JOIN rust_snapshot_manifest_set_digests AS d
+           ON d.workspace_id = mv.workspace_id
+          AND d.lang = 'rust'
+          AND d.generation = mv.generation
+          AND d.revision >= mv.valid_from
+          AND (mv.valid_until IS NULL OR d.revision < mv.valid_until)
+         WHERE mv.blob_oid = ?1
+           AND COALESCE(mv.file_present, 1) = 1
+           AND d.state = 'computed'",
+    )?;
+    let rows = stmt
+        .query_map(params![content_oid], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn recompute_rust_manifest_set_digests(
+    tx: &Transaction<'_>,
+    affected: &[(String, i64, i64)],
+) -> Result<()> {
+    let mut update = tx.prepare_cached(
+        "UPDATE rust_snapshot_manifest_set_digests
+         SET state = 'computed', manifest_set_digest = ?4
+         WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2 AND revision = ?3
+           AND state = 'never_computed'",
+    )?;
+    for (workspace_id, generation, revision) in affected {
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId(workspace_id.clone()),
+            lang: "rust".to_owned(),
+            generation: GenerationId(*generation),
+            revision: *revision,
+        };
+        let digest = compute_rust_manifest_set_digest_from_manifest_versions(tx, &snapshot)?;
+        update.execute(params![
+            snapshot.workspace_id.as_str(),
+            snapshot.generation.get(),
+            snapshot.revision,
+            digest.as_slice(),
+        ])?;
+    }
+    Ok(())
+}
+
+fn maintain_rust_manifest_set_on_publish(
+    tx: &Transaction<'_>,
+    snapshot: &WorkspaceSnapshotId,
+    head: Option<i64>,
+    closed_ids: &[i64],
+    replacements: &[(WorkspaceInputKind, &WorkspaceInputRow<'_>)],
+    inserted: &HashMap<(WorkspaceInputKind, String), i64>,
+) -> Result<()> {
+    if head == Some(snapshot.revision) {
+        match rust_manifest_set_state(tx, snapshot)?.as_deref() {
+            Some("computed") => return Ok(()),
+            Some("never_computed") => {
+                rebuild_rust_manifest_versions(tx, &snapshot.workspace_id, snapshot.generation)?;
+                let digest = compute_rust_manifest_set_digest_from_manifest_versions(tx, snapshot)?;
+                tx.prepare_cached(
+                    "UPDATE rust_snapshot_manifest_set_digests
+                     SET state = 'computed', manifest_set_digest = ?4
+                     WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2 AND revision = ?3
+                       AND state = 'never_computed'",
+                )?
+                .execute(params![
+                    snapshot.workspace_id.as_str(),
+                    snapshot.generation.get(),
+                    snapshot.revision,
+                    digest.as_slice(),
+                ])?;
+                return Ok(());
+            }
+            _ => {
+                seed_rust_head_manifest_set_digest(tx, snapshot)?;
+                return Ok(());
+            }
+        }
+    }
+
+    let mut any_closed_manifest = false;
+    if !closed_ids.is_empty() {
+        let mut check = tx.prepare_cached(
+            "SELECT 1 FROM workspace_file_versions
+             WHERE file_version_id = ?1
+               AND (rel_path = 'Cargo.toml' OR rel_path LIKE '%/Cargo.toml')",
+        )?;
+        for &id in closed_ids {
+            if check
+                .query_row(params![id], |_| Ok(()))
+                .optional()?
+                .is_some()
+            {
+                any_closed_manifest = true;
+                break;
+            }
+        }
+    }
+    let any_replacement_manifest = replacements
+        .iter()
+        .any(|(_, row)| is_rust_manifest_path(row.relative_path));
+
+    if !any_closed_manifest && !any_replacement_manifest {
+        if let Some(prev_rev) = head {
+            let prev = WorkspaceSnapshotId {
+                revision: prev_rev,
+                ..snapshot.clone()
+            };
+            if copy_rust_manifest_set_digest_unchanged(tx, snapshot, &prev)? {
+                return Ok(());
+            }
+            rebuild_rust_manifest_versions(tx, &snapshot.workspace_id, snapshot.generation)?;
+        }
+        let digest = compute_rust_manifest_set_digest_from_manifest_versions(tx, snapshot)?;
+        tx.prepare_cached(
+            "INSERT INTO rust_snapshot_manifest_set_digests(
+               workspace_id, lang, generation, revision, state, manifest_set_digest
+             ) VALUES(?1, 'rust', ?2, ?3, 'computed', ?4)
+             ON CONFLICT(workspace_id, lang, generation, revision)
+             DO UPDATE SET state = 'computed', manifest_set_digest = excluded.manifest_set_digest",
+        )?
+        .execute(params![
+            snapshot.workspace_id.as_str(),
+            snapshot.generation.get(),
+            snapshot.revision,
+            digest.as_slice(),
+        ])?;
+        return Ok(());
+    }
+
+    let prev_computed = match head {
+        Some(prev_rev) => {
+            let prev = WorkspaceSnapshotId {
+                revision: prev_rev,
+                ..snapshot.clone()
+            };
+            rust_manifest_set_state(tx, &prev)?.as_deref() == Some("computed")
+        }
+        None => true,
+    };
+
+    if !prev_computed {
+        rebuild_rust_manifest_versions(tx, &snapshot.workspace_id, snapshot.generation)?;
+    } else {
+        if any_closed_manifest {
+            let mut close = tx.prepare_cached(
+                "UPDATE rust_workspace_manifest_versions
+                 SET valid_until = ?2
+                 WHERE file_version_id = ?1 AND valid_until IS NULL",
+            )?;
+            for &id in closed_ids {
+                close.execute(params![id, snapshot.revision])?;
+            }
+        }
+        if any_replacement_manifest {
+            let mut insert_mv = tx.prepare_cached(
+                "INSERT INTO rust_workspace_manifest_versions(
+                   file_version_id, workspace_id, lang, generation, input_kind, rel_path,
+                   blob_oid, valid_from, file_present
+                 ) VALUES(?1, ?2, 'rust', ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for (kind, row) in replacements {
+                if !is_rust_manifest_path(row.relative_path) {
+                    continue;
+                }
+                let file_version_id = inserted[&(*kind, row.relative_path.to_owned())];
+                insert_mv.execute(params![
+                    file_version_id,
+                    snapshot.workspace_id.as_str(),
+                    snapshot.generation.get(),
+                    kind.label(),
+                    row.relative_path,
+                    row.content_oid.to_string(),
+                    snapshot.revision,
+                    row.file_present,
+                ])?;
+            }
+        }
+    }
+
+    let digest = compute_rust_manifest_set_digest_from_manifest_versions(tx, snapshot)?;
+    tx.prepare_cached(
+        "INSERT INTO rust_snapshot_manifest_set_digests(
+           workspace_id, lang, generation, revision, state, manifest_set_digest
+         ) VALUES(?1, 'rust', ?2, ?3, 'computed', ?4)
+         ON CONFLICT(workspace_id, lang, generation, revision)
+         DO UPDATE SET state = 'computed', manifest_set_digest = excluded.manifest_set_digest",
+    )?
+    .execute(params![
+        snapshot.workspace_id.as_str(),
+        snapshot.generation.get(),
+        snapshot.revision,
+        digest.as_slice(),
+    ])?;
     Ok(())
 }
 
@@ -1550,6 +2132,9 @@ mod tests {
             store
                 .publish_rust_source_listing(
                     &snapshot,
+                    store
+                        .capture_workspace_projection_incarnation(&snapshot)
+                        .unwrap(),
                     super::super::RustListingInput::new(version, failures.clone()),
                     Default::default()
                 )
@@ -1560,6 +2145,9 @@ mod tests {
         let moved = store
             .publish_rust_source_listing(
                 &snapshot,
+                store
+                    .capture_workspace_projection_incarnation(&snapshot)
+                    .unwrap(),
                 super::super::RustListingInput::new(version, Vec::new()),
                 Default::default(),
             )
@@ -1664,12 +2252,26 @@ mod tests {
         // The same tree and digest stay at their revision; a different digest
         // or a different tree opens a new one and the old record stays readable.
         let same = store
-            .publish_rust_source_listing(&snapshot, input(first.clone()), Default::default())
+            .publish_rust_source_listing(
+                &snapshot,
+                store
+                    .capture_workspace_projection_incarnation(&snapshot)
+                    .unwrap(),
+                input(first.clone()),
+                Default::default(),
+            )
             .unwrap();
         assert_eq!(same, snapshot);
         let other_digest = record(1, &["Cargo.toml", "src/lib.rs", "src/ops.rs"]);
         let moved = store
-            .publish_rust_source_listing(&snapshot, input(other_digest.clone()), Default::default())
+            .publish_rust_source_listing(
+                &snapshot,
+                store
+                    .capture_workspace_projection_incarnation(&snapshot)
+                    .unwrap(),
+                input(other_digest.clone()),
+                Default::default(),
+            )
             .unwrap();
         assert_eq!(moved.revision, snapshot.revision + 1);
         assert_eq!(
@@ -1686,7 +2288,14 @@ mod tests {
         );
         let other_tree = record(2, &["Cargo.toml", "src/lib.rs"]);
         let retreed = store
-            .publish_rust_source_listing(&moved, input(other_tree), Default::default())
+            .publish_rust_source_listing(
+                &moved,
+                store
+                    .capture_workspace_projection_incarnation(&moved)
+                    .unwrap(),
+                input(other_tree),
+                Default::default(),
+            )
             .unwrap();
         assert_eq!(retreed.revision, moved.revision + 1);
         assert!(
@@ -1703,7 +2312,14 @@ mod tests {
             &["src/old.rs"],
         );
         let with_overlay = store
-            .publish_rust_source_listing(&retreed, input(worktree.clone()), Default::default())
+            .publish_rust_source_listing(
+                &retreed,
+                store
+                    .capture_workspace_projection_incarnation(&retreed)
+                    .unwrap(),
+                input(worktree.clone()),
+                Default::default(),
+            )
             .unwrap();
         assert_eq!(
             store
@@ -1800,6 +2416,9 @@ mod tests {
         let certified = store
             .publish_rust_source_listing(
                 &observable,
+                store
+                    .capture_workspace_projection_incarnation(&observable)
+                    .unwrap(),
                 super::super::RustListingInput::new(version, Vec::new()),
                 Default::default(),
             )
@@ -2091,5 +2710,1982 @@ mod selected_set_certificate_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod rust_manifest_set_tests {
+    use super::*;
+    use crate::analyzer::store::{
+        AnalyzerStore, GenerationId, RustListingInput, WorkspaceFileRow, WorkspaceId,
+        WorkspaceSnapshotId,
+    };
+
+    fn legacy_manifest_set_digest(conn: &Connection, snapshot: &WorkspaceSnapshotId) -> [u8; 32] {
+        let mut retained = crate::analyzer::canonical_hash::CanonicalHasher::new(
+            b"rust-summary-retained-manifest-sources:v1",
+        );
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT files.rel_path, source.content_oid IS NOT NULL
+                 FROM workspace_file_versions AS files
+                 LEFT JOIN workspace_input_sources AS source
+                   ON source.content_oid = files.blob_oid
+                 WHERE files.workspace_id = ?1 AND files.lang = 'rust' AND files.generation = ?2
+                   AND files.valid_from <= ?3 AND (files.valid_until IS NULL OR ?3 < files.valid_until)
+                   AND COALESCE(files.file_present, 1) = 1
+                   AND (files.rel_path = 'Cargo.toml' OR files.rel_path LIKE '%/Cargo.toml')
+                 ORDER BY files.rel_path",
+            )
+            .unwrap();
+        let mut rows = stmt
+            .query(params![
+                snapshot.workspace_id.as_str(),
+                snapshot.generation.get(),
+                snapshot.revision,
+            ])
+            .unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            retained.field("path", row.get::<_, String>(0).unwrap().as_bytes());
+            retained.field("retained", &[u8::from(row.get::<_, bool>(1).unwrap())]);
+        }
+        retained.finish()
+    }
+
+    fn selection_epoch(conn: &Connection, snapshot: &WorkspaceSnapshotId) -> i64 {
+        conn.query_row(
+            "SELECT COALESCE(
+               (SELECT epoch FROM workspace_selection_epochs
+                WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2 AND revision = ?3),
+               0
+             )",
+            params![
+                snapshot.workspace_id.as_str(),
+                snapshot.generation.get(),
+                snapshot.revision,
+            ],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn ws_id(seed: &str) -> WorkspaceId {
+        WorkspaceId(format!(
+            "{:064x}",
+            Oid::hash_object(git2::ObjectType::Blob, seed.as_bytes())
+                .unwrap()
+                .as_bytes()
+                .iter()
+                .fold(0u128, |acc, &b| acc
+                    .wrapping_mul(257)
+                    .wrapping_add(b as u128))
+        ))
+    }
+
+    fn blob(content: &[u8]) -> Oid {
+        Oid::hash_object(git2::ObjectType::Blob, content).unwrap()
+    }
+
+    fn cfg_input(rel_path: &str, bytes: &[u8]) -> WorkspaceConfigurationInput {
+        WorkspaceConfigurationInput::new(rel_path.to_owned(), bytes.to_vec().into_boxed_slice())
+    }
+
+    fn sync_rust(
+        store: &AnalyzerStore,
+        workspace: &WorkspaceId,
+        files: &[WorkspaceFileRow],
+        configuration: &[WorkspaceConfigurationInput],
+    ) -> WorkspaceSnapshotId {
+        store
+            .sync_workspace_inputs_for_workspace(
+                workspace,
+                "rust",
+                GenerationId::BOOTSTRAP,
+                files,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                configuration,
+                &[],
+                &[],
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn rust_manifest_set_digest_parity_and_empty_vs_unavailable() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = ws_id("parity-and-empty");
+
+        // 1. Empty manifest set: computed 32-byte digest, distinct from Unavailable.
+        let src = WorkspaceFileRow {
+            rel_path: "src/lib.rs".to_owned(),
+            blob_oid: blob(b"pub fn a() {}"),
+            decision: None,
+        };
+        let empty_snap = sync_rust(&store, &workspace, std::slice::from_ref(&src), &[]);
+        let (empty_recorded, empty_legacy) = store.execute_selection_publication({
+            let snap = empty_snap.clone();
+            move |conn| {
+                let rec = read_rust_snapshot_manifest_set_digest(conn, &snap).unwrap();
+                let leg = legacy_manifest_set_digest(conn, &snap);
+                (rec, leg)
+            }
+        });
+        assert_eq!(empty_recorded, RetainedManifestSet::Recorded(empty_legacy));
+
+        // Non-existent revision -> Unavailable (distinct from empty Recorded).
+        let missing_snap = WorkspaceSnapshotId {
+            revision: empty_snap.revision + 99,
+            ..empty_snap.clone()
+        };
+        let missing_state = store.execute_selection_publication(move |conn| {
+            read_rust_snapshot_manifest_set_digest(conn, &missing_snap).unwrap()
+        });
+        assert_eq!(missing_state, RetainedManifestSet::Unavailable);
+
+        // 2. Non-empty with mixed retained + unretained manifests.
+        let root_toml = cfg_input("Cargo.toml", b"[workspace]\nmembers = [\"a\"]\n");
+        let unretained_manifest_row = WorkspaceFileRow {
+            rel_path: "a/Cargo.toml".to_owned(),
+            blob_oid: blob(b"[package]\nname = \"a\"\n"),
+            decision: None,
+        };
+        let mixed_snap = sync_rust(
+            &store,
+            &workspace,
+            &[src, unretained_manifest_row],
+            &[root_toml],
+        );
+        let (mixed_recorded, mixed_legacy) = store.execute_selection_publication({
+            let snap = mixed_snap.clone();
+            move |conn| {
+                let rec = read_rust_snapshot_manifest_set_digest(conn, &snap).unwrap();
+                let leg = legacy_manifest_set_digest(conn, &snap);
+                (rec, leg)
+            }
+        });
+        assert_eq!(mixed_recorded, RetainedManifestSet::Recorded(mixed_legacy));
+        assert_ne!(mixed_recorded, empty_recorded);
+    }
+
+    #[test]
+    fn rust_manifest_set_no_change_copy_and_certify_listing_do_not_bump_epoch() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = ws_id("no-change-copy");
+        let root_toml = cfg_input("Cargo.toml", b"[package]\nname = \"demo\"\n");
+        let src1 = WorkspaceFileRow {
+            rel_path: "src/lib.rs".to_owned(),
+            blob_oid: blob(b"pub fn v1() {}"),
+            decision: None,
+        };
+        let snap1 = sync_rust(
+            &store,
+            &workspace,
+            &[src1],
+            std::slice::from_ref(&root_toml),
+        );
+
+        // Publish a .rs-only edit -> O(1) copy, digest identical, epoch = 0.
+        let src2 = WorkspaceFileRow {
+            rel_path: "src/lib.rs".to_owned(),
+            blob_oid: blob(b"pub fn v2() {}"),
+            decision: None,
+        };
+        let snap2 = sync_rust(&store, &workspace, &[src2], &[root_toml]);
+        assert!(snap2.revision > snap1.revision);
+
+        store.execute_selection_publication({
+            let s1 = snap1.clone();
+            let s2 = snap2.clone();
+            move |conn| {
+                assert_eq!(
+                    read_rust_snapshot_manifest_set_digest(conn, &s1).unwrap(),
+                    read_rust_snapshot_manifest_set_digest(conn, &s2).unwrap()
+                );
+                assert_eq!(selection_epoch(conn, &s1), 0);
+                assert_eq!(selection_epoch(conn, &s2), 0);
+            }
+        });
+
+        // certify_rust_listing opens a metadata-only revision -> preserves computed, epoch = 0.
+        let snap3 = store.execute_selection_publication({
+            let s2 = snap2.clone();
+            move |conn| {
+                let tx = conn.unchecked_transaction().unwrap();
+                let listing = RustListingInput::new([0u8; 32], Vec::new());
+                let acquired = super::super::rust_acquired_cargo_config::selected(
+                    &tx,
+                    &s2,
+                    &super::super::dependency_file_evidence::NonQueryEvidenceReadRecorder,
+                )
+                .unwrap()
+                .unwrap();
+                let opened =
+                    super::super::certify_rust_listing(&tx, &s2, &listing, &acquired).unwrap();
+                tx.commit().unwrap();
+                opened
+            }
+        });
+        assert!(snap3.revision > snap2.revision);
+        store.execute_selection_publication({
+            let s2 = snap2.clone();
+            let s3 = snap3.clone();
+            move |conn| {
+                assert_eq!(
+                    read_rust_snapshot_manifest_set_digest(conn, &s2).unwrap(),
+                    read_rust_snapshot_manifest_set_digest(conn, &s3).unwrap()
+                );
+                assert_eq!(selection_epoch(conn, &s3), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn rust_manifest_set_same_revision_retain_toggle_bumps_epoch() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = ws_id("retain-toggle");
+        let manifest_bytes = b"[package]\nname = \"toggle\"\n";
+        let manifest_row = WorkspaceFileRow {
+            rel_path: "Cargo.toml".to_owned(),
+            blob_oid: blob(manifest_bytes),
+            decision: None,
+        };
+        let snap = sync_rust(&store, &workspace, &[manifest_row], &[]);
+
+        let (before_digest, before_epoch) = store.execute_selection_publication({
+            let s = snap.clone();
+            move |conn| {
+                (
+                    read_rust_snapshot_manifest_set_digest(conn, &s).unwrap(),
+                    selection_epoch(conn, &s),
+                )
+            }
+        });
+
+        // Retain the exact same blob_oid without opening a new revision.
+        store.execute_selection_publication(move |conn| {
+            let tx = conn.unchecked_transaction().unwrap();
+            cfg_input("Cargo.toml", manifest_bytes).retain(&tx).unwrap();
+            tx.commit().unwrap();
+        });
+
+        let (after_digest, after_legacy, after_epoch) = store.execute_selection_publication({
+            let s = snap.clone();
+            move |conn| {
+                (
+                    read_rust_snapshot_manifest_set_digest(conn, &s).unwrap(),
+                    legacy_manifest_set_digest(conn, &s),
+                    selection_epoch(conn, &s),
+                )
+            }
+        });
+        assert_eq!(after_digest, RetainedManifestSet::Recorded(after_legacy));
+        assert_ne!(after_digest, before_digest);
+        assert!(after_epoch > before_epoch);
+    }
+
+    #[test]
+    fn rust_manifest_set_triggers_fail_closed_and_ignore_definition_inventory_state() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = ws_id("fail-closed-triggers");
+        let root_toml = cfg_input("Cargo.toml", b"[package]\nname = \"trig\"\n");
+        let snap = sync_rust(&store, &workspace, &[], std::slice::from_ref(&root_toml));
+
+        // 1. definition_inventory_state-only update MUST NOT invalidate or bump epoch.
+        store.execute_selection_publication({
+            let s = snap.clone();
+            move |conn| {
+                let col = "definition_inventory_state";
+                conn.execute(
+                    &format!(
+                        "UPDATE workspace_file_versions
+                         SET {col} = 'known'
+                         WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2"
+                    ),
+                    params![s.workspace_id.as_str(), s.generation.get()],
+                )
+                .unwrap();
+                assert!(matches!(
+                    read_rust_snapshot_manifest_set_digest(conn, &s).unwrap(),
+                    RetainedManifestSet::Recorded(_)
+                ));
+                assert_eq!(selection_epoch(conn, &s), 0);
+            }
+        });
+
+        // 2. Direct SQL mutation of workspace_input_sources -> never_computed (Unavailable) + epoch bump.
+        store.execute_selection_publication({
+            let s = snap.clone();
+            let oid = root_toml.content_oid().to_string();
+            move |conn| {
+                conn.execute(
+                    "DELETE FROM workspace_input_sources WHERE content_oid = ?1",
+                    params![oid],
+                )
+                .unwrap();
+                assert_eq!(
+                    read_rust_snapshot_manifest_set_digest(conn, &s).unwrap(),
+                    RetainedManifestSet::Unavailable
+                );
+                assert!(selection_epoch(conn, &s) > 0);
+            }
+        });
+
+        // 3. Writer seed recovers cleanly and matches legacy digest; repeated seed is idempotent.
+        store.execute_selection_publication({
+            let s = snap.clone();
+            move |conn| {
+                let tx = conn.unchecked_transaction().unwrap();
+                let d1 = seed_rust_head_manifest_set_digest(&tx, &s).unwrap();
+                let d2 = seed_rust_head_manifest_set_digest(&tx, &s).unwrap();
+                tx.commit().unwrap();
+                assert_eq!(d1, d2);
+                assert_eq!(
+                    read_rust_snapshot_manifest_set_digest(conn, &s).unwrap(),
+                    RetainedManifestSet::Recorded(legacy_manifest_set_digest(conn, &s))
+                );
+            }
+        });
+
+        // 4. Seeding a pre-existing revision with no row explicitly bumps workspace_selection_epochs.
+        store.execute_selection_publication({
+            let s = snap.clone();
+            move |conn| {
+                conn.execute(
+                    "DELETE FROM rust_snapshot_manifest_set_digests
+                     WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2 AND revision = ?3",
+                    params![s.workspace_id.as_str(), s.generation.get(), s.revision],
+                )
+                .unwrap();
+                let epoch_before = selection_epoch(conn, &s);
+                let tx = conn.unchecked_transaction().unwrap();
+                seed_rust_head_manifest_set_digest(&tx, &s).unwrap();
+                tx.commit().unwrap();
+                assert!(selection_epoch(conn, &s) > epoch_before);
+            }
+        });
+    }
+
+    #[test]
+    fn rust_manifest_set_gc_cascade_and_fk_index_plan() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = ws_id("gc-cascade");
+        let root_toml = cfg_input("Cargo.toml", b"[package]\nname = \"gc\"\n");
+        let oid = root_toml.content_oid().to_string();
+        let snap = sync_rust(&store, &workspace, &[], &[root_toml]);
+
+        store.execute_selection_publication(move |conn| {
+            let plan: Vec<String> = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN
+                     SELECT 1 FROM rust_workspace_manifest_versions
+                     WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2 AND valid_from = ?3",
+                )
+                .unwrap()
+                .query_map(
+                    params![snap.workspace_id.as_str(), snap.generation.get(), snap.revision],
+                    |row| row.get(3),
+                )
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("idx_rust_workspace_manifest_versions_fk")),
+                "expected FK-leading index in plan: {plan:?}"
+            );
+
+            // Pin EXPLAIN QUERY PLAN of the wis_insert UPDATE across both planner statistics states:
+            // must seek idx_rust_workspace_manifest_versions_blob and never SCAN rust_snapshot_manifest_set_digests.
+            for with_stats in [false, true] {
+                if with_stats {
+                    conn.execute_batch("ANALYZE;").unwrap();
+                }
+                let wis_plan: Vec<String> = conn
+                    .prepare(
+                        "EXPLAIN QUERY PLAN
+                         UPDATE rust_snapshot_manifest_set_digests
+                         SET state = 'never_computed', manifest_set_digest = NULL
+                         WHERE (workspace_id, lang, generation, revision) IN (
+                           SELECT d.workspace_id, d.lang, d.generation, d.revision
+                           FROM rust_workspace_manifest_versions AS mv INDEXED BY idx_rust_workspace_manifest_versions_blob
+                           JOIN rust_snapshot_manifest_set_digests AS d
+                             ON d.workspace_id = mv.workspace_id
+                            AND d.lang = 'rust'
+                            AND d.generation = mv.generation
+                            AND d.revision >= mv.valid_from
+                            AND (mv.valid_until IS NULL OR d.revision < mv.valid_until)
+                           WHERE mv.blob_oid = ?1
+                             AND COALESCE(mv.file_present, 1) = 1
+                             AND d.state <> 'never_computed'
+                         )",
+                    )
+                    .unwrap()
+                    .query_map(params![oid], |row| row.get(3))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect();
+                assert!(
+                    wis_plan
+                        .iter()
+                        .any(|line| line.contains("idx_rust_workspace_manifest_versions_blob")),
+                    "with_stats={with_stats}: expected blob index in wis plan: {wis_plan:?}"
+                );
+                assert!(
+                    !wis_plan
+                        .iter()
+                        .any(|line| line.contains("SCAN rust_snapshot_manifest_set_digests")),
+                    "with_stats={with_stats}: must not SCAN rust_snapshot_manifest_set_digests: {wis_plan:?}"
+                );
+            }
+
+            // (a) Direct DELETE of rust_snapshot_manifest_set_digests while workspace_revisions
+            //     still exists MUST bump workspace_selection_epochs.
+            let epoch_before = selection_epoch(conn, &snap);
+            conn.execute(
+                "DELETE FROM rust_snapshot_manifest_set_digests
+                 WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2 AND revision = ?3",
+                params![snap.workspace_id.as_str(), snap.generation.get(), snap.revision],
+            )
+            .unwrap();
+            assert!(
+                selection_epoch(conn, &snap) > epoch_before,
+                "direct delete while revision exists must bump workspace_selection_epochs"
+            );
+
+            // Re-seed and clear workspace_selection_epochs for the revision, then cascade-delete
+            // workspace_revisions: must NOT recreate an orphan workspace_selection_epochs row.
+            {
+                let tx = conn.unchecked_transaction().unwrap();
+                seed_rust_head_manifest_set_digest(&tx, &snap).unwrap();
+                tx.commit().unwrap();
+            }
+            conn.execute(
+                "DELETE FROM workspace_selection_epochs
+                 WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2 AND revision = ?3",
+                params![snap.workspace_id.as_str(), snap.generation.get(), snap.revision],
+            )
+            .unwrap();
+            conn.execute(
+                "DELETE FROM workspace_heads
+                 WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2",
+                params![snap.workspace_id.as_str(), snap.generation.get()],
+            )
+            .unwrap();
+            {
+                let _cascade = super::super::sealed_families::CascadeDelete::new(conn);
+                conn.execute(
+                    "DELETE FROM workspace_revisions
+                     WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2 AND revision = ?3",
+                    params![snap.workspace_id.as_str(), snap.generation.get(), snap.revision],
+                )
+                .unwrap();
+            }
+            let mv_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM rust_workspace_manifest_versions WHERE workspace_id = ?1",
+                    params![snap.workspace_id.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let digest_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM rust_snapshot_manifest_set_digests WHERE workspace_id = ?1",
+                    params![snap.workspace_id.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let epoch_rows: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM workspace_selection_epochs
+                     WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2 AND revision = ?3",
+                    params![snap.workspace_id.as_str(), snap.generation.get(), snap.revision],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(mv_count, 0);
+            assert_eq!(digest_count, 0);
+            assert_eq!(
+                epoch_rows, 0,
+                "cascade delete of workspace_revisions must not recreate orphan workspace_selection_epochs row"
+            );
+        });
+    }
+
+    #[test]
+    fn rust_manifest_set_retain_does_not_promote_already_never_computed_row() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = ws_id("retain-no-promote");
+        let manifest_bytes = b"[package]\nname = \"stale-mirror\"\n";
+        let manifest_row = WorkspaceFileRow {
+            rel_path: "Cargo.toml".to_owned(),
+            blob_oid: blob(manifest_bytes),
+            decision: None,
+        };
+        let snap = sync_rust(&store, &workspace, &[manifest_row], &[]);
+
+        // Direct SQL edit on workspace_file_versions (simulating an old binary) marks
+        // the digest `never_computed` while leaving `rust_workspace_manifest_versions` stale.
+        let extra_oid = blob(b"[package]\nname = \"added-by-old-binary\"\n").to_string();
+        store.execute_selection_publication({
+            let s = snap.clone();
+            move |conn| {
+                conn.execute(
+                    "INSERT INTO workspace_file_versions(
+                       workspace_id, lang, generation, input_kind, rel_path, blob_oid,
+                       valid_from, file_present
+                     ) VALUES(?1, 'rust', ?2, 'configuration', 'sub/Cargo.toml', ?3, ?4, 1)",
+                    params![
+                        s.workspace_id.as_str(),
+                        s.generation.get(),
+                        extra_oid,
+                        s.revision
+                    ],
+                )
+                .unwrap();
+                assert_eq!(
+                    read_rust_snapshot_manifest_set_digest(conn, &s).unwrap(),
+                    RetainedManifestSet::Unavailable
+                );
+
+                // Retaining a blob already in the stale mirror must NOT promote the
+                // already-`never_computed` digest back to `computed`.
+                let tx = conn.unchecked_transaction().unwrap();
+                cfg_input("Cargo.toml", manifest_bytes).retain(&tx).unwrap();
+                tx.commit().unwrap();
+                assert_eq!(
+                    read_rust_snapshot_manifest_set_digest(conn, &s).unwrap(),
+                    RetainedManifestSet::Unavailable
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn rust_manifest_set_case_insensitive_nested_cargo_toml_matches_legacy() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = ws_id("nested-lowercase-cargo");
+        let nested_lowercase = WorkspaceFileRow {
+            rel_path: "nested/cargo.toml".to_owned(),
+            blob_oid: blob(b"[package]\nname = \"nested\"\n"),
+            decision: None,
+        };
+        let snap = sync_rust(&store, &workspace, &[nested_lowercase], &[]);
+        store.execute_selection_publication(move |conn| {
+            let recorded = read_rust_snapshot_manifest_set_digest(conn, &snap).unwrap();
+            let legacy = legacy_manifest_set_digest(conn, &snap);
+            assert_eq!(recorded, RetainedManifestSet::Recorded(legacy));
+        });
+    }
+}
+
+#[cfg(test)]
+pub(super) mod projection_incarnation_tests {
+    use super::*;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(in crate::analyzer::store) enum PublicationBoundary {
+        Detached,
+        Routes,
+        SummaryStaged,
+        SummaryInputs,
+    }
+
+    type PublicationHook = Option<(PublicationBoundary, Box<dyn FnOnce()>)>;
+    thread_local! {
+        static BEFORE_PUBLICATION: std::cell::RefCell<PublicationHook> = const {
+            std::cell::RefCell::new(None)
+        };
+        static FAIL_ROUTE_PUBLICATION: std::cell::Cell<bool> = const {
+            std::cell::Cell::new(false)
+        };
+    }
+
+    pub(in crate::analyzer::store) fn check_route_publication_failure() -> Result<()> {
+        if FAIL_ROUTE_PUBLICATION.with(|pending| pending.replace(false)) {
+            return Err(StoreError::new(
+                "injected failure before final Rust route publication",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(in crate::analyzer::store) fn before_crate_publication(boundary: PublicationBoundary) {
+        let hook = BEFORE_PUBLICATION.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot
+                .as_ref()
+                .is_some_and(|(expected, _)| *expected == boundary)
+            {
+                slot.take().map(|(_, hook)| hook)
+            } else {
+                None
+            }
+        });
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    // Reproduce the ABA of a legacy revision allocator, without resetting
+    // the store-wide incarnation sequence.
+    pub(in crate::analyzer::store) fn delete_projection_for_aba(
+        store: &AnalyzerStore,
+        workspace_id: &WorkspaceId,
+    ) -> usize {
+        let removed = store.delete_workspace_projection(workspace_id).unwrap();
+        let workspace_id = workspace_id.clone();
+        store
+            .conn
+            .execute_fixture(move |conn| {
+                conn.execute(
+                    "DELETE FROM workspace_revision_high_water WHERE workspace_id=?1",
+                    [workspace_id.as_str()],
+                )
+            })
+            .unwrap();
+        removed
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14727: recreated projections can start above revision one"
+    )]
+    fn incarnation_uses_the_first_live_revision_after_teardown() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let original = sync_recreated_rust_projection(&store, b"fn old() {}");
+        let old = store
+            .capture_workspace_projection_incarnation(&original)
+            .unwrap();
+        store
+            .delete_workspace_projection(&original.workspace_id)
+            .unwrap();
+        let recreated = sync_recreated_rust_projection(&store, b"fn new() {}");
+        assert!(recreated.revision > original.revision);
+        assert!(
+            store
+                .capture_workspace_projection_incarnation(&original)
+                .unwrap_err()
+                .is_stale_generation()
+        );
+        let new = store
+            .capture_workspace_projection_incarnation(&recreated)
+            .unwrap();
+        assert_ne!(old, new);
+        let edited = sync_recreated_rust_projection(&store, b"fn edit() {}");
+        assert_eq!(
+            store
+                .capture_workspace_projection_incarnation(&edited)
+                .unwrap(),
+            new
+        );
+    }
+
+    fn sync_recreated_rust_projection(store: &AnalyzerStore, source: &[u8]) -> WorkspaceSnapshotId {
+        let workspace = WorkspaceId("a".repeat(64));
+        let generation = store
+            .ensure_language_epoch_value("rust", "projection-aba")
+            .unwrap();
+        store
+            .sync_workspace_snapshot_for_workspace(
+                &workspace,
+                "rust",
+                generation,
+                &[super::super::WorkspaceFileRow {
+                    rel_path: "src/lib.rs".into(),
+                    blob_oid: Oid::hash_object(git2::ObjectType::Blob, source).unwrap(),
+                    decision: None,
+                }],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap()
+    }
+
+    fn assert_replacement_head_is_unchanged(store: &AnalyzerStore, replacement: &[u8]) {
+        let replacement = Oid::hash_object(git2::ObjectType::Blob, replacement)
+            .unwrap()
+            .to_string();
+        store.conn.execute(move |conn| {
+            let files = conn
+                .prepare("SELECT rel_path, blob_oid FROM workspace_file_versions")
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(files, vec![("src/lib.rs".into(), replacement)]);
+            let revisions: i64 = conn
+                .query_row("SELECT count(*) FROM workspace_revisions", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(revisions, 1);
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "41a884c3eea1: staged Rust omissions could certify a recreated projection"
+    )]
+    fn rust_listing_rejects_recreated_projection() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let snapshot = sync_recreated_rust_projection(&store, b"fn old() {}");
+        let incarnation = store
+            .capture_workspace_projection_incarnation(&snapshot)
+            .unwrap();
+        let listing = super::super::RustListingInput::new(
+            super::super::rust_source_listing_derivation_identity(),
+            vec![("src/link.rs".into(), "symlink".into())],
+        );
+        delete_projection_for_aba(&store, &snapshot.workspace_id);
+        let replacement = b"fn new() {}";
+        assert_eq!(
+            sync_recreated_rust_projection(&store, replacement),
+            snapshot
+        );
+
+        let error = store
+            .publish_rust_source_listing(&snapshot, incarnation, listing, Default::default())
+            .expect_err("a staged listing cannot certify a replacement projection");
+        assert!(error.is_stale_generation(), "{error:?}");
+        assert_replacement_head_is_unchanged(&store, replacement);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "41a884c3eea1: staged input deltas could overwrite a recreated projection"
+    )]
+    fn incremental_inputs_reject_recreated_projection() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let snapshot = sync_recreated_rust_projection(&store, b"fn old() {}");
+        let bases = HashMap::from_iter([("rust".into(), snapshot.clone())]);
+        let incarnations = store
+            .capture_workspace_projection_incarnations(&bases)
+            .unwrap();
+        let generations = HashMap::from_iter([("rust".into(), snapshot.generation)]);
+        let languages = ["rust".into()];
+        let staged_oid = Oid::hash_object(git2::ObjectType::Blob, b"fn obsolete() {}").unwrap();
+        let staged_config =
+            WorkspaceConfigurationInput::new("Cargo.toml".into(), Box::from(&b"[workspace]"[..]));
+        delete_projection_for_aba(&store, &snapshot.workspace_id);
+        let replacement = b"fn new() {}";
+        assert_eq!(
+            sync_recreated_rust_projection(&store, replacement),
+            snapshot
+        );
+
+        let source_error = store
+            .replace_path_symbol_unit(
+                &snapshot.workspace_id,
+                &bases,
+                &incarnations,
+                &languages,
+                &generations,
+                "src/lib.rs",
+                Some(("rust", staged_oid, None)),
+                None,
+                &[],
+                &[],
+                &[],
+                &[],
+                None,
+                None,
+            )
+            .expect_err("a staged source delta cannot update a replacement projection");
+        assert!(source_error.is_stale_generation(), "{source_error:?}");
+        let config_error = store
+            .replace_configuration_input(
+                &snapshot.workspace_id,
+                &bases,
+                &incarnations,
+                &languages,
+                &generations,
+                staged_config,
+                None,
+            )
+            .expect_err("a staged configuration delta cannot update a replacement projection");
+        assert!(config_error.is_stale_generation(), "{config_error:?}");
+        assert_replacement_head_is_unchanged(&store, replacement);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14727: scoped Rust reconciliation could apply an obsolete path delta to a recreated projection"
+    )]
+    fn rust_scoped_reconciliation_rejects_recreated_projection() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let previous = sync_recreated_rust_projection(&store, b"fn original() {}");
+        let incarnation = store
+            .capture_workspace_projection_incarnation(&previous)
+            .unwrap();
+        let changed_paths = ["src/lib.rs".to_owned()];
+        let updated = sync_recreated_rust_projection(&store, b"fn edited() {}");
+        assert_eq!(updated.revision, previous.revision + 1);
+
+        assert_eq!(delete_projection_for_aba(&store, &updated.workspace_id), 2);
+        assert_eq!(
+            sync_recreated_rust_projection(&store, b"fn replacement() {}"),
+            previous
+        );
+        assert_eq!(
+            sync_recreated_rust_projection(&store, b"fn replacement_edit() {}"),
+            updated
+        );
+
+        let error = store
+            .reconcile_rust_crates_after_changes_with_probe(
+                &previous,
+                &updated,
+                incarnation,
+                &changed_paths,
+                None,
+            )
+            .expect_err("a staged path delta cannot reconcile a replacement projection");
+        assert!(error.is_stale_generation(), "{error:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14727: detached crate rows could attach to a recreated projection"
+    )]
+    fn detached_crate_publication_rejects_recreated_projection() {
+        assert_recreated_projection_rejects_staged_rust_publication(PublicationBoundary::Detached);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14727: package routes could certify a recreated projection"
+    )]
+    fn package_route_publication_rejects_recreated_projection() {
+        assert_recreated_projection_rejects_staged_rust_publication(PublicationBoundary::Routes);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "b9c49184fcb4: a paused crate writer added an interval under a newer route receipt"
+    )]
+    fn paused_crate_cannot_change_newer_route_publication() {
+        assert_paused_crate_publication(LaterReconcile::Complete);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "0b0d7a1d4f56: a late crate interval slipped past a newer pass's staged retirements"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "43a16f0617ff: a failed topology-set check committed retirements and its crate marker"
+    )]
+    fn stale_crate_writer_cannot_block_staged_route_publication() {
+        assert_paused_crate_publication(LaterReconcile::Staged);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "43a16f0617ff: a failed topology-set check committed retirements and its crate marker"
+    )]
+    fn late_crate_interval_rolls_back_staged_route_publication() {
+        assert_paused_crate_publication(LaterReconcile::StagedWithLateInterval);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "407049bd0e5a: an older crate writer mutated a newer revision whose reconciliation was partial"
+    )]
+    fn paused_crate_cannot_change_newer_partial_route_publication() {
+        assert_paused_crate_publication(LaterReconcile::Partial);
+    }
+
+    enum LaterReconcile {
+        Complete,
+        Partial,
+        Staged,
+        StagedWithLateInterval,
+    }
+
+    fn competing_writer(store: &AnalyzerStore) -> AnalyzerStore {
+        let path = store.readers.source.clone();
+        AnalyzerStore::from_parts(
+            crate::cache_db::open_unified_connection(&path).unwrap(),
+            path,
+            None,
+            None,
+            &Default::default(),
+            store.retention_budget(),
+        )
+    }
+
+    fn assert_paused_crate_publication(later: LaterReconcile) {
+        use super::super::rust_crates::{
+            derivation_identity, rust_package_route_publication_exists,
+        };
+
+        let store = std::sync::Arc::new(AnalyzerStore::open_ephemeral().unwrap());
+        let generation = store
+            .ensure_language_epoch_value("rust", "paused-crate")
+            .unwrap();
+        store
+            .ensure_resolution_producer_epoch(
+                "rust",
+                brokk_bifrost_core::analyzer::model::Language::Rust,
+            )
+            .unwrap();
+        let workspace = WorkspaceId("a".repeat(64));
+        let sync =
+            move |store: &AnalyzerStore, files: &[super::super::WorkspaceFileRow], failures| {
+                store
+                    .sync_workspace_inputs_with_rust_listing(
+                        &workspace,
+                        "rust",
+                        generation,
+                        files,
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        &[],
+                        Some(super::super::RustListingInput::new(
+                            super::super::rust_source_listing_derivation_identity(),
+                            failures,
+                        )),
+                    )
+                    .unwrap()
+            };
+        let inject_late_interval = matches!(later, LaterReconcile::StagedWithLateInterval);
+        let pause_r3 = matches!(
+            later,
+            LaterReconcile::Staged | LaterReconcile::StagedWithLateInterval
+        );
+        let complete_r3 = matches!(later, LaterReconcile::Complete | LaterReconcile::Staged);
+        let retired: Vec<_> = pause_r3
+            .then(|| super::super::WorkspaceFileRow {
+                rel_path: "retired.rs".into(),
+                blob_oid: Oid::hash_object(git2::ObjectType::Blob, b"fn retired() {}").unwrap(),
+                decision: None,
+            })
+            .into_iter()
+            .collect();
+        let r1 = sync(&store, &retired, Vec::new());
+        let r1_revision = r1.revision;
+        store.reconcile_rust_crates(&r1).unwrap();
+        let r2 = sync(
+            &store,
+            &[super::super::WorkspaceFileRow {
+                rel_path: "added.rs".into(),
+                blob_oid: Oid::hash_object(git2::ObjectType::Blob, b"fn added() {}").unwrap(),
+                decision: None,
+            }],
+            Vec::new(),
+        );
+        assert_eq!(r2.revision, r1.revision + 1);
+        let writer = competing_writer(&store);
+        let superseding_snapshot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let advanced = superseding_snapshot.clone();
+        let r2_revision = r2.revision;
+        BEFORE_PUBLICATION.with(|slot| {
+            *slot.borrow_mut() = Some((
+                PublicationBoundary::Detached,
+                Box::new(move || {
+                    let omissions = if matches!(later, LaterReconcile::Partial) {
+                        vec![("omitted".into(), "omission: SymlinkToDirectory".into())]
+                    } else {
+                        Vec::new()
+                    };
+                    let r3 = sync(&writer, &[], omissions);
+                    assert_eq!(r3.revision, r2_revision + 1);
+                    *advanced.lock().unwrap() = Some(r3);
+                }),
+            ));
+        });
+
+        let result = store.reconcile_rust_crates(&r2);
+        assert!(
+            BEFORE_PUBLICATION.with(|slot| slot.borrow_mut().take().is_none()),
+            "r2 never reached its staged unit publication: {result:?}"
+        );
+        assert!(result.unwrap_err().is_stale_generation());
+        let r3 = superseding_snapshot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("hook advanced head");
+        if inject_late_interval {
+            let writer = competing_writer(&store);
+            BEFORE_PUBLICATION.with(|slot| {
+                *slot.borrow_mut() = Some((
+                    PublicationBoundary::Routes,
+                    Box::new(move || {
+                        writer.conn.execute_fixture(move |conn| {
+                            assert_eq!(
+                                conn.execute(
+                                    "INSERT INTO rust_crate_versions(
+                                        workspace_id,lang,generation,crate_key,valid_from,topology_id)
+                                     SELECT workspace_id,lang,generation,zeroblob(32),?1,topology_id
+                                     FROM rust_crate_versions WHERE valid_until IS NULL",
+                                    [r2_revision],
+                                ).unwrap(),
+                                1
+                            );
+                        });
+                    }),
+                ));
+            });
+        }
+        let result = store.reconcile_rust_crates(&r3);
+        if inject_late_interval {
+            let error = result.unwrap_err();
+            assert!(error.is_stale_generation(), "{error:?}");
+        } else {
+            let report = result.unwrap();
+            assert!(report.failed.is_empty(), "{report:?}");
+        }
+        store.conn.execute(move |conn| {
+            let visible: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM rust_crate_versions
+                 WHERE workspace_id=?1 AND generation=?2
+                   AND valid_from<=?3 AND (valid_until IS NULL OR ?3<valid_until)",
+                    params![r3.workspace_id.as_str(), r3.generation.get(), r3.revision],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            // Only the fixture bypass can leave the late interval. On that
+            // failure the original interval must also remain open.
+            assert_eq!(visible, 2 * i64::from(inject_late_interval));
+            let marker: i64 = conn.query_row(
+                "SELECT revision FROM rust_crate_reconciliations WHERE workspace_id=?1 AND generation=?2",
+                params![r3.workspace_id.as_str(), r3.generation.get()],
+                |row| row.get(0),
+            ).unwrap();
+            assert_eq!(
+                marker,
+                if inject_late_interval { r1_revision } else { r3.revision }
+            );
+            assert_eq!(
+                rust_package_route_publication_exists(conn, &r3, &derivation_identity()).unwrap(),
+                complete_r3,
+            );
+            if inject_late_interval {
+                let receipt: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM rust_package_route_publications
+                         WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3)",
+                        params![r3.workspace_id.as_str(), r3.generation.get(), r3.revision],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(!receipt, "the failed set check must leave no receipt");
+            }
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "407049bd0e5a: staged package routes republished a retired Rust generation"
+    )]
+    fn package_route_publication_rejects_retired_generation() {
+        let store = std::sync::Arc::new(AnalyzerStore::open_ephemeral().unwrap());
+        let generation = store
+            .ensure_language_epoch_value("rust", "old-routes")
+            .unwrap();
+        let snapshot = store.sync_workspace_inputs_for_workspace(
+            &WorkspaceId("a".repeat(64)), "rust", generation, &[], &[], &[], &[], &[], &[],
+            &[WorkspaceConfigurationInput::new(
+                "Cargo.toml".into(),
+                Box::from(&b"[package]\nname='old'\nversion='0.1.0'\n[lib]\npath='../outside.rs'\n"[..]),
+            )],
+            &[], &[],
+        ).unwrap();
+        let writer = std::sync::Arc::clone(&store);
+        BEFORE_PUBLICATION.with(|slot| {
+            *slot.borrow_mut() = Some((
+                PublicationBoundary::Routes,
+                Box::new(move || {
+                    assert_ne!(
+                        writer
+                            .ensure_language_epoch_value("rust", "new-routes")
+                            .unwrap(),
+                        generation
+                    );
+                }),
+            ));
+        });
+        let result = store.reconcile_rust_crates(&snapshot);
+        assert!(BEFORE_PUBLICATION.with(|slot| slot.borrow_mut().take().is_none()));
+        assert!(result.unwrap_err().is_stale_generation());
+        store.conn.execute(|conn| {
+            let remaining: i64 = conn
+                .query_row(
+                    "SELECT (SELECT count(*) FROM rust_package_route_versions) +
+                        (SELECT count(*) FROM rust_package_route_publications) +
+                        (SELECT count(*) FROM rust_crate_reconciliations)",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(remaining, 0);
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "f27376b6d6fc: a staged retry could overwrite a newer publication at the same revision"
+    )]
+    fn same_revision_route_retry_rejects_superseded_attempt() {
+        use super::super::rust_crates::derivation_identity;
+
+        let store = std::sync::Arc::new(AnalyzerStore::open_ephemeral().unwrap());
+        let generation = store
+            .ensure_language_epoch_value("rust", "route-retry")
+            .unwrap();
+        let snapshot = store
+            .sync_workspace_inputs_with_rust_listing(
+                &WorkspaceId("a".repeat(64)),
+                "rust",
+                generation,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                Some(super::super::RustListingInput::new(
+                    super::super::rust_source_listing_derivation_identity(),
+                    vec![("omitted".into(), "omission: SymlinkToDirectory".into())],
+                )),
+            )
+            .unwrap();
+        store.reconcile_rust_crates(&snapshot).unwrap();
+        let attempt = |conn: &Connection| {
+            conn.query_row(
+                "SELECT route_publication_attempt FROM rust_crate_reconciliations",
+                [],
+                |row| row.get::<_, [u8; 16]>(0),
+            )
+            .unwrap()
+        };
+        let first = store.conn.execute(move |conn| attempt(conn));
+        let writer = competing_writer(&store);
+        let retry = snapshot.clone();
+        let (committed, winning) = std::sync::mpsc::channel();
+        BEFORE_PUBLICATION.with(|slot| {
+            *slot.borrow_mut() = Some((
+                PublicationBoundary::Routes,
+                Box::new(move || {
+                    writer.reconcile_rust_crates(&retry).unwrap();
+                    committed
+                        .send(writer.conn.execute(move |conn| attempt(conn)))
+                        .unwrap();
+                }),
+            ));
+        });
+        let result = store.reconcile_rust_crates(&snapshot);
+        assert!(BEFORE_PUBLICATION.with(|slot| slot.borrow_mut().take().is_none()));
+        assert!(result.unwrap_err().is_stale_generation());
+        let winner = winning.recv().unwrap();
+        assert_ne!(first, winner);
+        store.conn.execute(move |conn| {
+            assert_eq!(attempt(conn), winner);
+            let complete: bool = conn.query_row(
+                "SELECT complete FROM rust_package_route_publications
+                 WHERE workspace_id=?1 AND generation=?2 AND revision=?3 AND derivation_identity=?4",
+                params![snapshot.workspace_id.as_str(), snapshot.generation.get(), snapshot.revision, derivation_identity()],
+                |row| row.get(0),
+            ).unwrap();
+            assert!(!complete);
+        });
+    }
+
+    fn detached_retry_snapshot(store: &AnalyzerStore) -> (WorkspaceSnapshotId, Oid) {
+        let generation = store
+            .ensure_language_epoch_value("rust", "detached-route-retry")
+            .unwrap();
+        store
+            .ensure_resolution_producer_epoch(
+                "rust",
+                brokk_bifrost_core::analyzer::model::Language::Rust,
+            )
+            .unwrap();
+        let oid = Oid::hash_object(git2::ObjectType::Blob, b"").unwrap();
+        let snapshot = store
+            .sync_workspace_inputs_with_rust_listing(
+                &WorkspaceId("a".repeat(64)),
+                "rust",
+                generation,
+                &[super::super::WorkspaceFileRow {
+                    rel_path: "orphan.rs".into(),
+                    blob_oid: oid,
+                    decision: None,
+                }],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                Some(super::super::RustListingInput::new(
+                    super::super::rust_source_listing_derivation_identity(),
+                    Vec::new(),
+                )),
+            )
+            .unwrap();
+        (snapshot, oid)
+    }
+
+    fn seal_empty_rust_source(store: &AnalyzerStore, oid: Oid, generation: GenerationId) {
+        store.conn.execute_fixture(move |conn| {
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO blobs(blob_oid,lang,generation) VALUES(?1,'rust',?2)",
+                params![oid.to_string(), generation.get()],
+            )
+            .unwrap();
+            let blob = tx.last_insert_rowid();
+            let version = super::super::source_facts::SOURCE_FACTS_VERSION;
+            tx.execute(
+                "INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,
+                     stored_unit_count,range_count,signature_count,signature_metadata_count,
+                     supertype_count,child_count,import_statement_count,type_identifier_count,
+                     is_complete,source_facts_version)
+                 VALUES(?1,'rust',0,'',0,0,0,0,0,0,0,0,1,?2)",
+                params![blob, version],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO source_fact_manifests(blob_id,facts_version,source_bytes,
+                     occurrence_count,declaration_count,declaration_unit_count,node_count,
+                     role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state)
+                 VALUES(?1,?2,0,1,0,0,0,0,0,10,0,'building')",
+                params![blob, version],
+            )
+            .unwrap();
+            // The topology can see a blob before it can publish a summary.
+            // Supply the empty root's canonical Rust manifests and resolution
+            // bundle so the winning reconcile can publish both.
+            for sql in [
+                "INSERT INTO source_occurrence_arenas VALUES(?1,jsonb('[[0,0,1,1,0]]'))",
+                "INSERT INTO source_structural_facts(blob_id,nodes,roles,occurrence_roles)
+                 VALUES(?1,jsonb('[]'),jsonb('[]'),jsonb('[]'))",
+                "INSERT INTO source_rust_module_manifests(
+                    blob_id,facts_version,root_occurrence_id,root_start_byte,root_end_byte,root_provenance)
+                 VALUES(?1,1,0,0,0,0)",
+                "INSERT INTO source_rust_module_scopes(blob_id,ordinal,module_name,imports_macros)
+                 VALUES(?1,0,'',1)",
+                "INSERT INTO source_rust_module_inventory(blob_id,ordinal,parent_scope_ordinal,module_name)
+                 VALUES(?1,0,0,'')",
+                "INSERT INTO source_rust_item_manifests(
+                    blob_id,facts_version,logical_rows,payload_bytes,macro_facts_version,
+                    type_forms_version,macro_contexts_version)
+                 VALUES(?1,2,4,0,1,1,1)",
+                "INSERT INTO source_rust_item_syntax VALUES(?1,0,0)",
+                "INSERT INTO source_rust_item_contexts(
+                    blob_id,occurrence_id,ordinal,context_kind,start_byte,end_byte,provenance)
+                 VALUES(?1,0,0,0,0,0,0)",
+                "INSERT INTO source_rust_impl_census_files(
+                    blob_id,census_version,impl_count,boundary_count,arguments_version)
+                 VALUES(?1,1,0,0,1)",
+                "UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=?1",
+            ] {
+                tx.execute(sql, [blob]).unwrap();
+            }
+            let cancellation = crate::CancellationToken::new();
+            let resolution = super::super::PreparedResolutionBundle::new(
+                brokk_bifrost_core::analyzer::model::Language::Rust,
+                Default::default(),
+                Default::default(),
+                Vec::new(),
+                Default::default(),
+                Vec::new(),
+                Default::default(),
+                Vec::new(),
+                &cancellation,
+            )
+            .unwrap();
+            assert!(super::super::resolution::insert_prepared_bundle_tx(
+                &tx,
+                blob,
+                "rust",
+                &resolution,
+                &cancellation
+            ).unwrap());
+            assert!(
+                super::super::surface_relations::member_has_admitted_facts(&tx, blob).unwrap(),
+                "the winning root must be admitted to Rust summary derivation"
+            );
+            tx.commit().unwrap();
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "08020fea8b17: a superseded same-revision pass replaced the winning topology and withdrew its receipt"
+    )]
+    fn superseded_same_revision_crate_preserves_winning_topology_and_receipt() {
+        use super::super::rust_crates::derivation_identity;
+
+        let store = std::sync::Arc::new(AnalyzerStore::open_ephemeral().unwrap());
+        let (snapshot, oid) = detached_retry_snapshot(&store);
+        let generation = snapshot.generation;
+        store.reconcile_rust_crates(&snapshot).unwrap();
+
+        let publication = |conn: &Connection| {
+            let topology = conn
+                .query_row(
+                    "SELECT topology_id FROM rust_crate_versions WHERE valid_until IS NULL",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap();
+            let attempt = conn
+                .query_row(
+                    "SELECT route_publication_attempt FROM rust_crate_reconciliations",
+                    [],
+                    |row| row.get::<_, [u8; 16]>(0),
+                )
+                .unwrap();
+            (topology, attempt)
+        };
+        let first = store.conn.execute(move |conn| publication(conn));
+        let writer = competing_writer(&store);
+        let retry = snapshot.clone();
+        let (committed, winning) = std::sync::mpsc::channel();
+        BEFORE_PUBLICATION.with(|slot| {
+            *slot.borrow_mut() = Some((
+                PublicationBoundary::Detached,
+                Box::new(move || {
+                    // Seal the empty root at the same revision after the outer walk missed it.
+                    seal_empty_rust_source(&writer, oid, generation);
+                    let report = writer.reconcile_rust_crates(&retry).unwrap();
+                    assert!(report.failed.is_empty(), "{report:?}");
+                    committed
+                        .send(writer.conn.execute(move |conn| publication(conn)))
+                        .unwrap();
+                }),
+            ));
+        });
+        let result = store.reconcile_rust_crates(&snapshot);
+        assert!(
+            BEFORE_PUBLICATION.with(|slot| slot.borrow_mut().take().is_none()),
+            "reconcile failed before reaching detached publication: {result:?}"
+        );
+        assert!(result.unwrap_err().is_stale_generation());
+        let winner = winning.recv().unwrap();
+        assert_ne!(winner.0, first.0, "the root placement changed the topology");
+        assert_ne!(winner.1, first.1, "the winning pass advanced the marker");
+        store.conn.execute(move |conn| {
+            assert_eq!(publication(conn), winner);
+            let receipt: bool = conn
+                .query_row(
+                    "SELECT complete FROM rust_package_route_publications
+                     WHERE workspace_id=?1 AND generation=?2 AND revision=?3 AND derivation_identity=?4",
+                    params![
+                        snapshot.workspace_id.as_str(),
+                        snapshot.generation.get(),
+                        snapshot.revision,
+                        derivation_identity(),
+                    ],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(receipt);
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "e8d30f280593: a crate write committed at revision R after the workspace head advanced to R+1"
+    )]
+    fn crate_publication_rejects_advanced_workspace_head() {
+        use super::super::rust_crates::{
+            derivation_identity, rust_package_route_publication_exists,
+        };
+
+        let store = std::sync::Arc::new(AnalyzerStore::open_ephemeral().unwrap());
+        let (snapshot, oid) = detached_retry_snapshot(&store);
+        store.reconcile_rust_crates(&snapshot).unwrap();
+
+        let crate_versions = |conn: &Connection, snapshot: &WorkspaceSnapshotId| {
+            conn.prepare(
+                "SELECT topology_id, valid_until FROM rust_crate_versions
+                 WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND valid_from=?3
+                 ORDER BY topology_id, valid_until",
+            )
+            .unwrap()
+            .query_map(
+                params![
+                    snapshot.workspace_id.as_str(),
+                    snapshot.generation.get(),
+                    snapshot.revision
+                ],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        let staged = snapshot.clone();
+        let original_versions = store.conn.execute(move |conn| {
+            assert!(
+                rust_package_route_publication_exists(conn, &staged, &derivation_identity())
+                    .unwrap()
+            );
+            crate_versions(conn, &staged)
+        });
+        assert_eq!(original_versions.len(), 1);
+
+        // The newly available root makes a same-revision replay replace the
+        // existing detached topology and withdraw its receipt if allowed to write.
+        seal_empty_rust_source(&store, oid, snapshot.generation);
+        let writer = std::sync::Arc::clone(&store);
+        let staged = snapshot.clone();
+        BEFORE_PUBLICATION.with(|slot| {
+            *slot.borrow_mut() = Some((
+                PublicationBoundary::Detached,
+                Box::new(move || {
+                    let newer = writer
+                        .sync_workspace_inputs_with_rust_listing(
+                            &staged.workspace_id,
+                            "rust",
+                            staged.generation,
+                            &[
+                                super::super::WorkspaceFileRow {
+                                    rel_path: "orphan.rs".into(),
+                                    blob_oid: oid,
+                                    decision: None,
+                                },
+                                super::super::WorkspaceFileRow {
+                                    rel_path: "unrelated.rs".into(),
+                                    blob_oid: Oid::hash_object(
+                                        git2::ObjectType::Blob,
+                                        b"fn unrelated() {}",
+                                    )
+                                    .unwrap(),
+                                    decision: None,
+                                },
+                            ],
+                            &[],
+                            &[],
+                            &[],
+                            &[],
+                            &[],
+                            &[],
+                            &[],
+                            &[],
+                            &[],
+                            Some(super::super::RustListingInput::new(
+                                super::super::rust_source_listing_derivation_identity(),
+                                Vec::new(),
+                            )),
+                        )
+                        .unwrap();
+                    assert_eq!(newer.revision, staged.revision + 1);
+                }),
+            ));
+        });
+        let result = store.reconcile_rust_crates(&snapshot);
+        assert!(
+            BEFORE_PUBLICATION.with(|slot| slot.borrow_mut().take().is_none()),
+            "reconcile failed before reaching detached publication: {result:?}"
+        );
+        assert!(result.unwrap_err().is_stale_generation());
+        store.conn.execute(move |conn| {
+            assert_eq!(
+                crate_versions(conn, &snapshot),
+                original_versions,
+                "the stale pass must not open a crate version at the staged revision"
+            );
+            assert!(
+                conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM rust_package_route_publications
+                     WHERE workspace_id=?1 AND generation=?2 AND revision=?3 AND derivation_identity=?4)",
+                    params![snapshot.workspace_id.as_str(), snapshot.generation.get(), snapshot.revision, derivation_identity()],
+                    |row| row.get::<_, bool>(0),
+                ).unwrap(),
+                "the stale pass must preserve the staged revision's stored receipt"
+            );
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "dbfa7a4b1a36: a stale same-revision Rust summary job rebound its old summary to the winning topology"
+    )]
+    fn superseded_rust_summary_cannot_replace_winning_publication() {
+        assert_superseded_rust_summary_preserves_winner(PublicationBoundary::SummaryInputs);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "dbfa7a4b1a36: a stale same-revision Rust summary job deleted the winning summary as unsettled"
+    )]
+    fn superseded_rust_summary_cannot_withdraw_winning_publication() {
+        assert_superseded_rust_summary_preserves_winner(PublicationBoundary::SummaryStaged);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "e9010c8c93ac: a summary job published after a same-revision pass withdrew its route receipt"
+    )]
+    fn superseded_rust_summary_cannot_publish_after_route_receipt_withdrawal() {
+        use super::super::rust_crates::{derivation_identity, package_routes};
+        use super::super::rust_unit_summaries::RustUnitSummaries;
+
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let writer = competing_writer(&store);
+        let (snapshot, oid) = detached_retry_snapshot(&store);
+        let generation = snapshot.generation;
+        let report = store.reconcile_rust_crates(&snapshot).unwrap();
+        assert!(report.failed.is_empty(), "{report:?}");
+
+        let topology_and_marker = |conn: &Connection| {
+            conn.query_row(
+                "SELECT topology_id, route_publication_attempt
+                 FROM rust_crate_versions JOIN rust_crate_reconciliations USING(workspace_id,generation)
+                 WHERE valid_until IS NULL",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, [u8; 16]>(1)?)),
+            )
+            .unwrap()
+        };
+        let (old_topology, old_attempt) = store.conn.execute(move |conn| topology_and_marker(conn));
+        let old_summary = store.conn.execute_fixture(|conn| {
+            let summary = conn
+                .query_row(
+                    "SELECT summary_id FROM rust_resolution_unit_summary_versions",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap();
+            // Retain the reusable payload, but force the paused job to write
+            // a version instead of leaving its existing open version alone.
+            conn.execute(
+                "DELETE FROM resolution_unit_summary_versions WHERE lang='rust'",
+                [],
+            )
+            .unwrap();
+            // A finished partial publication is sufficient to start a summary.
+            assert_eq!(
+                conn.execute("UPDATE rust_package_route_publications SET complete=0", [])
+                    .unwrap(),
+                1
+            );
+            summary
+        });
+        let retry = snapshot.clone();
+        BEFORE_PUBLICATION.with(|slot| {
+            *slot.borrow_mut() = Some((
+                PublicationBoundary::SummaryInputs,
+                Box::new(move || {
+                    seal_empty_rust_source(&writer, oid, generation);
+                    FAIL_ROUTE_PUBLICATION.with(|pending| assert!(!pending.replace(true)));
+                    let error = writer.reconcile_rust_crates(&retry).unwrap_err();
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("injected failure before final Rust route publication"),
+                        "{error}"
+                    );
+                }),
+            ));
+        });
+
+        let incarnation = store
+            .capture_workspace_projection_incarnation(&snapshot)
+            .unwrap();
+        let _publication = package_routes::current_publication_finished(
+            &store.checkout_read_conn().unwrap(),
+            &snapshot,
+        )
+        .unwrap()
+        .expect("the partial receipt certifies a finished route attempt");
+        let result = store.reconcile_unit_summaries_in_projection(
+            &snapshot,
+            incarnation,
+            RustUnitSummaries,
+            &crate::CancellationToken::default(),
+        );
+        assert!(
+            BEFORE_PUBLICATION.with(|slot| slot.borrow_mut().take().is_none()),
+            "warm reconcile failed before materializing the old summary inputs: {result:?}"
+        );
+        store.conn.execute(move |conn| {
+            let (new_topology, attempt) = topology_and_marker(conn);
+            assert_ne!(new_topology, old_topology);
+            assert_eq!(attempt, old_attempt);
+            let receipt: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM rust_package_route_publications
+                 WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3
+                   AND derivation_identity=?4)",
+                    params![
+                        snapshot.workspace_id.as_str(),
+                        generation.get(),
+                        snapshot.revision,
+                        derivation_identity()
+                    ],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                receipt,
+                "the aborted attempt preserves the old publication's receipt"
+            );
+            let wrong_binding: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM rust_resolution_unit_summary_versions
+                 WHERE summary_id=?1 AND topology_id=?2)",
+                    params![old_summary, new_topology],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                !wrong_binding,
+                "the old summary was bound to the replacement topology"
+            );
+        });
+        let error = result.expect_err("the summary job with a withdrawn receipt must fail");
+        assert!(error.is_stale_generation(), "{error:?}");
+    }
+
+    fn assert_superseded_rust_summary_preserves_winner(boundary: PublicationBoundary) {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let path = store.readers.source.clone();
+        // A separate writer models a second process while the first owns its
+        // summary staging tables. Both connections point at the same SQLite file.
+        let writer = AnalyzerStore::from_parts(
+            crate::cache_db::open_unified_connection(&path).unwrap(),
+            path,
+            None,
+            None,
+            &Default::default(),
+            store.retention_budget(),
+        );
+        let (snapshot, oid) = detached_retry_snapshot(&store);
+        let generation = snapshot.generation;
+        let report = store.reconcile_rust_crates(&snapshot).unwrap();
+        assert!(report.failed.is_empty(), "{report:?}");
+
+        if boundary == PublicationBoundary::SummaryStaged {
+            // Represent an older feature-discovery selector with the same
+            // payload. The winner will recompute its selector and replace it,
+            // stranding the loser's staged unit before it opens a write tx.
+            store.conn.execute_fixture(|conn| {
+                let tx = conn.transaction().unwrap();
+                tx.execute_batch(
+                    "PRAGMA defer_foreign_keys = ON;
+                     UPDATE rust_feature_discoveries SET input_digest = zeroblob(32);
+                     UPDATE rust_feature_projections SET input_digest = zeroblob(32);
+                     UPDATE rust_feature_projection_packages SET input_digest = zeroblob(32);",
+                )
+                .unwrap();
+                tx.commit().unwrap();
+            });
+        }
+        let publication = |conn: &Connection| {
+            let summary = conn
+                .query_row(
+                    "SELECT v.summary_id, b.summary_id, b.topology_id, b.manifest_file_version_id
+                     FROM resolution_unit_summary_versions AS v
+                     JOIN rust_resolution_unit_summary_versions AS b
+                     USING(workspace_id,lang,generation,unit_key,valid_from,profile_digest)
+                     WHERE v.valid_until IS NULL",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, Option<i64>>(3)?,
+                        ))
+                    },
+                )
+                .optional()
+                .unwrap();
+            let (attempt, feature, producer) = conn
+                .query_row(
+                    "SELECT route_publication_attempt, input_digest, derivation_identity
+                     FROM rust_crate_reconciliations
+                     JOIN rust_feature_discoveries USING(workspace_id,generation)",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get::<_, [u8; 16]>(0)?,
+                            row.get::<_, [u8; 32]>(1)?,
+                            row.get::<_, [u8; 32]>(2)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            (summary, attempt, feature, producer)
+        };
+        let first = store.conn.execute(move |conn| publication(conn));
+        let old_summary = first.0.expect("the first attempt published a summary");
+        if boundary == PublicationBoundary::SummaryInputs {
+            // The preceding complete result would otherwise settle as carried
+            // without materializing any unit inputs.
+            store
+                .conn
+                .execute_fixture(|conn| {
+                    conn.execute(
+                        "DELETE FROM resolution_unit_summary_versions WHERE lang='rust'",
+                        [],
+                    )
+                })
+                .unwrap();
+        }
+        let retry = snapshot.clone();
+        let (committed, winning) = std::sync::mpsc::channel();
+        BEFORE_PUBLICATION.with(|slot| {
+            *slot.borrow_mut() = Some((
+                boundary,
+                Box::new(move || {
+                    seal_empty_rust_source(&writer, oid, generation);
+                    let report = writer.reconcile_rust_crates(&retry).unwrap();
+                    assert!(report.failed.is_empty(), "{report:?}");
+                    committed
+                        .send(writer.conn.execute(move |conn| publication(conn)))
+                        .unwrap();
+                }),
+            ));
+        });
+
+        let incarnation = store
+            .capture_workspace_projection_incarnation(&snapshot)
+            .unwrap();
+        let result =
+            store.reconcile_rust_crates_unless_current_with_probe(&snapshot, incarnation, None);
+        assert!(
+            BEFORE_PUBLICATION.with(|slot| slot.borrow_mut().take().is_none()),
+            "warm reconcile failed before reaching the summary hook: {result:?}"
+        );
+        let winner = winning.recv().unwrap();
+        let winning_summary = winner.0.expect("the winning attempt published a summary");
+        assert_ne!(
+            winning_summary.0, old_summary.0,
+            "the winning summary changed"
+        );
+        assert_ne!(
+            winning_summary.2, old_summary.2,
+            "the winning topology changed"
+        );
+        assert_ne!(winner.1, first.1, "the winning pass advanced the marker");
+        assert_eq!(winner.3, first.3, "both attempts used the same derivation");
+        if boundary == PublicationBoundary::SummaryStaged {
+            assert_ne!(
+                winner.2, first.2,
+                "the winner replaced the feature selector"
+            );
+        }
+        assert_eq!(store.conn.execute(move |conn| publication(conn)), winner);
+        let error = result.expect_err("the stale summary job must fail");
+        assert!(error.is_stale_generation(), "{error:?}");
+    }
+
+    fn assert_recreated_projection_rejects_staged_rust_publication(boundary: PublicationBoundary) {
+        let store = std::sync::Arc::new(AnalyzerStore::open_ephemeral().unwrap());
+        let generation = store
+            .ensure_language_epoch_value("rust", "projection-aba")
+            .unwrap();
+        let workspace = super::super::WorkspaceId("a".repeat(64));
+        let sync = move |store: &AnalyzerStore, replacement: bool| {
+            let mut files = Vec::new();
+            let mut configuration = Vec::new();
+            match boundary {
+                PublicationBoundary::SummaryStaged | PublicationBoundary::SummaryInputs => {
+                    unreachable!("this fixture exercises topology publication")
+                }
+                PublicationBoundary::Detached => {
+                    let contents = if replacement {
+                        "fn new() {}"
+                    } else {
+                        "fn old() {}"
+                    };
+                    files.push(super::super::WorkspaceFileRow {
+                        rel_path: "orphan.rs".into(),
+                        blob_oid: Oid::hash_object(git2::ObjectType::Blob, contents.as_bytes())
+                            .unwrap(),
+                        decision: None,
+                    });
+                }
+                PublicationBoundary::Routes => {
+                    let name = if replacement {
+                        "replacement"
+                    } else {
+                        "original"
+                    };
+                    let source = format!(
+                        "[package]\nname = '{name}'\nversion = '0.1.0'\n[lib]\npath = 'missing.rs'\n"
+                    );
+                    configuration.push(super::super::WorkspaceConfigurationInput::new(
+                        "Cargo.toml".into(),
+                        source.into_bytes().into_boxed_slice(),
+                    ));
+                }
+            }
+            store
+                .sync_workspace_inputs_for_workspace(
+                    &workspace,
+                    "rust",
+                    generation,
+                    &files,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &configuration,
+                    &[],
+                    &[],
+                )
+                .unwrap()
+        };
+        let snapshot = sync(&store, false);
+        let old = snapshot.clone();
+        let writer = std::sync::Arc::clone(&store);
+        BEFORE_PUBLICATION.with(|slot| {
+            *slot.borrow_mut() = Some((
+                boundary,
+                Box::new(move || {
+                    assert_eq!(delete_projection_for_aba(&writer, &old.workspace_id), 1);
+                    assert_eq!(sync(&writer, true), old);
+                }),
+            ));
+        });
+        let result = store.reconcile_rust_crates(&snapshot);
+        assert!(
+            BEFORE_PUBLICATION.with(|slot| slot.borrow_mut().take().is_none()),
+            "reconcile failed before reaching the staged publication: {result:?}"
+        );
+        let error = result.expect_err("obsolete Rust publication must fail");
+        assert!(error.is_stale_generation(), "{error:?}");
+        assert!(
+            error.to_string().contains("captured incarnation"),
+            "{error:?}"
+        );
+        store.conn.execute(|conn| {
+            let rows: (i64, i64, i64, i64, i64) = conn
+                .query_row(
+                    "SELECT (SELECT count(*) FROM rust_crate_versions),
+                        (SELECT count(*) FROM rust_crate_topologies),
+                        (SELECT count(*) FROM rust_package_route_versions),
+                        (SELECT count(*) FROM rust_crate_reconciliations),
+                        (SELECT count(*) FROM rust_feature_discoveries)",
+                    [],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .unwrap();
+            assert_eq!(rows, (0, 0, 0, 0, 0));
+        });
+    }
+    // Older scheduler fixtures supply artificial units but need a real
+    // projection, just as the production driver does.
+    pub(in crate::analyzer::store) fn ensure_fixture_revision(
+        store: &AnalyzerStore,
+        snapshot: &WorkspaceSnapshotId,
+    ) {
+        let snapshot = snapshot.clone();
+        store.conn.execute(move |conn| {
+            let tx = conn.transaction().unwrap();
+            let mut head: Option<i64> = tx.query_row(
+                "SELECT revision FROM workspace_heads WHERE workspace_id=?1 AND lang=?2 AND generation=?3",
+                params![snapshot.workspace_id.as_str(), snapshot.lang, snapshot.generation.0],
+                |row| row.get(0),
+            ).optional().unwrap();
+            while head.unwrap_or(0) < snapshot.revision {
+                head = Some(open_workspace_revision(
+                    &tx, &snapshot.workspace_id, &snapshot.lang, snapshot.generation, head,
+                ).unwrap());
+            }
+            tx.commit().unwrap();
+        });
+    }
+
+    pub(in crate::analyzer::store) fn assert_stale_staged_unit_summary(
+        store: &AnalyzerStore,
+        snapshot: &WorkspaceSnapshotId,
+        language: impl super::super::unit_summaries::UnitSummaryLanguage + Send + Clone + 'static,
+    ) {
+        use super::super::unit_summaries;
+        ensure_fixture_revision(store, snapshot);
+        let staged = {
+            let snapshot = snapshot.clone();
+            let language = language.clone();
+            let guard = std::sync::Arc::new(
+                store
+                    .summary_pass_gate
+                    .acquire(&crate::CancellationToken::default())
+                    .unwrap()
+                    .unwrap(),
+            );
+            store
+                .execute_selection_publication(move |conn| -> Result<_> {
+                    unit_summaries::initialize_staging(conn)?;
+                    let incarnation = capture_workspace_projection_incarnation(conn, &snapshot)?;
+                    unit_summaries::begin_staged_pass_fenced(
+                        conn,
+                        &snapshot,
+                        unit_summaries::SummaryWriteFence::Projection(incarnation),
+                        &language,
+                        guard,
+                    )
+                })
+                .unwrap()
+        };
+        assert_eq!(delete_projection_for_aba(store, &snapshot.workspace_id), 1);
+        ensure_fixture_revision(store, snapshot);
+        let snapshot = snapshot.clone();
+        store.execute_selection_publication(move |conn| {
+            let cancellation = crate::CancellationToken::default();
+            let mut staged = staged;
+            let error = unit_summaries::publish_unit(
+                conn,
+                &mut staged.context(&snapshot, &language, &cancellation),
+                1,
+            )
+            .err()
+            .expect("obsolete summary publication must fail");
+            assert!(error.is_stale_generation(), "{error:?}");
+            assert!(
+                error.to_string().contains("captured incarnation"),
+                "{error:?}"
+            );
+            unit_summaries::clear_pass(conn, &language).unwrap();
+            let rows: (i64, i64) = conn
+                .query_row(
+                    "SELECT (SELECT count(*) FROM resolution_unit_summary_versions),
+                        (SELECT count(*) FROM resolution_unit_summaries)",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(rows, (0, 0));
+        });
     }
 }

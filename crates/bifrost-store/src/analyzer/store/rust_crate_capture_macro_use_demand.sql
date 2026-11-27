@@ -1,0 +1,1 @@
+SELECT DISTINCT d.dependency_crate_key,'unit',NULL,NULL,NULL FROM cr_source_imports s JOIN cr_extern_inventory d ON d.extern_name=s.imported_name WHERE s.is_macro_use=1 AND d.dependency_crate_key IS NOT NULL AND d.dependency_crate_key<>(SELECT crate_key FROM cr_identity);

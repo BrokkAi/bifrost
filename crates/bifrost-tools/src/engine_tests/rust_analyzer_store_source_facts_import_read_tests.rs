@@ -107,7 +107,7 @@ mod rust_departing_tests_tests {
         });
         assert!(cancelled.unwrap().is_none());
 
-        let corrupted = store.conn.execute(move |conn| {
+        let corrupted = store.conn.execute_fixture(move |conn| {
             let id = blob_id(conn, oid);
             conn.execute_batch(
                 "SAVEPOINT import_reader_corruption;

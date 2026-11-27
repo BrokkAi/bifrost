@@ -3819,7 +3819,7 @@ fn selected_set_completeness_populated_upgrade_and_old_writer_paths() {
     let conn = test_connection_through_migration(447);
     let workspace = "a".repeat(64);
     conn.execute(
-        "INSERT INTO workspace_revisions VALUES(?1,'csharp',0,1)",
+        "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1,'csharp',0,1)",
         [&workspace],
     )
     .unwrap();
@@ -3897,7 +3897,7 @@ fn selected_set_completeness_populated_upgrade_and_old_writer_paths() {
     // A second selection pins the set while REPLACE deletes/reinserts the
     // first one. The existing owner GC deletes an unselected set immediately.
     conn.execute(
-        "INSERT INTO workspace_revisions VALUES(?1,'csharp',0,2)",
+        "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1,'csharp',0,2)",
         [&workspace],
     )
     .unwrap();
@@ -3948,7 +3948,7 @@ fn selected_set_completeness_populated_upgrade_and_old_writer_paths() {
         .unwrap();
     certify();
     conn.execute(
-        "INSERT OR IGNORE INTO workspace_revisions VALUES(?1,'csharp',0,2)",
+        "INSERT OR IGNORE INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1,'csharp',0,2)",
         [&workspace],
     )
     .unwrap();
@@ -3980,7 +3980,7 @@ fn selected_set_completeness_populated_upgrade_and_old_writer_paths() {
     validate_foreign_keys(&conn).unwrap();
     for revision in 3..103 {
         conn.execute(
-            "INSERT INTO workspace_revisions VALUES(?1,'csharp',0,?2)",
+            "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1,'csharp',0,?2)",
             params![workspace, revision],
         )
         .unwrap();
@@ -4138,7 +4138,7 @@ fn workspace_selection_epoch_migration_seeds_existing_revisions() {
         test_connection_through_migration(POST_BASELINE_MIGRATIONS[migration_index - 1].version);
     let workspace = "a".repeat(64);
     conn.execute(
-        "INSERT INTO workspace_revisions VALUES(?1,'rust',0,1), (?1,'java',0,2)",
+        "INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1,'rust',0,1), (?1,'java',0,2)",
         [&workspace],
     )
     .unwrap();

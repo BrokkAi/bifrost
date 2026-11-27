@@ -171,7 +171,7 @@ checksum = "36f64beae40a84da1b4b26ff2761a5b895c12adc41dc25aaee1c4f2bbfe97a6e"
 
 [[package]]
 name = "brokk-bifrost"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "bincode",
  "brokk-bifrost-analysis",
@@ -210,7 +210,6 @@ dependencies = [
  "proc-macro2",
  "proptest",
  "proptest-state-machine",
- "pyo3",
  "rayon",
  "reedline",
  "regex",
@@ -239,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-analysis"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "arc-swap",
  "brokk-bifrost-core",
@@ -254,6 +253,7 @@ dependencies = [
  "brokk-bifrost-rust",
  "brokk-bifrost-semantic",
  "brokk-bifrost-store",
+ "brokk-bifrost-store-api",
  "brokk-bifrost-test-macros",
  "brokk-tree-sitter-c-sharp",
  "brokk-tree-sitter-cpp",
@@ -302,10 +302,11 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-core"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "bincode",
  "brokk-bifrost-test-macros",
+ "cap-std",
  "ctor",
  "filetime",
  "git2",
@@ -322,6 +323,7 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "smallvec",
  "tempfile",
@@ -332,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-cpp"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -349,7 +351,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-cpp-analysis"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -369,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-csharp"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -382,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-csharp-analysis"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -408,7 +410,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-flow"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -426,12 +428,13 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-go"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
  "moka",
  "regex",
+ "semver",
  "serde",
  "tempfile",
  "tree-sitter",
@@ -441,7 +444,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-go-analysis"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -463,7 +466,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-js-ts"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -479,7 +482,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-js-ts-analysis"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -505,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-jvm"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -513,6 +516,7 @@ dependencies = [
  "brokk-tree-sitter-scala",
  "moka",
  "regex",
+ "semver",
  "serde",
  "serde_json",
  "tree-sitter",
@@ -523,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-jvm-analysis"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -535,7 +539,6 @@ dependencies = [
  "moka",
  "rayon",
  "rusqlite",
- "schemars",
  "semver",
  "serde",
  "serde_json",
@@ -550,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-mcp"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -584,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-php"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -600,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-php-analysis"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -621,7 +624,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-policy"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -652,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-python"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -667,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-python-analysis"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -697,8 +700,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "brokk-bifrost-python-ext"
+version = "0.15.5"
+dependencies = [
+ "brokk-bifrost",
+ "pyo3",
+ "serde_json",
+ "workspace-hack",
+]
+
+[[package]]
 name = "brokk-bifrost-rql"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -707,15 +720,19 @@ dependencies = [
  "brokk-bifrost-csharp",
  "brokk-bifrost-csharp-analysis",
  "brokk-bifrost-flow",
+ "brokk-bifrost-go",
  "brokk-bifrost-go-analysis",
  "brokk-bifrost-js-ts",
  "brokk-bifrost-js-ts-analysis",
  "brokk-bifrost-jvm",
  "brokk-bifrost-jvm-analysis",
+ "brokk-bifrost-php",
  "brokk-bifrost-php-analysis",
  "brokk-bifrost-python",
  "brokk-bifrost-python-analysis",
+ "brokk-bifrost-ruby",
  "brokk-bifrost-ruby-analysis",
+ "brokk-bifrost-rust",
  "brokk-bifrost-rust-analysis",
  "brokk-bifrost-test-macros",
  "brokk-bifrost-tools",
@@ -738,10 +755,11 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-ruby"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
+ "semver",
  "serde_json",
  "tree-sitter",
  "tree-sitter-ruby",
@@ -750,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-ruby-analysis"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -772,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-runtime"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-flow",
@@ -790,7 +808,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-rust"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-test-macros",
@@ -812,7 +830,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-rust-analysis"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -842,7 +860,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-semantic"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-core",
  "brokk-bifrost-cpp",
@@ -876,7 +894,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-semantic-packs"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-csharp-analysis",
@@ -911,7 +929,7 @@ dependencies = [
 
 [[package]]
 name = "brokk-bifrost-store"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "bincode",
  "brokk-bifrost-core",
@@ -925,6 +943,7 @@ dependencies = [
  "brokk-bifrost-ruby",
  "brokk-bifrost-rust",
  "brokk-bifrost-semantic",
+ "brokk-bifrost-store-api",
  "brokk-bifrost-test-macros",
  "brokk-tree-sitter-c-sharp",
  "brokk-tree-sitter-cpp",
@@ -956,15 +975,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "brokk-bifrost-store-api"
+version = "0.15.5"
+dependencies = [
+ "brokk-bifrost-core",
+ "brokk-bifrost-semantic",
+ "brokk-bifrost-test-macros",
+ "git2",
+ "uuid",
+ "workspace-hack",
+]
+
+[[package]]
 name = "brokk-bifrost-test-macros"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "workspace-hack",
 ]
 
 [[package]]
 name = "brokk-bifrost-tools"
-version = "0.15.4"
+version = "0.15.5"
 dependencies = [
  "brokk-bifrost-analysis",
  "brokk-bifrost-core",
@@ -4580,7 +4611,7 @@ dependencies = [
  "bit-set",
  "bit-vec",
  "bitflags",
- "cc",
+ "cap-std",
  "chrono",
  "either",
  "errno",
@@ -4591,7 +4622,6 @@ dependencies = [
  "idna",
  "indexmap",
  "libc",
- "linux-raw-sys",
  "lzma-rust2",
  "memchr",
  "mio",
@@ -4602,7 +4632,6 @@ dependencies = [
  "regex",
  "regex-automata",
  "regex-syntax",
- "rusqlite",
  "rustix",
  "schemars",
  "serde",

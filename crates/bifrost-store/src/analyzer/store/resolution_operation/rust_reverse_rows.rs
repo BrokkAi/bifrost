@@ -2,7 +2,7 @@
 //! Query-local reverse discovery from persisted crate and reference rows.
 
 use super::super::resolution_prepare::resolution_rows::{
-    gap_origin_code, gap_origin_from_code, namespace_code, site_kind_code,
+    gap_origin_code, gap_origin_from_code, language_code, namespace_code, site_kind_code,
 };
 use super::reverse_candidates::{
     ReverseCandidateKey, ReverseContextWitness, read_reverse_candidates,
@@ -145,7 +145,7 @@ SELECT
    SELECT 1
    FROM temp.selected_rust_container_placements AS placement
    CROSS JOIN selected_rust_unit_summaries AS current
-     ON current.topology_id=placement.topology_id
+     ON current.summary_id=placement.summary_id
    CROSS JOIN main.rust_unit_summary_dependency_names AS dependency_name
      ON dependency_name.summary_id=current.summary_id
     AND dependency_name.extern_name=?2
@@ -155,7 +155,7 @@ SELECT
    SELECT 1
    FROM temp.selected_rust_container_placements AS placement
    CROSS JOIN selected_rust_unit_summaries AS current
-     ON current.topology_id=placement.topology_id
+     ON current.summary_id=placement.summary_id
    CROSS JOIN main.rust_resolution_unit_summary_versions AS sibling_version
      INDEXED BY rust_resolution_unit_summary_versions_manifest
      ON sibling_version.workspace_id=current.workspace_id
@@ -212,7 +212,7 @@ WITH source(blob_id,persisted_relative_path) AS (
    AND blob.generation=version.generation
   WHERE mask.storage_language='rust' AND mask.persisted_relative_path=?1
 )
-SELECT DISTINCT roots.rel_path, owner.workspace_id, owner.generation, owner.topology_id,
+SELECT DISTINCT roots.rel_path, owner.workspace_id, owner.generation,
  owner.unit_key, owner.summary_id, authority.summary_digest, authority.output_digest,
  authority.producer_epoch, authority.derivation_identity,
  source_placement.member_ordinal, source_placement.module_path,
@@ -321,7 +321,7 @@ const OVERLAY_FRONTIER_SQL: &str = "SELECT 1 FROM temp.selected_rust_added_edges
 // available to reverse discovery; forward confirmation checks each candidate.
 #[doc(hidden)]
 pub const SAME_BLOB_TYPE_EXPORTS_SQL: &str = r#"
-SELECT owner.topology_id, owner.unit_key, exports.module_path, 'type',
+SELECT owner.summary_id, owner.unit_key, exports.module_path, exports.namespace,
        exports.name, exports.visibility, 0
 FROM source_native_declaration_bridges AS export_bridge
 CROSS JOIN source_declaration_units AS export_unit
@@ -370,14 +370,14 @@ LEFT JOIN main.resolution_unit_summary_exports AS shared_export
  AND shared_export.namespace=exports.namespace
  AND shared_export.target_kind='own'
 WHERE export_bridge.blob_id=?1
-  AND exports.namespace='type' AND exports.name=?2
+  AND exports.namespace IN ('type','value') AND exports.name=?2
   AND export_bridge.source_site<>?3
   AND (exports.visibility<>'public' OR shared_export.identity_id IS NOT NULL)
 "#;
 #[doc(hidden)]
-pub const IMPORTS_SQL: &str = "SELECT DISTINCT sources.blob_id, route.bound_name, CASE WHEN sources.blob_id=bound_member.blob_id THEN route.binder_scope END, owner.topology_id, owner.unit_key, route.module_path FROM main.rust_resolution_unit_summary_import_routes AS route INDEXED BY rust_resolution_unit_summary_import_routes_target_identity CROSS JOIN selected_rust_unit_summaries AS owner ON owner.summary_id=route.summary_id CROSS JOIN main.resolution_unit_summary_members AS bound_member ON bound_member.summary_id=route.summary_id AND bound_member.member_ordinal=route.member_ordinal CROSS JOIN temp.rust_unit_summary_placements AS placement ON placement.summary_id=route.summary_id AND placement.module_path=route.module_path CROSS JOIN main.resolution_unit_summary_members AS sources ON sources.summary_id=placement.summary_id AND sources.member_ordinal=placement.member_ordinal WHERE route.target_unit_key=?1 AND route.target_module_path=?2 AND route.target_name=?3";
+pub const IMPORTS_SQL: &str = "SELECT DISTINCT sources.blob_id, route.bound_name, CASE WHEN sources.blob_id=bound_member.blob_id THEN route.binder_scope END, owner.summary_id, owner.unit_key, route.module_path FROM main.rust_resolution_unit_summary_import_routes AS route INDEXED BY rust_resolution_unit_summary_import_routes_target_identity CROSS JOIN selected_rust_unit_summaries AS owner ON owner.summary_id=route.summary_id CROSS JOIN main.resolution_unit_summary_members AS bound_member ON bound_member.summary_id=route.summary_id AND bound_member.member_ordinal=route.member_ordinal CROSS JOIN temp.rust_unit_summary_placements AS placement ON placement.summary_id=route.summary_id AND placement.module_path=route.module_path CROSS JOIN main.resolution_unit_summary_members AS sources ON sources.summary_id=placement.summary_id AND sources.member_ordinal=placement.member_ordinal WHERE route.target_unit_key=?1 AND route.target_module_path=?2 AND route.target_name=?3 AND route.namespace=?4";
 #[doc(hidden)]
-pub const GLOBS_SQL: &str = "SELECT DISTINCT sources.blob_id, CASE WHEN sources.blob_id=bound_member.blob_id THEN route.binder_scope END, owner.topology_id, owner.unit_key, route.module_path FROM main.rust_resolution_unit_summary_glob_imports AS route INDEXED BY rust_resolution_unit_summary_glob_imports_target_identity CROSS JOIN selected_rust_unit_summaries AS owner ON owner.summary_id=route.summary_id CROSS JOIN main.resolution_unit_summary_members AS bound_member ON bound_member.summary_id=route.summary_id AND bound_member.member_ordinal=route.member_ordinal CROSS JOIN temp.rust_unit_summary_placements AS placement ON placement.summary_id=route.summary_id AND placement.module_path=route.module_path CROSS JOIN main.resolution_unit_summary_members AS sources ON sources.summary_id=placement.summary_id AND sources.member_ordinal=placement.member_ordinal WHERE route.target_unit_key=?1 AND route.target_module_path=?2";
+pub const GLOBS_SQL: &str = "SELECT DISTINCT sources.blob_id, CASE WHEN sources.blob_id=bound_member.blob_id THEN route.binder_scope END, owner.summary_id, owner.unit_key, route.module_path FROM main.rust_resolution_unit_summary_glob_imports AS route INDEXED BY rust_resolution_unit_summary_glob_imports_target_identity CROSS JOIN selected_rust_unit_summaries AS owner ON owner.summary_id=route.summary_id CROSS JOIN main.resolution_unit_summary_members AS bound_member ON bound_member.summary_id=route.summary_id AND bound_member.member_ordinal=route.member_ordinal CROSS JOIN temp.rust_unit_summary_placements AS placement ON placement.summary_id=route.summary_id AND placement.module_path=route.module_path CROSS JOIN main.resolution_unit_summary_members AS sources ON sources.summary_id=placement.summary_id AND sources.member_ordinal=placement.member_ordinal WHERE route.target_unit_key=?1 AND route.target_module_path=?2";
 #[doc(hidden)]
 pub const MODULE_SOURCES_SQL: &str = r#"
 SELECT members.blob_id
@@ -409,21 +409,28 @@ CROSS JOIN selected_rust_unit_members AS members
 WHERE target.blob_id=?1
 "#;
 const TEXTUAL_MACRO_INVOCATION_RANGES_SQL: &str = "SELECT selected.persisted_relative_path, invocation.start_byte, invocation.macro_name FROM source_rust_macro_invocations AS invocation CROSS JOIN temp.selected_resolution_mounts AS selected ON selected.blob_id=invocation.blob_id WHERE invocation.blob_id=?1 AND invocation.macro_name=?2 AND selected.storage_language='rust'";
+// The target and authority form one range seek. Resolve coverage once before
+// entering the reverse exposure loop.
 #[doc(hidden)]
 pub const ROOT_REFERENCES_SQL: &str = r#"
-SELECT members.blob_id, routes.reference_source_site
-FROM main.rust_resolution_unit_summary_root_routes AS routes
-  INDEXED BY rust_resolution_unit_summary_root_routes_target
-CROSS JOIN main.resolution_unit_summary_members AS members
-  ON members.summary_id=routes.summary_id AND members.member_ordinal=routes.member_ordinal
-WHERE routes.target_unit_key=?1 AND routes.target_module_path=?2
-  AND routes.target_name=?3
-  AND EXISTS(SELECT 1 FROM selected_rust_unit_summary_route_owners AS owner
-    WHERE owner.summary_id=routes.summary_id)
-  AND EXISTS(SELECT 1 FROM temp.selected_resolution_mounts AS selected
-    INDEXED BY selected_resolution_mounts_blob_ordinal
-    WHERE selected.blob_id=members.blob_id AND selected.storage_language='rust'
-      AND selected.persisted_relative_path=members.rel_path)
+SELECT route.blob_id, route.reference_source_site
+FROM main.rust_placement_root_routes AS route
+ INDEXED BY rust_placement_root_routes_target
+CROSS JOIN main.rust_placement_root_route_seals AS seal
+ ON seal.summary_id=route.summary_id AND seal.rel_path=route.rel_path
+ AND seal.blob_id=route.blob_id AND seal.authority_digest=route.authority_digest
+ AND seal.derivation_identity=?5
+CROSS JOIN main.resolution_unit_summary_members AS member
+ ON member.summary_id=route.summary_id AND member.member_ordinal=route.member_ordinal
+ AND member.rel_path=route.rel_path
+WHERE route.target_unit_key=?1 AND route.target_module_path=?2
+ AND route.target_name=?3 AND route.authority_digest=?4
+ AND EXISTS(SELECT 1 FROM temp.selected_rust_unit_summaries AS owner
+   WHERE owner.summary_id=route.summary_id)
+ AND EXISTS(SELECT 1 FROM temp.selected_resolution_mounts AS mount
+   INDEXED BY selected_resolution_mounts_blob_ordinal
+   WHERE mount.blob_id=route.blob_id AND mount.storage_language='rust'
+     AND mount.persisted_relative_path=route.rel_path)
 "#;
 /// Which selected Rust blobs carry a reference that looks one shared identity
 /// up. This is the tier-1 discovery half of every cross-blob reverse question:
@@ -622,11 +629,15 @@ fn materialize_gap_candidate_sites(
         )
         .collect::<Vec<_>>();
     if !target.owner_is_type_scope() {
-        names.extend(target_names.iter().flat_map(|(topology, module, name)| {
-            namespaces
+        names.extend(
+            target_names
                 .iter()
-                .map(move |namespace| serde_json::json!([name, namespace, topology, module]))
-        }));
+                .flat_map(|(crate_summary, module, name)| {
+                    namespaces.iter().map(move |namespace| {
+                        serde_json::json!([name, namespace, crate_summary, module])
+                    })
+                }),
+        );
     }
     names.sort_by_key(|name| name.to_string());
     names.dedup();
@@ -645,7 +656,7 @@ fn materialize_gap_candidate_sites(
             selected
                 .ready
                 .inventory
-                .with_owned_temp_write(|connection| {
+                .with_owned_gap_candidate_write(|connection| {
                     // Rows left by an earlier execution for this target must not mix
                     // with this one.
                     connection
@@ -720,7 +731,7 @@ fn release_gap_candidate_sites(
         selected
             .ready
             .inventory
-            .with_owned_temp_write(|connection| {
+            .with_owned_gap_candidate_write(|connection| {
                 connection
                     .prepare_cached(RELEASE_GAP_CANDIDATE_SITES_SQL)?
                     .execute([sites.key])?;
@@ -1505,7 +1516,10 @@ fn target_scoped_reference_inventory_gaps(
                         );
                         open_sites.push(
                             crate::analyzer::resolution::reference_vocabulary::OpenInventorySite {
-                                reason_kind: gap_origin_from_code(origin).kind().label().to_owned(),
+                                reason_kind: gap_origin_from_code(origin)?
+                                    .kind()
+                                    .label()
+                                    .to_owned(),
                                 file: mount.persisted_relative_path().to_owned(),
                                 line: u32::try_from(line).expect("source line fits u32"),
                                 macro_name,
@@ -1621,14 +1635,82 @@ pub(crate) const MACRO_TEXTUAL_CLOSURE_SQL: &str =
 pub(crate) const CALL_ARITY_SQL: &str = include_str!("rust_reverse_call_arity.sql");
 pub(crate) const CALL_SHAPE_SQL: &str = include_str!("rust_reverse_call_shape.sql");
 
+enum RustReverseTargetActivation {
+    Active,
+    Unknown,
+    Inactive {
+        satisfiable_condition: Option<brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition>,
+        blob: i64,
+        site: i64,
+    },
+}
+
 impl SelectedResolutionOperation<'_, '_> {
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    fn resolve_site_line(
+        &self,
+        sources: &mut HashMap<ProjectFile, Option<(String, Vec<usize>)>>,
+        file: &ProjectFile,
+        blob_id: i64,
+        source_site: i64,
+    ) -> Result<Option<u32>> {
+        let conn = self.ready.inventory.connection();
+        let start_byte = conn
+            .prepare_cached("SELECT start_byte FROM resolution_sites WHERE blob_id=?1 AND site=?2")?
+            .query_row(params![blob_id, source_site], |row| {
+                row.get::<_, Option<i64>>(0)
+            })
+            .optional()?
+            .flatten();
+        let start_byte = match start_byte {
+            Some(byte) => Some(byte),
+            None => conn
+                .prepare_cached(
+                    "SELECT r.start_byte \
+                     FROM source_native_declaration_bridges AS b \
+                     JOIN source_declaration_units AS u \
+                       ON u.blob_id = b.blob_id AND u.declaration_id = b.declaration_id \
+                     JOIN unit_ranges AS r \
+                       ON r.blob_id = u.blob_id AND r.unit_key = u.unit_key \
+                     WHERE b.blob_id = ?1 AND b.source_site = ?2 \
+                     ORDER BY r.ordinal \
+                     LIMIT 1",
+                )?
+                .query_row(params![blob_id, source_site], |row| row.get::<_, i64>(0))
+                .optional()?,
+        };
+        let Some(start_byte) = start_byte else {
+            return Ok(None);
+        };
+        let Ok(start) = usize::try_from(start_byte) else {
+            return Ok(None);
+        };
+        let entry = sources.entry(file.clone()).or_insert_with(|| {
+            brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
+                self.ready.project.read_source(file)
+            })
+            .ok()
+            .map(|source| {
+                let starts = brokk_bifrost_core::text_utils::compute_line_starts(&source);
+                (source, starts)
+            })
+        });
+        let Some((source, starts)) = entry.as_ref().filter(|(source, _)| start <= source.len())
+        else {
+            return Ok(None);
+        };
+        let (line, _) =
+            brokk_bifrost_core::text_utils::line_column_for_offset(source, starts, start);
+        Ok(u32::try_from(line).ok())
+    }
+
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn reverse_target_activation(
         &self,
         definition: SemanticId,
         target: &CodeUnit,
         cancellation: &CancellationToken,
-    ) -> Result<brokk_bifrost_rust::selected_context::RustSelectedActivation> {
+    ) -> Result<RustReverseTargetActivation> {
         use brokk_bifrost_rust::selected_context::RustSelectedActivation;
         let lexical = self.ready.lexical_source();
         let Some(SelectedSemanticProvenance::FragmentLocal(local)) =
@@ -1636,7 +1718,7 @@ impl SelectedResolutionOperation<'_, '_> {
         else {
             // Absent provenance and an interior this reader could not produce
             // both leave the activation undecided.
-            return Ok(RustSelectedActivation::Unknown);
+            return Ok(RustReverseTargetActivation::Unknown);
         };
         let conn = self.ready.inventory.connection();
         let mount = self
@@ -1647,7 +1729,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 SelectedRustDefinitionProjection::Complete(mut units) => {
                     units.pop().expect("one overlay target")
                 }
-                _ => return Ok(RustSelectedActivation::Unknown),
+                _ => return Ok(RustReverseTargetActivation::Unknown),
             };
             self.persisted_reverse_target(&mount, &target, cancellation)?
         } else {
@@ -1656,11 +1738,12 @@ impl SelectedResolutionOperation<'_, '_> {
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
             )?)
         }) else {
-            return Ok(RustSelectedActivation::Unknown);
+            return Ok(RustReverseTargetActivation::Unknown);
         };
         let mut statement = conn.prepare_cached(BASE_TARGET_ACTIVATION_SQL)?;
         let mut activation = RustSelectedActivation::Inactive;
         let mut found = false;
+        let mut refuted_conditions = Vec::new();
         for row in statement.query_map(params![blob, site], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -1683,9 +1766,11 @@ impl SelectedResolutionOperation<'_, '_> {
                 brokk_bifrost_rust::cfg::crate_activation(&atoms, &condition)
             };
             match selected {
-                RustSelectedActivation::Active => return Ok(selected),
+                RustSelectedActivation::Active => return Ok(RustReverseTargetActivation::Active),
                 RustSelectedActivation::Unknown => activation = selected,
-                RustSelectedActivation::Inactive => {}
+                RustSelectedActivation::Inactive => {
+                    refuted_conditions.push(condition);
+                }
             }
         }
         let activation = if found {
@@ -1718,17 +1803,31 @@ impl SelectedResolutionOperation<'_, '_> {
                     SelectedRustDefinitionProjection::Complete(units)
                         if units.iter().any(|unit| unit == target) =>
                     {
-                        return Ok(RustSelectedActivation::Active);
+                        return Ok(RustReverseTargetActivation::Active);
                     }
                     SelectedRustDefinitionProjection::Complete(_) => {}
                     SelectedRustDefinitionProjection::Unavailable
                     | SelectedRustDefinitionProjection::Cancelled => {
-                        return Ok(RustSelectedActivation::Unknown);
+                        return Ok(RustReverseTargetActivation::Unknown);
                     }
                 }
             }
         }
-        Ok(activation)
+        match activation {
+            RustSelectedActivation::Active => Ok(RustReverseTargetActivation::Active),
+            RustSelectedActivation::Unknown => Ok(RustReverseTargetActivation::Unknown),
+            RustSelectedActivation::Inactive => {
+                let satisfiable_condition = refuted_conditions
+                    .into_iter()
+                    .filter(|c| !brokk_bifrost_rust::cfg::is_unsatisfiable(c))
+                    .min_by_key(|c| c.to_string());
+                Ok(RustReverseTargetActivation::Inactive {
+                    satisfiable_condition,
+                    blob,
+                    site,
+                })
+            }
+        }
     }
 
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -1745,6 +1844,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 row.get::<_, i64>(0)
             })
             .optional()?;
+        let target_key = target.physical_declaration_key();
         let mut coordinate = None;
         if let Some(blob) = base {
             let SelectedDefinitionSemanticReadOutcome::Ready(rows) = self
@@ -1756,7 +1856,7 @@ impl SelectedResolutionOperation<'_, '_> {
             };
             let units = RustMountUnits::new(&self.ready, mount)?;
             for (definition, row) in rows {
-                if units.unit(&row)? == *target {
+                if units.unit(&row)?.physical_declaration_key() == target_key {
                     assert!(
                         coordinate.is_none(),
                         "one target has one persisted base declaration"
@@ -1828,6 +1928,7 @@ impl SelectedResolutionOperation<'_, '_> {
         &self,
         mount: &SelectedResolutionOperationMount,
         name: &str,
+        include_root_demands: bool,
         cancellation: &CancellationToken,
     ) -> Result<Vec<SelectedSemanticLocator>> {
         let conn = self.ready.inventory.connection();
@@ -1841,12 +1942,17 @@ impl SelectedResolutionOperation<'_, '_> {
         let Some(groups) = read_reverse_candidates(self, &keys, cancellation)? else {
             return Ok(Vec::new());
         };
+        let root_sites = if include_root_demands {
+            self.blob_root_demand_reference_sites(blob, name, cancellation)?
+        } else {
+            Vec::new()
+        };
         let mut locators = Vec::new();
         for site in groups
             .into_iter()
             .flatten()
             .map(|candidate| candidate.site)
-            .chain(self.blob_root_demand_reference_sites(blob, name, cancellation)?)
+            .chain(root_sites)
         {
             locators.push(SelectedSemanticLocator::new(
                 "rust",
@@ -1955,6 +2061,7 @@ impl SelectedResolutionOperation<'_, '_> {
             .rust_reverse_candidate_set_with_reason(target, extra_names, cancellation)?
             .ok())
     }
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn rust_reverse_candidate_set_with_reason(
         &self,
         target: &CodeUnit,
@@ -1968,13 +2075,186 @@ impl SelectedResolutionOperation<'_, '_> {
     > {
         #[cfg(any(test, feature = "test-support"))]
         CANDIDATE_SET_ENUMERATIONS.with(|count| count.set(count.get() + 1));
-        super::reverse_nomination::nominate_reverse_target_with_reason(
+        let _read = self.ready.inventory.derivation_read()?;
+        let conn = self.ready.inventory.connection();
+        let has_rust_mounts = self
+            .ready
+            .content_mounts
+            .iter()
+            .any(|mount| mount.storage_language() == "rust");
+        let (disk, overlay) = if has_rust_mounts {
+            (None, self.overlay_root_routes(extra_names, cancellation)?)
+        } else {
+            (rust_root_route_coverage(conn)?, None)
+        };
+        let (persisted_roots, mounted_roots) = match overlay {
+            Some(OverlayRootCoverage::Disk(base)) => (Some(*base), None),
+            Some(OverlayRootCoverage::Matching { base, routes }) => (Some(*base), Some(routes)),
+            Some(OverlayRootCoverage::Changed(_)) => (None, None),
+            None => (disk, None),
+        };
+        let rename_spellings = if mounted_roots.is_some()
+            && matches!(
+                self.rust_overlay_root_routes.get(),
+                Some(Some(OverlayRootCoverage::Changed(_)))
+            ) {
+            <&[String; 2]>::try_from(extra_names).ok()
+        } else {
+            None
+        };
+        let hooks = RustReverseNominationHooks {
+            operation: self,
+            persisted_roots,
+            mounted_roots,
+            compare_spellings: !extra_names.is_empty(),
+            rename_spellings,
+            renamed_target: Cell::new(false),
+            rename_exposures: RefCell::default(),
+            definition: Cell::new(None),
+            unmapped_target: Cell::new(false),
+            mounted_sites: RefCell::default(),
+        };
+        let mut result = super::reverse_nomination::nominate_reverse_target_with_reason(
             self,
-            &RustReverseNominationHooks(self),
+            &hooks,
             target,
             extra_names,
             cancellation,
-        )
+        )?;
+        if let (Some(routes), Ok(candidates), Some(definition)) =
+            (mounted_roots, &mut result, hooks.definition.get())
+            && std::iter::once(target.identifier())
+                .chain(extra_names.iter().map(String::as_str))
+                .chain(candidates.names.iter().map(|(_, _, name)| name.as_str()))
+                .any(|name| routes.can_reach_open_prefix(name))
+        {
+            candidates.completion =
+                candidates
+                    .completion
+                    .combine(&ResolutionCompletion::incomplete([
+                        ResolutionIncompleteReason::Unclassified(definition),
+                    ]));
+        }
+        if let (Some(spellings), Ok(candidates), Some(definition)) =
+            (rename_spellings, &mut result, hooks.definition.get())
+            && candidates.completion == ResolutionCompletion::Complete
+            && !edited_imports_stay_in_rename_frontier(
+                self,
+                spellings,
+                &hooks.rename_exposures.borrow(),
+                cancellation,
+            )?
+        {
+            candidates.completion =
+                candidates
+                    .completion
+                    .combine(&ResolutionCompletion::incomplete([
+                        ResolutionIncompleteReason::Unclassified(definition),
+                    ]));
+        }
+        if let Ok(candidates) = &mut result {
+            for (path, blob, site) in hooks.mounted_sites.into_inner() {
+                let Some(observations) = hooks
+                    .operation
+                    .ready
+                    .lexical_source()
+                    .type_identity_observation_sites(
+                        blob,
+                        ResolutionSiteId::new(site),
+                        cancellation,
+                    )?
+                else {
+                    return Ok(Err(crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition));
+                };
+                for site in std::iter::once(ResolutionSiteId::new(site)).chain(observations) {
+                    candidates.locators.push(SelectedSemanticLocator::new(
+                        "rust",
+                        &path,
+                        site,
+                        LoweredSemanticRole::Reference,
+                    ));
+                }
+            }
+            if mounted_roots.is_some() {
+                candidates.locators.sort_unstable();
+                candidates.locators.dedup();
+            }
+        }
+        Ok(result)
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    fn overlay_root_routes(
+        &self,
+        extra_names: &[String],
+        cancellation: &CancellationToken,
+    ) -> Result<Option<&OverlayRootCoverage>> {
+        let conn = self.ready.inventory.connection();
+        // Content admission can retain a persisted mount for identical bytes.
+        // In that case this operation still has ordinary disk coverage.
+        if self.rust_overlay_root_routes.get().is_none() {
+            let coverage = if let Some(base) = rust_root_route_coverage(conn)? {
+                Some(OverlayRootCoverage::Disk(base))
+            } else {
+                match rust_overlay_root_coverage(conn)? {
+                    Some((base, true)) => {
+                        super::super::rust_placement_root_routes::resolve_overlay_routes(
+                            conn,
+                            &base.0,
+                            cancellation,
+                        )?
+                        .map(|routes| OverlayRootCoverage::Matching { base, routes })
+                    }
+                    Some((base, false)) => Some(OverlayRootCoverage::Changed(base)),
+                    None => None,
+                }
+            };
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            self.rust_overlay_root_routes.get_or_init(|| coverage);
+        }
+        let coverage = self.rust_overlay_root_routes.get().and_then(Option::as_ref);
+        let (Some(OverlayRootCoverage::Changed(base)), Ok(names)) =
+            (coverage, <&[String; 2]>::try_from(extra_names))
+        else {
+            return Ok(coverage);
+        };
+        if names[0] == names[1] {
+            return Ok(coverage);
+        }
+        if let Some(cached) = self.rust_rename_root_routes.get() {
+            return Ok(if cached.names == *names {
+                cached.coverage.as_ref().or(coverage)
+            } else {
+                coverage
+            });
+        }
+        let routes = if rust_overlay_is_spelling_edit(conn, names, cancellation)? {
+            super::super::rust_placement_root_routes::resolve_overlay_routes(
+                conn,
+                &base.0,
+                cancellation,
+            )?
+            .map(|routes| OverlayRootCoverage::Matching {
+                base: *base,
+                routes,
+            })
+        } else {
+            None
+        };
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        Ok(self
+            .rust_rename_root_routes
+            .get_or_init(|| RenameRootCoverage {
+                names: names.clone(),
+                coverage: routes,
+            })
+            .coverage
+            .as_ref()
+            .or(coverage))
     }
 
     /// The relative paths of the files whose reference-inventory gaps may
@@ -2023,9 +2303,464 @@ impl SelectedResolutionOperation<'_, '_> {
     }
 }
 
-struct RustReverseNominationHooks<'a, 'store, 'input>(
-    &'a SelectedResolutionOperation<'store, 'input>,
-);
+type RootRouteCoverage = ([u8; 32], [u8; 32]);
+
+/// Validate once before the target loop. A certificate counts file groups,
+/// including empty products. Missing placements, mounts or seals invalidate it.
+#[doc(hidden)]
+pub const ROOT_ROUTE_COVERAGE_SQL: &str = r#"
+SELECT coverage.authority_digest,coverage.derivation_identity
+FROM temp.selected_rust_root_route_coverage coverage
+WHERE coverage.expected_file_count = (
+ SELECT CASE WHEN COUNT(*)=COUNT(verified) THEN COUNT(*) ELSE -1 END
+ FROM (
+  SELECT CASE
+   WHEN COUNT(*)=COUNT(attributes.placement) AND COUNT(*)=seal.placement_count
+   THEN 1 END AS verified
+  FROM temp.selected_rust_unit_summaries unit
+  CROSS JOIN main.resolution_unit_summary_placements placed ON placed.summary_id=unit.summary_id
+  CROSS JOIN main.resolution_unit_summary_members member USING(summary_id,member_ordinal)
+  LEFT JOIN main.rust_resolution_unit_summary_placement_attributes attributes
+   USING(summary_id,container_path,member_ordinal)
+  LEFT JOIN temp.selected_resolution_mounts mount ON mount.storage_language='rust'
+   AND mount.persisted_relative_path=member.rel_path
+  LEFT JOIN main.rust_placement_root_route_seals seal
+   ON seal.summary_id=unit.summary_id AND seal.rel_path=member.rel_path AND seal.blob_id=mount.blob_id
+   AND seal.authority_digest=coverage.authority_digest AND seal.derivation_identity=coverage.derivation_identity
+  WHERE attributes.placement IS NULL OR attributes.placement<>'enum_declaration'
+  GROUP BY unit.summary_id,member.rel_path,mount.blob_id
+ ))
+"#;
+
+// The retained revision still needs every seal. A replacement can stand in
+// for an exact masked file only after admission has mounted its complete
+// interior. Matching surfaces let unchanged files keep their indexed
+// endpoints. A changed surface leaves ordinary reverse coverage open.
+const OVERLAY_ROOT_ROUTE_COVERAGE_SQL: &str = r#"
+SELECT coverage.authority_digest, coverage.derivation_identity, NOT EXISTS (
+ SELECT 1 FROM temp.selected_resolution_overlay_masks mask
+ JOIN temp.selected_resolution_mounts mount ON mount.storage_language=mask.storage_language
+  AND mount.persisted_relative_path=mask.persisted_relative_path
+ LEFT JOIN main.blobs base ON base.blob_oid=mask.masked_blob_oid AND base.lang='rust'
+  AND base.generation=mount.generation AND base.parse_variant=x''
+ LEFT JOIN main.surface_sets prior ON prior.blob_id=base.id AND prior.list_digest=?1
+ LEFT JOIN main.surface_sets current ON current.blob_id=mount.blob_id AND current.list_digest=?1
+ WHERE mask.storage_language='rust' AND (base.id IS NULL OR (
+  base.id<>mount.blob_id AND (
+   prior.fingerprint IS NULL OR current.fingerprint IS NULL OR prior.fingerprint<>current.fingerprint
+  )))
+)
+FROM temp.selected_rust_base_root_route_coverage coverage
+WHERE coverage.expected_file_count = (
+ SELECT CASE WHEN COUNT(*)=COUNT(verified) THEN COUNT(*) ELSE -1 END
+ FROM (
+  SELECT CASE WHEN COUNT(*)=COUNT(attributes.placement)
+   AND COUNT(*)=seal.placement_count AND (
+    (mount.file_version_id IS NOT NULL AND mount.blob_id=attachment.id)
+    OR (mount.file_version_id IS NULL AND mask.masked_blob_oid=attachment.blob_oid)
+   ) THEN 1 END AS verified
+  FROM temp.selected_rust_unit_summaries unit
+  CROSS JOIN main.resolution_unit_summary_placements placed ON placed.summary_id=unit.summary_id
+  CROSS JOIN main.resolution_unit_summary_members member USING(summary_id,member_ordinal)
+  LEFT JOIN main.rust_resolution_unit_summary_placement_attributes attributes
+   USING(summary_id,container_path,member_ordinal)
+  LEFT JOIN main.workspace_file_versions file INDEXED BY idx_workspace_file_versions_snapshot_kind
+   ON file.workspace_id=coverage.workspace_id AND file.lang='rust' AND file.generation=coverage.generation
+   AND file.input_kind='source' AND file.rel_path=member.rel_path AND file.valid_from<=coverage.revision
+   AND (file.valid_until IS NULL OR coverage.revision<file.valid_until)
+  LEFT JOIN main.blobs attachment ON attachment.blob_oid=file.blob_oid
+   AND attachment.lang=file.lang AND attachment.generation=file.generation AND attachment.parse_variant=x''
+  LEFT JOIN temp.selected_resolution_mounts mount ON mount.storage_language='rust'
+   AND mount.persisted_relative_path=member.rel_path
+  LEFT JOIN temp.selected_resolution_overlay_masks mask ON mask.storage_language='rust'
+   AND mask.persisted_relative_path=member.rel_path
+  LEFT JOIN main.rust_placement_root_route_seals seal
+   ON seal.summary_id=unit.summary_id AND seal.rel_path=member.rel_path AND seal.blob_id=attachment.id
+   AND seal.authority_digest=coverage.authority_digest AND seal.derivation_identity=coverage.derivation_identity
+  WHERE attributes.placement IS NULL OR attributes.placement<>'enum_declaration'
+  GROUP BY unit.summary_id,member.rel_path,attachment.id
+ ))
+ AND NOT EXISTS (
+  SELECT 1 FROM temp.selected_resolution_overlay_masks mask
+  LEFT JOIN main.workspace_file_versions base ON base.file_version_id=mask.masked_file_version_id
+   AND base.workspace_id=coverage.workspace_id AND base.generation=coverage.generation
+   AND base.lang=mask.storage_language AND base.input_kind='source' AND base.rel_path=mask.persisted_relative_path
+   AND base.valid_from<=coverage.revision AND (base.valid_until IS NULL OR coverage.revision<base.valid_until)
+   AND base.blob_oid=mask.masked_blob_oid AND unhex(base.projection_digest)=mask.masked_projection_digest
+  LEFT JOIN temp.selected_resolution_mounts mount ON mount.storage_language=mask.storage_language
+   AND mount.persisted_relative_path=mask.persisted_relative_path
+  WHERE mask.storage_language='rust' AND (mask.intent<>'replacement'
+   OR base.file_version_id IS NULL OR mount.mount_ordinal IS NULL OR mount.file_version_id IS NOT NULL)
+ )
+ AND NOT EXISTS (
+  SELECT 1 FROM temp.selected_resolution_mounts mount
+  LEFT JOIN temp.selected_resolution_overlay_masks mask
+   ON mask.storage_language=mount.storage_language AND mask.persisted_relative_path=mount.persisted_relative_path
+  LEFT JOIN main.resolution_fragment_interiors interior ON interior.blob_id=mount.blob_id
+   AND interior.interior_digest=mount.interior_digest AND interior.publication_state='complete'
+  WHERE mount.storage_language='rust' AND mount.file_version_id IS NULL AND (
+   mask.masked_file_version_id IS NULL
+   OR interior.expected_root_route_segment_count IS NOT (
+    SELECT COUNT(*) FROM main.resolution_root_route_segments segment WHERE segment.blob_id=mount.blob_id)
+   OR interior.expected_semantic_site_count IS NOT (
+    SELECT COUNT(*) FROM main.resolution_semantic_sites site WHERE site.blob_id=mount.blob_id))
+ )
+"#;
+
+fn rust_overlay_root_coverage(
+    conn: &rusqlite::Connection,
+) -> Result<Option<(RootRouteCoverage, bool)>> {
+    use rusqlite::OptionalExtension;
+
+    Ok(conn
+        .prepare_cached(OVERLAY_ROOT_ROUTE_COVERAGE_SQL)?
+        .query_row(
+            [super::super::surface_relations::surface_list_digest("rust")],
+            |row| Ok(((row.get(0)?, row.get(1)?), row.get(2)?)),
+        )
+        .optional()?)
+}
+
+fn rust_root_route_coverage(conn: &rusqlite::Connection) -> Result<Option<RootRouteCoverage>> {
+    use rusqlite::OptionalExtension;
+    Ok(conn
+        .prepare_cached(ROOT_ROUTE_COVERAGE_SQL)?
+        .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?)
+}
+
+pub(super) enum OverlayRootCoverage {
+    Disk(RootRouteCoverage),
+    Matching {
+        base: RootRouteCoverage,
+        routes: super::super::rust_placement_root_routes::OverlayRoutes,
+    },
+    Changed(RootRouteCoverage),
+}
+
+pub(super) struct RenameRootCoverage {
+    names: [String; 2],
+    coverage: Option<OverlayRootCoverage>,
+}
+
+const CHANGED_RENAME_MOUNTS: &str = r#"
+SELECT base.id,mount.blob_id,mount.persisted_relative_path
+FROM temp.selected_resolution_overlay_masks mask
+CROSS JOIN temp.selected_resolution_mounts mount ON mount.storage_language=mask.storage_language
+ AND mount.persisted_relative_path=mask.persisted_relative_path
+CROSS JOIN main.blobs base ON base.blob_oid=mask.masked_blob_oid
+ AND base.lang='rust' AND base.generation=mount.generation AND base.parse_variant=x''
+LEFT JOIN main.surface_sets prior ON prior.blob_id=base.id AND prior.list_digest=?1
+LEFT JOIN main.surface_sets current ON current.blob_id=mount.blob_id AND current.list_digest=?1
+WHERE mask.storage_language='rust' AND base.id<>mount.blob_id
+ AND (prior.fingerprint IS NULL OR current.fingerprint IS NULL OR prior.fingerprint<>current.fingerprint)
+"#;
+
+// A named import of the new spelling can acquire the renamed declaration
+// even when its old route was unresolved or led to a different target.
+// Inspect the base imports so a counterfactual's own edited imports of the
+// renamed declaration do not trigger this guard.
+const BASE_IMPORT_OF_RENAME_SPELLING: &str = r#"
+SELECT 1
+FROM main.source_imports AS imports INDEXED BY idx_source_imports_identifier
+CROSS JOIN temp.selected_resolution_mounts AS mount
+ INDEXED BY selected_resolution_mounts_blob_ordinal
+ ON mount.blob_id=imports.blob_id AND mount.storage_language='rust'
+ AND mount.file_version_id IS NOT NULL
+WHERE imports.identifier=?1 AND NOT imports.is_wildcard
+ AND imports.path_kind='namespace'
+UNION ALL
+SELECT 1
+FROM temp.selected_resolution_overlay_masks AS mask
+CROSS JOIN temp.selected_resolution_mounts AS mount
+ ON mount.storage_language=mask.storage_language
+ AND mount.persisted_relative_path=mask.persisted_relative_path
+CROSS JOIN main.blobs AS blob ON blob.blob_oid=mask.masked_blob_oid
+ AND blob.lang='rust' AND blob.generation=mount.generation AND blob.parse_variant=x''
+CROSS JOIN main.source_imports AS imports INDEXED BY idx_source_imports_identifier
+ ON imports.blob_id=blob.id
+WHERE mask.storage_language='rust' AND imports.identifier=?1
+ AND NOT imports.is_wildcard AND imports.path_kind='namespace'
+LIMIT 1
+"#;
+
+// A new spelling can acquire a binding in a namespace the base route
+// publisher rejected. The source terminal headers find those qualified
+// demands without consulting the old binding authority.
+const RENAME_ROOT_DEMANDS_SQL: &str = r#"
+SELECT mount.blob_id, route.reference_source_site
+FROM main.resolution_identities AS identity INDEXED BY resolution_identities_spelling
+CROSS JOIN main.resolution_path_terminal_headers AS header
+ INDEXED BY resolution_path_terminal_headers_search
+ ON header.direction='reverse' AND header.identity_id=identity.id
+ AND header.symbol_fixed_count>=3
+CROSS JOIN temp.selected_resolution_mounts AS mount
+ INDEXED BY selected_resolution_mounts_blob_ordinal
+ ON mount.blob_id=header.blob_id AND mount.storage_language='rust'
+CROSS JOIN main.resolution_paths AS path INDEXED BY resolution_paths_root_terminal
+ ON path.blob_id=header.blob_id AND path.root_terminal=identity.id
+CROSS JOIN main.resolution_root_route_segments AS route
+ ON route.blob_id=path.blob_id AND route.path_key=path.path
+ AND route.terminal_spelling=identity.spelling
+WHERE identity.spelling=?1 AND identity.semantic_language=?2
+"#;
+
+// Join the source import through its stable surface coordinate. Dense import
+// ids belong to one blob and can differ even when a summary is carried.
+const EDITED_RENAME_IMPORTS_SQL: &str = r#"
+SELECT base_id.surface_ordinal,replacement.identifier
+FROM main.source_imports AS original INDEXED BY idx_source_imports_identifier
+LEFT JOIN main.surface_sets AS base ON base.blob_id=original.blob_id AND base.list_digest=?3
+LEFT JOIN main.surface_ids AS base_id ON base_id.set_id=base.set_id AND base_id.id_space=4
+ AND base_id.dense_id=original.import_id
+LEFT JOIN main.surface_sets AS edited ON edited.blob_id=?2 AND edited.list_digest=?3
+LEFT JOIN main.surface_ids AS edited_id INDEXED BY sqlite_autoindex_surface_ids_2 ON edited_id.set_id=edited.set_id AND edited_id.id_space=4
+ AND edited_id.surface_ordinal=base_id.surface_ordinal
+LEFT JOIN main.source_imports AS replacement ON replacement.blob_id=?2
+ AND replacement.import_id=edited_id.dense_id
+WHERE original.blob_id=?1 AND original.identifier=?4
+ AND NOT original.is_wildcard AND original.path_kind='namespace'
+ AND replacement.identifier IS NOT ?4
+"#;
+
+// Preserve each selected member even when it has no translation or route.
+// Such a row has no target unit key and leaves the rename frontier open.
+const EDITED_RENAME_BASE_ROUTES_SQL: &str = r#"
+SELECT route.target_unit_key,route.target_module_path,route.target_name,route.namespace,
+       target.unit_key IS NULL OR container.summary_id IS NOT NULL OR route.target_name IS 'self'
+FROM main.resolution_unit_summary_members AS member
+LEFT JOIN main.surface_sets AS surface ON surface.blob_id=member.blob_id AND surface.list_digest=?3
+LEFT JOIN main.surface_ids AS import INDEXED BY sqlite_autoindex_surface_ids_2 ON import.set_id=surface.set_id AND import.id_space=4
+ AND import.surface_ordinal=?4
+LEFT JOIN main.rust_resolution_unit_summary_import_routes AS route
+ INDEXED BY rust_resolution_unit_summary_import_routes_site
+ ON route.summary_id=member.summary_id AND route.member_ordinal=member.member_ordinal
+ AND route.import_id=import.dense_id
+LEFT JOIN temp.selected_rust_unit_summaries AS target INDEXED BY selected_rust_unit_summaries_key
+ ON target.unit_key=route.target_unit_key
+LEFT JOIN main.rust_resolution_unit_summary_container_attributes AS container
+ ON container.summary_id=target.summary_id AND container.kind='module'
+ AND container.container_path=route.target_module_path || '::' || route.target_name
+WHERE member.summary_id=?1 AND member.member_ordinal=?2
+"#;
+
+// Check base declarations, exports, generated names, and Cargo extern names
+// across namespaces. The source inventory includes inactive items and uses
+// the masked original for each replacement.
+const BASE_RENAME_NAME_SQL: &str = r#"
+SELECT 1
+FROM main.rust_resolution_unit_summary_exports AS export
+ INDEXED BY rust_resolution_unit_summary_exports_name
+CROSS JOIN temp.selected_rust_unit_summaries AS unit
+ INDEXED BY selected_rust_unit_summaries_summary ON unit.summary_id=export.summary_id
+WHERE export.name=?1
+UNION ALL
+SELECT 1
+FROM main.rust_resolution_unit_summary_generated_names AS generated
+ INDEXED BY rust_resolution_unit_summary_generated_names_name
+CROSS JOIN temp.selected_rust_unit_summaries AS unit
+ INDEXED BY selected_rust_unit_summaries_summary ON unit.summary_id=generated.summary_id
+WHERE generated.name=?1
+UNION ALL
+SELECT 1
+FROM main.resolution_unit_summary_dependency_names AS dependency
+ INDEXED BY resolution_unit_summary_dependency_names_name
+CROSS JOIN temp.selected_rust_unit_summaries AS unit
+ INDEXED BY selected_rust_unit_summaries_summary ON unit.summary_id=dependency.summary_id
+WHERE dependency.name=?1
+UNION ALL
+SELECT 1
+FROM main.code_units AS declaration INDEXED BY idx_code_units_lang_identifier
+CROSS JOIN temp.selected_resolution_mounts AS mount
+ INDEXED BY selected_resolution_mounts_blob_ordinal
+ ON mount.blob_id=declaration.blob_id AND mount.storage_language='rust'
+ AND mount.file_version_id IS NOT NULL
+WHERE declaration.lang='rust' AND declaration.identifier=?1
+UNION ALL
+SELECT 1
+FROM main.code_units AS declaration INDEXED BY idx_code_units_lang_identifier
+CROSS JOIN main.blobs AS blob ON blob.id=declaration.blob_id
+CROSS JOIN main.workspace_file_versions AS version INDEXED BY idx_workspace_file_versions_blob_root
+ ON version.blob_oid=blob.blob_oid AND version.lang=blob.lang
+ AND version.generation=blob.generation AND version.input_kind='source'
+CROSS JOIN temp.selected_resolution_overlay_masks AS mask
+ ON mask.storage_language=version.lang AND mask.persisted_relative_path=version.rel_path
+ AND mask.masked_file_version_id=version.file_version_id
+WHERE declaration.lang='rust' AND declaration.identifier=?1 AND blob.parse_variant=x''
+LIMIT 1
+"#;
+
+// Imports can traverse any selected dependency of their caller, including
+// private bindings and globs. An open inventory cannot prove the new name
+// absent, even when no known base declaration uses it.
+const OPEN_RENAME_IMPORT_DOMAIN_SQL: &str = r#"
+SELECT 1
+FROM temp.selected_rust_unit_closure AS unit INDEXED BY selected_rust_unit_closure_summary
+CROSS JOIN main.rust_resolution_unit_summary_gaps AS gap ON gap.summary_id=unit.summary_id
+WHERE unit.root_unit_key=?1 AND gap.gap_kind IN (
+ 'external_dependency','unsupported_manifest','open_export_inventory','unknown_activation',
+ 'unplaced_module','duplicate_placement','unresolved_visibility','unresolved_import','unresolved_reexport')
+UNION ALL
+SELECT 1
+FROM temp.selected_rust_unit_closure AS unit INDEXED BY selected_rust_unit_closure_summary
+CROSS JOIN main.rust_resolution_unit_summary_public_surface_gaps AS gap ON gap.summary_id=unit.summary_id
+WHERE unit.root_unit_key=?1 AND gap.gap_kind IN (
+ 'external_dependency','unsupported_manifest','open_export_inventory','unknown_activation',
+ 'unplaced_module','duplicate_placement','unresolved_visibility','unresolved_import','unresolved_reexport')
+UNION ALL
+SELECT 1
+FROM temp.selected_rust_unit_closure AS unit INDEXED BY selected_rust_unit_closure_summary
+CROSS JOIN main.rust_resolution_unit_summary_binding_owners AS owner
+ ON owner.summary_id=unit.summary_id
+CROSS JOIN main.rust_resolution_unit_summary_binding_alternatives AS binding
+ INDEXED BY rust_summary_alternatives_owner
+ ON binding.summary_id=owner.summary_id AND binding.owner_handle=owner.owner_handle
+WHERE unit.root_unit_key=?1 AND binding.namespace IN ('type','value','macro') AND binding.name=?2
+UNION ALL
+SELECT 1
+FROM temp.selected_rust_unit_closure AS unit INDEXED BY selected_rust_unit_closure_summary
+CROSS JOIN main.rust_resolution_unit_summary_binding_owners AS owner
+ ON owner.summary_id=unit.summary_id
+CROSS JOIN main.rust_resolution_unit_summary_binding_blockers AS blocker
+ ON blocker.summary_id=owner.summary_id AND blocker.owner_handle=owner.owner_handle
+WHERE unit.root_unit_key=?1 AND blocker.namespace IN ('type','value','macro')
+ AND blocker.name IN ('',?2)
+LIMIT 1
+"#;
+
+// The persisted walk can explain edits to imports already reaching the
+// renamed declaration. An import retargeting any other item, especially
+// a module alias used by unchanged globs, needs a newly derived frontier.
+#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+fn edited_imports_stay_in_rename_frontier(
+    operation: &SelectedResolutionOperation<'_, '_>,
+    [old_name, new_name]: &[String; 2],
+    exposures: &BTreeSet<RustRenameExposure>,
+    cancellation: &CancellationToken,
+) -> Result<bool> {
+    let conn = operation.ready.inventory.connection();
+    let digest = super::super::surface_relations::surface_list_digest("rust");
+    let mut mounts = conn.prepare_cached(CHANGED_RENAME_MOUNTS)?;
+    let mut imports = conn.prepare_cached(EDITED_RENAME_IMPORTS_SQL)?;
+    let mut routes = conn.prepare_cached(EDITED_RENAME_BASE_ROUTES_SQL)?;
+    let mut checked_base_names = false;
+    let mut checked_units = BTreeSet::new();
+    let mut mounts = mounts.query([digest])?;
+    while let Some(mount) = mounts.next()? {
+        let base: i64 = mount.get(0)?;
+        let edited: i64 = mount.get(1)?;
+        let path: String = mount.get(2)?;
+        let edits = imports
+            .query_map(params![base, edited, digest, old_name], |row| {
+                Ok((
+                    row.get::<_, Option<i64>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if edits.is_empty() {
+            continue;
+        }
+        if !checked_base_names
+            && (super::rust_crate_context::STANDARD_CRATES.contains(&new_name.as_str())
+                || conn
+                    .prepare_cached(BASE_RENAME_NAME_SQL)?
+                    .exists([new_name])?)
+        {
+            return Ok(false);
+        }
+        checked_base_names = true;
+        // Check the same callers that forward confirmation will use. A
+        // nested detached module also has a standalone summary, but that
+        // fallback's crate-relative bindings belong to a different world.
+        let members: BTreeSet<_> = required_reverse_domain(operation, &path)?
+            .into_iter()
+            .flat_map(|context| context.view.owners)
+            .map(|owner| (owner.summary_id, owner.source_member, owner.unit_key))
+            .collect();
+        if members.is_empty() {
+            return Ok(false);
+        }
+        for (_, _, unit) in &members {
+            if cancellation.is_cancelled()
+                || (checked_units.insert(*unit)
+                    && conn
+                        .prepare_cached(OPEN_RENAME_IMPORT_DOMAIN_SQL)?
+                        .exists(params![unit, new_name])?)
+            {
+                return Ok(false);
+            }
+        }
+        for (ordinal, spelling) in edits {
+            let Some(ordinal) = ordinal else {
+                return Ok(false);
+            };
+            if spelling.as_ref() != Some(new_name) {
+                return Ok(false);
+            }
+            for &(summary, member, _) in &members {
+                let mut routes = routes.query(params![summary, member, digest, ordinal])?;
+                let mut found = false;
+                while let Some(route) = routes.next()? {
+                    let Some(unit): Option<[u8; 32]> = route.get(0)? else {
+                        return Ok(false);
+                    };
+                    if cancellation.is_cancelled()
+                        || route.get::<_, bool>(4)?
+                        || !exposures.contains(&(unit, route.get(1)?, route.get(2)?, route.get(3)?))
+                    {
+                        return Ok(false);
+                    }
+                    found = true;
+                }
+                if !found {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(!cancellation.is_cancelled())
+}
+
+fn rust_overlay_is_spelling_edit(
+    conn: &rusqlite::Connection,
+    names: &[String; 2],
+    cancellation: &CancellationToken,
+) -> Result<bool> {
+    let mut statement = conn.prepare_cached(CHANGED_RENAME_MOUNTS)?;
+    let mut rows =
+        statement.query([super::super::surface_relations::surface_list_digest("rust")])?;
+    let mut changed = false;
+    while let Some(row) = rows.next()? {
+        changed = true;
+        if cancellation.is_cancelled()
+            || !super::super::surface_relations::rust_surface_is_spelling_edit(
+                conn,
+                row.get(0)?,
+                row.get(1)?,
+                names,
+            )?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(changed)
+}
+
+type RustRenameExposure = ([u8; 32], String, String, String);
+
+struct RustReverseNominationHooks<'a, 'store, 'input> {
+    operation: &'a SelectedResolutionOperation<'store, 'input>,
+    persisted_roots: Option<RootRouteCoverage>,
+    mounted_roots: Option<&'a super::super::rust_placement_root_routes::OverlayRoutes>,
+    compare_spellings: bool,
+    rename_spellings: Option<&'a [String; 2]>,
+    renamed_target: Cell<bool>,
+    rename_exposures: RefCell<BTreeSet<RustRenameExposure>>,
+    definition: Cell<Option<SemanticId>>,
+    unmapped_target: Cell<bool>,
+    mounted_sites: RefCell<BTreeSet<(String, i64, u32)>>,
+}
 
 impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
     fn locate_reverse_definition(
@@ -2033,19 +2768,76 @@ impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
         target: &CodeUnit,
         cancellation: &CancellationToken,
     ) -> Result<Option<SemanticId>> {
-        Ok(match self.0.locate_rust_definition(target, cancellation)? {
+        let definition = match self
+            .operation
+            .locate_rust_definition(target, cancellation)?
+        {
             SelectedRustDefinitionSemanticOutcome::Found(definition) => Some(definition),
             SelectedRustDefinitionSemanticOutcome::Missing
             | SelectedRustDefinitionSemanticOutcome::Cancelled => None,
-        })
+        };
+        self.definition.set(definition);
+        Ok(definition)
     }
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn persisted_target(
         &self,
         mount: &SelectedResolutionOperationMount,
         target: &CodeUnit,
         cancellation: &CancellationToken,
     ) -> Result<Option<(i64, i64)>> {
-        self.0.persisted_reverse_target(mount, target, cancellation)
+        if self.mounted_roots.is_some()
+            && let Some(definition) = self.definition.get()
+            && let (Some(ordinal), Some(local)) = (definition.ordinal(), definition.local_key())
+        {
+            let conn = self.operation.ready.inventory.connection();
+            let base = conn
+                .prepare_cached(MASKED_BLOB_SQL)?
+                .query_row([mount.persisted_relative_path()], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .optional()?;
+            if let Some(base) = base {
+                let coordinate = conn.prepare_cached(
+                    "SELECT prior.blob_id, previous.dense_id
+                     FROM temp.selected_resolution_mounts mount
+                     CROSS JOIN main.resolution_semantic_sites site ON site.blob_id=mount.blob_id
+                       AND site.semantic_key=?2 AND site.semantic_role='definition'
+                     CROSS JOIN main.surface_sets current ON current.blob_id=mount.blob_id
+                       AND current.list_digest=?4
+                     CROSS JOIN main.surface_ids rank ON rank.set_id=current.set_id AND rank.id_space=0
+                       AND rank.dense_id=site.source_site
+                     CROSS JOIN main.surface_sets prior ON prior.blob_id=?3 AND prior.list_digest=?4
+                     CROSS JOIN main.surface_ids previous ON previous.set_id=prior.set_id
+                       AND previous.id_space=0 AND previous.surface_ordinal=rank.surface_ordinal
+                     WHERE mount.mount_ordinal=?1",
+                )?.query_row(params![ordinal, local, base, super::super::surface_relations::surface_list_digest("rust")],
+                    |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
+                self.unmapped_target.set(coordinate.is_none());
+                if let (Some((blob, site)), Some([old_name, new_name])) =
+                    (coordinate, self.rename_spellings)
+                    && target.identifier() == new_name.as_str()
+                {
+                    self.renamed_target.set(
+                        conn.prepare_cached(
+                            "SELECT 1 FROM main.source_native_declaration_bridges bridge
+                             CROSS JOIN main.source_declaration_units unit
+                               USING(blob_id,declaration_id)
+                             CROSS JOIN main.code_units declaration USING(blob_id,unit_key)
+                             WHERE bridge.blob_id=?1 AND bridge.source_site=?2
+                               AND declaration.identifier=?3",
+                        )?
+                        .exists(params![blob, site, old_name])?,
+                    );
+                }
+                return Ok(coordinate);
+            }
+        }
+        let coordinate = self
+            .operation
+            .persisted_reverse_target(mount, target, cancellation)?;
+        self.unmapped_target.set(coordinate.is_none());
+        Ok(coordinate)
     }
     fn overlay_routes(
         &self,
@@ -2053,7 +2845,12 @@ impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
         name: &str,
         cancellation: &CancellationToken,
     ) -> Result<Vec<SelectedSemanticLocator>> {
-        self.0.overlay_reverse_locators(mount, name, cancellation)
+        self.operation.overlay_reverse_locators(
+            mount,
+            name,
+            self.mounted_roots.is_none() || self.compare_spellings,
+            cancellation,
+        )
     }
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn target_frontier(
@@ -2062,7 +2859,58 @@ impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
         definition: SemanticId,
     ) -> Result<super::reverse_nomination::ReverseTargetFrontier> {
         use super::reverse_nomination::ReverseTargetFrontier;
-        let conn = self.0.ready.inventory.connection();
+        use crate::analyzer::store::rust_crates::declaration_placements::{
+            RustFilePlacementRead, placement_read_key, placements_for_file,
+            placements_render_one_name,
+        };
+        let conn = self.operation.ready.inventory.connection();
+        // The reverse search is keyed by the physical definition, so it
+        // answers every placement at once. That is the target's answer only
+        // when every placement renders the target's name (#15517); otherwise
+        // a site in a differently named placement would count as a hit.
+        if target.has_multiple_rust_placements() {
+            // Unsaved mount edits are not in the saved placements; leave the
+            // answer to a fresh analysis instead of guessing from stale ones.
+            let overlay_may_move = self
+                .operation
+                .ready
+                .inventory
+                .rust_overlay_placement_delta()?
+                .is_some_and(|delta| {
+                    delta.may_change_placements_of(
+                        &crate::analyzer::store::rust_crates::stable_path(
+                            target.source().rel_path(),
+                        ),
+                    )
+                });
+            if overlay_may_move {
+                self.operation.ready.refuse_selected_read_reuse();
+                return Ok(ReverseTargetFrontier::Unavailable(
+                    crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition,
+                ));
+            }
+            let Some(RustFilePlacementRead::Complete(placements)) =
+                placements_for_file(conn, target.source().rel_path())?
+            else {
+                // An undecided placement can settle later; do not let this
+                // refusal be reused past it.
+                self.operation.ready.refuse_selected_read_reuse();
+                return Ok(ReverseTargetFrontier::Unavailable(
+                    crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition,
+                ));
+            };
+            self.operation
+                .ready
+                .record_declaration_placement_read(placement_read_key(
+                    target.source().rel_path(),
+                    &placements,
+                ));
+            if !placements_render_one_name(&placements, target) {
+                return Ok(ReverseTargetFrontier::Unavailable(
+                    crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition,
+                ));
+            }
+        }
         if conn
             .prepare_cached(UNPLACED_DECLARING_FILE_SQL)?
             .exists([crate::path_utils::rel_path_string(target.source())])?
@@ -2071,10 +2919,26 @@ impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
                 crate::analyzer::store::resolution_selection::MissingDefinitionReason::UnplacedDefinition,
             ));
         }
+        // Normalized spelling alone can retarget an existing alias to a
+        // different declaration. Only a translated old declaration can use
+        // its persisted import frontier to certify the changed spelling.
         let completion = if conn.prepare_cached(OVERLAY_FRONTIER_SQL)?.exists([])? {
             ResolutionCompletion::incomplete([ResolutionIncompleteReason::OverlayFrontierUnknown(
                 definition,
             )])
+        } else if self.persisted_roots.is_none()
+            || self.unmapped_target.get()
+            || match self.rename_spellings {
+                Some([_, new_name]) => {
+                    !self.renamed_target.get()
+                        || conn
+                            .prepare_cached(BASE_IMPORT_OF_RENAME_SPELLING)?
+                            .exists([new_name])?
+                }
+                None => false,
+            }
+        {
+            ResolutionCompletion::incomplete([ResolutionIncompleteReason::Unclassified(definition)])
         } else {
             ResolutionCompletion::Complete
         };
@@ -2087,7 +2951,7 @@ impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
         blob: i64,
         site: i64,
     ) -> Result<ReverseExposureSeeds> {
-        let conn = self.0.ready.inventory.connection();
+        let conn = self.operation.ready.inventory.connection();
         // A member declaration has no export row of its own: a trait's
         // associated type is exported by nothing, while the trait that owns it
         // is exported and imported under every route Rust allows. A reference
@@ -2118,12 +2982,16 @@ impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
             );
         }
         if target.kind() == brokk_bifrost_core::analyzer::model::CodeUnitType::Class {
+            let spelling = self
+                .rename_spellings
+                .filter(|_| self.renamed_target.get())
+                .map_or(target.identifier(), |[old, _]| old.as_str());
             exports.extend(
                 conn.prepare_cached(SAME_BLOB_TYPE_EXPORTS_SQL)?
                     .query_map(
                         params![
                             blob,
-                            target.identifier(),
+                            spelling,
                             site,
                             crate::path_utils::rel_path_string(target.source())
                         ],
@@ -2153,14 +3021,25 @@ impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
         exposure: &ReverseExposure,
         extra_names: &[String],
     ) -> Result<ReverseExposureStep> {
-        let conn = self.0.ready.inventory.connection();
+        let conn = self.operation.ready.inventory.connection();
         let ReverseExposure {
             key,
             module,
             name,
+            namespace,
             depth,
             ..
         } = exposure;
+        if self.rename_spellings.is_some() {
+            self.rename_exposures.borrow_mut().insert((
+                key.as_slice()
+                    .try_into()
+                    .expect("Rust unit keys are 32 bytes"),
+                module.clone(),
+                name.clone(),
+                namespace.clone(),
+            ));
+        }
         let mut candidates = Vec::new();
         let mut sources = Vec::new();
         let mut successors = Vec::new();
@@ -2169,27 +3048,34 @@ impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
         // blob's later lexical uses of that binding are references to the
         // same target. The route rows name the blob; the lexical half
         // below finds those uses. Forward confirmation proves each.
-        for extra in extra_names {
-            for row in conn
-                .prepare_cached(ROOT_REFERENCES_SQL)?
-                .query_map(params![key, module, extra], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, u32>(1)?))
-                })?
-            {
-                let (route_blob, site) = row?;
-                candidates.push((route_blob, site));
-                sources.push((route_blob, extra.clone(), None));
+        if let Some((authority, derivation)) = &self.persisted_roots {
+            let mut query = conn.prepare_cached(ROOT_REFERENCES_SQL)?;
+            for spelling in std::iter::once(name).chain(extra_names.iter()) {
+                for row in query.query_map(
+                    params![key, module, spelling, authority, derivation],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, u32>(1)?)),
+                )? {
+                    let (route_blob, site) = row?;
+                    candidates.push((route_blob, site));
+                    sources.push((route_blob, spelling.clone(), None));
+                }
             }
         }
-        for row in conn
-            .prepare_cached(ROOT_REFERENCES_SQL)?
-            .query_map(params![key, module, name], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, u32>(1)?))
-            })?
-        {
-            let (route_blob, site) = row?;
-            candidates.push((route_blob, site));
-            sources.push((route_blob, name.clone(), None));
+        if let Some(routes) = self.mounted_roots {
+            for spelling in std::iter::once(name).chain(extra_names.iter()) {
+                for route in routes.candidates(
+                    key.as_slice()
+                        .try_into()
+                        .expect("Rust unit keys are 32 bytes"),
+                    module,
+                    spelling,
+                ) {
+                    // A blob may be mounted at several paths. The exposure
+                    // certified this particular placement, so retain its path.
+                    self.mounted_sites.borrow_mut().insert(route.clone());
+                    sources.push((route.1, spelling.clone(), None));
+                }
+            }
         }
         for row in conn
             .prepare_cached(MODULE_SOURCES_SQL)?
@@ -2197,26 +3083,27 @@ impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
         {
             sources.push((row?, name.clone(), None));
         }
-        for row in
-            conn.prepare_cached(IMPORTS_SQL)?
-                .query_map(params![key, module, name], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<u32>>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, Vec<u8>>(4)?,
-                        row.get::<_, String>(5)?,
-                    ))
-                })?
-        {
-            let (source, bound, scope, topology, key, module) = row?;
+        for row in conn.prepare_cached(IMPORTS_SQL)?.query_map(
+            params![key, module, name, namespace],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<u32>>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, Vec<u8>>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            },
+        )? {
+            let (source, bound, scope, crate_summary, key, module) = row?;
             sources.push((source, bound.clone(), scope));
             successors.push(ReverseExposure {
-                topology,
+                summary_id: crate_summary,
                 key,
                 module,
                 name: bound,
+                namespace: namespace.clone(),
                 scope: None,
                 depth: depth + 1,
             });
@@ -2241,13 +3128,14 @@ impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
                 ))
             })?
         {
-            let (blob, scope, glob_topology, glob_key, glob_module) = row?;
+            let (blob, scope, glob_crate_summary, glob_key, glob_module) = row?;
             sources.push((blob, name.clone(), scope));
             successors.push(ReverseExposure {
-                topology: glob_topology,
+                summary_id: glob_crate_summary,
                 key: glob_key,
                 module: glob_module,
                 name: name.clone(),
+                namespace: namespace.clone(),
                 scope: None,
                 depth: depth + 1,
             });
@@ -2264,7 +3152,7 @@ impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
         target: &CodeUnit,
         sources: &HashSet<ReverseLookupSource>,
     ) -> Result<Vec<SelectedSemanticLocator>> {
-        let conn = self.0.ready.inventory.connection();
+        let conn = self.operation.ready.inventory.connection();
         let mut macro_invocation_locators = Vec::new();
         if target.is_macro() {
             let mut invocations = conn.prepare_cached(TEXTUAL_MACRO_INVOCATION_RANGES_SQL)?;
@@ -2300,14 +3188,14 @@ impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
         // A bound name is visible only inside the binder's own scope
         // chain; an unbound one is visible to every lookup in the blob.
         if let Some(scope) = scope {
-            for site in self
-                .0
-                .scoped_reverse_lookup_sites(blob, name, scope, cancellation)?
+            for site in
+                self.operation
+                    .scoped_reverse_lookup_sites(blob, name, scope, cancellation)?
             {
                 candidates.push((blob, site.get()));
             }
         } else {
-            lookup_keys.extend(self.0.rust_reverse_lookup_keys(blob, name)?);
+            lookup_keys.extend(self.operation.rust_reverse_lookup_keys(blob, name)?);
         }
         Ok(ReverseSourceLookup {
             candidates,
@@ -2320,16 +3208,29 @@ impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
         name: &str,
         cancellation: &CancellationToken,
     ) -> Result<Option<ReverseSourceLookup>> {
-        let conn = self.0.ready.inventory.connection();
-        let lexical = self.0.ready.lexical_source();
+        let conn = self.operation.ready.inventory.connection();
+        let lexical = self.operation.ready.lexical_source();
         let mut candidates = Vec::new();
         let mut root_keys = Vec::new();
+        if self
+            .rename_spellings
+            .is_some_and(|[_, new_name]| name == new_name.as_str())
+        {
+            let mut query = conn.prepare_cached(RENAME_ROOT_DEMANDS_SQL)?;
+            let mut rows = query.query(params![name, language_code(Language::Rust)])?;
+            while let Some(row) = rows.next()? {
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                candidates.push((row.get(0)?, row.get(1)?));
+            }
+        }
         for namespace in REVERSE_LOOKUP_NAMESPACES {
             if cancellation.is_cancelled() {
                 return Ok(None);
             }
             let symbol = ResolutionLookupSemanticRecipe::new(Language::Rust, namespace, name)
-                .semantic(&self.0.ready.shared_names());
+                .semantic(&self.operation.ready.shared_names());
             for blob in conn.prepare_cached(REFERENCE_LOOKUP_BLOBS_SQL)?.query_map(
                 [i64::from(
                     symbol
@@ -2345,7 +3246,7 @@ impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
                 else {
                     return Ok(None);
                 };
-                if let Some(context) = self.0.rust_reverse_candidate_context(blob)? {
+                if let Some(context) = self.operation.rust_reverse_candidate_context(blob)? {
                     root_keys.push(ReverseCandidateKey {
                         input_ordinal: 0,
                         context,
@@ -2371,7 +3272,7 @@ impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
         site: u32,
         cancellation: &CancellationToken,
     ) -> Result<Option<Vec<ResolutionSiteId>>> {
-        self.0
+        self.operation
             .ready
             .lexical_source()
             .type_identity_observation_sites(blob, ResolutionSiteId::new(site), cancellation)
@@ -2379,7 +3280,7 @@ impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn site_locators(&self, blob: i64, site: u32) -> Result<Vec<SelectedSemanticLocator>> {
         super::reverse_nomination::selected_site_locators(
-            self.0.ready.inventory.connection(),
+            self.operation.ready.inventory.connection(),
             LOCATORS_SQL,
             "rust",
             blob,
@@ -2394,7 +3295,6 @@ impl ReverseNominationHooks for RustReverseNominationHooks<'_, '_, '_> {
 struct RustReverseOwner {
     workspace_id: String,
     generation: i64,
-    topology_id: i64,
     unit_key: [u8; 32],
     summary_id: i64,
     summary_digest: [u8; 32],
@@ -2518,21 +3418,20 @@ fn required_reverse_domain(
         let owner = RustReverseOwner {
             workspace_id: row.get(1)?,
             generation: row.get(2)?,
-            topology_id: row.get(3)?,
-            unit_key: row.get(4)?,
-            summary_id: row.get(5)?,
-            summary_digest: row.get(6)?,
-            output_digest: row.get(7)?,
-            producer_epoch: row.get(8)?,
-            derivation_identity: row.get(9)?,
-            source_member: row.get(10)?,
-            source_module: row.get(11)?,
-            source_kind: row.get(12)?,
-            source_scope: row.get(13)?,
-            root_member: row.get(14)?,
-            root_module: row.get(15)?,
-            root_kind: row.get(16)?,
-            root_scope: row.get(17)?,
+            unit_key: row.get(3)?,
+            summary_id: row.get(4)?,
+            summary_digest: row.get(5)?,
+            output_digest: row.get(6)?,
+            producer_epoch: row.get(7)?,
+            derivation_identity: row.get(8)?,
+            source_member: row.get(9)?,
+            source_module: row.get(10)?,
+            source_kind: row.get(11)?,
+            source_scope: row.get(12)?,
+            root_member: row.get(13)?,
+            root_module: row.get(14)?,
+            root_kind: row.get(15)?,
+            root_scope: row.get(16)?,
         };
         if let Some(context) = contexts
             .last_mut()
@@ -2639,10 +3538,11 @@ impl RustReverseObserver {
                     proof,
                     |view| serde_json::json!(view),
                     |completion| {
-                        Ok(serde_json::json!(named_reason_details(
-                            &selected.ready,
-                            completion
-                        )?))
+                        Ok(serde_json::json!(
+                            named_reason_facts(&selected.ready, completion,)?
+                                .named
+                                .into_details()
+                        ))
                     },
                 )
             })
@@ -3680,7 +4580,14 @@ impl crate::analyzer::resolution::worker_transport::WorkerAnswer for RecheckedPa
                         ReferenceResolution::Answered(answers) => ReferenceResolution::Answered(
                             answers
                                 .into_iter()
-                                .map(|answer| answer.translate(translation))
+                                .map(|answer| super::rust_reverse::SelectedRustCallAnswer {
+                                    resolution: answer.resolution.translate(translation),
+                                    reasons: answer
+                                        .reasons
+                                        .into_iter()
+                                        .map(|reason| reason.translate(translation))
+                                        .collect(),
+                                })
                                 .collect(),
                         ),
                         ReferenceResolution::Omitted(reason) => {
@@ -3774,7 +4681,10 @@ impl reverse::ReverseFileHooks<()> for RustRecheckFiles<'_, '_, '_> {
             .into_iter()
             .map(|site| {
                 let reduced = reverse::project_reverse_context_site(&required, site, |answer| {
-                    answer.resolution
+                    super::rust_reverse::SelectedRustCallAnswer {
+                        resolution: answer.resolution,
+                        reasons: answer.call_target_reasons,
+                    }
                 });
                 ReferenceResolution::Answered(reduced.undecided)
             })
@@ -4086,7 +4996,9 @@ impl RustReverseQueries<'_, '_, '_> {
         if answer.binding().targets().contains(&definition) || binds_target_unit {
             answer_bound = true;
             binding = Some(candidate_binding);
-        } else if crate::analyzer::resolution::undecided_callable_receiver(&answer) {
+        } else if !answer.external_unindexed_receiver()
+            && crate::analyzer::resolution::undecided_callable_receiver(&answer)
+        {
             let completion =
                 candidate_binding
                     .completion()
@@ -4484,6 +5396,8 @@ impl RustReverseQueries<'_, '_, '_> {
         if let Some(reason) = &self.unavailable {
             return Ok(SelectedRustReverseBatchOutcome::Unavailable(reason.clone()));
         }
+        let mut site_line_sources: HashMap<ProjectFile, Option<(String, Vec<usize>)>> =
+            HashMap::default();
         let mut results = Vec::with_capacity(targets.len());
         for (target, candidate_set) in targets.iter().zip(candidates) {
             let target_names = candidate_set.names.as_slice();
@@ -4536,17 +5450,41 @@ impl RustReverseQueries<'_, '_, '_> {
             let lexical = self.selected.ready.lexical_source();
             let mut inventory = ResolutionCompletionAccumulator::default();
             let mut open_sites = Vec::new();
+            let mut inactive_cfg_target = None;
+            let mut inactive_cfg_sites = Vec::new();
             let target_activation =
                 self.selected
                     .reverse_target_activation(definition, target, self.cancellation)?;
             // An inactive or unknown target nominates no site; the prepared
             // set is borrowed either way, never edited.
-            let nominated: &[SelectedSemanticLocator] = match target_activation {
-                brokk_bifrost_rust::selected_context::RustSelectedActivation::Active => {
-                    &candidate_set.locators
+            let nominated: &[SelectedSemanticLocator] = match &target_activation {
+                RustReverseTargetActivation::Active => &candidate_set.locators,
+                RustReverseTargetActivation::Inactive {
+                    satisfiable_condition,
+                    blob,
+                    site,
+                } => {
+                    if let Some(condition) = satisfiable_condition {
+                        inventory.include(&ResolutionCompletion::incomplete([
+                            ResolutionIncompleteReason::InactiveCfgTarget(definition),
+                        ]));
+                        let line = self.selected.resolve_site_line(
+                            &mut site_line_sources,
+                            target.source(),
+                            *blob,
+                            *site,
+                        )?;
+                        inactive_cfg_target = Some(
+                            crate::analyzer::resolution::reference_vocabulary::InactiveCfgSite {
+                                file: crate::path_utils::rel_path_string(target.source()),
+                                line,
+                                cfg_predicate: condition.to_string(),
+                            },
+                        );
+                    }
+                    &[]
                 }
-                brokk_bifrost_rust::selected_context::RustSelectedActivation::Inactive => &[],
-                brokk_bifrost_rust::selected_context::RustSelectedActivation::Unknown => {
+                RustReverseTargetActivation::Unknown => {
                     inventory.include(&ResolutionCompletion::incomplete([
                         ResolutionIncompleteReason::UnsupportedSemantic(definition),
                     ]));
@@ -4572,10 +5510,8 @@ impl RustReverseQueries<'_, '_, '_> {
             // The sites it examines do not depend on the confirmation, so they
             // are enumerated once and both executions read them.
             let (gap_sites, gap_locators) = match target_activation {
-                brokk_bifrost_rust::selected_context::RustSelectedActivation::Inactive => {
-                    (None, Vec::new())
-                }
-                brokk_bifrost_rust::selected_context::RustSelectedActivation::Unknown => (
+                RustReverseTargetActivation::Inactive { .. } => (None, Vec::new()),
+                RustReverseTargetActivation::Unknown => (
                     Some(materialize_gap_candidate_sites(
                         self.selected,
                         definition,
@@ -4587,7 +5523,7 @@ impl RustReverseQueries<'_, '_, '_> {
                     )?),
                     Vec::new(),
                 ),
-                brokk_bifrost_rust::selected_context::RustSelectedActivation::Active => {
+                RustReverseTargetActivation::Active => {
                     let sites = materialize_gap_candidate_sites(
                         self.selected,
                         definition,
@@ -4860,6 +5796,35 @@ impl RustReverseQueries<'_, '_, '_> {
                                     &mut domains,
                                     &mut excluded_sites,
                                 )?;
+                                if !brokk_bifrost_rust::cfg::is_unsatisfiable(&condition) {
+                                    let line = if let Some(mount) = self
+                                        .selected
+                                        .mount_table()
+                                        .mount_for_path("rust", locator.relative_path())?
+                                    {
+                                        let blob_id = self
+                                            .selected
+                                            .ready
+                                            .inventory
+                                            .mount_record_by_ordinal(mount.ordinal())?
+                                            .blob_id();
+                                        self.selected.resolve_site_line(
+                                            &mut site_line_sources,
+                                            &file,
+                                            blob_id,
+                                            i64::from(site.get()),
+                                        )?
+                                    } else {
+                                        None
+                                    };
+                                    inactive_cfg_sites.push(
+                                        crate::analyzer::resolution::reference_vocabulary::InactiveCfgSite {
+                                            file: locator.relative_path().to_owned(),
+                                            line,
+                                            cfg_predicate: condition.to_string(),
+                                        },
+                                    );
+                                }
                                 #[cfg(any(test, feature = "test-support"))]
                                 observer.cheap_exclusion(locator, RustCheapExclusion::InactiveCfg);
                                 continue;
@@ -4995,15 +5960,9 @@ impl RustReverseQueries<'_, '_, '_> {
                     rows: Vec::new(),
                 };
                 let activation = match target_activation {
-                    brokk_bifrost_rust::selected_context::RustSelectedActivation::Active => {
-                        "active"
-                    }
-                    brokk_bifrost_rust::selected_context::RustSelectedActivation::Inactive => {
-                        "inactive"
-                    }
-                    brokk_bifrost_rust::selected_context::RustSelectedActivation::Unknown => {
-                        "unknown"
-                    }
+                    RustReverseTargetActivation::Active => "active",
+                    RustReverseTargetActivation::Inactive { .. } => "inactive",
+                    RustReverseTargetActivation::Unknown => "unknown",
                 };
                 let mut files = domains.files.iter().collect::<Vec<_>>();
                 files.sort_by_key(|(path, _)| *path);
@@ -5285,33 +6244,115 @@ impl RustReverseQueries<'_, '_, '_> {
                 &inventory_completion,
                 self.cancellation,
             )?;
-            let inventory_completion = inventory_completion.combine(&candidate_set.completion);
-            if inventory_completion.contains_reason(ResolutionIncompleteReason::Cancelled) {
+            if candidate_set
+                .completion
+                .contains_reason(ResolutionIncompleteReason::Cancelled)
+                || inventory_completion.contains_reason(ResolutionIncompleteReason::Cancelled)
+            {
                 return Ok(SelectedRustReverseBatchOutcome::Cancelled);
             }
+            let inventory_completion = if self.admitted.is_some_and(HashSet::is_empty) {
+                inventory_completion
+            } else {
+                inventory_completion.combine(&candidate_set.completion)
+            };
             #[cfg(any(test, feature = "test-support"))]
             {
                 observer.rows.extend(domain_rows);
                 observer.finish(self.selected, target, proof.as_ref(), &inventory_completion)?;
             }
-            let answer = ReferenceSearchAnswer::new(references, witnesses, inventory_completion);
+            let confirming_placements = {
+                type PlacementSet = BTreeSet<([u8; 32], String)>;
+                type SiteIdKey<'a> = (&'a str, ResolutionSiteId);
+                type RangeKey<'a> = (&'a str, usize, usize);
+                let mut by_site_id: HashMap<SiteIdKey<'_>, PlacementSet> = HashMap::default();
+                let mut by_range: HashMap<RangeKey<'_>, PlacementSet> = HashMap::default();
+                if let Some(proof) = proof.as_ref() {
+                    let view_by_selected = proof
+                        .required
+                        .iter()
+                        .map(|context| (&context.selected, &context.view))
+                        .collect::<HashMap<_, _>>();
+                    for confirmation in &proof.evidence.confirmations {
+                        if let reverse::ReverseConfirmation::Answered {
+                            locator,
+                            context,
+                            relation: reverse::ReverseTargetRelation::Matches,
+                            ..
+                        } = confirmation
+                            && let Some(view) = view_by_selected.get(context)
+                        {
+                            let placements = view
+                                .owners
+                                .iter()
+                                .map(|owner| (owner.unit_key, owner.source_module.clone()));
+                            if let Some(site_id) = locator.source_site() {
+                                by_site_id
+                                    .entry((locator.relative_path(), site_id))
+                                    .or_default()
+                                    .extend(placements);
+                            } else if let Some((start, end)) = locator.reference_range() {
+                                by_range
+                                    .entry((locator.relative_path(), start, end))
+                                    .or_default()
+                                    .extend(placements);
+                            }
+                        }
+                    }
+                }
+                let mut by_reference: HashMap<SemanticId, Vec<([u8; 32], String)>> =
+                    HashMap::default();
+                for site in source_sites.iter() {
+                    let Some(metadata) = site.metadata() else {
+                        continue;
+                    };
+                    let rel_path = crate::path_utils::rel_path_string(site.file());
+                    let mut combined = BTreeSet::new();
+                    if let Some(entries) = by_site_id.get(&(rel_path.as_str(), metadata.site())) {
+                        combined.extend(entries.iter().cloned());
+                    }
+                    if let Some(entries) = by_range.get(&(
+                        rel_path.as_str(),
+                        metadata.start_byte(),
+                        metadata.end_byte(),
+                    )) {
+                        combined.extend(entries.iter().cloned());
+                    }
+                    if !combined.is_empty() {
+                        by_reference.insert(site.reference(), combined.into_iter().collect());
+                    }
+                }
+                by_reference
+            };
+            let mut inventory_completion = inventory_completion;
             match project_rust_reference_owners(
                 &self.selected.ready,
                 self.selected.mount_table(),
                 &mut source_sites,
+                &confirming_placements,
                 self.cancellation,
             )? {
-                SelectedRustReferenceOwnerProjection::Complete => {}
+                SelectedRustReferenceOwnerProjection::Complete { uncertified_sites } => {
+                    if !uncertified_sites.is_empty() {
+                        inventory_completion =
+                            inventory_completion.combine(&ResolutionCompletion::incomplete(
+                                uncertified_sites
+                                    .into_iter()
+                                    .map(ResolutionIncompleteReason::UnsupportedSemantic),
+                            ));
+                    }
+                }
                 SelectedRustReferenceOwnerProjection::Cancelled => {
                     return Ok(SelectedRustReverseBatchOutcome::Cancelled);
                 }
-                SelectedRustReferenceOwnerProjection::Unavailable => {
+                SelectedRustReferenceOwnerProjection::Unavailable(reason) => {
                     // Every owner that the `CodeUnit` model simply has no node
                     // for is projected as "no enclosing unit", so reaching here
-                    // means a persisted owner semantic has no source row at
-                    // all: a store inconsistency, not a shape of the language.
+                    // means a persisted owner semantic has no source row or
+                    // unpublished/unplaced placement: a store inconsistency,
+                    // not a shape of the language.
                     return Err(StoreError::new(format!(
-                        "reverse reference owner is unavailable for target {:?} among sites {:?}",
+                        "reverse reference owner is unavailable ({reason:?}) for target {:?} among sites {:?}",
                         target,
                         source_sites
                             .iter()
@@ -5320,6 +6361,9 @@ impl RustReverseQueries<'_, '_, '_> {
                     )));
                 }
             }
+            let answer = ReferenceSearchAnswer::new(references, witnesses, inventory_completion);
+            inactive_cfg_sites.sort();
+            inactive_cfg_sites.dedup();
             results.push(SelectedRustTargetReferences {
                 target: target.clone(),
                 metrics: FactReverseResolutionMetrics::for_row_candidates(
@@ -5333,6 +6377,8 @@ impl RustReverseQueries<'_, '_, '_> {
                 },
                 bindings: bindings.into_boxed_slice(),
                 open_sites: open_sites.into_boxed_slice(),
+                inactive_cfg_target,
+                inactive_cfg_sites: inactive_cfg_sites.into_boxed_slice(),
             });
         }
         Ok(SelectedRustReverseBatchOutcome::Ready(results))
@@ -5444,6 +6490,26 @@ impl RustReverseQueries<'_, '_, '_> {
 /// The callback reads through the operation's reader while holding its read
 /// frame. Product stores supply independent pooled readers for ordinary reads.
 impl SelectedRustReverseQueries for RustReverseQueries<'_, '_, '_> {
+    fn diagnostic_read_causes(
+        &mut self,
+        reasons: &[native_units::SelectedCallReason],
+        sources: &dyn native_units::SelectedCallDiagnosticSources,
+    ) -> Result<
+        Option<
+            Vec<(
+                SemanticId,
+                brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete,
+            )>,
+        >,
+    > {
+        native_units::call_target_read_causes(
+            &self.selected.ready,
+            reasons,
+            sources,
+            self.cancellation,
+        )
+    }
+
     fn diagnostic_definitions(
         &mut self,
         definitions: &[SemanticId],
@@ -5598,6 +6664,9 @@ impl<'store, 'input> SelectedResolutionOperation<'store, 'input> {
         frame: impl FnOnce(&SelectedResolutionOperation<'store, 'input>) -> Result<Frame>,
         run: impl FnOnce(&mut dyn SelectedRustReverseQueries) -> Result<T>,
     ) -> Result<SelectedResolutionOperationOutcome<T>> {
+        if let Some(reason) = self.ready.terminal_stale() {
+            return Ok(SelectedResolutionOperationOutcome::Stale(reason));
+        }
         self.ready.inventory.with_schema_mutation(|connection| {
             Ok(connection.execute_batch(GAP_CANDIDATE_SITES_SCHEMA_SQL)?)
         })?;
@@ -5619,12 +6688,14 @@ impl<'store, 'input> SelectedResolutionOperation<'store, 'input> {
         let stale = queries.stale.take();
         drop(queries);
         drop(frame);
-        self.ready.inventory.with_owned_temp_write(|connection| {
-            connection
-                .prepare_cached(CLEAR_GAP_CANDIDATE_SITES_SQL)?
-                .execute([])?;
-            Ok(())
-        })?;
+        self.ready
+            .inventory
+            .with_owned_gap_candidate_write(|connection| {
+                connection
+                    .prepare_cached(CLEAR_GAP_CANDIDATE_SITES_SQL)?
+                    .execute([])?;
+                Ok(())
+            })?;
         drop(self.ready.rust_caller_context.get_mut().take());
         drop(self.ready.rust_caller_demand.get_mut().take());
         debug_assert!(
@@ -5636,7 +6707,9 @@ impl<'store, 'input> SelectedResolutionOperation<'store, 'input> {
             return Ok(SelectedResolutionOperationOutcome::Unavailable(reason));
         }
         if let Some(reason) = stale {
-            return Ok(SelectedResolutionOperationOutcome::Stale(reason));
+            return Ok(SelectedResolutionOperationOutcome::Stale(
+                self.ready.latch_stale(reason),
+            ));
         }
         self.ready
             .finish(result, &ResolutionCompletion::Complete, cancellation)

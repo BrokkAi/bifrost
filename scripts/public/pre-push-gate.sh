@@ -20,10 +20,8 @@
 # seven days. Cargo retains every obsolete feature/profile hash indefinitely;
 # without this sweep, the shared target directory can grow by hundreds of GiB.
 #
-# The all-features clippy needs a PyO3-capable interpreter. If PYO3_PYTHON is
-# not already set and `uv` is available, the clippy leg runs through
-# `uv run --python 3.12 --` per the testing guide; otherwise it uses the ambient
-# environment and fails loudly if that environment cannot link PyO3.
+# Workspace checks include the PyO3 extension. Use the interpreter selected by
+# PYO3_PYTHON, or use uv to provision Python 3.12 when available.
 
 set -euo pipefail
 
@@ -97,7 +95,8 @@ cargo clippy --lib -p brokk-bifrost-analysis -p brokk-bifrost-tools -- -D warnin
 clippy_log="$(mktemp -t pre-push-gate-clippy-XXXXXX.log)"
 clippy_cmd=(scripts/public/with-isolated-cargo-target.sh cargo clippy --workspace --all-targets --all-features -- -D warnings)
 if [ -z "${PYO3_PYTHON:-}" ] && command -v uv >/dev/null 2>&1; then
-  clippy_cmd=(uv run --python 3.12 -- "${clippy_cmd[@]}")
+  PYO3_PYTHON="$(uv run --no-project --python 3.12 -- python -c 'import sys; print(sys.executable)')"
+  export PYO3_PYTHON
 fi
 step "all-features clippy started concurrently (log: ${clippy_log})"
 "${clippy_cmd[@]}" >"${clippy_log}" 2>&1 &

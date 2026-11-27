@@ -1289,6 +1289,16 @@ pub(crate) fn extended_tool_descriptors() -> Vec<Value> {
                         "items": { "type": "string" },
                         "description": "CLI source selection: files, directories or globs within the workspace. Omitted or empty selects the whole workspace. No count limit; stdio has no finite request-size limit."
                     },
+                    "selected_roots": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": MAX_RUN_POLICY_PATH_BYTES,
+                            "description": "One workspace-relative file path within the active workspace."
+                        },
+                        "description": "Optional resident selected positive starting root files evaluated directly against the active whole-workspace resident analyzer. Distinct from `sources`: omitted evaluates the whole workspace, while an explicit empty array `[]` selects zero positive roots for eligible policies. Eligible policies record a `selected-roots` scope; policies requiring whole-workspace evaluation run over the whole workspace with a resident fallback scope. Cannot be combined with `sources`, `diff_base`, or `diff_scoped`."
+                    },
                     "inline_suppression_prefix": {
                         "type": "string",
                         "minLength": 1,
@@ -1403,12 +1413,12 @@ pub(crate) fn extended_tool_descriptors() -> Vec<Value> {
                         "maxProperties": crate::policy::PolicyBatchBudget::default().max_policies(),
                         "propertyNames": { "minLength": 1 },
                         "additionalProperties": { "type": "integer", "minimum": 1 },
-                        "description": "Optional policy id to the most milliseconds that policy's evaluation may take, counted from when it starts. A policy that reaches its limit ends inconclusive with reason `rule_deadline_exceeded` and the exit status is unreliable; the other policies continue, and `report.execution.timed_out_policy_ids` lists it. A policy without an entry runs until the request budget. The request budget still bounds the whole call."
+                        "description": "Optional policy id to the most milliseconds the call may spend on that policy: preparing it and evaluating it, not counting time it waits for a worker. A policy that reaches its limit ends inconclusive with reason `rule_deadline_exceeded` and the exit status is unreliable; the other policies continue, and `report.execution.timed_out_policy_ids` lists it. A policy without an entry runs until the request budget. The request budget still bounds the whole call."
                     },
                     "stream_runs": {
                         "type": "boolean",
                         "default": false,
-                        "description": "When true and the request carries a progress token, each policy's run is sent as soon as that policy finishes, as a `notifications/progress` whose `_meta[\"io.bifrost/policy-run\"]` is `{policy_id, progress, run}`; `progress` is `completed`, `interrupted`, `timed_out` or `pending`. These runs are sent before the result, in the order policies finish, and are not yet reviewed: suppressions, the scope file, the baseline and the diff_base classification apply only in the final report, which stays authoritative. Delivery is best effort: a client that cannot keep up may miss one. A call run as an MCP task streams nothing."
+                        "description": "When true and the request carries a progress token, each policy's run is sent as soon as that policy finishes, as a `notifications/progress` whose `_meta[\"io.bifrost/policy-run\"]` is `{policy_id, progress, run}`; `progress` is `completed`, `interrupted`, `timed_out` or `pending`. These runs are sent before the result, in the order policies finish, and are not yet reviewed: suppressions, the scope file, the baseline and the diff_base classification apply only in the final report, which stays authoritative. Delivery is best effort: a client that cannot keep up may miss one. A call run as an MCP task streams nothing, and neither does a `selected_roots` request: read its final response for the complete report."
                     },
                     "include_stage_timings": {
                         "type": "boolean",
@@ -2523,6 +2533,19 @@ mod tests {
         assert_eq!(
             schema["properties"]["diff_base"]["maxLength"],
             MAX_RUN_POLICY_DIFF_BASE_BYTES
+        );
+        assert_eq!(schema["properties"]["selected_roots"]["type"], "array");
+        assert_eq!(
+            schema["properties"]["selected_roots"]["items"]["type"],
+            "string"
+        );
+        assert_eq!(
+            schema["properties"]["selected_roots"]["items"]["minLength"],
+            1
+        );
+        assert_eq!(
+            schema["properties"]["selected_roots"]["items"]["maxLength"],
+            MAX_RUN_POLICY_PATH_BYTES
         );
         assert_eq!(
             schema["properties"]["include_stage_timings"]["type"],

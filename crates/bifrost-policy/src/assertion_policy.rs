@@ -12,9 +12,12 @@
 
 use crate::definition::RelationalAssertionPlan;
 use crate::relational::{
-    IrLimits, evaluate_plan_ir, lower_relational_assertion_plan, validate_limits, validate_plan_ir,
+    IrLimits, evaluate_plan_ir_with_budget, lower_relational_assertion_plan, validate_limits,
+    validate_plan_ir,
 };
 use brokk_bifrost_analysis::CancellationToken;
+use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+use std::sync::Arc;
 
 pub use crate::relational::{
     RelationalAssertionEvaluation, RelationalAssertionEvaluationError,
@@ -46,13 +49,27 @@ pub fn evaluate_relational_assertion_rows(
     inputs: &[RelationalInput<'_>],
     cancellation: Option<&CancellationToken>,
 ) -> Result<RelationalAssertionEvaluation, RelationalAssertionEvaluationError> {
+    evaluate_relational_assertion_rows_with_budget(
+        plan,
+        inputs,
+        cancellation,
+        ExecutionMemoryBudget::unlimited(),
+    )
+}
+
+pub(crate) fn evaluate_relational_assertion_rows_with_budget(
+    plan: &RelationalAssertionPlan,
+    inputs: &[RelationalInput<'_>],
+    cancellation: Option<&CancellationToken>,
+    memory_budget: Arc<ExecutionMemoryBudget>,
+) -> Result<RelationalAssertionEvaluation, RelationalAssertionEvaluationError> {
     let invalid =
         |error: RelationalAssertionPlanError| RelationalAssertionEvaluationError::InvalidPlan {
             message: error.to_string(),
         };
     let ir = lower_relational_assertion_plan(plan).map_err(invalid)?;
     validate_plan_ir(&ir).map_err(invalid)?;
-    evaluate_plan_ir(&ir, inputs, cancellation)
+    evaluate_plan_ir_with_budget(&ir, inputs, cancellation, memory_budget)
 }
 
 #[cfg(test)]
@@ -126,8 +143,8 @@ mod tests {
     }
 
     /// A placeholder site for a hand-built row: the policy projection never reads it.
-    fn placeholder_site() -> brokk_bifrost_tools::site_context::SiteContextView {
-        use brokk_bifrost_tools::site_context::{
+    fn placeholder_site() -> brokk_bifrost_analysis::site_context::SiteContextView {
+        use brokk_bifrost_analysis::site_context::{
             SiteContextView, SiteLocationView, SiteRoleView, SiteValueView, UnknownValueCauseView,
         };
         SiteContextView {

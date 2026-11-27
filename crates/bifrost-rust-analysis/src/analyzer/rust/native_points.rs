@@ -95,8 +95,9 @@ use brokk_bifrost_core::analyzer::resolution_facts::{
 };
 use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisWork;
 use brokk_bifrost_core::path_utils::rel_path_string;
-use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(test)]
 #[path = "native_points/tests.rs"]
@@ -104,6 +105,87 @@ mod tests;
 
 /// Query-only native result and the call proof derived during its selection.
 pub(crate) type RustDefinitionLookup = (BoundedResolution<DefinitionLookupOutcome>, CallEvidence);
+
+/// Operation-scoped key for Rust modeled-member import memos.
+/// Bound to one selected inventory fingerprint, active scope, staged read epoch,
+/// and caller file path, and dropped with the owning factory.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ModeledOperationFileKey {
+    pub(crate) inventory_fingerprint: [u8; 32],
+    pub(crate) scope_identity: [u8; 32],
+    pub(crate) staged_read_epoch: (u64, u64),
+    pub(crate) rel_path: String,
+}
+
+impl ModeledOperationFileKey {
+    pub(crate) fn from_operation(
+        operation: &SelectedResolutionOperation<'_, '_>,
+        rel_path: &str,
+    ) -> Self {
+        let inventory = &operation.ready().inventory;
+        Self {
+            inventory_fingerprint: inventory.fingerprint(),
+            scope_identity: inventory.scope_identity(),
+            staged_read_epoch: inventory.staged_read_epoch(),
+            rel_path: rel_path.to_owned(),
+        }
+    }
+}
+
+pub(crate) struct CachedFilePreludeAndImports {
+    pub(crate) prelude: (String, String),
+    pub(crate) imports: Arc<Vec<brokk_bifrost_core::analyzer::model::ImportInfo>>,
+    pub(crate) receipt: brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt,
+}
+
+pub(crate) struct CachedVisibleImportEntry {
+    pub(crate) visible_index: usize,
+    pub(crate) import_outcome: DefinitionLookupOutcome,
+    pub(crate) root_outcome: Option<(String, DefinitionLookupOutcome)>,
+}
+
+pub(crate) struct CachedVisibleImportResolutions {
+    pub(crate) entries: Vec<CachedVisibleImportEntry>,
+    pub(crate) receipt: brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt,
+}
+
+#[derive(Default)]
+pub(crate) struct ModeledImportScopeMemo {
+    pub(crate) file_imports: HashMap<ModeledOperationFileKey, Arc<CachedFilePreludeAndImports>>,
+    pub(crate) visible_import_resolutions:
+        HashMap<(ModeledOperationFileKey, Vec<usize>), Arc<CachedVisibleImportResolutions>>,
+    #[cfg(test)]
+    pub(crate) visible_import_hits: usize,
+    #[cfg(test)]
+    pub(crate) visible_import_misses: usize,
+}
+
+impl ModeledImportScopeMemo {
+    pub(crate) fn get_visible_import_resolutions(
+        &mut self,
+        key: &(ModeledOperationFileKey, Vec<usize>),
+    ) -> Option<Arc<CachedVisibleImportResolutions>> {
+        let hit = self.visible_import_resolutions.get(key).cloned();
+        #[cfg(test)]
+        if hit.is_some() {
+            self.visible_import_hits += 1;
+        } else {
+            self.visible_import_misses += 1;
+        }
+        hit
+    }
+}
+
+type CachedReceiverFactsEntry = (
+    Arc<brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree>,
+    Arc<crate::analyzer::rust::semantic::RustReceiverTypeFacts>,
+);
+
+#[derive(Default)]
+struct RustFactoryOperationCaches {
+    receiver_facts: Mutex<HashMap<PathBuf, CachedReceiverFactsEntry>>,
+    modeled_import_scope_memo: Mutex<ModeledImportScopeMemo>,
+}
 
 /// Inputs for selected Rust point operations in one source-definition batch.
 /// The factory retains overlay masks and content mounts across that batch's
@@ -114,6 +196,7 @@ pub(crate) struct RustDefinitionOperationFactory<'analyzer> {
     snapshots: Arc<brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots>,
     languages: [SelectedResolutionLanguage; 1],
     overlay_inputs: OnceLock<RustDefinitionOverlayInputs>,
+    caches: Box<RustFactoryOperationCaches>,
 }
 
 #[cfg(test)]
@@ -144,6 +227,7 @@ fn diagnostic_json(mut value: serde_json::Value) -> String {
     value.to_string()
 }
 
+#[derive(Clone, Debug)]
 pub(crate) enum RustDefinitionOperationOpenFailure {
     Unavailable(String),
     Stale(String),
@@ -170,7 +254,59 @@ impl<'analyzer> RustDefinitionOperationFactory<'analyzer> {
             snapshots,
             languages,
             overlay_inputs: OnceLock::new(),
+            caches: Box::default(),
         })
+    }
+
+    pub(crate) fn receiver_facts(
+        &self,
+        file: &brokk_bifrost_core::analyzer::model::ProjectFile,
+        prepared: &Arc<brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree>,
+    ) -> Arc<crate::analyzer::rust::semantic::RustReceiverTypeFacts> {
+        let key = file.rel_path().to_path_buf();
+        if let Some((_, facts)) = self
+            .caches
+            .receiver_facts
+            .lock()
+            .expect("receiver facts cache poisoned")
+            .get(&key)
+            .filter(|(cached_prepared, _)| Arc::ptr_eq(cached_prepared, prepared))
+        {
+            return Arc::clone(facts);
+        }
+        let facts = Arc::new(
+            crate::analyzer::rust::semantic::RustReceiverTypeFacts::from_tree(
+                prepared.source(),
+                prepared.tree(),
+            ),
+        );
+        self.caches
+            .receiver_facts
+            .lock()
+            .expect("receiver facts cache poisoned")
+            .insert(key, (Arc::clone(prepared), Arc::clone(&facts)));
+        facts
+    }
+
+    pub(crate) fn receiver_facts_for_source(
+        &self,
+        analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
+        file: &brokk_bifrost_core::analyzer::model::ProjectFile,
+        source: &str,
+        tree: &tree_sitter::Tree,
+    ) -> Arc<crate::analyzer::rust::semantic::RustReceiverTypeFacts> {
+        use brokk_bifrost_core::analyzer::query_token::QueryScope;
+        let scope = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(analyzer);
+        if let Some(prepared) = self.rust.prepared_syntax(scope.token(), file)
+            && prepared.source() == source
+        {
+            return self.receiver_facts(file, &prepared);
+        }
+        Arc::new(crate::analyzer::rust::semantic::RustReceiverTypeFacts::from_tree(source, tree))
+    }
+
+    pub(crate) fn modeled_import_scope_memo(&self) -> &Mutex<ModeledImportScopeMemo> {
+        &self.caches.modeled_import_scope_memo
     }
 
     pub(crate) fn operation_read_frame<'store>(
@@ -186,14 +322,33 @@ impl<'analyzer> RustDefinitionOperationFactory<'analyzer> {
     ) -> brokk_bifrost_analysis::analyzer::store::Result<
         SelectedResolutionOperationOpenOutcome<'analyzer, 'analyzer>,
     > {
+        self.open_with_frame(cancellation, None)
+    }
+
+    pub(crate) fn rust_snapshot(
+        &self,
+    ) -> Option<&brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId> {
+        self.snapshots.get("rust")
+    }
+
+    pub(crate) fn open_with_frame(
+        &self,
+        cancellation: &CancellationToken,
+        frame: Option<&brokk_bifrost_analysis::analyzer::store::resolution_operation::RetainedRustOperationFrame>,
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<
+        SelectedResolutionOperationOpenOutcome<'analyzer, 'analyzer>,
+    > {
         let _perf_open = brokk_bifrost_core::profiling::scope("perf_dispatch::factory_open");
         if self.overlay_inputs.get().is_none() {
             note_rust_definition_overlay_preparation();
             let inputs = match self
                 .rust
                 .inner
-                .selected_rust_resolution_overlay_inputs(self.snapshots.as_ref(), cancellation)?
-            {
+                .selected_rust_resolution_overlay_inputs_for_frame(
+                    self.snapshots.as_ref(),
+                    cancellation,
+                    frame,
+                )? {
                 SelectedResolutionOverlayInputsOutcome::Ready {
                     masks,
                     content_mounts,
@@ -221,32 +376,37 @@ impl<'analyzer> RustDefinitionOperationFactory<'analyzer> {
             .get()
             .expect("selected Rust batch overlay inputs were initialized");
         note_rust_definition_operation_open();
-        self.rust
-            .inner
-            .analyzer_store()
-            .open_selected_resolution_operation(
-                self.rust
-                    .selected_resolution_operation_input(
-                        self.snapshots.as_ref(),
-                        &self.languages,
-                        &overlay_inputs.masks,
-                    )
-                    .with_content_mounts(overlay_inputs.content_mounts.clone()),
-                cancellation,
+        let store = self.rust.inner.analyzer_store();
+        let input = self
+            .rust
+            .selected_resolution_operation_input(
+                self.snapshots.as_ref(),
+                &self.languages,
+                &overlay_inputs.masks,
             )
-            .map(|outcome| match outcome {
-                SelectedResolutionOperationOpenOutcome::Ready(operation) => {
-                    let operation = *operation;
-                    SelectedResolutionOperationOpenOutcome::Ready(Box::new(
-                        if macro_frontier_cache_enabled() {
-                            operation.with_macro_frontier_reads(Box::new(self.analyzer))
-                        } else {
-                            operation
-                        },
-                    ))
-                }
-                other => other,
-            })
+            .with_content_mounts(overlay_inputs.content_mounts.clone())
+            .with_classification_models(
+                brokk_bifrost_analysis::analyzer::i_analyzer::request_classification_models(
+                    self.analyzer,
+                ),
+            );
+        match frame {
+            Some(frame) => frame.open_deferred(store, input, cancellation),
+            None => store.open_selected_resolution_operation(input, cancellation),
+        }
+        .map(|outcome| match outcome {
+            SelectedResolutionOperationOpenOutcome::Ready(operation) => {
+                let operation = *operation;
+                SelectedResolutionOperationOpenOutcome::Ready(Box::new(
+                    if macro_frontier_cache_enabled() {
+                        operation.with_macro_frontier_reads(Box::new(self.analyzer))
+                    } else {
+                        operation
+                    },
+                ))
+            }
+            other => other,
+        })
     }
 
     pub(crate) fn resolve(
@@ -293,6 +453,24 @@ impl<'analyzer> RustDefinitionOperationFactory<'analyzer> {
                 .is_some_and(|(outcome, _)| macro_retention_allowed(outcome))
         }));
         results
+    }
+
+    /// Resolve a batch of same-file Rust point queries (including import
+    /// declarations and path heads) through one shared caller window.
+    /// Deduplicates identical reference spans within the batch.
+    pub(crate) fn resolve_points_batched(
+        &self,
+        operation: &mut SelectedResolutionOperation<'_, '_>,
+        queries: &[BoundedReceiverQuery<'_>],
+        cancellation: &CancellationToken,
+    ) -> Vec<BoundedResolution<DefinitionLookupOutcome>> {
+        if queries.is_empty() {
+            return Vec::new();
+        }
+        if queries.len() == 1 {
+            return vec![self.resolve(operation, queries[0])];
+        }
+        resolve_rust_points_batched_in_operation(self.rust, operation, queries, cancellation)
     }
 }
 
@@ -727,7 +905,9 @@ fn resolve_rust_definition_with_operation(
             conditional_site_cfg: Some(condition),
         })) => Some(condition),
         Ok(Some(crate::analyzer::rust::site_activation::RustSiteActivation::NoNode)) => None,
-        Ok(Some(crate::analyzer::rust::site_activation::RustSiteActivation::Inactive)) => {
+        Ok(Some(crate::analyzer::rust::site_activation::RustSiteActivation::Inactive {
+            ..
+        })) => {
             return complete_definition(
                 query.site,
                 DefinitionLookupStatus::NoDefinition,
@@ -961,31 +1141,6 @@ fn resolve_rust_definition_with_operation(
         query.site.focus_start_byte,
         query.site.focus_end_byte,
     );
-    // Asked before the operation is consumed, and only for a path head, the
-    // one shape `claim_external_route_head` reads it for.
-    let (head_names_macro_module, head_workspace_crate) = if focused_route_head(&query) {
-        match operation
-            .rust_reference_names_macro_module(&locator, cancellation)
-            .and_then(|macro_module| {
-                Ok((
-                    macro_module,
-                    operation.rust_reference_names_workspace_crate(&locator, cancellation)?,
-                ))
-            }) {
-            Ok(names) => names,
-            Err(error) => {
-                return complete_definition(
-                    query.site,
-                    DefinitionLookupStatus::Unavailable,
-                    "native_store_error",
-                    format!("selected Rust route head read failed: {error}"),
-                )
-                .into_complete_resolution();
-            }
-        }
-    } else {
-        (false, None)
-    };
     let mut context_metrics = SelectedResolutionContextMetrics;
     let mut point_metrics = ResolutionBatchMetrics::default();
     let result = operation.resolve_rust_reference_for_caller_bounded(
@@ -1009,6 +1164,29 @@ fn resolve_rust_definition_with_operation(
         }
     };
 
+    finish_rust_reference_resolution(
+        &query,
+        result,
+        evidence,
+        cancellation,
+        operation,
+        matcher_namespace_undecided,
+        conditional_site_cfg.as_ref(),
+        matcher_diagnostic,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_rust_reference_resolution(
+    query: &BoundedReceiverQuery<'_>,
+    result: BoundedResolution<SelectedRustCallerReferenceOutcome>,
+    evidence: &mut CallEvidence,
+    cancellation: &CancellationToken,
+    operation: &SelectedResolutionOperation<'_, '_>,
+    matcher_namespace_undecided: bool,
+    conditional_site_cfg: Option<&brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition>,
+    matcher_diagnostic: Option<DefinitionLookupDiagnostic>,
+) -> BoundedResolution<DefinitionLookupOutcome> {
     match result {
         BoundedResolution::Exceeded { limit, work } => BoundedResolution::Exceeded { limit, work },
         BoundedResolution::Unavailable { reason, work } => {
@@ -1017,7 +1195,7 @@ fn resolve_rust_definition_with_operation(
         BoundedResolution::Cancelled { work } => BoundedResolution::Cancelled { work },
         BoundedResolution::Complete { value, work } => {
             let mut outcome =
-                adapt_definition_value(&query, value, evidence, cancellation, operation);
+                adapt_definition_value(query, value, evidence, cancellation, operation);
             if matcher_namespace_undecided
                 && outcome
                     .diagnostics
@@ -1033,19 +1211,13 @@ fn resolve_rust_definition_with_operation(
                 .into_complete_value();
             }
 
-            if let Some(condition) = &conditional_site_cfg {
+            if let Some(condition) = conditional_site_cfg {
                 outcome
                     .diagnostics
                     .push(conditional_cfg_diagnostic(condition));
             }
             outcome.diagnostics.extend(matcher_diagnostic);
             name_unresolved_receiver_owner(query.tree, query.source, query.site, &mut outcome);
-            claim_external_route_head(
-                &mut outcome,
-                &query,
-                head_names_macro_module,
-                head_workspace_crate.as_deref(),
-            );
             if cancellation.is_cancelled() {
                 BoundedResolution::Cancelled { work }
             } else {
@@ -1056,6 +1228,249 @@ fn resolve_rust_definition_with_operation(
             }
         }
     }
+}
+
+fn clone_bounded_definition(
+    resolution: &BoundedResolution<DefinitionLookupOutcome>,
+) -> BoundedResolution<DefinitionLookupOutcome> {
+    match resolution {
+        BoundedResolution::Complete { value, work } => BoundedResolution::Complete {
+            value: value.clone(),
+            work: *work,
+        },
+        BoundedResolution::Exceeded { limit, work } => BoundedResolution::Exceeded {
+            limit: *limit,
+            work: *work,
+        },
+        BoundedResolution::Unavailable { reason, work } => BoundedResolution::Unavailable {
+            reason,
+            work: *work,
+        },
+        BoundedResolution::Cancelled { work } => BoundedResolution::Cancelled { work: *work },
+    }
+}
+
+fn resolve_rust_points_batched_in_operation(
+    rust: &RustAnalyzer,
+    operation: &mut SelectedResolutionOperation<'_, '_>,
+    queries: &[BoundedReceiverQuery<'_>],
+    cancellation: &CancellationToken,
+) -> Vec<BoundedResolution<DefinitionLookupOutcome>> {
+    let first = &queries[0];
+    if cancellation.is_cancelled()
+        || queries.iter().any(|query| {
+            query.file != first.file
+                || query.source.as_ptr() != first.source.as_ptr()
+                || query.source.len() != first.source.len()
+                || query.budget != first.budget
+        })
+        || !rust
+            .inner
+            .source_matches_selected_native_content(first.file, first.source)
+    {
+        return queries
+            .iter()
+            .copied()
+            .map(|query| resolve_rust_definition_in_operation(query, operation))
+            .collect();
+    }
+
+    let mut results: Vec<Option<BoundedResolution<DefinitionLookupOutcome>>> =
+        std::iter::repeat_with(|| None)
+            .take(queries.len())
+            .collect();
+
+    struct UniqueBatchItem {
+        representative_query: usize,
+        locator: SelectedSemanticLocator,
+        conditional_site_cfg: Option<brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition>,
+        query_indices: Vec<usize>,
+    }
+
+    let mut unique_items: Vec<UniqueBatchItem> = Vec::new();
+    let mut span_to_unique: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut fallback_indices: Vec<usize> = Vec::new();
+
+    for (index, query) in queries.iter().enumerate() {
+        if cancellation.is_cancelled() {
+            results[index] = Some(BoundedResolution::Cancelled {
+                work: ReceiverAnalysisWork::default(),
+            });
+            continue;
+        }
+        // Only batch non-macro-argument sites with a syntax tree; macro
+        // arguments and non-reference AST tokens fall back to the point route.
+        let Some(tree) = query.tree else {
+            fallback_indices.push(index);
+            continue;
+        };
+        let Some(token) = tree
+            .root_node()
+            .descendant_for_byte_range(query.site.focus_start_byte, query.site.focus_end_byte)
+        else {
+            fallback_indices.push(index);
+            continue;
+        };
+        if token.kind() == "_"
+            || (matches!(token.kind(), "identifier" | "type_identifier")
+                && token.utf8_text(query.source.as_bytes()) == Ok("_"))
+            || token.kind() == "crate"
+            || matches!(token.kind(), "self" | "super" | "lifetime")
+            || token
+                .parent()
+                .is_some_and(|parent| parent.kind() == "lifetime")
+            || brokk_bifrost_rust::macro_matcher::enclosing_macro_invocation_for_argument(token)
+                .is_some()
+        {
+            fallback_indices.push(index);
+            continue;
+        }
+
+        let span = (query.site.focus_start_byte, query.site.focus_end_byte);
+        if let Some(&unique_idx) = span_to_unique.get(&span) {
+            let rep = queries[unique_items[unique_idx].representative_query].site;
+            if rep.range == query.site.range
+                && rep.path == query.site.path
+                && rep.text == query.site.text
+            {
+                unique_items[unique_idx].query_indices.push(index);
+                continue;
+            }
+        }
+
+        let conditional_site_cfg =
+            match crate::analyzer::rust::site_activation::rust_site_activation(
+                query.tree,
+                query.source,
+                query.site.focus_start_byte..query.site.focus_end_byte,
+                |condition| {
+                    operation.rust_cfg_activation_for_caller_under_site_cfg(
+                        query.file.rel_path(),
+                        condition,
+                        cancellation,
+                    )
+                },
+            ) {
+                Ok(Some(crate::analyzer::rust::site_activation::RustSiteActivation::Active))
+                | Ok(Some(crate::analyzer::rust::site_activation::RustSiteActivation::NoNode)) => {
+                    None
+                }
+                Ok(Some(crate::analyzer::rust::site_activation::RustSiteActivation::Unknown {
+                    conditional_site_cfg: Some(condition),
+                })) => Some(condition),
+                Ok(Some(
+                    crate::analyzer::rust::site_activation::RustSiteActivation::Inactive { .. },
+                ))
+                | Ok(Some(crate::analyzer::rust::site_activation::RustSiteActivation::Unknown {
+                    conditional_site_cfg: None,
+                }))
+                | Ok(None)
+                | Err(_) => {
+                    fallback_indices.push(index);
+                    continue;
+                }
+            };
+
+        let declaration = operation.declaration_at_range_bounded(
+            &SelectedSemanticLocator::for_declaration_range(
+                "rust",
+                rel_path_string(query.file),
+                query.site.focus_start_byte,
+                query.site.focus_end_byte,
+            ),
+            query.budget,
+            cancellation,
+            project_rust_declarations,
+            SelectedRustSourceDefinitionProjection::Cancelled,
+        );
+        match declaration {
+            Ok(None) => {}
+            Ok(Some(_)) | Err(_) => {
+                fallback_indices.push(index);
+                continue;
+            }
+        }
+
+        let locator = SelectedSemanticLocator::for_reference_range(
+            "rust",
+            rel_path_string(query.file),
+            query.site.focus_start_byte,
+            query.site.focus_end_byte,
+        );
+
+        let unique_idx = unique_items.len();
+        span_to_unique.entry(span).or_insert(unique_idx);
+        unique_items.push(UniqueBatchItem {
+            representative_query: index,
+            locator,
+            conditional_site_cfg,
+            query_indices: vec![index],
+        });
+    }
+
+    if !unique_items.is_empty() {
+        let locator_refs = unique_items
+            .iter()
+            .map(|item| &item.locator)
+            .collect::<Vec<_>>();
+        let batch_outcomes = match operation.resolve_rust_references_for_caller_bounded_per_locator(
+            first.file.rel_path(),
+            &locator_refs,
+            first.budget,
+            cancellation,
+        ) {
+            Ok(outcomes) => Some(outcomes),
+            Err(error) => {
+                for item in &unique_items {
+                    for &query_index in &item.query_indices {
+                        results[query_index] = Some(
+                            complete_definition(
+                                queries[query_index].site,
+                                DefinitionLookupStatus::Unavailable,
+                                "native_store_error",
+                                format!("selected Rust point operation failed: {error}"),
+                            )
+                            .into_complete_resolution(),
+                        );
+                    }
+                }
+                None
+            }
+        };
+        if let Some(batch_outcomes) = batch_outcomes {
+            for (item, outcome) in unique_items.into_iter().zip(batch_outcomes) {
+                let mut evidence = CallEvidence::default();
+                let resolved = finish_rust_reference_resolution(
+                    &queries[item.representative_query],
+                    outcome,
+                    &mut evidence,
+                    cancellation,
+                    operation,
+                    false,
+                    item.conditional_site_cfg.as_ref(),
+                    None,
+                );
+                for &query_index in item.query_indices.iter().skip(1) {
+                    results[query_index] = Some(clone_bounded_definition(&resolved));
+                }
+                results[item.representative_query] = Some(resolved);
+            }
+        }
+        operation
+            .observe_macro_retention_result(results.iter().flatten().all(macro_retention_allowed));
+    }
+
+    for index in fallback_indices {
+        results[index] = Some(resolve_rust_definition_in_operation(
+            queries[index],
+            operation,
+        ));
+    }
+
+    results
+        .into_iter()
+        .map(|entry| entry.expect("every batched query produces a resolution"))
+        .collect()
 }
 
 /// What the forward reference route does with one query before the store
@@ -1420,89 +1835,9 @@ fn enclosing_impl_self_type_name<'source>(
     }
 }
 
-/// A path's first segment that names no module this workspace compiles has
-/// left the workspace, and that is a boundary rather than a decided negative
-/// (owner decision, 2026-09-17).
-///
-/// The crate route already says this for the demand it resolves: both copies
-/// of the guard, in `rust_crate_context` and in `rust_demand/rows`, claim
-/// `ExternalDeclaredUnindexed` when a route head matches no module. A caret on
-/// the head itself never reaches them. That segment has its own lexical Type
-/// reference, issued by `brokk_bifrost_rust::resolution`'s
-/// `add_root_reference_route` for exactly this shape, and resolving it asks a
-/// lexical question only, so the demand provider is never entered, nothing
-/// claims the boundary, and the empty selection answers `no_definition`.
-/// Navigating to `serde_json` in `serde_json::to_string_pretty`, and to the
-/// original spelling of a Cargo-renamed dependency, both landed there.
-///
-/// The claim is made only where the route itself would make it: the focused
-/// token is the first segment of a multi-segment path, it is not one of the
-/// explicit module anchors, and the selection finished having found no
-/// definition at all. A head the workspace does compile resolves and never
-/// reaches here.
-///
-/// A head that names a module the crate declares for an item macro in the
-/// reference's own module is not such a boundary: the module is compiled, and
-/// the head finds nothing only because a crate-declared module has no lexical
-/// binder. That answer is incomplete, not a boundary.
-///
-/// A head that names a workspace crate, by its extern name or through an alias
-/// of its root (`use forc_pkg::{self as pkg};`), is not one either: the crate
-/// is compiled, and the head finds nothing only because a crate root has no
-/// declaration. The answer stays `no_definition` and says the head is a crate
-/// namespace in this workspace (#1089).
-fn claim_external_route_head(
-    outcome: &mut DefinitionLookupOutcome,
-    query: &BoundedReceiverQuery<'_>,
-    head_names_macro_module: bool,
-    head_workspace_crate: Option<&str>,
-) {
-    if outcome.status != DefinitionLookupStatus::NoDefinition
-        || !outcome.definitions.is_empty()
-        || outcome.lexical_definition.is_some()
-        || !focused_route_head(query)
-    {
-        return;
-    }
-    outcome.diagnostics.retain(|diagnostic| {
-        diagnostic.kind
-            != brokk_bifrost_analysis::analyzer::usages::get_definition::RUST_NO_INDEXED_DEFINITION_DIAGNOSTIC_KIND
-    });
-    if let Some(crate_name) = head_workspace_crate {
-        let head = &query.source[query.site.focus_start_byte..query.site.focus_end_byte];
-        outcome.diagnostics.push(DefinitionLookupDiagnostic {
-            claim: None,
-            kind: brokk_bifrost_analysis::analyzer::usages::get_definition::RUST_WORKSPACE_CRATE_NAMESPACE_DIAGNOSTIC_KIND
-                .to_owned(),
-            message: format!(
-                "`{head}` names the Rust crate `{crate_name}` in this workspace; a crate root is a \
-                 namespace, not a single indexed declaration"
-            ),
-        });
-        return;
-    }
-    if head_names_macro_module {
-        outcome.add_incomplete_reason(DefinitionLookupReason::MacroModuleHeadUnbound);
-        outcome.status = DefinitionLookupStatus::Incomplete;
-        outcome.diagnostics.push(DefinitionLookupDiagnostic {
-            claim: None,
-            kind: "incomplete_binding".to_owned(),
-            message: "the focused Rust path head names a module an item macro declares in this \
-                      module; a path head is bound lexically, and a macro-declared module has no \
-                      lexical binder"
-                .to_owned(),
-        });
-        return;
-    }
-    outcome.status = DefinitionLookupStatus::UnresolvableImportBoundary;
-    outcome.diagnostics.push(DefinitionLookupDiagnostic {
-        claim: None,
-        kind:
-            brokk_bifrost_analysis::analyzer::usages::get_definition::RUST_UNINDEXED_IMPORT_BOUNDARY_DIAGNOSTIC_KIND
-                .to_owned(),
-        message: "the focused Rust path head names no module this workspace compiles".to_owned(),
-    });
-}
+/// The resolver's named reason for a path head an active pack declares. It is
+/// internal: the projection turns it into the head's import boundary.
+const PACK_DECLARED_EXTERN_REASON: &str = "pack_declared_extern";
 
 /// Whether the focused token is the first segment of a multi-segment path and
 /// not one of the explicit module anchors. The head of a grouped `use`
@@ -2192,7 +2527,16 @@ fn certify_glob_name_absence(
     name: &str,
 ) -> Result<(), PrimitiveUniverseRefusal> {
     use brokk_bifrost_rust::graph_support::{RustFactSource, RustGlobNameAbsence};
-    match rust.local_glob_name_absence(file, import, namespace, name) {
+    let Some(path) = import.path.as_ref() else {
+        return Err(PrimitiveUniverseRefusal::ShadowSurface);
+    };
+    match rust.local_glob_name_absence(
+        file,
+        path.declaration_start_byte,
+        &path.segments,
+        namespace,
+        name,
+    ) {
         RustGlobNameAbsence::ClosedAbsent => Ok(()),
         RustGlobNameAbsence::Present => Err(PrimitiveUniverseRefusal::Imports),
         RustGlobNameAbsence::Incomplete => Err(PrimitiveUniverseRefusal::ShadowSurface),
@@ -2537,7 +2881,7 @@ fn primitive_universe_reason(
     let rust = resolve_analyzer::<RustAnalyzer>(query.analyzer)
         .expect("Rust universe proof requires Rust");
     let _frame = rust
-        .operation_read_frame(operation)
+        .retained_operation_read_frame(operation)
         .map_err(|error| rust.inner.record_store_error(error))
         .map_err(|_| PrimitiveUniverseRefusal::ReadFrame)?;
     if !primitive_source_is_selected(rust, operation, query.file, query.source) {
@@ -2685,6 +3029,314 @@ fn primitive_universe_reason(
     })
 }
 
+enum ExternalCalleeLookupFailure {
+    Cancelled,
+    StoreError(String),
+}
+
+fn rust_unmodeled_external_callee_identity(
+    query: &BoundedReceiverQuery<'_>,
+    tree: &tree_sitter::Tree,
+    site: &brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite,
+    outcome: &DefinitionLookupOutcome,
+    boundary_import_witnesses: &[(Vec<String>, String)],
+    operation: &SelectedResolutionOperation<'_, '_>,
+    cancellation: &CancellationToken,
+) -> Result<
+    Option<brokk_bifrost_analysis::analyzer::semantic::oracle::dispatch::ResolverOwnedExternalCalleeIdentity>,
+    ExternalCalleeLookupFailure,
+>{
+    if outcome.status != DefinitionLookupStatus::UnresolvableImportBoundary
+        || !outcome.definitions.is_empty()
+        || outcome.lexical_definition.is_some()
+        || !outcome.modeled_definitions.is_empty()
+    {
+        return Ok(None);
+    }
+    let Some(callee) = crate::analyzer::rust::external_calls::call_path_for_site(tree, site) else {
+        return Ok(None);
+    };
+    let Some(segments) = brokk_bifrost_rust::graph_support::rust_path_segments(callee) else {
+        return Ok(None);
+    };
+    let Some((member_node, owner_nodes)) = segments.split_last() else {
+        return Ok(None);
+    };
+    let base = if callee.kind() == "generic_function" {
+        callee.child_by_field_name("function").unwrap_or(callee)
+    } else {
+        callee
+    };
+    let focused = (member_node.start_byte() <= site.focus_start_byte
+        && site.focus_end_byte <= member_node.end_byte())
+        || (base.start_byte() == site.focus_start_byte && site.focus_end_byte == base.end_byte())
+        || (callee.start_byte() == site.focus_start_byte
+            && site.focus_end_byte == callee.end_byte());
+    if !focused {
+        return Ok(None);
+    }
+    let text = |node: tree_sitter::Node<'_>| {
+        brokk_bifrost_rust::declarations::rust_node_text(node, query.source)
+    };
+    let admit_identity = |identity: brokk_bifrost_analysis::analyzer::semantic::oracle::dispatch::ResolverOwnedExternalCalleeIdentity| {
+        (!rust_external_identity_covered_by_active_model(
+            query.analyzer,
+            identity.owner_fqn(),
+            identity.member(),
+        ))
+        .then_some(identity)
+    };
+    if owner_nodes.is_empty() {
+        if let [(owner_segments, imported_name)] = boundary_import_witnesses
+            && !matches!(
+                owner_segments.first().map(String::as_str),
+                Some("crate" | "self" | "super")
+            )
+        {
+            return Ok(admit_identity(
+                brokk_bifrost_analysis::analyzer::semantic::oracle::dispatch::ResolverOwnedExternalCalleeIdentity::new(
+                    Language::Rust,
+                    owner_segments.join("."),
+                    imported_name.clone(),
+                ),
+            ));
+        }
+        let Some((crate_name, name)) =
+            crate::analyzer::rust::std_types::prelude_item_identity_of(outcome, "value")
+        else {
+            return Ok(None);
+        };
+        if text(*member_node) != name {
+            return Ok(None);
+        }
+        let Some(owner) = brokk_bifrost_rust::prelude::rust_prelude_value_owner(&crate_name, &name)
+        else {
+            return Ok(None);
+        };
+        return Ok(admit_identity(
+            brokk_bifrost_analysis::analyzer::semantic::oracle::dispatch::ResolverOwnedExternalCalleeIdentity::new(
+                Language::Rust,
+                owner,
+                name,
+            ),
+        ));
+    }
+    let head_node = owner_nodes[0];
+    let head_text = text(head_node);
+    let member_text = text(*member_node);
+    let type_identity = crate::analyzer::rust::std_types::prelude_item_identity_of(outcome, "type");
+    let has_type_identity = type_identity.is_some();
+    if !brokk_bifrost_rust::graph_support::rust_path_is_leading_absolute(head_node)
+        && let Some((crate_name, name)) = type_identity
+        && head_text == name
+        && let Some(mut owners) =
+            brokk_bifrost_rust::prelude::rust_prelude_type_path(&crate_name, &name)
+    {
+        owners.extend(owner_nodes[1..].iter().map(|node| text(*node).to_owned()));
+        return Ok(admit_identity(
+            brokk_bifrost_analysis::analyzer::semantic::oracle::dispatch::ResolverOwnedExternalCalleeIdentity::new(
+                Language::Rust,
+                owners.join("."),
+                member_text,
+            ),
+        ));
+    }
+    if matches!(head_text, "crate" | "self" | "super" | "Self") || has_type_identity {
+        return Ok(None);
+    }
+    if cancellation.is_cancelled() {
+        return Err(ExternalCalleeLookupFailure::Cancelled);
+    }
+    let absolute_root = operation
+        .rust_absolute_root(
+            query.file,
+            head_text,
+            ResolutionNamespace::Type,
+            cancellation,
+        )
+        .map_err(|error| {
+            if cancellation.is_cancelled() {
+                ExternalCalleeLookupFailure::Cancelled
+            } else {
+                ExternalCalleeLookupFailure::StoreError(error.to_string())
+            }
+        })?;
+    let mut crate_segments = match absolute_root {
+        brokk_bifrost_analysis::analyzer::store::resolution_operation::RustAbsoluteRoot::External(
+            crate_segments,
+        ) => crate_segments,
+        brokk_bifrost_analysis::analyzer::store::resolution_operation::RustAbsoluteRoot::Unavailable {
+            deterministic: false,
+            ..
+        } if cancellation.is_cancelled() => {
+            return Err(ExternalCalleeLookupFailure::Cancelled);
+        }
+        _ => return Ok(None),
+    };
+    if !brokk_bifrost_rust::graph_support::rust_path_is_leading_absolute(head_node) {
+        if !boundary_import_witnesses.is_empty()
+            || outcome.diagnostics.iter().any(|diagnostic| {
+                diagnostic.claim.as_ref().is_some_and(|claim| {
+                    claim.kind
+                        == brokk_bifrost_analysis::analyzer::usages::get_definition::UnindexedClaimKind::ExternalBoundary
+                })
+            })
+        {
+            return Ok(None);
+        }
+        if rust_enclosing_scopes_declare_type_name(head_node, head_text, query.source) {
+            return Ok(None);
+        }
+        if cancellation.is_cancelled() {
+            return Err(ExternalCalleeLookupFailure::Cancelled);
+        }
+        let Some((_, imports)) = operation
+            .selected_rust_import_infos(query.file, None, cancellation)
+            .map_err(|error| {
+                if cancellation.is_cancelled() {
+                    ExternalCalleeLookupFailure::Cancelled
+                } else {
+                    ExternalCalleeLookupFailure::StoreError(error.to_string())
+                }
+            })?
+        else {
+            if cancellation.is_cancelled() {
+                return Err(ExternalCalleeLookupFailure::Cancelled);
+            }
+            return Ok(None);
+        };
+        if imports.iter().any(|import| {
+            !import.is_wildcard
+                && import.local_name() == Some(head_text)
+                && import.path.as_ref().is_none_or(|path| {
+                    crate::analyzer::rust::rust_import_binder_visible_at_byte(
+                        path,
+                        head_node.start_byte(),
+                        tree,
+                    )
+                })
+        }) {
+            return Ok(None);
+        }
+    }
+    crate_segments.extend(owner_nodes[1..].iter().map(|node| text(*node).to_owned()));
+    let identity = brokk_bifrost_analysis::analyzer::semantic::oracle::dispatch::ResolverOwnedExternalCalleeIdentity::new(
+        Language::Rust,
+        crate_segments.join("."),
+        member_text,
+    );
+    Ok(admit_identity(identity))
+}
+
+fn rust_external_identity_covered_by_active_model(
+    analyzer: &dyn crate::analyzer::IAnalyzer,
+    owner: &str,
+    member: &str,
+) -> bool {
+    let mut candidates = vec![owner.to_owned()];
+    if let Some(rest) = owner.strip_prefix("std.") {
+        candidates.push(format!("core.{rest}"));
+        candidates.push(format!("alloc.{rest}"));
+    } else if let Some(rest) = owner.strip_prefix("core.") {
+        candidates.push(format!("std.{rest}"));
+        candidates.push(format!("alloc.{rest}"));
+    } else if let Some(rest) = owner.strip_prefix("alloc.") {
+        candidates.push(format!("std.{rest}"));
+        candidates.push(format!("core.{rest}"));
+    }
+    if let Some(active) = analyzer.active_semantic_models() {
+        for candidate in &candidates {
+            if matches!(
+                active.has_receiverless_procedure_summary_member("rust", candidate, member),
+                brokk_bifrost_analysis::analyzer::store::active_models::FamilyPresence::Present
+                    | brokk_bifrost_analysis::analyzer::store::active_models::FamilyPresence::Open(
+                        _
+                    )
+            ) || active.gapped_member_surface(candidate, member).is_some()
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(overlay) = analyzer.semantic_model_overlay_read().published() {
+        for candidate in &candidates {
+            let member_fqn = format!("{candidate}.{member}");
+            for name in [candidate.as_str(), member_fqn.as_str()] {
+                let matched = overlay.symbols_named_for(name, "rust");
+                if matches!(
+                    matched.disposition,
+                    brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlayDisposition::Open(_)
+                ) || matched.records.iter().any(|symbol| {
+                    symbol.language == "rust"
+                        && (symbol.qualified_name == *candidate
+                            || symbol.qualified_name == member_fqn)
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn rust_enclosing_scopes_declare_type_name(
+    head_node: tree_sitter::Node<'_>,
+    name: &str,
+    source: &str,
+) -> bool {
+    let mut current = head_node.parent();
+    while let Some(scope) = current {
+        if matches!(scope.kind(), "source_file" | "declaration_list" | "block") {
+            let mut cursor = scope.walk();
+            for child in scope.named_children(&mut cursor) {
+                let type_declaration = matches!(
+                    child.kind(),
+                    "enum_item"
+                        | "mod_item"
+                        | "struct_item"
+                        | "trait_item"
+                        | "type_item"
+                        | "union_item"
+                );
+                if type_declaration
+                    && child
+                        .child_by_field_name("name")
+                        .is_some_and(|declaration_name| {
+                            brokk_bifrost_rust::declarations::rust_node_text(
+                                declaration_name,
+                                source,
+                            ) == name
+                        })
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(type_parameters) = scope.child_by_field_name("type_parameters") {
+            let mut cursor = type_parameters.walk();
+            for param in type_parameters.named_children(&mut cursor) {
+                let param_name = match param.kind() {
+                    "type_identifier" => Some(param),
+                    "type_parameter" => param.child_by_field_name("name"),
+                    "constrained_type_parameter" => param.child_by_field_name("left"),
+                    "optional_type_parameter" => param.child_by_field_name("name"),
+                    _ => None,
+                };
+                if param_name.is_some_and(|ident| {
+                    brokk_bifrost_rust::declarations::rust_node_text(ident, source) == name
+                }) {
+                    return true;
+                }
+            }
+        }
+        if scope.kind() == "mod_item" {
+            break;
+        }
+        current = scope.parent();
+    }
+    false
+}
+
 fn adapt_definition_value(
     query: &BoundedReceiverQuery<'_>,
     value: SelectedRustCallerReferenceOutcome,
@@ -2734,17 +3386,37 @@ fn adapt_definition_value(
                 let modeled = (|| {
                     let rust = resolve_analyzer::<RustAnalyzer>(query.analyzer)
                         .expect("Rust point projection requires Rust");
-                    let _frame = rust.operation_read_frame(operation).map_err(|error| {
-                        rust.inner.record_store_error(error);
-                        brokk_bifrost_rust::graph_support::RustCargoRouteError::Unavailable
-                    })?;
+                    let _frame =
+                        rust.retained_operation_read_frame(operation)
+                            .map_err(|error| {
+                                rust.inner.record_store_error(error);
+                                brokk_bifrost_rust::graph_support::RustCargoRouteError::Unavailable
+                            })?;
                     modeled_macro_definitions(query, &answer)
                 })();
+                let mut boundary_import_witnesses = answer
+                    .iter()
+                    .flat_map(|answer| answer.boundary_import_witnesses.iter().cloned())
+                    .collect::<Vec<_>>();
+                boundary_import_witnesses.sort_unstable();
+                boundary_import_witnesses.dedup();
+                let selected_site = answer
+                    .first()
+                    .and_then(|answer| answer.resolution.site_metadata())
+                    .filter(|site| {
+                        answer.iter().all(|answer| {
+                            answer.resolution.site_metadata().is_some_and(|other| {
+                                other.namespace() == site.namespace()
+                                    && other.unqualified() == site.unqualified()
+                            })
+                        })
+                    });
                 let mut outcome = adapt_definition_answer(
                     site,
                     answer,
                     completion,
                     focused_qualified_type_route(query),
+                    focused_route_head(query),
                     rust_module_import_decides_route_head(query),
                 );
                 match modeled {
@@ -2771,6 +3443,46 @@ fn adapt_definition_value(
                         message: format!("Rust generated declaration route failed: {error:?}"),
                     }),
                 }
+                if evidence.external_callee_identity.is_none()
+                    && let Some(tree) = query.tree
+                {
+                    match rust_unmodeled_external_callee_identity(
+                        query,
+                        tree,
+                        site,
+                        &outcome,
+                        &boundary_import_witnesses,
+                        operation,
+                        cancellation,
+                    ) {
+                        Ok(identity) => evidence.external_callee_identity = identity,
+                        Err(ExternalCalleeLookupFailure::Cancelled) => {
+                            outcome = complete_definition(
+                                site,
+                                DefinitionLookupStatus::Cancelled,
+                                "native_cancelled",
+                                "selected Rust external callee lookup was cancelled",
+                            )
+                            .with_reason(DefinitionLookupReason::Execution(
+                                brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Cancelled,
+                            ))
+                            .into_complete_value();
+                        }
+                        Err(ExternalCalleeLookupFailure::StoreError(error)) => {
+                            outcome = complete_definition(
+                                site,
+                                DefinitionLookupStatus::Unavailable,
+                                "native_store_error",
+                                format!("selected Rust external callee lookup failed: {error}"),
+                            )
+                            .with_reason(DefinitionLookupReason::Execution(
+                                brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Provider,
+                            ))
+                            .into_complete_value();
+                        }
+                    }
+                }
+                record_selected_external_boundary(query, &outcome, selected_site);
                 outcome
             }
             SelectedResolutionOperationOutcome::Unavailable(reason) => {
@@ -2797,6 +3509,15 @@ fn adapt_definition_value(
                                     primitive_refusal = Some(refusal);
                                     DefinitionLookupReason::Execution(cause)
                                 }),
+                            MissingDefinitionReason::RustPlacementUnpublished => {
+                                use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
+                                use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
+                                query.analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
+                                    reason: "rust_placement_unpublished",
+                                    cause: Some(DerivationExecutionCause::Provider),
+                                });
+                                DefinitionLookupReason::Execution(DerivationExecutionCause::Provider)
+                            }
                             MissingDefinitionReason::UncertifiedDefinition => DefinitionLookupReason::Execution(brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Provider),
                             MissingDefinitionReason::UnplacedDefinition => DefinitionLookupReason::UnplacedDefinition,
                         },
@@ -2909,7 +3630,8 @@ fn describe_incomplete_binding(
             Reason::OpenBoundary { semantic, status } => {
                 format!("open_boundary({}, {})", status.label(), named(semantic))
             }
-            Reason::UnsupportedSemantic(semantic)
+            Reason::StoredGap { semantic, .. }
+            | Reason::UnsupportedSemantic(semantic)
             | Reason::ReceiverSubclassObligation(semantic) => {
                 format!("unsupported_semantic({})", named(semantic))
             }
@@ -2924,11 +3646,144 @@ fn describe_incomplete_binding(
             Reason::OverlayFrontierUnknown(semantic) => {
                 format!("overlay_frontier_unknown({})", named(semantic))
             }
+            Reason::InactiveCfgTarget(semantic) => {
+                format!("inactive_cfg_target({})", named(semantic))
+            }
         });
     }
     // Every identity space can change encounter order across fresh stores.
     described.sort_unstable();
     described.join(", ")
+}
+
+/// Preserve the implicit standard-crate boundary the selected resolver proved.
+/// Its evidence already accounts for edition, no_std, disabled preludes and
+/// shadowing. Recording must not replace that authority with the written name
+/// when discovery stops being truncated (#13869).
+fn record_selected_external_boundary(
+    query: &BoundedReceiverQuery<'_>,
+    outcome: &DefinitionLookupOutcome,
+    selected_site: Option<
+        brokk_bifrost_analysis::analyzer::resolution::batch::FactReferenceSiteMetadata,
+    >,
+) {
+    use crate::analyzer::rust::crate_identity::RustOverlayCrates;
+    use crate::analyzer::semantic_model::SemanticModelSymbolKind;
+    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::RustReexportNamespace;
+    use brokk_bifrost_analysis::analyzer::usages::get_definition::trace;
+    if !trace::recording() {
+        return;
+    }
+    if !matches!(
+        outcome.incomplete_evidence.as_ref().map(|evidence| &evidence.completion),
+        Some(ResolutionCompletion::Incomplete(reasons))
+            if !reasons.is_empty() && reasons.iter().all(|reason| matches!(
+                reason,
+                crate::analyzer::resolution::ResolutionIncompleteReason::OpenBoundary {
+                    status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+                    ..
+                }
+            ))
+    ) {
+        return;
+    }
+    // The native operation already retained the canonical import route. A
+    // written alias must not discard that structured external provenance.
+    let imports = outcome
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.kind == "unindexed_import_boundary")
+        .filter_map(|diagnostic| diagnostic.claim.as_ref())
+        .filter(|claim| {
+            claim.kind
+                == crate::analyzer::usages::get_definition::UnindexedClaimKind::ExternalBoundary
+        })
+        .flat_map(|claim| claim.subjects.iter())
+        .collect::<Vec<_>>();
+    if !imports.is_empty() {
+        let overlay = query.analyzer.semantic_model_overlay_read().published();
+        let crates = RustOverlayCrates::new(overlay.as_deref());
+        let target = match imports.as_slice() {
+            [name] => selected_site.and_then(|site| {
+                // The selected import is only the route prefix. Keep the
+                // reference's structural tail, stopping at its focused token.
+                let suffix = query.tree.and_then(|tree| {
+                    let focused = tree.root_node().named_descendant_for_byte_range(
+                        query.site.focus_start_byte, query.site.focus_end_byte)?;
+                    let path = super::generated_model::reference_path(focused);
+                    let parts = brokk_bifrost_rust::graph_support::rust_path_segments(path)?
+                        .into_iter().take_while(|part| part.end_byte() <= query.site.focus_end_byte)
+                        .collect::<Vec<_>>();
+                    if parts.last()?.end_byte() != query.site.focus_end_byte { return None; }
+                    Some(parts.iter().skip(1).map(|part|
+                        brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(
+                            brokk_bifrost_rust::declarations::rust_node_text(*part, query.source)).to_owned()
+                    ).collect::<Vec<_>>())
+                }).or_else(|| site.unqualified().then(Vec::new))?;
+                let path = super::external_calls::expand_import_reference(name, &suffix)?;
+                let namespace = site.namespace();
+                let model_namespace = match namespace {
+                    ResolutionNamespace::Type => RustReexportNamespace::TypeOrModule,
+                    ResolutionNamespace::Value | ResolutionNamespace::Callable => {
+                        RustReexportNamespace::Value
+                    }
+                    ResolutionNamespace::Macro => RustReexportNamespace::Unknown,
+                    _ => return None,
+                };
+                crates
+                    .referenceable_symbol_in_namespace(&RustOverlayCrates::pack_name(&path), model_namespace)
+                    .filter(|symbol| {
+                        namespace != ResolutionNamespace::Macro
+                            || symbol.kind == SemanticModelSymbolKind::Macro
+                    })
+            }),
+            _ => None,
+        };
+        if let Some(target) = target {
+            trace::record_named_boundary_with_target(query.site.text.clone(), target.id.clone());
+        } else if query
+            .analyzer
+            .dependency_discovery_evidence(Language::Rust)
+            .is_some_and(|evidence| {
+                imports
+                    .iter()
+                    .all(|name| super::is_declared_crate_path(&evidence, name))
+            })
+        {
+            trace::record_named_boundary_declared_unindexed(query.site.text.clone());
+        }
+        return;
+    }
+    let Some(evidence) = super::std_types::prelude_item_evidence_of(outcome) else {
+        return;
+    };
+    let namespace = match evidence["namespace"].as_str() {
+        Some("type") => RustReexportNamespace::TypeOrModule,
+        Some("value") => RustReexportNamespace::Value,
+        Some("macro") => RustReexportNamespace::Unknown,
+        _ => return,
+    };
+    let is_macro = evidence["namespace"].as_str() == Some("macro");
+    let overlay = query.analyzer.semantic_model_overlay_read().published();
+    let crates = RustOverlayCrates::new(overlay.as_deref());
+    let target = (|| {
+        let path = [
+            evidence["crate"].as_str()?.to_owned(),
+            "prelude".to_owned(),
+            evidence["prelude"].as_str()?.to_owned(),
+            evidence["name"].as_str()?.to_owned(),
+        ];
+        crates
+            .referenceable_symbol_in_namespace(&RustOverlayCrates::pack_name(&path), namespace)
+            // The model namespace inventory has no macro arm. Never let a
+            // same-named trait stand in for the selected derive macro.
+            .filter(|symbol| !is_macro || symbol.kind == SemanticModelSymbolKind::Macro)
+    })();
+    if let Some(target) = target {
+        trace::record_named_boundary_with_target(query.site.text.clone(), target.id.clone());
+    } else {
+        trace::record_named_boundary_declared_unindexed(query.site.text.clone());
+    }
 }
 
 /// Stage the member attribution the selected operation recorded, so the
@@ -3205,16 +4060,18 @@ fn rust_explicit_external_import_frontiers(
     let only_external_prefix_reasons = answers
         .iter()
         .flat_map(|answer| answer.named_reasons.iter())
-        .filter(|(kind, _)| *kind != "GeneratedItemSurface")
+        .filter(|(kind, _)| !matches!(*kind, "GeneratedItemSurface" | "pack_declared_extern"))
         .all(|(kind, evidence)| {
+            if *kind != "UnplacedRoutePrefix" {
+                return false;
+            }
             let parsed: serde_json::Value =
-                serde_json::from_str(evidence).expect("a named reason carries JSON evidence");
-            *kind == "UnplacedRoutePrefix"
-                && parsed["evidence"].as_array().is_some_and(|evidence| {
-                    evidence
-                        .iter()
-                        .all(|item| item["prefix_class"] == "external_crate")
-                })
+                serde_json::from_str(evidence).expect("UnplacedRoutePrefix carries JSON evidence");
+            parsed["evidence"].as_array().is_some_and(|evidence| {
+                evidence
+                    .iter()
+                    .all(|item| item["prefix_class"] == "external_crate")
+            })
         });
     let retained_gap_frontiers = answers
         .iter()
@@ -3408,6 +4265,7 @@ fn adapt_definition_answer(
     answers: Vec<SelectedRustReferenceAnswer>,
     completion: ResolutionCompletion,
     qualified_route_head: bool,
+    route_head: bool,
     module_import_decides_route_head: bool,
 ) -> DefinitionLookupOutcome {
     let canonical_targets = answers
@@ -3508,12 +4366,9 @@ fn adapt_definition_answer(
                     && metadata.site_kind() == ResolutionSiteKind::TypeReference
             })
         });
-    let mut named_reasons = answers
-        .iter()
-        .flat_map(|answer| answer.named_reasons.iter().cloned())
-        .collect::<Vec<_>>();
-    named_reasons.sort_unstable();
-    named_reasons.dedup();
+    let named_reasons = brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedNamedReasons::deduplicated_details(
+        answers.iter().map(|answer| &answer.named_reasons),
+    );
     let mut boundary_import_names = answers
         .iter()
         .flat_map(|answer| answer.boundary_import_names.iter().cloned())
@@ -3690,7 +4545,8 @@ fn adapt_definition_answer(
         ) || matches!(&completion, ResolutionCompletion::Incomplete(reasons)
         if reasons.iter().all(|reason| matches!(reason,
             crate::analyzer::resolution::ResolutionIncompleteReason::OpenBoundary {
-                status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+                status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed
+                    | crate::analyzer::structural::BoundaryStatus::ExternalUnknown,
                 ..
             }
         ))));
@@ -3805,6 +4661,17 @@ fn adapt_definition_answer(
     if inactive_cfg_boundary {
         diagnostics.retain(|diagnostic| diagnostic.kind != "UnplacedRoutePrefix");
     }
+    if !route_head {
+        // The resolver classifies the root of a whole route for every segment
+        // site; only the focused first segment is that root.
+        diagnostics.retain(|diagnostic| {
+            diagnostic.kind
+                != brokk_bifrost_analysis::analyzer::usages::get_definition::RUST_WORKSPACE_CRATE_NAMESPACE_DIAGNOSTIC_KIND
+                && diagnostic.kind != "MacroModuleHeadUnbound"
+                && diagnostic.kind != PACK_DECLARED_EXTERN_REASON
+        });
+    }
+    let mut macro_module_head_unbound = false;
     let status = if external_boundary {
         diagnostics.push(DefinitionLookupDiagnostic {
             claim: (!boundary_import_names.is_empty()).then(|| {
@@ -3828,13 +4695,32 @@ fn adapt_definition_answer(
         });
         DefinitionLookupStatus::Ambiguous
     } else if !binding_complete {
+        diagnostics.retain(|diagnostic| {
+            if diagnostic.kind == "MacroModuleHeadUnbound" {
+                macro_module_head_unbound = true;
+                false
+            } else {
+                true
+            }
+        });
         diagnostics.push(DefinitionLookupDiagnostic {
             claim: None,
             kind: "incomplete_binding".to_owned(),
-            message: format!(
-                "selected Rust binding is incomplete: {}",
-                describe_incomplete_binding(&completion, &definition_names, &diagnostic_identities)
-            ),
+            message: if macro_module_head_unbound {
+                "the focused Rust path head names a module an item macro declares in this \
+                 module; a path head is bound lexically, and a macro-declared module has no \
+                 lexical binder"
+                    .to_owned()
+            } else {
+                format!(
+                    "selected Rust binding is incomplete: {}",
+                    describe_incomplete_binding(
+                        &completion,
+                        &definition_names,
+                        &diagnostic_identities
+                    )
+                )
+            },
         });
         DefinitionLookupStatus::Incomplete
     } else if canonical_target_count > 1 {
@@ -3851,6 +4737,70 @@ fn adapt_definition_answer(
                 message: "selected Rust reference carries no binding candidate, so its definition frontier was not examined".to_owned(),
             });
             DefinitionLookupStatus::Incomplete
+        } else if diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == "MacroModuleHeadUnbound")
+        {
+            macro_module_head_unbound = true;
+            diagnostics.retain(|diagnostic| {
+                diagnostic.kind != "MacroModuleHeadUnbound"
+                    && diagnostic.kind
+                        != brokk_bifrost_analysis::analyzer::usages::get_definition::RUST_NO_INDEXED_DEFINITION_DIAGNOSTIC_KIND
+            });
+            diagnostics.push(DefinitionLookupDiagnostic {
+                claim: None,
+                kind: "incomplete_binding".to_owned(),
+                message: "the focused Rust path head names a module an item macro declares in this \
+                          module; a path head is bound lexically, and a macro-declared module has no \
+                          lexical binder"
+                    .to_owned(),
+            });
+            DefinitionLookupStatus::Incomplete
+        } else if diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == PACK_DECLARED_EXTERN_REASON)
+        {
+            // An active pack declares this root, so it left the workspace: the
+            // path head is an import boundary, as it was before the resolver
+            // classified roots.
+            diagnostics.retain(|diagnostic| {
+                diagnostic.kind
+                    != brokk_bifrost_analysis::analyzer::usages::get_definition::RUST_NO_INDEXED_DEFINITION_DIAGNOSTIC_KIND
+            });
+            diagnostics.push(DefinitionLookupDiagnostic {
+                claim: None,
+                kind: brokk_bifrost_analysis::analyzer::usages::get_definition::RUST_UNINDEXED_IMPORT_BOUNDARY_DIAGNOSTIC_KIND
+                    .to_owned(),
+                message: "the focused Rust path head names no module this workspace compiles"
+                    .to_owned(),
+            });
+            DefinitionLookupStatus::UnresolvableImportBoundary
+        } else if diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == brokk_bifrost_analysis::analyzer::usages::get_definition::RUST_WORKSPACE_CRATE_NAMESPACE_DIAGNOSTIC_KIND)
+        {
+            // The focused head token, not the expanded reference expression.
+            let head = site
+                .focus_start_byte
+                .checked_sub(site.range.start_byte)
+                .zip(site.focus_end_byte.checked_sub(site.range.start_byte))
+                .and_then(|(start, end)| site.text.get(start..end))
+                .map_or_else(
+                    // The site text is trimmed and `build_reference_site` accepts any
+                    // offsets, so the focus can fall outside it; name no head then.
+                    || "the focused head".to_owned(),
+                    |head| format!("`{head}`"),
+                );
+            for diagnostic in &mut diagnostics {
+                if diagnostic.kind == brokk_bifrost_analysis::analyzer::usages::get_definition::RUST_WORKSPACE_CRATE_NAMESPACE_DIAGNOSTIC_KIND {
+                    let crate_name = diagnostic.message.clone();
+                    diagnostic.message = format!(
+                        "{head} names the Rust crate `{crate_name}` in this workspace; a crate root is a \
+                         namespace, not a single indexed declaration"
+                    );
+                }
+            }
+            DefinitionLookupStatus::NoDefinition
         } else {
             diagnostics.push(DefinitionLookupDiagnostic {
                 claim: None,
@@ -3871,6 +4821,18 @@ fn adapt_definition_answer(
         });
         DefinitionLookupStatus::Ambiguous
     };
+    diagnostics.retain(|diagnostic| {
+        diagnostic.kind != PACK_DECLARED_EXTERN_REASON
+            && diagnostic.kind != "MacroModuleHeadUnbound"
+    });
+    // The resolver names a crate-root head on every empty binding. Only a
+    // head that stays an undefined namespace keeps that diagnostic; a head
+    // that also reached a definition or candidates is not a bare namespace.
+    if !(status == DefinitionLookupStatus::NoDefinition && definitions.is_empty()) {
+        diagnostics.retain(|diagnostic| {
+            diagnostic.kind != brokk_bifrost_analysis::analyzer::usages::get_definition::RUST_WORKSPACE_CRATE_NAMESPACE_DIAGNOSTIC_KIND
+        });
+    }
     let mut attribute_frontier_evidence = answers
         .iter()
         .flat_map(|answer| answer.retained_gap_frontiers.iter().copied())
@@ -3964,13 +4926,24 @@ fn adapt_definition_answer(
         .collect::<Vec<_>>();
     snapshot_stops.sort_unstable();
     snapshot_stops.dedup();
+    // Every helper above reads the bare completion. The typed origin of a
+    // stored gap is attached only to the evidence the lookup publishes, where
+    // `incomplete_reads` certifies a gap by it.
+    let mut gap_origins = answers
+        .iter()
+        .flat_map(|answer| answer.gap_origins.iter().copied())
+        .collect::<Vec<_>>();
+    gap_origins.sort_unstable();
+    gap_origins.dedup();
     let outcome = DefinitionLookupOutcome {
         selected_sites,
         inventory_evidence: None,
         incomplete_evidence: Some(DefinitionLookupEvidence {
-            completion,
+            completion: completion.with_gap_origins(&gap_origins),
             snapshot_stops,
-            reasons: if binding_complete
+            reasons: if macro_module_head_unbound {
+                vec![DefinitionLookupReason::MacroModuleHeadUnbound]
+            } else if binding_complete
                 && examined_answers == 0
                 && status == DefinitionLookupStatus::Incomplete
             {

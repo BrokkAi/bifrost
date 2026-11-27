@@ -143,6 +143,16 @@ pub trait IncomingCallProjection {
         edge.site.enclosing.clone()
     }
 
+    /// Keep admitted source evidence only for a surviving scan candidate that
+    /// needs diagnostic rechecking. No hook runs before grants or on cancellation.
+    fn retain_diagnostic_source(
+        &mut self,
+        _file: &ProjectFile,
+        _facts: &FileFacts,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     fn report_issue(&self, issue: IncomingProjectionIssue<'_>) -> CallRelationDiagnostic;
 
     /// Join a refused scan limit into the language's current captures. The
@@ -291,6 +301,14 @@ pub fn project_selected_incoming<'e, M, P: IncomingCallProjection>(
                 .push(projection.report_issue(IncomingProjectionIssue::OwnerUnavailable(edge)));
             continue;
         };
+        if cancellation.is_cancelled() {
+            result.cancelled = true;
+            result.caller_inventory = CallerInventoryCoverage::Incomplete;
+            return Ok(None);
+        }
+        if edge.proof != UsageProof::Proven {
+            projection.retain_diagnostic_source(file, facts)?;
+        }
         sites.push((
             raw_call_site(file.clone(), caller, target.clone(), syntax, edge.proof),
             sites.len(),

@@ -108,7 +108,7 @@ Constructor errors:
 | `close() -> None` | `None` | Closes the native session. Later calls raise `SearchToolsError("SearchToolsClient is closed")`. Calling `close()` again does nothing. |
 | `gc() -> None` | `None` | Forces a Git-reachability garbage collection of the persisted analyzer cache and waits until it finishes. |
 | `refresh() -> RefreshResult` | `RefreshResult` | Rescans the project from disk and re-analyzes it. |
-| `update_paths(paths: list[str]) -> RefreshResult` | `RefreshResult` | Re-analyzes only the given project-relative paths. Use it with a manual or scoped session. |
+| `update_paths(paths: list[str]) -> UpdatePathsResult` | `UpdatePathsResult` | Fences at least the given project-relative changes before later requests, including deletions and ignore edits. The list does not suppress detection or validation of other changes. Use it with a manual or scoped session. |
 | `activate_workspace(workspace_path: Path \| str) -> WorkspaceResult` | `WorkspaceResult` | Switches the session to another project root. |
 | `get_active_workspace() -> WorkspaceResult` | `WorkspaceResult` | Returns the current project root. |
 
@@ -389,7 +389,8 @@ number of items in its main list.
 
 | Class | Returned by | `render_text()` | Fields |
 | --- | --- | --- | --- |
-| `RefreshResult` | `refresh`, `update_paths` | yes | `languages: list[str]`, `analyzed_files: int`, `declarations: int` |
+| `RefreshResult` | `refresh` | yes | `languages: list[str]`, `analyzed_files: int`, `declarations: int` |
+| `UpdatePathsResult` | `update_paths` | yes | `applied_paths: list[str]` |
 | `WorkspaceResult` | `activate_workspace`, `get_active_workspace` | yes | `workspace_path: str`, `session_subset: SessionSubset \| None` |
 | `SearchSymbolsResult` | `search_symbols` | yes, `count` | `patterns: list[str]`, `truncated: bool`, `total_files: int`, `files: list[SearchSymbolsFile]`, `session_subset: SessionSubset \| None` |
 | `SymbolLocationsResult` | `get_symbol_locations` | yes, `count` | `locations: list[SymbolLocation]`, `not_found: list[str]` |

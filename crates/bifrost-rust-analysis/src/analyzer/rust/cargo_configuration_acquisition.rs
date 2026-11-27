@@ -1084,7 +1084,7 @@ mod tests {
         );
         let snapshot = before.clone();
         store.conn.execute_fixture(move |conn| -> brokk_bifrost_analysis::analyzer::store::Result<()> {
-            conn.execute("INSERT INTO rust_crate_reconciliations VALUES(?1,?2,?3,?4)",rusqlite::params![snapshot.workspace_id.as_str(),snapshot.generation.get(),snapshot.revision,[1u8;32].as_slice()])?;
+            conn.execute("INSERT INTO rust_crate_reconciliations(workspace_id,generation,revision,derivation_identity) VALUES(?1,?2,?3,?4)",rusqlite::params![snapshot.workspace_id.as_str(),snapshot.generation.get(),snapshot.revision,[1u8;32].as_slice()])?;
             conn.execute("INSERT INTO rust_feature_discoveries VALUES(?1,?2,?3,?4)",rusqlite::params![snapshot.workspace_id.as_str(),snapshot.generation.get(),[2u8;32].as_slice(),snapshot.revision])?;
             conn.execute("INSERT INTO rust_feature_projections VALUES(?1,?2,?3,?4,?5,1,NULL,'Cargo.toml','')",rusqlite::params![snapshot.workspace_id.as_str(),snapshot.generation.get(),[2u8;32].as_slice(),[3u8;32].as_slice(),[4u8;32].as_slice()])?;
             Ok(())
@@ -1218,14 +1218,18 @@ mod tests {
         clippy::disallowed_methods,
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
-    fn overlay_build_std_uses_its_own_record_and_reclaims_it_with_the_lease() {
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: GC drained live Cargo overlays and left orphaned acquired inputs after derived-set collection"
+    )]
+    fn cache_gc_preserves_live_cargo_overlay_and_reclaims_unrooted_inputs() {
         use brokk_bifrost_analysis::analyzer::store::{
             AnalyzerStore, WorkspaceConfigurationInput, WorkspaceId, WorkspaceSnapshots,
         };
         use brokk_bifrost_core::analyzer::project::OverlayProject;
         use std::sync::Arc;
         let (_temp, project, home) = fixture();
-        let store = Arc::new(AnalyzerStore::open_ephemeral().unwrap());
+        let db = _temp.path().join("overlay-cache.db");
+        let store = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
         let generation = store
             .ensure_language_epoch_value("rust", "12398-overlay-config")
             .unwrap();
@@ -1303,19 +1307,75 @@ mod tests {
             conn.query_row("SELECT count(*) FROM dependency_evidence_sets WHERE input_digest LIKE 'bifrost.acquired-cargo-config.v2:%'",[],|row|row.get::<_,i64>(0)).unwrap()
         };
         assert_eq!(counts(), 2);
-        drop(publication);
+        let repo = git2::Repository::init(project.root()).unwrap();
+        let collector = AnalyzerStore::open_persistent(&db).unwrap();
+        let collect = || {
+            brokk_bifrost_analysis::cache_gc::force_gc_for_analyzer(
+                &collector,
+                &repo,
+                project.root(),
+            )
+            .unwrap()
+        };
+        collect();
         assert_eq!(
             counts(),
-            1,
-            "the unselected input set is reclaimed with its request lease"
+            2,
+            "GC must keep acquired input rows rooted by live scoped evidence"
         );
+        let conn = store.read_conn().unwrap();
+        let ownership: Vec<(String, String)> = conn
+            .prepare(
+                "SELECT input_digest,ownership_kind FROM dependency_evidence_sets ORDER BY set_id",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            ownership.iter().any(|(digest, kind)| digest
+                .starts_with("bifrost.cargo-config-bound.v1:")
+                && kind == "selection_owned"),
+            "{ownership:?}"
+        );
+        assert!(
+            ownership.iter().any(|(digest, kind)| digest
+                .starts_with("bifrost.cargo-config-bound.v1:")
+                && kind == "separately_owned"),
+            "{ownership:?}"
+        );
+        drop(conn);
         store
             .delete_workspace_projection(&snapshot.workspace_id)
             .unwrap();
         assert_eq!(
             counts(),
+            2,
+            "the disk-derived set owns its Cargo inputs until batched GC"
+        );
+        collect();
+        assert_eq!(
+            counts(),
+            1,
+            "GC must leave only the acquired input rooted by the live overlay"
+        );
+        let retained = publication
+            .acquired_rust_configuration(
+                &brokk_bifrost_analysis::analyzer::workspace_authority::QueryEvidenceReadRecorder,
+            )
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            retained.stdlib_build_mode(Path::new("")),
+            RustStdlibBuildMode::Prebuilt
+        );
+        drop(publication);
+        collect();
+        assert_eq!(
+            counts(),
             0,
-            "workspace deletion reclaims its remaining input set"
+            "the next GC reclaims the inputs released by the overlay"
         );
     }
     #[test]
@@ -1650,6 +1710,77 @@ mod tests {
             );
             assert_eq!(read(&warm), read(&fresh));
         }
+    }
+
+    /// No `build.target` and an explicit host triple acquire the same build
+    /// (#12654), so the topology and summary are reused and only the literal
+    /// triple differs. The walk evidence is identical, so the receipt must
+    /// keep its one witness instead of withdrawing it and asserting.
+    #[test]
+    #[hardwon(
+        "#15357: an explicit host target made a reused summary's identical walk receipt a second witness"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: writer and diagnostics inspection only"
+    )]
+    fn an_explicit_host_target_keeps_the_absent_target_walk_receipt() {
+        use brokk_bifrost_analysis::analyzer::IAnalyzer;
+        use std::sync::Arc;
+        let (_temp, project, _home) = fixture();
+        put(project.root(), "src/lib.rs", "pub fn example() {}\n");
+        put(
+            project.root(),
+            ".cargo/config.toml",
+            "include=[{path='../settings/flags.toml',optional=true}]\n",
+        );
+        std::fs::create_dir_all(project.root().join("settings")).unwrap();
+        let mut warm = super::super::RustAnalyzer::new(Arc::new(project.clone()));
+        let receipt = |analyzer: &super::super::RustAnalyzer| {
+            let store = analyzer.inner.analyzer_store();
+            let conn = store.read_conn().unwrap();
+            conn.query_row(
+                "SELECT receipt.summary_id,receipt.witness_seal
+                 FROM resolution_unit_summary_versions AS version
+                 JOIN rust_resolution_unit_summary_contexts AS context USING(summary_id)
+                 JOIN rust_resolution_unit_summary_walk_receipts AS receipt USING(summary_id)
+                 WHERE version.lang='rust' AND version.valid_until IS NULL
+                   AND context.crate_name='example' AND context.target_kind='lib'",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+            .unwrap()
+        };
+        let before = receipt(&warm);
+        let included = ProjectFile::new(project.root(), "settings/flags.toml");
+        put(
+            project.root(),
+            "settings/flags.toml",
+            &format!(
+                "[build]\ntarget='{}'\n",
+                brokk_bifrost_rust::cargo_config::host_target_triple()
+            ),
+        );
+        warm = warm.update(&BTreeSet::from([included]));
+        let snapshots = warm.inner.selected_workspace_snapshots();
+        assert_eq!(
+            warm.inner
+                .analyzer_store()
+                .selected_rust_cargo_configuration(
+                    &snapshots["rust"],
+                    &brokk_bifrost_analysis::analyzer::workspace_authority::QueryEvidenceReadRecorder,
+                )
+                .unwrap()
+                .configured_build_targets(Path::new(""))
+                .0,
+            vec![brokk_bifrost_rust::cargo_config::host_target_triple().to_owned()],
+            "the update acquired the explicit target"
+        );
+        assert_eq!(
+            receipt(&warm),
+            before,
+            "the reused summary keeps its one walk witness"
+        );
     }
 
     #[test]

@@ -85,19 +85,19 @@ fn report_diagnostics(
     records: Vec<UpgradeDiagnostic>,
 ) -> Vec<crate::analyzer::semantic_model::dependency::DependencyPackDiagnostic> {
     use crate::analyzer::semantic_model::dependency::{
-        DependencyPackDiagnostic, DependencyPackDiagnosticSeverity,
+        DependencyPackDiagnostic, DependencyPackDiagnosticFields, DependencyPackDiagnosticSeverity,
     };
     records.into_iter().map(|record| {
             let (code, action) = match record.kind {
                 UpgradeDiagnosticKind::Failure => ("catalog.default_upgrade_failed", "Could not migrate"),
                 UpgradeDiagnosticKind::Retry => ("catalog.default_upgrade_retried", "Retried migrating"),
             };
-            DependencyPackDiagnostic {
+            DependencyPackDiagnostic::new(DependencyPackDiagnosticFields {
                 severity: DependencyPackDiagnosticSeverity::Warning,
                 code: code.into(), dependency_id: None,
                 location: Some(record.predecessor_path.display().to_string()),
                 message: format!("{action} catalog v{} at {} to v{}: {}. The upgrade reader did not modify the predecessor; normal pack acquisition can proceed.", record.predecessor_version, record.predecessor_path.display(), record.catalog_version, record.reason),
-            }
+            })
         }).collect()
 }
 
@@ -140,15 +140,18 @@ impl SemanticPackCatalog {
             Ok(reports) => diagnostics.extend(reports),
             Err(error) if !diagnostics.is_empty() => {
                 use crate::analyzer::semantic_model::dependency::{
-                    DependencyPackDiagnostic, DependencyPackDiagnosticSeverity,
+                    DependencyPackDiagnostic, DependencyPackDiagnosticFields,
+                    DependencyPackDiagnosticSeverity,
                 };
-                diagnostics.push(DependencyPackDiagnostic {
-                    severity: DependencyPackDiagnosticSeverity::Warning,
-                    code: "catalog.default_upgrade_report".into(),
-                    dependency_id: None,
-                    location: None,
-                    message: error.to_string(),
-                });
+                diagnostics.push(DependencyPackDiagnostic::new(
+                    DependencyPackDiagnosticFields {
+                        severity: DependencyPackDiagnosticSeverity::Warning,
+                        code: "catalog.default_upgrade_report".into(),
+                        dependency_id: None,
+                        location: None,
+                        message: error.to_string(),
+                    },
+                ));
             }
             Err(error) => return Err(error),
         }
@@ -311,6 +314,8 @@ fn predecessor_failure(error: CatalogError) -> SnapshotFailure {
                 | ErrorCode::OperationInterrupted
         ),
         CatalogError::Sqlite { .. }
+        | CatalogError::ContentDefect(_)
+        | CatalogError::StoredObjectSizeMismatch { .. }
         | CatalogError::Integrity(_)
         | CatalogError::Artifact(_)
         | CatalogError::CatalogTooNew { .. }
@@ -347,7 +352,7 @@ pub(super) fn deferred_catalog(
     reports: Vec<UpgradeDiagnostic>,
 ) -> Result<SemanticPackCatalog, CatalogError> {
     use crate::analyzer::semantic_model::dependency::{
-        DependencyPackDiagnostic, DependencyPackDiagnosticSeverity,
+        DependencyPackDiagnostic, DependencyPackDiagnosticFields, DependencyPackDiagnosticSeverity,
     };
     let message = format!(
         "default catalog upgrade deferred: {layer}: {error}; this session uses a temporary catalog and the next start retries"
@@ -359,13 +364,15 @@ pub(super) fn deferred_catalog(
     if let Err(report_error) = write_report(&catalog.root, &reports) {
         eprintln!("catalog.default_upgrade_report: {report_error}");
     }
-    catalog.open_diagnostics.push(DependencyPackDiagnostic {
-        severity: DependencyPackDiagnosticSeverity::Warning,
-        code: "catalog.default_upgrade_deferred".into(),
-        dependency_id: None,
-        location: None,
-        message,
-    });
+    catalog.open_diagnostics.push(DependencyPackDiagnostic::new(
+        DependencyPackDiagnosticFields {
+            severity: DependencyPackDiagnosticSeverity::Warning,
+            code: "catalog.default_upgrade_deferred".into(),
+            dependency_id: None,
+            location: None,
+            message,
+        },
+    ));
     Ok(catalog)
 }
 pub(super) fn open(
@@ -748,6 +755,24 @@ fn check_integrity(connection: &Connection) -> Result<(), CatalogError> {
     }
     Ok(())
 }
+/// The once-per-upgrade structural check of a staged catalog, run only before
+/// the rename that publishes it. A backup snapshot followed by row discards
+/// never equals its source byte for byte, so the database is checked
+/// structurally; `verify_catalog` checks the objects by digest. It takes
+/// about 2.7-4.6 s on a 330-430 MB catalog (H1, EC2, 2026-11-20), so it must
+/// not run on any per-open path.
+fn check_structure(root: &Path) -> Result<(), CatalogError> {
+    let connection = raw_open(root, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let integrity: String = connection
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .map_err(|e| CatalogError::sqlite("check upgraded catalog integrity", e))?;
+    if integrity != "ok" {
+        return Err(CatalogError::Integrity(format!(
+            "upgraded catalog failed integrity_check: {integrity}"
+        )));
+    }
+    Ok(())
+}
 fn verify_catalog(root: &Path) -> Result<(), CatalogError> {
     let connection = raw_open(root, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     check_integrity(&connection)?;
@@ -912,6 +937,7 @@ fn publish(root: &Path, stage: TempDir) -> Result<(), CatalogError> {
     }
     // With no directory, no process holds its DB. A crash leaves either no
     // catalog or the complete, verified snapshot after this atomic rename.
+    check_structure(stage.path())?;
     verify_catalog(stage.path())?;
     fs::rename(stage.path(), root).map_err(|e| CatalogError::io("publish upgraded catalog", e))?;
     storage::sync_directory(root.parent().expect("default catalog has a parent"))
@@ -941,6 +967,10 @@ mod tests {
         // The v30 change only adds validation census columns. Recreate the
         // actual v29 shape, so ordered migration 30 must run on the copy.
         let db = Connection::open(root.join(DB)).unwrap();
+        db.execute_batch(
+            &crate::analyzer::semantic_model::catalog::undo_catalog_content_identity_sql(),
+        )
+        .unwrap();
         db.execute_batch("DROP TABLE catalog_production_inputs; DROP INDEX catalog_selectors_production_input; ALTER TABLE catalog_selectors DROP COLUMN production_input_digest; DROP TABLE catalog_shard_validations; CREATE TABLE catalog_shard_validations(manifest_digest TEXT NOT NULL, shard_id TEXT NOT NULL, validation_version INTEGER NOT NULL, limits_sha256 TEXT NOT NULL, PRIMARY KEY(manifest_digest,shard_id,validation_version,limits_sha256)) WITHOUT ROWID; PRAGMA user_version=29;").unwrap();
         drop(db);
         root
@@ -1284,6 +1314,59 @@ mod tests {
         }
         assert_installed(&open(&target, 30, CatalogOptions::default()).unwrap());
     }
+    #[test]
+    #[hardwon(
+        "#14415: typed object corruption deferred every default upgrade into an ephemeral catalog"
+    )]
+    fn corrupt_object_predecessor_falls_back_to_older_durable_catalog() {
+        for damage in ["digest", "oversized", "nonregular"] {
+            let parent = tempfile::tempdir().unwrap();
+            let source = seed(parent.path());
+            let older = parent.path().join("semantic-pack-catalog.v28");
+            fs::rename(&source, &older).unwrap();
+            let source = seed(parent.path());
+            let connection = Connection::open(source.join(DB)).unwrap();
+            let relative: String = connection
+                .query_row(
+                    "SELECT relative_path FROM catalog_objects LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            drop(connection);
+            let path = source.join(relative);
+            let mut bytes = fs::read(&path).unwrap();
+            match damage {
+                "digest" => {
+                    bytes[0] ^= 1;
+                    fs::write(&path, bytes).unwrap();
+                }
+                "oversized" => {
+                    bytes.push(0);
+                    fs::write(&path, bytes).unwrap();
+                }
+                "nonregular" => {
+                    fs::remove_file(&path).unwrap();
+                    fs::create_dir(&path).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let target = parent.path().join("semantic-pack-catalog.v30");
+            let catalog = open(&target, 30, CatalogOptions::default()).unwrap();
+            assert!(catalog._ephemeral_root.is_none());
+            assert_eq!(catalog.root(), target.canonicalize().unwrap());
+            assert_installed(&catalog);
+            let diagnostics = catalog.upgrade_diagnostics().unwrap();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].code, "catalog.default_upgrade_failed");
+            drop(catalog);
+            let reopened = open(&target, 30, CatalogOptions::default()).unwrap();
+            assert!(reopened._ephemeral_root.is_none());
+            assert_installed(&reopened);
+            assert_eq!(reopened.upgrade_diagnostics().unwrap(), diagnostics);
+        }
+    }
+
     #[test]
     #[hardwon("#12422: failed predecessor must not silently create an empty catalog")]
     fn failed_predecessor_recovers_with_durable_typed_warning() {

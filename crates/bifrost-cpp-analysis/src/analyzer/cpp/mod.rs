@@ -2685,6 +2685,7 @@ impl CodeUnitIndex for CppAnalyzer {
     brokk_bifrost_analysis::delegate_inner_methods! {
         fn owns_source_file(&self, file: &ProjectFile) -> bool;
         fn indexed_source_files(&self) -> brokk_bifrost_analysis::analyzer::QueryBatch<ProjectFile>;
+        fn known_refused_sources(&self) -> Vec<(Language, brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedFile)>;
     }
 
     brokk_bifrost_analysis::delegate_inner_methods! {
@@ -3049,6 +3050,114 @@ impl IAnalyzer for CppAnalyzer {
     brokk_bifrost_analysis::forward_query_read_ledger!();
 
     brokk_bifrost_analysis::delegate_inner_procedure_fact_methods!();
+
+    fn cpp_source(&self) -> Option<&dyn brokk_bifrost_cpp::graph_support::CppSource> {
+        Some(self)
+    }
+
+    fn file_declared_scalar_types(
+        &self,
+        file: &ProjectFile,
+        procedure: &brokk_bifrost_analysis::analyzer::semantic::ProcedureHandle,
+        prepared: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+    ) -> Option<brokk_bifrost_analysis::analyzer::declared_scalar::DeclaredScalarBindings> {
+        Some(self.declared_scalar_types(file, procedure, prepared))
+    }
+
+    fn cpp_initializer_candidates(
+        &self,
+        workspace: &WorkspaceAnalyzer,
+        procedure: &brokk_bifrost_analysis::analyzer::semantic::ProcedureHandle,
+        cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+    ) -> Option<brokk_bifrost_core::analyzer::cpp_facts::CppInitializerCandidates> {
+        Some(initializer_facts::cpp_initializer_candidates(
+            workspace,
+            procedure,
+            cancellation,
+        ))
+    }
+
+    fn c_assignment_candidates(
+        &self,
+        workspace: &WorkspaceAnalyzer,
+        procedure: &brokk_bifrost_analysis::analyzer::semantic::ProcedureHandle,
+        cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+    ) -> Option<brokk_bifrost_analysis::analyzer::assignment_facts::CAssignmentCandidates> {
+        Some(expression_branch_facts::c_assignment_candidates(
+            workspace,
+            procedure,
+            cancellation,
+        ))
+    }
+
+    fn cpp_overwritten_local_candidates(
+        &self,
+        workspace: &WorkspaceAnalyzer,
+        procedure: &brokk_bifrost_analysis::analyzer::semantic::ProcedureHandle,
+        cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+    ) -> Option<OverwrittenLocalCandidates> {
+        Some(expression_branch_facts::cpp_overwritten_local_candidates(
+            workspace,
+            procedure,
+            cancellation,
+        ))
+    }
+
+    fn cpp_provenance_for_anchor(
+        &self,
+        workspace: &WorkspaceAnalyzer,
+        procedure: &brokk_bifrost_analysis::analyzer::semantic::ProcedureHandle,
+        anchor: Range,
+        rule: brokk_bifrost_core::analyzer::cpp_facts::CppProvenanceRule,
+        modeled_key: Option<
+            &brokk_bifrost_analysis::analyzer::usages::effects::ModeledProcedureKey,
+        >,
+        cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+    ) -> Option<brokk_bifrost_core::analyzer::cpp_facts::CppProvenanceOutcome> {
+        Some(provenance_facts::cpp_provenance_for_anchor_with_model_key(
+            workspace,
+            procedure,
+            anchor,
+            rule,
+            modeled_key,
+            cancellation,
+        ))
+    }
+
+    fn cpp_range_fact(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        rule: brokk_bifrost_core::analyzer::cpp_facts::CppRangeRule,
+        file: &ProjectFile,
+        range: Range,
+        cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+    ) -> Option<brokk_bifrost_analysis::analyzer::i_analyzer::CppRangeFactResult> {
+        use brokk_bifrost_core::analyzer::cpp_facts::CppRangeRule;
+        let fact = match rule {
+            CppRangeRule::BadStrncpySize => range_facts::bad_strncpy_size,
+            CppRangeRule::InconsistentLoopDirection => range_facts::inconsistent_loop_direction,
+            CppRangeRule::UnsafeArrayForDaysOfTheYear => {
+                range_facts::unsafe_array_for_days_of_the_year
+            }
+            CppRangeRule::NetworkToHostFunctionAsArrayBound => {
+                range_facts::network_to_host_function_as_array_bound
+            }
+        };
+        Some(fact(analyzer, file, range, cancellation))
+    }
+
+    fn cpp_native_result_obligation(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        target: &CodeUnit,
+        result_ordinal: u32,
+    ) -> Option<CppNativeObligationProof> {
+        Some(cpp_native_result_obligation(
+            analyzer,
+            target,
+            result_ordinal,
+        ))
+    }
 
     fn cpp_expression_source_facts(
         &self,
@@ -3843,7 +3952,35 @@ fn cpp_spelled_member_identifier<'a>(
 #[doc(hidden)]
 pub struct CppSupport;
 
+struct PreparedResultUse(CppCallResultUseIndex);
+
+impl brokk_bifrost_analysis::analyzer::usages::effects::PreparedCallResultUse
+    for PreparedResultUse
+{
+    fn at_span(
+        &self,
+        start_byte: usize,
+        end_byte: usize,
+    ) -> Result<
+        &brokk_bifrost_analysis::analyzer::CallResultUseSite,
+        brokk_bifrost_analysis::analyzer::CallResultUseOpenReason,
+    > {
+        self.0.at_span(start_byte, end_byte)
+    }
+}
+
 impl LanguageSupport for CppSupport {
+    fn prepare_call_result_use(
+        &self,
+        root: tree_sitter::Node<'_>,
+        source: &str,
+    ) -> Option<Box<dyn brokk_bifrost_analysis::analyzer::usages::effects::PreparedCallResultUse>>
+    {
+        Some(Box::new(PreparedResultUse(CppCallResultUseIndex::new(
+            root, source,
+        ))))
+    }
+
     /// C++ adopts a file no language owns when an include names it (#1837), so
     /// an omitted file of that kind could be C++ source: the same rule as
     /// `ProjectFile::has_unclaimed_extension` and `claims_included_files`.

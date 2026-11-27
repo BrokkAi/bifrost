@@ -385,9 +385,10 @@ impl PythonReverseHooks<'_, '_, '_> {
         depth: i64,
     ) -> ReverseExposure {
         ReverseExposure {
-            topology: self.view.summary,
+            summary_id: self.view.summary,
             key: self.view.unit.clone(),
             module,
+            namespace: String::new(),
             name,
             scope,
             depth,
@@ -2136,8 +2137,15 @@ impl PythonFieldIdentity<'_, '_, '_> {
                         row.get::<_, i64>(0)
                     })
                     .optional()?;
+                let origin = origin
+                    .map(|origin| {
+                        super::super::resolution_prepare::resolution_rows::gap_origin_from_code(
+                            origin,
+                        )
+                    })
+                    .transpose()?;
                 if origin.is_some_and(|origin| matches!(
-                    super::super::resolution_prepare::resolution_rows::gap_origin_from_code(origin),
+                    origin,
                     crate::analyzer::resolution::LoweringGapOrigin::MissingBinder
                     | crate::analyzer::resolution::LoweringGapOrigin::QualifiedReference
                     | crate::analyzer::resolution::LoweringGapOrigin::UnsupportedActivation(_)
@@ -2680,7 +2688,7 @@ impl reverse::ReverseScopedLifecycle for PythonReverseLifecycle<'_, '_, '_> {
                                         }
                                     }
                                     }
-                                    let mut obligations = named_reason_details(&self.operation.ready,&completion)?.into_iter().map(|(kind,detail)|format!("{kind}:{detail}")).collect::<Vec<_>>();
+                                    let mut obligations = named_reason_details(&self.operation.ready,&completion,self.cancellation)?.into_iter().map(|(kind,detail)|format!("{kind}:{detail}")).collect::<Vec<_>>();
                                     if let ResolutionCompletion::Incomplete(reasons) = &completion {
                                         for reason in reasons.iter() {
                                             let label = match reason {
@@ -2695,6 +2703,12 @@ impl reverse::ReverseScopedLifecycle for PythonReverseLifecycle<'_, '_, '_> {
                                                 ResolutionIncompleteReason::UnmountedFile {..} => "unmounted_file".into(),
                                                 ResolutionIncompleteReason::Unclassified(_) => "unclassified".into(),
                                                 ResolutionIncompleteReason::OverlayFrontierUnknown(_) => "overlay_frontier_unknown".into(),
+                                                ResolutionIncompleteReason::InactiveCfgTarget(_) => "inactive_cfg_target".into(),
+                                                ResolutionIncompleteReason::StoredGap { .. } => {
+                                                    unreachable!(
+                                                        "a stored-gap origin is attached after resolution"
+                                                    )
+                                                }
                                             };
                                             obligations.push(label);
                                         }

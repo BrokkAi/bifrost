@@ -5,7 +5,6 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::collections::hash_map::DefaultHasher;
 use std::fmt;
-use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::io::Read;
@@ -3435,24 +3434,35 @@ impl ProjectFile {
             .unwrap_or_default()
     }
 
+    /// Whether the path names an existing entry. A link that resolves
+    /// outside the workspace exists, so update handling classifies it as a
+    /// link (an omission the listing rechecks); reading it is refused.
     pub fn exists(&self) -> bool {
-        self.abs_path().exists()
+        match crate::contained_read::metadata(self.root(), self.rel_path()) {
+            Ok(_) => true,
+            Err(error) => crate::contained_read::refusal(&error).is_some(),
+        }
     }
 
     pub fn is_binary(&self) -> io::Result<bool> {
-        let path = self.abs_path();
-        if !path.exists() || !path.is_file() {
-            return Ok(false);
+        let root = crate::contained_read::ContainedRoot::open(self.root())?;
+        match root.metadata(self.rel_path()) {
+            Ok(metadata) if metadata.is_file() => {}
+            // A path that resolves outside the workspace is refused, not
+            // reported as a text file that is merely absent.
+            Err(error) if crate::contained_read::refusal(&error).is_some() => return Err(error),
+            Ok(_) | Err(_) => return Ok(false),
         }
 
-        let mut file = File::open(path)?;
+        let mut file = root.open_file(self.rel_path())?;
         let mut buf = [0u8; 8192];
         let read = file.read(&mut buf)?;
         Ok(buf[..read].contains(&0))
     }
 
     pub fn read_to_string(&self) -> io::Result<String> {
-        std::fs::read_to_string(self.abs_path())
+        let bytes = crate::contained_read::read(self.root(), self.rel_path())?;
+        String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
     pub fn write(&self, contents: impl AsRef<str>) -> io::Result<()> {
@@ -3551,6 +3561,17 @@ struct CodeUnitInner {
     package_segment_count: usize,
     package_anchor: Option<PackageAnchor>,
     rendered_name: RenderedCodeUnitName,
+    rust_placement: Option<Arc<RustCodeUnitPlacement>>,
+}
+
+#[derive(Debug, Clone)]
+struct RustCodeUnitPlacement {
+    crate_key: [u8; 32],
+    container: Arc<str>,
+    module: FqName,
+    crate_root: FqName,
+    multiple_placements: bool,
+    physical: CodeUnit,
 }
 
 #[derive(Debug, Clone)]
@@ -3607,6 +3628,16 @@ impl RenderedCodeUnitName {
 
 #[derive(Clone)]
 pub struct CodeUnit(Arc<CodeUnitInner>);
+
+/// A declaration identity suitable for indexing blob-local facts.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PhysicalDeclarationKey(CodeUnit);
+
+impl PhysicalDeclarationKey {
+    pub fn as_unit(&self) -> &CodeUnit {
+        &self.0
+    }
+}
 
 /// The fully qualified name a child declaration extends: its lexical parent's
 /// structured name when nested, otherwise the language-computed package name.
@@ -3665,13 +3696,28 @@ impl CodeUnit {
         (
             &self.0,
             &self.0.source,
-            self.0
-                .signature
-                .as_ref()
-                .map_or(0, String::capacity)
-                .saturating_add(self.0.fq.retained_heap_bytes())
-                .saturating_add(self.0.rendered_name.display.capacity()),
+            self.owned_declaration_heap(|size| size),
         )
+    }
+
+    fn owned_declaration_heap(&self, size: fn(usize) -> usize) -> usize {
+        let heap = self
+            .0
+            .signature
+            .as_ref()
+            .map_or(0, |text| size(text.capacity()))
+            .saturating_add(size(self.0.fq.retained_heap_bytes()))
+            .saturating_add(size(self.0.rendered_name.display.capacity()));
+        let Some(placement) = self.0.rust_placement.as_ref() else {
+            return heap;
+        };
+        let header = 2 * std::mem::size_of::<usize>();
+        heap.saturating_add(size(header + std::mem::size_of::<RustCodeUnitPlacement>()))
+            .saturating_add(size(header + placement.container.len()))
+            .saturating_add(size(placement.module.retained_heap_bytes()))
+            .saturating_add(size(placement.crate_root.retained_heap_bytes()))
+            .saturating_add(size(header + std::mem::size_of::<CodeUnitInner>()))
+            .saturating_add(placement.physical.owned_declaration_heap(size))
     }
 
     /// Conservative allocation census, charging shared declaration storage in full.
@@ -3680,9 +3726,7 @@ impl CodeUnit {
             .saturating_add(2 * std::mem::size_of::<usize>())
             .saturating_add(std::mem::size_of::<CodeUnitInner>())
             .saturating_add(self.0.source.retained_heap_bytes())
-            .saturating_add(self.0.signature.as_ref().map_or(0, String::capacity))
-            .saturating_add(self.0.fq.retained_heap_bytes())
-            .saturating_add(self.0.rendered_name.display.capacity())
+            .saturating_add(self.owned_declaration_heap(|size| size))
     }
 
     /// Allocator-sized declaration ownership for P retention caches.
@@ -3693,14 +3737,7 @@ impl CodeUnit {
                 2 * std::mem::size_of::<usize>() + std::mem::size_of::<CodeUnitInner>(),
             ))
             .saturating_add(self.0.source.allocated_heap_bytes())
-            .saturating_add(
-                self.0
-                    .signature
-                    .as_ref()
-                    .map_or(0, |text| allocation_size(text.capacity())),
-            )
-            .saturating_add(allocation_size(self.0.fq.retained_heap_bytes()))
-            .saturating_add(allocation_size(self.0.rendered_name.display.capacity()))
+            .saturating_add(self.owned_declaration_heap(allocation_size))
     }
 
     /// Compute this declaration's versioned, process-independent identity.
@@ -3720,6 +3757,10 @@ impl CodeUnit {
             .replace('\\', "/");
         hasher.field("path", relative_path.as_bytes());
         hasher.field("kind", self.kind().identity_label().as_bytes());
+        if let Some(placement) = &self.0.rust_placement {
+            hasher.field("rust_crate", &placement.crate_key);
+            hasher.field("rust_container", placement.container.as_bytes());
+        }
         let interner = segment_interner();
         hasher.sequence("fq_segments", self.fq().segments(), |digest, segment| {
             let (text, kind) = interner.resolve(*segment);
@@ -3871,7 +3912,112 @@ impl CodeUnit {
             package_segment_count,
             package_anchor: None,
             rendered_name,
+            rust_placement: None,
         }))
+    }
+
+    /// Project the selected Rust module placement onto a source declaration.
+    /// Blob-local metadata continues to be addressed by the physical unit.
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_rust_placement(
+        &self,
+        crate_key: [u8; 32],
+        container: Arc<str>,
+        module: FqName,
+        crate_root: FqName,
+        multiple_placements: bool,
+        fq: FqName,
+        package_segment_count: usize,
+    ) -> Self {
+        assert!(self.0.rust_placement.is_none());
+        let mut unit = Self::from_fq(
+            self.source().clone(),
+            self.kind(),
+            fq,
+            package_segment_count,
+            self.signature().map(str::to_owned),
+            self.is_synthetic(),
+        );
+        Arc::get_mut(&mut unit.0)
+            .expect("new unit is uniquely owned")
+            .rust_placement = Some(Arc::new(RustCodeUnitPlacement {
+            crate_key,
+            container,
+            module,
+            crate_root,
+            multiple_placements,
+            physical: self.clone(),
+        }));
+        unit
+    }
+
+    /// The CodeUnit key used by physical source facts and parser projections.
+    #[doc(hidden)]
+    pub fn physical_unit(&self) -> &Self {
+        self.0
+            .rust_placement
+            .as_ref()
+            .map_or(self, |placement| &placement.physical)
+    }
+
+    #[doc(hidden)]
+    pub fn physical_declaration_key(&self) -> PhysicalDeclarationKey {
+        PhysicalDeclarationKey(self.physical_unit().clone())
+    }
+
+    #[doc(hidden)]
+    pub fn rust_placement_crate(&self) -> Option<[u8; 32]> {
+        self.rust_placement_key().map(|(key, _)| *key)
+    }
+
+    /// Selected placement's full mounted module package prefix (for example
+    /// `pkg.api`, or `pkg.main` for an `include!()` at `src/main.rs`'s root).
+    #[doc(hidden)]
+    pub fn rust_placement_module(&self) -> Option<&FqName> {
+        self.0
+            .rust_placement
+            .as_ref()
+            .map(|placement| &placement.module)
+    }
+
+    /// Selected placement's full `crate::` root prefix (possibly multi-segment,
+    /// such as `pkg.bin.tool`, or empty for a manifest-free detached root).
+    #[doc(hidden)]
+    pub fn rust_placement_crate_root(&self) -> Option<&FqName> {
+        self.0
+            .rust_placement
+            .as_ref()
+            .map(|placement| &placement.crate_root)
+    }
+
+    #[doc(hidden)]
+    pub fn rust_placement_container(&self) -> Option<&str> {
+        self.0
+            .rust_placement
+            .as_ref()
+            .map(|placement| placement.container.as_ref())
+    }
+
+    fn rust_placement_key(&self) -> Option<(&[u8; 32], &str)> {
+        self.0
+            .rust_placement
+            .as_ref()
+            .map(|placement| (&placement.crate_key, placement.container.as_ref()))
+    }
+
+    #[doc(hidden)]
+    pub fn at_same_rust_placement(&self, other: &Self) -> bool {
+        self.rust_placement_key() == other.rust_placement_key()
+    }
+
+    /// A physical native definition identity cannot discriminate these placements.
+    #[doc(hidden)]
+    pub fn has_multiple_rust_placements(&self) -> bool {
+        self.0
+            .rust_placement
+            .as_ref()
+            .is_some_and(|placement| placement.multiple_placements)
     }
 
     /// Construct a unit from an extractor-provided structured name.
@@ -4164,6 +4310,7 @@ impl PartialEq for CodeUnit {
             && self.0.package_segment_count == other.0.package_segment_count
             && self.0.signature == other.0.signature
             && self.0.synthetic == other.0.synthetic
+            && self.rust_placement_key() == other.rust_placement_key()
     }
 }
 
@@ -4177,6 +4324,7 @@ impl Hash for CodeUnit {
         self.0.package_segment_count.hash(state);
         self.0.signature.hash(state);
         self.0.synthetic.hash(state);
+        self.rust_placement_key().hash(state);
     }
 }
 
@@ -4194,6 +4342,7 @@ impl Ord for CodeUnit {
             .then_with(|| self.0.source.cmp(&other.0.source))
             .then_with(|| self.0.signature.cmp(&other.0.signature))
             .then_with(|| self.0.synthetic.cmp(&other.0.synthetic))
+            .then_with(|| self.rust_placement_key().cmp(&other.rust_placement_key()))
             .then_with(|| {
                 if self.0.fq == other.0.fq {
                     return Ordering::Equal;
@@ -4340,13 +4489,12 @@ impl ParseCompleteness {
         }
     }
 
-    /// The value for a persisted label. The store's CHECK constraint admits
-    /// only these two labels, so any other value is a corrupt row.
-    pub fn from_label(label: &str) -> Self {
+    /// The value for a recognized persisted label.
+    pub fn from_label(label: &str) -> Option<Self> {
         match label {
-            "complete" => Self::Complete,
-            "partial" => Self::Partial,
-            other => panic!("unknown persisted parse completeness {other:?}"),
+            "complete" => Some(Self::Complete),
+            "partial" => Some(Self::Partial),
+            _ => None,
         }
     }
 }
@@ -6873,6 +7021,47 @@ mod identity_cost_tests {
         absolute_test_root("identity-cost")
     }
 
+    #[test]
+    #[hardwon(
+        "#14928: mounted Rust declarations omitted their placement and physical owner from retained bytes"
+    )]
+    fn mounted_rust_declaration_accounts_for_placement() {
+        let file = ProjectFile::new(absolute_root(), "src/generated.rs");
+        let physical = CodeUnit::new(file, CodeUnitType::Class, "probe.generated", "Widget");
+        let container: Arc<str> = "crate::outer".into();
+        let module = FqName::from_package_components(&[
+            "probe".to_string(),
+            "bin".to_string(),
+            "tool".to_string(),
+            "outer".to_string(),
+        ]);
+        let crate_root = FqName::from_package_components(&[
+            "probe".to_string(),
+            "bin".to_string(),
+            "tool".to_string(),
+        ]);
+        let mounted = physical.with_rust_placement(
+            [7; 32],
+            Arc::clone(&container),
+            module.clone(),
+            crate_root.clone(),
+            false,
+            physical.fq().clone(),
+            physical.package_segment_count(),
+        );
+        assert_eq!(mounted.rust_placement_module(), Some(&module));
+        assert_eq!(mounted.rust_placement_crate_root(), Some(&crate_root));
+        let minimum = std::mem::size_of::<RustCodeUnitPlacement>()
+            + container.len()
+            + module.retained_heap_bytes()
+            + crate_root.retained_heap_bytes()
+            + physical.retained_parts().2
+            + std::mem::size_of::<CodeUnitInner>();
+        assert!(mounted.retained_parts().2 >= physical.retained_parts().2 + minimum);
+        assert!(mounted.retained_bytes() >= physical.retained_bytes() + minimum);
+        assert!(mounted.allocated_bytes() >= physical.allocated_bytes() + minimum);
+    }
+
     /// A C++-shaped name with a `::`-joined namespace head, a type, and a
     /// member: four segments, the shape a chromium candidate row hydrates to.
     fn cpp_unit_fq(interner: &SegmentInterner) -> (FqName, usize) {
@@ -7506,6 +7695,27 @@ mod code_unit_order_properties {
             if a <= b && b <= c {
                 prop_assert!(a <= c, "{:?} <= {:?} <= {:?}", a, b, c);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod parse_completeness_label_tests {
+    use super::ParseCompleteness;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15587: an unrecognized persisted parse completeness label panicked the reader"
+    )]
+    fn only_the_persisted_labels_round_trip() {
+        for completeness in [ParseCompleteness::Complete, ParseCompleteness::Partial] {
+            assert_eq!(
+                ParseCompleteness::from_label(completeness.label()),
+                Some(completeness)
+            );
+        }
+        for corrupt in ["corrupt", "", "Complete", "PARTIAL", "complete "] {
+            assert_eq!(ParseCompleteness::from_label(corrupt), None, "{corrupt:?}");
         }
     }
 }

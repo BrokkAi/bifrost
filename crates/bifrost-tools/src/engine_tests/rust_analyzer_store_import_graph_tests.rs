@@ -158,12 +158,14 @@ mod rust_departing_tests_tests {
         store: &AnalyzerStore,
         workspace_id: &WorkspaceId,
         identity: &[u8; 32],
+        resolver: &[u8; 32],
         sources: &[WorkspaceImportGraphSource],
     ) -> Vec<(String, String)> {
         store
-            .read_workspace_import_graph(
+            .read_workspace_import_graph_with_resolver_for_test(
                 workspace_id,
                 identity,
+                resolver,
                 WorkspaceImportDirection::Forward,
                 &sources
                     .iter()
@@ -191,9 +193,10 @@ mod rust_departing_tests_tests {
         let sources = rust_graph_sources(analyzer, &files);
         assert!(
             store
-                .read_workspace_import_graph(
+                .read_workspace_import_graph_with_resolver_for_test(
                     workspace_id,
                     previous_identity,
+                    resolver,
                     WorkspaceImportDirection::Forward,
                     &sources
                         .iter()
@@ -302,7 +305,8 @@ mod rust_departing_tests_tests {
                 &dependencies,
             )
             .expect("publish incremental Rust graph");
-        let incremental = stored_adjacency(store, workspace_id, current_identity, &sources);
+        let incremental =
+            stored_adjacency(store, workspace_id, current_identity, resolver, &sources);
         let incremental_facts = stored_import_graph_facts(store, workspace_id);
         let carried_candidate_rows = incremental_facts
             .2
@@ -365,6 +369,7 @@ mod rust_departing_tests_tests {
             &fresh_store,
             &fresh_workspace_id,
             current_identity,
+            resolver,
             &sources,
         );
         let fresh_facts = stored_import_graph_facts(&fresh_store, &fresh_workspace_id);

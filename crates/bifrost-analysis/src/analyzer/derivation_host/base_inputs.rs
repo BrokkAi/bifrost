@@ -7,11 +7,10 @@ use brokk_bifrost_store::analyzer::store::reader_binding::ReaderBinding;
 use super::authority::AnalyzerAuthority;
 use crate::analyzer::{IAnalyzer, Language};
 
-/// Verify head identities against the analyzer bound to this demand: the
-/// active model set, a file's indexed blob and parse variant, and overlay
-/// membership. Each is decided from main state alone, never a stage, so it
-/// verifies with or without one. Selected-reader evidence for the other keys
-/// is not available here yet.
+/// Verify raw head identities and exact selected-source membership. Raw file,
+/// model and overlay reads use the bound analyzer's project view. Source
+/// membership borrows its matching selected frame or a quiet published-main
+/// inventory; it never hydrates missing source to verify an old receipt.
 pub struct VerifyHeadIdentityBaseInputs;
 
 /// The read kinds this verifier decides exactly. Every other recorded read is
@@ -25,7 +24,8 @@ fn verifiable(read: &ReadKey) -> bool {
             | ReadKey::Lookup {
                 kind: LookupKind::WorkspaceFact,
                 question: LookupQuestion::WorkspaceFact {
-                    family: WorkspaceFactFamily::WorkspaceOverlayMembership,
+                    family: WorkspaceFactFamily::WorkspaceOverlayMembership
+                        | WorkspaceFactFamily::SelectedSourceMembership,
                     ..
                 },
                 ..
@@ -90,6 +90,20 @@ impl BaseInputs<ReaderBinding, AnalyzerAuthority> for VerifyHeadIdentityBaseInpu
                     .project()
                     .file_by_rel_path(std::path::Path::new(rel_path.as_ref()))
                     .is_none()
+            }),
+            ReadKey::Lookup {
+                kind: LookupKind::WorkspaceFact,
+                question:
+                    LookupQuestion::WorkspaceFact {
+                        family: WorkspaceFactFamily::SelectedSourceMembership,
+                        language,
+                        subject: FactSubject::File { rel_path },
+                    },
+                digest,
+            } => super::with_current_analyzer(|analyzer| {
+                crate::analyzer::languages::selected_source_membership_support(*language)
+                    .and_then(|support| support.replay(analyzer, rel_path))
+                    == Some(*digest)
             }),
             // The same answers read_verification replays for overlay membership.
             ReadKey::Lookup {

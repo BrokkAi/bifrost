@@ -5,7 +5,7 @@
 
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path};
 
 /// Hold directory descriptors while walking an absolute normalized host path,
 /// so a concurrent rename/symlink replacement cannot redirect a checked prefix.
@@ -17,7 +17,40 @@ pub fn open_regular_file_without_symlinks(path: &Path) -> io::Result<File> {
             "host input path must be absolute",
         ));
     }
-    let file = open_without_symlinks(path)?;
+    open_without_symlinks(path)
+}
+
+/// Open a relative file beneath a trusted root. On Unix, each component below
+/// the root is opened without following symlinks and the leaf cannot block as
+/// a FIFO. Other platforms use the regular-file content opener.
+pub fn open_regular_file_beneath(root: &Path, rel: &Path) -> io::Result<File> {
+    if rel.as_os_str().is_empty()
+        || !rel
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "host input path must be normalized and relative to its root",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let directory = File::options()
+            .read(true)
+            .custom_flags(DIRECTORY_FLAGS)
+            .open(root)?;
+        require_regular_file(open_relative_without_symlinks(directory, rel)?)
+    }
+    #[cfg(not(unix))]
+    {
+        crate::content_digest::open_regular_file(&root.join(rel))
+    }
+}
+
+fn require_regular_file(file: File) -> io::Result<File> {
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -29,30 +62,32 @@ pub fn open_regular_file_without_symlinks(path: &Path) -> io::Result<File> {
 
 #[cfg(unix)]
 fn open_without_symlinks(path: &Path) -> io::Result<File> {
+    let root = Path::new("/");
+    open_regular_file_beneath(root, path.strip_prefix(root).expect("absolute host path"))
+}
+
+#[cfg(target_os = "linux")]
+const DIRECTORY_FLAGS: libc::c_int = libc::O_DIRECTORY | libc::O_PATH;
+#[cfg(all(unix, not(target_os = "linux")))]
+const DIRECTORY_FLAGS: libc::c_int = libc::O_DIRECTORY | libc::O_RDONLY;
+
+#[cfg(unix)]
+fn open_relative_without_symlinks(mut directory: File, rel: &Path) -> io::Result<File> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::path::Component;
 
-    let mut directory = File::open("/")?;
-    let mut components = path.components().skip(1).peekable();
+    let mut components = rel.iter().peekable();
     while let Some(component) = components.next() {
-        if !matches!(component, Component::Normal(_)) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "host input path must be normalized",
-            ));
-        }
-        let name = CString::new(component.as_os_str().as_bytes()).map_err(|_| {
+        let name = CString::new(component.as_bytes()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "host input path contains NUL")
         })?;
-        let flags = libc::O_RDONLY
-            | libc::O_CLOEXEC
+        let flags = libc::O_CLOEXEC
             | libc::O_NOFOLLOW
             | if components.peek().is_some() {
-                libc::O_DIRECTORY
+                DIRECTORY_FLAGS
             } else {
-                libc::O_NONBLOCK
+                libc::O_RDONLY | libc::O_NONBLOCK
             };
         // SAFETY: directory is a live descriptor, name is NUL-terminated, and
         // O_CREAT is absent so no variadic mode argument is required.
@@ -96,7 +131,7 @@ fn open_without_symlinks(path: &Path) -> io::Result<File> {
             "host input must not be a reparse point",
         ));
     }
-    Ok(file)
+    require_regular_file(file)
 }
 
 #[cfg(not(any(unix, windows)))]

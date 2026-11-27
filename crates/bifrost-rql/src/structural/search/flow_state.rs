@@ -17,8 +17,10 @@ use super::super::flow_state::flow_state_for_file_with_snapshot;
 use super::super::flow_state::{
     FLOW_STATE_AXES, FileFlowState, FlowRelationRow, FlowStateAxis, FlowStateCompleteness,
     FlowStateDerivation, FlowStateIncompleteReason, FlowStateRequest, NonreturnDiscoveryCache,
-    StateEventRow, flow_state_for_materialized_artifact_with_provider,
+    ProcedureArtifactMismatch, ProcedureArtifactOutcome, StateEventRow,
+    flow_state_for_materialized_artifact_with_provider,
     flow_state_for_materialized_procedure_with_provider, flow_state_for_selected_property,
+    outcome_for_procedure_artifact,
 };
 use super::EXECUTION_DEPENDENT;
 use super::Incompleteness;
@@ -510,15 +512,20 @@ impl<'a> FlowStateTraversalCache<'a> {
         procedure: &ProcedureHandle,
         cancellation: Option<&CancellationToken>,
     ) -> Arc<FileFlowState> {
-        let artifact = outcome.available_value().cloned();
-        record_flow_artifact_read(workspace, artifact.as_deref());
-        if let Some(artifact) = artifact.as_ref() {
-            assert!(
-                Arc::ptr_eq(artifact, procedure.artifact()),
-                "procedure-scoped flow cache requires a handle from the supplied artifact allocation"
-            );
-        }
-        self.cached_materialized_scope(
+        // A rebind keeps the durable read key. Record it before lookup so
+        // a cache hit also contributes the artifact dependency.
+        record_flow_artifact_read(workspace, outcome.available_value().map(Arc::as_ref));
+        let ProcedureArtifactOutcome {
+            outcome,
+            inherited_execution_stop,
+            inherited_budget_reasons,
+        } = match outcome_for_procedure_artifact(outcome, procedure) {
+            Ok(outcome) => outcome,
+            Err(refusal) => {
+                return self.procedure_artifact_mismatch(workspace, cancellation, refusal);
+            }
+        };
+        let state = self.cached_materialized_scope(
             workspace,
             workspace.analyzer(),
             file,
@@ -537,7 +544,52 @@ impl<'a> FlowStateTraversalCache<'a> {
                     provider,
                 )
             },
+        );
+        self.apply_inherited_procedure_stop(
+            workspace.analyzer(),
+            state,
+            inherited_execution_stop,
+            inherited_budget_reasons,
         )
+    }
+
+    fn procedure_artifact_mismatch(
+        &mut self,
+        workspace: &WorkspaceAnalyzer,
+        cancellation: Option<&CancellationToken>,
+        refusal: ProcedureArtifactMismatch,
+    ) -> Arc<FileFlowState> {
+        let token = cancellation.cloned().unwrap_or_default();
+        let request = FlowStateRequest::new(
+            &token,
+            FlowStateRequestMemos::new(workspace.retention_budget()),
+        )
+        .with_active_semantic_model_snapshot(
+            self.active_semantic_model_snapshot
+                .read(&memo_attribution(workspace.analyzer()), Clone::clone),
+        );
+        let state = refusal.into_state(workspace, &request);
+        self.reuse.join_in(state.reuse_verdict());
+        Arc::new(state)
+    }
+
+    fn apply_inherited_procedure_stop(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        mut state: Arc<FileFlowState>,
+        inherited_execution_stop: bool,
+        budget_reasons: Vec<FlowStateIncompleteReason>,
+    ) -> Arc<FileFlowState> {
+        // The inherited stop belongs to this caller. The cached derivation
+        // describes the rebound arena and remains reusable by clean callers.
+        if inherited_execution_stop {
+            analyzer.mark_execution_dependent();
+            self.reuse.join_in(EXECUTION_DEPENDENT);
+            if state.reuse_verdict().is_content() || !budget_reasons.is_empty() {
+                Arc::make_mut(&mut state).join_inherited_procedure_stop(budget_reasons);
+            }
+        }
+        state
     }
 
     /// Derive (or replay) flow state for one seed procedure on the file's
@@ -597,16 +649,19 @@ impl<'a> FlowStateTraversalCache<'a> {
             .cloned()
             .expect("unavailable outcomes are reported before seeding a procedure");
         record_flow_artifact_read(workspace, Some(native_artifact.as_ref()));
-        assert_eq!(
-            native_artifact.key(),
-            procedure.artifact().key(),
-            "the selected procedure belongs to the native file artifact's public key"
-        );
-        let selected = Arc::clone(procedure.artifact());
-        // Keep the native variant and work; derive from the exact selected
-        // allocation. Never conditioned on pointer equality.
-        let derived_outcome = native.clone().map(|_| Arc::clone(&selected));
         let key = self.file_key(analyzer, file, &native);
+        let native_complete = native.is_complete();
+        let ProcedureArtifactOutcome {
+            outcome: derived_outcome,
+            inherited_execution_stop,
+            inherited_budget_reasons,
+        } = match outcome_for_procedure_artifact(native, procedure) {
+            Ok(outcome) => outcome,
+            Err(refusal) => {
+                return Ok(self.procedure_artifact_mismatch(workspace, cancellation, refusal));
+            }
+        };
+        let selected = procedure.artifact();
         let scope = FlowStateCacheScope::Procedure(procedure.id(), procedure.interpretation());
 
         // Anchor, then look the scope up. Attributed like every other access.
@@ -630,7 +685,7 @@ impl<'a> FlowStateTraversalCache<'a> {
                 return SeedLookup::Refused(*exceeded);
             }
             match entry.scopes.get(&scope) {
-                Some(states) if states.matches(&selected) => match &states.seed_slot {
+                Some(states) if states.matches(selected) => match &states.seed_slot {
                     Some(SeedSlot::Refused(exceeded)) => SeedLookup::Refused(*exceeded),
                     _ => states
                         .lookup(FlowStateOwner::SeedOperation)
@@ -642,7 +697,12 @@ impl<'a> FlowStateTraversalCache<'a> {
         match lookup {
             SeedLookup::Hit(state) => {
                 self.reuse.join_in(state.reuse_verdict());
-                return Ok(state);
+                return Ok(self.apply_inherited_procedure_stop(
+                    analyzer,
+                    state,
+                    inherited_execution_stop,
+                    inherited_budget_reasons,
+                ));
             }
             SeedLookup::Refused(exceeded) => {
                 // The refusal is retained and replayed with its legacy marks;
@@ -688,7 +748,6 @@ impl<'a> FlowStateTraversalCache<'a> {
             operation: Some(operation),
             admission,
         };
-        let native_complete = matches!(native, SemanticOutcome::Complete { .. });
         let attempt = {
             let SeedOperationLease {
                 operation,
@@ -715,7 +774,7 @@ impl<'a> FlowStateTraversalCache<'a> {
                         return SeedAttempt::NativeRefused(exceeded);
                     }
                     if *admission == SeedAdmission::Admitted
-                        && let Err(exceeded) = budget.admit_held_artifact(&selected)
+                        && let Err(exceeded) = budget.admit_held_artifact(selected)
                     {
                         return SeedAttempt::ScopeRefused(exceeded);
                     }
@@ -728,20 +787,20 @@ impl<'a> FlowStateTraversalCache<'a> {
         };
         match attempt {
             SeedAttempt::NativeRefused(exceeded) => {
-                lease.commit(scope, &selected, SeedCommit::Nothing);
+                lease.commit(scope, selected, SeedCommit::Nothing);
                 analyzer.mark_execution_dependent();
                 self.reuse.join_in(EXECUTION_DEPENDENT);
                 Err(exceeded)
             }
             SeedAttempt::ScopeRefused(exceeded) => {
-                lease.commit(scope, &selected, SeedCommit::ScopeRefused(exceeded));
+                lease.commit(scope, selected, SeedCommit::ScopeRefused(exceeded));
                 analyzer.mark_execution_dependent();
                 self.reuse.join_in(EXECUTION_DEPENDENT);
                 Err(exceeded)
             }
             SeedAttempt::Derived(state, refused) => {
                 let state = Arc::new(state);
-                lease.commit(scope, &selected, SeedCommit::Derived(Arc::clone(&state)));
+                lease.commit(scope, selected, SeedCommit::Derived(Arc::clone(&state)));
                 self.reuse.join_in(state.reuse_verdict());
                 if refused {
                     brokk_bifrost_core::profiling::note_with(|| {
@@ -754,7 +813,12 @@ impl<'a> FlowStateTraversalCache<'a> {
                     analyzer.mark_execution_dependent();
                     self.reuse.join_in(EXECUTION_DEPENDENT);
                 }
-                Ok(state)
+                Ok(self.apply_inherited_procedure_stop(
+                    analyzer,
+                    state,
+                    inherited_execution_stop,
+                    inherited_budget_reasons,
+                ))
             }
         }
     }
@@ -899,8 +963,14 @@ impl<'a> FlowStateTraversalCache<'a> {
         generation: u64,
         diagnostics: &mut Vec<CodeQueryDiagnostic>,
     ) {
+        let mut reported_budget = false;
         for reason in completeness.reasons() {
             if !axes.iter().any(|axis| reason.blocks(*axis)) {
+                continue;
+            }
+            if matches!(reason, FlowStateIncompleteReason::BudgetExhausted { .. })
+                && std::mem::replace(&mut reported_budget, true)
+            {
                 continue;
             }
             let (code, detail, cause) = classify_reason(reason);
@@ -933,7 +1003,14 @@ impl<'a> FlowStateTraversalCache<'a> {
                 .filter(|axis| !completeness.covers(**axis))
                 .map(|axis| axis.label())
                 .collect::<Vec<_>>();
+            let origin_paths = if let (None, Some(procedure)) = (cause, procedure) {
+                super::DiagnosticOriginPaths::single_file(procedure.file())
+            } else {
+                super::DiagnosticOriginPaths::Global
+            };
             diagnostics.push(super::QueryExecutionState::diagnostic(analyzer, CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -1034,7 +1111,7 @@ pub(super) fn classify_reason(
         ),
         BudgetExhausted { .. } => (
             CodeQueryDiagnosticCode::FlowStateDerivationIncomplete,
-            "a semantic or control-flow algorithm exhausted its budget, so its relation emitted no rows",
+            "a semantic or control-flow algorithm exhausted its budget",
             Some(DerivationExecutionCause::Budget),
         ),
         PropertySnapshotBudgetExhausted { .. } => (
@@ -1658,6 +1735,315 @@ func second(input int) int {
     return value
 }
 "#;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15151: a rebound budget stop must survive both cold and cached derivation"
+    )]
+    fn procedure_cache_preserves_inherited_budget_stop() {
+        use crate::analyzer::{AnalyzerQueryScope, read_ledger::ReadLedger};
+        use brokk_bifrost_analysis::test_support::same_key_budget_gap_outcome;
+
+        let fixture = SeedFixture::new();
+        let procedure = &SeedFixture::handles(&fixture.native)[0];
+        let stopped = same_key_budget_gap_outcome(procedure);
+        let sibling = same_key_budget_gap_outcome(&SeedFixture::handles(&fixture.native)[1]);
+        let workspace = &fixture.workspace;
+        let ledger = Arc::new(ReadLedger::new());
+        let _scope =
+            AnalyzerQueryScope::with_read_ledger(workspace.analyzer(), Arc::clone(&ledger));
+        fn get<'a>(
+            cache: &mut FlowStateTraversalCache<'a>,
+            fixture: &'a SeedFixture,
+            procedure: &ProcedureHandle,
+            outcome: SemanticOutcome<Arc<SemanticArtifact>>,
+        ) -> Arc<FileFlowState> {
+            cache.for_materialized_procedure(
+                &fixture.workspace,
+                &fixture.file,
+                outcome,
+                procedure,
+                None,
+            )
+        }
+
+        let mut cold = FlowStateTraversalCache::default();
+        let before_cold = ledger.execution_dependences();
+        let cold_stop = get(&mut cold, &fixture, procedure, stopped.clone());
+        let cold_marks = ledger.execution_dependences() - before_cold;
+        let cold_clean = get(&mut cold, &fixture, procedure, fixture.native.clone());
+
+        let mut warm = FlowStateTraversalCache::default();
+        let prior_clean = get(&mut warm, &fixture, procedure, fixture.native.clone());
+        assert!(prior_clean.reuse_verdict().is_content());
+        assert!(!prior_clean.procedures[0].events.is_empty());
+        let before_warm = ledger.execution_dependences();
+        let warm_stop = get(&mut warm, &fixture, procedure, stopped);
+        let warm_marks = ledger.execution_dependences() - before_warm;
+        let warm_clean = get(&mut warm, &fixture, procedure, fixture.native.clone());
+
+        assert!(cold_clean.reuse_verdict().is_content());
+        assert!(warm_clean.reuse_verdict().is_content());
+        assert!(Arc::ptr_eq(&prior_clean, &warm_clean));
+        let before_sibling = ledger.execution_dependences();
+        let sibling_stop = get(&mut warm, &fixture, procedure, sibling);
+        assert!(ledger.execution_dependences() > before_sibling);
+        assert_eq!(sibling_stop.reuse_verdict(), EXECUTION_DEPENDENT);
+        assert_eq!(sibling_stop.completeness, prior_clean.completeness);
+        for (cache, state, marks) in [
+            (&mut cold, cold_stop, cold_marks),
+            (&mut warm, warm_stop, warm_marks),
+        ] {
+            assert_eq!(state.procedures[0].events, prior_clean.procedures[0].events);
+            assert_eq!(state.reuse_verdict(), EXECUTION_DEPENDENT);
+            assert_eq!(cache.reuse, EXECUTION_DEPENDENT);
+            assert!(marks > 0);
+            let mut diagnostics = Vec::new();
+            cache.report_completeness(
+                workspace.analyzer(),
+                "first",
+                None,
+                Language::Go,
+                &state.completeness,
+                STATE_EVENT_AXES,
+                state.generation,
+                &mut diagnostics,
+            );
+            assert!(
+                diagnostics.iter().any(|d| d.incompleteness
+                    == Incompleteness::Operational(DerivationExecutionCause::Budget)),
+                "{diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#15151: seed flow panicked on a different durable key")]
+    fn seed_flow_refuses_foreign_key() {
+        let fixture = SeedFixture::new();
+        let other = InlineTestProject::with_language(Language::Go)
+            .file("other.go", SEED_SOURCE)
+            .build();
+        let workspace = other.workspace_analyzer(AnalyzerConfig::default());
+        let token = CancellationToken::default();
+        let foreign = workspace
+            .materialize_program_semantics(
+                &other.file("other.go"),
+                &mut SemanticRequest::new(&mut SemanticBudget::default(), &token),
+            )
+            .unwrap();
+        let handle = &SeedFixture::handles(&foreign)[0];
+        let mut cache = FlowStateTraversalCache::default();
+        let state = cache
+            .for_seed_procedure(
+                &fixture.workspace,
+                &fixture.file,
+                fixture.native.clone(),
+                handle,
+                None,
+            )
+            .unwrap();
+        assert!(state.procedures.is_empty());
+        assert!(
+            state.completeness.reasons().iter().any(|reason| matches!(
+                reason, FlowStateIncompleteReason::SemanticAnalysisPartial { detail }
+                    if detail.contains("different semantic artifact key")
+            )),
+            "{state:?}"
+        );
+        assert!(
+            cache
+                .files
+                .read(&memo_attribution(fixture.workspace.analyzer()), |files| {
+                    files.is_empty()
+                })
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#15151: seed flow lost the rebinding budget stop")]
+    fn seed_flow_replays_rebound_budget_stop() {
+        use crate::analyzer::{AnalyzerQueryScope, read_ledger::ReadLedger};
+        use brokk_bifrost_analysis::test_support::same_key_budget_gap_outcome;
+
+        let fixture = SeedFixture::new();
+        let handle = &SeedFixture::handles(&fixture.native)[0];
+        let native = same_key_budget_gap_outcome(handle);
+        let mut cache = FlowStateTraversalCache::default();
+        let analyzer = fixture.workspace.analyzer();
+        let ledger = Arc::new(ReadLedger::new());
+        let _scope = AnalyzerQueryScope::with_read_ledger(analyzer, Arc::clone(&ledger));
+        for _ in 0..2 {
+            let before = ledger.execution_dependences();
+            let state = cache
+                .for_seed_procedure(
+                    &fixture.workspace,
+                    &fixture.file,
+                    native.clone(),
+                    handle,
+                    None,
+                )
+                .unwrap();
+            assert!(!state.procedures[0].events.is_empty());
+            assert_eq!(state.reuse_verdict(), EXECUTION_DEPENDENT);
+            assert_eq!(cache.reuse, EXECUTION_DEPENDENT);
+            assert!(ledger.execution_dependences() > before);
+            let mut diagnostics = Vec::new();
+            cache.report_completeness(
+                analyzer,
+                "first",
+                None,
+                Language::Go,
+                &state.completeness,
+                STATE_EVENT_AXES,
+                state.generation,
+                &mut diagnostics,
+            );
+            assert!(
+                diagnostics.iter().any(|d| d.incompleteness
+                    == Incompleteness::Operational(DerivationExecutionCause::Budget)),
+                "{diagnostics:?}"
+            );
+        }
+        let key = cache.file_key(analyzer, &fixture.file, &native);
+        let scope = FlowStateCacheScope::Procedure(handle.id(), handle.interpretation());
+        cache.files.read(&memo_attribution(analyzer), |files| {
+            let entry = &files[&key];
+            assert!(Arc::ptr_eq(
+                entry.native.as_ref().unwrap(),
+                native.available_value().unwrap()
+            ));
+            let clean = entry.scopes[&scope].content.as_ref().unwrap();
+            assert!(clean.reuse_verdict().is_content());
+            assert_eq!(clean.completeness, FlowStateCompleteness::Complete);
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15151: mismatch described semantic budget exhaustion as a content gap"
+    )]
+    fn foreign_budget_outcome_is_operational() {
+        use crate::analyzer::semantic::SemanticBudgetDimension;
+
+        let fixture = SeedFixture::new();
+        let other = InlineTestProject::with_language(Language::Go)
+            .file("other.go", SEED_SOURCE)
+            .build();
+        let workspace = other.workspace_analyzer(AnalyzerConfig::default());
+        let token = CancellationToken::default();
+        let foreign = workspace
+            .materialize_program_semantics(
+                &other.file("other.go"),
+                &mut SemanticRequest::new(&mut SemanticBudget::default(), &token),
+            )
+            .unwrap();
+        let state = FlowStateTraversalCache::default().for_materialized_procedure(
+            &fixture.workspace,
+            &fixture.file,
+            SemanticOutcome::ExceededBudget {
+                partial: foreign.available_value().cloned(),
+                exceeded: SemanticBudgetExceeded::new(SemanticBudgetDimension::Procedures, 0, 1),
+                work: SemanticWork::default(),
+            },
+            &SeedFixture::handles(&fixture.native)[0],
+            None,
+        );
+        assert!(state.procedures.is_empty());
+        assert!(!state.reuse_verdict().is_content());
+        for &axis in FLOW_STATE_AXES {
+            assert!(
+                state
+                    .completeness
+                    .reasons()
+                    .iter()
+                    .any(|reason| reason.blocks(axis)
+                        && classify_reason(reason).2 == Some(DerivationExecutionCause::Budget)),
+                "{axis:?}: {state:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13905: a different artifact key must be refused before cache lookup"
+    )]
+    fn procedure_cache_refuses_another_key_and_keeps_unavailable_outcomes() {
+        let fixture = SeedFixture::new();
+        let artifact = fixture.native.available_value().unwrap();
+        let procedure = artifact
+            .procedure_handle(artifact.procedures()[0].id())
+            .unwrap();
+        let other = InlineTestProject::with_language(Language::Go)
+            .file("other.go", "package main\nfunc other() {}\n")
+            .build();
+        let other_workspace = other.workspace_analyzer(AnalyzerConfig::default());
+        let cancellation = CancellationToken::default();
+        let foreign = other_workspace
+            .materialize_program_semantics(
+                &other.file("other.go"),
+                &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+            )
+            .unwrap();
+        let foreign = foreign.available_value().unwrap();
+        assert_ne!(foreign.key(), procedure.artifact().key());
+
+        let mut cache = FlowStateTraversalCache::default();
+        let mut get = |outcome| {
+            cache.for_materialized_procedure(
+                &fixture.workspace,
+                &fixture.file,
+                outcome,
+                &procedure,
+                None,
+            )
+        };
+        assert!(!get(fixture.native.clone()).procedures.is_empty());
+        let unavailable = get(SemanticOutcome::Unknown {
+            partial: None,
+            work: SemanticWork::default(),
+        });
+        assert!(unavailable.procedures.is_empty(), "{unavailable:#?}");
+        assert!(
+            unavailable
+                .completeness
+                .reasons()
+                .contains(&FlowStateIncompleteReason::NoSemanticProvider)
+        );
+        for outcome in [
+            SemanticOutcome::Complete {
+                value: Arc::clone(foreign),
+                work: SemanticWork::default(),
+            },
+            SemanticOutcome::Cancelled {
+                partial: Some(Arc::clone(foreign)),
+                work: SemanticWork::default(),
+            },
+        ] {
+            let cancelled = matches!(outcome, SemanticOutcome::Cancelled { .. });
+            let state = get(outcome);
+            assert!(state.procedures.is_empty(), "{state:#?}");
+            assert_eq!(state.reuse_verdict().is_content(), !cancelled, "{state:#?}");
+            assert!(
+                state
+                    .completeness
+                    .reasons()
+                    .iter()
+                    .any(|reason| matches!(reason,
+                        FlowStateIncompleteReason::SemanticAnalysisPartial { detail }
+                            if detail.contains("different semantic artifact key")
+                    )),
+                "{state:#?}"
+            );
+            assert_eq!(
+                state
+                    .completeness
+                    .reasons()
+                    .contains(&FlowStateIncompleteReason::Cancelled),
+                cancelled
+            );
+        }
+    }
 
     /// One project, two analyzer allocations of the same durable file key. The
     /// second one gives distinct same-key artifact allocations: the shape of a

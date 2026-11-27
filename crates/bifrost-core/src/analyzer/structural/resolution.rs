@@ -17,6 +17,7 @@
 use super::kinds::NormalizedKind;
 use super::occurrences::labelled_enum;
 use crate::analyzer::Range;
+use crate::analyzer::resolution_facts::ResolutionGapKind;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -439,6 +440,296 @@ labelled_enum! {
     /// Structured C# compilation-unit evidence of an unevaluated file program.
         FileProgramEvidence => "file_program_evidence",
         CompilationImportsUnenumerated => "compilation_imports_unenumerated",
+        UnsupportedLiteralReceiver => "unsupported_literal_receiver",
+        UnknownMacroMeaning => "unknown_macro_meaning",
+        UnsuffixedIntegerLiteral => "unsuffixed_integer_literal",
+        UnsuffixedFloatLiteral => "unsuffixed_float_literal",
+
+    }
+}
+
+/// Why the fact-to-fragment bridge withheld an exact claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ResolutionGapOrigin {
+    Extracted(ResolutionGapKind),
+    QualifiedReference,
+    UnsupportedActivation(HoistingClass),
+    MissingBinder,
+    /// One root route head names a crate that the build reaches through an
+    /// implicit language prelude whose source Bifrost never indexes. Unlike
+    /// every other origin this is not a producer shortfall: the boundary is a
+    /// property of the workspace, and the persisted row states it as an open
+    /// boundary with a declared-but-unindexed status.
+    ExternalPreludeBoundary,
+}
+
+impl ResolutionGapOrigin {
+    pub const fn kind(self) -> ResolutionGapOriginKind {
+        match self {
+            Self::Extracted(kind) => match kind {
+                ResolutionGapKind::UnsupportedTypeSyntax => {
+                    ResolutionGapOriginKind::UnsupportedTypeSyntax
+                }
+                ResolutionGapKind::UnsupportedLiteralReceiver => {
+                    ResolutionGapOriginKind::UnsupportedLiteralReceiver
+                }
+                ResolutionGapKind::UnsuffixedIntegerLiteral => {
+                    ResolutionGapOriginKind::UnsuffixedIntegerLiteral
+                }
+                ResolutionGapKind::UnsuffixedFloatLiteral => {
+                    ResolutionGapOriginKind::UnsuffixedFloatLiteral
+                }
+                ResolutionGapKind::UnknownMacroMeaning => {
+                    ResolutionGapOriginKind::UnknownMacroMeaning
+                }
+                ResolutionGapKind::UnsupportedExpression => {
+                    ResolutionGapOriginKind::UnsupportedExpression
+                }
+                ResolutionGapKind::FileProgramEvidence => {
+                    ResolutionGapOriginKind::FileProgramEvidence
+                }
+                ResolutionGapKind::UnsupportedRoute => ResolutionGapOriginKind::UnsupportedRoute,
+                ResolutionGapKind::UnprovenActivation => {
+                    ResolutionGapOriginKind::UnprovenActivation
+                }
+                ResolutionGapKind::UnsupportedScopeOrBinder => {
+                    ResolutionGapOriginKind::UnsupportedScopeOrBinder
+                }
+                ResolutionGapKind::AmbiguousQualifiedType => {
+                    ResolutionGapOriginKind::AmbiguousQualifiedType
+                }
+                ResolutionGapKind::InferredType => ResolutionGapOriginKind::InferredType,
+                ResolutionGapKind::PostfixArrayDimensions => {
+                    ResolutionGapOriginKind::PostfixArrayDimensions
+                }
+                ResolutionGapKind::AmbiguousNumericLiteral => {
+                    ResolutionGapOriginKind::AmbiguousNumericLiteral
+                }
+                ResolutionGapKind::ImplicitConstructor => {
+                    ResolutionGapOriginKind::ImplicitConstructor
+                }
+                ResolutionGapKind::UnsupportedHierarchyTraversal => {
+                    ResolutionGapOriginKind::UnsupportedHierarchyTraversal
+                }
+                ResolutionGapKind::UnsupportedVisibility => {
+                    ResolutionGapOriginKind::UnsupportedVisibility
+                }
+                ResolutionGapKind::UnsupportedImplicitReceiver => {
+                    ResolutionGapOriginKind::UnsupportedImplicitReceiver
+                }
+                ResolutionGapKind::UnsupportedCallApplicability => {
+                    ResolutionGapOriginKind::UnsupportedCallApplicability
+                }
+                ResolutionGapKind::UnsupportedPlacementBoundary => {
+                    ResolutionGapOriginKind::UnsupportedPlacementBoundary
+                }
+                ResolutionGapKind::MalformedSyntax => ResolutionGapOriginKind::MalformedSyntax,
+                ResolutionGapKind::UnsupportedMemberScope => {
+                    ResolutionGapOriginKind::UnsupportedMemberScope
+                }
+                ResolutionGapKind::GeneratedItemSurface => {
+                    ResolutionGapOriginKind::GeneratedItemSurface
+                }
+                ResolutionGapKind::MacroArgument => ResolutionGapOriginKind::MacroArgument,
+                ResolutionGapKind::UnexpandedItemMacro => {
+                    ResolutionGapOriginKind::UnexpandedItemMacro
+                }
+                ResolutionGapKind::UnexpandedImplMacro => {
+                    ResolutionGapOriginKind::UnexpandedImplMacro
+                }
+                ResolutionGapKind::CompilationImportsUnenumerated => {
+                    ResolutionGapOriginKind::CompilationImportsUnenumerated
+                }
+                ResolutionGapKind::UnsupportedExpressionType => {
+                    ResolutionGapOriginKind::UnsupportedExpressionType
+                }
+            },
+            Self::QualifiedReference => ResolutionGapOriginKind::QualifiedReference,
+            Self::UnsupportedActivation(HoistingClass::SourceOrder) => {
+                ResolutionGapOriginKind::UnsupportedActivationSourceOrder
+            }
+            Self::UnsupportedActivation(HoistingClass::ScopeWide) => {
+                ResolutionGapOriginKind::UnsupportedActivationScopeWide
+            }
+            Self::UnsupportedActivation(HoistingClass::DeclaredHead) => {
+                ResolutionGapOriginKind::UnsupportedActivationDeclaredHead
+            }
+            Self::MissingBinder => ResolutionGapOriginKind::MissingBinder,
+            Self::ExternalPreludeBoundary => ResolutionGapOriginKind::ExternalPreludeBoundary,
+        }
+    }
+
+    pub const fn from_kind(kind: ResolutionGapOriginKind) -> Self {
+        match kind {
+            ResolutionGapOriginKind::UnsupportedTypeSyntax => {
+                Self::Extracted(ResolutionGapKind::UnsupportedTypeSyntax)
+            }
+            ResolutionGapOriginKind::UnsupportedLiteralReceiver => {
+                Self::Extracted(ResolutionGapKind::UnsupportedLiteralReceiver)
+            }
+            ResolutionGapOriginKind::UnsuffixedIntegerLiteral => {
+                Self::Extracted(ResolutionGapKind::UnsuffixedIntegerLiteral)
+            }
+            ResolutionGapOriginKind::UnsuffixedFloatLiteral => {
+                Self::Extracted(ResolutionGapKind::UnsuffixedFloatLiteral)
+            }
+            ResolutionGapOriginKind::UnknownMacroMeaning => {
+                Self::Extracted(ResolutionGapKind::UnknownMacroMeaning)
+            }
+            ResolutionGapOriginKind::UnsupportedExpression => {
+                Self::Extracted(ResolutionGapKind::UnsupportedExpression)
+            }
+            ResolutionGapOriginKind::UnprovenActivation => {
+                Self::Extracted(ResolutionGapKind::UnprovenActivation)
+            }
+            ResolutionGapOriginKind::FileProgramEvidence => {
+                Self::Extracted(ResolutionGapKind::FileProgramEvidence)
+            }
+            ResolutionGapOriginKind::UnsupportedRoute => {
+                Self::Extracted(ResolutionGapKind::UnsupportedRoute)
+            }
+            ResolutionGapOriginKind::UnsupportedScopeOrBinder => {
+                Self::Extracted(ResolutionGapKind::UnsupportedScopeOrBinder)
+            }
+            ResolutionGapOriginKind::AmbiguousQualifiedType => {
+                Self::Extracted(ResolutionGapKind::AmbiguousQualifiedType)
+            }
+            ResolutionGapOriginKind::InferredType => {
+                Self::Extracted(ResolutionGapKind::InferredType)
+            }
+            ResolutionGapOriginKind::PostfixArrayDimensions => {
+                Self::Extracted(ResolutionGapKind::PostfixArrayDimensions)
+            }
+            ResolutionGapOriginKind::AmbiguousNumericLiteral => {
+                Self::Extracted(ResolutionGapKind::AmbiguousNumericLiteral)
+            }
+            ResolutionGapOriginKind::ImplicitConstructor => {
+                Self::Extracted(ResolutionGapKind::ImplicitConstructor)
+            }
+            ResolutionGapOriginKind::UnsupportedHierarchyTraversal => {
+                Self::Extracted(ResolutionGapKind::UnsupportedHierarchyTraversal)
+            }
+            ResolutionGapOriginKind::UnsupportedVisibility => {
+                Self::Extracted(ResolutionGapKind::UnsupportedVisibility)
+            }
+            ResolutionGapOriginKind::UnsupportedImplicitReceiver => {
+                Self::Extracted(ResolutionGapKind::UnsupportedImplicitReceiver)
+            }
+            ResolutionGapOriginKind::UnsupportedCallApplicability => {
+                Self::Extracted(ResolutionGapKind::UnsupportedCallApplicability)
+            }
+            ResolutionGapOriginKind::UnsupportedPlacementBoundary => {
+                Self::Extracted(ResolutionGapKind::UnsupportedPlacementBoundary)
+            }
+            ResolutionGapOriginKind::MalformedSyntax => {
+                Self::Extracted(ResolutionGapKind::MalformedSyntax)
+            }
+            ResolutionGapOriginKind::UnsupportedMemberScope => {
+                Self::Extracted(ResolutionGapKind::UnsupportedMemberScope)
+            }
+            ResolutionGapOriginKind::GeneratedItemSurface => {
+                Self::Extracted(ResolutionGapKind::GeneratedItemSurface)
+            }
+            ResolutionGapOriginKind::UnexpandedItemMacro => {
+                Self::Extracted(ResolutionGapKind::UnexpandedItemMacro)
+            }
+            ResolutionGapOriginKind::UnexpandedImplMacro => {
+                Self::Extracted(ResolutionGapKind::UnexpandedImplMacro)
+            }
+            ResolutionGapOriginKind::CompilationImportsUnenumerated => {
+                Self::Extracted(ResolutionGapKind::CompilationImportsUnenumerated)
+            }
+            ResolutionGapOriginKind::UnsupportedExpressionType => {
+                Self::Extracted(ResolutionGapKind::UnsupportedExpressionType)
+            }
+            ResolutionGapOriginKind::MacroArgument => {
+                Self::Extracted(ResolutionGapKind::MacroArgument)
+            }
+            ResolutionGapOriginKind::QualifiedReference => Self::QualifiedReference,
+            ResolutionGapOriginKind::UnsupportedActivationSourceOrder => {
+                Self::UnsupportedActivation(HoistingClass::SourceOrder)
+            }
+            ResolutionGapOriginKind::UnsupportedActivationScopeWide => {
+                Self::UnsupportedActivation(HoistingClass::ScopeWide)
+            }
+            ResolutionGapOriginKind::UnsupportedActivationDeclaredHead => {
+                Self::UnsupportedActivation(HoistingClass::DeclaredHead)
+            }
+            ResolutionGapOriginKind::MissingBinder => Self::MissingBinder,
+            ResolutionGapOriginKind::ExternalPreludeBoundary => Self::ExternalPreludeBoundary,
+        }
+    }
+
+    /// The persisted completion reason and boundary status this origin states.
+    ///
+    /// Every producer shortfall persists as an unsupported semantic. An
+    /// external prelude boundary is the one origin that states a boundary the
+    /// build declares but no mounted source indexes.
+    pub const fn completion_reason(
+        self,
+    ) -> (ResolutionCompletionReasonKind, Option<BoundaryStatus>) {
+        match self {
+            Self::ExternalPreludeBoundary => (
+                ResolutionCompletionReasonKind::OpenBoundary,
+                Some(BoundaryStatus::ExternalDeclaredUnindexed),
+            ),
+            Self::Extracted(_)
+            | Self::QualifiedReference
+            | Self::UnsupportedActivation(_)
+            | Self::MissingBinder => (ResolutionCompletionReasonKind::UnsupportedSemantic, None),
+        }
+    }
+}
+
+/// A gap is content only when no pack, model, index or inventory provider could
+/// answer it. Each certified kind has one emitter family in Rust resolution,
+/// built only through its private constructor, which proves the source shape or
+/// resolved local macro authority. Replay accepts exactly this closed list.
+pub const CERTIFIED_GAP_ORIGINS: &[ResolutionGapOrigin] = &[
+    ResolutionGapOrigin::Extracted(ResolutionGapKind::UnsupportedLiteralReceiver),
+    ResolutionGapOrigin::Extracted(ResolutionGapKind::UnknownMacroMeaning),
+    ResolutionGapOrigin::Extracted(ResolutionGapKind::UnsuffixedIntegerLiteral),
+    ResolutionGapOrigin::Extracted(ResolutionGapKind::UnsuffixedFloatLiteral),
+];
+
+pub const fn gap_origin_is_deterministic(origin: &ResolutionGapOrigin) -> bool {
+    match origin {
+        ResolutionGapOrigin::Extracted(kind) => match kind {
+            ResolutionGapKind::UnsupportedLiteralReceiver
+            | ResolutionGapKind::UnknownMacroMeaning
+            | ResolutionGapKind::UnsuffixedIntegerLiteral
+            | ResolutionGapKind::UnsuffixedFloatLiteral => true,
+            ResolutionGapKind::UnsupportedExpression => false,
+            ResolutionGapKind::UnsupportedTypeSyntax
+            | ResolutionGapKind::UnsupportedRoute
+            | ResolutionGapKind::UnsupportedScopeOrBinder
+            | ResolutionGapKind::AmbiguousQualifiedType
+            | ResolutionGapKind::InferredType
+            | ResolutionGapKind::PostfixArrayDimensions
+            | ResolutionGapKind::AmbiguousNumericLiteral
+            | ResolutionGapKind::ImplicitConstructor
+            | ResolutionGapKind::UnsupportedHierarchyTraversal
+            | ResolutionGapKind::UnsupportedVisibility
+            | ResolutionGapKind::UnsupportedImplicitReceiver
+            | ResolutionGapKind::UnsupportedCallApplicability
+            | ResolutionGapKind::UnsupportedPlacementBoundary
+            | ResolutionGapKind::MalformedSyntax
+            | ResolutionGapKind::UnsupportedMemberScope
+            | ResolutionGapKind::UnprovenActivation
+            | ResolutionGapKind::GeneratedItemSurface
+            | ResolutionGapKind::MacroArgument
+            | ResolutionGapKind::UnexpandedItemMacro
+            | ResolutionGapKind::UnexpandedImplMacro
+            | ResolutionGapKind::UnsupportedExpressionType
+            | ResolutionGapKind::FileProgramEvidence
+            | ResolutionGapKind::CompilationImportsUnenumerated => false,
+        },
+        ResolutionGapOrigin::QualifiedReference
+        | ResolutionGapOrigin::UnsupportedActivation(HoistingClass::SourceOrder)
+        | ResolutionGapOrigin::UnsupportedActivation(HoistingClass::ScopeWide)
+        | ResolutionGapOrigin::UnsupportedActivation(HoistingClass::DeclaredHead)
+        | ResolutionGapOrigin::MissingBinder
+        | ResolutionGapOrigin::ExternalPreludeBoundary => false,
     }
 }
 
@@ -1054,5 +1345,26 @@ mod tests {
             assert!(!axis.description().is_empty());
             assert_eq!(axis.signature(), axis.label());
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn certified_gap_origins_are_exact() {
+    assert_eq!(
+        CERTIFIED_GAP_ORIGINS,
+        &[
+            ResolutionGapOrigin::Extracted(ResolutionGapKind::UnsupportedLiteralReceiver),
+            ResolutionGapOrigin::Extracted(ResolutionGapKind::UnknownMacroMeaning),
+            ResolutionGapOrigin::Extracted(ResolutionGapKind::UnsuffixedIntegerLiteral),
+            ResolutionGapOrigin::Extracted(ResolutionGapKind::UnsuffixedFloatLiteral),
+        ]
+    );
+    for kind in ALL_RESOLUTION_GAP_ORIGIN_KINDS {
+        let origin = ResolutionGapOrigin::from_kind(*kind);
+        assert_eq!(
+            gap_origin_is_deterministic(&origin),
+            CERTIFIED_GAP_ORIGINS.contains(&origin)
+        );
     }
 }

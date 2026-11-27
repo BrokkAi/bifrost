@@ -168,6 +168,27 @@ impl LanguageAdapter for RustAdapter {
                 complete: true,
             });
         };
+        use brokk_bifrost_analysis::analyzer::store::declaration_placements::DeclarationPlacementOverlayLookup;
+
+        let placement_overlay = match analyzer.declaration_placement_overlay() {
+            DeclarationPlacementOverlayLookup::Clean => None,
+            DeclarationPlacementOverlayLookup::Delta(overlay) => Some(overlay),
+            DeclarationPlacementOverlayLookup::Unavailable => {
+                return Some(CrossFileChildren {
+                    children: Vec::new(),
+                    complete: false,
+                });
+            }
+        };
+        if let Some(overlay) = placement_overlay.as_deref()
+            && (overlay.invalidates_file(owner.source().rel_path())
+                || overlay.invalidates_topology(owner.rust_placement_crate()))
+        {
+            return Some(CrossFileChildren {
+                children: Vec::new(),
+                complete: false,
+            });
+        }
         // No complete selected derivation adds no members. An impl the selected
         // summaries cannot attribute to the owner (an endpoint left unresolved, or a
         // name form several declarations carry) may hide children: report it as
@@ -184,29 +205,78 @@ impl LanguageAdapter for RustAdapter {
                         owner,
                         limit,
                     )?;
-                    let children = found
-                        .rows
-                        .into_iter()
-                        .map(|row| {
-                            let unit =
-                                brokk_bifrost_analysis::analyzer::store::hydrate_mounted_candidate(
-                                    adapter,
-                                    analyzer.project().root(),
-                                    row.candidate,
-                                    row.rel_path,
-                                )?;
-                            if let Some(member_read) =
-                                analyzer.canonical_source_read(unit.source(), "rust")
-                            {
-                                member_read.record_read_key();
+                    for key in found.placement_reads {
+                        analyzer.record_read_key(key);
+                    }
+                    let mut complete = !found.incomplete
+                        && !placement_overlay.as_deref().is_some_and(|overlay| {
+                            overlay.has_route_additions_or_broad_changes()
+                        });
+                    let mut children = Vec::with_capacity(found.rows.len());
+                    for row in found.rows {
+                        let rel_path = row.candidate.rel_path.clone();
+                        if let Some(overlay) = placement_overlay.as_deref()
+                            && (overlay.invalidates_file(std::path::Path::new(&rel_path))
+                                || overlay.invalidates_topology(Some(row.impl_crate_key)))
+                        {
+                            complete = false;
+                            continue;
+                        }
+                        let physical =
+                            brokk_bifrost_analysis::analyzer::store::hydrate_mounted_candidate(
+                                adapter,
+                                analyzer.project().root(),
+                                row.candidate.candidate,
+                                row.candidate.rel_path,
+                            )?;
+                        if let Some(member_read) =
+                            analyzer.canonical_source_read(physical.source(), "rust")
+                        {
+                            member_read.record_read_key();
+                        }
+                        let Some(Some(placements)) = found.placements_by_path.get(&rel_path) else {
+                            complete = false;
+                            continue;
+                        };
+                        let projected = brokk_bifrost_analysis::analyzer::store::rust_crates::declaration_placements::place_declaration(
+                            adapter,
+                            physical,
+                            placements,
+                        );
+                        let matched: Vec<_> = if projected.len() == 1
+                            && projected[0].rust_placement_crate().is_none()
+                        {
+                            projected
+                        } else {
+                            projected
+                                .into_iter()
+                                .filter(|unit| {
+                                    unit.rust_placement_crate() == Some(row.impl_crate_key)
+                                        && match (
+                                            row.impl_owner_module_path.as_deref(),
+                                            unit.rust_placement_container(),
+                                        ) {
+                                            (Some(owner_mod), Some(container)) => {
+                                                owner_mod == container
+                                                    || owner_mod
+                                                        .strip_prefix(container)
+                                                        .is_some_and(|rest| rest.starts_with("::"))
+                                            }
+                                            _ => true,
+                                        }
+                                })
+                                .collect()
+                        };
+                        if let Ok([unit]) = <[_; 1]>::try_from(matched) {
+                            let entry = (unit, row.candidate.primary_range);
+                            if !children.contains(&entry) {
+                                children.push(entry);
                             }
-                            Ok((unit, row.primary_range))
-                        })
-                        .collect::<Result<Vec<_>, brokk_bifrost_analysis::analyzer::store::StoreError>>()?;
-                    Ok(CrossFileChildren {
-                        children,
-                        complete: !found.incomplete,
-                    })
+                        } else {
+                            complete = false;
+                        }
+                    }
+                    Ok(CrossFileChildren { children, complete })
                 },
             )
             // A failed read keeps the previous behavior: no cross-file children.

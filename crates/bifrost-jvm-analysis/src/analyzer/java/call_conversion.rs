@@ -277,7 +277,8 @@ pub(super) fn modeled_result_formal_identity(
     {
         return unknown();
     }
-    let Some(overlay) = analyzer.semantic_model_overlay_read().published() else {
+    let model_read = crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer);
+    let Some(overlay) = model_read.as_ref() else {
         return unknown();
     };
     let selected_callable = overlay.callable_for_target(SemanticModelCallableKey::new(
@@ -294,7 +295,7 @@ pub(super) fn modeled_result_formal_identity(
     }) = resolve_type_node(
         java,
         scope.token(),
-        Some(overlay.clone()),
+        model_read.clone(),
         &source_file,
         type_node,
         source.source(),
@@ -302,7 +303,7 @@ pub(super) fn modeled_result_formal_identity(
     else {
         return unknown();
     };
-    let Some(owner_declaration) = origin_identity.model_declaration(&overlay) else {
+    let Some(owner_declaration) = origin_identity.model_declaration(overlay) else {
         return unknown();
     };
     if !origin_identity.declaration_is_class()
@@ -370,7 +371,7 @@ pub(super) fn modeled_result_formal_identity(
     })) = resolve_formal_type(
         java,
         scope.token(),
-        Some(overlay.clone()),
+        model_read.clone(),
         &formal_file,
         formal,
         formal_source.source(),
@@ -381,7 +382,7 @@ pub(super) fn modeled_result_formal_identity(
     Ok(
         if !request.stop_observed()
             && formal_identity.declaration_is_class()
-            && formal_identity.model_declaration(&overlay).is_some()
+            && formal_identity.model_declaration(overlay).is_some()
             && origin_identity == formal_identity
         {
             Conversion::Identity
@@ -465,7 +466,7 @@ pub(crate) fn prove_argument(
         resolve_analyzer::<JavaAnalyzer>(analyzer).ok_or(ConversionUnknown::UnsupportedLanguage)?;
     let scope = AnalyzerQueryScope::new(java);
     let token = scope.token();
-    let packs = analyzer.semantic_model_overlay_read().published();
+    let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer);
 
     let target = if sources.fixed_array_invocation.is_some() && formal.kind() == "spread_parameter"
     {
@@ -525,49 +526,7 @@ pub(crate) fn prove_argument(
     classify_java_conversion_with_hierarchy(java, packs.as_deref(), source_type, target)
 }
 
-/// Resolver-backed conversion for one exact local binding write.
-/// This is assignment typing, not proof of allocation, non-nullness or dispatch.
-#[derive(Debug, Clone)]
-pub struct JavaLocalAssignmentEvidence {
-    pub assignment: brokk_bifrost_core::analyzer::model::Range,
-    pub target_binding: brokk_bifrost_core::analyzer::model::Range,
-    pub source_range: brokk_bifrost_core::analyzer::model::Range,
-    pub source_digest: StableDigest,
-    pub conversion: ArgumentTypeConversion,
-}
-
-impl JavaLocalAssignmentEvidence {
-    pub fn preserves_reference_identity(&self) -> bool {
-        matches!(
-            self.conversion.kind,
-            ConversionKind::JavaIdentity | ConversionKind::JavaReferenceWidening
-        ) && matches!(
-            self.conversion.source,
-            ResolvedConversionType::Declaration(_) | ResolvedConversionType::External { .. }
-        ) && matches!(
-            self.conversion.target,
-            ResolvedConversionType::Declaration(_) | ResolvedConversionType::External { .. }
-        )
-    }
-
-    pub fn source_reference_type_id(&self) -> Option<String> {
-        assignment_reference_type_id(&self.conversion.source)
-    }
-
-    pub fn target_reference_type_id(&self) -> Option<String> {
-        assignment_reference_type_id(&self.conversion.target)
-    }
-}
-
-fn assignment_reference_type_id(resolved: &ResolvedConversionType) -> Option<String> {
-    match resolved {
-        ResolvedConversionType::Declaration(declaration) => {
-            Some(declaration.declaration_id().as_str().to_owned())
-        }
-        ResolvedConversionType::External { identity } => Some(identity.digest().to_string()),
-        _ => None,
-    }
-}
+pub use brokk_bifrost_analysis::analyzer::usages::call_conversion::JavaLocalAssignmentEvidence;
 
 /// One query-owned parser snapshot used to prove local assignment conversions.
 /// The caller binds this source to its immutable semantic artifact and charges
@@ -578,6 +537,18 @@ pub struct JavaLocalAssignmentConversionProver<'a> {
     source: String,
     tree: tree_sitter::Tree,
     source_digest: StableDigest,
+}
+
+impl brokk_bifrost_analysis::analyzer::usages::call_conversion::LocalAssignmentConversionProver
+    for JavaLocalAssignmentConversionProver<'_>
+{
+    fn prove(
+        &self,
+        assignment: brokk_bifrost_core::analyzer::model::Range,
+        target_binding: brokk_bifrost_core::analyzer::model::Range,
+    ) -> Result<JavaLocalAssignmentEvidence, ConversionUnknown> {
+        JavaLocalAssignmentConversionProver::prove(self, assignment, target_binding)
+    }
 }
 
 impl<'a> JavaLocalAssignmentConversionProver<'a> {
@@ -764,7 +735,7 @@ impl<'a> JavaLocalAssignmentConversionProver<'a> {
         }
         let scope = AnalyzerQueryScope::new(java);
         let token = scope.token();
-        let packs = self.analyzer.semantic_model_overlay_read().published();
+        let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(self.analyzer);
         let type_node =
             declared_type_node(declaration).ok_or(ConversionUnknown::UnresolvedTargetType)?;
         if declaration_declares_array(declaration, type_node) {
@@ -837,16 +808,12 @@ impl<'a> JavaLocalAssignmentConversionProver<'a> {
 fn resolve_source_invocation_type(
     java: &JavaAnalyzer,
     token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
-    packs: Option<
-        std::sync::Arc<
-            brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
-        >,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     file: &ProjectFile,
     expression: Node<'_>,
     source: &str,
 ) -> Option<Result<JavaConversionType, ConversionUnknown>> {
-    let _model_scope = AnalyzerQueryScope::with_semantic_model_overlay(java, packs.clone());
+    let _model_scope = AnalyzerQueryScope::with_semantic_model_overlay(java, packs.packs().clone());
     let definitions = AnalyzerDefinitionLookup::new(java, Language::Java);
     let cancellation = java.active_query_cancellation();
     let session = JavaResolutionSession::bounded(
@@ -957,7 +924,7 @@ pub(crate) fn primitive_actual_type(
     let resolved = resolve_actual_type(
         java,
         scope.token(),
-        analyzer.semantic_model_overlay_read().published(),
+        crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
         file,
         actual,
         source,
@@ -1146,7 +1113,7 @@ impl CallArgumentConversionProver for JavaCallArgumentConversionProver {
                         .unwrap_or(TypeRef::Unknown)
                     })
                     .collect::<Vec<_>>();
-                let packs = analyzer.semantic_model_overlay_read().published();
+                let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer);
                 let selected = java.selected_jdk_home_for_file(file).ok().and_then(|home| {
                     analyzer
                         .active_semantic_model_snapshot()?
@@ -1206,7 +1173,7 @@ impl CallArgumentConversionProver for JavaCallArgumentConversionProver {
         };
         let scope = AnalyzerQueryScope::new(java);
         let token = scope.token();
-        let packs = analyzer.semantic_model_overlay_read().published();
+        let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer);
         let mut differs = false;
         for (specific_formal, other_formal) in specific.parameters.iter().zip(&other.parameters) {
             if specific_formal.r#type == other_formal.r#type {
@@ -1270,7 +1237,7 @@ fn java_model_argument_applicability(
     }
     let scope = AnalyzerQueryScope::new(java);
     let token = scope.token();
-    let packs = analyzer.semantic_model_overlay_read().published();
+    let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer);
     let source_type = match actual_type(java, token, packs.clone(), file, actual, source) {
         Ok(source_type) => source_type,
         Err(reason) => return ModelArgumentApplicability::Unknown(reason),
@@ -1303,11 +1270,7 @@ fn java_model_argument_applicability(
 type JavaActualTyping = fn(
     &JavaAnalyzer,
     brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
-    Option<
-        std::sync::Arc<
-            brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
-        >,
-    >,
+    crate::analyzer::jvm::external::ConsumedJvmModels,
     &ProjectFile,
     Node<'_>,
     &str,
@@ -1323,11 +1286,7 @@ type JavaActualTyping = fn(
 fn resolve_selection_actual_type(
     java: &JavaAnalyzer,
     token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
-    packs: Option<
-        std::sync::Arc<
-            brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
-        >,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     file: &ProjectFile,
     actual: Node<'_>,
     source: &str,
@@ -1353,11 +1312,7 @@ fn resolve_selection_actual_type(
 fn resolve_formal_type(
     java: &JavaAnalyzer,
     token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
-    packs: Option<
-        std::sync::Arc<
-            brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
-        >,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     file: &ProjectFile,
     formal: Node<'_>,
     source: &str,
@@ -1392,8 +1347,8 @@ pub(crate) fn legacy_static_argument_type(
         return Some(intrinsic);
     }
     let java = resolve_analyzer::<JavaAnalyzer>(analyzer)?;
-    let packs = analyzer.semantic_model_overlay_read().published();
-    let scope = AnalyzerQueryScope::with_semantic_model_overlay(java, packs.clone());
+    let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer);
+    let scope = AnalyzerQueryScope::with_semantic_model_overlay(java, packs.packs().clone());
     let ty = resolve_actual_type(java, scope.token(), packs, file, actual, source).ok()?;
     java_conversion_type_ref(ty)
 }
@@ -1466,11 +1421,7 @@ fn primitive_type_ref(primitive: brokk_bifrost_jvm::java::primitives::JavaPrimit
 fn resolve_actual_type(
     java: &JavaAnalyzer,
     token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
-    packs: Option<
-        std::sync::Arc<
-            brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
-        >,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     file: &ProjectFile,
     actual: Node<'_>,
     source: &str,
@@ -1496,11 +1447,7 @@ fn resolve_actual_type_bounded(
     >,
     java: &JavaAnalyzer,
     token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
-    packs: Option<
-        std::sync::Arc<
-            brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
-        >,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     file: &ProjectFile,
     actual: Node<'_>,
     source: &str,
@@ -1549,7 +1496,8 @@ fn resolve_actual_type_bounded(
             }
             // The caller may be a multi-language analyzer whose query owns
             // the activated overlay. Freeze it on the Java delegate too.
-            let _model_scope = AnalyzerQueryScope::with_semantic_model_overlay(java, packs.clone());
+            let _model_scope =
+                AnalyzerQueryScope::with_semantic_model_overlay(java, packs.packs().clone());
             let definitions = AnalyzerDefinitionLookup::new(java, Language::Java);
             let cancellation = java.active_query_cancellation();
             let session = JavaResolutionSession::bounded(
@@ -1592,7 +1540,8 @@ fn resolve_actual_type_bounded(
         // `java.util.Locale.US`, has the field's declared type (#12136). A
         // field access the external surface does not type stays unsupported.
         "field_access" => {
-            let _model_scope = AnalyzerQueryScope::with_semantic_model_overlay(java, packs.clone());
+            let _model_scope =
+                AnalyzerQueryScope::with_semantic_model_overlay(java, packs.packs().clone());
             let definitions = AnalyzerDefinitionLookup::new(java, Language::Java);
             let cancellation = java.active_query_cancellation();
             let session = JavaResolutionSession::bounded(
@@ -1648,9 +1597,11 @@ fn resolve_actual_type_bounded(
                 JavaSourceCreation::NotSource => {}
             }
             let overlay = packs
+                .packs()
                 .clone()
                 .ok_or(ConversionUnknown::UnresolvedSourceType)?;
-            let _model_scope = AnalyzerQueryScope::with_semantic_model_overlay(java, packs.clone());
+            let _model_scope =
+                AnalyzerQueryScope::with_semantic_model_overlay(java, packs.packs().clone());
             let definitions = AnalyzerDefinitionLookup::new(java, Language::Java);
             let cancellation = java.active_query_cancellation();
             let session = JavaResolutionSession::bounded(
@@ -1799,11 +1750,7 @@ pub(crate) fn java_source_creation(
     >,
     java: &JavaAnalyzer,
     token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
-    packs: Option<
-        std::sync::Arc<
-            brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
-        >,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     file: &ProjectFile,
     creation: Node<'_>,
     source: &str,
@@ -1828,7 +1775,7 @@ pub(crate) fn java_source_creation(
         .named_children(&mut cursor)
         .filter(|argument| !argument.is_extra())
         .collect::<Vec<_>>();
-    let _model_scope = AnalyzerQueryScope::with_semantic_model_overlay(java, packs.clone());
+    let _model_scope = AnalyzerQueryScope::with_semantic_model_overlay(java, packs.packs().clone());
     let definitions = AnalyzerDefinitionLookup::new(java, Language::Java);
     let cancellation = java.active_query_cancellation();
     let session = JavaResolutionSession::bounded(
@@ -2055,11 +2002,7 @@ pub(crate) fn java_source_creation(
 fn implicit_java_lang_formal_conversion(
     java: &JavaAnalyzer,
     token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
-    packs: Option<
-        std::sync::Arc<
-            brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
-        >,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     file: &ProjectFile,
     formal: Node<'_>,
     source: &str,
@@ -2164,8 +2107,8 @@ pub(crate) fn java_source_creation_refused(
     source: &str,
     creation: Node<'_>,
 ) -> bool {
-    let packs = java.semantic_model_overlay_read().published();
-    let scope = AnalyzerQueryScope::with_semantic_model_overlay(java, packs.clone());
+    let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(java);
+    let scope = AnalyzerQueryScope::with_semantic_model_overlay(java, packs.packs().clone());
     matches!(
         java_source_creation(
             None,
@@ -2188,11 +2131,7 @@ fn resolve_java_binary_expression(
     >,
     java: &JavaAnalyzer,
     token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
-    packs: Option<
-        std::sync::Arc<
-            brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
-        >,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     file: &ProjectFile,
     expression: Node<'_>,
     source: &str,
@@ -2243,11 +2182,7 @@ fn resolve_java_expression_operand_bounded(
     >,
     java: &JavaAnalyzer,
     token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
-    packs: Option<
-        std::sync::Arc<
-            brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
-        >,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     file: &ProjectFile,
     expression: Node<'_>,
     source: &str,
@@ -2293,11 +2228,7 @@ fn resolve_java_array_creation_expression(
     >,
     java: &JavaAnalyzer,
     token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
-    packs: Option<
-        std::sync::Arc<
-            brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
-        >,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     file: &ProjectFile,
     expression: Node<'_>,
     source: &str,
@@ -2421,11 +2352,7 @@ fn prove_java_array_dimension_expression(
     >,
     java: &JavaAnalyzer,
     token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
-    packs: Option<
-        std::sync::Arc<
-            brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
-        >,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     file: &ProjectFile,
     expression: Node<'_>,
     source: &str,
@@ -2448,11 +2375,7 @@ fn resolve_lexical_actual_type(
     >,
     java: &JavaAnalyzer,
     token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
-    packs: Option<
-        std::sync::Arc<
-            brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
-        >,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     file: &ProjectFile,
     actual: Node<'_>,
     source: &str,
@@ -2578,11 +2501,7 @@ fn array_java_type(element: ResolvedConversionType, dimensions: usize) -> JavaCo
 fn resolve_type_node(
     java: &JavaAnalyzer,
     token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
-    packs: Option<
-        std::sync::Arc<
-            brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
-        >,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     file: &ProjectFile,
     type_node: Node<'_>,
     source: &str,
@@ -2649,11 +2568,7 @@ fn resolve_type_node(
 fn resolve_named_type_fallback(
     java: &JavaAnalyzer,
     token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
-    packs: Option<
-        std::sync::Arc<
-            brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
-        >,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     file: &ProjectFile,
     name: &JavaTypeName,
     site: Option<&UseSite<'_>>,
@@ -2679,11 +2594,7 @@ fn resolve_named_type_fallback(
 
 fn resolve_external_spelling(
     java: &JavaAnalyzer,
-    packs: Option<
-        std::sync::Arc<
-            brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
-        >,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     file: &ProjectFile,
     spelling: &str,
     unknown: ConversionUnknown,
@@ -2709,11 +2620,7 @@ fn resolve_external_spelling(
 fn resolve_model_type_ref(
     java: &JavaAnalyzer,
     token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
-    packs: Option<
-        std::sync::Arc<
-            brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
-        >,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     file: &ProjectFile,
     type_ref: &TypeRef,
     invocation: Option<(Node<'_>, &str)>,
@@ -2762,11 +2669,7 @@ fn resolve_model_type_ref(
 
 fn resolve_model_named_type(
     java: &JavaAnalyzer,
-    packs: Option<
-        std::sync::Arc<
-            brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
-        >,
-    >,
+    packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     name: &str,
     arguments: &[TypeRef],
     witness: Option<&crate::analyzer::jvm::external::UnshadowedJdkOwner>,
@@ -3384,7 +3287,7 @@ fn native_argument_applicability(
     ) else {
         return ModelArgumentApplicability::Unknown(ConversionUnknown::UnresolvedSourceType);
     };
-    let packs = analyzer.semantic_model_overlay_read().published();
+    let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer);
     let formal_type = normalize_jvm_model_type_ref(packs.as_deref(), formal_type);
     let selected = java.selected_jdk_home_for_file(file).ok().and_then(|home| {
         analyzer
@@ -3567,6 +3470,7 @@ mod tests {
             )
             .unwrap();
         let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),

@@ -277,6 +277,7 @@ pub(super) fn repair_owners_tx(
          LEFT JOIN analysis_epochs AS epoch ON epoch.lang = blob.lang
          WHERE blob.blob_oid = ?1 AND blob.lang = ?2 AND blob.generation = ?3 AND blob.parse_variant = ?4
            AND roots.lang = blob.lang AND roots.generation = blob.generation
+           AND revision.retiring <> 2
            AND COALESCE(epoch.generation, 0) = blob.generation",
     )?;
     let rows = statement.query_map(
@@ -355,18 +356,26 @@ pub(super) fn validate_owner_conn(
             },
         )));
     }
-    let extant: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM workspace_revisions
-         WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3 AND revision = ?4)",
-        params![
-            owner.workspace_id.as_str(),
-            owner.lang,
-            owner.generation.0,
+    let retiring: Option<i64> = tx
+        .query_row(
+            "SELECT retiring FROM workspace_revisions
+         WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3 AND revision = ?4",
+            params![
+                owner.workspace_id.as_str(),
+                owner.lang,
+                owner.generation.0,
+                owner.revision
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if retiring == Some(2) {
+        return Err(super::StoreError::revision_retired(format!(
+            "workspace revision {} was retired before content admission",
             owner.revision
-        ],
-        |row| row.get(0),
-    )?;
-    if !extant {
+        )));
+    }
+    if retiring.is_none() {
         return Ok(Some(ResolutionContentPublicationOutcome::Stale(
             SelectedResolutionStale::WorkspaceRevision {
                 storage_language: owner.lang.clone(),
@@ -429,13 +438,62 @@ fn publication_receipt_tx(
     }))
 }
 
+fn current_content_head(
+    conn: &rusqlite::Connection,
+    owner: &WorkspaceSnapshotId,
+) -> Result<Option<WorkspaceSnapshotId>> {
+    let revision = conn
+        .prepare_cached(
+            "SELECT revision FROM workspace_heads
+         WHERE workspace_id=?1 AND lang=?2 AND generation=?3",
+        )?
+        .query_row(
+            params![owner.workspace_id.as_str(), owner.lang, owner.generation.0],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(revision.map(|revision| WorkspaceSnapshotId {
+        revision,
+        ..owner.clone()
+    }))
+}
+
+fn rust_head_needs_summaries(
+    conn: &rusqlite::Connection,
+    head: &WorkspaceSnapshotId,
+) -> Result<bool> {
+    // Coverage is checked after content publication, including a cache hit:
+    // an earlier attempt can commit the withdrawal and miss its refresh.
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(
+         SELECT 1 FROM rust_crate_versions AS crate
+         WHERE crate.workspace_id=?1 AND crate.lang='rust' AND crate.generation=?2
+           AND crate.valid_from<=?3 AND (crate.valid_until IS NULL OR ?3<crate.valid_until)
+           AND NOT EXISTS (
+             SELECT 1 FROM resolution_unit_summary_versions AS v
+             WHERE v.workspace_id=crate.workspace_id AND v.lang='rust'
+               AND v.generation=crate.generation AND v.unit_key=crate.crate_key
+               AND v.profile_digest=zeroblob(32)
+               AND v.valid_from<=?3 AND (v.valid_until IS NULL OR ?3<v.valid_until)))",
+        )?
+        .query_row(
+            params![head.workspace_id.as_str(), head.generation.0, head.revision],
+            |row| row.get(0),
+        )?)
+}
+
 pub(super) fn publish_selected_parsed_content_conn(
     conn: &mut rusqlite::Connection,
     owner: WorkspaceSnapshotId,
     path: String,
     prepared: PreparedParsedBlob,
     cancellation: CancellationToken,
-) -> Result<ResolutionContentPublicationOutcome> {
+) -> Result<(
+    ResolutionContentPublicationOutcome,
+    Option<WorkspaceSnapshotId>,
+)> {
+    let mut refresh_head = None;
     let result = super::resolution::with_resolution_progress_handler(conn, &cancellation, |conn| {
         if cancellation.is_cancelled() {
             return Ok(ResolutionContentPublicationOutcome::Cancelled);
@@ -461,6 +519,11 @@ pub(super) fn publish_selected_parsed_content_conn(
                 },
             ));
         }
+        let rust_head = if owner.lang == "rust" {
+            current_content_head(&tx, &owner)?
+        } else {
+            None
+        };
         let write =
             super::source_publication::publish_selected_source_tx(&tx, &prepared, &cancellation);
         if cancellation.is_cancelled() {
@@ -488,6 +551,11 @@ pub(super) fn publish_selected_parsed_content_conn(
             tx.rollback()?;
             return Ok(ResolutionContentPublicationOutcome::Cancelled);
         }
+        if let Some(head) = rust_head
+            && (head == owner || rust_head_needs_summaries(&tx, &head)?)
+        {
+            refresh_head = Some(head);
+        }
         tx.commit()?;
         if cancellation.is_cancelled() {
             return Ok(ResolutionContentPublicationOutcome::Cancelled);
@@ -498,13 +566,18 @@ pub(super) fn publish_selected_parsed_content_conn(
     });
     match result {
         Err(error) if error.is_sqlite_interrupted() && cancellation.is_cancelled() => {
-            Ok(ResolutionContentPublicationOutcome::Cancelled)
+            Ok((ResolutionContentPublicationOutcome::Cancelled, None))
         }
-        result => result,
+        result => result.map(|outcome| (outcome, refresh_head)),
     }
 }
 
 impl AnalyzerStore {
+    fn parsed_content_owner_is_head(&self, owner: &WorkspaceSnapshotId) -> Result<bool> {
+        let conn = self.checkout_read_conn()?;
+        Ok(current_content_head(&conn, owner)?.as_ref() == Some(owner))
+    }
+
     #[doc(hidden)]
     pub fn publish_selected_parsed_content(
         &self,
@@ -513,22 +586,32 @@ impl AnalyzerStore {
         prepared: PreparedParsedBlob,
         cancellation: &CancellationToken,
     ) -> Result<ResolutionContentPublicationOutcome> {
-        let reconcile_owner = owner.clone();
+        // All revisions of this projection share the incarnation, including
+        // a newer head affected by publication for a historical owner.
+        let incarnation =
+            (owner.lang == "rust").then(|| self.capture_workspace_projection_incarnation(owner));
         let owner = owner.clone();
         let path = persisted_relative_path.to_owned();
         let cancellation = cancellation.clone();
-        let outcome = self.conn.execute(move |conn| {
+        let (outcome, refresh_head) = self.conn.execute(move |conn| {
             publish_selected_parsed_content_conn(conn, owner, path, prepared, cancellation)
         })?;
-        // A replacement withdraws Rust summary versions that used its old
-        // source or resolution products. Derive those units
-        // again now that the transaction has committed: a reconcile opens its
-        // own writer transactions, so it cannot run inside the closure above.
-        // A Ready publication may have replaced products or reused them.
-        if let ResolutionContentPublicationOutcome::Ready(_) = &outcome
-            && reconcile_owner.lang == "rust"
+        // Keep the original content owner. Refresh summaries and routes for
+        // the affected head only, after the content transaction commits.
+        if matches!(&outcome, ResolutionContentPublicationOutcome::Ready(_))
+            && let Some(head) = refresh_head
+            && self.parsed_content_owner_is_head(&head)?
         {
-            self.reconcile_rust_crates_unless_current(&reconcile_owner)?;
+            let refresh = incarnation
+                .expect("a parsed content refresh head is Rust")
+                .and_then(|incarnation| {
+                    self.reconcile_rust_crates_unless_current_with_probe(&head, incarnation, None)
+                });
+            if let Err(error) = refresh
+                && (!error.is_stale_generation() || self.parsed_content_owner_is_head(&head)?)
+            {
+                return Err(error);
+            }
         }
         Ok(outcome)
     }
@@ -1326,19 +1409,28 @@ pub(super) fn publish_resolution_capsule_on(
             }
         }
     }
-    let Some(previous_owners) = repair_owners_tx(
-        &tx,
-        &super::BlobKey::unvaried(oid, &owner.lang),
-        owner.generation,
-        cancellation,
-    )?
+    let blob_key = super::BlobKey::unvaried(oid, &owner.lang);
+    let Some(previous_owners) = repair_owners_tx(&tx, &blob_key, owner.generation, cancellation)?
     else {
         return Ok(ResolutionContentPublicationOutcome::Cancelled);
     };
-    super::csharp_compilation::extent::before_blob_delete(
+    // A query can retire the references of this exact key only up to one
+    // standard payload statement's worth of rows. Larger work waits for GC.
+    let replacement_id = super::prepare_stale_blob_replacement(
         &tx,
-        &super::BlobKey::unvaried(oid, &owner.lang),
+        &blob_key,
+        owner.generation,
+        brokk_bifrost_core::cache_gc::QUERY_STALE_REFERRER_ROWS,
     )?;
+    if owner.lang == "rust" {
+        super::unit_summaries::withdraw_versions_of_replaced_blob(
+            &tx,
+            &oid_text,
+            &owner.lang,
+            super::ParseVariant::Empty,
+        )?;
+    }
+    super::csharp_compilation::extent::before_blob_delete(&tx, &blob_key)?;
     {
         let _cascade = super::sealed_families::CascadeDelete::new(&tx);
         let removed = tx
@@ -1364,8 +1456,8 @@ pub(super) fn publish_resolution_capsule_on(
         }
     }
     tx.execute(
-        "INSERT INTO blobs(blob_oid,lang,generation) VALUES(?1,?2,?3)",
-        params![oid_text, owner.lang, owner.generation.0],
+        "INSERT INTO blobs(blob_oid,lang,generation,id) VALUES(?1,?2,?3,?4)",
+        params![oid_text, owner.lang, owner.generation.0, replacement_id],
     )?;
     let blob_id = tx.last_insert_rowid();
     if !insert_capsule_presentation_tx(&tx, blob_id, &prepared, cancellation)?

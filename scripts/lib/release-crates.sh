@@ -24,6 +24,7 @@ RELEASE_CRATES=(
   brokk-bifrost-ruby
   brokk-bifrost-rust
   brokk-bifrost-semantic
+  brokk-bifrost-store-api
   brokk-bifrost-store
   brokk-bifrost-analysis
   brokk-bifrost-go-analysis

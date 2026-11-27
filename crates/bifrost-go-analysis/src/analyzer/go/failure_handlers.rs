@@ -1420,8 +1420,12 @@ fn predeclared_builtin_status(
         None => return BuiltinProof::Open,
     }
     let scope = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(analyzer);
-    let (imports, dot_imports) = go.definition_import_namespaces(scope.token(), file);
-    if !dot_imports.is_empty() || imports.contains_key(expected) {
+    let namespaces = go.definition_import_namespaces(scope.token(), file);
+    if !namespaces.unavailable_targets.is_empty() {
+        reuse.join_in(execution_dependent(analyzer));
+        return BuiltinProof::Open;
+    }
+    if !namespaces.dot_imports.is_empty() || namespaces.aliases.contains_key(expected) {
         return BuiltinProof::Shadowed;
     }
     match go.predeclared_builtin_shadow_status_limited(

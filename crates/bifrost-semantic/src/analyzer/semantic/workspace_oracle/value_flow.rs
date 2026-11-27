@@ -34,6 +34,7 @@ pub struct InertDropGlueMemo {
 
 pub type InertDropProof = (
     bool,
+    usize,
     std::sync::Arc<[crate::analyzer::semantic::read_ledger::ReadKey]>,
     brokk_bifrost_core::analyzer::memo_attribution::ReadChannels,
 );
@@ -5153,6 +5154,7 @@ fn materialize_flow_snapshot(
     collection_cells: Vec<crate::analyzer::semantic::CollectionCellBinding>,
     execution_dependent: bool,
     payload_projection: crate::analyzer::semantic::SelectedPayloadProjection,
+    pattern_delta: crate::analyzer::semantic::SelectedPatternRelationDelta,
 ) -> Result<ValueFlowSnapshot, SemanticProviderError> {
     let records = drafts
         .iter()
@@ -5205,7 +5207,7 @@ fn materialize_flow_snapshot(
             Ok(relation)
         })
         .collect::<Result<Vec<_>, SemanticProviderError>>()?;
-    ValueFlowSnapshot::with_selected_payload_projection(
+    ValueFlowSnapshot::with_selected_projections(
         procedure.clone(),
         context.clone(),
         relations,
@@ -5216,6 +5218,7 @@ fn materialize_flow_snapshot(
         collection_cells,
         execution_dependent,
         payload_projection,
+        pattern_delta,
     )
     .map(|snapshot| snapshot.with_unproven_go_builtin_assumptions(unproven_go_builtin_assumptions))
     .map_err(|error| internal_contract("invalid value-flow snapshot", error))
@@ -5652,6 +5655,22 @@ pub trait RelationProjectionHost {
         })
     }
 
+    /// Opt-in admitted-pattern relation delta (`whole_value.field[k] -> binder`)
+    /// paired with atomic `Values`-gap discharge. Plain and file-local hosts abstain.
+    fn selected_pattern_relation_delta(
+        &self,
+        _procedure: &ProcedureHandle,
+        _request: &mut SemanticRequest<'_>,
+    ) -> Result<
+        SemanticOutcome<crate::analyzer::semantic::SelectedPatternRelationDelta>,
+        SemanticProviderError,
+    > {
+        Ok(SemanticOutcome::Complete {
+            value: Default::default(),
+            work: Default::default(),
+        })
+    }
+
     /// Select receiver semantics from the exact member declaration bound by
     /// dispatch. Parse-time hosts abstain without inventing a method kind.
     fn member_receiver_flow(
@@ -5958,12 +5977,14 @@ pub fn logical_gap_is_discharged(
 /// projection and the workspace openness query both call it, so both answer
 /// from one set of predicates.
 #[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
 pub fn sweep_procedure_gaps(
     host: &dyn RelationProjectionHost,
     procedure: &ProcedureHandle,
     context: &OracleCallContext,
     limits: OracleLimits,
     runtime_reads: Option<&RuntimeKeyedReadResult>,
+    pattern_delta: &crate::analyzer::semantic::SelectedPatternRelationDelta,
     staged: &mut WorkStager,
     request: &mut SemanticRequest<'_>,
 ) -> Result<GapSweep, SemanticProviderError> {
@@ -5974,6 +5995,10 @@ pub fn sweep_procedure_gaps(
     let mut gap_quality = None;
     let mut discharged_gaps = Vec::new();
     let mut interrupted = None;
+    if !pattern_delta.limitations.is_empty() {
+        open = true;
+        gap_quality = Some(GapOutcomeQuality::Unknown);
+    }
     let unproven_go_builtin_assumptions = match unproven_go_builtin_assumptions(
         host,
         procedure,
@@ -6116,6 +6141,7 @@ pub fn sweep_procedure_gaps(
                         !matches!(gap.subject, SemanticGapSubject::CleanupOwners(_))
                             && reads.discharges(crate::analyzer::semantic::GapKey::Gap(gap.id))
                     })
+                    && !pattern_delta.discharges_gap(gap.id)
                     && !declared_proven_target_discharges_gap(procedure.semantics(), gap)
                     && !constructor_call_gap_is_discharged(procedure.semantics(), gap)
                     && !canonical_index_identity_discharged
@@ -6288,8 +6314,36 @@ pub fn project_procedure_relations(
         .unwrap_or_default();
     let payload_open = !payload_projection.limitations.is_empty()
         || !matches!(payload_outcome, SemanticOutcome::Complete { .. });
-    let runtime_outcome =
-        host.runtime_refinements(procedure, &mut staged.request(request.cancellation))?;
+    let pattern_outcome = if interrupted.is_none() {
+        host.selected_pattern_relation_delta(procedure, &mut staged.request(request.cancellation))?
+    } else {
+        SemanticOutcome::Complete {
+            value: Default::default(),
+            work: SemanticWork::default(),
+        }
+    };
+    staged.work = staged.work.conservative_add(pattern_outcome.work());
+    match &pattern_outcome {
+        SemanticOutcome::Cancelled { .. } => interrupted = Some(Interruption::Cancelled),
+        SemanticOutcome::ExceededBudget { exceeded, .. } => {
+            interrupted = Some(Interruption::Budget(*exceeded))
+        }
+        _ => {}
+    }
+    let pattern_delta = pattern_outcome
+        .available_value()
+        .cloned()
+        .unwrap_or_default();
+    let pattern_open = !pattern_delta.limitations.is_empty()
+        || !matches!(pattern_outcome, SemanticOutcome::Complete { .. });
+    let runtime_outcome = if interrupted.is_none() {
+        host.runtime_refinements(procedure, &mut staged.request(request.cancellation))?
+    } else {
+        SemanticOutcome::Complete {
+            value: Default::default(),
+            work: SemanticWork::default(),
+        }
+    };
     staged.work = staged.work.conservative_add(runtime_outcome.work());
     match &runtime_outcome {
         SemanticOutcome::Cancelled { .. } => interrupted = Some(Interruption::Cancelled),
@@ -6298,9 +6352,10 @@ pub fn project_procedure_relations(
         }
         _ => {}
     }
-    let mut execution_dependent = !matches!(runtime_outcome, SemanticOutcome::Complete { .. });
+    let mut execution_dependent = !matches!(runtime_outcome, SemanticOutcome::Complete { .. })
+        || !matches!(pattern_outcome, SemanticOutcome::Complete { .. });
     let runtime_reads = runtime_outcome.available_value();
-    let mut open = value_flow_capabilities_are_open(procedure) || payload_open;
+    let mut open = value_flow_capabilities_are_open(procedure) || payload_open || pattern_open;
     let mut gap_quality = None;
     // Shared by the canonical-index base certificate and store strong
     // updates. Derive it lazily only when one of those questions exists.
@@ -6328,6 +6383,7 @@ pub fn project_procedure_relations(
             context,
             limits,
             runtime_reads,
+            &pattern_delta,
             &mut staged,
             request,
         )?;
@@ -6491,6 +6547,41 @@ pub fn project_procedure_relations(
                             truncated = true;
                             break 'points;
                         }
+                    }
+                    continue;
+                }
+                if let Some(entry) = pattern_delta.entry_at(point.id, event_ordinal) {
+                    let evidence = evidence_handle(procedure, event.evidence)?;
+                    let (proof, completeness) = evidence_quality(std::slice::from_ref(&evidence));
+                    if let Err(stop) = staged.admit(SemanticWork {
+                        nested_entries: 1,
+                        evidence: 1,
+                        ..SemanticWork::default()
+                    }) {
+                        interrupted = Some(stop);
+                        break 'points;
+                    }
+                    let draft = FlowRelationDraft {
+                        original_cell: None,
+                        payload: ValueFlowRelationPayload {
+                            point: procedure.point_handle(point.id).expect("a live point"),
+                            event_index: event_ordinal,
+                            kind: ValueFlowRelationKind::MemoryLoad,
+                            transfer: None,
+                            source: entry.source.clone(),
+                            target: entry.target.clone(),
+                            collapse_read: None,
+                            proof,
+                            completeness,
+                            strong_update: false,
+                            direct_cell_overwrite: false,
+                        },
+                        memory_origin: None,
+                        evidence: vec![evidence],
+                    };
+                    if !push_flow_relation(&mut drafts, &mut retained_evidence, limits, draft) {
+                        truncated = true;
+                        break 'points;
                     }
                     continue;
                 }
@@ -8077,6 +8168,7 @@ pub fn project_procedure_relations(
         collection_cells,
         execution_dependent,
         payload_projection,
+        pattern_delta,
     )?
     .with_untransported_return_member(untransported_return_member);
     *request.budget = staged.budget;

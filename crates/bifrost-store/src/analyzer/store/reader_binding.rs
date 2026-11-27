@@ -27,8 +27,19 @@ struct Lease {
     total_changes: u64,
     scope: [u8; 32],
     stage: (u64, u64),
-    main_only: bool,
-    configuration_only: bool,
+    authority: ReaderBindingAuthority,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ReaderBindingAuthority {
+    Full {
+        main_only: bool,
+        configuration_only: bool,
+        published_rust_summary: bool,
+    },
+    RustTopologyCoverage {
+        reusable: bool,
+    },
 }
 
 impl ReaderBinding {
@@ -37,7 +48,7 @@ impl ReaderBinding {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_lease(
+    pub(super) fn from_lease(
         reader_request: u64,
         transaction_epoch: u64,
         read_snapshot_epoch: u64,
@@ -48,13 +59,8 @@ impl ReaderBinding {
         total_changes: u64,
         scope: [u8; 32],
         stage: (u64, u64),
-        current: bool,
-        main_only: bool,
-        configuration_only: bool,
+        authority: ReaderBindingAuthority,
     ) -> Self {
-        if !current {
-            return Self::unestablished();
-        }
         Self {
             lease: Some(Lease {
                 reader_request,
@@ -68,21 +74,62 @@ impl ReaderBinding {
                 total_changes,
                 scope,
                 stage,
-                main_only,
-                configuration_only,
+                authority,
             }),
         }
     }
 
     /// True only for an unchanged, unscoped selection with no staged content.
     pub fn proves_main_selection(&self) -> bool {
-        self.lease.as_ref().is_some_and(|lease| lease.main_only)
+        self.lease.as_ref().is_some_and(|lease| {
+            matches!(
+                lease.authority,
+                ReaderBindingAuthority::Full {
+                    main_only: true,
+                    ..
+                }
+            )
+        })
     }
 
     pub fn proves_configuration_selection(&self) -> bool {
-        self.lease
-            .as_ref()
-            .is_some_and(|lease| lease.configuration_only)
+        self.lease.as_ref().is_some_and(|lease| {
+            matches!(
+                lease.authority,
+                ReaderBindingAuthority::Full {
+                    configuration_only: true,
+                    ..
+                }
+            )
+        })
+    }
+
+    /// Authority only for the published Rust topology coverage derivation.
+    pub fn proves_published_rust_topology_coverage(&self) -> bool {
+        self.lease.as_ref().is_some_and(|lease| {
+            matches!(
+                lease.authority,
+                ReaderBindingAuthority::RustTopologyCoverage { reusable: true }
+            )
+        })
+    }
+
+    /// True when the binding has no overlays, no unapproved direct temp writes,
+    /// and a current published Rust placement epoch, even if the operation
+    /// narrowed scope mounts, staged capsule rows, or used reverse scratch rows.
+    pub fn proves_published_rust_summary(&self) -> bool {
+        self.lease.as_ref().is_some_and(|lease| {
+            matches!(
+                lease.authority,
+                ReaderBindingAuthority::Full {
+                    main_only: true,
+                    ..
+                } | ReaderBindingAuthority::Full {
+                    published_rust_summary: true,
+                    ..
+                }
+            )
+        })
     }
 
     pub(crate) fn matches_configuration_route_recipe(

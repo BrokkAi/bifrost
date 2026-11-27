@@ -85,6 +85,7 @@ use crate::analyzer::semantic::SourceMapping;
 
 use crate::analyzer::semantic::SourceMappingId;
 
+use crate::analyzer::semantic::ProgramPointSourceSite;
 use crate::analyzer::semantic::StatementEntrySite;
 
 use crate::analyzer::semantic::SwitchFactId;
@@ -180,6 +181,7 @@ impl ProcedureCfgBuilder {
                 && parts.gaps.is_empty()
                 && parts.go_predeclared_builtin_assumptions.is_empty()
                 && parts.statement_entries.is_empty()
+                && parts.program_point_sources.is_empty()
                 && parts.loop_sites.is_empty(),
             "CFG builder requires side-table rows to be allocated through the builder"
         );
@@ -360,18 +362,31 @@ impl ProcedureCfgBuilder {
     pub fn assignment_points_by_value(
         &self,
     ) -> impl Iterator<Item = (crate::analyzer::semantic::ValueId, ProgramPointId)> + '_ {
-        self.points.iter().enumerate().flat_map(|(index, point)| {
-            let point_id =
-                ProgramPointId::try_from_index(index).expect("builder points use dense IDs");
-            point
-                .events
-                .iter()
-                .filter_map(move |event| match event.effect {
-                    SemanticEffect::Assignment { target, .. }
-                    | SemanticEffect::ValueFlow { target, .. } => Some((target, point_id)),
-                    _ => None,
-                })
-        })
+        self.assignment_points_since(ProgramPointId::new(0))
+    }
+
+    /// Writes emitted in a newly constructed region, without rescanning the
+    /// earlier graph for each source binding.
+    #[doc(hidden)]
+    pub fn assignment_points_since(
+        &self,
+        first: ProgramPointId,
+    ) -> impl Iterator<Item = (crate::analyzer::semantic::ValueId, ProgramPointId)> + '_ {
+        self.points[first.index()..]
+            .iter()
+            .enumerate()
+            .flat_map(move |(index, point)| {
+                let point_id = ProgramPointId::try_from_index(first.index() + index)
+                    .expect("builder points use dense IDs");
+                point
+                    .events
+                    .iter()
+                    .filter_map(move |event| match event.effect {
+                        SemanticEffect::Assignment { target, .. }
+                        | SemanticEffect::ValueFlow { target, .. } => Some((target, point_id)),
+                        _ => None,
+                    })
+            })
     }
 
     /// Whether a scoped fact already has a gap obligation.
@@ -475,6 +490,26 @@ impl ProcedureCfgBuilder {
         Ok(())
     }
 
+    pub(crate) fn add_program_point_source(
+        &mut self,
+        site: ProgramPointSourceSite,
+    ) -> Result<(), SemanticBudgetExceeded> {
+        assert!(
+            site.point.index() < self.points.len(),
+            "source point exists"
+        );
+        assert!(
+            self.source_mapping(site.source).ast_identity.is_some(),
+            "a point source requires its producer's structural identity"
+        );
+        self.reserve(SemanticWork {
+            nested_entries: 1,
+            ..SemanticWork::default()
+        })?;
+        self.parts.program_point_sources.push(site);
+        Ok(())
+    }
+
     pub(crate) fn add_evidence(
         &mut self,
         evidence: Evidence,
@@ -491,17 +526,49 @@ impl ProcedureCfgBuilder {
         Ok(id)
     }
 
-    pub(crate) fn set_call_target_dispatch(
-        &mut self,
-        id: crate::analyzer::semantic::SemanticGapId,
-        dispatch: crate::analyzer::semantic::CallTargetDispatch,
-    ) {
-        let gap = &mut self.parts.gaps[id.index()];
-        assert_eq!(
-            gap.capability,
-            crate::analyzer::semantic::SemanticCapability::Calls
-        );
-        gap.dispatch = dispatch;
+    /// The gap already recorded for `gap`'s scoped fact, when it is the same
+    /// record: every field except the dense ID is equal.
+    ///
+    /// A gap states one outcome for one `(point, subject, capability)` fact.
+    /// Stating it again says nothing new, so the lowering session resolves a
+    /// repeated record to the first one. A record that differs in any field
+    /// is a second statement about the fact; it is not matched here, and IR
+    /// validation rejects it.
+    pub(crate) fn recorded_gap(
+        &self,
+        gap: &SemanticGap,
+    ) -> Option<crate::analyzer::semantic::SemanticGapId> {
+        // Destructured so that a new field must be compared here.
+        let SemanticGap {
+            id: _,
+            point,
+            subject,
+            capability,
+            impacts,
+            kind,
+            budget,
+            discharge,
+            dispatch,
+            detail,
+            source,
+            evidence,
+        } = gap;
+        self.gaps_by_point_capability
+            .get(&(*point, *capability))?
+            .iter()
+            .map(|&index| &self.parts.gaps[index])
+            .find(|recorded| {
+                recorded.subject == *subject
+                    && recorded.impacts == *impacts
+                    && recorded.kind == *kind
+                    && recorded.budget == *budget
+                    && recorded.discharge == *discharge
+                    && recorded.dispatch == *dispatch
+                    && recorded.detail == *detail
+                    && recorded.source == *source
+                    && recorded.evidence == *evidence
+            })
+            .map(|recorded| recorded.id)
     }
 
     pub(crate) fn add_gap(

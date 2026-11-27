@@ -78,6 +78,7 @@ mod jvm_registry_tests {
         let active = match resolve_active_semantic_models(
             &catalog,
             &SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: semver::Version::new(0, 12, 0),

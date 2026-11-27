@@ -1,10 +1,29 @@
 use std::cell::Cell;
 use std::env;
 use std::ffi::OsStr;
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 thread_local! {
     static DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Emit one complete `[bifrost-timing]` line with a single `write_all`.
+///
+/// The CLI progress watcher writes to a cloned stderr descriptor without
+/// Rust's stderr lock (`src/bin/bifrost/cli_progress.rs`), so a line assembled
+/// from several `eprintln!` format pieces can be split by a progress line.
+/// Emitting the formatted line in one write keeps each report on its own line.
+/// The caller supplies the line without its trailing newline.
+pub fn emit_line(line: impl AsRef<str>) {
+    write_line(&mut std::io::stderr().lock(), line.as_ref()).expect("failed printing to stderr");
+}
+
+fn write_line(output: &mut impl Write, line: &str) -> std::io::Result<()> {
+    let mut buffer = String::with_capacity(line.len() + 1);
+    buffer.push_str(line);
+    buffer.push('\n');
+    output.write_all(buffer.as_bytes())
 }
 
 pub struct Scope {
@@ -18,7 +37,7 @@ impl Scope {
             let label = label.into();
             DEPTH.with(|depth| {
                 let indent = "  ".repeat(depth.get());
-                eprintln!("[bifrost-timing] {indent}BEGIN {label}");
+                emit_line(format!("[bifrost-timing] {indent}BEGIN {label}"));
                 depth.set(depth.get() + 1);
             });
             Self {
@@ -44,10 +63,9 @@ impl Drop for Scope {
             let next = depth.get().saturating_sub(1);
             depth.set(next);
             let indent = "  ".repeat(next);
-            eprintln!(
-                "[bifrost-timing] {indent}END {} ({elapsed_ms:.1} ms)",
-                label
-            );
+            emit_line(format!(
+                "[bifrost-timing] {indent}END {label} ({elapsed_ms:.1} ms)"
+            ));
         });
     }
 }
@@ -235,7 +253,7 @@ pub fn note(label: impl AsRef<str>) {
     }
     DEPTH.with(|depth| {
         let indent = "  ".repeat(depth.get());
-        eprintln!("[bifrost-timing] {indent}NOTE {}", label.as_ref());
+        emit_line(format!("[bifrost-timing] {indent}NOTE {}", label.as_ref()));
     });
 }
 
@@ -397,10 +415,10 @@ pub fn duration(label: impl AsRef<str>, duration: Duration) {
     let elapsed_ms = duration.as_secs_f64() * 1000.0;
     DEPTH.with(|depth| {
         let indent = "  ".repeat(depth.get());
-        eprintln!(
+        emit_line(format!(
             "[bifrost-timing] {indent}DURATION {} ({elapsed_ms:.1} ms)",
             label.as_ref()
-        );
+        ));
     });
 }
 
@@ -494,9 +512,43 @@ pub fn current_execution_read_refusal() -> Option<ReadRefusal> {
 
 #[cfg(test)]
 mod tests {
-    use super::timing_enabled;
+    use super::{timing_enabled, write_line};
     use brokk_bifrost_test_macros::hardwon;
     use std::ffi::OsStr;
+
+    #[derive(Default)]
+    struct RecordingWriter {
+        writes: Vec<Vec<u8>>,
+    }
+
+    impl std::io::Write for RecordingWriter {
+        fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+            self.writes.push(buffer.to_vec());
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// #14891: the CLI progress watcher shares fd 2 without the stderr lock,
+    /// so a note emitted in format pieces could be split between `NOTE` and
+    /// its label. A timing line must reach the descriptor whole.
+    #[test]
+    #[hardwon("#14891: a progress line split a BIFROST_TIMING note between its prefix and label")]
+    fn a_timing_line_reaches_the_descriptor_in_one_write() {
+        let mut writer = RecordingWriter::default();
+        write_line(
+            &mut writer,
+            "[bifrost-timing] NOTE policy.units published=9",
+        )
+        .expect("recording writer accepts the line");
+        assert_eq!(
+            writer.writes,
+            vec![b"[bifrost-timing] NOTE policy.units published=9\n".to_vec()]
+        );
+    }
 
     /// The D4 harness footgun: presence-not-value parsing read `0` as on and
     /// charged the measured run 247k span events.

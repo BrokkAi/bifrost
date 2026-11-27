@@ -23,7 +23,6 @@
 mod common;
 
 use std::path::Path;
-use std::process::Child;
 
 use brokk_bifrost_analysis::Language;
 use brokk_bifrost_mcp::benchmark_api::MCP_ANALYZER_REQUEST_BUDGET_SECS_ENV;
@@ -42,11 +41,11 @@ const UNRELIABLE_APP: &str = include_str!("fixtures/policy-substrate-p0/Unreliab
 const POLICY_PATH: &str = "policies/acme-pure-has-no-network-io.rqlp";
 const MODEL_PATH: &str = ".bifrost/semantic-models/acme-http-client.json";
 
-fn spawn_server(root: &Path) -> Child {
+fn spawn_server(root: &Path) -> common::ignore_home::IsolatedChild {
     // Policy assertions use a generous request budget; production cold-start
     // behavior is covered separately by the reserved budget guards.
     let request_budget = FUNCTIONAL_TEST_MCP_REQUEST_BUDGET_SECS.to_string();
-    common::mcp_server::spawn_mcp_server(
+    common::ignore_home::IsolatedCommand::new(common::mcp_server::mcp_server_command(
         common::mcp_server::mcp_server_binary(),
         root,
         "extended",
@@ -55,7 +54,8 @@ fn spawn_server(root: &Path) -> Child {
             ("BIFROST_WORKSPACE_SEMANTIC_MODELS", "on"),
             (MCP_ANALYZER_REQUEST_BUDGET_SECS_ENV, &request_budget),
         ],
-    )
+    ))
+    .spawn()
     .expect("spawn the bifrost MCP server")
 }
 

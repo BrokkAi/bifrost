@@ -748,6 +748,7 @@ fn candidate_roots(
                     || incoming.truncated
                     || incoming.diagnostics.iter().any(|diagnostic| {
                         diagnostic.code != CallRelationDiagnosticCode::TargetsAmbiguous
+                            && diagnostic.code != CallRelationDiagnosticCode::InactiveCfgSite
                             && !(diagnostic.code == CallRelationDiagnosticCode::CandidatesOmitted
                                 && recursive.as_ref().is_some_and(|result| {
                                     !result.cancelled

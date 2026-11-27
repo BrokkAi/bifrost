@@ -64,3 +64,13 @@ pub struct CppProvenanceFact {
     pub source_storage: CppProvenanceStorage,
     pub destination_storage: CppProvenanceStorage,
 }
+
+/// Result of one bounded provenance derivation. `complete == false` carries
+/// the `reason` the derivation stopped; `fact == None` with `complete` is an
+/// authoritative absence.
+#[derive(Debug, Clone)]
+pub struct CppProvenanceOutcome {
+    pub fact: Option<CppProvenanceFact>,
+    pub complete: bool,
+    pub reason: Option<&'static str>,
+}

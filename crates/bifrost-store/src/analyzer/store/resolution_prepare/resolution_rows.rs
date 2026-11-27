@@ -54,6 +54,7 @@ use crate::analyzer::resolution::{
     ResolutionIncompleteReason, ResolutionLookupSemanticRecipe, SemanticId, SharedNameId,
     StackPattern, StackVariableId, WitnessStep,
 };
+use crate::analyzer::store::StoreError;
 use crate::hash::HashMap;
 
 use super::ResolutionLocalKeys;
@@ -266,17 +267,15 @@ pub(crate) fn read_stored_lookup_recipes(
                 return Ok(None);
             }
             let id: i64 = row.get(0)?;
-            let recipe = row
-                .get::<_, Option<i64>>(1)?
-                .map(|language| {
-                    Ok::<_, rusqlite::Error>(decode_stored_lookup_recipe(
-                        language,
-                        row.get(2)?,
-                        &row.get::<_, String>(3)?,
-                        row.get(4)?,
-                    ))
-                })
-                .transpose()?;
+            let recipe = match row.get::<_, Option<i64>>(1)? {
+                Some(language) => Some(decode_stored_lookup_recipe(
+                    language,
+                    row.get(2)?,
+                    &row.get::<_, String>(3)?,
+                    row.get(4)?,
+                )?),
+                None => None,
+            };
             found.insert(id, recipe);
         }
         let mut memo = selection.identity_recipe_memo.borrow_mut();
@@ -326,18 +325,28 @@ pub fn code<T: PartialEq + Copy>(all: &[T], value: T) -> i64 {
     i64::try_from(index).expect("a vocabulary position fits an integer")
 }
 
-pub(crate) fn from_code<T: Copy>(all: &[T], value: i64, vocabulary: &str) -> T {
-    let index = usize::try_from(value)
-        .unwrap_or_else(|_| panic!("a stored {vocabulary} code cannot be negative: {value}"));
-    *all.get(index)
-        .unwrap_or_else(|| panic!("stored {vocabulary} code {value} is outside its vocabulary"))
+pub(crate) fn from_code<T: Copy>(
+    all: &[T],
+    value: i64,
+    vocabulary: &str,
+) -> crate::analyzer::store::Result<T> {
+    let Ok(index) = usize::try_from(value) else {
+        return Err(StoreError::corrupt(format!(
+            "a stored {vocabulary} code cannot be negative: {value}"
+        )));
+    };
+    all.get(index).copied().ok_or_else(|| {
+        StoreError::corrupt(format!(
+            "stored {vocabulary} code {value} is outside its vocabulary"
+        ))
+    })
 }
 
 pub(crate) fn language_code(language: Language) -> i64 {
     code(&Language::ALL, language)
 }
 
-fn language_from_code(value: i64) -> Language {
+fn language_from_code(value: i64) -> crate::analyzer::store::Result<Language> {
     from_code(&Language::ALL, value, "language")
 }
 
@@ -350,17 +359,19 @@ pub(crate) fn identity_domain_code(domain: ResolutionIdentityDomain) -> i64 {
     }
 }
 
-fn identity_domain_from_code(value: i64) -> ResolutionIdentityDomain {
+fn identity_domain_from_code(
+    value: i64,
+) -> crate::analyzer::store::Result<ResolutionIdentityDomain> {
     if value == JVM_IDENTITY_DOMAIN_CODE {
-        return ResolutionIdentityDomain::Jvm;
+        return Ok(ResolutionIdentityDomain::Jvm);
     }
-    let language = language_from_code(value);
-    assert_ne!(
-        language,
-        Language::None,
-        "a persisted lookup recipe needs an analyzable identity domain"
-    );
-    ResolutionIdentityDomain::Language(language)
+    let language = language_from_code(value)?;
+    if language == Language::None {
+        return Err(StoreError::corrupt(
+            "a persisted lookup recipe needs an analyzable identity domain",
+        ));
+    }
+    Ok(ResolutionIdentityDomain::Language(language))
 }
 
 #[doc(hidden)]
@@ -369,7 +380,7 @@ pub fn namespace_code(namespace: ResolutionNamespace) -> i64 {
 }
 
 #[doc(hidden)]
-pub fn namespace_from_code(value: i64) -> ResolutionNamespace {
+pub fn namespace_from_code(value: i64) -> crate::analyzer::store::Result<ResolutionNamespace> {
     from_code(ALL_RESOLUTION_NAMESPACES, value, "resolution namespace")
 }
 
@@ -398,14 +409,18 @@ pub(crate) fn candidate_outcome_code(outcome: CandidateOutcome) -> i64 {
     }
 }
 
-fn candidate_outcome_from_code(value: i64) -> CandidateOutcome {
+fn candidate_outcome_from_code(value: i64) -> crate::analyzer::store::Result<CandidateOutcome> {
     match value {
-        0 => CandidateOutcome::Selected,
-        other => CandidateOutcome::Rejected(from_code(
+        0 => Ok(CandidateOutcome::Selected),
+        other => Ok(CandidateOutcome::Rejected(from_code(
             ALL_REJECTION_REASONS,
-            other - 1,
+            other.checked_sub(1).ok_or_else(|| {
+                StoreError::corrupt(format!(
+                    "a stored candidate outcome code cannot be negative: {other}"
+                ))
+            })?,
             "candidate rejection reason",
-        )),
+        )?)),
     }
 }
 
@@ -725,12 +740,14 @@ pub fn gap_origin_code(origin: LoweringGapOrigin) -> i64 {
     code(ALL_RESOLUTION_GAP_ORIGIN_KINDS, origin.kind())
 }
 
-pub(crate) fn gap_origin_from_code(value: i64) -> LoweringGapOrigin {
-    LoweringGapOrigin::from_kind(from_code(
+pub(crate) fn gap_origin_from_code(
+    value: i64,
+) -> crate::analyzer::store::Result<LoweringGapOrigin> {
+    Ok(LoweringGapOrigin::from_kind(from_code(
         ALL_RESOLUTION_GAP_ORIGIN_KINDS,
         value,
         "resolution gap origin kind",
-    ))
+    )?))
 }
 
 /// Every coverage gap of one blob, encoded.
@@ -1282,7 +1299,7 @@ pub(crate) fn decode_path_row(
     end_node: i64,
     body: &ParsedPathBody,
     root_import_activation: Option<u32>,
-) -> PartialPath {
+) -> crate::analyzer::store::Result<PartialPath> {
     let cells = &body.0;
     let start = decode_endpoint(context, context.node(start_node), &cells[0..4]);
     let end = decode_endpoint(context, context.node(end_node), &cells[4..8]);
@@ -1291,22 +1308,22 @@ pub(crate) fn decode_path_row(
         .map(|step| {
             let step = array(step, "precedence step");
             assert_eq!(step.len(), 3, "a precedence step has three positions");
-            PrecedenceStep {
+            Ok(PrecedenceStep {
                 tier: from_code::<PrecedenceTier>(
                     ALL_PRECEDENCE_TIERS,
                     integer(&step[0], "precedence tier"),
                     "precedence tier",
-                ),
+                )?,
                 ordinal: u32::try_from(integer(&step[1], "precedence ordinal"))
                     .expect("a precedence ordinal fits u32"),
                 semantic: context.semantic(integer(&step[2], "precedence semantic")),
-            }
+            })
         })
-        .collect::<Vec<_>>();
+        .collect::<crate::analyzer::store::Result<Vec<_>>>()?;
     let witness = array(&cells[9], "witness")
         .iter()
         .map(|step| decode_witness_step(context, step))
-        .collect::<Vec<_>>();
+        .collect::<crate::analyzer::store::Result<Vec<_>>>()?;
     let owner_continued = match body
         .0
         .get(11)
@@ -1321,7 +1338,7 @@ pub(crate) fn decode_path_row(
         end,
         precedence,
         witness,
-        decode_completion(context, &cells[10]),
+        decode_completion(context, &cells[10])?,
     )
     .with_root_import_activation(root_import_activation);
     if crate::analyzer::resolution::fact_source::language_has_jvm_semantics(language) {
@@ -1341,7 +1358,7 @@ pub(crate) fn decode_path_row(
             .map(|cell| {
                 let cell = array(cell, "lexical record");
                 assert_eq!(cell.len(), 5);
-                let reason = match decode_completion(context, &cell[4]) {
+                let reason = match decode_completion(context, &cell[4])? {
                     ResolutionCompletion::Incomplete(reasons) if reasons.iter().count() == 1 => {
                         reasons.iter().next().copied().expect("one reason")
                     }
@@ -1352,20 +1369,20 @@ pub(crate) fn decode_path_row(
                     .map(|step| {
                         let step = array(step, "lexical precedence step");
                         assert_eq!(step.len(), 3);
-                        PrecedenceStep {
+                        Ok(PrecedenceStep {
                             tier: from_code::<PrecedenceTier>(
                                 ALL_PRECEDENCE_TIERS,
                                 integer(&step[0], "precedence tier"),
                                 "precedence tier",
-                            ),
+                            )?,
                             ordinal: u32::try_from(integer(&step[1], "precedence ordinal"))
                                 .expect("precedence ordinal fits u32"),
                             semantic: context.semantic(integer(&step[2], "precedence semantic")),
-                        }
+                        })
                     })
-                    .collect::<Vec<_>>()
+                    .collect::<crate::analyzer::store::Result<Vec<_>>>()?
                     .into_boxed_slice();
-                LexicalChoiceRecord {
+                Ok(LexicalChoiceRecord {
                     source_fragment: context.fragment,
                     source_path: context.path(integer(&cell[0], "lexical source path")),
                     owner: context.node(integer(&cell[1], "lexical owner")),
@@ -1373,9 +1390,9 @@ pub(crate) fn decode_path_row(
                         .expect("segment position fits u32"),
                     precedence,
                     reason,
-                }
+                })
             })
-            .collect::<Vec<_>>()
+            .collect::<crate::analyzer::store::Result<Vec<_>>>()?
             .into_boxed_slice();
         let addressed = optional_integer(&metadata[1], "addressed lexical occurrence")
             .map(|value| usize::try_from(value).expect("addressed occurrence is nonnegative"));
@@ -1383,11 +1400,11 @@ pub(crate) fn decode_path_row(
             u32::try_from(integer(&metadata[2], "segment count")).expect("segment count fits u32");
         path = path.with_lexical_metadata(records, addressed, segment_count);
     }
-    if owner_continued {
+    Ok(if owner_continued {
         path.with_owner_continued()
     } else {
         path
-    }
+    })
 }
 
 /// The four positions of one endpoint, as the candidate match selects them.
@@ -1412,30 +1429,33 @@ pub(crate) fn decode_selected_endpoint(
     context: &PathBodyContext,
     node: i64,
     cells: &ParsedEndpointCells,
-) -> EndpointSignature {
-    decode_endpoint(context, context.node(node), &cells.0)
+) -> crate::analyzer::store::Result<EndpointSignature> {
+    Ok(decode_endpoint(context, context.node(node), &cells.0))
 }
 
-fn decode_witness_step(context: &PathBodyContext, step: &Element) -> WitnessStep {
+fn decode_witness_step(
+    context: &PathBodyContext,
+    step: &Element,
+) -> crate::analyzer::store::Result<WitnessStep> {
     if let Some(node) = step.as_i64() {
-        return WitnessStep::Node(context.node(node));
+        return Ok(WitnessStep::Node(context.node(node)));
     }
     let step = array(step, "witness step");
     assert_eq!(step.len(), 3, "a keyed witness step has three positions");
     let semantic = context.semantic(integer(&step[1], "witness semantic"));
     match integer(&step[0], "witness kind") {
-        1 => WitnessStep::Candidate {
+        1 => Ok(WitnessStep::Candidate {
             semantic,
-            outcome: candidate_outcome_from_code(integer(&step[2], "candidate outcome")),
-        },
-        2 => WitnessStep::Boundary {
+            outcome: candidate_outcome_from_code(integer(&step[2], "candidate outcome"))?,
+        }),
+        2 => Ok(WitnessStep::Boundary {
             semantic,
             status: from_code::<BoundaryStatus>(
                 ALL_BOUNDARY_STATUSES,
                 integer(&step[2], "boundary status"),
                 "boundary status",
-            ),
-        },
+            )?,
+        }),
         other => panic!("a stored witness step cannot be of kind {other}"),
     }
 }
@@ -1482,29 +1502,34 @@ fn decode_symbol(context: &PathBodyContext, symbol: &Element) -> PartialScopedSy
     )
 }
 
-fn decode_completion(context: &PathBodyContext, cells: &Element) -> ResolutionCompletion {
+fn decode_completion(
+    context: &PathBodyContext,
+    cells: &Element,
+) -> crate::analyzer::store::Result<ResolutionCompletion> {
     let reasons = array(cells, "completion");
     if reasons.is_empty() {
-        return ResolutionCompletion::Complete;
+        return Ok(ResolutionCompletion::Complete);
     }
-    ResolutionCompletion::incomplete(reasons.iter().map(|reason| {
+    let mut decoded = Vec::with_capacity(reasons.len());
+    for reason in reasons {
         let reason = array(reason, "completion reason");
         let kind = from_code(
             ALL_RESOLUTION_COMPLETION_REASON_KINDS,
             integer(&reason[0], "completion reason kind"),
             "completion reason kind",
-        );
-        decode_incomplete_reason(context, kind, &reason[1..])
-    }))
+        )?;
+        decoded.push(decode_incomplete_reason(context, kind, &reason[1..])?);
+    }
+    Ok(ResolutionCompletion::incomplete(decoded))
 }
 
 fn decode_incomplete_reason(
     context: &PathBodyContext,
     kind: brokk_bifrost_core::analyzer::structural::resolution::ResolutionCompletionReasonKind,
     rest: &[Element],
-) -> ResolutionIncompleteReason {
+) -> crate::analyzer::store::Result<ResolutionIncompleteReason> {
     use brokk_bifrost_core::analyzer::structural::resolution::ResolutionCompletionReasonKind as Kind;
-    match kind {
+    Ok(match kind {
         Kind::CyclicExpansion => ResolutionIncompleteReason::CyclicExpansion(
             context.path(integer(&rest[0], "cyclic expansion path")),
         ),
@@ -1520,9 +1545,9 @@ fn decode_incomplete_reason(
                 ALL_BOUNDARY_STATUSES,
                 integer(&rest[1], "open boundary status"),
                 "boundary status",
-            ),
+            )?,
         },
-    }
+    })
 }
 
 /// One recipe row, decoded into the value the engine holds.
@@ -1530,12 +1555,12 @@ pub(crate) fn decode_lookup_recipe(
     semantic_language: i64,
     namespace: i64,
     spelling: &str,
-) -> ResolutionLookupSemanticRecipe {
-    ResolutionLookupSemanticRecipe::new_in_domain(
-        identity_domain_from_code(semantic_language),
-        namespace_from_code(namespace),
+) -> crate::analyzer::store::Result<ResolutionLookupSemanticRecipe> {
+    Ok(ResolutionLookupSemanticRecipe::new_in_domain(
+        identity_domain_from_code(semantic_language)?,
+        namespace_from_code(namespace)?,
         spelling,
-    )
+    ))
 }
 
 /// A persisted recipe already carries the canonical digest used to intern it.
@@ -1544,18 +1569,80 @@ pub(crate) fn decode_stored_lookup_recipe(
     namespace: i64,
     spelling: &str,
     name_digest: [u8; 32],
-) -> ResolutionLookupSemanticRecipe {
-    ResolutionLookupSemanticRecipe::from_name_digest(
-        identity_domain_from_code(semantic_language),
-        namespace_from_code(namespace),
+) -> crate::analyzer::store::Result<ResolutionLookupSemanticRecipe> {
+    Ok(ResolutionLookupSemanticRecipe::from_name_digest(
+        identity_domain_from_code(semantic_language)?,
+        namespace_from_code(namespace)?,
         spelling,
         name_digest,
-    )
+    ))
 }
 
 #[cfg(test)]
 mod identity_domain_tests {
     use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15587: a persisted vocabulary code outside its vocabulary panicked the reader"
+    )]
+    fn out_of_vocabulary_codes_fail_closed_as_corrupt_rows() {
+        let negative = from_code(&[1_u8, 2], -1, "test vocabulary").unwrap_err();
+        let past_end = from_code(&[1_u8, 2], 2, "test vocabulary").unwrap_err();
+        assert_eq!(from_code(&[1_u8, 2], 1, "test vocabulary").unwrap(), 2);
+        for error in [&negative, &past_end] {
+            assert!(error.is_corrupt(), "{error:?}");
+            assert!(error.to_string().contains("test vocabulary"), "{error}");
+        }
+        let language_count = i64::try_from(Language::ALL.len()).unwrap();
+        for error in [
+            language_from_code(language_count).unwrap_err(),
+            language_from_code(-2).unwrap_err(),
+            // `Language::None` is a language code, but no analyzable domain.
+            identity_domain_from_code(language_code(Language::None)).unwrap_err(),
+            identity_domain_from_code(language_count).unwrap_err(),
+            namespace_from_code(-1).unwrap_err(),
+            namespace_from_code(i64::try_from(ALL_RESOLUTION_NAMESPACES.len()).unwrap())
+                .unwrap_err(),
+            gap_origin_from_code(-1).unwrap_err(),
+            gap_origin_from_code(i64::try_from(ALL_RESOLUTION_GAP_ORIGIN_KINDS.len()).unwrap())
+                .unwrap_err(),
+            candidate_outcome_from_code(i64::MIN).unwrap_err(),
+            candidate_outcome_from_code(-1).unwrap_err(),
+            candidate_outcome_from_code(i64::MAX).unwrap_err(),
+        ] {
+            assert!(error.is_corrupt(), "{error:?}");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12450: typed gap provenance must preserve persisted origin codes"
+    )]
+    fn gap_origin_codes_round_trip_after_core_relocation() {
+        use brokk_bifrost_core::analyzer::structural::resolution::{
+            ResolutionGapOrigin, ResolutionGapOriginKind, gap_origin_is_deterministic,
+        };
+        for (index, &kind) in ALL_RESOLUTION_GAP_ORIGIN_KINDS.iter().enumerate() {
+            let origin = ResolutionGapOrigin::from_kind(kind);
+            assert_eq!(origin.kind(), kind);
+            assert_eq!(gap_origin_code(origin), index as i64);
+            assert_eq!(
+                gap_origin_from_code(index as i64).expect("in-vocabulary gap origin code"),
+                origin
+            );
+            assert_eq!(
+                gap_origin_is_deterministic(&origin),
+                matches!(
+                    kind,
+                    ResolutionGapOriginKind::UnsupportedLiteralReceiver
+                        | ResolutionGapOriginKind::UnknownMacroMeaning
+                        | ResolutionGapOriginKind::UnsuffixedIntegerLiteral
+                        | ResolutionGapOriginKind::UnsuffixedFloatLiteral
+                )
+            );
+        }
+    }
 
     #[test]
     fn lookup_identity_domain_storage_codes_round_trip_without_changing_non_jvm_codes() {
@@ -1564,7 +1651,8 @@ mod identity_domain_tests {
 
         assert_eq!(identity_domain_code(ResolutionIdentityDomain::Jvm), -1);
         assert_eq!(
-            identity_domain_from_code(identity_domain_code(ResolutionIdentityDomain::Jvm)),
+            identity_domain_from_code(identity_domain_code(ResolutionIdentityDomain::Jvm))
+                .expect("in-vocabulary identity domain code"),
             ResolutionIdentityDomain::Jvm
         );
         for domain in [rust, go] {
@@ -1574,7 +1662,10 @@ mod identity_domain_tests {
                 ResolutionIdentityDomain::Jvm => unreachable!(),
             };
             assert_eq!(code, language_code(language));
-            assert_eq!(identity_domain_from_code(code), domain);
+            assert_eq!(
+                identity_domain_from_code(code).expect("in-vocabulary identity domain code"),
+                domain
+            );
         }
     }
 }

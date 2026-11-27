@@ -836,6 +836,9 @@ impl AnalyzerStore {
                 }
                 return Ok((JvmExternalPublication::Available, read_certificate(&tx, &source.provider_id)?));
             }
+            // Inventory rows are written only below a provider publication that
+            // this transaction withdraws and recreates, or mints.
+            let owner = super::sealed_families::Scope::new(&tx, super::sealed_families::Owner::JvmExternalInventory);
             let exists: bool = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM jvm_external_provider_publications WHERE provider_id=?1)")?.query_row([&source.provider_id], |row| row.get(0))?;
             if exists {
                 let state: String = tx.prepare_cached("SELECT publication_state FROM jvm_external_provider_publications WHERE provider_id=?1")?.query_row([&source.provider_id], |row| row.get(0))?;
@@ -868,6 +871,7 @@ impl AnalyzerStore {
                 params![source.provider_id, source.source_identity, jvm_external_projection_identity(), digest,
                     source.owners.len(), source.members.len(), source.supertypes.len(), source.semantic_sha256])?;
             let certificate = read_certificate(&tx, &source.provider_id)?;
+            owner.end();
             tx.commit()?;
             Ok((JvmExternalPublication::Available, certificate))
         })
@@ -1017,10 +1021,22 @@ mod tests {
 
         struct UnusedCatalogRows;
         impl CatalogRowReader for UnusedCatalogRows {
+            fn row_error(
+                &self,
+                operation: &'static str,
+                error: brokk_bifrost_store_api::model_catalog::CatalogRowError,
+            ) -> brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError
+            {
+                crate::analyzer::store::model_catalog::catalog_row_error(operation, error)
+            }
+
             fn owned_rows(
                 &self,
                 _: &str,
-                _: &[(&str, &dyn rusqlite::ToSql)],
+                _: &[(
+                    &str,
+                    brokk_bifrost_store_api::model_catalog::CatalogParam<'_>,
+                )],
                 _: &brokk_bifrost_core::cancellation::CancellationToken,
             ) -> std::result::Result<
                 OwnedCatalogRows,
@@ -1234,7 +1250,7 @@ mod tests {
         );
         let evicted = sealed[0].clone();
         let modified = legacy[0].clone();
-        store.conn.execute(move |conn| -> Result<()> {
+        store.conn.execute_fixture(move |conn| -> Result<()> {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute("DELETE FROM jvm_external_provider_publications WHERE provider_id=?1", [evicted])?;
             tx.execute("INSERT INTO jvm_external_owners(provider_id,owner_fqn,callables_complete,values_complete,types_complete,supertypes_complete,type_parameters_jsonb) VALUES(?1,'p.New',1,1,1,1,jsonb('[]'))", [modified])?;
@@ -1496,7 +1512,7 @@ mod tests {
         let store = AnalyzerStore::open_ephemeral().unwrap();
         let mut identity = jvm_external_projection_identity();
         identity[0] ^= 1;
-        store.conn.execute(move |conn| -> Result<()> {
+        store.conn.execute_fixture(move |conn| -> Result<()> {
             let old_provider = jvm_external_provider_id_for_identity("sha", &identity);
             conn.execute("INSERT INTO jvm_external_provider_publications(provider_id,semantic_sha256,source_identity,projection_identity,publication_state) VALUES(?1,'sha','old-source',?2,'uncertified')", params![old_provider, identity])?;
             conn.execute("INSERT INTO jvm_external_owners(provider_id,owner_fqn,callables_complete,values_complete,types_complete,supertypes_complete) VALUES(?1,'old.Owner',0,0,0,0)", [old_provider])?;
@@ -1544,7 +1560,7 @@ mod tests {
         let store = AnalyzerStore::open_ephemeral().unwrap();
         store
             .conn
-            .execute(|conn| -> Result<()> {
+            .execute_fixture(|conn| -> Result<()> {
                 let provider = jvm_external_provider_id("sha");
                 conn.execute("INSERT INTO jvm_external_provider_publications(provider_id,semantic_sha256,source_identity,projection_identity,publication_state) VALUES(?1,'sha','',?2,'uncertified')", params![provider, jvm_external_projection_identity()])?;
                 conn.execute("INSERT INTO jvm_external_owners(provider_id,owner_fqn,callables_complete,values_complete,types_complete,supertypes_complete) VALUES(?1,'p.C',0,0,0,0)", [&provider])?;
@@ -1560,7 +1576,7 @@ mod tests {
         );
         store
             .conn
-            .execute(|conn| {
+            .execute_fixture(|conn| {
                 conn.execute(
                     "DELETE FROM jvm_external_provider_publications WHERE semantic_sha256='sha'",
                     [],
@@ -1579,7 +1595,7 @@ mod tests {
         );
         store
             .conn
-            .execute(|conn| -> Result<()> {
+            .execute_fixture(|conn| -> Result<()> {
                 let flags = conn.prepare("SELECT is_abstract FROM jvm_external_owner_members WHERE provider_id=(SELECT provider_id FROM jvm_external_provider_publications WHERE semantic_sha256='sha') ORDER BY ordinal")?
                     .query_map([], |row| row.get::<_, Option<bool>>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;

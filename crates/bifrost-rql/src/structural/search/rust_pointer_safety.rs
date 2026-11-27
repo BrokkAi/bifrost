@@ -1,6 +1,7 @@
 //! Query-local Rust pointer findings projected from the shared provenance solver.
 
 use super::{DerivationExecutionCause, Incompleteness};
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -8,11 +9,15 @@ use sha2::{Digest, Sha256};
 
 use super::{CodeQueryRustPointerFinding, CodeQuerySourceSpan};
 use crate::analyzer::semantic::{
-    AllocationId, IcfgProvider, IcfgSnapshotLimits, OracleLimits, PointerAccessWidth, PointerAlias,
-    PointerByteOffset, PointerInvalidation, PointerInvalidationCause, PointerInvalidationTarget,
-    PointerOrigin, PointerOriginId, PointerOriginKind, PointerRelationStrength, ProcedureHandle,
-    SemanticBudget, SemanticRequest, SemanticWork, SourceMappingId, ValueFlowEndpoint,
-    ValueFlowRelationKind, ValueFlowSnapshot, ValueId, WorkspaceIcfgProvider,
+    AllocationId, CallBindings, CallSiteHandle, CandidateCoverage, DispatchCandidate,
+    DispatchResult, FrozenClosureOwnershipTable, FrozenSelectionStatus, IcfgProvider, IcfgSnapshot,
+    IcfgSnapshotLimits, OracleCallContext, OracleLimits, Phase1ClosureOwnershipBuilder,
+    PointerAccessWidth, PointerAlias, PointerByteOffset, PointerInvalidation,
+    PointerInvalidationCause, PointerInvalidationTarget, PointerOrigin, PointerOriginId,
+    PointerOriginKind, PointerRelationStrength, ProcedureHandle, SemanticArtifactCollector,
+    SemanticBudget, SemanticOutcome, SemanticProviderError, SemanticRequest, SemanticWork,
+    SourceMappingId, ValueFlowEndpoint, ValueFlowRelationKind, ValueFlowSnapshot, ValueId,
+    WorkspaceIcfgProvider,
 };
 use crate::analyzer::semantic_model::{
     ActiveSemanticModelSnapshot, SemanticModelCallApplication, SemanticModelCallableDisposition,
@@ -22,12 +27,14 @@ use crate::analyzer::semantic_model::{
 use crate::analyzer::{Language, ProjectFile, WorkspaceAnalyzer};
 use crate::cancellation::CancellationToken;
 use crate::text_utils::compute_line_starts;
-use brokk_bifrost_flow::dataflow::{DataflowRequest, IcfgSolveInput, SolverBudget};
+use brokk_bifrost_flow::dataflow::{
+    DataflowError, DataflowRequest, IcfgSolveInput, SemanticInputStatus, SolverBudget,
+};
 use brokk_bifrost_flow::value_flow::{
-    ClosureLimits, PointerBounds, PointerProvenanceAccess, PointerProvenanceAdditionalFacts,
-    PointerProvenanceOrigin, PointerProvenancePlan, ValueFlowCache, ValueFlowInput,
-    ValueFlowMayStatus, WorkspaceValueFlowProvider, discover_closure_with,
-    solve_pointer_provenance_on_snapshot,
+    ClosureLimits, DiscoveredClosure, PointerBounds, PointerProvenanceAccess,
+    PointerProvenanceAdditionalFacts, PointerProvenanceOrigin, PointerProvenancePlan,
+    ValueFlowCache, ValueFlowInput, ValueFlowMayStatus, ValueFlowProvider, ValueFlowSolveError,
+    WorkspaceValueFlowProvider, discover_closure_with, solve_pointer_provenance_on_snapshot,
 };
 
 fn from_status(status: brokk_bifrost_flow::dataflow::SemanticInputStatus) -> Incompleteness {
@@ -55,6 +62,128 @@ fn skip_incompleteness(reason: &brokk_bifrost_flow::value_flow::SkipReason) -> I
         }
         SkipReason::RelationsUnavailable { status } => from_status(*status),
     }
+}
+
+fn fold_closure_incompleteness(
+    closure: &brokk_bifrost_flow::value_flow::DiscoveredClosure,
+) -> (Incompleteness, Vec<String>, bool) {
+    use brokk_bifrost_flow::value_flow::{BindingCoverage, DispatchStatus};
+
+    let mut incompleteness = Incompleteness::Content;
+    let mut reasons = Vec::new();
+    let mut has_incomplete_status = false;
+    if closure.truncated {
+        incompleteness = incompleteness.combine(Incompleteness::Operational(
+            DerivationExecutionCause::Budget,
+        ));
+        reasons.push("pointer procedure closure reached procedure limit".to_owned());
+    }
+    for snapshot in &closure.snapshots {
+        let status = snapshot.status();
+        incompleteness = incompleteness.combine(from_status(status));
+        if status != SemanticInputStatus::Complete {
+            has_incomplete_status = true;
+        }
+    }
+    for binding in &closure.bindings {
+        let status = binding.status();
+        incompleteness = incompleteness.combine(from_status(status));
+        if status != SemanticInputStatus::Complete {
+            has_incomplete_status = true;
+        }
+        if binding.value().coverage() != CandidateCoverage::Exhaustive
+            || binding.value().context().was_truncated()
+        {
+            incompleteness = incompleteness.combine(Incompleteness::Content);
+            has_incomplete_status = true;
+        }
+    }
+    for skipped in &closure.skipped {
+        incompleteness = incompleteness.combine(skip_incompleteness(&skipped.1));
+        reasons.push(format!("skipped procedure: {skipped:#?}"));
+    }
+    let mut coverage_entries: Vec<_> = closure.coverage.iter().collect();
+    coverage_entries.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    for ((_, call_id), coverage) in coverage_entries {
+        // Call-site truncation (bare Truncated / HierarchyUnenumerated / cap
+        // marker) and uncovered boundaries are content coverage gaps unless an
+        // explicit ExceededBudget status, closure procedure cap, or operational
+        // read omission is also present. Always accumulate via `combine` so an
+        // already-recorded operational cause is never overwritten.
+        if coverage.truncated {
+            incompleteness = incompleteness.combine(Incompleteness::Content);
+            has_incomplete_status = true;
+        }
+        if coverage.has_uncovered_boundary {
+            incompleteness = incompleteness.combine(Incompleteness::Content);
+            has_incomplete_status = true;
+        }
+        match &coverage.dispatch {
+            DispatchStatus::Resolved {
+                status,
+                coverage: candidate_coverage,
+            } => {
+                incompleteness = incompleteness.combine(from_status(*status));
+                if *status != SemanticInputStatus::Complete {
+                    has_incomplete_status = true;
+                }
+                if *candidate_coverage != CandidateCoverage::Exhaustive {
+                    incompleteness = incompleteness.combine(Incompleteness::Content);
+                    has_incomplete_status = true;
+                }
+            }
+            DispatchStatus::Unavailable { status } => {
+                incompleteness = incompleteness.combine(from_status(*status));
+                has_incomplete_status = true;
+                reasons.push(format!(
+                    "call site {call_id:?} dispatch is unavailable: {status:?}"
+                ));
+            }
+            DispatchStatus::ProviderError { detail } => {
+                incompleteness = incompleteness.combine(Incompleteness::Operational(
+                    DerivationExecutionCause::Provider,
+                ));
+                reasons.push(format!(
+                    "call site {call_id:?} dispatch provider error: {detail}"
+                ));
+            }
+        }
+        for binding in &coverage.bindings {
+            match binding {
+                BindingCoverage::Answered { status } => {
+                    incompleteness = incompleteness.combine(from_status(*status));
+                    if *status != SemanticInputStatus::Complete {
+                        has_incomplete_status = true;
+                    }
+                }
+                BindingCoverage::ProviderError { detail } => {
+                    incompleteness = incompleteness.combine(Incompleteness::Operational(
+                        DerivationExecutionCause::Provider,
+                    ));
+                    reasons.push(format!(
+                        "call site {call_id:?} binding provider error: {detail}"
+                    ));
+                }
+            }
+        }
+    }
+    (incompleteness, reasons, has_incomplete_status)
+}
+
+fn fold_read_incompleteness(
+    mut incompleteness: Incompleteness,
+    reasons: &mut Vec<String>,
+    omissions: &[crate::analyzer::i_analyzer::QueryReadIncomplete],
+) -> Incompleteness {
+    for reason in omissions {
+        if let Some(cause) = reason.execution_cause() {
+            incompleteness = incompleteness.combine(Incompleteness::Operational(cause));
+            reasons.push(format!(
+                "pointer analysis read was incomplete ({cause:?}): {reason:?}"
+            ));
+        }
+    }
+    incompleteness
 }
 
 fn combine_discovery_incompleteness(
@@ -471,28 +600,224 @@ fn modeled_vec_pointer_facts(
     facts
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn analyze(
-    workspace: &WorkspaceAnalyzer,
-    root: &crate::analyzer::semantic::ProcedureHandle,
-    active_models: Option<std::sync::Arc<ActiveSemanticModelSnapshot>>,
-    _guards: Option<&brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::CompiledGuardBindings>,
+/// Single-threaded Phase-1 pointer-safety discovery provider.
+///
+/// Wraps the unchanged executable-mode [`WorkspaceValueFlowProvider`] for
+/// snapshots, dispatch, and call bindings while selecting Rust ownership
+/// procedure interpretations once per `DurableProcedureKey` through the sealed
+/// [`Phase1ClosureOwnershipBuilder`] pinned to `(workspace, active_models)`.
+struct PointerSafetyDiscoveryProvider<'a> {
+    inner: WorkspaceValueFlowProvider<'a>,
+    artifact_collector: Option<SemanticArtifactCollector>,
+    builder: RefCell<Phase1ClosureOwnershipBuilder<'a>>,
+}
+
+impl<'a> PointerSafetyDiscoveryProvider<'a> {
+    fn new(
+        workspace: &'a WorkspaceAnalyzer,
+        active_models: Option<Arc<ActiveSemanticModelSnapshot>>,
+        artifact_collector: Option<SemanticArtifactCollector>,
+    ) -> Self {
+        let icfg = WorkspaceIcfgProvider::with_active_semantic_model_snapshot(
+            workspace,
+            active_models.clone(),
+        );
+        let inner = WorkspaceValueFlowProvider::with_oracle(
+            icfg.oracle().clone(),
+            icfg.behavior_identity(),
+            ValueFlowCache::default(),
+        );
+        Self {
+            inner,
+            artifact_collector,
+            builder: RefCell::new(Phase1ClosureOwnershipBuilder::new(workspace, active_models)),
+        }
+    }
+
+    fn with_collector_request<T>(
+        &self,
+        request: &mut SemanticRequest<'_>,
+        run: impl FnOnce(&mut SemanticRequest<'_>) -> T,
+    ) -> T {
+        if request.artifact_collector.is_some() {
+            return run(request);
+        }
+        let Some(collector) = self.artifact_collector.as_ref() else {
+            return run(request);
+        };
+        struct RestoreCollector<'r, 'a> {
+            request: &'r mut SemanticRequest<'a>,
+        }
+        impl Drop for RestoreCollector<'_, '_> {
+            fn drop(&mut self) {
+                self.request.artifact_collector = None;
+            }
+        }
+        request.artifact_collector = Some(collector.clone());
+        let guard = RestoreCollector { request };
+        run(guard.request)
+    }
+
+    /// Consume this mutable Phase-1 provider and freeze strictly the actually-
+    /// mounted `closure.snapshots` procedures and complete empty-context
+    /// `closure.bindings` edges into a transitively immutable
+    /// [`FrozenClosureOwnershipTable`]. Any Phase-1 nomination not mounted in
+    /// `closure.snapshots` is dropped before Phase 2 starts.
+    fn into_frozen_table(
+        self,
+        closure: &DiscoveredClosure,
+        semantic_budget: &mut SemanticBudget,
+    ) -> Arc<FrozenClosureOwnershipTable<'a>> {
+        let mounted_procedures = closure
+            .snapshots
+            .iter()
+            .map(|snapshot_input| snapshot_input.value().procedure());
+        let complete_candidate_bindings = closure.bindings.iter().filter_map(|binding_input| {
+            if !binding_input.status().is_complete() {
+                return None;
+            }
+            let binding = binding_input.value();
+            if binding.coverage() != CandidateCoverage::Exhaustive
+                || !binding.context().calls().is_empty()
+                || binding.context().was_truncated()
+            {
+                return None;
+            }
+            Some((
+                binding.call().procedure(),
+                binding.call().id(),
+                binding.callee(),
+            ))
+        });
+        self.builder.into_inner().freeze(
+            mounted_procedures,
+            complete_candidate_bindings,
+            semantic_budget,
+        )
+    }
+}
+
+impl ValueFlowProvider for PointerSafetyDiscoveryProvider<'_> {
+    type Error = SemanticProviderError;
+
+    fn procedure_snapshot(
+        &self,
+        procedure: &ProcedureHandle,
+        context: &OracleCallContext,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<SemanticOutcome<ValueFlowSnapshot>, Self::Error> {
+        self.with_collector_request(request, |request| {
+            self.inner.procedure_snapshot(procedure, context, request)
+        })
+    }
+
+    fn resolve_call(
+        &self,
+        call: &CallSiteHandle,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<SemanticOutcome<DispatchResult>, Self::Error> {
+        self.with_collector_request(request, |request| self.inner.resolve_call(call, request))
+    }
+
+    fn call_bindings(
+        &self,
+        call: &CallSiteHandle,
+        candidate: &DispatchCandidate,
+        context: &OracleCallContext,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<SemanticOutcome<CallBindings>, Self::Error> {
+        self.with_collector_request(request, |request| {
+            self.inner.call_bindings(call, candidate, context, request)
+        })
+    }
+
+    fn canonical_procedure(&self, procedure: &ProcedureHandle) -> ProcedureHandle {
+        self.inner.canonical_procedure(procedure)
+    }
+
+    fn selected_executable_procedure(
+        &self,
+        procedure: &ProcedureHandle,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<SemanticOutcome<ProcedureHandle>, Self::Error> {
+        self.with_collector_request(request, |request| {
+            Phase1ClosureOwnershipBuilder::select_in_cell(&self.builder, procedure, request)
+        })
+    }
+}
+
+fn snapshot_has_canonical_root_entry(snapshot: &IcfgSnapshot, root: &ProcedureHandle) -> bool {
+    snapshot.node_ids().any(|id| {
+        snapshot.node(id).is_some_and(|node| {
+            node.point().procedure() == root
+                && node.point().id() == root.semantics().entry_point()
+                && node.call_context().is_empty()
+        })
+    })
+}
+
+fn prepare_icfg_solve_input<'a>(
+    root: &ProcedureHandle,
+    icfg: &'a SemanticOutcome<IcfgSnapshot>,
+) -> Result<Option<IcfgSolveInput<'a>>, String> {
+    let has_valid_root = icfg
+        .available_value()
+        .is_some_and(|snapshot| snapshot_has_canonical_root_entry(snapshot, root));
+    if !has_valid_root {
+        if matches!(icfg, SemanticOutcome::Complete { .. }) {
+            return Err(
+                "pointer ICFG snapshot completed without the canonical root entry node".to_owned(),
+            );
+        }
+        return Ok(None);
+    }
+    let input = IcfgSolveInput::from_outcome(icfg)
+        .map_err(|error| format!("pointer ICFG snapshot has no solve input: {error}"))?;
+    Ok(Some(input))
+}
+
+pub(super) struct PointerClosureDiscovery<'a> {
+    pub(super) workspace: &'a WorkspaceAnalyzer,
+    pub(super) selected_root: ProcedureHandle,
+    pub(super) active_models: Option<Arc<ActiveSemanticModelSnapshot>>,
+    pub(super) artifact_collector: Option<SemanticArtifactCollector>,
+    pub(super) closure: DiscoveredClosure,
+    pub(super) frozen_table: Arc<FrozenClosureOwnershipTable<'a>>,
+    omissions: crate::analyzer::AnalyzerQueryScope<'a>,
+    _model_scope: crate::analyzer::AnalyzerQueryScope<'a>,
+}
+
+impl PointerClosureDiscovery<'_> {
+    pub(super) const fn has_root_snapshot(&self) -> bool {
+        self.closure.root_snapshot.is_some()
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.frozen_table.retained_bytes()
+    }
+}
+
+pub(super) fn discover_pointer_closure<'a>(
+    workspace: &'a WorkspaceAnalyzer,
+    root: &ProcedureHandle,
+    active_models: Option<Arc<ActiveSemanticModelSnapshot>>,
+    artifact_collector: Option<SemanticArtifactCollector>,
     semantic_budget: &mut SemanticBudget,
-    solver_work: brokk_bifrost_flow::dataflow::SolverWork,
-    max_source_bytes: usize,
     cancellation: &CancellationToken,
-) -> Result<RustPointerFindings, String> {
-    let icfg_provider = WorkspaceIcfgProvider::with_active_semantic_model_snapshot(
-        workspace,
+) -> Result<PointerClosureDiscovery<'a>, String> {
+    let _model_scope = crate::analyzer::AnalyzerQueryScope::with_active_semantic_model_snapshot(
+        workspace.analyzer(),
         active_models.clone(),
     );
-    let value_flow_provider = WorkspaceValueFlowProvider::with_oracle(
-        icfg_provider.oracle().clone(),
-        icfg_provider.behavior_identity(),
-        ValueFlowCache::default(),
+    let omissions =
+        crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+    let discovery_provider = PointerSafetyDiscoveryProvider::new(
+        workspace,
+        active_models.clone(),
+        artifact_collector.clone(),
     );
     let closure = discover_closure_with(
-        &value_flow_provider,
+        &discovery_provider,
         root,
         ClosureLimits {
             max_procedures: MAX_CLOSURE_PROCEDURES,
@@ -501,27 +826,120 @@ pub(super) fn analyze(
         cancellation,
     )
     .map_err(|error| format!("pointer procedure closure failed: {error}"))?;
-    let mut incompleteness = if closure.truncated {
-        Incompleteness::Operational(DerivationExecutionCause::Budget)
-    } else {
-        Incompleteness::Content
-    };
-    for status in closure
-        .snapshots
-        .iter()
-        .map(|input| input.status())
-        .chain(closure.bindings.iter().map(|input| input.status()))
+    let frozen_table = discovery_provider.into_frozen_table(&closure, semantic_budget);
+    let selected_root = closure
+        .root_snapshot
+        .map(|index| closure.snapshots[index].value().procedure().clone())
+        .unwrap_or_else(|| root.clone());
+    Ok(PointerClosureDiscovery {
+        workspace,
+        selected_root,
+        active_models,
+        artifact_collector,
+        closure,
+        frozen_table,
+        omissions,
+        _model_scope,
+    })
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn analyze(
+    workspace: &WorkspaceAnalyzer,
+    root: &crate::analyzer::semantic::ProcedureHandle,
+    active_models: Option<std::sync::Arc<ActiveSemanticModelSnapshot>>,
+    guards: Option<&brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::CompiledGuardBindings>,
+    semantic_budget: &mut SemanticBudget,
+    solver_work: brokk_bifrost_flow::dataflow::SolverWork,
+    max_source_bytes: usize,
+    cancellation: &CancellationToken,
+) -> Result<RustPointerFindings, String> {
+    let discovery = discover_pointer_closure(
+        workspace,
+        root,
+        active_models,
+        None,
+        semantic_budget,
+        cancellation,
+    )?;
+    solve_pointer_closure(
+        discovery,
+        guards,
+        semantic_budget,
+        solver_work,
+        max_source_bytes,
+        cancellation,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_pointer_closure<'a>(
+    discovery: PointerClosureDiscovery<'a>,
+    guards: Option<&brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::CompiledGuardBindings>,
+    semantic_budget: &mut SemanticBudget,
+    solver_work: brokk_bifrost_flow::dataflow::SolverWork,
+    max_source_bytes: usize,
+    cancellation: &CancellationToken,
+) -> Result<RustPointerFindings, String> {
+    solve_pointer_closure_inner(
+        discovery,
+        guards,
+        None,
+        semantic_budget,
+        solver_work,
+        max_source_bytes,
+        cancellation,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_pointer_closure_inner<'a>(
+    discovery: PointerClosureDiscovery<'a>,
+    _guards: Option<&brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::CompiledGuardBindings>,
+    seeded_icfg_outcome: Option<SemanticOutcome<IcfgSnapshot>>,
+    semantic_budget: &mut SemanticBudget,
+    solver_work: brokk_bifrost_flow::dataflow::SolverWork,
+    max_source_bytes: usize,
+    cancellation: &CancellationToken,
+) -> Result<RustPointerFindings, String> {
+    let PointerClosureDiscovery {
+        _model_scope,
+        omissions,
+        workspace,
+        selected_root,
+        active_models,
+        artifact_collector,
+        closure,
+        frozen_table,
+    } = discovery;
+    let (mut incompleteness, mut reasons, mut closure_has_incomplete_status) =
+        fold_closure_incompleteness(&closure);
+    if frozen_table
+        .entries()
+        .values()
+        .any(|entry| entry.status() == FrozenSelectionStatus::Unknown)
     {
-        incompleteness = incompleteness.combine(from_status(status));
+        reasons.push("Rust ownership acquisition is unknown".to_owned());
     }
-    for (_, reason) in &closure.skipped {
-        incompleteness = incompleteness.combine(skip_incompleteness(reason));
+    if closure.root_snapshot.is_none() {
+        incompleteness = fold_read_incompleteness(
+            incompleteness,
+            &mut reasons,
+            &omissions.captured_read_incompleteness(),
+        );
+        reasons.push("pointer procedure closure has no root snapshot".to_owned());
+        reasons.sort_unstable();
+        reasons.dedup();
+        return Ok(RustPointerFindings {
+            incompleteness,
+            rows: Vec::new(),
+            complete: false,
+            reasons,
+            retained_source_bytes: 0,
+        });
     }
-    let mut reasons = closure
-        .skipped
-        .iter()
-        .map(|skipped| format!("skipped procedure: {skipped:#?}"))
-        .collect::<Vec<_>>();
+    let root = &selected_root;
     let additional_pointer_facts = active_models
         .as_deref()
         .and_then(ActiveSemanticModelSnapshot::semantic_model_overlay)
@@ -534,30 +952,129 @@ pub(super) fn analyze(
         additional_pointer_facts,
     )
     .map_err(|error| format!("pointer provenance plan failed: {error}"))?;
-    let icfg = icfg_provider
-        .snapshot(
-            root,
-            IcfgSnapshotLimits::default(),
-            &mut SemanticRequest::new(semantic_budget, cancellation),
-        )
-        .map_err(|error| format!("pointer ICFG snapshot failed: {error}"))?;
-    let input = IcfgSolveInput::from_outcome(&icfg)
-        .map_err(|error| format!("pointer ICFG snapshot has no solve input: {error}"))?;
+    let icfg_provider = frozen_table
+        .icfg_provider()
+        .with_artifact_collector(artifact_collector.clone());
+    let icfg = match seeded_icfg_outcome {
+        Some(outcome) => outcome,
+        None => {
+            let mut snapshot_request = SemanticRequest::new(semantic_budget, cancellation);
+            if let Some(collector) = &artifact_collector {
+                snapshot_request = snapshot_request.with_artifact_collector(collector);
+            }
+            icfg_provider
+                .snapshot(root, IcfgSnapshotLimits::default(), &mut snapshot_request)
+                .map_err(|error| format!("pointer ICFG snapshot failed: {error}"))?
+        }
+    };
+    let Some(input) = prepare_icfg_solve_input(root, &icfg)? else {
+        let icfg_status = SemanticInputStatus::from_outcome(&icfg);
+        incompleteness = incompleteness.combine(from_status(icfg_status));
+        incompleteness = fold_read_incompleteness(
+            incompleteness,
+            &mut reasons,
+            &omissions.captured_read_incompleteness(),
+        );
+        reasons.push(format!(
+            "pointer ICFG snapshot stopped before canonical root entry: {icfg_status:?}"
+        ));
+        reasons.sort_unstable();
+        reasons.dedup();
+        return Ok(RustPointerFindings {
+            incompleteness,
+            rows: Vec::new(),
+            complete: false,
+            reasons,
+            retained_source_bytes: 0,
+        });
+    };
     incompleteness = incompleteness.combine(from_status(input.status()));
+    if input.status() != SemanticInputStatus::Complete {
+        closure_has_incomplete_status = true;
+    }
     let mut solver_budget = SolverBudget::new(solver_work);
-    let result = solve_pointer_provenance_on_snapshot(
+    let result = match solve_pointer_provenance_on_snapshot(
         &icfg_provider,
         &plan,
         input,
         OracleLimits::default(),
         semantic_budget,
         &mut DataflowRequest::new(&mut solver_budget, cancellation),
-    )
-    .map_err(|error| format!("pointer provenance solver failed: {error}"))?;
+    ) {
+        Ok(result) => result,
+        Err(ValueFlowSolveError::CaptureProjectionCancelled) => {
+            incompleteness = incompleteness.combine(Incompleteness::Operational(
+                DerivationExecutionCause::Cancelled,
+            ));
+            incompleteness = fold_read_incompleteness(
+                incompleteness,
+                &mut reasons,
+                &omissions.captured_read_incompleteness(),
+            );
+            reasons.push("pointer provenance capture projection cancelled".to_owned());
+            reasons.sort_unstable();
+            reasons.dedup();
+            return Ok(RustPointerFindings {
+                incompleteness,
+                rows: Vec::new(),
+                complete: false,
+                reasons,
+                retained_source_bytes: 0,
+            });
+        }
+        Err(ValueFlowSolveError::CaptureProjectionBudgetExceeded(exceeded)) => {
+            incompleteness = incompleteness.combine(Incompleteness::Operational(
+                DerivationExecutionCause::Budget,
+            ));
+            incompleteness = fold_read_incompleteness(
+                incompleteness,
+                &mut reasons,
+                &omissions.captured_read_incompleteness(),
+            );
+            reasons.push(format!(
+                "pointer provenance capture projection exceeded budget: {exceeded}"
+            ));
+            reasons.sort_unstable();
+            reasons.dedup();
+            return Ok(RustPointerFindings {
+                incompleteness,
+                rows: Vec::new(),
+                complete: false,
+                reasons,
+                retained_source_bytes: 0,
+            });
+        }
+        Err(ValueFlowSolveError::Snapshot(DataflowError::MissingIcfgSnapshot { status })) => {
+            incompleteness = incompleteness.combine(from_status(status));
+            incompleteness = fold_read_incompleteness(
+                incompleteness,
+                &mut reasons,
+                &omissions.captured_read_incompleteness(),
+            );
+            reasons.push(format!(
+                "pointer provenance solver lacked traversable snapshot: {status:?}"
+            ));
+            reasons.sort_unstable();
+            reasons.dedup();
+            return Ok(RustPointerFindings {
+                incompleteness,
+                rows: Vec::new(),
+                complete: false,
+                reasons,
+                retained_source_bytes: 0,
+            });
+        }
+        Err(error) => return Err(format!("pointer provenance solver failed: {error}")),
+    };
 
     incompleteness =
         combine_discovery_incompleteness(incompleteness, result.value_flow().discovery_status());
-    if !result.is_complete() {
+    incompleteness = fold_read_incompleteness(
+        incompleteness,
+        &mut reasons,
+        &omissions.captured_read_incompleteness(),
+    );
+    if !result.is_complete() || closure_has_incomplete_status {
         reasons.push("value-flow discovery is incomplete".to_owned());
     }
     let global_reasons = reasons.clone();
@@ -653,13 +1170,15 @@ pub(super) fn analyze(
                     CollectedPointerSource::Omitted => (Vec::new(), None, 1),
                 };
                 let proof = if path_proven { "proven" } else { "unproven" };
-                let completeness =
-                    if access.is_complete() && result.is_complete() && unavailable_source.is_none()
-                    {
-                        "complete"
-                    } else {
-                        "partial"
-                    };
+                let completeness = if access.is_complete()
+                    && result.is_complete()
+                    && global_reasons.is_empty()
+                    && unavailable_source.is_none()
+                {
+                    "complete"
+                } else {
+                    "partial"
+                };
                 let incomplete_reasons = if completeness == "partial" {
                     global_reasons
                         .iter()
@@ -1771,5 +2290,1123 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[hardwon(
+        "#15452: closure.coverage errors and no-payload bindings must mark pointer analysis incomplete with their operational cause"
+    )]
+    fn closure_coverage_errors_and_no_payload_bindings_mark_pointer_analysis_incomplete() {
+        use crate::analyzer::AnalyzerConfig;
+        use crate::analyzer::semantic::{
+            CallSiteId, SemanticBudgetDimension, SemanticBudgetExceeded,
+        };
+        use crate::structural::search::tests::inline_project::InlineTestProject;
+        use brokk_bifrost_flow::dataflow::SemanticInputStatus;
+        use brokk_bifrost_flow::value_flow::{
+            BindingCoverage, CallSiteCoverage, DiscoveredClosure, DispatchStatus,
+        };
+
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"cov-fold\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file("src/lib.rs", "pub fn f() {}\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig {
+            parallelism: Some(1),
+            ..AnalyzerConfig::default()
+        });
+        let file = ProjectFile::new(project.root().to_path_buf(), "src/lib.rs");
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .expect("materialize fixture")
+            .available_value()
+            .expect("complete fixture")
+            .clone();
+        let proc_key = artifact
+            .procedure_handle(artifact.procedures()[0].id())
+            .expect("procedure exists")
+            .durable_key();
+
+        let empty_closure = || DiscoveredClosure {
+            procedures: Vec::new(),
+            snapshots: Vec::new(),
+            bindings: Vec::new(),
+            coverage: Default::default(),
+            certified_dispatch_reads: Default::default(),
+            skipped: Vec::new(),
+            boundaries: Vec::new(),
+            summary_cuts: Vec::new(),
+            truncated: false,
+            root_snapshot: None,
+            reuse: crate::analyzer::reuse_verdict::ReuseVerdict::Content,
+        };
+        let call_key = (proc_key, CallSiteId::new(0));
+
+        // 1. BindingCoverage::ProviderError with no closure.bindings entry.
+        let mut binding_err = empty_closure();
+        binding_err.coverage.insert(
+            call_key.clone(),
+            CallSiteCoverage {
+                entered: Vec::new(),
+                has_uncovered_boundary: false,
+                truncated: false,
+                complete_receiver_hint_refinable: false,
+                dispatch: DispatchStatus::Resolved {
+                    status: SemanticInputStatus::Complete,
+                    coverage: crate::analyzer::semantic::CandidateCoverage::Exhaustive,
+                },
+                bindings: vec![BindingCoverage::ProviderError {
+                    detail: "reseal failed".into(),
+                }],
+            },
+        );
+        let (incompleteness, reasons, has_incomplete) = fold_closure_incompleteness(&binding_err);
+        assert_eq!(
+            incompleteness,
+            Incompleteness::Operational(DerivationExecutionCause::Provider)
+        );
+        assert!(!has_incomplete);
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason.contains("reseal failed")),
+            "{reasons:?}"
+        );
+
+        // 2. No-payload BindingCoverage::Answered with ExceededBudget.
+        let mut binding_budget = empty_closure();
+        binding_budget.coverage.insert(
+            call_key.clone(),
+            CallSiteCoverage {
+                entered: Vec::new(),
+                has_uncovered_boundary: false,
+                truncated: false,
+                complete_receiver_hint_refinable: false,
+                dispatch: DispatchStatus::Resolved {
+                    status: SemanticInputStatus::Complete,
+                    coverage: crate::analyzer::semantic::CandidateCoverage::Exhaustive,
+                },
+                bindings: vec![BindingCoverage::Answered {
+                    status: SemanticInputStatus::ExceededBudget {
+                        exceeded: SemanticBudgetExceeded::new(
+                            SemanticBudgetDimension::OwnedTextBytes,
+                            5,
+                            10,
+                        ),
+                    },
+                }],
+            },
+        );
+        let (incompleteness, _reasons, has_incomplete) =
+            fold_closure_incompleteness(&binding_budget);
+        assert_eq!(
+            incompleteness,
+            Incompleteness::Operational(DerivationExecutionCause::Budget)
+        );
+        assert!(
+            has_incomplete,
+            "no-payload non-Complete binding must mark closure incomplete"
+        );
+
+        // 3. DispatchStatus::ProviderError.
+        let mut dispatch_err = empty_closure();
+        dispatch_err.coverage.insert(
+            call_key.clone(),
+            CallSiteCoverage {
+                entered: Vec::new(),
+                has_uncovered_boundary: false,
+                truncated: false,
+                complete_receiver_hint_refinable: false,
+                dispatch: DispatchStatus::ProviderError {
+                    detail: "dispatch backend error".into(),
+                },
+                bindings: Vec::new(),
+            },
+        );
+        let (incompleteness, reasons, _) = fold_closure_incompleteness(&dispatch_err);
+        assert_eq!(
+            incompleteness,
+            Incompleteness::Operational(DerivationExecutionCause::Provider)
+        );
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason.contains("dispatch backend error")),
+            "{reasons:?}"
+        );
+
+        // 4. Bare CandidateCoverage::Truncated / coverage.truncated stays
+        // Incompleteness::Content + incomplete (never Operational(Budget) alone),
+        // while explicit closure.truncated (procedure cap) is Operational(Budget).
+        let mut truncated = empty_closure();
+        truncated.coverage.insert(
+            call_key.clone(),
+            CallSiteCoverage {
+                entered: Vec::new(),
+                has_uncovered_boundary: false,
+                truncated: true,
+                complete_receiver_hint_refinable: false,
+                dispatch: DispatchStatus::Resolved {
+                    status: SemanticInputStatus::Complete,
+                    coverage: crate::analyzer::semantic::CandidateCoverage::Truncated,
+                },
+                bindings: Vec::new(),
+            },
+        );
+        let (incompleteness, _reasons, has_incomplete) = fold_closure_incompleteness(&truncated);
+        assert_eq!(incompleteness, Incompleteness::Content);
+        assert!(
+            has_incomplete,
+            "bare CandidateCoverage::Truncated must mark closure incomplete"
+        );
+
+        let mut procedure_cap = empty_closure();
+        procedure_cap.truncated = true;
+        procedure_cap.coverage.insert(
+            call_key,
+            CallSiteCoverage {
+                entered: Vec::new(),
+                has_uncovered_boundary: true,
+                truncated: true,
+                complete_receiver_hint_refinable: false,
+                dispatch: DispatchStatus::Resolved {
+                    status: SemanticInputStatus::Complete,
+                    coverage: crate::analyzer::semantic::CandidateCoverage::Open,
+                },
+                bindings: Vec::new(),
+            },
+        );
+        let (incompleteness, reasons, has_incomplete) = fold_closure_incompleteness(&procedure_cap);
+        assert_eq!(
+            incompleteness,
+            Incompleteness::Operational(DerivationExecutionCause::Budget),
+            "content gaps must combine without overwriting an operational budget cause"
+        );
+        assert!(has_incomplete);
+        assert!(!reasons.is_empty(), "{reasons:?}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#15452: stale-syntax SemanticEvidenceUnavailable during ownership selection must classify as Operational(Provider) at both pointer boundaries"
+    )]
+    fn stale_syntax_semantic_evidence_unavailable_classifies_as_operational_provider() {
+        use crate::analyzer::{AnalyzerConfig, AnalyzerQueryScope};
+        use crate::structural::search::CodeQuerySemanticLimits;
+        use crate::structural::search::semantic::SemanticQueryContext;
+        use crate::structural::search::tests::inline_project::InlineTestProject;
+
+        const ORIGINAL_SOURCE: &str = r#"
+pub fn f(x: i64) -> *const i64 {
+    let local: i64 = x;
+    let p: *const i64 = &local;
+    println!("{}", { struct X; 1 });
+    let owner: Box<i64> = Box::new(x);
+    let heap_p = Box::into_raw(owner);
+    let rebuilt = unsafe { Box::from_raw(heap_p) };
+    drop(rebuilt);
+    p
+}
+"#;
+        const STALE_MODIFIED_SOURCE: &str = r#"
+// modified after base artifact materialization
+pub fn f(x: i64) -> *const i64 {
+    let local: i64 = x;
+    let p: *const i64 = &local;
+    println!("{}", { struct X; 1 });
+    let owner: Box<i64> = Box::new(x);
+    let heap_p = Box::into_raw(owner);
+    let rebuilt = unsafe { Box::from_raw(heap_p) };
+    drop(rebuilt);
+    p
+}
+"#;
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"stale-ownership\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file("src/lib.rs", ORIGINAL_SOURCE)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig {
+            parallelism: Some(1),
+            ..AnalyzerConfig::default()
+        });
+        let file = ProjectFile::new(project.root().to_path_buf(), "src/lib.rs");
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .expect("materialize original artifact")
+            .available_value()
+            .expect("complete original artifact")
+            .clone();
+        let stale_base = artifact
+            .procedures()
+            .iter()
+            .find(|proc| proc.locator().declaration().last_segment_name() == Some("f"))
+            .and_then(|proc| artifact.procedure_handle(proc.id()))
+            .expect("procedure f exists");
+
+        // Overwrite the file on disk while keeping the same workspace generation
+        // so prepared ownership syntax reads a different SHA-256 than `stale_base`,
+        // triggering `QueryReadIncomplete::SemanticEvidenceUnavailable("ownership syntax differs from base artifact")`.
+        std::fs::write(project.root().join("src/lib.rs"), STALE_MODIFIED_SOURCE)
+            .expect("overwrite src/lib.rs");
+
+        // Boundary 1: SemanticQueryContext::select_ownership_procedure.
+        let mut ctx =
+            SemanticQueryContext::new(&workspace, None, CodeQuerySemanticLimits::default());
+        let selected = ctx.select_ownership_procedure(&file, stale_base.clone());
+        assert!(selected.is_some(), "fallback base handle is returned");
+        let diagnostics = ctx.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diag| {
+                diag.code == super::super::CodeQueryDiagnosticCode::SemanticAnalysisPartial
+                    && diag.incompleteness
+                        == Incompleteness::Operational(DerivationExecutionCause::Provider)
+            }),
+            "select_ownership_procedure must classify SemanticEvidenceUnavailable as Operational(Provider): {diagnostics:#?}"
+        );
+
+        // Boundary 2: canonical read-incompleteness folding in rust_pointer_safety
+        // classifies every operational QueryReadIncomplete variant via
+        // `QueryReadIncomplete::execution_cause()`, never downgrading them to Content.
+        use crate::analyzer::i_analyzer::QueryReadIncomplete;
+        for (omission, expected_cause) in [
+            (
+                QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    "ownership syntax differs from base artifact".into(),
+                ),
+                DerivationExecutionCause::Provider,
+            ),
+            (
+                QueryReadIncomplete::SemanticModelsPending,
+                DerivationExecutionCause::Provider,
+            ),
+            (
+                QueryReadIncomplete::StoreFailure(crate::analyzer::store::StoreError::new(
+                    "store read failed",
+                )),
+                DerivationExecutionCause::Provider,
+            ),
+            (
+                QueryReadIncomplete::InternalInvariant("unexpected state"),
+                DerivationExecutionCause::Provider,
+            ),
+            (
+                QueryReadIncomplete::ProofStopped {
+                    reason: "non-deterministic proof stop",
+                    cause: None,
+                },
+                DerivationExecutionCause::Provider,
+            ),
+            (
+                QueryReadIncomplete::ProofStopped {
+                    reason: "ownership lexical guard acquisition stopped",
+                    cause: Some(DerivationExecutionCause::Budget),
+                },
+                DerivationExecutionCause::Budget,
+            ),
+            (
+                QueryReadIncomplete::Cancelled,
+                DerivationExecutionCause::Cancelled,
+            ),
+        ] {
+            let mut reasons = Vec::new();
+            let folded =
+                fold_read_incompleteness(Incompleteness::Content, &mut reasons, &[omission]);
+            assert_eq!(
+                folded,
+                Incompleteness::Operational(expected_cause),
+                "operational omission must not be misclassified as Content"
+            );
+            assert!(
+                !reasons.is_empty(),
+                "operational omission must record a reason so pointer findings cannot be complete"
+            );
+        }
+
+        // End-to-end Boundary 2: rust_pointer_safety::analyze on a non-stale
+        // caller whose callee file became stale on disk records the operational
+        // Provider failure and returns incomplete findings.
+        let project2 = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"stale-callee\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file(
+                "src/lib.rs",
+                "mod helper;\npub fn caller() { let _ = helper::f(1); }\n",
+            )
+            .file("src/helper.rs", ORIGINAL_SOURCE)
+            .build();
+        let ws2 = project2.workspace_analyzer(AnalyzerConfig {
+            parallelism: Some(1),
+            ..AnalyzerConfig::default()
+        });
+        let lib_file = ProjectFile::new(project2.root().to_path_buf(), "src/lib.rs");
+        let helper_file = ProjectFile::new(project2.root().to_path_buf(), "src/helper.rs");
+        let mut b2 = SemanticBudget::default();
+        let lib_art = ws2
+            .materialize_program_semantics(
+                &lib_file,
+                &mut SemanticRequest::new(&mut b2, &cancellation),
+            )
+            .expect("materialize lib")
+            .available_value()
+            .expect("complete lib")
+            .clone();
+        let _helper_art = ws2
+            .materialize_program_semantics(
+                &helper_file,
+                &mut SemanticRequest::new(&mut b2, &cancellation),
+            )
+            .expect("materialize helper")
+            .available_value()
+            .expect("complete helper")
+            .clone();
+        let caller = lib_art
+            .procedures()
+            .iter()
+            .find(|proc| proc.locator().declaration().last_segment_name() == Some("caller"))
+            .and_then(|proc| lib_art.procedure_handle(proc.id()))
+            .expect("caller exists");
+        std::fs::write(project2.root().join("src/helper.rs"), STALE_MODIFIED_SOURCE)
+            .expect("overwrite src/helper.rs");
+        let _scope = AnalyzerQueryScope::new(ws2.analyzer());
+        let findings = analyze(
+            &ws2,
+            &caller,
+            None,
+            None,
+            &mut SemanticBudget::default(),
+            SolverBudget::default().limits(),
+            1024 * 1024,
+            &cancellation,
+        )
+        .expect("pointer analysis returns partial findings when callee syntax is stale");
+        assert!(
+            !findings.complete,
+            "stale callee must mark pointer findings incomplete: reasons={:?}",
+            findings.reasons
+        );
+        assert_eq!(
+            findings.incompleteness,
+            Incompleteness::Operational(DerivationExecutionCause::Provider),
+            "rust_pointer_safety::analyze must classify stale callee as Operational(Provider): reasons={:?}",
+            findings.reasons
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#15452: prepare_icfg_solve_input preserves typed Budget/Cancelled stops for valueless and rootless partial snapshots, rejects Complete without root, and keeps valid nonempty partials"
+    )]
+    fn prepare_icfg_solve_input_preserves_typed_stops_and_rejects_rootless_complete_snapshot() {
+        use crate::analyzer::semantic::{
+            SemanticBudgetDimension, SemanticBudgetExceeded, SemanticOutcome,
+        };
+        use crate::analyzer::{AnalyzerConfig, AnalyzerQueryScope};
+        use crate::structural::search::tests::inline_project::InlineTestProject;
+
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"rootless-icfg-guard\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file("src/lib.rs", "pub fn a() {}\npub fn b() {}\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig {
+            parallelism: Some(1),
+            ..AnalyzerConfig::default()
+        });
+        let file = ProjectFile::new(project.root().to_path_buf(), "src/lib.rs");
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .expect("materialize fixture")
+            .available_value()
+            .expect("complete fixture")
+            .clone();
+        let proc_named = |name: &str| {
+            artifact
+                .procedures()
+                .iter()
+                .find(|proc| proc.locator().declaration().last_segment_name() == Some(name))
+                .and_then(|proc| artifact.procedure_handle(proc.id()))
+                .unwrap_or_else(|| panic!("procedure `{name}` exists"))
+        };
+        let proc_a = proc_named("a");
+        let proc_b = proc_named("b");
+        let provider = WorkspaceIcfgProvider::new(&workspace);
+        let snap_a = provider
+            .snapshot(
+                &proc_a,
+                IcfgSnapshotLimits::default(),
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .expect("snapshot a")
+            .available_value()
+            .expect("a snapshot available")
+            .clone();
+        let snap_b = provider
+            .snapshot(
+                &proc_b,
+                IcfgSnapshotLimits::default(),
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .expect("snapshot b")
+            .available_value()
+            .expect("b snapshot available")
+            .clone();
+        let exceeded = SemanticBudgetExceeded::new(SemanticBudgetDimension::OwnedTextBytes, 1, 2);
+
+        // 1. Valueless ExceededBudget -> Ok(None) (RQL preserves Operational(Budget), never Provider).
+        let valueless_budget = SemanticOutcome::<IcfgSnapshot>::ExceededBudget {
+            partial: None,
+            exceeded,
+            work: SemanticWork::default(),
+        };
+        assert!(
+            prepare_icfg_solve_input(&proc_a, &valueless_budget)
+                .expect("valueless budget is not a provider invariant error")
+                .is_none()
+        );
+
+        // 2. Empty-partial ExceededBudget (rootless) -> Ok(None) (never RootMismatch -> Provider).
+        let empty_partial_budget = SemanticOutcome::ExceededBudget {
+            partial: Some(IcfgSnapshot::empty()),
+            exceeded,
+            work: SemanticWork::default(),
+        };
+        assert!(
+            prepare_icfg_solve_input(&proc_a, &empty_partial_budget)
+                .expect("rootless partial budget is not a provider invariant error")
+                .is_none()
+        );
+
+        // 3. Rootless Cancelled (both partial: None and empty partial) -> Ok(None).
+        let valueless_cancel = SemanticOutcome::<IcfgSnapshot>::Cancelled {
+            partial: None,
+            work: SemanticWork::default(),
+        };
+        assert!(
+            prepare_icfg_solve_input(&proc_a, &valueless_cancel)
+                .expect("valueless cancel is not a provider invariant error")
+                .is_none()
+        );
+        let empty_partial_cancel = SemanticOutcome::Cancelled {
+            partial: Some(IcfgSnapshot::empty()),
+            work: SemanticWork::default(),
+        };
+        assert!(
+            prepare_icfg_solve_input(&proc_a, &empty_partial_cancel)
+                .expect("rootless partial cancel is not a provider invariant error")
+                .is_none()
+        );
+
+        // 4. Genuinely Complete snapshot missing canonical root (empty or wrong root) -> Err (provider invariant error).
+        let complete_empty = SemanticOutcome::Complete {
+            value: IcfgSnapshot::empty(),
+            work: SemanticWork::default(),
+        };
+        assert!(
+            prepare_icfg_solve_input(&proc_a, &complete_empty).is_err(),
+            "Complete empty snapshot must fail with provider invariant error"
+        );
+        let complete_wrong_root = SemanticOutcome::Complete {
+            value: snap_b,
+            work: SemanticWork::default(),
+        };
+        assert!(
+            prepare_icfg_solve_input(&proc_a, &complete_wrong_root).is_err(),
+            "Complete mismatched-root snapshot must fail with provider invariant error"
+        );
+
+        // 5. Nonempty partial snapshot WITH canonical root -> Ok(Some(input)) preserving typed status.
+        let valid_partial_budget = SemanticOutcome::ExceededBudget {
+            partial: Some(snap_a.clone()),
+            exceeded,
+            work: SemanticWork::default(),
+        };
+        let input_budget = prepare_icfg_solve_input(&proc_a, &valid_partial_budget)
+            .expect("valid partial budget succeeds")
+            .expect("canonical root present");
+        assert!(matches!(
+            input_budget.status(),
+            SemanticInputStatus::ExceededBudget { .. }
+        ));
+
+        let valid_partial_unknown = SemanticOutcome::Unknown {
+            partial: Some(snap_a.clone()),
+            work: SemanticWork::default(),
+        };
+        let input_unknown = prepare_icfg_solve_input(&proc_a, &valid_partial_unknown)
+            .expect("valid partial unknown succeeds")
+            .expect("canonical root present");
+        assert_eq!(input_unknown.status(), SemanticInputStatus::Unknown);
+
+        // 6. End-to-end RQL boundary: Phase-2 Cancelled and ExceededBudget return
+        // Ok(RustPointerFindings) with Operational(Cancelled) / Operational(Budget),
+        // never Err / Operational(Provider).
+        let _scope = AnalyzerQueryScope::new(workspace.analyzer());
+        let discovery = discover_pointer_closure(
+            &workspace,
+            &proc_a,
+            None,
+            None,
+            &mut SemanticBudget::default(),
+            &cancellation,
+        )
+        .expect("phase 1 discovery succeeds");
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        let cancelled_findings = solve_pointer_closure(
+            discovery,
+            None,
+            &mut SemanticBudget::default(),
+            SolverBudget::default().limits(),
+            1024 * 1024,
+            &cancelled,
+        )
+        .expect("cancelled phase 2 returns incomplete findings, not Provider error");
+        assert!(!cancelled_findings.complete);
+        assert_eq!(
+            cancelled_findings.incompleteness,
+            Incompleteness::Operational(DerivationExecutionCause::Cancelled)
+        );
+
+        let discovery2 = discover_pointer_closure(
+            &workspace,
+            &proc_a,
+            None,
+            None,
+            &mut SemanticBudget::default(),
+            &cancellation,
+        )
+        .expect("second phase 1 discovery succeeds");
+        let mut tiny_budget =
+            SemanticBudget::new(SemanticBudget::uniform(1).unwrap().limits()).unwrap();
+        let budget_findings = solve_pointer_closure(
+            discovery2,
+            None,
+            &mut tiny_budget,
+            SolverBudget::default().limits(),
+            1024 * 1024,
+            &cancellation,
+        )
+        .expect("budget-exhausted phase 2 returns incomplete findings, not Provider error");
+        assert!(!budget_findings.complete);
+        assert_eq!(
+            budget_findings.incompleteness,
+            Incompleteness::Operational(DerivationExecutionCause::Budget)
+        );
+
+        // 7. End-to-end seeded partial snapshots passed directly into
+        // `solve_pointer_provenance_on_snapshot`: CaptureProjectionCancelled ->
+        // Operational(Cancelled) and CaptureProjectionBudgetExceeded ->
+        // Operational(Budget), never Operational(Provider).
+        let discovery_seeded_cancel = discover_pointer_closure(
+            &workspace,
+            &proc_a,
+            None,
+            None,
+            &mut SemanticBudget::default(),
+            &cancellation,
+        )
+        .expect("seeded cancel phase 1 succeeds");
+        let seeded_cancelled_findings = solve_pointer_closure_inner(
+            discovery_seeded_cancel,
+            None,
+            Some(SemanticOutcome::Cancelled {
+                partial: Some(snap_a.clone()),
+                work: SemanticWork::default(),
+            }),
+            &mut SemanticBudget::default(),
+            SolverBudget::default().limits(),
+            1024 * 1024,
+            &cancelled,
+        )
+        .expect("seeded Cancelled(Some(snapshot)) must not stringify to Provider error");
+        assert!(!seeded_cancelled_findings.complete);
+        assert_eq!(
+            seeded_cancelled_findings.incompleteness,
+            Incompleteness::Operational(DerivationExecutionCause::Cancelled)
+        );
+        assert!(
+            seeded_cancelled_findings
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("capture projection cancelled")),
+            "expected typed capture-projection cancellation reason: {:#?}",
+            seeded_cancelled_findings.reasons
+        );
+
+        let discovery_seeded_budget = discover_pointer_closure(
+            &workspace,
+            &proc_a,
+            None,
+            None,
+            &mut SemanticBudget::default(),
+            &cancellation,
+        )
+        .expect("seeded budget phase 1 succeeds");
+        let zero_capture_work = brokk_bifrost_flow::dataflow::SolverWork {
+            callback_rows: 0,
+            ..SolverBudget::default().limits()
+        };
+        let seeded_budget_findings = solve_pointer_closure_inner(
+            discovery_seeded_budget,
+            None,
+            Some(SemanticOutcome::Unknown {
+                partial: Some(snap_a),
+                work: SemanticWork::default(),
+            }),
+            &mut SemanticBudget::default(),
+            zero_capture_work,
+            1024 * 1024,
+            &cancellation,
+        )
+        .expect("seeded partial with refused capture grant must not stringify to Provider error");
+        assert!(!seeded_budget_findings.complete);
+        assert_eq!(
+            seeded_budget_findings.incompleteness,
+            Incompleteness::Operational(DerivationExecutionCause::Budget)
+        );
+        assert!(
+            seeded_budget_findings
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("capture projection exceeded budget")),
+            "expected typed capture-projection budget reason: {:#?}",
+            seeded_budget_findings.reasons
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#15452+#7262: PointerSafetyDiscoveryProvider replays reads on hit, enforces early/late cancellation, fails closed on materialization conflicts, and filters frozen table strictly to mounted snapshots and complete empty-context bindings"
+    )]
+    fn phase1_discovery_hit_replays_reads_handles_conflicts_and_normalizes_late_cancellation() {
+        use crate::analyzer::i_analyzer::capture_query_reads;
+        use crate::analyzer::semantic::{
+            CallBindings, CallSiteId, SemanticBudgetDimension, SemanticBudgetExceeded,
+            SemanticOutcome,
+        };
+        use crate::analyzer::{AnalyzerConfig, AnalyzerQueryScope};
+        use crate::structural::search::tests::inline_project::InlineTestProject;
+
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"phase1-conformance\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file(
+                "src/lib.rs",
+                concat!(
+                    "pub fn mounted_caller() { mounted_callee(); }\n",
+                    "pub fn mounted_callee() {}\n",
+                    "pub fn unmounted_nomination() {}\n",
+                ),
+            )
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig {
+            parallelism: Some(1),
+            ..AnalyzerConfig::default()
+        });
+        let file = ProjectFile::new(project.root().to_path_buf(), "src/lib.rs");
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .expect("materialize fixture")
+            .available_value()
+            .expect("complete fixture")
+            .clone();
+        let proc_named = |name: &str| {
+            artifact
+                .procedures()
+                .iter()
+                .find(|proc| proc.locator().declaration().last_segment_name() == Some(name))
+                .and_then(|proc| artifact.procedure_handle(proc.id()))
+                .unwrap_or_else(|| panic!("procedure `{name}` exists"))
+        };
+        let caller = proc_named("mounted_caller");
+        let callee = proc_named("mounted_callee");
+        let unmounted = proc_named("unmounted_nomination");
+
+        // Build an alias-equivalent Arc_2 for `caller` from a second analyzer
+        // over the same project (different Arc::as_ptr, identical
+        // DurableProcedureKey and native_materialization_id).
+        let alias_workspace = project.workspace_analyzer(AnalyzerConfig {
+            parallelism: Some(1),
+            ..AnalyzerConfig::default()
+        });
+        let alias_artifact = alias_workspace
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+            )
+            .expect("materialize alias fixture")
+            .available_value()
+            .expect("complete alias fixture")
+            .clone();
+        assert!(!Arc::ptr_eq(&artifact, &alias_artifact));
+        let alias_caller = alias_artifact
+            .procedure_handle(caller.id())
+            .expect("alias caller exists");
+        assert!(crate::analyzer::semantic::service::same_selected_body(
+            &caller,
+            &alias_caller
+        ));
+
+        let _scope = AnalyzerQueryScope::new(workspace.analyzer());
+        let provider = PointerSafetyDiscoveryProvider::new(&workspace, None, None);
+
+        // 1. Cold miss vs warm hit (via alias_caller) full-channel read-set
+        // parity (#7262): compare digest, sorted keys, channels, and
+        // incomplete_reasons.
+        let ((miss_outcome, miss_reads), miss_receipt) =
+            crate::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(
+                workspace.analyzer(),
+                || {
+                    capture_query_reads(workspace.analyzer(), || {
+                        provider.selected_executable_procedure(
+                            &caller,
+                            &mut SemanticRequest::new(&mut budget, &cancellation),
+                        )
+                    })
+                },
+            );
+        let miss_handle = miss_outcome
+            .expect("cold selection succeeds")
+            .available_value()
+            .expect("cold selection produces handle")
+            .clone();
+        let ((hit_outcome, hit_reads), hit_receipt) =
+            crate::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(
+                workspace.analyzer(),
+                || {
+                    capture_query_reads(workspace.analyzer(), || {
+                        provider.selected_executable_procedure(
+                            &alias_caller,
+                            &mut SemanticRequest::new(&mut budget, &cancellation),
+                        )
+                    })
+                },
+            );
+        let hit_handle = hit_outcome
+            .expect("warm alias hit succeeds")
+            .available_value()
+            .expect("warm alias hit produces handle")
+            .clone();
+        assert!(
+            Arc::ptr_eq(miss_handle.artifact(), hit_handle.artifact()),
+            "warm hit must return the stored canonical handle, never the incoming alias"
+        );
+        assert_eq!(
+            hit_reads.digest(),
+            miss_reads.digest(),
+            "Phase-1 hit must replay the exact captured read digest of the cold miss"
+        );
+        let mut miss_keys = miss_reads.keys();
+        miss_keys.sort();
+        let mut hit_keys = hit_reads.keys();
+        hit_keys.sort();
+        assert_eq!(
+            hit_keys, miss_keys,
+            "Phase-1 hit must replay the exact ReadKey set of the cold miss"
+        );
+        assert_eq!(
+            hit_reads.channels(),
+            miss_reads.channels(),
+            "Phase-1 hit must replay the exact ReadChannels of the cold miss"
+        );
+        assert_eq!(
+            hit_receipt.incomplete_reasons(),
+            miss_receipt.incomplete_reasons(),
+            "Phase-1 hit must replay the exact incomplete_reasons of the cold miss"
+        );
+
+        // 2. Early cancellation gate on Phase-1 hit returns Cancelled without a handle.
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        let cancelled_hit = provider
+            .selected_executable_procedure(
+                &caller,
+                &mut SemanticRequest::new(&mut budget, &cancelled),
+            )
+            .expect("cancelled hit returns typed Cancelled");
+        assert!(matches!(
+            cancelled_hit,
+            SemanticOutcome::Cancelled { partial: None, .. }
+        ));
+
+        // 3. Real Phase-1 late-cancellation DURING selection (NOT pre-cancelled!):
+        // pass a token that stays uncancelled through the entry gate and trips
+        // during `select_pointer_closure_ownership`, exercising the
+        // post-acquisition normalization branch and verifying nothing is cached.
+        let late_cancel = CancellationToken::cancel_after_checks_for_test(2);
+        assert!(
+            !late_cancel.cancel_after_checks_tripped_for_test(),
+            "token must not be tripped before selection starts"
+        );
+        let late_cancel_miss = provider
+            .selected_executable_procedure(
+                &unmounted,
+                &mut SemanticRequest::new(&mut budget, &late_cancel),
+            )
+            .expect("late-cancelled miss returns typed Cancelled");
+        assert!(
+            late_cancel.cancel_after_checks_tripped_for_test(),
+            "token must trip DURING selection rather than at the pre-cancelled entry gate"
+        );
+        assert!(matches!(
+            late_cancel_miss,
+            SemanticOutcome::Cancelled { partial: None, .. }
+        ));
+        let (unmounted_key, _) =
+            crate::analyzer::semantic::service::native_procedure_lookup_key(&unmounted);
+        assert!(
+            !provider
+                .builder
+                .borrow()
+                .contains_key_for_test(&unmounted_key),
+            "late-cancelled miss must never be cached into the Phase-1 builder"
+        );
+
+        // 4. Phase-1 materialization conflict on an already-present DurableProcedureKey
+        // fails closed without overwriting or reselecting.
+        let (callee_key, saved_mat) =
+            crate::analyzer::semantic::service::native_procedure_lookup_key(&callee);
+        let original_entry_count = provider.builder.borrow().entry_count_for_test();
+        {
+            // Nominate `callee` legitimately first, then replace its stored
+            // native_materialization_id with a distinct digest via the
+            // test-support hook to simulate a conflicting same-key materialization.
+            let _ = provider
+                .selected_executable_procedure(
+                    &callee,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .expect("callee selection succeeds");
+            let other_project = InlineTestProject::with_language(Language::Rust)
+                .file(
+                    "Cargo.toml",
+                    "[package]\nname = \"other-mat\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                )
+                .file("src/lib.rs", "pub fn other() {}\n")
+                .build();
+            let other_ws = other_project.workspace_analyzer(AnalyzerConfig {
+                parallelism: Some(1),
+                ..AnalyzerConfig::default()
+            });
+            let other_art = other_ws
+                .materialize_program_semantics(
+                    &ProjectFile::new(other_project.root().to_path_buf(), "src/lib.rs"),
+                    &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+                )
+                .expect("materialize other")
+                .available_value()
+                .expect("other artifact")
+                .clone();
+            assert!(
+                provider
+                    .builder
+                    .borrow_mut()
+                    .set_entry_materialization_id_for_test(
+                        &callee_key,
+                        other_art.materialization_id(),
+                    )
+            );
+
+            let conflict = provider
+                .selected_executable_procedure(
+                    &callee,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .expect("materialization conflict returns Unknown");
+            assert!(
+                matches!(conflict, SemanticOutcome::Unknown { partial: None, .. }),
+                "materialization conflict must fail closed with Unknown(None): {conflict:#?}"
+            );
+            assert_eq!(
+                provider.builder.borrow().entry_count_for_test(),
+                original_entry_count + 1,
+                "materialization conflict must not grow or overwrite the builder entries"
+            );
+
+            // Restore the true materialization id so into_frozen_table checks below run cleanly.
+            assert!(
+                provider
+                    .builder
+                    .borrow_mut()
+                    .set_entry_materialization_id_for_test(&callee_key, saved_mat)
+            );
+        }
+        assert_eq!(
+            provider.builder.borrow().entry_count_for_test(),
+            original_entry_count + 1
+        );
+
+        // 5. Nominate `unmounted` cleanly, then verify `into_frozen_table`
+        // excludes `unmounted` because it is NOT mounted in `closure.snapshots`,
+        // and excludes a non-Complete `closure.bindings` payload from
+        // `complete_mounted_bindings`.
+        let _ = provider
+            .selected_executable_procedure(
+                &unmounted,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .expect("nominate unmounted");
+        assert!(
+            provider
+                .builder
+                .borrow()
+                .contains_key_for_test(&unmounted_key)
+        );
+
+        let real_closure = discover_closure_with(
+            &provider,
+            &caller,
+            ClosureLimits {
+                max_procedures: MAX_CLOSURE_PROCEDURES,
+            },
+            &mut budget,
+            &cancellation,
+        )
+        .expect("discover real closure");
+        assert_eq!(real_closure.bindings.len(), 1);
+        let complete_binding: CallBindings = real_closure.bindings[0].value().clone();
+        // Construct a closure where `caller` and `callee` are mounted, `unmounted`
+        // is NOT mounted, and the single binding carries a non-Complete status.
+        let mut partial_closure = real_closure;
+        partial_closure.bindings = vec![ValueFlowInput::new(
+            complete_binding,
+            SemanticInputStatus::ExceededBudget {
+                exceeded: SemanticBudgetExceeded::new(
+                    SemanticBudgetDimension::OwnedTextBytes,
+                    1,
+                    2,
+                ),
+            },
+        )];
+        let frozen = provider.into_frozen_table(&partial_closure, &mut budget);
+        assert!(
+            !frozen.entries().contains_key(&unmounted_key),
+            "into_frozen_table must exclude unmounted Phase-1 nominations"
+        );
+        assert!(
+            frozen.complete_mounted_bindings().is_empty(),
+            "non-Complete closure.bindings payload must not enter complete_mounted_bindings"
+        );
+        assert!(!frozen.is_complete_mounted_binding(
+            caller.exact_identity(),
+            CallSiteId::new(0),
+            callee.exact_identity(),
+        ));
+    }
+
+    #[test]
+    #[hardwon(
+        "#15452: select_ownership_procedure records Operational SemanticAnalysisPartial and marks execution-dependent even when the selection outcome is Complete if an operational read omission was captured"
+    )]
+    fn select_ownership_procedure_marks_operational_incompleteness_even_on_complete_outcome() {
+        use crate::analyzer::i_analyzer::QueryReadIncomplete;
+        use crate::analyzer::semantic::SemanticOutcome;
+        use crate::analyzer::{AnalyzerConfig, AnalyzerQueryScope};
+        use crate::structural::search::semantic::SemanticQueryContext;
+        use crate::structural::search::tests::inline_project::InlineTestProject;
+        use crate::structural::search::{CodeQueryDiagnosticCode, CodeQuerySemanticLimits};
+
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"complete-with-op-omission\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file("src/lib.rs", "pub fn simple(x: i64) -> i64 { x }\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig {
+            parallelism: Some(1),
+            ..AnalyzerConfig::default()
+        });
+        let file = ProjectFile::new(project.root().to_path_buf(), "src/lib.rs");
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .expect("materialize fixture")
+            .available_value()
+            .expect("complete fixture")
+            .clone();
+        let simple = artifact
+            .procedures()
+            .iter()
+            .find(|proc| proc.locator().declaration().last_segment_name() == Some("simple"))
+            .and_then(|proc| artifact.procedure_handle(proc.id()))
+            .expect("simple exists");
+
+        // Complete outcome WITH an operational read omission recorded during
+        // selection MUST emit Operational(Budget) SemanticAnalysisPartial and
+        // mark the context execution-dependent.
+        let _scope = AnalyzerQueryScope::new(workspace.analyzer());
+        let mut ctx =
+            SemanticQueryContext::new(&workspace, None, CodeQuerySemanticLimits::default());
+        let selected = ctx.select_ownership_procedure_with(&file, simple.clone(), |ws, base, _| {
+            ws.analyzer()
+                .record_query_incomplete(QueryReadIncomplete::ProofStopped {
+                    reason: "injected operational observation on Complete",
+                    cause: Some(DerivationExecutionCause::Budget),
+                });
+            Ok(SemanticOutcome::Complete {
+                value: base.clone(),
+                work: SemanticWork::default(),
+            })
+        });
+        assert!(selected.is_some());
+        let diagnostics = ctx.take_diagnostics();
+        assert!(
+            diagnostics.iter().any(|diag| {
+                diag.code == CodeQueryDiagnosticCode::SemanticAnalysisPartial
+                    && diag.incompleteness
+                        == Incompleteness::Operational(DerivationExecutionCause::Budget)
+            }),
+            "Complete selection with operational read omission must emit Operational(Budget) SemanticAnalysisPartial: {diagnostics:#?}"
+        );
+
+        // Clean Complete selection emits no partial diagnostic.
+        let mut clean_ctx =
+            SemanticQueryContext::new(&workspace, None, CodeQuerySemanticLimits::default());
+        let clean = clean_ctx.select_ownership_procedure(&file, simple);
+        assert!(clean.is_some());
+        let clean_diags = clean_ctx.take_diagnostics();
+        assert!(
+            !clean_diags
+                .iter()
+                .any(|diag| diag.code == CodeQueryDiagnosticCode::SemanticAnalysisPartial),
+            "clean Complete selection should not emit partial diagnostic: {clean_diags:#?}"
+        );
     }
 }

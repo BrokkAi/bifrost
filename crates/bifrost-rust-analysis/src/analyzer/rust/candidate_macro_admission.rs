@@ -237,7 +237,7 @@ pub(super) fn admit_procedure_candidates(
                         runtime_argument_count,
                     } => runtime_argument_count,
                     CandidateMacroRealization::Intrinsic => {
-                        return admit_matches_intrinsic(&context, candidate);
+                        return admit_standard_intrinsic(&context, candidate);
                     }
                     CandidateMacroRealization::LexicalNoItemsIntroduced => {
                         return admit_lexical_no_items(&context, candidate);
@@ -447,10 +447,9 @@ pub(super) fn admit_procedure_candidates(
         .collect()
 }
 
-/// Admit a matches! intrinsic only when its identity is proven to be std or core
-/// matches, including every enclosing wrapper (#11251). The answer carries no
-/// source offset.
-fn admit_matches_intrinsic(
+/// Admit supported standard intrinsics only after the shared identity proof,
+/// including every enclosing wrapper. The answer carries no source offset.
+fn admit_standard_intrinsic(
     context: &brokk_bifrost_analysis::analyzer::languages::CandidateMacroAdmissionRequest<'_>,
     candidate: &brokk_bifrost_analysis::analyzer::languages::CandidateMacroInvocation,
 ) -> brokk_bifrost_analysis::analyzer::languages::CandidateMacroDecision {
@@ -458,8 +457,10 @@ fn admit_matches_intrinsic(
         CandidateMacroDecision, CandidateMacroRefusal as Refusal,
     };
     use brokk_bifrost_rust::macro_matcher::{StandardMacroIdentity, StandardMacroIdentityUnknown};
-    match candidate_standard_identity(context, candidate) {
-        Ok(StandardMacroIdentity::Standard { owner, member }) if member == "matches" => {
+    match candidate_standard_identity_and_member(context, candidate) {
+        Ok((StandardMacroIdentity::Standard { owner, member }, _))
+            if matches!(member.as_str(), "matches" | "addr_of" | "addr_of_mut") =>
+        {
             let mut identity = CanonicalHasher::new(b"rust-standard-macro-intrinsic:v1");
             identity.value(owner.as_str().as_bytes());
             identity.value(member.as_bytes());
@@ -467,11 +468,11 @@ fn admit_matches_intrinsic(
                 package_identity_digest: identity.finish(),
             }
         }
-        Ok(StandardMacroIdentity::Unknown(StandardMacroIdentityUnknown::Route(error))) => {
+        Ok((StandardMacroIdentity::Unknown(StandardMacroIdentityUnknown::Route(error)), _)) => {
             CandidateMacroDecision::Refused(Refusal::Route(format!("{error:?}")))
         }
-        Ok(identity) => CandidateMacroDecision::Refused(Refusal::Evidence(format!(
-            "matches! identity is not proven standard: {identity:?}"
+        Ok((identity, member)) => CandidateMacroDecision::Refused(Refusal::Evidence(format!(
+            "{member}! identity is not proven standard: {identity:?}"
         ))),
         Err(refusal) => refusal,
     }
@@ -587,6 +588,19 @@ fn candidate_standard_identity(
     brokk_bifrost_rust::macro_matcher::StandardMacroIdentity,
     brokk_bifrost_analysis::analyzer::languages::CandidateMacroDecision,
 > {
+    candidate_standard_identity_and_member(context, candidate).map(|(identity, _)| identity)
+}
+
+fn candidate_standard_identity_and_member(
+    context: &brokk_bifrost_analysis::analyzer::languages::CandidateMacroAdmissionRequest<'_>,
+    candidate: &brokk_bifrost_analysis::analyzer::languages::CandidateMacroInvocation,
+) -> Result<
+    (
+        brokk_bifrost_rust::macro_matcher::StandardMacroIdentity,
+        String,
+    ),
+    brokk_bifrost_analysis::analyzer::languages::CandidateMacroDecision,
+> {
     use brokk_bifrost_analysis::analyzer::languages::{
         CandidateMacroDecision, CandidateMacroRefusal as Refusal,
     };
@@ -656,6 +670,19 @@ fn candidate_standard_identity(
             "candidate anchor does not name a macro invocation".to_owned(),
         )));
     };
+    // The written member is retained solely for diagnostics. Identity still
+    // comes exclusively from the shared standard_macro_identity authority.
+    let member = invocation
+        .child_by_field_name("macro")
+        .and_then(brokk_bifrost_rust::graph_support::rust_path_segments)
+        .and_then(|segments| segments.last().copied())
+        .map(|member| {
+            brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(
+                brokk_bifrost_rust::declarations::rust_node_text(member, source),
+            )
+            .to_owned()
+        })
+        .expect("a located intrinsic invocation retains its native path");
     let Some(lexical_context) = context
         .syntax
         .tree()
@@ -686,7 +713,7 @@ fn candidate_standard_identity(
                 ))));
             }
         };
-        Ok(brokk_bifrost_rust::macro_matcher::standard_macro_identity(
+        let identity = brokk_bifrost_rust::macro_matcher::standard_macro_identity(
             rust,
             &walks,
             context.file,
@@ -695,6 +722,7 @@ fn candidate_standard_identity(
             Some(&exported),
             lexical_context,
             &fragments,
-        ))
+        );
+        Ok((identity, member))
     })
 }

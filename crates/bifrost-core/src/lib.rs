@@ -23,21 +23,27 @@ pub mod attribution;
 pub mod benchmark_provenance;
 pub mod bounded_output;
 pub mod budgeted_value_cache;
+#[doc(hidden)]
+pub mod cache_blob_cost;
 pub mod cache_db;
 pub mod cache_gc;
+pub mod cache_leases;
 pub mod cancellation;
 pub mod clones;
 pub mod compact_graph;
 pub mod complete_value_cache;
+pub mod contained_read;
 pub mod content_digest;
 pub mod definition_inventory;
 pub mod domain_memo;
+pub mod execution_memory_budget;
 pub mod git_file;
 pub mod gitblob;
 pub mod hash;
 pub mod heap_release;
 #[doc(hidden)]
 pub mod host_input;
+pub mod hosted_resident;
 pub mod lever_tokens;
 pub mod omission;
 pub mod panic_report;

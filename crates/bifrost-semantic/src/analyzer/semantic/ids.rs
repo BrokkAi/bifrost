@@ -950,6 +950,20 @@ impl SemanticLocator {
         )
     }
 
+    /// Rebuild the common file declaration's extent for a freshly verified
+    /// file-local publication. All occurrence and inner declaration anchors
+    /// keep their verified positions.
+    pub(crate) fn remount_file_declaration(&mut self, from: SourceAnchor, to: SourceAnchor) {
+        let file = self
+            .declaration
+            .0
+            .first_mut()
+            .expect("nonempty declaration");
+        if file.kind == DeclarationSegmentKind::File && file.anchor == from {
+            file.anchor = to;
+        }
+    }
+
     pub const fn mount(&self) -> WorkspaceMountId {
         self.mount
     }

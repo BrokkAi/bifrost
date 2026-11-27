@@ -69,6 +69,8 @@ pub struct MembershipScopedSource<'a> {
     /// Optional evidence that compilation membership is open for this view.
     /// Without attached evidence, enumeration is not logged; this does not
     /// establish that the actual compilation membership is complete.
+    /// Definition-resolution callers attach a cause only after the recording
+    /// `compilation_membership_completeness` read.
     open_cause: Option<CSharpCompilationMembershipOpenCause>,
     /// Append-only request log of what the resolution assumed about the
     /// compilation. A `Mutex` for the same `Sync` reason as `answers`.
@@ -93,6 +95,9 @@ pub enum Obligation {
     /// A name lookup read the declarations of `namespace` for `name` (the empty
     /// name asks about the namespace as a whole) from an open compilation.
     EnumeratedNamespaceTier { namespace: String, name: String },
+    /// The declarations named exactly `fqn` were read from an open compilation
+    /// (a type probe of a tier walk, by fully qualified name).
+    EnumeratedTypeProbe { fqn: String },
     /// The members called `name` of `type_fq` were read from indexed parts that
     /// an omitted file could extend.
     EnumeratedTypeMembers { type_fq: String, name: String },
@@ -240,8 +245,8 @@ pub enum SiteAdmission {
     /// Nothing the site relied on withdraws it.
     Proven,
     /// Every obligation was discharged while membership is open: keep the
-    /// answer and report the run incomplete with this cause. Nothing
-    /// discharges obligations yet, so `admit_site` does not return this.
+    /// answer and report the run incomplete with this cause. Only
+    /// `admit_site_discharging` returns this.
     StableUnderOpenMembership(CSharpCompilationMembershipOpenCause),
     /// Undischarged obligations withdraw the site.
     Withdrawn,
@@ -253,11 +258,9 @@ type DirectAncestors = DoubtMemo<CodeUnit, Vec<CodeUnit>>;
 type VisibilityAnswers<K> = HashMap<K, Option<CSharpCompilationVisibility>>;
 
 impl<'a> MembershipScopedSource<'a> {
-    /// A view with no open cause, so it logs no `Enumerated*` obligation.
-    /// Finding the cause needs the recording
-    /// `compilation_membership_completeness()` read, which adds a workspace
-    /// read to the request; it belongs with the code that lets the cause
-    /// affect an answer, not here.
+    /// A view without an open cause: `Enumerated*` obligations stay unlogged
+    /// and no membership read is made. Definition lookups build their view with
+    /// [`Self::with_open_cause`] from the recording completeness read.
     pub fn new(inner: &'a dyn CSharpSource, reference: &ProjectFile) -> Self {
         Self::with_open_cause(inner, reference, None)
     }
@@ -364,14 +367,26 @@ impl<'a> MembershipScopedSource<'a> {
         });
     }
 
-    fn log_type_members(&self, type_fq: &str, name: &str) {
+    /// Log a read of the declarations named exactly `fqn`. A no-op under
+    /// complete membership.
+    pub fn log_type_probe(&self, fqn: &str) {
+        self.record_enumeration(|| Obligation::EnumeratedTypeProbe {
+            fqn: fqn.to_owned(),
+        });
+    }
+
+    /// Log a read of the members of `type_fq` called `name`. A no-op under
+    /// complete membership.
+    pub fn log_type_members(&self, type_fq: &str, name: &str) {
         self.record_enumeration(|| Obligation::EnumeratedTypeMembers {
             type_fq: type_fq.to_owned(),
             name: name.to_owned(),
         });
     }
 
-    fn log_namespace(&self, namespace: &str, name: &str) {
+    /// Log a read of the declarations of `namespace` called `name` (empty for
+    /// the namespace as a whole). A no-op under complete membership.
+    pub fn log_namespace(&self, namespace: &str, name: &str) {
         self.record_enumeration(|| Obligation::EnumeratedNamespaceTier {
             namespace: namespace.to_owned(),
             name: name.to_owned(),
@@ -432,6 +447,50 @@ impl<'a> MembershipScopedSource<'a> {
                 SiteAdmission::Proven
             }
         })
+    }
+
+    /// Decide a site by default deny: every obligation logged since `mark`
+    /// withdraws it unless `discharged` proves it. Each discharge is a positive
+    /// proof about the reference's own file (see the design in #13133), and an
+    /// obligation the caller does not recognize stays undischarged.
+    ///
+    /// Under open membership a site whose obligations are all discharged is
+    /// `StableUnderOpenMembership`. A site that logged nothing proved nothing,
+    /// so it is `Proven` and the caller keeps today's open-membership answer.
+    pub fn admit_site_discharging(
+        &self,
+        mark: SiteMark,
+        discharged: &dyn Fn(&Obligation) -> bool,
+    ) -> SiteAdmission {
+        let (obligations, end) = self.with_log(|log| {
+            let obligations = log[mark.0..]
+                .iter()
+                .flat_map(LogEntry::obligations)
+                .cloned()
+                .collect::<Vec<_>>();
+            (obligations, log.len())
+        });
+        // A structural proof can read through this view and append to its log.
+        // Keep those reads and entries, but never use them as a circular proof
+        // of the snapshot, even when an appended obligation is a duplicate.
+        let discharged = obligations.iter().all(discharged);
+        self.with_log(|log| {
+            if log.len() != end || !discharged {
+                return SiteAdmission::Withdrawn;
+            }
+            match self.open_cause {
+                Some(cause) if !obligations.is_empty() => {
+                    SiteAdmission::StableUnderOpenMembership(cause)
+                }
+                _ => SiteAdmission::Proven,
+            }
+        })
+    }
+
+    /// Log an obligation no proof discharges (conditional compilation, an
+    /// unaudited read) so the site is withdrawn.
+    pub fn log_undischargeable(&self, obligation: Obligation) {
+        self.record(obligation);
     }
 
     /// The membership of `unit`'s file for the reference, `None` for a
@@ -650,6 +709,7 @@ impl<'a> MembershipScopedSource<'a> {
             rows: self.admit_vec(batch.rows),
             inspected: batch.inspected,
             complete: batch.complete,
+            known_non_indexed: batch.known_non_indexed,
             incomplete_reasons: batch.incomplete_reasons,
         }
     }

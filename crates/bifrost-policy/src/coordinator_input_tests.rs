@@ -649,7 +649,7 @@ fn completed_unqualified_persisted_base_is_not_admitted() {
         AnalyzerConfig::default(),
     )
     .unwrap();
-    let store = BatchUnitStore::of(Some(&workspace));
+    let store = BatchUnitStore::of(Some(&workspace), None);
     let catalogs = Arc::new(
         TaintCatalogRegistry::new_for_workspace(
             root.path().to_path_buf(),
@@ -794,7 +794,7 @@ fn persisted_base_replays_only_while_its_selection_reads_hold() {
         .unwrap()
     };
     let workspace = build();
-    let store = BatchUnitStore::of(Some(&workspace));
+    let store = BatchUnitStore::of(Some(&workspace), None);
     let catalogs = Arc::new(
         TaintCatalogRegistry::new_for_workspace(
             root.path().to_path_buf(),
@@ -834,6 +834,8 @@ fn persisted_base_replays_only_while_its_selection_reads_hold() {
     let read = |name: &str, answer: Option<StableDigest>| {
         let subject = FactSubject::Named { name: name.into() };
         let answer = answer.unwrap_or_else(|| {
+            let _scope =
+                brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
             brokk_bifrost_analysis::analyzer::languages::language_support(Language::Go)
                 .expect("Go language support")
                 .workspace_fact_answer(
@@ -942,6 +944,8 @@ fn persisted_base_replays_only_while_its_selection_reads_hold() {
     // reads, not only package and file names: the same names with another
     // completeness, gap list or provider version must not replay (#11482).
     let membership = || {
+        let _scope =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
         let subject = FactSubject::NamedMember {
             owner: "".into(),
             member: "".into(),
@@ -1498,7 +1502,8 @@ mod export_determined_base_reuse {
         let root = csharp_fixture();
         let capture = || {
             let export =
-                brokk_bifrost_tools::diff_analysis::export_revision(root.path(), "HEAD").unwrap();
+                brokk_bifrost_analysis::revision_input::export_revision(root.path(), "HEAD")
+                    .unwrap();
             let revision = export
                 .build_workspace(
                     root.path(),

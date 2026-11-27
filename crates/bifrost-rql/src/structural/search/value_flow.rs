@@ -16,7 +16,7 @@ use super::{
     CodeQueryFlowSymbolSite, CodeQueryFlowWitness, CodeQueryFlowWitnessStep,
     CodeQueryFlowWitnessStepKind, CodeQuerySemanticCompleteness, CodeQuerySemanticEvidence,
     CodeQueryValueFlowLimits, CodeQueryValueFlowWork, SemanticProcedureValue,
-    push_deduplicated_diagnostic,
+    push_deduplicated_diagnostic, replay_solver_diagnostics,
 };
 use crate::analyzer::semantic::{
     IcfgProvider, IcfgProviderBehaviorIdentity, LengthDelimitedDigest, ProcedureHandle,
@@ -61,9 +61,9 @@ struct ValueFlowAnalysisResult {
 }
 
 #[derive(Debug, Clone)]
-enum CachedValueFlowAnalysis {
-    Complete(Arc<ValueFlowAnalysisResult>),
-    Failed,
+struct CachedValueFlowAnalysis {
+    analysis: Option<Arc<ValueFlowAnalysisResult>>,
+    diagnostics: Arc<[CodeQueryDiagnostic]>,
 }
 
 #[derive(Default)]
@@ -296,15 +296,16 @@ impl ValueFlowQueryState {
             .then(|| self.cache.get(&cache_key).cloned())
             .flatten()
         {
-            Some(CachedValueFlowAnalysis::Complete(analysis)) => {
+            Some(cached) => {
                 self.work.cache_hits = self.work.cache_hits.saturating_add(1);
+                replay_solver_diagnostics(&mut self.diagnostics, &cached.diagnostics);
+                let Some(analysis) = cached.analysis else {
+                    return Vec::new();
+                };
                 analysis
             }
-            Some(CachedValueFlowAnalysis::Failed) => {
-                self.work.cache_hits = self.work.cache_hits.saturating_add(1);
-                return Vec::new();
-            }
             None => {
+                let mut solve_diagnostics = Vec::new();
                 self.work.solves = self.work.solves.saturating_add(1);
                 let retention = WitnessRetentionLimits::best_effort(
                     1,
@@ -341,13 +342,19 @@ impl ValueFlowQueryState {
                         workspace.analyzer().mark_execution_dependent();
                         self.reuse.join_in(EXECUTION_DEPENDENT);
                         push_deduplicated_diagnostic(
-                            &mut self.diagnostics,
+                            &mut solve_diagnostics,
                             CodeQueryDiagnosticCode::ValueFlowProviderFailed,
                             Incompleteness::Operational(DerivationExecutionCause::Provider),
                             format!("value-flow analysis failed: {error}"),
                         );
-                        self.cache
-                            .insert(cache_key, CachedValueFlowAnalysis::Failed);
+                        replay_solver_diagnostics(&mut self.diagnostics, &solve_diagnostics);
+                        self.cache.insert(
+                            cache_key,
+                            CachedValueFlowAnalysis {
+                                analysis: None,
+                                diagnostics: solve_diagnostics.into(),
+                            },
+                        );
                         return Vec::new();
                     }
                 };
@@ -367,7 +374,7 @@ impl ValueFlowQueryState {
                     SolverTermination::Cancelled => {
                         self.work.cancelled_solves = self.work.cancelled_solves.saturating_add(1);
                         push_deduplicated_diagnostic(
-                            &mut self.diagnostics,
+                            &mut solve_diagnostics,
                             CodeQueryDiagnosticCode::Cancelled,
                             Incompleteness::Operational(DerivationExecutionCause::Provider),
                             "value-flow solver was cancelled".to_string(),
@@ -386,20 +393,22 @@ impl ValueFlowQueryState {
                         workspace.analyzer().mark_execution_dependent();
                         self.reuse.join_in(EXECUTION_DEPENDENT);
                         push_deduplicated_diagnostic(
-                            &mut self.diagnostics,
+                            &mut solve_diagnostics,
                             CodeQueryDiagnosticCode::ValueFlowSolverBudgetExhausted,
                             Incompleteness::Operational(DerivationExecutionCause::Budget),
                             exceeded.to_string(),
                         );
                     }
                 }
-                self.record_semantic_status(
+                Self::record_semantic_status(
                     plan.discovery_status()
                         .merge(plan.public_semantic_status(solved.result())),
+                    &mut self.semantic_budget_exhausted,
+                    &mut solve_diagnostics,
                 );
                 if !solved.is_complete() {
                     push_deduplicated_diagnostic(
-                        &mut self.diagnostics,
+                        &mut solve_diagnostics,
                         CodeQueryDiagnosticCode::ValueFlowAnalysisPartial,
                         Incompleteness::Operational(DerivationExecutionCause::Provider),
                         "value-flow analysis retained incomplete semantic evidence".to_string(),
@@ -410,9 +419,13 @@ impl ValueFlowQueryState {
                     plan_digest,
                     result: Arc::new(solved),
                 });
+                replay_solver_diagnostics(&mut self.diagnostics, &solve_diagnostics);
                 self.cache.insert(
                     cache_key,
-                    CachedValueFlowAnalysis::Complete(Arc::clone(&analysis)),
+                    CachedValueFlowAnalysis {
+                        analysis: Some(Arc::clone(&analysis)),
+                        diagnostics: solve_diagnostics.into(),
+                    },
                 );
                 analysis
             }
@@ -486,7 +499,11 @@ impl ValueFlowQueryState {
                 ),
             );
         }
-        self.record_semantic_status(plan.discovery_status());
+        Self::record_semantic_status(
+            plan.discovery_status(),
+            &mut self.semantic_budget_exhausted,
+            &mut self.diagnostics,
+        );
         let (status, reason) = public_semantic_status(plan.discovery_status(), complete);
         let mut projected = Vec::new();
         for (sink_id, sink) in plan.sinks() {
@@ -988,10 +1005,14 @@ impl ValueFlowQueryState {
         );
     }
 
-    fn record_semantic_status(&mut self, status: SemanticInputStatus) {
+    fn record_semantic_status(
+        status: SemanticInputStatus,
+        semantic_budget_exhausted: &mut bool,
+        diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    ) {
         match status {
             SemanticInputStatus::Unsupported { capability } => push_deduplicated_diagnostic(
-                &mut self.diagnostics,
+                diagnostics,
                 CodeQueryDiagnosticCode::ValueFlowCapabilityUnsupported,
                 Incompleteness::Operational(DerivationExecutionCause::Provider),
                 format!(
@@ -1000,16 +1021,16 @@ impl ValueFlowQueryState {
                 ),
             ),
             SemanticInputStatus::ExceededBudget { exceeded } => {
-                self.semantic_budget_exhausted = true;
+                *semantic_budget_exhausted = true;
                 push_deduplicated_diagnostic(
-                    &mut self.diagnostics,
+                    diagnostics,
                     CodeQueryDiagnosticCode::SemanticBudgetExhausted,
                     Incompleteness::Operational(DerivationExecutionCause::Budget),
                     format!("value-flow semantic input exceeded its budget: {exceeded}"),
                 );
             }
             SemanticInputStatus::Cancelled => push_deduplicated_diagnostic(
-                &mut self.diagnostics,
+                diagnostics,
                 CodeQueryDiagnosticCode::Cancelled,
                 Incompleteness::Operational(DerivationExecutionCause::Provider),
                 "value-flow semantic input materialization was cancelled".to_string(),
@@ -1017,7 +1038,7 @@ impl ValueFlowQueryState {
             SemanticInputStatus::Ambiguous
             | SemanticInputStatus::Unknown
             | SemanticInputStatus::Unproven => push_deduplicated_diagnostic(
-                &mut self.diagnostics,
+                diagnostics,
                 CodeQueryDiagnosticCode::ValueFlowAnalysisPartial,
                 Incompleteness::Operational(DerivationExecutionCause::Provider),
                 format!("value-flow semantic input is {}", status.label()),

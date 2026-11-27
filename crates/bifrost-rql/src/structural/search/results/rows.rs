@@ -403,6 +403,33 @@ impl CodeQueryEnumDomain {
     }
 }
 
+/// Which file an identifier field's value is unique within (#15052).
+///
+/// Many row ids are digests of a file's content identity and a node or range
+/// (`ast_id`, the call-shape, receiver and dispatch site ids, and every id
+/// derived from them). Byte-identical files at different paths therefore
+/// render equal values for different entities. A consumer that joins or
+/// groups on such a field must also compare the row's file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CodeQueryIdentityScope {
+    /// Not an identifier field.
+    NotAnIdentifier,
+    /// Unique only within the row's own file. This is the default for every
+    /// `StableId` field, so a new field is compared with its file unless it
+    /// opts out below.
+    RowFile,
+    /// Already folds the path or another workspace-unique identity, so equal
+    /// values are the same entity in any file.
+    PathScoped,
+    /// The scalar folds the row's own file into its identity. Equal values
+    /// prove the rows share a file without comparing a separate path.
+    RowFilePathScoped,
+    /// Names an entity that may lie in another file than the row (a callee,
+    /// a model member, a later witness hop). The row's file cannot qualify it;
+    /// the string says what it names.
+    CrossFile(&'static str),
+}
+
 /// Declarative schema for one addressable field on a detailed result domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CodeQueryRowField {
@@ -412,6 +439,9 @@ pub struct CodeQueryRowField {
     /// Present exactly for a [`CodeQueryRowScalarType::ConstrainedEnum`] field,
     /// which is enforced at compile time by the constructors below.
     pub value_domain: Option<CodeQueryEnumDomain>,
+    /// Which file a `StableId` value is unique within; see
+    /// [`CodeQueryIdentityScope`].
+    pub identity_scope: CodeQueryIdentityScope,
 }
 
 impl CodeQueryRowField {
@@ -471,6 +501,7 @@ impl CodeQueryRowField {
             scalar_type,
             nullable: false,
             value_domain: None,
+            identity_scope: default_identity_scope(scalar_type),
         }
     }
 
@@ -484,6 +515,7 @@ impl CodeQueryRowField {
             scalar_type,
             nullable: true,
             value_domain: None,
+            identity_scope: default_identity_scope(scalar_type),
         }
     }
 
@@ -501,6 +533,7 @@ impl CodeQueryRowField {
             scalar_type: CodeQueryRowScalarType::ConstrainedEnum,
             nullable: false,
             value_domain: Some(value_domain),
+            identity_scope: CodeQueryIdentityScope::NotAnIdentifier,
         }
     }
 
@@ -518,6 +551,7 @@ impl CodeQueryRowField {
             scalar_type: CodeQueryRowScalarType::ConstrainedEnum,
             nullable: true,
             value_domain: Some(value_domain),
+            identity_scope: CodeQueryIdentityScope::NotAnIdentifier,
         }
     }
 
@@ -530,6 +564,53 @@ impl CodeQueryRowField {
     /// An optional enum field whose producer's vocabulary cannot be enumerated.
     pub const fn optional_open_enum(name: &'static str, reason: &'static str) -> Self {
         Self::optional_constrained_enum(name, CodeQueryEnumDomain::Unenumerable(reason))
+    }
+
+    /// Opt a `StableId` field out of row-file scoping: its value already folds
+    /// the path or a workspace-unique identity.
+    pub const fn path_scoped(self) -> Self {
+        assert!(
+            matches!(self.scalar_type, CodeQueryRowScalarType::StableId),
+            "only a StableId field has an identity scope"
+        );
+        Self {
+            identity_scope: CodeQueryIdentityScope::PathScoped,
+            ..self
+        }
+    }
+
+    /// Mark a `StableId` whose scalar already includes the row's own file.
+    pub const fn row_file_path_scoped(self) -> Self {
+        assert!(
+            matches!(self.scalar_type, CodeQueryRowScalarType::StableId),
+            "only a StableId field has an identity scope"
+        );
+        Self {
+            identity_scope: CodeQueryIdentityScope::RowFilePathScoped,
+            ..self
+        }
+    }
+
+    /// Opt a `StableId` field out of row-file scoping because it names an
+    /// entity that may lie in another file; `names` says which.
+    pub const fn cross_file(self, names: &'static str) -> Self {
+        assert!(
+            matches!(self.scalar_type, CodeQueryRowScalarType::StableId),
+            "only a StableId field has an identity scope"
+        );
+        Self {
+            identity_scope: CodeQueryIdentityScope::CrossFile(names),
+            ..self
+        }
+    }
+}
+
+/// Every `StableId` field is scoped to its row's file unless it opts out.
+const fn default_identity_scope(scalar_type: CodeQueryRowScalarType) -> CodeQueryIdentityScope {
+    if matches!(scalar_type, CodeQueryRowScalarType::StableId) {
+        CodeQueryIdentityScope::RowFile
+    } else {
+        CodeQueryIdentityScope::NotAnIdentifier
     }
 }
 
@@ -1735,7 +1816,7 @@ detailed_row_domains! {
         display_range: |value| value.node_range,
         identities: Primary,
         fields: [
-                    CodeQueryRowField::optional("id", Scalar::StableId),
+                    CodeQueryRowField::optional("id", Scalar::StableId).row_file_path_scoped(),
                     CodeQueryRowField::optional("ast_id", Scalar::StableId),
                     CodeQueryRowField::optional("parent_ast_id", Scalar::StableId),
                     CodeQueryRowField::optional("left_ast_id", Scalar::StableId),
@@ -1784,7 +1865,7 @@ detailed_row_domains! {
         identities: Primary,
         fields: [
                     CodeQueryRowField::optional("id", Scalar::DeclarationIdentity),
-                    CodeQueryRowField::optional("site_id", Scalar::StableId),
+                    CodeQueryRowField::optional("site_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
                     CodeQueryRowField::required_enum("kind", value_domain::DECLARATION_KIND),
                     CodeQueryRowField::required("fq_name", Scalar::String),
@@ -1794,8 +1875,8 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: Primary,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("artifact_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("artifact_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
                     CodeQueryRowField::required_enum("dialect", value_domain::LANGUAGE_DIALECT),
                     CodeQueryRowField::required_enum("procedure_kind", value_domain::PROCEDURE_KIND),
@@ -1808,8 +1889,8 @@ detailed_row_domains! {
         // role is `interior`, so a policy can name the entry point or exclude
         // the exits without reading a null.
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("procedure_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("procedure_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required_enum(
                         "boundary",
                         value_domain::PROGRAM_POINT_BOUNDARY
@@ -1824,19 +1905,19 @@ detailed_row_domains! {
         // the row already renders inline; publishing them as columns is what
         // lets an edge row and a control-relation row join by id (#2443).
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("procedure_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("procedure_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required_enum("edge_kind", value_domain::CONTROL_EDGE_KIND),
-                    CodeQueryRowField::required("source_id", Scalar::StableId),
-                    CodeQueryRowField::required("target_id", Scalar::StableId),
+                    CodeQueryRowField::required("source_id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("target_id", Scalar::StableId).path_scoped(),
         ],
     },
     TypestateFinding => "typestate_finding" {
         display_range: |value| Some(value.range),
         identities: Primary,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("protocol_ref", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("protocol_ref", Scalar::StableId).cross_file("the protocol the finding checks"),
                     CodeQueryRowField::required("path_proven", Scalar::Boolean),
                     CodeQueryRowField::required("path_complete", Scalar::Boolean),
                     CodeQueryRowField::required("analysis_complete", Scalar::Boolean),
@@ -1847,8 +1928,8 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: Primary,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("finding_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("finding_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("witness_index", Scalar::Integer),
                     CodeQueryRowField::required("truncated", Scalar::Boolean),
         ],
@@ -1857,8 +1938,8 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: Primary,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("plan_ref", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("plan_ref", Scalar::StableId).cross_file("the flow plan"),
                     CodeQueryRowField::required("ambiguous", Scalar::Boolean),
                     CodeQueryRowField::required_enum("status", value_domain::FLOW_STATUS),
                     CodeQueryRowField::optional("reason", Scalar::String),
@@ -1868,8 +1949,8 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: Primary,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("endpoint_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("endpoint_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("witness_index", Scalar::Integer),
                     CodeQueryRowField::required("truncated", Scalar::Boolean),
         ],
@@ -1878,7 +1959,7 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("member", Scalar::String),
                     CodeQueryRowField::optional("class", Scalar::String),
                     CodeQueryRowField::optional("guard_only", Scalar::Boolean),
@@ -1893,7 +1974,7 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("member", Scalar::String),
                     CodeQueryRowField::required("class", Scalar::String),
                     CodeQueryRowField::required("caller", Scalar::String),
@@ -1907,8 +1988,8 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: Primary,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("finding_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("finding_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("witness_index", Scalar::Integer),
                     CodeQueryRowField::required("retained_bytes", Scalar::Integer),
                     CodeQueryRowField::required("truncated", Scalar::Boolean),
@@ -1926,8 +2007,8 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: Primary,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("sink_event_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("sink_event_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("origins_truncated", Scalar::Boolean),
                     CodeQueryRowField::required("witnesses_truncated", Scalar::Boolean),
                     CodeQueryRowField::required("ambiguous", Scalar::Boolean),
@@ -1937,7 +2018,7 @@ detailed_row_domains! {
         display_range: |value| value.range,
         identities: None,
         fields: [
-            CodeQueryRowField::required("id", Scalar::StableId),
+            CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
             CodeQueryRowField::required("path", Scalar::String),
             CodeQueryRowField::required("ecosystem", Scalar::String),
             CodeQueryRowField::required("package", Scalar::String),
@@ -1946,7 +2027,7 @@ detailed_row_domains! {
             CodeQueryRowField::optional("exact_version", Scalar::String),
             CodeQueryRowField::optional("source", Scalar::String),
             CodeQueryRowField::optional("locator", Scalar::String),
-            CodeQueryRowField::optional("declared_by", Scalar::StableId),
+            CodeQueryRowField::optional("declared_by", Scalar::StableId).cross_file("the manifest that declares the dependency"),
             CodeQueryRowField::required("scope", Scalar::String),
             CodeQueryRowField::required("source_digest", Scalar::String),
             CodeQueryRowField::required("start_byte", Scalar::Integer),
@@ -1958,7 +2039,7 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("fact_id", Scalar::StableId),
                     CodeQueryRowField::optional("parent_id", Scalar::StableId),
                     CodeQueryRowField::optional("value_id", Scalar::StableId),
@@ -1987,20 +2068,20 @@ detailed_row_domains! {
         // that side. `configuration_id` equals the configuration fact row's
         // `id`, so a plan can join the two by stable key.
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required_enum("operator", value_domain::CROSS_DOMAIN_OPERATOR),
                     CodeQueryRowField::required_enum("domain", value_domain::CROSS_DOMAIN_ROW_DOMAIN),
                     CodeQueryRowField::optional_enum("relation", value_domain::CROSS_DOMAIN_RELATION),
                     CodeQueryRowField::optional_enum("binding", value_domain::CROSS_DOMAIN_BINDING),
                     CodeQueryRowField::optional("key", Scalar::String),
-                    CodeQueryRowField::optional("code_id", Scalar::StableId),
+                    CodeQueryRowField::optional("code_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::optional("code_path", Scalar::String),
-                    CodeQueryRowField::optional("configuration_id", Scalar::StableId),
+                    CodeQueryRowField::optional("configuration_id", Scalar::StableId).cross_file("the configuration side of the pairing"),
                     CodeQueryRowField::optional("configuration_path", Scalar::String),
                     CodeQueryRowField::optional("mitigated", Scalar::Boolean),
-                    CodeQueryRowField::optional("dependency_id", Scalar::StableId),
-                    CodeQueryRowField::optional("owner", Scalar::StableId),
-                    CodeQueryRowField::optional("mapping_id", Scalar::StableId),
+                    CodeQueryRowField::optional("dependency_id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::optional("owner", Scalar::StableId).cross_file("the configuration side of the pairing"),
+                    CodeQueryRowField::optional("mapping_id", Scalar::StableId).cross_file("the configuration side of the pairing"),
                     CodeQueryRowField::required("path", Scalar::String),
         ],
     },
@@ -2027,11 +2108,11 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: Call,
         fields: [
-                    CodeQueryRowField::optional("site_id", Scalar::StableId),
-                    CodeQueryRowField::optional("program_point_id", Scalar::StableId),
+                    CodeQueryRowField::optional("site_id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::optional("program_point_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::optional("caller_id", Scalar::DeclarationIdentity),
                     CodeQueryRowField::optional("callee_id", Scalar::DeclarationIdentity),
-                    CodeQueryRowField::optional("target_id", Scalar::StableId),
+                    CodeQueryRowField::optional("target_id", Scalar::StableId).cross_file("the callee declaration"),
                     CodeQueryRowField::optional("target_fq_name", Scalar::String),
                     CodeQueryRowField::optional_enum("boundary_kind", value_domain::DISPATCH_BOUNDARY_KIND),
                     CodeQueryRowField::optional("target_reason", Scalar::String),
@@ -2043,8 +2124,8 @@ detailed_row_domains! {
                         "receiver_kind",
                         value_domain::CALL_RECEIVER_KIND_DOMAIN
                     ),
-                    CodeQueryRowField::optional("argument_identity", Scalar::StableId),
-                    CodeQueryRowField::optional("caller_parameter_identity", Scalar::StableId),
+                    CodeQueryRowField::optional("argument_identity", Scalar::StableId).cross_file("a semantic value identity"),
+                    CodeQueryRowField::optional("caller_parameter_identity", Scalar::StableId).cross_file("a semantic value identity"),
         ],
     },
     ExpressionSite => "expression_site" {
@@ -2131,8 +2212,8 @@ detailed_row_domains! {
                     CodeQueryRowField::required("receiver_ast_id", Scalar::StableId),
                     CodeQueryRowField::required("member_ast_id", Scalar::StableId),
                     CodeQueryRowField::required("rhs_ast_id", Scalar::StableId),
-                    CodeQueryRowField::required("receiver_identity_id", Scalar::StableId),
-                    CodeQueryRowField::required("member_target_id", Scalar::StableId),
+                    CodeQueryRowField::required("receiver_identity_id", Scalar::StableId).cross_file("the receiver's proven identity"),
+                    CodeQueryRowField::required("member_target_id", Scalar::StableId).cross_file("the written member's declaration"),
                     CodeQueryRowField::required_enum("proof", value_domain::FIELD_WRITE_PROOF),
                     CodeQueryRowField::required_enum(
                         "completeness",
@@ -2150,13 +2231,13 @@ detailed_row_domains! {
         // it is not artifact-backed, so it carries no semantic identity.
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
-                    CodeQueryRowField::required("field_id", Scalar::StableId),
+                    CodeQueryRowField::required("field_id", Scalar::StableId).cross_file("the field declaration"),
                     CodeQueryRowField::required("member_fq_name", Scalar::String),
                     CodeQueryRowField::required("enclosing", Scalar::String),
-                    CodeQueryRowField::required("procedure_id", Scalar::StableId),
-                    CodeQueryRowField::required("program_point_id", Scalar::StableId),
+                    CodeQueryRowField::required("procedure_id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("program_point_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required_enum("proof", value_domain::EVIDENCE_PROOF),
                     CodeQueryRowField::required_enum(
                         "completeness",
@@ -2169,13 +2250,13 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
-                    CodeQueryRowField::required("field_id", Scalar::StableId),
+                    CodeQueryRowField::required("field_id", Scalar::StableId).cross_file("the field declaration"),
                     CodeQueryRowField::required("member_fq_name", Scalar::String),
                     CodeQueryRowField::required("enclosing", Scalar::String),
-                    CodeQueryRowField::required("procedure_id", Scalar::StableId),
-                    CodeQueryRowField::required("program_point_id", Scalar::StableId),
+                    CodeQueryRowField::required("procedure_id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("program_point_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required_enum("proof", value_domain::EVIDENCE_PROOF),
                     CodeQueryRowField::required_enum(
                         "completeness",
@@ -2187,7 +2268,7 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("runtime", Scalar::String),
                     CodeQueryRowField::required("global", Scalar::String),
                     CodeQueryRowField::required("container", Scalar::String),
@@ -2200,8 +2281,8 @@ detailed_row_domains! {
                     CodeQueryRowField::required_enum("completeness", value_domain::RUNTIME_READ_COMPLETENESS),
                     CodeQueryRowField::optional("active_model_set_hash", Scalar::String),
                     CodeQueryRowField::optional("refinement_identity", Scalar::String),
-                    CodeQueryRowField::optional("exposure_id", Scalar::StableId),
-                    CodeQueryRowField::optional("behavior_id", Scalar::StableId),
+                    CodeQueryRowField::optional("exposure_id", Scalar::StableId).cross_file("a runtime model exposure or behavior"),
+                    CodeQueryRowField::optional("behavior_id", Scalar::StableId).cross_file("a runtime model exposure or behavior"),
                     CodeQueryRowField::required("conclusive_exclusion", Scalar::Boolean),
                     CodeQueryRowField::required("terminal", Scalar::Boolean),
         ],
@@ -2229,12 +2310,12 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: Primary,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("site_id", Scalar::StableId),
                     CodeQueryRowField::required("site_ast_id", Scalar::StableId),
-                    CodeQueryRowField::required("call_id", Scalar::StableId),
-                    CodeQueryRowField::required("procedure_id", Scalar::StableId),
-                    CodeQueryRowField::required("point_id", Scalar::StableId),
+                    CodeQueryRowField::required("call_id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("procedure_id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("point_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
                     CodeQueryRowField::required("ordinal", Scalar::Integer),
                     CodeQueryRowField::required("value_id", Scalar::Integer),
@@ -2280,15 +2361,15 @@ detailed_row_domains! {
                     CodeQueryRowField::required("id", Scalar::StableId),
                     CodeQueryRowField::required("site_id", Scalar::StableId),
                     CodeQueryRowField::required("site_ast_id", Scalar::StableId),
-                    CodeQueryRowField::optional("program_point_id", Scalar::StableId),
+                    CodeQueryRowField::optional("program_point_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::optional("group_id", Scalar::StableId),
                     CodeQueryRowField::optional("argument_id", Scalar::StableId),
                     CodeQueryRowField::optional("binding_id", Scalar::StableId),
                     CodeQueryRowField::optional("literal_value", Scalar::String),
                     CodeQueryRowField::optional("path_identity", Scalar::String),
                     CodeQueryRowField::optional("target_id", Scalar::DeclarationIdentity),
-                    CodeQueryRowField::optional("declared_target_id", Scalar::StableId),
-                    CodeQueryRowField::optional("semantic_target_id", Scalar::StableId),
+                    CodeQueryRowField::optional("declared_target_id", Scalar::StableId).cross_file("the bound callee, signature or model identity"),
+                    CodeQueryRowField::optional("semantic_target_id", Scalar::StableId).cross_file("the bound callee, signature or model identity"),
                     CodeQueryRowField::optional_enum("target_origin", value_domain::TARGET_ORIGIN),
                     CodeQueryRowField::required_enum("dispatch_outcome", value_domain::DISPATCH_OUTCOME),
                     CodeQueryRowField::required_enum("dispatch_coverage", value_domain::CANDIDATE_COVERAGE),
@@ -2313,11 +2394,11 @@ detailed_row_domains! {
                     CodeQueryRowField::optional_enum("selector_summary_completeness", value_domain::MODEL_COMPLETENESS),
                     CodeQueryRowField::optional("selector_summary_producer", Scalar::String),
                     CodeQueryRowField::optional("selector_summary_producer_version", Scalar::String),
-                    CodeQueryRowField::optional("signature_id", Scalar::StableId),
-                    CodeQueryRowField::optional("model_callable_id", Scalar::StableId),
-                    CodeQueryRowField::optional("formal_layout_id", Scalar::StableId),
+                    CodeQueryRowField::optional("signature_id", Scalar::StableId).cross_file("the bound callee, signature or model identity"),
+                    CodeQueryRowField::optional("model_callable_id", Scalar::StableId).cross_file("the bound callee, signature or model identity"),
+                    CodeQueryRowField::optional("formal_layout_id", Scalar::StableId).cross_file("the bound callee, signature or model identity"),
                     CodeQueryRowField::optional("model_id", Scalar::String),
-                    CodeQueryRowField::optional("receiver_type_id", Scalar::StableId),
+                    CodeQueryRowField::optional("receiver_type_id", Scalar::StableId).cross_file("the bound callee, signature or model identity"),
                     CodeQueryRowField::optional("pack_id", Scalar::String),
                     CodeQueryRowField::optional("model_active_set_hash", Scalar::String),
                     CodeQueryRowField::optional("model_pack_digest", Scalar::String),
@@ -2374,7 +2455,7 @@ detailed_row_domains! {
                     CodeQueryRowField::required("id", Scalar::StableId),
                     CodeQueryRowField::required("site_id", Scalar::StableId),
                     CodeQueryRowField::required("site_ast_id", Scalar::StableId),
-                    CodeQueryRowField::optional("target_id", Scalar::StableId),
+                    CodeQueryRowField::optional("target_id", Scalar::StableId).cross_file("the effect's callee"),
                     CodeQueryRowField::optional("callee_id", Scalar::DeclarationIdentity),
                     CodeQueryRowField::optional("callee_symbol", Scalar::String),
                     CodeQueryRowField::optional("effect_id", Scalar::String),
@@ -2407,7 +2488,7 @@ detailed_row_domains! {
                     CodeQueryRowField::required("id", Scalar::StableId),
                     CodeQueryRowField::required("site_id", Scalar::StableId),
                     CodeQueryRowField::required("site_ast_id", Scalar::StableId),
-                    CodeQueryRowField::optional("target_id", Scalar::StableId),
+                    CodeQueryRowField::optional("target_id", Scalar::StableId).cross_file("the contract's callee"),
                     CodeQueryRowField::optional("callee_id", Scalar::DeclarationIdentity),
                     CodeQueryRowField::optional("callee_symbol", Scalar::String),
                     CodeQueryRowField::optional("result_ordinal", Scalar::Integer),
@@ -2478,15 +2559,15 @@ detailed_row_domains! {
         display_range: |value| value.receiver_range,
         identities: None,
         fields: [
-            CodeQueryRowField::required("id", Scalar::StableId),
-            CodeQueryRowField::optional("origin_id", Scalar::StableId),
-            CodeQueryRowField::optional("subject_id", Scalar::StableId),
-            CodeQueryRowField::optional("artifact_id", Scalar::StableId),
-            CodeQueryRowField::optional("procedure_id", Scalar::StableId),
-            CodeQueryRowField::optional("receiver_call_id", Scalar::StableId),
+            CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+            CodeQueryRowField::optional("origin_id", Scalar::StableId).path_scoped(),
+            CodeQueryRowField::optional("subject_id", Scalar::StableId).path_scoped(),
+            CodeQueryRowField::optional("artifact_id", Scalar::StableId).path_scoped(),
+            CodeQueryRowField::optional("procedure_id", Scalar::StableId).path_scoped(),
+            CodeQueryRowField::optional("receiver_call_id", Scalar::StableId).path_scoped(),
             CodeQueryRowField::optional("receiver_site_id", Scalar::StableId),
             CodeQueryRowField::optional("receiver_site_ast_id", Scalar::StableId),
-            CodeQueryRowField::optional("receiver_point_id", Scalar::StableId),
+            CodeQueryRowField::optional("receiver_point_id", Scalar::StableId).path_scoped(),
             CodeQueryRowField::required("path", Scalar::String),
             CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
             CodeQueryRowField::required_enum("proof", value_domain::EVIDENCE_PROOF),
@@ -2499,11 +2580,11 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("acquisition_id", Scalar::StableId),
-                    CodeQueryRowField::required("acquisition_site_id", Scalar::StableId),
-                    CodeQueryRowField::required("acquisition_site_ast_id", Scalar::StableId),
-                    CodeQueryRowField::required("operation_point_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("acquisition_id", Scalar::StableId).cross_file("the acquisition, which may be in another procedure's file"),
+                    CodeQueryRowField::required("acquisition_site_id", Scalar::StableId).cross_file("the acquisition, which may be in another procedure's file"),
+                    CodeQueryRowField::required("acquisition_site_ast_id", Scalar::StableId).cross_file("the acquisition, which may be in another procedure's file"),
+                    CodeQueryRowField::required("operation_point_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::optional("operation_site_id", Scalar::StableId),
                     CodeQueryRowField::optional("operation_site_ast_id", Scalar::StableId),
                     CodeQueryRowField::optional("ast_id", Scalar::StableId),
@@ -2550,22 +2631,22 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("acquisition_id", Scalar::StableId),
-                    CodeQueryRowField::required("acquisition_site_id", Scalar::StableId),
-                    CodeQueryRowField::required("acquisition_site_ast_id", Scalar::StableId),
-                    CodeQueryRowField::required("procedure_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("acquisition_id", Scalar::StableId).cross_file("the acquisition, which may be in another procedure's file"),
+                    CodeQueryRowField::required("acquisition_site_id", Scalar::StableId).cross_file("the acquisition, which may be in another procedure's file"),
+                    CodeQueryRowField::required("acquisition_site_ast_id", Scalar::StableId).cross_file("the acquisition, which may be in another procedure's file"),
+                    CodeQueryRowField::required("procedure_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("condition_result_ordinal", Scalar::Integer),
                     CodeQueryRowField::optional("condition_value_id", Scalar::Integer),
-                    CodeQueryRowField::optional("failure_edge_id", Scalar::StableId),
-                    CodeQueryRowField::required("consumer_point_id", Scalar::StableId),
-                    CodeQueryRowField::optional("consumer_call_id", Scalar::StableId),
+                    CodeQueryRowField::optional("failure_edge_id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("consumer_point_id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::optional("consumer_call_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::optional("consumer_site_id", Scalar::StableId),
                     CodeQueryRowField::optional("consumer_site_ast_id", Scalar::StableId),
                     CodeQueryRowField::optional("ast_id", Scalar::StableId),
                     CodeQueryRowField::required("operand_value_id", Scalar::Integer),
                     CodeQueryRowField::optional("binding_value_id", Scalar::Integer),
-                    CodeQueryRowField::optional("establishment_point_id", Scalar::StableId),
+                    CodeQueryRowField::optional("establishment_point_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::optional("establishment_value_id", Scalar::Integer),
                     CodeQueryRowField::required_enum(
                         "failure_provenance",
@@ -2587,9 +2668,9 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("procedure_id", Scalar::StableId),
-                    CodeQueryRowField::required("operation_point_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("procedure_id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("operation_point_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("subject_value_id", Scalar::Integer),
                     CodeQueryRowField::optional("ast_id", Scalar::StableId),
                     CodeQueryRowField::required_enum(
@@ -2607,8 +2688,8 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("procedure_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("procedure_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("switch_fact_id", Scalar::Integer),
                     CodeQueryRowField::optional("ast_id", Scalar::StableId),
                     CodeQueryRowField::required_enum("kind", value_domain::SWITCH_KIND),
@@ -2630,9 +2711,9 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("procedure_id", Scalar::StableId),
-                    CodeQueryRowField::optional("assignment_point_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).row_file_path_scoped(),
+                    CodeQueryRowField::required("procedure_id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::optional("assignment_point_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::optional("target_value_id", Scalar::Integer),
                     CodeQueryRowField::optional("rhs_value_id", Scalar::Integer),
                     CodeQueryRowField::optional("ast_id", Scalar::StableId),
@@ -2649,17 +2730,17 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("procedure_id", Scalar::StableId),
-                    CodeQueryRowField::required("call_id", Scalar::StableId),
-                    CodeQueryRowField::required("call_point_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("procedure_id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("call_id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("call_point_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::optional("ast_id", Scalar::StableId),
                     CodeQueryRowField::required_enum(
                         "role",
                         value_domain::DETACHED_TRANSFER_ROLE
                     ),
                     CodeQueryRowField::optional("ordinal", Scalar::Integer),
-                    CodeQueryRowField::required("value_id", Scalar::StableId),
+                    CodeQueryRowField::required("value_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::optional("object_id", Scalar::String),
                     CodeQueryRowField::optional_constrained_enum(
                         "object_cardinality",
@@ -2691,9 +2772,9 @@ detailed_row_domains! {
         // deterministic chain of `call_shape` site identities, so a policy
         // reaches the exact direct effect by joining ids.
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("procedure_id", Scalar::DeclarationIdentity),
-                    CodeQueryRowField::required("site_id", Scalar::StableId),
+                    CodeQueryRowField::required("site_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("procedure_name", Scalar::String),
                     CodeQueryRowField::optional("effect_id", Scalar::String),
                     CodeQueryRowField::optional_enum(
@@ -2712,8 +2793,8 @@ detailed_row_domains! {
                     CodeQueryRowField::required_enum("coverage", value_domain::EFFECT_COVERAGE),
                     CodeQueryRowField::required("witness_available", Scalar::Boolean),
                     CodeQueryRowField::required("witness_steps", Scalar::Integer),
-                    CodeQueryRowField::optional("witness_site_id", Scalar::StableId),
-                    CodeQueryRowField::optional("witness_effect_site_id", Scalar::StableId),
+                    CodeQueryRowField::optional("witness_site_id", Scalar::StableId).cross_file("a later hop of the effect witness, possibly in another file"),
+                    CodeQueryRowField::optional("witness_effect_site_id", Scalar::StableId).cross_file("a later hop of the effect witness, possibly in another file"),
                     CodeQueryRowField::optional("witness_chain", Scalar::String),
                     CodeQueryRowField::required("witness_truncated", Scalar::Boolean),
                     CodeQueryRowField::optional("pack_id", Scalar::String),
@@ -2726,9 +2807,9 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::optional("declaration_id", Scalar::DeclarationIdentity),
-                    CodeQueryRowField::required("site_id", Scalar::StableId),
+                    CodeQueryRowField::required("site_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("ordinal", Scalar::Integer),
                     CodeQueryRowField::required_enum("coverage", value_domain::SIGNATURE_COVERAGE),
                     CodeQueryRowField::required_enum("role", value_domain::DECLARATION_ROLE),
@@ -2788,9 +2869,9 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::optional("callable_id", Scalar::DeclarationIdentity),
-                    CodeQueryRowField::required("site_id", Scalar::StableId),
+                    CodeQueryRowField::required("site_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("path", Scalar::String),
                     CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
                     CodeQueryRowField::required_enum("coverage", value_domain::CALLABLE_METRICS_COVERAGE),
@@ -2803,8 +2884,8 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("signature_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("signature_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("parameter_index", Scalar::Integer),
                     CodeQueryRowField::required("label", Scalar::String),
                     CodeQueryRowField::optional("declared_type", Scalar::String),
@@ -2820,13 +2901,13 @@ detailed_row_domains! {
                     CodeQueryRowField::required("parameter_id", Scalar::StableId),
                     CodeQueryRowField::optional("decorator_id", Scalar::StableId),
                     CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
-                    CodeQueryRowField::optional("owner_id", Scalar::StableId),
-                    CodeQueryRowField::optional("procedure_id", Scalar::StableId),
-                    CodeQueryRowField::optional("value_id", Scalar::StableId),
+                    CodeQueryRowField::optional("owner_id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::optional("procedure_id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::optional("value_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::optional("parameter_ordinal", Scalar::Integer),
-                    CodeQueryRowField::optional("port_id", Scalar::StableId),
+                    CodeQueryRowField::optional("port_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("decorator_name", Scalar::String),
-                    CodeQueryRowField::optional("annotation_type_id", Scalar::StableId),
+                    CodeQueryRowField::optional("annotation_type_id", Scalar::StableId).cross_file("the annotation's type"),
                     CodeQueryRowField::optional("annotation_type_name", Scalar::String),
                     CodeQueryRowField::optional_enum(
                         "annotation_route",
@@ -2922,7 +3003,7 @@ detailed_row_domains! {
         fields: [
                     CodeQueryRowField::required("id", Scalar::StableId),
                     CodeQueryRowField::required("site_id", Scalar::StableId),
-                    CodeQueryRowField::optional("program_point_id", Scalar::StableId),
+                    CodeQueryRowField::optional("program_point_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("candidate_index", Scalar::Integer),
                     CodeQueryRowField::optional("object_id", Scalar::String),
                     CodeQueryRowField::optional_constrained_enum(
@@ -2990,7 +3071,7 @@ detailed_row_domains! {
                     CodeQueryRowField::optional("site_ast_id", Scalar::StableId),
                     CodeQueryRowField::required("ordinal", Scalar::Integer),
                     CodeQueryRowField::optional("target_count", Scalar::Integer),
-                    CodeQueryRowField::required("target_id", Scalar::StableId),
+                    CodeQueryRowField::required("target_id", Scalar::StableId).cross_file("the dispatch target declaration"),
                     CodeQueryRowField::optional("target_fq_name", Scalar::String),
                     CodeQueryRowField::optional("target_declaration_id", Scalar::DeclarationIdentity),
                     CodeQueryRowField::required_enum("proof", value_domain::EVIDENCE_PROOF),
@@ -3014,8 +3095,8 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("member_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).cross_file("a member family keyed by canonical member identity across files"),
+                    CodeQueryRowField::required("member_id", Scalar::StableId).cross_file("a member family keyed by canonical member identity across files"),
                     CodeQueryRowField::required_enum("outcome", value_domain::MEMBER_FAMILY_OUTCOME),
                     CodeQueryRowField::optional_enum("reason", value_domain::MEMBER_FAMILY_REASON),
                     CodeQueryRowField::required("unread_ancestors", Scalar::StringList),
@@ -3028,7 +3109,7 @@ detailed_row_domains! {
                         value_domain::MEMBER_FAMILY_CAPABILITY
                     ),
                     CodeQueryRowField::required_enum("coverage", value_domain::MEMBER_FAMILY_COVERAGE),
-                    CodeQueryRowField::optional("family_id", Scalar::StableId),
+                    CodeQueryRowField::optional("family_id", Scalar::StableId).cross_file("a member family keyed by canonical member identity across files"),
                     CodeQueryRowField::required("overrides_count", Scalar::Integer),
                     CodeQueryRowField::required("implements_count", Scalar::Integer),
                     CodeQueryRowField::required("overridden_by_count", Scalar::Integer),
@@ -3042,12 +3123,12 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("member_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).cross_file("a member family keyed by canonical member identity across files"),
+                    CodeQueryRowField::required("member_id", Scalar::StableId).cross_file("a member family keyed by canonical member identity across files"),
                     CodeQueryRowField::required("ordinal", Scalar::Integer),
-                    CodeQueryRowField::required("target_id", Scalar::StableId),
+                    CodeQueryRowField::required("target_id", Scalar::StableId).cross_file("a member family keyed by canonical member identity across files"),
                     CodeQueryRowField::required_enum("relation", value_domain::MEMBER_FAMILY_RELATION),
-                    CodeQueryRowField::optional("family_id", Scalar::StableId),
+                    CodeQueryRowField::optional("family_id", Scalar::StableId).cross_file("a member family keyed by canonical member identity across files"),
                     CodeQueryRowField::required("hierarchy_depth", Scalar::Integer),
                     CodeQueryRowField::required_enum("proof", value_domain::MEMBER_FAMILY_EDGE_PROOF),
                     CodeQueryRowField::required_enum(
@@ -3062,8 +3143,8 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("root_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).cross_file("a hierarchy fact keyed by declaration identities across files"),
+                    CodeQueryRowField::required("root_id", Scalar::StableId).cross_file("a hierarchy fact keyed by declaration identities across files"),
                     CodeQueryRowField::required_enum("fact_kind", value_domain::PYTHON_HIERARCHY_FACT_KIND),
                     CodeQueryRowField::required_enum("outcome", value_domain::PYTHON_HIERARCHY_OUTCOME),
                     CodeQueryRowField::optional_enum("reason", value_domain::PYTHON_HIERARCHY_REASON),
@@ -3071,11 +3152,11 @@ detailed_row_domains! {
                     CodeQueryRowField::optional("ordinal", Scalar::Integer),
                     CodeQueryRowField::optional("base_spelling", Scalar::String),
                     CodeQueryRowField::optional_enum("base_resolution", value_domain::PYTHON_BASE_RESOLUTION),
-                    CodeQueryRowField::optional("root_declaration_id", Scalar::StableId),
-                    CodeQueryRowField::optional("declaration_id", Scalar::StableId),
-                    CodeQueryRowField::optional("owner_id", Scalar::StableId),
-                    CodeQueryRowField::optional("target_id", Scalar::StableId),
-                    CodeQueryRowField::optional("target_owner_id", Scalar::StableId),
+                    CodeQueryRowField::optional("root_declaration_id", Scalar::StableId).cross_file("a hierarchy fact keyed by declaration identities across files"),
+                    CodeQueryRowField::optional("declaration_id", Scalar::StableId).cross_file("a hierarchy fact keyed by declaration identities across files"),
+                    CodeQueryRowField::optional("owner_id", Scalar::StableId).cross_file("a hierarchy fact keyed by declaration identities across files"),
+                    CodeQueryRowField::optional("target_id", Scalar::StableId).cross_file("a hierarchy fact keyed by declaration identities across files"),
+                    CodeQueryRowField::optional("target_owner_id", Scalar::StableId).cross_file("a hierarchy fact keyed by declaration identities across files"),
                     CodeQueryRowField::optional("member_name", Scalar::String),
                     CodeQueryRowField::optional("mro_rank", Scalar::Integer),
                     CodeQueryRowField::optional("target_non_trivial", Scalar::Boolean),
@@ -3165,7 +3246,7 @@ detailed_row_domains! {
                     ),
                     CodeQueryRowField::required_enum("candidate_kind", value_domain::CANDIDATE_KIND),
                     CodeQueryRowField::optional("candidate_id", Scalar::DeclarationIdentity),
-                    CodeQueryRowField::optional("canonical_member_id", Scalar::StableId),
+                    CodeQueryRowField::optional("canonical_member_id", Scalar::StableId).cross_file("the canonical member a candidate resolves to"),
                     CodeQueryRowField::optional("owner_id", Scalar::DeclarationIdentity),
                     CodeQueryRowField::optional("hierarchy_depth", Scalar::Integer),
                     CodeQueryRowField::optional_enum(
@@ -3238,7 +3319,7 @@ detailed_row_domains! {
         display_range: |value| value.range,
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::optional("ast_id", Scalar::StableId),
                     CodeQueryRowField::required("path", Scalar::String),
                     CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
@@ -3265,7 +3346,7 @@ detailed_row_domains! {
         // an edge points at but nothing about where the reference lives, so no
         // plan could fold edges by referencing file or referencing declaration.
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::optional("ast_id", Scalar::StableId),
                     CodeQueryRowField::required("path", Scalar::String),
                     CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
@@ -3287,9 +3368,9 @@ detailed_row_domains! {
         // (#1480).
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::optional("ast_id", Scalar::StableId),
-                    CodeQueryRowField::required("procedure_id", Scalar::StableId),
+                    CodeQueryRowField::required("procedure_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
                     CodeQueryRowField::required_enum("event_class", value_domain::STATE_EVENT_CLASS),
                     CodeQueryRowField::optional_enum(
@@ -3300,7 +3381,7 @@ detailed_row_domains! {
                     CodeQueryRowField::optional("member", Scalar::String),
                     CodeQueryRowField::required("subject_value", Scalar::Integer),
                     CodeQueryRowField::required("program_point", Scalar::Integer),
-                    CodeQueryRowField::required("program_point_id", Scalar::StableId),
+                    CodeQueryRowField::required("program_point_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("value", Scalar::Integer),
                     CodeQueryRowField::required_enum(
                         "completeness",
@@ -3313,8 +3394,8 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("establishment_event_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("establishment_event_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("site_ast_id", Scalar::StableId),
                     CodeQueryRowField::required_enum("initializer_role", value_domain::BINDING_INITIALIZER_CALL_ROLE),
                     CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
@@ -3324,15 +3405,15 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("procedure_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("procedure_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
                     CodeQueryRowField::required_enum("relation", value_domain::FLOW_RELATION),
                     CodeQueryRowField::required_enum("certainty", value_domain::FLOW_CERTAINTY),
-                    CodeQueryRowField::required("source_id", Scalar::StableId),
-                    CodeQueryRowField::required("target_id", Scalar::StableId),
-                    CodeQueryRowField::optional("source_ast_id", Scalar::StableId),
-                    CodeQueryRowField::optional("target_ast_id", Scalar::StableId),
+                    CodeQueryRowField::required("source_id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("target_id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::optional("source_ast_id", Scalar::StableId).cross_file("a flow endpoint, which may lie in another file"),
+                    CodeQueryRowField::optional("target_ast_id", Scalar::StableId).cross_file("a flow endpoint, which may lie in another file"),
                     CodeQueryRowField::required_enum(
                         "completeness",
                         value_domain::FLOW_STATE_COMPLETENESS
@@ -3351,8 +3432,8 @@ detailed_row_domains! {
         // this domain takes part in is id equality. `exit_partition` states the
         // exit universe a backward claim was computed against.
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("procedure_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("procedure_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
                     CodeQueryRowField::required_enum("relation", value_domain::CONTROL_RELATION),
                     CodeQueryRowField::required_enum("certainty", value_domain::FLOW_CERTAINTY),
@@ -3360,8 +3441,8 @@ detailed_row_domains! {
                         "exit_partition",
                         value_domain::CONTROL_EXIT_PARTITION
                     ),
-                    CodeQueryRowField::required("source_id", Scalar::StableId),
-                    CodeQueryRowField::required("target_id", Scalar::StableId),
+                    CodeQueryRowField::required("source_id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("target_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required_enum(
                         "source_boundary",
                         value_domain::PROGRAM_POINT_BOUNDARY
@@ -3370,7 +3451,7 @@ detailed_row_domains! {
                         "target_boundary",
                         value_domain::PROGRAM_POINT_BOUNDARY
                     ),
-                    CodeQueryRowField::optional("controlling_edge_id", Scalar::StableId),
+                    CodeQueryRowField::optional("controlling_edge_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required_enum(
                         "completeness",
                         value_domain::CONTROL_RELATION_COMPLETENESS
@@ -3382,7 +3463,7 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-            CodeQueryRowField::required("id", Scalar::StableId),
+            CodeQueryRowField::required("id", Scalar::StableId).row_file_path_scoped(),
             CodeQueryRowField::required("catch_ast_id", Scalar::StableId),
             CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
             CodeQueryRowField::required_constrained_enum("verdict", CodeQueryEnumDomain::Undecided { labels: &["empty", "nonempty", "unknown"], members: &["unknown"] }),
@@ -3411,7 +3492,7 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-            CodeQueryRowField::required("id", Scalar::StableId),
+            CodeQueryRowField::required("id", Scalar::StableId).row_file_path_scoped(),
             CodeQueryRowField::required("owner_id", Scalar::StableId),
             CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
             CodeQueryRowField::required_enum("relation", value_domain::BRANCH_RELATION),
@@ -3426,19 +3507,19 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-            CodeQueryRowField::required("id", Scalar::StableId),
-            CodeQueryRowField::required("procedure_id", Scalar::StableId),
+            CodeQueryRowField::required("id", Scalar::StableId).row_file_path_scoped(),
+            CodeQueryRowField::required("procedure_id", Scalar::StableId).path_scoped(),
             CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
             CodeQueryRowField::required_enum("loop_kind", value_domain::LOOP_KIND),
             CodeQueryRowField::required_constrained_enum("verdict", value_domain::LOOP_VERDICT_DOMAIN),
-            CodeQueryRowField::optional("repeat_edge_id", Scalar::StableId),
+            CodeQueryRowField::optional("repeat_edge_id", Scalar::StableId).path_scoped(),
         ],
     },
     CppExpression => "cpp_expression" {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-            CodeQueryRowField::required("id", Scalar::StableId),
+            CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
             CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
             CodeQueryRowField::required_open_enum(
                 "kind",
@@ -3493,8 +3574,8 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-            CodeQueryRowField::required("id", Scalar::StableId),
-            CodeQueryRowField::required("procedure_id", Scalar::StableId),
+            CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+            CodeQueryRowField::required("procedure_id", Scalar::StableId).path_scoped(),
             CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
             CodeQueryRowField::required_enum("statement_kind", value_domain::STATEMENT_KIND),
             CodeQueryRowField::required_constrained_enum("verdict", value_domain::STATEMENT_VERDICT_DOMAIN),
@@ -3506,10 +3587,10 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-            CodeQueryRowField::required("id", Scalar::StableId),
-            CodeQueryRowField::required("procedure_id", Scalar::StableId),
+            CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+            CodeQueryRowField::required("procedure_id", Scalar::StableId).path_scoped(),
             CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
-            CodeQueryRowField::required("cleanup_id", Scalar::StableId),
+            CodeQueryRowField::required("cleanup_id", Scalar::StableId).path_scoped(),
             CodeQueryRowField::required_enum(
                 "cleanup_kind",
                 &["finally", "ensure", "defer", "using", "with", "raii_drop"],
@@ -3518,8 +3599,8 @@ detailed_row_domains! {
                 "pending_kind",
                 &["return", "throw", "break", "continue"],
             ),
-            CodeQueryRowField::required("source_id", Scalar::StableId),
-            CodeQueryRowField::required("target_id", Scalar::StableId),
+            CodeQueryRowField::required("source_id", Scalar::StableId).path_scoped(),
+            CodeQueryRowField::required("target_id", Scalar::StableId).path_scoped(),
             CodeQueryRowField::required_constrained_enum(
                 "verdict",
                 CodeQueryEnumDomain::Undecided { labels: &["overrides", "preserves", "unknown"], members: &["unknown"] },
@@ -3533,9 +3614,9 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: None,
         fields: [
-            CodeQueryRowField::required("id", Scalar::StableId),
+            CodeQueryRowField::required("id", Scalar::StableId).row_file_path_scoped(),
             CodeQueryRowField::required_enum("relation", value_domain::PYTHON_RULE_RELATION),
-            CodeQueryRowField::optional("owner_id", Scalar::StableId),
+            CodeQueryRowField::optional("owner_id", Scalar::StableId).cross_file("the owning or targeted declaration"),
             CodeQueryRowField::required("path", Scalar::String),
             CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
             CodeQueryRowField::required_constrained_enum("outcome", value_domain::PYTHON_RULE_OUTCOME_DOMAIN),
@@ -3574,7 +3655,7 @@ detailed_row_domains! {
                 value_domain::PYTHON_CALLABLE_EVALUATION_TIME_DOMAIN,
             ),
             CodeQueryRowField::optional_constrained_enum("default_equivalent", value_domain::PYTHON_TRI_STATE_DOMAIN),
-            CodeQueryRowField::optional("target_id", Scalar::StableId),
+            CodeQueryRowField::optional("target_id", Scalar::StableId).cross_file("the owning or targeted declaration"),
             CodeQueryRowField::optional("returns_receiver", Scalar::Boolean),
             CodeQueryRowField::optional("parameter_count", Scalar::Integer),
             CodeQueryRowField::optional("scope_is_public", Scalar::Boolean),
@@ -3597,7 +3678,7 @@ detailed_row_domains! {
             CodeQueryRowField::optional("is_top_level", Scalar::Boolean),
             CodeQueryRowField::optional("cyclomatic_complexity", Scalar::Integer),
             CodeQueryRowField::optional("url_prefix", Scalar::String),
-            CodeQueryRowField::optional("variable_id", Scalar::StableId),
+            CodeQueryRowField::optional("variable_id", Scalar::StableId).path_scoped(),
             CodeQueryRowField::optional("name", Scalar::String),
             CodeQueryRowField::optional_enum("scope_kind", value_domain::PYTHON_VARIABLE_SCOPE_KIND),
             CodeQueryRowField::optional("is_global", Scalar::Boolean),
@@ -3647,7 +3728,7 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: Primary,
         fields: [
-            CodeQueryRowField::required("id", Scalar::StableId),
+            CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
             CodeQueryRowField::required("path", Scalar::String),
             CodeQueryRowField::required("language", Scalar::String),
             CodeQueryRowField::required("trait", Scalar::String),
@@ -3672,11 +3753,11 @@ detailed_row_domains! {
         display_range: |value| Some(value.range),
         identities: Primary,
         fields: [
-            CodeQueryRowField::required("id", Scalar::StableId),
+            CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
             CodeQueryRowField::required("path", Scalar::String),
             CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
             CodeQueryRowField::required_enum("relation", value_domain::RUST_POINTER_RELATION),
-            CodeQueryRowField::required("origin_id", Scalar::StableId),
+            CodeQueryRowField::required("origin_id", Scalar::StableId).cross_file("the pointer origin, which can be in a different procedure and file from the access"),
             CodeQueryRowField::required_enum("origin_kind", value_domain::RUST_POINTER_ORIGIN_KIND),
             CodeQueryRowField::optional_enum("invalidation_cause", value_domain::RUST_POINTER_INVALIDATION_CAUSE),
             CodeQueryRowField::required_enum("access_kind", value_domain::RUST_POINTER_ACCESS_KIND),
@@ -3703,14 +3784,14 @@ detailed_row_domains! {
         // shape of a folded arm: the predicate still states the condition was
         // constant, and the missing successor is why that matters.
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("procedure_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("procedure_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
-                    CodeQueryRowField::required("point_id", Scalar::StableId),
+                    CodeQueryRowField::required("point_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required_enum("predicate", value_domain::GUARD_PREDICATE),
                     CodeQueryRowField::optional("constant", Scalar::Boolean),
                     CodeQueryRowField::optional("null_on_true", Scalar::Boolean),
-                    CodeQueryRowField::optional("null_target_id", Scalar::StableId),
+                    CodeQueryRowField::optional("null_target_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::optional("equality_negated", Scalar::Boolean),
                     CodeQueryRowField::optional_enum(
                         "integer_relation",
@@ -3724,10 +3805,10 @@ detailed_row_domains! {
                     CodeQueryRowField::optional("member_value", Scalar::Integer),
                     CodeQueryRowField::optional("opaque_digest", Scalar::Integer),
                     CodeQueryRowField::optional("subject_value", Scalar::Integer),
-                    CodeQueryRowField::optional("true_edge_id", Scalar::StableId),
-                    CodeQueryRowField::optional("true_target_id", Scalar::StableId),
-                    CodeQueryRowField::optional("false_edge_id", Scalar::StableId),
-                    CodeQueryRowField::optional("false_target_id", Scalar::StableId),
+                    CodeQueryRowField::optional("true_edge_id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::optional("true_target_id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::optional("false_edge_id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::optional("false_target_id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required_enum("proof", value_domain::EVIDENCE_PROOF),
                     CodeQueryRowField::required_enum(
                         "completeness",
@@ -3741,7 +3822,7 @@ detailed_row_domains! {
         // digest over the domain, origin and derivation (#1480).
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
                     CodeQueryRowField::required_enum("domain", value_domain::REWRITE_DOMAIN),
                     CodeQueryRowField::required("origin_specifier", Scalar::String),
@@ -3796,9 +3877,9 @@ detailed_row_domains! {
         display_range: |_value| Some(BUILD_FILE_ANCHOR_RANGE),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("name", Scalar::String),
-                    CodeQueryRowField::optional("target_id", Scalar::StableId),
+                    CodeQueryRowField::optional("target_id", Scalar::StableId).cross_file("the build target"),
                     CodeQueryRowField::required("build_file", Scalar::String),
                     CodeQueryRowField::required_enum(
                         "completeness",
@@ -3810,9 +3891,9 @@ detailed_row_domains! {
         display_range: |_value| Some(BUILD_FILE_ANCHOR_RANGE),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
                     CodeQueryRowField::required("name", Scalar::String),
-                    CodeQueryRowField::optional("build_project_id", Scalar::StableId),
+                    CodeQueryRowField::optional("build_project_id", Scalar::StableId).cross_file("the build project"),
                     CodeQueryRowField::required("build_file", Scalar::String),
                     CodeQueryRowField::required_enum(
                         "completeness",
@@ -3828,9 +3909,9 @@ detailed_row_domains! {
         // the same seven-label vocabulary a resolved external dependency
         // carries.
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("from_id", Scalar::StableId),
-                    CodeQueryRowField::optional("to_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("from_id", Scalar::StableId).cross_file("a topology endpoint, possibly a build file elsewhere"),
+                    CodeQueryRowField::optional("to_id", Scalar::StableId).cross_file("a topology endpoint, possibly a build file elsewhere"),
                     CodeQueryRowField::required("from_name", Scalar::String),
                     CodeQueryRowField::required("to_name", Scalar::String),
                     CodeQueryRowField::required_enum("scope", value_domain::DEPENDENCY_SCOPE),
@@ -3848,8 +3929,8 @@ detailed_row_domains! {
         display_range: |_value| Some(BUILD_FILE_ANCHOR_RANGE),
         identities: None,
         fields: [
-                    CodeQueryRowField::required("id", Scalar::StableId),
-                    CodeQueryRowField::required("configuration_id", Scalar::StableId),
+                    CodeQueryRowField::required("id", Scalar::StableId).path_scoped(),
+                    CodeQueryRowField::required("configuration_id", Scalar::StableId).cross_file("the shared build configuration"),
                     CodeQueryRowField::required_enum("language", value_domain::LANGUAGE),
                     CodeQueryRowField::required("path", Scalar::String),
                     CodeQueryRowField::optional("target", Scalar::String),

@@ -1600,7 +1600,7 @@ impl FactMemberRejection {
 }
 
 /// Binding plus the typed projection states produced for one source reference.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FactResolutionAnswer {
     pub query_obligations: super::QueryObligations,
     site_metadata: Option<FactReferenceSiteMetadata>,
@@ -1619,12 +1619,52 @@ pub struct FactResolutionAnswer {
     absent_member: Option<Box<FactAbsentMember>>,
     #[doc(hidden)]
     pub type_bound_receiver: bool,
+    external_unindexed_receiver: bool,
     observed_type_identity: Option<SemanticId>,
     binding: ResolutionAnswer,
     root_projections: Box<[LoweredBindingProjection]>,
     projected_frontiers: Box<[TypedFrontierState]>,
     projected_type_shapes: Option<Box<FactProjectedTypeShapeSet>>,
     completion: ResolutionCompletion,
+}
+
+impl std::fmt::Debug for FactResolutionAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FactResolutionAnswer")
+            .field("query_obligations", &self.query_obligations)
+            .field("site_metadata", &self.site_metadata)
+            .field(
+                "callable_receiver_dispositions",
+                &self.callable_receiver_dispositions,
+            )
+            .field(
+                "callable_candidate_applicability",
+                &self.callable_candidate_applicability,
+            )
+            .field("call_target_boundary", &self.call_target_boundary)
+            .field("application_completion", &self.application_completion)
+            .field("external_argument_reasons", &self.external_argument_reasons)
+            .field(
+                "external_call_binding_reasons",
+                &self.external_call_binding_reasons,
+            )
+            .field(
+                "external_constructor_hierarchy_reasons",
+                &self.external_constructor_hierarchy_reasons,
+            )
+            .field("member_owners", &self.member_owners)
+            .field("member_rejections", &self.member_rejections)
+            .field("model_member_selection", &self.model_member_selection)
+            .field("absent_member", &self.absent_member)
+            .field("type_bound_receiver", &self.type_bound_receiver)
+            .field("observed_type_identity", &self.observed_type_identity)
+            .field("binding", &self.binding)
+            .field("root_projections", &self.root_projections)
+            .field("projected_frontiers", &self.projected_frontiers)
+            .field("projected_type_shapes", &self.projected_type_shapes)
+            .field("completion", &self.completion)
+            .finish()
+    }
 }
 
 // Ordered sets for argument discharge, receiver-call propagation, and the
@@ -2343,6 +2383,7 @@ impl super::worker_transport::WorkerAnswer for FactResolutionAnswer {
             model_member_selection,
             absent_member,
             type_bound_receiver,
+            external_unindexed_receiver,
             observed_type_identity,
             binding,
             root_projections,
@@ -2412,6 +2453,7 @@ impl super::worker_transport::WorkerAnswer for FactResolutionAnswer {
                 })
             }),
             type_bound_receiver,
+            external_unindexed_receiver,
             observed_type_identity: observed_type_identity.splice(translation),
             call_target_boundary: call_target_boundary.splice(translation),
             application_completion: application_completion.splice(translation),
@@ -2716,6 +2758,7 @@ impl FactResolutionAnswer {
             },
             absent_member,
             type_bound_receiver: self.type_bound_receiver,
+            external_unindexed_receiver: self.external_unindexed_receiver,
             observed_type_identity: self.observed_type_identity,
             external_argument_reasons: copy(&self.external_argument_reasons, cancelled)?,
             external_call_binding_reasons: copy(&self.external_call_binding_reasons, cancelled)?,
@@ -2754,6 +2797,7 @@ impl FactResolutionAnswer {
             member_rejections: Box::new([]),
             model_member_selection: None,
             type_bound_receiver: false,
+            external_unindexed_receiver: false,
             observed_type_identity: None,
             binding: ResolutionAnswer::new(targets, Vec::new(), completion.clone()),
             root_projections: Box::new([]),
@@ -2917,6 +2961,14 @@ impl FactResolutionAnswer {
     /// bound rather than one exact type.
     pub const fn type_bound_receiver(&self) -> bool {
         self.type_bound_receiver
+    }
+
+    /// Whether an unbound callable reference's receiver resolved only to an
+    /// external, unindexed crate boundary (no resolved indexed/workspace
+    /// nominal types and an `ExternalDeclaredUnindexed` open boundary on the
+    /// receiver slot).
+    pub const fn external_unindexed_receiver(&self) -> bool {
+        self.external_unindexed_receiver
     }
 
     pub const fn binding(&self) -> &ResolutionAnswer {
@@ -4277,6 +4329,20 @@ type ConstructionRequirementKey = (
 );
 type DefinitionPropertyGapKey = (BindingFragmentId, SemanticId, SemanticId, SemanticId);
 
+type FactPageRead<'a, Q, R> = dyn FnMut(
+        TypedFactRequest<'_, Q>,
+        &mut TypedFactPageVisitor<'_, R>,
+    ) -> StoreResult<TypedFactReadOutcome>
+    + 'a;
+type FactRowPoll<'a, R, T> = dyn Fn(&R, &CancellationToken, &mut usize) -> Option<T> + 'a;
+type FactRowEvidence<'a, R> =
+    dyn Fn(&R, &mut CancellationEvidenceLedger, &CancellationToken, &mut usize) -> bool + 'a;
+type FactRowsEqual<'a, R> = dyn Fn(&R, &R, &mut dyn FnMut() -> bool) -> Option<bool> + 'a;
+type StagedFactRows<Q, K, R> = (
+    BTreeMap<K, (R, BTreeSet<Q>, Vec<ObservedFactRelation>)>,
+    BTreeMap<Q, CachedFactInventory>,
+);
+
 #[derive(Debug, Clone)]
 enum CachedFactInventory {
     Attributable(super::TypedFactInventoryEvidence),
@@ -4749,6 +4815,7 @@ pub struct FactReadSession<'a> {
     rust_impl_item_traits: HashMap<SemanticId, RustImplementedTraits>,
     rust_receiver_impl_targets: HashMap<SemanticId, Vec<SemanticId>>,
     rust_external_type_identities: HashMap<SemanticId, Vec<SemanticId>>,
+    rust_external_type_import_paths: HashMap<SemanticId, Vec<String>>,
     rust_supertrait_owners: HashMap<SemanticId, bool>,
     /// Names of context-local open boundaries minted by the selected Rust
     /// routes. This lets typed-bound evaluation recognize exact standard
@@ -4849,6 +4916,49 @@ where
     Ok(answer)
 }
 
+/// The coverage of two merged answers. Records win over a marker; two markers
+/// union their roots; any Unknown side keeps only its failure atoms.
+fn combine_lexical_choice_coverage(
+    left: LexicalChoiceCoverage,
+    right: LexicalChoiceCoverage,
+) -> LexicalChoiceCoverage {
+    match (left, right) {
+        (LexicalChoiceCoverage::Known(left), LexicalChoiceCoverage::Known(right)) => {
+            let mut entries = left.into_vec();
+            entries.extend(right.into_vec());
+            LexicalChoiceCoverage::Known(entries.into_boxed_slice())
+        }
+        (LexicalChoiceCoverage::PackDeclared(left), LexicalChoiceCoverage::PackDeclared(right)) => {
+            let mut roots = left.into_vec();
+            roots.extend(right.into_vec());
+            roots.sort_unstable();
+            roots.dedup();
+            LexicalChoiceCoverage::PackDeclared(roots.into_boxed_slice())
+        }
+        (LexicalChoiceCoverage::PackDeclared(roots), LexicalChoiceCoverage::Known(entries))
+        | (LexicalChoiceCoverage::Known(entries), LexicalChoiceCoverage::PackDeclared(roots)) => {
+            if entries.is_empty() {
+                LexicalChoiceCoverage::PackDeclared(roots)
+            } else {
+                LexicalChoiceCoverage::Known(entries)
+            }
+        }
+        (LexicalChoiceCoverage::Unknown(left), LexicalChoiceCoverage::Unknown(right)) => {
+            let mut atoms = left.into_vec();
+            atoms.extend(right.into_vec());
+            LexicalChoiceCoverage::Unknown(atoms.into_boxed_slice())
+        }
+        (
+            LexicalChoiceCoverage::Unknown(atoms),
+            LexicalChoiceCoverage::Known(_) | LexicalChoiceCoverage::PackDeclared(_),
+        )
+        | (
+            LexicalChoiceCoverage::Known(_) | LexicalChoiceCoverage::PackDeclared(_),
+            LexicalChoiceCoverage::Unknown(atoms),
+        ) => LexicalChoiceCoverage::Unknown(atoms),
+    }
+}
+
 fn settle_selected_import_records(
     coverage: &LexicalChoiceCoverage,
     proofs: &BTreeSet<(BindingFragmentId, ResolutionSiteId, SemanticId)>,
@@ -4888,6 +4998,9 @@ fn settle_selected_import_records(
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
         ),
+        LexicalChoiceCoverage::PackDeclared(roots) => {
+            LexicalChoiceCoverage::PackDeclared(roots.clone())
+        }
         LexicalChoiceCoverage::Unknown(atoms) => LexicalChoiceCoverage::Unknown(atoms.clone()),
     }
 }
@@ -4909,6 +5022,7 @@ fn refine_answer_after_discharging_reasons(
         if cancelled() {
             return None;
         }
+        let topology = witness.rust_route_topology;
         let (reference, target, steps, witness_completion, native_provenance) =
             witness.into_parts();
         let witness_completion = completion_without_unsupported_semantics_with_poll(
@@ -4918,7 +5032,8 @@ fn refine_answer_after_discharging_reasons(
         )?;
         refined.push(
             super::model::ResolutionWitness::new(reference, target, steps, witness_completion)
-                .with_native_provenance(native_provenance),
+                .with_native_provenance(native_provenance)
+                .with_rust_route_topology(topology),
         );
     }
     Some(ResolutionAnswer::new(
@@ -5032,6 +5147,12 @@ impl crate::analyzer::store::language_support::SelectedTypeHeadSource for FactRe
             .and_then(|identities| identities.named_reason(semantic))
     }
 
+    fn external_type_import_routes(
+        &self,
+        semantic: SemanticId,
+    ) -> crate::analyzer::store::language_support::SelectedExternalTypeRoutes {
+        FactReadSession::external_type_import_routes(self, semantic)
+    }
     fn cached_external_type_import_paths(&self, semantic: SemanticId) -> Vec<Vec<String>> {
         self.context_identities
             .as_ref()
@@ -5182,6 +5303,12 @@ impl crate::analyzer::store::language_support::SelectedTypeHeadSource
     fn named_reason(&self, semantic: SemanticId) -> Option<(&'static str, Arc<str>)> {
         self.session.named_reason(semantic)
     }
+    fn external_type_import_routes(
+        &self,
+        semantic: SemanticId,
+    ) -> crate::analyzer::store::language_support::SelectedExternalTypeRoutes {
+        self.session.external_type_import_routes(semantic)
+    }
     fn cached_external_type_import_paths(&self, semantic: SemanticId) -> Vec<Vec<String>> {
         self.session.cached_external_type_import_paths(semantic)
     }
@@ -5281,6 +5408,7 @@ impl<'a> FactReadSession<'a> {
             rust_impl_item_traits: HashMap::default(),
             rust_receiver_impl_targets: HashMap::default(),
             rust_external_type_identities: HashMap::default(),
+            rust_external_type_import_paths: HashMap::default(),
             rust_supertrait_owners: HashMap::default(),
             context_identities: None,
             java_inheritance_declarations: HashMap::default(),
@@ -5705,6 +5833,42 @@ impl<'a> FactReadSession<'a> {
         Ok(answer)
     }
 
+    /// Memoized read of the structured Rust external import path behind a
+    /// boundary without charging `scope_nodes` work counters. `None` reports
+    /// cancellation.
+    fn rust_external_type_import_path_memo(
+        &mut self,
+        boundary: SemanticId,
+    ) -> StoreResult<Option<Vec<String>>> {
+        if let Some(path) = self.rust_external_type_import_paths.get(&boundary) {
+            return Ok(Some(path.clone()));
+        }
+        let answer = self
+            .typed_source
+            .rust_external_type_import_path(boundary, self.cancellation)?;
+        if let Some(path) = &answer {
+            self.rust_external_type_import_paths
+                .insert(boundary, path.clone());
+        }
+        Ok(answer)
+    }
+
+    /// Read already-loaded qualified routes for `reference` from the session
+    /// cache without performing additional reads or charging `scope_nodes`.
+    fn cached_routes_for_reference(
+        &self,
+        reference: SemanticId,
+    ) -> Vec<SourceSelectedQualifiedRoute> {
+        let Some(cached) = self.cache.routes_by_reference.by_request.get(&reference) else {
+            return Vec::new();
+        };
+        cached
+            .row_keys
+            .iter()
+            .filter_map(|key| self.cache.route_rows.get(key).map(|(_, row)| *row))
+            .collect()
+    }
+
     fn jvm_external_provider_type_identity_for_reference(
         &self,
         reference: SemanticId,
@@ -5793,6 +5957,13 @@ impl<'a> FactReadSession<'a> {
         &mut self,
         boundary: SemanticId,
     ) -> StoreResult<Option<bool>> {
+        let routes = self.external_type_import_routes(boundary);
+        // Check before named/prelude and typed-path fallbacks as well as all().
+        if routes.coverage
+            == crate::analyzer::store::language_support::SelectedExternalRouteCoverage::Incomplete
+        {
+            return Ok(Some(false));
+        }
         if let Some(identities) = &self.context_identities
             && let Some((reason_name, evidence)) = identities.named_reason(boundary)
         {
@@ -5818,22 +5989,17 @@ impl<'a> FactReadSession<'a> {
                     .is_some_and(|marker| marker.in_prelude);
             return Ok(Some(marker));
         }
-        if let Some(identities) = &self.context_identities {
-            let paths = identities.external_type_import_paths(boundary);
-            if !paths.is_empty() {
-                return Ok(Some(paths.iter().all(|route| {
-                    let Some([crate_name, module, name]) =
-                        <&[String; 3]>::try_from(route.as_slice()).ok()
-                    else {
-                        return false;
-                    };
-                    matches!(crate_name.as_str(), "std" | "core")
-                        && brokk_bifrost_rust::prelude::rust_marker_trait_without_associated_items(
-                            name,
-                        )
+        if !routes.paths.is_empty() {
+            return Ok(Some(routes.paths.iter().all(|route| {
+                let Some([crate_name, module, name]) =
+                    <&[String; 3]>::try_from(route.as_slice()).ok()
+                else {
+                    return false;
+                };
+                matches!(crate_name.as_str(), "std" | "core")
+                    && brokk_bifrost_rust::prelude::rust_marker_trait_without_associated_items(name)
                         .is_some_and(|marker| marker.module == module.as_str())
-                })));
-            }
+            })));
         }
         let Some(route) = self.external_type_import_path(boundary)? else {
             return Ok(if self.cancellation.is_cancelled() {
@@ -5917,6 +6083,26 @@ impl<'a> FactReadSession<'a> {
         self.callable_static_import_boundaries
             .binary_search(&node)
             .is_ok()
+    }
+
+    fn clone_cached_completion(
+        &self,
+        completion: &ResolutionCompletion,
+        work: &mut usize,
+    ) -> Option<ResolutionCompletion> {
+        clone_resolution_completion_with_poll(completion, &mut || {
+            poll_cancelled(self.cancellation, work)
+        })
+    }
+
+    fn cancelled_after_evidence(
+        &self,
+        aggregate: &ResolutionCompletion,
+        work: &mut usize,
+    ) -> ResolutionCompletion {
+        let mut evidence = CancellationEvidenceLedger::default();
+        evidence.include(aggregate, self.cancellation, work);
+        evidence.finish(true, self.cancellation, work).0
     }
 
     fn cancelled_rows<R>(
@@ -6564,6 +6750,210 @@ impl<'a> FactReadSession<'a> {
         answer
     }
 
+    // Cold path: erase the source and row operations here so the same typed
+    // request and row family can share staging across access directions.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_missing_fact_rows<Q, K, R>(
+        &self,
+        missing: &[Q],
+        visit: &mut FactPageRead<'_, Q, R>,
+        relation_identities: &FactRowPoll<'_, R, Vec<Q>>,
+        natural_identity: &dyn Fn(&R) -> K,
+        _requested_relation_identity: &dyn Fn(Q) -> ObservedFactRelation,
+        row_relation_identities: &FactRowPoll<'_, R, Vec<ObservedFactRelation>>,
+        observe_evidence: &FactRowEvidence<'_, R>,
+        clone_row: &FactRowPoll<'_, R, R>,
+        rows_equal: &FactRowsEqual<'_, R>,
+        evidence: &mut CancellationEvidenceLedger,
+        inventory_evidence: &mut Option<super::TypedFactInventoryEvidence>,
+        work: &mut usize,
+    ) -> StoreResult<Option<StagedFactRows<Q, K, R>>>
+    where
+        Q: Copy + Eq + Hash + Ord,
+        K: Copy + Eq + Hash + Ord,
+        R: SessionInternedFactRow,
+    {
+        let mut staged = BTreeMap::<K, (R, BTreeSet<Q>, Vec<ObservedFactRelation>)>::new();
+        let mut staged_inventory = BTreeMap::<Q, CachedFactInventory>::new();
+        for chunk in missing.chunks(MAX_TYPED_FACT_REQUESTS_PER_BATCH) {
+            if poll_cancelled(self.cancellation, work) {
+                return Ok(None);
+            }
+            let chunk_set = chunk.iter().copied().collect::<BTreeSet<_>>();
+            let mut seen_identities = HashSet::default();
+            let mut chunk_rows = Vec::new();
+            let mut callback = |page: &[R]| {
+                for row in page {
+                    let identity = natural_identity(row);
+                    if !seen_identities.insert(identity) {
+                        return Err(StoreError::new(
+                            "typed source repeated one natural identity in a single read",
+                        ));
+                    }
+                    if observe_evidence(row, evidence, self.cancellation, work) {
+                        return Ok(false);
+                    }
+                    let Some(row_requests) = relation_identities(row, self.cancellation, work)
+                    else {
+                        return Ok(false);
+                    };
+                    let mut matches_current_chunk = false;
+                    let mut associated_requests = BTreeSet::new();
+                    for request in row_requests {
+                        if poll_cancelled(self.cancellation, work) {
+                            return Ok(false);
+                        }
+                        if chunk_set.contains(&request) {
+                            matches_current_chunk = true;
+                            associated_requests.insert(request);
+                        }
+                    }
+                    if !matches_current_chunk {
+                        return Err(StoreError::new(
+                            "typed source emitted a row outside its requested relation",
+                        ));
+                    }
+                    let Some(row) = clone_row(row, self.cancellation, work) else {
+                        return Ok(false);
+                    };
+                    let Some(observed_relations) =
+                        row_relation_identities(&row, self.cancellation, work)
+                    else {
+                        return Ok(false);
+                    };
+                    chunk_rows.push((identity, row, associated_requests, observed_relations));
+                }
+                Ok(true)
+            };
+            #[allow(unused_mut)]
+            let mut outcome = {
+                let maximum_rows =
+                    self.resolution_session
+                        .map_or(MAX_TYPED_FACT_ROWS_PER_PAGE, |session| {
+                            session
+                                .scope_lookahead_limit()
+                                .clamp(1, MAX_TYPED_FACT_ROWS_PER_PAGE)
+                        });
+                let mut visitor = match self.resolution_session {
+                    Some(session) => TypedFactPageVisitor::with_maximum_rows_in_session(
+                        &mut callback,
+                        maximum_rows,
+                        session,
+                    ),
+                    None => TypedFactPageVisitor::with_maximum_rows(&mut callback, maximum_rows),
+                };
+                visit(TypedFactRequest::new(chunk), &mut visitor)?
+            };
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(relation) = chunk.first().and_then(|key| {
+                R::receiver_inventory_test_label(_requested_relation_identity(*key))
+            }) {
+                let selectors = chunk
+                    .iter()
+                    .map(|key| match _requested_relation_identity(*key) {
+                        ObservedFactRelation::Primary(value)
+                        | ObservedFactRelation::Secondary(value) => value,
+                        _ => unreachable!(
+                            "receiver proof relation selectors are semantic identities"
+                        ),
+                    })
+                    .collect::<Vec<_>>();
+                let mut row_evidence = CancellationEvidenceLedger::default();
+                let mut row_work = 0;
+                for (_, row, _, _) in &chunk_rows {
+                    if observe_evidence(row, &mut row_evidence, self.cancellation, &mut row_work) {
+                        return Ok(None);
+                    }
+                }
+                let (row_evidence, cancelled) =
+                    row_evidence.finish(false, self.cancellation, &mut row_work);
+                if cancelled {
+                    return Ok(None);
+                }
+                let mut inventory = outcome.inventory_evidence().clone();
+                receiver_proof_tests::with_receiver_proof_test_decorator(|decorator| {
+                    decorator.inventory_evidence(
+                        self.receiver_inventory_test_question.as_ref(),
+                        relation,
+                        &selectors,
+                        &row_evidence,
+                        &mut inventory,
+                    );
+                });
+                outcome = outcome.with_inventory_evidence(inventory);
+            }
+            let inventory = outcome.inventory_evidence();
+            if let super::TypedFactInventoryEvidence::Established(completion) = inventory
+                && !self.charge_completion_evidence(completion)
+            {
+                return Ok(None);
+            }
+            *inventory_evidence = Some(
+                inventory_evidence
+                    .take()
+                    .map_or_else(|| inventory.clone(), |current| current.combine(inventory)),
+            );
+            for &request in chunk {
+                staged_inventory.insert(
+                    request,
+                    CachedFactInventory::for_read(inventory, chunk.len()),
+                );
+            }
+            let completion_live = self.charge_completion_evidence(outcome.evidence());
+            evidence.include(outcome.evidence(), self.cancellation, work);
+            if !completion_live {
+                return Ok(None);
+            }
+            match outcome.terminal() {
+                TypedFactReadTerminal::Exhausted => {}
+                TypedFactReadTerminal::Cancelled => {
+                    return Ok(None);
+                }
+                TypedFactReadTerminal::Stopped => {
+                    if evidence.cancellation_observed()
+                        || self.cancellation.is_cancelled()
+                        || self.resolution_stopped()
+                    {
+                        return Ok(None);
+                    }
+                    return Err(StoreError::new(
+                        "typed source stopped an operation-owned always-live visitor",
+                    ));
+                }
+            }
+            if evidence.cancellation_observed() || self.cancellation.is_cancelled() {
+                return Ok(None);
+            }
+
+            // Source cursor order is deliberately opaque. Only an exhausted
+            // relation may be canonicalized and merged into the operation
+            // transaction; a stopped or cancelled prefix never becomes cache
+            // state. Equal rows may recur across separate request chunks when
+            // one natural row belongs to more than one requested relation.
+            for (identity, row, associated_requests, observed_relations) in chunk_rows {
+                if poll_cancelled(self.cancellation, work) {
+                    return Ok(None);
+                }
+                if let Some((staged_row, staged_requests, _)) = staged.get_mut(&identity) {
+                    let mut cancelled = || poll_cancelled(self.cancellation, work);
+                    let Some(equal) = rows_equal(staged_row, &row, &mut cancelled) else {
+                        return Ok(None);
+                    };
+                    if !equal {
+                        return Err(StoreError::new(
+                            "typed source repeated one natural identity with conflicting payload across request chunks",
+                        ));
+                    }
+                    staged_requests.extend(associated_requests);
+                } else {
+                    staged.insert(identity, (row, associated_requests, observed_relations));
+                }
+            }
+        }
+
+        Ok(Some((staged, staged_inventory)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn read_keyed_rows<Q, K, R, C, CM, V, D, N, RI, RR, O, L, E>(
         &mut self,
@@ -6724,183 +7114,28 @@ impl<'a> FactReadSession<'a> {
             return Ok(self.cancelled_rows(evidence, &mut work));
         }
 
-        let mut staged = BTreeMap::<K, (R, BTreeSet<Q>, Vec<ObservedFactRelation>)>::new();
-        let mut staged_inventory = BTreeMap::<Q, CachedFactInventory>::new();
-        for chunk in missing.chunks(MAX_TYPED_FACT_REQUESTS_PER_BATCH) {
-            if poll_cancelled(self.cancellation, &mut work) {
+        let (mut staged, mut staged_inventory) = if missing.is_empty() {
+            (BTreeMap::new(), BTreeMap::new())
+        } else {
+            let Some(staged) = self.stage_missing_fact_rows(
+                &missing,
+                &mut visit,
+                &relation_identities,
+                &natural_identity,
+                &requested_relation_identity,
+                &row_relation_identities,
+                &observe_evidence,
+                &clone_row,
+                &rows_equal,
+                &mut evidence,
+                &mut inventory_evidence,
+                &mut work,
+            )?
+            else {
                 return Ok(self.cancelled_rows(evidence, &mut work));
-            }
-            let chunk_set = chunk.iter().copied().collect::<BTreeSet<_>>();
-            let mut seen_identities = HashSet::default();
-            let mut chunk_rows = Vec::new();
-            let mut callback = |page: &[R]| {
-                for row in page {
-                    let identity = natural_identity(row);
-                    if !seen_identities.insert(identity) {
-                        return Err(StoreError::new(
-                            "typed source repeated one natural identity in a single read",
-                        ));
-                    }
-                    if observe_evidence(row, &mut evidence, self.cancellation, &mut work) {
-                        return Ok(false);
-                    }
-                    let Some(row_requests) = relation_identities(row, self.cancellation, &mut work)
-                    else {
-                        return Ok(false);
-                    };
-                    let mut matches_current_chunk = false;
-                    let mut associated_requests = BTreeSet::new();
-                    for request in row_requests {
-                        if poll_cancelled(self.cancellation, &mut work) {
-                            return Ok(false);
-                        }
-                        if chunk_set.contains(&request) {
-                            matches_current_chunk = true;
-                            associated_requests.insert(request);
-                        }
-                    }
-                    if !matches_current_chunk {
-                        return Err(StoreError::new(
-                            "typed source emitted a row outside its requested relation",
-                        ));
-                    }
-                    let Some(row) = clone_row(row, self.cancellation, &mut work) else {
-                        return Ok(false);
-                    };
-                    let Some(observed_relations) =
-                        row_relation_identities(&row, self.cancellation, &mut work)
-                    else {
-                        return Ok(false);
-                    };
-                    chunk_rows.push((identity, row, associated_requests, observed_relations));
-                }
-                Ok(true)
             };
-            #[allow(unused_mut)]
-            let mut outcome = {
-                let maximum_rows =
-                    self.resolution_session
-                        .map_or(MAX_TYPED_FACT_ROWS_PER_PAGE, |session| {
-                            session
-                                .scope_lookahead_limit()
-                                .clamp(1, MAX_TYPED_FACT_ROWS_PER_PAGE)
-                        });
-                let mut visitor = match self.resolution_session {
-                    Some(session) => TypedFactPageVisitor::with_maximum_rows_in_session(
-                        &mut callback,
-                        maximum_rows,
-                        session,
-                    ),
-                    None => TypedFactPageVisitor::with_maximum_rows(&mut callback, maximum_rows),
-                };
-                visit(TypedFactRequest::new(chunk), &mut visitor)?
-            };
-            #[cfg(any(test, feature = "test-support"))]
-            if let Some(relation) = chunk
-                .first()
-                .and_then(|key| R::receiver_inventory_test_label(requested_relation_identity(*key)))
-            {
-                let selectors = chunk
-                    .iter()
-                    .map(|key| match requested_relation_identity(*key) {
-                        ObservedFactRelation::Primary(value)
-                        | ObservedFactRelation::Secondary(value) => value,
-                        _ => unreachable!(
-                            "receiver proof relation selectors are semantic identities"
-                        ),
-                    })
-                    .collect::<Vec<_>>();
-                let mut row_evidence = CancellationEvidenceLedger::default();
-                let mut row_work = 0;
-                for (_, row, _, _) in &chunk_rows {
-                    if observe_evidence(row, &mut row_evidence, self.cancellation, &mut row_work) {
-                        return Ok(self.cancelled_rows(evidence, &mut work));
-                    }
-                }
-                let (row_evidence, cancelled) =
-                    row_evidence.finish(false, self.cancellation, &mut row_work);
-                if cancelled {
-                    return Ok(self.cancelled_rows(evidence, &mut work));
-                }
-                let mut inventory = outcome.inventory_evidence().clone();
-                receiver_proof_tests::with_receiver_proof_test_decorator(|decorator| {
-                    decorator.inventory_evidence(
-                        self.receiver_inventory_test_question.as_ref(),
-                        relation,
-                        &selectors,
-                        &row_evidence,
-                        &mut inventory,
-                    );
-                });
-                outcome = outcome.with_inventory_evidence(inventory);
-            }
-            let inventory = outcome.inventory_evidence();
-            if let super::TypedFactInventoryEvidence::Established(completion) = inventory
-                && !self.charge_completion_evidence(completion)
-            {
-                return Ok(self.cancelled_rows(evidence, &mut work));
-            }
-            inventory_evidence = Some(
-                inventory_evidence
-                    .map_or_else(|| inventory.clone(), |current| current.combine(inventory)),
-            );
-            for &request in chunk {
-                staged_inventory.insert(
-                    request,
-                    CachedFactInventory::for_read(inventory, chunk.len()),
-                );
-            }
-            let completion_live = self.charge_completion_evidence(outcome.evidence());
-            evidence.include(outcome.evidence(), self.cancellation, &mut work);
-            if !completion_live {
-                return Ok(self.cancelled_rows(evidence, &mut work));
-            }
-            match outcome.terminal() {
-                TypedFactReadTerminal::Exhausted => {}
-                TypedFactReadTerminal::Cancelled => {
-                    return Ok(self.cancelled_rows(evidence, &mut work));
-                }
-                TypedFactReadTerminal::Stopped => {
-                    if evidence.cancellation_observed()
-                        || self.cancellation.is_cancelled()
-                        || self.resolution_stopped()
-                    {
-                        return Ok(self.cancelled_rows(evidence, &mut work));
-                    }
-                    return Err(StoreError::new(
-                        "typed source stopped an operation-owned always-live visitor",
-                    ));
-                }
-            }
-            if evidence.cancellation_observed() || self.cancellation.is_cancelled() {
-                return Ok(self.cancelled_rows(evidence, &mut work));
-            }
-
-            // Source cursor order is deliberately opaque. Only an exhausted
-            // relation may be canonicalized and merged into the operation
-            // transaction; a stopped or cancelled prefix never becomes cache
-            // state. Equal rows may recur across separate request chunks when
-            // one natural row belongs to more than one requested relation.
-            for (identity, row, associated_requests, observed_relations) in chunk_rows {
-                if poll_cancelled(self.cancellation, &mut work) {
-                    return Ok(self.cancelled_rows(evidence, &mut work));
-                }
-                if let Some((staged_row, staged_requests, _)) = staged.get_mut(&identity) {
-                    let mut cancelled = || poll_cancelled(self.cancellation, &mut work);
-                    let Some(equal) = rows_equal(staged_row, &row, &mut cancelled) else {
-                        return Ok(self.cancelled_rows(evidence, &mut work));
-                    };
-                    if !equal {
-                        return Err(StoreError::new(
-                            "typed source repeated one natural identity with conflicting payload across request chunks",
-                        ));
-                    }
-                    staged_requests.extend(associated_requests);
-                } else {
-                    staged.insert(identity, (row, associated_requests, observed_relations));
-                }
-            }
-        }
+            staged
+        };
 
         // Validate every cross-direction interner hit before taking the sole
         // mutable cache guard. Cancellation or conflict leaves the complete
@@ -6944,21 +7179,20 @@ impl<'a> FactReadSession<'a> {
 
         let (aggregate_evidence, cancelled) = evidence.finish(false, self.cancellation, &mut work);
         if cancelled || self.cancellation.is_cancelled() {
-            let mut cancelled_evidence = CancellationEvidenceLedger::default();
-            cancelled_evidence.include(&aggregate_evidence, self.cancellation, &mut work);
-            return Ok(self.cancelled_rows(cancelled_evidence, &mut work));
+            return Ok(SessionFactRead::Cancelled(
+                self.cancelled_after_evidence(&aggregate_evidence, &mut work),
+            ));
         }
         // Only a read that installs a relation interns its evidence.
         let mut cached_evidence = if missing.is_empty() {
             None
         } else {
-            let mut cancelled = || poll_cancelled(self.cancellation, &mut work);
             let Some(cached_evidence) =
-                clone_resolution_completion_with_poll(&aggregate_evidence, &mut cancelled)
+                self.clone_cached_completion(&aggregate_evidence, &mut work)
             else {
-                let mut cancelled_evidence = CancellationEvidenceLedger::default();
-                cancelled_evidence.include(&aggregate_evidence, self.cancellation, &mut work);
-                return Ok(self.cancelled_rows(cancelled_evidence, &mut work));
+                return Ok(SessionFactRead::Cancelled(
+                    self.cancelled_after_evidence(&aggregate_evidence, &mut work),
+                ));
             };
             Some(cached_evidence)
         };
@@ -6968,23 +7202,23 @@ impl<'a> FactReadSession<'a> {
             HashMap::<ObservedFactRelation, BTreeSet<K>>::default();
         for &request in &missing {
             if poll_cancelled(self.cancellation, &mut work) {
-                let mut cancelled_evidence = CancellationEvidenceLedger::default();
-                cancelled_evidence.include(&aggregate_evidence, self.cancellation, &mut work);
-                return Ok(self.cancelled_rows(cancelled_evidence, &mut work));
+                return Ok(SessionFactRead::Cancelled(
+                    self.cancelled_after_evidence(&aggregate_evidence, &mut work),
+                ));
             }
             keys_by_request.insert(request, Vec::new());
         }
         for (&identity, (_, requests, observed_relations)) in &staged {
             if poll_cancelled(self.cancellation, &mut work) {
-                let mut cancelled_evidence = CancellationEvidenceLedger::default();
-                cancelled_evidence.include(&aggregate_evidence, self.cancellation, &mut work);
-                return Ok(self.cancelled_rows(cancelled_evidence, &mut work));
+                return Ok(SessionFactRead::Cancelled(
+                    self.cancelled_after_evidence(&aggregate_evidence, &mut work),
+                ));
             }
             for request in requests {
                 if poll_cancelled(self.cancellation, &mut work) {
-                    let mut cancelled_evidence = CancellationEvidenceLedger::default();
-                    cancelled_evidence.include(&aggregate_evidence, self.cancellation, &mut work);
-                    return Ok(self.cancelled_rows(cancelled_evidence, &mut work));
+                    return Ok(SessionFactRead::Cancelled(
+                        self.cancelled_after_evidence(&aggregate_evidence, &mut work),
+                    ));
                 }
                 keys_by_request
                     .get_mut(request)
@@ -6993,9 +7227,9 @@ impl<'a> FactReadSession<'a> {
             }
             for &relation in observed_relations {
                 if poll_cancelled(self.cancellation, &mut work) {
-                    let mut cancelled_evidence = CancellationEvidenceLedger::default();
-                    cancelled_evidence.include(&aggregate_evidence, self.cancellation, &mut work);
-                    return Ok(self.cancelled_rows(cancelled_evidence, &mut work));
+                    return Ok(SessionFactRead::Cancelled(
+                        self.cancelled_after_evidence(&aggregate_evidence, &mut work),
+                    ));
                 }
                 staged_observed_keys_by_relation
                     .entry(relation)
@@ -7018,9 +7252,9 @@ impl<'a> FactReadSession<'a> {
             }
             for (&request, keys) in &keys_by_request {
                 if poll_cancelled(self.cancellation, &mut work) {
-                    let mut cancelled_evidence = CancellationEvidenceLedger::default();
-                    cancelled_evidence.include(&aggregate_evidence, self.cancellation, &mut work);
-                    return Ok(self.cancelled_rows(cancelled_evidence, &mut work));
+                    return Ok(SessionFactRead::Cancelled(
+                        self.cancelled_after_evidence(&aggregate_evidence, &mut work),
+                    ));
                 }
                 let relation = requested_relation_identity(request);
                 for observed in [
@@ -7036,13 +7270,9 @@ impl<'a> FactReadSession<'a> {
                         self.cancellation,
                         &mut work,
                     ) else {
-                        let mut cancelled_evidence = CancellationEvidenceLedger::default();
-                        cancelled_evidence.include(
-                            &aggregate_evidence,
-                            self.cancellation,
-                            &mut work,
-                        );
-                        return Ok(self.cancelled_rows(cancelled_evidence, &mut work));
+                        return Ok(SessionFactRead::Cancelled(
+                            self.cancelled_after_evidence(&aggregate_evidence, &mut work),
+                        ));
                     };
                     if !observed_complete {
                         return Err(StoreError::new(
@@ -7055,9 +7285,9 @@ impl<'a> FactReadSession<'a> {
 
         for (request, keys) in keys_by_request {
             if poll_cancelled(self.cancellation, &mut work) {
-                let mut cancelled_evidence = CancellationEvidenceLedger::default();
-                cancelled_evidence.include(&aggregate_evidence, self.cancellation, &mut work);
-                return Ok(self.cancelled_rows(cancelled_evidence, &mut work));
+                return Ok(SessionFactRead::Cancelled(
+                    self.cancelled_after_evidence(&aggregate_evidence, &mut work),
+                ));
             }
             // A relation is the request-local commit marker. Rows may be
             // interned before cancellation is observed, but the relation is
@@ -7165,9 +7395,9 @@ impl<'a> FactReadSession<'a> {
                 request_cancelled
             };
             if request_cancelled {
-                let mut cancelled_evidence = CancellationEvidenceLedger::default();
-                cancelled_evidence.include(&aggregate_evidence, self.cancellation, &mut work);
-                return Ok(self.cancelled_rows(cancelled_evidence, &mut work));
+                return Ok(SessionFactRead::Cancelled(
+                    self.cancelled_after_evidence(&aggregate_evidence, &mut work),
+                ));
             }
         }
         assert!(
@@ -7177,9 +7407,9 @@ impl<'a> FactReadSession<'a> {
         if self.cancellation.is_cancelled() {
             // The source relations exhausted before this token edge, so the
             // immutable cache remains valid. Publication still fails closed.
-            let mut cancelled_evidence = CancellationEvidenceLedger::default();
-            cancelled_evidence.include(&aggregate_evidence, self.cancellation, &mut work);
-            return Ok(self.cancelled_rows(cancelled_evidence, &mut work));
+            return Ok(SessionFactRead::Cancelled(
+                self.cancelled_after_evidence(&aggregate_evidence, &mut work),
+            ));
         }
         if !result_sorted {
             let identity = |row: &InternedFactRow<R>| natural_identity(self.interned_row(*row));
@@ -7196,9 +7426,9 @@ impl<'a> FactReadSession<'a> {
             });
         }
         if poll_cancelled(self.cancellation, &mut work) {
-            let mut cancelled_evidence = CancellationEvidenceLedger::default();
-            cancelled_evidence.include(&aggregate_evidence, self.cancellation, &mut work);
-            return Ok(self.cancelled_rows(cancelled_evidence, &mut work));
+            return Ok(SessionFactRead::Cancelled(
+                self.cancelled_after_evidence(&aggregate_evidence, &mut work),
+            ));
         }
         Ok(SessionFactRead::Exhausted {
             rows: result,
@@ -7210,10 +7440,27 @@ impl<'a> FactReadSession<'a> {
 
     /// Keep the selected source's import-path answer for this operation only.
     /// Like endpoint classifications, this read adds no completion operand.
+    fn external_type_import_routes(
+        &self,
+        boundary: SemanticId,
+    ) -> crate::analyzer::store::language_support::SelectedExternalTypeRoutes {
+        self.context_identities
+            .as_ref()
+            .map(|ids| ids.external_type_import_routes(boundary))
+            .unwrap_or_default()
+    }
+
     fn external_type_import_path(
         &mut self,
         boundary: SemanticId,
     ) -> StoreResult<Option<Vec<String>>> {
+        // Recheck before EVERY memo lookup: a later partial association vetoes
+        // even a previously positive typed path read for this boundary.
+        if self.external_type_import_routes(boundary).coverage
+            == crate::analyzer::store::language_support::SelectedExternalRouteCoverage::Incomplete
+        {
+            return Ok(None);
+        }
         let read = self.read_keyed_rows(
             &[boundary],
             |cache| {
@@ -9325,6 +9572,15 @@ impl BatchOperationReadProvider for FactOperationReadProvider<'_, '_> {
     ) -> StoreResult<Option<Vec<SelectedTypedRow<LoweredMemberOwnerProperty>>>> {
         self.session.classification_member_owners(definitions)
     }
+
+    fn classify_rust_unseeded_reference(
+        &mut self,
+        reference: SemanticId,
+    ) -> StoreResult<Option<super::model::RustUnseededReferenceClassification>> {
+        self.session
+            .typed_source
+            .classify_rust_unseeded_reference(reference, self.cancellation)
+    }
 }
 
 impl BatchSelectionAccess for FactOperationReadProvider<'_, '_> {
@@ -9400,7 +9656,100 @@ impl Default for WrapperHeadSelection {
     }
 }
 
+/// Exercise the real wrapper-head entry using a selected source token and its
+/// request association owner. The controlled answer is a single external head;
+/// production semantic-language dispatch, session adapter and Rust hook run.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn wrapper_head_coverage_for_test(
+    ready: &crate::analyzer::store::resolution_operation::ReadySelectedResolution<'_, '_>,
+    boundary: SemanticId,
+    cancellation: &CancellationToken,
+) -> StoreResult<
+    Option<(
+        Vec<crate::analyzer::store::language_support::WrapperPayloadProjection>,
+        bool,
+        ResolutionCompletion,
+    )>,
+> {
+    let lexical = ready.lexical_source();
+    let typed = ready.typed_source();
+    let mut session = FactReadSession::from_split_sources(&lexical, &typed, cancellation);
+    session.context_identities = Some(ready.context_identities.clone());
+    let mut hierarchy = HierarchyOperationArena::default();
+    let mut evaluation = FactEvaluation::new(&mut session, &mut hierarchy, boundary);
+    let completion = ResolutionCompletion::incomplete([ResolutionIncompleteReason::OpenBoundary {
+        semantic: boundary,
+        status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+    }]);
+    let mut answers = AnswerMap::default();
+    answers.insert(
+        boundary,
+        Arc::new(ResolutionAnswer::new(Vec::new(), Vec::new(), completion)),
+    );
+    let Some(selection) = evaluation.wrapper_head_for_reference(boundary, &answers)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        selection.projections,
+        selection.preserve_head,
+        selection.completion,
+    )))
+}
+
 impl WrapperHeadSelection {
+    // Consume the language hook's typed evidence at this local proof boundary.
+    // Keeping this operation separate permits a protocol regression to drive
+    // direct, prefix-fast-path and global-proof coverage with the same code.
+    fn include_wrapper_evidence(
+        &mut self,
+        evidence: &[crate::analyzer::store::language_support::SelectedWrapperBoundary],
+        cancelled: &mut impl FnMut() -> bool,
+    ) -> Option<()> {
+        let proven_paths = evidence
+                .iter()
+                .filter(|boundary| boundary.coverage != crate::analyzer::store::language_support::SelectedExternalRouteCoverage::Incomplete)
+                .flat_map(|boundary| &boundary.canonical_proven_paths)
+                .collect::<Vec<_>>();
+        for boundary in evidence {
+            if cancelled() {
+                return None;
+            }
+            let reason = ResolutionIncompleteReason::OpenBoundary {
+                semantic: boundary.semantic,
+                status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+            };
+            let paths = &boundary.paths;
+            let coverage_complete = boundary.coverage != crate::analyzer::store::language_support::SelectedExternalRouteCoverage::Incomplete;
+            self.preserve_head |= !coverage_complete;
+            if coverage_complete
+                && !paths.is_empty()
+                && paths.iter().all(|prefix| {
+                    !prefix.path.is_empty()
+                        && proven_paths.iter().any(|path| {
+                            path.len() > prefix.path.len() && path.starts_with(&prefix.path)
+                        })
+                })
+            {
+                self.discharged_boundaries.insert(reason);
+                continue;
+            }
+            let mut all_paths_proven = coverage_complete;
+            for path in paths {
+                if let Some(projection) = path.projection {
+                    self.projections.push(projection);
+                } else {
+                    self.preserve_head = true;
+                    all_paths_proven = false;
+                }
+            }
+            if all_paths_proven {
+                self.discharged_boundaries.insert(reason);
+            }
+        }
+        Some(())
+    }
+
     fn residual_completion(&self, completion: &ResolutionCompletion) -> ResolutionCompletion {
         let ResolutionCompletion::Incomplete(reasons) = completion else {
             return completion.clone();
@@ -10020,6 +10369,10 @@ pub struct PreloadedFactResolutionService {
     #[cfg(test)]
     class_alias_test_sources: HashMap<SemanticId, SemanticId>,
     #[cfg(test)]
+    rust_external_path_test_rows: HashMap<SemanticId, Vec<String>>,
+    #[cfg(test)]
+    rust_external_path_test_reads: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
     base_guard_test_inputs: HashMap<SemanticId, crate::analyzer::resolution::ImplicitBaseInputs>,
     #[cfg(test)]
     base_guard_test_members:
@@ -10222,6 +10575,10 @@ impl PreloadedFactResolutionService {
                 selected_blob_test_override: _,
             #[cfg(test)]
                 class_alias_test_sources: _,
+            #[cfg(test)]
+                rust_external_path_test_rows: _,
+            #[cfg(test)]
+                rust_external_path_test_reads: _,
             #[cfg(test)]
                 base_guard_test_inputs: _,
             #[cfg(test)]
@@ -10542,6 +10899,10 @@ impl PreloadedFactResolutionService {
             selected_blob_test_override: Some(0),
             #[cfg(test)]
             class_alias_test_sources: HashMap::default(),
+            #[cfg(test)]
+            rust_external_path_test_rows: HashMap::default(),
+            #[cfg(test)]
+            rust_external_path_test_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             base_guard_test_inputs: HashMap::default(),
             #[cfg(test)]
@@ -11692,6 +12053,35 @@ impl DemandRootProvider for AssembledSource {
     ) -> StoreResult<RootClosure> {
         unreachable!("an assembled source requires no relation installation")
     }
+}
+
+/// How an endpoint's published closure satisfies a hierarchy frame wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HierarchyEndpointClosure {
+    /// The caller needs the closure's answer to be complete.
+    Complete,
+    /// The caller decides from the closure's known graph and keeps the
+    /// candidate open when its route evidence is incomplete.
+    Published,
+}
+
+/// The outcome of driving a hierarchy frame.
+#[derive(Clone, Copy, Debug, Default)]
+struct HierarchyFrameDrive {
+    /// The frame answered completely.
+    complete: bool,
+    /// At least one endpoint was satisfied by a published closure that was
+    /// not complete.
+    open_endpoints: bool,
+}
+
+/// The published state of the owner closures a Go method-family decision
+/// needs. `PublishedOpen` carries the known graph, but its method set is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HierarchyOwnerClosure {
+    Complete,
+    PublishedOpen,
+    Unavailable,
 }
 
 struct DemandHierarchyClosureFrame {
@@ -17855,6 +18245,7 @@ pub(crate) fn incomplete_fact_resolution_answer(
         model_member_selection: None,
         absent_member: None,
         type_bound_receiver: false,
+        external_unindexed_receiver: false,
         observed_type_identity: None,
         binding: ResolutionAnswer::new(Vec::new(), Vec::new(), binding_completion),
         root_projections: Box::new([]),
@@ -19221,6 +19612,21 @@ impl BatchResolutionFragmentSource for PreloadedFactResolutionService {
 
 #[cfg(any(test, feature = "test-support"))]
 impl SelectedTypedFactSource for PreloadedFactResolutionService {
+    #[cfg(test)]
+    fn rust_external_type_import_path(
+        &self,
+        boundary: SemanticId,
+        cancellation: &CancellationToken,
+    ) -> StoreResult<Option<Vec<String>>> {
+        self.rust_external_path_test_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok((!cancellation.is_cancelled()).then(|| {
+            self.rust_external_path_test_rows
+                .get(&boundary)
+                .cloned()
+                .unwrap_or_default()
+        }))
+    }
     fn supports_conditional_type_seeds(&self) -> bool {
         #[cfg(test)]
         {
@@ -25918,6 +26324,13 @@ impl<'resources, 'source, 'metrics> TypedReverseNarrowing<'resources, 'source, '
             if self.poll_cancelled() {
                 return Ok(BTreeSet::new());
             }
+            // A stored-gap origin is attached only where reasons leave the
+            // store. Two forms of one semantic would also repeat a request
+            // identity.
+            debug_assert!(
+                !matches!(reason, ResolutionIncompleteReason::StoredGap { .. }),
+                "a typed-fact request is built from bare reasons: {reason:?}"
+            );
             if let ResolutionIncompleteReason::UnsupportedSemantic(reason)
             | ResolutionIncompleteReason::ReceiverSubclassObligation(reason) = reason
             {
@@ -32004,6 +32417,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             model_member_selection: None,
             absent_member: None,
             type_bound_receiver: false,
+            external_unindexed_receiver: false,
             observed_type_identity: None,
             binding: ResolutionAnswer::new(Vec::new(), Vec::new(), binding_completion),
             root_projections: Box::new([]),
@@ -33610,6 +34024,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                                     protected.extend(records.iter().map(|record| record.reason));
                                 }
                             }
+                            LexicalChoiceCoverage::PackDeclared(_) => {}
                             LexicalChoiceCoverage::Unknown(atoms) => {
                                 protected.extend(atoms.iter().copied());
                             }
@@ -33708,6 +34123,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 .iter()
                 .flat_map(|(_, path)| path.iter().map(|record| record.reason))
                 .collect::<HashSet<_>>(),
+            LexicalChoiceCoverage::PackDeclared(_) => HashSet::default(),
             LexicalChoiceCoverage::Unknown(reasons) => {
                 reasons.iter().copied().collect::<HashSet<_>>()
             }
@@ -47566,13 +47982,48 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         self.drive_hierarchy_frame(frame, provider)
     }
 
+    /// Close the owner roots for a method-family decision. A published closure
+    /// is enough: the reverse family decides a receiver against the methods the
+    /// closure knows, and keeps the candidate open when the closure published
+    /// an incomplete route. Only an unpublished closure is unavailable.
+    fn close_hierarchy_owner_roots_accepting_published(
+        &mut self,
+        roots: &BTreeSet<SemanticId>,
+        provider: &mut dyn DemandRootProvider,
+    ) -> StoreResult<HierarchyOwnerClosure> {
+        let Some(frame) = DemandHierarchyClosureFrame::new(self, roots) else {
+            return Ok(HierarchyOwnerClosure::Unavailable);
+        };
+        let driven =
+            self.drive_hierarchy_frame_with(frame, provider, HierarchyEndpointClosure::Published)?;
+        Ok(if !driven.complete {
+            HierarchyOwnerClosure::Unavailable
+        } else if driven.open_endpoints {
+            HierarchyOwnerClosure::PublishedOpen
+        } else {
+            HierarchyOwnerClosure::Complete
+        })
+    }
+
     fn drive_hierarchy_frame(
+        &mut self,
+        frame: impl HierarchyFrameDriver,
+        provider: &mut dyn DemandRootProvider,
+    ) -> StoreResult<bool> {
+        Ok(self
+            .drive_hierarchy_frame_with(frame, provider, HierarchyEndpointClosure::Complete)?
+            .complete)
+    }
+
+    fn drive_hierarchy_frame_with(
         &mut self,
         mut frame: impl HierarchyFrameDriver,
         provider: &mut dyn DemandRootProvider,
-    ) -> StoreResult<bool> {
+        endpoint_closure: HierarchyEndpointClosure,
+    ) -> StoreResult<HierarchyFrameDrive> {
         let mut local_artifacts = ForwardCandidateArtifactCache::default();
         let mut ready = HashSet::default();
+        let mut open_endpoints = false;
         loop {
             match frame.poll(self, &mut |requests| {
                 Ok(
@@ -47587,7 +48038,12 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 )
             })? {
                 DemandHierarchyLocalPoll::Continue => continue,
-                DemandHierarchyLocalPoll::Ready(complete) => return Ok(complete),
+                DemandHierarchyLocalPoll::Ready(complete) => {
+                    return Ok(HierarchyFrameDrive {
+                        complete,
+                        open_endpoints,
+                    });
+                }
                 DemandHierarchyLocalPoll::AwaitingHierarchyReferences(references) => {
                     for roots in references.chunks(MAX_REFERENCE_SEEDS_PER_BATCH) {
                         let outcome = demand_scheduler::resolve_batch_with_metrics(
@@ -47606,7 +48062,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                             &mut self.binding_metrics,
                         )?;
                         if !self.publish_hierarchy_reference_batch(roots, outcome)? {
-                            return Ok(false);
+                            return Ok(HierarchyFrameDrive::default());
                         }
                     }
                 }
@@ -47632,11 +48088,21 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         )?;
                         match outcome {
                             demand_scheduler::EndpointPreparation::Ready(
-                                RootClosure::Published(ResolutionCompletion::Complete),
+                                RootClosure::Published(completion),
                             ) => {
+                                // A forward answer needs the closure's complete
+                                // answer. The method family instead decides
+                                // from the known graph when the closure was
+                                // published with open route evidence.
+                                if completion != ResolutionCompletion::Complete {
+                                    if endpoint_closure == HierarchyEndpointClosure::Complete {
+                                        return Ok(HierarchyFrameDrive::default());
+                                    }
+                                    open_endpoints = true;
+                                }
                                 ready.insert(request.endpoint().clone());
                             }
-                            _ => return Ok(false),
+                            _ => return Ok(HierarchyFrameDrive::default()),
                         }
                     }
                 }
@@ -54261,26 +54727,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         let mut targets = BTreeSet::new();
         let mut witnesses = BTreeSet::new();
         let mut reasons = ExactCompletionAccumulator::default();
-        let coverage = match (
+        let coverage = combine_lexical_choice_coverage(
             direct.lexical_choice_coverage.clone(),
             typed.lexical_choice_coverage.clone(),
-        ) {
-            (LexicalChoiceCoverage::Known(left), LexicalChoiceCoverage::Known(right)) => {
-                let mut entries = left.into_vec();
-                entries.extend(right.into_vec());
-                LexicalChoiceCoverage::Known(entries.into_boxed_slice())
-            }
-            (left, right) => {
-                let mut atoms = Vec::new();
-                if let LexicalChoiceCoverage::Unknown(reasons) = left {
-                    atoms.extend(reasons);
-                }
-                if let LexicalChoiceCoverage::Unknown(reasons) = right {
-                    atoms.extend(reasons);
-                }
-                LexicalChoiceCoverage::Unknown(atoms.into_boxed_slice())
-            }
-        };
+        );
         for answer in [direct, typed] {
             let (answer_targets, answer_witnesses, completion) = answer.into_parts();
             self.include_semantic_completion(&mut reasons, &completion);
@@ -57956,7 +58406,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             else {
                 return Ok(None);
             };
-            let closure_binders::ClosureBinderFill::Filled(value) = fill else {
+            let closure_binders::ClosureBinderFill::Filled { values, completion } = fill else {
                 continue;
             };
             active_nominal_seeds.insert(context.binder);
@@ -57964,8 +58414,8 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 &mut states,
                 [],
                 context.binder,
-                [value],
-                &ResolutionCompletion::Complete,
+                values,
+                &completion,
                 None,
                 self.cancellation,
                 &mut self.work,
@@ -60093,42 +60543,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             let Some(evidence) = evidence else {
                 return Ok(None);
             };
-            let proven_paths = evidence
-                .iter()
-                .flat_map(|boundary| &boundary.canonical_proven_paths)
-                .collect::<Vec<_>>();
-            for boundary in &evidence {
-                if self.poll_cancelled() {
-                    return Ok(None);
-                }
-                let reason = ResolutionIncompleteReason::OpenBoundary {
-                    semantic: boundary.semantic,
-                    status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
-                };
-                let paths = &boundary.paths;
-                if !paths.is_empty()
-                    && paths.iter().all(|prefix| {
-                        !prefix.path.is_empty()
-                            && proven_paths.iter().any(|path| {
-                                path.len() > prefix.path.len() && path.starts_with(&prefix.path)
-                            })
-                    })
-                {
-                    selection.discharged_boundaries.insert(reason);
-                    continue;
-                }
-                let mut all_paths_proven = true;
-                for path in paths {
-                    if let Some(projection) = path.projection {
-                        selection.projections.push(projection);
-                    } else {
-                        selection.preserve_head = true;
-                        all_paths_proven = false;
-                    }
-                }
-                if all_paths_proven {
-                    selection.discharged_boundaries.insert(reason);
-                }
+            if selection
+                .include_wrapper_evidence(&evidence, &mut || self.poll_cancelled())
+                .is_none()
+            {
+                return Ok(None);
             }
         }
         selection.completion = selection.residual_completion(&selection.completion);
@@ -64690,6 +65109,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     | BindingProjectionKind::TargetMemberOwnerType
             ) && let Some(owners) = member_owners.get(&target)
                 && let [(ResolutionMemberKind::Constructor, owner)] = owners.as_slice()
+                // A constructor with its own field scope (a payload variant)
+                // is not a constructed unit value when merely referenced.
+                // Calls still project the constructor owner's result type.
+                && !(projection.kind() == BindingProjectionKind::TargetDeclaredValueType
+                    && member_scopes.contains(&target))
             {
                 let ty = ResolutionTypeRef::new(*owner, 0);
                 values.push(
@@ -65977,6 +66401,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         {
             return Ok(None);
         }
+        let Some(external_unindexed_receiver) =
+            self.receiver_is_external_unindexed(self.root, &binding, &states)?
+        else {
+            return Ok(None);
+        };
         let mut projected_frontiers = Vec::new();
         while let Some(slot) = projected_slots.pop_first() {
             if self.poll_cancelled() {
@@ -66077,6 +66506,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 })
             }),
             type_bound_receiver,
+            external_unindexed_receiver,
             observed_type_identity,
             binding,
             root_projections: root_projections.into_boxed_slice(),
@@ -66084,6 +66514,131 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             projected_type_shapes,
             completion,
         }))
+    }
+
+    /// Whether an unbound Rust callable reference's receiver resolved only to a
+    /// non-prelude external, unindexed crate boundary (no resolved indexed or
+    /// workspace nominal types — only empty or non-`std`/`core`/`alloc` Rust
+    /// external-type identities — and a non-prelude `ExternalDeclaredUnindexed`
+    /// boundary on the receiver slot). Standard-library prelude boundaries such
+    /// as `std::sync::Arc::new(local)` and `Box::new(local)` return `false` so
+    /// unmodeled standard wrappers around local types keep their existing
+    /// unproven candidate behavior.
+    /// `None` reports cancellation.
+    fn receiver_is_external_unindexed(
+        &mut self,
+        reference: SemanticId,
+        binding: &ResolutionAnswer,
+        states: &StateMap,
+    ) -> StoreResult<Option<bool>> {
+        fn is_rust_std_path(path: &[String]) -> bool {
+            matches!(
+                path.first().map(String::as_str),
+                Some("std" | "core" | "alloc")
+            )
+        }
+
+        if !binding.targets().is_empty() {
+            return Ok(Some(false));
+        }
+        if self
+            .session
+            .lexical_source
+            .semantic_language_of(reference, self.cancellation)?
+            != Some(Language::Rust)
+        {
+            return Ok(Some(false));
+        }
+        let routes = self.session.cached_routes_for_reference(reference);
+        if routes.is_empty() {
+            return Ok(Some(false));
+        }
+        for route in &routes {
+            if route.language() != Language::Rust {
+                return Ok(Some(false));
+            }
+            let slot = route.row().qualifier_slot();
+            if self.type_union_frontiers.contains(&slot) {
+                return Ok(Some(false));
+            }
+            let Some(state) = states.get(&slot) else {
+                return Ok(Some(false));
+            };
+            let mut has_non_std_external_value = false;
+            for value in state.possible_values() {
+                let identity = value.ty().identity();
+                let Some(identities) = self.session.rust_external_type_identities(identity)? else {
+                    self.cancellation_observed = true;
+                    return Ok(None);
+                };
+                if identities.is_empty() {
+                    return Ok(Some(false));
+                }
+                let Some(path) = self.session.rust_external_type_import_path_memo(identity)? else {
+                    self.cancellation_observed = true;
+                    return Ok(None);
+                };
+                if is_rust_std_path(&path) {
+                    return Ok(Some(false));
+                }
+                has_non_std_external_value = true;
+            }
+            let mut has_external_unindexed = !state.unindexed_external().is_empty();
+            let mut has_non_std_external_boundary = false;
+            let mut has_std_prelude_boundary = false;
+            if let ResolutionCompletion::Incomplete(reasons) = state.completion() {
+                for reason in reasons.iter() {
+                    let ResolutionIncompleteReason::OpenBoundary {
+                        semantic,
+                        status:
+                            crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+                    } = *reason
+                    else {
+                        continue;
+                    };
+                    has_external_unindexed = true;
+                    if !has_non_std_external_value {
+                        if self
+                            .session
+                            .context_identities
+                            .as_ref()
+                            .and_then(|identities| identities.named_reason(semantic))
+                            .is_some_and(|(kind, _)| kind == "rust_prelude_item")
+                        {
+                            has_std_prelude_boundary = true;
+                            continue;
+                        }
+                        let routes = self.session.external_type_import_routes(semantic);
+                        for path in &routes.paths {
+                            if is_rust_std_path(path) {
+                                has_std_prelude_boundary = true;
+                            } else if !path.is_empty() {
+                                has_non_std_external_boundary = true;
+                            }
+                        }
+                        let Some(path) =
+                            self.session.rust_external_type_import_path_memo(semantic)?
+                        else {
+                            self.cancellation_observed = true;
+                            return Ok(None);
+                        };
+                        if is_rust_std_path(&path) {
+                            has_std_prelude_boundary = true;
+                        } else if !path.is_empty() {
+                            has_non_std_external_boundary = true;
+                        }
+                    }
+                }
+            }
+            if !has_external_unindexed
+                || (!has_non_std_external_value
+                    && !has_non_std_external_boundary
+                    && has_std_prelude_boundary)
+            {
+                return Ok(Some(false));
+            }
+        }
+        Ok(Some(true))
     }
 
     /// Whether this callable reference's receiver is an independent declared
@@ -66129,6 +66684,9 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         answer.binding = ResolutionAnswer::new(targets, witnesses, binding_completion)
             .with_lexical_choice_coverage(match coverage {
                 LexicalChoiceCoverage::Known(paths) => LexicalChoiceCoverage::Known(paths),
+                LexicalChoiceCoverage::PackDeclared(roots) => {
+                    LexicalChoiceCoverage::PackDeclared(roots)
+                }
                 LexicalChoiceCoverage::Unknown(reasons) => {
                     let mut values = reasons.into_vec();
                     values.push(cycle_reason);
@@ -70696,6 +71254,36 @@ mod tests {
                 other => panic!("alias stop must preserve its cause: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn pack_declared_coverage_combines_explicitly() {
+        let pd = |roots: &[&str]| {
+            LexicalChoiceCoverage::PackDeclared(roots.iter().map(|r| (*r).into()).collect())
+        };
+        let known_empty = LexicalChoiceCoverage::Known(Box::new([]));
+        let unknown_empty = LexicalChoiceCoverage::Unknown(Box::new([]));
+        assert_eq!(
+            combine_lexical_choice_coverage(pd(&["std"]), pd(&["aes", "std"])),
+            pd(&["aes", "std"])
+        );
+        assert_eq!(
+            combine_lexical_choice_coverage(pd(&["std"]), known_empty.clone()),
+            pd(&["std"])
+        );
+        assert_eq!(
+            combine_lexical_choice_coverage(known_empty.clone(), pd(&["std"])),
+            pd(&["std"])
+        );
+        // An Unknown side wins: the marker never hides a failure atom.
+        assert_eq!(
+            combine_lexical_choice_coverage(pd(&["std"]), unknown_empty.clone()),
+            unknown_empty
+        );
+        assert_eq!(
+            combine_lexical_choice_coverage(unknown_empty.clone(), pd(&["std"])),
+            unknown_empty
+        );
     }
 
     #[test]
@@ -81271,7 +81859,8 @@ mod tests {
                             row.get(7)?,
                             row.get(8)?,
                             row.get(9)?,
-                        ))
+                        )
+                        .unwrap())
                     })
                     .unwrap()
                     .collect::<Result<Vec<_>, _>>()
@@ -85399,6 +85988,7 @@ mod tests {
                 })
             }),
             type_bound_receiver: answer.type_bound_receiver,
+            external_unindexed_receiver: answer.external_unindexed_receiver,
             observed_type_identity: answer
                 .observed_type_identity
                 .map(|identity| identity.splice(&OperationBlind)),
@@ -95143,6 +95733,7 @@ mod tests {
             model_member_selection: None,
             absent_member: None,
             type_bound_receiver: false,
+            external_unindexed_receiver: false,
             observed_type_identity: None,
             binding: ResolutionAnswer::new(
                 [fixture.definitions[&2]],
@@ -96266,7 +96857,7 @@ pub mod go_failure_fixture_support {
         label: &[u8],
     ) -> ParsedGoServiceFixture {
         use brokk_bifrost_core::analyzer::ProjectFile;
-        use brokk_bifrost_go::declarations::parse_go_file;
+        use brokk_bifrost_go::declarations::try_parse_go_file;
         use tree_sitter::Parser;
 
         let mut parser = Parser::new();
@@ -96274,11 +96865,11 @@ pub mod go_failure_fixture_support {
             .set_language(&tree_sitter_go::LANGUAGE.into())
             .expect("Go grammar");
         let tree = parser.parse(source, None).expect("Go fixture tree");
-        let root = std::env::current_dir()
-            .expect("current directory")
-            .join("fact-resolution-go-correctness");
-        let file = ProjectFile::new(root, relative_path);
-        let facts = parse_go_file(&file, source, &tree).resolution_facts;
+        let root = tempfile::tempdir().unwrap();
+        let file = ProjectFile::new(root.path(), relative_path);
+        let facts = try_parse_go_file(&file, source, &tree)
+            .unwrap()
+            .resolution_facts;
         let (lexical, typed, service) = parsed_service_parts(&facts, Language::Go, label);
         let service =
             service.with_go_lookup_spellings(go_reference_lookup_spellings(&facts, &lexical));
@@ -96555,5 +97146,227 @@ mod modeled_result_origin_tests {
         );
         // The proof map is derived per round; a previous round's proof is inert.
         assert!(!FrontierOrigins::default().closed(read, &frontier));
+    }
+}
+
+#[cfg(test)]
+mod external_route_coverage_tests {
+    use super::*;
+    use crate::analyzer::resolution::SharedNameId;
+    use crate::analyzer::resolution::selected_context::ExternalTypeRouteOwner;
+    use crate::analyzer::store::language_support::{
+        SelectedExternalRouteCoverage as Coverage, SelectedTypeHeadSource, SelectedWrapperBoundary,
+        SelectedWrapperPath, WrapperPayloadProjection,
+    };
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#14063: incomplete external routes certified a cached singleton marker and warm fallback"
+    )]
+    fn incomplete_routes_veto_marker_binary_and_warmed_typed_path() {
+        let boundary = SemanticId::local(0, 40);
+        let lookup = SemanticId::shared_name(SharedNameId::interned(1));
+        let path = vec!["std".to_owned(), "marker".to_owned(), "Send".to_owned()];
+        let mut source = PreloadedFactResolutionService::from_lowered_fragments([], []);
+        source
+            .rust_external_path_test_rows
+            .insert(boundary, path.clone());
+        let cancellation = CancellationToken::new();
+        let identities = SelectedContextIdentities::new();
+        // Data-only independent import authority remains usable when no direct
+        // coverage observation exists. The typed source really has a positive row.
+        identities.record_rust_external_type_import_paths(boundary, [path.clone()]);
+        let mut session = FactReadSession::new(&source, &cancellation);
+        session.context_identities = Some(identities.clone());
+        assert_eq!(
+            session.external_type_import_path(boundary).unwrap(),
+            Some(path.clone())
+        );
+        assert_eq!(
+            session.external_type_import_path(boundary).unwrap(),
+            Some(path.clone())
+        );
+        assert_eq!(
+            source
+                .rust_external_path_test_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            session
+                .is_itemless_standard_marker_boundary(boundary)
+                .unwrap(),
+            Some(true)
+        );
+        {
+            let answers = AnswerMap::default();
+            let mut binary = BinaryOperationProofSource {
+                session: &mut session,
+                answers: &answers,
+            };
+            assert_eq!(
+                SelectedTypeHeadSource::external_type_import_path(&mut binary, boundary).unwrap(),
+                Some(path.clone())
+            );
+        }
+        identities.record_rust_external_type_route(
+            ExternalTypeRouteOwner::new(lookup, boundary),
+            Vec::new(),
+            Coverage::Incomplete,
+        );
+        assert_eq!(session.external_type_import_routes(boundary).paths, [path]);
+        assert_eq!(session.external_type_import_path(boundary).unwrap(), None);
+        assert_eq!(
+            session
+                .is_itemless_standard_marker_boundary(boundary)
+                .unwrap(),
+            Some(false)
+        );
+        // Exercise the actual named-prelude early return, not just paths.all().
+        let named = identities.named_semantic(
+            [119; 32],
+            "rust_prelude_item",
+            super::super::ReasonDeterminism::Unaudited,
+            &serde_json::json!({"crate":"std","prelude":"v1","name":"Send","namespace":"type"})
+                .to_string(),
+        );
+        assert_eq!(
+            identities.named_reason(named).unwrap().0,
+            "rust_prelude_item"
+        );
+        assert_eq!(
+            session.is_itemless_standard_marker_boundary(named).unwrap(),
+            Some(true)
+        );
+        // Named prelude reasons are context identities, never native source
+        // owner tokens. Inject only adversarial metadata through test support.
+        identities.partial_external_type_routes_for_test(named);
+        assert_eq!(
+            session.is_itemless_standard_marker_boundary(named).unwrap(),
+            Some(false)
+        );
+        let answers = AnswerMap::default();
+        let mut binary = BinaryOperationProofSource {
+            session: &mut session,
+            answers: &answers,
+        };
+        assert_eq!(
+            SelectedTypeHeadSource::external_type_import_routes(&binary, boundary).coverage,
+            Coverage::Incomplete
+        );
+        assert_eq!(
+            SelectedTypeHeadSource::external_type_import_path(&mut binary, boundary).unwrap(),
+            None
+        );
+        assert_eq!(
+            source
+                .rust_external_path_test_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "an explicit partial read vetoes before memo or source fallback"
+        );
+    }
+
+    fn wrapper(
+        semantic: SemanticId,
+        coverage: Coverage,
+        path: &[&str],
+        canonical: bool,
+    ) -> SelectedWrapperBoundary {
+        let path = path.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        SelectedWrapperBoundary {
+            semantic,
+            coverage,
+            canonical_proven_paths: if canonical {
+                vec![path.clone()]
+            } else {
+                Vec::new()
+            },
+            paths: vec![SelectedWrapperPath {
+                path,
+                projection: canonical.then_some(WrapperPayloadProjection {
+                    ordinal: 0,
+                    indirection_delta: 0,
+                }),
+            }],
+        }
+    }
+
+    #[test]
+    #[hardwon("#14063: a known route subset bypassed direct and ancestor wrapper proof guards")]
+    fn partial_wrapper_evidence_keeps_payload_without_certifying_or_discharging_prefixes() {
+        let head = SemanticId::local(0, 50);
+        let prefix = SemanticId::local(0, 51);
+        let other = SemanticId::local(0, 52);
+        let reason = |semantic| ResolutionIncompleteReason::OpenBoundary {
+            semantic,
+            status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+        };
+        let completion = ResolutionCompletion::incomplete([reason(head), reason(prefix)]);
+        let partial = wrapper(head, Coverage::Incomplete, &["alloc", "boxed", "Box"], true);
+        let ancestor = wrapper(prefix, Coverage::Unrecorded, &["alloc", "boxed"], false);
+        let mut selection = WrapperHeadSelection {
+            preserve_head: false,
+            completion: completion.clone(),
+            ..Default::default()
+        };
+        selection
+            .include_wrapper_evidence(&[partial, ancestor], &mut || false)
+            .unwrap();
+        assert!(selection.preserve_head);
+        assert_eq!(
+            selection.projections,
+            [WrapperPayloadProjection {
+                ordinal: 0,
+                indirection_delta: 0
+            }],
+            "the supported payload remains a partial alternative"
+        );
+        assert_eq!(
+            selection.residual_completion(&completion),
+            completion,
+            "an incomplete head cannot certify itself or supply global ancestor proof"
+        );
+        // Conversely a known canonical head cannot bypass an explicitly partial
+        // prefix through the fast prefix-discharge branch.
+        let partial_prefix = wrapper(prefix, Coverage::Incomplete, &["alloc", "boxed"], false);
+        let complete_head = wrapper(
+            other,
+            Coverage::KnownComplete,
+            &["alloc", "boxed", "Box"],
+            true,
+        );
+        let mut selection = WrapperHeadSelection {
+            preserve_head: false,
+            ..Default::default()
+        };
+        selection
+            .include_wrapper_evidence(&[partial_prefix, complete_head], &mut || false)
+            .unwrap();
+        assert!(selection.preserve_head);
+        assert!(!selection.discharged_boundaries.contains(&reason(prefix)));
+        assert!(selection.discharged_boundaries.contains(&reason(other)));
+        // Independent unrecorded/prelude-style proof keeps the old behavior.
+        let mut control = WrapperHeadSelection {
+            preserve_head: false,
+            ..Default::default()
+        };
+        control
+            .include_wrapper_evidence(
+                &[wrapper(
+                    head,
+                    Coverage::Unrecorded,
+                    &["std", "boxed", "Box"],
+                    true,
+                )],
+                &mut || false,
+            )
+            .unwrap();
+        assert!(!control.preserve_head);
+        assert_eq!(
+            control.residual_completion(&ResolutionCompletion::incomplete([reason(head)])),
+            ResolutionCompletion::Complete
+        );
     }
 }

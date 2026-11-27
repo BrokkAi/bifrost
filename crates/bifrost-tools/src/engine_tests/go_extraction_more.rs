@@ -773,7 +773,7 @@ func Make() *Outer { return &Outer{} }
                 .unwrap();
             store
                 .conn
-                .execute(|conn| {
+                .execute_fixture(|conn| {
                     assert!(
                         conn.execute("UPDATE source_go_types SET child1=type_id WHERE kind=1", [])
                             .is_err()
@@ -886,7 +886,7 @@ func Make() *Outer { return &Outer{} }
             let oid_text = oid.to_string();
             store
         .conn
-        .execute(move |conn| {
+        .execute_fixture(move |conn| {
             conn.execute_batch("DROP TRIGGER source_go_manifests_no_update_after_seal;")?;
             conn.execute(
                 "UPDATE source_go_manifests SET build_selection_facts_version=0 WHERE blob_id=(SELECT id FROM blobs WHERE blob_oid=?1 AND lang='go')",
@@ -1013,7 +1013,7 @@ func Make() *Outer { return &Outer{} }
             assert!(read.facts.callables.is_empty());
             store
                 .conn
-                .execute(|conn| {
+                .execute_fixture(|conn| {
                     assert!(
                         conn.execute(
                             "UPDATE source_go_manifests SET payload_bytes = payload_bytes",

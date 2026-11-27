@@ -6,6 +6,9 @@
 
 use std::fmt;
 
+/// Package rows read from npm manifests and lock files.
+pub const NPM_ECOSYSTEM: &str = "npm";
+
 /// Maximum range input in bytes, bounding parser work and retained request data.
 pub const MAX_NPM_RANGE_BYTES: usize = 16 * 1024;
 

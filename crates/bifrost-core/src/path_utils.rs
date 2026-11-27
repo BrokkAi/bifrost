@@ -10,6 +10,17 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::analyzer::ProjectFile;
 
+/// Whether an I/O failure means a selected path was removed, including a
+/// child whose former directory has been replaced by a regular file.
+pub fn is_removed_path_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::NotADirectory
+            | std::io::ErrorKind::IsADirectory
+    )
+}
+
 /// Strip a native filesystem prefix, respecting Windows path casing.
 #[cfg(windows)]
 pub fn strip_native_path_prefix(path: &Path, root: &Path) -> Option<PathBuf> {
@@ -127,11 +138,25 @@ pub fn path_suffix_keys(path: &Path) -> Vec<String> {
         .collect()
 }
 
-// Reject absolute paths, root-anchored paths, and Windows drive-relative
-// references so MCP callers cannot escape the active workspace via a crafted
-// `file_paths` entry. Returns the normalized project-relative path on success.
-//
-// The drive-letter test runs on every component, not only on the head of the
+/// Normalize a portable client path, accepting either slash as a separator.
+/// Leading separators are stripped for workspace selector compatibility.
+pub fn workspace_rel_path(input: &str) -> Option<PathBuf> {
+    let normalized = normalize_pattern(input);
+    let rel = native_workspace_rel_path(normalized.trim_start_matches('/'))?;
+    // Portable client selectors reject foreign drive spellings on every host.
+    if rel.components().any(|component| {
+        matches!(component,
+        Component::Normal(part) if has_drive_letter_prefix(&part.to_string_lossy()))
+    }) {
+        return None;
+    }
+    Some(rel)
+}
+
+/// Normalize a native workspace-relative path without interpreting filename
+/// characters as foreign separators. Reject roots and parents; Windows also
+/// rejects drive prefixes.
+// On Windows the drive-letter test runs on every component, not only on the head of the
 // input. `PathBuf::push` replaces the whole buffer when the pushed segment
 // carries a prefix but no root, so a drive-shaped segment is a workspace escape
 // wherever it sits: on Windows `./C:/x` would otherwise accumulate to the
@@ -140,13 +165,11 @@ pub fn path_suffix_keys(path: &Path) -> Vec<String> {
 // the accepted form outside the function's own domain -- `./a:` was accepted as
 // `a:`, which the head test then rejected -- so per-component rejection is what
 // makes an accepted path a fixed point.
-pub fn workspace_rel_path(input: &str) -> Option<PathBuf> {
-    let normalized = normalize_pattern(input);
-    let trimmed = normalized.trim_start_matches('/');
-    if trimmed.is_empty() {
+pub fn native_workspace_rel_path(input: &str) -> Option<PathBuf> {
+    if input.is_empty() {
         return None;
     }
-    let path = Path::new(trimmed);
+    let path = Path::new(input);
     if path.is_absolute() || path.has_root() {
         return None;
     }
@@ -155,6 +178,7 @@ pub fn workspace_rel_path(input: &str) -> Option<PathBuf> {
         match component {
             Component::CurDir => {}
             Component::Normal(part) => {
+                #[cfg(windows)]
                 if has_drive_letter_prefix(&part.to_string_lossy()) {
                     return None;
                 }

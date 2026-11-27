@@ -85,7 +85,10 @@ fn decode_external_member_visibility(label: &str) -> StoreResult<DeclaredVisibil
 
 impl SelectedResolutionTypedSource<'_, '_> {
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    pub(super) fn external_inventory_generation(&self) -> StoreResult<i64> {
+    pub(in crate::analyzer::store) fn external_inventory_generation(&self) -> StoreResult<i64> {
+        if let Some(open) = &self.external_inventory_refusal {
+            return Err(StoreError::new(open.reason));
+        }
         let reader = if let Some(models) = &self.external_models {
             super::super::jvm_external_publication::request_jvm_inventory_reader(models)
                 .map_err(|open| StoreError::new(open.reason))?
@@ -365,9 +368,8 @@ impl SelectedResolutionTypedSource<'_, '_> {
         visitor: &mut TypedFactPageVisitor<'_, T>,
         decode: impl Fn(&ExternalOwnerIdentity, SemanticId, &Row<'_>) -> StoreResult<T>,
     ) -> StoreResult<TypedFactReadOutcome> {
-        let generation = self.external_inventory_generation()?;
-        let providers = serde_json::to_string(&self.external_providers)
-            .map_err(|error| StoreError::new(error.to_string()))?;
+        let mut generation_cache = None;
+        let mut providers_cache = None;
         for &definition in definitions {
             let Some(owner) = self.context_identities.external_owner_identity(definition) else {
                 continue;
@@ -383,6 +385,22 @@ impl SelectedResolutionTypedSource<'_, '_> {
             if intrinsic.is_some() {
                 continue;
             }
+            let generation = match generation_cache {
+                Some(generation) => generation,
+                None => {
+                    let generation = self.external_inventory_generation()?;
+                    generation_cache = Some(generation);
+                    generation
+                }
+            };
+            let providers = match providers_cache.as_deref() {
+                Some(providers) => providers,
+                None => {
+                    let serialized = serde_json::to_string(&self.external_providers)
+                        .map_err(|error| StoreError::new(error.to_string()))?;
+                    providers_cache.insert(serialized).as_str()
+                }
+            };
             let mut cursor = -1i64;
             loop {
                 if cancellation.is_cancelled() {
@@ -833,9 +851,8 @@ impl SelectedResolutionTypedSource<'_, '_> {
             .selection
             .shared_name_table()
             .interner(self.selection.connection());
-        let generation = self.external_inventory_generation()?;
-        let providers = serde_json::to_string(&self.external_providers)
-            .map_err(|error| StoreError::new(error.to_string()))?;
+        let mut generation_cache = None;
+        let mut providers_cache = None;
         for &definition in definitions {
             if cancellation.is_cancelled() {
                 return cancelled();
@@ -880,6 +897,22 @@ impl SelectedResolutionTypedSource<'_, '_> {
                 }
                 continue;
             }
+            let generation = match generation_cache {
+                Some(generation) => generation,
+                None => {
+                    let generation = self.external_inventory_generation()?;
+                    generation_cache = Some(generation);
+                    generation
+                }
+            };
+            let providers = match providers_cache.as_deref() {
+                Some(providers) => providers,
+                None => {
+                    let serialized = serde_json::to_string(&self.external_providers)
+                        .map_err(|error| StoreError::new(error.to_string()))?;
+                    providers_cache.insert(serialized).as_str()
+                }
+            };
             let Some((row, current)) = self.read_statement(cancellation, |conn| {
                 let guarded = super::super::jvm_external_publication::jvm_inventory_guarded_sql(
                     adapter.member_by_definition,
@@ -985,7 +1018,14 @@ impl SelectedResolutionTypedSource<'_, '_> {
             "method" | "function" => ResolutionMemberKind::Method,
             "constructor" => ResolutionMemberKind::Constructor,
             "nested_type" => ResolutionMemberKind::NestedType,
-            _ => ResolutionMemberKind::Field,
+            "field" | "property" | "constant" | "static" | "macro" | "event" => {
+                ResolutionMemberKind::Field
+            }
+            other => {
+                return Err(StoreError::corrupt(format!(
+                    "invalid external member kind {other:?}"
+                )));
+            }
         };
         let visibility = decode_external_member_visibility(visibility)?;
         // External member lookup identities use effective namespaces;
@@ -2632,7 +2672,7 @@ mod inventory_generation_tests {
         );
         store
             .conn
-            .execute(move |conn| -> StoreResult<()> {
+            .execute_fixture(move |conn| -> StoreResult<()> {
                 conn.execute(
                     "DELETE FROM jvm_external_provider_publications WHERE provider_id=?1",
                     [provider],
@@ -2736,6 +2776,103 @@ mod inventory_generation_tests {
     }
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#15587: an unrecognized persisted external member kind decoded as a field"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn corrupt_external_member_kind_fails_closed_while_the_check_constraint_exists() {
+        use crate::analyzer::semantic_model::{MemberFact, TypeFact};
+        let (store, workspace, snapshots) = qualifier_completion_gap_fixture();
+        let types: Vec<TypeFact> = serde_json::from_value(serde_json::json!([{
+            "id":"owner", "name":"example.Kinds", "type_kind":"class", "visibility":"public",
+            "locator":{"kind":"artifact","path":"kinds.jar","symbol":"example.Kinds"}
+        }]))
+        .unwrap();
+        let members: Vec<MemberFact> = serde_json::from_value(serde_json::json!([{
+            "id":"method", "owner":"owner", "name":"call", "member_kind":"method", "visibility":"public",
+            "locator":{"kind":"artifact","path":"kinds.jar","symbol":"example.Kinds.call"}
+        }])).unwrap();
+        store
+            .publish_jvm_external_inventory_facts(
+                "corrupt-member-kind".into(),
+                &types,
+                &members,
+                true,
+            )
+            .unwrap();
+        let provider = jvm_external_provider_id("corrupt-member-kind");
+        let cancellation = CancellationToken::new();
+        let owner = ExternalOwnerIdentity {
+            provider_id: Arc::from(provider.as_str()),
+            owner_fqn: Arc::from("example.Kinds"),
+        };
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let read = |expect_corrupt: Option<&str>| {
+            let generation = store.jvm_external_inventory_generation().unwrap();
+            let SelectedResolutionMountInventoryOutcome::Ready(selection) = store
+                .open_selected_resolution_mount_inventory(
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                    &cancellation,
+                )
+                .unwrap()
+            else {
+                panic!("fixture must select");
+            };
+            let typed = SelectedResolutionTypedSource::new_on_demand(&selection)
+                .with_external_providers(vec![provider.clone()])
+                .with_external_inventory_generation(&store, Some(generation));
+            let names = selection
+                .shared_name_table()
+                .interner(selection.connection());
+            let definition = typed
+                .context_identities
+                .external_member_semantic(&owner, 0, &names);
+            let mut count = 0;
+            let mut sink = |page: &[_]| {
+                count += page.len();
+                Ok(true)
+            };
+            let outcome = typed.visit_external_member_owners_for_definitions(
+                &[definition],
+                &cancellation,
+                &mut TypedFactPageVisitor::new(&mut sink),
+            );
+            match expect_corrupt {
+                None => {
+                    outcome.unwrap();
+                    assert_eq!(count, 1);
+                }
+                Some(tag) => {
+                    let error = outcome.unwrap_err();
+                    assert!(error.is_corrupt(), "{error:?}");
+                    assert!(error.to_string().contains(tag), "{error}");
+                    assert_eq!(count, 0, "a corrupt kind must not yield a row");
+                }
+            }
+        };
+        read(None);
+        store
+            .conn
+            .execute_fixture(|conn| -> StoreResult<()> {
+                conn.execute_batch("PRAGMA ignore_check_constraints=ON")?;
+                conn.execute(
+                    "UPDATE jvm_external_owner_members SET member_kind='corrupt_member_kind'",
+                    [],
+                )?;
+                conn.execute_batch("PRAGMA ignore_check_constraints=OFF")?;
+                Ok(())
+            })
+            .unwrap();
+        read(Some("corrupt_member_kind"));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#12245: legacy signature and inheritance memos carried mutable inventory across generation changes"
     )]
     #[expect(
@@ -2807,7 +2944,7 @@ mod inventory_generation_tests {
                 .len(),
             1
         );
-        store.conn.execute(move |conn| -> StoreResult<()> {
+        store.conn.execute_fixture(move |conn| -> StoreResult<()> {
             assert_eq!(conn.execute("UPDATE jvm_external_owner_members SET signature_present=1 WHERE provider_id=?1", [provider])?, 1);
             Ok(())
         }).unwrap();

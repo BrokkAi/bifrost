@@ -335,6 +335,320 @@ mod external_discovery_read_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15297: ExternalDiscoveryRead::File equality must ignore the optional fast-path stat identity"
+    )]
+    fn external_file_read_equality_ignores_optional_fast_path_stat_identity() {
+        use super::{DependencyDiscoveryEvidence, DependencyDiscoveryOutcome};
+        use brokk_bifrost_core::content_digest::metadata_change_identity;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let path = dir.join("go-wrapper");
+        let other_path = dir.join("other-wrapper");
+        std::fs::write(&path, b"#!/bin/sh\nexec go \"$@\"\n").unwrap();
+        std::fs::write(&other_path, b"#!/bin/sh\nexec go \"$@\"\n").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let identity = metadata_change_identity(&path).unwrap();
+        let now = std::time::SystemTime::now();
+        let later = now + std::time::Duration::from_secs(60);
+
+        let racy = ExternalDiscoveryRead::file_with_identity(&path, &bytes, identity.clone(), now);
+        let settled =
+            ExternalDiscoveryRead::file_with_identity(&path, &bytes, identity.clone(), later);
+        assert!(matches!(
+            racy,
+            ExternalDiscoveryRead::File { identity: None, .. }
+        ));
+        assert!(matches!(
+            settled,
+            ExternalDiscoveryRead::File {
+                identity: Some(_),
+                ..
+            }
+        ));
+
+        // Same observed fact (path, content digest, size) compares equal
+        // regardless of whether the opportunistic fast-path stat identity was
+        // retained.
+        assert_eq!(racy, settled);
+
+        let evidence_of = |read: ExternalDiscoveryRead| {
+            DependencyDiscoveryEvidence::from_outcome(&DependencyDiscoveryOutcome::complete(
+                Vec::new(),
+            ))
+            .with_external_reads(vec![read], true)
+        };
+        assert_eq!(evidence_of(racy.clone()), evidence_of(settled.clone()));
+
+        // Negative controls: differing path, content, or size remain unequal.
+        let different_path = ExternalDiscoveryRead::file_with_identity(
+            &other_path,
+            &bytes,
+            metadata_change_identity(&other_path).unwrap(),
+            later,
+        );
+        let different_content = ExternalDiscoveryRead::file_with_identity(
+            &path,
+            b"#!/bin/sh\nexec g2 \"$@\"\n",
+            None,
+            now,
+        );
+        let different_size = ExternalDiscoveryRead::file_with_identity(&path, b"short", None, now);
+        assert_ne!(racy, different_path);
+        assert_ne!(racy, different_content);
+        assert_ne!(racy, different_size);
+        assert_ne!(
+            racy,
+            ExternalDiscoveryRead::AbsentFile {
+                absolute_path: path.clone()
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_tool_lookup_proves_absence_only_from_host_paths() {
+        use super::{HostToolLookup, observe_host_tool};
+        use std::ffi::OsString;
+        use std::path::Path;
+
+        let host = tempfile::tempdir().unwrap();
+        let (first, second) = (host.path().join("first"), host.path().join("second"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let path = std::env::join_paths([&first, &second]).unwrap();
+
+        let HostToolLookup::Absent(missing) = observe_host_tool(Path::new("go"), Some(&path))
+        else {
+            panic!("go is in neither PATH directory");
+        };
+        // PATH, then one verified absence per directory, in search order. The
+        // PATH receipt verifies against the process environment, which this
+        // test does not change, so only the candidate receipts are re-observed.
+        let [
+            ExternalDiscoveryRead::Environment { name, value, .. },
+            stats @ ..,
+        ] = missing.receipts()
+        else {
+            panic!("{:?}", missing.receipts());
+        };
+        assert_eq!(
+            (&**name, value.as_deref()),
+            ("PATH", Some(path.as_os_str()))
+        );
+        assert_eq!(stats.len(), 2);
+        assert!(stats.iter().all(|read| read.still_matches()));
+        // A tool appearing in any searched directory breaks that directory's
+        // receipt, even one searched before the directory a tool was once in.
+        std::fs::write(first.join("go"), b"").unwrap();
+        assert!(!stats[0].still_matches());
+        assert!(stats[1].still_matches());
+        assert!(matches!(
+            observe_host_tool(Path::new("go"), Some(&path)),
+            HostToolLookup::Present(_)
+        ));
+        // A searched directory later replaced by a symlink to /proc/self/cwd
+        // breaks its receipt: this process and the child could see different
+        // files there.
+        std::fs::remove_dir(&second).unwrap();
+        std::os::unix::fs::symlink("/proc/self/cwd", &second).unwrap();
+        assert!(!stats[1].still_matches());
+
+        // An empty or relative PATH entry, a relative executable with a
+        // separator, or an unset PATH would resolve against the analyzed
+        // repository or the platform default, so absence is not shown.
+        for path in [
+            std::env::join_paths([second.as_os_str(), OsString::from("bin").as_os_str()]).unwrap(),
+            std::env::join_paths([second.as_os_str(), OsString::new().as_os_str()]).unwrap(),
+        ] {
+            assert!(matches!(
+                observe_host_tool(Path::new("go"), Some(&path)),
+                HostToolLookup::Unknown
+            ));
+        }
+        assert!(matches!(
+            observe_host_tool(Path::new("bin/go"), Some(&path)),
+            HostToolLookup::Unknown
+        ));
+        assert!(matches!(
+            observe_host_tool(Path::new("go"), None),
+            HostToolLookup::Unknown
+        ));
+        assert!(matches!(
+            observe_host_tool(Path::new("/proc/self/cwd/bin/go"), Some(&path)),
+            HostToolLookup::Unknown
+        ));
+        assert!(matches!(
+            observe_host_tool(Path::new("/usr/../proc/self/cwd/bin/go"), Some(&path)),
+            HostToolLookup::Unknown
+        ));
+        // So is a host directory that aliases one of them.
+        std::os::unix::fs::symlink("/proc/self/cwd", host.path().join("cwd")).unwrap();
+        assert!(matches!(
+            observe_host_tool(&host.path().join("cwd/bin/go"), Some(&path)),
+            HostToolLookup::Unknown
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15524: Windows answered every host-tool lookup Unknown, so Go discovery receipts were never carry-eligible"
+    )]
+    fn host_tool_lookup_models_the_platform_executable_name() {
+        use super::{HostToolLookup, ProgramSearch, observe_host_tool_with};
+        use std::path::Path;
+
+        let host = tempfile::tempdir().unwrap();
+        let bin = host.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let path = std::env::join_paths([&bin]).unwrap();
+        // The Windows model, exercised on every host: a bare name resolves the
+        // platform's executable file, and a bare name that no PATH entry
+        // resolves is not proved absent because the platform search also
+        // consults the application, system and Windows directories.
+        let windows = ProgramSearch {
+            executable_suffix: ".exe",
+            bare_name_search_is_path_only: false,
+        };
+
+        std::fs::write(bin.join("go.exe"), b"launcher").unwrap();
+        let HostToolLookup::Present(found) =
+            observe_host_tool_with(Path::new("go"), Some(&path), windows)
+        else {
+            panic!("a Windows bare name must resolve its .exe");
+        };
+        assert_eq!(found.path(), bin.join("go.exe").as_path());
+        assert!(
+            found
+                .receipts()
+                .last()
+                .is_some_and(ExternalDiscoveryRead::still_matches)
+        );
+
+        // An absolute executable without an extension names the same file.
+        let HostToolLookup::Present(found) =
+            observe_host_tool_with(&bin.join("go"), Some(&path), windows)
+        else {
+            panic!("an absolute Windows name must append its .exe");
+        };
+        assert_eq!(found.path(), bin.join("go.exe").as_path());
+
+        std::fs::remove_file(bin.join("go.exe")).unwrap();
+        assert!(matches!(
+            observe_host_tool_with(Path::new("go"), Some(&path), windows),
+            HostToolLookup::Unknown
+        ));
+        // An absolute executable is its own whole search on every platform.
+        assert!(matches!(
+            observe_host_tool_with(&bin.join("go"), Some(&path), windows),
+            HostToolLookup::Absent(_)
+        ));
+
+        // The Unix model keeps a bare name as written.
+        let unix = ProgramSearch {
+            executable_suffix: "",
+            bare_name_search_is_path_only: true,
+        };
+        std::fs::write(bin.join("go"), b"launcher").unwrap();
+        let HostToolLookup::Present(found) =
+            observe_host_tool_with(Path::new("go"), Some(&path), unix)
+        else {
+            panic!("a Unix bare name must resolve the bare file");
+        };
+        assert_eq!(found.path(), bin.join("go").as_path());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_host_tool_lookup_resolves_the_executable_suffix() {
+        use super::{HostToolLookup, observe_host_tool};
+        use std::path::Path;
+
+        let host = tempfile::tempdir().unwrap();
+        std::fs::write(host.path().join("go.exe"), b"launcher").unwrap();
+        let path = std::env::join_paths([host.path()]).unwrap();
+        let HostToolLookup::Present(found) = observe_host_tool(Path::new("go"), Some(&path)) else {
+            panic!("the platform search must resolve go.exe");
+        };
+        assert_eq!(found.path(), host.path().join("go.exe").as_path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_tool_lookup_present_receipts_catch_shadow_retarget_removal_and_path_change() {
+        use super::{HostToolLookup, observe_host_tool};
+        use std::path::Path;
+
+        let host = tempfile::tempdir().unwrap();
+        let (first, second, targets) = (
+            host.path().join("first"),
+            host.path().join("second"),
+            host.path().join("targets"),
+        );
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::create_dir_all(&targets).unwrap();
+        let real_a = targets.join("go-a");
+        let real_b = targets.join("go-b");
+        std::fs::write(&real_a, b"a").unwrap();
+        std::fs::write(&real_b, b"b").unwrap();
+        let second_go = second.join("go");
+        std::os::unix::fs::symlink(&real_a, &second_go).unwrap();
+
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        let HostToolLookup::Present(found) = observe_host_tool(Path::new("go"), Some(&path)) else {
+            panic!("expected go to be found in second PATH entry");
+        };
+        assert_eq!(found.path(), second_go.as_path());
+        assert_eq!(found.canonical_path(), real_a.canonicalize().unwrap());
+
+        let [
+            ExternalDiscoveryRead::Environment { name, value, .. },
+            earlier_absent,
+            present_receipt,
+        ] = found.receipts()
+        else {
+            panic!("unexpected receipts: {:?}", found.receipts());
+        };
+        // (c) PATH receipt captures the searched PATH value, so a different
+        // process PATH will not match.
+        assert_eq!(
+            (&**name, value.as_deref()),
+            ("PATH", Some(path.as_os_str()))
+        );
+        assert!(
+            !found.receipts()[0].still_matches(),
+            "test PATH differs from process PATH so the Environment receipt detects PATH changes"
+        );
+        assert!(earlier_absent.still_matches());
+        assert!(present_receipt.still_matches());
+
+        // (a) A higher-priority PATH entry appearing invalidates the earlier
+        // absent-candidate receipt.
+        let first_go = first.join("go");
+        std::fs::write(&first_go, b"shadow").unwrap();
+        assert!(!earlier_absent.still_matches());
+        std::fs::remove_file(&first_go).unwrap();
+        assert!(earlier_absent.still_matches());
+
+        // (b1) Retargeting the winning candidate via symlink invalidates the
+        // present-candidate receipt.
+        std::fs::remove_file(&second_go).unwrap();
+        std::os::unix::fs::symlink(&real_b, &second_go).unwrap();
+        assert!(!present_receipt.still_matches());
+
+        // Restoring the original target makes it match again.
+        std::fs::remove_file(&second_go).unwrap();
+        std::os::unix::fs::symlink(&real_a, &second_go).unwrap();
+        assert!(present_receipt.still_matches());
+
+        // (b2) Removing the winning candidate invalidates the receipt.
+        std::fs::remove_file(&second_go).unwrap();
+        assert!(!present_receipt.still_matches());
+    }
+
+    #[test]
     fn external_read_identity_frames_variant_and_path() {
         let outcome = DependencyDiscoveryOutcome::complete(Vec::new());
         let base = DependencyDiscoveryEvidence::from_outcome(&outcome);
@@ -400,13 +714,15 @@ mod external_discovery_read_tests {
         // A diagnostic can stand for a failed read that left no key behind.
         incomplete
             .diagnostics
-            .push(super::DependencyPackDiagnostic {
-                severity: super::DependencyPackDiagnosticSeverity::Warning,
-                code: "test.read_failed".to_owned(),
-                dependency_id: None,
-                location: None,
-                message: "read failed".to_owned(),
-            });
+            .push(super::DependencyPackDiagnostic::new(
+                super::DependencyPackDiagnosticFields {
+                    severity: super::DependencyPackDiagnosticSeverity::Warning,
+                    code: "test.read_failed".to_owned(),
+                    dependency_id: None,
+                    location: None,
+                    message: "read failed".to_owned(),
+                },
+            ));
         assert!(
             DependencyDiscoveryEvidence::from_outcome(&incomplete)
                 .with_external_reads(Vec::new(), true)
@@ -421,6 +737,7 @@ mod external_discovery_read_tests {
     )]
     fn an_unsettled_preparation_refuses_carry() {
         let mut unsettled = super::DependencyPackPreparationOutcome {
+            jdk_alias_outcomes: Default::default(),
             failures: Vec::new(),
             packs: Vec::new(),
             installed_packs: Vec::new(),
@@ -447,13 +764,17 @@ mod external_discovery_read_tests {
         unsettled.complete = false;
         assert!(!carries(&unsettled), "an incomplete preparation");
         unsettled.complete = true;
-        unsettled.diagnostics.push(super::DependencyPackDiagnostic {
-            severity: super::DependencyPackDiagnosticSeverity::Warning,
-            code: "test.preparation_warning".to_owned(),
-            dependency_id: None,
-            location: None,
-            message: "a preparation warning".to_owned(),
-        });
+        unsettled
+            .diagnostics
+            .push(super::DependencyPackDiagnostic::new(
+                super::DependencyPackDiagnosticFields {
+                    severity: super::DependencyPackDiagnosticSeverity::Warning,
+                    code: "test.preparation_warning".to_owned(),
+                    dependency_id: None,
+                    location: None,
+                    message: "a preparation warning".to_owned(),
+                },
+            ));
         assert!(
             !carries(&unsettled),
             "a preparation that reported a diagnostic"
@@ -1406,6 +1727,112 @@ pub struct DependencyPackDiagnostic {
     pub dependency_id: Option<String>,
     pub location: Option<String>,
     pub message: String,
+    /// Private, so that only [`Self::recorded_reads`] and
+    /// [`Self::host_tool_not_installed`] can vouch for a diagnostic. Every
+    /// other construction refuses carry.
+    basis: DiagnosticBasis,
+}
+
+/// Whether a discovery diagnostic is a function of the reads the discovery
+/// recorded, so that a discovery reporting it can carry across requests and
+/// through the same-warm handoff.
+///
+/// The judgment belongs to the emission site, not to the diagnostic code: one
+/// code can be emitted both after recorded reads only and after an
+/// unrecorded probe, and only the site knows which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagnosticBasis {
+    /// The diagnostic may depend on an unrecorded probe or a transient
+    /// failure that left no key. Every constructor except
+    /// [`DependencyPackDiagnostic::recorded_reads`] and
+    /// [`DependencyPackDiagnostic::host_tool_not_installed`] yields this.
+    Unrecorded,
+    /// Every input consulted before the diagnostic was emitted is a recorded
+    /// project read, a verifiable external read, or configuration and limits
+    /// that carry compares.
+    RecordedReads,
+}
+
+/// The public fields of a [`DependencyPackDiagnostic`]. Building a diagnostic
+/// from them names its basis explicitly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencyPackDiagnosticFields {
+    pub severity: DependencyPackDiagnosticSeverity,
+    pub code: String,
+    pub dependency_id: Option<String>,
+    pub location: Option<String>,
+    pub message: String,
+}
+
+impl DependencyPackDiagnostic {
+    /// A diagnostic that refuses carry. This is the default for every kind.
+    pub fn new(fields: DependencyPackDiagnosticFields) -> Self {
+        Self::with_basis(fields, DiagnosticBasis::Unrecorded)
+    }
+
+    /// A diagnostic that does not by itself refuse carry.
+    ///
+    /// Precondition, which the caller must show in a comment at the call
+    /// site: every input the discovery consulted before emitting this
+    /// diagnostic is a project read the read ledger records, an external
+    /// read reported as an [`ExternalDiscoveryRead`] that `still_matches`
+    /// can verify, or configuration and limits that carry compares; and every
+    /// failed or unreadable read on the way here refused the discovery's
+    /// external reads.
+    pub fn recorded_reads(fields: DependencyPackDiagnosticFields) -> Self {
+        Self::with_basis(fields, DiagnosticBasis::RecordedReads)
+    }
+
+    /// An error diagnostic for a host tool that discovery needs and that is
+    /// not installed, its message bounded by `max_message_bytes`. It is a
+    /// function of `missing`'s receipts, which the caller must report, so it
+    /// does not by itself refuse carry.
+    pub fn host_tool_not_installed(
+        missing: &MissingHostTool,
+        code: &str,
+        ecosystem: &str,
+        max_message_bytes: usize,
+    ) -> Self {
+        Self::with_basis(
+            DependencyPackDiagnosticFields {
+                severity: DependencyPackDiagnosticSeverity::Error,
+                code: code.to_owned(),
+                dependency_id: None,
+                location: None,
+                message: truncate_utf8(
+                    &format!(
+                        "{ecosystem} dependency discovery needs {}, which is not installed; looked for {:?}",
+                        missing.executable.display(),
+                        missing.candidates
+                    ),
+                    max_message_bytes,
+                ),
+            },
+            DiagnosticBasis::RecordedReads,
+        )
+    }
+
+    fn with_basis(fields: DependencyPackDiagnosticFields, basis: DiagnosticBasis) -> Self {
+        let DependencyPackDiagnosticFields {
+            severity,
+            code,
+            dependency_id,
+            location,
+            message,
+        } = fields;
+        Self {
+            severity,
+            code,
+            dependency_id,
+            location,
+            message,
+            basis,
+        }
+    }
+
+    pub fn basis(&self) -> DiagnosticBasis {
+        self.basis
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1487,6 +1914,32 @@ pub enum JvmDependencyGapCause {
     /// answer that reads the selection carries it. It is not fixed for
     /// unchanged inputs, because the omission may be repaired.
     ListingOmitted(Vec<PathBuf>),
+    /// Dependency discovery stopped early, at `dependency_limit` when the
+    /// limit is what stopped it. This and the causes below leave unknown which
+    /// dependencies exist. They are never replayable, and like any dependency
+    /// they cannot supply a `java.*` type, so a proven JDK answer survives them.
+    DiscoveryIncomplete {
+        dependency_limit: Option<usize>,
+    },
+    /// A workspace manifest (workspace-relative) that discovery could not read
+    /// in full, so it may declare dependencies the selection does not have.
+    PartialManifest(PathBuf),
+    /// A workspace pom (workspace-relative) whose content could not be read at
+    /// all. Unlike a partial manifest it may hold a platform override, which
+    /// can change `java.*` types, so no answer is proven through it.
+    UnparsedPom(PathBuf),
+    /// The build visibly overrides the JDK platform and its selection is
+    /// incomplete, so an unselected artifact may replace a `java.*` type.
+    PlatformOverride,
+    /// A selected artifact could not be read. `path` is a host path; only its
+    /// file name reaches rendered output. `code` is the reader's diagnostic.
+    ArtifactUnread {
+        path: PathBuf,
+        code: String,
+    },
+    /// A resolution probe failed for a reason other than absence. The path is
+    /// a host path; only its file name reaches rendered output.
+    UnreadableProbe(PathBuf),
 }
 
 /// A dependency whose content is unknown to a JVM selection.
@@ -1527,8 +1980,97 @@ impl JvmDependencyGap {
         }
     }
 
+    /// The gap for a selection failure that names no single dependency.
+    pub fn unattributed(cause: JvmDependencyGapCause) -> Self {
+        let dependency_id = match &cause {
+            JvmDependencyGapCause::DiscoveryIncomplete { .. } => "dependency discovery",
+            JvmDependencyGapCause::PartialManifest(_) | JvmDependencyGapCause::UnparsedPom(_) => {
+                "workspace manifest"
+            }
+            JvmDependencyGapCause::PlatformOverride => "build platform override",
+            JvmDependencyGapCause::ArtifactUnread { .. } => "dependency artifact",
+            JvmDependencyGapCause::UnreadableProbe(_) => "dependency resolution probe",
+            other => unreachable!("{other:?} names its own dependency or listing"),
+        };
+        Self {
+            dependency_id: dependency_id.into(),
+            cause,
+            partial_pack_id: None,
+        }
+    }
+
+    /// Whether the gap could also hide a platform override or the build itself,
+    /// so that even a `java.*` answer is unproven and every answer carries it.
+    /// Other gaps only hide dependencies, which cannot supply a `java.*` type.
+    pub fn is_selection_wide(&self) -> bool {
+        matches!(
+            self.cause,
+            JvmDependencyGapCause::MissingRevisionBuildAuthority
+                | JvmDependencyGapCause::ListingOmitted(_)
+                | JvmDependencyGapCause::UnparsedPom(_)
+                | JvmDependencyGapCause::PlatformOverride
+        )
+    }
+
+    /// Whether what this gap hides could change the meaning of a `java.*` type.
+    pub fn may_change_jdk_types(&self) -> bool {
+        matches!(
+            self.cause,
+            JvmDependencyGapCause::UnparsedPom(_) | JvmDependencyGapCause::PlatformOverride
+        )
+    }
+
+    /// Whether the set of dependencies itself is unknown, as opposed to the
+    /// content of one dependency the selection names.
+    pub fn hides_dependencies(&self) -> bool {
+        self.may_change_jdk_types()
+            || matches!(
+                self.cause,
+                JvmDependencyGapCause::DiscoveryIncomplete { .. }
+                    | JvmDependencyGapCause::PartialManifest(_)
+                    | JvmDependencyGapCause::ArtifactUnread { .. }
+                    | JvmDependencyGapCause::UnreadableProbe(_)
+            )
+    }
+
     pub fn message(&self) -> String {
+        let slash_path = |path: &PathBuf| {
+            path.components()
+                .map(|component| component.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/")
+        };
+        let file_name = |path: &PathBuf| {
+            path.file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+        };
         match &self.cause {
+            JvmDependencyGapCause::DiscoveryIncomplete {
+                dependency_limit: Some(limit),
+            } => format!("JVM dependency discovery stopped at its limit of {limit} dependencies"),
+            JvmDependencyGapCause::DiscoveryIncomplete {
+                dependency_limit: None,
+            } => "JVM dependency discovery did not finish".into(),
+            JvmDependencyGapCause::PartialManifest(path) => format!(
+                "the build manifest {} could not be read in full, so it may declare more dependencies",
+                slash_path(path)
+            ),
+            JvmDependencyGapCause::UnparsedPom(path) => format!(
+                "the build manifest {} could not be parsed, so it may declare more dependencies or a platform override",
+                slash_path(path)
+            ),
+            JvmDependencyGapCause::PlatformOverride => {
+                "the build overrides the JDK platform and its dependency selection is incomplete"
+                    .into()
+            }
+            JvmDependencyGapCause::ArtifactUnread { path, code } => format!(
+                "dependency artifact {} could not be read: {code}",
+                file_name(path)
+            ),
+            JvmDependencyGapCause::UnreadableProbe(path) => format!(
+                "dependency resolution could not inspect {}",
+                file_name(path)
+            ),
             JvmDependencyGapCause::MissingRevisionBuildAuthority => "the full revision build authority is unavailable; dependency selection remains limited to selected revision files (#12427)".into(),
             JvmDependencyGapCause::ListingOmitted(paths) => {
                 // Slash-joined components keep the note identical on every host.
@@ -1573,6 +2115,12 @@ impl JvmDependencyGap {
             }
             JvmDependencyGapCause::Unresolved(_) => "unresolved",
             JvmDependencyGapCause::ListingOmitted(_) => "listing-omitted",
+            JvmDependencyGapCause::DiscoveryIncomplete { .. } => "discovery-incomplete",
+            JvmDependencyGapCause::PartialManifest(_) => "partial-manifest",
+            JvmDependencyGapCause::UnparsedPom(_) => "unparsed-pom",
+            JvmDependencyGapCause::PlatformOverride => "platform-override",
+            JvmDependencyGapCause::ArtifactUnread { .. } => "artifact-unread",
+            JvmDependencyGapCause::UnreadableProbe(_) => "unreadable-probe",
             JvmDependencyGapCause::PartialCoverage => "partial-coverage",
             JvmDependencyGapCause::PreparationFailure(
                 DependencyPreparationFailureCause::Rejected,
@@ -1595,6 +2143,11 @@ pub struct DependencyPreparationFailure {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DependencyPackPreparationOutcome {
+    /// Invocation-local outcomes of selected JMOD alias registration.
+    pub jdk_alias_outcomes: std::collections::BTreeMap<
+        String,
+        brokk_bifrost_core::analyzer::external_selection::JdkAliasRefreshOutcome,
+    >,
     /// Explicit terminal outcomes, independent of bounded diagnostics.
     pub failures: Vec<DependencyPreparationFailure>,
     pub packs: Vec<PreparedDependencyPack>,
@@ -1637,6 +2190,9 @@ pub struct DependencyDiscoveryProfile {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DependencyDiscoveryInformationalEvidence {
+    /// Bounded Cargo declaration aliases retained independently of strict
+    /// lockfile activation. These name declared boundaries, never activations.
+    RustDeclaredCrateRoots(Vec<String>),
     /// Compile-database source entries structurally inside the workspace but
     /// absent from the analyzer's C/C++ workspace listing.
     CppMissingWorkspaceSources { count: usize, sample: Vec<PathBuf> },
@@ -1689,6 +2245,15 @@ pub enum StandardLibraryPackSelection {
     Declared { dependency_ids: Vec<String> },
     /// No toolchain pin supplies exact dependency coordinates.
     Unpinned,
+    /// The workspace pins a release other than the one the installed pack was
+    /// extracted from (#13869). The pack still serves as the nearest known
+    /// standard-library surface, so discovery pushes no dependency row and no
+    /// diagnostic; the approximate shard bit keeps every exact-identity
+    /// consumer from treating the binding as exact.
+    PinnedOtherRelease {
+        /// The toolchain channel exactly as the workspace declares it.
+        channel: String,
+    },
     /// The workspace states nothing that selects the pack, or states it in a
     /// form discovery refuses to read as exact evidence. The reason names what
     /// discovery read and what would select the pack.
@@ -1726,6 +2291,33 @@ impl StandardLibraryPackExpectation {
                     .with(ApproximationReason::ToolchainVersionUnknown),
             ),
             selection: StandardLibraryPackSelection::Unpinned,
+        }
+    }
+
+    /// The workspace pins `channel`, a release the installed pack was not
+    /// extracted from. The binding is approximate and still complete.
+    pub fn approximate_other_release(
+        language: brokk_bifrost_core::analyzer::model::Language,
+        pack_id: &'static str,
+        channel: String,
+        reasons: ApproximationReasons,
+    ) -> Self {
+        Self {
+            language,
+            pack_id,
+            approximation: Some(reasons),
+            selection: StandardLibraryPackSelection::PinnedOtherRelease { channel },
+        }
+    }
+
+    /// The release the workspace pins when that release differs from the
+    /// pack's; `None` for an unpinned or exactly pinned workspace.
+    pub fn pinned_other_release(&self) -> Option<&str> {
+        match &self.selection {
+            StandardLibraryPackSelection::PinnedOtherRelease { channel } => Some(channel),
+            StandardLibraryPackSelection::Declared { .. }
+            | StandardLibraryPackSelection::Unpinned
+            | StandardLibraryPackSelection::NotSelected { .. } => None,
         }
     }
 
@@ -1770,10 +2362,29 @@ impl StandardLibraryPackExpectation {
     }
 }
 
-/// A named boundary that prevented discovery from observing its inputs.
+/// A named reason that discovery is incomplete, for a case that reports no
+/// diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DependencyDiscoveryIncompleteReason {
+    /// A boundary prevented discovery from observing its inputs.
     GenerationListingUnavailable,
+    /// The workspace pins no Rust toolchain, so the standard-library pack is
+    /// unpinned and the dependency boundary is not exact. It is a
+    /// configuration state, not an error, so it reports no diagnostic.
+    RustToolchainUnpinned,
+}
+
+impl DependencyDiscoveryIncompleteReason {
+    /// Whether the reason follows from recorded reads only, with the meaning
+    /// of [`DiagnosticBasis`].
+    pub fn basis(self) -> DiagnosticBasis {
+        match self {
+            Self::GenerationListingUnavailable => DiagnosticBasis::Unrecorded,
+            // Both toolchain files were recorded absent before discovery
+            // concluded this; creating either one fails that read.
+            Self::RustToolchainUnpinned => DiagnosticBasis::RecordedReads,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1788,22 +2399,21 @@ pub struct DependencyDiscoveryOutcome {
 }
 
 impl DependencyDiscoveryOutcome {
-    /// Whether any reported diagnostic is of a kind `follows_recorded_reads`
-    /// does not vouch for. The one predicate behind every carry decision
-    /// (cross-request carry and the same-warm handoff): a diagnostic carries
-    /// only when its kind is known to be a function of the discovery's
-    /// recorded reads, so an unknown kind fails closed. Diagnostics dropped
-    /// by the bound have unknown kinds, so they refuse too, as does an
-    /// outcome that names an incompleteness reason.
-    pub fn has_unrecorded_diagnostics(
-        &self,
-        follows_recorded_reads: impl Fn(&str) -> bool,
-    ) -> bool {
-        self.incomplete_reason.is_some()
+    /// Whether any reported diagnostic is not vouched for as a function of
+    /// the discovery's recorded reads. The one predicate behind every carry
+    /// decision (cross-request carry and the same-warm handoff): a diagnostic
+    /// carries only when its emission site built it with
+    /// [`DependencyPackDiagnostic::recorded_reads`], so every other
+    /// diagnostic fails closed. Diagnostics dropped by the bound have unknown
+    /// bases, so they refuse too, as does an incompleteness reason whose
+    /// basis is not recorded reads.
+    pub fn has_unrecorded_diagnostics(&self) -> bool {
+        self.incomplete_reason
+            .is_some_and(|reason| reason.basis() != DiagnosticBasis::RecordedReads)
             || self
                 .diagnostics
                 .iter()
-                .any(|diagnostic| !follows_recorded_reads(&diagnostic.code))
+                .any(|diagnostic| diagnostic.basis != DiagnosticBasis::RecordedReads)
             || self.suppressed_diagnostics.total() > 0
     }
 
@@ -1815,13 +2425,13 @@ impl DependencyDiscoveryOutcome {
         outcome.cancelled = cancellation.is_cancelled();
         outcome.incomplete_reason =
             Some(DependencyDiscoveryIncompleteReason::GenerationListingUnavailable);
-        outcome.diagnostics.push(DependencyPackDiagnostic {
+        outcome.diagnostics.push(DependencyPackDiagnostic::new(DependencyPackDiagnosticFields {
             severity: DependencyPackDiagnosticSeverity::Error,
             code: "discovery.generation_listing_unavailable".into(),
             dependency_id: None,
             location: None,
             message: "This generation has no captured workspace listing; rebuild the analyzer before dependency discovery".into(),
-        });
+        }));
         outcome
     }
 
@@ -1861,13 +2471,15 @@ impl DependencyDiscoveryOutcome {
     #[doc(hidden)]
     pub fn cancelled_with_message(message: impl Into<String>) -> Self {
         Self::cancelled(
-            vec![DependencyPackDiagnostic {
-                severity: DependencyPackDiagnosticSeverity::Error,
-                code: "discovery.cancelled".to_owned(),
-                dependency_id: None,
-                location: None,
-                message: message.into(),
-            }],
+            vec![DependencyPackDiagnostic::new(
+                DependencyPackDiagnosticFields {
+                    severity: DependencyPackDiagnosticSeverity::Error,
+                    code: "discovery.cancelled".to_owned(),
+                    dependency_id: None,
+                    location: None,
+                    message: message.into(),
+                },
+            )],
             SuppressedDiagnostics::default(),
             DependencyDiscoveryProfile::default(),
         )
@@ -1885,6 +2497,7 @@ impl DependencyDiscoveryOutcome {
                     Some(expectation)
                 }
                 DependencyDiscoveryInformationalEvidence::CppMissingWorkspaceSources { .. }
+                | DependencyDiscoveryInformationalEvidence::RustDeclaredCrateRoots(_)
                 | DependencyDiscoveryInformationalEvidence::ToolchainFloor(_) => None,
             })
     }
@@ -1916,6 +2529,7 @@ impl DependencyDiscoveryOutcome {
                         selection: ApproximateStandardLibrarySelection::Pack(
                             expectation.pack_id.to_owned(),
                         ),
+                        pinned_release: expectation.pinned_other_release().map(str::to_owned),
                     })
                 }
                 DependencyDiscoveryInformationalEvidence::ToolchainFloor(floor) => {
@@ -1932,9 +2546,11 @@ impl DependencyDiscoveryOutcome {
                             floor: floor.floor.clone(),
                             ceiling: floor.ceiling.clone(),
                         },
+                        pinned_release: None,
                     })
                 }
                 DependencyDiscoveryInformationalEvidence::StandardLibraryPack(_)
+                | DependencyDiscoveryInformationalEvidence::RustDeclaredCrateRoots(_)
                 | DependencyDiscoveryInformationalEvidence::CppMissingWorkspaceSources { .. } => {
                     None
                 }
@@ -2016,6 +2632,7 @@ impl RetainedEcosystemStatus {
             profile: DependencyDiscoveryProfile::default(),
         };
         let preparation = preparation.map(|preparation| DependencyPackPreparationOutcome {
+            jdk_alias_outcomes: Default::default(),
             failures: preparation.failures.clone(),
             packs: Vec::new(),
             installed_packs: Vec::new(),
@@ -2061,14 +2678,16 @@ pub struct DependencyDiscoveryEvidence {
     preparation_failure_count: usize,
     declared_modules: brokk_bifrost_core::hash::HashSet<String>,
     truncated: bool,
-    /// Discovery reported a diagnostic whose kind is not known to follow only
-    /// recorded reads. A diagnostic of a known kind is a function of the
-    /// recorded, verifiable reads, so it carries with the evidence; any other
-    /// kind can stand for an unrecorded probe or a transient failure that left
-    /// no key, so this evidence is never carried across an update. An
-    /// approximate standard-library expectation sets `truncated` without a
-    /// diagnostic; its recorded absent toolchain probes pin it, so that
-    /// evidence can be carried with its `truncated` bit.
+    /// Discovery reported a diagnostic whose basis is not
+    /// [`DiagnosticBasis::RecordedReads`] (see
+    /// [`DependencyDiscoveryOutcome::has_unrecorded_diagnostics`]). A
+    /// recorded-reads diagnostic is a function of the recorded, verifiable
+    /// reads, so it carries with the evidence; any other can stand for an
+    /// unrecorded probe or a transient failure that left no key, so this
+    /// evidence is never carried across an update. An approximate
+    /// standard-library expectation reports no diagnostic and does not set
+    /// `truncated`; its recorded toolchain probes pin it, so that evidence
+    /// can be carried.
     unrecorded_diagnostics: bool,
     /// Discovery reported at least one diagnostic.
     reported_diagnostics: bool,
@@ -2095,7 +2714,7 @@ pub struct DependencyDiscoveryEvidence {
 }
 
 /// A discovery input outside the workspace project-read boundary.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum ExternalDiscoveryRead {
     AbsentFile {
         absolute_path: std::path::PathBuf,
@@ -2138,13 +2757,104 @@ pub enum ExternalDiscoveryRead {
     Unverifiable(UnverifiableDiscoveryRead),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl PartialEq for ExternalDiscoveryRead {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::AbsentFile {
+                    absolute_path: left,
+                },
+                Self::AbsentFile {
+                    absolute_path: right,
+                },
+            ) => left == right,
+            (
+                Self::File {
+                    absolute_path: left_path,
+                    content: left_content,
+                    size: left_size,
+                    identity: _,
+                },
+                Self::File {
+                    absolute_path: right_path,
+                    content: right_content,
+                    size: right_size,
+                    identity: _,
+                },
+            ) => {
+                // `identity` is an opportunistic verification fast path dropped
+                // inside the racy timestamp window, not part of the observed
+                // fact (`external_read_identity` and deduplication exclude it).
+                left_path == right_path && left_content == right_content && left_size == right_size
+            }
+            (
+                Self::PathObservation {
+                    absolute_path: left_path,
+                    op: left_op,
+                    digest: left_digest,
+                },
+                Self::PathObservation {
+                    absolute_path: right_path,
+                    op: right_op,
+                    digest: right_digest,
+                },
+            ) => left_path == right_path && left_op == right_op && left_digest == right_digest,
+            (
+                Self::Observed {
+                    identity: left_identity,
+                    verifier: left_verifier,
+                },
+                Self::Observed {
+                    identity: right_identity,
+                    verifier: right_verifier,
+                },
+            ) => left_identity == right_identity && left_verifier == right_verifier,
+            (
+                Self::OverBudgetFile {
+                    absolute_path: left_path,
+                    size: left_size,
+                },
+                Self::OverBudgetFile {
+                    absolute_path: right_path,
+                    size: right_size,
+                },
+            ) => left_path == right_path && left_size == right_size,
+            (
+                Self::Environment {
+                    name: left_name,
+                    value: left_value,
+                    working_directory: left_cwd,
+                },
+                Self::Environment {
+                    name: right_name,
+                    value: right_value,
+                    working_directory: right_cwd,
+                },
+            ) => left_name == right_name && left_value == right_value && left_cwd == right_cwd,
+            (Self::Unverifiable(left), Self::Unverifiable(right)) => left == right,
+            (
+                Self::AbsentFile { .. }
+                | Self::File { .. }
+                | Self::PathObservation { .. }
+                | Self::Observed { .. }
+                | Self::OverBudgetFile { .. }
+                | Self::Environment { .. }
+                | Self::Unverifiable(_),
+                _,
+            ) => false,
+        }
+    }
+}
+
+impl Eq for ExternalDiscoveryRead {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnverifiableDiscoveryRead {
     ProcessOutput,
     ExternalCacheWalk,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PathObservationOp {
     /// Absent, file, directory or other.
     Stat,
@@ -2275,6 +2985,333 @@ pub fn observe_path(
         PathObservationOp::ListNames => list_observation(&list_names(path)),
     }
     .ok()
+}
+
+/// Whether a host tool that discovery would execute is installed, decided
+/// from stat calls alone: nothing is executed, and no path the analyzed
+/// repository controls is consulted.
+#[derive(Debug)]
+pub enum HostToolLookup {
+    /// No candidate path exists. The receipts reproduce the absence and
+    /// verify again that each candidate resolves outside /proc and /dev.
+    Absent(MissingHostTool),
+    /// Some candidate exists. The receipts reproduce PATH, every earlier
+    /// missing candidate, and the resolved candidate's canonical path outside
+    /// /proc and /dev. Whether it runs, and what it prints, is not observed
+    /// here.
+    Present(FoundHostTool),
+    /// Absence cannot be shown from host-controlled paths: PATH is unset or
+    /// has an empty or relative entry, the executable is a relative path, a
+    /// candidate lies under /proc or /dev (which can resolve through the
+    /// observing process), a stat failed for a reason other than absence, or
+    /// the platform's program search is not modeled (Windows).
+    Unknown,
+}
+
+/// A host tool that exists on the host, with the receipts that show which
+/// candidate won PATH search and what canonical path it resolved to.
+#[derive(Debug, Clone)]
+pub struct FoundHostTool {
+    path: std::path::PathBuf,
+    canonical_path: std::path::PathBuf,
+    receipts: Vec<ExternalDiscoveryRead>,
+}
+
+impl FoundHostTool {
+    /// Synthetic constructor for scripted test runners that stand in for a
+    /// present host tool without touching disk.
+    #[doc(hidden)]
+    pub fn synthetic_for_tests(
+        path: std::path::PathBuf,
+        canonical_path: std::path::PathBuf,
+    ) -> Self {
+        Self {
+            path,
+            canonical_path,
+            receipts: Vec::new(),
+        }
+    }
+
+    /// The winning candidate path in search order.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// The canonicalized path of the winning candidate.
+    pub fn canonical_path(&self) -> &std::path::Path {
+        &self.canonical_path
+    }
+
+    /// The reads that reproduce the lookup: the PATH value when it was
+    /// searched, each earlier absent candidate in search order, and the
+    /// winning candidate's canonical path outside /proc and /dev.
+    pub fn receipts(&self) -> &[ExternalDiscoveryRead] {
+        &self.receipts
+    }
+}
+
+/// A host tool that is not installed, with the receipts that show it. The
+/// only way to obtain one is [`observe_host_tool`], so a diagnostic built from
+/// it by [`DependencyPackDiagnostic::host_tool_not_installed`] is a function
+/// of recorded reads.
+#[derive(Debug)]
+pub struct MissingHostTool {
+    executable: std::path::PathBuf,
+    candidates: Vec<std::path::PathBuf>,
+    receipts: Vec<ExternalDiscoveryRead>,
+}
+
+impl MissingHostTool {
+    /// The reads that reproduce the absence: the PATH value when it was
+    /// searched, then one verified absence per candidate.
+    pub fn receipts(&self) -> &[ExternalDiscoveryRead] {
+        &self.receipts
+    }
+}
+
+/// The file name `search`'s platform tries for `executable`. Windows appends
+/// its executable suffix to a name with no extension; Unix uses the name as
+/// written.
+fn searched_program_name(
+    executable: &std::path::Path,
+    search: ProgramSearch,
+) -> std::ffi::OsString {
+    if search.executable_suffix.is_empty() || executable.extension().is_some() {
+        executable.as_os_str().to_os_string()
+    } else {
+        let mut name = executable.as_os_str().to_os_string();
+        name.push(search.executable_suffix);
+        name
+    }
+}
+
+/// How the executed child's platform searches for an executable.
+#[derive(Clone, Copy)]
+struct ProgramSearch {
+    /// Appended to a name that has no extension, if the platform does.
+    executable_suffix: &'static str,
+    /// Whether PATH is the whole search for a bare name. Windows also searches
+    /// the application, system and Windows directories.
+    bare_name_search_is_path_only: bool,
+}
+
+impl ProgramSearch {
+    fn platform() -> Self {
+        Self {
+            executable_suffix: std::env::consts::EXE_SUFFIX,
+            bare_name_search_is_path_only: !cfg!(windows),
+        }
+    }
+}
+
+/// Looks up `executable` the way the executed child's program search would,
+/// but only with stat calls. An absolute executable is its own candidate. A
+/// bare name is joined to each PATH entry as the platform spells an executable
+/// with that name; an empty or relative entry, or a relative executable with a
+/// separator, would resolve against the child's working directory, which is
+/// the analyzed repository, so the lookup is [`HostToolLookup::Unknown`].
+///
+/// Windows search also consults the application, system and Windows
+/// directories, which this lookup does not model. A Windows bare name that no
+/// PATH entry resolves is therefore [`HostToolLookup::Unknown`] rather than
+/// absent. A Windows absolute executable has no search beyond its own name.
+pub fn observe_host_tool(
+    executable: &std::path::Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> HostToolLookup {
+    observe_host_tool_with(executable, path_var, ProgramSearch::platform())
+}
+
+fn observe_host_tool_with(
+    executable: &std::path::Path,
+    path_var: Option<&std::ffi::OsStr>,
+    search: ProgramSearch,
+) -> HostToolLookup {
+    // Whether the path this lookup searched is the whole program search. It is
+    // for an absolute executable everywhere, and for a bare name on Unix.
+    let search_is_complete = executable.is_absolute() || search.bare_name_search_is_path_only;
+    let mut receipts = Vec::new();
+    let candidates = if executable.is_absolute() {
+        let candidate = if executable.file_name().is_some() {
+            executable.with_file_name(searched_program_name(executable, search))
+        } else {
+            executable.to_path_buf()
+        };
+        vec![candidate]
+    } else if executable.components().count() == 1 {
+        let Some(path_var) = path_var else {
+            return HostToolLookup::Unknown;
+        };
+        let directories = std::env::split_paths(path_var).collect::<Vec<_>>();
+        if directories.iter().any(|directory| !directory.is_absolute()) {
+            return HostToolLookup::Unknown;
+        }
+        receipts.push(ExternalDiscoveryRead::Environment {
+            name: "PATH".into(),
+            value: Some(path_var.to_os_string()),
+            working_directory: None,
+        });
+        let name = searched_program_name(executable, search);
+        directories
+            .iter()
+            .map(|directory| directory.join(&name))
+            .collect()
+    } else {
+        return HostToolLookup::Unknown;
+    };
+    let absent = observation_digest(b"absent", |_| {});
+    // Candidates are checked in search order, and the first that exists ends
+    // the lookup, as the child's own search would.
+    //
+    // Host trust: the candidates come from this process's PATH and an
+    // executable that only the host configures, never from repository input.
+    // The /proc and /dev check below matches those mount paths, so a procfs
+    // that the host mounts elsewhere and puts on PATH is not caught.
+    // Rejecting it by filesystem type is #14791.
+    for candidate in &candidates {
+        // Paths under /proc and /dev can resolve through the observing
+        // process (/proc/self/cwd, /dev/fd), directly or through a symlink,
+        // so this process and the child it would start in another directory
+        // may see different files there.
+        if !matches!(resolves_through_process(candidate), Ok(false)) {
+            return HostToolLookup::Unknown;
+        }
+        match stat_observation(&std::fs::metadata(candidate)) {
+            Ok(digest) if digest == absent => {
+                receipts.push(ExternalDiscoveryRead::Observed {
+                    identity: observation_digest(b"host-tool-candidate-absent", |hash| {
+                        hash.field("path", candidate.as_os_str().as_encoded_bytes());
+                    }),
+                    verifier: ExternalVerifier(std::sync::Arc::new(AbsentHostToolCandidate {
+                        path: candidate.clone(),
+                    })),
+                });
+            }
+            Ok(_) => {
+                let Ok(canonical_path) = candidate.canonicalize() else {
+                    return HostToolLookup::Unknown;
+                };
+                let Ok(canonical_digest) = canonicalize_observation(&Ok(canonical_path.clone()))
+                else {
+                    return HostToolLookup::Unknown;
+                };
+                receipts.push(ExternalDiscoveryRead::Observed {
+                    identity: observation_digest(b"host-tool-candidate-present", |hash| {
+                        hash.field("path", candidate.as_os_str().as_encoded_bytes());
+                        hash.field("canonical", canonical_digest.as_bytes());
+                    }),
+                    verifier: ExternalVerifier(std::sync::Arc::new(PresentHostToolCandidate {
+                        path: candidate.clone(),
+                        canonical_path: canonical_path.clone(),
+                    })),
+                });
+                return HostToolLookup::Present(FoundHostTool {
+                    path: candidate.clone(),
+                    canonical_path,
+                    receipts,
+                });
+            }
+            Err(_) => return HostToolLookup::Unknown,
+        }
+    }
+    if !search_is_complete {
+        return HostToolLookup::Unknown;
+    }
+    HostToolLookup::Absent(MissingHostTool {
+        executable: executable.to_path_buf(),
+        candidates,
+        receipts,
+    })
+}
+
+/// One host-tool candidate observed present. Verification repeats both halves
+/// of the observation: the path must still resolve without passing through
+/// /proc or /dev, and canonicalizing it must still yield the same target path.
+struct PresentHostToolCandidate {
+    path: std::path::PathBuf,
+    canonical_path: std::path::PathBuf,
+}
+
+impl ExternalObservation for PresentHostToolCandidate {
+    fn still_matches(&self) -> bool {
+        matches!(resolves_through_process(&self.path), Ok(false))
+            && self
+                .path
+                .canonicalize()
+                .is_ok_and(|canonical| canonical == self.canonical_path)
+    }
+}
+
+/// One host-tool candidate observed absent. Verification repeats both halves
+/// of the observation: the path must still resolve without passing through
+/// /proc or /dev (a directory replaced later by a symlink to /proc/self/cwd
+/// would make this process and the child see different files), and it must
+/// still be absent.
+struct AbsentHostToolCandidate {
+    path: std::path::PathBuf,
+}
+
+impl ExternalObservation for AbsentHostToolCandidate {
+    fn still_matches(&self) -> bool {
+        matches!(resolves_through_process(&self.path), Ok(false))
+            && std::fs::metadata(&self.path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    }
+}
+
+/// Whether resolving the absolute `path`, following every symlink on the
+/// way, passes through /proc or /dev.
+pub fn resolves_through_process_path(path: &std::path::Path) -> std::io::Result<bool> {
+    resolves_through_process(path)
+}
+
+/// Whether resolving the absolute `path`, following every symlink on the
+/// way, passes through /proc or /dev. Resolution stops at the first missing
+/// component: nothing beyond it can resolve further, in this process or any
+/// other. Canonicalizing would not do: the kernel resolves /proc/self/cwd to
+/// this process's directory and hides the alias.
+fn resolves_through_process(path: &std::path::Path) -> std::io::Result<bool> {
+    use std::path::Component;
+    const MAX_SYMLINKS: usize = 40;
+    let mut resolved = std::path::PathBuf::from("/");
+    let mut pending = path
+        .components()
+        .map(|component| component.as_os_str().to_os_string())
+        .collect::<std::collections::VecDeque<_>>();
+    let mut symlinks = 0;
+    while let Some(part) = pending.pop_front() {
+        match std::path::Path::new(&part).components().next() {
+            Some(Component::RootDir) => resolved = std::path::PathBuf::from("/"),
+            Some(Component::ParentDir) => {
+                resolved.pop();
+            }
+            Some(Component::Normal(name)) => {
+                let next = resolved.join(name);
+                if next.starts_with("/proc") || next.starts_with("/dev") {
+                    return Ok(true);
+                }
+                match std::fs::symlink_metadata(&next) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        symlinks += 1;
+                        if symlinks > MAX_SYMLINKS {
+                            return Err(std::io::Error::other("too many symlinks"));
+                        }
+                        let target = std::fs::read_link(&next)?;
+                        for component in target.components().rev() {
+                            pending.push_front(component.as_os_str().to_os_string());
+                        }
+                    }
+                    Ok(_) => resolved = next,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            Some(Component::CurDir | Component::Prefix(_)) | None => {}
+        }
+    }
+    Ok(false)
 }
 
 /// Verifies an input whose owner can re-observe it.
@@ -2887,18 +3924,6 @@ impl DependencyDiscoveryEvidence {
             }))
         .then_some(external_reads)
     }
-    /// Record whether this discovery's diagnostics all follow its recorded
-    /// reads, as judged by `follows_recorded_reads`. Without this call every
-    /// diagnostic counts as unrecorded.
-    pub fn with_diagnostics_judged_by(
-        mut self,
-        outcome: &DependencyDiscoveryOutcome,
-        follows_recorded_reads: impl Fn(&str) -> bool,
-    ) -> Self {
-        self.unrecorded_diagnostics = outcome.has_unrecorded_diagnostics(follows_recorded_reads);
-        self
-    }
-
     pub fn with_retained_status(
         mut self,
         status: Option<std::sync::Arc<RetainedEcosystemStatus>>,
@@ -3027,12 +4052,19 @@ impl DependencyDiscoveryEvidence {
                 }
             }
         }
+        for evidence in &outcome.profile.informational_evidence {
+            if let DependencyDiscoveryInformationalEvidence::RustDeclaredCrateRoots(roots) =
+                evidence
+            {
+                declared_modules.extend(roots.iter().cloned());
+            }
+        }
         Self {
             preparation_failures: Vec::new(),
             preparation_failure_count: 0,
             declared_modules,
             truncated: !outcome.complete,
-            unrecorded_diagnostics: !outcome.diagnostics.is_empty(),
+            unrecorded_diagnostics: outcome.has_unrecorded_diagnostics(),
             reported_diagnostics: !outcome.diagnostics.is_empty(),
             retained_status: None,
             status_refused: false,
@@ -3461,6 +4493,19 @@ fn hash_dependency_frame(
 ) {
     hasher.field("adapter_name", adapter.adapter_name().as_bytes());
     hasher.field("adapter_version", adapter.adapter_version().as_bytes());
+    // Generated selectors pin only this input digest, so it must carry every
+    // part of the generation identity that activation cannot check otherwise:
+    // the producer that names the production key and the production schema.
+    // Without them, a production of the same inputs from another producer
+    // version or schema would match the current evidence row beside the
+    // current one (#14780).
+    let producer = adapter.producer();
+    hasher.field("producer_name", producer.name.as_bytes());
+    hasher.field("producer_version", producer.version.as_bytes());
+    hasher.field(
+        "production_schema_version",
+        &adapter.production_schema_version().to_le_bytes(),
+    );
     hash_evidence(hasher, &dependency.evidence);
     let mut provenance: Vec<_> = dependency.provenance.iter().collect();
     provenance.sort_by(|left, right| (&left.key, &left.value).cmp(&(&right.key, &right.value)));
@@ -3710,13 +4755,15 @@ impl BoundedDependencyDiagnostics {
             ProducerDiagnosticSeverity::Warning => DependencyPackDiagnosticSeverity::Warning,
             ProducerDiagnosticSeverity::Error => DependencyPackDiagnosticSeverity::Error,
         };
-        self.push(DependencyPackDiagnostic {
-            severity,
-            code: diagnostic.code,
-            dependency_id: dependency_id.map(str::to_owned),
-            location: diagnostic.location,
-            message: diagnostic.message,
-        });
+        self.push(DependencyPackDiagnostic::new(
+            DependencyPackDiagnosticFields {
+                severity,
+                code: diagnostic.code,
+                dependency_id: dependency_id.map(str::to_owned),
+                location: diagnostic.location,
+                message: diagnostic.message,
+            },
+        ));
     }
 
     #[doc(hidden)]
@@ -3731,13 +4778,15 @@ impl BoundedDependencyDiagnostics {
         dependency_id: Option<&str>,
         message: impl Into<String>,
     ) {
-        self.push(DependencyPackDiagnostic {
-            severity: DependencyPackDiagnosticSeverity::Warning,
-            code: code.into(),
-            dependency_id: dependency_id.map(str::to_owned),
-            location: None,
-            message: message.into(),
-        });
+        self.push(DependencyPackDiagnostic::new(
+            DependencyPackDiagnosticFields {
+                severity: DependencyPackDiagnosticSeverity::Warning,
+                code: code.into(),
+                dependency_id: dependency_id.map(str::to_owned),
+                location: None,
+                message: message.into(),
+            },
+        ));
     }
 
     #[doc(hidden)]
@@ -3764,13 +4813,15 @@ impl BoundedDependencyDiagnostics {
         location: Option<String>,
         message: impl Into<String>,
     ) {
-        self.push(DependencyPackDiagnostic {
-            severity: DependencyPackDiagnosticSeverity::Error,
-            code: code.into(),
-            dependency_id: dependency_id.map(str::to_owned),
-            location,
-            message: message.into(),
-        });
+        self.push(DependencyPackDiagnostic::new(
+            DependencyPackDiagnosticFields {
+                severity: DependencyPackDiagnosticSeverity::Error,
+                code: code.into(),
+                dependency_id: dependency_id.map(str::to_owned),
+                location,
+                message: message.into(),
+            },
+        ));
     }
 
     #[doc(hidden)]
@@ -3879,13 +4930,13 @@ mod bounded_dependency_diagnostics_tests {
         severity: DependencyPackDiagnosticSeverity,
         code: impl Into<String>,
     ) -> DependencyPackDiagnostic {
-        DependencyPackDiagnostic {
+        DependencyPackDiagnostic::new(DependencyPackDiagnosticFields {
             severity,
             code: code.into(),
             dependency_id: None,
             location: None,
             message: "bounded diagnostic".to_owned(),
-        }
+        })
     }
 
     #[test]

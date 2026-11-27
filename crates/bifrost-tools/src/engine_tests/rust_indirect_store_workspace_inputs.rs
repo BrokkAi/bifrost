@@ -100,6 +100,12 @@ mod rust_indirect_table_tests {
             .replace_path_symbol_unit(
                 &workspace,
                 &HashMap::from_iter([("rust".to_owned(), third.clone())]),
+                &store
+                    .capture_workspace_projection_incarnations(&HashMap::from_iter([(
+                        "rust".to_owned(),
+                        third.clone(),
+                    )]))
+                    .unwrap(),
                 &["rust".to_owned()],
                 &HashMap::from_iter([("rust".to_owned(), generation)]),
                 "src/other.rs",

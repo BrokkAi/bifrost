@@ -17,10 +17,12 @@ use brokk_bifrost_semantic::analyzer::semantic::common::bounded_message;
 
 use brokk_bifrost_analysis::analyzer::dependency_support::BoundedReadError;
 use brokk_bifrost_analysis::analyzer::dependency_support::{
-    declare_external_discovery_reads_complete, refuse_external_discovery_reads,
-    report_external_discovery_read,
+    declare_external_discovery_reads_complete, recorded_reads_diagnostic,
+    refuse_external_discovery_reads, report_external_discovery_read, report_path_observation,
 };
-use brokk_bifrost_analysis::analyzer::semantic_model::ExternalDiscoveryRead;
+use brokk_bifrost_analysis::analyzer::semantic_model::{
+    ExternalDiscoveryRead, PathObservationOp, canonicalize_observation,
+};
 
 use brokk_bifrost_analysis::analyzer::dependency_support::failed_dependency_pack_production as dependency_failure;
 
@@ -72,6 +74,7 @@ use brokk_bifrost_analysis::analyzer::semantic_model::DependencyDiscoveryProfile
 use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackAdapter;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackDiagnostic;
+use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackDiagnosticFields;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackDiagnosticSeverity;
 
@@ -379,12 +382,14 @@ pub fn resolve_js_ts_semantic_pack_dependencies(
     }
     let mut diagnostics: Vec<_> = diagnostics
         .into_iter()
-        .map(|diagnostic| DependencyPackDiagnostic {
-            severity: DependencyPackDiagnosticSeverity::Error,
-            code: diagnostic.code.to_owned(),
-            dependency_id: diagnostic.dependency_id,
-            location: diagnostic.location,
-            message: bounded_message(diagnostic.message, limits.max_diagnostic_message_bytes),
+        .map(|diagnostic| {
+            DependencyPackDiagnostic::new(DependencyPackDiagnosticFields {
+                severity: DependencyPackDiagnosticSeverity::Error,
+                code: diagnostic.code.to_owned(),
+                dependency_id: diagnostic.dependency_id,
+                location: diagnostic.location,
+                message: bounded_message(diagnostic.message, limits.max_diagnostic_message_bytes),
+            })
         })
         .collect();
     let room = limits.max_diagnostics.saturating_sub(diagnostics.len());
@@ -504,13 +509,15 @@ fn npm_lock_activation_rows(
         // limits of rows that then activate nothing, and stay on the files-only
         // dependency-evidence surface.
         if gap.kind == DependencyEvidenceGapKind::Limit {
-            diagnostics.push(DependencyPackDiagnostic {
-                severity: DependencyPackDiagnosticSeverity::Error,
-                code: "limit.npm_lock_rows".to_owned(),
-                dependency_id: None,
-                location: Some(slash_path(&gap.build_file)),
-                message: gap.message.clone(),
-            });
+            diagnostics.push(DependencyPackDiagnostic::new(
+                DependencyPackDiagnosticFields {
+                    severity: DependencyPackDiagnosticSeverity::Error,
+                    code: "limit.npm_lock_rows".to_owned(),
+                    dependency_id: None,
+                    location: Some(slash_path(&gap.build_file)),
+                    message: gap.message.clone(),
+                },
+            ));
         }
     }
     let alias = |row: &DependencyEvidence| {
@@ -546,15 +553,15 @@ fn npm_lock_activation_rows(
     for ((package, version), owners) in activating {
         let versions = &possible_versions[package];
         if versions.len() > 1 {
-            diagnostics.push(DependencyPackDiagnostic {
-                severity: DependencyPackDiagnosticSeverity::Error,
-                code: "npm.lockfile.ambiguous_activation".to_owned(),
-                dependency_id: None,
-                location: None,
-                message: format!(
+            // Recorded reads: decided solely from selected workspace npm manifest
+            // and lockfile project snapshots.
+            diagnostics.push(recorded_reads_diagnostic(
+                "npm.lockfile.ambiguous_activation",
+                None,
+                format!(
                     "workspace manifests lock npm package {package} at versions {versions:?}; no version activates package-scoped semantic models"
                 ),
-            });
+            ));
             continue;
         }
         let Ok(parsed) = Version::parse(version) else {
@@ -2364,6 +2371,7 @@ impl<'source, 'cancel> DeclarationCollector<'source, 'cancel> {
         self.members.push(MemberFact {
             target_independent: None,
             inherent_impl_self_arguments: None,
+            inherent_impl_bounds: None,
             implemented_trait: None,
             self_form: None,
             non_overridable: None,
@@ -2979,7 +2987,13 @@ fn resolve_locked_package(
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join(relative_package_path);
-    let canonical_package = package_path.canonicalize().map_err(|error| {
+    let canonical_package = package_path.canonicalize();
+    report_path_observation(
+        &package_path,
+        PathObservationOp::Canonicalize,
+        &canonicalize_observation(&canonical_package),
+    );
+    let canonical_package = canonical_package.map_err(|error| {
         failure(
             "npm.package.missing",
             format!(
@@ -3242,7 +3256,13 @@ fn declaration_entries(
     }
     for entry in &entries {
         let path = package_root.join(&entry.relative_path);
-        let canonical = path.canonicalize().map_err(|error| {
+        let canonical = path.canonicalize();
+        report_path_observation(
+            &path,
+            PathObservationOp::Canonicalize,
+            &canonicalize_observation(&canonical),
+        );
+        let canonical = canonical.map_err(|error| {
             format!(
                 "declaration entry {} is unavailable: {error}",
                 entry.relative_path.display()
@@ -3406,7 +3426,13 @@ fn approved_package_roots(config: &JsTsDependencyDiscoveryConfig, root: &Path) -
     candidates
         .into_iter()
         .filter_map(|path| {
-            let canonical = path.canonicalize().ok()?;
+            let canonical = path.canonicalize();
+            report_path_observation(
+                &path,
+                PathObservationOp::Canonicalize,
+                &canonicalize_observation(&canonical),
+            );
+            let canonical = canonical.ok()?;
             if !is_canonical_spelling(&path, &canonical) {
                 refuse_external_discovery_reads();
             }
@@ -3609,6 +3635,8 @@ mod producer_tests {
         let (outcome, reads) = capture_external_discovery_reads(discover);
         assert!(outcome.complete, "{:?}", outcome.diagnostics);
         assert!(reads.complete);
+        // Approved node_modules root Canonicalize, deduplicated package-lock.json
+        // receipt (probe + read), and absent npm-shrinkwrap.json probe.
         assert_eq!(reads.keys.len(), 3);
         assert!(reads.keys.iter().all(|key| key.still_matches()));
         std::fs::write(

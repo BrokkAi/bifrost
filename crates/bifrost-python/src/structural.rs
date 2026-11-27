@@ -122,6 +122,63 @@ fn python_unwrap_parenthesized(mut node: Node<'_>) -> Node<'_> {
     node
 }
 
+/// Unwrap transparent grouping parentheses on a Python assignment target
+/// (`(value) = 1`, `(self.field) = 1`), stopping at real tuple unpacking
+/// patterns that carry a comma separator (`(a, b) = ...`, `(a,) = ...`).
+fn python_assignment_name_node<'tree>(target: Node<'tree>) -> Option<Node<'tree>> {
+    let mut current = target;
+    loop {
+        current = python_unwrap_parenthesized(current);
+        if current.kind() == "tuple_pattern" {
+            let mut cursor = current.walk();
+            let has_comma = current
+                .children(&mut cursor)
+                .any(|child| !child.is_named() && child.kind() == ",");
+            if has_comma {
+                return None;
+            }
+            let mut named_cursor = current.walk();
+            let mut children = current
+                .named_children(&mut named_cursor)
+                .filter(|child| !child.is_extra());
+            let only_child = children.next()?;
+            if children.next().is_some() {
+                return None;
+            }
+            current = only_child;
+            continue;
+        }
+        return expression_name_node(current);
+    }
+}
+
+/// Collect every bound name of a Python assignment target in source order,
+/// traversing tuple/list/starred unpacking targets and transparent grouping
+/// parentheses while leaving subscript targets unnamed.
+fn add_python_assignment_names(sink: &mut RoleSink<'_>, target: Node<'_>) {
+    let mut stack = vec![target];
+    while let Some(current) = stack.pop() {
+        let current = python_unwrap_parenthesized(current);
+        match current.kind() {
+            "tuple_pattern" | "pattern_list" | "list_pattern" | "list_splat_pattern"
+            | "splat_pattern" => {
+                let mut cursor = current.walk();
+                let mut children: Vec<_> = current
+                    .named_children(&mut cursor)
+                    .filter(|child| !child.is_extra())
+                    .collect();
+                children.reverse();
+                stack.extend(children);
+            }
+            _ => {
+                if let Some(name) = expression_name_node(current) {
+                    sink.add_name(name);
+                }
+            }
+        }
+    }
+}
+
 fn python_unstarred_sequence_shape(node: Node<'_>, starred_node_kinds: &[&str]) -> (u32, bool) {
     let mut unstarred_count = 0u32;
     let mut starred = false;
@@ -830,21 +887,25 @@ fn python_identifier_is_parameter(node: Node<'_>) -> bool {
     if node.kind() != "identifier" {
         return false;
     }
-    let Some(parent) = node.parent() else {
-        return false;
-    };
-    match parent.kind() {
-        "parameters" | "lambda_parameters" => true,
-        "typed_parameter"
-        | "default_parameter"
-        | "typed_default_parameter"
-        | "list_splat_pattern"
-        | "dictionary_splat_pattern"
-        | "keyword_separator" => {
-            crate::declarations::python_parameter_label_node(parent) == Some(node)
+    let mut current = node;
+    while let Some(parent) = current.parent() {
+        match parent.kind() {
+            "parameters" | "lambda_parameters" => return true,
+            "typed_parameter"
+            | "default_parameter"
+            | "typed_default_parameter"
+            | "list_splat_pattern"
+            | "dictionary_splat_pattern"
+            | "keyword_separator" => {
+                if crate::declarations::python_parameter_label_node(parent) != Some(node) {
+                    return false;
+                }
+                current = parent;
+            }
+            _ => return false,
         }
-        _ => false,
     }
+    false
 }
 
 /// The binding one Python binder token introduces, and the interval it is in
@@ -1735,7 +1796,13 @@ impl StructuralSpec for PythonStructuralSpec {
             }
             NormalizedKind::Assignment => {
                 if let Some(left) = node.child_by_field_name("left") {
-                    attach_role_with_derived_name(sink, Role::Left, left, expression_name_node);
+                    attach_role_with_derived_name(
+                        sink,
+                        Role::Left,
+                        left,
+                        python_assignment_name_node,
+                    );
+                    add_python_assignment_names(sink, left);
                 }
                 if let Some(right) = node.child_by_field_name("right") {
                     attach_role_with_derived_name(sink, Role::Right, right, expression_name_node);

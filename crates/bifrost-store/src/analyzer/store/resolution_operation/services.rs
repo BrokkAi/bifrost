@@ -53,6 +53,70 @@ pub struct SelectedSourceFileCertificate<'a> {
     pub producer_epoch: &'a str,
 }
 
+/// Required recording operation behind a language-owned membership capability.
+pub trait SelectedSourceMembershipRecord {
+    fn record_membership(
+        &self,
+        language: Language,
+        rel_path: &str,
+        selected: bool,
+    ) -> super::super::Result<()>;
+}
+
+/// Issued only with both a language's replay owner and an admitted recorder.
+/// Generic selected-read recording alone does not certify membership.
+#[derive(Clone, Copy)]
+pub struct SelectedSourceMembershipRecording<'a> {
+    language: Language,
+    recorder: super::super::selected_read::SelectedReadRecorder<'a>,
+    recording: &'a dyn SelectedSourceMembershipRecord,
+}
+impl<'a> SelectedSourceMembershipRecording<'a> {
+    pub fn new(
+        language: Language,
+        recorder: super::super::selected_read::SelectedReadRecorder<'a>,
+        recording: &'a dyn SelectedSourceMembershipRecord,
+    ) -> Self {
+        Self {
+            language,
+            recorder,
+            recording,
+        }
+    }
+    pub(crate) fn language(&self) -> Language {
+        self.language
+    }
+    pub(crate) fn validate(
+        &self,
+        language: Language,
+        recorder: Option<super::super::selected_read::SelectedReadRecorder<'_>>,
+    ) -> super::super::Result<()> {
+        if self.language != language
+            || !recorder.is_some_and(|recorder| recorder.same_owner(self.recorder))
+        {
+            return Err(super::super::StoreError::new(
+                "selected source membership capability does not match language and recorder",
+            ));
+        }
+        Ok(())
+    }
+    pub fn record(&self, rel_path: &str, selected: bool) -> super::super::Result<()> {
+        self.recording
+            .record_membership(self.language, rel_path, selected)
+    }
+}
+
+/// The semantic-model view captured by an outer analyzer or model authority for
+/// Rust unseeded-root classification (#13601).
+#[derive(Clone, Debug)]
+pub enum SelectedClassificationModels {
+    Active(Arc<super::super::active_models::ResolvedActiveSemanticModels>),
+    /// Explicit absence of any active model set, optionally carrying the outer
+    /// analyzer's host-bound no-model digest when a nested language analyzer
+    /// does not share the outer analyzer's host activation context.
+    Absent(Option<crate::analyzer::semantic::ids::StableDigest>),
+}
+
 pub trait SelectedAnalyzerServices:
     brokk_bifrost_core::analyzer::memo_attribution::ReadReuseRefusal
 {
@@ -66,15 +130,38 @@ pub trait SelectedAnalyzerServices:
     fn selected_read_recorder(
         &self,
     ) -> Option<super::super::selected_read::SelectedReadRecorder<'_>>;
+    /// A generic recorder does not imply language-owned membership support.
+    fn selected_source_membership_recording(
+        &self,
+        _language: Language,
+    ) -> Option<SelectedSourceMembershipRecording<'_>> {
+        None
+    }
+
+    /// Presence-only selection requires a language-owned recording/replay
+    /// capability. Unrecorded services cannot certify this query's answer.
+    fn record_selected_source_membership(
+        &self,
+        language: Language,
+        rel_path: &str,
+        selected: bool,
+    ) -> super::super::Result<()> {
+        let recording = self
+            .selected_source_membership_recording(language)
+            .ok_or_else(|| {
+                super::super::StoreError::new("selected source membership unsupported")
+            })?;
+        recording.validate(language, self.selected_read_recorder())?;
+        recording.record(rel_path, selected)
+    }
+
     fn record_selected_dependency(
         &self,
         dependency: &super::super::selected_read::SelectedDependency,
     ) -> super::super::Result<()>;
 
-    /// Report failure even when this analyzer cannot issue recorded receipts.
-    fn selected_read_failed(&self, _error: &super::super::StoreError, _cancelled: bool) {
-        self.refuse_read_reuse();
-    }
+    /// Report completion after the selected read has routed its reuse refusal.
+    fn selected_read_failed(&self, _error: &super::super::StoreError, _cancelled: bool) {}
 
     /// The recorded-read route for selected typed sources. Demand the existing
     /// registered derivation on this exact inventory; its engine records the
@@ -113,6 +200,13 @@ pub trait SelectedAnalyzerServices:
         &self,
         _declaration: &CodeUnit,
         _metadata: Option<&[brokk_bifrost_core::analyzer::model::SignatureMetadata]>,
+    ) {
+        self.refuse_read_reuse();
+    }
+
+    fn record_declaration_placement_read(
+        &self,
+        _key: crate::analyzer::semantic::read_ledger::ReadKey,
     ) {
         self.refuse_read_reuse();
     }
@@ -162,6 +256,16 @@ pub trait SelectedAnalyzerServices:
     /// name the file must record an unattributed read instead, never reuse.
     fn record_source_read(&self, _file: &ProjectFile) {}
     fn record_model_authority_read(&self, _hash: &str) {}
+    /// The selected operation branched on the absence of any active model set.
+    /// Services with read attribution record the host-bound no-model digest
+    /// (using `digest` when supplied by an outer analyzer, or the service's own
+    /// no-model digest) so activating a pack later invalidates cached consumers
+    /// (#13601).
+    fn record_absent_model_authority_read(
+        &self,
+        _digest: Option<crate::analyzer::semantic::ids::StableDigest>,
+    ) {
+    }
     /// Record the canonical selected inventory answer in this operation's
     /// enclosing read frame. A service without attribution cannot authorize it.
     fn record_selected_rust_inventory(

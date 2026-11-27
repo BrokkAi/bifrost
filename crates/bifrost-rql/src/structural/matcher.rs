@@ -411,6 +411,7 @@ pub(crate) fn match_query(
         &[ArgumentMode::Plain, ArgumentMode::Spread],
         None,
         MAX_PATTERN_EXAMINED_FACTS,
+        |_| true,
     )
 }
 
@@ -521,6 +522,7 @@ pub(crate) fn match_query_candidates(
     recorded_argument_modes: &[ArgumentMode],
     cancellation: Option<&CancellationToken>,
     max_examined_facts: u64,
+    mut admit: impl FnMut(&FactMatch) -> bool,
 ) -> Vec<FactMatch> {
     let mut matches = Vec::new();
     let comment_blocks = query
@@ -542,11 +544,15 @@ pub(crate) fn match_query_candidates(
         cancellation,
         max_examined_facts,
     };
+    let root_always_constrains_name = pattern_always_constrains_own_name(&query.root);
+    let root_may_constrain_name =
+        root_always_constrains_name || pattern_has_positive_own_name(&query.root);
     let mut previous = None;
+    let mut refused = false;
     for id in candidates {
         // Only `each` and `argument-mode` work polls the token, so ordinary
         // matching consumes the same cancellation checks it always did.
-        if context.incomplete.cancelled.get() {
+        if refused || context.incomplete.cancelled.get() {
             break;
         }
         debug_assert!((id as usize) < facts.nodes().len());
@@ -555,81 +561,163 @@ pub(crate) fn match_query_candidates(
         if matches.len() >= max_matches {
             break;
         }
-        context.incomplete.qualifying_type_unresolved.set(false);
-        let mut captures = Vec::new();
-        context.each_budget = EachCaptureBudget::default();
         let probe = context
             .qualifying_type_requested
             .then_some(context.incomplete);
-        let (matched, mut unknown) = probe_candidate_constraint(probe, || {
-            eval_pattern(&query.root, facts, id, &mut captures, &mut context)
-        });
-        if !matched {
-            continue;
-        }
-        if let Some(inside) = &query.inside {
-            let (matched, undecided) = probe_candidate_constraint(probe, || {
-                eval_containment(inside, facts, id, &mut captures, &mut context)
+        // When a multi-name binding is queried with a `:name` constraint (including
+        // a mixed `any` where only a `:name`-constrained branch matches this node),
+        // evaluate each bound name individually and report each matching name's
+        // exact identifier span. Unfiltered queries, unconstrained `any` matches,
+        // and single-name bindings evaluate once and report the whole binding span
+        // (`reported_range: None`).
+        let per_name_spans: Vec<Span> =
+            if root_may_constrain_name && facts.node(id).has_multiple_names() {
+                let needs_per_name = if root_always_constrains_name {
+                    true
+                } else {
+                    let mut scratch_captures = Vec::new();
+                    let previous_budget = context.each_budget;
+                    context.each_budget = EachCaptureBudget::default();
+                    let incomplete = context.incomplete;
+                    let (matched_without_name, unknown) = incomplete.isolated(|| {
+                        eval_same_node_pattern(
+                            &query.root,
+                            facts,
+                            id,
+                            NameMatchMode::RejectPositiveName,
+                            &mut scratch_captures,
+                            &mut context,
+                        )
+                    });
+                    context.each_budget = previous_budget;
+                    !(matched_without_name || unknown)
+                };
+                if needs_per_name {
+                    facts.node(id).name_spans().collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+        let mut eval_one_site = |name_span: Option<Span>,
+                                 context: &mut PatternEvalContext<'_>,
+                                 matches: &mut Vec<FactMatch>,
+                                 refused: &mut bool| {
+            context.incomplete.qualifying_type_unresolved.set(false);
+            let mut captures = Vec::new();
+            context.each_budget = EachCaptureBudget::default();
+            let name_mode = name_span.map_or(NameMatchMode::AnyName, |span| {
+                NameMatchMode::Specific(span.text(facts.source()))
+            });
+            let (matched, mut unknown) = probe_candidate_constraint(probe, || {
+                eval_same_node_pattern(&query.root, facts, id, name_mode, &mut captures, context)
             });
             if !matched {
-                continue;
+                return;
             }
-            unknown |= undecided;
-        }
-        if let Some(inside_decl) = &query.inside_decl {
-            let (matched, undecided) = probe_candidate_constraint(probe, || {
-                eval_declaration_containment(
-                    inside_decl,
-                    facts,
-                    id,
-                    &mut captures,
-                    owner_oracle,
-                    &mut context,
-                )
-            });
-            if !matched {
-                continue;
-            }
-            unknown |= undecided;
-        }
-        if let Some(not_inside) = &query.not_inside {
-            let mut discarded = Vec::new();
-            let incomplete = context.incomplete;
-            let previous_budget = context.each_budget;
-            let (absent, undecided) = probe_candidate_constraint(probe, || {
-                incomplete.negate(|| {
-                    eval_containment(not_inside, facts, id, &mut discarded, &mut context)
-                })
-            });
-            context.each_budget = previous_budget;
-            if !absent {
-                continue;
-            }
-            unknown |= undecided;
-        }
-        if unknown {
-            context
-                .incomplete
-                .qualifying_type_sites
-                .borrow_mut()
-                .push(FactMatch {
-                    selected_pattern_source: Default::default(),
-                    node: id,
-                    captures: Default::default(),
-                    reported_range: None,
-                    heuristic: None,
+            if let Some(inside) = &query.inside {
+                let (matched, undecided) = probe_candidate_constraint(probe, || {
+                    eval_containment(inside, facts, id, &mut captures, context)
                 });
-            continue;
+                if !matched {
+                    return;
+                }
+                unknown |= undecided;
+            }
+            if let Some(inside_decl) = &query.inside_decl {
+                let (matched, undecided) = probe_candidate_constraint(probe, || {
+                    eval_declaration_containment(
+                        inside_decl,
+                        facts,
+                        id,
+                        &mut captures,
+                        owner_oracle,
+                        context,
+                    )
+                });
+                if !matched {
+                    return;
+                }
+                unknown |= undecided;
+            }
+            if let Some(not_inside) = &query.not_inside {
+                let mut discarded = Vec::new();
+                let incomplete = context.incomplete;
+                let previous_budget = context.each_budget;
+                let (absent, undecided) = probe_candidate_constraint(probe, || {
+                    incomplete
+                        .negate(|| eval_containment(not_inside, facts, id, &mut discarded, context))
+                });
+                context.each_budget = previous_budget;
+                if !absent {
+                    return;
+                }
+                unknown |= undecided;
+            }
+            let reported_range = name_span.map(|span| facts.range_of_span(span));
+            if unknown {
+                context
+                    .incomplete
+                    .qualifying_type_sites
+                    .borrow_mut()
+                    .push(FactMatch {
+                        selected_pattern_source: Default::default(),
+                        node: id,
+                        captures: Default::default(),
+                        reported_range,
+                        heuristic: None,
+                    });
+                return;
+            }
+            let matched = FactMatch {
+                selected_pattern_source: Default::default(),
+                node: id,
+                captures: captures.into(),
+                reported_range,
+                heuristic: None,
+            };
+            if admit(&matched) {
+                matches.push(matched);
+            } else {
+                *refused = true;
+            }
+        };
+        if per_name_spans.is_empty() {
+            eval_one_site(None, &mut context, &mut matches, &mut refused);
+        } else {
+            for span in per_name_spans {
+                if refused || context.incomplete.cancelled.get() || matches.len() >= max_matches {
+                    break;
+                }
+                eval_one_site(Some(span), &mut context, &mut matches, &mut refused);
+            }
         }
-        matches.push(FactMatch {
-            selected_pattern_source: Default::default(),
-            node: id,
-            captures: captures.into(),
-            reported_range: None,
-            heuristic: None,
-        });
     }
     matches
+}
+
+#[derive(Debug, Clone, Copy)]
+enum NameMatchMode<'a> {
+    /// Any bound name of the node may satisfy a `:name` predicate.
+    AnyName,
+    /// Only this specific bound name may satisfy a `:name` predicate.
+    Specific(&'a str),
+    /// Reject any positive `:name` predicate on this node (used to check
+    /// whether a mixed `any` pattern matches without filtering by name).
+    RejectPositiveName,
+}
+
+fn pattern_always_constrains_own_name(pattern: &Pattern) -> bool {
+    pattern.name.is_some()
+        || pattern.all.iter().any(pattern_always_constrains_own_name)
+        || (!pattern.any.is_empty() && pattern.any.iter().all(pattern_always_constrains_own_name))
+}
+
+fn pattern_has_positive_own_name(pattern: &Pattern) -> bool {
+    pattern.name.is_some()
+        || pattern.all.iter().any(pattern_has_positive_own_name)
+        || pattern.any.iter().any(pattern_has_positive_own_name)
 }
 
 fn seed_constrains_qualifying_type(seed: &CodeQuerySeed) -> bool {
@@ -927,6 +1015,17 @@ pub(crate) fn match_owner_pattern(
     captures: &mut Vec<CaptureBinding>,
     inputs: PatternEvalInputs<'_>,
 ) -> bool {
+    match_owner_pattern_with_name(pattern, facts, node, None, captures, inputs)
+}
+
+pub(crate) fn match_owner_pattern_with_name(
+    pattern: &Pattern,
+    facts: &FileFacts,
+    node: u32,
+    name_override: Option<&str>,
+    captures: &mut Vec<CaptureBinding>,
+    inputs: PatternEvalInputs<'_>,
+) -> bool {
     let comment_blocks = pattern
         .constrains_comment_block_text()
         .then(|| CommentBlockRelation::for_file(facts, inputs.examined_facts));
@@ -946,7 +1045,14 @@ pub(crate) fn match_owner_pattern(
         cancellation: inputs.cancellation,
         max_examined_facts: inputs.max_examined_facts,
     };
-    eval_pattern(pattern, facts, node, captures, &mut context)
+    eval_same_node_pattern(
+        pattern,
+        facts,
+        node,
+        name_override.map_or(NameMatchMode::AnyName, NameMatchMode::Specific),
+        captures,
+        &mut context,
+    )
 }
 
 /// Evaluate `pattern` against the fact `node`. On success the pattern's
@@ -959,7 +1065,14 @@ fn eval_pattern(
     captures: &mut Vec<CaptureBinding>,
     context: &mut PatternEvalContext<'_>,
 ) -> bool {
-    eval_same_node_pattern(pattern, facts, node, None, captures, context)
+    eval_same_node_pattern(
+        pattern,
+        facts,
+        node,
+        NameMatchMode::AnyName,
+        captures,
+        context,
+    )
 }
 
 /// Run `evaluate`; on failure restore `captures` and the row's `each` capture
@@ -983,7 +1096,7 @@ fn eval_pattern_inner_with_name(
     pattern: &Pattern,
     facts: &FileFacts,
     node: u32,
-    name_override: Option<&str>,
+    name_mode: NameMatchMode<'_>,
     captures: &mut Vec<CaptureBinding>,
     context: &mut PatternEvalContext<'_>,
 ) -> bool {
@@ -1041,15 +1154,17 @@ fn eval_pattern_inner_with_name(
         }
     }
     if let Some(predicate) = &pattern.name {
-        // A spelled call answers to its derived callee name (`attr=`, `[]`).
-        let name = match name_override {
-            Some(name) => Some(std::borrow::Cow::Borrowed(name)),
-            None => facts.node_name_text(node),
+        // A spelled call answers to its derived callee name (`attr=`, `[]`);
+        // a multi-name binding answers to any of its bound names via the
+        // single `node_name_texts` owner unless `name_mode` narrows or rejects it.
+        let matched = match name_mode {
+            NameMatchMode::AnyName => facts
+                .node_name_texts(node)
+                .any(|name| predicate.matches(&name)),
+            NameMatchMode::Specific(name) => predicate.matches(name),
+            NameMatchMode::RejectPositiveName => false,
         };
-        let Some(name) = name else {
-            return false;
-        };
-        if !predicate.matches(&name) {
+        if !matched {
             return false;
         }
     }
@@ -1212,10 +1327,14 @@ fn eval_pattern_inner_with_name(
         let checkpoint = captures.len();
         let previous_budget = context.each_budget;
         let incomplete = context.incomplete;
+        let negated_mode = match name_mode {
+            NameMatchMode::RejectPositiveName => NameMatchMode::AnyName,
+            other => other,
+        };
         let absent = if negated.constrains_qualifying_type() {
             let (absent, unknown) = incomplete.qualifying_probe(|| {
                 incomplete.negate(|| {
-                    eval_same_node_pattern(negated, facts, node, name_override, captures, context)
+                    eval_same_node_pattern(negated, facts, node, negated_mode, captures, context)
                 })
             });
             if unknown {
@@ -1226,7 +1345,7 @@ fn eval_pattern_inner_with_name(
             }
         } else {
             incomplete.negate(|| {
-                eval_pattern_inner_with_name(negated, facts, node, name_override, captures, context)
+                eval_pattern_inner_with_name(negated, facts, node, negated_mode, captures, context)
             })
         };
         captures.truncate(checkpoint);
@@ -1240,7 +1359,7 @@ fn eval_pattern_inner_with_name(
         for sub_pattern in &pattern.all {
             let incomplete = context.incomplete;
             let (matched, undecided) = incomplete.qualifying_probe(|| {
-                eval_same_node_pattern(sub_pattern, facts, node, name_override, captures, context)
+                eval_same_node_pattern(sub_pattern, facts, node, name_mode, captures, context)
             });
             if !matched && !undecided {
                 return false;
@@ -1252,7 +1371,7 @@ fn eval_pattern_inner_with_name(
         }
     } else {
         for sub_pattern in &pattern.all {
-            if !eval_same_node_pattern(sub_pattern, facts, node, name_override, captures, context) {
+            if !eval_same_node_pattern(sub_pattern, facts, node, name_mode, captures, context) {
                 return false;
             }
         }
@@ -1269,14 +1388,7 @@ fn eval_pattern_inner_with_name(
                 context.each_budget = original_budget;
                 let incomplete = context.incomplete;
                 let (accepted, undecided) = incomplete.qualifying_probe(|| {
-                    eval_same_node_pattern(
-                        sub_pattern,
-                        facts,
-                        node,
-                        name_override,
-                        captures,
-                        context,
-                    )
+                    eval_same_node_pattern(sub_pattern, facts, node, name_mode, captures, context)
                 });
                 if accepted && !undecided {
                     matched = true;
@@ -1299,7 +1411,7 @@ fn eval_pattern_inner_with_name(
                 context.incomplete.qualifying_type_unresolved.set(true);
             }
         } else if !pattern.any.iter().any(|sub_pattern| {
-            eval_same_node_pattern(sub_pattern, facts, node, name_override, captures, context)
+            eval_same_node_pattern(sub_pattern, facts, node, name_mode, captures, context)
         }) {
             return false;
         }
@@ -1341,23 +1453,11 @@ fn eval_pattern_inner_with_name(
             // own the node whatever its kind) such an ancestor ends the walk
             // without a match. A wrapper such as a keyword-argument node still
             // reaches its call.
-            let kind = facts.node(id).kind;
+            let ancestor = facts.node(id);
             if !parent
-                && (kind.is_statement_level()
-                    || matches!(
-                        kind,
-                        NormalizedKind::Block
-                            | NormalizedKind::Declaration
-                            | NormalizedKind::Parameter
-                            | NormalizedKind::Callable
-                            | NormalizedKind::Function
-                            | NormalizedKind::Method
-                            | NormalizedKind::Constructor
-                            | NormalizedKind::Lambda
-                            | NormalizedKind::Class
-                            | NormalizedKind::Module
-                            | NormalizedKind::Import
-                    ))
+                && (ancestor.kind.is_statement_level()
+                    || ancestor.kind == NormalizedKind::Block
+                    || ancestor.satisfies_kind(NormalizedKind::Declaration))
             {
                 break;
             }
@@ -1522,7 +1622,7 @@ fn eval_pattern_inner_with_name(
                 // own kind cannot carry the role (an identifier under a
                 // pattern that also admits assignments) is a plain non-match.
                 if role.absence_needs_certification()
-                    && role.valid_for(fact.kind)
+                    && fact.kinds().any(|kind| role.valid_for(kind))
                     && !roles.iter().any(|target| target.role == role)
                     && !context.incomplete.certified_roles.get().contains(&role)
                 {
@@ -1839,7 +1939,7 @@ fn fact_matches_query_kind(
         // `concurrent_spawn`.
         return Some(false);
     }
-    Some(fact.kind.satisfies(query_kind))
+    Some(fact.satisfies_kind(query_kind))
 }
 
 fn selection_application(
@@ -1868,19 +1968,19 @@ fn eval_same_node_pattern(
     pattern: &Pattern,
     facts: &FileFacts,
     node: u32,
-    name_override: Option<&str>,
+    name_mode: NameMatchMode<'_>,
     captures: &mut Vec<CaptureBinding>,
     context: &mut PatternEvalContext<'_>,
 ) -> bool {
     if !context.qualifying_type_requested || !pattern.constrains_qualifying_type() {
         return eval_with_rollback(captures, context, |captures, context| {
-            eval_pattern_inner_with_name(pattern, facts, node, name_override, captures, context)
+            eval_pattern_inner_with_name(pattern, facts, node, name_mode, captures, context)
         });
     }
     let previous = context.incomplete.qualifying_type_unresolved.replace(false);
     eval_with_rollback(captures, context, |captures, context| {
         let matched =
-            eval_pattern_inner_with_name(pattern, facts, node, name_override, captures, context);
+            eval_pattern_inner_with_name(pattern, facts, node, name_mode, captures, context);
         let unknown = context.incomplete.qualifying_type_unresolved.get();
         context
             .incomplete
@@ -2042,7 +2142,14 @@ fn eval_target(
         pattern.index.is_none_or(|expected| {
             index.is_some_and(|index| u32::try_from(index).ok() == Some(expected))
         }) && match target.node {
-            Some(node) => eval_same_node_pattern(pattern, facts, node, name, captures, context),
+            Some(node) => eval_same_node_pattern(
+                pattern,
+                facts,
+                node,
+                name.map_or(NameMatchMode::AnyName, NameMatchMode::Specific),
+                captures,
+                context,
+            ),
             None => eval_span_only(pattern, facts, target, name, captures, context),
         }
     })

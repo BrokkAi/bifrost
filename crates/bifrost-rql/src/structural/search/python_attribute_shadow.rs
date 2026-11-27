@@ -1,10 +1,11 @@
 //! Query-time facts for attributes initialized on a Python superclass that
 //! hide methods declared by a descendant.
 
+use super::environment::EnvironmentTraversalCache;
 use super::python_rule_facts::{
-    call_name, contains_alias, direct_identifier, in_control_branch, make_row, named_children,
-    node_text, parameter_name, parse_python, python_class_node_for_unit,
-    python_definition_decorators, row_range, scope_nodes,
+    SourceLines, call_name, contains_alias, direct_identifier, in_control_branch, make_row,
+    named_children, node_text, parameter_name, python_class_node_for_unit,
+    python_definition_decorators, scope_nodes,
 };
 use super::*;
 use crate::analyzer::semantic::type_flow::ClassIdentity;
@@ -26,6 +27,7 @@ struct InitializerAnalysis {
 
 pub(super) fn expansions(
     analyzer: &dyn IAnalyzer,
+    environment_cache: &mut EnvironmentTraversalCache,
     declaration: &DeclarationValue,
     cancellation: Option<&CancellationToken>,
 ) -> Vec<PipelineExpansion> {
@@ -38,7 +40,7 @@ pub(super) fn expansions(
     }
 
     let file = unit.source();
-    let Some(source) = analyzer.get_source(&CodeUnit::file_scope(file.clone()), false) else {
+    let Some(python_source) = environment_cache.python_source_file(analyzer, file) else {
         return vec![open_fact(
             Incompleteness::Operational(DerivationExecutionCause::Provider),
             file,
@@ -47,12 +49,15 @@ pub(super) fn expansions(
             "source_unavailable",
         )];
     };
-    let Some(tree) = parse_python(&source) else {
+    let source = python_source.text();
+    // The entry builds its line table on the first emitted row, once per file.
+    let lines = || python_source.lines();
+    let Ok(tree) = python_source.tree() else {
         return vec![open_fact(
             Incompleteness::Operational(DerivationExecutionCause::Provider),
             file,
             declaration,
-            Some(&source),
+            Some(lines()),
             "syntax_unavailable",
         )];
     };
@@ -61,16 +66,16 @@ pub(super) fn expansions(
             Incompleteness::Content,
             file,
             declaration,
-            Some(&source),
+            Some(lines()),
             "recovered_python_syntax",
         )];
     }
-    let Some(class_node) = python_class_node_for_unit(analyzer, unit, &tree) else {
+    let Some(class_node) = python_class_node_for_unit(analyzer, unit, tree) else {
         return vec![open_fact(
             Incompleteness::Content,
             file,
             declaration,
-            Some(&source),
+            Some(lines()),
             "class_range_unavailable",
         )];
     };
@@ -80,14 +85,14 @@ pub(super) fn expansions(
         let Some(name_node) = definition.child_by_field_name("name") else {
             continue;
         };
-        let Some(name) = node_text(&source, name_node).map(str::to_owned) else {
+        let Some(name) = node_text(source, name_node).map(str::to_owned) else {
             continue;
         };
-        let setter = is_setter(definition, &source);
+        let setter = is_setter(definition, source);
         let property = brokk_bifrost_python::declarations::python_function_has_decorator(
-            definition, &source, "property",
+            definition, source, "property",
         );
-        let settable = property && has_same_scope_setter(class_node, &source, &name);
+        let settable = property && has_same_scope_setter(class_node, source, &name);
         if setter || settable {
             continue;
         }
@@ -102,7 +107,7 @@ pub(super) fn expansions(
             Incompleteness::Operational(DerivationExecutionCause::Provider),
             file,
             declaration,
-            Some(&source),
+            Some(lines()),
             "hierarchy_provider_unavailable",
         )];
     };
@@ -114,7 +119,7 @@ pub(super) fn expansions(
             Incompleteness::Operational(DerivationExecutionCause::Provider),
             file,
             declaration,
-            Some(&source),
+            Some(lines()),
             "hierarchy_source_anchor_unavailable",
         )];
     };
@@ -124,7 +129,7 @@ pub(super) fn expansions(
                 Incompleteness::Content,
                 file,
                 declaration,
-                Some(&source),
+                Some(lines()),
                 match hierarchy.outcome {
                     PythonHierarchyOutcome::Inconsistent => "inconsistent_hierarchy",
                     PythonHierarchyOutcome::Incomplete => "unknown_base_or_incomplete_hierarchy",
@@ -147,7 +152,7 @@ pub(super) fn expansions(
                     Incompleteness::Content,
                     file,
                     declaration,
-                    Some(&source),
+                    Some(lines()),
                     "external_initializer_surface_unknown",
                 ));
                 continue;
@@ -157,29 +162,30 @@ pub(super) fn expansions(
                     Incompleteness::Operational(DerivationExecutionCause::Cancelled),
                     file,
                     declaration,
-                    Some(&source),
+                    Some(lines()),
                     "cancelled",
                 ));
                 break;
             }
-            let Some(ancestor_source) =
-                analyzer.get_source(&CodeUnit::file_scope(ancestor.source().clone()), false)
+            let Some(ancestor_python_source) =
+                environment_cache.python_source_file(analyzer, ancestor.source())
             else {
                 expansions.push(open_fact(
                     Incompleteness::Operational(DerivationExecutionCause::Provider),
                     file,
                     declaration,
-                    Some(&source),
+                    Some(lines()),
                     "initializer_source_unavailable",
                 ));
                 continue;
             };
-            let Some(ancestor_tree) = parse_python(&ancestor_source) else {
+            let ancestor_source = ancestor_python_source.text();
+            let Ok(ancestor_tree) = ancestor_python_source.tree() else {
                 expansions.push(open_fact(
                     Incompleteness::Operational(DerivationExecutionCause::Provider),
                     file,
                     declaration,
-                    Some(&source),
+                    Some(lines()),
                     "initializer_syntax_unavailable",
                 ));
                 continue;
@@ -189,19 +195,19 @@ pub(super) fn expansions(
                     Incompleteness::Content,
                     file,
                     declaration,
-                    Some(&source),
+                    Some(lines()),
                     "initializer_recovered_syntax",
                 ));
                 continue;
             }
             let Some(ancestor_class) =
-                python_class_node_for_unit(analyzer, ancestor, &ancestor_tree)
+                python_class_node_for_unit(analyzer, ancestor, ancestor_tree)
             else {
                 expansions.push(open_fact(
                     Incompleteness::Content,
                     file,
                     declaration,
-                    Some(&source),
+                    Some(lines()),
                     "ancestor_class_range_unavailable",
                 ));
                 continue;
@@ -213,7 +219,7 @@ pub(super) fn expansions(
                     !ancestor_methods.iter().any(|method| {
                         method
                             .child_by_field_name("name")
-                            .and_then(|name_node| node_text(&ancestor_source, name_node))
+                            .and_then(|name_node| node_text(ancestor_source, name_node))
                             == Some(name.as_str())
                     })
                 })
@@ -226,7 +232,7 @@ pub(super) fn expansions(
                 .filter(|method| {
                     method
                         .child_by_field_name("name")
-                        .and_then(|name_node| node_text(&ancestor_source, name_node))
+                        .and_then(|name_node| node_text(ancestor_source, name_node))
                         == Some("__init__")
                 })
                 .max_by_key(|method| method.start_byte())
@@ -238,19 +244,19 @@ pub(super) fn expansions(
                     Incompleteness::Content,
                     file,
                     declaration,
-                    Some(&source),
+                    Some(lines()),
                     "initializer_definition_unavailable",
                 ));
                 continue;
             }
 
-            let analysis = initializer_writes(initializer_node, &ancestor_source);
+            let analysis = initializer_writes(initializer_node, ancestor_source);
             if let Some(reason) = analysis.open_reason {
                 expansions.push(open_fact(
                     Incompleteness::Content,
                     file,
                     declaration,
-                    Some(&source),
+                    Some(lines()),
                     reason,
                 ));
             }
@@ -265,7 +271,7 @@ pub(super) fn expansions(
                         RELATION,
                         file,
                         method_range.clone(),
-                        row_range(&source, method_range.clone()),
+                        lines().row_range(method_range.clone()),
                         Some(declaration.declaration_id().to_string()),
                         "issue",
                         "proven",
@@ -318,13 +324,13 @@ fn open_fact(
     incompleteness: Incompleteness,
     file: &ProjectFile,
     declaration: &DeclarationValue,
-    source: Option<&str>,
+    lines: Option<SourceLines<'_>>,
     detail: &'static str,
 ) -> PipelineExpansion {
     let anchor = declaration.range.start_byte..declaration.range.end_byte;
-    let range = source.map_or_else(
-        || row_range("", 0..0),
-        |source| row_range(source, anchor.clone()),
+    let range = lines.map_or_else(
+        || SourceLines::EMPTY.row_range(0..0),
+        |lines| lines.row_range(anchor.clone()),
     );
     let fact = make_row(
         incompleteness,

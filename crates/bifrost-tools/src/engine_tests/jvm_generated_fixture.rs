@@ -156,6 +156,7 @@ pub fn glob(
         leading_absolute: false,
         is_extern_crate: false,
         is_macro_use: false,
+        macro_use_scope: Default::default(),
         visibility: RustVisibility::Private,
         cfg_condition: RustCfgCondition::Always,
         owner_module: String::new(),

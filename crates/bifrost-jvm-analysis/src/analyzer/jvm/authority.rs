@@ -40,6 +40,256 @@ type ExternalIndexCell = brokk_bifrost_analysis::analyzer::common::QueryCacheCel
     >,
 >;
 
+use brokk_bifrost_analysis::analyzer::query_content::QueryContentInputs;
+use brokk_bifrost_analysis::analyzer::store::cache_budget::{RetainedHeap, retained_read_key};
+use brokk_bifrost_analysis::analyzer::workspace_authority::{ReplayingMemoEntry, memo_attribution};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
+
+type GapInputsCell = OnceLock<Arc<JvmGapInputs>>;
+type ExternalReceipt = ReplayingMemoEntry<Arc<GapInputsCell>, ReadKey>;
+
+/// The result of one acquisition, including only the winning registered fill's
+/// evidence. An unregistered/request-only index still answers normally.
+pub(crate) struct JvmExternalAcquisition {
+    pub(crate) index: Arc<super::external::JvmExternalDeclarationIndex>,
+    pub(crate) inputs: Option<Arc<dyn QueryContentInputs>>,
+}
+
+/// Owned evidence, never a connection, transaction, analyzer or read guard.
+/// Weak identities do not keep an evicted registration or old slot alive.
+pub(crate) struct JvmGapInputs {
+    registration: Weak<RwLock<Arc<ExternalIndexCell>>>,
+    cell: Weak<ExternalIndexCell>,
+    fill: Weak<ExternalFill>,
+    receipt: Weak<ExternalReceipt>,
+    reads: Arc<[ReadKey]>,
+    selection: Weak<brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots>,
+    language: Language,
+    family: WorkspaceFactFamily,
+    expected_inputs: JvmCarrySample,
+}
+
+impl std::fmt::Debug for JvmGapInputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JvmGapInputs")
+            .field("language", &self.language)
+            .field("family", &self.family)
+            .field("expected_inputs", &self.expected_inputs)
+            .finish_non_exhaustive()
+    }
+}
+
+impl JvmGapInputs {
+    /// Compare registration before any probe, and again after all probes. An
+    /// old strong receipt Arc cannot substitute for the bounded cache entry.
+    pub(crate) fn registered(&self, analyzer: &dyn IAnalyzer, slot: &JvmExternalIndexSlot) -> bool {
+        let Some(registration) = self.registration.upgrade() else {
+            return false;
+        };
+        if !Arc::ptr_eq(&registration, &slot.index) {
+            return false;
+        }
+        let cell = slot.index.read().unwrap();
+        let Some(expected_cell) = self.cell.upgrade() else {
+            return false;
+        };
+        let Some(expected_fill) = self.fill.upgrade() else {
+            return false;
+        };
+        if !Arc::ptr_eq(&cell, &expected_cell)
+            || !cell
+                .get()
+                .is_some_and(|entry| Arc::ptr_eq(entry.value(), &expected_fill))
+        {
+            return false;
+        }
+        let entry = slot
+            .receipt
+            .read(&memo_attribution(analyzer), |cache, capture| {
+                Ok::<_, std::convert::Infallible>(cache.get(&()).unwrap_or_else(|| {
+                    Arc::new(capture.build(|| {
+                        analyzer.record_unattributed_read();
+                        Arc::new(GapInputsCell::new())
+                    }))
+                }))
+            })
+            .expect("external receipt lookup is infallible")
+            .into_entry();
+        self.receipt
+            .upgrade()
+            .is_some_and(|expected| Arc::ptr_eq(&entry, &expected))
+    }
+
+    /// The live checks of [`Self::current_for_owner`] without the archive
+    /// sample: registration, selection, configuration and the store's JVM
+    /// inventory generation. A verification-pass memo hit reuses only the
+    /// byte sample, so it must still observe another provider's publication
+    /// to the shared inventory since the acquisition.
+    pub(crate) fn registration_current_for_owner(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        slot: &JvmExternalIndexSlot,
+        store: &brokk_bifrost_analysis::analyzer::store::AnalyzerStore,
+    ) -> bool {
+        // Registration is checked last: a receipt eviction leaves the fill
+        // and the inventory generation intact, so one concurrent with the
+        // earlier checks must still be observed before the verdict is reused.
+        self.selection
+            .upgrade()
+            .zip(analyzer.request_workspace_snapshots_for_reads())
+            .is_some_and(|(expected, current)| Arc::ptr_eq(&expected, &current))
+            && analyzer.configuration_external_inputs_unchanged()
+            && self.fill.upgrade().is_some_and(|fill| {
+                match store.jvm_external_inventory_generation() {
+                    Ok(generation) => fill.value().inventory_generation == Some(generation),
+                    Err(error) => {
+                        analyzer.record_query_failure(error);
+                        false
+                    }
+                }
+            })
+            && self.registered(analyzer, slot)
+    }
+
+    pub(crate) fn current_for_owner(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        slot: &JvmExternalIndexSlot,
+        config: &brokk_bifrost_core::analyzer::config::JvmAnalyzerConfig,
+        store: &brokk_bifrost_analysis::analyzer::store::AnalyzerStore,
+    ) -> bool {
+        if !self.registered(analyzer, slot) {
+            return false;
+        }
+        let selection_matches = self
+            .selection
+            .upgrade()
+            .zip(analyzer.request_workspace_snapshots_for_reads())
+            .is_some_and(|(expected, current)| Arc::ptr_eq(&expected, &current));
+        if !selection_matches || !analyzer.configuration_external_inputs_unchanged() {
+            return false;
+        }
+        let Some(fill) = self.fill.upgrade() else {
+            return false;
+        };
+        let index = fill.value();
+        let inventory_matches = || match store.jvm_external_inventory_generation() {
+            Ok(generation) => index.inventory_generation == Some(generation),
+            Err(error) => {
+                analyzer.record_query_failure(error);
+                false
+            }
+        };
+        if !inventory_matches() {
+            return false;
+        }
+        let project =
+            brokk_bifrost_analysis::analyzer::workspace::generation_dependency_discovery_project(
+                analyzer,
+            );
+        let ((inputs, reusable), reads) = capture_query_reads(analyzer, || {
+            let (artifacts, sample) = capture_query_reads(analyzer, || {
+                record_external_inputs(analyzer, self.language, self.family, || {
+                    super::external::fresh_dependency_discovery_sample(
+                        analyzer,
+                        config,
+                        project.as_ref(),
+                    )
+                })
+            });
+            let mut carry = CanonicalHasher::new(b"bifrost-jvm-carry-with-stat:v1");
+            carry.field("reads", &carry_sample_digest(&sample.keys()));
+            carry.field("stat", &artifacts.2);
+            super::external::record_index_provider_inputs(analyzer, store, index);
+            record_workspace_authority_read(
+                analyzer,
+                WorkspaceFactFamily::JvmExternalGaps,
+                AuthorityInputs::Fact {
+                    language: Language::None,
+                    subject: FactSubject::Whole,
+                    answer: index.gap_identity(),
+                },
+            );
+            (carry.finish(), artifacts.1 && sample.is_bounded())
+        });
+        reusable
+            && reads.is_bounded()
+            && inputs == self.expected_inputs
+            && brokk_bifrost_analysis::analyzer::read_ledger::read_set_digest(&reads.keys())
+                == brokk_bifrost_analysis::analyzer::read_ledger::read_set_digest(&self.reads)
+            && selection_matches
+            && inventory_matches()
+            && self.registered(analyzer, slot)
+    }
+}
+
+impl QueryContentInputs for JvmGapInputs {
+    fn current(&self, analyzer: &dyn IAnalyzer) -> bool {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        // Each callback supplies its own language's slot/config/store. In a
+        // mixed JVM workspace, Java's convenience config is not Kotlin's owner.
+        match self.language {
+            Language::Java => resolve_analyzer::<crate::analyzer::java::JavaAnalyzer>(analyzer)
+                .is_some_and(|owner| owner.jvm_gap_inputs_current(self)),
+            Language::Kotlin => {
+                resolve_analyzer::<crate::analyzer::kotlin::KotlinAnalyzer>(analyzer)
+                    .is_some_and(|owner| owner.jvm_gap_inputs_current(self))
+            }
+            Language::Scala => resolve_analyzer::<crate::analyzer::scala::ScalaAnalyzer>(analyzer)
+                .is_some_and(|owner| owner.jvm_gap_inputs_current(self)),
+            _ => unreachable!("a JVM witness always names a JVM language"),
+        }
+    }
+
+    fn registration_current(&self, analyzer: &dyn IAnalyzer) -> bool {
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        match self.language {
+            Language::Java => resolve_analyzer::<crate::analyzer::java::JavaAnalyzer>(analyzer)
+                .is_some_and(|owner| owner.jvm_gap_inputs_registered(self)),
+            Language::Kotlin => {
+                resolve_analyzer::<crate::analyzer::kotlin::KotlinAnalyzer>(analyzer)
+                    .is_some_and(|owner| owner.jvm_gap_inputs_registered(self))
+            }
+            Language::Scala => resolve_analyzer::<crate::analyzer::scala::ScalaAnalyzer>(analyzer)
+                .is_some_and(|owner| owner.jvm_gap_inputs_registered(self)),
+            _ => unreachable!("a JVM witness always names a JVM language"),
+        }
+    }
+
+    fn retained_heap(&self, heap: &mut RetainedHeap) {
+        heap.arc(&self.reads, |keys, heap| {
+            for key in keys {
+                retained_read_key(heap, key);
+            }
+        });
+        heap.weak_allocation(
+            self.receipt.as_ptr() as usize,
+            std::mem::size_of::<ExternalReceipt>() + 2 * std::mem::size_of::<usize>(),
+        );
+        // Weak references retain only their allocation's inline storage; they
+        // cannot keep its heap payload alive. Census them as weak records so a later
+        // visit of the live Arc still expands its children.
+        heap.weak_allocation(
+            self.registration.as_ptr() as usize,
+            std::mem::size_of::<RwLock<Arc<ExternalIndexCell>>>()
+                + 2 * std::mem::size_of::<usize>(),
+        );
+        heap.weak_allocation(
+            self.cell.as_ptr() as usize,
+            std::mem::size_of::<ExternalIndexCell>() + 2 * std::mem::size_of::<usize>(),
+        );
+        heap.weak_allocation(
+            self.fill.as_ptr() as usize,
+            std::mem::size_of::<ExternalFill>() + 2 * std::mem::size_of::<usize>(),
+        );
+        heap.weak_allocation(
+            self.selection.as_ptr() as usize,
+            std::mem::size_of::<brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots>()
+                + 2 * std::mem::size_of::<usize>(),
+        );
+    }
+}
+
 /// One JVM analyzer's external declaration index together with the bounded
 /// receipt of the inputs its build read. Java, Kotlin and Scala each hold one.
 ///
@@ -62,7 +312,7 @@ type ExternalIndexCell = brokk_bifrost_analysis::analyzer::common::QueryCacheCel
 #[derive(Clone)]
 pub(crate) struct JvmExternalIndexSlot {
     index: std::sync::Arc<std::sync::RwLock<std::sync::Arc<ExternalIndexCell>>>,
-    receipt: super::hierarchy::RawDerivedMemo<(), ()>,
+    receipt: super::hierarchy::RawDerivedMemo<(), GapInputsCell>,
     carry: ExternalCarry,
 }
 
@@ -144,7 +394,7 @@ impl JvmExternalIndexSlot {
                     Ok::<_, std::convert::Infallible>(cache.get(&()).unwrap_or_else(|| {
                         std::sync::Arc::new(capture.build(|| {
                             analyzer.record_unattributed_read();
-                            std::sync::Arc::new(())
+                            std::sync::Arc::new(GapInputsCell::new())
                         }))
                     }))
                 },
@@ -179,6 +429,7 @@ impl JvmExternalIndexSlot {
     /// The index, built by `build` on first use unless the predecessor's index
     /// still holds. The fill records the external inputs under `authority` into
     /// the receipt it inserts.
+    #[cfg(test)]
     pub(crate) fn get_or_build(
         &self,
         analyzer: &dyn IAnalyzer,
@@ -196,12 +447,45 @@ impl JvmExternalIndexSlot {
         record_carried: impl FnOnce(&super::external::JvmExternalDeclarationIndex),
         build: impl FnOnce() -> std::sync::Arc<super::external::JvmExternalDeclarationIndex>,
     ) -> std::sync::Arc<super::external::JvmExternalDeclarationIndex> {
+        self.get_or_build_with_inputs(
+            analyzer,
+            authority,
+            sample_artifacts,
+            verify_artifacts,
+            record_carried,
+            build,
+        )
+        .index
+    }
+
+    pub(crate) fn get_or_build_with_inputs(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        authority: (Language, WorkspaceFactFamily),
+        sample_artifacts: impl Fn() -> (
+            brokk_bifrost_analysis::analyzer::semantic::StableDigest,
+            bool,
+            [u8; 32],
+        ),
+        verify_artifacts: impl FnOnce() -> (
+            brokk_bifrost_analysis::analyzer::semantic::StableDigest,
+            bool,
+            [u8; 32],
+        ),
+        record_carried: impl FnOnce(&super::external::JvmExternalDeclarationIndex),
+        build: impl FnOnce() -> std::sync::Arc<super::external::JvmExternalDeclarationIndex>,
+    ) -> JvmExternalAcquisition {
+        // Bind selection before this acquisition consumes any inputs.
+        // Artifact inputs do not depend on the separately consumed model surface.
+        let selection = analyzer.request_workspace_snapshots_for_reads();
         // Keep replacement behind this read guard until the winning receipt
         // has been installed, so an older fill cannot overwrite a newer receipt.
         let cell = self.index.read().unwrap();
         let index = &**cell;
         let mut result = None;
-        self.receipt
+        let mut winning_fill = None;
+        let mut registered = false;
+        let receipt = self.receipt
             .read(
                 &brokk_bifrost_analysis::analyzer::workspace_authority::memo_attribution(analyzer),
                 |cache, capture| {
@@ -261,7 +545,9 @@ impl JvmExternalIndexSlot {
                                         },
                                     );
                                     value = Some(fill);
-                                    (std::sync::Arc::new(()), 0)
+                                    (std::sync::Arc::new(GapInputsCell::new()),
+                                        std::mem::size_of::<GapInputsCell>() + std::mem::size_of::<JvmGapInputs>()
+                                            + 4 * std::mem::size_of::<usize>())
                                 }));
                                 let value = value.expect("builder produced an index");
                                 built = Some((std::sync::Arc::clone(&value), receipt));
@@ -283,23 +569,53 @@ impl JvmExternalIndexSlot {
                         cache.insert((), std::sync::Arc::clone(receipt));
                     }
                     result = Some(std::sync::Arc::clone(value.value()));
+                    winning_fill = Some(Arc::clone(&value));
                     let receipt = if retained {
                         cache.get(&())
                     } else {
                         built.map(|(_, receipt)| receipt)
                     };
+                    registered = retained && receipt.is_some();
                     Ok::<_, std::convert::Infallible>(receipt.unwrap_or_else(|| {
                         std::sync::Arc::new(capture.build(|| {
                             // A winning index whose bounded receipt was evicted
                             // cannot be certified from freshly sampled inputs.
                             analyzer.record_unattributed_read();
-                            std::sync::Arc::new(())
+                            std::sync::Arc::new(GapInputsCell::new())
                         }))
                     }))
                 },
             )
-            .expect("external index initialization is infallible");
-        result.expect("external lookup produced an owned index")
+            .expect("external index initialization is infallible").into_entry();
+        let index = result.expect("external lookup produced an owned index");
+        #[cfg(test)]
+        tests::observe_acquisition_selection();
+        let inputs = if registered && receipt.captured_reads().channels.is_bounded() {
+            selection.map(|selection| {
+                let fill = winning_fill
+                    .as_ref()
+                    .expect("winning acquisition has a fill");
+                // The receipt owns one witness for its acquisition. Repeated
+                // lookups share it, and its back-reference is weak (no cycle).
+                Arc::clone(receipt.value().get_or_init(|| {
+                    Arc::new(JvmGapInputs {
+                        registration: Arc::downgrade(&self.index),
+                        cell: Arc::downgrade(&cell),
+                        fill: Arc::downgrade(fill),
+                        receipt: Arc::downgrade(&receipt),
+                        reads: Arc::clone(&receipt.captured_reads().keys),
+                        selection: Arc::downgrade(&selection),
+                        language: authority.0,
+                        family: authority.1,
+                        expected_inputs: *fill.inputs(),
+                    })
+                }))
+            })
+        } else {
+            None
+        };
+        let inputs = inputs.map(|inputs| inputs as Arc<dyn QueryContentInputs>);
+        JvmExternalAcquisition { index, inputs }
     }
 }
 
@@ -389,6 +705,11 @@ fn carry_sample_digest(keys: &[ReadKey]) -> JvmCarrySample {
     hash.finish()
 }
 
+#[cfg(test)]
+thread_local! {
+    static EXTERNAL_INPUT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Name every tree input that a JVM external index build reads: the visible
 /// dependency inputs as one fact, the content of each visible manifest, and the
 /// absence of each conventional manifest path. A manifest that appears,
@@ -408,6 +729,8 @@ fn record_external_inputs(
     bool,
     [u8; 32],
 ) {
+    #[cfg(test)]
+    EXTERNAL_INPUT_PROBES.set(EXTERNAL_INPUT_PROBES.get() + 1);
     let visible = match visible_dependency_inputs(analyzer) {
         Ok(visible) => visible,
         Err(error) => {
@@ -505,12 +828,1099 @@ fn record_external_inputs(
 
 #[cfg(test)]
 mod tests {
+    thread_local! {
+        static ACQUISITION_SELECTION_OBSERVER: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn observe_acquisition_selection() {
+        let observer = ACQUISITION_SELECTION_OBSERVER.with(|slot| slot.borrow_mut().take());
+        if let Some(observer) = observer {
+            observer();
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12820: JVM acquisition sampled mutable workspace selection twice across one request"
+    )]
+    fn acquisition_keeps_request_selection_across_publication() {
+        use crate::analyzer::java::JavaAnalyzer;
+        use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("App.java", "class App {}")
+            .file("pom.xml", "<project/>")
+            .build();
+        let mut config = AnalyzerConfig::default();
+        config.jvm.standard_library_discovery.discover_java_home = false;
+        let workspace = project.workspace_analyzer(config);
+        let java = resolve_analyzer::<JavaAnalyzer>(workspace.analyzer()).unwrap();
+        let _scope = AnalyzerQueryScope::new(workspace.analyzer());
+        let pinned = java.inner().request_workspace_snapshots().unwrap();
+        struct ClearObserver;
+        impl Drop for ClearObserver {
+            fn drop(&mut self) {
+                ACQUISITION_SELECTION_OBSERVER.with(|slot| {
+                    slot.borrow_mut().take();
+                });
+            }
+        }
+        let _clear_observer = ClearObserver;
+        let published = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let publication = Arc::clone(&java.inner().relational_workspace_snapshots);
+        let observer_published = Arc::clone(&published);
+        ACQUISITION_SELECTION_OBSERVER.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                // Start the publication from the hook itself on a second thread
+                // so a skipped hook fails promptly instead of hanging a barrier.
+                std::thread::spawn(move || {
+                    publication.store(Arc::default());
+                })
+                .join()
+                .expect("publisher thread panicked");
+                observer_published.store(true, std::sync::atomic::Ordering::Release);
+            }));
+        });
+        let acquired = java.external_declaration_acquisition();
+        assert!(
+            published.load(std::sync::atomic::Ordering::Acquire),
+            "expected ACQUISITION_SELECTION_OBSERVER hook to run during acquisition"
+        );
+        assert!(
+            acquired.inputs.is_some(),
+            "one request must keep its owned acquisition after publication"
+        );
+        assert!(java.external_declaration_acquisition().inputs.is_some());
+        assert!(Arc::ptr_eq(
+            &pinned,
+            &java.inner().request_workspace_snapshots().unwrap()
+        ));
+        assert!(java.inner().selected_workspace_snapshots().is_empty());
+    }
+
     use super::*;
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_analysis::analyzer::{
         AnalyzerConfig, ChangedFacts, LookupMemo, LookupReplayLimits, NoSummaryAnswers, ReadKey,
         ReadVerdict, capture_query_reads,
     };
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#10470: a completion witness must retain the real winning input receipt across separate requests without adding model reads"
+    )]
+    fn winning_acquisition_receipt_matches_fresh_consumption_across_closed_requests() {
+        use crate::analyzer::java::JavaAnalyzer;
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, current_outer_request};
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("App.java", "class App {}")
+            .file("pom.xml", "<project/>")
+            .build();
+        let mut config = AnalyzerConfig::default();
+        config.jvm.standard_library_discovery.discover_java_home = false;
+        let workspace = project.workspace_analyzer(config);
+        let java = resolve_analyzer::<JavaAnalyzer>(workspace.analyzer()).unwrap();
+        assert!(
+            !java.external_index.is_built(),
+            "fixture must exercise an actual fresh fill"
+        );
+        let ((fresh, first_request), fresh_reads) =
+            capture_query_reads(workspace.analyzer(), || {
+                let request = current_outer_request().expect("fresh producer request");
+                (java.external_declaration_acquisition(), request)
+            });
+        assert!(
+            first_request.is_closed(),
+            "fresh producer request must be over"
+        );
+        let witness = fresh.inputs.expect("fresh winning acquisition witness");
+        let actual = java
+            .external_index
+            .receipt
+            .read(&memo_attribution(java), |cache, _| {
+                Ok::<_, std::convert::Infallible>(
+                    cache.get(&()).expect("actual registered winning receipt"),
+                )
+            })
+            .unwrap()
+            .into_entry();
+        let input = actual.captured_reads();
+        let mut expected_keys = input.keys.to_vec();
+        expected_keys.sort();
+        let expected_channels = input.channels;
+        assert_eq!(
+            fresh_reads.keys(),
+            expected_keys,
+            "fresh winning build-input receipt differs from consumed reads; fresh={:?}, input={:?}",
+            fresh_reads.keys(),
+            expected_keys
+        );
+        assert_eq!(fresh_reads.channels(), expected_channels);
+        let model_keys = |keys: &[ReadKey]| {
+            keys.iter()
+                .filter(|key| matches!(key, ReadKey::Models(_)))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let expected_models = model_keys(&expected_keys);
+        assert_eq!(model_keys(&fresh_reads.keys()), expected_models);
+        assert!(
+            expected_models.is_empty(),
+            "an artifact-index acquisition alone must not consume the model overlay: {expected_models:?}"
+        );
+        let mut previous_request = first_request;
+        for _ in 0..2 {
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(workspace.analyzer());
+            let request = current_outer_request().expect("new consuming request");
+            assert!(!Arc::ptr_eq(&previous_request, &request));
+            assert!(previous_request.is_closed());
+            assert!(!request.is_closed());
+            let (consumed, reads) = capture_query_reads(workspace.analyzer(), || {
+                java.external_declaration_acquisition()
+            });
+            assert!(Arc::ptr_eq(&fresh.index, &consumed.index));
+            assert!(Arc::ptr_eq(
+                &witness,
+                consumed.inputs.as_ref().expect("same live registration")
+            ));
+            assert_eq!(
+                reads.keys(),
+                expected_keys,
+                "consumed full input set changed between requests: {:?}",
+                reads.keys()
+            );
+            assert_eq!(reads.channels(), expected_channels);
+            assert_eq!(model_keys(&reads.keys()), expected_models);
+            assert!(
+                witness.current(workspace.analyzer()),
+                "held witness must validate in the new current binding"
+            );
+            assert!(scope.read_completion().is_ok());
+            assert!(scope.store_error().is_none());
+            // The witness/receipt own data; no request, borrow or read guard
+            // has to remain open for the next consumer.
+            drop(scope);
+            assert!(request.is_closed());
+            previous_request = request;
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#10470: a retained JVM completion witness must not outlive its bounded receipt or original fill"
+    )]
+    fn registered_gap_witness_refuses_eviction_and_cell_replacement_without_probing() {
+        use crate::analyzer::java::JavaAnalyzer;
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        let project = InlineTestProject::new()
+            .file("App.java", "class App {}")
+            .file("Other.kt", "class Other")
+            .file("Third.scala", "class Third")
+            .file("pom.xml", "<project/>")
+            .build();
+        let mut config = AnalyzerConfig::default();
+        config.jvm.standard_library_discovery.discover_java_home = false;
+        let workspace = project.workspace_analyzer(config);
+        let java = resolve_analyzer::<JavaAnalyzer>(workspace.analyzer()).unwrap();
+        let _scope =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
+        let acquire = || {
+            super::super::external::acquire_external_declaration_index(
+                java,
+                &java.external_index,
+                (
+                    Language::Java,
+                    WorkspaceFactFamily::JavaExternalDeclarations,
+                ),
+                crate::analyzer::java::jvm_analyzer_config(java).unwrap(),
+                java.inner().analyzer_store(),
+            )
+        };
+        let first = acquire();
+        let witness = first
+            .inputs
+            .expect("real bounded acquisition has a witness");
+        let repeated = acquire();
+        assert!(
+            Arc::ptr_eq(&witness, repeated.inputs.as_ref().unwrap()),
+            "repeated reads must share the acquisition witness"
+        );
+        assert!(witness.current(workspace.analyzer()));
+        let actual_receipt = java
+            .external_index
+            .receipt
+            .read(&memo_attribution(java), |cache, _| {
+                Ok::<_, std::convert::Infallible>(cache.get(&()).expect("registered receipt"))
+            })
+            .unwrap()
+            .into_entry();
+        let owned = actual_receipt.value().get().unwrap();
+        let wrong_language = JvmGapInputs {
+            registration: owned.registration.clone(),
+            cell: owned.cell.clone(),
+            fill: owned.fill.clone(),
+            receipt: owned.receipt.clone(),
+            reads: Arc::clone(&owned.reads),
+            selection: owned.selection.clone(),
+            language: Language::Kotlin,
+            family: owned.family,
+            expected_inputs: owned.expected_inputs,
+        };
+        assert!(
+            !wrong_language.current(workspace.analyzer()),
+            "a Java fill is not Kotlin's authority"
+        );
+        let kotlin =
+            resolve_analyzer::<crate::analyzer::kotlin::KotlinAnalyzer>(workspace.analyzer())
+                .unwrap();
+        let scala = resolve_analyzer::<crate::analyzer::scala::ScalaAnalyzer>(workspace.analyzer())
+            .unwrap();
+        for witness in [
+            kotlin.external_declaration_acquisition().inputs.unwrap(),
+            scala.external_declaration_acquisition().inputs.unwrap(),
+        ] {
+            assert!(
+                witness.current(workspace.analyzer()),
+                "the same language owner must validate in a mixed JVM workspace"
+            );
+        }
+        let probes = EXTERNAL_INPUT_PROBES.get();
+        java.external_index.receipt.retire_with(|cache| {
+            cache.invalidate_all();
+            cache.run_pending_tasks();
+        });
+        for _ in 0..2 {
+            assert!(!witness.current(workspace.analyzer()));
+            assert_eq!(
+                EXTERNAL_INPUT_PROBES.get(),
+                probes,
+                "eviction must refuse before sampling even while old receipt and witness Arcs live"
+            );
+        }
+        assert!(
+            java.external_index.is_built(),
+            "eviction leaves the original index alive"
+        );
+        assert!(
+            acquire().inputs.is_none(),
+            "a missing receipt is never reconstructed"
+        );
+        assert_eq!(EXTERNAL_INPUT_PROBES.get(), probes);
+        // Restore the actual old receipt, then replace only its cell. Holding
+        // the old fill and receipt still cannot certify the new registration.
+        java.external_index
+            .receipt
+            .read(&memo_attribution(java), |cache, _| {
+                cache.insert((), Arc::clone(&actual_receipt));
+                Ok::<_, std::convert::Infallible>(Arc::clone(&actual_receipt))
+            })
+            .unwrap();
+        *java.external_index.index.write().unwrap() = Arc::new(ExternalIndexCell::new());
+        assert!(!witness.current(workspace.analyzer()));
+        assert_eq!(EXTERNAL_INPUT_PROBES.get(), probes);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#10470: a witness census must not hide the heap of a live pointee visited after it"
+    )]
+    fn witness_weak_census_keeps_live_pointee_children_in_both_visit_orders() {
+        use crate::analyzer::java::JavaAnalyzer;
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        const CHILD_BYTES: usize = 1 << 20;
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("App.java", "class App {}")
+            .file("pom.xml", "<project/>")
+            .build();
+        let mut config = AnalyzerConfig::default();
+        config.jvm.standard_library_discovery.discover_java_home = false;
+        let workspace = project.workspace_analyzer(config);
+        let java = resolve_analyzer::<JavaAnalyzer>(workspace.analyzer()).unwrap();
+        let _scope =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
+        let acquired = super::super::external::acquire_external_declaration_index(
+            java,
+            &java.external_index,
+            (
+                Language::Java,
+                WorkspaceFactFamily::JavaExternalDeclarations,
+            ),
+            crate::analyzer::java::jvm_analyzer_config(java).unwrap(),
+            java.inner().analyzer_store(),
+        );
+        acquired.inputs.expect("registered witness");
+        let receipt = java
+            .external_index
+            .receipt
+            .read(&memo_attribution(java), |cache, _| {
+                Ok::<_, std::convert::Infallible>(cache.get(&()).expect("registered receipt"))
+            })
+            .unwrap()
+            .into_entry();
+        let witness = receipt.value().get().unwrap();
+        // Each pointee is also owned live elsewhere with heap of its own.
+        let fill = witness.fill.upgrade().unwrap();
+        let cell = witness.cell.upgrade().unwrap();
+        let selection = witness.selection.upgrade().unwrap();
+        let live_children = |heap: &mut RetainedHeap| {
+            heap.arc(&fill, |_, heap| heap.add(CHILD_BYTES));
+            heap.arc(&cell, |_, heap| heap.add(CHILD_BYTES));
+            heap.arc(&selection, |_, heap| heap.add(CHILD_BYTES));
+        };
+        let mut witness_only = RetainedHeap::default();
+        witness.retained_heap(&mut witness_only);
+        let mut witness_first = RetainedHeap::default();
+        witness.retained_heap(&mut witness_first);
+        live_children(&mut witness_first);
+        let mut live_first = RetainedHeap::default();
+        live_children(&mut live_first);
+        witness.retained_heap(&mut live_first);
+        assert_eq!(
+            witness_first.bytes(),
+            live_first.bytes(),
+            "visit order must not change the complete charge"
+        );
+        assert!(
+            witness_first.bytes() >= witness_only.bytes() + 3 * CHILD_BYTES,
+            "a live pointee visited after the witness must still charge its children"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#10470: JVM gap currentness must probe the recorded dependency and negative-manifest inputs"
+    )]
+    fn registered_gap_witness_refuses_dependency_and_negative_probe_changes() {
+        use crate::analyzer::java::JavaAnalyzer;
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        for (path, after) in [
+            ("pom.xml", "<project><!-- changed --></project>"),
+            ("gradle.lockfile", "# new lockfile"),
+        ] {
+            let project = InlineTestProject::with_language(Language::Java)
+                .file("App.java", "class App {}")
+                .file("pom.xml", "<project/>")
+                .build();
+            let mut config = AnalyzerConfig::default();
+            config.jvm.standard_library_discovery.discover_java_home = false;
+            let workspace = project.workspace_analyzer(config);
+            let java = resolve_analyzer::<JavaAnalyzer>(workspace.analyzer()).unwrap();
+            let _scope =
+                brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(workspace.analyzer());
+            let acquired = super::super::external::acquire_external_declaration_index(
+                java,
+                &java.external_index,
+                (
+                    Language::Java,
+                    WorkspaceFactFamily::JavaExternalDeclarations,
+                ),
+                crate::analyzer::java::jvm_analyzer_config(java).unwrap(),
+                java.inner().analyzer_store(),
+            );
+            let witness = acquired.inputs.expect("registered witness");
+            assert!(witness.current(workspace.analyzer()));
+            project.file(path).write(after).unwrap();
+            assert!(!witness.current(workspace.analyzer()), "changed {path}");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12820: JVM NotSelected model read used the library-none digest under a bound host, so the owned gap never validated"
+    )]
+    fn not_selected_gap_receipt_verifies_under_bound_host() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            HostActivationContext, VerifiedFirstPartyReleaseInventory,
+        };
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationService;
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, QueryScope};
+
+        let project = InlineTestProject::with_language(Language::Java)
+            .file(
+                "App.java",
+                "import support.*; import enclosing.*; class App { void first() { Helper.help(); } }",
+            )
+            .file(
+                "support/Helper.java",
+                "package support; public class Helper { public static void help() {} }",
+            )
+            .file(
+                "pom.xml",
+                "<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId><artifactId>gaps</artifactId><version>1</version><dependencies><dependency><groupId>org.example</groupId><artifactId>staged</artifactId><version>1.0</version></dependency></dependencies></project>",
+            )
+            .build();
+        let mut config = AnalyzerConfig::default();
+        config.jvm.standard_library_discovery.discover_java_home = false;
+        config.jvm.external_dependencies.repository_roots =
+            vec![project.root().join("empty-repository")];
+        let workspace = project.workspace_analyzer(config);
+        let analyzer = workspace.analyzer();
+        let host = HostActivationContext::from_inventory(
+            VerifiedFirstPartyReleaseInventory::compiled_default().unwrap(),
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        assert_ne!(
+            host.no_model_digest(),
+            HostActivationContext::library_none().no_model_digest()
+        );
+        workspace
+            .bind_host_activation_context(Arc::clone(&host))
+            .unwrap();
+        let declarations = analyzer.get_declarations(&project.file("App.java"));
+        let caller = declarations
+            .iter()
+            .find(|unit| unit.fq_name() == "App.first")
+            .unwrap();
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
+        let (answer, receipt) = QueryReadReceipt::capture(analyzer, || {
+            CallRelationService::outgoing_bounded(
+                analyzer,
+                scope.token(),
+                caller,
+                LookupReplayLimits::default().call_relations,
+                None,
+            )
+        });
+        assert!(!answer.sites.is_empty(), "workspace target must resolve");
+        assert!(scope.read_completion().is_err(), "missing dependency gap");
+        drop(scope);
+        assert!(
+            LookupMemo::new().receipt_inputs_current_for_test(analyzer, &receipt),
+            "the owned JVM gap and its canonical model read must verify under the bound host"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12820: a per-pass memo hit reused a JVM gap verdict after its registration was replaced"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12820: a per-pass Callees answer-memo hit skipped the live JVM registration recheck"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12820: result-only outgoing calls captured and hashed discarded ledger answers"
+    )]
+    fn registered_gap_memo_hit_refuses_replaced_registration() {
+        use crate::analyzer::java::JavaAnalyzer;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationService;
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, QueryScope};
+
+        let mut verdicts = Vec::new();
+        for evict_receipt in [false, true] {
+            let project = InlineTestProject::with_language(Language::Java)
+                .file(
+                    "App.java",
+                    "import support.*; import enclosing.*; class App { void first() { Helper.help(); } void second() { Helper.help(); } }",
+                )
+                .file(
+                    "support/Helper.java",
+                    "package support; public class Helper { public static void help() {} }",
+                )
+                .file(
+                    "pom.xml",
+                    "<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId><artifactId>gaps</artifactId><version>1</version><dependencies><dependency><groupId>org.example</groupId><artifactId>staged</artifactId><version>1.0</version></dependency></dependencies></project>",
+                )
+                .build();
+            let mut config = AnalyzerConfig::default();
+            config.jvm.standard_library_discovery.discover_java_home = false;
+            config.jvm.external_dependencies.repository_roots =
+                vec![project.root().join("empty-repository")];
+            let workspace = project.workspace_analyzer(config);
+            let analyzer = workspace.analyzer();
+            let java = resolve_analyzer::<JavaAnalyzer>(analyzer).unwrap();
+            let declarations = analyzer.get_declarations(&project.file("App.java"));
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
+            let receipts = ["App.first", "App.second"].map(|name| {
+                let caller = declarations
+                    .iter()
+                    .find(|unit| unit.fq_name() == name)
+                    .unwrap();
+                let plain = CallRelationService::outgoing_bounded(
+                    analyzer,
+                    scope.token(),
+                    caller,
+                    LookupReplayLimits::default().call_relations,
+                    None,
+                );
+                let (answer, receipt) = QueryReadReceipt::capture(analyzer, || {
+                    CallRelationService::outgoing_bounded(
+                        analyzer,
+                        scope.token(),
+                        caller,
+                        LookupReplayLimits::default().call_relations,
+                        None,
+                    )
+                });
+                assert_eq!(
+                    brokk_bifrost_analysis::analyzer::usages::call_relations::call_relation_answer_digest(&plain),
+                    brokk_bifrost_analysis::analyzer::usages::call_relations::call_relation_answer_digest(&answer),
+                    "result-only and ledger consumers must receive identical call answers",
+                );
+                assert!(!answer.sites.is_empty(), "workspace target must resolve");
+                receipt
+            });
+            assert!(scope.read_completion().is_err(), "missing dependency gap");
+            drop(scope);
+            let _inspection_scope = AnalyzerQueryScope::new(analyzer);
+            let acquired = java.external_declaration_acquisition();
+            let witness = acquired.inputs.expect("registered acquisition");
+            let receipt = java
+                .external_index
+                .receipt
+                .read(&memo_attribution(java), |cache, _| {
+                    Ok::<_, std::convert::Infallible>(cache.get(&()).unwrap())
+                })
+                .unwrap()
+                .into_entry();
+            let mut memo = LookupMemo::new();
+            let before = EXTERNAL_INPUT_PROBES.get();
+            assert!(memo.receipt_inputs_current_for_test(analyzer, &receipts[0]));
+            let probes = EXTERNAL_INPUT_PROBES.get();
+            assert!(
+                probes > before,
+                "first coverage must verify acquisition inputs"
+            );
+            let question = brokk_bifrost_analysis::analyzer::LookupQuestion::declaration(
+                declarations
+                    .iter()
+                    .find(|unit| unit.fq_name() == "App.first")
+                    .unwrap(),
+            );
+            let mut outgoing_memo = LookupMemo::new();
+            let answer = outgoing_memo.outgoing_answer_for_test(
+                &workspace,
+                &question,
+                LookupReplayLimits::default(),
+            );
+            assert!(
+                matches!(
+                    answer,
+                    brokk_bifrost_analysis::analyzer::read_verification::LookupReplayAnswer::Answer(
+                        Some(_)
+                    )
+                ),
+                "owned outgoing answer must be admitted: {answer:?}"
+            );
+            let outgoing_probes = EXTERNAL_INPUT_PROBES.get();
+            assert_eq!(
+                outgoing_memo.outgoing_answer_for_test(
+                    &workspace,
+                    &question,
+                    LookupReplayLimits::default(),
+                ),
+                answer
+            );
+            assert_eq!(
+                EXTERNAL_INPUT_PROBES.get(),
+                outgoing_probes,
+                "answer hit must not rehash archives"
+            );
+            // The second caller's recorded coverage owns the original shared
+            // acquisition, even after its registration ceases to back it.
+            if evict_receipt {
+                java.external_index.receipt.retire_with(|cache| {
+                    cache.invalidate_all();
+                    cache.run_pending_tasks();
+                });
+            } else {
+                *java.external_index.index.write().unwrap() = Arc::new(ExternalIndexCell::new());
+            }
+            assert_eq!(
+                outgoing_memo.outgoing_answer_for_test(&workspace, &question, LookupReplayLimits::default()),
+                brokk_bifrost_analysis::analyzer::read_verification::LookupReplayAnswer::Unavailable,
+                "a second unit asking the same Callees question must recheck live registration",
+            );
+            assert_eq!(
+                EXTERNAL_INPUT_PROBES.get(),
+                outgoing_probes,
+                "refusal must not rehash archives"
+            );
+            let probes = outgoing_probes;
+            assert!(!witness.registration_current(analyzer));
+            verdicts.push((
+                evict_receipt,
+                memo.receipt_inputs_current_for_test(analyzer, &receipts[1]),
+            ));
+            assert_eq!(
+                EXTERNAL_INPUT_PROBES.get(),
+                probes,
+                "memo hit must not rehash inputs"
+            );
+            // Keep the old receipt alive through refusal: only its registered
+            // bounded cache entry can authorize reuse, never a held Arc.
+            drop(receipt);
+        }
+        assert_eq!(
+            verdicts,
+            [(false, false), (true, false)],
+            "both cell replacement and receipt-only eviction must refuse memo reuse",
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12820: a failed Callees memo recheck left the stale witness cached forever, blocking re-caching after registration replacement"
+    )]
+    fn stale_outgoing_coverage_invalidates_on_failed_recheck_and_recaches_new_acquisition() {
+        use crate::analyzer::java::JavaAnalyzer;
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::read_verification::LookupReplayAnswer;
+
+        let project = InlineTestProject::with_language(Language::Java)
+            .file(
+                "App.java",
+                "import support.*; import enclosing.*; class App { void first() { Helper.help(); } }",
+            )
+            .file(
+                "support/Helper.java",
+                "package support; public class Helper { public static void help() {} }",
+            )
+            .file(
+                "pom.xml",
+                "<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId><artifactId>gaps</artifactId><version>1</version><dependencies><dependency><groupId>org.example</groupId><artifactId>staged</artifactId><version>1.0</version></dependency></dependencies></project>",
+            )
+            .build();
+        let mut config = AnalyzerConfig::default();
+        config.jvm.standard_library_discovery.discover_java_home = false;
+        config.jvm.external_dependencies.repository_roots =
+            vec![project.root().join("empty-repository")];
+        let workspace = project.workspace_analyzer(config);
+        let analyzer = workspace.analyzer();
+        let java = resolve_analyzer::<JavaAnalyzer>(analyzer).unwrap();
+        let declarations = analyzer.get_declarations(&project.file("App.java"));
+        let caller = declarations
+            .iter()
+            .find(|unit| unit.fq_name() == "App.first")
+            .unwrap();
+        let question = brokk_bifrost_analysis::analyzer::LookupQuestion::declaration(caller);
+        let limits = LookupReplayLimits::default();
+
+        let mut outgoing_memo = LookupMemo::new();
+        let first = outgoing_memo.outgoing_answer_for_test(&workspace, &question, limits);
+        assert!(
+            matches!(first, LookupReplayAnswer::Answer(Some(_))),
+            "initial outgoing lookup must be admitted: {first:?}"
+        );
+        assert_eq!(outgoing_memo.lookups_replayed(), 1);
+        let probes_after_first = EXTERNAL_INPUT_PROBES.get();
+        assert_eq!(
+            outgoing_memo.outgoing_answer_for_test(&workspace, &question, limits),
+            first
+        );
+        assert_eq!(outgoing_memo.lookups_replayed(), 1);
+        assert_eq!(EXTERNAL_INPUT_PROBES.get(), probes_after_first);
+
+        // Replace the JVM external index registration so the cached witness can
+        // never validate again.
+        *java.external_index.index.write().unwrap() = Arc::new(ExternalIndexCell::new());
+
+        // The stale-hit recheck refuses without rehashing archives and evicts
+        // the stale coverage entry from the memo region.
+        assert_eq!(
+            outgoing_memo.outgoing_answer_for_test(&workspace, &question, limits),
+            LookupReplayAnswer::Unavailable,
+            "failed recheck must refuse the stale witness"
+        );
+        assert_eq!(outgoing_memo.lookups_replayed(), 1);
+        assert_eq!(EXTERNAL_INPUT_PROBES.get(), probes_after_first);
+
+        // The next lookup in the same pass misses the evicted entry, recomputes
+        // against the fresh registration, and caches the new acquisition.
+        let recomputed = outgoing_memo.outgoing_answer_for_test(&workspace, &question, limits);
+        assert_eq!(
+            recomputed, first,
+            "recomputed lookup after eviction must admit the fresh acquisition"
+        );
+        assert_eq!(
+            outgoing_memo.lookups_replayed(),
+            2,
+            "first lookup after invalidation must miss and recompute"
+        );
+        let probes_after_recompute = EXTERNAL_INPUT_PROBES.get();
+
+        // The following identical lookup in the same pass hits the newly cached
+        // entry without replaying or rehashing archives.
+        assert_eq!(
+            outgoing_memo.outgoing_answer_for_test(&workspace, &question, limits),
+            recomputed
+        );
+        assert_eq!(
+            outgoing_memo.lookups_replayed(),
+            2,
+            "following identical lookup must hit the new memo entry"
+        );
+        assert_eq!(
+            EXTERNAL_INPUT_PROBES.get(),
+            probes_after_recompute,
+            "hit on the new memo entry must not rehash archives"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12820: Callees memo retained owned completion witnesses without charging their bytes"
+    )]
+    fn outgoing_coverage_budget_refusal_recomputes_complete_answers() {
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationService;
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, QueryScope};
+        let project = InlineTestProject::with_language(Language::Java)
+            .file(
+                "App.java",
+                "class App { void first() { second(); second(); } void second() {} }",
+            )
+            .build();
+        let mut config = AnalyzerConfig {
+            retention_budget_bytes: Some(0),
+            ..AnalyzerConfig::default()
+        };
+        config.jvm.standard_library_discovery.discover_java_home = false;
+        let workspace = project.workspace_analyzer(config);
+        let analyzer = workspace.analyzer();
+        let declarations = analyzer.get_declarations(&project.file("App.java"));
+        let caller = declarations
+            .iter()
+            .find(|unit| unit.fq_name() == "App.first")
+            .unwrap();
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let plain = CallRelationService::outgoing_bounded(
+            analyzer,
+            scope.token(),
+            caller,
+            LookupReplayLimits::default().call_relations,
+            None,
+        );
+        assert!(!plain.sites.is_empty());
+        let question = brokk_bifrost_analysis::analyzer::LookupQuestion::declaration(caller);
+        let limits = LookupReplayLimits::default();
+        let mut memo = LookupMemo::new();
+        let first = memo.outgoing_answer_for_test(&workspace, &question, limits);
+        assert!(
+            matches!(
+                first,
+                brokk_bifrost_analysis::analyzer::read_verification::LookupReplayAnswer::Answer(
+                    Some(_)
+                )
+            ),
+            "low-budget computation must still answer: {first:?}"
+        );
+        assert!(
+            memo.is_empty(),
+            "refused coverage must not leave an answer memo entry"
+        );
+        assert_eq!(
+            memo.outgoing_answer_for_test(&workspace, &question, limits),
+            first
+        );
+        assert!(
+            memo.is_empty(),
+            "refused coverage must not leave an answer memo entry"
+        );
+        let regions = workspace
+            .store()
+            .unwrap()
+            .retention_budget()
+            .snapshot()
+            .regions;
+        assert!(
+            regions
+                .iter()
+                .any(|region| region.name == "lookup-outgoing-coverage"),
+            "coverage must use the existing store budget: {regions:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12820: VerifiedInputs held a strong Arc to the acquisition witness across eviction and refused admission"
+    )]
+    fn verified_inputs_keeps_weak_identity_so_eviction_drops_gap_witness() {
+        use crate::analyzer::java::JavaAnalyzer;
+        use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+
+        for retention_budget_bytes in [None, Some(0)] {
+            let project = InlineTestProject::with_language(Language::Java)
+                .file(
+                    "App.java",
+                    "import support.*; import enclosing.*; class App { void first() { Helper.help(); } void second() { Helper.help(); } }",
+                )
+                .file(
+                    "support/Helper.java",
+                    "package support; public class Helper { public static void help() {} }",
+                )
+                .file(
+                    "pom.xml",
+                    "<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId><artifactId>gaps</artifactId><version>1</version><dependencies><dependency><groupId>org.example</groupId><artifactId>staged</artifactId><version>1.0</version></dependency></dependencies></project>",
+                )
+                .build();
+            // Size the store budget from the loop value but keep the config
+            // at its normal default, so the memo-budgeted JVM receipt cache
+            // keeps its normal size and starving the store budget refuses
+            // only the outgoing-coverage region admission.
+            let mut config = AnalyzerConfig::default();
+            config.jvm.standard_library_discovery.discover_java_home = false;
+            config.jvm.external_dependencies.repository_roots =
+                vec![project.root().join("empty-repository")];
+            let store_budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(
+                retention_budget_bytes.unwrap_or_else(|| config.retention_budget_bytes()),
+            );
+            let workspace = WorkspaceAnalyzer::build_ephemeral_footgun_with_budget(
+                project.project_dyn(),
+                config,
+                &store_budget,
+            )
+            .expect("ephemeral inline workspace should build");
+            let analyzer = workspace.analyzer();
+            let java = resolve_analyzer::<JavaAnalyzer>(analyzer).unwrap();
+            let declarations = analyzer.get_declarations(&project.file("App.java"));
+            let first_q = brokk_bifrost_analysis::analyzer::LookupQuestion::declaration(
+                declarations
+                    .iter()
+                    .find(|unit| unit.fq_name() == "App.first")
+                    .unwrap(),
+            );
+            let second_q = brokk_bifrost_analysis::analyzer::LookupQuestion::declaration(
+                declarations
+                    .iter()
+                    .find(|unit| unit.fq_name() == "App.second")
+                    .unwrap(),
+            );
+            let weak_witness = {
+                let _scope = AnalyzerQueryScope::new(analyzer);
+                std::sync::Arc::downgrade(
+                    &java
+                        .external_declaration_acquisition()
+                        .inputs
+                        .expect("registered JVM gap witness"),
+                )
+            };
+            assert!(weak_witness.strong_count() >= 1);
+
+            let mut memo = LookupMemo::new();
+            let limits = LookupReplayLimits::default();
+            let first = memo.outgoing_answer_for_test(&workspace, &first_q, limits);
+            assert!(
+                matches!(
+                    first,
+                    brokk_bifrost_analysis::analyzer::read_verification::LookupReplayAnswer::Answer(
+                        Some(_)
+                    )
+                ),
+                "retention_budget_bytes={retention_budget_bytes:?}: {first:?}"
+            );
+            let probes_after_first = EXTERNAL_INPUT_PROBES.get();
+            let second = memo.outgoing_answer_for_test(&workspace, &second_q, limits);
+            assert!(
+                matches!(
+                    second,
+                    brokk_bifrost_analysis::analyzer::read_verification::LookupReplayAnswer::Answer(
+                        Some(_)
+                    )
+                ),
+                "retention_budget_bytes={retention_budget_bytes:?}: {second:?}"
+            );
+            assert_eq!(
+                EXTERNAL_INPUT_PROBES.get(),
+                probes_after_first,
+                "second caller in the same pass must share the verified acquisition verdict"
+            );
+
+            if retention_budget_bytes.is_none() {
+                assert_eq!(
+                    memo.outgoing_answer_for_test(&workspace, &first_q, limits),
+                    first
+                );
+                assert_eq!(EXTERNAL_INPUT_PROBES.get(), probes_after_first);
+                memo.evict_outgoing_coverage_for_test();
+                let budget = workspace.store().unwrap().retention_budget();
+                let _reclaim_all_optional =
+                    brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
+                        budget,
+                        usize::try_from(budget.capacity_bytes()).unwrap_or(usize::MAX),
+                    );
+                budget.run_pending_tasks();
+            }
+
+            java.external_index.receipt.retire_with(|cache| {
+                cache.invalidate_all();
+                cache.run_pending_tasks();
+            });
+            workspace
+                .store()
+                .unwrap()
+                .retention_budget()
+                .run_pending_tasks();
+            assert_eq!(
+                weak_witness.strong_count(),
+                0,
+                "retention_budget_bytes={retention_budget_bytes:?}: VerifiedInputs must not keep a strong Arc after coverage and receipt eviction"
+            );
+            drop(memo);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12820: a verification memo hit accepted a JVM gap after another provider advanced the shared inventory generation"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12820: a per-pass Callees answer-memo hit skipped the live JVM registration recheck"
+    )]
+    fn registered_gap_memo_hit_refuses_advanced_inventory_generation() {
+        use crate::analyzer::java::JavaAnalyzer;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+        use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationService;
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, QueryScope};
+
+        let project = InlineTestProject::with_language(Language::Java)
+            .file(
+                "App.java",
+                "import support.*; import enclosing.*; class App { void first() { Helper.help(); } void second() { Helper.help(); } }",
+            )
+            .file(
+                "support/Helper.java",
+                "package support; public class Helper { public static void help() {} }",
+            )
+            .file(
+                "pom.xml",
+                "<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId><artifactId>gaps</artifactId><version>1</version><dependencies><dependency><groupId>org.example</groupId><artifactId>staged</artifactId><version>1.0</version></dependency></dependencies></project>",
+            )
+            .build();
+        let mut config = AnalyzerConfig::default();
+        config.jvm.standard_library_discovery.discover_java_home = false;
+        config.jvm.external_dependencies.repository_roots =
+            vec![project.root().join("empty-repository")];
+        let workspace = project.workspace_analyzer(config);
+        let analyzer = workspace.analyzer();
+        let java = resolve_analyzer::<JavaAnalyzer>(analyzer).unwrap();
+        let declarations = analyzer.get_declarations(&project.file("App.java"));
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
+        let receipts = ["App.first", "App.second"].map(|name| {
+            let caller = declarations
+                .iter()
+                .find(|unit| unit.fq_name() == name)
+                .unwrap();
+            let (answer, receipt) = QueryReadReceipt::capture(analyzer, || {
+                CallRelationService::outgoing_bounded(
+                    analyzer,
+                    scope.token(),
+                    caller,
+                    LookupReplayLimits::default().call_relations,
+                    None,
+                )
+            });
+            assert!(!answer.sites.is_empty(), "workspace target must resolve");
+            receipt
+        });
+        assert!(scope.read_completion().is_err(), "missing dependency gap");
+        drop(scope);
+        let _inspection_scope = AnalyzerQueryScope::new(analyzer);
+        let acquired = java.external_declaration_acquisition();
+        let witness = acquired.inputs.expect("registered acquisition");
+        let receipt = java
+            .external_index
+            .receipt
+            .read(&memo_attribution(java), |cache, _| {
+                Ok::<_, std::convert::Infallible>(cache.get(&()).unwrap())
+            })
+            .unwrap()
+            .into_entry();
+        let mut memo = LookupMemo::new();
+        let before = EXTERNAL_INPUT_PROBES.get();
+        assert!(memo.receipt_inputs_current_for_test(analyzer, &receipts[0]));
+        let probes = EXTERNAL_INPUT_PROBES.get();
+        assert!(
+            probes > before,
+            "first coverage must verify acquisition inputs"
+        );
+        let question = brokk_bifrost_analysis::analyzer::LookupQuestion::declaration(
+            declarations
+                .iter()
+                .find(|unit| unit.fq_name() == "App.first")
+                .unwrap(),
+        );
+        let mut outgoing_memo = LookupMemo::new();
+        let answer = outgoing_memo.outgoing_answer_for_test(
+            &workspace,
+            &question,
+            LookupReplayLimits::default(),
+        );
+        assert!(
+            matches!(
+                answer,
+                brokk_bifrost_analysis::analyzer::read_verification::LookupReplayAnswer::Answer(
+                    Some(_)
+                )
+            ),
+            "owned outgoing answer must be admitted: {answer:?}"
+        );
+        let outgoing_probes = EXTERNAL_INPUT_PROBES.get();
+        assert_eq!(
+            outgoing_memo.outgoing_answer_for_test(
+                &workspace,
+                &question,
+                LookupReplayLimits::default(),
+            ),
+            answer
+        );
+        assert_eq!(
+            EXTERNAL_INPUT_PROBES.get(),
+            outgoing_probes,
+            "answer hit must not rehash archives"
+        );
+        let store = java.inner().analyzer_store();
+        let generation = store.jvm_external_inventory_generation().unwrap();
+        let types: Vec<brokk_bifrost_analysis::analyzer::semantic_model::TypeFact> =
+            serde_json::from_value(serde_json::json!([{
+                "id": "other-owner", "name": "other.Provider", "type_kind": "class",
+                "visibility": "public",
+                "locator": {"kind": "artifact", "path": "other.jar", "symbol": "other.Provider"}
+            }]))
+            .unwrap();
+        store
+            .publish_jvm_external_inventory_facts("other-provider".into(), &types, &[], true)
+            .unwrap();
+        assert!(store.jvm_external_inventory_generation().unwrap() > generation);
+        // Only the shared store changed: the acquisition still has its original
+        // registered cell, fill and receipt, which remain alive throughout.
+        assert!(
+            receipt
+                .value()
+                .get()
+                .unwrap()
+                .registered(java, &java.external_index)
+        );
+        assert_eq!(
+            outgoing_memo.outgoing_answer_for_test(
+                &workspace,
+                &question,
+                LookupReplayLimits::default()
+            ),
+            brokk_bifrost_analysis::analyzer::read_verification::LookupReplayAnswer::Unavailable,
+            "a second unit asking the same Callees question must recheck live registration",
+        );
+        assert_eq!(
+            EXTERNAL_INPUT_PROBES.get(),
+            outgoing_probes,
+            "refusal must not rehash archives"
+        );
+        let probes = outgoing_probes;
+        assert!(!memo.receipt_inputs_current_for_test(analyzer, &receipts[1]));
+        assert_eq!(
+            EXTERNAL_INPUT_PROBES.get(),
+            probes,
+            "memo hit must refuse the changed inventory without rehashing inputs"
+        );
+        assert!(!witness.current(analyzer));
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -1642,5 +3052,98 @@ mod failed_input_tests {
                 "failed snapshots must remain a refusal: {reads:?}"
             );
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12820: building workspace B's icfg_provider inside workspace A's query panicked on missing selection binding for B"
+    )]
+    fn icfg_provider_binds_workspace_b_inside_workspace_a_query() {
+        use brokk_bifrost_analysis::analyzer::semantic::IcfgProvider;
+        use brokk_bifrost_analysis::analyzer::{
+            AnalyzerConfig, AnalyzerQueryScope, WorkspaceAnalyzer,
+        };
+
+        let project_a = InlineTestProject::with_language(Language::Java)
+            .file("src/A.java", "public class A { public void a() {} }")
+            .build();
+        let project_b = InlineTestProject::with_language(Language::Java)
+            .file("src/B.java", "public class B { public void b() {} }")
+            .build();
+        let workspace_a = WorkspaceAnalyzer::build_ephemeral_footgun(
+            project_a.project_arc(),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let workspace_b = WorkspaceAnalyzer::build_ephemeral_footgun(
+            project_b.project_arc(),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+
+        let standalone_identity = workspace_b.icfg_provider().behavior_identity();
+
+        let _scope_a = AnalyzerQueryScope::new(workspace_a.analyzer());
+        let nested_identity = workspace_b.icfg_provider().behavior_identity();
+
+        assert_eq!(
+            nested_identity, standalone_identity,
+            "workspace B's ICFG behavior identity inside workspace A's query must match standalone"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12820: calling workspace B's external_dispatch_behavior_identity inside workspace A's query panicked on missing selection binding for B"
+    )]
+    fn external_dispatch_behavior_identity_binds_workspace_b_inside_workspace_a_query() {
+        use crate::analyzer::java::JavaAnalyzer;
+        use crate::analyzer::kotlin::KotlinAnalyzer;
+        use crate::analyzer::scala::ScalaAnalyzer;
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, IAnalyzer};
+
+        let project_a = InlineTestProject::with_language(Language::Java)
+            .file("src/A.java", "public class A { public void a() {} }")
+            .build();
+        let workspace_a = JavaAnalyzer::new(project_a.project_dyn());
+
+        let project_java_b = InlineTestProject::with_language(Language::Java)
+            .file("src/B.java", "public class B { public void b() {} }")
+            .build();
+        let java_b = JavaAnalyzer::new(project_java_b.project_dyn());
+
+        let project_kotlin_b = InlineTestProject::with_language(Language::Kotlin)
+            .file("src/B.kt", "class B { fun b() {} }")
+            .build();
+        let kotlin_b = KotlinAnalyzer::new(project_kotlin_b.project_dyn());
+
+        let project_scala_b = InlineTestProject::with_language(Language::Scala)
+            .file("src/B.scala", "class B { def b(): Unit = () }")
+            .build();
+        let scala_b = ScalaAnalyzer::new(project_scala_b.project_dyn());
+
+        let standalone_java = java_b.external_dispatch_behavior_identity();
+        let standalone_kotlin = kotlin_b.external_dispatch_behavior_identity();
+        let standalone_scala = scala_b.external_dispatch_behavior_identity();
+        assert!(standalone_java.is_some());
+        assert!(standalone_kotlin.is_some());
+        assert!(standalone_scala.is_some());
+
+        let _scope_a = AnalyzerQueryScope::new(&workspace_a);
+        assert_eq!(
+            java_b.external_dispatch_behavior_identity(),
+            standalone_java,
+            "Java workspace B external_dispatch_behavior_identity inside A's query must match standalone"
+        );
+        assert_eq!(
+            kotlin_b.external_dispatch_behavior_identity(),
+            standalone_kotlin,
+            "Kotlin workspace B external_dispatch_behavior_identity inside A's query must match standalone"
+        );
+        assert_eq!(
+            scala_b.external_dispatch_behavior_identity(),
+            standalone_scala,
+            "Scala workspace B external_dispatch_behavior_identity inside A's query must match standalone"
+        );
     }
 }

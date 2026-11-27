@@ -1,7 +1,6 @@
 use brokk_bifrost_analysis::analyzer::correspondence::declarations::DeclarationCorrespondence;
 use brokk_bifrost_core::analyzer::project::{
-    AsProject, BoundedTreeOmission, SharedWorkspaceFileListing, WorkspaceFileOmission,
-    WorkspaceFileOmissionReason,
+    BoundedTreeOmission, WorkspaceFileOmission, WorkspaceFileOmissionReason,
 };
 
 use brokk_bifrost_analysis::analyzer::correspondence::declarations::DeclarationCorrespondenceBuilder;
@@ -82,20 +81,26 @@ use brokk_bifrost_core::analyzer::project::Project;
 
 use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
 mod bounded_listing;
-use brokk_bifrost_core::analyzer::project::BifrostIgnoreMatcher;
+pub(crate) use brokk_bifrost_analysis::revision_input::image::is_regular_file_mode;
+use brokk_bifrost_analysis::revision_input::image::{
+    ImageCheckout, RevisionImageProject, RevisionObjectDatabase, RevisionTempDir, TreeInventory,
+    build_with_revision_projection, create_private_dirs_cached, export_complete_tree,
+    export_tree_entries, revision_tree_omissions, safe_tree_entry_path, write_private_file,
+};
+use brokk_bifrost_analysis::revision_input::{GitRevision, resolve_commit, resolve_git_revision};
+pub use brokk_bifrost_analysis::revision_input::{
+    RevisionExport, RevisionSubtree, RevisionWorkspace, changed_buffer_ranges, export_revision,
+    resolve_revision_subtree, worktree_paths_match_head, worktree_tracked_content_is_tree,
+};
 use git2::{
-    Delta, DiffFormat, DiffOptions, FileMode, ObjectType, Oid, Repository, TreeWalkMode,
-    TreeWalkResult,
+    Delta, DiffFormat, DiffOptions, ObjectType, Oid, Repository, TreeWalkMode, TreeWalkResult,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
 
 /// Endpoint label reported for the uncommitted working tree.
 pub const WORKTREE_ENDPOINT: &str = "worktree";
@@ -592,35 +597,10 @@ fn resolve_endpoints(
 }
 
 fn resolve_snapshot(repo: &Repository, revision: &str) -> Result<Snapshot, String> {
-    let object = repo
-        .revparse_single(revision)
-        .map_err(|err| format!("unable to resolve revision `{revision}`: {err}"))?;
-    if let Ok(commit) = object.peel_to_commit() {
-        return Ok(Snapshot::Commit(commit.id()));
-    }
-    if let Ok(tree) = object.peel(ObjectType::Tree) {
-        return Ok(Snapshot::Tree(tree.id()));
-    }
-    Err(format!(
-        "revision `{revision}` resolves to {}, not a commit or tree",
-        object
-            .kind()
-            .map_or("an unknown object type", |kind| match kind {
-                ObjectType::Any => "an unspecified object",
-                ObjectType::Commit => "a commit",
-                ObjectType::Tree => "a tree",
-                ObjectType::Blob => "a blob",
-                ObjectType::Tag => "a tag",
-            })
-    ))
-}
-
-fn resolve_commit(repo: &Repository, revision: &str) -> Result<Oid, String> {
-    match resolve_snapshot(repo, revision)? {
-        Snapshot::Commit(oid) => Ok(oid),
-        Snapshot::Tree(_) => Err(format!("revision `{revision}` is a tree, not a commit")),
-        Snapshot::Worktree => unreachable!("explicit revisions never resolve to worktree"),
-    }
+    resolve_git_revision(repo, revision).map(|revision| match revision {
+        GitRevision::Commit(oid) => Snapshot::Commit(oid),
+        GitRevision::Tree(oid) => Snapshot::Tree(oid),
+    })
 }
 
 /// Pick the implicit base when the caller omitted `base`.
@@ -2036,50 +2016,6 @@ fn add_odb_alternate(repo: &Repository, path: &Path, description: &str) -> Resul
         .map_err(|err| format!("unable to attach {description} {}: {err}", path.display()))
 }
 
-/// Changed hunks in the head buffer, as half-open byte ranges. Context lines
-/// are excluded; a deletion is a zero-width position in the head. This uses
-/// the same libgit2 diff machinery as repository diff analysis, without
-/// interpreting rendered patches or reading the live working tree.
-pub fn changed_buffer_ranges(
-    base: &str,
-    head: &str,
-) -> Result<Vec<std::ops::Range<usize>>, String> {
-    let mut options = DiffOptions::new();
-    options.context_lines(0).interhunk_lines(0);
-    let patch = git2::Patch::from_buffers(
-        base.as_bytes(),
-        None,
-        head.as_bytes(),
-        None,
-        Some(&mut options),
-    )
-    .map_err(|error| format!("unable to compare source buffers: {error}"))?;
-    // libgit2 counts LF-delimited lines. A lone CR is content, whereas the
-    // display-coordinate helper also treats it as a line break.
-    let starts = std::iter::once(0)
-        .chain(
-            head.bytes()
-                .enumerate()
-                .filter_map(|(offset, byte)| (byte == b'\n').then_some(offset + 1)),
-        )
-        .collect::<Vec<_>>();
-    let offset = |line: usize| starts.get(line).copied().unwrap_or(head.len());
-    (0..patch.num_hunks())
-        .map(|index| {
-            let (hunk, _) = patch
-                .hunk(index)
-                .map_err(|error| format!("unable to read source hunk: {error}"))?;
-            let count = hunk.new_lines() as usize;
-            let start = if count == 0 {
-                hunk.new_start() as usize
-            } else {
-                hunk.new_start() as usize - 1
-            };
-            Ok(offset(start)..offset(start + count))
-        })
-        .collect()
-}
-
 /// A diff's file changes, changed lines, and, for a working-tree target, the
 /// overlay that describes its listing against the base tree.
 type DiffMetadata = (
@@ -2342,34 +2278,6 @@ pub fn worktree_revision_project_for_test(root: &Path) -> Result<Arc<dyn Project
     Ok(image.project().0)
 }
 
-/// Where a revision image's root sits in the live working tree, which decides
-/// whether each gitlink in the image is initialized (#3772).
-#[derive(Clone, Copy, Debug)]
-enum ImageCheckout<'a> {
-    /// This live directory corresponds to the image root.
-    At(&'a Path),
-    /// The repository has no working tree, so no submodule is initialized.
-    NoWorkingTree,
-    /// The image root has no known place in the working tree, so whether a
-    /// gitlink is initialized is unknown.
-    Unplaced,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl<'a> ImageCheckout<'a> {
-    /// The checkout of an image whose root is `repo`'s working-tree root.
-    fn of_root(repo: &'a Repository) -> Self {
-        repo.workdir().map_or(Self::NoWorkingTree, Self::At)
-    }
-}
-
-/// The revision tree a whole-tree image enumerated, and where its root sits in
-/// the live working tree.
-struct TreeInventory<'a> {
-    tree: &'a git2::Tree<'a>,
-    checkout: ImageCheckout<'a>,
-}
-
 /// What a snapshot image knows about the revision tree it was cut from.
 enum ImageListing<'a> {
     /// The image enumerated the whole tree, so every omission is an exact row.
@@ -2513,86 +2421,6 @@ fn bounded_tree_omissions(
     }
 }
 
-/// The entries of `tree` that a revision image supplying `files` cannot
-/// represent or leaves out, as listing omissions.
-fn revision_tree_omissions(
-    repo: &Repository,
-    inventory: TreeInventory<'_>,
-    files: &[PathBuf],
-) -> Result<Vec<WorkspaceFileOmission>, String> {
-    let TreeInventory { tree, checkout } = inventory;
-    let supplied: HashSet<_> = files.iter().collect();
-    let mut omissions = Vec::new();
-    let mut gitlink_error = None;
-    tree.walk(TreeWalkMode::PreOrder, |parent, entry| {
-        let Some(name) = entry.name() else {
-            omissions.push(WorkspaceFileOmission {
-                path: PathBuf::from(parent),
-                reason: WorkspaceFileOmissionReason::NonUtf8GitPath,
-                bounded: None,
-            });
-            return TreeWalkResult::Skip;
-        };
-        if entry.kind() == Some(ObjectType::Tree) {
-            return TreeWalkResult::Ok;
-        }
-        let path = PathBuf::from(format!("{parent}{name}"));
-        let reason = if entry.filemode() == 0o120000 {
-            brokk_bifrost_core::gitblob::resolve_git_tree_symlink(
-                repo,
-                tree,
-                &format!("{parent}{name}"),
-            )
-            .omission_reason()
-        } else if entry.kind() == Some(ObjectType::Commit) {
-            // A gitlink (submodule). The working-tree listing never initializes
-            // or fetches one, so an uninitialized gitlink contributes no source
-            // there and the image omits nothing for it either. An initialized
-            // child's files are source the image never supplies, and they can
-            // be a whole crate, so what it omits is unknown.
-            let uninitialized = match checkout {
-                ImageCheckout::At(checkout) => {
-                    brokk_bifrost_core::gitblob::gitlink_is_uninitialized(
-                        checkout,
-                        &path.to_string_lossy(),
-                    )
-                }
-                ImageCheckout::NoWorkingTree => Ok(true),
-                ImageCheckout::Unplaced => Ok(false),
-            };
-            match uninitialized {
-                Ok(true) => return TreeWalkResult::Ok,
-                Ok(false) => WorkspaceFileOmissionReason::Unknown,
-                Err(error) => {
-                    gitlink_error = Some(error);
-                    return TreeWalkResult::Abort;
-                }
-            }
-        } else if entry.kind() != Some(ObjectType::Blob) || !is_regular_file_mode(entry.filemode())
-        {
-            WorkspaceFileOmissionReason::NonRegular
-        } else if supplied.contains(&path) {
-            return TreeWalkResult::Ok;
-        } else {
-            // A regular blob the bounded image left out: its path and kind
-            // are known, so only a consumer whose files could live there
-            // (a Rust source or manifest for the Rust listing) loses it.
-            WorkspaceFileOmissionReason::NotSupplied
-        };
-        omissions.push(WorkspaceFileOmission {
-            path,
-            reason,
-            bounded: None,
-        });
-        TreeWalkResult::Ok
-    })
-    .map_err(|error| {
-        let detail = gitlink_error.take().unwrap_or_else(|| error.to_string());
-        format!("unable to inventory immutable revision tree: {detail}")
-    })?;
-    Ok(omissions)
-}
-
 fn worktree_root(repo: &Repository) -> Result<PathBuf, String> {
     repo.workdir().map(Path::to_path_buf).ok_or_else(|| {
         "repository has no working tree; pass an explicit `target` commit".to_string()
@@ -2651,8 +2479,8 @@ impl RevisionImage {
         })
     }
 
-    /// `paths: None` exports every file in the snapshot, for `export_revision`'s
-    /// whole-tree policy gating. `paths: Some(_)` restricts the export to
+    /// `paths: None` exports every file in the snapshot.
+    /// `paths: Some(_)` restricts the export to
     /// those paths plus what's described above.
     ///
     /// `cache` reaches only the path-restricted branch, whose import expansion
@@ -2928,20 +2756,14 @@ impl RevisionImage {
                 omissions,
                 ..
             } => (
-                Arc::new(RevisionImageProject {
-                    project_reads:
-                        brokk_bifrost_core::analyzer::project_reads::ProjectReadSlot::default(),
-                    view_stamp:
-                        brokk_bifrost_core::analyzer::project::ProjectViewStamp::immutable_content(
-                            identity,
-                        ),
+                Arc::new(RevisionImageProject::new(
+                    identity,
                     files,
-                    omissions: Arc::clone(omissions),
-                    objects: Arc::clone(objects),
-                    blobs: Arc::clone(blobs),
-                    object_blobs: Arc::clone(object_blobs),
-                    bifrost_ignore: OnceLock::new(),
-                }),
+                    Arc::clone(omissions),
+                    Arc::clone(objects),
+                    Arc::clone(blobs),
+                    Arc::clone(object_blobs),
+                )),
                 Some(Arc::clone(blobs)),
             ),
             Self::Worktree {
@@ -3051,426 +2873,6 @@ fn materialize_target_scope_from_whole_image(
     ))
 }
 
-/// A complete private on-disk export of one committed revision's workspace
-/// subtree, plus the resolved commit id.
-///
-/// Diff-aware policy gating evaluates policies against this image instead of
-/// the checkout. The export directory lives under the process temp directory
-/// with owner-only permissions and is deleted when this value drops.
-pub struct RevisionExport {
-    image: RevisionImage,
-    commit_id: String,
-    tree_id: Oid,
-    /// Whether the exported tree holds no gitlink. The image classifies a
-    /// gitlink by whether the live checkout initialized it, so only a tree
-    /// without one is a function of the tree alone.
-    holds_no_gitlink: bool,
-}
-
-impl RevisionExport {
-    /// Root directory containing the exported files.
-    pub fn root(&self) -> &Path {
-        self.image.root()
-    }
-
-    /// Id of the workspace subtree this export materialized.
-    ///
-    /// The tree id determines the exported bytes exactly, including for a
-    /// workspace root that is a subdirectory of the repository, which is why
-    /// it -- and not the commit id -- is what a content-keyed record of this
-    /// evaluation is keyed by. Two commits that leave the workspace subtree
-    /// untouched export the same bytes and share this id.
-    pub fn tree_id(&self) -> Oid {
-        self.tree_id
-    }
-
-    /// Whether everything an analyzer over this export reads is a function of
-    /// [`Self::tree_id`] (#11607). The export holds only the tree's tracked
-    /// regular files, and its listing omissions depend on the live checkout
-    /// only for a gitlink: an initialized submodule is an unknown omission,
-    /// an uninitialized one is none.
-    pub fn is_function_of_tree(&self) -> bool {
-        self.holds_no_gitlink
-    }
-
-    /// Workspace-relative paths of every exported regular file.
-    pub fn files(&self) -> &[PathBuf] {
-        self.image.files()
-    }
-
-    /// Full hex id of the commit the requested revision resolved to.
-    pub fn commit_id(&self) -> &str {
-        &self.commit_id
-    }
-
-    /// The exported image, for a caller that analyzes it through
-    /// [`build_revision_analyzer`] rather than reading its files directly.
-    pub(crate) fn image(&self) -> &RevisionImage {
-        &self.image
-    }
-
-    /// Build an analyzer over this whole exported revision, reading and writing
-    /// the primary repository's shared content-addressed cache.
-    ///
-    /// `repository_root` is the *live* workspace root this export came from,
-    /// never [`Self::root`]. The cache location resolves through the standard
-    /// funnel, which walks up to the primary repository, and a temp export
-    /// directory has no repository to walk up to. Because the revision's
-    /// content is immutable, every fact this build publishes is keyed by blob
-    /// id and is reusable by the worktree build, by a linked worktree, and by
-    /// every later revision request -- and this build in turn parses only the
-    /// blobs no earlier request already published.
-    ///
-    /// `config` is the configuration the *head* of the comparison was built
-    /// with, not a configuration of this function's choosing. The analyzer
-    /// configuration selects dependency discovery, dispatch expansion, and
-    /// per-language behavior, and it is folded into every content identity the
-    /// build publishes, so a base built with a different one answers a
-    /// different question than the head it is compared against.
-    ///
-    /// The returned value borrows nothing, but the files it analyzes live under
-    /// this export, so the caller must keep the export alive for the whole
-    /// lifetime of the returned workspace: dropping the export deletes the tree
-    /// out from under it.
-    pub fn build_workspace(
-        &self,
-        repository_root: &Path,
-        config: AnalyzerConfig,
-        cancellation: &CancellationToken,
-        retention_budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
-    ) -> Result<RevisionWorkspace, String> {
-        let cache =
-            SharedAnalyzerCache::open_with_budget(repository_root, cancellation, retention_budget)
-                .map_err(|error| error.to_string())?;
-        let (project, blobs) = self.image.project();
-        let blobs = blobs.expect(
-            "an export always materializes a snapshot image, which carries the revision's blob ids",
-        );
-        let (workspace, projection) =
-            build_with_revision_projection(self.image.root(), Some(&cache), || {
-                WorkspaceAnalyzer::build_revision_image_with_budget(
-                    project,
-                    config,
-                    None,
-                    Some(&cache),
-                    blobs,
-                    retention_budget,
-                )
-            })
-            .map_err(|error| format!("Failed to build the revision export analyzer: {error}"))?;
-        let projection = projection.expect("a revision export always has a shared cache");
-        Ok(RevisionWorkspace {
-            workspace,
-            _projection: projection,
-        })
-    }
-}
-
-/// An analyzer over one whole exported revision, together with the workspace
-/// projection rows that export published into the shared analyzer cache.
-///
-/// The projection is declared after the analyzer so it drops after it: every
-/// query the request makes still sees the export's files mounted, and the rows
-/// naming a temp-directory root are gone before the request returns.
-pub struct RevisionWorkspace {
-    workspace: WorkspaceAnalyzer,
-    _projection: WorkspaceProjectionLease,
-}
-
-impl RevisionWorkspace {
-    /// The built analyzer. Concrete rather than `&dyn IAnalyzer` because pack
-    /// activation and policy evaluation both read the workspace itself.
-    pub fn workspace(&self) -> &WorkspaceAnalyzer {
-        &self.workspace
-    }
-}
-
-/// Resolve `revision` in the repository that contains `workspace_root`, peel it
-/// to a commit, and export that commit's workspace subtree into a private
-/// temporary directory.
-///
-/// `workspace_root` may be the repository work-tree root or a subdirectory of
-/// it. The export always contains paths relative to `workspace_root`, so a
-/// finding identity computed over the export joins with one computed over the
-/// live workspace.
-pub fn export_revision(workspace_root: &Path, revision: &str) -> Result<RevisionExport, String> {
-    let (repo, commit_id) = resolve_revision_commit(workspace_root, revision)?;
-    let tree = workspace_subtree(&repo, workspace_root, commit_id, revision)?;
-    let tree_id = tree.id();
-    let subtree = Snapshot::Tree(tree_id);
-    // The complete-tree branch runs no import expansion, so there is nothing
-    // here for a shared cache to serve. `correspond_revisions` opens the cache
-    // itself and hands it to the analyzer it builds over this image.
-    let image = RevisionImage::materialize(
-        &repo,
-        match repo.workdir() {
-            Some(_) => ImageCheckout::At(workspace_root),
-            None => ImageCheckout::NoWorkingTree,
-        },
-        subtree,
-        None,
-        &[],
-        None,
-        None,
-    )?;
-    let mut holds_gitlink = false;
-    tree.walk(TreeWalkMode::PreOrder, |_, entry| {
-        holds_gitlink |= entry.kind() == Some(ObjectType::Commit);
-        TreeWalkResult::Ok
-    })
-    .map_err(|error| format!("unable to inventory immutable revision tree: {error}"))?;
-    Ok(RevisionExport {
-        image,
-        commit_id: commit_id.to_string(),
-        tree_id,
-        holds_no_gitlink: !holds_gitlink,
-    })
-}
-
-/// One committed workspace subtree, resolved without exporting a byte of it.
-///
-/// A run that already holds a complete record of evaluating this subtree needs
-/// its identity, its file listing and the bytes of the few blobs that moved --
-/// never the whole tree on disk. Exporting to answer that would cost the very
-/// work the record exists to avoid, so this stops at the tree.
-pub struct RevisionSubtree {
-    repository: Repository,
-    commit_id: String,
-    tree_id: Oid,
-    blobs: Vec<(Box<str>, Oid)>,
-}
-
-impl RevisionSubtree {
-    /// Full hex id of the commit the requested revision resolved to.
-    pub fn commit_id(&self) -> &str {
-        &self.commit_id
-    }
-
-    /// Id of the workspace subtree, the same id [`RevisionExport::tree_id`]
-    /// reports for the same revision.
-    pub fn tree_id(&self) -> Oid {
-        self.tree_id
-    }
-
-    /// Every regular file of the subtree, as its normalized
-    /// workspace-relative path and the blob that path holds.
-    pub fn blobs(&self) -> &[(Box<str>, Oid)] {
-        &self.blobs
-    }
-
-    /// Length of an indexed blob in this revision's repository, without reading its bytes.
-    pub fn blob_size(&self, oid: Oid) -> Option<usize> {
-        let (size, kind) = self.repository.odb().ok()?.read_header(oid).ok()?;
-        (kind == ObjectType::Blob).then_some(size)
-    }
-
-    /// The source text of one committed blob.
-    ///
-    /// `None` for a blob this repository cannot read or whose bytes are not
-    /// text, which for a caller rebuilding a file's facts is the same answer:
-    /// this blob's facts cannot be enumerated from here.
-    pub fn source(&self, blob: Oid) -> Option<String> {
-        let blob = self.repository.find_blob(blob).ok()?;
-        String::from_utf8(blob.content().to_vec()).ok()
-    }
-}
-
-/// Resolve `revision` to the workspace subtree it names, and list that
-/// subtree's regular files, without materializing any of them.
-pub fn resolve_revision_subtree(
-    workspace_root: &Path,
-    revision: &str,
-) -> Result<RevisionSubtree, String> {
-    let (repository, commit_id) = resolve_revision_commit(workspace_root, revision)?;
-    let tree = workspace_subtree(&repository, workspace_root, commit_id, revision)?;
-    let tree_id = tree.id();
-    let mut blobs = Vec::new();
-    let mut failure = None;
-    let walk = tree.walk(TreeWalkMode::PreOrder, |parent, entry| {
-        let Some(name) = entry.name() else {
-            return TreeWalkResult::Ok;
-        };
-        let raw_path = format!("{parent}{name}");
-        let rel = match safe_tree_entry_path(&raw_path) {
-            Ok(rel) => rel,
-            Err(error) => {
-                failure = Some(error);
-                return TreeWalkResult::Abort;
-            }
-        };
-        if entry.kind() != Some(ObjectType::Blob) || !is_regular_file_mode(entry.filemode()) {
-            return TreeWalkResult::Ok;
-        }
-        blobs.push((
-            Box::from(rel.to_string_lossy().replace('\\', "/").as_str()),
-            entry.id(),
-        ));
-        TreeWalkResult::Ok
-    });
-    if let Some(error) = failure {
-        return Err(error);
-    }
-    walk.map_err(|error| format!("unable to walk immutable revision tree: {error}"))?;
-    drop(tree);
-    Ok(RevisionSubtree {
-        repository,
-        commit_id: commit_id.to_string(),
-        tree_id,
-        blobs,
-    })
-}
-
-fn resolve_revision_commit(
-    workspace_root: &Path,
-    revision: &str,
-) -> Result<(Repository, Oid), String> {
-    let repository = Repository::discover(workspace_root).map_err(|err| {
-        format!(
-            "workspace root {} is not inside a git repository: {err}",
-            workspace_root.display()
-        )
-    })?;
-    let commit_id = match resolve_snapshot(&repository, revision)? {
-        Snapshot::Commit(oid) => oid,
-        Snapshot::Tree(_) => {
-            return Err(format!("revision `{revision}` is a tree, not a commit"));
-        }
-        Snapshot::Worktree => unreachable!("explicit revisions never resolve to worktree"),
-    };
-    Ok((repository, commit_id))
-}
-
-/// The tree holding `commit_id`'s content at `workspace_root`.
-///
-/// `workspace_root` may be the repository work-tree root or a subdirectory of
-/// it; a subdirectory root peels to its own subtree, so every path this tree
-/// names is workspace-relative and joins with a path the live workspace names.
-fn workspace_subtree<'repo>(
-    repo: &'repo Repository,
-    workspace_root: &Path,
-    commit_id: Oid,
-    revision: &str,
-) -> Result<git2::Tree<'repo>, String> {
-    let prefix = workspace_prefix(repo, workspace_root)?;
-    let commit_tree = repo
-        .find_commit(commit_id)
-        .and_then(|commit| commit.tree())
-        .map_err(|err| format!("unable to read tree for commit {commit_id}: {err}"))?;
-    if prefix.as_os_str().is_empty() {
-        return Ok(commit_tree);
-    }
-    commit_tree
-        .get_path(&prefix)
-        .map_err(|err| {
-            format!(
-                "revision `{revision}` has no entry for workspace directory `{}`: {err}",
-                prefix.display()
-            )
-        })?
-        .to_object(repo)
-        .and_then(|object| object.peel_to_tree())
-        .map_err(|err| {
-            format!(
-                "workspace directory `{}` at revision `{revision}` is not a directory: {err}",
-                prefix.display()
-            )
-        })
-}
-
-/// Whether the work tree holds exactly what `HEAD` commits at each of
-/// `rel_paths` beneath `workspace_root`: nothing there is staged, modified,
-/// deleted, untracked or ignored. A path names a file or a directory, and a
-/// directory is compared recursively.
-pub fn worktree_paths_match_head(
-    workspace_root: &Path,
-    rel_paths: &[&str],
-) -> Result<bool, String> {
-    let repository = Repository::discover(workspace_root).map_err(|err| {
-        format!(
-            "workspace root {} is not inside a git repository: {err}",
-            workspace_root.display()
-        )
-    })?;
-    let prefix = workspace_prefix(&repository, workspace_root)?;
-    let mut options = git2::StatusOptions::new();
-    options
-        .include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .include_ignored(true)
-        .recurse_ignored_dirs(true)
-        .exclude_submodules(true);
-    for rel_path in rel_paths {
-        // A pathspec is relative to the work tree and always uses `/`.
-        let pathspec = prefix.join(rel_path).to_string_lossy().replace('\\', "/");
-        options.pathspec(pathspec);
-    }
-    let statuses = brokk_bifrost_core::gitblob::worktree_statuses(&repository, Some(&mut options))?;
-    Ok(statuses
-        .iter()
-        .all(|entry| entry.status() == git2::Status::CURRENT))
-}
-
-/// Whether the tracked content of the work tree at `workspace_root` is exactly
-/// the committed tree `tree_id`: `HEAD`'s workspace subtree is that tree and no
-/// tracked file is staged, modified or deleted. Untracked and ignored files are
-/// not examined, so a caller that needs them compared checks the analyzed file
-/// set separately.
-pub fn worktree_tracked_content_is_tree(
-    workspace_root: &Path,
-    tree_id: Oid,
-) -> Result<bool, String> {
-    let (repository, head_commit) = resolve_revision_commit(workspace_root, "HEAD")?;
-    if workspace_subtree(&repository, workspace_root, head_commit, "HEAD")?.id() != tree_id {
-        return Ok(false);
-    }
-    let prefix = workspace_prefix(&repository, workspace_root)?;
-    let mut options = git2::StatusOptions::new();
-    options
-        .include_untracked(false)
-        .include_ignored(false)
-        .exclude_submodules(true);
-    if !prefix.as_os_str().is_empty() {
-        options.pathspec(prefix.to_string_lossy().replace('\\', "/"));
-    }
-    let statuses = brokk_bifrost_core::gitblob::worktree_statuses(&repository, Some(&mut options))?;
-    Ok(statuses
-        .iter()
-        .all(|entry| entry.status() == git2::Status::CURRENT))
-}
-
-/// Where `workspace_root` lies beneath the work tree of `repo`, as a
-/// work-tree-relative path that is empty for the work-tree root itself.
-fn workspace_prefix(repo: &Repository, workspace_root: &Path) -> Result<PathBuf, String> {
-    let workdir = repo.workdir().ok_or_else(|| {
-        format!(
-            "repository for {} has no working tree",
-            workspace_root.display()
-        )
-    })?;
-    let workdir = workdir.canonicalize().map_err(|err| {
-        format!(
-            "unable to resolve repository work tree {}: {err}",
-            workdir.display()
-        )
-    })?;
-    let workspace_root = workspace_root.canonicalize().map_err(|err| {
-        format!(
-            "unable to resolve workspace root {}: {err}",
-            workspace_root.display()
-        )
-    })?;
-    workspace_root
-        .strip_prefix(&workdir)
-        .map(Path::to_path_buf)
-        .map_err(|_| {
-            format!(
-                "workspace root {} is outside the repository work tree {}",
-                workspace_root.display(),
-                workdir.display()
-            )
-        })
-}
-
 /// Every regular file anywhere under `dir`, recursively, as paths relative to
 /// `root`. Filesystem analog of [`tree_dir_file_paths`]; see its doc comment
 /// for why an import-expansion target needs a recursive walk rather than a
@@ -3496,7 +2898,7 @@ fn fs_dir_file_paths(root: &Path, dir: &Path) -> Vec<PathBuf> {
 /// gitlink, so a bounded worktree image never materializes them: they stay
 /// omitted and the image fails closed.
 fn worktree_gitlinks(repo: &Repository, root: &Path) -> Result<Vec<PathBuf>, String> {
-    let prefix = workspace_prefix(repo, root)?;
+    let prefix = brokk_bifrost_core::gitblob::workspace_prefix(repo, root)?;
     Ok(repo
         .index()
         .map_err(|error| format!("unable to read the Git index: {error}"))?
@@ -3987,523 +3389,6 @@ fn resolve_candidate(
     })
 }
 
-/// Reads an immutable revision image's file bytes out of the repository's Git
-/// object database.
-///
-/// The ecosystem-scoped export writes only the analyzers' configuration inputs
-/// to disk (see `export_file_dependency_tree`), because a revision's source
-/// blobs are already stored, deduplicated, in the repository the request names.
-/// Inflating all of them per request is the cost this exists to remove: on a
-/// warm shared cache almost none of them is ever read, since the parsed facts
-/// they would produce are already published.
-///
-/// `git2::Repository` is `Send` but not `Sync`, so handles are pooled rather
-/// than shared behind one lock: a reader borrows a handle, reads, and returns
-/// it. The pool grows to the number of concurrent readers -- one per parse
-/// worker at the peak -- and the lock is held only for the borrow and the
-/// return, never for the object read.
-pub(crate) struct RevisionObjectDatabase {
-    git_dir: PathBuf,
-    alternate_object_dirs: Vec<PathBuf>,
-    idle: Mutex<Vec<Repository>>,
-}
-
-impl RevisionObjectDatabase {
-    /// `alternate_object_dirs` must be the same trusted set the request's own
-    /// repository handle carries (`DiffRepository::alternate_object_dirs`).
-    ///
-    /// An immutable comparison runs against a private bare repository whose
-    /// only objects are the real repository's, attached as an in-memory
-    /// alternate (`open_repository`). Reopening that bare repository without
-    /// the alternate produces a handle that finds no object at all, and the
-    /// symptom is not an error but silence: every read fails, every file goes
-    /// unparsed, and the answer is simply smaller. `probe` turns that into a
-    /// failure at construction.
-    fn new(repo: &Repository, alternate_object_dirs: &[PathBuf]) -> Self {
-        Self {
-            git_dir: repo.path().to_path_buf(),
-            alternate_object_dirs: alternate_object_dirs.to_vec(),
-            idle: Mutex::new(Vec::new()),
-        }
-    }
-
-    /// Read one of the image's own blobs, so a handle that cannot see the
-    /// revision's objects is reported here rather than as missing analysis.
-    fn probe(&self, oid: Oid) -> Result<(), String> {
-        self.read_blob(oid).map(|_| ())
-    }
-
-    fn read_blob(&self, oid: Oid) -> Result<Vec<u8>, String> {
-        self.with_repository(|repo| {
-            let odb = repo
-                .odb()
-                .map_err(|error| format!("unable to open revision object database: {error}"))?;
-            odb.read(oid)
-                .map(|object| object.data().to_vec())
-                .map_err(|error| format!("unable to read revision blob {oid}: {error}"))
-        })?
-    }
-
-    /// Run `read` on a handle borrowed from the pool, and return the handle.
-    /// The lock is held only for the borrow and the return, never for `read`.
-    fn with_repository<T>(&self, read: impl FnOnce(&Repository) -> T) -> Result<T, String> {
-        let repo = match self
-            .idle
-            .lock()
-            .expect("revision object database mutex poisoned")
-            .pop()
-        {
-            Some(repo) => repo,
-            None => self.open()?,
-        };
-        let result = read(&repo);
-        self.idle
-            .lock()
-            .expect("revision object database mutex poisoned")
-            .push(repo);
-        Ok(result)
-    }
-
-    fn open(&self) -> Result<Repository, String> {
-        let repo = Repository::open(&self.git_dir).map_err(|error| {
-            format!(
-                "unable to reopen repository {}: {error}",
-                self.git_dir.display()
-            )
-        })?;
-        if !self.alternate_object_dirs.is_empty() {
-            let odb = repo
-                .odb()
-                .map_err(|error| format!("unable to open revision object database: {error}"))?;
-            for directory in &self.alternate_object_dirs {
-                let path = directory.to_str().ok_or_else(|| {
-                    format!(
-                        "trusted Git object directory {} is not valid UTF-8",
-                        directory.display()
-                    )
-                })?;
-                odb.add_disk_alternate(path).map_err(|error| {
-                    format!("unable to trust Git object directory {path}: {error}")
-                })?;
-            }
-        }
-        Ok(repo)
-    }
-}
-
-/// The [`Project`] an immutable revision image is analyzed through.
-///
-/// It names every analyzer-visible file of the revision, exactly as the plain
-/// file set does, so absence still means absence and `analyzed_files` is
-/// complete. Materialized files are read from the filesystem, falling back to
-/// the object database if their private copy disappears; files represented only
-/// by placeholders are read directly from the object database.
-struct RevisionImageProject {
-    view_stamp: brokk_bifrost_core::analyzer::project::ProjectViewStamp,
-    project_reads: brokk_bifrost_core::analyzer::project_reads::ProjectReadSlot,
-    files: FileSetProject,
-    omissions: Arc<Vec<WorkspaceFileOmission>>,
-    objects: Arc<RevisionObjectDatabase>,
-    blobs: Arc<RevisionBlobIdentities>,
-    object_blobs: Arc<RevisionBlobIdentities>,
-    /// The revision's own `.bifrostignore` rules, compiled on first use. The
-    /// head applies the working tree's rules to its analyzable file set, so a
-    /// revision analyzed for comparison against it must apply its own, or every
-    /// finding in an ignored file looks repaired.
-    bifrost_ignore: OnceLock<
-        Result<BifrostIgnoreMatcher, brokk_bifrost_core::analyzer::project::IgnoreObservationError>,
-    >,
-}
-
-impl Project for RevisionImageProject {
-    fn retained_ignore_observation(
-        &self,
-    ) -> brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation {
-        use brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation;
-        match self.bifrost_ignore.get() {
-            None => RetainedIgnoreObservation::NotListed,
-            Some(Ok(_)) => RetainedIgnoreObservation::Ok,
-            Some(Err(cause)) => RetainedIgnoreObservation::Failed(cause.clone()),
-        }
-    }
-
-    fn listing_ignore_inputs_verified(
-        &self,
-        _listing: &brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing,
-    ) -> bool {
-        // The file set and ignore rules are pinned to one immutable revision.
-        true
-    }
-
-    fn view_stamp(&self) -> Option<brokk_bifrost_core::analyzer::project::ProjectViewStamp> {
-        Some(self.view_stamp.clone())
-    }
-
-    fn ignore_rules_digest(&self) -> std::io::Result<[u8; 32]> {
-        let _project_read = self
-            .project_read_slot()
-            .map(|slot| slot.ignore_rules(self.as_project()));
-        Ok(self.bifrost_ignore()?.rules_digest())
-    }
-    fn project_read_slot(
-        &self,
-    ) -> Option<&brokk_bifrost_core::analyzer::project_reads::ProjectReadSlot> {
-        Some(&self.project_reads)
-    }
-    fn install_read_recorder(
-        &self,
-        capability: brokk_bifrost_core::analyzer::project_reads::ReadCapability,
-    ) -> bool {
-        self.files.install_read_recorder(capability.clone());
-        self.project_reads.install(capability);
-        true
-    }
-    fn root(&self) -> &Path {
-        self.files.root()
-    }
-
-    fn analyzer_languages(&self) -> BTreeSet<Language> {
-        self.project_reads
-            .languages(self.as_project(), || self.files.analyzer_languages())
-    }
-
-    fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
-        let _project_read = self
-            .project_read_slot()
-            .map(|slot| slot.inventory(self.as_project()));
-        let files = self.files.all_files()?;
-        self.bifrost_ignore()?;
-        Ok(files)
-    }
-
-    fn all_files_with_omissions(&self) -> std::io::Result<SharedWorkspaceFileListing> {
-        // all_files also publishes the revision's own ignore-rule receipt.
-        let files = self.all_files()?;
-        Ok((Arc::new(files), Arc::clone(&self.omissions)))
-    }
-
-    /// The revision's analyzable files, less what its own `.bifrostignore`
-    /// excludes, exactly as the working tree's project answers.
-    fn analyzable_files(&self, language: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
-        let _project_read = brokk_bifrost_core::analyzer::project_reads::listing_read(self);
-        let files = self.files.analyzable_files(language)?;
-        let ignore = self.bifrost_ignore()?;
-        Ok(files
-            .into_iter()
-            .filter(|file| !ignore.is_ignored(file))
-            .collect())
-    }
-
-    fn analyzable_files_from(
-        &self,
-        files: &BTreeSet<ProjectFile>,
-        language: Language,
-    ) -> std::io::Result<BTreeSet<ProjectFile>> {
-        let _project_read = brokk_bifrost_core::analyzer::project_reads::listing_read(self);
-        let files = self.files.analyzable_files_from(files, language)?;
-        let ignore = self.bifrost_ignore()?;
-        Ok(files
-            .into_iter()
-            .filter(|file| !ignore.is_ignored(file))
-            .collect())
-    }
-
-    fn is_bifrostignored(
-        &self,
-        rel_path: &Path,
-    ) -> Result<bool, brokk_bifrost_core::analyzer::project::IgnoreObservationError> {
-        let _project_read = self
-            .project_read_slot()
-            .map(|slot| slot.ignore_rules(self.as_project()));
-        self.bifrost_ignore()
-            .map(|ignore| ignore.is_ignored_path(rel_path))
-            .map_err(|cause| {
-                brokk_bifrost_core::analyzer::project::IgnoreObservationError::new(
-                    self.root().join(rel_path),
-                    brokk_bifrost_core::analyzer::project::IgnoreObservationOperation::Matcher,
-                    cause,
-                )
-            })
-    }
-
-    fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
-        let _project_read = self
-            .project_read_slot()
-            .map(|slot| slot.path(self.as_project(), rel_path));
-        self.files.file_by_rel_path(rel_path)
-    }
-
-    fn persistence_root(&self) -> Option<&Path> {
-        self.files.persistence_root()
-    }
-
-    fn read_source(&self, file: &ProjectFile) -> std::io::Result<String> {
-        self.project_reads.source(
-            self.as_project(),
-            file,
-            || match self.revision_bytes(file) {
-                Some(bytes) => {
-                    bytes.and_then(brokk_bifrost_core::analyzer::project::decode_source_bytes)
-                }
-                None => self.files.read_source(file).or_else(|error| {
-                    self.fallback_revision_bytes(file)
-                        .map(|bytes| {
-                            bytes.and_then(
-                                brokk_bifrost_core::analyzer::project::decode_source_bytes,
-                            )
-                        })
-                        .unwrap_or(Err(error))
-                }),
-            },
-            |source| {
-                Some(
-                    git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes())
-                        .expect("hashing project source"),
-                )
-            },
-        )
-    }
-
-    fn read_source_limited(
-        &self,
-        file: &ProjectFile,
-        max_bytes: usize,
-    ) -> std::io::Result<Option<String>> {
-        self.project_reads.source(
-            self.as_project(),
-            file,
-            || match self.revision_bytes(file) {
-                Some(bytes) => {
-                    let bytes = bytes?;
-                    if bytes.len() > max_bytes {
-                        return Ok(None);
-                    }
-                    brokk_bifrost_core::analyzer::project::decode_source_bytes(bytes).map(Some)
-                }
-                None => self
-                    .files
-                    .read_source_limited(file, max_bytes)
-                    .or_else(|error| {
-                        self.fallback_revision_bytes(file)
-                            .map(|bytes| {
-                                let bytes = bytes?;
-                                if bytes.len() > max_bytes {
-                                    return Ok(None);
-                                }
-                                brokk_bifrost_core::analyzer::project::decode_source_bytes(bytes)
-                                    .map(Some)
-                            })
-                            .unwrap_or(Err(error))
-                    }),
-            },
-            |source| {
-                source.as_ref().map(|source| {
-                    git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes())
-                        .expect("hashing project source")
-                })
-            },
-        )
-    }
-
-    fn read_file_snapshot(
-        &self,
-        file: &ProjectFile,
-    ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ProjectFileSnapshot> {
-        self.project_reads.source(
-            self.as_project(),
-            file,
-            || match self.revision_bytes(file) {
-                Some(bytes) => {
-                    bytes.map(brokk_bifrost_core::analyzer::project::ProjectFileSnapshot::disk)
-                }
-                None => self.files.read_file_snapshot(file),
-            },
-            |snapshot| Some(snapshot.oid()),
-        )
-    }
-    fn read_source_snapshot(
-        &self,
-        file: &ProjectFile,
-    ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot> {
-        self.project_reads.source(
-            self.as_project(),
-            file,
-            || match self.revision_bytes(file) {
-                Some(bytes) => bytes.and_then(
-                    brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot::disk_bytes,
-                ),
-                None => self.files.read_source_snapshot(file),
-            },
-            |source| Some(source.oid()),
-        )
-    }
-
-    fn read_source_snapshot_limited(
-        &self,
-        file: &ProjectFile,
-        max_bytes: usize,
-    ) -> std::io::Result<Option<brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot>> {
-        self.project_reads.source(self.as_project(), file, || {
-        match self.revision_bytes(file) {
-            Some(bytes) => {
-                brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot::disk_bytes_limited(
-                    bytes?, max_bytes,
-                )
-            }
-            None => self.files.read_source_snapshot_limited(file, max_bytes),
-        }
-        }, |source| source.as_ref().map(|source| source.oid()))
-    }
-}
-
-impl RevisionImageProject {
-    /// The revision's `.bifrostignore` rules, compiled once from the bytes the
-    /// revision itself holds.
-    ///
-    /// The rules cannot come from the export directory: the file-dependency
-    /// image writes every source it names as an empty placeholder (see
-    /// `create_empty_source_files`), so a filesystem read would compile an
-    /// empty rule set and ignore nothing. Every regular file of the revision is
-    /// in the inventory, so an ignore file the revision commits is readable
-    /// through the object database like any other.
-    fn bifrost_ignore(&self) -> std::io::Result<&BifrostIgnoreMatcher> {
-        use brokk_bifrost_core::analyzer::project::{
-            IgnoreObservationError, IgnoreObservationOperation,
-        };
-        let observation = self.bifrost_ignore.get_or_init(|| {
-            let root = self.files.root();
-            let files = self.files.all_files().map_err(|cause| {
-                IgnoreObservationError::new(root, IgnoreObservationOperation::Listing, cause)
-            });
-            let result = files.and_then(|files| {
-                BifrostIgnoreMatcher::build_with(root, &files, |path| {
-                    let rel_path = path.strip_prefix(root).expect(
-                        "ignore-file candidates are the project root joined with a relative path",
-                    );
-                    let file = ProjectFile::new(root.to_path_buf(), rel_path.to_path_buf());
-                    if self.blobs.oid_for(&file).is_some() {
-                        self.read_source(&file).map(Some)
-                    } else {
-                        Ok(None)
-                    }
-                })
-                .map_err(|cause| {
-                    IgnoreObservationError::new(root, IgnoreObservationOperation::Matcher, cause)
-                })
-            });
-            if let Err(error) = &result {
-                eprintln!("workspace ignore observation incomplete: {error}");
-            }
-            result
-        });
-        match observation {
-            Ok(ignore) => {
-                brokk_bifrost_core::analyzer::project_reads::publish_receipt(
-                    ignore.listing_receipt(),
-                );
-                Ok(ignore)
-            }
-            Err(error) => {
-                brokk_bifrost_core::analyzer::project_reads::publish_receipt(
-                    brokk_bifrost_core::analyzer::project_reads::ProjectReadReceipt {
-                        incomplete: Some(error.clone()),
-                        ..Default::default()
-                    },
-                );
-                Err(error.clone().into())
-            }
-        }
-    }
-
-    /// `file`'s bytes as the revision holds them, or `None` for a file this
-    /// image does not name -- whose disk read then fails, as it should.
-    ///
-    /// The inventory is consulted before the filesystem, never after. A source
-    /// file's on-disk copy is an empty placeholder that exists only so module
-    /// resolution can see the path (see `create_empty_source_files`), so
-    /// reading disk first would hand every caller an empty file.
-    fn revision_bytes(&self, file: &ProjectFile) -> Option<std::io::Result<Vec<u8>>> {
-        self.revision_bytes_from(file, &self.object_blobs)
-    }
-
-    fn fallback_revision_bytes(&self, file: &ProjectFile) -> Option<std::io::Result<Vec<u8>>> {
-        self.revision_bytes_from(file, &self.blobs)
-    }
-
-    fn revision_bytes_from(
-        &self,
-        file: &ProjectFile,
-        identities: &RevisionBlobIdentities,
-    ) -> Option<std::io::Result<Vec<u8>>> {
-        let oid = identities.oid_for(file)?;
-        Some(self.read_object_blob(file, oid))
-    }
-
-    fn read_object_blob(&self, file: &ProjectFile, oid: Oid) -> std::io::Result<Vec<u8>> {
-        self.objects.read_blob(oid).map_err(|error| {
-            std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("{}: {error}", file.rel_path().display()),
-            )
-        })
-    }
-}
-
-pub(crate) struct RevisionTempDir {
-    path: PathBuf,
-}
-
-impl RevisionTempDir {
-    fn new(label: &str) -> Result<Self, String> {
-        let base = std::env::temp_dir();
-        for attempt in 0..100 {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or_default();
-            let path = base.join(format!(
-                "bifrost-analyze-{}-{nanos}-{attempt}-{label}",
-                std::process::id()
-            ));
-            match create_private_dir(&path) {
-                Ok(()) => {
-                    set_private_dir_permissions(&path)?;
-                    // Project roots are canonical (`FilesystemProject::new`), and
-                    // tools such as `go list` report canonical directories. On
-                    // macOS the temp directory is under the `/var` ->
-                    // `/private/var` symlink, so an export rooted at the raw path
-                    // fails to join with what those tools report.
-                    let path = path.canonicalize().map_err(|err| {
-                        format!(
-                            "unable to resolve temp revision directory {}: {err}",
-                            path.display()
-                        )
-                    })?;
-                    return Ok(Self { path });
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => {
-                    return Err(format!(
-                        "unable to create temp revision directory {}: {err}",
-                        path.display()
-                    ));
-                }
-            }
-        }
-        Err("unable to create unique temp revision directory".to_string())
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for RevisionTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
-
 /// Export the changed files plus ambient ancestor manifests used to establish
 /// their package/crate identity. Callable discovery needs this bounded image,
 /// but does not resolve imported callees.
@@ -4649,290 +3534,6 @@ where
         written.push((rel, entry.id()));
     }
     Ok(written)
-}
-
-/// Export a complete immutable tree in one traversal.
-///
-/// The restricted exporter above starts from a small path set, where a
-/// `tree.get_path` per file is appropriate. A complete revision already has
-/// the tree walk in hand. Turning every walked path back into a fresh tree
-/// lookup, and re-running `mkdir` plus permission changes for each ancestor of
-/// every file, made deep 10k-file repositories spend minutes before analysis
-/// began. This walk reads each tree entry once and creates each directory once.
-fn export_complete_tree(
-    repo: &Repository,
-    tree: &git2::Tree,
-    root: &Path,
-) -> Result<Vec<(PathBuf, Oid)>, String> {
-    let _scope = brokk_bifrost_core::profiling::scope("RevisionImage::export_complete_tree");
-    let mut entries = Vec::new();
-    let mut failure = None;
-    let walk = tree.walk(TreeWalkMode::PreOrder, |parent, entry| {
-        let Some(name) = entry.name() else {
-            return TreeWalkResult::Ok;
-        };
-        let raw_path = format!("{parent}{name}");
-        let rel = match safe_tree_entry_path(&raw_path) {
-            Ok(rel) => rel,
-            Err(error) => {
-                failure = Some(error);
-                return TreeWalkResult::Abort;
-            }
-        };
-        if entry.kind() != Some(ObjectType::Blob) || !is_regular_file_mode(entry.filemode()) {
-            return TreeWalkResult::Ok;
-        }
-        entries.push((rel, entry.id()));
-        TreeWalkResult::Ok
-    });
-    if let Some(error) = failure {
-        return Err(error);
-    }
-    walk.map_err(|error| format!("unable to walk immutable revision tree: {error}"))?;
-
-    export_tree_entries(repo, root, entries, &[])
-}
-
-/// Export a tree-walk result while preserving lexical error reporting.
-///
-/// Keeping the one-pass walk separate from the selection predicate lets the
-/// complete exporter and the ecosystem-scoped exporter share the same safe
-/// path, directory, and blob handling without making the complete exporter
-/// depend on a filter.
-///
-/// The entries are returned with their blob ids: the caller hands them to the
-/// analyzer as the image's content identities, which is what keeps the
-/// analyzer from re-hashing bytes this function just wrote.
-fn export_tree_entries(
-    repo: &Repository,
-    root: &Path,
-    entries: Vec<(PathBuf, Oid)>,
-    alternate_object_dirs: &[PathBuf],
-) -> Result<Vec<(PathBuf, Oid)>, String> {
-    let mut created_dirs = HashSet::new();
-    for (rel, _) in &entries {
-        if let Some(parent) = root.join(rel).parent() {
-            create_private_dirs_cached(root, parent, &mut created_dirs)?;
-        }
-    }
-
-    // Git's batch protocol performs one pack traversal for the complete
-    // object stream. Calling libgit2's `Odb::read` independently for tens of
-    // thousands of blobs repeatedly re-enters pack lookup and delta setup;
-    // on dotnet/runtime that object-read shape alone took about 71 seconds.
-    // Keep the existing libgit2 implementation as a portable fallback. The
-    // destination is a new private temp image, so removing a partial batch
-    // before retrying cannot affect caller-owned files.
-    if let Err(error) = export_tree_entries_with_git(repo, root, &entries, alternate_object_dirs) {
-        profiling::note(format!(
-            "bulk Git revision export unavailable; falling back to libgit2: {error}"
-        ));
-        for (rel, _) in &entries {
-            let _ = fs::remove_file(root.join(rel));
-        }
-        export_tree_entries_with_libgit2(repo, root, &entries)?;
-    }
-
-    Ok(entries)
-}
-
-fn export_tree_entries_with_git(
-    repo: &Repository,
-    root: &Path,
-    entries: &[(PathBuf, Oid)],
-    alternate_object_dirs: &[PathBuf],
-) -> Result<(), String> {
-    let mut command = Command::new("git");
-    command
-        .arg("--git-dir")
-        .arg(repo.path())
-        .arg("cat-file")
-        .arg("--batch")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if !alternate_object_dirs.is_empty() {
-        let joined = std::env::join_paths(alternate_object_dirs)
-            .map_err(|error| format!("unable to encode trusted Git object directories: {error}"))?;
-        command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", joined);
-    }
-
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("unable to start `git cat-file --batch`: {error}"))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| "bulk Git exporter has no stdin".to_string())?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "bulk Git exporter has no stdout".to_string())?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| "bulk Git exporter has no stderr".to_string())?;
-
-    let mut requests = Vec::with_capacity(entries.len().saturating_mul(41));
-    for (_, oid) in entries {
-        writeln!(&mut requests, "{oid}")
-            .map_err(|error| format!("unable to prepare bulk Git request: {error}"))?;
-    }
-    let request_writer = std::thread::spawn(move || {
-        stdin
-            .write_all(&requests)
-            .map_err(|error| format!("unable to send bulk Git request: {error}"))
-    });
-    let stderr_reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let mut reader = stderr;
-        reader
-            .read_to_end(&mut bytes)
-            .map(|_| String::from_utf8_lossy(&bytes).trim().to_string())
-            .map_err(|error| format!("unable to read bulk Git diagnostics: {error}"))
-    });
-
-    let writer_threads = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .min(16);
-    let mut writers = Vec::with_capacity(writer_threads);
-    for _ in 0..writer_threads {
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<(PathBuf, Vec<u8>)>(2);
-        let writer_root = root.to_path_buf();
-        let handle = std::thread::spawn(move || -> Result<(), String> {
-            while let Ok((rel, contents)) = receiver.recv() {
-                write_private_file(&writer_root.join(rel), &contents)?;
-            }
-            Ok(())
-        });
-        writers.push((sender, handle));
-    }
-
-    let mut reader = BufReader::new(stdout);
-    let export_result = (|| {
-        for (index, (rel, expected_oid)) in entries.iter().enumerate() {
-            let mut header = String::new();
-            let bytes = reader.read_line(&mut header).map_err(|error| {
-                format!(
-                    "unable to read bulk Git header for `{}`: {error}",
-                    rel.display()
-                )
-            })?;
-            if bytes == 0 {
-                return Err(format!(
-                    "bulk Git output ended before blob `{}`",
-                    rel.display()
-                ));
-            }
-            let mut fields = header.split_ascii_whitespace();
-            let actual_oid = fields.next().ok_or_else(|| {
-                format!("bulk Git returned an empty header for `{}`", rel.display())
-            })?;
-            let kind = fields.next().ok_or_else(|| {
-                format!("bulk Git omitted the object kind for `{}`", rel.display())
-            })?;
-            let size = fields
-                .next()
-                .ok_or_else(|| format!("bulk Git omitted the object size for `{}`", rel.display()))?
-                .parse::<usize>()
-                .map_err(|error| {
-                    format!(
-                        "bulk Git returned an invalid size for `{}`: {error}",
-                        rel.display()
-                    )
-                })?;
-            if fields.next().is_some() || actual_oid != expected_oid.to_string() || kind != "blob" {
-                return Err(format!(
-                    "bulk Git returned unexpected header {:?} for blob `{}` ({expected_oid})",
-                    header.trim_end(),
-                    rel.display()
-                ));
-            }
-
-            let mut contents = vec![0; size];
-            reader.read_exact(&mut contents).map_err(|error| {
-                format!("unable to read bulk Git blob `{}`: {error}", rel.display())
-            })?;
-            let mut separator = [0_u8; 1];
-            reader.read_exact(&mut separator).map_err(|error| {
-                format!(
-                    "unable to read bulk Git separator for `{}`: {error}",
-                    rel.display()
-                )
-            })?;
-            if separator != *b"\n" {
-                return Err(format!(
-                    "bulk Git returned an invalid blob separator for `{}`",
-                    rel.display()
-                ));
-            }
-            writers[index % writers.len()]
-                .0
-                .send((rel.clone(), contents))
-                .map_err(|_| format!("bulk Git file writer stopped before `{}`", rel.display()))?;
-        }
-        Ok(())
-    })();
-
-    if export_result.is_err() {
-        let _ = child.kill();
-    }
-    let status = child
-        .wait()
-        .map_err(|error| format!("unable to wait for bulk Git exporter: {error}"))?;
-    request_writer
-        .join()
-        .map_err(|_| "bulk Git request writer panicked".to_string())??;
-    let diagnostics = stderr_reader
-        .join()
-        .map_err(|_| "bulk Git diagnostics reader panicked".to_string())??;
-    let writer_handles = writers
-        .into_iter()
-        .map(|(sender, handle)| {
-            drop(sender);
-            handle
-        })
-        .collect::<Vec<_>>();
-    let mut writer_result = Ok(());
-    for handle in writer_handles {
-        let result = handle
-            .join()
-            .map_err(|_| "bulk Git file writer panicked".to_string())?;
-        if writer_result.is_ok() {
-            writer_result = result;
-        }
-    }
-    export_result?;
-    writer_result?;
-    if !status.success() {
-        return Err(format!(
-            "bulk Git exporter exited with {status}: {diagnostics}"
-        ));
-    }
-    Ok(())
-}
-
-fn export_tree_entries_with_libgit2(
-    repo: &Repository,
-    root: &Path,
-    entries: &[(PathBuf, Oid)],
-) -> Result<(), String> {
-    let odb = repo
-        .odb()
-        .map_err(|error| format!("unable to open repository object database: {error}"))?;
-    for (rel, oid) in entries {
-        let object = odb
-            .read(*oid)
-            .map_err(|error| format!("unable to read blob `{}`: {error}", rel.display()))?;
-        write_private_file(&root.join(rel), object.data())?;
-    }
-    Ok(())
 }
 
 /// Inventory every regular file that can participate in the selected usage
@@ -5187,123 +3788,6 @@ fn create_private_dirs(root: &Path, parent: &Path) -> Result<(), String> {
     create_private_dirs_cached(root, parent, &mut HashSet::new())
 }
 
-fn create_private_dirs_cached(
-    root: &Path,
-    parent: &Path,
-    created_dirs: &mut HashSet<PathBuf>,
-) -> Result<(), String> {
-    let rel = parent.strip_prefix(root).map_err(|err| {
-        format!(
-            "unable to create directory outside revision root {}: {err}",
-            parent.display()
-        )
-    })?;
-    let mut current = root.to_path_buf();
-    for component in rel.components() {
-        current.push(component.as_os_str());
-        if !created_dirs.insert(current.clone()) {
-            continue;
-        }
-        match create_private_dir(&current) {
-            Ok(()) => set_private_dir_permissions(&current)?,
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                set_private_dir_permissions(&current)?
-            }
-            Err(err) => return Err(format!("unable to create {}: {err}", current.display())),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    let mut builder = fs::DirBuilder::new();
-    builder.mode(0o700);
-    builder.create(path)
-}
-
-#[cfg(not(unix))]
-fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    fs::create_dir(path)
-}
-
-#[cfg(unix)]
-fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|err| format!("unable to write {}: {err}", path.display()))?;
-    file.write_all(contents)
-        .map_err(|err| format!("unable to write {}: {err}", path.display()))?;
-    drop(file);
-    set_private_file_permissions(path)
-}
-
-#[cfg(not(unix))]
-fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), String> {
-    fs::write(path, contents)
-        .map_err(|err| format!("unable to write {}: {err}", path.display()))?;
-    set_private_file_permissions(path)
-}
-
-#[cfg(unix)]
-fn set_private_dir_permissions(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|err| {
-        format!(
-            "unable to set private permissions on {}: {err}",
-            path.display()
-        )
-    })
-}
-
-#[cfg(not(unix))]
-fn set_private_dir_permissions(_path: &Path) -> Result<(), String> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn set_private_file_permissions(path: &Path) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|err| {
-        format!(
-            "unable to set private permissions on {}: {err}",
-            path.display()
-        )
-    })
-}
-
-#[cfg(not(unix))]
-fn set_private_file_permissions(_path: &Path) -> Result<(), String> {
-    Ok(())
-}
-
-fn safe_tree_entry_path(name: &str) -> Result<PathBuf, String> {
-    let path = Path::new(name);
-    if path.as_os_str().is_empty() {
-        return Err("empty tree entry path".to_string());
-    }
-    if path
-        .components()
-        .all(|component| matches!(component, Component::Normal(_)))
-    {
-        Ok(path.to_path_buf())
-    } else {
-        Err(format!("unsafe tree entry path `{name}`"))
-    }
-}
-
-pub(crate) fn is_regular_file_mode(mode: i32) -> bool {
-    mode == i32::from(FileMode::Blob)
-        || mode == i32::from(FileMode::BlobGroupWritable)
-        || mode == i32::from(FileMode::BlobExecutable)
-}
-
 /// Build a throwaway analyzer over exactly `files` under a live project root.
 ///
 /// One production caller remains: [`worktree_import_expansion_targets`], whose
@@ -5316,12 +3800,12 @@ pub(crate) fn is_regular_file_mode(mode: i32) -> bool {
 /// The rule is about the *live root*, not about partiality or about immutable
 /// revisions. Every immutable path shares the repository's content-addressed
 /// cache: a `blast_radius` or `analyze_diff` endpoint image through
-/// [`build_revision_analyzer`] or [`build_file_dependency_analyzer`], a
+/// [`build_revision_analyzer_with_budget`] or [`build_file_dependency_analyzer`], a
 /// committed endpoint's import expansion through
-/// [`RevisionAnalyzer::over_partial_export`], and `correspond_revisions`
-/// through the first of those. A revision's facts are keyed by blob content and
-/// are reusable however few of its files one request happened to select; a
-/// live root's workspace projection is not.
+/// [`RevisionAnalyzer::over_partial_export`], and `correspond_revisions` through
+/// [`RevisionExport::build_workspace_with_cache`]. A revision's facts are keyed
+/// by blob content and are reusable across requests that select different files.
+/// A live root's workspace projection belongs to that workspace.
 pub(crate) fn build_analyzer(
     root: &Path,
     files: &[PathBuf],
@@ -5352,22 +3836,6 @@ pub(crate) struct RevisionAnalyzer {
     /// reach the image's resolver (`bounded_listing_resolver`) for as long as
     /// the analysis lives.
     _bounded_listing: Option<brokk_bifrost_analysis::analyzer::store::BoundedListingRegistration>,
-}
-
-fn build_with_revision_projection(
-    root: &Path,
-    cache: Option<&SharedAnalyzerCache>,
-    build: impl FnOnce()
-        -> Result<WorkspaceAnalyzer, brokk_bifrost_analysis::analyzer::store::StoreError>,
-) -> Result<
-    (WorkspaceAnalyzer, Option<WorkspaceProjectionLease>),
-    brokk_bifrost_analysis::analyzer::store::StoreError,
-> {
-    // Claimed before the build, so a build that fails partway still leaves no
-    // workspace rows naming this image's root behind.
-    let projection = cache.map(|cache| cache.claim_revision_workspace(root));
-    let workspace = build()?;
-    Ok((workspace, projection))
 }
 
 impl RevisionAnalyzer {
@@ -5482,19 +3950,6 @@ impl RevisionAnalyzer {
 /// worktree, or an earlier revision request is read instead of re-parsed.
 /// Without a usable cache the same build runs against an ephemeral store: the
 /// answers are identical, only the parse bill differs.
-pub(crate) fn build_revision_analyzer(
-    image: &RevisionImage,
-    cache: Option<&SharedAnalyzerCache>,
-    budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
-) -> Result<RevisionAnalyzer, RevisionImageBuildError> {
-    image.require_dependency_resolution()?;
-    RevisionAnalyzer::build_with_budget(image, cache, None, budget).map_err(|error| {
-        RevisionImageBuildError::Analyzer(format!(
-            "Failed to build diff endpoint analyzer: {error}"
-        ))
-    })
-}
-
 fn build_revision_analyzer_with_budget(
     image: &RevisionImage,
     cache: Option<&SharedAnalyzerCache>,
@@ -5669,6 +4124,10 @@ fn omit_endpoint(
                 continue;
             },
         };
+        if !adapter.package_identity_available(&file) {
+            incomplete.push(unavailable("source package identity unavailable"));
+            continue;
+        }
         let parsed = {
             let _phase = profiling::scope("diff_omit.declaration_projection");
             brokk_bifrost_core::profile_count!("diff_omit.projection_calls", 1);
@@ -7007,20 +5466,20 @@ pub fn correspond_revisions(
         retention_budget,
     )
     .map_err(|error| error.to_string())?;
-    let base_analyzer =
-        build_revision_analyzer(base_export.image(), Some(&cache), cache.retention_budget())?;
-    let target_analyzer = build_revision_analyzer(
-        target_export.image(),
-        Some(&cache),
-        cache.retention_budget(),
-    )?;
+    let build = |export: &RevisionExport| {
+        export
+            .build_workspace_with_cache(AnalyzerConfig::default(), &cache, cache.retention_budget())
+            .map_err(|error| format!("Failed to build diff endpoint analyzer: {error}"))
+    };
+    let base_analyzer = build(&base_export)?;
+    let target_analyzer = build(&target_export)?;
     let base = builder.acquire(
-        base_analyzer.analyzer(),
+        base_analyzer.workspace().analyzer(),
         commit_endpoint(base_export.commit_id())?,
         WorkspaceScope::whole_workspace(),
     );
     let target = builder.acquire(
-        target_analyzer.analyzer(),
+        target_analyzer.workspace().analyzer(),
         commit_endpoint(target_export.commit_id())?,
         WorkspaceScope::whole_workspace(),
     );
@@ -7652,6 +6111,59 @@ mod tests {
             .err()
             .expect("a cancelled diff must not return a partial result");
         assert!(error.contains("cancelled"), "{error}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14788: omit-mode diffs silently dropped declarations denied by package admission"
+    )]
+    fn go_omit_endpoint_records_denied_package_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = test_repo::init_repo(dir.path());
+        fs::create_dir(dir.path().join("pkg")).unwrap();
+        fs::write(dir.path().join("go.mod"), "module example.com/outer\n").unwrap();
+        fs::write(dir.path().join("pkg/go.mod"), [0xff]).unwrap();
+        fs::write(
+            dir.path().join("pkg/api.go"),
+            "package pkg\nfunc Changed() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("root.go"),
+            "package root\nfunc Healthy() {}\n",
+        )
+        .unwrap();
+        let commit = test_repo::commit_all(&repo, "Go package admission");
+        let paths = vec!["pkg/api.go".to_owned(), "root.go".to_owned()];
+        let image =
+            RevisionImage::materialize_symbols(&repo, Snapshot::Commit(commit), &paths, &[])
+                .unwrap();
+        let endpoint = crate::diff_analysis::omit_endpoint(
+            &image,
+            true,
+            None,
+            &CancellationToken::default(),
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        assert!(
+            endpoint
+                .symbols
+                .keys()
+                .any(|key| key.fqn == "example.com/outer.Healthy")
+        );
+        assert!(
+            endpoint
+                .symbols
+                .keys()
+                .all(|key| !key.fqn.ends_with(".Changed"))
+        );
+        assert!(endpoint.incomplete.iter().any(|gap| {
+            gap.detail.as_deref().is_some_and(|detail| {
+                detail.contains("pkg/api.go")
+                    && detail.contains("source package identity unavailable")
+            })
+        }));
     }
 
     #[test]
@@ -10320,7 +8832,7 @@ mod entry_point_tests {
         // The service opens this shared cache for every immutable endpoint;
         // keep the diagnostic on that exact path rather than validating only
         // the ephemeral-store variant.
-        let base_analyzer = build_revision_analyzer(
+        let base_analyzer = build_revision_analyzer_with_budget(
             &base_image,
             prepared.shared_cache(),
             &prepared.retention_budget,
@@ -10356,7 +8868,9 @@ mod entry_point_tests {
         drop(base_analyzer);
         let released_gc = brokk_bifrost_core::cache_gc::force_gc(&db_path, &repo, &root).unwrap();
         assert!(released_gc.ran);
-        assert_eq!(released_gc.analyzer_dropped, 1);
+        // The blob goes, and with it the released revision's own rows: collection
+        // now reclaims a retired revision, which it counts as dropped (#13570).
+        assert!(released_gc.analyzer_dropped >= 1, "{released_gc:?}");
 
         let analyzed = analyze_prepared_diff_with_endpoints(&prepared, false).unwrap();
         let deleted = analyzed
@@ -10747,6 +9261,134 @@ mod revision_correspondence_tests {
         assert!(
             cache_row_count(root, "blobs") > 0,
             "the unblocked run must have used the shared cache"
+        );
+    }
+
+    #[test]
+    fn revision_image_probe_exact_path_absence_handles_bounded_and_ignored_targets() {
+        use crate::diff_analysis::{ImageCheckout, RevisionImage, Snapshot};
+        use brokk_bifrost_core::analyzer::project::ProjectPathAbsence;
+        use std::collections::BTreeSet;
+        use std::path::Path;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repo = git2::Repository::init(root).unwrap();
+        let mut config = repo.config().unwrap();
+        config.set_str("user.name", "Test").unwrap();
+        config.set_str("user.email", "test@example.com").unwrap();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"rev_probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "#[path = \"unproven.inc\"]\nmod inc;\npub fn f() {}\n",
+        )
+        .unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let sig = repo.signature().unwrap();
+        let tree_absent = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let commit_absent = repo
+            .commit(Some("HEAD"), &sig, &sig, "absent", &tree_absent, &[])
+            .unwrap();
+
+        // Second commit: add src/unproven.inc
+        fs::write(root.join("src/unproven.inc"), "pub fn g() {}\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+            .unwrap();
+        index.write().unwrap();
+        let tree_present = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let parent_absent = repo.find_commit(commit_absent).unwrap();
+        let commit_present = repo
+            .commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                "present",
+                &tree_present,
+                &[&parent_absent],
+            )
+            .unwrap();
+
+        // Third commit: remove src/unproven.inc and ignore *.inc in .bifrostignore
+        fs::remove_file(root.join("src/unproven.inc")).unwrap();
+        fs::write(root.join(".bifrostignore"), "*.inc\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new(".bifrostignore")).unwrap();
+        index.remove_path(Path::new("src/unproven.inc")).unwrap();
+        index.write().unwrap();
+        let tree_ignored = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let parent_present = repo.find_commit(commit_present).unwrap();
+        let commit_ignored = repo
+            .commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                "ignored",
+                &tree_ignored,
+                &[&parent_present],
+            )
+            .unwrap();
+
+        let rust_langs = BTreeSet::from([brokk_bifrost_core::analyzer::Language::Rust]);
+        let image_absent = RevisionImage::materialize_file_dependencies(
+            &repo,
+            ImageCheckout::of_root(&repo),
+            Snapshot::Commit(commit_absent),
+            &rust_langs,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            image_absent
+                .project()
+                .0
+                .probe_exact_path_absence(Path::new("src/unproven.inc")),
+            ProjectPathAbsence::ProvenAbsent
+        );
+
+        let image_present = RevisionImage::materialize_file_dependencies(
+            &repo,
+            ImageCheckout::of_root(&repo),
+            Snapshot::Commit(commit_present),
+            &rust_langs,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            image_present
+                .project()
+                .0
+                .probe_exact_path_absence(Path::new("src/unproven.inc")),
+            ProjectPathAbsence::PresentOrUnproven
+        );
+
+        let image_ignored = RevisionImage::materialize(
+            &repo,
+            ImageCheckout::of_root(&repo),
+            Snapshot::Commit(commit_ignored),
+            None,
+            &[],
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            image_ignored
+                .project()
+                .0
+                .probe_exact_path_absence(Path::new("src/unproven.inc")),
+            ProjectPathAbsence::PresentOrUnproven
         );
     }
 }

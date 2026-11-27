@@ -308,6 +308,9 @@ fn execute_native_usages_with<Sets: AsRef<[RustReverseCandidateSet]>>(
                         "every distinct target has one candidate set"
                     );
                     let mut pending = NativeUsagePending::new(&targets);
+                    let mut advisories: Vec<
+                        brokk_bifrost_core::analyzer::usages::model::UsageAnalysisDiagnostic,
+                    > = Vec::new();
                     let mut target_start = 0;
                     for target_batch in targets.chunks(MAX_REVERSE_TARGETS_PER_BATCH) {
                         let Some(answers) = queries.inverse_for_candidates(
@@ -322,27 +325,66 @@ fn execute_native_usages_with<Sets: AsRef<[RustReverseCandidateSet]>>(
                             target_batch.iter().zip(answers).enumerate()
                         {
                             let target_index = target_start + batch_offset;
-                            if let EdgeCompleteness::Incomplete { reasons } = &answer.completeness {
-                                let frontier = candidate_sets[target_index].completion();
-                                let reason = if frontier != &brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Complete {
-                                    format!("selected reference enumeration is incomplete: {reasons:?}; frontier: {}",
-                                        brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::public_completion_details(frontier, |_| target.fq_name().to_string()))
-                                } else {
-                                    format!("selected reference enumeration is incomplete: {reasons:?}")
+                            for site in &answer.advisory_inactive_cfg_sites {
+                                let loc = match site.line {
+                                    Some(l) => format!("{}:{l}", site.file),
+                                    None => site.file.clone(),
                                 };
-                                pending.diagnostics.push(DIAGNOSTICS.diagnostic(
+                                advisories.push(DIAGNOSTICS.diagnostic(
                                     target,
-                                    if reasons.contains(
-                                        &brokk_bifrost_analysis::analyzer::structural::reference_edges::EdgeIncompleteReason::TimeBudgetExceeded,
-                                    ) {
-                                        "time_budget"
-                                    } else if frontier != &brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Complete {
-                                        "native_reverse_frontier_incomplete"
-                                    } else {
-                                        "native_reference_inventory_incomplete"
-                                    },
-                                    reason,
+                                    "inactive_cfg_site",
+                                    format!(
+                                        "candidate reference site to {} at {} is inactive under the selected Rust cfg (#[cfg({})])",
+                                        target.fq_name(),
+                                        loc,
+                                        site.cfg_predicate
+                                    ),
                                 ));
+                            }
+                            if let EdgeCompleteness::Incomplete { reasons } = &answer.completeness {
+                                let mut has_other_reason = false;
+                                for reason in reasons {
+                                    if let brokk_bifrost_analysis::analyzer::structural::reference_edges::EdgeIncompleteReason::InactiveCfgTarget(site) = reason {
+                                        let loc = match site.line {
+                                            Some(l) => format!("{}:{l}", site.file),
+                                            None => site.file.clone(),
+                                        };
+                                        pending.diagnostics.push(DIAGNOSTICS.diagnostic(
+                                            target,
+                                            "inactive_cfg_target",
+                                            format!(
+                                                "target {} is inactive under the selected Rust cfg (#[cfg({})] at {}); usages under that configuration were not enumerated",
+                                                target.fq_name(),
+                                                site.cfg_predicate,
+                                                loc
+                                            ),
+                                        ));
+                                    } else {
+                                        has_other_reason = true;
+                                    }
+                                }
+                                if has_other_reason {
+                                    let frontier = candidate_sets[target_index].completion();
+                                    let reason = if frontier != &brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Complete {
+                                        format!("selected reference enumeration is incomplete: {reasons:?}; frontier: {}",
+                                            brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::public_completion_details(frontier, |_| target.fq_name().to_string()))
+                                    } else {
+                                        format!("selected reference enumeration is incomplete: {reasons:?}")
+                                    };
+                                    pending.diagnostics.push(DIAGNOSTICS.diagnostic(
+                                        target,
+                                        if reasons.contains(
+                                            &brokk_bifrost_analysis::analyzer::structural::reference_edges::EdgeIncompleteReason::TimeBudgetExceeded,
+                                        ) {
+                                            "time_budget"
+                                        } else if frontier != &brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion::Complete {
+                                            "native_reverse_frontier_incomplete"
+                                        } else {
+                                            "native_reference_inventory_incomplete"
+                                        },
+                                        reason,
+                                    ));
+                                }
                             }
                             if let ControlFlow::Break(()) = pending
                                 .queue_target_edges::<RustUsageProjection<'_, '_>>(
@@ -390,10 +432,33 @@ fn execute_native_usages_with<Sets: AsRef<[RustReverseCandidateSet]>>(
                         queries: &mut *queries,
                         syntax_scope: &syntax_scope,
                         cancellation,
+                        targets: &targets,
+                        advisories: &mut advisories,
                         #[cfg(test)]
                         snippet_sources: &mut work.snippet_sources,
                     };
-                    project_pending_files(&mut projection, pending, scope, max_usages, cancellation)
+                    let projected = project_pending_files(
+                        &mut projection,
+                        pending,
+                        scope,
+                        max_usages,
+                        cancellation,
+                    )?;
+                    advisories.sort_by(|a, b| {
+                        (&a.fq_name, &a.strategy, &a.reason_kind, &a.reason).cmp(&(
+                            &b.fq_name,
+                            &b.strategy,
+                            &b.reason_kind,
+                            &b.reason,
+                        ))
+                    });
+                    advisories.dedup_by(|a, b| {
+                        a.fq_name == b.fq_name
+                            && a.strategy == b.strategy
+                            && a.reason_kind == b.reason_kind
+                            && a.reason == b.reason
+                    });
+                    Ok(projected.map(|result| (result, advisories)))
                 })();
                 #[cfg(test)]
                 {
@@ -403,12 +468,15 @@ fn execute_native_usages_with<Sets: AsRef<[RustReverseCandidateSet]>>(
             },
         );
         let (kind, reason) = match outcome {
-            RustSelectedReverseOutcome::Ready(Some(result)) => {
-                return GraphUsageOutcome::Resolved(with_route_evidence_gaps(
-                    result,
-                    primary,
-                    &read_incompleteness.captured_read_incompleteness(),
-                ));
+            RustSelectedReverseOutcome::Ready(Some((result, advisories))) => {
+                return GraphUsageOutcome::resolved_with_advisories(
+                    with_route_evidence_gaps(
+                        result,
+                        primary,
+                        &read_incompleteness.captured_read_incompleteness(),
+                    ),
+                    advisories,
+                );
             }
             RustSelectedReverseOutcome::Ready(None) => {
                 assert!(
@@ -479,6 +547,8 @@ struct RustUsageProjection<'a, 'scope> {
     queries: &'a mut dyn RustSelectedReverseQueries,
     syntax_scope: &'a AnalyzerQueryScope<'scope>,
     cancellation: &'a CancellationToken,
+    targets: &'a [CodeUnit],
+    advisories: &'a mut Vec<brokk_bifrost_core::analyzer::usages::model::UsageAnalysisDiagnostic>,
     #[cfg(test)]
     snippet_sources: &'a mut Vec<ProjectFile>,
 }
@@ -573,7 +643,22 @@ impl NativeUsageProjection for RustUsageProjection<'_, '_> {
                     ),
                 ));
             }
-            crate::analyzer::rust::site_activation::RustSiteActivation::Inactive => {
+            crate::analyzer::rust::site_activation::RustSiteActivation::Inactive { condition } => {
+                if !brokk_bifrost_rust::cfg::is_unsatisfiable(&condition) {
+                    let target = &self.targets[site.target_index];
+                    let rel = brokk_bifrost_analysis::path_utils::rel_path_string(file);
+                    let loc = format!("{rel}:{}", site.hit.line);
+                    self.advisories.push(DIAGNOSTICS.diagnostic(
+                        target,
+                        "inactive_cfg_site",
+                        format!(
+                            "candidate reference site to {} at {} is inactive under the selected Rust cfg (#[cfg({})])",
+                            target.fq_name(),
+                            loc,
+                            condition
+                        ),
+                    ));
+                }
                 return Ok(NativeUsageAdmission::Excluded);
             }
             crate::analyzer::rust::site_activation::RustSiteActivation::Active => {

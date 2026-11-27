@@ -588,3 +588,300 @@ salt refreshes the occurrence-backed include facts. Final number 0500 was assign
 by the native-engine coordinator; validate its landing order after the final
 master merge. #13040 adds its
 impl owner columns to this carrier in a later migration.
+
+Migration `0534-rust-unit-manifest-bindings.sql` adds discovery-owned manifest
+binding intervals for all selected Rust units. Cargo targets bind their exact
+manifest file version and detached units bind NULL. The Rust crate derivation
+token forces a reconcile to populate the table on upgrade. Each roster
+publishes an exact-revision receipt for its derivation identity alongside its
+intervals. Same-revision replacements retain their empty intervals and receive
+new binding IDs. The history seek skips empty intervals in its partial index
+and checks the selected interval's end once. Upgraded stores gain receipts on
+their first reconcile, so older
+retained revisions without a receipt answer Unpublished. A stale interval
+also fails validation against the selected configuration. Older writers can
+retire a workspace by deleting its revisions. Receipts and both Cargo and
+detached bindings cascade with their revision. Cargo bindings also cascade
+with their manifest file version. Child indexes bound both foreign-key probes.
+
+Migration `0543-rust-summary-symbolic-facts.sql` (#11173 M5) is
+COMPATIBLE: it adds `declaration_kind` to the Rust summary export rows and `exact_fqn`
+and `fqn_ambiguous` to the generated-name rows, and deletes the export rows (derived rows
+that rederive under the new derivation token). An older binary keeps its older versioned
+cache filename and refuses a newer user_version as DatabaseTooFarAhead if pointed directly
+at that store. The 0546 rebuild of the export table keeps `declaration_kind`.
+
+Migration `0544-unit-summary-consumed-reverse.sql` is COMPATIBLE: a covering
+lookup index from a consumed unit to the summary IDs that read it, and two
+nullable columns (`input_value_kind`, `input_value`) on
+`resolution_unit_summary_input_files` recording each declared input file's
+value. Rows written earlier hold NULL, which carried reuse treats as a
+mismatch. SQLite maintains the index for existing writers; no existing column, stored row, minimum schema
+floor or cache-state version changes. The final schema-object SHA still moves,
+because schema validation includes indexes. As for every migration, older
+binaries keep their older versioned cache filename and explicitly reject a
+newer user_version if pointed directly at that store; compatibility does not
+mean opening a future-version store with an older binary.
+
+Migration `0545-rust-summary-export-surface.sql` is COMPATIBLE: it adds the projection
+(`surface`, `test` or `production`) as a defaulted column of the Rust summary export rows
+and as the last column of their two partial unique indexes. The unique key was never a
+table constraint, so no table is rebuilt. Older INSERTs take the default, only `test` is
+written until #12409, and nothing uses ON CONFLICT on those indexes. The final
+schema-object SHA moves. It also adds the index `rust_resolution_unit_summary_exports_module`
+(summary, module, namespace, visibility, surface) for the readers of a module's public exports.
+
+Migration `0546-rust-summary-gap-references.sql` (#11187, #11173 Milestone 5) is
+BREAKING. It adds `rust_resolution_unit_summary_gap_references`, one row per endpoint
+that a gap's evidence names, in one published endpoint tuple (unit key, module path,
+kind, namespace, name, origin). A 'local' row is this unit's own location (member
+ordinal plus one typed coordinate) and publishes the key; a 'foreign' row names
+another unit's endpoint by value with no member, coordinate or allocated id of another
+publication. `occurrences` (the number of invocations that share an inventory key) is
+stored only on the owner's local row. A macro invoked by path has no head name in the
+evidence, so an inventory key may carry the empty name (a target never does). The migration also rebuilds
+`rust_resolution_unit_summary_exports` and `rust_resolution_unit_summary_trait_endpoints`
+to add the locality CHECKs (a foreign alias or trait endpoint carries no local member
+or declaration coordinate); SQLite cannot add a CHECK in place. The export rebuild keeps
+the `surface` column that 0545 adds and recreates both unique indexes with the exact
+definitions of 0545. Old Rust summary rows
+hold gap evidence in the old form and are not translated: every Rust unit summary and
+its children are deleted (explicitly, because foreign keys are off), and the Rust unit
+summaries are derived again from the unchanged topology and source rows. Other
+languages' summaries, source facts and topologies are untouched. The Rust unit-summary
+derivation version moves with it (50); the resolution bundle epoch does not, because no
+per-file product reads the rebuilt tables. As for every migration, an older
+binary keeps its older versioned cache filename and refuses a newer user_version if
+pointed directly at that store.
+
+Migration `0548-rust-symbolic-topology-references.sql` (#11187) is BREAKING.
+It rebuilds exports, binding alternatives, blockers and the three resolved impl
+endpoint families with nullable coordinates and row-local owner/unit keys.
+All Rust topologies and summaries are withdrawn explicitly (migration foreign
+keys are disabled); source facts and other languages remain intact. Because it
+runs after 0531, it first withdraws the derivation-owned package-route evidence
+(route reads, source and unit inputs, target claims, unavailable targets, route
+versions) and the claimed-path projection, since unit inputs name topologies.
+It recreates the two 0532 blob indexes on the tables it rebuilds. The first
+slice admits the symbolic columns; locality CHECKs are added when the remaining
+producers move to the symbolic form. Summary exports publish named declaration
+classes and multiplicity as interface facts, without dependent source reads.
+An older binary uses its older versioned store file and refuses user_version 0548
+when pointed directly at this store.
+
+Migration `0549-rust-reloadable-frontier-evidence.sql` (#13317) adds typed durable Rust frontier headers, provider identities, reader
+keys and footprints. A reader's key parts are SQL-readable JSONB arrays; capture
+rows and selected provider IDs are never persisted. Scalar32-byte digests bind
+each proof to its exact content and producer. Old stores have no proof rows;
+the first compatible derivation seeds them. Corrupt or undecodable proofs fail
+the request. Cache admission refusal may keep a complete loaded proof for the
+current request while retaining nothing across requests.
+
+Migration `0550-update-to-revision-candidate-isolation.sql` (#15006) is
+COMPATIBLE: it adds five tables only: `workspace_revision_high_water`
+(never-reused per-generation revision high-water mark, seeded from
+`MAX(revision)` in `workspace_revisions` and advanced on open if an older
+binary published a higher revision), `pending_candidate_revisions` (explicit
+durable crash-recovery records keyed by fence id and OS owner lock, rolled back
+on open only when the owner lock is free, never inferred from
+`workspace_heads`), and three `ON DELETE CASCADE` backup tables
+(`pending_candidate_rust_feature_discoveries`,
+`pending_candidate_rust_feature_projections`,
+`pending_candidate_rust_feature_projection_packages`) that preserve
+per-generation Rust feature rows across candidate rollback. Older binaries
+ignore these tables.
+
+Migration `0551-rust-summary-walk-state.sql` (#11173 M6-0) is COMPATIBLE: one
+additive child table and its header-update invalidation trigger. It changes no
+existing CHECK or column meaning. Missing state is Unknown: a retained or
+reopened Rust summary must fully derive instead of claiming broad completeness
+with invented false values. Older header writers invalidate only the new child;
+they do not change existing rows or answers.
+
+Migration `0552-rust-summary-walk-rows.sql` (#11173 M6-0, compatible) adds Rust
+summary walk receipts, per-family digests and typed evidence rows. Existing
+summaries keep their rows and have no walk receipt until rederived. Updating a
+Rust summary header clears its receipt and evidence. It follows the separate
+walk-state migration (0551).
+
+Migration `0554-rust-summary-manifest-set.sql` (#11173 M6-0 PR #2) is
+COMPATIBLE: adds `rust_workspace_manifest_versions` and
+`rust_snapshot_manifest_set_digests` plus fail-closed `AFTER` invalidation
+and selection-epoch triggers. Missing or `never_computed` rows fall back to the
+authoritative `workspace_file_versions` / `workspace_input_sources` scan.
+
+Migration `0558-rust-package-route-input-intervals.sql` is breaking
+for older writers. It replaces the package witness tables with children of
+independent input intervals and creates exact revision publication receipts.
+It preserves phase-1 route outputs and selected facts. It clears the
+uncertified claim projection and imports no receipts, so reconciliation
+rebuilds the witness families and claim projection from selected facts.
+
+A route receipt with `complete=1` certifies coverage for the exact revision
+and producer. With `complete=0`, it records a finished partial publication
+that a warm reconcile can reuse while coverage readers fail closed.
+
+The active attempt names the workspace, generation, head revision, and
+projection incarnation that own topology and summary wave writes. The final
+transaction certifies the live topology set, records the completed attempt
+on the crate marker, and removes the active row. An interrupted attempt
+preserves the previous completed marker and receipt. Its active row excludes
+same-revision receipt reuse until replay succeeds. An imported marker starts
+without an attempt ID. Candidate rollback also restores the predecessor's
+completed attempt when it was usable before the candidate.
+
+Migration `0560-rust-extern-macro-use-scope.sql` (#14875) is COMPATIBLE: adds
+nullable `macro_use_scope` and `macro_use_names` (JSONB array) columns to
+`source_rust_import_contexts` and exposes them on `source_rust_import_targets`.
+Older binaries leave both columns `NULL`, and readers fail closed to `All`
+whenever `is_extern_crate = 1` and `macro_use_scope IS NULL`.
+
+Migration `0562-rust-frontier-footprint-digest.sql` (#15125) is COMPATIBLE.
+It adds a nullable per-reader footprint digest. Legacy rows keep NULL and
+miss reuse until regenerated. Current-producer rows must carry the digest.
+
+Migration `0563-closed-version-reclaim.sql` (#13570) is BREAKING. It adds
+`workspace_revisions.retiring` (0 live, 1 marked with the lease rescan pending,
+2 retired; readers accept only 0), the `reclaiming` publication state of summary and
+topology headers, partial indexes on closed versions and on
+`resolution_unit_summary_consumed_units.consumed_summary_id` (the SET NULL referrer
+batches of reclamation would otherwise scan that table), and on
+`rust_crate_versions.manifest_file_version_id` (closed file-version pruning probes
+this NO ACTION referrer by file id alone), and indexes on GC-owned tables
+for every otherwise unindexed incoming foreign-key probe (including Rust
+summary manifest and JVM source-root/project/gap file references), plus a
+retiring=2 root partial index for the shared payload walk and full leading
+revision keys on the five interval-anchor guard tables. It rebuilds the two header
+tables with `AUTOINCREMENT` so a deleted id is never handed out again. An older
+binary does not write revision leases, does not read `retiring`, and its CHECK
+constraints reject `reclaiming`. Nothing but the version fence keeps it away: the
+store file is named by schema version (`cache_db_file_name_for_version`), the
+upgrade copies the older file and leaves it as the older binary wrote it, and a
+file whose `user_version` exceeds a binary's own is refused as
+`DatabaseTooFarAhead`. The header rebuild stages rows in TEMP tables, drops and
+creates the tables under their own names and recreates their selection-epoch
+triggers, because a rename would re-parse the trigger bodies of other tables while
+the table is missing. The migration runs with foreign keys off, so child rows are
+not cascaded away, and its foreign key check proves they still match.
+
+The additional FK-probe indexes in 0563 are individually compatible: they add
+access paths without changing rows, keys, constraints, or identity semantics.
+The migration as a whole remains breaking for the lease/retirement and header
+identity changes described above. The revision incarnation witness and its
+no-direct-delete trigger are unchanged; a retired parent retained as an interval
+anchor keeps that one scalar identity row while GC reclaims its exact payload.
+
+
+Migration 0563 also fences selection-owned C# compilation and dependency
+sets with `reclaiming` (0 reusable, 1 owned by GC). GC alone sets it in the
+same locked transaction as the no-non-retired-selection check. Selection
+DELETE/UPDATE triggers no longer delete sets; the shared leaf-first payload
+walk drains them before bounded selection/set deletion. Partial unique indexes
+apply input identity only to reusable rows; publishers exclude reclaiming rows
+and create a fresh same-digest set without waiting. The two reclaiming partial
+indexes serve repeated GC root selection. No digest tombstoning is needed:
+0563 is already BREAKING, so older binaries open their own versioned file and
+refuse this file as DatabaseTooFarAhead; they can never see a reclaiming set.
+Scoped overlay and acquired Cargo input records keep their existing owners;
+they are not orphan derived evidence. Newest never-selected C# sets retain
+the prior reuse policy; superseded ones use the same bounded walk.
+
+
+Migration 0563's summary/provider selection-epoch triggers skip retired
+(`retiring=2`) revisions. Live and pending (`0`/`1`) revisions still receive
+epoch invalidation. A closed version spanning retired history therefore does
+not recreate thousands of epochs that GC would immediately discard. The closed-version
+reclamation walk also requires empty cascade/SET NULL payload in
+the same statement; newly eligible intervals wait for a subsequent walk.
+Summary/topology root deletion uses the shared payload statement limit and
+batch budget. A newest unselected C# set is retained only while its workspace,
+language and generation still have revision context; discarded diff images
+are eligible for the same bounded set reclamation without extra persisted state.
+
+The workspace_revisions_observable partial index covers only live/pending
+revision keys; epoch triggers explicitly seek it so skipping retired rows
+does not still scan the retired history per deleted summary child.
+
+
+All 15 new FK/anchor/origin indexes in 0563 use a value-preserving unary `+` on
+the leading column and a `+key IS NOT NULL` partial predicate. GC matches the
+expression explicitly; ordinary production reader equalities cannot seek or
+scan these GC-only indexes. A plain `key IS NOT NULL` predicate alone is not
+isolation: SQLite infers it from reader equalities. The expression does not
+cast text workspace IDs or change stored identities. Partial predicates on
+nullable raw columns remain explicitly implied by GC SQL. Lifecycle indexes
+(closed/reclaiming/retired/observable/reusable) retain their own predicates;
+recreated existing reader indexes retain their definitions.
+
+The bounded explicit GC guards and payload walk use expression seeks for
+these keys. Blob referrers covered by the ordinary indexes from 0532 use
+those indexes for both explicit guards and SQLite FK probes. Guard tests
+check both statistics states, full explicit anchor seeks, and reader isolation.
+
+Rust walk occurrences and scopes are reclaimed leaves first, so their parent
+checks stay valid. The walk-state and receipt invalidation triggers skip
+GC tombstones. The collector drains the retired manifest-set digest before
+cleaning selection epochs, and keeps a revision anchor while its manifest
+intervals survive.
+
+
+Both selection-owned set tables use INTEGER PRIMARY KEY AUTOINCREMENT in 0563,
+so a collected publication address cannot be automatically reassigned. Staged
+existing IDs are retained and seed the allocator's sequence. A captured C#
+publication is also fenced by its output digest and current derivation in a
+single WAL snapshot; cached handles recheck that fence on every access. Owner
+environment reads additionally require the captured set ID, so independently
+reused compilation IDs cannot alias another publication. Dependency evidence
+reads resolve selection and digest under their existing revision-pinned guard (whose immutable revision
+selection prevents GC), and overlay captures keep their own lifetime; their addresses now also
+never automatically repeat. Newer reusable C# sets supersede unselected sets
+across derivation identities within the same workspace/language/generation,
+using the reusable index's domain prefix.
+
+
+Migration 0563 places each selection-set reclaiming fence immediately after its
+integer address. C# output_digest also precedes the diagnostic gaps JSONB, so
+point identity/reclamation probes never traverse the payload's overflow pages.
+Dependency evidence keeps its fence ahead of the input digest text as well.
+These column-order changes are part of the existing BREAKING table rebuild.
+
+The Go context origin dependency uses go_context_publications_gc_origin, an
+expression-keyed partial index isolated from ordinary readers. GC must seek
+these logical interval references as well as schema-declared foreign keys.
+
+
+Migration 0563 also makes Go publication addresses AUTOINCREMENT; captured
+publication fences check selection, digest, workspace/generation and interval
+in the same read transaction before using the origin.
+
+Dependency evidence sets declare ownership_kind explicitly: selection_owned
+sets belong to revision-selection GC; separately_owned scoped overlays and
+acquired inputs retain their existing owner-driven cleanup until #14538.
+The DEFAULT is separately_owned, including existing unselected bound rows:
+older/unknown publishers cannot prove selection ownership, and bound digests
+cannot distinguish a live scoped set from orphaned disk evidence. Only rows
+with a retained selection are backfilled as selection_owned. Production
+publishers must declare the kind and never rely on this conservative default.
+This ownership default does not change 0563's overall BREAKING classification
+for the retirement/reclaiming state and identity changes documented above.
+
+Migration `0564-rust-summary-inventory-decisions.sql` (#14160)
+is COMPATIBLE. It adds Rust summary-owned origin decisions, blocker edges,
+and independently expected module name coverage. The summary seal is written
+with its children. Older Rust summaries get no backfill and carry no seal.
+All rows retire with the summary.
+
+Migration `0567-drop-rust-gap-references-endpoint-index.sql` (#15545)
+is COMPATIBLE. It drops the secondary endpoint index on Rust summary gap
+references. Readers can seek by the primary key, and existing rows are
+preserved.
+
+Migration `0568-rust-per-placement-root-routes.sql` (#11173) is **COMPATIBLE**.
+It adds immutable Rust placement route products and revision coverage certificates.
+A seal can certify zero routes. An absent certificate leaves route coverage unavailable.
+
+Migration `0569-rust-frontier-footprints-pk-order.sql` (#15546) adds an empty
+primary-key-ordered footprint table in O(1) startup DDL. The new v4 producer
+domain makes legacy v3 evidence miss fail closed. Background cache GC drains
+legacy footprint leaves in bounded batches and retains live-owner v3 metadata
+headers until replacement or expiry.

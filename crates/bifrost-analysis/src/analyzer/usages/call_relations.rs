@@ -202,6 +202,7 @@ pub enum CallDispatchBoundaryKind {
     /// text is retained when the resolver produced one, so a fully-qualified
     /// unmaterialized external callee can still bind an activated summary (#1978).
     External {
+        from_import_boundary: bool,
         callee_text: Option<Box<str>>,
         /// Canonical Java owner proven by the definition resolver to be the
         /// call's type qualifier rather than a runtime receiver. Other
@@ -341,6 +342,9 @@ pub struct CallDispatchLookup {
     pub diagnostic_kinds: Vec<Box<str>>,
     #[doc(hidden)]
     pub work: CallRelationWork,
+    /// One-time canonicalization work for a language dispatch memo receipt.
+    #[doc(hidden)]
+    pub receipt_retain_work: crate::analyzer::semantic::SemanticWork,
 }
 
 /// One external callable selected by exact call-site dispatch, including the
@@ -428,13 +432,82 @@ impl CallDispatchLookup {
 /// supplies the parsed source call; the registered language adapter decides
 /// whether it has a structured special case before generic reference lookup.
 #[doc(hidden)]
-/// Per-file memo map shared by every `dispatch_special_call_site` call of one
-/// dispatch batch or file session, keyed by the tree root node id. A language
-/// hook that derives a whole-file fact for one call stores it here so the
-/// remaining calls of the batch reuse it instead of recomputing per call.
-/// Owned by the batch or session, so it cannot grow with the workspace or
-/// cross queries.
-pub type SpecialDispatchMemos = HashMap<usize, Arc<dyn std::any::Any + Send + Sync>>;
+/// Optional facts of one exact-source file window. The syntax owner keeps
+/// the tree identities live for the lifetime of these entries.
+#[derive(Default)]
+pub struct SpecialDispatchMemos {
+    tree: HashMap<usize, Arc<dyn std::any::Any + Send + Sync>>,
+    named: HashMap<(usize, String), NamedDispatchMemo>,
+}
+
+struct NamedDispatchMemo {
+    value: Arc<dyn std::any::Any + Send + Sync>,
+    charge: brokk_bifrost_core::retention_budget::AllocationCharge,
+}
+
+impl SpecialDispatchMemos {
+    pub fn get(&self, tree: &usize) -> Option<&Arc<dyn std::any::Any + Send + Sync>> {
+        self.tree.get(tree)
+    }
+
+    pub fn insert(&mut self, tree: usize, value: Arc<dyn std::any::Any + Send + Sync>) {
+        self.tree.insert(tree, value);
+    }
+
+    #[doc(hidden)]
+    pub fn named<T: Send + Sync + 'static>(&self, root: usize, name: &str) -> Option<&T> {
+        self.named
+            .get(&(root, name.to_owned()))?
+            .value
+            .downcast_ref()
+    }
+
+    #[doc(hidden)]
+    pub fn insert_named<T: Send + Sync + 'static>(
+        &mut self,
+        root: usize,
+        name: &str,
+        value: T,
+        payload_bytes: usize,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        use brokk_bifrost_core::retention_budget::AllocationCharge;
+        let name = name.to_owned();
+        let bytes = payload_bytes
+            .saturating_add(allocation_size(
+                std::mem::size_of::<T>() + 2 * std::mem::size_of::<usize>(),
+            ))
+            .saturating_add(allocation_size(name.capacity()))
+            .saturating_add(4 * std::mem::size_of::<((usize, String), NamedDispatchMemo)>());
+        let charge = AllocationCharge::acquire(budget, bytes);
+        if charge.is_charged() {
+            self.named.insert(
+                (root, name),
+                NamedDispatchMemo {
+                    value: Arc::new(value),
+                    charge,
+                },
+            );
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn remove_named(&mut self, root: usize, name: &str) {
+        self.named.remove(&(root, name.to_owned()));
+    }
+
+    fn named_retained_bytes(&self) -> usize {
+        self.named
+            .values()
+            .map(|entry| entry.charge.bytes() as usize)
+            .sum()
+    }
+
+    fn discard_named(&mut self) {
+        self.named = HashMap::default();
+    }
+}
 
 pub struct CallDispatchLanguageRequest<'a> {
     #[doc(hidden)]
@@ -464,18 +537,225 @@ pub struct CallDispatchLanguageRequest<'a> {
 use brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxForest;
 use brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxStop;
 
+/// One outer request's exact dispatch syntax (#15180).
+///
+/// A dispatch session parses its whole file for the first call it resolves.
+/// `DispatchOracle::resolve_call` opens a session per call, and a typestate
+/// compile builds an oracle per operation, so without this memo one compile
+/// parsed a file once per dispatched call. The parse depends on the file's
+/// path, its language and the exact source only, so within one outer request
+/// each file is parsed once.
+///
+/// The memo is a resource of the outer request, carried to its workers and
+/// closed with it. It is not in the analyzer's query-scope memos, which
+/// overlapping requests share until the last of them ends. Its entries live
+/// in request-private regions of the analyzer owner's retention budget, which
+/// invalidate when the request closes or drops; eviction under pressure means
+/// another parse.
+struct RequestDispatchSyntax {
+    /// One region per retention owner; `None` once the request has closed,
+    /// so a session still parsing then keeps nothing.
+    regions: Mutex<Option<Vec<DispatchSyntaxRegion>>>,
+    // How many files were parsed under the memo; no answer depends on it.
+    parses: std::sync::atomic::AtomicUsize,
+}
+
+type DispatchSyntaxRegion = (
+    brokk_bifrost_core::retention_budget::RetentionBudget,
+    brokk_bifrost_core::retention_budget::BudgetRegion<
+        ParsedDispatchSyntaxKey,
+        ParsedDispatchSyntax,
+    >,
+);
+
+impl Default for RequestDispatchSyntax {
+    fn default() -> Self {
+        Self {
+            regions: Mutex::new(Some(Vec::new())),
+            parses: std::sync::atomic::AtomicUsize::default(),
+        }
+    }
+}
+
+impl brokk_bifrost_core::analyzer::outer_request::RequestResource for RequestDispatchSyntax {
+    fn close(&self) {
+        self.invalidate();
+    }
+}
+
+impl Drop for RequestDispatchSyntax {
+    fn drop(&mut self) {
+        self.invalidate();
+    }
+}
+
+impl RequestDispatchSyntax {
+    /// The current outer request's memo; `None` outside a request or once it
+    /// has closed.
+    fn current() -> Option<Arc<Self>> {
+        crate::analyzer::i_analyzer::current_outer_request()?
+            .resource::<Self, std::convert::Infallible>(
+                brokk_bifrost_core::analyzer::outer_request::RequestEntryKey::DispatchSyntax,
+                || Ok(Arc::default()),
+            )
+            .ok()
+    }
+
+    fn invalidate(&self) {
+        let closed = self
+            .regions
+            .lock()
+            .expect("request dispatch syntax poisoned")
+            .take();
+        for (_, region) in closed.into_iter().flatten() {
+            region.invalidate_all();
+        }
+    }
+
+    /// This request's private region of `analyzer`'s retention owner; `None`
+    /// when the analyzer has no active query or the request has closed.
+    fn region(
+        &self,
+        analyzer: &dyn IAnalyzer,
+    ) -> Option<
+        brokk_bifrost_core::retention_budget::BudgetRegion<
+            ParsedDispatchSyntaxKey,
+            ParsedDispatchSyntax,
+        >,
+    > {
+        let registry = analyzer.owned_lookup_memo()?;
+        let budget = registry.owner();
+        let mut regions = self
+            .regions
+            .lock()
+            .expect("request dispatch syntax poisoned");
+        let regions = regions.as_mut()?;
+        if let Some((_, region)) = regions.iter().find(|(owner, _)| owner.ptr_eq(budget)) {
+            return Some(region.clone());
+        }
+        let region = budget.region("request-dispatch-syntax", None);
+        regions.push((budget.clone(), region.clone()));
+        Some(region)
+    }
+
+    /// Keep `parsed` unless the request has closed. The check and the insert
+    /// hold the lock `invalidate` takes, so no entry lands after it. A closed
+    /// request or a refused admission hands the parse back request-owned.
+    fn insert(
+        &self,
+        region: &brokk_bifrost_core::retention_budget::BudgetRegion<
+            ParsedDispatchSyntaxKey,
+            ParsedDispatchSyntax,
+        >,
+        key: ParsedDispatchSyntaxKey,
+        parsed: ParsedDispatchSyntax,
+    ) -> brokk_bifrost_core::retention_budget::BudgetedValue<ParsedDispatchSyntax> {
+        let regions = self
+            .regions
+            .lock()
+            .expect("request dispatch syntax poisoned");
+        if regions.is_some() {
+            region.insert(key, parsed)
+        } else {
+            brokk_bifrost_core::retention_budget::BudgetedValue::request_only(parsed)
+        }
+    }
+}
+
+/// Files the current outer request parsed for exact dispatch.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn dispatch_syntax_parses_for_test() -> usize {
+    crate::analyzer::i_analyzer::current_outer_request()
+        .and_then(|request| {
+            request.resource_if_present::<RequestDispatchSyntax>(
+                &brokk_bifrost_core::analyzer::outer_request::RequestEntryKey::DispatchSyntax,
+            )
+        })
+        .map_or(0, |memo| {
+            memo.parses.load(std::sync::atomic::Ordering::Relaxed)
+        })
+}
+
+/// One exact source snapshot of a file.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ParsedDispatchSyntaxKey {
+    file: ProjectFile,
+    language: Language,
+    source: ContentIdentity,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for ParsedDispatchSyntaxKey {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.file.retained_bytes()
+    }
+}
+
+/// A file's primary tree and the embedded forest parsed from it, with the
+/// read receipt of the parse. The entry owns both, and a session borrows them
+/// through the budgeted handle it holds. It keeps no source text.
+struct ParsedDispatchSyntax {
+    primary: tree_sitter::Tree,
+    forest: EmbeddedSyntaxForest,
+    source_bytes: usize,
+    receipt: crate::analyzer::common::QueryCacheBuildReceipt,
+}
+
+/// The shared prepared-syntax estimate for the primary tree and for each
+/// embedded fragment, as `PreparedMacroSource` charges its trees. That
+/// estimate includes the pinned source text, which this entry does not hold,
+/// so it errs high.
+impl brokk_bifrost_core::retention_budget::RetainedBytes for ParsedDispatchSyntax {
+    fn retained_bytes(&self) -> usize {
+        use crate::analyzer::tree_sitter_analyzer::prepared_syntax_retained_bytes;
+        std::mem::size_of::<Self>()
+            + prepared_syntax_retained_bytes(self.source_bytes)
+            + self.forest.retained_structure_bytes()
+            + self
+                .forest
+                .trees()
+                .iter()
+                .map(|fragment| {
+                    prepared_syntax_retained_bytes(
+                        fragment
+                            .range
+                            .end_byte
+                            .saturating_sub(fragment.range.start_byte),
+                    )
+                })
+                .sum::<usize>()
+            + self.receipt.allocated_bytes()
+    }
+}
+
 /// File-local syntax authority shared by serial and batched exact dispatch.
-struct CallDispatchSyntax {
-    primary: Arc<tree_sitter::Tree>,
-    forest: Arc<EmbeddedSyntaxForest>,
-    source_owner: Option<
-        brokk_bifrost_core::retention_budget::BudgetedValue<
+enum CallDispatchSyntax {
+    /// Parsed for this session alone: outside a request, or by a parse the
+    /// request may not share.
+    Session {
+        primary: tree_sitter::Tree,
+        forest: EmbeddedSyntaxForest,
+    },
+    /// A macro language's prepared source and its complete embedded forest.
+    Macro {
+        source: brokk_bifrost_core::retention_budget::BudgetedValue<
             super::prepared_macro_source::PreparedMacroSource,
         >,
-    >,
+        forest: Arc<EmbeddedSyntaxForest>,
+    },
+    /// The request's parse of this file. An entry evicted while the session
+    /// reads it stays charged to the budget until this handle drops.
+    Request(brokk_bifrost_core::retention_budget::BudgetedValue<ParsedDispatchSyntax>),
 }
 
 impl CallDispatchSyntax {
+    /// The exact dispatch syntax of `file`, parsed once per outer request.
+    ///
+    /// A language with macro source answers from its own request memo. For
+    /// every other language a hit replays the reads of the parse that filled
+    /// the entry into the caller's capture. A parse that failed, stopped, or
+    /// depended on execution or budget is used once and not published.
+    /// Outside a request every call parses.
     fn parse(
         analyzer: &dyn IAnalyzer,
         file: &ProjectFile,
@@ -497,50 +777,115 @@ impl CallDispatchSyntax {
             }
             return Self::from_prepared_macro_source(backing).map(Some);
         }
-        let Some(primary) = parse_tree_for_language(file, language, source) else {
-            return Ok(None);
+        let memo = RequestDispatchSyntax::current().and_then(|memo| {
+            let region = memo.region(analyzer)?;
+            let key = ParsedDispatchSyntaxKey {
+                file: file.clone(),
+                language,
+                source: ContentIdentity::hash_bytes(source.as_bytes()),
+            };
+            Some((memo, region, key))
+        });
+        let note = |reused: bool| {
+            crate::profiling::note_with(|| {
+                format!(
+                    "call_dispatch.syntax file={file} source_bytes={} reused={reused}",
+                    source.len()
+                )
+            });
         };
-        if let Some(support) = support
-            && let Some(backing) =
-                support.exact_macro_source(&Arc::from(source), &primary, cancellation)?
-        {
-            return Self::from_prepared_macro_source(backing).map(Some);
+        if let Some((memo, region, key)) = &memo {
+            if let Some(parsed) = region.get(key) {
+                // The parse's reads belong to every session that uses it.
+                parsed.receipt.replay();
+                note(true);
+                return Ok(Some(Self::Request(
+                    brokk_bifrost_core::retention_budget::BudgetedValue::Retained(parsed),
+                )));
+            }
+            memo.parses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let spec = crate::analyzer::structural_spec_for(language)
-            .expect("a parsed language has a structural specification");
-        let forest =
-            EmbeddedSyntaxForest::parse(spec, primary.root_node(), source, 200_000, cancellation)?;
-        Ok(Some(Self {
-            primary: Arc::new(primary),
-            forest: Arc::new(forest),
-            source_owner: None,
-        }))
+        note(false);
+        let parse = || -> Result<Option<Self>, EmbeddedSyntaxStop> {
+            let Some(primary) = parse_tree_for_language(file, language, source) else {
+                return Ok(None);
+            };
+            if let Some(support) = support
+                && let Some(backing) =
+                    support.exact_macro_source(&Arc::from(source), &primary, cancellation)?
+            {
+                return Self::from_prepared_macro_source(backing).map(Some);
+            }
+            let spec = crate::analyzer::structural_spec_for(language)
+                .expect("a parsed language has a structural specification");
+            let forest = EmbeddedSyntaxForest::parse(
+                spec,
+                primary.root_node(),
+                source,
+                200_000,
+                cancellation,
+            )?;
+            Ok(Some(Self::Session { primary, forest }))
+        };
+        let Some((memo, region, key)) = memo else {
+            return parse();
+        };
+        let (parsed, receipt) = crate::analyzer::common::capture_query_cache_build(analyzer, parse);
+        let publish = receipt.request_memo_admissible()
+            && receipt.unattributed_reads() == 0
+            && !cancellation.is_some_and(CancellationToken::is_cancelled);
+        Ok(match parsed? {
+            Some(Self::Session { primary, forest }) if publish => Some(Self::Request(memo.insert(
+                &region,
+                key,
+                ParsedDispatchSyntax {
+                    primary,
+                    forest,
+                    source_bytes: source.len(),
+                    receipt,
+                },
+            ))),
+            parsed => parsed,
+        })
     }
 
     fn from_prepared_macro_source(
-        backing: brokk_bifrost_core::retention_budget::BudgetedValue<
+        source: brokk_bifrost_core::retention_budget::BudgetedValue<
             super::prepared_macro_source::PreparedMacroSource,
         >,
     ) -> Result<Self, EmbeddedSyntaxStop> {
-        Ok(Self {
-            primary: backing.prepared.shared_tree(),
-            forest: backing.embedded.clone()?,
-            source_owner: Some(backing),
+        Ok(Self::Macro {
+            forest: source.embedded.clone()?,
+            source,
         })
+    }
+
+    fn primary(&self) -> &tree_sitter::Tree {
+        match self {
+            Self::Session { primary, .. } => primary,
+            Self::Macro { source, .. } => source.prepared.tree(),
+            Self::Request(parsed) => &parsed.primary,
+        }
     }
 
     fn macro_inventory(
         &self,
         tree: &tree_sitter::Tree,
     ) -> Option<&brokk_bifrost_rust::macro_matcher::MacroDefinitionInventory> {
-        self.source_owner
-            .as_ref()
-            .map(|source| source.macro_inventory(tree).as_ref())
+        match self {
+            Self::Macro { source, .. } => Some(source.macro_inventory(tree).as_ref()),
+            Self::Session { .. } | Self::Request(_) => None,
+        }
     }
 
     fn tree(&self, range: &Range) -> &tree_sitter::Tree {
-        self.forest
-            .tree_for_range(&self.primary, range.start_byte, range.end_byte)
+        let forest = match self {
+            Self::Session { forest, .. } => forest,
+            Self::Macro { forest, .. } => forest,
+            Self::Request(parsed) => &parsed.forest,
+        };
+        forest.tree_for_range(self.primary(), range.start_byte, range.end_byte)
     }
 }
 
@@ -663,6 +1008,8 @@ pub enum CallRelationDiagnosticCode {
     CandidateLimit,
     AnalysisFailed,
     ExternalBoundary,
+    InactiveCfgTarget,
+    InactiveCfgSite,
 }
 
 /// Presentation coordinates are deliberately excluded from answer identity.
@@ -739,9 +1086,9 @@ impl CallRelationCanonicalTarget {
 /// Aliases are used only while projecting evidence inside the selected query.
 /// The returned canonical payloads never retain them.
 pub fn call_relation_completion_semantics(
-    completion: &crate::analyzer::resolution::model::ResolutionCompletion,
-) -> Vec<crate::analyzer::resolution::model::SemanticId> {
-    use crate::analyzer::resolution::model::ResolutionCompletion;
+    completion: &brokk_bifrost_store_api::resolution::ResolutionCompletion,
+) -> Vec<brokk_bifrost_store_api::resolution::SemanticId> {
+    use brokk_bifrost_store_api::resolution::ResolutionCompletion;
     let ResolutionCompletion::Incomplete(reasons) = completion else {
         return Vec::new();
     };
@@ -760,7 +1107,7 @@ pub fn call_relation_completion_semantics(
 }
 pub fn call_relation_diagnostic_semantics(
     answer: &crate::analyzer::resolution::fact_resolution::FactResolutionAnswer,
-) -> Vec<crate::analyzer::resolution::model::SemanticId> {
+) -> Vec<brokk_bifrost_store_api::resolution::SemanticId> {
     let mut semantics = call_relation_completion_semantics(&answer.call_target_completion());
     semantics.extend_from_slice(answer.binding().targets());
     semantics.extend(
@@ -788,6 +1135,7 @@ pub enum CallRelationCompletionReasonKind {
     ReceiverSubclassObligation,
     Unclassified,
     OverlayFrontierUnknown,
+    InactiveCfgTarget,
 }
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CallRelationCompletionReason {
@@ -802,14 +1150,13 @@ pub enum CallRelationCompletion {
 }
 impl CallRelationCompletion {
     pub fn from_resolution(
-        completion: &crate::analyzer::resolution::model::ResolutionCompletion,
+        completion: &brokk_bifrost_store_api::resolution::ResolutionCompletion,
         mut project: impl FnMut(
-            crate::analyzer::resolution::model::SemanticId,
+            brokk_bifrost_store_api::resolution::SemanticId,
         ) -> CallRelationCanonicalTarget,
     ) -> Self {
-        use crate::analyzer::resolution::model::{
-            ResolutionCompletion, ResolutionIncompleteReason,
-        };
+        use brokk_bifrost_store_api::resolution::ResolutionCompletion;
+        use brokk_bifrost_store_api::resolution::ResolutionIncompleteReason;
         let ResolutionCompletion::Incomplete(reasons) = completion else {
             return Self::Complete;
         };
@@ -831,7 +1178,8 @@ impl CallRelationCompletion {
                     ResolutionIncompleteReason::OpenBoundary { semantic, status } => {
                         (Kind::OpenBoundary, Some(semantic), Some(status))
                     }
-                    ResolutionIncompleteReason::UnsupportedSemantic(id) => {
+                    ResolutionIncompleteReason::StoredGap { semantic: id, .. }
+                    | ResolutionIncompleteReason::UnsupportedSemantic(id) => {
                         (Kind::UnsupportedSemantic, Some(id), None)
                     }
                     ResolutionIncompleteReason::ReceiverBudgetExhausted(id) => {
@@ -851,6 +1199,9 @@ impl CallRelationCompletion {
                     }
                     ResolutionIncompleteReason::OverlayFrontierUnknown(id) => {
                         (Kind::OverlayFrontierUnknown, Some(id), None)
+                    }
+                    ResolutionIncompleteReason::InactiveCfgTarget(id) => {
+                        (Kind::InactiveCfgTarget, Some(id), None)
                     }
                 };
                 CallRelationCompletionReason {
@@ -889,7 +1240,7 @@ impl CallRelationReceiverDisposition {
     pub fn from_resolution(
         dispositions: &[crate::analyzer::resolution::fact_resolution::FactCallableReceiverTargetDisposition],
         mut project: impl FnMut(
-            crate::analyzer::resolution::model::SemanticId,
+            brokk_bifrost_store_api::resolution::SemanticId,
         ) -> CallRelationCanonicalTarget,
     ) -> Vec<Self> {
         use crate::analyzer::resolution::fact_resolution::{
@@ -951,6 +1302,11 @@ pub enum CallRelationInventoryReason {
     SelectedInverseUnavailable {
         kind: String,
     },
+    InactiveCfgTarget {
+        file: String,
+        line: Option<u32>,
+        cfg_predicate: String,
+    },
 }
 impl From<&crate::analyzer::structural::reference_edges::EdgeIncompleteReason>
     for CallRelationInventoryReason
@@ -1000,12 +1356,18 @@ impl From<&crate::analyzer::structural::reference_edges::EdgeIncompleteReason>
                     kind: reason_kind.clone(),
                 }
             }
+            Reason::InactiveCfgTarget(site) => Self::InactiveCfgTarget {
+                file: site.file.clone(),
+                line: site.line,
+                cfg_predicate: site.cfg_predicate.clone(),
+            },
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CallRelationSelectionReason {
+    NestedRustOperation,
     CatalogInputUnavailable,
     NativeDemandUnavailable {
         language: String,
@@ -1090,16 +1452,15 @@ pub enum CallRelationMissingDefinition {
     Universe,
     Unplaced,
 }
-impl From<&crate::analyzer::store::resolution_selection::SelectedResolutionUnavailable>
+impl From<&brokk_bifrost_store_api::selection::SelectedResolutionUnavailable>
     for CallRelationSelectionReason
 {
-    fn from(
-        reason: &crate::analyzer::store::resolution_selection::SelectedResolutionUnavailable,
-    ) -> Self {
-        use crate::analyzer::store::resolution_selection::{
+    fn from(reason: &brokk_bifrost_store_api::selection::SelectedResolutionUnavailable) -> Self {
+        use brokk_bifrost_store_api::selection::{
             MissingDefinitionReason, SelectedResolutionUnavailable as Reason,
         };
         match reason {
+            Reason::NestedRustOperation => Self::NestedRustOperation,
             Reason::CatalogInputUnavailable { .. } => Self::CatalogInputUnavailable,
             Reason::NativeDemandUnavailable {
                 storage_language,
@@ -1199,7 +1560,8 @@ impl From<&crate::analyzer::store::resolution_selection::SelectedResolutionUnava
                         paths.dedup();
                         CallRelationMissingDefinition::Unprojected { paths }
                     }
-                    MissingDefinitionReason::UncertifiedDefinition => {
+                    MissingDefinitionReason::UncertifiedDefinition
+                    | MissingDefinitionReason::RustPlacementUnpublished => {
                         CallRelationMissingDefinition::Uncertified
                     }
                     MissingDefinitionReason::UniverseDefinition => {
@@ -1215,13 +1577,11 @@ impl From<&crate::analyzer::store::resolution_selection::SelectedResolutionUnava
         }
     }
 }
-impl From<&crate::analyzer::store::resolution_selection::SelectedResolutionStale>
+impl From<&brokk_bifrost_store_api::selection::SelectedResolutionStale>
     for CallRelationSelectionReason
 {
-    fn from(
-        reason: &crate::analyzer::store::resolution_selection::SelectedResolutionStale,
-    ) -> Self {
-        use crate::analyzer::store::resolution_selection::SelectedResolutionStale as Reason;
+    fn from(reason: &brokk_bifrost_store_api::selection::SelectedResolutionStale) -> Self {
+        use brokk_bifrost_store_api::selection::SelectedResolutionStale as Reason;
         match reason {
             Reason::NativeContextPublication { storage_language } => {
                 Self::NativeContextPublication {
@@ -1463,6 +1823,18 @@ pub enum CallRelationDiagnosticPayload {
         target: String,
         reason: CallRelationInventoryReason,
     },
+    RustInactiveCfgTarget {
+        target: String,
+        file: String,
+        line: Option<u32>,
+        cfg_predicate: String,
+    },
+    RustInactiveCfgSite {
+        target: String,
+        file: String,
+        line: Option<u32>,
+        cfg_predicate: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1534,10 +1906,110 @@ impl CallRelationDiagnosticFacts {
     }
 }
 
+/// Immutable call evidence. Identity is private execution provenance, never
+/// semantic identity or rendered data. The backing owns its existing owner charge.
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct CallRelationRead(std::sync::Arc<CallRelationReadBacking>);
+struct CallRelationReadBacking {
+    observation: u64,
+    read: crate::analyzer::QueryReadIncomplete,
+    _charge: brokk_bifrost_core::retention_budget::AllocationCharge,
+}
+impl CallRelationRead {
+    pub fn new(
+        read: crate::analyzer::QueryReadIncomplete,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> Self {
+        use brokk_bifrost_core::{
+            allocation_size::allocation_size, retention_budget::AllocationCharge,
+        };
+        static NEXT_OBSERVATION: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let observation = NEXT_OBSERVATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert_ne!(
+            observation,
+            u64::MAX,
+            "call-read observation identity exhausted"
+        );
+        let bytes = allocation_size(
+            std::mem::size_of::<CallRelationReadBacking>() + 2 * std::mem::size_of::<usize>(),
+        ) + read.allocated_payload_bytes();
+        let charge = AllocationCharge::acquire_required_with_control(budget, bytes);
+        Self(std::sync::Arc::new(CallRelationReadBacking {
+            observation,
+            read,
+            _charge: charge,
+        }))
+    }
+    pub fn observation(&self) -> u64 {
+        self.0.observation
+    }
+}
+impl std::ops::Deref for CallRelationRead {
+    type Target = crate::analyzer::QueryReadIncomplete;
+    fn deref(&self) -> &Self::Target {
+        &self.0.read
+    }
+}
+impl AsRef<crate::analyzer::QueryReadIncomplete> for CallRelationRead {
+    fn as_ref(&self) -> &crate::analyzer::QueryReadIncomplete {
+        self
+    }
+}
+impl std::fmt::Debug for CallRelationRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.read.fmt(f)
+    }
+}
+impl PartialEq for CallRelationRead {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.read == other.0.read
+    }
+}
+impl Eq for CallRelationRead {}
+impl PartialEq<crate::analyzer::QueryReadIncomplete> for CallRelationRead {
+    fn eq(&self, other: &crate::analyzer::QueryReadIncomplete) -> bool {
+        self.as_ref() == other
+    }
+}
+
+/// Borrowed identity for presentation grouping, independent of read evidence.
+#[derive(PartialEq, Eq)]
+#[doc(hidden)]
+pub struct CallRelationDiagnosticIdentity<'a> {
+    code: CallRelationDiagnosticCode,
+    facts: &'a CallRelationDiagnosticFacts,
+    location: &'a [CallRelationDiagnosticLocation],
+    context: &'a str,
+    reason_kind: Option<&'a str>,
+    semantic_count: Option<usize>,
+}
+impl std::hash::Hash for CallRelationDiagnosticIdentity<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (
+            self.code,
+            self.facts,
+            self.context,
+            self.reason_kind,
+            self.semantic_count,
+        )
+            .hash(state);
+        self.location.len().hash(state);
+        for location in self.location {
+            (&location.file, location.range).hash(state);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallRelationDiagnostic {
     pub code: CallRelationDiagnosticCode,
     pub facts: CallRelationDiagnosticFacts,
+    /// Producer read evidence, kept outside the hashable semantic facts.
+    /// Distinct native reasons retain their records even when their public
+    /// target identities project to the same value.
+    pub incomplete_reads: Vec<CallRelationRead>,
     pub location: Vec<CallRelationDiagnosticLocation>,
     pub context: String,
     pub reason_kind: Option<String>,
@@ -1659,6 +2131,7 @@ impl CallRelationDiagnostic {
                 ambiguous_count,
                 configured_limit,
             },
+            incomplete_reads: Vec::new(),
             location,
             context,
             reason_kind: None,
@@ -1685,6 +2158,95 @@ impl CallRelationDiagnostic {
         self
     }
 
+    pub fn with_incomplete_reads(mut self, reads: Vec<CallRelationRead>) -> Self {
+        self.incomplete_reads = reads;
+        self.normalize_reads();
+        self
+    }
+
+    pub fn with_read_causes(
+        self,
+        reads: Vec<crate::analyzer::QueryReadIncomplete>,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> Self {
+        self.with_incomplete_reads(
+            reads
+                .into_iter()
+                .map(|read| CallRelationRead::new(read, budget))
+                .collect(),
+        )
+    }
+
+    pub fn normalize_reads(&mut self) {
+        let mut seen = crate::hash::HashSet::default();
+        self.incomplete_reads
+            .retain(|read| seen.insert(read.observation()));
+        self.incomplete_reads
+            .sort_by_cached_key(|read| read.answer_order_key());
+    }
+
+    pub fn identity(&self) -> CallRelationDiagnosticIdentity<'_> {
+        let Self {
+            code,
+            facts,
+            incomplete_reads: _,
+            location,
+            context,
+            reason_kind,
+            semantic_count,
+        } = self;
+        CallRelationDiagnosticIdentity {
+            code: *code,
+            facts,
+            location,
+            context,
+            reason_kind: reason_kind.as_deref(),
+            semantic_count: *semantic_count,
+        }
+    }
+
+    /// Suppress only replay copies; equal text from distinct observations stays.
+    pub fn deduplicate(diagnostics: &mut Vec<Self>) {
+        let mut buckets = crate::hash::HashMap::<u64, Vec<usize>>::default();
+        let mut output: Vec<Self> = Vec::with_capacity(diagnostics.len());
+        for mut diagnostic in diagnostics.drain(..) {
+            diagnostic.normalize_reads();
+            // Commutative identity fingerprint; no observation affects ordering.
+            let reads = diagnostic
+                .incomplete_reads
+                .iter()
+                .fold(0u64, |value, read| {
+                    value ^ crate::hash::hash_one(&read.observation())
+                });
+            let hash = crate::hash::hash_one(&(
+                diagnostic.identity(),
+                reads,
+                diagnostic.incomplete_reads.len(),
+            ));
+            let candidates = buckets.entry(hash).or_default();
+            let incoming = diagnostic
+                .incomplete_reads
+                .iter()
+                .map(CallRelationRead::observation)
+                .collect::<crate::hash::HashSet<_>>();
+            if candidates.iter().any(|&index| {
+                let existing = &output[index];
+                diagnostic.identity() == existing.identity()
+                    && existing.incomplete_reads.len() == incoming.len()
+                    && existing
+                        .incomplete_reads
+                        .iter()
+                        .all(|read| incoming.contains(&read.observation()))
+            }) {
+                continue;
+            }
+            candidates.push(output.len());
+            output.push(diagnostic);
+        }
+        output.sort();
+        *diagnostics = output;
+    }
+
     pub fn with_scan_limits(mut self, limits: CallRelationLimits) -> Self {
         self.facts.scan_limits = Some(limits);
         self
@@ -1707,6 +2269,27 @@ impl CallRelationDiagnostic {
     }
 
     pub fn message(&self) -> String {
+        let message = self.fact_message();
+        if self.incomplete_reads.is_empty() {
+            message
+        } else {
+            let mut kinds = self
+                .incomplete_reads
+                .iter()
+                .map(|read| read.label())
+                .collect::<Vec<_>>();
+            kinds.sort_unstable();
+            kinds.dedup();
+            brokk_bifrost_core::bounded_output::bounded_diagnostic_items_with_summary(
+                format_args!("{message}; read causes: {:?}", self.incomplete_reads),
+                &format!("read_cause_kinds={kinds:?}"),
+                format_args!("{message}"),
+                self.incomplete_reads.iter(),
+            )
+        }
+    }
+
+    fn fact_message(&self) -> String {
         use CallRelationDiagnosticPayload::*;
         let loc = || {
             self.location
@@ -1984,6 +2567,34 @@ impl CallRelationDiagnostic {
             JavaInventoryIncomplete { target, reason } => format!(
                 "selected Java incoming-call inventory is incomplete for {target}: {reason:?}"
             ),
+            RustInactiveCfgTarget {
+                target,
+                file,
+                line,
+                cfg_predicate,
+            } => {
+                let loc = match line {
+                    Some(l) => format!("{file}:{l}"),
+                    None => file.clone(),
+                };
+                format!(
+                    "target {target} is inactive under the selected Rust cfg (#[cfg({cfg_predicate})] at {loc}); callers under that configuration were not enumerated"
+                )
+            }
+            RustInactiveCfgSite {
+                target,
+                file,
+                line,
+                cfg_predicate,
+            } => {
+                let loc = match line {
+                    Some(l) => format!("{file}:{l}"),
+                    None => file.clone(),
+                };
+                format!(
+                    "candidate call site to {target} at {loc} is inactive under the selected Rust cfg (#[cfg({cfg_predicate})])"
+                )
+            }
         }
     }
 }
@@ -2109,22 +2720,21 @@ impl CallRelationResult {
     /// that left no native value keeps only the failure.
     pub fn budget_stopped<E>(
         selected: Result<
-            crate::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome<
+            brokk_bifrost_store_api::selection::SelectedResolutionOperationOutcome<
                 CallRelationResult,
             >,
             E,
         >,
         mut failure: CallRelationResult,
     ) -> CallRelationResult {
-        use crate::analyzer::store::resolution_operation::SelectedResolutionOperationOutcome::Native;
+        use brokk_bifrost_store_api::selection::SelectedResolutionOperationOutcome::Native;
         let mut kept = match selected {
             Ok(Native(partial)) => partial,
             _ => CallRelationResult::default(),
         };
         kept.truncated = true;
         kept.diagnostics.append(&mut failure.diagnostics);
-        kept.diagnostics.sort();
-        kept.diagnostics.dedup();
+        CallRelationDiagnostic::deduplicate(&mut kept.diagnostics);
         kept
     }
 }
@@ -2230,6 +2840,25 @@ fn record_call_relation_read(
     if !crate::analyzer::read_attribution_records_reads(|| analyzer.read_ledger_attached()) {
         return;
     }
+    record_call_relation_identity(
+        analyzer,
+        kind,
+        subject,
+        result,
+        call_relation_answer_digest(result),
+    );
+}
+
+fn record_call_relation_identity(
+    analyzer: &dyn IAnalyzer,
+    kind: crate::analyzer::read_ledger::LookupKind,
+    subject: &CodeUnit,
+    result: &CallRelationResult,
+    identity: crate::analyzer::semantic::StableDigest,
+) {
+    if !crate::analyzer::read_attribution_records_reads(|| analyzer.read_ledger_attached()) {
+        return;
+    }
     for site in &result.sites {
         crate::analyzer::record_position_read(analyzer, &site.file);
     }
@@ -2253,8 +2882,224 @@ fn record_call_relation_read(
     analyzer.record_read(crate::analyzer::read_ledger::ReadKey::lookup(
         kind,
         crate::analyzer::read_ledger::LookupQuestion::declaration(subject),
-        call_relation_answer_digest(result),
+        identity,
     ));
+}
+
+/// Canonical outgoing result and its actual computation receipt. This is not
+/// an additional memo: lower owners retain and replay their own receipts.
+struct OutgoingCallAnswer {
+    relation: CallRelationResult,
+    computation: Option<crate::analyzer::i_analyzer::QueryReadReceipt>,
+    identity: Option<crate::analyzer::semantic::StableDigest>,
+    owned_completion: bool,
+}
+
+pub(crate) enum OutgoingReplay {
+    Identity(
+        crate::analyzer::semantic::StableDigest,
+        crate::analyzer::query_content::CauseCoverage,
+    ),
+    Unavailable,
+}
+
+fn outgoing_answer_identity(
+    result: &CallRelationResult,
+    completion: &crate::analyzer::query_content::CapturedCompletion,
+    keys: &[crate::analyzer::ReadKey],
+) -> (crate::analyzer::semantic::StableDigest, bool) {
+    use crate::analyzer::canonical_hash::CanonicalHasher;
+    use crate::analyzer::read_ledger::ReadKey;
+    // Build only for lookup gaps, then reuse across their distinct spans. A
+    // bucket is usable exactly when all matching keys have the same digest.
+    let file_anchors = std::cell::LazyCell::new(|| {
+        let mut anchors = HashMap::default();
+        let mut seen = HashSet::default();
+        for key in keys {
+            if let ReadKey::File {
+                language, rel_path, ..
+            } = key
+                && seen.insert(key)
+            {
+                let digest = key.canonical_digest();
+                let anchor = anchors
+                    .entry((*language, rel_path.as_ref()))
+                    .or_insert(Some(digest));
+                if *anchor != Some(digest) {
+                    *anchor = None;
+                }
+            }
+        }
+        anchors
+    });
+    let mut projections = Vec::new();
+    let mut owned = completion.coverage.is_owned();
+    for owner in completion.coverage.owners() {
+        let reason = owner.reason();
+        let mut gap = CanonicalHasher::new(b"bifrost-outgoing-owned-gap:v1");
+        gap.field("owner", owner.semantic_key().as_bytes());
+        gap.field("cause", reason.label().as_bytes());
+        if let Some(lookup) = reason.lookup_provenance() {
+            let path = crate::path_utils::rel_path_string(&lookup.file);
+            gap.field("path", path.as_bytes());
+            gap.field("name", lookup.name.as_bytes());
+            gap.field("tier", lookup.tier.as_bytes());
+            gap.field("start", &(lookup.byte_span.start as u64).to_be_bytes());
+            gap.field("end", &(lookup.byte_span.end as u64).to_be_bytes());
+            if let Some(Some(anchor)) = file_anchors.get(&(lookup.file.language(), path.as_str())) {
+                gap.field("source", anchor.as_bytes());
+            } else {
+                owned = false;
+                gap.field("source", b"unavailable");
+            }
+        } else {
+            // A typed gap without its actual lookup/source binding is not a
+            // certificate for this caller's answer.
+            owned = false;
+            gap.field("lookup", b"unavailable");
+        }
+        owned &= !reason.is_execution_dependent();
+        projections.push(gap.finish());
+    }
+    projections.sort();
+    projections.dedup();
+    let mut digest = CanonicalHasher::new(b"bifrost-read-ledger:outgoing-call-answer:v1");
+    digest.field("relation", call_relation_answer_digest(result).as_bytes());
+    digest.field("owned_completion", &[u8::from(owned)]);
+    digest.sequence("completion", &projections, |hash, key| hash.value(key));
+    // Uncertified answers still have an identity for normal recording, but
+    // neither this marker nor identity presence can admit a replay.
+    if !owned {
+        let mut labels = completion
+            .causes
+            .iter()
+            .map(|cause| cause.reason().label())
+            .collect::<Vec<_>>();
+        labels.sort();
+        labels.dedup();
+        digest.sequence("uncertified", &labels, |hash, label| {
+            hash.value(label.as_bytes())
+        });
+    }
+    (
+        crate::analyzer::semantic::StableDigest::from_array(digest.finish()),
+        owned,
+    )
+}
+
+fn strip_json_coordinates(text: &str, max_nested_json: u8) -> String {
+    let Ok(mut root) = serde_json::from_str::<serde_json::Value>(text) else {
+        return text.to_owned();
+    };
+    let mut stack = vec![&mut root];
+    while let Some(value) = stack.pop() {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.remove("line");
+                map.remove("column");
+                for child in map.values_mut() {
+                    stack.push(child);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items.iter_mut() {
+                    stack.push(item);
+                }
+            }
+            serde_json::Value::String(inner) if max_nested_json > 0 => {
+                let trimmed = inner.trim_start();
+                if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                    *inner = strip_json_coordinates(inner, max_nested_json - 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    root.sort_all_objects();
+    serde_json::to_string(&root).unwrap_or_else(|_| text.to_owned())
+}
+
+fn canonical_incomplete_read_digest(read: &crate::analyzer::QueryReadIncomplete) -> [u8; 32] {
+    use crate::analyzer::QueryReadIncomplete as Read;
+    use crate::analyzer::read_ledger::DerivationExecutionCause as Cause;
+    let mut hasher =
+        crate::analyzer::canonical_hash::CanonicalHasher::new(b"bifrost-call-diagnostic-read:v1");
+    if let Some(lookup) = read.lookup_provenance() {
+        hasher.field("attributed", &[1]);
+        hasher.field(
+            "lookup_file",
+            crate::path_utils::rel_path_string(&lookup.file).as_bytes(),
+        );
+        hasher.field("lookup_name", lookup.name.as_bytes());
+        hasher.field("lookup_tier", lookup.tier.as_bytes());
+    } else {
+        hasher.field("attributed", &[0]);
+    }
+    match read.base_cause() {
+        Read::Attributed(_) => unreachable!("base_cause unwraps Attributed"),
+        Read::Cancelled => {
+            hasher.field("kind", &[0]);
+        }
+        Read::InternalInvariant(reason) => {
+            hasher.field("kind", &[1]);
+            hasher.field("reason", reason.as_bytes());
+        }
+        Read::ProofStopped { reason, cause } => {
+            hasher.field("kind", &[2]);
+            hasher.field("reason", reason.as_bytes());
+            let cause_tag = match cause {
+                None => 0,
+                Some(Cause::Cancelled) => 1,
+                Some(Cause::Budget) => 2,
+                Some(Cause::Snapshot) => 3,
+                Some(Cause::Provider) => 4,
+            };
+            hasher.field("cause", &[cause_tag]);
+        }
+        Read::StructureUnavailable(file) => {
+            hasher.field("kind", &[3]);
+            hasher.field("file", crate::path_utils::rel_path_string(file).as_bytes());
+        }
+        Read::SemanticModelsPending => {
+            hasher.field("kind", &[4]);
+        }
+        Read::StoreFailure(error) => {
+            hasher.field("kind", &[5]);
+            hasher.field("error", error.to_string().as_bytes());
+        }
+        Read::ArtifactUnavailable(text) => {
+            hasher.field("kind", &[6]);
+            hasher.field("text", strip_json_coordinates(text, 4).as_bytes());
+        }
+        Read::SemanticEvidenceGap(text) => {
+            hasher.field("kind", &[7]);
+            hasher.field("text", strip_json_coordinates(text, 4).as_bytes());
+        }
+        Read::SemanticEvidenceUnavailable(text) => {
+            hasher.field("kind", &[8]);
+            hasher.field("text", strip_json_coordinates(text, 4).as_bytes());
+        }
+        Read::GapOrigin(origin) => {
+            hasher.field("kind", &[9]);
+            hasher.field("origin", origin.kind().label().as_bytes());
+        }
+    }
+    hasher.finish()
+}
+
+fn canonical_incomplete_reads_digest(reads: &[CallRelationRead]) -> Option<[u8; 32]> {
+    if reads.is_empty() {
+        return None;
+    }
+    let mut digests = reads
+        .iter()
+        .map(|read| canonical_incomplete_read_digest(read.as_ref()))
+        .collect::<Vec<_>>();
+    digests.sort_unstable();
+    let mut hasher =
+        crate::analyzer::canonical_hash::CanonicalHasher::new(b"bifrost-call-diagnostic-reads:v1");
+    hasher.sequence("reads", &digests, |hash, item| hash.value(item));
+    Some(hasher.finish())
 }
 
 /// The canonical digest of one call-relation answer.
@@ -2329,11 +3174,12 @@ pub fn call_relation_answer_digest(
                 diagnostic.context.as_str(),
                 diagnostic.facts.answer_digest(),
                 diagnostic.semantic_count,
+                canonical_incomplete_reads_digest(&diagnostic.incomplete_reads),
             )
         })
         .collect::<Vec<_>>();
     diagnostics.sort();
-    for (code, reason, context, facts, count) in diagnostics {
+    for (code, reason, context, facts, count, reads_digest) in diagnostics {
         let tag = match code {
             CallRelationDiagnosticCode::BudgetExhausted => 0,
             CallRelationDiagnosticCode::ParseFailed => 1,
@@ -2344,6 +3190,8 @@ pub fn call_relation_answer_digest(
             CallRelationDiagnosticCode::ExternalBoundary => 6,
             CallRelationDiagnosticCode::ScanGrantRefused(CallRelationScanLimit::Files) => 7,
             CallRelationDiagnosticCode::ScanGrantRefused(CallRelationScanLimit::SourceBytes) => 8,
+            CallRelationDiagnosticCode::InactiveCfgTarget => 9,
+            CallRelationDiagnosticCode::InactiveCfgSite => 10,
         };
         hasher.field("diagnostic", &[tag]);
         hasher.field("reason", reason.unwrap_or("").as_bytes());
@@ -2356,6 +3204,9 @@ pub fn call_relation_answer_digest(
                 .unwrap_or(u64::MAX)
                 .to_be_bytes(),
         );
+        if let Some(reads_digest) = reads_digest {
+            hasher.field("incomplete_reads", &reads_digest);
+        }
     }
     for (rank, (path, _, _, caller, callee, proof)) in sites.into_iter().enumerate() {
         hasher.field(&path, &(rank as u64).to_be_bytes());
@@ -2911,6 +3762,13 @@ impl CallBindingCache {
         })
     }
 
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn has_call_target_for_test(&self, file: &ProjectFile, callee_range: Range) -> bool {
+        self.call_targets
+            .contains_key(&(file.clone(), callee_range))
+    }
+
     /// Resolve this exact callee range. Pipeline consumers batch their selected
     /// candidates first; other consumers and late misses demand only this site.
     pub fn resolved_call_target(
@@ -3104,7 +3962,7 @@ impl CallBindingCache {
         workspace: &crate::analyzer::WorkspaceAnalyzer,
         candidates: impl IntoIterator<Item = (ProjectFile, Range)>,
         cancellation: Option<&CancellationToken>,
-    ) -> crate::analyzer::store::Result<()> {
+    ) -> brokk_bifrost_store_api::error::Result<()> {
         self.with_read_capture(workspace.analyzer(), |cache| {
             cache.prefetch_selected_call_targets_with_memo(workspace, candidates, cancellation)
         })
@@ -3221,7 +4079,7 @@ impl CallBindingCache {
         workspace: &crate::analyzer::WorkspaceAnalyzer,
         candidates: impl IntoIterator<Item = (ProjectFile, Range)>,
         cancellation: Option<&CancellationToken>,
-    ) -> crate::analyzer::store::Result<()> {
+    ) -> brokk_bifrost_store_api::error::Result<()> {
         let analyzer = workspace.analyzer();
         let mut files = Vec::<(ProjectFile, Vec<Range>)>::new();
         let mut indices = HashMap::default();
@@ -3732,15 +4590,22 @@ impl CallDispatchSession {
         }
     }
 
-    /// Conservative live source, tree, and project-path footprint while this
-    /// session owns its exact snapshot. The shared syntax estimator also
-    /// budgets entries retained by the analyzer's prepared-syntax store.
+    /// Conservative live footprint of this prepared file dispatch session.
     #[doc(hidden)]
     pub fn retained_bytes(&self) -> usize {
+        self.retained_syntax_bytes()
+            .saturating_add(self.special_dispatch_memos.named_retained_bytes())
+    }
+
+    pub(crate) fn retained_syntax_bytes(&self) -> usize {
         crate::analyzer::tree_sitter_analyzer::prepared_syntax_retained_bytes(
             self.exact_source.len(),
         )
         .saturating_add(self.file.retained_bytes())
+    }
+
+    pub(crate) fn discard_optional_special_memos(&mut self) {
+        self.special_dispatch_memos.discard_named();
     }
 
     /// Batch the first C/C++ dispatch window against the same exact source
@@ -3865,6 +4730,7 @@ impl CallDispatchSession {
             None => &mut fallback_session,
         });
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            self.discard_optional_special_memos();
             return CallDispatchLookup {
                 cancelled: true,
                 ..CallDispatchLookup::default()
@@ -3956,6 +4822,9 @@ impl CallDispatchSession {
         if let Some(lookup) = language_support_for_hook(self.language, "call_relation_provider")
             .and_then(|support| support.dispatch_special_call_site(language_request))
         {
+            if lookup.cancelled || lookup.budget_exhausted {
+                self.discard_optional_special_memos();
+            }
             return lookup;
         }
         let callee_range = match classify_exact_reference_for_dispatch(
@@ -4027,7 +4896,7 @@ impl CallDispatchSession {
                 token,
                 &self.file,
                 Arc::clone(&self.exact_source),
-                &syntax.primary,
+                syntax.primary(),
                 tree,
                 &references,
                 cancellation,
@@ -4322,8 +5191,8 @@ impl CallRelationService {
             token,
             file,
             Arc::clone(&exact_source),
-            &syntax.primary,
-            &syntax.primary,
+            syntax.primary(),
+            syntax.primary(),
             &references,
             cancellation,
             Some(&mut definition_session),
@@ -4940,8 +5809,7 @@ impl CallRelationService {
                 .with_count(omitted),
             );
         }
-        diagnostics.sort();
-        diagnostics.dedup();
+        CallRelationDiagnostic::deduplicate(&mut diagnostics);
         CallRelationResult {
             sites,
             dispatch_candidates: Vec::new(),
@@ -4978,15 +5846,153 @@ impl CallRelationService {
         limits: CallRelationLimits,
         cancellation: Option<&CancellationToken>,
     ) -> CallRelationResult {
-        let result = Self::outgoing_bounded_inner(analyzer, token, caller, limits, cancellation)
-            .with_diagnostic_limits(limits);
-        record_call_relation_read(
-            analyzer,
-            crate::analyzer::read_ledger::LookupKind::Callees,
-            caller,
-            &result,
+        Self::outgoing_answer(analyzer, token, caller, limits, cancellation).0
+    }
+
+    fn build_outgoing_answer(
+        analyzer: &dyn IAnalyzer,
+        token: QueryToken<'_>,
+        caller: &CodeUnit,
+        limits: CallRelationLimits,
+        cancellation: Option<&CancellationToken>,
+    ) -> OutgoingCallAnswer {
+        let compute = || {
+            Self::outgoing_bounded_inner(analyzer, token, caller, limits, cancellation)
+                .with_diagnostic_limits(limits)
+        };
+        let (relation, computation) = if crate::analyzer::read_attribution_records_reads(|| {
+            analyzer.read_ledger_attached()
+        }) {
+            let (relation, computation) =
+                crate::analyzer::i_analyzer::QueryReadReceipt::capture(analyzer, compute);
+            (relation, Some(computation))
+        } else {
+            // Registration still selects request state and reports opener
+            // and teardown failures. Only unused ledger/identity work is skipped.
+            let _scope = crate::analyzer::AnalyzerQueryScope::new(analyzer);
+            (compute(), None)
+        };
+        let (identity, owned_completion) =
+            computation.as_ref().map_or((None, false), |computation| {
+                let (identity, owned) = outgoing_answer_identity(
+                    &relation,
+                    computation.completion(),
+                    &computation.captured_keys(),
+                );
+                (Some(identity), owned)
+            });
+        OutgoingCallAnswer {
+            relation,
+            computation,
+            identity,
+            owned_completion,
+        }
+    }
+
+    pub(crate) fn outgoing_with_identity(
+        analyzer: &dyn IAnalyzer,
+        token: QueryToken<'_>,
+        caller: &CodeUnit,
+        limits: CallRelationLimits,
+        cancellation: Option<&CancellationToken>,
+    ) -> (CallRelationResult, crate::analyzer::semantic::StableDigest) {
+        let compute = || Self::outgoing_answer(analyzer, token, caller, limits, cancellation);
+        let (relation, identity) = if crate::analyzer::read_attribution_records_reads(|| {
+            analyzer.read_ledger_attached()
+        }) {
+            compute()
+        } else {
+            // An explicit identity consumer needs a ledger even when its
+            // caller has none. Result-only consumers never enter here.
+            crate::analyzer::i_analyzer::QueryReadReceipt::capture(analyzer, compute).0
+        };
+        (
+            relation,
+            identity.expect("identity consumer captures outgoing reads"),
+        )
+    }
+
+    fn outgoing_answer(
+        analyzer: &dyn IAnalyzer,
+        token: QueryToken<'_>,
+        caller: &CodeUnit,
+        limits: CallRelationLimits,
+        cancellation: Option<&CancellationToken>,
+    ) -> (
+        CallRelationResult,
+        Option<crate::analyzer::semantic::StableDigest>,
+    ) {
+        let answer = Self::build_outgoing_answer(analyzer, token, caller, limits, cancellation);
+        // Fresh capture has already forwarded normal completion, reads and
+        // original failures. Only retained lower receipts replay on a hit.
+        if let Some(identity) = answer.identity {
+            record_call_relation_identity(
+                analyzer,
+                crate::analyzer::read_ledger::LookupKind::Callees,
+                caller,
+                &answer.relation,
+                identity,
+            );
+        }
+        (answer.relation, answer.identity)
+    }
+
+    pub(crate) fn verify_outgoing_answer(
+        analyzer: &dyn IAnalyzer,
+        token: QueryToken<'_>,
+        caller: &CodeUnit,
+        limits: CallRelationLimits,
+        cancellation: Option<&CancellationToken>,
+        verified: &mut crate::analyzer::query_content::VerifiedInputs,
+    ) -> OutgoingReplay {
+        use crate::analyzer::i_analyzer::capture_quiet_read_verification;
+        let (answer, evidence) = capture_quiet_read_verification(analyzer, || {
+            Self::build_outgoing_answer(analyzer, token, caller, limits, cancellation)
+        });
+        let computation = answer
+            .computation
+            .as_ref()
+            .expect("verification attaches its read ledger");
+        let expected_identity = answer
+            .identity
+            .expect("captured outgoing answer has identity");
+        if !evidence.allows_owned_output()
+            || !computation.content_reads_bounded()
+            || !answer.owned_completion
+            || !evidence.completion.coverage.is_owned()
+            || answer.relation.cancelled
+            || answer.relation.truncated
+            || !answer.relation.budget_refusals.is_empty()
+            || cancellation.is_some_and(CancellationToken::is_cancelled)
+            || answer.relation.diagnostics.iter().any(|diagnostic| {
+                matches!(
+                    diagnostic.code,
+                    CallRelationDiagnosticCode::AnalysisFailed
+                        | CallRelationDiagnosticCode::ParseFailed
+                        | CallRelationDiagnosticCode::BudgetExhausted
+                        | CallRelationDiagnosticCode::CandidateLimit
+                        | CallRelationDiagnosticCode::ScanGrantRefused(_)
+                )
+            })
+        {
+            return OutgoingReplay::Unavailable;
+        }
+        let (identity, covered) = outgoing_answer_identity(
+            &answer.relation,
+            &evidence.completion,
+            &computation.captured_keys(),
         );
-        result
+        if !covered || identity != expected_identity {
+            return OutgoingReplay::Unavailable;
+        }
+        if !evidence
+            .completion
+            .coverage
+            .inputs_current(analyzer, verified)
+        {
+            return OutgoingReplay::Unavailable;
+        }
+        OutgoingReplay::Identity(expected_identity, evidence.completion.coverage)
     }
 
     fn outgoing_bounded_inner(
@@ -5934,6 +6940,7 @@ fn apply_dispatch_outcome_with_flags(
     }
     if partial_external_boundary {
         lookup.boundaries.push(CallDispatchBoundaryKind::External {
+            from_import_boundary: true,
             callee_text: external_callee_text.clone(),
             normalized_static_owner: normalized_static_owner.clone(),
             external_callee_identity: external_callee_identity.clone(),
@@ -6031,6 +7038,7 @@ fn apply_dispatch_outcome_with_flags(
         DefinitionLookupStatus::Resolved | DefinitionLookupStatus::Ambiguous => {}
         DefinitionLookupStatus::UnresolvableImportBoundary => {
             lookup.boundaries.push(CallDispatchBoundaryKind::External {
+                from_import_boundary: true,
                 callee_text: external_callee_text,
                 normalized_static_owner,
                 external_callee_identity,
@@ -6062,6 +7070,7 @@ fn apply_dispatch_outcome_with_flags(
             .push(CallDispatchBoundaryKind::Unresolved(status)),
         DefinitionLookupStatus::NoDefinition => match external_callee_text {
             Some(text) => lookup.boundaries.push(CallDispatchBoundaryKind::External {
+                from_import_boundary: false,
                 callee_text: Some(text),
                 normalized_static_owner,
                 external_callee_identity,
@@ -6436,7 +7445,84 @@ pub fn bind_call_site_arguments(
     // The matching rule itself lives beside the `call_binding` rows so the
     // production binding and the published rows can never be two computations
     // that drift apart (issue #2438).
+    let formal_language = language_for_file(formal_owner.source());
+    let first_actual_binds_receiver =
+        crate::analyzer::usages::call_binding::function_call_binds_first_actual_as_receiver(
+            formal_language,
+            site.kind == CallSyntaxKind::Function,
+            &layout,
+        );
     let ordinary_slots = OrdinaryFormalSlots::of(&layout, bind_first);
+
+    if first_actual_binds_receiver {
+        let first_positional = site
+            .arguments
+            .iter()
+            .enumerate()
+            .find(|(_, argument)| argument.name.is_none());
+        match first_positional {
+            Some((_, argument)) if argument.spread => {
+                site.receiver = None;
+                for argument in &mut site.arguments {
+                    argument.formal_index = None;
+                    argument.formal_name = None;
+                    argument.variadic = false;
+                }
+                return CallBindingStatus::Unavailable;
+            }
+            Some((receiver_index, argument)) => {
+                site.receiver = Some(argument.range);
+                let mut position = 0usize;
+                for (index, argument) in site.arguments.iter_mut().enumerate() {
+                    if index == receiver_index {
+                        argument.formal_index = None;
+                        argument.formal_name = None;
+                        argument.variadic = false;
+                        continue;
+                    }
+                    let ordinal = if argument.name.is_some() || argument.spread {
+                        None
+                    } else {
+                        let current = position;
+                        position += 1;
+                        Some(current)
+                    };
+                    let slot =
+                        ordinary_slots.slot_for(argument.name.as_deref(), ordinal, argument.spread);
+                    argument.formal_index = slot.map(|(index, _)| index);
+                    argument.formal_name = slot
+                        .and_then(|(_, slot)| slot.names.first())
+                        .map(|name| canonical_parameter_name(name));
+                    argument.variadic = slot.is_some_and(|(_, slot)| slot.variadic.is_some());
+                }
+            }
+            None => {
+                site.receiver = None;
+                for argument in &mut site.arguments {
+                    let slot = ordinary_slots.slot_for(
+                        argument.name.as_deref(),
+                        argument.position,
+                        argument.spread,
+                    );
+                    argument.formal_index = slot.map(|(index, _)| index);
+                    argument.formal_name = slot
+                        .and_then(|(_, slot)| slot.names.first())
+                        .map(|name| canonical_parameter_name(name));
+                    argument.variadic = slot.is_some_and(|(_, slot)| slot.variadic.is_some());
+                }
+            }
+        }
+        return CallBindingStatus::Complete;
+    }
+
+    if site.kind == CallSyntaxKind::Function
+        && crate::analyzer::lexical_definitions::receiver_is_declared_parameter(formal_language)
+        && formal_language != Language::Python
+    {
+        // A Function-kind call (such as Rust `Type::new(..)`) to a callee with
+        // no receiver slot writes a scope qualifier, not a value receiver.
+        site.receiver = None;
+    }
 
     for argument in &mut site.arguments {
         let slot =
@@ -7001,6 +8087,7 @@ pub mod registry_fixture_support {
                 .expect("build ephemeral Kotlin workspace");
 
             let request = SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
@@ -7091,6 +8178,11 @@ pub mod registry_fixture_support {
         assert_eq!(
             lookup.boundaries,
             vec![CallDispatchBoundaryKind::External {
+                // The import binder makes the resolver answer
+                // `UnresolvableImportBoundary`; the fully-qualified spelling
+                // has no binder and reaches the external boundary through the
+                // `NoDefinition` fallback, which reports false (#14989).
+                from_import_boundary: imported,
                 callee_text: Some("com.example.ext.Ext.wrap".into()),
                 normalized_static_owner: None,
                 external_callee_identity: None,
@@ -7159,6 +8251,146 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15442: retained dispatch syntax omitted its seed memo charges"
+    )]
+    fn optional_dispatch_memos_are_charged_before_window_retention() {
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+
+        let temp = tempfile::tempdir().unwrap();
+        let file = ProjectFile::new(temp.path(), "src/lib.rs");
+        let mut session = CallRelationService::dispatch_session(file, Arc::from("fn a() {}"));
+        let syntax = session.retained_bytes();
+
+        session.special_dispatch_memos.insert_named(
+            1,
+            "format",
+            (),
+            2048,
+            &RetentionBudget::retain_nothing(),
+        );
+        assert!(
+            session
+                .special_dispatch_memos
+                .named::<()>(1, "format")
+                .is_none()
+        );
+        assert_eq!(session.retained_bytes(), syntax);
+
+        let budget = RetentionBudget::for_test_capacity(64 * 1024);
+        session
+            .special_dispatch_memos
+            .insert_named(1, "format", (), 2048, &budget);
+        assert!(
+            session
+                .special_dispatch_memos
+                .named::<()>(1, "format")
+                .is_some()
+        );
+        assert!(session.retained_bytes() >= syntax + 2048);
+        session.discard_optional_special_memos();
+        assert_eq!(session.retained_bytes(), syntax);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#10470: outgoing identity omitted typed completion or persisted a process/worktree-local cause key"
+    )]
+    fn outgoing_completion_codec_is_portable_and_binds_typed_provenance() {
+        use crate::analyzer::i_analyzer::{QueryLookupProvenance, QueryReadReceipt};
+        use crate::analyzer::query_content::{
+            record_owned_query_content_gap,
+            tests::{owned_gap_for_test, with_emission_key_for_test},
+        };
+        use crate::analyzer::semantic::StableDigest;
+        use crate::analyzer::{AnalyzerQueryScope, MultiAnalyzer, QueryReadIncomplete, ReadKey};
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let blob = git2::Oid::hash_object(git2::ObjectType::Blob, b"same selected source").unwrap();
+        let encode =
+            |root: &std::path::Path, coordinate: &[u8], tier, source: git2::Oid, extra_input| {
+                let analyzer = MultiAnalyzer::default();
+                let _isolate = AnalyzerQueryScope::for_advisory_read(&analyzer);
+                let file = ProjectFile::new(root, "Caller.java");
+                let reason = QueryReadIncomplete::ArtifactUnavailable(
+                    "display prose is not the domain key".into(),
+                )
+                .attributed(QueryLookupProvenance {
+                    file,
+                    byte_span: 8..14,
+                    name: "Helper".into(),
+                    tier,
+                });
+                let gap = owned_gap_for_test(reason, StableDigest::sha256(coordinate));
+                let gap = if extra_input {
+                    with_emission_key_for_test(
+                        gap,
+                        ReadKey::Models(StableDigest::sha256(b"private model input")),
+                    )
+                } else {
+                    gap
+                };
+                let (_, receipt) = QueryReadReceipt::capture(&analyzer, || {
+                    record_owned_query_content_gap(&analyzer, gap)
+                });
+                let mut keys = vec![ReadKey::File {
+                    language: Language::Java,
+                    rel_path: "Caller.java".into(),
+                    blob: source,
+                    parse_variant: crate::gitblob::ParseVariant::Empty,
+                }];
+                if extra_input {
+                    keys.push(ReadKey::Configuration(StableDigest::sha256(
+                        b"another input",
+                    )));
+                }
+                let (identity, owned) = outgoing_answer_identity(
+                    &CallRelationResult::default(),
+                    receipt.completion(),
+                    &keys,
+                );
+                assert!(owned);
+                identity
+            };
+        let base = encode(first.path(), b"coordinate-a", "same-package", blob, false);
+        assert_eq!(
+            base,
+            encode(second.path(), b"coordinate-a", "same-package", blob, false)
+        );
+        assert_eq!(
+            base,
+            encode(first.path(), b"coordinate-a", "same-package", blob, true)
+        );
+        assert_ne!(
+            base,
+            encode(first.path(), b"coordinate-b", "same-package", blob, false)
+        );
+        assert_ne!(
+            base,
+            encode(first.path(), b"coordinate-a", "on-demand", blob, false)
+        );
+        assert_ne!(
+            base,
+            encode(
+                first.path(),
+                b"coordinate-a",
+                "same-package",
+                git2::Oid::zero(),
+                false
+            )
+        );
+        let (clean, owned) =
+            outgoing_answer_identity(&CallRelationResult::default(), &Default::default(), &[]);
+        assert!(owned);
+        assert_ne!(clean, base);
+        assert_ne!(
+            clean,
+            call_relation_answer_digest(&CallRelationResult::default()),
+            "outgoing-only domain"
+        );
+    }
+
+    #[test]
     fn call_relation_answer_digest_has_v3_domain() {
         use crate::analyzer::canonical_hash::CanonicalHasher;
         let mut legacy_domain =
@@ -7170,6 +8402,68 @@ mod tests {
         assert_ne!(
             call_relation_answer_digest(&CallRelationResult::default()),
             crate::analyzer::semantic::ids::StableDigest::from_array(legacy_domain.finish()),
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14267: call_relation_answer_digest ignored incomplete_reads while presentation coordinates must stay excluded"
+    )]
+    fn call_relation_answer_digest_tracks_incomplete_reads_without_coordinates() {
+        use crate::analyzer::QueryReadIncomplete as Read;
+        use crate::analyzer::read_ledger::DerivationExecutionCause as Cause;
+        let budget =
+            brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1024 * 1024);
+        let make = |reads: Vec<Read>| CallRelationResult {
+            diagnostics: vec![
+                CallRelationDiagnostic::analysis_failed(
+                    CallRelationDiagnosticPayload::Failure {
+                        reason: CallRelationFailure::Upstream {
+                            kind: "native_call_resolution_incomplete".into(),
+                        },
+                    },
+                    "caller".into(),
+                    "native_call_resolution_incomplete".into(),
+                )
+                .with_read_causes(reads, &budget),
+            ],
+            ..Default::default()
+        };
+        let content_gap = make(vec![Read::SemanticEvidenceGap(
+            r#"{"lowering":{"path":"src/lib.rs","site":{"column":12,"line":4,"path":"src/lib.rs","spelling":"Gate"}}}"#.into(),
+        )]);
+        let shifted_content_gap = make(vec![Read::SemanticEvidenceGap(
+            r#"{"lowering":{"path":"src/lib.rs","site":{"column":25,"line":99,"path":"src/lib.rs","spelling":"Gate"}}}"#.into(),
+        )]);
+        let nested_evidence_a = make(vec![Read::SemanticEvidenceUnavailable(
+            r#"{"evidence":"{\"evidence\":[{\"invocation\":{\"column\":5,\"line\":37,\"path\":\"src/lib.rs\",\"spelling\":\"m!()\"}}]}","producer":"UnsupportedMacroGeneratedModule"}"#.into(),
+        )]);
+        let nested_evidence_b = make(vec![Read::SemanticEvidenceUnavailable(
+            r#"{"evidence":"{\"evidence\":[{\"invocation\":{\"column\":19,\"line\":101,\"path\":\"src/lib.rs\",\"spelling\":\"m!()\"}}]}","producer":"UnsupportedMacroGeneratedModule"}"#.into(),
+        )]);
+        let provider_stop = make(vec![Read::ProofStopped {
+            reason: "resolution_unsupported_semantic",
+            cause: Some(Cause::Provider),
+        }]);
+        assert_eq!(
+            call_relation_answer_digest(&content_gap),
+            call_relation_answer_digest(&shifted_content_gap),
+            "line/column shifts in incomplete_reads must not change answer digest"
+        );
+        assert_eq!(
+            call_relation_answer_digest(&nested_evidence_a),
+            call_relation_answer_digest(&nested_evidence_b),
+            "line/column shifts in nested JSON evidence must not change answer digest"
+        );
+        assert_ne!(
+            call_relation_answer_digest(&content_gap),
+            call_relation_answer_digest(&provider_stop),
+            "distinct incomplete_reads must produce distinct answer digests"
+        );
+        assert_ne!(
+            call_relation_answer_digest(&content_gap),
+            call_relation_answer_digest(&nested_evidence_a),
+            "distinct incomplete_reads payloads must produce distinct answer digests"
         );
     }
 
@@ -7492,6 +8786,7 @@ mod tests {
             partial_ambiguous.boundaries,
             vec![
                 CallDispatchBoundaryKind::External {
+                    from_import_boundary: true,
                     callee_text: None,
                     normalized_static_owner: None,
                     external_callee_identity: None,
@@ -7548,6 +8843,7 @@ mod tests {
         assert_eq!(
             external.boundaries,
             vec![CallDispatchBoundaryKind::External {
+                from_import_boundary: true,
                 callee_text: None,
                 normalized_static_owner: None,
                 external_callee_identity: None,

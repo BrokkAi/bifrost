@@ -24,6 +24,17 @@ fn proof_stop_label(value: &str) -> Option<&'static str> {
         .find(|label| *label == value)
 }
 
+// Decode only the closed list of certified gap origins; any other key refuses
+// reuse, as an unregistered proof-stop label does.
+fn certified_gap_origin(
+    value: &str,
+) -> Option<brokk_bifrost_core::analyzer::structural::resolution::ResolutionGapOrigin> {
+    brokk_bifrost_core::analyzer::structural::resolution::CERTIFIED_GAP_ORIGINS
+        .iter()
+        .copied()
+        .find(|origin| format!("{origin:?}") == value)
+}
+
 pub(super) fn stable_reason(reason: &QueryReadIncomplete) -> Option<String> {
     // String receipts cannot replay lookup provenance (#11525).
     if reason.lookup_provenance().is_some() {
@@ -62,6 +73,19 @@ pub struct AnalyzerCapture<R, A> {
 impl<R, A> AnalyzerCapture<R, A> {
     pub fn new() -> Self {
         Self { types: PhantomData }
+    }
+}
+
+impl<R: DerivationRevision, A: DerivationAuthority> AnalyzerCapture<R, A> {
+    fn capture_verification_work(
+        &self,
+        revision: &R,
+        authority: &A,
+        work: &mut dyn FnMut() -> bool,
+    ) -> (bool, CaptureReceipt) {
+        let mut current = false;
+        let receipt = self.capture(revision, authority, &mut || current = work());
+        (current, receipt)
     }
 }
 
@@ -153,6 +177,35 @@ impl<R: DerivationRevision, A: DerivationAuthority> CaptureHook<R, A> for Analyz
         }
     }
 
+    fn verify(&self, revision: &R, authority: &A, work: &mut dyn FnMut() -> bool) -> bool {
+        let ((current, receipt), evidence) = super::with_current_analyzer(|analyzer| {
+            crate::analyzer::i_analyzer::capture_quiet_read_verification(analyzer, || {
+                self.capture_verification_work(revision, authority, work)
+            })
+        });
+        current
+            && evidence.is_safe()
+            && evidence
+                .incomplete
+                .iter()
+                .all(|reason| stable_reason(reason).is_some())
+            && receipt.allows_dependency_verification()
+    }
+
+    fn verify_base_input(
+        &self,
+        revision: &R,
+        authority: &A,
+        work: &mut dyn FnMut() -> bool,
+    ) -> bool {
+        let ((current, receipt), admissible) = super::with_current_analyzer(|analyzer| {
+            crate::analyzer::i_analyzer::with_quiet_read_verification(analyzer, || {
+                self.capture_verification_work(revision, authority, work)
+            })
+        });
+        current && admissible && receipt.allows_verification()
+    }
+
     fn report_unattributed(&self) {
         super::with_current_analyzer(|analyzer| analyzer.record_unattributed_read());
     }
@@ -203,6 +256,13 @@ impl<R: DerivationRevision, A: DerivationAuthority> CaptureHook<R, A> for Analyz
                     analyzer.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
                         value.into(),
                     ))
+                });
+            } else if let Some(origin) = reason
+                .strip_prefix("gap-origin\0")
+                .and_then(certified_gap_origin)
+            {
+                super::with_current_analyzer(|analyzer| {
+                    analyzer.record_query_incomplete(QueryReadIncomplete::GapOrigin(origin))
                 });
             } else if let Some(label) = reason.strip_prefix("proof\0").and_then(proof_stop_label) {
                 super::with_current_analyzer(|analyzer| {
@@ -347,6 +407,215 @@ mod tests {
         ) -> bool {
             true
         }
+    }
+
+    #[test]
+    #[hardwon(
+        "#12820: completed stable child evidence was confused with a dirty successful base-input probe"
+    )]
+    fn production_capture_distinguishes_child_output_from_dirty_base_input() {
+        use crate::analyzer::i_analyzer::{PolicyCompletionOwner, QueryReadReceipt};
+        use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
+        use brokk_bifrost_core::analyzer::carried_context::EvaluationExecution;
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+        use brokk_bifrost_semantic::analyzer::semantic::derivation::{
+            BaseInputs, Computed, Demanded, DerivationEngine, DerivationFrame, DerivationKind,
+            Handle, ReuseValidity,
+        };
+        use std::sync::atomic::AtomicBool;
+        fn gap() -> QueryReadIncomplete {
+            QueryReadIncomplete::SemanticEvidenceGap("completed child content".into())
+        }
+        struct Inputs {
+            dirty: AtomicBool,
+            calls: AtomicUsize,
+        }
+        impl BaseInputs<TestBinding, TestBinding> for Inputs {
+            fn unchanged(
+                &self,
+                read: &ReadKey,
+                _: &TestBinding,
+                _: &TestBinding,
+                _: &TestBinding,
+            ) -> bool {
+                assert!(matches!(read, ReadKey::Configuration(_)));
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.dirty.load(Ordering::SeqCst) {
+                    super::super::with_current_analyzer(|analyzer| {
+                        analyzer.record_query_incomplete(gap())
+                    });
+                }
+                // A true callback must not certify its accompanying failure.
+                true
+            }
+            fn unchanged_without_stage(
+                &self,
+                read: &ReadKey,
+                since: &TestBinding,
+                at: &TestBinding,
+                authority: &TestBinding,
+            ) -> bool {
+                self.unchanged(read, since, at, authority)
+            }
+        }
+        struct Child(Arc<AtomicUsize>);
+        impl DerivationKind for Child {
+            type Key = String;
+            type Output = String;
+            const ID: DerivationKindId = DerivationKindId("test:stable-child:v1");
+            const STRATUM: u16 = 0;
+            const CHILDREN: &'static [(DerivationKindId, u16)] = &[];
+            fn question(_: &String) -> DerivationQuestion {
+                DerivationQuestion {
+                    language: None,
+                    subject: None,
+                    rel_path: None,
+                    name: None,
+                }
+            }
+            fn key_from_question(_: &DerivationQuestion) -> Option<String> {
+                Some(String::new())
+            }
+            fn compute<R: DerivationRevision, A: DerivationAuthority>(
+                &self,
+                _: &mut DerivationFrame<'_, R, A>,
+                _: &String,
+            ) -> Computed<String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                super::super::with_current_analyzer(|analyzer| {
+                    analyzer
+                        .record_read(ReadKey::Configuration(StableDigest::sha256(b"child input")));
+                    analyzer.record_query_incomplete(gap());
+                });
+                Computed::Available {
+                    value: "partial child".into(),
+                    complete: false,
+                    validity: ReuseValidity::Reusable,
+                    reuse: ReuseVerdict::Content,
+                }
+            }
+            fn output_projection(value: &String, hash: &mut CanonicalHasher) {
+                hash.value(value.as_bytes());
+            }
+        }
+        struct Parent(Arc<AtomicUsize>);
+        impl DerivationKind for Parent {
+            type Key = String;
+            type Output = String;
+            const ID: DerivationKindId = DerivationKindId("test:stable-parent:v1");
+            const STRATUM: u16 = 1;
+            const CHILDREN: &'static [(DerivationKindId, u16)] = &[(Child::ID, Child::STRATUM)];
+            fn question(key: &String) -> DerivationQuestion {
+                Child::question(key)
+            }
+            fn key_from_question(question: &DerivationQuestion) -> Option<String> {
+                Child::key_from_question(question)
+            }
+            fn compute<R: DerivationRevision, A: DerivationAuthority>(
+                &self,
+                frame: &mut DerivationFrame<'_, R, A>,
+                key: &String,
+            ) -> Computed<String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let Demanded::Available {
+                    value,
+                    complete,
+                    validity,
+                    ..
+                } = frame.demand::<Child>(key)
+                else {
+                    panic!("child unavailable")
+                };
+                Computed::Available {
+                    value: value.to_string(),
+                    complete,
+                    validity,
+                    reuse: ReuseVerdict::Content,
+                }
+            }
+            fn output_projection(value: &String, hash: &mut CanonicalHasher) {
+                hash.value(value.as_bytes());
+            }
+        }
+        let analyzer = MultiAnalyzer::default();
+        let _host = super::super::HostGuard::enter_test(&analyzer);
+        let execution = Arc::new(EvaluationExecution::default());
+        let _execution = execution.install();
+        let owner = Arc::new(PolicyCompletionOwner::default());
+        let _owner = owner.install();
+        let inputs = Arc::new(Inputs {
+            dirty: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+        });
+        let child_calls = Arc::new(AtomicUsize::new(0));
+        let parent_calls = Arc::new(AtomicUsize::new(0));
+        let engine = DerivationEngine::new(
+            &RetentionBudget::new(1_000_000),
+            Arc::new(AnalyzerCapture::new()),
+            inputs.clone(),
+        );
+        engine.register(Child(child_calls.clone()));
+        engine.register(Parent(parent_calls.clone()));
+        let demand = || {
+            let Demanded::Available {
+                value, complete, ..
+            } = engine.demand::<Parent>(&String::new(), TestBinding, TestBinding)
+            else {
+                panic!("parent unavailable")
+            };
+            assert!(matches!(value, Handle::Retained(_)));
+            assert_eq!(value.as_str(), "partial child");
+            assert!(
+                !complete,
+                "partial child completion remains part of the answer"
+            );
+        };
+        let (_, seed) = QueryReadReceipt::capture_deferred(&analyzer, demand);
+        assert_eq!(seed.incomplete_reasons(), [gap()]);
+        let ledger = Arc::new(ReadLedger::new());
+        let _reads = AnalyzerQueryScope::with_read_ledger(&analyzer, ledger.clone());
+        let outer = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let (_, hit) = QueryReadReceipt::capture_deferred(&analyzer, demand);
+        assert_eq!(
+            parent_calls.load(Ordering::SeqCst),
+            1,
+            "stable child output must preserve parent reuse"
+        );
+        assert_eq!(child_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(hit.incomplete_reasons(), [gap()]);
+        inputs.dirty.store(true, Ordering::SeqCst);
+        let before = inputs.calls.load(Ordering::SeqCst);
+        let (answer, probe) = QueryReadReceipt::capture_deferred(&analyzer, || {
+            engine.try_reuse::<Parent>(&String::new(), TestBinding, TestBinding)
+        });
+        assert!(
+            inputs.calls.load(Ordering::SeqCst) > before,
+            "the actual base callback ran"
+        );
+        assert!(
+            answer.is_none(),
+            "true plus the same stable reason is not a base-input proof"
+        );
+        assert!(probe.reusable());
+        assert!(probe.keys_satisfy(|_| false));
+        assert!(outer.captured_read_incompleteness().is_empty());
+        assert!(outer.store_error().is_none());
+        assert!(owner.errors().is_empty());
+        assert!(ledger.keys().is_empty());
+        assert_eq!(ledger.execution_dependences(), 0);
+        assert!(!ledger.reuse_refused());
+        assert!(execution.verdict().is_content());
+        inputs.dirty.store(false, Ordering::SeqCst);
+        let (_, clean_hit) = QueryReadReceipt::capture_deferred(&analyzer, demand);
+        assert_eq!(parent_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(child_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(clean_hit.incomplete_reasons(), [gap()]);
+        // Actual answer consumption still publishes the genuine child gap and
+        // its persistence-only evidence, rather than clearing completion.
+        clean_hit.replay(&analyzer);
+        assert_eq!(outer.read_completion(), Err(gap()));
+        assert!(ledger.persistence_refusals() > 0);
+        assert!(execution.verdict().is_content());
     }
 
     #[test]
@@ -750,6 +1019,45 @@ mod tests {
         let _scope = AnalyzerQueryScope::with_read_ledger(analyzer.as_ref(), parent.clone());
         capture.replay_reasons(&[format!("proof\0{label}")]);
         assert!(!parent.reuse_refused(), "the registered label replays");
+    }
+    #[test]
+    #[hardwon("#12450: a certified gap-origin replay key recorded no incompleteness on reuse")]
+    fn a_certified_gap_origin_replays_its_incompleteness() {
+        use brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind;
+        use brokk_bifrost_core::analyzer::structural::resolution::ResolutionGapOrigin;
+        let certified = QueryReadIncomplete::GapOrigin(ResolutionGapOrigin::Extracted(
+            ResolutionGapKind::UnsupportedLiteralReceiver,
+        ));
+        let uncertified = QueryReadIncomplete::GapOrigin(ResolutionGapOrigin::MissingBinder);
+        assert_eq!(uncertified.stable_replay_reason(), None);
+        let key = certified
+            .stable_replay_reason()
+            .expect("certified origin has a replay key");
+        let analyzer: Arc<dyn IAnalyzer> = Arc::new(MultiAnalyzer::default());
+        let _host = super::super::HostGuard::enter_test(analyzer.as_ref());
+        let capture = AnalyzerCapture::<TestBinding, TestBinding>::new();
+        let parent = Arc::new(ReadLedger::new());
+        let _scope = AnalyzerQueryScope::with_read_ledger(analyzer.as_ref(), parent.clone());
+        let observed = AnalyzerQueryScope::capturing_read_incompleteness(analyzer.as_ref());
+        capture.replay_reasons(&[key]);
+        assert!(!parent.reuse_refused(), "the certified origin replays");
+        assert!(
+            observed.captured_read_incompleteness().contains(&certified),
+            "{:?}",
+            observed.captured_read_incompleteness()
+        );
+        drop(observed);
+        // A key naming an origin outside the certified list refuses reuse.
+        let analyzer: Arc<dyn IAnalyzer> = Arc::new(MultiAnalyzer::default());
+        let _host = super::super::HostGuard::enter_test(analyzer.as_ref());
+        let capture = AnalyzerCapture::<TestBinding, TestBinding>::new();
+        let parent = Arc::new(ReadLedger::new());
+        let _scope = AnalyzerQueryScope::with_read_ledger(analyzer.as_ref(), parent.clone());
+        capture.replay_reasons(&["gap-origin\0Extracted(UnsupportedExpression)".to_owned()]);
+        assert!(
+            parent.reuse_refused(),
+            "an uncertified origin key must not replay"
+        );
     }
     #[test]
     fn derivation_capture_shadows_parent_and_replays_channels() {

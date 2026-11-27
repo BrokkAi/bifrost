@@ -9,6 +9,7 @@ use crate::analyzer::semantic_model::Completeness;
 use crate::analyzer::semantic_model::DecodeLimits;
 use crate::analyzer::semantic_model::ExactArtifact;
 use crate::analyzer::semantic_model::GoPinnedPackage;
+#[cfg(test)]
 use crate::analyzer::semantic_model::SEMANTIC_MODEL_SCHEMA_VERSION;
 use crate::analyzer::semantic_model::decode_manifest;
 use crate::analyzer::semantic_model::validate_manifest_inventory;
@@ -31,6 +32,68 @@ use tempfile::TempDir;
 use uuid::Uuid;
 mod default_upgrade;
 mod pinned_reader;
+mod quarantine_repair;
+pub use quarantine_repair::{QuarantineRepairOutcome, QuarantineRepairStatus};
+// Full recovery and transfer retain stored bytes until validation completes.
+// Bound that aggregate by the existing pack budget as well as inflated bytes.
+fn check_stored_publication_budget(
+    manifest: &CompiledPackManifest,
+    limits: &DecodeLimits,
+) -> Result<(), CatalogError> {
+    manifest
+        .shards
+        .iter()
+        .try_fold(0_u64, |total, descriptor| {
+            total.checked_add(descriptor.stored_size)
+        })
+        .filter(|total| *total <= limits.max_total_raw_bytes)
+        .ok_or_else(|| {
+            CatalogError::artifact(
+                crate::analyzer::semantic_model::artifact::ArtifactError::LimitExceeded(
+                    "total stored byte limit",
+                ),
+            )
+        })?;
+    Ok(())
+}
+
+fn bounded_publication_manifest_object_on(
+    connection: &Connection,
+    digest: &str,
+    limits: &DecodeLimits,
+) -> Result<(String, String, u64), CatalogError> {
+    let (path, stored_digest, size): (String, String, u64) = connection
+        .query_row(
+            "SELECT o.relative_path, o.stored_digest, o.stored_size
+             FROM catalog_packs p JOIN catalog_objects o
+             ON o.stored_digest=p.manifest_object_digest WHERE p.manifest_digest=?1",
+            [digest],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(|error| CatalogError::sqlite("check recovery manifest budget", error))?
+        .ok_or(CatalogError::Unavailable)?;
+    if size > limits.max_manifest_bytes as u64 {
+        return Err(CatalogError::artifact(
+            crate::analyzer::semantic_model::artifact::ArtifactError::LimitExceeded(
+                "manifest byte limit",
+            ),
+        ));
+    }
+    Ok((path, stored_digest, size))
+}
+
+fn read_bounded_publication_manifest_on(
+    root: &Path,
+    connection: &Connection,
+    digest: &str,
+    limits: &DecodeLimits,
+) -> Result<Vec<u8>, CatalogError> {
+    let (path, stored_digest, size) =
+        bounded_publication_manifest_object_on(connection, digest, limits)?;
+    storage::read(root, &path, &stored_digest, size)
+}
+
 const GENERATED_SOURCE_IDENTITY_LOOKUP: &str = "SELECT gp.production_digest, gp.input_digest
                  FROM catalog_generated_source_identities AS ident
                  JOIN catalog_generated_productions AS gp
@@ -311,7 +374,7 @@ fn validate_stored_python_profile_pack(
                     &shard.bytes,
                     limits,
                 )
-                .map_err(|error| CatalogError::Artifact(error.to_string()))?,
+                .map_err(CatalogError::artifact)?,
             );
             continue;
         }
@@ -349,7 +412,7 @@ fn validate_stored_python_profile_pack(
             crate::analyzer::semantic_model::artifact::decode_shard_for_manifest(
                 manifest, descriptor, &bytes, limits,
             )
-            .map_err(|error| CatalogError::Artifact(error.to_string()))?,
+            .map_err(CatalogError::artifact)?,
         );
     }
     let authored = crate::analyzer::semantic_model::artifact::authored_pack_from_decoded_shards(
@@ -358,9 +421,11 @@ fn validate_stored_python_profile_pack(
     let diagnostics =
         crate::analyzer::semantic_model::validate::validate_csmi_profile_evidence(&authored);
     if !diagnostics.is_empty() {
-        return Err(CatalogError::Integrity(format!(
-            "stored Python pack has inconsistent full-pack evidence: {diagnostics:?}"
-        )));
+        return Err(CatalogError::artifact(
+            crate::analyzer::semantic_model::artifact::ArtifactError::SemanticValidation(
+                diagnostics,
+            ),
+        ));
     }
     Ok(())
 }
@@ -446,8 +511,7 @@ impl ShardVerifier {
         binding.value(decode_limits_digest(limits).as_bytes());
         binding.value(&SHARD_VALIDATION_VERSION.to_be_bytes());
         let mut verify = |bytes: &[u8], certificate: Option<(i64, i64)>| {
-            validate_manifest_inventory(manifest)
-                .map_err(|e| CatalogError::Artifact(e.to_string()))?;
+            validate_manifest_inventory(manifest).map_err(CatalogError::artifact)?;
             let certified = certificate.is_some_and(|(text, depth)| {
                 usize::try_from(text).is_ok_and(|n| n <= limits.max_text_bytes)
                     && usize::try_from(depth).is_ok_and(|n| n <= limits.max_depth)
@@ -456,11 +520,11 @@ impl ShardVerifier {
                 crate::analyzer::semantic_model::artifact::hydrate_certified_shard(
                     manifest, descriptor, bytes, limits,
                 )
-                .map_err(|e| CatalogError::Artifact(e.to_string()))
+                .map_err(CatalogError::artifact)
             } else {
                 attempted();
                 let (shard, census) = brokk_bifrost_semantic::analyzer::semantic_model::artifact::decode_validated_shard_for_manifest_with_census(manifest, descriptor, bytes, limits)
-                    .map_err(|e| CatalogError::Artifact(e.to_string()))?;
+                    .map_err(CatalogError::artifact)?;
                 decoded(census)?;
                 Ok(shard)
             }
@@ -527,6 +591,39 @@ fn shard_certificate(
         .map_err(|e| CatalogError::sqlite("lookup shard validation", e))
 }
 
+// Only typed evidence makes regeneration sticky. Generic metadata Integrity
+// retains its diagnostic and retries after external repair.
+fn generated_recovery_failure(error: &CatalogError) -> bool {
+    matches!(
+        error,
+        CatalogError::ContentDefect(_)
+            | CatalogError::StoredObjectSizeMismatch { .. }
+            | CatalogError::IncompletePublication { .. }
+            | CatalogError::Unavailable
+    ) || matches!(error, CatalogError::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GeneratedRecoveryState {
+    // An ordinal witnesses only an object already implicated under a bound
+    // memoized manifest. It grants no durable content-verdict authority.
+    PendingVerification(Option<usize>),
+    RegenerationRequired,
+}
+
+/// A single activation shares retryable full-publication refusals. Candidate
+/// metadata errors are never pack-wide evidence. Drop this at request end.
+#[derive(Default)]
+pub(crate) struct CatalogActivationLoadContext {
+    recovery_refusals: std::cell::RefCell<HashMap<String, CatalogMiss>>,
+}
+
+fn report_shared_generated_unavailable(root: &Path, error: &CatalogError) {
+    eprintln!(
+        "shared generated cache {root:?} is unavailable; using the workspace catalog: {error}"
+    );
+}
+
 pub struct SemanticPackCatalog {
     // Field order is deliberate: all SQLite/session state must drop before an
     // owned ephemeral root is deleted, including on Windows.
@@ -545,8 +642,18 @@ pub struct SemanticPackCatalog {
     // Not monotonic: successful installation removes a digest. The request bind
     // uses two-way membership equality, which makes removal safe.
     rejected_manifests: Arc<Mutex<HashSet<String>>>,
+    // One digest per generated pack with a missing or oversized linked object.
+    // Bounded by generated packs in this catalog. A pending check can restore
+    // reuse; a known failed check requires install or reopen. Install and GC
+    // clear entries. This never changes durable state or local rejection.
+    missing_generated_objects: Mutex<HashMap<String, GeneratedRecoveryState>>,
     decoded_manifests: Arc<Mutex<DecodedManifestMemo>>,
     verified_manifest_inventories: Mutex<HashSet<String>>,
+    // Strong file-change identities last verified against SHA-256 for selected
+    // release manifest/shard objects (#14481). Unchanged identities skip re-hashing
+    // on warm reuse; any identity change (including same-size overwrites) re-verifies.
+    verified_release_object_identities:
+        Mutex<HashMap<String, brokk_bifrost_core::content_digest::FileIdentity>>,
     manifest_decodes: Arc<AtomicU64>,
     manifest_inventory_validations: AtomicU64,
     shard_validations: AtomicU64,
@@ -589,6 +696,7 @@ trait CandidateValidationReads {
         &self,
         query: &SemanticPackSelectorQuery,
         max_rows: usize,
+        release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
     ) -> Result<Vec<DurableSelectorRow>, CatalogError>;
     fn recorded_origin(
         &self,
@@ -614,8 +722,14 @@ impl CandidateValidationReads for SemanticPackCatalog {
         &self,
         query: &SemanticPackSelectorQuery,
         max_rows: usize,
+        release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
     ) -> Result<Vec<DurableSelectorRow>, CatalogError> {
-        SemanticPackCatalog::durable_selector_rows(self, query, max_rows)
+        SemanticPackCatalog::durable_selector_rows_for_release(
+            self,
+            query,
+            max_rows,
+            release_selection,
+        )
     }
 
     fn recorded_origin(
@@ -656,8 +770,9 @@ impl CandidateValidationReads for (&PinnedCatalogSource, &Connection) {
         &self,
         query: &SemanticPackSelectorQuery,
         max_rows: usize,
+        release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
     ) -> Result<Vec<DurableSelectorRow>, CatalogError> {
-        durable_selector_rows_on(self.1, query, max_rows)
+        durable_selector_rows_on_for_release(self.1, query, max_rows, release_selection)
     }
 
     fn recorded_origin(
@@ -687,7 +802,13 @@ impl super::dependency::DependencyProviderReads for SemanticPackCatalog {
         &self,
         query: &SemanticPackSelectorQuery,
     ) -> Result<super::dependency::CandidateSelection<CatalogCandidate>, CatalogError> {
-        select_candidates(self, query, usize::MAX, true)
+        select_candidates(
+            self,
+            query,
+            usize::MAX,
+            true,
+            &crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
+        )
     }
     fn provider_extraction(
         &self,
@@ -697,12 +818,125 @@ impl super::dependency::DependencyProviderReads for SemanticPackCatalog {
     }
 }
 
+impl super::dependency::DependencyProviderReads
+    for (
+        &SemanticPackCatalog,
+        &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
+    )
+{
+    fn provider_candidates(
+        &self,
+        query: &SemanticPackSelectorQuery,
+    ) -> Result<super::dependency::CandidateSelection<CatalogCandidate>, CatalogError> {
+        select_candidates(self.0, query, usize::MAX, true, self.1)
+    }
+    fn provider_extraction(
+        &self,
+        digest: &str,
+    ) -> Result<Option<PackExtractionAccounting>, CatalogError> {
+        self.0.extraction_accounting(digest)
+    }
+}
+
+/// The longest one catalog statement waits for a SQLite lock: the wait every
+/// catalog connection had before #15051. The statement holds the catalog's
+/// connection mutex while it waits, and other users of the catalog queue on that
+/// mutex, so one wait stays this short. A request that still has time waits
+/// longer by running the statement again with the mutex released between
+/// attempts ([`SemanticPackCatalog::with_connection_within_request`]).
+const BUSY_WAIT_PER_ATTEMPT: Duration = Duration::from_secs(5);
+/// Sleep between lock attempts, in milliseconds, as SQLite's own busy timeout
+/// escalates; the last step repeats. The steps stay coarse because each attempt
+/// polls the request's cancellation.
+const BUSY_WAIT_STEPS_MS: [u64; 8] = [1, 2, 5, 10, 25, 50, 100, 100];
+
+thread_local! {
+    /// When the current busy wait began. SQLite calls the handler on the
+    /// thread that runs the statement and passes attempt 0 for a new wait.
+    static BUSY_WAIT_STARTED: std::cell::Cell<Option<Instant>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Bound the main catalog connection's lock waits by the current request
+/// (#15051): one wait ends at [`BUSY_WAIT_PER_ATTEMPT`], at the request's
+/// deadline if that comes first, or when the request is cancelled. The request
+/// comes from the one ambient owner,
+/// [`crate::analyzer::i_analyzer::current_query_cancellation`]. A wait the
+/// request cancels reads as `SQLITE_BUSY`; [`busy_or_cancelled`] maps it to
+/// [`CatalogError::Cancelled`].
+fn request_bounded_busy_wait(connection: Connection) -> Connection {
+    connection
+        .busy_handler(Some(catalog_busy_wait))
+        .expect("installing a busy handler on an open connection cannot fail");
+    connection
+}
+
+fn catalog_busy_wait(attempt: i32) -> bool {
+    let now = Instant::now();
+    let started = BUSY_WAIT_STARTED.with(|cell| {
+        if attempt == 0 || cell.get().is_none() {
+            cell.set(Some(now));
+        }
+        cell.get().expect("busy wait start recorded")
+    });
+    let request = crate::analyzer::i_analyzer::current_query_cancellation();
+    if request
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        return false;
+    }
+    let mut remaining = BUSY_WAIT_PER_ATTEMPT.saturating_sub(now.duration_since(started));
+    if let Some(request) = request.as_ref().and_then(CancellationToken::remaining_time) {
+        remaining = remaining.min(request);
+    }
+    if remaining.is_zero() {
+        return false;
+    }
+    let step = BUSY_WAIT_STEPS_MS[usize::try_from(attempt)
+        .unwrap_or(0)
+        .min(BUSY_WAIT_STEPS_MS.len() - 1)];
+    std::thread::sleep(Duration::from_millis(step).min(remaining));
+    // The request may have ended during the sleep; a retry then could still
+    // succeed and report work the request no longer owns.
+    !request
+        .as_ref()
+        .is_some_and(CancellationToken::is_cancelled)
+}
+
+/// The error of a catalog statement that may have waited for a lock: a wait the
+/// current request cancelled is [`CatalogError::Cancelled`], not a busy failure.
+fn busy_or_cancelled(operation: &'static str, error: rusqlite::Error) -> CatalogError {
+    if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+        && crate::analyzer::i_analyzer::current_query_cancellation()
+            .is_some_and(|request| request.is_cancelled())
+    {
+        return CatalogError::Cancelled;
+    }
+    CatalogError::sqlite(operation, error)
+}
+
+/// Whether `error` is a lock wait that ended while the current request still
+/// has time, so the statement should run again with the connection mutex
+/// released in between. Without a request deadline the single wait is the
+/// whole bound, as before #15051.
+fn retry_lock_wait_within_request(error: &CatalogError) -> bool {
+    matches!(error, CatalogError::Sqlite { source, .. }
+        if source.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy))
+        && crate::analyzer::i_analyzer::current_query_cancellation().is_some_and(|request| {
+            !request.is_cancelled()
+                && request
+                    .remaining_time()
+                    .is_some_and(|remaining| !remaining.is_zero())
+        })
+}
+
 impl super::dependency::DependencyProviderReads for (&PinnedCatalogSource, &Connection) {
     fn provider_candidates(
         &self,
         query: &SemanticPackSelectorQuery,
     ) -> Result<super::dependency::CandidateSelection<CatalogCandidate>, CatalogError> {
-        select_candidates(self, query, usize::MAX, true)
+        select_candidates(self, query, usize::MAX, true, &self.0.release_selection)
     }
     fn provider_extraction(
         &self,
@@ -717,8 +951,9 @@ fn select_candidates(
     query: &SemanticPackSelectorQuery,
     max_rows: usize,
     require_exact_coordinate: bool,
+    release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
 ) -> Result<super::dependency::CandidateSelection<CatalogCandidate>, CatalogError> {
-    let durable_rows = reads.durable_selector_rows(query, max_rows)?;
+    let durable_rows = reads.durable_selector_rows(query, max_rows, release_selection)?;
     let (mut candidates, mut corrupt) = {
         let rejected = reads.rejected_manifests();
         validate_durable_candidates(
@@ -727,6 +962,7 @@ fn select_candidates(
             &rejected,
             query,
             require_exact_coordinate,
+            release_selection,
         )
     };
     if let Some(index) = corrupt
@@ -735,10 +971,24 @@ fn select_candidates(
     {
         return Err(corrupt.swap_remove(index).1);
     }
+    let allow_explicit_acquisition = query.package.is_some()
+        || query.module.is_some()
+        || query.toolchain.is_some()
+        || query.production_input_digest.is_some();
     let session_packs = reads.session_packs();
     for (pack_ordinal, pack) in session_packs.iter().enumerate() {
         if candidates.len() >= max_rows {
             break;
+        }
+        if !release_selection.admits_source(
+            &pack.manifest.pack_id,
+            &pack.manifest.version,
+            &pack.manifest.content_sha256,
+            CatalogPackSourceKind::from(pack.source.kind).as_str(),
+            &pack.source.source_id,
+            allow_explicit_acquisition,
+        ) {
+            continue;
         }
         if pack.manifest.language != query.language
             || pack.manifest.ecosystem != query.ecosystem
@@ -756,6 +1006,13 @@ fn select_candidates(
                 pack.manifest.extraction.as_ref(),
                 &shard.selectors,
             )?;
+            // As in the durable selector SQL: a generated production answers
+            // only a query carrying its pinned input digest (#14780).
+            if origin == crate::analyzer::semantic_model::SemanticPackOrigin::Generated
+                && query.production_input_digest.is_none()
+            {
+                continue;
+            }
             let mut matches = false;
             for selector in &shard.selectors {
                 if selector_matches(selector, query)?
@@ -796,15 +1053,32 @@ fn select_candidates(
     Ok((candidates, corrupt))
 }
 
+fn selected_release_content_defect(
+    findings: &[(String, CatalogError)],
+    release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
+) -> Option<String> {
+    let entries = release_selection.entries()?;
+    findings.iter().find_map(|(digest, error)| {
+        let CatalogError::ContentDefect(defect) = error else {
+            return None;
+        };
+        entries
+            .iter()
+            .any(|entry| entry.manifest_digest == *digest)
+            .then(|| {
+                format!(
+                    "selected release manifest {digest} failed integrity verification: {defect}"
+                )
+            })
+    })
+}
+
 fn decode_catalog_manifest(
     digest: &str,
     bytes: &[u8],
     limits: &DecodeLimits,
 ) -> Result<Arc<CompiledPackManifest>, CatalogError> {
-    let manifest = Arc::new(
-        decode_manifest(bytes, limits)
-            .map_err(|error| CatalogError::Artifact(error.to_string()))?,
-    );
+    let manifest = Arc::new(decode_manifest(bytes, limits).map_err(CatalogError::artifact)?);
     if manifest.content_sha256 != digest {
         return Err(CatalogError::Integrity(
             "catalog manifest key does not match decoded manifest".to_owned(),
@@ -819,6 +1093,7 @@ fn validate_durable_candidates(
     rejected_manifests: &HashSet<String>,
     query: &SemanticPackSelectorQuery,
     require_exact_coordinate: bool,
+    release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
 ) -> (Vec<CatalogCandidate>, Vec<(String, CatalogError)>) {
     let mut candidates = Vec::new();
     let mut corrupt = Vec::new();
@@ -839,7 +1114,23 @@ fn validate_durable_candidates(
             continue;
         }
         let decoded = (|| -> Result<Option<CatalogCandidate>, CatalogError> {
+            let parsed_source_kind: CatalogPackSourceKind =
+                DurablePackSourceKind::parse(&source_kind)?.into();
             let manifest = reads.stored_manifest(&manifest_digest)?;
+            let allow_explicit_acquisition = query.package.is_some()
+                || query.module.is_some()
+                || query.toolchain.is_some()
+                || query.production_input_digest.is_some();
+            if !release_selection.admits_source(
+                &manifest.pack_id,
+                &manifest.version,
+                &manifest_digest,
+                parsed_source_kind.as_str(),
+                &source_id,
+                allow_explicit_acquisition,
+            ) {
+                return Ok(None);
+            }
             if !manifest_compatible(&manifest, query)? {
                 return Ok(None);
             }
@@ -894,7 +1185,7 @@ fn validate_durable_candidates(
                 shard_id,
                 descriptor,
                 completeness: manifest.completeness,
-                source_kind: DurablePackSourceKind::parse(&source_kind)?.into(),
+                source_kind: parsed_source_kind,
                 source_id,
                 location: CatalogCandidateLocation::Durable,
                 origin,
@@ -969,7 +1260,12 @@ impl PinnedCatalogSource {
         match self.stored_manifest_on(connection, digest) {
             Ok(manifest) => Ok(Some(manifest)),
             Err(
-                CatalogError::Unavailable | CatalogError::Integrity(_) | CatalogError::Artifact(_),
+                CatalogError::Unavailable
+                | CatalogError::Integrity(_)
+                | CatalogError::Artifact(_)
+                | CatalogError::ContentDefect(_)
+                | CatalogError::StoredObjectSizeMismatch { .. }
+                | CatalogError::Decode(_),
             ) => Ok(None),
             Err(CatalogError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::NotFound =>
@@ -993,6 +1289,7 @@ pub struct PinnedCatalogSource {
     session_catalog: Arc<Mutex<Option<SessionSemanticCatalog>>>,
     session_packs: Arc<Mutex<Vec<SessionPack>>>,
     instance_identity: u64,
+    release_selection: crate::analyzer::semantic_model::SemanticModelReleaseSelection,
     // Drop SQLite/session state before deleting the owned ephemeral root.
     _ephemeral_root: Option<Arc<TempDir>>,
 }
@@ -1066,6 +1363,14 @@ impl Drop for CatalogLease<'_> {
 }
 
 impl PinnedCatalogSource {
+    pub fn with_release_selection(
+        mut self,
+        release_selection: crate::analyzer::semantic_model::SemanticModelReleaseSelection,
+    ) -> Self {
+        self.release_selection = release_selection;
+        self
+    }
+
     /// Choose dependency providers on the caller's already pinned connection.
     /// This never applies rejection or quarantine findings. The JVM reader must
     /// pass its own connection before locking the session inventory.
@@ -1113,39 +1418,74 @@ impl SemanticPackCatalog {
         mode: CatalogOpenMode,
         options: CatalogOptions,
     ) -> Result<Self, CatalogError> {
+        let root = Self::prepare_open_root(root, mode)?;
+        let initialization_lock = Self::initialization_lock(&root, mode)?;
+        let connection = db::open(&root, mode)?;
+        let catalog = Self::from_initialized_connection(root, mode, options, connection);
+        if mode == CatalogOpenMode::ReadWrite {
+            let _scope = crate::profiling::scope("semantic_pack.catalog.reconcile_storage");
+            let mut connection = catalog
+                .connection
+                .lock()
+                .expect("semantic-pack catalog connection mutex poisoned");
+            reconcile_storage(&catalog.root, &mut connection)?;
+        }
+        drop(initialization_lock);
+        Ok(catalog)
+    }
+
+    /// Open an existing catalog ONLY for explicit quarantine repair.
+    ///
+    /// Shares normal initialization, schema migration and initialization locking,
+    /// but skips catalog-wide object reconciliation so an unrelated unsafe object
+    /// cannot prevent independent repairs. Repair must retain its per-object
+    /// path/symlink checks, full validation and publication CAS.
+    pub fn open_for_repair(root: &Path, options: CatalogOptions) -> Result<Self, CatalogError> {
+        let root = Self::prepare_open_root(root, CatalogOpenMode::ReadOnly)?;
+        let initialization_lock = Self::initialization_lock(&root, CatalogOpenMode::ReadWrite)?;
+        let connection = db::open_for_repair(&root)?;
+        let catalog = Self::from_initialized_connection(
+            root,
+            CatalogOpenMode::ReadWrite,
+            options,
+            connection,
+        );
+        drop(initialization_lock);
+        Ok(catalog)
+    }
+
+    fn prepare_open_root(root: &Path, mode: CatalogOpenMode) -> Result<PathBuf, CatalogError> {
         if mode == CatalogOpenMode::ReadOnly && !root.exists() {
             return Err(CatalogError::Integrity(
                 "read-only semantic-pack catalog root does not exist".to_owned(),
             ));
         }
-        let root = {
-            let _scope = crate::profiling::scope("semantic_pack.catalog.prepare_root");
-            match mode {
-                CatalogOpenMode::ReadWrite => storage::prepare_root(root)?,
-                CatalogOpenMode::ReadOnly => storage::open_read_only_root(root)?,
-            }
-        };
-        // SQLite can leave every concurrent first opener in SQLITE_PROTOCOL
-        // while they independently negotiate WAL locking on Windows. Elect
-        // one initializer through schema migration and storage reconciliation;
-        // normal catalog work remains concurrent after this lock is dropped.
-        let initialization_lock = {
-            let _scope = crate::profiling::scope("semantic_pack.catalog.initialization_lock");
-            if mode == CatalogOpenMode::ReadWrite {
-                Some(storage::acquire_initialization_lock(&root)?)
-            } else {
-                None
-            }
-        };
-        let mut connection = {
-            let _scope = crate::profiling::scope("semantic_pack.catalog.db_open");
-            db::open(&root, mode)?
-        };
-        if mode == CatalogOpenMode::ReadWrite {
-            let _scope = crate::profiling::scope("semantic_pack.catalog.reconcile_storage");
-            reconcile_storage(&root, &mut connection)?;
+        let _scope = crate::profiling::scope("semantic_pack.catalog.prepare_root");
+        match mode {
+            CatalogOpenMode::ReadWrite => storage::prepare_root(root),
+            CatalogOpenMode::ReadOnly => storage::open_read_only_root(root),
         }
-        drop(initialization_lock);
+    }
+
+    fn initialization_lock(
+        root: &Path,
+        mode: CatalogOpenMode,
+    ) -> Result<Option<std::fs::File>, CatalogError> {
+        // Serialize schema migration and normal writable reconciliation. Repair
+        // uses the same lock, but existing-only DB opening and no global scan.
+        let _scope = crate::profiling::scope("semantic_pack.catalog.initialization_lock");
+        match mode {
+            CatalogOpenMode::ReadWrite => storage::acquire_initialization_lock(root).map(Some),
+            CatalogOpenMode::ReadOnly => Ok(None),
+        }
+    }
+
+    fn from_initialized_connection(
+        root: PathBuf,
+        mode: CatalogOpenMode,
+        options: CatalogOptions,
+        connection: Connection,
+    ) -> Self {
         static NEXT_CATALOG_INSTANCE: AtomicU64 = AtomicU64::new(1);
         let instance_identity = NEXT_CATALOG_INSTANCE
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
@@ -1161,7 +1501,7 @@ impl SemanticPackCatalog {
         let verifier_budget = brokk_bifrost_core::retention_budget::RetentionBudget::new(
             crate::analyzer::config::AnalyzerConfig::default().retention_budget_bytes(),
         );
-        Ok(Self {
+        Self {
             root,
             mode,
             options,
@@ -1169,16 +1509,18 @@ impl SemanticPackCatalog {
                 brokk_bifrost_core::content_digest::ContentDigestCache::new(&verifier_budget),
             )),
             instance_identity,
-            connection: Arc::new(Mutex::new(connection)),
+            connection: Arc::new(Mutex::new(request_bounded_busy_wait(connection))),
             session_catalog: Arc::new(Mutex::new(None)),
             session_packs: Arc::new(Mutex::new(Vec::new())),
             session_activations: Mutex::new(HashMap::new()),
             rejected_manifests: Arc::new(Mutex::new(HashSet::new())),
+            missing_generated_objects: Mutex::new(HashMap::new()),
             decoded_manifests: Arc::new(Mutex::new(DecodedManifestMemo {
                 entries: HashMap::new(),
                 bytes: 0,
             })),
             verified_manifest_inventories: Mutex::new(HashSet::new()),
+            verified_release_object_identities: Mutex::new(HashMap::new()),
             manifest_decodes: Arc::new(AtomicU64::new(0)),
             manifest_inventory_validations: AtomicU64::new(0),
             shard_validations: AtomicU64::new(0),
@@ -1191,7 +1533,7 @@ impl SemanticPackCatalog {
             shared_generated_root: None,
             shared_generated: OnceLock::new(),
             _ephemeral_root: None,
-        })
+        }
     }
 
     pub fn open_ephemeral(options: CatalogOptions) -> Result<Self, CatalogError> {
@@ -1315,6 +1657,8 @@ impl SemanticPackCatalog {
             session_catalog: Arc::clone(&self.session_catalog),
             session_packs: Arc::clone(&self.session_packs),
             instance_identity: self.instance_identity,
+            release_selection:
+                crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
             _ephemeral_root: self._ephemeral_root.as_ref().map(Arc::clone),
         }
     }
@@ -1425,9 +1769,7 @@ impl SemanticPackCatalog {
                     .get_or_init(|| Box::new(catalog)),
             ),
             Err(error) => {
-                eprintln!(
-                    "shared generated cache {root:?} is unavailable; using the workspace catalog: {error}"
-                );
+                report_shared_generated_unavailable(root, &error);
                 None
             }
         }
@@ -1436,11 +1778,20 @@ impl SemanticPackCatalog {
     // Publication is optional: a verified local production remains usable if
     // the additional host copy cannot be written. Retry on the next local hit.
     fn retain_shared_generated(&self, production: &GeneratedProduction) {
-        let Some(shared) = self.shared_generated_catalog() else {
-            return;
-        };
-        let retained = (|| -> Result<(), CatalogError> {
-            if shared.has_verified_generated_production(&production.key)? {
+        self.with_shared_generated_publication(production, |shared| {
+            let local_provenance =
+                self.shared_generated_provenance_sources(&production.manifest_digest)?;
+            let shared_has_all_provenance =
+                if shared.generated_production(&production.key)?.is_some() {
+                    let shared_provenance =
+                        shared.shared_generated_provenance_sources(&production.manifest_digest)?;
+                    local_provenance
+                        .iter()
+                        .all(|source| shared_provenance.contains(source))
+                } else {
+                    false
+                };
+            if shared_has_all_provenance {
                 let connection = shared
                     .connection
                     .lock()
@@ -1462,8 +1813,68 @@ impl SemanticPackCatalog {
                 shared.garbage_collect(&CatalogGcOptions::default())?;
             }
             Ok(())
-        })();
-        if let Err(error) = retained {
+        });
+    }
+
+    fn shared_generated_provenance_sources(
+        &self,
+        manifest_digest: &str,
+    ) -> Result<Vec<DurablePackSource>, CatalogError> {
+        let connection = self
+            .connection
+            .lock()
+            .expect("semantic-pack catalog connection mutex poisoned");
+        let mut statement = connection
+            .prepare(
+                "SELECT source_kind, source_id
+                 FROM catalog_sources
+                 WHERE manifest_digest = ?1
+                   AND (source_kind = 'pre_shipped'
+                        OR (source_kind = 'generated'
+                            AND substr(source_id, 1, 17) = 'local-production:'))
+                 ORDER BY source_kind, source_id",
+            )
+            .map_err(|error| {
+                CatalogError::sqlite("prepare generated provenance source query", error)
+            })?;
+        let rows = statement
+            .query_map([manifest_digest], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|error| CatalogError::sqlite("query generated provenance sources", error))?;
+        let mut sources = Vec::new();
+        for row in rows {
+            let (kind_str, source_id) = row
+                .map_err(|error| CatalogError::sqlite("read generated provenance source", error))?;
+            let kind = if kind_str == "pre_shipped" {
+                DurablePackSourceKind::PreShipped
+            } else {
+                DurablePackSourceKind::Generated
+            };
+            sources.push(DurablePackSource { kind, source_id });
+        }
+        Ok(sources)
+    }
+
+    fn publish_shared_generated(&self, production: &GeneratedProduction) {
+        self.with_shared_generated_publication(production, |shared| {
+            // A local install may have regenerated damaged shared files whose
+            // verified SQL rows still exist. Always republish these bytes.
+            shared.copy_generated_from(self, production)?;
+            shared.garbage_collect(&CatalogGcOptions::default())?;
+            Ok(())
+        });
+    }
+
+    fn with_shared_generated_publication(
+        &self,
+        production: &GeneratedProduction,
+        publish: impl FnOnce(&Self) -> Result<(), CatalogError>,
+    ) {
+        let Some(shared) = self.shared_generated_catalog() else {
+            return;
+        };
+        if let Err(error) = publish(shared) {
             eprintln!(
                 "could not retain shared generated production {}; the workspace copy remains available and publication will be retried: {error}",
                 production.key.production_digest()
@@ -1471,6 +1882,7 @@ impl SemanticPackCatalog {
         }
     }
 
+    #[cfg(test)]
     fn has_verified_generated_production(
         &self,
         key: &GeneratedProductionKey,
@@ -1491,8 +1903,44 @@ impl SemanticPackCatalog {
             .map_err(|error| CatalogError::sqlite("check shared production publication", error))
     }
 
+    fn import_shared_generated(
+        &self,
+        shared: &Self,
+        lookup: impl FnOnce() -> Result<Option<GeneratedProduction>, CatalogError>,
+    ) -> Result<Option<GeneratedProduction>, CatalogError> {
+        let production = match lookup() {
+            Ok(Some(production)) => production,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                // Shared lookup is optional; local publication failures below
+                // remain errors so a broken workspace is never hidden as a miss.
+                report_shared_generated_unavailable(shared.root(), &error);
+                return Ok(None);
+            }
+        };
+        let imported = self
+            .copy_generated_from(shared, &production)
+            .map(|()| Some(production));
+        match imported {
+            Ok(production) => Ok(production),
+            Err(
+                error @ CatalogError::Decode(
+                    crate::analyzer::semantic_model::artifact::ArtifactError::LimitExceeded(
+                        "total stored byte limit",
+                    ),
+                ),
+            ) => {
+                report_shared_generated_unavailable(shared.root(), &error);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     // One exact production is the transfer unit. Installed/workspace sources,
-    // activation history, pins and configuration never cross this boundary.
+    // activation history, pins and configuration never cross this boundary;
+    // release-generated provenance (`pre_shipped`) is preserved so shared-cache
+    // lookups and imports obey the caller's active release selection (#14481).
     fn copy_generated_from(
         &self,
         source: &Self,
@@ -1504,16 +1952,30 @@ impl SemanticPackCatalog {
             "generated-transfer",
             Duration::from_secs(300),
         )?;
-        let manifest = source.stored_manifest(&production.manifest_digest)?;
-        validate_generated_pack_identity(&production.key, &manifest)?;
+        let provenance_sources =
+            source.shared_generated_provenance_sources(&production.manifest_digest)?;
+        let source_is_purely_local = provenance_sources
+            .iter()
+            .all(|entry| entry.kind != DurablePackSourceKind::PreShipped);
         let manifest_bytes = {
             let connection = source
                 .connection
                 .lock()
                 .expect("semantic-pack catalog connection mutex poisoned");
-            read_manifest_on(source.root(), &connection, &production.manifest_digest)?
-                .ok_or(CatalogError::Unavailable)?
+            read_bounded_publication_manifest_on(
+                source.root(),
+                &connection,
+                &production.manifest_digest,
+                &self.options.decode_limits,
+            )?
         };
+        let manifest = decode_catalog_manifest(
+            &production.manifest_digest,
+            &manifest_bytes,
+            &self.options.decode_limits,
+        )?;
+        validate_generated_pack_identity(&production.key, &manifest)?;
+        check_stored_publication_budget(&manifest, &self.options.decode_limits)?;
         let mut shards = Vec::with_capacity(manifest.shards.len());
         for descriptor in &manifest.shards {
             let relative = storage::relative_object_path(&descriptor.stored_sha256);
@@ -1556,6 +2018,35 @@ impl SemanticPackCatalog {
                         &manifest.content_sha256,
                         extraction,
                     )?;
+                }
+                for provenance in &provenance_sources {
+                    insert_source(transaction, &manifest.content_sha256, provenance, now)?;
+                }
+                if source_is_purely_local {
+                    let target_has_pre_shipped: bool = transaction
+                        .query_row(
+                            "SELECT EXISTS(
+                               SELECT 1 FROM catalog_sources
+                               WHERE manifest_digest = ?1
+                                 AND source_kind = 'pre_shipped'
+                             )",
+                            [&manifest.content_sha256],
+                            |row| row.get(0),
+                        )
+                        .map_err(|error| {
+                            CatalogError::sqlite("check target pre_shipped overlap", error)
+                        })?;
+                    if target_has_pre_shipped {
+                        insert_source(
+                            transaction,
+                            &manifest.content_sha256,
+                            &DurablePackSource {
+                                kind: DurablePackSourceKind::Generated,
+                                source_id: format!("local-{}", production.key.source_id()),
+                            },
+                            now,
+                        )?;
+                    }
                 }
                 Ok(())
             },
@@ -1642,8 +2133,7 @@ impl SemanticPackCatalog {
         {
             return Ok(());
         }
-        validate_manifest_inventory(manifest)
-            .map_err(|error| CatalogError::Artifact(error.to_string()))?;
+        validate_manifest_inventory(manifest).map_err(CatalogError::artifact)?;
         self.manifest_inventory_validations
             .fetch_add(1, Ordering::Relaxed);
         self.outside_capture()
@@ -1685,7 +2175,7 @@ impl SemanticPackCatalog {
             bytes,
             &self.options.decode_limits,
         )
-        .map_err(|error| CatalogError::Artifact(error.to_string()))
+        .map_err(CatalogError::artifact)
     }
 
     /// Decode one stored manifest, reusing the decode of an equal digest.
@@ -1726,6 +2216,14 @@ impl SemanticPackCatalog {
             .connection
             .lock()
             .expect("semantic-pack catalog connection mutex poisoned");
+        self.stored_manifest_on(&connection, manifest_digest)
+    }
+
+    fn stored_manifest_on(
+        &self,
+        connection: &Connection,
+        manifest_digest: &str,
+    ) -> Result<Arc<CompiledPackManifest>, CatalogError> {
         let mut memo = self
             .outside_capture()
             .decoded_manifests
@@ -1737,7 +2235,7 @@ impl SemanticPackCatalog {
             &self.manifest_decodes,
             || {
                 self.sql_statements.fetch_add(1, Ordering::Relaxed);
-                read_manifest_on(&self.root, &connection, manifest_digest)?
+                read_manifest_on(&self.root, connection, manifest_digest)?
                     .ok_or(CatalogError::Unavailable)
             },
             &self.options.decode_limits,
@@ -2067,7 +2565,13 @@ impl SemanticPackCatalog {
             self.object_reads.fetch_add(1, Ordering::Relaxed);
             let bytes = match storage::read(&self.root, relative_path, digest, *size) {
                 Ok(bytes) => bytes,
-                Err(CatalogError::Integrity(_)) => return Ok(ReuseDecision::Install),
+                Err(
+                    CatalogError::Integrity(_)
+                    | CatalogError::ContentDefect(_)
+                    | CatalogError::StoredObjectSizeMismatch { .. },
+                ) => {
+                    return Ok(ReuseDecision::Install);
+                }
                 Err(CatalogError::Io { source, .. })
                     if source.kind() == std::io::ErrorKind::NotFound =>
                 {
@@ -2083,7 +2587,7 @@ impl SemanticPackCatalog {
                     &bytes,
                     &self.options.decode_limits,
                 )
-                .map_err(|error| CatalogError::Artifact(error.to_string()))?;
+                .map_err(CatalogError::artifact)?;
                 hydrated_count += 1;
                 hydrated_bytes += bytes.len() as u64;
                 hydrated_ns += started.elapsed().as_nanos();
@@ -2306,6 +2810,8 @@ impl SemanticPackCatalog {
         extraction: &PackExtractionAccounting,
         slots: &[brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact],
     ) -> Result<(GeneratedInstallOutcome, Vec<AcquisitionReceiptSource>), CatalogError> {
+        // Check the capture boundary before taking locks or writing.
+        self.outside_capture();
         if slots.is_empty() {
             return Err(CatalogError::Integrity(
                 "generated release installation requires verified input slots".into(),
@@ -2319,16 +2825,26 @@ impl SemanticPackCatalog {
             kind: DurablePackSourceKind::Generated,
             source_id: key.source_id(),
         };
-        let unchanged =
-            self.unchanged_release_install(&validated, &pack.manifest_bytes, source, extraction)?
-                && self.exact_verified_install_present(
-                    &validated,
-                    &pack.manifest_bytes,
-                    &generated_source,
-                )?
-                && self.generated_production(key)?.is_some_and(|production| {
-                    production.manifest_digest == validated.manifest.content_sha256
-                });
+        let recovering = self
+            .missing_generated_objects
+            .lock()
+            .expect("generated recovery mutex poisoned")
+            .contains_key(&validated.manifest.content_sha256);
+        let unchanged = !recovering
+            && self.unchanged_release_install(
+                &validated,
+                &pack.manifest_bytes,
+                source,
+                extraction,
+            )?
+            && self.exact_verified_install_present(
+                &validated,
+                &pack.manifest_bytes,
+                &generated_source,
+            )?
+            && self.generated_production(key)?.is_some_and(|production| {
+                production.manifest_digest == validated.manifest.content_sha256
+            });
         let installation = if unchanged {
             self.reconcile_installed_semantic_rows(&validated)?;
             GeneratedInstallOutcome {
@@ -2380,6 +2896,8 @@ impl SemanticPackCatalog {
         source: &DurablePackSource,
         extraction: &PackExtractionAccounting,
     ) -> Result<(GeneratedInstallOutcome, Vec<AcquisitionReceiptSource>), CatalogError> {
+        // Check the capture boundary before taking locks or writing.
+        self.outside_capture();
         let release_digest = release.digest()?;
         validate_generated_pack_identity(key, &pack.manifest)?;
         validate_extraction_accounting(extraction)?;
@@ -2388,16 +2906,26 @@ impl SemanticPackCatalog {
             kind: DurablePackSourceKind::Generated,
             source_id: key.source_id(),
         };
-        let unchanged =
-            self.unchanged_release_install(&validated, &pack.manifest_bytes, source, extraction)?
-                && self.exact_verified_install_present(
-                    &validated,
-                    &pack.manifest_bytes,
-                    &generated_source,
-                )?
-                && self.generated_production(key)?.is_some_and(|production| {
-                    production.manifest_digest == validated.manifest.content_sha256
-                });
+        let recovering = self
+            .missing_generated_objects
+            .lock()
+            .expect("generated recovery mutex poisoned")
+            .contains_key(&validated.manifest.content_sha256);
+        let unchanged = !recovering
+            && self.unchanged_release_install(
+                &validated,
+                &pack.manifest_bytes,
+                source,
+                extraction,
+            )?
+            && self.exact_verified_install_present(
+                &validated,
+                &pack.manifest_bytes,
+                &generated_source,
+            )?
+            && self.generated_production(key)?.is_some_and(|production| {
+                production.manifest_digest == validated.manifest.content_sha256
+            });
         let installation = if unchanged {
             self.reconcile_installed_semantic_rows(&validated)?;
             GeneratedInstallOutcome {
@@ -2583,8 +3111,18 @@ impl SemanticPackCatalog {
         Option<Vec<brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact>>,
         CatalogError,
     > {
-        use brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact;
         let connection = self.connection.lock().expect("catalog mutex poisoned");
+        Self::generated_input_slots_on(&connection, key)
+    }
+
+    fn generated_input_slots_on(
+        connection: &Connection,
+        key: &GeneratedProductionKey,
+    ) -> Result<
+        Option<Vec<brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact>>,
+        CatalogError,
+    > {
+        use brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact;
         let mut statement = connection.prepare("SELECT ordinal,slot_count,role,kind,module,sha256 FROM catalog_production_inputs WHERE production_digest=?1 ORDER BY ordinal")
             .map_err(|e| CatalogError::sqlite("prepare production inputs",e))?;
         let rows = statement
@@ -2710,13 +3248,76 @@ impl SemanticPackCatalog {
     ) -> Result<GeneratedInstallOutcome, CatalogError> {
         validate_generated_pack_identity(key, &pack.manifest)?;
         validate_install()?;
-        let install = self.install_with(pack, source, expected_extraction, record_install)?;
+        let was_purely_local_before = if source.kind == DurablePackSourceKind::PreShipped {
+            let connection = self
+                .connection
+                .lock()
+                .expect("semantic-pack catalog connection mutex poisoned");
+            connection
+                .query_row(
+                    "SELECT EXISTS(
+                       SELECT 1 FROM catalog_sources
+                       WHERE manifest_digest = ?1
+                         AND source_kind = 'generated'
+                         AND source_id = ?2
+                     ) AND NOT EXISTS(
+                       SELECT 1 FROM catalog_sources
+                       WHERE manifest_digest = ?1
+                         AND source_kind = 'pre_shipped'
+                     )",
+                    params![&pack.manifest.content_sha256, key.source_id()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .map_err(|error| {
+                    CatalogError::sqlite("check prior local generated provenance", error)
+                })?
+        } else {
+            false
+        };
+        let source_kind = source.kind;
+        let install = self.install_with(
+            pack,
+            source,
+            expected_extraction,
+            |transaction, manifest, now| {
+                record_install(transaction, manifest, now)?;
+                let preserve_local_marker = if source_kind == DurablePackSourceKind::Generated {
+                    transaction
+                        .query_row(
+                            "SELECT EXISTS(
+                               SELECT 1 FROM catalog_sources
+                               WHERE manifest_digest = ?1
+                                 AND source_kind = 'pre_shipped'
+                             )",
+                            [&manifest.content_sha256],
+                            |row| row.get::<_, bool>(0),
+                        )
+                        .map_err(|error| {
+                            CatalogError::sqlite("check pre_shipped generated overlap", error)
+                        })?
+                } else {
+                    was_purely_local_before
+                };
+                if preserve_local_marker {
+                    insert_source(
+                        transaction,
+                        &manifest.content_sha256,
+                        &DurablePackSource {
+                            kind: DurablePackSourceKind::Generated,
+                            source_id: format!("local-{}", key.source_id()),
+                        },
+                        now,
+                    )?;
+                }
+                Ok(())
+            },
+        )?;
         let production = GeneratedProduction {
             key: key.clone(),
             manifest_digest: install.manifest_digest.clone(),
             completeness: pack.manifest.completeness,
         };
-        self.retain_shared_generated(&production);
+        self.publish_shared_generated(&production);
         Ok(GeneratedInstallOutcome {
             production,
             install,
@@ -2846,6 +3447,21 @@ impl SemanticPackCatalog {
         producer: &crate::analyzer::semantic_model::Producer,
         schema_version: u32,
     ) -> Result<Option<GeneratedProduction>, CatalogError> {
+        self.generated_production_by_source_identity_for_release(
+            source_identity,
+            producer,
+            schema_version,
+            &crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
+        )
+    }
+
+    pub fn generated_production_by_source_identity_for_release(
+        &self,
+        source_identity: &str,
+        producer: &crate::analyzer::semantic_model::Producer,
+        schema_version: u32,
+        release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
+    ) -> Result<Option<GeneratedProduction>, CatalogError> {
         let connection = self
             .connection
             .lock()
@@ -2869,15 +3485,17 @@ impl SemanticPackCatalog {
             let Some(shared) = self.shared_generated_catalog() else {
                 return Ok(None);
             };
-            let Some(production) = shared.generated_production_by_source_identity(
-                source_identity,
-                producer,
-                schema_version,
-            )?
+            let Some(production) = self.import_shared_generated(shared, || {
+                shared.generated_production_by_source_identity_for_release(
+                    source_identity,
+                    producer,
+                    schema_version,
+                    release_selection,
+                )
+            })?
             else {
                 return Ok(None);
             };
-            self.copy_generated_from(shared, &production)?;
             self.install_generated_source_identity(source_identity, &production.key)?;
             return Ok(Some(production));
         };
@@ -2892,7 +3510,7 @@ impl SemanticPackCatalog {
             production_digest,
             "a source-identity row must name the production its stored key derives"
         );
-        self.generated_production(&key)
+        self.generated_production_for_release(&key, release_selection)
     }
 
     /// Look up the cached generated pack for `key`.
@@ -2905,21 +3523,42 @@ impl SemanticPackCatalog {
     /// `validate_pack` decoded every shard, is the validation record, and the
     /// query requires it. The stored bytes are verified again by
     /// `storage::read` when a shard is loaded, and `load` quarantines a
-    /// corrupt object there. Do not re-add a per-lookup decode pass (#2875).
+    /// corrupt object there. Healthy lookups do no object IO (#2875). A marked
+    /// publication gets at most one full recovery check; a known negative then
+    /// requires same-handle installation or reopening instead of repeated IO.
     pub fn generated_production(
         &self,
         key: &GeneratedProductionKey,
     ) -> Result<Option<GeneratedProduction>, CatalogError> {
-        let connection = self
+        self.generated_production_for_release(
+            key,
+            &crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
+        )
+    }
+
+    pub fn generated_production_for_release(
+        &self,
+        key: &GeneratedProductionKey,
+        release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
+    ) -> Result<Option<GeneratedProduction>, CatalogError> {
+        // Check the capture boundary before taking locks or writing.
+        self.outside_capture();
+        let mut connection = self
             .connection
             .lock()
             .expect("semantic-pack catalog connection mutex poisoned");
-        let row = connection
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Deferred)
+            .map_err(|error| CatalogError::sqlite("begin generated publication snapshot", error))?;
+        let row = transaction
             .query_row(
-                "SELECT input_digest, producer_name, producer_version,
-                        schema_version, manifest_digest
-                 FROM catalog_verified_generated_productions
-                 WHERE production_digest = ?1",
+                "SELECT v.input_digest, v.producer_name, v.producer_version,
+                        v.schema_version, v.manifest_digest,
+                        EXISTS(SELECT 1 FROM catalog_packs p JOIN catalog_objects o
+                          ON o.stored_digest=p.manifest_object_digest
+                          WHERE p.manifest_digest=v.manifest_digest)
+                 FROM catalog_verified_generated_productions v
+                 WHERE v.production_digest = ?1",
                 [&key.production_digest],
                 |row| {
                     Ok((
@@ -2928,28 +3567,52 @@ impl SemanticPackCatalog {
                         row.get::<_, String>(2)?,
                         row.get::<_, u32>(3)?,
                         row.get::<_, String>(4)?,
+                        row.get::<_, bool>(5)?,
                     ))
                 },
             )
             .optional()
             .map_err(|error| CatalogError::sqlite("lookup generated production", error))?;
-        drop(connection);
-        let Some((input_digest, producer_name, producer_version, schema_version, manifest_digest)) =
-            row
+        let Some((
+            input_digest,
+            producer_name,
+            producer_version,
+            schema_version,
+            manifest_digest,
+            manifest_object_present,
+        )) = row
         else {
+            transaction.commit().map_err(|error| {
+                CatalogError::sqlite("release generated publication snapshot", error)
+            })?;
+            drop(connection);
             let Some(shared) = self.shared_generated_catalog() else {
                 return Ok(None);
             };
-            let Some(production) = shared.generated_production(key)? else {
-                return Ok(None);
-            };
-            self.copy_generated_from(shared, &production)?;
-            return Ok(Some(production));
+            return self.import_shared_generated(shared, || {
+                shared.generated_production_for_release(key, release_selection)
+            });
         };
-        if self.generated_input_slots(key)?.is_none() {
-            return Ok(None);
-        }
-        let validated = (|| -> Result<GeneratedProduction, CatalogError> {
+        let recovery = self
+            .missing_generated_objects
+            .lock()
+            .expect("generated recovery mutex poisoned")
+            .get(&manifest_digest)
+            .copied();
+        let marked = recovery.is_some();
+        let validated = (|| -> Result<Option<GeneratedProduction>, CatalogError> {
+            if recovery == Some(GeneratedRecoveryState::RegenerationRequired) {
+                return Ok(None);
+            }
+            if !manifest_object_present {
+                return Err(CatalogError::IncompletePublication {
+                    missing_manifest_object: true,
+                    missing_shards: Vec::new(),
+                });
+            }
+            if Self::generated_input_slots_on(&transaction, key)?.is_none() {
+                return Ok(None);
+            }
             let stored_key = GeneratedProductionKey::new(
                 input_digest,
                 producer_name,
@@ -2961,67 +3624,347 @@ impl SemanticPackCatalog {
                     "generated-production row does not match its canonical key".to_owned(),
                 ));
             }
-            let manifest = self.stored_manifest(&manifest_digest)?;
+            let manifest = match self.stored_manifest_on(&transaction, &manifest_digest) {
+                Ok(manifest) => manifest,
+                // Install publishes objects before its atomic row transaction,
+                // and GC protects every linked object. A missing object in an
+                // otherwise verified generated publication needs regeneration
+                // from the same inputs, never a content verdict (#14415).
+                Err(CatalogError::Io { source, .. })
+                    if source.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    return Ok(None);
+                }
+                Err(CatalogError::StoredObjectSizeMismatch { .. }) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            if !brokk_bifrost_semantic::analyzer::semantic_model::catalog::generated_production_admitted_for_release(
+                &transaction,
+                &manifest_digest,
+                &manifest.pack_id,
+                &manifest.version,
+                &key.production_digest,
+                release_selection,
+            )? {
+                return Ok(None);
+            }
             validate_generated_pack_identity(key, &manifest)?;
-            self.validate_generated_shard_rows(&manifest_digest, &manifest)?;
-            Ok(GeneratedProduction {
+            Self::validate_generated_shard_rows_on(&transaction, &manifest_digest, &manifest)?;
+            Ok(Some(GeneratedProduction {
                 key: stored_key,
                 manifest_digest: manifest_digest.clone(),
                 completeness: manifest.completeness,
-            })
+            }))
         })();
+        let released = transaction
+            .commit()
+            .map_err(|error| CatalogError::sqlite("release generated publication snapshot", error));
+        drop(connection);
+        let validated = match (validated, released) {
+            (result, Ok(())) => result,
+            (Ok(_), Err(error)) => return Err(error),
+            (Err(load), Err(cleanup)) => {
+                return Err(CatalogError::LoadAndCleanup {
+                    load: Box::new(load),
+                    cleanup: Box::new(cleanup),
+                    operation: "release generated publication snapshot",
+                });
+            }
+        };
         match validated {
-            Ok(production) => {
+            Ok(Some(production)) => {
+                if marked {
+                    // Only marked recovery lookups pay for complete object IO.
+                    // An unrelated catalog write cannot certify these files.
+                    if !self.verify_marked_generated_publication(key, &manifest_digest)? {
+                        return Ok(None);
+                    }
+                }
                 self.retain_shared_generated(&production);
                 Ok(Some(production))
             }
+            Ok(None) | Err(CatalogError::IncompletePublication { .. }) => Ok(None),
             Err(error) => {
-                self.reject_manifest(&manifest_digest)?;
+                if marked
+                    && matches!(
+                        error,
+                        CatalogError::ContentDefect(_)
+                            | CatalogError::StoredObjectSizeMismatch { .. }
+                    )
+                {
+                    return Ok(None);
+                }
+                let CatalogError::ContentDefect(ref defect) = error else {
+                    return Err(error);
+                };
                 if self.mode == CatalogOpenMode::ReadWrite {
-                    self.quarantine(&manifest_digest, "generated_production_failure", &error)?;
+                    self.quarantine(&manifest_digest, defect)?;
+                } else {
+                    self.reject_manifest(&manifest_digest)?;
                 }
                 Ok(None)
             }
         }
     }
 
+    fn verify_marked_generated_publication(
+        &self,
+        key: &GeneratedProductionKey,
+        digest: &str,
+    ) -> Result<bool, CatalogError> {
+        let verified = self.check_generated_recovery(digest, || {
+            let validated = self.read_validated_publication(digest)?;
+            validate_generated_pack_identity(key, &validated.manifest)?;
+            for shard in &validated.shards {
+                check_catalog_shard_origin(
+                    crate::analyzer::semantic_model::model::SemanticPackOrigin::Generated,
+                    &shard.decoded,
+                )?;
+            }
+            Ok(())
+        });
+        match verified {
+            Ok(()) => Ok(true),
+            Err(error) if generated_recovery_failure(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn check_generated_recovery(
+        &self,
+        digest: &str,
+        check: impl FnOnce() -> Result<(), CatalogError>,
+    ) -> Result<(), CatalogError> {
+        // Check the capture boundary before taking locks or writing.
+        self.outside_capture();
+        // Marked publications are rare. Keep install exclusion through this
+        // full object IO and its verdict so a delayed failure cannot undo a
+        // same-handle successful install. This deliberately makes unrelated
+        // discovery/cache-identity reads wait during marked recovery and decode.
+        // A per-publication gate needs an ABA-safe observation witness and a
+        // separate protocol. Healthy lookups never take this recovery path.
+        let _rejected = self
+            .rejected_manifests
+            .lock()
+            .expect("semantic-pack rejection mutex poisoned");
+        let state = self
+            .missing_generated_objects
+            .lock()
+            .expect("generated recovery mutex poisoned")
+            .get(digest)
+            .copied();
+        match state {
+            // Installation may have cleared a Pending marker after the caller
+            // observed it. Its successful publication needs no recovery check.
+            None => return Ok(()),
+            Some(GeneratedRecoveryState::RegenerationRequired) => {
+                return Err(CatalogError::Unavailable);
+            }
+            Some(GeneratedRecoveryState::PendingVerification(_)) => {}
+        }
+        let result = (|| {
+            if let Some(GeneratedRecoveryState::PendingVerification(Some(ordinal))) = state {
+                self.check_implicated_generated_object(digest, ordinal)?;
+            }
+            check()
+        })();
+        let desired = match &result {
+            Ok(()) => None,
+            Err(error) if generated_recovery_failure(error) => {
+                Some(GeneratedRecoveryState::RegenerationRequired)
+            }
+            Err(_) => state,
+        };
+        let connection = self.connection.lock().expect("catalog mutex poisoned");
+        let mutation = self.set_generated_recovery_on(&connection, digest, desired);
+        match (result, mutation) {
+            (result, Ok(())) => result,
+            (Ok(()), Err(error)) => Err(error),
+            (Err(load), Err(cleanup)) => Err(CatalogError::LoadAndCleanup {
+                load: Box::new(load),
+                cleanup: Box::new(cleanup),
+                operation: "publish generated recovery state",
+            }),
+        }
+    }
+
+    // Recheck only the object whose failure created this warm marker. The
+    // manifest memo already established its logical binding; a fresh, unbound
+    // manifest failure must not hide confirmed loss of this linked shard.
+    fn check_implicated_generated_object(
+        &self,
+        digest: &str,
+        ordinal: usize,
+    ) -> Result<(), CatalogError> {
+        let connection = self.connection.lock().expect("catalog mutex poisoned");
+        let manifest = self
+            .outside_capture()
+            .decoded_manifests
+            .lock()
+            .expect("semantic-pack manifest memo mutex poisoned")
+            .entries
+            .get(digest)
+            .cloned();
+        let Some(manifest) = manifest else {
+            // Memo eviction removes the binding evidence. Full verification
+            // below must establish it again before drawing any conclusion.
+            return Ok(());
+        };
+        let key = connection.query_row(
+            "SELECT input_digest,producer_name,producer_version,schema_version FROM catalog_generated_productions WHERE manifest_digest=?1",
+            [digest], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, String>(2)?,row.get::<_, u32>(3)?)),
+        ).optional().map_err(|error| CatalogError::sqlite("check implicated generated identity", error))?
+            .ok_or(CatalogError::Unavailable)?;
+        let key = GeneratedProductionKey::new(key.0, key.1, key.2, key.3)?;
+        validate_generated_pack_identity(&key, &manifest)?;
+        Self::validate_generated_shard_rows_on(&connection, digest, &manifest)?;
+        let descriptor = &manifest.shards[ordinal];
+        let (path, size) = connection
+            .query_row(
+                "SELECT relative_path,stored_size FROM catalog_objects WHERE stored_digest=?1",
+                [&descriptor.stored_sha256],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, u64>(1)?)),
+            )
+            .map_err(|error| CatalogError::sqlite("check implicated generated object", error))?;
+        if size != descriptor.stored_size {
+            return Err(CatalogError::Integrity(
+                "stored shard size differs from its manifest".into(),
+            ));
+        }
+        storage::check_object_size(&self.root, &path, &descriptor.stored_sha256, size)
+    }
+
+    // Caller holds rejection exclusion, then the owning connection. Marker
+    // changes invalidate process-local activation identities, never SQLite or
+    // persisted cache identities. Unchanged states must not churn warm reuse.
+    fn set_generated_recovery_on(
+        &self,
+        connection: &Connection,
+        digest: &str,
+        desired: Option<GeneratedRecoveryState>,
+    ) -> Result<(), CatalogError> {
+        let mut recovery = self
+            .missing_generated_objects
+            .lock()
+            .expect("generated recovery mutex poisoned");
+        if recovery.get(digest).copied() == desired {
+            return Ok(());
+        }
+        self.begin_publication_mutation(connection)?;
+        match desired {
+            Some(state) => {
+                recovery.insert(digest.to_owned(), state);
+            }
+            None => {
+                recovery.remove(digest);
+            }
+        }
+        self.record_mutation();
+        Ok(())
+    }
+
+    fn observe_missing_generated_object(
+        &self,
+        candidate: &CatalogCandidate,
+    ) -> Result<(), CatalogError> {
+        // Check the capture boundary before taking locks or writing.
+        self.outside_capture();
+        let _rejected = self
+            .rejected_manifests
+            .lock()
+            .expect("semantic-pack rejection mutex poisoned");
+        let connection = self.connection.lock().expect("catalog mutex poisoned");
+        self.sql_statements.fetch_add(1, Ordering::Relaxed);
+        let linked: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM catalog_generated_productions gp JOIN catalog_packs p USING(manifest_digest) JOIN catalog_pack_shards s USING(manifest_digest) JOIN catalog_objects o ON o.stored_digest=s.stored_digest WHERE gp.manifest_digest=?1 AND p.state='verified' AND s.shard_id=?2 AND s.stored_digest=?3)",
+            params![candidate.manifest_digest, candidate.shard_id, candidate.descriptor.stored_sha256],
+            |row| row.get(0),
+        ).map_err(|source| CatalogError::sqlite("confirm missing generated object publication", source))?;
+        let state = self
+            .missing_generated_objects
+            .lock()
+            .expect("generated recovery mutex poisoned")
+            .get(&candidate.manifest_digest)
+            .copied();
+        if linked && state.is_none() {
+            let ordinal = self
+                .outside_capture()
+                .decoded_manifests
+                .lock()
+                .expect("semantic-pack manifest memo mutex poisoned")
+                .entries
+                .get(&candidate.manifest_digest)
+                .and_then(|manifest| {
+                    manifest
+                        .shards
+                        .iter()
+                        .position(|descriptor| descriptor == &candidate.descriptor)
+                });
+            self.set_generated_recovery_on(
+                &connection,
+                &candidate.manifest_digest,
+                Some(GeneratedRecoveryState::PendingVerification(ordinal)),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Confirm that every manifest descriptor still has its shard row and
     /// object row, in one statement and without reading any object file.
-    fn validate_generated_shard_rows(
-        &self,
+    fn validate_generated_shard_rows_on(
+        connection: &Connection,
         manifest_digest: &str,
         manifest: &CompiledPackManifest,
     ) -> Result<(), CatalogError> {
-        let connection = self
-            .connection
-            .lock()
-            .expect("semantic-pack catalog connection mutex poisoned");
         let mut statement = connection
             .prepare(
-                "SELECT ps.shard_id, ps.stored_digest
+                "SELECT ps.shard_id, ps.stored_digest, o.stored_digest IS NOT NULL
                  FROM catalog_pack_shards AS ps
-                 JOIN catalog_objects AS o
+                 LEFT JOIN catalog_objects AS o
                    ON o.stored_digest = ps.stored_digest
                  WHERE ps.manifest_digest = ?1",
             )
             .map_err(|error| CatalogError::sqlite("lookup generated production shards", error))?;
         let rows = statement
             .query_map([manifest_digest], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
             })
             .map_err(|error| CatalogError::sqlite("lookup generated production shards", error))?;
         let mut stored = HashMap::with_capacity(manifest.shards.len());
         for row in rows {
-            let (shard_id, stored_digest) = row.map_err(|error| {
+            let (shard_id, stored_digest, object_present) = row.map_err(|error| {
                 CatalogError::sqlite("read generated production shard row", error)
             })?;
+            if !object_present {
+                if !manifest.shards.iter().any(|descriptor| {
+                    descriptor.shard_id == shard_id && descriptor.stored_sha256 == stored_digest
+                }) {
+                    return Err(CatalogError::Integrity(format!(
+                        "generated publication has inconsistent absent-object metadata for shard {shard_id:?}"
+                    )));
+                }
+                // A publication cannot be partially committed in this snapshot.
+                // Leave this entry absent so the validated manifest names the
+                // exact missing shard object for normal regeneration.
+                continue;
+            }
             stored.insert(shard_id, stored_digest);
         }
         let missing = missing_manifest_shard_ids(manifest, &stored);
-        if !missing.is_empty() {
+        if missing.iter().any(|id| stored.contains_key(*id)) {
             return Err(CatalogError::Integrity(format!(
-                "generated production is missing shards {missing:?}"
+                "generated publication has inconsistent shard metadata: {missing:?}"
             )));
+        }
+        if !missing.is_empty() {
+            return Err(CatalogError::IncompletePublication {
+                missing_manifest_object: false,
+                missing_shards: missing.into_iter().map(str::to_owned).collect(),
+            });
         }
         Ok(())
     }
@@ -3037,6 +3980,8 @@ impl SemanticPackCatalog {
             i64,
         ) -> Result<(), CatalogError>,
     ) -> Result<InstallOutcome, CatalogError> {
+        // Check the capture boundary before taking locks or writing.
+        self.outside_capture();
         self.require_writable()?;
         if source.source_id.is_empty() {
             return Err(CatalogError::Integrity(
@@ -3610,6 +4555,10 @@ impl SemanticPackCatalog {
                 .commit()
                 .map_err(|error| CatalogError::sqlite("commit losing install", error))?;
             rejected.remove(&validated.manifest.content_sha256);
+            self.missing_generated_objects
+                .lock()
+                .expect("generated recovery mutex poisoned")
+                .remove(&validated.manifest.content_sha256);
             self.record_mutation();
             return Ok(false);
         }
@@ -3646,6 +4595,10 @@ impl SemanticPackCatalog {
                 .commit()
                 .map_err(|error| CatalogError::sqlite("commit reconciled install", error))?;
             rejected.remove(&validated.manifest.content_sha256);
+            self.missing_generated_objects
+                .lock()
+                .expect("generated recovery mutex poisoned")
+                .remove(&validated.manifest.content_sha256);
             self.record_mutation();
             return Ok(false);
         }
@@ -3820,6 +4773,10 @@ impl SemanticPackCatalog {
             .commit()
             .map_err(|error| CatalogError::sqlite("commit pack install", error))?;
         rejected.remove(&validated.manifest.content_sha256);
+        self.missing_generated_objects
+            .lock()
+            .expect("generated recovery mutex poisoned")
+            .remove(&validated.manifest.content_sha256);
         self.record_mutation();
         Ok(inserted_manifest)
     }
@@ -4052,21 +5009,21 @@ impl SemanticPackCatalog {
             ));
         }
         let lease_id = Uuid::new_v4().to_string();
-        let expires_at = lease_expiry(ttl)?;
-        let connection = self
-            .connection
-            .lock()
-            .expect("semantic-pack catalog connection mutex poisoned");
-        self.sql_statements.fetch_add(1, Ordering::Relaxed);
-        let inserted = connection
-            .execute(
-                "INSERT INTO catalog_leases(lease_id, manifest_digest, owner, expires_at)
-                 SELECT ?1, manifest_digest, ?3, ?4
-                 FROM catalog_packs
-                 WHERE manifest_digest = ?2 AND state = 'verified'",
-                params![&lease_id, manifest_digest, owner, expires_at],
-            )
-            .map_err(|error| CatalogError::sqlite("acquire semantic-pack lease", error))?;
+        // Each attempt is one autocommit statement. A busy attempt leaves no
+        // lease behind, and all attempts use the same primary key.
+        let inserted = self.with_connection_within_request(|connection| {
+            let expires_at = lease_expiry(ttl)?;
+            self.sql_statements.fetch_add(1, Ordering::Relaxed);
+            connection
+                .execute(
+                    "INSERT INTO catalog_leases(lease_id, manifest_digest, owner, expires_at)
+                     SELECT ?1, manifest_digest, ?3, ?4
+                     FROM catalog_packs
+                     WHERE manifest_digest = ?2 AND state = 'verified'",
+                    params![&lease_id, manifest_digest, owner, expires_at],
+                )
+                .map_err(|error| busy_or_cancelled("acquire semantic-pack lease", error))
+        })?;
         if inserted == 0 {
             return Err(CatalogError::Unavailable);
         }
@@ -4074,6 +5031,38 @@ impl SemanticPackCatalog {
             catalog: self,
             lease_id,
             released: false,
+        })
+    }
+
+    /// Extend every lease in `tokens` to `ttl` from now. False when any lease
+    /// no longer exists (it expired and GC deleted it), so its pack may be
+    /// gone. Leases are bookkeeping, so this never moves the content epoch.
+    pub(crate) fn renew_leases(
+        &self,
+        tokens: &[CatalogLeaseToken],
+        ttl: Duration,
+    ) -> Result<bool, CatalogError> {
+        if tokens.is_empty() {
+            return Ok(true);
+        }
+        let expires_at = lease_expiry(ttl)?;
+        self.with_connection_within_request(|connection| {
+            let transaction = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|error| busy_or_cancelled("begin lease renewal", error))?;
+            let mut renewed = 0;
+            for token in tokens {
+                renewed += transaction
+                    .execute(
+                        "UPDATE catalog_leases SET expires_at = ?3 WHERE lease_id = ?1 AND manifest_digest = ?2",
+                        params![token.lease_id, token.manifest_digest, expires_at],
+                    )
+                    .map_err(|error| busy_or_cancelled("renew semantic-pack lease", error))?;
+            }
+            transaction
+                .commit()
+                .map_err(|error| busy_or_cancelled("commit lease renewal", error))?;
+            Ok(renewed == tokens.len())
         })
     }
 
@@ -4407,7 +5396,7 @@ impl SemanticPackCatalog {
             .expect("semantic-pack catalog connection mutex poisoned");
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| CatalogError::sqlite("begin activation update", error))?;
+            .map_err(|error| busy_or_cancelled("begin activation update", error))?;
         for member in &active_set.members {
             let Some(source_kind) = durable_activation_kind(member.source_kind) else {
                 continue;
@@ -4474,7 +5463,12 @@ impl SemanticPackCatalog {
         &self,
         query: &SemanticPackSelectorQuery,
     ) -> Result<Vec<CatalogCandidate>, CatalogError> {
-        self.candidates_bounded_inner(query, usize::MAX, false)
+        self.candidates_bounded_inner(
+            query,
+            usize::MAX,
+            false,
+            &crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
+        )
     }
 
     /// Select candidates that explicitly bind at least one exact dependency
@@ -4488,8 +5482,19 @@ impl SemanticPackCatalog {
         &self,
         query: &SemanticPackSelectorQuery,
     ) -> Result<Vec<CatalogCandidate>, CatalogError> {
+        self.dependency_candidates_for_release(
+            query,
+            &crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
+        )
+    }
+
+    pub fn dependency_candidates_for_release(
+        &self,
+        query: &SemanticPackSelectorQuery,
+        release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
+    ) -> Result<Vec<CatalogCandidate>, CatalogError> {
         debug_assert!(query_has_exact_coordinate(query));
-        self.candidates_bounded_inner(query, usize::MAX, true)
+        self.candidates_bounded_inner(query, usize::MAX, true, release_selection)
     }
 
     /// Check an exact acquisition under a transaction that gives a satisfying
@@ -4499,6 +5504,19 @@ impl SemanticPackCatalog {
         request: &AcquisitionReceiptRequest,
         release: &AcquisitionReceiptRelease,
     ) -> Result<AcquisitionReceiptLookup, CatalogError> {
+        self.acquisition_receipt_lookup_for_release(
+            request,
+            release,
+            &crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
+        )
+    }
+
+    pub fn acquisition_receipt_lookup_for_release(
+        &self,
+        request: &AcquisitionReceiptRequest,
+        release: &AcquisitionReceiptRelease,
+        release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
+    ) -> Result<AcquisitionReceiptLookup, CatalogError> {
         self.require_writable()?;
         validate_acquisition_receipt_request(request)?;
         let request_digest = request.digest();
@@ -4507,14 +5525,18 @@ impl SemanticPackCatalog {
             .connection
             .lock()
             .expect("semantic-pack catalog connection mutex poisoned");
+        // Write intent here excludes catalog collection while the lookup reads
+        // manifest and shard files from disk, which a deferred row snapshot
+        // would not protect.
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| CatalogError::sqlite("begin acquisition receipt lookup", error))?;
-        if acquisition_request_satisfied(
+        if brokk_bifrost_semantic::analyzer::semantic_model::catalog::acquisition_request_satisfied_for_release(
             &self.root,
             &transaction,
             &self.options.decode_limits,
             request,
+            release_selection,
         )? {
             transaction
                 .commit()
@@ -4594,6 +5616,21 @@ impl SemanticPackCatalog {
         release: &AcquisitionReceiptRelease,
         sources: &[AcquisitionReceiptSource],
     ) -> Result<AcquisitionReceiptLookup, CatalogError> {
+        self.record_acquisition_absence_for_release(
+            request,
+            release,
+            sources,
+            &crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
+        )
+    }
+
+    pub fn record_acquisition_absence_for_release(
+        &self,
+        request: &AcquisitionReceiptRequest,
+        release: &AcquisitionReceiptRelease,
+        sources: &[AcquisitionReceiptSource],
+        release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
+    ) -> Result<AcquisitionReceiptLookup, CatalogError> {
         self.require_writable()?;
         validate_acquisition_receipt_request(request)?;
         if sources.is_empty() {
@@ -4619,11 +5656,12 @@ impl SemanticPackCatalog {
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| CatalogError::sqlite("begin acquisition absence record", error))?;
-        if acquisition_request_satisfied(
+        if brokk_bifrost_semantic::analyzer::semantic_model::catalog::acquisition_request_satisfied_for_release(
             &self.root,
             &transaction,
             &self.options.decode_limits,
             request,
+            release_selection,
         )? {
             transaction
                 .commit()
@@ -4760,21 +5798,245 @@ impl SemanticPackCatalog {
         Ok(AcquisitionReceiptLookup::KnownVerifiedAbsence)
     }
 
+    /// Verify that every entry named by an explicit startup release selection is
+    /// still present, verified, and unrejected in this catalog (#14481).
+    ///
+    /// Prevents a quarantined or deleted selected release manifest from
+    /// silently disappearing on a subsequent read (or falling back to a stale
+    /// sibling). Returns `Ok(())` for `Unscoped` or an explicit empty selection.
+    pub(crate) fn verify_selected_release_entries_available(
+        &self,
+        release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
+    ) -> Result<(), CatalogError> {
+        let Some(entries) = release_selection.entries() else {
+            return Ok(());
+        };
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let rejected = self
+            .outside_capture()
+            .rejected_manifests
+            .lock()
+            .expect("semantic-pack rejection mutex poisoned");
+        for entry in entries {
+            if rejected.contains(&entry.manifest_digest) {
+                return Err(CatalogError::Integrity(format!(
+                    "selected release pack {}@{} ({}) was rejected by catalog validation",
+                    entry.pack_id, entry.pack_version, entry.manifest_digest
+                )));
+            }
+        }
+        drop(rejected);
+        let connection = self
+            .connection
+            .lock()
+            .expect("semantic-pack catalog connection mutex poisoned");
+        let mut statement = connection
+            .prepare(
+                "SELECT mo.stored_digest, mo.relative_path, mo.stored_size
+                 FROM catalog_packs AS p
+                 JOIN catalog_sources AS s ON s.manifest_digest = p.manifest_digest
+                 JOIN catalog_objects AS mo ON mo.stored_digest = p.manifest_object_digest
+                 WHERE p.manifest_digest = ?1
+                   AND p.pack_id = ?2
+                   AND p.pack_version = ?3
+                   AND p.state = 'verified'
+                   AND s.source_kind = ?4
+                   AND s.source_id = ?5",
+            )
+            .map_err(|error| {
+                CatalogError::sqlite("prepare selected release availability check", error)
+            })?;
+        let mut shard_statement = connection
+            .prepare(
+                "SELECT o.stored_digest, o.relative_path, o.stored_size
+                 FROM catalog_pack_shards AS ps
+                 JOIN catalog_objects AS o ON o.stored_digest = ps.stored_digest
+                 WHERE ps.manifest_digest = ?1",
+            )
+            .map_err(|error| {
+                CatalogError::sqlite("prepare selected release shard availability check", error)
+            })?;
+        let mut required_objects: Vec<(String, String, u64, &str, &str, &str)> = Vec::new();
+        for entry in entries {
+            self.sql_statements.fetch_add(1, Ordering::Relaxed);
+            let manifest_object: Option<(String, String, u64)> = statement
+                .query_row(
+                    params![
+                        &entry.manifest_digest,
+                        &entry.pack_id,
+                        &entry.pack_version,
+                        &entry.source_kind,
+                        &entry.source_id,
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|error| {
+                    CatalogError::sqlite("check selected release entry availability", error)
+                })?;
+            let Some((manifest_stored_digest, manifest_rel, manifest_size)) = manifest_object
+            else {
+                return Err(CatalogError::Integrity(format!(
+                    "selected release pack {}@{} ({}, {}:{}) is missing or not verified in catalog",
+                    entry.pack_id,
+                    entry.pack_version,
+                    entry.manifest_digest,
+                    entry.source_kind,
+                    entry.source_id,
+                )));
+            };
+            required_objects.push((
+                manifest_stored_digest,
+                manifest_rel,
+                manifest_size,
+                entry.pack_id.as_str(),
+                entry.pack_version.as_str(),
+                entry.manifest_digest.as_str(),
+            ));
+            self.sql_statements.fetch_add(1, Ordering::Relaxed);
+            let shard_rows = shard_statement
+                .query_map([&entry.manifest_digest], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, u64>(2)?,
+                    ))
+                })
+                .map_err(|error| {
+                    CatalogError::sqlite("query selected release shard objects", error)
+                })?;
+            for shard_row in shard_rows {
+                let (shard_stored_digest, shard_rel, shard_size) = shard_row.map_err(|error| {
+                    CatalogError::sqlite("read selected release shard object", error)
+                })?;
+                required_objects.push((
+                    shard_stored_digest,
+                    shard_rel,
+                    shard_size,
+                    entry.pack_id.as_str(),
+                    entry.pack_version.as_str(),
+                    entry.manifest_digest.as_str(),
+                ));
+            }
+        }
+        drop(shard_statement);
+        drop(statement);
+        drop(connection);
+        let active_digests: HashSet<String> = required_objects
+            .iter()
+            .map(|(stored_digest, ..)| stored_digest.clone())
+            .collect();
+        for (stored_digest, relative_path, expected_size, pack_id, pack_version, manifest_digest) in
+            required_objects
+        {
+            let object_path = self.root.join(&relative_path);
+            let before = brokk_bifrost_core::content_digest::artifact_change_identity(&object_path)
+                .map_err(|error| {
+                    self.outside_capture()
+                        .verified_release_object_identities
+                        .lock()
+                        .expect("verified release object identity mutex poisoned")
+                        .remove(&stored_digest);
+                    CatalogError::Integrity(format!(
+                        "selected release pack {pack_id}@{pack_version} ({manifest_digest}) object {relative_path} is unavailable: {error}"
+                    ))
+                })?;
+            if let Some(identity) = &before
+                && self
+                    .outside_capture()
+                    .verified_release_object_identities
+                    .lock()
+                    .expect("verified release object identity mutex poisoned")
+                    .get(&stored_digest)
+                    == Some(identity)
+            {
+                continue;
+            }
+            if let Err(error) = storage::verify_existing(
+                &self.root,
+                Path::new(&relative_path),
+                &stored_digest,
+                expected_size,
+            ) {
+                self.outside_capture()
+                    .verified_release_object_identities
+                    .lock()
+                    .expect("verified release object identity mutex poisoned")
+                    .remove(&stored_digest);
+                return Err(error);
+            }
+            if let Some(identity) = before
+                && brokk_bifrost_core::content_digest::artifact_change_identity(&object_path)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    == Some(&identity)
+            {
+                self.outside_capture()
+                    .verified_release_object_identities
+                    .lock()
+                    .expect("verified release object identity mutex poisoned")
+                    .insert(stored_digest, identity);
+            }
+        }
+        // Keep the verification memo strictly bounded to the currently active
+        // release selection so release rotation never leaks old digests (#14481).
+        self.outside_capture()
+            .verified_release_object_identities
+            .lock()
+            .expect("verified release object identity mutex poisoned")
+            .retain(|digest, _| active_digests.contains(digest));
+        Ok(())
+    }
+
     pub fn candidates_bounded(
         &self,
         query: &SemanticPackSelectorQuery,
         max_rows: usize,
     ) -> Result<Vec<CatalogCandidate>, CatalogError> {
-        self.candidates_bounded_inner(query, max_rows, false)
+        self.candidates_bounded_for_release(
+            query,
+            max_rows,
+            &crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
+        )
+    }
+
+    pub(crate) fn candidates_bounded_for_release(
+        &self,
+        query: &SemanticPackSelectorQuery,
+        max_rows: usize,
+        release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
+    ) -> Result<Vec<CatalogCandidate>, CatalogError> {
+        self.candidates_bounded_inner(query, max_rows, false, release_selection)
     }
 
     /// Activation reports obsolete generations without losing valid candidates.
+    #[cfg(test)]
     pub(crate) fn activation_candidates_bounded(
         &self,
         query: &SemanticPackSelectorQuery,
         max_rows: usize,
     ) -> Result<super::dependency::CandidateSelection<CatalogCandidate>, CatalogError> {
-        let (candidates, findings) = select_candidates(self, query, max_rows, false)?;
+        self.activation_candidates_bounded_for_release(
+            query,
+            max_rows,
+            &crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
+        )
+    }
+
+    /// Activation reports obsolete generations without losing valid candidates,
+    /// scoped to the host's startup release selection before SQL row limits.
+    pub(crate) fn activation_candidates_bounded_for_release(
+        &self,
+        query: &SemanticPackSelectorQuery,
+        max_rows: usize,
+        release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
+    ) -> Result<super::dependency::CandidateSelection<CatalogCandidate>, CatalogError> {
+        let (candidates, findings) =
+            select_candidates(self, query, max_rows, false, release_selection)?;
+        let selected_defect = selected_release_content_defect(&findings, release_selection);
         let refusals = findings
             .iter()
             .filter_map(|(digest, error)| match error {
@@ -4788,6 +6050,9 @@ impl SemanticPackCatalog {
             })
             .collect();
         self.apply_candidate_findings(findings)?;
+        if let Some(message) = selected_defect {
+            return Err(CatalogError::Integrity(message));
+        }
         Ok((candidates, refusals))
     }
 
@@ -4817,9 +6082,13 @@ impl SemanticPackCatalog {
             if matches!(error, CatalogError::StaleGeneratedSelector { .. }) {
                 continue;
             }
-            self.reject_manifest(&manifest_digest)?;
+            let CatalogError::ContentDefect(ref defect) = error else {
+                return Err(error);
+            };
             if self.mode == CatalogOpenMode::ReadWrite {
-                self.quarantine(&manifest_digest, "candidate_metadata_failure", &error)?;
+                self.quarantine(&manifest_digest, defect)?;
+            } else {
+                self.reject_manifest(&manifest_digest)?;
             }
         }
         Ok(())
@@ -4830,10 +6099,20 @@ impl SemanticPackCatalog {
         query: &SemanticPackSelectorQuery,
         max_rows: usize,
         require_exact_coordinate: bool,
+        release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
     ) -> Result<Vec<CatalogCandidate>, CatalogError> {
-        let (candidates, corrupt) =
-            select_candidates(self, query, max_rows, require_exact_coordinate)?;
+        let (candidates, corrupt) = select_candidates(
+            self,
+            query,
+            max_rows,
+            require_exact_coordinate,
+            release_selection,
+        )?;
+        let selected_defect = selected_release_content_defect(&corrupt, release_selection);
         self.apply_candidate_findings(corrupt)?;
+        if let Some(message) = selected_defect {
+            return Err(CatalogError::Integrity(message));
+        }
         if candidates.is_empty() {
             self.lookup_misses.fetch_add(1, Ordering::Relaxed);
         }
@@ -4854,7 +6133,18 @@ impl SemanticPackCatalog {
         &self,
         query: &SemanticPackSelectorQuery,
     ) -> Result<Vec<SemanticPackVersionNearMiss>, CatalogError> {
-        let rows = self.durable_selector_rows(query, usize::MAX)?;
+        self.version_near_misses_for_release(
+            query,
+            &crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
+        )
+    }
+
+    pub(crate) fn version_near_misses_for_release(
+        &self,
+        query: &SemanticPackSelectorQuery,
+        release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
+    ) -> Result<Vec<SemanticPackVersionNearMiss>, CatalogError> {
+        let rows = self.durable_selector_rows_for_release(query, usize::MAX, release_selection)?;
         let mut misses: Vec<SemanticPackVersionNearMiss> = Vec::new();
         {
             let rejected_manifests = self
@@ -4870,7 +6160,23 @@ impl SemanticPackCatalog {
                 {
                     continue;
                 }
+                let parsed_source_kind: CatalogPackSourceKind =
+                    DurablePackSourceKind::parse(&row.source_kind)?.into();
                 let manifest = self.stored_manifest(&row.manifest_digest)?;
+                let allow_explicit_acquisition = query.package.is_some()
+                    || query.module.is_some()
+                    || query.toolchain.is_some()
+                    || query.production_input_digest.is_some();
+                if !release_selection.admits_source(
+                    &manifest.pack_id,
+                    &manifest.version,
+                    &row.manifest_digest,
+                    parsed_source_kind.as_str(),
+                    &row.source_id,
+                    allow_explicit_acquisition,
+                ) {
+                    continue;
+                }
                 let selector: ActivationSelector = serde_json::from_slice(&row.selector_json)
                     .map_err(|error| CatalogError::Integrity(error.to_string()))?;
                 if let Some(miss) =
@@ -4885,7 +6191,21 @@ impl SemanticPackCatalog {
             .session_packs
             .lock()
             .expect("semantic-pack session mutex poisoned");
+        let allow_explicit_acquisition = query.package.is_some()
+            || query.module.is_some()
+            || query.toolchain.is_some()
+            || query.production_input_digest.is_some();
         for pack in session_packs.iter() {
+            if !release_selection.admits_source(
+                &pack.manifest.pack_id,
+                &pack.manifest.version,
+                &pack.manifest.content_sha256,
+                CatalogPackSourceKind::from(pack.source.kind).as_str(),
+                &pack.source.source_id,
+                allow_explicit_acquisition,
+            ) {
+                continue;
+            }
             if pack.manifest.language != query.language
                 || pack.manifest.ecosystem != query.ecosystem
                 || misses
@@ -4908,29 +6228,72 @@ impl SemanticPackCatalog {
         Ok(misses)
     }
 
-    fn durable_selector_rows(
+    fn durable_selector_rows_for_release(
         &self,
         query: &SemanticPackSelectorQuery,
         max_rows: usize,
+        release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
     ) -> Result<Vec<DurableSelectorRow>, CatalogError> {
         let connection = self
             .connection
             .lock()
             .expect("semantic-pack catalog connection mutex poisoned");
         self.sql_statements.fetch_add(1, Ordering::Relaxed);
-        durable_selector_rows_on(&connection, query, max_rows)
+        durable_selector_rows_on_for_release(&connection, query, max_rows, release_selection)
     }
 
     pub fn load(&self, candidate: &CatalogCandidate) -> Result<LoadedCatalogShard, CatalogMiss> {
-        self.record_load_result(candidate, self.load_inner(candidate))
+        self.load_for_activation(candidate, &CatalogActivationLoadContext::default())
     }
 
-    fn record_load_result(
+    pub(crate) fn load_for_activation(
         &self,
         candidate: &CatalogCandidate,
-        result: Result<LoadedCatalogShard, CatalogError>,
+        context: &CatalogActivationLoadContext,
     ) -> Result<LoadedCatalogShard, CatalogMiss> {
-        match result {
+        // A shared refusal hit stands in for the guarded recovery check, so it
+        // meets the same capture boundary before it can return.
+        if candidate.origin == crate::analyzer::semantic_model::model::SemanticPackOrigin::Generated
+            && matches!(candidate.location, CatalogCandidateLocation::Durable)
+            && let Some(miss) = {
+                self.outside_capture();
+                context
+                    .recovery_refusals
+                    .borrow()
+                    .get(&candidate.manifest_digest)
+                    .cloned()
+            }
+        {
+            self.lookup_misses.fetch_add(1, Ordering::Relaxed);
+            return Err(miss);
+        }
+        let recovery = self.verify_candidate_recovery(candidate);
+        // Capture provenance here, before the ordinary candidate load. Only a
+        // refusal from this full-publication check may be shared pack-wide.
+        let retryable_refusal = matches!(&recovery,
+            Err(error) if !generated_recovery_failure(error));
+        let result = self.load_and_record(candidate, || {
+            recovery?;
+            self.load_inner_selected(candidate)
+        });
+        if retryable_refusal {
+            context.recovery_refusals.borrow_mut().insert(
+                candidate.manifest_digest.clone(),
+                result
+                    .as_ref()
+                    .expect_err("full-publication refusal propagates")
+                    .clone(),
+            );
+        }
+        result
+    }
+
+    fn load_and_record(
+        &self,
+        candidate: &CatalogCandidate,
+        load: impl FnOnce() -> Result<LoadedCatalogShard, CatalogError>,
+    ) -> Result<LoadedCatalogShard, CatalogMiss> {
+        match load() {
             Ok(loaded) => {
                 self.lookup_hits.fetch_add(1, Ordering::Relaxed);
                 Ok(loaded)
@@ -4962,22 +6325,44 @@ impl SemanticPackCatalog {
                 if matches!(error, CatalogError::Unavailable) {
                     return Err(CatalogMiss::NotFound);
                 }
-                let mut reason = error.to_string();
-                if matches!(candidate.location, CatalogCandidateLocation::Durable) {
-                    self.reject_manifest(&candidate.manifest_digest)
-                        .map_err(|error| CatalogMiss::Quarantined {
-                            reason: error.to_string(),
-                        })?;
-                }
-                if matches!(candidate.location, CatalogCandidateLocation::Durable)
-                    && self.mode == CatalogOpenMode::ReadWrite
-                    && let Err(quarantine_error) =
-                        self.quarantine(&candidate.manifest_digest, "load_failure", &error)
+                if candidate.origin == brokk_bifrost_semantic::analyzer::semantic_model::model::SemanticPackOrigin::Generated
+                    && matches!(candidate.location, CatalogCandidateLocation::Durable)
+                    && (matches!(&error, CatalogError::Io { operation: "open catalog object" | "stat catalog object" | "read catalog object", source } if source.kind() == std::io::ErrorKind::NotFound)
+                        || matches!(&error, CatalogError::StoredObjectSizeMismatch { .. }))
+                    && let Err(cleanup) = self.observe_missing_generated_object(candidate)
                 {
-                    reason.push_str("; failed to record quarantine: ");
-                    reason.push_str(&quarantine_error.to_string());
+                    return Err(CatalogMiss::RetryableLoad { source: Arc::new(CatalogError::LoadAndCleanup {
+                        load: Box::new(error), cleanup: Box::new(cleanup), operation: "confirm generated recovery",
+                    }) });
                 }
-                Err(CatalogMiss::Quarantined { reason })
+                let CatalogError::ContentDefect(ref defect) = error else {
+                    return Err(CatalogMiss::RetryableLoad {
+                        source: Arc::new(error),
+                    });
+                };
+                let reason = format!("{defect}\n{QUARANTINE_RECOVERY_HINT}");
+                if matches!(candidate.location, CatalogCandidateLocation::Durable) {
+                    if self.mode == CatalogOpenMode::ReadWrite {
+                        if let Err(cleanup) = self.quarantine(&candidate.manifest_digest, defect) {
+                            return Err(CatalogMiss::RetryableLoad {
+                                source: Arc::new(CatalogError::LoadAndCleanup {
+                                    load: Box::new(error),
+                                    cleanup: Box::new(cleanup),
+                                    operation: "failed to record quarantine",
+                                }),
+                            });
+                        }
+                    } else {
+                        self.reject_manifest(&candidate.manifest_digest)
+                            .map_err(|error| CatalogMiss::RetryableLoad {
+                                source: Arc::new(error),
+                            })?;
+                    }
+                }
+                Err(CatalogMiss::Quarantined {
+                    reason,
+                    source: Arc::new(error),
+                })
             }
         }
     }
@@ -5232,7 +6617,49 @@ impl SemanticPackCatalog {
         })
     }
 
+    #[cfg(test)]
     fn load_inner(&self, candidate: &CatalogCandidate) -> Result<LoadedCatalogShard, CatalogError> {
+        self.verify_candidate_recovery(candidate)?;
+        self.load_inner_selected(candidate)
+    }
+
+    fn verify_candidate_recovery(&self, candidate: &CatalogCandidate) -> Result<(), CatalogError> {
+        let recovery = if candidate.origin
+            == crate::analyzer::semantic_model::model::SemanticPackOrigin::Generated
+            && matches!(candidate.location, CatalogCandidateLocation::Durable)
+        {
+            self.outside_capture()
+                .missing_generated_objects
+                .lock()
+                .expect("generated recovery mutex poisoned")
+                .get(&candidate.manifest_digest)
+                .copied()
+        } else {
+            None
+        };
+        match recovery {
+            Some(GeneratedRecoveryState::RegenerationRequired) => Err(CatalogError::Unavailable),
+            Some(GeneratedRecoveryState::PendingVerification(_)) => {
+                self.check_generated_recovery(&candidate.manifest_digest, || {
+                    let validated = self.read_validated_publication(&candidate.manifest_digest)?;
+                    check_generated_producer_revision(
+                        candidate.origin,
+                        &validated.manifest.producer,
+                    )?;
+                    for shard in &validated.shards {
+                        check_catalog_shard_origin(candidate.origin, &shard.decoded)?;
+                    }
+                    Ok(())
+                })
+            }
+            None => Ok(()),
+        }
+    }
+
+    fn load_inner_selected(
+        &self,
+        candidate: &CatalogCandidate,
+    ) -> Result<LoadedCatalogShard, CatalogError> {
         if crate::analyzer::Language::from_config_label(
             &self.candidate_manifest(candidate)?.language,
         )
@@ -5298,17 +6725,7 @@ impl SemanticPackCatalog {
         if self.mode == CatalogOpenMode::ReadWrite
             && matches!(candidate.location, CatalogCandidateLocation::Durable)
         {
-            self.connection
-                .lock()
-                .expect("semantic-pack catalog connection mutex poisoned")
-                .execute(
-                    "UPDATE catalog_packs SET last_used_at = ?2 WHERE manifest_digest = ?1",
-                    params![
-                        candidate.manifest_digest,
-                        crate::cache_db::now_unix_seconds()
-                    ],
-                )
-                .map_err(|error| CatalogError::sqlite("touch loaded pack", error))?;
+            self.touch_loaded_pack(&candidate.manifest_digest)?;
         }
         Ok(loaded)
     }
@@ -5318,7 +6735,7 @@ impl SemanticPackCatalog {
         &self,
         candidate: &CatalogCandidate,
     ) -> Result<LoadedCatalogShard, CatalogMiss> {
-        self.record_load_result(candidate, self.load_with_decoded_payload(candidate))
+        self.load_and_record(candidate, || self.load_with_decoded_payload(candidate))
     }
 
     fn load_with_decoded_payload(
@@ -5361,7 +6778,7 @@ impl SemanticPackCatalog {
         &self,
         candidate: &CatalogCandidate,
     ) -> Result<LoadedCatalogShard, CatalogMiss> {
-        self.record_load_result(candidate, self.load_metadata_only(candidate))
+        self.load_and_record(candidate, || self.load_metadata_only(candidate))
     }
 
     fn candidate_manifest(
@@ -5708,9 +7125,11 @@ impl SemanticPackCatalog {
                 match (loaded, released) {
                     (Ok(loaded), Ok(())) => Ok(loaded),
                     (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
-                    (Err(error), Err(release_error)) => Err(CatalogError::Integrity(format!(
-                        "{error}; failed to release load lease: {release_error}"
-                    ))),
+                    (Err(error), Err(release_error)) => Err(CatalogError::LoadAndCleanup {
+                        load: Box::new(error),
+                        cleanup: Box::new(release_error),
+                        operation: "failed to release load lease",
+                    }),
                 }
             }
             CatalogCandidateLocation::Durable => self.load_verified_durable(candidate),
@@ -5813,49 +7232,51 @@ impl SemanticPackCatalog {
                 &bytes,
                 &self.options.decode_limits,
             )
-            .map_err(|error| CatalogError::Artifact(error.to_string()))
+            .map_err(CatalogError::artifact)
         })?;
         let origin = self.recorded_origin(candidate)?;
         check_catalog_shard_origin(origin, &shard)?;
         if self.mode == CatalogOpenMode::ReadWrite {
-            let mut connection = self
-                .connection
-                .lock()
-                .expect("semantic-pack catalog connection mutex poisoned");
-            self.begin_publication_mutation(&connection)?;
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|error| {
-                    CatalogError::sqlite("begin callable-value load reconciliation", error)
+            let indexed = |connection: &Connection| -> Result<bool, CatalogError> {
+                connection
+                    .query_row(
+                        "SELECT EXISTS( SELECT 1
+                             FROM catalog_semantic_rows_indexed_shards WHERE
+                             manifest_digest = ?1 AND shard_id = ?2 AND index_version =
+                             4 )",
+                        params![&candidate.manifest_digest, &candidate.shard_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| busy_or_cancelled("check callable-value load index", error))
+            };
+            // An indexed shard, the usual case, needs no write: check it with a
+            // plain read and take write intent only to reconcile a missing
+            // index, re-checked under the write lock (#15051).
+            self.with_connection_within_request(|connection| {
+                self.begin_publication_mutation(connection)?;
+                if indexed(connection)? {
+                    return Ok(());
+                }
+                let transaction = connection
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|error| {
+                        busy_or_cancelled("begin callable-value load reconciliation", error)
+                    })?;
+                let missing = !indexed(&transaction)?;
+                if missing {
+                    rows::publish_semantic_rows(&transaction, &manifest, &shard)?;
+                }
+                transaction.commit().map_err(|error| {
+                    busy_or_cancelled("commit callable-value load reconciliation", error)
                 })?;
-            let indexed: bool = transaction
-                .query_row(
-                    "SELECT EXISTS( SELECT 1
-                         FROM catalog_semantic_rows_indexed_shards WHERE
-                         manifest_digest = ?1 AND shard_id = ?2 AND index_version =
-                         4 )",
-                    params![&candidate.manifest_digest, &candidate.shard_id],
-                    |row| row.get(0),
-                )
-                .map_err(|error| CatalogError::sqlite("check callable-value load index", error))?;
-            if !indexed {
-                rows::publish_semantic_rows(&transaction, &manifest, &shard)?;
-            }
-            transaction.commit().map_err(|error| {
-                CatalogError::sqlite("commit callable-value load reconciliation", error)
+                if missing {
+                    // Advance the generation under the same mutex as the
+                    // committed rows, so no reader captures the old identity.
+                    self.record_mutation();
+                }
+                Ok(())
             })?;
-            if !indexed {
-                self.record_mutation();
-            }
-            connection
-                .execute(
-                    "UPDATE catalog_packs SET last_used_at = ?2 WHERE manifest_digest = ?1",
-                    params![
-                        &candidate.manifest_digest,
-                        crate::cache_db::now_unix_seconds()
-                    ],
-                )
-                .map_err(|error| CatalogError::sqlite("touch loaded pack", error))?;
+            self.touch_loaded_pack(&candidate.manifest_digest)?;
         }
         Ok((
             LoadedCatalogShard {
@@ -5921,6 +7342,8 @@ impl SemanticPackCatalog {
         &self,
         options: &CatalogGcOptions,
     ) -> Result<CatalogGcOutcome, CatalogError> {
+        // Check the capture boundary before taking locks or writing.
+        self.outside_capture();
         self.require_writable()?;
         let now = crate::cache_db::now_unix_seconds();
         let minimum_age = i64::try_from(options.minimum_age.as_secs()).map_err(|_| {
@@ -5936,6 +7359,12 @@ impl SemanticPackCatalog {
         })?;
 
         let (pack_digests, object_candidates, pruned_expired_leases) = {
+            // GC can clear recovery markers too. Keep identity publication in
+            // the same rejection -> connection -> marker order as writers.
+            let _rejected = self
+                .rejected_manifests
+                .lock()
+                .expect("semantic-pack rejection mutex poisoned");
             let mut connection = self
                 .connection
                 .lock()
@@ -6041,6 +7470,13 @@ impl SemanticPackCatalog {
                 .commit()
                 .map_err(|error| CatalogError::sqlite("commit catalog GC metadata", error))?;
             if !pack_digests.is_empty() {
+                let mut missing = self
+                    .missing_generated_objects
+                    .lock()
+                    .expect("generated recovery mutex poisoned");
+                for digest in &pack_digests {
+                    missing.remove(digest);
+                }
                 self.record_mutation();
             }
             (pack_digests, object_candidates, pruned_expired_leases)
@@ -6100,6 +7536,13 @@ impl SemanticPackCatalog {
                 }
             }
         }
+        if pruned_objects != 0 || !pack_digests.is_empty() {
+            self.outside_capture()
+                .verified_release_object_identities
+                .lock()
+                .expect("verified release object identity mutex poisoned")
+                .clear();
+        }
         let outcome = CatalogGcOutcome {
             pruned_packs: pack_digests.len(),
             pruned_objects,
@@ -6112,9 +7555,14 @@ impl SemanticPackCatalog {
     fn quarantine(
         &self,
         manifest_digest: &str,
-        reason: &str,
-        error: &CatalogError,
+        defect: &ContentDefect,
     ) -> Result<(), CatalogError> {
+        // Same lock order as installation and repair. Keep the local verdict
+        // coupled to its durable commit so a later restore cannot be re-hidden.
+        let mut rejected = self
+            .rejected_manifests
+            .lock()
+            .expect("semantic-pack rejection mutex poisoned");
         let mut connection = self
             .connection
             .lock()
@@ -6142,8 +7590,8 @@ impl SemanticPackCatalog {
                  ) VALUES(?1, ?2, ?3, ?4)",
                 params![
                     manifest_digest,
-                    reason,
-                    error.to_string(),
+                    defect.reason(),
+                    defect.to_string(),
                     crate::cache_db::now_unix_seconds()
                 ],
             )
@@ -6151,6 +7599,7 @@ impl SemanticPackCatalog {
         transaction
             .commit()
             .map_err(|source| CatalogError::sqlite("commit pack quarantine", source))?;
+        rejected.insert(manifest_digest.to_owned());
         self.record_mutation();
         Ok(())
     }
@@ -6189,6 +7638,69 @@ impl SemanticPackCatalog {
         }))
     }
 
+    /// The catalog's content identity (#14705). It reads the generated-object
+    /// recovery state first, in its own short critical section, then takes the
+    /// same locks as [`Self::with_cache_identity`] in the same order, so it adds
+    /// no lock order. A change between the two reads can only make the identity
+    /// differ from a retained one, which is a miss. A catalog that has no id yet
+    /// (only a read-only handle can see that) has no content identity.
+    pub(crate) fn content_identity(
+        &self,
+    ) -> Result<SemanticPackCatalogContentIdentity, CatalogError> {
+        let mut recovery = self
+            .missing_generated_objects
+            .lock()
+            .expect("semantic-pack missing-object mutex poisoned")
+            .iter()
+            .map(|(digest, state)| format!("{digest}:{state:?}"))
+            .collect::<Vec<_>>();
+        recovery.sort_unstable();
+        let rejected = self
+            .rejected_manifests
+            .lock()
+            .expect("semantic-pack rejection mutex poisoned");
+        let connection = self
+            .connection
+            .lock()
+            .expect("semantic-pack catalog connection mutex poisoned");
+        let sessions = self
+            .session_packs
+            .lock()
+            .expect("semantic-pack session mutex poisoned");
+        let (catalog_id, mutation_epoch): (Option<String>, i64) = connection
+            .query_row(
+                "SELECT catalog_id, mutation_epoch FROM catalog_semantic_state WHERE singleton = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| busy_or_cancelled("read catalog content identity", error))?;
+        let catalog_id = catalog_id.ok_or_else(|| {
+            CatalogError::Integrity("semantic-pack catalog has no catalog id yet".to_owned())
+        })?;
+        let mut session_packs = sessions
+            .iter()
+            .map(|pack| {
+                format!(
+                    "{}:{:?}:{}",
+                    pack.manifest.content_sha256, pack.source.kind, pack.source.source_id
+                )
+            })
+            .collect::<Vec<_>>();
+        session_packs.sort_unstable();
+        let mut rejected = rejected.iter().cloned().collect::<Vec<_>>();
+        rejected.sort_unstable();
+        let handle_state = crate::analyzer::semantic_model::csmi::sha256_hex(
+            format!("sessions={session_packs:?};rejected={rejected:?};recovery={recovery:?}")
+                .as_bytes(),
+        );
+        Ok(SemanticPackCatalogContentIdentity {
+            catalog_id,
+            mutation_epoch: u64::try_from(mutation_epoch)
+                .expect("mutation_epoch is CHECKed non-negative"),
+            handle_state,
+        })
+    }
+
     pub(crate) fn with_activation_publication<T>(&self, run: impl FnOnce() -> T) -> T {
         let initial = self.cache_identity().ok();
         let _scope =
@@ -6217,6 +7729,74 @@ impl SemanticPackCatalog {
 
     // Caller holds the writer lock until record_mutation. Identity reads do not
     // advance generation; only a successful mutation advances our receipt.
+    /// Run `attempt` on the main connection, holding its mutex for one attempt
+    /// only. A lock wait ends within [`BUSY_WAIT_PER_ATTEMPT`], so a concurrent
+    /// user of this catalog never queues on the mutex longer than before
+    /// #15051; while the current request still has time, a lock wait that
+    /// ended runs `attempt` again, releasing the mutex in between so that
+    /// queued users get their turn. `attempt` must be all-or-nothing: an
+    /// attempt that fails leaves no partial write, as a dropped transaction
+    /// rolls back.
+    fn with_connection_within_request<T>(
+        &self,
+        mut attempt: impl FnMut(&mut Connection) -> Result<T, CatalogError>,
+    ) -> Result<T, CatalogError> {
+        let request_ended = || {
+            crate::analyzer::i_analyzer::current_query_cancellation()
+                .is_some_and(|request| request.is_cancelled())
+        };
+        loop {
+            // A request that ended during the pause must not queue again.
+            if request_ended() {
+                return Err(CatalogError::Cancelled);
+            }
+            let mut connection = self
+                .connection
+                .lock()
+                .expect("semantic-pack catalog connection mutex poisoned");
+            // The request may have ended while it queued on the mutex; an
+            // attempt that then needs no lock wait would report work the
+            // request no longer owns.
+            if request_ended() {
+                return Err(CatalogError::Cancelled);
+            }
+            let result = attempt(&mut connection);
+            drop(connection);
+            match result {
+                Err(error) if retry_lock_wait_within_request(&error) => {
+                    // The mutex is not fair: pause so that a user queued on
+                    // it takes it before this request tries again.
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Stamp a durable pack as used by a load. GC's minimum age protects every
+    /// pack a request reads through this stamp (#14705), so the stamp is
+    /// mandatory: a load whose stamp cannot take the write lock within its
+    /// request's bound fails with a typed reason ([`busy_or_cancelled`]) and is
+    /// never reported as loaded.
+    fn touch_loaded_pack(&self, manifest_digest: &str) -> Result<(), CatalogError> {
+        let stamped = self.with_connection_within_request(|connection| {
+            connection
+                .execute(
+                    "UPDATE catalog_packs SET last_used_at = ?2
+                     WHERE manifest_digest = ?1 AND state = 'verified'",
+                    params![manifest_digest, crate::cache_db::now_unix_seconds()],
+                )
+                .map_err(|error| busy_or_cancelled("touch loaded pack", error))
+        })?;
+        // A pack that collection removed, or another request quarantined,
+        // while the stamp waited is not loaded: the stamp touches only a pack
+        // that is still verified.
+        if stamped == 0 {
+            return Err(CatalogError::Unavailable);
+        }
+        Ok(())
+    }
+
     fn begin_publication_mutation(&self, connection: &Connection) -> Result<(), CatalogError> {
         if let Some((_, Some(expected))) = self.activation_publication_identity() {
             let current = SemanticPackCatalogCacheIdentity {
@@ -6402,6 +7982,14 @@ pub(crate) fn release_leases(leases: &mut Vec<CatalogLease<'_>>) -> Result<(), C
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+/// SQL that undoes catalog migration 0032 on a current catalog, for fixtures
+/// that rebuild an older catalog shape by hand.
+#[cfg(test)]
+pub(crate) fn undo_catalog_content_identity_sql() -> String {
+    brokk_bifrost_semantic::analyzer::semantic_model::catalog::db::undo_catalog_content_identity_sql(
+    )
 }
 
 #[cfg(test)]
@@ -7086,10 +8674,8 @@ origin: brokk_bifrost_analysis::analyzer::semantic_model::model::SemanticPackOri
     }
 
     #[test]
-    #[hardwon(
-        "#12825: read-only metadata rejection kept a retained activation catalog identity valid"
-    )]
-    fn read_only_candidate_rejection_changes_activation_identity() {
+    #[hardwon("#14415: unknown metadata failure must not acquire permanent rejection authority")]
+    fn read_only_metadata_failure_preserves_activation_identity() {
         let (catalog, pack) = install_fixture();
         let read_only = SemanticPackCatalog::open(
             catalog.root(),
@@ -7103,12 +8689,12 @@ origin: brokk_bifrost_analysis::analyzer::semantic_model::model::SemanticPackOri
                 pack.manifest.content_sha256.clone(),
                 CatalogError::Integrity("corrupt candidate metadata".to_owned()),
             )])
-            .unwrap();
+            .unwrap_err();
         let after = read_only.cache_identity().unwrap();
         assert_eq!(before.sqlite_data_version, after.sqlite_data_version);
-        assert!(after.mutation_generation > before.mutation_generation);
+        assert_eq!(after.mutation_generation, before.mutation_generation);
         assert!(
-            read_only
+            !read_only
                 .rejected_manifests
                 .lock()
                 .unwrap()
@@ -7142,13 +8728,10 @@ origin: brokk_bifrost_analysis::analyzer::semantic_model::model::SemanticPackOri
             location: CatalogCandidateLocation::Durable,
         };
         let miss = read_only.load(&candidate).unwrap_err();
-        assert_eq!(
-            miss,
-            CatalogMiss::IndexReconciliationRequired {
-                manifest_digest: candidate.manifest_digest.clone(),
-                shard_id: candidate.shard_id.clone()
-            }
-        );
+        assert!(matches!(&miss,
+            CatalogMiss::IndexReconciliationRequired { manifest_digest, shard_id }
+                if manifest_digest == &candidate.manifest_digest && shard_id == &candidate.shard_id
+        ));
         assert!(
             brokk_bifrost_semantic::analyzer::semantic_model::runtime::catalog_miss_reason(&miss)
                 .contains("bifrost-semantic-pack reindex CATALOG")
@@ -7758,7 +9341,7 @@ pub(crate) mod native_compatibility_catalog_tests {
     use brokk_bifrost_test_macros::hardwon;
     use semver::Version;
 
-    fn compiled_pack(
+    pub(super) fn compiled_pack(
         schema_version: u32,
     ) -> brokk_bifrost_analysis::analyzer::semantic_model::artifact::CompiledSemanticModelPack {
         let compatibility = if schema_version
@@ -7828,6 +9411,385 @@ pub(crate) mod native_compatibility_catalog_tests {
     }
 
     #[test]
+    #[hardwon("#14415: cross-process SQLite contention durably quarantined a valid installed pack")]
+    fn cross_process_busy_load_preserves_verified_pack() {
+        use std::path::{Path, PathBuf};
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+
+        const CHILD_ROOT: &str = "BIFROST_TEST_14415_CATALOG_ROOT";
+        const TEST: &str = "analyzer::semantic_model::catalog::native_compatibility_catalog_tests::cross_process_busy_load_preserves_verified_pack";
+        static RELEASE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+        fn wait_for(path: &Path) {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !path.exists() {
+                assert!(Instant::now() < deadline, "timed out waiting for {path:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let root = Path::new(&root);
+            let connection = rusqlite::Connection::open(root.join("catalog.db")).unwrap();
+            connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+            std::fs::write(root.join("writer-ready"), b"locked").unwrap();
+            wait_for(&root.join("writer-release"));
+            connection.execute_batch("ROLLBACK").unwrap();
+            return;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let catalog = SemanticPackCatalog::open(
+            root.path(),
+            CatalogOpenMode::ReadWrite,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        let pack = compiled_pack(8);
+        catalog
+            .install(
+                &pack,
+                &DurablePackSource {
+                    kind: DurablePackSourceKind::Installed,
+                    source_id: "busy-load-fixture".into(),
+                },
+            )
+            .unwrap();
+        let selection = query("9.0.0", "21.0.2");
+        let candidate = catalog.candidates(&selection).unwrap().remove(0);
+        catalog.load(&candidate).unwrap();
+        *RELEASE.lock().unwrap() = Some(root.path().join("writer-release"));
+        catalog
+            .connection
+            .lock()
+            .unwrap()
+            .busy_handler(Some(|attempt| {
+                if let Some(release) = RELEASE.lock().unwrap().take() {
+                    // Fail this real SQLite write attempt, then let the other
+                    // process unlock so the old quarantine transaction can commit.
+                    std::fs::write(release, b"busy observed").unwrap();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                attempt < 500
+            }))
+            .unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CHILD_ROOT, root.path())
+            .spawn()
+            .unwrap();
+        wait_for(&root.path().join("writer-ready"));
+        let failed = catalog.load(&candidate).unwrap_err();
+        eprintln!("cross-process busy load: {failed:?}");
+        let super::CatalogMiss::RetryableLoad { source } = &failed else {
+            panic!("{failed:?}");
+        };
+        let super::CatalogError::Sqlite { operation, source } = source.as_ref() else {
+            panic!("{source:?}");
+        };
+        assert_eq!(*operation, "touch loaded pack");
+        assert_eq!(
+            source.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        assert!(child.wait().unwrap().success());
+        assert!(
+            RELEASE.lock().unwrap().is_none(),
+            "SQLite must have encountered the other process's lock"
+        );
+        let (state, audit): (String, i64) = catalog
+            .connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state, (SELECT count(*) FROM catalog_quarantine WHERE manifest_digest=?1)
+             FROM catalog_packs WHERE manifest_digest=?1",
+                [&pack.manifest.content_sha256],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        eprintln!("after writer release: state={state}, quarantine audit rows={audit}");
+        assert_eq!(
+            state, "verified",
+            "operational load failure must preserve pack eligibility"
+        );
+        assert_eq!(audit, 0);
+        assert!(catalog.rejected_manifests.lock().unwrap().is_empty());
+        catalog.load(&candidate).unwrap();
+        drop(catalog);
+        let reopened = SemanticPackCatalog::open(
+            root.path(),
+            CatalogOpenMode::ReadWrite,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        let candidate = reopened.candidates(&selection).unwrap().remove(0);
+        reopened.load(&candidate).unwrap();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14415: oversized pinned manifests aborted the reader instead of reporting stale membership"
+    )]
+    fn oversized_pinned_manifest_is_stale() {
+        use super::{CatalogPackSourceKind, ExpectedCatalogEntry, PinnedCatalogStatus};
+        for object in ["manifest", "shard", "metadata"] {
+            let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+            let pack = compiled_pack(8);
+            catalog
+                .install(
+                    &pack,
+                    &DurablePackSource {
+                        kind: DurablePackSourceKind::Installed,
+                        source_id: "oversized-pinned".into(),
+                    },
+                )
+                .unwrap();
+            let healthy = compiled_pack(9);
+            catalog
+                .install(
+                    &healthy,
+                    &DurablePackSource {
+                        kind: DurablePackSourceKind::Installed,
+                        source_id: "healthy-pinned".into(),
+                    },
+                )
+                .unwrap();
+            let digest = if object == "manifest" {
+                crate::analyzer::semantic_model::csmi::sha256_hex(&pack.manifest_bytes)
+            } else {
+                pack.shards[0].descriptor.stored_sha256.clone()
+            };
+            let path = catalog
+                .root()
+                .join(super::storage::relative_object_path(&digest));
+            if object == "metadata" {
+                catalog.connection.lock().unwrap().execute("UPDATE catalog_objects SET relative_path='incorrect-object-path' WHERE stored_digest=?1", [&digest]).unwrap();
+            } else {
+                let mut bytes = std::fs::read(&path).unwrap();
+                bytes.push(0);
+                std::fs::write(path, bytes).unwrap();
+            }
+            let reader = catalog
+                .pinned_jvm_reader(
+                    &[
+                        ExpectedCatalogEntry::Shard {
+                            kind: CatalogPackSourceKind::Installed,
+                            manifest_digest: pack.manifest.content_sha256.clone(),
+                            shard_id: pack.shards[0].descriptor.shard_id.clone(),
+                        },
+                        ExpectedCatalogEntry::Shard {
+                            kind: CatalogPackSourceKind::Installed,
+                            manifest_digest: healthy.manifest.content_sha256.clone(),
+                            shard_id: healthy.shards[0].descriptor.shard_id.clone(),
+                        },
+                    ],
+                    crate::CancellationToken::new(),
+                )
+                .unwrap();
+            assert_eq!(reader.membership[0].status, PinnedCatalogStatus::Stale);
+            assert_eq!(reader.membership[1].status, PinnedCatalogStatus::Present);
+            reader.close().unwrap();
+            assert_eq!(catalog.accounting().unwrap().quarantined_pack_count, 0);
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14415: pinned decode limits and unsupported manifest versions discarded healthy membership"
+    )]
+    fn pinned_manifest_refusals_preserve_healthy_membership() {
+        use super::{CatalogPackSourceKind, ExpectedCatalogEntry, PinnedCatalogStatus};
+        for refusal in ["limit", "version"] {
+            let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+            let rejected = compiled_pack(7);
+            let healthy = compiled_pack(8);
+            for pack in [&rejected, &healthy] {
+                catalog
+                    .install(
+                        pack,
+                        &DurablePackSource {
+                            kind: DurablePackSourceKind::Installed,
+                            source_id: "pinned-refusal".into(),
+                        },
+                    )
+                    .unwrap();
+            }
+            let mut options = CatalogOptions::default();
+            if refusal == "limit" {
+                assert!(rejected.manifest_bytes.len() > healthy.manifest_bytes.len());
+                options.decode_limits.max_manifest_bytes = healthy.manifest_bytes.len();
+            } else {
+                let mut value: serde_json::Value =
+                    serde_json::from_slice(&rejected.manifest_bytes).unwrap();
+                value["schema_version"] = u32::MAX.into();
+                value["future_field"] = true.into();
+                let bytes = serde_json::to_vec(&value).unwrap();
+                let digest = crate::analyzer::semantic_model::csmi::sha256_hex(&bytes);
+                let (path, _) = super::storage::publish(catalog.root(), &digest, &bytes).unwrap();
+                let mut connection = catalog.connection.lock().unwrap();
+                let transaction = connection.transaction().unwrap();
+                super::insert_object(
+                    &transaction,
+                    &digest,
+                    bytes.len() as u64,
+                    bytes.len() as u64,
+                    crate::analyzer::semantic_model::artifact::ArtifactEncoding::Raw,
+                    &path,
+                    crate::cache_db::now_unix_seconds(),
+                )
+                .unwrap();
+                transaction.execute("UPDATE catalog_packs SET manifest_object_digest=?2 WHERE manifest_digest=?1", rusqlite::params![rejected.manifest.content_sha256, digest]).unwrap();
+                transaction.commit().unwrap();
+            }
+            let reader_catalog =
+                SemanticPackCatalog::open(catalog.root(), CatalogOpenMode::ReadOnly, options)
+                    .unwrap();
+            let expected = [&rejected, &healthy].map(|pack| ExpectedCatalogEntry::Shard {
+                kind: CatalogPackSourceKind::Installed,
+                manifest_digest: pack.manifest.content_sha256.clone(),
+                shard_id: pack.shards[0].descriptor.shard_id.clone(),
+            });
+            let reader = reader_catalog
+                .pinned_jvm_reader(&expected, crate::CancellationToken::new())
+                .unwrap();
+            assert_eq!(reader.membership[0].status, PinnedCatalogStatus::Stale);
+            assert_eq!(reader.membership[1].status, PinnedCatalogStatus::Present);
+            reader.close().unwrap();
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#14415: operational IO, decode limits and unknown load failures poisoned pack eligibility"
+    )]
+    fn operational_load_failures_preserve_verified_pack() {
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let pack = compiled_pack(8);
+        catalog
+            .install(
+                &pack,
+                &DurablePackSource {
+                    kind: DurablePackSourceKind::Installed,
+                    source_id: "retryable-fixture".into(),
+                },
+            )
+            .unwrap();
+        let candidate = catalog
+            .candidates(&query("9.0.0", "21.0.2"))
+            .unwrap()
+            .remove(0);
+        let path = catalog.root.join(super::storage::relative_object_path(
+            &candidate.descriptor.stored_sha256,
+        ));
+        let offline = catalog.root.join("temporarily-offline");
+        std::fs::rename(&path, &offline).unwrap();
+        let failed = catalog.load(&candidate).unwrap_err();
+        assert!(
+            matches!(failed, super::CatalogMiss::RetryableLoad { ref source } if matches!(source.as_ref(), super::CatalogError::Io { .. })),
+            "{failed:?}"
+        );
+        // A replacement larger than the verified object's declared size must
+        // be refused before buffering and must not acquire quarantine authority.
+        let oversized = std::fs::File::create(&path).unwrap();
+        oversized.set_len(1024 * 1024).unwrap();
+        drop(oversized);
+        let failed = catalog.load(&candidate).unwrap_err();
+        assert!(
+            matches!(failed, super::CatalogMiss::RetryableLoad { ref source }
+            if matches!(source.as_ref(), super::CatalogError::StoredObjectSizeMismatch { .. })),
+            "{failed:?}"
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(offline, path).unwrap();
+        catalog.load(&candidate).unwrap();
+        let limited = SemanticPackCatalog::open(
+            catalog.root(),
+            CatalogOpenMode::ReadWrite,
+            CatalogOptions {
+                decode_limits: DecodeLimits {
+                    max_text_bytes: 0,
+                    ..DecodeLimits::default()
+                },
+            },
+        )
+        .unwrap();
+        let failed = limited.load(&candidate).unwrap_err();
+        assert!(
+            matches!(failed, super::CatalogMiss::RetryableLoad { ref source } if matches!(source.as_ref(), super::CatalogError::Decode(_))),
+            "{failed:?}"
+        );
+        let mut stale = candidate.clone();
+        stale.descriptor.raw_size += 1;
+        let failed = catalog.load(&stale).unwrap_err();
+        assert!(matches!(failed, super::CatalogMiss::RetryableLoad { .. }));
+        assert!(catalog.rejected_manifests.lock().unwrap().is_empty());
+        assert!(limited.rejected_manifests.lock().unwrap().is_empty());
+        let connection = catalog.connection.lock().unwrap();
+        let state: String = connection
+            .query_row("SELECT state FROM catalog_packs", [], |row| row.get(0))
+            .unwrap();
+        let audit: i64 = connection
+            .query_row("SELECT count(*) FROM catalog_quarantine", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(state, "verified");
+        assert_eq!(audit, 0);
+        drop(connection);
+        catalog.load(&candidate).unwrap();
+        // The shard validator also has resource refusals. They must retain
+        // their construction-time cause instead of looking like schema defects.
+        let nested = compile_source(
+            SourceFormat::Json,
+            include_bytes!("../../../../testdata/semantic-model-packs/declarations-v1.json"),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let depth_catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        depth_catalog
+            .install(
+                &nested,
+                &DurablePackSource {
+                    kind: DurablePackSourceKind::Installed,
+                    source_id: "depth-limit-fixture".into(),
+                },
+            )
+            .unwrap();
+        let depth_candidate = super::CatalogCandidate {
+            manifest_digest: nested.manifest.content_sha256.clone(),
+            shard_id: nested.manifest.shards[0].shard_id.clone(),
+            descriptor: nested.manifest.shards[0].clone(),
+            completeness: nested.manifest.completeness,
+            source_kind: super::CatalogPackSourceKind::Installed,
+            source_id: "depth-limit-fixture".into(),
+            location: super::CatalogCandidateLocation::Durable,
+            origin: brokk_bifrost_semantic::analyzer::semantic_model::model::SemanticPackOrigin::Authored,
+        };
+        let limited = SemanticPackCatalog::open(
+            depth_catalog.root(),
+            CatalogOpenMode::ReadWrite,
+            CatalogOptions {
+                decode_limits: DecodeLimits {
+                    max_depth: 0,
+                    ..DecodeLimits::default()
+                },
+            },
+        )
+        .unwrap();
+        let failed = limited.load(&depth_candidate).unwrap_err();
+        assert!(
+            matches!(failed, super::CatalogMiss::RetryableLoad { ref source } if matches!(source.as_ref(), super::CatalogError::Decode(
+            brokk_bifrost_semantic::analyzer::semantic_model::artifact::ArtifactError::ValidationRefusal(_)))),
+            "{failed:?}"
+        );
+        assert!(limited.rejected_manifests.lock().unwrap().is_empty());
+        depth_catalog.load(&depth_candidate).unwrap();
+    }
+
+    #[test]
     fn catalog_record_controls_origin_and_defensive_decode() {
         use super::{CatalogMiss, GeneratedProductionKey, insert_generated_production};
         use brokk_bifrost_semantic::analyzer::semantic_model::model::SemanticPackOrigin;
@@ -7869,7 +9831,13 @@ pub(crate) mod native_compatibility_catalog_tests {
             insert_generated_production(&transaction, &key, &pack.manifest, 1).unwrap();
             transaction.commit().unwrap();
         }
-        let rows = catalog.durable_selector_rows(&request, 10).unwrap();
+        let rows = catalog
+            .durable_selector_rows_for_release(
+                &request,
+                10,
+                &crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
+            )
+            .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].origin, SemanticPackOrigin::Generated);
         assert!(matches!(
@@ -8028,8 +9996,8 @@ pub(crate) mod native_compatibility_catalog_tests {
         assert_eq!(pinned.findings.len(), 1);
         assert_eq!(live.findings.len(), 1);
         drop(connection);
-        catalog.apply_candidate_findings(live.findings).unwrap();
-        assert!(catalog.rejected_manifests.lock().unwrap().contains(corrupt));
+        catalog.apply_candidate_findings(live.findings).unwrap_err();
+        assert!(!catalog.rejected_manifests.lock().unwrap().contains(corrupt));
         let state: String = catalog
             .connection
             .lock()
@@ -8040,7 +10008,7 @@ pub(crate) mod native_compatibility_catalog_tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(state, "quarantined");
+        assert_eq!(state, "verified");
     }
 
     #[test]
@@ -8059,8 +10027,20 @@ pub(crate) mod native_compatibility_catalog_tests {
         let query = query("9.0.0", "21.0.2");
         // A corrupt later row withdraws even an earlier healthy shard of the
         // same manifest. The selector rule itself must not quarantine it.
-        let mut rows = catalog.durable_selector_rows(&query, usize::MAX).unwrap();
-        let mut corrupt_rows = catalog.durable_selector_rows(&query, usize::MAX).unwrap();
+        let mut rows = catalog
+            .durable_selector_rows_for_release(
+                &query,
+                usize::MAX,
+                &crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
+            )
+            .unwrap();
+        let mut corrupt_rows = catalog
+            .durable_selector_rows_for_release(
+                &query,
+                usize::MAX,
+                &crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
+            )
+            .unwrap();
         corrupt_rows[0].selector_json = b"invalid JSON".to_vec();
         rows.extend(corrupt_rows);
         let (selected, findings) = super::validate_durable_candidates(
@@ -8069,12 +10049,13 @@ pub(crate) mod native_compatibility_catalog_tests {
             &std::collections::HashSet::new(),
             &query,
             false,
+            &crate::analyzer::semantic_model::SemanticModelReleaseSelection::Unscoped,
         );
         assert!(selected.is_empty());
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].0, pack.manifest.content_sha256);
         assert!(catalog.rejected_manifests.lock().unwrap().is_empty());
-        assert!(!catalog.candidates(&query).unwrap().is_empty());
+        assert!(!catalog.candidates(&query).is_err());
         catalog
             .connection
             .lock()
@@ -8084,9 +10065,9 @@ pub(crate) mod native_compatibility_catalog_tests {
                 params![b"invalid JSON".as_slice(), &pack.manifest.content_sha256],
             )
             .unwrap();
-        assert!(catalog.candidates(&query).unwrap().is_empty());
+        assert!(catalog.candidates(&query).is_err());
         assert!(
-            catalog
+            !catalog
                 .rejected_manifests
                 .lock()
                 .unwrap()
@@ -8102,7 +10083,7 @@ pub(crate) mod native_compatibility_catalog_tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(state, "quarantined");
+        assert_eq!(state, "verified");
     }
 
     #[test]
@@ -8138,10 +10119,12 @@ pub(crate) mod native_compatibility_catalog_tests {
         // Lazy durable loads still consult current pack/shard admission after
         // obtaining the immutable manifest, even when its decode is retained.
         catalog
-            .quarantine(
-                candidate.manifest_digest(),
-                "fixture admission changed",
-                &super::CatalogError::Unavailable,
+            .connection
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE catalog_packs SET state='quarantined' WHERE manifest_digest=?1",
+                [candidate.manifest_digest()],
             )
             .unwrap();
         assert!(matches!(
@@ -8154,6 +10137,182 @@ pub(crate) mod native_compatibility_catalog_tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    /// Shard validations are exempt from the content epoch (#14705). That is
+    /// safe only if a validation row never changes what a load returns: it is
+    /// a certificate that lets a later load skip the full decode of the same
+    /// digest-bound shard bytes under the same limits. This pins that the
+    /// content identity ignores the row, and that a load after the row is
+    /// revoked returns exactly what the certified load returned.
+    #[test]
+    fn a_shard_validation_row_changes_neither_identity_nor_what_a_load_returns() {
+        let pack = compile_source(
+            SourceFormat::Json,
+            include_bytes!("../../../../testdata/semantic-model-packs/procedure-summaries-v1.json"),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(directory.path()).unwrap();
+        let catalog =
+            SemanticPackCatalog::open(&root, CatalogOpenMode::ReadWrite, CatalogOptions::default())
+                .unwrap();
+        catalog
+            .install(
+                &pack,
+                &DurablePackSource {
+                    kind: DurablePackSourceKind::Installed,
+                    source_id: "validation-exemption-fixture".into(),
+                },
+            )
+            .unwrap();
+        let candidate = super::CatalogCandidate {
+            origin:
+                brokk_bifrost_analysis::analyzer::semantic_model::model::SemanticPackOrigin::Authored,
+            manifest_digest: pack.manifest.content_sha256.clone(),
+            shard_id: pack.shards[0].descriptor.shard_id.clone(),
+            descriptor: pack.shards[0].descriptor.clone(),
+            completeness: pack.manifest.completeness,
+            source_kind: super::CatalogPackSourceKind::Installed,
+            source_id: "validation-exemption-fixture".into(),
+            location: super::CatalogCandidateLocation::Durable,
+        };
+        let installed = catalog.content_identity().unwrap();
+        let certified = catalog.load_decoded_for_test(&candidate).unwrap();
+        assert_eq!(
+            catalog.shard_validation_count(),
+            0,
+            "the install's certificate admits the shard without a full validation"
+        );
+        assert_eq!(
+            catalog.content_identity().unwrap(),
+            installed,
+            "a certified load leaves the content identity unchanged"
+        );
+
+        // Revoke the certificate, then load through a fresh handle, so no
+        // in-process verification memo can answer.
+        catalog
+            .connection
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM catalog_shard_validations", [])
+            .unwrap();
+        assert_eq!(
+            catalog.content_identity().unwrap(),
+            installed,
+            "revoking a certificate leaves the content identity unchanged"
+        );
+        let certified_bytes = format!("{:?}", certified.decoded().payload());
+        drop(certified);
+        drop(catalog);
+        let reopened =
+            SemanticPackCatalog::open(&root, CatalogOpenMode::ReadWrite, CatalogOptions::default())
+                .unwrap();
+        let revalidated = reopened.load_decoded_for_test(&candidate).unwrap();
+        assert_eq!(
+            reopened.shard_validation_count(),
+            1,
+            "without the certificate the shard is fully validated"
+        );
+        assert_eq!(
+            format!("{:?}", revalidated.decoded().payload()),
+            certified_bytes,
+            "a full validation returns what the certified load returned"
+        );
+        assert_eq!(reopened.content_identity().unwrap(), installed);
+    }
+
+    #[test]
+    fn catalog_content_identity_tracks_handles_catalogs_installs_sessions_and_leases() {
+        let pack = compile_source(
+            SourceFormat::Json,
+            include_bytes!("../../../../testdata/semantic-model-packs/procedure-summaries-v1.json"),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let dir_a = tempfile::tempdir().unwrap();
+        let root_a = std::fs::canonicalize(dir_a.path()).unwrap();
+        let handle_a1 = SemanticPackCatalog::open(
+            &root_a,
+            CatalogOpenMode::ReadWrite,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        let handle_a2 = SemanticPackCatalog::open(
+            &root_a,
+            CatalogOpenMode::ReadWrite,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+
+        // (a) Two handles on one catalog give equal content identity.
+        let initial_a1 = handle_a1.content_identity().unwrap();
+        assert_eq!(handle_a2.content_identity().unwrap(), initial_a1);
+
+        // (b) Two different catalogs give different content identity.
+        let dir_b = tempfile::tempdir().unwrap();
+        let root_b = std::fs::canonicalize(dir_b.path()).unwrap();
+        let handle_b = SemanticPackCatalog::open(
+            &root_b,
+            CatalogOpenMode::ReadWrite,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        assert_ne!(handle_b.content_identity().unwrap(), initial_a1);
+
+        // (c) An install through another handle changes content identity.
+        handle_a2
+            .install(
+                &pack,
+                &DurablePackSource {
+                    kind: DurablePackSourceKind::Installed,
+                    source_id: "t4-install-fixture".into(),
+                },
+            )
+            .unwrap();
+        let after_install = handle_a1.content_identity().unwrap();
+        assert_ne!(after_install, initial_a1);
+        assert_eq!(handle_a2.content_identity().unwrap(), after_install);
+
+        // (e) Lease writes (acquire, renew, release) leave content identity unchanged.
+        let lease = handle_a1
+            .lease(
+                &pack.manifest.content_sha256,
+                "t4-lease-owner",
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap();
+        let token = lease.into_token(pack.manifest.content_sha256.clone());
+        assert_eq!(handle_a1.content_identity().unwrap(), after_install);
+        assert!(
+            handle_a1
+                .renew_leases(
+                    std::slice::from_ref(&token),
+                    std::time::Duration::from_secs(120)
+                )
+                .unwrap()
+        );
+        assert_eq!(handle_a1.content_identity().unwrap(), after_install);
+        handle_a1
+            .release_leases(std::slice::from_ref(&token))
+            .unwrap();
+        assert_eq!(handle_a1.content_identity().unwrap(), after_install);
+
+        // (d) A session pack registered on one handle only changes that handle's identity.
+        handle_a1
+            .register_session_pack(
+                &pack,
+                &super::SessionPackSource {
+                    kind: super::SessionPackSourceKind::EphemeralWorkspace,
+                    source_id: "t4-session-fixture".into(),
+                },
+            )
+            .unwrap();
+        let after_session_a1 = handle_a1.content_identity().unwrap();
+        assert_ne!(after_session_a1, after_install);
+        assert_eq!(handle_a2.content_identity().unwrap(), after_install);
     }
 
     #[test]
@@ -8601,7 +10760,204 @@ origin: brokk_bifrost_analysis::analyzer::semantic_model::model::SemanticPackOri
         assert!(
             matches!(
                 err,
-                super::CatalogMiss::Quarantined { ref reason }
+                super::CatalogMiss::Quarantined { ref reason, .. }
+                    if reason.contains("artifact failed semantic validation")
+            ),
+            "expected quarantined semantic-validation rejection, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn version_15_certificate_is_not_reused_for_trait_owner_inherent_self_arguments() {
+        use brokk_bifrost_semantic::analyzer::semantic_model::artifact::{
+            canonical_json, content_digest, manifest_content_digest, manifest_semantic_digest,
+            semantic_digest,
+        };
+        use brokk_bifrost_semantic::analyzer::semantic_model::catalog::{
+            ValidatedPack, ValidatedShard, validate_pack,
+        };
+        use brokk_bifrost_semantic::analyzer::semantic_model::model::TypeRef;
+        use brokk_bifrost_semantic::analyzer::semantic_model::{
+            CompiledPayload, CompiledSemanticModelPack, CompressionPolicy,
+        };
+
+        let source = br#"{
+          "schema_version": 22,
+          "pack_id": "acme.rust-trait-member",
+          "version": "1.0.0",
+          "producer": { "name": "artifact-scanner", "version": "1.0.0" },
+          "language": "rust",
+          "ecosystem": "cargo",
+          "compatibility": { "toolchains": [] },
+          "provenance": { "source": "test-only #14450 v15 shard certificate check" },
+          "license": "Apache-2.0",
+          "completeness": "complete",
+          "safety": { "generated_code_only": false, "review_required": false },
+          "shards": [{
+            "id": "declarations.trait",
+            "activation": [{}],
+            "payload": {
+              "kind": "declaration_facts",
+              "types": [{
+                "id": "type.trait",
+                "name": "acme.Marker",
+                "type_kind": "trait",
+                "visibility": "public",
+                "type_parameters": ["T"],
+                "locator": { "kind": "artifact", "path": "src/lib.rs", "symbol": "acme.Marker" }
+              }],
+              "members": [{
+                "id": "member.trait.run",
+                "owner": "type.trait",
+                "name": "run",
+                "member_kind": "method",
+                "visibility": "public",
+                "signature": { "parameters": [] },
+                "locator": { "kind": "artifact", "path": "src/lib.rs", "symbol": "acme.Marker.run" }
+              }],
+              "relations": []
+            }
+          }]
+        }"#;
+        let base_options = CompilerOptions {
+            compression: CompressionPolicy::AlwaysRaw,
+            ..CompilerOptions::default()
+        };
+        let base_pack = compile_source(SourceFormat::Json, source, &base_options).unwrap();
+        let base_validated = validate_pack(&base_pack, &DecodeLimits::default()).unwrap();
+        let selectors = base_validated.shards[0].selectors.clone();
+
+        let mut shard = brokk_bifrost_semantic::analyzer::semantic_model::decode_shard(
+            &base_pack.shards[0].descriptor,
+            &base_pack.shards[0].bytes,
+            &DecodeLimits::default(),
+        )
+        .unwrap();
+        let CompiledPayload::DeclarationFacts { members, .. } = &mut shard.payload else {
+            panic!("fixture has declaration facts");
+        };
+        std::sync::Arc::make_mut(&mut members[0]).inherent_impl_self_arguments =
+            Some(vec![TypeRef::TypeParameter { name: "T".into() }]);
+
+        let raw = canonical_json(&shard).unwrap();
+        let mut descriptor = base_pack.shards[0].descriptor.clone();
+        descriptor.raw_size = raw.len() as u64;
+        descriptor.stored_size = raw.len() as u64;
+        descriptor.semantic_sha256 = semantic_digest(&shard).unwrap();
+        descriptor.content_sha256 = content_digest(&raw);
+        descriptor.stored_sha256 = content_digest(&raw);
+
+        let mut manifest = base_pack.manifest.clone();
+        manifest.shards[0] = descriptor.clone();
+        manifest.semantic_sha256 = manifest_semantic_digest(&manifest).unwrap();
+        manifest.content_sha256 = manifest_content_digest(&manifest).unwrap();
+        let manifest_bytes = canonical_json(&manifest).unwrap();
+
+        let shard_census = base_validated.shards[0].census;
+        let pack = CompiledSemanticModelPack {
+            manifest: manifest.clone(),
+            manifest_bytes: manifest_bytes.clone(),
+            shards: vec![
+                brokk_bifrost_semantic::analyzer::semantic_model::CompiledShardArtifact {
+                    descriptor: descriptor.clone(),
+                    bytes: raw.clone(),
+                },
+            ],
+        };
+        let validated = ValidatedPack {
+            manifest: manifest.clone(),
+            shards: vec![ValidatedShard {
+                diagnostics: Vec::new(),
+                descriptor: descriptor.clone(),
+                bytes: raw.clone(),
+                selectors,
+                decoded: shard,
+                census: shard_census,
+            }],
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(directory.path()).unwrap();
+        let catalog =
+            SemanticPackCatalog::open(&root, CatalogOpenMode::ReadWrite, CatalogOptions::default())
+                .unwrap();
+        let installation_id = uuid::Uuid::new_v4().to_string();
+        let manifest_object_digest =
+            crate::analyzer::semantic_model::csmi::sha256_hex(&manifest_bytes);
+        catalog
+            .reserve_install_objects(&installation_id, &validated.shards, &manifest_object_digest)
+            .unwrap();
+        let (shard_path, _) =
+            super::storage::publish(&root, &descriptor.stored_sha256, &raw).unwrap();
+        let (manifest_path, _) =
+            super::storage::publish(&root, &manifest_object_digest, &manifest_bytes).unwrap();
+        let source_meta = DurablePackSource {
+            kind: DurablePackSourceKind::Installed,
+            source_id: "version-15-trait-inherent-self-args".into(),
+        };
+        catalog
+            .commit_install(
+                &pack,
+                &source_meta,
+                None,
+                &validated,
+                &[shard_path],
+                &manifest_path,
+                &installation_id,
+                crate::cache_db::now_unix_seconds(),
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+
+        {
+            let connection = catalog.connection.lock().unwrap();
+            connection
+                .execute(
+                    "DELETE FROM catalog_shard_validations WHERE manifest_digest = ?1 AND shard_id = ?2",
+                    params![manifest.content_sha256, descriptor.shard_id],
+                )
+                .unwrap();
+            // 15 was master's SHARD_VALIDATION_VERSION before #14450.
+            connection
+                .execute(
+                    "INSERT INTO catalog_shard_validations(manifest_digest, shard_id, validation_version, max_text_bytes, max_depth) VALUES (?1, ?2, 15, ?3, ?4)",
+                    params![
+                        manifest.content_sha256,
+                        descriptor.shard_id,
+                        i64::try_from(shard_census.max_text_bytes).unwrap(),
+                        i64::try_from(shard_census.max_depth).unwrap(),
+                    ],
+                )
+                .unwrap();
+        }
+        drop(catalog);
+
+        let candidate = super::CatalogCandidate {
+            origin:
+                brokk_bifrost_analysis::analyzer::semantic_model::model::SemanticPackOrigin::Authored,
+            manifest_digest: manifest.content_sha256.clone(),
+            shard_id: descriptor.shard_id.clone(),
+            descriptor,
+            completeness: manifest.completeness,
+            source_kind: super::CatalogPackSourceKind::Installed,
+            source_id: "version-15-trait-inherent-self-args".into(),
+            location: super::CatalogCandidateLocation::Durable,
+        };
+        let reader =
+            SemanticPackCatalog::open(&root, CatalogOpenMode::ReadOnly, CatalogOptions::default())
+                .unwrap();
+        let err = reader.load_decoded_for_test(&candidate).expect_err(
+            "version-15 certificate must not be reused when inherent_impl_self_arguments sits on a trait owner",
+        );
+        assert_eq!(
+            reader.shard_validation_count(),
+            1,
+            "version-15 certificate must miss and trigger revalidation"
+        );
+        assert!(
+            matches!(
+                err,
+                super::CatalogMiss::Quarantined { ref reason, .. }
                     if reason.contains("artifact failed semantic validation")
             ),
             "expected quarantined semantic-validation rejection, got {err:?}"
@@ -8715,18 +11071,38 @@ pub(crate) mod generated_sharing_tests {
 
     use brokk_bifrost_analysis::analyzer::semantic_model::catalog::SemanticPackCatalog;
 
-    fn generated_fixture(version: &str) -> (CompiledSemanticModelPack, GeneratedProductionKey) {
+    pub(crate) fn generated_fixture(
+        version: &str,
+    ) -> (CompiledSemanticModelPack, GeneratedProductionKey) {
+        generated_fixture_with(version, version, "1.0.0", "complete", None)
+    }
+
+    /// A generated `cache.fixture` production at pack `version` whose input
+    /// digest is the SHA-256 of `input`, made by `cache-test` at
+    /// `producer_version`. Its selector names package `cache:fixture`, at
+    /// `package_version` when one is given.
+    pub(crate) fn generated_fixture_with(
+        version: &str,
+        input: &str,
+        producer_version: &str,
+        completeness: &str,
+        package_version: Option<&str>,
+    ) -> (CompiledSemanticModelPack, GeneratedProductionKey) {
+        let mut package = serde_json::json!({"name": "cache:fixture"});
+        if let Some(package_version) = package_version {
+            package["version"] = package_version.into();
+        }
         let source = serde_json::json!({
             "schema_version": SEMANTIC_MODEL_SCHEMA_VERSION,
             "pack_id": "cache.fixture", "version": version,
-            "producer": {"name": "cache-test", "version": "1.0.0"},
+            "producer": {"name": "cache-test", "version": producer_version},
             "language": "java", "ecosystem": "maven",
             "compatibility": {"toolchains": []},
             "provenance": {"source": "cache-test"},
-            "license": "Apache-2.0", "completeness": "complete",
+            "license": "Apache-2.0", "completeness": completeness,
             "safety": {"generated_code_only": false, "review_required": false},
             "shards": [{
-                "id": "types", "activation": [{"package": {"name": "cache:fixture"}}],
+                "id": "types", "activation": [{"package": package}],
                 "payload": {"kind": "declaration_facts", "types": [{
                     "id": "type.example", "name": "cache.Example",
                     "type_kind": "class", "visibility": "public",
@@ -8749,7 +11125,7 @@ pub(crate) mod generated_sharing_tests {
         authored.producer = authored.producer.with_dependency_revision();
         let key = GeneratedProductionKey::new(
             brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(
-                &brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(version.as_bytes()),
+                &brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(input.as_bytes()),
             ),
             &authored.producer.name,
             &authored.producer.version,
@@ -8772,7 +11148,781 @@ pub(crate) mod generated_sharing_tests {
         (pack, key)
     }
 
-    fn input_slots()
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14415: verified shared SQL rows prevented regenerations from repairing damaged objects"
+    )]
+    fn local_regeneration_republishes_damaged_shared_productions() {
+        for damage in ["manifest", "shard-row", "shard-file"] {
+            let root = tempfile::tempdir().unwrap();
+            let shared_root = root.path().join("host");
+            let mut local = SemanticPackCatalog::open(
+                &root.path().join("local"),
+                CatalogOpenMode::ReadWrite,
+                CatalogOptions::default(),
+            )
+            .unwrap();
+            local.shared_generated_root = Some(shared_root.clone());
+            let (pack, key) = generated_fixture("1.5.0");
+            local
+                .install_generated(&key, &pack, &input_slots())
+                .unwrap();
+            let shared = local.shared_generated_catalog().unwrap();
+            if damage == "shard-row" {
+                shared
+                    .connection
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "DELETE FROM catalog_pack_shards WHERE manifest_digest=?1",
+                        [&pack.manifest.content_sha256],
+                    )
+                    .unwrap();
+            } else {
+                let digest = if damage == "manifest" {
+                    crate::analyzer::semantic_model::artifact::content_digest(&pack.manifest_bytes)
+                } else {
+                    pack.shards[0].descriptor.stored_sha256.clone()
+                };
+                std::fs::remove_file(shared.root().join(storage::relative_object_path(&digest)))
+                    .unwrap();
+            }
+            if damage != "shard-file" {
+                assert!(shared.generated_production(&key).unwrap().is_none());
+                // Normal retention must use the same eligibility as lookup.
+                assert!(local.generated_production(&key).unwrap().is_some());
+                shared
+                    .read_validated_publication(&pack.manifest.content_sha256)
+                    .unwrap();
+            }
+            // A physical shard loss need not have been observed by shared lookup.
+            // Explicit local installation must republish even with verified rows.
+            local
+                .install_generated(&key, &pack, &input_slots())
+                .unwrap();
+            let mut fresh = SemanticPackCatalog::open(
+                &root.path().join("fresh"),
+                CatalogOpenMode::ReadWrite,
+                CatalogOptions::default(),
+            )
+            .unwrap();
+            fresh.shared_generated_root = Some(shared_root);
+            assert!(fresh.generated_production(&key).unwrap().is_some());
+            fresh
+                .read_validated_publication(&pack.manifest.content_sha256)
+                .unwrap();
+        }
+    }
+
+    fn generated_candidate(
+        pack: &CompiledSemanticModelPack,
+        key: &GeneratedProductionKey,
+        ordinal: usize,
+    ) -> CatalogCandidate {
+        CatalogCandidate {
+            manifest_digest: pack.manifest.content_sha256.clone(),
+            shard_id: pack.shards[ordinal].descriptor.shard_id.clone(),
+            descriptor: pack.shards[ordinal].descriptor.clone(),
+            completeness: pack.manifest.completeness,
+            source_kind: CatalogPackSourceKind::Generated,
+            source_id: key.source_id(),
+            location: CatalogCandidateLocation::Durable,
+            origin: crate::analyzer::semantic_model::model::SemanticPackOrigin::Generated,
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14415: optional shared lookup failure blocked local generation"
+    )]
+    fn shared_lookup_failure_is_a_miss_but_workspace_write_failure_is_not() {
+        let source = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let (pack, key) = generated_fixture("1.9.2");
+        source
+            .install_generated(&key, &pack, &input_slots())
+            .unwrap();
+        let identity = "e".repeat(64);
+        source
+            .install_generated_source_identity(&identity, &key)
+            .unwrap();
+        let mut target = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        target.shared_generated_root = Some(source.root().to_path_buf());
+        target.shared_generated_catalog().unwrap();
+        let path = source.root().join(storage::relative_object_path(
+            &crate::analyzer::semantic_model::artifact::content_digest(&pack.manifest_bytes),
+        ));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(target.generated_production(&key).unwrap().is_none());
+        assert!(
+            target
+                .generated_production_by_source_identity(
+                    &identity,
+                    &pack.manifest.producer,
+                    pack.manifest.schema_version
+                )
+                .unwrap()
+                .is_none()
+        );
+        target
+            .install_generated(&key, &pack, &input_slots())
+            .unwrap();
+        assert!(target.generated_production(&key).unwrap().is_some());
+        target
+            .read_validated_publication(&pack.manifest.content_sha256)
+            .unwrap();
+        assert_eq!(source.accounting().unwrap().quarantined_pack_count, 0);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, &pack.manifest_bytes).unwrap();
+        let empty = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let mut readonly = SemanticPackCatalog::open(
+            empty.root(),
+            CatalogOpenMode::ReadOnly,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        readonly.shared_generated_root = Some(source.root().to_path_buf());
+        assert!(matches!(
+            readonly.generated_production(&key),
+            Err(CatalogError::ReadOnly)
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14415: later manifest corruption hid confirmed warm generated shard loss from regeneration"
+    )]
+    fn warm_generated_loss_precedes_unbound_manifest_failure() {
+        for oversized in [false, true] {
+            let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+            let (pack, key) = generated_fixture("1.9.1");
+            catalog
+                .install_generated(&key, &pack, &input_slots())
+                .unwrap();
+            assert!(catalog.generated_production(&key).unwrap().is_some());
+            let candidate = generated_candidate(&pack, &key, 0);
+            let path = catalog.root().join(storage::relative_object_path(
+                &candidate.descriptor.stored_sha256,
+            ));
+            if oversized {
+                let mut bytes = pack.shards[0].bytes.clone();
+                bytes.push(0);
+                std::fs::write(&path, bytes).unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+            assert!(matches!(
+                catalog.load_decoded_for_test(&candidate),
+                Err(CatalogMiss::RetryableLoad { .. })
+            ));
+            let manifest_path = catalog.root().join(storage::relative_object_path(
+                &crate::analyzer::semantic_model::artifact::content_digest(&pack.manifest_bytes),
+            ));
+            let mut bytes = pack.manifest_bytes.clone();
+            bytes[0] ^= 1;
+            std::fs::write(&manifest_path, bytes).unwrap();
+            let before = catalog.object_read_count();
+            assert!(catalog.generated_production(&key).unwrap().is_none());
+            assert_eq!(
+                catalog.object_read_count(),
+                before,
+                "known loss is checked without reading an unbound manifest"
+            );
+            assert_eq!(catalog.accounting().unwrap().quarantined_pack_count, 0);
+            assert_eq!(
+                catalog
+                    .missing_generated_objects
+                    .lock()
+                    .unwrap()
+                    .get(&pack.manifest.content_sha256),
+                Some(&GeneratedRecoveryState::RegenerationRequired)
+            );
+            catalog
+                .install_generated(&key, &pack, &input_slots())
+                .unwrap();
+            assert!(catalog.generated_production(&key).unwrap().is_some());
+            catalog
+                .read_validated_publication(&pack.manifest.content_sha256)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14415: marked generated lookup hid inconsistent shard metadata as a regeneration miss"
+    )]
+    fn marked_lookup_preserves_inconsistent_shard_metadata_error() {
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let (pack, key) = generated_fixture("1.9.0");
+        catalog
+            .install_generated(&key, &pack, &input_slots())
+            .unwrap();
+        let candidate = generated_candidate(&pack, &key, 0);
+        let shard = &pack.shards[0];
+        let path = catalog.root().join(storage::relative_object_path(
+            &shard.descriptor.stored_sha256,
+        ));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            catalog.load(&candidate),
+            Err(CatalogMiss::RetryableLoad { .. })
+        ));
+        std::fs::write(&path, &shard.bytes).unwrap();
+        catalog.connection.lock().unwrap().execute(
+            "UPDATE catalog_pack_shards SET stored_digest=(SELECT manifest_object_digest FROM catalog_packs WHERE manifest_digest=?1)
+             WHERE manifest_digest=?1 AND shard_id=?2",
+            params![pack.manifest.content_sha256, shard.descriptor.shard_id],
+        ).unwrap();
+        let error = catalog.generated_production(&key).unwrap_err();
+        assert!(matches!(error, CatalogError::Integrity(_)), "{error:?}");
+        assert_eq!(
+            catalog
+                .missing_generated_objects
+                .lock()
+                .unwrap()
+                .get(&pack.manifest.content_sha256),
+            Some(&GeneratedRecoveryState::PendingVerification(Some(0)))
+        );
+        catalog.connection.lock().unwrap().execute(
+            "UPDATE catalog_pack_shards SET stored_digest=?3 WHERE manifest_digest=?1 AND shard_id=?2",
+            params![pack.manifest.content_sha256, shard.descriptor.shard_id, shard.descriptor.stored_sha256],
+        ).unwrap();
+        assert!(catalog.generated_production(&key).unwrap().is_some());
+        assert_eq!(catalog.accounting().unwrap().quarantined_pack_count, 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14415: unknown Integrity during recovery became a sticky regeneration verdict"
+    )]
+    fn unknown_recovery_integrity_retries_without_install_or_reopen() {
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let (pack, key) = generated_fixture("1.8.0");
+        catalog
+            .install_generated(&key, &pack, &input_slots())
+            .unwrap();
+        let candidate = generated_candidate(&pack, &key, 0);
+        let path = catalog.root().join(storage::relative_object_path(
+            &pack.shards[0].descriptor.stored_sha256,
+        ));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            catalog.load(&candidate),
+            Err(CatalogMiss::RetryableLoad { .. })
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let error = catalog.generated_production(&key).unwrap_err();
+        assert!(matches!(&error, CatalogError::Integrity(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("not a regular file"),
+            "{error:?}"
+        );
+        assert_eq!(
+            catalog
+                .missing_generated_objects
+                .lock()
+                .unwrap()
+                .get(&pack.manifest.content_sha256),
+            Some(&GeneratedRecoveryState::PendingVerification(Some(0)))
+        );
+        let context = CatalogActivationLoadContext::default();
+        let before = catalog.object_read_count();
+        for _ in 0..3 {
+            assert!(matches!(catalog.load_for_activation(&candidate, &context),
+                Err(CatalogMiss::RetryableLoad { source }) if matches!(&*source, CatalogError::Integrity(_))));
+        }
+        assert_eq!(
+            catalog.object_read_count() - before,
+            0,
+            "implicated nonregular object refuses before full publication reads"
+        );
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, &pack.shards[0].bytes).unwrap();
+        assert!(catalog.generated_production(&key).unwrap().is_some());
+        catalog.load(&candidate).unwrap();
+        assert!(
+            !catalog
+                .missing_generated_objects
+                .lock()
+                .unwrap()
+                .contains_key(&pack.manifest.content_sha256)
+        );
+        assert_eq!(catalog.accounting().unwrap().quarantined_pack_count, 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14415: candidate selector errors undid successful full-publication recovery"
+    )]
+    fn candidate_error_does_not_change_recovered_publication() {
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let (pack, key) = generated_fixture("1.7.0");
+        catalog
+            .install_generated(&key, &pack, &input_slots())
+            .unwrap();
+        let candidate = generated_candidate(&pack, &key, 0);
+        let path = catalog.root().join(storage::relative_object_path(
+            &pack.shards[0].descriptor.stored_sha256,
+        ));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            catalog.load(&candidate),
+            Err(CatalogMiss::RetryableLoad { .. })
+        ));
+        std::fs::write(&path, &pack.shards[0].bytes).unwrap();
+        let original: Vec<u8> = catalog
+            .connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT selector_json FROM catalog_selectors WHERE manifest_digest=?1 LIMIT 1",
+                [&pack.manifest.content_sha256],
+                |row| row.get(0),
+            )
+            .unwrap();
+        catalog
+            .connection
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE catalog_selectors SET selector_json=?1 WHERE manifest_digest=?2",
+                params![b"invalid JSON".as_slice(), pack.manifest.content_sha256],
+            )
+            .unwrap();
+        let context = CatalogActivationLoadContext::default();
+        assert!(matches!(catalog.load_for_activation(&candidate, &context),
+            Err(CatalogMiss::RetryableLoad { source }) if matches!(&*source, CatalogError::Integrity(_))));
+        assert!(
+            !catalog
+                .missing_generated_objects
+                .lock()
+                .unwrap()
+                .contains_key(&pack.manifest.content_sha256)
+        );
+        assert!(context.recovery_refusals.borrow().is_empty());
+        catalog
+            .connection
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE catalog_selectors SET selector_json=?1 WHERE manifest_digest=?2",
+                params![original, pack.manifest.content_sha256],
+            )
+            .unwrap();
+        catalog.load_for_activation(&candidate, &context).unwrap();
+        assert!(catalog.generated_production(&key).unwrap().is_some());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14415: full recovery retained unbounded stored bytes and repeated retryable refusal prefixes"
+    )]
+    fn recovery_stored_budget_refusal_remains_retryable() {
+        use crate::analyzer::semantic_model::artifact::{
+            ArtifactEncoding, ArtifactError, canonical_json, content_digest, decode_shard,
+            manifest_content_digest, manifest_semantic_digest,
+        };
+        use std::io::Write;
+        let (base, key) = generated_fixture("1.6.0");
+        let validated = validate_pack(&base, &DecodeLimits::default()).unwrap();
+        let authored = crate::analyzer::semantic_model::artifact::authored_pack_from_compiled_shard(
+            &validated.shards[0].decoded,
+        );
+        let mut value = serde_json::to_value(authored).unwrap();
+        let template = value["shards"][0].clone();
+        value["shards"] = serde_json::Value::Array(
+            (0..3)
+                .map(|ordinal| {
+                    let mut shard = template.clone();
+                    shard["id"] = format!("types-{ordinal}").into();
+                    shard["payload"]["types"][0]["id"] = format!("type.example.{ordinal}").into();
+                    shard["payload"]["types"][0]["name"] = format!("cache.Example{ordinal}").into();
+                    shard["payload"]["types"][0]["locator"]["path"] =
+                        format!("cache/Example{ordinal}.class").into();
+                    shard
+                })
+                .collect(),
+        );
+        let mut authored: crate::analyzer::semantic_model::model::AuthoredSemanticModelPack =
+            serde_json::from_value(value).unwrap();
+        authored.extraction = base.manifest.extraction.clone();
+        let mut pack = crate::analyzer::semantic_model::compiler::compile_generated_pack(
+            &authored,
+            &Default::default(),
+        )
+        .unwrap();
+        let mut raw_total = 0;
+        for (ordinal, shard) in pack.shards.iter_mut().enumerate() {
+            let decoded =
+                decode_shard(&shard.descriptor, &shard.bytes, &DecodeLimits::default()).unwrap();
+            let raw = canonical_json(&decoded).unwrap();
+            raw_total += raw.len() as u64;
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::none());
+            encoder.write_all(&raw).unwrap();
+            shard.bytes = encoder.finish().unwrap();
+            shard.descriptor.encoding = ArtifactEncoding::Deflate;
+            shard.descriptor.stored_size = shard.bytes.len() as u64;
+            shard.descriptor.stored_sha256 = content_digest(&shard.bytes);
+            assert!(shard.descriptor.stored_size > shard.descriptor.raw_size);
+            pack.manifest.shards[ordinal] = shard.descriptor.clone();
+        }
+        pack.manifest.semantic_sha256 = manifest_semantic_digest(&pack.manifest).unwrap();
+        pack.manifest.content_sha256 = manifest_content_digest(&pack.manifest).unwrap();
+        pack.manifest_bytes = canonical_json(&pack.manifest).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let source = SemanticPackCatalog::open(
+            root.path(),
+            CatalogOpenMode::ReadWrite,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        source
+            .install_generated(&key, &pack, &input_slots())
+            .unwrap();
+        let options = CatalogOptions {
+            decode_limits: DecodeLimits {
+                max_total_raw_bytes: raw_total,
+                ..DecodeLimits::default()
+            },
+        };
+        let limited =
+            SemanticPackCatalog::open(root.path(), CatalogOpenMode::ReadWrite, options.clone())
+                .unwrap();
+        limited.missing_generated_objects.lock().unwrap().insert(
+            pack.manifest.content_sha256.clone(),
+            GeneratedRecoveryState::PendingVerification(None),
+        );
+        let before = limited.object_read_count();
+        assert!(matches!(
+            limited.generated_production(&key),
+            Err(CatalogError::Decode(ArtifactError::LimitExceeded(
+                "total stored byte limit"
+            )))
+        ));
+        assert_eq!(
+            limited.object_read_count() - before,
+            1,
+            "manifest alone proves the cumulative refusal before shard IO"
+        );
+        assert_eq!(
+            limited
+                .missing_generated_objects
+                .lock()
+                .unwrap()
+                .get(&pack.manifest.content_sha256),
+            Some(&GeneratedRecoveryState::PendingVerification(None))
+        );
+        assert_eq!(
+            limited
+                .connection
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT state FROM catalog_packs WHERE manifest_digest=?1",
+                    [&pack.manifest.content_sha256],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap(),
+            "verified"
+        );
+        let context = CatalogActivationLoadContext::default();
+        let before = limited.object_read_count();
+        for ordinal in 0..pack.shards.len() {
+            assert!(
+                matches!(limited.load_for_activation(&generated_candidate(&pack, &key, ordinal), &context),
+                Err(CatalogMiss::RetryableLoad { source }) if matches!(&*source, CatalogError::Decode(ArtifactError::LimitExceeded("total stored byte limit"))))
+            );
+        }
+        assert_eq!(
+            limited.object_read_count() - before,
+            1,
+            "one manifest read per refused activation, no shard IO"
+        );
+        let before = limited.object_read_count();
+        assert!(
+            limited
+                .load_for_activation(
+                    &generated_candidate(&pack, &key, 0),
+                    &CatalogActivationLoadContext::default()
+                )
+                .is_err()
+        );
+        assert_eq!(
+            limited.object_read_count() - before,
+            1,
+            "next activation retries the manifest budget proof"
+        );
+        std::thread::scope(|scope| {
+            let (observed_tx, observed_rx) = std::sync::mpsc::sync_channel(0);
+            let (installed_tx, installed_rx) = std::sync::mpsc::sync_channel(0);
+            let limited = &limited;
+            let pack = &pack;
+            let delayed = scope.spawn(move || {
+                assert_eq!(
+                    limited
+                        .missing_generated_objects
+                        .lock()
+                        .unwrap()
+                        .get(&pack.manifest.content_sha256),
+                    Some(&GeneratedRecoveryState::PendingVerification(None))
+                );
+                observed_tx.send(()).unwrap();
+                installed_rx.recv().unwrap();
+                let before = limited.object_read_count();
+                limited
+                    .check_generated_recovery(&pack.manifest.content_sha256, || {
+                        limited
+                            .read_validated_publication(&pack.manifest.content_sha256)
+                            .map(|_| ())
+                    })
+                    .unwrap();
+                assert_eq!(
+                    limited.object_read_count(),
+                    before,
+                    "installation's cleared marker skips delayed full recovery"
+                );
+            });
+            observed_rx.recv().unwrap();
+            limited
+                .install_generated(&key, pack, &input_slots())
+                .unwrap();
+            installed_tx.send(()).unwrap();
+            delayed.join().unwrap();
+        });
+        assert!(limited.generated_production(&key).unwrap().is_some());
+        assert!(
+            !limited
+                .missing_generated_objects
+                .lock()
+                .unwrap()
+                .contains_key(&pack.manifest.content_sha256)
+        );
+        let release_source = DurablePackSource {
+            kind: DurablePackSourceKind::Installed,
+            source_id: "verified-budget-release".into(),
+        };
+        let extraction = PackExtractionAccounting {
+            reject_count: 0,
+            suppressed_reject_count: 0,
+            error_reject_count: 0,
+            gaps: Vec::new(),
+            source_entries: Vec::new(),
+        };
+        let release = AcquisitionReceiptRelease {
+            repository: "test/recovery-release".into(),
+            tag: "v1".into(),
+            archive_name: "fixture.zip".into(),
+            archive_digest: "d".repeat(64),
+            bundle_schema_version: 1,
+            bundle_generator_name: pack.manifest.producer.name.clone(),
+            bundle_generator_version: pack.manifest.producer.version.clone(),
+            semantic_schema_version: pack.manifest.schema_version,
+            generated_cache_version: GENERATED_PRODUCTION_CACHE_VERSION,
+            client_epoch: 1,
+        };
+        limited
+            .install_release_generated(&key, &pack, &release_source, &extraction, &input_slots())
+            .unwrap();
+        for legacy in [false, true] {
+            let path = limited.root().join(storage::relative_object_path(
+                &pack.shards[0].descriptor.stored_sha256,
+            ));
+            std::fs::remove_file(&path).unwrap();
+            assert!(
+                limited
+                    .load_decoded_for_test(&generated_candidate(&pack, &key, 0))
+                    .is_err()
+            );
+            std::fs::write(&path, &pack.shards[0].bytes).unwrap();
+            assert_eq!(
+                limited
+                    .missing_generated_objects
+                    .lock()
+                    .unwrap()
+                    .get(&pack.manifest.content_sha256),
+                Some(&GeneratedRecoveryState::PendingVerification(Some(0)))
+            );
+            let result = if legacy {
+                limited.install_legacy_release_generated_for_receipt(
+                    &release,
+                    &key,
+                    &pack,
+                    &release_source,
+                    &extraction,
+                )
+            } else {
+                limited.install_release_generated_for_receipt(
+                    &release,
+                    &key,
+                    &pack,
+                    &release_source,
+                    &extraction,
+                    &input_slots(),
+                )
+            }
+            .unwrap();
+            assert_eq!(result.1.len(), 2);
+            assert!(
+                !limited
+                    .missing_generated_objects
+                    .lock()
+                    .unwrap()
+                    .contains_key(&pack.manifest.content_sha256)
+            );
+            assert!(
+                limited.generated_production(&key).unwrap().is_some(),
+                "verified release clears recovery despite stored>raw cap"
+            );
+        }
+        let identity = "c".repeat(64);
+        source
+            .install_generated_source_identity(&identity, &key)
+            .unwrap();
+        let mut target = SemanticPackCatalog::open_ephemeral(options).unwrap();
+        let production = source.generated_production(&key).unwrap().unwrap();
+        assert!(matches!(
+            target.copy_generated_from(&source, &production),
+            Err(CatalogError::Decode(ArtifactError::LimitExceeded(
+                "total stored byte limit"
+            )))
+        ));
+        target.shared_generated_root = Some(source.root().to_path_buf());
+        assert!(target.generated_production(&key).unwrap().is_none());
+        assert!(
+            target
+                .generated_production_by_source_identity(
+                    &identity,
+                    &pack.manifest.producer,
+                    pack.manifest.schema_version
+                )
+                .unwrap()
+                .is_none()
+        );
+        // The same budget may be refused while checking a previously marked
+        // shared publication, before the import reaches its byte transfer.
+        target
+            .shared_generated_catalog()
+            .unwrap()
+            .missing_generated_objects
+            .lock()
+            .unwrap()
+            .insert(
+                pack.manifest.content_sha256.clone(),
+                GeneratedRecoveryState::PendingVerification(None),
+            );
+        assert!(target.generated_production(&key).unwrap().is_none());
+        assert!(
+            target
+                .generated_production_by_source_identity(
+                    &identity,
+                    &pack.manifest.producer,
+                    pack.manifest.schema_version
+                )
+                .unwrap()
+                .is_none()
+        );
+        target
+            .install_generated(&key, &pack, &input_slots())
+            .unwrap();
+        assert!(target.generated_production(&key).unwrap().is_some());
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Linux fsuid is per-thread. Temporarily drop root's file-access
+            // identity so a real late PermissionDenied is effective in root
+            // containers too; the guard restores it even on test panic.
+            struct RestoreFsuid(libc::uid_t);
+            impl Drop for RestoreFsuid {
+                fn drop(&mut self) {
+                    let previous = unsafe { libc::setfsuid(self.0) };
+                    assert_eq!(
+                        unsafe { libc::setfsuid(u32::MAX) } as libc::uid_t,
+                        self.0,
+                        "failed to restore filesystem uid from {previous}"
+                    );
+                }
+            }
+            std::fs::set_permissions(source.root(), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            for shard in &pack.shards {
+                let path = source.root().join(storage::relative_object_path(
+                    &shard.descriptor.stored_sha256,
+                ));
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            let manifest_path = source.root().join(storage::relative_object_path(
+                &crate::analyzer::semantic_model::artifact::content_digest(&pack.manifest_bytes),
+            ));
+            std::fs::set_permissions(manifest_path, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+            let last = &pack.shards[2];
+            let path = source.root().join(storage::relative_object_path(
+                &last.descriptor.stored_sha256,
+            ));
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let restore_fsuid = if unsafe { libc::geteuid() } == 0 {
+                let original = unsafe { libc::setfsuid(u32::MAX) } as libc::uid_t;
+                let guard = RestoreFsuid(original);
+                assert_eq!(unsafe { libc::setfsuid(65534) } as libc::uid_t, original);
+                assert_eq!(unsafe { libc::setfsuid(u32::MAX) }, 65534);
+                Some(guard)
+            } else {
+                None
+            };
+            source.missing_generated_objects.lock().unwrap().insert(
+                pack.manifest.content_sha256.clone(),
+                GeneratedRecoveryState::PendingVerification(None),
+            );
+            let context = CatalogActivationLoadContext::default();
+            let before = source.object_read_count();
+            for ordinal in 0..pack.shards.len() {
+                assert!(
+                    matches!(source.load_for_activation(&generated_candidate(&pack, &key, ordinal), &context),
+                    Err(CatalogMiss::RetryableLoad { source }) if matches!(&*source,
+                        CatalogError::Io { source, .. } if source.kind() == std::io::ErrorKind::PermissionDenied))
+                );
+            }
+            assert_eq!(
+                source.object_read_count() - before,
+                4,
+                "one prefix ending at the late I/O refusal per activation"
+            );
+            assert_eq!(
+                source
+                    .missing_generated_objects
+                    .lock()
+                    .unwrap()
+                    .get(&pack.manifest.content_sha256),
+                Some(&GeneratedRecoveryState::PendingVerification(None))
+            );
+            let before = source.object_read_count();
+            assert!(
+                source
+                    .load_for_activation(
+                        &generated_candidate(&pack, &key, 0),
+                        &CatalogActivationLoadContext::default()
+                    )
+                    .is_err()
+            );
+            assert_eq!(
+                source.object_read_count() - before,
+                4,
+                "a new activation retries I/O"
+            );
+            drop(restore_fsuid);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            source
+                .load_for_activation(
+                    &generated_candidate(&pack, &key, 0),
+                    &CatalogActivationLoadContext::default(),
+                )
+                .unwrap();
+            assert_eq!(source.accounting().unwrap().quarantined_pack_count, 0);
+        }
+    }
+
+    pub(crate) fn input_slots()
     -> Vec<brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact> {
         use brokk_bifrost_semantic::analyzer::semantic_model::{
             ExternalArtifactKind, dependency::DependencyArtifactRole, runtime::VerifiedRawArtifact,
@@ -8792,6 +11942,487 @@ pub(crate) mod generated_sharing_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14415: candidates for one damaged pack repeated a complete prefix read quadratically"
+    )]
+    fn marked_candidates_share_one_known_negative_full_check() {
+        for damage in ["missing", "oversized"] {
+            let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+            let (base, key) = generated_fixture("1.4.0");
+            let validated = validate_pack(&base, &DecodeLimits::default()).unwrap();
+            let authored =
+                crate::analyzer::semantic_model::artifact::authored_pack_from_compiled_shard(
+                    &validated.shards[0].decoded,
+                );
+            let mut value = serde_json::to_value(authored).unwrap();
+            let template = value["shards"][0].clone();
+            value["shards"] = serde_json::Value::Array(
+                (0..8)
+                    .map(|ordinal| {
+                        let mut shard = template.clone();
+                        shard["id"] = format!("types-{ordinal}").into();
+                        shard["payload"]["types"][0]["id"] =
+                            format!("type.example.{ordinal}").into();
+                        shard["payload"]["types"][0]["name"] =
+                            format!("cache.Example{ordinal}").into();
+                        shard["payload"]["types"][0]["locator"]["path"] =
+                            format!("cache/Example{ordinal}.class").into();
+                        shard
+                    })
+                    .collect(),
+            );
+            let mut authored: crate::analyzer::semantic_model::model::AuthoredSemanticModelPack =
+                serde_json::from_value(value).unwrap();
+            authored.extraction = base.manifest.extraction.clone();
+            let pack = crate::analyzer::semantic_model::compiler::compile_generated_pack(
+                &authored,
+                &Default::default(),
+            )
+            .unwrap();
+            catalog
+                .install_generated(&key, &pack, &input_slots())
+                .unwrap();
+            let candidates = pack
+                .shards
+                .iter()
+                .map(|shard| CatalogCandidate {
+                    manifest_digest: pack.manifest.content_sha256.clone(),
+                    shard_id: shard.descriptor.shard_id.clone(),
+                    descriptor: shard.descriptor.clone(),
+                    completeness: pack.manifest.completeness,
+                    source_kind: CatalogPackSourceKind::Generated,
+                    source_id: key.source_id(),
+                    location: CatalogCandidateLocation::Durable,
+                    origin: crate::analyzer::semantic_model::model::SemanticPackOrigin::Generated,
+                })
+                .collect::<Vec<_>>();
+            let middle = candidates.len() / 2;
+            let path = catalog.root().join(storage::relative_object_path(
+                &candidates[middle].descriptor.stored_sha256,
+            ));
+            if damage == "missing" {
+                std::fs::remove_file(&path).unwrap();
+            } else {
+                let mut bytes = std::fs::read(&path).unwrap();
+                bytes.push(0);
+                std::fs::write(&path, bytes).unwrap();
+            }
+            assert!(matches!(
+                catalog.load_decoded_for_test(&candidates[middle]),
+                Err(CatalogMiss::RetryableLoad { .. })
+            ));
+            let before = catalog.object_read_count();
+            for candidate in &candidates {
+                assert!(catalog.load(candidate).is_err());
+            }
+            assert!(
+                catalog.object_read_count() - before <= 1 + middle as u64 + 1,
+                "at most one manifest plus the prefix ending at the failed object"
+            );
+            let after = catalog.object_read_count();
+            for _ in 0..candidates.len() {
+                assert!(catalog.generated_production(&key).unwrap().is_none());
+            }
+            assert_eq!(catalog.object_read_count(), after);
+            assert_eq!(
+                catalog
+                    .missing_generated_objects
+                    .lock()
+                    .unwrap()
+                    .get(&pack.manifest.content_sha256),
+                Some(&GeneratedRecoveryState::RegenerationRequired)
+            );
+            catalog
+                .install_generated(&key, &pack, &input_slots())
+                .unwrap();
+            assert!(
+                !catalog
+                    .missing_generated_objects
+                    .lock()
+                    .unwrap()
+                    .contains_key(&pack.manifest.content_sha256)
+            );
+            assert!(catalog.generated_production(&key).unwrap().is_some());
+            assert_eq!(catalog.accounting().unwrap().quarantined_pack_count, 0);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14415: a delayed failed full check could re-mark a successful same-handle installation"
+    )]
+    fn failed_recovery_check_serializes_with_install_clear() {
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let (pack, key) = generated_fixture("1.4.0");
+        catalog
+            .install_generated(&key, &pack, &input_slots())
+            .unwrap();
+        let digest = &pack.manifest.content_sha256;
+        let path = catalog.root().join(storage::relative_object_path(
+            &pack.shards[0].descriptor.stored_sha256,
+        ));
+        std::fs::remove_file(path).unwrap();
+        catalog.missing_generated_objects.lock().unwrap().insert(
+            digest.clone(),
+            GeneratedRecoveryState::PendingVerification(None),
+        );
+        let observed = std::sync::Barrier::new(2);
+        let release = std::sync::Barrier::new(2);
+        let install_started = std::sync::Barrier::new(2);
+        let excluded = std::thread::scope(|scope| {
+            let probe = scope.spawn(|| {
+                catalog.check_generated_recovery(digest, || {
+                    let failed = catalog.read_validated_publication(digest);
+                    assert!(failed.is_err());
+                    observed.wait();
+                    release.wait();
+                    failed.map(|_| ())
+                })
+            });
+            observed.wait();
+            let excluded = matches!(
+                catalog.rejected_manifests.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            );
+            let install = scope.spawn(|| {
+                install_started.wait();
+                catalog.install_generated(&key, &pack, &input_slots())
+            });
+            install_started.wait();
+            release.wait();
+            assert!(probe.join().unwrap().is_err());
+            install.join().unwrap().unwrap();
+            excluded
+        });
+        assert!(
+            excluded,
+            "marked check must exclude install before publishing its state"
+        );
+        assert!(
+            !catalog
+                .missing_generated_objects
+                .lock()
+                .unwrap()
+                .contains_key(digest)
+        );
+        assert!(catalog.generated_production(&key).unwrap().is_some());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14415: external file restoration could not release a process-local generated miss"
+    )]
+    fn complete_verified_load_releases_marker_but_memo_only_hit_does_not() {
+        let writer = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let (pack, key) = generated_fixture("1.4.0");
+        writer
+            .install_generated(&key, &pack, &input_slots())
+            .unwrap();
+        let reader = SemanticPackCatalog::open(
+            writer.root(),
+            CatalogOpenMode::ReadOnly,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        let candidate = CatalogCandidate {
+            manifest_digest: pack.manifest.content_sha256.clone(),
+            shard_id: pack.shards[0].descriptor.shard_id.clone(),
+            descriptor: pack.shards[0].descriptor.clone(),
+            completeness: pack.manifest.completeness,
+            source_kind: CatalogPackSourceKind::Generated,
+            source_id: key.source_id(),
+            location: CatalogCandidateLocation::Durable,
+            origin: crate::analyzer::semantic_model::model::SemanticPackOrigin::Generated,
+        };
+        reader.load_metadata_only_for_test(&candidate).unwrap();
+        let path = writer.root().join(storage::relative_object_path(
+            &candidate.descriptor.stored_sha256,
+        ));
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            reader.load_decoded_for_test(&candidate),
+            Err(CatalogMiss::RetryableLoad { .. })
+        ));
+        let epoch = semantic_mutation_epoch(&reader.connection.lock().unwrap()).unwrap();
+        assert_eq!(
+            reader
+                .missing_generated_objects
+                .lock()
+                .unwrap()
+                .get(&candidate.manifest_digest),
+            Some(&GeneratedRecoveryState::PendingVerification(Some(0)))
+        );
+        std::fs::write(&path, &bytes).unwrap();
+        let reads = reader.object_read_count();
+        reader.load_metadata_only_for_test(&candidate).unwrap();
+        assert_eq!(reader.object_read_count(), reads);
+        assert!(
+            reader
+                .missing_generated_objects
+                .lock()
+                .unwrap()
+                .contains_key(&candidate.manifest_digest)
+        );
+        reader.load(&candidate).unwrap();
+        assert!(reader.object_read_count() >= reads + 1 + pack.shards.len() as u64);
+        assert!(reader.generated_production(&key).unwrap().is_some());
+        assert_eq!(
+            semantic_mutation_epoch(&reader.connection.lock().unwrap()).unwrap(),
+            epoch
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            reader.load_decoded_for_test(&candidate),
+            Err(CatalogMiss::RetryableLoad { .. })
+        ));
+        let (other, other_key) = generated_fixture("2.0.0");
+        writer
+            .install_generated(&other_key, &other, &input_slots())
+            .unwrap();
+        assert!(
+            reader.generated_production(&key).unwrap().is_none(),
+            "an unrelated write cannot prove recovery"
+        );
+        assert!(
+            reader
+                .missing_generated_objects
+                .lock()
+                .unwrap()
+                .contains_key(&candidate.manifest_digest)
+        );
+        let epoch_after_other =
+            semantic_mutation_epoch(&reader.connection.lock().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let reads = reader.object_read_count();
+        assert!(reader.generated_production(&key).unwrap().is_none());
+        assert_eq!(reader.object_read_count(), reads);
+        assert_eq!(
+            reader
+                .missing_generated_objects
+                .lock()
+                .unwrap()
+                .get(&candidate.manifest_digest),
+            Some(&GeneratedRecoveryState::RegenerationRequired)
+        );
+        let reopened = SemanticPackCatalog::open(
+            writer.root(),
+            CatalogOpenMode::ReadOnly,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        assert!(reopened.generated_production(&key).unwrap().is_some());
+        assert_eq!(
+            semantic_mutation_epoch(&reader.connection.lock().unwrap()).unwrap(),
+            epoch_after_other
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14415: exact retry after file repair and SQL rollback left another handle caching a generated miss"
+    )]
+    fn exact_retry_after_rolled_back_repair_is_reusable_after_reopen() {
+        let writer = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let (pack, key) = generated_fixture("1.4.0");
+        writer
+            .install_generated(&key, &pack, &input_slots())
+            .unwrap();
+        let reader = SemanticPackCatalog::open(
+            writer.root(),
+            CatalogOpenMode::ReadOnly,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        let candidate = CatalogCandidate {
+            manifest_digest: pack.manifest.content_sha256.clone(),
+            shard_id: pack.shards[0].descriptor.shard_id.clone(),
+            descriptor: pack.shards[0].descriptor.clone(),
+            completeness: pack.manifest.completeness,
+            source_kind: CatalogPackSourceKind::Generated,
+            source_id: key.source_id(),
+            location: CatalogCandidateLocation::Durable,
+            origin: crate::analyzer::semantic_model::model::SemanticPackOrigin::Generated,
+        };
+        let path = writer.root().join(storage::relative_object_path(
+            &candidate.descriptor.stored_sha256,
+        ));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            reader.load(&candidate),
+            Err(CatalogMiss::RetryableLoad { .. })
+        ));
+        assert!(reader.generated_production(&key).unwrap().is_none());
+        let before = semantic_mutation_epoch(&reader.connection.lock().unwrap()).unwrap();
+        writer.connection.lock().unwrap().execute_batch("CREATE TRIGGER fail_install_publication BEFORE DELETE ON catalog_install_object_reservations BEGIN SELECT RAISE(ABORT,'injected install rollback'); END;").unwrap();
+        assert!(
+            writer
+                .install_generated(&key, &pack, &input_slots())
+                .is_err()
+        );
+        assert!(
+            path.is_file(),
+            "physical repair precedes the failed SQL publication"
+        );
+        assert_eq!(
+            semantic_mutation_epoch(&reader.connection.lock().unwrap()).unwrap(),
+            before
+        );
+        assert!(
+            reader
+                .missing_generated_objects
+                .lock()
+                .unwrap()
+                .contains_key(&candidate.manifest_digest)
+        );
+        writer
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_install_publication")
+            .unwrap();
+        let retry = writer
+            .install_generated(&key, &pack, &input_slots())
+            .unwrap();
+        assert_eq!(retry.install.inserted_objects, 0);
+        assert!(reader.generated_production(&key).unwrap().is_none());
+        let reopened = SemanticPackCatalog::open(
+            writer.root(),
+            CatalogOpenMode::ReadOnly,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        assert!(reopened.generated_production(&key).unwrap().is_some());
+        reopened.load(&candidate).unwrap();
+        assert_eq!(reader.accounting().unwrap().quarantined_pack_count, 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14415: delayed local rejection after quarantine hid a concurrent same-handle reinstall"
+    )]
+    fn quarantine_and_reinstall_publish_one_local_verdict() {
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let pack = super::native_compatibility_catalog_tests::compiled_pack(8);
+        let source = DurablePackSource {
+            kind: DurablePackSourceKind::Installed,
+            source_id: "quarantine-race".into(),
+        };
+        catalog.install(&pack, &source).unwrap();
+        let error = CatalogError::artifact(
+            crate::analyzer::semantic_model::artifact::ArtifactError::DigestMismatch(
+                "race fixture",
+            ),
+        );
+        let CatalogError::ContentDefect(defect) = error else {
+            unreachable!()
+        };
+        let connection = catalog.connection.lock().unwrap();
+        let ready = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let quarantine = scope.spawn(|| {
+                ready.wait();
+                catalog.quarantine(&pack.manifest.content_sha256, &defect)
+            });
+            ready.wait();
+            // Force quarantine to wait at its SQL boundary. It must already
+            // own rejection exclusion, so reinstall cannot overtake the verdict.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let held_rejection = loop {
+                match catalog.rejected_manifests.try_lock() {
+                    Err(std::sync::TryLockError::WouldBlock) => break true,
+                    Err(error) => panic!("rejection lock poisoned: {error}"),
+                    Ok(guard) => drop(guard),
+                }
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::yield_now();
+            };
+            let reinstall = scope.spawn(|| catalog.install(&pack, &source));
+            drop(connection);
+            quarantine.join().unwrap().unwrap();
+            reinstall.join().unwrap().unwrap();
+            assert!(
+                held_rejection,
+                "quarantine must serialize local rejection before SQL commit"
+            );
+        });
+        assert!(
+            !catalog
+                .rejected_manifests
+                .lock()
+                .unwrap()
+                .contains(&pack.manifest.content_sha256)
+        );
+        let state: String = catalog
+            .connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state FROM catalog_packs WHERE manifest_digest=?1",
+                [&pack.manifest.content_sha256],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, "verified");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14415: repair between object observation and marker publication poisoned read-only reuse"
+    )]
+    fn repair_during_failed_load_does_not_cache_a_post_repair_miss() {
+        for damage in ["missing", "oversized"] {
+            let writer = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+            let (pack, key) = generated_fixture("1.4.0");
+            writer
+                .install_generated(&key, &pack, &input_slots())
+                .unwrap();
+            let reader = SemanticPackCatalog::open(
+                writer.root(),
+                CatalogOpenMode::ReadOnly,
+                CatalogOptions::default(),
+            )
+            .unwrap();
+            assert!(reader.generated_production(&key).unwrap().is_some());
+            let candidate = CatalogCandidate {
+                manifest_digest: pack.manifest.content_sha256.clone(),
+                shard_id: pack.shards[0].descriptor.shard_id.clone(),
+                descriptor: pack.shards[0].descriptor.clone(),
+                completeness: pack.manifest.completeness,
+                source_kind: CatalogPackSourceKind::Generated,
+                source_id: key.source_id(),
+                location: CatalogCandidateLocation::Durable,
+                origin: crate::analyzer::semantic_model::model::SemanticPackOrigin::Generated,
+            };
+            let path = writer.root().join(storage::relative_object_path(
+                &candidate.descriptor.stored_sha256,
+            ));
+            if damage == "missing" {
+                std::fs::remove_file(&path).unwrap();
+            } else {
+                let mut bytes = std::fs::read(&path).unwrap();
+                bytes.push(0);
+                std::fs::write(&path, bytes).unwrap();
+            }
+            let failed = reader.load_and_record(&candidate, || {
+                let failed = reader.load_inner(&candidate);
+                assert!(matches!(&failed, Err(CatalogError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound) || matches!(&failed, Err(CatalogError::StoredObjectSizeMismatch { .. })));
+                writer.install_generated(&key, &pack, &input_slots()).unwrap();
+                failed
+            });
+            assert!(matches!(failed, Err(CatalogMiss::RetryableLoad { .. })));
+            assert!(
+                reader.generated_production(&key).unwrap().is_some(),
+                "{damage}: repaired publication must remain reusable"
+            );
+            reader.load(&candidate).unwrap();
+            assert_eq!(reader.accounting().unwrap().quarantined_pack_count, 0);
+        }
+    }
+
+    #[test]
     fn version_30_productions_without_inputs_are_cache_misses_after_upgrade() {
         let root = tempfile::tempdir().unwrap();
         let (pack, key) = generated_fixture("1.4.0");
@@ -8805,7 +12436,7 @@ pub(crate) mod generated_sharing_tests {
             catalog
                 .install_generated(&key, &pack, &input_slots())
                 .unwrap();
-            catalog.connection.lock().unwrap().execute_batch("DROP TABLE catalog_production_inputs; DROP INDEX catalog_selectors_production_input; ALTER TABLE catalog_selectors DROP COLUMN production_input_digest; PRAGMA user_version=30;").unwrap();
+            catalog.connection.lock().unwrap().execute_batch(&format!("{}DROP TABLE catalog_production_inputs; DROP INDEX catalog_selectors_production_input; ALTER TABLE catalog_selectors DROP COLUMN production_input_digest; PRAGMA user_version=30;", crate::analyzer::semantic_model::catalog::undo_catalog_content_identity_sql())).unwrap();
         }
         let catalog = SemanticPackCatalog::open(
             root.path(),
@@ -9126,6 +12757,283 @@ pub(crate) mod generated_sharing_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14481: acquired-release-generated aliases obey selected pack ownership without a startup source, and shared generated cache preserves release provenance"
+    )]
+    fn issue_14481_acquired_generated_alias_ownership_and_shared_release_provenance() {
+        use crate::analyzer::semantic_model::{
+            ACQUIRED_RELEASE_GENERATED_SOURCE_PREFIX, PRE_SHIPPED_SOURCE_KIND,
+            PackExtractionAccounting, SelectedReleasePackEntry, SemanticModelReleaseSelection,
+            SemanticPackSelectorQuery,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let accounting = PackExtractionAccounting {
+            reject_count: 0,
+            suppressed_reject_count: 0,
+            error_reject_count: 0,
+            gaps: Vec::new(),
+            source_entries: Vec::new(),
+        };
+
+        // 1. Acquired-release-generated pack with NO startup pre_shipped source:
+        //    - When active release selects a different manifest for the same pack_id,
+        //      BOTH generated_production_for_release and candidates_bounded_for_release
+        //      must exclude the acquired generated alias!
+        //    - When active release does NOT own pack_id (Selected([])), explicit
+        //      dependency lookups admit it while broad scans exclude it!
+        //    - A genuinely local install_generated production (zero pre_shipped rows)
+        //      remains admitted even when active release owns its pack_id!
+        {
+            let catalog = SemanticPackCatalog::open(
+                &root.path().join("acquired-gen"),
+                CatalogOpenMode::ReadWrite,
+                CatalogOptions::default(),
+            )
+            .unwrap();
+            let (acquired_pack, acquired_key) = generated_fixture("1.0.0");
+            let (local_pack, local_key) = generated_fixture("2.0.0");
+
+            let acquired_source = DurablePackSource {
+                kind: DurablePackSourceKind::PreShipped,
+                source_id: format!(
+                    "{ACQUIRED_RELEASE_GENERATED_SOURCE_PREFIX}{}@{}:{}",
+                    acquired_pack.manifest.pack_id,
+                    acquired_pack.manifest.version,
+                    acquired_key.production_digest()
+                ),
+            };
+            catalog
+                .install_release_generated(
+                    &acquired_key,
+                    &acquired_pack,
+                    &acquired_source,
+                    &accounting,
+                    &input_slots(),
+                )
+                .unwrap();
+            catalog
+                .install_generated(&local_key, &local_pack, &input_slots())
+                .unwrap();
+
+            let sel_owns_pack_id =
+                SemanticModelReleaseSelection::selected(vec![SelectedReleasePackEntry {
+                    pack_id: acquired_pack.manifest.pack_id.clone(),
+                    pack_version: acquired_pack.manifest.version.clone(),
+                    manifest_digest: "f".repeat(64),
+                    source_kind: PRE_SHIPPED_SOURCE_KIND.to_owned(),
+                    source_id: "release-generated:different".to_owned(),
+                    generated_production_digest: Some("e".repeat(64)),
+                }]);
+            let sel_empty = SemanticModelReleaseSelection::empty_selected();
+
+            assert!(
+                catalog
+                    .generated_production_for_release(&acquired_key, &sel_owns_pack_id)
+                    .unwrap()
+                    .is_none(),
+                "acquired-release-generated production must be excluded when active release owns its pack_id"
+            );
+            assert!(
+                catalog
+                    .generated_production_for_release(&acquired_key, &sel_empty)
+                    .unwrap()
+                    .is_some(),
+                "acquired-release-generated production must stay admitted when active release does not own its pack_id"
+            );
+            assert!(
+                catalog
+                    .generated_production_for_release(&local_key, &sel_owns_pack_id)
+                    .unwrap()
+                    .is_some(),
+                "genuinely local generated production (no pre_shipped sources) must stay admitted"
+            );
+
+            let explicit_query = SemanticPackSelectorQuery {
+                bifrost_version: semver::Version::new(1, 0, 0),
+                language: "java".to_owned(),
+                ecosystem: "maven".to_owned(),
+                package: Some(crate::analyzer::semantic_model::CatalogCoordinate {
+                    name: "cache:fixture".to_owned(),
+                    version: None,
+                }),
+                module: None,
+                toolchain: None,
+                target: None,
+                configuration: None,
+                artifact_sha256: None,
+                production_input_digest: Some(acquired_key.input_digest().to_owned()),
+                verified_raw_artifacts: Vec::new(),
+            };
+            let owned_candidates = catalog
+                .candidates_bounded_for_release(&explicit_query, 32, &sel_owns_pack_id)
+                .unwrap();
+            assert!(
+                owned_candidates
+                    .iter()
+                    .all(|candidate| candidate.manifest_digest
+                        != acquired_pack.manifest.content_sha256),
+                "selector SQL must exclude acquired-release-generated alias when active release owns pack_id: {owned_candidates:?}"
+            );
+            let empty_candidates = catalog
+                .candidates_bounded_for_release(&explicit_query, 32, &sel_empty)
+                .unwrap();
+            assert!(
+                empty_candidates
+                    .iter()
+                    .any(|candidate| candidate.manifest_digest
+                        == acquired_pack.manifest.content_sha256),
+                "selector SQL must admit acquired-release-generated pack when active release does not own pack_id"
+            );
+
+            let broad_query = SemanticPackSelectorQuery {
+                package: None,
+                production_input_digest: None,
+                ..explicit_query
+            };
+            let broad_candidates = catalog
+                .candidates_bounded_for_release(&broad_query, 32, &sel_empty)
+                .unwrap();
+            assert!(
+                broad_candidates
+                    .iter()
+                    .all(|candidate| candidate.manifest_digest
+                        != acquired_pack.manifest.content_sha256),
+                "broad scan must exclude acquired-release-generated alias: {broad_candidates:?}"
+            );
+        }
+
+        // 2. Shared generated cache preserves release provenance:
+        //    A release-generated production published from workspace 1 to the
+        //    shared host cache must NOT be importable by workspace 2 under
+        //    Selected([]), and when workspace 3 selects it and imports it,
+        //    workspace 3 also retains the pre_shipped provenance row.
+        {
+            let shared_root = root.path().join("shared-host");
+            let mut ws1 = SemanticPackCatalog::open(
+                &root.path().join("ws1"),
+                CatalogOpenMode::ReadWrite,
+                CatalogOptions::default(),
+            )
+            .unwrap();
+            ws1.shared_generated_root = Some(shared_root.clone());
+
+            let (rel_pack, rel_key) = generated_fixture("3.0.0");
+            let rel_source = DurablePackSource {
+                kind: DurablePackSourceKind::PreShipped,
+                source_id: format!(
+                    "release-generated:{}@{}:{}",
+                    rel_pack.manifest.pack_id,
+                    rel_pack.manifest.version,
+                    rel_key.production_digest()
+                ),
+            };
+            ws1.install_release_generated(
+                &rel_key,
+                &rel_pack,
+                &rel_source,
+                &accounting,
+                &input_slots(),
+            )
+            .unwrap();
+
+            let mut ws2 = SemanticPackCatalog::open(
+                &root.path().join("ws2"),
+                CatalogOpenMode::ReadWrite,
+                CatalogOptions::default(),
+            )
+            .unwrap();
+            ws2.shared_generated_root = Some(shared_root.clone());
+            assert!(
+                ws2.generated_production_for_release(
+                    &rel_key,
+                    &SemanticModelReleaseSelection::empty_selected(),
+                )
+                .unwrap()
+                .is_none(),
+                "omitted release-generated production must not leak from shared generated cache"
+            );
+
+            let mut ws3 = SemanticPackCatalog::open(
+                &root.path().join("ws3"),
+                CatalogOpenMode::ReadWrite,
+                CatalogOptions::default(),
+            )
+            .unwrap();
+            ws3.shared_generated_root = Some(shared_root);
+            let sel_matching =
+                SemanticModelReleaseSelection::selected(vec![SelectedReleasePackEntry {
+                    pack_id: rel_pack.manifest.pack_id.clone(),
+                    pack_version: rel_pack.manifest.version.clone(),
+                    manifest_digest: rel_pack.manifest.content_sha256.clone(),
+                    source_kind: PRE_SHIPPED_SOURCE_KIND.to_owned(),
+                    source_id: rel_source.source_id.clone(),
+                    generated_production_digest: Some(rel_key.production_digest().to_owned()),
+                }]);
+            assert!(
+                ws3.generated_production_for_release(&rel_key, &sel_matching)
+                    .unwrap()
+                    .is_some(),
+                "matching active release selection should import from shared generated cache"
+            );
+            assert!(
+                ws3.generated_production_for_release(
+                    &rel_key,
+                    &SemanticModelReleaseSelection::empty_selected(),
+                )
+                .unwrap()
+                .is_none(),
+                "imported release-generated production must keep its pre_shipped provenance in workspace catalog"
+            );
+
+            // 3. Local regeneration producing byte-identical output on top of
+            //    an omitted startup release-generated row must record local
+            //    provenance so the production becomes admitted under Selected([])
+            //    without emitting duplicate selector candidates!
+            ws3.install_generated(&rel_key, &rel_pack, &input_slots())
+                .unwrap();
+            assert!(
+                ws3.generated_production_for_release(
+                    &rel_key,
+                    &SemanticModelReleaseSelection::empty_selected(),
+                )
+                .unwrap()
+                .is_some(),
+                "local install_generated colliding with omitted release-generated bytes must stay admitted"
+            );
+            let local_overlap_query = SemanticPackSelectorQuery {
+                bifrost_version: semver::Version::new(1, 0, 0),
+                language: "java".to_owned(),
+                ecosystem: "maven".to_owned(),
+                package: Some(crate::analyzer::semantic_model::CatalogCoordinate {
+                    name: "cache:fixture".to_owned(),
+                    version: None,
+                }),
+                module: None,
+                toolchain: None,
+                target: None,
+                configuration: None,
+                artifact_sha256: None,
+                production_input_digest: Some(rel_key.input_digest().to_owned()),
+                verified_raw_artifacts: Vec::new(),
+            };
+            let local_candidates = ws3
+                .candidates_bounded_for_release(
+                    &local_overlap_query,
+                    32,
+                    &SemanticModelReleaseSelection::empty_selected(),
+                )
+                .unwrap();
+            assert_eq!(
+                local_candidates.len(),
+                1,
+                "local-production marker must admit the canonical generated candidate once without duplicates: {local_candidates:?}"
+            );
+            assert_eq!(local_candidates[0].source_id, rel_key.source_id());
+        }
+    }
+
+    #[test]
     fn certificate_lookup_uses_its_primary_key_with_and_without_statistics() {
         for state in brokk_bifrost_core::cache_gc::PlannerStatisticsState::BOTH {
             let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
@@ -9213,6 +13121,576 @@ pub(crate) mod generated_sharing_tests {
                 "{state}: {details:?}"
             );
         }
+    }
+
+    /// Hold the catalog's write lock from another connection, as a concurrent
+    /// writer process does, until the returned sender is signalled.
+    fn hold_catalog_write_lock(
+        root: &Path,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let database = root.join("catalog.db");
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let writer = std::thread::spawn(move || {
+            let writer = Connection::open(database).unwrap();
+            writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            writer.execute_batch("ROLLBACK").unwrap();
+        });
+        held_rx.recv().unwrap();
+        (release_tx, writer)
+    }
+
+    fn installed_generated_candidate(root: &Path) -> (SemanticPackCatalog, CatalogCandidate) {
+        let catalog =
+            SemanticPackCatalog::open(root, CatalogOpenMode::ReadWrite, CatalogOptions::default())
+                .unwrap();
+        let (pack, key) = generated_fixture("2.4.0");
+        catalog
+            .install_generated(&key, &pack, &input_slots())
+            .unwrap();
+        (catalog, generated_candidate(&pack, &key, 0))
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15051: a catalog load failed after a fixed 5 s lock wait while its request still had time"
+    )]
+    fn load_waits_for_a_concurrent_writer_within_the_request_deadline() {
+        let root = tempfile::tempdir().unwrap();
+        let (catalog, candidate) = installed_generated_candidate(root.path());
+        let (release, writer) = hold_catalog_write_lock(root.path());
+        let analyzer = crate::analyzer::MultiAnalyzer::default();
+        let request = CancellationToken::new().with_timeout(Duration::from_secs(120));
+        let _scope = crate::analyzer::AnalyzerQueryScope::with_cancellation(&analyzer, &request);
+        // The writer commits after the fixed wait that used to fail the load,
+        // timed from just before the load starts.
+        let started = Instant::now();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(6));
+            release.send(()).unwrap();
+        });
+        let loaded = catalog.load(&candidate);
+        let waited = started.elapsed();
+        releaser.join().unwrap();
+        writer.join().unwrap();
+        assert!(loaded.is_ok(), "{loaded:?}");
+        assert!(waited >= Duration::from_secs(5), "{waited:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15100: a decoded catalog load failed to acquire its lease after 5 s despite time left in the request"
+    )]
+    fn decoded_load_retries_lease_within_the_request_deadline() {
+        let root = tempfile::tempdir().unwrap();
+        let (catalog, candidate) = installed_generated_candidate(root.path());
+        let (release, writer) = hold_catalog_write_lock(root.path());
+        let analyzer = crate::analyzer::MultiAnalyzer::default();
+
+        let short_request = CancellationToken::new().with_timeout(Duration::from_millis(300));
+        let cancelled = {
+            let _scope =
+                crate::analyzer::AnalyzerQueryScope::with_cancellation(&analyzer, &short_request);
+            catalog.load_decoded_for_test(&candidate)
+        };
+
+        let request = CancellationToken::new().with_timeout(Duration::from_secs(120));
+        let _scope = crate::analyzer::AnalyzerQueryScope::with_cancellation(&analyzer, &request);
+        let started = Instant::now();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(6));
+            release.send(()).unwrap();
+        });
+        let loaded = catalog.load_decoded_for_test(&candidate);
+        let waited = started.elapsed();
+        releaser.join().unwrap();
+        writer.join().unwrap();
+
+        assert!(
+            matches!(&cancelled, Err(CatalogMiss::RetryableLoad { source })
+                if matches!(source.as_ref(), CatalogError::Cancelled)),
+            "{cancelled:?}"
+        );
+        assert!(loaded.is_ok(), "{loaded:?}");
+        assert!(waited >= BUSY_WAIT_PER_ATTEMPT, "{waited:?}");
+        let connection = catalog.connection.lock().unwrap();
+        let remaining_leases: u64 = connection
+            .query_row("SELECT COUNT(*) FROM catalog_leases", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining_leases, 0);
+    }
+
+    #[test]
+    fn a_load_whose_request_ends_while_waiting_is_cancelled_not_loaded() {
+        let root = tempfile::tempdir().unwrap();
+        let (catalog, candidate) = installed_generated_candidate(root.path());
+        let (release, writer) = hold_catalog_write_lock(root.path());
+        let analyzer = crate::analyzer::MultiAnalyzer::default();
+        let request = CancellationToken::new().with_timeout(Duration::from_millis(300));
+        let started = Instant::now();
+        let loaded = {
+            let _scope =
+                crate::analyzer::AnalyzerQueryScope::with_cancellation(&analyzer, &request);
+            catalog.load(&candidate)
+        };
+        let waited = started.elapsed();
+        release.send(()).unwrap();
+        writer.join().unwrap();
+        // The usage stamp is mandatory (#14705): a load that cannot stamp is
+        // never reported as loaded, and the request's end is typed.
+        let Err(CatalogMiss::RetryableLoad { source }) = &loaded else {
+            panic!("a load cut off by its request is a typed miss: {loaded:?}");
+        };
+        assert!(
+            matches!(source.as_ref(), CatalogError::Cancelled),
+            "{source:?}"
+        );
+        assert!(waited < Duration::from_secs(5), "{waited:?}");
+    }
+
+    #[test]
+    fn a_request_waiting_for_a_writer_does_not_hold_the_catalog_from_another() {
+        let root = tempfile::tempdir().unwrap();
+        let (catalog, candidate) = installed_generated_candidate(root.path());
+        let (release, writer) = hold_catalog_write_lock(root.path());
+        // Release the writer when the short request is done, or after a safety
+        // timeout, so a regression fails instead of hanging.
+        let (done, done_rx) = std::sync::mpsc::channel::<()>();
+        let releaser = std::thread::spawn(move || {
+            let _released_by = done_rx.recv_timeout(Duration::from_secs(30));
+            release.send(()).unwrap();
+        });
+        let (short, waited) = std::thread::scope(|scope| {
+            let long = scope.spawn(|| {
+                let analyzer = crate::analyzer::MultiAnalyzer::default();
+                let request = CancellationToken::new().with_timeout(Duration::from_secs(120));
+                let _scope =
+                    crate::analyzer::AnalyzerQueryScope::with_cancellation(&analyzer, &request);
+                catalog.load(&candidate)
+            });
+            // Let the long request reach its lock wait first.
+            std::thread::sleep(Duration::from_millis(300));
+            let analyzer = crate::analyzer::MultiAnalyzer::default();
+            let request = CancellationToken::new().with_timeout(Duration::from_millis(300));
+            let started = Instant::now();
+            let short = {
+                let _scope =
+                    crate::analyzer::AnalyzerQueryScope::with_cancellation(&analyzer, &request);
+                catalog.load(&candidate)
+            };
+            let waited = started.elapsed();
+            done.send(()).unwrap();
+            let long = long.join().unwrap();
+            assert!(
+                long.is_ok(),
+                "the long request loads once the writer is done: {long:?}"
+            );
+            (short, waited)
+        });
+        releaser.join().unwrap();
+        writer.join().unwrap();
+        let Err(CatalogMiss::RetryableLoad { source }) = &short else {
+            panic!("the short request ends typed: {short:?}");
+        };
+        assert!(
+            matches!(source.as_ref(), CatalogError::Cancelled),
+            "{source:?}"
+        );
+        // It queues behind at most a few single waits of the long request,
+        // never behind that request's whole deadline.
+        assert!(waited < Duration::from_secs(20), "{waited:?}");
+    }
+
+    #[test]
+    fn a_load_stamp_keeps_an_old_pack_from_garbage_collection() {
+        for loaded in [true, false] {
+            let root = tempfile::tempdir().unwrap();
+            let (catalog, candidate) = installed_generated_candidate(root.path());
+            let old = crate::cache_db::now_unix_seconds() - 30 * 24 * 60 * 60;
+            catalog
+                .connection
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE catalog_packs SET installed_at = ?1, last_used_at = ?1",
+                    [old],
+                )
+                .unwrap();
+            if loaded {
+                catalog.load(&candidate).unwrap();
+            }
+            catalog
+                .garbage_collect(&CatalogGcOptions::default())
+                .unwrap();
+            let present: bool = catalog
+                .connection
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM catalog_packs WHERE manifest_digest = ?1)",
+                    [&candidate.manifest_digest],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(present, loaded, "loaded={loaded}");
+        }
+    }
+
+    /// Activate `cache.fixture` for one evidence row that carries
+    /// `input_digest`, the way dependency preparation hands its row over.
+    fn activate_generated_row(
+        catalog: &SemanticPackCatalog,
+        input_digest: &str,
+    ) -> crate::analyzer::semantic_model::runtime::SemanticModelResolutionOutcome {
+        activate_generated_row_with_slots(catalog, input_digest, input_slots())
+    }
+
+    fn activate_generated_row_with_slots(
+        catalog: &SemanticPackCatalog,
+        input_digest: &str,
+        verified_raw_artifacts: Vec<
+            brokk_bifrost_semantic::analyzer::semantic_model::runtime::VerifiedRawArtifact,
+        >,
+    ) -> crate::analyzer::semantic_model::runtime::SemanticModelResolutionOutcome {
+        use brokk_bifrost_semantic::analyzer::semantic_model::runtime::{
+            SemanticModelActivationEvidence, SemanticModelActivationRequest,
+            SemanticModelRuntimeLimits,
+        };
+        let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
+            host_activation: crate::analyzer::semantic_model::HostActivationContext::library_none(),
+            bifrost_version: semver::Version::new(0, 15, 1),
+            approximate_standard_libraries: Vec::new(),
+            evidence: vec![SemanticModelActivationEvidence {
+                language: "java".into(),
+                ecosystem: "maven".into(),
+                package: Some(CatalogCoordinate {
+                    name: "cache:fixture".into(),
+                    version: None,
+                }),
+                module: None,
+                toolchain: None,
+                target: None,
+                configuration: None,
+                verified_raw_artifacts,
+                production_input_digest: Some(input_digest.to_owned()),
+            }],
+            controls: Vec::new(),
+            limits: SemanticModelRuntimeLimits::default(),
+        };
+        crate::analyzer::semantic_model::runtime::resolve_active_semantic_models(
+            catalog,
+            &request,
+            &CancellationToken::default(),
+        )
+    }
+
+    fn last_used_at(catalog: &SemanticPackCatalog, manifest_digest: &str) -> Option<i64> {
+        catalog
+            .connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT last_used_at FROM catalog_packs WHERE manifest_digest = ?1",
+                [manifest_digest],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn release_generated_source(key: &GeneratedProductionKey) -> DurablePackSource {
+        DurablePackSource {
+            kind: DurablePackSourceKind::PreShipped,
+            source_id: format!(
+                "release-generated:bifrost.jdk@21.0.8:{}",
+                key.production_digest()
+            ),
+        }
+    }
+
+    fn empty_extraction() -> PackExtractionAccounting {
+        PackExtractionAccounting {
+            reject_count: 0,
+            suppressed_reject_count: 0,
+            error_reject_count: 0,
+            gaps: Vec::new(),
+            source_entries: Vec::new(),
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14780: activation loaded and marked used every generated production of a pack id, including a bake-time production built for other inputs"
+    )]
+    fn activation_reads_only_the_generated_production_of_the_current_inputs() {
+        // The hosted shape: the bake installs a partial release-generated
+        // production (pre-shipped and generated sources on one manifest) and a
+        // launch generates a complete production for its own inputs. Both are
+        // one pack id at one version.
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let (baked, baked_key) =
+            generated_fixture_with("2.1.0", "bake-src-zip", "1.0.0", "partial", None);
+        let (launched, launched_key) =
+            generated_fixture_with("2.1.0", "launch-jmods", "1.0.0", "complete", None);
+        assert_eq!(baked.manifest.pack_id, launched.manifest.pack_id);
+        assert_eq!(baked.manifest.version, launched.manifest.version);
+        assert_ne!(
+            baked.manifest.content_sha256,
+            launched.manifest.content_sha256
+        );
+        catalog
+            .install_release_generated(
+                &baked_key,
+                &baked,
+                &release_generated_source(&baked_key),
+                &empty_extraction(),
+                &input_slots(),
+            )
+            .unwrap();
+        catalog
+            .install_generated(&launched_key, &launched, &input_slots())
+            .unwrap();
+
+        for (selected, selected_key, other) in [
+            (&launched, &launched_key, &baked),
+            (&baked, &baked_key, &launched),
+        ] {
+            let before = last_used_at(&catalog, &other.manifest.content_sha256);
+            let outcome = activate_generated_row(&catalog, selected_key.input_digest());
+            let crate::analyzer::semantic_model::runtime::SemanticModelResolutionOutcome::Ready(
+                resolved,
+            ) = outcome
+            else {
+                panic!("one exact production activates: {outcome:?}");
+            };
+            let active = resolved
+                .shards
+                .iter()
+                .map(|shard| shard.manifest.content_sha256.as_str())
+                .collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(
+                active,
+                std::collections::BTreeSet::from([selected.manifest.content_sha256.as_str()]),
+                "{:#?}",
+                resolved.report
+            );
+            assert!(
+                resolved
+                    .report
+                    .explanations
+                    .iter()
+                    .all(|explanation| explanation.manifest_digest
+                        != other.manifest.content_sha256),
+                "the other production is never evaluated: {:#?}",
+                resolved.report.explanations
+            );
+            assert!(last_used_at(&catalog, &selected.manifest.content_sha256).is_some());
+            assert_eq!(
+                last_used_at(&catalog, &other.manifest.content_sha256),
+                before,
+                "loading for activation marks only the selected production as used"
+            );
+        }
+
+        // Inputs no installed production was built for (another JDK) select
+        // neither production and report the missing exact production.
+        let other_jdk = brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(
+            &brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(b"other-jdk"),
+        );
+        assert_missing_exact_production(activate_generated_row(&catalog, &other_jdk), &other_jdk);
+        // A row that names the launched production but carries other verified
+        // raw inputs is not served by it either.
+        assert_missing_exact_production(
+            activate_generated_row_with_slots(&catalog, launched_key.input_digest(), Vec::new()),
+            launched_key.input_digest(),
+        );
+    }
+
+    fn assert_missing_exact_production(
+        outcome: crate::analyzer::semantic_model::runtime::SemanticModelResolutionOutcome,
+        input_digest: &str,
+    ) {
+        let crate::analyzer::semantic_model::runtime::SemanticModelResolutionOutcome::Incomplete {
+            usable,
+            report,
+        } = outcome
+        else {
+            panic!("a missing exact production leaves activation incomplete: {outcome:?}");
+        };
+        assert!(
+            usable
+                .iter()
+                .flat_map(|resolved| &resolved.shards)
+                .all(|shard| shard.manifest.pack_id != "cache.fixture"),
+            "{usable:#?}"
+        );
+        assert!(
+            report.explanations.iter().any(|explanation| explanation
+                .reason
+                .contains(&format!("matches production input digest {input_digest}"))),
+            "{report:#?}"
+        );
+    }
+
+    #[test]
+    fn obsolete_cache_release_generated_production_never_activates_through_its_pre_shipped_source()
+    {
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let (pack, key) = generated_fixture_with("2.1.0", "bake-src-zip", "1.0.0", "partial", None);
+        catalog
+            .install_release_generated(
+                &key,
+                &pack,
+                &release_generated_source(&key),
+                &empty_extraction(),
+                &input_slots(),
+            )
+            .unwrap();
+        // A bake made under an earlier generated-cache version: the producer,
+        // schema and inputs, and so the pinned input digest, are unchanged.
+        catalog
+            .connection
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE catalog_generated_productions
+                 SET generated_cache_version = generated_cache_version - 1
+                 WHERE manifest_digest = ?1",
+                [&pack.manifest.content_sha256],
+            )
+            .unwrap();
+        assert_missing_exact_production(
+            activate_generated_row(&catalog, key.input_digest()),
+            key.input_digest(),
+        );
+    }
+
+    #[test]
+    fn corrupt_catalog_with_two_productions_for_one_row_refuses_both() {
+        // Two producer versions record the same input digest: a state no
+        // current producer can create, because the input digest folds the
+        // adapter version and schema. Activation must neither merge nor pick.
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let (first, first_key) =
+            generated_fixture_with("2.1.0", "same-input", "1.0.0", "complete", None);
+        let (second, second_key) =
+            generated_fixture_with("2.1.0", "same-input", "1.0.1", "complete", None);
+        assert_eq!(first_key.input_digest(), second_key.input_digest());
+        assert_ne!(
+            first.manifest.content_sha256,
+            second.manifest.content_sha256
+        );
+        catalog
+            .install_generated(&first_key, &first, &input_slots())
+            .unwrap();
+        catalog
+            .install_generated(&second_key, &second, &input_slots())
+            .unwrap();
+        let outcome = activate_generated_row(&catalog, first_key.input_digest());
+        let crate::analyzer::semantic_model::runtime::SemanticModelResolutionOutcome::Incomplete {
+            usable,
+            report,
+        } = outcome
+        else {
+            panic!("a duplicate generation identity fails closed: {outcome:?}");
+        };
+        assert!(
+            usable
+                .iter()
+                .flat_map(|resolved| &resolved.shards)
+                .all(|shard| shard.manifest.pack_id != "cache.fixture"),
+            "{usable:#?}"
+        );
+        let conflicts = report
+            .explanations
+            .iter()
+            .filter(|explanation| {
+                explanation.status
+                    == brokk_bifrost_semantic::analyzer::semantic_model::runtime::SemanticModelActivationStatus::Conflict
+            })
+            .map(|explanation| explanation.manifest_digest.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            conflicts,
+            std::collections::BTreeSet::from([
+                first.manifest.content_sha256.as_str(),
+                second.manifest.content_sha256.as_str(),
+            ]),
+            "{report:#?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14780: a coordinate-only dependency row selected a release-generated production as an installed pack through its pre-shipped source"
+    )]
+    fn coordinate_query_never_selects_a_release_generated_production() {
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let (pack, key) =
+            generated_fixture_with("2.1.0", "bake-src-zip", "1.0.0", "partial", Some("=2.0.0"));
+        catalog
+            .install_release_generated(
+                &key,
+                &pack,
+                &release_generated_source(&key),
+                &empty_extraction(),
+                &input_slots(),
+            )
+            .unwrap();
+        // The query installed-pack preparation issues for a declared row: an
+        // exact coordinate and no production identity.
+        let mut query = SemanticPackSelectorQuery {
+            verified_raw_artifacts: Vec::new(),
+            production_input_digest: None,
+            language: "java".into(),
+            ecosystem: "maven".into(),
+            package: Some(CatalogCoordinate {
+                name: "cache:fixture".into(),
+                version: Some(semver::Version::new(2, 0, 0)),
+            }),
+            module: None,
+            toolchain: None,
+            target: None,
+            configuration: None,
+            artifact_sha256: None,
+            bifrost_version: semver::Version::new(0, 15, 1),
+        };
+        assert_eq!(catalog.dependency_candidates(&query).unwrap(), Vec::new());
+        // The same coordinate carrying the production's identity reaches it.
+        query.production_input_digest = Some(key.input_digest().to_owned());
+        query.verified_raw_artifacts = input_slots();
+        let reached = catalog.dependency_candidates(&query).unwrap();
+        assert!(!reached.is_empty());
+        assert!(
+            reached
+                .iter()
+                .all(|candidate| candidate.manifest_digest() == pack.manifest.content_sha256)
+        );
+    }
+
+    #[test]
+    fn single_matching_generated_production_activates() {
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let (pack, key) = generated_fixture("2.1.0");
+        catalog
+            .install_generated(&key, &pack, &input_slots())
+            .unwrap();
+        let outcome = activate_generated_row(&catalog, key.input_digest());
+        let crate::analyzer::semantic_model::runtime::SemanticModelResolutionOutcome::Ready(
+            resolved,
+        ) = outcome
+        else {
+            panic!("the exact production activates: {outcome:?}");
+        };
+        assert_eq!(resolved.shards.len(), pack.shards.len());
+        assert!(
+            resolved
+                .shards
+                .iter()
+                .all(|shard| shard.manifest.content_sha256 == pack.manifest.content_sha256)
+        );
     }
 }
 
@@ -9518,14 +13996,10 @@ origin: brokk_bifrost_analysis::analyzer::semantic_model::model::SemanticPackOri
                     SemanticPackCatalog::open(&root, mode, CatalogOptions::default()).unwrap();
                 pinned(&catalog, &candidate, false);
                 let miss = catalog.load_metadata_only_for_test(&candidate).unwrap_err();
-                let CatalogMiss::Quarantined { reason } = miss else {
+                let CatalogMiss::Quarantined { reason, .. } = miss else {
                     panic!("{miss:?}")
                 };
-                let expected = if truncate {
-                    "size mismatch"
-                } else {
-                    "digest mismatch"
-                };
+                let expected = "digest mismatch";
                 assert!(reason.contains(expected), "{reason}");
             }
         }

@@ -19,6 +19,7 @@ const RUBY = "brokk-bifrost-ruby";
 const RUST = "brokk-bifrost-rust";
 const SEMANTIC = "brokk-bifrost-semantic";
 const JVM_ANALYSIS = "brokk-bifrost-jvm-analysis";
+const STORE_API = "brokk-bifrost-store-api";
 const STORE = "brokk-bifrost-store";
 const ANALYSIS = "brokk-bifrost-analysis";
 const RUST_ANALYSIS = "brokk-bifrost-rust-analysis";
@@ -38,8 +39,10 @@ const MCP = "brokk-bifrost-mcp";
 const SEMANTIC_PACKS = "brokk-bifrost-semantic-packs";
 const TEST_MACROS = "brokk-bifrost-test-macros";
 const WORKSPACE_HACK = "workspace-hack";
+const PYTHON_EXT = "brokk-bifrost-python-ext";
 
 const EXPECTED_MEMBERS = new Set([
+  PYTHON_EXT,
   FACADE,
   CORE,
   CPP,
@@ -52,6 +55,7 @@ const EXPECTED_MEMBERS = new Set([
   RUBY,
   RUST,
   SEMANTIC,
+  STORE_API,
   STORE,
   ANALYSIS,
   JVM_ANALYSIS,
@@ -81,10 +85,13 @@ const EXPECTED_MEMBERS = new Set([
 // composes analysis, flow and RQL. JVM and JS/TS each share a knowledge crate
 // because their languages share a source realm and analyzer configuration.
 const ALLOWED_WORKSPACE_DEPENDENCIES = new Map([
+  [PYTHON_EXT, new Set([FACADE])],
   [JVM_ANALYSIS, new Set([CORE, SEMANTIC, ANALYSIS, JVM])],
+  [STORE_API, new Set([CORE, SEMANTIC])],
   [STORE, new Set([
     CORE,
     SEMANTIC,
+    STORE_API,
     "brokk-bifrost-cpp",
     "brokk-bifrost-csharp",
     "brokk-bifrost-go",
@@ -106,7 +113,7 @@ const ALLOWED_WORKSPACE_DEPENDENCIES = new Map([
   [RUBY, new Set([CORE])],
   [RUST, new Set([CORE])],
   [SEMANTIC, new Set([CORE, CPP, CSHARP, GO, JS_TS, JVM, PHP, PYTHON, RUBY, RUST])],
-  [ANALYSIS, new Set([CORE, SEMANTIC, STORE, CPP, CSHARP, GO, JS_TS, JVM, PHP, PYTHON, RUBY, RUST])],
+  [ANALYSIS, new Set([CORE, SEMANTIC, STORE_API, STORE, CPP, CSHARP, GO, JS_TS, JVM, PHP, PYTHON, RUBY, RUST])],
   [GO_ANALYSIS, new Set([CORE, SEMANTIC, ANALYSIS, GO])],
   [CPP_ANALYSIS, new Set([CORE, ANALYSIS, CPP])],
   [CSHARP_ANALYSIS, new Set([CORE, ANALYSIS, CSHARP, SEMANTIC])],
@@ -120,13 +127,21 @@ const ALLOWED_WORKSPACE_DEPENDENCIES = new Map([
   // grammar hooks. C# XML documentation rules reuse the documentation and
   // syntax hooks; JS/TS property rules reuse the syntax and TypeScript object
   // helpers; these language crates remain below analysis and depend on core.
-  [RQL, new Set([RUST_ANALYSIS, GO_ANALYSIS, TOOLS, CORE, ANALYSIS, CPP_ANALYSIS, CSHARP_ANALYSIS, PHP_ANALYSIS, PYTHON_ANALYSIS, RUBY_ANALYSIS, JS_TS_ANALYSIS, FLOW, CPP, CSHARP, PYTHON, JVM, JS_TS, JVM_ANALYSIS])],
+  // Ecosystem version grammars and constants (npm, NuGet, Go, RubyGems,
+  // Composer, Maven, Cargo) come from the Go, PHP, Ruby, Rust, JVM, C# and JS/TS
+  // knowledge crates. Query execution depends on no JVM, Python, JS/TS, PHP or
+  // Ruby analysis implementation; those analyzers are development dependencies and
+  // reach RQL through shared language-support hooks. Shared query site
+  // vocabulary comes from analysis.
+  [RQL, new Set([RUST_ANALYSIS, CORE, ANALYSIS, FLOW, CPP, CSHARP, GO, PHP, PYTHON, RUBY, RUST, JVM, JS_TS])],
   // Policy findings carry core's shared typed omission count through their
   // report boundary, so policy reads the value directly instead of through a
-  // re-export. Core remains below policy, so the edge stays one-way.
-  [POLICY, new Set([CORE, RUST_ANALYSIS, TOOLS, ANALYSIS, FLOW, RQL])],
+  // re-export. Git revision inputs come from analysis.
+  [POLICY, new Set([CORE, ANALYSIS, FLOW, RQL])],
   [SEMANTIC_PACKS, new Set([RUST_ANALYSIS, GO_ANALYSIS, ANALYSIS, CSHARP_ANALYSIS, PHP_ANALYSIS, PYTHON_ANALYSIS, RUBY_ANALYSIS, JS_TS_ANALYSIS, FLOW, JVM_ANALYSIS])],
-  [RUNTIME, new Set([ANALYSIS, FLOW, POLICY, RQL])],
+  // Runtime links the complete language-support tables from tools so standalone
+  // extension consumers do not fail to link without depending on tools.
+  [RUNTIME, new Set([ANALYSIS, FLOW, POLICY, RQL, TOOLS])],
   // The MCP service owns the warm process's core retention budget and passes
   // it to every workspace build.
   [MCP, new Set([CORE, TOOLS, ANALYSIS, FLOW, POLICY, RUNTIME, RQL])],
@@ -141,8 +156,10 @@ const ALLOWED_DEVELOPMENT_DEPENDENCIES = new Map([
   [FLOW, new Set([TOOLS])],
   [RUNTIME, new Set([TOOLS])],
   [SEMANTIC_PACKS, new Set([GO_ANALYSIS, TOOLS, JS_TS_ANALYSIS, JVM_ANALYSIS])],
-  [RQL, new Set([GO_ANALYSIS, RUBY_ANALYSIS, JS_TS_ANALYSIS, JVM_ANALYSIS])],
-  [POLICY, new Set([CPP_ANALYSIS, PYTHON_ANALYSIS, JS_TS_ANALYSIS, JVM_ANALYSIS])],
+  // RQL analyzer tests link the host language registry.
+  [RQL, new Set([CPP_ANALYSIS, CSHARP_ANALYSIS, GO_ANALYSIS, PHP_ANALYSIS, PYTHON_ANALYSIS, RUBY_ANALYSIS, JS_TS_ANALYSIS, JVM_ANALYSIS, TOOLS])],
+  // The native Rust read-invalidation regression exercises tool definitions.
+  [POLICY, new Set([RUST_ANALYSIS, CPP_ANALYSIS, PYTHON_ANALYSIS, JS_TS_ANALYSIS, JVM_ANALYSIS, TOOLS])],
   [FACADE, new Set([CORE, CSHARP, JS_TS, JVM, RUST, JS_TS_ANALYSIS, JVM_ANALYSIS])],
 ]);
 // Optional production edges for feature-gated binaries. Only tools defines the
@@ -154,8 +171,10 @@ const ALLOWED_OPTIONAL_DEPENDENCIES = new Map([
   [SEMANTIC_PACKS, new Set([TOOLS, POLICY, RQL])],
 ]);
 const REQUIRED_WORKSPACE_DEPENDENCIES = new Map([
+  [PYTHON_EXT, new Set([FACADE])],
   [JVM_ANALYSIS, new Set([CORE, ANALYSIS, JVM])],
-  [STORE, new Set()],
+  [STORE_API, new Set([CORE, SEMANTIC])],
+  [STORE, new Set([STORE_API])],
   [CORE, new Set()],
   [CPP, new Set([CORE])],
   [CSHARP, new Set([CORE])],
@@ -167,7 +186,7 @@ const REQUIRED_WORKSPACE_DEPENDENCIES = new Map([
   [RUBY, new Set([CORE])],
   [RUST, new Set([CORE])],
   [SEMANTIC, new Set([CORE, CPP, CSHARP, GO, JS_TS, JVM, PHP, PYTHON, RUBY, RUST])],
-  [ANALYSIS, new Set([CORE, SEMANTIC, STORE, CPP, CSHARP, GO, JS_TS, JVM, PHP, PYTHON, RUBY, RUST])],
+  [ANALYSIS, new Set([CORE, SEMANTIC, STORE_API, STORE, CPP, CSHARP, GO, JS_TS, JVM, PHP, PYTHON, RUBY, RUST])],
   [GO_ANALYSIS, new Set([CORE, SEMANTIC, ANALYSIS, GO])],
   [CPP_ANALYSIS, new Set([CORE, ANALYSIS, CPP])],
   [CSHARP_ANALYSIS, new Set([CORE, ANALYSIS, CSHARP])],
@@ -177,10 +196,12 @@ const REQUIRED_WORKSPACE_DEPENDENCIES = new Map([
   [JS_TS_ANALYSIS, new Set([CORE, SEMANTIC, ANALYSIS, JS_TS])],
   [TOOLS, new Set([RUST_ANALYSIS, GO_ANALYSIS, ANALYSIS, CPP_ANALYSIS, CSHARP_ANALYSIS, PHP_ANALYSIS, PYTHON_ANALYSIS, RUBY_ANALYSIS, JS_TS_ANALYSIS, JVM_ANALYSIS])],
   [FLOW, new Set([CORE, ANALYSIS])],
-  [RQL, new Set([RUST_ANALYSIS, GO_ANALYSIS, CORE, ANALYSIS, CPP_ANALYSIS, CSHARP_ANALYSIS, PHP_ANALYSIS, PYTHON_ANALYSIS, RUBY_ANALYSIS, JS_TS_ANALYSIS, FLOW, JVM_ANALYSIS])],
-  [POLICY, new Set([RUST_ANALYSIS, ANALYSIS, FLOW, RQL])],
+  [RQL, new Set([RUST_ANALYSIS, CORE, ANALYSIS, FLOW])],
+  [POLICY, new Set([ANALYSIS, FLOW, RQL])],
   [SEMANTIC_PACKS, new Set([RUST_ANALYSIS, GO_ANALYSIS, ANALYSIS, CSHARP_ANALYSIS, PHP_ANALYSIS, PYTHON_ANALYSIS, RUBY_ANALYSIS, JS_TS_ANALYSIS, FLOW, JVM_ANALYSIS])],
-  [RUNTIME, new Set([ANALYSIS, FLOW, POLICY, RQL])],
+  // Runtime links the complete language-support tables from tools so standalone
+  // extension consumers do not fail to link without depending on tools.
+  [RUNTIME, new Set([ANALYSIS, FLOW, POLICY, RQL, TOOLS])],
   [MCP, new Set([ANALYSIS, FLOW, POLICY, RUNTIME, RQL])],
   [FACADE, new Set()],
   [RUST_ANALYSIS, new Set([CORE, SEMANTIC, ANALYSIS, RUST])],
@@ -345,6 +366,9 @@ export function validateWorkspaceGraph(metadata) {
       }
       continue;
     }
+    if (pkg.name === PYTHON_EXT && (!Array.isArray(pkg.publish) || pkg.publish.length !== 0)) {
+      errors.push(`${PYTHON_EXT} must remain unpublished`);
+    }
     if (pkg.version !== facade.version) {
       errors.push(
         `${pkg.name} version ${pkg.version} does not match facade version ${facade.version}`,
@@ -387,6 +411,13 @@ export function validateWorkspaceGraph(metadata) {
         errors.push(
           `${pkg.name} dependency on ${TEST_MACROS} must be a path-only development dependency`,
         );
+        continue;
+      }
+      if (pkg.name === PYTHON_EXT && dependency.name === FACADE) {
+        if (dependency.kind != null || dependency.optional || dependency.source !== null ||
+            dependency.req !== "*" || dependency.uses_default_features || dependency.features.length > 0) {
+          errors.push(`${PYTHON_EXT} must depend on the featureless workspace facade by path`);
+        }
         continue;
       }
       const isAllowed = allowed.has(dependency.name) ||

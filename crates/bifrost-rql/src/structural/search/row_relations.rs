@@ -1,3 +1,4 @@
+use super::super::lexical_environment::EnvironmentFileResult;
 use super::results::CodeQueryBindingInitializerCall;
 use super::*;
 use crate::analyzer::structural::OccurrenceFileResult;
@@ -87,6 +88,8 @@ fn undecided_owner_relation(
     row: &super::super::reference_edges::ReferenceEdgeRow,
 ) -> CodeQueryDiagnostic {
     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::single_file(&row.site.file),
+        ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
@@ -155,7 +158,7 @@ pub(super) fn occurrence_expansions_for_file(
         *row_exhausted = true;
         return Vec::new();
     };
-    cache.report_completeness(file, &result, filter, diagnostics);
+    cache.report_local_completeness(file, &result, filter, diagnostics);
     occurrences::select_rows(&result, filter)
         .filter(|row| containing.is_none_or(|containing| containing.contains(row)))
         .map(|row| {
@@ -185,7 +188,7 @@ pub(super) fn occurrence_expansions_in_scope(
         *row_exhausted = true;
         return Vec::new();
     };
-    cache.report_completeness(&scope.file, &result, filter, diagnostics);
+    cache.report_local_completeness(&scope.file, &result, filter, diagnostics);
     occurrences::select_rows(&result, filter)
         .filter(|row| scope.result.innermost_scope(row.range.start_byte) == Some(scope.index))
         .map(|row| {
@@ -339,16 +342,33 @@ pub(super) fn binding_of_expansions(
     environment_cache: &mut EnvironmentTraversalCache,
     row: &OccurrenceRow,
     include_shadowed: bool,
+    attribute_file: bool,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> Vec<PipelineExpansion> {
     let result = environment_cache.environment_for(analyzer, &row.file);
-    environment_cache.report_completeness(
+    let report = if attribute_file {
+        EnvironmentTraversalCache::report_local_completeness
+    } else {
+        EnvironmentTraversalCache::report_completeness
+    };
+    report(
+        environment_cache,
         &row.file,
         &result,
         environment::BINDING_QUERY_AXES,
         diagnostics,
     );
-    let outcome = super::super::lexical_environment::binding_of_occurrence(&result, row);
+    expand_lexical_binding(analyzer, environment_cache, row, &result, include_shadowed)
+}
+
+fn expand_lexical_binding(
+    analyzer: &dyn IAnalyzer,
+    environment_cache: &mut EnvironmentTraversalCache,
+    row: &OccurrenceRow,
+    result: &Arc<EnvironmentFileResult>,
+    include_shadowed: bool,
+) -> Vec<PipelineExpansion> {
+    let outcome = super::super::lexical_environment::binding_of_occurrence(result, row);
     // The occurrence's identity travels with the answer: a binding-of answer is
     // an answer *about one occurrence*, and a consumer that captured that token
     // joins on this rather than guessing which returned binding is theirs.
@@ -361,7 +381,7 @@ pub(super) fn binding_of_expansions(
         );
         pipeline_expansion(PipelineValue::Binding(BindingValue {
             file: row.file.clone(),
-            result: Arc::clone(&result),
+            result: Arc::clone(result),
             index,
             shadowed,
             reached_from: Some(reached_from.clone()),
@@ -417,7 +437,7 @@ pub(super) fn binding_identity_for_range(
             .iter()
             .filter(|row| row.range.start_byte == start_byte && row.range.end_byte == end_byte)
             .flat_map(|row| {
-                binding_of_expansions(analyzer, environment_cache, row, false, diagnostics)
+                binding_of_expansions(analyzer, environment_cache, row, false, false, diagnostics)
             })
             .map(|expansion| match expansion.value {
                 PipelineValue::Binding(binding) => binding.id(),
@@ -433,7 +453,7 @@ pub(super) fn binding_identity_for_range(
             .iter()
             .filter(|row| row.range == range)
             .flat_map(|row| {
-                binding_of_expansions(analyzer, environment_cache, row, false, diagnostics)
+                binding_of_expansions(analyzer, environment_cache, row, false, false, diagnostics)
             })
             .map(|expansion| match expansion.value {
                 PipelineValue::Binding(binding) => binding.id(),
@@ -466,10 +486,12 @@ pub(super) fn binding_identity_for_range(
         .any(|target_identity| target_identity == identity);
     if reassigned {
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-                has_non_utf8_refusal: false,
-                refusal_sites: Default::default(),
-                call_relation_facts: None,
-                uses_omissions: Vec::new(),
+            ambiguity_sites: Vec::new(),
+            origin_paths: DiagnosticOriginPaths::single_file(file),
+            has_non_utf8_refusal: false,
+            refusal_sites: Default::default(),
+            call_relation_facts: None,
+            uses_omissions: Vec::new(),
             incompleteness: Incompleteness::Content,
             related: Vec::new(),
             source: None,
@@ -516,7 +538,7 @@ pub(super) fn binding_occurrence_expansions(
         *row_exhausted = true;
         return Vec::new();
     };
-    occurrence_cache.report_completeness(value.file(), &result, &filter, diagnostics);
+    occurrence_cache.report_local_completeness(value.file(), &result, &filter, diagnostics);
     result
         .rows
         .iter()
@@ -545,6 +567,7 @@ pub(super) fn binding_uses_expansions(
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     row_exhausted: &mut bool,
 ) -> Vec<PipelineExpansion> {
+    let language = crate::analyzer::common::language_for_file(value.file());
     let mut roles = vec![
         OccurrenceRole::TypeOperand,
         OccurrenceRole::PathSegment,
@@ -553,13 +576,13 @@ pub(super) fn binding_uses_expansions(
     ];
     // Called local bindings and imports are uses even though policies must
     // opt in to callee paths when selecting variable-source occurrences.
-    if crate::analyzer::common::language_for_file(value.file()) == Language::Rust {
+    if language == Language::Rust {
         roles.push(OccurrenceRole::CalleePosition);
     }
     // Pattern-position namespaces are currently incomplete for Rust. Import
     // binders can be used solely in a pattern, so demand that role and keep
     // their no-access proof Open until the adapter can classify it.
-    if crate::analyzer::common::language_for_file(value.file()) == Language::Rust
+    if language == Language::Rust
         && value.row().kind
             == brokk_bifrost_core::analyzer::structural::resolution::BindingKind::ImportBinder
     {
@@ -576,8 +599,25 @@ pub(super) fn binding_uses_expansions(
         *row_exhausted = true;
         return Vec::new();
     };
-    occurrence_cache.report_completeness(value.file(), &result, &filter, diagnostics);
-    environment_cache.report_completeness(
+    let report_occurrences = if language == Language::Rust {
+        OccurrenceTraversalCache::report_completeness
+    } else {
+        OccurrenceTraversalCache::report_local_completeness
+    };
+    let report_environment = if language == Language::Rust {
+        EnvironmentTraversalCache::report_completeness
+    } else {
+        EnvironmentTraversalCache::report_local_completeness
+    };
+    report_occurrences(
+        occurrence_cache,
+        value.file(),
+        &result,
+        &filter,
+        diagnostics,
+    );
+    report_environment(
+        environment_cache,
         value.file(),
         &value.result,
         environment::BINDING_QUERY_AXES,
@@ -589,9 +629,7 @@ pub(super) fn binding_uses_expansions(
         binding_scope.range.start_byte <= call.start_byte
             && call.end_byte <= binding_scope.range.end_byte
     });
-    let rust_binding_name = (crate::analyzer::common::language_for_file(value.file())
-        == Language::Rust)
-        .then_some(value.row().name.as_str());
+    let rust_binding_name = (language == Language::Rust).then_some(value.row().name.as_str());
     let mut unresolved_candidates = result
         .rows
         .iter()
@@ -724,6 +762,8 @@ pub(super) fn binding_uses_expansions(
                 && diagnostic.message == message
         }) {
             diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::single_file(value.file()),
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -734,10 +774,13 @@ pub(super) fn binding_uses_expansions(
                 code: CodeQueryDiagnosticCode::OccurrenceResolutionIncomplete,
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(),
-                language: crate::analyzer::common::language_for_file(value.file()).config_label(),
+                language: language.config_label(),
                 message,
                 exhausted_roots: Vec::new(),
-                withheld_rows_path: None,
+                // Rust macro definitions can come from outside the binder's file.
+                withheld_rows_path: (language != Language::Rust)
+                    .then(|| super::attributed_rows_path(value.file()))
+                    .flatten(),
                 step_index: None,
                 step_op: None,
                 no_rows_reason: None,
@@ -746,16 +789,24 @@ pub(super) fn binding_uses_expansions(
         }
     }
     let binding_id = value.id();
+    // This step already reported the binding environment's completeness.
+    // Match references against those same facts without reporting it again.
     result
         .rows
         .iter()
         .filter(|occurrence| {
-            binding_of_expansions(analyzer, environment_cache, occurrence, false, diagnostics)
-                .into_iter()
-                .any(|expansion| match expansion.value {
-                    PipelineValue::Binding(binding) => binding.id() == binding_id,
-                    _ => false,
-                })
+            expand_lexical_binding(
+                analyzer,
+                environment_cache,
+                occurrence,
+                &value.result,
+                false,
+            )
+            .into_iter()
+            .any(|expansion| match expansion.value {
+                PipelineValue::Binding(binding) => binding.id() == binding_id,
+                _ => false,
+            })
         })
         .map(|row| {
             pipeline_expansion(PipelineValue::Occurrence(OccurrenceValue {
@@ -1084,6 +1135,8 @@ pub(super) fn selected_property_relation_expansions<'a>(
     let public_point = point.public();
     if let Some(reason) = point.exact_selection_incomplete_reason() {
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -1108,6 +1161,8 @@ pub(super) fn selected_property_relation_expansions<'a>(
     }
     let Ok(outcome) = semantic.materialized_outcome(file) else {
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -1347,6 +1402,8 @@ fn report_selected_property_completeness(
             analyzer,
             CodeQueryDiagnostic::new(CodeQueryDiagnostic {
                 // A property-flow gap has no call-binding refusal site.
+                origin_paths: DiagnosticOriginPaths::single_file(procedure.file()),
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -1779,6 +1836,8 @@ fn binding_initializer_incomplete(
         return;
     }
     diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::single_file(file),
+        ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
@@ -1877,24 +1936,19 @@ pub(super) fn seed_derivation<'a>(
 /// them. Coverage is reported even when a requested family has no emitted row.
 pub(super) fn control_relation_expansions(
     analyzer: &dyn IAnalyzer,
-    semantic: &mut SemanticQueryContext<'_>,
     control_relation_cache: &mut ControlRelationTraversalCache,
     procedure: &SemanticProcedureValue,
     filter: &ControlRelationFilter,
+    relations: Arc<control_relations::ProcedureControlRelations>,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
-) -> Box<
-    dyn Iterator<Item = Result<PipelineExpansion, control_relations::ControlRelationExpansionStop>>,
-> {
+) -> impl Iterator<
+    Item = Result<
+        control_relations::ControlRelationCandidate,
+        control_relations::ControlRelationExpansionStop,
+    >,
+> + use<> {
     let language = crate::analyzer::common::language_for_file(procedure.file());
-    let relations = control_relation_cache.for_procedure(
-        analyzer,
-        semantic,
-        procedure,
-        analyzer.project().analysis_generation(),
-        filter,
-        cancellation,
-    );
     control_relation_cache.report_completeness(
         analyzer,
         &procedure.wire_id(),
@@ -1908,20 +1962,10 @@ pub(super) fn control_relation_expansions(
         cancellation.cloned().unwrap_or_default(),
     );
     let filter = filter.clone();
-    let procedure = procedure.clone();
-    Box::new(
-        rows.filter(move |value| match value {
-            Ok(value) => control_relations::control_relation_filter_matches(&filter, &value.row),
-            Err(_) => true,
-        })
-        .map(move |value| {
-            value.map(|value| {
-                pipeline_expansion(PipelineValue::ControlRelation(Box::new(
-                    value.project(&procedure),
-                )))
-            })
-        }),
-    )
+    rows.filter(move |value| match value {
+        Ok(value) => control_relations::control_relation_filter_matches(&filter, &value.row),
+        Err(_) => true,
+    })
 }
 
 /// The guard facts one seed procedure's lowerer recorded (#2443 slice 2).
@@ -2196,6 +2240,8 @@ pub(super) fn edge_row_expansions(
     if omitted > 0 {
         let language = omitted_language.expect("an omitted edge names its language");
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,

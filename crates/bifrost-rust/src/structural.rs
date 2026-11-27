@@ -9,8 +9,8 @@ use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
     linear_chain_tokens, qualified_path_chain_root, spelled_generic_arity,
 };
 use brokk_bifrost_core::analyzer::structural::callable::{
-    CallShapeCoverage, CallSiteContext, CallSiteFacts, CalleeProvenance, CalleeProvenanceFact,
-    CalleeSupplier, CalleeTypeShape,
+    CallKind, CallShapeCoverage, CallSiteContext, CallSiteFacts, CalleeProvenance,
+    CalleeProvenanceFact, CalleeSupplier, CalleeTypeShape,
 };
 use brokk_bifrost_core::analyzer::structural::edges::{
     DEEP_REFERENCE_EDGE_SUPPORT, ReferenceEdgeSupport,
@@ -396,6 +396,76 @@ pub fn callee_spine_step(kind: &str) -> Option<CalleeSpineStep> {
         "scoped_identifier" | "scoped_type_identifier" => Some(Field("name")),
         "generic_function" => Some(Field("function")),
         _ => None,
+    }
+}
+
+/// Collect every bound identifier introduced by a Rust `let` pattern in source
+/// order, excluding wildcards, attributes, constructor/type paths, struct field
+/// keys, and literals, and deduplicating names repeated across `or_pattern` arms.
+fn add_rust_let_pattern_names(sink: &mut RoleSink<'_>, pattern: Node<'_>) {
+    let source = sink.source();
+    let mut seen_names = Vec::<&str>::new();
+    let mut stack = vec![unwrap_attributes(pattern)];
+    while let Some(current) = stack.pop() {
+        let current = unwrap_attributes(current);
+        match current.kind() {
+            "identifier" | "shorthand_field_identifier" => {
+                if let Ok(text) = current.utf8_text(source.as_bytes())
+                    && !text.is_empty()
+                    && text != "_"
+                    && !seen_names.contains(&text)
+                {
+                    seen_names.push(text);
+                    sink.add_name(current);
+                }
+            }
+            "mut_pattern" | "ref_pattern" | "reference_pattern" | "captured_pattern"
+            | "tuple_pattern" | "slice_pattern" | "or_pattern" => {
+                let mut cursor = current.walk();
+                let mut children: Vec<_> = current
+                    .named_children(&mut cursor)
+                    .filter(|child| {
+                        !matches!(
+                            child.kind(),
+                            "attribute_item"
+                                | "inner_attribute_item"
+                                | "mutable_specifier"
+                                | "remaining_field_pattern"
+                                | "_"
+                        )
+                    })
+                    .collect();
+                children.reverse();
+                stack.extend(children);
+            }
+            "field_pattern" => {
+                if let Some(subpattern) = current.child_by_field_name("pattern") {
+                    stack.push(subpattern);
+                } else if let Some(name) = current.child_by_field_name("name") {
+                    stack.push(name);
+                }
+            }
+            "struct_pattern" | "tuple_struct_pattern" => {
+                let type_id = current.child_by_field_name("type").map(|ty| ty.id());
+                let mut cursor = current.walk();
+                let mut children: Vec<_> = current
+                    .named_children(&mut cursor)
+                    .filter(|child| {
+                        Some(child.id()) != type_id
+                            && !matches!(
+                                child.kind(),
+                                "attribute_item"
+                                    | "inner_attribute_item"
+                                    | "remaining_field_pattern"
+                                    | "_"
+                            )
+                    })
+                    .collect();
+                children.reverse();
+                stack.extend(children);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -900,6 +970,27 @@ pub(crate) fn rust_occurrence_role(node: Node<'_>) -> Option<OccurrenceRole> {
 
     let field = field_name_in_parent(parent, anchor);
     let parent_kind = parent.kind();
+    // Function-type parameter patterns label signature slots; they do not
+    // introduce executable bindings or refer to declarations. Keep this
+    // limited to the label selected by the shared parameter helper so type
+    // operands in the parameter and return types retain their normal roles.
+    // The parameter's own list must be the function type's `parameters`
+    // field: a real function nested in a const expression inside the type
+    // (`fn([u8; { const fn n(x: usize) -> usize { x } n(1) }])`) keeps its
+    // binder.
+    if parent_kind == "parameter"
+        && rust_parameter_label_node(parent).is_some_and(|label| label.id() == node.id())
+        && parent.parent().is_some_and(|list| {
+            list.parent().is_some_and(|owner| {
+                owner.kind() == "function_type"
+                    && owner
+                        .child_by_field_name("parameters")
+                        .is_some_and(|parameters| parameters.id() == list.id())
+            })
+        })
+    {
+        return None;
+    }
     if let Some(role) = rust_pattern_occurrence_role(
         parent_kind,
         field,
@@ -1940,6 +2031,14 @@ impl StructuralSpec for RustStructuralSpec {
         source: &str,
         _context: &CallSiteContext,
     ) -> Option<CallSiteFacts> {
+        if node.kind() == "call_expression" {
+            let function = node.child_by_field_name("function")?;
+            return matches!(
+                call_function_target(function).kind(),
+                "scoped_identifier" | "scoped_type_identifier"
+            )
+            .then(|| CallSiteFacts::of_kind(CallKind::Function));
+        }
         if node.kind() != "macro_invocation" {
             return None;
         }
@@ -1993,6 +2092,11 @@ impl StructuralSpec for RustStructuralSpec {
             NormalizedKind::Decorator
         } else if kind == NormalizedKind::Function && function_item_is_method(node) {
             NormalizedKind::Method
+        } else if kind == NormalizedKind::Assignment
+            && matches!(node.kind(), "const_item" | "static_item")
+            && node.child_by_field_name("value").is_none()
+        {
+            NormalizedKind::Declaration
         } else {
             kind
         }
@@ -2009,11 +2113,22 @@ impl StructuralSpec for RustStructuralSpec {
         }
 
         kind != NormalizedKind::Assignment
-            || !matches!(
-                node.kind(),
-                "const_item" | "let_declaration" | "static_item"
-            )
+            || node.kind() != "let_declaration"
             || node.child_by_field_name("value").is_some()
+    }
+
+    fn secondary_kind(
+        &self,
+        node: Node<'_>,
+        primary_kind: NormalizedKind,
+    ) -> Option<NormalizedKind> {
+        // An initialized Rust `const` or `static` item keeps primary kind
+        // `Assignment` for `:left`/`:right` queries and also satisfies
+        // `Declaration` (#15153). Items without a value refine to `Declaration`
+        // alone.
+        (primary_kind == NormalizedKind::Assignment
+            && matches!(node.kind(), "const_item" | "static_item"))
+        .then_some(NormalizedKind::Declaration)
     }
 
     fn async_callable_value(&self, node: Node<'_>) -> Option<bool> {
@@ -2521,9 +2636,7 @@ impl StructuralSpec for RustStructuralSpec {
                 "let_declaration" => {
                     if let Some(pattern) = node.child_by_field_name("pattern") {
                         attach_rust_role(sink, Role::Left, pattern, expression_name_node);
-                        if let Some(name) = expression_name_node(pattern) {
-                            sink.set_name(name);
-                        }
+                        add_rust_let_pattern_names(sink, pattern);
                     }
                     if let Some(value) = node.child_by_field_name("value") {
                         attach_rust_role(sink, Role::Right, value, expression_name_node);
@@ -2629,7 +2742,7 @@ fn collection_elements_exclude_attributes_and_target_expression_payloads() {
             NormalizedKind::CollectionLiteral,
             &mut sink,
         );
-        let (_, roles, _, _, stop) = sink.into_parts();
+        let (_, _, roles, _, _, stop) = sink.into_parts();
         assert_eq!(stop, None);
         assert_eq!(
             roles.iter().map(|role| role.role).collect::<Vec<_>>(),
@@ -3775,7 +3888,7 @@ mod type_argument_role_tests {
             let parents = ParentIndex::new(tree.root_node());
             let mut sink = RoleSink::new(source, &mut facts, 32, None, &parents);
             RUST_STRUCTURAL_SPEC.extract(call, NormalizedKind::Call, &mut sink);
-            let (_, roles, _, _, stop) = sink.into_parts();
+            let (_, _, roles, _, _, stop) = sink.into_parts();
             assert_eq!(stop, None);
             let texts = roles
                 .iter()
@@ -4036,7 +4149,7 @@ mod result_use_tests {
             let mut facts = PrimarySourceFactCollector::new(source);
             let mut sink = RoleSink::new(source, &mut facts, 16, None, &parents);
             RUST_STRUCTURAL_SPEC.extract(call, NormalizedKind::Call, &mut sink);
-            let (_, roles, _, _, stop) = sink.into_parts();
+            let (_, _, roles, _, _, stop) = sink.into_parts();
             assert_eq!(stop, None);
             let receivers = roles
                 .iter()
@@ -4187,7 +4300,7 @@ mod ownership_role_grammar_boundary {
                 NormalizedKind::Import
             };
             RUST_STRUCTURAL_SPEC.extract(node, kind, &mut sink);
-            let (_, roles, _, _, stop) = sink.into_parts();
+            let (_, _, roles, _, _, stop) = sink.into_parts();
             assert_eq!(stop, None);
             let mut selected = roles
                 .into_iter()

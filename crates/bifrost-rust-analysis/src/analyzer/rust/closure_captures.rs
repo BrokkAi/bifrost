@@ -18,7 +18,9 @@ use brokk_bifrost_core::analyzer::model::Language;
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
 use brokk_bifrost_core::analyzer::structural::spec::EmbeddedSyntaxForest;
 use brokk_bifrost_rust::lexical_scope::RustPatternName;
+use brokk_bifrost_semantic::analyzer::semantic::lowering::ContextualWork;
 use tree_sitter::Node;
+type CaptureNode<'tree> = ContextualWork<Node<'tree>, &'tree tree_sitter::Tree>;
 
 use crate::analyzer::rust::semantic::{is_rust_nested_execution_boundary, named_children};
 
@@ -30,6 +32,8 @@ pub(crate) struct RustFreeVariableReference<'tree> {
     /// Byte range of the declaration that introduces the binding.
     pub declaration_range: Range<usize>,
     pub reference: Node<'tree>,
+    /// The physical parse that the existing traversal carried to this read.
+    pub reference_owner: &'tree tree_sitter::Tree,
 }
 
 /// Classifies one binder name node, passing its work to the charge callback.
@@ -66,7 +70,7 @@ pub(crate) struct RustCallableFreeVariables<'tree> {
 /// enclosing scope for each reference, which made this pass quadratic in the
 /// file size (#12363).
 pub(crate) fn rust_callable_free_variables<'tree, E>(
-    callable: Node<'tree>,
+    callable: CaptureNode<'tree>,
     body: Node<'tree>,
     prepared: &'tree PreparedSyntaxTree,
     forest: Option<&'tree EmbeddedSyntaxForest>,
@@ -79,8 +83,12 @@ pub(crate) fn rust_callable_free_variables<'tree, E>(
         unresolved: false,
         saw_macro_invocation: false,
     };
-    let mut nodes = vec![body];
-    while let Some(node) = nodes.pop() {
+    let mut nodes = vec![ContextualWork {
+        item: body,
+        context: callable.context,
+    }];
+    while let Some(rooted) = nodes.pop() {
+        let node = rooted.item;
         charge(1)?;
         if node.id() != body.id() && is_rust_nested_execution_boundary(node) {
             if node.kind() != "function_item" {
@@ -97,8 +105,8 @@ pub(crate) fn rust_callable_free_variables<'tree, E>(
         }
         if matches!(node.kind(), "identifier" | "self") {
             note_identifier(
-                callable,
-                node,
+                callable.item,
+                rooted,
                 prepared,
                 forest,
                 pattern_name,
@@ -106,10 +114,21 @@ pub(crate) fn rust_callable_free_variables<'tree, E>(
                 &mut result,
             )?;
         }
-        if let Some(operands) = forest.and_then(|forest| forest.children(node.id())) {
-            nodes.extend(operands.rev());
+        if let Some(operands) = forest.and_then(|forest| forest.trees_at_anchor(node.id())) {
+            nodes.extend(operands.rev().map(|tree| ContextualWork {
+                item: tree.root(),
+                context: &tree.tree,
+            }));
         } else {
-            nodes.extend(named_children(node).into_iter().rev());
+            nodes.extend(
+                named_children(node)
+                    .into_iter()
+                    .rev()
+                    .map(|item| ContextualWork {
+                        item,
+                        context: rooted.context,
+                    }),
+            );
         }
     }
     Ok(result)
@@ -117,13 +136,14 @@ pub(crate) fn rust_callable_free_variables<'tree, E>(
 
 fn note_identifier<'tree, E>(
     callable: Node<'tree>,
-    node: Node<'tree>,
+    rooted: CaptureNode<'tree>,
     prepared: &'tree PreparedSyntaxTree,
     forest: Option<&'tree EmbeddedSyntaxForest>,
     pattern_name: &RustPatternNameFn<'_, 'tree, E>,
     charge: &mut dyn FnMut(usize) -> Result<(), E>,
     result: &mut RustCallableFreeVariables<'tree>,
 ) -> Result<(), E> {
+    let node = rooted.item;
     let source = prepared.source();
     if brokk_bifrost_rust::field_roles::rust_token_follows_dot(node) {
         // Parsed field identifiers are excluded above. An opaque token stream
@@ -214,6 +234,7 @@ fn note_identifier<'tree, E>(
         declaration_range: definition.declaration_range.start_byte
             ..definition.declaration_range.end_byte,
         reference: node,
+        reference_owner: rooted.context,
     });
     Ok(())
 }

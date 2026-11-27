@@ -302,16 +302,10 @@ impl<'a> RustIncludeRoutes<'a> {
         &self,
         host: &ProjectFile,
     ) -> Result<Vec<RustIncludeRoute>, RustCargoRouteError> {
-        let mut roots: HashSet<ProjectFile> = HashSet::default();
-        if self.walks.is_actual_crate_root(host) {
-            roots.insert(host.clone());
-        }
-        roots.extend(self.walks.owner_roots_of(host)?.iter().cloned());
-        roots.extend(self.walks.target_roots_of(host));
-        let mut roots: Vec<_> = roots.into_iter().collect();
-        roots.sort();
+        let roots = self.walks.owner_roots_of(host)?;
         Ok(roots
-            .into_iter()
+            .iter()
+            .cloned()
             .map(|root| {
                 let crate_package =
                     rust_crate_root_package_with(self.analyzer.crate_naming_caches(), &root);

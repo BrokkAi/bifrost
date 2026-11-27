@@ -216,7 +216,15 @@ fn outgoing_inner(
     };
     let session = ResolutionSession::bounded(budget, Some(cancellation));
     let selected = (|| -> Result<SelectedResolutionOperationOutcome<CallRelationResult>> {
-        let snapshots = rust.inner.selected_workspace_snapshots();
+        let snapshots =
+            brokk_bifrost_analysis::analyzer::IAnalyzer::request_workspace_snapshots_for_reads(
+                &rust.inner,
+            )
+            .ok_or_else(|| {
+                brokk_bifrost_analysis::analyzer::store::StoreError::new(
+                    "Rust outgoing operation has no request-pinned selection",
+                )
+            })?;
         let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
         let (masks, content_mounts) = match rust
             .inner
@@ -347,10 +355,8 @@ fn outgoing_inner(
                         caller,
                     ));
                 };
-                if facts.source() != source.as_str()
-                    || !rust
-                        .inner
-                        .source_matches_selected_native_content(caller.source(), &source)
+                let selected_oid = rust.inner.selected_native_content_oid(caller.source(), &source);
+                if facts.source() != source.as_str() || selected_oid.is_none()
                 {
                     return Ok(failed(
                         "native_source_mismatch",
@@ -362,6 +368,12 @@ fn outgoing_inner(
                         caller,
                     ));
                 }
+                let sources = std::collections::BTreeMap::from([(caller.source().clone(),
+                    brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::SelectedCallDiagnosticSource {
+                        blob_oid: selected_oid.expect("validated admitted source"), source: facts.source(), line_starts: facts.line_starts(),
+                    })]);
+                let mut pending_diagnostics = Vec::new();
+                let mut pending_reasons = Vec::new();
                 for (node_id, node) in facts.nodes().iter().enumerate() {
                     if !session.scope_step() || cancellation.is_cancelled() {
                         break;
@@ -479,16 +491,18 @@ fn outgoing_inner(
                         result
                             .external_terminal_sites
                             .push((caller.source().clone(), shape.outcome.range));
-                        result.diagnostics.push(CallRelationDiagnostic::new(
+                        pending_reasons.extend(answer.call_target_reasons);
+                        pending_diagnostics.push((CallRelationDiagnostic::new(
                             CallRelationDiagnosticCode::ExternalBoundary,
                             CallRelationDiagnosticPayload::RustExternalTerminal
                                 .at(caller.source(), Some(callee_range)),
                             caller.fq_name().to_string(),
-                        ));
+                        ), answer.resolution.call_target_completion()));
                     } else if answer.resolution.call_target_completion()
                         != ResolutionCompletion::Complete
                     {
-                        result.diagnostics.push(diagnostic(
+                        pending_reasons.extend(answer.call_target_reasons);
+                        pending_diagnostics.push((diagnostic(
                             "native_call_resolution_incomplete",
                             CallRelationDiagnosticPayload::RustIncomplete {
                                 completion: CallRelationCompletion::from_resolution(
@@ -502,7 +516,7 @@ fn outgoing_inner(
                             }
                             .at(caller.source(), Some(callee_range)),
                             caller,
-                        ));
+                        ), answer.resolution.call_target_completion()));
                     }
                     let cardinality = answer.resolution.binding().targets().len();
                     work.examined_candidates = work
@@ -555,11 +569,6 @@ fn outgoing_inner(
                     definitions.sort();
                     if definitions.len() > limits.max_candidates {
                         result.truncated = true;
-                        CallRelationBudgetRefusal::Candidates {
-                            consumed: limits.max_candidates,
-                            limit: limits.max_candidates,
-                        }
-                        .record(&mut result.budget_refusals);
                         let mut omitted = diagnostic(
                             "native_call_candidates_omitted",
                             CallRelationDiagnosticPayload::RustCandidateBound {
@@ -633,12 +642,21 @@ fn outgoing_inner(
                         result.sites.truncate(site_start);
                     }
                 }
+                // Shared producer reasons are projected and source-rendered once
+                // for this caller scan, not once for every inheriting call.
+                let Some(read_causes) = queries.diagnostic_read_causes(&pending_reasons, &sources)? else {
+                    return Ok(result);
+                };
+                let mut reads = brokk_bifrost_analysis::analyzer::usages::get_definition::CallReadPool::new(rust.analyzer_store().retention_budget());
+                for (semantic, read) in read_causes { reads.record_producer(semantic, Some(read)); }
+                for (diagnostic, completion) in pending_diagnostics {
+                    result.diagnostics.push(diagnostic.with_incomplete_reads(reads.completion_reads(&completion)));
+                }
                 result.sites.sort_by(|a, b| {
                     (a.range.start_byte, &a.callee).cmp(&(b.range.start_byte, &b.callee))
                 });
                 result.sites.dedup();
-                result.diagnostics.sort();
-                result.diagnostics.dedup();
+                CallRelationDiagnostic::deduplicate(&mut result.diagnostics);
                 Ok(result)
             },
         )
@@ -709,6 +727,16 @@ fn outgoing_inner(
 
 #[cfg(test)]
 mod tests {
+    fn outgoing_in_query(
+        rust: &RustAnalyzer,
+        caller: &CodeUnit,
+        limits: CallRelationLimits,
+        budget: ReceiverAnalysisBudget,
+        cancellation: &CancellationToken,
+    ) -> CallRelationResult {
+        let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(rust);
+        super::outgoing(rust, caller, limits, budget, cancellation)
+    }
 
     use crate::analyzer::rust::native_outgoing::*;
     use crate::inline_project::InlineTestProject;
@@ -736,11 +764,258 @@ mod tests {
         (fixture, rust)
     }
 
+    #[test]
+    #[hardwon(
+        "#14199: outgoing call diagnostics read unadmitted dependency sources through standalone projection"
+    )]
+    #[hardwon(
+        "#14199: incoming confirmation and binding rechecks decorated dependency gaps before source grants"
+    )]
+    fn native_outgoing_named_dependency_gap_uses_only_admitted_source() {
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationProvider;
+        use brokk_bifrost_core::analyzer::model::ProjectFile;
+        use brokk_bifrost_core::analyzer::project::{Project, ProjectFileSnapshot};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        struct CountDependencyReads {
+            inner: Arc<dyn Project>,
+            armed: AtomicBool,
+            reads: AtomicUsize,
+        }
+        impl Project for CountDependencyReads {
+            fn file_by_rel_path(&self, path: &std::path::Path) -> Option<ProjectFile> {
+                self.inner.file_by_rel_path(path)
+            }
+            fn root(&self) -> &std::path::Path {
+                self.inner.root()
+            }
+            fn analyzer_languages(&self) -> std::collections::BTreeSet<Language> {
+                self.inner.analyzer_languages()
+            }
+            fn all_files(&self) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+                self.inner.all_files()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+                self.inner.analyzable_files(language)
+            }
+            fn read_file_snapshot(
+                &self,
+                file: &ProjectFile,
+            ) -> std::io::Result<ProjectFileSnapshot> {
+                if self.armed.load(Ordering::Relaxed)
+                    && file.rel_path() == std::path::Path::new("src/dependency.rs")
+                {
+                    self.reads.fetch_add(1, Ordering::Relaxed);
+                    return Err(std::io::Error::other(
+                        "unadmitted dependency decoration read",
+                    ));
+                }
+                self.inner.read_file_snapshot(file)
+            }
+        }
+        let caller_source = "mod dependency; pub fn exact() {} pub fn caller() { exact(); dependency::api::exact(); dependency::api::Missing(); }";
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='outgoing_named_dependency'\nversion='0.1.0'\nedition='2024'\n",
+            )
+            .file("src/lib.rs", caller_source)
+            .file("src/dependency.rs", "pub mod api { unknown!(); }")
+            .build();
+        let project = Arc::new(CountDependencyReads {
+            inner: fixture.project_dyn(),
+            armed: AtomicBool::new(false),
+            reads: AtomicUsize::new(0),
+        });
+        let rust = RustAnalyzer::new(project.clone());
+        let caller = rust
+            .declarations(&fixture.file("src/lib.rs"))
+            .into_iter()
+            .find(|unit| unit.identifier() == "caller")
+            .unwrap();
+        let target = rust
+            .declarations(&fixture.file("src/lib.rs"))
+            .into_iter()
+            .find(|unit| unit.identifier() == "exact")
+            .unwrap();
+        project.armed.store(true, Ordering::Relaxed);
+        let result = outgoing_in_query(
+            &rust,
+            &caller,
+            CallRelationLimits {
+                max_files: 1,
+                max_source_bytes: caller_source.len(),
+                max_candidates: 32,
+            },
+            ReceiverAnalysisBudget::default(),
+            &CancellationToken::new(),
+        );
+        assert_eq!(project.reads.load(Ordering::Relaxed), 0, "{result:?}");
+        assert_eq!(result.work.scanned_files, 1);
+        assert_eq!(result.work.scanned_source_bytes, caller_source.len());
+        assert!(!result.cancelled && !result.truncated, "{result:?}");
+        assert!(
+            result
+                .sites
+                .iter()
+                .any(|site| site.callee.identifier() == "exact"),
+            "{result:?}"
+        );
+        let mut found = false;
+        for read in result
+            .diagnostics
+            .iter()
+            .flat_map(|diagnostic| &diagnostic.incomplete_reads)
+        {
+            let brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                text,
+            ) = read.as_ref()
+            else {
+                continue;
+            };
+            if text.contains("UnsupportedMacroGeneratedModule") {
+                let outer: serde_json::Value = serde_json::from_str(text).unwrap();
+                let evidence: serde_json::Value =
+                    serde_json::from_str(outer["evidence"].as_str().unwrap()).unwrap();
+                assert_eq!(
+                    evidence["evidence"][0]["member_path"], "src/dependency.rs",
+                    "{text}"
+                );
+                assert_eq!(
+                    evidence["evidence"][0]["invocation"],
+                    serde_json::Value::Null,
+                    "{text}"
+                );
+                assert!(
+                    !text.contains("invocation_occurrence") && !text.contains("member_blob"),
+                    "{text}"
+                );
+                found = true;
+            }
+        }
+        assert!(
+            found,
+            "typed named dependency evidence must survive: {result:?}"
+        );
+        project.reads.store(0, Ordering::Relaxed);
+        let incoming = crate::analyzer::rust::native_call_projection::RustNativeCallRelations
+            .incoming(
+                &rust,
+                &target,
+                CallRelationLimits {
+                    max_files: 1,
+                    max_source_bytes: caller_source.len(),
+                    max_candidates: 32,
+                },
+                None,
+            );
+        assert_eq!(
+            project.reads.load(Ordering::Relaxed),
+            0,
+            "incoming confirmation and rechecks must not read dependency decoration: {incoming:?}"
+        );
+        assert_eq!(incoming.sites.len(), 1, "{incoming:?}");
+        assert!(!incoming.cancelled && !incoming.truncated, "{incoming:?}");
+        // A same-name macro-open candidate cannot be ruled out by the
+        // selected inverse. Recheck it explicitly using the same held reader.
+        assert_eq!(incoming.caller_inventory, brokk_bifrost_analysis::analyzer::usages::call_relations::CallerInventoryCoverage::Incomplete, "{incoming:?}");
+        let rechecks = crate::analyzer::rust::selected_reverse::with_rust_selected_reverse_queries(
+            &rust,
+            &CancellationToken::new(),
+            |queries| {
+                let selected = queries.selected_queries();
+                let start = caller_source.find("dependency::api::exact").unwrap()
+                    + "dependency::api::".len();
+                let reference = selected
+                    .call_reference_in_file(
+                        &fixture.file("src/lib.rs"),
+                        start,
+                        start + "exact".len(),
+                    )?
+                    .expect("macro-open callee reference");
+                let answers = selected
+                    .resolve_references(&[reference])?
+                    .expect("rechecks admitted");
+                let mut reasons = Vec::new();
+                for slot in answers {
+                    let brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse::ReferenceResolution::Answered(answers) = slot else { panic!("recheck must execute") };
+                    for answer in answers {
+                        assert!(answer.resolution.binding().targets().is_empty());
+                        assert_ne!(
+                            answer.resolution.call_target_completion(),
+                            ResolutionCompletion::Complete
+                        );
+                        reasons.extend(answer.reasons);
+                    }
+                }
+                let sources = std::collections::BTreeMap::new();
+                let reads = selected
+                    .diagnostic_read_causes(&reasons, &sources)?
+                    .expect("raw causes projected");
+                Ok(reads.iter().any(|(_, read)| matches!(read, brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(text) if text.contains("UnsupportedMacroGeneratedModule"))))
+            },
+        );
+        assert!(
+            matches!(
+                rechecks,
+                crate::analyzer::rust::selected_reverse::RustSelectedReverseOutcome::Ready(true)
+            ),
+            "{rechecks:?}"
+        );
+        assert_eq!(
+            project.reads.load(Ordering::Relaxed),
+            0,
+            "all incoming confirmation/recheck paths must keep raw dependency facts"
+        );
+    }
+
     fn limits() -> CallRelationLimits {
         CallRelationLimits {
             max_files: 1,
             max_source_bytes: 16_384,
             max_candidates: 16,
+        }
+    }
+
+    #[test]
+    #[hardwon("#14199: outgoing external terminal diagnostics dropped original producer evidence")]
+    fn native_outgoing_external_terminal_retains_producer_causes() {
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file("Cargo.toml", "[package]\nname='external_causes'\nversion='0.1.0'\nedition='2024'\n[dependencies]\nanyhow='1'\n")
+            .file("src/lib.rs", "pub fn caller() { anyhow::Error::msg(\"failure\"); }\n")
+            .build();
+        let rust = RustAnalyzer::new(fixture.project_dyn());
+        let caller = rust
+            .declarations(&fixture.file("src/lib.rs"))
+            .into_iter()
+            .find(|unit| unit.identifier() == "caller")
+            .unwrap();
+        let result = outgoing_in_query(
+            &rust,
+            &caller,
+            limits(),
+            ReceiverAnalysisBudget::default(),
+            &CancellationToken::new(),
+        );
+        assert!(!result.external_terminal_sites.is_empty(), "{result:?}");
+        let external = result
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == CallRelationDiagnosticCode::ExternalBoundary)
+            .collect::<Vec<_>>();
+        assert!(!external.is_empty(), "{result:?}");
+        for diagnostic in external {
+            assert!(!diagnostic.incomplete_reads.is_empty(), "{diagnostic:?}");
+            assert!(diagnostic.incomplete_reads.iter().all(|read| read.execution_cause() == Some(brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause::Provider)), "{diagnostic:?}");
+            assert!(
+                diagnostic.message().contains("read causes:"),
+                "{diagnostic:?}"
+            );
         }
     }
 
@@ -786,7 +1061,7 @@ mod tests {
                 },
             ),
         ] {
-            let result = outgoing(
+            let result = outgoing_in_query(
                 &rust,
                 &caller,
                 grant,
@@ -810,7 +1085,7 @@ mod tests {
             .find(|unit| unit.identifier() == "caller")
             .unwrap();
         let source_len = rust.indexed_source(&file).unwrap().len();
-        let result = outgoing(
+        let result = outgoing_in_query(
             &rust,
             &caller,
             CallRelationLimits {
@@ -846,7 +1121,7 @@ mod tests {
             .find(|unit| unit.identifier() == "caller")
             .unwrap();
         for cap in [1, 2] {
-            let result = outgoing(
+            let result = outgoing_in_query(
                 &rust,
                 &caller,
                 CallRelationLimits {
@@ -858,12 +1133,16 @@ mod tests {
             );
             if cap == 1 {
                 assert!(result.truncated, "{result:?}");
-                assert_eq!(
-                    result.budget_refusals,
-                    [CallRelationBudgetRefusal::Candidates {
-                        consumed: 1,
-                        limit: 1
-                    }]
+                assert!(result.budget_refusals.is_empty(), "{result:?}");
+                assert!(
+                    result.diagnostics.iter().any(|diagnostic| {
+                        diagnostic.code == CallRelationDiagnosticCode::CandidateLimit
+                            && matches!(
+                                diagnostic.facts.payload,
+                                CallRelationDiagnosticPayload::RustCandidateBound { limit: 1 }
+                            )
+                    }),
+                    "{result:?}"
                 );
                 assert_eq!(result.sites.len(), 1, "{result:?}");
             } else {
@@ -882,7 +1161,7 @@ mod tests {
             .into_iter()
             .find(|unit| unit.identifier() == "caller")
             .expect("caller declaration");
-        let result = outgoing(
+        let result = outgoing_in_query(
             &rust,
             &caller,
             limits(),
@@ -959,7 +1238,7 @@ mod tests {
             .iter()
             .find(|unit| unit.identifier() == "f")
             .unwrap();
-        let result = outgoing(
+        let result = outgoing_in_query(
             &rust,
             caller,
             limits(),
@@ -976,7 +1255,7 @@ mod tests {
             .iter()
             .find(|unit| unit.identifier() == "dynamic")
             .unwrap();
-        let result = outgoing(
+        let result = outgoing_in_query(
             &rust,
             caller,
             limits(),
@@ -1006,7 +1285,7 @@ mod tests {
             .into_iter()
             .find(|unit| unit.identifier() == "empty")
             .expect("empty declaration");
-        let result = outgoing(
+        let result = outgoing_in_query(
             &rust,
             &empty,
             limits(),
@@ -1025,7 +1304,7 @@ mod tests {
             .into_iter()
             .find(|unit| unit.identifier() == "opaque")
             .expect("opaque declaration");
-        let result = outgoing(
+        let result = outgoing_in_query(
             &rust,
             &opaque,
             limits(),
@@ -1054,7 +1333,7 @@ mod tests {
             .into_iter()
             .find(|unit| unit.identifier() == "caller")
             .expect("caller declaration");
-        let result = outgoing(
+        let result = outgoing_in_query(
             &rust,
             &caller,
             limits(),
@@ -1074,7 +1353,7 @@ mod tests {
         );
         let cancellation = CancellationToken::new();
         cancellation.cancel();
-        let result = outgoing(
+        let result = outgoing_in_query(
             &rust,
             &caller,
             limits(),
@@ -1099,7 +1378,7 @@ mod tests {
             .into_iter()
             .find(|unit| unit.identifier() == "caller")
             .expect("caller declaration");
-        let full = outgoing(
+        let full = outgoing_in_query(
             &rust,
             &caller,
             limits(),

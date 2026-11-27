@@ -121,7 +121,7 @@ pub(crate) mod rust_departing_root_tests {
             "src/lib.rs",
             "src/Cargo.toml",
             "PathAbsent",
-            "DeclarationFacts",
+            "RustDeclarationPlacements",
             "WorkspaceOverlayMembership",
         ] {
             assert!(
@@ -129,6 +129,10 @@ pub(crate) mod rust_departing_root_tests {
                 "missing {dependency}: {keys:?}"
             );
         }
+        assert!(
+            !rendered.contains("DeclarationFacts"),
+            "same-file declaration_facts should use FileState instead of per-declaration DeclarationFacts: {keys:?}"
+        );
 
         assert_eq!(
             reads.digest(),
@@ -596,7 +600,9 @@ fn emit(mut target: u32, value: u32) {
                 &prepared,
                 &blob_key,
                 &cancellation,
-                &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
+                &brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget::new(
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
+                ),
             )
             .unwrap()
             .expect("parse-time preparation completes");
@@ -1191,6 +1197,289 @@ fn emit(mut target: u32, value: u32) {
                     .unwrap_or_else(|| panic!("procedure {index} has a head row"))
             })
             .collect()
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "9485f66233f5: a flow larger than the optional allowance reached cache admission"
+    )]
+    fn rust_partial_flow_reuse_matches_fresh_rows_across_comment_edits() {
+        use brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget;
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+
+        let base = "pub fn id(x: u32) -> u32 { x }\n\
+            pub fn second(x: u32) -> u32 { let y = x; y }\n";
+        let eof = format!("{base}// appended comment\n");
+        let interior = eof.replace("let y", "/* interior comment */ let y");
+        let shifted = interior.replace("pub fn second", "// shifts the next item\npub fn second");
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("lib.rs", base)
+            .build();
+        let file = project.file("lib.rs");
+        let budget = RetentionBudget::new(64 * 1024 * 1024);
+        let warm = AnalyzerStore::open_ephemeral_with_config(&AnalyzerConfig::default(), &budget)
+            .expect("warm store");
+        let epoch = semantic_ir_producer_epoch(&RustSemanticLowerer.identity());
+        warm.ensure_semantic_ir_producer_epoch("rust", &epoch)
+            .unwrap();
+        let prepare_rows =
+            |source: &str, cache: &StoreCacheBudget, cancellation: &CancellationToken| {
+                let key = crate::analyzer::store::BlobKey::unvaried(
+                    Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap(),
+                    "rust",
+                );
+                let prepared = prepare(&file, &Arc::from(source));
+                prepare_parse_time_semantic_ir(
+                    &RustSemanticLowerer,
+                    &file,
+                    &prepared,
+                    &key,
+                    cancellation,
+                    cache,
+                )
+                .unwrap()
+            };
+
+        let write_and_render =
+            |store: &AnalyzerStore, source: &str, prepared: &PreparedSemanticIr| {
+                let oid = Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap();
+                let (blob_id, seal) =
+                    {
+                        let mut conn = store.conn.lock().unwrap();
+                        let tx = conn.transaction().unwrap();
+                        tx.execute(
+                            "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, 'rust', 1)",
+                            [oid.to_string()],
+                        )
+                        .unwrap();
+                        let blob_id = tx.last_insert_rowid();
+                        assert!(
+                            insert_semantic_ir_tx(
+                                &tx,
+                                blob_id,
+                                "rust",
+                                prepared,
+                                &CancellationToken::default()
+                            )
+                            .unwrap()
+                        );
+                        let seal: String = tx.query_row(
+                    "SELECT hex(row_digest) FROM semantic_ir_publications WHERE blob_id=?1",
+                    [blob_id], |row| row.get(0),
+                ).unwrap();
+                        tx.commit().unwrap();
+                        (blob_id, seal)
+                    };
+                let scope = SemanticIrMountScope::new(
+                    WorkspaceMountId::from_root(file.root()),
+                    WorkspaceRelativePath::try_from_path(file.rel_path()).unwrap(),
+                    LanguageDialect::for_path(Language::Rust, file.rel_path()),
+                    ContentIdentity::hash_bytes(source.as_bytes()),
+                );
+                let flows = store
+                    .read_blob_partial_flows(blob_id, &scope)
+                    .expect("stored flows");
+                (seal, format!("{flows:#?}"))
+            };
+        let stop = CancellationToken::new().with_soft_deadline(std::time::Instant::now());
+        assert!(prepare_rows(base, &warm.cache_budget, &stop).is_some());
+        assert_eq!(
+            warm.cache_budget.parse_time_partial_flows.stats().1.entries,
+            0,
+            "a producer that observed a soft deadline must not retain flows"
+        );
+        let running = CancellationToken::default();
+        let base_rows = prepare_rows(base, &warm.cache_budget, &running).expect("base publication");
+        write_and_render(&warm, base, &base_rows.rows);
+        assert_eq!(
+            warm.cache_budget.parse_time_partial_flows.stats().1.entries,
+            2
+        );
+
+        for (source, expected_hits, token) in [
+            (&eof, 2, &stop),
+            (&interior, 1, &running),
+            (&shifted, 1, &running),
+        ] {
+            let fresh = AnalyzerStore::open_ephemeral_with_config(
+                &AnalyzerConfig::default(),
+                &RetentionBudget::retain_nothing(),
+            )
+            .expect("fresh store");
+            fresh
+                .ensure_semantic_ir_producer_epoch("rust", &epoch)
+                .unwrap();
+            let hits = warm.cache_budget.parse_time_partial_flows.hits();
+            let incremental = prepare_rows(source, &warm.cache_budget, token).expect("incremental");
+            let cold = prepare_rows(source, &fresh.cache_budget, &running).expect("fresh");
+            assert_eq!(
+                incremental.rows, cold.rows,
+                "encoded legacy rows differ for {source}"
+            );
+            assert_eq!(
+                write_and_render(&warm, source, &incremental.rows),
+                write_and_render(&fresh, source, &cold.rows),
+                "sealed row digests or decoded flows differ for {source}",
+            );
+            assert_eq!(
+                warm.cache_budget.parse_time_partial_flows.hits() - hits,
+                expected_hits,
+                "{source}"
+            );
+        }
+        let minimum_charge = brokk_bifrost_core::retention_budget::ENTRY_OVERHEAD_BYTES
+            + size_of::<StableDigest>()
+            + size_of::<crate::analyzer::semantic::SourceAnchor>()
+            + size_of::<ProcedurePartialFlows>();
+        let too_small = StoreCacheBudget::new(&RetentionBudget::for_test_capacity(
+            minimum_charge as u64 - 1,
+        ));
+        assert!(!too_small.parse_time_partial_flows.can_retain());
+        let tiny_budget = RetentionBudget::for_test_capacity(minimum_charge as u64);
+        let tiny_cache = StoreCacheBudget::new(&tiny_budget);
+        assert!(tiny_cache.parse_time_partial_flows.can_retain());
+        let oversized = prepare_rows(base, &tiny_cache, &running).expect("oversized flow result");
+        assert_eq!(oversized.rows, base_rows.rows);
+        let oversized_stats = tiny_cache.parse_time_partial_flows.stats().1;
+        assert_eq!(oversized_stats.entries, 0);
+        assert_eq!(oversized_stats.refused_admissions, 0);
+
+        let cache = warm.cache_budget.parse_time_partial_flows.clone();
+        drop(warm);
+        let cached_bytes = cache.stats().1.accounted_bytes;
+        assert!(
+            cached_bytes > 0,
+            "the last flow cache handle still owns its entries"
+        );
+        let used_before_drop = budget.accounted_bytes();
+        drop(cache);
+        assert!(budget.accounted_bytes() <= used_before_drop - cached_bytes);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "997ffa67029c: parity coverage omitted the solver's reads from a local callee"
+    )]
+    fn rust_partial_flow_reuse_invalidates_the_caller_after_a_local_write_changes() {
+        use crate::analyzer::semantic::{
+            CallTargetDispatch, CallableTarget, CallableTargetResolution, ProofStatus,
+            SemanticCapabilities, SemanticGapDischarge, SemanticGapImpacts, SemanticGapSubject,
+            SemanticProviderError,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic::service::SemanticAdapterIdentity;
+        use brokk_bifrost_analysis::analyzer::store::cache_budget::StoreCacheBudget;
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+
+        // The Rust parse-time lowerer leaves ordinary dispatch unresolved.
+        // Supply one proven local call in the fixture, and keep the bodies,
+        // memory facts, call continuations and source mapping from the adapter.
+        struct ProvenLocalFixture;
+        impl ProgramSemanticsLowerer for ProvenLocalFixture {
+            fn identity(&self) -> SemanticAdapterIdentity {
+                RustSemanticLowerer.identity()
+            }
+
+            fn capabilities(&self) -> SemanticCapabilities {
+                RustSemanticLowerer.capabilities()
+            }
+
+            fn lower(
+                &self,
+                file: &ProjectFile,
+                prepared: &PreparedSyntaxTree,
+                budget: &SemanticBudget,
+                cancellation: &CancellationToken,
+                owner: &RetentionBudget,
+            ) -> Result<SemanticOutcome<Vec<ProcedureSemanticsParts>>, SemanticProviderError>
+            {
+                RustSemanticLowerer
+                    .lower(file, prepared, budget, cancellation, owner)
+                    .map(|outcome| {
+                        outcome.map(|mut parts| {
+                            let [caller, callee] = parts.as_mut_slice() else {
+                                panic!("the fixture has exactly two procedures");
+                            };
+                            let [call] = caller.call_sites.as_mut_slice() else {
+                                panic!("the caller has exactly one call site");
+                            };
+                            assert!(call.normal_continuation.target().is_some());
+                            assert!(!call.arguments.is_empty());
+                            call.declared_targets =
+                                CallableTargetResolution::Proven(CallableTarget::Local(callee.id));
+                            caller.evidence_rows[call.target_evidence.index()].proof =
+                                ProofStatus::Proven;
+                            for gap in &mut caller.gaps {
+                                if gap.subject == SemanticGapSubject::CallSite(call.id)
+                                    && gap.capability == SemanticCapability::Calls
+                                {
+                                    // Preserve dense gap references while replacing the
+                                    // dispatch obligation with the unresolved syntax fact.
+                                    gap.capability = SemanticCapability::CallableReferences;
+                                    gap.dispatch = CallTargetDispatch::Unspecified;
+                                    gap.discharge = SemanticGapDischarge::None;
+                                    gap.impacts =
+                                        SemanticGapImpacts::for_gap(gap.capability, gap.subject);
+                                }
+                            }
+                            caller.footprint_coverage.call_target_obligations.clear();
+                            caller.call_control_coverage.call_target_obligations.clear();
+                            parts
+                        })
+                    })
+            }
+        }
+
+        let base = "struct Pair { left: u32, next: u32 }
+fn caller(pair: &mut Pair, value: u32) -> u32 {
+    callee(pair, value);
+    pair.left
+}
+fn callee(pair: &mut Pair, value: u32) {
+    pair.left = value;
+}
+";
+        let edit = base.replace("pair.left = value", "pair.next = value");
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file("lib.rs", base)
+            .build();
+        let file = project.file("lib.rs");
+        let warm = StoreCacheBudget::new(&RetentionBudget::for_test_capacity(16 * 1024 * 1024));
+        let prepare_rows = |source: &str, cache: &StoreCacheBudget| {
+            let syntax = prepare(&file, &Arc::from(source));
+            let key = crate::analyzer::store::BlobKey::unvaried(
+                Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap(),
+                "rust",
+            );
+            let produced = prepare_parse_time_semantic_ir(
+                &ProvenLocalFixture,
+                &file,
+                &syntax,
+                &key,
+                &CancellationToken::default(),
+                cache,
+            )
+            .unwrap()
+            .expect("fixture preparation");
+            assert!(
+                produced.lowered.is_some(),
+                "fixture IR must validate: {:?}",
+                produced.rows
+            );
+            produced
+        };
+        prepare_rows(base, &warm);
+        prepare_rows(&format!("{base}// EOF comment\n"), &warm);
+        let hits = warm.parse_time_partial_flows.hits();
+        assert_eq!(hits, 2, "both procedures must be reusable before the edit");
+
+        let incremental = prepare_rows(&edit, &warm);
+        let fresh = StoreCacheBudget::new(&RetentionBudget::retain_nothing());
+        assert_eq!(incremental.rows, prepare_rows(&edit, &fresh).rows);
+        assert_eq!(
+            warm.parse_time_partial_flows.hits(),
+            hits,
+            "the unchanged caller must verify the callee's changed write",
+        );
     }
 
     /// Partial flows survive the write and the read: each procedure's ports,
@@ -3023,57 +3312,53 @@ fn emit(target: &mut Target, value: u32) -> u32 {
             .store
             .read_semantic_ir(changed.blob_id, &changed.scope)
             .unwrap();
-        let mut changed_fields = Vec::new();
-        macro_rules! compare_field {
-            ($field:ident) => {
-                if format!("{:?}", original_base[1].$field)
-                    != format!("{:?}", changed_base[1].$field)
-                {
-                    changed_fields.push(stringify!($field));
-                }
-            };
+        assert_eq!(original_base.len(), changed_base.len());
+        // Source mappings carry content-bound AST identities (#13639). Normalize
+        // only those identities away (preserving whether each mapping has one)
+        // and compare the entire ProcedureSemanticsParts struct so every
+        // persisted base row family (including source_mappings,
+        // program_point_sources, cleanup_chains, and
+        // go_predeclared_builtin_assumptions) is checked without omissions.
+        for (orig_proc, chg_proc) in original_base.iter().zip(&changed_base) {
+            let mut orig_norm = orig_proc.clone();
+            let mut chg_norm = chg_proc.clone();
+            assert_eq!(
+                orig_norm.source_mappings.len(),
+                chg_norm.source_mappings.len(),
+                "source_mappings length must stay equal for {:?}",
+                orig_norm.id
+            );
+            for (a, b) in orig_norm
+                .source_mappings
+                .iter_mut()
+                .zip(chg_norm.source_mappings.iter_mut())
+            {
+                assert_eq!(
+                    a.ast_identity.is_some(),
+                    b.ast_identity.is_some(),
+                    "source_mapping {:?} AST identity presence must match",
+                    a.id
+                );
+                a.ast_identity = None;
+                b.ast_identity = None;
+            }
+            assert_eq!(
+                orig_norm.program_point_sources, chg_norm.program_point_sources,
+                "program_point_sources must stay equal for {:?}",
+                orig_norm.id
+            );
+            assert_eq!(
+                format!("{:?}", orig_norm.cleanup_chains),
+                format!("{:?}", chg_norm.cleanup_chains),
+                "cleanup_chains must stay equal for {:?}",
+                orig_norm.id
+            );
+            assert_eq!(
+                format!("{orig_norm:?}"),
+                format!("{chg_norm:?}"),
+                "every persisted base row family must be identical apart from content-bound AST identities"
+            );
         }
-        compare_field!(declared_result_classes);
-        compare_field!(id);
-        compare_field!(locator);
-        compare_field!(source_range_holes);
-        compare_field!(lexical_parent);
-        compare_field!(kind);
-        compare_field!(properties);
-        compare_field!(footprint_coverage);
-        compare_field!(call_control_coverage);
-        compare_field!(source);
-        compare_field!(evidence);
-        compare_field!(values);
-        compare_field!(allocations);
-        compare_field!(memory_locations);
-        compare_field!(captures);
-        compare_field!(call_sites);
-        compare_field!(source_mappings);
-        compare_field!(statement_entries);
-        compare_field!(loop_sites);
-        compare_field!(evidence_rows);
-        compare_field!(gaps);
-        compare_field!(blocks);
-        compare_field!(points);
-        compare_field!(control_edges);
-        compare_field!(guard_facts);
-        compare_field!(switch_facts);
-        compare_field!(drops);
-        compare_field!(move_outs);
-        compare_field!(scope_ends);
-        compare_field!(pointer_origins);
-        compare_field!(pointer_aliases);
-        compare_field!(pointer_accesses);
-        compare_field!(pointer_invalidations);
-        compare_field!(incomplete_facts);
-        compare_field!(receiver_type_facts);
-        compare_field!(guarded_pattern_projections);
-        assert_eq!(
-            original.artifact.procedures()[1].parts_materialization_id(),
-            changed.artifact.procedures()[1].parts_materialization_id(),
-            "the refused base should be stable; differing fields: {changed_fields:?}"
-        );
         let original =
             original.artifact.procedures()[1].candidate_macro_alternate_materialization_id();
         let changed =

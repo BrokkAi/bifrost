@@ -335,12 +335,23 @@ impl RustInventoryReadinessMemo {
 // Summary completeness describes name resolution, not enumeration. Unresolved
 // imports and open exports are precisely why U must enumerate unresolved impls.
 // Require published summaries and complete file/unit inventories instead.
+// Look up the live parsed publication per selected file so SQLite does not
+// materialize the live workspace view to check for missing publications.
+// The Topology* bits keep their positions and labels, which receipts hash.
+// They now read the summary header and context that the trait rows come from.
+// The writer copies both flags from the topology it publishes (its
+// publication-flag differential), so on intact evidence each pair of reasons
+// appears together exactly as before and the receipt digests do not change.
+// The selected-publication fill admits only complete summaries, so the
+// TopologyUnpublished bit can no longer fire. Its slot stays because the
+// readiness layout is hashed into receipts; removing it is a digest change.
 const READINESS: &str = "SELECT
  EXISTS(SELECT 1 FROM selected_workspace_revisions WHERE lang='rust'),
  NOT EXISTS(SELECT 1 FROM selected_workspace_file_versions f
- LEFT JOIN live_workspace_files live ON live.file_id=f.file_version_id
- LEFT JOIN source_fact_manifests seal ON seal.blob_id=live.blob_id
- WHERE f.lang='rust' AND (live.blob_id IS NULL OR seal.publication_state IS NOT 'complete')),
+ WHERE f.lang='rust' AND NOT EXISTS(
+   SELECT 1 FROM live_workspace_files live
+   CROSS JOIN source_fact_manifests seal ON seal.blob_id=live.blob_id
+   WHERE live.file_id=f.file_version_id AND seal.publication_state='complete')),
  NOT EXISTS(SELECT 1 FROM selected_workspace_revisions s
  CROSS JOIN workspace_source_refusals r ON r.workspace_id=s.workspace_id AND r.lang=s.lang AND r.generation=s.generation
  WHERE s.lang='rust' AND r.valid_from<=s.revision AND (r.valid_until IS NULL OR s.revision<r.valid_until)),
@@ -353,14 +364,14 @@ const READINESS: &str = "SELECT
  JOIN resolution_unit_summaries s ON s.summary_id=u.summary_id
  WHERE s.derivation_identity<>?1 OR s.publication_state<>'complete'),
  NOT EXISTS(SELECT 1 FROM selected_rust_unit_summaries u
- JOIN rust_crate_topologies t ON t.topology_id=u.topology_id
- WHERE t.publication_state<>'complete'),
+ JOIN resolution_unit_summaries s ON s.summary_id=u.summary_id
+ WHERE s.publication_state<>'complete'),
  NOT EXISTS(SELECT 1 FROM selected_rust_unit_summaries u
  LEFT JOIN rust_resolution_unit_summary_contexts c ON c.summary_id=u.summary_id
  WHERE c.inventory_complete IS NOT 1),
  NOT EXISTS(SELECT 1 FROM selected_rust_unit_summaries u
- JOIN rust_crate_topologies t ON t.topology_id=u.topology_id
- WHERE t.inventory_complete<>1)
+ LEFT JOIN rust_resolution_unit_summary_contexts c ON c.summary_id=u.summary_id
+ WHERE c.inventory_complete IS NOT 1)
  -- An intentionally unavailable target publishes no topology, so no crate flag
  -- records its unseen placements. A workspace-wide inventory cannot name the
  -- affected files, so the target set fails it closed (#13400).
@@ -370,6 +381,11 @@ const READINESS: &str = "SELECT
  JOIN rust_package_unavailable_targets u ON u.route_set_id=p.route_set_id
  WHERE s.lang='rust')
 ";
+/// The readiness projection, for comparison with its frozen predecessor.
+#[doc(hidden)]
+pub fn readiness_sql() -> &'static str {
+    READINESS
+}
 
 impl AnalyzerStore {
     /// None means cancellation, budget exhaustion, or an unsupported question.
@@ -377,9 +393,9 @@ impl AnalyzerStore {
     /// and unpublished summaries return no rows.
     /// Empty successful inventories carry a normal domain-separated digest.
     /// Imports and occurrences include every live published file, including files
-    /// with unknown placement or unit, as possibly belonging to any unit. Only
-    /// unresolved impls require published selected summaries and crate topologies;
-    /// incomplete unit or topology inventories return their sound rows with typed
+    /// with unknown placement or unit, as possibly belonging to any unit. The
+    /// unresolved impls require published selected summaries. Incomplete crate
+    /// inventories return their sound rows with typed
     /// incompleteness. Unresolved names do not prevent enumeration.
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn rust_inventory_answer(

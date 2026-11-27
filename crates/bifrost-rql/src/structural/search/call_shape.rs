@@ -30,17 +30,21 @@ use brokk_bifrost_core::analyzer::structural::callable::{
     CallKind, CallShapeCoverage, CalleeProvenance, CalleeProvenanceFact, CalleeTypeShape,
 };
 
-/// Acquire a step-local semantic context only for shapes requiring admission.
-pub(super) fn has_candidate_macro_input(analyzer: &dyn IAnalyzer, rows: &[PipelineRow]) -> bool {
+/// Acquire a step-local semantic context whenever any call-shape input needs
+/// macro admission or Go multi-result sole-argument expansion. Keeping this
+/// predicate invariant per row prevents an unrelated batch row from changing
+/// another row's `argument_count`.
+pub(super) fn needs_semantic_context(analyzer: &dyn IAnalyzer, rows: &[PipelineRow]) -> bool {
     rows.iter().any(|row| {
-        let (file, range, facts) = match &row.value {
+        let (file, range, facts, known_node) = match &row.value {
             PipelineValue::StructuralMatch(seed) => (
                 &seed.file,
                 seed.facts.node(seed.fact_match.node).range,
                 Some(Arc::clone(&seed.facts)),
+                Some(seed.fact_match.node),
             ),
-            PipelineValue::Occurrence(value) => (value.file(), value.row.range, None),
-            PipelineValue::CallSite(site) => (&site.0.file, site.0.range, None),
+            PipelineValue::Occurrence(value) => (value.file(), value.row.range, None, None),
+            PipelineValue::CallSite(site) => (&site.0.file, site.0.range, None, None),
             _ => return false,
         };
         let Some(facts) = facts.or_else(|| {
@@ -51,13 +55,29 @@ pub(super) fn has_candidate_macro_input(analyzer: &dyn IAnalyzer, rows: &[Pipeli
         }) else {
             return false;
         };
-        innermost_call_for_range(&facts, range)
+        let call_id = known_node
+            .filter(|&node| facts.node(node).kind.satisfies(NormalizedKind::Call))
+            .map(|node| spawn_operand_call(&facts, node).unwrap_or(node))
+            .or_else(|| innermost_call_for_range(&facts, range));
+        call_id
             .and_then(|id| {
-                crate::analyzer::usages::call_shape::call_shape_for_call(&facts, file, id, None)
+                let report = crate::analyzer::usages::call_shape::call_shape_for_call(
+                    &facts, file, id, None,
+                )?;
+                Some(
+                    report.outcome.coverage == CallShapeCoverage::CandidateMacroDerived
+                        || (crate::analyzer::common::language_for_file(file) == Language::Go
+                            && matches!(
+                                report.arguments.as_slice(),
+                                [argument]
+                                    if !argument.spread
+                                        && argument.name.is_none()
+                                        && innermost_call_for_range(&facts, argument.range)
+                                            .is_some_and(|inner| inner != id)
+                            )),
+                )
             })
-            .is_some_and(|report| {
-                report.outcome.coverage == CallShapeCoverage::CandidateMacroDerived
-            })
+            .unwrap_or(false)
     })
 }
 
@@ -82,7 +102,7 @@ pub(super) fn call_shape_expansions_for_input(
     limits: CodeQueryExecutionLimits,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
-    reported_suppressed_shapes: &mut HashSet<String>,
+    reported_suppressed_shapes: &mut HashSet<(ProjectFile, String)>,
     cache_profile: &mut Option<QueryCacheProfile>,
     shared_budget_exhausted: &mut bool,
 ) -> Vec<PipelineExpansion> {
@@ -288,52 +308,12 @@ pub(super) fn call_shape_expansions_for_input(
             });
         }
     }
-    let outcome = &report.outcome;
-    if !outcome.coverage.is_exact()
-        && reported_suppressed_shapes.insert(outcome.site_ast_id.clone())
-    {
-        diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-                has_non_utf8_refusal: false,
-                refusal_sites: Default::default(),
-                call_relation_facts: None,
-                uses_omissions: Vec::new(),
-            incompleteness: Incompleteness::Content,
-            related: Vec::new(),
-            source: None,
-            code: CodeQueryDiagnosticCode::CallShapeCoverageIncomplete,
-            impact: CodeQueryDiagnosticImpact::Incomplete,
-            branch: Vec::new(),
-            language: crate::analyzer::common::language_for_file(&outcome.file).config_label(),
-            message: brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
-                format_args!(
-                    "call_shape coverage is {} at {}:{} (site_ast_id={}), so the argument-group, argument and binding rows this shape heads were suppressed rather than emitted empty{}",
-                    outcome.coverage.label(),
-                    crate::path_utils::workspace_relative_slash_path(outcome.file.rel_path()),
-                    outcome.range.start_line,
-                    outcome.site_ast_id,
-                    if refusals.is_empty() {
-                        String::new()
-                    } else {
-                        format!(
-                            "; candidate macro refusals: {}",
-                            crate::analyzer::semantic::service::candidate_macro_refusal_detail(&refusals)
-                        )
-                    },
-                ),
-                format_args!(
-                    "call_shape coverage is {} at {}:{} (site_ast_id={}); candidate macro refusals",
-                    outcome.coverage.label(),
-                    crate::path_utils::workspace_relative_slash_path(outcome.file.rel_path()),
-                    outcome.range.start_line,
-                    outcome.site_ast_id
-                ),
-                refusals.iter(),
-            ),
-        exhausted_roots: Vec::new(),
-            withheld_rows_path: None,
- step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
-        }));
-    }
+    report_suppressed_call_shape(
+        &report.outcome,
+        &refusals,
+        diagnostics,
+        reported_suppressed_shapes,
+    );
     let value = CallShapeValue {
         report: Arc::new(report),
         seed: traces.first().map(|trace| Arc::clone(&trace.seed)),
@@ -342,6 +322,69 @@ pub(super) fn call_shape_expansions_for_input(
         fixed_array_invocation: None,
     };
     vec![pipeline_expansion(PipelineValue::CallShape(value))]
+}
+
+/// Resolve, in one resolver batch per file, the callees that the Python rows
+/// of one `call_shape` step are about to ask for.
+///
+/// [`call_shape_expansions_for_input`] resolves a Python call's callee to tell
+/// a constructor from a function call. Asked one row at a time, every call
+/// opens its own resolver operation, and an operation derives data whose size
+/// follows the file (the module's initialization order, its parse tree). A
+/// step over every call of a file then costs calls times file size: 1,179
+/// calls in one 3,000-line test file took minutes (#14721). A batch pays that
+/// setup once per file.
+///
+/// Only a row whose own match is a call node is batched, so this pass costs
+/// one step per row. A row that needs a facts lookup or a search for its
+/// enclosing call, and any late miss, still resolves on demand. `limit` is the
+/// number of rows the step can still emit, under its own output limit and the
+/// query's remaining row budget; each input row yields at most one shape, so
+/// rows past it are left to that on-demand path as well.
+pub(super) fn prefetch_python_callees(
+    analyzer: &dyn IAnalyzer,
+    rows: &[PipelineRow],
+    limit: usize,
+    bindings: &mut CallBindingCache,
+    cancellation: Option<&CancellationToken>,
+) {
+    let mut files = Vec::<(&ProjectFile, Vec<Range>)>::new();
+    let mut indices = HashMap::default();
+    for row in rows.iter().take(limit) {
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return;
+        }
+        let PipelineValue::StructuralMatch(seed) = &row.value else {
+            continue;
+        };
+        if crate::analyzer::common::language_for_file(&seed.file) != Language::Python {
+            continue;
+        }
+        let node = seed.fact_match.node;
+        if !seed.facts.node(node).kind.satisfies(NormalizedKind::Call) {
+            continue;
+        }
+        let Some(callee) = crate::analyzer::usages::call_shape::call_site_callee_range(
+            &seed.facts,
+            spawn_operand_call(&seed.facts, node).unwrap_or(node),
+        ) else {
+            continue;
+        };
+        let next = files.len();
+        let index = *indices.entry(&seed.file).or_insert(next);
+        if index == next {
+            files.push((&seed.file, Vec::new()));
+        }
+        files[index].1.push(callee);
+    }
+    for (file, ranges) in files {
+        // A batch reads and parses its file before it resolves anything, so a
+        // cancelled step must not start the next file.
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return;
+        }
+        bindings.prefetch_call_targets_in_file(analyzer, file, ranges, cancellation);
+    }
 }
 
 /// Attach the resolver's exact external identity to a call shape only when a
@@ -457,4 +500,121 @@ pub(super) fn call_argument_expansions(value: &CallArgumentGroupValue) -> Vec<Pi
             }))
         })
         .collect()
+}
+
+fn report_suppressed_call_shape(
+    outcome: &crate::analyzer::usages::call_shape::CallShapeOutcome,
+    refusals: &[crate::analyzer::semantic::service::CandidateMacroRefusalEvidence],
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    reported_suppressed_shapes: &mut HashSet<(ProjectFile, String)>,
+) {
+    if !outcome.coverage.is_exact()
+        && reported_suppressed_shapes.insert((outcome.file.clone(), outcome.site_ast_id.clone()))
+    {
+        diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            origin_paths: DiagnosticOriginPaths::single_file(&outcome.file),
+            ambiguity_sites: Vec::new(),
+            has_non_utf8_refusal: false,
+            refusal_sites: Default::default(),
+            call_relation_facts: None,
+            uses_omissions: Vec::new(),
+            incompleteness: Incompleteness::Content,
+            related: Vec::new(),
+            source: None,
+            code: CodeQueryDiagnosticCode::CallShapeCoverageIncomplete,
+            impact: CodeQueryDiagnosticImpact::Incomplete,
+            branch: Vec::new(),
+            language: crate::analyzer::common::language_for_file(&outcome.file).config_label(),
+            message: brokk_bifrost_core::bounded_output::bounded_diagnostic_items(
+                format_args!(
+                    "call_shape coverage is {} at {}:{} (site_ast_id={}), so the argument-group, argument and binding rows this shape heads were suppressed rather than emitted empty{}",
+                    outcome.coverage.label(),
+                    crate::path_utils::workspace_relative_slash_path(outcome.file.rel_path()),
+                    outcome.range.start_line,
+                    outcome.site_ast_id,
+                    if refusals.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "; candidate macro refusals: {}",
+                            crate::analyzer::semantic::service::candidate_macro_refusal_detail(refusals)
+                        )
+                    },
+                ),
+                format_args!(
+                    "call_shape coverage is {} at {}:{} (site_ast_id={}); candidate macro refusals",
+                    outcome.coverage.label(),
+                    crate::path_utils::workspace_relative_slash_path(outcome.file.rel_path()),
+                    outcome.range.start_line,
+                    outcome.site_ast_id
+                ),
+                refusals.iter(),
+            ),
+            exhausted_roots: Vec::new(),
+            withheld_rows_path: None,
+            step_index: None,
+            step_op: None,
+            no_rows_reason: None,
+            cause_codes: Vec::new(),
+        }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::inline_project::InlineTestProject;
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#15246: byte-identical calls in separate files share an AST ID but each suppresses its own rows"
+    )]
+    fn suppressed_call_shapes_are_reported_once_per_file() {
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("a.py", "f(42)\n")
+            .file("b.py", "f(42)\n")
+            .build();
+        let workspace = project.workspace_analyzer(Default::default());
+        let analyzer = workspace.analyzer();
+        let mut diagnostics = Vec::new();
+        let mut seen = HashSet::default();
+        let mut shared_id: Option<String> = None;
+        for path in ["a.py", "b.py"] {
+            let file = project.file(path);
+            let facts = analyzer
+                .structural_fact_providers()
+                .into_iter()
+                .find_map(|provider| provider.structural_facts(&file))
+                .expect("Python structural facts");
+            let call = facts
+                .nodes()
+                .iter()
+                .enumerate()
+                .find(|(_, node)| node.kind.satisfies(NormalizedKind::Call))
+                .map(|(id, _)| u32::try_from(id).unwrap())
+                .expect("written call");
+            let mut outcome =
+                crate::analyzer::usages::call_shape::call_shape_for_call(&facts, &file, call, None)
+                    .expect("written call shape")
+                    .outcome;
+            assert_eq!(
+                shared_id
+                    .get_or_insert_with(|| outcome.site_ast_id.clone())
+                    .as_str(),
+                outcome.site_ast_id.as_str()
+            );
+            outcome.coverage = CallShapeCoverage::Partial;
+            for _ in 0..2 {
+                report_suppressed_call_shape(&outcome, &[], &mut diagnostics, &mut seen);
+            }
+        }
+        assert_eq!(diagnostics.len(), 2);
+        for (diagnostic, path) in diagnostics.iter().zip(["a.py", "b.py"]) {
+            assert_eq!(
+                diagnostic.origin_paths(),
+                &DiagnosticOriginPaths::single_portable_path(path)
+            );
+        }
+    }
 }

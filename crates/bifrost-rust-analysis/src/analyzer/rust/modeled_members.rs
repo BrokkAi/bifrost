@@ -71,6 +71,7 @@ pub(crate) struct UfcsTrait<'tree> {
 
 /// Declaration identity and the implementation evidence proved at this probe.
 /// A trait declaration alone never closes its implementation set.
+#[derive(Debug)]
 pub(crate) struct SelectedMember {
     /// Type-level dereferences proved by selection, independent of flow admission.
     pub receiver_steps: usize,
@@ -82,6 +83,9 @@ pub(crate) struct SelectedMember {
     /// selection narrowed them (#13916). Model consumers bind this record.
     pub external_member_identity:
         Option<brokk_bifrost_analysis::analyzer::resolution::ExternalMemberIdentity>,
+    /// True when a scoped receiverful selection already proved the explicit
+    /// first argument's nominal owner matches the requested receiver owner.
+    pub explicit_self_verified: bool,
 }
 
 impl SelectedMember {
@@ -126,6 +130,39 @@ pub(crate) fn select<'analyzer>(
     receiver_application: Option<&TypeRef>,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
 ) -> Option<SelectedMember> {
+    select_with_explicit_self_cache(
+        analyzer,
+        file,
+        source,
+        site,
+        owner,
+        has_receiver,
+        parameter_count,
+        factory,
+        operation,
+        named_trait,
+        receiver_application,
+        cancellation,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_with_explicit_self_cache<'analyzer>(
+    analyzer: &'analyzer dyn IAnalyzer,
+    file: &ProjectFile,
+    source: &str,
+    site: &ResolvedReferenceSite,
+    owner: &str,
+    has_receiver: bool,
+    parameter_count: u32,
+    factory: &native_points::RustDefinitionOperationFactory<'analyzer>,
+    operation: &mut SelectedResolutionOperation<'analyzer, '_>,
+    named_trait: Option<&UfcsTrait<'_>>,
+    receiver_application: Option<&TypeRef>,
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+    explicit_self_cache: Option<&mut Option<Option<TypeRef>>>,
+) -> Option<SelectedMember> {
     use brokk_bifrost_core::analyzer::model::DispatchExtensibility;
     let uncancelled = analyzer.active_query_cancellation().unwrap_or_default();
     let cancellation = cancellation.unwrap_or(&uncancelled);
@@ -150,7 +187,6 @@ pub(crate) fn select<'analyzer>(
         .map(|(_, member)| member)
         .or_else(|| callee.child_by_field_name("name"))?;
     let member = rust_node_text(terminal, source);
-    let receiver_facts = super::semantic::RustReceiverTypeFacts::from_tree(source, tree);
     let expression = method.map(|(receiver, _)| receiver);
     let application = SemanticModelCallApplication::positional(parameter_count);
     let callable_on = |declaring: &SemanticModelSymbol| {
@@ -186,6 +222,7 @@ pub(crate) fn select<'analyzer>(
             owner: owner.qualified_name.clone(),
             extensibility: DispatchExtensibility::Open,
             external_member_identity: None,
+            explicit_self_verified: false,
         });
     }
     // Scope must be known before certifying even an inherent family: a
@@ -195,6 +232,7 @@ pub(crate) fn select<'analyzer>(
     let mut unadmitted_receiver_deref = false;
     let mut receiver_steps = 0;
     let mut adjustments = Vec::new();
+    let mut explicit_self_verified = false;
     let candidates = if let Some(named) = named_trait {
         overlay
             .callable_owners_on_surface(&active, &owner, member)?
@@ -202,91 +240,90 @@ pub(crate) fn select<'analyzer>(
             .filter(|candidate| candidate.owner.qualified_name == named.owner)
             .collect::<Vec<_>>()
     } else {
-        let prelude = operation.rust_prelude_for_caller(file.rel_path(), cancellation)
-        .unwrap_or_else(|error| {
-            eprintln!("reading selected Rust trait prelude: {error}");
-            analyzer.record_query_incomplete(
-                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StoreFailure(error),
-            );
-            crate::analyzer::rust::std_types::operational_proof_stop("store_error", brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Provider);
-            None
-        })?;
-        let imports = crate::analyzer::rust::std_types::selected_import_infos(
-            analyzer,
-            operation,
-            file,
-            cancellation,
-        )?;
-        let visible_imports = imports
-            .iter()
-            .filter(|import| {
-                import.path.as_ref().is_some_and(|path| {
-                    rust_import_binder_visible_at_byte(path, terminal.start_byte(), tree)
-                })
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut source_traits = brokk_bifrost_rust::imports::rust_imported_code_units_with(
-            rust.crate_naming_caches(),
-            rust,
-            file,
-            &visible_imports,
-        );
-        let mut external_imports = Vec::new();
-        for import in &visible_imports {
-            let Some((written, focused)) =
-                crate::analyzer::rust::external_calls::import_path_in_tree(import, tree, source)
-            else {
-                continue;
-            };
-            // Selected import definitions include local-module routes and aliases
-            // that the legacy FQ-name adapter cannot normalize by itself.
-            let text = rust_node_text(focused, source);
-            let import_site = ResolvedReferenceSite {
-                path: text.to_owned(),
-                text: text.to_owned(),
-                range: Range {
-                    start_byte: focused.start_byte(),
-                    end_byte: focused.end_byte(),
-                    start_line: focused.start_position().row + 1,
-                    end_line: focused.end_position().row + 1,
-                },
-                focus_start_byte: focused.start_byte(),
-                focus_end_byte: focused.end_byte(),
-            };
-            let query = BoundedReceiverQuery {
-                analyzer,
-                file,
-                source,
-                tree: Some(tree),
-                site: &import_site,
-                budget: INTERACTIVE_TYPE_LOOKUP_BUDGET,
-                cancellation: Some(cancellation),
-            };
-            let resolved = factory.resolve(operation, query);
-            crate::analyzer::rust::std_types::observe_proof_resolution(&resolved);
-            let BoundedResolution::Complete { value, .. } = resolved else {
-                return None;
-            };
-            for definition in value.definitions {
-                if import.is_wildcard {
-                    source_traits.extend(rust.get_direct_children(&definition));
+        // #13024 (A3): For associated/static calls (`expression.is_none()`) on
+        // non-alias owners, the check below returns `None` whenever `owner` has
+        // no callable of the requested receiver form AND no visible modeled
+        // trait has a matching callable. Because `visible(c) && !callable_on(c).is_empty()`
+        // implies `!callable_on(c).is_empty()`, checking the overlay superset
+        // first avoids reading or resolving any file imports when no trait in
+        // the active overlay can possibly match.
+        let prechecked_owner_members =
+            if expression.is_none() && owner.kind != SemanticModelSymbolKind::TypeAlias {
+                let direct = overlay.members_of_in_family(&owner.id, "rust");
+                let owner_has_requested_form = direct.records.iter().any(|record| {
+                    record.name == member
+                        && symbol_kind_is_callable(record.kind)
+                        && record.has_receiver() == has_receiver
+                });
+                if !owner_has_requested_form {
+                    let memo = rust
+                        .inner
+                        .active_query_request_memo::<ModeledTraitOwnersMemo>()
+                        .unwrap_or_else(|| rust.inner.standalone_request_memo());
+                    let has_any_trait_candidate = memo
+                        .owners(&overlay, analyzer, member)
+                        .ok()
+                        .is_some_and(|candidates| {
+                            candidates
+                                .into_iter()
+                                .any(|candidate| !callable_on(&candidate).records.is_empty())
+                        });
+                    if !has_any_trait_candidate {
+                        return None;
+                    }
                 }
-                source_traits.insert(definition);
-            }
-            if crate::analyzer::rust::external_calls::native_external_root_with_resolver(
-                analyzer,
-                file,
-                source,
-                tree,
-                written.root,
-                None,
-                &imports,
-                |query| factory.resolve(operation, query),
-            ) {
-                external_imports.push(import);
+                Some(direct)
+            } else {
+                None
+            };
+        let receiver_facts = factory.receiver_facts(file, &prepared);
+        let (prelude, imports) =
+            cached_file_prelude_and_imports(analyzer, factory, operation, file, cancellation)?;
+        let mut visible_indices = Vec::new();
+        let mut visible_imports = Vec::new();
+        for (index, import) in imports.iter().enumerate() {
+            if import.path.as_ref().is_some_and(|path| {
+                rust_import_binder_visible_at_byte(path, terminal.start_byte(), tree)
+            }) {
+                visible_indices.push(index);
+                visible_imports.push(import.clone());
             }
         }
+        let route_frame = |operation: &SelectedResolutionOperation<'analyzer, '_>| {
+            rust.retained_operation_read_frame(operation)
+                .map_err(|error| {
+                    rust.inner.record_store_error(error);
+                    super::std_types::unavailable_proof_input(
+                        "modeled_member_route_frame_unavailable",
+                    );
+                })
+                .ok()
+        };
+        let mut source_traits = {
+            let _frame = route_frame(operation)?;
+            brokk_bifrost_rust::imports::rust_imported_code_units_with(
+                rust.crate_naming_caches(),
+                rust,
+                file,
+                &visible_imports,
+            )
+        };
+        let mut external_imports = Vec::new();
+        resolve_visible_imports_batched_memoized(
+            analyzer,
+            rust,
+            file,
+            source,
+            tree,
+            &imports,
+            &visible_imports,
+            visible_indices,
+            factory,
+            operation,
+            cancellation,
+            &mut source_traits,
+            &mut external_imports,
+        )?;
         let lexical = brokk_bifrost_rust::lexical_scope::rust_lexical_scope_index_with(
             rust.inner.adapter().lexical_caches(),
             source,
@@ -353,53 +390,62 @@ pub(crate) fn select<'analyzer>(
             .filter(|import| import.is_wildcard)
             .cloned()
             .collect::<Vec<_>>();
-        for namespace in brokk_bifrost_rust::imports::rust_imported_code_units_with(
-            rust.crate_naming_caches(),
-            rust,
-            file,
-            &wildcard_imports,
-        ) {
-            source_traits.extend(rust.get_direct_children(&namespace));
-        }
-        source_traits.extend(rust.declarations(file).into_iter().filter(|unit| {
-            rust.ranges_of(unit).iter().any(|range| {
-                lexical.item_declaration_visible_at(
-                    unit.identifier(),
-                    range.start_byte,
-                    terminal.start_byte(),
-                )
-            })
-        }));
         let mut source_rivals = Vec::new();
-        for candidate in source_traits
-            .into_iter()
-            .filter(|candidate| candidate.is_class())
         {
-            let is_trait = match brokk_bifrost_rust::graph_support::is_rust_trait_declaration(
-                rust, &candidate,
+            let _frame = route_frame(operation)?;
+            for namespace in brokk_bifrost_rust::imports::rust_imported_code_units_with(
+                rust.crate_naming_caches(),
+                rust,
+                file,
+                &wildcard_imports,
             ) {
-                Ok(is_trait) => is_trait,
-                Err(error) => {
-                    eprintln!("reading source trait candidate {candidate:?}: {error:?}");
-                    crate::analyzer::rust::std_types::cargo_route_proof_stop(
-                        "source_trait_scope_unknown",
-                        &error,
-                    );
-                    return None;
-                }
-            };
-            if is_trait
-                && rust
-                    .get_direct_children(&candidate)
-                    .iter()
-                    .any(|member_candidate| {
-                        member_candidate.is_function() && member_candidate.identifier() == member
-                    })
+                source_traits.extend(rust.get_direct_children(&namespace));
+            }
+            source_traits.extend(rust.declarations(file).into_iter().filter(|unit| {
+                rust.ranges_of(unit).iter().any(|range| {
+                    lexical.item_declaration_visible_at(
+                        unit.identifier(),
+                        range.start_byte,
+                        terminal.start_byte(),
+                    )
+                })
+            }));
+            for candidate in source_traits
+                .into_iter()
+                .filter(|candidate| candidate.is_class())
             {
-                source_rivals.push(candidate);
+                let is_trait = match brokk_bifrost_rust::graph_support::is_rust_trait_declaration(
+                    rust, &candidate,
+                ) {
+                    Ok(is_trait) => is_trait,
+                    Err(error) => {
+                        eprintln!("reading source trait candidate {candidate:?}: {error:?}");
+                        crate::analyzer::rust::std_types::cargo_route_proof_stop(
+                            "source_trait_scope_unknown",
+                            &error,
+                        );
+                        return None;
+                    }
+                };
+                if is_trait
+                    && rust
+                        .get_direct_children(&candidate)
+                        .iter()
+                        .any(|member_candidate| {
+                            member_candidate.is_function()
+                                && member_candidate.identifier() == member
+                        })
+                {
+                    source_rivals.push(candidate);
+                }
             }
         }
-        let resolver = super::std_types::model_proof_resolver(analyzer, factory, operation)?;
+        let resolver = super::std_types::model_proof_resolver(
+            analyzer,
+            factory,
+            operation,
+            Some(cancellation),
+        )?;
         let mut applicability = super::trait_applicability::ModelApplicability::new(
             analyzer,
             rust,
@@ -422,33 +468,108 @@ pub(crate) fn select<'analyzer>(
             .flatten();
         // Static and UFCS paths have no field receiver. Their explicit owner
         // still drives the existing typed trait route (for example From::from).
+        let explicit_first_arg = if expression.is_none() {
+            function
+                .parent()
+                .filter(|node| node.kind() == "call_expression")
+                .and_then(|call| call.child_by_field_name("arguments"))
+                .and_then(|args| args.named_child(0))
+        } else {
+            None
+        };
+        let declared_receiver_ty = expression
+            .and_then(|expression| receiver_facts.declared_receiver_type(source, tree, expression));
+        let mut seeded_lexical_scope = false;
+        let mut bare_unparameterized_qualifier = false;
         let mut receiver_type = receiver_application
             .cloned()
             .or_else(|| {
-                expression
-                    .and_then(|expression| {
-                        receiver_facts.declared_receiver_type(source, tree, expression)
-                    })
-                    .and_then(|ty| applicability.receiver_type(file, source, ty))
+                let ty = declared_receiver_ty?;
+                seeded_lexical_scope = true;
+                applicability.receiver_type(file, source, tree, ty)
             })
             .or_else(|| resolver.modeled_receiver_type(file, expression?))
             .or_else(|| {
                 // Qualified inherent calls have no field receiver. Retain
                 // their explicit typed owner just as selected_receiver_type
-                // already does, including concrete unit arguments.
+                // already does, including concrete unit arguments, and merge
+                // type arguments from the explicit self argument when present.
                 if expression.is_some() {
                     return None;
                 }
-                applicability.receiver_type(file, source, callee.child_by_field_name("path")?)
+                let qualifier = callee.child_by_field_name("path")?;
+                seeded_lexical_scope = true;
+                let (ty, is_bare) = applicability
+                    .qualifier_receiver_type_classified(file, source, tree, qualifier)?;
+                bare_unparameterized_qualifier = is_bare && !has_receiver && named_trait.is_none();
+                Some(ty)
             })
             .unwrap_or_else(|| applicability.abstract_receiver(&owner));
+        if !seeded_lexical_scope {
+            applicability.seed_lexical_scope(
+                file,
+                source,
+                tree,
+                declared_receiver_ty.unwrap_or(callee),
+            );
+        }
+        let written_receiver_ty_node = declared_receiver_ty
+            .or_else(|| {
+                if expression.is_some() {
+                    return None;
+                }
+                let mut qualifier = callee.child_by_field_name("path")?;
+                while qualifier.kind() == "bracketed_type" {
+                    qualifier = qualifier
+                        .child_by_field_name("type")
+                        .or_else(|| qualifier.named_child(0))?;
+                }
+                if qualifier.kind() == "qualified_type" {
+                    qualifier = qualifier.child_by_field_name("type")?;
+                }
+                matches!(
+                    qualifier.kind(),
+                    "generic_type" | "generic_type_with_turbofish" | "slice_type" | "array_type"
+                )
+                .then_some(qualifier)
+            })
+            .or_else(|| {
+                (expression.is_none() && has_receiver)
+                    .then(|| {
+                        explicit_first_arg.and_then(|arg| {
+                            receiver_facts.declared_receiver_type(source, tree, arg)
+                        })
+                    })
+                    .flatten()
+            });
+        let call_arguments = function
+            .parent()
+            .filter(|node| node.kind() == "call_expression")
+            .and_then(|call| call.child_by_field_name("arguments"))
+            .map(|args| {
+                let mut cursor = args.walk();
+                let mut list: Vec<_> = args.named_children(&mut cursor).collect();
+                if has_receiver && callee.kind() != "field_expression" {
+                    list = list.into_iter().skip(1).collect();
+                }
+                list
+            });
         receiver_type = super::std_types::normalized_receiver_application(analyzer, receiver_type)?;
         // An alias's member set is empty. Probe the canonical application,
         // retaining the shared cursor's fully bound arguments above.
         let owner = if owner.kind == SemanticModelSymbolKind::TypeAlias
             && super::call_conversion::modeled_primitive(&owner.qualified_name).is_none()
         {
-            let mut nominal = &receiver_type;
+            let fallback_owner_ty;
+            let mut nominal = if expression.is_some() {
+                &receiver_type
+            } else {
+                fallback_owner_ty = super::std_types::normalized_receiver_application(
+                    analyzer,
+                    applicability.abstract_receiver(&owner),
+                )?;
+                &fallback_owner_ty
+            };
             while let TypeRef::ByRef { element, .. } = nominal {
                 nominal = element;
             }
@@ -456,6 +577,171 @@ pub(crate) fn select<'analyzer>(
         } else {
             owner
         };
+        let owner_members = if expression.is_none() {
+            prechecked_owner_members
+                .or_else(|| Some(overlay.members_of_in_family(&owner.id, "rust")))
+        } else {
+            None
+        };
+        let owner_has_requested_form = owner_members.as_ref().is_some_and(|direct| {
+            direct.records.iter().any(|record| {
+                record.name == member
+                    && symbol_kind_is_callable(record.kind)
+                    && record.has_receiver() == has_receiver
+            })
+        });
+        let owner_has_receiverful_member = owner_members.as_ref().is_some_and(|direct| {
+            direct.records.iter().any(|record| {
+                record.name == member
+                    && symbol_kind_is_callable(record.kind)
+                    && record.has_receiver()
+            })
+        });
+        if expression.is_none() && !owner_has_requested_form {
+            let memo = rust
+                .inner
+                .active_query_request_memo::<ModeledTraitOwnersMemo>()
+                .unwrap_or_else(|| rust.inner.standalone_request_memo());
+            let has_visible_trait_candidate = memo
+                .owners(&overlay, analyzer, member)
+                .ok()
+                .is_some_and(|candidates| {
+                    candidates.into_iter().any(|candidate| {
+                        visible(&candidate) && !callable_on(&candidate).records.is_empty()
+                    })
+                });
+            if !has_visible_trait_candidate {
+                return None;
+            }
+        }
+        let need_explicit_self = expression.is_none()
+            && receiver_application.is_none()
+            && explicit_first_arg.is_some()
+            && (has_receiver || owner_has_receiverful_member);
+        let mut explicit_self_type = if need_explicit_self {
+            if let Some(Some(cached)) = explicit_self_cache.as_deref() {
+                cached.clone()
+            } else {
+                let computed = explicit_first_arg.and_then(|actual| {
+                    if cancellation.is_cancelled() {
+                        return None;
+                    }
+                    let declared_self_ty =
+                        receiver_facts.declared_receiver_type(source, tree, actual);
+                    let mut self_ty = if let Some(ty) = declared_self_ty {
+                        applicability.receiver_type(file, source, tree, ty)
+                    } else {
+                        let mut inner = actual;
+                        let mut ref_layers = 0usize;
+                        loop {
+                            if inner.kind() == "parenthesized_expression"
+                                && let Some(child) = inner.named_child(0)
+                            {
+                                inner = child;
+                                continue;
+                            }
+                            if inner.kind() == "reference_expression"
+                                && let Some(child) =
+                                    brokk_bifrost_rust::ownership::rust_reference_expression_value(
+                                        inner,
+                                    )
+                            {
+                                ref_layers += 1;
+                                inner = child;
+                                continue;
+                            }
+                            break;
+                        }
+                        let mut modeled = resolver.modeled_receiver_type(file, inner)?;
+                        for _ in 0..ref_layers {
+                            modeled = crate::analyzer::semantic_model::TypeRef::ByRef {
+                                element: Box::new(modeled),
+                                reference_kind:
+                                    crate::analyzer::semantic_model::TypeRefReferenceKind::Lvalue,
+                            };
+                        }
+                        Some(modeled)
+                    }?;
+                    self_ty = super::std_types::normalized_receiver_application(analyzer, self_ty)?;
+                    if declared_self_ty.is_some() {
+                        let mut unwrapped = actual;
+                        while unwrapped.kind() == "parenthesized_expression" {
+                            let Some(child) = unwrapped.named_child(0) else {
+                                break;
+                            };
+                            unwrapped = child;
+                        }
+                        if unwrapped.kind() == "reference_expression"
+                            || receiver_facts.implicit_receiver_is_borrowed(tree, unwrapped)
+                        {
+                            self_ty = crate::analyzer::semantic_model::TypeRef::ByRef {
+                                element: Box::new(self_ty),
+                                reference_kind:
+                                    crate::analyzer::semantic_model::TypeRefReferenceKind::Lvalue,
+                            };
+                        }
+                    }
+                    Some(self_ty)
+                });
+                if let Some(slot) = explicit_self_cache {
+                    *slot = Some(computed.clone());
+                }
+                computed
+            }
+        } else {
+            None
+        };
+        if expression.is_none() && receiver_application.is_none() {
+            if let Some(self_ty) = &explicit_self_type {
+                let mut self_nominal = self_ty;
+                while let TypeRef::ByRef { element, .. } = self_nominal {
+                    self_nominal = element;
+                }
+                let self_matches_owner = applicability
+                    .owner(self_nominal)
+                    .is_some_and(|self_owner| self_owner.id == owner.id);
+                if has_receiver {
+                    if applicability
+                        .owner(self_nominal)
+                        .is_some_and(|self_owner| self_owner.id != owner.id)
+                    {
+                        return None;
+                    }
+                    if self_matches_owner {
+                        explicit_self_verified = true;
+                        let mut qual_nominal = &receiver_type;
+                        while let TypeRef::ByRef { element, .. } = qual_nominal {
+                            qual_nominal = element;
+                        }
+                        if applicability
+                            .owner(qual_nominal)
+                            .is_some_and(|q_owner| q_owner.id == owner.id)
+                        {
+                            receiver_type = applicability
+                                .merge_receiver_applications(&receiver_type, self_ty)?;
+                        } else {
+                            receiver_type = self_ty.clone();
+                        }
+                    }
+                } else if !self_matches_owner {
+                    explicit_self_type = None;
+                }
+            } else if has_receiver {
+                let mut qual_nominal = &receiver_type;
+                while let TypeRef::ByRef { element, .. } = qual_nominal {
+                    qual_nominal = element;
+                }
+                if applicability
+                    .owner(qual_nominal)
+                    .is_none_or(|q_owner| q_owner.id != owner.id)
+                {
+                    receiver_type = super::std_types::normalized_receiver_application(
+                        analyzer,
+                        applicability.abstract_receiver(&owner),
+                    )?;
+                }
+            }
+        }
         let borrowed = expression.and_then(|mut expression| {
             while expression.kind() == "parenthesized_expression" {
                 expression = expression.named_child(0)?;
@@ -530,19 +816,122 @@ pub(crate) fn select<'analyzer>(
                         })
                 })
                 .collect::<Vec<_>>();
+            if expression.is_none()
+                && !family
+                    .iter()
+                    .any(|record| record.has_receiver() == has_receiver)
+                && source_rivals.is_empty()
+                && in_scope
+                    .iter()
+                    .all(|candidate| callable_on(candidate).records.is_empty())
+            {
+                break Vec::new();
+            }
             let mut has_inherent = false;
+            let mut applicable_inherent_count = 0usize;
             let mut has_trait = false;
+            let mut has_any_trait_in_family = false;
+            let mut skipped_inapplicable_inherent = false;
             let mut applicable_records = Vec::new();
+            let receiver_declaration =
+                brokk_bifrost_analysis::analyzer::semantic_model::overlay::owner_declaration(
+                    &active, &receiver,
+                );
             for method in &family {
-                match applicability.member(method)?.implemented_trait.as_ref() {
+                let fact = applicability.member(method)?;
+                match fact.implemented_trait.as_ref() {
                     None => {
-                        has_inherent = true;
-                        applicable_records.push((
-                            method.provenance.pack_digest.as_str(),
-                            method.provenance.record_id.as_str(),
-                        ));
+                        if receiver.kind != SemanticModelSymbolKind::Trait {
+                            let Some(declaration) = receiver_declaration.as_deref() else {
+                                super::std_types::incomplete_proof(
+                                    "external_receiver_type_arguments_unknown",
+                                );
+                                return None;
+                            };
+                            let method_receiver_type =
+                                if expression.is_none() && !has_receiver && method.has_receiver() {
+                                    explicit_self_type.as_ref().unwrap_or(&receiver_type)
+                                } else {
+                                    &receiver_type
+                                };
+                            let opaque_or_generic_receiver = method_receiver_type
+                                .contains_unknown()
+                                || super::std_types::type_ref_mentions_type_parameter(
+                                    method_receiver_type,
+                                );
+                            let use_bare_qualifier = bare_unparameterized_qualifier
+                                && receiver_steps == 0
+                                && method.has_receiver() == has_receiver;
+                            let call_ctx = super::trait_applicability::InherentCallContext {
+                                file,
+                                source,
+                                tree,
+                                receiver_type_node: if receiver_steps == 0 {
+                                    written_receiver_ty_node
+                                } else {
+                                    None
+                                },
+                                call_arguments: call_arguments.as_deref(),
+                                bare_unparameterized_qualifier: use_bare_qualifier,
+                            };
+                            match applicability.inherent_member_applicability_with_context(
+                                &receiver,
+                                declaration,
+                                method_receiver_type,
+                                method,
+                                &fact,
+                                Some(&call_ctx),
+                            ) {
+                                super::trait_applicability::InherentMemberApplicability::Applicable => {
+                                    if !declaration.type_parameters.is_empty()
+                                        && opaque_or_generic_receiver
+                                        && !method.callable_family_complete
+                                    {
+                                        super::std_types::incomplete_proof(
+                                            "external_receiver_type_arguments_unknown",
+                                        );
+                                        return None;
+                                    }
+                                    has_inherent = true;
+                                    applicable_inherent_count += 1;
+                                    applicable_records.push((
+                                        method.provenance.pack_digest.as_str(),
+                                        method.provenance.record_id.as_str(),
+                                    ));
+                                }
+                                super::trait_applicability::InherentMemberApplicability::Inapplicable => {
+                                    // Skipping an inapplicable inherent member requires knowing
+                                    // no unmodeled inherent sibling on this owner could apply.
+                                    if !method.callable_family_complete {
+                                        super::std_types::incomplete_proof(
+                                            "external_receiver_type_arguments_unknown",
+                                        );
+                                        return None;
+                                    }
+                                    skipped_inapplicable_inherent = true;
+                                }
+                                super::trait_applicability::InherentMemberApplicability::Unknown {
+                                    stop_reason,
+                                    gap_detail,
+                                } => {
+                                    super::std_types::incomplete_proof_with_gap(
+                                        stop_reason,
+                                        gap_detail,
+                                    );
+                                    return None;
+                                }
+                            }
+                        } else {
+                            has_inherent = true;
+                            applicable_inherent_count += 1;
+                            applicable_records.push((
+                                method.provenance.pack_digest.as_str(),
+                                method.provenance.record_id.as_str(),
+                            ));
+                        }
                     }
                     Some(trait_type) => {
+                        has_any_trait_in_family = true;
                         let trait_owner = applicability.owner(trait_type)?;
                         if in_scope
                             .iter()
@@ -560,37 +949,37 @@ pub(crate) fn select<'analyzer>(
             if has_inherent && has_trait {
                 return None;
             }
-            if has_inherent
-                && receiver.kind != SemanticModelSymbolKind::Trait
-                && (receiver_type.contains_unknown()
-                    || super::std_types::type_ref_mentions_type_parameter(&receiver_type))
+            if bare_unparameterized_qualifier
+                && receiver_steps == 0
+                && receiver_declaration
+                    .as_deref()
+                    .is_some_and(|decl| !decl.type_parameters.is_empty())
+                && applicable_inherent_count > 1
             {
-                // Canonical ownership does not prove which instantiation's
-                // inherent impl applies. The shared gate refuses unless every
-                // same-named inherent member records a blanket impl block.
-                let mut inherent = Vec::new();
-                for method in &family {
-                    let fact = applicability.member(method)?;
-                    if fact.implemented_trait.is_none() {
-                        inherent.push((method, fact));
-                    }
-                }
-                use brokk_bifrost_analysis::analyzer::semantic_model::overlay::{
-                    owner_declaration, rust_inherent_member_argument_independence,
-                };
-                if !owner_declaration(&active, &receiver).is_some_and(|declaration| {
-                    rust_inherent_member_argument_independence(
-                        &declaration,
-                        inherent
-                            .iter()
-                            .map(|(method, fact)| (method.as_ref(), fact.as_ref())),
-                    )
-                    .is_ok()
-                }) {
+                super::std_types::incomplete_proof("external_receiver_type_arguments_unknown");
+                return None;
+            }
+            if skipped_inapplicable_inherent && !has_inherent {
+                // `callable_family_complete` on a skipped inherent member only certifies
+                // that member's receiver form and arity. Advancing past `receiver` (to
+                // traits or Deref) for a call of a different arity or receiver form
+                // requires either whole-owner completeness or a certified inherent record
+                // matching this call's own `(has_receiver, parameter_count)` key.
+                let owner_complete = receiver.provenance.completeness
+                    == crate::analyzer::semantic_model::SemanticModelCompleteness::Complete;
+                let call_key_covered = owner_complete
+                    || callable_on(&receiver).records.iter().any(|record| {
+                        record.callable_family_complete
+                            && applicability
+                                .member(record)
+                                .is_some_and(|fact| fact.implemented_trait.is_none())
+                    });
+                if !call_key_covered {
                     super::std_types::incomplete_proof("external_receiver_type_arguments_unknown");
                     return None;
                 }
             }
+            let active_family_empty = !has_inherent && !has_trait && !has_any_trait_in_family;
             use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::call_applicability::{
                 CandidateAssessment, adapter, select_candidate_indices,
             };
@@ -634,7 +1023,7 @@ pub(crate) fn select<'analyzer>(
                 &Default::default(),
             );
             if !possible.is_empty() {
-                if family.is_empty() && possible.len() == 1 {
+                if active_family_empty && possible.len() == 1 {
                     let trait_ = in_scope[possible[0]].clone();
                     let matched = callable_on(&trait_);
                     if receiver_steps > 0 && !adjustment_target_is_shared(&active, &matched) {
@@ -677,13 +1066,14 @@ pub(crate) fn select<'analyzer>(
                                 owner: trait_.qualified_name.clone(),
                                 extensibility: DispatchExtensibility::Open,
                                 external_member_identity: None,
+                                explicit_self_verified,
                             }
                         });
                     }
                 }
                 return None;
             }
-            if !family.is_empty() {
+            if !active_family_empty {
                 if !has_inherent && !has_trait {
                     return None;
                 }
@@ -756,7 +1146,11 @@ pub(crate) fn select<'analyzer>(
                     owner: receiver.qualified_name.clone(),
                     extensibility,
                     external_member_identity,
+                    explicit_self_verified,
                 });
+            }
+            if !has_receiver || expression.is_none() {
+                break Vec::new();
             }
             let mut dereferenced = &receiver_type;
             while let crate::analyzer::semantic_model::TypeRef::ByRef { element, .. } = dereferenced
@@ -877,6 +1271,7 @@ pub(crate) fn select<'analyzer>(
                         DispatchExtensibility::Open
                     },
                     external_member_identity: None,
+                    explicit_self_verified,
                 })
             }
         }
@@ -944,4 +1339,456 @@ fn adjustment_target_is_shared(
                     )
                 })
         })
+}
+
+type FilePreludeAndImports = (
+    (String, String),
+    std::sync::Arc<Vec<brokk_bifrost_core::analyzer::model::ImportInfo>>,
+);
+
+fn cached_file_prelude_and_imports<'analyzer>(
+    analyzer: &'analyzer dyn IAnalyzer,
+    factory: &native_points::RustDefinitionOperationFactory<'analyzer>,
+    operation: &SelectedResolutionOperation<'analyzer, '_>,
+    file: &ProjectFile,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+) -> Option<FilePreludeAndImports> {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+    use brokk_bifrost_core::path_utils::rel_path_string;
+    use std::sync::Arc;
+
+    let rel_path = rel_path_string(file);
+    let key_before = native_points::ModeledOperationFileKey::from_operation(operation, &rel_path);
+    if let Some(cached) = factory
+        .modeled_import_scope_memo()
+        .lock()
+        .expect("modeled import scope memo poisoned")
+        .file_imports
+        .get(&key_before)
+        .cloned()
+    {
+        cached.receipt.replay(analyzer);
+        return Some((cached.prelude.clone(), Arc::clone(&cached.imports)));
+    }
+
+    let (result, receipt) = QueryReadReceipt::capture(analyzer, || {
+        let prelude = operation
+            .rust_prelude_for_caller(file.rel_path(), cancellation)
+            .unwrap_or_else(|error| {
+                eprintln!("reading selected Rust trait prelude: {error}");
+                analyzer.record_query_incomplete(
+                    brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StoreFailure(error),
+                );
+                crate::analyzer::rust::std_types::operational_proof_stop(
+                    "store_error",
+                    brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Provider,
+                );
+                None
+            })?;
+        let imports = crate::analyzer::rust::std_types::selected_import_infos(
+            analyzer,
+            operation,
+            file,
+            cancellation,
+        )?;
+        Some((prelude, Arc::new(imports)))
+    });
+
+    let (prelude, imports) = result?;
+    let key_after = native_points::ModeledOperationFileKey::from_operation(operation, &rel_path);
+    if !cancellation.is_cancelled()
+        && !receipt
+            .incomplete_reasons()
+            .iter()
+            .any(|reason| reason.is_execution_dependent())
+        && key_after.inventory_fingerprint == key_before.inventory_fingerprint
+        && key_after.scope_identity == key_before.scope_identity
+    {
+        factory
+            .modeled_import_scope_memo()
+            .lock()
+            .expect("modeled import scope memo poisoned")
+            .file_imports
+            .insert(
+                key_after,
+                Arc::new(native_points::CachedFilePreludeAndImports {
+                    prelude: prelude.clone(),
+                    imports: Arc::clone(&imports),
+                    receipt,
+                }),
+            );
+    }
+    Some((prelude, imports))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_visible_imports_batched_memoized<'analyzer, 'imports, S: std::hash::BuildHasher>(
+    analyzer: &'analyzer dyn IAnalyzer,
+    rust: &RustAnalyzer,
+    file: &ProjectFile,
+    source: &str,
+    tree: &tree_sitter::Tree,
+    imports: &[brokk_bifrost_core::analyzer::model::ImportInfo],
+    visible_imports: &'imports [brokk_bifrost_core::analyzer::model::ImportInfo],
+    visible_indices: Vec<usize>,
+    factory: &native_points::RustDefinitionOperationFactory<'analyzer>,
+    operation: &mut SelectedResolutionOperation<'analyzer, '_>,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    source_traits: &mut std::collections::HashSet<brokk_bifrost_core::analyzer::model::CodeUnit, S>,
+    external_imports: &mut Vec<&'imports brokk_bifrost_core::analyzer::model::ImportInfo>,
+) -> Option<()> {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+    use brokk_bifrost_core::path_utils::rel_path_string;
+    use std::sync::Arc;
+
+    if visible_imports.is_empty() {
+        return Some(());
+    }
+
+    let rel_path = rel_path_string(file);
+    let key_before = (
+        native_points::ModeledOperationFileKey::from_operation(operation, &rel_path),
+        visible_indices,
+    );
+    let cached = {
+        let mut memo = factory
+            .modeled_import_scope_memo()
+            .lock()
+            .expect("modeled import scope memo poisoned");
+        memo.get_visible_import_resolutions(&key_before)
+    };
+    if let Some(cached) = cached {
+        cached.receipt.replay(analyzer);
+        for entry in &cached.entries {
+            let import = &visible_imports[entry.visible_index];
+            crate::analyzer::rust::std_types::observe_complete_proof_resolution(
+                &entry.import_outcome,
+            );
+            for definition in &entry.import_outcome.definitions {
+                if import.is_wildcard {
+                    source_traits.extend(rust.get_direct_children(definition));
+                }
+                source_traits.insert(definition.clone());
+            }
+            if let Some((root_name, root_outcome)) = &entry.root_outcome {
+                crate::analyzer::rust::std_types::observe_complete_proof_resolution(root_outcome);
+                if crate::analyzer::rust::external_calls::classify_native_external_root_outcome(
+                    analyzer,
+                    root_name,
+                    root_outcome,
+                ) {
+                    external_imports.push(import);
+                }
+            }
+        }
+        return Some(());
+    }
+
+    struct ImportBatchPlan {
+        visible_index: usize,
+        import_query_pos: usize,
+        root_plan: Option<(String, usize)>,
+    }
+
+    let mut sites: Vec<ResolvedReferenceSite> = Vec::with_capacity(visible_imports.len() * 2);
+    let mut plan: Vec<ImportBatchPlan> = Vec::with_capacity(visible_imports.len());
+    for (visible_index, import) in visible_imports.iter().enumerate() {
+        let Some((written, focused)) =
+            crate::analyzer::rust::external_calls::import_path_in_tree(import, tree, source)
+        else {
+            continue;
+        };
+        let text = rust_node_text(focused, source);
+        let import_query_pos = sites.len();
+        sites.push(ResolvedReferenceSite {
+            path: text.to_owned(),
+            text: text.to_owned(),
+            range: Range {
+                start_byte: focused.start_byte(),
+                end_byte: focused.end_byte(),
+                start_line: focused.start_position().row + 1,
+                end_line: focused.end_position().row + 1,
+            },
+            focus_start_byte: focused.start_byte(),
+            focus_end_byte: focused.end_byte(),
+        });
+
+        let root_name = rust_node_text(written.root, source);
+        let root_plan = if !cancellation.is_cancelled()
+            && crate::analyzer::rust::external_calls::native_external_root_precheck(
+                root_name,
+                written.root.start_byte(),
+                tree,
+                imports,
+            ) {
+            let root_query_pos = sites.len();
+            sites.push(ResolvedReferenceSite {
+                path: root_name.to_owned(),
+                text: root_name.to_owned(),
+                range: Range {
+                    start_byte: written.root.start_byte(),
+                    end_byte: written.root.end_byte(),
+                    start_line: written.root.start_position().row + 1,
+                    end_line: written.root.end_position().row + 1,
+                },
+                focus_start_byte: written.root.start_byte(),
+                focus_end_byte: written.root.end_byte(),
+            });
+            Some((root_name.to_owned(), root_query_pos))
+        } else {
+            None
+        };
+
+        plan.push(ImportBatchPlan {
+            visible_index,
+            import_query_pos,
+            root_plan,
+        });
+    }
+
+    if plan.is_empty() {
+        return Some(());
+    }
+
+    let queries = sites
+        .iter()
+        .map(|site| BoundedReceiverQuery {
+            analyzer,
+            file,
+            source,
+            tree: Some(tree),
+            site,
+            budget: INTERACTIVE_TYPE_LOOKUP_BUDGET,
+            cancellation: Some(cancellation),
+        })
+        .collect::<Vec<_>>();
+
+    let (resolutions, receipt) = QueryReadReceipt::capture(analyzer, || {
+        factory.resolve_points_batched(operation, &queries, cancellation)
+    });
+
+    let all_admissible = resolutions.iter().all(|resolution| {
+        matches!(
+            resolution,
+            BoundedResolution::Complete { value, .. }
+                if outcome_admissible_for_operation_memo(value)
+        )
+    });
+    let key_after = (
+        native_points::ModeledOperationFileKey::from_operation(operation, &rel_path),
+        key_before.1,
+    );
+    if all_admissible
+        && !cancellation.is_cancelled()
+        && !receipt
+            .incomplete_reasons()
+            .iter()
+            .any(|reason| reason.is_execution_dependent())
+        && key_after.0.inventory_fingerprint == key_before.0.inventory_fingerprint
+        && key_after.0.scope_identity == key_before.0.scope_identity
+    {
+        let entries = plan
+            .iter()
+            .map(|item| {
+                let BoundedResolution::Complete {
+                    value: import_outcome,
+                    ..
+                } = &resolutions[item.import_query_pos]
+                else {
+                    unreachable!("all_admissible verified");
+                };
+                let root_outcome = item.root_plan.as_ref().map(|(root_name, root_pos)| {
+                    let BoundedResolution::Complete { value, .. } = &resolutions[*root_pos] else {
+                        unreachable!("all_admissible verified");
+                    };
+                    (root_name.clone(), value.clone())
+                });
+                native_points::CachedVisibleImportEntry {
+                    visible_index: item.visible_index,
+                    import_outcome: import_outcome.clone(),
+                    root_outcome,
+                }
+            })
+            .collect();
+        factory
+            .modeled_import_scope_memo()
+            .lock()
+            .expect("modeled import scope memo poisoned")
+            .visible_import_resolutions
+            .insert(
+                key_after,
+                Arc::new(native_points::CachedVisibleImportResolutions { entries, receipt }),
+            );
+    }
+
+    for item in &plan {
+        let import = &visible_imports[item.visible_index];
+        let import_resolution = &resolutions[item.import_query_pos];
+        crate::analyzer::rust::std_types::observe_proof_resolution(import_resolution);
+        let BoundedResolution::Complete { value, .. } = import_resolution else {
+            return None;
+        };
+        for definition in &value.definitions {
+            if import.is_wildcard {
+                source_traits.extend(rust.get_direct_children(definition));
+            }
+            source_traits.insert(definition.clone());
+        }
+        if let Some((root_name, root_pos)) = &item.root_plan {
+            let root_resolution = &resolutions[*root_pos];
+            crate::analyzer::rust::std_types::observe_proof_resolution(root_resolution);
+            if let BoundedResolution::Complete {
+                value: root_value, ..
+            } = root_resolution
+                && crate::analyzer::rust::external_calls::classify_native_external_root_outcome(
+                    analyzer, root_name, root_value,
+                )
+            {
+                external_imports.push(import);
+            }
+        }
+    }
+    Some(())
+}
+
+/// Reject transient/operational outcomes (provider unavailability, cancellation,
+/// budget exhaustion, execution stops, or missing incomplete evidence) from the
+/// per-operation visible-import memo while still admitting structural,
+/// selection-pinned boundaries (e.g., `OpenBoundary` for external Cargo crates)
+/// within the same `(inventory_fingerprint, scope_identity, staged_read_epoch)`.
+fn outcome_admissible_for_operation_memo(
+    value: &brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupOutcome,
+) -> bool {
+    use brokk_bifrost_analysis::analyzer::resolution::{
+        ResolutionCompletion, ResolutionIncompleteReason,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+        DefinitionLookupReason, DefinitionLookupStatus,
+    };
+
+    match value.status {
+        DefinitionLookupStatus::Resolved
+        | DefinitionLookupStatus::NotAReference
+        | DefinitionLookupStatus::NoDefinition
+        | DefinitionLookupStatus::UnresolvableImportBoundary
+        | DefinitionLookupStatus::Ambiguous
+        | DefinitionLookupStatus::UnsupportedLanguage
+        | DefinitionLookupStatus::InvalidLocation
+        | DefinitionLookupStatus::NotFound => true,
+        DefinitionLookupStatus::Unavailable
+        | DefinitionLookupStatus::Cancelled
+        | DefinitionLookupStatus::ExceededBudget(_) => false,
+        DefinitionLookupStatus::Incomplete => {
+            let Some(evidence) = &value.incomplete_evidence else {
+                return false;
+            };
+            let native_ok = match &evidence.completion {
+                ResolutionCompletion::Complete => true,
+                ResolutionCompletion::Incomplete(reasons) => reasons.iter().all(|reason| {
+                    !matches!(
+                        reason,
+                        ResolutionIncompleteReason::Cancelled
+                            | ResolutionIncompleteReason::CyclicPrefixDependency(_)
+                            | ResolutionIncompleteReason::ReceiverBudgetExhausted(_)
+                            | ResolutionIncompleteReason::TimeBudgetExceeded(_)
+                            | ResolutionIncompleteReason::Unclassified(_)
+                    )
+                }),
+            };
+            let reasons_ok = evidence.reasons.iter().all(|reason| match reason {
+                DefinitionLookupReason::Execution(_) => false,
+                DefinitionLookupReason::QueryRead { cause, .. } => !cause.is_execution_dependent(),
+                _ => true,
+            });
+            native_ok && reasons_ok
+        }
+    }
+}
+
+#[cfg(test)]
+mod operation_memo_admission_tests {
+    use super::outcome_admissible_for_operation_memo;
+    use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
+    use brokk_bifrost_analysis::analyzer::resolution::{
+        ResolutionCompletion, ResolutionIncompleteReason, SemanticId,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+        DefinitionLookupEvidence, DefinitionLookupOutcome, DefinitionLookupReason,
+        DefinitionLookupStatus,
+    };
+    use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverBudgetLimit;
+
+    fn outcome(
+        status: DefinitionLookupStatus,
+        incomplete_evidence: Option<DefinitionLookupEvidence>,
+    ) -> DefinitionLookupOutcome {
+        DefinitionLookupOutcome {
+            selected_sites: Vec::new(),
+            inventory_evidence: None,
+            incomplete_evidence,
+            modeled_definitions: Vec::new(),
+            status,
+            reference: None,
+            definitions: Vec::new(),
+            lexical_definition: None,
+            diagnostics: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn rejects_operational_failures_and_admits_structural_boundaries() {
+        assert!(outcome_admissible_for_operation_memo(&outcome(
+            DefinitionLookupStatus::Resolved,
+            None,
+        )));
+        assert!(!outcome_admissible_for_operation_memo(&outcome(
+            DefinitionLookupStatus::Unavailable,
+            None,
+        )));
+        assert!(!outcome_admissible_for_operation_memo(&outcome(
+            DefinitionLookupStatus::Cancelled,
+            None,
+        )));
+        assert!(!outcome_admissible_for_operation_memo(&outcome(
+            DefinitionLookupStatus::ExceededBudget(ReceiverBudgetLimit::TotalWork),
+            None,
+        )));
+        assert!(!outcome_admissible_for_operation_memo(&outcome(
+            DefinitionLookupStatus::Incomplete,
+            None,
+        )));
+        assert!(!outcome_admissible_for_operation_memo(&outcome(
+            DefinitionLookupStatus::Incomplete,
+            Some(DefinitionLookupEvidence {
+                completion: ResolutionCompletion::Incomplete(
+                    vec![ResolutionIncompleteReason::Cancelled].into(),
+                ),
+                reasons: Vec::new(),
+                snapshot_stops: Vec::new(),
+            }),
+        )));
+        assert!(!outcome_admissible_for_operation_memo(&outcome(
+            DefinitionLookupStatus::Incomplete,
+            Some(DefinitionLookupEvidence {
+                completion: ResolutionCompletion::Complete,
+                reasons: vec![DefinitionLookupReason::Execution(
+                    DerivationExecutionCause::Provider,
+                )],
+                snapshot_stops: Vec::new(),
+            }),
+        )));
+        assert!(outcome_admissible_for_operation_memo(&outcome(
+            DefinitionLookupStatus::Incomplete,
+            Some(DefinitionLookupEvidence {
+                completion: ResolutionCompletion::Incomplete(
+                    vec![ResolutionIncompleteReason::UnsupportedSemantic(
+                        SemanticId::operation_local(1),
+                    )]
+                    .into(),
+                ),
+                reasons: Vec::new(),
+                snapshot_stops: Vec::new(),
+            }),
+        )));
+    }
 }

@@ -195,6 +195,7 @@ impl SelectedDemandState {
             model_member_selection,
             absent_member: _,
             type_bound_receiver: _,
+            external_unindexed_receiver: _,
             observed_type_identity: _,
             binding,
             root_projections: _,
@@ -250,6 +251,7 @@ impl SelectedDemandState {
             model_member_selection,
             absent_member,
             type_bound_receiver: _,
+            external_unindexed_receiver: _,
             observed_type_identity,
             binding,
             root_projections,
@@ -293,6 +295,9 @@ impl SelectedDemandState {
                 reasons.iter().all(|reason| match *reason {
                     ResolutionIncompleteReason::Cancelled
                     | ResolutionIncompleteReason::UnmountedFile { .. } => true,
+                    ResolutionIncompleteReason::StoredGap { .. } => {
+                        unreachable!("a stored-gap origin is attached after resolution")
+                    }
                     ResolutionIncompleteReason::CyclicExpansion(id) => path(id),
                     ResolutionIncompleteReason::CyclicPrefixDependency(id)
                     | ResolutionIncompleteReason::InconsistentPrecedence(id)
@@ -302,6 +307,7 @@ impl SelectedDemandState {
                     | ResolutionIncompleteReason::ReceiverBudgetExhausted(id)
                     | ResolutionIncompleteReason::TimeBudgetExceeded(id)
                     | ResolutionIncompleteReason::OverlayFrontierUnknown(id)
+                    | ResolutionIncompleteReason::InactiveCfgTarget(id)
                     | ResolutionIncompleteReason::Unclassified(id) => semantic(id),
                 })
             }

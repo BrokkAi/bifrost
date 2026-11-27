@@ -4,8 +4,9 @@
 //! language adapter; Rust resolves macro identity here through its query-local
 //! usage walk and leaves ordinary calls to the framework resolver.
 
-use std::collections::BTreeSet;
+use std::sync::Arc;
 
+use brokk_bifrost_analysis::analyzer::semantic::SemanticWork;
 use brokk_bifrost_core::analyzer::usages::model::UsageProof;
 
 use brokk_bifrost_analysis::analyzer::usages::call_relations::CallDispatchBoundaryKind;
@@ -24,7 +25,7 @@ use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupSt
 
 use brokk_bifrost_analysis::analyzer::usages::get_definition::ExactExternalCallProof;
 
-use brokk_bifrost_core::analyzer::model::CodeUnit;
+use brokk_bifrost_core::analyzer::model::{CodeUnit, ProjectFile};
 
 use brokk_bifrost_core::analyzer::model::Language;
 
@@ -34,7 +35,9 @@ use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
 
 use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_rust::graph_support::RustCargoRouteError;
-use brokk_bifrost_rust::usage::{RustReferenceNamespace, RustReferenceResolution};
+use brokk_bifrost_rust::usage::{
+    RustBindingSeeds, RustReferenceNamespace, RustReferenceResolution,
+};
 use brokk_bifrost_rust::usage_walks::RustUsageWalks;
 
 /// Resolve a built-in macro through Rust's query-local visibility
@@ -56,7 +59,7 @@ pub(crate) fn dispatch(
         member_selection: _,
         cancellation,
         mut work,
-        special_dispatch_memos: _,
+        special_dispatch_memos,
     } = request;
     let mut invocation = tree.root_node().named_descendant_for_byte_range(
         call_span.start_byte,
@@ -127,7 +130,8 @@ pub(crate) fn dispatch(
         return None;
     }
     let rust = resolve_analyzer::<RustAnalyzer>(analyzer)?;
-    brokk_bifrost_rust::graph_support::with_usage_read_frame(rust, || {
+    let mut receipt_retain_work = SemanticWork::default();
+    let mut lookup = brokk_bifrost_rust::graph_support::with_usage_read_frame(rust, || {
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return Some(CallDispatchLookup {
                 cancelled: true,
@@ -159,13 +163,17 @@ pub(crate) fn dispatch(
             }
             return None;
         }
-        let declarations = match walks.macro_declarations_named(terminal_name) {
-            Ok(declarations) => declarations,
-            Err(error) => return Some(rust_macro_route_error(error, work)),
-        };
-        let roots = declarations.into_iter().collect::<BTreeSet<CodeUnit>>();
-        work.examined_candidates = work.examined_candidates.saturating_add(roots.len());
-        let seeds = match walks.binding_seeds_while(rust, &roots, &keep_going) {
+        let (seeds, retain_work) = dispatch_binding_seeds(
+            rust,
+            &walks,
+            file,
+            tree.root_node().id(),
+            terminal_name,
+            special_dispatch_memos,
+            &keep_going,
+        );
+        receipt_retain_work = retain_work;
+        let seeds = match seeds {
             Ok(Some(seeds)) => seeds,
             Ok(None) if cancellation.is_some_and(CancellationToken::is_cancelled) => {
                 return Some(CallDispatchLookup {
@@ -183,6 +191,7 @@ pub(crate) fn dispatch(
             }
             Err(error) => return Some(rust_macro_route_error(error, work)),
         };
+        work.examined_candidates = work.examined_candidates.saturating_add(seeds.root_count());
         let resolution = match brokk_bifrost_rust::usage::usage_reference_at_with_walks(
             rust,
             &walks,
@@ -366,7 +375,101 @@ pub(crate) fn dispatch(
                 ))
             }
         }
-    })
+    })?;
+    lookup.receipt_retain_work = receipt_retain_work;
+    Some(lookup)
+}
+
+struct DispatchBindingSeeds {
+    file: ProjectFile,
+    binding: brokk_bifrost_analysis::analyzer::store::reader_binding::ReaderBinding,
+    seeds: Arc<RustBindingSeeds>,
+    reads: brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt,
+}
+
+fn dispatch_binding_seeds(
+    rust: &RustAnalyzer,
+    walks: &RustUsageWalks<'_>,
+    file: &ProjectFile,
+    tree_id: usize,
+    terminal: &str,
+    memos: &mut brokk_bifrost_analysis::analyzer::usages::call_relations::SpecialDispatchMemos,
+    keep_going: &impl Fn() -> bool,
+) -> (
+    Result<Option<Arc<RustBindingSeeds>>, RustCargoRouteError>,
+    SemanticWork,
+) {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+
+    let mut retain_work = SemanticWork::default();
+    let result = (|| {
+        if !keep_going() {
+            return Err(RustCargoRouteError::Cancelled);
+        }
+        let binding =
+            super::walk_completion::with_live_binding(rust, |binding| Some(binding.clone()));
+        if let Some(memo) = memos.named::<DispatchBindingSeeds>(tree_id, terminal)
+            && &memo.file == file
+            && binding.as_ref() == Some(&memo.binding)
+        {
+            if !keep_going() {
+                return Err(RustCargoRouteError::Cancelled);
+            }
+            memo.reads.replay(rust);
+            brokk_bifrost_core::profile_count!("rust_macro_dispatch.binding_seeds.hit", 1);
+            return Ok(Some(Arc::clone(&memo.seeds)));
+        }
+        let (result, mut reads) = QueryReadReceipt::capture_deferred(rust, || {
+            let roots =
+                brokk_bifrost_rust::macro_matcher::macro_candidate_roots(walks, file, terminal)?;
+            brokk_bifrost_core::profile_count!("rust_macro_dispatch.binding_seeds.build", 1);
+            walks.binding_seeds_while(rust, &roots, keep_going)
+        });
+        reads.replay(rust);
+        if !keep_going() {
+            return Err(RustCargoRouteError::Cancelled);
+        }
+        let Some(seeds) = result? else {
+            return Ok(None);
+        };
+        let seeds = Arc::new(seeds);
+        if let Some(binding) = binding
+            && reads.reusable_closed_component()
+            && walks.has_closed_reads()
+            && super::walk_completion::with_live_binding(rust, |current| Some(*current == binding))
+                == Some(true)
+            && keep_going()
+        {
+            retain_work = reads.retain_root();
+            let payload = seeds
+                .retained_heap_bytes()
+                .saturating_add(
+                    std::mem::size_of::<RustBindingSeeds>() + 2 * std::mem::size_of::<usize>(),
+                )
+                .saturating_add(reads.retained_bytes() - std::mem::size_of::<QueryReadReceipt>())
+                .saturating_add(file.retained_heap_bytes());
+            if keep_going() {
+                memos.insert_named(
+                    tree_id,
+                    terminal,
+                    DispatchBindingSeeds {
+                        file: file.clone(),
+                        binding,
+                        seeds: Arc::clone(&seeds),
+                        reads,
+                    },
+                    payload,
+                    &rust._retention_budget,
+                );
+            }
+        }
+        if !keep_going() {
+            memos.remove_named(tree_id, terminal);
+            return Err(RustCargoRouteError::Cancelled);
+        }
+        Ok(Some(seeds))
+    })();
+    (result, retain_work)
 }
 
 #[cfg(test)]
@@ -405,6 +508,7 @@ fn rust_standard_macro_dispatch(
     CallDispatchLookup {
         status: Some(DefinitionLookupStatus::Resolved),
         boundaries: vec![CallDispatchBoundaryKind::External {
+            from_import_boundary: false,
             callee_text: None,
             normalized_static_owner: Some(owner.into()),
             external_callee_identity: Some(identity),
@@ -521,6 +625,326 @@ mod tests {
 
     const SOURCE: &str = "pub fn run() { log::info!(\"message\"); }";
     const MANIFEST: &str = "[package]\nname=\"candidate\"\nversion=\"0.1.0\"\nedition=\"2021\"\n";
+
+    #[test]
+    #[hardwon("#15442: prepared macro dispatch rebuilt seeds and expanded unrelated imports")]
+    fn macro_dispatch_prunes_seeds_and_replays_after_the_fill_capture() {
+        use super::super::test_support::{analyzed_file, certified_project};
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{AnalyzerQueryScope, QueryReadReceipt};
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::SpecialDispatchMemos;
+        use brokk_bifrost_core::analyzer::query_token::QueryScope;
+        use brokk_bifrost_rust::graph_support::with_usage_read_frame;
+
+        const SOURCE: &str = r#"use missing::unrelated;
+pub fn query() { let _ = format!("one"); let _ = format!("two"); panic!("three"); }
+"#;
+        let (_fixture, analyzer) = certified_project(&[
+            (
+                "Cargo.toml",
+                r#"[workspace]
+resolver="2"
+members=["app", "outside"]
+"#,
+            ),
+            ("app/Cargo.toml", MANIFEST),
+            ("app/src/lib.rs", SOURCE),
+            (
+                "outside/Cargo.toml",
+                r#"[package]
+name="outside"
+version="0.1.0"
+edition="2021"
+"#,
+            ),
+            (
+                "outside/src/lib.rs",
+                "#[macro_export] macro_rules! format { () => { 1 }; }",
+            ),
+        ]);
+        let file = analyzed_file(&analyzer, "app/src/lib.rs");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(SOURCE, None).unwrap();
+        let id = tree.root_node().id();
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let mut memos = SpecialDispatchMemos::default();
+        let old_seed = with_usage_read_frame(&analyzer, || {
+            let walks = RustUsageWalks::new(&analyzer, scope.token()).unwrap();
+            let unpruned = walks.macro_declarations_named("format").unwrap();
+            assert_eq!(unpruned.len(), 1);
+            let pruned =
+                brokk_bifrost_rust::macro_matcher::macro_candidate_roots(&walks, &file, "format")
+                    .unwrap();
+            assert!(pruned.is_empty(), "{pruned:?}");
+
+            let pruned_seeds = walks
+                .binding_seeds_while(&analyzer, &pruned, &|| true)
+                .unwrap()
+                .unwrap();
+            let unpruned_seeds = walks
+                .binding_seeds_while(&analyzer, &unpruned.into_iter().collect(), &|| true)
+                .unwrap()
+                .unwrap();
+            let byte = SOURCE.find("format!").unwrap();
+            let resolve = |seeds| {
+                brokk_bifrost_rust::usage::usage_reference_at_with_walks(
+                    &analyzer,
+                    &walks,
+                    &file,
+                    seeds,
+                    &["format"],
+                    byte,
+                    RustReferenceNamespace::Macro,
+                    false,
+                    false,
+                )
+                .unwrap()
+            };
+            assert_eq!(resolve(&pruned_seeds), resolve(&unpruned_seeds));
+
+            let read_seeds = |memos: &mut SpecialDispatchMemos, member| {
+                QueryReadReceipt::capture(&analyzer, || {
+                    let walks = RustUsageWalks::new(&analyzer, scope.token()).unwrap();
+                    dispatch_binding_seeds(&analyzer, &walks, &file, id, member, memos, &|| true)
+                        .0
+                        .expect("seed walk")
+                        .expect("settled seeds")
+                })
+            };
+            let (cold, cold_reads) = read_seeds(&mut memos, "format");
+            let (hit, hit_reads) = read_seeds(&mut memos, "format");
+            assert!(
+                Arc::ptr_eq(&cold, &hit),
+                "repeated format must reuse its seeds"
+            );
+            assert_eq!(hit_reads.digest(), cold_reads.digest());
+            assert_eq!(
+                hit_reads.incomplete_reasons(),
+                cold_reads.incomplete_reasons()
+            );
+            assert_eq!(
+                hit.root_count(),
+                0,
+                "no reverse seed walk for the outside declaration"
+            );
+            let (panic, _) = read_seeds(&mut memos, "panic");
+            assert!(
+                !Arc::ptr_eq(&hit, &panic),
+                "different spellings have different products"
+            );
+
+            for literal in [
+                r#"format!("one")"#,
+                r#"format!("two")"#,
+                r#"panic!("three")"#,
+            ] {
+                let start = SOURCE.find(literal).unwrap();
+                let range = brokk_bifrost_core::analyzer::model::Range {
+                    start_byte: start,
+                    end_byte: start + literal.len(),
+                    start_line: 2,
+                    end_line: 2,
+                };
+                let answer = dispatch(
+                    CallDispatchLanguageRequest {
+                        analyzer: &analyzer,
+                        token: scope.token(),
+                        file: &file,
+                        source: SOURCE,
+                        tree: &tree,
+                        macro_inventory: None,
+                        call_span: &range,
+                        member_selection: None,
+                        cancellation: None,
+                        work: Default::default(),
+                        special_dispatch_memos: &mut memos,
+                    },
+                    None,
+                )
+                .unwrap();
+                assert_eq!(
+                    answer.status,
+                    Some(DefinitionLookupStatus::Resolved),
+                    "{literal}: {:?}",
+                    answer.diagnostics
+                );
+                assert_eq!(answer.work.examined_candidates, 0);
+            }
+
+            let mut stopped = SpecialDispatchMemos::default();
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            let keep_going = || !cancelled.is_cancelled();
+            let walks = RustUsageWalks::new_while(&analyzer, scope.token(), &keep_going).unwrap();
+            assert!(matches!(
+                dispatch_binding_seeds(
+                    &analyzer,
+                    &walks,
+                    &file,
+                    id,
+                    "format",
+                    &mut stopped,
+                    &keep_going
+                ),
+                (Err(RustCargoRouteError::Cancelled), _)
+            ));
+            assert!(
+                stopped
+                    .named::<DispatchBindingSeeds>(id, "format")
+                    .is_none()
+            );
+            use brokk_bifrost_analysis::IAnalyzer;
+            use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
+            let budget_dependent = || {
+                analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
+                    reason: "SeedBudgetFixture",
+                    cause: Some(brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::Budget),
+                });
+                true
+            };
+            let walks = RustUsageWalks::new(&analyzer, scope.token()).unwrap();
+            let seeds = dispatch_binding_seeds(
+                &analyzer,
+                &walks,
+                &file,
+                id,
+                "panic",
+                &mut stopped,
+                &budget_dependent,
+            )
+            .0
+            .unwrap()
+            .unwrap();
+            assert_eq!(seeds.root_count(), 0);
+            assert!(stopped.named::<DispatchBindingSeeds>(id, "panic").is_none());
+            cold
+        });
+        with_usage_read_frame(&analyzer, || {
+            let walks = RustUsageWalks::new(&analyzer, scope.token()).unwrap();
+            let new_seed =
+                dispatch_binding_seeds(&analyzer, &walks, &file, id, "format", &mut memos, &|| {
+                    true
+                })
+                .0
+                .unwrap()
+                .unwrap();
+            assert!(
+                !Arc::ptr_eq(&old_seed, &new_seed),
+                "a fresh reader cannot authorize an old seed receipt"
+            );
+        });
+    }
+
+    #[test]
+    #[hardwon("#15442: only the cold macro dispatch pays for retaining its seed receipt")]
+    fn macro_dispatch_charges_receipt_retention_once() {
+        use super::super::test_support::{analyzed_file, certified_project};
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::SpecialDispatchMemos;
+        use brokk_bifrost_core::analyzer::query_token::QueryScope;
+
+        const SOURCE: &str = "macro_rules! format { () => { 1 }; }\npub fn run() { format!(); }";
+        let (_fixture, analyzer) =
+            certified_project(&[("Cargo.toml", MANIFEST), ("src/lib.rs", SOURCE)]);
+        let file = analyzed_file(&analyzer, "src/lib.rs");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(SOURCE, None).unwrap();
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let mut memos = SpecialDispatchMemos::default();
+        let start = SOURCE.find("format!()").unwrap();
+        let range = brokk_bifrost_core::analyzer::model::Range {
+            start_byte: start,
+            end_byte: start + "format!()".len(),
+            start_line: 2,
+            end_line: 2,
+        };
+        brokk_bifrost_rust::graph_support::with_usage_read_frame(&analyzer, || {
+            let mut dispatch_macro = || {
+                dispatch(
+                    CallDispatchLanguageRequest {
+                        analyzer: &analyzer,
+                        token: scope.token(),
+                        file: &file,
+                        source: SOURCE,
+                        tree: &tree,
+                        macro_inventory: None,
+                        call_span: &range,
+                        member_selection: None,
+                        cancellation: None,
+                        work: Default::default(),
+                        special_dispatch_memos: &mut memos,
+                    },
+                    None,
+                )
+                .unwrap()
+            };
+            let cold = dispatch_macro();
+            let warm = dispatch_macro();
+            assert!(cold.receipt_retain_work.nested_entries > 0, "{cold:?}");
+            assert_eq!(warm.receipt_retain_work, SemanticWork::default());
+            assert_eq!(cold.work.examined_candidates, 1);
+            assert_eq!(warm.work.examined_candidates, cold.work.examined_candidates);
+        });
+    }
+
+    #[test]
+    #[hardwon("#15442: a missing glob must refuse exact macro dispatch")]
+    fn macro_dispatch_cannot_use_the_prelude_after_an_unresolved_glob() {
+        use super::super::test_support::{analyzed_file, certified_project};
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::SpecialDispatchMemos;
+        use brokk_bifrost_core::analyzer::query_token::QueryScope;
+
+        const SOURCE: &str = r#"use missing::*;
+pub fn run() { format!("message"); }"#;
+        let (_fixture, analyzer) =
+            certified_project(&[("Cargo.toml", MANIFEST), ("src/lib.rs", SOURCE)]);
+        let file = analyzed_file(&analyzer, "src/lib.rs");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(SOURCE, None).unwrap();
+        let start = SOURCE.find("format!").unwrap();
+        let range = brokk_bifrost_core::analyzer::model::Range {
+            start_byte: start,
+            end_byte: start + r#"format!("message")"#.len(),
+            start_line: 2,
+            end_line: 2,
+        };
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let answer = dispatch(
+            CallDispatchLanguageRequest {
+                analyzer: &analyzer,
+                token: scope.token(),
+                file: &file,
+                source: SOURCE,
+                tree: &tree,
+                macro_inventory: None,
+                call_span: &range,
+                member_selection: None,
+                cancellation: None,
+                work: Default::default(),
+                special_dispatch_memos: &mut SpecialDispatchMemos::default(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(answer.status, Some(DefinitionLookupStatus::Incomplete));
+        assert_eq!(
+            answer.boundaries.as_slice(),
+            &[CallDispatchBoundaryKind::Unresolved(
+                DefinitionLookupStatus::Incomplete
+            )]
+        );
+        assert!(answer.targets.is_empty());
+        assert!(answer.exact_external_call.is_none());
+    }
 
     #[test]
     #[hardwon("#11541: cancelled identity walks were reported as unresolved")]

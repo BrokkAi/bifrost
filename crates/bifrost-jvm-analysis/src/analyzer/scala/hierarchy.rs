@@ -737,7 +737,7 @@ impl ScalaAnalyzer {
             );
         }
 
-        let packs = analyzer.semantic_model_overlay();
+        let packs = crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer);
         let models = packs.as_ref().map(|overlay| {
             brokk_bifrost_analysis::analyzer::semantic::StableDigest::sha256(
                 overlay.active_model_set_hash(),
@@ -956,9 +956,7 @@ impl ScalaAnalyzer {
     fn supertype_landings(
         &self,
         token: QueryToken<'_>,
-        packs: &Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: &crate::analyzer::jvm::external::ConsumedJvmModels,
         models: ScalaLandingModels,
         template: &CodeUnit,
     ) -> Arc<ScalaSupertypeLandings> {
@@ -988,9 +986,7 @@ impl ScalaAnalyzer {
     fn resolve_supertype_landings(
         &self,
         token: QueryToken<'_>,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         template: &CodeUnit,
     ) -> ScalaSupertypeLandings {
         // Read the template's own context and the project types inside the
@@ -1709,7 +1705,12 @@ class Shadow extends InputStream { override def close(): Unit = () }
                     .into_iter()
                     .find(|unit| unit.identifier() == "ViaAlias")
                     .expect("ViaAlias is declared");
-                let landings = scala.supertype_landings(scope.token(), &None, None, &via_alias);
+                let landings = scala.supertype_landings(
+                    scope.token(),
+                    &crate::analyzer::jvm::external::ConsumedJvmModels::unowned(None),
+                    None,
+                    &via_alias,
+                );
                 let landings = landings.as_ref().as_ref().expect("landings available");
                 assert!(
                     landings.iter().any(

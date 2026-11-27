@@ -34,11 +34,28 @@ pub(super) struct ReadKeyBatch {
     digests: Vec<StableDigest>,
     seen: crate::hash::HashSet<[u8; 32]>,
     unsupported: Vec<String>,
+    read_key_heap_bytes: usize,
 }
 
 impl ReadKeyBatch {
     pub(super) fn len(&self) -> usize {
         self.digests.len()
+    }
+
+    pub(super) fn materialized_bytes(&self) -> usize {
+        let mut heap = super::cache_budget::RetainedHeap::allocated();
+        heap.vec(&self.keys);
+        heap.vec(&self.digests);
+        heap.add(
+            self.seen
+                .capacity()
+                .saturating_mul(std::mem::size_of::<[u8; 32]>() + 1),
+        );
+        heap.vec(&self.unsupported);
+        for message in &self.unsupported {
+            heap.add_allocation(message.capacity());
+        }
+        heap.total().saturating_add(self.read_key_heap_bytes)
     }
 
     pub(super) fn push(&mut self, row: &rusqlite::Row<'_>) -> Result<()> {
@@ -59,6 +76,9 @@ impl ReadKeyBatch {
         }
         self.digests.push(digest);
         if let Some(key) = key {
+            let mut heap = super::cache_budget::RetainedHeap::allocated();
+            super::cache_budget::retained_read_key(&mut heap, &key);
+            self.read_key_heap_bytes = self.read_key_heap_bytes.saturating_add(heap.total());
             self.keys.push(key);
         }
         Ok(())
@@ -346,10 +366,12 @@ impl ReadKeyColumns {
                         unit_key,
                         module_path,
                         macro_name,
+                        decided,
                     } => {
                         columns.subject = Some(unit_key.as_bytes().to_vec());
                         columns.rel_path = Some(module_path.to_string());
                         columns.name = Some(macro_name.to_string());
+                        columns.site_ordinal = Some(i64::from(*decided));
                     }
                     LookupQuestion::RustCopyAbsence {
                         owning_unit,
@@ -425,6 +447,7 @@ impl ReadKeyColumns {
                         columns.decl_kind = Some(kind.identity_label());
                         columns.decl_signature = signature.clone();
                     }
+                    LookupQuestion::RustDeclarationPlacementTopology => {}
                     LookupQuestion::File { rel_path } => {
                         columns.rel_path = Some(rel_path.to_string());
                     }
@@ -1197,7 +1220,6 @@ pub(super) fn decode_read_key(row: &rusqlite::Row<'_>) -> Result<ReadKey> {
                     || blob_oid.is_some()
                     || start_byte.is_some()
                     || end_byte.is_some()
-                    || site_ordinal.is_some()
                     || decl_kind.is_some()
                     || decl_signature.is_some()
                 {
@@ -1214,6 +1236,18 @@ pub(super) fn decode_read_key(row: &rusqlite::Row<'_>) -> Result<ReadKey> {
                         .ok_or_else(|| missing("rel_path"))?
                         .into_boxed_str(),
                     macro_name: name.ok_or_else(|| missing("name"))?.into_boxed_str(),
+                    decided: match site_ordinal {
+                        Some(0) => false,
+                        Some(1) => true,
+                        None => {
+                            return Err(StoreError::unsupported_read_key(
+                                "legacy name-only Rust macro inventory key",
+                            ));
+                        }
+                        _ => {
+                            return Err(StoreError::corrupt("invalid macro inventory decided key"));
+                        }
+                    },
                 }
             } else if lookup_kind == LookupKind::RustCopyAbsence {
                 if rel_path.is_some()
@@ -1493,6 +1527,17 @@ pub(super) fn decode_read_key(row: &rusqlite::Row<'_>) -> Result<ReadKey> {
                                 receiver_class: Box::from(receiver_class.as_str()),
                             }
                         }
+                        (None, None, None, None, None)
+                            if lookup_kind == LookupKind::RustDeclarationPlacements
+                                && languages.is_none()
+                                && blob_oid.is_none()
+                                && index_key.is_none()
+                                && site_ordinal.is_none()
+                                && decl_kind.is_none()
+                                && decl_signature.is_none() =>
+                        {
+                            LookupQuestion::RustDeclarationPlacementTopology
+                        }
                         (None, None, Some(identity), None, None) => LookupQuestion::Summary {
                             identity: decode_digest(&identity, "summary identity")?,
                         },
@@ -1690,6 +1735,20 @@ fn lookup_question_matches_kind(kind: LookupKind, question: &LookupQuestion) -> 
             )
         );
     }
+    if kind == LookupKind::RustDeclarationPlacements
+        || matches!(question, LookupQuestion::RustDeclarationPlacementTopology)
+    {
+        return kind == LookupKind::RustDeclarationPlacements
+            && matches!(
+                question,
+                LookupQuestion::File { .. }
+                    | LookupQuestion::RustDeclarationPlacementTopology
+                    | LookupQuestion::Name {
+                        language: Some(Language::Rust),
+                        ..
+                    }
+            );
+    }
     if matches!(
         kind,
         LookupKind::RustUnresolvedTraitImplInventory
@@ -1883,7 +1942,7 @@ const ALL_INDEX_FAMILIES: [IndexFamily; 9] = [
 ];
 
 /// Every derived-value lookup kind.
-const ALL_LOOKUP_KINDS: [LookupKind; 37] = [
+const ALL_LOOKUP_KINDS: [LookupKind; 38] = [
     LookupKind::CertifiedDefinitionAnswer,
     LookupKind::StoredSemanticIrPublication,
     LookupKind::SelectedReceiverProof,
@@ -1895,6 +1954,7 @@ const ALL_LOOKUP_KINDS: [LookupKind; 37] = [
     LookupKind::RustBoundTraitImplInventory,
     LookupKind::RustUnresolvedTraitImplInventory,
     LookupKind::RustModuleImportCandidateInventory,
+    LookupKind::RustDeclarationPlacements,
     LookupKind::RustIdentifierOccurrenceInventory,
     LookupKind::RustAliasBlobInventory,
     LookupKind::RustMacroExpansionInventory,
@@ -2248,6 +2308,9 @@ mod tests {
                 LookupKind::Derivation(_) => {
                     unreachable!("derivations have their own registered families")
                 }
+                LookupKind::RustDeclarationPlacements => LookupQuestion::File {
+                    rel_path: "src/lib.rs".into(),
+                },
                 LookupKind::RustDropSubject => LookupQuestion::RustDropSubject {
                     rel_path: "src/lib.rs".into(),
                     blob: [0; 20],
@@ -2269,6 +2332,7 @@ mod tests {
                     unit_key: digest,
                     module_path: "crate".into(),
                     macro_name: "unknown".into(),
+                    decided: false,
                 },
                 LookupKind::RustCopyAbsence => LookupQuestion::RustCopyAbsence {
                     owning_unit: digest,
@@ -2337,6 +2401,16 @@ mod tests {
             };
             keys.push(ReadKey::lookup(kind, question, digest));
         }
+        let topology = ReadKey::lookup(
+            LookupKind::RustDeclarationPlacements,
+            LookupQuestion::RustDeclarationPlacementTopology,
+            digest,
+        );
+        assert_eq!(
+            decode_columns(&ReadKeyColumns::of(&topology).unwrap()).unwrap(),
+            topology
+        );
+        keys.push(topology);
         let family = PersistedDerivationFamily::of("derivation:unit_summary:v1").unwrap();
         keys.push(ReadKey::lookup(
             LookupKind::Derivation(family.id),
@@ -2481,6 +2555,17 @@ mod tests {
             fn capture(&self, _: &Binding, _: &Binding, _: &mut dyn FnMut()) -> CaptureReceipt {
                 panic!("retired kinds cannot compute")
             }
+            fn verify(&self, _: &Binding, _: &Binding, _: &mut dyn FnMut() -> bool) -> bool {
+                panic!("retired kinds cannot verify")
+            }
+            fn verify_base_input(
+                &self,
+                _: &Binding,
+                _: &Binding,
+                _: &mut dyn FnMut() -> bool,
+            ) -> bool {
+                panic!("retired kinds cannot verify base inputs")
+            }
             fn report_unattributed(&self) {
                 panic!("unexpected capture")
             }
@@ -2507,6 +2592,12 @@ mod tests {
         let engine = DerivationEngine::new(&budget, Arc::new(NoCapture), Arc::new(NoInputs));
         let conn = Connection::open_in_memory().unwrap();
         for (label, subject, path, name) in [
+            (
+                "derivation:rust_local_glob_name_absence:v1",
+                None,
+                Some("src/lib.rs"),
+                Some(r#"[0,["crate","exports"],"type","str"]"#),
+            ),
             ("derivation:rust_selection_content:v1", None, None, None),
             ("derivation:rust_selection_content:v2", None, None, None),
             ("derivation:rust_unit_set:v1", None, None, None),
@@ -2583,6 +2674,27 @@ mod tests {
         let rust = Some(Language::Rust);
         let answer = StableDigest::sha256(b"derivation answer");
         for (label, language, subject, rel_path, name) in [
+            (
+                "derivation:rust_local_glob_name_absence:v2",
+                rust,
+                None,
+                Some("src/lib.rs"),
+                Some(r#"[0,["crate","exports"],"type","str"]"#),
+            ),
+            (
+                "derivation:rust_selected_file_unit_set:v1",
+                rust,
+                None,
+                Some("src/lib.rs"),
+                None,
+            ),
+            (
+                "derivation:rust_selected_unit_content_identity:v1",
+                rust,
+                subject,
+                None,
+                None,
+            ),
             ("derivation:unit_summary:v1", rust, subject, None, None),
             (
                 "derivation:rust_selected_units_known:v1",
@@ -2616,6 +2728,7 @@ mod tests {
             ("derivation:rust_unit_inputs:v1", rust, subject, None, None),
             ("derivation:rust_unit_inputs:v2", rust, subject, None, None),
             ("derivation:rust_unit_inputs:v3", rust, subject, None, None),
+            ("derivation:rust_unit_inputs:v4", rust, subject, None, None),
             (
                 "derivation:rust_unit_dependents:v1",
                 rust,
@@ -2637,7 +2750,22 @@ mod tests {
                 None,
                 Some("dep_crate"),
             ),
+            (
+                "derivation:rust_detached_file_units:v1",
+                rust,
+                None,
+                Some("src/off.rs"),
+                None,
+            ),
+            (
+                "derivation:rust_detached_file_units:v2",
+                rust,
+                None,
+                Some("src/off.rs"),
+                None,
+            ),
             ("derivation:rust_unit_routes:v1", rust, subject, None, None),
+            ("derivation:rust_unit_routes:v2", rust, subject, None, None),
             (
                 "derivation:rust_target_reachability:v2",
                 rust,
@@ -3000,6 +3128,7 @@ mod tests {
                 unit_key: StableDigest::sha256(b"dependency"),
                 module_path: "crate::event".into(),
                 macro_name: "unknown".into(),
+                decided: false,
             },
             StableDigest::sha256(b"invocations"),
         );
@@ -3295,6 +3424,12 @@ mod tests {
             (
                 WorkspaceFactFamily::WorkspaceIgnoreRules,
                 FactSubject::Whole,
+            ),
+            (
+                WorkspaceFactFamily::SelectedSourceMembership,
+                FactSubject::File {
+                    rel_path: "src/lib.rs".into(),
+                },
             ),
             (
                 WorkspaceFactFamily::WorkspaceDirectory,

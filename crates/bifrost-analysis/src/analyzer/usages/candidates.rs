@@ -15,6 +15,7 @@ use crate::analyzer::{
 use crate::cancellation::CancellationToken;
 use crate::hash::{HashMap, HashSet, set_with_capacity};
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
+use brokk_bifrost_core::analyzer::structural::resolution::DeclaredVisibility;
 use rayon::prelude::*;
 use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -71,6 +72,23 @@ fn find_import_graph_candidates(
     analyzer: &dyn IAnalyzer,
     scope: Option<&DescendantIndexScope<'_>>,
 ) -> HashSet<ProjectFile> {
+    let mut candidates = find_import_graph_candidates_in_language(target, analyzer, scope);
+    add_cross_language_jvm_candidates(
+        target,
+        analyzer,
+        &mut candidates,
+        scope.map(DescendantIndexScope::cancellation),
+    );
+    candidates
+}
+
+/// [`find_import_graph_candidates`] without the text scan of other JVM
+/// languages' files.
+fn find_import_graph_candidates_in_language(
+    target: &CodeUnit,
+    analyzer: &dyn IAnalyzer,
+    scope: Option<&DescendantIndexScope<'_>>,
+) -> HashSet<ProjectFile> {
     let cancellation = scope.map(DescendantIndexScope::cancellation);
     // The importer walks below read import facts, so this candidate pass owns
     // a request scope for the whole walk (issue #2423).
@@ -82,15 +100,17 @@ fn find_import_graph_candidates(
     let mut all_targets: HashSet<CodeUnit> = set_with_capacity(4);
     all_targets.insert(target.clone());
 
-    // A top-level function's `parent_of` is its enclosing MODULE (a plain FQN-segment pop, not a
-    // type-hierarchy relationship) -- only a class parent means "this function is a method that
-    // could be polymorphically overridden," which is the only case `get_descendants` needs to
-    // answer. Skipping the module case avoids triggering `get_descendants`' full workspace-wide
+    // A member of a class is also reached through every descendant of the class: a method
+    // through an override, a field through an inherited access (`c.f` or a bare `f` inside a
+    // subclass), from files that import or neighbor only the descendant (#14640). A top-level
+    // function's `parent_of` is its enclosing MODULE (a plain FQN-segment pop, not a
+    // type-hierarchy relationship) -- only a class parent means "this member can be reached
+    // through a subclass," which is the only case `get_descendants` needs to answer. Skipping the module case avoids triggering `get_descendants`' full workspace-wide
     // class-hierarchy index build (`build_direct_descendant_index`, `OnceLock`-cached but tens of
     // seconds on a large codebase) for a query -- "what are a module's subclasses" -- that would
     // always return nothing anyway.
     if let Some(provider) = analyzer.type_hierarchy_provider()
-        && target.is_function()
+        && (target.is_function() || (target.is_field() && !is_private_member(target, analyzer)))
         && let Some(parent) = analyzer.parent_of(target)
         && parent.is_class()
         && !is_constructor_target(target, analyzer)
@@ -279,8 +299,6 @@ fn find_import_graph_candidates(
             }
         }
     }
-
-    add_cross_language_jvm_candidates(target, analyzer, &mut candidates, cancellation);
 
     candidates
 }
@@ -779,7 +797,7 @@ fn should_union_text_candidates(target: &CodeUnit, analyzer: &dyn IAnalyzer) -> 
         // Predef rather than a source import edge. Text candidates only select
         // files; the Scala AST resolver still proves the exact receiver target.
         || (language == Language::Scala
-            && target.is_function()
+            && (target.is_function() || target.is_field())
             && is_scala_symbolic_method_identifier(target.identifier()))
         // `scala.*` is imported implicitly, so ordinary import-graph
         // candidates contain the declaration file but not its consumers.
@@ -882,11 +900,82 @@ pub fn find_default_candidates_within(
     analyzer: &dyn IAnalyzer,
     scope: &DescendantIndexScope<'_>,
 ) -> HashSet<ProjectFile> {
+    default_candidates_within(target, analyzer, scope, || {
+        find_import_graph_candidates(target, analyzer, Some(scope))
+    })
+}
+
+/// [`find_default_candidates_within`] without the text scan of other JVM
+/// languages' files: for a caller that reads those files once for many
+/// targets instead of once per target.
+#[doc(hidden)]
+pub fn find_default_candidates_in_language_within(
+    target: &CodeUnit,
+    analyzer: &dyn IAnalyzer,
+    scope: &DescendantIndexScope<'_>,
+) -> HashSet<ProjectFile> {
+    default_candidates_within(target, analyzer, scope, || {
+        find_import_graph_candidates_in_language(target, analyzer, Some(scope))
+    })
+}
+
+/// [`find_default_candidates_in_language_within`] for many Java fields at
+/// once: the union of their candidates. The import-graph walk for a Java
+/// field reads only its declaring file, its owner class and the owner's
+/// descendants (Java has no `referencing_candidate_files` hook), so fields of
+/// one owner with the same privacy share one walk. The fallback policy still
+/// runs per field over that shared answer, so a field whose discovery adds
+/// text candidates for its own name (an empty graph answer, a Java enum
+/// member) keeps them.
+#[doc(hidden)]
+pub fn find_java_field_candidates_in_language_within<'a>(
+    fields: impl IntoIterator<Item = &'a CodeUnit>,
+    analyzer: &dyn IAnalyzer,
+    scope: &DescendantIndexScope<'_>,
+) -> HashSet<ProjectFile> {
+    let mut graphs: HashMap<_, HashSet<ProjectFile>> = HashMap::default();
+    let mut candidates = HashSet::default();
+    for field in fields {
+        debug_assert!(
+            field.is_field() && language_for_target(field) == Language::Java,
+            "{field:?}"
+        );
+        let owner = (
+            field.source().clone(),
+            analyzer.parent_of(field),
+            is_private_member(field, analyzer),
+        );
+        let graph = graphs.entry(owner).or_insert_with(|| {
+            find_import_graph_candidates_in_language(field, analyzer, Some(scope))
+        });
+        candidates.extend(default_candidates_within(field, analyzer, scope, || {
+            graph.clone()
+        }));
+    }
+    candidates
+}
+
+/// A member declared private: no subclass reaches it, and the nested types
+/// that may (Java nestmates) are declared in its own file.
+fn is_private_member(target: &CodeUnit, analyzer: &dyn IAnalyzer) -> bool {
+    let metadata = analyzer.signature_metadata(target);
+    !metadata.is_empty()
+        && metadata.iter().all(|metadata| {
+            metadata.callable_declared_visibility() == Some(DeclaredVisibility::Private)
+        })
+}
+
+fn default_candidates_within(
+    target: &CodeUnit,
+    analyzer: &dyn IAnalyzer,
+    scope: &DescendantIndexScope<'_>,
+    find_graph: impl FnMut() -> HashSet<ProjectFile>,
+) -> HashSet<ProjectFile> {
     let cancellation = scope.cancellation();
     let candidates = apply_fallback_policy(
         target,
         analyzer,
-        || find_import_graph_candidates(target, analyzer, Some(scope)),
+        find_graph,
         || find_text_candidates(target, analyzer, Some(cancellation)),
         || cancellation.is_cancelled(),
     );

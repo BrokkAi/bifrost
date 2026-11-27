@@ -9,14 +9,25 @@ use brokk_bifrost_core::analyzer::{
 };
 
 use super::candidate_fq_memo::CandidateFqBatch;
+use super::declaration_placements::DeclarationPlacementOverlay;
+use super::rust_crates::declaration_placements::{
+    RustFilePlacementRead, RustOverlayPlacementDelta, SelectedTopologyRootIndex,
+    mounts_for_name_with_roots_with_overlay, place_declaration, placement_read_key,
+    placements_for_file_with_overlay, selected_topology_roots,
+};
 use super::{
     AnalyzerStore, CandidateFqMemo, CandidateRow, CandidateRowContainer, FqIdentityHeader,
     GenerationId, HydratedCandidateRow, RelationalUnitFq, Result, StoreError, WorkspaceSnapshots,
     candidate_row_from_row, candidate_row_from_row_at, candidate_rows_for_languages_with,
     hydrate_mounted_candidate_conn, require_generation_map, signature_metadata_projection_from_row,
 };
+use super::{MountedCandidateRow, hydrate_candidate_rows};
+use crate::analyzer::semantic::ids::StableDigest;
+use crate::analyzer::semantic::read_ledger::{
+    FactSubject, LookupKind, LookupQuestion, ReadKey, WorkspaceFactFamily,
+};
 use crate::analyzer::store::StoreLanguageAdapter;
-use crate::analyzer::{CodeUnit, ProjectFile, sort_units};
+use crate::analyzer::{CodeUnit, Language, ProjectFile, sort_units};
 use crate::hash::HashMap;
 
 const CANDIDATE_COLUMNS: &str =
@@ -152,19 +163,42 @@ fn query_content_candidates(
 
 fn hydrate_candidates<A: StoreLanguageAdapter>(
     tx: &Connection,
+    fq: &mut CandidateFqBatch<'_>,
     adapter: &A,
     project_root: &Path,
     rows: Vec<(HydratedCandidateRow, String)>,
 ) -> Result<Vec<CodeUnit>> {
     let mut units = Vec::with_capacity(rows.len());
+    let mut rust_placements = HashMap::default();
     for (row, rel_path) in rows {
-        units.push(hydrate_mounted_candidate_conn(
-            tx,
-            adapter,
-            project_root,
-            row,
-            rel_path,
-        )?);
+        let unit = hydrate_mounted_candidate_conn(tx, adapter, project_root, row, rel_path)?;
+        if adapter.language() == Language::Rust {
+            let placements = match rust_placements.entry(unit.source().clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let path = unit.source().rel_path();
+                    let placements = match placements_for_file_with_overlay(
+                        tx,
+                        path,
+                        fq.rust_placement_overlay,
+                    )? {
+                        Some(RustFilePlacementRead::Complete(placements)) => placements,
+                        Some(RustFilePlacementRead::Gap) => {
+                            return Err(StoreError::stale_resolution("rust_placement_gap"));
+                        }
+                        None => {
+                            return Err(StoreError::stale_resolution("rust_placement_unpublished"));
+                        }
+                    };
+                    fq.rust_placement_reads
+                        .insert(placement_read_key(path, &placements));
+                    entry.insert(placements)
+                }
+            };
+            units.extend(place_declaration(adapter, unit, placements));
+        } else {
+            units.push(unit);
+        }
     }
     sort_units(&mut units);
     units.dedup();
@@ -527,12 +561,13 @@ fn serialize_set_requests<T: serde::Serialize>(requests: &[T]) -> Result<String>
 
 fn hydrate_batched_definition_units<A: StoreLanguageAdapter>(
     tx: &Connection,
+    fq: &mut CandidateFqBatch<'_>,
     adapter: &A,
     project_root: &Path,
     rows: Vec<(HydratedCandidateRow, String)>,
     path_units: Vec<CodeUnit>,
 ) -> Result<Vec<CodeUnit>> {
-    let mut units = hydrate_candidates(tx, adapter, project_root, rows)?;
+    let mut units = hydrate_candidates(tx, fq, adapter, project_root, rows)?;
     units.extend(path_units);
     Ok(units)
 }
@@ -549,6 +584,9 @@ fn set_exact_definition_values<A: StoreLanguageAdapter>(
     values: &mut [RelationalDefinitionValue],
     handled: &mut [bool],
 ) -> Result<()> {
+    if adapter.language() == Language::Rust {
+        return Ok(());
+    }
     let indices = requests
         .iter()
         .enumerate()
@@ -607,15 +645,18 @@ fn set_exact_definition_values<A: StoreLanguageAdapter>(
         EXACT_PATH_REQUEST.predicate,
         indices.len(),
     )?;
-    for (((request_index, request), rows), path_units) in indices
+    for (((request_index, request), mut rows), path_units) in indices
         .into_iter()
         .map(|index| (index, &requests[index]))
         .zip(candidates)
         .zip(path_candidates)
     {
+        if adapter.language() == Language::Rust {
+            rows.extend(rust_placed_name_candidates(tx, fq, request)?);
+        }
         let full_name = request.name.full_name();
         let mut units =
-            hydrate_batched_definition_units(tx, adapter, project_root, rows, path_units)?;
+            hydrate_batched_definition_units(tx, fq, adapter, project_root, rows, path_units)?;
         units.retain(|unit| unit_matches_requested_name(adapter, unit, &full_name, false));
         sort_units(&mut units);
         units.dedup();
@@ -637,6 +678,9 @@ fn set_normalized_definition_values<A: StoreLanguageAdapter>(
     values: &mut [RelationalDefinitionValue],
     handled: &mut [bool],
 ) -> Result<()> {
+    if adapter.language() == Language::Rust {
+        return Ok(());
+    }
     let indices = requests
         .iter()
         .enumerate()
@@ -717,14 +761,17 @@ fn set_normalized_definition_values<A: StoreLanguageAdapter>(
         NORMALIZED_PATH_REQUEST.predicate,
         indices.len(),
     )?;
-    for (((request_index, request), rows), path_units) in indices
+    for (((request_index, request), mut rows), path_units) in indices
         .into_iter()
         .map(|index| (index, &requests[index]))
         .zip(candidates)
         .zip(path_candidates)
     {
+        if adapter.language() == Language::Rust {
+            rows.extend(rust_placed_name_candidates(tx, fq, request)?);
+        }
         let full_name = request.name.full_name();
-        let mut units = hydrate_candidates(tx, adapter, project_root, rows)?;
+        let mut units = hydrate_candidates(tx, fq, adapter, project_root, rows)?;
         units.extend(path_units);
         units.retain(|unit| unit_matches_requested_name(adapter, unit, &full_name, true));
         sort_units(&mut units);
@@ -812,11 +859,18 @@ fn set_structural_member_values<A: StoreLanguageAdapter>(
         STRUCTURAL_MEMBER_PATH_REQUEST.predicate,
         indices.len(),
     )?;
-    for ((request_index, rows), path_units) in
+    for ((request_index, mut rows), path_units) in
         indices.into_iter().zip(candidates).zip(path_candidates)
     {
+        let request = &requests[request_index];
+        if adapter.language() == Language::Rust {
+            rows.extend(rust_placed_name_candidates(tx, fq, request)?);
+        }
         let mut units =
-            hydrate_batched_definition_units(tx, adapter, project_root, rows, path_units)?;
+            hydrate_batched_definition_units(tx, fq, adapter, project_root, rows, path_units)?;
+        if adapter.language() == Language::Rust {
+            retain_rust_placement_answers(adapter, request, &mut units);
+        }
         sort_units(&mut units);
         units.dedup();
         values[request_index] = RelationalDefinitionValue::Definitions(units);
@@ -996,7 +1050,7 @@ fn query_view_candidates<A: StoreLanguageAdapter>(
     let mut units = Vec::new();
     for lang in storage_languages {
         let rows = query_content_candidates(tx, fq, &sql, lang, &values)?;
-        units.extend(hydrate_candidates(tx, adapter, project_root, rows)?);
+        units.extend(hydrate_candidates(tx, fq, adapter, project_root, rows)?);
     }
     Ok(units)
 }
@@ -1359,29 +1413,289 @@ fn definition_values<A: StoreLanguageAdapter>(
         }
     }
 
-    let full_name = request.name.full_name();
-    match request.query {
-        RelationalDefinitionQuery::ExactName => {
-            units.retain(|unit| unit_matches_requested_name(adapter, unit, &full_name, false))
-        }
-        RelationalDefinitionQuery::NormalizedName => {
-            units.retain(|unit| unit_matches_requested_name(adapter, unit, &full_name, true))
-        }
-        RelationalDefinitionQuery::StructuralChildren
-        | RelationalDefinitionQuery::StructuralMembers { .. }
-        | RelationalDefinitionQuery::VisibleMembers { .. } => {}
-        RelationalDefinitionQuery::Identifier { .. }
-        | RelationalDefinitionQuery::IdentifierPrefix { .. }
-        | RelationalDefinitionQuery::PackageTypes { .. }
-        | RelationalDefinitionQuery::PackageTypesInPackage => {}
-        RelationalDefinitionQuery::PackageRelation(_)
-        | RelationalDefinitionQuery::CallableFacts => {
-            unreachable!()
-        }
+    if adapter.language() == Language::Rust && rust_placement_query(&request.query) {
+        let rows = rust_placed_name_candidates(tx, fq, request)?;
+        units.extend(hydrate_candidates(tx, fq, adapter, project_root, rows)?);
+        retain_rust_placement_answers(adapter, request, &mut units);
+    } else if matches!(
+        request.query,
+        RelationalDefinitionQuery::ExactName | RelationalDefinitionQuery::NormalizedName
+    ) {
+        let normalized = matches!(request.query, RelationalDefinitionQuery::NormalizedName);
+        let full_name = request.name.full_name();
+        units.retain(|unit| unit_matches_requested_name(adapter, unit, &full_name, normalized));
     }
     sort_units(&mut units);
     units.dedup();
     Ok(units)
+}
+
+fn rust_placement_query(query: &RelationalDefinitionQuery) -> bool {
+    use RelationalDefinitionQuery::*;
+    matches!(
+        query,
+        ExactName
+            | NormalizedName
+            | CallableFacts
+            | StructuralChildren
+            | StructuralMembers { .. }
+            | VisibleMembers { .. }
+            | PackageTypes { .. }
+            | PackageTypesInPackage
+    )
+}
+
+fn retain_rust_placement_answers<A: StoreLanguageAdapter>(
+    adapter: &A,
+    request: &RelationalDefinitionRequest,
+    units: &mut Vec<CodeUnit>,
+) {
+    use RelationalDefinitionQuery::*;
+    let requested = request.name.full_name();
+    let matches = |actual: &brokk_bifrost_core::analyzer::fq_name::FqName| {
+        if has_unknown_segments(&requested) {
+            actual.same_native_spelling(&requested, Language::Rust)
+        } else {
+            *actual == requested
+        }
+    };
+    units.retain(|unit| match &request.query {
+        ExactName | NormalizedName | CallableFacts => unit_matches_requested_name(
+            adapter,
+            unit,
+            &requested,
+            matches!(request.query, NormalizedName),
+        ),
+        StructuralChildren | StructuralMembers { .. } | VisibleMembers { .. } => {
+            unit.fq().parent().is_some_and(|owner| matches(&owner))
+        }
+        PackageTypes { .. } | PackageTypesInPackage => matches(&unit.package_fq()),
+        _ => unreachable!("request does not depend on a Rust placement name"),
+    });
+}
+
+// The exact module-prefix seek above a declaration cannot reach a file
+// mounted below the prefix when a source anchor points back up to the owner.
+// Probe indexed non-default anchors for this local parent tail and refuse a
+// complete answer if such a row is outside both of the existing seeks.
+const RUST_UNSEEKED_OWNER_SQL: &str = "
+WITH anchors(kind, min_pop, max_pop) AS (
+    VALUES ('own_module', 1, 255), ('crate_root', 0, 0)
+)
+SELECT EXISTS (
+    SELECT 1
+    FROM json_each(?1) AS requested
+    CROSS JOIN anchors
+    CROSS JOIN main.code_units AS unit INDEXED BY idx_code_units_anchored_parent_identifier
+    CROSS JOIN selected_rust_crate_containers AS source ON source.blob_id = unit.blob_id
+    LEFT JOIN main.workspace_file_anchor_rows AS physical
+      ON physical.file_version_id = source.file_version_id
+     AND physical.anchor_kind = unit.fq_anchor_kind AND physical.anchor_pop = unit.fq_anchor_pop
+    WHERE unit.lang = 'rust'
+      AND source.topology_id = CAST(requested.value ->> 0 AS INTEGER)
+      AND source.kind = 'module' AND source.scope_ordinal = 0
+      AND unit.fq_anchor_kind IS NOT NULL AND unit.exact_parent_fqn_tail IS NOT NULL
+      AND unit.fq_anchor_kind = anchors.kind
+      AND unit.fq_anchor_pop BETWEEN anchors.min_pop AND anchors.max_pop
+      AND (unit.in_declarations = 1 OR unit.in_definition_lookup = 1)
+      AND unit.exact_parent_fqn_tail = requested.value ->> 1
+      AND (?3 IS NULL OR unit.identifier = ?3)
+      AND source.rel_path NOT IN (SELECT value FROM json_each(?2))
+      AND (physical.file_version_id IS NULL
+           OR concat_ws('.', NULLIF(physical.package_name, ''),
+                             NULLIF(unit.exact_parent_fqn_tail, '')) <> ?4)
+      AND (
+          (unit.fq_anchor_kind = 'crate_root' AND (requested.value ->> 3) = 0)
+          OR (unit.fq_anchor_kind = 'own_module' AND unit.fq_anchor_pop > 0
+              AND substr(source.container_path, 1, length(requested.value ->> 2) + 2)
+                    = (requested.value ->> 2) || '::'
+              AND (length(source.container_path) - length(replace(source.container_path, '::', ''))) / 2
+                    = (requested.value ->> 3) + unit.fq_anchor_pop)
+      )
+)";
+
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn rust_unseeked_owner_sql() -> &'static str {
+    RUST_UNSEEKED_OWNER_SQL
+}
+
+pub(super) fn rust_owner_needs_ancestor_anchor_seek_with_roots(
+    tx: &Connection,
+    roots: &SelectedTopologyRootIndex,
+    owner: &RelationalName,
+    mounted_paths: &[String],
+    identifier: Option<&str>,
+) -> Result<bool> {
+    let name = owner.full_name();
+    let segments: Vec<&str> = name.resolved_segments().map(|(text, _)| text).collect();
+    let interner = crate::analyzer::fq_name::segment_interner();
+    let mut prefixes: Vec<(i64, String, String, usize)> = Vec::new();
+    for root in roots.submodule_root_candidates(segments.first().copied()) {
+        for submodule_root in root.submodule_prefixes() {
+            let base_len = submodule_root.len();
+            if segments.len() < base_len
+                || !segments[..base_len]
+                    .iter()
+                    .zip(submodule_root)
+                    .all(|(left, right)| *left == right.as_str())
+            {
+                continue;
+            }
+            let mut container = "crate".to_string();
+            for (depth, part) in segments[base_len..].iter().enumerate() {
+                let parent = name
+                    .suffix_from(base_len + depth)
+                    .display_native(Language::Rust, interner);
+                prefixes.push((root.topology_id, parent, container.clone(), depth));
+                container.push_str("::");
+                container.push_str(part);
+            }
+            prefixes.push((
+                root.topology_id,
+                String::new(),
+                container,
+                segments.len() - base_len,
+            ));
+        }
+    }
+    if prefixes.is_empty() {
+        return Ok(false);
+    }
+    let routes = serialize_set_requests(&prefixes)?;
+    let mounts = serialize_set_requests(mounted_paths)?;
+    let physical_name = name.display_native(Language::Rust, interner);
+    Ok(tx
+        .prepare_cached(RUST_UNSEEKED_OWNER_SQL)?
+        .query_row(params![routes, mounts, identifier, physical_name], |row| {
+            row.get(0)
+        })?)
+}
+
+fn member_ancestor_placement_digest(unavailable: bool) -> StableDigest {
+    StableDigest::sha256(if unavailable {
+        b"rust-member-ancestor-placement:v1:unavailable".as_slice()
+    } else {
+        b"rust-member-ancestor-placement:v1:available".as_slice()
+    })
+}
+
+fn rust_placed_name_candidates(
+    tx: &Connection,
+    fq: &mut CandidateFqBatch<'_>,
+    request: &RelationalDefinitionRequest,
+) -> Result<Vec<(HydratedCandidateRow, String)>> {
+    use RelationalDefinitionQuery::*;
+    let Some(roots) = fq.rust_topology_roots(tx)? else {
+        return Err(StoreError::stale_resolution("rust_placement_unpublished"));
+    };
+    let full_name = request.name.full_name();
+    let named =
+        mounts_for_name_with_roots_with_overlay(tx, &roots, &full_name, fq.rust_placement_overlay)?;
+    fq.rust_placement_reads.insert(named.observation);
+    let mounts = named.paths;
+    if !named.complete {
+        return Err(StoreError::stale_resolution(format!(
+            "Rust module placement is incomplete for {full_name:?}"
+        )));
+    }
+    let terminal = full_name
+        .resolved_segments()
+        .last()
+        .map(|(identifier, _)| identifier);
+    let (view, identifier, column) = match &request.query {
+        ExactName | NormalizedName | CallableFacts => {
+            ("live_definition_identifiers", terminal, "identifier")
+        }
+        StructuralChildren => ("live_structural_members", None, "identifier"),
+        StructuralMembers { identifier } => (
+            "live_structural_members",
+            Some(identifier.as_str()),
+            "identifier",
+        ),
+        VisibleMembers { identifier } => (
+            "live_visible_members",
+            Some(identifier.as_str()),
+            "identifier",
+        ),
+        PackageTypes { simple_name } => (
+            "live_package_types",
+            Some(simple_name.as_str()),
+            "simple_type_name",
+        ),
+        PackageTypesInPackage => ("live_package_types", None, "simple_type_name"),
+        _ => unreachable!("request does not depend on a Rust placement name"),
+    };
+    let ancestor_anchor_unavailable = match request.query {
+        ExactName | NormalizedName | CallableFacts => named.ancestor_anchor_unavailable,
+        StructuralChildren | StructuralMembers { .. } | VisibleMembers { .. } => {
+            let unavailable = rust_owner_needs_ancestor_anchor_seek_with_roots(
+                tx,
+                &roots,
+                &request.name,
+                &mounts,
+                identifier,
+            )?;
+            let owner = full_name
+                .display_native(Language::Rust, crate::analyzer::fq_name::segment_interner())
+                .into();
+            let subject = match identifier {
+                Some(member) => FactSubject::NamedMember {
+                    owner,
+                    member: member.into(),
+                },
+                None => FactSubject::Named { name: owner },
+            };
+            fq.rust_placement_reads.insert(ReadKey::lookup(
+                LookupKind::WorkspaceFact,
+                LookupQuestion::WorkspaceFact {
+                    family: WorkspaceFactFamily::RustMemberAncestorPlacement,
+                    language: Language::Rust,
+                    subject,
+                },
+                member_ancestor_placement_digest(unavailable),
+            ));
+            unavailable
+        }
+        _ => false,
+    };
+    if ancestor_anchor_unavailable {
+        return Err(StoreError::stale_resolution(format!(
+            "rust_ancestor_anchor_placement_unavailable for {full_name:?}"
+        )));
+    }
+    // The name receipt certifies probe paths, including those with no
+    // declarations. Their source facts have a separate file dependency.
+    let paths = serialize_set_requests(&mounts)?;
+    let mut files = tx.prepare_cached(
+        "SELECT file.rel_path, file.blob_oid, file.parse_variant
+         FROM json_each(?1) AS paths
+         CROSS JOIN selected_workspace_file_versions AS file ON file.rel_path = paths.value
+         WHERE file.lang = 'rust'",
+    )?;
+    let mut files = files.query([paths])?;
+    while let Some(file) = files.next()? {
+        fq.rust_placement_reads.insert(ReadKey::file(
+            Language::Rust,
+            file.get::<_, String>(0)?,
+            git2::Oid::from_str(&file.get::<_, String>(1)?)?,
+            file.get(2)?,
+        ));
+    }
+    let predicate = if identifier.is_some() {
+        format!("names.rel_path = ?2 AND names.{column} = ?3")
+    } else {
+        "names.rel_path = ?2".to_string()
+    };
+    let sql = content_sql(view, &predicate);
+    let mut rows = Vec::new();
+    for path in mounts {
+        let mut parameters = vec![&path as &dyn rusqlite::ToSql];
+        if let Some(identifier) = identifier.as_ref() {
+            parameters.push(identifier);
+        }
+        rows.extend(query_content_candidates(tx, fq, &sql, "rust", &parameters)?);
+    }
+    Ok(rows)
 }
 
 fn package_relation_value<A: StoreLanguageAdapter>(
@@ -1515,6 +1829,7 @@ fn callable_values<A: StoreLanguageAdapter>(
          ORDER BY facts.ordinal, facts.metadata_ordinal"
     );
     let mut facts = Vec::new();
+    let mut seen_rust_rows = crate::hash::HashSet::default();
     for lang in storage_languages {
         let visibility_unavailable = tx
             .prepare_cached(CALLABLE_CANDIDATE_AVAILABILITY_SQL)?
@@ -1526,13 +1841,16 @@ fn callable_values<A: StoreLanguageAdapter>(
                 "canonical declaration visibility is unavailable for callable candidates in {lang}"
             )));
         }
-        let candidates = query_content_candidates(
+        let mut candidates = query_content_candidates(
             tx,
             fq,
             &candidate_sql,
             lang,
             &[&prefix, &parent, &identifier],
         )?;
+        if adapter.language() == Language::Rust {
+            candidates.extend(rust_placed_name_candidates(tx, fq, request)?);
+        }
         for (candidate, rel_path) in candidates {
             let locator = (
                 super::BlobKey {
@@ -1542,10 +1860,19 @@ fn callable_values<A: StoreLanguageAdapter>(
                 },
                 candidate.unit_key,
             );
-            let mut units =
-                hydrate_candidates(tx, adapter, project_root, vec![(candidate, rel_path)])?;
-            let declaration = units.pop().expect("a callable row has one declaration");
-            if declaration.fq() != &request.name.full_name() {
+            if adapter.language() == Language::Rust
+                && !seen_rust_rows.insert((locator.clone(), rel_path.clone()))
+            {
+                continue;
+            }
+            let units =
+                hydrate_candidates(tx, fq, adapter, project_root, vec![(candidate, rel_path)])?;
+            let full_name = request.name.full_name();
+            let declarations = units
+                .into_iter()
+                .filter(|unit| unit_matches_requested_name(adapter, unit, &full_name, false))
+                .collect::<Vec<_>>();
+            if declarations.is_empty() {
                 continue;
             }
             let mut statement = tx.prepare_cached(&fact_sql)?;
@@ -1574,14 +1901,17 @@ fn callable_values<A: StoreLanguageAdapter>(
             )?;
             for row in rows {
                 let (ordinal, signature, metadata) = row?;
-                facts.push(RelationalCallableFact {
-                    declaration: declaration.clone(),
-                    signature_ordinal: usize::try_from(ordinal).map_err(|_| {
-                        StoreError::new(format!("negative callable signature ordinal {ordinal}"))
-                    })?,
-                    signature,
-                    metadata,
-                });
+                let signature_ordinal = usize::try_from(ordinal).map_err(|_| {
+                    StoreError::new(format!("negative callable signature ordinal {ordinal}"))
+                })?;
+                for declaration in &declarations {
+                    facts.push(RelationalCallableFact {
+                        declaration: declaration.clone(),
+                        signature_ordinal,
+                        signature: signature.clone(),
+                        metadata: metadata.clone(),
+                    });
+                }
             }
         }
     }
@@ -1592,6 +1922,7 @@ fn callable_values<A: StoreLanguageAdapter>(
             ))
             .then_with(|| left.declaration.fq_name().cmp(&right.declaration.fq_name()))
             .then_with(|| left.signature_ordinal.cmp(&right.signature_ordinal))
+            .then_with(|| left.declaration.cmp(&right.declaration))
     });
     facts.dedup();
     Ok(facts)
@@ -1599,7 +1930,11 @@ fn callable_values<A: StoreLanguageAdapter>(
 
 #[doc(hidden)]
 pub enum RelationalStoreOutcome {
-    Complete(Vec<RelationalDefinitionValue>),
+    Complete {
+        values: Vec<RelationalDefinitionValue>,
+        placement_reads:
+            std::collections::BTreeSet<crate::analyzer::semantic::read_ledger::ReadKey>,
+    },
     Cancelled,
 }
 
@@ -1609,7 +1944,6 @@ impl AnalyzerStore {
     /// is ever presented as a complete answer.
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn relational_definition_values<A, F>(
         &self,
         adapter: &A,
@@ -1620,6 +1954,40 @@ impl AnalyzerStore {
         requests: &[RelationalDefinitionRequest],
         cancellation: &CancellationToken,
         candidate_fq: &CandidateFqMemo,
+        merge_overlay: F,
+    ) -> Result<RelationalStoreOutcome>
+    where
+        A: StoreLanguageAdapter,
+        F: FnOnce(&mut [RelationalDefinitionValue]),
+    {
+        self.relational_definition_values_with_placement_overlay(
+            adapter,
+            project_root,
+            generations,
+            storage_languages,
+            workspace_snapshots,
+            requests,
+            cancellation,
+            candidate_fq,
+            None,
+            merge_overlay,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    pub fn relational_definition_values_with_placement_overlay<A, F>(
+        &self,
+        adapter: &A,
+        project_root: &Path,
+        generations: &HashMap<String, GenerationId>,
+        storage_languages: &[String],
+        workspace_snapshots: &WorkspaceSnapshots,
+        requests: &[RelationalDefinitionRequest],
+        cancellation: &CancellationToken,
+        candidate_fq: &CandidateFqMemo,
+        placement_overlay: Option<&dyn DeclarationPlacementOverlay>,
         merge_overlay: F,
     ) -> Result<RelationalStoreOutcome>
     where
@@ -1645,7 +2013,10 @@ impl AnalyzerStore {
             generations,
             storage_languages.iter().map(String::as_str),
         )?;
-        let mut fq = CandidateFqBatch::begin(&tx, candidate_fq, generations)?;
+        let rust_placement_overlay = placement_overlay
+            .and_then(|overlay| overlay.as_any().downcast_ref::<RustOverlayPlacementDelta>());
+        let mut fq = CandidateFqBatch::begin(&tx, candidate_fq, generations)?
+            .with_rust_placement_overlay(rust_placement_overlay);
         let mut values = requests
             .iter()
             .map(|request| RelationalDefinitionValue::empty_for(&request.query))
@@ -1744,9 +2115,102 @@ impl AnalyzerStore {
         if cancellation.is_cancelled() {
             return Ok(RelationalStoreOutcome::Cancelled);
         }
+        let placement_reads = std::mem::take(&mut fq.rust_placement_reads);
         tx.commit()?;
         fq.finish();
-        Ok(RelationalStoreOutcome::Complete(values))
+        Ok(RelationalStoreOutcome::Complete {
+            values,
+            placement_reads,
+        })
+    }
+
+    /// Replay the ancestor-anchor probe for the same owner and member seek.
+    #[doc(hidden)]
+    pub fn replay_rust_member_ancestor_placement(
+        &self,
+        snapshots: &WorkspaceSnapshots,
+        owner: &RelationalName,
+        identifier: Option<&str>,
+    ) -> Result<StableDigest> {
+        self.replay_rust_member_ancestor_placement_with_overlay(snapshots, owner, identifier, None)
+    }
+
+    #[doc(hidden)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "replay of an attributed Rust member probe"
+    )]
+    pub fn replay_rust_member_ancestor_placement_with_overlay(
+        &self,
+        snapshots: &WorkspaceSnapshots,
+        owner: &RelationalName,
+        identifier: Option<&str>,
+        overlay: Option<&RustOverlayPlacementDelta>,
+    ) -> Result<StableDigest> {
+        let conn = self.read_conn_for_workspace(snapshots)?;
+        let Some(roots) = selected_topology_roots(&conn)? else {
+            return Err(StoreError::stale_resolution("rust_placement_unpublished"));
+        };
+        let mounts =
+            mounts_for_name_with_roots_with_overlay(&conn, &roots, &owner.full_name(), overlay)?;
+        if !mounts.complete {
+            return Err(StoreError::stale_resolution("rust_placement_gap"));
+        }
+        Ok(member_ancestor_placement_digest(
+            rust_owner_needs_ancestor_anchor_seek_with_roots(
+                &conn,
+                &roots,
+                owner,
+                &mounts.paths,
+                identifier,
+            )?,
+        ))
+    }
+
+    /// Seek content rows by the selected mount path before reading declarations.
+    #[doc(hidden)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the caller records the placed name and probe files"
+    )]
+    pub fn rust_mounted_identifier_rows(
+        &self,
+        snapshots: &WorkspaceSnapshots,
+        paths: &[String],
+        identifier: &str,
+    ) -> Result<Vec<super::HydratedMountedCandidateRow>> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self
+            .rust_mounted_identifier_read_failure
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::new(
+                "injected transient Rust mounted identifier read failure",
+            ));
+        }
+        let conn = self.read_conn_for_workspace(snapshots)?;
+        let sql = format!(
+            "SELECT {CANDIDATE_COLUMNS}, names.rel_path
+             FROM json_each(?1) AS paths
+             CROSS JOIN live_workspace_files AS names ON names.rel_path = paths.value
+             CROSS JOIN main.code_units AS units INDEXED BY idx_code_units_lang_identifier
+               ON units.blob_id = names.blob_id AND units.lang = names.lang AND units.identifier = ?2
+             CROSS JOIN main.blobs AS keys ON keys.id = names.blob_id
+             WHERE names.lang = 'rust'
+               AND (units.in_declarations = 1 OR units.in_definition_lookup = 1)
+             ORDER BY names.rel_path, units.unit_key"
+        );
+        let mut statement = conn.prepare_cached(&sql)?;
+        let rows =
+            statement.query_map(params![serialize_set_requests(paths)?, identifier], |row| {
+                Ok(MountedCandidateRow {
+                    candidate: candidate_row_from_row(row)?,
+                    rel_path: row.get(20)?,
+                })
+            })?;
+        let rows = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(hydrate_candidate_rows(&conn, rows, None)?
+            .expect("uncancelled mounted-candidate hydration completes"))
     }
 
     /// Whether one exact package has a live workspace member in any selected
@@ -1835,29 +2299,28 @@ impl AnalyzerStore {
             let full_name = name.full_name();
             let mut by_unit: HashMap<CodeUnit, Option<usize>> = HashMap::default();
             for row in rows {
-                let mut hydrated = hydrate_candidates(
+                for unit in hydrate_candidates(
                     &tx,
+                    &mut fq,
                     adapter,
                     project_root,
                     vec![(row.candidate, row.rel_path)],
-                )?;
-                let unit = hydrated
-                    .pop()
-                    .expect("one ordering candidate hydrates one declaration");
-                if !unit_matches_requested_name(adapter, &unit, &full_name, false) {
-                    continue;
+                )? {
+                    if !unit_matches_requested_name(adapter, &unit, &full_name, false) {
+                        continue;
+                    }
+                    by_unit
+                        .entry(unit)
+                        .and_modify(|current| {
+                            *current = match (*current, row.first_start_byte) {
+                                (Some(left), Some(right)) => Some(left.min(right)),
+                                (Some(left), None) => Some(left),
+                                (None, Some(right)) => Some(right),
+                                (None, None) => None,
+                            }
+                        })
+                        .or_insert(row.first_start_byte);
                 }
-                by_unit
-                    .entry(unit)
-                    .and_modify(|current| {
-                        *current = match (*current, row.first_start_byte) {
-                            (Some(left), Some(right)) => Some(left.min(right)),
-                            (Some(left), None) => Some(left),
-                            (None, Some(right)) => Some(right),
-                            (None, None) => None,
-                        }
-                    })
-                    .or_insert(row.first_start_byte);
             }
             values.push(
                 by_unit
@@ -2930,7 +3393,7 @@ mod batched_query_tests {
                 )
                 .unwrap();
             match outcome {
-                RelationalStoreOutcome::Complete(values) => values,
+                RelationalStoreOutcome::Complete { values, .. } => values,
                 RelationalStoreOutcome::Cancelled => panic!("an uncancelled batch completes"),
             }
         }
@@ -3697,6 +4160,7 @@ mod batched_query_tests {
         let before = witness(&fixture);
         {
             let conn = fixture.store.conn.lock().unwrap();
+            let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
             conn.execute(
                 "UPDATE blob_meta SET is_complete = 0 WHERE blob_id = ?1",
                 [blob_id],

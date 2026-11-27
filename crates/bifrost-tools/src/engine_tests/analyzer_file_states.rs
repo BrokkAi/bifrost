@@ -320,18 +320,29 @@ fn transient_filesystem_identity_is_invalidated_after_an_out_of_band_edit() {
         analyzer.fetch_file_state(&late).unwrap().source,
         "class Late {}\n"
     );
-    let old_oid = analyzer
-        .live_path_snapshot()
-        .oid_for_path(&late)
-        .expect("transient parse identity");
+    // #14240: a transient parse of an unselected path does not mount it into
+    // this generation's live snapshot.
+    assert_eq!(
+        analyzer.live_path_snapshot().oid_for_path(&late),
+        None,
+        "unselected transient parse must not insert a live snapshot identity"
+    );
     assert!(!analyzer.live_path_snapshot().is_overlay_path(&late));
+    let old_oid = analyzer
+        .resolve_live_oid_for_file(&late)
+        .expect("disk blob identity for initial bytes");
 
     late.write("class LateUpdated {}\n")
         .expect("out-of-band edit");
     assert_eq!(
-        analyzer.live_path_snapshot().reusable_oid_for_path(&late),
-        Some(old_oid),
-        "the generation keeps its identity until an explicit update"
+        analyzer.fetch_file_state(&late).unwrap().source,
+        "class LateUpdated {}\n",
+        "transient fetch observes the out-of-band edit"
+    );
+    assert_eq!(
+        analyzer.live_path_snapshot().oid_for_path(&late),
+        None,
+        "out-of-band transient fetch still does not mount the unselected path"
     );
     let updated = analyzer.update(&BTreeSet::from([late.clone()]));
     assert_ne!(

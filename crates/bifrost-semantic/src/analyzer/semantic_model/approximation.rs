@@ -14,6 +14,8 @@ pub enum ApproximationReason {
     /// The toolchain version was not observed: unpinned, a declared floor, or an
     /// assumed toolchain.
     ToolchainVersionUnknown,
+    /// The workspace pins a release other than the selected standard-library pack.
+    StdlibReleaseDiffers,
     /// The standard library may be rebuilt (`-Zbuild-std`) or its build mode is
     /// unknown, so its declarations may differ from the prebuilt one.
     StdlibBuildUnverified,
@@ -28,14 +30,16 @@ impl ApproximationReason {
             Self::ToolchainVersionUnknown => 2,
             Self::StdlibBuildUnverified => 4,
             Self::DependencyVersionApproximate => 8,
+            Self::StdlibReleaseDiffers => 16,
         }
     }
 
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::TargetUnknown,
         Self::ToolchainVersionUnknown,
         Self::StdlibBuildUnverified,
         Self::DependencyVersionApproximate,
+        Self::StdlibReleaseDiffers,
     ];
 }
 
@@ -106,6 +110,7 @@ mod tests {
         assert!(ApproximationReasons::only(TargetUnknown).target_unknown_only());
         for other in [
             ToolchainVersionUnknown,
+            StdlibReleaseDiffers,
             StdlibBuildUnverified,
             DependencyVersionApproximate,
         ] {

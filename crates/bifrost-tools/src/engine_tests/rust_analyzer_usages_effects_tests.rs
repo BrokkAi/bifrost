@@ -68,6 +68,7 @@ fn caller(command: Command) {
                 1,
             )),
             boundaries: vec![CallDispatchBoundaryKind::External {
+                from_import_boundary: false,
                 callee_text: Some("std::process::Command::new".into()),
                 normalized_static_owner: None,
                 external_callee_identity: Some(identity()),
@@ -108,6 +109,7 @@ fn caller(command: Command) {
                 1,
             )),
             boundaries: vec![CallDispatchBoundaryKind::External {
+                from_import_boundary: false,
                 callee_text: Some("std::process::Command::new".into()),
                 normalized_static_owner: None,
                 external_callee_identity: Some(identity()),

@@ -736,6 +736,7 @@ mod tests {
                 std::slice::from_ref(&state),
                 &HashSet::from_iter([file.clone()]),
                 &mut dirty,
+                |unit| vec![unit.clone()],
             );
             assert_eq!(
                 result.value, dirty,
@@ -779,6 +780,7 @@ mod tests {
             &[Arc::new(divergent)],
             &HashSet::from_iter([file]),
             &mut dirty,
+            |unit| vec![unit.clone()],
         );
         let RelationalDefinitionValue::CallableFacts(facts) = dirty else {
             panic!("dirty callable query must retain its shape");
@@ -1917,6 +1919,7 @@ mod tests {
             build_abort: Arc::new(BuildAbort::default()),
             build_tier_access: Arc::new(AnalyzerBuildTierAccess::default()),
             structural_facts: Arc::new(OnceLock::new()),
+            shared_file_caches: Arc::new(OnceLock::new()),
             cancellation: brokk_bifrost_core::cancellation::CancellationToken::default(),
         };
 
@@ -2269,6 +2272,9 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: an irreducible source write failure discarded the dirty file state"
+    )]
     fn reconcile_keeps_only_irreducible_prepared_failure_dirty() {
         let temp = tempfile::tempdir().expect("temp dir");
         let root = temp.path().canonicalize().expect("canonical temp dir");
@@ -2337,6 +2343,7 @@ mod tests {
 
     fn empty_file_state(source: impl Into<String>, contains_tests: bool) -> FileState {
         FileState {
+            retention_charge: Default::default(),
             source: source.into(),
             package_name: String::new(),
             content_qualifier: String::new(),
@@ -2359,7 +2366,7 @@ mod tests {
             cpp_template_metadata: HashMap::default(),
             ruby_method_dispatch_modes: HashMap::default(),
             ranges: HashMap::default(),
-            children: HashMap::default(),
+            children: Default::default(),
             scala_traits: HashSet::default(),
             type_aliases: HashSet::default(),
             contains_tests,
@@ -2766,6 +2773,7 @@ mod tests {
             build_abort: Arc::new(BuildAbort::default()),
             build_tier_access: Arc::new(AnalyzerBuildTierAccess::default()),
             structural_facts: Arc::new(OnceLock::new()),
+            shared_file_caches: Arc::new(OnceLock::new()),
             cancellation: brokk_bifrost_core::cancellation::CancellationToken::default(),
         };
         let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
@@ -2916,6 +2924,7 @@ mod tests {
             build_abort: Arc::new(BuildAbort::default()),
             build_tier_access: Arc::new(AnalyzerBuildTierAccess::default()),
             structural_facts: Arc::new(OnceLock::new()),
+            shared_file_caches: Arc::new(OnceLock::new()),
             cancellation: brokk_bifrost_core::cancellation::CancellationToken::default(),
         };
         let reopened = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
@@ -3208,20 +3217,13 @@ mod tests {
             1, row_reads,
             "only the spelling the persisted vocabulary can hold may seek"
         );
-        // The drop removes probes, never answers. Measured before the filter,
-        // this lookup resolved to nothing too, and structurally it cannot
-        // resolve to anything: `assemble_definition_candidates` keeps a row
-        // only on an exact or normalized fq match against the *input*
-        // spelling, rust's `normalize_full_name` is the identity, and no
-        // stored rust fq name carries `::`. The three spellings were three
-        // seeks for an answer the storage contract had already refused.
-        assert!(
-            scoped.is_empty(),
-            "a `::`-spelled rust fq name resolved to {scoped:?} before the filter too"
-        );
-        // The declaration itself is reachable, by the dotted name it is
-        // actually stored under -- see the sibling test. This is the
-        // difference the filter must not blur.
+        // #14928 accepts native Rust paths as selectors. The exact lookup
+        // normalizes the full name while its persisted spelling filter still
+        // drops both impossible short-name probes.
+        let [unit] = scoped.as_slice() else {
+            panic!("native Rust spelling resolved to {scoped:?}");
+        };
+        assert_eq!(unit.fq_name(), "probe.inner.Widget");
     }
 
     /// #1748: the filter drops a spelling only when *both* declarations agree
@@ -3800,6 +3802,7 @@ mod tests {
             build_abort: Arc::new(BuildAbort::default()),
             build_tier_access: Arc::new(AnalyzerBuildTierAccess::default()),
             structural_facts: Arc::new(OnceLock::new()),
+            shared_file_caches: Arc::new(OnceLock::new()),
             cancellation: brokk_bifrost_core::cancellation::CancellationToken::default(),
         };
         let config = AnalyzerConfig::default();
@@ -4013,6 +4016,7 @@ mod tests {
             build_abort: Arc::new(BuildAbort::default()),
             build_tier_access: Arc::new(AnalyzerBuildTierAccess::default()),
             structural_facts: Arc::new(OnceLock::new()),
+            shared_file_caches: Arc::new(OnceLock::new()),
             cancellation: brokk_bifrost_core::cancellation::CancellationToken::default(),
         };
         let config = AnalyzerConfig::default();
@@ -4408,7 +4412,7 @@ mod tests {
             assert!(analyzer.state.dirty_snapshot().is_empty());
             analyzer.source_snapshot_file_states = Arc::new(HashMap::default());
             analyzer.query_file_state_snapshot.store(None);
-            analyzer.transient_file_states.lock().unwrap().clear();
+            analyzer.clear_transient_file_states_for_test();
             analyzer
                 .query_read_cache_lock()
                 .file_states
@@ -4440,7 +4444,23 @@ mod tests {
         let temp = tempfile::tempdir().expect("temp dir");
         let root = temp.path().canonicalize().expect("canonical temp dir");
         std::fs::create_dir_all(root.join("src")).expect("source directory");
-        let files: Vec<_> = (0..=SOURCE_SNAPSHOT_FILE_STATE_INDEX_CAPACITY)
+        // One more analyzed module than the source snapshot index holds, so
+        // at least one analyzed file is outside it. The modules belong to one
+        // Cargo crate: without a manifest every file is its own detached crate,
+        // and 1,025 crate derivations cost about six CPU minutes in a debug
+        // build (#14931).
+        let module_count = SOURCE_SNAPSHOT_FILE_STATE_INDEX_CAPACITY + 1;
+        temp_file(&root, "Cargo.toml")
+            .write("[package]\nname = \"hydration_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+            .expect("write manifest");
+        temp_file(&root, "src/lib.rs")
+            .write(
+                (0..module_count)
+                    .map(|index| format!("pub mod file{index};\n"))
+                    .collect::<String>(),
+            )
+            .expect("write crate root");
+        let files: Vec<_> = (0..module_count)
             .map(|index| {
                 let file = temp_file(&root, &format!("src/file{index}.rs"));
                 file.write(format!("pub fn declared{index}() {{}}\n"))
@@ -4448,6 +4468,7 @@ mod tests {
                 file
             })
             .collect();
+        assert!(files.len() > SOURCE_SNAPSHOT_FILE_STATE_INDEX_CAPACITY);
 
         let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Rust));
         let analyzer = TreeSitterAnalyzer::new(project, RustAdapter::for_tests());
@@ -4460,11 +4481,7 @@ mod tests {
         // A structural seed scan asks every analyzed file for its source, long
         // after the build's own file states have turned over. Drop them so the
         // read below has only the blob or a full hydration to answer from.
-        analyzer
-            .transient_file_states
-            .lock()
-            .expect("transient file-state cache mutex poisoned")
-            .clear();
+        analyzer.clear_transient_file_states_for_test();
         analyzer.reset_full_hydration_count_for_test();
 
         let expected = std::fs::read_to_string(outside.abs_path()).expect("Rust source");
@@ -4988,11 +5005,7 @@ mod tests {
         assert!(analyzer.state.dirty_snapshot().is_empty());
         analyzer.source_snapshot_file_states = Arc::new(HashMap::default());
         analyzer.query_file_state_snapshot.store(None);
-        analyzer
-            .transient_file_states
-            .lock()
-            .expect("transient cache")
-            .clear();
+        analyzer.clear_transient_file_states_for_test();
         analyzer
             .query_read_cache_lock()
             .file_states
@@ -5381,7 +5394,7 @@ mod tests {
         assert!(analyzer.state.dirty_snapshot().is_empty());
         analyzer.source_snapshot_file_states = Arc::new(HashMap::default());
         analyzer.query_file_state_snapshot.store(None);
-        analyzer.transient_file_states.lock().unwrap().clear();
+        analyzer.clear_transient_file_states_for_test();
         analyzer
             .query_read_cache_lock()
             .file_states
@@ -5617,7 +5630,7 @@ mod tests {
                 oid, "php",
             ));
         analyzer.source_snapshot_file_states = Arc::new(HashMap::default());
-        analyzer.transient_file_states.lock().unwrap().clear();
+        analyzer.clear_transient_file_states_for_test();
         analyzer.query_file_state_snapshot.store(None);
         let retained_key = TreeSitterAnalyzer::<PhpAdapter>::transient_cache_key(oid, &file);
         assert!(analyzer.retained_file_state(&file, &retained_key).is_none());
@@ -5888,11 +5901,7 @@ mod tests {
         );
         analyzer.source_snapshot_file_states = Arc::new(HashMap::default());
         analyzer.query_file_state_snapshot.store(None);
-        analyzer
-            .transient_file_states
-            .lock()
-            .expect("transient cache lock")
-            .clear();
+        analyzer.clear_transient_file_states_for_test();
         analyzer
             .query_read_cache_lock()
             .file_states
@@ -5919,13 +5928,9 @@ mod tests {
             assert_eq!(bounded.rows, retained_metadata);
             assert_eq!(analyzer.full_hydration_count_for_test(), 0);
         };
-        analyzer
-            .transient_file_states
-            .lock()
-            .unwrap()
-            .insert(key.clone(), Arc::clone(&retained));
+        analyzer.insert_transient_file_state_for_test(key.clone(), Arc::clone(&retained));
         assert_retained();
-        analyzer.transient_file_states.lock().unwrap().clear();
+        analyzer.clear_transient_file_states_for_test();
 
         let cache = analyzer
             .active_query_cache_handle(|cache| &cache.file_states)
@@ -6004,13 +6009,7 @@ mod tests {
             .write()
             .expect("query file-state cache write lock poisoned")
             .clear();
-        {
-            let mut transient = analyzer
-                .transient_file_states
-                .lock()
-                .expect("transient file-state cache mutex poisoned");
-            transient.clear();
-        }
+        analyzer.clear_transient_file_states_for_test();
 
         let state = analyzer
             .fetch_file_state(&file)
@@ -6239,6 +6238,276 @@ mod tests {
         assert_eq!(analyzer.prepared_syntax_parse_count_for_test(&file), 2);
     }
 
+    fn file_cache_test_tree(
+        language: Language,
+        source: &str,
+    ) -> Arc<brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree> {
+        use brokk_bifrost_core::analyzer::{
+            model::LanguageDialect, prepared_syntax::PreparedSyntaxTree,
+        };
+
+        let dialect = LanguageDialect::Standard(language);
+        let mut parser = Parser::new();
+        let grammar =
+            brokk_bifrost_analysis::analyzer::parser_language_for_dialect(dialect).unwrap();
+        parser.set_language(&grammar).unwrap();
+        Arc::new(PreparedSyntaxTree::new(
+            PreparedSyntaxSource::Exact(Arc::from(source)),
+            parser.parse(source, None).unwrap(),
+            brokk_bifrost_core::text_utils::compute_line_starts(source),
+            dialect,
+            PreparedSourceOrigin::Disk,
+            None,
+        ))
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15255: a cached tree or FileState can outlive its region entry during owner-wide eviction"
+    )]
+    #[test]
+    fn file_cache_readers_pin_payload_bytes_after_owner_eviction() {
+        use brokk_bifrost_core::retention_budget::{
+            AllocationCharge, RetentionBudget, SelfCharged,
+        };
+
+        let config = AnalyzerConfig {
+            retention_budget_bytes: Some(2 * 1024 * 1024),
+            ..AnalyzerConfig::default()
+        };
+        let budget = RetentionBudget::for_test_capacity(config.retention_budget_bytes());
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file("src/main.rs", "fn main() {}")
+            .build();
+        let project = fixture.project_dyn();
+        let store = AnalyzerStore::open_ephemeral_with_config(&config, &budget).expect("store");
+        let context = store_context_from_store(project.as_ref(), store, false);
+        let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+            project,
+            RustAdapter::for_tests(),
+            config,
+            context,
+            None,
+        )
+        .expect("Rust analyzer");
+
+        let state_key = import_key(1);
+        let tree_key = PreparedSyntaxCacheKey {
+            file_state: state_key.clone(),
+            origin: PreparedSourceOrigin::Disk,
+            overlay_revision: None,
+            flavor: PreparedSyntaxCacheFlavor::ExactSource,
+        };
+        let tree = file_cache_test_tree(Language::Rust, "fn main() {}");
+        let state = Arc::new(empty_file_state("fn main() {}", false));
+        let state_bytes = state.estimated_retained_bytes() as u64;
+        // Exercise both initial and duplicate insertions under the same key.
+        for _ in 0..2 {
+            analyzer.insert_prepared_syntax_for_test(tree_key.clone(), &tree);
+            analyzer.insert_transient_file_state_for_test(state_key.clone(), Arc::clone(&state));
+        }
+
+        let held_tree = analyzer.cached_prepared_syntax_for_test(&tree_key).unwrap();
+        let held_state = analyzer
+            .cached_transient_file_state_for_test(&state_key)
+            .unwrap();
+        assert!(Arc::ptr_eq(&held_tree, &tree));
+        assert!(Arc::ptr_eq(&held_state, &state));
+        let tree_bytes = held_tree.allocation_charge().bytes();
+        assert_eq!(
+            tree_bytes,
+            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::prepared_syntax_retained_bytes(
+                held_tree.source().len()
+            ) as u64
+        );
+        assert_eq!(held_state.allocation_charge().bytes(), state_bytes);
+        drop(tree);
+        drop(state);
+
+        // Required work can force eviction even though both payloads remain pinned.
+        let pressure =
+            AllocationCharge::acquire_required(&budget, budget.capacity_bytes() as usize);
+        assert!(
+            analyzer
+                .cached_prepared_syntax_for_test(&tree_key)
+                .is_none()
+        );
+        assert!(
+            analyzer
+                .cached_transient_file_state_for_test(&state_key)
+                .is_none()
+        );
+        drop(pressure);
+        let pinned = budget.accounted_bytes();
+        assert!(pinned >= tree_bytes + state_bytes);
+        let otherwise_available =
+            budget.capacity_bytes() - budget.snapshot().occupied_bytes + tree_bytes + state_bytes;
+        assert!(budget.shared_backing(otherwise_available).is_none());
+
+        drop(held_tree);
+        assert_eq!(budget.accounted_bytes(), pinned - tree_bytes);
+        assert!(budget.shared_backing(otherwise_available).is_none());
+
+        drop(held_state);
+        assert_eq!(budget.accounted_bytes(), pinned - tree_bytes - state_bytes);
+        assert!(budget.shared_backing(otherwise_available).is_some());
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15255: per-language file caches multiplied the workspace's retained bytes and escaped global eviction"
+    )]
+    #[test]
+    fn workspace_file_cache_caps_and_eviction_span_language_delegates() {
+        use brokk_bifrost_core::retention_budget::{RetentionBudget, SelfCharged};
+
+        let rust_source = format!("// {}\nfn main() {{}}\n", "x".repeat(5_000));
+        let python_source = format!("# {}\nvalue = 1\n", "x".repeat(5_000));
+        let fixture = crate::inline_project::InlineTestProject::new()
+            .file("src/main.rs", &rust_source)
+            .file("main.py", &python_source)
+            .build();
+
+        let config = AnalyzerConfig {
+            retention_budget_bytes: Some(2 * 1024 * 1024),
+            ..AnalyzerConfig::default()
+        };
+        let budget = RetentionBudget::for_test_capacity(config.retention_budget_bytes());
+        let project = fixture.project_dyn();
+        let store = AnalyzerStore::open_ephemeral_with_config(&config, &budget).expect("store");
+        let context = store_context_from_store(project.as_ref(), store, false);
+        let rust = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+            Arc::clone(&project),
+            RustAdapter::for_tests(),
+            config.clone(),
+            context.clone(),
+            None,
+        )
+        .expect("Rust delegate");
+        let python = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+            project,
+            PythonAdapter::default(),
+            config,
+            context,
+            None,
+        )
+        .expect("Python delegate");
+
+        let rust_tree = file_cache_test_tree(Language::Rust, &rust_source);
+        let python_tree = file_cache_test_tree(Language::Python, &python_source);
+        let next_python_tree = file_cache_test_tree(Language::Python, &python_source);
+        rust.clear_transient_file_states_for_test();
+        // The FileState byte estimate adds 50% to its owned buffers, so two
+        // of these states fit under the 256 KiB cap but three do not.
+        let rust_state = Arc::new(empty_file_state("r".repeat(70_000), false));
+        let python_state = Arc::new(empty_file_state("p".repeat(70_000), false));
+        let next_python_state = Arc::new(empty_file_state("q".repeat(70_000), false));
+        let rust_imports = import_infos(&[&"r".repeat(25_000)]);
+        let python_imports = import_infos(&[&"p".repeat(25_000)]);
+        let key = import_key(1);
+        let next = import_key(2);
+        let syntax_key = |file_state: FileStateCacheKey| PreparedSyntaxCacheKey {
+            file_state,
+            origin: PreparedSourceOrigin::Disk,
+            overlay_revision: None,
+            flavor: PreparedSyntaxCacheFlavor::ExactSource,
+        };
+        let syntax = syntax_key(key.clone());
+        let next_syntax = syntax_key(next.clone());
+
+        rust.insert_prepared_syntax_for_test(syntax.clone(), &rust_tree);
+        rust.insert_transient_file_state_for_test(key.clone(), Arc::clone(&rust_state));
+        rust.import_info_store_retain(key.clone(), Arc::clone(&rust_imports));
+        assert!(python.cached_prepared_syntax_for_test(&syntax).is_none());
+        assert!(python.cached_transient_file_state_for_test(&key).is_none());
+        assert!(python.import_info_store_get_for_test(&key).is_none());
+
+        python.insert_prepared_syntax_for_test(syntax.clone(), &python_tree);
+        python.insert_transient_file_state_for_test(key.clone(), Arc::clone(&python_state));
+        python.import_info_store_retain(key.clone(), Arc::clone(&python_imports));
+        // Touch Rust so Python becomes the oldest entry under the identical key.
+        assert!(Arc::ptr_eq(
+            &rust.cached_prepared_syntax_for_test(&syntax).unwrap(),
+            &rust_tree
+        ));
+        assert!(Arc::ptr_eq(
+            &rust.cached_transient_file_state_for_test(&key).unwrap(),
+            &rust_state
+        ));
+        let held_imports = rust.import_info_store_get_for_test(&key).unwrap();
+        assert_eq!(held_imports.as_ref(), rust_imports.as_ref());
+        assert!(!Arc::ptr_eq(&held_imports, &rust_imports));
+
+        python.insert_prepared_syntax_for_test(next_syntax.clone(), &next_python_tree);
+        python.insert_transient_file_state_for_test(next.clone(), Arc::clone(&next_python_state));
+        python.import_info_store_retain(next.clone(), Arc::clone(&python_imports));
+        assert!(python.cached_prepared_syntax_for_test(&syntax).is_none());
+        assert!(python.cached_transient_file_state_for_test(&key).is_none());
+        assert!(python.import_info_store_get_for_test(&key).is_none());
+        assert!(Arc::ptr_eq(
+            &python
+                .cached_prepared_syntax_for_test(&next_syntax)
+                .unwrap(),
+            &next_python_tree
+        ));
+        assert!(Arc::ptr_eq(
+            &python.cached_transient_file_state_for_test(&next).unwrap(),
+            &next_python_state
+        ));
+        assert_eq!(
+            python
+                .import_info_store_get_for_test(&next)
+                .unwrap()
+                .as_ref(),
+            python_imports.as_ref()
+        );
+
+        let syntax_payload_bytes =
+            rust_tree.allocation_charge().bytes() + next_python_tree.allocation_charge().bytes();
+        let state_payload_bytes =
+            rust_state.allocation_charge().bytes() + next_python_state.allocation_charge().bytes();
+        drop((rust_tree, python_tree, next_python_tree));
+        drop((rust_state, python_state, next_python_state));
+        let names = [
+            (
+                "analysis.prepared_syntax",
+                budget.capacity_bytes() / 4,
+                syntax_payload_bytes,
+            ),
+            (
+                "analysis.transient_file_states",
+                budget.capacity_bytes() / 8,
+                state_payload_bytes,
+            ),
+            ("analysis.import_info", budget.capacity_bytes() / 8, 0),
+        ];
+        let before = budget.snapshot();
+        let mut file_cache_bytes = 0;
+        for (name, cap, payload_bytes) in names {
+            let rows: Vec<_> = before
+                .regions
+                .iter()
+                .filter(|row| row.name == name)
+                .collect();
+            assert_eq!(rows.len(), 1, "{name} should have one workspace region");
+            assert_eq!(rows[0].stats.entries, 2, "{name}");
+            let resident_bytes = rows[0].stats.accounted_bytes + payload_bytes;
+            assert!(resident_bytes <= cap, "{name}");
+            file_cache_bytes += resident_bytes;
+        }
+
+        let other_bytes = before.occupied_bytes - file_cache_bytes;
+        let pressure = budget
+            .shared_backing(budget.capacity_bytes() - other_bytes - 4_096)
+            .expect("global budget can reclaim the three file-cache regions");
+        let after = budget.snapshot();
+        for (name, _, _) in names {
+            let row = after.regions.iter().find(|row| row.name == name).unwrap();
+            assert_eq!(row.stats.entries, 0, "{name}");
+        }
+        assert!(after.occupied_bytes <= budget.capacity_bytes());
+        assert_eq!(held_imports.as_ref(), rust_imports.as_ref());
+        drop(pressure);
+    }
+
     /// The store is bounded by estimated retained bytes, not entry count, so a
     /// workspace larger than the budget evicts by recency instead of growing.
     #[brokk_bifrost_test_macros::hardwon(
@@ -6447,7 +6716,7 @@ mod tests {
             )
             .build();
         let file = fixture.file("main.go");
-        let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), GoAdapter);
+        let mut analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), GoAdapter);
         let scope = AnalyzerQueryScope::new(&analyzer);
         let oid = analyzer.resolve_live_oid_for_file(&file).unwrap();
         let key = TreeSitterAnalyzer::<GoAdapter>::transient_cache_key(oid, &file);
@@ -6461,7 +6730,9 @@ mod tests {
             "a legacy cached empty set cannot replace canonical imports"
         );
 
-        *analyzer.import_info_store.lock().unwrap() = ImportInfoStore::new(1);
+        drop(scope);
+        analyzer.set_import_info_store_byte_cap_for_test(1);
+        let scope = AnalyzerQueryScope::new(&analyzer);
         analyzer.reset_full_hydration_count_for_test();
         for _ in 0..2 {
             assert_eq!(
@@ -6577,6 +6848,9 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14219: a lazily created summary lease sidecar published an extra source-update revision"
+    )]
     fn rust_workspace_inputs_publish_atomically_and_keep_source_locality() {
         let manifest_v1 = "[package]\nname = \"sample\"\nedition = \"2021\"\n";
         let source_v1 = "pub fn sample() {}\n";
@@ -6644,6 +6918,13 @@ mod tests {
             .expect("current Rust source identity")
         };
 
+        assert!(
+            brokk_bifrost_core::cache_db::store_file_with_suffix(
+                &db,
+                brokk_bifrost_core::cache_db::SUMMARY_PASS_LOCK_SUFFIX,
+            )
+            .exists()
+        );
         let first = analyzer.selected_workspace_snapshots()["rust"].revision;
         assert_eq!(first, 1, "source and configuration publish one revision");
         assert_eq!(current_configuration(&analyzer), manifest_v1.as_bytes());
@@ -6751,14 +7032,23 @@ mod tests {
                 &[Language::Rust],
             );
             context.workspace_listing_complete = context.workspace_snapshot.is_some();
-            TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+            let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
                 Arc::clone(&project),
                 RustAdapter::for_tests(),
                 AnalyzerConfig::default(),
                 context,
                 None,
             )
-            .expect("Rust analyzer")
+            .expect("Rust analyzer");
+            // This low-level fixture bypasses the production workspace open.
+            // Publish the selected Cargo topology before asking for names.
+            analyzer
+                .analyzer_store()
+                .reconcile_rust_crates_unless_current(
+                    &analyzer.selected_workspace_snapshots()["rust"],
+                )
+                .expect("reconcile selected fixture topology");
+            analyzer
         };
         let configuration_at =
             |snapshot: &brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshotId,
@@ -8007,6 +8297,7 @@ mod tests {
             build_abort: Arc::new(BuildAbort::default()),
             build_tier_access: Arc::new(AnalyzerBuildTierAccess::default()),
             structural_facts: Arc::new(OnceLock::new()),
+            shared_file_caches: Arc::new(OnceLock::new()),
             cancellation: brokk_bifrost_core::cancellation::CancellationToken::default(),
         };
         let config = AnalyzerConfig::default();
@@ -8927,5 +9218,86 @@ mod tests {
             "the full inventory gates the stale module"
         );
         assert_eq!(full, requested());
+    }
+
+    #[test]
+    fn ordinary_incremental_update_preserves_unchanged_shared_file_caches() {
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "src/keep.rs",
+                "use std::fmt;\npub fn keep() -> usize { let _ = std::any::type_name::<fmt::Error>(); 1 }\n",
+            )
+            .file("src/edit.rs", "pub fn edit() -> usize { 1 }\n")
+            .build();
+        let keep = fixture.file("src/keep.rs");
+        let edit = fixture.file("src/edit.rs");
+        // Advance past the initial in-memory build snapshot so `keep.rs` hydrates through
+        // the real workspace-shared file caches rather than `source_snapshot_file_states`.
+        let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), RustAdapter::for_tests())
+            .update(&BTreeSet::from([edit.clone()]));
+
+        // Populate transient file-state, import-info, and indexed prepared-syntax caches for `keep.rs`.
+        let oid = analyzer.resolve_live_oid_for_file(&keep).expect("keep oid");
+        let file_key = TreeSitterAnalyzer::<RustAdapter>::transient_cache_key(oid, &keep);
+        let syntax_key = PreparedSyntaxCacheKey {
+            file_state: file_key.clone(),
+            origin: PreparedSourceOrigin::Disk,
+            overlay_revision: None,
+            flavor: PreparedSyntaxCacheFlavor::Indexed,
+        };
+        let (syntax_before, state_before) = {
+            let scope = AnalyzerQueryScope::new(&analyzer);
+            let syntax = analyzer
+                .prepared_syntax(scope.token(), &keep)
+                .expect("indexed syntax");
+            let _ = analyzer.import_info_of(scope.token(), &keep);
+            let state = analyzer.fetch_file_state(&keep).expect("file state");
+            (syntax, state)
+        };
+        assert!(
+            analyzer
+                .cached_transient_file_state_for_test(&file_key)
+                .is_some()
+        );
+        assert!(
+            analyzer
+                .cached_prepared_syntax_for_test(&syntax_key)
+                .is_some()
+        );
+        assert!(analyzer.import_info_store_get_for_test(&file_key).is_some());
+
+        // Edit an unrelated source file (no workspace root / package-identity change).
+        edit.write("pub fn edit() -> usize { 2 }\n")
+            .expect("edit source");
+        let updated = analyzer.update(&BTreeSet::from([edit]));
+
+        // All three shared file caches stay warm for `keep.rs` across the ordinary update.
+        let state_after = updated
+            .cached_transient_file_state_for_test(&file_key)
+            .expect("ordinary update must preserve unchanged transient file state");
+        assert!(Arc::ptr_eq(&state_before, &state_after));
+        let syntax_after = updated
+            .cached_prepared_syntax_for_test(&syntax_key)
+            .expect("ordinary update must preserve unchanged indexed prepared syntax");
+        assert!(Arc::ptr_eq(&syntax_before, &syntax_after));
+        assert!(
+            updated.import_info_store_get_for_test(&file_key).is_some(),
+            "ordinary update must preserve unchanged import infos"
+        );
+
+        // A full workspace rebuild rotates `file_cache_generation` so stale root projections
+        // cannot leak into the rebuilt analyzer.
+        let rebuilt = updated.update_all();
+        assert!(
+            rebuilt
+                .cached_transient_file_state_for_test(&file_key)
+                .is_none()
+        );
+        assert!(
+            rebuilt
+                .cached_prepared_syntax_for_test(&syntax_key)
+                .is_none()
+        );
+        assert!(rebuilt.import_info_store_get_for_test(&file_key).is_none());
     }
 }

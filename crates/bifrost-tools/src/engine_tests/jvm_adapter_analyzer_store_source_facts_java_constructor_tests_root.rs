@@ -228,7 +228,7 @@ mod jvm_extraction_tests {
         );
         store
             .conn
-            .execute(move |conn| {
+            .execute_fixture(move |conn| {
                 assert!(
                     conn.execute(
                         "UPDATE unit_signature_metadata SET java_constructor_shape = NULL",

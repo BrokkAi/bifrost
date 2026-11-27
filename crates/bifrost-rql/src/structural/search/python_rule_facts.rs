@@ -54,6 +54,7 @@ const MAX_PYTHON_TUPLE_RETURN_ARITIES: usize = 32;
 
 #[derive(Debug, Clone)]
 pub(super) struct PythonRuleFactValue {
+    pub(super) file_local_completeness: bool,
     pub(super) incompleteness: Incompleteness,
     pub(super) hierarchy_premises: Vec<PythonHierarchyFactValue>,
     pub(super) file: ProjectFile,
@@ -109,9 +110,154 @@ struct ProcedureReturnFacts {
     reason: Option<String>,
 }
 
-pub(super) fn row_range(source: &str, range: std::ops::Range<usize>) -> CodeQueryRange {
-    let line_starts = compute_line_starts(source);
-    render::range_for_offsets(source, &line_starts, range.start, range.end)
+/// Build the line table that `SourceLines` lends to row-range rendering.
+///
+/// This is the only place under `structural/search` that builds a line table
+/// for Python rule rows. Whoever holds a source text lends one table to every
+/// row it renders from that text: `FileFacts::line_starts` for seed rows,
+/// `EnvironmentTraversalCache::python_source_text_for` for occurrence and
+/// variable rows (once per file per request), and otherwise one build per
+/// fetched copy of the source. A build per row scanned the whole file per row,
+/// which made one large file cost O(rows x file size) (#14583).
+pub(super) fn build_line_table(source: &str) -> Vec<usize> {
+    #[cfg(test)]
+    line_table_builds::record(source);
+    compute_line_starts(source)
+}
+
+/// One source text together with its line table.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SourceLines<'a> {
+    source: &'a str,
+    line_starts: &'a [usize],
+}
+
+impl<'a> SourceLines<'a> {
+    /// For rows that have no source text; renders every range at line 1.
+    pub(super) const EMPTY: SourceLines<'static> = SourceLines {
+        source: "",
+        line_starts: &[0],
+    };
+
+    /// `line_starts` must be the line table of `source`, from
+    /// `build_line_table` or `FileFacts::line_starts`.
+    pub(super) fn new(source: &'a str, line_starts: &'a [usize]) -> Self {
+        debug_assert_eq!(line_starts.first(), Some(&0));
+        debug_assert!(
+            line_starts.last().is_some_and(|last| *last <= source.len()),
+            "line table ends past its {}-byte source",
+            source.len()
+        );
+        Self {
+            source,
+            line_starts,
+        }
+    }
+
+    pub(super) fn of_facts(facts: &'a super::super::facts::FileFacts) -> Self {
+        Self::new(facts.source(), facts.line_starts())
+    }
+
+    pub(super) fn source(self) -> &'a str {
+        self.source
+    }
+
+    pub(super) fn row_range(self, range: std::ops::Range<usize>) -> CodeQueryRange {
+        render::range_for_offsets(self.source, self.line_starts, range.start, range.end)
+    }
+}
+
+pub(super) const RECOVERED_PYTHON_SYNTAX: &str = "the selected Python source has recovered syntax";
+
+/// One Python source text with its line table and syntax tree, each built at
+/// most once, on first use.
+///
+/// `EnvironmentTraversalCache` lends one of these to every step of a request
+/// that reads the same file. Building the table or the tree per row or per
+/// declaration made one large file cost O(rows x file size) (#14583, #14584).
+/// Both are lazy so that a step that needs only the text, or only the table,
+/// never pays for the other.
+#[derive(Debug)]
+pub(super) struct PythonSourceFile {
+    text: Arc<str>,
+    line_starts: std::sync::OnceLock<Vec<usize>>,
+    tree: std::sync::OnceLock<Result<Arc<tree_sitter::Tree>, &'static str>>,
+}
+
+impl PythonSourceFile {
+    pub(super) fn new(text: String) -> Self {
+        Self {
+            text: Arc::from(text),
+            line_starts: std::sync::OnceLock::new(),
+            tree: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub(super) fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The text as a shared allocation, for an API that retains it.
+    pub(super) fn shared_text(&self) -> Arc<str> {
+        Arc::clone(&self.text)
+    }
+
+    pub(super) fn lines(&self) -> SourceLines<'_> {
+        SourceLines::new(
+            &self.text,
+            self.line_starts
+                .get_or_init(|| build_line_table(&self.text)),
+        )
+    }
+
+    /// The tree as parsed, including recovered (error-bearing) syntax.
+    pub(super) fn tree(&self) -> Result<&Arc<tree_sitter::Tree>, &'static str> {
+        self.tree
+            .get_or_init(|| parse_python_tree(&self.text).map(Arc::new))
+            .as_ref()
+            .map_err(|reason| *reason)
+    }
+
+    /// The tree, refusing a parse that recovered from syntax errors.
+    pub(super) fn complete_tree(&self) -> Result<&Arc<tree_sitter::Tree>, &'static str> {
+        self.tree().and_then(|tree| {
+            if tree.root_node().has_error() {
+                Err(RECOVERED_PYTHON_SYNTAX)
+            } else {
+                Ok(tree)
+            }
+        })
+    }
+}
+
+/// Test-only count of `build_line_table` calls per source text, so a test can
+/// prove that a request builds each table at most once. Keyed by content so
+/// tests that run in parallel in this binary do not see each other's builds.
+#[cfg(test)]
+pub(super) mod line_table_builds {
+    use crate::analyzer::semantic::ContentIdentity;
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+
+    static BUILDS: LazyLock<Mutex<HashMap<ContentIdentity, usize>>> =
+        LazyLock::new(Default::default);
+
+    pub(in super::super) fn record(source: &str) {
+        *BUILDS
+            .lock()
+            .expect("line-table build counter")
+            .entry(ContentIdentity::hash_bytes(source.as_bytes()))
+            .or_default() += 1;
+    }
+
+    pub(in super::super) fn count(source: &str) -> usize {
+        BUILDS
+            .lock()
+            .expect("line-table build counter")
+            .get(&ContentIdentity::hash_bytes(source.as_bytes()))
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -136,6 +282,7 @@ pub(super) fn make_row(
         digest.push(owner_id.as_bytes());
     }
     PythonRuleFactValue {
+        file_local_completeness: false,
         incompleteness,
         hierarchy_premises: Vec::new(),
         file: file.clone(),
@@ -244,10 +391,53 @@ pub(super) fn make_row(
 }
 
 pub(super) fn parse_python(source: &str) -> Option<tree_sitter::Tree> {
-    let language = crate::analyzer::parser_language_for(crate::analyzer::Language::Python)?;
+    parse_python_tree(source).ok()
+}
+
+/// The single Python parse under `structural/search`; the reason names which
+/// stage failed.
+fn parse_python_tree(source: &str) -> Result<tree_sitter::Tree, &'static str> {
+    #[cfg(test)]
+    python_parses::record(source);
+    let language = crate::analyzer::parser_language_for(crate::analyzer::Language::Python)
+        .ok_or("the Python parser is unavailable")?;
     let mut parser = tree_sitter::Parser::new();
-    parser.set_language(&language).ok()?;
-    parser.parse(source, None)
+    parser
+        .set_language(&language)
+        .map_err(|_| "the Python grammar is unavailable")?;
+    parser
+        .parse(source, None)
+        .ok_or("the selected Python source could not be parsed")
+}
+
+/// Test-only count of Python parses per source text, so a test can prove that
+/// a request parses each file at most once. Keyed by content so tests that run
+/// in parallel in this binary do not see each other's parses.
+#[cfg(test)]
+pub(super) mod python_parses {
+    use crate::analyzer::semantic::ContentIdentity;
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+
+    static PARSES: LazyLock<Mutex<HashMap<ContentIdentity, usize>>> =
+        LazyLock::new(Default::default);
+
+    pub(in super::super) fn record(source: &str) {
+        *PARSES
+            .lock()
+            .expect("Python parse counter")
+            .entry(ContentIdentity::hash_bytes(source.as_bytes()))
+            .or_default() += 1;
+    }
+
+    pub(in super::super) fn count(source: &str) -> usize {
+        PARSES
+            .lock()
+            .expect("Python parse counter")
+            .get(&ContentIdentity::hash_bytes(source.as_bytes()))
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -394,6 +584,7 @@ fn python_class_directly_extends_unittest_test_case(class: Node<'_>, source: &st
 
 fn python_class_test_scope(
     analyzer: &dyn IAnalyzer,
+    environment_cache: &mut EnvironmentTraversalCache,
     file: &ProjectFile,
     source: &str,
     class: Node<'_>,
@@ -438,19 +629,20 @@ fn python_class_test_scope(
                 continue;
             };
             let Some(ancestor_source) =
-                analyzer.get_source(&CodeUnit::file_scope(ancestor.source().clone()), false)
+                environment_cache.python_source_file(analyzer, ancestor.source())
             else {
                 continue;
             };
-            let Some(tree) =
-                parse_python(&ancestor_source).filter(|tree| !tree.root_node().has_error())
-            else {
+            let Ok(tree) = ancestor_source.complete_tree() else {
                 return PythonTriState::Unknown;
             };
-            let Some(ancestor_class) = python_class_node_for_unit(analyzer, ancestor, &tree) else {
+            let Some(ancestor_class) = python_class_node_for_unit(analyzer, ancestor, tree) else {
                 return PythonTriState::Unknown;
             };
-            if python_class_directly_extends_unittest_test_case(ancestor_class, &ancestor_source) {
+            if python_class_directly_extends_unittest_test_case(
+                ancestor_class,
+                ancestor_source.text(),
+            ) {
                 return PythonTriState::Yes;
             }
         }
@@ -471,6 +663,7 @@ fn python_function_is_test(function: Node<'_>, source: &str) -> bool {
 /// module that imports pytest or nose or is named `test_*.py`.
 fn python_enclosing_test_scope(
     analyzer: &dyn IAnalyzer,
+    environment_cache: &mut EnvironmentTraversalCache,
     file: &ProjectFile,
     source: &str,
     root: Node<'_>,
@@ -489,7 +682,8 @@ fn python_enclosing_test_scope(
         while let Some(node) = current {
             match node.kind() {
                 "class_definition" => {
-                    let decision = python_class_test_scope(analyzer, file, source, node);
+                    let decision =
+                        python_class_test_scope(analyzer, environment_cache, file, source, node);
                     premises.extend(decision.premises);
                     match decision.value {
                         PythonTriState::Yes => return PythonTriState::Yes,
@@ -532,6 +726,7 @@ fn python_file_is_test_module(file: &ProjectFile) -> bool {
 
 fn python_documentation_test_scope(
     analyzer: &dyn IAnalyzer,
+    environment_cache: &mut EnvironmentTraversalCache,
     file: &ProjectFile,
     source: &str,
     root: Node<'_>,
@@ -540,7 +735,7 @@ fn python_documentation_test_scope(
     if python_file_is_test_module(file) {
         return HierarchyDecision::plain(PythonTriState::Yes);
     }
-    python_enclosing_test_scope(analyzer, file, source, root, definition)
+    python_enclosing_test_scope(analyzer, environment_cache, file, source, root, definition)
 }
 
 /// Whether `function` is a module-level function that a call in the module's
@@ -633,6 +828,7 @@ fn python_assertion_is_terminal_elif_else(assertion: Node<'_>) -> bool {
 
 pub(super) fn python_assertion_context_expansions(
     analyzer: &dyn IAnalyzer,
+    environment_cache: &mut EnvironmentTraversalCache,
     seed: &SeedMatch,
 ) -> Vec<PipelineExpansion> {
     if seed.language != crate::analyzer::Language::Python {
@@ -641,11 +837,17 @@ pub(super) fn python_assertion_context_expansions(
     let source = seed.facts.source();
     let span = seed.facts.node(seed.fact_match.node).range;
     let bytes = span.start_byte..span.end_byte;
-    let Some(tree) = parse_python(source) else {
+    let python_source = environment_cache.python_source_with_text(
+        analyzer,
+        &seed.file,
+        seed.facts.source_identity(),
+        source,
+    );
+    let Ok(tree) = python_source.tree() else {
         return Vec::new();
     };
     let assertion = find_exact_node(tree.root_node(), &bytes, &["assert_statement"]);
-    let range = row_range(source, bytes.clone());
+    let range = SourceLines::of_facts(&seed.facts).row_range(bytes.clone());
     let mut fact = make_row(
         Incompleteness::Content,
         "assertion_context",
@@ -661,8 +863,14 @@ pub(super) fn python_assertion_context_expansions(
     fact.row.test_scope = Some("unknown");
     fact.row.terminal_elif_else = Some("unknown");
     if let Some(assertion) = assertion.filter(|_| !tree.root_node().has_error()) {
-        let test_scope =
-            python_enclosing_test_scope(analyzer, &seed.file, source, tree.root_node(), assertion);
+        let test_scope = python_enclosing_test_scope(
+            analyzer,
+            environment_cache,
+            &seed.file,
+            source,
+            tree.root_node(),
+            assertion,
+        );
         fact.hierarchy_premises.extend(test_scope.premises);
         let test_scope = test_scope.value;
         fact.row.test_scope = Some(test_scope.label());
@@ -735,14 +943,24 @@ fn python_list_element_is_string_constant(root: Node<'_>, source: &str) -> bool 
     true
 }
 
-pub(super) fn implicit_string_concatenation_expansions(seed: &SeedMatch) -> Vec<PipelineExpansion> {
+pub(super) fn implicit_string_concatenation_expansions(
+    analyzer: &dyn IAnalyzer,
+    environment_cache: &mut EnvironmentTraversalCache,
+    seed: &SeedMatch,
+) -> Vec<PipelineExpansion> {
     if seed.language != crate::analyzer::Language::Python {
         return Vec::new();
     }
     let source = seed.facts.source();
     let seed_span = seed.facts.node(seed.fact_match.node).range;
     let seed_bytes = seed_span.start_byte..seed_span.end_byte;
-    let Some(tree) = parse_python(source).filter(|tree| !tree.root_node().has_error()) else {
+    let python_source = environment_cache.python_source_with_text(
+        analyzer,
+        &seed.file,
+        seed.facts.source_identity(),
+        source,
+    );
+    let Ok(tree) = python_source.complete_tree() else {
         return Vec::new();
     };
     let Some(node) = find_exact_node(
@@ -803,7 +1021,7 @@ pub(super) fn implicit_string_concatenation_expansions(seed: &SeedMatch) -> Vec<
         .into_iter()
         .map(|part| {
             let bytes = part.start_byte()..part.end_byte();
-            let range = row_range(source, bytes.clone());
+            let range = SourceLines::of_facts(&seed.facts).row_range(bytes.clone());
             let fact = make_row(
                 Incompleteness::Content,
                 "implicit_string_concatenation",
@@ -825,10 +1043,11 @@ pub(super) fn node_text<'a>(source: &'a str, node: Node<'_>) -> Option<&'a str> 
     source.get(node.start_byte()..node.end_byte())
 }
 
+/// The node's named children in order. A cursor walk is linear; looking each
+/// child up with `named_child(index)` costs O(index), which made a wide
+/// parameter list or a module of thousands of statements quadratic (#14583).
 pub(super) fn named_children(node: Node<'_>) -> Vec<Node<'_>> {
-    (0..node.named_child_count())
-        .filter_map(|index| node.named_child(index))
-        .collect()
+    node.named_children(&mut node.walk()).collect()
 }
 
 pub(super) fn parameter_name(parameter: Node<'_>, source: &str) -> Option<String> {
@@ -928,14 +1147,25 @@ pub(super) fn in_control_branch(mut node: Node<'_>, scope: Node<'_>) -> bool {
     false
 }
 
-fn find_exact_node<'tree>(
+/// The one named node of one of `kinds` whose byte range is exactly
+/// `source_range`, or `None` when there is no such node or more than one.
+///
+/// An exact match lies inside every one of its ancestors, so the walk enters
+/// only named children whose range contains `source_range`. It reaches every
+/// match the whole tree holds, duplicates included, without visiting unrelated
+/// subtrees: a walk of the whole tree per lookup made one file cost
+/// O(lookups x nodes) (#14586).
+pub(super) fn find_exact_node<'tree>(
     root: Node<'tree>,
     source_range: &std::ops::Range<usize>,
     kinds: &[&str],
 ) -> Option<Node<'tree>> {
+    let mut cursor = root.walk();
     let mut stack = vec![root];
     let mut found = None;
     while let Some(node) = stack.pop() {
+        #[cfg(test)]
+        find_exact_node_descents::record();
         if kinds.contains(&node.kind())
             && node.start_byte() == source_range.start
             && node.end_byte() == source_range.end
@@ -945,9 +1175,50 @@ fn find_exact_node<'tree>(
             }
             found = Some(node);
         }
-        stack.extend(named_children(node).into_iter().rev());
+        cursor.reset(node);
+        // Children are ordered and disjoint, so the first one that can contain
+        // the range is the first that ends at or after its end; tree-sitter
+        // skips the earlier ones. `goto_first_child_for_byte(b)` moves to the
+        // first child ending after `b`.
+        let entered = match source_range.end.checked_sub(1) {
+            Some(last_byte) => cursor.goto_first_child_for_byte(last_byte).is_some(),
+            None => cursor.goto_first_child(),
+        };
+        if !entered {
+            continue;
+        }
+        loop {
+            let child = cursor.node();
+            if child.start_byte() > source_range.start {
+                break;
+            }
+            if child.is_named() && child.end_byte() >= source_range.end {
+                stack.push(child);
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
     }
     found
+}
+
+/// Test-only count of nodes `find_exact_node` entered on this thread.
+#[cfg(test)]
+pub(super) mod find_exact_node_descents {
+    use std::cell::Cell;
+
+    thread_local! {
+        static DESCENTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(in super::super) fn record() {
+        DESCENTS.with(|descents| descents.set(descents.get() + 1));
+    }
+
+    pub(in super::super) fn take() -> usize {
+        DESCENTS.with(|descents| descents.replace(0))
+    }
 }
 
 fn python_first_docstring_expression(scope: Node<'_>) -> Result<Option<Node<'_>>, ()> {
@@ -1176,16 +1447,18 @@ pub(super) fn python_range_for_unit(analyzer: &dyn IAnalyzer, unit: &CodeUnit) -
 
 pub(super) fn python_method_non_trivial(
     analyzer: &dyn IAnalyzer,
+    environment_cache: &mut EnvironmentTraversalCache,
     semantic: &mut SemanticQueryContext<'_>,
     method: &CodeUnit,
     occurrences: &[crate::analyzer::structural::occurrence_rows::OccurrenceRow],
 ) -> Option<bool> {
     let range = python_range_for_unit(analyzer, method)?;
-    let source = analyzer.get_source(&CodeUnit::file_scope(method.source().clone()), false)?;
-    let tree = parse_python(&source).filter(|tree| !tree.root_node().has_error())?;
-    let definition = python_definition_node(&tree, method, &range)?;
+    let python_source = environment_cache.python_source_file(analyzer, method.source())?;
+    let source = python_source.text();
+    let tree = python_source.complete_tree().ok()?;
+    let definition = python_definition_node(tree, method, &range)?;
     let body = definition.child_by_field_name("body")?;
-    let receiver = python_first_parameter(definition, &source);
+    let receiver = python_first_parameter(definition, source);
     let procedure = {
         let mut cfg = semantic.cfg();
         let mut procedures =
@@ -1205,7 +1478,7 @@ pub(super) fn python_method_non_trivial(
             statement,
             method.terminal_name(),
             receiver.as_ref(),
-            &source,
+            source,
             occurrences,
         )? {
             true => {}
@@ -1365,16 +1638,18 @@ fn python_reference_is_class(
 
 pub(super) fn python_method_reads_receiver(
     analyzer: &dyn IAnalyzer,
+    environment_cache: &mut EnvironmentTraversalCache,
     method: &CodeUnit,
 ) -> Option<bool> {
     let range = python_range_for_unit(analyzer, method)?;
-    let source = analyzer.get_source(&CodeUnit::file_scope(method.source().clone()), false)?;
-    let tree = parse_python(&source).filter(|tree| !tree.root_node().has_error())?;
-    let definition = python_definition_node(&tree, method, &range)?;
+    let python_source = environment_cache.python_source_file(analyzer, method.source())?;
+    let source = python_source.text();
+    let tree = python_source.complete_tree().ok()?;
+    let definition = python_definition_node(tree, method, &range)?;
     let parameters = definition.child_by_field_name("parameters")?;
     let receiver = named_children(parameters)
         .into_iter()
-        .find_map(|parameter| parameter_name(parameter, &source))?;
+        .find_map(|parameter| parameter_name(parameter, source))?;
     let body = definition.child_by_field_name("body")?;
 
     let mut pending = vec![body];
@@ -1389,7 +1664,7 @@ pub(super) fn python_method_reads_receiver(
         }
         if python_store_targets(node)
             .into_iter()
-            .any(|target| direct_identifier(target, &source) == Some(receiver.as_str()))
+            .any(|target| direct_identifier(target, source) == Some(receiver.as_str()))
         {
             return None;
         }
@@ -1397,7 +1672,7 @@ pub(super) fn python_method_reads_receiver(
             return None;
         }
         if node.kind() == "identifier"
-            && node_text(&source, node) == Some(receiver.as_str())
+            && node_text(source, node) == Some(receiver.as_str())
             && python_receiver_identifier_is_read(node)
         {
             return Some(true);
@@ -1499,6 +1774,7 @@ impl std::fmt::Display for PythonRuleFactFailure {
 
 fn python_method_needs_docstring(
     analyzer: &dyn IAnalyzer,
+    environment_cache: &mut EnvironmentTraversalCache,
     start: &CodeUnit,
     cancellation: Option<&CancellationToken>,
 ) -> HierarchyDecision<Result<bool, PythonRuleFactFailure>> {
@@ -1524,23 +1800,26 @@ fn python_method_needs_docstring(
             }
             let range = python_range_for_unit(analyzer, &current)
                 .ok_or(PythonRuleFactFailure::content("override_range_unavailable"))?;
-            let source = analyzer
-                .get_source(&CodeUnit::file_scope(current.source().clone()), false)
+            let python_source = environment_cache
+                .python_source_file(analyzer, current.source())
                 .ok_or(PythonRuleFactFailure::operational(
                     "override_source_unavailable",
                     DerivationExecutionCause::Provider,
                 ))?;
-            let tree = parse_python(&source).ok_or(PythonRuleFactFailure::operational(
-                "override_syntax_unavailable",
-                DerivationExecutionCause::Provider,
-            ))?;
+            let source = python_source.text();
+            let tree = python_source.tree().map_err(|_| {
+                PythonRuleFactFailure::operational(
+                    "override_syntax_unavailable",
+                    DerivationExecutionCause::Provider,
+                )
+            })?;
             if tree.root_node().has_error() {
                 return Err(PythonRuleFactFailure::content("override_syntax_recovered"));
             }
-            let definition = python_definition_node(&tree, &current, &range).ok_or(
+            let definition = python_definition_node(tree, &current, &range).ok_or(
                 PythonRuleFactFailure::content("override_definition_unavailable"),
             )?;
-            let needs_docstring = python_function_intrinsic_needs_docstring(definition, &source)
+            let needs_docstring = python_function_intrinsic_needs_docstring(definition, source)
                 .map_err(PythonRuleFactFailure::content)?;
             if !needs_docstring {
                 return Ok(false);
@@ -1635,6 +1914,8 @@ fn report_rule_fact_incomplete(
         return;
     }
     diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
@@ -1701,7 +1982,7 @@ pub(super) fn documentation_expansions(
         return Vec::new();
     }
     let file = unit.source();
-    let Some(source) = analyzer.get_source(&CodeUnit::file_scope(file.clone()), false) else {
+    let Some(python_source) = environment_cache.python_source_file(analyzer, file) else {
         report_documentation_incomplete(
             Incompleteness::Operational(DerivationExecutionCause::Provider),
             file,
@@ -1711,7 +1992,8 @@ pub(super) fn documentation_expansions(
         return Vec::new();
     };
     let anchor = declaration.range.start_byte..declaration.range.end_byte;
-    let Some(tree) = parse_python(&source).filter(|tree| !tree.root_node().has_error()) else {
+    let source = python_source.text();
+    let Ok(tree) = python_source.complete_tree() else {
         report_documentation_incomplete(
             Incompleteness::Operational(DerivationExecutionCause::Provider),
             file,
@@ -1720,7 +2002,7 @@ pub(super) fn documentation_expansions(
         );
         return Vec::new();
     };
-    let Some(node) = python_definition_node(&tree, unit, &declaration.range) else {
+    let Some(node) = python_definition_node(tree, unit, &declaration.range) else {
         report_documentation_incomplete(
             Incompleteness::Content,
             file,
@@ -1735,7 +2017,7 @@ pub(super) fn documentation_expansions(
             "documentation",
             file,
             anchor.clone(),
-            row_range(&source, anchor),
+            python_source.lines().row_range(anchor),
             Some(declaration.declaration_id()),
             "open",
             "none",
@@ -1749,17 +2031,23 @@ pub(super) fn documentation_expansions(
             fact,
         )))];
     };
-    let test_scope =
-        python_documentation_test_scope(analyzer, file, &source, tree.root_node(), node);
+    let test_scope = python_documentation_test_scope(
+        analyzer,
+        environment_cache,
+        file,
+        source,
+        tree.root_node(),
+        node,
+    );
     let entry_point = if unit.is_function() {
-        python_function_entry_point(analyzer, unit, &source, node, cancellation)
+        python_function_entry_point(analyzer, unit, source, node, cancellation)
     } else {
         PythonTriState::No
     };
     let docstring = match python_first_docstring_expression(node) {
         Ok(None) => Some((false, None)),
         Ok(Some(expression)) => {
-            match brokk_bifrost_python::decode_python_string_value(expression, &source) {
+            match brokk_bifrost_python::decode_python_string_value(expression, source) {
                 Ok(value) => Some((true, Some(value))),
                 Err(_) => None,
             }
@@ -1791,7 +2079,7 @@ pub(super) fn documentation_expansions(
             .parent_of(unit)
             .is_some_and(|parent| parent.is_class())
     {
-        python_property_decorator(node, &source)
+        python_property_decorator(node, source)
     } else if unit.is_function() {
         Some(false)
     } else {
@@ -1843,7 +2131,7 @@ pub(super) fn documentation_expansions(
         && file.rel_path().file_name().and_then(|name| name.to_str()) == Some("__init__.py");
     let mut needs_docstring = public && !package_module;
     if unit.is_function() && needs_docstring {
-        match python_function_intrinsic_needs_docstring(node, &source) {
+        match python_function_intrinsic_needs_docstring(node, source) {
             Err(intrinsic_reason) => {
                 complete = false;
                 reason.get_or_insert_with(|| intrinsic_reason.to_string());
@@ -1866,7 +2154,7 @@ pub(super) fn documentation_expansions(
                             "documentation",
                             file,
                             anchor.clone(),
-                            row_range(&source, anchor),
+                            python_source.lines().row_range(anchor),
                             Some(declaration.declaration_id()),
                             "open",
                             "none",
@@ -1887,7 +2175,12 @@ pub(super) fn documentation_expansions(
                             fact,
                         )))];
                     };
-                    let inherited = python_method_needs_docstring(analyzer, target, cancellation);
+                    let inherited = python_method_needs_docstring(
+                        analyzer,
+                        environment_cache,
+                        target,
+                        cancellation,
+                    );
                     hierarchy_premises.extend(inherited.premises);
                     match inherited.value {
                         Ok(base_needs_docstring) => {
@@ -1921,7 +2214,7 @@ pub(super) fn documentation_expansions(
         "documentation",
         file,
         anchor.clone(),
-        row_range(&source, anchor),
+        python_source.lines().row_range(anchor),
         Some(declaration.declaration_id()),
         outcome,
         if complete { "proven" } else { "none" },
@@ -2015,6 +2308,7 @@ fn python_special_method_name(name: &str) -> bool {
 
 pub(super) fn useless_class_expansions(
     analyzer: &dyn IAnalyzer,
+    environment_cache: &mut EnvironmentTraversalCache,
     declaration: &DeclarationValue,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
@@ -2027,9 +2321,9 @@ pub(super) fn useless_class_expansions(
         return Vec::new();
     }
     let file = unit.source();
-    let source = analyzer.get_source(&CodeUnit::file_scope(file.clone()), false);
+    let python_source = environment_cache.python_source_file(analyzer, file);
     let anchor = declaration.range.start_byte..declaration.range.end_byte;
-    let Some(source) = source else {
+    let Some(python_source) = python_source else {
         report_useless_class_incomplete(
             Incompleteness::Operational(DerivationExecutionCause::Provider),
             file,
@@ -2038,7 +2332,8 @@ pub(super) fn useless_class_expansions(
         );
         return Vec::new();
     };
-    let Some(tree) = parse_python(&source) else {
+    let source = python_source.text();
+    let Ok(tree) = python_source.tree() else {
         report_useless_class_incomplete(
             Incompleteness::Operational(DerivationExecutionCause::Provider),
             file,
@@ -2047,7 +2342,7 @@ pub(super) fn useless_class_expansions(
         );
         return Vec::new();
     };
-    let Some(class) = python_class_node_for_unit(analyzer, unit, &tree) else {
+    let Some(class) = python_class_node_for_unit(analyzer, unit, tree) else {
         report_useless_class_incomplete(
             Incompleteness::Content,
             file,
@@ -2058,7 +2353,7 @@ pub(super) fn useless_class_expansions(
     };
     let Some(name) = class
         .child_by_field_name("name")
-        .and_then(|name| node_text(&source, name))
+        .and_then(|name| node_text(source, name))
     else {
         report_useless_class_incomplete(
             Incompleteness::Content,
@@ -2091,7 +2386,7 @@ pub(super) fn useless_class_expansions(
 
     let mut has_inheritance = false;
     for base in python_class_base_nodes(class) {
-        if base.kind() != "identifier" || node_text(&source, base) != Some("object") {
+        if base.kind() != "identifier" || node_text(source, base) != Some("object") {
             has_inheritance = true;
             break;
         }
@@ -2136,14 +2431,14 @@ pub(super) fn useless_class_expansions(
             reason.get_or_insert("method_range_unavailable");
             continue;
         };
-        let Some(method) = python_definition_node(&tree, method_unit, &range) else {
+        let Some(method) = python_definition_node(tree, method_unit, &range) else {
             complete = false;
             reason.get_or_insert("method_node_unavailable");
             continue;
         };
         let Some(method_name) = method
             .child_by_field_name("name")
-            .and_then(|name| node_text(&source, name))
+            .and_then(|name| node_text(source, name))
         else {
             complete = false;
             reason.get_or_insert("method_name_unavailable");
@@ -2153,7 +2448,7 @@ pub(super) fn useless_class_expansions(
             public_method_count = public_method_count.saturating_add(1);
         }
         has_special_method |= python_special_method_name(method_name);
-        match python_method_is_stateful(method, &source) {
+        match python_method_is_stateful(method, source) {
             Some(stateful) => is_stateful |= stateful,
             None => {
                 complete = false;
@@ -2169,7 +2464,7 @@ pub(super) fn useless_class_expansions(
         match python_first_docstring_expression(class) {
             Ok(None) => false,
             Ok(Some(expression)) => {
-                match brokk_bifrost_python::decode_python_string_value(expression, &source) {
+                match brokk_bifrost_python::decode_python_string_value(expression, source) {
                     Ok(docstring) => {
                         let docstring = docstring.to_lowercase();
                         docstring.contains("mixin") || docstring.contains("mix-in")
@@ -2203,7 +2498,7 @@ pub(super) fn useless_class_expansions(
         "useless_class",
         file,
         anchor.clone(),
-        row_range(&source, anchor),
+        python_source.lines().row_range(anchor),
         Some(declaration.declaration_id()),
         if complete {
             if eligible { "issue" } else { "excluded" }
@@ -2262,24 +2557,25 @@ pub(super) fn overly_complex_delete_expansions(
 
     let file = unit.source();
     let anchor = declaration.range.start_byte..declaration.range.end_byte;
-    let source = analyzer.get_source(&CodeUnit::file_scope(file.clone()), false);
+    let python_source = environment_cache.python_source_file(analyzer, file);
     let mut incompleteness = Incompleteness::Content;
     let mut reason = None;
     let mut hierarchy_premises = Vec::new();
-    let complexity = match source.as_deref() {
+    let complexity = match python_source.as_deref() {
         None => {
             incompleteness = Incompleteness::Operational(DerivationExecutionCause::Provider);
             reason = Some("source_unavailable");
             None
         }
-        Some(source) => {
-            let Some(tree) = parse_python(source) else {
+        Some(python_source) => {
+            let source = python_source.text();
+            let Ok(tree) = python_source.tree() else {
                 let fact = make_row(
                     Incompleteness::Operational(DerivationExecutionCause::Provider),
                     "overly_complex_delete",
                     file,
                     anchor.clone(),
-                    row_range(source, anchor.clone()),
+                    python_source.lines().row_range(anchor.clone()),
                     Some(declaration.declaration_id()),
                     "open",
                     "none",
@@ -2307,7 +2603,7 @@ pub(super) fn overly_complex_delete_expansions(
                     PythonDestructorComplexityInput {
                         file,
                         source,
-                        tree: &tree,
+                        tree,
                         unit,
                         declaration_range: &declaration.range,
                         procedure,
@@ -2340,9 +2636,10 @@ pub(super) fn overly_complex_delete_expansions(
         "overly_complex_delete",
         file,
         anchor.clone(),
-        source
-            .as_deref()
-            .map_or_else(|| row_range("", 0..0), |source| row_range(source, anchor)),
+        python_source.as_deref().map_or_else(
+            || SourceLines::EMPTY.row_range(0..0),
+            |python_source| python_source.lines().row_range(anchor),
+        ),
         Some(declaration.declaration_id()),
         complexity.map_or("open", |count| if count > 3 { "issue" } else { "no_issue" }),
         if complete { "proven" } else { "none" },
@@ -3577,7 +3874,15 @@ fn procedure_return_facts(
         return None;
     }
     let source = procedure.source_text();
-    let tree = parse_python(source)?;
+    // The semantic layer checked this snapshot against the artifact's
+    // revision, so that revision identifies the text.
+    let python_source = traversal.python_source_with_text(
+        analyzer,
+        procedure.file(),
+        procedure.handle.artifact().key().revision().content(),
+        source,
+    );
+    let tree = python_source.tree().ok()?;
     if tree.root_node().has_error() {
         return None;
     }
@@ -3900,6 +4205,7 @@ fn iterator_protocol_members(
 
 pub(super) fn iterator_return_protocol_expansions(
     analyzer: &dyn IAnalyzer,
+    environment_cache: &mut EnvironmentTraversalCache,
     workspace: Option<&WorkspaceAnalyzer>,
     class_sets: &[super::type_flow::OwnedReceiverClassSet],
     cancellation: Option<&CancellationToken>,
@@ -3943,8 +4249,8 @@ pub(super) fn iterator_return_protocol_expansions(
         else {
             unreachable!("each return installs both protocol sinks")
         };
-        let source = analyzer
-            .get_source(&CodeUnit::file_scope(iter_set.site.file.clone()), false)
+        let python_source = environment_cache
+            .python_source_file(analyzer, &iter_set.site.file)
             .expect("an iterator return sink retains its source file");
         let return_anchor =
             iter_set.site.span.start_byte() as usize..iter_set.site.span.end_byte() as usize;
@@ -3952,10 +4258,10 @@ pub(super) fn iterator_return_protocol_expansions(
         let (method_anchor, returns_receiver) = python_iterator_return_facts(
             &iter_set.site.procedure,
             iter_set.site.is_generator,
-            &source,
+            &python_source,
             return_anchor,
         );
-        let method_range = row_range(&source, method_anchor.clone());
+        let method_range = python_source.lines().row_range(method_anchor.clone());
         let same_classes = iter_set.classes.len() == next_set.classes.len()
             && iter_set
                 .classes
@@ -4019,7 +4325,7 @@ pub(super) fn iterator_return_protocol_expansions(
                 {
                     let class_file = class_unit.source();
                     if let Some(class_source) =
-                        analyzer.get_source(&CodeUnit::file_scope(class_file.clone()), false)
+                        environment_cache.python_source_file(analyzer, class_file)
                     {
                         let anchor = class_anchor.start_byte..class_anchor.end_byte;
                         make_row(
@@ -4027,7 +4333,7 @@ pub(super) fn iterator_return_protocol_expansions(
                             "iterator_return_protocol",
                             class_file,
                             anchor.clone(),
-                            row_range(&class_source, anchor),
+                            class_source.lines().row_range(anchor),
                             Some(render::canonical_member_digest(analyzer, class_unit)),
                             "non_iterator",
                             "proven",
@@ -4111,7 +4417,7 @@ pub(super) fn iterator_return_protocol_expansions(
 fn python_iterator_return_facts(
     procedure: &crate::analyzer::semantic::SemanticProcedureReference,
     is_generator: bool,
-    source: &str,
+    python_source: &PythonSourceFile,
     return_range: std::ops::Range<usize>,
 ) -> (std::ops::Range<usize>, Option<bool>) {
     let span = procedure.locator.anchor().span();
@@ -4119,7 +4425,8 @@ fn python_iterator_return_facts(
     if is_generator {
         return (procedure_range, Some(false));
     }
-    let Some(tree) = parse_python(source).filter(|tree| !tree.root_node().has_error()) else {
+    let source = python_source.text();
+    let Ok(tree) = python_source.complete_tree() else {
         return (procedure_range, None);
     };
     let function = find_exact_node(tree.root_node(), &procedure_range, &["function_definition"])
@@ -4174,29 +4481,202 @@ fn python_iterator_return_facts(
     (procedure_range, returns_receiver)
 }
 
+/// The builtin spelling of an occurrence row that the builtin-identity step
+/// classifies, or None for a row it skips.
+fn builtin_identity_candidate(
+    row: &crate::analyzer::structural::occurrence_rows::OccurrenceRow,
+) -> Option<&str> {
+    let name = row.effective_spelling();
+    (crate::analyzer::common::language_for_file(&row.file) == crate::analyzer::Language::Python
+        && row.class == crate::analyzer::structural::OccurrenceClass::Reference
+        && row.role == crate::analyzer::structural::OccurrenceRole::ValueReference
+        && brokk_bifrost_python::diagnostics::is_python_builtin_or_constant(name))
+    .then_some(name)
+}
+
+type BuiltinDefinitionKey = (ProjectFile, crate::analyzer::semantic::ContentIdentity);
+
+/// Definition outcomes for the builtin-identity rows of one pipeline step.
+///
+/// A definition batch keeps one Python native request for all its references,
+/// so the per-blob preparation that every lookup needs (the module
+/// initialization walk, binding rows) is built once per batch instead of once
+/// per row, which made one file cost O(rows x file size) (#14591). Each file's
+/// candidates are resolved in batches that start at the row the step needs,
+/// double in size up to a bound, and never exceed the rows the step can still
+/// emit. A step stopped early by a deadline has therefore resolved at most
+/// about twice the rows it consumed, and the batches cost one preparation each:
+/// a logarithmic number per file below the bound, then one per bound's worth.
+#[derive(Default)]
+pub(super) struct PythonBuiltinDefinitions {
+    files: HashMap<BuiltinDefinitionKey, BuiltinDefinitionFile>,
+    /// The input ordinal the next newly seen candidate takes.
+    next_ordinal: usize,
+}
+
+/// One file's candidate ranges in input order with their ordinals among all
+/// the step's candidates, their positions, and the outcomes resolved so far.
+#[derive(Default)]
+struct BuiltinDefinitionFile {
+    ranges: Vec<(std::ops::Range<usize>, usize)>,
+    positions: HashMap<std::ops::Range<usize>, usize>,
+    /// Whether each resolved candidate's lookup found a declaration
+    /// candidate, the only part of the outcome builtin identity reads; None
+    /// when the deadline stopped that lookup.
+    resolved: HashMap<std::ops::Range<usize>, Option<bool>>,
+    next_batch: usize,
+}
+
+/// Test-only count of the definition lookups builtin-identity batches made on
+/// this thread, so a test can pin the bound on speculative lookups.
+#[cfg(test)]
+pub(super) mod builtin_definition_lookups {
+    thread_local! {
+        static LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(in super::super) fn record(lookups: usize) {
+        LOOKUPS.with(|count| count.set(count.get() + lookups));
+    }
+
+    pub(in super::super) fn take() -> usize {
+        LOOKUPS.with(|count| count.replace(0))
+    }
+}
+
+/// The first batch of a file; later batches double it, up to the largest,
+/// which bounds the definition outcomes one batch holds at once.
+const FIRST_BUILTIN_DEFINITION_BATCH: usize = 8;
+const LARGEST_BUILTIN_DEFINITION_BATCH: usize = 1024;
+
+impl BuiltinDefinitionFile {
+    /// The position of `range`, added with `ordinal` if it is new.
+    fn add(&mut self, range: std::ops::Range<usize>, ordinal: usize) -> usize {
+        *self.positions.entry(range.clone()).or_insert_with(|| {
+            self.ranges.push((range, ordinal));
+            self.ranges.len() - 1
+        })
+    }
+}
+
+impl PythonBuiltinDefinitions {
+    /// Collect the candidate rows of one step's input, in input order, up to
+    /// `allowance`, the fewer of the step's output limit and the pipeline's
+    /// remaining row budget: each candidate emits one row, so the step
+    /// consumes no more.
+    /// A deadline stops the collection; the row loop then reports it, and a
+    /// row not collected is added when the step reaches it.
+    pub(super) fn for_rows<'r>(
+        rows: impl IntoIterator<Item = &'r crate::analyzer::structural::occurrence_rows::OccurrenceRow>,
+        allowance: usize,
+        cancellation: Option<&CancellationToken>,
+    ) -> Self {
+        let mut definitions = Self::default();
+        for (index, row) in rows.into_iter().enumerate() {
+            if definitions.next_ordinal >= allowance
+                || (index % 256 == 0 && cancellation.is_some_and(CancellationToken::is_cancelled))
+            {
+                break;
+            }
+            if builtin_identity_candidate(row).is_some() {
+                let ordinal = definitions.next_ordinal;
+                definitions.next_ordinal += 1;
+                definitions
+                    .files
+                    .entry((row.file.clone(), row.content_identity))
+                    .or_default()
+                    .add(row.range.start_byte..row.range.end_byte, ordinal);
+            }
+        }
+        definitions
+    }
+
+    fn outcome(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        source: &PythonSourceFile,
+        row: &crate::analyzer::structural::occurrence_rows::OccurrenceRow,
+        cancellation: Option<&CancellationToken>,
+        remaining_outputs: usize,
+    ) -> Option<bool> {
+        let file = self
+            .files
+            .entry((row.file.clone(), row.content_identity))
+            .or_default();
+        let range = row.range.start_byte..row.range.end_byte;
+        if let Some(candidate) = file.resolved.get(&range) {
+            return *candidate;
+        }
+        let start = file.add(range.clone(), self.next_ordinal);
+        self.next_ordinal = self.next_ordinal.max(file.ranges[start].1 + 1);
+        // The step emits at most `remaining_outputs` more rows, this one
+        // first, so it consumes no candidate whose input ordinal lies beyond
+        // that, in this file or in any file interleaved with it.
+        let reachable = file.ranges[start].1 + remaining_outputs.max(1);
+        file.next_batch = file.next_batch.max(FIRST_BUILTIN_DEFINITION_BATCH);
+        let ranges = file.ranges[start..]
+            .iter()
+            .take_while(|(_, ordinal)| *ordinal < reachable)
+            .filter(|(candidate, _)| !file.resolved.contains_key(candidate))
+            .take(file.next_batch)
+            .map(|(candidate, _)| candidate.clone())
+            .collect::<Vec<_>>();
+        file.next_batch = (file.next_batch * 2).min(LARGEST_BUILTIN_DEFINITION_BATCH);
+        let requests = ranges
+            .iter()
+            .map(|range| DefinitionLookupRequest {
+                file: row.file.clone(),
+                line: None,
+                column: None,
+                start_byte: Some(range.start),
+                end_byte: Some(range.end),
+            })
+            .collect::<Vec<_>>();
+        #[cfg(test)]
+        builtin_definition_lookups::record(requests.len());
+        let fallback = CancellationToken::default();
+        let outcomes = crate::analyzer::usages::get_definition::resolve_definition_batch_with_source_tree_and_cancellation(
+            analyzer,
+            requests,
+            row.file.clone(),
+            source.shared_text(),
+            source.tree().ok().map(|tree| (**tree).clone()),
+            cancellation.unwrap_or(&fallback),
+        );
+        assert_eq!(
+            outcomes.len(),
+            ranges.len(),
+            "a definition batch answers every request"
+        );
+        file.resolved
+            .extend(ranges.into_iter().zip(outcomes).map(|(range, outcome)| {
+                let candidate = (outcome.status != DefinitionLookupStatus::Cancelled)
+                    .then(|| python_definition_has_declaration_candidate(&outcome));
+                (range, candidate)
+            }));
+        file.resolved[&range]
+    }
+}
+
 pub(super) fn builtin_identity_expansions(
     analyzer: &dyn IAnalyzer,
     environment_cache: &mut EnvironmentTraversalCache,
+    definitions: &mut PythonBuiltinDefinitions,
     occurrence: &OccurrenceValue,
+    cancellation: Option<&CancellationToken>,
+    remaining_outputs: usize,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> Vec<PipelineExpansion> {
     let row = &occurrence.row;
-    if crate::analyzer::common::language_for_file(&row.file) != crate::analyzer::Language::Python
-        || row.class != crate::analyzer::structural::OccurrenceClass::Reference
-        || row.role != crate::analyzer::structural::OccurrenceRole::ValueReference
-    {
+    let Some(name) = builtin_identity_candidate(row) else {
         return Vec::new();
-    }
-    let name = row.effective_spelling();
-    if !brokk_bifrost_python::diagnostics::is_python_builtin_or_constant(name) {
-        return Vec::new();
-    }
+    };
 
-    let source = analyzer
-        .get_source(&CodeUnit::file_scope(row.file.clone()), false)
+    let source = environment_cache
+        .python_source_text_for(analyzer, &row.file, row.content_identity)
         .expect("an occurrence row retains its source file");
     let anchor = row.range.start_byte..row.range.end_byte;
-    let range = row_range(&source, anchor.clone());
+    let range = source.lines().row_range(anchor.clone());
     let environment = environment_cache.environment_for(analyzer, &row.file);
     environment_cache.report_completeness(
         &row.file,
@@ -4204,16 +4684,21 @@ pub(super) fn builtin_identity_expansions(
         super::environment::BINDING_QUERY_AXES,
         diagnostics,
     );
-    let definition =
-        resolve_identifier_range(analyzer, &row.file, &source, anchor.start, anchor.end, None);
-    let resolution = resolve_builtin_identity(
+    // A row whose own lookup the deadline stopped emits nothing; the pipeline
+    // then reports the step as cancelled. A row whose lookup completed is
+    // emitted even if the deadline stopped a later lookup of its batch.
+    let Some(has_declaration_candidate) =
+        definitions.outcome(analyzer, &source, row, cancellation, remaining_outputs)
+    else {
+        return Vec::new();
+    };
+    let resolution = builtin_identity_resolution(
         &environment,
         name,
         row.range.start_byte,
         Some(row.namespace),
-        definition.as_ref(),
-    )
-    .expect("the spelling was checked as a Python builtin above");
+        has_declaration_candidate,
+    );
     let mut fact = builtin_identity_row(
         "builtin_identity",
         &row.file,
@@ -4222,14 +4707,12 @@ pub(super) fn builtin_identity_expansions(
         name,
         resolution,
     );
-    let call_callee = environment_cache.python_syntax_tree_for(
-        analyzer,
-        &row.file,
-        row.content_identity,
-        &source,
-    );
+    // The entry this row already holds; its text was read for the row's
+    // asserted revision, so the tree comes from it rather than from a lookup
+    // that would treat the row digest as verified.
+    let call_callee = source.complete_tree();
     if call_callee.is_ok_and(|tree| {
-        python_call_callee_at(&tree, &(row.range.start_byte..row.range.end_byte)) == Some(true)
+        python_call_callee_at(tree, &(row.range.start_byte..row.range.end_byte)) == Some(true)
     }) {
         fact.row.call_callee = Some(true);
     }
@@ -4271,6 +4754,8 @@ fn report_uninitialized_variable_incomplete(
         return;
     }
     diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
@@ -4319,11 +4804,11 @@ pub(super) fn uninitialized_variable_expansions<'a>(
         return Vec::new();
     }
 
-    let source = analyzer
-        .get_source(&CodeUnit::file_scope(row.file.clone()), false)
+    let source = environment_cache
+        .python_source_text_for(analyzer, &row.file, row.content_identity)
         .expect("an occurrence row retains its source file");
     let anchor = row.range.start_byte..row.range.end_byte;
-    let rendered_range = row_range(&source, anchor.clone());
+    let rendered_range = source.lines().row_range(anchor.clone());
     let environment = environment_cache.environment_for(analyzer, &row.file);
     environment_cache.report_completeness(
         &row.file,
@@ -4651,7 +5136,8 @@ pub(super) fn builtin_value_identity_at_range(
     if crate::analyzer::common::language_for_file(file) != crate::analyzer::Language::Python {
         return Ok(None);
     }
-    let Some(tree) = parse_python(source).filter(|tree| !tree.root_node().has_error()) else {
+    let python_source = environment_cache.python_source_matching_text(analyzer, file, source);
+    let Ok(tree) = python_source.complete_tree() else {
         return Err(format!(
             "{PYTHON_BUILTIN_IDENTITY_REASON}: Python syntax unavailable"
         ));
@@ -4797,6 +5283,13 @@ fn builtin_identity_resolution(
     }
 }
 
+/// Whether a definition lookup found any declaration candidate. An incomplete
+/// native candidate still prevents proving builtin identity: binding certainty
+/// and absence of a shadow are distinct.
+fn python_definition_has_declaration_candidate(outcome: &DefinitionLookupOutcome) -> bool {
+    !outcome.definitions.is_empty() || outcome.lexical_definition.is_some()
+}
+
 fn resolve_builtin_identity(
     environment: &super::super::lexical_environment::EnvironmentFileResult,
     name: &str,
@@ -4805,11 +5298,8 @@ fn resolve_builtin_identity(
     definition: Option<&DefinitionLookupOutcome>,
 ) -> Option<BuiltinIdentityResolution> {
     brokk_bifrost_python::diagnostics::is_python_builtin_or_constant(name).then(|| {
-        let resolver_has_declaration_candidate = definition.is_some_and(|outcome| {
-            // An incomplete native candidate still prevents proving builtin
-            // identity. Binding certainty and absence of a shadow are distinct.
-            !outcome.definitions.is_empty() || outcome.lexical_definition.is_some()
-        });
+        let resolver_has_declaration_candidate =
+            definition.is_some_and(python_definition_has_declaration_candidate);
         builtin_identity_resolution(
             environment,
             name,
@@ -4931,8 +5421,14 @@ pub(super) fn raise_not_implemented_expansions(
     let source = seed.facts.source();
     let seed_range = seed.facts.node(seed.fact_match.node).range;
     let seed_bytes = seed_range.start_byte..seed_range.end_byte;
-    let Some(tree) = parse_python(source).filter(|tree| !tree.root_node().has_error()) else {
-        let range = row_range(source, seed_bytes.clone());
+    let python_source = environment_cache.python_source_with_text(
+        analyzer,
+        &seed.file,
+        seed.facts.source_identity(),
+        source,
+    );
+    let Ok(tree) = python_source.complete_tree() else {
+        let range = SourceLines::of_facts(&seed.facts).row_range(seed_bytes.clone());
         let fact = make_row(
             Incompleteness::Content,
             "raise_not_implemented",
@@ -5014,7 +5510,7 @@ pub(super) fn raise_not_implemented_expansions(
         ));
     }
     let anchor = candidate.start_byte()..candidate.end_byte();
-    let range = row_range(source, anchor.clone());
+    let range = SourceLines::of_facts(&seed.facts).row_range(anchor.clone());
     let mut fact = builtin_identity_row(
         "raise_not_implemented",
         &seed.file,
@@ -5173,7 +5669,7 @@ pub(super) fn tuple_return_assignment_expansions(
     else {
         return Vec::new();
     };
-    let assignment_range = row_range(source, assignment_bytes.clone());
+    let assignment_range = SourceLines::of_facts(&seed.facts).row_range(assignment_bytes.clone());
     let mut value = make_row(
         Incompleteness::Operational(DerivationExecutionCause::Provider),
         "tuple_return_groups",
@@ -5189,7 +5685,7 @@ pub(super) fn tuple_return_assignment_expansions(
     value.row.assignment_target_count = Some(target_count);
     value.row.assignment_arity_match = Some("unknown");
     let call_bytes = call.start_byte()..call.end_byte();
-    let call_range = row_range(source, call_bytes.clone());
+    let call_range = SourceLines::of_facts(&seed.facts).row_range(call_bytes.clone());
     let dispatch_range = Range {
         start_byte: call_bytes.start,
         end_byte: call_bytes.end,
@@ -5313,13 +5809,14 @@ pub(super) fn call_result_use_expansions(
     if shape.report.outcome.file.language() != crate::analyzer::Language::Python {
         return Vec::new();
     }
-    let source = shape
-        .source()
+    let facts = shape
+        .facts
+        .as_deref()
         .expect("public call-shape rows retain their exact source snapshot");
     let call_span = shape.report.outcome.range.start_byte..shape.report.outcome.range.end_byte;
     let result_use = python_result_use_for_call_shape(shape).ok();
     let file = &shape.report.outcome.file;
-    let public_range = row_range(source, call_span.clone());
+    let public_range = SourceLines::of_facts(facts).row_range(call_span.clone());
     let mut value = make_row(
         Incompleteness::Content,
         "call_result_use",
@@ -5494,7 +5991,7 @@ pub(super) fn lambda_forwarding_expansions(
         .as_ref()
         .filter(|tree| !tree.root_node().has_error())
         .and_then(|tree| find_exact_node(tree.root_node(), &lambda_bytes, &["lambda"]));
-    let row_range = row_range(source, lambda_bytes.clone());
+    let row_range = SourceLines::of_facts(&seed.facts).row_range(lambda_bytes.clone());
     let mut value = make_row(
         Incompleteness::Content,
         "lambda_forwarding",
@@ -5896,14 +6393,18 @@ fn workspace_class_subclass_of_builtin(
                 }
             }
 
-            let Ok(source) = analyzer.project().read_source(unit.source()) else {
+            // The analyzer's source, the same revision as the class ranges
+            // applied to it below and as every other declaration step's text.
+            let Some(python_source) = environment_cache.python_source_file(analyzer, unit.source())
+            else {
                 return WorkspaceClassProof {
                     relation: ExceptionProof::Open,
                     default_metaclass,
                     premises: Vec::new(),
                 };
             };
-            let Some(tree) = parse_python(&source) else {
+            let source = python_source.text();
+            let Ok(tree) = python_source.tree() else {
                 return WorkspaceClassProof {
                     relation: ExceptionProof::Open,
                     default_metaclass,
@@ -5917,14 +6418,14 @@ fn workspace_class_subclass_of_builtin(
                     premises: Vec::new(),
                 };
             }
-            let Some(class) = python_class_node_for_unit(analyzer, &unit, &tree) else {
+            let Some(class) = python_class_node_for_unit(analyzer, &unit, tree) else {
                 return WorkspaceClassProof {
                     relation: ExceptionProof::Open,
                     default_metaclass,
                     premises: Vec::new(),
                 };
             };
-            default_metaclass &= !has_explicit_metaclass(class, &source);
+            default_metaclass &= !has_explicit_metaclass(class, source);
             let base_nodes = python_class_base_nodes(class);
             if base_nodes.is_empty() && hierarchy.outcome == PythonHierarchyOutcome::Complete {
                 continue;
@@ -6008,13 +6509,13 @@ fn workspace_class_subclass_of_builtin(
                         stack.push(base.clone());
                     }
                     PythonBaseResolution::Unresolved if base_node.kind() == "identifier" => {
-                        let spelling = node_text(&source, *base_node).unwrap_or_default();
+                        let spelling = node_text(source, *base_node).unwrap_or_default();
                         let environment =
                             environment_cache.environment_for(analyzer, unit.source());
                         let definition = resolve_identifier(
                             analyzer,
                             unit.source(),
-                            &source,
+                            source,
                             *base_node,
                             cancellation,
                         );
@@ -6181,7 +6682,8 @@ fn make_raise_row(
     target_id: Option<String>,
     expected_exception: Option<String>,
 ) -> PythonRuleFactValue {
-    let range = row_range(source, anchor.clone());
+    debug_assert!(std::ptr::eq(source, seed.facts.source()));
+    let range = SourceLines::of_facts(&seed.facts).row_range(anchor.clone());
     let mut value = make_row(
         Incompleteness::Operational(DerivationExecutionCause::Provider),
         relation,
@@ -6416,17 +6918,22 @@ pub(super) fn python_raise_legality_expansions(
     let source = seed.facts.source();
     let fact_range = seed.facts.node(seed.fact_match.node).range;
     let span = fact_range.start_byte..fact_range.end_byte;
-    let tree = parse_python(source);
-    let raise = tree
-        .as_ref()
-        .and_then(|tree| find_exact_node(tree.root_node(), &span, &["raise_statement"]));
+    let python_source = environment_cache.python_source_with_text(
+        analyzer,
+        &seed.file,
+        seed.facts.source_identity(),
+        source,
+    );
+    let tree = python_source.tree().ok();
+    let raise =
+        tree.and_then(|tree| find_exact_node(tree.root_node(), &span, &["raise_statement"]));
     let Some(raise) = raise else {
         let fallback = make_row(
             Incompleteness::Content,
             "illegal_raise",
             &seed.file,
             span.clone(),
-            row_range(source, span),
+            SourceLines::of_facts(&seed.facts).row_range(span),
             None,
             "open",
             "none",
@@ -6764,7 +7271,8 @@ fn python_special_method_raise_fact(
         });
     let operand = raise_operand(raise);
     let anchor = function.start_byte()..function.end_byte();
-    let anchor_range = row_range(source, anchor.clone());
+    debug_assert!(std::ptr::eq(source, seed.facts.source()));
+    let anchor_range = SourceLines::of_facts(&seed.facts).row_range(anchor.clone());
     let procedure_range = crate::analyzer::Range {
         start_byte: anchor.start,
         end_byte: anchor.end,
@@ -6961,7 +7469,13 @@ pub(super) fn python_special_method_raise_expansions(
     let source = seed.facts.source();
     let fact_range = seed.facts.node(seed.fact_match.node).range;
     let span = fact_range.start_byte..fact_range.end_byte;
-    let Some(tree) = parse_python(source) else {
+    let python_source = environment_cache.python_source_with_text(
+        analyzer,
+        &seed.file,
+        seed.facts.source_identity(),
+        source,
+    );
+    let Ok(tree) = python_source.tree() else {
         return Vec::new();
     };
     let Some(raise) = find_exact_node(tree.root_node(), &span, &["raise_statement"]) else {

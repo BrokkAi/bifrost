@@ -97,6 +97,9 @@ pub struct QueryResult {
     /// read the proof tiers correctly without naming a language.
     pub proof_authority: UsageProofAuthority,
     pub graph_failure: Option<crate::analyzer::usages::model::UsageAnalysisDiagnostic>,
+    /// Advisory diagnostics (such as inactive Rust `#[cfg(...)]` candidate sites)
+    /// that do not affect completeness or absence authority.
+    pub advisory_diagnostics: Vec<crate::analyzer::usages::model::UsageAnalysisDiagnostic>,
 }
 
 impl QueryResult {
@@ -463,6 +466,7 @@ impl<'a> ReferenceEngine<'a> {
                 // No overloads means no target language and no strategy.
                 proof_authority: UsageProofAuthority::Legacy,
                 graph_failure: None,
+                advisory_diagnostics: Vec::new(),
             }));
         }
         if self.cancellation.is_cancelled() {
@@ -774,8 +778,13 @@ pub fn finalize_graph_usage_query(
     strategy: Option<&dyn GraphUsageAnalyzer>,
 ) -> QueryResult {
     let mut graph_failure = None;
+    let mut advisory_diagnostics = Vec::new();
     let result = match outcome {
         GraphUsageOutcome::Resolved(result) => result,
+        GraphUsageOutcome::ResolvedWithAdvisories { result, advisories } => {
+            advisory_diagnostics = advisories;
+            result
+        }
         GraphUsageOutcome::FallbackSafe(diagnostic) => {
             graph_failure = Some(diagnostic.clone());
             FuzzyResult::Failure {
@@ -854,6 +863,7 @@ pub fn finalize_graph_usage_query(
             GraphUsageAnalyzer::proof_authority,
         ),
         graph_failure,
+        advisory_diagnostics,
     }
 }
 
@@ -872,6 +882,7 @@ fn cancelled_query_result() -> QueryResult {
         // A cancelled scan ran no strategy, so nothing certified this answer.
         proof_authority: UsageProofAuthority::Legacy,
         graph_failure: None,
+        advisory_diagnostics: Vec::new(),
     }
 }
 

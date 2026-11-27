@@ -1,7 +1,8 @@
 use crate::CancellationToken;
+use crate::analyzer::store::AnalyzerStore;
 use crate::analyzer::store::python_runtime::test_support::*;
 use crate::analyzer::store::python_runtime::*;
-use crate::analyzer::store::{AnalyzerStore, WorkspaceId};
+use brokk_bifrost_store_api::snapshot::WorkspaceId;
 use std::path::PathBuf;
 use std::sync::Arc;
 #[test]
@@ -18,6 +19,9 @@ fn existing_projection_lease_drop_reclaims_provider_acquisition() {
     let publication = store
         .publish_python_runtime_providers(
             &snapshot,
+            store
+                .capture_workspace_projection_incarnation(&snapshot)
+                .unwrap(),
             None,
             [0x44; 32],
             vec![PythonRuntimeEnvironmentInput {
@@ -38,7 +42,9 @@ fn existing_projection_lease_drop_reclaims_provider_acquisition() {
     drop(lease);
     let reclaimed =
         store.with_python_runtime_acquisition(publication.acquisition_id, &snapshot, |_| Ok(()));
-    assert!(reclaimed.is_err_and(|error| error.is_stale_generation()));
+    // The revision lease fence rejects the deleted projection before the
+    // provider reader can inspect its rows. Its generation is still current.
+    assert!(reclaimed.is_err_and(|error| error.is_revision_retired()));
     store
         .read_source_transaction("python", snapshot.generation, |tx| {
             for table in [

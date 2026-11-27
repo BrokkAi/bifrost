@@ -6,7 +6,55 @@ pub fn activate(
     summary: Option<bool>,
     certified: bool,
 ) -> (SemanticPackCatalog, SemanticModelActivationRequest) {
-    let models = models(summary, certified);
+    activate_models(analyzer, models(summary, certified))
+}
+
+#[allow(dead_code)]
+pub fn activate_with_owned_carrier_claims(
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+    summary: Option<bool>,
+    certified: bool,
+    include_storage_exclusivity: bool,
+) -> (SemanticPackCatalog, SemanticModelActivationRequest) {
+    let mut packs = models(summary, certified);
+    if let Some(declarations) = packs.first_mut() {
+        declarations["schema_version"] = if include_storage_exclusivity {
+            STORAGE_EXCLUSIVITY_MIN_SCHEMA_VERSION.into()
+        } else {
+            INTERIOR_MUTABILITY_MIN_SCHEMA_VERSION.into()
+        };
+        if let Some(types) = declarations["shards"][0]["payload"]["types"].as_array_mut() {
+            for ty in types {
+                match ty["name"].as_str() {
+                    Some("alloc.string.String" | "std.path.PathBuf") => {
+                        ty["value_semantics"] = if include_storage_exclusivity {
+                            serde_json::json!({
+                                "interior_mutability": {"kind": "absent"},
+                                "storage_exclusivity": {"kind": "exclusive"}
+                            })
+                        } else {
+                            serde_json::json!({
+                                "interior_mutability": {"kind": "absent"}
+                            })
+                        };
+                    }
+                    Some("core.primitive.str" | "std.path.Path") => {
+                        ty["value_semantics"] = serde_json::json!({
+                            "interior_mutability": {"kind": "absent"}
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    activate_models(analyzer, packs)
+}
+
+fn activate_models(
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+    models: Vec<serde_json::Value>,
+) -> (SemanticPackCatalog, SemanticModelActivationRequest) {
     let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
     for model in models {
         let mut source: AuthoredSemanticModelPack = serde_json::from_value(model.clone()).unwrap();
@@ -31,6 +79,7 @@ pub fn activate(
             .unwrap();
     }
     let request = SemanticModelActivationRequest {
+        release_selection: Default::default(),
         host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
         approximate_standard_libraries: vec![],
         bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
@@ -105,6 +154,8 @@ pub fn models(summary: Option<bool>, certified: bool) -> Vec<serde_json::Value> 
         "receiver":{"pointer":false},
         "locator":{"kind":"artifact","path":"core.json","symbol":"core.primitive.str.contains"}
     });
+    let mut primitive_str = rust_type("core.primitive.str", "struct");
+    primitive_str["aliases"] = serde_json::json!(["std.primitive.str"]);
     let mut declarations = serde_json::json!({
         "schema_version":22,"pack_id":"bifrost.rust-stdlib","version":"0.0.0",
         "producer":{"name":"test-only-rustdoc","version":"0.0.0"},
@@ -117,7 +168,7 @@ pub fn models(summary: Option<bool>, certified: bool) -> Vec<serde_json::Value> 
                 rust_type("alloc","module"), rust_type("alloc.string","module"), string,
                 rust_type("std","module"), rust_type("std.string","module"),
                 rust_type("core","module"), rust_type("core.ops","module"), rust_type("core.ops.Deref","trait"),
-                rust_type("core.primitive","module"),rust_type("core.primitive.str","struct")
+                rust_type("core.primitive","module"),primitive_str
             ],"members":[deref,contains],"relations":[]}}]
     });
     let mut companion = serde_json::json!({

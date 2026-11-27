@@ -214,7 +214,7 @@ fn enclosing_unit_memo_keeps_same_line_entries_distinct_and_preserves_read_attri
 
     let mut cache = PipelineRenderCache::default();
     let (field_unit, field_reads) = crate::analyzer::capture_query_reads(&analyzer, || {
-        cache.enclosing_unit_for_bytes(&analyzer, &file, field_start, field_end)
+        cache.enclosing_unit_for_name(&analyzer, &file, field_start, field_end, None)
     });
     assert_eq!(
         field_unit.as_ref().map(|u| u.fq_name()),
@@ -230,7 +230,7 @@ fn enclosing_unit_memo_keeps_same_line_entries_distinct_and_preserves_read_attri
     );
 
     let (first_unit, first_reads) = crate::analyzer::capture_query_reads(&analyzer, || {
-        cache.enclosing_unit_for_bytes(&analyzer, &file, first_start, first_end)
+        cache.enclosing_unit_for_name(&analyzer, &file, first_start, first_end, None)
     });
     assert_eq!(
         first_unit.as_ref().map(|u| u.fq_name()),
@@ -240,7 +240,7 @@ fn enclosing_unit_memo_keeps_same_line_entries_distinct_and_preserves_read_attri
     assert_eq!(first_reads.digest(), field_reads.digest());
 
     let (second_unit, second_reads) = crate::analyzer::capture_query_reads(&analyzer, || {
-        cache.enclosing_unit_for_bytes(&analyzer, &file, second_start, second_end)
+        cache.enclosing_unit_for_name(&analyzer, &file, second_start, second_end, None)
     });
     assert_eq!(
         second_unit.as_ref().map(|u| u.fq_name()),
@@ -251,7 +251,7 @@ fn enclosing_unit_memo_keeps_same_line_entries_distinct_and_preserves_read_attri
 
     // Exact byte-span memo hit still replays read attribution.
     let (hit_unit, hit_reads) = crate::analyzer::capture_query_reads(&analyzer, || {
-        cache.enclosing_unit_for_bytes(&analyzer, &file, first_start, first_end)
+        cache.enclosing_unit_for_name(&analyzer, &file, first_start, first_end, None)
     });
     assert_eq!(
         hit_unit.as_ref().map(|u| u.fq_name()),
@@ -261,7 +261,7 @@ fn enclosing_unit_memo_keeps_same_line_entries_distinct_and_preserves_read_attri
     assert_eq!(hit_reads.digest(), field_reads.digest());
 
     let (class_unit, class_reads) = crate::analyzer::capture_query_reads(&analyzer, || {
-        cache.enclosing_unit_for_bytes(&analyzer, &file, class_start, class_end)
+        cache.enclosing_unit_for_name(&analyzer, &file, class_start, class_end, None)
     });
     assert_eq!(
         class_unit.as_ref().map(|u| u.fq_name()),

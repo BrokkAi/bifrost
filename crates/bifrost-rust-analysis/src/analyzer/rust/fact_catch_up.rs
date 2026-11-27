@@ -58,6 +58,13 @@ pub(crate) struct RustFactCatchUp {
     /// (`should_inject_preparation_failure_for_test`).
     #[cfg(test)]
     gate: std::sync::Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
+    /// Test receipt: set when the deferred batch returns, after publication
+    /// verified or failed, so a test joins the batch instead of polling a
+    /// wall-clock deadline (#15383).
+    #[cfg(test)]
+    drained: std::sync::Mutex<bool>,
+    #[cfg(test)]
+    drain_signal: std::sync::Condvar,
 }
 
 #[derive(Clone, Debug)]
@@ -75,7 +82,29 @@ impl RustFactCatchUp {
             readiness: Mutex::new(RustFactReadiness::Unverified),
             #[cfg(test)]
             gate: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            drained: std::sync::Mutex::new(false),
+            #[cfg(test)]
+            drain_signal: std::sync::Condvar::new(),
         }
+    }
+}
+
+/// Signals the test receipt when the deferred catch-up closure returns,
+/// including when publication panics, so the test observes the failed
+/// transition instead of waiting forever.
+#[cfg(test)]
+struct DeferredCatchUpReceipt<'a>(&'a RustFactCatchUp);
+
+#[cfg(test)]
+impl Drop for DeferredCatchUpReceipt<'_> {
+    fn drop(&mut self) {
+        *self
+            .0
+            .drained
+            .lock()
+            .expect("catch-up drainage receipt poisoned") = true;
+        self.0.drain_signal.notify_all();
     }
 }
 
@@ -136,6 +165,23 @@ impl RustAnalyzer {
             || self.run_rust_fact_catch_up(),
             || self.run_rust_fact_catch_up(),
         );
+        self.report_rust_fact_catch_up_failure();
+    }
+
+    /// [`Self::ensure_rust_facts_caught_up`], but the repair and the summary
+    /// rederivation it causes have committed when this returns, however many
+    /// files are missing: nothing it starts outlives the call. The hosted
+    /// resident server runs it before it installs a snapshot, so no repair
+    /// publishes while a later read runs (#15007).
+    pub(crate) fn ensure_rust_facts_caught_up_to_completion(&self) {
+        self.fact_catch_up.settled.get_or_build(
+            || self.run_rust_fact_catch_up_to_completion(),
+            || self.run_rust_fact_catch_up_to_completion(),
+        );
+        self.report_rust_fact_catch_up_failure();
+    }
+
+    fn report_rust_fact_catch_up_failure(&self) {
         if let RustFactReadiness::Unavailable(error) = &*self
             .fact_catch_up
             .readiness
@@ -193,9 +239,72 @@ impl RustAnalyzer {
         })
     }
 
+    /// [`Self::warm_usage_facts`] to completion; see
+    /// [`Self::ensure_rust_facts_caught_up_to_completion`].
+    pub fn warm_usage_facts_to_completion(&self) {
+        brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
+            let _scope = brokk_bifrost_core::profiling::scope(
+                "RustAnalyzer::warm_usage_facts_to_completion",
+            );
+            self.ensure_rust_facts_caught_up_to_completion();
+        })
+    }
+
     /// Scan for live blobs without fact rows and apply the threshold policy.
     fn run_rust_fact_catch_up(&self) {
         let _scope = brokk_bifrost_core::profiling::scope("RustAnalyzer::rust_fact_catch_up");
+        let Some(stale) = self.rust_fact_catch_up_probe() else {
+            return;
+        };
+        if stale.len() < RUST_FACT_CATCH_UP_INLINE_LIMIT {
+            self.publish_rust_fact_catch_up(&stale);
+            return;
+        }
+        let scheduled_at = std::time::Instant::now();
+        let analyzer = self.clone();
+        spawn_on_dedicated_build_pool(move || {
+            brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
+                // Queue delay and publication duration are separate spans: a
+                // large "queued" value is worker starvation, while a large END
+                // value is a slow catch-up (#15383).
+                let queued = scheduled_at.elapsed();
+                #[cfg(test)]
+                {
+                    let gate = analyzer
+                        .fact_catch_up
+                        .gate
+                        .lock()
+                        .expect("catch-up gate poisoned")
+                        .clone();
+                    if let Some(gate) = gate {
+                        gate.wait();
+                    }
+                }
+                #[cfg(test)]
+                let _receipt = DeferredCatchUpReceipt(&analyzer.fact_catch_up);
+                let _scope = brokk_bifrost_core::profiling::scope_with(|| {
+                    format!("RustAnalyzer::rust_fact_catch_up_deferred (queued {queued:?})")
+                });
+                analyzer.publish_rust_fact_catch_up(&stale);
+            })
+        });
+    }
+
+    fn run_rust_fact_catch_up_to_completion(&self) {
+        let _scope = brokk_bifrost_core::profiling::scope("RustAnalyzer::rust_fact_catch_up");
+        if let Some(stale) = self.rust_fact_catch_up_probe() {
+            self.publish_rust_fact_catch_up(&stale);
+        }
+    }
+
+    fn publish_rust_fact_catch_up(&self, stale: &[ProjectFile]) {
+        self.inner.persist_live_blobs(stale);
+        self.verify_rust_fact_catch_up();
+    }
+
+    /// The live files to repair, or `None` when catch-up is already settled:
+    /// nothing missing (ready) or a failed probe (unavailable).
+    fn rust_fact_catch_up_probe(&self) -> Option<Vec<ProjectFile>> {
         self.set_rust_fact_readiness(RustFactReadiness::Pending);
         let stale = match self.rust_files_without_facts() {
             Ok(stale) => stale,
@@ -209,37 +318,14 @@ impl RustAnalyzer {
                 let error = error.context("rust fact catch-up live-blob probe");
                 self.set_rust_fact_readiness(RustFactReadiness::Unavailable(error.clone()));
                 self.inner.record_store_error(error);
-                return;
+                return None;
             }
         };
         if stale.is_empty() {
             self.set_rust_fact_readiness(RustFactReadiness::Ready);
-            return;
+            return None;
         }
-        if stale.len() < RUST_FACT_CATCH_UP_INLINE_LIMIT {
-            self.inner.persist_live_blobs(&stale);
-            self.verify_rust_fact_catch_up();
-            return;
-        }
-        let analyzer = self.clone();
-        spawn_on_dedicated_build_pool(move || {
-            brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
-                #[cfg(test)]
-                {
-                    let gate = analyzer
-                        .fact_catch_up
-                        .gate
-                        .lock()
-                        .expect("catch-up gate poisoned")
-                        .clone();
-                    if let Some(gate) = gate {
-                        gate.wait();
-                    }
-                }
-                analyzer.inner.persist_live_blobs(&stale);
-                analyzer.verify_rust_fact_catch_up();
-            })
-        });
+        Some(stale)
     }
 
     fn set_rust_fact_readiness(&self, readiness: RustFactReadiness) {
@@ -371,7 +457,31 @@ impl RustAnalyzer {
             .gate
             .lock()
             .expect("catch-up gate poisoned") = Some(std::sync::Arc::clone(&gate));
+        *self
+            .fact_catch_up
+            .drained
+            .lock()
+            .expect("catch-up drainage receipt poisoned") = false;
         gate
+    }
+
+    /// Test hook: block until the deferred catch-up batch returns. There is no
+    /// elapsed-time bound; a batch that is genuinely blocked trips nextest's
+    /// hang detector, while host load only delays the wait (#15383).
+    #[cfg(test)]
+    pub(crate) fn wait_rust_fact_catch_up_drained_for_test(&self) {
+        let mut drained = self
+            .fact_catch_up
+            .drained
+            .lock()
+            .expect("catch-up drainage receipt poisoned");
+        while !*drained {
+            drained = self
+                .fact_catch_up
+                .drain_signal
+                .wait(drained)
+                .expect("catch-up drainage receipt poisoned");
+        }
     }
 }
 
@@ -389,7 +499,6 @@ mod tests {
     use brokk_bifrost_core::analyzer::project::TestProject;
     use brokk_bifrost_core::analyzer::query_token::QueryScope;
     use std::collections::BTreeSet;
-    use std::time::{Duration, Instant};
 
     fn project_with_config(
         files: &[(String, String)],
@@ -507,7 +616,7 @@ mod tests {
             .write("pub struct App;\n")
             .expect("write Rust fixture");
         let released = AtomicBool::new(false);
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let other_gate = std::sync::Arc::clone(&gate);
         let other_build = std::thread::spawn(move || {
             let other = TreeSitterAnalyzer::new_with_config_and_progress(
                 std::sync::Arc::new(TestProject::new(other_root, Language::Rust)),
@@ -517,36 +626,24 @@ mod tests {
                     if event.phase == BuildProgressPhase::Parse
                         && !released.swap(true, Ordering::SeqCst)
                     {
-                        gate.wait();
+                        other_gate.wait();
                     }
                 },
             );
-            done_tx
-                .send(other.get_analyzed_files().len())
-                .expect("test thread waits for the other build");
+            other.get_analyzed_files().len()
         });
 
-        let analyzed = match done_rx.recv_timeout(Duration::from_secs(60)) {
-            Ok(analyzed) => analyzed,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => std::panic::resume_unwind(
-                other_build
-                    .join()
-                    .expect_err("only a panic drops the sender unsent"),
-            ),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                panic!("the other build must finish while the catch-up runs")
-            }
-        };
-        other_build.join().expect("the other build finished");
+        let analyzed = other_build.join().expect("the other build finished");
         assert_eq!(analyzed, 1, "the other build indexed its one file");
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !updated.rust_usage_facts_ready() {
-            assert!(
-                Instant::now() < deadline,
-                "the deferred batch never drained"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        // Join the deferred batch's completion receipt rather than polling a
+        // wall-clock deadline that measured the host under load (#14777,
+        // #15383). A batch that is genuinely prevented from draining now trips
+        // nextest's hang detector instead of failing a loaded test.
+        updated.wait_rust_fact_catch_up_drained_for_test();
+        assert!(
+            updated.rust_usage_facts_ready(),
+            "the deferred batch must verify publication before it drains"
+        );
         assert!(
             updated
                 .rust_files_without_facts()
@@ -678,14 +775,15 @@ mod tests {
         assert!(!updated.rust_usage_facts_warm());
 
         gate.wait();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        while !updated.rust_usage_facts_ready() {
-            assert!(
-                Instant::now() < deadline,
-                "the deferred batch never drained"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        // Join the deferred batch's completion receipt rather than polling a
+        // wall-clock deadline that measured the host under load (#14777,
+        // #15383). A batch that is genuinely prevented from draining now trips
+        // nextest's hang detector instead of failing a loaded test.
+        updated.wait_rust_fact_catch_up_drained_for_test();
+        assert!(
+            updated.rust_usage_facts_ready(),
+            "the deferred batch must verify publication before it drains"
+        );
         assert!(updated.rust_usage_facts_warm());
         assert!(
             updated

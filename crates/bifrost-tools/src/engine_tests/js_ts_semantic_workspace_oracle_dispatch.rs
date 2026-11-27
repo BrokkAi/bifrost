@@ -750,6 +750,7 @@ export function shadowed(raw) {
         assert_eq!(compare_locator_fields(&early, &late), Ordering::Less);
 
         let boundary = |kind| DispatchBoundary {
+            from_import_boundary: false,
             kind,
             external_callee_identity: None,
             exact_external_target: None,
@@ -760,6 +761,7 @@ export function shadowed(raw) {
             provenance: Box::new([]),
         };
         let identity_only = |owner| DispatchBoundary {
+            from_import_boundary: false,
             kind: DispatchBoundaryKind::External(None),
             external_callee_identity: Some(ResolverOwnedExternalCalleeIdentity::new(
                 Language::Go,
@@ -807,34 +809,42 @@ export function shadowed(raw) {
             boundaries.as_slice(),
             [
                 DispatchBoundary {
+                    from_import_boundary: false,
                     kind: DispatchBoundaryKind::External(None),
                     ..
                 },
                 DispatchBoundary {
+                    from_import_boundary: false,
                     kind: DispatchBoundaryKind::External(None),
                     ..
                 },
                 DispatchBoundary {
+                    from_import_boundary: false,
                     kind: DispatchBoundaryKind::External(None),
                     ..
                 },
                 DispatchBoundary {
+                    from_import_boundary: false,
                     kind: DispatchBoundaryKind::External(Some(_)),
                     ..
                 },
                 DispatchBoundary {
+                    from_import_boundary: false,
                     kind: DispatchBoundaryKind::Unmaterialized(_),
                     ..
                 },
                 DispatchBoundary {
+                    from_import_boundary: false,
                     kind: DispatchBoundaryKind::Deferred { .. },
                     ..
                 },
                 DispatchBoundary {
+                    from_import_boundary: false,
                     kind: DispatchBoundaryKind::Unresolved,
                     ..
                 },
                 DispatchBoundary {
+                    from_import_boundary: false,
                     kind: DispatchBoundaryKind::Truncated,
                     ..
                 },
@@ -897,6 +907,7 @@ export function shadowed(raw) {
                 resolved_targets: &[],
                 low_level_boundaries: &[
                     CallDispatchBoundaryKind::External {
+                        from_import_boundary: false,
                         callee_text: None,
                         normalized_static_owner: None,
                         external_callee_identity: None,
@@ -954,6 +965,7 @@ export function shadowed(raw) {
         assert!(matches!(
             partial.boundaries(),
             [DispatchBoundary {
+                from_import_boundary: false,
                 kind: DispatchBoundaryKind::Truncated,
                 ..
             }]
@@ -1001,6 +1013,7 @@ export function shadowed(raw) {
         assert!(matches!(
             partial.boundaries(),
             [DispatchBoundary {
+                from_import_boundary: false,
                 kind: DispatchBoundaryKind::Unmaterialized(_),
                 proof: ProofStatus::Proven,
                 completeness: EvidenceCompleteness::Partial(_),
@@ -1157,6 +1170,7 @@ export function shadowed(raw) {
         let call = semantic_call_handle();
         let mut candidates = Vec::new();
         let mut boundaries = vec![DispatchBoundary {
+            from_import_boundary: false,
             kind: DispatchBoundaryKind::Unresolved,
             external_callee_identity: None,
             exact_external_target: None,
@@ -1221,6 +1235,7 @@ export function shadowed(raw) {
                 resolved_targets: &[],
                 low_level_boundaries: &[
                     CallDispatchBoundaryKind::External {
+                        from_import_boundary: false,
                         callee_text: None,
                         normalized_static_owner: None,
                         external_callee_identity: None,
@@ -1301,6 +1316,7 @@ export function shadowed(raw) {
         assert!(matches!(
             boundaries.as_slice(),
             [DispatchBoundary {
+                from_import_boundary: false,
                 kind: DispatchBoundaryKind::Truncated,
                 ..
             }]
@@ -1387,6 +1403,7 @@ export function shadowed(raw) {
         let mut candidates = Vec::new();
         let mut boundaries = vec![
             DispatchBoundary {
+                from_import_boundary: false,
                 kind: DispatchBoundaryKind::Unresolved,
                 external_callee_identity: None,
                 exact_external_target: None,
@@ -1397,6 +1414,7 @@ export function shadowed(raw) {
                 provenance: Box::new([]),
             },
             DispatchBoundary {
+                from_import_boundary: false,
                 kind: DispatchBoundaryKind::Truncated,
                 external_callee_identity: None,
                 exact_external_target: None,
@@ -1438,6 +1456,7 @@ export function shadowed(raw) {
         let work = retained_boundary_work(
             &call,
             DispatchBoundary {
+                from_import_boundary: false,
                 kind: DispatchBoundaryKind::Unmaterialized(locator),
                 external_callee_identity: None,
                 exact_external_target: None,
@@ -1497,6 +1516,7 @@ export function shadowed(raw) {
         )
         .expect("exact external target");
         let boundary = DispatchBoundary {
+            from_import_boundary: false,
             kind: DispatchBoundaryKind::Unmaterialized(locator),
             external_callee_identity: None,
             exact_external_target: Some(target),
@@ -1559,6 +1579,7 @@ export function shadowed(raw) {
         let work = retained_boundary_work(
             &call,
             DispatchBoundary {
+                from_import_boundary: false,
                 kind: DispatchBoundaryKind::External(Some(locator)),
                 external_callee_identity: None,
                 exact_external_target: None,
@@ -1592,6 +1613,7 @@ export function shadowed(raw) {
         let work = retained_boundary_work(
             &call,
             DispatchBoundary {
+                from_import_boundary: false,
                 kind: DispatchBoundaryKind::External(None),
                 external_callee_identity: Some(ResolverOwnedExternalCalleeIdentity::new(
                     Language::Go,

@@ -271,20 +271,270 @@ pub enum SelectedResolutionStageOutcome {
 
 pub(crate) use generated::SelectedIncludeBindingPair;
 
+enum StageCapability<'selection, 'store> {
+    Generic,
+    MacroFrontier(
+        &'selection super::resolution_selection::MacroFrontierStagingCap<'selection, 'store>,
+    ),
+    DeriveHelper(
+        &'selection super::resolution_selection::DeriveHelperClosureCap<'selection, 'store>,
+    ),
+}
+
 /// A view, never an owner of a lexical or typed fact collection.
 #[doc(hidden)]
 pub struct SelectedResolutionStage<'selection, 'store> {
     selection: &'selection SelectedResolutionMountInventory<'store>,
+    capability: StageCapability<'selection, 'store>,
+}
+
+/// Rolls back every stage producer, admission, context, and orphan stage node
+/// inserted after [`Self::begin`] unless [`Self::commit`] is called.
+///
+/// Macro overlay preparation pauses and resumes the read snapshot while
+/// publishing capsules to `main`, so a SQLite savepoint cannot span the whole
+/// transition. Watermarking the monotonic producer and admission keys ensures
+/// every non-`Ready` exit (`Cancelled`, `Stale`, `Unavailable`, error, or
+/// unwind) leaves the SQLite stage and in-memory `prepared_files` sets in
+/// agreement automatically in `Drop`.
+pub(in crate::analyzer::store) struct StageTransitionGuard<'a, 'store> {
+    selection: &'a SelectedResolutionMountInventory<'store>,
+    producer_watermark: i64,
+    admission_watermark: i64,
+    context_watermark: i64,
+    clear_allocation_counters_on_rollback: bool,
+    committed: bool,
+    terminal_stale: &'a std::cell::OnceCell<SelectedResolutionStale>,
+}
+
+impl<'a, 'store> StageTransitionGuard<'a, 'store> {
+    /// Begin an append-only macro stage transition. On rollback, staged
+    /// allocation counters are preserved so previously assigned coordinates
+    /// cannot be reused with different identities on retry.
+    pub(in crate::analyzer::store) fn begin(
+        selection: &'a SelectedResolutionMountInventory<'store>,
+        terminal_stale: &'a std::cell::OnceCell<SelectedResolutionStale>,
+    ) -> Result<Self> {
+        Self::begin_with_mode(selection, terminal_stale, false)
+    }
+
+    /// Begin a pristine retention-restore transition. On rollback, the
+    /// allocation counters inserted by the rejected restore are cleared as
+    /// well because no authority memo observed those restored rows.
+    pub(in crate::analyzer::store) fn begin_restore(
+        selection: &'a SelectedResolutionMountInventory<'store>,
+        terminal_stale: &'a std::cell::OnceCell<SelectedResolutionStale>,
+    ) -> Result<Self> {
+        Self::begin_with_mode(selection, terminal_stale, true)
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn begin_with_mode(
+        selection: &'a SelectedResolutionMountInventory<'store>,
+        terminal_stale: &'a std::cell::OnceCell<SelectedResolutionStale>,
+        clear_allocation_counters_on_rollback: bool,
+    ) -> Result<Self> {
+        let connection = selection.connection();
+        let producer_watermark: i64 = connection
+            .prepare_cached(
+                "SELECT COALESCE(MAX(producer_id), 0) FROM temp.selected_resolution_stage_producers",
+            )?
+            .query_row([], |row| row.get(0))?;
+        let admission_watermark: i64 = connection
+            .prepare_cached(
+                "SELECT COALESCE(MAX(admission_id), 0) FROM temp.selected_resolution_admissions",
+            )?
+            .query_row([], |row| row.get(0))?;
+        let context_watermark: i64 = connection
+            .prepare_cached(
+                "SELECT COALESCE(MAX(context_id), 0) FROM temp.selected_resolution_contexts",
+            )?
+            .query_row([], |row| row.get(0))?;
+        Ok(Self {
+            selection,
+            producer_watermark,
+            admission_watermark,
+            context_watermark,
+            clear_allocation_counters_on_rollback,
+            committed: false,
+            terminal_stale,
+        })
+    }
+
+    pub(in crate::analyzer::store) fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for StageTransitionGuard<'_, '_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let stage = SelectedResolutionStage::new(self.selection);
+        if let Err(error) = stage.rollback_since(
+            self.producer_watermark,
+            self.admission_watermark,
+            self.context_watermark,
+            self.clear_allocation_counters_on_rollback,
+        ) {
+            self.selection.mark_rolled_back();
+            let _ = self
+                .terminal_stale
+                .set(SelectedResolutionStale::MountInventoryChanged);
+            eprintln!("analyzer store could not roll back a macro stage transition: {error}");
+        } else if self.selection.stage_transaction_lost() {
+            // An interrupted TEMP write inside an enclosing crate-stage read
+            // transaction can roll back the whole SQLite stage transaction
+            // (dropping earlier committed producers) even when compensating
+            // deletes still succeed. Isolated TEMP savepoint cancellations
+            // outside a stage transaction leave earlier admissions intact, so
+            // retries remain available unless an enclosing stage transaction
+            // was actually lost.
+            let _ = self
+                .terminal_stale
+                .set(SelectedResolutionStale::MountInventoryChanged);
+        }
+    }
 }
 
 impl<'selection, 'store> SelectedResolutionStage<'selection, 'store> {
     #[doc(hidden)]
     pub fn new(selection: &'selection SelectedResolutionMountInventory<'store>) -> Self {
-        Self { selection }
+        Self {
+            selection,
+            capability: StageCapability::Generic,
+        }
+    }
+
+    pub(super) fn for_macro_frontier(
+        cap: &'selection super::resolution_selection::MacroFrontierStagingCap<'selection, 'store>,
+    ) -> Self {
+        Self {
+            selection: cap.inventory(),
+            capability: StageCapability::MacroFrontier(cap),
+        }
+    }
+
+    pub(super) fn for_derive_helper(
+        cap: &'selection super::resolution_selection::DeriveHelperClosureCap<'selection, 'store>,
+    ) -> Self {
+        Self {
+            selection: cap.inventory(),
+            capability: StageCapability::DeriveHelper(cap),
+        }
+    }
+
+    fn with_temp_transaction<T>(
+        &self,
+        write: impl FnOnce(&rusqlite::Connection) -> Result<SelectedResolutionTempTransaction<T>>,
+    ) -> Result<T> {
+        match self.capability {
+            StageCapability::Generic => self.selection.with_owned_temp_transaction(write),
+            StageCapability::MacroFrontier(cap) => self
+                .selection
+                .with_macro_frontier_temp_transaction(cap, write),
+            StageCapability::DeriveHelper(cap) => self
+                .selection
+                .with_derive_helper_temp_transaction(cap, write),
+        }
+    }
+
+    fn note_content_commit(&self) {
+        match self.capability {
+            StageCapability::Generic => self.selection.note_stage_content_commit(),
+            StageCapability::MacroFrontier(cap) => {
+                self.selection
+                    .note_stage_content_commit_for_macro_frontier(cap);
+            }
+            StageCapability::DeriveHelper(cap) => {
+                self.selection
+                    .note_stage_content_commit_for_derive_helper(cap);
+            }
+        }
+    }
+
+    fn rollback_since(
+        &self,
+        producer_watermark: i64,
+        admission_watermark: i64,
+        context_watermark: i64,
+        clear_allocation_counters: bool,
+    ) -> Result<()> {
+        self.selection.note_stage_retraction();
+        let changed = self.selection.with_owned_temp_transaction(|connection| {
+            let before = connection.total_changes();
+            let affected_nodes: Vec<i64> = connection
+                .prepare_cached(
+                    "SELECT DISTINCT node FROM temp.selected_resolution_stage_node_owners \
+                     WHERE producer_id > ?1",
+                )?
+                .query_map([producer_watermark], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            connection
+                .prepare_cached(
+                    "DELETE FROM temp.selected_resolution_stage_producers WHERE producer_id > ?1",
+                )?
+                .execute([producer_watermark])?;
+            connection
+                .prepare_cached(
+                    "DELETE FROM temp.selected_resolution_admissions WHERE admission_id > ?1",
+                )?
+                .execute([admission_watermark])?;
+            if !affected_nodes.is_empty() {
+                let mut delete_nodes = connection.prepare_cached(
+                    "DELETE FROM temp.selected_resolution_stage_nodes \
+                     WHERE node IN (SELECT value FROM json_each(?1)) \
+                       AND NOT EXISTS ( \
+                         SELECT 1 FROM temp.selected_resolution_stage_node_owners owner \
+                         WHERE owner.node = selected_resolution_stage_nodes.node \
+                       )",
+                )?;
+                for chunk in affected_nodes.chunks(4096) {
+                    let nodes_json =
+                        serde_json::to_string(chunk).expect("stage rollback node list");
+                    delete_nodes.execute([nodes_json])?;
+                }
+            }
+            connection
+                .prepare_cached(
+                    "DELETE FROM temp.selected_resolution_contexts WHERE context_id > ?1",
+                )?
+                .execute([context_watermark])?;
+            if clear_allocation_counters && producer_watermark == 0 && admission_watermark == 0 {
+                // Rejected pristine retention restore: no authority memo has
+                // observed the restored coordinates, so clearing the counters
+                // restores the exact pristine stage state.
+                connection
+                    .prepare_cached(
+                        "DELETE FROM temp.selected_resolution_stage_allocation_counters",
+                    )?
+                    .execute([])?;
+            }
+            let deleted = connection
+                .total_changes()
+                .checked_sub(before)
+                .expect("a stage rollback cannot lower SQLite total changes");
+            Ok(SelectedResolutionTempTransaction::Commit(deleted != 0))
+        })?;
+        if changed {
+            self.selection.note_stage_content_commit();
+            self.selection
+                .derive_helper_decisions()
+                .borrow_mut()
+                .clear();
+        }
+        self.selection
+            .retain_published_context_tokens_at_most(context_watermark);
+        Ok(())
     }
 
     #[doc(hidden)]
     pub fn clear_facts(&self) -> Result<()> {
+        self.selection.note_stage_retraction();
         let changed = self.selection.with_owned_temp_transaction(|connection| {
             let before = connection.total_changes();
             let producers =
@@ -354,7 +604,7 @@ impl<'selection, 'store> SelectedResolutionStage<'selection, 'store> {
         drop(membership);
         self.selection.mark_stage_used();
         let mut content_changed = false;
-        let outcome = self.selection.with_owned_temp_transaction(|connection| {
+        let outcome = self.with_temp_transaction(|connection| {
             let projected = super::resolution::with_resolution_read_progress_handler(
                 connection, cancellation, |connection| {
             let Some(admission) = insert_admission(connection, &witness)? else {
@@ -439,7 +689,7 @@ impl<'selection, 'store> SelectedResolutionStage<'selection, 'store> {
             }
         })?;
         if content_changed && matches!(outcome, SelectedResolutionStageOutcome::Ready) {
-            self.selection.note_stage_content_commit();
+            self.note_content_commit();
         }
         Ok(outcome)
     }
@@ -764,8 +1014,10 @@ mod admission_count_tests {
              CREATE TABLE resolution_capsule_inputs(blob_id INTEGER PRIMARY KEY,host_content_oid TEXT,invocation INTEGER,definition_content_oid TEXT,selected_declaration INTEGER,matched_arm_index INTEGER,producer_epoch TEXT,derivation_digest BLOB,checkpoint_digest BLOB,host_module_scope INTEGER);
              INSERT INTO analysis_epochs VALUES('rust',1);
              INSERT INTO resolution_producer_epochs VALUES('rust','e');
-             INSERT INTO workspace_revisions VALUES('w','rust',1,1);
-             {}", admission_schema_sql()
+             INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES('w','rust',1,1);
+             CREATE TEMP TABLE old_counts(admission_id INTEGER,family INTEGER,family_name TEXT,count INTEGER);
+             {}",
+            admission_schema_sql()
         )).unwrap();
         // Distinct ordinals detect reorder/duplicate mistakes, including zero
         // and the largest SQLite integer without a floating-point conversion.

@@ -1,0 +1,54 @@
+{
+ "schema_version": 2,
+ "pack_id": "fixture.rust-std-root",
+ "version": "0.1.0",
+ "producer": {
+  "name": "bifrost-reviewed-rust-codeql-parity-models",
+  "version": "0.1.0"
+ },
+ "language": "rust",
+ "ecosystem": "cargo",
+ "compatibility": {
+  "bifrost": ">=0.12.0, <1.0.0",
+  "toolchains": []
+ },
+ "provenance": {
+  "source": "Rust standard-library filesystem and path APIs used by CodeQL rust/path-injection; path arguments are policy sinks and path normalization/identity is summary behavior.",
+  "revision": "rust-std-1.100; CodeQL ae741615f3e178ce61289a651790dc67fcc18e19"
+ },
+ "license": "Apache-2.0",
+ "completeness": "complete",
+ "safety": {
+  "generated_code_only": false,
+  "review_required": false
+ },
+ "shards": [
+  {
+   "id": "declarations.bifrost.rust-std-fs",
+   "activation": [
+    {
+     "targets": [],
+     "configurations": []
+    }
+   ],
+   "payload": {
+    "kind": "declaration_facts",
+    "types": [
+     {
+      "id": "type.rust-codeql.std",
+      "name": "std",
+      "type_kind": "module",
+      "visibility": "public",
+      "locator": {
+       "kind": "artifact",
+       "path": "library/std/src/lib.rs",
+       "symbol": "std"
+      }
+     }
+    ],
+    "members": [],
+    "relations": []
+   }
+  }
+ ]
+}

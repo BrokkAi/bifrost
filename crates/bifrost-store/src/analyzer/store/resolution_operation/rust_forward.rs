@@ -7,6 +7,20 @@ use crate::analyzer::resolution::{FactResolutionOperation, ResolutionCompletionA
 /// operation performs the final authority check before publishing them.
 #[doc(hidden)]
 pub trait SelectedRustForwardQueries {
+    /// Project each raw producer reason before public identities collapse.
+    fn diagnostic_read_causes(
+        &mut self,
+        reasons: &[native_units::SelectedCallReason],
+        sources: &dyn native_units::SelectedCallDiagnosticSources,
+    ) -> Result<
+        Option<
+            Vec<(
+                SemanticId,
+                brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete,
+            )>,
+        >,
+    >;
+
     /// Canonical declarations and intrinsic names, in input order. None stops
     /// publication; a missing per-item projection remains explicit evidence.
     fn diagnostic_definitions(
@@ -67,6 +81,26 @@ impl RustForwardQueryState {
 }
 
 impl SelectedRustForwardQueries for RustForwardQueries<'_, '_, '_, '_> {
+    fn diagnostic_read_causes(
+        &mut self,
+        reasons: &[native_units::SelectedCallReason],
+        sources: &dyn native_units::SelectedCallDiagnosticSources,
+    ) -> Result<
+        Option<
+            Vec<(
+                SemanticId,
+                brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete,
+            )>,
+        >,
+    > {
+        native_units::call_target_read_causes(
+            &self.selected.ready,
+            reasons,
+            sources,
+            self.cancellation,
+        )
+    }
+
     fn diagnostic_definitions(
         &mut self,
         definitions: &[SemanticId],
@@ -165,12 +199,13 @@ impl SelectedRustForwardQueries for RustForwardQueries<'_, '_, '_, '_> {
             sites: definition_sites,
             lexical: lexical_definitions,
             names: definition_names,
-        } = match project_rust_source_definitions(
+        } = match project_rust_source_definitions_in_context(
             &self.selected.ready,
             self.selected.mount_table(),
             &targets,
             self.cancellation,
             self.session,
+            RustDeclarationProjectionContext::Reference(resolution.binding()),
         )? {
             SelectedRustSourceDefinitionProjection::Complete(rows) => {
                 let missing_reason =
@@ -204,23 +239,32 @@ impl SelectedRustForwardQueries for RustForwardQueries<'_, '_, '_, '_> {
         if self.cancellation.is_cancelled() || !self.session.observe_cancellation() {
             return Ok(self.cancelled());
         }
+        let call_target_reasons = native_units::capture_call_target_reasons(
+            &self.selected.ready,
+            self.facts,
+            &resolution.call_target_completion(),
+        );
         Ok(SelectedResolutionOperationOutcome::Native(
             SelectedResolutionLocated::Found(SelectedRustReferenceAnswer {
                 snapshot_stops: super::snapshot_stop_semantics(
                     &self.selected.ready,
                     resolution.binding().completion(),
                 ),
+                // A reverse-side forward query never reaches a definition lookup's
+                // evidence, so it reads no gap origins.
+                gap_origins: Vec::new(),
+                call_target_reasons,
                 macro_expansion_gaps: Vec::new(),
                 definition_sites,
                 generated_surface_gaps: Vec::new(),
                 retained_gap_frontiers: Vec::new(),
                 enumeration: None,
                 inventory_details: Vec::new(),
-                named_reasons: super::named_reason_details(
-                    &self.selected.ready,
-                    resolution.binding().completion(),
-                )?,
+                // Call scans render captured producer reasons once at the
+                // admitted-source boundary; standalone decoration may do I/O.
+                named_reasons: Default::default(),
                 boundary_import_names: Vec::new(),
+                boundary_import_witnesses: Vec::new(),
                 resolution,
                 definitions,
                 lexical_definitions,
@@ -265,6 +309,9 @@ impl SelectedResolutionOperation<'_, '_> {
         session: &ResolutionSession,
         run: impl FnOnce(&mut dyn SelectedRustForwardQueries) -> Result<T>,
     ) -> Result<SelectedResolutionOperationOutcome<T>> {
+        if let Some(reason) = self.ready.terminal_stale() {
+            return Ok(SelectedResolutionOperationOutcome::Stale(reason));
+        }
         let operation_cancellation = session.cancellation().unwrap_or(cancellation);
         if operation_cancellation.is_cancelled() || !session.observe_cancellation() {
             return Ok(SelectedResolutionOperationOutcome::Cancelled(

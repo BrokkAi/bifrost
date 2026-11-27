@@ -449,4 +449,73 @@ mod memo_tests {
             "another request cannot reuse a pinned fill"
         );
     }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14711: a JVM selection gap the request pinned counted as a transient failure, so no fill that read it was kept even within that request"
+    )]
+    fn a_fill_with_a_reason_its_request_pinned_serves_that_request_only() {
+        use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_analysis::analyzer::common::capture_query_cache_build;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{
+            QueryReadIncomplete, current_outer_request, record_current_query_incomplete,
+        };
+        let project = crate::inline_project::InlineTestProject::with_language(
+            brokk_bifrost_core::analyzer::model::Language::Java,
+        )
+        .file("Example.java", "class Example {}\n")
+        .build();
+        let analyzer = crate::analyzer::java::JavaAnalyzer::new(project.project_arc());
+        let memo = derived_memo(64 * 1024);
+        let builds = std::cell::Cell::new(0);
+        let unavailable =
+            |text: &'static str| QueryReadIncomplete::SemanticEvidenceUnavailable(text.into());
+        let read = |key: &'static str, text: &'static str| {
+            capture_query_cache_build(&analyzer, || {
+                *derived_read(&memo, &analyzer, &key, || {
+                    builds.set(builds.get() + 1);
+                    record_current_query_incomplete(unavailable(text));
+                    (Arc::new(17), 4)
+                })
+            })
+        };
+        {
+            let _request = AnalyzerQueryScope::new(&analyzer);
+            current_outer_request()
+                .unwrap()
+                .pin_read_incompleteness(unavailable("listing omitted"));
+            for _ in 0..3 {
+                let (value, receipt) = read("pinned", "listing omitted");
+                assert_eq!(value, 17);
+                assert!(
+                    receipt.request_memo_admissible(),
+                    "the request keeps what read its own pinned input: {receipt:?}"
+                );
+                assert!(
+                    receipt.has_execution_dependences(),
+                    "no later request may reuse the answer: {receipt:?}"
+                );
+                assert_eq!(
+                    receipt.stable_reasons(),
+                    [unavailable("listing omitted")],
+                    "every read, a hit included, reports the pinned reason"
+                );
+            }
+            assert_eq!(builds.get(), 1, "the request replays its own pinned fill");
+            let (_, receipt) = read("transient", "provider busy");
+            assert!(
+                !receipt.request_memo_admissible(),
+                "a reason nobody pinned stays a transient failure: {receipt:?}"
+            );
+            read("transient", "provider busy");
+            assert_eq!(builds.get(), 3, "a transient failure is never kept");
+        }
+        let _next = AnalyzerQueryScope::new(&analyzer);
+        let (_, receipt) = read("pinned", "listing omitted");
+        assert_eq!(builds.get(), 4, "another request rebuilds the fill");
+        assert!(
+            !receipt.request_memo_admissible(),
+            "another request did not pin the input: {receipt:?}"
+        );
+    }
 }

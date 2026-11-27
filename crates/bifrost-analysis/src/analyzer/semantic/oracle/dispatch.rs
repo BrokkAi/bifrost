@@ -257,8 +257,8 @@ fn family_receipt_bytes(receipt: &FamilyInputReceipt) -> usize {
     // Both the entry and its key slice have an Arc allocation header.
     (4 * std::mem::size_of::<usize>() + FAMILY_INPUT_RECEIPT_INLINE_BYTES).saturating_add(
         receipt.retained_read_bytes(|key| {
-            let mut heap = crate::analyzer::store::cache_budget::RetainedHeap::default();
-            crate::analyzer::store::cache_budget::retained_read_key(&mut heap, key);
+            let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::default();
+            brokk_bifrost_store_api::cache_budget::retained_read_key(&mut heap, key);
             heap.total()
         }),
     )
@@ -712,6 +712,7 @@ impl DispatchBoundaryPartialCause {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DispatchBoundary {
     pub kind: DispatchBoundaryKind,
+    pub from_import_boundary: bool,
     /// Resolver-owned owner/member identity for an external callee. This is
     /// intentionally independent of [`ExactExternalCallProof`]: it can name
     /// an external demand even when call-shape evidence is insufficient to
@@ -747,6 +748,7 @@ impl DispatchBoundary {
     ) -> bool {
         let Self {
             kind: l_kind,
+            from_import_boundary: l_from_import_boundary,
             external_callee_identity: l_external_callee_identity,
             exact_external_target: l_exact_external_target,
             unmaterialized_external_target: l_unmaterialized_external_target,
@@ -757,6 +759,7 @@ impl DispatchBoundary {
         } = self;
         let Self {
             kind: r_kind,
+            from_import_boundary: r_from_import_boundary,
             external_callee_identity: r_external_callee_identity,
             exact_external_target: r_exact_external_target,
             unmaterialized_external_target: r_unmaterialized_external_target,
@@ -767,6 +770,7 @@ impl DispatchBoundary {
         } = other;
 
         l_kind == r_kind
+            && l_from_import_boundary == r_from_import_boundary
             && l_external_callee_identity == r_external_callee_identity
             && l_exact_external_target == r_exact_external_target
             && l_unmaterialized_external_target == r_unmaterialized_external_target

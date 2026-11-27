@@ -260,6 +260,8 @@ pub(super) fn execute(
     let mut incomplete_reasons = Vec::new();
     let mut rows = Vec::new();
     let mut indexes = HashMap::default();
+    let mut reservation = MemoryReservation::new(state.memory_budget.clone());
+    let mut index_reservation = MemoryReservation::new(state.memory_budget.clone());
 
     for configuration_row in &configuration.rows {
         let PipelineValue::ConfigurationFact(configuration_fact) = &configuration_row.value else {
@@ -313,7 +315,7 @@ pub(super) fn execute(
                         .chain(&code_row.traces)
                         .cloned()
                         .collect();
-                    insert_pipeline_row(
+                    if let Err(exceeded) = insert_pipeline_row_budgeted(
                         &mut rows,
                         &mut indexes,
                         PipelineValue::CrossDomain(Box::new(CrossDomainValue::ConfigurationCode {
@@ -324,7 +326,15 @@ pub(super) fn execute(
                         })),
                         traces,
                         configuration_row.provenance_truncated || code_row.provenance_truncated,
-                    );
+                        &mut reservation,
+                        &mut index_reservation,
+                        &mut state.seed_cache,
+                    ) {
+                        push_memory_budget_diagnostic(diagnostics, exceeded, "configuration_join");
+                        state.mark_execution_dependent();
+                        truncated = true;
+                        break;
+                    }
                 }
                 JoinDecision::NoMatch => {}
                 JoinDecision::Incomplete(reason) => {
@@ -344,7 +354,7 @@ pub(super) fn execute(
             }
             state.budget.pipeline_rows = state.budget.pipeline_rows.saturating_add(1);
             let key = config_key(relation.match_kind, configuration_fact);
-            insert_pipeline_row(
+            if let Err(exceeded) = insert_pipeline_row_budgeted(
                 &mut rows,
                 &mut indexes,
                 PipelineValue::CrossDomain(Box::new(CrossDomainValue::ConfigurationCodeAbsent {
@@ -353,7 +363,15 @@ pub(super) fn execute(
                 })),
                 configuration_row.traces.clone(),
                 configuration_row.provenance_truncated,
-            );
+                &mut reservation,
+                &mut index_reservation,
+                &mut state.seed_cache,
+            ) {
+                push_memory_budget_diagnostic(diagnostics, exceeded, "configuration_join");
+                state.mark_execution_dependent();
+                truncated = true;
+                break;
+            }
         }
         if truncated {
             break;
@@ -382,5 +400,7 @@ pub(super) fn execute(
         ), (relation.absence && (code.is_truncated() || configuration.is_truncated())).then_some(DerivationExecutionCause::Budget)));
     }
 
-    PlanExecution::new(rows, truncated)
+    drop(indexes);
+    drop(index_reservation);
+    PlanExecution::new(rows, truncated, reservation)
 }

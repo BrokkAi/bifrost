@@ -48,6 +48,18 @@ pub fn prepare_root(root: &Path) -> Result<PathBuf, CatalogError> {
     Ok(root)
 }
 
+/// Prepare only the transient directory needed by manifest-object migration.
+pub(super) fn prepare_migration_staging(root: &Path) -> Result<(), CatalogError> {
+    let staging = root.join("staging");
+    reject_symlink(&staging, "catalog staging directory")?;
+    if !staging.exists() {
+        fs::create_dir_all(&staging)
+            .map_err(|error| CatalogError::io("create catalog migration staging", error))?;
+        sync_directory(root)?;
+    }
+    Ok(())
+}
+
 #[doc(hidden)]
 pub fn open_read_only_root(root: &Path) -> Result<PathBuf, CatalogError> {
     reject_symlink(root, "catalog root")?;
@@ -84,6 +96,11 @@ pub fn open_generated_production_lock(root: &Path, digest: &str) -> Result<File,
 pub fn acquire_initialization_lock(root: &Path) -> Result<File, CatalogError> {
     let lock_root = root.join("locks");
     reject_symlink(&lock_root, "catalog lock directory")?;
+    if !lock_root.exists() {
+        fs::create_dir_all(&lock_root)
+            .map_err(|error| CatalogError::io("create catalog lock directory", error))?;
+        sync_directory(root)?;
+    }
     let lock_path = lock_root.join("catalog-initialization.lock");
     reject_symlink(&lock_path, "catalog initialization lock")?;
     let file = OpenOptions::new()
@@ -182,15 +199,32 @@ pub fn read(
     stored_size: u64,
 ) -> Result<Vec<u8>, CatalogError> {
     let path = validate_object_path(root, relative, digest)?;
-    verify(&path, digest, stored_size)?;
-    let mut bytes = Vec::with_capacity(
-        usize::try_from(stored_size)
-            .map_err(|_| CatalogError::Integrity("stored size exceeds usize".to_owned()))?,
-    );
-    File::open(&path)
-        .and_then(|mut file| file.read_to_end(&mut bytes))
-        .map_err(|error| CatalogError::io("read catalog object", error))?;
-    Ok(bytes)
+    verified_bytes(&path, digest, stored_size)
+}
+
+/// Verify immutable repair input and retain its full change-time identity.
+#[doc(hidden)]
+pub fn read_for_repair(
+    root: &Path,
+    relative: &str,
+    digest: &str,
+    stored_size: u64,
+) -> Result<(Vec<u8>, brokk_bifrost_core::content_digest::FileIdentity), CatalogError> {
+    let path = validate_object_path(root, relative, digest)?;
+    let before = brokk_bifrost_core::content_digest::artifact_change_identity(&path)
+        .map_err(|error| CatalogError::io("observe repair object identity", error))?
+        .ok_or_else(|| {
+            CatalogError::Integrity("repair object change identity is unavailable".into())
+        })?;
+    let bytes = verified_bytes(&path, digest, stored_size)?;
+    let after = brokk_bifrost_core::content_digest::artifact_change_identity(&path)
+        .map_err(|error| CatalogError::io("recheck repair object identity", error))?;
+    if after.as_ref() != Some(&before) {
+        return Err(CatalogError::Integrity(
+            "repair object changed during verified read".into(),
+        ));
+    }
+    Ok((bytes, before))
 }
 
 #[doc(hidden)]
@@ -347,20 +381,92 @@ pub(in crate::analyzer::semantic_model::catalog) fn cleanup_stale_staging(
 }
 
 fn verify(path: &Path, digest: &str, stored_size: u64) -> Result<(), CatalogError> {
-    let metadata =
-        fs::metadata(path).map_err(|error| CatalogError::io("stat catalog object", error))?;
-    if !metadata.is_file() || metadata.len() != stored_size {
-        return Err(CatalogError::Integrity(format!(
-            "catalog object size mismatch for {digest}"
-        )));
+    verified_bytes(path, digest, stored_size).map(|_| ())
+}
+
+/// Check a previously implicated object without reading or allocating its bytes.
+#[doc(hidden)]
+pub fn check_object_size(
+    root: &Path,
+    relative: &str,
+    digest: &str,
+    stored_size: u64,
+) -> Result<(), CatalogError> {
+    let path = validate_object_path(root, relative, digest)?;
+    open_bounded_object(&path, stored_size).map(|_| ())
+}
+
+fn open_bounded_object(path: &Path, stored_size: u64) -> Result<File, CatalogError> {
+    // Confirm a nonregular object as metadata inconsistency. It has no content
+    // verdict authority, but snapshot and reinstall callers can replace it.
+    if !fs::metadata(path)
+        .map_err(|error| CatalogError::io("stat catalog object", error))?
+        .is_file()
+    {
+        return Err(CatalogError::Integrity(
+            "catalog object is not a regular file".into(),
+        ));
     }
-    let bytes = fs::read(path).map_err(|error| CatalogError::io("verify catalog object", error))?;
+    let file = brokk_bifrost_core::content_digest::open_regular_file(path)
+        .map_err(|error| CatalogError::io("open catalog object", error))?;
+    let size = file
+        .metadata()
+        .map_err(|error| CatalogError::io("stat catalog object", error))?
+        .len();
+    if size > stored_size {
+        return Err(CatalogError::StoredObjectSizeMismatch {
+            expected: stored_size,
+            observed_at_least: size,
+        });
+    }
+    Ok(file)
+}
+
+fn verified_bytes(path: &Path, digest: &str, stored_size: u64) -> Result<Vec<u8>, CatalogError> {
+    use crate::analyzer::semantic_model::artifact::ArtifactError;
+    let mut file = open_bounded_object(path, stored_size)?;
+    let oversized = |observed_at_least| CatalogError::StoredObjectSizeMismatch {
+        expected: stored_size,
+        observed_at_least,
+    };
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 64 * 1024];
+    loop {
+        debug_assert!(bytes.len() as u64 <= stored_size);
+        let remaining = stored_size - bytes.len() as u64;
+        // Probe one byte at the bound to detect growth after metadata inspection,
+        // but never append excess bytes or mistake an empty read buffer for EOF.
+        let wanted = remaining.min(chunk.len() as u64).max(1) as usize;
+        let read = file
+            .read(&mut chunk[..wanted])
+            .map_err(|error| CatalogError::io("read catalog object", error))?;
+        if read == 0 {
+            break;
+        }
+        if read as u64 > remaining {
+            // We did not read the complete content, so excess data confers no
+            // durable corruption authority. Keep this a retryable limit failure.
+            return Err(oversized(bytes.len() as u64 + read as u64));
+        }
+        bytes
+            .try_reserve(read)
+            .map_err(|error| CatalogError::artifact(ArtifactError::Allocation(error)))?;
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    // Hash the complete buffer returned to the decoder, never an earlier read
+    // of a path that could change between verification and decoding (#14415).
     if crate::analyzer::semantic_model::csmi::sha256_hex(&bytes) != digest {
-        return Err(CatalogError::Integrity(format!(
-            "catalog object digest mismatch for {digest}"
+        return Err(CatalogError::artifact(ArtifactError::DigestMismatch(
+            "stored object",
         )));
     }
-    Ok(())
+    if bytes.len() as u64 != stored_size {
+        // Correct digest with inconsistent metadata is not a content verdict.
+        return Err(CatalogError::Integrity(format!(
+            "catalog object size metadata mismatch for {digest}"
+        )));
+    }
+    Ok(bytes)
 }
 
 #[cfg(unix)]

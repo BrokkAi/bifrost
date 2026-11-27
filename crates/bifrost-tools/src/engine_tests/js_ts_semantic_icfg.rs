@@ -1281,6 +1281,7 @@ mod js_ts_extraction_tests {
         mismatched_boundary.boundaries = vec![CallBoundary {
             origin: other_call,
             dispatch: DispatchBoundary {
+                from_import_boundary: false,
                 kind: DispatchBoundaryKind::Unresolved,
                 external_callee_identity: None,
                 exact_external_target: None,

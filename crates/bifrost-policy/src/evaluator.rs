@@ -6,15 +6,23 @@
 //! have been validated.
 
 mod assertion;
+pub(super) use assertion::prepared_relational_policy_bindings;
+pub(crate) use assertion::{RelationalResidentMode, relational_policy_resident_mode};
+mod bounded_reachability;
 mod cvss_evidence;
 mod typestate_compilation;
 
 pub(crate) use assertion::SubjectQueryBatch;
 use assertion::evaluate_assertion_policy;
+use bounded_reachability::classify_bounded_forward_reachability;
+pub(crate) use bounded_reachability::{
+    BoundedForwardReachabilityPlan, BoundedReachabilityEvalOutcome,
+    worst_case_bounded_fallback_scope,
+};
 use cvss_evidence::*;
 pub(crate) use typestate_compilation::TypestateCompilationFailure;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
 use chrono::{DateTime, SecondsFormat};
@@ -29,7 +37,10 @@ use brokk_bifrost_analysis::analyzer::common::language_for_file;
 use brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath;
 use brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot;
 use brokk_bifrost_analysis::analyzer::usages::{UsageHitSurface, UsageProof};
-use brokk_bifrost_analysis::analyzer::{CodeUnit, IAnalyzer, ProjectFile, WorkspaceAnalyzer};
+use brokk_bifrost_analysis::analyzer::{
+    CodeUnit, IAnalyzer, Language, ProjectFile, WorkspaceAnalyzer,
+};
+use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
 use brokk_bifrost_flow::flow_state::{
     FileFlowState, FlowRelation, FlowStateAxis, FlowStateDerivation, FlowSubject, StateEventClass,
     StateEventRow, flow_state_for_file_with_snapshot,
@@ -48,18 +59,18 @@ use brokk_bifrost_rql::structural::reference_edges::{
 use brokk_bifrost_rql::structural::rewrite_path::RewriteOutcome;
 use brokk_bifrost_rql::structural::rewrite_paths::{FileRewritePaths, RewritePathIncompleteReason};
 use brokk_bifrost_rql::structural::search::{
-    CodeQueryBinding, CodeQueryCandidateRef, CodeQueryGenerationSite, CodeQueryLexicalScope,
-    CodeQueryOccurrence, CodeQueryResolutionCandidate,
+    CodeQueryAmbiguitySite, CodeQueryExecutionScope, CodeQueryRowFamilySession,
+    CodeQueryStableOwnerCandidate, CodeQueryStableOwnerDerivation, DepthBoundStatus,
+    DetailedCodeQueryDomain, DetailedCodeQueryExportLocalDefinition, DetailedCodeQueryKey,
+    UnitExecutionResult, UnitRowEvidence, UnitRowIdentities, UnitRowIdentityCandidate, UnitRowItem,
+    UnitRowItemProvenance, UnitRowItemRef, UnitRowItemRefValue, UnitRowItemTerminal,
+    UnitRowProvenance, UnitRowProvenanceRef, execute_code_query_detailed_eager_index_in_scope,
+    execute_code_query_detailed_eager_index_with_row_family_session_in_scope,
+    execute_code_query_unit, execute_code_query_unit_only_in_scope,
 };
 use brokk_bifrost_rql::structural::search::{
-    CodeQueryExecutionScope, CodeQueryRowFamilySession, CodeQueryStableOwnerCandidate,
-    CodeQueryStableOwnerDerivation, DepthBoundStatus, DetailedCodeQueryDomain,
-    DetailedCodeQueryExportLocalDefinition, DetailedCodeQueryKey, UnitRowEvidence,
-    UnitRowIdentities, UnitRowIdentityCandidate, UnitRowItem, UnitRowItemProvenance,
-    UnitRowItemRef, UnitRowItemRefValue, UnitRowItemTerminal, UnitRowProvenance,
-    UnitRowProvenanceRef, execute_code_query_detailed_eager_index_in_scope,
-    execute_code_query_detailed_eager_index_with_row_family_session_in_scope,
-    execute_code_query_semantic_unit_in_scope, execute_code_query_unit,
+    CodeQueryBinding, CodeQueryCandidateRef, CodeQueryGenerationSite, CodeQueryLexicalScope,
+    CodeQueryOccurrence, CodeQueryResolutionCandidate,
 };
 use brokk_bifrost_rql::structural::{BoundaryStatus, PrecedenceTier};
 use brokk_bifrost_rql::structural::{
@@ -146,6 +157,39 @@ const DECLARATION_SELECTION_DOMAIN: &[u8] = b"bifrost-policy-declaration-selecti
 const CVSS_OVERLAY_HASH_DOMAIN: &[u8] = b"bifrost-policy-cvss-overlay/v1";
 const MAX_OVERLAY_ASSUMPTIONS: usize = 64;
 
+// Keep the evaluation's budget available to policy components that create
+// scopes. Cross-thread work receives the Arc explicitly.
+thread_local! {
+    static POLICY_MEMORY_BUDGET: std::cell::RefCell<Option<Arc<ExecutionMemoryBudget>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct PolicyMemoryScope {
+    prior: Option<Arc<ExecutionMemoryBudget>>,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl PolicyMemoryScope {
+    pub(crate) fn install(budget: Arc<ExecutionMemoryBudget>) -> Self {
+        Self {
+            prior: POLICY_MEMORY_BUDGET.replace(Some(budget)),
+            _thread: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for PolicyMemoryScope {
+    fn drop(&mut self) {
+        POLICY_MEMORY_BUDGET.replace(self.prior.take());
+    }
+}
+
+pub(crate) fn policy_memory_budget(max_pipeline_bytes: usize) -> Arc<ExecutionMemoryBudget> {
+    POLICY_MEMORY_BUDGET
+        .with(|budget| budget.borrow().clone())
+        .unwrap_or_else(|| ExecutionMemoryBudget::new(max_pipeline_bytes, None))
+}
+
 /// Host context supplied to one policy evaluation.
 pub struct PolicyEvaluationContext<'a> {
     /// Conservative candidate priority for retention; grants no acceptance.
@@ -173,6 +217,13 @@ pub struct PolicyEvaluationContext<'a> {
 }
 
 impl PolicyEvaluationContext<'_> {
+    pub(crate) fn execution_memory_budget(
+        &self,
+        budget: &PolicyBudget,
+    ) -> Arc<ExecutionMemoryBudget> {
+        policy_memory_budget(budget.max_pipeline_bytes())
+    }
+
     pub(crate) fn flow_resources(&self) -> brokk_bifrost_rql::SemanticFlowResources {
         brokk_bifrost_rql::SemanticFlowResources::from_workspace_state(self.flow_state)
             .with_root_memo(self.root_memo.cloned())
@@ -774,7 +825,35 @@ impl PolicyEvaluator for DefaultPolicyEvaluator<'_> {
         context: &PolicyEvaluationContext<'_>,
         budget: &mut PolicyBudget,
     ) -> Result<PolicyRun, PolicyRunError> {
-        self.evaluate_with_optional_scope(policy, context, budget, None)
+        self.evaluate_with_seed_scope(policy, context, budget, PolicySeedScope::Whole)
+    }
+}
+
+enum PolicySeedScope<'a> {
+    Whole,
+    Explicit(CodeQueryExecutionScope<'a>),
+    ResidentSelectedRoots(
+        CodeQueryExecutionScope<'a>,
+        Option<&'a [Vec<CodeQueryDiagnostic>]>,
+    ),
+}
+
+impl<'a> PolicySeedScope<'a> {
+    fn query_scope(&self) -> Option<CodeQueryExecutionScope<'a>> {
+        match self {
+            Self::Whole => None,
+            Self::Explicit(scope) | Self::ResidentSelectedRoots(scope, _) => Some(scope.clone()),
+        }
+    }
+
+    fn with_execution_memory_budget(self, budget: Arc<ExecutionMemoryBudget>) -> Self {
+        match self {
+            Self::Whole => Self::Whole,
+            Self::Explicit(scope) => Self::Explicit(scope.with_execution_memory_budget(budget)),
+            Self::ResidentSelectedRoots(scope, snapshot) => {
+                Self::ResidentSelectedRoots(scope.with_execution_memory_budget(budget), snapshot)
+            }
+        }
     }
 }
 
@@ -792,46 +871,65 @@ impl DefaultPolicyEvaluator<'_> {
         budget: &mut PolicyBudget,
         execution_scope: CodeQueryExecutionScope<'_>,
     ) -> Result<PolicyRun, PolicyRunError> {
-        self.evaluate_with_optional_scope(policy, context, budget, Some(execution_scope))
+        self.evaluate_with_seed_scope(
+            policy,
+            context,
+            budget,
+            PolicySeedScope::Explicit(execution_scope),
+        )
     }
 
-    fn evaluate_with_optional_scope(
+    pub(crate) fn evaluate_resident_selected_roots(
         &self,
         policy: &LoadedPolicy,
         context: &PolicyEvaluationContext<'_>,
         budget: &mut PolicyBudget,
-        execution_scope: Option<CodeQueryExecutionScope<'_>>,
+        seed_files: &[ProjectFile],
+        workspace_files: &[ProjectFile],
+        snapshot_diagnostics: Option<&[Vec<CodeQueryDiagnostic>]>,
     ) -> Result<PolicyRun, PolicyRunError> {
-        // This is the only entrance to family dispatch, including direct and
-        // explanation callers. The coordinator uses this same installation.
-        let completion = Arc::new(
-            brokk_bifrost_analysis::analyzer::i_analyzer::PolicyCompletionOwner::default(),
-        );
-        let _completion = completion.install();
-        let _policy_scope =
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::for_policy_evaluation(
-                context.analyzer,
-            );
+        self.evaluate_with_seed_scope(
+            policy,
+            context,
+            budget,
+            PolicySeedScope::ResidentSelectedRoots(
+                CodeQueryExecutionScope::for_seed_files(seed_files, workspace_files),
+                snapshot_diagnostics,
+            ),
+        )
+    }
+
+    fn evaluate_with_seed_scope(
+        &self,
+        policy: &LoadedPolicy,
+        context: &PolicyEvaluationContext<'_>,
+        budget: &mut PolicyBudget,
+        seed_scope: PolicySeedScope<'_>,
+    ) -> Result<PolicyRun, PolicyRunError> {
+        let memory_budget = context.execution_memory_budget(budget);
+        let _memory_scope = PolicyMemoryScope::install(Arc::clone(&memory_budget));
+        let seed_scope = seed_scope.with_execution_memory_budget(memory_budget);
         fn evaluate_family(
             evaluator: &DefaultPolicyEvaluator<'_>,
             policy: &LoadedPolicy,
             context: &PolicyEvaluationContext<'_>,
             budget: &mut PolicyBudget,
-            execution_scope: Option<CodeQueryExecutionScope<'_>>,
+            seed_scope: PolicySeedScope<'_>,
         ) -> Result<PolicyRun, PolicyRunError> {
+            let scoped = !matches!(seed_scope, PolicySeedScope::Whole);
             let host_budget = *budget;
             let activation_snapshot = evaluator
                 .active_semantic_model_snapshot
                 .clone()
                 .or_else(|| context.analyzer.active_semantic_model_snapshot());
-            if execution_scope.is_some() && !policy_supports_execution_scope(policy) {
+            if scoped && !policy_supports_execution_scope(policy) {
                 return unsupported_scoped_policy_run(policy, &host_budget);
             }
             // Every family accounts for itself. The families that are sliced record
             // their own attempt, whether or not it widened; the rest state here
             // that they were evaluated whole rather than being absent from the
             // review.
-            if execution_scope.is_none()
+            if !scoped
                 && let Some(incremental) = context.incremental
                 && !evaluates_by_unit(&policy.definition().analysis)
                 && !incremental.has_run(&policy.definition().metadata.id)
@@ -846,11 +944,8 @@ impl DefaultPolicyEvaluator<'_> {
                         policy,
                         context,
                         &host_budget,
-                        execution_scope
-                            .is_none()
-                            .then_some(evaluator.subject_batch)
-                            .flatten(),
-                        execution_scope,
+                        (!scoped).then_some(evaluator.subject_batch).flatten(),
+                        seed_scope.query_scope(),
                     )?,
                     activation_snapshot.as_deref(),
                     &host_budget,
@@ -863,11 +958,8 @@ impl DefaultPolicyEvaluator<'_> {
                         context,
                         &host_budget,
                         evaluator.active_semantic_model_snapshot.clone(),
-                        execution_scope
-                            .is_none()
-                            .then_some(evaluator.subject_batch)
-                            .flatten(),
-                        execution_scope,
+                        (!scoped).then_some(evaluator.subject_batch).flatten(),
+                        &seed_scope,
                     )?,
                     activation_snapshot.as_deref(),
                     &host_budget,
@@ -942,8 +1034,10 @@ impl DefaultPolicyEvaluator<'_> {
                     let run = evaluator.evaluate_typestate_policy(
                         policy,
                         context,
-                        execution_scope
+                        seed_scope
+                            .query_scope()
                             .unwrap_or_else(CodeQueryExecutionScope::whole_workspace)
+                            .with_execution_memory_budget(context.execution_memory_budget(budget))
                             .with_refusal_subject_limit(Some(
                                 budget.max_related_locations_per_finding(),
                             )),
@@ -976,7 +1070,27 @@ impl DefaultPolicyEvaluator<'_> {
                 }
             }
         }
-        let evaluated = evaluate_family(self, policy, context, budget, execution_scope);
+        self.evaluate_with_policy_completion(policy, context, budget, |budget| {
+            evaluate_family(self, policy, context, budget, seed_scope)
+        })
+    }
+
+    fn evaluate_with_policy_completion<T: From<PolicyRun>>(
+        &self,
+        policy: &LoadedPolicy,
+        context: &PolicyEvaluationContext<'_>,
+        budget: &mut PolicyBudget,
+        evaluate: impl FnOnce(&mut PolicyBudget) -> Result<T, PolicyRunError>,
+    ) -> Result<T, PolicyRunError> {
+        let completion = Arc::new(
+            brokk_bifrost_analysis::analyzer::i_analyzer::PolicyCompletionOwner::default(),
+        );
+        let _completion = completion.install();
+        let _policy_scope =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::for_policy_evaluation(
+                context.analyzer,
+            );
+        let evaluated = evaluate(budget);
         #[cfg(any(test, feature = "test-support"))]
         if self.store_error_probe.as_ref() == Some(&policy.definition().metadata.id) {
             context.analyzer.record_query_failure(
@@ -1032,7 +1146,7 @@ impl DefaultPolicyEvaluator<'_> {
             budget,
         )?;
         completion.acknowledge();
-        Ok(run)
+        Ok(run.into())
     }
 }
 
@@ -1055,14 +1169,8 @@ pub(crate) fn policy_supports_execution_scope(policy: &LoadedPolicy) -> bool {
             .is_some_and(query_supports_execution_scope),
         PolicyAnalysis::Assertion { spec } => match &spec.relational {
             Some(plan) => plan.bindings.iter().all(|binding| {
-                let super::definition::RowBindingSource::Query(_) = &binding.source;
-                let path = super::definition::relational_binding_selector_path(&binding.name);
-                policy
-                    .resolved_selectors()
-                    .iter()
-                    .find(|selector| selector.path.as_str() == path)
-                    .and_then(|selector| selector.as_query().map(|(_, query)| query))
-                    .is_some_and(query_supports_execution_scope)
+                assertion::relational_binding_query(policy, binding)
+                    .is_ok_and(query_supports_execution_scope)
             }),
             None => policy
                 .resolved_selectors()
@@ -1085,6 +1193,455 @@ pub(crate) fn policy_supports_execution_scope(policy: &LoadedPolicy) -> bool {
 
 fn query_supports_execution_scope(query: &CodeQuery) -> bool {
     query_plan_source_supports_execution_scope(&query.plan.source)
+}
+
+/// Typed eligibility of one policy for resident selected-roots execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResidentSelectedRootsEligibility {
+    /// Query seeds may be restricted to the resident selection `S`.
+    /// File-local set operands use the same seeds, while dependencies and
+    /// workspace preparation see the whole workspace `U`.
+    Eligible,
+    BoundedForwardReachability(BoundedForwardReachabilityPlan),
+    /// Must evaluate whole over `U` with typed resident-fallback attribution.
+    WholeFallback(ResidentSelectedRootsFallbackReason),
+}
+
+/// Typed reason why a policy stays whole-workspace under a resident
+/// selected-roots request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResidentSelectedRootsFallbackReason {
+    TaintAnalysis,
+    FlowAnalysis,
+    TypestateAnalysis,
+    RelationalAssertion,
+    RelationalSnapshotIncomplete,
+    AssertionOverFileSet,
+    AssertionSubjectMayLeaveSeedFile,
+    MissingOrInvalidSelectorQuery,
+    NonPositiveRootSource,
+    PlanCrossesSeeds(brokk_bifrost_rql::query::PlanWidenDetail),
+}
+
+impl ResidentSelectedRootsFallbackReason {
+    pub(crate) fn description(self) -> String {
+        match self {
+            Self::TaintAnalysis => {
+                "resident selected-roots fallback: taint policies evaluate over the whole workspace"
+                    .to_owned()
+            }
+            Self::FlowAnalysis => {
+                "resident selected-roots fallback: flow policies evaluate over the whole workspace"
+                    .to_owned()
+            }
+            Self::TypestateAnalysis => {
+                "resident selected-roots fallback: typestate policies evaluate over the whole workspace"
+                    .to_owned()
+            }
+            Self::RelationalAssertion => {
+                "resident selected-roots fallback: relational assertion lacks a file-isolation proof"
+                    .to_owned()
+            }
+            Self::RelationalSnapshotIncomplete => {
+                "resident selected-roots fallback: relational workspace snapshot coverage is incomplete"
+                    .to_owned()
+            }
+            Self::AssertionOverFileSet => {
+                "resident selected-roots fallback: file-set assertion policies evaluate over the whole workspace"
+                    .to_owned()
+            }
+            Self::AssertionSubjectMayLeaveSeedFile => {
+                "resident selected-roots fallback: assertion subject query is not restricted to its seed file"
+                    .to_owned()
+            }
+            Self::MissingOrInvalidSelectorQuery => {
+                "resident selected-roots fallback: policy selector query is unavailable for root restriction"
+                    .to_owned()
+            }
+            Self::NonPositiveRootSource => {
+                "resident selected-roots fallback: query uses a non-positive or compound root source"
+                    .to_owned()
+            }
+            Self::PlanCrossesSeeds(detail) => format!(
+                "resident selected-roots fallback: query plan crosses seed files ({})",
+                detail.stable_label()
+            ),
+        }
+    }
+}
+
+/// Classify whether `policy` may restrict its seed queries to a resident
+/// selection `S` while keeping dependencies and workspace preparation over `U`.
+///
+/// Eligible selectors are typed positive and file-local set-tree `Match`
+/// queries, proven per-file positive assertion subjects, and relational
+/// assertions with file-isolating keys and a value-local or presence-only proof.
+pub(crate) fn classify_resident_selected_roots_eligibility(
+    policy: &LoadedPolicy,
+) -> ResidentSelectedRootsEligibility {
+    match &policy.definition().analysis {
+        PolicyAnalysis::Match { .. } => match match_policy_query(policy) {
+            Ok(query) => classify_bounded_forward_reachability(policy).map_or_else(
+                || classify_resident_selected_roots_query(query),
+                ResidentSelectedRootsEligibility::BoundedForwardReachability,
+            ),
+            Err(_) => ResidentSelectedRootsEligibility::WholeFallback(
+                ResidentSelectedRootsFallbackReason::MissingOrInvalidSelectorQuery,
+            ),
+        },
+        PolicyAnalysis::Assertion { spec } => {
+            if spec.relational.is_some() {
+                return if relational_policy_resident_mode(policy)
+                    != RelationalResidentMode::Unsupported
+                {
+                    ResidentSelectedRootsEligibility::Eligible
+                } else {
+                    ResidentSelectedRootsEligibility::WholeFallback(
+                        ResidentSelectedRootsFallbackReason::RelationalAssertion,
+                    )
+                };
+            }
+            if assertion::asserts_over_a_file_set(spec) {
+                return ResidentSelectedRootsEligibility::WholeFallback(
+                    ResidentSelectedRootsFallbackReason::AssertionOverFileSet,
+                );
+            }
+            let Some(subject_query) = assertion::assertion_subject_selector_query(policy) else {
+                return ResidentSelectedRootsEligibility::WholeFallback(
+                    ResidentSelectedRootsFallbackReason::MissingOrInvalidSelectorQuery,
+                );
+            };
+            if !brokk_bifrost_rql::query::PlanPartitioning::restricts_to_seed_file(
+                &subject_query.plan,
+            ) {
+                return ResidentSelectedRootsEligibility::WholeFallback(
+                    ResidentSelectedRootsFallbackReason::AssertionSubjectMayLeaveSeedFile,
+                );
+            }
+            // A file-local Except can pass the assertion subject check.
+            // Assertion subjects still require a positive seed source.
+            if !query_has_only_positive_per_seed_sources(&subject_query.plan) {
+                return ResidentSelectedRootsEligibility::WholeFallback(
+                    ResidentSelectedRootsFallbackReason::NonPositiveRootSource,
+                );
+            }
+            classify_resident_selected_roots_query(subject_query)
+        }
+        PolicyAnalysis::Taint { .. } => ResidentSelectedRootsEligibility::WholeFallback(
+            ResidentSelectedRootsFallbackReason::TaintAnalysis,
+        ),
+        PolicyAnalysis::Flow { .. } => ResidentSelectedRootsEligibility::WholeFallback(
+            ResidentSelectedRootsFallbackReason::FlowAnalysis,
+        ),
+        PolicyAnalysis::Typestate { .. } => ResidentSelectedRootsEligibility::WholeFallback(
+            ResidentSelectedRootsFallbackReason::TypestateAnalysis,
+        ),
+    }
+}
+
+fn classify_resident_selected_roots_query(query: &CodeQuery) -> ResidentSelectedRootsEligibility {
+    use super::units::WidenReason;
+    use brokk_bifrost_rql::query::{PlanPartitioning, PlanWidenDetail};
+
+    if PlanPartitioning::is_resident_selected_roots_file_local(&query.plan) {
+        return ResidentSelectedRootsEligibility::Eligible;
+    }
+
+    if !query_has_only_positive_per_seed_sources(&query.plan) {
+        return ResidentSelectedRootsEligibility::WholeFallback(
+            ResidentSelectedRootsFallbackReason::NonPositiveRootSource,
+        );
+    }
+    if let Some(widen) = super::unit_execution::query_slicing_widen_reason(query) {
+        match widen.reason {
+            WidenReason::WorkspacePreparationRequired => {
+                // Workspace preparation still runs over U; verify the plan
+                // itself does not also cross seeds before restricting roots to S.
+                if let PlanPartitioning::Whole(detail) = PlanPartitioning::classify(&query.plan) {
+                    if detail == PlanWidenDetail::UnionNonProjectSuffix
+                        && PlanPartitioning::is_resident_selected_roots_union(&query.plan)
+                    {
+                        return ResidentSelectedRootsEligibility::Eligible;
+                    }
+                    return ResidentSelectedRootsEligibility::WholeFallback(
+                        ResidentSelectedRootsFallbackReason::PlanCrossesSeeds(detail),
+                    );
+                }
+            }
+            WidenReason::PlanCrossesSeeds
+                if widen.detail == PlanWidenDetail::UnionNonProjectSuffix
+                    && PlanPartitioning::is_resident_selected_roots_union(&query.plan) =>
+            {
+                return ResidentSelectedRootsEligibility::Eligible;
+            }
+            WidenReason::PlanCrossesSeeds => {
+                return ResidentSelectedRootsEligibility::WholeFallback(
+                    ResidentSelectedRootsFallbackReason::PlanCrossesSeeds(widen.detail),
+                );
+            }
+            _ => {
+                return ResidentSelectedRootsEligibility::WholeFallback(
+                    ResidentSelectedRootsFallbackReason::PlanCrossesSeeds(widen.detail),
+                );
+            }
+        }
+    }
+    match PlanPartitioning::classify(&query.plan) {
+        PlanPartitioning::BySeed
+        | PlanPartitioning::BySeedUnion
+        | PlanPartitioning::BySeedSetUnion => ResidentSelectedRootsEligibility::Eligible,
+        PlanPartitioning::Whole(PlanWidenDetail::UnionNonProjectSuffix)
+            if PlanPartitioning::is_resident_selected_roots_union(&query.plan) =>
+        {
+            ResidentSelectedRootsEligibility::Eligible
+        }
+        PlanPartitioning::Whole(detail) => ResidentSelectedRootsEligibility::WholeFallback(
+            ResidentSelectedRootsFallbackReason::PlanCrossesSeeds(detail),
+        ),
+        PlanPartitioning::BySeedExcept | PlanPartitioning::Prefix { .. } => {
+            ResidentSelectedRootsEligibility::WholeFallback(
+                ResidentSelectedRootsFallbackReason::NonPositiveRootSource,
+            )
+        }
+    }
+}
+
+fn query_has_only_positive_per_seed_sources(
+    plan: &brokk_bifrost_rql::query::CodeQueryPlan,
+) -> bool {
+    use brokk_bifrost_rql::query::SetOperator;
+
+    let mut pending = vec![plan];
+    while let Some(current) = pending.pop() {
+        match &current.source {
+            CodeQueryPlanSource::Seed(_)
+            | CodeQueryPlanSource::Occurrences(_)
+            | CodeQueryPlanSource::Scopes(_)
+            | CodeQueryPlanSource::Bindings(_)
+            | CodeQueryPlanSource::Paths(_)
+            | CodeQueryPlanSource::GenerationSites(_)
+            | CodeQueryPlanSource::Exports(_) => {}
+            CodeQueryPlanSource::Set {
+                op: SetOperator::Union,
+                branches,
+            } => {
+                pending.extend(branches);
+            }
+            CodeQueryPlanSource::Set {
+                op: SetOperator::Except | SetOperator::Intersect,
+                ..
+            }
+            | CodeQueryPlanSource::CallReachability(_)
+            | CodeQueryPlanSource::Correlate(_)
+            | CodeQueryPlanSource::RequireBoth(_)
+            | CodeQueryPlanSource::ConfigurationFacts(_)
+            | CodeQueryPlanSource::DependencyEvidence(_) => return false,
+        }
+    }
+    true
+}
+
+/// Typed coverage gap for one resident-selected path that was not present in
+/// `analyzed_files()` yet falls within an eligible policy's positive-root domain.
+#[derive(Debug, Clone)]
+pub(crate) struct ResidentSelectedRootGap {
+    pub(crate) code: CodeQueryDiagnosticCode,
+    pub(crate) message: String,
+    pub(crate) reason: PolicyIncompleteReason,
+}
+
+/// The analyzer's ownership includes C++ fragments with no native extension.
+pub(super) fn resident_file_language(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+) -> Option<Language> {
+    let lexical = language_for_file(file);
+    if lexical != Language::None {
+        return Some(lexical);
+    }
+    analyzer
+        .structural_fact_providers()
+        .iter()
+        .find(|provider| provider.structural_claims_file(file))
+        .map(|provider| provider.structural_language())
+}
+
+/// Collect typed coverage gaps for any selected root in `unindexed_paths` that
+/// is covered by `policy`'s positive-root query domain (language + path globs)
+/// or is absent from the workspace generation altogether.
+///
+/// Out-of-domain workspace files (for example, `README.md` for a Rust Match
+/// policy, or a `.erb` template for a Rust-only policy) produce no gap.
+pub(crate) fn resident_selected_root_gaps(
+    policy: &LoadedPolicy,
+    unindexed_paths: &[WorkspaceRelativePath],
+    project_root: &std::path::Path,
+    active_languages: &BTreeSet<Language>,
+    unindexed_source_languages: &HashMap<WorkspaceRelativePath, BTreeSet<Language>>,
+    workspace_all_rel_paths: Option<&std::collections::HashSet<WorkspaceRelativePath>>,
+) -> Vec<ResidentSelectedRootGap> {
+    if unindexed_paths.is_empty() {
+        return Vec::new();
+    }
+    let leaves = match &policy.definition().analysis {
+        PolicyAnalysis::Match { .. } => match_policy_query(policy).map_or_else(
+            |_| Vec::new(),
+            |query| positive_seed_leaf_domains(&query.plan),
+        ),
+        PolicyAnalysis::Assertion { spec } => match &spec.relational {
+            Some(plan) => plan
+                .bindings
+                .iter()
+                .filter_map(|binding| assertion::relational_binding_query(policy, binding).ok())
+                .flat_map(|query| positive_seed_leaf_domains(&query.plan))
+                .collect(),
+            None => assertion::assertion_subject_selector_query(policy)
+                .map_or_else(Vec::new, |query| positive_seed_leaf_domains(&query.plan)),
+        },
+        _ => Vec::new(),
+    };
+    if leaves.is_empty() {
+        return Vec::new();
+    }
+
+    let mut gaps = Vec::new();
+    // Test all leaves together so overlapping bindings report each gap once.
+    for path in unindexed_paths {
+        let rel = path.as_str();
+        let ext = std::path::Path::new(rel)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        let embedded_languages: Vec<_> = ext
+            .as_deref()
+            .map(|extension| {
+                Language::ANALYZABLE
+                    .into_iter()
+                    .filter(|lang| {
+                        lang.reference_only_sibling_extensions()
+                            .contains(&extension)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !embedded_languages.is_empty() {
+            let extension = ext.as_deref().unwrap_or("");
+            for &embed_lang in &embedded_languages {
+                let covered = leaves.iter().any(|(langs, globs)| {
+                    globs.matches(rel) && (langs.is_empty() || langs.contains(&embed_lang))
+                });
+                if covered {
+                    gaps.push(ResidentSelectedRootGap {
+                        code: CodeQueryDiagnosticCode::MissingStructuralAdapter,
+                        message: format!(
+                            "no adapter reads {} code embedded in .{extension} files; {rel} was not searched",
+                            embed_lang.config_label()
+                        ),
+                        reason: PolicyIncompleteReason::CapabilityIncomplete,
+                    });
+                }
+            }
+        }
+
+        let lexical_language = language_for_file(&ProjectFile::new(project_root, rel));
+        let mut file_languages = unindexed_source_languages
+            .get(path)
+            .cloned()
+            .unwrap_or_default();
+        if lexical_language != Language::None {
+            file_languages.insert(lexical_language);
+        }
+        for file_language in &file_languages {
+            let covered = leaves.iter().any(|(langs, globs)| {
+                globs.matches(rel) && (langs.is_empty() || langs.contains(file_language))
+            });
+            if covered {
+                if !active_languages.contains(file_language) {
+                    gaps.push(ResidentSelectedRootGap {
+                        code: CodeQueryDiagnosticCode::MissingStructuralAdapter,
+                        message: format!(
+                            "selected root `{rel}` ({}) has no active analyzer in this workspace generation",
+                            file_language.config_label()
+                        ),
+                        reason: PolicyIncompleteReason::CapabilityIncomplete,
+                    });
+                } else {
+                    gaps.push(ResidentSelectedRootGap {
+                        code: CodeQueryDiagnosticCode::PathDerivationIncomplete,
+                        message: format!(
+                            "selected root `{rel}` ({}) was not analyzed in this workspace generation",
+                            file_language.config_label()
+                        ),
+                        reason: PolicyIncompleteReason::CapabilityIncomplete,
+                    });
+                }
+            }
+        }
+        if !file_languages.is_empty() || !embedded_languages.is_empty() {
+            continue;
+        }
+
+        // Non-analyzable, non-embedding path: if it exists in the workspace
+        // (e.g. README.md, Cargo.toml), it is simply outside a code policy's
+        // domain. If it is absent from the workspace generation altogether,
+        // fail closed when the policy's path scope matches it.
+        let present_in_workspace = workspace_all_rel_paths.is_some_and(|all| all.contains(path));
+        if !present_in_workspace && leaves.iter().any(|(_, globs)| globs.matches(rel)) {
+            gaps.push(ResidentSelectedRootGap {
+                code: CodeQueryDiagnosticCode::PathDerivationIncomplete,
+                message: format!(
+                    "selected root `{rel}` is absent from the workspace generation and was not searched"
+                ),
+                reason: PolicyIncompleteReason::CapabilityIncomplete,
+            });
+        }
+    }
+    gaps
+}
+
+fn positive_seed_leaf_domains(
+    plan: &brokk_bifrost_rql::query::CodeQueryPlan,
+) -> Vec<(
+    &[brokk_bifrost_analysis::analyzer::Language],
+    &brokk_bifrost_rql::query::QueryPathScope,
+)> {
+    use brokk_bifrost_rql::query::SetOperator;
+
+    let mut leaves = Vec::new();
+    let mut pending = vec![plan];
+    while let Some(current) = pending.pop() {
+        match &current.source {
+            CodeQueryPlanSource::Seed(seed) => {
+                leaves.push((seed.languages.as_slice(), &seed.where_globs));
+            }
+            CodeQueryPlanSource::Occurrences(seed) => {
+                leaves.push((seed.languages.as_slice(), &seed.where_globs));
+            }
+            CodeQueryPlanSource::Scopes(seed) => {
+                leaves.push((seed.languages.as_slice(), &seed.where_globs));
+            }
+            CodeQueryPlanSource::Bindings(seed) => {
+                leaves.push((seed.languages.as_slice(), &seed.where_globs));
+            }
+            CodeQueryPlanSource::Paths(seed) => {
+                leaves.push((seed.languages.as_slice(), &seed.where_globs));
+            }
+            CodeQueryPlanSource::GenerationSites(seed) => {
+                leaves.push((seed.languages.as_slice(), &seed.where_globs));
+            }
+            CodeQueryPlanSource::Exports(seed) => {
+                leaves.push((seed.languages.as_slice(), &seed.where_globs));
+            }
+            CodeQueryPlanSource::Set {
+                op: SetOperator::Union | SetOperator::Except | SetOperator::Intersect,
+                branches,
+            } => {
+                pending.extend(branches);
+            }
+            _ => {}
+        }
+    }
+    leaves
 }
 
 fn query_plan_source_supports_execution_scope(source: &CodeQueryPlanSource) -> bool {
@@ -2032,29 +2589,25 @@ fn record_run_incomplete(
         return;
     }
     diagnostics.record_cause(&code, PolicyDiagnosticImpact::RunIncomplete);
-    if let Some(diagnostic) = incomplete_run_diagnostic(code, message) {
-        *diagnostics_truncated |=
-            insert_policy_diagnostic_bounded(diagnostics, diagnostic, budget.max_diagnostics());
-    } else {
-        diagnostics.record_omitted_severity(PolicyDiagnosticSeverity::Warning);
-        *diagnostics_truncated = true;
-    }
+    *diagnostics_truncated |= insert_policy_diagnostic_bounded(
+        diagnostics,
+        incomplete_run_diagnostic(code, message),
+        budget.max_diagnostics(),
+    );
 }
 
+/// A run-incomplete explanation is the only account of why the run is
+/// inconclusive, so an over-long one is shortened, never dropped (#15532).
 pub(super) fn incomplete_run_diagnostic(
     code: PolicyDiagnosticCode,
     message: &str,
-) -> Option<PolicyDiagnostic> {
-    PolicyDiagnostic::try_new(
+) -> PolicyDiagnostic {
+    PolicyDiagnostic::new_bounded(
         code,
         PolicyDiagnosticSeverity::Warning,
         PolicyDiagnosticImpact::RunIncomplete,
         message,
-        None,
-        Vec::new(),
-        crate::RelatedLocationOmissions::Known(0),
     )
-    .ok()
 }
 
 fn record_detail_retention(
@@ -2097,19 +2650,15 @@ fn unsupported_policy_run(
     message: &str,
     budget: &PolicyBudget,
 ) -> Result<PolicyRun, PolicyRunError> {
-    let diagnostic = PolicyDiagnostic::try_new(
+    let diagnostic = PolicyDiagnostic::new_bounded(
         PolicyDiagnosticCode::UnsupportedAnalysis,
         PolicyDiagnosticSeverity::Warning,
         PolicyDiagnosticImpact::RunUnsupported,
         message,
-        None,
-        Vec::new(),
-        crate::RelatedLocationOmissions::Known(0),
     )
-    .map(|diagnostic| diagnostic.with_execution_cause(None))
-    .ok();
-    let retain_diagnostic = budget.max_diagnostics() > 0 && diagnostic.is_some();
-    let mut diagnostics: PolicyDiagnostics = diagnostic.into_iter().collect();
+    .with_execution_cause(None);
+    let retain_diagnostic = budget.max_diagnostics() > 0;
+    let mut diagnostics: PolicyDiagnostics = std::iter::once(diagnostic).collect();
     diagnostics.record_typed_cause(
         &PolicyDiagnosticCode::UnsupportedAnalysis,
         PolicyDiagnosticImpact::RunUnsupported,
@@ -2174,18 +2723,9 @@ fn inconclusive_policy_run_many(
     work: PolicyWorkReport,
     budget: &PolicyBudget,
 ) -> Result<PolicyRun, PolicyRunError> {
-    let diagnostic = PolicyDiagnostic::try_new(
-        PolicyDiagnosticCode::EvaluationFailure,
-        PolicyDiagnosticSeverity::Warning,
-        PolicyDiagnosticImpact::RunIncomplete,
-        message,
-        None,
-        Vec::new(),
-        crate::RelatedLocationOmissions::Known(0),
-    )
-    .ok();
-    let retain_diagnostic = budget.max_diagnostics() > 0 && diagnostic.is_some();
-    let mut diagnostics: PolicyDiagnostics = diagnostic.into_iter().collect();
+    let diagnostic = incomplete_run_diagnostic(PolicyDiagnosticCode::EvaluationFailure, message);
+    let retain_diagnostic = budget.max_diagnostics() > 0;
+    let mut diagnostics: PolicyDiagnostics = std::iter::once(diagnostic).collect();
     diagnostics.record_cause(
         &PolicyDiagnosticCode::EvaluationFailure,
         PolicyDiagnosticImpact::RunIncomplete,
@@ -3398,7 +3938,7 @@ fn note_incremental_run(run: &PolicyIncrementalRun, incremental: &PolicyIncremen
     brokk_bifrost_analysis::profiling::note_with(|| {
         let (retained, invalidated) = incremental.verdicts().totals();
         format!(
-            "policy.units policy={} mode={} total={} reused={} recomputed={} unbounded={} widened={} verdicts_retained={retained} verdicts_invalidated={invalidated}",
+            "policy.units policy={} mode={} total={} reused={} recomputed={} unbounded={} widened={} detail={} verdicts_retained={retained} verdicts_invalidated={invalidated}",
             run.policy_id,
             run.mode.stable_label(),
             run.units_total,
@@ -3406,6 +3946,8 @@ fn note_incremental_run(run: &PolicyIncrementalRun, incremental: &PolicyIncremen
             run.units_recomputed,
             run.units_unbounded,
             run.widen_reason.map_or("none", WidenReason::stable_label),
+            run.widen_detail
+                .map_or("none", brokk_bifrost_rql::PlanWidenDetail::stable_label),
         )
     });
 }
@@ -3442,6 +3984,7 @@ fn sliced_match_candidates(
     // and shared routes, or sliced and from-scratch runs disagree.
     let flow_resources = policy_flow_resources(policy, context.flow_resources(), budget);
     let execution = UnitQueryExecution {
+        memory_budget: context.execution_memory_budget(budget),
         flow_state: flow_resources.clone(),
         analyzer: context.analyzer,
         workspace: context.workspace,
@@ -3452,7 +3995,8 @@ fn sliced_match_candidates(
         subject_batch,
         guard_identity: crate::evaluator::assertion::match_guard_batch_identity(policy),
     };
-    let mut reuse = UnitReuse::new(policy, incremental, budget, &flow_resources);
+    let mut reuse = UnitReuse::new(policy, incremental, budget, &flow_resources)
+        .with_memory_budget(execution.memory_budget.clone());
     let sliced = sliced_query_units(
         policy,
         &executable,
@@ -3461,13 +4005,7 @@ fn sliced_match_candidates(
         SeedPartition::seed,
         attempt,
     )?;
-    // Every unit of this policy is published and merged, so this list is what
-    // another run replays to reproduce the product without executing anything.
-    incremental.commit_units(
-        policy.definition().metadata.id.clone(),
-        reuse.take_staged(),
-        sliced.keys,
-    );
+    reuse.commit_attempt_units(attempt, sliced.keys);
     let merged = sliced.merged;
     let completion = merged.completion();
     assert_depth_status_key_invariant(
@@ -3494,6 +4032,7 @@ struct LoadedMatchGuardBindingSource {
     match_guards: Vec<crate::resolved::ResolvedMatchGuardBarrier>,
     resolved_selectors: Vec<crate::resolved::ResolvedPolicySelector>,
     flow_state: brokk_bifrost_rql::SemanticFlowResources,
+    memory_budget: Arc<ExecutionMemoryBudget>,
     query_limits: brokk_bifrost_rql::structural::CodeQueryExecutionLimits,
     max_selector_results: usize,
 }
@@ -3505,6 +4044,7 @@ impl brokk_bifrost_rql::MatchGuardBindingSource for LoadedMatchGuardBindingSourc
         cancellation: &CancellationToken,
         procedure: &brokk_bifrost_analysis::analyzer::semantic::ProcedureHandle,
     ) -> Result<brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::CompiledGuardBindings, String>{
+        let _memory_scope = PolicyMemoryScope::install(Arc::clone(&self.memory_budget));
         crate::taint_policy::guard_barriers::bind_match_guard_barriers_in(
             workspace,
             &self.flow_state,
@@ -3534,6 +4074,7 @@ fn policy_flow_resources(
         match_guards: policy.match_guards().to_vec(),
         resolved_selectors: policy.resolved_selectors().to_vec(),
         flow_state: base.clone(),
+        memory_budget: policy_memory_budget(budget.max_pipeline_bytes()),
         query_limits: budget.query_limits(),
         max_selector_results: budget.max_selector_results(),
     });
@@ -3579,6 +4120,7 @@ fn widened_match_candidates(
         Err(refusal) => return refusal.into_run(budget),
     };
     let flow_resources = policy_flow_resources(policy, context.flow_resources(), budget);
+    let memory_budget = context.execution_memory_budget(budget);
     let execute = || {
         execute_code_query_unit(
             context.analyzer,
@@ -3588,6 +4130,7 @@ fn widened_match_candidates(
             budget.query_limits(),
             context.cancellation,
             CodeQueryExecutionScope::whole_workspace()
+                .with_execution_memory_budget(memory_budget.clone())
                 .with_refusal_subject_limit(Some(budget.max_related_locations_per_finding()))
                 .with_depth_bound_status(policy.definition().completion_on_depth_bound_reached),
         )
@@ -3605,7 +4148,13 @@ fn widened_match_candidates(
         )
     });
     let product = match shared {
-        Some(shared) => shared.execute(None, context.analyzer, context.cancellation, execute),
+        Some(shared) => shared.execute(
+            None,
+            context.analyzer,
+            context.cancellation,
+            &memory_budget,
+            execute,
+        ),
         None => execute(),
     };
     let mut items = Vec::with_capacity(product.rows.len());
@@ -3674,6 +4223,8 @@ pub(crate) fn evaluate_match_policy_candidates(
     budget: &PolicyBudget,
     cancellation: Option<&CancellationToken>,
 ) -> EvaluatedMatchPolicy {
+    let _memory_scope =
+        PolicyMemoryScope::install(policy_memory_budget(budget.max_pipeline_bytes()));
     let flow_state = policy_flow_resources(policy, flow_state.into(), budget);
     let query = match match_policy_query(policy) {
         Ok(query) => query,
@@ -3938,6 +4489,7 @@ fn evaluate_match_query_candidates(
         budget,
         cancellation,
         CodeQueryExecutionScope::whole_workspace()
+            .with_execution_memory_budget(policy_memory_budget(budget.max_pipeline_bytes()))
             .with_refusal_subject_limit(Some(budget.max_related_locations_per_finding())),
     )
 }
@@ -3954,31 +4506,65 @@ fn evaluate_match_query_candidates_in_scope(
     cancellation: Option<&CancellationToken>,
     execution_scope: CodeQueryExecutionScope<'_>,
 ) -> EvaluatedMatchPolicy {
-    let flow_state = flow_state.into();
-    let executable = match executable_match_query(query, budget) {
-        Ok(executable) => executable,
-        Err(refusal) => return refusal.into_run(budget),
-    };
+    match execute_match_query_unit_in_scope(
+        completion_on_depth_bound_reached,
+        flow_state,
+        analyzer,
+        workspace,
+        query,
+        budget,
+        cancellation,
+        execution_scope,
+    ) {
+        Ok((executable, unit)) => adapt_match_query_unit(
+            policy_id,
+            completion_on_depth_bound_reached,
+            &executable,
+            unit,
+            budget,
+        ),
+        Err(refusal) => refusal.into_run(budget),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_match_query_unit_in_scope(
+    completion_on_depth_bound_reached: bool,
+    flow_state: impl Into<brokk_bifrost_rql::SemanticFlowResources>,
+    analyzer: &dyn IAnalyzer,
+    workspace: Option<&WorkspaceAnalyzer>,
+    query: &CodeQuery,
+    budget: &PolicyBudget,
+    cancellation: Option<&CancellationToken>,
+    execution_scope: CodeQueryExecutionScope<'_>,
+) -> Result<(CodeQuery, UnitExecutionResult), MatchPolicyRefusal> {
+    let executable = executable_match_query(query, budget)?;
     let execution_scope = execution_scope
         .with_refusal_subject_limit(Some(budget.max_related_locations_per_finding()))
         .with_depth_bound_status(completion_on_depth_bound_reached);
-    // Policy batches run many selectors against one immutable snapshot, so
-    // index reuse is guaranteed: build the snapshot index on first use
-    // instead of letting Auto's first-request deferral scan the workspace
-    // once per policy.
-    let mut unit = execute_code_query_semantic_unit_in_scope(
+    // Policy batches reuse the snapshot index across selectors.
+    let unit = execute_code_query_unit_only_in_scope(
         analyzer,
-        &flow_state,
+        &flow_state.into(),
         workspace,
         &executable,
         budget.query_limits(),
         cancellation,
         execution_scope,
-    )
-    .unit;
+    );
+    Ok((executable, unit))
+}
+
+fn adapt_match_query_unit(
+    policy_id: &PolicyId,
+    completion_on_depth_bound_reached: bool,
+    executable: &CodeQuery,
+    mut unit: UnitExecutionResult,
+    budget: &PolicyBudget,
+) -> EvaluatedMatchPolicy {
     CodeQueryDiagnostic::strip_step_attribution(&mut unit.diagnostics);
     assert_depth_status_key_invariant(
-        query,
+        executable,
         completion_on_depth_bound_reached,
         unit.depth_bound_status,
     );
@@ -4762,7 +5348,11 @@ fn adapt_match_candidate(
     let modeled_ancestry = has_modeled_python_ancestry(&evidence);
     let (location, mut candidate_reasons, proof) =
         terminal_presentation(&item, evidence.domain, &path, evidence.byte_span.as_ref())?;
-    candidate_reasons.extend(certainty_reasons(query_diagnostics, &evidence.provenance));
+    candidate_reasons.extend(certainty_reasons(
+        query_diagnostics,
+        &evidence.provenance,
+        item.provenance_truncated,
+    ));
     let call_path_evidence = evidence.call_path_evidence.clone();
     if let Some(paths) = &call_path_evidence
         && (!paths.validate()
@@ -7798,6 +8388,7 @@ fn update_optional_hash(hasher: &mut Sha256, value: Option<&str>) {
 fn certainty_reasons(
     diagnostics: &[CodeQueryDiagnostic],
     provenance: &[UnitRowProvenance],
+    provenance_truncated: bool,
 ) -> Vec<CertaintyReason> {
     let mut reasons = diagnostics
         .iter()
@@ -7811,19 +8402,62 @@ fn certainty_reasons(
                 )
         })
         .filter(|diagnostic| {
-            diagnostic.branch.is_empty()
-                || provenance.iter().any(|trace| {
-                    trace
-                        .branch
-                        .as_slice()
-                        .starts_with(diagnostic.branch.as_slice())
-                })
+            if provenance_truncated || provenance.is_empty() {
+                return true;
+            }
+            let branch_matches =
+                |trace: &&UnitRowProvenance| trace.branch.starts_with(&diagnostic.branch);
+            if diagnostic.ambiguity_sites.is_empty() {
+                return diagnostic.branch.is_empty()
+                    || provenance.iter().any(|trace| branch_matches(&trace));
+            }
+            provenance.iter().filter(branch_matches).any(|trace| {
+                std::iter::once(&trace.seed)
+                    .chain(
+                        trace.steps.iter().flat_map(|step| {
+                            std::iter::once(&step.result).chain(step.via.as_ref())
+                        }),
+                    )
+                    .any(|reference| {
+                        diagnostic
+                            .ambiguity_sites
+                            .iter()
+                            .any(|site| ambiguity_site_matches(site, reference))
+                    })
+            })
         })
         .filter_map(|diagnostic| CertaintyReason::analyzer_ambiguity(diagnostic.code.as_str()).ok())
         .collect::<Vec<_>>();
     reasons.sort();
     reasons.dedup();
     reasons
+}
+
+fn ambiguity_site_matches(site: &CodeQueryAmbiguitySite, reference: &UnitRowProvenanceRef) -> bool {
+    if reference.rel_path.as_ref() != site.path {
+        return false;
+    }
+    let spans = site
+        .start_byte
+        .zip(site.end_byte)
+        .zip(reference.byte_span.as_ref());
+    let overlaps =
+        || spans.is_some_and(|((start, end), span)| span.start < end && start < span.end);
+    match site.owner_fq_name.as_deref() {
+        Some(owner) => match (&reference.domain, &reference.key) {
+            (
+                DetailedCodeQueryDomain::Declaration,
+                DetailedCodeQueryKey::Declaration { fq_name, .. },
+            ) => {
+                fq_name == owner
+                    && spans
+                        .is_none_or(|((start, end), span)| span.start <= start && end <= span.end)
+            }
+            (DetailedCodeQueryDomain::CallSite, _) => overlaps(),
+            _ => false,
+        },
+        None => site.start_byte.is_none() || overlaps(),
+    }
 }
 
 /// A query's truncation already reaches its completion as named codes
@@ -7962,6 +8596,9 @@ pub(super) fn incomplete_reason_for_code(code: &CodeQueryDiagnosticCode) -> Poli
         CodeQueryDiagnosticCode::ResultLimitReached => PolicyIncompleteReason::QueryResultLimit,
         CodeQueryDiagnosticCode::HierarchyIncomplete
         | CodeQueryDiagnosticCode::SemanticResultsOmitted
+        // A source admission refused was never searched; the policy saw only
+        // part of its scope (#14646).
+        | CodeQueryDiagnosticCode::SourceAdmissionRefused
         | CodeQueryDiagnosticCode::SemanticAnalysisPartial
         | CodeQueryDiagnosticCode::CallBindingDispatchPartial
         | CodeQueryDiagnosticCode::CallBindingSelectorRejected
@@ -8316,20 +8953,48 @@ fn project_call_paths(
             path.edges.last().ok_or(())?.call_site.byte_span.start
         );
         let id = WitnessId::try_new("call-reachability", key).map_err(|_| ())?;
+        // A call written in a closure is a may-reach edge: a propagation step
+        // at the closure, just before the call, says that the path does not
+        // establish that the closure is invoked.
         let mut locations = vec![
-            (WitnessStepKind::Source, source),
-            (WitnessStepKind::Propagation, root),
+            (
+                WitnessStepKind::Source,
+                source,
+                WitnessStepKind::Source.label(),
+            ),
+            (
+                WitnessStepKind::Propagation,
+                root,
+                WitnessStepKind::Propagation.label(),
+            ),
         ];
-        for edge in path.edges.iter().take(path.edges.len().saturating_sub(1)) {
-            locations.push((WitnessStepKind::Call, call_path_location(&edge.call_site)?));
+        let last = path.edges.len() - 1;
+        for (index, edge) in path.edges.iter().enumerate() {
+            if let Some(closure) = &edge.via_closure {
+                locations.push((
+                    WitnessStepKind::Propagation,
+                    call_path_location(closure)?,
+                    "closure; its invocation is not established",
+                ));
+            }
+            if index < last {
+                locations.push((
+                    WitnessStepKind::Call,
+                    call_path_location(&edge.call_site)?,
+                    WitnessStepKind::Call.label(),
+                ));
+            }
         }
-        locations.push((WitnessStepKind::Violation, sink));
+        locations.push((
+            WitnessStepKind::Violation,
+            sink,
+            WitnessStepKind::Violation.label(),
+        ));
         let total = locations.len();
         let mut steps = Vec::new();
-        for (kind, location) in locations.into_iter().take(budget.max_witness_steps()) {
+        for (kind, location, label) in locations.into_iter().take(budget.max_witness_steps()) {
             steps.push(
-                WitnessStep::try_new(kind, Some(location), kind.label(), Vec::new())
-                    .map_err(|_| ())?,
+                WitnessStep::try_new(kind, Some(location), label, Vec::new()).map_err(|_| ())?,
             );
             let omitted = total.saturating_sub(steps.len());
             let candidate = BoundedWitness::try_new(

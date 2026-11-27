@@ -535,6 +535,9 @@ mod js_ts_extraction_tests {
         ));
     }
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12820: bounded verification refusal widened instead of recomputing the affected unit"
+    )]
     fn procedure_dispatch_replay_fails_closed_when_its_exact_call_disappears_or_exceeds_budget() {
         let base = InlineTestProject::with_language(Language::TypeScript)
             .file(
@@ -585,19 +588,63 @@ mod js_ts_extraction_tests {
         let unchanged_facts = ChangedFacts::between(&base_analyzer, &unchanged_analyzer);
         let mut limits = LookupReplayLimits::default();
         limits.semantic.procedures = 1;
-        let budgeted_verdict = verify_read_set(
-            &unchanged_analyzer,
-            &unchanged_facts,
-            &brokk_bifrost_analysis::test_support::read_ledger_test_inputs(),
-            &[read],
-            limits,
-            &NoSummaryAnswers,
-            &mut LookupMemo::new(),
-        );
-        assert!(matches!(
-            budgeted_verdict.changed().map(|changed| &changed.reason),
-            Some(InvalidationReason::ReverseDependencyEvidenceMissing { .. })
-        ));
+        use brokk_bifrost_analysis::analyzer::read_verification::{
+            KeyVerdict, LookupReplayAnswer, verify_read_key, verify_read_set_for_artifact,
+        };
+        let artifact =
+            DerivedArtifactId::semantic_artifact(StableDigest::sha256(b"dispatch consumer"));
+        let expected = InvalidationReason::VerificationUnavailable {
+            artifact,
+            dependency: read.canonical_digest(),
+        };
+        let inputs = brokk_bifrost_analysis::test_support::read_ledger_test_inputs();
+        let mut memo = LookupMemo::new();
+        for _ in 0..2 {
+            let verdict = verify_read_set_for_artifact(
+                artifact,
+                &unchanged_analyzer,
+                &unchanged_facts,
+                &inputs,
+                std::slice::from_ref(&read),
+                limits,
+                &NoSummaryAnswers,
+                &mut memo,
+            );
+            let changed = verdict
+                .changed()
+                .expect("refused verification cannot retain");
+            assert_eq!(changed.key, read);
+            assert_eq!(changed.reason, expected);
+            assert_eq!(changed.reason.stable_label(), "verification_unavailable");
+            assert_eq!(changed.reason.artifact(), artifact);
+            assert!(changed.reason.to_string().contains("optional verification"));
+            assert!(matches!(
+                verify_read_key(
+                    artifact,
+                    &unchanged_analyzer,
+                    &unchanged_facts,
+                    &inputs,
+                    &read,
+                    limits,
+                    &NoSummaryAnswers,
+                    &mut memo,
+                ),
+                KeyVerdict::MissingEvidence(reason) if reason == expected
+            ));
+            let ReadKey::Lookup { kind, question, .. } = &read else {
+                panic!("dispatch records a lookup")
+            };
+            assert_eq!(
+                memo.answer(
+                    &unchanged_analyzer,
+                    *kind,
+                    question,
+                    limits,
+                    &NoSummaryAnswers
+                ),
+                LookupReplayAnswer::Unavailable,
+            );
+        }
     }
     #[test]
     fn changing_a_canonical_import_invalidates_both_module_keys() {

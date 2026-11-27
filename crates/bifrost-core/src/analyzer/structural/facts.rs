@@ -188,6 +188,10 @@ pub struct DeclarationAttributes {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NormalizedNode {
     pub kind: NormalizedKind,
+    /// Optional orthogonal normalized kind this fact also satisfies alongside
+    /// `kind` (for example, an initialized Rust `const_item` or `static_item`
+    /// whose primary kind is `Assignment` and which is also a `Declaration`).
+    pub secondary_kind: Option<NormalizedKind>,
     /// Exact language-neutral value for a boolean-literal fact. `None` for
     /// every other kind and for adapters that do not support this axis.
     pub boolean_value: Option<bool>,
@@ -221,6 +225,11 @@ pub struct NormalizedNode {
     /// The fact's own name span (declared identifier for declarations, the
     /// callee name for calls, field name for field accesses, ...).
     pub name: Option<SourceOccurrenceId>,
+    /// Additional bound name spans on a multi-name binding fact (for example,
+    /// `second` in Go `var first, second int`, Scala `val a, b = 1`, Kotlin
+    /// `val (a, b) = pair`, JS/TS destructuring, or Rust `let (a, b) = pair`).
+    /// Empty for single-name facts.
+    pub extra_names: Vec<SourceOccurrenceId>,
     /// One-past-the-end fact id for this fact's normalized subtree. Facts are
     /// stored in pre-order, so descendants are exactly
     /// `(self_id + 1)..subtree_end`.
@@ -232,6 +241,27 @@ pub struct NormalizedNode {
     /// call whose adapter does not refine call sites — the derivation layer then
     /// keeps the receiver-derived baseline rather than guessing.
     pub call_site: Option<CallSiteFacts>,
+}
+
+impl NormalizedNode {
+    /// Every normalized kind this fact directly carries: its primary kind
+    /// followed by its optional secondary kind.
+    pub fn kinds(&self) -> impl Iterator<Item = NormalizedKind> {
+        std::iter::once(self.kind).chain(self.secondary_kind)
+    }
+
+    /// Single owner for deciding whether this fact satisfies `query_kind`.
+    pub fn satisfies_kind(&self, query_kind: NormalizedKind) -> bool {
+        self.kinds().any(|kind| kind.satisfies(query_kind))
+    }
+
+    /// Single owner for every name occurrence bound by this fact, in source
+    /// order: primary `name` followed by `extra_names`.
+    pub fn name_occurrences(&self) -> impl Iterator<Item = SourceOccurrenceId> + '_ {
+        self.name
+            .into_iter()
+            .chain(self.extra_names.iter().copied())
+    }
 }
 
 /// Sequence syntax directly paired by one multiple assignment.

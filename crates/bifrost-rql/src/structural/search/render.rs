@@ -13,7 +13,7 @@ use super::*;
 use brokk_bifrost_core::admitted_text::AdmittedText;
 use std::sync::Arc;
 
-use brokk_bifrost_tools::site_context::{
+use brokk_bifrost_analysis::site_context::{
     SiteAdmission, SiteAdmissionRefusal, SiteContextView, SiteLocationView, UnrenderedReason,
 };
 
@@ -35,13 +35,17 @@ pub(super) fn public_range(facts: &FileFacts, range: Range) -> CodeQueryRange {
     )
 }
 
-pub(super) fn insert_pipeline_row(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn insert_pipeline_row_budgeted(
     rows: &mut Vec<PipelineRow>,
     indexes: &mut HashMap<PipelineKey, usize>,
     value: PipelineValue,
     traces: Vec<PipelineTrace>,
     provenance_truncated: bool,
-) {
+    rows_reservation: &mut MemoryReservation,
+    index_reservation: &mut MemoryReservation,
+    seed_cache: &mut SeedMemo,
+) -> Result<(), MemoryBudgetExceeded> {
     if let PipelineValue::DispatchTarget(target) = &value
         && !traces.is_empty()
     {
@@ -50,21 +54,35 @@ pub(super) fn insert_pipeline_row(
             let fact = trace.seed.facts.node(trace.seed.fact_match.node);
             let span = trace.seed.fact_match.display_span(&trace.seed.facts);
             target.root_id = match_id(&rel_path_string(&trace.seed.file), fact.kind.label(), span);
-            merge_pipeline_row(
+            let row_value = PipelineValue::DispatchTarget(target);
+            let row_traces = vec![trace];
+            let tracked_bytes = memory_accounting::compute_pipeline_row_tracked_bytes(
+                &row_value,
+                &row_traces,
+                &[],
+                None,
+            );
+            merge_pipeline_row_budgeted(
                 rows,
                 indexes,
                 PipelineRow {
                     call_path_evidence: None,
-                    value: PipelineValue::DispatchTarget(target),
-                    traces: vec![trace],
+                    value: row_value,
+                    traces: row_traces,
                     provenance_truncated,
                     row_projection: Vec::new(),
+                    tracked_bytes,
                 },
-            );
+                rows_reservation,
+                index_reservation,
+                seed_cache,
+            )?;
         }
-        return;
+        return Ok(());
     }
-    merge_pipeline_row(
+    let tracked_bytes =
+        memory_accounting::compute_pipeline_row_tracked_bytes(&value, &traces, &[], None);
+    merge_pipeline_row_budgeted(
         rows,
         indexes,
         PipelineRow {
@@ -73,21 +91,116 @@ pub(super) fn insert_pipeline_row(
             traces,
             provenance_truncated,
             row_projection: Vec::new(),
+            tracked_bytes,
         },
-    );
+        rows_reservation,
+        index_reservation,
+        seed_cache,
+    )
 }
 
-/// Retain the first row's payload and projection while combining all evidence
-/// and bounded provenance for its identity.
-pub(super) fn merge_pipeline_row(
+pub(super) fn merge_pipeline_row_budgeted(
+    rows: &mut Vec<PipelineRow>,
+    indexes: &mut HashMap<PipelineKey, usize>,
+    incoming: PipelineRow,
+    rows_reservation: &mut MemoryReservation,
+    index_reservation: &mut MemoryReservation,
+    seed_cache: &mut SeedMemo,
+) -> Result<(), MemoryBudgetExceeded> {
+    merge_pipeline_row_with_reserved_bytes(
+        rows,
+        indexes,
+        incoming,
+        rows_reservation,
+        index_reservation,
+        0,
+        seed_cache,
+    )
+}
+
+pub(super) fn merge_pipeline_row_with_reserved_bytes(
     rows: &mut Vec<PipelineRow>,
     indexes: &mut HashMap<PipelineKey, usize>,
     mut incoming: PipelineRow,
-) {
+    rows_reservation: &mut MemoryReservation,
+    index_reservation: &mut MemoryReservation,
+    incoming_reserved: usize,
+    seed_cache: &mut SeedMemo,
+) -> Result<(), MemoryBudgetExceeded> {
     let key = incoming.value.key();
     if let Some(&index) = indexes.get(&key) {
         let row = &mut rows[index];
-        row.value.merge_evidence(incoming.value);
+        let old_tracked = row.tracked_bytes;
+        let new_traces_bytes = if incoming
+            .traces
+            .first()
+            .is_some_and(|trace| trace.window_order.is_some())
+        {
+            incoming
+                .traces
+                .iter()
+                .fold(0_usize, |acc, t| acc.saturating_add(t.tracked_bytes))
+        } else {
+            let remaining = MAX_PROVENANCE_TRACES.saturating_sub(row.traces.len());
+            incoming
+                .traces
+                .iter()
+                .take(remaining)
+                .fold(0_usize, |acc, t| acc.saturating_add(t.tracked_bytes))
+        };
+        let extra = new_traces_bytes.saturating_add(
+            incoming
+                .call_path_evidence
+                .as_ref()
+                .map_or(0, memory_accounting::call_path_evidence_bytes),
+        );
+        let mut reserve_extra = |value_growth| {
+            let bytes = extra
+                .saturating_add(value_growth)
+                .saturating_sub(incoming_reserved);
+            reserve_query_bytes(seed_cache, rows_reservation, bytes)?;
+            Ok(bytes)
+        };
+        let extra_reserved = match (&mut row.value, incoming.value) {
+            (
+                PipelineValue::AbsentMemberFinding(existing),
+                PipelineValue::AbsentMemberFinding(other),
+            ) => {
+                // Merge into a candidate so a refusal leaves the retained row intact.
+                let old_value_bytes = memory_accounting::absent_member_finding_bytes(existing);
+                let mut merged = existing.as_ref().clone();
+                merged.merge_evidence(*other);
+                let new_value_bytes = memory_accounting::absent_member_finding_bytes(&merged);
+                let delta = new_value_bytes.saturating_sub(old_value_bytes);
+                let reserved = reserve_extra(delta)?;
+                **existing = merged;
+                reserved
+            }
+            (PipelineValue::CallSite(existing), PipelineValue::CallSite(other)) => {
+                // Compute exact retained growth without cloning before reserving so
+                // a budget refusal leaves the retained row intact and a large row
+                // never allocates an uncharged clone (#15124).
+                let delta = memory_accounting::call_site_merge_growth_bytes(existing, &other);
+                let reserved = reserve_extra(delta)?;
+                existing.merge_evidence(*other);
+                reserved
+            }
+            (PipelineValue::ExpressionSite(existing), PipelineValue::ExpressionSite(other)) => {
+                let delta = memory_accounting::expression_site_merge_growth_bytes(existing, &other);
+                let reserved = reserve_extra(delta)?;
+                existing.merge_evidence(*other);
+                reserved
+            }
+            (existing, other) => {
+                let reserved = reserve_extra(0)?;
+                if let Err(exceeded) = existing.merge_evidence(other, rows_reservation, seed_cache)
+                {
+                    rows_reservation.release(reserved);
+                    return Err(exceeded);
+                }
+                reserved
+            }
+        };
         if let Some(evidence) = incoming.call_path_evidence.take() {
             match &mut row.call_path_evidence {
                 Some(existing) => existing.merge(evidence),
@@ -95,13 +208,44 @@ pub(super) fn merge_pipeline_row(
             }
         }
         merge_pipeline_provenance(row, incoming.traces, incoming.provenance_truncated);
-        return;
+        let actual_tracked = memory_accounting::compute_pipeline_row_tracked_bytes(
+            &row.value,
+            &row.traces,
+            &row.row_projection,
+            row.call_path_evidence.as_ref(),
+        );
+        let reserved_total = old_tracked
+            .saturating_add(incoming_reserved)
+            .saturating_add(extra_reserved);
+        if actual_tracked < reserved_total {
+            rows_reservation.release(reserved_total - actual_tracked);
+        }
+        row.tracked_bytes = actual_tracked;
+        return Ok(());
     }
 
-    incoming.provenance_truncated |= incoming.traces.len() > MAX_PROVENANCE_TRACES;
-    incoming.traces.truncate(MAX_PROVENANCE_TRACES);
+    if incoming.traces.len() > MAX_PROVENANCE_TRACES {
+        incoming.provenance_truncated = true;
+        incoming.traces.truncate(MAX_PROVENANCE_TRACES);
+        incoming.tracked_bytes = memory_accounting::compute_pipeline_row_tracked_bytes(
+            &incoming.value,
+            &incoming.traces,
+            &incoming.row_projection,
+            incoming.call_path_evidence.as_ref(),
+        );
+    }
+    let row_bytes = incoming.tracked_bytes;
+    let key_bytes = memory_accounting::pipeline_key_bytes(&key);
+    let extra = row_bytes.saturating_sub(incoming_reserved);
+    reserve_query_bytes(seed_cache, rows_reservation, extra)?;
+    if let Err(exceeded) = reserve_query_bytes(seed_cache, index_reservation, key_bytes) {
+        rows_reservation.release(extra);
+        return Err(exceeded);
+    }
+    rows_reservation.release(incoming_reserved.saturating_sub(row_bytes));
     indexes.insert(key, rows.len());
     rows.push(incoming);
+    Ok(())
 }
 
 /// Combine bounded contributing provenance without changing either row's value.
@@ -434,8 +578,8 @@ pub(super) fn render_provenance(
         branch: trace.branch.clone(),
         seed: render_seed_ref(&trace.seed, detail),
         steps: trace
-            .steps
-            .iter()
+            .collect_steps()
+            .into_iter()
             .map(|step| CodeQueryProvenanceStep {
                 op: step.op.label(),
                 result: {
@@ -478,6 +622,7 @@ pub(super) fn render_trace_value_ref(
             render_declaration_ref(analyzer, declaration, detail, cache)
         }
         PipelineTraceValue::Semantic(value) => value.public_ref(),
+        PipelineTraceValue::PreparedSemantic(value) => value.public_ref(),
         PipelineTraceValue::File(file) => render_file_ref(file),
         PipelineTraceValue::ReferenceSite(site) => {
             render_reference_site_ref(analyzer, site, detail, cache)
@@ -2777,6 +2922,8 @@ pub(super) fn augment_public_result_with_semantic_overlay(
         result
             .diagnostics
             .push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            origin_paths: DiagnosticOriginPaths::Global,
+            ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
             call_relation_facts: None,
@@ -2805,6 +2952,8 @@ pub(super) fn augment_public_result_with_semantic_overlay(
         result
             .diagnostics
             .push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -2839,6 +2988,8 @@ pub(super) fn augment_public_result_with_semantic_overlay(
             result
                 .diagnostics
                 .push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                    origin_paths: DiagnosticOriginPaths::Global,
+                    ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
                     call_relation_facts: None,
@@ -2865,6 +3016,8 @@ pub(super) fn augment_public_result_with_semantic_overlay(
         result
             .diagnostics
             .push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -3172,6 +3325,12 @@ pub(super) fn render_call_site(
         range: render_source_range(analyzer, &site.0.file, &site.0.range, cache),
         callee_range: render_source_range(analyzer, &site.0.file, &site.0.callee_range, cache),
         caller: render_declaration(analyzer, &caller, detail, cache),
+        enclosing_closure: site
+            .7
+            .map(|closure| super::results::CodeQueryEnclosingClosure {
+                range: render_source_range(analyzer, &site.0.file, &closure.range, cache),
+                callback: closure.callback,
+            }),
         callee: callee
             .as_ref()
             .map(|callee| render_declaration(analyzer, callee, detail, cache)),
@@ -5482,6 +5641,8 @@ pub(super) fn push_broad_query_diagnostic(
 ) {
     note_budget_work(CodeQueryDiagnosticCode::BroadQuery, budget);
     diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -5664,6 +5825,9 @@ pub(super) fn render_match(
         .iter()
         .map(|&span| range_for_span(facts, span))
         .collect::<Vec<_>>();
+    let preferred_binding_name = (fact.has_multiple_names() && fact_match.reported_range.is_some())
+        .then(|| span.text(facts.source()))
+        .filter(|_| fact.name_spans().any(|candidate| candidate == span));
     let decorated_range = if full_detail && !decorator_spans.is_empty() {
         let mut decorated = fact.span();
         for span in decorator_spans {
@@ -5691,7 +5855,13 @@ pub(super) fn render_match(
         decorator_ranges,
         captures,
         enclosing_symbol: cache
-            .enclosing_unit_for_bytes(analyzer, file, span.start_byte, span.end_byte)
+            .enclosing_unit_for_name(
+                analyzer,
+                file,
+                span.start_byte,
+                span.end_byte,
+                preferred_binding_name,
+            )
             .map(|code_unit| code_unit.fq_name()),
         python_import: None,
         heuristic: fact_match.heuristic,
@@ -5793,9 +5963,9 @@ mod site_render_tests {
     use super::*;
     use crate::analyzer::{AnalyzerConfig, Language};
     use crate::structural::search::tests::inline_project::InlineTestProject;
+    use brokk_bifrost_analysis::site_context::{KnownValueView, SiteRoleView, SiteValueView};
     use brokk_bifrost_core::retention_budget::RetentionBudget;
     use brokk_bifrost_test_macros::hardwon;
-    use brokk_bifrost_tools::site_context::{KnownValueView, SiteRoleView, SiteValueView};
 
     const SOURCE: &str = "def f(a, b):\n    pass\n\n\ndef g():\n    f(\"x\", 2)\n";
 

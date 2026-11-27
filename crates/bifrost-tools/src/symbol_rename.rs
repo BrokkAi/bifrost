@@ -403,6 +403,11 @@ fn resolve_rename_target(
             message: "resolved definition identifier does not match selected token".to_string(),
         });
     }
+    // Rename edits the physical declaration and must prove the edit across
+    // all its Cargo placements, even when this reference selects one.
+    if target.has_multiple_rust_placements() {
+        return Ok(target.physical_unit().clone());
+    }
     Ok(target)
 }
 
@@ -459,9 +464,9 @@ fn declaration_target_at_span(
     cursor: &RenameCursorRef<'_>,
 ) -> Option<CodeUnit> {
     let context = DeclarationNameRangeContext::new(cursor.file, cursor.content.to_string());
-    let mut matches = analyzer
-        .declarations(cursor.file)
-        .into_iter()
+    let declarations = analyzer.declarations(cursor.file);
+    let mut matches = declarations
+        .iter()
         .filter(|code_unit| source_identifier_for_target(code_unit) == cursor.identifier)
         .filter(|code_unit| {
             context
@@ -470,13 +475,16 @@ fn declaration_target_at_span(
                 .any(|selection| {
                     selection.start_byte == cursor.start && selection.end_byte == cursor.end
                 })
-        })
-        .collect::<Vec<_>>();
-    if matches.len() == 1 {
-        matches.pop()
-    } else {
-        None
-    }
+        });
+    let first = matches.next()?;
+    let Some(second) = matches.next() else {
+        return Some(first.clone());
+    };
+    let physical = first.physical_unit();
+    // One written declaration may participate in several Cargo targets.
+    // The Rust shadow proof checks the rename in every selected profile.
+    (second.physical_unit() == physical && matches.all(|unit| unit.physical_unit() == physical))
+        .then(|| physical.clone())
 }
 
 struct RenameCursor {
@@ -733,6 +741,7 @@ mod tests {
             result,
             proof_authority: Default::default(),
             graph_failure: None,
+            advisory_diagnostics: Vec::new(),
         }
     }
 

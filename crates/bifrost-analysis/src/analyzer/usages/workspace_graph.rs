@@ -18,12 +18,12 @@ use crate::analyzer::languages::{
     language_support_for_hook,
 };
 use crate::analyzer::primary_range;
-use crate::analyzer::store::StoreError;
 use crate::analyzer::{
     AnalyzerQueryScope, CodeUnit, DeclarationId, IAnalyzer, Language, ProjectFile, Range,
 };
 use crate::cancellation::CancellationToken;
 use crate::hash::{HashMap, HashSet};
+use brokk_bifrost_store_api::error::StoreError;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[doc(hidden)]

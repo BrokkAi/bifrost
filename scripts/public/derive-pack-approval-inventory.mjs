@@ -1,15 +1,20 @@
 #!/usr/bin/env node
 // Re-derives the engine's compiled-in first-party pack approval inventory from
-// the pinned official packs archive and compares it, byte for byte, with the
+// the pinned official packs archives and compares it, byte for byte, with the
 // committed generated file. The inventory bytes ship in the binary; the
-// archive never does.
+// archives never do.
 //
-//   derive-pack-approval-inventory.mjs check  --bifrost BIN [--archive PATH]
-//   derive-pack-approval-inventory.mjs derive --bifrost BIN --output PATH [--archive PATH]
+//   derive-pack-approval-inventory.mjs check  --bifrost BIN [--archive PATH | --archive-dir DIR]
+//   derive-pack-approval-inventory.mjs derive --bifrost BIN --output PATH [--archive PATH | --archive-dir DIR]
 //   derive-pack-approval-inventory.mjs update-pin --tag TAG
 //
+// Offline archives use <archive-dir>/<releaseTag>/<assetName>, for example:
+//   /verified-assets/packs/v0.14.0/bifrost.public.packs-0.14.0-native.tar.gz
+//   derive-pack-approval-inventory.mjs check --bifrost BIN --archive-dir /verified-assets
+//
 // The pin (scripts/public/pack-approval-release.json) names the release tag,
-// asset and archive digest. Without --archive the asset is downloaded from the
+// asset and archive digest, plus retainedReleases (tag/asset/digest only).
+// Without --archive or --archive-dir each asset is downloaded from the
 // pinned repository's release into a fresh temporary directory and verified
 // against the pin before the producer sees it. The producer runs with a
 // minimal environment and a scratch working directory: no repository
@@ -29,6 +34,13 @@ const repoRoot = path.resolve(here, "..", "..");
 const defaultPinPath = path.join(here, "pack-approval-release.json");
 const SHA256 = /^[0-9a-f]{64}$/u;
 const TAG = /^packs\/v\d+\.\d+\.\d+$/u;
+const REPOSITORIES = {
+  "public-semantic-packs": "BrokkAi/bifrost-packs",
+  "private-semantic-packs": "BrokkAi/bifrost-premium-packs",
+  "engine-semantic-packs": "BrokkAi/bifrost",
+};
+const INVENTORY_FORMAT = "bifrost.first-party-release-inventory";
+const compareTags = (a, b) => a.releaseTag < b.releaseTag ? -1 : a.releaseTag > b.releaseTag ? 1 : 0;
 const MAX_ARCHIVE_BYTES = 512 * 1024 * 1024;
 
 export function readPin(pinPath = defaultPinPath) {
@@ -38,10 +50,32 @@ export function readPin(pinPath = defaultPinPath) {
       throw new Error(`${pinPath}: missing ${key}`);
     }
   }
-  if (!SHA256.test(pin.archiveSha256)) throw new Error(`${pinPath}: archiveSha256 must be 64 lowercase hex digits`);
-  if (!TAG.test(pin.releaseTag)) throw new Error(`${pinPath}: releaseTag must look like packs/vX.Y.Z`);
-  if (pin.assetName.includes("/") || pin.assetName.includes("..")) throw new Error(`${pinPath}: bad assetName`);
+  if (!Object.hasOwn(REPOSITORIES, pin.channel) || REPOSITORIES[pin.channel] !== pin.repository) {
+    throw new Error(`${pinPath}: invalid official channel/repository`);
+  }
+  if (pin.retainedReleases !== undefined && !Array.isArray(pin.retainedReleases)) {
+    throw new Error(`${pinPath}: retainedReleases must be an array`);
+  }
+  const tags = new Set();
+  for (const release of releasePins(pin)) {
+    if (typeof release.archiveSha256 !== "string" || !SHA256.test(release.archiveSha256)) throw new Error(`${pinPath}: archiveSha256 must be 64 lowercase hex digits`);
+    if (typeof release.releaseTag !== "string" || !TAG.test(release.releaseTag)) throw new Error(`${pinPath}: releaseTag must look like packs/vX.Y.Z`);
+    if (typeof release.assetName !== "string" || !release.assetName || /[/\\]/u.test(release.assetName) || release.assetName.includes("..")) {
+      throw new Error(`${pinPath}: bad assetName`);
+    }
+    if (tags.has(release.releaseTag)) throw new Error(`${pinPath}: duplicate release tag ${release.releaseTag}`);
+    tags.add(release.releaseTag);
+  }
   return pin;
+}
+
+function releasePins(pin) {
+  return [pin, ...(pin.retainedReleases ?? []).map((release) => {
+    if (!release || Object.keys(release).some((key) => !["releaseTag", "assetName", "archiveSha256"].includes(key))) {
+      throw new Error("retained release requires only releaseTag, assetName and archiveSha256");
+    }
+    return { channel: pin.channel, repository: pin.repository, ...release };
+  })];
 }
 
 export function assetUrl(pin) {
@@ -111,27 +145,57 @@ function minimalEnv() {
   return env;
 }
 
-export async function checkInventory({ bifrost, pinPath, archiveOverride, root = repoRoot }) {
+export async function checkInventory({ bifrost, pinPath, archiveOverride, archiveDir, root = repoRoot }) {
   const pin = readPin(pinPath);
   const committedPath = path.resolve(root, pin.inventoryPath);
   if (!fs.existsSync(committedPath)) {
     throw new Error(`committed inventory ${pin.inventoryPath} does not exist`);
   }
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "bifrost-pack-approval-"));
-  try {
-    const archive = await obtainArchive(pin, scratch, archiveOverride);
-    const derived = await deriveInventory({ bifrost, pin, archivePath: archive, scratch });
-    const committed = fs.readFileSync(committedPath);
-    if (!derived.equals(committed)) {
-      throw new Error(
-        `${pin.inventoryPath} drifted from ${pin.releaseTag}: committed ${sha(committed)}, re-derived ${sha(derived)}. ` +
-          "Regenerate it with derive-pack-approval-inventory.mjs derive.",
-      );
-    }
-    return { releaseTag: pin.releaseTag, inventorySha256: sha(derived) };
-  } finally {
-    fs.rmSync(scratch, { recursive: true, force: true });
+  const derived = await generateInventory({ bifrost, pin, archiveOverride, archiveDir });
+  const committed = fs.readFileSync(committedPath);
+  if (!derived.equals(committed)) {
+    throw new Error(
+      `${pin.inventoryPath} drifted from ${pin.releaseTag}: committed ${sha(committed)}, re-derived ${sha(derived)}. ` +
+        "Regenerate it with derive-pack-approval-inventory.mjs derive.",
+    );
   }
+  return { releaseTag: pin.releaseTag, releaseTags: releasePins(pin).sort(compareTags).map((release) => release.releaseTag), inventorySha256: sha(derived) };
+}
+
+/** Derive every pinned release before returning any combined output bytes. */
+export async function generateInventory({ bifrost, pin, archiveOverride, archiveDir }) {
+  const pins = releasePins(pin).sort(compareTags);
+  if (archiveOverride && (archiveDir || pins.length !== 1)) {
+    throw new Error("--archive requires a singleton pin and cannot be combined with --archive-dir");
+  }
+  const releases = [];
+  let singleton;
+  for (const release of pins) {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "bifrost-pack-approval-"));
+    try {
+      const override = archiveDir ? path.resolve(archiveDir, release.releaseTag, release.assetName) : archiveOverride;
+      const archive = await obtainArchive(release, scratch, override);
+      const bytes = await deriveInventory({ bifrost, pin: release, archivePath: archive, scratch });
+      const document = JSON.parse(bytes);
+      const entry = document?.releases?.[0];
+      if (document?.format !== INVENTORY_FORMAT || document.schema_version !== 1 ||
+          !Array.isArray(document.releases) || document.releases.length !== 1 ||
+          !entry || entry.channel !== release.channel.replaceAll("-", "_") ||
+          entry.repository !== release.repository || entry.tag !== release.releaseTag ||
+          entry.archive_sha256 !== release.archiveSha256 || !Array.isArray(entry.manifests)) {
+        throw new Error(`producer inventory schema or provenance does not match ${release.releaseTag}`);
+      }
+      releases.push(entry);
+      singleton = bytes;
+    } finally {
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  }
+  // All pins inherit one channel/repository and have unique tags, so tag order
+  // is the full Rust release ordering. Nested ordering belongs to the producer.
+  return releases.length === 1 ? singleton : Buffer.from(`${JSON.stringify({
+    format: INVENTORY_FORMAT, schema_version: 1, releases,
+  }, null, 2)}\n`);
 }
 
 function sha(bytes) {
@@ -142,13 +206,22 @@ export async function updatePin({ tag, pinPath = defaultPinPath, fetchText, fetc
   if (!TAG.test(tag)) throw new Error("--tag must look like packs/vX.Y.Z");
   const old = readPin(pinPath);
   const version = tag.slice("packs/v".length);
-  const assetName = old.assetName.replace(/-\d+\.\d+\.\d+-native/u, `-${version}-native`);
+  const known = releasePins(old).find((release) => release.releaseTag === tag);
+  const assetName = known?.assetName ?? old.assetName.replace(/-\d+\.\d+\.\d+-native/u, `-${version}-native`);
   const pin = { ...old, releaseTag: tag, assetName };
   const sidecar = (await fetchText(`${assetUrl(pin)}.sha256`)).trim().split(/\s+/u)[0];
   if (!SHA256.test(sidecar)) throw new Error(`published checksum for ${assetName} is malformed`);
   const bytes = await fetchBytes(assetUrl(pin));
   if (sha(bytes) !== sidecar) throw new Error(`downloaded ${assetName} does not match its published checksum`);
+  if (known && known.archiveSha256 !== sidecar) {
+    throw new Error(`published digest changed for pinned tag ${tag}`);
+  }
+  if (tag === old.releaseTag) return old;
   pin.archiveSha256 = sidecar;
+  pin.retainedReleases = releasePins(old)
+    .filter((release) => release.releaseTag !== tag)
+    .map(({ releaseTag, assetName, archiveSha256 }) => ({ releaseTag, assetName, archiveSha256 }))
+    .sort(compareTags);
   fs.writeFileSync(pinPath, `${JSON.stringify(pin, null, 2)}\n`);
   return pin;
 }
@@ -164,7 +237,7 @@ function parseArgs(argv) {
 }
 
 function usage() {
-  return "usage: derive-pack-approval-inventory.mjs (check --bifrost BIN [--archive PATH] | derive --bifrost BIN --output PATH [--archive PATH] | update-pin --tag TAG)";
+  return "usage: derive-pack-approval-inventory.mjs (check --bifrost BIN [--archive PATH | --archive-dir DIR] | derive --bifrost BIN --output PATH [--archive PATH | --archive-dir DIR] | update-pin --tag TAG)";
 }
 
 async function main() {
@@ -176,20 +249,19 @@ async function main() {
       bifrost: path.resolve(options.bifrost),
       pinPath,
       archiveOverride: options.archive && path.resolve(options.archive),
+      archiveDir: options["archive-dir"] && path.resolve(options["archive-dir"]),
     });
-    console.log(`pack approval inventory matches ${result.releaseTag} (${result.inventorySha256})`);
+    console.log(`pack approval inventory matches ${result.releaseTags.join(", ")} (${result.inventorySha256})`);
   } else if (command === "derive") {
     if (!options.bifrost || !options.output) throw new Error(usage());
     const pin = readPin(pinPath);
-    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "bifrost-pack-approval-"));
-    try {
-      const archive = await obtainArchive(pin, scratch, options.archive && path.resolve(options.archive));
-      const bytes = await deriveInventory({ bifrost: path.resolve(options.bifrost), pin, archivePath: archive, scratch });
-      fs.writeFileSync(path.resolve(options.output), bytes);
-      console.log(`wrote ${options.output} (${sha(bytes)})`);
-    } finally {
-      fs.rmSync(scratch, { recursive: true, force: true });
-    }
+    const bytes = await generateInventory({
+      bifrost: path.resolve(options.bifrost), pin,
+      archiveOverride: options.archive && path.resolve(options.archive),
+      archiveDir: options["archive-dir"] && path.resolve(options["archive-dir"]),
+    });
+    fs.writeFileSync(path.resolve(options.output), bytes);
+    console.log(`wrote ${options.output} (${sha(bytes)})`);
   } else if (command === "update-pin") {
     if (!options.tag) throw new Error(usage());
     const pin = await updatePin({

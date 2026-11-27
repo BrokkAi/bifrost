@@ -5,13 +5,28 @@ use crate::analyzer::store::StoreError;
 use crate::hash::{HashMap, HashSet};
 use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
 
+/// What only this reader can move under a mutation scan: the summary and
+/// profile it was asked about, its scope and staged rows, and its own TEMP
+/// schema, unowned-write and rollback witnesses. Any difference means the
+/// scan's inputs changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MutationAuthority {
     summary: i64,
     profile: super::super::python_lexical::PythonBindingProfile,
     scope: [u8; 32],
     stages: (u64, u64),
-    selected: crate::analyzer::store::resolution_selection::SelectedResolutionReadStamp,
+    temp_schema_version: i64,
+    unowned_changes: u64,
+    rolled_back: bool,
+}
+
+/// The main database as this reader last saw it. Every commit by another
+/// connection moves it, whatever that commit wrote, so a difference is a
+/// question for the selection's revalidation and never an answer by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MainPublication {
+    data_version: i64,
+    schema_version: i64,
 }
 
 impl MutationAuthority {
@@ -21,14 +36,71 @@ impl MutationAuthority {
         >,
         summary: i64,
         profile: super::super::python_lexical::PythonBindingProfile,
-    ) -> Result<Self> {
-        Ok(Self {
-            summary,
-            profile,
-            scope: selection.scope_identity(),
-            stages: selection.staged_read_epoch(),
-            selected: selection.read_change_stamp()?,
-        })
+    ) -> Result<(Self, MainPublication)> {
+        let stamp = selection.read_change_stamp()?;
+        Ok((
+            Self {
+                summary,
+                profile,
+                scope: selection.scope_identity(),
+                stages: selection.staged_read_epoch(),
+                temp_schema_version: stamp.temp_schema_version,
+                unowned_changes: stamp.unowned_changes,
+                rolled_back: stamp.rolled_back,
+            },
+            MainPublication {
+                data_version: stamp.main_data_version,
+                schema_version: stamp.main_schema_version,
+            },
+        ))
+    }
+
+    /// Fail closed unless the scan's inputs are still the captured ones.
+    ///
+    /// #14715: policies evaluated in one process share the store, and each
+    /// publishes lazily through the writer. The operation's stamp memo hides
+    /// those commits from interior reads only until the next boundary that
+    /// clears it: the lazy TEMP schema of a cold reader's first typed read,
+    /// a derivation read, a stage pause. A scan that outlives one boundary
+    /// then sees `main.data_version` move over unchanged inputs. Selected
+    /// main facts are content addressed and the mounts live in TEMP: the
+    /// commit says nothing about them. The exact finish revalidation does, as
+    /// it does for a reader binding, and `main` then remembers the state it
+    /// proved so the next read costs no SQL.
+    fn validate(
+        &self,
+        selection: &crate::analyzer::store::resolution_selection::SelectedResolutionMountInventory<
+            '_,
+        >,
+        main: &std::cell::Cell<MainPublication>,
+        cancellation: &CancellationToken,
+        stale: &'static str,
+    ) -> Result<()> {
+        use crate::analyzer::store::resolution_selection::SelectedResolutionRevalidationOutcome;
+        let (current, current_main) = Self::current(selection, self.summary, self.profile)?;
+        if current != *self {
+            return Err(StoreError::stale_resolution(format!(
+                "{stale}: captured {self:?}, current {current:?}"
+            )));
+        }
+        if current_main == main.get() {
+            return Ok(());
+        }
+        match selection.revalidate(cancellation)? {
+            SelectedResolutionRevalidationOutcome::Current => {
+                // Revalidation read a stamp at least as new as `current_main`.
+                // Recording the older one is sound: an equal later read proves
+                // no commit since, and a newer one revalidates again.
+                main.set(current_main);
+                Ok(())
+            }
+            SelectedResolutionRevalidationOutcome::Stale(reason) => {
+                Err(StoreError::stale_resolution(format!("{stale}: {reason:?}")))
+            }
+            SelectedResolutionRevalidationOutcome::Cancelled => {
+                Err(StoreError::cancelled("Python mutation read cancelled"))
+            }
+        }
     }
 }
 
@@ -37,6 +109,7 @@ impl MutationAuthority {
 #[derive(Clone, Debug)]
 pub(in crate::analyzer::store::resolution_operation) struct PythonMutationReadGuard {
     authority: MutationAuthority,
+    main: std::cell::Cell<MainPublication>,
     quality: MutationQuality,
     operation: std::sync::Weak<crate::analyzer::resolution::SelectedDemandState>,
 }
@@ -47,6 +120,7 @@ impl PythonMutationReadGuard {
         ready: &ReadySelectedResolution<'_, '_>,
         cancellation: &CancellationToken,
     ) -> Result<()> {
+        const STALE: &str = "Python mutation header belongs to stale selected inputs";
         if cancellation.is_cancelled() {
             return Err(StoreError::cancelled(
                 "Python mutation header read cancelled",
@@ -58,22 +132,14 @@ impl PythonMutationReadGuard {
                 .ok_or_else(|| super::super::missing_read_reuse_authority("Python mutation"))?,
             self.quality,
         );
-        if self.authority
-            != MutationAuthority::current(
-                &ready.inventory,
-                self.authority.summary,
-                self.authority.profile,
-            )?
-            || !std::sync::Weak::ptr_eq(
-                &self.operation,
-                &std::sync::Arc::downgrade(&ready.operation_demand_state),
-            )
-        {
-            return Err(StoreError::stale_resolution(
-                "Python mutation header belongs to stale selected inputs",
-            ));
+        if !std::sync::Weak::ptr_eq(
+            &self.operation,
+            &std::sync::Arc::downgrade(&ready.operation_demand_state),
+        ) {
+            return Err(StoreError::stale_resolution(STALE));
         }
-        Ok(())
+        self.authority
+            .validate(&ready.inventory, &self.main, cancellation, STALE)
     }
 }
 
@@ -132,6 +198,7 @@ pub struct PythonMutationQuery<'query, 'store> {
     session: &'query ResolutionSession,
     cancellation: &'query CancellationToken,
     authority: MutationAuthority,
+    main: std::cell::Cell<MainPublication>,
     // Weak witnesses on delayed derived rows keep this allocation identity
     // distinct even after the original operation is dropped.
     owner: std::rc::Rc<()>,
@@ -140,6 +207,14 @@ pub struct PythonMutationQuery<'query, 'store> {
 }
 
 impl<'query, 'store> PythonMutationQuery<'query, 'store> {
+    /// The store's content-keyed cache budget, for per-blob reads that this
+    /// query's callers repeat (for example Python binding rows).
+    pub(in crate::analyzer::store) fn cache_budget(
+        &self,
+    ) -> &'store crate::analyzer::store::cache_budget::StoreCacheBudget {
+        &self.store.cache_budget
+    }
+
     pub(in crate::analyzer::store::resolution_operation) fn new(
         ready: &'query ReadySelectedResolution<'store, '_>,
         summary: i64,
@@ -148,6 +223,7 @@ impl<'query, 'store> PythonMutationQuery<'query, 'store> {
         cancellation: &'query CancellationToken,
     ) -> Result<Self> {
         let selection = &*ready.inventory;
+        let (authority, main) = MutationAuthority::current(selection, summary, profile)?;
         Ok(Self {
             selection,
             store: ready.store,
@@ -156,7 +232,8 @@ impl<'query, 'store> PythonMutationQuery<'query, 'store> {
                 .ok_or_else(|| super::super::missing_read_reuse_authority("Python mutation"))?,
             session,
             cancellation,
-            authority: MutationAuthority::current(selection, summary, profile)?,
+            authority,
+            main: std::cell::Cell::new(main),
             owner: std::rc::Rc::new(()),
             operation: std::sync::Arc::downgrade(&ready.operation_demand_state),
             outcome: std::cell::RefCell::new(None),
@@ -170,17 +247,12 @@ impl<'query, 'store> PythonMutationQuery<'query, 'store> {
         if self.cancellation.is_cancelled() {
             return Err(StoreError::cancelled("Python mutation read cancelled"));
         }
-        let current = MutationAuthority::current(
+        self.authority.validate(
             self.selection,
-            self.authority.summary,
-            self.authority.profile,
-        )?;
-        if current != self.authority {
-            return Err(StoreError::stale_resolution(
-                "Python mutation inputs changed during the operation",
-            ));
-        }
-        Ok(())
+            &self.main,
+            self.cancellation,
+            "Python mutation inputs changed during the operation",
+        )
     }
 
     pub(crate) fn validate_current_use(&self) -> Result<()> {
@@ -196,6 +268,7 @@ impl<'query, 'store> PythonMutationQuery<'query, 'store> {
         let quality = self.with_outcome(|outcome| Ok(outcome.quality))?;
         Ok(PythonMutationReadGuard {
             authority: self.authority,
+            main: self.main.clone(),
             quality,
             operation: self.operation.clone(),
         })
@@ -895,6 +968,12 @@ pub(in crate::analyzer::store::resolution_operation) fn prove(
     answers: &[(DemandReferenceKey, &FactResolutionAnswer)],
 ) -> Result<OperationProof> {
     row.validate(rules)?;
+    if !matches!(row.form, 0..=7) {
+        return Err(StoreError::corrupt(format!(
+            "invalid Python member operation form {}",
+            row.form
+        )));
+    }
     if row.instance_receiver {
         return Ok(OperationProof::Instance(ResolutionCompletion::Complete));
     }
@@ -995,7 +1074,12 @@ pub(in crate::analyzer::store::resolution_operation) fn prove(
         let expected = match row.form {
             1 => builtin(rules.ready, "setattr"),
             2 => builtin(rules.ready, "delattr"),
-            _ => None,
+            0 | 3..=7 => None,
+            other => {
+                return Err(StoreError::corrupt(format!(
+                    "invalid Python member operation form {other}"
+                )));
+            }
         };
         if selected.binding().completion() == &ResolutionCompletion::Complete
             && let [target] = selected.binding().targets()
@@ -1338,6 +1422,11 @@ fn read_structural_mutations(
             };
 
             for (blob, receiver, slot, name_kind, names, mount, site, form) in rows {
+                if !matches!(form, 0..=7) {
+                    return Err(StoreError::corrupt(format!(
+                        "invalid Python structural mutation form {form}"
+                    )));
+                }
                 if cancellation.is_cancelled() {
                     return Err(StoreError::cancelled("module mutation scan cancelled"));
                 }
@@ -1802,6 +1891,8 @@ mod tests {
         session: &'query ResolutionSession,
         cancellation: &'query CancellationToken,
     ) -> Result<PythonMutationQuery<'query, 'store>> {
+        let (authority, main) =
+            MutationAuthority::current(selection, 9575, PythonBindingProfile::Runtime).unwrap();
         Ok(PythonMutationQuery {
             selection,
             store,
@@ -1810,21 +1901,22 @@ mod tests {
             })?,
             session,
             cancellation,
-            authority: MutationAuthority::current(selection, 9575, PythonBindingProfile::Runtime)
-                .unwrap(),
+            authority,
+            main: std::cell::Cell::new(main),
             owner: std::rc::Rc::new(()),
             operation: std::sync::Weak::new(),
             outcome: std::cell::RefCell::new(None),
         })
     }
 
-    #[test]
-    #[hardwon("#9575: Python mutation reads reused results without dependency evidence")]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
-    )]
-    fn python_import_mutation_reads_recheck_selected_context() {
+    /// One selected Python blob with a published mutation (`setattr`-form
+    /// operation 9575 naming `before`) and the environment summary 9575 that
+    /// owns it.
+    fn published_mutation_fixture() -> (
+        AnalyzerStore,
+        crate::analyzer::store::WorkspaceId,
+        crate::analyzer::store::WorkspaceSnapshots,
+    ) {
         let (store, workspace, snapshots) = qualifier_completion_gap_fixture_in_language(
             AnalyzerStore::open_ephemeral().unwrap(),
             Language::Python,
@@ -1864,6 +1956,218 @@ mod tests {
             tx.execute("INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,blob_id,rel_path,source_role) VALUES(9575,0,?1,'fixture.python','source')", [blob]).unwrap();
             tx.commit().unwrap();
         });
+        (store, workspace, snapshots)
+    }
+
+    #[test]
+    #[hardwon(
+        "#15587: a persisted Python member operation form outside its vocabulary was read as an ordinary write"
+    )]
+    fn corrupt_member_operation_form_fails_closed_while_the_check_constraint_exists() {
+        use super::super::super::{
+            SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+        };
+        let (store, workspace, snapshots) = published_mutation_fixture();
+        store.conn.execute_fixture(|connection| {
+            connection
+                .execute_batch("PRAGMA ignore_check_constraints=ON")
+                .unwrap();
+            connection
+                .execute("UPDATE python_member_operations SET form=99", [])
+                .unwrap();
+            connection
+                .execute_batch("PRAGMA ignore_check_constraints=OFF")
+                .unwrap();
+        });
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Python);
+        let cancellation = CancellationToken::new();
+        let services = MutationServices::default();
+        let languages = [SelectedResolutionLanguage::new("python", Language::Python)];
+        let SelectedResolutionOperationOpenOutcome::Ready(selected) = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_read_reuse(&services),
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("published Python fixture must open a selected operation");
+        };
+        let session = ResolutionSession::unbounded();
+        let mutations = PythonMutationQuery::new(
+            &selected.ready,
+            9575,
+            PythonBindingProfile::Runtime,
+            &session,
+            &cancellation,
+        )
+        .unwrap();
+        let error = mutations
+            .dynamic_receiver_obligation()
+            .expect_err("a corrupt operation form must fail the structural mutation read");
+        assert!(error.is_corrupt(), "{error:?}");
+        assert!(error.to_string().contains("form 99"), "{error}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#14715: another policy's publication failed Python mutation reads with StaleResolution"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn python_mutation_reads_survive_unrelated_main_publications() {
+        use super::super::super::{
+            SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+        };
+        let (store, workspace, snapshots) = published_mutation_fixture();
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Python);
+        let cancellation = CancellationToken::new();
+        let services = MutationServices::default();
+        let languages = [SelectedResolutionLanguage::new("python", Language::Python)];
+        let SelectedResolutionOperationOpenOutcome::Ready(selected) = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_read_reuse(&services),
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("published Python fixture must open a selected operation");
+        };
+        let inventory = &selected.ready.inventory;
+        let session = ResolutionSession::unbounded();
+        let mutations = PythonMutationQuery::new(
+            &selected.ready,
+            9575,
+            PythonBindingProfile::Runtime,
+            &session,
+            &cancellation,
+        )
+        .unwrap();
+        assert!(mutations.dynamic_receiver_obligation().unwrap().is_none());
+        let class = mutations.outcome.borrow().as_ref().unwrap().rows[0].classes[0];
+        let rows = mutations.operations_for_owners("before", &[class]).unwrap();
+        assert_eq!(rows.len(), 1);
+        let guard = mutations.derived_read_guard().unwrap();
+        let still_answers = |step: &str| {
+            assert_eq!(
+                mutations
+                    .operations_for_owners("before", &[class])
+                    .unwrap_or_else(|error| panic!("{step}: {error:?}"))
+                    .len(),
+                1,
+                "{step}"
+            );
+            mutations
+                .validate_witness(&rows[0].witness)
+                .unwrap_or_else(|error| panic!("{step}: {error:?}"));
+            guard
+                .validate_current_use(&selected.ready, &cancellation)
+                .unwrap_or_else(|error| panic!("{step}: {error:?}"));
+        };
+
+        // Another policy's writer commits, as lazy publication does, without
+        // touching a selected row. The operation's stamp memo hides the commit
+        // from interior reads.
+        store.advance_data_version_for_test();
+        still_answers("memoized stamp");
+
+        // The reader's first typed read creates its lazy TEMP schema, which
+        // clears the memo: the next mutation read sees the commit. This is the
+        // order a cold policy process lost.
+        let generic_formals_exist = || -> bool {
+            inventory
+                .connection()
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema
+                     WHERE name='selected_resolution_stage_generic_formals')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert!(!generic_formals_exist(), "the boundary must still be ahead");
+        inventory
+            .ensure_generic_formals_schema(inventory.connection())
+            .unwrap();
+        assert!(generic_formals_exist());
+        still_answers("after the lazy TEMP schema");
+
+        // A nested derivation demand is a boundary too: its read clears the
+        // memo, and the reader's first statement inside the snapshot sees a
+        // commit that landed before it.
+        store.advance_data_version_for_test();
+        let lease = inventory
+            .derivation_read()
+            .unwrap()
+            .expect("no crate stage holds this reader");
+        still_answers("inside the derivation read");
+
+        // The demand ends, and a second commit lands before the next read.
+        store.advance_data_version_for_test();
+        drop(lease);
+        still_answers("after the derivation read");
+
+        // A commit that does change a selected input still fails closed, for
+        // the scan, its rows and the derived header alike.
+        store.conn.execute(|conn| {
+            assert_eq!(
+                conn.execute(
+                    "UPDATE resolution_producer_epochs SET producer_epoch='14715-other'
+                     WHERE lang='python'",
+                    [],
+                )
+                .unwrap(),
+                1
+            );
+        });
+        drop(
+            inventory
+                .derivation_read()
+                .unwrap()
+                .expect("no crate stage holds this reader"),
+        );
+        assert!(
+            mutations
+                .operations_for_owners("before", &[class])
+                .is_err_and(|error| error.is_stale_resolution())
+        );
+        assert!(
+            mutations
+                .validate_witness(&rows[0].witness)
+                .is_err_and(|error| error.is_stale_resolution())
+        );
+        assert!(
+            guard
+                .validate_current_use(&selected.ready, &cancellation)
+                .is_err_and(|error| error.is_stale_resolution())
+        );
+    }
+
+    #[test]
+    #[hardwon("#9575: Python mutation reads reused results without dependency evidence")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn python_import_mutation_reads_recheck_selected_context() {
+        let (store, workspace, snapshots) = published_mutation_fixture();
 
         let cancellation = CancellationToken::new();
         let languages = [SelectedResolutionLanguage::new("python", Language::Python)];

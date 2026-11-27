@@ -138,7 +138,8 @@ pub fn lowest_schema_version(
         "lowest_schema_version is for version-independent packs, found schema {}",
         pack.schema_version
     );
-    let (diagnostics, required, _) = validate_pack_internal(pack, validation_limits(options), true);
+    let (diagnostics, required, _, _) =
+        validate_pack_internal(pack, validation_limits(options), true);
     if diagnostics.is_empty() {
         Ok(required)
     } else {
@@ -361,10 +362,8 @@ fn deflate(bytes: &[u8]) -> Result<Vec<u8>, ArtifactError> {
     let mut encoder = DeflateEncoder::new(Vec::new(), Compression::new(6));
     encoder
         .write_all(bytes)
-        .map_err(|error| ArtifactError::Decompression(error.to_string()))?;
-    encoder
-        .finish()
-        .map_err(|error| ArtifactError::Decompression(error.to_string()))
+        .map_err(ArtifactError::Decompression)?;
+    encoder.finish().map_err(ArtifactError::Decompression)
 }
 
 fn compression_is_worthwhile(raw: usize, compressed: usize) -> bool {
@@ -480,6 +479,10 @@ pub(crate) fn normalize(mut pack: AuthoredSemanticModelPack) -> AuthoredSemantic
                 for fact in &mut *members {
                     fact.aliases.sort_unstable();
                     fact.aliases.dedup();
+                    if let Some(bounds) = &mut fact.inherent_impl_bounds {
+                        bounds.sort_by_cached_key(canonical_sort_key);
+                        bounds.dedup();
+                    }
                     normalize_guard(fact.guard.as_mut());
                 }
                 types.sort_by(|left, right| left.id.cmp(&right.id));

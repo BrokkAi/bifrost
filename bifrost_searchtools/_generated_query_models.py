@@ -98,6 +98,7 @@ class CodeQueryDiagnosticCode(StrEnum):
     QUALIFYING_TYPE_UNRESOLVED = 'qualifying_type_unresolved'
     STRUCTURAL_ROLE_COVERAGE_INCOMPLETE = 'structural_role_coverage_incomplete'
     MISSING_STRUCTURAL_ADAPTER = 'missing_structural_adapter'
+    SOURCE_ADMISSION_REFUSED = 'source_admission_refused'
     RECOVERED_SYNTAX_INCOMPLETE = 'recovered_syntax_incomplete'
     UNSUPPORTED_IMPORT_ANALYSIS = 'unsupported_import_analysis'
     DYNAMIC_IMPORT_TARGET = 'dynamic_import_target'
@@ -523,6 +524,18 @@ class CodeQueryAbsentMemberWitness:
     @classmethod
     def from_dict(cls, data: Any) -> CodeQueryAbsentMemberWitness:
         return _decode_code_query_absent_member_witness(data, 'CodeQueryAbsentMemberWitness')
+
+
+@dataclass(frozen=True)
+class CodeQueryAmbiguitySite:
+    end_byte: int | None
+    owner_fq_name: str | None
+    path: str
+    start_byte: int | None
+
+    @classmethod
+    def from_dict(cls, data: Any) -> CodeQueryAmbiguitySite:
+        return _decode_code_query_ambiguity_site(data, 'CodeQueryAmbiguitySite')
 
 
 @dataclass(frozen=True)
@@ -991,6 +1004,7 @@ class CodeQueryCallSite:
     caller_parameter_identity: str | None
     completeness: str
     coverage: str
+    enclosing_closure: CodeQueryEnclosingClosure | None
     language: str
     path: str
     program_point_id: str | None
@@ -1561,6 +1575,7 @@ class CodeQueryDetachedTaskTransfer:
 
 @dataclass(frozen=True)
 class CodeQueryDiagnostic:
+    ambiguity_sites: list[CodeQueryAmbiguitySite]
     branch: list[int]
     cause_codes: list[CodeQueryDiagnosticCode]
     code: CodeQueryDiagnosticCode
@@ -1631,6 +1646,16 @@ class CodeQueryDispatchTarget:
     @classmethod
     def from_dict(cls, data: Any) -> CodeQueryDispatchTarget:
         return _decode_code_query_dispatch_target(data, 'CodeQueryDispatchTarget')
+
+
+@dataclass(frozen=True)
+class CodeQueryEnclosingClosure:
+    callback: bool
+    range: CodeQueryRange
+
+    @classmethod
+    def from_dict(cls, data: Any) -> CodeQueryEnclosingClosure:
+        return _decode_code_query_enclosing_closure(data, 'CodeQueryEnclosingClosure')
 
 
 @dataclass(frozen=True)
@@ -6334,6 +6359,45 @@ def _decode_code_query_absent_member_witness(value: Any, prefix: str = 'CodeQuer
         provenance_truncated=provenance_truncated_value,
     )
 
+def _decode_code_query_ambiguity_site(value: Any, prefix: str = 'CodeQueryAmbiguitySite') -> CodeQueryAmbiguitySite:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'end_byte',
+        'owner_fq_name',
+        'path',
+        'start_byte',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'path',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    if 'end_byte' in value:
+        end_byte_value = _decode_defs_code_query_ambiguity_site_properties_end_byte(value['end_byte'], f"{prefix}.end_byte")
+    else:
+        end_byte_value = None
+    if 'owner_fq_name' in value:
+        owner_fq_name_value = _decode_defs_code_query_ambiguity_site_properties_owner_fq_name(value['owner_fq_name'], f"{prefix}.owner_fq_name")
+    else:
+        owner_fq_name_value = None
+    path_value = _decode_string(value['path'], f"{prefix}.path")
+    if 'start_byte' in value:
+        start_byte_value = _decode_defs_code_query_ambiguity_site_properties_start_byte(value['start_byte'], f"{prefix}.start_byte")
+    else:
+        start_byte_value = None
+    return CodeQueryAmbiguitySite(
+        end_byte=end_byte_value,
+        owner_fq_name=owner_fq_name_value,
+        path=path_value,
+        start_byte=start_byte_value,
+    )
+
 def _decode_code_query_assignment_relation(value: Any, prefix: str = 'CodeQueryAssignmentRelation') -> CodeQueryAssignmentRelation:
     if not isinstance(value, dict):
         raise TypeDecoderError(f"{prefix}: expected object")
@@ -8236,6 +8300,7 @@ def _decode_code_query_call_site(value: Any, prefix: str = 'CodeQueryCallSite') 
         'caller_parameter_identity',
         'completeness',
         'coverage',
+        'enclosing_closure',
         'language',
         'path',
         'program_point_id',
@@ -8295,6 +8360,10 @@ def _decode_code_query_call_site(value: Any, prefix: str = 'CodeQueryCallSite') 
         caller_parameter_identity_value = None
     completeness_value = _decode_string(value['completeness'], f"{prefix}.completeness")
     coverage_value = _decode_string(value['coverage'], f"{prefix}.coverage")
+    if 'enclosing_closure' in value:
+        enclosing_closure_value = _decode_defs_code_query_result_item_union_17_properties_enclosing_closure(value['enclosing_closure'], f"{prefix}.enclosing_closure")
+    else:
+        enclosing_closure_value = None
     language_value = _decode_string(value['language'], f"{prefix}.language")
     path_value = _decode_string(value['path'], f"{prefix}.path")
     if 'program_point_id' in value:
@@ -8347,6 +8416,7 @@ def _decode_code_query_call_site(value: Any, prefix: str = 'CodeQueryCallSite') 
         caller_parameter_identity=caller_parameter_identity_value,
         completeness=completeness_value,
         coverage=coverage_value,
+        enclosing_closure=enclosing_closure_value,
         language=language_value,
         path=path_value,
         program_point_id=program_point_id_value,
@@ -10493,6 +10563,7 @@ def _decode_code_query_diagnostic(value: Any, prefix: str = 'CodeQueryDiagnostic
     if not isinstance(value, dict):
         raise TypeDecoderError(f"{prefix}: expected object")
     expected = {
+        'ambiguity_sites',
         'branch',
         'cause_codes',
         'code',
@@ -10523,6 +10594,10 @@ def _decode_code_query_diagnostic(value: Any, prefix: str = 'CodeQueryDiagnostic
     missing = required - actual
     if missing:
         raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    if 'ambiguity_sites' in value:
+        ambiguity_sites_value = _decode_defs_code_query_diagnostic_properties_ambiguity_sites(value['ambiguity_sites'], f"{prefix}.ambiguity_sites")
+    else:
+        ambiguity_sites_value = _decode_defs_code_query_diagnostic_properties_ambiguity_sites([], f"{prefix}.ambiguity_sites")
     if 'branch' in value:
         branch_value = _decode_defs_code_query_diagnostic_properties_branch(value['branch'], f"{prefix}.branch")
     else:
@@ -10569,6 +10644,7 @@ def _decode_code_query_diagnostic(value: Any, prefix: str = 'CodeQueryDiagnostic
     else:
         withheld_rows_path_value = None
     return CodeQueryDiagnostic(
+        ambiguity_sites=ambiguity_sites_value,
         branch=branch_value,
         cause_codes=cause_codes_value,
         code=code_value,
@@ -10784,6 +10860,31 @@ def _decode_code_query_dispatch_target(value: Any, prefix: str = 'CodeQueryDispa
         target_path=target_path_value,
         provenance=provenance_value,
         provenance_truncated=provenance_truncated_value,
+    )
+
+def _decode_code_query_enclosing_closure(value: Any, prefix: str = 'CodeQueryEnclosingClosure') -> CodeQueryEnclosingClosure:
+    if not isinstance(value, dict):
+        raise TypeDecoderError(f"{prefix}: expected object")
+    expected = {
+        'callback',
+        'range',
+    }
+    actual = set(value)
+    unexpected = actual - expected
+    if unexpected:
+        raise DecoderError(f"{prefix}: unexpected object keys: {sorted(unexpected)!r}")
+    required = {
+        'callback',
+        'range',
+    }
+    missing = required - actual
+    if missing:
+        raise MissingKeyError(f"{prefix}: missing required keys: {sorted(missing)!r}")
+    callback_value = _decode_boolean(value['callback'], f"{prefix}.callback")
+    range_value = _decode_code_query_range(value['range'], f"{prefix}.range")
+    return CodeQueryEnclosingClosure(
+        callback=callback_value,
+        range=range_value,
     )
 
 def _decode_code_query_exhausted_budget(value: Any, prefix: str = 'CodeQueryExhaustedBudget') -> CodeQueryExhaustedBudget:
@@ -23810,6 +23911,48 @@ def _decode_defs_code_query_absent_member_witness_status(value: Any, prefix: str
         raise DecoderError(f"{prefix}: expected one of {values_repr}")
     return CodeQueryAbsentMemberWitnessStatus(value)
 
+def _decode_defs_code_query_ambiguity_site_properties_end_byte(value: Any, prefix: str = "union") -> int | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_defs_code_query_ambiguity_site_properties_end_byte_union_0(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_ambiguity_site_properties_end_byte_union_0(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
+def _decode_defs_code_query_ambiguity_site_properties_owner_fq_name(value: Any, prefix: str = "union") -> str | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_ambiguity_site_properties_start_byte(value: Any, prefix: str = "union") -> int | None:
+    if value is None:
+        return None
+    errors = []
+    try:
+        return _decode_defs_code_query_ambiguity_site_properties_start_byte_union_0(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_ambiguity_site_properties_start_byte_union_0(value: Any, prefix: str = 'int') -> int:
+    value = _decode_integer(value, prefix)
+    if value < 0:
+        raise DecoderError(f"{prefix}: value is below the minimum")
+    return value
+
 def _decode_defs_code_query_call_argument_properties_caller_parameter_identity(value: Any, prefix: str = "union") -> str | None:
     if value is None:
         return None
@@ -24195,8 +24338,8 @@ def _decode_defs_code_query_declaration_properties_start_line(value: Any, prefix
     return value
 
 def _decode_defs_code_query_diagnostic_code(value: Any, prefix: str = 'CodeQueryDiagnosticCode') -> CodeQueryDiagnosticCode:
-    values_repr = "['policy_declared_proven_subset', 'invalid_plan', 'cancelled', 'unsupported_structural_feature', 'qualifying_type_unresolved', 'structural_role_coverage_incomplete', 'missing_structural_adapter', 'recovered_syntax_incomplete', 'unsupported_import_analysis', 'dynamic_import_target', 'hierarchy_incomplete', 'semantic_results_omitted', 'semantic_workspace_required', 'no_enclosing_procedure', 'semantic_capability_unsupported', 'semantic_analysis_partial', 'call_binding_dispatch_partial', 'call_binding_selector_rejected', 'semantic_budget_exhausted', 'semantic_provider_failed', 'semantic_pack_acquisition_pending', 'semantic_pack_activation_failed', 'workspace_semantic_models_not_loaded', 'unresolved_protocol_reference', 'typestate_registration_stale', 'typestate_handle_stale', 'typestate_root_mismatch', 'typestate_capability_unsupported', 'typestate_analysis_partial', 'typestate_provider_failed', 'typestate_solver_budget_exhausted', 'typestate_finding_budget_exhausted', 'typestate_witness_truncated', 'unresolved_value_flow_plan_reference', 'value_flow_registration_stale', 'value_flow_handle_stale', 'value_flow_root_mismatch', 'value_flow_capability_unsupported', 'value_flow_analysis_partial', 'value_flow_provider_failed', 'value_flow_solver_budget_exhausted', 'value_flow_witness_truncated', 'type_flow_witness_truncated', 'type_flow_witness_unavailable', 'derived_cache_rebuilt', 'unresolved_taint_result_reference', 'taint_registration_stale', 'taint_handle_stale', 'taint_root_mismatch', 'taint_plan_report_mismatch', 'taint_projection_failed', 'taint_finding_truncated', 'receiver_analysis_partial', 'receiver_analysis_failed', 'call_relation_budget_exhausted', 'call_relation_parse_failed', 'call_relation_candidates_omitted', 'call_relation_targets_ambiguous', 'call_relation_candidate_limit', 'call_relation_analysis_failed', 'presentation_rows_refused', 'presentation_owner_unavailable', 'rendered_captures_truncated', 'reference_source_bytes_truncated', 'reference_candidate_files_truncated', 'reference_candidates_omitted', 'reference_targets_ambiguous', 'reference_callsite_limit', 'reference_analysis_failed', 'reference_kind_undecided', 'step_produced_no_rows', 'enclosing_pattern_undecided', 'identical_captures_open', 'row_predicate_undecided', 'member_form_undecided', 'uses_parser_unsupported', 'uses_candidate_limit', 'uses_targets_ambiguous', 'uses_candidate_unavailable', 'uses_candidate_incomplete', 'uses_candidate_unresolved', 'uses_reference_projection_missing', 'uses_definition_projection_missing', 'uses_inverse_unconfirmed', 'uses_indexed_source_unavailable', 'uses_target_range_unavailable', 'execution_budget_exhausted', 'pipeline_budget_exhausted', 'import_graph_budget_exhausted', 'occurrence_role_unsupported', 'occurrence_resolution_incomplete', 'occurrence_row_budget_exhausted', 'environment_axis_unsupported', 'materialization_axis_unsupported', 'materialization_derivation_incomplete', 'materialization_row_budget_exhausted', 'environment_derivation_incomplete', 'environment_bounded_work_limit', 'environment_row_budget_exhausted', 'resolution_trace_incomplete', 'python_hierarchy_derivation_incomplete', 'edge_axis_unsupported', 'edge_derivation_incomplete', 'flow_state_axis_unsupported', 'flow_state_derivation_incomplete', 'rewrite_domain_unsupported', 'rewrite_path_derivation_incomplete', 'control_relation_derivation_incomplete', 'branch_relation_derivation_incomplete', 'loop_relation_derivation_incomplete', 'failure_handler_derivation_incomplete', 'statement_reachability_derivation_incomplete', 'pending_cleanup_flow_derivation_incomplete', 'control_relation_exit_partition_partial', 'topology_derivation_incomplete', 'topology_ownership_ambiguous', 'identity_axis_unsupported', 'path_derivation_incomplete', 'effect_derivation_incomplete', 'result_contract_derivation_incomplete', 'result_obligation_derivation_incomplete', 'effect_budget_exhausted', 'call_shape_coverage_incomplete', 'jsx_projection_incomplete', 'cross_domain_binding_unproven', 'cross_domain_key_unsupported', 'cross_domain_document_incomplete', 'cross_domain_correlation_ambiguous', 'result_limit_reached', 'broad_query']"
-    if value not in ('policy_declared_proven_subset', 'invalid_plan', 'cancelled', 'unsupported_structural_feature', 'qualifying_type_unresolved', 'structural_role_coverage_incomplete', 'missing_structural_adapter', 'recovered_syntax_incomplete', 'unsupported_import_analysis', 'dynamic_import_target', 'hierarchy_incomplete', 'semantic_results_omitted', 'semantic_workspace_required', 'no_enclosing_procedure', 'semantic_capability_unsupported', 'semantic_analysis_partial', 'call_binding_dispatch_partial', 'call_binding_selector_rejected', 'semantic_budget_exhausted', 'semantic_provider_failed', 'semantic_pack_acquisition_pending', 'semantic_pack_activation_failed', 'workspace_semantic_models_not_loaded', 'unresolved_protocol_reference', 'typestate_registration_stale', 'typestate_handle_stale', 'typestate_root_mismatch', 'typestate_capability_unsupported', 'typestate_analysis_partial', 'typestate_provider_failed', 'typestate_solver_budget_exhausted', 'typestate_finding_budget_exhausted', 'typestate_witness_truncated', 'unresolved_value_flow_plan_reference', 'value_flow_registration_stale', 'value_flow_handle_stale', 'value_flow_root_mismatch', 'value_flow_capability_unsupported', 'value_flow_analysis_partial', 'value_flow_provider_failed', 'value_flow_solver_budget_exhausted', 'value_flow_witness_truncated', 'type_flow_witness_truncated', 'type_flow_witness_unavailable', 'derived_cache_rebuilt', 'unresolved_taint_result_reference', 'taint_registration_stale', 'taint_handle_stale', 'taint_root_mismatch', 'taint_plan_report_mismatch', 'taint_projection_failed', 'taint_finding_truncated', 'receiver_analysis_partial', 'receiver_analysis_failed', 'call_relation_budget_exhausted', 'call_relation_parse_failed', 'call_relation_candidates_omitted', 'call_relation_targets_ambiguous', 'call_relation_candidate_limit', 'call_relation_analysis_failed', 'presentation_rows_refused', 'presentation_owner_unavailable', 'rendered_captures_truncated', 'reference_source_bytes_truncated', 'reference_candidate_files_truncated', 'reference_candidates_omitted', 'reference_targets_ambiguous', 'reference_callsite_limit', 'reference_analysis_failed', 'reference_kind_undecided', 'step_produced_no_rows', 'enclosing_pattern_undecided', 'identical_captures_open', 'row_predicate_undecided', 'member_form_undecided', 'uses_parser_unsupported', 'uses_candidate_limit', 'uses_targets_ambiguous', 'uses_candidate_unavailable', 'uses_candidate_incomplete', 'uses_candidate_unresolved', 'uses_reference_projection_missing', 'uses_definition_projection_missing', 'uses_inverse_unconfirmed', 'uses_indexed_source_unavailable', 'uses_target_range_unavailable', 'execution_budget_exhausted', 'pipeline_budget_exhausted', 'import_graph_budget_exhausted', 'occurrence_role_unsupported', 'occurrence_resolution_incomplete', 'occurrence_row_budget_exhausted', 'environment_axis_unsupported', 'materialization_axis_unsupported', 'materialization_derivation_incomplete', 'materialization_row_budget_exhausted', 'environment_derivation_incomplete', 'environment_bounded_work_limit', 'environment_row_budget_exhausted', 'resolution_trace_incomplete', 'python_hierarchy_derivation_incomplete', 'edge_axis_unsupported', 'edge_derivation_incomplete', 'flow_state_axis_unsupported', 'flow_state_derivation_incomplete', 'rewrite_domain_unsupported', 'rewrite_path_derivation_incomplete', 'control_relation_derivation_incomplete', 'branch_relation_derivation_incomplete', 'loop_relation_derivation_incomplete', 'failure_handler_derivation_incomplete', 'statement_reachability_derivation_incomplete', 'pending_cleanup_flow_derivation_incomplete', 'control_relation_exit_partition_partial', 'topology_derivation_incomplete', 'topology_ownership_ambiguous', 'identity_axis_unsupported', 'path_derivation_incomplete', 'effect_derivation_incomplete', 'result_contract_derivation_incomplete', 'result_obligation_derivation_incomplete', 'effect_budget_exhausted', 'call_shape_coverage_incomplete', 'jsx_projection_incomplete', 'cross_domain_binding_unproven', 'cross_domain_key_unsupported', 'cross_domain_document_incomplete', 'cross_domain_correlation_ambiguous', 'result_limit_reached', 'broad_query'):
+    values_repr = "['policy_declared_proven_subset', 'invalid_plan', 'cancelled', 'unsupported_structural_feature', 'qualifying_type_unresolved', 'structural_role_coverage_incomplete', 'missing_structural_adapter', 'source_admission_refused', 'recovered_syntax_incomplete', 'unsupported_import_analysis', 'dynamic_import_target', 'hierarchy_incomplete', 'semantic_results_omitted', 'semantic_workspace_required', 'no_enclosing_procedure', 'semantic_capability_unsupported', 'semantic_analysis_partial', 'call_binding_dispatch_partial', 'call_binding_selector_rejected', 'semantic_budget_exhausted', 'semantic_provider_failed', 'semantic_pack_acquisition_pending', 'semantic_pack_activation_failed', 'workspace_semantic_models_not_loaded', 'unresolved_protocol_reference', 'typestate_registration_stale', 'typestate_handle_stale', 'typestate_root_mismatch', 'typestate_capability_unsupported', 'typestate_analysis_partial', 'typestate_provider_failed', 'typestate_solver_budget_exhausted', 'typestate_finding_budget_exhausted', 'typestate_witness_truncated', 'unresolved_value_flow_plan_reference', 'value_flow_registration_stale', 'value_flow_handle_stale', 'value_flow_root_mismatch', 'value_flow_capability_unsupported', 'value_flow_analysis_partial', 'value_flow_provider_failed', 'value_flow_solver_budget_exhausted', 'value_flow_witness_truncated', 'type_flow_witness_truncated', 'type_flow_witness_unavailable', 'derived_cache_rebuilt', 'unresolved_taint_result_reference', 'taint_registration_stale', 'taint_handle_stale', 'taint_root_mismatch', 'taint_plan_report_mismatch', 'taint_projection_failed', 'taint_finding_truncated', 'receiver_analysis_partial', 'receiver_analysis_failed', 'call_relation_budget_exhausted', 'call_relation_parse_failed', 'call_relation_candidates_omitted', 'call_relation_targets_ambiguous', 'call_relation_candidate_limit', 'call_relation_analysis_failed', 'presentation_rows_refused', 'presentation_owner_unavailable', 'rendered_captures_truncated', 'reference_source_bytes_truncated', 'reference_candidate_files_truncated', 'reference_candidates_omitted', 'reference_targets_ambiguous', 'reference_callsite_limit', 'reference_analysis_failed', 'reference_kind_undecided', 'step_produced_no_rows', 'enclosing_pattern_undecided', 'identical_captures_open', 'row_predicate_undecided', 'member_form_undecided', 'uses_parser_unsupported', 'uses_candidate_limit', 'uses_targets_ambiguous', 'uses_candidate_unavailable', 'uses_candidate_incomplete', 'uses_candidate_unresolved', 'uses_reference_projection_missing', 'uses_definition_projection_missing', 'uses_inverse_unconfirmed', 'uses_indexed_source_unavailable', 'uses_target_range_unavailable', 'execution_budget_exhausted', 'pipeline_budget_exhausted', 'import_graph_budget_exhausted', 'occurrence_role_unsupported', 'occurrence_resolution_incomplete', 'occurrence_row_budget_exhausted', 'environment_axis_unsupported', 'materialization_axis_unsupported', 'materialization_derivation_incomplete', 'materialization_row_budget_exhausted', 'environment_derivation_incomplete', 'environment_bounded_work_limit', 'environment_row_budget_exhausted', 'resolution_trace_incomplete', 'python_hierarchy_derivation_incomplete', 'edge_axis_unsupported', 'edge_derivation_incomplete', 'flow_state_axis_unsupported', 'flow_state_derivation_incomplete', 'rewrite_domain_unsupported', 'rewrite_path_derivation_incomplete', 'control_relation_derivation_incomplete', 'branch_relation_derivation_incomplete', 'loop_relation_derivation_incomplete', 'failure_handler_derivation_incomplete', 'statement_reachability_derivation_incomplete', 'pending_cleanup_flow_derivation_incomplete', 'control_relation_exit_partition_partial', 'topology_derivation_incomplete', 'topology_ownership_ambiguous', 'identity_axis_unsupported', 'path_derivation_incomplete', 'effect_derivation_incomplete', 'result_contract_derivation_incomplete', 'result_obligation_derivation_incomplete', 'effect_budget_exhausted', 'call_shape_coverage_incomplete', 'jsx_projection_incomplete', 'cross_domain_binding_unproven', 'cross_domain_key_unsupported', 'cross_domain_document_incomplete', 'cross_domain_correlation_ambiguous', 'result_limit_reached', 'broad_query']"
+    if value not in ('policy_declared_proven_subset', 'invalid_plan', 'cancelled', 'unsupported_structural_feature', 'qualifying_type_unresolved', 'structural_role_coverage_incomplete', 'missing_structural_adapter', 'source_admission_refused', 'recovered_syntax_incomplete', 'unsupported_import_analysis', 'dynamic_import_target', 'hierarchy_incomplete', 'semantic_results_omitted', 'semantic_workspace_required', 'no_enclosing_procedure', 'semantic_capability_unsupported', 'semantic_analysis_partial', 'call_binding_dispatch_partial', 'call_binding_selector_rejected', 'semantic_budget_exhausted', 'semantic_provider_failed', 'semantic_pack_acquisition_pending', 'semantic_pack_activation_failed', 'workspace_semantic_models_not_loaded', 'unresolved_protocol_reference', 'typestate_registration_stale', 'typestate_handle_stale', 'typestate_root_mismatch', 'typestate_capability_unsupported', 'typestate_analysis_partial', 'typestate_provider_failed', 'typestate_solver_budget_exhausted', 'typestate_finding_budget_exhausted', 'typestate_witness_truncated', 'unresolved_value_flow_plan_reference', 'value_flow_registration_stale', 'value_flow_handle_stale', 'value_flow_root_mismatch', 'value_flow_capability_unsupported', 'value_flow_analysis_partial', 'value_flow_provider_failed', 'value_flow_solver_budget_exhausted', 'value_flow_witness_truncated', 'type_flow_witness_truncated', 'type_flow_witness_unavailable', 'derived_cache_rebuilt', 'unresolved_taint_result_reference', 'taint_registration_stale', 'taint_handle_stale', 'taint_root_mismatch', 'taint_plan_report_mismatch', 'taint_projection_failed', 'taint_finding_truncated', 'receiver_analysis_partial', 'receiver_analysis_failed', 'call_relation_budget_exhausted', 'call_relation_parse_failed', 'call_relation_candidates_omitted', 'call_relation_targets_ambiguous', 'call_relation_candidate_limit', 'call_relation_analysis_failed', 'presentation_rows_refused', 'presentation_owner_unavailable', 'rendered_captures_truncated', 'reference_source_bytes_truncated', 'reference_candidate_files_truncated', 'reference_candidates_omitted', 'reference_targets_ambiguous', 'reference_callsite_limit', 'reference_analysis_failed', 'reference_kind_undecided', 'step_produced_no_rows', 'enclosing_pattern_undecided', 'identical_captures_open', 'row_predicate_undecided', 'member_form_undecided', 'uses_parser_unsupported', 'uses_candidate_limit', 'uses_targets_ambiguous', 'uses_candidate_unavailable', 'uses_candidate_incomplete', 'uses_candidate_unresolved', 'uses_reference_projection_missing', 'uses_definition_projection_missing', 'uses_inverse_unconfirmed', 'uses_indexed_source_unavailable', 'uses_target_range_unavailable', 'execution_budget_exhausted', 'pipeline_budget_exhausted', 'import_graph_budget_exhausted', 'occurrence_role_unsupported', 'occurrence_resolution_incomplete', 'occurrence_row_budget_exhausted', 'environment_axis_unsupported', 'materialization_axis_unsupported', 'materialization_derivation_incomplete', 'materialization_row_budget_exhausted', 'environment_derivation_incomplete', 'environment_bounded_work_limit', 'environment_row_budget_exhausted', 'resolution_trace_incomplete', 'python_hierarchy_derivation_incomplete', 'edge_axis_unsupported', 'edge_derivation_incomplete', 'flow_state_axis_unsupported', 'flow_state_derivation_incomplete', 'rewrite_domain_unsupported', 'rewrite_path_derivation_incomplete', 'control_relation_derivation_incomplete', 'branch_relation_derivation_incomplete', 'loop_relation_derivation_incomplete', 'failure_handler_derivation_incomplete', 'statement_reachability_derivation_incomplete', 'pending_cleanup_flow_derivation_incomplete', 'control_relation_exit_partition_partial', 'topology_derivation_incomplete', 'topology_ownership_ambiguous', 'identity_axis_unsupported', 'path_derivation_incomplete', 'effect_derivation_incomplete', 'result_contract_derivation_incomplete', 'result_obligation_derivation_incomplete', 'effect_budget_exhausted', 'call_shape_coverage_incomplete', 'jsx_projection_incomplete', 'cross_domain_binding_unproven', 'cross_domain_key_unsupported', 'cross_domain_document_incomplete', 'cross_domain_correlation_ambiguous', 'result_limit_reached', 'broad_query'):
         raise DecoderError(f"{prefix}: expected one of {values_repr}")
     return CodeQueryDiagnosticCode(value)
 
@@ -24205,6 +24348,14 @@ def _decode_defs_code_query_diagnostic_impact(value: Any, prefix: str = 'CodeQue
     if value not in ('advisory', 'declared_non_exhaustive', 'incomplete', 'invalid'):
         raise DecoderError(f"{prefix}: expected one of {values_repr}")
     return CodeQueryDiagnosticImpact(value)
+
+def _decode_defs_code_query_diagnostic_properties_ambiguity_sites(value: Any, prefix: str = "array") -> list[CodeQueryAmbiguitySite]:
+    if not isinstance(value, list):
+        raise TypeDecoderError(f"{prefix}: expected array")
+    return [
+        _decode_code_query_ambiguity_site(item, f"{prefix}[{index}]")
+        for index, item in enumerate(value)
+    ]
 
 def _decode_defs_code_query_diagnostic_properties_branch(value: Any, prefix: str = "array") -> list[int]:
     if not isinstance(value, list):
@@ -26274,6 +26425,18 @@ def _decode_defs_code_query_result_item_union_17_properties_caller_parameter_ide
     errors = []
     try:
         return _decode_string(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")
+
+def _decode_defs_code_query_result_item_union_17_properties_enclosing_closure(value: Any, prefix: str = "union") -> CodeQueryEnclosingClosure | None:
+    errors = []
+    try:
+        return _decode_code_query_enclosing_closure(value, prefix)
+    except DecoderError as error:
+        errors.append(str(error))
+    try:
+        return _decode_null(value, prefix)
     except DecoderError as error:
         errors.append(str(error))
     raise DecoderError(f"{prefix}: did not match any union variant: {'; '.join(errors)}")

@@ -8,7 +8,9 @@ use std::sync::Arc;
 
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
 use brokk_bifrost_ruby::graph::RubyGraphSource;
-use brokk_bifrost_ruby::graph::resolver::{ReceiverMode, ReceiverType, RubySemanticIndex};
+use brokk_bifrost_ruby::graph::resolver::{
+    ReceiverMode, ReceiverType, RubyRequireClosure, RubySemanticIndex,
+};
 use tree_sitter::Node;
 
 use crate::analyzer::ruby::RubyAnalyzer;
@@ -220,7 +222,12 @@ fn workspace_member_lookup(
         },
         ruby,
     );
-    let Some(visible) = semantic.visible_files_from(class.source()) else {
+    // The selected declaration is a type-flow fact, so the closure must be
+    // whole: a file behind an unindexed require target can redefine the member.
+    let Some(visible) = semantic
+        .visible_files_from(class.source())
+        .and_then(RubyRequireClosure::whole)
+    else {
         return MemberLookup::Unknown(UnknownReason::UncertainFlow);
     };
     if visible

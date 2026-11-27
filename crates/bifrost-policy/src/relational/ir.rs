@@ -10,12 +10,14 @@
 //! admits is validated and evaluated here first, so adding syntax for one is a
 //! decoder in front of already tested behavior rather than a new capability.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use brokk_bifrost_rql::query::{QueryStep, QueryStepOp};
+use brokk_bifrost_rql::query::{QueryStep, QueryStepOp, QueryValueKind};
 use brokk_bifrost_rql::structural::search::DetailedCodeQueryDomain;
 use brokk_bifrost_rql::structural::{
-    CodeQueryEnumDomain, CodeQueryRowField, CodeQueryRowScalarRef, CodeQueryRowScalarType,
+    CodeQueryEnumDomain, CodeQueryIdentityScope, CodeQueryRowField, CodeQueryRowScalarRef,
+    CodeQueryRowScalarType,
 };
 
 use crate::definition::{
@@ -171,17 +173,27 @@ pub struct IrField {
     /// it at load time instead of letting the plan report a clean run
     /// (issue #2515).
     pub value_domain: Option<CodeQueryEnumDomain>,
+    /// Whether the value is unique only within the row's own file
+    /// (`CodeQueryIdentityScope::RowFile`). Joins, groups and column
+    /// comparisons over two such columns also compare the rows' files (#15052).
+    pub row_file_scoped: bool,
+    /// Registry metadata for file-isolation proofs.
+    pub identity_scope: CodeQueryIdentityScope,
 }
 
 /// The ordered typed columns one relation produces.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IrSchema {
     fields: Vec<IrField>,
+    pub(super) source_file_keys: FileKeyProofs,
 }
 
 impl IrSchema {
     pub fn new(fields: Vec<IrField>) -> Self {
-        Self { fields }
+        Self {
+            fields,
+            source_file_keys: FileKeyProofs::new(),
+        }
     }
 
     pub fn fields(&self) -> &[IrField] {
@@ -616,7 +628,209 @@ pub struct RelationalPlanIr {
     pub limits: IrLimits,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OwnFileIdentity {
+    RowFile,
+    PathScoped(QueryValueKind),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FileKeyProof {
+    pub identity: OwnFileIdentity,
+    pub non_null: bool,
+}
+
+pub(super) type FileKeyProofs = HashMap<IrColumn, FileKeyProof>;
+
 impl RelationalPlanIr {
+    /// Every non-Source operator runs, including those without assertions.
+    /// Source relations run only when an operator reads them.
+    pub(super) fn needed_relations(&self) -> HashSet<IrRelationId> {
+        let mut needed = self
+            .relations
+            .iter()
+            .filter(|relation| !matches!(relation.op, IrRelationOp::Source { .. }))
+            .map(|relation| relation.id)
+            .collect::<HashSet<_>>();
+        for relation in self.relations.iter().rev() {
+            if needed.contains(&relation.id) {
+                needed.extend(relation.op.inputs());
+            }
+        }
+        needed
+    }
+
+    /// Every evaluated tuple carries contributors from one file. A source
+    /// starts with one contributor, Project and Filter preserve it, and each
+    /// admitted Join and Group can combine rows only within that same file.
+    /// The finding anchor is selected from these contributors.
+    pub(super) fn has_file_isolating_keys(
+        &self,
+        source_keys: impl Fn(&RowBindingName, &IrSchema) -> FileKeyProofs,
+    ) -> bool {
+        self.file_isolating_key_proofs(&self.needed_relations(), source_keys)
+            .is_some()
+    }
+
+    /// A retained upper-bound violation can be witnessed by a subset of the
+    /// rows from one file. A clean upper-bound verdict still requires coverage.
+    pub fn is_presence_only_monotone_single_binding(&self) -> bool {
+        let total_sources = self
+            .relations
+            .iter()
+            .filter(|relation| matches!(relation.op, IrRelationOp::Source { .. }))
+            .count();
+        if total_sources != 1 || self.assertions.is_empty() {
+            return false;
+        }
+        let needed = self.needed_relations();
+        let mut has_group = vec![false; self.relations.len()];
+        for (index, relation) in self.relations.iter().enumerate() {
+            if !needed.contains(&relation.id) {
+                continue;
+            }
+            match &relation.op {
+                IrRelationOp::Join { .. } => return false,
+                IrRelationOp::Source { .. } => {}
+                IrRelationOp::Filter { input, .. } | IrRelationOp::Project { input, .. } => {
+                    let Some(&input_has_group) = has_group.get(input.0) else {
+                        return false;
+                    };
+                    has_group[index] = input_has_group;
+                }
+                IrRelationOp::Group { input, .. } => {
+                    if has_group.get(input.0).copied().unwrap_or(true) {
+                        return false;
+                    }
+                    has_group[index] = true;
+                }
+            }
+        }
+        if !self.assertions.iter().all(|assertion| {
+            matches!(assertion.cardinality, AssertCardinality::Exactly(0) | AssertCardinality::AtMost(_))
+                && self.relation(assertion.relation).is_some_and(|relation| {
+                    matches!(&relation.op, IrRelationOp::Group { aggregates, .. }
+                        if aggregates.iter().any(|aggregate| {
+                            aggregate.output == assertion.column
+                                && matches!(aggregate.op, IrAggregateOp::Count | IrAggregateOp::CountDistinct)
+                        }))
+                })
+        }) {
+            return false;
+        }
+        self.file_isolating_key_proofs(&needed, |_, schema| schema.source_file_keys.clone())
+            .is_some_and(|proofs| {
+                self.relations.iter().zip(proofs).all(|(relation, keys)| {
+                    !needed.contains(&relation.id)
+                        || matches!(relation.op, IrRelationOp::Source { .. })
+                        || keys.values().any(|key| key.non_null)
+                })
+            })
+    }
+
+    fn file_isolating_key_proofs(
+        &self,
+        needed: &HashSet<IrRelationId>,
+        source_keys: impl Fn(&RowBindingName, &IrSchema) -> FileKeyProofs,
+    ) -> Option<Vec<FileKeyProofs>> {
+        let mut proof = Vec::<FileKeyProofs>::with_capacity(self.relations.len());
+        for relation in &self.relations {
+            if !needed.contains(&relation.id) {
+                proof.push(FileKeyProofs::new());
+                continue;
+            }
+            let keys = match &relation.op {
+                IrRelationOp::Source {
+                    binding, schema, ..
+                } => source_keys(binding, schema),
+                IrRelationOp::Project { input, columns } => columns
+                    .iter()
+                    .filter_map(|column| {
+                        let key = proof[input.index()].get(&column.source)?;
+                        Some((column.output.clone(), *key))
+                    })
+                    .collect(),
+                IrRelationOp::Filter { input, predicates } => {
+                    let mut keys = proof[input.index()].clone();
+                    for predicate in predicates {
+                        if let IrPredicate::IsNull {
+                            column,
+                            negated: true,
+                        } = predicate
+                            && let Some(key) = keys.get_mut(column)
+                        {
+                            key.non_null = true;
+                        }
+                    }
+                    keys
+                }
+                IrRelationOp::Join {
+                    left,
+                    right,
+                    kind,
+                    on,
+                } => {
+                    let left = &proof[left.index()];
+                    let right = &proof[right.index()];
+                    if !on.iter().any(|pair| {
+                        left.get(&pair.left)
+                            .zip(right.get(&pair.right))
+                            .is_some_and(|(left, right)| {
+                                left.identity == right.identity && (left.non_null || right.non_null)
+                            })
+                    }) {
+                        return None;
+                    }
+                    let mut keys = left.clone();
+                    if matches!(kind, IrJoinKind::Inner | IrJoinKind::Left) {
+                        keys.extend(right.iter().map(|(column, key)| {
+                            let mut key = *key;
+                            key.non_null &= *kind == IrJoinKind::Inner;
+                            (column.clone(), key)
+                        }));
+                    }
+                    if matches!(kind, IrJoinKind::Inner | IrJoinKind::Semi) {
+                        for pair in on {
+                            if right.get(&pair.right).is_some_and(|key| key.non_null)
+                                && let Some(key) = keys.get_mut(&pair.left)
+                            {
+                                key.non_null = true;
+                            }
+                            if left.get(&pair.left).is_some_and(|key| key.non_null)
+                                && let Some(key) = keys.get_mut(&pair.right)
+                            {
+                                key.non_null = true;
+                            }
+                        }
+                    }
+                    keys
+                }
+                IrRelationOp::Group { input, by, .. } => {
+                    let keys = by
+                        .iter()
+                        .filter_map(|column| {
+                            Some((column.clone(), *proof[input.index()].get(column)?))
+                        })
+                        .collect::<FileKeyProofs>();
+                    if !keys.values().any(|key| key.non_null) {
+                        return None;
+                    }
+                    keys
+                }
+            };
+            proof.push(keys);
+        }
+        self.assertions
+            .iter()
+            .all(|assertion| {
+                needed.contains(&assertion.relation)
+                    && self
+                        .relation(assertion.relation)
+                        .is_some_and(|relation| matches!(relation.op, IrRelationOp::Group { .. }))
+            })
+            .then_some(proof)
+    }
+
     pub fn relation(&self, id: IrRelationId) -> Option<&IrRelation> {
         self.relations.get(id.index())
     }
@@ -832,6 +1046,8 @@ pub fn group_schema(
         scalar_type: CodeQueryRowScalarType::Integer,
         nullable: false,
         value_domain: None,
+        row_file_scoped: false,
+        identity_scope: CodeQueryIdentityScope::NotAnIdentifier,
     }));
     Some(IrSchema::new(fields))
 }
@@ -867,6 +1083,8 @@ fn schema_from_row_fields<'a>(
                 scalar_type: field.scalar_type,
                 nullable: field.nullable,
                 value_domain: field.value_domain,
+                row_file_scoped: field.identity_scope == CodeQueryIdentityScope::RowFile,
+                identity_scope: field.identity_scope,
             })
             .collect(),
     )

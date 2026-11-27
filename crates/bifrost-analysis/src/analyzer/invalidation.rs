@@ -12,7 +12,7 @@
 //!
 //! This module is the shared answer. It is deliberately small: one identity
 //! type, one verdict, and two closed reason vocabularies. Every reason names
-//! the artifact it is about and the input that moved, so a reason is
+//! the artifact it is about and the changed input or unavailable proof, so it is
 //! self-explaining in a log line without the reader holding any other context.
 //!
 //! Identity here is always a [`StableDigest`]. That is a deliberate constraint
@@ -69,10 +69,11 @@ impl BudgetMode {
 
 /// Why one derived artifact may not be reused.
 ///
-/// Every variant names the artifact the verdict is about, plus the identity of
-/// the one input whose movement forced the verdict. Where a variant carries a
-/// pair, both halves identify that input -- never the artifact itself -- so a
-/// reader can diff them without knowing which family produced the reason.
+/// Every variant names the artifact the verdict is about. Where an input moved
+/// or an optional proof was refused, the reason also identifies that input.
+/// Where a variant carries a pair, both halves identify that input -- never
+/// the artifact itself -- so a reader can diff them without knowing which
+/// family produced the reason.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum InvalidationReason {
     /// The artifact's own source content changed.
@@ -163,6 +164,16 @@ pub enum InvalidationReason {
     /// answer that was proved, and treating the first as the second is exactly
     /// how an incremental run publishes a stale clean verdict.
     ReverseDependencyEvidenceMissing { artifact: DerivedArtifactId },
+    /// An optional check of a recorded input could not certify reuse.
+    ///
+    /// The input did not necessarily change. Recompute this artifact rather
+    /// than widening the whole policy: its partition and dependency evidence
+    /// still exist, but this probe was refused or produced inadmissible evidence.
+    /// `dependency` is the canonical digest of the recorded read being checked.
+    VerificationUnavailable {
+        artifact: DerivedArtifactId,
+        dependency: StableDigest,
+    },
     /// The analyzer could not state the content identity this artifact would
     /// have to be keyed by, so the answer must widen to recomputation.
     ///
@@ -200,6 +211,7 @@ impl InvalidationReason {
             | Self::DependencyFingerprintChanged { artifact, .. }
             | Self::EpochChanged { artifact, .. }
             | Self::BudgetModeDiffers { artifact, .. }
+            | Self::VerificationUnavailable { artifact, .. }
             | Self::ReverseDependencyEvidenceMissing { artifact }
             | Self::ContentIdentityEvidenceMissing { artifact }
             | Self::NoRetainedArtifact { artifact } => *artifact,
@@ -215,6 +227,7 @@ impl InvalidationReason {
             Self::DependencyFingerprintChanged { .. } => "dependency_fingerprint_changed",
             Self::EpochChanged { .. } => "epoch_changed",
             Self::BudgetModeDiffers { .. } => "budget_mode_differs",
+            Self::VerificationUnavailable { .. } => "verification_unavailable",
             Self::ReverseDependencyEvidenceMissing { .. } => "reverse_dependency_evidence_missing",
             Self::ContentIdentityEvidenceMissing { .. } => "content_identity_evidence_missing",
             Self::NoRetainedArtifact { .. } => "no_retained_artifact",
@@ -273,6 +286,13 @@ impl fmt::Display for InvalidationReason {
                 "{artifact} is invalid: retained under a {} budget, requested {}",
                 retained.stable_label(),
                 requested.stable_label()
+            ),
+            Self::VerificationUnavailable {
+                artifact,
+                dependency,
+            } => write!(
+                formatter,
+                "{artifact} cannot be reused: optional verification of input {dependency} was unavailable, so the artifact must be recomputed"
             ),
             Self::ReverseDependencyEvidenceMissing { artifact } => write!(
                 formatter,

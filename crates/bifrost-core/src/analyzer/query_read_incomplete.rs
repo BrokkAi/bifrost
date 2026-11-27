@@ -33,9 +33,38 @@ impl AttributedQueryReadIncomplete {
 /// The selected Rust formal alias walk has a fixed code-defined bound.
 pub const SELECTED_PATTERN_ALIAS_LIMIT_REASON: &str = "formal type exceeds the alias budget";
 
+/// The Rust Drop proof could not acquire the selected inventory.
+pub const RUST_DROP_INVENTORY_UNAVAILABLE_REASON: &str = "drop_inventory_unavailable";
+
+/// Registered unsupported-operation Provider proof-stop labels emitted by
+/// native definition resolution for structural or semantic gaps on the
+/// selected snapshot. Excludes transient acquisition, store, lease, and
+/// unclassified Provider stops such as `"incomplete"`,
+/// `"drop_inventory_unavailable"`, and `"resolution_unclassified"` (#13871).
+pub const REQUEST_REUSABLE_PROVIDER_PROOF_STOP_LABELS: &[&str] = &[
+    "resolution_unsupported_semantic",
+    "resolution_receiver_subclass_obligation",
+    "resolution_cyclic_prefix_dependency",
+    "resolution_open_boundary",
+    "resolution_cyclic_expansion",
+    "resolution_inconsistent_precedence",
+    "resolution_overlay_frontier_unknown",
+    "resolution_unmounted_file",
+    "resolution_macro_expansion_context_required",
+    "resolution_unknown_activation",
+    "resolution_macro_fragment_no_namespace",
+    "resolution_macro_module_head_unbound",
+    "resolution_unprojected_type_frontier",
+    "resolution_unproved_closed_world",
+    "resolution_lexical_binding_unproven",
+];
+/// A proof stopped on a resolution gap whose origin is certified content.
+pub const CERTIFIED_GAP_ORIGIN_STOP: &str = "resolution_certified_gap_origin";
+
 /// Registered deterministic proof-stop labels, shared by producers and receipt replay.
 pub const DETERMINISTIC_PROOF_STOP_LABELS: &[&str] = &[
     SELECTED_PATTERN_ALIAS_LIMIT_REASON,
+    CERTIFIED_GAP_ORIGIN_STOP,
     "resolution_unprojected_definition",
     "fixed_limit",
     "resolution_cyclic_expansion",
@@ -44,9 +73,10 @@ pub const DETERMINISTIC_PROOF_STOP_LABELS: &[&str] = &[
     "invalid_location",
     "not_found",
     "external_receiver_type_arguments_unknown",
+    "external_inherent_impl_bound_unproved",
     "drop_review_scope_admission_pending",
     "drop_inventory_not_absent",
-    "drop_inventory_unavailable",
+    RUST_DROP_INVENTORY_UNAVAILABLE_REASON,
     "overlay_inventory_unavailable",
     "semantic_model_content_open",
     "binding_value_may_be_replaced",
@@ -92,6 +122,10 @@ pub enum QueryReadIncomplete {
     SemanticEvidenceGap(Box<str>),
     /// A store failure prevented a read from establishing a complete answer.
     StoreFailure(StoreError),
+    /// A persisted resolution gap read with its typed producer origin. Only an
+    /// origin certified by `gap_origin_is_deterministic` is content-determined;
+    /// every other origin stays an operational Provider stop.
+    GapOrigin(crate::analyzer::structural::resolution::ResolutionGapOrigin),
 }
 
 impl QueryReadIncomplete {
@@ -148,7 +182,8 @@ impl QueryReadIncomplete {
             Self::Cancelled
             | Self::InternalInvariant(_)
             | Self::SemanticModelsPending
-            | Self::ProofStopped { .. } => 0,
+            | Self::ProofStopped { .. }
+            | Self::GapOrigin(_) => 0,
         }
     }
 
@@ -174,7 +209,8 @@ impl QueryReadIncomplete {
             Self::Cancelled
             | Self::InternalInvariant(_)
             | Self::SemanticModelsPending
-            | Self::ProofStopped { .. } => 0,
+            | Self::ProofStopped { .. }
+            | Self::GapOrigin(_) => 0,
         }
     }
 
@@ -205,7 +241,12 @@ impl QueryReadIncomplete {
             }
             cause => (cause, None),
         };
+        let gap_origin;
         let (kind, body) = match cause {
+            Self::GapOrigin(origin) if self.has_stable_replay_reason() => {
+                gap_origin = format!("{origin:?}");
+                ("gap-origin", gap_origin.as_str())
+            }
             Self::ArtifactUnavailable(body) => ("artifact", body.as_ref()),
             Self::SemanticEvidenceGap(body) => ("gap", body.as_ref()),
             Self::ProofStopped {
@@ -219,6 +260,7 @@ impl QueryReadIncomplete {
             | Self::StructureUnavailable(_)
             | Self::SemanticEvidenceUnavailable(_)
             | Self::SemanticModelsPending
+            | Self::GapOrigin(_)
             | Self::StoreFailure(_) => return None,
         };
         Some(serde_json::to_vec(&(kind, body, lookup)).expect("typed cause fields serialize"))
@@ -254,6 +296,7 @@ impl QueryReadIncomplete {
             Self::ArtifactUnavailable(text) => ("artifact", text.to_string()),
             Self::SemanticEvidenceGap(text) => ("gap", text.to_string()),
             Self::StoreFailure(error) => ("store", format!("{error:?}")),
+            Self::GapOrigin(origin) => ("gap-origin", format!("{origin:?}")),
         };
         let lookup = self.lookup_provenance().map(|lookup| {
             (
@@ -279,13 +322,28 @@ impl QueryReadIncomplete {
 
     /// Stable replay representation. Unknown typed stops fail closed.
     pub fn stable_replay_reason(&self) -> Option<String> {
+        if let Self::GapOrigin(origin) = self.base_cause() {
+            return crate::analyzer::structural::resolution::gap_origin_is_deterministic(origin)
+                .then(|| {
+                    debug_assert!(
+                        crate::analyzer::structural::resolution::CERTIFIED_GAP_ORIGINS
+                            .contains(origin)
+                    );
+                    format!("gap-origin\0{origin:?}")
+                });
+        }
         self.replay_reason_parts()
             .map(|(kind, reason)| format!("{kind}\0{reason}"))
     }
 
     /// Inspect registered replay provenance without allocating rendered prose.
     pub fn has_stable_replay_reason(&self) -> bool {
-        self.replay_reason_parts().is_some()
+        match self.base_cause() {
+            Self::GapOrigin(origin) => {
+                crate::analyzer::structural::resolution::gap_origin_is_deterministic(origin)
+            }
+            _ => self.replay_reason_parts().is_some(),
+        }
     }
 
     fn replay_reason_parts(&self) -> Option<(&'static str, &str)> {
@@ -319,6 +377,13 @@ impl QueryReadIncomplete {
             Self::ArtifactUnavailable(_) => "artifact_unavailable",
             Self::SemanticEvidenceGap(_) => "semantic_evidence_gap",
             Self::StoreFailure(_) => "store_failure",
+            Self::GapOrigin(origin) => {
+                if crate::analyzer::structural::resolution::gap_origin_is_deterministic(origin) {
+                    "semantic_evidence_gap"
+                } else {
+                    "semantic_evidence_unavailable"
+                }
+            }
         }
     }
 
@@ -377,6 +442,10 @@ impl QueryReadIncomplete {
             | Self::InternalInvariant(_)
             | Self::SemanticEvidenceUnavailable(_)
             | Self::SemanticModelsPending => Some(DerivationExecutionCause::Provider),
+            Self::GapOrigin(origin) => {
+                (!crate::analyzer::structural::resolution::gap_origin_is_deterministic(origin))
+                    .then_some(DerivationExecutionCause::Provider)
+            }
         }
     }
 }

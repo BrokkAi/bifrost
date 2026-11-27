@@ -10,7 +10,7 @@ use brokk_bifrost_core::analyzer::capabilities::{
     ImportAnalysisProvider, TypeAliasProvider, TypeHierarchyProvider,
 };
 use brokk_bifrost_core::analyzer::model::CodeUnitType;
-use brokk_bifrost_core::analyzer::project::Project;
+use brokk_bifrost_core::analyzer::project::{Project, SelectedSourceMembership};
 use brokk_bifrost_core::analyzer::query_token::QueryScope;
 use brokk_bifrost_core::analyzer::usages::model::{
     ExportEntry, ExportIndex, ImportBinder, ReexportStar,
@@ -99,6 +99,10 @@ struct ExportWalkSource {
         HashMap<ProjectFile, Arc<brokk_bifrost_core::retention_budget::Accounted<ExportIndex>>>,
     terminal_module: CodeUnit,
     module_file_resolutions: AtomicUsize,
+    analyzer: Option<RustAnalyzer>,
+    replayed_failures: std::sync::Mutex<
+        Vec<brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete>,
+    >,
 }
 
 impl CodeUnitIndex for ExportWalkSource {
@@ -188,8 +192,12 @@ impl TypeHierarchyProvider for ExportWalkSource {
 }
 
 impl RustSource for ExportWalkSource {
-    fn is_selected_source(&self, file: &ProjectFile) -> bool {
-        self.analyzed_files.contains(file)
+    fn selected_source_membership(&self, file: &ProjectFile) -> SelectedSourceMembership {
+        if self.analyzed_files.contains(file) {
+            SelectedSourceMembership::Selected(git2::Oid::zero())
+        } else {
+            SelectedSourceMembership::Absent
+        }
     }
 
     fn crate_naming_caches(&self) -> &brokk_bifrost_rust::crate_naming::RustCrateNamingCaches {
@@ -280,7 +288,9 @@ impl RustSource for ExportWalkSource {
         if progress.is_some_and(|p| !p()) {
             return Err(RustCargoRouteError::Cancelled);
         }
-        Ok(RustRoutedAnswer::complete(Vec::new()))
+        // ExportWalkSource provides no Cargo target routes, so reachability is
+        // unrooted/unknown rather than a proven closed empty domain (#14968).
+        Ok(RustRoutedAnswer::incomplete(Vec::new()))
     }
 
     fn file_routes(
@@ -462,6 +472,8 @@ fn module_reexport_chain_uses_an_explicit_stack() {
         export_indices,
         terminal_module,
         module_file_resolutions: AtomicUsize::default(),
+        analyzer: None,
+        replayed_failures: std::sync::Mutex::new(Vec::new()),
     };
     let analyzer = RustAnalyzer::new(project);
     let scope = AnalyzerQueryScope::new(&analyzer);
@@ -505,6 +517,8 @@ fn rust_reexport_cycle_does_not_reenter_a_live_module_path_lookup() {
         export_indices,
         terminal_module: CodeUnit::new(root.clone(), CodeUnitType::Module, "fixture.src", "lib"),
         module_file_resolutions: AtomicUsize::default(),
+        analyzer: None,
+        replayed_failures: std::sync::Mutex::new(Vec::new()),
     };
     let analyzer = RustAnalyzer::new(project);
     let scope = AnalyzerQueryScope::new(&analyzer);
@@ -593,6 +607,8 @@ fn rust_diamond_reexports_reuse_repeated_alias_path_frames() {
             "shared",
         ),
         module_file_resolutions: AtomicUsize::default(),
+        analyzer: None,
+        replayed_failures: std::sync::Mutex::new(Vec::new()),
     };
     let analyzer = RustAnalyzer::new(project);
     let scope = AnalyzerQueryScope::new(&analyzer);
@@ -602,4 +618,279 @@ fn rust_diamond_reexports_reuse_repeated_alias_path_frames() {
 
     assert_eq!(targets, BTreeSet::from([(shared, "Item".to_string())]));
     assert_eq!(source.module_file_resolutions.load(Ordering::Relaxed), 4);
+}
+
+impl brokk_bifrost_rust::graph_support::RustFactSource for ExportWalkSource {
+    fn capture_walk_completion(
+        &self,
+        build: &mut dyn FnMut(),
+    ) -> Option<brokk_bifrost_rust::usage_walks::WalkCompletion> {
+        build();
+        None
+    }
+
+    fn capture_leaf_completion(
+        &self,
+        build: &mut dyn FnMut(),
+    ) -> brokk_bifrost_rust::usage_walks::LeafCompletion {
+        build();
+        // Simulate a producer that returns incomplete without recording any cause.
+        brokk_bifrost_rust::usage_walks::LeafCompletion::Closed
+    }
+
+    fn replay_route_failure(
+        &self,
+        reasons: &[brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete],
+    ) {
+        self.replayed_failures
+            .lock()
+            .unwrap()
+            .extend(reasons.iter().cloned());
+    }
+
+    fn record_import_binding_inputs(&self, _: &ProjectFile) -> Result<(), RustCargoRouteError> {
+        unimplemented!()
+    }
+
+    fn walk_completion_is_current(
+        &self,
+        _: &brokk_bifrost_rust::usage_walks::WalkCompletion,
+    ) -> bool {
+        false
+    }
+
+    fn read_capability(&self) -> brokk_bifrost_core::analyzer::project_reads::ReadCapability {
+        self.analyzer
+            .as_ref()
+            .expect("ExportWalkSource analyzer for fact-source test")
+            .read_capability()
+    }
+
+    fn rust_usage_facts_of_blob(
+        &self,
+        _: git2::Oid,
+    ) -> Result<
+        Arc<
+            brokk_bifrost_core::retention_budget::Accounted<
+                brokk_bifrost_core::analyzer::rust_facts::RustUsageFacts,
+            >,
+        >,
+        RustCargoRouteError,
+    > {
+        unimplemented!()
+    }
+
+    fn rust_import_target_blobs(&self, _: &str) -> Result<Vec<git2::Oid>, RustCargoRouteError> {
+        unimplemented!()
+    }
+
+    fn rust_parent_import_target_blobs(&self) -> Result<Vec<git2::Oid>, RustCargoRouteError> {
+        unimplemented!()
+    }
+
+    fn rust_module_import_candidate_blobs(
+        &self,
+        _: &str,
+    ) -> Result<Vec<git2::Oid>, RustCargoRouteError> {
+        unimplemented!()
+    }
+
+    fn rust_export_blobs(&self, _: &str) -> Result<Vec<git2::Oid>, RustCargoRouteError> {
+        unimplemented!()
+    }
+
+    fn rust_traits_implemented_by(
+        &self,
+        _: &brokk_bifrost_rust::graph_support::RustPlacedDeclaration,
+    ) -> Result<Vec<brokk_bifrost_rust::graph_support::RustPlacedDeclaration>, RustCargoRouteError>
+    {
+        unimplemented!()
+    }
+
+    fn rust_types_implementing(
+        &self,
+        _: &brokk_bifrost_rust::graph_support::RustPlacedDeclaration,
+    ) -> Result<Vec<brokk_bifrost_rust::graph_support::RustPlacedDeclaration>, RustCargoRouteError>
+    {
+        unimplemented!()
+    }
+
+    fn rust_trait_impl_rows(
+        &self,
+        _: &brokk_bifrost_rust::graph_support::RustPlacedDeclaration,
+    ) -> Result<Vec<brokk_bifrost_rust::graph_support::RustTraitImplRow>, RustCargoRouteError> {
+        unimplemented!()
+    }
+
+    fn rust_traits_of_impl(
+        &self,
+        _: &brokk_bifrost_rust::graph_support::RustPlacedDeclaration,
+    ) -> Result<Vec<brokk_bifrost_rust::graph_support::RustPlacedDeclaration>, RustCargoRouteError>
+    {
+        unimplemented!()
+    }
+
+    fn rust_item_macro_decisions(
+        &self,
+        _: &ProjectFile,
+    ) -> Result<Vec<brokk_bifrost_rust::graph_support::RustItemMacroDecision>, RustCargoRouteError>
+    {
+        unimplemented!()
+    }
+
+    fn rust_macro_expansion_blobs(
+        &self,
+        _: &[String],
+    ) -> Result<Vec<brokk_bifrost_rust::graph_support::RustMacroExpansionBlob>, RustCargoRouteError>
+    {
+        unimplemented!()
+    }
+
+    fn rust_trait_impl_spellings(
+        &self,
+        _: &brokk_bifrost_rust::graph_support::RustPlacedDeclaration,
+    ) -> Result<Vec<String>, RustCargoRouteError> {
+        unimplemented!()
+    }
+
+    fn rust_alias_blobs_mentioning(&self, _: &str) -> Result<Vec<git2::Oid>, RustCargoRouteError> {
+        unimplemented!()
+    }
+
+    fn rust_unresolved_trait_impl_files(
+        &self,
+        _: &str,
+    ) -> Result<Vec<brokk_bifrost_rust::graph_support::RustUnresolvedImpl>, RustCargoRouteError>
+    {
+        unimplemented!()
+    }
+
+    fn rust_identifier_occurrence_blobs(
+        &self,
+        _: &str,
+    ) -> Result<Vec<(git2::Oid, u32)>, RustCargoRouteError> {
+        unimplemented!()
+    }
+
+    fn rust_include_blobs(&self, _: &str) -> Result<Vec<git2::Oid>, RustCargoRouteError> {
+        unimplemented!()
+    }
+
+    fn rust_include_host_blobs(&self) -> Result<Vec<git2::Oid>, RustCargoRouteError> {
+        unimplemented!()
+    }
+
+    fn rust_declaration_facts_of(
+        &self,
+        _: &ProjectFile,
+    ) -> Result<Arc<brokk_bifrost_rust::usage_queries::RustDeclarationFacts>, RustCargoRouteError>
+    {
+        unimplemented!()
+    }
+
+    fn canonical_rust_hierarchy_source_facts(
+        &self,
+        _: &ProjectFile,
+        _: &dyn Fn() -> bool,
+    ) -> Result<
+        Arc<
+            brokk_bifrost_core::retention_budget::Accounted<
+                brokk_bifrost_rust::hierarchy::RustHierarchySourceFacts,
+            >,
+        >,
+        RustCargoRouteError,
+    > {
+        unimplemented!()
+    }
+
+    fn live_blobs(&self) -> Arc<dyn brokk_bifrost_rust::graph_support::RustLiveBlobs> {
+        self.analyzer
+            .as_ref()
+            .expect("ExportWalkSource analyzer for fact-source test")
+            .live_blobs()
+    }
+
+    fn walk_caches(&self) -> &Arc<brokk_bifrost_rust::usage_walks::RustWalkCaches> {
+        self.analyzer
+            .as_ref()
+            .expect("ExportWalkSource analyzer for fact-source test")
+            .walk_caches()
+    }
+
+    fn reference_context_of<'a>(
+        &'a self,
+        _: brokk_bifrost_core::analyzer::query_token::QueryToken<'a>,
+        _: &ProjectFile,
+    ) -> brokk_bifrost_rust::graph_support::RustReferenceContext<'a> {
+        unimplemented!()
+    }
+
+    fn reference_context_of_with_progress<'a>(
+        &'a self,
+        _: brokk_bifrost_core::analyzer::query_token::QueryToken<'a>,
+        _: &ProjectFile,
+        _: &'a dyn Fn() -> bool,
+    ) -> Option<brokk_bifrost_rust::graph_support::RustReferenceContext<'a>> {
+        unimplemented!()
+    }
+
+    fn forward_reference_context_of<'a>(
+        &'a self,
+        _: brokk_bifrost_core::analyzer::query_token::QueryToken<'a>,
+        _: &ProjectFile,
+    ) -> brokk_bifrost_rust::graph_support::RustReferenceContext<'a> {
+        unimplemented!()
+    }
+
+    fn forward_reference_context_of_with_progress<'a>(
+        &'a self,
+        _: brokk_bifrost_core::analyzer::query_token::QueryToken<'a>,
+        _: &ProjectFile,
+        _: &'a dyn Fn() -> bool,
+    ) -> Option<brokk_bifrost_rust::graph_support::RustReferenceContext<'a>> {
+        unimplemented!()
+    }
+}
+
+#[test]
+#[hardwon(
+    "#14968: RustUsageWalks::files_that_can_reference_target_of must record a fallback gap if a RustSource returns incomplete without recording a cause"
+)]
+fn silent_incomplete_reaching_files_triggers_fallback_guard() {
+    use brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete;
+    use brokk_bifrost_rust::usage_walks::RustUsageWalks;
+
+    let fixture = InlineTestProject::with_language(Language::Rust)
+        .file("src/lib.rs", "pub fn lonely() {}\n")
+        .build();
+    let root = fixture.file("src/lib.rs");
+    let analyzed_files = vec![root.clone()];
+    let package_files = package_files(&analyzed_files);
+    let project = fixture.project_dyn();
+    let analyzer = RustAnalyzer::new(Arc::clone(&project));
+    let source = ExportWalkSource {
+        caches: crate::analyzer::rust::RustAdapter::for_tests(),
+        project,
+        analyzed_files,
+        package_files,
+        export_indices: HashMap::default(),
+        terminal_module: CodeUnit::new(root.clone(), CodeUnitType::Module, "src", "lib"),
+        module_file_resolutions: AtomicUsize::default(),
+        analyzer: Some(analyzer.clone()),
+        replayed_failures: std::sync::Mutex::new(Vec::new()),
+    };
+    let scope = AnalyzerQueryScope::new(&analyzer);
+    let walks = RustUsageWalks::new(&source, scope.token()).expect("walks");
+    let answer = walks.files_that_can_reference_target_of(&root);
+    assert!(answer.value.is_empty() && !answer.complete, "{answer:?}");
+    let replayed = source.replayed_failures.lock().unwrap();
+    assert!(
+        replayed.iter().any(|c| matches!(
+            c,
+            QueryReadIncomplete::SemanticEvidenceGap(msg)
+                if msg.starts_with("Rust route reachability is incomplete for \"")
+                    && msg.contains("src/lib.rs")
+        )),
+        "fallback guard must fire when a RustSource returns incomplete with LeafCompletion::Closed: {replayed:?}"
+    );
 }

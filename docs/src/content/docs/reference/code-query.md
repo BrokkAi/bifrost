@@ -1234,6 +1234,7 @@ The impact column gives the impact that `query_code` uses for each code.
 | `unsupported_structural_feature` | `incomplete` | An adapter does not support a kind, role, or predicate the query uses, or did not record it. |
 | `structural_role_coverage_incomplete` | `incomplete` | An ordered role pattern could not match under incomplete coverage, or a `count` interval remained undecided because of unknown child matches or incomplete coverage. Count diagnostics include the observed interval and requested bounds. |
 | `missing_structural_adapter` | `incomplete` | No structural or configuration adapter exists for some files. |
+| `source_admission_refused` | `incomplete` | Source admission refused a source file in the seed scope (an overlong structural line, a rejected proof, or a size budget), so it was never searched. `withheld_rows_path` names the file. Binary files are not reported. |
 | `unsupported_import_analysis` | `incomplete` | A language has no structured import analysis; its files were left out of import steps. |
 | `dynamic_import_target` | `incomplete` | An include/require target depends on runtime state, so its workspace file was left out of import traversal. |
 | `hierarchy_incomplete` | `incomplete` | A source hierarchy boundary is open or ambiguous; definite hierarchy edges remain rows and ambiguous alternatives appear in diagnostic related sources. |

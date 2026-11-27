@@ -1,5 +1,7 @@
 use crate::analyzer::common::{language_for_file, workspace_language_for_file};
-use crate::analyzer::store::StoreError;
+use crate::analyzer::i_analyzer::JavaAnnotationTypeResolution;
+use crate::analyzer::semantic_model::ActiveSemanticModelSnapshot;
+use crate::analyzer::usages::call_conversion::{ConversionUnknown, LocalAssignmentProverResult};
 use crate::analyzer::without_project_reads;
 use crate::analyzer::{
     AdditionalFileDependencies, AnalyzerConfig, AnalyzerStoreContext, BuildProgress, CloneSmell,
@@ -16,11 +18,15 @@ use crate::analyzer::{AnalyzerQueryScope, QueryScope};
 use brokk_bifrost_core::analyzer::capabilities::{
     Cancelled, DescendantIndexScope, HierarchyAnswer, HierarchyQuery, MemberFamilyAncestors,
 };
-use brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing;
+use brokk_bifrost_core::analyzer::project::{
+    ObservedWorkspaceFileListing, SharedWorkspaceFileListing,
+};
+use brokk_bifrost_store_api::error::StoreError;
 
 use crate::hash::{HashMap, HashSet};
 use crate::profiling;
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
+use brokk_bifrost_jvm::java::structural::JavaCallResultUse;
 use rayon::prelude::*;
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
@@ -69,6 +75,11 @@ pub fn forward_query_provider<T: Any + ForwardQueryProvider>(
 pub trait LanguageAnalyzer:
     IAnalyzer + crate::analyzer::semantic::ProgramSemanticsProvider + Any + Send + Sync
 {
+    fn detach_selected_workspace_snapshots(&mut self) {}
+
+    fn source_publication_error(&self) -> Option<&brokk_bifrost_store_api::error::StoreError> {
+        None
+    }
     fn analyzer(&self) -> &dyn IAnalyzer;
     fn program_semantics_provider(
         &self,
@@ -119,6 +130,13 @@ pub trait LanguageAnalyzer:
             || self.analyzer().is_analyzed(file)
             || self.is_configuration_input(file)
             || self.read_configuration_file(file)
+            || self.has_probed_path(file)
+    }
+    /// Whether this snapshot probed `file` (e.g. a non-`.rs` `#[path]`/`include!`
+    /// target in `rust_crate_path_probes`, or an ignore-rule file while a live
+    /// partial crate holds non-`.rs` probes).
+    fn has_probed_path(&self, _file: &ProjectFile) -> bool {
+        false
     }
     /// Whether this snapshot read `file` as configuration while answering
     /// queries, under a name the fixed configuration inputs do not cover (a
@@ -150,6 +168,14 @@ pub trait LanguageAnalyzer:
     ) -> Box<dyn LanguageAnalyzer>;
     fn as_any(&self) -> &dyn std::any::Any;
     fn clone_box(&self) -> Box<dyn LanguageAnalyzer>;
+    /// Install the composite workspace's pinned JVM snapshot map (`java`,
+    /// `kotlin`, `scala`) so query-time JVM readers never consult live heads
+    /// (#15006). Non-JVM delegates ignore this.
+    fn set_pinned_jvm_workspace_snapshots(
+        &mut self,
+        _snapshots: Arc<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>,
+    ) {
+    }
 }
 
 /// One language analyzer owned by a workspace.
@@ -173,6 +199,12 @@ impl AnalyzerDelegate {
     }
 
     #[doc(hidden)]
+    pub(crate) fn source_publication_error(
+        &self,
+    ) -> Option<&brokk_bifrost_store_api::error::StoreError> {
+        self.inner.source_publication_error()
+    }
+
     pub fn analyzer(&self) -> &dyn IAnalyzer {
         LanguageAnalyzer::analyzer(self.inner.as_ref())
     }
@@ -185,6 +217,10 @@ impl AnalyzerDelegate {
 
     pub(crate) fn is_configuration_input(&self, file: &ProjectFile) -> bool {
         LanguageAnalyzer::is_configuration_input(self.inner.as_ref(), file)
+    }
+
+    pub(crate) fn has_probed_path(&self, file: &ProjectFile) -> bool {
+        LanguageAnalyzer::has_probed_path(self.inner.as_ref(), file)
     }
 
     pub(crate) fn clone_with_project(&self, project: Arc<dyn Project>) -> Self {
@@ -238,6 +274,13 @@ impl AnalyzerDelegate {
     }
     pub fn as_any(&self) -> &dyn std::any::Any {
         LanguageAnalyzer::as_any(self.inner.as_ref())
+    }
+
+    pub(crate) fn set_pinned_jvm_workspace_snapshots(
+        &mut self,
+        snapshots: Arc<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>,
+    ) {
+        LanguageAnalyzer::set_pinned_jvm_workspace_snapshots(self.inner.as_mut(), snapshots);
     }
 }
 
@@ -340,7 +383,11 @@ impl WorkspaceBuildContext {
             .filter_map(|language| {
                 // File tools retain configured exclusions in the listing. Source
                 // scope belongs to the Project, and metadata alone is not source.
-                match project.analyzable_files_from(&listing.0, language) {
+                let selected = membership
+                    .selected_files_of(language)
+                    .map(Ok)
+                    .unwrap_or_else(|| project.analyzable_files_from(&listing.0, language));
+                match selected {
                     Ok(files) if files.is_empty() => None,
                     Ok(_) => Some((language, None)),
                     Err(error) => {
@@ -470,11 +517,13 @@ impl WorkspaceBuildContext {
 
     fn read_import_graph(
         &self,
+        languages: &[String],
         content_identity: crate::analyzer::content_identity::WorkspaceContentIdentity,
         direction: crate::analyzer::PersistedImportDirection,
         files: &[ProjectFile],
         edge_limit: usize,
-    ) -> crate::analyzer::store::Result<Option<crate::analyzer::PersistedImportAdjacency>> {
+    ) -> brokk_bifrost_store_api::error::Result<Option<crate::analyzer::PersistedImportAdjacency>>
+    {
         let paths = files
             .iter()
             .map(crate::path_utils::rel_path_string)
@@ -487,9 +536,12 @@ impl WorkspaceBuildContext {
                 crate::analyzer::store::WorkspaceImportDirection::Reverse
             }
         };
+        let config_debug = self.import_graph_config_debug();
         let Some(read) = self.store_context.store.read_workspace_import_graph(
             &self.store_context.workspace_id,
             content_identity.as_bytes(),
+            &config_debug,
+            languages,
             store_direction,
             &paths,
             edge_limit,
@@ -525,13 +577,17 @@ impl WorkspaceBuildContext {
         }))
     }
 
+    fn import_graph_config_debug(&self) -> String {
+        format!("{:?}", self.config)
+    }
+
     fn import_graph_resolver_identity(
         &self,
         languages: &[String],
-    ) -> crate::analyzer::store::Result<[u8; 32]> {
+    ) -> brokk_bifrost_store_api::error::Result<[u8; 32]> {
         self.store_context
             .store
-            .workspace_import_resolver_identity(format!("{:?}", self.config), languages)
+            .workspace_import_resolver_identity(self.import_graph_config_debug(), languages)
     }
 
     fn plan_import_graph_refresh(
@@ -539,8 +595,9 @@ impl WorkspaceBuildContext {
         content_identity: crate::analyzer::content_identity::WorkspaceContentIdentity,
         resolver_identity: &[u8; 32],
         sources: &[crate::analyzer::store::WorkspaceImportGraphSource],
-    ) -> crate::analyzer::store::Result<crate::analyzer::store::WorkspaceImportGraphRefreshPlan>
-    {
+    ) -> brokk_bifrost_store_api::error::Result<
+        crate::analyzer::store::WorkspaceImportGraphRefreshPlan,
+    > {
         self.store_context
             .store
             .plan_workspace_import_graph_refresh(
@@ -559,7 +616,7 @@ impl WorkspaceBuildContext {
         resolver_identity: &[u8; 32],
         plan: &crate::analyzer::store::WorkspaceImportGraphRefreshPlan,
         sources: &[crate::analyzer::store::WorkspaceImportGraphSource],
-    ) -> crate::analyzer::store::Result<bool> {
+    ) -> brokk_bifrost_store_api::error::Result<bool> {
         self.store_context
             .store
             .advance_workspace_import_graph_identity(
@@ -581,7 +638,7 @@ impl WorkspaceBuildContext {
         sources: &[crate::analyzer::store::WorkspaceImportGraphSource],
         edges: &[crate::analyzer::PersistedImportEdge],
         dependencies: &[crate::analyzer::PersistedImportDependencies],
-    ) -> crate::analyzer::store::Result<bool> {
+    ) -> brokk_bifrost_store_api::error::Result<bool> {
         let edges = edges
             .iter()
             .map(|edge| crate::analyzer::store::WorkspaceImportGraphEdge {
@@ -676,9 +733,14 @@ impl WorkspaceBuildContext {
     /// alive come from its files, and its delegates certify from the whole of it.
     pub(crate) fn project_listing(
         &self,
-    ) -> std::io::Result<(BTreeSet<Language>, SharedWorkspaceFileListing)> {
-        let listing = self.project.all_files_with_omissions()?;
-        Ok((self.allowed_languages_for_files(listing.0.iter()), listing))
+    ) -> std::io::Result<(BTreeSet<Language>, ObservedWorkspaceFileListing)> {
+        let observed = brokk_bifrost_core::analyzer::project::publishing_workspace_listing(|| {
+            self.project.all_files_with_ignore_observation()
+        })?;
+        Ok((
+            self.allowed_languages_for_files(observed.listing.0.iter()),
+            observed,
+        ))
     }
 
     pub(crate) fn with_membership(
@@ -789,13 +851,14 @@ pub struct MultiAnalyzer {
     pub(crate) pending_updates: BTreeSet<ProjectFile>,
     // A failed full capture owes all changes, including paths no watcher reported.
     pub(crate) full_refresh_pending: bool,
-    update_error: Option<crate::analyzer::store::StoreError>,
+    update_error: Option<brokk_bifrost_store_api::error::StoreError>,
     delegates: BTreeMap<Language, AnalyzerDelegate>,
     build_context: Option<Arc<WorkspaceBuildContext>>,
     #[doc(hidden)]
     pub snapshot_caches: Arc<crate::analyzer::AnalyzerSnapshotCaches>,
     derived_layer_budget_bytes: u64,
     query_contexts: Arc<Mutex<Vec<Arc<crate::analyzer::AnalyzerQueryContext>>>>,
+    request_memo_owner_id: u64,
     /// How many of the open query contexts carry a read ledger. Tracks
     /// `query_contexts`, which a clone starts empty, so it is minted fresh per
     /// clone rather than shared.
@@ -844,6 +907,7 @@ impl Clone for MultiAnalyzer {
             snapshot_caches: Arc::clone(&self.snapshot_caches),
             derived_layer_budget_bytes: self.derived_layer_budget_bytes,
             query_contexts: Arc::new(Mutex::new(Vec::new())),
+            request_memo_owner_id: super::i_analyzer::next_request_memo_owner_id(),
             attached_read_ledgers: Arc::new(AtomicUsize::new(0)),
             analyzed_files_by_language: Arc::clone(&self.analyzed_files_by_language),
             resolve_definition_batch_with_source_call_count: Arc::clone(
@@ -860,6 +924,23 @@ impl Clone for MultiAnalyzer {
 }
 
 impl MultiAnalyzer {
+    /// Run one warm on every delegate in parallel, as maintenance with no
+    /// query owner even on a request thread.
+    fn warm_each_delegate(&self, warm: impl Fn(&dyn IAnalyzer) + Sync) {
+        without_project_reads(|| {
+            let _maintenance = brokk_bifrost_core::analyzer::carried_context::push(None);
+            let carried_context =
+                brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
+            self.delegates
+                .values()
+                .collect::<Vec<_>>()
+                .into_par_iter()
+                .for_each(|delegate| {
+                    carried_context.run(|| without_project_reads(|| warm(delegate.analyzer())))
+                });
+        })
+    }
+
     #[track_caller]
     fn fallback_read_contexts(&self) -> Vec<Arc<crate::analyzer::AnalyzerQueryContext>> {
         if crate::analyzer::i_analyzer::has_read_attribution_ledgers() {
@@ -896,27 +977,30 @@ impl MultiAnalyzer {
             if let Some(project) = project {
                 project.invalidate_cached_file_listing();
             }
-            let listing = match project
-                .map(|project| project.all_files_with_omissions())
-                .transpose()
-            {
-                Ok(listing) => listing,
-                Err(error) => {
-                    let mut failed = self.failed_update(error, &BTreeSet::new());
-                    failed.full_refresh_pending = true;
-                    return failed;
-                }
-            };
+            // One acquisition: the files and the rules selecting from them come
+            // from the same walk, never a bare listing paired with a later
+            // selection.
             let membership = match project {
                 Some(project) => {
-                    crate::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership::observe(
-                        listing,
-                        project,
-                        self.snapshot_caches.retention_budget(),
-                    )
+                    match brokk_bifrost_core::analyzer::project::publishing_workspace_listing(
+                        || project.all_files_with_ignore_observation(),
+                    ) {
+                        Ok(observed) => {
+                            crate::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership::observe_captured(
+                                observed,
+                                project,
+                                self.snapshot_caches.retention_budget(),
+                            )
+                        }
+                        Err(error) => {
+                            let mut failed = self.failed_update(error, &BTreeSet::new());
+                            failed.full_refresh_pending = true;
+                            return failed;
+                        }
+                    }
                 }
                 None => crate::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership::new(
-                    listing,
+                    None,
                     self.snapshot_caches.retention_budget(),
                 ),
             };
@@ -975,11 +1059,13 @@ impl MultiAnalyzer {
                     if let std::collections::btree_map::Entry::Vacant(entry) =
                         delegates.entry(language)
                     {
-                        let delegate = context.build_delegate_with_progress(language, progress.clone()).unwrap_or_else(|error| {
-                        panic!(
+                        let delegate = context
+                            .build_delegate_with_progress(language, progress.clone())
+                            .unwrap_or_else(|error| {
+                                panic!(
                             "failed to initialize {language:?} analyzer during full update: {error}"
                         )
-                    });
+                            });
                         entry.insert(delegate);
                     }
                 }
@@ -1034,6 +1120,18 @@ impl MultiAnalyzer {
         self.delegate_test_hooks().map(count).sum()
     }
 
+    /// The revisions every language delegate currently reads, one selection per
+    /// delegate. A fence that must keep the pre-update revisions readable pins
+    /// all of them, not only the one the read-certification accessor reports.
+    pub(crate) fn delegate_selected_snapshots(
+        &self,
+    ) -> Vec<Arc<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>> {
+        self.delegates
+            .values()
+            .filter_map(|delegate| delegate.analyzer().selected_workspace_snapshots_for_reads())
+            .collect()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn new(delegates: BTreeMap<Language, AnalyzerDelegate>) -> Self {
         Self::new_with_derived_layer_budget(
@@ -1059,10 +1157,11 @@ impl MultiAnalyzer {
     }
 
     fn new_with_build_context(
-        delegates: BTreeMap<Language, AnalyzerDelegate>,
+        mut delegates: BTreeMap<Language, AnalyzerDelegate>,
         derived_layer_budget_bytes: u64,
         build_context: Option<Arc<WorkspaceBuildContext>>,
     ) -> Self {
+        Self::pin_jvm_workspace_snapshots(&mut delegates);
         let snapshot_caches = match &build_context {
             Some(context) => crate::analyzer::AnalyzerSnapshotCaches::new_with_budget(
                 derived_layer_budget_bytes,
@@ -1093,6 +1192,7 @@ impl MultiAnalyzer {
             snapshot_caches: Arc::new(snapshot_caches),
             derived_layer_budget_bytes,
             query_contexts: Arc::new(Mutex::new(Vec::new())),
+            request_memo_owner_id: super::i_analyzer::next_request_memo_owner_id(),
             attached_read_ledgers: Arc::new(AtomicUsize::new(0)),
             analyzed_files_by_language: Arc::new(
                 brokk_bifrost_core::budgeted_value_cache::BudgetedValueCache::new(
@@ -1104,6 +1204,42 @@ impl MultiAnalyzer {
             operand_probe_action: Arc::new(AtomicU8::new(0)),
             #[cfg(any(test, feature = "test-support"))]
             empty_operand_probe_shortcut_count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Capture the combined Java/Kotlin/Scala snapshot map across every
+    /// present JVM delegate and install it on each JVM delegate so query-time
+    /// readers stay pinned to this composite generation even when a later
+    /// candidate advances store heads (#15006).
+    fn pin_jvm_workspace_snapshots(delegates: &mut BTreeMap<Language, AnalyzerDelegate>) {
+        const JVM_LANGUAGES: [(Language, &str); 3] = [
+            (Language::Java, "java"),
+            (Language::Kotlin, "kotlin"),
+            (Language::Scala, "scala"),
+        ];
+        if !JVM_LANGUAGES
+            .iter()
+            .any(|(language, _)| delegates.contains_key(language))
+        {
+            return;
+        }
+        let mut combined = brokk_bifrost_store_api::snapshot::WorkspaceSnapshots::default();
+        for &(language, storage_language) in &JVM_LANGUAGES {
+            if let Some(delegate) = delegates.get(&language)
+                && let Some(selected) = delegate.analyzer().selected_workspace_snapshots_for_reads()
+                && let Some(snapshot) = selected.get(storage_language)
+            {
+                combined.insert(storage_language.to_owned(), snapshot.clone());
+            }
+        }
+        if combined.is_empty() {
+            return;
+        }
+        let pinned = Arc::new(combined);
+        for &(language, _) in &JVM_LANGUAGES {
+            if let Some(delegate) = delegates.get_mut(&language) {
+                delegate.set_pinned_jvm_workspace_snapshots(Arc::clone(&pinned));
+            }
         }
     }
 
@@ -1189,6 +1325,7 @@ impl MultiAnalyzer {
             }),
             derived_layer_budget_bytes: self.derived_layer_budget_bytes,
             query_contexts: Arc::new(Mutex::new(Vec::new())),
+            request_memo_owner_id: super::i_analyzer::next_request_memo_owner_id(),
             attached_read_ledgers: Arc::new(AtomicUsize::new(0)),
             analyzed_files_by_language: Arc::new(
                 brokk_bifrost_core::budgeted_value_cache::BudgetedValueCache::new(
@@ -1201,6 +1338,15 @@ impl MultiAnalyzer {
             #[cfg(any(test, feature = "test-support"))]
             empty_operand_probe_shortcut_count: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    pub(crate) fn clone_for_pack_activation(&self) -> Self {
+        let mut candidate = self.clone();
+        candidate.snapshot_caches = Arc::new(self.snapshot_caches.clone_for_pack_activation());
+        for delegate in candidate.delegates.values_mut() {
+            delegate.inner.detach_selected_workspace_snapshots();
+        }
+        candidate
     }
 
     pub(crate) fn clone_for_index_warm(&self, project: Arc<dyn Project>) -> Self {
@@ -2363,13 +2509,77 @@ impl CodeUnitIndex for MultiAnalyzer {
             .any(|delegate| delegate.analyzer().owns_source_file(file))
     }
 
+    fn known_refused_sources(
+        &self,
+    ) -> Vec<(
+        Language,
+        brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedFile,
+    )> {
+        let mut refused = Vec::new();
+        for delegate in self.delegates.values() {
+            refused.extend(delegate.analyzer().known_refused_sources());
+        }
+        refused.sort();
+        refused.dedup();
+        refused
+    }
+
     fn indexed_source_files(&self) -> crate::analyzer::QueryBatch<ProjectFile> {
+        use brokk_bifrost_core::analyzer::query_batch::{
+            KnownNonIndexedFile, KnownNonIndexedReason,
+        };
+
         let mut inventory = crate::analyzer::QueryBatch::complete(Vec::new(), 0);
         for delegate in self.delegates.values() {
             inventory = inventory.merge(delegate.analyzer().indexed_source_files());
         }
+        // Re-classify workspace listing omissions under the workspace-wide
+        // predicate rather than keeping per-delegate language classifications
+        // (for example, an omitted `foo.js` in a Rust-only workspace hides a
+        // workspace source even though Rust alone does not own `.js`).
+        inventory
+            .known_non_indexed
+            .retain(|entry| !matches!(entry.reason(), KnownNonIndexedReason::ListingOmission(_)));
+        let present_languages: Vec<Language> = self.delegates.keys().copied().collect();
+        let cached_omissions = self
+            .build_context
+            .as_ref()
+            .and_then(|context| context.store_context.membership.as_ref())
+            .and_then(|membership| membership.listing().ok())
+            .map(|(_, omissions)| Ok(Some(Arc::clone(omissions))))
+            .unwrap_or_else(|| self.project().cached_omissions_if_available());
+        match cached_omissions {
+            Ok(Some(omissions)) => {
+                for omission in omissions.iter() {
+                    match KnownNonIndexedFile::classify_listing_omission(omission.clone(), |o| {
+                        crate::analyzer::languages::omission_hides_workspace_source(
+                            present_languages.iter().copied(),
+                            o,
+                        )
+                    }) {
+                        Ok(known) => inventory.known_non_indexed.push(known),
+                        Err(reason) => {
+                            inventory.complete = false;
+                            inventory.incomplete_reasons.push(reason);
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(_) => {
+                inventory.complete = false;
+                inventory.incomplete_reasons.push(
+                    brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason::unknown_inventory(),
+                );
+            }
+        }
         let mut seen = std::collections::HashSet::new();
         inventory.rows.retain(|file| seen.insert(file.clone()));
+        inventory.known_non_indexed.sort();
+        inventory.known_non_indexed.dedup();
+        inventory.incomplete_reasons.sort();
+        inventory.incomplete_reasons.dedup();
+        debug_assert!(inventory.complete || !inventory.incomplete_reasons.is_empty());
         inventory
     }
 
@@ -2706,6 +2916,288 @@ impl CodeUnitIndex for MultiAnalyzer {
 }
 
 impl IAnalyzer for MultiAnalyzer {
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn selected_callable_result_type_identities(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        member: &crate::analyzer::semantic_model::overlay::ModelSymbolRef,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Option<(
+        Option<(
+            Vec<Option<crate::analyzer::resolution::CanonicalTypeIdentity>>,
+            usize,
+        )>,
+        crate::analyzer::reuse_verdict::ReuseVerdict,
+    )> {
+        self.delegate_for_file(file)?
+            .analyzer()
+            .selected_callable_result_type_identities(analyzer, file, member, cancellation)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn explicit_binding_type_identity(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        source: &str,
+        binding: brokk_bifrost_core::analyzer::model::Range,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Option<(
+        brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution<
+            Option<crate::analyzer::resolution::CanonicalTypeIdentity>,
+        >,
+        crate::analyzer::reuse_verdict::ReuseVerdict,
+    )> {
+        self.delegate_for_file(file)?
+            .analyzer()
+            .explicit_binding_type_identity(analyzer, file, source, binding, cancellation)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn assignment_conversion_types_identical(
+        &self,
+        result: Option<crate::analyzer::resolution::CanonicalTypeIdentity>,
+        binding: Option<crate::analyzer::resolution::CanonicalTypeIdentity>,
+    ) -> Option<bool> {
+        self.delegates()
+            .get(&Language::Go)?
+            .analyzer()
+            .assignment_conversion_types_identical(result, binding)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn native_error_bound_function_value_obligations(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        exact_source: &str,
+        range: brokk_bifrost_core::analyzer::model::Range,
+        binding: &crate::analyzer::lexical_definitions::LexicalDefinition,
+        callable_range: brokk_bifrost_core::analyzer::model::Range,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Option<crate::analyzer::i_analyzer::NativeFunctionValueObligations> {
+        self.delegate_for_file(file)?
+            .analyzer()
+            .native_error_bound_function_value_obligations(
+                analyzer,
+                file,
+                exact_source,
+                range,
+                binding,
+                callable_range,
+                cancellation,
+            )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn native_error_function_value_obligations(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        range: brokk_bifrost_core::analyzer::model::Range,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Option<crate::analyzer::i_analyzer::NativeFunctionValueObligations> {
+        self.delegate_for_file(file)?
+            .analyzer()
+            .native_error_function_value_obligations(analyzer, file, range, cancellation)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn native_obligation_exclusion(
+        &self,
+        owner_fqn: &str,
+        member: &str,
+    ) -> Option<Option<&'static str>> {
+        self.delegates()
+            .get(&Language::Go)?
+            .analyzer()
+            .native_obligation_exclusion(owner_fqn, member)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn native_error_result_obligation(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        target: &CodeUnit,
+        result_ordinal: u32,
+    ) -> Option<
+        Option<brokk_bifrost_core::analyzer::structural::native_obligation::NativeResultObligation>,
+    > {
+        self.delegate_for_file(target.source())?
+            .analyzer()
+            .native_error_result_obligation(analyzer, target, result_ordinal)
+    }
+
+    fn failure_handler_file_body_shapes(
+        &self,
+        workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
+        file: &ProjectFile,
+        syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Option<(
+        crate::hash::HashMap<
+            brokk_bifrost_core::analyzer::model::Range,
+            Vec<crate::analyzer::structural::failure_handlers::NativeFailureBranch>,
+        >,
+        crate::analyzer::reuse_verdict::ReuseVerdict,
+    )> {
+        self.delegate_for_file(file)?
+            .analyzer()
+            .failure_handler_file_body_shapes(workspace, file, syntax, cancellation)
+    }
+    fn build_configuration(
+        &self,
+        token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+        file: &ProjectFile,
+    ) -> Option<Option<crate::analyzer::i_analyzer::FileBuildConfiguration>> {
+        self.delegate_for_file(file)?
+            .analyzer()
+            .build_configuration(token, file)
+    }
+    fn catch_facts(
+        &self,
+        workspace: &dyn IAnalyzer,
+        file: &ProjectFile,
+        syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        catch: brokk_bifrost_core::analyzer::model::Range,
+        regions: &brokk_bifrost_core::analyzer::structural::conditional_regions::ConditionalRegions,
+    ) -> Option<crate::analyzer::i_analyzer::CatchFacts> {
+        self.delegate_for_file(file)?
+            .analyzer()
+            .catch_facts(workspace, file, syntax, catch, regions)
+    }
+
+    fn resolve_attribute_type(
+        &self,
+        workspace: &dyn IAnalyzer,
+        token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+        file: &ProjectFile,
+        source: &str,
+        attribute: tree_sitter::Node<'_>,
+    ) -> Option<crate::analyzer::i_analyzer::AttributeTypeResolution> {
+        self.delegate_for_file(file)?
+            .analyzer()
+            .resolve_attribute_type(workspace, token, file, source, attribute)
+    }
+
+    fn resolve_annotation_type(
+        &self,
+        workspace: &dyn IAnalyzer,
+        file: &ProjectFile,
+        source: &str,
+        annotation_range: &Range,
+        cancellation: &crate::CancellationToken,
+    ) -> Option<JavaAnnotationTypeResolution> {
+        self.delegate_for_file(file)?
+            .analyzer()
+            .resolve_annotation_type(workspace, file, source, annotation_range, cancellation)
+    }
+
+    fn java_expression_lambda_result_use(
+        &self,
+        workspace: &dyn IAnalyzer,
+        snapshot: Option<&ActiveSemanticModelSnapshot>,
+        file: &ProjectFile,
+        source: &str,
+        range: Range,
+        remaining_work: &mut usize,
+        cancellation: &crate::CancellationToken,
+    ) -> Option<JavaCallResultUse> {
+        self.delegate_for_file(file)?
+            .analyzer()
+            .java_expression_lambda_result_use(
+                workspace,
+                snapshot,
+                file,
+                source,
+                range,
+                remaining_work,
+                cancellation,
+            )
+    }
+
+    fn local_assignment_conversion_prover<'a>(
+        &'a self,
+        workspace: &'a dyn IAnalyzer,
+        file: &ProjectFile,
+        source: &str,
+    ) -> LocalAssignmentProverResult<'a> {
+        self.delegate_for_file(file)
+            .ok_or(ConversionUnknown::UnsupportedLanguage)?
+            .analyzer()
+            .local_assignment_conversion_prover(workspace, file, source)
+    }
+
+    fn reverse_dependency_cone(
+        &self,
+        targets: &[ProjectFile],
+        candidates: &[ProjectFile],
+    ) -> Option<Result<bool, String>> {
+        self.delegates()
+            .get(&Language::Rust)?
+            .analyzer()
+            .reverse_dependency_cone(targets, candidates)
+    }
+
+    fn get_definitions_for_languages(
+        &self,
+        languages: &[Language],
+        fq_name: &str,
+    ) -> Vec<CodeUnit> {
+        if languages.is_empty() {
+            return Vec::new();
+        }
+        let mut matches = Vec::new();
+        let record_reads = crate::analyzer::read_attribution_records_reads(|| {
+            IAnalyzer::read_ledger_attached(self)
+        });
+        let mut seen = std::collections::HashSet::with_capacity(languages.len());
+        let mut requested: Vec<Language> = languages
+            .iter()
+            .copied()
+            .filter(|language| seen.insert(*language))
+            .collect();
+        for (language, delegate) in &self.delegates {
+            if !seen.contains(language) {
+                continue;
+            }
+            let delegate_matches: Vec<_> = {
+                let _scope = crate::profiling::scope_with(|| {
+                    format!("multi.definitions[{language:?}][{fq_name}]")
+                });
+                delegate.analyzer().definitions(fq_name).collect()
+            };
+            if record_reads {
+                self.record_read(crate::analyzer::read_ledger::ReadKey::lookup(
+                    crate::analyzer::read_ledger::LookupKind::Definitions,
+                    crate::analyzer::read_ledger::LookupQuestion::Name {
+                        language: Some(*language),
+                        name: fq_name.into(),
+                    },
+                    crate::analyzer::read_ledger::declaration_set_digest(&delegate_matches),
+                ));
+            }
+            matches.extend(delegate_matches);
+        }
+        if record_reads {
+            requested.sort_by_key(|language| language.config_label());
+            for language in requested {
+                if !self.delegates.contains_key(&language) {
+                    self.record_read(crate::analyzer::read_ledger::ReadKey::lookup(
+                        crate::analyzer::read_ledger::LookupKind::Definitions,
+                        crate::analyzer::read_ledger::LookupQuestion::Name {
+                            language: Some(language),
+                            name: fq_name.into(),
+                        },
+                        crate::analyzer::read_ledger::declaration_set_digest(&[]),
+                    ));
+                }
+            }
+        }
+        matches
+    }
+
     #[cfg(feature = "test-support")]
     fn retention_census_for_test(
         &self,
@@ -2733,7 +3225,7 @@ impl IAnalyzer for MultiAnalyzer {
     fn certify_selected_configuration(
         &self,
         language: Language,
-        snapshot: &crate::analyzer::store::WorkspaceSnapshotId,
+        snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
         input_identity: &[u8; 32],
         connection: &rusqlite::Connection,
     ) -> crate::analyzer::store::resolution_operation::ConfigurationCertificate {
@@ -2766,7 +3258,7 @@ impl IAnalyzer for MultiAnalyzer {
         file: &ProjectFile,
         questions: &[crate::analyzer::semantic::read_ledger::SelectedReceiverProofQuestion],
         cancellation: &crate::CancellationToken,
-    ) -> crate::analyzer::store::Result<
+    ) -> brokk_bifrost_store_api::error::Result<
         Vec<Option<crate::analyzer::semantic::read_ledger::SelectedReceiverProofAnswer>>,
     > {
         let Some(delegate) = self.delegate_for_file(file) else {
@@ -2783,7 +3275,7 @@ impl IAnalyzer for MultiAnalyzer {
         file: &ProjectFile,
         question: &crate::analyzer::semantic::read_ledger::SelectedReceiverProofQuestion,
         cancellation: &crate::CancellationToken,
-    ) -> crate::analyzer::store::Result<
+    ) -> brokk_bifrost_store_api::error::Result<
         Option<crate::analyzer::semantic::read_ledger::SelectedReceiverProofAnswer>,
     > {
         let Some(delegate) = self.delegate_for_file(file) else {
@@ -2828,7 +3320,8 @@ impl IAnalyzer for MultiAnalyzer {
     fn dynamic_import_sources(
         &self,
         seed_files: Option<&[ProjectFile]>,
-    ) -> std::result::Result<Vec<(String, String)>, crate::analyzer::store::StoreError> {
+    ) -> std::result::Result<Vec<(String, String)>, brokk_bifrost_store_api::error::StoreError>
+    {
         let Some(context) = &self.build_context else {
             return Ok(Vec::new());
         };
@@ -2844,7 +3337,7 @@ impl IAnalyzer for MultiAnalyzer {
                 .collect::<Vec<_>>()
         });
         context.require_import_source_selection(seed_files)?;
-        let mut snapshots = crate::analyzer::store::WorkspaceSnapshots::default();
+        let mut snapshots = brokk_bifrost_store_api::snapshot::WorkspaceSnapshots::default();
         for delegate in self.delegates.values() {
             if let Some(selected) = delegate.analyzer().selected_workspace_snapshots_for_reads() {
                 for (language, snapshot) in selected.iter() {
@@ -2957,9 +3450,113 @@ impl IAnalyzer for MultiAnalyzer {
         })
     }
 
+    fn cpp_source(&self) -> Option<&dyn brokk_bifrost_cpp::graph_support::CppSource> {
+        self.delegates()
+            .get(&Language::Cpp)?
+            .analyzer()
+            .cpp_source()
+    }
+
+    fn file_declared_scalar_types(
+        &self,
+        file: &ProjectFile,
+        procedure: &crate::analyzer::semantic::ProcedureHandle,
+        prepared: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+    ) -> Option<crate::analyzer::declared_scalar::DeclaredScalarBindings> {
+        self.delegate_for_file(file)?
+            .analyzer()
+            .file_declared_scalar_types(file, procedure, prepared)
+    }
+
+    fn cpp_initializer_candidates(
+        &self,
+        workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
+        procedure: &crate::analyzer::semantic::ProcedureHandle,
+        cancellation: Option<&crate::CancellationToken>,
+    ) -> Option<brokk_bifrost_core::analyzer::cpp_facts::CppInitializerCandidates> {
+        self.delegates()
+            .get(&Language::Cpp)?
+            .analyzer()
+            .cpp_initializer_candidates(workspace, procedure, cancellation)
+    }
+
+    fn c_assignment_candidates(
+        &self,
+        workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
+        procedure: &crate::analyzer::semantic::ProcedureHandle,
+        cancellation: Option<&crate::CancellationToken>,
+    ) -> Option<crate::analyzer::assignment_facts::CAssignmentCandidates> {
+        self.delegates()
+            .get(&Language::Cpp)?
+            .analyzer()
+            .c_assignment_candidates(workspace, procedure, cancellation)
+    }
+
+    fn cpp_overwritten_local_candidates(
+        &self,
+        workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
+        procedure: &crate::analyzer::semantic::ProcedureHandle,
+        cancellation: Option<&crate::CancellationToken>,
+    ) -> Option<crate::analyzer::assignment_facts::OverwrittenLocalCandidates> {
+        self.delegates()
+            .get(&Language::Cpp)?
+            .analyzer()
+            .cpp_overwritten_local_candidates(workspace, procedure, cancellation)
+    }
+
+    fn cpp_provenance_for_anchor(
+        &self,
+        workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
+        procedure: &crate::analyzer::semantic::ProcedureHandle,
+        anchor: brokk_bifrost_core::analyzer::model::Range,
+        rule: brokk_bifrost_core::analyzer::cpp_facts::CppProvenanceRule,
+        modeled_key: Option<&crate::analyzer::usages::effects::ModeledProcedureKey>,
+        cancellation: Option<&crate::CancellationToken>,
+    ) -> Option<brokk_bifrost_core::analyzer::cpp_facts::CppProvenanceOutcome> {
+        self.delegates()
+            .get(&Language::Cpp)?
+            .analyzer()
+            .cpp_provenance_for_anchor(
+                workspace,
+                procedure,
+                anchor,
+                rule,
+                modeled_key,
+                cancellation,
+            )
+    }
+
+    fn cpp_range_fact(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        rule: brokk_bifrost_core::analyzer::cpp_facts::CppRangeRule,
+        file: &ProjectFile,
+        range: brokk_bifrost_core::analyzer::model::Range,
+        cancellation: Option<&crate::CancellationToken>,
+    ) -> Option<crate::analyzer::i_analyzer::CppRangeFactResult> {
+        self.delegate_for_file(file)?.analyzer().cpp_range_fact(
+            analyzer,
+            rule,
+            file,
+            range,
+            cancellation,
+        )
+    }
+
+    fn cpp_native_result_obligation(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        target: &CodeUnit,
+        result_ordinal: u32,
+    ) -> Option<brokk_bifrost_core::analyzer::cpp_facts::CppNativeObligationProof> {
+        self.delegate_for_file(target.source())?
+            .analyzer()
+            .cpp_native_result_obligation(analyzer, target, result_ordinal)
+    }
+
     fn dependency_file_locations(
         &self,
-    ) -> crate::analyzer::store::Result<
+    ) -> brokk_bifrost_store_api::error::Result<
         Vec<(
             String,
             crate::analyzer::semantic_model::DependencyEvidenceLocation,
@@ -2974,8 +3571,9 @@ impl IAnalyzer for MultiAnalyzer {
 
     fn dependency_file_evidence(
         &self,
-    ) -> crate::analyzer::store::Result<crate::analyzer::semantic_model::DependencyFileEvidence>
-    {
+    ) -> brokk_bifrost_store_api::error::Result<
+        crate::analyzer::semantic_model::DependencyFileEvidence,
+    > {
         use crate::analyzer::semantic_model::{
             DependencyEvidenceGap, DependencyEvidenceGapKind, DependencyFileEvidence,
         };
@@ -3013,13 +3611,14 @@ impl IAnalyzer for MultiAnalyzer {
     fn reference_names_in_files(
         &self,
         request: crate::analyzer::i_analyzer::ReferenceNamesInFilesRequest<'_>,
-    ) -> crate::analyzer::store::Result<crate::analyzer::i_analyzer::ReferenceNamesInFilesResult>
-    {
+    ) -> brokk_bifrost_store_api::error::Result<
+        crate::analyzer::i_analyzer::ReferenceNamesInFilesResult,
+    > {
         let mut groups: BTreeMap<Language, Vec<ProjectFile>> = BTreeMap::new();
         for file in request.files {
             let language = self.dispatch_language(file);
             if !self.delegates.contains_key(&language) {
-                return Err(crate::analyzer::store::StoreError::new(format!(
+                return Err(brokk_bifrost_store_api::error::StoreError::new(format!(
                     "reference names in files: unsupported file {file}"
                 )));
             }
@@ -3339,14 +3938,26 @@ impl IAnalyzer for MultiAnalyzer {
 
     fn selected_workspace_snapshots_for_reads(
         &self,
-    ) -> Option<Arc<crate::analyzer::store::WorkspaceSnapshots>> {
+    ) -> Option<Arc<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>> {
         self.delegates
             .get(&Language::Rust)
             .and_then(|delegate| delegate.analyzer().selected_workspace_snapshots_for_reads())
     }
 
+    fn request_workspace_snapshots_for_reads(
+        &self,
+    ) -> Option<Arc<brokk_bifrost_store_api::snapshot::WorkspaceSnapshots>> {
+        self.delegates
+            .get(&Language::Rust)
+            .and_then(|delegate| delegate.analyzer().request_workspace_snapshots_for_reads())
+    }
+
     fn read_ledger_attached(&self) -> bool {
         self.attached_read_ledgers.load(Ordering::Relaxed) > 0
+    }
+
+    fn request_memo_owner_id(&self) -> u64 {
+        self.request_memo_owner_id
     }
 
     fn read_ledger_contexts(&self) -> Vec<Arc<crate::analyzer::AnalyzerQueryContext>> {
@@ -3592,20 +4203,11 @@ impl IAnalyzer for MultiAnalyzer {
     }
 
     fn warm_query_indexes(&self) {
-        without_project_reads(|| {
-            // Maintenance inputs have no query owner, even on a request thread.
-            let _maintenance = brokk_bifrost_core::analyzer::carried_context::push(None);
-            let carried_context =
-                brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
-            self.delegates
-                .values()
-                .collect::<Vec<_>>()
-                .into_par_iter()
-                .for_each(|delegate| {
-                    carried_context
-                        .run(|| without_project_reads(|| delegate.analyzer().warm_query_indexes()))
-                });
-        })
+        self.warm_each_delegate(|analyzer| analyzer.warm_query_indexes());
+    }
+
+    fn warm_query_indexes_to_completion(&self) {
+        self.warm_each_delegate(|analyzer| analyzer.warm_query_indexes_to_completion());
     }
 
     fn query_indexes_warm(&self) -> bool {
@@ -3654,329 +4256,7 @@ impl IAnalyzer for MultiAnalyzer {
         changed_files: &BTreeSet<ProjectFile>,
         supplied_listing: Option<&SharedWorkspaceFileListing>,
     ) -> (Self, super::read_verification::UpdateEffects) {
-        use super::read_verification::UpdateEffects;
-        if self.build_context.is_none() && self.delegates.is_empty() {
-            return (self.clone(), UpdateEffects::no_changes());
-        }
-        if self.full_refresh_pending {
-            return (
-                self.update_all_with_progress(None),
-                UpdateEffects::AllMayHaveChanged("full delegate refresh"),
-            );
-        }
-        // The membership effect is decided once, after membership_update: an
-        // incremental update describes every membership difference as a path of
-        // the changed set (reported or folded in), so the delegates' per-path
-        // effects cover it; a rebuild may change anything.
-        let mut effects = UpdateEffects::no_changes();
-        let pending_changes = if supplied_listing.is_some() {
-            changed_files.clone()
-        } else {
-            super::pending_update_paths(changed_files, &self.pending_updates)
-        };
-        let changed_files = &pending_changes;
-        // Refresh inputs belong to no product, even when a query triggered it.
-        // The outer scope covers serial discovery; each worker enters its own.
-        let mut listing_read_error = None;
-        let mut updated = without_project_reads(|| {
-            // Maintenance inputs have no query owner, even on a request thread.
-            let _maintenance = brokk_bifrost_core::analyzer::carried_context::push(None);
-            let carried_context =
-                brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
-            let mut delegates = self.delegates.clone();
-            if supplied_listing.is_none() {
-                if let Some(context) = &self.build_context {
-                    context.project.revalidate_symlink_omissions(changed_files);
-                } else if let Some(delegate) = self.delegates.values().next() {
-                    delegate
-                        .analyzer()
-                        .project()
-                        .revalidate_symlink_omissions(changed_files);
-                }
-            }
-            // The one listing read of this update: it names the live languages and
-            // reaches every delegate, so none of them walks the workspace again.
-            let (mut active_languages, mut listing) = match &self.build_context {
-                Some(context) => {
-                    let captured = match supplied_listing {
-                        Some(listing) => (
-                            context.allowed_languages_for_files(listing.0.iter()),
-                            listing.clone(),
-                        ),
-                        None => match context.project_listing() {
-                            Ok(listing) => listing,
-                            Err(error) => {
-                                listing_read_error = Some(error.into());
-                                return self.clone();
-                            }
-                        },
-                    };
-                    (Some(captured.0), Some(captured.1))
-                }
-                None => {
-                    let listing = match supplied_listing {
-                        Some(listing) => Some(listing.clone()),
-                        None => match self.delegates.values().next() {
-                            Some(delegate) => {
-                                match delegate.analyzer().project().all_files_with_omissions() {
-                                    Ok(listing) => Some(listing),
-                                    Err(error) => {
-                                        listing_read_error = Some(error.into());
-                                        return self.clone();
-                                    }
-                                }
-                            }
-                            None => None,
-                        },
-                    };
-                    (None, listing)
-                }
-            };
-            // WorkspaceAnalyzer supplies already resolved paths. A direct
-            // IAnalyzer update owns that step before sharing its listing too.
-            let before_points = listing
-                .as_ref()
-                .and_then(|listing| self.project().membership_point_observation(listing))
-                .map(|proof| proof.lineage);
-            let resolved_files = match (supplied_listing, &mut listing) {
-                (None, Some(listing)) => {
-                    match brokk_bifrost_core::analyzer::project::resolve_update_paths_with_refresh(
-                        self.project(),
-                        changed_files,
-                        listing,
-                        &|file| {
-                            self.delegates
-                                .values()
-                                .any(|delegate| delegate.is_configuration_input(file))
-                        },
-                    ) {
-                        Ok(files) => {
-                            if let Some(context) = &self.build_context {
-                                active_languages =
-                                    Some(context.allowed_languages_for_files(listing.0.iter()));
-                            }
-                            files
-                        }
-                        Err(error) => {
-                            listing_read_error = Some(error.into());
-                            return self.clone();
-                        }
-                    }
-                }
-                _ => changed_files.clone(),
-            };
-            let mut resolved_files = resolved_files;
-            let membership = self
-                .generation_membership()
-                .listing()
-                .ok()
-                .filter(|old| {
-                    supplied_listing.is_some()
-                        && listing.as_ref().is_some_and(|new| {
-                            Arc::ptr_eq(&old.0, &new.0) && Arc::ptr_eq(&old.1, &new.1)
-                        })
-                })
-                .map(|_| Arc::clone(self.generation_membership()))
-                .unwrap_or_else(|| {
-                    crate::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership::observe_update(
-                        self.generation_membership(),
-                        before_points,
-                        listing.clone(),
-                        &resolved_files,
-                        self.project(),
-                        self.snapshot_caches.retention_budget(),
-                    )
-                });
-            if let Some(error) = membership.selection_error() {
-                listing_read_error = Some(std::io::Error::from(error).into());
-                return self.clone();
-            }
-            if crate::analyzer::tree_sitter_analyzer::membership_update(
-                self.generation_membership(),
-                &membership,
-                &resolved_files,
-                self.project(),
-                &|file| {
-                    self.delegates
-                        .values()
-                        .any(|delegate| delegate.is_configuration_input(file))
-                },
-            )
-            .apply(&mut resolved_files)
-            .is_err()
-            {
-                effects = UpdateEffects::AllMayHaveChanged("membership rebuild");
-                return self.rebuild_with_membership(None, membership);
-            }
-            let changed_files = &resolved_files;
-            let build_context = self
-                .build_context
-                .as_ref()
-                .map(|context| context.with_membership(Arc::clone(&membership)));
-            let missing_languages = self
-                .build_context
-                .as_ref()
-                .map(|context| context.changed_languages(changed_files))
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|language| !delegates.contains_key(language))
-                .collect::<BTreeSet<_>>();
-            for language in missing_languages.iter().copied() {
-                let delegate = build_context
-                    .as_ref()
-                    .expect("missing languages require a workspace build context")
-                    .build_delegate(language)
-                    .unwrap_or_else(|error| {
-                        panic!("failed to initialize {language:?} analyzer during update: {error}")
-                    });
-                delegates.insert(language, delegate);
-            }
-
-            let updated: Vec<(Language, AnalyzerDelegate, bool, UpdateEffects)> = delegates
-                .iter()
-                .collect::<Vec<_>>()
-                .into_par_iter()
-                .map(|(language, delegate)| {
-                    carried_context.run(|| {
-                        without_project_reads(|| {
-                            if missing_languages.contains(language) {
-                                // Construction indexed the complete current language
-                                // file set, including this delta. Applying it again is
-                                // redundant and can schedule avoidable store GC work.
-                                return (*language, delegate.clone(), false,
-                                    UpdateEffects::AllMayHaveChanged("new language delegate"));
-                            }
-                            let relevant: BTreeSet<ProjectFile> = changed_files
-                                .iter()
-                                .filter(|file| {
-                                    delegate.should_receive_changed_file(*language, file)
-                                })
-                                .cloned()
-                                .collect();
-                            // Only a language that still holds a listing proof has
-                            // one to withdraw. A read error sends that language to
-                            // its own update, which reads the omissions again and
-                            // records the error.
-                            let withdraws_proof = delegate
-                                .analyzer()
-                                .workspace_fact_indexes()
-                                .iter()
-                                .any(|index| index.holds_workspace_listing_proof())
-                                && crate::analyzer::tree_sitter_analyzer::listing_may_withdraw_proof(
-                                    delegate.analyzer().project(),
-                                    listing.as_ref(),
-                                    *language,
-                                )
-                                .unwrap_or(true);
-                            // Hard-won: #13641: a delegate whose hiding omission
-                            // disappeared must run its update to rebuild.
-                            let clears_omission = delegate
-                                .analyzer()
-                                .workspace_fact_indexes()
-                                .iter()
-                                .any(|index| index.hiding_omission_hidden())
-                                && !crate::analyzer::tree_sitter_analyzer::listing_may_withdraw_proof(
-                                    delegate.analyzer().project(),
-                                    listing.as_ref(),
-                                    *language,
-                                )
-                                .unwrap_or(true);
-                            if relevant.is_empty()
-                                && !delegate.inner.listing_changed(listing.as_ref())
-                                && !withdraws_proof
-                                && !clears_omission
-                                && delegate.inner.ignore_inputs_verified()
-                            {
-                                (*language, delegate.clone(), false, UpdateEffects::no_changes())
-                            } else {
-                                let prepared = delegate.with_generation_membership(Arc::clone(&membership));
-                                let (inner, report) = prepared.inner.update_report(&relevant, listing.as_ref());
-                                (*language, AnalyzerDelegate { inner }, true, report)
-                            }
-                        })
-                    })
-                })
-                .collect();
-            let any_delegate_changed =
-                !missing_languages.is_empty() || updated.iter().any(|(_, _, changed, _)| *changed);
-            let delegates = updated
-                .into_iter()
-                .map(|(language, delegate, _, report)| {
-                    effects.combine(report);
-                    (
-                        language,
-                        delegate.with_generation_membership(Arc::clone(&membership)),
-                    )
-                })
-                .filter(|(language, _)| {
-                    active_languages
-                        .as_ref()
-                        .is_none_or(|active| active.contains(language))
-                })
-                .collect::<BTreeMap<_, _>>();
-            let retired_delegate = delegates.len() < self.delegates.len() + missing_languages.len();
-            if retired_delegate {
-                effects.combine(UpdateEffects::AllMayHaveChanged(
-                    "retired language delegate",
-                ));
-            }
-            if any_delegate_changed || retired_delegate {
-                return Self::new_with_build_context(
-                    delegates,
-                    self.derived_layer_budget_bytes,
-                    build_context.clone(),
-                )
-                // The derived layers and usage graphs are keyed by workspace
-                // content (#2449), so a delegate change cannot make one of them
-                // wrong. Carrying them across is what lets a Rust edit keep the JVM
-                // usage graph and a no-op update keep everything.
-                .with_snapshot_caches(self.snapshot_caches.carry_content_keyed_values_forward());
-            }
-            // No delegate saw a relevant change, so every one of them was cloned
-            // and kept everything it had built.  Keeping the workspace-level
-            // derived-layer caches too matches that, and matches what a delegate's
-            // own no-op update does.  The caches are generation-guarded, so nothing
-            // stale can be served through them either way.
-            Self {
-                pending_updates: self.pending_updates.clone(),
-                full_refresh_pending: self.full_refresh_pending,
-                update_error: self.update_error.clone(),
-                delegates,
-                build_context: build_context.clone(),
-                // Metadata-only generations carry derived products, while
-                // activation publication starts fresh for their new owner.
-                snapshot_caches: Arc::new(
-                    self.snapshot_caches.carry_content_keyed_values_forward(),
-                ),
-                derived_layer_budget_bytes: self.derived_layer_budget_bytes,
-                query_contexts: Arc::new(Mutex::new(Vec::new())),
-                attached_read_ledgers: Arc::new(AtomicUsize::new(0)),
-                analyzed_files_by_language: Arc::clone(&self.analyzed_files_by_language),
-                resolve_definition_batch_with_source_call_count: Arc::clone(
-                    &self.resolve_definition_batch_with_source_call_count,
-                ),
-                #[cfg(any(test, feature = "test-support"))]
-                operand_probe_action: Arc::clone(&self.operand_probe_action),
-                #[cfg(any(test, feature = "test-support"))]
-                empty_operand_probe_shortcut_count: Arc::clone(
-                    &self.empty_operand_probe_shortcut_count,
-                ),
-            }
-        });
-        updated.clear_update_failure();
-        updated.update_error = listing_read_error;
-        let context = Arc::new(crate::analyzer::AnalyzerQueryContext::default());
-        let attribution = context.enter();
-        updated.begin_query(&context);
-        updated.end_query(&context);
-        drop(attribution);
-        if context.store_error().is_some() {
-            updated.pending_updates = pending_changes;
-        }
-        if updated.has_update_failure() {
-            effects = UpdateEffects::AllMayHaveChanged("delegate update failure");
-        }
-        (updated, effects)
+        self.update_with_delegate_reports(changed_files, supplied_listing, |_, _| {})
     }
 
     fn update_all(&self) -> Self {
@@ -4341,14 +4621,40 @@ impl IAnalyzer for MultiAnalyzer {
         direction: crate::analyzer::PersistedImportDirection,
         files: &[ProjectFile],
         edge_limit: usize,
-    ) -> Result<Option<crate::analyzer::PersistedImportAdjacency>, crate::analyzer::store::StoreError>
-    {
+    ) -> Result<
+        Option<crate::analyzer::PersistedImportAdjacency>,
+        brokk_bifrost_store_api::error::StoreError,
+    > {
         match &self.build_context {
             Some(context) => {
-                context.read_import_graph(content_identity, direction, files, edge_limit)
+                let languages = self
+                    .delegates
+                    .keys()
+                    .map(|language| language.config_label().to_owned())
+                    .collect::<Vec<_>>();
+                context.read_import_graph(
+                    &languages,
+                    content_identity,
+                    direction,
+                    files,
+                    edge_limit,
+                )
             }
             None => Ok(None),
         }
+    }
+
+    fn persisted_import_graph_base(
+        &self,
+    ) -> Result<crate::analyzer::PersistedImportGraphBase, brokk_bifrost_store_api::error::StoreError>
+    {
+        let Some(context) = &self.build_context else {
+            return Ok(None);
+        };
+        context
+            .store_context
+            .store
+            .workspace_import_graph_base(&context.store_context.workspace_id)
     }
 
     fn refresh_persisted_import_graph(
@@ -4358,19 +4664,19 @@ impl IAnalyzer for MultiAnalyzer {
         max_files: usize,
         max_edges: usize,
     ) -> Result<
-        Option<crate::analyzer::PersistedImportGraphRefresh>,
-        crate::analyzer::store::StoreError,
+        crate::analyzer::PersistedImportGraphRefreshOutcome,
+        brokk_bifrost_store_api::error::StoreError,
     > {
         let diagnostics = std::env::var_os("BIFROST_IMPORT_GRAPH_REFRESH_DIAGNOSTICS")
             .is_some_and(|value| value == "1");
         let refresh_started = std::time::Instant::now();
         let Some(context) = &self.build_context else {
-            return Ok(None);
+            return Ok(Default::default());
         };
         if !self.workspace_content_matches(content_identity)
             || cancellation.is_some_and(crate::cancellation::CancellationToken::is_cancelled)
         {
-            return Ok(None);
+            return Ok(Default::default());
         }
 
         let mut files = self.analyzed_files();
@@ -4386,14 +4692,14 @@ impl IAnalyzer for MultiAnalyzer {
         let mut workspace_languages = self.languages().into_iter().collect::<Vec<_>>();
         workspace_languages.sort();
         if indexed_languages != workspace_languages {
-            return Ok(None);
+            return Ok(Default::default());
         }
 
         let mut blobs_by_path: HashMap<String, Vec<(String, git2::Oid)>> = HashMap::default();
         for index in fact_indexes {
             let language = index.fact_index_language().config_label().to_owned();
             let Some(blobs) = index.analyzed_blobs() else {
-                return Ok(None);
+                return Ok(Default::default());
             };
             for (file, blob) in blobs {
                 blobs_by_path
@@ -4434,7 +4740,7 @@ impl IAnalyzer for MultiAnalyzer {
         for file in &files {
             let path = crate::path_utils::rel_path_string(file);
             let Some(mut blobs) = blobs_by_path.remove(&path) else {
-                return Ok(None);
+                return Ok(Default::default());
             };
             blobs.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
             let mut hasher = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
@@ -4455,277 +4761,455 @@ impl IAnalyzer for MultiAnalyzer {
             });
         }
         if !blobs_by_path.is_empty() {
-            return Ok(None);
+            return Ok(Default::default());
         }
 
         let languages = workspace_languages
             .iter()
             .map(|language| language.config_label().to_owned())
             .collect::<Vec<_>>();
-        let plan_started = std::time::Instant::now();
+        let all_paths = files
+            .iter()
+            .map(crate::path_utils::rel_path_string)
+            .collect::<HashSet<_>>();
+        // The work this call consumed, reported whether or not a durable graph results, so
+        // the caller charges its budget before any fallback (#14219).
+        // The resolver identity every attempt must agree on. `sources` carry input
+        // digests and binding surfaces computed under it; a changed identity means they
+        // describe another resolver, so nothing is published from them.
         let resolver_identity = context.import_graph_resolver_identity(&languages)?;
-        let mut plan =
-            context.plan_import_graph_refresh(content_identity, &resolver_identity, &sources)?;
-        if plan.current {
-            return Ok(Some(crate::analyzer::PersistedImportGraphRefresh::default()));
-        }
-
-        let input_paths = if plan.full_rebuild {
-            files
-                .iter()
-                .map(crate::path_utils::rel_path_string)
-                .collect::<HashSet<_>>()
-        } else {
-            plan.changed_source_paths.iter().cloned().collect()
+        // A changed identity publishes nothing. A failed recheck is a store failure: it
+        // ends the attempts and reaches the outcome's error, after the work already
+        // consumed, which the outcome still reports.
+        let resolver_unchanged = || {
+            context
+                .import_graph_resolver_identity(&languages)
+                .map(|identity| identity == resolver_identity)
         };
+        let mut total_recomputed_files = 0_usize;
+        let mut total_recomputed_imports = 0_usize;
+        let mut total_recomputed_edges = 0_usize;
         let mut input_digest_ns = 0_u128;
         let mut input_digest_sources = 0_usize;
-        for language_files in files_by_language.values() {
-            let selected = language_files
-                .iter()
-                .filter(|file| input_paths.contains(&crate::path_utils::rel_path_string(file)))
-                .cloned()
-                .collect::<Vec<_>>();
-            if selected.is_empty() {
-                continue;
-            }
-            let Some(provider) = language_files
-                .first()
-                .and_then(|file| self.import_analysis_provider_for_file(file))
-            else {
-                continue;
-            };
-            if !provider.has_complete_import_resolution_dependencies() {
-                continue;
-            }
-            let started = std::time::Instant::now();
-            let Some(digests) =
-                provider.import_graph_input_digests_for_files(&selected, cancellation)
-            else {
-                input_digest_ns = input_digest_ns.saturating_add(started.elapsed().as_nanos());
-                continue;
-            };
-            input_digest_ns = input_digest_ns.saturating_add(started.elapsed().as_nanos());
-            assert_eq!(
-                digests.len(),
-                selected.len(),
-                "complete import providers return input digests for every selected source"
-            );
-            input_digest_sources += digests.len();
-            for (file, input_digests) in digests {
-                let path = crate::path_utils::rel_path_string(&file);
-                let source = sources
-                    .iter_mut()
-                    .find(|source| source.source_path == path)
-                    .expect("fingerprinted file belongs to the workspace source inventory");
-                source.input_digests = Some(input_digests);
-            }
-        }
-        let plan_ns = plan_started.elapsed().as_nanos();
-        let publish_started = std::time::Instant::now();
-        let identity_advanced = context.advance_import_graph_identity(
-            content_identity,
-            &resolver_identity,
-            &plan,
-            &sources,
-        )?;
-        let publish_ns = publish_started.elapsed().as_nanos();
-        if identity_advanced {
-            if diagnostics {
-                eprintln!(
-                    "BIFROST_IMPORT_GRAPH_REFRESH total_ns={} plan_ns={} surface_ns=0 input_digest_ns={} resolve_ns=0 publish_ns={} changed_sources={} dirty_importers={} dirty_import_ordinals={} dirty_lookup_ordinals={} input_digest_sources={} resolved_files=0 resolved_imports=0 resolved_edges=0 edge_snapshot_rows=0 dependency_delta_rows=0 dml_rows=0 full_rebuild=false identity_only=true",
-                    refresh_started.elapsed().as_nanos(),
-                    plan_ns,
-                    input_digest_ns,
-                    publish_ns,
-                    plan.changed_source_paths.len(),
-                    plan.dirty_importer_paths.len(),
-                    plan.dirty_import_ordinals.len(),
-                    plan.dirty_lookup_ordinals.len(),
-                    input_digest_sources,
-                );
-            }
-            return Ok(Some(crate::analyzer::PersistedImportGraphRefresh::default()));
-        }
-        let surface_paths = if plan.full_rebuild {
-            files
-                .iter()
-                .map(crate::path_utils::rel_path_string)
-                .collect::<HashSet<_>>()
-        } else {
-            plan.changed_source_paths.iter().cloned().collect()
-        };
         let mut surface_ns = 0_u128;
-        for language_files in files_by_language.values() {
-            let selected = language_files
-                .iter()
-                .filter(|file| surface_paths.contains(&crate::path_utils::rel_path_string(file)))
-                .cloned()
-                .collect::<Vec<_>>();
-            if selected.is_empty() {
-                continue;
-            }
-            let Some(provider) = language_files
-                .first()
-                .and_then(|file| self.import_analysis_provider_for_file(file))
-            else {
-                continue;
-            };
-            if !provider.has_complete_import_resolution_dependencies() {
-                continue;
-            }
-            let started = std::time::Instant::now();
-            let Some(surfaces) =
-                provider.import_graph_binding_surfaces_for_files(&selected, cancellation)
-            else {
-                surface_ns = surface_ns.saturating_add(started.elapsed().as_nanos());
-                continue;
-            };
-            surface_ns = surface_ns.saturating_add(started.elapsed().as_nanos());
-            assert_eq!(
-                surfaces.len(),
-                selected.len(),
-                "complete import providers return binding surfaces for every selected source"
-            );
-            for (file, bindings) in surfaces {
-                let path = crate::path_utils::rel_path_string(&file);
-                let source = sources
-                    .iter_mut()
-                    .find(|source| source.source_path == path)
-                    .expect("changed binding surface belongs to a workspace source");
-                source.binding_surface = Some(
-                    bindings
-                        .into_iter()
-                        .flat_map(
-                            crate::analyzer::store::WorkspaceImportGraphBinding::from_provider_surface,
-                        )
-                        .collect(),
+        let mut refused = None;
+
+        // Everything after this point may fail, but the work already consumed is reported
+        // with the failure instead of being dropped by `?`: the caller charges it before
+        // any fallback (#14219).
+        let mut attempts = || -> brokk_bifrost_store_api::error::Result<bool> {
+            for attempt in 0..2 {
+                if attempt > 0
+                    && (!self.workspace_content_matches(content_identity)
+                        || cancellation
+                            .is_some_and(crate::cancellation::CancellationToken::is_cancelled))
+                {
+                    return Ok(false);
+                }
+                if attempt > 0 {
+                    if !resolver_unchanged()? {
+                        return Ok(false);
+                    }
+                    // The digests and surfaces of the lost attempt describe the previous
+                    // content graph; recompute them for the re-plan.
+                    for source in &mut sources {
+                        source.input_digests = None;
+                        source.binding_surface = None;
+                    }
+                }
+                let plan_started = std::time::Instant::now();
+                let mut plan = context.plan_import_graph_refresh(
+                    content_identity,
+                    &resolver_identity,
+                    &sources,
+                )?;
+                if plan.current {
+                    return Ok(true);
+                }
+
+                let populate_input_digests =
+                    |sources: &mut [crate::analyzer::store::WorkspaceImportGraphSource],
+                     required_paths: &HashSet<String>,
+                     input_digest_ns: &mut u128,
+                     input_digest_sources: &mut usize| {
+                        let missing_paths = sources
+                            .iter()
+                            .filter(|source| {
+                                source.input_digests.is_none()
+                                    && required_paths.contains(&source.source_path)
+                            })
+                            .map(|source| source.source_path.clone())
+                            .collect::<HashSet<_>>();
+                        if missing_paths.is_empty() {
+                            return;
+                        }
+                        for language_files in files_by_language.values() {
+                            let selected = language_files
+                                .iter()
+                                .filter(|file| {
+                                    missing_paths
+                                        .contains(&crate::path_utils::rel_path_string(file))
+                                })
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            if selected.is_empty() {
+                                continue;
+                            }
+                            let Some(provider) = language_files
+                                .first()
+                                .and_then(|file| self.import_analysis_provider_for_file(file))
+                            else {
+                                continue;
+                            };
+                            if !provider.has_complete_import_resolution_dependencies() {
+                                continue;
+                            }
+                            let started = std::time::Instant::now();
+                            let Some(digests) = provider
+                                .import_graph_input_digests_for_files(&selected, cancellation)
+                            else {
+                                *input_digest_ns =
+                                    input_digest_ns.saturating_add(started.elapsed().as_nanos());
+                                continue;
+                            };
+                            *input_digest_ns =
+                                input_digest_ns.saturating_add(started.elapsed().as_nanos());
+                            assert_eq!(
+                                digests.len(),
+                                selected.len(),
+                                "complete import providers return input digests for every selected source"
+                            );
+                            *input_digest_sources += digests.len();
+                            for (file, input_digests) in digests {
+                                let path = crate::path_utils::rel_path_string(&file);
+                                let source = sources
+                                .iter_mut()
+                                .find(|source| source.source_path == path)
+                                .expect(
+                                    "fingerprinted file belongs to the workspace source inventory",
+                                );
+                                source.input_digests = Some(input_digests);
+                            }
+                        }
+                    };
+                let populate_binding_surfaces =
+                    |sources: &mut [crate::analyzer::store::WorkspaceImportGraphSource],
+                     required_paths: &HashSet<String>,
+                     surface_ns: &mut u128| {
+                        let missing_paths = sources
+                            .iter()
+                            .filter(|source| {
+                                source.binding_surface.is_none()
+                                    && required_paths.contains(&source.source_path)
+                            })
+                            .map(|source| source.source_path.clone())
+                            .collect::<HashSet<_>>();
+                        if missing_paths.is_empty() {
+                            return;
+                        }
+                        for language_files in files_by_language.values() {
+                            let selected = language_files
+                                .iter()
+                                .filter(|file| {
+                                    missing_paths
+                                        .contains(&crate::path_utils::rel_path_string(file))
+                                })
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            if selected.is_empty() {
+                                continue;
+                            }
+                            let Some(provider) = language_files
+                                .first()
+                                .and_then(|file| self.import_analysis_provider_for_file(file))
+                            else {
+                                continue;
+                            };
+                            if !provider.has_complete_import_resolution_dependencies() {
+                                continue;
+                            }
+                            let started = std::time::Instant::now();
+                            let Some(surfaces) = provider
+                                .import_graph_binding_surfaces_for_files(&selected, cancellation)
+                            else {
+                                *surface_ns =
+                                    surface_ns.saturating_add(started.elapsed().as_nanos());
+                                continue;
+                            };
+                            *surface_ns = surface_ns.saturating_add(started.elapsed().as_nanos());
+                            assert_eq!(
+                                surfaces.len(),
+                                selected.len(),
+                                "complete import providers return binding surfaces for every selected source"
+                            );
+                            for (file, bindings) in surfaces {
+                                let path = crate::path_utils::rel_path_string(&file);
+                                let source = sources
+                                    .iter_mut()
+                                    .find(|source| source.source_path == path)
+                                    .expect(
+                                        "changed binding surface belongs to a workspace source",
+                                    );
+                                source.binding_surface = Some(
+                                bindings
+                                    .into_iter()
+                                    .flat_map(
+                                        crate::analyzer::store::WorkspaceImportGraphBinding::from_provider_surface,
+                                    )
+                                    .collect(),
+                            );
+                            }
+                        }
+                    };
+
+                // A full rebuild resolves every analyzed file and never takes the
+                // identity-only path, so its need is known now: refuse it before
+                // loading any file's inputs when the allowance cannot hold it.
+                if plan.full_rebuild
+                    && files.len() > max_files.saturating_sub(total_recomputed_files)
+                {
+                    refused = Some(crate::analyzer::PersistedImportGraphRefusal {
+                        files: files.len(),
+                        base: plan.previous_identity.zip(plan.previous_resolver_identity),
+                    });
+                    return Ok(false);
+                }
+                let changed_paths: HashSet<String>;
+                let required_paths = if plan.full_rebuild {
+                    &all_paths
+                } else {
+                    changed_paths = plan.changed_source_paths.iter().cloned().collect();
+                    &changed_paths
+                };
+                populate_input_digests(
+                    &mut sources,
+                    required_paths,
+                    &mut input_digest_ns,
+                    &mut input_digest_sources,
                 );
+                let plan_ns = plan_started.elapsed().as_nanos();
+                let publish_started = std::time::Instant::now();
+                if !resolver_unchanged()? {
+                    return Ok(false);
+                }
+                let identity_advanced = context.advance_import_graph_identity(
+                    content_identity,
+                    &resolver_identity,
+                    &plan,
+                    &sources,
+                )?;
+                let publish_ns = publish_started.elapsed().as_nanos();
+                if identity_advanced {
+                    if diagnostics {
+                        eprintln!(
+                            "BIFROST_IMPORT_GRAPH_REFRESH total_ns={} plan_ns={} surface_ns=0 input_digest_ns={} resolve_ns=0 publish_ns={} changed_sources={} dirty_importers={} dirty_import_ordinals={} dirty_lookup_ordinals={} input_digest_sources={} resolved_files=0 resolved_imports=0 resolved_edges=0 edge_snapshot_rows=0 dependency_delta_rows=0 dml_rows=0 full_rebuild=false identity_only=true",
+                            refresh_started.elapsed().as_nanos(),
+                            plan_ns,
+                            input_digest_ns,
+                            publish_ns,
+                            plan.changed_source_paths.len(),
+                            plan.dirty_importer_paths.len(),
+                            plan.dirty_import_ordinals.len(),
+                            plan.dirty_lookup_ordinals.len(),
+                            input_digest_sources,
+                        );
+                    }
+                    return Ok(true);
+                }
+                populate_binding_surfaces(&mut sources, required_paths, &mut surface_ns);
+                let was_full_rebuild = plan.full_rebuild;
+                plan = context.plan_import_graph_refresh(
+                    content_identity,
+                    &resolver_identity,
+                    &sources,
+                )?;
+                if !was_full_rebuild && plan.full_rebuild {
+                    if files.len() > max_files.saturating_sub(total_recomputed_files) {
+                        refused = Some(crate::analyzer::PersistedImportGraphRefusal {
+                            files: files.len(),
+                            base: plan.previous_identity.zip(plan.previous_resolver_identity),
+                        });
+                        return Ok(false);
+                    }
+                    populate_input_digests(
+                        &mut sources,
+                        &all_paths,
+                        &mut input_digest_ns,
+                        &mut input_digest_sources,
+                    );
+                    populate_binding_surfaces(&mut sources, &all_paths, &mut surface_ns);
+                    plan = context.plan_import_graph_refresh(
+                        content_identity,
+                        &resolver_identity,
+                        &sources,
+                    )?;
+                }
+                let plan_ns = plan_started.elapsed().as_nanos();
+                if plan.full_rebuild {
+                    assert_eq!(
+                        plan.dirty_importer_paths.len(),
+                        files.len(),
+                        "a full import graph refresh resolves every analyzed source"
+                    );
+                }
+                if plan.current {
+                    return Ok(true);
+                }
+                let mut dirty_paths = plan
+                    .dirty_importer_paths
+                    .iter()
+                    .map(String::as_str)
+                    .collect::<HashSet<_>>();
+                dirty_paths.extend(
+                    plan.dirty_import_ordinals
+                        .iter()
+                        .map(|(path, _)| path.as_str()),
+                );
+                let dirty_files = files
+                    .iter()
+                    .filter(|file| {
+                        dirty_paths.contains(crate::path_utils::rel_path_string(file).as_str())
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                // Decide from the plan, before resolving anything: a refresh whose stale
+                // files do not fit the file allowance cannot publish, so it spends nothing
+                // and leaves the whole allowance to the caller's fallback.
+                if dirty_files.len() > max_files.saturating_sub(total_recomputed_files) {
+                    refused = Some(crate::analyzer::PersistedImportGraphRefusal {
+                        files: dirty_files.len(),
+                        base: plan.previous_identity.zip(plan.previous_resolver_identity),
+                    });
+                    return Ok(false);
+                }
+                let mut selected_paths: HashMap<String, Vec<u32>> = HashMap::default();
+                for (path, ordinal) in &plan.dirty_import_ordinals {
+                    if plan.dirty_importer_paths.binary_search(path).is_ok() {
+                        continue;
+                    }
+                    selected_paths
+                        .entry(path.clone())
+                        .or_default()
+                        .push(*ordinal);
+                }
+                for ordinals in selected_paths.values_mut() {
+                    ordinals.sort_unstable();
+                    ordinals.dedup();
+                }
+                let selected_ordinals = files
+                    .iter()
+                    .filter_map(|file| {
+                        selected_paths
+                            .remove(&crate::path_utils::rel_path_string(file))
+                            .map(|ordinals| (file.clone(), ordinals))
+                    })
+                    .collect::<HashMap<_, _>>();
+                let mut graph =
+                crate::analyzer::structural::derived_cache::RequestLocalDirectImportGraph::from_files(
+                    files.clone(),
+                );
+                let scope = cancellation.map_or_else(
+                    || AnalyzerQueryScope::new(self),
+                    |token| AnalyzerQueryScope::with_cancellation(self, token),
+                );
+                let remaining_files = max_files.saturating_sub(total_recomputed_files);
+                let remaining_edges = max_edges.saturating_sub(total_recomputed_edges);
+                let resolve_started = std::time::Instant::now();
+                let exhausted = graph.ensure_forward_selected(
+                    self,
+                    scope.token(),
+                    &dirty_files,
+                    &selected_ordinals,
+                    remaining_files,
+                    remaining_edges,
+                    cancellation,
+                );
+                let resolve_ns = resolve_started.elapsed().as_nanos();
+                if exhausted
+                    || cancellation
+                        .is_some_and(crate::cancellation::CancellationToken::is_cancelled)
+                    || dirty_files
+                        .iter()
+                        .any(|file| !graph.has_cached_forward(file) || !graph.supports_source(file))
+                    || dirty_files.iter().any(|file| {
+                        let path = crate::path_utils::rel_path_string(file);
+                        complete_dependency_paths.contains(&path)
+                            && !graph.has_resolution_dependencies(file)
+                    })
+                    || !self.workspace_content_matches(content_identity)
+                {
+                    // The resolution ran; charge it even though nothing is published.
+                    total_recomputed_files =
+                        total_recomputed_files.saturating_add(graph.resolved_files());
+                    total_recomputed_imports =
+                        total_recomputed_imports.saturating_add(graph.resolved_imports());
+                    total_recomputed_edges =
+                        total_recomputed_edges.saturating_add(graph.resolved_edges());
+                    return Ok(false);
+                }
+                total_recomputed_files =
+                    total_recomputed_files.saturating_add(graph.resolved_files());
+                total_recomputed_imports =
+                    total_recomputed_imports.saturating_add(graph.resolved_imports());
+                total_recomputed_edges =
+                    total_recomputed_edges.saturating_add(graph.resolved_edges());
+                let edges = graph.persisted_edges();
+                let dependencies = graph.persisted_resolution_dependencies();
+                let publish_started = std::time::Instant::now();
+                if !resolver_unchanged()? {
+                    return Ok(false);
+                }
+                let published = context.publish_import_graph_refresh(
+                    content_identity,
+                    &resolver_identity,
+                    &plan,
+                    sources.len(),
+                    &sources,
+                    &edges,
+                    &dependencies,
+                )?;
+                let publish_ns = publish_started.elapsed().as_nanos();
+                if !published {
+                    if !plan.full_rebuild && attempt == 0 {
+                        continue;
+                    }
+                    return Ok(false);
+                }
+                if diagnostics {
+                    eprintln!(
+                        "BIFROST_IMPORT_GRAPH_REFRESH total_ns={} plan_ns={} surface_ns={} input_digest_ns={} resolve_ns={} publish_ns={} changed_sources={} dirty_importers={} dirty_import_ordinals={} dirty_lookup_ordinals={} input_digest_sources={} resolved_files={} resolved_imports={} resolved_edges={} full_rebuild={} identity_only=false",
+                        refresh_started.elapsed().as_nanos(),
+                        plan_ns,
+                        surface_ns,
+                        input_digest_ns,
+                        resolve_ns,
+                        publish_ns,
+                        plan.changed_source_paths.len(),
+                        dirty_files.len(),
+                        plan.dirty_import_ordinals.len(),
+                        plan.dirty_lookup_ordinals.len(),
+                        input_digest_sources,
+                        total_recomputed_files,
+                        total_recomputed_imports,
+                        total_recomputed_edges,
+                        plan.full_rebuild
+                    );
+                }
+                return Ok(true);
             }
-        }
-        plan = context.plan_import_graph_refresh(content_identity, &resolver_identity, &sources)?;
-        let plan_ns = plan_started.elapsed().as_nanos();
-        if plan.full_rebuild {
-            assert_eq!(
-                plan.dirty_importer_paths.len(),
-                files.len(),
-                "a full import graph refresh resolves every analyzed source"
-            );
-        }
-        if plan.current {
-            return Ok(Some(crate::analyzer::PersistedImportGraphRefresh::default()));
-        }
-        let mut dirty_paths = plan
-            .dirty_importer_paths
-            .iter()
-            .map(String::as_str)
-            .collect::<HashSet<_>>();
-        dirty_paths.extend(
-            plan.dirty_import_ordinals
-                .iter()
-                .map(|(path, _)| path.as_str()),
-        );
-        let dirty_files = files
-            .iter()
-            .filter(|file| dirty_paths.contains(crate::path_utils::rel_path_string(file).as_str()))
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut selected_paths: HashMap<String, Vec<u32>> = HashMap::default();
-        for (path, ordinal) in &plan.dirty_import_ordinals {
-            if plan.dirty_importer_paths.binary_search(path).is_ok() {
-                continue;
-            }
-            selected_paths
-                .entry(path.clone())
-                .or_default()
-                .push(*ordinal);
-        }
-        for ordinals in selected_paths.values_mut() {
-            ordinals.sort_unstable();
-            ordinals.dedup();
-        }
-        let selected_ordinals = files
-            .iter()
-            .filter_map(|file| {
-                selected_paths
-                    .remove(&crate::path_utils::rel_path_string(file))
-                    .map(|ordinals| (file.clone(), ordinals))
-            })
-            .collect::<HashMap<_, _>>();
-        let mut graph =
-            crate::analyzer::structural::derived_cache::RequestLocalDirectImportGraph::from_files(
-                files.clone(),
-            );
-        let scope = cancellation.map_or_else(
-            || AnalyzerQueryScope::new(self),
-            |token| AnalyzerQueryScope::with_cancellation(self, token),
-        );
-        let resolve_started = std::time::Instant::now();
-        let exhausted = graph.ensure_forward_selected(
-            self,
-            scope.token(),
-            &dirty_files,
-            &selected_ordinals,
-            max_files,
-            max_edges,
-            cancellation,
-        );
-        let resolve_ns = resolve_started.elapsed().as_nanos();
-        if exhausted
-            || cancellation.is_some_and(crate::cancellation::CancellationToken::is_cancelled)
-            || dirty_files
-                .iter()
-                .any(|file| !graph.has_cached_forward(file) || !graph.supports_source(file))
-            || dirty_files.iter().any(|file| {
-                let path = crate::path_utils::rel_path_string(file);
-                complete_dependency_paths.contains(&path)
-                    && !graph.has_resolution_dependencies(file)
-            })
-            || !self.workspace_content_matches(content_identity)
-        {
-            return Ok(None);
-        }
-        let edges = graph.persisted_edges();
-        let dependencies = graph.persisted_resolution_dependencies();
-        let publish_started = std::time::Instant::now();
-        let published = context.publish_import_graph_refresh(
-            content_identity,
-            &resolver_identity,
-            &plan,
-            sources.len(),
-            &sources,
-            &edges,
-            &dependencies,
-        )?;
-        let publish_ns = publish_started.elapsed().as_nanos();
-        if !published {
-            return Ok(None);
-        }
-        if diagnostics {
-            eprintln!(
-                "BIFROST_IMPORT_GRAPH_REFRESH total_ns={} plan_ns={} surface_ns={} input_digest_ns={} resolve_ns={} publish_ns={} changed_sources={} dirty_importers={} dirty_import_ordinals={} dirty_lookup_ordinals={} input_digest_sources={} resolved_files={} resolved_imports={} resolved_edges={} full_rebuild={} identity_only=false",
-                refresh_started.elapsed().as_nanos(),
-                plan_ns,
-                surface_ns,
-                input_digest_ns,
-                resolve_ns,
-                publish_ns,
-                plan.changed_source_paths.len(),
-                dirty_files.len(),
-                plan.dirty_import_ordinals.len(),
-                plan.dirty_lookup_ordinals.len(),
-                input_digest_sources,
-                graph.resolved_files(),
-                graph.resolved_imports(),
-                graph.resolved_edges(),
-                plan.full_rebuild
-            );
-        }
-        Ok(Some(crate::analyzer::PersistedImportGraphRefresh {
-            recomputed_files: graph.resolved_files(),
-            recomputed_imports: graph.resolved_imports(),
-            recomputed_edges: graph.resolved_edges(),
-        }))
+            Ok(false)
+        };
+        let published = attempts();
+        Ok(crate::analyzer::PersistedImportGraphRefreshOutcome {
+            work: crate::analyzer::PersistedImportGraphRefresh {
+                recomputed_files: total_recomputed_files,
+                recomputed_imports: total_recomputed_imports,
+                recomputed_edges: total_recomputed_edges,
+            },
+            durable: matches!(published, Ok(true)),
+            refused,
+            error: published.err(),
+        })
     }
 
     /// One entry per delegate that publishes one, in delegate order.
@@ -4856,6 +5340,393 @@ impl IAnalyzer for MultiAnalyzer {
     }
 }
 
+impl MultiAnalyzer {
+    pub(crate) fn update_with_delegate_reports(
+        &self,
+        changed_files: &BTreeSet<ProjectFile>,
+        supplied_listing: Option<&SharedWorkspaceFileListing>,
+        mut observe: impl FnMut(Option<Language>, &super::read_verification::UpdateEffects),
+    ) -> (Self, super::read_verification::UpdateEffects) {
+        use super::read_verification::UpdateEffects;
+        if self.build_context.is_none() && self.delegates.is_empty() {
+            return (self.clone(), UpdateEffects::no_changes());
+        }
+        if self.full_refresh_pending {
+            let effects = UpdateEffects::UnboundedSources("full delegate refresh");
+            observe(None, &effects);
+            return (self.update_all_with_progress(None), effects);
+        }
+        // The membership effect is decided once, after membership_update: an
+        // incremental update describes every membership difference as a path of
+        // the changed set (reported or folded in), so the delegates' per-path
+        // effects cover it; a rebuild may change anything.
+        let mut effects = UpdateEffects::no_changes();
+        let pending_changes = if supplied_listing.is_some() {
+            changed_files.clone()
+        } else {
+            super::pending_update_paths(changed_files, &self.pending_updates)
+        };
+        let changed_files = &pending_changes;
+        // Refresh inputs belong to no product, even when a query triggered it.
+        // The outer scope covers serial discovery; each worker enters its own.
+        let mut listing_read_error = None;
+        let mut updated = without_project_reads(|| {
+            // Maintenance inputs have no query owner, even on a request thread.
+            let _maintenance = brokk_bifrost_core::analyzer::carried_context::push(None);
+            let carried_context =
+                brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
+            let mut delegates = self.delegates.clone();
+            if supplied_listing.is_none() {
+                if let Some(context) = &self.build_context {
+                    context.project.revalidate_symlink_omissions(changed_files);
+                } else if let Some(delegate) = self.delegates.values().next() {
+                    delegate
+                        .analyzer()
+                        .project()
+                        .revalidate_symlink_omissions(changed_files);
+                }
+            }
+            // The one listing read of this update: it names the live languages and
+            // reaches every delegate, so none of them walks the workspace again.
+            // A direct update acquires the listing together with the ignore
+            // observation it was made under, and membership keeps that pair.
+            let mut observed: Option<ObservedWorkspaceFileListing> = None;
+            let (mut active_languages, mut listing) = match &self.build_context {
+                Some(context) => {
+                    let captured = match supplied_listing {
+                        Some(listing) => (
+                            context.allowed_languages_for_files(listing.0.iter()),
+                            listing.clone(),
+                        ),
+                        None => match context.project_listing() {
+                            Ok((languages, acquired)) => {
+                                let listing = acquired.listing.clone();
+                                observed = Some(acquired);
+                                (languages, listing)
+                            }
+                            Err(error) => {
+                                listing_read_error = Some(error.into());
+                                return self.clone();
+                            }
+                        },
+                    };
+                    (Some(captured.0), Some(captured.1))
+                }
+                None => {
+                    let listing = match supplied_listing {
+                        Some(listing) => Some(listing.clone()),
+                        None => match self.delegates.values().next() {
+                            Some(delegate) => {
+                                match brokk_bifrost_core::analyzer::project::publishing_workspace_listing(|| {
+                                    delegate
+                                        .analyzer()
+                                        .project()
+                                        .all_files_with_ignore_observation()
+                                }) {
+                                    Ok(acquired) => {
+                                        let listing = acquired.listing.clone();
+                                        observed = Some(acquired);
+                                        Some(listing)
+                                    }
+                                    Err(error) => {
+                                        listing_read_error = Some(error.into());
+                                        return self.clone();
+                                    }
+                                }
+                            }
+                            None => None,
+                        },
+                    };
+                    (None, listing)
+                }
+            };
+            // WorkspaceAnalyzer supplies already resolved paths. A direct
+            // IAnalyzer update owns that step before sharing its listing too.
+            let before_points = listing
+                .as_ref()
+                .and_then(|listing| self.project().membership_point_observation(listing))
+                .map(|proof| proof.lineage);
+            let resolved_files = match (supplied_listing, &mut listing, &mut observed) {
+                (None, Some(listing), Some(observed)) => {
+                    match brokk_bifrost_core::analyzer::project::resolve_observed_update_paths_with_refresh(
+                        self.project(),
+                        changed_files,
+                        observed,
+                        &|file| {
+                            self.delegates.values().any(|delegate| {
+                                delegate.is_configuration_input(file)
+                                    || delegate.has_probed_path(file)
+                            })
+                        },
+                    ) {
+                        Ok(files) => {
+                            // The refresh may have replaced the observed
+                            // listing; the delegates share the refreshed one.
+                            *listing = observed.listing.clone();
+                            if let Some(context) = &self.build_context {
+                                active_languages =
+                                    Some(context.allowed_languages_for_files(listing.0.iter()));
+                            }
+                            files
+                        }
+                        Err(error) => {
+                            listing_read_error = Some(error.into());
+                            return self.clone();
+                        }
+                    }
+                }
+                _ => changed_files.clone(),
+            };
+            let mut resolved_files = resolved_files;
+            let membership = self
+                .generation_membership()
+                .listing()
+                .ok()
+                .filter(|old| {
+                    supplied_listing.is_some()
+                        && listing.as_ref().is_some_and(|new| {
+                            Arc::ptr_eq(&old.0, &new.0) && Arc::ptr_eq(&old.1, &new.1)
+                        })
+                })
+                .map(|_| Arc::clone(self.generation_membership()))
+                .map(Ok)
+                .unwrap_or_else(|| match (observed.take(), listing.as_ref()) {
+                    (None, Some(supplied)) => {
+                        crate::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership::observe_supplied(
+                            supplied,
+                            self.project(),
+                            self.snapshot_caches.retention_budget(),
+                        )
+                    }
+                    (observed, _) => Ok(
+                        crate::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership::observe_update(
+                            self.generation_membership(),
+                            before_points,
+                            observed,
+                            &resolved_files,
+                            self.project(),
+                            self.snapshot_caches.retention_budget(),
+                        ),
+                    ),
+                });
+            let membership = match membership {
+                Ok(membership) => membership,
+                Err(error) => {
+                    listing_read_error = Some(error.into());
+                    return self.clone();
+                }
+            };
+            if let Some(error) = membership.selection_error() {
+                listing_read_error = Some(std::io::Error::from(error).into());
+                return self.clone();
+            }
+            // Delegates receive the listing the shared membership holds, so a
+            // fresh capture with equal contents (and different Arcs) is not
+            // rejected by their identity check and re-captured per language.
+            if let Ok(held) = membership.listing() {
+                listing = Some(held.clone());
+            }
+            if crate::analyzer::tree_sitter_analyzer::membership_update(
+                self.generation_membership(),
+                &membership,
+                &resolved_files,
+                self.project(),
+                &|file| {
+                    self.delegates.values().any(|delegate| {
+                        delegate.is_configuration_input(file) || delegate.has_probed_path(file)
+                    })
+                },
+            )
+            .apply(&mut resolved_files)
+            .is_err()
+            {
+                effects = UpdateEffects::UnboundedSources("membership rebuild");
+                observe(None, &effects);
+                return self.rebuild_with_membership(None, membership);
+            }
+            let changed_files = &resolved_files;
+            let build_context = self
+                .build_context
+                .as_ref()
+                .map(|context| context.with_membership(Arc::clone(&membership)));
+            let missing_languages = self
+                .build_context
+                .as_ref()
+                .map(|context| context.changed_languages(changed_files))
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|language| !delegates.contains_key(language))
+                .collect::<BTreeSet<_>>();
+            for language in missing_languages.iter().copied() {
+                let delegate = build_context
+                    .as_ref()
+                    .expect("missing languages require a workspace build context")
+                    .build_delegate(language)
+                    .unwrap_or_else(|error| {
+                        panic!("failed to initialize {language:?} analyzer during update: {error}")
+                    });
+                delegates.insert(language, delegate);
+            }
+
+            let updated: Vec<(Language, AnalyzerDelegate, bool, UpdateEffects)> = delegates
+                .iter()
+                .collect::<Vec<_>>()
+                .into_par_iter()
+                .map(|(language, delegate)| {
+                    carried_context.run(|| {
+                        without_project_reads(|| {
+                            if missing_languages.contains(language) {
+                                // Construction indexed the complete current language
+                                // file set, including this delta. Applying it again is
+                                // redundant and can schedule avoidable store GC work.
+                                return (*language, delegate.clone(), false,
+                                    UpdateEffects::UnboundedSources("new language delegate"));
+                            }
+                            let relevant: BTreeSet<ProjectFile> = changed_files
+                                .iter()
+                                .filter(|file| {
+                                    delegate.should_receive_changed_file(*language, file)
+                                })
+                                .cloned()
+                                .collect();
+                            // Only a language that still holds a listing proof has
+                            // one to withdraw. A read error sends that language to
+                            // its own update, which reads the omissions again and
+                            // records the error.
+                            let withdraws_proof = delegate
+                                .analyzer()
+                                .workspace_fact_indexes()
+                                .iter()
+                                .any(|index| index.holds_workspace_listing_proof())
+                                && crate::analyzer::tree_sitter_analyzer::listing_may_withdraw_proof(
+                                    delegate.analyzer().project(),
+                                    listing.as_ref(),
+                                    *language,
+                                )
+                                .unwrap_or(true);
+                            // Hard-won: #13641: a delegate whose hiding omission
+                            // disappeared must run its update to rebuild.
+                            let clears_omission = delegate
+                                .analyzer()
+                                .workspace_fact_indexes()
+                                .iter()
+                                .any(|index| index.hiding_omission_hidden())
+                                && !crate::analyzer::tree_sitter_analyzer::listing_may_withdraw_proof(
+                                    delegate.analyzer().project(),
+                                    listing.as_ref(),
+                                    *language,
+                                )
+                                .unwrap_or(true);
+                            if relevant.is_empty()
+                                && !delegate.inner.listing_changed(listing.as_ref())
+                                && !withdraws_proof
+                                && !clears_omission
+                                && delegate.inner.ignore_inputs_verified()
+                            {
+                                (*language, delegate.clone(), false, UpdateEffects::no_changes())
+                            } else {
+                                let prepared = delegate.with_generation_membership(Arc::clone(&membership));
+                                let (inner, report) = prepared.inner.update_report(&relevant, listing.as_ref());
+                                (*language, AnalyzerDelegate { inner }, true, report)
+                            }
+                        })
+                    })
+                })
+                .collect();
+            let any_delegate_changed =
+                !missing_languages.is_empty() || updated.iter().any(|(_, _, changed, _)| *changed);
+            let delegates = updated
+                .into_iter()
+                .map(|(language, delegate, _, report)| {
+                    let retired = active_languages
+                        .as_ref()
+                        .is_some_and(|active| !active.contains(&language));
+                    if retired {
+                        observe(
+                            Some(language),
+                            &UpdateEffects::UnboundedSources("retired language delegate"),
+                        );
+                    } else {
+                        observe(Some(language), &report);
+                    }
+                    effects.combine(report);
+                    (
+                        language,
+                        delegate.with_generation_membership(Arc::clone(&membership)),
+                    )
+                })
+                .filter(|(language, _)| {
+                    active_languages
+                        .as_ref()
+                        .is_none_or(|active| active.contains(language))
+                })
+                .collect::<BTreeMap<_, _>>();
+            let retired_delegate = delegates.len() < self.delegates.len() + missing_languages.len();
+            if retired_delegate {
+                effects.combine(UpdateEffects::UnboundedSources("retired language delegate"));
+            }
+            if any_delegate_changed || retired_delegate {
+                return Self::new_with_build_context(
+                    delegates,
+                    self.derived_layer_budget_bytes,
+                    build_context.clone(),
+                )
+                // The derived layers and usage graphs are keyed by workspace
+                // content (#2449), so a delegate change cannot make one of them
+                // wrong. Carrying them across is what lets a Rust edit keep the JVM
+                // usage graph and a no-op update keep everything.
+                .with_snapshot_caches(self.snapshot_caches.carry_content_keyed_values_forward());
+            }
+            // No delegate saw a relevant change, so every one of them was cloned
+            // and kept everything it had built.  Keeping the workspace-level
+            // derived-layer caches too matches that, and matches what a delegate's
+            // own no-op update does.  The caches are generation-guarded, so nothing
+            // stale can be served through them either way.
+            Self {
+                pending_updates: self.pending_updates.clone(),
+                full_refresh_pending: self.full_refresh_pending,
+                update_error: self.update_error.clone(),
+                delegates,
+                build_context: build_context.clone(),
+                // Metadata-only generations carry derived products, while
+                // activation publication starts fresh for their new owner.
+                snapshot_caches: Arc::new(
+                    self.snapshot_caches.carry_content_keyed_values_forward(),
+                ),
+                derived_layer_budget_bytes: self.derived_layer_budget_bytes,
+                query_contexts: Arc::new(Mutex::new(Vec::new())),
+                request_memo_owner_id: super::i_analyzer::next_request_memo_owner_id(),
+                attached_read_ledgers: Arc::new(AtomicUsize::new(0)),
+                analyzed_files_by_language: Arc::clone(&self.analyzed_files_by_language),
+                resolve_definition_batch_with_source_call_count: Arc::clone(
+                    &self.resolve_definition_batch_with_source_call_count,
+                ),
+                #[cfg(any(test, feature = "test-support"))]
+                operand_probe_action: Arc::clone(&self.operand_probe_action),
+                #[cfg(any(test, feature = "test-support"))]
+                empty_operand_probe_shortcut_count: Arc::clone(
+                    &self.empty_operand_probe_shortcut_count,
+                ),
+            }
+        });
+        updated.clear_update_failure();
+        updated.update_error = listing_read_error;
+        let context = Arc::new(crate::analyzer::AnalyzerQueryContext::default());
+        let attribution = context.enter();
+        updated.begin_query(&context);
+        updated.end_query(&context);
+        drop(attribution);
+        if context.store_error().is_some() {
+            updated.pending_updates = pending_changes;
+        }
+        if updated.has_update_failure() {
+            effects = UpdateEffects::UnboundedSources("delegate update failure");
+            observe(None, &effects);
+        }
+        (updated, effects)
+    }
+}
+
 #[cfg(any(test, feature = "test-support"))]
 impl crate::analyzer::AnalyzerTestHooks for MultiAnalyzer {
     fn record_empty_operand_probe_shortcut_for_test(&self) {
@@ -4956,6 +5827,12 @@ impl crate::analyzer::AnalyzerTestHooks for MultiAnalyzer {
     fn definition_candidates_query_count_for_test(&self) -> usize {
         self.sum_delegate_test_hook_counts(|hooks| {
             hooks.definition_candidates_query_count_for_test()
+        })
+    }
+
+    fn csharp_unseen_branch_query_count_for_test(&self) -> usize {
+        self.sum_delegate_test_hook_counts(|hooks| {
+            hooks.csharp_unseen_branch_query_count_for_test()
         })
     }
 

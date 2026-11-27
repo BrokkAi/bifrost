@@ -222,6 +222,69 @@ pub fn callee_spine_step(kind: &str) -> Option<CalleeSpineStep> {
     }
 }
 
+/// Collect every bound target name of a PHP assignment in source order,
+/// traversing `list(...)` and `[...]` (`list_literal` /
+/// `array_creation_expression`) destructuring, keyed entries (values only,
+/// never keys before `=>`), and `by_ref` wrappers.
+fn add_php_assignment_names(sink: &mut RoleSink<'_>, target: Node<'_>) {
+    let mut stack = vec![target];
+    while let Some(current) = stack.pop() {
+        let current = expression_target_node(current);
+        match current.kind() {
+            "list_literal" => {
+                // `tree-sitter-php` flattens `key => target` directly inside
+                // `list_literal` without a wrapper node, so a named child
+                // followed by the `=>` token is a key expression, not a target.
+                let mut cursor = current.walk();
+                let children: Vec<_> = current
+                    .children(&mut cursor)
+                    .filter(|child| !child.is_extra())
+                    .collect();
+                let mut targets = Vec::new();
+                for (index, child) in children.iter().enumerate() {
+                    if !child.is_named() {
+                        continue;
+                    }
+                    let followed_by_arrow = children
+                        .get(index + 1)
+                        .is_some_and(|next| !next.is_named() && next.kind() == "=>");
+                    if !followed_by_arrow {
+                        targets.push(*child);
+                    }
+                }
+                targets.reverse();
+                stack.extend(targets);
+            }
+            "array_creation_expression" | "by_ref" => {
+                let mut cursor = current.walk();
+                let mut children: Vec<_> = current
+                    .named_children(&mut cursor)
+                    .filter(|child| !child.is_extra())
+                    .collect();
+                children.reverse();
+                stack.extend(children);
+            }
+            "pair" | "array_element_initializer" => {
+                let value = current.child_by_field_name("value").or_else(|| {
+                    let mut cursor = current.walk();
+                    current
+                        .named_children(&mut cursor)
+                        .filter(|child| !child.is_extra())
+                        .last()
+                });
+                if let Some(value) = value {
+                    stack.push(value);
+                }
+            }
+            _ => {
+                if let Some(name) = expression_name_node(current) {
+                    sink.add_name(name);
+                }
+            }
+        }
+    }
+}
+
 fn expression_name_node<'tree>(expression: Node<'tree>) -> Option<Node<'tree>> {
     let mut current = expression_target_node(expression);
     loop {
@@ -440,7 +503,18 @@ fn attach_argument_roles(sink: &mut RoleSink<'_>, arguments: Node<'_>) {
 }
 
 fn attach_decorators(sink: &mut RoleSink<'_>, declaration: Node<'_>) {
-    let Some(attributes) = declaration.child_by_field_name("attributes") else {
+    let owner = if matches!(declaration.kind(), "property_element" | "const_element") {
+        let Some(parent) = declaration
+            .parent()
+            .filter(|parent| matches!(parent.kind(), "property_declaration" | "const_declaration"))
+        else {
+            return;
+        };
+        parent
+    } else {
+        declaration
+    };
+    let Some(attributes) = owner.child_by_field_name("attributes") else {
         return;
     };
     let mut stack = vec![attributes];
@@ -845,7 +919,7 @@ impl StructuralSpec for PhpStructuralSpec {
 
     fn extra_emitted_kinds(&self) -> &'static [NormalizedKind] {
         // Refinement and embedded-leaf outputs beyond the grammar kind table.
-        &[NormalizedKind::Constructor]
+        &[NormalizedKind::Constructor, NormalizedKind::Declaration]
     }
 
     fn kind_table(&self) -> &'static [(&'static str, NormalizedKind)] {
@@ -867,9 +941,32 @@ impl StructuralSpec for PhpStructuralSpec {
                 .is_some_and(php_is_constructor_name)
         {
             NormalizedKind::Constructor
+        } else if kind == NormalizedKind::Assignment
+            && match node.kind() {
+                "property_element" => node.child_by_field_name("default_value").is_none(),
+                "const_element" => const_element_value(node).is_none(),
+                _ => false,
+            }
+        {
+            NormalizedKind::Declaration
         } else {
             kind
         }
+    }
+
+    fn secondary_kind(
+        &self,
+        node: Node<'_>,
+        primary_kind: NormalizedKind,
+    ) -> Option<NormalizedKind> {
+        // An initialized PHP `property_element` or `const_element` keeps
+        // primary kind `Assignment` for `:left`/`:right` queries and also
+        // satisfies `Declaration` (#15165). Uninitialized elements refine to
+        // `Declaration` alone, and pure assignment expressions stay
+        // `Assignment` alone.
+        (primary_kind == NormalizedKind::Assignment
+            && matches!(node.kind(), "property_element" | "const_element"))
+        .then_some(NormalizedKind::Declaration)
     }
 
     fn should_extract(&self, node: Node<'_>, kind: NormalizedKind) -> bool {
@@ -882,12 +979,7 @@ impl StructuralSpec for PhpStructuralSpec {
             }
         }
 
-        kind != NormalizedKind::Assignment
-            || match node.kind() {
-                "property_element" => node.child_by_field_name("default_value").is_some(),
-                "const_element" => const_element_value(node).is_some(),
-                _ => true,
-            }
+        true
     }
 
     fn supports_kind(&self, kind: NormalizedKind) -> bool {
@@ -1052,6 +1144,23 @@ impl StructuralSpec for PhpStructuralSpec {
                 attach_decorators(sink, node);
             }
             NormalizedKind::Lambda => attach_decorators(sink, node),
+            NormalizedKind::Declaration => match node.kind() {
+                "property_element" => {
+                    if let Some(name) = node.child_by_field_name("name")
+                        && let Some(name) = expression_name_node(name)
+                    {
+                        sink.set_name(name);
+                    }
+                    attach_decorators(sink, node);
+                }
+                "const_element" => {
+                    if let Some(name) = first_child_named_kind(node, "name") {
+                        sink.set_name(name);
+                    }
+                    attach_decorators(sink, node);
+                }
+                _ => {}
+            },
             NormalizedKind::Assignment => match node.kind() {
                 "property_element" => {
                     if let Some(name) = node.child_by_field_name("name") {
@@ -1069,6 +1178,7 @@ impl StructuralSpec for PhpStructuralSpec {
                             expression_name_node,
                         );
                     }
+                    attach_decorators(sink, node);
                 }
                 "const_element" => {
                     if let Some(name) = first_child_named_kind(node, "name") {
@@ -1083,14 +1193,13 @@ impl StructuralSpec for PhpStructuralSpec {
                             expression_name_node,
                         );
                     }
+                    attach_decorators(sink, node);
                 }
                 _ => {
                     if let Some(left) = node.child_by_field_name("left") {
                         let left = expression_target_node(left);
                         attach_role_with_derived_name(sink, Role::Left, left, expression_name_node);
-                        if let Some(name) = expression_name_node(left) {
-                            sink.set_name(name);
-                        }
+                        add_php_assignment_names(sink, left);
                     }
                     if let Some(right) = node.child_by_field_name("right") {
                         let right = expression_target_node(right);
@@ -1262,6 +1371,9 @@ mod tests {
         let mut pending = vec![tree.root_node()];
         let mut numbers = Vec::new();
         let mut assignments = Vec::new();
+        let mut declarations = Vec::new();
+        let context =
+            brokk_bifrost_core::analyzer::structural::callable::CallSiteContext::default();
         while let Some(node) = pending.pop() {
             if matches!(node.kind(), "unary_op_expression" | "integer" | "float")
                 && PHP_STRUCTURAL_SPEC.should_extract(node, NormalizedKind::NumericLiteral)
@@ -1271,7 +1383,28 @@ mod tests {
             if node.kind() == "property_element"
                 && PHP_STRUCTURAL_SPEC.should_extract(node, NormalizedKind::Assignment)
             {
-                assignments.push(node.utf8_text(source.as_bytes()).unwrap());
+                let refined = PHP_STRUCTURAL_SPEC.refine_kind(
+                    node,
+                    NormalizedKind::Assignment,
+                    None,
+                    source,
+                    &context,
+                );
+                let text = node.utf8_text(source.as_bytes()).unwrap();
+                match refined {
+                    NormalizedKind::Assignment => {
+                        assert_eq!(
+                            PHP_STRUCTURAL_SPEC.secondary_kind(node, refined),
+                            Some(NormalizedKind::Declaration)
+                        );
+                        assignments.push(text);
+                    }
+                    NormalizedKind::Declaration => {
+                        assert_eq!(PHP_STRUCTURAL_SPEC.secondary_kind(node, refined), None);
+                        declarations.push(text);
+                    }
+                    other => panic!("unexpected refined kind for property_element: {other:?}"),
+                }
             }
             brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(
                 node,
@@ -1291,6 +1424,7 @@ mod tests {
             ]
         );
         assert_eq!(assignments, ["$set = 3"]);
+        assert_eq!(declarations, ["$unset"]);
     }
 
     #[test]

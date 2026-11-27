@@ -1688,7 +1688,54 @@ pub struct SemanticCallSite {
     pub evidence: EvidenceId,
 }
 
+/// The shared observation boundary for a call operand or normal result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallValueObservation {
+    point: ProgramPointId,
+    phase: crate::analyzer::semantic::ObservationPhase,
+}
+
+impl CallValueObservation {
+    pub const fn point(self) -> ProgramPointId {
+        self.point
+    }
+
+    pub const fn phase(self) -> crate::analyzer::semantic::ObservationPhase {
+        self.phase
+    }
+}
+
 impl SemanticCallSite {
+    /// An operand (argument or receiver) held after invoke-point preparation
+    /// (including `Move` and `AggregateCopy` transfers that materialize fresh
+    /// actuals) and before call-edge transfer. Both the value-flow/taint
+    /// kernels and policy/flow-query consumers observe all call operands
+    /// (sources, sinks, sanitizers, and store ports) at this boundary.
+    /// Because `AfterEffects` at `call.point` runs after point-local rules and
+    /// strictly before `call_transfer`, no callee effect can hide a sink
+    /// operand, and a source and sink on the same call operand remain ordered
+    /// (`AfterEffects` sources precede `AfterEffects` sinks).
+    pub fn input_observation(&self) -> CallValueObservation {
+        CallValueObservation {
+            point: self.point,
+            phase: crate::analyzer::semantic::ObservationPhase::AfterEffects,
+        }
+    }
+
+    /// A normal result exists only on the normal continuation after local
+    /// effects. All call result consumers (sources, sinks, sanitizers, store
+    /// ports, and flow queries, regardless of argument count) use this
+    /// boundary. Without a normal continuation there is no normal result
+    /// observation (`None`).
+    pub fn result_observation(&self) -> Option<CallValueObservation> {
+        self.normal_continuation
+            .target()
+            .map(|point| CallValueObservation {
+                point,
+                phase: crate::analyzer::semantic::ObservationPhase::AfterEffects,
+            })
+    }
+
     /// Return one normal result by its zero-based language ordinal.
     pub fn normal_result(&self, index: usize) -> Option<ValueId> {
         if self.normal_results.is_empty() {
@@ -1740,6 +1787,17 @@ pub struct SourceMapping {
     /// produced from a supported structural node. Ordinary mappings retain
     /// `None` rather than inferring identity from their source range.
     pub ast_identity: Option<StructuralNodeIdentity>,
+}
+
+/// A producer-attested syntax site that denotes an existing physical point.
+///
+/// The site's source mapping carries its exact structural identity without
+/// changing the point's execution anchor or creating another CFG operation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ProgramPointSourceSite {
+    pub source: SourceMappingId,
+    pub evidence: EvidenceId,
+    pub point: ProgramPointId,
 }
 
 /// One producer-attested entry into an executable source statement.
@@ -3939,6 +3997,7 @@ pub struct ProcedureSemanticsParts {
     pub call_sites: Vec<SemanticCallSite>,
     pub source_mappings: Vec<SourceMapping>,
     pub statement_entries: Vec<StatementEntrySite>,
+    pub program_point_sources: Vec<ProgramPointSourceSite>,
     pub loop_sites: Vec<LoopSite>,
     pub evidence_rows: Vec<Evidence>,
     pub gaps: Vec<SemanticGap>,
@@ -4220,6 +4279,7 @@ impl ProcedureSemanticsParts {
             call_sites: Vec::new(),
             source_mappings: Vec::new(),
             statement_entries: Vec::new(),
+            program_point_sources: Vec::new(),
             loop_sites: Vec::new(),
             evidence_rows: Vec::new(),
             gaps: Vec::new(),

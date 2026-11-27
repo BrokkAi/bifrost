@@ -1,3 +1,4 @@
+use super::replay_solver_diagnostics;
 use super::{DerivationExecutionCause, EXECUTION_DEPENDENT, Incompleteness};
 use brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict;
 use std::sync::Arc;
@@ -56,9 +57,9 @@ struct TypestateAnalysisResult {
 }
 
 #[derive(Debug, Clone)]
-enum CachedTypestateAnalysis {
-    Complete(Arc<TypestateAnalysisResult>),
-    Failed,
+struct CachedTypestateAnalysis {
+    analysis: Option<Arc<TypestateAnalysisResult>>,
+    diagnostics: Arc<[CodeQueryDiagnostic]>,
 }
 
 #[derive(Default)]
@@ -162,15 +163,16 @@ impl TypestateQueryState {
             provider_behavior: provider.behavior_identity(),
         };
         let analysis = match self.cache.get(&cache_key).cloned() {
-            Some(CachedTypestateAnalysis::Complete(analysis)) => {
+            Some(cached) => {
                 self.work.cache_hits = self.work.cache_hits.saturating_add(1);
+                replay_solver_diagnostics(&mut self.diagnostics, &cached.diagnostics);
+                let Some(analysis) = cached.analysis else {
+                    return Vec::new();
+                };
                 analysis
             }
-            Some(CachedTypestateAnalysis::Failed) => {
-                self.work.cache_hits = self.work.cache_hits.saturating_add(1);
-                return Vec::new();
-            }
             None => {
+                let mut solve_diagnostics = Vec::new();
                 let protocol = Arc::clone(registration.protocol());
                 let bindings = Arc::clone(registration.bindings());
                 self.work.solves = self.work.solves.saturating_add(1);
@@ -210,13 +212,19 @@ impl TypestateQueryState {
                         workspace.analyzer().mark_execution_dependent();
                         self.reuse.join_in(EXECUTION_DEPENDENT);
                         push_deduplicated_diagnostic(
-                            &mut self.diagnostics,
+                            &mut solve_diagnostics,
                             CodeQueryDiagnosticCode::TypestateProviderFailed,
                             Incompleteness::Operational(DerivationExecutionCause::Provider),
                             format!("typestate analysis failed: {error}"),
                         );
-                        self.cache
-                            .insert(cache_key, CachedTypestateAnalysis::Failed);
+                        replay_solver_diagnostics(&mut self.diagnostics, &solve_diagnostics);
+                        self.cache.insert(
+                            cache_key,
+                            CachedTypestateAnalysis {
+                                analysis: None,
+                                diagnostics: solve_diagnostics.into(),
+                            },
+                        );
                         return Vec::new();
                     }
                 };
@@ -233,7 +241,7 @@ impl TypestateQueryState {
                     SolverTermination::Cancelled => {
                         self.work.cancelled_solves = self.work.cancelled_solves.saturating_add(1);
                         push_deduplicated_diagnostic(
-                            &mut self.diagnostics,
+                            &mut solve_diagnostics,
                             CodeQueryDiagnosticCode::Cancelled,
                             Incompleteness::Operational(DerivationExecutionCause::Provider),
                             "typestate solver was cancelled".to_string(),
@@ -252,14 +260,18 @@ impl TypestateQueryState {
                         workspace.analyzer().mark_execution_dependent();
                         self.reuse.join_in(EXECUTION_DEPENDENT);
                         push_deduplicated_diagnostic(
-                            &mut self.diagnostics,
+                            &mut solve_diagnostics,
                             CodeQueryDiagnosticCode::TypestateSolverBudgetExhausted,
                             Incompleteness::Operational(DerivationExecutionCause::Budget),
                             exceeded.to_string(),
                         );
                     }
                 }
-                self.record_semantic_status(solved.result().result().coverage().semantic_status());
+                Self::record_semantic_status(
+                    solved.result().result().coverage().semantic_status(),
+                    &mut self.semantic_budget_exhausted,
+                    &mut solve_diagnostics,
+                );
                 let finding_limits = TypestateFindingLimits::with_witness_limits(
                     limits.max_reached_rows,
                     limits.max_candidates,
@@ -292,25 +304,37 @@ impl TypestateQueryState {
                         workspace.analyzer().mark_execution_dependent();
                         self.reuse.join_in(EXECUTION_DEPENDENT);
                         push_deduplicated_diagnostic(
-                            &mut self.diagnostics,
+                            &mut solve_diagnostics,
                             CodeQueryDiagnosticCode::TypestateFindingBudgetExhausted,
                             Incompleteness::Operational(DerivationExecutionCause::Budget),
                             "typestate finding or witness reconstruction budget was exhausted"
                                 .to_string(),
                         );
-                        self.cache
-                            .insert(cache_key, CachedTypestateAnalysis::Failed);
+                        replay_solver_diagnostics(&mut self.diagnostics, &solve_diagnostics);
+                        self.cache.insert(
+                            cache_key,
+                            CachedTypestateAnalysis {
+                                analysis: None,
+                                diagnostics: solve_diagnostics.into(),
+                            },
+                        );
                         return Vec::new();
                     }
                     Err(TypestateFlowProblemError::FindingCancelled) => {
                         push_deduplicated_diagnostic(
-                            &mut self.diagnostics,
+                            &mut solve_diagnostics,
                             CodeQueryDiagnosticCode::Cancelled,
                             Incompleteness::Operational(DerivationExecutionCause::Provider),
                             "typestate finding collection was cancelled".to_string(),
                         );
-                        self.cache
-                            .insert(cache_key, CachedTypestateAnalysis::Failed);
+                        replay_solver_diagnostics(&mut self.diagnostics, &solve_diagnostics);
+                        self.cache.insert(
+                            cache_key,
+                            CachedTypestateAnalysis {
+                                analysis: None,
+                                diagnostics: solve_diagnostics.into(),
+                            },
+                        );
                         return Vec::new();
                     }
                     Err(error) => {
@@ -325,13 +349,19 @@ impl TypestateQueryState {
                         workspace.analyzer().mark_execution_dependent();
                         self.reuse.join_in(EXECUTION_DEPENDENT);
                         push_deduplicated_diagnostic(
-                            &mut self.diagnostics,
+                            &mut solve_diagnostics,
                             CodeQueryDiagnosticCode::TypestateProviderFailed,
                             Incompleteness::Operational(DerivationExecutionCause::Provider),
                             format!("typestate finding collection failed: {error}"),
                         );
-                        self.cache
-                            .insert(cache_key, CachedTypestateAnalysis::Failed);
+                        replay_solver_diagnostics(&mut self.diagnostics, &solve_diagnostics);
+                        self.cache.insert(
+                            cache_key,
+                            CachedTypestateAnalysis {
+                                analysis: None,
+                                diagnostics: solve_diagnostics.into(),
+                            },
+                        );
                         return Vec::new();
                     }
                 };
@@ -374,7 +404,7 @@ impl TypestateQueryState {
                     workspace.analyzer().mark_execution_dependent();
                     self.reuse.join_in(EXECUTION_DEPENDENT);
                     push_deduplicated_diagnostic(
-                        &mut self.diagnostics,
+                        &mut solve_diagnostics,
                         CodeQueryDiagnosticCode::TypestateFindingBudgetExhausted,
                         Incompleteness::Operational(DerivationExecutionCause::Budget),
                         format!(
@@ -385,7 +415,7 @@ impl TypestateQueryState {
                 }
                 if !report.analysis_complete() {
                     push_deduplicated_diagnostic(
-                        &mut self.diagnostics,
+                        &mut solve_diagnostics,
                         CodeQueryDiagnosticCode::TypestateAnalysisPartial,
                         Incompleteness::Operational(DerivationExecutionCause::Provider),
                         "typestate analysis retained incomplete semantic evidence".to_string(),
@@ -396,9 +426,13 @@ impl TypestateQueryState {
                     bindings,
                     report,
                 });
+                replay_solver_diagnostics(&mut self.diagnostics, &solve_diagnostics);
                 self.cache.insert(
                     cache_key,
-                    CachedTypestateAnalysis::Complete(Arc::clone(&analysis)),
+                    CachedTypestateAnalysis {
+                        analysis: Some(Arc::clone(&analysis)),
+                        diagnostics: solve_diagnostics.into(),
+                    },
                 );
                 analysis
             }
@@ -521,10 +555,14 @@ impl TypestateQueryState {
         );
     }
 
-    fn record_semantic_status(&mut self, status: SemanticInputStatus) {
+    fn record_semantic_status(
+        status: SemanticInputStatus,
+        semantic_budget_exhausted: &mut bool,
+        diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    ) {
         match status {
             SemanticInputStatus::Unsupported { capability } => push_deduplicated_diagnostic(
-                &mut self.diagnostics,
+                diagnostics,
                 CodeQueryDiagnosticCode::TypestateCapabilityUnsupported,
                 Incompleteness::Operational(DerivationExecutionCause::Provider),
                 format!(
@@ -533,16 +571,16 @@ impl TypestateQueryState {
                 ),
             ),
             SemanticInputStatus::ExceededBudget { exceeded } => {
-                self.semantic_budget_exhausted = true;
+                *semantic_budget_exhausted = true;
                 push_deduplicated_diagnostic(
-                    &mut self.diagnostics,
+                    diagnostics,
                     CodeQueryDiagnosticCode::SemanticBudgetExhausted,
                     Incompleteness::Operational(DerivationExecutionCause::Budget),
                     format!("typestate semantic input exceeded its budget: {exceeded}"),
                 );
             }
             SemanticInputStatus::Cancelled => push_deduplicated_diagnostic(
-                &mut self.diagnostics,
+                diagnostics,
                 CodeQueryDiagnosticCode::Cancelled,
                 Incompleteness::Operational(DerivationExecutionCause::Provider),
                 "typestate semantic input materialization was cancelled".to_string(),

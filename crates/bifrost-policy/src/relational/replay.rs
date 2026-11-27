@@ -9,6 +9,7 @@ use super::*;
 use crate::explain::ExplanationOutcome;
 
 pub(crate) type ReplayConstraints = Vec<(IrColumn, Option<RowScalar>)>;
+type ScopedReplayConstraints = Vec<(IrColumn, ScopedValue)>;
 
 #[derive(Debug)]
 pub(crate) struct ReplayInput {
@@ -63,11 +64,14 @@ pub(crate) fn replay_candidate_ir(
         }
     }
     let mut state = EvalState {
+        memory_budget: ExecutionMemoryBudget::unlimited(),
         limits: plan.limits,
         comparisons: 0,
         limit_exceeded: false,
+        memory_budget_refused: false,
         work: RelationalEvaluationWork::default(),
         cancellation,
+        file_inputs: None,
     };
     state.check_cancelled()?;
     let mut observations = Vec::new();
@@ -124,7 +128,7 @@ pub(crate) fn replay_candidate_ir(
             .map(|tuple| {
                 key_indices
                     .iter()
-                    .map(|index| tuple.values[*index].clone())
+                    .map(|&index| scoped_value(tuple, index, candidate.scoped[index]))
                     .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
@@ -134,10 +138,9 @@ pub(crate) fn replay_candidate_ir(
             state.check_cancelled()?;
             let candidate_witnessed = candidate.tuples.iter().any(|tuple| {
                 tuple.witness_sound
-                    && key_indices
-                        .iter()
-                        .zip(&key)
-                        .all(|(index, value)| tuple.values[*index] == *value)
+                    && key_indices.iter().zip(&key).all(|(&index, value)| {
+                        scoped_value(tuple, index, candidate.scoped[index]) == *value
+                    })
             });
             // Only constraints on the initial source can be pushed before a
             // left/anti join without changing its absence semantics. Remaining
@@ -145,7 +148,7 @@ pub(crate) fn replay_candidate_ir(
             let constraints = by
                 .iter()
                 .cloned()
-                .zip(key.iter().cloned())
+                .zip(key.iter().map(|(value, _)| value.clone()))
                 .filter(|(column, _)| first.schema.field(column).is_some())
                 .collect();
             let IrRelationOp::Source { binding, .. } = &first.op else {
@@ -158,7 +161,10 @@ pub(crate) fn replay_candidate_ir(
                 key_indices
                     .iter()
                     .zip(&key)
-                    .all(|(index, value)| tuple.values[*index] == *value)
+                    .all(|(&index, (value, scope))| {
+                        scoped_value(tuple, index, peers.scoped[index])
+                            == (value.clone(), scope.clone())
+                    })
             });
             let grouped = evaluate_group(
                 &peers,
@@ -290,29 +296,39 @@ fn replay_chain(
             left = evaluate_join(&left, &right_relation, *kind, on, state)?;
             continue;
         }
-        let mut buckets: Vec<(ReplayConstraints, Vec<EvalTuple>)> = Vec::new();
+        let right_schema = &plan.relations[right.index()].schema;
+        let mut buckets: Vec<(ScopedReplayConstraints, Vec<EvalTuple>)> = Vec::new();
         let mut indexes = HashMap::new();
         for tuple in &left.tuples {
             state.check_cancelled()?;
-            let constraints: ReplayConstraints = on
+            let scoped_constraints: ScopedReplayConstraints = on
                 .iter()
                 .map(|key| {
+                    let left_index = left.index_of(&key.left).expect("validated join key");
+                    let same_file = left.scoped[left_index]
+                        && right_schema
+                            .field(&key.right)
+                            .is_some_and(|field| field.row_file_scoped);
                     (
                         key.right.clone(),
-                        tuple.values[left.index_of(&key.left).expect("validated join key")].clone(),
+                        scoped_value(tuple, left_index, same_file),
                     )
                 })
                 .collect();
             let next = buckets.len();
-            let index = *indexes.entry(constraints.clone()).or_insert(next);
+            let index = *indexes.entry(scoped_constraints.clone()).or_insert(next);
             if index == next {
-                buckets.push((constraints, Vec::new()));
+                buckets.push((scoped_constraints, Vec::new()));
             }
             buckets[index].1.push(tuple.clone());
         }
         let mut combined: Option<EvalRelation> = None;
-        for (constraints, tuples) in buckets {
+        for (scoped_constraints, tuples) in buckets {
             state.check_cancelled()?;
+            let constraints: ReplayConstraints = scoped_constraints
+                .iter()
+                .map(|(column, (value, _))| (column.clone(), value.clone()))
+                .collect();
             let input = if state.comparisons >= state.limits.max_join_comparisons {
                 state.limit_exceeded = true;
                 ReplayInput {
@@ -325,17 +341,29 @@ fn replay_chain(
             let right_relation = materialize(plan, *right, &input, state)?;
             let scoped_left = EvalRelation {
                 layout: left.layout.clone(),
+                scoped: left.scoped.clone(),
                 tuples,
                 coverage: left.coverage.clone(),
                 witness_reasons: left.witness_reasons.clone(),
                 witness_partition: left.witness_partition.clone(),
                 unknown_inputs: left.unknown_inputs.clone(),
+                file_partitioned: None,
+                _memory_reservation: MemoryReservation::empty(),
+                aggregate_contributors: None,
             };
             let mut joined = evaluate_join(&scoped_left, &right_relation, *kind, on, state)?;
             let matching = right_relation.tuples.iter().find(|tuple| {
-                constraints.iter().all(|(column, value)| {
-                    tuple.values[right_relation.index_of(column).expect("validated key")] == *value
-                })
+                on.iter()
+                    .zip(&scoped_constraints)
+                    .all(|(join_key, (column, expected))| {
+                        let right_index = right_relation.index_of(column).expect("validated key");
+                        let left_index = scoped_left
+                            .index_of(&join_key.left)
+                            .expect("validated join key");
+                        let same_file =
+                            scoped_left.scoped[left_index] && right_relation.scoped[right_index];
+                        scoped_value(tuple, right_index, same_file) == *expected
+                    })
             });
             let outcome = if matching.is_some_and(|tuple| tuple.witness_sound) {
                 ExplanationOutcome::Satisfied

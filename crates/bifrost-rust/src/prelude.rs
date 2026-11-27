@@ -194,6 +194,32 @@ pub fn rust_prelude_trait_module(name: &str) -> Option<&'static str> {
     }
 }
 
+/// Canonical owner of a callable value injected by the Rust prelude.
+pub fn rust_prelude_value_owner(crate_name: &str, name: &str) -> Option<String> {
+    let owner = match name {
+        "Some" => "option.Option",
+        "Ok" | "Err" => "result.Result",
+        "drop" | "align_of" | "align_of_val" | "size_of" | "size_of_val" => "mem",
+        _ => return None,
+    };
+    Some(format!("{crate_name}.{owner}"))
+}
+
+/// Canonical path of a type or trait injected by the Rust prelude.
+pub fn rust_prelude_type_path(crate_name: &str, name: &str) -> Option<Vec<String>> {
+    if let Some(fact) = rust_std_type_fact(name) {
+        let mut path = fact
+            .path
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect::<Vec<_>>();
+        path[0] = crate_name.to_owned();
+        return Some(path);
+    }
+    rust_prelude_trait_module(name)
+        .map(|module| vec![crate_name.to_owned(), module.to_owned(), name.to_owned()])
+}
+
 /// A `core`/`std` marker trait whose own surface declares no associated items.
 /// The standard crate path is `core::<module>::<name>` or its `std` re-export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

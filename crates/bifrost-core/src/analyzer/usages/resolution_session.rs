@@ -151,12 +151,23 @@ impl ResolutionOwnerFrontier {
 /// hierarchy expansion. Once stopped, all subsequent helpers become no-ops and
 /// [`Self::finish`] returns the terminal condition instead of any partial value.
 pub struct ResolutionSession {
+    /// Distinct for every session of the process, so state shared across
+    /// sessions can tell which ones it has already charged.
+    id: u64,
+    /// Scope steps asked of this session, whether or not it counts or admits
+    /// them, so shared work can charge other sessions what it cost.
+    scope_step_calls: std::cell::Cell<usize>,
     budget: Option<ReceiverAnalysisBudget>,
     total_work_limit: Option<usize>,
     cancellation: Option<CancellationToken>,
     call_cancellation: RefCell<Vec<CancellationToken>>,
     state: RefCell<ResolutionState>,
     expanded_owners: RefCell<HashSet<ResolutionOwnerFrontier>>,
+}
+
+fn next_session_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl ResolutionSession {
@@ -200,6 +211,8 @@ impl ResolutionSession {
             call_cancellation: RefCell::new(Vec::new()),
             state: RefCell::new(ResolutionState::for_request(ReceiverAnalysisWork::default())),
             expanded_owners: RefCell::default(),
+            id: next_session_id(),
+            scope_step_calls: std::cell::Cell::new(0),
         }
     }
 
@@ -216,6 +229,8 @@ impl ResolutionSession {
             call_cancellation: RefCell::new(Vec::new()),
             state: RefCell::new(ResolutionState::for_request(ReceiverAnalysisWork::default())),
             expanded_owners: RefCell::default(),
+            id: next_session_id(),
+            scope_step_calls: std::cell::Cell::new(0),
         }
     }
 
@@ -234,6 +249,8 @@ impl ResolutionSession {
             call_cancellation: RefCell::new(Vec::new()),
             state: RefCell::new(ResolutionState::for_request(ReceiverAnalysisWork::default())),
             expanded_owners: RefCell::default(),
+            id: next_session_id(),
+            scope_step_calls: std::cell::Cell::new(0),
         }
     }
 
@@ -259,6 +276,8 @@ impl ResolutionSession {
             call_cancellation: RefCell::new(Vec::new()),
             state: RefCell::new(ResolutionState::for_request(shared_work)),
             expanded_owners: RefCell::default(),
+            id: next_session_id(),
+            scope_step_calls: std::cell::Cell::new(0),
         }
     }
 
@@ -351,6 +370,7 @@ impl ResolutionSession {
     /// refuses (#13216): only cancellation, a deadline or the opt-in aggregate
     /// work cap stops a session.
     pub fn scope_step(&self) -> bool {
+        self.scope_step_calls.set(self.scope_step_calls.get() + 1);
         match self.admit() {
             Admission::Settled(admitted) => admitted,
             Admission::Open(mut state, _) => {
@@ -384,6 +404,68 @@ impl ResolutionSession {
             return true;
         }
         (0..count).all(|_| self.scope_step())
+    }
+
+    /// Charge `count` scope steps at once, with the result and the session
+    /// state that `count` calls of [`Self::scope_step`] leave, except that
+    /// cancellation is observed once rather than per step. For replaying the
+    /// steps of reused work whose step count makes a per-step loop the
+    /// dominant cost: the admitted steps are charged until the total-work
+    /// limit, and a shortfall records the same stop, verdict and cancellation
+    /// as the step that would have been refused.
+    pub fn scope_steps_in_bulk(&self, count: usize) -> bool {
+        if count == 0 {
+            return true;
+        }
+        // Record the steps asked as the calls would: every step up to and
+        // including the first refused one.
+        let asked = |steps: usize| {
+            self.scope_step_calls
+                .set(self.scope_step_calls.get() + steps)
+        };
+        if self.budget.is_none()
+            && self.cancellation.is_none()
+            && self.call_cancellation.borrow().is_empty()
+        {
+            asked(count - 1);
+            return self.scope_step();
+        }
+        if !self.observe_cancellation() {
+            asked(1);
+            return false;
+        }
+        if self.budget.is_none() {
+            asked(count);
+            return true;
+        }
+        let mut state = self.state.borrow_mut();
+        let Some(maximum) = self.total_work_limit else {
+            state.work.scope_nodes += count;
+            asked(count);
+            return true;
+        };
+        let available = maximum.saturating_sub(total_work(&state.work));
+        if count <= available {
+            state.work.scope_nodes += count;
+            asked(count);
+            return true;
+        }
+        state.work.scope_nodes += available;
+        asked(available + 1);
+        let refused = crate::analyzer::work_budget::LimitedCounter::from_usage(
+            total_work(&state.work),
+            maximum,
+        )
+        .try_allow(1)
+        .expect_err("the limit is reached");
+        state.reuse.join_in(refused.reuse_verdict());
+        state.stop = Some(ResolutionStop::Exceeded(ReceiverBudgetLimit::TotalWork));
+        drop(state);
+        self.cancellation
+            .as_ref()
+            .expect("a bounded session has an operation cancellation token")
+            .cancel();
+        false
     }
 
     /// Replay finished nested work into this session, stopping at the first refusal.
@@ -573,6 +655,24 @@ impl ResolutionSession {
             state.join_execution_dependence();
         }
         state.stop.is_none() && !call_cancelled
+    }
+
+    /// This session's process-unique identity.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Whether a scope step can count work or stop this session. An
+    /// unbounded session without cancellation admits every step uncounted.
+    pub fn charges_scope_steps(&self) -> bool {
+        self.budget.is_some()
+            || self.cancellation.is_some()
+            || !self.call_cancellation.borrow().is_empty()
+    }
+
+    /// How many scope steps have been asked of this session.
+    pub fn scope_step_calls(&self) -> usize {
+        self.scope_step_calls.get()
     }
 
     /// Whether a budget stop or cancellation has already ended this session.
@@ -781,6 +881,49 @@ fn total_work(work: &ReceiverAnalysisWork) -> usize {
 mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#14591: replaying a reused Python initialization walk step by step made every memo hit cost the whole walk"
+    )]
+    fn bulk_scope_steps_leave_the_state_that_single_steps_leave() {
+        let session_with = |limit| {
+            ResolutionSession::bounded_with_total_work(
+                ReceiverAnalysisBudget::default(),
+                limit,
+                None,
+            )
+        };
+        // Below, at and past the limit, after earlier work.
+        for (limit, earlier, count) in [(100, 10, 50), (100, 10, 90), (100, 10, 91), (100, 10, 500)]
+        {
+            let (single, bulk) = (session_with(limit), session_with(limit));
+            for session in [&single, &bulk] {
+                assert!(session.scope_steps(earlier));
+            }
+            let single_admitted = single.scope_steps(count);
+            let bulk_admitted = bulk.scope_steps_in_bulk(count);
+            assert_eq!(
+                single_admitted, bulk_admitted,
+                "limit {limit}, {count} steps"
+            );
+            assert_eq!(
+                format!("{:?}", single.finish(())),
+                format!("{:?}", bulk.finish(())),
+                "limit {limit}, {count} steps"
+            );
+            assert_eq!(
+                single.cancellation().map(CancellationToken::is_cancelled),
+                bulk.cancellation().map(CancellationToken::is_cancelled),
+                "limit {limit}, {count} steps"
+            );
+            assert_eq!(
+                single.scope_step_calls(),
+                bulk.scope_step_calls(),
+                "limit {limit}, {count} steps"
+            );
+        }
+    }
 
     #[test]
     #[hardwon(
@@ -1337,6 +1480,14 @@ mod tests {
     struct CountingCapture {
         execution: std::sync::atomic::AtomicUsize,
         budget: std::sync::atomic::AtomicUsize,
+        reuse_refusals: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::analyzer::memo_attribution::ReadReuseRefusal for CountingCapture {
+        fn refuse_read_reuse(&self) {
+            self.reuse_refusals
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     impl crate::analyzer::carried_context::ExecutionAttribution for CountingCapture {

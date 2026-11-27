@@ -65,10 +65,14 @@ impl LanguageAdapter for GoAdapter {
         if !attribution.is_capturing() {
             return;
         }
-        brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::record_identity_walk_inputs(
+        brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::record_owned_identity_walk_inputs(
             analyzer,
             Language::Go,
+            file.root(),
             nearest_go_module_inputs(file).iter(),
+            |file, expected| {
+                analyzer.workspace_package_identity_input_content_digest(file) == expected
+            },
         );
     }
 
@@ -127,27 +131,50 @@ impl LanguageAdapter for GoAdapter {
     /// `require`, `replace`, `go` or `toolchain` edit reaches dependency packs,
     /// which the host reactivates from the changed path itself. A manifest
     /// that names no valid module leaves the inventory incomplete, so it is
-    /// compared by content and any edit to it rebuilds. A vendor listing
-    /// qualifies the packages below it by its presence alone, so an edit to
-    /// it rekeys nothing; creating or deleting it rebuilds.
+    /// compared by content when it decodes. A vendor listing qualifies the
+    /// packages below it when present and decodable. Edits that keep that
+    /// availability preserve their package identity.
     fn workspace_package_identity_digest(
         &self,
         file: &ProjectFile,
         source: &[u8],
     ) -> Option<[u8; 32]> {
         use brokk_bifrost_core::analyzer::canonical_hash::{hash_domain_bytes, sha256_bytes};
+        let decoded = std::str::from_utf8(source);
         if go_vendor_root(file.rel_path()).is_some() {
-            return Some(hash_domain_bytes(b"go vendor tree", &[]));
+            return Some(hash_domain_bytes(
+                b"go vendor tree",
+                &[u8::from(decoded.is_ok())],
+            ));
         }
-        Some(
-            match std::str::from_utf8(source)
-                .ok()
-                .and_then(go_module_path_from_source)
-            {
+        Some(match decoded {
+            Ok(contents) => match go_module_path_from_source(contents) {
                 Some(module_path) => hash_domain_bytes(b"go.mod module", module_path.as_bytes()),
                 None => sha256_bytes(source),
             },
-        )
+            Err(_) => hash_domain_bytes(b"go.mod undecodable", &[]),
+        })
+    }
+
+    fn package_identity_available(&self, file: &ProjectFile) -> bool {
+        file.language() != Language::Go
+            || brokk_bifrost_go::packages::go_package_identity_available(file)
+    }
+
+    fn try_parse_file_prepared(
+        &self,
+        file: &ProjectFile,
+        prepared: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+    ) -> Option<(
+        brokk_bifrost_core::analyzer::parsed_file::ParsedFile,
+        Vec<(
+            &'static str,
+            brokk_bifrost_core::analyzer::parsed_file::ParsedFile,
+        )>,
+    )> {
+        brokk_bifrost_go::declarations::try_parse_go_file(file, prepared.source(), prepared.tree())
+            .ok()
+            .map(|parsed| (parsed, Vec::new()))
     }
 
     fn workspace_package_aliases(
@@ -234,7 +261,11 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for GoAdapter
         content_qualifier: &str,
         file: &ProjectFile,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<String> {
-        Ok(canonical_go_package_name(file, content_qualifier))
+        canonical_go_package_name(file, content_qualifier).map_err(|_| {
+            brokk_bifrost_analysis::analyzer::store::StoreError::new(format!(
+                "Go package identity unavailable for {file:?}"
+            ))
+        })
     }
 
     fn default_package_anchor(&self) -> Option<brokk_bifrost_core::analyzer::model::PackageAnchor> {

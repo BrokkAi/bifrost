@@ -1,5 +1,6 @@
 use super::inline_project::BuiltInlineTestProject;
 use super::*;
+use crate::structural::execution::plan::StepOutputCap;
 use crate::structural::search::units::{
     CodeQueryExecutionScope, MergedUnitRows, UnitExecutionResult, execute_code_query_unit,
     merge_unit_rows, plan_seed_files, seed_file_order, unit_row_key,
@@ -1733,7 +1734,7 @@ class Readers {
                     .iter()
                     .flatten()
             )
-            .flat_map(|row| row.traces.iter().flat_map(|trace| &trace.steps))
+            .flat_map(|row| row.traces.iter().flat_map(PipelineTrace::collect_steps))
             .any(|step| matches!(step.value, PipelineTraceValue::Binding(_)))
     );
     let continued = crate::structural::search::continue_intersect_prefix(
@@ -1851,7 +1852,7 @@ pub fn std_helper() { let _ = std::fs::read("startup-state"); }
                 prefix.operands.iter().flatten()
             },
         )
-        .flat_map(|row| row.traces.iter().flat_map(|trace| &trace.steps))
+        .flat_map(|row| row.traces.iter().flat_map(PipelineTrace::collect_steps))
         .collect::<Vec<_>>();
     assert!(
         steps
@@ -3006,6 +3007,52 @@ fn reference_kind_fixture() -> ReferenceSiteValue {
 }
 
 #[test]
+#[hardwon("#15246: file-typed difference rows have a file key even without a source span")]
+fn except_file_keys_withhold_only_validated_survivor_paths() {
+    use crate::query::QueryValueKind;
+    let root = std::env::temp_dir();
+    let good = ProjectFile::new(root.clone(), "good.rs");
+    let broken = ProjectFile::new(root, "broken.rs");
+    let row = |value| PipelineRow {
+        call_path_evidence: None,
+        value,
+        traces: Vec::new(),
+        provenance_truncated: false,
+        row_projection: Vec::new(),
+        tracked_bytes: 0,
+    };
+    let mut rows = vec![
+        row(PipelineValue::File(good.clone())),
+        row(PipelineValue::File(broken)),
+    ];
+    assert!(except_key_names_its_file(QueryValueKind::File));
+    assert_eq!(except_key_file(&rows[0].value), Some(&good));
+    assert_eq!(
+        withhold_except_paths(&mut rows, |path| path == "broken.rs"),
+        1
+    );
+    assert_eq!(except_key_file(&rows[0].value), Some(&good));
+
+    rows.push(row(PipelineValue::ReferenceSite(Box::new(
+        reference_kind_fixture(),
+    ))));
+    assert!(except_key_file(&rows[1].value).is_none());
+    assert_eq!(withhold_except_paths(&mut rows, |_| false), 2);
+    assert!(rows.is_empty());
+
+    let invalid = ProjectFile::new(std::env::temp_dir(), "bad:name.rs");
+    rows.push(row(PipelineValue::File(good)));
+    rows.push(row(PipelineValue::File(invalid)));
+    assert_eq!(withhold_except_paths(&mut rows, |_| false), 2);
+    assert!(rows.is_empty());
+
+    assert!(!except_key_names_its_file(
+        QueryValueKind::CallableSignature
+    ));
+    assert!(!except_key_names_its_file(QueryValueKind::MemberFamily));
+}
+
+#[test]
 fn call_site_unit_key_distinguishes_external_target_arms() {
     let file = ProjectFile::new(std::env::temp_dir(), "target-arms.rs");
     let range = Range {
@@ -3041,7 +3088,7 @@ fn call_site_unit_key_distinguishes_external_target_arms() {
         coverage: "exhaustive",
         reason: None,
     });
-    let key = unit_row_key(&PipelineValue::CallSite(first.clone()).key());
+    let key = unit_row_key(&PipelineValue::CallSite(Box::new(first.clone())).key());
     for changed in [
         CallSiteTargetEvidence {
             target_id: Some("external-two".to_string()),
@@ -3058,8 +3105,840 @@ fn call_site_unit_key_distinguishes_external_target_arms() {
     ] {
         let mut other = first.clone();
         other.6 = Some(changed);
-        assert_ne!(key, unit_row_key(&PipelineValue::CallSite(other).key()));
+        assert_ne!(
+            key,
+            unit_row_key(&PipelineValue::CallSite(Box::new(other)).key())
+        );
     }
+}
+
+#[test]
+#[hardwon(
+    "#15124: CallSiteValue equality and unit keys must key on site identity across call-sites-from and call-sites-to"
+)]
+fn call_site_from_and_to_merge_by_site_identity_and_preserve_external_arms() {
+    let caller_file = ProjectFile::new(std::env::temp_dir(), "src/caller.rs");
+    let callee_file = ProjectFile::new(std::env::temp_dir(), "src/lib.rs");
+    let call_range = Range {
+        start_byte: 40,
+        end_byte: 72,
+        start_line: 3,
+        end_line: 3,
+    };
+    let receiver_range = Range {
+        start_byte: 58,
+        end_byte: 64,
+        start_line: 3,
+        end_line: 3,
+    };
+    let arg_range = Range {
+        start_byte: 66,
+        end_byte: 71,
+        start_line: 3,
+        end_line: 3,
+    };
+    let caller = CodeUnit::new(caller_file.clone(), CodeUnitType::Function, "", "caller");
+    let callee = CodeUnit::new(callee_file, CodeUnitType::Function, "Worker", "handle");
+
+    let mut from_site = CallSiteValue::new(
+        CallSite {
+            file: caller_file.clone(),
+            range: call_range,
+            callee_range: Range {
+                start_byte: 40,
+                end_byte: 57,
+                start_line: 3,
+                end_line: 3,
+            },
+            caller: caller.clone(),
+            callee: callee.clone(),
+            kind: CallSyntaxKind::Function,
+            proof: UsageProof::Proven,
+            receiver: None,
+            arguments: vec![
+                crate::analyzer::usages::call_relations::CallArgument {
+                    range: receiver_range,
+                    name: None,
+                    position: Some(0),
+                    written_position: Some(0),
+                    formal_index: None,
+                    formal_name: None,
+                    variadic: false,
+                    spread: false,
+                },
+                crate::analyzer::usages::call_relations::CallArgument {
+                    range: arg_range,
+                    name: None,
+                    position: Some(1),
+                    written_position: Some(1),
+                    formal_index: None,
+                    formal_name: None,
+                    variadic: false,
+                    spread: false,
+                },
+            ],
+        },
+        CallBindingStatus::Unavailable,
+        Some(("site-1".to_string(), "pp-1".to_string())),
+        CallSiteIdentityFacts::default(),
+    );
+    from_site.6 = Some(CallSiteTargetEvidence {
+        static_proof: Some(StaticCallProof::DirectDeclaration),
+        target_id: Some("decl:Worker::handle".to_string()),
+        target_fq_name: None,
+        boundary_kind: None,
+        proof: "proven",
+        completeness: "complete",
+        coverage: "exhaustive",
+        reason: None,
+    });
+    from_site.7 = Some(ClosureProvenance {
+        range: Range {
+            start_byte: 30,
+            end_byte: 75,
+            start_line: 2,
+            end_line: 4,
+        },
+        callback: false,
+    });
+
+    let to_site = CallSiteValue::new(
+        CallSite {
+            file: caller_file,
+            range: call_range,
+            callee_range: Range {
+                start_byte: 51,
+                end_byte: 57,
+                start_line: 3,
+                end_line: 3,
+            },
+            caller,
+            callee,
+            kind: CallSyntaxKind::Function,
+            proof: UsageProof::Unproven,
+            receiver: Some(receiver_range),
+            arguments: vec![
+                crate::analyzer::usages::call_relations::CallArgument {
+                    range: receiver_range,
+                    name: None,
+                    position: Some(0),
+                    written_position: Some(0),
+                    formal_index: None,
+                    formal_name: None,
+                    variadic: false,
+                    spread: false,
+                },
+                crate::analyzer::usages::call_relations::CallArgument {
+                    range: arg_range,
+                    name: None,
+                    position: Some(1),
+                    written_position: Some(1),
+                    formal_index: Some(0),
+                    formal_name: Some("value".to_string()),
+                    variadic: false,
+                    spread: false,
+                },
+            ],
+        },
+        CallBindingStatus::Complete,
+        None,
+        CallSiteIdentityFacts {
+            receiver_kind: "explicit",
+            argument_identities: vec![
+                Some("binding:worker".to_string()),
+                Some("binding:v".to_string()),
+            ],
+            caller_parameter_identities: vec![None, Some("param:v".to_string())],
+        },
+    );
+
+    let from_key = PipelineValue::CallSite(Box::new(from_site.clone())).key();
+    let to_key = PipelineValue::CallSite(Box::new(to_site.clone())).key();
+    assert_eq!(from_key, to_key);
+    assert_eq!(unit_row_key(&from_key), unit_row_key(&to_key));
+
+    let from_expr = ExpressionSiteValue {
+        call_site: from_site.clone(),
+        range: arg_range,
+        input: ExpressionInput::Parameter {
+            index: 0,
+            name: Some("value".to_string()),
+            actual_written_position: Some(1),
+            actual_name: None,
+        },
+    };
+    let to_expr = ExpressionSiteValue {
+        call_site: to_site.clone(),
+        range: arg_range,
+        input: ExpressionInput::Parameter {
+            index: 0,
+            name: Some("value".to_string()),
+            actual_written_position: Some(1),
+            actual_name: None,
+        },
+    };
+    let from_expr_key = PipelineValue::ExpressionSite(Box::new(from_expr)).key();
+    let to_expr_key = PipelineValue::ExpressionSite(Box::new(to_expr.clone())).key();
+    assert_eq!(from_expr_key, to_expr_key);
+    assert_eq!(unit_row_key(&from_expr_key), unit_row_key(&to_expr_key));
+
+    // An unsettled outgoing call-input row withholds formal `name: None` while
+    // the incoming direction retains `name: Some("value")`. Both must still
+    // share one ExpressionSite identity + UnitRowKey, merge commutatively with
+    // `name: None`, and predict exact zero-clone byte growth.
+    let mut unsettled_from_site = from_site.clone();
+    unsettled_from_site.6.as_mut().unwrap().completeness = "partial";
+    unsettled_from_site.6.as_mut().unwrap().coverage = "open";
+    let unsettled_from_expr = ExpressionSiteValue {
+        call_site: unsettled_from_site,
+        range: arg_range,
+        input: ExpressionInput::Parameter {
+            index: 0,
+            name: None,
+            actual_written_position: Some(1),
+            actual_name: None,
+        },
+    };
+    let hash_of = |key: &PipelineKey| {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(key, &mut hasher);
+        std::hash::Hasher::finish(&hasher)
+    };
+    let unsettled_expr_key =
+        PipelineValue::ExpressionSite(Box::new(unsettled_from_expr.clone())).key();
+    assert_eq!(unsettled_expr_key, to_expr_key);
+    assert_eq!(hash_of(&unsettled_expr_key), hash_of(&to_expr_key));
+    assert_eq!(
+        unit_row_key(&unsettled_expr_key),
+        unit_row_key(&to_expr_key)
+    );
+    let pred_expr_ft = super::super::memory_accounting::expression_site_merge_growth_bytes(
+        &unsettled_from_expr,
+        &to_expr,
+    );
+    let pred_expr_tf = super::super::memory_accounting::expression_site_merge_growth_bytes(
+        &to_expr,
+        &unsettled_from_expr,
+    );
+    let expr_from_before =
+        super::super::memory_accounting::expression_site_heap_bytes(&unsettled_from_expr);
+    let expr_to_before = super::super::memory_accounting::expression_site_heap_bytes(&to_expr);
+    let mut expr_ft = PipelineValue::ExpressionSite(Box::new(unsettled_from_expr.clone()));
+    expr_ft
+        .merge_evidence(
+            PipelineValue::ExpressionSite(Box::new(to_expr.clone())),
+            &mut MemoryReservation::empty(),
+            &mut SeedMemo::default(),
+        )
+        .unwrap();
+    let mut expr_tf = PipelineValue::ExpressionSite(Box::new(to_expr));
+    expr_tf
+        .merge_evidence(
+            PipelineValue::ExpressionSite(Box::new(unsettled_from_expr)),
+            &mut MemoryReservation::empty(),
+            &mut SeedMemo::default(),
+        )
+        .unwrap();
+    let (PipelineValue::ExpressionSite(e_ft), PipelineValue::ExpressionSite(e_tf)) =
+        (expr_ft, expr_tf)
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        pred_expr_ft,
+        super::super::memory_accounting::expression_site_heap_bytes(&e_ft)
+            .saturating_sub(expr_from_before)
+    );
+    assert_eq!(
+        pred_expr_tf,
+        super::super::memory_accounting::expression_site_heap_bytes(&e_tf)
+            .saturating_sub(expr_to_before)
+    );
+    for merged_expr in [&e_ft, &e_tf] {
+        assert!(merged_expr.call_site.has_unsettled_target_evidence());
+        assert!(
+            matches!(
+                &merged_expr.input,
+                ExpressionInput::Parameter {
+                    index: 0,
+                    name: None,
+                    ..
+                }
+            ),
+            "merged unsettled expression input must withhold formal name: {:#?}",
+            merged_expr.input
+        );
+    }
+
+    let predicted_from_to_growth =
+        super::super::memory_accounting::call_site_merge_growth_bytes(&from_site, &to_site);
+    let predicted_to_from_growth =
+        super::super::memory_accounting::call_site_merge_growth_bytes(&to_site, &from_site);
+    let from_bytes_before = super::super::memory_accounting::call_site_heap_bytes(&from_site);
+    let to_bytes_before = super::super::memory_accounting::call_site_heap_bytes(&to_site);
+
+    let mut merged_from_to = PipelineValue::CallSite(Box::new(from_site.clone()));
+    merged_from_to
+        .merge_evidence(
+            PipelineValue::CallSite(Box::new(to_site.clone())),
+            &mut MemoryReservation::empty(),
+            &mut SeedMemo::default(),
+        )
+        .unwrap();
+    let mut merged_to_from = PipelineValue::CallSite(Box::new(to_site.clone()));
+    merged_to_from
+        .merge_evidence(
+            PipelineValue::CallSite(Box::new(from_site.clone())),
+            &mut MemoryReservation::empty(),
+            &mut SeedMemo::default(),
+        )
+        .unwrap();
+
+    let (PipelineValue::CallSite(a), PipelineValue::CallSite(b)) = (merged_from_to, merged_to_from)
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        predicted_from_to_growth,
+        super::super::memory_accounting::call_site_heap_bytes(&a).saturating_sub(from_bytes_before),
+        "call_site_merge_growth_bytes(from, to) must match exact retained growth without cloning"
+    );
+    assert_eq!(
+        predicted_to_from_growth,
+        super::super::memory_accounting::call_site_heap_bytes(&b).saturating_sub(to_bytes_before),
+        "call_site_merge_growth_bytes(to, from) must match exact retained growth without cloning"
+    );
+    // Atomic binding adoption + commutative evidence merge.
+    for merged in [&a, &b] {
+        assert_eq!(merged.1, CallBindingStatus::Complete);
+        assert_eq!(merged.0.receiver, Some(receiver_range));
+        assert_eq!(merged.0.arguments[1].formal_index, Some(0));
+        assert_eq!(merged.0.arguments[1].formal_name.as_deref(), Some("value"));
+        assert_eq!(merged.0.proof, UsageProof::Proven);
+        assert_eq!(merged.3.as_deref(), Some("pp-1"));
+        assert_eq!(merged.4.as_deref(), Some("site-1"));
+        assert_eq!(merged.5.receiver_kind, "explicit");
+        assert!(merged.6.is_some());
+        assert!(merged.7.is_some());
+    }
+    assert_eq!(a.0.receiver, b.0.receiver);
+    assert_eq!(a.0.arguments, b.0.arguments);
+    assert_eq!(a.0.proof, b.0.proof);
+    assert_eq!(a.1, b.1);
+    assert_eq!(a.2, b.2);
+    assert_eq!(a.3, b.3);
+    assert_eq!(a.4, b.4);
+    assert_eq!(a.5, b.5);
+    assert_eq!(a.6, b.6);
+    assert_eq!(a.7, b.7);
+
+    // Commutative tie-breaking when BOTH operands carry populated evidence.
+    let mut both_left = from_site;
+    both_left.5 = CallSiteIdentityFacts {
+        receiver_kind: "implicit",
+        argument_identities: vec![Some("binding:z".to_string())],
+        caller_parameter_identities: vec![Some("param:z".to_string())],
+    };
+    let mut both_right = to_site;
+    both_right.3 = Some("pp-0".to_string());
+    both_right.4 = Some("site-0".to_string());
+    both_right.2 = "site-0".to_string();
+    both_right.6 = Some(CallSiteTargetEvidence {
+        static_proof: Some(StaticCallProof::NonvirtualReceiver),
+        target_id: Some("decl:Worker::handle".to_string()),
+        target_fq_name: None,
+        boundary_kind: None,
+        proof: "unproven",
+        completeness: "partial",
+        coverage: "open",
+        reason: None,
+    });
+    both_right.7 = Some(ClosureProvenance {
+        range: Range {
+            start_byte: 28,
+            end_byte: 75,
+            start_line: 2,
+            end_line: 4,
+        },
+        callback: true,
+    });
+    let predicted_lr_growth =
+        super::super::memory_accounting::call_site_merge_growth_bytes(&both_left, &both_right);
+    let predicted_rl_growth =
+        super::super::memory_accounting::call_site_merge_growth_bytes(&both_right, &both_left);
+    let left_bytes_before = super::super::memory_accounting::call_site_heap_bytes(&both_left);
+    let right_bytes_before = super::super::memory_accounting::call_site_heap_bytes(&both_right);
+
+    let mut tie_lr = PipelineValue::CallSite(Box::new(both_left.clone()));
+    tie_lr
+        .merge_evidence(
+            PipelineValue::CallSite(Box::new(both_right.clone())),
+            &mut MemoryReservation::empty(),
+            &mut SeedMemo::default(),
+        )
+        .unwrap();
+    let mut tie_rl = PipelineValue::CallSite(Box::new(both_right));
+    tie_rl
+        .merge_evidence(
+            PipelineValue::CallSite(Box::new(both_left)),
+            &mut MemoryReservation::empty(),
+            &mut SeedMemo::default(),
+        )
+        .unwrap();
+    let (PipelineValue::CallSite(lr), PipelineValue::CallSite(rl)) = (tie_lr, tie_rl) else {
+        unreachable!()
+    };
+    assert_eq!(
+        predicted_lr_growth,
+        super::super::memory_accounting::call_site_heap_bytes(&lr)
+            .saturating_sub(left_bytes_before),
+        "call_site_merge_growth_bytes(lr) must match exact retained growth when unsettled strips formal names"
+    );
+    assert_eq!(
+        predicted_rl_growth,
+        super::super::memory_accounting::call_site_heap_bytes(&rl)
+            .saturating_sub(right_bytes_before),
+        "call_site_merge_growth_bytes(rl) must match exact retained growth when unsettled strips formal names"
+    );
+    // Unsettled dispatch target (partial/open) must strip formal parameter names
+    // in both merge orders while keeping positional bindings intact.
+    for unsettled_merged in [&lr, &rl] {
+        assert_eq!(unsettled_merged.1, CallBindingStatus::Complete);
+        assert!(unsettled_merged.has_unsettled_target_evidence());
+        assert_eq!(unsettled_merged.0.arguments[1].formal_index, Some(0));
+        assert!(
+            unsettled_merged
+                .0
+                .arguments
+                .iter()
+                .all(|argument| argument.formal_name.is_none()),
+            "merged unsettled dispatch target must strip formal names: {:#?}",
+            unsettled_merged.0.arguments
+        );
+    }
+    assert_eq!(lr.0.callee_range, rl.0.callee_range);
+    assert_eq!(lr.0.receiver, rl.0.receiver);
+    assert_eq!(lr.0.arguments, rl.0.arguments);
+    assert_eq!(lr.0.proof, rl.0.proof);
+    assert_eq!(lr.1, rl.1);
+    assert_eq!(lr.2, rl.2);
+    assert_eq!(lr.3, rl.3);
+    assert_eq!(lr.4, rl.4);
+    assert_eq!(lr.5, rl.5);
+    assert_eq!(lr.6, rl.6);
+    assert_eq!(lr.7, rl.7);
+}
+
+#[test]
+#[hardwon(
+    "#15124: call-sites-from and call-sites-to must deduplicate in union, match in intersect, and cancel in except for call_site and call-input rows"
+)]
+fn call_sites_from_and_to_union_intersect_and_except_match_same_call_and_inputs() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"call-site-identity\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            concat!(
+                "pub mod caller;\n",
+                "pub fn callee_direct(value: u64) -> u64 { value + 1 }\n",
+                "pub fn callee_closure(value: u64) -> u64 { value + 2 }\n",
+                "pub struct Worker;\n",
+                "impl Worker {\n",
+                "    pub fn handle(&self, item: u64) -> u64 { item }\n",
+                "}\n",
+            ),
+        )
+        .file(
+            "src/caller.rs",
+            concat!(
+                "pub fn call_direct(value: u64) -> u64 {\n",
+                "    crate::callee_direct(value)\n",
+                "}\n",
+                "pub fn call_ufcs(worker: &crate::Worker, item: u64) -> u64 {\n",
+                "    crate::Worker::handle(worker, item)\n",
+                "}\n",
+                "pub fn call_in_closure(value: u64) -> u64 {\n",
+                "    let run = || crate::callee_closure(value);\n",
+                "    run()\n",
+                "}\n",
+            ),
+        )
+        .build();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let files = plan_seed_files(
+        &CodeQuery::from_sexp(r#"(union (call-sites-from (enclosing-decl (function :name "call_direct"))) (call-sites-to (enclosing-decl (function :name "callee_direct"))))"#)
+            .unwrap()
+            .plan,
+        &workspace.analyzer().analyzed_files(),
+    );
+    let whole_workspace = |query: &CodeQuery| {
+        execute_code_query_detailed_eager_index_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            query,
+            CodeQueryExecutionLimits::default(),
+            None,
+        )
+    };
+    let merged_workspace = |query: &CodeQuery| {
+        let seed_files = plan_seed_files(&query.plan, &workspace.analyzer().analyzed_files());
+        let units = seed_files
+            .iter()
+            .map(|file| {
+                execute_code_query_unit(
+                    workspace.analyzer(),
+                    &brokk_bifrost_flow::FlowWorkspaceState::default(),
+                    Some(&workspace),
+                    query,
+                    CodeQueryExecutionLimits::default(),
+                    None,
+                    CodeQueryExecutionScope::for_seed_files(
+                        std::slice::from_ref(file),
+                        &seed_files,
+                    ),
+                )
+            })
+            .collect::<Vec<_>>();
+        merge_unit_rows(query, units)
+    };
+    let _ = files;
+
+    let cases = [
+        (
+            "direct",
+            r#"(call-sites-from (enclosing-decl (function :name "call_direct")))"#,
+            r#"(call-sites-to (enclosing-decl (function :name "callee_direct")))"#,
+            1usize,
+            1usize,
+            1usize,
+            "(call-input :parameter-index 0",
+        ),
+        (
+            "ufcs",
+            r#"(call-sites-from (enclosing-decl (function :name "call_ufcs")))"#,
+            r#"(call-sites-to (enclosing-decl (method :name "handle")))"#,
+            1usize,
+            1usize,
+            1usize,
+            "(call-input :parameter-index 0",
+        ),
+        (
+            "closure",
+            r#"(call-sites-from (enclosing-decl (function :name "call_in_closure")))"#,
+            r#"(call-sites-to (enclosing-decl (function :name "callee_closure")))"#,
+            1usize,
+            2usize, // deduplicated callee_closure(value) + run()
+            1usize, // run() has no index-0 input
+            "(call-input :parameter-index 0",
+        ),
+    ];
+
+    for (
+        label,
+        from_expr,
+        to_expr,
+        expected_intersect,
+        expected_union,
+        expected_input_union,
+        input_prefix,
+    ) in cases
+    {
+        let from_only = whole_workspace(&CodeQuery::from_sexp(from_expr).unwrap());
+        let to_only = whole_workspace(&CodeQuery::from_sexp(to_expr).unwrap());
+        assert!(
+            !from_only.result.results.is_empty(),
+            "{label}: call-sites-from must find the call: {:#?}",
+            from_only.result
+        );
+        assert!(
+            !to_only.result.results.is_empty(),
+            "{label}: call-sites-to must find the call: {:#?}",
+            to_only.result
+        );
+        // 1. call_site rows: union deduplicates (and matches whole vs sliced!),
+        //    intersect retains the shared call, except subtracts it cleanly.
+        let union_ft = CodeQuery::from_sexp(&format!("(union {from_expr} {to_expr})")).unwrap();
+        let union_tf = CodeQuery::from_sexp(&format!("(union {to_expr} {from_expr})")).unwrap();
+        let whole_ft = whole_workspace(&union_ft);
+        let whole_tf = whole_workspace(&union_tf);
+        assert_eq!(
+            whole_ft.result.results.len(),
+            expected_union,
+            "{label}: union(from, to) must deduplicate shared call: {:#?}",
+            whole_ft.result.results
+        );
+        assert_eq!(
+            whole_tf.result.results.len(),
+            expected_union,
+            "{label}: union(to, from) must deduplicate shared call: {:#?}",
+            whole_tf.result.results
+        );
+        // Whole vs sliced parity on multi-file BySeedUnion.
+        let merged_ft = merged_workspace(&union_ft);
+        let merged_tf = merged_workspace(&union_tf);
+        assert_eq!(
+            merged_ft.items,
+            projected(&whole_ft.result.results),
+            "{label}: sliced union(from, to) must equal whole execution"
+        );
+        assert_eq!(
+            merged_ft.detailed_evidence(project.root()),
+            whole_ft.evidence,
+            "{label}: sliced union(from, to) evidence must equal whole execution"
+        );
+        assert_eq!(
+            merged_tf.items,
+            projected(&whole_tf.result.results),
+            "{label}: sliced union(to, from) must equal whole execution"
+        );
+        assert_eq!(
+            merged_tf.detailed_evidence(project.root()),
+            whole_tf.evidence,
+            "{label}: sliced union(to, from) evidence must equal whole execution"
+        );
+
+        // Projected (including renamed) call-site fields over multi-file BySeedUnion
+        // must also merge producer evidence identically between sliced and whole runs
+        // in both branch orders (e.g. target_id from call-sites-from + receiver_kind
+        // from call-sites-to).
+        let proj_ft = CodeQuery::from_sexp(&format!(
+            "(project :columns ((target_id tid) (receiver_kind rk) argument_identity caller_parameter_identity proof) (union {from_expr} {to_expr}))"
+        ))
+        .unwrap();
+        let proj_tf = CodeQuery::from_sexp(&format!(
+            "(project :columns ((target_id tid) (receiver_kind rk) argument_identity caller_parameter_identity proof) (union {to_expr} {from_expr}))"
+        ))
+        .unwrap();
+        assert_eq!(
+            crate::query::PlanPartitioning::classify(&proj_ft.plan),
+            crate::query::PlanPartitioning::BySeedUnion,
+            "{label}: uniform top-level projection over call-site union must remain sliceable"
+        );
+        assert_eq!(
+            crate::query::PlanPartitioning::classify(&proj_tf.plan),
+            crate::query::PlanPartitioning::BySeedUnion,
+            "{label}: uniform top-level projection over reversed call-site union must remain sliceable"
+        );
+        let whole_proj_ft = whole_workspace(&proj_ft);
+        let whole_proj_tf = whole_workspace(&proj_tf);
+        let merged_proj_ft = merged_workspace(&proj_ft);
+        let merged_proj_tf = merged_workspace(&proj_tf);
+        assert_eq!(
+            merged_proj_ft.items,
+            projected(&whole_proj_ft.result.results),
+            "{label}: sliced projected union(from, to) must equal whole execution"
+        );
+        assert_eq!(
+            merged_proj_tf.items,
+            projected(&whole_proj_tf.result.results),
+            "{label}: sliced projected union(to, from) must equal whole execution"
+        );
+        if expected_union == 1 {
+            assert_eq!(
+                merged_proj_ft.items[0].fields, merged_proj_tf.items[0].fields,
+                "{label}: projected sliced union fields must be identical in both branch orders"
+            );
+            assert!(
+                merged_proj_tf.items[0]
+                    .fields
+                    .iter()
+                    .any(|f| f.name.as_ref() == "tid"),
+                "{label}: projected union(to, from) must retain target_id from call-sites-from: {:#?}",
+                merged_proj_tf.items[0].fields
+            );
+            assert!(
+                merged_proj_ft.items[0].fields.iter().any(|f| {
+                    f.name.as_ref() == "rk"
+                        && matches!(
+                            &f.value,
+                            UnitRowScalar::ConstrainedEnum(kind) if kind.as_ref() != "unknown"
+                        )
+                }),
+                "{label}: projected union(from, to) must retain non-unknown receiver_kind from call-sites-to: {:#?}",
+                merged_proj_ft.items[0].fields
+            );
+
+            // When union branches project different call-site fields under the
+            // same alias (e.g. target_id as `id` on call-sites-to vs site_id as
+            // `id` on call-sites-from), per-seed units lack the unprojected
+            // source field needed for whole-execution parity. Partitioning must
+            // widen to Whole, and direct merge_unit_rows must fail closed.
+            let aliased_mismatch = CodeQuery::from_sexp(&format!(
+                "(union (project :columns ((target_id id)) {to_expr}) (project :columns ((site_id id)) {from_expr}))"
+            ))
+            .unwrap();
+            assert_eq!(
+                crate::query::PlanPartitioning::classify(&aliased_mismatch.plan),
+                crate::query::PlanPartitioning::Whole(
+                    crate::query::PlanWidenDetail::UnionNonProjectSuffix
+                ),
+                "{label}: call-site union with mismatched branch projections must widen to Whole"
+            );
+            let whole_mismatch = whole_workspace(&aliased_mismatch);
+            let whole_mismatch_items = projected(&whole_mismatch.result.results);
+            assert_eq!(whole_mismatch_items.len(), 1);
+            assert!(
+                whole_mismatch_items[0]
+                    .fields
+                    .iter()
+                    .any(|f| f.name.as_ref() == "id"),
+                "{label}: whole execution must populate branch-0 target_id alias from merged call-sites-from evidence: {:#?}",
+                whole_mismatch_items[0].fields
+            );
+            let direct_merged = merged_workspace(&aliased_mismatch);
+            assert!(
+                direct_merged.truncated,
+                "{label}: direct merge_unit_rows on mismatched call-site projections must fail closed"
+            );
+            assert_ne!(
+                direct_merged.completion(),
+                CodeQueryCompletion::Complete,
+                "{label}: direct merge_unit_rows on mismatched call-site projections must not report Complete"
+            );
+        }
+
+        let inter_ft = CodeQuery::from_sexp(&format!("(intersect {from_expr} {to_expr})")).unwrap();
+        let inter_tf = CodeQuery::from_sexp(&format!("(intersect {to_expr} {from_expr})")).unwrap();
+        let whole_inter_ft = whole_workspace(&inter_ft);
+        let whole_inter_tf = whole_workspace(&inter_tf);
+        assert_eq!(
+            whole_inter_ft.result.results.len(),
+            expected_intersect,
+            "{label}: intersect(from, to) must keep shared call: {:#?}",
+            whole_inter_ft.result.results
+        );
+        assert_eq!(
+            whole_inter_tf.result.results.len(),
+            expected_intersect,
+            "{label}: intersect(to, from) must keep shared call: {:#?}",
+            whole_inter_tf.result.results
+        );
+        assert_eq!(
+            serde_json::to_value(&whole_inter_ft.result.results[0].value).unwrap(),
+            serde_json::to_value(&whole_inter_tf.result.results[0].value).unwrap(),
+            "{label}: intersect(from, to) and intersect(to, from) must merge commutatively"
+        );
+
+        let except_ft = CodeQuery::from_sexp(&format!("(except {from_expr} {to_expr})")).unwrap();
+        let except_tf = CodeQuery::from_sexp(&format!("(except {to_expr} {from_expr})")).unwrap();
+        let whole_except_ft = whole_workspace(&except_ft);
+        let whole_except_tf = whole_workspace(&except_tf);
+        assert_eq!(
+            whole_except_tf.result.results.len(),
+            0,
+            "{label}: except(to, from) must subtract the shared call: {:#?}",
+            whole_except_tf.result.results
+        );
+        // call_in_closure also calls `run()` (not `callee_closure`), so only direct & ufcs become 0;
+        // for closure, `crate::callee_closure(value)` is subtracted while `run()` remains.
+        for item in &whole_except_ft.result.results {
+            if let CodeQueryResultValue::CallSite { value } = &item.value {
+                let callee_name = value
+                    .callee
+                    .as_ref()
+                    .map(|c| c.fq_name.as_str())
+                    .unwrap_or("");
+                assert!(
+                    !callee_name.ends_with("callee_direct")
+                        && !callee_name.ends_with("callee_closure")
+                        && !callee_name.ends_with("handle"),
+                    "{label}: except(from, to) must subtract the shared call: {value:#?}"
+                );
+            }
+        }
+
+        // 2. call-input expression rows: both call-input-over-set and set-over-call-input.
+        let from_in = format!("{input_prefix} {from_expr})");
+        let to_in = format!("{input_prefix} {to_expr})");
+
+        let union_in_ft = CodeQuery::from_sexp(&format!("(union {from_in} {to_in})")).unwrap();
+        let union_in_tf = CodeQuery::from_sexp(&format!("(union {to_in} {from_in})")).unwrap();
+        assert_eq!(
+            whole_workspace(&union_in_ft).result.results.len(),
+            expected_input_union,
+            "{label}: union(call-input(from), call-input(to)) must deduplicate"
+        );
+        assert_eq!(
+            whole_workspace(&union_in_tf).result.results.len(),
+            expected_input_union,
+            "{label}: union(call-input(to), call-input(from)) must deduplicate"
+        );
+
+        let inter_in_ft = CodeQuery::from_sexp(&format!("(intersect {from_in} {to_in})")).unwrap();
+        let inter_in_tf = CodeQuery::from_sexp(&format!("(intersect {to_in} {from_in})")).unwrap();
+        assert_eq!(
+            whole_workspace(&inter_in_ft).result.results.len(),
+            expected_intersect,
+            "{label}: intersect(call-input(from), call-input(to)) must keep shared input"
+        );
+        assert_eq!(
+            whole_workspace(&inter_in_tf).result.results.len(),
+            expected_intersect,
+            "{label}: intersect(call-input(to), call-input(from)) must keep shared input"
+        );
+
+        let except_in_ft = CodeQuery::from_sexp(&format!("(except {from_in} {to_in})")).unwrap();
+        let except_in_tf = CodeQuery::from_sexp(&format!("(except {to_in} {from_in})")).unwrap();
+        assert_eq!(
+            whole_workspace(&except_in_ft).result.results.len(),
+            0,
+            "{label}: except(call-input(from), call-input(to)) must subtract shared input"
+        );
+        assert_eq!(
+            whole_workspace(&except_in_tf).result.results.len(),
+            0,
+            "{label}: except(call-input(to), call-input(from)) must subtract shared input"
+        );
+
+        // Downstream call-input after union / intersect in both operand orders.
+        let after_inter_ft = CodeQuery::from_sexp(&format!(
+            "{input_prefix} (intersect {from_expr} {to_expr}))"
+        ))
+        .unwrap();
+        let after_inter_tf = CodeQuery::from_sexp(&format!(
+            "{input_prefix} (intersect {to_expr} {from_expr}))"
+        ))
+        .unwrap();
+        assert_eq!(
+            whole_workspace(&after_inter_ft).result.results.len(),
+            expected_intersect,
+            "{label}: call-input(intersect(from, to)) must bind cleanly"
+        );
+        assert_eq!(
+            whole_workspace(&after_inter_tf).result.results.len(),
+            expected_intersect,
+            "{label}: call-input(intersect(to, from)) must bind cleanly"
+        );
+    }
+
+    // UFCS receiver input (`:receiver true`) across both directions.
+    let ufcs_from_recv = r#"(call-input :receiver true (call-sites-from (enclosing-decl (function :name "call_ufcs"))))"#;
+    let ufcs_to_recv =
+        r#"(call-input :receiver true (call-sites-to (enclosing-decl (method :name "handle"))))"#;
+    let ufcs_union_recv =
+        CodeQuery::from_sexp(&format!("(union {ufcs_from_recv} {ufcs_to_recv})")).unwrap();
+    let ufcs_inter_recv =
+        CodeQuery::from_sexp(&format!("(intersect {ufcs_from_recv} {ufcs_to_recv})")).unwrap();
+    let ufcs_except_recv =
+        CodeQuery::from_sexp(&format!("(except {ufcs_from_recv} {ufcs_to_recv})")).unwrap();
+    assert_eq!(
+        whole_workspace(&ufcs_union_recv).result.results.len(),
+        1,
+        "ufcs receiver union must deduplicate"
+    );
+    assert_eq!(
+        whole_workspace(&ufcs_inter_recv).result.results.len(),
+        1,
+        "ufcs receiver intersect must keep shared receiver"
+    );
+    assert_eq!(
+        whole_workspace(&ufcs_except_recv).result.results.len(),
+        0,
+        "ufcs receiver except must subtract shared receiver"
+    );
 }
 
 #[test]
@@ -3084,12 +3963,18 @@ fn reference_site_intersection_merges_both_declaration_kinds() {
             (coarse.clone(), exact.clone()),
             (exact.clone(), coarse.clone()),
         ] {
-            let mut value = PipelineValue::ReferenceSite(left);
-            let other = PipelineValue::ReferenceSite(right);
+            let mut value = PipelineValue::ReferenceSite(Box::new(left));
+            let other = PipelineValue::ReferenceSite(Box::new(right));
             let key = value.key();
             assert_eq!(key, other.key());
             assert_eq!(unit_row_key(&key), unit_row_key(&other.key()));
-            value.merge_intersect_evidence(other);
+            value
+                .merge_intersect_evidence(
+                    other,
+                    &mut MemoryReservation::empty(),
+                    &mut SeedMemo::default(),
+                )
+                .unwrap();
             assert_eq!(value.key(), key);
             let PipelineValue::ReferenceSite(site) = value else {
                 unreachable!()
@@ -3138,13 +4023,19 @@ fn reference_site_unit_key_is_independent_of_kind_evidence() {
         (coarse.clone(), exact.clone()),
         (exact.clone(), coarse.clone()),
     ] {
-        let mut value = PipelineValue::ReferenceSite(left);
+        let mut value = PipelineValue::ReferenceSite(Box::new(left));
         assert_eq!(rendered(&value), expected);
-        value.merge_intersect_evidence(PipelineValue::ReferenceSite(right));
+        value
+            .merge_intersect_evidence(
+                PipelineValue::ReferenceSite(Box::new(right)),
+                &mut MemoryReservation::empty(),
+                &mut SeedMemo::default(),
+            )
+            .unwrap();
         assert_eq!(rendered(&value), expected);
     }
 
-    let key = unit_row_key(&PipelineValue::ReferenceSite(coarse.clone()).key());
+    let key = unit_row_key(&PipelineValue::ReferenceSite(Box::new(coarse.clone())).key());
     let mut absent = coarse.clone();
     absent.enclosing = None;
     let mut changed_target = coarse.clone();
@@ -3154,7 +4045,7 @@ fn reference_site_unit_key_is_independent_of_kind_evidence() {
     for distinct in [absent, changed_target, changed_site] {
         assert_ne!(
             key,
-            unit_row_key(&PipelineValue::ReferenceSite(distinct).key())
+            unit_row_key(&PipelineValue::ReferenceSite(Box::new(distinct)).key())
         );
     }
 }
@@ -3556,6 +4447,159 @@ fn projected_set_collisions_keep_the_first_rows_native_field_mapping() {
 }
 
 #[test]
+#[hardwon(
+    "#15052: call-shape-derived rows of byte-identical files shared a content-only key, \
+     so one file's rows were dropped while the result stayed Complete"
+)]
+fn byte_identical_files_keep_their_own_call_family_rows() {
+    let source = "import math\n\n\ndef hyp(a, b):\n    total = len([a, b], 'x')\n    \
+                  return math.sqrt(a ** 2 + b ** 2) + total\n";
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("a.py", source)
+        .file("b.py", source)
+        .file(
+            "c.py",
+            "import math\n\n\ndef other(a, b):\n    total = len([a, b], 'x')\n    \
+             return math.sqrt(a ** 2 + b ** 2) + total\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let files = seed_files_of(&workspace);
+    for sexp in [
+        "(call-shape (language python (call :arity 1)))",
+        "(exact-external-callee (call-shape (language python (call :arity 1))))",
+        "(call-argument-groups (call-shape (language python (call :arity 1))))",
+        "(call-arguments (call-argument-groups (call-shape (language python (call :arity 1)))))",
+        "(call-bindings (call-shape (language python (call))))",
+        "(literal-occurrences (language python (literal)))",
+    ] {
+        let query = CodeQuery::from_sexp(&format!("(result-detail full {sexp})")).expect(sexp);
+        // Same executor as `units` (no workspace oracles), so dispatch answers match.
+        let whole = whole_execution(&workspace, &query);
+        let mut per_file = std::collections::BTreeMap::<String, usize>::new();
+        for evidence in &whole.evidence {
+            *per_file.entry(rel_path_string(&evidence.file)).or_default() += 1;
+        }
+        // Every file holds the same calls, so each must report the same count.
+        assert_eq!(
+            per_file.keys().cloned().collect::<Vec<_>>(),
+            ["a.py", "b.py", "c.py"],
+            "{sexp}: {per_file:?}"
+        );
+        assert!(
+            per_file.values().all(|count| *count == per_file["c.py"]),
+            "{sexp}: {per_file:?}"
+        );
+        assert_merged_units_match_whole(&project, &workspace, &query, &files, &whole);
+    }
+}
+
+#[test]
+#[hardwon(
+    "#15246: call-shape union suffix slicing preserves byte-identical files in either branch order"
+)]
+fn byte_identical_call_shape_union_suffix_slices_in_both_branch_orders() {
+    let source = "import math\ndef hyp(a, b):\n    return math.sqrt(a ** 2 + b ** 2)\n";
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("a.py", source)
+        .file("b.py", source)
+        .file("c.py", "def other(x):\n    return x + 1\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let files = seed_files_of(&workspace);
+    for sexp in [
+        "(filter :where ((resolved_external_callee eq \"math.sqrt\")) (union (exact-external-callee (call-shape (language python (call :arity 1)))) (exact-external-callee (call-shape (language python (call :arity 2))))))",
+        "(filter :where ((resolved_external_callee eq \"math.sqrt\")) (union (exact-external-callee (call-shape (language python (call :arity 2)))) (exact-external-callee (call-shape (language python (call :arity 1))))))",
+        "(call-effects (call-shape (union (language python (call :arity 1)) (language python (call :arity 2)))))",
+        "(call-effects (call-shape (union (language python (call :arity 2)) (language python (call :arity 1)))))",
+    ] {
+        let query = CodeQuery::from_sexp(&format!("(result-detail full {sexp})")).expect(sexp);
+        let whole = whole_execution(&workspace, &query);
+        assert_merged_units_match_whole(&project, &workspace, &query, &files, &whole);
+        if !sexp.starts_with("(call-effects") {
+            let paths: std::collections::BTreeSet<_> = whole
+                .evidence
+                .iter()
+                .map(|evidence| rel_path_string(&evidence.file))
+                .collect();
+            assert_eq!(paths, ["a.py".to_owned(), "b.py".to_owned()].into());
+        }
+    }
+}
+
+#[test]
+#[hardwon(
+    "#15246: call-shape and call-effect unit keys distinguish non-project files from equal-content project files"
+)]
+fn call_family_unit_keys_include_non_project_file_identity() {
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("same.py", "print('same')\n")
+        .file("vendor/same.py", "print('same')\n")
+        .build();
+    let other_root = tempfile::tempdir().unwrap();
+    std::fs::write(other_root.path().join("same.py"), "print('same')\n").unwrap();
+    let same_path = ProjectFile::new(project.root(), "same.py");
+    let other_path = ProjectFile::new(project.root(), "vendor/same.py");
+    let other_checkout = ProjectFile::new(other_root.path(), "same.py");
+    let constructors: [fn(ProjectFile, String) -> PipelineKey; 6] = [
+        PipelineKey::CallShape,
+        PipelineKey::CallEffect,
+        PipelineKey::CallArgumentGroup,
+        PipelineKey::CallArgument,
+        PipelineKey::CallBinding,
+        PipelineKey::LiteralOccurrence,
+    ];
+    for make_key in constructors {
+        let same = make_key(same_path.clone(), "same-content".into());
+        let different_rel_path = make_key(other_path.clone(), "same-content".into());
+        let external = make_key(other_checkout.clone(), "same-content".into());
+
+        assert_ne!(
+            same, different_rel_path,
+            "PipelineKey includes relative path"
+        );
+        assert_ne!(
+            same, external,
+            "PipelineKey includes ProjectFile root in memory"
+        );
+        assert_ne!(unit_row_key(&same), unit_row_key(&different_rel_path));
+        assert_eq!(
+            unit_row_key(&same),
+            unit_row_key(&external),
+            "unit row identity stays checkout-relocatable"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#15052: two unit rows under one key with different field evidence panicked the merge")]
+fn conflicting_duplicate_unit_rows_merge_as_truncated_not_a_panic() {
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("a.py", "print(\"a\")\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let files = seed_files_of(&workspace);
+    let query = CodeQuery::from_sexp("(result-detail full (language python (call)))").unwrap();
+    let mut first = units(&workspace, &query, &files).remove(0);
+    assert_eq!(first.rows.len(), 1, "{:?}", first.rows);
+    assert_eq!(first.completion, CodeQueryCompletion::Complete);
+    let mut second = first.clone();
+    second.rows[0].item.unknown_fields.push(
+        crate::structural::search::units::UnitRowUnknownField {
+            name: "callee".into(),
+            reason: crate::structural::search::CodeQueryRowFieldUnknownReason::CallConversion(
+                crate::analyzer::usages::call_conversion::ConversionUnknown::UnresolvedSignature,
+            ),
+        },
+    );
+    first.rows[0].item.unknown_fields.clear();
+    let merged = merge_unit_rows(&query, vec![first, second]);
+    assert_eq!(merged.items.len(), 1);
+    assert!(merged.truncated);
+    assert_ne!(merged.completion(), CodeQueryCompletion::Complete);
+}
+
+#[test]
 #[hardwon("#5310: a union filter must read the first merged native field mapping in each file")]
 fn seed_local_union_filters_match_whole_after_first_writer_merge() {
     let project = InlineTestProject::with_language(Language::Python)
@@ -3580,6 +4624,203 @@ fn seed_local_union_filters_match_whole_after_first_writer_merge() {
         let whole = whole_execution(&workspace, &query);
         assert_eq!(whole.result.results.len(), expected_rows);
         assert_merged_units_match_whole(&project, &workspace, &query, &files, &whole);
+    }
+}
+
+/// Selectors of shipped rules whose union is followed by a row-local suffix
+/// with a file-keyed output, each also with its branches reversed so a
+/// unit's merge order is checked against the whole run's in both orders.
+fn file_keyed_post_merge_union_queries() -> Vec<(&'static str, CodeQuery)> {
+    let docstring = |branches: &str| {
+        format!(
+            "(result-detail full (filter :where ((relation eq documentation) (outcome eq issue) \
+             (completeness eq complete) (scope_is_public eq true)) \
+             (python-documentation (enclosing-decl (union {branches})))))"
+        )
+    };
+    let cyclic = |branches: &str| {
+        format!(
+            "(result-detail full (filter :where ((relation eq unsafe_cyclic_import) (outcome eq issue) \
+             (proof eq proven) (completeness eq complete)) \
+             (python-unsafe-cyclic-import (union {branches}))))"
+        )
+    };
+    let declarations =
+        |branches: &str| format!("(result-detail full (enclosing-decl (union {branches})))");
+    let docstring_branches = "(language python (module)) (language python (class)) \
+                              (language python (function)) (language python (method))";
+    let docstring_reversed = "(language python (method)) (language python (function)) \
+                              (language python (class)) (language python (module))";
+    // Overlapping branches: a call's enclosing declaration is also matched
+    // as a function, so the merge sees duplicates from both branches.
+    let overlapping = "(language python (call)) (language python (function))";
+    let overlapping_reversed = "(language python (function)) (language python (call))";
+    [
+        ("missing-docstring", docstring(docstring_branches)),
+        ("missing-docstring reversed", docstring(docstring_reversed)),
+        (
+            "unsafe-cyclic-import",
+            cyclic("(language python (field_access)) (language python (import))"),
+        ),
+        (
+            "unsafe-cyclic-import reversed",
+            cyclic("(language python (import)) (language python (field_access))"),
+        ),
+        ("overlapping declarations", declarations(overlapping)),
+        (
+            "overlapping declarations reversed",
+            declarations(overlapping_reversed),
+        ),
+    ]
+    .into_iter()
+    .map(|(label, sexp)| (label, CodeQuery::from_sexp(&sexp).expect(label)))
+    .collect()
+}
+
+fn file_keyed_post_merge_union_project() -> BuiltInlineTestProject {
+    InlineTestProject::with_language(Language::Python)
+        .file(
+            "a.py",
+            "import b\n\nVALUE = b.OTHER\n\n\ndef documented():\n    \"\"\"Doc.\"\"\"\n    return helper()\n\n\n\
+             def helper():\n    total = later\n    later = 1\n    return total\n\n\n\
+             class Holder:\n    def method(self):\n        return helper()\n",
+        )
+        .file(
+            "b.py",
+            "import a\n\nOTHER = 1\nUSE = a.VALUE\n\n\ndef bare():\n    return len([])\n",
+        )
+        .build()
+}
+
+#[test]
+#[hardwon(
+    "#15033: a union whose suffix outputs file-keyed declarations or Python rule facts \
+     was evaluated as one workspace unit on every check"
+)]
+fn file_keyed_post_merge_unions_slice_and_merge_like_the_whole_run() {
+    let project = file_keyed_post_merge_union_project();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    for (label, query) in file_keyed_post_merge_union_queries() {
+        assert_eq!(
+            crate::query::PlanPartitioning::classify(&query.plan),
+            crate::query::PlanPartitioning::BySeedUnion,
+            "{label}"
+        );
+        assert!(
+            crate::query::PlanPartitioning::union_has_post_merge_suffix(&query.plan),
+            "{label}"
+        );
+        let files = plan_seed_files(&query.plan, &workspace.analyzer().analyzed_files());
+        let whole = whole_execution(&workspace, &query);
+        assert_eq!(
+            whole.result.completion(),
+            CodeQueryCompletion::Complete,
+            "{label}"
+        );
+        if label.starts_with("overlapping declarations") {
+            assert!(
+                whole.result.results.len() >= 3,
+                "{label}: {:?}",
+                whole.result.results
+            );
+        }
+        // Rows and detailed evidence, whose provenance traces record each
+        // duplicate's branch in merge order: a unit that merged its file's
+        // branches in another order than the whole run would differ here.
+        assert_merged_units_match_whole(&project, &workspace, &query, &files, &whole);
+    }
+}
+
+#[test]
+#[hardwon(
+    "#15033: a widened whole-workspace unit call of a post-merge union dropped the result cap"
+)]
+fn a_whole_workspace_post_merge_union_unit_keeps_the_result_cap() {
+    let project = file_keyed_post_merge_union_project();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    for (label, query) in file_keyed_post_merge_union_queries() {
+        let uncapped = whole_execution(&workspace, &query);
+        let rows = uncapped.result.results.len();
+        if rows < 2 {
+            continue;
+        }
+        let capped = CodeQuery {
+            limit: rows - 1,
+            ..query.clone()
+        };
+        let whole = whole_execution(&workspace, &capped);
+        let unit = execute_code_query_unit(
+            workspace.analyzer(),
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            None,
+            &capped,
+            CodeQueryExecutionLimits::default(),
+            None,
+            CodeQueryExecutionScope::whole_workspace(),
+        );
+        assert_eq!(unit.rows.len(), whole.result.results.len(), "{label}");
+        assert_eq!(unit.completion, whole.result.completion(), "{label}");
+        assert_ne!(unit.completion, CodeQueryCompletion::Complete, "{label}");
+    }
+}
+
+#[test]
+#[hardwon(
+    "#15033: units over a post-merge union suffix must never report a complete answer \
+     smaller than the whole run's at a cap boundary"
+)]
+fn file_keyed_post_merge_unions_never_shrink_a_complete_answer_at_a_cap() {
+    let project = file_keyed_post_merge_union_project();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    for (label, query) in file_keyed_post_merge_union_queries() {
+        let files = plan_seed_files(&query.plan, &workspace.analyzer().analyzed_files());
+        let whole = whole_execution(&workspace, &query);
+        assert_eq!(
+            whole.result.completion(),
+            CodeQueryCompletion::Complete,
+            "{label}"
+        );
+        let expected = projected(&whole.result.results);
+        let uncapped = merged(&workspace, &query, &files);
+        let pipeline_rows = usize::try_from(uncapped.work.pipeline_rows).unwrap();
+        let rows = expected.len();
+        for cap in 0..=pipeline_rows.saturating_add(2) {
+            for result_limit in [rows.saturating_sub(1), rows, rows + 1] {
+                let limits = CodeQueryExecutionLimits {
+                    max_pipeline_rows: cap,
+                    ..CodeQueryExecutionLimits::default()
+                };
+                let units: Vec<_> = files
+                    .iter()
+                    .map(|file| {
+                        execute_code_query_unit(
+                            workspace.analyzer(),
+                            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+                            None,
+                            &query,
+                            limits,
+                            None,
+                            CodeQueryExecutionScope::for_seed_files(
+                                std::slice::from_ref(file),
+                                &files,
+                            ),
+                        )
+                    })
+                    .collect();
+                let capped = merge_unit_rows(&query, units);
+                // Either the merged-limit proof sends the policy to the whole
+                // run, or the merged rows are reported incomplete, or they are
+                // the whole run's complete answer. Never a smaller complete one.
+                if capped.reached_limit(&limits, result_limit).is_none()
+                    && capped.completion() == CodeQueryCompletion::Complete
+                {
+                    assert_eq!(
+                        capped.items, expected,
+                        "{label}: pipeline-row cap {cap}, result limit {result_limit}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -3771,34 +5012,6 @@ fn rust_callees_depth_is_a_complete_query_bound() {
 }
 
 #[test]
-fn rust_call_sites_from_excludes_unreached_nested_callable() {
-    let project = InlineTestProject::with_language(Language::Rust)
-        .file(
-            "src/lib.rs",
-            "fn root() { let deferred = || std::fs::read(\"later\"); let _ = std::fs::read(\"now\"); }\n",
-        )
-        .build();
-    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
-    let query = CodeQuery::from_sexp(
-        r#"(call-sites-from (enclosing-decl (language rust (function (name "root")))))"#,
-    )
-    .expect("source call sites query");
-    let result = crate::structural::search::execute_code_query_detailed_eager_index_workspace(
-        &workspace,
-        &brokk_bifrost_flow::FlowWorkspaceState::default(),
-        &query,
-        CodeQueryExecutionLimits::default(),
-        None,
-    );
-    assert_eq!(
-        result.result.results.len(),
-        1,
-        "{}",
-        result.result.render_text()
-    );
-}
-
-#[test]
 fn rust_call_sites_from_preserves_internal_external_and_unresolved_sites() {
     let project = InlineTestProject::with_language(Language::Rust)
         .file(
@@ -3869,6 +5082,111 @@ fn rust_call_sites_from_marks_opaque_macro_body_incomplete() {
         "{}",
         result.result.render_text()
     );
+}
+
+#[test]
+#[hardwon(
+    "#15442: call-sites-from must not resolve unused static-proof call targets for Rust macro invocations"
+)]
+fn rust_call_sites_from_skips_macro_static_proof() {
+    let source = "macro_rules! invoke { () => { local(); } }\nfn root() { invoke!(); local(); }\nfn local() {}\n";
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("src/lib.rs", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let analyzer = workspace.analyzer();
+    let file = project.file("src/lib.rs");
+    let unit = analyzer
+        .get_declarations(&file)
+        .into_iter()
+        .find(|unit| unit.fq_name() == "root")
+        .expect("root declaration");
+    let range = analyzer.ranges_of(&unit)[0];
+    let declaration = DeclarationValue::new(unit, range);
+    let mut cache = CallTraversalCache::default();
+    let mut diagnostics = Vec::new();
+    let (expansions, _) = relations::source_call_site_expansions(
+        analyzer,
+        &declaration,
+        &CallSiteTraversalFilter::default(),
+        &mut cache,
+        &mut CodeQueryExecutionBudget::default(),
+        CodeQueryExecutionLimits::default(),
+        usize::MAX,
+        None,
+        &mut diagnostics,
+        &mut Some(SemanticQueryContext::new(
+            &workspace,
+            None,
+            CodeQuerySemanticLimits::default(),
+        )),
+        relations::SourceCallInventoryMode::Legacy,
+    );
+    let [macro_row, ordinary_row] = expansions.as_slice() else {
+        panic!("expected a macro and an ordinary call");
+    };
+    let PipelineValue::CallSite(macro_site) = &macro_row.value else {
+        panic!("expected a macro call site");
+    };
+    let PipelineValue::CallSite(ordinary_site) = &ordinary_row.value else {
+        panic!("expected an ordinary call site");
+    };
+    let macro_range = macro_site.0.callee_range;
+    assert_eq!(
+        &source[macro_range.start_byte..macro_range.end_byte],
+        "invoke"
+    );
+    let macro_evidence = macro_site.6.as_ref().expect("macro target evidence");
+    assert_eq!(macro_evidence.static_proof, None);
+    assert!(macro_evidence.target_id.is_some());
+    assert_eq!(macro_evidence.target_fq_name, None);
+    assert_eq!(macro_evidence.boundary_kind, None);
+    assert_eq!(macro_evidence.proof, "proven");
+    assert_eq!(macro_evidence.completeness, "partial");
+    assert_eq!(macro_evidence.coverage, "exhaustive");
+    assert_eq!(macro_evidence.reason, None);
+    let ordinary_evidence = ordinary_site.6.as_ref().expect("ordinary target evidence");
+    assert_eq!(
+        ordinary_evidence.static_proof,
+        Some(StaticCallProof::DirectDeclaration)
+    );
+    assert_eq!(ordinary_site.0.callee.fq_name(), "local");
+    assert!(ordinary_evidence.target_id.is_some());
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic.code == CodeQueryDiagnosticCode::CallRelationAnalysisFailed
+            && diagnostic.incompleteness
+                == Incompleteness::Operational(DiagnosticExecutionCause::Provider)
+    }));
+
+    let query = CodeQuery::from_sexp(
+        r#"(call-sites-from (enclosing-decl (language rust (function (name "root")))))"#,
+    )
+    .expect("macro call site query");
+    let result = crate::structural::search::execute_code_query_detailed_eager_index_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+    );
+    assert!(
+        matches!(
+            result.result.completion(),
+            CodeQueryCompletion::Incomplete { codes }
+                if codes.contains(&CodeQueryDiagnosticCode::CallRelationAnalysisFailed)
+        ),
+        "{}",
+        result.result.render_text()
+    );
+    cache
+        .bindings
+        .read(&memo_attribution(analyzer), |bindings| {
+            assert!(bindings.has_call_target_for_test(&file, ordinary_site.0.callee_range));
+            assert!(
+                !bindings.has_call_target_for_test(&file, macro_range),
+                "macro callee entered the static call-target cache: {macro_evidence:?}"
+            );
+        });
 }
 
 #[test]
@@ -4487,7 +5805,7 @@ fn caller_budget_ignores_unrelated_scan_work_increase() {
             &mut Vec::new(),
             &mut None,
         );
-        let fresh = budgeted_execution_work(budget, Some(Vec::new()), Some(0));
+        let fresh = budgeted_execution_work(budget, Some(Vec::new()), Some(0), 0);
         let mut reused_budget = CodeQueryExecutionBudget::default();
         let reused = cached_call_relation(
             analyzer,
@@ -4502,7 +5820,7 @@ fn caller_budget_ignores_unrelated_scan_work_increase() {
             &mut None,
         );
         assert!(!reused.truncated);
-        let replayed = budgeted_execution_work(reused_budget, Some(Vec::new()), Some(0));
+        let replayed = budgeted_execution_work(reused_budget, Some(Vec::new()), Some(0), 0);
         assert_eq!(fresh.admission, replayed.admission);
         assert_eq!(
             remaining_unit_limits(limits, &CodeQueryExecutionWork::default(), &fresh),
@@ -5413,6 +6731,8 @@ fn inherited_suffix_step_diagnostics_rebase_to_the_ancestor_that_owns_the_step()
     assert_eq!(*inherited, 2);
     let local = deep_leaf.steps.len() - inherited;
     let at = |index: Option<usize>, branch: &[usize]| CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
@@ -5457,5 +6777,1440 @@ fn inherited_suffix_step_diagnostics_rebase_to_the_ancestor_that_owns_the_step()
             (Some(0), vec![0]),
             (Some(0), vec![]),
         ]
+    );
+}
+
+#[test]
+#[hardwon("#15324: a file-local set unit must preserve the earlier withheld representative")]
+fn projected_union_over_except_keeps_its_representative_in_whole_and_seed_units() {
+    let project = InlineTestProject::with_language(Language::Python)
+        .file(
+            "case.py",
+            "print(\"a\")\n\ndef other(a, b, c):\n    return a < b < c\n",
+        )
+        .file("clean.py", "print(\"clean\")\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    // Project the Except operands before subtracting so the set tree has only
+    // an outer Project suffix. A filter following the root Union is Whole.
+    let query = CodeQuery::from_sexp(
+        r#"(result-detail full
+             (project :columns ((x final_name))
+               (union
+                 (except
+                   (project :columns ((name x))
+                     (where "case.py" (language python (call))))
+                   (project :columns ((name x))
+                     (identical-operands (language python (comparison)))))
+                 (project :columns ((string_value x)) (language python (call))))))"#,
+    )
+    .expect("file-local projecting set tree");
+    assert_eq!(
+        crate::query::PlanPartitioning::classify(&query.plan),
+        crate::query::PlanPartitioning::BySeedSetUnion
+    );
+    let files = plan_seed_files(&query.plan, &workspace.analyzer().analyzed_files());
+    assert_eq!(files.len(), 2);
+    let whole = whole_execution(&workspace, &query);
+    assert!(matches!(
+        whole.result.completion(),
+        CodeQueryCompletion::Incomplete { .. }
+    ));
+    let merged = assert_merged_units_match_whole(&project, &workspace, &query, &files, &whole);
+    assert_eq!(merged.completion(), whole.result.completion());
+    assert!(difference_scope_requires_whole(
+        &query.plan,
+        &merged.completion()
+    ));
+    assert!(!difference_scope_requires_whole(
+        &query.plan,
+        &CodeQueryCompletion::Complete,
+    ));
+    assert_eq!(whole.result.results.len(), 1, "{whole:#?}");
+    assert_eq!(
+        whole.evidence[0].file.rel_path(),
+        std::path::Path::new("clean.py")
+    );
+}
+
+#[test]
+fn memory_budget_cuts_pipeline_expansion_and_releases_on_drop() {
+    let mut source = String::from("export function hub() {\n");
+    for i in 0..20 {
+        source.push_str(&format!("  leaf{i}();\n"));
+    }
+    source.push_str("}\n");
+    for i in 0..20 {
+        source.push_str(&format!("export function leaf{i}() {{ return {i}; }}\n"));
+    }
+    let project = InlineTestProject::with_language(Language::TypeScript)
+        .file("src/hub.ts", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_json(&json!({
+        "schema_version": 1,
+        "match": { "kind": "call" },
+        "steps": [{ "op": "enclosing_decl" }, { "op": "callees" }],
+        "limit": 500,
+        "result_detail": "full"
+    }))
+    .expect("fanout query");
+
+    let cap = 4096;
+    let budget = brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::new(cap, None);
+    let limits = CodeQueryExecutionLimits {
+        max_pipeline_bytes: cap,
+        ..CodeQueryExecutionLimits::default()
+    };
+    let scope = CodeQueryExecutionScope::whole_workspace()
+        .with_execution_memory_budget(Arc::clone(&budget));
+    let unit = execute_code_query_unit_only_in_scope(
+        workspace.analyzer(),
+        SemanticFlowResources::from_workspace_state(
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        ),
+        Some(&workspace),
+        &query,
+        limits,
+        None,
+        scope,
+    );
+    assert!(unit.truncated, "tight byte budget must truncate expansion");
+    assert!(
+        unit.diagnostics
+            .iter()
+            .any(|d| d.code == CodeQueryDiagnosticCode::PipelineBudgetExhausted),
+        "must emit PipelineBudgetExhausted, got {:?}",
+        unit.diagnostics
+    );
+    assert!(
+        unit.budgeted_work.peak_tracked_bytes > 0 && unit.budgeted_work.peak_tracked_bytes <= cap,
+        "peak_tracked_bytes={} must be in 1..={cap}",
+        unit.budgeted_work.peak_tracked_bytes
+    );
+    drop(unit);
+    assert_eq!(
+        budget.local_live_bytes(),
+        0,
+        "all tracked bytes must be released after UnitExecutionResult drops"
+    );
+}
+
+#[test]
+fn memory_budget_streaming_render_preserves_prefix() {
+    let mut source = String::new();
+    for i in 0..40 {
+        source.push_str(&format!("export function fn_{i}() {{ return {i}; }}\n"));
+    }
+    let project = InlineTestProject::with_language(Language::TypeScript)
+        .file("src/many.ts", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = function_query();
+
+    // First run uncapped to measure a budget that fits seeds + a few rendered rows.
+    let uncapped = execute_code_query_unit_only_in_scope(
+        workspace.analyzer(),
+        SemanticFlowResources::from_workspace_state(
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        ),
+        Some(&workspace),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+        CodeQueryExecutionScope::whole_workspace(),
+    );
+    assert!(!uncapped.truncated);
+    assert_eq!(uncapped.rows.len(), 40);
+
+    let cap = (uncapped.budgeted_work.peak_tracked_bytes / 2).max(2048);
+    let budget = brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::new(cap, None);
+    let limits = CodeQueryExecutionLimits {
+        max_pipeline_bytes: cap,
+        ..CodeQueryExecutionLimits::default()
+    };
+    let scope = CodeQueryExecutionScope::whole_workspace()
+        .with_execution_memory_budget(Arc::clone(&budget));
+    let cut = execute_code_query_unit_only_in_scope(
+        workspace.analyzer(),
+        SemanticFlowResources::from_workspace_state(
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        ),
+        Some(&workspace),
+        &query,
+        limits,
+        None,
+        scope,
+    );
+    assert!(cut.truncated);
+    assert!(cut.rows.len() < 40);
+    assert!(
+        cut.diagnostics
+            .iter()
+            .any(|d| d.code == CodeQueryDiagnosticCode::PipelineBudgetExhausted)
+    );
+    drop(cut);
+    assert_eq!(budget.local_live_bytes(), 0);
+}
+
+#[test]
+fn memory_budget_except_right_exhaustion_clears_difference_rows() {
+    let mut source = String::from("export function keep_me() { return 0; }\n");
+    for i in 0..40 {
+        source.push_str(&format!("export function excl_{i}() {{ return {i}; }}\n"));
+    }
+    let project = InlineTestProject::with_language(Language::TypeScript)
+        .file("src/excl.ts", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_json(&json!({
+        "schema_version": 1,
+        "except": [
+            { "match": { "kind": "function", "name": { "regex": "^keep_" } } },
+            { "match": { "kind": "function", "name": { "regex": "^excl_" } } }
+        ],
+        "limit": 100,
+        "result_detail": "full"
+    }))
+    .expect("except query");
+
+    let cap = 2048;
+    let limits = CodeQueryExecutionLimits {
+        max_pipeline_bytes: cap,
+        ..CodeQueryExecutionLimits::default()
+    };
+    let unit = execute_code_query_unit_only_in_scope(
+        workspace.analyzer(),
+        SemanticFlowResources::from_workspace_state(
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        ),
+        Some(&workspace),
+        &query,
+        limits,
+        None,
+        CodeQueryExecutionScope::whole_workspace(),
+    );
+    assert!(unit.truncated);
+    assert!(
+        unit.rows.is_empty(),
+        "truncated exclusion branch must clear difference rows to prevent false findings"
+    );
+    assert!(
+        unit.diagnostics
+            .iter()
+            .any(|d| d.code == CodeQueryDiagnosticCode::PipelineBudgetExhausted)
+    );
+}
+
+#[test]
+fn execute_code_query_unit_only_matches_semantic_unit_on_uncut_query() {
+    let project = eight_file_project();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = callers_query();
+    let limits = CodeQueryExecutionLimits::default();
+    let semantic = execute_code_query_semantic_unit_in_scope(
+        workspace.analyzer(),
+        SemanticFlowResources::from_workspace_state(
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        ),
+        Some(&workspace),
+        &query,
+        limits,
+        None,
+        CodeQueryExecutionScope::whole_workspace(),
+    );
+    let unit_only = execute_code_query_unit_only_in_scope(
+        workspace.analyzer(),
+        SemanticFlowResources::from_workspace_state(
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        ),
+        Some(&workspace),
+        &query,
+        limits,
+        None,
+        CodeQueryExecutionScope::whole_workspace(),
+    );
+    assert_eq!(unit_only.truncated, semantic.unit.truncated);
+    assert_eq!(unit_only.completion, semantic.unit.completion);
+    assert_eq!(unit_only.rows.len(), semantic.unit.rows.len());
+    let sem_keys: Vec<_> = semantic.unit.rows.iter().map(|r| &r.key).collect();
+    let only_keys: Vec<_> = unit_only.rows.iter().map(|r| &r.key).collect();
+    assert_eq!(only_keys, sem_keys);
+}
+
+fn run_byte_budget_plan(
+    workspace: &WorkspaceAnalyzer,
+    query: &CodeQuery,
+    cap: usize,
+) -> (usize, usize, usize, usize, Vec<CodeQueryDiagnostic>) {
+    let mut state = super::semantic_inventory_limits::retention_query_state(workspace);
+    let budget = ExecutionMemoryBudget::new(cap, None);
+    state.memory_budget = budget.clone();
+    let plan = select_physical_plan(query, UnionExecutionStrategy::Sequential, 1, 0).unwrap();
+    state.step_outputs = vec![0; plan.node_count()];
+    let scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+        state.analyzer,
+        state.analyzer.active_semantic_model_snapshot(),
+    );
+    let mut diagnostics = Vec::new();
+    let result = execute_plan(
+        &plan,
+        scope.token(),
+        plan.root(),
+        &mut state,
+        CodeQueryExecutionLimits {
+            max_pipeline_bytes: cap,
+            ..CodeQueryExecutionLimits::default()
+        },
+        None,
+        &mut diagnostics,
+        &mut None,
+    );
+    let row_count = result.rows.len();
+    let tracked: usize = result.rows.iter().map(|row| row.tracked_bytes).sum();
+    assert_eq!(result.reservation.bytes(), tracked);
+    let cached = state
+        .seed_cache
+        .read(&memo_attribution(state.analyzer), |cache| {
+            cache
+                .values()
+                .map(|cached| cached._reservation.bytes())
+                .sum::<usize>()
+        });
+    assert!(budget.local_live_bytes() >= tracked + cached);
+    if diagnostics.iter().any(is_pipeline_byte_refusal) {
+        assert!(result.is_truncated());
+        assert!(matches!(state.reuse, ReuseVerdict::ExecutionDependent(_)));
+    }
+    drop(result);
+    assert!(budget.local_live_bytes() >= cached);
+    state
+        .seed_cache
+        .read_mut(&memo_attribution(state.analyzer), HashMap::clear);
+    assert_eq!(budget.local_live_bytes(), 0);
+    let peak = budget.local_peak_bytes();
+    assert!(peak <= cap);
+    (
+        row_count,
+        peak,
+        state.budget.scanned_files,
+        state.budget.pipeline_rows,
+        diagnostics,
+    )
+}
+
+fn assert_step_cuts_at_byte_ceiling(
+    workspace: &WorkspaceAnalyzer,
+    input: &CodeQuery,
+    output: &CodeQuery,
+    stage: &str,
+) {
+    let (input_rows, _, _, _, _) = run_byte_budget_plan(workspace, input, usize::MAX);
+    let (output_rows, mut complete_cap, _, _, output_diagnostics) =
+        run_byte_budget_plan(workspace, output, usize::MAX);
+    assert!(output_rows > 1, "{output_diagnostics:?}");
+    let mut cut_cap = 0;
+    // The high-water mark can include an evictable seed copy. Find the
+    // largest insufficient grant without relying on that optional peak.
+    while complete_cap - cut_cap > 1 {
+        let cap = cut_cap + (complete_cap - cut_cap) / 2;
+        let (_, _, _, _, diagnostics) = run_byte_budget_plan(workspace, output, cap);
+        if diagnostics.iter().any(is_pipeline_byte_refusal) {
+            cut_cap = cap;
+        } else {
+            complete_cap = cap;
+        }
+    }
+    let (retained_input, _, _, _, diagnostics) = run_byte_budget_plan(workspace, input, cut_cap);
+    assert_eq!(retained_input, input_rows, "{diagnostics:?}");
+    assert!(
+        !diagnostics.iter().any(is_pipeline_byte_refusal),
+        "{diagnostics:?}"
+    );
+    let (cut_rows, _, _, _, diagnostics) = run_byte_budget_plan(workspace, output, cut_cap);
+    assert!(cut_rows > 0 && cut_rows < output_rows, "{diagnostics:?}");
+    assert!(
+        diagnostics
+            .iter()
+            .filter(|diagnostic| is_pipeline_byte_refusal(diagnostic))
+            .any(|diagnostic| {
+                diagnostic
+                    .exhausted_roots
+                    .iter()
+                    .any(|root| root.stage.as_deref() == Some(stage))
+            }),
+        "expected byte cutoff at {stage}: {diagnostics:?}"
+    );
+}
+
+#[test]
+#[hardwon(
+    "#15244: configuration_code built all Cartesian rows and dedup keys before charging them"
+)]
+fn memory_budget_stops_configuration_join_during_output_insertion() {
+    let source = (0..12)
+        .map(|i| format!("fn target_{i}() {{}}\n"))
+        .collect::<String>();
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("app.rs", source)
+        .file("config.json", r#"{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6}"#)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_sexp(r#"(correlate
+        :relation (configuration-code :match same-project)
+        :code (where "app.rs" (enclosing-decl (language rust (function))))
+        :configuration (where "config.json" (configuration-facts :format json :node-kind scalar)))"#)
+        .unwrap();
+    let (all, peak, _, all_attempts, _) = run_byte_budget_plan(&workspace, &query, usize::MAX);
+    assert_eq!(all, 72);
+    let (retained, _, _, attempts, diagnostics) =
+        run_byte_budget_plan(&workspace, &query, peak / 2);
+    assert!(retained > 0 && retained < all, "{diagnostics:?}");
+    assert!(
+        attempts < all_attempts,
+        "attempted {attempts} of {all_attempts} rows"
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .filter(|d| is_pipeline_byte_refusal(d))
+            .any(|d| {
+                d.exhausted_roots
+                    .iter()
+                    .any(|root| root.stage.as_deref() == Some("configuration_join"))
+            }),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+#[hardwon("#15244: prepared reachability sources owned native rows after dropping their charge")]
+fn memory_budget_keeps_prepared_reachability_rows_charged_until_drop() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("app.rs", "fn entry() {}")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let files = seed_files_of(&workspace);
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let query = CodeQuery::from_sexp("(enclosing-decl (language rust (function)))").unwrap();
+    let limits = CodeQueryExecutionLimits::default();
+    let memory = ExecutionMemoryBudget::new(limits.max_pipeline_bytes, None);
+    let product = execute_call_reachability_source(
+        workspace.analyzer(),
+        &flow,
+        Some(&workspace),
+        &query,
+        limits,
+        None,
+        CodeQueryExecutionScope::for_seed_files(&files, &files)
+            .with_execution_memory_budget(memory.clone()),
+    );
+    assert_eq!(product.result.completion, CodeQueryCompletion::Complete);
+    let mut prepared = CallReachabilityOperands::default();
+    prepared.insert_source(&query.plan, product);
+    let source = prepared.sources.values().next().unwrap();
+    let (native, result) = (&source.execution, &source.result);
+    let charge = &native.reservation;
+    assert_eq!(native.rows.len(), 1);
+    assert!(charge.bytes() > 0);
+    assert_eq!(charge.bytes(), native.rows[0].tracked_bytes);
+    assert_eq!(
+        memory.local_live_bytes(),
+        charge.bytes()
+            + result.memory_reservation.as_ref().unwrap().bytes()
+            + native.rows[0].traces[0].seed.memory.owned.bytes()
+            + native.rows[0].traces[0]
+                .seed
+                .memory
+                .captures
+                .as_ref()
+                .unwrap()
+                .bytes()
+            + BudgetedArc::<PipelineTraceStepNode>::allocation_bytes(0)
+            + BudgetedArc::<PipelineTraceStep>::allocation_bytes(
+                memory_accounting::pipeline_trace_step_bytes(
+                    native.rows[0].traces[0].last_step().unwrap()
+                )
+            )
+    );
+    drop(prepared);
+    assert_eq!(memory.local_live_bytes(), 0);
+}
+
+#[test]
+#[hardwon("#15244: call bindings and identical captures left live output rows uncharged")]
+fn memory_budget_charges_call_bindings_and_identical_captures_outputs() {
+    let source = format!(
+        "def target(a, b):\n    return a + b\n\ndef caller():\n{}",
+        "    target(1, 2)\n".repeat(32),
+    );
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("calls.py", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let input = CodeQuery::from_sexp("(call-shape (language python (call)))").unwrap();
+    let output =
+        CodeQuery::from_sexp("(call-bindings (call-shape (language python (call))))").unwrap();
+    assert_step_cuts_at_byte_ceiling(&workspace, &input, &output, "call_bindings");
+
+    let statements = (0..32)
+        .map(|index| format!("int? x{index} = M(a) ?? M(a);\n"))
+        .collect::<String>();
+    let source = format!(
+        "class C {{ int F(int a) {{ {statements} return a; }} int? M(int a) {{ return a; }} }}"
+    );
+    let project = InlineTestProject::with_language(Language::CSharp)
+        .file("Cases.cs", source)
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let mut query = json!({
+        "match": {"kind": "binary_expression", "operator": {"text": {"regex": "^\\?\\?$"}},
+            "left": {"each": {"kind": "identifier", "capture": "left"}},
+            "right": {"each": {"kind": "identifier", "capture": "right"}}}
+    });
+    let input = CodeQuery::from_json(&query).unwrap();
+    query["steps"] = json!([{"op": "identical_captures", "left": "left", "right": "right"}]);
+    let output = CodeQuery::from_json(&query).unwrap();
+    assert_step_cuts_at_byte_ceiling(&workspace, &input, &output, "identical_captures");
+}
+
+#[test]
+#[hardwon("#15244: the set merge dropped the operand reservations before downstream expansion")]
+fn memory_budget_holds_union_rows_through_downstream_step() {
+    let project = eight_file_project();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let mut query = json!({
+        "union": [
+            { "match": { "kind": "function", "name": { "regex": "^target" } } },
+            { "match": { "kind": "function", "name": { "regex": "^caller" } } }
+        ]
+    });
+    let input = CodeQuery::from_json(&query).unwrap();
+    query["steps"] = json!([{"op": "enclosing_decl"}]);
+    let output = CodeQuery::from_json(&query).unwrap();
+    assert_step_cuts_at_byte_ceiling(&workspace, &input, &output, "pipeline_step");
+}
+
+#[test]
+#[hardwon("#15244: the seed scan materialized every file's matches before reserving bytes")]
+fn memory_budget_stops_broad_seed_scan_before_loading_remaining_files() {
+    let project = eight_file_project();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = function_query();
+    let (all_rows, peak, all_files, _, _) = run_byte_budget_plan(&workspace, &query, usize::MAX);
+    assert_eq!((all_rows, all_files), (16, 8));
+    let (cut_rows, _, cut_files, _, diagnostics) =
+        run_byte_budget_plan(&workspace, &query, peak / 4);
+    assert!(cut_rows > 0 && cut_rows < all_rows, "{diagnostics:?}");
+    assert!(
+        cut_files < all_files,
+        "scanned {cut_files} of {all_files} files"
+    );
+    assert!(
+        diagnostics.iter().any(is_pipeline_byte_refusal),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+#[hardwon("#15244: independently budgeted seed-union leaves retained an uncharged merged result")]
+fn memory_budget_seed_union_keeps_leaves_charged_and_reports_peak() {
+    use brokk_bifrost_core::execution_memory_budget::RequestMemoryBudget;
+
+    let project = InlineTestProject::with_language(Language::TypeScript)
+        .file(
+            "src/main.ts",
+            (0..24)
+                .map(|i| format!("export function target{i}() {{}}\n"))
+                .collect::<String>(),
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let files = seed_files_of(&workspace);
+    let query = overlapping_union_query();
+    let run =
+        |query: &CodeQuery, branch: &[usize], local, request: Option<Arc<RequestMemoryBudget>>| {
+            let budget = ExecutionMemoryBudget::new(local, request);
+            let unit = execute_code_query_unit(
+                workspace.analyzer(),
+                &brokk_bifrost_flow::FlowWorkspaceState::default(),
+                None,
+                query,
+                CodeQueryExecutionLimits::default(),
+                None,
+                CodeQueryExecutionScope::for_seed_files_with_branch_path(&files, &files, branch)
+                    .with_execution_memory_budget(budget.clone()),
+            );
+            assert_eq!(
+                unit.budgeted_work.peak_tracked_bytes,
+                budget.local_peak_bytes()
+            );
+            assert_eq!(
+                unit.memory_reservation.as_ref().unwrap().bytes(),
+                budget.local_live_bytes()
+            );
+            (unit, budget)
+        };
+    // A one-leaf grant is ample for each leaf in isolation, but the second
+    // execution also has to fit alongside the first leaf's product.
+    let mut cap = 0;
+    for (plan, branch_path, _) in
+        crate::query::PlanPartitioning::union_leaf_plans(&query.plan).unwrap()
+    {
+        let leaf = CodeQuery {
+            plan,
+            ..query.clone()
+        };
+        let (single, single_budget) = run(&leaf, &branch_path, usize::MAX, None);
+        assert_eq!(single.rows.len(), 24);
+        cap = cap.max(single_budget.local_peak_bytes());
+    }
+    let (full, full_budget) = run(&query, &[], usize::MAX, None);
+    assert_eq!(full.rows.len(), 48);
+    assert!(full_budget.local_peak_bytes() > cap);
+    assert!(full_budget.local_live_bytes() >= full.rows.iter().map(estimated_unit_row_bytes).sum());
+    drop(full);
+    assert_eq!(full_budget.local_live_bytes(), 0);
+
+    let request = RequestMemoryBudget::new(cap);
+    let (cut, cut_budget) = run(&query, &[], usize::MAX, Some(request.clone()));
+    assert!(cut.truncated);
+    assert!((24..48).contains(&cut.rows.len()), "{:?}", cut.diagnostics);
+    assert!(cut.diagnostics.iter().any(is_pipeline_byte_refusal));
+    assert!(cut_budget.local_peak_bytes() <= cap);
+    drop(cut);
+    assert_eq!(request.live_bytes(), 0);
+}
+
+#[test]
+#[hardwon("#15244: set capture dropped live operand charges before the continuation")]
+fn memory_budget_captured_prefix_survives_continuation_without_recharging() {
+    let project = eight_file_project();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let files = plan_seed_files(
+        &function_query().plan,
+        &workspace.analyzer().analyzed_files(),
+    );
+    let query = CodeQuery::from_json(&json!({
+        "intersect": [
+            {"match": {"kind": "function"}},
+            {"match": {"kind": "function", "name": {"regex": "^target"}}}
+        ]
+    }))
+    .unwrap();
+    let limits = CodeQueryExecutionLimits::default();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let run = |budget: Arc<ExecutionMemoryBudget>| {
+        let mut prefixes = Vec::new();
+        let mut previous = 0;
+        for file in &files {
+            let prefix = execute_intersect_prefix(
+                workspace.analyzer(),
+                &flow,
+                Some(&workspace),
+                &query,
+                limits,
+                None,
+                CodeQueryExecutionScope::for_seed_files(std::slice::from_ref(file), &files)
+                    .with_execution_memory_budget(budget.clone()),
+            );
+            assert_eq!(prefix.completion, CodeQueryCompletion::Complete);
+            assert_eq!(prefix.operand_row_counts().sum::<usize>(), 3);
+            assert!(budget.local_live_bytes() > previous);
+            previous = budget.local_live_bytes();
+            prefixes.push(prefix);
+        }
+        let result = continue_selector_intersect_prefix(
+            workspace.analyzer(),
+            &flow,
+            Some(&workspace),
+            &query,
+            limits,
+            None,
+            &files,
+            prefixes,
+            CodeQueryExecutionScope::whole_workspace().with_execution_memory_budget(budget.clone()),
+        );
+        assert_eq!(
+            result.completion,
+            CodeQueryCompletion::Complete,
+            "{:?}",
+            result.diagnostics
+        );
+        let merged = result.into_merged_rows(&query);
+        assert_eq!(merged.items.len(), 8);
+        assert!(budget.local_live_bytes() > 0);
+        drop(merged);
+        assert_eq!(budget.local_live_bytes(), 0);
+        budget.local_peak_bytes()
+    };
+    let peak = run(ExecutionMemoryBudget::unlimited());
+    assert_eq!(run(ExecutionMemoryBudget::new(peak, None)), peak);
+}
+
+#[test]
+#[hardwon("#15244: the seed memo retained an uncharged copy after the pipeline drained")]
+fn memory_budget_seed_cache_keeps_charge_or_skips_tight_copy() {
+    let project = InlineTestProject::with_language(Language::TypeScript)
+        .file("src/one.ts", "export function target() {}\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = function_query();
+    let run = |cap| {
+        let budget = ExecutionMemoryBudget::new(cap, None);
+        let mut state = super::semantic_inventory_limits::retention_query_state(&workspace);
+        state.memory_budget = budget.clone();
+        let mut diagnostics = Vec::new();
+        let execution = execute_seed(
+            query.seed().unwrap(),
+            None,
+            &mut state,
+            CodeQueryExecutionLimits::default(),
+            &mut diagnostics,
+        );
+        assert!(!execution.is_truncated(), "{diagnostics:?}");
+        assert_eq!(execution.rows.len(), 1);
+        let returned_bytes = execution.rows[0].tracked_bytes;
+        drop(execution);
+        let cached = state
+            .seed_cache
+            .read(&memo_attribution(state.analyzer), |cache| {
+                cache
+                    .values()
+                    .flat_map(|entry| &entry.rows)
+                    .map(|row| row.tracked_bytes)
+                    .sum::<usize>()
+            });
+        let retained_bytes = budget.local_live_bytes();
+        drop(state);
+        assert_eq!(budget.local_live_bytes(), 0);
+        (returned_bytes, cached, retained_bytes)
+    };
+    let (returned_bytes, cache_bytes, total) = run(usize::MAX);
+    assert_eq!(cache_bytes, returned_bytes);
+    assert!(total > returned_bytes);
+    assert_eq!(run(total + returned_bytes - 1), (returned_bytes, 0, 0));
+}
+
+#[test]
+#[hardwon("#15244: a grant that admitted the seed copy could later fail a pipeline step")]
+fn downstream_pressure_evicts_seed_memo_at_the_larger_grant() {
+    let project = InlineTestProject::with_language(Language::TypeScript)
+        .file("src/one.ts", "export function target() {}\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = function_query();
+    let seed = query.seed().unwrap();
+    let mut state = super::semantic_inventory_limits::retention_query_state(&workspace);
+    let ready = execute_seed(
+        seed,
+        None,
+        &mut state,
+        CodeQueryExecutionLimits::default(),
+        &mut Vec::new(),
+    );
+    assert_eq!(ready.rows.len(), 1);
+    let memo_threshold = state.memory_budget.local_live_bytes();
+    // The filter's owned predicate leaves enough room only after the memo's
+    // thin clone is reclaimed.
+    let step = QueryStep::Project(vec![QueryRowProjectionColumn {
+        source: "id".into(),
+        name: "identity".into(),
+    }]);
+    let value = pipeline_trace_value(&ready.rows[0].value).unwrap();
+    let trace_growth = BudgetedArc::<PipelineTraceStep>::allocation_bytes(
+        memory_accounting::pipeline_trace_step_bytes_with_op(
+            memory_accounting::query_step_heap_bytes(&step),
+            &value,
+            None,
+        ),
+    ) + BudgetedArc::<PipelineTraceStepNode>::allocation_bytes(0)
+        + memory_accounting::pipeline_row_projection_bytes(&[QueryRowProjectionColumn {
+            source: "id".into(),
+            name: "identity".into(),
+        }]);
+    let exact_output_cap = memo_threshold - ready.rows[0].tracked_bytes + trace_growth;
+
+    for cap in [exact_output_cap, exact_output_cap + 1] {
+        let mut state = super::semantic_inventory_limits::retention_query_state(&workspace);
+        state.memory_budget = ExecutionMemoryBudget::new(cap, None);
+        let limits = CodeQueryExecutionLimits {
+            max_pipeline_bytes: cap,
+            ..CodeQueryExecutionLimits::default()
+        };
+        let scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            state.analyzer,
+            state.analyzer.active_semantic_model_snapshot(),
+        );
+        let mut diagnostics = Vec::new();
+        let input = execute_seed(seed, None, &mut state, limits, &mut diagnostics);
+        assert_eq!(input.rows.len(), 1);
+        assert_eq!(state.seed_cache.account(HashMap::len), 1);
+        let output = apply_plan_step(
+            &step,
+            scope.token(),
+            None,
+            &[],
+            true,
+            input.rows,
+            false,
+            input.reservation,
+            &mut state,
+            limits,
+            StepOutputCap::PipelineRows,
+            &mut diagnostics,
+            None,
+            None,
+        );
+        assert!(!output.is_truncated(), "{diagnostics:?}");
+        assert_eq!(output.rows.len(), 1);
+        assert_eq!(state.seed_cache.account(HashMap::len), 0);
+        assert_eq!(
+            state.memory_budget.local_live_bytes(),
+            cap.min(exact_output_cap)
+        );
+    }
+}
+
+#[test]
+#[hardwon(
+    "#15244: one-to-one pipeline expansion charged already-consumed inputs until the step ended"
+)]
+fn one_to_one_expansion_releases_consumed_rows() {
+    let mut project = InlineTestProject::with_language(Language::TypeScript);
+    for index in 0..8 {
+        project = project.file(
+            format!("src/file{index}.ts"),
+            format!("export function target{index}() {{}}\n"),
+        );
+    }
+    let project = project.build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = function_query();
+    let run = |cap| {
+        let mut state = super::semantic_inventory_limits::retention_query_state(&workspace);
+        state.memory_budget = ExecutionMemoryBudget::new(cap, None);
+        let limits = CodeQueryExecutionLimits {
+            max_pipeline_bytes: cap,
+            ..CodeQueryExecutionLimits::default()
+        };
+        let scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            state.analyzer,
+            state.analyzer.active_semantic_model_snapshot(),
+        );
+        let mut diagnostics = Vec::new();
+        let input = execute_seed(
+            query.seed().unwrap(),
+            None,
+            &mut state,
+            limits,
+            &mut diagnostics,
+        );
+        assert_eq!(input.rows.len(), 8, "{diagnostics:?}");
+        state.evict_seed_cache();
+        let input_bytes = state.memory_budget.local_live_bytes();
+        let output = apply_plan_step(
+            &QueryStep::FileOf,
+            scope.token(),
+            None,
+            &[],
+            true,
+            input.rows,
+            false,
+            input.reservation,
+            &mut state,
+            limits,
+            StepOutputCap::PipelineRows,
+            &mut diagnostics,
+            None,
+            None,
+        );
+        assert!(!output.is_truncated(), "{diagnostics:?}");
+        assert_eq!(output.rows.len(), 8);
+        let output_bytes = state.memory_budget.local_live_bytes();
+        (
+            input_bytes,
+            output_bytes,
+            state.memory_budget.local_peak_bytes(),
+        )
+    };
+    let (input, output, peak) = run(usize::MAX);
+    assert!(peak < input + output);
+    assert_eq!(run(peak), (input, output, peak));
+}
+
+#[test]
+#[hardwon("#15244: retained filter steps omitted the owned in-list strings from every trace")]
+fn filter_in_list_charges_each_distinct_retained_step() {
+    use crate::query::{
+        QueryRowLiteral, QueryRowPredicate, QueryRowPredicateOp, QueryRowPredicateOperand,
+    };
+
+    let path = "src/functions.ts";
+    let project = InlineTestProject::with_language(Language::TypeScript)
+        .file(path, "export function one() {}\nexport function two() {}\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = function_query();
+    let alternatives = ["one", "two"]
+        .map(|name| QueryRowLiteral::String(name.into()))
+        .into_iter()
+        .chain((0..62).map(|index| {
+            let mut name = index.to_string();
+            name.insert_str(0, "xx");
+            name.push_str(&"x".repeat(1024 - name.len()));
+            QueryRowLiteral::String(name.into_boxed_str().into_string())
+        }))
+        .collect::<Vec<_>>();
+    let op_bytes = size_of::<QueryRowPredicate>()
+        + "name".len()
+        + alternatives.capacity() * size_of::<QueryRowLiteral>()
+        + "one".len()
+        + "two".len()
+        + 62 * 1024;
+    let step = QueryStep::Filter(vec![QueryRowPredicate {
+        field: "name".into(),
+        op: QueryRowPredicateOp::In,
+        operand: QueryRowPredicateOperand::Set(alternatives),
+    }]);
+    assert_eq!(memory_accounting::query_step_heap_bytes(&step), op_bytes);
+
+    let step_allocation =
+        BudgetedArc::<PipelineTraceStep>::allocation_bytes(size_of::<QueryStep>() + op_bytes)
+            + BudgetedArc::<PipelineTraceStepNode>::allocation_bytes(0);
+    let mut initial_state = super::semantic_inventory_limits::retention_query_state(&workspace);
+    let input = execute_seed(
+        query.seed().unwrap(),
+        None,
+        &mut initial_state,
+        CodeQueryExecutionLimits::default(),
+        &mut Vec::new(),
+    );
+    assert_eq!(input.rows.len(), 2);
+    initial_state.evict_seed_cache();
+    let admitted_bytes = initial_state.memory_budget.local_live_bytes() + 2 * step_allocation;
+    for (cap, expected_rows) in [(admitted_bytes - 1, 1), (admitted_bytes, 2)] {
+        let mut state = super::semantic_inventory_limits::retention_query_state(&workspace);
+        state.memory_budget = ExecutionMemoryBudget::new(cap, None);
+        let input = execute_seed(
+            query.seed().unwrap(),
+            None,
+            &mut state,
+            CodeQueryExecutionLimits::default(),
+            &mut Vec::new(),
+        );
+        state.evict_seed_cache();
+        let scope = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+            state.analyzer,
+            state.analyzer.active_semantic_model_snapshot(),
+        );
+        let mut diagnostics = Vec::new();
+        let output = apply_plan_step(
+            &step,
+            scope.token(),
+            None,
+            &[],
+            true,
+            input.rows,
+            false,
+            input.reservation,
+            &mut state,
+            CodeQueryExecutionLimits {
+                max_pipeline_bytes: cap,
+                ..Default::default()
+            },
+            StepOutputCap::PipelineRows,
+            &mut diagnostics,
+            None,
+            None,
+        );
+        assert_eq!(output.rows.len(), expected_rows, "{diagnostics:?}");
+        assert_eq!(output.is_truncated(), expected_rows == 1);
+        assert_eq!(
+            diagnostics.iter().any(is_pipeline_byte_refusal),
+            expected_rows == 1
+        );
+        for row in &output.rows {
+            assert_eq!(row.traces[0].last_step().unwrap().op.as_ref(), &step);
+            assert_eq!(row.traces[0].tracked_bytes, size_of::<PipelineTrace>());
+        }
+        let seeds = output
+            .rows
+            .iter()
+            .map(|row| {
+                let seed = &row.traces[0].seed;
+                seed.memory.owned.bytes() + seed.memory.captures.as_ref().unwrap().bytes()
+            })
+            .sum::<usize>();
+        assert_eq!(
+            state.memory_budget.local_live_bytes(),
+            output.reservation.bytes() + seeds + expected_rows * step_allocation
+        );
+    }
+}
+
+fn control_relation_fanout_fixture() -> (BuiltInlineTestProject, CodeQuery) {
+    let source = format!(
+        "package sample\nfunc anchor() {{}}\nfunc run(x int) int {{\n  anchor()\n{}  return x\n}}",
+        "  x = x + 1\n".repeat(12)
+    );
+    let project = InlineTestProject::with_language(Language::Go)
+        .file("control.go", source)
+        .build();
+    let branches = ["(call :name \"anchor\")"; MAX_PROVENANCE_TRACES].join(" ");
+    let mut query = CodeQuery::from_sexp(&format!(
+        "(language go (control-relations :relation [reaches] (procedure-of (union {branches}))))"
+    ))
+    .unwrap();
+    query.limit = 10_000;
+    (project, query)
+}
+
+fn fanout_rss_bytes() -> Option<usize> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let rss = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?;
+    Some(rss.split_whitespace().next()?.parse::<usize>().ok()? * 1024)
+}
+
+fn control_relation_fanout_rows(
+    workspace: &WorkspaceAnalyzer,
+    query: &CodeQuery,
+    cap: usize,
+) -> UnitExecutionResult {
+    let budget = ExecutionMemoryBudget::new(cap, None);
+    execute_code_query_unit_only_in_scope(
+        workspace.analyzer(),
+        SemanticFlowResources::from_workspace_state(
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        ),
+        Some(workspace),
+        query,
+        CodeQueryExecutionLimits {
+            max_pipeline_bytes: cap,
+            ..Default::default()
+        },
+        None,
+        CodeQueryExecutionScope::whole_workspace().with_execution_memory_budget(budget),
+    )
+}
+
+#[test]
+#[hardwon(
+    "#15244: a reaches expansion multiplied each of 16 procedure prefixes by every relation row"
+)]
+fn control_relation_fanout_shares_prefix_and_preserves_unit_rows() {
+    let (project, query) = control_relation_fanout_fixture();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let cap = 32 * 1024 * 1024;
+
+    let mut state = super::semantic_inventory_limits::retention_query_state(&workspace);
+    state.memory_budget = ExecutionMemoryBudget::new(cap, None);
+    let native_rss_before = fanout_rss_bytes();
+    let execution = super::semantic_inventory_limits::run_retention_plan(&query, &mut state);
+    let native_rss_delta = native_rss_before
+        .zip(fanout_rss_bytes())
+        .map(|(before, after)| after.saturating_sub(before));
+    let row_count = execution.rows.len();
+    let peak = state.memory_budget.local_peak_bytes();
+    let rss_ratio = native_rss_delta
+        .filter(|delta| *delta != 0)
+        .map(|delta| peak as f64 / delta as f64);
+    assert!(
+        row_count > 2000,
+        "expected thousands of distinct control relations, got {row_count}"
+    );
+    assert!(peak < 24 * 1024 * 1024, "native peak {peak}");
+    eprintln!(
+        "native rows={row_count} peak_tracked_bytes={peak} bytes/row={} VmRSS_delta={native_rss_delta:?} tracked/RSS={rss_ratio:?}",
+        peak / row_count
+    );
+
+    for row in execution.rows.iter().take(2) {
+        let PipelineValue::ControlRelation(relation) = &row.value else {
+            panic!("expected a relation")
+        };
+        assert_eq!(row.traces.len(), MAX_PROVENANCE_TRACES);
+        for trace in &row.traces {
+            let PipelineTraceValue::ControlRelation(traced) = &trace.last_step().unwrap().value
+            else {
+                panic!("expected a relation trace")
+            };
+            assert!(std::ptr::eq(relation.as_ref(), traced.as_ref()));
+        }
+    }
+    let first_prefix = execution.rows[0].traces[0]
+        .steps
+        .as_ref()
+        .unwrap()
+        .parent
+        .as_ref()
+        .unwrap();
+    let second_prefix = execution.rows[1].traces[0]
+        .steps
+        .as_ref()
+        .unwrap()
+        .parent
+        .as_ref()
+        .unwrap();
+    assert!(std::ptr::eq(first_prefix.as_ref(), second_prefix.as_ref()));
+    drop(execution);
+    drop(state);
+
+    // Finalized rows own their serialized provenance, so their grant is
+    // separate from the tighter native allocation check above.
+    let tight = control_relation_fanout_rows(&workspace, &query, 512 * 1024 * 1024);
+    assert!(!tight.truncated, "{:?}", tight.diagnostics);
+    assert_eq!(tight.rows.len(), row_count);
+    assert!(
+        tight
+            .rows
+            .iter()
+            .all(|row| row.evidence.provenance.len() == MAX_PROVENANCE_TRACES)
+    );
+    let rendered_peak = tight.budgeted_work.peak_tracked_bytes;
+    let tight_bytes = serde_json::to_vec(&tight.rows).unwrap();
+    drop(tight);
+
+    let wide = control_relation_fanout_rows(&workspace, &query, usize::MAX);
+    assert_eq!(wide.rows.len(), row_count);
+    assert!(!wide.truncated, "{:?}", wide.diagnostics);
+    assert!(
+        tight_bytes == serde_json::to_vec(&wide.rows).unwrap(),
+        "the memory grant changed rendered UnitRows"
+    );
+    let digest = Sha256::digest(&tight_bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    eprintln!(
+        "UnitRow peak_tracked_bytes={} encoded_bytes={} sha256={digest}",
+        rendered_peak,
+        tight_bytes.len()
+    );
+}
+
+#[test]
+#[hardwon(
+    "#15244: seed rows and the seed memo could release a seed payload while downstream provenance held it"
+)]
+fn seed_memo_hit_and_eviction_keep_live_shared_seed_charged() {
+    let project = InlineTestProject::with_language(Language::TypeScript)
+        .file("src/one.ts", "export function target() {}\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let mut state = super::semantic_inventory_limits::retention_query_state(&workspace);
+    let budget = Arc::clone(&state.memory_budget);
+    let query = function_query();
+    let seed = query.seed().unwrap();
+    let mut diagnostics = Vec::new();
+    let first = execute_seed(
+        seed,
+        None,
+        &mut state,
+        CodeQueryExecutionLimits::default(),
+        &mut diagnostics,
+    );
+    let thin_bytes = first.rows[0].tracked_bytes;
+    let seed_bytes = budget.local_live_bytes() - 2 * thin_bytes;
+    assert!(seed_bytes > 0);
+    assert_eq!(state.seed_cache.account(HashMap::len), 1);
+
+    let hit = execute_seed(
+        seed,
+        None,
+        &mut state,
+        CodeQueryExecutionLimits::default(),
+        &mut diagnostics,
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(Arc::ptr_eq(
+        &first.rows[0].traces[0].seed,
+        &hit.rows[0].traces[0].seed
+    ));
+    assert_eq!(budget.local_live_bytes(), seed_bytes + 3 * thin_bytes);
+    let downstream_trace = hit.rows[0].traces[0].clone();
+    drop(first);
+    state.evict_seed_cache();
+    assert_eq!(budget.local_live_bytes(), seed_bytes + thin_bytes);
+    drop(hit);
+    assert_eq!(budget.local_live_bytes(), seed_bytes);
+    drop(downstream_trace);
+    assert_eq!(budget.local_live_bytes(), 0);
+}
+
+#[test]
+fn bind_pipeline_rows_to_budget_admits_semantic_intermediate_provenance() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .with_git()
+        .file(
+            "src/lib.rs",
+            "pub fn helper() {}\npub fn entry() { helper(); }\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_sexp(
+        "(result-detail full (occurrence-target (occurrences-in :class reference :role callee_position (file-of (procedure-of (language rust (call)))))))",
+    )
+    .expect("semantic-intermediate declaration query");
+    let mut state = super::semantic_inventory_limits::retention_query_state(&workspace);
+    let source_budget = Arc::clone(&state.memory_budget);
+    let execution = super::semantic_inventory_limits::run_retention_plan(&query, &mut state);
+    assert!(!execution.rows.is_empty());
+    assert!(
+        execution
+            .rows
+            .iter()
+            .flat_map(|row| row.traces.iter().flat_map(PipelineTrace::collect_steps))
+            .any(|step| matches!(step.value, PipelineTraceValue::Semantic(_))),
+        "fixture must retain a Semantic trace snapshot"
+    );
+
+    let consumer_budget = ExecutionMemoryBudget::new(64 * 1024 * 1024, None);
+    let (bound, reservation) = crate::structural::search::units::bind_pipeline_rows_to_budget(
+        std::slice::from_ref(&execution.rows),
+        &consumer_budget,
+    )
+    .expect("rebind semantic intermediate provenance");
+    assert_eq!(bound[0].len(), execution.rows.len());
+    assert!(consumer_budget.local_live_bytes() > 0);
+
+    let tiny_budget = ExecutionMemoryBudget::new(64, None);
+    assert!(
+        crate::structural::search::units::bind_pipeline_rows_to_budget(
+            std::slice::from_ref(&execution.rows),
+            &tiny_budget,
+        )
+        .is_err(),
+        "rebind must refuse when consumer budget cannot fit semantic provenance"
+    );
+    assert_eq!(tiny_budget.local_live_bytes(), 0);
+
+    // Dropping the producer frees the producer budget while the consumer retains its own charges.
+    drop(execution);
+    drop(state);
+    assert_eq!(source_budget.local_live_bytes(), 0);
+    assert!(consumer_budget.local_live_bytes() > 0);
+
+    drop(bound);
+    drop(reservation);
+    assert_eq!(consumer_budget.local_live_bytes(), 0);
+}
+
+#[test]
+#[hardwon(
+    "#15414: sparse reaches must finish under a row and byte grant that stops the full closure"
+)]
+fn reaches_demand_is_sparse_and_scope_independent() {
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "src/lib.rs",
+            format!(
+                "fn subject(mut value: i32) -> i32 {{\n{}value\n}}",
+                "value += 1;\n".repeat(45)
+            ),
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let mut query = CodeQuery::from_source(
+        "(control-relations :relation [reaches] (procedure-of (language rust (function :name \"subject\"))))",
+    ).unwrap();
+    query.limit = 100_000;
+    query.result_detail = CodeQueryResultDetail::Full;
+    let run = |limits, scope| {
+        execute_code_query_unit_only_in_scope(
+            workspace.analyzer(),
+            SemanticFlowResources::from_workspace_state(&flow),
+            Some(&workspace),
+            &query,
+            limits,
+            None,
+            scope,
+        )
+    };
+    let oracle = run(
+        CodeQueryExecutionLimits::default(),
+        CodeQueryExecutionScope::whole_workspace(),
+    );
+    assert_eq!(
+        oracle.completion,
+        CodeQueryCompletion::Complete,
+        "{:?}",
+        oracle.diagnostics
+    );
+    assert!(oracle.rows.len() > 400);
+    let limits = CodeQueryExecutionLimits {
+        max_pipeline_rows: 2048,
+        max_pipeline_bytes: 192 * 1024,
+        ..CodeQueryExecutionLimits::default()
+    };
+    let cut = run(limits, CodeQueryExecutionScope::whole_workspace());
+    assert!(cut.truncated || cut.completion != CodeQueryCompletion::Complete);
+    assert!(
+        cut.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == CodeQueryDiagnosticCode::PipelineBudgetExhausted
+        }),
+        "{:?}",
+        cut.diagnostics
+    );
+
+    let files = [project.file("src/lib.rs")];
+    for chosen in [Some(0), Some(oracle.rows.len() - 1), None, Some(0)] {
+        for sliced in [false, true] {
+            let memory = ExecutionMemoryBudget::new(limits.max_pipeline_bytes, None);
+            let mut demand = ControlReachesDemand::new(true, Arc::clone(&memory)).unwrap();
+            if let Some(index) = chosen {
+                let row = &oracle.rows[index].item;
+                for (target, field) in [(false, "source_id"), (true, "target_id")] {
+                    let Some(CodeQueryRowScalarRef::StableId(id)) = row.field(field).unwrap()
+                    else {
+                        panic!("expected stable endpoint: {field}");
+                    };
+                    demand.insert(target, &row.path, id).unwrap();
+                }
+            }
+            let mut scope = CodeQueryExecutionScope::whole_workspace();
+            if sliced {
+                scope = scope.restrict_seed_files(&files);
+            }
+            let narrowed = run(
+                limits,
+                scope
+                    .with_execution_memory_budget(Arc::clone(&memory))
+                    .with_control_reaches_demand(Some(Ok(Arc::new(demand)))),
+            );
+            assert_eq!(
+                narrowed.completion,
+                CodeQueryCompletion::Complete,
+                "{:?}",
+                narrowed.diagnostics
+            );
+            assert!(!narrowed.truncated);
+            assert_eq!(narrowed.rows.len(), usize::from(chosen.is_some()));
+            if let Some(index) = chosen {
+                assert_eq!(narrowed.rows[0].item, oracle.rows[index].item);
+            }
+            assert!(
+                narrowed.diagnostics.iter().all(
+                    |diagnostic| diagnostic.code != CodeQueryDiagnosticCode::StepProducedNoRows
+                )
+            );
+            assert!(narrowed.budgeted_work.peak_tracked_bytes < limits.max_pipeline_bytes);
+            drop(narrowed);
+            assert_eq!(memory.local_live_bytes(), 0);
+        }
+    }
+    let replayed = run(
+        CodeQueryExecutionLimits::default(),
+        CodeQueryExecutionScope::whole_workspace(),
+    );
+    assert_eq!(replayed.rows.len(), oracle.rows.len());
+    assert!(
+        replayed
+            .rows
+            .iter()
+            .zip(&oracle.rows)
+            .all(|(left, right)| left.item == right.item)
+    );
+}
+
+#[test]
+#[hardwon("#15414: empty reaches demand still observes procedure-selection gaps")]
+fn empty_reaches_demand_preserves_terminal_procedure_admission_diagnostics() {
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+
+    let project = InlineTestProject::with_language(Language::Python)
+        .file(
+            "main.py",
+            "marker()\nclass C:\n    marker()\n    def method(self):\n        marker()\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let mut query = CodeQuery::from_json(&json!({
+        "match": { "kind": "call", "name": "marker" },
+        "steps": [{ "op": "procedure_of" }]
+    }))
+    .unwrap();
+    let closure = CodeQuery::from_source(
+        "(control-relations :relation [reaches] (procedure-of (language python (function :name \"method\"))))",
+    ).unwrap();
+    query
+        .plan
+        .steps
+        .push(closure.plan.steps.last().unwrap().clone());
+    let run = |scope| {
+        execute_code_query_unit_only_in_scope(
+            workspace.analyzer(),
+            SemanticFlowResources::from_workspace_state(&flow),
+            Some(&workspace),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+            scope,
+        )
+    };
+    let full = run(CodeQueryExecutionScope::whole_workspace());
+    let memory = ExecutionMemoryBudget::unlimited();
+    let empty = ControlReachesDemand::new(false, Arc::clone(&memory)).unwrap();
+    let demanded = run(CodeQueryExecutionScope::whole_workspace()
+        .with_execution_memory_budget(Arc::clone(&memory))
+        .with_control_reaches_demand(Some(Ok(Arc::new(empty)))));
+    assert!(demanded.rows.is_empty());
+    assert_eq!(full.completion, demanded.completion);
+    let codes = |unit: &UnitExecutionResult| {
+        unit.diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code)
+            .collect::<Vec<_>>()
+    };
+    assert!(codes(&full).contains(&CodeQueryDiagnosticCode::NoEnclosingProcedure));
+    assert_eq!(codes(&demanded), codes(&full));
+}
+
+#[test]
+#[hardwon(
+    "#15414: empty endpoint demand must keep recovered-syntax coverage from the reaches seed"
+)]
+fn empty_reaches_demand_preserves_recovered_syntax_coverage() {
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+
+    let project = InlineTestProject::with_language(Language::Kotlin)
+        .file(
+            "bad.kt",
+            "fun f(c: Boolean): Boolean {\n    if c return true else return false\n}\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let query = CodeQuery::from_source(
+        "(control-relations :relation [reaches] (procedure-of (language kotlin (if))))",
+    )
+    .unwrap();
+    let memory = ExecutionMemoryBudget::unlimited();
+    let demand = ControlReachesDemand::new(false, Arc::clone(&memory)).unwrap();
+    let result = execute_code_query_unit_only_in_scope(
+        workspace.analyzer(),
+        SemanticFlowResources::from_workspace_state(&flow),
+        Some(&workspace),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+        CodeQueryExecutionScope::whole_workspace()
+            .with_execution_memory_budget(memory)
+            .with_control_reaches_demand(Some(Ok(Arc::new(demand)))),
+    );
+    assert!(result.rows.is_empty());
+    assert_eq!(
+        result.completion,
+        CodeQueryCompletion::Incomplete {
+            codes: vec![CodeQueryDiagnosticCode::RecoveredSyntaxIncomplete],
+        },
+        "{:?}",
+        result.diagnostics
     );
 }

@@ -90,6 +90,56 @@ impl RustVisibility {
     }
 }
 
+impl std::fmt::Display for RustCfgCondition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Always => f.write_str("all()"),
+            Self::Atom(atom) => f.write_str(atom),
+            Self::NotAtom(atom) => write!(f, "not({atom})"),
+            Self::Unknown => f.write_str("<unknown>"),
+            Self::Expression(instructions) => {
+                let mut stack: Vec<String> = Vec::with_capacity(instructions.len());
+                for instruction in instructions.iter() {
+                    match instruction {
+                        RustCfgInstruction::Atom(atom) => stack.push(atom.clone()),
+                        RustCfgInstruction::KeyValue { key, value } => {
+                            stack.push(format!("{key} = {value:?}"));
+                        }
+                        RustCfgInstruction::Not => {
+                            let Some(operand) = stack.pop() else {
+                                return f.write_str("<unknown>");
+                            };
+                            stack.push(format!("not({operand})"));
+                        }
+                        RustCfgInstruction::All(count) => {
+                            if stack.len() < *count {
+                                return f.write_str("<unknown>");
+                            }
+                            let start = stack.len() - *count;
+                            let args: Vec<String> = stack.drain(start..).collect();
+                            stack.push(format!("all({})", args.join(", ")));
+                        }
+                        RustCfgInstruction::Any(count) => {
+                            if stack.len() < *count {
+                                return f.write_str("<unknown>");
+                            }
+                            let start = stack.len() - *count;
+                            let args: Vec<String> = stack.drain(start..).collect();
+                            stack.push(format!("any({})", args.join(", ")));
+                        }
+                        RustCfgInstruction::Unknown => stack.push("<unknown>".to_string()),
+                    }
+                }
+                if stack.len() == 1 {
+                    f.write_str(&stack[0])
+                } else {
+                    f.write_str("<unknown>")
+                }
+            }
+        }
+    }
+}
+
 impl RustCfgCondition {
     pub fn instructions(&self) -> Vec<RustCfgInstruction> {
         match self {
@@ -575,6 +625,41 @@ pub struct RustImportSourceOccurrences {
     pub alias: Option<SourceOccurrenceId>,
 }
 
+/// Every `#[macro_use]` form that an `extern crate` declaration may activate,
+/// including selective lists and attributes reachable through `#[cfg_attr(..)]`.
+///
+/// Separate from `is_macro_use` (which marks only an unconditional blanket
+/// `#[macro_use]` for positive prelude imports): a selective `#[macro_use(a)]`
+/// or `#[cfg_attr(..., macro_use)]` leaves `is_macro_use = false` while still
+/// requiring macro-scoped uncertainty when the declaration's own `cfg` is
+/// unknown (#14875).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum RustExternMacroUseScope {
+    /// No `macro_use` form is possible on this declaration (also the value for
+    /// non-`extern crate` imports and empty `#[macro_use()]`).
+    #[default]
+    None,
+    /// Only these sorted, deduplicated macro names (raw-identifier prefix
+    /// stripped) may be imported. Always non-empty when produced by the parser.
+    Selective(Vec<String>),
+    /// Blanket `#[macro_use]` (directly, via `#[cfg_attr(..)]`, or fail-closed
+    /// when a `macro_use`, `cfg_attr`, or non-inert attribute cannot be bounded).
+    All,
+}
+
+impl RustExternMacroUseScope {
+    /// Approximate retained memory for source-fact admission accounting.
+    pub fn estimated_retained_bytes(&self) -> usize {
+        match self {
+            Self::None | Self::All => 0,
+            Self::Selective(names) => names
+                .capacity()
+                .saturating_mul(std::mem::size_of::<String>())
+                .saturating_add(names.iter().map(String::capacity).sum::<usize>()),
+        }
+    }
+}
+
 /// Rust-only interpretation attached to one authoritative import declaration.
 ///
 /// The declaration occurrence is the source-owned identity shared by grouped
@@ -593,16 +678,24 @@ pub struct RustImportContextFact {
     pub local_scope: Option<SourceOccurrenceId>,
     pub visibility: RustVisibility,
     pub cfg_condition: RustCfgCondition,
+    /// Possible `#[macro_use]` surface for an `extern crate` declaration;
+    /// `None` for non-`extern crate` (`use`) declarations.
+    pub macro_use_scope: Option<RustExternMacroUseScope>,
 }
 
 impl RustImportContextFact {
     /// Approximate retained memory for source-fact admission accounting.
     pub fn estimated_retained_bytes(&self) -> usize {
         let cfg_bytes = self.cfg_condition.estimated_retained_bytes();
+        let macro_use_bytes = self
+            .macro_use_scope
+            .as_ref()
+            .map_or(0, RustExternMacroUseScope::estimated_retained_bytes);
         self.owner_module
             .capacity()
             .saturating_add(rust_visibility_estimated_retained_bytes(&self.visibility))
             .saturating_add(cfg_bytes)
+            .saturating_add(macro_use_bytes)
     }
 }
 
@@ -639,6 +732,9 @@ pub struct RustImportTargetFact {
     /// True when an `extern crate` item carries `#[macro_use]` and imports the
     /// target crate's exported macros into the macro-use prelude.
     pub is_macro_use: bool,
+    /// Possible `#[macro_use]` scope for an `extern crate` declaration,
+    /// including selective lists and `#[cfg_attr(..)]` forms (#14875).
+    pub macro_use_scope: RustExternMacroUseScope,
     pub visibility: RustVisibility,
     /// The `#[cfg(...)]` predicate on the `use` declaration that introduced this
     /// binding. Two bindings of one name under proven-disjoint conditions are
@@ -2085,6 +2181,71 @@ pub fn decode_rust_visibility(encoded: &str) -> Option<RustVisibility> {
     }
 }
 
+/// Encode [`RustExternMacroUseScope`] for `source_rust_import_contexts(macro_use_scope, macro_use_names)`.
+///
+/// Non-`extern crate` declarations pass `None` and persist `(NULL, NULL)`.
+/// `Selective` with an empty list normalizes to `0` (`None`) so the SQL column
+/// invariant ("scope = 1 carries a non-empty JSONB array") holds by construction.
+pub fn encode_rust_extern_macro_use_scope(
+    scope: Option<&RustExternMacroUseScope>,
+) -> (Option<i64>, Option<String>) {
+    match scope {
+        None => (None, None),
+        Some(RustExternMacroUseScope::None) => (Some(0), None),
+        Some(RustExternMacroUseScope::Selective(names)) => {
+            if names.is_empty() {
+                (Some(0), None)
+            } else {
+                let json = serde_json::to_string(names)
+                    .expect("Vec<String> serialization to JSON is infallible");
+                (Some(1), Some(json))
+            }
+        }
+        Some(RustExternMacroUseScope::All) => (Some(2), None),
+    }
+}
+
+/// Decode persisted `(macro_use_scope, json(macro_use_names))` from
+/// `source_rust_import_targets`, failing closed to [`RustExternMacroUseScope::All`]
+/// when a pre-migration `extern crate` row has `NULL` scope or an empty selective
+/// list, or when `is_macro_use` is set.
+pub fn decode_rust_extern_macro_use_scope(
+    is_extern_crate: bool,
+    is_macro_use: bool,
+    scope: Option<i64>,
+    names_json: Option<&str>,
+) -> Result<RustExternMacroUseScope, String> {
+    if let Some(other) = scope
+        && !matches!(other, 0..=2)
+    {
+        return Err(format!("unknown persisted macro_use_scope: {other}"));
+    }
+    if !is_extern_crate {
+        return Ok(RustExternMacroUseScope::None);
+    }
+    if is_macro_use {
+        return Ok(RustExternMacroUseScope::All);
+    }
+    match scope {
+        None => Ok(RustExternMacroUseScope::All),
+        Some(0) => Ok(RustExternMacroUseScope::None),
+        Some(1) => {
+            let Some(raw) = names_json else {
+                return Ok(RustExternMacroUseScope::All);
+            };
+            let names: Vec<String> = serde_json::from_str(raw)
+                .map_err(|error| format!("corrupt macro_use_names JSON: {error}"))?;
+            if names.is_empty() {
+                Ok(RustExternMacroUseScope::All)
+            } else {
+                Ok(RustExternMacroUseScope::Selective(names))
+            }
+        }
+        Some(2) => Ok(RustExternMacroUseScope::All),
+        Some(other) => Err(format!("unknown persisted macro_use_scope: {other}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2106,5 +2267,55 @@ mod tests {
                 "{visibility:?} encoded as {encoded}"
             );
         }
+    }
+
+    #[test]
+    fn rust_cfg_condition_display_formats_postfix_predicates() {
+        assert_eq!(RustCfgCondition::Always.to_string(), "all()");
+        assert_eq!(
+            RustCfgCondition::Atom("test".to_string()).to_string(),
+            "test"
+        );
+        assert_eq!(
+            RustCfgCondition::NotAtom("test".to_string()).to_string(),
+            "not(test)"
+        );
+        assert_eq!(RustCfgCondition::Unknown.to_string(), "<unknown>");
+
+        let compound = RustCfgCondition::Expression(
+            vec![
+                RustCfgInstruction::KeyValue {
+                    key: "feature".to_string(),
+                    value: "extra".to_string(),
+                },
+                RustCfgInstruction::Atom("unix".to_string()),
+                RustCfgInstruction::Not,
+                RustCfgInstruction::Any(2),
+                RustCfgInstruction::Atom("test".to_string()),
+                RustCfgInstruction::All(2),
+            ]
+            .into_boxed_slice(),
+        );
+        assert_eq!(
+            compound.to_string(),
+            "all(any(feature = \"extra\", not(unix)), test)"
+        );
+
+        let empty_any =
+            RustCfgCondition::Expression(vec![RustCfgInstruction::Any(0)].into_boxed_slice());
+        assert_eq!(empty_any.to_string(), "any()");
+
+        let malformed_underflow =
+            RustCfgCondition::Expression(vec![RustCfgInstruction::Not].into_boxed_slice());
+        assert_eq!(malformed_underflow.to_string(), "<unknown>");
+
+        let malformed_extra = RustCfgCondition::Expression(
+            vec![
+                RustCfgInstruction::Atom("a".to_string()),
+                RustCfgInstruction::Atom("b".to_string()),
+            ]
+            .into_boxed_slice(),
+        );
+        assert_eq!(malformed_extra.to_string(), "<unknown>");
     }
 }

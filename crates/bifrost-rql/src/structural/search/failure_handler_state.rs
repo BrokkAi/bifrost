@@ -1,12 +1,14 @@
 //! Native failure-handler identity and body state over prepared syntax.
 
 use super::super::provider::StructuralSyntaxLimitedOutcome;
+use super::bounded_file_lru::BoundedFileLru;
 use super::results::{
     CodeQueryDiagnostic, CodeQueryDiagnosticCode, CodeQueryDiagnosticImpact,
     CodeQueryFailureHandlerState, CodeQueryResultRef, DetailedCodeQueryKey,
 };
 use super::*;
 use crate::analyzer::semantic::{ContentIdentity, StableDigest};
+use brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer;
 use brokk_bifrost_analysis::analyzer::read_ledger::reason as derivation_reason;
 use brokk_bifrost_analysis::analyzer::structural::failure_handlers::{
     HandlerBodyShape, HandlerBodyState, HandlerIdentityProof, NativeFailureBranch,
@@ -15,10 +17,8 @@ use brokk_bifrost_analysis::analyzer::structural::failure_handlers::{
     ruby_rescue_body_shape, scala_catch_body_shapes,
 };
 use brokk_bifrost_analysis::analyzer::workspace_authority::{CaptureScopedMemo, memo_attribution};
-use brokk_bifrost_analysis::analyzer::{WorkspaceAnalyzer, resolve_analyzer};
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree;
-use brokk_bifrost_csharp_analysis::{CSharpAnalyzer, csharp_catch_facts};
-use brokk_bifrost_go_analysis::go_failure_handler_file_body_shapes;
+
 use brokk_bifrost_rust_analysis::analyzer::{
     RustFailureIdentities, rust_failure_handler_body_shapes, rust_failure_handler_identities,
 };
@@ -27,13 +27,14 @@ const MAX_HANDLER_SOURCE_BYTES: usize = 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct FailureHandlerStateCache {
+    pub(super) reporting: FailureHandlerReportingState,
     /// The execution dependences marked through this cache; the query joins
     /// it into its reuse verdict.
     pub(super) reuse: ReuseVerdict,
     // Compatibility executions with no caller token share this query-owned
     // token; supplied cancellation is always forwarded instead.
     uncancelled: CancellationToken,
-    syntax: CaptureScopedMemo<HashMap<ProjectFile, Arc<StructuralSyntaxLimitedOutcome>>>,
+    syntax: CaptureScopedMemo<BoundedFileLru<ProjectFile, Arc<StructuralSyntaxLimitedOutcome>>>,
     go_branches: CaptureScopedMemo<HashMap<ProjectFile, HashMap<Range, Vec<NativeFailureBranch>>>>,
     // One file's Result identity proofs share one selected resolution
     // operation; proving per callable reopened it at every constructor (#8853).
@@ -44,7 +45,19 @@ pub(super) struct FailureHandlerStateCache {
             brokk_bifrost_core::analyzer::structural::conditional_regions::ConditionalRegions,
         >,
     >,
-    reported: HashSet<(String, &'static str)>,
+}
+
+impl FailureHandlerStateCache {
+    /// Drop prepared syntax retained for the file window. Reporting, reuse,
+    /// and the compatibility cancellation token stay with the query.
+    pub(super) fn release_file_window(&mut self) {
+        self.syntax = CaptureScopedMemo::default();
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FailureHandlerReportingState {
+    reported: HashSet<(ProjectFile, String, &'static str)>,
 }
 
 #[derive(Debug, Clone)]
@@ -66,7 +79,7 @@ struct ExpansionSpec {
     body: Option<Range>,
     verdict: &'static str,
     reason: Option<&'static str>,
-    csharp_facts: Option<brokk_bifrost_csharp_analysis::CSharpCatchFacts>,
+    csharp_facts: Option<brokk_bifrost_analysis::analyzer::i_analyzer::CatchFacts>,
 }
 
 /// Whether the adapter publishes any failure-handler state rows for this
@@ -97,7 +110,7 @@ fn make_value(
     body: Option<Range>,
     verdict: &'static str,
     reason: Option<&'static str>,
-    csharp_facts: Option<&brokk_bifrost_csharp_analysis::CSharpCatchFacts>,
+    csharp_facts: Option<&brokk_bifrost_analysis::analyzer::i_analyzer::CatchFacts>,
 ) -> FailureHandlerStateValue {
     let is_throw = seed.facts.node(seed.fact_match.node).kind == NormalizedKind::Throw;
     let id = format!(
@@ -169,6 +182,21 @@ fn expansion(
     )
 }
 
+pub(super) fn is_syntax_local_catch_language(language: Language) -> bool {
+    matches!(
+        language,
+        Language::Java
+            | Language::JavaScript
+            | Language::TypeScript
+            | Language::Python
+            | Language::Php
+            | Language::Cpp
+            | Language::Kotlin
+            | Language::Scala
+            | Language::Ruby
+    )
+}
+
 fn expansion_at(
     analyzer: &dyn IAnalyzer,
     cache: &mut FailureHandlerStateCache,
@@ -187,11 +215,21 @@ fn expansion_at(
     );
     if value.row.coverage == "incomplete"
         && let Some(reason) = spec.reason
-        && cache.reported.insert((value.row.id.clone(), reason))
+        && cache
+            .reporting
+            .reported
+            .insert((value.file.clone(), value.row.id.clone(), reason))
     {
+        let cause = DerivationExecutionCause::from_reason(reason);
         diagnostics.push(super::QueryExecutionState::diagnostic(
             analyzer,
             CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: if cause.is_none() {
+                    DiagnosticOriginPaths::single_file(&value.file)
+                } else {
+                    DiagnosticOriginPaths::Global
+                },
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -208,17 +246,19 @@ fn expansion_at(
                     value.row.catch_ast_id, value.row.path
                 ),
                 exhausted_roots: Vec::new(),
-                withheld_rows_path: None,
+                withheld_rows_path: if cause.is_none()
+                    && is_syntax_local_catch_language(seed.language)
+                {
+                    super::attributed_rows_path(&value.file)
+                } else {
+                    None
+                },
                 step_index: None,
                 step_op: None,
                 no_rows_reason: None,
                 cause_codes: Vec::new(),
             }),
-            CodeQueryDiagnosticCode::from_execution_reason(
-                CodeQueryDiagnosticCode::FailureHandlerDerivationIncomplete,
-                reason,
-            )
-            .1,
+            cause,
         ));
     }
     vec![pipeline_expansion(PipelineValue::FailureHandlerState(
@@ -317,7 +357,7 @@ pub(super) fn failure_handler_state_expansions(
     }
     let syntax = match cache
         .syntax
-        .read(&memo_attribution(analyzer), |syntax| {
+        .read_mut(&memo_attribution(analyzer), |syntax| {
             syntax.get(&seed.file).cloned()
         })
         .expect("syntax was cached")
@@ -478,12 +518,17 @@ pub(super) fn failure_handler_state_expansions(
                     go_branches
                         .entry(seed.file.clone())
                         .or_insert_with(|| {
-                            let (shapes, verdict) = go_failure_handler_file_body_shapes(
-                                workspace,
-                                &seed.file,
-                                &syntax,
-                                cancellation,
-                            );
+                            let (shapes, verdict) = analyzer
+                                .failure_handler_file_body_shapes(
+                                    workspace,
+                                    &seed.file,
+                                    &syntax,
+                                    cancellation,
+                                )
+                                .unwrap_or_else(|| {
+                                analyzer.record_query_incomplete(brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable("failure-handler provider unavailable".into()));
+                                (Default::default(), brokk_bifrost_analysis::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(brokk_bifrost_analysis::analyzer::reuse_verdict::ExecutionCause::Other))
+                            });
                             reuse.join_in(verdict);
                             shapes
                         })
@@ -596,7 +641,15 @@ pub(super) fn failure_handler_state_expansions(
         return expansions;
     }
     if seed.language == Language::CSharp {
-        let Some(csharp) = resolve_analyzer::<CSharpAnalyzer>(analyzer) else {
+        let facts = cache
+            .regions
+            .read_mut(&memo_attribution(analyzer), |regions| {
+                let regions = regions
+                    .entry(seed.file.clone())
+                    .or_insert_with(|| syntax.conditional_regions());
+                analyzer.catch_facts(analyzer, &seed.file, &syntax, handler_seed, regions)
+            });
+        let Some(facts) = facts else {
             return expansion(
                 analyzer,
                 cache,
@@ -607,26 +660,6 @@ pub(super) fn failure_handler_state_expansions(
                 diagnostics,
             );
         };
-        let scope =
-            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_overlay(
-                csharp,
-                analyzer.semantic_model_overlay_read().published(),
-            );
-        let facts = cache
-            .regions
-            .read_mut(&memo_attribution(analyzer), |regions| {
-                let regions = regions
-                    .entry(seed.file.clone())
-                    .or_insert_with(|| syntax.conditional_regions());
-                csharp_catch_facts(
-                    csharp,
-                    scope.token(),
-                    &seed.file,
-                    &syntax,
-                    handler_seed,
-                    regions,
-                )
-            });
         let (verdict, body_reason) = match facts.body.state {
             HandlerBodyState::Open(gap) => (
                 "unknown",
@@ -719,4 +752,51 @@ fn handler_gap_label(
         reuse.join_in(EXECUTION_DEPENDENT);
     }
     gap.label()
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use crate::analyzer::ProjectFile;
+
+    #[test]
+    fn syntax_window_keeps_eight_files_and_release_preserves_reporting() {
+        let analyzer = crate::analyzer::MultiAnalyzer::default();
+        let mut cache = FailureHandlerStateCache::default();
+        let file = |index: usize| {
+            ProjectFile::new(
+                std::env::temp_dir().join("handler-window"),
+                format!("f{index}.py"),
+            )
+        };
+        let first = file(0);
+        let last = file(8);
+        cache.reporting.reported.insert((
+            first.clone(),
+            crate::path_utils::rel_path_string(&first),
+            "cause",
+        ));
+        let reuse = cache.reuse;
+        for index in 0..9 {
+            let file = file(index);
+            cache
+                .syntax
+                .read_mut(&memo_attribution(&analyzer), |syntax| {
+                    syntax.insert(file, Arc::new(StructuralSyntaxLimitedOutcome::Unavailable));
+                });
+        }
+        assert_eq!(cache.syntax.account(|syntax| syntax.len()), 8);
+        assert!(cache.syntax.read(&memo_attribution(&analyzer), |syntax| {
+            !syntax.contains_key(&first) && syntax.contains_key(&last)
+        }));
+        cache.release_file_window();
+        assert_eq!(cache.syntax.account(|syntax| syntax.len()), 0);
+        assert!(cache.reporting.reported.contains(&(
+            first.clone(),
+            crate::path_utils::rel_path_string(&first),
+            "cause",
+        )));
+        assert_eq!(cache.reuse, reuse);
+        assert!(!cache.uncancelled.is_cancelled());
+    }
 }

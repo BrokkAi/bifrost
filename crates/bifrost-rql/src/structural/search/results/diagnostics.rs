@@ -267,6 +267,12 @@ impl<'a> DiagnosticRef<'a> {
             Self::Presentation(_) => None,
         }
     }
+    pub fn ambiguity_sites(self) -> &'a [CodeQueryAmbiguitySite] {
+        match self {
+            Self::Semantic(diagnostic) => &diagnostic.ambiguity_sites,
+            Self::Presentation(_) => &[],
+        }
+    }
     pub fn step_index(self) -> Option<usize> {
         match self {
             Self::Semantic(diagnostic) => diagnostic.step_index,
@@ -639,6 +645,11 @@ code_query_labeled_enum! {
         QualifyingTypeUnresolved => "qualifying_type_unresolved",
         StructuralRoleCoverageIncomplete => "structural_role_coverage_incomplete",
         MissingStructuralAdapter => "missing_structural_adapter",
+        // The same cause as QueryIncompleteReason::SourceAdmissionRefusal:
+        // both project #14589's membership fact (KnownNonIndexedFile) that
+        // admission refused a source file (#14646). The table spells the
+        // variant as the snake_case of its label, which serde derives.
+        SourceAdmissionRefused => "source_admission_refused",
         RecoveredSyntaxIncomplete => "recovered_syntax_incomplete",
         UnsupportedImportAnalysis => "unsupported_import_analysis",
         DynamicImportTarget => "dynamic_import_target",
@@ -809,7 +820,6 @@ impl CodeQueryDiagnosticCode {
             | Self::UnresolvedTaintResultReference
             | Self::TaintPlanReportMismatch
             | Self::ReceiverAnalysisFailed
-            | Self::CallRelationAnalysisFailed
             | Self::ReferenceAnalysisFailed => Some(DiagnosticExecutionCause::Provider),
             Self::TypestateRegistrationStale
             | Self::TypestateHandleStale
@@ -920,6 +930,119 @@ pub struct UsesOmissionSite {
     pub evidence: UsesOmissionEvidence,
 }
 
+/// Languages whose findings share the same adapter or resolution family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticLanguageFamily {
+    Jvm,
+    JsTs,
+    Rust,
+    Python,
+    Go,
+    Cpp,
+    CSharp,
+    Php,
+    Ruby,
+}
+
+impl DiagnosticLanguageFamily {
+    pub fn of_language(language: Language) -> Option<Self> {
+        Some(match language {
+            Language::Java | Language::Kotlin | Language::Scala => Self::Jvm,
+            Language::JavaScript | Language::TypeScript => Self::JsTs,
+            Language::Rust => Self::Rust,
+            Language::Python => Self::Python,
+            Language::Go => Self::Go,
+            Language::Cpp => Self::Cpp,
+            Language::CSharp => Self::CSharp,
+            Language::Php => Self::Php,
+            Language::Ruby => Self::Ruby,
+            Language::None => return None,
+        })
+    }
+
+    pub fn matches_language(self, language: Language) -> bool {
+        Self::of_language(language) == Some(self)
+    }
+
+    pub fn from_config_label(label: &str) -> Option<Self> {
+        Language::from_config_label(label).and_then(Self::of_language)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Jvm => "jvm",
+            Self::JsTs => "js_ts",
+            Self::Rust => "rust",
+            Self::Python => "python",
+            Self::Go => "go",
+            Self::Cpp => "cpp",
+            Self::CSharp => "c_sharp",
+            Self::Php => "php",
+            Self::Ruby => "ruby",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "jvm" => Some(Self::Jvm),
+            "js_ts" => Some(Self::JsTs),
+            "rust" => Some(Self::Rust),
+            "python" => Some(Self::Python),
+            "go" => Some(Self::Go),
+            "cpp" => Some(Self::Cpp),
+            "c_sharp" => Some(Self::CSharp),
+            "php" => Some(Self::Php),
+            "ruby" => Some(Self::Ruby),
+            _ => None,
+        }
+    }
+}
+
+/// Where a content diagnostic originated, independently of withheld rows.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum DiagnosticOriginPaths {
+    #[default]
+    Global,
+    LanguageFamily(DiagnosticLanguageFamily),
+    Files(std::collections::BTreeSet<String>),
+}
+
+impl DiagnosticOriginPaths {
+    pub fn single_file(file: &ProjectFile) -> Self {
+        attributed_rows_path(file).map_or(Self::Global, |path| Self::Files([path].into()))
+    }
+
+    pub fn single_portable_path(path: &str) -> Self {
+        WorkspaceRelativePath::new(path).map_or(Self::Global, |path| {
+            Self::Files([path.as_str().to_owned()].into())
+        })
+    }
+
+    pub fn for_language(language: Language) -> Self {
+        DiagnosticLanguageFamily::of_language(language).map_or(Self::Global, Self::LanguageFamily)
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        match (&mut *self, other) {
+            (Self::Files(paths), Self::Files(incoming)) => paths.extend(incoming.iter().cloned()),
+            (Self::LanguageFamily(left), Self::LanguageFamily(right)) if *left == *right => {}
+            _ => *self = Self::Global,
+        }
+    }
+
+    pub fn matches_finding(&self, canonical_path: &str, language: Option<Language>) -> bool {
+        match self {
+            Self::Global => true,
+            Self::LanguageFamily(family) => {
+                language.is_none_or(|lang| family.matches_language(lang))
+            }
+            Self::Files(paths) => paths.contains(canonical_path),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, JsonSchema)]
 pub struct CodeQueryDiagnostic {
     /// A native non-UTF-8 call site was refused. Such sites have no report
@@ -933,12 +1056,13 @@ pub struct CodeQueryDiagnostic {
     #[serde(skip)]
     #[schemars(skip)]
     pub uses_omissions: Vec<UsesOmissionSite>,
-    /// Internal attribution used when promoting call ambiguity impact. It is
-    /// not part of the public wire representation or rendered evidence.
+    /// Original typed call evidence, including producer read causes. Fact-only
+    /// ambiguity matching stays separate from runtime admission provenance.
+    /// This carrier is not part of the public wire representation.
     #[serde(skip)]
     #[schemars(skip)]
     pub call_relation_facts: Option<
-        Box<brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationDiagnosticFacts>,
+        Box<brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationDiagnostic>,
     >,
     /// Producer-owned admission provenance. Missing provenance rejects replay.
     pub incompleteness: Incompleteness,
@@ -975,6 +1099,14 @@ pub struct CodeQueryDiagnostic {
     /// withheld rows may lie anywhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withheld_rows_path: Option<String>,
+    /// Internal applicability of a content gap to individual findings.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub origin_paths: DiagnosticOriginPaths,
+    /// Exact sites responsible for an ambiguous call-relation result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(default)]
+    pub ambiguity_sites: Vec<CodeQueryAmbiguitySite>,
     /// Zero-based index of the authored step this diagnostic belongs to,
     /// within the `steps` array of the plan or branch that owns the step.
     /// Absent on request-level diagnostics.
@@ -991,6 +1123,62 @@ pub struct CodeQueryDiagnostic {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(default)]
     pub cause_codes: Vec<CodeQueryDiagnosticCode>,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
+pub struct CodeQueryAmbiguitySite {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_byte: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_byte: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_fq_name: Option<String>,
+}
+
+#[cfg(test)]
+mod ambiguity_sites_tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    fn legacy_diagnostic() -> serde_json::Value {
+        serde_json::json!({
+            "incompleteness": "content",
+            "code": "call_relation_targets_ambiguous",
+            "impact": "incomplete",
+            "language": "rust",
+            "message": "call relation has ambiguous targets"
+        })
+    }
+
+    #[test]
+    #[hardwon("#15246: policy needs structured ambiguity sites after diagnostic serialization")]
+    fn ambiguity_sites_round_trip() {
+        let mut diagnostic: CodeQueryDiagnostic =
+            serde_json::from_value(legacy_diagnostic()).unwrap();
+        diagnostic.ambiguity_sites.push(CodeQueryAmbiguitySite {
+            path: "src/lib.rs".to_owned(),
+            start_byte: Some(11),
+            end_byte: Some(18),
+            owner_fq_name: Some("crate::caller".to_owned()),
+        });
+        let wire = serde_json::to_string(&diagnostic).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CodeQueryDiagnostic>(&wire).unwrap(),
+            diagnostic
+        );
+    }
+
+    #[test]
+    #[hardwon("#15246: older serialized diagnostics omit ambiguity sites")]
+    fn ambiguity_sites_default_to_empty_in_legacy_json() {
+        let wire = legacy_diagnostic();
+        let diagnostic: CodeQueryDiagnostic = serde_json::from_value(wire.clone()).unwrap();
+        assert!(diagnostic.ambiguity_sites.is_empty());
+        assert_eq!(serde_json::to_value(diagnostic).unwrap(), wire);
+    }
 }
 
 /// Why an authored step turned a non-empty input into no rows.
@@ -1011,10 +1199,49 @@ pub enum CodeQueryStepNoRowsReason {
 }
 
 impl CodeQueryDiagnostic {
+    /// Every retained producer cause matters to coverage before normalization.
+    pub(in crate::structural::search) fn incompleteness_inventory(
+        &self,
+    ) -> impl Iterator<Item = Incompleteness> + '_ {
+        use brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationDiagnosticCode;
+        let read_causes = self
+            .call_relation_facts
+            .iter()
+            .filter(|facts| {
+                !matches!(
+                    facts.code,
+                    CallRelationDiagnosticCode::InactiveCfgTarget
+                        | CallRelationDiagnosticCode::InactiveCfgSite
+                        | CallRelationDiagnosticCode::BudgetExhausted
+                        | CallRelationDiagnosticCode::CandidateLimit
+                        | CallRelationDiagnosticCode::ScanGrantRefused(_)
+                )
+            })
+            .flat_map(|facts| &facts.incomplete_reads)
+            .filter_map(|read| read.execution_cause())
+            .map(Incompleteness::Operational);
+        std::iter::once(self.incompleteness).chain(read_causes)
+    }
+
     /// Preserve the producer's typed admission metadata. A presentation code
     /// cannot decide whether a mixed outcome is content or execution-dependent.
-    pub const fn new(diagnostic: Self) -> Self {
+    pub fn new(mut diagnostic: Self) -> Self {
+        if diagnostic.incompleteness != Incompleteness::Content {
+            diagnostic.origin_paths = DiagnosticOriginPaths::Global;
+        } else if diagnostic.origin_paths == DiagnosticOriginPaths::Global
+            && let Some(path) = diagnostic.withheld_rows_path.as_deref()
+        {
+            diagnostic.origin_paths = DiagnosticOriginPaths::single_portable_path(path);
+        }
         diagnostic
+    }
+
+    pub fn origin_paths(&self) -> &DiagnosticOriginPaths {
+        &self.origin_paths
+    }
+
+    pub fn set_origin_paths(&mut self, origin_paths: DiagnosticOriginPaths) {
+        self.origin_paths = origin_paths;
     }
 
     /// Drop `step_produced_no_rows` advisories and clear step attribution on
@@ -1038,7 +1265,10 @@ impl CodeQueryDiagnostic {
 /// every one it returns (`QueryExecutionState::diagnostic`).
 impl brokk_bifrost_core::analyzer::reuse_verdict::CarriesReuseVerdict for CodeQueryDiagnostic {
     fn reuse_verdict(&self) -> brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict {
-        if self.incompleteness.execution_cause().is_some() {
+        if self
+            .incompleteness_inventory()
+            .any(|item| item.execution_cause().is_some())
+        {
             super::super::EXECUTION_DEPENDENT
         } else {
             brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict::Content
@@ -1067,6 +1297,8 @@ impl PartialEq for CodeQueryDiagnostic {
             related,
             exhausted_roots,
             withheld_rows_path,
+            origin_paths: _,
+            ambiguity_sites,
             step_index: _,
             step_op: _,
             no_rows_reason,
@@ -1082,6 +1314,7 @@ impl PartialEq for CodeQueryDiagnostic {
             && related == &other.related
             && exhausted_roots == &other.exhausted_roots
             && withheld_rows_path == &other.withheld_rows_path
+            && ambiguity_sites == &other.ambiguity_sites
             && no_rows_reason == &other.no_rows_reason
             && cause_codes == &other.cause_codes
     }
@@ -1104,6 +1337,8 @@ impl std::hash::Hash for CodeQueryDiagnostic {
             related,
             exhausted_roots,
             withheld_rows_path,
+            origin_paths: _,
+            ambiguity_sites,
             step_index: _,
             step_op: _,
             no_rows_reason,
@@ -1119,6 +1354,7 @@ impl std::hash::Hash for CodeQueryDiagnostic {
         std::hash::Hash::hash(related, state);
         std::hash::Hash::hash(exhausted_roots, state);
         std::hash::Hash::hash(withheld_rows_path, state);
+        std::hash::Hash::hash(ambiguity_sites, state);
         std::hash::Hash::hash(no_rows_reason, state);
         std::hash::Hash::hash(cause_codes, state);
     }
@@ -1147,6 +1383,9 @@ impl std::fmt::Debug for CodeQueryDiagnostic {
         diagnostic.field("exhausted_roots", &self.exhausted_roots);
         if self.withheld_rows_path.is_some() {
             diagnostic.field("withheld_rows_path", &self.withheld_rows_path);
+        }
+        if !self.ambiguity_sites.is_empty() {
+            diagnostic.field("ambiguity_sites", &self.ambiguity_sites);
         }
         if self.step_index.is_some() {
             diagnostic.field("step_index", &self.step_index);
@@ -1328,6 +1567,8 @@ impl<'de> Deserialize<'de> for CodeQueryDiagnostic {
             #[serde(default)]
             withheld_rows_path: Option<String>,
             #[serde(default)]
+            ambiguity_sites: Vec<CodeQueryAmbiguitySite>,
+            #[serde(default)]
             step_index: Option<usize>,
             #[serde(default)]
             step_op: Option<String>,
@@ -1345,6 +1586,7 @@ impl<'de> Deserialize<'de> for CodeQueryDiagnostic {
             ))
         })?;
         Ok(Self {
+            origin_paths: DiagnosticOriginPaths::Global,
             has_non_utf8_refusal: wire.has_non_utf8_refusal,
             refusal_sites: Default::default(),
             call_relation_facts: None,
@@ -1359,6 +1601,7 @@ impl<'de> Deserialize<'de> for CodeQueryDiagnostic {
             related: wire.related,
             exhausted_roots: wire.exhausted_roots,
             withheld_rows_path: wire.withheld_rows_path,
+            ambiguity_sites: wire.ambiguity_sites,
             step_index: wire.step_index,
             step_op: wire.step_op,
             no_rows_reason: wire.no_rows_reason,
@@ -1404,6 +1647,7 @@ pub struct CodeQueryExecutionLimits {
     pub max_call_scanned_files: usize,
     pub max_call_scanned_source_bytes: usize,
     pub max_pipeline_rows: usize,
+    pub max_pipeline_bytes: usize,
     pub semantic: CodeQuerySemanticLimits,
     pub typestate: CodeQueryTypestateLimits,
     pub value_flow: CodeQueryValueFlowLimits,
@@ -1740,6 +1984,9 @@ pub struct CodeQueryBudgetedWork {
     /// anchor site) stays distinguishable from an absent measurement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_sites: Option<u64>,
+    /// Peak tracked bytes above the starting live charge for this execution.
+    #[serde(default)]
+    pub peak_tracked_bytes: usize,
 }
 
 /// Work admitted from recorded content reads and call answers.
@@ -1803,6 +2050,7 @@ impl Default for CodeQueryBudgetedWork {
             import_edges_resolved: 0,
             step_outputs: Some(Vec::new()),
             candidate_sites: Some(0),
+            peak_tracked_bytes: 0,
         }
     }
 }
@@ -1813,9 +2061,14 @@ impl CodeQueryBudgetedWork {
     /// Sums over-count whatever two units both reached, so a rule that widens
     /// when a sum reaches its cap widens more often than strictly necessary,
     /// never less. The per-step counts of a sum with an unknown side are
-    /// unknown.
+    /// unknown. An execution that counted its steps has one count per plan
+    /// node, so empty counts are those of [`Default`], the identity of a sum,
+    /// and add as nothing.
     pub fn saturating_add(&self, other: &Self) -> Self {
         let step_outputs = match (&self.step_outputs, &other.step_outputs) {
+            (Some(empty), Some(counts)) | (Some(counts), Some(empty)) if empty.is_empty() => {
+                Some(counts.clone())
+            }
             (Some(left), Some(right)) => {
                 assert_eq!(
                     left.len(),
@@ -1845,6 +2098,7 @@ impl CodeQueryBudgetedWork {
                 .candidate_sites
                 .zip(other.candidate_sites)
                 .map(|(left, right)| left.saturating_add(right)),
+            peak_tracked_bytes: self.peak_tracked_bytes.max(other.peak_tracked_bytes),
         }
     }
 
@@ -2274,6 +2528,8 @@ impl Default for CodeQueryExecutionLimits {
             max_call_scanned_files: MAX_CALL_SCANNED_FILES,
             max_call_scanned_source_bytes: MAX_CALL_SCANNED_SOURCE_BYTES,
             max_pipeline_rows: MAX_PIPELINE_ROWS,
+            max_pipeline_bytes:
+                brokk_bifrost_core::execution_memory_budget::DEFAULT_POLICY_EXECUTION_MEMORY_LIMIT_BYTES,
             semantic: CodeQuerySemanticLimits::default(),
             typestate: CodeQueryTypestateLimits::default(),
             value_flow: CodeQueryValueFlowLimits::default(),

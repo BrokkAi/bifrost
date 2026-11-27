@@ -47,6 +47,7 @@ use brokk_bifrost_analysis::analyzer::semantic_model::DependencyDiscoveryProfile
 use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackAdapter;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackDiagnostic;
+use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackDiagnosticFields;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackDiagnosticSeverity;
 
@@ -1782,6 +1783,7 @@ impl DependencyPackAdapter for CppDependencyPackAdapter {
             members.push(MemberFact {
                 target_independent: None,
                 inherent_impl_self_arguments: None,
+                inherent_impl_bounds: None,
                 implemented_trait: None,
                 self_form: None,
                 non_overridable: None,
@@ -1848,6 +1850,7 @@ impl DependencyPackAdapter for CppDependencyPackAdapter {
                     drop_effects: None,
                     drop_review: None,
                     interior_mutability: None,
+                    storage_exclusivity: None,
                 });
             }
         }
@@ -2045,16 +2048,18 @@ pub fn resolve_cpp_semantic_pack_dependencies(
         });
     }
     if dependency_limit_hit {
-        diagnostics.push(DependencyPackDiagnostic {
-            severity: DependencyPackDiagnosticSeverity::Error,
-            code: "limit.dependencies".to_owned(),
-            dependency_id: None,
-            location: None,
-            message: format!(
-                "C++ header discovery exceeded dependency limit {}",
-                limits.max_dependencies
-            ),
-        });
+        diagnostics.push(DependencyPackDiagnostic::new(
+            DependencyPackDiagnosticFields {
+                severity: DependencyPackDiagnosticSeverity::Error,
+                code: "limit.dependencies".to_owned(),
+                dependency_id: None,
+                location: None,
+                message: format!(
+                    "C++ header discovery exceeded dependency limit {}",
+                    limits.max_dependencies
+                ),
+            },
+        ));
     }
     let (diagnostics, mut suppressed_diagnostics) = diagnostics.finish();
     // Dependencies dropped by the dependency limit are not diagnostics. They
@@ -2237,13 +2242,13 @@ fn header_discovery_failed(
     location: Option<&Path>,
     message: impl Into<String>,
 ) -> DependencyPackDiagnostic {
-    DependencyPackDiagnostic {
+    DependencyPackDiagnostic::new(DependencyPackDiagnosticFields {
         severity: DependencyPackDiagnosticSeverity::Error,
         code: "cpp.header_discovery_failed".to_owned(),
         dependency_id: None,
         location: location.map(|path| path.to_string_lossy().into_owned()),
         message: message.into(),
-    }
+    })
 }
 
 enum HeaderDiscoveryError {
@@ -3299,6 +3304,7 @@ mod tests {
                 drop_effects: None,
                 drop_review: None,
                 interior_mutability: None,
+                storage_exclusivity: None,
             }) if basic_string_members.iter().any(|candidate| candidate.id == *member)
         ));
         let string_alias = types
@@ -4024,6 +4030,7 @@ mod tests {
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default())
             .expect("ephemeral catalog");
         let activation = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
@@ -4153,6 +4160,7 @@ mod tests {
             .expect("ephemeral catalog");
         let cancellation = CancellationToken::new();
         let activation = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
@@ -4884,6 +4892,7 @@ mod tests {
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default())
             .expect("ephemeral catalog");
         let activation = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))

@@ -420,13 +420,17 @@ impl MacroFrontOutput {
         self.stage.backing.bytes()
     }
 
-    pub(super) fn restore(&self, operation: &SelectedResolutionOperation<'_, '_>) -> Result<()> {
+    pub(super) fn restore(
+        &self,
+        operation: &SelectedResolutionOperation<'_, '_>,
+        cap: &super::super::resolution_selection::MacroFrontierStagingCap<'_, '_>,
+    ) -> Result<()> {
         assert!(
             operation.macro_front_is_pristine(),
             "front restoration requires pristine SQL and ready bookkeeping"
         );
         let inventory = &operation.ready.inventory;
-        inventory.with_owned_temp_transaction(|connection| {
+        inventory.with_macro_frontier_temp_transaction(cap, |connection| {
             for table in &self.stage.tables {
                 table.restore(connection)?;
             }
@@ -445,7 +449,7 @@ impl MacroFrontOutput {
             }
             Ok(super::super::resolution_selection::SelectedResolutionTempTransaction::Commit(()))
         })?;
-        inventory.note_restored_macro_stage();
+        inventory.note_restored_macro_stage(cap);
         Ok(())
     }
 }

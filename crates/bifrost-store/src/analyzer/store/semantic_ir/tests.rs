@@ -1001,6 +1001,18 @@ mod row_fixture {
                 point: pt(3),
             },
         ];
+        p0.program_point_sources = vec![
+            crate::analyzer::semantic::ProgramPointSourceSite {
+                source: sm(3),
+                evidence: ev(3),
+                point: pt(0),
+            },
+            crate::analyzer::semantic::ProgramPointSourceSite {
+                source: sm(4),
+                evidence: ev(3),
+                point: pt(3),
+            },
+        ];
         p0.loop_sites = vec![LoopSite {
             source: sm(1),
             evidence: ev(2),
@@ -1025,6 +1037,12 @@ mod row_fixture {
                 proof: ProofStatus::Proven,
                 completeness: EvidenceCompleteness::Partial("partial reason".into()),
                 sources: vec![sm(1)].into(),
+            },
+            Evidence {
+                id: ev(3),
+                proof: ProofStatus::Proven,
+                completeness: EvidenceCompleteness::Complete,
+                sources: vec![sm(3), sm(4)].into(),
             },
         ];
         let every_impact = SemanticGapImpact::ALL
@@ -2450,8 +2468,16 @@ mod row_fixture {
         store
             .ensure_semantic_ir_producer_epoch(LANG, EPOCH)
             .unwrap();
-        let oid = Oid::hash_object(git2::ObjectType::Blob, seed.as_bytes()).unwrap();
         let mut conn = store.conn.lock().unwrap();
+        insert_rows(&mut conn, seed, prepared)
+    }
+
+    pub(super) fn insert_rows(
+        conn: &mut rusqlite::Connection,
+        seed: &str,
+        prepared: &PreparedSemanticIr,
+    ) -> (Oid, i64) {
+        let oid = Oid::hash_object(git2::ObjectType::Blob, seed.as_bytes()).unwrap();
         conn.execute(
             "INSERT INTO blobs(blob_oid, lang, generation) VALUES(?1, ?2, 1)",
             params![oid.to_string(), LANG],
@@ -2472,6 +2498,30 @@ mod row_fixture {
         tx.commit().unwrap();
         (oid, blob_id)
     }
+}
+
+#[test]
+fn semantic_ir_point_sources_survive_store_reopen() {
+    use row_fixture::{EPOCH, LANG, expected_decoded_parts, fixture, insert_rows, prepare};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("point-sources.db");
+    let fixture = fixture();
+    let blob_id = {
+        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        store
+            .ensure_semantic_ir_producer_epoch(LANG, EPOCH)
+            .unwrap();
+        let prepared = prepare(&fixture);
+        store
+            .conn
+            .execute_fixture(move |conn| insert_rows(conn, "point sources reopen", &prepared).1)
+    };
+    let store = AnalyzerStore::open_persistent(&path).unwrap();
+    let decoded = store.read_semantic_ir(blob_id, &fixture.scope).unwrap();
+    let expected = expected_decoded_parts(&fixture);
+    assert_eq!(format!("{decoded:#?}"), format!("{expected:#?}"));
+    assert_eq!(decoded[0].program_point_sources.len(), 2);
 }
 
 /// The rows of every table and every variant read back as the procedures and
@@ -3796,13 +3846,36 @@ fn candidate_macro_rows_have_one_guarded_reader() {
                 && reference
                     .bytes()
                     .all(|byte| byte.is_ascii_lowercase() || byte == b'_'))
+                || (self.file.ends_with("/store/semantic_ir/tests.rs")
+                    && self.function == "candidate_macro_rows_cascade_with_publication_deletion"
+                    && reference == "candidate_macro_semantic_ir_program_point_sources")
                 || (self
                     .file
                     .ends_with("/tests/suite_persistence/source_preserving_producer_upgrade.rs")
                     && self.function == "rust_producer_upgrades_preserve_source"
                     && reference == "candidate_macro_semantic_ir_candidates");
+            // GC counts physical rows to estimate the cost of a cascade.
+            // cache_blob_cost.rs:120 builds COUNT queries for background_blob_rows
+            // (:29). Its only production callers are the active and stale GC
+            // admission checks (core/cache_gc.rs:1872 and store/cache_gc.rs:369
+            // at 651f8b29b103). It never decodes or selects IR facts.
+            // The fixture only seeds rows.
+            let gc_sizing = (self.file.ends_with("/bifrost-core/src/cache_blob_cost.rs")
+                && self.function == "semantic_ir_fk_probe_rows_sql"
+                && reference == "candidate_macro_semantic_ir_")
+                || (self.file.ends_with("/bifrost-core/src/cache_gc.rs")
+                    && self.function == "background_collection_defers_repeated_semantic_ir_probes"
+                    && reference
+                        .split(';')
+                        .filter(|statement| statement.contains("candidate_macro_semantic_ir_"))
+                        .all(|statement| {
+                            statement
+                                .trim_start()
+                                .starts_with("INSERT INTO candidate_macro_semantic_ir_")
+                        }));
             let allowed = downgrade
                 || publication_audit
+                || gc_sizing
                 || (codec
                     && matches!(
                         self.function.as_str(),
@@ -3834,7 +3907,12 @@ fn candidate_macro_rows_have_one_guarded_reader() {
                             | "guarded_pattern_gap_upgrade_preserves_both_namespaces"
                             | "guard_value_comparison_migration_preserves_legacy_rows"
                             | "actual_borrow_migration_upgrades_a_populated_comparison_cache"
-                    ));
+                    ))
+                || (self.file.ends_with("/bifrost-tools/src/engine_tests/derivation_identity_upgrade.rs")
+                    // The populated 405 upgrade proof names every table that a
+                    // later migration creates empty.
+                    && self.function
+                        == "populated_405_upgrade_clears_only_derived_closure_and_rebuilds_identities");
             if !allowed {
                 self.violations
                     .push(format!("{}::{}: {reference}", self.file, self.function));
@@ -3952,6 +4030,7 @@ fn candidate_macro_rows_cascade_with_publication_deletion() {
     use row_fixture::{EPOCH, fixture, insert};
 
     let mut fixture = fixture();
+    let source_sites = fixture.parts[0].program_point_sources.len();
     let alternate = fixture.parts[0].clone();
     let record =
         crate::analyzer::semantic::CandidateRecord::same_call(&alternate, CallSiteId::new(0));
@@ -3976,8 +4055,8 @@ fn candidate_macro_rows_cascade_with_publication_deletion() {
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
-    // 0338 adds nodes, actions, owners, anchors, projections and projection members.
-    assert_eq!(tables.len(), 56, "all guarded tables are present");
+    // Includes the producer-attested point-source relation in both namespaces.
+    assert_eq!(tables.len(), 57, "all guarded tables are present");
     let counts = tables
         .iter()
         .map(|table| {
@@ -3992,6 +4071,13 @@ fn candidate_macro_rows_cascade_with_publication_deletion() {
         })
         .collect::<Vec<_>>();
     assert!(counts.iter().any(|(_, count)| *count > 0), "{counts:?}");
+    assert_eq!(
+        counts
+            .iter()
+            .find(|(table, _)| table.as_str() == "candidate_macro_semantic_ir_program_point_sources")
+            .map(|(_, count)| *count),
+        Some(source_sites as i64)
+    );
 
     conn.execute(
         "DELETE FROM semantic_ir_publications WHERE blob_id=?1",

@@ -730,6 +730,7 @@ impl CodeUnitIndex for RubyAnalyzer {
     brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
         fn owns_source_file(&self, file: &ProjectFile) -> bool;
         fn indexed_source_files(&self) -> brokk_bifrost_analysis::analyzer::QueryBatch<ProjectFile>;
+        fn known_refused_sources(&self) -> Vec<(Language, brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedFile)>;
     }
 
     brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
@@ -1171,7 +1172,48 @@ static RUBY_USAGE_STRATEGY: RubyUsageGraphStrategy = RubyUsageGraphStrategy::new
 #[doc(hidden)]
 pub struct RubySupport;
 
+struct PreparedResultUse(RubyCallResultUseIndex);
+
+impl brokk_bifrost_analysis::analyzer::usages::effects::PreparedCallResultUse
+    for PreparedResultUse
+{
+    fn at_span(
+        &self,
+        start_byte: usize,
+        end_byte: usize,
+    ) -> Result<
+        &brokk_bifrost_analysis::analyzer::CallResultUseSite,
+        brokk_bifrost_analysis::analyzer::CallResultUseOpenReason,
+    > {
+        self.0.at_span(start_byte, end_byte)
+    }
+}
+
 impl LanguageSupport for RubySupport {
+    fn declared_scalar_types(
+        &self,
+        procedure: &brokk_bifrost_analysis::analyzer::semantic::ProcedureHandle,
+        prepared: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+    ) -> Option<
+        Vec<(
+            brokk_bifrost_analysis::analyzer::semantic::ValueId,
+            brokk_bifrost_analysis::analyzer::declared_scalar::DeclaredScalarType,
+        )>,
+    > {
+        Some(ruby_declared_scalar_types(procedure, prepared))
+    }
+
+    fn prepare_call_result_use(
+        &self,
+        root: tree_sitter::Node<'_>,
+        source: &str,
+    ) -> Option<Box<dyn brokk_bifrost_analysis::analyzer::usages::effects::PreparedCallResultUse>>
+    {
+        Some(Box::new(PreparedResultUse(RubyCallResultUseIndex::new(
+            root, source,
+        ))))
+    }
+
     fn identity_transparent_wrapper_kinds(&self) -> &'static [&'static str] {
         &["parenthesized_statements"]
     }
@@ -1746,10 +1788,6 @@ mod dependency_packs {
     impl DependencyResolver for RubyDependencyResolver {
         fn is_discovery_candidate(&self, rel_path: &std::path::Path) -> bool {
             super::dependency_evidence::is_ruby_dependency_input(rel_path)
-        }
-
-        fn diagnostic_follows_recorded_reads(&self, code: &str) -> bool {
-            super::dependency_discovery::diagnostic_follows_recorded_reads(code)
         }
 
         fn adapter(&self) -> &'static dyn DependencyPackAdapter {

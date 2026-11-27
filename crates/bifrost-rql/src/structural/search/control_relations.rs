@@ -57,6 +57,9 @@ use brokk_bifrost_core::analyzer::structural::control_relation::{
     ALL_CONTROL_RELATION_KINDS, ControlExitPartition, ControlRelationKind,
 };
 use brokk_bifrost_core::analyzer::structural::flow_state::FlowCertainty;
+use brokk_bifrost_core::execution_memory_budget::{
+    ExecutionMemoryBudget, MemoryBudgetExceeded, MemoryReservation,
+};
 use brokk_bifrost_rql::ControlRelationFilter;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -183,12 +186,93 @@ impl AncestorTree {
     }
 }
 
+/// Request-local endpoint keys supplied by a guarded relational consumer.
+/// Source is always bound. An absent target map denotes all live targets.
+#[derive(Debug)]
+pub struct ControlReachesDemand {
+    sources: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    targets: Option<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>>,
+    reservation: MemoryReservation,
+}
+
+impl ControlReachesDemand {
+    pub fn new(
+        bind_targets: bool,
+        memory: Arc<ExecutionMemoryBudget>,
+    ) -> Result<Self, MemoryBudgetExceeded> {
+        let mut reservation = MemoryReservation::new(memory);
+        reservation.reserve(brokk_bifrost_core::allocation_size::allocation_size(
+            std::mem::size_of::<Self>() + 16,
+        ))?;
+        Ok(Self {
+            sources: Default::default(),
+            targets: bind_targets.then(Default::default),
+            reservation,
+        })
+    }
+
+    /// A globally compared stable wire ID. The empty key cannot name a file.
+    pub fn insert_global(&mut self, target: bool, point: &str) -> Result<(), MemoryBudgetExceeded> {
+        self.insert(target, "", point)
+    }
+
+    pub fn insert(
+        &mut self,
+        target: bool,
+        path: &str,
+        point: &str,
+    ) -> Result<(), MemoryBudgetExceeded> {
+        let axis = if target {
+            self.targets.as_mut().expect("the target axis is bound")
+        } else {
+            &mut self.sources
+        };
+        if axis.get(path).is_some_and(|points| points.contains(point)) {
+            return Ok(());
+        }
+        // Reserve owned text and a conservative B-tree node allowance before
+        // allocating. Charge each key independently, including split space.
+        self.reservation.reserve(point.len().saturating_add(512))?;
+        if !axis.contains_key(path) {
+            self.reservation.reserve(path.len().saturating_add(1024))?;
+            axis.insert(path.into(), Default::default());
+        }
+        axis.get_mut(path)
+            .expect("path is present")
+            .insert(point.into());
+        Ok(())
+    }
+
+    /// Canonical per-file continuation input, including the unbound target tag.
+    pub fn file_digest(&self, path: &str) -> crate::analyzer::semantic::StableDigest {
+        let mut digest = LengthDelimitedDigest::new(b"bifrost.rql.control-reaches.demand.v1");
+        digest.push(path.as_bytes());
+        for axis in [Some(&self.sources), self.targets.as_ref()] {
+            match axis {
+                Some(axis) => {
+                    digest.push(b"bound");
+                    for scope in ["", path] {
+                        let points = axis.get(scope);
+                        digest.push(&points.map_or(0, |points| points.len() as u64).to_le_bytes());
+                        for point in points.into_iter().flatten() {
+                            digest.push(point.as_bytes());
+                        }
+                    }
+                }
+                None => digest.push(b"unbound"),
+            }
+        }
+        digest.finish()
+    }
+}
+
 #[derive(Debug)]
 enum CompactControlRelation {
     Reachable {
         entry: ProgramPointId,
     },
     Reaches {
+        sources: Option<Box<[ProgramPointId]>>,
         words: Box<[u64]>,
         words_per_source: usize,
         sources_done: usize,
@@ -252,6 +336,7 @@ pub(super) struct ProcedureControlRelations {
     resident_bytes: usize,
     reaches_allocations: usize,
     dependence_allocations: usize,
+    _demand_memory: Option<MemoryReservation>,
 }
 
 impl std::ops::Deref for ProcedureControlRelations {
@@ -424,6 +509,7 @@ fn control_relations_for_procedure(
                         let words = vec![0; word_count].into_boxed_slice();
                         reaches_allocations += 1;
                         families.push(CompactControlRelation::Reaches {
+                            sources: None,
                             words,
                             words_per_source,
                             sources_done: 0,
@@ -702,6 +788,7 @@ fn control_relations_for_procedure(
         resident_bytes,
         reaches_allocations,
         dependence_allocations,
+        _demand_memory: None,
     }
 }
 
@@ -827,6 +914,10 @@ impl ControlRelationRows {
                     Some((_, _, _, _, total)) => total,
                     None => match self.relations.families.get(self.family) {
                         Some(CompactControlRelation::Reachable { .. }) => Some(1),
+                        Some(CompactControlRelation::Reaches {
+                            sources: Some(sources),
+                            ..
+                        }) => Some(sources.len()),
                         Some(CompactControlRelation::Loops { entries, .. }) => Some(entries.len()),
                         Some(_) => Some(self.relations.live.len()),
                         None => None,
@@ -902,10 +993,12 @@ impl ControlRelationRows {
                     found
                 }
                 CompactControlRelation::Reaches {
+                    sources,
                     words,
                     words_per_source,
                     sources_done,
                 } => {
+                    let sources = sources.as_deref().unwrap_or(live);
                     let mut found = None;
                     while self.source < *sources_done {
                         while self.target < live.len() {
@@ -917,7 +1010,7 @@ impl ControlRelationRows {
                                 != 0
                             {
                                 found = Some((
-                                    live[self.source],
+                                    sources[self.source],
                                     live[target],
                                     None,
                                     FlowCertainty::Exact,
@@ -1067,11 +1160,33 @@ fn control_relation_checkpoint(
 /// The request token, including its deadline, is the only work stop.
 #[derive(Default)]
 pub(super) struct ControlRelationTraversalCache {
+    pub(super) reporting: ControlRelationReportingState,
     procedures: CaptureScopedMemo<HashMap<(ProcedureHandle, u8), Arc<ProcedureControlRelations>>>,
-    reported: HashSet<(String, &'static str, u8)>,
     // The shared algorithms' default has no practical visit cap. This ledger
     // measures work; it must never refuse graph visits (#13216).
     budget: CfgAlgorithmBudget,
+}
+
+#[derive(Default)]
+pub(super) struct ControlRelationReportingState {
+    reported: HashSet<(String, &'static str, u8)>,
+}
+
+enum DemandDeriveError {
+    Memory(MemoryBudgetExceeded),
+    Cfg(CfgAlgorithmError<ProgramPointId>),
+}
+
+impl From<MemoryBudgetExceeded> for DemandDeriveError {
+    fn from(error: MemoryBudgetExceeded) -> Self {
+        Self::Memory(error)
+    }
+}
+
+impl From<CfgAlgorithmError<ProgramPointId>> for DemandDeriveError {
+    fn from(error: CfgAlgorithmError<ProgramPointId>) -> Self {
+        Self::Cfg(error)
+    }
 }
 
 impl ControlRelationTraversalCache {
@@ -1080,6 +1195,173 @@ impl ControlRelationTraversalCache {
     /// remain cumulative.
     pub(super) fn release_file_window(&mut self) {
         self.procedures = CaptureScopedMemo::default();
+    }
+
+    /// Build one rectangular reaches product outside the full-relation memo.
+    pub(super) fn for_demand(
+        &mut self,
+        handle: &ProcedureHandle,
+        path: &str,
+        generation: u64,
+        demand: &ControlReachesDemand,
+        cancellation: &CancellationToken,
+        memory: &Arc<ExecutionMemoryBudget>,
+    ) -> Result<Arc<ProcedureControlRelations>, MemoryBudgetExceeded> {
+        let sources = [demand.sources.get(""), demand.sources.get(path)];
+        let targets = demand
+            .targets
+            .as_ref()
+            .map(|targets| [targets.get(""), targets.get(path)]);
+        self.demanded_reaches(handle, generation, sources, targets, cancellation, memory)
+    }
+
+    fn demanded_reaches(
+        &mut self,
+        handle: &ProcedureHandle,
+        generation: u64,
+        source_keys: [Option<&std::collections::BTreeSet<String>>; 2],
+        target_keys: Option<[Option<&std::collections::BTreeSet<String>>; 2]>,
+        cancellation: &CancellationToken,
+        memory: &Arc<ExecutionMemoryBudget>,
+    ) -> Result<Arc<ProcedureControlRelations>, MemoryBudgetExceeded> {
+        let procedure = handle.semantics();
+        let n = procedure.points().len();
+        let mut retained = MemoryReservation::new(Arc::clone(memory));
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        retained.reserve(
+            allocation_size(std::mem::size_of::<ProcedureControlRelations>() + 16)
+                + allocation_size(std::mem::size_of::<ControlRelationMetadata>() + 16)
+                + allocation_size(std::mem::size_of::<ControlRelationExpansionMetadata>() + 16)
+                + allocation_size(std::mem::size_of::<CompactControlRelation>())
+                + allocation_size(std::mem::size_of::<ControlRelationIncompleteReason>()),
+        )?;
+        let mut scratch = MemoryReservation::new(Arc::clone(memory));
+        let mut request = CfgAlgorithmRequest::new(&mut self.budget, cancellation);
+        let mut sources = Vec::new();
+        let mut targets = Vec::new();
+        let mut words = Vec::new();
+        let mut reasons = Vec::with_capacity(1);
+        let mut words_per_source = 0;
+        let mut sources_done = 0;
+        let mut stop = None;
+        let empty = |keys: &[Option<&std::collections::BTreeSet<String>>; 2]| {
+            keys.iter().flatten().all(|set| set.is_empty())
+        };
+        let empty = empty(&source_keys) || target_keys.as_ref().is_some_and(empty);
+        let mut derive = || -> Result<(), DemandDeriveError> {
+            control_relation_checkpoint(&request)?;
+            if empty {
+                return Ok(());
+            }
+            // The shared DFS uses a dense membership and a geometrically grown
+            // stack. Entry membership survives the per-start walk.
+            let point_bytes = std::mem::size_of::<ProgramPointId>();
+            let stack_capacity = n.max(4).checked_next_power_of_two().unwrap_or(usize::MAX);
+            scratch.reserve(
+                allocation_size(n)
+                    .saturating_mul(2)
+                    .saturating_add(allocation_size(stack_capacity.saturating_mul(point_bytes)))
+                    .saturating_add(128), // transient wire digest string
+            )?;
+            retained.reserve(allocation_size(n.saturating_mul(point_bytes)).saturating_mul(2))?;
+            sources.reserve_exact(n);
+            targets.reserve_exact(n);
+            let entry = procedure.entry_point();
+            let live = forward_reachability(procedure, entry, &mut request)?;
+            for (index, &is_live) in live.membership().iter().enumerate() {
+                control_relation_checkpoint(&request)?;
+                if !is_live {
+                    continue;
+                }
+                let id = ProgramPointId::try_from_index(index).expect("validated point fits u32");
+                let wire = super::semantic::program_point_wire_id(
+                    &handle.point_handle(id).expect("procedure owns point"),
+                );
+                if source_keys
+                    .iter()
+                    .flatten()
+                    .any(|keys| keys.contains(&wire))
+                {
+                    sources.push(id);
+                }
+                if target_keys
+                    .is_none_or(|keys| keys.iter().flatten().any(|keys| keys.contains(&wire)))
+                {
+                    targets.push(id);
+                }
+            }
+            if sources.is_empty() || targets.is_empty() {
+                sources.clear();
+                targets.clear();
+                return Ok(());
+            }
+            words_per_source = targets.len().div_ceil(64);
+            let len = sources.len().saturating_mul(words_per_source);
+            retained.reserve(allocation_size(
+                len.saturating_mul(std::mem::size_of::<u64>()),
+            ))?;
+            words = vec![0; len];
+            for (s, &source) in sources.iter().enumerate() {
+                control_relation_checkpoint(&request)?;
+                let walked;
+                let reached = if source == entry {
+                    &live
+                } else {
+                    walked = forward_reachability(procedure, source, &mut request)?;
+                    &walked
+                };
+                for (t, &target) in targets.iter().enumerate() {
+                    control_relation_checkpoint(&request)?;
+                    if source != target && reached.contains(procedure, target) {
+                        words[s * words_per_source + t / 64] |= 1 << (t % 64);
+                    }
+                }
+                sources_done += 1;
+            }
+            Ok(())
+        };
+        match derive() {
+            Ok(()) => {}
+            Err(DemandDeriveError::Memory(exceeded)) => return Err(exceeded),
+            Err(DemandDeriveError::Cfg(CfgAlgorithmError::Cancelled { work })) => {
+                stop = Some(work);
+            }
+            Err(DemandDeriveError::Cfg(error)) => {
+                unreachable!("validated CFG and telemetry-only budget: {error:?}");
+            }
+        }
+        if let Some(work) = stop {
+            reasons.push(ControlRelationIncompleteReason::Stopped {
+                cause: if cancellation.is_timed_out() {
+                    ControlRelationStop::Deadline
+                } else {
+                    ControlRelationStop::Cancelled
+                },
+                relations: 1 << (ControlRelationKind::Reaches as u8),
+                work,
+                sources_done,
+                rows_produced: None,
+                sources_total: Some(sources.len()),
+            });
+        }
+        Ok(Arc::new(ProcedureControlRelations {
+            metadata: Arc::new(ControlRelationMetadata {
+                completeness: ControlRelationCompleteness::from_reasons(reasons),
+                generation,
+            }),
+            live: targets.into_boxed_slice(),
+            families: vec![CompactControlRelation::Reaches {
+                sources: Some(sources.into_boxed_slice()),
+                words: words.into_boxed_slice(),
+                words_per_source,
+                sources_done,
+            }],
+            ancestor_workspace: Mutex::new(Some(Vec::new())),
+            resident_bytes: 0,
+            reaches_allocations: usize::from(words_per_source != 0),
+            dependence_allocations: 0,
+            _demand_memory: Some(retained),
+        }))
     }
 
     pub(super) fn for_procedure(
@@ -1193,7 +1475,11 @@ impl ControlRelationTraversalCache {
                 ControlRelationIncompleteReason::Stopped { relations, .. } => *relations,
                 _ => 0,
             };
-            if !self.reported.insert((subject.to_string(), detail, family)) {
+            if !self
+                .reporting
+                .reported
+                .insert((subject.to_string(), detail, family))
+            {
                 continue;
             }
             let work_detail = match reason {
@@ -1217,6 +1503,8 @@ impl ControlRelationTraversalCache {
             diagnostics.push(super::QueryExecutionState::diagnostic(
                 analyzer,
                 CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                    origin_paths: super::DiagnosticOriginPaths::Global,
+                    ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
                     call_relation_facts: None,
@@ -1332,7 +1620,7 @@ pub(super) struct ControlRelationValue {
     pub(super) row: ControlRelationRow,
     pub(super) file: ProjectFile,
     range: Range,
-    public: CodeQueryControlRelation,
+    pub(super) public: CodeQueryControlRelation,
 }
 
 impl ControlRelationValue {
@@ -1579,6 +1867,7 @@ mod tests {
             resident_bytes: 0,
             reaches_allocations: 0,
             dependence_allocations: 0,
+            _demand_memory: None,
             metadata: Arc::new(ControlRelationMetadata {
                 completeness: ControlRelationCompleteness {
                     reasons: vec![
@@ -1651,6 +1940,7 @@ mod tests {
             facts,
             fact_match,
             python_import: None,
+            memory: Default::default(),
         };
         let mut semantic = super::super::semantic::SemanticQueryContext::new(
             &workspace,
@@ -1663,6 +1953,125 @@ mod tests {
             .try_into()
             .expect("one subject procedure");
         run(workspace.analyzer(), &mut semantic, procedure);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15414: sparse endpoint requests preserve CFG paths and cannot contaminate full reaches"
+    )]
+    fn demanded_reaches_matches_the_full_relation_and_releases_its_grant() {
+        let source = "fn opaque(x: i32) -> i32 { x }\n\
+            fn subject(mut value: i32, flag: bool) -> i32 {\n\
+            if flag { value = opaque(value); } else { value += 4; }\n\
+            while value < 10 { if value == 7 { break; } value += 1; }\n\
+            return value; value += 100;\n}";
+        with_rust_procedure(source, |analyzer, semantic, procedure| {
+            let token = CancellationToken::new();
+            let filter = ControlRelationFilter {
+                relations: vec![ControlRelationKind::Reaches],
+                ..Default::default()
+            };
+            let mut cache = ControlRelationTraversalCache::default();
+            let full = cache.for_procedure(analyzer, semantic, &procedure, 0, &filter, None);
+            let rows = |derived| {
+                ControlRelationRows::new(derived, procedure.clone(), token.clone())
+                    .map(|row| row.unwrap().row)
+                    .collect::<Vec<_>>()
+            };
+            let all = rows(Arc::clone(&full));
+            assert!(all.len() > 10);
+            assert!(all.iter().all(|row| row.source != row.target));
+            let path = "subject.rs";
+            let wire = |point| {
+                super::super::semantic::program_point_wire_id(
+                    &procedure.handle.point_handle(point).unwrap(),
+                )
+            };
+            let entry = procedure.handle.semantics().entry_point();
+            let other = all.iter().find(|row| row.source != entry).unwrap();
+            let target = all.iter().rfind(|row| row.source == entry).unwrap().target;
+            let graph = procedure.handle.semantics();
+            let point_ids = (0..graph.points().len())
+                .map(|index| ProgramPointId::try_from_index(index).unwrap())
+                .collect::<Vec<_>>();
+            let exits = vec![graph.normal_exit_point(), graph.exceptional_exit_point()];
+            let memory = ExecutionMemoryBudget::new(1024 * 1024, None);
+
+            for (starts, ends, admitted_path) in [
+                (vec![entry], None, path),
+                (
+                    vec![entry, other.source],
+                    Some(vec![target, other.target]),
+                    path,
+                ),
+                (vec![other.source], Some(vec![other.target]), path),
+                (vec![entry], Some(vec![entry]), path),
+                (vec![target], Some(vec![entry]), path),
+                (point_ids, Some(exits), path),
+                (vec![], None, path),
+                (vec![entry], Some(vec![]), path),
+                (vec![entry], None, "other.rs"),
+                (vec![entry], None, path),
+            ] {
+                let mut demand =
+                    ControlReachesDemand::new(ends.is_some(), Arc::clone(&memory)).unwrap();
+                for &point in &starts {
+                    demand.insert(false, admitted_path, &wire(point)).unwrap();
+                }
+                for &point in ends.iter().flatten() {
+                    demand.insert(true, admitted_path, &wire(point)).unwrap();
+                }
+                let limited = cache
+                    .for_demand(&procedure.handle, path, 0, &demand, &token, &memory)
+                    .unwrap();
+                assert!(limited.completeness.covers(ControlRelationKind::Reaches));
+                let expected: Vec<_> = all
+                    .iter()
+                    .filter(|row| {
+                        admitted_path == path
+                            && starts.contains(&row.source)
+                            && ends.as_ref().is_none_or(|ends| ends.contains(&row.target))
+                    })
+                    .cloned()
+                    .collect();
+                assert_eq!(rows(limited), expected);
+            }
+            assert_eq!(memory.local_live_bytes(), 0);
+
+            let mut demand = ControlReachesDemand::new(false, Arc::clone(&memory)).unwrap();
+            demand.insert(false, path, &wire(entry)).unwrap();
+            let tiny = ExecutionMemoryBudget::new(512, None);
+            assert!(
+                cache
+                    .for_demand(&procedure.handle, path, 0, &demand, &token, &tiny)
+                    .is_err()
+            );
+            assert_eq!(tiny.local_live_bytes(), 0);
+
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            let stopped = cache
+                .for_demand(&procedure.handle, path, 0, &demand, &cancelled, &memory)
+                .unwrap();
+            assert!(!stopped.completeness.covers(ControlRelationKind::Reaches));
+            let stop = ControlRelationRows::new(stopped, procedure.clone(), cancelled)
+                .next()
+                .expect("typed stop")
+                .unwrap_err();
+            assert!(matches!(
+                stop.reason,
+                ControlRelationIncompleteReason::Stopped {
+                    cause: ControlRelationStop::Cancelled,
+                    ..
+                }
+            ));
+
+            let replayed = cache.for_procedure(analyzer, semantic, &procedure, 0, &filter, None);
+            assert!(Arc::ptr_eq(&full, &replayed));
+            assert_eq!(rows(replayed), all);
+            drop(demand);
+            assert_eq!(memory.local_live_bytes(), 0);
+        });
     }
 
     #[test]
@@ -2115,6 +2524,7 @@ mod tests {
                 resident_bytes: 0,
                 reaches_allocations: 0,
                 dependence_allocations: 0,
+                _demand_memory: None,
             });
             let mut rows = ControlRelationRows::new(
                 Arc::clone(&derived),

@@ -12,8 +12,12 @@ use crate::analyzer::common::language_for_file;
 use crate::analyzer::usages::get_definition::{
     DefinitionLookupOutcome, DefinitionLookupRequest, DefinitionLookupStatus,
     parse_tree_for_language, resolve_definition_batch_with_source,
+    resolve_definition_batch_with_source_within,
 };
 use brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause;
+use crate::cancellation::CancellationToken;
+use crate::hash::HashMap;
+use std::collections::BTreeSet;
 use crate::analyzer::{CodeUnit, IAnalyzer, Language, ProjectFile, Range};
 use crate::query::JavaRule;
 use brokk_bifrost_core::analyzer::model::SignatureMetadata;
@@ -29,7 +33,9 @@ use tree_sitter::{Node, Tree};
 
 use super::documentation_tags::{NamedTag, missing_tag, unknown_tag_ranges};
 use super::field_metadata::{FieldSite, field_sites};
-use super::language_rules::{LanguageRuleMatch, LanguageRuleMatches, UndecidedSite};
+use super::language_rules::{
+    LanguageRuleMatch, LanguageRuleMatches, ReferenceScanCharge, RuleReferenceScans, UndecidedSite,
+};
 
 const KNOWN_CHECKED_JDK_TYPES: &[&str] = &[
     "ClassNotFoundException",
@@ -95,6 +101,8 @@ pub(super) fn matches_for_file(
     file: &ProjectFile,
     source: &str,
     rule: JavaRule,
+    scans: &mut RuleReferenceScans<'_>,
+    write_sites: &mut JavaWriteSites,
 ) -> LanguageRuleMatches {
     if language_for_file(file) != Language::Java {
         return LanguageRuleMatches::default();
@@ -124,7 +132,16 @@ pub(super) fn matches_for_file(
     }
     let ranges = match rule {
         JavaRule::NonFinalImmutableField => {
-            non_final_immutable_fields(analyzer, file, &tree, source, &fields, &mut undecided)
+            non_final_immutable_fields(
+            analyzer,
+            file,
+            &tree,
+            source,
+            &fields,
+            scans,
+            write_sites,
+            &mut undecided,
+        )
         }
         JavaRule::NonPrivateField => non_private_fields(&tree, source, &fields),
         JavaRule::MisnamedConstant => misnamed_constants(&tree, source, &fields),
@@ -361,12 +378,15 @@ fn site_for_node<'s>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn non_final_immutable_fields(
     analyzer: &dyn IAnalyzer,
     file: &ProjectFile,
     tree: &Tree,
     source: &str,
     metadata_sites: &[FieldSite],
+    scans: &mut RuleReferenceScans<'_>,
+    write_sites: &mut JavaWriteSites,
     undecided: &mut Vec<UndecidedSite>,
 ) -> Vec<Range> {
     let candidates = java_field_sites(tree, source, metadata_sites)
@@ -375,61 +395,52 @@ fn non_final_immutable_fields(
         .filter(|field| !field.metadata.field_is_final())
         .filter(|field| is_immutable_type(&field.metadata))
         .collect::<Vec<_>>();
-    let writes = later_writes(&candidates, tree.root_node(), source);
-    let outcomes = if writes.is_empty() {
-        Vec::new()
-    } else {
-        resolve_definition_batch_with_source(
-            analyzer,
-            writes
-                .iter()
-                .map(|(_, target)| DefinitionLookupRequest {
-                    file: file.clone(),
-                    line: None,
-                    column: None,
-                    start_byte: Some(target.start_byte()),
-                    end_byte: Some(target.end_byte()),
-                })
-                .collect(),
-            file.clone(),
-            Arc::from(source),
-        )
-    };
-    assert_eq!(
-        outcomes.len(),
-        writes.len(),
-        "one definition outcome per written name"
-    );
-    // Per candidate: whether a later write proved it mutable, else every write
-    // that could not be decided, each with its own cause.
+    // Per candidate: whether a write proved it mutable, else every write that
+    // could not be decided, each with its own cause.
     let mut mutated = vec![false; candidates.len()];
     let mut unsettled: Vec<Vec<UndecidedSite>> = candidates.iter().map(|_| Vec::new()).collect();
-    for ((candidate, target), outcome) in writes.iter().zip(&outcomes) {
-        let unit = &candidates[*candidate].unit;
-        let resolved = outcome.status == DefinitionLookupStatus::Resolved;
-        if resolved && outcome.definitions.as_slice() == std::slice::from_ref(unit) {
-            mutated[*candidate] = true;
-            continue;
-        }
-        if resolved && !outcome.definitions.contains(unit) {
-            // A shadowing local or parameter, or another object's field.
-            continue;
-        }
-        let reason = if resolved {
-            "a later write names this field among several declarations"
-        } else {
-            "a later write to a field of this name did not resolve"
-        };
-        let range = node_range(*target);
-        let site = match lookup_stop(outcome) {
-            Some(cause) => {
-                analyzer.mark_execution_dependent();
-                UndecidedSite::stopped(range, reason, cause)
-            }
-            None => UndecidedSite::at(range, reason),
-        };
-        unsettled[*candidate].push(site);
+    let units = candidates.iter().map(|field| &field.unit).collect::<Vec<_>>();
+    let writes = later_writes(&candidates, tree.root_node(), source)
+        .into_iter()
+        .map(|(candidate, target)| (candidate, node_range(target)))
+        .collect::<Vec<_>>();
+    write_sites.resolve(analyzer, scans.cancellation, file, source, writes.iter().map(|(_, range)| *range));
+    for (candidate, range) in writes {
+        write_sites.settle(
+            analyzer,
+            file,
+            range,
+            units[candidate],
+            range,
+            SAME_FILE_WRITE,
+            &mut mutated[candidate],
+            &mut unsettled[candidate],
+        );
     }
+    // A private field is visible only inside its top-level class, which is
+    // this file. Any other field may be written from another file.
+    let exposed = candidates
+        .iter()
+        .enumerate()
+        .filter(|(index, field)| {
+            !mutated[*index]
+                && unsettled[*index].is_empty()
+                && field.metadata.callable_declared_visibility()
+                    != Some(DeclaredVisibility::Private)
+        })
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    settle_writes_in_other_files(
+        analyzer,
+        file,
+        source,
+        &candidates,
+        &exposed,
+        scans,
+        write_sites,
+        &mut mutated,
+        &mut unsettled,
+    );
     let mut ranges = Vec::new();
     for ((field, mutated), unsettled) in candidates.iter().zip(mutated).zip(unsettled) {
         if mutated {
@@ -442,6 +453,379 @@ fn non_final_immutable_fields(
         }
     }
     ranges
+}
+
+/// The write sites the Java field rules read, kept for one query so that a
+/// file is read, parsed and charged once, and each written name resolved
+/// once, however many declaring files ask about it.
+#[derive(Default)]
+pub(super) struct JavaWriteSites {
+    files: HashMap<ProjectFile, FileWriteSites>,
+    resolutions: HashMap<(ProjectFile, usize, usize), WriteResolution>,
+}
+
+enum FileWriteSites {
+    /// Every assignment or update target of a Java file, with its spelling.
+    Java(Vec<(String, Range)>),
+    /// A file read but not parsed as Java (another JVM language, or a Java
+    /// file with syntax errors), kept to tell which candidates it spells.
+    NotJava(String),
+    Unreadable,
+}
+
+struct WriteResolution {
+    resolved: bool,
+    definitions: Vec<CodeUnit>,
+    stop: Option<DerivationExecutionCause>,
+}
+
+impl JavaWriteSites {
+    fn is_resolved(&self, file: &ProjectFile, range: Range) -> bool {
+        self.resolutions
+            .contains_key(&(file.clone(), range.start_byte, range.end_byte))
+    }
+
+    /// Resolve the written names at `ranges` of `file` not resolved before,
+    /// in one definition batch.
+    fn resolve(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        cancellation: Option<&CancellationToken>,
+        file: &ProjectFile,
+        source: &str,
+        ranges: impl IntoIterator<Item = Range>,
+    ) {
+        let pending = ranges
+            .into_iter()
+            .filter(|range| !self.is_resolved(file, *range))
+            .collect::<BTreeSet<_>>();
+        if pending.is_empty() {
+            return;
+        }
+        let outcomes = resolve_definition_batch_with_source_within(
+            analyzer,
+            pending
+                .iter()
+                .map(|range| DefinitionLookupRequest {
+                    file: file.clone(),
+                    line: None,
+                    column: None,
+                    start_byte: Some(range.start_byte),
+                    end_byte: Some(range.end_byte),
+                })
+                .collect(),
+            file.clone(),
+            Arc::from(source),
+            cancellation.unwrap_or(&CancellationToken::default()),
+        );
+        assert_eq!(
+            outcomes.len(),
+            pending.len(),
+            "one definition outcome per written name"
+        );
+        for (range, outcome) in pending.into_iter().zip(outcomes) {
+            self.resolutions.insert(
+                (file.clone(), range.start_byte, range.end_byte),
+                WriteResolution {
+                    resolved: outcome.status == DefinitionLookupStatus::Resolved,
+                    stop: lookup_stop(&outcome),
+                    definitions: outcome.definitions,
+                },
+            );
+        }
+    }
+
+    /// Settle one resolved write of `file` at `range` against `unit`. A write
+    /// resolved to the candidate alone proves it mutable; one resolved to other
+    /// declarations only (a shadowing local or parameter, another object's
+    /// field) is not the candidate's; anything else leaves the candidate
+    /// undecided at `report`.
+    #[allow(clippy::too_many_arguments)]
+    fn settle(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        range: Range,
+        unit: &CodeUnit,
+        report: Range,
+        reasons: WriteReasons,
+        mutated: &mut bool,
+        unsettled: &mut Vec<UndecidedSite>,
+    ) {
+        let resolution = self
+            .resolutions
+            .get(&(file.clone(), range.start_byte, range.end_byte))
+            .expect("a write is resolved before it is settled");
+        if resolution.resolved && resolution.definitions.as_slice() == std::slice::from_ref(unit) {
+            *mutated = true;
+            return;
+        }
+        if resolution.resolved && !resolution.definitions.contains(unit) {
+            return;
+        }
+        let reason = if resolution.resolved {
+            reasons.ambiguous
+        } else {
+            reasons.unresolved
+        };
+        unsettled.push(match resolution.stop {
+            Some(cause) => {
+                analyzer.mark_execution_dependent();
+                UndecidedSite::stopped(report, reason, cause)
+            }
+            None => UndecidedSite::at(report, reason),
+        });
+    }
+
+    /// Read, parse and charge the `files` not read before in this query. A
+    /// refused or cancelled charge returns its stop and records nothing.
+    fn read(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        files: &BTreeSet<ProjectFile>,
+        scans: &mut RuleReferenceScans<'_>,
+    ) -> Result<(), (&'static str, DerivationExecutionCause)> {
+        let unread = files
+            .iter()
+            .filter(|file| !self.files.contains_key(*file))
+            .collect::<Vec<_>>();
+        if unread.is_empty() {
+            return Ok(());
+        }
+        let Some((max_files, max_source_bytes)) = scans.remaining() else {
+            return Err((
+                "the query budget was spent before reading files that may write the field",
+                DerivationExecutionCause::Budget,
+            ));
+        };
+        let mut read = Vec::new();
+        let mut source_bytes = 0usize;
+        let mut examined = 0usize;
+        for file in unread.into_iter().take(max_files.saturating_add(1)) {
+            if scans.cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return Err((
+                    "reading the files that may write the field was cancelled",
+                    DerivationExecutionCause::Cancelled,
+                ));
+            }
+            let text = analyzer.indexed_source(file);
+            source_bytes = source_bytes.saturating_add(text.as_ref().map_or(0, String::len));
+            if read.len() >= max_files || source_bytes > max_source_bytes {
+                // Past an allowance: the charge refuses this batch, so record
+                // the file without parsing it.
+                read.push((file.clone(), FileWriteSites::Unreadable));
+                break;
+            }
+            let sites = match text {
+                None => FileWriteSites::Unreadable,
+                Some(text) => match (language_for_file(file) == Language::Java)
+                    .then(|| parse_tree_for_language(file, Language::Java, &text))
+                    .flatten()
+                {
+                    // A tree the parser recovered may hide an assignment, so
+                    // such a file only narrows by spelling, like another
+                    // language's file.
+                    Some(tree) if !tree.root_node().has_error() => FileWriteSites::Java(
+                        write_targets(tree.root_node())
+                            .filter_map(|(_, target)| {
+                                Some((node_text(&text, target)?.to_owned(), node_range(target)))
+                            })
+                            .collect(),
+                    ),
+                    _ => FileWriteSites::NotJava(text),
+                },
+            };
+            if let FileWriteSites::Java(sites) = &sites {
+                examined = examined.saturating_add(sites.len());
+            }
+            read.push((file.clone(), sites));
+        }
+        match scans.charge(read.len(), source_bytes, examined) {
+            ReferenceScanCharge::Charged => {
+                self.files.extend(read);
+                Ok(())
+            }
+            ReferenceScanCharge::Exhausted => Err((
+                "reading the files that may write the field exceeded the query budget",
+                DerivationExecutionCause::Budget,
+            )),
+            ReferenceScanCharge::Cancelled => Err((
+                "reading the files that may write the field was cancelled",
+                DerivationExecutionCause::Cancelled,
+            )),
+        }
+    }
+}
+
+/// Reasons for a write that names a candidate but is not settled by a unique
+/// resolution: one resolved among several declarations, one unresolved.
+#[derive(Clone, Copy)]
+struct WriteReasons {
+    ambiguous: &'static str,
+    unresolved: &'static str,
+}
+
+const SAME_FILE_WRITE: WriteReasons = WriteReasons {
+    ambiguous: "a later write names this field among several declarations",
+    unresolved: "a later write to a field of this name did not resolve",
+};
+
+const OTHER_FILE_WRITE: WriteReasons = WriteReasons {
+    ambiguous: "a write in another file names this field among several declarations",
+    unresolved: "a write in another file to a field of this name did not resolve",
+};
+
+/// Settle the writes to the `exposed` candidates from every other file that
+/// may name them: the union of their usage candidate files. Each file's write
+/// sites come from `write_sites`, so a file is read once per query; only the
+/// sites that spell a candidate are resolved, and reads need no lookup. A
+/// stop leaves every exposed candidate undecided with its cause. Sites in
+/// other files are reported at the field's own name.
+#[allow(clippy::too_many_arguments)]
+fn settle_writes_in_other_files(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    source: &str,
+    candidates: &[JavaFieldSite<'_>],
+    exposed: &[usize],
+    scans: &mut RuleReferenceScans<'_>,
+    write_sites: &mut JavaWriteSites,
+    mutated: &mut [bool],
+    unsettled: &mut [Vec<UndecidedSite>],
+) {
+    use crate::analyzer::DescendantIndexScope;
+    use crate::analyzer::usages::candidates::{
+        find_java_field_candidates_in_language_within,
+    };
+    if exposed.is_empty() {
+        return;
+    }
+    let field_range = |index: usize| node_range(candidates[index].name);
+    let stop_all = |unsettled: &mut [Vec<UndecidedSite>], (reason, cause)| {
+        analyzer.mark_execution_dependent();
+        for &index in exposed {
+            unsettled[index].push(UndecidedSite::stopped(field_range(index), reason, cause));
+        }
+    };
+    let uncancelled = CancellationToken::default();
+    let cancellation = scans.cancellation.unwrap_or(&uncancelled);
+    let scope = DescendantIndexScope::whole_workspace(cancellation);
+    // Default usage discovery for every field at once, except that the files
+    // of other JVM languages, which it would scan for each field's spelling,
+    // are read once here for every field.
+    let mut files = find_java_field_candidates_in_language_within(
+        exposed.iter().map(|&index| &candidates[index].unit),
+        analyzer,
+        &scope,
+    )
+    .into_iter()
+    .collect::<BTreeSet<_>>();
+    let names = exposed
+        .iter()
+        .filter_map(|&index| node_text(source, candidates[index].name).map(|name| (index, name)))
+        .collect::<Vec<_>>();
+    let qualified = exposed
+        .iter()
+        .map(|&index| (index, candidates[index].unit.fq_name()))
+        .collect::<HashMap<_, _>>();
+    // Every file of the other JVM languages is read, once per query and
+    // charged like a Java file. Scala and Kotlin can both write a public Java
+    // field, Kotlin even without an import from the same package, so import
+    // discovery cannot rule a file out. Deciding whether a file spells a
+    // candidate needs its source, and no index answers that, so charging the
+    // read is what keeps the work and the retained source inside the query
+    // budget. A spent budget leaves the candidates undecided rather than
+    // reported.
+    for language in [Language::Scala, Language::Kotlin] {
+        files.extend(analyzer.analyzed_files_for_language(language));
+    }
+    files.remove(file);
+    if cancellation.is_cancelled() {
+        return stop_all(
+            unsettled,
+            (
+                "the search for files that may write the field was cancelled",
+                DerivationExecutionCause::Cancelled,
+            ),
+        );
+    }
+    if let Err(stop) = write_sites.read(analyzer, &files, scans) {
+        return stop_all(unsettled, stop);
+    }
+    for other in &files {
+        if cancellation.is_cancelled() {
+            return stop_all(
+                unsettled,
+                (
+                    "resolving writes in files that may write the field was cancelled",
+                    DerivationExecutionCause::Cancelled,
+                ),
+            );
+        }
+        let writes = match &write_sites.files[other] {
+            FileWriteSites::Java(sites) => sites
+                .iter()
+                .flat_map(|(written, range)| {
+                    names
+                        .iter()
+                        .filter(move |(_, name)| written == name)
+                        .map(move |&(index, _)| (index, *range))
+                })
+                .collect::<Vec<_>>(),
+            sites => {
+                // An unreadable file names every candidate as far as is known;
+                // a file in another language only the ones it spells, by
+                // identifier or qualified name. The spelling narrows which
+                // candidates stay open, nothing more.
+                let text = match sites {
+                    FileWriteSites::NotJava(text) => Some(text.as_str()),
+                    _ => None,
+                };
+                for &(index, name) in &names {
+                    if text.is_none_or(|text| {
+                        text.contains(name) || text.contains(qualified[&index].as_str())
+                    }) {
+                        analyzer.mark_execution_dependent();
+                        unsettled[index].push(UndecidedSite::stopped(
+                            field_range(index),
+                            "a file that may write the field could not be read as Java",
+                            DerivationExecutionCause::Provider,
+                        ));
+                    }
+                }
+                continue;
+            }
+        };
+        // Fetch the source again only for writes no earlier declaring file
+        // has resolved; the memo already holds the others' resolutions.
+        if writes
+            .iter()
+            .any(|(_, range)| !write_sites.is_resolved(other, *range))
+        {
+            let Some(text) = analyzer.indexed_source(other) else {
+                return stop_all(
+                    unsettled,
+                    (
+                        "a file that may write the field could not be read again",
+                        DerivationExecutionCause::Provider,
+                    ),
+                );
+            };
+            write_sites.resolve(analyzer, Some(cancellation), other, &text, writes.iter().map(|(_, range)| *range));
+        }
+        for (index, range) in writes {
+            write_sites.settle(
+                analyzer,
+                other,
+                range,
+                &candidates[index].unit,
+                field_range(index),
+                OTHER_FILE_WRITE,
+                &mut mutated[index],
+                &mut unsettled[index],
+            );
+        }
+    }
 }
 
 /// The operational stop behind an unresolved definition lookup, or `None`
@@ -675,15 +1059,7 @@ fn later_writes<'tree>(
     if candidates.is_empty() {
         return writes;
     }
-    for node in descendants(root) {
-        let target = match node.kind() {
-            "assignment_expression" => node.child_by_field_name("left"),
-            "update_expression" => sole_operand(node),
-            _ => None,
-        };
-        let Some(target_name) = target.and_then(assignment_target_name) else {
-            continue;
-        };
+    for (node, target_name) in write_targets(root) {
         let written = node_text(source, target_name);
         for (index, field) in candidates.iter().enumerate() {
             if written == node_text(source, field.name)
@@ -694,6 +1070,18 @@ fn later_writes<'tree>(
         }
     }
     writes
+}
+
+/// Every assignment or update in `root` with the name node it writes.
+fn write_targets<'tree>(root: Node<'tree>) -> impl Iterator<Item = (Node<'tree>, Node<'tree>)> {
+    descendants(root).into_iter().filter_map(|node| {
+        let target = match node.kind() {
+            "assignment_expression" => node.child_by_field_name("left"),
+            "update_expression" => sole_operand(node),
+            _ => None,
+        }?;
+        Some((node, assignment_target_name(target)?))
+    })
 }
 
 fn is_initialization_context(node: Node<'_>, owner: Node<'_>) -> bool {
@@ -1198,6 +1586,25 @@ fn lookup_qualified_type(
         crate::analyzer::semantic_model::SemanticModelMatchDisposition::Open(_)
     ) {
         return TypeResolution::Unknown("the semantic-model type lookup is open");
+    }
+    // A JDK pack's `java.*` declaration is proven knowledge no dependency can
+    // replace, so only a gap that may change the platform withholds it. Any
+    // other answer, a miss included, depends on the unknown dependency set.
+    let jdk_proven = matches!(
+        matched.records.as_slice(),
+        [record] if record.shard.matched_evidence.ecosystem == "jdk"
+            && qualified.starts_with("java.")
+    );
+    if let Some(snapshot) = analyzer.active_semantic_model_snapshot() {
+        let Ok(gaps) = snapshot.jvm_dependency_gaps() else {
+            return TypeResolution::Unknown("the JVM dependency selection is open");
+        };
+        if gaps
+            .iter()
+            .any(|gap| gap.may_change_jdk_types() || (gap.hides_dependencies() && !jdk_proven))
+        {
+            return TypeResolution::Unknown("the JVM dependency selection is incomplete");
+        }
     }
     match matched.records.as_slice() {
         [] => TypeResolution::Absent,

@@ -5,7 +5,9 @@ use super::results::{CodeQueryDiagnostic, CodeQueryDiagnosticCode, CodeQueryDiag
 use super::*;
 use brokk_bifrost_analysis::analyzer::read_ledger::reason as derivation_reason;
 
-use brokk_bifrost_core::analyzer::cpp_facts::{CppProvenanceFact, CppProvenanceRule};
+use brokk_bifrost_core::analyzer::cpp_facts::{
+    CppProvenanceFact, CppProvenanceOutcome, CppProvenanceRule,
+};
 use brokk_bifrost_rql::CppProvenanceFilter;
 
 pub(super) fn provenance_expansions_for_call_binding(
@@ -71,6 +73,8 @@ fn provenance_expansions_with_model_key(
     }
     let Some(workspace) = workspace else {
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            origin_paths: DiagnosticOriginPaths::Global,
+            ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
             call_relation_facts: None,
@@ -94,6 +98,8 @@ fn provenance_expansions_with_model_key(
     };
     let Some(semantic) = semantic.as_mut() else {
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            origin_paths: DiagnosticOriginPaths::Global,
+            ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
             call_relation_facts: None,
@@ -129,6 +135,8 @@ fn provenance_expansions_with_model_key(
                 diagnostics.push(super::QueryExecutionState::diagnostic(
                     workspace.analyzer(),
                     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                        origin_paths: DiagnosticOriginPaths::Global,
+                        ambiguity_sites: Vec::new(),
                         has_non_utf8_refusal: false,
                         refusal_sites: Default::default(),
                         call_relation_facts: None,
@@ -152,18 +160,21 @@ fn provenance_expansions_with_model_key(
                 ));
                 return Vec::new();
             }
-            let outcome = if let Some(modeled_key) = modeled_key {
-                cpp_provenance_for_anchor_with_model_key(
+            let outcome = workspace
+                .analyzer()
+                .cpp_provenance_for_anchor(
                     workspace,
                     &procedure.handle,
                     anchor,
                     rule,
-                    Some(modeled_key),
+                    modeled_key,
                     cancellation,
                 )
-            } else {
-                cpp_provenance_for_anchor(workspace, &procedure.handle, anchor, rule, cancellation)
-            };
+                .unwrap_or(CppProvenanceOutcome {
+                    fact: None,
+                    complete: false,
+                    reason: Some(derivation_reason::CPP_ANALYZER_UNAVAILABLE),
+                });
             if !outcome.complete {
                 report_incomplete(
                     workspace.analyzer(),
@@ -201,6 +212,8 @@ fn report_incomplete(
     diagnostics.push(super::QueryExecutionState::diagnostic(
         analyzer,
         CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+            origin_paths: DiagnosticOriginPaths::Global,
+            ambiguity_sites: Vec::new(),
             has_non_utf8_refusal: false,
             refusal_sites: Default::default(),
             call_relation_facts: None,
@@ -232,6 +245,3 @@ fn report_incomplete(
         .1,
     ));
 }
-
-use brokk_bifrost_cpp_analysis::analyzer::cpp_provenance_for_anchor;
-use brokk_bifrost_cpp_analysis::analyzer::cpp_provenance_for_anchor_with_model_key;

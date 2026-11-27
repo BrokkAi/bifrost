@@ -620,6 +620,7 @@ pub(crate) fn expand_alias_head_via(
                 expression = expanded;
                 depth += 1;
             }
+            ExternalRoute::Unproven => return Err(ExternalRoute::Unproven),
             ExternalRoute::Unavailable => return Err(ExternalRoute::Unavailable),
             _ => return Ok(AliasTypeExpr::Constructor { site, arguments }),
         }
@@ -695,6 +696,8 @@ pub(crate) enum ExternalRoute {
     Selected(String),
     LocalDefinition(brokk_bifrost_analysis::analyzer::CodeUnit),
     Rejected,
+    /// The route may be external, but a visible glob or unexpanded macro could bind its root.
+    Unproven,
     Unavailable,
 }
 
@@ -772,9 +775,9 @@ pub(crate) fn selected_external_route(
                 brokk_bifrost_rust::lexical_scope::rust_lexical_scope_index_with(caches, source);
             // Parent-module items are not inherited by child modules. The
             // index compares the stored module identity as well as block bounds.
-            // Globs are omitted by the import helper: under the #11036 compiling-
-            // code assumption, a glob competing with an extern-prelude root is
-            // an E0659 ambiguity in Rust 2018 and later.
+            // A written item or named import of the root proves the route is
+            // not the external crate, whatever else is in scope, so it is
+            // checked first.
             if scope.item_bound_at(&parts[0], node.start_byte())
                 || !brokk_bifrost_rust::lexical_scope::visible_import_declarations_in_tree_with(
                     caches,
@@ -786,6 +789,14 @@ pub(crate) fn selected_external_route(
                 .is_empty()
             {
                 return ExternalRoute::Rejected;
+            }
+            // For non-import, non-macro paths rustc 1.99.1 lets a glob or a
+            // macro-expanded item shadow an extern-prelude root without E0659.
+            // A visible glob or unexpanded item/statement macro leaves the root
+            // unproven. Derive and attribute proc macros are outside this check
+            // and tracked in #15577.
+            if scope.root_binding_may_be_supplied_by_glob_or_macro_at(node.start_byte()) {
+                return ExternalRoute::Unproven;
             }
             return ExternalRoute::Selected(
                 super::super::crate_identity::RustOverlayCrates::pack_name(&parts),

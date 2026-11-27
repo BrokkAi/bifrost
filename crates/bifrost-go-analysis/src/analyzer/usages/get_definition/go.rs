@@ -101,6 +101,7 @@ pub(crate) trait GoDefinitionProvider {
     ) -> Vec<SignatureMetadata> {
         analyzer.signature_metadata(unit)
     }
+    fn record_package_identity_unavailable(&self, _file: &ProjectFile) {}
     fn scope_step(&self) -> bool {
         true
     }
@@ -348,6 +349,13 @@ impl GoDefinitionProvider for AnalyzerGoDefinitionProvider<'_> {
             None => self.analyzer.definitions(fqn).collect(),
         };
         brokk_bifrost_core::analyzer::definition_lookup::sort_dedup_units(units)
+    }
+
+    fn record_package_identity_unavailable(&self, file: &ProjectFile) {
+        self.analyzer
+            .record_query_incomplete(QueryReadIncomplete::SemanticEvidenceUnavailable(
+                format!("Go package identity unavailable for {file:?}").into_boxed_str(),
+            ));
     }
 
     fn workspace_package_status(&self, import_path: &str) -> GoWorkspacePackageStatus {
@@ -1392,9 +1400,9 @@ fn go_package_name(
             .unwrap_or_default(),
         None => return None,
     };
-    Some(brokk_bifrost_go::packages::canonical_go_package_name(
-        file, &declared,
-    ))
+    brokk_bifrost_go::packages::canonical_go_package_name(file, &declared)
+        .map_err(|_| support.record_package_identity_unavailable(file))
+        .ok()
 }
 
 /// The file import names whose structured namespace has exactly one distinct
@@ -1406,17 +1414,23 @@ fn go_import_paths(
     token: QueryToken<'_>,
     go: &crate::analyzer::GoAnalyzer,
     file: &ProjectFile,
-) -> HashMap<String, String> {
-    go_definition_import_namespaces(support, token, go, file)
-        .0
-        .into_iter()
-        .filter_map(|(local, packages)| {
-            let [package] = packages.as_slice() else {
-                return None;
-            };
-            Some((local, package.clone()))
-        })
-        .collect()
+) -> Option<HashMap<String, String>> {
+    let namespaces = go_definition_import_namespaces(support, token, go, file);
+    if !namespaces.unavailable_targets.is_empty() {
+        return None;
+    }
+    Some(
+        namespaces
+            .aliases
+            .into_iter()
+            .filter_map(|(local, packages)| {
+                let [package] = packages.as_slice() else {
+                    return None;
+                };
+                Some((local, package.clone()))
+            })
+            .collect(),
+    )
 }
 
 /// Present a native-selected namespace without resolving names again.
@@ -1479,6 +1493,22 @@ pub(crate) fn go_selected_import_namespace_resolution(
             })
         }
         GoSelectedImportNamespaceProvider::UnindexedExternal { provider_path } => {
+            let go = resolve_analyzer::<GoAnalyzer>(query.analyzer)?;
+            if !go.workspace_package_inventory_complete()
+                && go
+                    .workspace_path_index()
+                    .unavailable_import_targets(query.file, &provider_path)
+                    .next()
+                    .is_some()
+            {
+                query.analyzer.record_query_incomplete(
+                    QueryReadIncomplete::SemanticEvidenceUnavailable(
+                        format!("Go package identity unavailable for import {provider_path}")
+                            .into_boxed_str(),
+                    ),
+                );
+                return None;
+            }
             // The selected import has no source declarations and no model or
             // tool provider row, so its unindexed frontier is the
             // external-boundary proof. Answer the boundary instead of leaving
@@ -1544,7 +1574,7 @@ pub(crate) fn go_native_external_dot_import_call_resolution(
     }
     let query_scope = AnalyzerQueryScope::new(query.analyzer);
     let token = query_scope.token();
-    let dot_imports = go_dot_import_paths(go, &support, token, query.file);
+    let dot_imports = go_dot_import_paths(go, &support, token, query.file)?;
     if dot_imports.is_empty() {
         return None;
     }
@@ -1656,12 +1686,27 @@ pub(crate) fn go_definition_import_namespaces(
     token: QueryToken<'_>,
     go: &GoAnalyzer,
     file: &ProjectFile,
-) -> (HashMap<String, Vec<String>>, Vec<String>) {
+) -> brokk_bifrost_go::imports::GoDefinitionImportNamespaces {
+    use brokk_bifrost_go::imports::GoDefinitionImportNamespaces;
+    if !brokk_bifrost_go::packages::go_package_identity_available(file) {
+        support.record_package_identity_unavailable(file);
+        return GoDefinitionImportNamespaces {
+            unavailable_targets: [file.clone()].into_iter().collect(),
+            dot_imports_incomplete: true,
+            ..Default::default()
+        };
+    }
     if support.session().is_some() {
-        let mut aliases: HashMap<String, Vec<String>> = HashMap::default();
+        let mut namespaces = GoDefinitionImportNamespaces::default();
+        let aliases = &mut namespaces.aliases;
+        let dot_imports = &mut namespaces.dot_imports;
         let imports = support.import_infos(token, go, file);
-        let mut dot_imports = Vec::new();
+        let incomplete_index =
+            (!go.workspace_package_inventory_complete()).then(|| go.workspace_path_index());
         for import in imports {
+            if import.alias.as_deref() == Some("_") {
+                continue;
+            }
             let dot_import = import.alias.as_deref() == Some(".");
             let Some(import_path) = (if dot_import {
                 go_dot_import_path(support, &import)
@@ -1670,6 +1715,19 @@ pub(crate) fn go_definition_import_namespaces(
             }) else {
                 continue;
             };
+            if let Some(index) = incomplete_index.as_ref() {
+                let mut unavailable = index
+                    .unavailable_import_targets(file, &import_path)
+                    .peekable();
+                if unavailable.peek().is_some() {
+                    namespaces.dot_imports_incomplete |= dot_import;
+                    for target in unavailable {
+                        support.record_package_identity_unavailable(target);
+                        namespaces.unavailable_targets.insert(target.clone());
+                    }
+                    continue;
+                }
+            }
             match import.alias.as_deref() {
                 Some("_") => {}
                 Some(".") => dot_imports.push(import_path),
@@ -1694,10 +1752,14 @@ pub(crate) fn go_definition_import_namespaces(
         }
         dot_imports.sort();
         dot_imports.dedup();
-        return (aliases, dot_imports);
+        return namespaces;
     }
 
-    let (mut aliases, dot_imports) = go.definition_import_namespaces(token, file);
+    let mut namespaces = go.definition_import_namespaces(token, file);
+    if !namespaces.unavailable_targets.is_empty() {
+        return namespaces;
+    }
+    let aliases = &mut namespaces.aliases;
     for import in go.import_info_of(token, file) {
         if import.alias.is_some() {
             continue;
@@ -1726,7 +1788,7 @@ pub(crate) fn go_definition_import_namespaces(
         packages.sort();
         packages.dedup();
     }
-    (aliases, dot_imports)
+    namespaces
 }
 
 fn go_structured_import_path(
@@ -1780,7 +1842,10 @@ fn go_unqualified_package_member_candidates(
     name: &str,
 ) -> Vec<CodeUnit> {
     let mut candidates = go_package_member_candidates(support, package, name);
-    for import_path in go_dot_import_paths(go, support, token, file) {
+    let Some(dot_imports) = go_dot_import_paths(go, support, token, file) else {
+        return Vec::new();
+    };
+    for import_path in dot_imports {
         if !support.scope_step() {
             break;
         }
@@ -1956,7 +2021,7 @@ pub(crate) fn go_native_source_imported_member_resolution(
         return None;
     }
     let scope = AnalyzerQueryScope::new(query.analyzer);
-    let import_path = go_import_paths(&support, scope.token(), go, query.file).remove(alias)?;
+    let import_path = go_import_paths(&support, scope.token(), go, query.file)?.remove(alias)?;
     if go_workspace_package_status(&support, &import_path) != GoWorkspacePackageStatus::Absent {
         return None;
     }
@@ -2095,7 +2160,7 @@ pub(crate) fn go_native_unmodeled_external_package_member_resolution(
         return None;
     }
     let import_path =
-        go_import_paths(&support, scope.token(), go, query.file).remove(identifier)?;
+        go_import_paths(&support, scope.token(), go, query.file)?.remove(identifier)?;
     if selected_imports.iter().any(|selected| {
         selected.source_spelling == import_path || selected.import_path == import_path
     }) {
@@ -2155,7 +2220,7 @@ pub(crate) fn go_native_workspace_unqualified_call_resolution(
     }
     let package = go_package_name(&support, query.file, query.source, Some(tree.root_node()))?;
     let scope = AnalyzerQueryScope::new(query.analyzer);
-    let dot_imports = go_dot_import_paths(go, &support, scope.token(), query.file);
+    let dot_imports = go_dot_import_paths(go, &support, scope.token(), query.file)?;
     let mut dot_candidates = Vec::new();
     for import_path in &dot_imports {
         if go_workspace_package_status(&support, import_path) != GoWorkspacePackageStatus::Present {
@@ -2222,7 +2287,7 @@ fn go_selected_external_import_spec<'tree>(
     let go = resolve_analyzer::<GoAnalyzer>(query.analyzer)?;
     // Select the file-local namespace before filtering by provider. Filtering
     // first hides competing imports and lets each provider claim the alias.
-    if go_import_paths(support, token, go, query.file)
+    if go_import_paths(support, token, go, query.file)?
         .get(identifier)
         .is_none_or(|path| path != &selected_import.source_spelling)
     {
@@ -2387,22 +2452,9 @@ fn go_dot_import_paths(
     support: &dyn GoDefinitionProvider,
     token: QueryToken<'_>,
     file: &ProjectFile,
-) -> Vec<String> {
-    if support.session().is_none() {
-        return go.definition_import_namespaces(token, file).1;
-    }
-    let imports = support.import_infos(token, go, file);
-    go_dot_import_paths_from_imports(support, &imports)
-}
-
-fn go_dot_import_paths_from_imports(
-    support: &dyn GoDefinitionProvider,
-    imports: &[ImportInfo],
-) -> Vec<String> {
-    imports
-        .iter()
-        .filter_map(|import| go_dot_import_path(support, import))
-        .collect()
+) -> Option<Vec<String>> {
+    let namespaces = go_definition_import_namespaces(support, token, go, file);
+    (!namespaces.dot_imports_incomplete).then_some(namespaces.dot_imports)
 }
 
 fn go_dot_import_path(support: &dyn GoDefinitionProvider, import: &ImportInfo) -> Option<String> {
@@ -3410,8 +3462,11 @@ pub fn parameter_is_reference_free_at_ordinal(
         return None;
     }
     let scope = AnalyzerQueryScope::new(analyzer);
-    let (imports, dot_imports) = go.definition_import_namespaces(scope.token(), file);
-    if !dot_imports.is_empty() || imports.contains_key(name) {
+    let namespaces = go.definition_import_namespaces(scope.token(), file);
+    if !namespaces.unavailable_targets.is_empty()
+        || !namespaces.dot_imports.is_empty()
+        || namespaces.aliases.contains_key(name)
+    {
         return None;
     }
     if go_name_shadowed_at_with_scope(root, source, type_node.start_byte(), name, || true)
@@ -4343,8 +4398,8 @@ fn go_resolved_call_result_count<'tree>(
                     call.start_byte(),
                 )
                 .is_none()
-                && let Some(import_path) =
-                    go_import_paths(support, token, go, file).remove(go_node_text(receiver, source))
+                && let Some(import_path) = go_import_paths(support, token, go, file)?
+                    .remove(go_node_text(receiver, source))
             {
                 if !go_internal_import_allowed(&package, &import_path) {
                     return None;
@@ -5603,6 +5658,7 @@ mod bounded_tests {
         }))
         .expect("serialize Go selector fixture");
         let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
@@ -5952,7 +6008,7 @@ import (
         go_mod.write("go 1.26\n").unwrap();
         let invalid = go.update(&std::collections::BTreeSet::from([go_mod.clone()]));
         for (import_path, expected) in [
-            ("example.com/old/pkg", GoWorkspacePackageStatus::Present),
+            ("example.com/old/pkg", GoWorkspacePackageStatus::Unknown),
             ("example.com/new/pkg", GoWorkspacePackageStatus::Unknown),
         ] {
             let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
@@ -6516,6 +6572,284 @@ func (Right) Build() struct{} { return struct{}{} }
     #[hardwon(
         "5c5d4e214494: invalid go.mod makes package absence unknown instead of authoritative"
     )]
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14788: a denied package placement rode an admitted same-OID sibling"
+    )]
+    fn go_module_refusal_blocks_exact_consumers() {
+        use brokk_bifrost_core::analyzer::project::{FilesystemProject, OverlayProject};
+        use std::{fs, sync::Arc};
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        for dir in ["bad", "good", "syntax"] {
+            fs::create_dir(root.path().join(dir)).unwrap();
+        }
+        fs::write(root.path().join("go.mod"), "module example.com/app\n").unwrap();
+        fs::write(outside.path().join("go.mod"), "module example.com/escape\n").unwrap();
+        for dir in ["bad", "syntax"] {
+            std::os::unix::fs::symlink(
+                outside.path().join("go.mod"),
+                root.path().join(dir).join("go.mod"),
+            )
+            .unwrap();
+        }
+        let shared = "package pkg\nfunc Make() int { return 1 }\n";
+        fs::write(root.path().join("good/pkg.go"), shared).unwrap();
+        fs::write(root.path().join("bad/pkg.go"), shared).unwrap();
+        fs::write(
+            root.path().join("syntax/pkg.go"),
+            "package pkg\nfunc broken( {\n",
+        )
+        .unwrap();
+        let imports = "package main\nimport \"example.com/app/bad\"\nfunc Run(value int) error { bad.Make(); return nil }\n";
+        fs::write(root.path().join("main.go"), imports).unwrap();
+        let dot_source = "package main\nimport . \"example.com/app/bad\"\nfunc Dot() { Make() }\n";
+        fs::write(root.path().join("dot.go"), dot_source).unwrap();
+        let project: Arc<dyn brokk_bifrost_core::analyzer::project::Project> =
+            Arc::new(FilesystemProject::new(root.path().to_path_buf()).unwrap());
+        let project_root = project.root().to_path_buf();
+        let go = GoAnalyzer::new(Arc::clone(&project));
+        let bad = ProjectFile::new(&project_root, "bad/pkg.go");
+        let syntax = ProjectFile::new(&project_root, "syntax/pkg.go");
+        let main = ProjectFile::new(&project_root, "main.go");
+        assert!(go.definitions("example.com/app/good.Make").next().is_some());
+        assert!(go.definitions("example.com/app/bad.Make").next().is_none());
+        assert!(go.definitions("example.com/escape.Make").next().is_none());
+        assert!(!go.is_analyzed(&bad));
+        assert!(
+            go.parse_errors(&syntax)
+                .is_some_and(|errors| !errors.is_empty())
+        );
+        assert!(!go.workspace_package_inventory_complete());
+        let report = go.semantic_diagnostics(&bad, shared);
+        assert_eq!(
+            report.status(),
+            brokk_bifrost_core::analyzer::model::SemanticDiagnosticReportStatus::Incomplete
+        );
+        assert!(report.diagnostics().is_empty());
+
+        let overlay = Arc::new(OverlayProject::new(project));
+        assert!(overlay.set(
+            bad.abs_path(),
+            "package pkg\nfunc OverlayOnly() {}\n".to_owned()
+        ));
+        let request = go.clone_with_project(overlay);
+        assert!(!request.is_analyzed(&bad));
+        assert!(
+            request
+                .definitions("example.com/app/bad.OverlayOnly")
+                .next()
+                .is_none()
+        );
+
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&go);
+        let ordinary = AnalyzerGoDefinitionProvider::new(&go, None);
+        let namespaces = go_definition_import_namespaces(&ordinary, scope.token(), &go, &main);
+        assert!(namespaces.unavailable_targets.contains(&bad));
+        assert!(namespaces.aliases.is_empty());
+        let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+        let selected = AnalyzerGoDefinitionProvider::bounded(&go, &session, None);
+        let namespaces = go_definition_import_namespaces(&selected, scope.token(), &go, &main);
+        assert!(namespaces.unavailable_targets.contains(&bad));
+        assert!(namespaces.aliases.is_empty());
+        let run = go.definitions("example.com/app.Run").next().unwrap();
+        assert_eq!(
+            parameter_is_reference_free_at_ordinal(&go, &main, imports, &run, 0),
+            None
+        );
+        assert!(crate::analyzer::go_native_error_result_obligation(&go, &run, 0).is_none());
+        let dot = ProjectFile::new(&project_root, "dot.go");
+        assert!(go_dot_import_paths(&go, &selected, scope.token(), &dot).is_none());
+        let tree = parse_go_tree(imports).unwrap();
+        let call_offset = imports.find("bad.Make()").unwrap();
+        let mut call = tree
+            .root_node()
+            .descendant_for_byte_range(call_offset, call_offset + "bad.Make()".len())
+            .unwrap();
+        while call.kind() != "call_expression" {
+            call = call.parent().expect("fixture call expression");
+        }
+        assert_eq!(
+            go_call_result_count(&ordinary, scope.token(), &go, &main, imports, call),
+            None
+        );
+        assert!(
+            scope
+                .captured_read_incompleteness()
+                .iter()
+                .any(|cause| matches!(cause, QueryReadIncomplete::SemanticEvidenceUnavailable(_)))
+        );
+    }
+
+    #[test]
+    #[hardwon("#14788: a denied Go placement read oversized source for syntax-only diagnostics")]
+    fn syntax_only_diagnostics_skip_oversized_refused_go_source() {
+        use brokk_bifrost_analysis::analyzer::source_admission::MAX_SOURCE_BYTES;
+        use brokk_bifrost_core::analyzer::project::{FilesystemProject, Project};
+        use std::io::{Read, Write};
+        use std::{fs, sync::Arc};
+
+        let root = tempfile::tempdir().unwrap();
+        let syntax_error = "package pkg\nfunc broken( {\n";
+        fs::create_dir(root.path().join("pkg")).unwrap();
+        fs::write(root.path().join("go.mod"), "module example.com/app\n").unwrap();
+        fs::write(root.path().join("pkg/go.mod"), [0xff]).unwrap();
+        fs::write(root.path().join("pkg/small.go"), syntax_error).unwrap();
+        {
+            let mut file = fs::File::create(root.path().join("pkg/oversized.go")).unwrap();
+            file.write_all(syntax_error.as_bytes()).unwrap();
+            // Short lines keep source admission from masking the read limit.
+            std::io::copy(
+                &mut std::io::repeat(b'\n').take(MAX_SOURCE_BYTES as u64),
+                &mut file,
+            )
+            .unwrap();
+        }
+        let project = Arc::new(FilesystemProject::new(root.path().to_path_buf()).unwrap());
+        let oversized = ProjectFile::new(project.root(), "pkg/oversized.go");
+        let small = ProjectFile::new(project.root(), "pkg/small.go");
+        let go = GoAnalyzer::new(project);
+        assert!(!go.is_analyzed(&oversized));
+        assert!(go.parse_errors(&oversized).is_none());
+        assert!(
+            go.parse_errors(&small)
+                .is_some_and(|errors| !errors.is_empty())
+        );
+    }
+
+    #[test]
+    #[hardwon("#14788: a refused named import hid unrelated dot-import members")]
+    fn go_dot_imports_only_depend_on_dot_import_availability() {
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Go,
+            &[
+                ("go.mod", "module example.com/app\n"),
+                ("good/good.go", "package good\nfunc Exported() {}\n"),
+                ("bad/go.mod", "go 1.26\nmodule invalid extra\n"),
+                ("bad/bad.go", "package bad\nfunc Exported() {}\n"),
+                (
+                    "mixed.go",
+                    "package app\nimport bad \"example.com/app/bad\"\nimport . \"example.com/app/good\"\nfunc Mixed() { bad.Exported(); Exported() }\n",
+                ),
+                (
+                    "blocked.go",
+                    "package app\nimport . \"example.com/app/bad\"\nimport . \"example.com/app/good\"\nfunc Blocked() { Exported() }\n",
+                ),
+            ],
+        );
+        let go = resolve_analyzer::<GoAnalyzer>(fixture.analyzer.analyzer()).unwrap();
+        let root = fixture.project_root();
+        let mixed = ProjectFile::new(&root, "mixed.go");
+        let blocked = ProjectFile::new(&root, "blocked.go");
+        let good = ProjectFile::new(&root, "good/good.go");
+        let bad = ProjectFile::new(&root, "bad/bad.go");
+        let scope = AnalyzerQueryScope::new(go);
+        let ordinary = AnalyzerGoDefinitionProvider::new(go, None);
+        let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+        let selected = AnalyzerGoDefinitionProvider::bounded(go, &session, None);
+        for provider in [&ordinary, &selected] {
+            let token = scope.token();
+            let namespaces = go_definition_import_namespaces(provider, token, go, &mixed);
+            assert!(namespaces.unavailable_targets.contains(&bad));
+            assert_eq!(
+                go_dot_import_paths(go, provider, token, &mixed),
+                Some(vec!["example.com/app/good".to_owned()])
+            );
+            let candidates = go_unqualified_package_member_candidates(
+                provider,
+                token,
+                go,
+                &mixed,
+                "example.com/app",
+                "Exported",
+            );
+            let [target] = candidates.as_slice() else {
+                panic!("expected the readable dot-import member: {candidates:?}");
+            };
+            assert_eq!(target.source(), &good);
+            assert!(go_dot_import_paths(go, provider, token, &blocked).is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14788: the nearest-module memo survived identity-only refresh"
+    )]
+    fn go_module_refusal_memo_recovers_on_path_only_refresh() {
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        use brokk_bifrost_go::packages::go_package_identity_available;
+        use std::{fs, sync::Arc};
+
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_manifest = outside.path().join("go.mod");
+        fs::write(&outside_manifest, "module example.com/escape\n").unwrap();
+        let manifest = root.path().join("go.mod");
+        std::os::unix::fs::symlink(&outside_manifest, &manifest).unwrap();
+        fs::write(
+            root.path().join("file.go"),
+            "package pkg\nfunc Healthy() {}\n",
+        )
+        .unwrap();
+        let project = Arc::new(FilesystemProject::new(root.path().to_path_buf()).unwrap());
+        let go = GoAnalyzer::new(project);
+        let file = ProjectFile::new(root.path(), "file.go");
+        assert!(!go_package_identity_available(&file));
+        fs::remove_file(&manifest).unwrap();
+        fs::write(&manifest, "module example.com/healthy\n").unwrap();
+        assert!(!go_package_identity_available(&file));
+        go.invalidate_cached_file_identities_for(
+            &[ProjectFile::new(root.path(), "go.mod")]
+                .into_iter()
+                .collect(),
+        );
+        assert!(go_package_identity_available(&file));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14788: an undecodable vendor listing kept the identity digest of a readable listing"
+    )]
+    fn vendor_listing_decode_transition_rebuilds_package_placement() {
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Go,
+            &[
+                ("go.mod", "module example.com/app\n"),
+                (
+                    "vendor/modules.txt",
+                    "# example.com/dep v1.0.0\nexample.com/dep\n",
+                ),
+                (
+                    "vendor/example.com/dep/dep.go",
+                    "package dep\nfunc Exported() {}\n",
+                ),
+            ],
+        );
+        let go = resolve_analyzer::<GoAnalyzer>(fixture.analyzer.analyzer()).unwrap();
+        let listing = ProjectFile::new(fixture.project_root(), "vendor/modules.txt");
+        let source = ProjectFile::new(fixture.project_root(), "vendor/example.com/dep/dep.go");
+        assert!(go.is_analyzed(&source));
+        std::fs::write(listing.abs_path(), [0xff]).unwrap();
+        let changed = [listing.clone()].into_iter().collect();
+        let invalid = go.update(&changed);
+        assert!(!invalid.is_analyzed(&source));
+        assert!(!invalid.workspace_package_inventory_complete());
+        listing
+            .write("# example.com/dep v1.2.0\nexample.com/dep\n")
+            .unwrap();
+        let repaired = invalid.update(&changed);
+        assert!(repaired.is_analyzed(&source));
+        assert!(
+            repaired
+                .definitions("example.com/dep.Exported")
+                .next()
+                .is_some()
+        );
+    }
+
     #[test]
     fn workspace_package_inventory_is_incomplete_for_invalid_go_mod() {
         let fixture = AnalyzerFixture::new_for_language(
@@ -6783,6 +7117,7 @@ func NewWorker() Worker { return Worker{} }
             "shards":[{"id":"fixture.native","activation":[{"configurations":["fixture.native"]}],"payload":{"kind":"declaration_facts","types":types,"members":members,"relations":[]}}]
         })).unwrap();
             let request = SemanticModelActivationRequest {
+                release_selection: Default::default(),
                 host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
                 approximate_standard_libraries: Vec::new(),
                 bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
@@ -6972,7 +7307,7 @@ func NewWorker() Worker { return Worker{} }
                 .expect("fixture Go analyzer");
             let scope = AnalyzerQueryScope::new(fixture.analyzer.analyzer());
             let token = scope.token();
-            let (aliases, _) = go_definition_import_namespaces(provider, token, go, file);
+            let aliases = go_definition_import_namespaces(provider, token, go, file).aliases;
             assert_eq!(
                 aliases.get("duplicate"),
                 Some(&vec![
@@ -6982,7 +7317,9 @@ func NewWorker() Worker { return Worker{} }
                 "the import namespace must retain every distinct path"
             );
             assert!(
-                !go_import_paths(provider, token, go, file).contains_key("duplicate"),
+                !go_import_paths(provider, token, go, file)
+                    .unwrap()
+                    .contains_key("duplicate"),
                 "an ambiguous local import name must not select an arbitrary path"
             );
 

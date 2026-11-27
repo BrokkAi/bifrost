@@ -182,6 +182,7 @@ pub(crate) struct CompletedMemoValue<V> {
 
 #[derive(Debug, Default)]
 pub(crate) struct MemoCompletionReceipt {
+    completion: crate::analyzer::query_content::CapturedCompletion,
     reasons: Vec<crate::analyzer::QueryReadIncomplete>,
     operational: bool,
 }
@@ -199,14 +200,20 @@ impl MemoCompletionReceipt {
         analyzer: &dyn crate::analyzer::IAnalyzer,
         build: impl FnOnce() -> V,
     ) -> (V, Self) {
-        let scope = crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
-        let value = build();
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(owner) = _owner {
-            inject_memo_fill_reason_for_test(owner, analyzer);
-        }
-        let mut receipt = Self::default();
-        for reason in scope.captured_read_incompleteness() {
+        let (value, _, completion) =
+            crate::analyzer::i_analyzer::capture_memo_query_completion(analyzer, || {
+                let value = build();
+                #[cfg(any(test, feature = "test-support"))]
+                if let Some(owner) = _owner {
+                    inject_memo_fill_reason_for_test(owner, analyzer);
+                }
+                value
+            });
+        let mut receipt = Self {
+            completion,
+            ..Self::default()
+        };
+        for reason in receipt.completion.reasons() {
             if reason.is_execution_dependent() {
                 receipt.operational = true;
             } else {
@@ -219,21 +226,23 @@ impl MemoCompletionReceipt {
     /// [`Self::retained_heap_bytes`] with every owned buffer rounded to its
     /// allocation, for pure evictable caches.
     fn allocated_heap_bytes(&self) -> usize {
-        brokk_bifrost_core::hash::allocated_vec_slot_bytes(&self.reasons)
-            + self
-                .reasons
-                .iter()
-                .map(crate::analyzer::QueryReadIncomplete::allocated_payload_bytes)
-                .sum::<usize>()
+        let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::allocated();
+        self.completion.retained_heap(&mut heap);
+        heap.vec(&self.reasons);
+        for reason in &self.reasons {
+            crate::analyzer::query_content::retained_reason(reason, &mut heap);
+        }
+        heap.total()
     }
 
     fn retained_heap_bytes(&self) -> usize {
-        self.reasons.capacity() * std::mem::size_of::<crate::analyzer::QueryReadIncomplete>()
-            + self
-                .reasons
-                .iter()
-                .map(crate::analyzer::QueryReadIncomplete::retained_payload_bytes)
-                .sum::<usize>()
+        let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::default();
+        self.completion.retained_heap(&mut heap);
+        heap.vec(&self.reasons);
+        for reason in &self.reasons {
+            crate::analyzer::query_content::retained_reason(reason, &mut heap);
+        }
+        heap.total()
     }
 
     fn capture_partial_flows<'request, E>(
@@ -274,7 +283,11 @@ impl MemoCompletionReceipt {
     }
 
     pub(crate) fn replay(&self) {
-        crate::analyzer::common::replay_captured_query_read_incompleteness(&self.reasons);
+        // Registration (`begin_query`/`end_query`) and memo-body operational
+        // failures were already forwarded once during
+        // `capture_memo_query_completion` and never produce retained entries;
+        // replay only stable causes.
+        self.completion.replay_stable();
     }
 }
 
@@ -759,7 +772,10 @@ pub fn with_memo_fill_reason_for_test<T>(
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
-    static MEMO_TEST_REFUSAL: std::cell::RefCell<Option<QueryMemoOwner>> = const { std::cell::RefCell::new(None) };
+    static MEMO_TEST_CHANNELS: std::cell::RefCell<Option<(
+        QueryMemoOwner,
+        brokk_bifrost_core::analyzer::memo_attribution::ReadChannels,
+    )>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Make the next fill of `owner` on this thread refuse reuse, as a production
@@ -768,23 +784,41 @@ thread_local! {
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub fn with_memo_fill_refusal_for_test<T>(owner: QueryMemoOwner, build: impl FnOnce() -> T) -> T {
+    with_memo_fill_channels_for_test(
+        owner,
+        brokk_bifrost_core::analyzer::memo_attribution::ReadChannels {
+            reuse_refused: true,
+            ..Default::default()
+        },
+        build,
+    )
+}
+
+/// Emit read channels from the next real fill of this owner.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn with_memo_fill_channels_for_test<T>(
+    owner: QueryMemoOwner,
+    channels: brokk_bifrost_core::analyzer::memo_attribution::ReadChannels,
+    build: impl FnOnce() -> T,
+) -> T {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            MEMO_TEST_REFUSAL.with(|slot| {
+            MEMO_TEST_CHANNELS.with(|slot| {
                 slot.borrow_mut().take();
             });
         }
     }
-    MEMO_TEST_REFUSAL.with(|slot| {
+    MEMO_TEST_CHANNELS.with(|slot| {
         assert!(
-            slot.borrow_mut().replace(owner).is_none(),
+            slot.borrow_mut().replace((owner, channels)).is_none(),
             "memo test refusals cannot nest"
         );
     });
     let _reset = Reset;
     let value = build();
-    MEMO_TEST_REFUSAL.with(|slot| {
+    MEMO_TEST_CHANNELS.with(|slot| {
         assert!(
             slot.borrow().is_none(),
             "{owner:?} did not fill on the refusing thread"
@@ -798,11 +832,14 @@ fn inject_memo_fill_reason_for_test(
     owner: QueryMemoOwner,
     analyzer: &dyn crate::analyzer::IAnalyzer,
 ) {
-    MEMO_TEST_REFUSAL.with(|slot| {
+    MEMO_TEST_CHANNELS.with(|slot| {
         let mut slot = slot.borrow_mut();
-        if *slot == Some(owner) {
-            slot.take();
-            analyzer.refuse_read_reuse();
+        if slot
+            .as_ref()
+            .is_some_and(|(expected, _)| *expected == owner)
+        {
+            let (_, channels) = slot.take().expect("matching channel injection exists");
+            crate::analyzer::i_analyzer::replay_query_read_receipt(analyzer, [], channels);
         }
     });
     MEMO_TEST_REASON.with(|slot| {
@@ -852,7 +889,7 @@ pub fn assert_memo_owner_conformance_for_test<S, V: std::fmt::Debug + PartialEq>
             false,
         ),
         (
-            QueryReadIncomplete::StoreFailure(crate::analyzer::store::StoreError::new(
+            QueryReadIncomplete::StoreFailure(brokk_bifrost_store_api::error::StoreError::new(
                 "memo conformance store failure",
             )),
             false,
@@ -1076,8 +1113,8 @@ pub fn capture_mutable_memo_reads<S, T>(
 #[doc(hidden)]
 pub fn memo_store_result<T>(
     analyzer: &dyn crate::analyzer::IAnalyzer,
-    result: crate::analyzer::store::Result<T>,
-) -> crate::analyzer::store::Result<T> {
+    result: brokk_bifrost_store_api::error::Result<T>,
+) -> brokk_bifrost_store_api::error::Result<T> {
     if let Err(error) = &result {
         analyzer.record_query_incomplete(crate::analyzer::QueryReadIncomplete::StoreFailure(
             error.clone(),
@@ -1118,8 +1155,8 @@ pub(crate) fn memo_read_bytes(reads: &QueryMemoReads) -> usize {
         slot.as_ref().map_or(0, |entry| {
             entry.value().receipt.retained_heap_bytes()
                 + entry.retained_bytes(|key| {
-                    let mut heap = crate::analyzer::store::cache_budget::RetainedHeap::default();
-                    crate::analyzer::store::cache_budget::retained_read_key(&mut heap, key);
+                    let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::default();
+                    brokk_bifrost_store_api::cache_budget::retained_read_key(&mut heap, key);
                     heap.total()
                 })
         })
@@ -1134,8 +1171,8 @@ pub fn allocated_memo_read_bytes(reads: &QueryMemoReads) -> usize {
         slot.as_ref().map_or(0, |entry| {
             entry.value().receipt.allocated_heap_bytes()
                 + entry.allocated_retained_bytes(|key| {
-                    let mut heap = crate::analyzer::store::cache_budget::RetainedHeap::allocated();
-                    crate::analyzer::store::cache_budget::retained_read_key(&mut heap, key);
+                    let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::allocated();
+                    brokk_bifrost_store_api::cache_budget::retained_read_key(&mut heap, key);
                     heap.total()
                 })
         })
@@ -1214,6 +1251,381 @@ mod memo_read_tests {
         |_| true
     );
     memo_completion_case!(result_memo_completion, result_value);
+
+    #[test]
+    #[hardwon("#12820: replaying a fresh usage memo fill recorded its store error twice")]
+    fn fresh_reentrant_memo_fill_forwards_raw_store_error_once() {
+        use crate::analyzer::AnalyzerQueryScope;
+        use crate::analyzer::i_analyzer::{
+            PolicyCompletionOwner, record_store_error_on_current_contexts,
+        };
+        let analyzer = MultiAnalyzer::default();
+        let errors = std::sync::Arc::new(PolicyCompletionOwner::default());
+        let _owner = errors.install();
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let memo = query_read_memo::<u8, usize>();
+        let value = query_reentrant_memo_value(
+            &memo,
+            &analyzer,
+            &0,
+            || {
+                record_store_error_on_current_contexts(
+                    brokk_bifrost_store_api::error::StoreError::new("raw memo fill store failure"),
+                );
+                7
+            },
+            |_| true,
+        );
+        assert_eq!(*value, 7);
+        assert!(scope.read_completion().is_err());
+        assert!(scope.store_error().is_some());
+        assert_eq!(
+            errors.errors().len(),
+            1,
+            "fresh fill must preserve one error identity"
+        );
+        drop(value);
+        assert_eq!(
+            *query_reentrant_memo_value(&memo, &analyzer, &0, || 8, |_| true),
+            8,
+            "operational fills must not be retained",
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#12820: opening a usage memo on a head with a stored update failure dropped begin_query failure when no policy owner was installed"
+    )]
+    fn usage_memo_forwards_stored_head_update_failure_without_policy_owner() {
+        use crate::analyzer::i_analyzer::PolicyCompletionOwner;
+        use crate::analyzer::{AnalyzerQueryScope, QueryReadIncomplete};
+        assert!(PolicyCompletionOwner::current().is_none());
+
+        let base = MultiAnalyzer::default();
+        let failed = base.failed_update(
+            std::io::Error::other("stored head update failure"),
+            &std::collections::BTreeSet::new(),
+        );
+        let memo = query_read_memo::<u8, usize>();
+
+        // Ordinary non-capturing caller scope without a PolicyCompletionOwner.
+        {
+            let scope = AnalyzerQueryScope::new(&base);
+            let value = query_reentrant_memo_value(&memo, &failed, &0, || 7, |_| true);
+            assert_eq!(*value, 7);
+            assert!(
+                matches!(
+                    scope.read_completion(),
+                    Err(QueryReadIncomplete::StoreFailure(ref err))
+                        if err.to_string().contains("stored head update failure")
+                ),
+                "caller without a policy owner must observe stored update failure: {:?}",
+                scope.read_completion()
+            );
+            assert_eq!(
+                scope.recorded_store_errors().len(),
+                1,
+                "registration failure must reach caller context once"
+            );
+            drop(value);
+        }
+
+        // Capturing caller scope and capture_memo_reads route without a PolicyCompletionOwner.
+        {
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(&base);
+            let (value, admission) = capture_memo_reads(QueryMemoOwner::CallBinding, &failed, || 9);
+            assert_eq!(value, 9);
+            assert!(
+                admission.admitted().is_none(),
+                "stored update failure must refuse shared memo admission"
+            );
+            let reasons = scope.captured_read_incompleteness();
+            assert!(
+                matches!(
+                    reasons.as_slice(),
+                    [QueryReadIncomplete::StoreFailure(err)]
+                        if err.to_string().contains("stored head update failure")
+                ),
+                "capturing caller must observe one StoreFailure cause: {reasons:?}"
+            );
+            assert_eq!(scope.recorded_store_errors().len(), 1);
+        }
+
+        // Healthy retry proves the failed fill was not retained.
+        let clean = AnalyzerQueryScope::new(&base);
+        assert_eq!(
+            *query_reentrant_memo_value(&memo, &base, &0, || 11, |_| true),
+            11
+        );
+        assert!(clean.read_completion().is_ok());
+
+        // With a PolicyCompletionOwner present, direct capture shares one error identity.
+        {
+            let owner = std::sync::Arc::new(PolicyCompletionOwner::default());
+            let _installed = owner.install();
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(&base);
+            let (value, receipt) = MemoCompletionReceipt::capture(&failed, || 13);
+            receipt.replay();
+            assert_eq!(value, 13);
+            assert!(!receipt.reusable());
+            assert_eq!(owner.errors().len(), 1);
+            assert_eq!(scope.recorded_store_errors().len(), 1);
+            assert_eq!(
+                owner.errors()[0].id(),
+                scope.recorded_store_errors()[0].id()
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#12820: end_query store errors in a usage memo teardown were dropped for enclosing queries without a policy owner"
+    )]
+    fn usage_memo_forwards_end_query_store_error_without_policy_owner() {
+        use crate::analyzer::i_analyzer::{AnalyzerQueryContext, PolicyCompletionOwner};
+        use crate::analyzer::{AnalyzerQueryScope, CodeUnitIndex, QueryReadIncomplete};
+        use brokk_bifrost_store_api::error::StoreError;
+
+        #[derive(Clone)]
+        struct EndQueryStoreFailureAnalyzer {
+            inner: MultiAnalyzer,
+            message: &'static str,
+        }
+
+        impl CodeUnitIndex for EndQueryStoreFailureAnalyzer {
+            fn project(&self) -> &dyn crate::Project {
+                self.inner.project()
+            }
+            fn languages(&self) -> std::collections::BTreeSet<crate::Language> {
+                self.inner.languages()
+            }
+            fn all_declarations(&self) -> Box<dyn Iterator<Item = crate::CodeUnit> + '_> {
+                self.inner.all_declarations()
+            }
+            fn definitions(&self, fq_name: &str) -> Box<dyn Iterator<Item = crate::CodeUnit> + '_> {
+                self.inner.definitions(fq_name)
+            }
+            fn lookup_candidates_by_identifier(
+                &self,
+                identifier: &str,
+            ) -> std::collections::BTreeSet<crate::CodeUnit> {
+                self.inner.lookup_candidates_by_identifier(identifier)
+            }
+            fn search_definitions(
+                &self,
+                pattern: &str,
+                case_sensitive: bool,
+            ) -> std::collections::BTreeSet<crate::CodeUnit> {
+                self.inner.search_definitions(pattern, case_sensitive)
+            }
+            fn enclosing_code_unit(
+                &self,
+                file: &crate::ProjectFile,
+                range: &crate::Range,
+            ) -> Option<crate::CodeUnit> {
+                self.inner.enclosing_code_unit(file, range)
+            }
+            fn enclosing_code_unit_for_lines(
+                &self,
+                file: &crate::ProjectFile,
+                start_line: usize,
+                end_line: usize,
+            ) -> Option<crate::CodeUnit> {
+                self.inner
+                    .enclosing_code_unit_for_lines(file, start_line, end_line)
+            }
+            fn get_skeleton(&self, cu: &crate::CodeUnit) -> Option<String> {
+                self.inner.get_skeleton(cu)
+            }
+            fn get_skeleton_header(&self, cu: &crate::CodeUnit) -> Option<String> {
+                self.inner.get_skeleton_header(cu)
+            }
+            fn get_sources(
+                &self,
+                cu: &crate::CodeUnit,
+                include_comments: bool,
+            ) -> std::collections::BTreeSet<String> {
+                self.inner.get_sources(cu, include_comments)
+            }
+        }
+
+        impl IAnalyzer for EndQueryStoreFailureAnalyzer {
+            fn records_query_reads(&self) -> bool {
+                self.inner.records_query_reads()
+            }
+            fn read_ledger_attached(&self) -> bool {
+                self.inner.read_ledger_attached()
+            }
+            fn current_thread_read_ledger(
+                &self,
+            ) -> Option<std::sync::Arc<crate::analyzer::ReadLedger>> {
+                self.inner.current_thread_read_ledger()
+            }
+            fn record_read(&self, key: ReadKey) {
+                self.inner.record_read(key);
+            }
+            fn record_unattributed_reads(&self, count: usize) {
+                self.inner.record_unattributed_reads(count);
+            }
+            fn refuse_read_reuse(&self) {
+                self.inner.refuse_read_reuse();
+            }
+            fn mark_execution_dependent_reads(&self, count: usize) {
+                self.inner.mark_execution_dependent_reads(count);
+            }
+            fn record_budget_dependences(&self, count: usize) {
+                self.inner.record_budget_dependences(count);
+            }
+            fn join_reuse_verdict(
+                &self,
+                verdict: brokk_bifrost_core::analyzer::reuse_verdict::ReuseVerdict,
+            ) {
+                self.inner.join_reuse_verdict(verdict);
+            }
+            fn record_query_incomplete(&self, reason: QueryReadIncomplete) {
+                self.inner.record_query_incomplete(reason);
+            }
+            fn begin_query(&self, context: &std::sync::Arc<AnalyzerQueryContext>) {
+                self.inner.begin_query(context);
+            }
+            fn end_query(&self, context: &std::sync::Arc<AnalyzerQueryContext>) {
+                self.inner.end_query(context);
+                context.record_store_error(StoreError::new(self.message));
+            }
+            fn update_with_listing(
+                &self,
+                changed_files: &std::collections::BTreeSet<crate::ProjectFile>,
+                listing: Option<&brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>,
+            ) -> Self {
+                Self {
+                    inner: self.inner.update_with_listing(changed_files, listing),
+                    message: self.message,
+                }
+            }
+            fn update_all(&self) -> Self {
+                Self {
+                    inner: self.inner.update_all(),
+                    message: self.message,
+                }
+            }
+            fn is_access_expression(
+                &self,
+                file: &crate::ProjectFile,
+                start_byte: usize,
+                end_byte: usize,
+            ) -> bool {
+                self.inner.is_access_expression(file, start_byte, end_byte)
+            }
+            fn find_nearest_declaration(
+                &self,
+                file: &crate::ProjectFile,
+                start_byte: usize,
+                end_byte: usize,
+                ident: &str,
+            ) -> Option<crate::analyzer::DeclarationInfo> {
+                self.inner
+                    .find_nearest_declaration(file, start_byte, end_byte, ident)
+            }
+        }
+
+        assert!(PolicyCompletionOwner::current().is_none());
+
+        let base = MultiAnalyzer::default();
+        let failing = EndQueryStoreFailureAnalyzer {
+            inner: base.clone(),
+            message: "end_query teardown store failure",
+        };
+        let memo = query_read_memo::<u8, usize>();
+
+        // Ordinary non-capturing caller scope without a PolicyCompletionOwner.
+        {
+            let scope = AnalyzerQueryScope::new(&base);
+            let value = query_reentrant_memo_value(&memo, &failing, &0, || 7, |_| true);
+            assert_eq!(*value, 7);
+            assert!(
+                matches!(
+                    scope.store_error(),
+                    Some(ref err) if err.to_string().contains("end_query teardown store failure")
+                ),
+                "caller without a policy owner must observe end_query store error: {:?}",
+                scope.store_error()
+            );
+            assert!(
+                matches!(
+                    scope.read_completion(),
+                    Err(QueryReadIncomplete::StoreFailure(ref err))
+                        if err.to_string().contains("end_query teardown store failure")
+                ),
+                "caller without a policy owner must observe incomplete read_completion: {:?}",
+                scope.read_completion()
+            );
+            assert_eq!(
+                scope.recorded_store_errors().len(),
+                1,
+                "end_query store error must reach caller context once"
+            );
+            drop(value);
+        }
+
+        // Capturing caller scope and capture_memo_reads route without a PolicyCompletionOwner.
+        {
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(&base);
+            let (value, admission) =
+                capture_memo_reads(QueryMemoOwner::CallBinding, &failing, || 9);
+            assert_eq!(value, 9);
+            assert!(
+                admission.admitted().is_none(),
+                "end_query store failure must refuse shared memo admission"
+            );
+            let reasons = scope.captured_read_incompleteness();
+            assert!(
+                matches!(
+                    reasons.as_slice(),
+                    [QueryReadIncomplete::StoreFailure(err)]
+                        if err.to_string().contains("end_query teardown store failure")
+                ),
+                "capturing caller must observe one StoreFailure cause: {reasons:?}"
+            );
+            assert_eq!(scope.recorded_store_errors().len(), 1);
+        }
+
+        // Healthy retry proves the failed fill was not retained.
+        let clean = AnalyzerQueryScope::new(&base);
+        assert_eq!(
+            *query_reentrant_memo_value(&memo, &base, &0, || 11, |_| true),
+            11
+        );
+        assert!(clean.read_completion().is_ok());
+
+        // AdvisoryRead boundary stops propagation to outer callers.
+        {
+            let outer = AnalyzerQueryScope::new(&base);
+            let advisory = AnalyzerQueryScope::for_advisory_read(&base);
+            let value = query_reentrant_memo_value(&memo, &failing, &1, || 15, |_| true);
+            assert_eq!(*value, 15);
+            assert_eq!(advisory.recorded_store_errors().len(), 1);
+            assert!(outer.store_error().is_none());
+            assert!(outer.read_completion().is_ok());
+            drop(value);
+        }
+
+        // With a PolicyCompletionOwner present, direct capture shares one error identity.
+        {
+            let owner = std::sync::Arc::new(PolicyCompletionOwner::default());
+            let _installed = owner.install();
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(&base);
+            let (value, receipt) = MemoCompletionReceipt::capture(&failing, || 13);
+            receipt.replay();
+            assert_eq!(value, 13);
+            assert!(!receipt.reusable());
+            assert_eq!(owner.errors().len(), 1);
+            assert_eq!(scope.recorded_store_errors().len(), 1);
+            assert_eq!(
+                owner.errors()[0].id(),
+                scope.recorded_store_errors()[0].id()
+            );
+        }
+    }
 
     #[test]
     #[hardwon("#13575: a product reuse refusal made a request-local expression memo rebuild")]
@@ -1405,7 +1817,7 @@ mod memo_read_tests {
                     reason: "budget",
                     cause: Some(DerivationExecutionCause::Budget),
                 },
-                QueryReadIncomplete::StoreFailure(crate::analyzer::store::StoreError::new(
+                QueryReadIncomplete::StoreFailure(brokk_bifrost_store_api::error::StoreError::new(
                     "test store failure",
                 )),
             ] {

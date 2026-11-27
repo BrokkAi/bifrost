@@ -12,6 +12,58 @@
 #[global_allocator]
 static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+// jemalloc 5.x `MALLCTL_ARENAS_ALL` (`jemalloc/include/jemalloc/jemalloc_macros.h.in`);
+// `tikv-jemalloc-sys` 0.7 binds `mallctl*` without re-exporting the C macro.
+#[cfg(not(any(target_env = "msvc", target_os = "android")))]
+const JEMALLOC_MALLCTL_ARENAS_ALL: usize = 4096;
+
+#[cfg(not(any(target_env = "msvc", target_os = "android")))]
+fn purge_jemalloc_arenas() -> bool {
+    // Flush the calling thread's tcache first so recently freed small blocks
+    // return to their arenas before purging. Ignore errors (such as ENOENT or
+    // EFAULT when tcache is disabled or unavailable on this thread).
+    // SAFETY: `thread.tcache.flush` takes no input or output buffers.
+    unsafe {
+        let _ = tikv_jemalloc_sys::mallctl(
+            c"thread.tcache.flush".as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+    // Resolve `arena.0.purge` to its MIB and substitute `MALLCTL_ARENAS_ALL`
+    // into slot 1 so every arena purges dirty and muzzy pages in one call.
+    let mut mib = [0usize; 3];
+    let mut mib_len = mib.len();
+    // SAFETY: `arena.0.purge` is a NUL-terminated static C string and `mib`
+    // has capacity `mib_len`.
+    let lookup = unsafe {
+        tikv_jemalloc_sys::mallctlnametomib(
+            c"arena.0.purge".as_ptr(),
+            mib.as_mut_ptr(),
+            &mut mib_len,
+        )
+    };
+    if lookup != 0 || mib_len < 2 {
+        return false;
+    }
+    mib[1] = JEMALLOC_MALLCTL_ARENAS_ALL;
+    // SAFETY: `mib[..mib_len]` was resolved for `arena.<i>.purge`, slot 1 is
+    // `MALLCTL_ARENAS_ALL`, and `purge` takes no input or output buffers.
+    let purged = unsafe {
+        tikv_jemalloc_sys::mallctlbymib(
+            mib.as_ptr(),
+            mib_len,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    purged == 0
+}
+
 use brokk_bifrost_analysis::analyzer::semantic_model::{
     HostActivationContext, VerifiedFirstPartyReleaseInventory,
 };
@@ -140,13 +192,20 @@ enum PolicyColorMode {
 const CLI_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 fn main() -> ExitCode {
+    if let Err(message) = brokk_bifrost::rmcp_host::configure_execution_memory_limits() {
+        eprintln!("{}", escape_terminal_text(&message));
+        return ExitCode::FAILURE;
+    }
     // Match the cfg of GLOBAL_ALLOCATOR above; Cargo features alone cannot
     // establish which allocator an embedding binary or test harness selected.
     #[cfg(not(any(target_env = "msvc", target_os = "android")))]
-    brokk_bifrost_analysis::allocation_size::install_allocation_estimator(|bytes| {
-        // nallocx queries a size class without allocating or requiring a pointer.
-        unsafe { tikv_jemalloc_sys::nallocx(bytes, 0) }
-    });
+    {
+        brokk_bifrost_analysis::allocation_size::install_allocation_estimator(|bytes| {
+            // nallocx queries a size class without allocating or requiring a pointer.
+            unsafe { tikv_jemalloc_sys::nallocx(bytes, 0) }
+        });
+        brokk_bifrost_analysis::heap_release::register_rust_heap_purger(purge_jemalloc_arenas);
+    }
     let args = env::args().skip(1).collect::<Vec<_>>();
     let result = match parse_host_approval_invocation(args) {
         Err(error) => Err(error),
@@ -1145,6 +1204,11 @@ fn run_inner(
                 if query_file.replace(value).is_some() {
                     return Err("--query-file may only be provided once".to_string());
                 }
+            }
+            "--hosted-resident" => {
+                // The hosted service's resident server (#15007): fixed for the
+                // process before any MCP service is constructed.
+                brokk_bifrost::rmcp_host::enable_hosted_resident()?;
             }
             "--workspace-scaled-limits" => {
                 if workspace_scaled_limits {
@@ -3336,9 +3400,11 @@ OPTIONS:
                            them. Only the start order changes, never the report
     --policy-deadlines-ms PATH
                            Read a JSON object of policy id to milliseconds (at least 1) and stop
-                           each listed policy at its own deadline, counted from when it starts.
-                           A policy that reaches it ends inconclusive with reason
-                           rule_deadline_exceeded while the other policies keep running
+                           each listed policy when the run has spent that long on it. The time
+                           covers preparing the policy and evaluating it; time it waits for a
+                           worker is not counted. A policy that reaches its deadline ends
+                           inconclusive with reason rule_deadline_exceeded while the other
+                           policies keep running
     --policy-timings       Include each policy's evaluation elapsed time in its report work metrics
     --require-explicit-schema-versions
                            Reject inferred policy and RQL schema versions

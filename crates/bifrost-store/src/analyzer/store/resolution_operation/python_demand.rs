@@ -135,8 +135,121 @@ type MemberOwnerRows = (
     ResolutionCompletion,
 );
 
+/// What one selected operation has read from single Python modules, by blob,
+/// shared by every forward operation it runs.
+///
+/// One forward operation resolves one reference. Each entry here is a read of
+/// the module's own stored facts, which are fixed for the selected operation,
+/// and each costs work proportional to the module. Kept by the forward
+/// operation, that read repeated for every reference resolved in the module:
+/// resolving the 1,179 calls of one 3,000-line test file read the module's
+/// qualified-member paths 1,179 times (#14721). Nothing here outlives the
+/// selected operation. The module initialization walk has its own budgeted
+/// memo, [`PythonInitializationMemo`].
+#[derive(Default)]
+pub(super) struct PythonModuleReads {
+    root_prefixes: RefCell<RequestReadCache<i64, Vec<PythonRootPrefix>>>,
+    module_sites: RefCell<RequestReadCache<i64, Option<ResolutionSiteId>>>,
+}
+
 /// A selected environment's identity is request-owned. The caller validates its
 /// snapshot, profile and output digest before constructing the rules.
+/// The module initialization orders that one `SelectedResolutionOperation`
+/// built, keyed by blob id, so the forward operation of each definition lookup
+/// in a retained Python native request reuses them instead of walking every
+/// reference of the blob again (#14591).
+///
+/// A walk is kept only when the operation needs the same blob's walk a second
+/// time, so a lookup that walks once never charges the shared budget for it.
+/// The walks live in a budget region private to this operation, created on
+/// the first kept walk and invalidated when the operation ends, so requests
+/// never share them and none outlives its request in the shared cache. They are ordinary evictable entries of the store's retention budget:
+/// under memory pressure an idle walk is reclaimed, and the next lookup that
+/// needs it walks again. A reader holds its own handle, which stays charged
+/// until it drops. A walk the region refuses is used for its own forward
+/// operation only.
+///
+/// The operation reads one inventory snapshot, so a blob id names one blob's
+/// content here. A walk reads only facts of that blob (its binding rows; its
+/// resolution observation, site, semantic site, lookup identity, identity,
+/// call obligation, member scope, node catalog and member decorator rows) and
+/// the static builtin table; no environment, profile, overlay or version
+/// input. Only complete walks are kept: a walk in which any lexical selection
+/// stopped on budget or cancellation depends on the session that ran it.
+type SharedInitialization =
+    brokk_bifrost_core::retention_budget::BudgetedValue<module_registry::Initialization>;
+
+#[derive(Default)]
+pub(super) struct PythonInitializationMemo(
+    std::cell::OnceCell<
+        brokk_bifrost_core::retention_budget::BudgetRegion<i64, module_registry::Initialization>,
+    >,
+    /// Blobs this operation has walked, and whether it has offered a walk of
+    /// each to the shared budget. A walk is offered only when the operation
+    /// needs that blob's walk again, so a single lookup never admits, and
+    /// never evicts warm entries, for a walk no other lookup would reuse. It
+    /// is offered at most once: a refused admission may already have evicted
+    /// the blob's binding rows, and repeating it per lookup would reload them.
+    RefCell<HashMap<i64, bool>>,
+);
+
+/// The operation's walks are private to it: they leave the shared retention
+/// cache when it ends, whether it finishes, is cancelled or unwinds.
+impl Drop for PythonInitializationMemo {
+    fn drop(&mut self) {
+        if let Some(region) = self.0.get() {
+            region.invalidate_all();
+        }
+    }
+}
+
+impl PythonInitializationMemo {
+    /// The kept walk of `blob`, unless it was evicted.
+    fn get(&self, blob: i64) -> Option<SharedInitialization> {
+        self.0
+            .get()?
+            .get(&blob)
+            .map(brokk_bifrost_core::retention_budget::BudgetedValue::Retained)
+    }
+
+    /// Drop `blob`'s kept walk; its readers keep their handles.
+    fn invalidate(&self, blob: i64) {
+        if let Some(region) = self.0.get() {
+            region.invalidate(&blob);
+        }
+    }
+
+    /// Record a walk of `blob`; true when this operation walked it before.
+    fn record_walk(&self, blob: i64) -> bool {
+        let mut walked = self.1.borrow_mut();
+        let before = walked.contains_key(&blob);
+        walked.entry(blob).or_insert(false);
+        before
+    }
+
+    /// Take the one offer of `blob`'s walk; false once it was taken.
+    fn take_offer(&self, blob: i64) -> bool {
+        self.1
+            .borrow_mut()
+            .get_mut(&blob)
+            .is_some_and(|offered| !std::mem::replace(offered, true))
+    }
+
+    /// Offer `blob`'s complete walk to this operation's region of `budget`.
+    /// The returned handle is retained when the region admitted the walk and
+    /// request-owned when it refused it.
+    fn insert(
+        &self,
+        blob: i64,
+        walk: module_registry::Initialization,
+        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> SharedInitialization {
+        self.0
+            .get_or_init(|| budget.region("store.python-initialization-walks", None))
+            .insert(blob, walk)
+    }
+}
+
 pub(super) struct PythonRules<'a, 'store, 'input> {
     pub ready: &'a ReadySelectedResolution<'store, 'input>,
     pub typed: &'a dyn SelectedTypedFactSource,
@@ -167,9 +280,11 @@ pub(super) struct PythonRules<'a, 'store, 'input> {
     // memo lives for the operation, so its key carries no epoch.
     placement_unit: [u8; 32],
     placements: RefCell<super::placement_access::PlacementMemo<String>>,
-    root_prefixes: RefCell<RequestReadCache<i64, Vec<PythonRootPrefix>>>,
+    // Shared with the selected operation's other forward operations; see
+    // `PythonModuleReads`.
+    root_prefixes: &'a RefCell<RequestReadCache<i64, Vec<PythonRootPrefix>>>,
     namespace_imports: RefCell<RequestReadCache<SemanticId, PythonNamespaceImportRoute>>,
-    module_sites: RefCell<RequestReadCache<i64, Option<ResolutionSiteId>>>,
+    module_sites: &'a RefCell<RequestReadCache<i64, Option<ResolutionSiteId>>>,
     // Immutable selected-environment inputs are shared by all source halves
     // in this forward operation and dropped with the request.
     conditional_import_sites: RefCell<RequestReadCache<(i64, String), Vec<u32>>>,
@@ -215,6 +330,7 @@ pub(super) struct PythonRules<'a, 'store, 'input> {
     reference_inputs: RefCell<HashMap<CandidatePathIdentity, PythonReferenceInputs>>,
     module_import_inputs: HashMap<EndpointSignature, PythonModuleImportInputs>,
     module_registry: module_registry::Registry,
+    initializations: &'a PythonInitializationMemo,
 }
 
 /// A Python file module is the nameless Value declaration. Anonymous callables
@@ -1077,11 +1193,8 @@ impl crate::analyzer::resolution::QualifiedMemberProvider for PythonRules<'_, '_
                     let binding = projected.as_ref().unwrap_or(binding);
                     let mut namespace = !binding.targets().is_empty();
                     for &target in binding.targets() {
-                        namespace &= is_module_definition(
-                            &self.ready.inventory,
-                            target,
-                            &self.module_sites,
-                        )?;
+                        namespace &=
+                            is_module_definition(&self.ready.inventory, target, self.module_sites)?;
                     }
                     if namespace {
                         self.qualified_members.insert(id, slot);
@@ -1110,11 +1223,8 @@ impl crate::analyzer::resolution::QualifiedMemberProvider for PythonRules<'_, '_
                         .binding();
                     let mut namespace = !source_binding.targets().is_empty();
                     for &target in source_binding.targets() {
-                        namespace &= is_module_definition(
-                            &self.ready.inventory,
-                            target,
-                            &self.module_sites,
-                        )?;
+                        namespace &=
+                            is_module_definition(&self.ready.inventory, target, self.module_sites)?;
                     }
                     if namespace {
                         self.module_aliases.borrow_mut().insert(qualifier, source);
@@ -2133,7 +2243,7 @@ impl PythonRules<'_, '_, '_> {
         let mut targets = Vec::new();
         let mut removed_targets = Vec::new();
         for &target in binding.targets() {
-            if is_module_definition(&self.ready.inventory, target, &self.module_sites)? {
+            if is_module_definition(&self.ready.inventory, target, self.module_sites)? {
                 targets.push(target);
             } else if self.none_definition(target)? {
                 removed_targets.push(target);
@@ -2757,7 +2867,7 @@ impl PythonRules<'_, '_, '_> {
             .ready
             .inventory
             .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
-        if !is_module_definition(&self.ready.inventory, *definition, &self.module_sites)? {
+        if !is_module_definition(&self.ready.inventory, *definition, self.module_sites)? {
             return Ok(None);
         }
         let containers = self.ready.inventory.connection().prepare_cached(
@@ -4264,11 +4374,7 @@ impl<'a, 'store, 'input> DemandRules for PythonRules<'a, 'store, 'input> {
                 facts.generated_continuations(&frame.halves, |targets| {
                     for &target in targets {
                         debug_assert!(
-                            is_module_definition(
-                                &self.ready.inventory,
-                                target,
-                                &self.module_sites
-                            )?,
+                            is_module_definition(&self.ready.inventory, target, self.module_sites)?,
                             "a generated continuation has a class prefix: {target:?}"
                         );
                     }
@@ -4441,8 +4547,15 @@ impl PythonHalf<'_, '_, '_> {
                     .rules
                     .function_initialization_start(self.blob, site, &self.rows)?
                 {
-                    None => proofs.completed_scopes.push(module),
-                    Some(point) => {
+                    module_registry::InitializationStart::Never => {
+                        proofs.completed_scopes.push(module);
+                    }
+                    // Claim nothing about the module; the placement loop
+                    // reports the cancellation.
+                    module_registry::InitializationStart::Cancelled => {
+                        proofs.open_scopes.push(module);
+                    }
+                    module_registry::InitializationStart::From(point) => {
                         proofs.initialization_start = Some(point);
                         let later = self.rules.initialization_has_later(
                             self.blob,
@@ -4858,7 +4971,7 @@ impl PythonHalf<'_, '_, '_> {
         let Some(site) = cached_module_site(
             self.rules.ready.inventory.connection(),
             blob,
-            &self.rules.module_sites,
+            self.rules.module_sites,
         )?
         else {
             return Ok(None);
@@ -8464,9 +8577,9 @@ impl SelectedResolutionOperation<'_, '_> {
                 dispatch_extensibility: &dispatch_extensibility,
                 binding_rows: RefCell::new(RequestReadCache::default()),
                 placements: RefCell::new(super::placement_access::PlacementMemo::default()),
-                root_prefixes: RefCell::new(RequestReadCache::default()),
+                root_prefixes: &self.ready.python_module_reads.root_prefixes,
                 namespace_imports: RefCell::new(RequestReadCache::default()),
-                module_sites: RefCell::new(RequestReadCache::default()),
+                module_sites: &self.ready.python_module_reads.module_sites,
                 conditional_import_sites: RefCell::new(RequestReadCache::default()),
                 super_context_rows: RefCell::new(RequestReadCache::default()),
                 member_role_rows: RefCell::new(RequestReadCache::default()),
@@ -8491,6 +8604,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 reference_inputs: RefCell::new(HashMap::default()),
                 module_import_inputs: HashMap::default(),
                 module_registry: module_registry::Registry::default(),
+                initializations: &self.python_initializations,
             },
             &arena,
             paths,
@@ -8711,7 +8825,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     }
                     // Binding identity is independent of invocation/application completion.
                     let mut named_reasons =
-                        named_reason_details(&self.ready, answer.binding().completion())?;
+                        named_reason_details(&self.ready, answer.binding().completion(), &cancellation)?;
                     if let ResolutionCompletion::Incomplete(reasons) = answer.binding().completion()
                     {
                         for reason in reasons.iter() {
@@ -8955,7 +9069,7 @@ impl SelectedResolutionOperation<'_, '_> {
                         "import-root {} complete={} reasons={:?}",
                         mount.persisted_relative_path(),
                         completion == ResolutionCompletion::Complete,
-                        named_reason_details(&self.ready, &completion)?,
+                        named_reason_details(&self.ready, &completion, cancellation)?,
                     )
                     .expect("String write");
                     for observation in observations.borrow_mut().drain(..) {
@@ -9053,7 +9167,7 @@ impl SelectedResolutionOperation<'_, '_> {
                         "{path}:{start}..{end} targets={} complete={} reasons={:?}{service_reasons} selected={selected:?}",
                         answer.binding().targets().len(),
                         answer.binding().completion() == &ResolutionCompletion::Complete,
-                        named_reason_details(&self.ready, answer.binding().completion())?,
+                        named_reason_details(&self.ready, answer.binding().completion(), cancellation)?,
                     )
                     .expect("String write");
                     if !answer.query_obligations.is_empty() {
@@ -9302,9 +9416,9 @@ mod capped_constructor_tests {
             binding_rows: RefCell::new(RequestReadCache::default()),
             placement_unit: [0; 32],
             placements: RefCell::new(Default::default()),
-            root_prefixes: RefCell::new(RequestReadCache::default()),
+            root_prefixes: &selected.ready.python_module_reads.root_prefixes,
             namespace_imports: RefCell::new(RequestReadCache::default()),
-            module_sites: RefCell::new(RequestReadCache::default()),
+            module_sites: &selected.ready.python_module_reads.module_sites,
             conditional_import_sites: RefCell::new(RequestReadCache::default()),
             super_context_rows: RefCell::new(RequestReadCache::default()),
             member_role_rows: RefCell::new(RequestReadCache::default()),
@@ -9330,6 +9444,7 @@ mod capped_constructor_tests {
             reference_inputs: RefCell::new(HashMap::default()),
             module_import_inputs: HashMap::default(),
             module_registry: module_registry::Registry::default(),
+            initializations: &PythonInitializationMemo::default(),
         };
         let source = PreloadedFactResolutionService::from_lowered_fragments([], []);
         let mut operation = FactResolutionOperation::new(&source, &source, &cancellation);

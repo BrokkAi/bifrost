@@ -1,6 +1,7 @@
 use super::environment::{BINDING_QUERY_AXES, BindingValue, EnvironmentTraversalCache};
 use super::occurrences::OccurrenceTraversalCache;
 use super::python_class_hierarchy::{HierarchyDecision, attach_hierarchy_premises, member_premise};
+use super::python_rule_facts::RECOVERED_PYTHON_SYNTAX;
 use super::row_relations::binding_of_expansions;
 use super::{PipelineExpansion, PipelineValue, SeedMatch, pipeline_expansion, rel_path_string};
 use crate::analyzer::IAnalyzer;
@@ -19,7 +20,9 @@ use brokk_bifrost_analysis::analyzer::structural::identity::{
 use brokk_bifrost_core::analyzer::structural::kinds::{NormalizedKind, Role};
 use brokk_bifrost_core::analyzer::structural::resolution::BindingKind;
 use brokk_bifrost_core::cancellation::CancellationToken;
-use brokk_bifrost_rql::{OccurrenceClass, OccurrenceFilter};
+use brokk_bifrost_rql::{
+    DiagnosticExecutionCause, Incompleteness, OccurrenceClass, OccurrenceFilter,
+};
 use std::sync::Arc;
 use tree_sitter::{Node, Tree};
 
@@ -73,10 +76,11 @@ pub(super) fn comparison_constants_expansions(
     seed: &Arc<SeedMatch>,
     diagnostics: &mut Vec<super::results::CodeQueryDiagnostic>,
 ) -> Vec<PipelineExpansion> {
-    if !is_python_comparison(seed, diagnostics) {
+    if !is_python_comparison(seed, false, diagnostics) {
         return Vec::new();
     }
-    let Some(tree) = parse_comparison_source(analyzer, environment_cache, seed, diagnostics) else {
+    let Some(tree) = parse_comparison_source(analyzer, environment_cache, seed, false, diagnostics)
+    else {
         return Vec::new();
     };
     let Some((comparison, left, right, _operator)) =
@@ -102,10 +106,11 @@ pub(super) fn comparison_using_is_expansions(
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<super::results::CodeQueryDiagnostic>,
 ) -> Vec<PipelineExpansion> {
-    if !is_python_comparison(seed, diagnostics) {
+    if !is_python_comparison(seed, false, diagnostics) {
         return Vec::new();
     }
-    let Some(tree) = parse_comparison_source(analyzer, environment_cache, seed, diagnostics) else {
+    let Some(tree) = parse_comparison_source(analyzer, environment_cache, seed, false, diagnostics)
+    else {
         return Vec::new();
     };
     let Some((_comparison, left, right, operator)) =
@@ -184,10 +189,11 @@ pub(super) fn comparison_using_is_non_portable_expansions(
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut Vec<super::results::CodeQueryDiagnostic>,
 ) -> Vec<PipelineExpansion> {
-    if !is_python_comparison(seed, diagnostics) {
+    if !is_python_comparison(seed, false, diagnostics) {
         return Vec::new();
     }
-    let Some(tree) = parse_comparison_source(analyzer, environment_cache, seed, diagnostics) else {
+    let Some(tree) = parse_comparison_source(analyzer, environment_cache, seed, false, diagnostics)
+    else {
         return Vec::new();
     };
     let Some((_comparison, left, right, operator)) =
@@ -283,26 +289,41 @@ fn parse_comparison_source(
     analyzer: &dyn IAnalyzer,
     environment_cache: &mut EnvironmentTraversalCache,
     seed: &SeedMatch,
+    local_attribution: bool,
     diagnostics: &mut Vec<super::results::CodeQueryDiagnostic>,
 ) -> Option<Arc<Tree>> {
-    environment_cache
-        .python_syntax_tree_for(
-            analyzer,
-            &seed.file,
-            seed.facts.source_identity(),
-            seed.facts.source(),
-        )
-        .map_err(|reason| {
-            resolution_incomplete(
-                diagnostics,
-                brokk_bifrost_rql::Incompleteness::Operational(
-                    brokk_bifrost_rql::DiagnosticExecutionCause::Provider,
-                ),
-                seed,
-                reason,
-            )
-        })
-        .ok()
+    let source = environment_cache.python_source_with_text(
+        analyzer,
+        &seed.file,
+        seed.facts.source_identity(),
+        seed.facts.source(),
+    );
+    let provider_failure = Incompleteness::Operational(DiagnosticExecutionCause::Provider);
+    match source.tree() {
+        Ok(tree) if !tree.root_node().has_error() => Some(Arc::clone(tree)),
+        Ok(_) => {
+            if local_attribution {
+                local_resolution_incomplete(
+                    diagnostics,
+                    Incompleteness::Content,
+                    seed,
+                    RECOVERED_PYTHON_SYNTAX,
+                );
+            } else {
+                resolution_incomplete(
+                    diagnostics,
+                    Incompleteness::Content,
+                    seed,
+                    RECOVERED_PYTHON_SYNTAX,
+                );
+            }
+            None
+        }
+        Err(reason) => {
+            resolution_incomplete(diagnostics, provider_failure, seed, reason);
+            None
+        }
+    }
 }
 
 fn ast_comparison<'tree>(
@@ -640,11 +661,17 @@ fn operand_class(
                     node_text(seed.facts.source(), expression)
                         .expect("guard matched an identifier")
                 );
+                let python_source = environment_cache.python_source_with_text(
+                    analyzer,
+                    &seed.file,
+                    seed.facts.source_identity(),
+                    seed.facts.source(),
+                );
                 match super::python_rule_facts::builtin_value_identity_at_range(
                     analyzer,
                     environment_cache,
                     &seed.file,
-                    seed.facts.source(),
+                    python_source.text(),
                     expression.start_byte(),
                     expression.end_byte(),
                     cancellation,
@@ -698,11 +725,17 @@ fn proven_singleton_operand(
     else {
         return false;
     };
+    let python_source = environment_cache.python_source_with_text(
+        analyzer,
+        &seed.file,
+        seed.facts.source_identity(),
+        seed.facts.source(),
+    );
     super::python_rule_facts::builtin_value_identity_at_range(
         analyzer,
         environment_cache,
         &seed.file,
-        seed.facts.source(),
+        python_source.text(),
         expression.start_byte(),
         expression.end_byte(),
         cancellation,
@@ -731,12 +764,18 @@ fn class_of_constructor_call(
         let Some(function) = call.child_by_field_name("function") else {
             return unresolved_operand_class(seed, diagnostics, "a constructor call has no callee");
         };
+        let python_source = environment_cache.python_source_with_text(
+            analyzer,
+            &seed.file,
+            seed.facts.source_identity(),
+            seed.facts.source(),
+        );
         if function.kind() == "identifier"
             && let Ok(Some(identity)) = super::python_rule_facts::builtin_value_identity_at_range(
                 analyzer,
                 environment_cache,
                 &seed.file,
-                seed.facts.source(),
+                python_source.text(),
                 function.start_byte(),
                 function.end_byte(),
                 cancellation,
@@ -973,7 +1012,7 @@ pub(super) fn identical_operands_expansions(
     diagnostics: &mut Vec<super::results::CodeQueryDiagnostic>,
     row_exhausted: &mut bool,
 ) -> Vec<PipelineExpansion> {
-    if !is_python_comparison(seed, diagnostics) {
+    if !is_python_comparison(seed, true, diagnostics) {
         return Vec::new();
     }
     let Some((left, right)) = comparison_operands(seed, diagnostics) else {
@@ -999,7 +1038,8 @@ pub(super) fn identical_operands_expansions(
     else {
         return Vec::new();
     };
-    let Some(syntax) = parse_comparison_source(analyzer, environment_cache, seed, diagnostics)
+    let Some(syntax) =
+        parse_comparison_source(analyzer, environment_cache, seed, true, diagnostics)
     else {
         return Vec::new();
     };
@@ -1010,7 +1050,7 @@ pub(super) fn identical_operands_expansions(
         exact_ast_node(root, left_range.start_byte, left_range.end_byte),
         exact_ast_node(root, right_range.start_byte, right_range.end_byte),
     ) else {
-        resolution_incomplete(
+        local_resolution_incomplete(
             diagnostics,
             brokk_bifrost_rql::Incompleteness::Content,
             seed,
@@ -1075,7 +1115,7 @@ pub(super) fn identical_operands_expansions(
         ))]
     } else {
         if let IdentityVerdict::Open(reason) = verdict {
-            resolution_incomplete(
+            local_resolution_incomplete(
                 diagnostics,
                 brokk_bifrost_rql::Incompleteness::Content,
                 seed,
@@ -1095,7 +1135,7 @@ pub(super) fn python_missing_self_expansions(
     diagnostics: &mut Vec<super::results::CodeQueryDiagnostic>,
     row_exhausted: &mut bool,
 ) -> Vec<PipelineExpansion> {
-    if !is_python_comparison(seed, diagnostics) {
+    if !is_python_comparison(seed, true, diagnostics) {
         return Vec::new();
     }
     let Some((left, right)) = comparison_operands(seed, diagnostics) else {
@@ -1133,7 +1173,7 @@ pub(super) fn python_missing_self_expansions(
         return Vec::new();
     };
     let Some(method_scope) = scope_for_fact(&environment, method) else {
-        resolution_incomplete(
+        local_resolution_incomplete(
             diagnostics,
             brokk_bifrost_rql::Incompleteness::Content,
             seed,
@@ -1186,7 +1226,7 @@ pub(super) fn python_missing_self_expansions(
         }
         (BindingLookup::Bound(_), BindingLookup::NoBinding)
         | (BindingLookup::NoBinding, BindingLookup::Bound(_)) => {
-            resolution_incomplete(
+            local_resolution_incomplete(
                 diagnostics,
                 brokk_bifrost_rql::Incompleteness::Content,
                 seed,
@@ -1218,10 +1258,16 @@ pub(super) fn python_missing_self_expansions(
 
 fn is_python_comparison(
     seed: &SeedMatch,
+    local_attribution: bool,
     diagnostics: &mut Vec<super::results::CodeQueryDiagnostic>,
 ) -> bool {
+    let report_unsupported = if local_attribution {
+        local_unsupported
+    } else {
+        unsupported
+    };
     if seed.language != Language::Python {
-        unsupported(
+        report_unsupported(
             diagnostics,
             seed,
             "comparison identity filters currently support Python only",
@@ -1231,7 +1277,7 @@ fn is_python_comparison(
     match seed.facts.node(seed.fact_match.node).kind {
         NormalizedKind::Comparison => true,
         NormalizedKind::ComparisonChain => {
-            unsupported(
+            report_unsupported(
                 diagnostics,
                 seed,
                 "Python comparison chains do not expose pairwise operand identity",
@@ -1239,7 +1285,7 @@ fn is_python_comparison(
             false
         }
         _ => {
-            unsupported(
+            report_unsupported(
                 diagnostics,
                 seed,
                 "the selected structural row is not a pairwise comparison",
@@ -1259,7 +1305,7 @@ fn comparison_operands(
     match (left, right) {
         (Some(left), Some(right)) => Some((left, right)),
         _ => {
-            unsupported(
+            local_unsupported(
                 diagnostics,
                 seed,
                 "a pairwise comparison is missing its grammar-selected left or right operand",
@@ -1365,7 +1411,7 @@ fn identity_occurrences(
         *row_exhausted = true;
         return None;
     };
-    occurrence_cache.report_completeness(&seed.file, &result, &filter, diagnostics);
+    occurrence_cache.report_local_completeness(&seed.file, &result, &filter, diagnostics);
     if !REQUIRED_PYTHON_OCCURRENCE_ROLES
         .iter()
         .all(|role| result.completeness.covers(*role))
@@ -1386,7 +1432,12 @@ fn complete_binding_environment(
     diagnostics: &mut Vec<super::results::CodeQueryDiagnostic>,
 ) -> Option<Arc<super::super::lexical_environment::EnvironmentFileResult>> {
     let result = environment_cache.environment_for(analyzer, &seed.file);
-    environment_cache.report_completeness(&seed.file, &result, BINDING_QUERY_AXES, diagnostics);
+    environment_cache.report_local_completeness(
+        &seed.file,
+        &result,
+        BINDING_QUERY_AXES,
+        diagnostics,
+    );
     BINDING_QUERY_AXES
         .iter()
         .all(|axis| result.completeness.covers(*axis))
@@ -1423,7 +1474,7 @@ fn binding_for_identifier(
     diagnostics: &mut Vec<super::results::CodeQueryDiagnostic>,
 ) -> BindingLookup {
     let Some(occurrence) = occurrence_for_identifier(seed, occurrences, identifier) else {
-        resolution_incomplete(
+        local_resolution_incomplete(
             diagnostics,
             brokk_bifrost_rql::Incompleteness::Content,
             seed,
@@ -1431,13 +1482,19 @@ fn binding_for_identifier(
         );
         return BindingLookup::Incomplete;
     };
-    let mut bindings =
-        binding_of_expansions(analyzer, environment_cache, occurrence, false, diagnostics)
-            .into_iter()
-            .filter_map(|expansion| match expansion.value {
-                PipelineValue::Binding(binding) => Some(binding),
-                _ => None,
-            });
+    let mut bindings = binding_of_expansions(
+        analyzer,
+        environment_cache,
+        occurrence,
+        false,
+        false,
+        diagnostics,
+    )
+    .into_iter()
+    .filter_map(|expansion| match expansion.value {
+        PipelineValue::Binding(binding) => Some(binding),
+        _ => None,
+    });
     if let Some(binding) = bindings.next() {
         debug_assert!(
             bindings.next().is_none(),
@@ -1446,7 +1503,7 @@ fn binding_for_identifier(
         return BindingLookup::Bound(binding);
     }
     if unresolved_is_incomplete {
-        resolution_incomplete(
+        local_resolution_incomplete(
             diagnostics,
             brokk_bifrost_rql::Incompleteness::Content,
             seed,
@@ -1607,7 +1664,7 @@ fn self_attribute_witness(
         }
     }
     if open {
-        resolution_incomplete(
+        local_resolution_incomplete(
             diagnostics,
             brokk_bifrost_rql::Incompleteness::Content,
             seed,
@@ -1630,6 +1687,22 @@ fn unsupported(
         detail,
         super::results::CodeQueryDiagnosticCode::UnsupportedStructuralFeature,
         brokk_bifrost_rql::Incompleteness::Content,
+        None,
+    );
+}
+
+fn local_unsupported(
+    diagnostics: &mut Vec<super::results::CodeQueryDiagnostic>,
+    seed: &SeedMatch,
+    detail: &str,
+) {
+    push_incomplete_diagnostic(
+        diagnostics,
+        seed,
+        detail,
+        super::results::CodeQueryDiagnosticCode::UnsupportedStructuralFeature,
+        brokk_bifrost_rql::Incompleteness::Content,
+        super::attributed_rows_path(&seed.file),
     );
 }
 
@@ -1646,6 +1719,25 @@ fn resolution_incomplete(
         detail,
         super::results::CodeQueryDiagnosticCode::OccurrenceResolutionIncomplete,
         incompleteness,
+        None,
+    );
+}
+
+/// The audited AST-local relations only affect the seed file's row presence
+/// or values when a selected operand or lexical scope cannot be read.
+fn local_resolution_incomplete(
+    diagnostics: &mut Vec<super::results::CodeQueryDiagnostic>,
+    incompleteness: brokk_bifrost_rql::Incompleteness,
+    seed: &SeedMatch,
+    detail: &str,
+) {
+    push_incomplete_diagnostic(
+        diagnostics,
+        seed,
+        detail,
+        super::results::CodeQueryDiagnosticCode::OccurrenceResolutionIncomplete,
+        incompleteness,
+        super::attributed_rows_path(&seed.file),
     );
 }
 
@@ -1656,6 +1748,7 @@ fn push_incomplete_diagnostic(
     code: super::results::CodeQueryDiagnosticCode,
 
     incompleteness: brokk_bifrost_rql::Incompleteness,
+    withheld_rows_path: Option<String>,
 ) {
     use super::results::{CodeQueryDiagnostic, CodeQueryDiagnosticImpact};
     let comparison = seed.facts.node(seed.fact_match.node);
@@ -1665,13 +1758,16 @@ fn push_incomplete_diagnostic(
         comparison.range.start_byte,
         comparison.range.end_byte
     );
-    if diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.code == code && diagnostic.message == message)
-    {
+    if diagnostics.iter().any(|diagnostic| {
+        diagnostic.code == code
+            && diagnostic.message == message
+            && diagnostic.withheld_rows_path == withheld_rows_path
+    }) {
         return;
     }
     diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: super::DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
@@ -1685,7 +1781,7 @@ fn push_incomplete_diagnostic(
         language: seed.language.config_label(),
         message,
         exhausted_roots: Vec::new(),
-        withheld_rows_path: None,
+        withheld_rows_path,
         step_index: None,
         step_op: None,
         no_rows_reason: None,

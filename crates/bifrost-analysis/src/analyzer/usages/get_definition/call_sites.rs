@@ -13,6 +13,7 @@ use crate::analyzer::Language;
 use crate::analyzer::ProjectFile;
 use crate::analyzer::Range;
 
+use brokk_bifrost_core::analyzer::structural::callable::CallKind;
 use brokk_bifrost_core::analyzer::usages::reference_site::node_range;
 
 use super::parse_tree_for_language;
@@ -303,17 +304,37 @@ pub fn call_site_syntax_for_reference(
             _ => None,
         })
         .collect();
-    let kind = match receiver {
-        Some(range)
-            if matches!(
-                facts.source().get(range.start_byte..range.end_byte),
-                Some("super" | "base")
-            ) =>
-        {
-            CallSyntaxKind::Super
+    let super_receiver = receiver.is_some_and(|range| {
+        matches!(
+            facts.source().get(range.start_byte..range.end_byte),
+            Some("super" | "base")
+        )
+    });
+    let kind = match call.call_site.as_ref().and_then(|site| site.call_kind) {
+        Some(CallKind::Function) => CallSyntaxKind::Function,
+        Some(CallKind::Constructor) => CallSyntaxKind::Constructor,
+        Some(
+            CallKind::Method
+            | CallKind::Extractor
+            | CallKind::Infix
+            | CallKind::Operator
+            | CallKind::MethodValue,
+        ) => {
+            if super_receiver {
+                CallSyntaxKind::Super
+            } else {
+                CallSyntaxKind::Method
+            }
         }
-        Some(_) => CallSyntaxKind::Method,
-        None => CallSyntaxKind::Function,
+        None => {
+            if super_receiver {
+                CallSyntaxKind::Super
+            } else if receiver.is_some() {
+                CallSyntaxKind::Method
+            } else {
+                CallSyntaxKind::Function
+            }
+        }
     };
     Some(CallSiteSyntax {
         range: call.range,

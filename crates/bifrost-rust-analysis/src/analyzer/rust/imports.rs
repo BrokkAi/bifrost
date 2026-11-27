@@ -1477,6 +1477,20 @@ fn rust_import_graph_input_digests(
         }
         row.field("extern_crate", &[u8::from(import.is_extern_crate)]);
         row.field("macro_use", &[u8::from(import.is_macro_use)]);
+        match &import.macro_use_scope {
+            brokk_bifrost_core::analyzer::rust_facts::RustExternMacroUseScope::None => {
+                row.field("macro_use_scope", b"none");
+            }
+            brokk_bifrost_core::analyzer::rust_facts::RustExternMacroUseScope::Selective(names) => {
+                row.field("macro_use_scope", b"selective");
+                row.sequence("macro_use_names", names, |hasher, name| {
+                    hasher.value(name.as_bytes());
+                });
+            }
+            brokk_bifrost_core::analyzer::rust_facts::RustExternMacroUseScope::All => {
+                row.field("macro_use_scope", b"all");
+            }
+        }
         hash_visibility(&mut row, &import.visibility);
         hash_cfg_condition(&mut row, &import.cfg_condition);
         row.field("owner_module", import.owner_module.as_bytes());

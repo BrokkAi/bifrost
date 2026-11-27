@@ -73,6 +73,19 @@ impl<'a> PreparedSourceDispatchSession<'a> {
         self.scalar_definitions = None;
     }
 
+    /// Let a dependent read borrow the selected definition operation.
+    #[doc(hidden)]
+    pub fn with_definition_read_frame<T>(
+        &self,
+        read: impl FnOnce() -> brokk_bifrost_store_api::error::Result<T>,
+    ) -> brokk_bifrost_store_api::error::Result<T> {
+        let _frame = match &self.scalar_definitions {
+            Some(session) => session.enter_dependent_read_frame()?,
+            None => None,
+        };
+        read()
+    }
+
     /// Conservative physical footprint retained only for this prepared file
     /// window. The artifact itself is accounted by its lease owner.
     #[doc(hidden)]
@@ -80,6 +93,20 @@ impl<'a> PreparedSourceDispatchSession<'a> {
         self.calls
             .as_ref()
             .map_or(0, PreparedWorkspaceDispatchSession::retained_bytes)
+    }
+
+    #[doc(hidden)]
+    pub fn retained_syntax_bytes(&self) -> usize {
+        self.calls
+            .as_ref()
+            .map_or(0, PreparedWorkspaceDispatchSession::retained_syntax_bytes)
+    }
+
+    #[doc(hidden)]
+    pub fn discard_optional_special_memos(&mut self) {
+        if let Some(calls) = self.calls.as_mut() {
+            calls.discard_optional_special_memos();
+        }
     }
 
     /// Resolve one range, then record its answer in the read ledger when one
@@ -111,6 +138,17 @@ impl<'a> PreparedSourceDispatchSession<'a> {
         } else {
             (self.resolve_at_source(range, request), false)
         };
+        if operationally_incomplete
+            || resolved.is_err()
+            || request.cancellation.is_cancelled()
+            || request.budget.refusal_count() > refusals_before
+            || matches!(
+                &resolved,
+                Ok(SemanticOutcome::Cancelled { .. } | SemanticOutcome::ExceededBudget { .. })
+            )
+        {
+            self.discard_optional_special_memos();
+        }
         let outcome = match resolved {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -200,15 +238,16 @@ impl<'a> PreparedSourceDispatchSession<'a> {
             return Ok(quality.publish(None, work));
         };
 
-        // Base source indexes cannot see alternate-only operand calls. Select
-        // each body before projecting executable rows, retaining the owner's
-        // full receipt through its workspace boundary on both fill and hit.
-        let mut procedures = Vec::new();
-        for base in artifact.procedures() {
+        let include_candidate_macro_owners =
+            crate::analyzer::languages::language_support(artifact.key().language().language())
+                .is_some_and(|support| support.publishes_candidate_macro_alternates());
+        let candidates =
+            artifact.source_call_candidate_procedures(range, include_candidate_macro_owners);
+        let mut procedures = Vec::with_capacity(candidates.len());
+        for id in candidates {
             let base = artifact
-                .procedure_handle(base.id())
+                .procedure_handle(id)
                 .expect("indexed procedure exists");
-
             match self
                 .oracle
                 .workspace
@@ -1301,6 +1340,7 @@ pub fn procedure_dispatch_boundary_digest(boundary: &DispatchBoundary) -> Stable
             digest.push(&target.arity().to_le_bytes());
             digest.push(&[u8::from(target.has_receiver())]);
             digest.push(&[u8::from(target.has_resolver_owned_call_shape())]);
+            digest.push(&[u8::from(target.is_target_identity_only())]);
             digest.push(&[u8::from(target.implicit_receiver)]);
             push_optional_bytes(
                 &mut digest,

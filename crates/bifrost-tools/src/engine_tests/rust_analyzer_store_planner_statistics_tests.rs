@@ -11,7 +11,6 @@ mod rust_departing_tests_tests {
     use brokk_bifrost_analysis::analyzer::store::planner_statistics::pinned_plans::prepare_pin_context;
     use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
     use brokk_bifrost_core::cache_gc::STORE_STATISTICS_ENV;
-    use brokk_bifrost_core::cache_gc::planner_statistics_repairs;
     use brokk_bifrost_core::cache_gc::planner_statistics_row_count;
     use std::sync::Arc;
 
@@ -334,7 +333,7 @@ DELETE FROM temp.selected_resolution_transient_placements;
         conn.execute_batch(brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_reverse_rows::GAP_CANDIDATE_SITES_SCHEMA_SQL).unwrap();
         let (topology, summary): (i64, i64) = conn
             .query_row(
-                "SELECT topology_id,summary_id FROM selected_rust_unit_summaries WHERE unit_key=?1",
+                "SELECT summary_id,summary_id FROM selected_rust_unit_summaries WHERE unit_key=?1",
                 [&key],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -390,15 +389,15 @@ DELETE FROM temp.selected_resolution_transient_placements;
                 pin.params[0] = Value::Integer(topology);
                 pin.params[4] = Value::Integer(topology);
                 let plan = explain_pin(&conn, &pin);
+                // Summary-only recursive arms can use a covering locator index.
                 for (alias, index) in [
-                    ("owner", "selected_rust_unit_summaries_topology"),
+                    ("owner", "selected_rust_unit_summaries_summary"),
                     ("dependency", "selected_rust_unit_summaries_key"),
                 ] {
                     assert!(
                         plan.iter()
-                            .filter(
-                                |row| row.contains(&format!("SEARCH {alias} USING INDEX {index}"))
-                            )
+                            .filter(|row| row.contains(&format!("SEARCH {alias} USING "))
+                                && row.contains(index))
                             .count()
                             >= 5,
                         "{state} {shape}: every recursive arm seeks {alias}: {plan:?}"
@@ -522,11 +521,13 @@ DELETE FROM temp.selected_resolution_transient_placements;
                     let graph = plan
                         .iter()
                         .position(|row| {
-                            row.contains(
-                                "SEARCH graph USING INDEX selected_rust_unit_closure_topology",
-                            )
+                            row.contains("SEARCH graph USING ")
+                                && (row.contains("selected_rust_unit_closure_summary")
+                                    || row.contains("selected_rust_unit_closure_dependents"))
                         })
-                        .unwrap();
+                        .unwrap_or_else(|| {
+                            panic!("{state}: closure must seek the selected summary: {plan:?}")
+                        });
                     assert!(
                         seek < graph,
                         "{state} seek placements before the dependency join: {plan:?}"
@@ -535,21 +536,23 @@ DELETE FROM temp.selected_resolution_transient_placements;
             }
             let plan = explain_pin(&conn, &pinned("rust_reverse_gap_candidate_sites"));
             assert!(
-                plan.iter().any(|row| row.contains(
-                    "SEARCH host_owner USING INDEX selected_rust_unit_summaries_topology (topology_id=?)"
-                )) && plan.iter().any(|row| {
-                    // #11618: the placement view reads persisted placements of
-                    // an unchanged mount, reached through the members of the
-                    // owner summary.
-                    row.starts_with("SEARCH members USING PRIMARY KEY (summary_id=?)")
-                }) && plan.iter().all(|row| {
-                    !row.starts_with("SCAN p ")
-                        && !row.starts_with("SCAN placement")
-                        && !row.starts_with("SCAN members")
-                        && !row.starts_with("SCAN mount")
-                        && !row.starts_with("SCAN inactive")
-                }),
-                "{state} reverse target hosts must seek owners by topology and placements by summary: {plan:?}"
+                plan.iter()
+                    .any(|row| row.contains("SEARCH host_owner USING ")
+                        && row.contains("selected_rust_unit_summaries_summary (summary_id=?)"))
+                    && plan.iter().any(|row| {
+                        // #11618: the placement view reads persisted placements of
+                        // an unchanged mount, reached through the members of the
+                        // owner summary.
+                        row.starts_with("SEARCH members USING PRIMARY KEY (summary_id=?)")
+                    })
+                    && plan.iter().all(|row| {
+                        !row.starts_with("SCAN p ")
+                            && !row.starts_with("SCAN placement")
+                            && !row.starts_with("SCAN members")
+                            && !row.starts_with("SCAN mount")
+                            && !row.starts_with("SCAN inactive")
+                    }),
+                "{state} reverse target hosts must seek owners and placements by summary: {plan:?}"
             );
         }
     }
@@ -652,11 +655,9 @@ DELETE FROM temp.selected_resolution_transient_placements;
         );
         drop(statistics);
 
-        let repairs = planner_statistics_repairs();
         let store = AnalyzerStore::open_persistent(&db_path).unwrap();
-        assert_eq!(
-            planner_statistics_repairs(),
-            repairs + 1,
+        assert!(
+            store.conn.repaired_planner_statistics_on_open(),
             "reopening the store must repair what the switch suppressed"
         );
         assert!(

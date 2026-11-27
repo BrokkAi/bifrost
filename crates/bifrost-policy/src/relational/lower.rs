@@ -10,7 +10,7 @@
 //! validator's job, so a lowered plan is well-formed but not yet known to be
 //! type-correct.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::definition::{
     DeclarationSelectionReference, PolicySelector, RelationalAssertionPlan, RowAggregate,
@@ -19,17 +19,20 @@ use crate::definition::{
 };
 
 use super::ir::{
-    IrAggregate, IrAggregateOp, IrAssertion, IrColumn, IrCompareOp, IrEquiKey, IrJoinKind,
-    IrLimits, IrOperand, IrOrderedSequence, IrOrderedSequencePair, IrPredicate, IrRelation,
-    IrRelationId, IrRelationOp, IrSchema, RelationalPlanIr, group_schema, join_schema,
-    query_schema,
+    FileKeyProof, FileKeyProofs, IrAggregate, IrAggregateOp, IrAssertion, IrColumn, IrCompareOp,
+    IrEquiKey, IrJoinKind, IrLimits, IrOperand, IrOrderedSequence, IrOrderedSequencePair,
+    IrPredicate, IrRelation, IrRelationId, IrRelationOp, IrSchema, OwnFileIdentity,
+    RelationalPlanIr, group_schema, join_schema, query_schema,
 };
 use super::validate::RelationalAssertionPlanError;
 
-use brokk_bifrost_rql::structural::{CodeQuery, CodeQueryRowField};
+use brokk_bifrost_rql::query::{PlanPartitioning, QueryValueKind};
+use brokk_bifrost_rql::structural::{
+    CodeQuery, CodeQueryIdentityScope, CodeQueryResultDetail, CodeQueryRowField,
+};
 use brokk_bifrost_rql::{
-    CodeQueryPlan, DomainKind, QueryRowLiteral, QueryRowPredicate, QueryRowPredicateOp,
-    QueryRowPredicateOperand, QueryStep,
+    CodeQueryPlan, CodeQueryPlanSource, DomainKind, QueryRowLiteral, QueryRowPredicate,
+    QueryRowPredicateOp, QueryRowPredicateOperand, QueryStep, SetOperator,
 };
 
 /// One name the plan can still address, and the relation it currently stands
@@ -69,7 +72,8 @@ fn lower_bindings(
                         message: error.to_string(),
                     }
                 })?;
-                let schema = query_schema(&name, &fields);
+                let mut schema = query_schema(&name, &fields);
+                schema.source_file_keys = source_file_key_proofs(query, &schema);
                 let undecided_selections = undecided_selections(&name, query, &fields)?;
                 (
                     IrRelationOp::Source {
@@ -113,8 +117,8 @@ fn lower_bindings(
 /// its selection would apply only to some of the binding's rows, and a row
 /// cannot tell which branch produced it. A projection after the filter that
 /// drops the selected field is rejected too, since the selected undecided row
-/// could no longer be told from a decided one. Either way the alternative would
-/// publish an undecided row as a definite finding.
+/// could no longer be told from a decided one. For a union, a terminal column
+/// must carry the selected field on every branch that supplies rows.
 fn undecided_selections(
     binding: &str,
     query: &CodeQuery,
@@ -129,21 +133,73 @@ fn undecided_selections(
         let QueryStep::Filter(predicates) = step else {
             continue;
         };
-        for (field, label) in undecided_labels(query, &query.plan, index, predicates) {
-            let visible = fields
-                .iter()
-                .filter(|(_, visible)| visible.name == field.name)
-                .map(|(name, _)| name.clone())
-                .collect::<Vec<_>>();
-            if visible.is_empty() {
-                return Err(invalid(format!(
-                    "the filter selects the undecided label `{label}` of `{0}`, but a projection \
-                     removes `{0}` from the rows, so a selected undecided row could not be told \
-                     from a decided one; keep `{0}` in the projection",
-                    field.name
-                )));
+        let prefix = validated_prefix_fields(query, &query.plan, &query.plan.steps[..index]);
+        let labels = undecided_labels(&prefix, predicates);
+        if labels.is_empty() {
+            continue;
+        }
+
+        let suffix = &query.plan.steps[index + 1..];
+        let mut branches = Vec::new();
+        contributing_branch_fields(
+            query,
+            &query.plan,
+            &query.plan.steps[..index],
+            &mut Vec::new(),
+            &mut branches,
+        );
+        let keeps_row_kind = only_filters_and_projections(suffix);
+        let terminals = branches
+            .iter()
+            .map(|branch| {
+                if keeps_row_kind {
+                    project_row_fields(&branch.fields, suffix)
+                } else {
+                    // A change of row kind cannot follow a projected or
+                    // heterogeneous union. The terminal schema is shared.
+                    fields.to_vec()
+                }
+            })
+            .collect::<Vec<_>>();
+        for (alias, first_field, label) in labels {
+            let mut visible = fields.iter().map(|(name, _)| name).collect::<Vec<_>>();
+            for (branch, terminal) in branches.iter().zip(&terminals) {
+                let (_, selected) = branch
+                    .fields
+                    .iter()
+                    .find(|(name, _)| name == alias)
+                    .expect("a validated filter field is present in each contributing branch");
+                // Row evaluation can only recognize the label by terminal
+                // column name, so every branch must support the same name.
+                visible.retain(|name| {
+                    terminal.iter().any(|(terminal_name, field)| {
+                        *name == terminal_name && field.name == selected.name
+                    })
+                });
+                if visible.is_empty() {
+                    let field = selected.name;
+                    if branches.len() == 1 {
+                        return Err(invalid(format!(
+                            "the filter selects the undecided label `{label}` of `{field}`, but \
+                             a projection removes `{field}` from the rows, so a selected undecided \
+                             row could not be told from a decided one; keep `{field}` in the projection"
+                        )));
+                    }
+                    return Err(invalid(format!(
+                        "the filter selects the undecided label `{label}` of `{alias}`, but the \
+                         projection leaves no common column carrying that field through set \
+                         branch {:?} (`{alias}` reads `{field}` there and `{}` in branch \
+                         {:?}); keep `{alias}` or a copy of its selected field from every \
+                         branch under one common name",
+                        branch.path, first_field.name, branches[0].path
+                    )));
+                }
             }
-            selections.extend(visible.into_iter().map(|name| (name, label.clone())));
+            selections.extend(
+                visible
+                    .into_iter()
+                    .map(|name| (name.clone(), label.to_owned())),
+            );
         }
     }
     let mut nested = query.plan.source.child_plans();
@@ -152,7 +208,8 @@ fn undecided_selections(
             let QueryStep::Filter(predicates) = step else {
                 continue;
             };
-            if let Some((field, label)) = undecided_labels(query, plan, index, predicates).first() {
+            let prefix = validated_prefix_fields(query, plan, &plan.steps[..index]);
+            if let Some((_, field, label)) = undecided_labels(&prefix, predicates).first() {
                 return Err(invalid(format!(
                     "a filter inside a nested query selects the undecided label `{label}` of \
                      `{}`, which would make only that branch's rows possible findings; select \
@@ -168,24 +225,185 @@ fn undecided_selections(
     Ok(selections)
 }
 
-/// The fields and labels `predicates`, the filter at `steps[index]` of `plan`,
-/// names with `eq` or `in` where the label is undecided in the field's domain.
-/// Each field is the native field the filter reads, resolved from the schema of
-/// the rows that reach the filter, so projections before it are accounted for.
-fn undecided_labels(
+type RowFields = Vec<(String, CodeQueryRowField)>;
+
+/// Prove the prepared binding inventory, including sources that no assertion
+/// reaches. Preparation can append a projection that demands nonlocal values.
+pub(crate) fn relational_file_partitioning_is_proved<'a>(
+    plan: &RelationalPlanIr,
+    queries: impl IntoIterator<Item = (&'a str, &'a CodeQuery)>,
+) -> bool {
+    let queries = queries.into_iter().collect::<HashMap<_, _>>();
+    if plan.relations.iter().any(|relation| {
+        if let IrRelationOp::Source { binding, .. } = &relation.op {
+            queries
+                .get(binding.as_str())
+                .is_none_or(|query| !PlanPartitioning::is_strictly_value_local_binding(&query.plan))
+        } else {
+            false
+        }
+    }) {
+        return false;
+    }
+    plan.has_file_isolating_keys(|binding, schema| {
+        source_file_key_proofs(queries[binding.as_str()], schema)
+    })
+}
+
+pub(crate) fn prove_prepared_relational_source_keys<'a>(
+    plan: &mut RelationalPlanIr,
+    queries: impl IntoIterator<Item = (&'a str, &'a CodeQuery)>,
+) {
+    let queries = queries.into_iter().collect::<HashMap<_, _>>();
+    for relation in &mut plan.relations {
+        if let IrRelationOp::Source {
+            binding, schema, ..
+        } = &mut relation.op
+        {
+            schema.source_file_keys = source_file_key_proofs(queries[binding.as_str()], schema);
+            relation
+                .schema
+                .source_file_keys
+                .clone_from(&schema.source_file_keys);
+        }
+    }
+}
+
+fn source_file_key_proofs(query: &CodeQuery, schema: &IrSchema) -> FileKeyProofs {
+    let Ok(kinds) = query.validate_row_kinds() else {
+        return FileKeyProofs::new();
+    };
+    let mut branches = Vec::new();
+    contributing_branch_fields(
+        query,
+        &query.plan,
+        &query.plan.steps,
+        &mut Vec::new(),
+        &mut branches,
+    );
+    schema
+        .fields()
+        .iter()
+        .filter_map(|field| {
+            let identity = match (field.identity_scope, kinds.as_slice()) {
+                (CodeQueryIdentityScope::RowFile, _) if field.row_file_scoped => {
+                    OwnFileIdentity::RowFile
+                }
+                (CodeQueryIdentityScope::RowFilePathScoped, [kind]) if !field.row_file_scoped => {
+                    OwnFileIdentity::PathScoped(*kind)
+                }
+                _ => return None,
+            };
+            // Set schemas can retain the identity scope of their first branch.
+            // Inspect the actual origin of the column on every emitting branch.
+            let mut non_null = true;
+            for branch in &branches {
+                let (_, origin) = branch
+                    .fields
+                    .iter()
+                    .find(|(name, _)| name == &field.column.name)?;
+                if origin.identity_scope != field.identity_scope {
+                    return None;
+                }
+                let full_structural_id = kinds == [QueryValueKind::StructuralMatch]
+                    && query.result_detail == CodeQueryResultDetail::Full
+                    && origin.name == "id";
+                non_null &= !origin.nullable || full_structural_id;
+            }
+            Some((field.column.clone(), FileKeyProof { identity, non_null }))
+        })
+        .collect()
+}
+
+struct BranchFields {
+    path: Vec<usize>,
+    fields: RowFields,
+}
+
+fn only_filters_and_projections(steps: &[QueryStep]) -> bool {
+    steps
+        .iter()
+        .all(|step| matches!(step, QueryStep::Filter(_) | QueryStep::Project(_)))
+}
+
+fn project_row_fields(fields: &[(String, CodeQueryRowField)], steps: &[QueryStep]) -> RowFields {
+    let mut fields = fields.to_vec();
+    for step in steps {
+        if let QueryStep::Project(columns) = step {
+            fields = columns
+                .iter()
+                .map(|column| {
+                    let (_, field) = fields
+                        .iter()
+                        .find(|(name, _)| *name == column.source)
+                        .expect("a validated projection source exists in each contributing branch");
+                    (column.name.clone(), *field)
+                })
+                .collect();
+        }
+    }
+    fields
+}
+
+/// Only filters and projections can propagate branch-local column origins.
+/// At an intersection or difference, the first branch supplies the column
+/// values. Other branches constrain membership of its rows.
+fn contributing_branch_fields(
     query: &CodeQuery,
     plan: &CodeQueryPlan,
-    index: usize,
-    predicates: &[QueryRowPredicate],
-) -> Vec<(CodeQueryRowField, String)> {
-    let mut prefix = query.clone();
-    prefix.plan = CodeQueryPlan {
-        source: plan.source.clone(),
-        steps: plan.steps[..index].to_vec(),
+    steps: &[QueryStep],
+    path: &mut Vec<usize>,
+    output: &mut Vec<BranchFields>,
+) {
+    if let CodeQueryPlanSource::Set { op, branches } = &plan.source
+        && only_filters_and_projections(steps)
+    {
+        let start = output.len();
+        let contributors = if *op == SetOperator::Union {
+            branches.as_slice()
+        } else {
+            &branches[..1]
+        };
+        for (index, branch) in contributors.iter().enumerate() {
+            path.push(index);
+            contributing_branch_fields(query, branch, &branch.steps, path, output);
+            path.pop();
+        }
+        for branch in &mut output[start..] {
+            branch.fields = project_row_fields(&branch.fields, steps);
+        }
+    } else {
+        output.push(BranchFields {
+            path: path.clone(),
+            fields: validated_prefix_fields(query, plan, steps),
+        });
+    }
+}
+
+fn validated_prefix_fields(
+    query: &CodeQuery,
+    plan: &CodeQueryPlan,
+    steps: &[QueryStep],
+) -> RowFields {
+    let prefix = CodeQuery {
+        plan: CodeQueryPlan {
+            source: plan.source.clone(),
+            steps: steps.to_vec(),
+        },
+        ..*query
     };
-    let (_, schema) = prefix
+    prefix
         .validate_row_fields()
-        .expect("the rows reaching a filter of a validated query form a validated query");
+        .expect("a prefix of a validated query forms a validated query")
+        .1
+}
+
+/// The alias, native field and undecided label that each `eq` or `in` filter
+/// names in the schema of the rows reaching it.
+fn undecided_labels<'a>(
+    schema: &[(String, CodeQueryRowField)],
+    predicates: &'a [QueryRowPredicate],
+) -> Vec<(&'a str, CodeQueryRowField, &'a str)> {
     let mut labels = Vec::new();
     for predicate in predicates {
         let literals = match (predicate.op, &predicate.operand) {
@@ -206,7 +424,7 @@ fn undecided_labels(
                     .value_domain
                     .is_some_and(|domain| domain.is_undecided(label))
             {
-                labels.push((*field, label.clone()));
+                labels.push((predicate.field.as_str(), *field, label.as_str()));
             }
         }
     }

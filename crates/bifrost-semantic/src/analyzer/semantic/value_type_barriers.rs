@@ -163,6 +163,26 @@ pub trait ValueTypeBarrierContext {
         Err(crate::analyzer::semantic::partial_flow::guard_bindings::GuardBindingReason::UnknownBorrow)
     }
 
+    /// Prove whether an external modeled `TypeRef` has absent interior
+    /// mutability. Default is `Unknown` (fail closed).
+    fn guard_type_ref_interior_mutability(
+        &self,
+        _ty: &crate::analyzer::semantic_model::TypeRef,
+        _request: &mut crate::analyzer::semantic::SemanticRequest<'_>,
+    ) -> crate::analyzer::semantic::partial_flow::guard_bindings::GuardInteriorMutability {
+        crate::analyzer::semantic::partial_flow::guard_bindings::GuardInteriorMutability::Unknown
+    }
+
+    /// Prove whether an external modeled `TypeRef` has exclusive owned storage.
+    /// Default is `Unknown` (fail closed).
+    fn guard_type_ref_storage_exclusivity(
+        &self,
+        _ty: &crate::analyzer::semantic_model::TypeRef,
+        _request: &mut crate::analyzer::semantic::SemanticRequest<'_>,
+    ) -> crate::analyzer::semantic::partial_flow::guard_bindings::GuardStorageExclusivity {
+        crate::analyzer::semantic::partial_flow::guard_bindings::GuardStorageExclusivity::Unknown
+    }
+
     fn observed_type(
         &self,
         _observation: &BarrierObservation,

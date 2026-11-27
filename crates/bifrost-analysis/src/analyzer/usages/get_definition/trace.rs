@@ -747,6 +747,9 @@ pub(crate) struct TraceSession;
 
 impl TraceSession {
     pub(crate) fn install() -> Self {
+        brokk_bifrost_store_api::resolution::register_resolution_diagnostics(
+            &ENGINE_RESOLUTION_DIAGNOSTICS,
+        );
         RECORDER.with(|recorder| *recorder.borrow_mut() = Some(Recorder::default()));
         Self
     }
@@ -905,15 +908,13 @@ pub fn record_named_boundary_with_target(name: String, target: String) {
     record(row);
 }
 
-/// Record a boundary whose structured resolver proved that the activated
-/// packs publish the reference's owner but not the reference itself.
+/// Record a boundary whose structured resolver already proved a declared
+/// external origin without an indexed target. The trace carries that proof
+/// instead of reclassifying a bare spelling from discovery truncation.
 ///
-/// This is deliberately not [`record_named_boundary_with_target`]: there is no
-/// target. The owner is published, its whole inherited surface is published
-/// with no gap, and the member is not on it, so the resolver found the answer
-/// "not there" rather than a declaration. The row therefore stays rejected and
-/// names no external target, and [`finish_boundary`] leaves the status alone
-/// because it is no longer [`BoundaryStatus::ExternalUnknown`].
+/// This includes an implicit Rust prelude binding and a published PHP owner
+/// whose complete surface omits the member. The row stays rejected, names no
+/// target, and [`finish_boundary`] preserves the already-proven status.
 #[doc(hidden)]
 pub fn record_named_boundary_declared_unindexed(name: String) {
     if !recording() {
@@ -1350,8 +1351,18 @@ fn boundary_evidence_for(
                 language_for_file(file),
                 "definition_boundary_evidence",
             )
-            .and_then(|support| {
-                support.definition_boundary_evidence(analyzer, token, file, name, &mut reuse)
+            .and_then(|support| match usage {
+                BoundaryEvidenceUse::Reference => {
+                    support.definition_boundary_evidence(analyzer, token, file, name, &mut reuse)
+                }
+                // A call target is the canonical name an earlier lookup
+                // resolved, not a spelling written at a reference site. A
+                // language whose ladder reads canonical names differently
+                // overrides the hook.
+                BoundaryEvidenceUse::CallTarget => support
+                    .definition_boundary_evidence_for_resolved_callee(
+                        analyzer, token, file, name, &mut reuse,
+                    ),
             })
             .unwrap_or((BoundaryStatus::ExternalUnknown, None));
             // Boundary evidence cannot carry a verdict; it joins the current
@@ -1602,7 +1613,7 @@ fn declared_import_route(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::analyzer::resolution::lexical_definition::LexicalDefinition;
+    use brokk_bifrost_store_api::lexical_definition::LexicalDefinition;
 
     use crate::analyzer::DeclarationKind;
 
@@ -1668,14 +1679,16 @@ mod tests {
 #[doc(hidden)]
 pub mod test_support;
 
-pub use crate::analyzer::resolution::trace_vocabulary::{
+pub use brokk_bifrost_store_api::trace_vocabulary::{
     CallableApplicabilityRecord, HierarchyHopRecord, MemberEnrichment, TraceCandidate,
     TraceCandidateRef, WILDCARD_ROUTE_NAME,
 };
 
 struct EngineResolutionDiagnostics;
 
-impl crate::analyzer::resolution::ResolutionDiagnostics for EngineResolutionDiagnostics {
+static ENGINE_RESOLUTION_DIAGNOSTICS: EngineResolutionDiagnostics = EngineResolutionDiagnostics;
+
+impl brokk_bifrost_store_api::resolution::ResolutionDiagnostics for EngineResolutionDiagnostics {
     fn recording(&self) -> bool {
         recording()
     }
@@ -1683,9 +1696,4 @@ impl crate::analyzer::resolution::ResolutionDiagnostics for EngineResolutionDiag
     fn native_rejection_projection_active(&self) -> bool {
         native_rejection_projection_active()
     }
-}
-
-pub(crate) fn resolution_diagnostics()
--> &'static dyn crate::analyzer::resolution::ResolutionDiagnostics {
-    &EngineResolutionDiagnostics
 }

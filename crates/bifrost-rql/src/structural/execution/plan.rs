@@ -74,12 +74,15 @@ pub(crate) enum LogicalQueryOperator {
     Set {
         op: SetOperator,
         inputs: Box<[LogicalQueryNodeId]>,
+        authored_path: Box<[usize]>,
+        varies_representative: bool,
     },
     CallReachability {
         sources: Box<CodeQueryPlan>,
         input: LogicalQueryNodeId,
         sinks: Box<CodeQueryPlan>,
         depth: Option<std::num::NonZeroUsize>,
+        authored_path: Box<[usize]>,
     },
     /// Pair code rows (`inputs[0]`) with configuration facts (`inputs[1]`)
     /// through one registered relation.
@@ -163,11 +166,16 @@ pub(crate) struct LogicalQueryNode {
     /// authored plan that owns it. Kept off the operator so plan JSON is
     /// unchanged.
     authored_step_index: Option<usize>,
+    authored_step_branch: Box<[usize]>,
 }
 
 impl LogicalQueryNode {
     pub(crate) const fn authored_step_index(&self) -> Option<usize> {
         self.authored_step_index
+    }
+
+    pub(crate) fn authored_step_branch(&self) -> &[usize] {
+        &self.authored_step_branch
     }
 
     pub(crate) fn depth_bound_key(&self) -> Option<&str> {
@@ -447,7 +455,16 @@ impl LogicalQueryPlanBuilder {
                     .into_iter()
                     .map(|(input, _)| input)
                     .collect::<Box<[_]>>();
-                let id = self.push_node(LogicalQueryOperator::Set { op: *op, inputs }, output_kind);
+                let id = self.push_node(
+                    LogicalQueryOperator::Set {
+                        op: *op,
+                        inputs,
+                        authored_path: self.authored_path.clone().into_boxed_slice(),
+                        varies_representative: *op == SetOperator::Union
+                            && CodeQueryPlan::union_arms_can_vary_representative(branches),
+                    },
+                    output_kind,
+                );
                 (id, output_kind)
             }
             CodeQueryPlanSource::CallReachability(relation) => {
@@ -458,6 +475,7 @@ impl LogicalQueryPlanBuilder {
                         input,
                         sinks: Box::new(relation.sinks.clone()),
                         depth: relation.depth,
+                        authored_path: self.authored_path.clone().into_boxed_slice(),
                     },
                     QueryValueKind::Declaration,
                 );
@@ -509,7 +527,9 @@ impl LogicalQueryPlanBuilder {
                 },
                 step_output,
             );
-            self.nodes[input.index()].authored_step_index = Some(step_index);
+            let node = &mut self.nodes[input.index()];
+            node.authored_step_index = Some(step_index);
+            node.authored_step_branch = self.authored_path.clone().into_boxed_slice();
             if matches!(step, QueryStep::Callers(_) | QueryStep::Callees(_)) {
                 self.nodes[input.index()].depth_bound_key = Some(depth_bound_traversal_key(
                     plan,
@@ -540,6 +560,7 @@ impl LogicalQueryPlanBuilder {
             output_kind,
             depth_bound_key: None,
             authored_step_index: None,
+            authored_step_branch: Box::default(),
         });
         id
     }
@@ -922,6 +943,23 @@ impl PhysicalQueryPlan {
 
     pub(crate) fn node(&self, id: PhysicalQueryNodeId) -> &PhysicalQueryNode {
         &self.nodes[id.index()]
+    }
+
+    /// The outer runner can skip seed replay storage only when each operator
+    /// consumes one dependency once, and no operator can run another plan.
+    pub(in crate::structural) fn invokes_seed_once(&self) -> bool {
+        let mut id = self.root();
+        for _ in 0..self.nodes.len() {
+            let node = self.node(id);
+            match (node.operator(), node.dependencies()) {
+                (PhysicalQueryOperator::SeedScan, []) => return true,
+                (PhysicalQueryOperator::Limit | PhysicalQueryOperator::PipelineStep, [input]) => {
+                    id = *input;
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     pub(crate) fn logical_node(&self, id: PhysicalQueryNodeId) -> &LogicalQueryNode {
@@ -1474,6 +1512,52 @@ mod tests {
     fn explain(query: &CodeQuery) -> PhysicalQueryPlanExplain {
         PhysicalQueryPlan::select(LogicalQueryPlan::lower(query).expect("query should lower"))
             .explain()
+    }
+
+    #[test]
+    fn seed_invocation_predicate_follows_only_the_outer_unary_chain() {
+        let physical = |rql| {
+            let query = CodeQuery::from_sexp(rql).unwrap();
+            PhysicalQueryPlan::select(LogicalQueryPlan::lower(&query).unwrap())
+        };
+        for rql in [
+            "(function)",
+            "(limit 4 (file-of (enclosing-decl (language rust (function)))))",
+        ] {
+            assert!(physical(rql).invokes_seed_once(), "{rql}");
+        }
+        for rql in [
+            "(file-of (union (function) (function)))",
+            "(intersect (function) (function))",
+            "(except (function) (function))",
+            "(occurrences :role [callee_position])",
+            "(call-reachability :sources (language rust (function))
+                               :sinks (language rust (call :callee (name \"sink\"))))",
+            "(correlate :relation (configuration-code :match same-project)
+                        :code (enclosing-decl (language rust (function)))
+                        :configuration (configuration-facts :format json :node-kind scalar))",
+        ] {
+            assert!(!physical(rql).invokes_seed_once(), "{rql}");
+        }
+
+        // A physical node must satisfy its operator's dependency contract.
+        let mut plan = physical("(function)");
+        let seed_id = plan.node(plan.root()).dependencies()[0];
+        plan.nodes[seed_id.index()].dependencies = Box::new([seed_id]);
+        assert!(
+            !plan.invokes_seed_once(),
+            "a SeedScan must have no dependencies"
+        );
+        plan.nodes[seed_id.index()].dependencies = Box::new([]);
+        for operator in [
+            PhysicalQueryOperator::Limit,
+            PhysicalQueryOperator::PipelineStep,
+        ] {
+            let root = &mut plan.nodes[plan.root.index()];
+            root.operator = operator;
+            root.dependencies = Box::new([seed_id, seed_id]);
+            assert!(!plan.invokes_seed_once(), "{operator:?} must be unary");
+        }
     }
 
     #[test]

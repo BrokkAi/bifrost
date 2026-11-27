@@ -34,3 +34,6 @@ bifrost_searchtools/*.so
 # Uncommitted agent evidence: logs, raw measurements, per-item campaign
 # output. Post conclusions on the GitHub issue; see AGENTS.md.
 /.agents/scratch/
+
+# Cargo/mbx build directories or symlinks under agent record fixtures (#15216).
+/.agents/records/**/target

@@ -305,7 +305,7 @@ test("Python package changes select Python validation without unrelated lanes", 
     selected(
       classifyChangeSet({
         eventName: "pull_request",
-        changedPaths: ["src/python_module.rs"],
+        changedPaths: ["crates/bifrost-python-ext/src/lib.rs"],
       }),
     ),
     ["python", "rust"],

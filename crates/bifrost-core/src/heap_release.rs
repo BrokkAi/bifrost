@@ -1,38 +1,70 @@
-//! Returning freed C-heap memory to the OS when a warm process goes idle (#12661).
+//! Returning freed heap memory to the OS when a warm process goes idle (#12661, #15255).
 //!
 //! SQLite, tree-sitter and the other C code in this process allocate through
 //! the platform `malloc`. On glibc that heap is split into per-thread arenas
 //! that keep freed memory after the work that needed it is done, so a warm
-//! analyzer process stays large after a request. The `bifrost` binary sends
-//! Rust allocations to jemalloc, so this is glibc slack and not live data.
+//! analyzer process stays large after a request. Meanwhile the `bifrost` binary
+//! sends Rust allocations to jemalloc, whose default lazy decay leaves freed
+//! dirty pages resident when the process sits idle.
 //!
-//! [`release_free_heap`] hands that memory back. [`IdleHeapRelease`] decides
-//! when: once per idle period, after the last request and the last background
-//! index warm have both finished, and only if some work happened since the
-//! previous release. The release runs on its own short-lived thread, so it is
-//! never on a response path.
+//! [`release_free_heap`] hands both kinds of free memory back: it invokes any
+//! Rust global-allocator purger registered via [`register_rust_heap_purger`]
+//! (such as jemalloc `thread.tcache.flush` + `arena.<MALLCTL_ARENAS_ALL>.purge`)
+//! and then trims glibc arenas via `malloc_trim(0)`. [`IdleHeapRelease`]
+//! decides when: once per idle period, after the last request and the last
+//! background index warm have both finished, and only if some work happened
+//! since the previous release. The release runs on its own short-lived thread,
+//! so it is never on a response path.
 
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::profiling;
 
-/// Ask the allocator to return free memory to the OS. Returns whether any was
-/// released.
+static RUST_HEAP_PURGER: OnceLock<fn() -> bool> = OnceLock::new();
+
+/// Register a purge hook for the process's Rust global allocator before
+/// [`IdleHeapRelease::process`] initializes. Only the binary declaring that
+/// global allocator should call this function.
+///
+/// The hook must never panic: a panic on the idle-release thread would leave
+/// [`IdleHeapRelease`] believing a release is still running.
+pub fn register_rust_heap_purger(purger: fn() -> bool) {
+    assert!(
+        RUST_HEAP_PURGER.set(purger).is_ok(),
+        "rust heap purger registered twice"
+    );
+}
+
+/// Ask the C allocator to return free memory to the OS. Returns whether any
+/// was released.
 ///
 /// glibc only: `malloc_trim(0)` walks every arena, not just the caller's, so
 /// it can be called from any thread. Other platforms keep their allocator's
 /// own policy and this does nothing. It deliberately avoids `mallinfo2`, which
 /// needs glibc 2.33 while the manylinux2014 wheels build against 2.17.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-pub fn release_free_heap() -> bool {
+fn release_c_heap() -> bool {
     // SAFETY: malloc_trim is glibc's thread-safe heap maintenance entry point;
     // it takes no pointers and does not invalidate any live allocation.
     unsafe { libc::malloc_trim(0) != 0 }
 }
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
-pub fn release_free_heap() -> bool {
+fn release_c_heap() -> bool {
     false
+}
+
+/// Ask both the registered Rust global allocator (if any) and the platform C
+/// allocator to return free memory to the OS. Returns whether either reported
+/// releasing memory.
+pub fn release_free_heap() -> bool {
+    release_free_heap_with(RUST_HEAP_PURGER.get().copied())
+}
+
+fn release_free_heap_with(rust_purger: Option<fn() -> bool>) -> bool {
+    let rust_released = rust_purger.is_some_and(|purge| purge());
+    let c_released = release_c_heap();
+    rust_released || c_released
 }
 
 /// What an idle release does. The process implementation trims the heap; a
@@ -182,7 +214,9 @@ impl IdleHeapRelease {
     pub fn process() -> &'static Self {
         static PROCESS: OnceLock<IdleHeapRelease> = OnceLock::new();
         PROCESS.get_or_init(|| {
-            if cfg!(all(target_os = "linux", target_env = "gnu")) {
+            if cfg!(all(target_os = "linux", target_env = "gnu"))
+                || RUST_HEAP_PURGER.get().is_some()
+            {
                 Self::new(ProcessHeapReleaser)
             } else {
                 Self::inert()
@@ -408,6 +442,44 @@ mod tests {
             releases(&gate, &count),
             1,
             "the cancelled release runs when the request ends"
+        );
+    }
+
+    #[test]
+    fn release_free_heap_with_invokes_rust_purger() {
+        static PURGE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn fake_purger() -> bool {
+            PURGE_CALLS.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+        let before = PURGE_CALLS.load(Ordering::SeqCst);
+        assert!(release_free_heap_with(Some(fake_purger)));
+        assert_eq!(PURGE_CALLS.load(Ordering::SeqCst), before + 1);
+    }
+
+    #[test]
+    fn registered_rust_heap_purger_runs_during_idle_release() {
+        static REGISTERED_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn registered_purger() -> bool {
+            REGISTERED_CALLS.fetch_add(1, Ordering::SeqCst);
+            true
+        }
+        register_rust_heap_purger(registered_purger);
+        let gate = IdleHeapRelease::new(ProcessHeapReleaser);
+        let before = REGISTERED_CALLS.load(Ordering::SeqCst);
+        let request = gate.request();
+        gate.settle();
+        assert_eq!(
+            REGISTERED_CALLS.load(Ordering::SeqCst),
+            before,
+            "purger must not run while a request is active"
+        );
+        drop(request);
+        gate.settle();
+        assert_eq!(
+            REGISTERED_CALLS.load(Ordering::SeqCst),
+            before + 1,
+            "registered Rust heap purger must run once when the idle gate releases"
         );
     }
 }

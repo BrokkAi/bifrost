@@ -2,7 +2,6 @@ use crate::analyzer::common::language_for_file;
 use crate::analyzer::common::{IdentifierSeek, decorated_identifier_seeks};
 use crate::analyzer::languages::{language_support_for_hook, package_fq_name};
 use crate::analyzer::read_ledger::ReadKey;
-use crate::analyzer::store::StoreError;
 use crate::analyzer::workspace_authority::{ReplayingMemo, ReplayingMemoEntry, memo_attribution};
 use crate::analyzer::{
     BoundedDefinitionLookup, CodeUnit, DefinitionLanguageScope, IAnalyzer, Language, ProjectFile,
@@ -16,6 +15,7 @@ use brokk_bifrost_core::analyzer::{
     fq_name::{FqName, SegmentKind, segment_interner},
     symbol_path::parse_symbol_path_fq,
 };
+use brokk_bifrost_store_api::error::StoreError;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};

@@ -28,11 +28,12 @@ CREATE TEMP TABLE IF NOT EXISTS unit_schedule_waves(
 CREATE INDEX IF NOT EXISTS temp.unit_schedule_waves_wave ON unit_schedule_waves(wave, component_id);
 ";
 
-pub(super) const CLEAR_SQL: &str = "
-DELETE FROM temp.unit_schedule_units;
-DELETE FROM temp.unit_schedule_edges;
-DELETE FROM temp.unit_schedule_components;
-DELETE FROM temp.unit_schedule_waves;";
+pub(super) const CLEAR: [&str; 4] = [
+    "DELETE FROM temp.unit_schedule_units",
+    "DELETE FROM temp.unit_schedule_edges",
+    "DELETE FROM temp.unit_schedule_components",
+    "DELETE FROM temp.unit_schedule_waves",
+];
 
 /// Includes isolated units and self edges. Consumed-only edges remain in the
 /// input relation, but do not participate in ordering or component membership.

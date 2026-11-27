@@ -328,6 +328,7 @@ pub fn probe_namespace_members(
     namespace: &[String],
     cancellation: &CancellationToken,
 ) -> Result<Option<Vec<(String, String)>>> {
+    let _read = operation.ready.inventory.derivation_read()?;
     let Some(mount) = operation.mount_table().mount_for_path("csharp", caller)? else {
         return Ok(None);
     };

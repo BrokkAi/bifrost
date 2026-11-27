@@ -172,7 +172,7 @@ end
                 &state,
             )
             .unwrap();
-        store.conn.execute(|conn| {
+        store.conn.execute_fixture(|conn| {
         for sql in ["UPDATE source_ruby_loads SET kind=2", "DELETE FROM source_ruby_load_constants", "UPDATE source_ruby_manifests SET has_parse_errors=1", "UPDATE blob_meta SET ruby_source_version=NULL"] {
             assert!(conn.execute(sql, []).is_err(), "{sql}");
         }

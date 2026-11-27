@@ -5,12 +5,39 @@ use std::ops::ControlFlow;
 type ByteKey = (usize, usize);
 
 #[derive(Debug, Clone, Copy)]
-struct SyntaxRange {
+pub struct SyntaxRange {
     bytes: ByteKey,
     kind: &'static str,
 }
 impl SyntaxRange {
-    fn of(node: Node<'_>) -> Self {
+    pub fn byte_range(self) -> std::ops::Range<usize> {
+        self.bytes.0..self.bytes.1
+    }
+    pub fn start_byte(self) -> usize {
+        self.bytes.0
+    }
+
+    /// Rebind against the exact retained parser tree that supplied this range.
+    pub fn resolve(self, root: Node<'_>) -> Node<'_> {
+        let mut node = root
+            .descendant_for_byte_range(self.bytes.0, self.bytes.1)
+            .expect("indexed range belongs to paired tree");
+        // Single-child grammar wrappers can have the same byte range.
+        while node.kind() != self.kind
+            && let Some(parent) = node
+                .parent()
+                .filter(|parent| (parent.start_byte(), parent.end_byte()) == self.bytes)
+        {
+            node = parent;
+        }
+        debug_assert_eq!(
+            (node.start_byte(), node.end_byte(), node.kind()),
+            (self.bytes.0, self.bytes.1, self.kind)
+        );
+        node
+    }
+
+    pub fn of(node: Node<'_>) -> Self {
         Self {
             bytes: (node.start_byte(), node.end_byte()),
             kind: node.kind(),
@@ -36,6 +63,7 @@ struct ScopeEvents {
     inner_known: bool,
     prelude_known: Result<(), RustTypeAuthorityUnknown>,
     module_boundary: bool,
+    external_root_hazard: bool,
     tables: Option<Box<ScopeTables>>,
 }
 
@@ -260,17 +288,33 @@ impl ScopeArena {
             inner_known: rust_scope_inner_attributes_known_bounded(node, source, charge)?,
             prelude_known: rust_scope_prelude_attributes_bounded(node, source, charge)?,
             module_boundary: rust_lexical_scope_is_module_boundary(node),
+            external_root_hazard: false,
             tables: None,
         };
         let mut tables = ScopeTables::default();
-        let child_positions: HashMap<_, _> = node
-            .named_children(&mut node.walk())
-            .enumerate()
-            .map(|(index, child)| {
-                let child = unwrap_attributes(child);
-                ((child.start_byte(), child.end_byte()), index)
-            })
-            .collect();
+        // Record direct root-binding hazards during the existing child walk.
+        // Impl/trait declaration lists and expression-position macros do not
+        // introduce items into one of these lexical scopes.
+        let hazard_scope = node.kind() == "block" || scope.module_boundary;
+        let mut child_positions = HashMap::default();
+        for (index, child) in node.named_children(&mut node.walk()).enumerate() {
+            let child = unwrap_attributes(child);
+            if hazard_scope && !scope.external_root_hazard {
+                charge(1)?;
+                scope.external_root_hazard = rust_item_macro_invocation(child);
+                if child.kind() == "use_declaration" {
+                    scope.external_root_hazard |=
+                        crate::imports::rust_imports_with_visibility_from_use_declaration_bounded(
+                            child,
+                            source,
+                            &mut *charge,
+                        )?
+                        .iter()
+                        .any(|leaf| leaf.import.binding_name().is_glob());
+                }
+            }
+            child_positions.insert((child.start_byte(), child.end_byte()), index);
+        }
         let no_items: HashSet<_> = node
             .named_children(&mut node.walk())
             .map(unwrap_attributes)
@@ -316,8 +360,10 @@ impl ScopeArena {
                                     ) && let Some(name) = member.child_by_field_name("name")
                                     {
                                         names.insert(
-                                            crate::declarations::rust_node_text(name, source)
-                                                .to_owned(),
+                                            normalized(crate::declarations::rust_node_text(
+                                                name, source,
+                                            ))
+                                            .to_owned(),
                                         );
                                     }
                                 }
@@ -471,6 +517,7 @@ impl ScopeArena {
             scope.tables = Some(Box::new(tables));
         }
         if scope.tables.is_none()
+            && !scope.external_root_hazard
             && scope.ancestor_known
             && scope.inner_known
             && scope.prelude_known.is_ok()
@@ -521,6 +568,22 @@ impl ScopeArena {
         id
     }
 
+    pub(super) fn root_binding_may_be_supplied_by_glob_or_macro_at(&self, byte: usize) -> bool {
+        let mut current = Some(self.containing((byte, byte + 1)));
+        while let Some(id) = current {
+            let scope = &self.scopes[id];
+            if scope.external_root_hazard {
+                return true;
+            }
+            // Child modules do not inherit their parent's root bindings.
+            if scope.module_boundary {
+                break;
+            }
+            current = scope.parent;
+        }
+        false
+    }
+
     fn node_id(&self, node: Node<'_>) -> usize {
         let key = (node.start_byte(), node.end_byte());
         let mut id = self.containing(key);
@@ -550,6 +613,7 @@ impl ScopeArena {
                         + bindings.keys().map(string).sum::<usize>()
                 })
                 .sum::<usize>()
+            // ScopeEvents includes the inline external-root hazard flag.
             + allocated_vec_slot_bytes(&self.scopes)
             + self
                 .scopes
@@ -709,6 +773,18 @@ pub struct RustPlainScope<'tree> {
     index: PlainIndex<'tree>,
 }
 
+/// The existing byte-keyed projection, held by a request's native file owner.
+#[derive(Clone)]
+pub struct RustPlainScopeProjection {
+    index: Arc<Accounted<SourceCached<RustLexicalScopeIndex>>>,
+    source_sha256: [u8; 32],
+}
+impl RustPlainScopeProjection {
+    pub fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + scope_index_retained_bytes(&self.index)
+    }
+}
+
 enum PlainIndex<'tree> {
     Cached(Arc<Accounted<SourceCached<RustLexicalScopeIndex>>>),
     #[cfg_attr(not(test), allow(dead_code))]
@@ -734,6 +810,44 @@ impl std::fmt::Debug for RustPlainScope<'_> {
 }
 
 impl<'tree> RustPlainScope<'tree> {
+    /// Keep the already built index with the immutable source that owns it.
+    pub fn projection(
+        &self,
+        prepared: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+    ) -> RustPlainScopeProjection {
+        assert_eq!(
+            self.root.id(),
+            prepared.tree().root_node().id(),
+            "scope projection belongs to this prepared tree"
+        );
+        let index = match &self.index {
+            PlainIndex::Cached(index) => index,
+            PlainIndex::Oracle(_) => {
+                unreachable!("the walk oracle is never retained as prepared inputs")
+            }
+        };
+        RustPlainScopeProjection {
+            index: Arc::clone(index),
+            source_sha256: prepared.source_sha256(),
+        }
+    }
+
+    pub fn from_projection(
+        prepared: &'tree brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        projection: &RustPlainScopeProjection,
+    ) -> Self {
+        assert_eq!(
+            prepared.source_sha256(),
+            projection.source_sha256,
+            "retained scope projection belongs to this source content"
+        );
+        Self {
+            root: prepared.tree().root_node(),
+            source: prepared.source(),
+            index: PlainIndex::Cached(Arc::clone(&projection.index)),
+        }
+    }
+
     /// Seal a source-keyed projection to an admitted whole-file parse.
     /// Ranges are resolved in this prepared tree's node identity space.
     pub fn new(
@@ -776,11 +890,11 @@ impl<'tree> RustPlainScope<'tree> {
         }
     }
 
-    pub(crate) fn root(&self) -> Node<'tree> {
+    pub fn root(&self) -> Node<'tree> {
         self.root
     }
 
-    pub(crate) fn source(&self) -> &'tree str {
+    pub fn source(&self) -> &'tree str {
         self.source
     }
 
@@ -847,10 +961,31 @@ impl<'tree> RustPlainScope<'tree> {
     where
         F: FnMut(usize) -> Result<(), E>,
     {
+        self.value_at_with_import_path(node, charge, &mut |_| {})
+    }
+
+    /// Observe only the import chosen by the same indexed/walk value selector.
+    /// This exposes its structured path without a second inventory scan.
+    pub fn value_at_with_import_path<F, E>(
+        &self,
+        node: Node<'tree>,
+        charge: &mut F,
+        on_import: &mut dyn FnMut(&[String]),
+    ) -> Result<RustValueName<'tree>, E>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
         if self.contains(node) {
-            self.value(node.byte_range(), charge)
+            rust_value_name_bounded_with_feed(self.root, self.source, node, charge, self, on_import)
         } else {
-            rust_value_name_bounded(self.root, self.source, node, charge)
+            rust_value_name_bounded_with_feed(
+                self.root,
+                self.source,
+                node,
+                charge,
+                &RustWalkScope,
+                on_import,
+            )
         }
     }
 
@@ -916,19 +1051,27 @@ impl<'tree> RustPlainScope<'tree> {
     where
         F: FnMut(usize) -> Result<(), E>,
     {
-        self.type_head_with_attributes(
-            site,
-            name,
-            charge,
-            &memo.no_items_macros.borrow(),
-            |scope| {
-                scope
-                    .inner_known
-                    .then_some(())
-                    .ok_or(RustTypeAuthorityUnknown::OpaqueScope)
-            },
-        )
-        .map(|selection| selection.head)
+        self.type_head_selection_with_memo(site, name, memo, charge, None)
+            .map(|selection| selection.head)
+    }
+
+    pub(crate) fn type_head_selection_with_memo<F, E>(
+        &self,
+        site: Node<'tree>,
+        name: &str,
+        memo: &RustTypeHeadMemo,
+        charge: &mut F,
+        mut glob_absence: Option<RustGlobAbsenceOracle<'_>>,
+    ) -> Result<RustTypeHeadSelection<'tree>, E>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
+        self.type_head_with_attributes(site, name, charge, memo, &mut glob_absence, |scope| {
+            scope
+                .inner_known
+                .then_some(())
+                .ok_or(RustTypeAuthorityUnknown::OpaqueScope)
+        })
     }
 
     pub(crate) fn prelude_type_head<F, E>(
@@ -940,9 +1083,14 @@ impl<'tree> RustPlainScope<'tree> {
     where
         F: FnMut(usize) -> Result<(), E>,
     {
-        self.type_head_with_attributes(site, name, charge, &HashSet::new(), |scope| {
-            scope.prelude_known
-        })
+        self.type_head_with_attributes(
+            site,
+            name,
+            charge,
+            &RustTypeHeadMemo::default(),
+            &mut None,
+            |scope| scope.prelude_known,
+        )
     }
 
     fn type_head_with_attributes<F, E>(
@@ -950,7 +1098,8 @@ impl<'tree> RustPlainScope<'tree> {
         site: Node<'tree>,
         name: &str,
         charge: &mut F,
-        no_items: &HashSet<usize>,
+        memo: &RustTypeHeadMemo,
+        glob_absence: &mut Option<RustGlobAbsenceOracle<'_>>,
         attributes: impl Fn(&ScopeEvents) -> Result<(), RustTypeAuthorityUnknown>,
     ) -> Result<RustTypeHeadSelection<'tree>, E>
     where
@@ -983,8 +1132,9 @@ impl<'tree> RustPlainScope<'tree> {
                 self.resolve(scope.syntax),
                 self.source,
                 name,
-                no_items,
+                memo,
                 charge,
+                glob_absence,
                 self,
             )? {
                 return Ok(head);
@@ -997,23 +1147,7 @@ impl<'tree> RustPlainScope<'tree> {
     }
 
     fn resolve(&self, syntax: SyntaxRange) -> Node<'tree> {
-        let mut node = self
-            .root
-            .descendant_for_byte_range(syntax.bytes.0, syntax.bytes.1)
-            .expect("indexed range belongs to paired tree");
-        // Single-child grammar wrappers can have the same byte range.
-        while node.kind() != syntax.kind
-            && let Some(parent) = node
-                .parent()
-                .filter(|parent| (parent.start_byte(), parent.end_byte()) == syntax.bytes)
-        {
-            node = parent;
-        }
-        debug_assert_eq!(
-            (node.start_byte(), node.end_byte(), node.kind()),
-            (syntax.bytes.0, syntax.bytes.1, syntax.kind)
-        );
-        node
+        syntax.resolve(self.root)
     }
 
     fn site(&self, bytes: std::ops::Range<usize>) -> Node<'tree> {
@@ -1033,7 +1167,14 @@ impl<'tree> RustPlainScope<'tree> {
     where
         F: FnMut(usize) -> Result<(), E>,
     {
-        rust_value_name_bounded_with_feed(self.root, self.source, self.site(bytes), charge, self)
+        rust_value_name_bounded_with_feed(
+            self.root,
+            self.source,
+            self.site(bytes),
+            charge,
+            self,
+            &mut |_| {},
+        )
     }
     pub fn flat_binding<F, E>(
         &self,
@@ -1200,9 +1341,12 @@ impl<'tree> RustScopeFeed<'tree> for RustWalkScope {
                 charge(1)?;
                 let member = unwrap_attributes(member);
                 if matches!(member.kind(), "function_signature_item" | "static_item")
-                    && member
-                        .child_by_field_name("name")
-                        .is_some_and(|n| crate::declarations::rust_node_text(n, source) == name)
+                    && member.child_by_field_name("name").is_some_and(|n| {
+                        crate::imports::rust_binding_name_matches(
+                            crate::declarations::rust_node_text(n, source),
+                            name,
+                        )
+                    })
                 {
                     return Ok(true);
                 }
@@ -1376,7 +1520,7 @@ impl<'tree> RustScopeFeed<'tree> for RustPlainScope<'tree> {
                 .foreign
                 .get(&(item.start_byte(), item.end_byte()))
             {
-                return Ok(names.contains(name));
+                return Ok(names.contains(normalized(name)));
             }
             parent = arena.scopes[id].parent;
         }
@@ -1424,6 +1568,145 @@ impl<'tree> RustScopeFeed<'tree> for RustPlainScope<'tree> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14334: glob absence lost primitive identity and guarded results could leak into base proofs"
+    )]
+    fn primitive_glob_guards_preserve_leaf_identity_and_restore_base_proofs() {
+        for (source, proved, asks_glob) in [
+            ("use crate::clean::*; fn f(v: u8) {}", true, true),
+            (
+                "use crate::{clean::*, other::*}; fn f(v: u8) {}",
+                true,
+                true,
+            ),
+            (
+                "#[cfg(any())] use crate::clean::*; fn f(v: u8) {}",
+                false,
+                false,
+            ),
+            (
+                "use crate::clean::*; type u8 = u32; fn f(v: u8) {}",
+                false,
+                false,
+            ),
+            ("use crate::clean::*; fn f<u8>(v: u8) {}", false, false),
+            (
+                "use crate::clean::*; fn f(v: u8) { println!(\"hello\"); }",
+                true,
+                true,
+            ),
+        ] {
+            let tree = parse_rust_tree_uncached(source).unwrap();
+            let root = tree.root_node();
+            let index = RustLexicalScopeIndex::new(root, source);
+            let paired = RustPlainScope::for_test(root, source, &index);
+            let mut pending = vec![root];
+            let mut site = None;
+            let mut guards = HashSet::new();
+            let mut absences = HashSet::new();
+            while let Some(node) = pending.pop() {
+                if node.kind() == "primitive_type"
+                    && crate::declarations::rust_node_text(node, source) == "u8"
+                    && node
+                        .parent()
+                        .is_some_and(|parent| parent.kind() == "parameter")
+                {
+                    site = Some(node);
+                }
+                if node.kind() == "macro_invocation" {
+                    guards.insert(node.id());
+                }
+                if node.kind() == "use_declaration" {
+                    for import in crate::imports::rust_imports_from_use_declaration(node, source) {
+                        if import.is_wildcard {
+                            let path = import.path.expect("structured glob path");
+                            absences.insert(RustGlobTypeName {
+                                declaration_start_byte: path.declaration_start_byte,
+                                path: path.segments,
+                                name: "u8".to_owned(),
+                            });
+                        }
+                    }
+                }
+                pending.extend(node.named_children(&mut node.walk()));
+            }
+            let site = site.expect("parameter primitive");
+            let memo = RustTypeHeadMemo::default();
+            let check = |absences: Option<&HashSet<RustGlobTypeName>>| {
+                let mut charge = |_| Ok::<_, std::convert::Infallible>(());
+                let asked = std::cell::Cell::new(false);
+                let mut prove = |_: usize, key: &RustGlobTypeName| {
+                    asked.set(true);
+                    absences.is_some_and(|keys| keys.contains(key))
+                };
+                let walked = rust_type_head_selection_at_bounded(
+                    root,
+                    source,
+                    site,
+                    "u8",
+                    &memo,
+                    &mut charge,
+                    absences
+                        .map(|_| &mut prove as &mut dyn FnMut(usize, &RustGlobTypeName) -> bool),
+                )
+                .unwrap();
+                let indexed = paired
+                    .type_head_selection_with_memo(
+                        site,
+                        "u8",
+                        &memo,
+                        &mut charge,
+                        absences.map(|_| {
+                            &mut prove as &mut dyn FnMut(usize, &RustGlobTypeName) -> bool
+                        }),
+                    )
+                    .unwrap();
+                if absences.is_some() {
+                    assert_eq!(asked.get(), asks_glob, "irrelevant glob proof: {source}");
+                }
+                let unbound = matches!(walked.head, RustTypeHead::Unbound);
+                assert_eq!(
+                    unbound,
+                    matches!(indexed.head, RustTypeHead::Unbound),
+                    "{source}"
+                );
+                unbound
+            };
+            assert!(!check(None), "native proof: {source}");
+            let wrong_name: HashSet<_> = absences
+                .iter()
+                .cloned()
+                .map(|mut absence| {
+                    absence.name = "u16".to_owned();
+                    absence
+                })
+                .collect();
+            memo.with_no_items_macros(guards.clone(), || {
+                assert!(!check(Some(&wrong_name)), "different type name: {source}");
+            });
+            let mut partial = absences.clone();
+            partial.remove(absences.iter().next().expect("at least one glob"));
+            memo.with_no_items_macros(guards.clone(), || {
+                assert!(!check(Some(&partial)), "one unproved leaf: {source}");
+            });
+            memo.with_no_items_macros(guards, || {
+                assert!(!check(None), "warm source-only refusal: {source}");
+                assert_eq!(check(Some(&absences)), proved, "guarded proof: {source}");
+                assert_eq!(
+                    check(Some(&absences)),
+                    proved,
+                    "guarded repeated proof: {source}"
+                );
+                assert!(
+                    !check(None),
+                    "selected proof did not enter native memo: {source}"
+                );
+            });
+            assert!(!check(None), "base memo restored: {source}");
+        }
+    }
 
     // Building the index must not re-prove test-attribute unshadowing for each
     // #[test] item: that walk scans the whole module, so per-item calls make

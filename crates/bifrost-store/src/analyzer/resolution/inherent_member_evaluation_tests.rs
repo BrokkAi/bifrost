@@ -812,3 +812,97 @@ fn master_callable_expected_dyn_coercion_does_not_invent_complete_type() {
         .is_none_or(|frontier| frontier.completion() != &ResolutionCompletion::Complete),
         "MASTER callable path gives wrong complete at a coercion expectation: {answer:?}");
 }
+
+#[test]
+fn match_and_if_call_arguments_propagate_and_fail_closed() {
+    let _neutral_rules =
+        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+            crate::analyzer::Language::Rust,
+        ]);
+    let source = concat!(
+        "pub struct Item;\n",
+        "impl Item { pub fn tag(&self) -> u8 { 0 } }\n",
+        "pub fn id<T>(value: T) -> T { value }\n",
+        "pub fn id_ref<T>(value: &T) -> &T { value }\n",
+        "pub fn caller(flag: bool, a: Item, b: Item) {\n",
+        "    let ok_match = id(match flag { true => a, false => b });\n",
+        "    let _ = ok_match.tag();\n",
+        "    let ok_ref = id_ref(&match flag { true => a, false => b });\n",
+        "    let _ = ok_ref.tag();\n",
+        "    let ok_if = id(if flag { a } else { b });\n",
+        "    let _ = ok_if.tag();\n",
+        "    let ok_partial = id(match flag { true => a, false => return });\n",
+        "    let _ = ok_partial.tag();\n",
+        "    let bad_diverge = id(match flag { true => return, false => return });\n",
+        "    let _ = bad_diverge.tag();\n",
+        "    let bad_no_else = id(if flag { a });\n",
+        "    let _ = bad_no_else.tag();\n",
+        "    let bad_mixed = id(match flag { true => a, false => [1u8] });\n",
+        "    let _ = bad_mixed.tag();\n",
+        "    let let_mixed = match flag { true => a, false => [1u8] };\n",
+        "    let _ = let_mixed.tag();\n",
+        "}\n",
+    );
+    let fixture = parsed_rust_fixture(source, b"13019-3b-match-call-arg");
+    let tag_target = definition_after(&fixture, "pub fn tag", "tag");
+    for call in [
+        "ok_match.tag()",
+        "ok_ref.tag()",
+        "ok_if.tag()",
+        "ok_partial.tag()",
+    ] {
+        let reference = callable_reference_named_at(&fixture, call, "tag");
+        let answer = fixture
+            .service
+            .resolve_reference(reference, &CancellationToken::new())
+            .expect("resolve modeled match/if call argument receiver");
+        assert_eq!(
+            answer.completion(),
+            &ResolutionCompletion::Complete,
+            "{call} must resolve completely: {answer:?}"
+        );
+        assert_eq!(
+            answer.binding().targets(),
+            &[tag_target],
+            "{call} must resolve to Item::tag: {answer:?}"
+        );
+    }
+    for call in [
+        "bad_diverge.tag()",
+        "bad_no_else.tag()",
+        "bad_mixed.tag()",
+        "let_mixed.tag()",
+    ] {
+        let reference = callable_reference_named_at(&fixture, call, "tag");
+        let answer = fixture
+            .service
+            .resolve_reference(reference, &CancellationToken::new())
+            .expect("resolve incomplete match/if call argument receiver");
+        assert_ne!(
+            answer.completion(),
+            &ResolutionCompletion::Complete,
+            "{call} must fail closed instead of publishing a complete binding: {answer:?}"
+        );
+    }
+
+    let recovered = concat!(
+        "pub struct Item;\n",
+        "impl Item { pub fn tag(&self) -> u8 { 0 } }\n",
+        "pub fn id<T>(value: T) -> T { value }\n",
+        "pub fn caller(flag: bool, a: Item) {\n",
+        "    let broken = id(match flag { true => a, false => });\n",
+        "    let _ = broken.tag();\n",
+        "}\n",
+    );
+    let recovered_fixture = parsed_rust_fixture(recovered, b"13019-3b-recovered-match-arg");
+    let broken_ref = callable_reference_named_at(&recovered_fixture, "broken.tag()", "tag");
+    let broken_answer = recovered_fixture
+        .service
+        .resolve_reference(broken_ref, &CancellationToken::new())
+        .expect("resolve recovered match call argument receiver");
+    assert_ne!(
+        broken_answer.completion(),
+        &ResolutionCompletion::Complete,
+        "recovered match with a parse-error arm must fail closed: {broken_answer:?}"
+    );
+}

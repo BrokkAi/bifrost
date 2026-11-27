@@ -67,13 +67,30 @@ pub fn start_open_pack_acquisition() -> Result<(), String> {
     Ok(())
 }
 
-/// The selected semantic bundle, waiting for a running acquisition; `None`
-/// when this process acquires no open packs or selected no bundle.
-pub(crate) fn semantic_bundle_root() -> Result<Option<PathBuf>, String> {
+/// Process-level outcome of open-pack semantic bundle acquisition (#14481).
+pub(crate) enum AcquiredSemanticBundle {
+    /// Open-pack acquisition was not requested in this process (for example
+    /// `BIFROST_OPEN_PACKS_DISABLE=1`, explicit policy roots, or a library
+    /// caller that never initiated launcher acquisition).
+    NotRequested,
+    /// Open-pack acquisition ran (binding the shared launcher catalog) and
+    /// selected no semantic bundle (acquisition miss or release without
+    /// semantic packs). Must never fall back to ambient startup rows in the
+    /// launcher catalog.
+    SelectedEmpty,
+    /// Open-pack acquisition verified and selected this extracted bundle root.
+    Selected(PathBuf),
+}
+
+/// The selected semantic bundle, waiting for a running acquisition.
+pub(crate) fn acquired_semantic_bundle() -> Result<AcquiredSemanticBundle, String> {
     if REQUESTED.get().is_none() {
-        return Ok(None);
+        return Ok(AcquiredSemanticBundle::NotRequested);
     }
-    Ok(acquired_roots()?.semantic_bundle_root.clone())
+    Ok(match acquired_roots()?.semantic_bundle_root.clone() {
+        Some(root) => AcquiredSemanticBundle::Selected(root),
+        None => AcquiredSemanticBundle::SelectedEmpty,
+    })
 }
 
 /// Decide whether this process acquires open packs, and prepare it to: fix

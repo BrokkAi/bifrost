@@ -20,3 +20,34 @@
 12964-impl-anonymous-owners
 11183-r4-1a-consumer-projections
 13259-census-macro-paths
+11187-foreign-topology-coordinates-symbolic
+14063-extern-crate-native-scope
+# Rust unit summaries publish cfg-unknown names at their origin and through same-crate module glob edges, so summary gap rows change for unchanged inputs.
+15024-glob-cfg-gap
+11173-m6-0-declared-summary-inputs
+11173-m6b-summary-frontier
+14196-rust-listing-omission-attribution
+14196-rust-scoped-partial-units
+# Plain extern crate activation gaps narrow to type and macro namespaces (#14762), so crate and summary conditional_binding rows change for unchanged inputs.
+14762-extern-activation-type-namespace
+14196-non-rs-module-absence-probes
+14160-scoped-inventory-decisions
+# Prefetched Rust providers enter the summary frontier only after a reached lookup.
+15125-demanded-frontier-admission
+# Split cfg-unknown extern crate activation gaps by macro_use form (#14875), changing unknown_activation, conditional_binding, and binding_blockers rows for unchanged source.
+14875-extern-crate-macro-use-gaps
+# Ordinary Rust use leaves bind only to an admitted provider endpoint in the namespace they import, so rust_crate_imports -> rust_resolution_unit_summary_import_routes rows change for unchanged source.
+14873-import-binding-namespace
+# Rust unit summaries propagate cfg-unknown conditional_binding witnesses across cross-crate module glob edges, resolve relative pub(in ...) visibility, and hash public conditional_binding rows in interface_digest (#15082).
+15082-cross-crate-glob-cfg-gap
+# Rust unit summaries carry per-name shadowed pairs on module-level conditional_binding witnesses across multi-hop unavailable foreign globs and hash them in interface_digest (#15292).
+15292-conditional-binding-followups
+# The walk receipt seal covers the walk, not the compile provenance the summary topology already normalizes (#15357).
+15357-walk-receipt-compile-provenance
+11173-m3-s1a-placement-root-routes
+# BindingOpen and provider-diff certification read sealed summary inventory coverage and fail closed on unsealed summaries (#11173).
+11173-m3-s1a-binding-open-summary
+13926-activate-target-claim-witnesses
+# Block-local Rust imports stratify indexed extern-prelude lookups and block parent fallback while an own named import holds the namespace, resolving shadowed local bindings without parent Ambiguous leaks (#15551).
+15551-block-local-extern-shadowing
+15455-own-trait-endpoint-tie-break

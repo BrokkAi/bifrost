@@ -426,6 +426,12 @@ fn parse_directives(
                 block = Some((keyword.as_str(), line[0].range.clone()));
                 continue;
             }
+            if line.len() == 1 {
+                document
+                    .issues
+                    .push(issue(BuildFileIssueKind::Malformed, range));
+                continue;
+            }
             (keyword.as_str(), line[0].range.clone(), &line[1..])
         };
         let indirect = comment.filter(|span| {
@@ -955,5 +961,30 @@ mod tests {
         }
         let result = parse_go_work("use `./foo`", &BuildFileLimits::default(), || false);
         assert!(!result.complete(), "{result:?}");
+    }
+
+    #[test]
+    fn bare_zero_arg_directive_is_malformed_while_unsupported_directives_stay_unsupported() {
+        let bare = module("module example.com/app\ninvalid_directive\n");
+        assert_eq!(
+            bare.issues.iter().map(|i| i.kind).collect::<Vec<_>>(),
+            vec![BuildFileIssueKind::Malformed]
+        );
+
+        let retract = module("module example.com/app\nretract v1.0.0\n");
+        assert_eq!(
+            retract.issues.iter().map(|i| i.kind).collect::<Vec<_>>(),
+            vec![BuildFileIssueKind::Unsupported]
+        );
+
+        let godebug_block = module("module example.com/app\ngodebug (\n)\n");
+        assert_eq!(
+            godebug_block
+                .issues
+                .iter()
+                .map(|i| i.kind)
+                .collect::<Vec<_>>(),
+            vec![BuildFileIssueKind::Unsupported]
+        );
     }
 }

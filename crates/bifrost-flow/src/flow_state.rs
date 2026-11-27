@@ -5247,6 +5247,32 @@ impl FileFlowState {
         }
     }
 
+    /// Apply a stop from the supplied arena after deriving from the rebound one.
+    pub fn join_inherited_procedure_stop(
+        &mut self,
+        budget_reasons: Vec<FlowStateIncompleteReason>,
+    ) {
+        self.reuse.join_in(EXECUTION_STOP);
+        if budget_reasons.is_empty() {
+            return;
+        }
+        // Some row families read file coverage and others read procedure coverage.
+        for completeness in std::iter::once(&mut self.completeness).chain(
+            self.procedures
+                .iter_mut()
+                .map(|procedure| &mut procedure.completeness),
+        ) {
+            match completeness {
+                FlowStateCompleteness::Complete => {
+                    *completeness = FlowStateCompleteness::from_reasons(budget_reasons.clone());
+                }
+                FlowStateCompleteness::Incomplete { reasons } => {
+                    reasons.extend(budget_reasons.iter().cloned());
+                }
+            }
+        }
+    }
+
     /// The exact activated-model identity captured by this request.
     pub fn active_model_set_hash(&self) -> Option<&str> {
         self.active_model_set_hash.as_deref()
@@ -5275,6 +5301,70 @@ fn semantic_outcome_verdict<T>(outcome: &SemanticOutcome<T>) -> ReuseVerdict {
     } else {
         ReuseVerdict::Content
     }
+}
+
+fn procedure_budget_gap(procedure: &ProcedureSemantics) -> Option<&SemanticGap> {
+    procedure
+        .gaps()
+        .iter()
+        .find(|gap| matches!(gap.kind, SemanticGapKind::ExceededBudget))
+}
+
+fn artifact_has_budget_gap(artifact: &SemanticArtifact) -> bool {
+    artifact
+        .procedures()
+        .iter()
+        .any(|procedure| procedure_budget_gap(procedure).is_some())
+}
+
+/// An artifact or selected-procedure lowering stop can affect every flow row family.
+fn semantic_budget_reasons(detail: String) -> impl Iterator<Item = FlowStateIncompleteReason> {
+    FLOW_STATE_AXES
+        .iter()
+        .copied()
+        .map(move |axis| FlowStateIncompleteReason::BudgetExhausted {
+            axis,
+            detail: detail.clone(),
+        })
+}
+
+/// Preserve semantic stops even when no procedure can be derived.
+fn semantic_outcome_flow_status(
+    outcome: &SemanticOutcome<Arc<SemanticArtifact>>,
+) -> (ReuseVerdict, Vec<FlowStateIncompleteReason>) {
+    let mut reuse = semantic_outcome_verdict(outcome);
+    if outcome
+        .available_value()
+        .is_some_and(|artifact| artifact_has_budget_gap(artifact))
+    {
+        reuse.join_in(EXECUTION_STOP);
+    }
+    let mut file_reasons = Vec::new();
+    match outcome {
+        SemanticOutcome::Complete { .. } => {}
+        SemanticOutcome::Cancelled { .. } => {
+            file_reasons.push(FlowStateIncompleteReason::Cancelled)
+        }
+        SemanticOutcome::Unsupported { capability, .. } => {
+            file_reasons.push(FlowStateIncompleteReason::SemanticAnalysisPartial {
+                detail: format!(
+                    "semantic capability `{}` is unsupported",
+                    capability.label()
+                ),
+            });
+        }
+        SemanticOutcome::ExceededBudget { exceeded, .. } => {
+            file_reasons.extend(semantic_budget_reasons(exceeded.to_string()));
+        }
+        SemanticOutcome::Ambiguous { .. }
+        | SemanticOutcome::Unknown { .. }
+        | SemanticOutcome::Unproven { .. } => {
+            file_reasons.push(FlowStateIncompleteReason::SemanticAnalysisPartial {
+                detail: format!("semantic lowering outcome is `{}`", outcome_label(outcome)),
+            });
+        }
+    }
+    (reuse, file_reasons)
 }
 
 /// Preserve execution stops independently of whether a partial value survived.
@@ -7267,8 +7357,114 @@ pub fn flow_state_for_materialized_artifact_with_provider(
     )
 }
 
-/// Derive state events and flow relations for one procedure from the exact
-/// artifact outcome that minted its handle.
+/// A procedure handle that the supplied outcome cannot derive flow state for.
+#[derive(Debug)]
+pub struct ProcedureArtifactMismatch {
+    reasons: Vec<FlowStateIncompleteReason>,
+    reuse: ReuseVerdict,
+}
+
+impl ProcedureArtifactMismatch {
+    fn new(detail: &str, outcome: &SemanticOutcome<Arc<SemanticArtifact>>) -> Self {
+        let (reuse, mut reasons) = semantic_outcome_flow_status(outcome);
+        reasons.push(FlowStateIncompleteReason::SemanticAnalysisPartial {
+            detail: detail.into(),
+        });
+        Self { reasons, reuse }
+    }
+
+    /// The typed, empty flow state that reports this refusal. Callers see no
+    /// derivation for the procedure and publish their own unavailable cause.
+    pub fn into_state(
+        mut self,
+        workspace: &WorkspaceAnalyzer,
+        request: &FlowStateRequest<'_>,
+    ) -> FileFlowState {
+        if request.cancellation.is_cancelled() {
+            self.reuse.join_in(EXECUTION_STOP);
+            if !self.reasons.contains(&FlowStateIncompleteReason::Cancelled) {
+                self.reasons.push(FlowStateIncompleteReason::Cancelled);
+            }
+        }
+        if !self.reuse.is_content() {
+            workspace.analyzer().mark_execution_dependent();
+        }
+        FileFlowState::incomplete(
+            self.reasons,
+            workspace.analyzer().project().analysis_generation(),
+            request
+                .active_semantic_model_snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.as_ref())
+                .map(|snapshot| Box::from(snapshot.active_models().active_model_set_hash())),
+            self.reuse,
+        )
+    }
+}
+
+/// A procedure's rebound outcome and any budget stop from the original arena.
+#[derive(Debug)]
+pub struct ProcedureArtifactOutcome {
+    pub outcome: SemanticOutcome<Arc<SemanticArtifact>>,
+    pub inherited_execution_stop: bool,
+    pub inherited_budget_reasons: Vec<FlowStateIncompleteReason>,
+}
+
+/// Pair the outcome with the allocation that owns the procedure's local IDs.
+/// A candidate alternate or a reloaded artifact can share the durable key
+/// while holding different IDs. Always derive from the handle's own arena.
+pub fn outcome_for_procedure_artifact(
+    outcome: SemanticOutcome<Arc<SemanticArtifact>>,
+    procedure: &ProcedureHandle,
+) -> Result<ProcedureArtifactOutcome, ProcedureArtifactMismatch> {
+    let Some(artifact) = outcome
+        .available_value()
+        .filter(|artifact| !Arc::ptr_eq(artifact, procedure.artifact()))
+    else {
+        return Ok(ProcedureArtifactOutcome {
+            outcome,
+            inherited_execution_stop: false,
+            inherited_budget_reasons: Vec::new(),
+        });
+    };
+    if artifact.key() == procedure.artifact().key() {
+        let inherited_execution_stop = artifact_has_budget_gap(artifact);
+        let selected = procedure.semantics();
+        // Compare durable locators. Arena-local procedure and gap IDs can name
+        // different rows after rebinding.
+        let inherited_budget_reasons =
+            if inherited_execution_stop && procedure_budget_gap(selected).is_none() {
+                artifact
+                    .procedures()
+                    .iter()
+                    .filter(|supplied| supplied.locator() == selected.locator())
+                    .find_map(procedure_budget_gap)
+                    .into_iter()
+                    .flat_map(|gap| {
+                        semantic_budget_reasons(
+                            gap.budget
+                                .expect("a budget gap carries structured exhaustion")
+                                .to_string(),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        return Ok(ProcedureArtifactOutcome {
+            outcome: outcome.map(|_| Arc::clone(procedure.artifact())),
+            inherited_execution_stop,
+            inherited_budget_reasons,
+        });
+    }
+    Err(ProcedureArtifactMismatch::new(
+        "the procedure handle has a different semantic artifact key than the supplied outcome",
+        &outcome,
+    ))
+}
+
+/// Derive state events and flow relations from the procedure's own artifact
+/// allocation and the supplied outcome's completeness.
 ///
 /// Result-contract success-guard projection already owns such a handle and
 /// needs no facts from sibling procedures. Keeping this as a distinct entry
@@ -7282,21 +7478,28 @@ pub fn flow_state_for_materialized_procedure(
     procedure: &ProcedureHandle,
     request: &mut FlowStateRequest<'_>,
 ) -> FileFlowState {
-    if let Some(artifact) = outcome.available_value() {
-        assert!(
-            Arc::ptr_eq(artifact, procedure.artifact()),
-            "procedure-scoped flow state requires a handle from the supplied artifact allocation"
-        );
-    }
+    let ProcedureArtifactOutcome {
+        outcome,
+        inherited_execution_stop,
+        inherited_budget_reasons,
+    } = match outcome_for_procedure_artifact(outcome, procedure) {
+        Ok(outcome) => outcome,
+        Err(refusal) => return refusal.into_state(workspace, request),
+    };
 
-    flow_state_for_materialized_fresh_budget(
+    let mut state = flow_state_for_materialized_fresh_budget(
         workspace,
         file,
         outcome,
         Some(procedure),
         request,
         None,
-    )
+    );
+    if inherited_execution_stop {
+        workspace.analyzer().mark_execution_dependent();
+        state.join_inherited_procedure_stop(inherited_budget_reasons);
+    }
+    state
 }
 
 /// Derive one exact procedure while reusing one query's ICFG provider,
@@ -7310,10 +7513,15 @@ pub fn flow_state_for_materialized_procedure_with_provider(
     semantic_budget: &mut SemanticBudget,
     provider: &WorkspaceIcfgProvider<'_>,
 ) -> FileFlowState {
-    if let Some(artifact) = outcome.available_value() {
-        assert!(Arc::ptr_eq(artifact, procedure.artifact()));
-    }
-    flow_state_for_materialized_selection(
+    let ProcedureArtifactOutcome {
+        outcome,
+        inherited_execution_stop,
+        inherited_budget_reasons,
+    } = match outcome_for_procedure_artifact(outcome, procedure) {
+        Ok(outcome) => outcome,
+        Err(refusal) => return refusal.into_state(workspace, request),
+    };
+    let mut state = flow_state_for_materialized_selection(
         workspace,
         file,
         outcome,
@@ -7321,7 +7529,12 @@ pub fn flow_state_for_materialized_procedure_with_provider(
         request,
         semantic_budget,
         Some(provider),
-    )
+    );
+    if inherited_execution_stop {
+        workspace.analyzer().mark_execution_dependent();
+        state.join_inherited_procedure_stop(inherited_budget_reasons);
+    }
+    state
 }
 
 /// Prove only the reaching relations of the property read at one exact point.
@@ -7341,10 +7554,12 @@ pub fn flow_state_for_selected_property(
         .iter()
         .find(|row| row.procedure == procedure.id())
     else {
+        let mut reasons = state.completeness.reasons().to_vec();
+        reasons.push(FlowStateIncompleteReason::PropertyAnalysisPartial {
+            detail: "selected procedure has no flow-state derivation".into(),
+        });
         return FileFlowState::incomplete(
-            vec![FlowStateIncompleteReason::PropertyAnalysisPartial {
-                detail: "selected procedure has no flow-state derivation".into(),
-            }],
+            reasons,
             state.generation,
             state.active_model_set_hash.clone(),
             state.reuse,
@@ -7739,7 +7954,7 @@ fn derive_flow_state_for_materialized_outcome(
     let cfg_refusals_at_entry = request.cfg_budget.refusal_count();
     let semantic_refusals_at_entry = budget.refusal_count();
 
-    let mut reuse = semantic_outcome_verdict(&outcome);
+    let (mut reuse, mut file_reasons) = semantic_outcome_flow_status(&outcome);
     if !reuse.is_content() {
         brokk_bifrost_core::profiling::note_with(|| {
             format!(
@@ -7748,55 +7963,14 @@ fn derive_flow_state_for_materialized_outcome(
                 line!(),
                 if matches!(&outcome, SemanticOutcome::Cancelled { .. }) {
                     "cancelled"
+                } else if semantic_outcome_verdict(&outcome).is_content() {
+                    "budget:semantic_artifact"
                 } else {
                     "budget:semantic"
                 }
             )
         });
         analyzer.mark_execution_dependent();
-    }
-    if let Some(artifact) = outcome.available_value()
-        && artifact.procedures().iter().any(|procedure| {
-            procedure.gaps().iter().any(|gap| {
-                matches!(
-                    gap.kind,
-                    crate::analyzer::semantic::SemanticGapKind::ExceededBudget
-                )
-            })
-        })
-    {
-        brokk_bifrost_core::profiling::note_with(|| {
-            format!(
-                "policy.units unbounded origin={}:{} cause=budget:semantic_artifact",
-                file!(),
-                line!()
-            )
-        });
-        analyzer.mark_execution_dependent();
-        reuse.join_in(EXECUTION_STOP);
-    }
-    let mut file_reasons = Vec::new();
-    match &outcome {
-        SemanticOutcome::Complete { .. } => {}
-        SemanticOutcome::Cancelled { .. } => {
-            file_reasons.push(FlowStateIncompleteReason::Cancelled)
-        }
-        SemanticOutcome::Unsupported { capability, .. } => {
-            file_reasons.push(FlowStateIncompleteReason::SemanticAnalysisPartial {
-                detail: format!(
-                    "semantic capability `{}` is unsupported",
-                    capability.label()
-                ),
-            });
-        }
-        SemanticOutcome::Ambiguous { .. }
-        | SemanticOutcome::Unknown { .. }
-        | SemanticOutcome::Unproven { .. }
-        | SemanticOutcome::ExceededBudget { .. } => {
-            file_reasons.push(FlowStateIncompleteReason::SemanticAnalysisPartial {
-                detail: format!("semantic lowering outcome is `{}`", outcome_label(&outcome)),
-            });
-        }
     }
     let Some(artifact) = outcome.available_value().cloned() else {
         file_reasons.push(FlowStateIncompleteReason::NoSemanticProvider);
@@ -19455,6 +19629,176 @@ func reported(flag bool) error {
                 .map(|event| event.event)
                 .collect::<HashSet<_>>()
         );
+    }
+
+    #[test]
+    #[hardwon("#15151: rebinding a complete artifact discarded its nested budget stop")]
+    fn procedure_rebind_preserves_inherited_budget_stop() {
+        use crate::analyzer::read_ledger::ReadLedger;
+        use brokk_bifrost_analysis::test_support::same_key_budget_gap_outcome;
+
+        let fixture = Fixture::new(
+            Language::Go,
+            &[(
+                "main.go",
+                "package sample\nfunc first(input int) int { value := input; return value }\n",
+            )],
+        );
+        let native = fixture.materialized(0);
+        let artifact = native.available_value().unwrap();
+        let procedure = artifact
+            .procedure_handle(artifact.procedures()[0].id())
+            .unwrap();
+        let stopped = same_key_budget_gap_outcome(&procedure);
+        let cancellation = CancellationToken::default();
+        let ledger = Arc::new(ReadLedger::new());
+        let workspace = &fixture.workspace;
+        let file = &fixture.files[0];
+        let _scope =
+            AnalyzerQueryScope::with_read_ledger(workspace.analyzer(), Arc::clone(&ledger));
+        let clean = flow_state_for_materialized_procedure(
+            workspace,
+            file,
+            native,
+            &procedure,
+            &mut test_request(&cancellation),
+        );
+        assert!(clean.reuse_verdict().is_content());
+        assert!(!clean.procedures[0].events.is_empty());
+
+        let before_direct = ledger.execution_dependences();
+        let direct = flow_state_for_materialized_procedure(
+            workspace,
+            file,
+            stopped.clone(),
+            &procedure,
+            &mut test_request(&cancellation),
+        );
+        let direct_marks = ledger.execution_dependences() - before_direct;
+        let before_provider = ledger.execution_dependences();
+        let with_provider = flow_state_for_materialized_procedure_with_provider(
+            workspace,
+            file,
+            stopped,
+            &procedure,
+            &mut test_request(&cancellation),
+            &mut SemanticBudget::default(),
+            &WorkspaceIcfgProvider::new(workspace),
+        );
+        let provider_marks = ledger.execution_dependences() - before_provider;
+        for (state, marks) in [(direct, direct_marks), (with_provider, provider_marks)] {
+            assert_eq!(state.procedures[0].events, clean.procedures[0].events);
+            assert_eq!(state.reuse_verdict(), EXECUTION_STOP);
+            assert!(marks > 0);
+            for completeness in [&state.completeness, &state.procedures[0].completeness] {
+                for &axis in FLOW_STATE_AXES {
+                    assert!(
+                        completeness.reasons().iter().any(|reason| matches!(
+                            reason,
+                            FlowStateIncompleteReason::BudgetExhausted { .. }
+                        ) && reason.blocks(axis)),
+                        "{axis:?}: {completeness:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#13209: refusing a procedure discarded semantic cancellation and budget stops")]
+    fn refused_procedure_preserves_semantic_stops() {
+        use crate::analyzer::read_ledger::ReadLedger;
+        use crate::analyzer::semantic::{SemanticBudgetDimension, SemanticBudgetExceeded};
+
+        let fixture = Fixture::new(
+            Language::Rust,
+            &[("main.rs", "fn main() {}"), ("other.rs", "fn other() {}")],
+        );
+        let artifact = fixture.materialized(0).available_value().cloned().unwrap();
+        let foreign = fixture.materialized(1).available_value().cloned().unwrap();
+        assert_ne!(artifact.key(), foreign.key());
+        let procedure = &artifact
+            .procedure_handle(artifact.procedures()[0].id())
+            .unwrap();
+        let cancellation = CancellationToken::default();
+        for partial in [None, Some(Arc::clone(&foreign))] {
+            for outcome in [
+                SemanticOutcome::Cancelled {
+                    partial: partial.clone(),
+                    work: SemanticWork::default(),
+                },
+                SemanticOutcome::ExceededBudget {
+                    partial,
+                    exceeded: SemanticBudgetExceeded::new(
+                        SemanticBudgetDimension::Procedures,
+                        0,
+                        1,
+                    ),
+                    work: SemanticWork::default(),
+                },
+            ] {
+                let mismatched = outcome.available_value().is_some();
+                let cancelled = matches!(outcome, SemanticOutcome::Cancelled { .. });
+                let ledger = Arc::new(ReadLedger::new());
+                let _scope = AnalyzerQueryScope::with_read_ledger(
+                    fixture.workspace.analyzer(),
+                    Arc::clone(&ledger),
+                );
+                let state = flow_state_for_materialized_procedure(
+                    &fixture.workspace,
+                    &fixture.files[0],
+                    outcome,
+                    procedure,
+                    &mut test_request(&cancellation),
+                );
+                let selected = flow_state_for_selected_property(
+                    &fixture.workspace,
+                    &fixture.files[0],
+                    &state,
+                    procedure,
+                    procedure.semantics().entry_point(),
+                    &mut test_request(&cancellation),
+                );
+                assert_eq!(selected.reuse_verdict(), EXECUTION_STOP, "{selected:#?}");
+                for reason in state.completeness.reasons() {
+                    assert!(
+                        selected.completeness.reasons().contains(reason),
+                        "{selected:#?}"
+                    );
+                }
+                assert_eq!(state.reuse_verdict(), EXECUTION_STOP, "{state:#?}");
+                assert!(state.procedures.is_empty(), "{state:#?}");
+                let FlowStateCompleteness::Incomplete { reasons } = &state.completeness else {
+                    panic!("semantic stop must remain incomplete: {state:#?}");
+                };
+                assert!(ledger.execution_dependences() > 0);
+                assert_eq!(
+                    reasons.iter().any(|reason| matches!(reason,
+                        FlowStateIncompleteReason::SemanticAnalysisPartial { detail }
+                            if detail.contains("different semantic artifact key")
+                    )),
+                    mismatched
+                );
+                assert_eq!(
+                    reasons.contains(&FlowStateIncompleteReason::NoSemanticProvider),
+                    !mismatched
+                );
+                if cancelled {
+                    assert!(
+                        reasons.contains(&FlowStateIncompleteReason::Cancelled),
+                        "{state:#?}"
+                    );
+                } else {
+                    assert!(
+                        reasons.iter().any(|reason| matches!(
+                            reason,
+                            FlowStateIncompleteReason::BudgetExhausted { .. }
+                        )),
+                        "{state:#?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

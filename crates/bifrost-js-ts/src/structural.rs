@@ -541,6 +541,12 @@ fn attach_decorators(sink: &mut RoleSink<'_>, declaration: Node<'_>) {
     attach_preceding_class_body_decorators(sink, declaration);
 }
 
+fn add_js_ts_binding_names(sink: &mut RoleSink<'_>, name: Node<'_>) {
+    for binder in crate::syntax::pattern_binder_identifiers(name) {
+        sink.add_name(binder);
+    }
+}
+
 fn parameter_name_node<'tree>(parameter: Node<'tree>) -> Option<Node<'tree>> {
     match parameter.kind() {
         "required_parameter" | "optional_parameter" | "rest_pattern" => parameter
@@ -950,9 +956,7 @@ impl JsTsStructuralSpec {
         {
             return false;
         }
-        kind != NormalizedKind::Assignment
-            || node.kind() != "variable_declarator"
-            || node.child_by_field_name("value").is_some()
+        true
     }
 
     pub(crate) fn extract_with_parent<'tree>(
@@ -1021,7 +1025,11 @@ impl JsTsStructuralSpec {
             | NormalizedKind::Class
             | NormalizedKind::Declaration => {
                 if let Some(name) = node.child_by_field_name("name") {
-                    sink.set_name(name);
+                    if node.kind() == "variable_declarator" {
+                        add_js_ts_binding_names(sink, name);
+                    } else {
+                        sink.set_name(name);
+                    }
                 }
                 attach_decorators(sink, node);
             }
@@ -1035,9 +1043,7 @@ impl JsTsStructuralSpec {
                 "variable_declarator" => {
                     if let Some(name) = node.child_by_field_name("name") {
                         attach_role_with_derived_name(sink, Role::Left, name, expression_name_node);
-                        if let Some(name_node) = expression_name_node(name) {
-                            sink.set_name(name_node);
-                        }
+                        add_js_ts_binding_names(sink, name);
                     }
                     if let Some(value) = node.child_by_field_name("value") {
                         attach_role_with_derived_name(
@@ -1201,6 +1207,7 @@ impl StructuralSpec for JsTsStructuralSpec {
         // Refinement and embedded-leaf outputs beyond the grammar kind table.
         &[
             NormalizedKind::Constructor,
+            NormalizedKind::Declaration,
             NormalizedKind::ObjectProperty,
             NormalizedKind::Parameter,
         ]
@@ -1265,9 +1272,28 @@ impl StructuralSpec for JsTsStructuralSpec {
                 == Some("constructor")
         {
             NormalizedKind::Constructor
+        } else if kind == NormalizedKind::Assignment
+            && node.kind() == "variable_declarator"
+            && node.child_by_field_name("value").is_none()
+        {
+            NormalizedKind::Declaration
         } else {
             kind
         }
+    }
+
+    fn secondary_kind(
+        &self,
+        node: Node<'_>,
+        primary_kind: NormalizedKind,
+    ) -> Option<NormalizedKind> {
+        // An initialized JS/TS `variable_declarator` keeps primary kind
+        // `Assignment` for `:left`/`:right` queries and also satisfies
+        // `Declaration` (#15165). Uninitialized declarators refine to
+        // `Declaration` alone, and pure assignment expressions stay
+        // `Assignment` alone.
+        (primary_kind == NormalizedKind::Assignment && node.kind() == "variable_declarator")
+            .then_some(NormalizedKind::Declaration)
     }
 
     fn embedded_leaf_facts(

@@ -119,7 +119,7 @@ impl CppCReading {
         Self {
             declarations: c_state.declarations.iter().cloned().collect(),
             ranges: c_state.ranges.clone(),
-            children: c_state.children.clone(),
+            children: (*c_state.children).clone(),
             top_level_declarations: c_state.top_level_declarations.clone(),
             c_only,
             cpp_only,

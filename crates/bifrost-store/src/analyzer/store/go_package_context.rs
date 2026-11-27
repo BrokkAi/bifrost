@@ -91,11 +91,19 @@ impl GoOverlaySnapshot {
                     continue;
                 }
                 let source = project.read_source_snapshot(file)?;
-                let disk = match std::fs::read(file.abs_path()) {
-                    Ok(bytes) => Some(Oid::hash_object(ObjectType::Blob, &bytes)?.to_string()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(error) => return Err(error.into()),
-                };
+                let disk =
+                    match brokk_bifrost_core::contained_read::read(file.root(), file.rel_path()) {
+                        Ok(bytes) => Some(Oid::hash_object(ObjectType::Blob, &bytes)?.to_string()),
+                        // No disk file inside the workspace backs the buffer.
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::NotFound
+                                || brokk_bifrost_core::contained_read::refusal(&error)
+                                    .is_some() =>
+                        {
+                            None
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
                 let oid = source.oid().to_string();
                 if disk.as_deref() != Some(&oid) {
                     files.push(GoOverlayFile {
@@ -145,6 +153,9 @@ pub enum GoInputChange {
     Unlisted { kind: String, path: String },
     /// The revision selects or refuses an input that no longer exists.
     Missing { kind: String, path: String },
+    /// A recorded input that now resolves outside the workspace, so the
+    /// contained reader refused it (`brokk_bifrost_core::contained_read`).
+    Refused { kind: String, path: String },
     /// The input's bytes no longer hash to the revision's blob.
     ContentChanged { kind: String, path: String },
     /// A listed input that the revision neither selects nor records as refused.
@@ -156,6 +167,12 @@ pub enum GoInputChange {
 #[doc(hidden)]
 pub struct GoInputObservation {
     digest: [u8; 32],
+    pub all_workspace_go_sources_observed: bool,
+    #[cfg(debug_assertions)]
+    pub observed_project_root: PathBuf,
+    #[cfg(debug_assertions)]
+    pub observed_go_source_paths: BTreeSet<PathBuf>,
+    incarnation: super::WorkspaceProjectionIncarnation,
 }
 
 #[derive(Debug)]
@@ -169,6 +186,10 @@ pub enum GoContextPublicationOutcome {
 pub(crate) const RECHECK_CONTEXT_SQL: &str = "SELECT EXISTS(SELECT 1 FROM go_context_publications p
              WHERE p.selection_id=?1 AND p.context_id=?2 AND p.publication_digest=?3
                AND p.valid_from<=?4 AND (p.valid_until IS NULL OR ?4<p.valid_until)
+               AND EXISTS(SELECT 1 FROM workspace_revisions revision
+                 WHERE revision.workspace_id=p.workspace_id AND revision.lang=p.lang
+                   AND revision.generation=p.generation AND revision.revision=?4
+                   AND revision.retiring<>2)
                AND NOT EXISTS(SELECT 1 FROM go_package_instances package
                  JOIN go_package_files member USING(package_id)
                  WHERE package.context_id=p.context_id AND NOT EXISTS(
@@ -410,7 +431,6 @@ impl AnalyzerStore {
 
     /// Validate the exact immutable bytes supplied to this request's Go tool.
     #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn observe_go_context_inputs_with_overlay(
         &self,
         snapshot: &WorkspaceSnapshotId,
@@ -422,6 +442,7 @@ impl AnalyzerStore {
         if cancellation.is_cancelled() {
             return Ok(GoInputObservationOutcome::Cancelled);
         }
+        let incarnation = self.capture_workspace_projection_incarnation(snapshot)?;
         // A new or changed buffer must not publish the old discovery snapshot.
         // Saving identical bytes is harmless and intentionally has the same OID.
         let current = GoOverlaySnapshot::capture(project)?;
@@ -496,8 +517,16 @@ impl AnalyzerStore {
             Language::Go,
             &mut configuration,
         )?;
-        let mut inventory = project
-            .analyzable_files_from(files.as_ref(), Language::Go)?
+        let analyzable = project.analyzable_files_from(files.as_ref(), Language::Go)?;
+        let analyzable_paths = analyzable
+            .iter()
+            .map(|file| file.rel_path().to_path_buf())
+            .collect::<BTreeSet<_>>();
+        let all_workspace_go_sources_observed = files.iter().all(|file| {
+            Language::from_path(file.rel_path()) != Language::Go
+                || analyzable_paths.contains(file.rel_path())
+        });
+        let mut inventory = analyzable
             .iter()
             .map(|file| {
                 (
@@ -512,7 +541,7 @@ impl AnalyzerStore {
                 crate::path_utils::rel_path_string(file),
             )
         }));
-        let conn = self.read_conn()?;
+        let conn = self.read_go_revision(snapshot)?;
         let params = params![
             snapshot.workspace_id.as_str(),
             snapshot.generation.get(),
@@ -576,9 +605,34 @@ impl AnalyzerStore {
         if cancellation.is_cancelled() {
             return Ok(GoInputObservationOutcome::Cancelled);
         }
+        #[cfg(debug_assertions)]
+        if all_workspace_go_sources_observed {
+            for file in files.iter() {
+                if Language::from_path(file.rel_path()) == Language::Go {
+                    debug_assert!(
+                        analyzable_paths.contains(file.rel_path()),
+                        "Go source {:?} missing from observed_go_source_paths",
+                        file.rel_path()
+                    );
+                }
+            }
+        }
         Ok(GoInputObservationOutcome::Ready(GoInputObservation {
             digest: hash.finish(),
+            all_workspace_go_sources_observed,
+            #[cfg(debug_assertions)]
+            observed_project_root: project.root().to_path_buf(),
+            #[cfg(debug_assertions)]
+            observed_go_source_paths: analyzable_paths,
+            incarnation,
         }))
+    }
+
+    fn read_go_revision(&self, snapshot: &WorkspaceSnapshotId) -> Result<super::ReaderGuard<'_>> {
+        self.revision_read(&super::WorkspaceSnapshots::from_iter([(
+            snapshot.lang.clone(),
+            snapshot.clone(),
+        )]))
     }
 
     /// Bind/recheck immutable publication identity for one selected profile.
@@ -588,25 +642,32 @@ impl AnalyzerStore {
         snapshot: &WorkspaceSnapshotId,
         profile: &[u8; 32],
     ) -> Result<Option<GoContextIdentity>> {
-        let selected = self.go_context_for_reconciliation(snapshot, profile)?;
-        if let Some(identity) = &selected {
-            self.validate_go_context_members(identity)?;
-        }
-        Ok(selected)
+        let mut conn = self.read_go_revision(snapshot)?;
+        conn.with_read_transaction(|conn| {
+            let selected = Self::go_context_on(conn, snapshot, profile)?;
+            if let Some(identity) = &selected {
+                Self::validate_go_context_members_on(conn, snapshot, identity)?;
+            }
+            Ok(selected)
+        })
     }
 
     /// Reconciliation must be able to replace a placement whose member was deleted.
     #[doc(hidden)]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
-    )]
     pub fn go_context_for_reconciliation(
         &self,
         snapshot: &WorkspaceSnapshotId,
         profile: &[u8; 32],
     ) -> Result<Option<GoContextIdentity>> {
-        let conn = self.read_conn()?;
+        let conn = self.read_go_revision(snapshot)?;
+        Self::go_context_on(&conn, snapshot, profile)
+    }
+
+    fn go_context_on(
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+        profile: &[u8; 32],
+    ) -> Result<Option<GoContextIdentity>> {
         let selected = conn
             .prepare_cached(SELECT_CONTEXT_SQL)?
             .query_row(
@@ -655,21 +716,32 @@ fn observe_recorded_input(
             path,
         }));
     }
-    let absolute = project.root().join(&path);
-    let bytes = match overlays.files.iter().find(|file| file.path == path) {
-        Some(file) => std::borrow::Cow::Borrowed(file.bytes.as_slice()),
-        None => match std::fs::read(&absolute) {
-            Ok(bytes) => std::borrow::Cow::Owned(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Some(GoInputChange::Missing {
-                    kind: kind_owned(),
-                    path,
-                }));
+    let current_oid = match overlays.files.iter().find(|file| file.path == path) {
+        Some(file) => Oid::hash_object(ObjectType::Blob, file.bytes.as_slice())?.to_string(),
+        None => {
+            let selected = crate::analyzer::ProjectFile::new(
+                project.root().to_path_buf(),
+                PathBuf::from(&path),
+            );
+            match project.read_source_snapshot(&selected) {
+                Ok(source) => source.oid().to_string(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Some(GoInputChange::Missing {
+                        kind: kind_owned(),
+                        path,
+                    }));
+                }
+                Err(error) if brokk_bifrost_core::contained_read::refusal(&error).is_some() => {
+                    return Ok(Some(GoInputChange::Refused {
+                        kind: kind_owned(),
+                        path,
+                    }));
+                }
+                Err(error) => return Err(error.into()),
             }
-            Err(error) => return Err(error.into()),
-        },
+        }
     };
-    if Oid::hash_object(ObjectType::Blob, &bytes)?.to_string() != oid {
+    if current_oid != oid {
         return Ok(Some(GoInputChange::ContentChanged {
             kind: kind_owned(),
             path,
@@ -749,10 +821,6 @@ impl AnalyzerStore {
     /// observations. All normalization collections die with this publication.
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
-    )]
     pub fn publish_go_package_context(
         &self,
         snapshot: WorkspaceSnapshotId,
@@ -767,12 +835,12 @@ impl AnalyzerStore {
         if cancellation.is_cancelled() {
             return Ok(GoContextPublicationOutcome::Cancelled);
         }
-        if before != after {
+        if before.digest != after.digest {
             return Ok(GoContextPublicationOutcome::InputsChanged);
         }
         let profile = profile_digest(&discovery);
         let mut context_gaps = Vec::new();
-        let conn = self.read_conn()?;
+        let conn = self.read_go_revision(&snapshot)?;
         let configuration_oid = |path: &Path| -> Result<Option<String>> {
             let Ok(relative) = path.strip_prefix(&root) else {
                 return Ok(None);
@@ -892,6 +960,7 @@ impl AnalyzerStore {
             hash.field("failure", gaps.as_bytes());
             return self.publish_normalized_go_context(
                 snapshot,
+                before.incarnation,
                 profile,
                 base_profile_digest(&discovery),
                 discovery.domain.clone(),
@@ -1267,6 +1336,7 @@ impl AnalyzerStore {
         let digest = publication.finish();
         self.publish_normalized_go_context(
             snapshot,
+            before.incarnation,
             profile,
             base_profile,
             domain,
@@ -1284,6 +1354,7 @@ impl AnalyzerStore {
     fn publish_normalized_go_context(
         &self,
         snapshot: WorkspaceSnapshotId,
+        incarnation: super::WorkspaceProjectionIncarnation,
         profile: [u8; 32],
         base_profile: [u8; 32],
         domain: brokk_bifrost_go::package_discovery::GoDiscoveryDomain,
@@ -1308,6 +1379,7 @@ impl AnalyzerStore {
             let outcome = relation.publish(
                 conn, snapshot.revision, &input_digest, &digest, &cancellation,
                 |tx| {
+                    super::require_workspace_projection_incarnation(tx, &snapshot, incarnation)?;
                     super::require_current_generation(tx, "go", snapshot.generation)?;
                     let revision: Option<i64> = tx.prepare_cached("SELECT revision FROM workspace_heads WHERE workspace_id=?1 AND lang='go' AND generation=?2")?.query_row(
                         params![snapshot.workspace_id.as_str(),snapshot.generation.get()], |row|row.get(0),
@@ -1519,69 +1591,81 @@ impl AnalyzerStore {
     /// The context's immutable origin, rather than separately published summary
     /// members, is the authority for reuse. Unknown membership requires refresh.
     #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn go_source_inventory_membership_unchanged(
         &self,
         snapshot: &WorkspaceSnapshotId,
-        context_id: i64,
+        context: &GoContextIdentity,
         root: &Path,
         paths: &[String],
         cancellation: &CancellationToken,
     ) -> Result<bool> {
-        let conn = self.read_conn()?;
-        let mut statement = conn.prepare_cached(SOURCE_INVENTORY_MEMBERSHIP_SQL)?;
-        let mut source = conn.prepare_cached(SOURCE_INVENTORY_FILE_SQL)?;
-        for path in paths {
-            if cancellation.is_cancelled() {
-                return Ok(false);
-            }
-            let (raw_equal, can_project, origin): (bool, bool, Option<i64>) = statement.query_row(
-                params![
-                    snapshot.workspace_id.as_str(),
-                    snapshot.generation.get(),
-                    snapshot.revision,
-                    path,
-                    context_id,
-                    super::source_facts::SOURCE_FACTS_VERSION
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )?;
-            if raw_equal {
-                continue;
-            }
-            let Some(origin) = origin.filter(|_| can_project) else {
-                return Ok(false);
-            };
-            let mut memberships = Vec::with_capacity(2);
-            for revision in [origin, snapshot.revision] {
-                let mut rows = source.query(params![
-                    snapshot.workspace_id.as_str(),
-                    snapshot.generation.get(),
-                    revision,
-                    path
-                ])?;
-                let Some(file) = rows.next()? else {
-                    return Ok(false);
+        let mut conn = self.read_go_revision(snapshot)?;
+        conn.with_read_transaction(|conn| {
+            if let Err(error) = captured_go_publication(conn, snapshot, context) {
+                // Unknown publication authority cannot prove membership, even
+                // for an empty changed-path set. Preserve the conservative
+                // nonempty fallback; re-capture without rediscovery is separate.
+                return if error.is_stale_resolution() {
+                    Ok(false)
+                } else {
+                    Err(error)
                 };
-                let Some(member) =
-                    SourceInventoryMembership::read(&conn, file, root, cancellation)?
-                else {
-                    return Ok(false);
-                };
-                if member
-                    .imports
-                    .iter()
-                    .any(|import| matches!(import, SourceInventoryImport::Unavailable(_)))
-                {
+            }
+            let mut statement = conn.prepare_cached(SOURCE_INVENTORY_MEMBERSHIP_SQL)?;
+            let mut source = conn.prepare_cached(SOURCE_INVENTORY_FILE_SQL)?;
+            for path in paths {
+                if cancellation.is_cancelled() {
                     return Ok(false);
                 }
-                memberships.push(member);
+                let (raw_equal, can_project, origin): (bool, bool, Option<i64>) = statement
+                    .query_row(
+                        params![
+                            snapshot.workspace_id.as_str(),
+                            snapshot.generation.get(),
+                            snapshot.revision,
+                            path,
+                            context.context_id,
+                            super::source_facts::SOURCE_FACTS_VERSION
+                        ],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )?;
+                if raw_equal {
+                    continue;
+                }
+                let Some(origin) = origin.filter(|_| can_project) else {
+                    return Ok(false);
+                };
+                let mut memberships = Vec::with_capacity(2);
+                for revision in [origin, snapshot.revision] {
+                    let mut rows = source.query(params![
+                        snapshot.workspace_id.as_str(),
+                        snapshot.generation.get(),
+                        revision,
+                        path
+                    ])?;
+                    let Some(file) = rows.next()? else {
+                        return Ok(false);
+                    };
+                    let Some(member) =
+                        SourceInventoryMembership::read(conn, file, root, cancellation)?
+                    else {
+                        return Ok(false);
+                    };
+                    if member
+                        .imports
+                        .iter()
+                        .any(|import| matches!(import, SourceInventoryImport::Unavailable(_)))
+                    {
+                        return Ok(false);
+                    }
+                    memberships.push(member);
+                }
+                if memberships[0] != memberships[1] {
+                    return Ok(false);
+                }
             }
-            if memberships[0] != memberships[1] {
-                return Ok(false);
-            }
-        }
-        Ok(!cancellation.is_cancelled())
+            Ok(!cancellation.is_cancelled())
+        })
     }
 
     /// Derive partial local evidence only from the selected immutable source
@@ -1596,6 +1680,7 @@ impl AnalyzerStore {
         if cancellation.is_cancelled() {
             return Ok(GoContextPublicationOutcome::Cancelled);
         }
+        let incarnation = self.capture_workspace_projection_incarnation(&snapshot)?;
         let profile = source_inventory_profile();
         let expected = self.go_context_for_reconciliation(&snapshot, &profile)?;
         let Some(inventory) =
@@ -1605,6 +1690,7 @@ impl AnalyzerStore {
         };
         self.publish_normalized_go_context(
             snapshot,
+            incarnation,
             profile,
             profile,
             Default::default(),
@@ -1618,18 +1704,17 @@ impl AnalyzerStore {
         )
     }
 
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn derive_go_source_context(
         &self,
         snapshot: &WorkspaceSnapshotId,
         root: &Path,
         cancellation: &CancellationToken,
-        admits: &impl Fn(&Path) -> bool,
+        admits: &dyn Fn(&Path) -> bool,
     ) -> Result<Option<GoSourceInventoryRows>> {
         use serde_json::json;
         use std::collections::{BTreeMap, BTreeSet};
         let profile = source_inventory_profile();
-        let conn = self.read_conn()?;
+        let conn = self.read_go_revision(snapshot)?;
         let mut publication = CanonicalHasher::new(b"bifrost-go-source-inventory-publication:v2");
         publication.field("profile", &profile);
         let mut gaps = vec![json!({"code":"build_selection_unavailable","evidence":
@@ -1941,6 +2026,99 @@ impl AnalyzerStore {
     }
 }
 
+/// A captured ID is never authority on its own: same-revision publication
+/// replacement can close and collect it while the endpoint remains leased.
+fn captured_go_publication(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    context: &GoContextIdentity,
+) -> Result<(i64, Vec<u8>, bool)> {
+    conn.prepare_cached(
+        "SELECT valid_from,input_digest,complete FROM go_context_publications
+         WHERE context_id=?1 AND selection_id=?2 AND publication_digest=?3
+           AND workspace_id=?4 AND lang='go' AND generation=?5
+           AND valid_from<=?6 AND (valid_until IS NULL OR ?6<valid_until)
+           AND ?7=?6
+           AND EXISTS(SELECT 1 FROM workspace_revisions revision
+             WHERE revision.workspace_id=?4 AND revision.lang='go'
+               AND revision.generation=?5 AND revision.revision=?6
+               AND revision.retiring<>2)",
+    )?
+    .query_row(
+        params![
+            context.context_id,
+            context.selection_id,
+            context.publication_digest,
+            snapshot.workspace_id.as_str(),
+            snapshot.generation.get(),
+            snapshot.revision,
+            context.revision
+        ],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .optional()?
+    .ok_or_else(|| {
+        super::StoreError::stale_resolution(format!(
+            "captured Go publication is no longer selected: {context:?} at {snapshot:?}"
+        ))
+    })
+}
+
+/// Summary staging consumes a captured ID under the writer's build lock.
+/// Re-capture its full selected identity in that transaction before any child
+/// enumeration, so a collected/replaced context cannot stage an empty answer.
+pub(super) fn require_go_summary_context(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    context_id: i64,
+    profile: &[u8; 32],
+) -> Result<()> {
+    let context = conn
+        .prepare_cached(SELECT_CONTEXT_SQL)?
+        .query_row(
+            params![
+                snapshot.workspace_id.as_str(),
+                snapshot.generation.get(),
+                snapshot.revision,
+                profile,
+                derivation_identity()
+            ],
+            |row| {
+                Ok(GoContextIdentity {
+                    revision: snapshot.revision,
+                    selection_id: row.get(0)?,
+                    context_id: row.get(1)?,
+                    publication_digest: row.get::<_, [u8; 32]>(2)?,
+                })
+            },
+        )
+        .optional()?
+        .filter(|context| context.context_id == context_id)
+        .ok_or_else(|| {
+            super::StoreError::stale_resolution(format!(
+                "Go summary context {context_id} is no longer selected at {snapshot:?}"
+            ))
+        })?;
+    captured_go_publication(conn, snapshot, &context)?;
+    Ok(())
+}
+
+impl AnalyzerStore {
+    /// Fence a worker's capture before its digest fast path or any reuse choice.
+    #[doc(hidden)]
+    pub fn go_reconciliation_inputs(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        context: &GoContextIdentity,
+    ) -> Result<(Vec<u8>, bool)> {
+        let mut conn = self.read_go_revision(snapshot)?;
+        conn.with_read_transaction(|conn| {
+            let (_, digest, complete) = captured_go_publication(conn, snapshot, context)?;
+            Ok((digest, complete))
+        })
+    }
+}
+
 impl AnalyzerStore {
     /// Enumerate domains and hash their exact selected input rows in one ordered pass.
     #[doc(hidden)]
@@ -1954,33 +2132,31 @@ impl AnalyzerStore {
             [u8; 32],
         )>,
     > {
-        self.go_discovery_domain_inputs_replacing(snapshot, root, &HashMap::new())
+        let mut conn = self.read_go_revision(snapshot)?;
+        conn.with_read_transaction(|conn| {
+            Self::go_discovery_domain_inputs_replacing(conn, snapshot, root, &HashMap::new())
+        })
     }
 
     /// The same manifest digests used by transient placement decide whether
     /// buffers require tool discovery. No second parser or header hash exists.
     #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn go_overlay_placement(
         &self,
         snapshot: &WorkspaceSnapshotId,
         root: &Path,
-        context_id: Option<i64>,
+        context: Option<&GoContextIdentity>,
         domain: &brokk_bifrost_go::package_discovery::GoDiscoveryDomain,
         overlays: &GoOverlaySnapshot,
     ) -> Result<GoOverlayPlacement> {
+        let mut conn = self.read_go_revision(snapshot)?;
+        conn.with_read_transaction(|conn| {
+        let revision = context.map(|context| {
+            captured_go_publication(conn, snapshot, context).map(|(origin, _, _)| origin)
+        }).transpose()?;
         if overlays.files.is_empty() {
             return Ok(GoOverlayPlacement::default());
         }
-        let conn = self.read_conn()?;
-        let revision = context_id
-            .map(|context_id| {
-                conn.prepare_cached(
-                    "SELECT valid_from FROM go_context_publications WHERE context_id=?1",
-                )?
-                .query_row([context_id], |row| row.get::<_, i64>(0))
-            })
-            .transpose()?;
         let boundaries = conn
             .prepare_cached(MODULE_MANIFESTS_SQL)?
             .query_map(
@@ -2061,7 +2237,6 @@ impl AnalyzerStore {
         if !has_overlay {
             return Ok(GoOverlayPlacement::default());
         }
-        drop(conn);
         let Some(revision) = revision else {
             return Ok(GoOverlayPlacement {
                 changed_membership,
@@ -2070,8 +2245,10 @@ impl AnalyzerStore {
         };
         let mut recorded = snapshot.clone();
         recorded.revision = revision;
-        let baseline = self.go_discovery_domain_inputs(&recorded, root)?;
-        let current = self.go_discovery_domain_inputs_replacing(snapshot, root, &replacements)?;
+        // The current endpoint authorizes the live context's origin in this
+        // transaction; that origin itself may already be retired.
+        let baseline = Self::go_discovery_domain_inputs_replacing(conn, &recorded, root, &HashMap::new())?;
+        let current = Self::go_discovery_domain_inputs_replacing(conn, snapshot, root, &replacements)?;
         let digest = |inputs: &[(
             brokk_bifrost_go::package_discovery::GoDiscoveryDomain,
             [u8; 32],
@@ -2090,11 +2267,11 @@ impl AnalyzerStore {
             // import therefore skip discovery too.
             reuse_context: digest(&baseline).is_some() && digest(&baseline) == digest(&current),
         })
+        })
     }
 
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn go_discovery_domain_inputs_replacing(
-        &self,
+        conn: &Connection,
         snapshot: &WorkspaceSnapshotId,
         root: &Path,
         replacements: &HashMap<String, String>,
@@ -2104,9 +2281,8 @@ impl AnalyzerStore {
             [u8; 32],
         )>,
     > {
-        let rows = self.go_selected_file_rows(snapshot)?;
+        let rows = Self::go_selected_file_rows_on(conn, snapshot)?;
         let inputs = go_configuration_inputs(&rows)?;
-        let conn = self.read_conn()?;
         let boundaries = inputs
             .iter()
             .filter(|(path, _)| path.file_name().is_some_and(|name| name == "go.mod"))
@@ -2176,12 +2352,23 @@ impl AnalyzerStore {
 
 impl AnalyzerStore {
     #[doc(hidden)]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
-    )]
-    pub fn validate_go_context_members(&self, identity: &GoContextIdentity) -> Result<()> {
-        let conn = self.read_conn()?;
+    pub fn validate_go_context_members(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        identity: &GoContextIdentity,
+    ) -> Result<()> {
+        let mut conn = self.read_go_revision(snapshot)?;
+        conn.with_read_transaction(|conn| {
+            Self::validate_go_context_members_on(conn, snapshot, identity)
+        })
+    }
+
+    fn validate_go_context_members_on(
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+        identity: &GoContextIdentity,
+    ) -> Result<()> {
+        captured_go_publication(conn, snapshot, identity)?;
         let mut query = conn.prepare_cached(MISSING_MEMBER_PATHS_SQL)?;
         let missing = query
             .query_map(params![identity.context_id, identity.revision], |row| {
@@ -2205,6 +2392,7 @@ impl AnalyzerStore {
     pub fn close_absent_go_domains(
         &self,
         snapshot: &WorkspaceSnapshotId,
+        incarnation: super::WorkspaceProjectionIncarnation,
         base: [u8; 32],
         domains: &[(
             brokk_bifrost_go::package_discovery::GoDiscoveryDomain,
@@ -2218,12 +2406,15 @@ impl AnalyzerStore {
             .collect::<Vec<_>>();
         let domains = serde_json::to_string(&domains).expect("Go domains are JSON values");
         self.conn.execute(move |conn| -> Result<()> {
-            conn.prepare_cached("UPDATE go_context_publications SET valid_until=?3 WHERE valid_until IS NULL
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            super::require_workspace_projection_incarnation(&tx, &snapshot, incarnation)?;
+            tx.prepare_cached("UPDATE go_context_publications SET valid_until=?3 WHERE valid_until IS NULL
               AND valid_from<=?3 AND selection_id IN(SELECT selection_id FROM go_context_selections s
                 WHERE s.workspace_id=?1 AND s.generation=?2 AND s.base_profile_digest=?4
                   AND NOT EXISTS(SELECT 1 FROM json_each(?5) domain
                     WHERE json_extract(domain.value,'$[0]')=s.domain_dir AND json_extract(domain.value,'$[1]')=s.gowork_path))")?.execute(
                 params![snapshot.workspace_id.as_str(),snapshot.generation.get(),snapshot.revision,base,domains])?;
+            tx.commit()?;
             Ok(())
         })
     }
@@ -2402,12 +2593,10 @@ fn go_configuration_inputs(rows: &[GoSelectedFileRow]) -> Result<Vec<(PathBuf, S
 }
 
 impl AnalyzerStore {
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    fn go_selected_file_rows(
-        &self,
+    fn go_selected_file_rows_on(
+        conn: &Connection,
         snapshot: &WorkspaceSnapshotId,
     ) -> Result<Vec<GoSelectedFileRow>> {
-        let conn = self.read_conn()?;
         let mut query = conn.prepare_cached(
             "SELECT f.rel_path,f.blob_oid,f.input_kind,retained.source_bytes
             FROM workspace_file_versions f LEFT JOIN workspace_input_sources retained
@@ -2435,54 +2624,126 @@ impl AnalyzerStore {
             .collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    /// The directories a go.work-free domain's module graph reads module
-    /// metadata from that the tree does not pin, because they lie outside the
-    /// checkout: the targets of the local `replace` directives of its `go.mod`,
-    /// whether or not any package was selected from them (#11607). See
-    /// [`brokk_bifrost_go::package_discovery::go_module_local_replacement_directories`].
-    /// A target inside the checkout is in the tree, so it needs no read. The
-    /// inner `Err` says why the domain's `go.mod` cannot be read or parsed.
+    /// The selected Go configuration files (workspace-relative path and source),
+    /// the inputs of [`brokk_bifrost_go::package_discovery::go_discovery_domains`]
+    /// and [`brokk_bifrost_go::package_discovery::go_domain_local_path_directives`].
+    /// The same rows as `go_configuration_inputs` over every selected file row,
+    /// without reading the Go source rows (#15530).
     #[doc(hidden)]
-    pub fn go_module_outside_replacement_directories(
+    pub fn go_selected_configuration_inputs(
         &self,
         snapshot: &WorkspaceSnapshotId,
-        root: &Path,
-        directory: &str,
-    ) -> Result<std::result::Result<Vec<Box<str>>, String>> {
-        let rows = self.go_selected_file_rows(snapshot)?;
-        let inputs = go_configuration_inputs(&rows)?;
-        let targets =
-            match brokk_bifrost_go::package_discovery::go_module_local_replacement_directories(
-                root, directory, &inputs,
-            ) {
-                Ok(targets) => targets,
-                Err(reason) => return Ok(Err(reason)),
-            };
-        // The checkout is the canonical root: a symlink inside it that leads out
-        // is outside. A target that does not exist cannot be located, so it is
-        // kept and the read of it fails.
-        let checkout = root.canonicalize().map_err(|error| {
-            super::StoreError::new(format!(
-                "workspace root {root:?} cannot be resolved: {error}"
-            ))
-        })?;
-        let mut outside = targets
-            .into_iter()
-            .filter(|target| {
-                target
-                    .canonicalize()
-                    .map_or(true, |target| !target.starts_with(&checkout))
-            })
-            .map(|target| {
-                target.to_str().map(Box::<str>::from).ok_or_else(|| {
-                    super::StoreError::new(format!("non-UTF-8 module directory {target:?}"))
+    ) -> Result<Vec<(PathBuf, String)>> {
+        let mut conn = self.read_go_revision(snapshot)?;
+        conn.with_read_transaction(|conn| {
+            let mut query = conn.prepare_cached(
+                "SELECT f.rel_path,retained.source_bytes
+                FROM workspace_file_versions f LEFT JOIN workspace_input_sources retained
+                  ON retained.content_oid=f.blob_oid
+                WHERE f.workspace_id=?1 AND f.lang='go' AND f.generation=?2
+                  AND f.valid_from<=?3 AND (f.valid_until IS NULL OR ?3<f.valid_until)
+                  AND f.input_kind='configuration'
+                ORDER BY f.rel_path",
+            )?;
+            let rows = query
+                .query_map(
+                    params![
+                        snapshot.workspace_id.as_str(),
+                        snapshot.generation.get(),
+                        snapshot.revision
+                    ],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
+                )?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows.into_iter()
+                .map(|(path, bytes)| {
+                    let bytes = bytes.ok_or_else(|| {
+                        super::StoreError::new(format!(
+                            "selected Go configuration bytes unavailable: {path}"
+                        ))
+                    })?;
+                    let source = String::from_utf8(bytes)
+                        .map_err(|error| super::StoreError::new(error.to_string()))?;
+                    Ok((PathBuf::from(path), source))
                 })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        outside.sort();
-        outside.dedup();
-        Ok(Ok(outside))
+                .collect()
+        })
     }
+
+    /// Every module and standard-library package of every selected domain of
+    /// `base`, the inventory that decides which provider directories and roots
+    /// a recorded provider read may name (#15530).
+    #[doc(hidden)]
+    pub fn go_selected_provider_packages(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        base: &[u8; 32],
+    ) -> Result<Vec<GoSelectedProviderPackage>> {
+        let conn = self.read_go_revision(snapshot)?;
+        let mut stmt = conn.prepare_cached("SELECT DISTINCT p.provider_kind,p.provider_directory,p.tool_import_path,p.provider_module_path FROM go_context_selections s JOIN go_context_publications c ON c.selection_id=s.selection_id JOIN go_package_instances p ON p.context_id=c.context_id WHERE s.workspace_id=?1 AND s.lang='go' AND s.generation=?2 AND s.base_profile_digest=?4 AND s.derivation_identity=?5 AND c.valid_from<=?3 AND (c.valid_until IS NULL OR ?3<c.valid_until) AND p.provider_kind<>'workspace' ORDER BY 1,2,3,4")?;
+        Ok(stmt
+            .query_map(
+                params![
+                    snapshot.workspace_id.as_str(),
+                    snapshot.generation.get(),
+                    snapshot.revision,
+                    base,
+                    derivation_identity()
+                ],
+                |row| {
+                    Ok(GoSelectedProviderPackage {
+                        kind: row.get(0)?,
+                        directory: row.get(1)?,
+                        import_path: row.get(2)?,
+                        module_path: row.get(3)?,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
+/// One module or standard-library package that a selected domain's `go list`
+/// reported. `kind` is `module` or `standard`; `directory` is the directory
+/// `go list` read it from; `import_path` is discovery's opaque tool identity.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoSelectedProviderPackage {
+    pub kind: String,
+    pub directory: String,
+    pub import_path: String,
+    pub module_path: Option<String>,
+}
+
+/// The root directory of the module (or, for a standard-library package, of
+/// `GOROOT/src`) that a provider package lives in: the recorded package
+/// directory with the package's import path below the module path removed. A
+/// replacement module's packages keep the original module path in their import
+/// paths and live in the replacement directory, so this holds for them as
+/// well. `None` when the directory does not end in its package's path below the
+/// module, which discovery never records for a provider it read.
+#[doc(hidden)]
+pub fn go_provider_root(
+    directory: &str,
+    import_path: &str,
+    module_path: Option<&str>,
+) -> Option<Box<str>> {
+    // A package recompiled for a test is named `path [owner.test]`.
+    let import_path = import_path
+        .split_once(" [")
+        .map_or(import_path, |(path, _)| path);
+    let below_module = match module_path {
+        Some(module) => import_path.strip_prefix(module)?,
+        None => import_path,
+    };
+    let mut root = std::path::Path::new(directory);
+    for component in below_module.rsplit('/').filter(|part| !part.is_empty()) {
+        if root.file_name()? != component {
+            return None;
+        }
+        root = root.parent()?;
+    }
+    root.to_str().map(Box::from)
 }
 
 /// Canonical text rows of one Go domain's discovery membership, one section per table.
@@ -2543,6 +2804,27 @@ impl GoDomainMembershipRows {
         self.provider_directories_of(|kind| kind == "standard")
     }
 
+    /// The module and standard-library packages of this domain, in row order.
+    #[doc(hidden)]
+    pub fn provider_packages(&self) -> Vec<GoSelectedProviderPackage> {
+        self.packages
+            .iter()
+            .filter(|row| row[Self::PACKAGE_PROVIDER_KIND].as_deref() != Some("workspace"))
+            .map(|row| GoSelectedProviderPackage {
+                kind: row[Self::PACKAGE_PROVIDER_KIND]
+                    .clone()
+                    .expect("a package row records its provider kind"),
+                directory: row[Self::PACKAGE_PROVIDER_DIRECTORY]
+                    .clone()
+                    .expect("a module or standard provider row records its directory"),
+                import_path: row[Self::PACKAGE_IMPORT_PATH]
+                    .clone()
+                    .expect("a package row records its tool import path"),
+                module_path: row[Self::PACKAGE_MODULE_PATH].clone(),
+            })
+            .collect()
+    }
+
     fn provider_directories_of(&self, keep: impl Fn(&str) -> bool) -> Vec<Box<str>> {
         let mut directories = self
             .packages
@@ -2579,28 +2861,12 @@ impl GoDomainMembershipRows {
     #[doc(hidden)]
     pub fn provider_roots(&self) -> Option<Vec<Box<str>>> {
         let mut roots = Vec::new();
-        for row in self
-            .packages
-            .iter()
-            .filter(|row| row[Self::PACKAGE_PROVIDER_KIND].as_deref() != Some("workspace"))
-        {
-            // A package recompiled for a test is named `path [owner.test]`.
-            let import_path = row[Self::PACKAGE_IMPORT_PATH].as_deref()?;
-            let import_path = import_path
-                .split_once(" [")
-                .map_or(import_path, |(path, _)| path);
-            let below_module = match row[Self::PACKAGE_MODULE_PATH].as_deref() {
-                Some(module) => import_path.strip_prefix(module)?,
-                None => import_path,
-            };
-            let mut root = std::path::Path::new(row[Self::PACKAGE_PROVIDER_DIRECTORY].as_deref()?);
-            for component in below_module.rsplit('/').filter(|part| !part.is_empty()) {
-                if root.file_name()? != component {
-                    return None;
-                }
-                root = root.parent()?;
-            }
-            roots.push(Box::<str>::from(root.to_str()?));
+        for package in self.provider_packages() {
+            roots.push(go_provider_root(
+                &package.directory,
+                &package.import_path,
+                package.module_path.as_deref(),
+            )?);
         }
         roots.sort();
         roots.dedup();
@@ -2637,13 +2903,12 @@ impl GoDomainMembershipRows {
 impl AnalyzerStore {
     /// Keys of revision-selected domains. This includes domains with no packages.
     #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn go_selected_domain_keys(
         &self,
         snapshot: &WorkspaceSnapshotId,
         base: &[u8; 32],
     ) -> Result<Vec<(String, String)>> {
-        let conn = self.read_conn()?;
+        let conn = self.read_go_revision(snapshot)?;
         let mut stmt = conn.prepare_cached("SELECT s.domain_dir,s.gowork_path FROM go_context_selections s JOIN go_context_publications c ON c.selection_id=s.selection_id WHERE s.workspace_id=?1 AND s.lang='go' AND s.generation=?2 AND s.base_profile_digest=?4 AND s.derivation_identity=?5 AND c.valid_from<=?3 AND (c.valid_until IS NULL OR ?3<c.valid_until) ORDER BY 1,2")?;
         Ok(stmt
             .query_map(
@@ -2670,7 +2935,6 @@ impl AnalyzerStore {
     /// outside the checkout, so their directory and digest are evidence.
     /// Hashing belongs to Go's authority owner.
     #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn go_domain_membership_rows(
         &self,
         snapshot: &WorkspaceSnapshotId,
@@ -2680,7 +2944,7 @@ impl AnalyzerStore {
     ) -> Result<GoDomainMembershipRows> {
         const SELECTED: &str = "FROM go_context_selections s JOIN go_context_publications c ON c.selection_id=s.selection_id";
         const IN_DOMAIN: &str = "WHERE s.workspace_id=?1 AND s.lang='go' AND s.generation=?2 AND s.base_profile_digest=?4 AND s.derivation_identity=?5 AND c.valid_from<=?3 AND (c.valid_until IS NULL OR ?3<c.valid_until) AND s.domain_dir=?6 AND s.gowork_path=?7";
-        let conn = self.read_conn()?;
+        let conn = self.read_go_revision(snapshot)?;
         let params = params![
             snapshot.workspace_id.as_str(),
             snapshot.generation.get(),
@@ -2732,13 +2996,12 @@ impl AnalyzerStore {
 
     /// All source files with no non-ignored membership in any selected context.
     #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn go_files_outside_selected_build(
         &self,
         snapshot: &WorkspaceSnapshotId,
         base: &[u8; 32],
     ) -> Result<Vec<String>> {
-        let conn = self.read_conn()?;
+        let conn = self.read_go_revision(snapshot)?;
         let mut statement = conn.prepare_cached(OUTSIDE_SELECTED_BUILD_FILES_SQL)?;
         let rows = statement.query_map(
             params![
@@ -2754,38 +3017,36 @@ impl AnalyzerStore {
     }
 
     #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn go_contexts_for_file(
         &self,
         snapshot: &WorkspaceSnapshotId,
         base: &[u8; 32],
         path: &str,
     ) -> Result<Vec<(GoContextIdentity, [u8; 32])>> {
-        let contexts = {
-            let conn = self.read_conn()?;
-            go_contexts_for_file_on(&conn, snapshot, base, path)?
-        };
-        for (context, _) in &contexts {
-            self.validate_go_context_members(context)?;
-        }
-        Ok(contexts)
+        let mut conn = self.read_go_revision(snapshot)?;
+        conn.with_read_transaction(|conn| {
+            let contexts = go_contexts_for_file_on(conn, snapshot, base, path)?;
+            for (context, _) in &contexts {
+                Self::validate_go_context_members_on(conn, snapshot, context)?;
+            }
+            Ok(contexts)
+        })
     }
     #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn go_owner_context_for_file(
         &self,
         snapshot: &WorkspaceSnapshotId,
         base: &[u8; 32],
         path: &str,
     ) -> Result<Vec<(GoContextIdentity, [u8; 32])>> {
-        let contexts = {
-            let conn = self.read_conn()?;
-            go_owner_context_for_file_on(&conn, snapshot, base, path)?
-        };
-        for (context, _) in &contexts {
-            self.validate_go_context_members(context)?;
-        }
-        Ok(contexts)
+        let mut conn = self.read_go_revision(snapshot)?;
+        conn.with_read_transaction(|conn| {
+            let contexts = go_owner_context_for_file_on(conn, snapshot, base, path)?;
+            for (context, _) in &contexts {
+                Self::validate_go_context_members_on(conn, snapshot, context)?;
+            }
+            Ok(contexts)
+        })
     }
 }
 
@@ -2810,6 +3071,140 @@ mod tests {
             workspace_patterns: vec!["./...".into()],
             vendor: false,
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "41a884c3eea1: a retired Go context could withdraw replacement summaries"
+    )]
+    fn go_summary_context_rejects_recreated_projection() {
+        use super::super::go_unit_summaries::GoUnitSummaries;
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let generation = store
+            .ensure_language_epoch_value("go", "projection-aba")
+            .unwrap();
+        let workspace = super::super::WorkspaceId("a".repeat(64));
+        let sync = || {
+            store
+                .sync_workspace_snapshot_for_workspace(
+                    &workspace,
+                    "go",
+                    generation,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                )
+                .unwrap()
+        };
+        let snapshot = sync();
+        let incarnation = store
+            .capture_workspace_projection_incarnation(&snapshot)
+            .unwrap();
+        let cancellation = CancellationToken::new();
+        let GoContextPublicationOutcome::Published(context) = store
+            .publish_go_source_context(snapshot.clone(), &std::env::temp_dir(), &cancellation)
+            .unwrap()
+        else {
+            panic!("publish source context");
+        };
+        super::super::workspace_inputs::projection_incarnation_tests::delete_projection_for_aba(
+            &store, &workspace,
+        );
+        assert_eq!(sync(), snapshot);
+
+        let error = store
+            .reconcile_unit_summaries_in_projection(
+                &snapshot,
+                incarnation,
+                GoUnitSummaries {
+                    context_id: context.context_id,
+                    profile: source_inventory_profile(),
+                },
+                &cancellation,
+            )
+            .expect_err("a selected context from a retired projection cannot start a summary pass");
+        assert!(error.is_stale_generation(), "{error:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14727: normalized Go contexts could attach to a recreated projection"
+    )]
+    fn go_context_publication_rejects_recreated_projection() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let generation = store
+            .ensure_language_epoch_value("go", "projection-aba")
+            .unwrap();
+        let workspace = super::super::WorkspaceId("a".repeat(64));
+        let sync = || {
+            store
+                .sync_workspace_snapshot_for_workspace(
+                    &workspace,
+                    "go",
+                    generation,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                )
+                .unwrap()
+        };
+        let snapshot = sync();
+        let incarnation = store
+            .capture_workspace_projection_incarnation(&snapshot)
+            .unwrap();
+        let cancellation = CancellationToken::new();
+        let root = std::env::temp_dir();
+        let inventory = store
+            .derive_go_source_context(&snapshot, &root, &cancellation, &|_| true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            super::super::workspace_inputs::projection_incarnation_tests::delete_projection_for_aba(
+                &store, &workspace
+            ),
+            1
+        );
+        assert_eq!(sync(), snapshot);
+
+        let profile = source_inventory_profile();
+        let error = store
+            .publish_normalized_go_context(
+                snapshot,
+                incarnation,
+                profile,
+                profile,
+                Default::default(),
+                inventory.digest,
+                None,
+                inventory.packages,
+                inventory.digest,
+                false,
+                inventory.gaps,
+                &cancellation,
+            )
+            .expect_err("obsolete Go context must fail");
+        assert!(error.is_stale_generation(), "{error:?}");
+        assert!(
+            error.to_string().contains("captured incarnation"),
+            "{error:?}"
+        );
+        store.conn.execute(|conn| {
+            let rows: (i64, i64) = conn
+                .query_row(
+                    "SELECT (SELECT count(*) FROM go_context_selections),
+                        (SELECT count(*) FROM go_context_publications)",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(rows, (0, 0));
+        });
     }
 
     #[test]
@@ -2902,6 +3297,9 @@ mod tests {
         clippy::disallowed_methods,
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
     )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: a concurrent same-revision replacement invalidated an unfenced Go origin lookup"
+    )]
     fn go_domain_intervals_cut_off_and_revalidate_superseded_or_missing_paths() {
         let store = AnalyzerStore::open_ephemeral().unwrap();
         let generation = store
@@ -2917,7 +3315,7 @@ mod tests {
         };
         let seed = snapshot.clone();
         store.conn.execute(move |conn| {
-            conn.execute("INSERT INTO workspace_revisions VALUES(?1,'go',?2,1)",params![seed.workspace_id.as_str(),seed.generation.get()]).unwrap();
+            conn.execute("INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1,'go',?2,1)",params![seed.workspace_id.as_str(),seed.generation.get()]).unwrap();
             conn.execute("INSERT INTO workspace_heads VALUES(?1,'go',?2,1)",params![seed.workspace_id.as_str(),seed.generation.get()]).unwrap();
             conn.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from) VALUES(?1,'go',?2,'member.go',?3,?4,1)",params![seed.workspace_id.as_str(),seed.generation.get(),"a".repeat(40),"b".repeat(64)]).unwrap();
         });
@@ -2946,9 +3344,13 @@ mod tests {
         };
         let publish =
             |snapshot: WorkspaceSnapshotId, expected: Option<GoContextIdentity>, input, output| {
+                let incarnation = store
+                    .capture_workspace_projection_incarnation(&snapshot)
+                    .unwrap();
                 let GoContextPublicationOutcome::Published(identity) = store
                     .publish_normalized_go_context(
                         snapshot,
+                        incarnation,
                         [1; 32],
                         [2; 32],
                         domain.clone(),
@@ -3095,7 +3497,7 @@ mod tests {
         );
         let next = snapshot.clone();
         store.conn.execute(move |conn| {
-            conn.execute("INSERT INTO workspace_revisions VALUES(?1,'go',?2,2)",params![next.workspace_id.as_str(),next.generation.get()]).unwrap();
+            conn.execute("INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1,'go',?2,2)",params![next.workspace_id.as_str(),next.generation.get()]).unwrap();
             conn.execute("UPDATE workspace_heads SET revision=2 WHERE workspace_id=?1",[next.workspace_id.as_str()]).unwrap();
             conn.execute("UPDATE workspace_file_versions SET valid_until=2 WHERE workspace_id=?1 AND valid_until IS NULL",[next.workspace_id.as_str()]).unwrap();
             conn.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from) VALUES(?1,'go',?2,'member.go',?3,?4,2)",params![next.workspace_id.as_str(),next.generation.get(),"c".repeat(40),"d".repeat(64)]).unwrap();
@@ -3141,6 +3543,56 @@ mod tests {
             store.selected_go_context(&next, &[1; 32]).unwrap().unwrap(),
             third
         );
+        let overlays = GoOverlaySnapshot {
+            files: vec![GoOverlayFile {
+                path: "member.go".into(),
+                oid: "d".repeat(40),
+                disk_oid: Some("a".repeat(40)),
+                bytes: b"package root".to_vec(),
+            }],
+        };
+        // The capture preceded a same-revision replacement. GC may erase that
+        // empty predecessor before this separate origin read starts.
+        assert!(
+            store
+                .go_overlay_placement(
+                    &next,
+                    &std::env::temp_dir(),
+                    Some(&second),
+                    &domain,
+                    &overlays
+                )
+                .unwrap_err()
+                .is_stale_resolution()
+        );
+        assert!(
+            !store
+                .go_source_inventory_membership_unchanged(
+                    &next,
+                    &second,
+                    &std::env::temp_dir(),
+                    &[],
+                    &CancellationToken::new(),
+                )
+                .unwrap(),
+            "a superseded capture cannot certify an empty path set"
+        );
+        let mut forged = third.clone();
+        forged.publication_digest = [0xff; 32];
+        assert!(
+            store
+                .go_overlay_placement(
+                    &next,
+                    &std::env::temp_dir(),
+                    Some(&forged),
+                    &domain,
+                    &overlays
+                )
+                .unwrap_err()
+                .is_stale_resolution(),
+            "numeric id alone is not publication authority"
+        );
+
         let conn = store.read_conn().unwrap();
         let retained: i64 = conn
             .query_row(
@@ -3153,12 +3605,161 @@ mod tests {
             retained, 1,
             "superseded packages are retained rather than yielding a valid empty answer"
         );
+        drop(conn);
+        let erased = second.context_id;
+        store.conn.execute(move |conn| {
+            conn.execute(
+                "DELETE FROM go_context_publications WHERE context_id=?1",
+                [erased],
+            )
+            .unwrap()
+        });
+        assert!(
+            store
+                .go_overlay_placement(
+                    &next,
+                    &std::env::temp_dir(),
+                    Some(&second),
+                    &domain,
+                    &overlays
+                )
+                .unwrap_err()
+                .is_stale_resolution(),
+            "GC disappearance must be typed, not QueryReturnedNoRows"
+        );
+        assert!(
+            require_go_summary_context(
+                &store.read_conn().unwrap(),
+                &next,
+                second.context_id,
+                &[1; 32]
+            )
+            .unwrap_err()
+            .is_stale_resolution(),
+            "a missing captured context cannot stage an empty summary inventory"
+        );
+        let refused = store
+            .reconcile_unit_summaries(
+                &next,
+                super::super::go_unit_summaries::GoUnitSummaries {
+                    context_id: second.context_id,
+                    profile: [1; 32],
+                },
+                &CancellationToken::new(),
+            )
+            .unwrap_err();
+        assert!(
+            refused.is_stale_resolution(),
+            "public reconciliation must preserve the typed refusal through cleanup: {refused:?}"
+        );
+        for captured in [&second, &forged] {
+            assert!(
+                !store
+                    .go_source_inventory_membership_unchanged(
+                        &next,
+                        captured,
+                        &std::env::temp_dir(),
+                        &[],
+                        &CancellationToken::new(),
+                    )
+                    .unwrap(),
+                "reclaimed/forged captures cannot certify empty membership"
+            );
+            assert!(
+                !store
+                    .go_source_inventory_membership_unchanged(
+                        &next,
+                        captured,
+                        &std::env::temp_dir(),
+                        &["member.go".into()],
+                        &CancellationToken::new(),
+                    )
+                    .unwrap(),
+                "nonempty unknown publication retains its conservative fallback (#14846)"
+            );
+            assert!(
+                store
+                    .go_reconciliation_inputs(&next, captured)
+                    .unwrap_err()
+                    .is_stale_resolution()
+            );
+            assert!(
+                store
+                    .validate_go_context_members(&next, captured)
+                    .unwrap_err()
+                    .is_stale_resolution()
+            );
+            assert!(
+                store
+                    .go_overlay_placement(
+                        &next,
+                        &std::env::temp_dir(),
+                        Some(captured),
+                        &domain,
+                        &GoOverlaySnapshot::default()
+                    )
+                    .unwrap_err()
+                    .is_stale_resolution(),
+                "empty overlays must not bypass the captured-identity fence"
+            );
+        }
+        assert!(
+            store
+                .go_source_inventory_membership_unchanged(
+                    &next,
+                    &third,
+                    &std::env::temp_dir(),
+                    &[],
+                    &CancellationToken::new(),
+                )
+                .unwrap(),
+            "a current publication may prove an empty changed-path set"
+        );
+        assert_eq!(
+            store
+                .go_reconciliation_inputs(&next, &third)
+                .unwrap()
+                .0
+                .len(),
+            32
+        );
+        let newest = publish(next.clone(), Some(third.clone()), [8; 32], [9; 32]);
+        assert!(
+            newest.context_id > third.context_id,
+            "collected publication ids are never reused"
+        );
+        let highest = newest.context_id;
+        store.conn.execute(move |conn| {
+            conn.execute(
+                "DELETE FROM go_context_publications WHERE context_id=?1",
+                [highest],
+            )
+            .unwrap()
+        });
+        let successor = publish(next.clone(), Some(newest.clone()), [10; 32], [11; 32]);
+        assert!(
+            successor.context_id > highest,
+            "AUTOINCREMENT prevents highest-id reuse after GC"
+        );
+        assert!(
+            store
+                .go_overlay_placement(
+                    &next,
+                    &std::env::temp_dir(),
+                    Some(&newest),
+                    &domain,
+                    &overlays
+                )
+                .unwrap_err()
+                .is_stale_resolution()
+        );
+        let conn = store.read_conn().unwrap();
         let open:i64=conn.query_row("SELECT count(*) FROM go_context_publications WHERE selection_id=?1 AND valid_until IS NULL",[third.selection_id],|row|row.get(0)).unwrap();
         assert_eq!(open, 1);
         drop(conn);
         let removed = next.clone();
         store.conn.execute(move |conn| {
-            conn.execute("INSERT INTO workspace_revisions VALUES(?1,'go',?2,3)",params![removed.workspace_id.as_str(),removed.generation.get()]).unwrap();
+            conn.execute("INSERT INTO workspace_revisions(workspace_id, lang, generation, revision) VALUES(?1,'go',?2,3)",params![removed.workspace_id.as_str(),removed.generation.get()]).unwrap();
             conn.execute("UPDATE workspace_heads SET revision=3 WHERE workspace_id=?1",[removed.workspace_id.as_str()]).unwrap();
             conn.execute("UPDATE workspace_file_versions SET valid_until=3 WHERE workspace_id=?1 AND valid_until IS NULL",[removed.workspace_id.as_str()]).unwrap();
         });
@@ -3186,7 +3787,172 @@ mod tests {
                 .is_some(),
             "older request remains honest and readable"
         );
+        let retained = store
+            .go_context_for_reconciliation(&snapshot, &[1; 32])
+            .unwrap()
+            .unwrap();
+        let pending = snapshot.clone();
+        store.conn.execute(move |conn| {
+            assert_eq!(conn.execute(
+                "UPDATE workspace_revisions SET retiring=1 WHERE workspace_id=?1 AND lang='go' AND generation=?2 AND revision=?3",
+                params![pending.workspace_id.as_str(), pending.generation.get(), pending.revision],
+            ).unwrap(), 1);
+        });
+        assert_eq!(
+            store
+                .go_context_head_status(&retained, &CancellationToken::new())
+                .unwrap(),
+            GoContextHeadStatus::Current,
+            "pending retirement is clearable and still owns its payload"
+        );
+        assert!(store.go_reconciliation_inputs(&snapshot, &retained).is_ok());
+        let retired = snapshot.clone();
+        let retired_context = retained.context_id;
+        store.conn.execute(move |conn| {
+            assert_eq!(conn.execute(
+                "UPDATE workspace_revisions SET retiring=2 WHERE workspace_id=?1 AND lang='go' AND generation=?2 AND revision=?3",
+                params![retired.workspace_id.as_str(), retired.generation.get(), retired.revision],
+            ).unwrap(), 1);
+            conn.execute("DELETE FROM go_package_files WHERE package_id IN (SELECT package_id FROM go_package_instances WHERE context_id=?1)", [retired_context]).unwrap();
+            assert_eq!(conn.query_row("SELECT count(*) FROM go_context_publications WHERE context_id=?1", [retired_context], |row| row.get::<_, i64>(0)).unwrap(), 1);
+        });
+        assert_eq!(
+            store
+                .go_context_head_status(&retained, &CancellationToken::new())
+                .unwrap(),
+            GoContextHeadStatus::Withdrawn,
+            "retired header plus empty payload is not a current publication"
+        );
+        assert!(
+            store
+                .go_reconciliation_inputs(&snapshot, &retained)
+                .unwrap_err()
+                .is_stale_resolution()
+        );
+        assert!(
+            require_go_summary_context(
+                &store.read_conn().unwrap(),
+                &snapshot,
+                retained.context_id,
+                &[1; 32]
+            )
+            .unwrap_err()
+            .is_stale_resolution(),
+            "writer staging must reject a retired endpoint before reading drained children"
+        );
     }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#13570: standalone Go context lookups treated collected membership as an empty answer"
+    )]
+    fn go_context_lookups_refuse_a_collected_revision_even_without_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("go-context.db");
+        let repo = git2::Repository::init(dir.path()).unwrap();
+        let store = AnalyzerStore::open_persistent(&db).unwrap();
+        let generation = store
+            .ensure_language_epoch_value("go", "context-gc")
+            .unwrap();
+        let old = WorkspaceSnapshotId {
+            workspace_id: super::super::WorkspaceId::for_root(dir.path()),
+            lang: "go".into(),
+            generation,
+            revision: 1,
+        };
+        let publish = |snapshot: &WorkspaceSnapshotId, digest, files| {
+            super::super::workspace_inputs::projection_incarnation_tests::ensure_fixture_revision(
+                &store, snapshot,
+            );
+            let selected = snapshot.clone();
+            store.conn.execute(move |conn| {
+                if selected.revision == 1 {
+                    conn.execute(
+                        "INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from)
+                         VALUES(?1,'go',?2,'member.go',?3,?4,1)",
+                        params![selected.workspace_id.as_str(), selected.generation.get(), "a".repeat(40), "b".repeat(64)],
+                    ).unwrap();
+                }
+            });
+            let incarnation = store
+                .capture_workspace_projection_incarnation(snapshot)
+                .unwrap();
+            let GoContextPublicationOutcome::Published(identity) = store
+                .publish_normalized_go_context(
+                    snapshot.clone(),
+                    incarnation,
+                    [1; 32],
+                    [2; 32],
+                    Default::default(),
+                    digest,
+                    None,
+                    vec![PackageRows {
+                        import_path: "example.test/pkg".into(),
+                        name: "pkg".into(),
+                        for_test: String::new(),
+                        directory: dir.path().to_path_buf(),
+                        provider_kind: "workspace",
+                        provider_provenance: "go_tool",
+                        provider_module_path: None,
+                        provider_module_version: None,
+                        provider: [0; 32],
+                        gaps: Vec::new(),
+                        complete: true,
+                        files,
+                        imports: Default::default(),
+                        relative_refusals: Default::default(),
+                    }],
+                    digest,
+                    true,
+                    "[]".into(),
+                    &CancellationToken::new(),
+                )
+                .unwrap()
+            else {
+                panic!("Go context must publish");
+            };
+            identity
+        };
+        let old_context = publish(&old, [3; 32], vec![("member.go".into(), "go")]);
+        let current = WorkspaceSnapshotId {
+            revision: 2,
+            ..old.clone()
+        };
+        publish(&current, [4; 32], Vec::new());
+        assert_eq!(
+            store
+                .go_contexts_for_file(&old, &[2; 32], "member.go")
+                .unwrap(),
+            vec![(old_context, [1; 32])]
+        );
+
+        brokk_bifrost_core::cache_gc::force_gc(&db, &repo, dir.path()).unwrap();
+
+        for error in [
+            store
+                .go_contexts_for_file(&old, &[2; 32], "member.go")
+                .unwrap_err(),
+            store
+                .go_owner_context_for_file(&old, &[2; 32], "missing.go")
+                .unwrap_err(),
+            store.selected_go_context(&old, &[1; 32]).unwrap_err(),
+            store.go_selected_domain_keys(&old, &[2; 32]).unwrap_err(),
+            store
+                .go_domain_membership_rows(&old, &[2; 32], "", "")
+                .unwrap_err(),
+            store
+                .go_files_outside_selected_build(&old, &[2; 32])
+                .unwrap_err(),
+        ] {
+            assert!(error.is_revision_retired(), "{error:?}");
+        }
+        assert!(
+            store
+                .go_contexts_for_file(&current, &[2; 32], "member.go")
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#5766: Windows Go-tool paths lost ignored membership evidence"

@@ -2,7 +2,8 @@
 use super::{Language, Project, ProjectFile, ProjectSourceSnapshot};
 use brokk_bifrost_core::analyzer::project::AsProject;
 use brokk_bifrost_core::analyzer::project::{
-    ProjectCoverage, ProjectViewStamp, SharedWorkspaceFileListing, WorkspaceOverlayContent,
+    ObservedWorkspaceFileListing, ProjectCoverage, ProjectViewStamp, SharedWorkspaceFileListing,
+    WorkspaceOverlayContent,
 };
 use brokk_bifrost_core::analyzer::project_reads::{
     ProjectReadSlot, ReadCapability, listing_read, publish_file_set,
@@ -160,6 +161,15 @@ impl Project for ProjectReadFacade<'_> {
             None => self.delegate.all_files(),
         }
     }
+    fn authoritative_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
+        if self.listing.is_some() {
+            return self.all_files();
+        }
+        let _project_read = self
+            .project_read_slot()
+            .map(|slot| slot.inventory(self.as_project()));
+        self.delegate.authoritative_files()
+    }
     fn all_files_shared(&self) -> io::Result<Arc<BTreeSet<ProjectFile>>> {
         let _project_read = self
             .project_read_slot()
@@ -217,6 +227,36 @@ impl Project for ProjectReadFacade<'_> {
             None => self.delegate.all_files_with_omissions(),
         }
     }
+    fn all_files_with_ignore_observation(&self) -> io::Result<ObservedWorkspaceFileListing> {
+        if self.listing.is_some() {
+            return self.all_files_with_ignore_observation_for(&BTreeSet::new());
+        }
+        let _project_read = self
+            .project_read_slot()
+            .map(|slot| slot.inventory(self.as_project()));
+        self.delegate.all_files_with_ignore_observation()
+    }
+    fn all_files_with_ignore_observation_for(
+        &self,
+        additional_files: &BTreeSet<ProjectFile>,
+    ) -> io::Result<ObservedWorkspaceFileListing> {
+        if self.listing.is_none() {
+            let _project_read = self
+                .project_read_slot()
+                .map(|slot| slot.inventory(self.as_project()));
+            return self
+                .delegate
+                .all_files_with_ignore_observation_for(additional_files);
+        }
+        // Discovery stays on its pinned pair; only the live facade can ask
+        // the host to acquire a new atomic listing and ignore-input receipt.
+        Ok(ObservedWorkspaceFileListing::from_uncertified_listing(
+            self,
+            self.all_files_with_omissions()?,
+            additional_files,
+        ))
+    }
+
     fn workspace_file_listing_count(&self) -> usize {
         self.delegate.workspace_file_listing_count()
     }
@@ -272,6 +312,21 @@ impl Project for ProjectReadFacade<'_> {
             .map(|slot| slot.git_ignore(self.as_project(), path));
         self.delegate.is_gitignored(path)
     }
+    fn retained_ignore_input_paths(&self) -> Vec<PathBuf> {
+        self.delegate.retained_ignore_input_paths()
+    }
+
+    fn preflight_ignore_input_timestamps(
+        &self,
+        changed: &BTreeSet<ProjectFile>,
+        directory_scopes: &BTreeSet<ProjectFile>,
+    ) -> Result<
+        brokk_bifrost_core::analyzer::project::IgnoreInputPreflight,
+        brokk_bifrost_core::analyzer::project::InputReceiptUnavailable,
+    > {
+        self.delegate
+            .preflight_ignore_input_timestamps(changed, directory_scopes)
+    }
     fn retained_ignore_observation(
         &self,
     ) -> brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation {
@@ -286,6 +341,12 @@ impl Project for ProjectReadFacade<'_> {
     > {
         self.delegate.ignore_observation_for_files(files)
     }
+    fn bind_listing(
+        &self,
+        listing: &brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing,
+    ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ObservedWorkspaceFileListing> {
+        self.delegate.bind_listing(listing)
+    }
 
     fn is_bifrostignored(
         &self,
@@ -295,6 +356,12 @@ impl Project for ProjectReadFacade<'_> {
             .project_read_slot()
             .map(|slot| slot.ignore_rules(self.as_project()));
         self.delegate.is_bifrostignored(path)
+    }
+    fn probe_exact_path_absence(
+        &self,
+        rel_path: &Path,
+    ) -> brokk_bifrost_core::analyzer::project::ProjectPathAbsence {
+        self.delegate.probe_exact_path_absence(rel_path)
     }
     fn overlay_content(&self) -> Option<Arc<WorkspaceOverlayContent>> {
         let _read = self.project_reads.overlays(self.as_project());

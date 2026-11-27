@@ -1,7 +1,7 @@
 //! Canonical declaration properties captured by the C/C++ primary producer.
 
 pub use super::cpp_range_facts::{
-    CppArrayStorage, CppLoopDirection, CppRangeFact, CppRangeFactOutcome,
+    CppArrayStorage, CppLoopDirection, CppRangeFact, CppRangeFactOutcome, CppRangeRule,
 };
 pub use super::statement_facts::*;
 
@@ -14,7 +14,24 @@ pub use super::cpp_initializer_facts::{
     CppInitializerAccessKind, CppInitializerCandidate, CppInitializerCandidates,
     CppInitializerSyntaxVerdict,
 };
-pub use super::cpp_provenance::{CppProvenanceFact, CppProvenanceRule, CppProvenanceStorage};
+pub use super::cpp_provenance::{
+    CppProvenanceFact, CppProvenanceOutcome, CppProvenanceRule, CppProvenanceStorage,
+};
+use super::structural::native_obligation::NativeResultObligation;
+
+/// The native C/C++ obligation proof for one resolved callable and result
+/// port. `Open` is retained by the query surface so missing declaration or
+/// return-type evidence cannot become a clean absence claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CppNativeObligationProof {
+    Obligation(NativeResultObligation),
+    /// A nodiscard base declaration supplies the virtual-family contract. The
+    /// RQL dispatcher may still leave a virtual site open because it cannot
+    /// name every override; the base contract is enough for that family.
+    BaseContract(NativeResultObligation),
+    NoObligation,
+    Open(&'static str),
+}
 
 pub const CPP_SOURCE_FACTS_VERSION: i64 = 2;
 

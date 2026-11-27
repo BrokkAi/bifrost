@@ -400,7 +400,7 @@ mod jvm_extraction_tests {
             };
             assert!(
                 matches!(read_callable().unwrap(),
-            crate::analyzer::store::relational_query::RelationalStoreOutcome::Complete(values)
+            crate::analyzer::store::relational_query::RelationalStoreOutcome::Complete { values, .. }
             if matches!(values.as_slice(), [brokk_bifrost_core::analyzer::RelationalDefinitionValue::CallableFacts(facts)]
                 if !facts.is_empty())),
                 "canonical callable is initially present and available"

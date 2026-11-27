@@ -995,3 +995,257 @@ fn java_native_incoming_golden() {
     let expected = std::fs::read_to_string(&expected_path).expect("read incoming golden");
     assert_eq!(expected, rendered);
 }
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#12820: JavaNativeSelectedInverseProvider::build_selected_inverse_index returned Unavailable outside an active query scope"
+)]
+fn standalone_selected_inverse_provider_matches_in_query_index() {
+    use brokk_bifrost_analysis::analyzer::structural::reference_edges::{
+        SelectedInverseIndexOutcome, SelectedInverseReferenceProvider,
+    };
+
+    let (fixture, analyzer) = fixture_with_java_sources(&[
+        (
+            "src/main/java/sample/Base.java",
+            "package sample; public class Base { public void target() {} }",
+        ),
+        (
+            "src/main/java/sample/Caller.java",
+            "package sample; public class Caller { void call(Base b) { b.target(); } }",
+        ),
+    ]);
+    let target_unit = target(
+        &analyzer,
+        &fixture,
+        "src/main/java/sample/Base.java",
+        "target",
+        brokk_bifrost_core::analyzer::model::CodeUnitType::Function,
+    );
+
+    let unwrap_ready = |outcome: SelectedInverseIndexOutcome, label: &str| match outcome {
+        SelectedInverseIndexOutcome::Ready(index) => index,
+        SelectedInverseIndexOutcome::Unavailable(reason) => {
+            panic!("{label} build_selected_inverse_index returned Unavailable: {reason}")
+        }
+        SelectedInverseIndexOutcome::Stale(reason) => {
+            panic!("{label} build_selected_inverse_index returned Stale: {reason}")
+        }
+        SelectedInverseIndexOutcome::Cancelled => {
+            panic!("{label} build_selected_inverse_index returned Cancelled")
+        }
+        SelectedInverseIndexOutcome::StoreError(reason) => {
+            panic!("{label} build_selected_inverse_index returned StoreError: {reason}")
+        }
+    };
+
+    // Standalone call with no active AnalyzerQueryScope.
+    assert!(
+        analyzer.request_workspace_snapshots_for_reads().is_none(),
+        "precondition: no active query scope before standalone call"
+    );
+    let standalone_index = unwrap_ready(
+        super::JavaNativeSelectedInverseProvider.build_selected_inverse_index(&analyzer, None),
+        "standalone",
+    );
+    let standalone_edges = standalone_index.inverse_for(&target_unit);
+
+    // In-query call with an active AnalyzerQueryScope.
+    let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(&analyzer);
+    let in_query_index = unwrap_ready(
+        super::JavaNativeSelectedInverseProvider.build_selected_inverse_index(&analyzer, None),
+        "in-query",
+    );
+    let in_query_edges = in_query_index.inverse_for(&target_unit);
+
+    assert_eq!(standalone_index.generation(), in_query_index.generation());
+    assert_eq!(standalone_edges.completeness, in_query_edges.completeness);
+    assert_eq!(standalone_edges.edges, in_query_edges.edges);
+    assert!(
+        !standalone_edges.edges.is_empty(),
+        "expected Caller.call -> Base.target inverse edge"
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#12820: the Java inverse provider probed its selection before binding, panicking inside another analyzer's query"
+)]
+fn selected_inverse_provider_binds_inside_another_analyzers_query() {
+    use brokk_bifrost_analysis::analyzer::structural::reference_edges::{
+        SelectedInverseIndexOutcome, SelectedInverseReferenceProvider,
+    };
+
+    let (fixture, analyzer) = fixture_with_java_sources(&[
+        (
+            "src/main/java/sample/Base.java",
+            "package sample; public class Base { public void target() {} }",
+        ),
+        (
+            "src/main/java/sample/Caller.java",
+            "package sample; public class Caller { void call(Base b) { b.target(); } }",
+        ),
+    ]);
+    let (_other_fixture, other) = fixture_with_java_sources(&[(
+        "src/main/java/other/Other.java",
+        "package other; public class Other { public void unrelated() {} }",
+    )]);
+    let target_unit = target(
+        &analyzer,
+        &fixture,
+        "src/main/java/sample/Base.java",
+        "target",
+        brokk_bifrost_core::analyzer::model::CodeUnitType::Function,
+    );
+
+    let unwrap_ready = |outcome: SelectedInverseIndexOutcome, label: &str| match outcome {
+        SelectedInverseIndexOutcome::Ready(index) => index,
+        SelectedInverseIndexOutcome::Unavailable(reason) => {
+            panic!("{label} build_selected_inverse_index returned Unavailable: {reason}")
+        }
+        SelectedInverseIndexOutcome::Stale(reason) => {
+            panic!("{label} build_selected_inverse_index returned Stale: {reason}")
+        }
+        SelectedInverseIndexOutcome::Cancelled => {
+            panic!("{label} build_selected_inverse_index returned Cancelled")
+        }
+        SelectedInverseIndexOutcome::StoreError(reason) => {
+            panic!("{label} build_selected_inverse_index returned StoreError: {reason}")
+        }
+    };
+
+    // Standalone baseline with no active AnalyzerQueryScope.
+    assert!(
+        analyzer.request_workspace_snapshots_for_reads().is_none(),
+        "precondition: no active query scope before standalone call"
+    );
+    let baseline_index = unwrap_ready(
+        super::JavaNativeSelectedInverseProvider.build_selected_inverse_index(&analyzer, None),
+        "standalone",
+    );
+    let baseline_edges = baseline_index.inverse_for(&target_unit);
+
+    // Call the provider for the Java analyzer inside another analyzer's
+    // query. The enclosing request has no binding for the Java analyzer,
+    // so the entry must open its own scope and bind the selection instead
+    // of probing before binding.
+    let _other_scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(&other);
+    let mixed_index = unwrap_ready(
+        super::JavaNativeSelectedInverseProvider.build_selected_inverse_index(&analyzer, None),
+        "other-analyzer-query",
+    );
+    let mixed_edges = mixed_index.inverse_for(&target_unit);
+
+    assert_eq!(baseline_index.generation(), mixed_index.generation());
+    assert_eq!(baseline_edges.completeness, mixed_edges.completeness);
+    assert_eq!(baseline_edges.edges, mixed_edges.edges);
+    assert!(
+        !baseline_edges.edges.is_empty(),
+        "expected Caller.call -> Base.target inverse edge"
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#12820: JavaNativeSelectedInverseProvider admitted from one Java selection then reselected a newer Java head on inverse_for"
+)]
+fn selected_inverse_provider_keeps_admitted_selection_across_new_java_head() {
+    use brokk_bifrost_analysis::analyzer::structural::reference_edges::{
+        EdgeCompleteness, SelectedInverseIndexOutcome, SelectedInverseReferenceProvider,
+    };
+
+    let (fixture, analyzer) = fixture_with_java_sources(&[
+        (
+            "src/main/java/sample/Base.java",
+            "package sample; public class Base { public void target() {} }",
+        ),
+        (
+            "src/main/java/sample/Caller.java",
+            "package sample; public class Caller { void call(Base b) { b.target(); } }",
+        ),
+    ]);
+    let target_unit = target(
+        &analyzer,
+        &fixture,
+        "src/main/java/sample/Base.java",
+        "target",
+        brokk_bifrost_core::analyzer::model::CodeUnitType::Function,
+    );
+
+    let baseline = inverse(&analyzer, &target_unit);
+    assert_eq!(baseline.completeness, EdgeCompleteness::Complete);
+    assert!(
+        !baseline.edges.is_empty(),
+        "precondition: admitted head has Caller.call -> Base.target"
+    );
+
+    let admitted_snapshots = analyzer
+        .inner
+        .selected_workspace_snapshots_for_current_languages(&["java".to_owned()])
+        .expect("admitted Java snapshot");
+
+    let index = match super::JavaNativeSelectedInverseProvider
+        .build_selected_inverse_index(&analyzer, None)
+    {
+        SelectedInverseIndexOutcome::Ready(index) => index,
+        SelectedInverseIndexOutcome::Unavailable(reason) => {
+            panic!("expected Ready index at admission, got Unavailable: {reason}")
+        }
+        SelectedInverseIndexOutcome::Stale(reason) => {
+            panic!("expected Ready index at admission, got Stale: {reason}")
+        }
+        SelectedInverseIndexOutcome::Cancelled => {
+            panic!("expected Ready index at admission, got Cancelled")
+        }
+        SelectedInverseIndexOutcome::StoreError(reason) => {
+            panic!("expected Ready index at admission, got StoreError: {reason}")
+        }
+    };
+
+    // Publish a new Java head in the same store between admission and inverse_for,
+    // without advancing the original analyzer's generation.
+    let caller_path = fixture.file("src/main/java/sample/Caller.java");
+    std::fs::write(
+        caller_path.abs_path(),
+        "package sample; public class Caller { void call(Base b) {} }",
+    )
+    .expect("rewrite Caller.java");
+    let updated = analyzer.update(&BTreeSet::from([caller_path.clone()]));
+    assert!(
+        updated
+            .inner
+            .write_live_file_to_store_for_test(&caller_path)
+            .is_some(),
+        "persist updated Caller.java to publish new Java head"
+    );
+    let current_snapshots = analyzer
+        .inner
+        .selected_workspace_snapshots_for_current_languages(&["java".to_owned()])
+        .expect("updated Java snapshot");
+    assert_ne!(
+        current_snapshots.get("java"),
+        admitted_snapshots.get("java"),
+        "precondition: store current Java head must advance between admission and lookup"
+    );
+    assert_eq!(
+        analyzer.inner.project().analysis_generation(),
+        index.generation(),
+        "precondition: generation unchanged so inverse_for reaches the adapter query"
+    );
+
+    let result = index.inverse_for(&target_unit);
+    match result.completeness {
+        EdgeCompleteness::Complete => {
+            assert_eq!(
+                result.edges, baseline.edges,
+                "Complete answer after a new Java head must match the admitted selection, not the newer head"
+            );
+        }
+        EdgeCompleteness::Incomplete { reasons } => {
+            assert!(
+                !reasons.is_empty(),
+                "fail-closed Incomplete answer must record an incomplete reason"
+            );
+        }
+    }
+}

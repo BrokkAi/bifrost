@@ -488,7 +488,7 @@ fn bench() {}
             Some(expected)
         );
         assert!(
-            reopened.conn.execute(|conn| {
+            reopened.conn.execute_fixture(|conn| {
                 conn.execute(
                     "UPDATE source_occurrence_arenas
                     SET spans = jsonb_set(spans, '$[0][0]',

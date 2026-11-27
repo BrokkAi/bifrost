@@ -1074,6 +1074,65 @@ pub struct ArgumentTypeConversion {
     pub hierarchy: Option<crate::analyzer::semantic_model::JavaHierarchyAnswer>,
 }
 
+/// Resolver-backed conversion for one exact local binding write.
+/// This is assignment typing, not proof of allocation, non-nullness or dispatch.
+#[derive(Debug, Clone)]
+pub struct JavaLocalAssignmentEvidence {
+    pub assignment: brokk_bifrost_core::analyzer::model::Range,
+    pub target_binding: brokk_bifrost_core::analyzer::model::Range,
+    pub source_range: brokk_bifrost_core::analyzer::model::Range,
+    pub source_digest: crate::analyzer::semantic::StableDigest,
+    pub conversion: ArgumentTypeConversion,
+}
+
+impl JavaLocalAssignmentEvidence {
+    pub fn preserves_reference_identity(&self) -> bool {
+        matches!(
+            self.conversion.kind,
+            ConversionKind::JavaIdentity | ConversionKind::JavaReferenceWidening
+        ) && matches!(
+            self.conversion.source,
+            ResolvedConversionType::Declaration(_) | ResolvedConversionType::External { .. }
+        ) && matches!(
+            self.conversion.target,
+            ResolvedConversionType::Declaration(_) | ResolvedConversionType::External { .. }
+        )
+    }
+
+    pub fn source_reference_type_id(&self) -> Option<String> {
+        assignment_reference_type_id(&self.conversion.source)
+    }
+
+    pub fn target_reference_type_id(&self) -> Option<String> {
+        assignment_reference_type_id(&self.conversion.target)
+    }
+}
+
+fn assignment_reference_type_id(resolved: &ResolvedConversionType) -> Option<String> {
+    match resolved {
+        ResolvedConversionType::Declaration(declaration) => {
+            Some(declaration.declaration_id().as_str().to_owned())
+        }
+        ResolvedConversionType::External { identity } => Some(identity.digest().to_string()),
+        _ => None,
+    }
+}
+
+/// One query-owned parser snapshot used to prove local assignment conversions.
+/// The caller binds this source to its immutable semantic artifact and charges
+/// source retention and conversion work before requesting proofs.
+pub trait LocalAssignmentConversionProver {
+    fn prove(
+        &self,
+        assignment: brokk_bifrost_core::analyzer::model::Range,
+        target_binding: brokk_bifrost_core::analyzer::model::Range,
+    ) -> Result<JavaLocalAssignmentEvidence, ConversionUnknown>;
+}
+
+/// A prepared prover, or why the language could not prepare one.
+pub type LocalAssignmentProverResult<'a> =
+    Result<Box<dyn LocalAssignmentConversionProver + 'a>, ConversionUnknown>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConversionProof {
     ResolverProven,
@@ -1871,10 +1930,10 @@ struct RustBinaryOperationKey {
     file: ProjectFile,
     selection: (u64, u64, [u8; 32]),
     models: StableDigest,
-    output: crate::analyzer::resolution::SemanticId,
+    output: brokk_bifrost_store_api::resolution::SemanticId,
     operator: brokk_bifrost_core::analyzer::resolution_facts::ResolutionBinaryOperator,
-    left: crate::analyzer::resolution::ResolutionSlotValue,
-    right: crate::analyzer::resolution::ResolutionSlotValue,
+    left: brokk_bifrost_store_api::resolution::ResolutionSlotValue,
+    right: brokk_bifrost_store_api::resolution::ResolutionSlotValue,
 }
 
 impl brokk_bifrost_core::retention_budget::RetainedBytes for RustOperatorHeadersKey {
@@ -2067,7 +2126,7 @@ pub struct CallConversionCache {
         Result<RustConversionType, ConversionUnknown>,
     >,
     declarations: super::common::QueryReadMemo<
-        (ProjectFile, usize, usize),
+        (ProjectFile, usize, usize, StableDigest),
         Result<ConversionDeclaration, ConversionUnknown>,
     >,
     scope_support: super::common::QueryReadMemo<
@@ -2289,10 +2348,10 @@ impl CallConversionCache {
         analyzer: &dyn IAnalyzer,
         file: &ProjectFile,
         selection: (u64, u64, [u8; 32]),
-        output: crate::analyzer::resolution::SemanticId,
+        output: brokk_bifrost_store_api::resolution::SemanticId,
         operator: brokk_bifrost_core::analyzer::resolution_facts::ResolutionBinaryOperator,
-        left: crate::analyzer::resolution::ResolutionSlotValue,
-        right: crate::analyzer::resolution::ResolutionSlotValue,
+        left: brokk_bifrost_store_api::resolution::ResolutionSlotValue,
+        right: brokk_bifrost_store_api::resolution::ResolutionSlotValue,
         prove: impl FnOnce() -> Result<RustConversionType, ConversionUnknown>,
     ) -> Result<RustConversionType, ConversionUnknown> {
         let key = RustBinaryOperationKey {
@@ -2355,7 +2414,15 @@ impl CallConversionCache {
         range: std::ops::Range<usize>,
         resolve: impl FnOnce() -> Result<ConversionDeclaration, ConversionUnknown>,
     ) -> Result<ConversionDeclaration, ConversionUnknown> {
-        let key = (file.clone(), range.start, range.end);
+        // A declaration can resolve through an active model pack, so the model
+        // set is part of its identity (#13601): a pack-only change must not
+        // replay a declaration, or its model read, from the previous set.
+        let key = (
+            file.clone(),
+            range.start,
+            range.end,
+            rust_conversion_model_set(analyzer),
+        );
         let value = super::common::query_memo_value(&self.declarations, analyzer, &key, resolve);
         (*value).clone()
     }
@@ -3488,6 +3555,7 @@ mod tests {
                 })
                 .is_err()
         );
+        let expected_models = ReadKey::Models(rust_conversion_model_set(&analyzer));
         let (_, reads) = capture_query_reads(&analyzer, || {
             assert!(
                 cache
@@ -3497,7 +3565,7 @@ mod tests {
                     .is_err()
             );
         });
-        assert_eq!(reads.keys(), vec![key]);
+        assert_eq!(reads.keys(), vec![expected_models, key]);
     }
 
     fn report() -> CallBindingReport {

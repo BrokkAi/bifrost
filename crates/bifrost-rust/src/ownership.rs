@@ -16,15 +16,18 @@ use crate::graph_support::{
     rust_path_segments_bounded,
 };
 use crate::imports::RustImportBindingName;
+use crate::lexical_scope::RustSyntaxRange;
 use crate::lexical_scope::{
-    RustTypeAuthority, RustTypeAuthorityUnknown, RustTypeHead, RustTypeHeadMemo,
-    rust_type_head_at_bounded, rust_type_prelude_authority_at_bounded,
+    RustGlobAbsenceOracle, RustTypeAuthority, RustTypeAuthorityUnknown, RustTypeHead,
+    RustTypeHeadMemo, RustTypeHeadSelection, rust_type_head_selection_at_bounded,
+    rust_type_prelude_authority_at_bounded,
 };
 use crate::prelude::rust_std_type_fact;
 use crate::syntax::{attribute_payload, unwrap_attributes};
 use brokk_bifrost_core::analyzer::tree_walk::{
     has_child_of_kind as has_anonymous_child, named_children_vec as named_children,
 };
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 #[cfg(test)]
@@ -87,6 +90,15 @@ pub enum RustOwnershipIncomplete {
     CyclicNominal,
     MissingType,
     UnsupportedType,
+}
+
+/// Source binding evidence for a written primitive type at its own scope.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RustPrimitiveTypeBinding {
+    Unbound,
+    Bound,
+    Unknown(RustTypeAuthorityUnknown),
+    NotPrimitive,
 }
 
 /// The exact non-call reference coercions this producer can prove.
@@ -153,15 +165,15 @@ impl TraitEvidence {
 }
 
 #[derive(Clone, Debug)]
-struct NominalDeclaration<'tree> {
+struct NominalDeclaration {
     identity: RustNominalIdentity,
-    payload_types: Vec<Node<'tree>>,
-    struct_drop_fields: Option<Vec<(Option<Node<'tree>>, Node<'tree>)>>,
+    payload_types: Vec<RustSyntaxRange>,
+    struct_drop_fields: Option<Vec<(Option<RustSyntaxRange>, RustSyntaxRange)>>,
     generic: bool,
     generic_drop_obligation: bool,
     malformed_payload: bool,
     evidence: TraitEvidence,
-    drop_impl_method: Option<Node<'tree>>,
+    drop_impl_method: Option<RustSyntaxRange>,
     drop_impl_ambiguous: bool,
 }
 
@@ -224,25 +236,36 @@ enum StandardPathProof {
     Prelude(Vec<String>),
 }
 
+/// Root names whose standard terminal was certified by the selected owner.
+/// The enum is an assumption input, not proof by itself.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum RustStandardRoot {
+    Std,
+    Core,
+}
+
+impl RustStandardRoot {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Std => "std",
+            Self::Core => "core",
+        }
+    }
+}
+
 /// The bounded ownership/type/trait producer for one Rust syntax tree.
 #[derive(Debug)]
 pub struct RustOwnershipIndex<'tree, 'source> {
     plain_scope: Option<&'source crate::lexical_scope::RustPlainScope<'tree>>,
     source: &'source str,
     root: Node<'tree>,
-    declarations: Vec<NominalDeclaration<'tree>>,
-    by_path: HashMap<Vec<String>, Vec<usize>>,
-    imports: Vec<ImportBinding>,
-    shadowed_names: HashSet<ShadowedBinding>,
-    states: HashMap<usize, NominalState>,
-    /// Per-proof cap supplied by the semantic lowerer's existing work budget.
-    standard_path_work_limit: usize,
+    facts: Cow<'source, RustOwnershipFacts>,
     /// Standard-path proofs by path node id. The lowerer asks about one
     /// callee path for dozens of standard items, and each proof walks the
     /// lexical scope chain, so the walk runs once per path (#7585).
     standard_path_proofs: RefCell<HashMap<usize, StandardPathProof>>,
-    module_context_by_node: HashMap<usize, Option<usize>>,
-    lexical_modules: Vec<LexicalModuleContext>,
+    /// Query-owned assumptions; native lowering starts with no certified roots.
+    certified_standard_roots: RefCell<HashSet<RustStandardRoot>>,
     type_heads: RustTypeHeadMemo,
     prelude_type_heads: RustTypeHeadMemo,
     #[cfg(test)]
@@ -251,7 +274,150 @@ pub struct RustOwnershipIndex<'tree, 'source> {
     standard_path_proof_walks: AtomicUsize,
 }
 
+/// Source-only ownership tables, retained by a request's existing file owner.
+/// Node-id keys are valid only against that owner's unchanged parser trees.
+#[derive(Clone, Debug)]
+pub struct RustOwnershipFacts {
+    declarations: Vec<NominalDeclaration>,
+    by_path: HashMap<Vec<String>, Vec<usize>>,
+    imports: Vec<ImportBinding>,
+    shadowed_names: HashSet<ShadowedBinding>,
+    states: HashMap<usize, NominalState>,
+    /// Per-proof cap supplied by the original semantic preparation.
+    /// Per-proof cap supplied by the semantic lowerer's existing work budget.
+    standard_path_work_limit: usize,
+    module_context_by_node: HashMap<usize, Option<usize>>,
+    lexical_modules: Vec<LexicalModuleContext>,
+}
+
+impl RustOwnershipFacts {
+    pub fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        use brokk_bifrost_core::hash::allocated_table_slot_bytes;
+        let vec_str_bytes = |items: &Vec<String>| {
+            allocation_size(
+                items
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<String>()),
+            )
+            .saturating_add(
+                items
+                    .iter()
+                    .map(|item| allocation_size(item.capacity()))
+                    .sum(),
+            )
+        };
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_add(allocation_size(
+                self.declarations
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<NominalDeclaration>()),
+            ))
+            .saturating_add(allocated_table_slot_bytes::<(Vec<String>, Vec<usize>)>(
+                self.by_path.capacity(),
+            ))
+            .saturating_add(allocation_size(
+                self.imports
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<ImportBinding>()),
+            ))
+            .saturating_add(allocated_table_slot_bytes::<ShadowedBinding>(
+                self.shadowed_names.capacity(),
+            ))
+            .saturating_add(allocated_table_slot_bytes::<(usize, NominalState)>(
+                self.states.capacity(),
+            ))
+            .saturating_add(allocated_table_slot_bytes::<(usize, Option<usize>)>(
+                self.module_context_by_node.capacity(),
+            ))
+            .saturating_add(allocation_size(
+                self.lexical_modules
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<LexicalModuleContext>()),
+            ));
+        for declaration in &self.declarations {
+            bytes = bytes
+                .saturating_add(vec_str_bytes(&declaration.identity.module_path))
+                .saturating_add(allocation_size(declaration.identity.name.capacity()))
+                .saturating_add(allocation_size(
+                    declaration
+                        .payload_types
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<RustSyntaxRange>()),
+                ));
+            if let Some(fields) = &declaration.struct_drop_fields {
+                bytes = bytes.saturating_add(allocation_size(fields.capacity().saturating_mul(
+                    std::mem::size_of::<(Option<RustSyntaxRange>, RustSyntaxRange)>(),
+                )));
+            }
+        }
+        for (path, indices) in &self.by_path {
+            bytes = bytes
+                .saturating_add(vec_str_bytes(path))
+                .saturating_add(allocation_size(
+                    indices
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<usize>()),
+                ));
+        }
+        for import in &self.imports {
+            bytes = bytes
+                .saturating_add(vec_str_bytes(&import.module_path))
+                .saturating_add(allocation_size(import.local_name.capacity()))
+                .saturating_add(vec_str_bytes(&import.target_path));
+        }
+        for shadowed in &self.shadowed_names {
+            bytes = bytes
+                .saturating_add(vec_str_bytes(&shadowed.module_path))
+                .saturating_add(allocation_size(shadowed.name.capacity()));
+        }
+        for module in &self.lexical_modules {
+            bytes = bytes.saturating_add(allocation_size(module.name.capacity()));
+        }
+        bytes
+    }
+}
+
+impl std::ops::Deref for RustOwnershipIndex<'_, '_> {
+    type Target = RustOwnershipFacts;
+    fn deref(&self) -> &Self::Target {
+        &self.facts
+    }
+}
+impl std::ops::DerefMut for RustOwnershipIndex<'_, '_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.facts.to_mut()
+    }
+}
+
 impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
+    /// Consume a completed source-only build; proof memos are never retained.
+    pub fn into_facts(self) -> RustOwnershipFacts {
+        self.facts.into_owned()
+    }
+
+    /// Borrow completed tables with fresh per-target proof state. The caller
+    /// holds the same primary and embedded trees that supplied every node id.
+    pub fn from_facts(
+        scope: &'source crate::lexical_scope::RustPlainScope<'tree>,
+        facts: &'source RustOwnershipFacts,
+    ) -> Self {
+        Self {
+            plain_scope: Some(scope),
+            source: scope.source(),
+            root: scope.root(),
+            facts: Cow::Borrowed(facts),
+            type_heads: RustTypeHeadMemo::default(),
+            prelude_type_heads: RustTypeHeadMemo::default(),
+            standard_path_proofs: RefCell::new(HashMap::new()),
+            certified_standard_roots: RefCell::new(HashSet::new()),
+            #[cfg(test)]
+            lexical_module_context_steps: AtomicUsize::new(0),
+            #[cfg(test)]
+            standard_path_proof_walks: AtomicUsize::new(0),
+        }
+    }
+
     /// Select a type head through the paired plain index when the site is in
     /// its tree; fragment sites keep the walk.
     fn type_head_at<F, E>(
@@ -264,12 +430,35 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
     where
         F: FnMut(usize) -> Result<(), E>,
     {
+        self.type_head_selection_at(site, name, memo, charge, None)
+            .map(|selection| selection.head)
+    }
+
+    fn type_head_selection_at<F, E>(
+        &self,
+        site: Node<'tree>,
+        name: &str,
+        memo: &RustTypeHeadMemo,
+        charge: &mut F,
+        glob_absence: Option<RustGlobAbsenceOracle<'_>>,
+    ) -> Result<RustTypeHeadSelection<'tree>, E>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
         if let Some(scope) = self.plain_scope
             && scope.contains(site)
         {
-            return scope.type_head_with_memo(site, name, memo, charge);
+            return scope.type_head_selection_with_memo(site, name, memo, charge, glob_absence);
         }
-        rust_type_head_at_bounded(self.root, self.source, site, name, memo, charge)
+        rust_type_head_selection_at_bounded(
+            self.root,
+            self.source,
+            site,
+            name,
+            memo,
+            charge,
+            glob_absence,
+        )
     }
 
     /// Scan declarations, exact local trait evidence, and lexical imports,
@@ -454,17 +643,20 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
             plain_scope,
             source,
             root,
-            declarations,
-            by_path,
-            imports,
-            shadowed_names,
-            states: HashMap::new(),
-            module_context_by_node,
-            lexical_modules,
-            standard_path_work_limit,
+            facts: Cow::Owned(RustOwnershipFacts {
+                declarations,
+                by_path,
+                imports,
+                shadowed_names,
+                states: HashMap::new(),
+                standard_path_work_limit,
+                module_context_by_node,
+                lexical_modules,
+            }),
             type_heads: RustTypeHeadMemo::default(),
             prelude_type_heads: RustTypeHeadMemo::default(),
             standard_path_proofs: RefCell::new(HashMap::new()),
+            certified_standard_roots: RefCell::new(HashSet::new()),
             #[cfg(test)]
             lexical_module_context_steps: AtomicUsize::new(0),
             #[cfg(test)]
@@ -556,6 +748,63 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
             };
         }
         state.into_public()
+    }
+
+    /// Prove that a written primitive type names the builtin at its own site.
+    /// Use this index's guarded lexical assumptions; Copy alone does not prove
+    /// a primitive identity, because a same-spelled alias or nominal may be Copy.
+    pub fn primitive_type_is_unbound_bounded<F, E>(
+        &self,
+        node: Node<'tree>,
+        charge: F,
+    ) -> Result<bool, E>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
+        self.primitive_type_binding_bounded(node, charge)
+            .map(|binding| binding == RustPrimitiveTypeBinding::Unbound)
+    }
+
+    /// Return the existing head proof's typed outcome instead of losing its gap.
+    pub fn primitive_type_binding_bounded<F, E>(
+        &self,
+        node: Node<'tree>,
+        charge: F,
+    ) -> Result<RustPrimitiveTypeBinding, E>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
+        self.primitive_type_binding_with_glob_absence_bounded(node, charge, None)
+    }
+
+    /// Ask the same source owner about each glob only when this head needs it.
+    pub fn primitive_type_binding_with_glob_absence_bounded<F, E>(
+        &self,
+        node: Node<'tree>,
+        mut charge: F,
+        glob_absence: Option<RustGlobAbsenceOracle<'_>>,
+    ) -> Result<RustPrimitiveTypeBinding, E>
+    where
+        F: FnMut(usize) -> Result<(), E>,
+    {
+        charge(1)?;
+        if node.kind() != "primitive_type" {
+            return Ok(RustPrimitiveTypeBinding::NotPrimitive);
+        }
+        let name = rust_node_text(node, self.source);
+        charge(name.len())?;
+        let selection =
+            self.type_head_selection_at(node, name, &self.type_heads, &mut charge, glob_absence)?;
+        let binding = match selection.head {
+            RustTypeHead::Unbound => RustPrimitiveTypeBinding::Unbound,
+            RustTypeHead::Item(_) | RustTypeHead::Import { .. } => RustPrimitiveTypeBinding::Bound,
+            RustTypeHead::Unknown => match selection.authority {
+                RustTypeAuthority::Unknown(reason) => RustPrimitiveTypeBinding::Unknown(reason),
+                _ => unreachable!("an unknown type head carries its authority refusal"),
+            },
+        };
+        charge(0)?;
+        Ok(binding)
     }
 
     /// Prove the ordered, owned tuple layout of this exact source type.
@@ -950,7 +1199,7 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
             0 => Ok(None),
             1 if !declaration.drop_impl_ambiguous => declaration
                 .drop_impl_method
-                .map(Some)
+                .map(|anchor| Some(anchor.resolve(self.root)))
                 .ok_or(RustOwnershipIncomplete::UnsupportedType),
             _ => Err(RustOwnershipIncomplete::AmbiguousIdentity),
         }
@@ -971,7 +1220,18 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
         }
         declaration
             .struct_drop_fields
-            .clone()
+            .as_ref()
+            .map(|fields| {
+                fields
+                    .iter()
+                    .map(|(name, ty)| {
+                        (
+                            name.map(|anchor| anchor.resolve(self.root)),
+                            ty.resolve(self.root),
+                        )
+                    })
+                    .collect()
+            })
             .ok_or(RustOwnershipIncomplete::UnsupportedType)
     }
 
@@ -982,6 +1242,9 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
     /// `expected` is the canonical path, such as `core::ptr::read`. The
     /// standard prelude is consulted only for language-defined names and only
     /// when no local or imported binding shadows that name.
+    /// This source-only premise does not distinguish a renamed Cargo dependency
+    /// from the standard root. #14436 tracks convergence on the selected strict
+    /// predicate below and deletion of this transitional lax answer.
     pub fn resolves_standard_path(&self, path_node: Node<'tree>, expected: &[&str]) -> bool {
         let mut proofs = self.standard_path_proofs.borrow_mut();
         let proof = proofs.entry(path_node.id()).or_insert_with(|| {
@@ -1002,27 +1265,52 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
         }
     }
 
+    /// Require the existing source path proof and the selected owner's standard
+    /// terminal for its root. #14436 owns migration of the remaining consumers
+    /// to this predicate and removal of the source-only standard-path answer.
+    pub fn resolves_certified_standard_path(
+        &self,
+        path_node: Node<'tree>,
+        expected: &[&str],
+    ) -> bool {
+        self.certified_standard_roots
+            .borrow()
+            .iter()
+            .any(|root| expected.first().copied() == Some(root.name()))
+            && self.resolves_standard_path(path_node, expected)
+    }
+
     /// Lower one guarded alternate with isolated lexical and path proof memos.
-    /// These syntax assumptions are not executable facts until every guard is
-    /// admitted by the query-time standard macro identity owner.
+    /// Macro and glob/name assumptions are not executable facts until their
+    /// query-time identity and selected export-absence proofs are admitted.
     pub fn with_lexical_no_items_guards<T>(
         &self,
         guards: &[Node<'tree>],
+        certified_standard_roots: &[RustStandardRoot],
         lower: impl FnOnce() -> T,
     ) -> T {
         struct Restore<'a> {
             paths: &'a RefCell<HashMap<usize, StandardPathProof>>,
             old_paths: Option<HashMap<usize, StandardPathProof>>,
+            roots: &'a RefCell<HashSet<RustStandardRoot>>,
+            old_roots: Option<HashSet<RustStandardRoot>>,
         }
         impl Drop for Restore<'_> {
             fn drop(&mut self) {
                 self.paths
                     .replace(self.old_paths.take().expect("saved path proofs"));
+                self.roots
+                    .replace(self.old_roots.take().expect("saved standard roots"));
             }
         }
         let _restore = Restore {
             paths: &self.standard_path_proofs,
             old_paths: Some(self.standard_path_proofs.take()),
+            roots: &self.certified_standard_roots,
+            old_roots: Some(
+                self.certified_standard_roots
+                    .replace(certified_standard_roots.iter().copied().collect()),
+            ),
         };
         self.type_heads
             .with_no_items_macros(guards.iter().map(Node::id).collect(), lower)
@@ -1614,7 +1902,7 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
         let mut saw_pending = false;
         let mut saw_move = false;
         for payload in &declaration.payload_types {
-            match self.classify_type_state(*payload) {
+            match self.classify_type_state(payload.resolve(self.root)) {
                 EvalState::Copy => {}
                 EvalState::Move => saw_move = true,
                 EvalState::Pending => saw_pending = true,
@@ -1725,7 +2013,7 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
                 declaration.evidence.drop_count += 1;
                 match (declaration.drop_impl_method, drop_method) {
                     (None, Some(method)) if !declaration.drop_impl_ambiguous => {
-                        declaration.drop_impl_method = Some(method);
+                        declaration.drop_impl_method = Some(RustSyntaxRange::of(method));
                     }
                     _ => declaration.drop_impl_ambiguous = true,
                 }
@@ -1831,7 +2119,7 @@ fn nominal_declaration<'tree>(
     source: &str,
     module_path: &[String],
     shadowed: &mut HashSet<ShadowedBinding>,
-) -> Option<NominalDeclaration<'tree>> {
+) -> Option<NominalDeclaration> {
     let node = unwrap_attributes(node);
     let expected_kind = match node.kind() {
         "struct_item" => "struct",
@@ -1870,8 +2158,13 @@ fn nominal_declaration<'tree>(
     let evidence = derive_evidence(node, source);
     Some(NominalDeclaration {
         identity,
-        payload_types,
-        struct_drop_fields,
+        payload_types: payload_types.into_iter().map(RustSyntaxRange::of).collect(),
+        struct_drop_fields: struct_drop_fields.map(|fields| {
+            fields
+                .into_iter()
+                .map(|(name, ty)| (name.map(RustSyntaxRange::of), RustSyntaxRange::of(ty)))
+                .collect()
+        }),
         generic: node.child_by_field_name("type_parameters").is_some() || has_where_clause(node),
         generic_drop_obligation: has_where_clause(node)
             || crate::syntax::rust_item_has_type_or_const_parameters(node),
@@ -2265,7 +2558,7 @@ fn is_type_node(node: Node<'_>) -> bool {
     )
 }
 
-fn declaration_path<'tree>(declaration: &NominalDeclaration<'tree>) -> Vec<String> {
+fn declaration_path(declaration: &NominalDeclaration) -> Vec<String> {
     let mut path = declaration.identity.module_path.clone();
     path.push(declaration.identity.name.clone());
     path
@@ -2622,7 +2915,7 @@ mod tests {
             let path = path.expect("allocator call");
             let expected = &["std", "alloc", "alloc"];
             assert!(!index.resolves_standard_path(path, expected));
-            index.with_lexical_no_items_guards(&[invocation.unwrap()], || {
+            index.with_lexical_no_items_guards(&[invocation.unwrap()], &[], || {
                 assert!(index.resolves_standard_path(path, expected));
                 assert!(index.resolves_standard_path(path, expected));
             });
@@ -2671,7 +2964,7 @@ mod tests {
                         .unwrap()
                 };
                 assert_ne!(classify(), RustOwnershipClass::PRIMITIVE_SCALAR);
-                index.with_lexical_no_items_guards(&[guarded.unwrap()], || {
+                index.with_lexical_no_items_guards(&[guarded.unwrap()], &[], || {
                     assert_eq!(
                         classify() == RustOwnershipClass::PRIMITIVE_SCALAR,
                         copy,

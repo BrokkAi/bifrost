@@ -89,6 +89,7 @@ fn commented_out_code_blocks(
     facts: &FileFacts,
 ) -> HashMap<usize, python_rule_facts::PythonRuleFactValue> {
     let source = facts.source();
+    let lines = python_rule_facts::SourceLines::of_facts(facts);
     let mut comments = facts
         .nodes()
         .iter()
@@ -96,7 +97,7 @@ fn commented_out_code_blocks(
         .filter_map(|node| {
             let span = node.span();
             let text = source.get(span.start_byte..span.end_byte)?.to_owned();
-            let range = python_rule_facts::row_range(source, span.start_byte..span.end_byte);
+            let range = lines.row_range(span.start_byte..span.end_byte);
             let first_code_character = text
                 .char_indices()
                 .find(|(_, character)| !character.is_whitespace() && *character != '#')
@@ -188,7 +189,7 @@ fn classify_comment_group(
                 "commented_out_code_block",
                 file,
                 anchor.clone(),
-                python_rule_facts::row_range(facts.source(), anchor.clone()),
+                python_rule_facts::SourceLines::of_facts(facts).row_range(anchor.clone()),
                 None,
                 "code",
                 "proven",

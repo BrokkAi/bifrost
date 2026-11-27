@@ -58,6 +58,7 @@ pub(crate) fn finalize_dialect(
     for (index, node) in shared.structural.nodes().iter().enumerate() {
         needed.insert(node.occurrence);
         needed.extend(node.name);
+        needed.extend(node.extra_names.iter().copied());
         for role in shared.structural.roles(index as u32) {
             needed.insert(role.occurrence);
             needed.extend(role.name);
@@ -122,6 +123,9 @@ pub(crate) fn finalize_dialect(
     for (index, node) in nodes.iter_mut().enumerate() {
         node.occurrence = occurrence(node.occurrence);
         node.name = node.name.map(occurrence);
+        for extra in &mut node.extra_names {
+            *extra = occurrence(*extra);
+        }
         roles.push_row(
             shared
                 .structural

@@ -72,7 +72,7 @@ fn diagnostic_causes_match_the_comparator_code_and_impact_inventory() {
             .cloned()
             .collect()
     );
-    assert_eq!(emitted.len(), 144);
+    assert_eq!(emitted.len(), 145);
     let impacts = [
         PolicyDiagnosticImpact::Advisory,
         PolicyDiagnosticImpact::DeclaredNonExhaustive,
@@ -100,7 +100,7 @@ fn diagnostic_causes_match_the_comparator_code_and_impact_inventory() {
             }
         }
     }
-    assert_eq!(all.iter().count(), 143 * 9 + 8);
+    assert_eq!(all.iter().count(), 144 * 9 + 8);
     assert!(
         all.iter()
             .all(|cause| cause.impact() == PolicyDiagnosticImpact::RunFailed)
@@ -137,7 +137,7 @@ fn diagnostic_causes_match_the_comparator_code_and_impact_inventory() {
             .as_array()
             .unwrap()
             .len(),
-        142 * 9 + 8 + 1 // retention code is centrally certified to one origin
+        143 * 9 + 8 + 1 // retention code is centrally certified to one origin
     );
 }
 

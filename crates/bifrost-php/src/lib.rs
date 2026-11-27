@@ -38,6 +38,7 @@ pub mod source_facts;
 mod source_properties;
 pub mod structural;
 pub mod test_detection;
+pub mod version;
 
 mod knowledge;
 pub use knowledge::PhpKnowledge;

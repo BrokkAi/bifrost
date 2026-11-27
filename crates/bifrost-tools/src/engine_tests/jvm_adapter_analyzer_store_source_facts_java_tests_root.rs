@@ -35,7 +35,7 @@ mod jvm_extraction_tests {
             .unwrap();
         store
             .conn
-            .execute(|conn| {
+            .execute_fixture(|conn| {
                 assert!(
                     conn.execute(
                         "UPDATE source_java_types SET child_id=type_id WHERE kind=2",
@@ -262,7 +262,7 @@ mod jvm_extraction_tests {
         assert!(read.facts.callable_returns.is_empty());
         store
             .conn
-            .execute(|conn| {
+            .execute_fixture(|conn| {
                 assert!(
                 conn.execute(
                     "UPDATE source_java_declaration_manifests SET payload_bytes = payload_bytes",

@@ -4,7 +4,9 @@ use brokk_bifrost_core::analyzer::model::{
     ImportInfo, StructuredImportPath, StructuredImportPathKind, StructuredImportScope,
 };
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
-use brokk_bifrost_core::analyzer::rust_facts::RustImportSourceOccurrences;
+use brokk_bifrost_core::analyzer::rust_facts::{
+    RustExternMacroUseScope, RustImportSourceOccurrences,
+};
 use brokk_bifrost_core::analyzer::semantic_diagnostics::contains_node as node_contains;
 use brokk_bifrost_core::analyzer::source_facts::SourceImportId;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::first_named_child;
@@ -83,9 +85,14 @@ pub fn rust_binding_name_matches(binding: &str, written: &str) -> bool {
 pub struct RustImportInfo {
     pub info: ImportInfo,
     pub visibility: RustVisibility,
-    /// Whether an `extern crate` declaration carries a blanket `#[macro_use]`
-    /// attribute and imports the dependency's exported macros.
+    /// Whether an `extern crate` declaration carries an unconditional blanket
+    /// `#[macro_use]` attribute and imports the dependency's exported macros.
     pub is_macro_use: bool,
+    /// Possible `#[macro_use]` scope for an `extern crate` declaration,
+    /// including selective lists and attributes reachable through
+    /// `#[cfg_attr(..)]` (#14875). Always [`RustExternMacroUseScope::None`]
+    /// for non-`extern crate` imports.
+    pub macro_use_scope: RustExternMacroUseScope,
     /// The exact token naming the imported entity before any `as` alias.
     /// Wildcard imports have no single target token.
     pub target_span: Option<Span>,
@@ -317,6 +324,7 @@ fn rust_external_crate_import<'tree>(
         .map(|node| rust_node_text(node, source).trim().to_string())
         .filter(|alias| !alias.is_empty());
     let binder_node = alias_node.unwrap_or(name_node);
+    let (is_macro_use, macro_use_scope) = rust_extern_crate_macro_use(node, source);
     let import = RustImportInfo {
         info: ImportInfo {
             raw_snippet: rust_node_text(declaration, source).to_string(),
@@ -334,8 +342,8 @@ fn rust_external_crate_import<'tree>(
             binder_span: Some(node_span(binder_node)),
         },
         visibility: rust_item_visibility(declaration, source),
-        is_macro_use: rust_item_attribute(node, source, "macro_use")
-            .is_some_and(|attribute| attribute.child_by_field_name("arguments").is_none()),
+        is_macro_use,
+        macro_use_scope,
         target_span: Some(node_span(name_node)),
         module_self: false,
     };
@@ -358,6 +366,113 @@ fn rust_external_crate_import<'tree>(
         },
         source_nodes,
     ))
+}
+
+/// Classify every `#[macro_use]` form on an `extern crate` declaration using
+/// only tree-sitter AST structure (#14875).
+///
+/// Returns `(unconditional_blanket, possible_scope)`:
+/// - `unconditional_blanket`: `true` iff a direct (non-`cfg_attr`),
+///   argument-free, value-free `#[macro_use]` attribute is attached.
+/// - `possible_scope`:
+///   - [`RustExternMacroUseScope::None`] when every outer attribute (including
+///     any recursively expanded `#[cfg_attr(..)]`) is a known inert built-in or
+///     tool attribute (or `#[macro_use()]` with an empty list).
+///   - [`RustExternMacroUseScope::Selective`] with the sorted, deduplicated
+///     union of macro names (raw-identifier prefix stripped) across all direct
+///     and `cfg_attr`-reachable `#[macro_use(name, ...)]` attributes.
+///   - [`RustExternMacroUseScope::All`] when an argument-free `#[macro_use]` is
+///     attached directly or via `#[cfg_attr(..)]`, or fail-closed whenever any
+///     `macro_use`, `cfg_attr`, or non-inert/unknown outer attribute cannot be
+///     bounded.
+pub(crate) fn rust_extern_crate_macro_use(
+    node: Node<'_>,
+    source: &str,
+) -> (bool, RustExternMacroUseScope) {
+    let direct_unconditional_blanket = outer_attributes(node).any(|attribute_item| {
+        if attribute_item.kind() != "attribute_item" {
+            return false;
+        }
+        let Some(attribute) = attribute_item.named_child(0) else {
+            return false;
+        };
+        let Some(path) = attribute.named_child(0) else {
+            return false;
+        };
+        rust_attribute_path_is(path, source, "macro_use")
+            && attribute.child_by_field_name("arguments").is_none()
+            && attribute.child_by_field_name("value").is_none()
+    });
+
+    let Some(attributes) = crate::resolution::rust_item_effective_attributes(node, source) else {
+        // Malformed outer attribute or `cfg_attr`: fail closed to `All`.
+        return (direct_unconditional_blanket, RustExternMacroUseScope::All);
+    };
+
+    let mut unconditional_blanket = direct_unconditional_blanket;
+    let mut possible_all = false;
+    let mut selective_names = std::collections::BTreeSet::new();
+
+    for attribute in attributes {
+        let single_name = match attribute.path.as_slice() {
+            [segment] if segment.kind() == "identifier" => {
+                Some(rust_node_text(*segment, source).trim())
+            }
+            _ => None,
+        };
+        match single_name {
+            Some("macro_use") => {
+                if attribute.has_value {
+                    possible_all = true;
+                } else if let Some(arguments) = attribute.arguments {
+                    let Some(groups) = crate::resolution::rust_attribute_argument_groups(arguments)
+                    else {
+                        possible_all = true;
+                        continue;
+                    };
+                    for group in groups {
+                        match group.as_slice() {
+                            [token] if crate::syntax::rust_identifier_kind_like(token.kind()) => {
+                                let raw = rust_node_text(*token, source).trim();
+                                let normalized =
+                                    brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(raw);
+                                if normalized.is_empty() || normalized == "_" {
+                                    possible_all = true;
+                                } else {
+                                    selective_names.insert(normalized.to_owned());
+                                }
+                            }
+                            _ => {
+                                possible_all = true;
+                            }
+                        }
+                    }
+                } else {
+                    possible_all = true;
+                    if !attribute.from_cfg_attr {
+                        unconditional_blanket = true;
+                    }
+                }
+            }
+            Some("cfg" | "no_link") => {}
+            Some(name) if crate::resolution::RUST_INERT_BUILTIN_ATTRIBUTES.contains(&name) => {}
+            _ if crate::resolution::rust_tool_attribute_path(&attribute.path, source) => {}
+            _ => {
+                // Unknown, qualified (e.g. `core::prelude::v1::macro_use`), or
+                // procedural-macro attribute: fail closed to `All`.
+                possible_all = true;
+            }
+        }
+    }
+
+    let scope = if possible_all {
+        RustExternMacroUseScope::All
+    } else if selective_names.is_empty() {
+        RustExternMacroUseScope::None
+    } else {
+        RustExternMacroUseScope::Selective(selective_names.into_iter().collect())
+    };
+    (unconditional_blanket, scope)
 }
 
 /// Whether an item carries a preceding outer attribute with the exact path.
@@ -1290,6 +1405,7 @@ impl<'tree> RustUseDeclaration<'tree> {
                 },
                 visibility: self.visibility.clone(),
                 is_macro_use: false,
+                macro_use_scope: RustExternMacroUseScope::None,
                 target_span,
                 module_self,
             },
@@ -2482,6 +2598,108 @@ mod qs3_anchor_contract {
         assert!(
             saw_detached_variant,
             "at least one malformed input recovers a detached enum_variant"
+        );
+    }
+
+    #[test]
+    fn extern_crate_macro_use_scope_classifies_all_ast_forms() {
+        let classify = |source: &str| {
+            let tree = crate::test_helpers::parse_rust(source);
+            let projected = rust_import_projection(tree.root_node(), source, "");
+            assert_eq!(projected.len(), 1, "{source}");
+            (
+                projected[0].import.is_macro_use,
+                projected[0].import.macro_use_scope.clone(),
+            )
+        };
+        let selective = |names: &[&str]| {
+            RustExternMacroUseScope::Selective(names.iter().map(|s| (*s).to_owned()).collect())
+        };
+
+        assert_eq!(
+            classify("extern crate dep;"),
+            (false, RustExternMacroUseScope::None)
+        );
+        assert_eq!(
+            classify(
+                "#[cfg(unknown)]\n#[allow(unused_extern_crates)]\n#[no_link]\n\
+                 #[rustfmt::skip]\n#[cfg_attr(flag, allow(unused))]\nextern crate dep as alias;"
+            ),
+            (false, RustExternMacroUseScope::None)
+        );
+        assert_eq!(
+            classify("#[macro_use()]\nextern crate dep;"),
+            (false, RustExternMacroUseScope::None)
+        );
+        assert_eq!(
+            classify("#[macro_use]\nextern crate dep;"),
+            (true, RustExternMacroUseScope::All)
+        );
+        assert_eq!(
+            classify("#[macro_use(foo, bar,)]\nextern crate dep;"),
+            (false, selective(&["bar", "foo"]))
+        );
+        assert_eq!(
+            classify("#[macro_use(r#type, r#item)]\nextern crate dep;"),
+            (false, selective(&["item", "type"]))
+        );
+        assert_eq!(
+            classify("#[macro_use(foo)]\n#[macro_use(foo, bar)]\nextern crate dep;"),
+            (false, selective(&["bar", "foo"]))
+        );
+        assert_eq!(
+            classify("#[macro_use(foo)]\n#[macro_use]\nextern crate dep;"),
+            (true, RustExternMacroUseScope::All)
+        );
+        assert_eq!(
+            classify("#[cfg_attr(feature = \"x\", macro_use)]\nextern crate dep;"),
+            (false, RustExternMacroUseScope::All)
+        );
+        assert_eq!(
+            classify("#[cfg_attr(feature = \"x\", macro_use(foo))]\nextern crate dep;"),
+            (false, selective(&["foo"]))
+        );
+        assert_eq!(
+            classify(
+                "#[cfg_attr(feature = \"x\", allow(unused), macro_use(foo), macro_use(bar))]\n\
+                 extern crate dep;"
+            ),
+            (false, selective(&["bar", "foo"]))
+        );
+        assert_eq!(
+            classify(
+                "#[cfg_attr(feature = \"x\", cfg_attr(feature = \"y\", macro_use(foo)))]\n\
+                 extern crate dep;"
+            ),
+            (false, selective(&["foo"]))
+        );
+        assert_eq!(
+            classify(
+                "#[cfg_attr(feature = \"x\", cfg_attr(feature = \"y\", macro_use))]\n\
+                 extern crate dep;"
+            ),
+            (false, RustExternMacroUseScope::All)
+        );
+        // Malformed and non-inert attributes fail closed to `All`.
+        for fail_closed in [
+            "#[cfg_attr(, macro_use(foo))]\nextern crate dep;",
+            "#[macro_use(a::b)]\nextern crate dep;",
+            "#[macro_use = \"foo\"]\nextern crate dep;",
+            "#[macro_use(,)]\nextern crate dep;",
+            "#[macro_use(_)]\nextern crate dep;",
+            "#[custom_attr]\nextern crate dep;",
+            "#[core::prelude::v1::macro_use]\nextern crate dep;",
+            "#[cfg_attr(flag, custom_attr)]\nextern crate dep;",
+        ] {
+            assert_eq!(
+                classify(fail_closed),
+                (false, RustExternMacroUseScope::All),
+                "{fail_closed}"
+            );
+        }
+        assert_eq!(
+            classify("#[macro_use]\n#[cfg_attr(, bad)]\nextern crate dep;"),
+            (true, RustExternMacroUseScope::All)
         );
     }
 }

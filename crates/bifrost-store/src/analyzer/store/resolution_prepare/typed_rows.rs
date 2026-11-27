@@ -63,6 +63,7 @@ use crate::analyzer::resolution::{
 
 use crate::hash::HashMap;
 
+use super::super::StoreError;
 use super::resolution_rows::{PathBodyToken, SharedNames, code, from_code, namespace_code};
 use super::{ResolutionLocalKeys, stored_integer as integer};
 
@@ -1396,8 +1397,10 @@ pub(crate) fn value_transform_code(transform: TypeTransferValueTransform) -> i64
     }
 }
 
-pub(crate) fn value_transform_from_code(value: i64) -> TypeTransferValueTransform {
-    match value {
+pub(crate) fn value_transform_from_code(
+    value: i64,
+) -> super::super::Result<TypeTransferValueTransform> {
+    Ok(match value {
         0 => TypeTransferValueTransform::Preserve,
         1 => TypeTransferValueTransform::ToRuntime { addressable: false },
         2 => TypeTransferValueTransform::ToRuntime { addressable: true },
@@ -1408,9 +1411,11 @@ pub(crate) fn value_transform_from_code(value: i64) -> TypeTransferValueTransfor
         7 => TypeTransferValueTransform::RuntimeOnly,
         8 => TypeTransferValueTransform::StaticTypeObject,
         other => {
-            panic!("stored type transfer value transform code {other} is outside its vocabulary")
+            return Err(StoreError::corrupt(format!(
+                "stored type transfer value transform code {other} is outside its vocabulary"
+            )));
         }
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1463,7 +1468,7 @@ impl TypedRowContext<'_> {
 pub(crate) trait TypedBodyDecoder: Copy {
     fn semantic(self, cell: i64) -> SemanticId;
     fn signed_semantic(self, cell: i64) -> SemanticId;
-    fn completion(self, body: Option<&str>) -> ResolutionCompletion;
+    fn completion(self, body: Option<&str>) -> super::super::Result<ResolutionCompletion>;
 }
 
 impl TypedBodyDecoder for TypedRowContext<'_> {
@@ -1473,7 +1478,7 @@ impl TypedBodyDecoder for TypedRowContext<'_> {
     fn signed_semantic(self, cell: i64) -> SemanticId {
         self.signed_semantic(cell)
     }
-    fn completion(self, body: Option<&str>) -> ResolutionCompletion {
+    fn completion(self, body: Option<&str>) -> super::super::Result<ResolutionCompletion> {
         decode_completion(self, body)
     }
 }
@@ -1502,9 +1507,9 @@ pub(crate) fn parse_body(body: &str) -> Element {
 pub(crate) fn decode_completion(
     context: TypedRowContext,
     body: Option<&str>,
-) -> ResolutionCompletion {
+) -> super::super::Result<ResolutionCompletion> {
     let Some(body) = body else {
-        return ResolutionCompletion::Complete;
+        return Ok(ResolutionCompletion::Complete);
     };
     let parsed = parse_body(body);
     let mut reasons = Vec::new();
@@ -1514,7 +1519,7 @@ pub(crate) fn decode_completion(
             ALL_RESOLUTION_COMPLETION_REASON_KINDS,
             integer(&cells[0], "completion reason kind"),
             "completion reason kind",
-        );
+        )?;
         reasons.push(match kind {
             brokk_bifrost_core::analyzer::structural::resolution::ResolutionCompletionReasonKind::CyclicExpansion => {
                 ResolutionIncompleteReason::CyclicExpansion(
@@ -1539,12 +1544,12 @@ pub(crate) fn decode_completion(
                         ALL_BOUNDARY_STATUSES,
                         integer(&cells[2], "open boundary status"),
                         "boundary status",
-                    ),
+                    )?,
                 }
             }
         });
     }
-    ResolutionCompletion::incomplete(reasons)
+    Ok(ResolutionCompletion::incomplete(reasons))
 }
 
 pub(crate) fn decode_type_frontier(
@@ -1552,16 +1557,16 @@ pub(crate) fn decode_type_frontier(
     slot: i64,
     role: i64,
     identity_reference: Option<i64>,
-) -> LoweredTypedFrontier {
+) -> super::super::Result<LoweredTypedFrontier> {
     let frontier = LoweredTypedFrontier::new(
         context.semantic(slot),
-        from_code(ALL_RESOLUTION_TYPE_SLOT_ROLES, role, "type slot role"),
+        from_code(ALL_RESOLUTION_TYPE_SLOT_ROLES, role, "type slot role")?,
     );
-    match identity_reference {
+    Ok(match identity_reference {
         None => frontier,
         Some(reference) => frontier
             .with_type_identity_reference(context.semantic(reference), context.node(reference)),
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1575,7 +1580,7 @@ pub(crate) fn decode_type_transfer(
     reference_indirection_delta: i64,
     value_transform: i64,
     completion: Option<&str>,
-) -> LoweredTypeTransfer {
+) -> super::super::Result<LoweredTypeTransfer> {
     decode_type_transfer_fields(
         context.semantic(source_slot),
         context.semantic(rule),
@@ -1584,7 +1589,7 @@ pub(crate) fn decode_type_transfer(
         indirection_delta,
         reference_indirection_delta,
         value_transform,
-        context.completion(completion),
+        context.completion(completion)?,
     )
 }
 
@@ -1598,23 +1603,23 @@ pub(crate) fn decode_type_transfer_fields(
     reference_indirection_delta: i64,
     value_transform: i64,
     completion: ResolutionCompletion,
-) -> LoweredTypeTransfer {
-    LoweredTypeTransfer::new(
+) -> super::super::Result<LoweredTypeTransfer> {
+    Ok(LoweredTypeTransfer::new(
         source_slot,
         from_code(
             ALL_RESOLUTION_TYPE_TRANSFER_KINDS,
             kind,
             "type transfer kind",
-        ),
+        )?,
         TypeTransferRule::new_with_reference_indirection(
             rule,
             target_slot,
             indirection_delta,
             reference_indirection_delta,
-            value_transform_from_code(value_transform),
+            value_transform_from_code(value_transform)?,
             completion,
         ),
-    )
+    ))
 }
 
 pub(crate) fn decode_type_component(
@@ -1623,21 +1628,30 @@ pub(crate) fn decode_type_component(
     constructor: i64,
     kind: i64,
     component: i64,
-) -> LoweredTypeComponent {
-    LoweredTypeComponent::new(
+) -> super::super::Result<LoweredTypeComponent> {
+    // The `resolution_type_components` compound CHECK: every constructor but 1
+    // pairs only with kind 0, and constructor 1 pairs only with kind 1 or 2.
+    let valid_pairing =
+        (constructor != 1 && kind == 0) || (constructor == 1 && (kind == 1 || kind == 2));
+    if !valid_pairing {
+        return Err(StoreError::corrupt(format!(
+            "stored type component pairs constructor {constructor} with kind {kind}"
+        )));
+    }
+    Ok(LoweredTypeComponent::new(
         context.semantic(container),
         from_code(
             ALL_RESOLUTION_TYPE_CONSTRUCTOR_KINDS,
             constructor,
             "type component constructor",
-        ),
+        )?,
         from_code(
             ALL_RESOLUTION_TYPE_COMPONENT_KINDS,
             kind,
             "type component kind",
-        ),
+        )?,
         context.semantic(component),
-    )
+    ))
 }
 
 pub(crate) fn decode_type_argument(
@@ -1692,14 +1706,14 @@ pub(crate) fn decode_intrinsic_seed(
     spelling: &str,
     possible_values: &str,
     completion: Option<&str>,
-) -> LoweredIntrinsicSeed {
+) -> super::super::Result<LoweredIntrinsicSeed> {
     let values = decode_intrinsic_values(context, possible_values);
     decode_intrinsic_seed_fields(
         context.semantic(slot),
         kind,
         spelling,
         values,
-        context.completion(completion),
+        context.completion(completion)?,
     )
 }
 
@@ -1709,12 +1723,12 @@ pub(crate) fn decode_intrinsic_seed_fields(
     spelling: &str,
     values: Vec<ResolutionSlotValue>,
     completion: ResolutionCompletion,
-) -> LoweredIntrinsicSeed {
-    LoweredIntrinsicSeed::new(
-        from_code(ALL_INTRINSIC_TYPE_KINDS, kind, "intrinsic type kind"),
+) -> super::super::Result<LoweredIntrinsicSeed> {
+    Ok(LoweredIntrinsicSeed::new(
+        from_code(ALL_INTRINSIC_TYPE_KINDS, kind, "intrinsic type kind")?,
         spelling,
         TypedFrontierState::new(slot, values, completion),
-    )
+    ))
 }
 
 pub(crate) fn decode_intrinsic_type_descriptor(
@@ -1722,12 +1736,12 @@ pub(crate) fn decode_intrinsic_type_descriptor(
     identity_id: i64,
     kind: i64,
     spelling: &str,
-) -> LoweredIntrinsicTypeDescriptor {
-    LoweredIntrinsicTypeDescriptor::new(
+) -> super::super::Result<LoweredIntrinsicTypeDescriptor> {
+    Ok(LoweredIntrinsicTypeDescriptor::new(
         context.signed_semantic(-identity_id),
-        from_code(ALL_INTRINSIC_TYPE_KINDS, kind, "intrinsic type kind"),
+        from_code(ALL_INTRINSIC_TYPE_KINDS, kind, "intrinsic type kind")?,
         spelling,
-    )
+    ))
 }
 
 pub(crate) fn decode_intrinsic_values(
@@ -1762,7 +1776,7 @@ pub(crate) fn decode_binding_projection(
     reference: i64,
     output_slot: i64,
     kind: i64,
-) -> LoweredBindingProjection {
+) -> super::super::Result<LoweredBindingProjection> {
     decode_binding_projection_fields(
         context.semantic(reference),
         context.semantic(output_slot),
@@ -1774,16 +1788,16 @@ pub(crate) fn decode_binding_projection_fields(
     reference: SemanticId,
     output_slot: SemanticId,
     kind: i64,
-) -> LoweredBindingProjection {
-    LoweredBindingProjection::new(
+) -> super::super::Result<LoweredBindingProjection> {
+    Ok(LoweredBindingProjection::new(
         reference,
         output_slot,
         from_code(
             ALL_BINDING_PROJECTION_KINDS,
             kind,
             "binding projection kind",
-        ),
-    )
+        )?,
+    ))
 }
 
 /// The nine route columns, in the order [`QUALIFIED_ROUTE_COLUMNS`] names them.
@@ -1800,7 +1814,7 @@ pub(crate) fn decode_qualified_route(
     projection_kind: i64,
     coarse_gap_reason: i64,
     open_member_surface: i64,
-) -> LoweredQualifiedSeededRoute {
+) -> super::super::Result<LoweredQualifiedSeededRoute> {
     decode_qualified_route_parts(
         context.semantic(reference),
         precedence_ordinal,
@@ -1831,8 +1845,8 @@ pub(crate) fn decode_qualified_route_parts(
     projection_kind: i64,
     coarse_gap_reason: SemanticId,
     open_member_surface: bool,
-) -> LoweredQualifiedSeededRoute {
-    LoweredQualifiedSeededRoute::new_with_source_lookup(
+) -> super::super::Result<LoweredQualifiedSeededRoute> {
+    Ok(LoweredQualifiedSeededRoute::new_with_source_lookup(
         reference,
         qualifier_slot,
         lookup,
@@ -1840,7 +1854,7 @@ pub(crate) fn decode_qualified_route_parts(
             brokk_bifrost_core::analyzer::resolution_facts::ALL_RESOLUTION_NAMESPACES,
             namespace,
             "resolution namespace",
-        ),
+        )?,
         source_lookup,
         u32::try_from(precedence_ordinal).expect("a stored precedence ordinal fits u32"),
         projection_output_slot,
@@ -1848,10 +1862,10 @@ pub(crate) fn decode_qualified_route_parts(
             ALL_BINDING_PROJECTION_KINDS,
             projection_kind,
             "binding projection kind",
-        ),
+        )?,
         coarse_gap_reason,
         open_member_surface,
-    )
+    ))
 }
 
 pub(crate) fn decode_declaration_type(
@@ -1859,7 +1873,7 @@ pub(crate) fn decode_declaration_type(
     definition: i64,
     role: i64,
     slot: i64,
-) -> LoweredDeclarationTypeProperty {
+) -> super::super::Result<LoweredDeclarationTypeProperty> {
     decode_declaration_type_fields(context.semantic(definition), context.semantic(slot), role)
 }
 
@@ -1867,12 +1881,12 @@ pub(crate) fn decode_declaration_type_fields(
     definition: SemanticId,
     slot: SemanticId,
     role: i64,
-) -> LoweredDeclarationTypeProperty {
-    LoweredDeclarationTypeProperty::new(
+) -> super::super::Result<LoweredDeclarationTypeProperty> {
+    Ok(LoweredDeclarationTypeProperty::new(
         definition,
         slot,
-        from_code(ALL_DECLARATION_TYPE_ROLES, role, "declaration type role"),
-    )
+        from_code(ALL_DECLARATION_TYPE_ROLES, role, "declaration type role")?,
+    ))
 }
 
 pub(crate) fn decode_deferred_member_owner(
@@ -1880,7 +1894,7 @@ pub(crate) fn decode_deferred_member_owner(
     definition: i64,
     lookup: i64,
     body: &str,
-) -> LoweredDeferredMemberOwner {
+) -> super::super::Result<LoweredDeferredMemberOwner> {
     decode_deferred_owner_body(
         context,
         context.semantic(definition),
@@ -1922,16 +1936,16 @@ pub(crate) fn decode_member_owner_fields(
     kind: &str,
     access: &str,
     compatibility: &str,
-) -> LoweredMemberOwnerProperty {
-    LoweredMemberOwnerProperty::new(
+) -> super::super::Result<LoweredMemberOwnerProperty> {
+    Ok(LoweredMemberOwnerProperty::new(
         definition,
         owner_definition,
         owner_scope_head,
         member_name,
-        member_kind_from_label(kind),
-        member_access_from_label(access),
-        member_qualifier_compatibility_from_label(compatibility),
-    )
+        member_kind_from_label(kind)?,
+        member_access_from_label(access)?,
+        member_qualifier_compatibility_from_label(compatibility)?,
+    ))
 }
 
 pub(crate) fn decode_deferred_owner_body(
@@ -1939,7 +1953,7 @@ pub(crate) fn decode_deferred_owner_body(
     definition: SemanticId,
     lookup: SemanticId,
     body: &str,
-) -> LoweredDeferredMemberOwner {
+) -> super::super::Result<LoweredDeferredMemberOwner> {
     let parsed = parse_body(body);
     let cells = array(&parsed, "deferred member owner body");
     let owner = LoweredDeferredMemberOwner::new(
@@ -1950,25 +1964,25 @@ pub(crate) fn decode_deferred_owner_body(
             ALL_RESOLUTION_MEMBER_KINDS,
             integer(&cells[2], "member kind"),
             "member kind",
-        ),
+        )?,
         from_code(
             ALL_RESOLUTION_MEMBER_ACCESSES,
             integer(&cells[3], "member access"),
             "member access",
-        ),
+        )?,
         from_code(
             ALL_RESOLUTION_MEMBER_QUALIFIER_COMPATIBILITIES,
             integer(&cells[4], "member qualifier compatibility"),
             "member qualifier compatibility",
-        ),
+        )?,
     );
-    if cells[1].is_null() {
+    Ok(if cells[1].is_null() {
         owner
     } else {
         owner.with_hierarchy_frontier(Some(
             context.semantic(integer(&cells[1], "deferred member hierarchy frontier")),
         ))
-    }
+    })
 }
 
 pub(crate) fn decode_construction_requirement(
@@ -1976,7 +1990,7 @@ pub(crate) fn decode_construction_requirement(
     definition: i64,
     required_owner_definition: i64,
     kind: i64,
-) -> LoweredConstructionRequirementProperty {
+) -> super::super::Result<LoweredConstructionRequirementProperty> {
     decode_construction_requirement_fields(
         context.semantic(definition),
         context.semantic(required_owner_definition),
@@ -1988,16 +2002,16 @@ pub(crate) fn decode_construction_requirement_fields(
     definition: SemanticId,
     required_owner_definition: SemanticId,
     kind: i64,
-) -> LoweredConstructionRequirementProperty {
-    LoweredConstructionRequirementProperty::new(
+) -> super::super::Result<LoweredConstructionRequirementProperty> {
+    Ok(LoweredConstructionRequirementProperty::new(
         definition,
         required_owner_definition,
         from_code(
             ALL_RESOLUTION_CONSTRUCTION_REQUIREMENT_KINDS,
             kind,
             "construction requirement kind",
-        ),
-    )
+        )?,
+    ))
 }
 
 pub(crate) fn decode_supertype(
@@ -2007,7 +2021,7 @@ pub(crate) fn decode_supertype(
     frontier: i64,
     kind: i64,
     parent_ordinal: i64,
-) -> LoweredSourceSupertypeProperty {
+) -> super::super::Result<LoweredSourceSupertypeProperty> {
     decode_supertype_fields(
         context.semantic(definition),
         context.semantic(reference),
@@ -2023,14 +2037,14 @@ pub(crate) fn decode_supertype_fields(
     frontier: SemanticId,
     kind: i64,
     parent_ordinal: i64,
-) -> LoweredSourceSupertypeProperty {
-    LoweredSourceSupertypeProperty::new(
+) -> super::super::Result<LoweredSourceSupertypeProperty> {
+    Ok(LoweredSourceSupertypeProperty::new(
         definition,
         reference,
         frontier,
-        from_code(ALL_RESOLUTION_SUPERTYPE_KINDS, kind, "supertype kind"),
+        from_code(ALL_RESOLUTION_SUPERTYPE_KINDS, kind, "supertype kind")?,
         u32::try_from(parent_ordinal).expect("supertype parent ordinal fits u32"),
-    )
+    ))
 }
 
 pub(crate) fn decode_definition_property_gap(
@@ -2040,7 +2054,7 @@ pub(crate) fn decode_definition_property_gap(
     frontier: i64,
     reason: i64,
     site: i64,
-) -> LoweredDefinitionPropertyGap {
+) -> super::super::Result<LoweredDefinitionPropertyGap> {
     decode_definition_property_gap_fields(
         context.semantic(definition),
         kind,
@@ -2056,17 +2070,17 @@ pub(crate) fn decode_definition_property_gap_fields(
     frontier: SemanticId,
     reason: SemanticId,
     site: i64,
-) -> LoweredDefinitionPropertyGap {
-    LoweredDefinitionPropertyGap::new(
+) -> super::super::Result<LoweredDefinitionPropertyGap> {
+    Ok(LoweredDefinitionPropertyGap::new(
         definition,
         ResolutionSiteId::try_from_index(
             usize::try_from(site).expect("a stored site ordinal is nonnegative"),
         )
         .expect("a stored site ordinal fits its id"),
-        from_code(ALL_RESOLUTION_GAP_KINDS, kind, "gap kind"),
+        from_code(ALL_RESOLUTION_GAP_KINDS, kind, "gap kind")?,
         frontier,
         reason,
-    )
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2082,7 +2096,7 @@ pub(crate) fn decode_call_obligation(
     type_argument_slots: &str,
     eligible_rules: &str,
     completion: Option<&str>,
-) -> LoweredCallApplicabilityObligation {
+) -> super::super::Result<LoweredCallApplicabilityObligation> {
     decode_call_obligation_body(
         context,
         context.language,
@@ -2113,7 +2127,7 @@ pub(crate) fn decode_call_obligation_body(
     type_argument_slots: &str,
     eligible_rules: &str,
     completion: Option<&str>,
-) -> LoweredCallApplicabilityObligation {
+) -> super::super::Result<LoweredCallApplicabilityObligation> {
     let parsed_arguments = parse_body(argument_slots);
     let argument_body = array(&parsed_arguments, "call obligation argument slots");
     assert_eq!(
@@ -2189,8 +2203,8 @@ pub(crate) fn decode_call_obligation_body(
                 "engine rule kind",
             )
         })
-        .collect::<Vec<ResolutionEngineRuleKind>>();
-    LoweredCallApplicabilityObligation::new(
+        .collect::<super::super::Result<Vec<ResolutionEngineRuleKind>>>()?;
+    Ok(LoweredCallApplicabilityObligation::new(
         call,
         callee_reference,
         receiver_slot,
@@ -2199,20 +2213,20 @@ pub(crate) fn decode_call_obligation_body(
         rules,
         u32::try_from(explicit_type_argument_count).expect("a stored type argument count fits u32"),
         applicability_reason,
-        context.completion(completion),
+        context.completion(completion)?,
     )
     .with_extra_result_slots(extra_result_slots)
     .with_type_argument_slots(type_arguments)
     .with_owner_type_arguments(segment, owner_type_arguments)
     .with_expected_result_slot(expected)
-    .with_argument_shape(language, arguments, argument_lists)
+    .with_argument_shape(language, arguments, argument_lists))
 }
 
 pub(crate) fn decode_callable_signature(
     context: TypedRowContext,
     definition: i64,
     body: &str,
-) -> LoweredCallableSignatureProperty {
+) -> super::super::Result<LoweredCallableSignatureProperty> {
     decode_callable_signature_body(context, context.semantic(definition), body)
 }
 
@@ -2220,7 +2234,7 @@ pub(crate) fn decode_callable_signature_body(
     context: impl TypedBodyDecoder,
     definition: SemanticId,
     body: &str,
-) -> LoweredCallableSignatureProperty {
+) -> super::super::Result<LoweredCallableSignatureProperty> {
     let parsed = parse_body(body);
     let cells = array(&parsed, "callable signature body");
     assert!(
@@ -2243,7 +2257,7 @@ pub(crate) fn decode_callable_signature_body(
     let completion = if cells[2].is_null() {
         ResolutionCompletion::Complete
     } else {
-        context.completion(Some(&cells[2].to_string()))
+        context.completion(Some(&cells[2].to_string()))?
     };
     let result_bindings = array(&cells[3], "callable result bindings")
         .iter()
@@ -2277,13 +2291,15 @@ pub(crate) fn decode_callable_signature_body(
             )
         })
     });
-    let receiver = (!cells[4].is_null()).then(|| {
-        from_code(
+    let receiver = if cells[4].is_null() {
+        None
+    } else {
+        Some(from_code(
             ALL_RESOLUTION_CALLABLE_RECEIVER_FORMS,
             integer(&cells[4], "callable receiver form"),
             "callable receiver form",
-        )
-    });
+        )?)
+    };
     let result_types = cells
         .get(7)
         .map(|cell| {
@@ -2313,7 +2329,7 @@ pub(crate) fn decode_callable_signature_body(
     .with_result_type_parameter(result_type_parameter)
     .with_result_owner_type_parameter(result_owner_type_parameter);
     if cells.len() < 12 {
-        return signature;
+        return Ok(signature);
     }
     let parameter_lists = array(&cells[8], "callable parameter lists")
         .iter()
@@ -2353,25 +2369,27 @@ pub(crate) fn decode_callable_signature_body(
         .collect::<Vec<_>>();
     let extension_receiver = (!cells[11].is_null())
         .then(|| context.semantic(integer(&cells[11], "callable extension receiver slot")));
-    signature
+    Ok(signature
         .with_applicability_shape(parameter_lists, parameter_applicability, extension_receiver)
-        .with_contextual_parameter_lists(contextual_parameter_lists)
+        .with_contextual_parameter_lists(contextual_parameter_lists))
 }
 
 /// The Rust-side mapping for the member vocabularies the reused tier 1 tables
 /// still spell as text. Those tables belong to the structural lane's own text
 /// decision, so this block reads their labels rather than rewriting them.
-pub(crate) fn member_kind_from_label(label: &str) -> ResolutionMemberKind {
+pub(crate) fn member_kind_from_label(label: &str) -> super::super::Result<ResolutionMemberKind> {
     stored_member_label(label, "kind", ResolutionMemberKind::from_label)
 }
 
-pub(crate) fn member_access_from_label(label: &str) -> ResolutionMemberAccess {
+pub(crate) fn member_access_from_label(
+    label: &str,
+) -> super::super::Result<ResolutionMemberAccess> {
     stored_member_label(label, "access", ResolutionMemberAccess::from_label)
 }
 
 pub(crate) fn member_qualifier_compatibility_from_label(
     label: &str,
-) -> ResolutionMemberQualifierCompatibility {
+) -> super::super::Result<ResolutionMemberQualifierCompatibility> {
     stored_member_label(
         label,
         "qualifier compatibility",
@@ -2383,9 +2401,12 @@ fn stored_member_label<T>(
     label: &str,
     vocabulary: &str,
     parse: impl FnOnce(&str) -> Option<T>,
-) -> T {
-    parse(label)
-        .unwrap_or_else(|| panic!("stored member {vocabulary} {label:?} is outside its vocabulary"))
+) -> super::super::Result<T> {
+    parse(label).ok_or_else(|| {
+        StoreError::corrupt(format!(
+            "stored member {vocabulary} {label:?} is outside its vocabulary"
+        ))
+    })
 }
 
 /// Declared frontiers and effective lexical frontier gaps are separate authority.

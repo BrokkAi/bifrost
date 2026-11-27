@@ -39,7 +39,7 @@ use crate::CancellationToken;
 use crate::analyzer::store::Result as StoreResult;
 use crate::analyzer::store::StoreError;
 
-use crate::hash::HashMap;
+use crate::hash::{HashMap, HashSet};
 
 use super::batch::BatchCandidateCompletionOutcome;
 use super::batch::BatchCandidateMatch;
@@ -892,6 +892,75 @@ fn is_jvm_language(language: Language) -> bool {
     )
 }
 
+/// The exact root terminal emitted by shared root-export lowering: lookup
+/// followed by its source token. Registration, not this shape alone, supplies
+/// external-route authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ExternalTypeRouteOwner {
+    lookup: SemanticId,
+    token: SemanticId,
+}
+
+impl ExternalTypeRouteOwner {
+    pub(crate) fn new(lookup: SemanticId, token: SemanticId) -> Self {
+        assert!(
+            lookup.shared_name_id().is_some(),
+            "a root lookup has its canonical namespaced shared identity"
+        );
+        assert!(
+            token.ordinal().is_some(),
+            "a root route token belongs to its selected source mount"
+        );
+        Self { lookup, token }
+    }
+
+    pub(crate) fn from_terminal(endpoint: &super::EndpointSignature) -> Option<Self> {
+        if endpoint.node() != BindingNodeId::universal_root()
+            || endpoint.symbols().tail().is_some()
+            || endpoint.scopes().tail().is_some()
+            || !endpoint.scopes().fixed().is_empty()
+        {
+            return None;
+        }
+        let [lookup, token] = endpoint.symbols().fixed() else {
+            return None;
+        };
+        if lookup.scopes().is_some()
+            || token.scopes().is_some()
+            || lookup.symbol().shared_name_id().is_none()
+            || token.symbol().ordinal().is_none()
+        {
+            return None;
+        }
+        Some(Self::new(lookup.symbol(), token.symbol()))
+    }
+}
+
+/// One request-owned association table. The owner index retains only IDs;
+/// strings stay in the existing boundary path rows, once.
+#[derive(Clone, Debug, Default)]
+struct ExternalTypeImportRoutes {
+    paths:
+        HashMap<SemanticId, crate::analyzer::store::language_support::SelectedExternalTypeRoutes>,
+    owners: HashSet<ExternalTypeRouteOwner>,
+}
+
+impl ExternalTypeImportRoutes {
+    fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.owners.is_empty()
+    }
+
+    fn record_paths(&mut self, boundary: SemanticId, paths: impl IntoIterator<Item = Vec<String>>) {
+        let recorded = &mut self.paths.entry(boundary).or_default().paths;
+        for path in paths {
+            if !recorded.contains(&path) {
+                recorded.push(path);
+            }
+        }
+        recorded.sort();
+    }
+}
+
 /// One number per distinct identity a selected context mints.
 ///
 /// The context invents identities of its own: a root bridge's path and its
@@ -939,8 +1008,7 @@ pub struct SelectedContextIdentities {
         Arc<std::sync::Mutex<crate::hash::HashMap<SemanticId, Vec<SemanticId>>>>,
     /// Exact structured import paths that leave the workspace through an
     /// unindexed external type. Paths remain separate across cfg alternatives.
-    external_type_import_paths:
-        Arc<std::sync::Mutex<crate::hash::HashMap<SemanticId, Vec<Vec<String>>>>>,
+    external_type_import_paths: Arc<std::sync::Mutex<ExternalTypeImportRoutes>>,
     /// Persisted source gap identities whose Java single-type import route was
     /// closed by complete selected package/type rows. This set is request-local
     /// and each entry names one exact source import site.
@@ -1969,24 +2037,86 @@ impl SelectedContextIdentities {
         boundary: SemanticId,
         paths: impl IntoIterator<Item = Vec<String>>,
     ) {
-        let mut selected_paths = self
+        self.external_type_import_paths
+            .lock()
+            .expect("the selected context's external type paths are not poisoned")
+            .record_paths(boundary, paths);
+    }
+
+    pub(crate) fn record_rust_external_type_route(
+        &self,
+        owner: ExternalTypeRouteOwner,
+        paths: impl IntoIterator<Item = Vec<String>>,
+        coverage: crate::analyzer::store::language_support::SelectedExternalRouteCoverage,
+    ) {
+        let mut routes = self
             .external_type_import_paths
             .lock()
             .expect("the selected context's external type paths are not poisoned");
-        let recorded = selected_paths.entry(boundary).or_default();
-        for path in paths {
-            if !recorded.contains(&path) {
-                recorded.push(path);
-            }
-        }
+        routes.record_paths(owner.token, paths);
+        let recorded = routes
+            .paths
+            .get_mut(&owner.token)
+            .expect("recorded route row");
+        recorded.coverage = recorded.coverage.join(coverage);
+        routes.owners.insert(owner);
+    }
+
+    pub(crate) fn external_type_route_boundary(
+        &self,
+        owner: ExternalTypeRouteOwner,
+    ) -> Option<(
+        SemanticId,
+        crate::analyzer::store::language_support::SelectedExternalRouteCoverage,
+    )> {
+        let routes = self
+            .external_type_import_paths
+            .lock()
+            .expect("the selected context's external type paths are not poisoned");
+        routes.owners.contains(&owner).then(|| {
+            (
+                owner.token,
+                routes
+                    .paths
+                    .get(&owner.token)
+                    .expect("registered owner retains its row")
+                    .coverage,
+            )
+        })
+    }
+
+    // Adversarial proof-reader test support: a named prelude reason is not a
+    // source root token and must never be passed to ExternalTypeRouteOwner.
+    #[cfg(test)]
+    pub(crate) fn partial_external_type_routes_for_test(&self, boundary: SemanticId) {
+        let mut routes = self
+            .external_type_import_paths
+            .lock()
+            .expect("external paths are not poisoned");
+        routes.paths.entry(boundary).or_default().coverage =
+            crate::analyzer::store::language_support::SelectedExternalRouteCoverage::Incomplete;
+    }
+
+    pub(crate) fn external_type_import_routes(
+        &self,
+        boundary: SemanticId,
+    ) -> crate::analyzer::store::language_support::SelectedExternalTypeRoutes {
+        self.external_type_import_paths
+            .lock()
+            .expect("the selected context's external type paths are not poisoned")
+            .paths
+            .get(&boundary)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub(crate) fn external_type_import_paths(&self, boundary: SemanticId) -> Vec<Vec<String>> {
         self.external_type_import_paths
             .lock()
             .expect("the selected context's external type paths are not poisoned")
+            .paths
             .get(&boundary)
-            .cloned()
+            .map(|row| row.paths.clone())
             .unwrap_or_default()
     }
 
@@ -3886,7 +4016,7 @@ impl SelectedBridgePath {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct SelectedRootBridgeDescriptor {
     #[doc(hidden)]
@@ -3943,8 +4073,36 @@ pub struct SelectedRootBridgeDescriptor {
     pub target_demand: ResolutionLookupSemanticRecipe,
     jvm_evidence: Option<SelectedJvmBridgeEvidence>,
     callable_import: Option<SemanticId>,
+    pub(crate) rust_route_topology: Option<super::model::RustRouteTopology>,
     #[doc(hidden)]
     pub completion: ResolutionCompletion,
+}
+
+impl std::fmt::Debug for SelectedRootBridgeDescriptor {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("SelectedRootBridgeDescriptor")
+            .field("source_fragment", &self.source_fragment)
+            .field("source_language", &self.source_language)
+            .field("source_import_token", &self.source_import_token)
+            .field("anchor", &self.anchor)
+            .field("source_import_anchor", &self.source_import_anchor)
+            .field("target_fragment", &self.target_fragment)
+            .field("target_language", &self.target_language)
+            .field("target_export_token", &self.target_export_token)
+            .field("target_definition", &self.target_definition)
+            .field("target_kind", &self.target_kind)
+            .field("precedence", &self.precedence)
+            .field("candidate_origin_rank", &self.candidate_origin_rank)
+            .field("target_member_scope", &self.target_member_scope)
+            .field("prefix_reference", &self.prefix_reference)
+            .field("path", &self.path)
+            .field("source_demand", &self.source_demand)
+            .field("target_demand", &self.target_demand)
+            .field("jvm_evidence", &self.jvm_evidence)
+            .field("callable_import", &self.callable_import)
+            .field("completion", &self.completion)
+            .finish()
+    }
 }
 
 impl std::hash::Hash for SelectedRootBridgeDescriptor {
@@ -4356,6 +4514,7 @@ impl SelectedRootBridgeDescriptor {
             target_demand,
             jvm_evidence,
             callable_import: None,
+            rust_route_topology: None,
             completion,
         }
     }
@@ -5250,39 +5409,41 @@ pub fn compile_bridge(
             semantic,
         });
     }
+    let mut compiled = PartialPath::new(
+        EndpointSignature::new(
+            BindingNodeId::universal_root(),
+            StackPattern::open(route, tail),
+            StackPattern::closed(Vec::new()),
+        ),
+        EndpointSignature::new(
+            end_node,
+            StackPattern::open(export, tail),
+            StackPattern::closed(Vec::new()),
+        ),
+        precedence,
+        witness,
+        bridge.completion().clone(),
+    )
+    .with_native_import(
+        crate::analyzer::resolution::resolution_diagnostics()
+            .native_rejection_projection_active()
+            .then(|| {
+                Box::new((
+                    bridge.source_import_token(),
+                    bridge
+                        .route()
+                        .iter()
+                        .map(|recipe| recipe.semantic(names))
+                        .chain([bridge.source_demand().semantic(names)])
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice(),
+                ))
+            }),
+    );
+    compiled.rust_route_topology = bridge.rust_route_topology;
     Ok((
         CandidatePathIdentity::new(bridge.source_fragment(), path),
-        PartialPath::new(
-            EndpointSignature::new(
-                BindingNodeId::universal_root(),
-                StackPattern::open(route, tail),
-                StackPattern::closed(Vec::new()),
-            ),
-            EndpointSignature::new(
-                end_node,
-                StackPattern::open(export, tail),
-                StackPattern::closed(Vec::new()),
-            ),
-            precedence,
-            witness,
-            bridge.completion().clone(),
-        )
-        .with_native_import(
-            crate::analyzer::resolution::resolution_diagnostics()
-                .native_rejection_projection_active()
-                .then(|| {
-                    Box::new((
-                        bridge.source_import_token(),
-                        bridge
-                            .route()
-                            .iter()
-                            .map(|recipe| recipe.semantic(names))
-                            .chain([bridge.source_demand().semantic(names)])
-                            .collect::<Vec<_>>()
-                            .into_boxed_slice(),
-                    ))
-                }),
-        ),
+        compiled,
     ))
 }
 
@@ -7031,10 +7192,11 @@ impl SelectedContextIdentities {
         });
         heap.arc(&self.external_type_import_paths, |paths, heap| {
             let paths = paths.lock().expect("external paths are not poisoned");
-            heap.map(&paths);
-            for paths in paths.values() {
-                heap.vec(paths);
-                for path in paths {
+            heap.hash_set(&paths.owners);
+            heap.map(&paths.paths);
+            for row in paths.paths.values() {
+                heap.vec(&row.paths);
+                for path in &row.paths {
                     heap.vec(path);
                     for part in path {
                         heap.add(heap.allocation_bytes(part.capacity()));

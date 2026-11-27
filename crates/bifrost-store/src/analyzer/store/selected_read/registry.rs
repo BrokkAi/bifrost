@@ -12,6 +12,7 @@ pub struct QueryRegistration {
     pub sql: &'static str,
     pub class: QueryClass,
     pub owner: Option<DerivationKindId>,
+    pub selection_stable: bool,
 }
 pub fn queries() -> impl Iterator<Item = &'static QueryRegistration> {
     [

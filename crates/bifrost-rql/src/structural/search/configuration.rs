@@ -509,6 +509,8 @@ impl ConfigurationFactsTraversalCache {
         super::QueryExecutionState::diagnostic(
             analyzer,
             CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -886,7 +888,7 @@ pub(super) fn execute_configuration_facts_seed(
     let Some(desired_rows) =
         super::seeds::desired_seed_rows(terminal_cap, state, limits, diagnostics)
     else {
-        return PlanExecution::truncated(Vec::new());
+        return PlanExecution::truncated();
     };
 
     let files = match configuration_seed_files(state, &seed.filter.formats, &seed.where_globs) {
@@ -903,6 +905,8 @@ pub(super) fn execute_configuration_facts_seed(
             diagnostics.push(super::QueryExecutionState::diagnostic(
                 state.analyzer,
                 CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                    origin_paths: DiagnosticOriginPaths::Global,
+                    ambiguity_sites: Vec::new(),
                     has_non_utf8_refusal: false,
                     refusal_sites: Default::default(),
                     call_relation_facts: None,
@@ -924,11 +928,13 @@ pub(super) fn execute_configuration_facts_seed(
                 }),
                 Some(DerivationExecutionCause::Provider),
             ));
-            return PlanExecution::truncated(Vec::new());
+            return PlanExecution::truncated();
         }
     };
     if files.is_empty() && !seed.where_globs.is_empty() {
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -950,6 +956,10 @@ pub(super) fn execute_configuration_facts_seed(
     let mut rows: Vec<PipelineRow> = Vec::new();
     let mut indexes: HashMap<PipelineKey, usize> = HashMap::default();
     let mut truncated = false;
+    let mut reservations = (
+        MemoryReservation::new(state.memory_budget.clone()),
+        MemoryReservation::new(state.memory_budget.clone()),
+    );
     let mut visited_rows = 0;
     let mut reported = HashSet::default();
     for file in files {
@@ -960,7 +970,7 @@ pub(super) fn execute_configuration_facts_seed(
                 break;
             }
             super::seeds::SeedFileScanStatus::Cancelled => {
-                return PlanExecution::cancelled(Vec::new());
+                return PlanExecution::cancelled();
             }
         }
 
@@ -969,7 +979,7 @@ pub(super) fn execute_configuration_facts_seed(
                 .configuration_cache
                 .document_for(state.analyzer, &file, state.cancellation)
         else {
-            return PlanExecution::cancelled(Vec::new());
+            return PlanExecution::cancelled();
         };
         for diagnostic in snapshot.diagnostics.iter() {
             push_once(&mut reported, diagnostics, diagnostic.clone());
@@ -1065,12 +1075,16 @@ pub(super) fn execute_configuration_facts_seed(
                 &mut rows,
                 &mut indexes,
                 &mut visited_rows,
+                &mut reservations,
+                diagnostics,
                 state,
                 desired_rows,
                 || Some(PipelineValue::ConfigurationFact(value)),
             ) {
                 truncated = true;
                 diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -1097,7 +1111,7 @@ pub(super) fn execute_configuration_facts_seed(
         }
     }
 
-    PlanExecution::new(rows, truncated)
+    PlanExecution::new(rows, truncated, reservations.0)
 }
 
 #[cfg(test)]

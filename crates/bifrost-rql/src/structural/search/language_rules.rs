@@ -47,6 +47,108 @@ impl LanguageRuleMatch {
     }
 }
 
+/// The query budget a language rule charges for the usage scans it runs over
+/// files other than the one it matches. A rule calls [`Self::remaining`] to
+/// cap a scan and [`Self::charge`] with what the scan read, the way
+/// `references_of` charges its inbound scans; under a parallel seed lease the
+/// charge goes through the lease so union branches share one budget.
+pub(super) struct RuleReferenceScans<'a> {
+    pub(super) budget: &'a mut super::CodeQueryExecutionBudget,
+    pub(super) lease: Option<&'a super::FairSeedBudgetLease>,
+    pub(super) limits: super::CodeQueryExecutionLimits,
+    pub(super) diagnostics: &'a mut Vec<CodeQueryDiagnostic>,
+    pub(super) cancellation: Option<&'a crate::cancellation::CancellationToken>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReferenceScanCharge {
+    Charged,
+    Exhausted,
+    Cancelled,
+}
+
+impl RuleReferenceScans<'_> {
+    /// The scanned-file and source-byte allowance left for one scan, or
+    /// `None` once the budget is spent or a charge was refused. The refusal
+    /// lives on the shared budget, so it also stops scans for later files.
+    pub(super) fn remaining(&mut self) -> Option<(usize, usize)> {
+        if self.budget.refused_lane.is_some() {
+            return None;
+        }
+        let files = self.limits.max_scanned_files.saturating_sub(
+            self.budget
+                .scanned_files
+                .saturating_add(self.budget.call_scanned_files),
+        );
+        let bytes = self.limits.max_scanned_source_bytes.saturating_sub(
+            self.budget
+                .scanned_source_bytes
+                .saturating_add(self.budget.call_scanned_source_bytes),
+        );
+        if files == 0 || bytes == 0 {
+            let lane = usize::from(files != 0);
+            super::push_spent_budget_diagnostic(self.diagnostics, self.budget, self.limits, lane);
+            return None;
+        }
+        Some((files, bytes))
+    }
+
+    /// Charge one finished scan. A refused charge records its budget
+    /// diagnostic and its refused lane on the budget, as `references_of`
+    /// does; without a lease the budget also keeps the refused work, which
+    /// was done.
+    pub(super) fn charge(
+        &mut self,
+        scanned_files: usize,
+        scanned_source_bytes: usize,
+        examined_references: usize,
+    ) -> ReferenceScanCharge {
+        let start = *self.budget;
+        let mut projected = start;
+        let refused = super::charge_reference_scan(
+            &mut projected,
+            self.limits,
+            scanned_files,
+            scanned_source_bytes,
+            examined_references,
+        );
+        let rejected = match self.lease {
+            Some(lease) => {
+                projected.refused_lane = start.refused_lane;
+                match lease.admit(projected) {
+                    super::FairSeedBudgetAdmission::Admitted => None,
+                    super::FairSeedBudgetAdmission::Rejected(global) => Some(global),
+                    super::FairSeedBudgetAdmission::Cancelled => {
+                        return ReferenceScanCharge::Cancelled;
+                    }
+                }
+            }
+            None => refused.then_some(projected),
+        };
+        if let Some(rejected) = rejected {
+            assert!(
+                rejected.refused_lane.is_some(),
+                "a refused reference-scan charge names its lane: {rejected:?}"
+            );
+            if self.lease.is_some() {
+                self.budget.refused_lane = rejected.refused_lane;
+            } else {
+                *self.budget = rejected;
+            }
+            super::push_budget_diagnostic(
+                self.diagnostics,
+                &rejected,
+                self.limits,
+                Some(&start),
+                "reference_scan",
+            );
+            return ReferenceScanCharge::Exhausted;
+        }
+        *self.budget = projected;
+        ReferenceScanCharge::Charged
+    }
+}
+
 /// One place where a language rule could not decide its relation: an
 /// unresolved type, an unclassified exception, an unproven method family, or
 /// a workspace file whose source the rule could not read.
@@ -113,6 +215,8 @@ impl LanguageRuleMatches {
         Self {
             matches: ranges.into_iter().map(Into::into).collect(),
             diagnostics: vec![CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: super::DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,

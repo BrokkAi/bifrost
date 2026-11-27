@@ -405,6 +405,15 @@ impl brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedAnal
             brokk_bifrost_analysis::analyzer::store::selected_read::SelectedReadRecorder::new(self),
         )
     }
+    fn record_selected_source_membership(
+        &self,
+        language: Language,
+        rel_path: &str,
+        selected: bool,
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<()> {
+        brokk_bifrost_analysis::analyzer::selected_services::AnalyzerSelectedServices(self)
+            .record_selected_source_membership(language, rel_path, selected)
+    }
     fn record_selected_dependency(
         &self,
         dependency: &brokk_bifrost_analysis::analyzer::store::selected_read::SelectedDependency,
@@ -463,6 +472,13 @@ impl brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedAnal
         brokk_bifrost_analysis::analyzer::native_points::selected_analyzer_services(self)
             .record_model_authority_read(hash);
     }
+    fn record_absent_model_authority_read(
+        &self,
+        digest: Option<brokk_bifrost_analysis::analyzer::semantic::ids::StableDigest>,
+    ) {
+        brokk_bifrost_analysis::analyzer::native_points::selected_analyzer_services(self)
+            .record_absent_model_authority_read(digest);
+    }
     fn record_source_read(&self, file: &brokk_bifrost_analysis::analyzer::ProjectFile) {
         brokk_bifrost_analysis::analyzer::native_points::selected_analyzer_services(self)
             .record_source_read(file)
@@ -472,6 +488,10 @@ impl brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedAnal
 impl brokk_bifrost_analysis::analyzer::store::selected_read::SelectedReadRecording
     for PythonAnalyzer
 {
+    fn recording_active(&self) -> bool {
+        brokk_bifrost_analysis::analyzer::selected_services::AnalyzerSelectedServices(self)
+            .recording_active()
+    }
     fn capture(
         &self,
         work: &mut dyn FnMut() -> brokk_bifrost_analysis::analyzer::store::Result<()>,

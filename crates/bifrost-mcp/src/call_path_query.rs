@@ -16,8 +16,9 @@ use brokk_bifrost_tools::site_context::{SiteAdmission, SiteAdmissionRefusal, Sit
 
 use crate::flow::FlowWorkspaceState;
 use crate::flow_query::{
-    Answer, EngineReason, FlowEngine, FlowGranularity, FlowQueryResult, FlowQuestion, PairOutcome,
-    Selected, StaticCallStep, Unsupported, Witness, WitnessStep, answered_all, span_site,
+    Answer, ClosureRange, EngineReason, FlowEngine, FlowGranularity, FlowQueryResult, FlowQuestion,
+    PairOutcome, Selected, StaticCallStep, Unsupported, Witness, WitnessStep, answered_all,
+    span_site,
 };
 use crate::rql::structural::search::{CallPathCoverage, CodeQueryCompletion};
 use crate::rql::{
@@ -133,6 +134,16 @@ pub(crate) fn call_path(
                                 caller: edge.caller.clone(),
                                 static_target: edge.static_target.clone(),
                                 proof: format!("{:?}", edge.proof),
+                                via_closure: edge.via_closure.as_ref().map(|closure| {
+                                    ClosureRange {
+                                        start_byte: closure.byte_span.start,
+                                        end_byte: closure.byte_span.end,
+                                        start_line: closure.display_range.start_line,
+                                        start_column: closure.display_range.start_column,
+                                        end_line: closure.display_range.end_line,
+                                        end_column: closure.display_range.end_column,
+                                    }
+                                }),
                             }),
                         })
                     })

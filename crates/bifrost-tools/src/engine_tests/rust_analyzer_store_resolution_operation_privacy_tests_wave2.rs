@@ -505,7 +505,7 @@ use std::path::Path;
         fixture
             .store
             .conn
-            .execute(move |connection| {
+            .execute_fixture(move |connection| {
                 connection
                     .execute_batch(
                         "DROP TRIGGER source_native_declaration_bridges_no_delete_after_seal",

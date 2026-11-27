@@ -76,6 +76,54 @@ JOIN active_catalog_declaration_types AS t
   USING(source_db,shard_key,record_key)
 WHERE n.name=:name;"#;
 
+/// One declared type named `root` or below the dotted root: a sargable range
+/// over the indexed `name` (the `substr` only drops spellings that merely sort
+/// inside the range), stopping at the first row and returning its optional
+/// declaration guard so the caller can enforce target/toolchain exclusions.
+pub const TYPE_ROOT_PRESENT: &str = r#"WITH selected_names AS NOT MATERIALIZED (
+  SELECT 'durable' AS source_db,n.shard_key,n.record_key
+  FROM main.catalog_declaration_names n INDEXED BY catalog_declaration_names_lookup
+  WHERE n.name>=:root AND n.name<:high AND n.language='rust'
+    AND (n.name=:root OR substr(n.name,1,length(:low))=:low)
+  UNION ALL
+  SELECT 'session' AS source_db,n.shard_key,n.record_key
+  FROM session.catalog_declaration_names n INDEXED BY catalog_declaration_names_lookup
+  WHERE n.name>=:root AND n.name<:high AND n.language='rust'
+    AND (n.name=:root OR substr(n.name,1,length(:low))=:low)
+)
+SELECT t.source_db,t.shard_key,t.record_key,t.record_id,
+       CASE
+         WHEN json_type(t.record_json,'$.guard') IS NULL
+           OR json_type(t.record_json,'$.guard')='null' THEN NULL
+         ELSE json(json_extract(t.record_json,'$.guard'))
+       END AS guard_json
+FROM selected_names n CROSS JOIN active_catalog_declaration_types t
+  ON t.source_db=n.source_db AND t.shard_key=n.shard_key AND t.record_key=n.record_key
+LIMIT 1;"#;
+
+/// Full candidate scan for `declares_type_root` when the `LIMIT 1` probe
+/// (`TYPE_ROOT_PRESENT`) landed on a guarded declaration excluded by the
+/// shard's active target or toolchain.
+pub const TYPE_ROOT_PRESENT_ALL: &str = r#"WITH selected_names AS NOT MATERIALIZED (
+  SELECT 'durable' AS source_db,n.shard_key,n.record_key
+  FROM main.catalog_declaration_names n INDEXED BY catalog_declaration_names_lookup
+  WHERE n.name>=:root AND n.name<:high AND n.language='rust'
+    AND (n.name=:root OR substr(n.name,1,length(:low))=:low)
+  UNION ALL
+  SELECT 'session' AS source_db,n.shard_key,n.record_key
+  FROM session.catalog_declaration_names n INDEXED BY catalog_declaration_names_lookup
+  WHERE n.name>=:root AND n.name<:high AND n.language='rust'
+    AND (n.name=:root OR substr(n.name,1,length(:low))=:low)
+)
+SELECT t.source_db,t.shard_key,t.record_key,t.record_id,
+       CASE
+         WHEN json_type(t.record_json,'$.guard') IS NULL
+           OR json_type(t.record_json,'$.guard')='null' THEN NULL
+         ELSE json(json_extract(t.record_json,'$.guard'))
+       END AS guard_json
+FROM selected_names n CROSS JOIN active_catalog_declaration_types t
+  ON t.source_db=n.source_db AND t.shard_key=n.shard_key AND t.record_key=n.record_key;"#;
+
 pub const TYPE_IDENTITY_NAMES: &str = r#"SELECT n.* FROM active_catalog_declaration_names AS n
 WHERE n.source_db=:source_db AND n.shard_key=:shard_key
   AND n.record_key=:record_key AND n.identity_name=1;"#;

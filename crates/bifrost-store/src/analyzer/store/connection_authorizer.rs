@@ -49,9 +49,15 @@ fn clear_connection(tag: ConnectionTag) {
 #[cfg(any(debug_assertions, test, feature = "test-support"))]
 pub(super) fn install_writer_guard(
     conn: &Connection,
-    guard: for<'a> fn(AuthContext<'a>) -> Authorization,
+    guard: for<'a> fn(ConnectionTag, AuthContext<'a>) -> Authorization,
 ) {
-    install_guard(conn, Arc::new(guard)).expect("install sealed-family authorizer");
+    // In-memory fixture connections also need a lifetime-safe registry key.
+    if connection_tag(conn).is_none() {
+        brokk_bifrost_core::cache_db::sql_profile::install_catalog_durable(conn);
+    }
+    let tag = connection_tag(conn).expect("writer connections have a catalog tag");
+    install_guard(conn, Arc::new(move |ctx| guard(tag, ctx)))
+        .expect("install sealed-family authorizer");
 }
 
 #[cfg(any(debug_assertions, test, feature = "test-support"))]

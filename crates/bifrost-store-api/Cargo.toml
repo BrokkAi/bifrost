@@ -1,0 +1,31 @@
+[package]
+name = "brokk-bifrost-store-api"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Storage-neutral analyzer store contracts for brokk-bifrost"
+readme = "README.md"
+publish = true
+exclude = ["tests/**"]
+
+[lints]
+workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.15.5" }
+brokk-bifrost-semantic = { path = "../bifrost-semantic", version = "=0.15.5" }
+git2 = { version = "0.20.2", default-features = false }
+uuid = { version = "1.23.0", features = ["v4"] }
+workspace-hack.workspace = true
+
+[dev-dependencies]
+brokk-bifrost-core = { path = "../bifrost-core", version = "=0.15.5", features = ["test-support"] }
+brokk-bifrost-test-macros = { path = "../bifrost-test-macros" }

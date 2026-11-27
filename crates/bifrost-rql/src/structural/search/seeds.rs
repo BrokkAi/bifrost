@@ -62,10 +62,13 @@ pub(super) fn scan_seed_file(
     SeedFileScanStatus::Scanned
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn record_seed_row(
     rows: &mut Vec<PipelineRow>,
     indexes: &mut HashMap<PipelineKey, usize>,
     visited_rows: &mut usize,
+    reservations: &mut (MemoryReservation, MemoryReservation),
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
     state: &mut QueryExecutionState<'_>,
     desired_rows: usize,
     value: impl FnOnce() -> Option<PipelineValue>,
@@ -75,8 +78,21 @@ pub(super) fn record_seed_row(
     }
     *visited_rows = (*visited_rows).saturating_add(1);
     state.budget.pipeline_rows = state.budget.pipeline_rows.saturating_add(1);
-    if let Some(value) = value() {
-        insert_pipeline_row(rows, indexes, value, Vec::new(), false);
+    if let Some(value) = value()
+        && let Err(exceeded) = insert_pipeline_row_budgeted(
+            rows,
+            indexes,
+            value,
+            Vec::new(),
+            false,
+            &mut reservations.0,
+            &mut reservations.1,
+            &mut state.seed_cache,
+        )
+    {
+        push_memory_budget_diagnostic(diagnostics, exceeded, "seed_scan");
+        state.mark_execution_dependent();
+        return false;
     }
     true
 }
@@ -423,6 +439,22 @@ pub(super) fn prepare_seed_access(
                         access.retained_bytes.saturating_add(index.retained_bytes());
                 }
             }
+            if state.scope.seed_files().is_some()
+                && let Some(selected_files) = files
+                && !selected_files.iter().all(|file| {
+                    index.file(file).is_some()
+                        && matches!(
+                            provider.structural_file_read_key(file),
+                            Some(brokk_bifrost_analysis::analyzer::ReadKey::File { .. })
+                        )
+                })
+            {
+                return scan_access(
+                    state,
+                    scoped_file_count,
+                    Some("snapshot index does not contain every selected provider file"),
+                );
+            }
             let selection = index.select(
                 plan.structural_access(),
                 files,
@@ -752,29 +784,56 @@ pub(super) fn push_unanalyzed_embedding_diagnostics(
     where_globs: &QueryPathScope,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) {
-    if state.scope.seed_files().is_some() || state.scope.workspace_files().is_some() {
+    // A scope-document evaluation names the templates its document admits;
+    // any other restricted execution leaves the report to its coordinator.
+    let scoped_templates = state.scope.scoped_template_files();
+    if (state.scope.seed_files().is_some() || state.scope.workspace_files().is_some())
+        && scoped_templates.is_none()
+    {
         return;
     }
-    let embedded = Language::ANALYZABLE
-        .into_iter()
-        .filter(|language| languages.is_empty() || languages.contains(language))
-        .flat_map(|language| {
-            language
-                .reference_only_sibling_extensions()
-                .iter()
-                .map(move |extension| (*extension, language))
-        })
-        .collect::<Vec<_>>();
+    let embedded = reference_only_embeddings(languages);
     if embedded.is_empty() {
         return;
     }
-    let files = match state.analyzer.project().all_files_shared() {
+    let embedded_extension = |path: &std::path::Path| {
+        path.extension().is_some_and(|extension| {
+            embedded
+                .iter()
+                .any(|(embedding, _)| extension.eq_ignore_ascii_case(embedding))
+        })
+    };
+    let gap = |file: &ProjectFile| {
+        let extension = file.rel_path().extension()?.to_str()?.to_ascii_lowercase();
+        let (_, language) = embedded
+            .iter()
+            .find(|(embedding, _)| *embedding == extension)?;
+        let path = rel_path_string(file);
+        if !where_globs.matches(&path) {
+            return None;
+        }
+        Some(unanalyzed_embedding_diagnostic(
+            &path,
+            &extension,
+            *language,
+            attributed_rows_path(file),
+        ))
+    };
+    // A scope-document evaluation reports the templates its document admitted
+    // when the scope was prepared, not a second live listing.
+    if let Some(admitted) = scoped_templates {
+        diagnostics.extend(admitted.iter().filter_map(gap));
+        return;
+    }
+    let files = match workspace_template_listing(state.workspace, state.analyzer) {
         Ok(files) => files,
         Err(error) => {
             state.mark_execution_dependent();
             diagnostics.push(QueryExecutionState::diagnostic(
                 state.analyzer,
                 CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -798,49 +857,223 @@ pub(super) fn push_unanalyzed_embedding_diagnostics(
             return;
         }
     };
-    for file in files.iter() {
-        let Some(extension) = file
-            .rel_path()
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .map(str::to_ascii_lowercase)
-        else {
-            continue;
-        };
-        let Some((_, language)) = embedded
+    diagnostics.extend(
+        files
             .iter()
-            .find(|(embedding, _)| *embedding == extension)
-        else {
-            continue;
-        };
-        let path = rel_path_string(file);
-        if !where_globs.matches(&path) {
-            continue;
-        }
-        diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-            has_non_utf8_refusal: false,
-            refusal_sites: Default::default(),
-            call_relation_facts: None,
-            uses_omissions: Vec::new(),
-            incompleteness: brokk_bifrost_rql::Incompleteness::Content,
-            related: Vec::new(),
-            source: None,
-            code: CodeQueryDiagnosticCode::MissingStructuralAdapter,
-            impact: CodeQueryDiagnosticImpact::Incomplete,
-            branch: Vec::new(),
-            language: language.config_label(),
-            message: format!(
-                "no adapter reads {} code embedded in .{extension} files; {path} was not searched",
-                language.config_label()
-            ),
-            exhausted_roots: Vec::new(),
-            withheld_rows_path: Some(path),
-            step_index: None,
-            step_op: None,
-            no_rows_reason: None,
-            cause_codes: Vec::new(),
-        }));
+            .filter(|file| embedded_extension(file.rel_path()))
+            .filter_map(gap),
+    );
+}
+
+/// Coherent workspace file listing for embedded-template discovery.
+/// Prefers the workspace generation's immutable membership listing when
+/// available (keeping unsliced whole runs, sliced unit merges, PolicyScopeDocument,
+/// and Option III resident runs on the exact same snapshot without triggering
+/// a live worktree scan on warm hosts), and falls back to
+/// `analyzer.project().all_files_shared()`.
+pub fn workspace_template_listing(
+    workspace: Option<&crate::analyzer::WorkspaceAnalyzer>,
+    analyzer: &dyn IAnalyzer,
+) -> std::io::Result<Arc<std::collections::BTreeSet<ProjectFile>>> {
+    if let Some(project) =
+        workspace.and_then(|workspace| workspace.dependency_discovery_project().ok())
+    {
+        return project.all_files_shared();
     }
+    analyzer.project().all_files_shared()
+}
+
+pub(super) fn reference_only_embeddings(languages: &[Language]) -> Vec<(&'static str, Language)> {
+    Language::ANALYZABLE
+        .into_iter()
+        .filter(|language| languages.is_empty() || languages.contains(language))
+        .flat_map(|language| {
+            language
+                .reference_only_sibling_extensions()
+                .iter()
+                .map(move |extension| (*extension, language))
+        })
+        .collect()
+}
+
+pub(super) fn unanalyzed_embedding_diagnostic(
+    path: &str,
+    extension: &str,
+    language: Language,
+    withheld_rows_path: Option<String>,
+) -> CodeQueryDiagnostic {
+    CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::for_language(language),
+        ambiguity_sites: Vec::new(),
+        has_non_utf8_refusal: false,
+        refusal_sites: Default::default(),
+        call_relation_facts: None,
+        uses_omissions: Vec::new(),
+        incompleteness: brokk_bifrost_rql::Incompleteness::Content,
+        related: Vec::new(),
+        source: None,
+        code: CodeQueryDiagnosticCode::MissingStructuralAdapter,
+        impact: CodeQueryDiagnosticImpact::Incomplete,
+        branch: Vec::new(),
+        language: language.config_label(),
+        message: format!(
+            "no adapter reads {} code embedded in .{extension} files; {} was not searched",
+            language.config_label(),
+            bounded_path_text(path)
+        ),
+        exhausted_roots: Vec::new(),
+        withheld_rows_path,
+        step_index: None,
+        step_op: None,
+        no_rows_reason: None,
+        cause_codes: Vec::new(),
+    })
+}
+
+/// `path` for a diagnostic message, keeping the message within the policy
+/// report's prose limit: a valid nested path can approach the filesystem's
+/// own limit. A longer path keeps its last part, which names the file, behind
+/// an ellipsis, followed by a digest of the whole path, so two long paths that
+/// share their last part still give distinct messages (policy reports
+/// de-duplicate diagnostics by message). `withheld_rows_path` still carries
+/// the whole path when attributed.
+fn bounded_path_text(path: &str) -> std::borrow::Cow<'_, str> {
+    const MAX_PATH_TEXT_BYTES: usize = 1_024;
+    const _: () = assert!(
+        MAX_PATH_TEXT_BYTES + 128
+            < brokk_bifrost_core::bounded_output::MAX_DIAGNOSTIC_MESSAGE_BYTES
+    );
+    if path.len() <= MAX_PATH_TEXT_BYTES {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let mut start = path.len() - MAX_PATH_TEXT_BYTES;
+    while !path.is_char_boundary(start) {
+        start += 1;
+    }
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(path.as_bytes());
+    let digest = digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    std::borrow::Cow::Owned(format!("...{} (path sha256 {digest}...)", &path[start..]))
+}
+
+/// One source file that admission refused for its content: an overlong
+/// structural line, a rejected proof, or a size budget. A binary file is not
+/// source, so its refusal is membership, never a gap.
+pub(super) struct RefusedSource {
+    /// Workspace-relative path.
+    pub(super) path: String,
+    pub(super) file: ProjectFile,
+    /// The refused blob, which a reported gap records as its read.
+    pub(super) blob: git2::Oid,
+    /// The language of the analyzer that refused it.
+    pub(super) owner: Language,
+    refusal: &'static str,
+}
+
+/// The workspace's refused source files, read once per plan.
+pub(super) fn refused_sources(analyzer: &dyn IAnalyzer) -> Vec<RefusedSource> {
+    use brokk_bifrost_core::analyzer::query_batch::{
+        KnownNonIndexedReason, SourceAdmissionRefusalCode,
+    };
+    let root = analyzer.project().root();
+    analyzer
+        .known_refused_sources()
+        .into_iter()
+        .filter_map(|(owner, refused)| {
+            let KnownNonIndexedReason::SourceAdmissionRefused { code, blob_oid } =
+                *refused.reason()
+            else {
+                unreachable!("known_refused_sources returns only admission refusals")
+            };
+            let refusal = match code {
+                SourceAdmissionRefusalCode::Binary => return None,
+                SourceAdmissionRefusalCode::StructuralLine => "an overlong structural line",
+                SourceAdmissionRefusalCode::ProofRejected => "a rejected admission proof",
+                SourceAdmissionRefusalCode::Budget => "a size budget",
+            };
+            let file = ProjectFile::new(root, refused.path());
+            Some(RefusedSource {
+                path: rel_path_string(&file),
+                file,
+                blob: blob_oid,
+                owner,
+                refusal,
+            })
+        })
+        .collect()
+}
+
+/// Whether a seed's language and path scope covers `source`, selecting the
+/// file by `selected_as`: the language the seed family would have selected it
+/// by. The structural seed enumerates each provider's owned files, including
+/// adopted include fragments, so it selects by the owner's language; the
+/// other families select analyzed files by extension (`seed_scan_files`).
+pub(super) fn seed_covers_refused_source(
+    source: &RefusedSource,
+    selected_as: Language,
+    languages: &[Language],
+    where_globs: &QueryPathScope,
+) -> bool {
+    (languages.is_empty() || languages.contains(&selected_as)) && where_globs.matches(&source.path)
+}
+
+/// Record the read a reported gap depends on: the refused file's blob. A
+/// gap changes only when that file's content changes (it becomes admitted)
+/// or the file set changes, which seed enumeration's own inventory reads
+/// already cover; a whole-language scope read would invalidate every
+/// product on any edit.
+pub(super) fn record_refused_source_read(analyzer: &dyn IAnalyzer, source: &RefusedSource) {
+    // Only a capture needs the read; without one, nothing resolves the
+    // file's parse variant (which may read a refused C# file again).
+    if !crate::analyzer::read_attribution_records_reads(|| analyzer.read_ledger_attached()) {
+        return;
+    }
+    let variant = brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
+        analyzer.selected_parse_variant(&source.file)
+    });
+    match variant {
+        Some(variant) => analyzer.record_read(crate::analyzer::ReadKey::file(
+            source.owner,
+            source.path.clone(),
+            source.blob,
+            variant,
+        )),
+        None => analyzer.record_unattributed_read(),
+    }
+}
+
+/// The `source_admission_refused` gap naming `source`, attributed to its file.
+pub(super) fn refused_source_gap(source: &RefusedSource) -> CodeQueryDiagnostic {
+    CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
+        has_non_utf8_refusal: false,
+        refusal_sites: Default::default(),
+        call_relation_facts: None,
+        uses_omissions: Vec::new(),
+        incompleteness: brokk_bifrost_rql::Incompleteness::Content,
+        related: Vec::new(),
+        source: None,
+        code: CodeQueryDiagnosticCode::SourceAdmissionRefused,
+        impact: CodeQueryDiagnosticImpact::Incomplete,
+        branch: Vec::new(),
+        language: source.owner.config_label(),
+        message: format!(
+            "source admission refused {} for {}; it was not searched",
+            bounded_path_text(&source.path),
+            source.refusal
+        ),
+        exhausted_roots: Vec::new(),
+        // The seed could only gain or change rows in this refused file.
+        withheld_rows_path: attributed_rows_path(&source.file),
+        step_index: None,
+        step_op: None,
+        no_rows_reason: None,
+        cause_codes: Vec::new(),
+    })
 }
 
 /// Whether one file is inside a seed's declared language and path scope.
@@ -894,14 +1127,29 @@ pub(super) fn provider_scope_files(
         let count = files.len();
         return (files, count);
     };
+    // Owned files, as `structural_files` gives the whole execution: an adopted
+    // include fragment belongs to the provider that adopted it (#14695). A
+    // file no extension claims is the provider's only when the provider or
+    // analyzer adopted it (an O(1) ownership lookup in its indexed snapshot);
+    // an explicitly scoped fragment nothing includes was never adopted, and
+    // the whole scan skips it too.
+    let belongs_to_provider = |file: &&ProjectFile| {
+        crate::analyzer::common::language_for_file(file) == language
+            || provider.structural_claims_file(file)
+            || (crate::analyzer::languages::analyzed_file_language(file) == language
+                && state.analyzer.owns_source_file(file))
+    };
     let files = seed_files
         .iter()
-        .filter(|file| crate::analyzer::common::language_for_file(file) == language)
+        .filter(belongs_to_provider)
         .cloned()
         .collect();
     let count = workspace_files
         .iter()
-        .filter(|file| crate::analyzer::common::language_for_file(file) == language)
+        .filter(|file| {
+            crate::analyzer::languages::analyzed_file_language(file) == language
+                || provider.structural_claims_file(file)
+        })
         .count();
     (files, count)
 }
@@ -922,7 +1170,7 @@ pub(super) fn execute_occurrence_seed(
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> PlanExecution {
     let Some(desired_rows) = desired_seed_rows(terminal_cap, state, limits, diagnostics) else {
-        return PlanExecution::truncated(Vec::new());
+        return PlanExecution::truncated();
     };
 
     push_unanalyzed_embedding_diagnostics(state, &seed.languages, &seed.where_globs, diagnostics);
@@ -931,6 +1179,10 @@ pub(super) fn execute_occurrence_seed(
     let mut rows: Vec<PipelineRow> = Vec::new();
     let mut indexes: HashMap<PipelineKey, usize> = HashMap::default();
     let mut truncated = false;
+    let mut reservations = (
+        MemoryReservation::new(state.memory_budget.clone()),
+        MemoryReservation::new(state.memory_budget.clone()),
+    );
     let mut visited_rows = 0;
     for file in files {
         match scan_seed_file(state, limits, diagnostics) {
@@ -939,7 +1191,7 @@ pub(super) fn execute_occurrence_seed(
                 truncated = true;
                 break;
             }
-            SeedFileScanStatus::Cancelled => return PlanExecution::cancelled(Vec::new()),
+            SeedFileScanStatus::Cancelled => return PlanExecution::cancelled(),
         }
 
         let Some(result) = state.occurrence_cache.rows_for_file(
@@ -948,16 +1200,18 @@ pub(super) fn execute_occurrence_seed(
             &seed.filter,
             state.cancellation,
         ) else {
-            return PlanExecution::cancelled(Vec::new());
+            return PlanExecution::cancelled();
         };
         state
             .occurrence_cache
-            .report_completeness(&file, &result, &seed.filter, diagnostics);
+            .report_local_completeness(&file, &result, &seed.filter, diagnostics);
         for row in occurrences::select_rows(&result, &seed.filter) {
             if !record_seed_row(
                 &mut rows,
                 &mut indexes,
                 &mut visited_rows,
+                &mut reservations,
+                diagnostics,
                 state,
                 desired_rows,
                 || {
@@ -968,6 +1222,8 @@ pub(super) fn execute_occurrence_seed(
             ) {
                 truncated = true;
                 diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -994,7 +1250,7 @@ pub(super) fn execute_occurrence_seed(
         }
     }
 
-    PlanExecution::new(rows, truncated)
+    PlanExecution::new(rows, truncated, reservations.0)
 }
 
 /// Which lexical-environment row family a seed scan produces.
@@ -1019,7 +1275,7 @@ pub(super) fn execute_environment_seed(
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> PlanExecution {
     let Some(desired_rows) = desired_seed_rows(terminal_cap, state, limits, diagnostics) else {
-        return PlanExecution::truncated(Vec::new());
+        return PlanExecution::truncated();
     };
 
     push_unanalyzed_embedding_diagnostics(state, languages, where_globs, diagnostics);
@@ -1032,6 +1288,10 @@ pub(super) fn execute_environment_seed(
     let mut rows: Vec<PipelineRow> = Vec::new();
     let mut indexes: HashMap<PipelineKey, usize> = HashMap::default();
     let mut truncated = false;
+    let mut reservations = (
+        MemoryReservation::new(state.memory_budget.clone()),
+        MemoryReservation::new(state.memory_budget.clone()),
+    );
     let mut visited_rows = 0_usize;
     for file in files {
         match scan_seed_file(state, limits, diagnostics) {
@@ -1040,19 +1300,30 @@ pub(super) fn execute_environment_seed(
                 truncated = true;
                 break;
             }
-            SeedFileScanStatus::Cancelled => return PlanExecution::cancelled(Vec::new()),
+            SeedFileScanStatus::Cancelled => return PlanExecution::cancelled(),
         }
 
         let result = state
             .environment_cache
             .environment_for(state.analyzer, &file);
-        state
-            .environment_cache
-            .report_completeness(&file, &result, required_axes, diagnostics);
+        let diagnostic_start = diagnostics.len();
+        state.environment_cache.report_local_completeness(
+            &file,
+            &result,
+            required_axes,
+            diagnostics,
+        );
+        if matches!(kind, EnvironmentSeedKind::Bindings(_)) {
+            state.environment_cache.record_binding_seed_gap(
+                &file,
+                &result,
+                &diagnostics[diagnostic_start..],
+            );
+        }
         let joined_scopes = state.environment_cache.joined_scopes(state.analyzer, &file);
-        let values: Vec<(PipelineValue, bool)> = match kind {
-            EnvironmentSeedKind::Scopes(filter) => environment::select_scopes(&result, filter)
-                .map(|index| {
+        let values: Box<dyn Iterator<Item = (PipelineValue, bool)> + '_> = match kind {
+            EnvironmentSeedKind::Scopes(filter) => {
+                Box::new(environment::select_scopes(&result, filter).map(|index| {
                     (
                         PipelineValue::LexicalScope(ScopeValue {
                             file: file.clone(),
@@ -1063,10 +1334,10 @@ pub(super) fn execute_environment_seed(
                             .as_ref()
                             .is_none_or(|joined| joined.contains(&index)),
                     )
-                })
-                .collect(),
-            EnvironmentSeedKind::Bindings(filter) => environment::select_bindings(&result, filter)
-                .map(|index| {
+                }))
+            }
+            EnvironmentSeedKind::Bindings(filter) => {
+                Box::new(environment::select_bindings(&result, filter).map(|index| {
                     (
                         PipelineValue::Binding(BindingValue {
                             file: file.clone(),
@@ -1077,20 +1348,24 @@ pub(super) fn execute_environment_seed(
                         }),
                         true,
                     )
-                })
-                .collect(),
+                }))
+            }
         };
         for (value, retain) in values {
             if !record_seed_row(
                 &mut rows,
                 &mut indexes,
                 &mut visited_rows,
+                &mut reservations,
+                diagnostics,
                 state,
                 desired_rows,
                 || retain.then_some(value),
             ) {
                 truncated = true;
                 diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -1117,7 +1392,7 @@ pub(super) fn execute_environment_seed(
         }
     }
 
-    PlanExecution::new(rows, truncated)
+    PlanExecution::new(rows, truncated, reservations.0)
 }
 
 pub(super) enum MaterializationSeedKind<'a> {
@@ -1140,7 +1415,7 @@ pub(super) fn execute_materialization_seed(
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> PlanExecution {
     let Some(desired_rows) = desired_seed_rows(terminal_cap, state, limits, diagnostics) else {
-        return PlanExecution::truncated(Vec::new());
+        return PlanExecution::truncated();
     };
 
     push_unanalyzed_embedding_diagnostics(state, languages, where_globs, diagnostics);
@@ -1153,6 +1428,10 @@ pub(super) fn execute_materialization_seed(
     let mut rows: Vec<PipelineRow> = Vec::new();
     let mut indexes: HashMap<PipelineKey, usize> = HashMap::default();
     let mut truncated = false;
+    let mut reservations = (
+        MemoryReservation::new(state.memory_budget.clone()),
+        MemoryReservation::new(state.memory_budget.clone()),
+    );
     let mut visited_rows = 0;
     for file in files {
         match scan_seed_file(state, limits, diagnostics) {
@@ -1161,7 +1440,7 @@ pub(super) fn execute_materialization_seed(
                 truncated = true;
                 break;
             }
-            SeedFileScanStatus::Cancelled => return PlanExecution::cancelled(Vec::new()),
+            SeedFileScanStatus::Cancelled => return PlanExecution::cancelled(),
         }
 
         let result = state
@@ -1170,41 +1449,41 @@ pub(super) fn execute_materialization_seed(
         state
             .materialization_cache
             .report_completeness(&file, &result, required_axes, diagnostics);
-        let values: Vec<PipelineValue> = match kind {
-            MaterializationSeedKind::GenerationSites(filter) => {
-                materialization::select_generation_sites(&result, filter)
-                    .map(|index| {
-                        PipelineValue::GenerationSite(materialization::GenerationSiteValue {
-                            file: file.clone(),
-                            result: Arc::clone(&result),
-                            index,
-                        })
+        let values: Box<dyn Iterator<Item = PipelineValue> + '_> = match kind {
+            MaterializationSeedKind::GenerationSites(filter) => Box::new(
+                materialization::select_generation_sites(&result, filter).map(|index| {
+                    PipelineValue::GenerationSite(materialization::GenerationSiteValue {
+                        file: file.clone(),
+                        result: Arc::clone(&result),
+                        index,
                     })
-                    .collect()
-            }
-            MaterializationSeedKind::Exports(filter) => {
-                materialization::select_exports(&result, filter)
-                    .map(|index| {
-                        PipelineValue::Export(materialization::ExportValue {
-                            file: file.clone(),
-                            result: Arc::clone(&result),
-                            index,
-                        })
+                }),
+            ),
+            MaterializationSeedKind::Exports(filter) => Box::new(
+                materialization::select_exports(&result, filter).map(|index| {
+                    PipelineValue::Export(materialization::ExportValue {
+                        file: file.clone(),
+                        result: Arc::clone(&result),
+                        index,
                     })
-                    .collect()
-            }
+                }),
+            ),
         };
         for value in values {
             if !record_seed_row(
                 &mut rows,
                 &mut indexes,
                 &mut visited_rows,
+                &mut reservations,
+                diagnostics,
                 state,
                 desired_rows,
                 || Some(value),
             ) {
                 truncated = true;
                 diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -1231,7 +1510,7 @@ pub(super) fn execute_materialization_seed(
         }
     }
 
-    PlanExecution::new(rows, truncated)
+    PlanExecution::new(rows, truncated, reservations.0)
 }
 
 pub(super) fn execute_path_seed(
@@ -1244,7 +1523,7 @@ pub(super) fn execute_path_seed(
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> PlanExecution {
     let Some(desired_rows) = desired_seed_rows(terminal_cap, state, limits, diagnostics) else {
-        return PlanExecution::truncated(Vec::new());
+        return PlanExecution::truncated();
     };
 
     push_unanalyzed_embedding_diagnostics(state, languages, where_globs, diagnostics);
@@ -1253,6 +1532,10 @@ pub(super) fn execute_path_seed(
     let mut rows: Vec<PipelineRow> = Vec::new();
     let mut indexes: HashMap<PipelineKey, usize> = HashMap::default();
     let mut truncated = false;
+    let mut reservations = (
+        MemoryReservation::new(state.memory_budget.clone()),
+        MemoryReservation::new(state.memory_budget.clone()),
+    );
     let mut visited_rows = 0;
     for file in files {
         match scan_seed_file(state, limits, diagnostics) {
@@ -1261,7 +1544,7 @@ pub(super) fn execute_path_seed(
                 truncated = true;
                 break;
             }
-            SeedFileScanStatus::Cancelled => return PlanExecution::cancelled(Vec::new()),
+            SeedFileScanStatus::Cancelled => return PlanExecution::cancelled(),
         }
 
         let Some(result) =
@@ -1269,7 +1552,7 @@ pub(super) fn execute_path_seed(
                 .path_cache
                 .paths_for(state.analyzer, &file, false, state.cancellation)
         else {
-            return PlanExecution::cancelled(Vec::new());
+            return PlanExecution::cancelled();
         };
         state.path_cache.report_completeness(
             state.analyzer,
@@ -1278,7 +1561,7 @@ pub(super) fn execute_path_seed(
             PATH_QUERY_AXES,
             diagnostics,
         );
-        let values: Vec<PipelineValue> = result
+        let values = result
             .paths
             .iter()
             .enumerate()
@@ -1293,19 +1576,22 @@ pub(super) fn execute_path_seed(
                     result: Arc::clone(&result),
                     index,
                 })
-            })
-            .collect();
+            });
         for value in values {
             if !record_seed_row(
                 &mut rows,
                 &mut indexes,
                 &mut visited_rows,
+                &mut reservations,
+                diagnostics,
                 state,
                 desired_rows,
                 || Some(value),
             ) {
                 truncated = true;
                 diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -1332,7 +1618,7 @@ pub(super) fn execute_path_seed(
         }
     }
 
-    PlanExecution::new(rows, truncated)
+    PlanExecution::new(rows, truncated, reservations.0)
 }
 /// Report a file whose recovered syntax could hide a node `seed` selects
 /// (#3777). The file is still searched: a row found in it is real, but no row
@@ -1396,6 +1682,8 @@ fn push_recovered_syntax_diagnostic(
         message.push_str(&line);
     }
     diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
         has_non_utf8_refusal: false,
         refusal_sites: Default::default(),
         call_relation_facts: None,
@@ -1409,9 +1697,9 @@ fn push_recovered_syntax_diagnostic(
         language: language.config_label(),
         message,
         exhausted_roots: Vec::new(),
-        // A node recovery removed lies in this file, so every row the
-        // diagnostic withholds is a row of it (#11673).
-        withheld_rows_path: Some(rel_path_string(file)),
+        // Recovery can only change the presence or value of seed rows
+        // in this file (#11673).
+        withheld_rows_path: attributed_rows_path(file),
         step_index: None,
         step_op: None,
         no_rows_reason: None,
@@ -1488,9 +1776,11 @@ pub(super) fn collect_comparison_chain_operators(
     (step() && !wanted.is_empty() && domains.len() == wanted.len()).then_some(domains)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_comparison_chain_roles_diagnostic(
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     seed: &CodeQuerySeed,
+    seed_value_local: bool,
     file: &ProjectFile,
     facts: &FileFacts,
     provider: &dyn StructuralFactProvider,
@@ -1683,6 +1973,8 @@ fn push_comparison_chain_roles_diagnostic(
     }
     // No matcher or capture state was evaluated by this negative proof.
     diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -1706,7 +1998,7 @@ fn push_comparison_chain_roles_diagnostic(
             ranges.iter(),
         ),
         exhausted_roots: Vec::new(),
-        withheld_rows_path: None,
+        withheld_rows_path: seed_value_local.then(|| attributed_rows_path(file)).flatten(),
  step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
     }));
     SeedFileScanStatus::Scanned
@@ -1719,11 +2011,41 @@ pub(super) fn execute_seed(
     limits: CodeQueryExecutionLimits,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
 ) -> PlanExecution {
-    let cache_key = if state.scope.sink_sites.is_some() {
-        format!("reached-sink:{}", seed.canonical_cache_key())
-    } else {
-        seed.canonical_cache_key()
+    let mut seed_diagnostics = Vec::new();
+    let result = {
+        let mut scoped = state.enter_isolated_reporting_scope();
+        execute_seed_in_scope(
+            seed,
+            terminal_cap,
+            &mut scoped,
+            limits,
+            &mut seed_diagnostics,
+        )
     };
+    for diagnostic in seed_diagnostics {
+        if diagnostic.code == CodeQueryDiagnosticCode::ExecutionBudgetExhausted {
+            render::merge_budget_diagnostic(diagnostics, diagnostic);
+        } else {
+            diagnostics.push(diagnostic);
+        }
+    }
+    result
+}
+
+fn execute_seed_in_scope(
+    seed: &CodeQuerySeed,
+    terminal_cap: Option<usize>,
+    state: &mut QueryExecutionState<'_>,
+    limits: CodeQueryExecutionLimits,
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+) -> PlanExecution {
+    let cache_key = state.seed_memo_enabled.then(|| {
+        if state.scope.sink_sites.is_some() {
+            format!("reached-sink:{}", seed.canonical_cache_key())
+        } else {
+            seed.canonical_cache_key()
+        }
+    });
     let parallel_budget = state.parallel_seed_budget.clone();
     if parallel_budget.is_some() {
         debug_assert!(
@@ -1741,34 +2063,58 @@ pub(super) fn execute_seed(
     let budget_cap = pipeline_limit.saturating_sub(state.budget.pipeline_rows);
     let desired_rows = terminal_cap.unwrap_or(budget_cap).min(budget_cap);
     let capped_by_budget = terminal_cap.is_none_or(|cap| budget_cap <= cap);
-    if let Some(cached) = state
-        .seed_cache
-        .read(&memo_attribution(state.analyzer), |cache| {
-            cache.get(&cache_key).cloned()
-        })
-    {
+    let mut replay_reservation = MemoryReservation::new(state.memory_budget.clone());
+    let cached = cache_key.as_ref().and_then(|cache_key| {
+        state
+            .seed_cache
+            .read(&memo_attribution(state.analyzer), |cache| {
+                let cached = cache.get(cache_key)?;
+                let mut rows = Vec::new();
+                let mut refusal = None;
+                for row in cached.rows.iter().take(desired_rows) {
+                    if let Err(exceeded) = replay_reservation.reserve(row.tracked_bytes) {
+                        refusal = Some(exceeded);
+                        break;
+                    }
+                    rows.push(row.clone());
+                }
+                Some((
+                    rows,
+                    cached.rows.len(),
+                    cached.complete,
+                    cached.truncated,
+                    cached.diagnostics.clone(),
+                    refusal,
+                ))
+            })
+    });
+    if let Some((rows, cached_len, complete, cached_truncated, cached_diagnostics, None)) = cached {
         if let Some(profile) = &mut state.cache_profile {
-            profile
-                .seed_result
-                .record_hit(cached.complete, cached.rows.len());
+            profile.seed_result.record_hit(complete, cached_len);
         }
-        diagnostics.extend(cached.diagnostics);
-        let mut rows = cached.rows;
-        let locally_capped = capped_by_budget && rows.len() > desired_rows;
-        let truncated = cached.truncated || locally_capped;
-        rows.truncate(desired_rows);
+        diagnostics.extend(cached_diagnostics);
+        let locally_capped = capped_by_budget && cached_len > desired_rows;
+        let truncated = cached_truncated || locally_capped;
         state.budget.pipeline_rows = state.budget.pipeline_rows.saturating_add(rows.len());
         if locally_capped {
             push_pipeline_budget_diagnostic(diagnostics, &state.budget);
         }
-        return PlanExecution::new(rows, truncated);
+        return PlanExecution::new(rows, truncated, replay_reservation);
+    } else if cached.is_some() {
+        // Replay itself needs a second copy. Release the partial replay and
+        // rebuild from the seed with the memo's charge returned to the grant.
+        drop(cached);
+        replay_reservation.release_all();
+        state.evict_seed_cache();
     }
-    if let Some(profile) = &mut state.cache_profile {
+    if cache_key.is_some()
+        && let Some(profile) = &mut state.cache_profile
+    {
         profile.seed_result.record_miss();
     }
     if desired_rows == 0 {
         push_pipeline_budget_diagnostic(diagnostics, &state.budget);
-        return PlanExecution::truncated(Vec::new());
+        return PlanExecution::truncated();
     }
 
     let diagnostic_start = diagnostics.len();
@@ -1809,9 +2155,9 @@ pub(super) fn execute_seed(
             .cancellation
             .is_some_and(CancellationToken::is_cancelled)
         {
-            return PlanExecution::cancelled(Vec::new());
+            return PlanExecution::cancelled();
         }
-        let language = crate::analyzer::common::language_for_file(file);
+        let language = crate::analyzer::languages::analyzed_file_language(file);
         let requested = seed.languages.is_empty() || seed.languages.contains(&language);
         if requested && file_matches_globs(file, seed) {
             scoped_languages.insert(language);
@@ -1836,6 +2182,8 @@ pub(super) fn execute_seed(
                 .into_iter()
                 .map(|diagnostic| {
                     CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                        origin_paths: DiagnosticOriginPaths::Global,
+                        ambiguity_sites: Vec::new(),
                         has_non_utf8_refusal: false,
                         refusal_sites: Default::default(),
                         call_relation_facts: None,
@@ -1939,10 +2287,41 @@ pub(super) fn execute_seed(
             provider_scope_files(state, provider, language, workspace_files);
         files.retain(|file| file_matches_globs(file, seed));
         files.sort();
-        if !files.is_empty() || explicitly_requested {
+        let had_files = !files.is_empty();
+        let mut force_scan = false;
+        if state.scope.seed_files().is_some() {
+            let domain_proof = provider.structural_selected_seed_domain_proof(&files);
+            force_scan = domain_proof.requires_scan;
+            if !domain_proof.excluded_selected_files.is_empty() {
+                let ledger_attached =
+                    brokk_bifrost_analysis::analyzer::read_attribution_records_reads(|| {
+                        state.analyzer.read_ledger_attached()
+                    });
+                for file in &domain_proof.excluded_selected_files {
+                    if let Some(key) = provider.structural_file_read_key(file) {
+                        state.analyzer.record_read_obligation(&key);
+                        if ledger_attached {
+                            state.analyzer.record_read(key);
+                        }
+                    } else if ledger_attached {
+                        state.analyzer.record_unattributed_read();
+                    }
+                }
+                files.retain(|file| !domain_proof.excluded_selected_files.contains(file));
+            }
+            if domain_proof
+                .gaps
+                .iter()
+                .any(|gap| gap.execution_cause().is_some())
+            {
+                state.analyzer.mark_execution_dependent();
+            }
+            fold_query_read_incompleteness(diagnostics, domain_proof.gaps);
+        }
+        if had_files || explicitly_requested {
             diagnostics.extend(unsupported_features());
         }
-        let access = if files.is_empty() {
+        let access = if files.is_empty() || force_scan {
             SeedStructuralAccess::Scan
         } else {
             prepare_seed_access(
@@ -1965,6 +2344,8 @@ pub(super) fn execute_seed(
             && (explicitly_requested || scoped_languages.contains(&language))
         {
             diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -2012,9 +2393,11 @@ pub(super) fn execute_seed(
 
     let probing_budget = capped_by_budget;
     let match_cap = desired_rows.saturating_add(usize::from(probing_budget));
-    let mut pending: Vec<PendingMatch> = Vec::new();
+    let mut pending: Vec<(PendingMatch, usize)> = Vec::new();
+    let mut seed_reservation = MemoryReservation::new(state.memory_budget.clone());
     let mut truncated = false;
-    let mut cache_complete = state.cache_profile.as_ref().map(|_| true);
+    let mut cache_complete = (cache_key.is_some() && state.cache_profile.is_some()).then_some(true);
+    let seed_value_local = super::execution::seed_is_value_local(seed);
     let signature_incomplete = super::super::matcher::CallableSignatureIncomplete::default();
     'candidates: for (_path, language, provider, file, access) in candidates {
         signature_incomplete
@@ -2024,7 +2407,7 @@ pub(super) fn execute_seed(
             .cancellation
             .is_some_and(CancellationToken::is_cancelled)
         {
-            return PlanExecution::cancelled(Vec::new());
+            return PlanExecution::cancelled();
         }
         // A Rust impl member or an out-of-line C++ member can be owned by a
         // type declaration in another file, so the owner's `inside_decl` name
@@ -2111,7 +2494,7 @@ pub(super) fn execute_seed(
                     break;
                 }
                 FairSeedBudgetSharedAdmission::Cancelled => {
-                    return PlanExecution::cancelled(Vec::new());
+                    return PlanExecution::cancelled();
                 }
             }
         } else if !state.seed_scan_ledger.scanned.contains(&ledger_key) {
@@ -2266,7 +2649,7 @@ pub(super) fn execute_seed(
                         break;
                     }
                     FairSeedBudgetAdmission::Cancelled => {
-                        return PlanExecution::cancelled(Vec::new());
+                        return PlanExecution::cancelled();
                     }
                 }
             } else {
@@ -2289,7 +2672,7 @@ pub(super) fn execute_seed(
                         break;
                     }
                     FairSeedBudgetSharedAdmission::Cancelled => {
-                        return PlanExecution::cancelled(Vec::new());
+                        return PlanExecution::cancelled();
                     }
                 }
             }
@@ -2382,6 +2765,7 @@ pub(super) fn execute_seed(
         match push_comparison_chain_roles_diagnostic(
             diagnostics,
             seed,
+            seed_value_local,
             &file,
             &facts,
             provider,
@@ -2389,7 +2773,7 @@ pub(super) fn execute_seed(
             limits,
         ) {
             SeedFileScanStatus::Scanned => {}
-            SeedFileScanStatus::Cancelled => return PlanExecution::cancelled(Vec::new()),
+            SeedFileScanStatus::Cancelled => return PlanExecution::cancelled(),
             SeedFileScanStatus::BudgetExhausted => {
                 truncated = true;
                 cache_complete = cache_complete.map(|_| false);
@@ -2424,11 +2808,20 @@ pub(super) fn execute_seed(
                             )
                         }
                         (Language::Java, LanguageRule::Java(rule)) => {
+                            let mut scans = super::language_rules::RuleReferenceScans {
+                                budget: &mut state.budget,
+                                lease: state.parallel_seed_budget.as_ref(),
+                                limits,
+                                diagnostics,
+                                cancellation: state.cancellation,
+                            };
                             java_language_rules::matches_for_file(
                                 analyzer,
                                 &file,
                                 relation_source,
                                 rule,
+                                &mut scans,
+                                &mut state.java_write_sites,
                             )
                         }
                         (Language::JavaScript | Language::TypeScript, LanguageRule::Js(rule)) => {
@@ -2495,6 +2888,7 @@ pub(super) fn execute_seed(
                 &mut state.environment_cache,
                 &file,
                 &facts,
+                seed_value_local,
                 diagnostics,
             )
         } else {
@@ -2607,6 +3001,19 @@ pub(super) fn execute_seed(
         )
         .unwrap_or(u64::MAX);
         let mut examined = 0u64;
+        let mut file_reservation = MemoryReservation::new(state.memory_budget.clone());
+        let mut byte_refusal = None;
+        let mut admit = |matched: &FactMatch| {
+            let bytes = memory_accounting::seed_row_bytes(&file, matched);
+            let bytes = bytes.saturating_add(std::mem::size_of::<(PendingMatch, usize)>());
+            if let Err(exceeded) =
+                reserve_query_bytes(&mut state.seed_cache, &mut file_reservation, bytes)
+            {
+                byte_refusal = Some(exceeded);
+                return false;
+            }
+            true
+        };
         let matches = if indexed_file.is_some()
             || scoped_candidates.is_some()
             || demanded_candidates.is_some()
@@ -2625,6 +3032,7 @@ pub(super) fn execute_seed(
                 provider.structural_recorded_argument_modes(),
                 state.cancellation,
                 max_examined_facts,
+                &mut admit,
             );
             if let Some(profile) = &mut state.profile {
                 profile.access_path.examined_fact_nodes = profile
@@ -2654,10 +3062,11 @@ pub(super) fn execute_seed(
                 provider.structural_recorded_argument_modes(),
                 state.cancellation,
                 max_examined_facts,
+                &mut admit,
             )
         };
         if signature_incomplete.cancelled.get() {
-            return PlanExecution::cancelled(Vec::new());
+            return PlanExecution::cancelled();
         }
         let extra = usize::try_from(
             examined.saturating_sub(u64::try_from(already_charged).unwrap_or(u64::MAX)),
@@ -2682,7 +3091,7 @@ pub(super) fn execute_seed(
                         break;
                     }
                     FairSeedBudgetAdmission::Cancelled => {
-                        return PlanExecution::cancelled(Vec::new());
+                        return PlanExecution::cancelled();
                     }
                 }
             } else if brokk_bifrost_core::analyzer::work_budget::LimitedCounter::from_usage(
@@ -2707,24 +3116,6 @@ pub(super) fn execute_seed(
             }
             state.budget.fact_nodes = projected.fact_nodes;
         }
-        let matches = if let Some(ranges) = &custom_ranges {
-            language_rule_matches(&facts, matches, ranges)
-        } else {
-            matches
-        };
-        // Only surviving fact matches become query-lifetime proof owners.
-        // Reject a positive role before any pipeline row can leave this file.
-        let matches = matches
-            .into_iter()
-            .filter(|matched| match &matched.selected_pattern_source {
-                super::SelectedPatternSourceEvidence::Admitted(proof) => state
-                    .semantic
-                    .as_mut()
-                    .expect("selected source proof has a workspace context")
-                    .retain_selected_pattern_source(&file, proof),
-                _ => true,
-            })
-            .collect::<Vec<_>>();
         let unknown_sites = signature_incomplete
             .qualifying_type_sites
             .borrow_mut()
@@ -2740,6 +3131,8 @@ pub(super) fn execute_seed(
                 .reported_range
                 .unwrap_or_else(|| facts.node(site.node).range);
             diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -2755,7 +3148,16 @@ pub(super) fn execute_seed(
                 impact: CodeQueryDiagnosticImpact::Incomplete,
                 branch: Vec::new(), language: language.config_label(),
                 message: "qualifying-type could not prove this site's associated qualifier and every deciding type component".to_owned(),
-                exhausted_roots: Vec::new(), withheld_rows_path: (site.reported_range.is_none() && seed.positive_capture_names().is_empty()).then(|| crate::path_utils::workspace_relative_slash_path(file.rel_path())), step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
+                exhausted_roots: Vec::new(),
+                // Only local, unprojected sites can guarantee that all affected
+                // row presence and values are confined to this file. Keep the
+                // workspace-relative slash spelling so same-site union
+                // discharge still matches native Unix filenames; Except
+                // withholding re-validates portability via WorkspaceRelativePath.
+                withheld_rows_path: (site.reported_range.is_none()
+                    && seed.positive_capture_names().is_empty())
+                .then(|| crate::path_utils::workspace_relative_slash_path(file.rel_path())),
+                step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
             }));
         }
         for (owner, role, coverage) in signature_incomplete
@@ -2770,6 +3172,8 @@ pub(super) fn execute_seed(
                 _ => "unknown".to_string(),
             };
             diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -2790,7 +3194,8 @@ pub(super) fn execute_seed(
                     role.label(),
                 ),
                 exhausted_roots: Vec::new(),
-                withheld_rows_path: None,
+                // Ordered-role matching can affect only seed rows in this file.
+                withheld_rows_path: attributed_rows_path(&file),
  step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
             }));
         }
@@ -2811,6 +3216,8 @@ pub(super) fn execute_seed(
                 _ => "unknown".to_string(),
             };
             diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -2833,18 +3240,92 @@ pub(super) fn execute_seed(
                     max.map_or_else(|| "unbounded".to_string(), |max| max.to_string()),
                 ),
                 exhausted_roots: Vec::new(),
-                withheld_rows_path: None,
+                // The role count can affect only seed rows in this file.
+                withheld_rows_path: attributed_rows_path(&file),
  step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
             }));
         }
-        if let Some(lease) = &parallel_budget {
-            for fact_match in matches {
+        if seed_value_local {
+            // A value-local seed inspects only this file's facts, so these
+            // content gaps can affect only its rows. A nonportable native path
+            // still yields `None` and fails closed globally.
+            if signature_incomplete
+                .duplicate_dictionary_key_unrecorded
+                .replace(false)
+            {
+                diagnostics.push(duplicate_dictionary_key_unrecorded_diagnostic(
+                    attributed_rows_path(&file),
+                ));
+            }
+            if signature_incomplete
+                .string_literal_value_unrecorded
+                .replace(false)
+            {
+                diagnostics.push(string_literal_value_unrecorded_diagnostic(
+                    attributed_rows_path(&file),
+                ));
+            }
+            if signature_incomplete.role_target_unrecorded.replace(false) {
+                diagnostics.push(role_target_unrecorded_diagnostic(attributed_rows_path(
+                    &file,
+                )));
+            }
+            if signature_incomplete.role_absence_uncertified.replace(false) {
+                diagnostics.push(role_absence_uncertified_diagnostic(
+                    signature_incomplete
+                        .uncertified_role_absences
+                        .borrow_mut()
+                        .drain(..),
+                    attributed_rows_path(&file),
+                ));
+            }
+            if signature_incomplete.each_incomplete.replace(false) {
+                diagnostics.push(each_incomplete_diagnostic(attributed_rows_path(&file)));
+            }
+            if signature_incomplete.argument_mode_unrecorded.replace(false) {
+                diagnostics.push(argument_mode_unrecorded_diagnostic(attributed_rows_path(
+                    &file,
+                )));
+            }
+            if signature_incomplete.local_value_unresolved.replace(false) {
+                diagnostics.push(local_value_unresolved_diagnostic(attributed_rows_path(
+                    &file,
+                )));
+            }
+        }
+        let file_match_bytes = file_reservation.bytes();
+        let custom = custom_ranges.is_some();
+        let admitted: Box<dyn Iterator<Item = FactMatch> + '_> = match &custom_ranges {
+            Some(ranges) => Box::new(iter_language_rule_matches(&facts, &matches, ranges)),
+            None => {
+                file_reservation.take_into(&mut seed_reservation);
+                Box::new(matches.into_iter())
+            }
+        };
+        if let Some(exceeded) = byte_refusal {
+            push_memory_budget_diagnostic(diagnostics, exceeded, "seed_scan");
+            state.mark_execution_dependent();
+            truncated = true;
+            cache_complete = cache_complete.map(|_| false);
+        }
+        let mut retained_bytes = 0usize;
+        for fact_match in admitted {
+            if let super::SelectedPatternSourceEvidence::Admitted(proof) =
+                &fact_match.selected_pattern_source
+                && !state
+                    .semantic
+                    .as_mut()
+                    .expect("selected source proof has a workspace context")
+                    .retain_selected_pattern_source(&file, proof)
+            {
+                continue;
+            }
+            if let Some(lease) = &parallel_budget {
                 let mut projected = state.budget;
                 projected.pipeline_rows = projected.pipeline_rows.saturating_add(1);
                 match lease.admit(projected) {
                     FairSeedBudgetAdmission::Admitted => {
-                        state.budget.pipeline_rows = projected.pipeline_rows;
-                        pending.push((language, file.clone(), Arc::clone(&facts), fact_match));
+                        state.budget.pipeline_rows = projected.pipeline_rows
                     }
                     FairSeedBudgetAdmission::Rejected(_) => {
                         push_pipeline_budget_diagnostic(diagnostics, &lease.budget_before_branch());
@@ -2852,17 +3333,32 @@ pub(super) fn execute_seed(
                         cache_complete = cache_complete.map(|_| false);
                         break 'candidates;
                     }
-                    FairSeedBudgetAdmission::Cancelled => {
-                        return PlanExecution::cancelled(Vec::new());
-                    }
+                    FairSeedBudgetAdmission::Cancelled => return PlanExecution::cancelled(),
                 }
             }
-        } else {
-            pending.extend(
-                matches
-                    .into_iter()
-                    .map(|fact_match| (language, file.clone(), Arc::clone(&facts), fact_match)),
-            );
+            let bytes = memory_accounting::seed_row_bytes(&file, &fact_match);
+            let pending_bytes = bytes.saturating_add(std::mem::size_of::<(PendingMatch, usize)>());
+            if custom
+                && let Err(exceeded) =
+                    reserve_query_bytes(&mut state.seed_cache, &mut seed_reservation, pending_bytes)
+            {
+                push_memory_budget_diagnostic(diagnostics, exceeded, "seed_scan");
+                state.mark_execution_dependent();
+                truncated = true;
+                cache_complete = cache_complete.map(|_| false);
+                break 'candidates;
+            }
+            retained_bytes = retained_bytes.saturating_add(pending_bytes);
+            pending.push((
+                (language, file.clone(), Arc::clone(&facts), fact_match),
+                bytes,
+            ));
+        }
+        if !custom {
+            seed_reservation.release(file_match_bytes - retained_bytes);
+        }
+        if byte_refusal.is_some() {
+            break;
         }
         if parallel_budget.is_none() && pending.len() >= match_cap {
             // The cap stopped the scan before the remaining candidates were
@@ -2874,6 +3370,8 @@ pub(super) fn execute_seed(
     }
     if signature_incomplete.visibility_unrecorded.get() {
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -2893,6 +3391,8 @@ pub(super) fn execute_seed(
     }
     if signature_incomplete.parameter_types_unrecorded.get() {
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -2914,45 +3414,15 @@ pub(super) fn execute_seed(
         .duplicate_dictionary_key_unrecorded
         .get()
     {
-        diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-                has_non_utf8_refusal: false,
-                refusal_sites: Default::default(),
-                call_relation_facts: None,
-                uses_omissions: Vec::new(),
-            incompleteness: brokk_bifrost_rql::Incompleteness::Content,
-            related: Vec::new(),
-            source: None,
-            code: CodeQueryDiagnosticCode::UnsupportedStructuralFeature,
-            impact: CodeQueryDiagnosticImpact::Incomplete,
-            branch: Vec::new(),
-            language: "workspace",
-            message: "duplicate dictionary-key equality is incomplete because at least one Python key form is unsupported".to_string(),
-            exhausted_roots: Vec::new(),
-            withheld_rows_path: None,
- step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
-        }));
+        diagnostics.push(duplicate_dictionary_key_unrecorded_diagnostic(None));
     }
     if signature_incomplete.string_literal_value_unrecorded.get() {
-        diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-                has_non_utf8_refusal: false,
-                refusal_sites: Default::default(),
-                call_relation_facts: None,
-                uses_omissions: Vec::new(),
-            incompleteness: brokk_bifrost_rql::Incompleteness::Content,
-            related: Vec::new(),
-            source: None,
-            code: CodeQueryDiagnosticCode::UnsupportedStructuralFeature,
-            impact: CodeQueryDiagnosticImpact::Incomplete,
-            branch: Vec::new(),
-            language: "workspace",
-            message: "decoded string-value comparison is incomplete because at least one selected value is non-literal or uses an unsupported literal form".to_string(),
-            exhausted_roots: Vec::new(),
-            withheld_rows_path: None,
- step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
-        }));
+        diagnostics.push(string_literal_value_unrecorded_diagnostic(None));
     }
     if signature_incomplete.selection_application_undecided.get() {
         diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -2971,119 +3441,28 @@ pub(super) fn execute_seed(
         }));
     }
     if signature_incomplete.role_target_unrecorded.get() {
-        diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-                has_non_utf8_refusal: false,
-                refusal_sites: Default::default(),
-                call_relation_facts: None,
-                uses_omissions: Vec::new(),
-            incompleteness: brokk_bifrost_rql::Incompleteness::Content,
-            related: Vec::new(),
-            source: None,
-            code: CodeQueryDiagnosticCode::UnsupportedStructuralFeature,
-            impact: CodeQueryDiagnosticImpact::Incomplete,
-            branch: Vec::new(),
-            language: "workspace",
-            message: "structural role-target matching is incomplete because a selected target has no normalized fact for the requested predicate".to_string(),
-            exhausted_roots: Vec::new(),
-            withheld_rows_path: None,
- step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
-        }));
+        diagnostics.push(role_target_unrecorded_diagnostic(None));
     }
     if signature_incomplete.role_absence_uncertified.get() {
-        let roles = signature_incomplete
-            .uncertified_role_absences
-            .borrow()
-            .iter()
-            .map(|role| role.label())
-            .collect::<Vec<_>>();
-        diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-                has_non_utf8_refusal: false,
-                refusal_sites: Default::default(),
-                call_relation_facts: None,
-                uses_omissions: Vec::new(),
-            incompleteness: brokk_bifrost_rql::Incompleteness::Content,
-            related: Vec::new(),
-            source: None,
-            code: CodeQueryDiagnosticCode::UnsupportedStructuralFeature,
-            impact: CodeQueryDiagnosticImpact::Incomplete,
-            branch: Vec::new(),
-            language: "workspace",
-            message: format!(
-                "structural role absence is incomplete because the language adapter does not certify that it records every {roles:?} edge, so a fact without the edge may still have it"
-            ),
-            exhausted_roots: Vec::new(),
-            withheld_rows_path: None,
- step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
-        }));
+        diagnostics.push(role_absence_uncertified_diagnostic(
+            signature_incomplete
+                .uncertified_role_absences
+                .borrow_mut()
+                .drain(..),
+            None,
+        ));
     }
     if signature_incomplete.each_incomplete.get() {
-        diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-            has_non_utf8_refusal: false,
-            refusal_sites: Default::default(),
-            call_relation_facts: None,
-            uses_omissions: Vec::new(),
-            incompleteness: brokk_bifrost_rql::Incompleteness::Content,
-            related: Vec::new(),
-            source: None,
-            code: CodeQueryDiagnosticCode::UnsupportedStructuralFeature,
-            impact: CodeQueryDiagnosticImpact::Incomplete,
-            branch: Vec::new(),
-            language: "workspace",
-            message: "each pattern is incomplete because its subtree contains recovered syntax"
-                .to_string(),
-            exhausted_roots: Vec::new(),
-            withheld_rows_path: None,
-            step_index: None,
-            step_op: None,
-            no_rows_reason: None,
-            cause_codes: Vec::new(),
-        }));
+        diagnostics.push(each_incomplete_diagnostic(None));
     }
     if signature_incomplete.argument_mode_unrecorded.get() {
-        diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-            has_non_utf8_refusal: false,
-            refusal_sites: Default::default(),
-            call_relation_facts: None,
-            uses_omissions: Vec::new(),
-            incompleteness: brokk_bifrost_rql::Incompleteness::Content,
-            related: Vec::new(),
-            source: None,
-            code: CodeQueryDiagnosticCode::UnsupportedStructuralFeature,
-            impact: CodeQueryDiagnosticImpact::Incomplete,
-            branch: Vec::new(),
-            language: "workspace",
-            message:
-                "argument-mode is incomplete because the adapter does not record a requested mode"
-                    .to_string(),
-            exhausted_roots: Vec::new(),
-            withheld_rows_path: None,
-            step_index: None,
-            step_op: None,
-            no_rows_reason: None,
-            cause_codes: Vec::new(),
-        }));
+        diagnostics.push(argument_mode_unrecorded_diagnostic(None));
     }
     if signature_incomplete.fact_budget_exhausted.get() {
         push_matcher_budget_diagnostic(diagnostics, &state.budget, &signature_incomplete);
     }
     if signature_incomplete.local_value_unresolved.get() {
-        diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
-                has_non_utf8_refusal: false,
-                refusal_sites: Default::default(),
-                call_relation_facts: None,
-                uses_omissions: Vec::new(),
-            incompleteness: brokk_bifrost_rql::Incompleteness::Content,
-            related: Vec::new(),
-            source: None,
-            code: CodeQueryDiagnosticCode::UnsupportedStructuralFeature,
-            impact: CodeQueryDiagnosticImpact::Incomplete,
-            branch: Vec::new(),
-            language: "python",
-            message: "Python local-value matching could not prove a unique direct assignment guaranteed before the read and exact normalized RHS for at least one selected variable read".to_string(),
-            exhausted_roots: Vec::new(),
-            withheld_rows_path: None,
- step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
-        }));
+        diagnostics.push(local_value_unresolved_diagnostic(None));
     }
     if selected_index_content
         .iter()
@@ -3096,6 +3475,8 @@ pub(super) fn execute_seed(
             "workspace content changed during structural posting replay".to_string()
         });
         diagnostics.push(super::QueryExecutionState::diagnostic(analyzer, CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -3121,30 +3502,36 @@ pub(super) fn execute_seed(
             push_pipeline_budget_diagnostic(diagnostics, &state.budget);
         }
     }
-    let rows = pending
-        .into_iter()
-        .map(|(language, file, facts, fact_match)| {
-            let seed = Arc::new(SeedMatch {
-                language,
-                file,
-                facts,
-                fact_match,
-                python_import: None,
-            });
-            PipelineRow {
-                call_path_evidence: None,
-                value: PipelineValue::StructuralMatch(Arc::clone(&seed)),
-                traces: vec![PipelineTrace {
-                    window_order: None,
-                    branch: Vec::new(),
-                    seed,
-                    steps: Vec::new(),
-                }],
-                provenance_truncated: false,
-                row_projection: Vec::new(),
-            }
-        })
-        .collect::<Vec<_>>();
+    let mut rows = Vec::with_capacity(pending.len());
+    for ((language, file, facts, fact_match), _) in pending {
+        let mut seed = SeedMatch {
+            language,
+            file,
+            facts,
+            fact_match,
+            python_import: None,
+            memory: Default::default(),
+        };
+        seed.take_charge(&mut seed_reservation);
+        let seed = Arc::new(seed);
+        let value = PipelineValue::StructuralMatch(Arc::clone(&seed));
+        let traces = vec![PipelineTrace {
+            window_order: None,
+            branch: Vec::new(),
+            seed,
+            steps: None,
+            tracked_bytes: std::mem::size_of::<PipelineTrace>(),
+        }];
+        rows.push(PipelineRow {
+            call_path_evidence: None,
+            value,
+            traces,
+            provenance_truncated: false,
+            row_projection: Vec::new(),
+            tracked_bytes: std::mem::size_of::<PipelineRow>()
+                + std::mem::size_of::<PipelineTrace>(),
+        });
+    }
     let cache_complete = cache_complete.map(|complete| {
         complete
             && !truncated
@@ -3155,23 +3542,34 @@ pub(super) fn execute_seed(
     if parallel_budget.is_none() {
         state.budget.pipeline_rows = state.budget.pipeline_rows.saturating_add(rows.len());
     }
-    state
-        .seed_cache
-        .read_mut(&memo_attribution(state.analyzer), |cache| {
-            cache.insert(
-                cache_key,
-                CachedSeedExecution {
-                    rows: rows.clone(),
-                    diagnostics: diagnostics[diagnostic_start..].to_vec(),
-                    truncated,
-                    complete: cache_complete,
-                },
-            )
-        });
-    if let Some(profile) = &mut state.cache_profile {
-        profile.seed_result.record_build(cache_complete);
+    let mut execution = PlanExecution::new(rows, truncated, seed_reservation);
+    execution.release_discarded_rows();
+    // Parallel branches share the parent grant and cannot evict each other's memos.
+    if let Some(cache_key) = cache_key
+        && parallel_budget.is_none()
+        && let Ok(cache_reservation) = state
+            .memory_budget
+            .try_reserve(execution.reservation.bytes())
+    {
+        state
+            .seed_cache
+            .read_mut(&memo_attribution(state.analyzer), |cache| {
+                cache.insert(
+                    cache_key,
+                    CachedSeedExecution {
+                        rows: execution.rows.clone(),
+                        _reservation: cache_reservation,
+                        diagnostics: diagnostics[diagnostic_start..].to_vec(),
+                        truncated,
+                        complete: cache_complete,
+                    },
+                )
+            });
+        if let Some(profile) = &mut state.cache_profile {
+            profile.seed_result.record_build(cache_complete);
+        }
     }
-    PlanExecution::new(rows, truncated)
+    execution
 }
 
 /// Retain the normalized roots selected by a language relation and carry its
@@ -3183,27 +3581,125 @@ pub(super) fn language_rule_matches(
     matches: Vec<FactMatch>,
     ranges: &[super::language_rules::LanguageRuleMatch],
 ) -> Vec<FactMatch> {
-    ranges
-        .iter()
-        .filter_map(|range| {
-            let mut fact_match = matches
-                .iter()
-                .filter(|fact_match| {
-                    range_contains(facts.node(fact_match.node).range, range.select)
-                })
-                .min_by_key(|fact_match| {
-                    let fact = facts.node(fact_match.node).range;
-                    fact.end_byte.saturating_sub(fact.start_byte)
-                })
-                .cloned()?;
-            fact_match.reported_range = Some(range.report);
-            fact_match.heuristic = range.heuristic;
-            fact_match.selected_pattern_source = range.selected_pattern_source.clone();
-            Some(fact_match)
-        })
-        .collect()
+    iter_language_rule_matches(facts, &matches, ranges).collect()
+}
+
+fn iter_language_rule_matches<'a>(
+    facts: &'a FileFacts,
+    matches: &'a [FactMatch],
+    ranges: &'a [super::language_rules::LanguageRuleMatch],
+) -> impl Iterator<Item = FactMatch> + 'a {
+    ranges.iter().filter_map(move |range| {
+        let mut fact_match = matches
+            .iter()
+            .filter(|fact_match| range_contains(facts.node(fact_match.node).range, range.select))
+            .min_by_key(|fact_match| {
+                let fact = facts.node(fact_match.node).range;
+                fact.end_byte.saturating_sub(fact.start_byte)
+            })
+            .cloned()?;
+        fact_match.reported_range = Some(range.report);
+        fact_match.heuristic = range.heuristic;
+        fact_match.selected_pattern_source = range.selected_pattern_source.clone();
+        Some(fact_match)
+    })
 }
 
 fn range_contains(outer: Range, inner: Range) -> bool {
     outer.start_byte <= inner.start_byte && inner.end_byte <= outer.end_byte
+}
+
+fn unsupported_structural_feature_diagnostic(
+    language: &'static str,
+    message: impl Into<String>,
+    withheld_rows_path: Option<String>,
+) -> CodeQueryDiagnostic {
+    CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        origin_paths: DiagnosticOriginPaths::Global,
+        ambiguity_sites: Vec::new(),
+        has_non_utf8_refusal: false,
+        refusal_sites: Default::default(),
+        call_relation_facts: None,
+        uses_omissions: Vec::new(),
+        incompleteness: brokk_bifrost_rql::Incompleteness::Content,
+        related: Vec::new(),
+        source: None,
+        code: CodeQueryDiagnosticCode::UnsupportedStructuralFeature,
+        impact: CodeQueryDiagnosticImpact::Incomplete,
+        branch: Vec::new(),
+        language,
+        message: message.into(),
+        exhausted_roots: Vec::new(),
+        withheld_rows_path,
+        step_index: None,
+        step_op: None,
+        no_rows_reason: None,
+        cause_codes: Vec::new(),
+    })
+}
+
+fn duplicate_dictionary_key_unrecorded_diagnostic(
+    withheld_rows_path: Option<String>,
+) -> CodeQueryDiagnostic {
+    unsupported_structural_feature_diagnostic(
+        "workspace",
+        "duplicate dictionary-key equality is incomplete because at least one Python key form is unsupported",
+        withheld_rows_path,
+    )
+}
+
+fn string_literal_value_unrecorded_diagnostic(
+    withheld_rows_path: Option<String>,
+) -> CodeQueryDiagnostic {
+    unsupported_structural_feature_diagnostic(
+        "workspace",
+        "decoded string-value comparison is incomplete because at least one selected value is non-literal or uses an unsupported literal form",
+        withheld_rows_path,
+    )
+}
+
+fn role_target_unrecorded_diagnostic(withheld_rows_path: Option<String>) -> CodeQueryDiagnostic {
+    unsupported_structural_feature_diagnostic(
+        "workspace",
+        "structural role-target matching is incomplete because a selected target has no normalized fact for the requested predicate",
+        withheld_rows_path,
+    )
+}
+
+fn role_absence_uncertified_diagnostic(
+    roles: impl Iterator<Item = Role>,
+    withheld_rows_path: Option<String>,
+) -> CodeQueryDiagnostic {
+    let roles = roles.map(Role::label).collect::<Vec<_>>();
+    unsupported_structural_feature_diagnostic(
+        "workspace",
+        format!(
+            "structural role absence is incomplete because the language adapter does not certify that it records every {roles:?} edge, so a fact without the edge may still have it"
+        ),
+        withheld_rows_path,
+    )
+}
+
+fn each_incomplete_diagnostic(withheld_rows_path: Option<String>) -> CodeQueryDiagnostic {
+    unsupported_structural_feature_diagnostic(
+        "workspace",
+        "each pattern is incomplete because its subtree contains recovered syntax",
+        withheld_rows_path,
+    )
+}
+
+fn argument_mode_unrecorded_diagnostic(withheld_rows_path: Option<String>) -> CodeQueryDiagnostic {
+    unsupported_structural_feature_diagnostic(
+        "workspace",
+        "argument-mode is incomplete because the adapter does not record a requested mode",
+        withheld_rows_path,
+    )
+}
+
+fn local_value_unresolved_diagnostic(withheld_rows_path: Option<String>) -> CodeQueryDiagnostic {
+    unsupported_structural_feature_diagnostic(
+        "python",
+        "Python local-value matching could not prove a unique direct assignment guaranteed before the read and exact normalized RHS for at least one selected variable read",
+        withheld_rows_path,
+    )
 }

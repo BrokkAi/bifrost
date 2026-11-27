@@ -199,6 +199,7 @@ mod python_extraction_tests {
             )
             .expect("register external summary fixture");
         let request = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION"))
@@ -309,6 +310,52 @@ mod python_extraction_tests {
                 "{outcome:#?}"
             );
         }
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15180: each dispatched call of one request parsed its whole file again"
+    )]
+    fn one_request_parses_a_file_once_for_exact_dispatch() {
+        let source = "def helper():\n    return 1\n\ndef first():\n    return helper()\n\ndef second():\n    return helper()\n";
+        let fixture = AnalyzerFixture::new_for_language(Language::Python, &[("calls.py", source)]);
+        let file = ProjectFile::new(fixture.project_root(), "calls.py");
+        let cancellation = CancellationToken::default();
+        let artifact = fixture
+            .analyzer
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+            )
+            .expect("Python semantic materialization runs")
+            .available_value()
+            .cloned()
+            .expect("Python semantic artifact is available");
+        let calls = brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::test_support::calls_in_source_order(&artifact);
+        assert_eq!(calls.len(), 2, "one call in each caller");
+        let analyzer = fixture.analyzer.analyzer();
+        let _request = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(analyzer);
+        let targets = calls
+            .iter()
+            .map(|call| {
+                // The typestate compiler builds one provider per operation, and
+                // each resolved call opens its own dispatch session, so the
+                // parse must outlive both.
+                let oracle = fixture.analyzer.semantic_oracle_provider();
+                let outcome = oracle
+                    .resolve_call(
+                        call,
+                        &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+                    )
+                    .expect("exact dispatch runs");
+                dispatch_target_shape(&outcome)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(targets[0].len(), 1, "{targets:#?}");
+        assert_eq!(targets[0], targets[1], "both calls select the helper");
+        assert_eq!(
+            brokk_bifrost_analysis::analyzer::usages::call_relations::dispatch_syntax_parses_for_test(),
+            1
+        );
     }
     #[test]
     fn complete_receiver_hint_displaces_only_a_syntax_derived_python_external_arm() {
@@ -1043,6 +1090,7 @@ pub(super) mod runtime_fixture {
             )
             .unwrap();
         let activation = SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: vec![],
             bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),

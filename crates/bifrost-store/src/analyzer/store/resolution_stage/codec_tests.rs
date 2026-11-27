@@ -81,6 +81,7 @@ fn round_trip(path: &PartialPath) -> PartialPath {
         encode_node(path.end().node()),
         &encode_path(path).unwrap(),
     )
+    .unwrap()
 }
 
 #[test]
@@ -360,16 +361,22 @@ fn malformed_nested_cells_and_cancelled_completion_are_rejected() {
     }
     for invalid in [
         "null",
+        "123",
+        "[null]",
         "[[]]",
+        "[[\"bogus\",0]]",
+        "[[0,\"bogus\"]]",
+        "[[2,0,\"bogus\"]]",
         "[[8,0]]",
         "[[0,-1]]",
         "[[1,0,0]]",
         "[[2,0]]",
         "[[6,-1]]",
     ] {
+        let result = decode_completion(Some(invalid));
         assert!(
-            std::panic::catch_unwind(|| decode_completion(Some(invalid))).is_err(),
-            "invalid completion {invalid}"
+            matches!(&result, Err(error) if error.is_corrupt()),
+            "invalid completion {invalid}: {result:?}"
         );
     }
     let cancelled = ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]);
@@ -415,4 +422,53 @@ fn nested_paths_round_trip_against_original_structured_values() {
             *canonical.start()
         );
     }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#15587: reserved unmounted completion coordinates panicked local ID decoding"
+)]
+fn unmounted_completion_coordinates_fail_closed() {
+    let payload = i64::from(BindingFragmentId::unmounted().ordinal()) << 32;
+    for tag in [0, 1] {
+        let cell = json!([[tag, payload]]).to_string();
+        let error = decode_completion(Some(&cell)).unwrap_err();
+        assert!(error.is_corrupt(), "{error:?}");
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#15587: a negative persisted witness candidate outcome panicked the stage reader"
+)]
+fn negative_witness_candidate_outcomes_fail_closed() {
+    let path = runtime_path([None; 3], ResolutionCompletion::Complete);
+    for outcome in [i64::MIN, -1] {
+        let mut body: Value = serde_json::from_str(&encode_path(&path).unwrap()).unwrap();
+        body[9] = json!([[1, 0, outcome]]);
+        let error = decode_path(
+            encode_node(path.start().node()),
+            encode_node(path.end().node()),
+            &body.to_string(),
+        )
+        .unwrap_err();
+        assert!(error.is_corrupt(), "{error:?}");
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#15587: an unknown persisted witness step tag panicked the stage reader"
+)]
+fn unknown_witness_step_tags_fail_closed() {
+    let path = runtime_path([None; 3], ResolutionCompletion::Complete);
+    let mut body: Value = serde_json::from_str(&encode_path(&path).unwrap()).unwrap();
+    body[9] = json!([[99, 0, 0]]);
+    let error = decode_path(
+        encode_node(path.start().node()),
+        encode_node(path.end().node()),
+        &body.to_string(),
+    )
+    .unwrap_err();
+    assert!(error.is_corrupt(), "{error:?}");
 }

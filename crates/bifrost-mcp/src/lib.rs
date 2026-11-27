@@ -32,6 +32,7 @@ pub mod mcp_text;
 pub mod ordered_transport;
 mod output_schemas;
 mod project_watcher;
+mod revision_record;
 pub mod rmcp_host;
 pub mod scoped_project;
 pub mod searchtools_service;
@@ -40,6 +41,10 @@ pub mod tool_arguments;
 #[cfg(test)]
 #[path = "../../../test-support/git.rs"]
 pub(crate) mod test_git_support;
+
+#[cfg(test)]
+#[path = "../../../test-support/ignore_home.rs"]
+pub(crate) mod test_ignore_home;
 
 pub use project_watcher::{ChangeDelta, ProjectChangeWatcher};
 pub use searchtools_service::{

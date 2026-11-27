@@ -21,6 +21,12 @@ pub enum RequestEntryKey {
     /// This request's Python definition answers, one per selected site
     /// (#13847).
     PythonDefinitionAnswers,
+    /// This request's exact dispatch syntax, one parse per file (#15180).
+    DispatchSyntax,
+    /// This request's Rust inert-Drop gap proofs (#13871).
+    InertDropQueryMemo,
+    /// This request's opt-in composition admitted-pattern relation deltas (#10213).
+    AdmittedPatternDeltas,
     /// The source allocation is retained by the entry's value, so its address
     /// cannot be reused while this request owns its selection.
     WorkspaceSelection {
@@ -114,6 +120,12 @@ pub struct OuterRequest {
     id: u64,
     entries: Mutex<HashMap<RequestEntryKey, Arc<dyn Any + Send + Sync>>>,
     resources: Mutex<Resources>,
+    /// Incomplete-read reasons of inputs this request pinned. A handful at
+    /// most: one per gap of the request's pinned selections.
+    pinned_read_incompleteness: Mutex<Vec<super::query_read_incomplete::QueryReadIncomplete>>,
+    /// The request's private listing observations. They belong to the request
+    /// itself, so any context or worker that attaches this request shares them.
+    listings: super::carried_context::RequestListingsHandle,
 }
 
 /// A borrow of one initialized entry in its original request.
@@ -244,11 +256,47 @@ impl OuterRequest {
             id,
             entries: Mutex::new(HashMap::new()),
             resources: Mutex::new(Resources::default()),
+            pinned_read_incompleteness: Mutex::new(Vec::new()),
+            listings: super::carried_context::RequestListingsHandle::fresh(),
         })
     }
 
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Record that `reason` describes an input this request pinned, such as a
+    /// gap of the one JVM dependency selection the request reads. Every read
+    /// of that input in this request reports the same reason, so an answer
+    /// that carries it holds for the rest of this request and for no other
+    /// (#14711). A reason nobody pinned stays an ordinary execution failure,
+    /// which a retry in the same request may not repeat.
+    pub fn pin_read_incompleteness(
+        &self,
+        reason: super::query_read_incomplete::QueryReadIncomplete,
+    ) {
+        let mut pinned = self
+            .pinned_read_incompleteness
+            .lock()
+            .expect("pinned read incompleteness poisoned");
+        if !pinned.contains(&reason) {
+            pinned.push(reason);
+        }
+    }
+
+    /// Whether this request pinned the input `reason` describes.
+    pub fn pins_read_incompleteness(
+        &self,
+        reason: &super::query_read_incomplete::QueryReadIncomplete,
+    ) -> bool {
+        self.pinned_read_incompleteness
+            .lock()
+            .expect("pinned read incompleteness poisoned")
+            .contains(reason)
+    }
+
+    pub fn listings(&self) -> &super::carried_context::RequestListingsHandle {
+        &self.listings
     }
 
     /// Capture an immutable workspace selection once, when its query opens.

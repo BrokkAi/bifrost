@@ -347,6 +347,7 @@ pub(super) fn attach_hierarchy_premises(
 
 pub(super) fn python_hierarchy_expansions_for_declaration(
     analyzer: &dyn IAnalyzer,
+    environment_cache: &mut super::environment::EnvironmentTraversalCache,
     declaration: &DeclarationValue,
     step: QueryStep,
     cancellation: Option<&CancellationToken>,
@@ -500,8 +501,13 @@ pub(super) fn python_hierarchy_expansions_for_declaration(
             }
             let base_branch_counts =
                 mro_base_branch_definition_counts(provider, &answer, cancellation);
-            let protocol_facts =
-                python_class_member_protocol_facts(analyzer, declaration, &answer, cancellation);
+            let protocol_facts = python_class_member_protocol_facts(
+                analyzer,
+                environment_cache,
+                declaration,
+                &answer,
+                cancellation,
+            );
             rows.extend(answer.members.iter().enumerate().map(|(ordinal, member)| {
                 member_fact(
                     declaration,
@@ -539,6 +545,7 @@ pub(super) fn python_hierarchy_expansions_for_declaration(
 
 fn python_class_member_protocol_facts(
     analyzer: &dyn IAnalyzer,
+    environment_cache: &mut super::environment::EnvironmentTraversalCache,
     declaration: &DeclarationValue,
     answer: &PythonMroMembersAnswer,
     cancellation: Option<&CancellationToken>,
@@ -554,7 +561,7 @@ fn python_class_member_protocol_facts(
             && matches!(member.name.as_str(), "__le__" | "__ge__")
     });
     let (inherited_ne_present, inherited_ne_delegates) =
-        inherited_inequality_facts(analyzer, answer, cancellation);
+        inherited_inequality_facts(analyzer, environment_cache, answer, cancellation);
     PythonClassMemberProtocolFacts {
         has_strict_ordering: (has_strict_ordering
             || answer.outcome == PythonHierarchyOutcome::Complete)
@@ -562,7 +569,11 @@ fn python_class_member_protocol_facts(
         has_non_strict_ordering: (has_non_strict_ordering
             || answer.outcome == PythonHierarchyOutcome::Complete)
             .then_some(has_non_strict_ordering),
-        total_ordering_decorator: python_total_ordering_decorator(analyzer, declaration),
+        total_ordering_decorator: python_total_ordering_decorator(
+            analyzer,
+            environment_cache,
+            declaration,
+        ),
         inherited_ne_present,
         inherited_ne_delegates,
     }
@@ -570,6 +581,7 @@ fn python_class_member_protocol_facts(
 
 fn inherited_inequality_facts(
     analyzer: &dyn IAnalyzer,
+    environment_cache: &mut super::environment::EnvironmentTraversalCache,
     answer: &PythonMroMembersAnswer,
     cancellation: Option<&CancellationToken>,
 ) -> (Option<bool>, Option<bool>) {
@@ -592,7 +604,7 @@ fn inherited_inequality_facts(
         if !member.member.is_function() {
             return (None, None);
         }
-        let delegates = python_method_delegates_to_eq(analyzer, &member.member);
+        let delegates = python_method_delegates_to_eq(analyzer, environment_cache, &member.member);
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return (None, None);
         }
@@ -607,6 +619,7 @@ fn inherited_inequality_facts(
 
 fn python_total_ordering_decorator(
     analyzer: &dyn IAnalyzer,
+    environment_cache: &mut super::environment::EnvironmentTraversalCache,
     declaration: &DeclarationValue,
 ) -> Option<bool> {
     use brokk_bifrost_python::imports::{
@@ -614,11 +627,11 @@ fn python_total_ordering_decorator(
     };
 
     let file = declaration.unit.source();
-    let source = analyzer.get_source(&CodeUnit::file_scope(file.clone()), false)?;
-    let tree = super::python_rule_facts::parse_python(&source)
-        .filter(|tree| !tree.root_node().has_error())?;
+    let python_source = environment_cache.python_source_file(analyzer, file)?;
+    let source = python_source.text();
+    let tree = python_source.complete_tree().ok()?;
     let class =
-        super::python_rule_facts::python_class_node_for_unit(analyzer, &declaration.unit, &tree)?;
+        super::python_rule_facts::python_class_node_for_unit(analyzer, &declaration.unit, tree)?;
     let mut imported_names = HashMap::<String, (String, String)>::default();
     let mut imported_modules = HashMap::<String, String>::default();
     let mut wildcard_import = false;
@@ -632,7 +645,7 @@ fn python_total_ordering_decorator(
         ) {
             continue;
         }
-        for syntax in python_import_syntaxes_from_node(statement, &source) {
+        for syntax in python_import_syntaxes_from_node(statement, source) {
             let Some(details) = python_import_details(&syntax.info) else {
                 continue;
             };
@@ -667,7 +680,7 @@ fn python_total_ordering_decorator(
         } else {
             expression
         };
-        let Some(path) = python_expression_path(callee, &source) else {
+        let Some(path) = python_expression_path(callee, source) else {
             continue;
         };
         if let [name] = path.as_slice() {
@@ -717,16 +730,20 @@ fn python_expression_path(mut node: tree_sitter::Node<'_>, source: &str) -> Opti
     }
 }
 
-fn python_method_delegates_to_eq(analyzer: &dyn IAnalyzer, method: &CodeUnit) -> Option<bool> {
+fn python_method_delegates_to_eq(
+    analyzer: &dyn IAnalyzer,
+    environment_cache: &mut super::environment::EnvironmentTraversalCache,
+    method: &CodeUnit,
+) -> Option<bool> {
     let range = super::python_rule_facts::python_range_for_unit(analyzer, method)?;
-    let source = analyzer.get_source(&CodeUnit::file_scope(method.source().clone()), false)?;
-    let tree = super::python_rule_facts::parse_python(&source)
-        .filter(|tree| !tree.root_node().has_error())?;
-    let definition = super::python_rule_facts::python_definition_node(&tree, method, &range)?;
+    let python_source = environment_cache.python_source_file(analyzer, method.source())?;
+    let source = python_source.text();
+    let tree = python_source.complete_tree().ok()?;
+    let definition = super::python_rule_facts::python_definition_node(tree, method, &range)?;
     let parameters = definition.child_by_field_name("parameters")?;
     let parameter_names = named_children(parameters)
         .into_iter()
-        .filter_map(|parameter| super::python_rule_facts::parameter_name(parameter, &source))
+        .filter_map(|parameter| super::python_rule_facts::parameter_name(parameter, source))
         .take(2)
         .collect::<Vec<_>>();
     let [receiver, other] = parameter_names.as_slice() else {
@@ -746,7 +763,7 @@ fn python_method_delegates_to_eq(analyzer: &dyn IAnalyzer, method: &CodeUnit) ->
         }
         if node.kind() == "return_statement" {
             for expression in named_children(node) {
-                match python_negated_equality_expression(expression, receiver, other, &source) {
+                match python_negated_equality_expression(expression, receiver, other, source) {
                     Some(true) => return Some(true),
                     Some(false) => {}
                     None => uncertain = true,

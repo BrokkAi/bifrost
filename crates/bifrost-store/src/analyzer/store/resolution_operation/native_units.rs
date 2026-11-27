@@ -1164,11 +1164,20 @@ type NativeAssignmentValueOutcome =
 
 /// Apply the session's cancellation and budget boundary even when setup or a
 /// projection returns an explicit missing-evidence error.
+///
+/// A latched `Stale` is the operation's answer and survives a cancelled token,
+/// as in [`super::finish_bounded_operation`].
 #[cfg(any(test, feature = "test-support"))]
 fn finish_assignment_value_query<T>(
     session: &ResolutionSession,
-    outcome: Result<T>,
-) -> Result<BoundedResolution<T>> {
+    outcome: Result<SelectedResolutionOperationOutcome<T>>,
+) -> Result<BoundedResolution<SelectedResolutionOperationOutcome<T>>> {
+    if let Ok(SelectedResolutionOperationOutcome::Stale(reason)) = outcome {
+        return Ok(BoundedResolution::Complete {
+            value: SelectedResolutionOperationOutcome::Stale(reason),
+            work: session.finish(()).work(),
+        });
+    }
     Ok(match session.finish(outcome) {
         BoundedResolution::Complete { value, work } => BoundedResolution::Complete {
             value: value?,
@@ -1188,6 +1197,7 @@ fn assignment_value_answer(
     answer: FactResolutionAnswer,
     slot: SemanticId,
     value_types: SelectedNativeTypes,
+    cancellation: &CancellationToken,
 ) -> Result<SelectedNativeAssignmentValue> {
     let frontier = answer
         .projected_frontiers()
@@ -1195,7 +1205,8 @@ fn assignment_value_answer(
         .find(|frontier| frontier.slot() == slot)
         .ok_or_else(|| StoreError::new("assignment-value probe has no observed frontier"))?;
     let observed_frontier_complete = frontier.completion() == &ResolutionCompletion::Complete;
-    let named_reasons = named_reason_details(ready, answer.completion())?;
+    let named_reasons =
+        super::deduplicated_named_reason_details(ready, answer.completion(), cancellation)?;
     let diagnostic_identities = native_type_diagnostic_identities(
         ready,
         &answer,
@@ -1313,6 +1324,9 @@ impl SelectedResolutionOperation<'_, '_> {
         budget: ReceiverAnalysisBudget,
         cancellation: &CancellationToken,
     ) -> Result<BoundedResolution<SelectedGoUnindexedImportOutcome>> {
+        if let Some(stale) = self.bounded_terminal_stale() {
+            return Ok(stale);
+        }
         let session = ResolutionSession::bounded(budget, Some(cancellation));
         let projected = self.resolve_reference_with_projection(
             super::NativeReferenceQuery {
@@ -1341,7 +1355,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 })
             },
         )?;
-        Ok(session.finish(projected))
+        Ok(super::finish_bounded_operation(&session, projected))
     }
 
     /// Select only a certified, unique local declaration through lexical facts.
@@ -1395,6 +1409,9 @@ impl SelectedResolutionOperation<'_, '_> {
         budget: ReceiverAnalysisBudget,
         cancellation: &CancellationToken,
     ) -> Result<BoundedResolution<SelectedSourceDeclarationCandidateOutcome>> {
+        if let Some(stale) = self.bounded_terminal_stale() {
+            return Ok(stale);
+        }
         use crate::analyzer::resolution::BatchResolutionFragmentSource;
         let session = ResolutionSession::bounded(budget, Some(cancellation));
         let lexical = self.ready.lexical_source();
@@ -1414,7 +1431,7 @@ impl SelectedResolutionOperation<'_, '_> {
         }
         let outcome =
             self.finish_native(selected, &ResolutionCompletion::Complete, cancellation)?;
-        Ok(session.finish(outcome))
+        Ok(super::finish_bounded_operation(&session, outcome))
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1426,6 +1443,9 @@ impl SelectedResolutionOperation<'_, '_> {
         budget: ReceiverAnalysisBudget,
         cancellation: &CancellationToken,
     ) -> Result<BoundedResolution<NativeAssignmentValueOutcome>> {
+        if let Some(stale) = self.bounded_terminal_stale() {
+            return Ok(stale);
+        }
         let session = ResolutionSession::bounded(budget, Some(cancellation));
         self.resolve_native_assignment_value_in_session(super::NativeReferenceQuery {
             context,
@@ -1450,6 +1470,9 @@ impl SelectedResolutionOperation<'_, '_> {
         budget: ReceiverAnalysisBudget,
         cancellation: &CancellationToken,
     ) -> Result<BoundedResolution<NativeAssignmentValueOutcome>> {
+        if let Some(stale) = self.bounded_terminal_stale() {
+            return Ok(stale);
+        }
         let session = ResolutionSession::bounded(budget, Some(cancellation));
         self.resolve_native_assignment_value_in_session(super::NativeReferenceQuery {
             context: prepared.context,
@@ -1499,6 +1522,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     slot.get()
                         .expect("assignment query setup selected its slot"),
                     types,
+                    cancellation,
                 )
             },
         );
@@ -1514,6 +1538,9 @@ impl SelectedResolutionOperation<'_, '_> {
         budget: ReceiverAnalysisBudget,
         cancellation: &CancellationToken,
     ) -> Result<BoundedResolution<NativeAssignmentValueOutcome>> {
+        if let Some(stale) = self.bounded_terminal_stale() {
+            return Ok(stale);
+        }
         let session = ResolutionSession::bounded(budget, Some(cancellation));
         let slot = std::cell::Cell::new(None);
         let outcome = self.resolve_rust_references_for_caller_with_setup(
@@ -1564,6 +1591,7 @@ impl SelectedResolutionOperation<'_, '_> {
                         intrinsic: types.intrinsic_types,
                         external_owners: Vec::new(),
                     },
+                    cancellation,
                 )?))
             },
         ).and_then(|outcome| {
@@ -1601,6 +1629,9 @@ impl SelectedResolutionOperation<'_, '_> {
         cancellation: &CancellationToken,
         context_metrics: &mut SelectedResolutionContextMetrics,
     ) -> Result<BoundedResolution<NativeReferenceTypesOutcome>> {
+        if let Some(stale) = self.bounded_terminal_stale() {
+            return Ok(stale);
+        }
         let session = ResolutionSession::bounded(budget, Some(cancellation));
         // Positioned references include their ordinary expression projections.
         // A declaration name instead selects its exact published value slot.
@@ -1623,7 +1654,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     &completion,
                     cancellation,
                 )?;
-                return Ok(session.finish(outcome));
+                return Ok(super::finish_bounded_operation(&session, outcome));
             }
             SelectedTypeSite::Cancelled => {
                 return Ok(
@@ -1898,6 +1929,9 @@ impl SelectedResolutionOperation<'_, '_> {
         cancellation: &CancellationToken,
         context_metrics: &mut SelectedResolutionContextMetrics,
     ) -> Result<BoundedResolution<NativeReferenceTypesOutcome>> {
+        if let Some(stale) = self.bounded_terminal_stale() {
+            return Ok(stale);
+        }
         let query_result_slot = self.point_query_result_slot_at(locator, cancellation)?;
         if locator.call_argument_ordinal().is_some() && query_result_slot.is_none() {
             return Ok(if cancellation.is_cancelled() {
@@ -1935,7 +1969,11 @@ impl SelectedResolutionOperation<'_, '_> {
                     cancellation,
                     &session,
                 )?;
-                let named_reasons = named_reason_details(ready, answer.completion())?;
+                let named_reasons = super::deduplicated_named_reason_details(
+                    ready,
+                    answer.completion(),
+                    cancellation,
+                )?;
                 let direct_target = selected_external_member_target(ready, &answer, cancellation)?;
                 let diagnostic_identities = native_type_diagnostic_identities(
                     ready,
@@ -1954,7 +1992,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 })
             },
         )?;
-        Ok(session.finish(outcome))
+        Ok(super::finish_bounded_operation(&session, outcome))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1974,6 +2012,9 @@ impl SelectedResolutionOperation<'_, '_> {
         artifacts: &mut crate::analyzer::resolution::ForwardCandidateArtifactCache,
         point_metrics: &mut crate::analyzer::resolution::ResolutionBatchMetrics,
     ) -> Result<BoundedResolution<NativeReferenceTypesOutcome>> {
+        if let Some(stale) = self.bounded_terminal_stale() {
+            return Ok(stale);
+        }
         let session = ResolutionSession::bounded(budget, Some(cancellation));
         let selected = self.select_native_type_site(
             locator,
@@ -2016,6 +2057,9 @@ impl SelectedResolutionOperation<'_, '_> {
         context_metrics: &mut SelectedResolutionContextMetrics,
         artifacts: &mut crate::analyzer::resolution::ForwardCandidateArtifactCache,
     ) -> Result<BoundedResolution<NativeReferenceTypesOutcome>> {
+        if let Some(stale) = self.bounded_terminal_stale() {
+            return Ok(stale);
+        }
         let session = ResolutionSession::bounded(budget, Some(cancellation));
         let selected =
             self.select_native_type_site(locator, definition, None, cancellation, &session)?;
@@ -2073,7 +2117,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     &completion,
                     cancellation,
                 )?;
-                return Ok(Err(session.finish(outcome)));
+                return Ok(Err(super::finish_bounded_operation(session, outcome)));
             }
             SelectedTypeSite::Cancelled => {
                 return Ok(Err(session.finish(
@@ -2114,7 +2158,11 @@ impl SelectedResolutionOperation<'_, '_> {
                     cancellation,
                     session,
                 )?;
-                let named_reasons = named_reason_details(ready, answer.completion())?;
+                let named_reasons = super::deduplicated_named_reason_details(
+                    ready,
+                    answer.completion(),
+                    cancellation,
+                )?;
                 let direct_target = selected_external_member_target(ready, &answer, cancellation)?;
                 let diagnostic_identities = native_type_diagnostic_identities(
                     ready,
@@ -2132,7 +2180,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     diagnostic_identities,
                 })
             })?;
-        Ok(session.finish(outcome))
+        Ok(super::finish_bounded_operation(session, outcome))
     }
 
     pub(crate) fn resolve_native_reference_units(
@@ -2188,6 +2236,9 @@ impl SelectedResolutionOperation<'_, '_> {
         context_metrics: &mut SelectedResolutionContextMetrics,
         selected_import_gap: Option<(SemanticId, SemanticId)>,
     ) -> Result<BoundedResolution<NativeReferenceUnitsOutcome>> {
+        if let Some(stale) = self.bounded_terminal_stale() {
+            return Ok(stale);
+        }
         let session = ResolutionSession::bounded(budget, Some(cancellation));
         let outcome = self.resolve_native_reference_units_in_session(
             super::NativeReferenceQuery {
@@ -2204,7 +2255,7 @@ impl SelectedResolutionOperation<'_, '_> {
             },
             None,
         )?;
-        Ok(session.finish(outcome))
+        Ok(super::finish_bounded_operation(&session, outcome))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2251,6 +2302,9 @@ impl SelectedResolutionOperation<'_, '_> {
         point_metrics: &mut crate::analyzer::resolution::ResolutionBatchMetrics,
         selected_reader: &mut SelectedNativeReferenceReader<'_>,
     ) -> Result<BoundedResolution<NativeReferenceUnitsOutcome>> {
+        if let Some(stale) = self.bounded_terminal_stale() {
+            return Ok(stale);
+        }
         let session = ResolutionSession::bounded(budget, Some(cancellation));
         let outcome = self.resolve_native_reference_units_in_session(
             super::NativeReferenceQuery {
@@ -2270,7 +2324,7 @@ impl SelectedResolutionOperation<'_, '_> {
             },
             Some(selected_reader),
         )?;
-        Ok(session.finish(outcome))
+        Ok(super::finish_bounded_operation(&session, outcome))
     }
 
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -2322,7 +2376,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     }
                 }
                 let argument_reason_digests = ready.argument_reason_digests_batch(operation, &argument_reason_ids)?;
-                let named_reasons = native_reference_reason_details(ready, operation, reference, answer.binding().completion())?;
+                let named_reasons = native_reference_reason_details(ready, operation, reference, answer.binding().completion(), cancellation)?;
                 let named_argument = resolve_named_argument_parameter(
                     ready,
                     operation,
@@ -3171,7 +3225,9 @@ fn selected_argument_reason_digests_batch(
             } else if let Some((site, origin)) = gaps[index] {
                 let identity = gap_reason_semantic_identity(
                     ResolutionSiteId::new(site),
-                    super::super::resolution_prepare::resolution_rows::gap_origin_from_code(origin),
+                    super::super::resolution_prepare::resolution_rows::gap_origin_from_code(
+                        origin,
+                    )?,
                 );
                 mounted_identity_digest(b"semantic", mount, identity.fragment_local_digest())
             } else {
@@ -3188,6 +3244,2165 @@ fn selected_argument_reason_digests_batch(
 #[cfg(test)]
 mod argument_reason_digest_tests {
     use super::*;
+
+    use brokk_bifrost_core::analyzer::memo_attribution::{CaptureIdentity, ReadChannels};
+    use brokk_bifrost_core::analyzer::project_reads::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    type SourceReads = Arc<std::sync::Mutex<Vec<(ProjectFile, Option<git2::Oid>)>>>;
+    struct SourceRecorder(SourceReads);
+    impl brokk_bifrost_core::analyzer::internal_memo_partitions::DeferredMemoAttribution
+        for SourceRecorder
+    {
+        fn capture_deferred(&self, _: &mut dyn FnMut()) -> ErasedCapturedReads {
+            unimplemented!()
+        }
+    }
+    impl ErasedReadAttribution for SourceRecorder {
+        fn is_live(&self) -> bool {
+            true
+        }
+        fn is_capturing(&self) -> bool {
+            true
+        }
+        fn record(&self, _: &dyn Project, read: ProjectRead<'_>, _: ProjectReadReceipt) {
+            if let ProjectRead::Content { file, blob } = read {
+                self.0.lock().unwrap().push((file.clone(), blob));
+            }
+        }
+        fn record_inventory(&self, _: &InventoryReadReceipt) {}
+        fn capture_identity(&self) -> Option<CaptureIdentity> {
+            None
+        }
+        fn record_unattributed(&self) {}
+        fn capture(&self, _: &mut dyn FnMut()) -> ErasedCapturedReads {
+            unimplemented!()
+        }
+        fn capture_authority(&self, _: &mut dyn FnMut()) -> ErasedCapturedReads {
+            unimplemented!()
+        }
+        fn replay(&self, _: &[OpaqueReadReceipt], _: ReadChannels) {
+            unimplemented!()
+        }
+    }
+    impl SourceRecorder {
+        fn changed_sources(&self, project: &dyn Project) -> Vec<ProjectFile> {
+            let recorded = self.0.lock().unwrap().clone();
+            brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
+                recorded
+                    .into_iter()
+                    .filter_map(|(file, before)| {
+                        let after = project
+                            .read_file_snapshot(&file)
+                            .ok()
+                            .map(|source| source.oid());
+                        (before != after).then_some(file)
+                    })
+                    .collect()
+            })
+        }
+    }
+    struct CountingProject {
+        inner: crate::analyzer::project::TestProject,
+        reads: AtomicUsize,
+        selected_source: Option<&'static str>,
+        fail_reads: AtomicBool,
+        permission_denied_reads: AtomicBool,
+        checkpoint_on_read: AtomicBool,
+        cancel_during_capture: AtomicBool,
+        cancel_on_read: std::sync::Mutex<Option<CancellationToken>>,
+    }
+    impl Project for CountingProject {
+        fn project_read_slot(
+            &self,
+        ) -> Option<&brokk_bifrost_core::analyzer::project_reads::ProjectReadSlot> {
+            self.inner.project_read_slot()
+        }
+        fn install_read_recorder(&self, capability: ReadCapability) -> bool {
+            self.inner.install_read_recorder(capability)
+        }
+        fn root(&self) -> &std::path::Path {
+            self.inner.root()
+        }
+        fn analyzer_languages(&self) -> std::collections::BTreeSet<Language> {
+            self.inner.analyzer_languages()
+        }
+        fn all_files(&self) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+            self.inner.all_files()
+        }
+        fn analyzable_files(
+            &self,
+            language: Language,
+        ) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+            self.inner.analyzable_files(language)
+        }
+        fn file_by_rel_path(&self, path: &std::path::Path) -> Option<ProjectFile> {
+            self.inner.file_by_rel_path(path)
+        }
+        fn capture_source_overlays(
+            &self,
+        ) -> std::io::Result<Arc<brokk_bifrost_core::analyzer::project::PinnedSourceOverlayView>>
+        {
+            if self.cancel_during_capture.swap(false, Ordering::Relaxed)
+                && let Some(cancellation) = self.cancel_on_read.lock().unwrap().take()
+            {
+                cancellation.cancel();
+            }
+            self.inner.capture_source_overlays()
+        }
+        fn read_file_snapshot(
+            &self,
+            file: &ProjectFile,
+        ) -> std::io::Result<crate::analyzer::project::ProjectFileSnapshot> {
+            self.inner
+                .project_read_slot()
+                .expect("TestProject has a read slot")
+                .source(
+                    self,
+                    file,
+                    || {
+                        self.reads.fetch_add(1, Ordering::Relaxed);
+                        if let Some(cancellation) = self.cancel_on_read.lock().unwrap().take() {
+                            cancellation.cancel();
+                        }
+                        if self.checkpoint_on_read.swap(false, Ordering::Relaxed) {
+                            let before =
+                    super::super::selected_sql_trace::checkpoint_production_selected_sql_trace();
+                            assert!(
+                                before.statement_count() > 0,
+                                "source read must follow actual diagnostic SQL"
+                            );
+                        }
+                        if self.permission_denied_reads.load(Ordering::Relaxed) {
+                            return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                        }
+                        if self.fail_reads.load(Ordering::Relaxed) {
+                            return Err(std::io::Error::other("diagnostic source read failed"));
+                        }
+                        match self.selected_source {
+                            Some(source) => {
+                                Ok(crate::analyzer::project::ProjectFileSnapshot::disk(
+                                    source.as_bytes().to_vec(),
+                                ))
+                            }
+                            None => self.inner.read_file_snapshot(file),
+                        }
+                    },
+                    |snapshot| Some(snapshot.oid()),
+                )
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "346d114fffc7: JVM reference diagnostic lost its project-backed source location"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "ab344ab8b489: Rust diagnostic identity fallback lost its project-backed source in revision images"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "cb3bb4cbd5e9: optional diagnostic read recorded a revision-image placeholder as a project read"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "fd5b25d8bb9f: standalone generated-item identity lost its project-backed location in revision images"
+    )]
+    fn jvm_reference_diagnostic_uses_selected_project_source() {
+        for language in [
+            Language::Java,
+            Language::Kotlin,
+            Language::Scala,
+            Language::Rust,
+        ] {
+            let selected = if language == Language::Rust {
+                "// selected revision\nstruct Target {}\nstruct Other {}\n"
+            } else {
+                "// selected revision\nclass Target {}\n"
+            };
+            let start = selected.find("Target").unwrap();
+            let store = super::super::super::AnalyzerStore::open_ephemeral().unwrap();
+            let (store, workspace, snapshots) = super::super::super::resolution_selection::tests::qualifier_completion_gap_fixture_in_language(store, language);
+            let oid = git2::Oid::hash_object(git2::ObjectType::Blob, selected.as_bytes()).unwrap();
+            store.conn.execute_fixture(move |conn| {
+                conn.execute("UPDATE blobs SET blob_oid=?1", [oid.to_string()]).unwrap();
+                conn.execute("UPDATE workspace_file_versions SET blob_oid=?1", [oid.to_string()]).unwrap();
+                conn.execute("INSERT INTO resolution_sites(blob_id,site,role,namespace,site_kind,start_byte,end_byte,unqualified) SELECT id,0,0,0,0,?1,?2,1 FROM blobs", [start as i64, (start + 6) as i64]).unwrap();
+                if language == Language::Rust {
+                    let blob: i64 = conn.query_row("SELECT id FROM blobs WHERE lang='rust'", [], |row| row.get(0)).unwrap();
+                    let other = selected.find("Other").unwrap();
+                    conn.execute("INSERT INTO resolution_sites(blob_id,site,role,namespace,site_kind,start_byte,end_byte,unqualified) VALUES(?1,1,0,0,0,?2,?3,1)", [blob, other as i64, (other + 5) as i64]).unwrap();
+                    let origin = super::super::super::resolution_prepare::resolution_rows::gap_origin_code(crate::analyzer::resolution::LoweringGapOrigin::Extracted(brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::GeneratedItemSurface));
+                    conn.execute("UPDATE resolution_gap_reasons SET origin=?1 WHERE blob_id=?2 AND reason=2", [origin, blob]).unwrap();
+                    conn.execute("INSERT INTO resolution_gap_reasons(blob_id,reason,site,origin) VALUES(?1,3,1,?2)", [blob, origin]).unwrap();
+                    let bytes = selected.len() as i64;
+                    conn.execute("INSERT INTO source_fact_manifests(blob_id,facts_version,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) VALUES(?1,1,?2,0,0,0,0,0,0,1,0,'building')", [blob, bytes]).unwrap();
+                    conn.execute("INSERT INTO source_rust_module_manifests VALUES(0,?1,1,0,0,?2)", [blob, bytes]).unwrap();
+                    conn.execute("INSERT INTO source_rust_module_scopes VALUES(?1,0,NULL,NULL,'',1,NULL)", [blob]).unwrap();
+                    conn.execute("INSERT INTO source_rust_module_inventory VALUES(?1,0,0,NULL,'')", [blob]).unwrap();
+                    conn.execute("INSERT INTO source_rust_item_manifests VALUES(?1,2,4,0,1,1,1)", [blob]).unwrap();
+                    conn.execute("INSERT INTO source_rust_item_syntax VALUES(?1,0,0)", [blob]).unwrap();
+                    conn.execute("INSERT INTO source_rust_item_contexts VALUES(?1,0,0,NULL,NULL,0,0,?2,0,NULL)", [blob, bytes]).unwrap();
+                    conn.execute("INSERT INTO source_rust_impl_census_files VALUES(?1,1,0,0,1)", [blob]).unwrap();
+                    conn.execute("UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=?1", [blob]).unwrap();
+                }
+            });
+            let root = tempfile::tempdir().unwrap();
+            let label = language.config_label();
+            let file = ProjectFile::new(root.path(), format!("fixture.{label}"));
+            // RevisionImageProject uses placeholders and serves selected Git
+            // bytes from its Project reader. The checkout cannot supply them.
+            std::fs::write(file.abs_path(), "").unwrap();
+            let project = CountingProject {
+                inner: crate::analyzer::project::TestProject::new(root.path(), language),
+                reads: AtomicUsize::new(0),
+                selected_source: Some(selected),
+                fail_reads: AtomicBool::new(false),
+                permission_denied_reads: AtomicBool::new(false),
+                checkpoint_on_read: AtomicBool::new(false),
+                cancel_during_capture: AtomicBool::new(false),
+                cancel_on_read: std::sync::Mutex::new(None),
+            };
+            let cancellation = CancellationToken::new();
+            let languages = [SelectedResolutionLanguage::new(label, language)];
+            let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+                .open_selected_resolution_operation(
+                    SelectedResolutionOperationInput::new(
+                        &project,
+                        &workspace,
+                        &snapshots,
+                        &languages,
+                        &[],
+                    ),
+                    &cancellation,
+                )
+                .unwrap()
+            else {
+                panic!("selected JVM diagnostic fixture opens");
+            };
+            if language == Language::Rust {
+                let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+                assert!(
+                    project.install_read_recorder(ReadCapability::new(SourceRecorder(Arc::clone(
+                        &reads
+                    ))))
+                );
+                let semantic = SemanticId::local(0, 2);
+                let site =
+                    selected_public_diagnostic_site(&operation.ready, semantic, &cancellation)
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(site["spelling"], "Target");
+                assert_eq!(
+                    selected_public_diagnostic_identity(
+                        &operation.ready,
+                        semantic,
+                        &cancellation,
+                        &ResolutionSession::unbounded()
+                    )
+                    .unwrap(),
+                    "fixture.rust:2:8"
+                );
+                let completion = super::super::rust_crate_context::generated_item_surface_boundary(
+                    &operation.ready,
+                    &[SemanticId::local(0, 2), SemanticId::local(0, 3)],
+                )
+                .unwrap();
+                let named = super::super::named_reason_details(
+                    &operation.ready,
+                    &completion,
+                    &cancellation,
+                )
+                .unwrap();
+                let mut identities = named
+                    .iter()
+                    .map(|(_, evidence)| {
+                        let value: serde_json::Value = serde_json::from_str(evidence).unwrap();
+                        assert!(
+                            value["evidence"][0]["declaration"].is_null(),
+                            "decoration uses only the checkout placeholder"
+                        );
+                        value["evidence"][0]["semantic"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned()
+                    })
+                    .collect::<Vec<_>>();
+                identities.sort_unstable();
+                assert_eq!(identities, ["fixture.rust:2:8", "fixture.rust:3:8"]);
+                assert_eq!(
+                    named.len(),
+                    2,
+                    "located generated gaps remain distinct display evidence"
+                );
+                let before = reads.lock().unwrap().clone();
+                assert!(
+                    !before.is_empty(),
+                    "the selected Project blob is a real recorded dependency"
+                );
+                let decoration = super::super::standalone_diagnostic_source_details_batch(
+                    &operation.ready,
+                    vec![Some(super::super::SelectedDiagnosticSiteRange {
+                        file: file.clone(),
+                        blob_oid: oid,
+                        source_byte_bound: Some(selected.len() as u64),
+                        start,
+                        end: start + 6,
+                    })],
+                    &cancellation,
+                )
+                .unwrap();
+                assert_eq!(
+                    decoration,
+                    vec![None],
+                    "checkout placeholder is not the selected blob"
+                );
+                assert_eq!(
+                    *reads.lock().unwrap(),
+                    before,
+                    "optional decoration cannot add or change project receipts"
+                );
+                assert!(
+                    SourceRecorder(Arc::clone(&reads))
+                        .changed_sources(&project)
+                        .is_empty(),
+                    "same revision image must verify unchanged after decoration"
+                );
+                let placeholder = git2::Oid::hash_object(git2::ObjectType::Blob, b"").unwrap();
+                let poisoned = SourceRecorder(Arc::new(std::sync::Mutex::new(vec![(
+                    file.clone(),
+                    Some(placeholder),
+                )])));
+                assert_eq!(
+                    poisoned.changed_sources(&project),
+                    vec![file.clone()],
+                    "verification control must detect the old placeholder receipt"
+                );
+                operation.ready.obligation_diagnostic_sources.clear();
+                project
+                    .permission_denied_reads
+                    .store(true, Ordering::Relaxed);
+                assert!(
+                    selected_public_diagnostic_site(&operation.ready, semantic, &cancellation)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("denied")
+                );
+                continue;
+            }
+            let service =
+                crate::analyzer::resolution::PreloadedFactResolutionService::from_lowered_fragments(
+                    [],
+                    [],
+                );
+            let mut fact_operation = crate::analyzer::resolution::FactResolutionOperation::new(
+                &service,
+                &service,
+                &cancellation,
+            );
+            // A request-owned stop has no persisted named site. The existing
+            // JVM reference wrapper must supply the selected reference site.
+            let completion =
+                ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]);
+            let details = native_reference_reason_details(
+                &operation.ready,
+                &mut fact_operation,
+                SemanticId::local(0, 0),
+                &completion,
+                &cancellation,
+            )
+            .unwrap();
+            assert_eq!(details.len(), 1);
+            let detail: serde_json::Value = serde_json::from_str(&details[0].1).unwrap();
+            assert_eq!(detail["site"]["path"], format!("fixture.{label}"));
+            assert_eq!(detail["site"]["spelling"], "Target");
+            assert_eq!(detail["site"]["line"], 2);
+            assert_eq!(detail["site"]["column"], 7);
+            assert!(project.reads.load(Ordering::Relaxed) > 0);
+            operation.ready.obligation_diagnostic_sources.clear();
+            project
+                .permission_denied_reads
+                .store(true, Ordering::Relaxed);
+            assert!(
+                native_reference_reason_details(
+                    &operation.ready,
+                    &mut fact_operation,
+                    SemanticId::local(0, 0),
+                    &completion,
+                    &cancellation
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("denied")
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: distinct lowering gaps repeated site SQL and whole-file source projection"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: diagnostic projection SQL regression"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: point diagnostic decoration ignored cancellation between files and treated NotADirectory as an answer failure"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: a selected diagnostic file replaced by a directory aborted the selected point answer"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: Windows directory replacement aborted point answers and cancellation decorated later caller answers"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: a failing optional source read hid cancellation, and binary replacement fixtures did not fail decoding"
+    )]
+    fn call_gap_sources_are_projected_once_per_batch_and_file() {
+        let _read = super::super::OptionalDiagnosticTestReadGuard::new(|project, file| {
+            project.read_file_snapshot(file)
+        });
+        assert!(
+            brokk_bifrost_core::analyzer::project::decode_source_bytes(b"\xff\0binary".to_vec())
+                .is_err(),
+            "replacement fixture must fail decoding if identity validation is moved too late"
+        );
+        use super::super::selected_sql_trace::{
+            begin_production_selected_sql_trace_on_connection,
+            finish_production_selected_sql_trace_on_connection,
+        };
+        let (store, workspace, snapshots) =
+            super::super::super::resolution_selection::tests::qualifier_completion_gap_fixture();
+        let source = format!(
+            "package example\n{}{}\n",
+            "x ".repeat(8),
+            "z".repeat(100_000)
+        );
+        let spelling_end = i64::try_from(source.len() - 1).unwrap();
+        let oid = git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes())
+            .unwrap()
+            .to_string();
+        store.conn.execute_fixture(move |conn| {
+            conn.execute("UPDATE blobs SET blob_oid=?1", [&oid]).unwrap();
+            conn.execute("UPDATE workspace_file_versions SET blob_oid=?1", [&oid]).unwrap();
+            conn.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from)
+                SELECT workspace_id,lang,generation,'dependency.go',blob_oid,projection_digest,valid_from FROM workspace_file_versions", []).unwrap();
+            conn.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from)
+                SELECT workspace_id,lang,generation,'nested/fixture.go',blob_oid,projection_digest,valid_from FROM workspace_file_versions WHERE rel_path='fixture.go'", []).unwrap();
+            for index in 0..8_i64 {
+                conn.execute(
+                    "INSERT INTO resolution_sites(blob_id,site,role,namespace,site_kind,start_byte,end_byte,unqualified)
+                     SELECT id,?1,0,0,0,16+2*(7-?1),CASE WHEN ?1=0 THEN ?2 ELSE 17+2*(7-?1) END,1 FROM blobs", [index, spelling_end],
+                ).unwrap();
+                if index != 0 {
+                    conn.execute("INSERT INTO resolution_gap_reasons(blob_id,reason,site,origin)
+                        SELECT id,2+?1,?1,0 FROM blobs", [index]).unwrap();
+                }
+            }
+        });
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("fixture.go"), &source).unwrap();
+        std::fs::create_dir(root.path().join("nested")).unwrap();
+        std::fs::write(root.path().join("nested/fixture.go"), &source).unwrap();
+        let project = CountingProject {
+            inner: crate::analyzer::project::TestProject::new(root.path(), Language::Go),
+            reads: AtomicUsize::new(0),
+            selected_source: None,
+            fail_reads: AtomicBool::new(false),
+            permission_denied_reads: AtomicBool::new(false),
+            checkpoint_on_read: AtomicBool::new(false),
+            cancel_during_capture: AtomicBool::new(false),
+            cancel_on_read: std::sync::Mutex::new(None),
+        };
+        let cancellation = CancellationToken::new();
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let SelectedResolutionOperationOpenOutcome::Ready(mut operation) = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                ),
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("fixture opens")
+        };
+        let mut reasons = (2..10)
+            .map(|key| SelectedCallReason {
+                semantic: SemanticId::local(1, key),
+                named: None,
+                determinism: None,
+                service: None,
+            })
+            .collect::<Vec<_>>();
+        reasons.push(SelectedCallReason {
+            semantic: SemanticId::local(0, 2),
+            named: None,
+            determinism: None,
+            service: None,
+        });
+        let line_starts = brokk_bifrost_core::text_utils::compute_line_starts(&source);
+        let sources = BTreeMap::from([(
+            ProjectFile::new(root.path(), "fixture.go"),
+            SelectedCallDiagnosticSource {
+                blob_oid: git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes())
+                    .unwrap(),
+                source: &source,
+                line_starts: &line_starts,
+            },
+        )]);
+        // The scan admitted only the small caller view. A subsequently large
+        // dependency must not be read to decorate its inherited gap.
+        let large_dependency = " ".repeat(2 * 1024 * 1024);
+        std::fs::write(root.path().join("dependency.go"), &large_dependency).unwrap();
+        let admitted_source_bytes = sources
+            .values()
+            .map(|view| view.source.len())
+            .sum::<usize>();
+        assert_eq!(admitted_source_bytes, source.len());
+        assert!(large_dependency.len() > admitted_source_bytes);
+        project.reads.store(0, Ordering::Relaxed);
+        begin_production_selected_sql_trace_on_connection(operation.ready.inventory.connection());
+        let reads = call_target_read_causes(&operation.ready, &reasons, &sources, &cancellation)
+            .unwrap()
+            .unwrap();
+        let cost = finish_production_selected_sql_trace_on_connection(
+            operation.ready.inventory.connection(),
+        );
+        assert_eq!(reads.len(), 9);
+        assert_eq!(project.reads.load(Ordering::Relaxed), 0);
+        let range_queries = cost
+            .statements
+            .iter()
+            .filter(|sql| sql.contains("LEFT JOIN resolution_sites AS site"))
+            .count();
+        assert_eq!(range_queries, 1, "{cost:?}");
+        let mut projected_lines = Vec::new();
+        let mut projected_columns = Vec::new();
+        for (semantic, read) in &reads {
+            let brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::SemanticEvidenceUnavailable(message) = read else { panic!("{read:?}") };
+            let detail: serde_json::Value = serde_json::from_str(message).unwrap();
+            if semantic.ordinal() == Some(0) {
+                assert_eq!(detail["lowering"]["path"], "dependency.go");
+                assert!(detail["lowering"]["site"].is_null());
+            } else {
+                projected_lines.push(detail["lowering"]["site"]["line"].as_u64().unwrap());
+                projected_columns.push(detail["lowering"]["site"]["column"].as_u64().unwrap());
+                if semantic.local_key() == Some(2) {
+                    assert!(detail["lowering"]["site"]["spelling"].is_null());
+                    assert_eq!(
+                        detail["lowering"]["site"]["spelling_omitted_bytes"],
+                        100_002
+                    );
+                    assert!(
+                        message.len()
+                            < brokk_bifrost_core::bounded_output::MAX_DIAGNOSTIC_MESSAGE_BYTES
+                    );
+                    let copies = vec![read.clone(); 64];
+                    let retained_bytes: usize = copies.iter().map(|read| {
+                        let brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::SemanticEvidenceUnavailable(detail) = read else { panic!("typed cause retained") };
+                        detail.len()
+                    }).sum();
+                    assert!(
+                        retained_bytes
+                            < 64 * brokk_bifrost_core::bounded_output::MAX_DIAGNOSTIC_MESSAGE_BYTES
+                    );
+                } else {
+                    assert_eq!(detail["lowering"]["site"]["spelling"], "x");
+                }
+            }
+        }
+        projected_lines.sort_unstable();
+        assert_eq!(projected_lines, vec![2; 8]);
+        projected_columns.sort_unstable();
+        assert_eq!(
+            projected_columns,
+            (0..8).map(|index| 1 + 2 * index).collect::<Vec<_>>()
+        );
+        struct CancelAtFirstSource<'a> {
+            view: &'a BTreeMap<ProjectFile, SelectedCallDiagnosticSource<'a>>,
+            cancellation: &'a CancellationToken,
+            requested: std::cell::RefCell<Vec<ProjectFile>>,
+        }
+        impl SelectedCallDiagnosticSources for CancelAtFirstSource<'_> {
+            fn source(&self, file: &ProjectFile) -> Option<SelectedCallDiagnosticSource<'_>> {
+                self.requested.borrow_mut().push(file.clone());
+                self.cancellation.cancel();
+                self.view.source(file)
+            }
+        }
+        let cancelled = CancellationToken::new();
+        let cancelling_sources = CancelAtFirstSource {
+            view: &sources,
+            cancellation: &cancelled,
+            requested: std::cell::RefCell::default(),
+        };
+        assert!(
+            call_target_read_causes(&operation.ready, &reasons, &cancelling_sources, &cancelled)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            *cancelling_sources.requested.borrow(),
+            [ProjectFile::new(root.path(), "dependency.go")]
+        );
+        assert_eq!(project.reads.load(Ordering::Relaxed), 0);
+        // Standalone point diagnostics own their source I/O. A changed OID
+        // can withhold decoration; a real I/O failure must stay operational.
+        // Force a fresh authoritative read for the injected live-source state.
+        operation.ready.obligation_diagnostic_sources.clear();
+        assert!(
+            super::super::obligation_site_details(&operation.ready, 1, 1, &cancellation)
+                .unwrap()
+                .is_some()
+        );
+        std::fs::rename(
+            root.path().join("fixture.go"),
+            root.path().join("renamed.go"),
+        )
+        .unwrap();
+        // Force a fresh authoritative read for the injected live-source state.
+        operation.ready.obligation_diagnostic_sources.clear();
+        assert!(
+            super::super::obligation_site_details(&operation.ready, 1, 1, &cancellation)
+                .unwrap()
+                .is_none()
+        );
+        let after_missing =
+            call_target_read_causes(&operation.ready, &reasons, &sources, &cancellation)
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            format!("{after_missing:?}"),
+            format!("{reads:?}"),
+            "already-admitted causes survive a missing live file"
+        );
+        std::fs::rename(
+            root.path().join("renamed.go"),
+            root.path().join("fixture.go"),
+        )
+        .unwrap();
+        // Force a fresh authoritative read for the injected live-source state.
+        operation.ready.obligation_diagnostic_sources.clear();
+        assert!(
+            super::super::obligation_site_details(&operation.ready, 2, 1, &cancellation)
+                .unwrap()
+                .is_some()
+        );
+        std::fs::remove_file(root.path().join("nested/fixture.go")).unwrap();
+        std::fs::remove_dir(root.path().join("nested")).unwrap();
+        std::fs::write(root.path().join("nested"), "directory replaced by file").unwrap();
+        let not_directory = project
+            .read_source_snapshot(&ProjectFile::new(root.path(), "nested/fixture.go"))
+            .unwrap_err();
+        // Windows has reported both NotFound and NotADirectory for this
+        // fixture (#15907). obligation_site_details treats both as a missing
+        // source through is_removed_path_error.
+        let kind = not_directory.kind();
+        assert!(
+            kind == std::io::ErrorKind::NotADirectory
+                || (cfg!(windows) && kind == std::io::ErrorKind::NotFound),
+            "reading below a regular file should report a removed path, got {kind:?}"
+        );
+        // Force a fresh authoritative read for the injected live-source state.
+        operation.ready.obligation_diagnostic_sources.clear();
+        assert!(
+            super::super::obligation_site_details(&operation.ready, 2, 1, &cancellation)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            operation
+                .ready
+                .finish(
+                    "selected answer",
+                    &ResolutionCompletion::Complete,
+                    &cancellation
+                )
+                .unwrap(),
+            SelectedResolutionOperationOutcome::Native("selected answer")
+        ));
+        std::fs::remove_file(root.path().join("fixture.go")).unwrap();
+        std::fs::create_dir(root.path().join("fixture.go")).unwrap();
+        let directory_error = project
+            .read_file_snapshot(&ProjectFile::new(root.path(), "fixture.go"))
+            .unwrap_err();
+        assert!(matches!(
+            directory_error.kind(),
+            std::io::ErrorKind::IsADirectory
+                | std::io::ErrorKind::PermissionDenied
+                | std::io::ErrorKind::Unsupported
+        ));
+        // Exercise the real OS directory-read error (Unsupported on Unix) before
+        // injecting Windows' PermissionDenied error.
+        operation.ready.obligation_diagnostic_sources.clear();
+        assert!(
+            super::super::obligation_site_details(&operation.ready, 1, 1, &cancellation)
+                .unwrap()
+                .is_none()
+        );
+        // Exercise Windows' directory-read error on every test platform.
+        project
+            .permission_denied_reads
+            .store(true, Ordering::Relaxed);
+        // Force a fresh authoritative read for the injected live-source state.
+        operation.ready.obligation_diagnostic_sources.clear();
+        assert!(
+            super::super::obligation_site_details(&operation.ready, 1, 1, &cancellation)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            operation
+                .ready
+                .finish(
+                    "selected answer",
+                    &ResolutionCompletion::Complete,
+                    &cancellation
+                )
+                .unwrap(),
+            SelectedResolutionOperationOutcome::Native("selected answer")
+        ));
+        std::fs::remove_dir(root.path().join("fixture.go")).unwrap();
+        std::fs::write(root.path().join("fixture.go"), "changed source").unwrap();
+        let denied = super::super::obligation_site_details(&operation.ready, 1, 1, &cancellation)
+            .unwrap_err();
+        assert!(denied.to_string().contains("denied"), "{denied}");
+        project
+            .permission_denied_reads
+            .store(false, Ordering::Relaxed);
+        // Force a fresh authoritative read for the injected live-source state.
+        operation.ready.obligation_diagnostic_sources.clear();
+        assert!(
+            super::super::obligation_site_details(&operation.ready, 1, 1, &cancellation)
+                .unwrap()
+                .is_none()
+        );
+        for replacement in [
+            b"replaced\0binary".as_slice(),
+            b"\xff\xfeinvalid UTF-8".as_slice(),
+            b"\xff\0binary".as_slice(),
+        ] {
+            std::fs::write(root.path().join("fixture.go"), replacement).unwrap();
+            operation.ready.obligation_diagnostic_sources.clear();
+            let selected_source = project.read_source(&ProjectFile::new(root.path(), "fixture.go"));
+            let details =
+                super::super::obligation_site_details(&operation.ready, 1, 1, &cancellation);
+            match selected_source {
+                Ok(_) => assert!(details.unwrap().is_none()),
+                Err(error) => assert!(
+                    details
+                        .unwrap_err()
+                        .to_string()
+                        .contains(&error.to_string())
+                ),
+            }
+            assert!(matches!(
+                operation
+                    .ready
+                    .finish(
+                        "selected answer",
+                        &ResolutionCompletion::Complete,
+                        &cancellation
+                    )
+                    .unwrap(),
+                SelectedResolutionOperationOutcome::Native("selected answer")
+            ));
+        }
+        std::fs::remove_file(root.path().join("fixture.go")).unwrap();
+        // Force a fresh authoritative read for the injected live-source state.
+        operation.ready.obligation_diagnostic_sources.clear();
+        assert!(
+            super::super::obligation_site_details(&operation.ready, 1, 1, &cancellation)
+                .unwrap()
+                .is_none()
+        );
+        project.fail_reads.store(true, Ordering::Relaxed);
+        let error = super::super::obligation_site_details(&operation.ready, 1, 1, &cancellation)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("diagnostic source read failed"),
+            "{error}"
+        );
+        project.fail_reads.store(false, Ordering::Relaxed);
+        for fail_reads in [false, true] {
+            project.fail_reads.store(fail_reads, Ordering::Relaxed);
+            project.reads.store(0, Ordering::Relaxed);
+            let point_cancellation = CancellationToken::new();
+            *project.cancel_on_read.lock().unwrap() = Some(point_cancellation.clone());
+            let ranges = ["dependency.go", "fixture.go"].map(|path| {
+                Some(super::super::SelectedDiagnosticSiteRange {
+                    source_byte_bound: Some(100_020),
+                    file: ProjectFile::new(root.path(), path),
+                    blob_oid: sources.values().next().unwrap().blob_oid,
+                    start: 0,
+                    end: 1,
+                })
+            });
+            let provisional = super::super::standalone_diagnostic_source_details_batch(
+                &operation.ready,
+                ranges.into(),
+                &point_cancellation,
+            )
+            .unwrap();
+            assert!(point_cancellation.is_cancelled());
+            assert_eq!(
+                project.reads.load(Ordering::Relaxed),
+                1,
+                "point cancellation stops later file reads"
+            );
+            assert!(matches!(
+                operation
+                    .ready
+                    .finish(
+                        provisional,
+                        &ResolutionCompletion::Complete,
+                        &point_cancellation
+                    )
+                    .unwrap(),
+                SelectedResolutionOperationOutcome::Cancelled(_)
+            ));
+        }
+        project.fail_reads.store(false, Ordering::Relaxed);
+        // The caller lifecycle must stop before invoking another decorator,
+        // even when that decorator has fallback SQL after its named reads.
+        let caller_cancellation = CancellationToken::new();
+        let session = ResolutionSession::unbounded();
+        let metrics = SelectedResolutionContextMetrics;
+        let decorated = Arc::new(AtomicUsize::new(0));
+        let answers = (0..3)
+            .map(|_| SelectedRustReferenceAnswer::new(
+                vec![], vec![], vec![], vec![], None, vec![], Default::default(),
+                FactResolutionAnswer::from_selected_summary_binding(
+                    crate::analyzer::resolution::FactReferenceSiteMetadata::new(
+                        brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteId::new(1),
+                        brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace::TypeOrValue,
+                        brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind::TypeReference,
+                        0, 1, false, Some(None), None,
+                    ),
+                    vec![], ResolutionCompletion::Complete,
+                ),
+                vec![], vec![], vec![], vec![], Arc::clone(&decorated),
+            ))
+            .collect();
+        fn setup(
+            _: &mut crate::analyzer::resolution::FactResolutionOperation<'_>,
+            _: SemanticId,
+        ) -> Result<()> {
+            unreachable!("finish does not prepare facts")
+        }
+        fn project_answer(
+            _: &mut crate::analyzer::resolution::FactResolutionOperation<'_>,
+            _: &FactResolutionAnswer,
+            _: &ReadySelectedResolution<'_, '_>,
+            _: SelectedMountTable<'_, '_>,
+            _: &ResolutionSession,
+            _: &CancellationToken,
+        ) -> Result<SelectedResolutionOperationOutcome<Arc<AtomicUsize>>> {
+            unreachable!("finish does not resolve facts")
+        }
+        let mut lifecycle = super::super::RustReverseLifecycle {
+            selected: &mut operation,
+            caller: std::path::Path::new("fixture.go"),
+            access: super::super::RustDeclarationAccessKind::Caller,
+            cancellation: &caller_cancellation,
+            session: &session,
+            context_metrics: &metrics,
+            setup,
+            project: project_answer,
+            decorate: |_,
+                       answer: &mut SelectedRustReferenceAnswer<Arc<AtomicUsize>>,
+                       cancellation,
+                       _| {
+                answer.projection.fetch_add(1, Ordering::Relaxed);
+                cancellation.cancel();
+                Ok(())
+            },
+            marker: std::marker::PhantomData,
+        };
+        let locator = SelectedSemanticLocator::new(
+            "go",
+            "fixture.go",
+            brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteId::new(1),
+            crate::analyzer::resolution::LoweredSemanticRole::Reference,
+        );
+        let outcome = reverse::ReverseLifecycle::finish(
+            &mut lifecycle,
+            vec![reverse::ReverseSessionReport::Found {
+                locator,
+                meanings: vec![(SemanticId::local(1, 1), answers)],
+            }],
+        )
+        .unwrap();
+        assert_eq!(decorated.load(Ordering::Relaxed), 1);
+        assert!(matches!(
+            outcome,
+            reverse::ReverseBatch::Cancelled {
+                stage: reverse::ReverseCancellationStage::Projection,
+                ..
+            }
+        ));
+        eprintln!(
+            "8 admitted distinct gaps plus 1 unadmitted dependency: range queries={range_queries}, optional source I/O=0; cancellation stops before second source"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: optional point decoration blocked on a producer replaced by a FIFO"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: optional point decoration allocated entire oversized replacement files"
+    )]
+    fn optional_point_source_rejects_fifo_and_preserves_overlays_and_read_recording() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let store = super::super::super::AnalyzerStore::open_ephemeral().unwrap();
+            let (store, workspace, snapshots) = super::super::super::resolution_selection::tests::qualifier_completion_gap_fixture_in_language(store, Language::Rust);
+            let root = tempfile::tempdir().unwrap();
+            let text = "pub fn item() {}\n";
+            let file = ProjectFile::new(root.path(), "fixture.rust");
+            std::fs::write(file.abs_path(), text).unwrap();
+            let oid = git2::Oid::hash_object(git2::ObjectType::Blob, text.as_bytes()).unwrap();
+            store.conn.execute_fixture(move |conn| {
+                conn.execute("UPDATE blobs SET blob_oid=?1 WHERE lang='rust'", [oid.to_string()]).unwrap();
+                conn.execute("UPDATE workspace_file_versions SET blob_oid=?1", [oid.to_string()]).unwrap();
+                conn.execute("INSERT INTO resolution_sites(blob_id,site,role,namespace,site_kind,start_byte,end_byte,unqualified) SELECT id,77,0,0,0,0,3,1 FROM blobs WHERE lang='rust'", []).unwrap();
+                let blob: i64 = conn.query_row("SELECT id FROM blobs WHERE lang='rust'", [], |row| row.get(0)).unwrap();
+                let bytes = i64::try_from(text.len()).unwrap();
+                conn.execute("INSERT INTO source_fact_manifests(blob_id,facts_version,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) VALUES(?1,1,?2,0,0,0,0,0,0,1,0,'building')", [blob, bytes]).unwrap();
+                conn.execute("INSERT INTO source_rust_module_manifests VALUES(0,?1,1,0,0,?2)", [blob, bytes]).unwrap();
+                conn.execute("INSERT INTO source_rust_module_scopes VALUES(?1,0,NULL,NULL,'',1,NULL)", [blob]).unwrap();
+                conn.execute("INSERT INTO source_rust_module_inventory VALUES(?1,0,0,NULL,'')", [blob]).unwrap();
+                conn.execute("INSERT INTO source_rust_item_manifests VALUES(?1,2,4,0,1,1,1)", [blob]).unwrap();
+                conn.execute("INSERT INTO source_rust_item_syntax VALUES(?1,0,0)", [blob]).unwrap();
+                conn.execute("INSERT INTO source_rust_item_contexts VALUES(?1,0,0,NULL,NULL,0,0,?2,0,NULL)", [blob, bytes]).unwrap();
+                conn.execute("INSERT INTO source_rust_impl_census_files VALUES(?1,1,0,0,1)", [blob]).unwrap();
+                conn.execute("UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=?1", [blob]).unwrap();
+            });
+            let project = Arc::new(crate::analyzer::project::TestProject::new(
+                root.path(),
+                Language::Rust,
+            ));
+            let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let capability = ReadCapability::new(SourceRecorder(Arc::clone(&reads)));
+            assert!(project.install_read_recorder(capability.clone()));
+            let cancellation = CancellationToken::new();
+            let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
+            let opened = store
+                .open_selected_resolution_operation(
+                    SelectedResolutionOperationInput::new(
+                        project.as_ref(),
+                        &workspace,
+                        &snapshots,
+                        &languages,
+                        &[],
+                    ),
+                    &cancellation,
+                )
+                .unwrap();
+            let SelectedResolutionOperationOpenOutcome::Ready(mut operation) = opened else {
+                panic!("selected FIFO fixture opens: {opened:?}")
+            };
+            let range = || {
+                vec![Some(super::super::SelectedDiagnosticSiteRange {
+                    source_byte_bound: Some(text.len() as u64),
+                    file: file.clone(),
+                    blob_oid: oid,
+                    start: 0,
+                    end: 7,
+                })]
+            };
+            reads.lock().unwrap().clear();
+            let regular = super::super::standalone_diagnostic_source_details_batch(
+                &operation.ready,
+                range(),
+                &cancellation,
+            )
+            .unwrap();
+            assert!(regular[0].is_some());
+            assert!(
+                reads.lock().unwrap().is_empty(),
+                "optional disk decoration must not record project inputs"
+            );
+            let blob = operation
+                .ready
+                .inventory
+                .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(0))
+                .unwrap()
+                .blob_id();
+            let completion = super::super::rust_crate_context::unlowered_export_declaration(
+                &operation.ready.context_identities,
+                blob,
+                "fixture.rust",
+                77,
+            );
+            let located =
+                super::super::named_reason_details(&operation.ready, &completion, &cancellation)
+                    .unwrap();
+            assert_eq!(located.len(), 1);
+            let located: serde_json::Value = serde_json::from_str(&located[0].1).unwrap();
+            assert_eq!(
+                located["evidence"][0]["declaration"]["path"],
+                "fixture.rust"
+            );
+            operation.ready.optional_diagnostic_sources.clear();
+            // Sparse replacement is far larger than the selected source. No
+            // replacement bytes may be allocated/read for optional decoration.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(file.abs_path())
+                .unwrap()
+                .set_len(64 * 1024 * 1024)
+                .unwrap();
+            super::super::OPTIONAL_DIAGNOSTIC_BYTES_READ.with(|count| count.set(0));
+            let oversized =
+                super::super::named_reason_details(&operation.ready, &completion, &cancellation)
+                    .unwrap();
+            let oversized_detail: serde_json::Value =
+                serde_json::from_str(&oversized[0].1).unwrap();
+            assert!(oversized_detail["evidence"][0]["declaration"].is_null());
+            let bytes_read =
+                super::super::OPTIONAL_DIAGNOSTIC_BYTES_READ.with(std::cell::Cell::get);
+            assert_eq!(
+                bytes_read, 0,
+                "oversized fd must be rejected before any read"
+            );
+            assert!(bytes_read <= text.len() as u64);
+            assert!(
+                matches!(operation.ready.finish(("selected answer", oversized), &completion, &cancellation).unwrap(), SelectedResolutionOperationOutcome::Native(("selected answer", diagnostics)) if diagnostics.len() == 1)
+            );
+            std::fs::remove_file(file.abs_path()).unwrap();
+            let status = std::process::Command::new("mkfifo")
+                .arg(file.abs_path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            operation.ready.optional_diagnostic_sources.clear();
+            let absent = super::super::standalone_diagnostic_source_details_batch(
+                &operation.ready,
+                range(),
+                &cancellation,
+            )
+            .unwrap();
+            assert_eq!(
+                absent,
+                vec![None],
+                "no writer exists; FIFO decoration must be refused without opening a blocking reader"
+            );
+            let unlocated =
+                super::super::named_reason_details(&operation.ready, &completion, &cancellation)
+                    .unwrap();
+            assert_eq!(unlocated.len(), 1);
+            assert_eq!(unlocated[0].0, "UnloweredExportedDeclaration");
+            let detail: serde_json::Value = serde_json::from_str(&unlocated[0].1).unwrap();
+            assert!(detail["evidence"][0]["declaration"].is_null());
+            assert_eq!(
+                detail["evidence"][0]["reason"],
+                "UnloweredExportedDeclaration"
+            );
+            assert!(
+                matches!(operation.ready.finish(("selected answer", unlocated), &completion, &cancellation).unwrap(), SelectedResolutionOperationOutcome::Native(("selected answer", diagnostics)) if diagnostics.len() == 1)
+            );
+            let overlay =
+                brokk_bifrost_core::analyzer::project::OverlayProject::new(project.clone());
+            assert!(overlay.set(file.abs_path(), text.to_owned()));
+            assert!(overlay.install_read_recorder(capability));
+            reads.lock().unwrap().clear();
+            let snapshot = super::super::read_optional_diagnostic_snapshot(
+                &overlay,
+                &overlay.capture_source_overlays().unwrap(),
+                &file,
+                text.len() as u64,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(snapshot.oid(), oid);
+            assert_eq!(
+                snapshot.decode().unwrap().source(),
+                text,
+                "the pinned overlay wins over the FIFO on disk"
+            );
+            assert!(
+                reads.lock().unwrap().is_empty(),
+                "optional overlay decoration must not record project inputs"
+            );
+            send.send(()).unwrap();
+        });
+        let result = receive.recv_timeout(std::time::Duration::from_secs(10));
+        assert!(
+            !matches!(result, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+            "optional diagnostic source blocked on a FIFO without a writer"
+        );
+        worker.join().expect("FIFO worker panicked");
+        result.expect("FIFO worker completed");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: diagnostic paths confused Windows separators with literal Unix backslashes"
+    )]
+    fn call_gap_source_paths_preserve_platform_filename_components() {
+        let source = "x";
+        let oid = git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap();
+        for path in ["src/nested/file.rs", r"src\nested\file.rs"] {
+            let site = super::super::SelectedDiagnosticSiteRange {
+                source_byte_bound: Some(source.len() as u64),
+                file: ProjectFile::new(std::env::current_dir().unwrap(), path),
+                blob_oid: oid,
+                start: 0,
+                end: 1,
+            };
+            let detail = super::super::obligation_source_site_details(
+                &site,
+                SelectedCallDiagnosticSource {
+                    blob_oid: oid,
+                    source,
+                    line_starts: &[0],
+                },
+                (1, 1),
+            )
+            .unwrap()
+            .unwrap();
+            let expected = if cfg!(windows) {
+                "src/nested/file.rs"
+            } else {
+                path
+            };
+            assert_eq!(detail["path"], expected);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: lowering diagnostics exposed parser IDs and rendered stale source sites"
+    )]
+    fn call_gap_causes_project_source_sites_instead_of_parser_ids() {
+        let mut messages = Vec::new();
+        for site in [0, 101] {
+            let (store, workspace, snapshots) =
+                super::super::super::resolution_selection::tests::qualifier_completion_gap_fixture(
+                );
+            let oid =
+                git2::Oid::hash_object(git2::ObjectType::Blob, b"package example\nvar x int\n")
+                    .unwrap()
+                    .to_string();
+            store.conn.execute_fixture(move |conn| {
+                conn.execute("UPDATE blobs SET blob_oid=?1", [&oid]).unwrap();
+                conn.execute("UPDATE workspace_file_versions SET blob_oid=?1", [&oid]).unwrap();
+                conn.execute("UPDATE resolution_gap_reasons SET site=?1", [site]).unwrap();
+                conn.execute(
+                    "INSERT INTO resolution_sites(blob_id,site,role,namespace,site_kind,start_byte,end_byte,unqualified)
+                     SELECT id,?1,0,0,0,16,17,1 FROM blobs", [site],
+                ).unwrap();
+            });
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(
+                root.path().join("fixture.go"),
+                "package example\nvar x int\n",
+            )
+            .unwrap();
+            let project = crate::analyzer::project::TestProject::new(root.path(), Language::Go);
+            let cancellation = CancellationToken::new();
+            let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+            let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+                .open_selected_resolution_operation(
+                    SelectedResolutionOperationInput::new(
+                        &project,
+                        &workspace,
+                        &snapshots,
+                        &languages,
+                        &[],
+                    ),
+                    &cancellation,
+                )
+                .unwrap()
+            else {
+                panic!("fixture opens")
+            };
+            let reason = SelectedCallReason {
+                semantic: SemanticId::local(0, 2),
+                named: None,
+                determinism: None,
+                service: None,
+            };
+            let source = crate::analyzer::project::ProjectSourceSnapshot::disk(
+                "package example\nvar x int\n",
+            );
+            let line_starts = brokk_bifrost_core::text_utils::compute_line_starts(source.source());
+            let sources = BTreeMap::from([(
+                ProjectFile::new(root.path(), "fixture.go"),
+                SelectedCallDiagnosticSource {
+                    blob_oid: source.oid(),
+                    source: source.source(),
+                    line_starts: &line_starts,
+                },
+            )]);
+            let reads = call_target_read_causes(
+                &operation.ready,
+                std::slice::from_ref(&reason),
+                &sources,
+                &cancellation,
+            )
+            .unwrap()
+            .unwrap();
+            let [(.., brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::SemanticEvidenceUnavailable(message))] = reads.as_slice()
+                else { panic!("{reads:?}") };
+            assert_eq!(
+                message.as_ref(),
+                feature_invariant_reason_json(message.to_string()),
+                "outer and nested evidence keys must be feature-independent"
+            );
+            let detail: serde_json::Value = serde_json::from_str(message).unwrap();
+            assert_eq!(
+                detail["lowering"]["site"],
+                serde_json::json!({
+                    "path": "fixture.go", "line": 2, "column": 1, "spelling": "v",
+                })
+            );
+            messages.push(message.clone());
+            for replacement in [Some("package example\nxar x int\n"), Some("x\n"), None] {
+                let file = root.path().join("fixture.go");
+                match replacement {
+                    Some(source) => std::fs::write(&file, source).unwrap(),
+                    None => std::fs::remove_file(&file).unwrap(),
+                }
+                let reads = call_target_read_causes(
+                    &operation.ready,
+                    std::slice::from_ref(&reason),
+                    &sources,
+                    &cancellation,
+                )
+                .unwrap()
+                .unwrap();
+                let [(.., brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::SemanticEvidenceUnavailable(message))] = reads.as_slice()
+                    else { panic!("the original typed gap must survive: {reads:?}") };
+                let changed: serde_json::Value = serde_json::from_str(message).unwrap();
+                assert_eq!(
+                    changed["lowering"]["site"], detail["lowering"]["site"],
+                    "the admitted selected snapshot survives live edits/deletion"
+                );
+                assert_eq!(changed["lowering"]["origin"], detail["lowering"]["origin"]);
+            }
+        }
+        assert_eq!(messages[0], messages[1]);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: public named declaration evidence leaked parser-local identities across store histories"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: diagnostic source projection regression uses the selected fixture reader"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: located generated gaps lost their portable semantic identities during deferred rendering"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: unlowered export reasons omitted producer blob provenance and lost available source locations"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: cancelled point source decoration continued fallback identity SQL across remaining semantics"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: optional named source PermissionDenied erased selected historical point answers"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "579937304684: repeated optional Rust diagnostics rebuilt the complete overlay view"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "ab344ab8b489: named Rust point locators reread and reindexed the same producer source"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "8a13a4de8bfa: optional point-source memo bypassed owner retention and indexed before admission"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "367f076c6c1f: reported Rust cause count changed with diagnostic decoration availability"
+    )]
+    fn named_call_declaration_evidence_is_independent_of_parser_and_store_ids() {
+        let _read = super::super::OptionalDiagnosticTestReadGuard::new(|project, file| {
+            project.read_file_snapshot(file)
+        });
+        assert!(
+            brokk_bifrost_core::analyzer::project::decode_source_bytes(b"\xff\0binary".to_vec())
+                .is_err(),
+            "replacement fixture must fail decoding if identity validation is moved too late"
+        );
+        let text = "#[cxx::bridge]\npub mod Missing {}\nalpha!();\n";
+        let prior_text = "// prior\n#[cxx::bridge]\npub mod Earlier {}\nbeta!();\n";
+        let prior_oid =
+            git2::Oid::hash_object(git2::ObjectType::Blob, prior_text.as_bytes()).unwrap();
+        let oid = git2::Oid::hash_object(git2::ObjectType::Blob, text.as_bytes()).unwrap();
+        let mut outputs = Vec::new();
+        let mut export_digests = Vec::new();
+        for site in [7_i64, 7007] {
+            let store = super::super::super::AnalyzerStore::open_ephemeral().unwrap();
+            if site == 7007 {
+                store.conn.execute_fixture(|conn| {
+                    conn.execute("INSERT INTO blobs(id,blob_oid,lang,generation) VALUES(1000,'0000000000000000000000000000000000000002','shift_test',0)", []).unwrap();
+                });
+            }
+            let (store, workspace, snapshots) = super::super::super::resolution_selection::tests::qualifier_completion_gap_fixture_in_language(store, Language::Rust);
+            store.conn.execute_fixture(move |conn| {
+                let blob: i64 = conn.query_row("SELECT id FROM blobs WHERE lang='rust'", [], |row| row.get(0)).unwrap();
+                conn.execute("INSERT INTO source_fact_manifests(blob_id,facts_version,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) VALUES(?1,1,?2,0,0,0,0,0,0,1,0,'building')", [blob, i64::try_from(text.len()).unwrap()]).unwrap();
+                conn.execute("INSERT INTO source_rust_module_manifests VALUES(0,?1,1,0,0,?2)", [blob, i64::try_from(text.len()).unwrap()]).unwrap();
+                conn.execute("INSERT INTO source_rust_module_scopes VALUES(?1,0,NULL,NULL,'',1,NULL)", [blob]).unwrap();
+                conn.execute("INSERT INTO source_rust_module_inventory VALUES(?1,0,0,NULL,'')", [blob]).unwrap();
+                conn.execute("INSERT INTO source_rust_item_manifests VALUES(?1,2,4,0,1,1,1)", [blob]).unwrap();
+                conn.execute("INSERT INTO source_rust_item_syntax VALUES(?1,0,0)", [blob]).unwrap();
+                conn.execute("INSERT INTO source_rust_item_contexts VALUES(?1,0,0,NULL,NULL,0,0,?2,0,NULL)", [blob, i64::try_from(text.len()).unwrap()]).unwrap();
+                conn.execute("INSERT INTO source_rust_impl_census_files VALUES(?1,1,0,0,1)", [blob]).unwrap();
+                // Independent parser arenas: neither declaration nor occurrence
+                // IDs coincide with the lowering site, or stay fixed across stores.
+                let declaration = site + 101;
+                let occurrence = site + 202;
+                conn.execute("INSERT INTO source_declarations(blob_id,declaration_id,occurrence_id,name_occurrence_id,start_byte,end_byte,start_line,end_line,name_start_byte,name_end_byte,name_start_line,name_end_line,provenance) VALUES(?1,?2,?3,?3,15,33,2,2,23,30,2,2,0)", [blob, declaration, occurrence]).unwrap();
+                conn.execute("INSERT INTO source_rust_declaration_properties(blob_id,declaration_id,visibility,cfg_condition,generated_surface,nearest_declaration_boundary,declaration_kind,macro_exported,trait_impl_member,has_impl_or_trait_ancestor) VALUES(?1,?2,'public','',1,0,4,0,0,0)", [blob, declaration]).unwrap();
+                conn.execute("INSERT INTO source_rust_module_declarations(blob_id,declaration_id,module_name,macro_use,test_gated,body_occurrence_id,body_start_byte,body_end_byte,body_provenance) VALUES(?1,?2,'Missing',0,0,?2,31,33,0)", [blob, declaration]).unwrap();
+                conn.execute("INSERT INTO source_rust_macro_invocations VALUES(0,?1,?2,'alpha',34,42)", [blob, site + 303]).unwrap();
+                conn.execute("UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=?1", [blob]).unwrap();
+
+                conn.execute("UPDATE blobs SET blob_oid=?1 WHERE lang='rust'", [oid.to_string()]).unwrap();
+                conn.execute("UPDATE workspace_file_versions SET blob_oid=?1", [oid.to_string()]).unwrap();
+                conn.execute("INSERT INTO resolution_sites(blob_id,site,role,namespace,site_kind,start_byte,end_byte,unqualified) SELECT id,?1,0,0,0,23,30,1 FROM blobs WHERE lang='rust'", [site]).unwrap();
+                let origin = super::super::super::resolution_prepare::resolution_rows::gap_origin_code(crate::analyzer::resolution::LoweringGapOrigin::Extracted(brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::GeneratedItemSurface));
+                assert_eq!(conn.execute("UPDATE resolution_gap_reasons SET site=?1,origin=?2 WHERE blob_id=?3 AND reason=2", [site, origin, blob]).unwrap(), 1);
+                conn.execute("INSERT INTO resolution_sites(blob_id,site,role,namespace,site_kind,start_byte,end_byte,unqualified) VALUES(?1,?2,0,0,0,34,42,1)", [blob, site+404]).unwrap();
+                conn.execute("INSERT INTO resolution_gap_reasons(blob_id,reason,site,origin) VALUES(?1,3,?2,?3)", [blob, site+404, origin]).unwrap();
+                // A persisted producer from the same path before an overlay:
+                // the parser IDs are reused for different names and ranges.
+                conn.execute("INSERT INTO blobs(blob_oid,lang,generation) VALUES(?1,'rust',0)", [prior_oid.to_string()]).unwrap();
+                let prior: i64 = conn.query_row("SELECT id FROM blobs WHERE blob_oid=?1 AND lang='rust'", [prior_oid.to_string()], |row| row.get(0)).unwrap();
+                conn.execute("INSERT INTO blob_meta(blob_id,lang,contains_tests,content_package,stored_unit_count,range_count,signature_count,signature_metadata_count,supertype_count,child_count,import_statement_count,type_identifier_count,is_complete) VALUES(?1,'rust',0,'',0,0,0,0,0,0,0,0,1)", [prior]).unwrap();
+                conn.execute("INSERT INTO source_fact_manifests(blob_id,facts_version,source_bytes,occurrence_count,declaration_count,declaration_unit_count,node_count,role_count,occurrence_role_count,logical_rows,payload_bytes,publication_state) VALUES(?1,1,?2,0,1,0,0,0,0,1,0,'building')", [prior, i64::try_from(prior_text.len()).unwrap()]).unwrap();
+                conn.execute("INSERT INTO source_rust_module_manifests VALUES(0,?1,1,0,0,?2)", [prior, i64::try_from(prior_text.len()).unwrap()]).unwrap();
+                conn.execute("INSERT INTO source_rust_module_scopes VALUES(?1,0,NULL,NULL,'',1,NULL)", [prior]).unwrap();
+                conn.execute("INSERT INTO source_rust_module_inventory VALUES(?1,0,0,NULL,'')", [prior]).unwrap();
+                conn.execute("INSERT INTO source_declarations(blob_id,declaration_id,occurrence_id,name_occurrence_id,start_byte,end_byte,start_line,end_line,name_start_byte,name_end_byte,name_start_line,name_end_line,provenance) VALUES(?1,?2,?3,?3,24,42,3,3,32,39,3,3,0)", [prior, declaration, occurrence]).unwrap();
+                conn.execute("INSERT INTO source_rust_macro_invocations VALUES(0,?1,?2,'beta',43,50)", [prior, site + 303]).unwrap();
+                conn.execute("UPDATE source_fact_manifests SET publication_state='complete' WHERE blob_id=?1", [prior]).unwrap();
+            });
+            let root = tempfile::tempdir().unwrap();
+            std::fs::write(root.path().join("fixture.rust"), text).unwrap();
+            let project = CountingProject {
+                inner: crate::analyzer::project::TestProject::new(root.path(), Language::Rust),
+                reads: AtomicUsize::new(0),
+                selected_source: None,
+                fail_reads: AtomicBool::new(false),
+                permission_denied_reads: AtomicBool::new(false),
+                checkpoint_on_read: AtomicBool::new(false),
+                cancel_during_capture: AtomicBool::new(false),
+                cancel_on_read: std::sync::Mutex::new(None),
+            };
+            let cancellation = CancellationToken::new();
+            let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
+            let opened = store
+                .open_selected_resolution_operation(
+                    SelectedResolutionOperationInput::new(
+                        &project,
+                        &workspace,
+                        &snapshots,
+                        &languages,
+                        &[],
+                    ),
+                    &cancellation,
+                )
+                .unwrap();
+            let SelectedResolutionOperationOpenOutcome::Ready(mut operation) = opened else {
+                panic!("selected fixture opens: {opened:?}")
+            };
+            super::super::OPTIONAL_DIAGNOSTIC_OVERLAY_CAPTURES.with(|count| count.set(0));
+            assert!(
+                super::super::standalone_diagnostic_source_details_batch(
+                    &operation.ready,
+                    vec![],
+                    &cancellation
+                )
+                .unwrap()
+                .is_empty()
+            );
+            assert_eq!(
+                super::super::OPTIONAL_DIAGNOSTIC_OVERLAY_CAPTURES.with(std::cell::Cell::get),
+                0,
+                "clean answers must not capture overlays"
+            );
+            let producer_blob = operation
+                .ready
+                .inventory
+                .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(0))
+                .unwrap()
+                .blob_id();
+            let locator_reasons = [site, site + 404].map(|site| {
+                super::super::rust_crate_context::unlowered_export_declaration(
+                    &operation.ready.context_identities,
+                    producer_blob,
+                    "fixture.rust",
+                    u32::try_from(site).unwrap(),
+                )
+            });
+            let capture_cancellation = CancellationToken::new();
+            project.reads.store(0, Ordering::Relaxed);
+            project.cancel_during_capture.store(true, Ordering::Relaxed);
+            *project.cancel_on_read.lock().unwrap() = Some(capture_cancellation.clone());
+            let cancelled_site = super::super::named_reason_details(
+                &operation.ready,
+                &locator_reasons[0],
+                &capture_cancellation,
+            )
+            .unwrap();
+            assert!(capture_cancellation.is_cancelled());
+
+            assert_eq!(
+                project.reads.load(Ordering::Relaxed),
+                0,
+                "cancellation during capture must stop before source I/O"
+            );
+            assert!(matches!(
+                operation
+                    .ready
+                    .finish(
+                        cancelled_site,
+                        &ResolutionCompletion::Complete,
+                        &capture_cancellation
+                    )
+                    .unwrap(),
+                SelectedResolutionOperationOutcome::Cancelled(_)
+            ));
+            project.reads.store(0, Ordering::Relaxed);
+            for completion in &locator_reasons {
+                assert_eq!(
+                    super::super::named_reason_details(&operation.ready, completion, &cancellation)
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
+            assert_eq!(
+                project.reads.load(Ordering::Relaxed),
+                1,
+                "two point locators share the selected producer source and line index"
+            );
+            assert_eq!(
+                super::super::OPTIONAL_DIAGNOSTIC_OVERLAY_CAPTURES.with(std::cell::Cell::get),
+                1
+            );
+            let exports = locator_reasons[0].combine(&locator_reasons[1]);
+            let located_exports = super::super::decorate_named_reason_facts(
+                &operation.ready,
+                super::super::named_reason_facts(&operation.ready, &exports).unwrap(),
+                &cancellation,
+            )
+            .unwrap();
+            assert!(
+                located_exports.0[0].identity != located_exports.0[1].identity,
+                "distinct export sites have distinct canonical selected-context semantics"
+            );
+            let located_details = super::super::SelectedNamedReasons::deduplicated_details([
+                &located_exports,
+                &located_exports,
+            ]);
+            assert_eq!(
+                located_details.len(),
+                2,
+                "two source causes, repeated observation once"
+            );
+            assert_ne!(
+                located_details[0], located_details[1],
+                "admitted source sites differ"
+            );
+            let mut reversed = located_exports.clone();
+            reversed.0.reverse();
+            assert_eq!(
+                serde_json::to_vec(&located_details).unwrap(),
+                serde_json::to_vec(&super::super::SelectedNamedReasons::deduplicated_details([
+                    &reversed,
+                    &located_exports
+                ]))
+                .unwrap(),
+                "public bytes cannot depend on private identity order"
+            );
+            // A refused owner budget retains nothing and allocates no index.
+            // Another locator may retry; refusal never installs a warm entry.
+            operation.ready.optional_diagnostic_sources =
+                super::super::OptionalDiagnosticSources::new(
+                    &brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(0),
+                );
+            super::super::OPTIONAL_DIAGNOSTIC_INDEX_ALLOCATIONS.with(|count| count.set(0));
+            project.reads.store(0, Ordering::Relaxed);
+            for completion in &locator_reasons {
+                let details =
+                    super::super::named_reason_details(&operation.ready, completion, &cancellation)
+                        .unwrap();
+                let detail: serde_json::Value = serde_json::from_str(&details[0].1).unwrap();
+                assert!(detail["evidence"][0]["declaration"].is_null());
+                assert!(matches!(
+                    operation
+                        .ready
+                        .finish(details, completion, &cancellation)
+                        .unwrap(),
+                    SelectedResolutionOperationOutcome::Native(_)
+                ));
+            }
+            assert_eq!(project.reads.load(Ordering::Relaxed), 2);
+            let refused_exports = super::super::decorate_named_reason_facts(
+                &operation.ready,
+                super::super::named_reason_facts(&operation.ready, &exports).unwrap(),
+                &cancellation,
+            )
+            .unwrap();
+            assert!(
+                refused_exports.0[0].identity != refused_exports.0[1].identity,
+                "budget refusal cannot change distinct canonical source identities"
+            );
+            let refused_details = super::super::SelectedNamedReasons::deduplicated_details([
+                &refused_exports,
+                &refused_exports,
+            ]);
+            assert_eq!(
+                refused_details.len(),
+                2,
+                "refused decoration must not merge distinct source causes"
+            );
+            assert_eq!(
+                refused_details[0], refused_details[1],
+                "omitted source decoration makes the display equal"
+            );
+            let mut reversed = refused_exports.clone();
+            reversed.0.reverse();
+            assert_eq!(
+                serde_json::to_vec(&refused_details).unwrap(),
+                serde_json::to_vec(&super::super::SelectedNamedReasons::deduplicated_details([
+                    &reversed,
+                    &refused_exports
+                ]))
+                .unwrap(),
+                "equal kept public records are byte-identical in either input order"
+            );
+            assert_eq!(
+                super::super::OPTIONAL_DIAGNOSTIC_INDEX_ALLOCATIONS.with(std::cell::Cell::get),
+                0
+            );
+            operation.ready.optional_diagnostic_sources =
+                super::super::OptionalDiagnosticSources::new(
+                    operation.ready.store.retention_budget(),
+                );
+            // Pin the same canonical parser site for this comparison, while
+            // the rendering half also shifts the fixture's parser IDs.
+            let ids = SelectedContextIdentities::default();
+            let blob = operation
+                .ready
+                .inventory
+                .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(0))
+                .unwrap()
+                .blob_id();
+            let canonical = super::super::rust_crate_context::unlowered_export_declaration(
+                &ids,
+                blob,
+                "fixture.rust",
+                7,
+            );
+            let ResolutionCompletion::Incomplete(reasons) = canonical else {
+                unreachable!()
+            };
+            let mut reasons = reasons.iter();
+            let Some(ResolutionIncompleteReason::UnsupportedSemantic(semantic)) = reasons.next()
+            else {
+                panic!("one export reason")
+            };
+            assert!(reasons.next().is_none());
+            let number = crate::analyzer::resolution::ResolutionIdentityDigestKey::from(*semantic)
+                .context_number()
+                .unwrap();
+            let digest = ids.content_digest(number).unwrap();
+            let mut old = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
+                b"bifrost-rust-unlowered-export:v1",
+            );
+            old.field("evidence", serde_json::json!({"evidence":[{"reason":"UnloweredExportedDeclaration", "rel_path":"fixture.rust", "declaration_site":7}]}).to_string().as_bytes());
+            assert_eq!(
+                digest,
+                old.finish(),
+                "private source recipes must preserve the prior canonical key"
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&ids.named_reason(*semantic).unwrap().1)
+                    .unwrap()["evidence"][0]["member_blob"],
+                blob
+            );
+            export_digests.push((blob, digest));
+            let completions = [
+                super::super::rust_crate_context::generated_surface_prefix_boundary(
+                    operation.ready.inventory.connection(),
+                    &operation.ready.context_identities,
+                    &[],
+                    Some(0),
+                    Some("Missing"),
+                    &[],
+                )
+                .unwrap(),
+                super::super::rust_crate_context::generated_item_surface_boundary(
+                    &operation.ready,
+                    &[SemanticId::local(0, 2)],
+                )
+                .unwrap(),
+                super::super::rust_crate_context::unlowered_export_declaration(
+                    &operation.ready.context_identities,
+                    operation
+                        .ready
+                        .inventory
+                        .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(0))
+                        .unwrap()
+                        .blob_id(),
+                    "fixture.rust",
+                    u32::try_from(site).unwrap(),
+                ),
+            ];
+            for completion in completions {
+                let ResolutionCompletion::Incomplete(reasons) = completion else {
+                    panic!("producer declares a gap")
+                };
+                let mut reasons = reasons.iter();
+                let Some(ResolutionIncompleteReason::UnsupportedSemantic(semantic)) =
+                    reasons.next()
+                else {
+                    panic!("one named cause")
+                };
+                assert!(reasons.next().is_none());
+                let reason = SelectedCallReason {
+                    semantic: *semantic,
+                    named: operation.ready.context_identities.named_reason(*semantic),
+                    determinism: operation
+                        .ready
+                        .context_identities
+                        .named_reason_determinism(*semantic),
+                    service: None,
+                };
+                let lines = brokk_bifrost_core::text_utils::compute_line_starts(text);
+                let sources = BTreeMap::from([(
+                    ProjectFile::new(root.path(), "fixture.rust"),
+                    SelectedCallDiagnosticSource {
+                        blob_oid: oid,
+                        source: text,
+                        line_starts: &lines,
+                    },
+                )]);
+                let render = |sources: &dyn SelectedCallDiagnosticSources| {
+                    let before_reads = project.reads.load(Ordering::Relaxed);
+                    let reads = call_target_read_causes(
+                        &operation.ready,
+                        std::slice::from_ref(&reason),
+                        sources,
+                        &cancellation,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(
+                        project.reads.load(Ordering::Relaxed),
+                        before_reads,
+                        "call decoration performs no source I/O"
+                    );
+                    let [(_, brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::SemanticEvidenceUnavailable(message))] = reads.as_slice() else { panic!("unaudited cause unchanged: {reads:?}") };
+                    message.to_string()
+                };
+                if reason.named.as_ref().unwrap().0 == "GeneratedItemSurface" {
+                    let current_blob = operation
+                        .ready
+                        .inventory
+                        .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(0))
+                        .unwrap()
+                        .blob_id();
+                    let prior_blob: i64 = operation
+                        .ready
+                        .inventory
+                        .connection()
+                        .query_row(
+                            "SELECT id FROM blobs WHERE blob_oid=?1 AND lang='rust'",
+                            [prior_oid.to_string()],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    let render_raw = |value: serde_json::Value| {
+                        let raw = value.to_string();
+                        let output = super::super::public_rust_call_evidence(
+                            &operation.ready,
+                            &[&raw],
+                            &sources,
+                            &cancellation,
+                        )
+                        .unwrap()
+                        .unwrap();
+                        assert!(!output[0].contains("member_blob"), "{}", output[0]);
+                        let standalone = super::super::public_rust_evidence(
+                            &operation.ready,
+                            &[&raw],
+                            &cancellation,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            standalone, output,
+                            "matching standalone and admitted sources share one renderer"
+                        );
+                        serde_json::from_str::<serde_json::Value>(&output[0]).unwrap()
+                    };
+                    for (private, id, public, expected) in [
+                        (
+                            "declaration_id",
+                            site + 101,
+                            "declaration",
+                            serde_json::json!({"path":"fixture.rust","line":2,"column":9,"spelling":"Missing"}),
+                        ),
+                        (
+                            "declaration_site",
+                            site,
+                            "declaration",
+                            serde_json::json!({"path":"fixture.rust","line":2,"column":9,"spelling":"Missing"}),
+                        ),
+                        (
+                            "invocation_occurrence",
+                            site + 303,
+                            "invocation",
+                            serde_json::json!({"path":"fixture.rust","line":3,"column":1,"spelling":"alpha!()"}),
+                        ),
+                    ] {
+                        let mut record = serde_json::json!({"reason":"GeneratedItemSurface", "rel_path":"fixture.rust", "member_blob":current_blob});
+                        record[private] = serde_json::json!(id);
+                        let matched = render_raw(serde_json::json!({"evidence":[record.clone()]}));
+                        assert_eq!(matched["evidence"][0][public], expected);
+                        if public == "declaration" {
+                            assert_eq!(matched["evidence"][0]["semantic"], "fixture.rust:2:9");
+                        }
+                        record["member_blob"] = serde_json::json!(prior_blob);
+                        let stale = render_raw(serde_json::json!({"evidence":[record.clone()]}));
+                        assert!(
+                            stale["evidence"][0][public].is_null(),
+                            "stale {private} must not bind the overlay's reused ID: {stale}"
+                        );
+                        assert!(stale["evidence"][0]["member_path"].is_null());
+                        assert_eq!(stale["evidence"][0]["reason"], "GeneratedItemSurface");
+                        if public == "declaration" {
+                            assert_eq!(stale["evidence"][0]["semantic"], "GeneratedItemSurface");
+                        }
+                        record.as_object_mut().unwrap().remove("member_blob");
+                        let unbound = render_raw(serde_json::json!({"evidence":[record.clone()]}));
+                        assert!(
+                            unbound["evidence"][0][public].is_null(),
+                            "path alone cannot bind {private}: {unbound}"
+                        );
+                        record["member_blob"] = serde_json::json!(current_blob);
+                        record.as_object_mut().unwrap().remove("rel_path");
+                        let member_path = render_raw(serde_json::json!({"evidence":[record]}));
+                        assert_eq!(member_path["evidence"][0]["member_path"], "fixture.rust");
+                        assert_eq!(member_path["evidence"][0][public], expected);
+                    }
+                    // Removing a JSON object field can reorder its nested values
+                    // under preserve_order; provenance must follow keys, not slots.
+                    let current = serde_json::json!({"reason":"GeneratedItemSurface", "rel_path":"fixture.rust", "member_blob":current_blob, "declaration_id":site+101});
+                    let mut prior = current.clone();
+                    prior["member_blob"] = serde_json::json!(prior_blob);
+                    let mut nested = serde_json::Map::new();
+                    nested.insert("member_blob".into(), serde_json::json!(current_blob));
+                    nested.insert("middle".into(), current.clone());
+                    nested.insert("tail".into(), prior.clone());
+                    let nested = render_raw(nested.into());
+                    assert_eq!(nested["middle"]["declaration"]["spelling"], "Missing");
+                    assert!(nested["tail"]["declaration"].is_null());
+                    let mut path_only = serde_json::Map::new();
+                    path_only.insert("rel_path".into(), serde_json::json!("fixture.rust"));
+                    path_only.insert("declaration_id".into(), serde_json::json!(site + 101));
+                    path_only.insert("middle".into(), current);
+                    path_only.insert("tail".into(), prior);
+                    let distinct = render_raw(serde_json::json!({"evidence": [
+                        {"reason":"GeneratedItemSurface", "semantic":"GeneratedItemSurface", "rel_path":"fixture.rust", "member_blob":current_blob, "declaration_site":site},
+                        {"reason":"GeneratedItemSurface", "semantic":"GeneratedItemSurface", "rel_path":"fixture.rust", "member_blob":current_blob, "declaration_site":site+404}
+                    ]}));
+                    assert_eq!(distinct["evidence"][0]["semantic"], "fixture.rust:2:9");
+                    assert_eq!(distinct["evidence"][1]["semantic"], "fixture.rust:3:1");
+                    let path_only = render_raw(path_only.into());
+                    assert!(path_only["declaration"].is_null());
+                    assert_eq!(path_only["middle"]["declaration"]["spelling"], "Missing");
+                    assert!(path_only["tail"]["declaration"].is_null());
+                }
+                let first = render(&sources);
+                assert!(
+                    !first.contains("declaration_site")
+                        && !first.contains("invocation_occurrence")
+                        && !first.contains("member_blob")
+                        && !first.contains("declaration_id"),
+                    "{first}"
+                );
+                let outer: serde_json::Value = serde_json::from_str(&first).unwrap();
+                let named: serde_json::Value =
+                    serde_json::from_str(outer["evidence"].as_str().unwrap()).unwrap();
+                assert_eq!(
+                    named["evidence"][0]["declaration"],
+                    serde_json::json!({"path":"fixture.rust", "line":2, "column":9, "spelling":"Missing"})
+                );
+                assert_eq!(
+                    first,
+                    render(&sources),
+                    "repeat on the same selected source"
+                );
+                outputs.push(first);
+                let legacy = super::super::public_rust_evidence(
+                    &operation.ready,
+                    &[reason.named.as_ref().unwrap().1.as_ref()],
+                    &cancellation,
+                )
+                .unwrap()
+                .pop()
+                .unwrap();
+                assert!(!legacy.contains("declaration_site") && !legacy.contains("declaration_id"));
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&legacy).unwrap()["evidence"][0]["declaration"],
+                    named["evidence"][0]["declaration"]
+                );
+                let unadmitted = render(&BTreeMap::new());
+                assert!(
+                    !unadmitted.contains("fixture.rust:2:"),
+                    "unadmitted eager coordinates: {unadmitted}"
+                );
+                let outer: serde_json::Value = serde_json::from_str(&unadmitted).unwrap();
+                let named: serde_json::Value =
+                    serde_json::from_str(outer["evidence"].as_str().unwrap()).unwrap();
+                assert!(named["evidence"][0]["declaration"].is_null());
+                assert_eq!(
+                    named["evidence"][0]["reason"],
+                    reason.named.as_ref().unwrap().0
+                );
+                assert!(!unadmitted.contains("declaration_site"));
+                assert!(!unadmitted.contains("declaration_id"));
+            }
+            // Several distinct generated-item gaps are one diagnostic batch:
+            // one selected snapshot read per distinct file, without text dedup.
+            operation.ready.optional_diagnostic_sources.clear();
+            operation.ready.obligation_diagnostic_sources.clear();
+            project.reads.store(0, Ordering::Relaxed);
+            let multiple = super::super::rust_crate_context::generated_item_surface_boundary(
+                &operation.ready,
+                &[SemanticId::local(0, 2), SemanticId::local(0, 3)],
+            )
+            .unwrap();
+            assert_eq!(
+                project.reads.load(Ordering::Relaxed),
+                0,
+                "factory must not read source eagerly"
+            );
+            let details =
+                super::super::named_reason_details(&operation.ready, &multiple, &cancellation)
+                    .unwrap();
+            assert_eq!(details.len(), 2);
+            assert_eq!(
+                project.reads.load(Ordering::Relaxed),
+                2,
+                "one shared authoritative identity read plus one optional decoration read"
+            );
+            assert_eq!(
+                super::super::named_reason_details(&operation.ready, &multiple, &cancellation)
+                    .unwrap(),
+                details,
+            );
+            assert_eq!(
+                project.reads.load(Ordering::Relaxed),
+                2,
+                "repeated sites reuse both selected source snapshots within this request"
+            );
+            let mut lines = details.iter().map(|(_, detail)| serde_json::from_str::<serde_json::Value>(detail).unwrap()["evidence"][0]["declaration"]["line"].as_u64().unwrap()).collect::<Vec<_>>();
+            lines.sort_unstable();
+            assert_eq!(lines, [2, 3]);
+            // Cancel in either named-source decoration or the first fallback
+            // identity's source read. Nothing may query the remaining keys.
+            for named in [true, false] {
+                operation.ready.optional_diagnostic_sources.clear();
+                operation.ready.obligation_diagnostic_sources.clear();
+                let cancellation = CancellationToken::new();
+                let named_reasons = if named {
+                    super::super::named_reason_facts(&operation.ready, &multiple)
+                        .unwrap()
+                        .named
+                } else {
+                    Default::default()
+                };
+                let mut answer = SelectedRustReferenceAnswer::new(
+                    vec![], vec![], vec![], vec![], None, vec![], named_reasons,
+                    FactResolutionAnswer::from_selected_summary_binding(
+                        crate::analyzer::resolution::FactReferenceSiteMetadata::new(
+                            brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteId::new(1),
+                            brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace::TypeOrValue,
+                            brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind::TypeReference,
+                            0, 1, false, Some(None), None,
+                        ),
+                        vec![], ResolutionCompletion::Complete,
+                    ),
+                    vec![], vec![], vec![], vec![], (),
+                );
+                answer.generated_surface_gaps = std::iter::once(SemanticId::local(0, 3))
+                    .chain((1000..1032).map(|key| SemanticId::local(0, key)))
+                    .collect();
+                project.reads.store(0, Ordering::Relaxed);
+                *project.cancel_on_read.lock().unwrap() = Some(cancellation.clone());
+                project.checkpoint_on_read.store(true, Ordering::Relaxed);
+                super::super::selected_sql_trace::begin_production_selected_sql_trace_on_connection(
+                    operation.ready.inventory.connection(),
+                );
+                super::super::decorate_rust_point_reference_answer(
+                    &operation.ready,
+                    &mut answer,
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+                let after = super::super::selected_sql_trace::finish_production_selected_sql_trace_on_connection(operation.ready.inventory.connection());
+                assert!(
+                    cancellation.is_cancelled(),
+                    "fixture must cancel during source I/O (named={named})"
+                );
+                assert_eq!(project.reads.load(Ordering::Relaxed), 1);
+                assert_eq!(
+                    after.statement_count(),
+                    0,
+                    "cancelled point decoration must issue no later SQL (named={named}): {:?}",
+                    after.statements
+                );
+                assert!(matches!(
+                    operation
+                        .ready
+                        .finish(answer, &ResolutionCompletion::Complete, &cancellation)
+                        .unwrap(),
+                    SelectedResolutionOperationOutcome::Cancelled(_)
+                ));
+            }
+            operation.ready.optional_diagnostic_sources.clear();
+            operation.ready.obligation_diagnostic_sources.clear();
+            let multiple = locator_reasons[0].combine(&locator_reasons[1]);
+            let before = multiple.clone();
+            std::fs::rename(
+                root.path().join("fixture.rust"),
+                root.path().join("renamed.rust"),
+            )
+            .unwrap();
+            project.reads.store(0, Ordering::Relaxed);
+            let missing =
+                super::super::named_reason_details(&operation.ready, &multiple, &cancellation)
+                    .unwrap();
+            assert_eq!(
+                missing.len(),
+                2,
+                "distinct producers survive equal missing-source prose"
+            );
+            assert_eq!(missing[0], missing[1]);
+            assert_eq!(project.reads.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                multiple, before,
+                "decoration cannot change selected completion"
+            );
+            assert_eq!(
+                super::super::OPTIONAL_DIAGNOSTIC_OVERLAY_CAPTURES.with(std::cell::Cell::get),
+                1,
+                "named batches and singleton fallbacks share the request capture"
+            );
+            std::fs::rename(
+                root.path().join("renamed.rust"),
+                root.path().join("fixture.rust"),
+            )
+            .unwrap();
+            std::fs::write(root.path().join("fixture.rust"), "different selected text").unwrap();
+            operation.ready.optional_diagnostic_sources.clear();
+            operation.ready.obligation_diagnostic_sources.clear();
+            let mismatched =
+                super::super::named_reason_details(&operation.ready, &multiple, &cancellation)
+                    .unwrap();
+            assert_eq!(
+                mismatched, missing,
+                "OID mismatch preserves the same typed gaps"
+            );
+            for replacement in [
+                b"replaced\0binary".as_slice(),
+                b"\xff\xfeinvalid UTF-8".as_slice(),
+                b"\xff\0binary".as_slice(),
+            ] {
+                operation.ready.optional_diagnostic_sources.clear();
+                operation.ready.obligation_diagnostic_sources.clear();
+                std::fs::write(root.path().join("fixture.rust"), replacement).unwrap();
+                assert_eq!(
+                    super::super::named_reason_details(&operation.ready, &multiple, &cancellation)
+                        .unwrap(),
+                    missing,
+                    "binary replacement preserves typed producer gaps"
+                );
+            }
+            std::fs::remove_file(root.path().join("fixture.rust")).unwrap();
+            assert_eq!(
+                super::super::named_reason_details(&operation.ready, &multiple, &cancellation)
+                    .unwrap(),
+                missing
+            );
+            // A selected historical answer remains available even when its
+            // optional live decoration is unreadable or the provider fails.
+            for permission_denied in [true, false] {
+                project
+                    .permission_denied_reads
+                    .store(permission_denied, Ordering::Relaxed);
+                project
+                    .fail_reads
+                    .store(!permission_denied, Ordering::Relaxed);
+                operation.ready.optional_diagnostic_sources.clear();
+                operation.ready.obligation_diagnostic_sources.clear();
+                let unlocated =
+                    super::super::named_reason_details(&operation.ready, &multiple, &cancellation)
+                        .unwrap();
+                assert_eq!(unlocated, missing);
+                assert!(
+                    matches!(operation.ready.finish(("selected historical answer", unlocated), &multiple, &cancellation).unwrap(), SelectedResolutionOperationOutcome::Native(("selected historical answer", diagnostics)) if diagnostics.len() == 2)
+                );
+            }
+        }
+        assert_ne!(
+            export_digests[0].0, export_digests[1].0,
+            "store histories must allocate distinct blob rows"
+        );
+        assert_eq!(
+            export_digests[0].1, export_digests[1].1,
+            "identical path/site reasons have identical canonical digests across stores"
+        );
+        assert_eq!(
+            outputs[..outputs.len() / 2],
+            outputs[outputs.len() / 2..],
+            "same source with shifted parser and store IDs"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: cancelled named call evidence still projected every remaining producer"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: diagnostic cancellation SQL regression"
+    )]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14199: standalone named evidence executed batched source-range joins after cancellation"
+    )]
+    fn cancelled_named_call_evidence_stops_remaining_producer_reads() {
+        use super::super::selected_sql_trace::{
+            begin_production_selected_sql_trace_on_connection,
+            finish_production_selected_sql_trace_on_connection,
+        };
+        let (store, workspace, snapshots) =
+            super::super::super::resolution_selection::tests::qualifier_completion_gap_fixture();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("fixture.go"),
+            "package example\nvar x int\n",
+        )
+        .unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Go);
+        let cancellation = CancellationToken::new();
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let SelectedResolutionOperationOpenOutcome::Ready(mut operation) = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                ),
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("published fixture opens")
+        };
+        let blob = operation
+            .ready
+            .inventory
+            .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(0))
+            .unwrap()
+            .blob_id();
+        let text =
+            serde_json::json!({"evidence":[{"member_blob":blob, "reason":"producer fixture", "rel_path":"fixture.go", "declaration_id":17}]})
+                .to_string();
+        let evidence = vec![text.as_str(); 32];
+        let sources = BTreeMap::new();
+        assert_eq!(
+            super::super::public_rust_call_evidence(
+                &operation.ready,
+                &evidence,
+                &sources,
+                &cancellation
+            )
+            .unwrap()
+            .unwrap()
+            .len(),
+            evidence.len()
+        );
+        begin_production_selected_sql_trace_on_connection(operation.ready.inventory.connection());
+        let cancelled = CancellationToken::cancel_after_checks_for_test(16);
+        let result = super::super::public_rust_call_evidence(
+            &operation.ready,
+            &evidence,
+            &sources,
+            &cancelled,
+        )
+        .unwrap();
+        let cost = finish_production_selected_sql_trace_on_connection(
+            operation.ready.inventory.connection(),
+        );
+        let reads = cost
+            .statements
+            .iter()
+            .filter(|sql| sql.contains("min(persisted_relative_path)"))
+            .count();
+        assert!(
+            result.is_none(),
+            "cancelled projection cannot publish selected evidence"
+        );
+        assert!(cancelled.cancel_after_checks_tripped_for_test());
+        assert!(
+            reads > 0 && reads < evidence.len(),
+            "cancel during projection stops later producer reads: {reads}, {cost:?}"
+        );
+        // Pre-cancelled requests and cancellation during named collection must
+        // never reach the standalone batched source-range joins.
+        for during_collection in [false, true] {
+            let token = if during_collection {
+                CancellationToken::cancel_after_checks_for_test(16)
+            } else {
+                let token = CancellationToken::new();
+                token.cancel();
+                token
+            };
+            begin_production_selected_sql_trace_on_connection(
+                operation.ready.inventory.connection(),
+            );
+            let provisional =
+                super::super::public_rust_evidence(&operation.ready, &evidence, &token).unwrap();
+            let cost = finish_production_selected_sql_trace_on_connection(
+                operation.ready.inventory.connection(),
+            );
+            assert!(provisional.is_empty());
+            assert!(
+                !cost
+                    .statements
+                    .iter()
+                    .any(|sql| sql.contains("JOIN source_rust_macro_invocations AS invocation")),
+                "cancelled standalone projection must not run range joins: {cost:?}"
+            );
+            if during_collection {
+                assert!(token.cancel_after_checks_tripped_for_test());
+            }
+            assert!(matches!(
+                operation
+                    .ready
+                    .finish(provisional, &ResolutionCompletion::Complete, &token)
+                    .unwrap(),
+                SelectedResolutionOperationOutcome::Cancelled(_)
+            ));
+        }
+    }
 
     #[test]
     fn batched_reason_digests_check_mount_before_catalog_or_gap_rows() {
@@ -3231,7 +5446,8 @@ mod argument_reason_digest_tests {
             crate::analyzer::resolution::mounted_identity_digest(b"semantic", mounted, [1; 32]);
         let gap_identity = crate::analyzer::resolution::gap_reason_semantic_identity(
             ResolutionSiteId::new(0),
-            super::super::super::resolution_prepare::resolution_rows::gap_origin_from_code(0),
+            super::super::super::resolution_prepare::resolution_rows::gap_origin_from_code(0)
+                .expect("in-vocabulary gap origin code"),
         );
         let expected_gap = crate::analyzer::resolution::mounted_identity_digest(
             b"semantic",
@@ -3551,7 +5767,10 @@ pub fn public_reason_details(
     reason: &ResolutionIncompleteReason,
 ) -> (&'static str, Option<SemanticId>) {
     match *reason {
-        ResolutionIncompleteReason::UnsupportedSemantic(id)
+        // An outward consumer may describe an evidence completion that already
+        // carries the gap's origin.
+        ResolutionIncompleteReason::StoredGap { semantic: id, .. }
+        | ResolutionIncompleteReason::UnsupportedSemantic(id)
         | ResolutionIncompleteReason::ReceiverSubclassObligation(id) => {
             ("UnsupportedSemantic", Some(id))
         }
@@ -3574,6 +5793,7 @@ pub fn public_reason_details(
         ResolutionIncompleteReason::OverlayFrontierUnknown(id) => {
             ("OverlayFrontierUnknown", Some(id))
         }
+        ResolutionIncompleteReason::InactiveCfgTarget(id) => ("InactiveCfgTarget", Some(id)),
         ResolutionIncompleteReason::Unclassified(id) => ("Unclassified", Some(id)),
     }
 }
@@ -3630,10 +5850,10 @@ fn selected_public_completion_details(
 
 /// Locate the source evidence of a semantic through the native row relations.
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-pub(super) fn selected_public_diagnostic_site(
+pub(super) fn selected_public_diagnostic_site_key(
     ready: &ReadySelectedResolution<'_, '_>,
     semantic: SemanticId,
-) -> Result<Option<serde_json::Value>> {
+) -> Result<Option<(u32, i64)>> {
     let (Some(ordinal), Some(key)) = (semantic.ordinal(), semantic.local_key()) else {
         return Ok(None);
     };
@@ -3661,8 +5881,16 @@ pub(super) fn selected_public_diagnostic_site(
             .insert_bounded(memo_key, site);
         site
     };
-    match site {
-        Some(site) => obligation_site_details(ready, ordinal, site),
+    Ok(site.map(|site| (ordinal, site)))
+}
+
+pub(super) fn selected_public_diagnostic_site(
+    ready: &ReadySelectedResolution<'_, '_>,
+    semantic: SemanticId,
+    cancellation: &CancellationToken,
+) -> Result<Option<serde_json::Value>> {
+    match selected_public_diagnostic_site_key(ready, semantic)? {
+        Some((ordinal, site)) => obligation_site_details(ready, ordinal, site, cancellation),
         None => Ok(None),
     }
 }
@@ -3676,6 +5904,9 @@ pub(super) fn selected_public_diagnostic_identity(
     _session: &ResolutionSession,
 ) -> Result<String> {
     use crate::analyzer::resolution::SharedNameInterner;
+    if cancellation.is_cancelled() {
+        return Ok("semantic".to_owned());
+    }
     // Only mounted declarations can project to source CodeUnits. Runtime
     // reason aliases have no source authority; do not ask the resolver to
     // invent one while rendering a diagnostic.
@@ -3714,6 +5945,9 @@ pub(super) fn selected_public_diagnostic_identity(
     } else {
         None
     };
+    if cancellation.is_cancelled() {
+        return Ok("semantic".to_owned());
+    }
     if let Some(unit) = declaration.as_ref() {
         return Ok(public_diagnostic_identity(
             "semantic",
@@ -3738,7 +5972,7 @@ pub(super) fn selected_public_diagnostic_identity(
     } else {
         None
     };
-    let site = selected_public_diagnostic_site(ready, semantic)?;
+    let site = selected_public_diagnostic_site(ready, semantic, cancellation)?;
     Ok(public_diagnostic_identity(
         "semantic",
         None,
@@ -3752,9 +5986,10 @@ fn native_reference_reason_details(
     operation: &mut crate::analyzer::resolution::FactResolutionOperation<'_>,
     reference: SemanticId,
     completion: &ResolutionCompletion,
+    cancellation: &CancellationToken,
 ) -> Result<Vec<(&'static str, String)>> {
     let Some(ordinal) = reference.ordinal() else {
-        return named_reason_details(ready, completion);
+        return super::deduplicated_named_reason_details(ready, completion, cancellation);
     };
     let mount = SelectedMountTable::new(&ready.inventory)
         .mount_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
@@ -3762,7 +5997,7 @@ fn native_reference_reason_details(
         mount.semantic_language(),
         Language::Java | Language::Kotlin | Language::Scala
     ) {
-        return named_reason_details(ready, completion);
+        return super::deduplicated_named_reason_details(ready, completion, cancellation);
     }
     let ResolutionCompletion::Incomplete(reasons) = completion else {
         return Ok(Vec::new());
@@ -3775,18 +6010,22 @@ fn native_reference_reason_details(
                 .local_key()
                 .expect("a mounted reference has a local key"),
         ),
+        cancellation,
     )?;
     let mut details = Vec::new();
     for reason in reasons.iter() {
-        let mut named = named_reason_details(ready, &ResolutionCompletion::incomplete([*reason]))?;
+        let mut named = named_reason_details(
+            ready,
+            &ResolutionCompletion::incomplete([*reason]),
+            cancellation,
+        )?;
         if named.is_empty() {
             let (kind, semantic) = public_reason_details(reason);
-            let cancellation = CancellationToken::new();
             let session = ResolutionSession::unbounded();
             let mut evidence = kind.to_owned();
             if let Some(semantic) = semantic {
                 let identity =
-                    selected_public_diagnostic_identity(ready, semantic, &cancellation, &session)?;
+                    selected_public_diagnostic_identity(ready, semantic, cancellation, &session)?;
                 if identity != "semantic" {
                     evidence = format!("{kind}: {identity}");
                 }
@@ -3796,14 +6035,17 @@ fn native_reference_reason_details(
                     let mut operands = Vec::with_capacity(semantics.len());
                     for anchor in semantics {
                         let source_site = match (anchor.ordinal(), anchor.local_key()) {
-                            (Some(ordinal), Some(key)) => {
-                                obligation_site_details(ready, ordinal, i64::from(key))?
-                            }
+                            (Some(ordinal), Some(key)) => obligation_site_details(
+                                ready,
+                                ordinal,
+                                i64::from(key),
+                                cancellation,
+                            )?,
                             _ => None,
                         };
                         let descriptor = operation.read_intrinsic_type_descriptors(&[anchor])?;
                         operands.push(serde_json::json!({
-                            "identity": selected_public_diagnostic_identity(ready, anchor, &cancellation, &session)?,
+                            "identity": selected_public_diagnostic_identity(ready, anchor, cancellation, &session)?,
                             "site": source_site,
                             "intrinsic_types": descriptor.map(|values| values.iter().map(|value| value.spelling().to_owned()).collect::<Vec<_>>()),
                         }));
@@ -4057,6 +6299,348 @@ pub enum SelectedDiagnosticIdentity {
         canonical_name: String,
     },
     Unavailable,
+}
+
+/// Borrowed selected source for optional diagnostic decoration. The call scan
+/// supplies only sources it already admitted; the renderer performs no I/O.
+#[derive(Clone, Copy)]
+#[doc(hidden)]
+pub struct SelectedCallDiagnosticSource<'a> {
+    pub blob_oid: git2::Oid,
+    pub source: &'a str,
+    pub line_starts: &'a [usize],
+}
+
+#[doc(hidden)]
+pub trait SelectedCallDiagnosticSources {
+    fn source(&self, file: &ProjectFile) -> Option<SelectedCallDiagnosticSource<'_>>;
+}
+
+impl SelectedCallDiagnosticSources for BTreeMap<ProjectFile, SelectedCallDiagnosticSource<'_>> {
+    fn source(&self, file: &ProjectFile) -> Option<SelectedCallDiagnosticSource<'_>> {
+        self.get(file).copied()
+    }
+}
+
+/// Plain producer records captured before the originating fact operation drops.
+/// No reader, session, grant or capability crosses this boundary.
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub struct SelectedCallReason {
+    semantic: SemanticId,
+    named: Option<(&'static str, std::sync::Arc<str>)>,
+    determinism: Option<crate::analyzer::resolution::ReasonDeterminism>,
+    service: Option<(String, Vec<SemanticId>)>,
+}
+
+impl SelectedCallReason {
+    /// Operation-local producer identity; never rendered or persisted here.
+    pub fn semantic(&self) -> SemanticId {
+        self.semantic
+    }
+
+    pub(super) fn translate(
+        mut self,
+        translation: &impl crate::analyzer::resolution::ResolutionIdentityTranslation,
+    ) -> Self {
+        self.semantic = translation.semantic(self.semantic);
+        if let Some((_, operands)) = &mut self.service {
+            for operand in operands {
+                *operand = translation.semantic(*operand);
+            }
+        }
+        self
+    }
+}
+
+/// Capture only existing memory metadata. Ordinary native point/usage queries
+/// pay no diagnostic SQL or projection; call diagnostics demand that later.
+pub(super) fn capture_call_target_reasons(
+    ready: &ReadySelectedResolution<'_, '_>,
+    operation: &crate::analyzer::resolution::FactResolutionOperation<'_>,
+    completion: &ResolutionCompletion,
+) -> Vec<SelectedCallReason> {
+    let ResolutionCompletion::Incomplete(reasons) = completion else {
+        return Vec::new();
+    };
+    let mut semantics = reasons
+        .iter()
+        .filter_map(|reason| match reason {
+            ResolutionIncompleteReason::Cancelled
+            | ResolutionIncompleteReason::ReceiverBudgetExhausted(_)
+            | ResolutionIncompleteReason::TimeBudgetExceeded(_) => None,
+            _ => public_reason_details(reason).1,
+        })
+        .collect::<Vec<_>>();
+    semantics.sort_unstable();
+    semantics.dedup();
+    semantics
+        .into_iter()
+        .map(|semantic| SelectedCallReason {
+            semantic,
+            named: ready.context_identities.named_reason(semantic),
+            determinism: ready.context_identities.named_reason_determinism(semantic),
+            service: operation.service_reason_details(semantic),
+        })
+        .collect()
+}
+
+/// Demand portable diagnostic metadata inside the existing selected operation.
+/// This never resolves a reference or changes its completion/work allowance.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "#12820: selected diagnostic metadata read"
+)]
+pub(super) fn call_target_read_causes(
+    ready: &ReadySelectedResolution<'_, '_>,
+    reasons: &[SelectedCallReason],
+    sources: &dyn SelectedCallDiagnosticSources,
+    cancellation: &CancellationToken,
+) -> Result<
+    Option<
+        Vec<(
+            SemanticId,
+            brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete,
+        )>,
+    >,
+> {
+    use crate::analyzer::resolution::ReasonDeterminism;
+    use brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete;
+    // A producer reason can be shared by many answers in the incoming batch.
+    let reasons = reasons
+        .iter()
+        .map(|reason| (reason.semantic, reason))
+        .collect::<BTreeMap<_, _>>()
+        .into_values()
+        .collect::<Vec<_>>();
+    let mut service_reasons = BTreeMap::new();
+    let mut operands = Vec::new();
+    let mut inputs = Vec::new();
+    let mut mounted = Vec::new();
+    for &reason in &reasons {
+        let semantic = reason.semantic;
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        if let Some((name, anchors)) = &reason.service {
+            operands.extend(anchors.iter().copied());
+            service_reasons.insert(semantic, (name, anchors));
+        }
+        if let (Some(ordinal), Some(key)) = (semantic.ordinal(), semantic.local_key())
+            && super::super::resolution_stage::allocation::is_ordinary_key(key)
+        {
+            let mount = ready
+                .inventory
+                .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
+            inputs.push((mount.blob_id(), key));
+            mounted.push((semantic, mount.persisted_relative_path().to_owned()));
+        }
+    }
+    operands.sort_unstable();
+    operands.dedup();
+    let Some(identities) = diagnostic_definition_units(ready, &operands, cancellation)? else {
+        return Ok(None);
+    };
+    let operands = operands
+        .into_iter()
+        .zip(identities)
+        .map(|(semantic, identity)| {
+            let name = match identity {
+                SelectedDiagnosticIdentity::Declaration(unit) => unit.fq_name().to_owned(),
+                SelectedDiagnosticIdentity::Lexical { canonical_name, .. }
+                | SelectedDiagnosticIdentity::Named { canonical_name } => canonical_name,
+                SelectedDiagnosticIdentity::Unavailable => "unavailable".to_owned(),
+            };
+            (semantic, name)
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut origins = BTreeMap::new();
+    let mut transfers = BTreeMap::new();
+    if !inputs.is_empty() {
+        let keys =
+            serde_json::to_string(&inputs).map_err(|error| StoreError::new(error.to_string()))?;
+        let Some((rows, rules)) = super::super::resolution::read_resolution_statement(
+            ready.inventory.connection(),
+            cancellation,
+            |conn| {
+                let mut statement = conn.prepare_cached(NATIVE_ARGUMENT_REASON_GAP_REASONS_SQL)?;
+                let rows = statement
+                    .query_map(rusqlite::params![keys], |row| {
+                        Ok((
+                            row.get::<_, usize>(0)?,
+                            row.get::<_, Option<i64>>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut statement = conn.prepare_cached(
+                    "SELECT CAST(input.key AS INTEGER), transfer.kind, transfer.indirection_delta, transfer.reference_indirection_delta
+                     FROM json_each(?1) AS input
+                     JOIN main.resolution_type_transfers AS transfer
+                       ON transfer.blob_id=CAST(input.value->>0 AS INTEGER)
+                      AND transfer.rule=CAST(input.value->>1 AS INTEGER)
+                     ORDER BY CAST(input.key AS INTEGER)"
+                )?;
+                let rules = statement
+                    .query_map(rusqlite::params![keys], |row| {
+                        Ok((
+                            row.get::<_, usize>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, i64>(3)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(Some((rows, rules)))
+            },
+        )?
+        else {
+            return Ok(None);
+        };
+        for (index, kind, delta, reference_delta) in rules {
+            let (semantic, path) = &mounted[index];
+            let kind = super::super::resolution_prepare::resolution_rows::from_code(
+                brokk_bifrost_core::analyzer::resolution_facts::ALL_RESOLUTION_TYPE_TRANSFER_KINDS,
+                kind,
+                "type transfer kind",
+            )?;
+            transfers.insert(*semantic, serde_json::json!({"path": path, "kind": format!("{kind:?}"), "indirection_delta": delta, "reference_indirection_delta": reference_delta}));
+        }
+        let gaps = rows
+            .into_iter()
+            .filter_map(|(index, site, origin)| {
+                site.zip(origin).map(|(site, origin)| (index, site, origin))
+            })
+            .collect::<Vec<_>>();
+        let sites = gaps
+            .iter()
+            .map(|&(index, site, _)| {
+                (
+                    mounted[index]
+                        .0
+                        .ordinal()
+                        .expect("mounted reason has an ordinal"),
+                    site,
+                )
+            })
+            .collect::<Vec<_>>();
+        let Some(source_sites) =
+            obligation_site_details_batch(ready, &sites, sources, cancellation)?
+        else {
+            return Ok(None);
+        };
+        for ((index, _, origin), source_site) in gaps.into_iter().zip(source_sites) {
+            let (semantic, path) = &mounted[index];
+            let kind =
+                super::super::resolution_prepare::resolution_rows::gap_origin_from_code(origin)?
+                    .kind()
+                    .label();
+            origins.insert(
+                *semantic,
+                serde_json::json!({"path": path, "site": source_site, "origin": kind}),
+            );
+        }
+    }
+    let named = reasons
+        .iter()
+        .filter_map(|reason| {
+            reason
+                .named
+                .as_ref()
+                .map(|(_, evidence)| (reason.semantic, evidence.as_ref()))
+        })
+        .collect::<Vec<_>>();
+    let Some(evidence) = super::public_rust_call_evidence(
+        ready,
+        &named
+            .iter()
+            .map(|(_, evidence)| *evidence)
+            .collect::<Vec<_>>(),
+        sources,
+        cancellation,
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut public_named = named
+        .into_iter()
+        .map(|(semantic, _)| semantic)
+        .zip(evidence)
+        .collect::<BTreeMap<_, _>>();
+    let mut reads = Vec::new();
+    for &reason in &reasons {
+        let semantic = reason.semantic;
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        // The issuer alone declares whether every deciding input is recorded.
+        // Missing/request/unaudited declarations stay operational, regardless of
+        // the label or how often a reproduction gives the same result.
+        let named = &reason.named;
+        let mut detail = serde_json::Map::new();
+        if let Some((name, _)) = named {
+            detail.insert("producer".into(), serde_json::json!(name));
+            detail.insert(
+                "evidence".into(),
+                // Project store blob keys through the one public-evidence owner;
+                // `reason.named` keeps the raw evidence for identity and joins.
+                serde_json::json!(feature_invariant_reason_json(
+                    public_named
+                        .remove(&semantic)
+                        .expect("each named producer has projected evidence")
+                )),
+            );
+        }
+        if let Some((name, anchors)) = service_reasons.get(&semantic) {
+            detail.insert("operation".into(), serde_json::json!(name));
+            detail.insert(
+                "operands".into(),
+                serde_json::json!(
+                    anchors
+                        .iter()
+                        .map(|anchor| &operands[anchor])
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
+        if let Some(origin) = origins.remove(&semantic) {
+            detail.insert("lowering".into(), origin);
+        }
+        if let Some(transfer) = transfers.remove(&semantic) {
+            detail.insert("type_transfer".into(), transfer);
+        }
+        if detail.is_empty() {
+            continue;
+        }
+        let determinism = reason.determinism;
+        let read = match determinism {
+            Some(ReasonDeterminism::Snapshot { inputs }) if named.is_some() => {
+                detail.insert("snapshot_inputs".into(), serde_json::json!(inputs));
+                QueryReadIncomplete::SemanticEvidenceGap(
+                    feature_invariant_reason_json(serde_json::Value::Object(detail).to_string())
+                        .into(),
+                )
+            }
+            Some(ReasonDeterminism::Snapshot { .. })
+            | Some(ReasonDeterminism::Unaudited)
+            | None => {
+                detail.insert("determinism".into(), serde_json::json!("unaudited"));
+                QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    feature_invariant_reason_json(serde_json::Value::Object(detail).to_string())
+                        .into(),
+                )
+            }
+            Some(ReasonDeterminism::Request { cause }) => {
+                detail.insert("request_cause".into(), serde_json::json!(cause));
+                QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    feature_invariant_reason_json(serde_json::Value::Object(detail).to_string())
+                        .into(),
+                )
+            }
+        };
+        reads.push((semantic, read));
+    }
+    Ok(Some(reads))
 }
 
 /// Missing declaration provenance is a per-item gap for diagnostic evidence,
@@ -4848,35 +7432,198 @@ impl SelectedResolutionOperation<'_, '_> {
     }
 }
 
-/// Selected definition crosswalks already projected, by mount. A walk that
-/// locates many units projects each mount's definitions once.
-#[derive(Default)]
+/// One mount's selected definition crosswalk: the identity of every source
+/// unit the mount's hierarchy definitions project to. Immutable once built.
 #[doc(hidden)]
-pub struct HierarchyCrosswalkCache(HashMap<u32, Vec<(SemanticId, SelectedNativeDefinition)>>);
+pub struct HierarchyCrosswalk {
+    /// The scope steps the projection took. The building session paid them as
+    /// it built; every other resolution session pays them once, so a
+    /// budget-limited answer does not depend on which question came first.
+    scope_steps: usize,
+    units: HashMap<CodeUnit, SemanticId>,
+    /// Units projected from more than one definition. Locating one is a
+    /// store invariant violation, reported as it is found.
+    duplicates: HashMap<CodeUnit, Vec<SemanticId>>,
+}
+
+impl HierarchyCrosswalk {
+    fn new(projected: Vec<(SemanticId, SelectedNativeDefinition)>, scope_steps: usize) -> Self {
+        let mut units = HashMap::default();
+        let mut duplicates: HashMap<CodeUnit, Vec<SemanticId>> = HashMap::default();
+        for (id, definition) in projected {
+            let SelectedNativeDefinition::Unit(unit) = definition else {
+                continue;
+            };
+            if let Some(ids) = duplicates.get_mut(&unit) {
+                ids.push(id);
+            } else if let Some(first) = units.remove(&unit) {
+                duplicates.insert(unit, vec![first, id]);
+            } else {
+                units.insert(unit, id);
+            }
+        }
+        Self {
+            scope_steps,
+            units,
+            duplicates,
+        }
+    }
+
+    fn locate(&self, target: &CodeUnit) -> Result<LocatedSemantic> {
+        if let Some(found) = self.duplicates.get(target) {
+            return Err(StoreError::new(format!(
+                "selected JVM unit has several definition identities: {target:?}, {found:?}"
+            )));
+        }
+        // Source units can be class-shaped without hierarchy semantics, as
+        // with Python's PEP 695 type aliases.
+        Ok(self
+            .units
+            .get(target)
+            .map_or(LocatedSemantic::Missing, |id| LocatedSemantic::Found(*id)))
+    }
+
+    #[doc(hidden)]
+    pub fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::retention_budget::RetainedBytes;
+        let entry = std::mem::size_of::<(CodeUnit, SemanticId)>();
+        std::mem::size_of::<Self>()
+            + self.units.capacity() * entry
+            + self
+                .units
+                .keys()
+                .map(RetainedBytes::retained_bytes)
+                .sum::<usize>()
+            + self
+                .duplicates
+                .iter()
+                .map(|(unit, ids)| {
+                    std::mem::size_of::<(CodeUnit, Vec<SemanticId>)>()
+                        + unit.retained_bytes()
+                        + ids.capacity() * std::mem::size_of::<SemanticId>()
+                })
+                .sum::<usize>()
+    }
+}
+
+/// The crosswalks one operation has located units in, by mount ordinal and
+/// staged read epoch.
+pub(super) type OperationHierarchyCrosswalks = std::cell::RefCell<HeldHierarchyCrosswalks>;
+
+/// Every crosswalk the retention budget admitted, plus at most one it
+/// refused: the most recent. A walk that visits a file's classes together
+/// keeps reusing that file's crosswalk under memory pressure, and uncharged
+/// memory stays bounded by one mount.
+#[derive(Default)]
+pub(super) struct HeldHierarchyCrosswalks {
+    held: HashMap<(u32, (u64, u64)), OperationHierarchyCrosswalk>,
+    unretained: Option<(u32, (u64, u64))>,
+}
+
+/// A crosswalk an operation holds, with the sessions that have paid for it.
+pub(super) struct OperationHierarchyCrosswalk {
+    crosswalk: Arc<dyn HeldHierarchyCrosswalk>,
+    paid_sessions: Vec<u64>,
+}
+
+/// A crosswalk together with whatever keeps its memory charged while it is
+/// held: a shared crosswalk stays charged to the request's budget until its
+/// last holder drops, even after the request memo evicts or retires it.
+#[doc(hidden)]
+pub trait HeldHierarchyCrosswalk: Send + Sync {
+    fn crosswalk(&self) -> &HierarchyCrosswalk;
+    /// Whether an operation may reuse it now: only a build whose receipt can
+    /// be replayed into the current capture. Asked at every reuse.
+    fn reusable(&self) -> bool;
+    /// Whether the retention budget charges it, so an operation may keep it
+    /// until it closes. An operation keeps at most one it does not.
+    fn holdable(&self) -> bool;
+    /// Record the reads of the build that made it in the current capture.
+    fn replay(&self);
+}
+
+/// A bare build. Without a receipt to replay it is never reused: an
+/// operation without a share builds once per lookup.
+impl HeldHierarchyCrosswalk for HierarchyCrosswalk {
+    fn crosswalk(&self) -> &HierarchyCrosswalk {
+        self
+    }
+    fn reusable(&self) -> bool {
+        false
+    }
+    fn holdable(&self) -> bool {
+        false
+    }
+    fn replay(&self) {}
+}
+
+/// How one mount's crosswalk build ended. Only `Ready` is ever shared.
+#[doc(hidden)]
+#[derive(Clone)]
+pub enum HierarchyCrosswalkBuild {
+    Ready(Arc<dyn HeldHierarchyCrosswalk>),
+    Cancelled,
+    /// A definition of the mount projects to no unique unit or declaration.
+    Unavailable,
+}
+
+/// Everything one mount's crosswalk build reads, within one outer request.
+/// The routing digest covers the selection inputs (languages and revisions,
+/// overlay masks, explicit content mounts); the inventory fingerprint covers
+/// every selected mount record (blob OID, file version, projection and
+/// publication identity), so it fixes the blob whose immutable crosswalk rows
+/// are read and the module anchors the units hydrate with. The fingerprint
+/// leaves placement ordinals out, and the projected identities carry the
+/// ordinal, so the key also names the mount's file at that ordinal. The scope
+/// identity fixes the mounts the request may bind into. Units are verified
+/// against the analyzer's declarations only when analyzer services are
+/// attached, and those declarations are those of one analysis generation.
+/// Overlay-staged operations are excluded by the caller: only an operation at
+/// staged read epoch (0, 0) shares a build.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct HierarchyCrosswalkKey {
+    routing: [u8; 32],
+    inventory: [u8; 32],
+    scope: [u8; 32],
+    mount: u32,
+    storage_language: String,
+    persisted_relative_path: String,
+    verified_with_analyzer: bool,
+    analysis_generation: u64,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for HierarchyCrosswalkKey {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.storage_language.capacity()
+            + self.persisted_relative_path.capacity()
+    }
+}
+
+/// Crosswalks shared by every selected operation of one outer request. The
+/// analysis layer owns it in the request's memo registry: a hit there replays
+/// the reads of the build that published it, and only a complete build is
+/// published.
+#[doc(hidden)]
+pub trait HierarchyCrosswalkShare: Send + Sync {
+    /// Restore or build the crosswalk of `key`. Without a key the build is
+    /// private to the operation: its receipt is kept, nothing is published.
+    fn crosswalk(
+        &self,
+        key: Option<HierarchyCrosswalkKey>,
+        build: &mut dyn FnMut() -> Result<HierarchyCrosswalkBuild>,
+    ) -> Result<HierarchyCrosswalkBuild>;
+}
 
 impl SelectedResolutionOperation<'_, '_> {
     /// Locate a source unit through the selected definition crosswalk. A unit's
     /// declaration extent is not its identifier span, so it is not a locator.
+    /// Each mount's crosswalk is built once per operation, and once per outer
+    /// request when the operation shares its request's crosswalks.
     pub fn selected_hierarchy_definition(
         &self,
         target: &CodeUnit,
-        cancellation: &CancellationToken,
-        session: &ResolutionSession,
-    ) -> Result<LocatedSemantic> {
-        self.selected_hierarchy_definition_cached(
-            target,
-            &mut HierarchyCrosswalkCache::default(),
-            cancellation,
-            session,
-        )
-    }
-
-    /// As `selected_hierarchy_definition`, projecting each mount's crosswalk
-    /// into `cache` the first time a unit of that mount is located.
-    pub fn selected_hierarchy_definition_cached(
-        &self,
-        target: &CodeUnit,
-        cache: &mut HierarchyCrosswalkCache,
         cancellation: &CancellationToken,
         session: &ResolutionSession,
     ) -> Result<LocatedSemantic> {
@@ -4889,59 +7636,179 @@ impl SelectedResolutionOperation<'_, '_> {
             return Ok(LocatedSemantic::Missing);
         };
         let ordinal = mount.ordinal().get();
-        let units = match cache.0.entry(ordinal) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let super::super::selected_definition::SelectedDefinitionSemanticReadOutcome::Ready(
-                    rows,
-                ) = self
-                    .ready
-                    .inventory
-                    .hierarchy_definition_semantics_for_mount(mount.ordinal(), cancellation)?
-                else {
-                    return Ok(LocatedSemantic::Cancelled);
+        let epoch = self.ready.inventory.staged_read_epoch();
+        let held = self
+            .hierarchy_crosswalks
+            .borrow()
+            .held
+            .get(&(ordinal, epoch))
+            .filter(|held| held.crosswalk.reusable())
+            .map(|held| {
+                (
+                    Arc::clone(&held.crosswalk),
+                    held.paid_sessions.contains(&session.id()),
+                )
+            });
+        let share = self.captured_input.hierarchy_crosswalks.as_deref();
+        let (crosswalk, paid) = match held {
+            Some((crosswalk, paid)) => {
+                // Another capture of this operation may be asking: its ledger
+                // records the build's reads as a fresh build here would.
+                crosswalk.replay();
+                (crosswalk, paid)
+            }
+            None => {
+                let mut built_here = false;
+                let built = {
+                    let mut build = || {
+                        built_here = true;
+                        self.build_hierarchy_crosswalk(&mount, cancellation, session)
+                    };
+                    match share {
+                        Some(share) => share.crosswalk(
+                            (epoch == (0, 0)).then(|| HierarchyCrosswalkKey {
+                                routing: self.ready.inventory.routing_digest(),
+                                inventory: self.ready.inventory.fingerprint(),
+                                scope: self.ready.inventory.scope_identity(),
+                                mount: ordinal,
+                                storage_language: mount.storage_language.clone(),
+                                persisted_relative_path: mount.persisted_relative_path.clone(),
+                                verified_with_analyzer: self.ready.analyzer.is_some(),
+                                analysis_generation: self.ready.analysis_generation,
+                            }),
+                            &mut build,
+                        )?,
+                        None => build()?,
+                    }
                 };
-                let mut definitions = rows
-                    .iter()
-                    .map(|(key, _)| {
-                        let key = u32::try_from(key.get()).map_err(|_| {
-                            StoreError::new(format!(
-                                "selected definition key does not fit u32: {key:?}"
-                            ))
-                        })?;
-                        Ok(SemanticId::local(mount.ordinal().get(), key))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                definitions.sort_unstable();
-                definitions.dedup();
-                match self.selected_hierarchy_definition_units(
-                    &definitions,
-                    cancellation,
-                    session,
-                )? {
-                    SelectedNativeDefinitions::Ready(units) => entry.insert(units),
-                    SelectedNativeDefinitions::Cancelled => return Ok(LocatedSemantic::Cancelled),
-                    SelectedNativeDefinitions::Unavailable => return Ok(LocatedSemantic::Missing),
+                match built {
+                    HierarchyCrosswalkBuild::Ready(crosswalk) if !crosswalk.reusable() => {
+                        (crosswalk, built_here)
+                    }
+                    HierarchyCrosswalkBuild::Ready(crosswalk) => {
+                        let key = (ordinal, epoch);
+                        let mut held = self.hierarchy_crosswalks.borrow_mut();
+                        // Sessions that paid for a replaced crosswalk of this
+                        // mount have paid for its projection.
+                        let mut paid_sessions = held
+                            .held
+                            .remove(&key)
+                            .map(|replaced| replaced.paid_sessions)
+                            .unwrap_or_default();
+                        if built_here
+                            && session.charges_scope_steps()
+                            && !paid_sessions.contains(&session.id())
+                        {
+                            paid_sessions.push(session.id());
+                        }
+                        let paid = built_here || paid_sessions.contains(&session.id());
+                        if crosswalk.holdable() {
+                            if held.unretained == Some(key) {
+                                held.unretained = None;
+                            }
+                        } else if let Some(previous) = held.unretained.replace(key)
+                            && previous != key
+                        {
+                            held.held.remove(&previous);
+                        }
+                        held.held.insert(
+                            key,
+                            OperationHierarchyCrosswalk {
+                                crosswalk: Arc::clone(&crosswalk),
+                                paid_sessions,
+                            },
+                        );
+                        drop(held);
+                        (crosswalk, paid)
+                    }
+                    HierarchyCrosswalkBuild::Cancelled => return Ok(LocatedSemantic::Cancelled),
+                    HierarchyCrosswalkBuild::Unavailable => return Ok(LocatedSemantic::Missing),
                 }
             }
         };
-        let found = units
-            .iter()
-            .filter_map(|(id, definition)| match definition {
-                SelectedNativeDefinition::Unit(unit) if unit == target => Some(*id),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        match found.as_slice() {
-            // Source units can be class-shaped without hierarchy semantics,
-            // as with Python's PEP 695 type aliases.
-            [] => Ok(LocatedSemantic::Missing),
-            [definition] => Ok(LocatedSemantic::Found(*definition)),
-            _ => Err(StoreError::new(format!(
-                "selected JVM unit has several definition identities: {target:?}, {found:?}"
-            ))),
+        // A session whose steps charge nothing has nothing to pay and is not
+        // recorded, so per-call unbounded sessions leave no bookkeeping.
+        if !paid && session.charges_scope_steps() {
+            // Pay for a projection another session made as building it on
+            // this session would have, one checked step at a time.
+            if !(0..crosswalk.crosswalk().scope_steps)
+                .all(|_| !cancellation.is_cancelled() && session.scope_step())
+            {
+                return Ok(LocatedSemantic::Cancelled);
+            }
+            if let Some(held) = self
+                .hierarchy_crosswalks
+                .borrow_mut()
+                .held
+                .get_mut(&(ordinal, epoch))
+            {
+                held.paid_sessions.push(session.id());
+            }
         }
+        // A projection checks cancellation and its session's stop at every
+        // definition; an answer from a crosswalk this session already paid
+        // for honors both before it is returned.
+        if cancellation.is_cancelled()
+            || (crosswalk.crosswalk().scope_steps > 0 && !session.observe_cancellation())
+        {
+            return Ok(LocatedSemantic::Cancelled);
+        }
+        crosswalk.crosswalk().locate(target)
     }
+
+    fn build_hierarchy_crosswalk(
+        &self,
+        mount: &SelectedResolutionOperationMount,
+        cancellation: &CancellationToken,
+        session: &ResolutionSession,
+    ) -> Result<HierarchyCrosswalkBuild> {
+        #[cfg(any(test, feature = "test-support"))]
+        HIERARCHY_CROSSWALK_BUILDS.with(|builds| builds.set(builds.get() + 1));
+        let super::super::selected_definition::SelectedDefinitionSemanticReadOutcome::Ready(rows) =
+            self.ready
+                .inventory
+                .hierarchy_definition_semantics_for_mount(mount.ordinal(), cancellation)?
+        else {
+            return Ok(HierarchyCrosswalkBuild::Cancelled);
+        };
+        let mut definitions = rows
+            .iter()
+            .map(|(key, _)| {
+                let key = u32::try_from(key.get()).map_err(|_| {
+                    StoreError::new(format!("selected definition key does not fit u32: {key:?}"))
+                })?;
+                Ok(SemanticId::local(mount.ordinal().get(), key))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        definitions.sort_unstable();
+        definitions.dedup();
+        // The projection reads its session only through scope_step.
+        let steps_before = session.scope_step_calls();
+        Ok(
+            match self.selected_hierarchy_definition_units(&definitions, cancellation, session)? {
+                SelectedNativeDefinitions::Ready(units) => HierarchyCrosswalkBuild::Ready(
+                    Arc::new(HierarchyCrosswalk::new(
+                        units,
+                        session.scope_step_calls() - steps_before,
+                    )) as Arc<dyn HeldHierarchyCrosswalk>,
+                ),
+                SelectedNativeDefinitions::Cancelled => HierarchyCrosswalkBuild::Cancelled,
+                SelectedNativeDefinitions::Unavailable => HierarchyCrosswalkBuild::Unavailable,
+            },
+        )
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static HIERARCHY_CROSSWALK_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Mount crosswalks this thread has built, shared or not.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn hierarchy_crosswalk_builds_for_test() -> usize {
+    HIERARCHY_CROSSWALK_BUILDS.with(std::cell::Cell::get)
 }
 
 impl super::super::resolution_typed::SelectedNominalKindProvider
@@ -5391,9 +8258,10 @@ mod method_attribute_authority_tests {
     fn selected_method_authority_requires_a_structural_type_owner() {
         let source = "package api\ntype T struct{}\nfunc Exported(){}\nfunc (T) Method(){}\n";
         let tree = brokk_bifrost_go::parse::parse_go(source).unwrap();
-        let root = std::env::temp_dir().join("selected-method-authority");
-        let file = ProjectFile::new(root, "api.go");
-        let parsed = brokk_bifrost_go::declarations::parse_go_file(&file, source, &tree);
+        let root = tempfile::tempdir().unwrap();
+        let file = ProjectFile::new(root.path(), "api.go");
+        let parsed =
+            brokk_bifrost_go::declarations::try_parse_go_file(&file, source, &tree).unwrap();
         for (name, is_method) in [("Exported", false), ("Method", true)] {
             let (unit, metadata) = parsed
                 .signature_metadata
@@ -5658,11 +8526,7 @@ impl super::super::language_support::SelectedTypeHeadSource for ReadySelectedRes
                 // The immutable summary's blob is a recipe input, not current
                 // declaration authority after a body-only edit. Parse only the
                 // operation's current selected mount for that placed path.
-                if self
-                    .inventory
-                    .mount_record_for_path("rust", &path)?
-                    .is_none()
-                {
+                if !self.recorded_read().ordinary_rust_path_present(&path)? {
                     return unavailable();
                 }
                 files.insert(ProjectFile::new(self.project.root(), path));
@@ -5703,7 +8567,9 @@ impl super::super::language_support::SelectedTypeHeadSource for ReadySelectedRes
         let cancellation = CancellationToken::default();
         Ok(
             match self.rust_absolute_root(file, name, ResolutionNamespace::Type, &cancellation)? {
-                RustAbsoluteRoot::External(path) if path.as_slice() == [name] => {
+                RustAbsoluteRoot::External(path) | RustAbsoluteRoot::Standard(path)
+                    if path.as_slice() == [name] =>
+                {
                     SelectedTypeProofRead::Available(true)
                 }
                 _ => SelectedTypeProofRead::Unavailable,
@@ -5741,12 +8607,26 @@ impl super::super::language_support::SelectedTypeHeadSource for ReadySelectedRes
     fn named_reason(&self, semantic: SemanticId) -> Option<(&'static str, std::sync::Arc<str>)> {
         self.context_identities.named_reason(semantic)
     }
+    fn external_type_import_routes(
+        &self,
+        semantic: SemanticId,
+    ) -> crate::analyzer::store::language_support::SelectedExternalTypeRoutes {
+        self.context_identities
+            .external_type_import_routes(semantic)
+    }
     fn cached_external_type_import_paths(&self, semantic: SemanticId) -> Vec<Vec<String>> {
         self.context_identities.external_type_import_paths(semantic)
     }
     fn external_type_import_path(&mut self, semantic: SemanticId) -> Result<Option<Vec<String>>> {
-        let paths = self.context_identities.external_type_import_paths(semantic);
-        Ok(match paths.as_slice() {
+        let routes = self
+            .context_identities
+            .external_type_import_routes(semantic);
+        if routes.coverage
+            == crate::analyzer::store::language_support::SelectedExternalRouteCoverage::Incomplete
+        {
+            return Ok(None);
+        }
+        Ok(match routes.paths.as_slice() {
             [path] => Some(path.clone()),
             _ => None,
         })
@@ -5779,8 +8659,17 @@ impl super::super::language_support::SelectedTypeHeadSource for ReadySelectedRes
             return Ok(Some(SelectedTypeOwner::Model(symbol)));
         }
         use crate::analyzer::resolution::SelectedTypedFactSource;
-        let paths = self.context_identities.external_type_import_paths(identity);
-        match paths.as_slice() {
+        let routes = self
+            .context_identities
+            .external_type_import_routes(identity);
+        // Independent universe/model identities above do not consume this path
+        // authority. A partial path read must not escape through either fallback.
+        if routes.coverage
+            == crate::analyzer::store::language_support::SelectedExternalRouteCoverage::Incomplete
+        {
+            return Ok(None);
+        }
+        match routes.paths.as_slice() {
             [path] if !path.is_empty() => {
                 return Ok(Some(SelectedTypeOwner::ExternalPath(path.clone())));
             }
@@ -5889,5 +8778,82 @@ impl ReadySelectedResolution<'_, '_> {
         Some(super::super::selected_read::SelectedRead::new(
             self, services,
         ))
+    }
+}
+
+#[cfg(test)]
+mod external_route_owner_coverage_tests {
+    use super::*;
+    use crate::analyzer::resolution::SharedNameId;
+    use crate::analyzer::resolution::selected_context::ExternalTypeRouteOwner;
+    use crate::analyzer::store::language_support::{
+        SelectedExternalRouteCoverage as Coverage, SelectedTypeHeadSource, SelectedTypeOwner,
+    };
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#14063: selected owner certified one cached path despite incomplete route coverage")]
+    fn partial_singleton_cannot_certify_selected_owner_or_single_path() {
+        let (store, workspace, snapshots) =
+            crate::analyzer::store::resolution_selection::tests::qualifier_completion_gap_fixture();
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Go);
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let cancellation = CancellationToken::new();
+        let opened = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                ),
+                &cancellation,
+            )
+            .unwrap();
+        let SelectedResolutionOperationOpenOutcome::Ready(mut operation) = opened else {
+            panic!("admitted fixture must open: {opened:?}");
+        };
+        // Inject Rust route evidence into the shared reader's admitted mount.
+        // The real Rust caller test exercises publication and the typed fallback.
+        let boundary = SemanticId::local(0, 0);
+        let owner = ExternalTypeRouteOwner::new(
+            SemanticId::shared_name(SharedNameId::interned(1)),
+            boundary,
+        );
+        let path = vec!["std".to_owned(), "boxed".to_owned(), "Box".to_owned()];
+        operation
+            .ready
+            .context_identities
+            .record_rust_external_type_route(owner, [path.clone()], Coverage::KnownComplete);
+        assert!(
+            matches!(SelectedTypeHeadSource::selected_owner(&operation.ready, boundary, &cancellation).unwrap(),
+            Some(SelectedTypeOwner::ExternalPath(actual)) if actual == path)
+        );
+        operation
+            .ready
+            .context_identities
+            .record_rust_external_type_route(owner, Vec::new(), Coverage::Incomplete);
+        assert!(
+            SelectedTypeHeadSource::selected_owner(&operation.ready, boundary, &cancellation)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            SelectedTypeHeadSource::external_type_import_path(&mut operation.ready, boundary)
+                .unwrap(),
+            None
+        );
+        operation
+            .ready
+            .context_identities
+            .record_rust_external_type_route(owner, [path], Coverage::KnownComplete);
+        assert!(
+            SelectedTypeHeadSource::selected_owner(&operation.ready, boundary, &cancellation)
+                .unwrap()
+                .is_none(),
+            "a later successful placement must not replace a known partial read"
+        );
     }
 }

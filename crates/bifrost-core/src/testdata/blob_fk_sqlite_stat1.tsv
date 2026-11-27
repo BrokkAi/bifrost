@@ -1,0 +1,28 @@
+# Hosted-equivalent analyzer store, schema revision 517.
+# Existing Rust index rows were captured verbatim from cache-hosted-tools.
+# Policy estimates come from observed prefixes in cache-ab-arm-a. New FK
+# index rows use the observed table sizes and rounded-up mean rows per distinct
+# key, including the NULL key where present. This models a populated cache
+# with older planner estimates on Rust competing indexes.
+policy_units	policy_units_key	1722 1722 1722 1722 1722 1722 1722 2 2 1 1 1 1 1 1 1 1 1 1
+policy_units	policy_units_published_at	1722 1722
+policy_units	policy_units_seed_blob	1722 3 3
+rust_crate_binding_alternatives	rust_crate_binding_alternatives_name	932442 4 3 1
+rust_crate_binding_alternatives	rust_crate_binding_alternatives_declaration_blob	2764615 473
+rust_crate_binding_owners	sqlite_autoindex_rust_crate_binding_owners_1	20901 3 1 1 1
+rust_crate_binding_owners	rust_crate_binding_owners_blob	57419 39
+rust_crate_binding_provenance	rust_crate_binding_provenance	778294 6 4 4 4 3 1 1 1 1 1 1 1 1 1
+rust_crate_binding_provenance	rust_crate_binding_provenance_source	778294 6 5 2 2 2 2 1
+rust_crate_binding_provenance	rust_crate_binding_provenance_blob	2322672 508
+rust_crate_container_members	rust_crate_container_members	13969 3 1 1
+rust_crate_container_members	rust_crate_container_members_blob	36847 7
+rust_crate_glob_imports	rust_crate_glob_imports	2575 15 2 2 2 1 1 1
+rust_crate_glob_imports	rust_crate_glob_imports_target	2575 21 2 2 1
+rust_crate_glob_imports	rust_crate_glob_imports_blob	7405 5
+rust_crate_imports	rust_crate_imports	93399 7 4 4 4 2 1 1 1 1
+rust_crate_imports	rust_crate_imports_binder	93399 7 4 4 4 2
+rust_crate_imports	rust_crate_imports_target	93399 72 53 31 18 2 1 1
+rust_crate_imports	rust_crate_imports_blob	276937 64
+rust_crate_inactive_placements	rust_crate_inactive_placements	13 3 1 1 1 1 1 1
+rust_crate_inactive_placements	rust_crate_inactive_placements_path	13 2 2
+rust_crate_inactive_placements	rust_crate_inactive_placements_blob	19 2

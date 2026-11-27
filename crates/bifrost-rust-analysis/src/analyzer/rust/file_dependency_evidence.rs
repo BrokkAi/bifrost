@@ -47,7 +47,7 @@ use crate::analyzer::semantic_model::{
 };
 use brokk_bifrost_analysis::analyzer::dependency_support::{
     dependency_diagnostic as diagnostic, dependency_provenance_entry as entry,
-    select_dependency_input_snapshots,
+    recorded_reads_diagnostic, select_dependency_input_snapshots,
 };
 
 use crate::analyzer::topology::DependencyScope;
@@ -410,7 +410,10 @@ fn cargo_file_discovery_rows_with_configuration(
         for (kind, target, table) in cargo_dependency_tables_with_kind(manifest) {
             for (alias, raw) in table {
                 if rows.len() >= limits.max_dependencies {
-                    diagnostics.push(diagnostic(
+                    // Recorded reads: a row count over the selected Cargo snapshots, which the read
+                    // ledger records, and the acquired Cargo configuration, whose external reads
+                    // are recorded and refuse when incomplete; the limits are compared by carry.
+                    diagnostics.push(recorded_reads_diagnostic(
                         "limit.dependencies",
                         Some(&path),
                         "Cargo evidence row limit exceeded",
@@ -681,7 +684,10 @@ fn cargo_file_discovery_rows_with_configuration(
         let mut seen = HashSet::default();
         for (index, package) in lock.packages.iter().enumerate() {
             if rows.len() >= limits.max_dependencies {
-                diagnostics.push(diagnostic(
+                // Recorded reads: a row count over the selected Cargo snapshots, which the read
+                // ledger records, and the acquired Cargo configuration, whose external reads
+                // are recorded and refuse when incomplete; the limits are compared by carry.
+                diagnostics.push(recorded_reads_diagnostic(
                     "limit.dependencies",
                     Some(&path),
                     "Cargo evidence row limit exceeded",
@@ -906,7 +912,10 @@ fn push_row(
         return false;
     }
     if rows.len() >= limits.max_dependencies {
-        diagnostics.push(diagnostic(
+        // Recorded reads: a row count over the selected Cargo snapshots, which the read
+        // ledger records, and the acquired Cargo configuration, whose external reads
+        // are recorded and refuse when incomplete; the limits are compared by carry.
+        diagnostics.push(recorded_reads_diagnostic(
             "limit.dependencies",
             Some(path),
             "Cargo evidence row limit exceeded",
@@ -1248,10 +1257,7 @@ fn lock_reference_matches(
         && source.is_none_or(|source| Some(source) == package.source.as_deref()))
 }
 
-/// Every `cargo.lock_association` value: what `associate` returns for a
-/// declaration, which an owned direct lock row inherits, plus `transitive` for
-/// the lock instances that direct instance reaches.
-pub const CARGO_LOCK_ASSOCIATIONS: [&str; 4] = ["exact", "transitive", "ambiguous", "unresolved"];
+pub use brokk_bifrost_rust::ecosystem::CARGO_LOCK_ASSOCIATIONS;
 
 #[allow(clippy::too_many_arguments)]
 fn associate(
@@ -1651,7 +1657,11 @@ pub(super) fn cargo_lock_activation_rows_from_outcome(
         versions.dedup();
         if versions.len() > 1 {
             let versions = versions.iter().map(ToString::to_string).collect::<Vec<_>>();
-            diagnostics.push(diagnostic(
+            // Recorded reads: decided from the selected Cargo.toml and Cargo.lock snapshots,
+            // which the read ledger records (a failed snapshot read is an unattributed project
+            // read, which refuses carry), and the acquired Cargo configuration, whose external
+            // reads are recorded and refuse when incomplete.
+            diagnostics.push(recorded_reads_diagnostic(
                 "rust.lockfile.ambiguous_activation",
                 None,
                 format!(
@@ -2750,6 +2760,64 @@ source = "git+https://git.example/unused#abcdef"
         };
         assert!(!cargo_file_discovery_rows(&root(), &selected, &limits, None).complete);
     }
+    #[test]
+    fn locked_boundary_scope_includes_all_member_dependency_kinds_and_targets() {
+        // #14012 tracks context-aware boundary scoping for both exact locked
+        // dependencies and unlocked declarations. This is the existing scope
+        // the declaration carrier must match, not a target-availability proof.
+        let lock = format!(
+            "version = 4\n[[package]]\nname = 'a'\nversion = '0.1.0'\ndependencies = ['normaldep', 'devdep', 'builddep', 'targetdep']\n[[package]]\nname = 'b'\nversion = '0.1.0'\ndependencies = ['memberdep']\n{}",
+            ["normaldep", "devdep", "builddep", "targetdep", "memberdep"]
+                .map(|name| format!(
+                    "[[package]]\nname = '{name}'\nversion = '1.0.0'\nsource = '{CRATES_IO}'\n"
+                ))
+                .join("")
+        );
+        let outcome = evidence(&[
+            ("Cargo.toml", "[workspace]\nmembers = ['a', 'b']\n"),
+            (
+                "a/Cargo.toml",
+                "[package]\nname = 'a'\nversion = '0.1.0'\n[dependencies]\nnormaldep = '1'\n[dev-dependencies]\ndevdep = '1'\n[build-dependencies]\nbuilddep = '1'\n[target.'cfg(windows)'.dependencies]\ntargetdep = '1'\n",
+            ),
+            (
+                "b/Cargo.toml",
+                "[package]\nname = 'b'\nversion = '0.1.0'\n[dependencies]\nmemberdep = '1'\n",
+            ),
+            ("Cargo.lock", &lock),
+        ]);
+        let declaration_ids = outcome
+            .dependencies
+            .iter()
+            .filter(|row| values(row, "evidence.kind").any(|kind| kind == "declared"))
+            .map(|row| row.id.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(declaration_ids.len(), 5);
+        let (locked, diagnostics, cancelled) = cargo_lock_activation_rows_from_outcome(outcome);
+        assert!(!cancelled);
+        assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+        assert_eq!(
+            locked.len(),
+            5,
+            "no member, kind or target is filtered: {locked:#?}"
+        );
+        assert_eq!(
+            locked
+                .iter()
+                .flat_map(|row| values(row, "cargo.declaration").map(str::to_owned))
+                .collect::<std::collections::BTreeSet<_>>(),
+            declaration_ids
+        );
+        let retained = crate::analyzer::semantic_model::DependencyDiscoveryEvidence::from_outcome(
+            &DependencyDiscoveryOutcome::complete(locked),
+        );
+        for root in ["normaldep", "devdep", "builddep", "targetdep", "memberdep"] {
+            assert!(
+                retained.declares_module_path(root),
+                "#14012: locked roots are currently global: {root}"
+            );
+        }
+    }
+
     #[test]
     fn unresolved_owner_cannot_borrow_another_workspaces_exact_package_model() {
         let alpha = "[package]\nname='alpha'\nversion='0.1.0'\n[dependencies]\nwidget='=1.2.3'\n";

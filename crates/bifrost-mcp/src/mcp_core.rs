@@ -351,6 +351,41 @@ pub(crate) fn workspace_tool_descriptors() -> Vec<Value> {
             json_schema_object(&[]),
         ),
         mutating_tool_descriptor(
+            "update_paths",
+            "Fence at least these changed workspace-relative files or directories before subsequent requests. List every changed path, including deleted paths and edited ignore files: with the file watcher off (manual update mode) nothing else detects an omitted edit, so an incomplete list gives stale answers. Git-backed callers should use `update_to_revision` instead so Bifrost derives the exact diff from Git. A directory name triggers a full refresh. With the watcher on, other changes remain automatically detected by watchers and receipt validation; this list is not exhaustive. Success publishes the named edits and returns applied_paths: the sorted, normalized names applied (the request plus watcher-delivered names; directories stay one name, deleted names are kept), an at-least list that is empty when no path scopes were supplied. Background analysis readiness is reported by normal query tools.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "paths": {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 },
+                        "description": "Every workspace-relative changed path, including deletions. An omitted path is not re-read unless the file watcher reports it, giving stale answers. Git-backed callers should use `update_to_revision`. An empty list fences no named edits."
+                    }
+                },
+                "required": ["paths"]
+            }),
+        ),
+        mutating_tool_descriptor(
+            "update_to_revision",
+            "Move the active Git-backed workspace analyzer to the checked-out target commit `to` by computing the exact changed set from Git against the previously published revision. Refuses with a typed `io.bifrost/workspace-incomplete` error (`reason` and `retryable`) whenever the checkout cannot be certified cleanly (for example dirty tree in plain mode, HEAD mismatch, submodules, sparse/selective checkout, configuration change, or concurrent worktree edits), leaving the previous snapshot unchanged. Note: Git status and stat checks cannot detect a concurrent in-place edit that restores identical size, modification time, change time, and inode within the filesystem timestamp tick.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "to": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{40}$",
+                        "description": "Full 40-character lowercase hexadecimal Git commit SHA currently checked out at HEAD."
+                    },
+                    "worktree": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When false (default, plain mode), refuses if the workspace scope has any dirty or untracked non-ignored paths."
+                    }
+                },
+                "required": ["to"]
+            }),
+        ),
+        mutating_tool_descriptor(
             "activate_workspace",
             "Bind the active workspace root and start preparation without waiting; success may report analyzer_ready false. Each service retains the installed workspace plus one replacement in flight; if retiring work fills both slots, returns workspace_not_ready at workspace_activation without changing the binding. Retry after retirement drains. Re-activating a workspace whose preparation failed starts preparation again; building or ready workspaces are not restarted. Switch the active workspace root for later tools; a workspace is already active at startup, so use this only to move to a different repo, checkout, or worktree.",
             json!({

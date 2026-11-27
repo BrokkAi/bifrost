@@ -707,3 +707,460 @@ mod native_demand_installer_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod jvm_model_services_tests {
+    use super::*;
+    use crate::analyzer::resolution::registry_vocabulary::ModeledExternalPackageIdentity;
+    use crate::analyzer::semantic_model::{
+        ActivationExclusions, ActiveSemanticModelShard, ActiveSemanticModelShardMetadata,
+        CatalogPackSourceKind, CompilerOptions, EvidenceRank, FamilyOpen, MatcherIndexes,
+        PayloadKind, ResolvedActiveSemanticModels, SemanticModelActivationEvidence,
+        SemanticModelActivationReport, SourceFormat, TypeRef, compile_source,
+        overlay::{
+            ModelOwnerAnswer, ModelProviderSelection, ModelSymbolRef, ModelTypeOwnerAnswer,
+            ModelTypeOwnerUnknown, SemanticModelOverlayBuildError, SemanticModelSymbol,
+        },
+    };
+    use crate::analyzer::store::model_catalog::{RequestRowReader, RequestRowReaderSource};
+    use crate::analyzer::store::resolution_operation::services::SelectedModelAuthority;
+    use std::collections::HashSet;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct CountingRefusingJvmRowSource {
+        calls: Arc<AtomicUsize>,
+        reason: FamilyOpen,
+    }
+
+    impl RequestRowReaderSource for CountingRefusingJvmRowSource {
+        fn jvm_reader(
+            &self,
+            _activation: &ResolvedActiveSemanticModels,
+        ) -> std::result::Result<RequestRowReader, FamilyOpen> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(self.reason)
+        }
+    }
+
+    struct StubModelAuthority {
+        active: Arc<ResolvedActiveSemanticModels>,
+    }
+
+    impl SelectedModelAuthority for StubModelAuthority {
+        fn model_declared_types_named(
+            &self,
+            _language: &str,
+            _names: &[&str],
+        ) -> std::result::Result<Arc<HashSet<(String, String)>>, SemanticModelOverlayBuildError>
+        {
+            Ok(Arc::default())
+        }
+
+        fn active_models(&self) -> Option<Arc<ResolvedActiveSemanticModels>> {
+            Some(Arc::clone(&self.active))
+        }
+
+        fn model_selected_groups(
+            &self,
+            _language: &str,
+            _reference: &TypeRef,
+            _selection: &ModelProviderSelection,
+            _cancellation: &CancellationToken,
+        ) -> std::result::Result<Vec<Vec<SemanticModelSymbol>>, SemanticModelOverlayBuildError>
+        {
+            Ok(Vec::new())
+        }
+
+        fn model_type_owner(
+            &self,
+            _language: &str,
+            _nominal: &TypeRef,
+            _selection: &ModelProviderSelection,
+            _cancellation: &CancellationToken,
+        ) -> std::result::Result<
+            ModelTypeOwnerAnswer<SemanticModelSymbol>,
+            SemanticModelOverlayBuildError,
+        > {
+            Ok(ModelTypeOwnerAnswer::Unknown {
+                reason: ModelTypeOwnerUnknown::NoDeclaringProvider,
+            })
+        }
+
+        fn model_member_declarations(
+            &self,
+            _owner: &ModelSymbolRef,
+            _selection: &ModelProviderSelection,
+            _cancellation: &CancellationToken,
+        ) -> std::result::Result<Option<ModelOwnerAnswer>, SemanticModelOverlayBuildError> {
+            Ok(None)
+        }
+
+        fn model_callable_results(
+            &self,
+            _callable: &ModelSymbolRef,
+            _selection: &ModelProviderSelection,
+            _cancellation: &CancellationToken,
+        ) -> std::result::Result<Option<Vec<Option<TypeRef>>>, SemanticModelOverlayBuildError>
+        {
+            Ok(None)
+        }
+
+        fn modeled_external_package_identity(
+            &self,
+            _language: Language,
+            _import_path: &str,
+        ) -> Option<ModeledExternalPackageIdentity> {
+            None
+        }
+
+        fn declares_jvm_type(&self, _fqn: &str) -> bool {
+            false
+        }
+
+        fn declared_jvm_owner(
+            &self,
+            _fqn: &str,
+        ) -> Option<crate::analyzer::resolution::ExternalOwnerIdentity> {
+            None
+        }
+
+        fn active_model_set_hash(&self) -> &str {
+            self.active.active_model_set_hash()
+        }
+    }
+
+    fn request_owned_jvm_models_with_refusing_source()
+    -> (Arc<ResolvedActiveSemanticModels>, Arc<AtomicUsize>, String) {
+        let pack_json = serde_json::json!({
+            "schema_version": 8,
+            "pack_id": "test.java.request-owned",
+            "version": "0.1.0",
+            "producer": {"name": "bifrost-engine-test", "version": "0.1.0"},
+            "language": "java",
+            "ecosystem": "maven",
+            "compatibility": {"toolchains": []},
+            "provenance": {"source": "test", "revision": "1"},
+            "license": "Apache-2.0",
+            "completeness": "partial",
+            "safety": {"generated_code_only": false, "review_required": false},
+            "shards": [{
+                "id": "test.java.request-owned.shard",
+                "activation": [{"configurations": ["test.java-request-owned"]}],
+                "payload": {
+                    "kind": "declaration_facts",
+                    "types": [{
+                        "id": "test.java.box",
+                        "name": "example.Box",
+                        "type_kind": "class",
+                        "visibility": "public",
+                        "locator": {"kind": "artifact", "path": "example/Box.class", "symbol": "example.Box"}
+                    }]
+                }
+            }]
+        });
+        let compiled = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&pack_json).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let manifest = Arc::new(compiled.manifest);
+        let descriptor = manifest.shards[0].clone();
+        assert_eq!(descriptor.payload_kind, PayloadKind::DeclarationFacts);
+        let evidence = SemanticModelActivationEvidence {
+            language: "java".to_owned(),
+            ecosystem: "maven".to_owned(),
+            package: None,
+            module: None,
+            toolchain: None,
+            target: None,
+            configuration: None,
+            production_input_digest: None,
+            verified_raw_artifacts: Vec::new(),
+        };
+        let shard = Arc::new(ActiveSemanticModelShard {
+            metadata: Arc::new(ActiveSemanticModelShardMetadata {
+                approximation: None,
+                assumed_rust_toolchain: false,
+                manifest,
+                descriptor,
+                selectors: Vec::new(),
+                row_store: None,
+                has_callable_values: false,
+                source_kind: CatalogPackSourceKind::Embedded,
+                source_id: "test:java-request-owned".to_owned(),
+                matched_evidence: evidence.clone(),
+                matching_evidence: vec![evidence],
+                evidence_rank: EvidenceRank::Language,
+                source_rank: 0,
+                extraction_deferred: false,
+            }),
+            decoded: None,
+        });
+        assert!(
+            shard.request_owned(),
+            "embedded Java declaration_facts shard must be request-owned"
+        );
+        let provider_id = shard.inventory_provider_id();
+        let mut active = ResolvedActiveSemanticModels::new(
+            "test:request-owned-jvm".to_owned(),
+            None,
+            vec![shard],
+            MatcherIndexes::default(),
+            Vec::new(),
+            Default::default(),
+            ActivationExclusions::default(),
+            SemanticModelActivationReport::default(),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        active
+            .install_request_source(Some(Arc::new(CountingRefusingJvmRowSource {
+                calls: Arc::clone(&calls),
+                reason: FamilyOpen::jvm("several JVM selection configurations"),
+            })))
+            .unwrap();
+        (Arc::new(active), calls, provider_id)
+    }
+
+    #[test]
+    fn go_selected_operation_without_analyzer_skips_jvm_publication_clock_and_gating() {
+        let (store, workspace, snapshots) =
+            crate::analyzer::store::resolution_selection::tests::qualifier_completion_gap_fixture_in_language(
+                AnalyzerStore::open_ephemeral().unwrap(),
+                Language::Go,
+            );
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Go);
+        let cancellation = CancellationToken::new();
+        let languages = [
+            crate::analyzer::store::resolution_selection::SelectedResolutionLanguage::new(
+                "go",
+                Language::Go,
+            ),
+        ];
+        let (active, calls, jvm_provider_id) = request_owned_jvm_models_with_refusing_source();
+        let authority: Arc<dyn SelectedModelAuthority + Send + Sync> =
+            Arc::new(StubModelAuthority {
+                active: Arc::clone(&active),
+            });
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_model_authority(Some(authority)),
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("Go selected operation opens");
+        };
+        let typed = operation.ready.typed_source();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "Go-only operation must not open JVM inventory reader"
+        );
+        assert!(
+            !typed.is_jvm_external_provider(&jvm_provider_id),
+            "Go-only operation must not admit JVM external providers"
+        );
+        assert!(
+            !typed.is_jvm_external_provider("jvm-intrinsic"),
+            "Go-only operation must not admit jvm-intrinsic"
+        );
+    }
+
+    #[test]
+    fn jvm_selected_operation_without_analyzer_fails_closed_on_request_owned_models() {
+        let (store, workspace, snapshots) =
+            crate::analyzer::store::resolution_selection::tests::qualifier_completion_gap_fixture_in_language(
+                AnalyzerStore::open_ephemeral().unwrap(),
+                Language::Java,
+            );
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Java);
+        let cancellation = CancellationToken::new();
+        let languages = [
+            crate::analyzer::store::resolution_selection::SelectedResolutionLanguage::new(
+                "java",
+                Language::Java,
+            ),
+        ];
+        let (active, _calls, jvm_provider_id) = request_owned_jvm_models_with_refusing_source();
+        let authority: Arc<dyn SelectedModelAuthority + Send + Sync> =
+            Arc::new(StubModelAuthority {
+                active: Arc::clone(&active),
+            });
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_model_authority(Some(authority)),
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("Java selected operation opens");
+        };
+        let typed = operation.ready.typed_source();
+        assert!(
+            !typed.is_jvm_external_provider(&jvm_provider_id),
+            "JVM operation without analyzer services must not admit request-owned providers"
+        );
+        let typed_gen_err = typed
+            .external_inventory_generation()
+            .expect_err("typed JVM inventory read must fail closed without analyzer services");
+        assert!(
+            typed_gen_err.to_string().contains("analyzer services"),
+            "unexpected error: {typed_gen_err}"
+        );
+        let providers_err = operation
+            .ready
+            .selected_jvm_external_providers()
+            .expect_err(
+                "selected_jvm_external_providers must fail closed without analyzer services",
+            );
+        assert!(
+            providers_err.to_string().contains("analyzer services"),
+            "unexpected error: {providers_err}"
+        );
+        let gen_err = operation
+            .ready
+            .jvm_inventory_generation()
+            .expect_err("jvm_inventory_generation must fail closed without analyzer services");
+        assert!(
+            gen_err.to_string().contains("analyzer services"),
+            "unexpected error: {gen_err}"
+        );
+        let mut providers = vec![jvm_provider_id.clone(), "other-provider".to_owned()];
+        let gate_err = operation
+            .ready
+            .gate_jvm_inventory_providers(&active, &mut providers)
+            .expect_err("gate_jvm_inventory_providers must fail closed without analyzer services");
+        assert!(
+            gate_err.to_string().contains("analyzer services"),
+            "unexpected error: {gate_err}"
+        );
+        assert!(
+            !providers.contains(&jvm_provider_id),
+            "request-owned provider must be stripped even on error"
+        );
+    }
+
+    struct JarInventoryOnlyAnalyzerServices {
+        providers: Vec<String>,
+    }
+
+    impl brokk_bifrost_core::analyzer::memo_attribution::ReadReuseRefusal
+        for JarInventoryOnlyAnalyzerServices
+    {
+        fn refuse_read_reuse(&self) {}
+    }
+
+    impl crate::analyzer::store::resolution_operation::services::SelectedAnalyzerServices
+        for JarInventoryOnlyAnalyzerServices
+    {
+        fn selected_read_recorder(
+            &self,
+        ) -> Option<crate::analyzer::store::selected_read::SelectedReadRecorder<'_>> {
+            None
+        }
+
+        fn record_selected_dependency(
+            &self,
+            _dependency: &crate::analyzer::store::selected_read::SelectedDependency,
+        ) -> crate::analyzer::store::Result<()> {
+            Ok(())
+        }
+
+        fn declarations_named(
+            &self,
+            _file: &crate::analyzer::ProjectFile,
+            _name: &str,
+        ) -> Vec<crate::analyzer::CodeUnit> {
+            Vec::new()
+        }
+
+        fn verified_declaration(
+            &self,
+            _expected: &crate::analyzer::CodeUnit,
+        ) -> Option<crate::analyzer::CodeUnit> {
+            None
+        }
+
+        fn external_inventory_providers(
+            &self,
+            _models: &ResolvedActiveSemanticModels,
+        ) -> Vec<String> {
+            self.providers.clone()
+        }
+
+        fn active_models(&self) -> Option<Arc<ResolvedActiveSemanticModels>> {
+            None
+        }
+
+        fn model_authority(&self) -> Option<Arc<dyn SelectedModelAuthority + Send + Sync>> {
+            None
+        }
+    }
+
+    #[test]
+    fn jvm_selected_operation_with_analyzer_and_no_active_models_preserves_external_inventory_providers()
+     {
+        let (store, workspace, snapshots) =
+            crate::analyzer::store::resolution_selection::tests::qualifier_completion_gap_fixture_in_language(
+                AnalyzerStore::open_ephemeral().unwrap(),
+                Language::Java,
+            );
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Java);
+        let cancellation = CancellationToken::new();
+        let languages = [
+            crate::analyzer::store::resolution_selection::SelectedResolutionLanguage::new(
+                "java",
+                Language::Java,
+            ),
+        ];
+        let services = JarInventoryOnlyAnalyzerServices {
+            providers: vec!["jar:example-1.0.jar".to_owned()],
+        };
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    &workspace,
+                    &snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_analyzer(&services),
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("Java selected operation opens");
+        };
+        let typed = operation.ready.typed_source();
+        assert!(
+            typed.is_jvm_external_provider("jar:example-1.0.jar"),
+            "analyzer-provided JAR/JMOD inventory must remain admitted when no semantic-model pack is active"
+        );
+        assert!(typed.is_jvm_external_provider("jvm-intrinsic"));
+        assert_eq!(
+            operation.ready.selected_jvm_external_providers().unwrap(),
+            vec!["jar:example-1.0.jar".to_owned()]
+        );
+    }
+}

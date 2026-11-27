@@ -126,6 +126,145 @@ pub(super) fn manifest_schema_and_edition_supported(
     true
 }
 
+/// Poisoned workspace root boundary for a manifest-scoped partial Rust unit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestPartialScope {
+    /// Scoped to a non-root ancestor directory that covers the unit's own
+    /// manifest directory, its own Cargo workspace root, and any matching or
+    /// undecidable ancestor workspace root.
+    Directory(String),
+    /// Must fail closed globally (poisons repository root `""`, a non-ancestor
+    /// workspace root, or disjoint workspace roots).
+    Global,
+}
+
+fn is_strict_ancestor_dir(ancestor: &Path, descendant: &Path) -> bool {
+    ancestor != descendant && (ancestor.as_os_str().is_empty() || descendant.starts_with(ancestor))
+}
+
+fn workspace_membership_undecidable(manifest: &RustSelectedManifestMount) -> bool {
+    let Some(workspace) = manifest.document.get("workspace") else {
+        return false;
+    };
+    let Some(table) = workspace.as_table() else {
+        return true;
+    };
+    for key in ["members", "exclude"] {
+        if let Some(value) = table.get(key) {
+            let Some(entries) = value.as_array() else {
+                return true;
+            };
+            if !entries.iter().all(|entry| entry.as_str().is_some()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Compute the sound workspace-root boundary for a manifest-scoped partial unit.
+///
+/// Covers:
+/// - the unit's own manifest directory `M` (or `dirname(root_path)` for detached units),
+/// - its own Cargo workspace root directory `W_own`,
+/// - any other parsed workspace manifest whose `members` pattern matches `M`
+///   and does not exclude `M`, and
+/// - any failed or undecidable ancestor manifest above `M`.
+///
+/// Escalates to `ManifestPartialScope::Global` if any poisoned root is the
+/// repository root `""`, is not an ancestor of `M`, or if poisoned roots are
+/// disjoint.
+pub fn rust_manifest_partial_scope(
+    unit_manifest_path: Option<&Path>,
+    unit_root_path: &Path,
+    manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
+    failed: &BTreeSet<PathBuf>,
+) -> ManifestPartialScope {
+    let cargo_manifests = super::target_discovery::cargo_manifest_documents(manifests);
+    let own_dir = unit_manifest_path
+        .and_then(Path::parent)
+        .or_else(|| unit_root_path.parent())
+        .unwrap_or_else(|| Path::new(""));
+    let mut poisoned_roots = vec![own_dir.to_path_buf()];
+
+    // If the manifest explicitly names `package.workspace`, poison that
+    // workspace root directly (even if the workspace manifest does not list it
+    // in `members`). If `package.workspace` is malformed or cannot be resolved,
+    // fail closed globally. Implicit ancestor workspaces are checked below via
+    // actual membership (`members`/`exclude`) or undecidable-ancestor escalation.
+    if let Some(manifest) = unit_manifest_path.and_then(|path| manifests.get(path))
+        && let Some(explicit_value) = manifest
+            .document
+            .get("package")
+            .and_then(|package| package.get("workspace"))
+    {
+        let Some(explicit_ws) = explicit_value.as_str().and_then(|_| {
+            crate::cargo_routes::cargo_workspace_manifest_directory(
+                Path::new(""),
+                own_dir,
+                &manifest.document,
+                &cargo_manifests,
+            )
+        }) else {
+            return ManifestPartialScope::Global;
+        };
+        poisoned_roots.push(explicit_ws);
+    }
+
+    for (w_path, w_mount) in manifests {
+        if !w_mount.facts.is_workspace {
+            continue;
+        }
+        let w_dir = w_path.parent().unwrap_or_else(|| Path::new(""));
+        let claimed = if own_dir.starts_with(w_dir) {
+            super::cargo_workspace_claims_package(w_dir, &w_mount.facts, own_dir)
+        } else {
+            true
+        };
+        if claimed
+            && w_mount.facts.workspace_members.iter().any(|member| {
+                super::crate_inventory::workspace_member_pattern_matches(w_dir, member, own_dir)
+            })
+        {
+            poisoned_roots.push(w_dir.to_path_buf());
+        }
+    }
+
+    for f_path in failed {
+        let f_dir = f_path.parent().unwrap_or_else(|| Path::new(""));
+        if is_strict_ancestor_dir(f_dir, own_dir) {
+            poisoned_roots.push(f_dir.to_path_buf());
+        }
+    }
+
+    for (a_path, a_mount) in manifests {
+        let a_dir = a_path.parent().unwrap_or_else(|| Path::new(""));
+        if is_strict_ancestor_dir(a_dir, own_dir)
+            && (!manifest_schema_and_edition_supported(a_mount, manifests, &cargo_manifests)
+                || workspace_membership_undecidable(a_mount))
+        {
+            poisoned_roots.push(a_dir.to_path_buf());
+        }
+    }
+
+    let mut shallowest: Option<&Path> = None;
+    for root in &poisoned_roots {
+        if root.as_os_str().is_empty() || !own_dir.starts_with(root) {
+            return ManifestPartialScope::Global;
+        }
+        if shallowest.is_none_or(|best| root.components().count() < best.components().count()) {
+            shallowest = Some(root.as_path());
+        }
+    }
+
+    match shallowest {
+        Some(dir) if !dir.as_os_str().is_empty() => {
+            ManifestPartialScope::Directory(dir.to_string_lossy().replace('\\', "/"))
+        }
+        _ => ManifestPartialScope::Global,
+    }
+}
+
 /// Whether manifest-defined roots and workspace discovery for a context have
 /// positive witnesses in the selected listing. Selected and broad context
 /// publications share this fold. The broad publisher separately requires a
@@ -292,6 +431,101 @@ fn broad_manifest_closure(
     closure
 }
 
+/// Whether any persisted Rust source-listing failure can hide Cargo discovery
+/// inputs (own targets, workspace members, transitive path-dependency manifests
+/// and targets, or `[patch]` manifests and targets) for each manifest's broad
+/// discovery closure. Global or unrecognized failures affect every manifest.
+pub fn rust_listing_failures_affect_cargo(
+    manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
+    configuration: &crate::cargo_config::RustCargoConfiguration,
+    failures: &[(String, String)],
+) -> BTreeMap<PathBuf, bool> {
+    use crate::cargo_routes::{
+        cargo_dependency_tables_with_kind, cargo_expected_dependency_patch_manifests,
+        rust_listing_failure_is_path_bounded, rust_omission_path_key,
+    };
+    if failures.is_empty() {
+        return manifests.keys().map(|path| (path.clone(), false)).collect();
+    }
+    if failures
+        .iter()
+        .any(|(prefix, reason)| !rust_listing_failure_is_path_bounded(prefix, reason))
+    {
+        return manifests.keys().map(|path| (path.clone(), true)).collect();
+    }
+    let cargo_manifests = super::target_discovery::cargo_manifest_documents(manifests);
+    let prefixes: Vec<(&Path, PathBuf)> = failures
+        .iter()
+        .map(|(prefix, _)| {
+            (
+                Path::new(prefix.as_str()),
+                PathBuf::from(rust_omission_path_key(prefix)),
+            )
+        })
+        .collect();
+    manifests
+        .iter()
+        .map(|(path, manifest)| {
+            let closure =
+                broad_manifest_closure(manifest, manifests, configuration, &cargo_manifests);
+            let affected = closure.iter().any(|closure_path| {
+                let folded_closure =
+                    PathBuf::from(rust_omission_path_key(&closure_path.to_string_lossy()));
+                if prefixes
+                    .iter()
+                    .any(|(_, folded_prefix)| folded_closure.starts_with(folded_prefix))
+                {
+                    return true;
+                }
+                let Some(dep_manifest) = manifests.get(closure_path) else {
+                    return false;
+                };
+                if prefixes.iter().any(|(raw_prefix, _)| {
+                    rust_directory_omission_affects_cargo(dep_manifest, manifests, raw_prefix)
+                }) {
+                    return true;
+                }
+                let directory = dep_manifest.relative_path.parent().unwrap_or(Path::new(""));
+                cargo_dependency_tables_with_kind(&dep_manifest.document)
+                    .iter()
+                    .any(|(_, _, table)| {
+                        table.iter().any(|(name, value)| {
+                            cargo_expected_dependency_patch_manifests(
+                                directory,
+                                &dep_manifest.document,
+                                name,
+                                value,
+                                &cargo_manifests,
+                                configuration,
+                            )
+                            .iter()
+                            .any(|patch_path| {
+                                let folded_patch = PathBuf::from(rust_omission_path_key(
+                                    &patch_path.to_string_lossy(),
+                                ));
+                                if prefixes.iter().any(|(_, folded_prefix)| {
+                                    folded_patch.starts_with(folded_prefix)
+                                }) {
+                                    return true;
+                                }
+                                manifests.get(patch_path).is_some_and(|patch_manifest| {
+                                    prefixes.iter().any(|(raw_prefix, _)| {
+                                        rust_directory_omission_affects_cargo(
+                                            patch_manifest,
+                                            manifests,
+                                            raw_prefix,
+                                        )
+                                    })
+                                })
+                            })
+                        })
+                    })
+            });
+            (path.clone(), affected)
+        })
+        .collect()
+}
+
 /// Whether an omitted directory can hide Cargo inputs for this package or a
 /// workspace member. Module and include routes are checked by the topology walk.
 /// The prefix is a workspace-relative directory from the listing certificate.
@@ -303,6 +537,13 @@ pub fn rust_directory_omission_affects_cargo(
     use crate::cargo_routes::rust_omission_path_key;
     let directory = manifest.relative_path.parent().unwrap_or(Path::new(""));
     let prefix = PathBuf::from(rust_omission_path_key(&prefix.to_string_lossy()));
+    if Path::new(&rust_omission_path_key(
+        &manifest.relative_path.to_string_lossy(),
+    ))
+    .starts_with(&prefix)
+    {
+        return true;
+    }
     // Default target locations are checked whatever the auto-discovery
     // switches and the edition-2015 explicit-target rule say: the implicit
     // library root src/lib.rs is discovered independently of autobins, and a
@@ -321,12 +562,15 @@ pub fn rust_directory_omission_affects_cargo(
         let candidate = PathBuf::from(rust_omission_path_key(
             &directory.join(candidate).to_string_lossy(),
         ));
-        // Only the directory itself or a direct child can hide a target root
-        // accepted by auto_cargo_target_kind (including */name/main.rs).
+        // The directory itself, a direct child (`*/name.rs` or `*/name/`), or
+        // a file omission at `*/name/main.rs` can hide a target root accepted
+        // by auto_cargo_target_kind.
         if candidate.starts_with(&prefix)
-            || prefix
-                .strip_prefix(&candidate)
-                .is_ok_and(|relative| relative.components().count() <= 1)
+            || prefix.strip_prefix(&candidate).is_ok_and(|relative| {
+                let count = relative.components().count();
+                count <= 1
+                    || (count == 2 && relative.file_name().is_some_and(|name| name == "main.rs"))
+            })
         {
             return true;
         }
@@ -359,19 +603,27 @@ pub fn rust_directory_omission_affects_cargo(
                 return true;
             };
             let member = PathBuf::from(rust_omission_path_key(&member.to_string_lossy()));
+            let match_options = glob::MatchOptions {
+                require_literal_separator: true,
+                ..Default::default()
+            };
+            // A file omission directly on a member's `Cargo.toml` (for example
+            // `crates/new_crate/Cargo.toml`) hides that workspace member even
+            // though `member` itself matches only the member directory.
+            if prefix.file_name().is_some_and(|name| name == "cargo.toml")
+                && let Some(manifest_dir) = prefix.parent()
+                && glob::Pattern::new(&member.to_string_lossy())
+                    .is_ok_and(|pattern| pattern.matches_path_with(manifest_dir, match_options))
+            {
+                return true;
+            }
             // A member pattern can continue below the omitted directory. Match
             // its ancestor patterns against the prefix, rather than requiring
             // the full member directory to have been enumerated already.
             for ancestor in member.ancestors() {
-                if glob::Pattern::new(&ancestor.to_string_lossy()).is_ok_and(|pattern| {
-                    pattern.matches_path_with(
-                        &prefix,
-                        glob::MatchOptions {
-                            require_literal_separator: true,
-                            ..Default::default()
-                        },
-                    )
-                }) {
+                if glob::Pattern::new(&ancestor.to_string_lossy())
+                    .is_ok_and(|pattern| pattern.matches_path_with(&prefix, match_options))
+                {
                     return true;
                 }
             }
@@ -726,6 +978,277 @@ mod tests {
                 &Default::default(),
                 &BTreeSet::new(),
             )[&app.relative_path]
+        );
+    }
+
+    #[test]
+    fn rust_directory_omission_affects_cargo_catches_manifest_and_targets_only() {
+        let workspace = RustSelectedManifestMount::from_source(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        let app = RustSelectedManifestMount::from_source(
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let manifests = BTreeMap::from([
+            (workspace.relative_path.clone(), workspace),
+            (app.relative_path.clone(), app.clone()),
+        ]);
+
+        assert!(
+            rust_directory_omission_affects_cargo(
+                &app,
+                &manifests,
+                Path::new("crates/app/Cargo.toml"),
+            ),
+            "omission directly on Cargo.toml must affect the package"
+        );
+        assert!(
+            rust_directory_omission_affects_cargo(&app, &manifests, Path::new("crates/app/src")),
+            "omission on src directory must affect the package"
+        );
+        assert!(
+            rust_directory_omission_affects_cargo(
+                &app,
+                &manifests,
+                Path::new("crates/app/src/bin/tool"),
+            ),
+            "omission on default bin target must affect the package"
+        );
+        assert!(
+            rust_directory_omission_affects_cargo(
+                &app,
+                &manifests,
+                Path::new("crates/app/src/bin/tool/main.rs"),
+            ),
+            "file omission on nested default bin main.rs must affect the package"
+        );
+        assert!(
+            rust_directory_omission_affects_cargo(
+                &app,
+                &manifests,
+                Path::new("crates/new_member/Cargo.toml"),
+            ),
+            "file omission on a workspace member's Cargo.toml must affect workspace packages"
+        );
+        assert!(
+            !rust_directory_omission_affects_cargo(
+                &app,
+                &manifests,
+                Path::new(".agents/records/foo/target"),
+            ),
+            "unrelated omission must not affect the package"
+        );
+    }
+
+    #[test]
+    fn rust_listing_failures_affect_cargo_attributes_path_dep_and_patch_manifests() {
+        let workspace = RustSelectedManifestMount::from_source(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\n[patch.crates-io]\npatched = { path = \"patches/patched\" }\n",
+        )
+        .unwrap();
+        let app = RustSelectedManifestMount::from_source(
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [dependencies]\next = { path = \"../../outside/ext_dep\" }\npatched = \"1.0\"\n",
+        )
+        .unwrap();
+        let other = RustSelectedManifestMount::from_source(
+            "crates/other/Cargo.toml",
+            "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let manifests = BTreeMap::from([
+            (workspace.relative_path.clone(), workspace),
+            (app.relative_path.clone(), app.clone()),
+            (other.relative_path.clone(), other.clone()),
+        ]);
+        let config = crate::cargo_config::RustCargoConfiguration::default();
+
+        // 1. Omitted path-dependency directory outside workspace members affects `app` only.
+        let dep_dir_omission = vec![(
+            "outside/ext_dep".to_owned(),
+            "omission: UnreadableSymlink".to_owned(),
+        )];
+        let affected = rust_listing_failures_affect_cargo(&manifests, &config, &dep_dir_omission);
+        assert!(affected[&app.relative_path]);
+        assert!(!affected[&other.relative_path]);
+
+        // 2. Omitted path-dependency manifest file affects `app` only.
+        let dep_manifest_omission = vec![(
+            "outside/ext_dep/Cargo.toml".to_owned(),
+            "omission: Symlink".to_owned(),
+        )];
+        let affected =
+            rust_listing_failures_affect_cargo(&manifests, &config, &dep_manifest_omission);
+        assert!(affected[&app.relative_path]);
+        assert!(!affected[&other.relative_path]);
+
+        // 3. Omitted [patch] directory outside workspace members affects `app` only.
+        let patch_omission = vec![(
+            "patches/patched".to_owned(),
+            "omission: UnreadableSymlink".to_owned(),
+        )];
+        let affected = rust_listing_failures_affect_cargo(&manifests, &config, &patch_omission);
+        assert!(affected[&app.relative_path]);
+        assert!(!affected[&other.relative_path]);
+
+        // 4. Present path dependency with omitted src/lib.rs affects `app` only.
+        let mut manifests_with_ext = manifests.clone();
+        let ext = RustSelectedManifestMount::from_source(
+            "outside/ext_dep/Cargo.toml",
+            "[package]\nname = \"ext\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        manifests_with_ext.insert(ext.relative_path.clone(), ext);
+        let dep_src_omission = vec![(
+            "outside/ext_dep/src/lib.rs".to_owned(),
+            "omission: NotSupplied".to_owned(),
+        )];
+        let affected =
+            rust_listing_failures_affect_cargo(&manifests_with_ext, &config, &dep_src_omission);
+        assert!(affected[&app.relative_path]);
+        assert!(!affected[&other.relative_path]);
+
+        // 5. Global omission fails closed for all manifests.
+        let global_omission = vec![(String::new(), "omission: Unknown".to_owned())];
+        let affected = rust_listing_failures_affect_cargo(&manifests, &config, &global_omission);
+        assert!(affected[&app.relative_path]);
+        assert!(affected[&other.relative_path]);
+    }
+
+    #[test]
+    fn manifest_partial_scope_covers_matching_workspaces_and_undecidable_ancestors() {
+        let root = RustSelectedManifestMount::from_source(
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/app\"]\n",
+        )
+        .unwrap();
+        let app = RustSelectedManifestMount::from_source(
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let fixture = RustSelectedManifestMount::from_source(
+            "tests/fixtures/broken/Cargo.toml",
+            "[package]\nname = \"broken\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let mut manifests = BTreeMap::new();
+        manifests.insert(root.relative_path.clone(), root);
+        manifests.insert(app.relative_path.clone(), app);
+        manifests.insert(fixture.relative_path.clone(), fixture.clone());
+        let failed = BTreeSet::new();
+
+        // Standalone fixture outside root workspace members stays local.
+        assert_eq!(
+            rust_manifest_partial_scope(
+                Some(&fixture.relative_path),
+                Path::new("tests/fixtures/broken/src/lib.rs"),
+                &manifests,
+                &failed,
+            ),
+            ManifestPartialScope::Directory("tests/fixtures/broken".into())
+        );
+
+        // A workspace matching the fixture via glob poisons that workspace dir.
+        let ws = RustSelectedManifestMount::from_source(
+            "tests/Cargo.toml",
+            "[workspace]\nmembers = [\"fixtures/*\"]\n",
+        )
+        .unwrap();
+        let mut with_ws = manifests.clone();
+        with_ws.insert(ws.relative_path.clone(), ws);
+        assert_eq!(
+            rust_manifest_partial_scope(
+                Some(&fixture.relative_path),
+                Path::new("tests/fixtures/broken/src/lib.rs"),
+                &with_ws,
+                &failed,
+            ),
+            ManifestPartialScope::Directory("tests".into())
+        );
+
+        // Excluded from that workspace: stays local.
+        let ws_excl = RustSelectedManifestMount::from_source(
+            "tests/Cargo.toml",
+            "[workspace]\nmembers = [\"fixtures/*\"]\nexclude = [\"fixtures/broken\"]\n",
+        )
+        .unwrap();
+        let mut with_excl = manifests.clone();
+        with_excl.insert(ws_excl.relative_path.clone(), ws_excl);
+        assert_eq!(
+            rust_manifest_partial_scope(
+                Some(&fixture.relative_path),
+                Path::new("tests/fixtures/broken/src/lib.rs"),
+                &with_excl,
+                &failed,
+            ),
+            ManifestPartialScope::Directory("tests/fixtures/broken".into())
+        );
+
+        // Undecidable ancestor manifest (failed Cargo.toml) poisons that ancestor.
+        let mut with_failed = failed.clone();
+        with_failed.insert(PathBuf::from("tests/Cargo.toml"));
+        assert_eq!(
+            rust_manifest_partial_scope(
+                Some(&fixture.relative_path),
+                Path::new("tests/fixtures/broken/src/lib.rs"),
+                &manifests,
+                &with_failed,
+            ),
+            ManifestPartialScope::Directory("tests".into())
+        );
+
+        // Undecidable ancestor manifest (non-string workspace.members) poisons that ancestor.
+        let ws_bad = RustSelectedManifestMount::from_source(
+            "tests/Cargo.toml",
+            "[workspace]\nmembers = [123]\n",
+        )
+        .unwrap();
+        let mut with_bad = manifests.clone();
+        with_bad.insert(ws_bad.relative_path.clone(), ws_bad);
+        assert_eq!(
+            rust_manifest_partial_scope(
+                Some(&fixture.relative_path),
+                Path::new("tests/fixtures/broken/src/lib.rs"),
+                &with_bad,
+                &failed,
+            ),
+            ManifestPartialScope::Directory("tests".into())
+        );
+
+        // Non-ancestor workspace claiming the fixture via `../` escalates to Global.
+        let sibling_ws = RustSelectedManifestMount::from_source(
+            "other/Cargo.toml",
+            "[workspace]\nmembers = [\"../tests/fixtures/broken\"]\n",
+        )
+        .unwrap();
+        let mut with_sibling = manifests.clone();
+        with_sibling.insert(sibling_ws.relative_path.clone(), sibling_ws);
+        assert_eq!(
+            rust_manifest_partial_scope(
+                Some(&fixture.relative_path),
+                Path::new("tests/fixtures/broken/src/lib.rs"),
+                &with_sibling,
+                &failed,
+            ),
+            ManifestPartialScope::Global
+        );
+
+        // Repo-root workspace member escalates to Global.
+        assert_eq!(
+            rust_manifest_partial_scope(
+                Some(Path::new("crates/app/Cargo.toml")),
+                Path::new("crates/app/src/lib.rs"),
+                &manifests,
+                &failed,
+            ),
+            ManifestPartialScope::Global
         );
     }
 }

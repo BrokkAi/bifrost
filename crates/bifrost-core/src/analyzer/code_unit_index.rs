@@ -55,6 +55,23 @@ pub fn narrowest_enclosing_by_bytes<T, R>(
 where
     R: IntoIterator<Item = Range>,
 {
+    narrowest_enclosing_by_bytes_preferring(candidates, start_byte, end_byte, |_| false)
+}
+
+/// Return the candidate with the narrowest range enclosing the requested byte
+/// span, preferring candidates for which `prefer` returns true when several
+/// share the narrowest range. When several candidates are equally narrow and
+/// equally preferred, the earliest candidate wins.
+pub fn narrowest_enclosing_by_bytes_preferring<T, R, F>(
+    candidates: impl IntoIterator<Item = (T, R)>,
+    start_byte: usize,
+    end_byte: usize,
+    prefer: F,
+) -> Option<T>
+where
+    R: IntoIterator<Item = Range>,
+    F: Fn(&T) -> bool,
+{
     assert!(
         start_byte <= end_byte,
         "enclosing byte span end ({end_byte}) precedes start ({start_byte})"
@@ -67,10 +84,10 @@ where
                 .filter(|range| range.start_byte <= start_byte && range.end_byte >= end_byte)
                 .map(|range| range.end_byte - range.start_byte)
                 .min()?;
-            Some((span, candidate))
+            Some((span, !prefer(&candidate), candidate))
         })
-        .min_by_key(|(span, _)| *span)
-        .map(|(_, candidate)| candidate)
+        .min_by_key(|(span, not_preferred, _)| (*span, *not_preferred))
+        .map(|(_, _, candidate)| candidate)
 }
 
 /// Keep declarations whose fully qualified name matches `fq_name` exactly.
@@ -581,10 +598,46 @@ pub trait CodeUnitIndex: Send + Sync {
     }
 
     /// Immutable indexed membership of this resident analyzer generation.
-    /// Never enumerates live disk or hydrates store rows. Incomplete inventory
-    /// cannot certify absence; consumers must fail closed on `complete == false`.
+    /// Never enumerates live disk. A complete result never hydrates store rows;
+    /// deterministic source-admission refusals are projected from
+    /// [`Self::known_refused_sources`] into `known_non_indexed`. It cannot
+    /// certify absence; consumers must fail closed on `complete == false`,
+    /// whose reasons must never be empty.
     fn indexed_source_files(&self) -> crate::analyzer::query_batch::QueryBatch<ProjectFile> {
-        crate::analyzer::query_batch::QueryBatch::incomplete(Vec::new(), 0)
+        // An unsupported provider has no certified inventory domain.
+        crate::analyzer::query_batch::QueryBatch::incomplete_inventory(
+            Vec::new(),
+            0,
+            vec![crate::analyzer::query_batch::QueryIncompleteReason::unknown_inventory()],
+        )
+    }
+
+    /// Sources refused by deterministic source admission in this analyzer
+    /// generation, paired with the refusing analyzer's language (which may
+    /// differ from extension-based detection, e.g. C++ include fragments).
+    ///
+    /// The default derives from [`Self::indexed_source_files`] so implementors
+    /// that do not override cannot silently fail open by reporting no refusals.
+    fn known_refused_sources(
+        &self,
+    ) -> Vec<(
+        crate::analyzer::model::Language,
+        crate::analyzer::query_batch::KnownNonIndexedFile,
+    )> {
+        use crate::analyzer::model::Language;
+        use crate::analyzer::query_batch::KnownNonIndexedReason;
+
+        self.indexed_source_files()
+            .known_non_indexed
+            .into_iter()
+            .filter(|entry| {
+                matches!(
+                    entry.reason(),
+                    KnownNonIndexedReason::SourceAdmissionRefused { .. }
+                )
+            })
+            .map(|entry| (Language::from_path(entry.path()), entry))
+            .collect()
     }
 
     /// Raw Git blob identity of the bytes indexed for this file generation.

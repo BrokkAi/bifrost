@@ -471,6 +471,46 @@ impl KotlinAnalyzer {
         &self.jvm_config
     }
 
+    pub(crate) fn jvm_gap_inputs_registered(
+        &self,
+        inputs: &crate::analyzer::jvm::authority::JvmGapInputs,
+    ) -> bool {
+        inputs.registration_current_for_owner(
+            self,
+            &self.external_index,
+            self.inner.analyzer_store(),
+        )
+    }
+
+    pub(crate) fn jvm_gap_inputs_current(
+        &self,
+        inputs: &crate::analyzer::jvm::authority::JvmGapInputs,
+    ) -> bool {
+        inputs.current_for_owner(
+            self,
+            &self.external_index,
+            &self.jvm_config,
+            self.inner.analyzer_store(),
+        )
+    }
+
+    pub(crate) fn external_declaration_acquisition(
+        &self,
+    ) -> crate::analyzer::jvm::authority::JvmExternalAcquisition {
+        let acquisition = crate::analyzer::jvm::external::acquire_external_declaration_index(
+            self,
+            &self.external_index,
+            (
+                Language::Kotlin,
+                brokk_bifrost_analysis::analyzer::WorkspaceFactFamily::KotlinExternalDeclarations,
+            ),
+            &self.jvm_config,
+            self.inner.analyzer_store(),
+        );
+        crate::analyzer::jvm::external::QueryGapRecorder::new(self).whole_index(&acquisition.index);
+        acquisition
+    }
+
     pub(crate) fn external_declaration_index(&self) -> Arc<JvmExternalDeclarationIndex> {
         let index = crate::analyzer::jvm::external::get_or_build_external_declaration_index(
             self,
@@ -495,11 +535,9 @@ impl KotlinAnalyzer {
     /// why activation state arrives as a parameter.
     pub(crate) fn external_declarations(
         &self,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
     ) -> JvmExternalDeclarations<'_> {
-        JvmExternalDeclarations::new(self.external_declaration_index(), packs)
+        JvmExternalDeclarations::acquired(self.external_declaration_acquisition(), packs)
     }
 
     /// How far a lookup for `name` from `file` could see past the workspace,
@@ -517,9 +555,22 @@ impl KotlinAnalyzer {
     pub fn external_boundary_evidence(
         &self,
         token: QueryToken<'_>,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: Option<Arc<brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlay>>,
+        file: &ProjectFile,
+        name: &str,
+    ) -> (BoundaryStatus, Option<String>) {
+        self.external_boundary_evidence_with_models(
+            token,
+            crate::analyzer::jvm::external::ConsumedJvmModels::unowned(packs),
+            file,
+            name,
+        )
+    }
+
+    pub(crate) fn external_boundary_evidence_with_models(
+        &self,
+        token: QueryToken<'_>,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         name: &str,
     ) -> (BoundaryStatus, Option<String>) {
@@ -601,9 +652,7 @@ impl KotlinAnalyzer {
     pub(crate) fn resolve_member_name_with_external(
         &self,
         token: QueryToken<'_>,
-        packs: Option<
-            Arc<brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay>,
-        >,
+        packs: crate::analyzer::jvm::external::ConsumedJvmModels,
         file: &ProjectFile,
         raw_name: &str,
     ) -> Option<crate::analyzer::jvm::external::JvmExternalMember> {
@@ -827,6 +876,7 @@ impl CodeUnitIndex for KotlinAnalyzer {
     delegate_inner_methods! {
         fn owns_source_file(&self, file: &ProjectFile) -> bool;
         fn indexed_source_files(&self) -> brokk_bifrost_analysis::analyzer::QueryBatch<ProjectFile>;
+        fn known_refused_sources(&self) -> Vec<(Language, brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedFile)>;
     }
 
     delegate_inner_methods! {
@@ -969,6 +1019,15 @@ impl CodeUnitIndex for KotlinAnalyzer {
 }
 
 impl IAnalyzer for KotlinAnalyzer {
+    fn file_declared_scalar_types(
+        &self,
+        _file: &ProjectFile,
+        procedure: &brokk_bifrost_analysis::analyzer::semantic::ProcedureHandle,
+        prepared: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+    ) -> Option<brokk_bifrost_analysis::analyzer::declared_scalar::DeclaredScalarBindings> {
+        Some(kotlin_declared_scalar_types(procedure, prepared))
+    }
+
     delegate_inner_procedure_fact_methods!();
 
     forward_relational_definition_batch!();
@@ -1125,6 +1184,7 @@ impl IAnalyzer for KotlinAnalyzer {
     fn external_dispatch_behavior_identity(
         &self,
     ) -> Option<brokk_bifrost_analysis::analyzer::semantic::StableDigest> {
+        let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(self);
         Some(
             self.external_declaration_index()
                 .dispatch_behavior_identity(),
@@ -1347,6 +1407,13 @@ pub(crate) fn native_kotlin_selected() -> bool {
 }
 
 impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for KotlinAnalyzer {
+    fn set_pinned_jvm_workspace_snapshots(
+        &mut self,
+        snapshots: Arc<brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots>,
+    ) {
+        self.inner.set_pinned_jvm_workspace_snapshots(snapshots);
+    }
+
     fn analyzer(&self) -> &dyn IAnalyzer {
         self
     }
@@ -1484,7 +1551,9 @@ impl DeadCodeBulkProof for KotlinDeadCodeBulk {
         // A warm inbound graph bypasses resolver reads of the dependency realm
         // and selected model set. Name them before consulting its bounded cache.
         kotlin.external_index.record_read(kotlin);
-        drop(analyzer.semantic_model_overlay_read().published());
+        drop(crate::analyzer::jvm::external::ConsumedJvmModels::read(
+            analyzer,
+        ));
         drop(analyzer.active_semantic_models());
         brokk_bifrost_analysis::analyzer::languages::build_fqn_dead_code_edges(
             analyzer,
@@ -1748,9 +1817,9 @@ impl LanguageSupport for KotlinSupport {
         Option<String>,
     )> {
         resolve_analyzer::<KotlinAnalyzer>(analyzer).map(|kotlin| {
-            kotlin.external_boundary_evidence(
+            kotlin.external_boundary_evidence_with_models(
                 token,
-                analyzer.semantic_model_overlay_read().published(),
+                crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
                 file,
                 name,
             )
@@ -1930,7 +1999,7 @@ impl LanguageSupport for KotlinSupport {
         Ok(kotlin
             .resolve_member_name_with_external(
                 scope.token(),
-                analyzer.semantic_model_overlay_read().published(),
+                crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer),
                 file,
                 callee_text,
             )

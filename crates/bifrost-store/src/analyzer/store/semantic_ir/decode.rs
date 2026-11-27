@@ -39,15 +39,16 @@ use crate::analyzer::semantic::{
     PatternProjectionStep, PointerAccess, PointerAccessWidth, PointerAlias, PointerByteOffset,
     PointerInvalidation, PointerInvalidationTarget, PointerOrigin, PointerOriginId,
     PointerOriginKind, ProcedureId, ProcedureProperties, ProcedureSemanticsParts, ProgramPoint,
-    ProgramPointId, ProofStatus, ScopeEndAt, ScopeEndFact, SemanticBudgetExceeded,
-    SemanticCallArgument, SemanticCallSite, SemanticCapability, SemanticEffect, SemanticEvent,
-    SemanticGap, SemanticGapId, SemanticGapImpact, SemanticGapImpacts, SemanticGapSubject,
-    SemanticIncompleteFact, SemanticIncompleteReason, SemanticIncompleteSubject, SemanticLocator,
-    SemanticPlace, SemanticValue, SemanticValueKind, SignedIntegerMagnitude, SourceAnchor,
-    SourceMapping, SourceMappingId, SourcePosition, SourceSpan, StableDigest, StatementEntrySite,
-    StructuralNodeIdentity, SwitchCaseFactParts, SwitchEdgeParts, SwitchFactId, SwitchFactParts,
-    SynchronizationPayload, SynchronizationPayloadCopy, TransferKind, TransferOperation,
-    ValueFlowKind, ValueId, ValueTransfer, WorkspaceRelativePath,
+    ProgramPointId, ProgramPointSourceSite, ProofStatus, ScopeEndAt, ScopeEndFact,
+    SemanticBudgetExceeded, SemanticCallArgument, SemanticCallSite, SemanticCapability,
+    SemanticEffect, SemanticEvent, SemanticGap, SemanticGapId, SemanticGapImpact,
+    SemanticGapImpacts, SemanticGapSubject, SemanticIncompleteFact, SemanticIncompleteReason,
+    SemanticIncompleteSubject, SemanticLocator, SemanticPlace, SemanticValue, SemanticValueKind,
+    SignedIntegerMagnitude, SourceAnchor, SourceMapping, SourceMappingId, SourcePosition,
+    SourceSpan, StableDigest, StatementEntrySite, StructuralNodeIdentity, SwitchCaseFactParts,
+    SwitchEdgeParts, SwitchFactId, SwitchFactParts, SynchronizationPayload,
+    SynchronizationPayloadCopy, TransferKind, TransferOperation, ValueFlowKind, ValueId,
+    ValueTransfer, WorkspaceRelativePath,
 };
 use crate::analyzer::semantic::{
     CallTargetObligation, ContentIdentity, FOOTPRINT_COVERAGE_CONTRACT_VERSION, FootprintClass,
@@ -2203,6 +2204,27 @@ impl Decoder<'_> {
                 self.parts[self.procedure_slots[&procedure]]
                     .statement_entries
                     .push(entry);
+            },
+        )?;
+        each_scoped_row(
+            tx,
+            self.table_spec,
+            blob_id,
+            selected_procedure,
+            Table::ProgramPointSources,
+            |cells| {
+                let procedure = cells.key_u32();
+                let ordinal = cells.key() as usize;
+                let expected = self.procedure(cells, procedure).program_point_sources.len();
+                dense(cells, ordinal, expected);
+                let site = ProgramPointSourceSite {
+                    source: cells.id(),
+                    evidence: cells.id(),
+                    point: cells.id(),
+                };
+                self.parts[self.procedure_slots[&procedure]]
+                    .program_point_sources
+                    .push(site);
             },
         )?;
         each_scoped_row(

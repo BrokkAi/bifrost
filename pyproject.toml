@@ -47,9 +47,10 @@ build-backend = "maturin"
 
 [tool.maturin]
 bindings = "pyo3"
+manifest-path = "crates/bifrost-python-ext/Cargo.toml"
 module-name = "bifrost_searchtools._native"
 python-source = "."
-features = ["python", "extension-module"]
+features = ["extension-module"]
 
 [tool.uv]
 package = false

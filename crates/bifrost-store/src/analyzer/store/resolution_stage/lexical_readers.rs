@@ -85,7 +85,7 @@ pub fn hydrate_candidate_paths_with_origin(
                     site_kind: row.get(4)?,
                 };
                 result[position] = Some(crate::analyzer::resolution::HydratedCandidatePath {
-                    path: codec::decode_path(row.get(1)?, row.get(2)?, &row.get::<_, String>(5)?),
+                    path: codec::decode_path(row.get(1)?, row.get(2)?, &row.get::<_, String>(5)?)?,
                     origin,
                 });
             }
@@ -1238,6 +1238,79 @@ AND q.coarse_gap_reason_key BETWEEN (:local_base+(m.mount_ordinal<<32))
 AND r.origin=:qualified_origin
 "#;
 
+/// The typed origin of each stored gap that `completions` name as an
+/// unsupported semantic, sorted by identity. A completion body keeps the durable
+/// wire vocabulary (a bare semantic key), so this reads the gap rows that own the
+/// origin. An identity with no gap row, such as an operation-minted reason, has no
+/// entry and keeps its bare classification.
+///
+/// This is the only reader of gap origins for outward evidence. The resolution
+/// operation, the lexical readers and staging never carry an origin; the caller
+/// attaches it with `ResolutionCompletion::with_gap_origins` where reasons leave
+/// the store. The read is keyed by the finite reason set of this query.
+pub(in crate::analyzer::store) fn stored_gap_origins(
+    selection: &SelectedResolutionMountInventory<'_>,
+    completions: &[&crate::analyzer::resolution::ResolutionCompletion],
+    cancellation: &CancellationToken,
+) -> Result<Option<Vec<(SemanticId, crate::analyzer::resolution::LoweringGapOrigin)>>> {
+    use crate::analyzer::resolution::{ResolutionCompletion, ResolutionIncompleteReason};
+    let mut wanted = std::collections::BTreeSet::new();
+    for completion in completions {
+        if let ResolutionCompletion::Incomplete(reasons) = completion {
+            for reason in reasons.iter() {
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                if let ResolutionIncompleteReason::UnsupportedSemantic(semantic) = reason {
+                    wanted.insert(*semantic);
+                }
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let wanted = wanted.into_iter().collect::<Vec<_>>();
+    let parameters = serde_json::to_string(
+        &wanted
+            .iter()
+            .map(|semantic| {
+                (
+                    codec::encode_semantic(*semantic),
+                    semantic.ordinal(),
+                    semantic.local_key(),
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
+    .expect("gap origin requests serialize");
+    read(selection, cancellation, |connection| {
+        let mut origins = Vec::new();
+        let mut statement = connection.prepare_cached(
+            "WITH requests AS (SELECT key AS ordinal,value->>0 AS semantic,value->>1 AS host,value->>2 AS local FROM json_each(?1)) SELECT request.ordinal,reason.origin FROM requests request JOIN temp.selected_resolution_mounts mount ON mount.mount_ordinal=request.host JOIN main.resolution_gap_reasons reason ON reason.blob_id=mount.blob_id AND reason.reason=request.local UNION SELECT request.ordinal,gap.origin FROM requests request JOIN temp.selected_resolution_stage_gaps gap ON gap.reason_key=request.semantic ORDER BY 1",
+        )?;
+        let mut rows = statement.query([parameters])?;
+        while let Some(row) = rows.next()? {
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            let index: usize = row.get(0)?;
+            let origin =
+                crate::analyzer::store::resolution_prepare::resolution_rows::gap_origin_from_code(
+                    row.get(1)?,
+                )?;
+            match origins.last() {
+                Some(&(last, previous)) if last == wanted[index] => {
+                    assert_eq!(previous, origin, "one gap identity has one typed origin");
+                }
+                _ => origins.push((wanted[index], origin)),
+            }
+        }
+        // `wanted` is sorted and the rows are ordered by request ordinal.
+        Ok(Some(origins))
+    })
+}
+
 pub(in crate::analyzer::store) fn close_completions(
     selection: &SelectedResolutionMountInventory<'_>,
     completions: &[crate::analyzer::resolution::ResolutionCompletion],
@@ -1400,7 +1473,7 @@ pub fn semantic_sites_at_range(
                 result.push((
                     semantic,
                     codec::decode_node(row.get(2)?),
-                    namespace_from_code(row.get(3)?),
+                    namespace_from_code(row.get(3)?)?,
                 ));
             }
             result.sort_unstable();
@@ -1715,22 +1788,30 @@ pub fn reference_seed_rows(
                     Some(
                         FactReferenceSiteMetadata::new(
                             ResolutionSiteId::new(row.get(3)?),
-                            namespace_from_code(row.get(4)?),
-                            from_code(ALL_RESOLUTION_SITE_KINDS, kind, "stage reference site kind"),
+                            namespace_from_code(row.get(4)?)?,
+                            from_code(
+                                ALL_RESOLUTION_SITE_KINDS,
+                                kind,
+                                "stage reference site kind",
+                            )?,
                             row.get(6)?,
                             row.get(7)?,
                             row.get::<_, i64>(8)? != 0,
                             owner,
-                            origin.map(|origin| {
-                                from_code(
-                                    ALL_RESOLUTION_CALLABLE_RECEIVER_ORIGINS,
-                                    origin,
-                                    "stage reference receiver origin",
-                                )
-                            }),
+                            origin
+                                .map(|origin| {
+                                    from_code(
+                                        ALL_RESOLUTION_CALLABLE_RECEIVER_ORIGINS,
+                                        origin,
+                                        "stage reference receiver origin",
+                                    )
+                                })
+                                .transpose()?,
                         )
                         .with_go_spelling_namespace(
-                            row.get::<_, Option<i64>>(13)?.map(namespace_from_code),
+                            row.get::<_, Option<i64>>(13)?
+                                .map(namespace_from_code)
+                                .transpose()?,
                         )
                         .with_go_package_qualifier(row.get(14)?),
                     )
@@ -1912,7 +1993,7 @@ pub(in crate::analyzer::store) fn context_paths(
                 BindingFragmentId::at_ordinal(row.get(0)?),
                 codec::decode_path_id(row.get(1)?),
             );
-            let path = codec::decode_path(row.get(2)?, row.get(3)?, &row.get::<_, String>(4)?);
+            let path = codec::decode_path(row.get(2)?, row.get(3)?, &row.get::<_, String>(4)?)?;
             result.push((identity, path));
         }
         Ok(Some(result))
@@ -1959,7 +2040,7 @@ pub(in crate::analyzer::store) fn hydrate_context_paths(
             if !seen.insert(identity) {
                 continue;
             }
-            let path = codec::decode_path(row.get(1)?, row.get(2)?, &row.get::<_, String>(3)?);
+            let path = codec::decode_path(row.get(1)?, row.get(2)?, &row.get::<_, String>(3)?)?;
             result.push((identity, path));
         }
         Ok(Some((result, decoded_rows)))

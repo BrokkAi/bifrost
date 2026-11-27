@@ -57,6 +57,8 @@ pub(super) fn initializer_relation_expansions<'a>(
         diagnostics.push(super::QueryExecutionState::diagnostic(
             workspace.analyzer(),
             CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -305,6 +307,25 @@ fn contains_range(container: &Range, value: &Range) -> bool {
     container.start_byte <= value.start_byte && value.end_byte <= container.end_byte
 }
 
-use brokk_bifrost_cpp_analysis::analyzer::CppInitializerCandidate;
-use brokk_bifrost_cpp_analysis::analyzer::CppInitializerSyntaxVerdict;
-use brokk_bifrost_cpp_analysis::analyzer::cpp_initializer_candidates;
+use brokk_bifrost_analysis::analyzer::read_ledger::reason::CPP_ANALYZER_UNAVAILABLE;
+use brokk_bifrost_analysis::analyzer::semantic::ProcedureHandle;
+use brokk_bifrost_core::analyzer::cpp_facts::{
+    CppInitializerCandidate, CppInitializerCandidates, CppInitializerSyntaxVerdict,
+};
+
+/// Without a mounted C/C++ analyzer the result is incomplete, never an empty
+/// complete answer.
+fn cpp_initializer_candidates(
+    workspace: &WorkspaceAnalyzer,
+    procedure: &ProcedureHandle,
+    cancellation: Option<&CancellationToken>,
+) -> CppInitializerCandidates {
+    workspace
+        .analyzer()
+        .cpp_initializer_candidates(workspace, procedure, cancellation)
+        .unwrap_or_else(|| CppInitializerCandidates {
+            rows: Vec::new(),
+            complete: false,
+            reason: Some(CPP_ANALYZER_UNAVAILABLE),
+        })
+}

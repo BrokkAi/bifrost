@@ -109,6 +109,27 @@ impl RustCargoManifestDocument {
     }
 
     /// The package name as Cargo spells it, when this manifest declares one.
+    /// Whether the manifest's library target is a procedural macro, which
+    /// Cargo compiles and runs for the host even in a cross build. Cargo
+    /// accepts `proc-macro = true` and `crate-type = ["proc-macro"]`, and
+    /// before edition 2024 also the underscore spellings `proc_macro` and
+    /// `crate_type`; when both spellings are present the hyphenated one wins,
+    /// and an explicit `proc-macro` value overrides the crate type.
+    pub fn declares_proc_macro_library(&self) -> bool {
+        let Some(lib) = self.get("lib") else {
+            return false;
+        };
+        let field = |canonical: &str, alias: &str| lib.get(canonical).or_else(|| lib.get(alias));
+        // An explicit `proc-macro` value decides; only without one does the
+        // crate type say so.
+        match field("proc-macro", "proc_macro").and_then(toml::Value::as_bool) {
+            Some(proc_macro) => proc_macro,
+            None => field("crate-type", "crate_type")
+                .and_then(toml::Value::as_array)
+                .is_some_and(|types| types.iter().any(|kind| kind.as_str() == Some("proc-macro"))),
+        }
+    }
+
     pub fn package_name(&self) -> Option<&str> {
         self.get("package")?.get("name")?.as_str()
     }

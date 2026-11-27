@@ -158,9 +158,20 @@ pub(crate) fn java_selected_inverse_detailed_for(
     target: &CodeUnit,
     cancellation: &CancellationToken,
 ) -> JavaSelectedReverseOutcome<JavaSelectedInverseResolution> {
+    java_selected_inverse_detailed_for_snapshots(analyzer, java, target, cancellation, None)
+}
+
+fn java_selected_inverse_detailed_for_snapshots(
+    analyzer: &dyn IAnalyzer,
+    java: &dyn IAnalyzer,
+    target: &CodeUnit,
+    cancellation: &CancellationToken,
+    snapshots: Option<&brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots>,
+) -> JavaSelectedReverseOutcome<JavaSelectedInverseResolution> {
     let result = match language_for_target(target) {
-        Language::Java => resolve_analyzer::<JavaAnalyzer>(java)
-            .map(|a| java_selected_inverse_for_inner(analyzer, a, a.inner(), target, cancellation)),
+        Language::Java => resolve_analyzer::<JavaAnalyzer>(java).map(|a| {
+            java_selected_inverse_for_inner(analyzer, a, a.inner(), target, cancellation, snapshots)
+        }),
         Language::Kotlin => resolve_analyzer::<KotlinAnalyzer>(java).map(|a| {
             java_selected_inverse_for_inner(
                 analyzer,
@@ -168,6 +179,7 @@ pub(crate) fn java_selected_inverse_detailed_for(
                 a.tree_sitter_analyzer(),
                 target,
                 cancellation,
+                snapshots,
             )
         }),
         Language::Scala => resolve_analyzer::<ScalaAnalyzer>(java).map(|a| {
@@ -177,6 +189,7 @@ pub(crate) fn java_selected_inverse_detailed_for(
                 a.tree_sitter_analyzer(),
                 target,
                 cancellation,
+                snapshots,
             )
         }),
         _ => {
@@ -200,6 +213,7 @@ fn java_selected_inverse_for_inner<A: LanguageAdapter>(
     inner: &TreeSitterAnalyzer<A>,
     target: &CodeUnit,
     cancellation: &CancellationToken,
+    snapshots: Option<&brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots>,
 ) -> Result<JavaSelectedReverseOutcome<JavaSelectedInverseResolution>> {
     if cancellation.is_cancelled() {
         return Ok(JavaSelectedReverseOutcome::Cancelled);
@@ -207,8 +221,18 @@ fn java_selected_inverse_for_inner<A: LanguageAdapter>(
     // A Java delegate inside a multi-language analyzer can expose a
     // Java-filtered Project. Ask the shared store for every JVM source
     // snapshot at its current generation, then let selected mounts establish
-    // whether peer-language source files actually exist.
-    let recipe = crate::analyzer::jvm::selected_operation::SelectedJvmRecipe::new(inner)?;
+    // whether peer-language source files actually exist. When a lazy index
+    // already captured one cross-JVM selection at admission, reuse it instead
+    // of reselecting current heads per lookup.
+    let recipe = match snapshots {
+        Some(snapshots) => {
+            crate::analyzer::jvm::selected_operation::SelectedJvmRecipe::from_snapshots(
+                inner,
+                snapshots.clone(),
+            )
+        }
+        None => crate::analyzer::jvm::selected_operation::SelectedJvmRecipe::new(inner)?,
+    };
     if !recipe.has_language(language_for_target(target).config_label()) {
         return Ok(JavaSelectedReverseOutcome::Unavailable(
             "the workspace has no selected Java snapshot".into(),
@@ -446,6 +470,7 @@ fn project_confirmed_references(
             } else {
                 EdgeCompleteness::Incomplete { reasons }
             },
+            advisory_inactive_cfg_sites: Vec::new(),
             provenance: EdgeProvenance::Inverse,
             generation,
         },
@@ -492,6 +517,7 @@ impl SelectedInverseReferenceIndex for JavaNativeSelectedReferenceIndex {
 struct JavaInverseAdapter {
     java: Box<JavaAnalyzer>,
     projection_analyzer: Box<dyn IAnalyzer>,
+    snapshots: brokk_bifrost_analysis::analyzer::store::WorkspaceSnapshots,
 }
 
 impl SelectedInverseAdapter for JavaInverseAdapter {
@@ -507,11 +533,15 @@ impl SelectedInverseAdapter for JavaInverseAdapter {
         if cancellation.is_cancelled() {
             return Err(SelectedInverseFailure::Cancelled);
         }
-        if !java
-            .inner
-            .selected_workspace_snapshots()
-            .contains_key("java")
-        {
+        // #14426: capture the cross-JVM selection once at provider build using
+        // the same SelectedJvmRecipe source that lazy lookups use, so admission
+        // and every subsequent inverse_for query agree on one snapshot map.
+        let recipe =
+            match crate::analyzer::jvm::selected_operation::SelectedJvmRecipe::new(java.inner()) {
+                Ok(recipe) => recipe,
+                Err(error) => return Err(SelectedInverseFailure::StoreError(error.to_string())),
+            };
+        if !recipe.has_language("java") {
             return Err(SelectedInverseFailure::Unavailable(
                 "the selected Java source publication is unavailable".into(),
             ));
@@ -525,6 +555,7 @@ impl SelectedInverseAdapter for JavaInverseAdapter {
             } else {
                 Box::new(java.clone())
             },
+            snapshots: recipe.into_snapshots(),
         }))
     }
 
@@ -537,11 +568,12 @@ impl SelectedInverseAdapter for JavaInverseAdapter {
         target: &CodeUnit,
         cancellation: &CancellationToken,
     ) -> std::result::Result<Option<EdgeDerivationResult>, SelectedInverseFailure> {
-        match java_selected_inverse_detailed_for(
+        match java_selected_inverse_detailed_for_snapshots(
             self.projection_analyzer.as_ref(),
             self.java.as_ref(),
             target,
             cancellation,
+            Some(&self.snapshots),
         ) {
             JavaSelectedReverseOutcome::Ready(answer) => Ok(Some(answer.edges)),
             JavaSelectedReverseOutcome::TargetUncovered(_) => Ok(None),
@@ -565,6 +597,16 @@ impl SelectedInverseReferenceProvider for JavaNativeSelectedInverseProvider {
         analyzer: &dyn IAnalyzer,
         cancellation: Option<&CancellationToken>,
     ) -> SelectedInverseIndexOutcome {
+        // Public entry point: always register this analyzer in a query scope
+        // before any selected read. A nested scope joins an enclosing outer
+        // request, and the request binds each analyzer's selection once
+        // (bind_workspace_snapshots), so a pin the enclosing request already
+        // holds for this analyzer is preserved, while an enclosing request
+        // that has no pin for it yet (another analyzer's query, or a mixed
+        // workspace whose Rust delegate is pinned) gains one here instead of
+        // reaching the missing-binding assertion. With no enclosing request
+        // the scope starts its own.
+        let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(analyzer);
         let token = cancellation.cloned().unwrap_or_default();
         match LazySelectedInverse::<JavaInverseAdapter>::build(analyzer, &token) {
             Ok(index) => {

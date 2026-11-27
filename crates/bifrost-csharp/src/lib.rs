@@ -34,6 +34,7 @@ pub mod graph_support;
 pub mod hierarchy;
 pub mod imports;
 pub mod namespace_regions;
+pub mod nuget_version;
 pub mod preprocessor;
 pub mod queries;
 pub mod resolution;

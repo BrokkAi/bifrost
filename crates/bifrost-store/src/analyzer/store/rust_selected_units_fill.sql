@@ -17,14 +17,14 @@ CROSS JOIN main.rust_resolution_unit_summary_versions AS rust_versions
   ON rust_versions.workspace_id = versions.workspace_id
  AND rust_versions.lang = versions.lang AND rust_versions.generation = versions.generation
  AND rust_versions.unit_key = versions.unit_key AND rust_versions.valid_from = versions.valid_from
- AND rust_versions.summary_id = versions.summary_id
+
 CROSS JOIN main.rust_resolution_unit_summary_contexts AS contexts
   INDEXED BY rust_resolution_unit_summary_contexts_live
   ON contexts.summary_id = versions.summary_id
 WHERE selected.lang = 'rust'
   AND versions.valid_from <= selected.revision
   AND (versions.valid_until IS NULL OR selected.revision < versions.valid_until)
-  AND summaries.lang = 'rust' AND summaries.unit_kind = 'rust_crate'
+  AND :rust_selected_publication_integrity
   AND summaries.publication_state = 'complete'
   AND summaries.derivation_identity = :rust_unit_summary_derivation_identity;
 

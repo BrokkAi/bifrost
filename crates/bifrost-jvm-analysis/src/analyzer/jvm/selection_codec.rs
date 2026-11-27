@@ -34,16 +34,17 @@ use brokk_bifrost_semantic::analyzer::semantic_model::producer::ExternalArtifact
 use brokk_bifrost_semantic::analyzer::semantic_model::runtime::SemanticModelActivationEvidence;
 use brokk_bifrost_semantic::analyzer::semantic_model::{ArtifactSourceIdentity, CatalogCoordinate};
 
-/// Codec version 6 of the dependencies answer. Version 1 hashed `Debug` output;
+/// Codec version 7 of the dependencies answer. Version 1 hashed `Debug` output;
 /// version 2 hashed only the last selection failure, version 3 hashes every
 /// failure in the order selection met them, and version 4 hashes typed
 /// unresolved-coordinate failures. Version 5 binds preparation failures to
 /// dependency identity, closed cause and observed input metadata. Version 6
 /// drops the selection-wide artifact-limit failure: each dependency past the
 /// cap is a `not-indexed` dependency gap. That gap no longer arises: the
-/// selection reads every discovered dependency (#13851).
+/// selection reads every discovered dependency (#13851). Version 7 hashes the
+/// discovery limit and the artifact read's diagnostic code (#11759).
 pub(crate) const DEPENDENCIES_ANSWER_DOMAIN: &[u8] =
-    b"bifrost-external-selection-answer:dependencies:v6";
+    b"bifrost-external-selection-answer:dependencies:v7";
 /// Codec version 3 of the JDK answer. Version 1 hashed `Debug` output of the
 /// artifact kind and left most of each dependency out. Version 2 added each
 /// selected dependency's content pins, and version 3 (#13266) also hashes the

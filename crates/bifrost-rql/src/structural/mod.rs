@@ -1,5 +1,5 @@
 pub mod analysis_context;
-mod capabilities;
+pub(crate) mod capabilities;
 mod execution;
 pub mod identifier_dictionary;
 pub mod identifier_typos;

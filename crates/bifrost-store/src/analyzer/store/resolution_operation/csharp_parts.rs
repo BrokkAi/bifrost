@@ -516,6 +516,7 @@ pub fn probe_part_groups(
     let Some(certified) = operation.ready.certified_csharp_view()? else {
         return Ok(None);
     };
+    let _read = operation.ready.inventory.derivation_read()?;
     let ready = &operation.ready;
     let Some(services) = ready.analyzer else {
         return Ok(None);

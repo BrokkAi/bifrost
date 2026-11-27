@@ -39,10 +39,12 @@ pub const SEMANTIC_MODEL_SCHEMA_VERSION: u32 = 22;
 pub const FENCED_COMPLETENESS_MIN_SCHEMA_VERSION: u32 = 27;
 /// Rust artifact approximation provenance first appears in schema 28.
 pub const RUST_ARTIFACT_APPROXIMATION_MIN_SCHEMA_VERSION: u32 = 28;
-/// Latest supported pack schema, including reviewed interior mutability
-/// and Rust generic-parameter kinds above target-independent claims in 44.
+/// Latest supported pack schema, including reviewed storage-exclusivity claims
+/// (#12805) above interior mutability and Rust generic-parameter kinds in 45.
 pub const SEMANTIC_MODEL_LATEST_SUPPORTED_SCHEMA_VERSION: u32 =
-    INTERIOR_MUTABILITY_MIN_SCHEMA_VERSION;
+    STORAGE_EXCLUSIVITY_MIN_SCHEMA_VERSION;
+/// First schema with reviewed exclusive-owned-storage claims (#12805).
+pub const STORAGE_EXCLUSIVITY_MIN_SCHEMA_VERSION: u32 = 46;
 /// First schema that records method type-parameter bounds.
 pub const METHOD_TYPE_PARAMETER_BOUNDS_MIN_SCHEMA_VERSION: u32 = 41;
 /// First schema with reviewed interior-mutability claims.
@@ -53,6 +55,11 @@ pub const RUST_GENERIC_PARAMETER_KINDS_MIN_SCHEMA_VERSION: u32 =
 /// First schema in which a Rust inherent member may record the type arguments
 /// of its declaring impl block (#14209). It shares the working latest number.
 pub const RUST_INHERENT_IMPL_SELF_ARGUMENTS_MIN_SCHEMA_VERSION: u32 =
+    INTERIOR_MUTABILITY_MIN_SCHEMA_VERSION;
+/// First schema in which a Rust inherent member may record the generic trait
+/// bounds of its declaring impl block (#14450). It shares the working latest
+/// number.
+pub const RUST_INHERENT_IMPL_BOUNDS_MIN_SCHEMA_VERSION: u32 =
     INTERIOR_MUTABILITY_MIN_SCHEMA_VERSION;
 /// First schema for authored target-independent callable-family claims.
 pub const TARGET_INDEPENDENT_CLAIM_MIN_SCHEMA_VERSION: u32 = 44;
@@ -124,6 +131,7 @@ pub const SEMANTIC_MODEL_SUPPORTED_SCHEMA_VERSIONS: &[u32] = &[
     CLASS_FINALITY_MIN_SCHEMA_VERSION,
     TARGET_INDEPENDENT_CLAIM_MIN_SCHEMA_VERSION,
     INTERIOR_MUTABILITY_MIN_SCHEMA_VERSION,
+    STORAGE_EXCLUSIVITY_MIN_SCHEMA_VERSION,
 ];
 /// #10572: distinct class finality requires schema 43.
 pub const CLASS_FINALITY_MIN_SCHEMA_VERSION: u32 = 43;
@@ -1931,7 +1939,9 @@ mod compatibility_tests {
         assert_eq!(
             SEMANTIC_MODEL_SUPPORTED_SCHEMA_VERSIONS,
             (2..=22)
-                .chain([26, 27, 28, 29, 30, 31, 32, 35, 37, 38, 39, 40, 41, 43, 44])
+                .chain([
+                    26, 27, 28, 29, 30, 31, 32, 35, 37, 38, 39, 40, 41, 43, 44, 45
+                ])
                 .chain([SEMANTIC_MODEL_LATEST_SUPPORTED_SCHEMA_VERSION])
                 .collect::<Vec<_>>()
         );
@@ -3613,7 +3623,14 @@ impl RustSelfPattern {
             match pattern {
                 Self::Parameter { name } => {
                     if let Some(old) = bindings.get(name) {
-                        if actual.contains_unknown() || old.contains_unknown() {
+                        if actual.contains_unknown()
+                            || old.contains_unknown()
+                            || actual.contains_erased_rust_type_equality()
+                            || old.contains_erased_rust_type_equality()
+                        {
+                            if old != actual && same_owner(actual, old) == Some(false) {
+                                return Some(false);
+                            }
                             unproven = true;
                         } else if old != actual {
                             if same_owner(actual, old) == Some(false) {
@@ -3811,6 +3828,28 @@ pub struct TypeValueSemantics {
     /// is independent of copyability, drop behavior and binding mutability.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interior_mutability: Option<TypeInteriorMutability>,
+    /// Storage exclusivity of an owned value of this type (#12805). Missing or
+    /// older declarations make no claim and stay Unknown (never Exclusive).
+    /// Distinguishes uniquely owned heap containers (`String`, `PathBuf`) from
+    /// shared-ownership or aliased handles (`Rc`, `Arc`, `Cow`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_exclusivity: Option<TypeStorageExclusivity>,
+}
+
+/// Selected type evidence for exclusive owned storage in branch guards (#12805).
+/// A producer may claim `Exclusive` only from an exhaustive transitive field
+/// closure without shared/raw handles, or an individually reviewed declaration
+/// with evidence. Omission means Unknown and fails closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TypeStorageExclusivity {
+    Exclusive,
+    Shared,
+    /// Zero-based positions in the owning type's formal type-parameter list.
+    /// The set must be nonempty and every selected argument must be known.
+    DependsOnTypeArguments {
+        which: std::collections::BTreeSet<u32>,
+    },
 }
 
 /// Selected type evidence for shared-borrow guard stability. A producer may
@@ -4250,11 +4289,20 @@ pub struct MemberFact {
     /// specialization. Absence means the producer did not record the impl
     /// block, never that the impl applies to every instantiation.
     ///
-    /// A call whose receiver arguments are unknown selects an inherent member
-    /// only when every same-named inherent member of the owner records
-    /// pairwise distinct impl parameters here.
+    /// Selecting an inherent member of a generic owner also requires proving
+    /// its [`Self::inherent_impl_bounds`]; when receiver arguments are unknown,
+    /// every same-named inherent member must record pairwise distinct impl
+    /// parameters here with no non-`maybe` bounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inherent_impl_self_arguments: Option<Vec<TypeRef>>,
+    /// Generic trait bounds declared on the Rust inherent impl block that
+    /// declares this member. `None` means not recorded (unknown); `Some([])`
+    /// proves the impl block declares no generic trait bounds; `Some(bounds)`
+    /// is the complete list of predicates on the impl header and its `where`
+    /// clause, written over the impl parameters bound in
+    /// [`Self::inherent_impl_self_arguments`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherent_impl_bounds: Option<Vec<GenericTraitBound>>,
     /// The complete set of runtime classes this callable can return. Each
     /// entry is a class identity, not a return annotation; absence leaves the
     /// runtime class open.
@@ -4975,6 +5023,19 @@ impl TypeRef {
                 element: Box::new(element.substitute(bindings, depth - 1)?),
                 reference_kind: *reference_kind,
             },
+            Self::Pointer { element } => Self::Pointer {
+                element: Box::new(element.substitute(bindings, depth - 1)?),
+            },
+            Self::FixedArray { element, length } => Self::FixedArray {
+                element: Box::new(element.substitute(bindings, depth - 1)?),
+                length: length.clone(),
+            },
+            Self::Tuple { elements } => Self::Tuple {
+                elements: elements
+                    .iter()
+                    .map(|element| element.substitute(bindings, depth - 1))
+                    .collect::<Option<_>>()?,
+            },
             Self::Array { element } => Self::Array {
                 element: Box::new(element.substitute(bindings, depth - 1)?),
             },
@@ -5035,6 +5096,39 @@ impl TypeRef {
                     pending.extend(parameters.iter().map(|parameter| &parameter.r#type));
                     pending.extend(result.as_deref());
                 }
+            }
+        }
+        false
+    }
+
+    /// Whether structural `PartialEq` on this `TypeRef` can agree across
+    /// distinct Rust types (such as `&T` vs `&mut T` or `*const T` vs `*mut T`).
+    pub fn contains_erased_rust_type_equality(&self) -> bool {
+        let mut pending = vec![self];
+        while let Some(reference) = pending.pop() {
+            match reference {
+                Self::ByRef { .. }
+                | Self::Pointer { .. }
+                | Self::Projection { .. }
+                | Self::Wildcard { .. }
+                | Self::Function { .. }
+                | Self::Array { .. } => return true,
+                Self::FixedArray { element, length } => {
+                    if length.is_empty() || !length.bytes().all(|byte| byte.is_ascii_digit()) {
+                        return true;
+                    }
+                    pending.push(element);
+                }
+                Self::Tuple { elements } => pending.extend(elements),
+                Self::Slice { element } | Self::Channel { element, .. } => pending.push(element),
+                Self::Named { arguments, .. } | Self::Declared { arguments, .. } => {
+                    pending.extend(arguments);
+                }
+                Self::Map { key, value } => {
+                    pending.push(key);
+                    pending.push(value);
+                }
+                Self::Unknown | Self::TypeParameter { .. } => {}
             }
         }
         false

@@ -27,6 +27,7 @@ use crate::analyzer::resolution::{
     ResolutionCompletion, ResolutionIncompleteReason, SemanticId, SharedNameId, StackPattern,
     StackVariableId, WitnessStep,
 };
+use crate::analyzer::store::StoreError;
 use crate::analyzer::store::resolution_prepare::resolution_rows::{
     RootKeyBuilder, candidate_outcome_code, code, from_code,
 };
@@ -312,39 +313,46 @@ pub fn encode_path(path: &PartialPath) -> crate::analyzer::store::Result<String>
         path.addressed_lexical_choice(),
         path.segment_count(),
     ]));
+    if let Some(topology) = path.rust_route_topology {
+        cells.push(json!(topology.encoded()));
+    }
     Ok(serde_json::to_string(&cells).expect("a structured stage path serializes to JSON"))
 }
 
 #[doc(hidden)]
-pub fn decode_path(start: i64, end: i64, body: &str) -> PartialPath {
+pub fn decode_path(
+    start: i64,
+    end: i64,
+    body: &str,
+) -> crate::analyzer::store::Result<PartialPath> {
     let document: Value = serde_json::from_str(body).expect("a stage path body is valid JSON");
     let cells = array(&document, "path body");
     assert!(
-        matches!(cells.len(), 11..=14),
-        "a stage path body has eleven through fourteen positions"
+        matches!(cells.len(), 11..=15),
+        "a stage path body has eleven through fifteen positions"
     );
     let precedence = array(&cells[8], "precedence")
         .iter()
         .map(|step| {
             let step = array(step, "precedence step");
             assert_eq!(step.len(), 3, "a precedence step has three positions");
-            PrecedenceStep {
+            Ok(PrecedenceStep {
                 tier: from_code(
                     ALL_PRECEDENCE_TIERS,
                     integer(&step[0], "precedence tier"),
                     "precedence tier",
-                ),
+                )?,
                 ordinal: u32::try_from(integer(&step[1], "precedence ordinal"))
                     .expect("a precedence ordinal fits u32"),
                 semantic: decode_semantic(integer(&step[2], "precedence semantic")),
-            }
+            })
         })
-        .collect::<Vec<_>>();
+        .collect::<crate::analyzer::store::Result<Vec<_>>>()?;
     let witness = array(&cells[9], "witness")
         .iter()
         .map(|step| {
             if let Some(node) = step.as_i64() {
-                return WitnessStep::Node(decode_node(node));
+                return Ok(WitnessStep::Node(decode_node(node)));
             }
             let step = array(step, "witness step");
             assert_eq!(step.len(), 3, "a keyed witness step has three positions");
@@ -352,8 +360,12 @@ pub fn decode_path(start: i64, end: i64, body: &str) -> PartialPath {
             match integer(&step[0], "witness tag") {
                 1 => {
                     let outcome = integer(&step[2], "candidate outcome");
-                    assert!(outcome >= 0, "a stage candidate outcome is nonnegative");
-                    WitnessStep::Candidate {
+                    if outcome < 0 {
+                        return Err(StoreError::corrupt(format!(
+                            "a stage candidate outcome is nonnegative: {outcome}"
+                        )));
+                    }
+                    Ok(WitnessStep::Candidate {
                         semantic,
                         outcome: if outcome == 0 {
                             CandidateOutcome::Selected
@@ -362,22 +374,24 @@ pub fn decode_path(start: i64, end: i64, body: &str) -> PartialPath {
                                 ALL_REJECTION_REASONS,
                                 outcome - 1,
                                 "candidate rejection reason",
-                            ))
+                            )?)
                         },
-                    }
+                    })
                 }
-                2 => WitnessStep::Boundary {
+                2 => Ok(WitnessStep::Boundary {
                     semantic,
                     status: from_code(
                         ALL_BOUNDARY_STATUSES,
                         integer(&step[2], "boundary status"),
                         "boundary status",
-                    ),
-                },
-                other => panic!("unknown stage witness tag: {other}"),
+                    )?,
+                }),
+                other => Err(StoreError::corrupt(format!(
+                    "a stage witness step has Candidate or Boundary tag: {other}"
+                ))),
             }
         })
-        .collect::<Vec<_>>();
+        .collect::<crate::analyzer::store::Result<Vec<_>>>()?;
     let owner_continued = match cells
         .get(11)
         .map(|cell| integer(cell, "owner continuation"))
@@ -395,9 +409,15 @@ pub fn decode_path(start: i64, end: i64, body: &str) -> PartialPath {
         endpoint_from_cells(decode_node(end), &cells[4..8]),
         precedence,
         witness,
-        completion_from_cell(&cells[10]),
+        completion_from_cell(&cells[10])?,
     )
     .with_root_import_activation(root_import_activation);
+    path.rust_route_topology = cells.get(14).map(|cell| {
+        crate::analyzer::resolution::model::RustRouteTopology::from_encoded(integer(
+            cell,
+            "Rust route topology",
+        ))
+    });
     if let Some(metadata) = cells.get(13) {
         let metadata = array(metadata, "lexical metadata");
         assert_eq!(metadata.len(), 3);
@@ -406,13 +426,13 @@ pub fn decode_path(start: i64, end: i64, body: &str) -> PartialPath {
             .map(|record| {
                 let record = array(record, "lexical record");
                 assert_eq!(record.len(), 6);
-                let reason = match completion_from_cell(&record[5]) {
+                let reason = match completion_from_cell(&record[5])? {
                     ResolutionCompletion::Incomplete(reasons) if reasons.iter().count() == 1 => {
                         reasons.iter().next().copied().expect("one reason")
                     }
                     other => panic!("a stage lexical record has one reason: {other:?}"),
                 };
-                LexicalChoiceRecord {
+                Ok(LexicalChoiceRecord {
                     source_fragment: BindingFragmentId::at_ordinal(
                         u32::try_from(integer(&record[0], "source fragment"))
                             .expect("fragment ordinal fits u32"),
@@ -426,23 +446,23 @@ pub fn decode_path(start: i64, end: i64, body: &str) -> PartialPath {
                         .map(|step| {
                             let step = array(step, "lexical precedence step");
                             assert_eq!(step.len(), 3);
-                            PrecedenceStep {
+                            Ok(PrecedenceStep {
                                 tier: from_code(
                                     ALL_PRECEDENCE_TIERS,
                                     integer(&step[0], "tier"),
                                     "tier",
-                                ),
+                                )?,
                                 ordinal: u32::try_from(integer(&step[1], "ordinal"))
                                     .expect("ordinal fits u32"),
                                 semantic: decode_semantic(integer(&step[2], "semantic")),
-                            }
+                            })
                         })
-                        .collect::<Vec<_>>()
+                        .collect::<crate::analyzer::store::Result<Vec<_>>>()?
                         .into_boxed_slice(),
                     reason,
-                }
+                })
             })
-            .collect::<Vec<_>>()
+            .collect::<crate::analyzer::store::Result<Vec<_>>>()?
             .into_boxed_slice();
         let addressed = metadata[1]
             .as_u64()
@@ -451,11 +471,11 @@ pub fn decode_path(start: i64, end: i64, body: &str) -> PartialPath {
             u32::try_from(integer(&metadata[2], "segment count")).expect("segment count fits u32");
         path = path.with_lexical_metadata(records, addressed, count);
     }
-    if owner_continued {
+    Ok(if owner_continued {
         path.with_owner_continued()
     } else {
         path
-    }
+    })
 }
 
 // Tags 0..=3 retain the durable reason vocabulary's order. The four additional
@@ -464,10 +484,17 @@ pub fn decode_path(start: i64, end: i64, body: &str) -> PartialPath {
 fn reject_unclassified_reason(
     reason: &ResolutionIncompleteReason,
 ) -> crate::analyzer::store::Result<()> {
+    // A stored-gap origin is attached only where reasons leave the store, so
+    // a staged completion never carries one.
+    debug_assert!(
+        !matches!(reason, ResolutionIncompleteReason::StoredGap { .. }),
+        "a staged completion is built from bare reasons: {reason:?}"
+    );
     if matches!(
         reason,
         ResolutionIncompleteReason::Unclassified(_)
             | ResolutionIncompleteReason::OverlayFrontierUnknown(_)
+            | ResolutionIncompleteReason::InactiveCfgTarget(_)
     ) {
         return Err(crate::analyzer::store::StoreError::new(
             "reader-local Unclassified completion cannot be staged",
@@ -495,8 +522,12 @@ fn completion_cell(completion: &ResolutionCompletion) -> Value {
         reasons
             .iter()
             .map(|reason| match reason {
+                ResolutionIncompleteReason::StoredGap { .. } => {
+                    unreachable!("a stored-gap origin is never staged")
+                }
                 ResolutionIncompleteReason::Unclassified(_)
-                | ResolutionIncompleteReason::OverlayFrontierUnknown(_) => {
+                | ResolutionIncompleteReason::OverlayFrontierUnknown(_)
+                | ResolutionIncompleteReason::InactiveCfgTarget(_) => {
                     unreachable!("Unclassified is rejected before stage encoding")
                 }
                 ResolutionIncompleteReason::Cancelled => {
@@ -540,55 +571,142 @@ fn completion_cell(completion: &ResolutionCompletion) -> Value {
     )
 }
 
-fn completion_from_cell(cell: &Value) -> ResolutionCompletion {
-    if cell.is_null() {
-        return ResolutionCompletion::Complete;
+/// A completion payload naming a path: the runtime path coordinate is
+/// nonnegative and has Local or Operation kind.
+fn completion_path_cell(payload: i64) -> crate::analyzer::store::Result<PartialPathId> {
+    if payload < 0 {
+        return Err(StoreError::corrupt(format!(
+            "a stage completion path coordinate is nonnegative: {payload}"
+        )));
     }
-    let reasons = array(cell, "completion")
-        .iter()
-        .map(|reason| {
-            let reason = array(reason, "completion reason");
-            assert!(!reason.is_empty(), "a stage completion reason has a tag");
-            let tag = integer(&reason[0], "completion reason tag");
-            assert_eq!(
-                reason.len(),
-                if tag == 2 { 3 } else { 2 },
-                "a stage completion reason has its tag's payload shape"
-            );
-            let payload = integer(&reason[1], "completion payload");
-            match tag {
-                0 => ResolutionIncompleteReason::CyclicExpansion(decode_path_id(payload)),
-                1 => ResolutionIncompleteReason::InconsistentPrecedence(decode_semantic(payload)),
-                2 => ResolutionIncompleteReason::OpenBoundary {
-                    semantic: decode_semantic(payload),
-                    status: from_code(
-                        ALL_BOUNDARY_STATUSES,
-                        integer(&reason[2], "open boundary status"),
-                        "boundary status",
-                    ),
-                },
-                3 => ResolutionIncompleteReason::UnsupportedSemantic(decode_semantic(payload)),
-                4 => ResolutionIncompleteReason::CyclicPrefixDependency(decode_semantic(payload)),
-                5 => ResolutionIncompleteReason::ReceiverBudgetExhausted(decode_semantic(payload)),
-                6 => {
-                    let ordinal = u32::try_from(payload)
-                        .expect("a stage completion fragment ordinal fits u32");
-                    assert!(
-                        ordinal < BindingFragmentId::unmounted().ordinal(),
-                        "an unmounted-file reason identifies a selected fragment"
-                    );
-                    ResolutionIncompleteReason::UnmountedFile {
-                        fragment: BindingFragmentId::at_ordinal(ordinal),
-                    }
-                }
-                7 => {
-                    ResolutionIncompleteReason::ReceiverSubclassObligation(decode_semantic(payload))
-                }
-                other => panic!("unknown stage completion tag: {other}"),
+    let (kind, _) = runtime_parts(payload);
+    if kind != 0 && kind != 2 {
+        return Err(StoreError::corrupt(format!(
+            "a stage completion path coordinate has Local or Operation kind: {kind}"
+        )));
+    }
+    if kind == 0 && (payload >> 32) as u64 >= u64::from(BindingFragmentId::unmounted().ordinal()) {
+        return Err(StoreError::corrupt(format!(
+            "a stage completion local coordinate has a mounted fragment: {payload}"
+        )));
+    }
+    Ok(decode_path_id(payload))
+}
+
+/// A completion payload naming a semantic: a negative cell is minus a request
+/// SharedNameId; a nonnegative cell has Local or Operation kind.
+fn completion_semantic_cell(payload: i64) -> crate::analyzer::store::Result<SemanticId> {
+    if payload < 0 {
+        if payload.unsigned_abs() > u64::from(u32::MAX) {
+            return Err(StoreError::corrupt(format!(
+                "a stage completion shared name fits the request SharedNameId domain: {payload}"
+            )));
+        }
+        return Ok(decode_semantic(payload));
+    }
+    let (kind, _) = runtime_parts(payload);
+    if kind != 0 && kind != 2 {
+        return Err(StoreError::corrupt(format!(
+            "a stage completion semantic has Local or Operation kind: {kind}"
+        )));
+    }
+    if kind == 0 && (payload >> 32) as u64 >= u64::from(BindingFragmentId::unmounted().ordinal()) {
+        return Err(StoreError::corrupt(format!(
+            "a stage completion local coordinate has a mounted fragment: {payload}"
+        )));
+    }
+    Ok(decode_semantic(payload))
+}
+
+fn completion_from_cell(cell: &Value) -> crate::analyzer::store::Result<ResolutionCompletion> {
+    if cell.is_null() {
+        return Ok(ResolutionCompletion::Complete);
+    }
+    let items = cell.as_array().ok_or_else(|| {
+        StoreError::corrupt(format!("a stage completion is a JSON array: {cell}"))
+    })?;
+    let mut reasons = Vec::new();
+    for reason in items {
+        let reason = reason.as_array().ok_or_else(|| {
+            StoreError::corrupt(format!(
+                "a stage completion reason is a JSON array: {reason}"
+            ))
+        })?;
+        if reason.is_empty() {
+            return Err(StoreError::corrupt("a stage completion reason has a tag"));
+        }
+        let tag = reason[0].as_i64().ok_or_else(|| {
+            StoreError::corrupt(format!(
+                "a stage completion reason tag is an integer: {}",
+                reason[0]
+            ))
+        })?;
+        let expected = if tag == 2 { 3 } else { 2 };
+        if reason.len() != expected {
+            return Err(StoreError::corrupt(format!(
+                "a stage completion reason has its tag's payload shape: tag {tag}, {} positions",
+                reason.len()
+            )));
+        }
+        let payload = reason[1].as_i64().ok_or_else(|| {
+            StoreError::corrupt(format!(
+                "a stage completion payload is an integer: {}",
+                reason[1]
+            ))
+        })?;
+        reasons.push(match tag {
+            0 => ResolutionIncompleteReason::CyclicExpansion(completion_path_cell(payload)?),
+            1 => ResolutionIncompleteReason::InconsistentPrecedence(completion_semantic_cell(
+                payload,
+            )?),
+            2 => ResolutionIncompleteReason::OpenBoundary {
+                semantic: completion_semantic_cell(payload)?,
+                status: from_code(
+                    ALL_BOUNDARY_STATUSES,
+                    reason[2].as_i64().ok_or_else(|| {
+                        StoreError::corrupt(format!(
+                            "a stage open boundary status is an integer: {}",
+                            reason[2]
+                        ))
+                    })?,
+                    "boundary status",
+                )?,
+            },
+            3 => {
+                ResolutionIncompleteReason::UnsupportedSemantic(completion_semantic_cell(payload)?)
             }
-        })
-        .collect::<Vec<_>>();
-    ResolutionCompletion::Incomplete(reasons.into())
+            4 => ResolutionIncompleteReason::CyclicPrefixDependency(completion_semantic_cell(
+                payload,
+            )?),
+            5 => ResolutionIncompleteReason::ReceiverBudgetExhausted(completion_semantic_cell(
+                payload,
+            )?),
+            6 => {
+                let ordinal = u32::try_from(payload).map_err(|_| {
+                    StoreError::corrupt(format!(
+                        "a stage completion fragment ordinal fits u32: {payload}"
+                    ))
+                })?;
+                if ordinal >= BindingFragmentId::unmounted().ordinal() {
+                    return Err(StoreError::corrupt(format!(
+                        "an unmounted-file reason identifies a selected fragment: {ordinal}"
+                    )));
+                }
+                ResolutionIncompleteReason::UnmountedFile {
+                    fragment: BindingFragmentId::at_ordinal(ordinal),
+                }
+            }
+            7 => ResolutionIncompleteReason::ReceiverSubclassObligation(completion_semantic_cell(
+                payload,
+            )?),
+            other => {
+                return Err(StoreError::corrupt(format!(
+                    "unknown stage completion tag: {other}"
+                )));
+            }
+        });
+    }
+    Ok(ResolutionCompletion::Incomplete(reasons.into()))
 }
 
 pub(in crate::analyzer::store) fn encode_completion(
@@ -604,15 +722,20 @@ pub(in crate::analyzer::store) fn encode_completion(
     )))
 }
 
-pub(in crate::analyzer::store) fn decode_completion(body: Option<&str>) -> ResolutionCompletion {
+pub(in crate::analyzer::store) fn decode_completion(
+    body: Option<&str>,
+) -> crate::analyzer::store::Result<ResolutionCompletion> {
     let Some(body) = body else {
-        return ResolutionCompletion::Complete;
+        return Ok(ResolutionCompletion::Complete);
     };
-    let cell: Value = serde_json::from_str(body).expect("a stage completion is valid JSON");
-    assert!(
-        cell.is_array(),
-        "a nonnull stage completion column contains a reason array"
-    );
+    let cell: Value = serde_json::from_str(body).map_err(|error| {
+        StoreError::corrupt(format!("a stage completion is valid JSON: {error}"))
+    })?;
+    if !cell.is_array() {
+        return Err(StoreError::corrupt(format!(
+            "a nonnull stage completion column contains a reason array: {cell}"
+        )));
+    }
     completion_from_cell(&cell)
 }
 

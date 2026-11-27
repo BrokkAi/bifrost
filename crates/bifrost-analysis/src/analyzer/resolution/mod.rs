@@ -30,9 +30,3 @@ pub use fact_reference_edges::project_fact_reference_targets;
 pub use fact_reference_edges::stage_selected_reference_edge_batches;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use fact_reference_edges::validate_selected_reference_edge_coverage;
-
-// The recorder remains engine-owned; lower resolution queries it at each call.
-#[unsafe(no_mangle)]
-fn __brokk_bifrost_resolution_diagnostics_v1() -> &'static dyn ResolutionDiagnostics {
-    crate::analyzer::usages::get_definition::trace::resolution_diagnostics()
-}

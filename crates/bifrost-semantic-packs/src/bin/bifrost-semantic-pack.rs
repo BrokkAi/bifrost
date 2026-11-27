@@ -97,6 +97,7 @@ fn run(mut arguments: Vec<OsString>) -> Result<u8, CommandFailure> {
         "verify" => verify_command(arguments, format),
         "install" => install_command(arguments, format),
         "reindex" => reindex_command(arguments, format),
+        "repair-quarantine" => repair_quarantine_command(arguments, format),
         "codeql-rust-audit" => codeql_rust_audit_command(arguments, format),
         "codeql-rust-summaries" => codeql_rust_summaries_command(arguments, format),
         "codeql-jdk-summaries" => codeql_jdk_summaries_command(arguments, format),
@@ -744,6 +745,27 @@ fn compile_command(arguments: Vec<OsString>, format: OutputFormat) -> Result<u8,
     Ok(0)
 }
 
+fn quarantine_recovery_guidance(catalog_root: &Path) -> String {
+    #[cfg(windows)]
+    {
+        format!(
+            "Inspect recovery with: bifrost-semantic-pack repair-quarantine CATALOG --dry-run\nCatalog path: {}",
+            catalog_root.display()
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(root) = catalog_root.to_str() {
+            let quoted_root = format!("'{}'", root.replace('\'', "'\\''"));
+            format!(
+                "Inspect recovery with: bifrost-semantic-pack repair-quarantine {quoted_root} --dry-run"
+            )
+        } else {
+            "Inspect this catalog with repair-quarantine --dry-run, passing its original filesystem path.".into()
+        }
+    }
+}
+
 fn list_command(arguments: Vec<OsString>, format: OutputFormat) -> Result<u8, CommandFailure> {
     let (catalog_root, activation_path) = match arguments.as_slice() {
         [catalog_root] => (PathBuf::from(catalog_root), None),
@@ -778,8 +800,32 @@ fn list_command(arguments: Vec<OsString>, format: OutputFormat) -> Result<u8, Co
     } else {
         None
     };
-    let report = semantic_model_inventory(&catalog, active.as_ref(), MAX_INVENTORY_PACKS)
-        .map_err(|error_value| failure(2, error_value.to_string(), format))?;
+    let quarantined_count: u64 = catalog
+        .connection
+        .lock()
+        .expect("semantic-pack catalog connection mutex poisoned")
+        .query_row(
+            "SELECT COUNT(*) FROM catalog_packs WHERE state='quarantined'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| {
+            failure(
+                2,
+                format!("count quarantined catalog packs: {error}"),
+                format,
+            )
+        })?;
+    let report = semantic_model_inventory(&catalog, active.as_ref(), MAX_INVENTORY_PACKS).map_err(
+        |error| {
+            let message = if quarantined_count > 0 {
+                format!("{error}\n{}", quarantine_recovery_guidance(&catalog_root))
+            } else {
+                error.to_string()
+            };
+            failure(2, message, format)
+        },
+    )?;
     match format {
         OutputFormat::Json => print_json(&report),
         OutputFormat::Human => {
@@ -794,6 +840,13 @@ fn list_command(arguments: Vec<OsString>, format: OutputFormat) -> Result<u8, Co
                     "installed {} {} [{}] sources=[{}]",
                     pack.pack_id, pack.pack_version, pack.state, sources
                 );
+            }
+            if report
+                .installed
+                .iter()
+                .any(|pack| pack.state == "quarantined")
+            {
+                println!("{}", quarantine_recovery_guidance(&catalog_root));
             }
             for pack in &report.active {
                 println!(
@@ -967,6 +1020,83 @@ fn print_release_rejects(rejects: &ReleaseBundleRejects) {
             );
         }
     }
+}
+
+fn repair_quarantine_command(
+    mut arguments: Vec<OsString>,
+    format: OutputFormat,
+) -> Result<u8, CommandFailure> {
+    const RESTART_NOTICE: &str = "Already-running Bifrost processes (MCP servers, LSP, CLI watchers) must be restarted after repair to see restored packs.";
+    let dry_run = if let Some(index) = arguments
+        .iter()
+        .position(|argument| argument == "--dry-run")
+    {
+        arguments.remove(index);
+        true
+    } else {
+        false
+    };
+    let [root] = arguments.as_slice() else {
+        return Err(failure(2, usage(), format));
+    };
+    // Repair is an operation on installed state, never catalog creation.
+    let database = Path::new(root).join("catalog.db");
+    let metadata = std::fs::metadata(&database).map_err(|error| {
+        failure(
+            2,
+            format!("inspect existing catalog {}: {error}", database.display()),
+            format,
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(failure(
+            2,
+            format!(
+                "catalog database is not a regular file: {}",
+                database.display()
+            ),
+            format,
+        ));
+    }
+    let catalog = if dry_run {
+        SemanticPackCatalog::open(
+            Path::new(root),
+            CatalogOpenMode::ReadOnly,
+            CatalogOptions::default(),
+        )
+    } else {
+        SemanticPackCatalog::open_for_repair(Path::new(root), CatalogOptions::default())
+    }
+    .map_err(|error| {
+        let message = if matches!(&error, brokk_bifrost_analysis::analyzer::semantic_model::catalog::CatalogError::ReadOnlySchema { .. }) {
+            format!("{error}\nRun writable repair to migrate this catalog: bifrost-semantic-pack repair-quarantine CATALOG\nCatalog path (substitute CATALOG using its original filesystem path): {}", Path::new(root).display())
+        } else { error.to_string() };
+        failure(2, message, format)
+    })?;
+    let outcomes = if dry_run {
+        catalog.inspect_quarantine()
+    } else {
+        catalog.repair_quarantine()
+    }
+    .map_err(|error| failure(2, error.to_string(), format))?;
+    let unresolved = outcomes.iter().any(|outcome| matches!(outcome.status,
+        brokk_bifrost_analysis::analyzer::semantic_model::catalog::QuarantineRepairStatus::Unresolved
+        | brokk_bifrost_analysis::analyzer::semantic_model::catalog::QuarantineRepairStatus::ContentDefect));
+    match format {
+        OutputFormat::Json => print_json(
+            &json!({"dry_run": dry_run, "packs": outcomes, "restart_notice": RESTART_NOTICE}),
+        ),
+        OutputFormat::Human => {
+            println!("{RESTART_NOTICE}");
+            for outcome in outcomes {
+                println!(
+                    "{} {:?}: {}",
+                    outcome.manifest_digest, outcome.status, outcome.detail
+                );
+            }
+        }
+    }
+    Ok(u8::from(unresolved))
 }
 
 fn reindex_command(arguments: Vec<OsString>, format: OutputFormat) -> Result<u8, CommandFailure> {
@@ -1461,6 +1591,7 @@ impl ActivationInput {
             .map(|control| control.into_control(format))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(SemanticModelActivationRequest {
+            release_selection: Default::default(),
             host_activation: brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
             approximate_standard_libraries: Vec::new(),
             bifrost_version,
@@ -1564,6 +1695,8 @@ fn usage() -> &'static str {
         "  bifrost-semantic-pack verify OUTPUT\n",
         "  bifrost-semantic-pack install BUNDLE CATALOG\n",
         "  bifrost-semantic-pack reindex CATALOG [--format human|json]\n",
+        "  bifrost-semantic-pack repair-quarantine CATALOG [--dry-run] [--format human|json]\n",
+        "    --dry-run leaves database contents and objects unchanged; SQLite may create WAL/SHM sidecars and needs catalog directory write access.\n",
         "  bifrost-semantic-pack codeql-rust-audit RUST_QL_LIB REPORT_JSON\n",
         "  bifrost-semantic-pack codeql-jdk-summaries EXT_DIRECTORY CODEQL_COMMIT JAVA_HOME PACK_JSON REPORT_JSON\n",
         "  bifrost-semantic-pack codeql-jvm-catalogs EXT_DIRECTORY CODEQL_COMMIT CATALOG_PREFIX CATALOG_VERSION CATALOG_DIR REPORT_JSON (--java-home DIR | --jar FILE)...\n",

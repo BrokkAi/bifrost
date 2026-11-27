@@ -63,6 +63,47 @@ fn unit(path: &str, name: &str) -> CodeUnit {
     CodeUnit::new(file(path), CodeUnitType::Class, "pkg", name)
 }
 
+#[cfg(unix)]
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#14723: a contained live-source refusal returned the regular file's staged OID"
+)]
+fn live_source_refusal_does_not_fall_back_to_git_index() {
+    use crate::analyzer::FileSetProject;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    let _rules =
+        crate::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+            Language::Python,
+        ]);
+    let checkout = tempfile::tempdir().unwrap();
+    let root = checkout.path();
+    let repo = git2::Repository::init(root).unwrap();
+    let rel = Path::new("source.txt");
+    let file = ProjectFile::new(root, rel);
+    std::fs::write(file.abs_path(), "staged").unwrap();
+    let mut index = repo.index().unwrap();
+    index.add_path(rel).unwrap();
+    index.write().unwrap();
+
+    let analyzer = TreeSitterAnalyzer::new(Arc::new(FileSetProject::new(root, [])), TestAdapter);
+    assert!(analyzer.store_context.liveness.is_some());
+    let staged = analyzer.git_index_oid_for_file(&file).unwrap();
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    std::fs::remove_file(file.abs_path()).unwrap();
+    assert_eq!(
+        analyzer.resolve_live_source_for_file(&file).unwrap().oid,
+        staged
+    );
+    std::os::unix::fs::symlink(outside.path(), file.abs_path()).unwrap();
+    assert!(analyzer.resolve_live_source_for_file(&file).is_none());
+
+    std::fs::remove_file(file.abs_path()).unwrap();
+    crate::test_support::create_fifo(&file.abs_path());
+    assert!(analyzer.resolve_live_source_for_file(&file).is_none());
+}
+
 #[test]
 fn workspace_declaration_merge_is_order_independent_and_unique() {
     let alpha = unit("src/alpha.rs", "Alpha");

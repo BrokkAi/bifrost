@@ -1076,6 +1076,18 @@ impl<'a> SarifNotification<'a> {
                      result claims nothing about sinks outside them",
                     SarifNotificationLevel::Note,
                 ),
+                Some(scope) if scope.kind() == PolicyRunScopeKind::SelectedRoots => (
+                    "BIFROST_POLICY_SELECTED_ROOTS",
+                    "Bifrost policy evaluation restricted positive starting roots to the selected \
+                     seed files: an empty result claims nothing about unselected roots",
+                    SarifNotificationLevel::Note,
+                ),
+                Some(scope) if scope.is_resident_workspace_fallback() => (
+                    "BIFROST_POLICY_RESIDENT_WORKSPACE_FALLBACK",
+                    "Bifrost policy evaluation fell back from selected roots to whole-workspace \
+                     evaluation",
+                    SarifNotificationLevel::Note,
+                ),
                 _ => return None,
             },
             PolicyRunCompletion::ProvenSubset { .. } => (

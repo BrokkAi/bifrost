@@ -1,0 +1,85 @@
+== conflict_named
+kernel | open_export_inventory crate::event::Event #0 target/0 local member=0 declaration_site=2 -> kernel::crate::event::left declaration type Event glob_reexport
+kernel | open_export_inventory crate::event::Event #0 target/1 local member=0 declaration_site=4 -> kernel::crate::event::right declaration type Event glob_reexport
+kernel | open_export_inventory crate::event::Event #1 target/0 local member=0 declaration_site=2 -> kernel::crate::event::left declaration value Event glob_reexport
+kernel | open_export_inventory crate::event::Event #1 target/1 local member=0 declaration_site=4 -> kernel::crate::event::right declaration value Event glob_reexport
+mid | open_export_inventory crate::Event #0 target/0 foreign -> kernel::crate::event::left declaration type Event declaration
+mid | open_export_inventory crate::Event #0 target/1 foreign -> kernel::crate::event::right declaration type Event declaration
+mid | open_export_inventory crate::Event #1 target/0 foreign -> kernel::crate::event::left declaration value Event declaration
+mid | open_export_inventory crate::Event #1 target/1 foreign -> kernel::crate::event::right declaration value Event declaration
+top | open_export_inventory crate::Event #0 target/0 foreign -> kernel::crate::event::left declaration type Event declaration
+top | open_export_inventory crate::Event #0 target/1 foreign -> kernel::crate::event::right declaration type Event declaration
+top | open_export_inventory crate::Event #1 target/0 foreign -> kernel::crate::event::left declaration value Event declaration
+top | open_export_inventory crate::Event #1 target/1 foreign -> kernel::crate::event::right declaration value Event declaration
+read-time multiplicity:
+
+== conflict_glob
+kernel | open_export_inventory crate::event::Event #0 target/0 local member=0 declaration_site=2 -> kernel::crate::event::left declaration type Event glob_reexport
+kernel | open_export_inventory crate::event::Event #0 target/1 local member=0 declaration_site=4 -> kernel::crate::event::right declaration type Event glob_reexport
+kernel | open_export_inventory crate::event::Event #1 target/0 local member=0 declaration_site=2 -> kernel::crate::event::left declaration value Event glob_reexport
+kernel | open_export_inventory crate::event::Event #1 target/1 local member=0 declaration_site=4 -> kernel::crate::event::right declaration value Event glob_reexport
+mid | open_export_inventory crate::Event #0 target/0 foreign -> kernel::crate::event::left declaration type Event declaration
+mid | open_export_inventory crate::Event #0 target/1 foreign -> kernel::crate::event::right declaration type Event declaration
+mid | open_export_inventory crate::Event #1 target/0 foreign -> kernel::crate::event::left declaration value Event declaration
+mid | open_export_inventory crate::Event #1 target/1 foreign -> kernel::crate::event::right declaration value Event declaration
+top | open_export_inventory crate::Event #0 target/0 foreign -> kernel::crate::event::left declaration type Event declaration
+top | open_export_inventory crate::Event #0 target/1 foreign -> kernel::crate::event::right declaration type Event declaration
+top | open_export_inventory crate::Event #1 target/0 foreign -> kernel::crate::event::left declaration value Event declaration
+top | open_export_inventory crate::Event #1 target/1 foreign -> kernel::crate::event::right declaration value Event declaration
+read-time multiplicity:
+
+== same_name
+kernel | open_export_inventory crate::event::Event #0 target/0 local member=0 declaration_site=1 -> kernel::crate::event declaration type Event declaration
+kernel | open_export_inventory crate::event::Event #1 target/0 local member=0 declaration_site=1 -> kernel::crate::event declaration value Event declaration
+mid | open_export_inventory crate::Event #0 target/0 foreign -> kernel::crate::event declaration type Event declaration
+mid | open_export_inventory crate::Event #1 target/0 foreign -> kernel::crate::event declaration value Event declaration
+top | open_export_inventory crate::Event #0 target/0 foreign -> kernel::crate::event declaration type Event declaration
+top | open_export_inventory crate::Event #1 target/0 foreign -> kernel::crate::event declaration value Event declaration
+read-time multiplicity:
+
+== locality
+
+read-time multiplicity:
+
+== forwarded_inventory
+kernel | open_export_inventory crate::event #0 inventory/0 local member=0 invocation=5 -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0 occurrences=1
+top | open_export_inventory crate::missing #0 inventory/0 foreign -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
+top | open_export_inventory crate::missing #1 inventory/0 foreign -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
+top | open_export_inventory crate::missing #2 inventory/0 foreign -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
+read-time multiplicity:
+top -> kernel::crate::event unknown: paths=3 sites=1
+top total=1 keys=1
+== identical_invocations
+kernel | open_export_inventory crate::event #0 inventory/0 local member=0 invocation=6 -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0 occurrences=2
+kernel | open_export_inventory crate::event #1 inventory/0 local member=0 invocation=14 -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0 occurrences=2
+top | open_export_inventory crate::missing #0 inventory/0 foreign -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
+top | open_export_inventory crate::missing #1 inventory/0 foreign -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
+top | open_export_inventory crate::missing #2 inventory/0 foreign -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
+read-time multiplicity:
+top -> kernel::crate::event unknown: paths=3 sites=2
+top total=2 keys=1
+== diamond
+kernel | open_export_inventory crate::event #0 inventory/0 local member=0 invocation=6 -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0 occurrences=2
+kernel | open_export_inventory crate::event #1 inventory/0 local member=0 invocation=14 -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0 occurrences=2
+top | open_export_inventory crate::via_left #0 inventory/0 foreign -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
+top | open_export_inventory crate::via_left #1 inventory/0 foreign -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
+top | open_export_inventory crate::via_left #2 inventory/0 foreign -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
+top | open_export_inventory crate::via_right #0 inventory/0 foreign -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
+top | open_export_inventory crate::via_right #1 inventory/0 foreign -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
+top | open_export_inventory crate::via_right #2 inventory/0 foreign -> kernel::crate::event macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
+read-time multiplicity:
+top -> kernel::crate::event unknown: paths=6 sites=2
+top total=2 keys=1
+== cycle
+kernel | open_export_inventory crate::a #0 inventory/0 local member=0 invocation=10 -> kernel::crate::a macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0 occurrences=1
+kernel | open_export_inventory crate::b #0 inventory/0 local member=0 invocation=25 -> kernel::crate::b macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0 occurrences=1
+top | open_export_inventory crate::from_a #0 inventory/0 foreign -> kernel::crate::a macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
+top | open_export_inventory crate::from_a #1 inventory/0 foreign -> kernel::crate::a macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
+top | open_export_inventory crate::from_a #2 inventory/0 foreign -> kernel::crate::a macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
+top | open_export_inventory crate::from_b #0 inventory/0 foreign -> kernel::crate::b macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
+top | open_export_inventory crate::from_b #1 inventory/0 foreign -> kernel::crate::b macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
+top | open_export_inventory crate::from_b #2 inventory/0 foreign -> kernel::crate::b macro_invocation macro unknown invocation macro=unknown reason=UnsupportedMacroGeneratedModule replay_covered=0 decided=0
+read-time multiplicity:
+top -> kernel::crate::a unknown: paths=3 sites=1
+top -> kernel::crate::b unknown: paths=3 sites=1
+top total=2 keys=2

@@ -54,8 +54,26 @@ impl PolicyUnitStore for RecordedStore {
     ) -> Result<(), PolicyUnitStoreError> {
         self.inner.prefetch(keys, budget, nodes)
     }
-    fn lookup(&self, key: &PolicyUnitKey) -> Option<&PolicyUnit> {
-        let unit = self.inner.lookup(key)?;
+    fn prefetch_with_peak_limit(
+        &mut self,
+        keys: &[PolicyUnitKey],
+        budget: &PolicyBudget,
+        nodes: Option<usize>,
+        max_peak: usize,
+    ) -> Result<(), PolicyUnitStoreError> {
+        self.inner
+            .prefetch_with_peak_limit(keys, budget, nodes, max_peak)
+    }
+    fn load(
+        &mut self,
+        key: &PolicyUnitKey,
+        budget: &PolicyBudget,
+        memory: &ExecutionMemoryBudget,
+        nodes: Option<usize>,
+    ) -> Result<Option<PolicyUnit>, PolicyUnitStoreError> {
+        let Some(unit) = self.inner.load(key, budget, memory, nodes)? else {
+            return Ok(None);
+        };
         if let UnitPartition::Operand { question } = key.partition {
             self.events.lock().unwrap().operand_questions.push(question);
         }
@@ -64,10 +82,10 @@ impl PolicyUnitStore for RecordedStore {
         {
             self.events.lock().unwrap().source_questions.push(input);
         }
-        if let Some(seed) = certificate_seed(unit) {
+        if let Some(seed) = certificate_seed(&unit) {
             self.events.lock().unwrap().continuation_reads.push(seed);
         }
-        Some(unit)
+        Ok(Some(unit))
     }
     fn publish(&mut self, unit: PolicyUnit) {
         let mut events = self.events.lock().unwrap();
@@ -92,10 +110,12 @@ impl PolicyUnitStore for RecordedStore {
     fn attest(
         &mut self,
         key: &PolicyUnitKey,
+        verified_read_digest: brokk_bifrost_analysis::analyzer::ReadSetDigest,
         verified_on: StableDigest,
         snapshots: &[StableDigest],
     ) {
-        self.inner.attest(key, verified_on, snapshots);
+        self.inner
+            .attest(key, verified_read_digest, verified_on, snapshots);
     }
 }
 
@@ -168,6 +188,8 @@ fn try_evaluate_with(
     let files = head.analyzer().analyzed_files();
     let limits = budget.query_limits();
     let execution = UnitQueryExecution {
+        memory_budget:
+            brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited(),
         analyzer: head.analyzer(),
         flow_state: (&flow).into(),
         workspace: Some(head),
@@ -864,7 +886,7 @@ fn call_reachability_empty_sources_preserve_except_minuend() {
 #[hardwon(
     "#11552: new reachability inventory work must not change existing call-sites-from charges"
 )]
-fn legacy_call_sites_from_retained_work_matches_master_08e4() {
+fn legacy_call_sites_from_retained_work_keeps_call_site_charges() {
     let fixture = InlineTestProject::with_language(Language::Rust)
         .with_git()
         .file("app.rs", "fn entry_0() { helper(); fn nested() { helper(); } }\nfn entry_1() { helper(); helper(); }\nfn helper() {}\n")
@@ -887,9 +909,16 @@ fn legacy_call_sites_from_retained_work_matches_master_08e4() {
         result.completion,
         brokk_bifrost_rql::CodeQueryCompletion::Complete
     );
-    // Captured independently from the retained seed product written by08e4dc8aa9,
-    // shared measure binary SHA25692caafa43f7507df3e42477423e5ed4f26f0eb707433fb954441e80016206fed.
-    let mut master_work: serde_json::Value = serde_json::from_str(
+    // First captured from the retained seed product written by 08e4dc8aa9 (shared
+    // measure binary SHA256 92caafa43f7507df3e42477423e5ed4f26f0eb707433fb954441e80016206fed).
+    // Re-blessed for #14148: the content-bound Rust point identity rows
+    // (program_point_sources) add four source mappings and four evidence entries,
+    // which also raises nested_entries and owned_text_bytes. The call-site and
+    // inventory charges this test guards are unchanged. Range-local per-procedure indexing skips
+    // nested/helper work, and lazy dispatch eviction avoids recreating prepared_source_dispatch.
+    // That reduces traversal steps (8 -> 5), source bytes, and request cache hits while preserving
+    // all call-site and inventory charges.
+    let mut expected_work: serde_json::Value = serde_json::from_str(
         r#"{
   "scanned_files": 1,
   "scanned_source_bytes": 105,
@@ -899,8 +928,8 @@ fn legacy_call_sites_from_retained_work_matches_master_08e4() {
   "semantic": {
     "materialization_attempts": 1,
     "unique_materialized_files": 1,
-    "request_cache_hits": 4,
-    "source_bytes": 525,
+    "request_cache_hits": 3,
+    "source_bytes": 315,
     "procedures": 7,
     "blocks": 23,
     "program_points": 41,
@@ -909,15 +938,15 @@ fn legacy_call_sites_from_retained_work_matches_master_08e4() {
     "call_sites": 12,
     "memory_locations": 0,
     "captures": 0,
-    "source_mappings": 58,
-    "evidence": 53,
+    "source_mappings": 62,
+    "evidence": 57,
     "gaps": 8,
     "events": 44,
     "control_edges": 37,
-    "nested_entries": 392,
+    "nested_entries": 409,
     "retained_bytes": 108407,
     "cumulative": {
-      "source_bytes": 525,
+      "source_bytes": 315,
       "procedures": 7,
       "blocks": 23,
       "program_points": 41,
@@ -926,13 +955,13 @@ fn legacy_call_sites_from_retained_work_matches_master_08e4() {
       "call_sites": 12,
       "memory_locations": 0,
       "captures": 0,
-      "source_mappings": 58,
-      "evidence": 53,
+      "source_mappings": 62,
+      "evidence": 57,
       "gaps": 8,
       "events": 44,
       "control_edges": 37,
-      "nested_entries": 392,
-      "owned_text_bytes": 1741
+      "nested_entries": 409,
+      "owned_text_bytes": 1823
     },
     "resident_peaks": {
       "source_bytes": 105,
@@ -944,16 +973,16 @@ fn legacy_call_sites_from_retained_work_matches_master_08e4() {
       "call_sites": 4,
       "memory_locations": 0,
       "captures": 0,
-      "source_mappings": 53,
-      "evidence": 53,
+      "source_mappings": 57,
+      "evidence": 57,
       "gaps": 8,
       "events": 44,
       "control_edges": 37,
-      "nested_entries": 386,
-      "owned_text_bytes": 1741
+      "nested_entries": 403,
+      "owned_text_bytes": 1823
     },
     "root_work_peaks": {
-      "source_bytes": 315,
+      "source_bytes": 210,
       "procedures": 3,
       "blocks": 0,
       "program_points": 0,
@@ -970,9 +999,9 @@ fn legacy_call_sites_from_retained_work_matches_master_08e4() {
       "nested_entries": 6,
       "owned_text_bytes": 0
     },
-    "resident_nested_entries_peak": 386,
+    "resident_nested_entries_peak": 403,
     "resident_retained_bytes_peak": 108407,
-    "traversal_steps": 8,
+    "traversal_steps": 5,
     "budget_exhausted": false
   }
 }"#,
@@ -983,10 +1012,13 @@ fn legacy_call_sites_from_retained_work_matches_master_08e4() {
     // master-warm/head-cold control compares the entire work object at the SAME
     // root; this portable golden pins every other retained work dimension.
     for key in ["retained_bytes", "resident_retained_bytes_peak"] {
-        master_work["semantic"].as_object_mut().unwrap().remove(key);
+        expected_work["semantic"]
+            .as_object_mut()
+            .unwrap()
+            .remove(key);
         actual["semantic"].as_object_mut().unwrap().remove(key);
     }
-    assert_eq!(actual, master_work);
+    assert_eq!(actual, expected_work);
 }
 
 #[test]

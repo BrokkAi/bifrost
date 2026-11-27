@@ -75,6 +75,22 @@ pub fn is_rust_listing_path(path: &Path) -> bool {
             .is_some_and(|name| name.eq_ignore_ascii_case("Cargo.toml"))
 }
 
+/// Whether a persisted Rust source-listing failure `(rel_path, reason)` is
+/// bounded to `rel_path` (a file or directory prefix) rather than a global or
+/// unknown listing failure. Global and unrecognized reasons fail closed.
+pub fn rust_listing_failure_is_path_bounded(rel_path: &str, reason: &str) -> bool {
+    !rel_path.is_empty()
+        && matches!(
+            reason,
+            "omission: SymlinkToDirectory"
+                | "omission: DanglingSymlink"
+                | "omission: UnreadableSymlink"
+                | "omission: Symlink"
+                | "omission: NotSupplied"
+                | "omission: WalkError"
+        )
+}
+
 /// The key under which a module candidate and a selected file match on a
 /// case-insensitive volume. A missing candidate whose key equals a selected
 /// file's is unproven, never resolved to that file: on a case-sensitive volume
@@ -372,7 +388,17 @@ pub struct RustCargoRouteIndex {
         HashMap<([u8; 32], String), Vec<RustCargoDependencyKind>>,
     target_roots_by_file: HashMap<ProjectFile, HashSet<ProjectFile>>,
     targets_by_root: HashMap<ProjectFile, HashSet<RustCargoTarget>>,
+    /// Selected active placements from one Cargo unit, paired with that unit's root.
+    selected_owner_placements: Option<(ProjectFile, HashSet<ProjectFile>)>,
     files_by_reachable_root: HashMap<ProjectFile, Vec<ProjectFile>>,
+    /// The forward relation `files_by_reachable_root` inverts: each target
+    /// root's directly visible dependency roots, sorted.
+    visible_roots_by_root: HashMap<ProjectFile, Vec<ProjectFile>>,
+    /// Units with a workspace dependency that has no route: a non-library
+    /// dependency target, or a library whose root is not published. Their
+    /// dependency closure is unknown, because the crate the edge names is
+    /// missing from `files_by_reachable_root`.
+    units_with_unrouted_workspace_dependencies: HashSet<[u8; 32]>,
     external_module_declarations: Vec<RustCargoModuleDeclaration>,
     test_only_files: HashSet<ProjectFile>,
     production_witnessed_files: HashSet<ProjectFile>,
@@ -392,17 +418,37 @@ pub struct RustCargoRouteIndex {
 pub struct RustFileRoutes {
     units: Vec<Arc<RustCargoRouteIndex>>,
     complete: bool,
+    detached_owners: Vec<(ProjectFile, bool)>,
+    detached_owners_complete: bool,
 }
 
 impl RustFileRoutes {
     pub fn new(units: Vec<Arc<RustCargoRouteIndex>>) -> Self {
-        Self {
-            units,
-            complete: true,
-        }
+        Self::with_completeness(units, true)
     }
     pub fn with_completeness(units: Vec<Arc<RustCargoRouteIndex>>, complete: bool) -> Self {
-        Self { units, complete }
+        Self {
+            units,
+            complete,
+            detached_owners: Vec::new(),
+            detached_owners_complete: true,
+        }
+    }
+
+    pub fn with_detached_owners(
+        mut self,
+        owners: Vec<(ProjectFile, bool)>,
+        complete: bool,
+    ) -> Self {
+        self.detached_owners = owners;
+        self.detached_owners_complete = complete;
+        self
+    }
+
+    /// Each detached root candidate and whether it has a selected active
+    /// placement, plus completeness of the detached unit inventory.
+    pub fn detached_owners(&self) -> (&[(ProjectFile, bool)], bool) {
+        (&self.detached_owners, self.detached_owners_complete)
     }
     pub fn from_index(index: Arc<RustCargoRouteIndex>) -> Self {
         Self::new(vec![index])
@@ -421,6 +467,70 @@ impl RustFileRoutes {
             .all(|answer| answer.as_ref() == Some(&first))
             .then_some(first)
     }
+    /// The target roots `file` can name items of: its own roots and every root
+    /// its targets have a Cargo route to, under the dependency classes each
+    /// target kind may use. `None` is unknown: a unit may be missing, `file`
+    /// has no target root, or a unit holding it has a workspace dependency
+    /// without a route. A closure must not be closed on an unknown step.
+    pub fn roots_visible_from(&self, file: &ProjectFile) -> Option<Vec<ProjectFile>> {
+        if !self.complete {
+            return None;
+        }
+        let mut roots = Vec::new();
+        for unit in &self.units {
+            if let Some(visible) = unit.roots_visible_from(file)? {
+                roots.extend(visible);
+            }
+        }
+        if roots.is_empty() {
+            return None;
+        }
+        roots.sort_unstable();
+        roots.dedup();
+        Some(roots)
+    }
+    /// Every workspace file placed under target root `root` in this route
+    /// index, sorted. `None` is unknown: routes are incomplete or `root` has
+    /// no recorded files.
+    pub fn files_in_target_root(&self, root: &ProjectFile) -> Option<Vec<ProjectFile>> {
+        if !self.complete {
+            return None;
+        }
+        let mut files = Vec::new();
+        for unit in &self.units {
+            for (file, roots) in &unit.target_roots_by_file {
+                if roots.contains(root) {
+                    files.push(file.clone());
+                }
+            }
+        }
+        if files.is_empty() {
+            return None;
+        }
+        files.sort_unstable();
+        files.dedup();
+        Some(files)
+    }
+    /// Return the target root file whose Cargo summary unit matches `unit_key`,
+    /// when uniquely identified in this file's route indexes.
+    pub fn root_for_unit_key(&self, unit_key: [u8; 32]) -> Option<ProjectFile> {
+        let mut matched: Option<ProjectFile> = None;
+        for unit in &self.units {
+            for (root, targets) in &unit.targets_by_root {
+                if targets
+                    .iter()
+                    .any(|target| target.summary_unit_key == Some(unit_key))
+                {
+                    if matched.as_ref().is_some_and(|existing| existing != root) {
+                        return None;
+                    }
+                    matched = Some(root.clone());
+                }
+            }
+        }
+        matched
+    }
+
     pub fn target_roots(&self, file: &ProjectFile) -> Vec<ProjectFile> {
         let mut roots = self
             .units
@@ -431,12 +541,51 @@ impl RustFileRoutes {
         roots.dedup();
         roots
     }
+    /// Roots with selected active placements, plus the completeness of that
+    /// evidence. A named Cargo root witnesses its own placement.
+    pub fn owner_roots(&self, file: &ProjectFile) -> (Vec<ProjectFile>, bool) {
+        let mut roots = Vec::new();
+        let mut complete = self.complete;
+        for unit in &self.units {
+            if let Some((root, placements)) = &unit.selected_owner_placements {
+                if root == file || placements.contains(file) {
+                    roots.push(root.clone());
+                } else {
+                    complete = false;
+                }
+            } else {
+                complete &= !unit.target_roots_by_file.contains_key(file);
+            }
+        }
+        (roots, complete)
+    }
+
     pub fn uses_rust_2015_edition(&self, file: &ProjectFile) -> bool {
         let mut found = false;
         for unit in &self.units {
             if !unit.target_roots_for_file(file).is_empty() {
                 found = true;
                 if !unit.file_uses_rust_2015_edition(file) {
+                    return false;
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether `file`'s own route answer is complete, `file` belongs to at
+    /// least one Cargo target, and every target holding `file` uses Rust 2018
+    /// or later (`2018`, `2021`, `2024`). Detached, incomplete, mixed-edition,
+    /// or 2015 files return `false`.
+    pub fn file_is_provably_2018_plus_edition(&self, file: &ProjectFile) -> bool {
+        if !self.complete {
+            return false;
+        }
+        let mut found = false;
+        for unit in &self.units {
+            if !unit.target_roots_for_file(file).is_empty() {
+                found = true;
+                if !unit.file_uses_rust_2018_plus_edition(file) {
                     return false;
                 }
             }
@@ -795,6 +944,14 @@ pub struct RustCargoDeclaredModule {
     pub module_suffix: String,
     /// Whether this item carries a bare `#[cfg(test)]`.
     pub test_gated: bool,
+    /// Byte offset of this `mod` declaration, including an item-macro argument
+    /// when the route was recovered from a passthrough expansion.
+    pub declaration_start_byte: usize,
+    /// Byte offset at which a `#[macro_use]` module becomes visible to its
+    /// parent scope. `usize::MAX` means the module does not import macros.
+    pub visibility_start_byte: usize,
+    /// Whether this `mod` item imports its child's module-scope macros.
+    pub imports_macros: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -918,6 +1075,14 @@ impl RustCargoRouteIndex {
         let string = |value: &String| allocation_size(value.capacity());
         let path = |value: &PathBuf| allocation_size(value.capacity());
         let mut bytes = size_of::<Self>();
+        if let Some((root, files)) = &self.selected_owner_placements {
+            bytes += root.allocated_heap_bytes()
+                + allocated_table_slot_bytes::<ProjectFile>(files.capacity())
+                + files
+                    .iter()
+                    .map(ProjectFile::allocated_heap_bytes)
+                    .sum::<usize>();
+        }
         bytes += allocated_table_slot_bytes::<((PathBuf, String), Vec<RustCargoRoute>)>(
             self.routes_by_manifest_and_name.capacity(),
         );
@@ -970,6 +1135,18 @@ impl RustCargoRouteIndex {
                 bytes += file.allocated_heap_bytes();
             }
         }
+        bytes += allocated_table_slot_bytes::<(ProjectFile, Vec<ProjectFile>)>(
+            self.visible_roots_by_root.capacity(),
+        );
+        for (root, visible) in &self.visible_roots_by_root {
+            bytes += root.allocated_heap_bytes() + allocated_vec_slot_bytes(visible);
+            for root in visible {
+                bytes += root.allocated_heap_bytes();
+            }
+        }
+        bytes += allocated_table_slot_bytes::<[u8; 32]>(
+            self.units_with_unrouted_workspace_dependencies.capacity(),
+        );
         bytes += allocated_vec_slot_bytes(&self.external_module_declarations);
         for decl in &self.external_module_declarations {
             bytes += decl.declaring_file.allocated_heap_bytes()
@@ -1024,6 +1201,7 @@ impl RustCargoRouteIndex {
             declared_dependencies_by_manifest_and_name: HashMap::default(),
             declared_dependencies_by_unit_and_name: HashMap::default(),
             targets_by_root: HashMap::default(),
+            units_with_unrouted_workspace_dependencies: HashSet::default(),
             target_roots: Vec::new(),
             analyzed,
         };
@@ -1110,16 +1288,18 @@ impl RustCargoRouteIndex {
                 .entry((row.unit_key, normalized_name.clone()))
                 .or_default()
                 .push(dependency_kind);
-            if row.dependency_boundary.as_deref() != Some("workspace")
-                || row.dependency_target_kind.as_deref() != Some("lib")
-            {
+            if row.dependency_boundary.as_deref() != Some("workspace") {
                 continue;
             }
-            let (Some(root_file), Some(package), Some(dependency_manifest)) = (
+            let (Some("lib"), Some(root_file), Some(package), Some(dependency_manifest)) = (
+                row.dependency_target_kind.as_deref(),
                 row.dependency_root_file.as_ref(),
                 row.dependency_root_package.as_ref(),
                 row.dependency_manifest_directory.as_ref(),
             ) else {
+                topology
+                    .units_with_unrouted_workspace_dependencies
+                    .insert(row.unit_key);
                 continue;
             };
             let route = RustCargoRoute {
@@ -1457,6 +1637,28 @@ impl RustCargoRouteIndex {
         Some(index)
     }
 
+    /// Attach ownership evidence read for this index's unit. Merged route
+    /// indexes are used for physical reachability and never attach it.
+    pub fn set_selected_owner_placements(
+        &mut self,
+        root: ProjectFile,
+        files: HashSet<ProjectFile>,
+    ) {
+        self.selected_owner_placements = Some((root, files));
+    }
+
+    pub fn owner_placement(&self, file: &ProjectFile) -> Option<(&ProjectFile, bool)> {
+        self.selected_owner_placements
+            .as_ref()
+            .map(|(root, files)| (root, files.contains(file)))
+    }
+
+    pub fn selected_owner_placements(&self) -> Option<(&ProjectFile, &HashSet<ProjectFile>)> {
+        self.selected_owner_placements
+            .as_ref()
+            .map(|(root, files)| (root, files))
+    }
+
     pub fn candidates_in_same_target_root(
         &self,
         source_file: &ProjectFile,
@@ -1531,6 +1733,32 @@ impl RustCargoRouteIndex {
             return false;
         };
         first.edition == "2015" && targets.all(|target| target.edition == "2015")
+    }
+
+    /// Whether `file` belongs to at least one Cargo target in this index and
+    /// every target holding `file` uses Rust 2018 or later (`2018`, `2021`,
+    /// `2024`). Missing target metadata, empty or unrecognized editions, mixed
+    /// editions with 2015, or detached files all return `false`.
+    pub fn file_uses_rust_2018_plus_edition(&self, file: &ProjectFile) -> bool {
+        let Some(roots) = self.target_roots_by_file.get(file) else {
+            return false;
+        };
+        if roots.is_empty() {
+            return false;
+        }
+        for root in roots {
+            let Some(targets) = self.targets_by_root.get(root) else {
+                return false;
+            };
+            if targets.is_empty()
+                || !targets
+                    .iter()
+                    .all(|target| matches!(target.edition.as_str(), "2018" | "2021" | "2024"))
+            {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn has_available_declared_dependency(&self, file: &ProjectFile, route_name: &str) -> bool {
@@ -1661,6 +1889,9 @@ impl RustCargoRouteIndex {
             let fallback = [RustCargoDeclaredModule {
                 module_suffix: String::new(),
                 test_gated: declaration.test_gated,
+                declaration_start_byte: declaration.declaration_start_byte,
+                visibility_start_byte: declaration.visibility_start_byte,
+                imports_macros: declaration.imports_macros,
             }];
             let items = if declaration.declared_modules.is_empty() {
                 &fallback[..]
@@ -1834,9 +2065,13 @@ impl RustCargoRouteIndex {
     pub fn files_that_can_reference_target_of(
         &self,
         target_file: &ProjectFile,
-    ) -> Vec<ProjectFile> {
-        let Some(target_roots) = self.target_roots_by_file.get(target_file) else {
-            return Vec::new();
+    ) -> RustRoutedAnswer<Vec<ProjectFile>> {
+        let Some(target_roots) = self
+            .target_roots_by_file
+            .get(target_file)
+            .filter(|roots| !roots.is_empty())
+        else {
+            return RustRoutedAnswer::incomplete(Vec::new());
         };
         let mut files = target_roots
             .iter()
@@ -1851,7 +2086,7 @@ impl RustCargoRouteIndex {
             .into_iter()
             .collect::<Vec<_>>();
         files.sort();
-        files
+        RustRoutedAnswer::complete(files)
     }
 
     pub fn file_can_reference_target_of(
@@ -1879,10 +2114,14 @@ impl RustCargoRouteIndex {
     /// root and then applied to that root's files (issue #1817). It used to be
     /// answered inside the per-file loop, by scanning every route entry in the
     /// workspace for each (file, root, target) triple.
+    #[allow(clippy::type_complexity)]
     fn build_files_by_reachable_root_while(
         &self,
         keep_going: &impl Fn() -> bool,
-    ) -> Option<HashMap<ProjectFile, Vec<ProjectFile>>> {
+    ) -> Option<(
+        HashMap<ProjectFile, Vec<ProjectFile>>,
+        HashMap<ProjectFile, Vec<ProjectFile>>,
+    )> {
         let mut routes_by_manifest: HashMap<&Path, Vec<&RustCargoRoute>> = HashMap::default();
         for ((manifest, _), routes) in &self.routes_by_manifest_and_name {
             keep_going().then_some(())?;
@@ -1936,7 +2175,11 @@ impl RustCargoRouteIndex {
             files.sort();
             sorted.insert(root.clone(), files);
         }
-        Some(sorted)
+        let visible_roots_by_root = visible_roots_by_root
+            .into_iter()
+            .map(|(root, visible)| (root.clone(), visible.into_iter().cloned().collect()))
+            .collect();
+        Some((sorted, visible_roots_by_root))
     }
 
     /// [`Self::target_relation`] as the tri-state boolean the usage paths ask
@@ -2084,6 +2327,42 @@ impl RustCargoRouteIndex {
     /// Whether `file` shares a target root with `root`, or one of its roots'
     /// targets has a Cargo route to `root`. Answered from
     /// `files_by_reachable_root`, which is built once per index (issue #1817).
+    /// [`RustFileRoutes::roots_visible_from`] for one unit: `Some(None)` when
+    /// this unit does not hold `file`, `None` when the unit holds it but one of
+    /// its targets has a workspace dependency without a route.
+    fn roots_visible_from(&self, file: &ProjectFile) -> Option<Option<Vec<ProjectFile>>> {
+        let Some(own_roots) = self.target_roots_by_file.get(file) else {
+            return Some(None);
+        };
+        let unrouted = own_roots.iter().any(|root| {
+            self.targets_by_root
+                .get(root)
+                .into_iter()
+                .flatten()
+                .any(|target| {
+                    target.summary_unit_key.is_some_and(|unit| {
+                        self.units_with_unrouted_workspace_dependencies
+                            .contains(&unit)
+                    })
+                })
+        });
+        if unrouted {
+            return None;
+        }
+        let mut roots = Vec::new();
+        for root in own_roots {
+            roots.push(root.clone());
+            roots.extend(
+                self.visible_roots_by_root
+                    .get(root)
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
+        }
+        Some(Some(roots))
+    }
+
     fn file_reaches_root(&self, file: &ProjectFile, root: &ProjectFile) -> bool {
         self.files_by_reachable_root
             .get(root)
@@ -2253,6 +2532,7 @@ struct CargoManifestTopology {
     declared_dependencies_by_unit_and_name:
         HashMap<([u8; 32], String), Vec<RustCargoDependencyKind>>,
     targets_by_root: HashMap<ProjectFile, HashSet<RustCargoTarget>>,
+    units_with_unrouted_workspace_dependencies: HashSet<[u8; 32]>,
     /// Every target root in the workspace, sorted. One membership walk is
     /// seeded from all of them at once: a walk frontier carries the target it
     /// came from, so per-crate walks and one shared walk reach the same
@@ -2287,7 +2567,11 @@ impl CargoManifestTopology {
             declared_dependencies_by_unit_and_name: self.declared_dependencies_by_unit_and_name,
             target_roots_by_file,
             targets_by_root: self.targets_by_root,
+            selected_owner_placements: None,
             files_by_reachable_root: HashMap::default(),
+            visible_roots_by_root: HashMap::default(),
+            units_with_unrouted_workspace_dependencies: self
+                .units_with_unrouted_workspace_dependencies,
             // Both are filled by `finish_build_from_topology_while` once the module edges exist;
             // the topology only knows the manifests.
             external_module_declarations: Vec::new(),
@@ -2297,7 +2581,8 @@ impl CargoManifestTopology {
             proven_inactive_files: HashSet::default(),
             uncertain_files: HashSet::default(),
         };
-        index.files_by_reachable_root = index.build_files_by_reachable_root_while(keep_going)?;
+        (index.files_by_reachable_root, index.visible_roots_by_root) =
+            index.build_files_by_reachable_root_while(keep_going)?;
         Some(index)
     }
 }
@@ -2614,22 +2899,26 @@ fn push_module_child(
         paths.deny_candidate(&candidate);
         return;
     }
+    let visibility_start_byte = if route.imports_macros {
+        route.declaration_end
+    } else {
+        usize::MAX
+    };
     children.push(RustExternalModuleChild {
         file: candidate,
         declaring_module: scope.declaring_module.clone(),
         declared_modules: vec![RustCargoDeclaredModule {
             module_suffix: child_module_suffix(&scope.module_chain, &route.module_name),
             test_gated,
+            declaration_start_byte: route.declaration_start,
+            visibility_start_byte,
+            imports_macros: route.imports_macros,
         }],
         visibility: route.visibility.clone(),
         imports_macros: route.imports_macros,
         test_gated,
         declaration_start_byte: route.declaration_start,
-        visibility_start_byte: if route.imports_macros {
-            route.declaration_end
-        } else {
-            usize::MAX
-        },
+        visibility_start_byte,
     });
 }
 
@@ -3742,5 +4031,116 @@ mod tests {
             !module_is_test_gated("#[test]\nmod tests;\n"),
             "a bare `#[test]` is a test-case attribute, not a compilation gate"
         );
+    }
+
+    #[test]
+    fn file_is_provably_2018_plus_edition_rejects_2015_mixed_detached_unknown_and_incomplete() {
+        let root = std::env::temp_dir().join("edition-check");
+        let file = ProjectFile::new(root.clone(), "src/shared.rs");
+        let detached = ProjectFile::new(root.clone(), "src/detached.rs");
+        let root_a = ProjectFile::new(root.clone(), "src/lib.rs");
+        let root_b = ProjectFile::new(root.clone(), "src/main.rs");
+
+        let make_unit = |target_root: &ProjectFile, edition: &str| -> Arc<RustCargoRouteIndex> {
+            let mut index = RustCargoRouteIndex::default();
+            index
+                .target_roots_by_file
+                .entry(file.clone())
+                .or_default()
+                .insert(target_root.clone());
+            index
+                .targets_by_root
+                .entry(target_root.clone())
+                .or_default()
+                .insert(RustCargoTarget {
+                    manifest: root.join("Cargo.toml"),
+                    kind: RustCargoTargetKind::Library,
+                    edition: edition.to_string(),
+                    development_capable: false,
+                    summary_unit_key: None,
+                });
+            Arc::new(index)
+        };
+
+        for edition in ["2018", "2021", "2024"] {
+            let complete = RustFileRoutes::new(vec![make_unit(&root_a, edition)]);
+            assert!(
+                complete.file_is_provably_2018_plus_edition(&file),
+                "complete {edition} target must pass"
+            );
+            assert!(
+                !complete.file_is_provably_2018_plus_edition(&detached),
+                "detached file must fail closed"
+            );
+            let incomplete =
+                RustFileRoutes::with_completeness(vec![make_unit(&root_a, edition)], false);
+            assert!(
+                !incomplete.file_is_provably_2018_plus_edition(&file),
+                "incomplete route answer must fail closed"
+            );
+        }
+
+        for rejected in ["2015", "", "unknown"] {
+            let routes = RustFileRoutes::new(vec![make_unit(&root_a, rejected)]);
+            assert!(
+                !routes.file_is_provably_2018_plus_edition(&file),
+                "edition `{rejected}` must fail closed"
+            );
+        }
+
+        // Mixed-edition targets across units holding the same file must fail closed.
+        let mixed =
+            RustFileRoutes::new(vec![make_unit(&root_a, "2021"), make_unit(&root_b, "2015")]);
+        assert!(
+            !mixed.file_is_provably_2018_plus_edition(&file),
+            "mixed 2021 + 2015 targets must fail closed"
+        );
+
+        // Two 2018+ targets holding the same file pass.
+        let both_modern =
+            RustFileRoutes::new(vec![make_unit(&root_a, "2018"), make_unit(&root_b, "2024")]);
+        assert!(
+            both_modern.file_is_provably_2018_plus_edition(&file),
+            "2018 + 2024 targets holding the same file must pass"
+        );
+    }
+
+    #[test]
+    fn rust_listing_failure_is_path_bounded_classifies_bounded_and_global_reasons() {
+        for reason in [
+            "omission: SymlinkToDirectory",
+            "omission: DanglingSymlink",
+            "omission: UnreadableSymlink",
+            "omission: Symlink",
+            "omission: NotSupplied",
+            "omission: WalkError",
+        ] {
+            assert!(
+                rust_listing_failure_is_path_bounded("crates/foo/bar", reason),
+                "expected path-bounded for {reason}"
+            );
+            assert!(
+                !rust_listing_failure_is_path_bounded("", reason),
+                "empty path must fail closed for {reason}"
+            );
+        }
+
+        for reason in [
+            "omission: Unknown",
+            "omission: NonUtf8GitPath",
+            "omission: BoundedTree",
+            "listing unavailable",
+            "omission: SomethingNew",
+            "",
+        ] {
+            assert!(
+                !rust_listing_failure_is_path_bounded("crates/foo/bar", reason),
+                "global/unknown reason must fail closed: {reason}"
+            );
+            assert!(
+                !rust_listing_failure_is_path_bounded("", reason),
+                "empty path + global/unknown reason must fail closed: {reason}"
+            );
+        }
     }
 }

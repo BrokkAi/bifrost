@@ -82,7 +82,7 @@ fn workspace_selection_tool_sql_is_deterministic_across_unrelated_commit() {
 }
 
 /// Reproducible operator comparison: both legs use the same binary and a fresh
-/// private store, differing only in these eighteen invalidation triggers.
+/// private store, differing only in these twenty invalidation triggers.
 #[test]
 #[ignore = "operator measurement: needs BIFROST_13416_CORPUS and an empty working directory"]
 #[expect(
@@ -110,7 +110,7 @@ fn measure_workspace_selection_trigger_write_cost() {
         let conn = context.store.conn.lock().unwrap();
         let triggers: Vec<String> = conn.prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB 'workspace_selection_epochs_*'").unwrap()
             .query_map([], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
-        assert_eq!(triggers.len(), 18);
+        assert_eq!(triggers.len(), 20);
         if without {
             for trigger in triggers {
                 conn.execute_batch(&format!("DROP TRIGGER {trigger};"))

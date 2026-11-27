@@ -679,3 +679,78 @@ fn budget_telemetry_survives_diagnostic_family_folding() {
         serde_json::json!(["time/batch_deadline_ms"])
     );
 }
+
+#[test]
+fn mandatory_selected_roots_roster_refuses_batch_reservation_and_registration_without_truncation() {
+    use brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath;
+
+    let loaded = load_match_policy(POLICY);
+    let paths: Vec<WorkspaceRelativePath> = (0..64)
+        .map(|i| WorkspaceRelativePath::new(format!("src/module_{i:03}/file_{i:03}.rs")).unwrap())
+        .collect();
+    let scope = crate::PolicyRunScope::selected_roots(paths);
+    let scope_extra = crate::retained::retained_extra(&scope);
+
+    // Batch pre-execution reservation refuses when per-policy budget cannot hold
+    // the mandatory roster.
+    let tight_per_policy = crate::PolicyBudget::builder()
+        .with_max_retained_report_bytes(std::mem::size_of::<PolicyRun>() + scope_extra - 1)
+        .unwrap()
+        .build()
+        .unwrap();
+    let tight_batch = PolicyBatchBudget::builder()
+        .with_per_policy(tight_per_policy)
+        .unwrap()
+        .with_max_retained_report_bytes(1024 * 1024)
+        .unwrap()
+        .build()
+        .unwrap();
+    assert!(matches!(
+        PolicyReportBuilder::new(tight_batch, 1)
+            .unwrap()
+            .reserve_mandatory_policy_scope(&loaded, &scope),
+        Err(PolicyReportBuilderError::RunBudgetViolation(
+            crate::PolicyRunError::RetainedReportBytesExceeded { .. }
+        ))
+    ));
+
+    // When the roster fits, register_policy preserves the exact seed_files roster
+    // with zero truncation and serializes schema_version == SCHEMA_VERSION.
+    let default_batch = PolicyBatchBudget::default();
+    let run = PolicyRun::try_new(
+        loaded.definition().metadata.id.clone(),
+        loaded.semantic_hash(),
+        loaded.definition().analysis.analysis_type(),
+        PolicyRunCompletion::Complete,
+        Vec::new(),
+        Vec::new(),
+        false,
+        crate::PolicyWorkReport::default(),
+        default_batch.per_policy(),
+    )
+    .unwrap()
+    .with_scope(Some(scope));
+    let mut builder = PolicyReportBuilder::new_with_suppression_audit(
+        default_batch,
+        1,
+        default_test_evaluation_context(),
+        Vec::new(),
+        Vec::new(),
+    )
+    .unwrap();
+    builder
+        .register_policy(PolicyRuleDescriptor::from_loaded(&loaded), run)
+        .unwrap();
+    let doc = builder.finish().unwrap();
+    assert_eq!(doc.schema_version(), PolicyReportDocument::SCHEMA_VERSION);
+    let json = serde_json::to_value(&doc).unwrap();
+    assert_eq!(json["schema_version"], PolicyReportDocument::SCHEMA_VERSION);
+    assert_eq!(json["runs"][0]["scope"]["kind"], "selected-roots");
+    assert_eq!(
+        json["runs"][0]["scope"]["seed_files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        64
+    );
+}

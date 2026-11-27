@@ -19,7 +19,7 @@ use rusqlite::{OptionalExtension, params};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RustAbsoluteRoot {
     Indexed {
-        topology: i64,
+        crate_summary: i64,
         consumed: usize,
     },
     /// Edition 2015: the crate root answers, and an active crate-root `use`
@@ -27,9 +27,13 @@ pub enum RustAbsoluteRoot {
     /// relative path written in the crate root; no other import binds the name
     /// of a leading `::` path.
     CrateRootImport {
-        topology: i64,
+        crate_summary: i64,
     },
+    /// At least one selected root is a non-standard external dependency.
     External(Vec<String>),
+    /// Every selected root took the owner's standard-boundary terminal case.
+    /// The path projection remains the same as External for legacy consumers.
+    Standard(Vec<String>),
     Unavailable {
         reason: &'static str,
         deterministic: bool,
@@ -82,7 +86,7 @@ impl ReadySelectedResolution<'_, '_> {
         let conn = self.inventory.connection();
         let topologies = conn
             .prepare_cached(
-                "SELECT DISTINCT unit.topology_id
+                "SELECT DISTINCT unit.summary_id
  FROM selected_rust_unit_summaries AS unit
  JOIN main.resolution_unit_summary_members AS member ON member.summary_id=unit.summary_id
  WHERE member.rel_path=?1",
@@ -93,9 +97,21 @@ impl ReadySelectedResolution<'_, '_> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let rows = RustCrateRows { ready: self };
         let mut answer = None;
-        for topology in topologies {
-            let next = rows.absolute_root(topology, name, demand_namespace)?;
+        for crate_summary in topologies {
+            let next = rows.absolute_root(crate_summary, name, demand_namespace)?;
             if answer.as_ref().is_some_and(|prior| prior != &next) {
+                // Preserve the old external path projection when selected
+                // contexts agree on that path but disagree on its boundary.
+                // Such a root cannot certify standard-library ownership.
+                if let (
+                    Some(RustAbsoluteRoot::External(prior) | RustAbsoluteRoot::Standard(prior)),
+                    RustAbsoluteRoot::External(path) | RustAbsoluteRoot::Standard(path),
+                ) = (&answer, &next)
+                    && prior == path
+                {
+                    answer = Some(RustAbsoluteRoot::External(path.clone()));
+                    continue;
+                }
                 return Ok(RustAbsoluteRoot::Unavailable {
                     reason: "ambiguous absolute root",
                     deterministic: true,
@@ -223,10 +239,10 @@ impl ReadySelectedResolution<'_, '_> {
 /// outside the file's own lowering, whose body only a request-scoped capsule
 /// lowers. No persisted reference is written in such a scope, so it is no
 /// requester's module.
-pub(super) const MODULES_FOR_BLOB: &str = "WITH request_roots(topology_id) AS (
+pub(super) const MODULES_FOR_BLOB: &str = "WITH request_roots(summary_id) AS (
  SELECT CAST(value AS INTEGER) FROM json_each(?3)
 )
-SELECT unit.topology_id, CASE placement.container_path WHEN '' THEN 'crate' ELSE placement.container_path END,
+SELECT unit.summary_id, CASE placement.container_path WHEN '' THEN 'crate' ELSE placement.container_path END,
  blobs.id, member.rel_path, scopes.resolution_scope, contexts.edition,
  contexts.target_kind='detached' AND EXISTS(
   SELECT 1 FROM selected_rust_unit_summaries AS cargo
@@ -234,7 +250,7 @@ SELECT unit.topology_id, CASE placement.container_path WHEN '' THEN 'crate' ELSE
    ON cargo_context.summary_id=cargo.summary_id
   WHERE cargo.workspace_id=unit.workspace_id AND cargo.generation=unit.generation
    AND cargo_context.target_kind<>'detached'),
- json_array_length(?3)=0 OR unit.topology_id IN (SELECT topology_id FROM request_roots)
+ json_array_length(?3)=0 OR unit.summary_id IN (SELECT summary_id FROM request_roots)
  FROM main.resolution_unit_summary_members AS member
   INDEXED BY resolution_unit_summary_members_path
  CROSS JOIN selected_rust_unit_summaries AS unit ON unit.summary_id=member.summary_id
@@ -265,6 +281,41 @@ pub struct RustCrateRows<'a, 'store, 'input> {
     pub(super) ready: &'a ReadySelectedResolution<'store, 'input>,
 }
 
+/// The crate-root `use` items that bind `?2` in the Rust 2015 absolute-root decision: the
+/// import's cfg condition, whether it binds in the type or module namespace, and whether it
+/// binds at all (?1 = the unit's summary id).
+pub(super) const ABSOLUTE_ROOT_IMPORTS: &str = "SELECT cr_cfg(import.cfg_condition, json(contexts.cfg_atoms)),
+ EXISTS(SELECT 1 FROM main.rust_resolution_unit_summary_import_route_provenance AS route
+  CROSS JOIN main.rust_resolution_unit_summary_effective_bindings AS binding
+   ON binding.summary_id=route.summary_id AND binding.route_provenance_ordinal=route.route_provenance_ordinal
+   AND binding.module_path='crate'
+  WHERE route.summary_id=unit.summary_id AND route.member_ordinal=member.member_ordinal
+  AND route.import_id=import.source_import_id AND route.import_ordinal=import.ordinal
+  AND route.namespace IN ('type','module'))
+ OR EXISTS(SELECT 1 FROM main.rust_resolution_unit_summary_import_routes AS route
+  INDEXED BY rust_resolution_unit_summary_import_routes_site
+  WHERE route.summary_id=unit.summary_id AND route.member_ordinal=member.member_ordinal
+  AND route.import_id=import.source_import_id AND route.route_ordinal=import.ordinal
+  AND route.module_path='crate' AND route.namespace='type' AND route.target_name='self'),
+ EXISTS(SELECT 1 FROM main.rust_resolution_unit_summary_import_route_provenance AS route
+  CROSS JOIN main.rust_resolution_unit_summary_effective_bindings AS binding
+   ON binding.summary_id=route.summary_id AND binding.route_provenance_ordinal=route.route_provenance_ordinal
+   AND binding.module_path='crate'
+  WHERE route.summary_id=unit.summary_id AND route.member_ordinal=member.member_ordinal
+  AND route.import_id=import.source_import_id AND route.import_ordinal=import.ordinal)
+ OR EXISTS(SELECT 1 FROM main.rust_resolution_unit_summary_import_routes AS route
+  INDEXED BY rust_resolution_unit_summary_import_routes_site
+  WHERE route.summary_id=unit.summary_id AND route.member_ordinal=member.member_ordinal
+  AND route.import_id=import.source_import_id AND route.route_ordinal=import.ordinal
+  AND route.module_path='crate' AND route.namespace='type' AND route.target_name='self')
+ FROM selected_rust_unit_summaries AS unit
+ JOIN main.rust_resolution_unit_summary_contexts AS contexts USING(summary_id)
+ JOIN temp.rust_unit_summary_placements AS placement ON placement.summary_id=unit.summary_id AND placement.module_path='crate'
+ JOIN main.resolution_unit_summary_members AS member ON member.summary_id=placement.summary_id AND member.member_ordinal=placement.member_ordinal
+ JOIN source_rust_import_targets AS import ON import.blob_id=member.blob_id
+ WHERE unit.summary_id=?1 AND import.is_extern_crate=0 AND import.bound_name=?2
+ AND import.local_start IS NULL AND COALESCE(import.owner_module,'')=''";
+
 impl<'a, 'store, 'input> RustCrateRows<'a, 'store, 'input> {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
@@ -273,7 +324,7 @@ impl<'a, 'store, 'input> RustCrateRows<'a, 'store, 'input> {
     }
 }
 
-/// An export's site is owned by its selected blob and mount. Crate topology
+/// An export's site is owned by its selected blob and mount. Crate summary
 /// supplies placement only; no site number is carried over from an old blob.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[doc(hidden)]
@@ -282,7 +333,7 @@ pub struct RustCrateExport {
     pub blob: i64,
     #[doc(hidden)]
     pub declaration: RustCrateDeclaration,
-    pub(super) topology: i64,
+    pub(super) crate_summary: i64,
     pub(super) module_path: String,
     #[doc(hidden)]
     pub mount: SelectedResolutionMountOrdinal,
@@ -312,15 +363,15 @@ pub enum RustCrateDeclaration {
     MacroItem(i64),
 }
 
-/// Target topology, module path, namespace, name, requester topology and
+/// Target summary, module path, namespace, name, requester summary and
 /// requester path.
 type ExportKey = (i64, String, String, String, i64, String);
 
 /// One crate stage's answers from three crate-row statements, each keyed by
 /// its bound parameters.
 ///
-/// - `exports`: `rust_crate_point_export.sql`, keyed by target topology, module
-///   path, namespace, name, requester topology and requester path. The rooted
+/// - `exports`: `rust_crate_point_export.sql`, keyed by target summary, module
+///   path, namespace, name, requester summary and requester path. The rooted
 ///   generated-file graph ran it 1,582 times for 168 keys: every
 ///   `flatbuffers::...` path in tract's generated module asks for `flatbuffers`
 ///   from the same module.
@@ -426,10 +477,10 @@ impl Drop for CrateStageMemos<'_> {
 macro_rules! rust_selected_members_cte {
     ($predicate:literal, $derivation_identity:literal) => {
         concat!(
-             "selected_members(workspace_id, generation, unit_key, summary_id, topology_id, \
+             "selected_members(workspace_id, generation, unit_key, summary_id, \
              member_ordinal, blob_id, rel_path) AS ( \
              SELECT versions.workspace_id, versions.generation, versions.unit_key, \
-                    versions.summary_id, rust_versions.topology_id, members.member_ordinal, \
+                    versions.summary_id, members.member_ordinal, \
                     members.blob_id, members.rel_path \
              FROM main.resolution_unit_summary_members AS members \
                INDEXED BY resolution_unit_summary_members_path \
@@ -480,11 +531,11 @@ macro_rules! rust_trait_name_routes {
             "WITH RECURSIVE ",
             rust_selected_members_cte!($predicate, $derivation_identity),
             ", trait_names(canonical_blob_id, canonical_site, canonical_rel_path, \
-             name_unit_key, name_summary_id, name_topology_id, name_module_path, name, \
+             name_unit_key, name_summary_id, name_module_path, name, \
              name_visibility, name_identity_id) AS (",
             $seed,
             " UNION SELECT names.canonical_blob_id, names.canonical_site, names.canonical_rel_path, \
-             parent.unit_key, parent.summary_id, parent.topology_id, exports.module_path, \
+             parent.unit_key, parent.summary_id, exports.module_path, \
              exports.name, exports.visibility, exports.identity_id \
              FROM trait_names AS names \
              CROSS JOIN main.rust_resolution_unit_summary_exports AS exports \
@@ -510,7 +561,7 @@ pub const TRAIT_IMPLS_VISIBLE_AT: &str = concat!(
     rust_trait_name_routes!(
         "WHERE blobs.id=?1 AND members.rel_path=?5",
         "SELECT trait_member.blob_id, trait_export.declaration_site, trait_member.rel_path, \
-         trait_unit.unit_key, trait_unit.summary_id, trait_unit.topology_id, \
+         trait_unit.unit_key, trait_unit.summary_id, \
          trait_export.module_path, trait_export.name, trait_export.visibility, \
          trait_export.identity_id \
          FROM selected_members AS subject_member \
@@ -570,12 +621,12 @@ pub const TRAIT_IMPLS_VISIBLE_AT: &str = concat!(
        ON mount.storage_language='rust' \
       AND mount.persisted_relative_path=names.canonical_rel_path \
       AND mount.blob_id=names.canonical_blob_id \
-     WHERE (names.name_topology_id=?3 AND names.name_module_path=?4) \
+     WHERE (names.name_summary_id=?3 AND names.name_module_path=?4) \
         OR EXISTS( \
           SELECT 1 FROM main.rust_resolution_unit_summary_import_routes AS named \
             INDEXED BY rust_resolution_unit_summary_import_routes_target_identity \
           CROSS JOIN selected_rust_unit_summaries AS naming \
-            ON naming.summary_id=named.summary_id AND naming.topology_id=?3 \
+            ON naming.summary_id=named.summary_id AND naming.summary_id=?3 \
           CROSS JOIN main.resolution_unit_summary_members AS member \
             ON member.summary_id=named.summary_id AND member.member_ordinal=named.member_ordinal \
           CROSS JOIN source_rust_import_targets AS placed \
@@ -593,7 +644,7 @@ pub const TRAIT_IMPLS_VISIBLE_AT: &str = concat!(
           SELECT 1 FROM main.rust_resolution_unit_summary_glob_imports AS globs \
             INDEXED BY rust_resolution_unit_summary_glob_imports_target_identity \
           CROSS JOIN selected_rust_unit_summaries AS naming \
-            ON naming.summary_id=globs.summary_id AND naming.topology_id=?3 \
+            ON naming.summary_id=globs.summary_id AND naming.summary_id=?3 \
           CROSS JOIN main.resolution_unit_summary_members AS member \
             ON member.summary_id=globs.summary_id AND member.member_ordinal=globs.member_ordinal \
           CROSS JOIN source_rust_import_targets AS placed \
@@ -756,7 +807,7 @@ pub(super) const TRAIT_VISIBLE_AT: &str = concat!(
     rust_trait_name_routes!(
         "WHERE blobs.id=?1 AND members.rel_path=?5",
         "SELECT members.blob_id, ?2, members.rel_path, \
-         members.unit_key, members.summary_id, members.topology_id, exports.module_path, \
+         members.unit_key, members.summary_id, exports.module_path, \
          exports.name, exports.visibility, exports.identity_id \
          FROM selected_members AS members \
          CROSS JOIN main.rust_resolution_unit_summary_exports AS exports \
@@ -788,12 +839,12 @@ pub(super) const TRAIT_VISIBLE_AT: &str = concat!(
      CROSS JOIN temp.selected_resolution_mounts AS mount \
        ON mount.storage_language='rust' AND mount.persisted_relative_path=names.canonical_rel_path \
       AND mount.blob_id=names.canonical_blob_id \
-     WHERE (names.name_topology_id=?3 AND names.name_module_path=?4) \
+     WHERE (names.name_summary_id=?3 AND names.name_module_path=?4) \
         OR EXISTS( \
           SELECT 1 FROM main.rust_resolution_unit_summary_import_routes AS named \
             INDEXED BY rust_resolution_unit_summary_import_routes_target_identity \
           CROSS JOIN selected_rust_unit_summaries AS naming \
-            ON naming.summary_id=named.summary_id AND naming.topology_id=?3 \
+            ON naming.summary_id=named.summary_id AND naming.summary_id=?3 \
           CROSS JOIN main.resolution_unit_summary_members AS member \
             ON member.summary_id=named.summary_id AND member.member_ordinal=named.member_ordinal \
           CROSS JOIN source_rust_import_targets AS placed \
@@ -811,7 +862,7 @@ pub(super) const TRAIT_VISIBLE_AT: &str = concat!(
           SELECT 1 FROM main.rust_resolution_unit_summary_glob_imports AS globs \
             INDEXED BY rust_resolution_unit_summary_glob_imports_target_identity \
           CROSS JOIN selected_rust_unit_summaries AS naming \
-            ON naming.summary_id=globs.summary_id AND naming.topology_id=?3 \
+            ON naming.summary_id=globs.summary_id AND naming.summary_id=?3 \
           CROSS JOIN main.resolution_unit_summary_members AS member \
             ON member.summary_id=globs.summary_id AND member.member_ordinal=globs.member_ordinal \
           CROSS JOIN source_rust_import_targets AS placed \
@@ -835,7 +886,7 @@ pub(super) const TRAIT_VISIBLE_AT: &str = concat!(
 /// means the reference has no persisted context or its file is placed in no
 /// selected crate.
 pub(super) const REFERENCE_MODULE_PLACEMENTS: &str =
-    "SELECT DISTINCT placement.topology_id, placement.container_path
+    "SELECT DISTINCT placement.summary_id, placement.container_path
  FROM temp.selected_resolution_mounts AS mount
  CROSS JOIN resolution_rust_reference_contexts AS context
   ON context.blob_id=mount.blob_id AND context.semantic_key=?2
@@ -858,13 +909,8 @@ pub(super) const REFERENCE_NAMES_WORKSPACE_CRATE_HEAD: &str = r#"WITH owner AS (
  CROSS JOIN selected_rust_container_placements AS placement
   ON placement.mount_ordinal=mount.mount_ordinal
   AND placement.module_declaration IS context.module_declaration
- CROSS JOIN main.rust_resolution_unit_summary_versions AS owner_version
-  INDEXED BY rust_resolution_unit_summary_versions_topology
-  ON owner_version.topology_id=placement.topology_id
  CROSS JOIN selected_rust_unit_summaries AS unit
-  ON unit.workspace_id=owner_version.workspace_id AND unit.lang=owner_version.lang
- AND unit.generation=owner_version.generation AND unit.unit_key=owner_version.unit_key
- AND unit.valid_from=owner_version.valid_from
+  ON unit.summary_id=placement.summary_id
  WHERE mount.mount_ordinal=?1
 ),
 -- The unit keys the owner's crate names under ?3: a declared workspace
@@ -962,7 +1008,7 @@ pub(super) const REFERENCE_NAMES_MACRO_MODULE: &str = "SELECT 1
   ON placement.mount_ordinal=mount.mount_ordinal
   AND placement.module_declaration IS context.module_declaration
  CROSS JOIN selected_rust_unit_summaries AS unit
-  ON unit.topology_id=placement.topology_id
+  ON unit.summary_id=placement.summary_id
  CROSS JOIN main.rust_resolution_unit_summary_generated_names AS item
   INDEXED BY rust_resolution_unit_summary_generated_names_module
   ON item.summary_id=unit.summary_id AND item.module_path=placement.container_path
@@ -990,7 +1036,7 @@ pub(super) const REFERENCE_UNIT_ADDS_MACRO_SCOPE: &str = "SELECT 1
   ON placement.mount_ordinal=mount.mount_ordinal
   AND placement.module_declaration IS context.module_declaration
  CROSS JOIN selected_rust_unit_summaries AS unit
-  ON unit.topology_id=placement.topology_id
+  ON unit.summary_id=placement.summary_id
  CROSS JOIN temp.selected_rust_added_edges AS added
   ON added.summary_id=unit.summary_id AND added.macro_use=1
  WHERE mount.mount_ordinal=?1";
@@ -1137,7 +1183,7 @@ pub(crate) fn implemented_traits_nameable_at(
     }
     let mounts = SelectedMountTable::new(selection);
     let mut traits = Vec::new();
-    for (topology, path) in modules {
+    for (crate_summary, path) in modules {
         if cancellation.is_cancelled() {
             return Ok(RustImplementedTraits::Cancelled);
         }
@@ -1145,7 +1191,7 @@ pub(crate) fn implemented_traits_nameable_at(
             params![
                 owner_blob,
                 owner_site,
-                topology,
+                crate_summary,
                 path,
                 owner_path,
                 reference.0.get(),
@@ -1185,9 +1231,9 @@ const OWNER_BUILTIN_DERIVES: &str = "SELECT json(property.builtin_derives),
  WHERE mount.mount_ordinal=?1";
 
 /// Every module placement of the Rust declaration whose authority is `?2` in
-/// mount `?1`, as the crate topology and module path its derive names are
+/// mount `?1`, as the crate summary and module path its derive names are
 /// looked up in.
-const OWNER_PLACEMENTS: &str = "SELECT placement.topology_id, placement.container_path
+const OWNER_PLACEMENTS: &str = "SELECT placement.summary_id, placement.container_path
  FROM temp.selected_resolution_mounts AS mount
  CROSS JOIN resolution_rust_declaration_authorities AS authority
   ON authority.blob_id=mount.blob_id AND authority.semantic_key=?2
@@ -1251,13 +1297,13 @@ pub(crate) fn builtin_derive_member(
     if placements.is_empty() {
         return Ok(RustBuiltinDeriveMember::Unproven);
     }
-    for (topology, path) in &placements {
+    for (crate_summary, path) in &placements {
         if cancellation.is_cancelled() {
             return Ok(RustBuiltinDeriveMember::Cancelled);
         }
         let (edition, prelude): (String, String) = conn
             .prepare_cached(TOPOLOGY_PRELUDE)?
-            .query_row([topology], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            .query_row([crate_summary], |row| Ok((row.get(0)?, row.get(1)?)))?;
         let edition = RustEdition::from_crate_row(&edition).expect("schema checks the edition");
         let prelude = match prelude.as_str() {
             "std" => brokk_bifrost_rust::prelude::RustPreludeCrate::Std,
@@ -1270,7 +1316,7 @@ pub(crate) fn builtin_derive_member(
                 .is_none()
                 || !super::rust_derive_helpers::helper_absent_from_macro_lookup(
                     conn,
-                    *topology,
+                    *crate_summary,
                     path,
                     derive.name,
                 )?
@@ -1353,7 +1399,7 @@ pub(crate) fn trait_nameable_at(
     }
     let mounts = SelectedMountTable::new(selection);
     let mut traits = Vec::new();
-    for (topology, path) in modules {
+    for (crate_summary, path) in modules {
         if cancellation.is_cancelled() {
             return Ok(RustImplementedTraits::Cancelled);
         }
@@ -1361,7 +1407,7 @@ pub(crate) fn trait_nameable_at(
             params![
                 owner_blob,
                 owner_site,
-                topology,
+                crate_summary,
                 path,
                 owner_path,
                 reference.0.get(),
@@ -1526,19 +1572,24 @@ pub(crate) fn impl_item_traits(
     Ok(RustImplementedTraits::Traits(traits))
 }
 
-/// Match an import's type-namespace token in its existing structured root key.
-/// The penultimate root-key cell is the import token; each cell is
+/// Match a named import's type-namespace token in its existing structured root
+/// key. The penultimate root-key cell is the import token; each cell is
 /// [local identity, shared identity, scoped]. A reference half has no open
-/// tail and therefore cannot impersonate this binding. The identity remains
-/// local to the binding: unrelated same-spelled external types never unify.
-pub(super) const EXTERNAL_TYPE_IDENTITY: &str = "SELECT 1
- FROM temp.selected_resolution_mounts AS mount
- CROSS JOIN resolution_paths AS binding
-  ON binding.blob_id=mount.blob_id AND binding.end_node=-1
-  AND binding.start_node<>-1 AND binding.end_open_tail=1
-  AND json_extract(binding.end_fixed_key,'$[#-2][0]')=?2
- CROSS JOIN resolution_identities AS identity ON identity.id=binding.root_terminal
- WHERE mount.mount_ordinal=?1 AND identity.namespace=?3 LIMIT 1";
+/// tail and therefore cannot impersonate this binding, and a glob (`'star'`)
+/// token is shared across unrelated demands in the same scope and must never
+/// unify distinct external types (#15447). The identity remains local to the
+/// binding: unrelated same-spelled external types never unify.
+pub(super) const EXTERNAL_TYPE_IDENTITY: &str = concat!(
+    "SELECT 1\n",
+    " FROM temp.selected_resolution_mounts AS mount\n ",
+    super::rust_crate_context::named_import_token_join!("mount.blob_id", "?2"),
+    " CROSS JOIN resolution_paths AS binding\n",
+    "  ON binding.blob_id=mount.blob_id AND binding.end_node=-1\n",
+    "  AND binding.start_node<>-1 AND binding.end_open_tail=1\n",
+    "  AND json_extract(binding.end_fixed_key,'$[#-2][0]')=?2\n",
+    " CROSS JOIN resolution_identities AS identity ON identity.id=binding.root_terminal\n",
+    " WHERE mount.mount_ordinal=?1 AND identity.namespace=?3 LIMIT 1",
+);
 
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
 pub(crate) fn external_type_identities(
@@ -1603,6 +1654,43 @@ pub(crate) fn external_type_import_path(
     Ok(Some(path))
 }
 
+/// Whether an unconditional named import in `(blob, scope)` shadows same-scope
+/// globs in Rust's Type namespace without releasing Type via another namespace.
+pub(super) const UNCONDITIONAL_TYPE_IMPORT_SHADOWS_GLOB: &str = "SELECT EXISTS(
+ SELECT 1 FROM source_rust_import_targets AS named
+ WHERE named.blob_id=?1 AND named.native_scope=?2
+  AND named.is_glob=0 AND named.bound_name=?3
+  AND named.cfg_condition='always'
+  AND (
+   named.is_extern_crate=1
+   OR named.imported_name='self'
+   OR NOT EXISTS(
+    SELECT 1
+    FROM selected_rust_unit_summaries AS unit
+    CROSS JOIN main.resolution_unit_summary_members AS member
+     ON member.summary_id=unit.summary_id AND member.blob_id=named.blob_id
+    CROSS JOIN main.rust_resolution_unit_summary_import_routes AS other_ns
+     INDEXED BY rust_resolution_unit_summary_import_routes_site
+     ON other_ns.summary_id=unit.summary_id
+    AND other_ns.member_ordinal=member.member_ordinal
+    AND other_ns.import_id=named.source_import_id
+    AND other_ns.route_ordinal=named.ordinal
+    AND other_ns.namespace<>'type'
+    WHERE NOT EXISTS(
+     SELECT 1
+     FROM main.rust_resolution_unit_summary_import_routes AS type_ns
+      INDEXED BY rust_resolution_unit_summary_import_routes_site
+     WHERE type_ns.summary_id=unit.summary_id
+      AND type_ns.member_ordinal=member.member_ordinal
+      AND type_ns.import_id=named.source_import_id
+      AND type_ns.route_ordinal=named.ordinal
+      AND type_ns.module_path=other_ns.module_path
+      AND type_ns.namespace='type'
+    )
+   )
+  )
+)";
+
 /// Keep cfg alternatives separate: a boundary closes only when every route
 /// names the same itemless standard marker.
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -1612,7 +1700,7 @@ fn external_type_import_paths_for_binding(
     scope: u32,
     bound_name: &str,
     cancellation: &CancellationToken,
-) -> Result<Option<Vec<Vec<String>>>> {
+) -> Result<Option<super::super::language_support::SelectedExternalTypeRoutes>> {
     let Some(routes) = super::imports::named_routes(
         selection.connection(),
         blob,
@@ -1626,21 +1714,235 @@ fn external_type_import_paths_for_binding(
     let namespace = crate::analyzer::store::resolution_prepare::resolution_rows::namespace_code(
         ResolutionNamespace::Type,
     );
-    let paths = routes
-        .iter()
-        .filter_map(|route| route.named_path(namespace))
-        .collect::<Vec<_>>();
-    Ok(Some(paths))
+    use super::super::language_support::{
+        SelectedExternalRouteCoverage as Coverage, SelectedExternalTypeRoutes,
+    };
+    let mut result = SelectedExternalTypeRoutes {
+        paths: Vec::new(),
+        coverage: Coverage::KnownComplete,
+    };
+    // Explicit named imports shadow same-scope globs in Rust's Type namespace
+    // unless they are cfg-gated or resolved only in another namespace (releasing
+    // Type to globs). Only a competing glob that is not unconditionally shadowed
+    // in Type degrades coverage; unrelated globs do not, and a glob-only scope
+    // still leaves `paths` empty and Incomplete.
+    let mut type_shadowed_by_unconditional_named: Option<bool> = None;
+    for route in routes {
+        if route.kind == "glob" {
+            if route
+                .demands
+                .iter()
+                .any(|demand| demand.0 == namespace && demand.1 == bound_name)
+            {
+                let shadowed = match type_shadowed_by_unconditional_named {
+                    Some(shadowed) => shadowed,
+                    None => {
+                        let shadowed: bool = selection
+                            .connection()
+                            .prepare_cached(UNCONDITIONAL_TYPE_IMPORT_SHADOWS_GLOB)?
+                            .query_row(params![blob, scope, bound_name], |row| row.get(0))?;
+                        type_shadowed_by_unconditional_named = Some(shadowed);
+                        shadowed
+                    }
+                };
+                if !shadowed {
+                    result.coverage = Coverage::Incomplete;
+                }
+            }
+            continue;
+        }
+        match route.named_path(namespace) {
+            Some(path) if !path.is_empty() => result.paths.push(path),
+            _ => result.coverage = Coverage::Incomplete,
+        }
+    }
+    if result.paths.is_empty() {
+        result.coverage = Coverage::Incomplete;
+    }
+    result.paths.sort();
+    result.paths.dedup();
+    Ok(Some(result))
 }
 
 impl RustCrateRows<'_, '_, '_> {
+    /// Populate published import targets for one Rust import half (either named
+    /// or glob), enforcing same-owner explicit-over-glob namespace shadowing.
+    ///
+    /// Returns `Ok(None)` on cancellation, `Ok(Some(false))` when the placement
+    /// does not apply (no matching scope or a glob half shadowed by an active
+    /// explicit import in that owner/namespace), and `Ok(Some(true))` otherwise.
+    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    pub(super) fn resolve_import_half_targets(
+        &self,
+        module: &Module,
+        token: SemanticId,
+        is_wildcard_precedence: bool,
+        demand: &ResolutionLookupSemanticRecipe,
+        route: &[ResolutionLookupSemanticRecipe],
+        mut scope_matches: impl FnMut(ResolutionScopeId) -> bool,
+        targets: &mut Vec<(i64, String, String)>,
+        completion: &mut ResolutionCompletion,
+        mut external_type_import_scopes: Option<&mut Vec<(i64, u32)>>,
+        mut import_root_name: Option<&mut Option<String>>,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<bool>> {
+        let conn = self.ready.inventory.connection();
+        let mount_ordinal = SelectedMountTable::new(&self.ready.inventory)
+            .mount_for_fragment(module.fragment)?
+            .expect("source-issued fragment belongs to selection")
+            .ordinal();
+        let is_glob = match super::imports::selected_import_route(
+            &self.ready.inventory,
+            module.selected_blob,
+            mount_ordinal,
+            token,
+        )? {
+            Some(import_route) => {
+                import_route.kind == super::imports::SelectedImportRouteKind::Star
+            }
+            None => is_wildcard_precedence,
+        };
+        let mut matched_active_scope = false;
+        let mut shadowed_glob = false;
+        for raw in self.module_import_scopes(module.blob, module.scope.get())? {
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            if !scope_matches(ResolutionScopeId::new(raw)) {
+                continue;
+            }
+            if is_glob {
+                let mut matching_globs = Vec::new();
+                for row in conn.prepare_cached(GLOBS)?.query_map(
+                    params![module.crate_summary, module.path, module.blob, raw],
+                    |row| {
+                        Ok((
+                            row.get::<_, Vec<u8>>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )? {
+                    let (key, path, segments) = row?;
+                    let segments: Vec<String> = serde_json::from_str(&segments)
+                        .map_err(|error| StoreError::corrupt(error.to_string()))?;
+                    if segments
+                        .iter()
+                        .map(String::as_str)
+                        .eq(route.iter().map(|recipe| recipe.spelling()))
+                    {
+                        matching_globs.push((key, path));
+                    }
+                }
+                if module.overlay_completion == ResolutionCompletion::Complete {
+                    let shadowed: bool = conn
+                        .prepare_cached(GLOB_SHADOWED_BY_EXPLICIT_IMPORT)?
+                        .query_row(
+                            params![
+                                module.crate_summary,
+                                module.path,
+                                module.blob,
+                                raw,
+                                raw == module.scope.get(),
+                                namespace(demand.namespace()),
+                                demand.spelling(),
+                                !matching_globs.is_empty(),
+                                module.selected_blob,
+                            ],
+                            |row| row.get(0),
+                        )?;
+                    if shadowed {
+                        shadowed_glob = true;
+                        continue;
+                    }
+                }
+                // A glob (`'star'`) half's token is shared across unrelated
+                // demands in the scope and has no external named-import path of
+                // its own; never push into `external_type_import_scopes` here,
+                // or a sibling (e.g. cfg-gated) named import's path would be
+                // recorded onto the shared glob token (#15447).
+                matched_active_scope = true;
+                for (key, path) in matching_globs {
+                    match selected_crate_summary(conn, &key)? {
+                        Some(id) => {
+                            targets.push((id, path, demand.spelling().to_owned()));
+                        }
+                        None => {
+                            *completion = completion.combine(&unselected_target_boundary(
+                                &self.ready.context_identities,
+                                &key,
+                            ));
+                        }
+                    }
+                }
+            } else {
+                matched_active_scope = true;
+                if demand.namespace() == ResolutionNamespace::Type
+                    && let Some(scopes) = external_type_import_scopes.as_deref_mut()
+                {
+                    scopes.push((module.blob, raw));
+                }
+                if route.is_empty()
+                    && let Some(root_name) = import_root_name.as_deref_mut()
+                    && root_name.is_none()
+                {
+                    *root_name = conn
+                        .prepare_cached(IMPORT_ROOT_NAME)?
+                        .query_row(params![module.blob, raw, demand.spelling()], |row| {
+                            row.get::<_, String>(0)
+                        })
+                        .optional()?;
+                }
+                for row in conn.prepare_cached(NAMED)?.query_map(
+                    params![
+                        module.crate_summary,
+                        module.path,
+                        module.blob,
+                        raw,
+                        demand.spelling(),
+                        namespace(demand.namespace()),
+                        if module.overlay_completion == ResolutionCompletion::Complete {
+                            module.selected_blob
+                        } else {
+                            module.blob
+                        }
+                    ],
+                    |row| {
+                        Ok((
+                            row.get::<_, Vec<u8>>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )? {
+                    let (key, path, name) = row?;
+                    match selected_crate_summary(conn, &key)? {
+                        Some(id) => targets.push((id, path, name)),
+                        None => {
+                            *completion = completion.combine(&unselected_target_boundary(
+                                &self.ready.context_identities,
+                                &key,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if !matched_active_scope && (shadowed_glob || *completion == ResolutionCompletion::Complete)
+        {
+            return Ok(Some(false));
+        }
+        Ok(Some(true))
+    }
+
     pub(super) fn external_type_import_paths_for_binding(
         &self,
         blob: i64,
         scope: u32,
         bound_name: &str,
         cancellation: &CancellationToken,
-    ) -> Result<Option<Vec<Vec<String>>>> {
+    ) -> Result<Option<super::super::language_support::SelectedExternalTypeRoutes>> {
         external_type_import_paths_for_binding(
             &self.ready.inventory,
             blob,
@@ -1653,7 +1955,7 @@ impl RustCrateRows<'_, '_, '_> {
     /// The crate modules one selected file is placed in, with whether they
     /// belong to a directly requested root.
     ///
-    /// A file is a module of every topology whose container rows name it.
+    /// A file is a module of every summary whose container rows name it.
     /// Lookup asks each directly requested placement; a dependency placement
     /// cannot supply an alternate `crate::` root for that same source. Both
     /// Rust forward routes read this, which is why it lives beside the crate
@@ -1696,7 +1998,7 @@ impl RustCrateRows<'_, '_, '_> {
                 params![blob, mount.persisted_relative_path(), request_topologies],
                 |row| {
                     Ok(Module {
-                        topology: row.get(0)?,
+                        crate_summary: row.get(0)?,
                         path: row.get(1)?,
                         blob: row.get(2)?,
                         rel_path: row.get(3)?,
@@ -1755,6 +2057,11 @@ impl RustCrateRows<'_, '_, '_> {
             .collect::<Result<Vec<_>>>()?;
         // A changed bound name is local. A changed imported name is valid
         // only when its existing route exports that name from selected content.
+        // An extern crate declaration's imported name is not an export of its
+        // route: it names the dependency itself, so a changed right-hand side
+        // (`extern crate old_dep as api` -> `extern crate new_dep as api`) needs
+        // a fresh compile-inventory decision, even when old_dep exports an item
+        // spelled new_dep.
         let mut name_only_change = selected.len() == persisted.len();
         if name_only_change {
             for (ordinal, (selected, persisted)) in selected.iter().zip(&persisted).enumerate() {
@@ -1771,12 +2078,13 @@ impl RustCrateRows<'_, '_, '_> {
                         .enumerate()
                         .all(|(index, (left, right))| matches!(index, 1 | 2) || left == right)
                     || (selected[2] != persisted[2]
-                        && !self.crate_import_target_is_exported(
-                            blob,
-                            ordinal,
-                            selected[2].as_str(),
-                            cancellation,
-                        )?)
+                        && (selected[5].as_i64() == Some(1)
+                            || !self.crate_import_target_is_exported(
+                                blob,
+                                ordinal,
+                                selected[2].as_str(),
+                                cancellation,
+                            )?))
                 {
                     name_only_change = false;
                     break;
@@ -1824,16 +2132,16 @@ impl RustCrateRows<'_, '_, '_> {
             if cancellation.is_cancelled() {
                 return Ok(false);
             }
-            let (topology, path, namespace, requester_topology, requester_path) = target?;
-            // A topology route is reusable after a name-only edit. Its old
+            let (crate_summary, path, namespace, requester_crate_summary, requester_path) = target?;
+            // A summary route is reusable after a name-only edit. Its old
             // declaration coordinate is not: PUBLISHED_EXPORT reads selected authority,
             // including the actual name, visibility, activation and source site.
             if !conn.prepare_cached(PUBLISHED_EXPORT)?.exists(params![
-                topology,
+                crate_summary,
                 path,
                 namespace,
                 name,
-                requester_topology,
+                requester_crate_summary,
                 requester_path,
             ])? {
                 return Ok(false);
@@ -1894,7 +2202,7 @@ impl RustCrateRows<'_, '_, '_> {
                 params![
                     subject_blob,
                     subject_site,
-                    reference.topology,
+                    reference.crate_summary,
                     reference.path,
                     subject_path,
                     token.ordinal(),
@@ -2054,12 +2362,12 @@ impl RustCrateRows<'_, '_, '_> {
     pub(super) fn crate_binding_inventory(
         &self,
         requester: &Module,
-        topology: i64,
+        crate_summary: i64,
         path: &str,
         namespace: &str,
         name: &str,
     ) -> Result<RustBindingInventory> {
-        let details = self.binding_details(topology, path, 0, 0, namespace, name)?;
+        let details = self.binding_details(crate_summary, path, 0, 0, namespace, name)?;
         let mut exact_group = false;
         for detail in &details {
             let parsed: serde_json::Value = serde_json::from_str(detail)
@@ -2071,11 +2379,11 @@ impl RustCrateRows<'_, '_, '_> {
         let targets = if exact_group {
             let Some((_complete, targets)) = published_binding_exact(
                 self.ready.inventory.connection(),
-                topology,
+                crate_summary,
                 path,
                 namespace,
                 name,
-                requester.topology,
+                requester.crate_summary,
                 &requester.path,
             )?
             else {
@@ -2086,7 +2394,7 @@ impl RustCrateRows<'_, '_, '_> {
             Some(
                 targets
                     .into_iter()
-                    .filter_map(|(topology, path, name)| Some((topology?, path, name)))
+                    .filter_map(|(crate_summary, path, name)| Some((crate_summary?, path, name)))
                     .collect(),
             )
         } else {
@@ -2104,13 +2412,13 @@ impl RustCrateRows<'_, '_, '_> {
     /// decided absence.
     pub(super) fn unproven_binding_completion(
         &self,
-        topology: i64,
+        crate_summary: i64,
         path: &str,
         namespace: &str,
         name: &str,
     ) -> Result<ResolutionCompletion> {
         let mut details = Vec::new();
-        for detail in self.binding_details(topology, path, 0, 0, namespace, name)? {
+        for detail in self.binding_details(crate_summary, path, 0, 0, namespace, name)? {
             let parsed: serde_json::Value = serde_json::from_str(&detail)
                 .map_err(|error| StoreError::corrupt(error.to_string()))?;
             let evidence = gap_evidence(&parsed)?
@@ -2132,7 +2440,7 @@ impl RustCrateRows<'_, '_, '_> {
     /// selected-catalog inventory; module owners use crate_binding_inventory.
     pub(super) fn crate_owner_binding_inventory(
         &self,
-        topology: i64,
+        crate_summary: i64,
         path: &str,
         blob: i64,
         binder_scope: u32,
@@ -2144,7 +2452,7 @@ impl RustCrateRows<'_, '_, '_> {
             "a module owner reads crate_binding_inventory"
         );
         self.binding_inventory(self.binding_details(
-            topology,
+            crate_summary,
             path,
             blob,
             binder_scope,
@@ -2156,7 +2464,7 @@ impl RustCrateRows<'_, '_, '_> {
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn binding_details(
         &self,
-        topology: i64,
+        crate_summary: i64,
         path: &str,
         blob: i64,
         binder_scope: u32,
@@ -2169,7 +2477,7 @@ impl RustCrateRows<'_, '_, '_> {
             .connection()
             .prepare_cached(BINDING_INVENTORY)?
             .query_map(
-                params![topology, path, namespace, name, blob, binder_scope],
+                params![crate_summary, path, namespace, name, blob, binder_scope],
                 |row| row.get::<_, String>(0),
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -2183,7 +2491,7 @@ impl RustCrateRows<'_, '_, '_> {
         let details = self.import_details(requester, demand, 0, 0)?;
         let mut binding = self.crate_binding_inventory(
             requester,
-            requester.topology,
+            requester.crate_summary,
             &requester.path,
             namespace(demand.namespace()),
             demand.spelling(),
@@ -2203,7 +2511,7 @@ impl RustCrateRows<'_, '_, '_> {
     ) -> Result<RustBindingInventory> {
         let details = self.import_details(requester, demand, blob, binder_scope)?;
         let mut binding = self.crate_owner_binding_inventory(
-            requester.topology,
+            requester.crate_summary,
             &requester.path,
             blob,
             binder_scope,
@@ -2231,7 +2539,7 @@ impl RustCrateRows<'_, '_, '_> {
             .prepare_cached(UNKNOWN_IMPORT_INVENTORY)?
             .query_map(
                 params![
-                    requester.topology,
+                    requester.crate_summary,
                     requester.path,
                     demand.spelling(),
                     namespace(demand.namespace()),
@@ -2248,17 +2556,17 @@ impl RustCrateRows<'_, '_, '_> {
     pub fn crate_inventory_completion(
         &self,
         requester: &Module,
-        topology: i64,
+        crate_summary: i64,
         path: &str,
         namespace: &str,
         name: &str,
     ) -> Result<ResolutionCompletion> {
         let key = (
-            topology,
+            crate_summary,
             path.to_owned(),
             namespace.to_owned(),
             name.to_owned(),
-            requester.topology,
+            requester.crate_summary,
             requester.path.clone(),
         );
         let remembered = self
@@ -2270,23 +2578,22 @@ impl RustCrateRows<'_, '_, '_> {
         let details = match remembered {
             Some(details) => details,
             None => {
-                let details = self
-                    .ready
-                    .inventory
-                    .connection()
-                    .prepare_cached(PUBLISHED_OPEN_INVENTORY)?
-                    .query_map(
-                        params![
-                            topology,
-                            path,
-                            namespace,
-                            name,
-                            requester.topology,
-                            requester.path
-                        ],
-                        |row| row.get::<_, String>(0),
-                    )?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let details = match published_inventory(
+                    self.ready.inventory.connection(),
+                    crate_summary,
+                    path,
+                    namespace,
+                    name,
+                    requester.crate_summary,
+                    &requester.path,
+                )? {
+                    PublishedInventory::Current(details) => details,
+                    // A selection mismatch remains incomplete evidence with the
+                    // original root blocker cause classes, never cached absence.
+                    PublishedInventory::Stale { causes, .. } => {
+                        return self.inventory_completion(causes);
+                    }
+                };
                 if let Some(memo) = self.ready.crate_rows.borrow_mut().as_mut() {
                     memo.inventories.insert(key, details.clone());
                 }
@@ -2311,7 +2618,7 @@ impl RustCrateRows<'_, '_, '_> {
                     .as_array()
                     .ok_or_else(|| StoreError::corrupt("exact binding targets"))?
                 {
-                    let topology = self
+                    let crate_summary = self
                         .ready
                         .inventory
                         .connection()
@@ -2323,9 +2630,9 @@ impl RustCrateRows<'_, '_, '_> {
                             |row| row.get::<_, i64>(0),
                         )
                         .optional()?;
-                    if let Some(topology) = topology {
+                    if let Some(crate_summary) = crate_summary {
                         let target = (
-                            topology,
+                            crate_summary,
                             endpoint["module"]
                                 .as_str()
                                 .ok_or_else(|| StoreError::corrupt("canonical module path"))?
@@ -2356,6 +2663,36 @@ impl RustCrateRows<'_, '_, '_> {
     ) -> Result<ResolutionCompletion> {
         self.binding_inventory(details)
             .map(|inventory| inventory.completion)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn inventory_route_coverage_for_test(
+        &self,
+        details: Vec<String>,
+    ) -> Result<(
+        ResolutionCompletion,
+        super::super::language_support::SelectedExternalRouteCoverage,
+    )> {
+        let completion = self.inventory_completion(details)?;
+        let coverage = if super::rust_prefix::external_route_obligations_represented(&completion) {
+            super::super::language_support::SelectedExternalRouteCoverage::KnownComplete
+        } else {
+            super::super::language_support::SelectedExternalRouteCoverage::Incomplete
+        };
+        Ok((completion, coverage))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn import_route_coverage_for_test(
+        &self,
+        blob: i64,
+        scope: u32,
+        name: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<super::super::language_support::SelectedExternalTypeRoutes>> {
+        self.external_type_import_paths_for_binding(blob, scope, name, cancellation)
     }
 
     fn inventory_completion(&self, details: Vec<String>) -> Result<ResolutionCompletion> {
@@ -2411,15 +2748,15 @@ impl RustCrateRows<'_, '_, '_> {
     ) -> Result<Vec<(i64, String, String)>> {
         let conn = self.ready.inventory.connection();
         let mut declarations = Vec::new();
-        for (topology, path, _) in targets {
+        for (crate_summary, path, _) in targets {
             for row in conn
                 .prepare_cached(CONTAINER_DECLARATION)?
-                .query_map(params![topology, path], |row| {
+                .query_map(params![crate_summary, path], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })?
             {
                 let (parent, name) = row?;
-                declarations.push((topology, parent, name));
+                declarations.push((crate_summary, parent, name));
             }
         }
         declarations.sort_unstable();
@@ -2432,18 +2769,18 @@ impl RustCrateRows<'_, '_, '_> {
     pub(super) fn crate_exports_from_inventory(
         &self,
         requester: &Module,
-        topology: i64,
+        crate_summary: i64,
         path: &str,
         namespace: &str,
         name: &str,
         inventory: &RustBindingInventory,
     ) -> Result<Vec<RustCrateExport>> {
         let Some(targets) = &inventory.targets else {
-            return self.crate_exports(requester, topology, path, namespace, name);
+            return self.crate_exports(requester, crate_summary, path, namespace, name);
         };
         let mut exports = Vec::new();
-        for (topology, path, name) in targets {
-            exports.extend(self.crate_exports(requester, *topology, path, namespace, name)?);
+        for (crate_summary, path, name) in targets {
+            exports.extend(self.crate_exports(requester, *crate_summary, path, namespace, name)?);
         }
         Ok(exports)
     }
@@ -2472,18 +2809,18 @@ impl RustCrateRows<'_, '_, '_> {
     pub fn crate_exports(
         &self,
         requester: &Module,
-        topology: i64,
+        crate_summary: i64,
         path: &str,
         namespace: &str,
         name: &str,
     ) -> Result<Vec<RustCrateExport>> {
         let key = self.ready.crate_rows.borrow().is_some().then(|| {
             (
-                topology,
+                crate_summary,
                 path.to_owned(),
                 namespace.to_owned(),
                 name.to_owned(),
-                requester.topology,
+                requester.crate_summary,
                 requester.path.clone(),
             )
         });
@@ -2504,11 +2841,11 @@ impl RustCrateRows<'_, '_, '_> {
             .prepare_cached(PUBLISHED_EXPORT)?
             .query_map(
                 params![
-                    topology,
+                    crate_summary,
                     path,
                     namespace,
                     name,
-                    requester.topology,
+                    requester.crate_summary,
                     requester.path
                 ],
                 |row| {
@@ -2523,7 +2860,7 @@ impl RustCrateRows<'_, '_, '_> {
                                 "an export row names exactly one declaration: {other:?}"
                             ),
                         },
-                        topology: row.get(2)?,
+                        crate_summary: row.get(2)?,
                         module_path: row.get(3)?,
                         mount: SelectedResolutionMountOrdinal::new(row.get(4)?),
                         unplaced: row.get(6)?,
@@ -2550,7 +2887,7 @@ impl RustCrateRows<'_, '_, '_> {
     pub(super) fn crate_external_bindings(
         &self,
         requester: &Module,
-        topology: i64,
+        crate_summary: i64,
         path: &str,
         demand_namespace: ResolutionNamespace,
         name: &str,
@@ -2564,11 +2901,11 @@ impl RustCrateRows<'_, '_, '_> {
             .prepare_cached(EXTERNAL_BINDING)?
             .query_map(
                 params![
-                    topology,
+                    crate_summary,
                     path,
                     namespace(demand_namespace),
                     name,
-                    requester.topology,
+                    requester.crate_summary,
                     requester.path,
                     crate::analyzer::store::resolution_prepare::resolution_rows::namespace_code(
                         demand_namespace
@@ -2594,31 +2931,31 @@ impl RustCrateRows<'_, '_, '_> {
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn absolute_root(
         &self,
-        topology: i64,
+        crate_summary: i64,
         name: &str,
         demand_namespace: ResolutionNamespace,
     ) -> Result<RustAbsoluteRoot> {
         let conn = self.ready.inventory.connection();
         let (edition, prelude): (String, String) = conn
             .prepare_cached(TOPOLOGY_PRELUDE)?
-            .query_row([topology], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            .query_row([crate_summary], |row| Ok((row.get(0)?, row.get(1)?)))?;
         let detached: bool = conn
             .prepare_cached(
                 "SELECT contexts.target_kind='detached'
  FROM selected_rust_unit_summaries AS unit
  JOIN main.rust_resolution_unit_summary_contexts AS contexts USING(summary_id)
- WHERE unit.topology_id=?1",
+ WHERE unit.summary_id=?1",
             )?
-            .query_row([topology], |row| row.get(0))?;
+            .query_row([crate_summary], |row| row.get(0))?;
         let aliases = conn.prepare_cached("SELECT DISTINCT import.imported_name, cr_cfg(import.cfg_condition, json(contexts.cfg_atoms))
  FROM selected_rust_unit_summaries AS unit
  JOIN main.rust_resolution_unit_summary_contexts AS contexts USING(summary_id)
  JOIN temp.rust_unit_summary_placements AS placement ON placement.summary_id=unit.summary_id AND placement.module_path='crate'
  JOIN main.resolution_unit_summary_members AS member ON member.summary_id=placement.summary_id AND member.member_ordinal=placement.member_ordinal
  JOIN source_rust_import_targets AS import ON import.blob_id=member.blob_id
- WHERE unit.topology_id=?1 AND import.is_extern_crate=1 AND import.bound_name=?2
+ WHERE unit.summary_id=?1 AND import.is_extern_crate=1 AND import.bound_name=?2
  AND import.local_start IS NULL AND COALESCE(import.owner_module,'')=''")?
-            .query_map(params![topology, name], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
+            .query_map(params![crate_summary, name], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if aliases.iter().any(|(_, cfg)| *cfg == -1) {
             return Ok(RustAbsoluteRoot::Unavailable {
@@ -2636,7 +2973,7 @@ impl RustCrateRows<'_, '_, '_> {
         // is not its own dependency, so the dependency lookup below must not see it.
         if aliases.as_slice() == ["self"] {
             return Ok(RustAbsoluteRoot::Indexed {
-                topology,
+                crate_summary,
                 consumed: 1,
             });
         }
@@ -2655,15 +2992,15 @@ impl RustCrateRows<'_, '_, '_> {
                     "SELECT EXISTS(SELECT 1
  FROM selected_rust_unit_summaries AS unit
  JOIN main.rust_resolution_unit_summary_effective_bindings AS binding USING(summary_id)
- WHERE unit.topology_id=?1 AND binding.module_path='crate' AND binding.name=?2
+ WHERE unit.summary_id=?1 AND binding.module_path='crate' AND binding.name=?2
  AND (binding.namespace=?3 OR (?3='type' AND binding.namespace='module')))
  OR EXISTS(SELECT 1
  FROM selected_rust_unit_summaries AS unit
  JOIN main.resolution_unit_summary_containers AS container USING(summary_id)
- WHERE unit.topology_id=?1 AND container.container_path=?2 AND container.parent_container_path='' AND ?3='type')
+ WHERE unit.summary_id=?1 AND container.container_path=?2 AND container.parent_container_path='' AND ?3='type')
 ",
                 )?
-                .query_row(params![topology, name, namespace(demand_namespace)], |row| row.get(0))?;
+                .query_row(params![crate_summary, name, namespace(demand_namespace)], |row| row.get(0))?;
             // A crate-root `use` binds the name only while its cfg is active,
             // the same rule the extern-crate binder query above applies. An
             // undecidable condition proves neither answer.
@@ -2676,25 +3013,13 @@ impl RustCrateRows<'_, '_, '_> {
             // no binding at all has an unknown namespace and proves nothing.
             // Any other name has no injected crate to compete with.
             let imports = conn
-                .prepare_cached(
-                    "SELECT cr_cfg(import.cfg_condition, json(contexts.cfg_atoms)),
- EXISTS(SELECT 1 FROM main.rust_crate_binding_provenance AS binding
-  WHERE binding.topology_id=?1 AND binding.blob_id=import.blob_id
-  AND binding.import_ordinal=import.ordinal AND binding.module_path='crate'
-  AND binding.namespace IN ('type','module')),
- EXISTS(SELECT 1 FROM main.rust_crate_binding_provenance AS binding
-  WHERE binding.topology_id=?1 AND binding.blob_id=import.blob_id
-  AND binding.import_ordinal=import.ordinal AND binding.module_path='crate')
- FROM selected_rust_unit_summaries AS unit
- JOIN main.rust_resolution_unit_summary_contexts AS contexts USING(summary_id)
- JOIN temp.rust_unit_summary_placements AS placement ON placement.summary_id=unit.summary_id AND placement.module_path='crate'
- JOIN main.resolution_unit_summary_members AS member ON member.summary_id=placement.summary_id AND member.member_ordinal=placement.member_ordinal
- JOIN source_rust_import_targets AS import ON import.blob_id=member.blob_id
- WHERE unit.topology_id=?1 AND import.is_extern_crate=0 AND import.bound_name=?2
- AND import.local_start IS NULL AND COALESCE(import.owner_module,'')=''",
-                )?
-                .query_map(params![topology, name], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?, row.get::<_, bool>(2)?))
+                .prepare_cached(ABSOLUTE_ROOT_IMPORTS)?
+                .query_map(params![crate_summary, name], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, bool>(1)?,
+                        row.get::<_, bool>(2)?,
+                    ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             if imports.iter().any(|(cfg, ..)| *cfg == -1) {
@@ -2715,7 +3040,7 @@ impl RustCrateRows<'_, '_, '_> {
                 head_binder |= !competes || *types;
             }
             if head_binder {
-                return Ok(RustAbsoluteRoot::CrateRootImport { topology });
+                return Ok(RustAbsoluteRoot::CrateRootImport { crate_summary });
             }
             if bound
                 || namespace(demand_namespace) != "type"
@@ -2723,11 +3048,11 @@ impl RustCrateRows<'_, '_, '_> {
                 || name != prelude
             {
                 return Ok(RustAbsoluteRoot::Indexed {
-                    topology,
+                    crate_summary,
                     consumed: 0,
                 });
             }
-            return Ok(RustAbsoluteRoot::External(vec![name.to_owned()]));
+            return Ok(RustAbsoluteRoot::Standard(vec![name.to_owned()]));
         }
         if detached {
             let bound: bool = conn
@@ -2735,13 +3060,13 @@ impl RustCrateRows<'_, '_, '_> {
                     "SELECT EXISTS(SELECT 1
  FROM selected_rust_unit_summaries AS unit
  JOIN main.rust_resolution_unit_summary_effective_bindings AS binding USING(summary_id)
- WHERE unit.topology_id=?1 AND binding.module_path='crate' AND binding.name=?2
+ WHERE unit.summary_id=?1 AND binding.module_path='crate' AND binding.name=?2
  AND binding.namespace IN ('type','module'))",
                 )?
-                .query_row(params![topology, name], |row| row.get(0))?;
+                .query_row(params![crate_summary, name], |row| row.get(0))?;
             if !bound && aliases.is_empty() && (name == "core" || name == "std" && prelude == "std")
             {
-                return Ok(RustAbsoluteRoot::External(vec![name.to_owned()]));
+                return Ok(RustAbsoluteRoot::Standard(vec![name.to_owned()]));
             }
             return Ok(RustAbsoluteRoot::Unavailable {
                 reason: "absolute root edition has no manifest authority",
@@ -2758,16 +3083,17 @@ impl RustCrateRows<'_, '_, '_> {
                 });
             }
         };
-        let targets = conn
-            .prepare_cached(DEPENDENCY.as_str())?
-            .query_map(
-                params![topology, canonical, rust_unit_summary_derivation_identity()],
-                |row| row.get::<_, i64>(0),
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let dependency = selected_dependency_summaries(conn, crate_summary, canonical)?;
+        if !dependency.unavailable_local.is_empty() {
+            return Ok(RustAbsoluteRoot::Unavailable {
+                reason: "local Rust dependency has no admissible selected publication",
+                deterministic: false,
+            });
+        }
+        let targets = dependency.targets;
         if let [target] = targets.as_slice() {
             return Ok(RustAbsoluteRoot::Indexed {
-                topology: *target,
+                crate_summary: *target,
                 consumed: 1,
             });
         }
@@ -2783,9 +3109,11 @@ impl RustCrateRows<'_, '_, '_> {
  JOIN main.rust_unit_summary_dependency_names AS name USING(summary_id)
  JOIN main.resolution_unit_summary_dependencies AS dependency
  ON dependency.summary_id=name.summary_id AND dependency.dependency_ordinal=name.dependency_ordinal
- WHERE unit.topology_id=?1 AND name.extern_name=?2",
+ WHERE unit.summary_id=?1 AND name.extern_name=?2",
             )?
-            .query_map(params![topology, canonical], |row| row.get::<_, String>(0))?
+            .query_map(params![crate_summary, canonical], |row| {
+                row.get::<_, String>(0)
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if targets.is_empty() && boundaries.as_slice() == ["external"] {
             return Ok(RustAbsoluteRoot::External(vec![canonical.to_owned()]));
@@ -2796,7 +3124,7 @@ impl RustCrateRows<'_, '_, '_> {
                 || canonical == "std" && (prelude == "std" || !aliases.is_empty())
                 || canonical == "alloc" && !aliases.is_empty())
         {
-            return Ok(RustAbsoluteRoot::External(vec![canonical.to_owned()]));
+            return Ok(RustAbsoluteRoot::Standard(vec![canonical.to_owned()]));
         }
         Ok(RustAbsoluteRoot::Unavailable {
             reason: "absolute external crate identity unavailable",
@@ -2808,7 +3136,7 @@ impl RustCrateRows<'_, '_, '_> {
     pub(super) fn crate_route(
         &self,
         requester: &Module,
-        topology: i64,
+        crate_summary: i64,
         path: String,
         route: &[ResolutionLookupSemanticRecipe],
         terminal: &str,
@@ -2818,7 +3146,7 @@ impl RustCrateRows<'_, '_, '_> {
     ) -> Result<Vec<(i64, String)>> {
         self.crate_route_from(
             requester,
-            WalkCursor::container((), topology, path, 0),
+            WalkCursor::container((), crate_summary, path, 0),
             route,
             terminal,
             anchor,
@@ -2954,8 +3282,8 @@ impl<T: Clone + Eq + std::hash::Hash> RouteRules<T> for RustRouteRules<'_, '_, '
                 self.demand_namespace
             },
         )? {
-            RustAbsoluteRoot::CrateRootImport { topology } => RustAbsoluteRoot::Indexed {
-                topology,
+            RustAbsoluteRoot::CrateRootImport { crate_summary } => RustAbsoluteRoot::Indexed {
+                crate_summary,
                 consumed: 0,
             },
             other => other,
@@ -2985,9 +3313,12 @@ impl<T: Clone + Eq + std::hash::Hash> RouteRules<T> for RustRouteRules<'_, '_, '
                     consumed: 0,
                 })
             }
-            RustAbsoluteRoot::Indexed { topology, consumed } => Ok(RouteStarts {
+            RustAbsoluteRoot::Indexed {
+                crate_summary,
+                consumed,
+            } => Ok(RouteStarts {
                 locations: vec![RouteLocation::Container {
-                    unit: topology,
+                    unit: crate_summary,
                     container: "crate".into(),
                 }],
                 consumed,
@@ -2995,7 +3326,7 @@ impl<T: Clone + Eq + std::hash::Hash> RouteRules<T> for RustRouteRules<'_, '_, '
             RustAbsoluteRoot::CrateRootImport { .. } => {
                 unreachable!("normalized to the crate root above")
             }
-            RustAbsoluteRoot::External(_) => {
+            RustAbsoluteRoot::External(_) | RustAbsoluteRoot::Standard(_) => {
                 *completion = completion.combine(&self.dead_end_at(start, head)?);
                 Ok(RouteStarts {
                     locations: Vec::new(),
@@ -3027,7 +3358,7 @@ impl<T: Clone + Eq + std::hash::Hash> RouteRules<T> for RustRouteRules<'_, '_, '
         tier: usize,
     ) -> Result<Option<RouteEdgeTier>> {
         let RouteLocation::Container {
-            unit: topology,
+            unit: crate_summary,
             container: path,
         } = &cursor.location
         else {
@@ -3043,7 +3374,7 @@ impl<T: Clone + Eq + std::hash::Hash> RouteRules<T> for RustRouteRules<'_, '_, '
                 if tier != 0 {
                     return Ok(None);
                 }
-                result.edges.push(location(*topology, "crate".into()));
+                result.edges.push(location(*crate_summary, "crate".into()));
             }
             "self" => {
                 if tier != 0 {
@@ -3057,8 +3388,8 @@ impl<T: Clone + Eq + std::hash::Hash> RouteRules<T> for RustRouteRules<'_, '_, '
                 }
                 result.edges = conn
                     .prepare_cached(PARENT)?
-                    .query_map(params![topology, path], |row| {
-                        Ok(location(*topology, row.get(0)?))
+                    .query_map(params![crate_summary, path], |row| {
+                        Ok(location(*crate_summary, row.get(0)?))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
             }
@@ -3066,19 +3397,27 @@ impl<T: Clone + Eq + std::hash::Hash> RouteRules<T> for RustRouteRules<'_, '_, '
                 0 => {
                     result.independent = true;
                     if first {
-                        result.edges = conn
-                            .prepare_cached(DEPENDENCY.as_str())?
-                            .query_map(
-                                params![topology, name, rust_unit_summary_derivation_identity()],
-                                |row| Ok(location(row.get(0)?, "crate".into())),
-                            )?
-                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                        let dependency = selected_dependency_summaries(conn, *crate_summary, name)?;
+                        result.edges = dependency
+                            .targets
+                            .into_iter()
+                            .map(|summary| location(summary, "crate".into()))
+                            .collect();
+                        if !dependency.unavailable_local.is_empty() {
+                            result.blocks_fallback = true;
+                            result.blockers =
+                                result.blockers.combine(&unavailable_local_dependency(
+                                    &self.rows.ready.context_identities,
+                                    name,
+                                    &dependency.unavailable_local,
+                                ));
+                        }
                     }
                 }
                 1 => {
                     let inventory = self.rows.crate_binding_inventory(
                         self.requester,
-                        *topology,
+                        *crate_summary,
                         path,
                         "type",
                         name,
@@ -3088,7 +3427,7 @@ impl<T: Clone + Eq + std::hash::Hash> RouteRules<T> for RustRouteRules<'_, '_, '
                     result.blocks_fallback = inventory.targets.is_some();
                     let exports = self.rows.crate_exports_from_inventory(
                         self.requester,
-                        *topology,
+                        *crate_summary,
                         path,
                         "type",
                         name,
@@ -3100,7 +3439,7 @@ impl<T: Clone + Eq + std::hash::Hash> RouteRules<T> for RustRouteRules<'_, '_, '
                     for RustCrateExport {
                         blob,
                         declaration,
-                        topology: export_topology,
+                        crate_summary: export_crate_summary,
                         module_path: export_module_path,
                         ..
                     } in exports
@@ -3116,7 +3455,7 @@ impl<T: Clone + Eq + std::hash::Hash> RouteRules<T> for RustRouteRules<'_, '_, '
                                             params![
                                                 blob,
                                                 site,
-                                                export_topology,
+                                                export_crate_summary,
                                                 export_module_path
                                             ],
                                             module,
@@ -3131,7 +3470,7 @@ impl<T: Clone + Eq + std::hash::Hash> RouteRules<T> for RustRouteRules<'_, '_, '
                                             params![
                                                 blob,
                                                 declaration,
-                                                export_topology,
+                                                export_crate_summary,
                                                 export_module_path,
                                                 name
                                             ],
@@ -3149,11 +3488,11 @@ impl<T: Clone + Eq + std::hash::Hash> RouteRules<T> for RustRouteRules<'_, '_, '
                         .prepare_cached(PUBLISHED_ROOT_REEXPORT)?
                         .query_map(
                             params![
-                                topology,
+                                crate_summary,
                                 path,
                                 "type",
                                 name,
-                                self.requester.topology,
+                                self.requester.crate_summary,
                                 self.requester.path
                             ],
                             |row| Ok(location(row.get(0)?, "crate".into())),
@@ -3181,7 +3520,7 @@ impl RustRouteRules<'_, '_, '_> {
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn dead_end_at<T>(&self, cursor: &WalkCursor<T>, name: &str) -> Result<ResolutionCompletion> {
         let RouteLocation::Container {
-            unit: topology,
+            unit: crate_summary,
             container: path,
         } = &cursor.location
         else {
@@ -3189,18 +3528,22 @@ impl RustRouteRules<'_, '_, '_> {
         };
         let conn = self.rows.ready.inventory.connection();
         let requester = self.requester;
-        let topology = *topology;
+        let crate_summary = *crate_summary;
         let mut completion = self
             .rows
             .unmounted_keyword_root_completion(requester, self.route)?;
-        completion = completion.combine(
-            &self
-                .rows
-                .crate_inventory_completion(requester, topology, path, "type", name)?,
-        );
+        completion = completion.combine(&self.rows.crate_inventory_completion(
+            requester,
+            crate_summary,
+            path,
+            "type",
+            name,
+        )?);
         for detail in conn
             .prepare_cached(OPEN_ROUTE)?
-            .query_map(params![topology, path, name], |row| row.get::<_, String>(0))?
+            .query_map(params![crate_summary, path, name], |row| {
+                row.get::<_, String>(0)
+            })?
         {
             let detail = detail?;
             completion = completion.combine(&ResolutionCompletion::incomplete([
@@ -3344,6 +3687,7 @@ impl GapEvidenceReason {
             UnloweredDeclaration,
             UnsupportedImportTarget,
             UnresolvedVisibility,
+            UnknownActivation,
             PublicModuleAmbiguous,
             PublicModuleUnavailable,
             PublicModuleInventoryUnavailable,
@@ -3369,6 +3713,7 @@ impl GapEvidenceReason {
             Some("UnloweredDeclaration") => Wire::UnloweredDeclaration,
             Some("UnsupportedImportTarget") => Wire::UnsupportedImportTarget,
             Some("UnresolvedVisibility") => Wire::UnresolvedVisibility,
+            Some("UnknownActivation") => Wire::UnknownActivation,
             Some("public_module_ambiguous") => Wire::PublicModuleAmbiguous,
             Some("public_module_unavailable") => Wire::PublicModuleUnavailable,
             Some("public_module_inventory_unavailable") => Wire::PublicModuleInventoryUnavailable,
@@ -3392,6 +3737,7 @@ impl GapEvidenceReason {
             | Wire::UnloweredDeclaration
             | Wire::UnsupportedImportTarget
             | Wire::UnresolvedVisibility
+            | Wire::UnknownActivation
             | Wire::PublicModuleAmbiguous
             | Wire::PublicModuleUnavailable
             | Wire::PublicModuleInventoryUnavailable

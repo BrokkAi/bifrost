@@ -118,7 +118,7 @@ mod jvm_extraction_tests {
         );
         store
             .conn
-            .execute(|conn| {
+            .execute_fixture(|conn| {
                 conn.execute_batch(
                     "DROP TRIGGER source_fact_manifests_no_direct_delete;
             DELETE FROM source_fact_manifests;",

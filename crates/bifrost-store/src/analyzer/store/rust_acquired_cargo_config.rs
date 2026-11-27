@@ -12,15 +12,14 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::dependency_file_evidence::{EvidenceReadRecorder, selected_set};
+use super::dependency_file_evidence::{
+    EvidenceReadRecorder, NonQueryEvidenceReadRecorder, selected_set,
+};
 use super::{Result, StoreError, WorkspaceSnapshotId};
 
-const FAMILY: &str = "bifrost.acquired-cargo-config.v2";
-const DERIVED: &str = "bifrost.cargo-config-bound.v1";
-/// Families whose unreferenced input sets are reclaimed: the current one and
-/// the retired v1 that stores written before #12600 still hold. Nothing reads
-/// v1 sets, but derived sets of retained revisions still name them.
-const RECLAIMED_FAMILIES: [&str; 2] = [FAMILY, "bifrost.acquired-cargo-config.v1"];
+use brokk_bifrost_core::cache_gc::{
+    RUST_ACQUIRED_CARGO_CONFIG_FAMILY as FAMILY, RUST_CARGO_BOUND_EVIDENCE_FAMILY as DERIVED,
+};
 
 fn path_row_id(kind: &str, path: &std::path::Path) -> String {
     format!(
@@ -98,11 +97,11 @@ pub(super) fn persist(
 ) -> Result<[u8; 32]> {
     let digest = view.digest();
     let identity = format!("{FAMILY}:{}", lower_hex_string(&digest));
-    let existing:Option<i64>=tx.prepare_cached("SELECT set_id FROM dependency_evidence_sets WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND input_digest=?3")?.query_row(params![snapshot.workspace_id.as_str(),snapshot.generation.get(),identity],|row|row.get(0)).optional()?;
+    let existing:Option<i64>=tx.prepare_cached("SELECT set_id FROM dependency_evidence_sets WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND input_digest=?3 AND reclaiming=0")?.query_row(params![snapshot.workspace_id.as_str(),snapshot.generation.get(),identity],|row|row.get(0)).optional()?;
     if existing.is_some() {
         return Ok(digest);
     }
-    tx.prepare_cached("INSERT INTO dependency_evidence_sets(workspace_id,lang,generation,input_digest) VALUES(?1,'rust',?2,?3)")?.execute(params![snapshot.workspace_id.as_str(),snapshot.generation.get(),identity])?;
+    tx.prepare_cached("INSERT INTO dependency_evidence_sets(workspace_id,lang,generation,input_digest,ownership_kind) VALUES(?1,'rust',?2,?3,'separately_owned')")?.execute(params![snapshot.workspace_id.as_str(),snapshot.generation.get(),identity])?;
     let set = tx.last_insert_rowid();
     let mut insert=tx.prepare_cached("INSERT INTO dependency_file_evidence(set_id,id,ecosystem,package,kind,scope,conditions,build_file,source_digest,start_byte,end_byte,complete) VALUES(?1,?2,?3,'','declared','acquired-input',?4,?5,?6,0,0,?7)")?;
     let mut row = |id: String, path: &str, body: Value| -> Result<()> {
@@ -178,7 +177,7 @@ pub(super) fn load(
     expected: &[u8; 32],
 ) -> Result<Option<RustCargoAcquiredConfigView>> {
     let identity = format!("{FAMILY}:{}", lower_hex_string(expected));
-    let set:Option<i64>=conn.prepare_cached("SELECT set_id FROM dependency_evidence_sets WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND input_digest=?3")?.query_row(params![snapshot.workspace_id.as_str(),snapshot.generation.get(),identity],|row|row.get(0)).optional()?;
+    let set:Option<i64>=conn.prepare_cached("SELECT set_id FROM dependency_evidence_sets WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND input_digest=?3 AND reclaiming=0")?.query_row(params![snapshot.workspace_id.as_str(),snapshot.generation.get(),identity],|row|row.get(0)).optional()?;
     let Some(set) = set else {
         return Ok(None);
     };
@@ -275,19 +274,6 @@ pub(super) fn selected(
         .map(Option::flatten)
 }
 
-/// Reclaim only input sets unreferenced by any retained derived identity.
-/// Old snapshot selections continue to own their original recorded view.
-pub(super) fn reclaim(conn: &Connection, snapshot: &WorkspaceSnapshotId) -> Result<()> {
-    for family in RECLAIMED_FAMILIES {
-        let prefix = format!("{family}:%");
-        conn.prepare_cached("DELETE FROM dependency_evidence_sets AS acquired WHERE acquired.workspace_id=?1 AND acquired.lang='rust' AND acquired.generation=?2 AND acquired.input_digest LIKE ?3
-           AND NOT EXISTS(SELECT 1 FROM dependency_evidence_sets AS derived WHERE derived.workspace_id=acquired.workspace_id AND derived.lang=acquired.lang AND derived.generation=acquired.generation
-           AND derived.input_digest LIKE ?4 || substr(acquired.input_digest,?5))")?
-           .execute(params![snapshot.workspace_id.as_str(),snapshot.generation.get(),prefix,format!("{DERIVED}:%:"),family.len()+2])?;
-    }
-    Ok(())
-}
-
 /// Reconciliation consumes the same acquired record and retained local bytes
 /// as pure evidence, including arbitrary contained include filenames.
 pub(super) fn configuration(
@@ -341,27 +327,21 @@ impl super::AnalyzerStore {
     /// The reader is bound to the selected immutable snapshot and exact input
     /// record identity. Missing legacy acquisition is explicitly partial.
     #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn selected_rust_cargo_configuration(
         &self,
         snapshot: &WorkspaceSnapshotId,
         recorder: &dyn EvidenceReadRecorder,
     ) -> Result<brokk_bifrost_rust::cargo_config::RustCargoConfiguration> {
-        let conn = self.read_conn()?;
-        Ok(configuration(&conn, snapshot, recorder)?.unwrap_or_else(
-            brokk_bifrost_rust::cargo_config::RustCargoConfiguration::unknown_acquired,
-        ))
+        let mut conn = self.revision_read(&super::WorkspaceSnapshots::from_iter([(
+            snapshot.lang.clone(),
+            snapshot.clone(),
+        )]))?;
+        conn.with_read_transaction(|conn| {
+            Ok(configuration(conn, snapshot, recorder)?.unwrap_or_else(
+                brokk_bifrost_rust::cargo_config::RustCargoConfiguration::unknown_acquired,
+            ))
+        })
     }
-}
-
-pub(super) fn reclaim_all(conn: &Connection) -> Result<()> {
-    for family in RECLAIMED_FAMILIES {
-        conn.prepare_cached("DELETE FROM dependency_evidence_sets AS acquired WHERE acquired.lang='rust' AND acquired.input_digest LIKE ?1
-           AND NOT EXISTS(SELECT 1 FROM dependency_evidence_sets AS derived WHERE derived.workspace_id=acquired.workspace_id AND derived.lang=acquired.lang AND derived.generation=acquired.generation
-           AND derived.input_digest LIKE ?2 || substr(acquired.input_digest,?3))")?
-           .execute(params![format!("{family}:%"),format!("{DERIVED}:%:"),family.len()+2])?;
-    }
-    Ok(())
 }
 
 pub(super) fn load_for_set(
@@ -402,6 +382,60 @@ fn owner_facts(body: &Value) -> Result<(PathBuf, RustCargoConfigOwnerFacts)> {
     Ok((owner, facts))
 }
 
+/// The host facts in the exact acquired view; no process-host fallback.
+pub(super) fn host_cfg_atoms_at_directory(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    directory: &std::path::Path,
+) -> Result<Option<(BTreeSet<String>, bool)>> {
+    let Some(expected) = selected_digest(
+        conn,
+        snapshot,
+        &super::dependency_file_evidence::NonQueryEvidenceReadRecorder,
+    )?
+    else {
+        return Ok(None);
+    };
+    let identity = format!("{FAMILY}:{}", lower_hex_string(&expected));
+    let body: Option<String> = conn
+        .prepare_cached(
+            "SELECT evidence.conditions FROM dependency_evidence_sets AS sets
+         JOIN dependency_file_evidence AS evidence USING(set_id)
+         WHERE sets.workspace_id=?1 AND sets.lang='rust' AND sets.generation=?2
+           AND sets.input_digest=?3 AND evidence.id=?4",
+        )?
+        .query_row(
+            params![
+                snapshot.workspace_id.as_str(),
+                snapshot.generation.get(),
+                identity,
+                path_row_id("owner", directory)
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let atoms = body
+        .map(|body| {
+            let body: Value = serde_json::from_str(&body).map_err(|_| invalid())?;
+            let (owner, facts) = owner_facts(&body)?;
+            if owner != directory {
+                return Err(invalid());
+            }
+            Ok(facts.host_cfg_atoms)
+        })
+        .transpose()?;
+    let Some(atoms) = atoms else {
+        return Ok(None);
+    };
+    // The existing acquired-only loader owns local-layer admission. Raw host
+    // atoms together with this gate determine the worker's effective host cfg;
+    // incomplete acquisition must not look like admitted atoms in an input key.
+    let admitted =
+        configuration_at_directory(conn, snapshot, &NonQueryEvidenceReadRecorder, directory)?
+            .is_some_and(|configuration| configuration.acquisition_is_complete(directory));
+    Ok(Some((atoms, admitted)))
+}
+
 /// Point lookup by selected set + owner + local layer. The publisher validated
 /// the entire acquired view against this revision; no full-workspace hydration
 /// or filesystem acquisition belongs in this query-facing accessor.
@@ -415,7 +449,7 @@ pub(super) fn configuration_at_directory(
         return Ok(None);
     };
     let identity = format!("{FAMILY}:{}", lower_hex_string(&expected));
-    let set:Option<i64>=conn.prepare_cached("SELECT set_id FROM dependency_evidence_sets WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND input_digest=?3")?.query_row(params![snapshot.workspace_id.as_str(),snapshot.generation.get(),identity],|row|row.get(0)).optional()?;
+    let set:Option<i64>=conn.prepare_cached("SELECT set_id FROM dependency_evidence_sets WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND input_digest=?3 AND reclaiming=0")?.query_row(params![snapshot.workspace_id.as_str(),snapshot.generation.get(),identity],|row|row.get(0)).optional()?;
     let Some(set) = set else {
         return Ok(None);
     };
@@ -480,4 +514,34 @@ pub(super) fn configuration_at_directory(
             }),
         ),
     ))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl super::AnalyzerStore {
+    /// Isolate the acquired host fact input without changing configuration files
+    /// or the target cfg projection. Old immutable input sets remain untouched.
+    #[doc(hidden)]
+    pub fn replace_rust_acquired_host_cfg_for_test(
+        &self,
+        atoms: BTreeSet<String>,
+        acquisition_complete: bool,
+    ) -> Result<()> {
+        self.conn.execute_fixture(move |conn| -> Result<()> {
+            let snapshot = conn.prepare_cached("SELECT workspace_id,generation,revision FROM workspace_heads WHERE lang='rust'")?.query_row([],|row|Ok(WorkspaceSnapshotId {
+                workspace_id: super::WorkspaceId(row.get(0)?),lang:"rust".into(),
+                generation: super::GenerationId::from_persisted(row.get(1)?),revision:row.get(2)?,
+            }))?;
+            let mut view = selected(conn, &snapshot, &super::dependency_file_evidence::NonQueryEvidenceReadRecorder)?.expect("fixture has acquired Cargo view");
+            view.complete = acquisition_complete;
+            for facts in view.owners.values_mut() {
+                facts.host_cfg_atoms = atoms.clone();
+            }
+            let tx = conn.transaction()?;
+            // Test input seam: replace only this fixture's current selection.
+            tx.prepare_cached("DELETE FROM dependency_evidence_selections WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3")?.execute(params![snapshot.workspace_id.as_str(),snapshot.generation.get(),snapshot.revision])?;
+            super::dependency_file_evidence::publish_with_acquired(&tx, &snapshot, &view)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
 }

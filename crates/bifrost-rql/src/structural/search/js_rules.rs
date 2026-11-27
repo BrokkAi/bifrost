@@ -10,16 +10,14 @@
 
 use crate::analyzer::common::language_for_file;
 use crate::analyzer::usages::get_definition::parse_tree_for_language;
-use crate::analyzer::{
-    IAnalyzer, JsTsLexicalBindingIndex, JsTsLexicalBindingScope, Language, ProjectFile, Range,
-    static_member_property, static_property_name,
-};
+use crate::analyzer::{IAnalyzer, Language, ProjectFile, Range};
 use crate::query::JsRule;
 use crate::structural::identifier_dictionary::IdentifierDictionary;
 use crate::structural::identifier_typos::IdentifierTypoTable;
 use brokk_bifrost_js_ts::syntax::{
-    is_jsx_intrinsic_element_name, js_ts_string_literal_code_units,
-    object_literal_property_key_node, object_literal_property_key_value,
+    JsTsLexicalBindingIndex, JsTsLexicalBindingScope, is_jsx_intrinsic_element_name,
+    js_ts_string_literal_code_units, object_literal_property_key_node,
+    object_literal_property_key_value, static_member_property, static_property_name,
 };
 use std::collections::HashMap;
 use tree_sitter::{Node, Tree};

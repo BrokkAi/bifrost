@@ -14,13 +14,38 @@ use brokk_bifrost_tools::code_quality::{
 };
 use brokk_bifrost_tools::cyclomatic_complexity_diff::CyclomaticComplexityDiffResult;
 use brokk_bifrost_tools::searchtools::{
-    ActiveWorkspaceResult, GetDefinitionResult, SearchSymbolsResult,
+    ActiveWorkspaceResult, GetDefinitionResult, SearchSymbolsResult, UpdatePathsResult,
 };
+use serde::Serialize;
 use serde_json::Value;
+
+/// Structured result of `update_to_revision` (#15006).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub(crate) struct UpdateToRevisionResult {
+    /// Always `true` when the call succeeds and publishes the target revision.
+    pub ok: bool,
+    /// Full 40-character lowercase hexadecimal commit SHA now published.
+    pub revision: String,
+    /// Full 40-character lowercase hexadecimal commit SHA of the previous
+    /// published generation.
+    pub previous_revision: String,
+    /// Whether worktree mode was requested.
+    pub worktree: bool,
+    /// Number of dirty paths recorded for this generation (0 in plain mode).
+    pub dirty_paths: usize,
+    /// Number of workspace-relative paths diffed between the recorded and
+    /// target revisions (plus previously dirty paths re-read).
+    pub changed_paths: usize,
+}
 
 type OutputSchemaSource = fn() -> Value;
 
 const OUTPUT_SCHEMAS: &[(&str, OutputSchemaSource)] = &[
+    ("update_paths", generate_output_schema::<UpdatePathsResult>),
+    (
+        "update_to_revision",
+        generate_output_schema::<UpdateToRevisionResult>,
+    ),
     (
         "analyze_diff",
         generate_output_schema::<brokk_bifrost_tools::diff_analysis::DiffAnalysisResult>,

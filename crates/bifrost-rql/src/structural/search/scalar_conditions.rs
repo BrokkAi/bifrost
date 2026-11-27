@@ -11,7 +11,6 @@ use brokk_bifrost_flow::scalar_state::{
     ScalarCallEffects, ScalarStateDerivation, ScalarTyping, declared_scalar_seeds, guard_decides,
     java_scalar_seeds,
 };
-use brokk_bifrost_php_analysis::analyzer::php::php_declared_scalar_types;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tree_sitter::Node;
@@ -20,7 +19,6 @@ use super::EXECUTION_DEPENDENT;
 use crate::analyzer::declared_scalar::{
     csharp_declared_scalar_types, go_declared_scalar_types, rust_declared_scalar_types,
 };
-use crate::analyzer::resolve_analyzer;
 use crate::analyzer::semantic::cfg_algorithms::{
     CfgAlgorithmBudget, CfgAlgorithmRequest, Dominators, dominators,
 };
@@ -35,7 +33,6 @@ use crate::analyzer::semantic::{
     SemanticGapSubject, SemanticValueKind, SourceMappingKind, ValueId,
 };
 use crate::analyzer::{Language, ProjectFile, WorkspaceAnalyzer};
-use crate::analyzer::{kotlin_declared_scalar_types, scala_declared_scalar_types};
 use crate::cancellation::CancellationToken;
 use brokk_bifrost_flow::flow_state::{
     cleanup_has_retained_destination, destructor_style_cleanup, gap_has_exit_only_control,
@@ -288,11 +285,10 @@ fn derive_scalar_states(
                 Language::Go => go_declared_scalar_types(procedure, prepared),
                 Language::CSharp => csharp_declared_scalar_types(procedure, prepared),
                 Language::Rust => rust_declared_scalar_types(procedure, prepared),
-                Language::Kotlin => kotlin_declared_scalar_types(procedure, prepared),
-                Language::Scala => scala_declared_scalar_types(procedure, prepared),
-                Language::Cpp => resolve_analyzer::<CppAnalyzer>(workspace.analyzer())
-                    .expect("C++ procedure is mounted on a C++ analyzer")
-                    .declared_scalar_types(file, procedure, prepared),
+                Language::Kotlin | Language::Scala | Language::Cpp => workspace
+                    .analyzer()
+                    .file_declared_scalar_types(file, procedure, prepared)
+                    .expect("procedure is mounted on its language's analyzer"),
                 _ => unreachable!("scalar declaration arm is exhaustive"),
             };
             let seeds = declared_scalar_seeds(procedure, declared);
@@ -303,18 +299,13 @@ fn derive_scalar_states(
                 &seeds.typing,
             )
         }
-        Language::Php => {
-            let declared = php_declared_scalar_types(procedure, prepared);
-            let seeds = declared_scalar_seeds(procedure, declared);
-            ScalarStateDerivation::derive_typed(
-                procedure,
-                effects,
-                &seeds.entry_facts,
-                &seeds.typing,
+        Language::Php | Language::Ruby => {
+            let declared = brokk_bifrost_analysis::analyzer::languages::language_support_for_hook(
+                language,
+                "declared_scalar_types",
             )
-        }
-        Language::Ruby => {
-            let declared = ruby_declared_scalar_types(procedure, prepared);
+            .and_then(|support| support.declared_scalar_types(procedure, prepared))
+            .expect("PHP and Ruby language support declares scalar types");
             let seeds = declared_scalar_seeds(procedure, declared);
             ScalarStateDerivation::derive_typed(
                 procedure,
@@ -2091,10 +2082,6 @@ impl ComposedConditions<'_> {
         })
     }
 }
-
-use brokk_bifrost_ruby_analysis::ruby_declared_scalar_types;
-
-use brokk_bifrost_cpp_analysis::analyzer::CppAnalyzer;
 
 #[cfg(test)]
 mod gap_relevance_tests {

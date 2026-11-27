@@ -65,7 +65,7 @@ fn native_foreign_keys_have_selective_or_unique_bounded_child_probes() {
         .unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap()
         .collect::<rusqlite::Result<Vec<_>>>().unwrap();
     assert_eq!(unit_blob_fk, ["lang", "seed_blob_id"]);
-    let tables = string_column(
+    let mut tables = string_column(
         &conn,
         "SELECT name FROM sqlite_schema WHERE type = 'table'
          AND (name LIKE 'resolution_%' OR name LIKE 'source_%'
@@ -79,6 +79,7 @@ fn native_foreign_keys_have_selective_or_unique_bounded_child_probes() {
               OR name = 'rust_crate_path_probes') AND ?1 = ''",
         "",
     );
+    tables.extend(RUST_WALK_EVIDENCE_TABLES.iter().map(ToString::to_string));
     assert_eq!(
         string_column(
             &conn,
@@ -184,7 +185,27 @@ fn native_foreign_keys_have_selective_or_unique_bounded_child_probes() {
                 }
                 foreign_keys.entry(id).or_default().push(column);
             }
+            let walk_evidence = RUST_WALK_EVIDENCE_TABLES.contains(&table.as_str());
+            if walk_evidence {
+                for index in string_column(
+                    &conn,
+                    "SELECT name FROM pragma_index_list(?1) WHERE partial=0",
+                    table,
+                ) {
+                    keys.push(string_column(
+                        &conn,
+                        "SELECT name FROM pragma_index_info(?1) ORDER BY seqno",
+                        &index,
+                    ));
+                }
+            }
             for (id, columns) in &foreign_keys {
+                if walk_evidence {
+                    assert!(
+                        keys.iter().any(|key| key.starts_with(columns)),
+                        "{table} FK {id} child columns {columns:?} lack an index prefix in {keys:?}",
+                    );
+                }
                 if table == "rust_crate_path_probes" {
                     let plan = conn
                         .prepare(
@@ -208,13 +229,15 @@ fn native_foreign_keys_have_selective_or_unique_bounded_child_probes() {
                     );
                     continue;
                 }
-                if matches!(
-                    table.as_str(),
-                    "csharp_using_publications"
-                        | "csharp_compilation_members"
-                        | "csharp_global_using_extent"
-                        | "csharp_compilation_using_coverage"
-                ) {
+                if walk_evidence
+                    || matches!(
+                        table.as_str(),
+                        "csharp_using_publications"
+                            | "csharp_compilation_members"
+                            | "csharp_global_using_extent"
+                            | "csharp_compilation_using_coverage"
+                    )
+                {
                     // Revision probes use the workspace prefix; a source content
                     // parent uses the full blob/site prefix. All must seek a
                     // declared child index rather than scan the child table.

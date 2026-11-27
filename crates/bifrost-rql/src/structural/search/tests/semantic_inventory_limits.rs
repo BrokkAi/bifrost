@@ -467,9 +467,11 @@ fn ruby_unpublished_outer_ensure_remains_incomplete() {
     );
 }
 
-#[test]
-#[hardwon("#13525: a lost witness deleted a reached endpoint and the query reported Complete")]
-fn value_flow_witness_retention_accounts_for_rendered_symbol_and_event_fields() {
+fn value_flow_projection_fixture() -> (
+    super::inline_project::BuiltInlineTestProject,
+    WorkspaceAnalyzer,
+    ValueFlowPlanRegistrationSet,
+) {
     use crate::analyzer::semantic::{
         CancellationToken, EvidenceCompleteness, OracleCallContext, ProofStatus, SemanticBudget,
         SemanticRequest, ValueFlowOracle, ValueFlowRelationKind,
@@ -570,6 +572,13 @@ fn value_flow_witness_retention_accounts_for_rendered_symbol_and_event_fields() 
             ValueFlowPlanRegistration::new(7, Arc::new(plan)),
         )
         .unwrap();
+    (project, workspace, registrations)
+}
+
+#[test]
+#[hardwon("#13525: a lost witness deleted a reached endpoint and the query reported Complete")]
+fn value_flow_witness_retention_accounts_for_rendered_symbol_and_event_fields() {
+    let (_project, workspace, registrations) = value_flow_projection_fixture();
     let mut query = CodeQuery::from_sexp(
         r#"(witness (value-flow :plan-ref test:retention (procedure-of (function :name "run"))))"#,
     )
@@ -851,7 +860,9 @@ const RESIDENT_LIMIT: usize = 6000;
 
 // Run the production executor without rendering/dropping its request ledger,
 // so the regression can compare actual resident work with surviving owners.
-fn retention_query_state(workspace: &WorkspaceAnalyzer) -> Box<QueryExecutionState<'_>> {
+pub(super) fn retention_query_state(workspace: &WorkspaceAnalyzer) -> Box<QueryExecutionState<'_>> {
+    let memory_budget = ExecutionMemoryBudget::unlimited();
+    let memory_peak = Arc::new(memory_budget.begin_scope_peak());
     Box::new(QueryExecutionState {
         sink_demand: None,
         analyzer: workspace.analyzer(),
@@ -859,14 +870,21 @@ fn retention_query_state(workspace: &WorkspaceAnalyzer) -> Box<QueryExecutionSta
         workspace: Some(workspace),
         cancellation: None,
         scope: CodeQueryExecutionScope::default(),
-        scanned_languages: HashSet::default(),
+        refused_differences: None,
+        authored_plan_prefix: Vec::new(),
+        capability_obligations: None,
+        refused_difference_global_clear: false,
+        scanned_languages: super::super::ScannedLanguages::default(),
         step_outputs: Vec::new(),
         candidate_sites: HashSet::default(),
         receiver_budget_override: None,
         budget: CodeQueryExecutionBudget::default(),
+        memory_budget,
+        memory_peak,
 
         depth_bound_status: None,
         depth_answers: Vec::new(),
+        seed_memo_enabled: true,
         seed_cache: CaptureScopedMemo::default(),
 
         seed_scan_ledger: SeedScanLedger::default(),
@@ -910,6 +928,7 @@ fn retention_query_state(workspace: &WorkspaceAnalyzer) -> Box<QueryExecutionSta
         call_shape_work: CodeQuerySemanticWork::default(),
         import_graph: None,
         import_graph_content: None,
+        import_refresh_refusal: None,
         direct_import_layer: None,
         direct_import_layer_content: None,
         deferred_derived_builds: HashSet::default(),
@@ -920,12 +939,16 @@ fn retention_query_state(workspace: &WorkspaceAnalyzer) -> Box<QueryExecutionSta
         access_mode: StructuralAccessMode::ScanOnly,
         access_failure: None,
         parallel_seed_budget: None,
+        java_write_sites: Default::default(),
         scheduler_workers: 1,
         reuse: ReuseVerdict::Content,
     })
 }
 
-fn run_retention_plan(query: &CodeQuery, state: &mut QueryExecutionState<'_>) -> PlanExecution {
+pub(super) fn run_retention_plan(
+    query: &CodeQuery,
+    state: &mut QueryExecutionState<'_>,
+) -> PlanExecution {
     let plan = select_physical_plan(query, UnionExecutionStrategy::Sequential, 1, 0)
         .expect("retention query plan");
     state.step_outputs = vec![0; plan.node_count()];
@@ -1037,7 +1060,7 @@ fn retained_relation_operands_and_provenance_keep_artifacts_charged() {
             // must not mask a missing outer-value classification.
             for row in &mut execution.rows {
                 for trace in &mut row.traces {
-                    trace.steps.clear();
+                    trace.steps = None;
                 }
                 if wrapped {
                     row.value = PipelineValue::CrossDomain(Box::new(
@@ -1073,12 +1096,20 @@ fn retained_relation_operands_and_provenance_keep_artifacts_charged() {
                 row.traces
                     .first_mut()
                     .expect("emitted row provenance")
-                    .steps
-                    .push(PipelineTraceStep {
-                        op: QueryStep::FileOf,
-                        value: trace_value,
-                        via: None,
-                    });
+                    .push_step(
+                        &state.memory_budget,
+                        &mut state.seed_cache,
+                        pipeline::retain_trace_step(
+                            &state.memory_budget,
+                            &mut SeedMemo::default(),
+                            &QueryStep::FileOf,
+                            0,
+                            trace_value,
+                            None,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
                 row.value = PipelineValue::File(file);
             }
             state.pin_rows_if_retaining(&execution.rows);
@@ -1155,19 +1186,27 @@ fn retained_relation_operands_and_provenance_keep_artifacts_charged() {
         .unwrap()
         .resolve_procedure_reference(reference)
         .expect("exact procedure reference resolves");
-    let value = PipelineValue::Semantic(SemanticPipelineValue::Procedure(procedure));
+    let value = PipelineValue::Semantic(SemanticPipelineValue::Procedure(Box::new(procedure)));
     let snapshot = pipeline_trace_value(&value).expect("production semantic snapshot");
     drop(value);
     assert!(state.semantic.as_ref().unwrap().resident_for_test().1 > 0);
     row.traces
         .first_mut()
         .expect("procedure provenance")
-        .steps
-        .push(PipelineTraceStep {
-            op: QueryStep::FileOf,
-            value: snapshot,
-            via: None,
-        });
+        .push_step(
+            &state.memory_budget,
+            &mut state.seed_cache,
+            pipeline::retain_trace_step(
+                &state.memory_budget,
+                &mut SeedMemo::default(),
+                &QueryStep::FileOf,
+                0,
+                snapshot,
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
     // A cross-domain wrapper around a reference is still handle-free. Its
     // production trace must not turn this into an unconditional pin either.
     row.value = PipelineValue::CrossDomain(Box::new(cross_domain::CrossDomainValue::CodeWitness(
@@ -1177,12 +1216,20 @@ fn retained_relation_operands_and_provenance_keep_artifacts_charged() {
     row.traces
         .first_mut()
         .unwrap()
-        .steps
-        .push(PipelineTraceStep {
-            op: QueryStep::FileOf,
-            value: wrapper_snapshot,
-            via: None,
-        });
+        .push_step(
+            &state.memory_budget,
+            &mut state.seed_cache,
+            pipeline::retain_trace_step(
+                &state.memory_budget,
+                &mut SeedMemo::default(),
+                &QueryStep::FileOf,
+                0,
+                wrapper_snapshot,
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
     state.pin_rows_if_retaining(&execution.rows);
     state.release_unreferenced_semantic_artifacts();
     assert_eq!(
@@ -1488,4 +1535,455 @@ fn field_macro_syntax_stops_are_reported_without_usages() {
             }),
         "{observed:#?}"
     );
+}
+
+#[test]
+#[hardwon(
+    "#15244: unit-only flow projection exposed complete status despite incomplete query execution"
+)]
+fn unit_only_flow_endpoint_matches_selector_after_incomplete_query() {
+    struct Truncated<F>(F);
+    impl<F: QueryRowsFinalizer> QueryRowsFinalizer for Truncated<F> {
+        type Output = F::Output;
+
+        fn unexecuted(self, detailed: DetailedCodeQueryResult) -> Self::Output {
+            self.0.unexecuted(detailed)
+        }
+
+        fn finish(
+            self,
+            mut rows: ExecutedQueryRows<'_>,
+            context: QueryFinalizationContext<'_, '_>,
+        ) -> Self::Output {
+            assert_eq!(rows.execution.rows.len(), 1);
+            let PipelineValue::Semantic(SemanticPipelineValue::FlowEndpoint(endpoint)) =
+                &rows.execution.rows[0].value
+            else {
+                panic!("expected flow endpoint");
+            };
+            assert_eq!(endpoint.public.status, CodeQueryFlowStatus::Complete);
+            rows.execution.mark_truncated();
+            push_pipeline_budget_diagnostic(&mut rows.diagnostics, &rows.state.budget);
+            self.0.finish(rows, context)
+        }
+    }
+
+    fn run<F: QueryRowsFinalizer>(
+        workspace: &WorkspaceAnalyzer,
+        flow_state: &brokk_bifrost_flow::FlowWorkspaceState,
+        analysis: &QueryAnalysisContext,
+        query: &CodeQuery,
+        finalizer: F,
+    ) -> F::Output {
+        let analyzer = workspace.analyzer();
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(analyzer);
+        execute_query_rows_with_finalizer(
+            analyzer,
+            scope.token(),
+            Some(&scope),
+            Some(workspace),
+            Some(flow_state.into()),
+            Some(analysis),
+            7,
+            query,
+            CodeQueryExecutionLimits::default(),
+            None,
+            None,
+            false,
+            UnionExecutionStrategy::Sequential,
+            1,
+            eager_structural_access_mode(),
+            OccurrenceDerivationOptions::IDENTITY_ONLY,
+            None,
+            None,
+            None,
+            CodeQueryExecutionScope::whole_workspace(),
+            None,
+            None,
+            EdgeTraversalCache::default(),
+            Truncated(finalizer),
+        )
+    }
+
+    let (_project, workspace, registrations) = value_flow_projection_fixture();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let analysis = QueryAnalysisContext::import_registrations_and_summaries(
+        &workspace,
+        7,
+        &ProtocolRegistrationSet::default(),
+        &[],
+        Some(&registrations),
+        &["test:retention".parse().unwrap()],
+        None,
+        &TaintResultRegistrationSet::default(),
+        &[],
+        QueryAnalysisValidationLimits::default(),
+        None,
+        flow.typestate_summaries(&workspace),
+    )
+    .unwrap();
+    let endpoint = r#"(value-flow :plan-ref test:retention (procedure-of (function :name "run")))"#;
+    for (source, status, reason) in [
+        (endpoint.to_owned(), "status", "reason"),
+        (
+            format!("(project :columns ((reason why) (status state) id) {endpoint})"),
+            "state",
+            "why",
+        ),
+        (
+            format!("(project :columns ((reason why) id) {endpoint})"),
+            "",
+            "why",
+        ),
+    ] {
+        let query = CodeQuery::from_sexp(&source).unwrap();
+        let only = run(&workspace, &flow, &analysis, &query, ProjectUnitOnlyRows);
+        let selector = run(&workspace, &flow, &analysis, &query, ProjectSelectorRows);
+        assert!(matches!(
+            only.completion,
+            CodeQueryCompletion::Incomplete { .. }
+        ));
+        assert_eq!(only.rows.len(), 1, "{:?}", only.diagnostics);
+        assert_eq!(only.rows[0].item, selector.unit.rows[0].item);
+        let fields = &only.rows[0].item.fields;
+        if !status.is_empty() {
+            assert!(fields.iter().any(|f| &*f.name == status
+                && f.value == UnitRowScalar::ConstrainedEnum("partial".into())));
+        }
+        assert!(fields.iter().any(|f| &*f.name == reason
+            && f.value == UnitRowScalar::String("query execution was incomplete".into())));
+    }
+}
+
+#[test]
+#[hardwon("#15312: reusing partial inbound reference hits lost the subtrahend's coverage")]
+fn except_replays_incomplete_inbound_reference_scan() {
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("p.py", "def target():\n    pass\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let mut state = retention_query_state(&workspace);
+    let analyzer = workspace.analyzer();
+    let unit = analyzer
+        .all_declarations()
+        .find(|unit| unit.identifier() == "target")
+        .expect("indexed target");
+    let scope = AnalyzerQueryScope::new(analyzer);
+    let gap = incomplete_diagnostic(
+        CodeQueryDiagnosticCode::ReferenceAnalysisFailed,
+        Incompleteness::Operational(DerivationExecutionCause::Provider),
+        "python",
+        "reference analysis could not inspect a candidate file".to_string(),
+        Vec::new(),
+    );
+    state
+        .reference_cache
+        .inbound
+        .read_mut(&memo_attribution(analyzer), |memo| {
+            memo.insert(
+                unit,
+                CachedReferenceScan {
+                    hits: Vec::new(),
+                    diagnostics: vec![gap],
+                    exhausted: false,
+                },
+            );
+        });
+    state.cache_profile = Some(QueryCacheProfile::default());
+    let query = CodeQuery::from_sexp(concat!(
+        "(except (union (file-of (language python (function))) ",
+        "(file-of (references-of (enclosing-decl (language python (function))))) ) ",
+        "(file-of (references-of (enclosing-decl (language python (function))))))",
+    ))
+    .unwrap();
+    let plan = select_physical_plan(&query, UnionExecutionStrategy::Sequential, 1, 0).unwrap();
+    state.step_outputs = vec![0; plan.node_count()];
+    let mut diagnostics = Vec::new();
+    let result = execute_plan(
+        &plan,
+        scope.token(),
+        plan.root(),
+        &mut state,
+        CodeQueryExecutionLimits::default(),
+        None,
+        &mut diagnostics,
+        &mut None,
+    );
+    assert!(result.rows.is_empty());
+    assert!(!result.is_truncated());
+    assert_eq!(state.cache_profile.unwrap().inbound_reference.hits, 2);
+    assert!(
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.branch == [1]
+                && diagnostic.code == CodeQueryDiagnosticCode::ReferenceAnalysisFailed
+        }),
+        "{diagnostics:#?}"
+    );
+}
+
+fn assert_solver_except_replays(
+    workspace: &WorkspaceAnalyzer,
+    analysis_context: &QueryAnalysisContext,
+    limits: CodeQueryExecutionLimits,
+    root_pattern: &str,
+    solver: &str,
+    diagnostic: CodeQueryDiagnosticCode,
+) -> CodeQuerySemanticWork {
+    let query = CodeQuery::from_sexp(&format!(
+        "(except (union (file-of {root_pattern}) (file-of {solver})) (file-of {solver}))"
+    ))
+    .expect("same solver root in two real Except operands");
+    let plan = select_physical_plan(&query, UnionExecutionStrategy::Sequential, 1, 0).unwrap();
+    let mut state = retention_query_state(workspace);
+    state.step_outputs = vec![0; plan.node_count()];
+    state.semantic = Some(SemanticQueryContext::new_with_analysis(
+        workspace,
+        None,
+        limits.semantic,
+        limits.typestate,
+        limits.value_flow,
+        limits.taint,
+        7,
+        Some(analysis_context),
+        workspace.analyzer().active_semantic_model_snapshot(),
+        None,
+        None,
+        type_flow::CodeQueryRootAllotment::from_execution_limits(&limits),
+    ));
+    let token = AnalyzerQueryScope::with_active_semantic_model_snapshot(
+        state.analyzer,
+        state.analyzer.active_semantic_model_snapshot(),
+    );
+
+    // Keep the real artifact live over the two operands, as an enclosing
+    // handle-bearing row would. The counters must show a request-local hit.
+    let [file]: [ProjectFile; 1] = workspace.analyzer().analyzed_files().try_into().unwrap();
+    let context = state.semantic.as_mut().unwrap();
+    let held_artifact = context.materialized_outcome(&file).unwrap();
+    assert!(held_artifact.available_value().is_some());
+    context.take_diagnostics();
+    state.set_pinned_row_artifacts(1);
+
+    let mut diagnostics = Vec::new();
+    let result = execute_plan(
+        &plan,
+        token.token(),
+        plan.root(),
+        &mut state,
+        limits,
+        None,
+        &mut diagnostics,
+        &mut None,
+    );
+    let work = state.semantic.as_ref().unwrap().work();
+    let branches = diagnostics
+        .iter()
+        .filter(|item| item.code == diagnostic)
+        .map(|item| item.branch.clone())
+        .collect::<Vec<_>>();
+    assert!(branches.contains(&vec![0, 1]), "{diagnostics:#?}");
+    assert!(branches.contains(&vec![1]), "{diagnostics:#?}");
+    assert!(result.rows.is_empty(), "{diagnostics:#?}");
+    drop(held_artifact);
+    work
+}
+
+#[test]
+#[hardwon(
+    "#15315: a value-flow solver hit must replay incompleteness in the consuming Except operand"
+)]
+fn value_flow_same_root_solver_hit_replays_the_rhs_budget_gap() {
+    let (_project, workspace, registrations) = value_flow_projection_fixture();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+    let plan_ref = "test:retention".parse().unwrap();
+    let context = QueryAnalysisContext::import_registrations_and_summaries(
+        &workspace,
+        7,
+        &ProtocolRegistrationSet::default(),
+        &[],
+        Some(&registrations),
+        &[plan_ref],
+        None,
+        &TaintResultRegistrationSet::default(),
+        &[],
+        QueryAnalysisValidationLimits::default(),
+        None,
+        flow.typestate_summaries(&workspace),
+    )
+    .unwrap();
+    let mut limits = CodeQueryExecutionLimits::default();
+    limits.value_flow.solver_work.reached_states = 1;
+    let work = super::super::value_flow::with_icfg_value_flow_engine_for_test(|| {
+        assert_solver_except_replays(
+            &workspace,
+            &context,
+            limits,
+            r#"(language python (function :name "run"))"#,
+            r#"(value-flow :plan-ref test:retention
+                (procedure-of (language python (function :name "run"))))"#,
+            CodeQueryDiagnosticCode::ValueFlowSolverBudgetExhausted,
+        )
+        .value_flow
+    });
+    assert_eq!(work.solves, 1, "{work:#?}");
+    assert_eq!(work.cache_hits, 1, "{work:#?}");
+    assert_eq!(work.budget_exhausted_solves, 1, "{work:#?}");
+}
+
+#[test]
+#[hardwon(
+    "#15315: a typestate solver hit must replay incompleteness in the consuming Except operand"
+)]
+fn typestate_same_root_solver_hit_replays_the_rhs_budget_gap() {
+    use crate::analyzer::semantic::{AbstractObject, AccessPathRoot, ObjectCardinality};
+    use crate::structural::ProtocolRegistration;
+    use brokk_bifrost_flow::typestate::{
+        BoundTypestateSubjectSpec, ProtocolEventKey, ProtocolExpectationKey, ProtocolSpec,
+        ProtocolStateKey, TypestateBindingContext, TypestateBindingPlan, TypestateBindingQuality,
+        TypestateEventBindingSpec, TypestateInitialSeedSpec, TypestateObjectRole,
+        TypestateObservationSite, TypestateSubjectClassKey, TypestateSubjectKey,
+        TypestateTerminalBindingSpec,
+    };
+    use std::sync::Arc;
+
+    let project = InlineTestProject::with_language(Language::TypeScript)
+        .file(
+            "main.ts",
+            "function acquire(): object { return {}; }\n\
+             function use(resource: object): void {}\n\
+             function close(resource: object): void {}\n\
+             function lifecycle(): void { const resource = acquire(); close(resource); use(resource); }\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let mut semantic =
+        SemanticQueryContext::new(&workspace, None, CodeQuerySemanticLimits::default());
+    let file = project.file("main.ts");
+    let outcome = semantic.materialized_outcome(&file).unwrap();
+    let artifact = outcome.available_value().unwrap();
+    let procedure = artifact
+        .procedures()
+        .iter()
+        .find(|procedure| {
+            procedure
+                .locator()
+                .declaration()
+                .segments()
+                .last()
+                .and_then(|part| part.name())
+                == Some("lifecycle")
+        })
+        .expect("the adapter lowered lifecycle");
+    let root = artifact.procedure_handle(procedure.id()).unwrap();
+    let procedure = root.semantics();
+    let [_, close, usage] = procedure.call_sites() else {
+        panic!("expected acquire, close, and use calls");
+    };
+    let object = AbstractObject::new(
+        AccessPathRoot::Value(root.value_handle(usage.arguments[0].value).unwrap()),
+        ObjectCardinality::Singleton,
+    )
+    .unwrap();
+    let subject_class = TypestateSubjectClassKey::new("resource").unwrap();
+    let subject = TypestateSubjectKey::for_object(subject_class.clone(), &object);
+    let protocol =
+        ProtocolSpec::from_json(include_bytes!("fixtures/resource-lifecycle.protocol.json"))
+            .unwrap()
+            .compile()
+            .unwrap();
+    let context = TypestateBindingContext::root();
+    let exact = TypestateBindingQuality::proven_unique();
+    let entry = TypestateObservationSite::program_point(
+        root.point_handle(procedure.entry_point()).unwrap(),
+        context.clone(),
+    );
+    let bindings = TypestateBindingPlan::try_new(
+        &protocol,
+        vec![BoundTypestateSubjectSpec::new(
+            subject_class,
+            object,
+            exact.clone(),
+        )],
+        vec![TypestateInitialSeedSpec::new(
+            subject.clone(),
+            ProtocolStateKey::new("unallocated").unwrap(),
+            entry.clone(),
+            TypestateObjectRole::MatchedValue,
+            exact.clone(),
+        )],
+        vec![
+            TypestateEventBindingSpec::new(
+                ProtocolEventKey::new("acquire").unwrap(),
+                subject.clone(),
+                entry,
+                0,
+                TypestateObjectRole::AllocationResult,
+                exact.clone(),
+            ),
+            TypestateEventBindingSpec::new(
+                ProtocolEventKey::new("close").unwrap(),
+                subject.clone(),
+                TypestateObservationSite::call_site(
+                    root.call_site_handle(close.id).unwrap(),
+                    context.clone(),
+                ),
+                0,
+                TypestateObjectRole::Argument,
+                exact.clone(),
+            ),
+            TypestateEventBindingSpec::new(
+                ProtocolEventKey::new("use").unwrap(),
+                subject.clone(),
+                TypestateObservationSite::call_site(
+                    root.call_site_handle(usage.id).unwrap(),
+                    context.clone(),
+                ),
+                0,
+                TypestateObjectRole::Argument,
+                exact.clone(),
+            ),
+        ],
+        vec![TypestateTerminalBindingSpec::new(
+            ProtocolExpectationKey::new("normal-exit-closed").unwrap(),
+            subject,
+            TypestateObservationSite::program_point(
+                root.point_handle(procedure.normal_exit_point()).unwrap(),
+                context,
+            ),
+            TypestateObjectRole::CurrentObject,
+            exact,
+        )],
+    )
+    .unwrap();
+    let reference: ProtocolRef = "test:resource-lifecycle".parse().unwrap();
+    let mut registrations = ProtocolRegistrationSet::default();
+    registrations
+        .register(
+            reference.clone(),
+            ProtocolRegistration::new(7, root, Arc::new(protocol), Arc::new(bindings)).unwrap(),
+        )
+        .unwrap();
+    let analysis = QueryAnalysisContext::new(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        7,
+        &registrations,
+        &[reference],
+    )
+    .unwrap();
+    let mut limits = CodeQueryExecutionLimits::default();
+    limits.typestate.solver_work.reached_states = 1;
+    let work = assert_solver_except_replays(
+        &workspace,
+        &analysis,
+        limits,
+        r#"(language typescript (function :name "lifecycle"))"#,
+        r#"(typestate :protocol-ref test:resource-lifecycle
+            (procedure-of (language typescript (function :name "lifecycle"))))"#,
+        CodeQueryDiagnosticCode::TypestateSolverBudgetExhausted,
+    )
+    .typestate;
+    assert_eq!(work.solves, 1, "{work:#?}");
+    assert_eq!(work.cache_hits, 1, "{work:#?}");
+    assert_eq!(work.budget_exhausted_solves, 1, "{work:#?}");
 }

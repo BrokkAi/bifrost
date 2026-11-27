@@ -239,6 +239,11 @@ fn declaration_sites_of(
     rust: &dyn RustFactSource,
     unit: &CodeUnit,
 ) -> Result<Vec<RustPlacedDeclaration>, RustCargoRouteError> {
+    // These persisted declaration coordinates cannot distinguish two mounts
+    // of the same source declaration.
+    if unit.has_multiple_rust_placements() {
+        return Err(RustCargoRouteError::Unavailable);
+    }
     let blob = rust
         .live_blobs()
         .oid_for_path(unit.source())
@@ -248,7 +253,7 @@ fn declaration_sites_of(
     Ok(facts
         .declaration_units
         .iter()
-        .filter(|(_, candidate)| candidate == unit)
+        .filter(|(_, candidate)| candidate == unit.physical_unit())
         .map(|(declaration, _)| RustPlacedDeclaration {
             rel_path: rel_path.clone(),
             blob,
@@ -257,11 +262,34 @@ fn declaration_sites_of(
         .collect())
 }
 
-/// The `CodeUnit`s that placed declarations declare.
+/// Project one physical declaration unit to its unique selected placement in
+/// `rust.code_units()`. Fails closed with [`RustCargoRouteError::Unavailable`]
+/// if the declaration is unplaced or has multiple placements that cannot be
+/// attributed from its physical coordinate alone.
+fn placed_unit_of(
+    rust: &dyn RustFactSource,
+    physical: &CodeUnit,
+) -> Result<CodeUnit, RustCargoRouteError> {
+    let key = physical.physical_declaration_key();
+    let mut placed = rust
+        .code_units()
+        .declarations_named(physical.source(), physical.identifier())
+        .into_iter()
+        .filter(|unit| unit.physical_declaration_key() == key);
+    let unit = placed.next().ok_or(RustCargoRouteError::Unavailable)?;
+    if placed.next().is_some() {
+        return Err(RustCargoRouteError::Unavailable);
+    }
+    Ok(unit)
+}
+
+/// The placed `CodeUnit`s that placed declarations declare.
 ///
 /// The file a row names is the one unit's file; a blob mounted at another path
-/// as well does not answer for it. The result is this call's own; nothing is
-/// retained.
+/// as well does not answer for it. Each physical declaration is projected to
+/// its unique selected placement so relocated traits and types keep their
+/// mounted identity, failing closed when placement is ambiguous. The result is
+/// this call's own; nothing is retained.
 fn units_at_declarations(
     rust: &dyn RustFactSource,
     sites: &[RustPlacedDeclaration],
@@ -276,13 +304,11 @@ fn units_at_declarations(
             continue;
         };
         let facts = rust.canonical_rust_hierarchy_source_facts(&file, keep_going)?;
-        units.extend(
-            facts
-                .declaration_units
-                .iter()
-                .filter(|(candidate, _)| candidate.get() == site.declaration)
-                .map(|(_, unit)| unit.clone()),
-        );
+        for (candidate, physical) in &facts.declaration_units {
+            if candidate.get() == site.declaration {
+                units.push(placed_unit_of(rust, physical)?);
+            }
+        }
     }
     Ok(units)
 }
@@ -345,18 +371,20 @@ fn aliases_denoting(
         }
         for file in live.paths_for_oid(blob) {
             let properties = rust.declaration_source_properties(&file, keep_going)?;
-            for (candidate, rows) in properties.iter() {
-                if candidate == unit
-                    || !rows
-                        .iter()
-                        .any(|property| property.kind == RustDeclarationKind::TypeAlias)
+            for candidate in rust.code_units().declarations(&file) {
+                let physical = candidate.physical_declaration_key();
+                if physical.as_unit() == unit.physical_unit()
+                    || !properties.get(&physical).is_some_and(|rows| {
+                        rows.iter()
+                            .any(|property| property.kind == RustDeclarationKind::TypeAlias)
+                    })
                 {
                     continue;
                 }
                 if canonical_rust_hierarchy_type(rust, token, candidate.clone())?.as_ref()
                     == Some(unit)
                 {
-                    denoting.push(candidate.clone());
+                    denoting.push(candidate);
                 }
             }
         }
@@ -648,7 +676,7 @@ fn member_declarations(
     facts
         .declaration_units
         .iter()
-        .filter_map(|(declaration, unit)| (unit == member).then_some(*declaration))
+        .filter_map(|(declaration, unit)| (unit == member.physical_unit()).then_some(*declaration))
         .collect()
 }
 
@@ -722,7 +750,11 @@ fn row_trait_of_impl_member(
         declaration: impl_fact.declaration.get(),
     };
     let traits = rust.rust_traits_of_impl(&impl_item)?;
-    let mut units = units_at_declarations(rust, &traits, &|| true)?;
+    let mut units = match units_at_declarations(rust, &traits, &|| true) {
+        Ok(units) => units,
+        Err(RustCargoRouteError::Unavailable) => return Ok(None),
+        Err(error) => return Err(error),
+    };
     units.sort();
     units.dedup();
     Ok(match units.as_slice() {
@@ -748,12 +780,9 @@ pub fn rust_implicit_impl_callers_for_file(
     file: &ProjectFile,
 ) -> Result<Vec<RustImplicitImplCallers>, RustCargoRouteError> {
     let facts = rust.canonical_rust_hierarchy_source_facts(file, &|| true)?;
-    let contexts = RustSourceContextIndex::new(facts.as_ref(), &|| true)?;
-    let types = facts
-        .types
-        .iter()
-        .map(|ty| (ty.occurrence, ty))
-        .collect::<HashMap<_, _>>();
+    let file_index = RustHierarchyFileIndex::new(rust, file, facts.as_ref(), &|| true)?;
+    let contexts = &file_index.contexts;
+    let types = &file_index.types;
     let mut result = Vec::new();
     for implementation in &facts.items.impls {
         let Some(trait_occurrence) = implementation.trait_type else {
@@ -765,11 +794,12 @@ pub fn rust_implicit_impl_callers_for_file(
         let trait_type = types[&trait_occurrence];
         let binder =
             contexts.primary_import_binder(facts.as_ref(), implementation.context, &|| true)?;
-        let workspace_trait = resolve_rust_hierarchy_source_ref(
+        let workspace_trait = resolve_rust_hierarchy_source_ref_in_placement(
             rust,
             token,
             file,
-            &contexts,
+            file_index.unique_placement_anchor(),
+            contexts,
             facts.as_ref(),
             implementation.context,
             &binder,
@@ -780,14 +810,17 @@ pub fn rust_implicit_impl_callers_for_file(
         if let Some(trait_unit) = &workspace_trait {
             let trait_facts =
                 rust.canonical_rust_hierarchy_source_facts(trait_unit.source(), &|| true)?;
-            let trait_index = RustHierarchyFileIndex::new(trait_facts.as_ref(), &|| true)?;
+            let trait_index = RustHierarchyFileIndex::new(
+                rust,
+                trait_unit.source(),
+                trait_facts.as_ref(),
+                &|| true,
+            )?;
             for trait_fact in &trait_facts.items.traits {
-                if trait_facts
-                    .declaration_units
-                    .iter()
-                    .any(|(declaration, unit)| {
-                        *declaration == trait_fact.declaration && unit == trait_unit
-                    })
+                if trait_index
+                    .declarations
+                    .get(&trait_fact.declaration)
+                    .is_some_and(|units| units.contains(trait_unit))
                     && let TraitMethodTable::Read { unit, methods, .. } =
                         read_trait_method_table(&trait_index, trait_fact)
                     && &unit == trait_unit
@@ -819,11 +852,12 @@ pub fn rust_implicit_impl_callers_for_file(
             if generic_impl_target_is_dependent(generic_parameters, target) {
                 None
             } else {
-                resolve_rust_hierarchy_source_ref(
+                resolve_rust_hierarchy_source_ref_in_placement(
                     rust,
                     token,
                     file,
-                    &contexts,
+                    file_index.unique_placement_anchor(),
+                    contexts,
                     facts.as_ref(),
                     implementation.context,
                     &binder,
@@ -842,31 +876,38 @@ pub fn rust_implicit_impl_callers_for_file(
             None
         };
         for child in &implementation.body_children {
-            for (_, unit) in facts
-                .declaration_units
-                .iter()
-                .filter(|(declaration, _)| Some(*declaration) == child.declaration)
-            {
+            let Some(declaration) = child.declaration else {
+                continue;
+            };
+            let Some(placed_units) = file_index.declarations.get(&declaration) else {
+                continue;
+            };
+            let unique_placement = placed_units.len() == 1;
+            for unit in placed_units {
                 if unit.is_function() {
-                    let mut candidates = trait_methods
-                        .iter()
-                        .filter(|method| method.name == unit.identifier())
-                        .map(|method| method.unit.clone())
-                        .collect::<Vec<_>>();
-                    candidates.sort();
-                    candidates.dedup();
-                    // Incomplete source, macro bodies and invalid impl members can
-                    // leave no unique authored trait member. Keep the fallback in
-                    // that case rather than assuming compiler-valid source.
-                    let implements = match candidates.as_slice() {
-                        [member] => Some(member.clone()),
-                        _ => None,
+                    let implements = if unique_placement {
+                        let mut candidates = trait_methods
+                            .iter()
+                            .filter(|method| method.name == unit.identifier())
+                            .map(|method| method.unit.clone())
+                            .collect::<Vec<_>>();
+                        candidates.sort();
+                        candidates.dedup();
+                        // Incomplete source, macro bodies and invalid impl members can
+                        // leave no unique authored trait member. Keep the fallback in
+                        // that case rather than assuming compiler-valid source.
+                        match candidates.as_slice() {
+                            [member] => Some(member.clone()),
+                            _ => None,
+                        }
+                    } else {
+                        None
                     };
                     result.push(RustImplicitImplCallers {
                         implements,
                         method: unit.clone(),
                         trait_name: trait_name.clone(),
-                        self_type: self_type.clone(),
+                        self_type: unique_placement.then(|| self_type.clone()).flatten(),
                     });
                 }
             }
@@ -888,7 +929,7 @@ pub fn rust_trait_for_impl_member(
     let declaration_ids: Vec<_> = facts
         .declaration_units
         .iter()
-        .filter_map(|(declaration, unit)| (unit == member).then_some(*declaration))
+        .filter_map(|(declaration, unit)| (unit == member.physical_unit()).then_some(*declaration))
         .collect();
     if declaration_ids.is_empty() {
         return Err(RustCargoRouteError::Unavailable);
@@ -930,10 +971,11 @@ pub fn rust_trait_for_impl_member(
             .get(&trait_type)
             .expect("published impl trait type has a type source fact");
         let binder = contexts.primary_import_binder(facts.as_ref(), impl_fact.context, &|| true)?;
-        let Some(candidate) = resolve_rust_hierarchy_source_ref(
+        let Some(candidate) = resolve_rust_hierarchy_source_ref_in_placement(
             rust,
             token,
             member.source(),
+            Some(member),
             &contexts,
             facts.as_ref(),
             impl_fact.context,
@@ -955,35 +997,263 @@ pub fn rust_trait_for_impl_member(
     Ok(resolved)
 }
 
+#[derive(Clone, Copy)]
+enum PackageLookupScope<'a> {
+    External,
+    OwnCrateLexical {
+        lexical_package: &'a str,
+        anchor_crate: Option<[u8; 32]>,
+    },
+    OwnCrateRoot {
+        anchor_crate: Option<[u8; 32]>,
+    },
+}
+
+struct RustLexicalAnchor<'a> {
+    lexical_package: &'a str,
+    crate_package: &'a str,
+    anchor_crate: Option<[u8; 32]>,
+}
+
+fn package_at_or_below(package: &str, prefix: &str) -> bool {
+    package == prefix
+        || package
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
+fn file_belongs_to_target_root(
+    rust: &dyn RustFactSource,
+    file: &ProjectFile,
+    root_file: &ProjectFile,
+) -> Result<bool, RustCargoRouteError> {
+    if file == root_file {
+        return Ok(true);
+    }
+    let routes = rust.file_routes(file, None)?;
+    let (owner_roots, _) = routes.owner_roots(file);
+    if !owner_roots.is_empty() {
+        return Ok(owner_roots.contains(root_file));
+    }
+    Ok(routes.target_roots(file).contains(root_file))
+}
+
+fn unit_belongs_to_target_root(
+    rust: &dyn RustFactSource,
+    unit: &CodeUnit,
+    root_file: &ProjectFile,
+    anchor_crate: Option<[u8; 32]>,
+) -> Result<bool, RustCargoRouteError> {
+    if unit.source() == root_file {
+        return Ok(true);
+    }
+    if let (Some(unit_crate), Some(anchor_crate)) = (unit.rust_placement_crate(), anchor_crate) {
+        return Ok(unit_crate == anchor_crate);
+    }
+    file_belongs_to_target_root(rust, unit.source(), root_file)
+}
+
 fn units_in_package(
     rust: &dyn RustFactSource,
     token: QueryToken<'_>,
     file: &ProjectFile,
     resolved_package: &str,
+    crate_package: &str,
+    scope: PackageLookupScope<'_>,
     name: &str,
 ) -> Result<Vec<CodeUnit>, RustCargoRouteError> {
-    let fq_name = join_rust_fqn(resolved_package, name);
-    let mut candidates: Vec<_> = rust.definitions(&fq_name).collect();
-    if !candidates.is_empty() {
-        candidates.sort();
-        candidates.dedup();
-        return Ok(candidates);
+    // When a relative/crate-rooted lookup (`crate::`, `self::`, `super::`)
+    // resolves at or below this file's `crate_package` and `file` uniquely
+    // belongs to a Cargo target root whose root package differs from
+    // `crate_package` (specifically `src/main.rs`, whose root and inline items
+    // live under `<crate>.main` rather than `<crate>`), resolve against that
+    // target root BEFORE `<crate>` so a sibling `src/lib.rs` never hijacks
+    // same-crate lookups from the binary target (#15122).
+    //
+    // A lexical (`self::`/`super::`/same-module) lookup that started at or
+    // below `root_package` and stayed at or below `root_package` is already
+    // target-qualified (`self::Worker` in `src/main.rs` is already
+    // `<crate>.main`, not `<crate>.main.main`), so it must not be remapped,
+    // though its lookup still filters to `root_file`'s target so a sibling
+    // `src/lib.rs` `mod main { ... }` cannot collide with `src/main.rs`.
+    // External crate paths (`pkg::Worker`) pass `External` and resolve
+    // `<crate>` directly.
+    let anchor_crate = match scope {
+        PackageLookupScope::External => None,
+        PackageLookupScope::OwnCrateLexical { anchor_crate, .. }
+        | PackageLookupScope::OwnCrateRoot { anchor_crate } => anchor_crate,
+    };
+    let mut lookup_package = resolved_package.to_owned();
+    let mut skip_direct_definitions = false;
+    let mut required_target_root: Option<ProjectFile> = None;
+    // An unplaced library crate root (`src/lib.rs`: `anchor_crate == None`,
+    // file name `lib.rs`, and `rust_package_name_with(file) == crate_package`)
+    // is already rooted at `crate_package` and does not need a `file_routes`
+    // read (which would also spuriously record partial-route evidence on
+    // unrelated `crate::` lookups). Placed declarations (`anchor_crate.is_some()`)
+    // and all other files (such as `src/main.rs`, `src/mod.rs`, or submodules)
+    // still resolve their Cargo target root (#15122).
+    let is_unplaced_lib_root = anchor_crate.is_none()
+        && file.rel_path().file_name().and_then(|name| name.to_str()) == Some("lib.rs")
+        && crate::declarations::rust_package_name_with(rust.crate_naming_caches(), file)
+            == crate_package;
+    if !matches!(scope, PackageLookupScope::External)
+        && !is_unplaced_lib_root
+        && !crate_package.is_empty()
+        && let Some(tail) = (resolved_package == crate_package)
+            .then_some("")
+            .or_else(|| {
+                resolved_package
+                    .strip_prefix(crate_package)
+                    .and_then(|rest| rest.strip_prefix('.'))
+            })
+    {
+        let routes = rust.file_routes(file, None)?;
+        let selected_root = anchor_crate
+            .and_then(|unit_key| routes.root_for_unit_key(unit_key))
+            .or_else(|| {
+                let (mut root_files, _) = routes.owner_roots(file);
+                if root_files.is_empty() {
+                    root_files = routes.target_roots(file);
+                }
+                (root_files.len() == 1).then(|| root_files.into_iter().next().unwrap())
+            });
+        if let Some(root_file) = selected_root.as_ref() {
+            let root_package =
+                crate::declarations::rust_package_name_with(rust.crate_naming_caches(), root_file);
+            let already_target_qualified = matches!(
+                scope,
+                PackageLookupScope::OwnCrateLexical { lexical_package, .. }
+                    if package_at_or_below(lexical_package, &root_package)
+                        && package_at_or_below(resolved_package, &root_package)
+            );
+            if root_package == crate_package {
+                if anchor_crate.is_some() {
+                    required_target_root = Some(root_file.clone());
+                }
+            } else if already_target_qualified {
+                required_target_root = Some(root_file.clone());
+            } else {
+                let target_package = if tail.is_empty() {
+                    root_package.clone()
+                } else {
+                    join_rust_fqn(&root_package, tail)
+                };
+                let target_fq = join_rust_fqn(&target_package, name);
+                let mut target_candidates = Vec::new();
+                for candidate in rust.definitions(&target_fq) {
+                    if unit_belongs_to_target_root(rust, &candidate, root_file, anchor_crate)? {
+                        target_candidates.push(candidate);
+                    }
+                }
+                if target_candidates.is_empty() && tail.is_empty() {
+                    let root_slice = std::slice::from_ref(root_file);
+                    for (target_file, target_name) in
+                        exported_targets_from_files(rust, token, root_slice, name)?
+                    {
+                        target_candidates.extend(
+                            rust.declarations_named(&target_file, &target_name)
+                                .into_iter()
+                                .filter(|unit| {
+                                    &target_file != root_file
+                                        || (unit.package_name() == root_package
+                                            && unit.short_name() == target_name)
+                                }),
+                        );
+                    }
+                    if target_candidates.is_empty() {
+                        target_candidates.extend(
+                            rust.declarations_named(root_file, name)
+                                .into_iter()
+                                .filter(|unit| {
+                                    unit.package_name() == root_package && unit.short_name() == name
+                                }),
+                        );
+                    }
+                    target_candidates.sort();
+                    target_candidates.dedup();
+                    // At `crate::<name>` for a unique binary root (`src/main.rs`),
+                    // never fall through to `src/lib.rs`'s `<crate>.<name>`.
+                    return Ok(target_candidates);
+                }
+                if !target_candidates.is_empty() {
+                    target_candidates.sort();
+                    target_candidates.dedup();
+                    return Ok(target_candidates);
+                }
+                // All direct definitions in this binary target already live at
+                // `target_package` (`<root_package>.<tail>`), searched above.
+                // Skip the direct `rust.definitions(resolved_package.name)`
+                // fallback so an unresolved or re-exported binary path (such as
+                // `crate::main::m::Worker`) can never collide with `src/main.rs`
+                // itself (`<crate>.main...`) or a sibling `src/lib.rs` (#15122).
+                required_target_root = Some(root_file.clone());
+                skip_direct_definitions = true;
+                if package_at_or_below(resolved_package, &root_package) {
+                    // Keep the module-file fallback strictly on `target_package`
+                    // (`<crate>.main.main...`) so `crate::main...` never scans
+                    // `src/main.rs` or its top-level submodules.
+                    lookup_package = target_package;
+                }
+            }
+        }
     }
 
-    let resolved_module = resolved_package.replace('.', "::");
+    if !skip_direct_definitions {
+        let fq_name = join_rust_fqn(&lookup_package, name);
+        let mut candidates = Vec::new();
+        for unit in rust.definitions(&fq_name) {
+            if let Some(root) = required_target_root.as_ref()
+                && !unit_belongs_to_target_root(rust, &unit, root, anchor_crate)?
+            {
+                continue;
+            }
+            candidates.push(unit);
+        }
+        if !candidates.is_empty() {
+            candidates.sort();
+            candidates.dedup();
+            return Ok(candidates);
+        }
+    }
+
+    let resolved_module = lookup_package.replace('.', "::");
     let mut candidates = Vec::new();
-    let module_files = resolve_module_files(rust, token, file, &resolved_module)?;
-    candidates.extend(units_from_export_targets(
-        rust,
-        exported_targets_from_files(rust, token, &module_files, name)?.into_iter(),
-    ));
+    let mut module_files = resolve_module_files(rust, token, file, &resolved_module)?;
+    if let Some(root) = required_target_root.as_ref() {
+        let mut target_files = Vec::with_capacity(module_files.len());
+        for module_file in module_files {
+            if file_belongs_to_target_root(rust, &module_file, root)? {
+                target_files.push(module_file);
+            }
+        }
+        module_files = target_files;
+    }
+    for (target_file, target_name) in exported_targets_from_files(rust, token, &module_files, name)?
+    {
+        let same_module_file = module_files.contains(&target_file);
+        for unit in rust.declarations_named(&target_file, &target_name) {
+            if same_module_file
+                && let Some(root) = required_target_root.as_ref()
+                && !unit_belongs_to_target_root(rust, &unit, root, anchor_crate)?
+            {
+                continue;
+            }
+            candidates.push(unit);
+        }
+    }
 
     if candidates.is_empty() {
-        candidates.extend(
-            module_files
-                .iter()
-                .flat_map(|module_file| rust.declarations_named(module_file, name)),
-        );
+        for module_file in &module_files {
+            for unit in rust.declarations_named(module_file, name) {
+                if let Some(root) = required_target_root.as_ref()
+                    && !unit_belongs_to_target_root(rust, &unit, root, anchor_crate)?
+                {
+                    continue;
+                }
+                candidates.push(unit);
+            }
+        }
     }
 
     candidates.sort();
@@ -1011,27 +1281,49 @@ fn lexically_imported_units(
     token: QueryToken<'_>,
     file: &ProjectFile,
     binder: &ImportBinder,
-    lexical_package: &str,
+    anchor: &RustLexicalAnchor<'_>,
     reference: &str,
 ) -> Result<Vec<CodeUnit>, RustCargoRouteError> {
-    let crate_package =
-        crate::imports::rust_crate_root_package_with(rust.crate_naming_caches(), file);
+    let has_explicit = binder.bindings.iter().any(|(local_name, binding)| {
+        matches!(binding.kind, ImportKind::Named | ImportKind::Namespace) && local_name == reference
+    });
     let mut units = Vec::new();
     for (local_name, binding) in &binder.bindings {
-        let imported_name = match binding.kind {
-            ImportKind::Named if local_name == reference => {
-                binding.imported_name.as_deref().unwrap_or(reference)
+        let (module_specifier, imported_name) = match binding.kind {
+            ImportKind::Named if local_name == reference => (
+                binding.module_specifier.clone(),
+                binding
+                    .imported_name
+                    .as_deref()
+                    .unwrap_or(reference)
+                    .to_string(),
+            ),
+            ImportKind::Namespace if local_name == reference => {
+                let segments = brokk_bifrost_core::analyzer::symbol_path::parse_symbol_path(
+                    brokk_bifrost_core::analyzer::Language::Rust,
+                    &binding.module_specifier,
+                );
+                let Some((imported, module_segments)) = segments.split_last() else {
+                    continue;
+                };
+                if module_segments.is_empty() {
+                    continue;
+                }
+                (module_segments.join("::"), imported.clone())
             }
-            ImportKind::Glob => reference,
+            ImportKind::Glob if !has_explicit => {
+                (binding.module_specifier.clone(), reference.to_string())
+            }
             ImportKind::Named
+            | ImportKind::Glob
             | ImportKind::Namespace
             | ImportKind::Default
             | ImportKind::CommonJsRequire => continue,
         };
         let Some(resolved_package) = resolve_rust_module_path_with_crate(
-            lexical_package,
-            &crate_package,
-            &binding.module_specifier,
+            anchor.lexical_package,
+            anchor.crate_package,
+            &module_specifier,
         ) else {
             continue;
         };
@@ -1040,7 +1332,13 @@ fn lexically_imported_units(
             token,
             file,
             &resolved_package,
-            imported_name,
+            anchor.crate_package,
+            rust_module_specifier_scope(
+                &module_specifier,
+                anchor.lexical_package,
+                anchor.anchor_crate,
+            ),
+            &imported_name,
         )?);
     }
     units.sort();
@@ -1103,8 +1401,9 @@ struct PendingImplMember {
 struct RustHierarchyFileIndex<'facts> {
     facts: &'facts RustHierarchySourceFacts,
     contexts: RustSourceContextIndex,
-    declarations: HashMap<SourceDeclarationId, Vec<&'facts CodeUnit>>,
-    source_count_by_unit: HashMap<&'facts CodeUnit, usize>,
+    declarations: HashMap<SourceDeclarationId, Vec<CodeUnit>>,
+    unique_placement_anchor: Option<CodeUnit>,
+    source_count_by_unit: HashMap<CodeUnit, usize>,
     callables: HashMap<SourceDeclarationId, &'facts RustCallableSourceFact>,
     syntax: HashMap<SourceOccurrenceId, bool>,
     types: HashMap<SourceOccurrenceId, &'facts RustTypeSourceFact>,
@@ -1113,21 +1412,59 @@ struct RustHierarchyFileIndex<'facts> {
 }
 
 impl<'facts> RustHierarchyFileIndex<'facts> {
+    /// Return a placed unit from this file when every placed declaration in the
+    /// file shares one unique Rust Cargo placement. Multi-mounted files return
+    /// `None` so callers never pick an arbitrary mount.
+    fn unique_placement_anchor(&self) -> Option<&CodeUnit> {
+        self.unique_placement_anchor.as_ref()
+    }
+
     fn new(
+        rust: &dyn RustFactSource,
+        file: &ProjectFile,
         facts: &'facts RustHierarchySourceFacts,
         keep_going: &dyn Fn() -> bool,
     ) -> Result<Self, RustCargoRouteError> {
-        let mut declarations = HashMap::default();
-        let mut source_count_by_unit = HashMap::default();
+        let mut placed_by_physical: HashMap<
+            brokk_bifrost_core::analyzer::PhysicalDeclarationKey,
+            Vec<CodeUnit>,
+        > = HashMap::default();
+        for unit in rust.code_units().declarations(file) {
+            placed_by_physical
+                .entry(unit.physical_declaration_key())
+                .or_default()
+                .push(unit);
+        }
+        let mut declarations: HashMap<SourceDeclarationId, Vec<CodeUnit>> = HashMap::default();
+        let mut source_count_by_unit: HashMap<CodeUnit, usize> = HashMap::default();
+        let mut unique_placement_anchor: Option<CodeUnit> = None;
+        let mut placement_anchor_valid = true;
         for (declaration, unit) in &facts.declaration_units {
             if !keep_going() {
                 return Err(RustCargoRouteError::Cancelled);
             }
-            declarations
-                .entry(*declaration)
-                .or_insert_with(Vec::new)
-                .push(unit);
-            *source_count_by_unit.entry(unit).or_default() += 1;
+            if let Some(placed_units) = placed_by_physical.get(&unit.physical_declaration_key()) {
+                for placed in placed_units {
+                    if placement_anchor_valid {
+                        if placed.rust_placement_crate().is_none() {
+                            placement_anchor_valid = false;
+                            unique_placement_anchor = None;
+                        } else if let Some(existing) = &unique_placement_anchor {
+                            if !existing.at_same_rust_placement(placed) {
+                                placement_anchor_valid = false;
+                                unique_placement_anchor = None;
+                            }
+                        } else {
+                            unique_placement_anchor = Some(placed.clone());
+                        }
+                    }
+                    declarations
+                        .entry(*declaration)
+                        .or_default()
+                        .push(placed.clone());
+                    *source_count_by_unit.entry(placed.clone()).or_default() += 1;
+                }
+            }
         }
 
         let mut callables = HashMap::default();
@@ -1198,6 +1535,7 @@ impl<'facts> RustHierarchyFileIndex<'facts> {
             facts,
             contexts,
             declarations,
+            unique_placement_anchor,
             source_count_by_unit,
             callables,
             syntax,
@@ -1251,14 +1589,13 @@ fn read_trait_method_table(
         .map_or(&[][..], Vec::as_slice);
     let trait_units = trait_links
         .iter()
-        .copied()
         .filter(|unit| unit.is_class())
         .collect::<Vec<_>>();
     let trait_is_ambiguous = trait_units.len() != 1
         || trait_units.len() != trait_links.len()
         || trait_units
             .iter()
-            .any(|unit| source_count_by_unit[unit] != 1);
+            .any(|unit| source_count_by_unit[*unit] != 1);
     if trait_is_ambiguous {
         let mut members = Vec::new();
         for child in &trait_fact.body_children {
@@ -1267,13 +1604,7 @@ fn read_trait_method_table(
                 "function_item" | "function_signature_item"
             ) && let Some(links) = child.declaration.and_then(|id| declarations.get(&id))
             {
-                members.extend(
-                    links
-                        .iter()
-                        .copied()
-                        .filter(|unit| unit.is_function())
-                        .cloned(),
-                );
+                members.extend(links.iter().filter(|unit| unit.is_function()).cloned());
             }
         }
         return TraitMethodTable::Unnameable {
@@ -1314,14 +1645,13 @@ fn read_trait_method_table(
                 };
                 let method_units = method_links
                     .iter()
-                    .copied()
                     .filter(|unit| unit.is_function())
                     .collect::<Vec<_>>();
                 let method_is_ambiguous = method_units.len() != 1
                     || method_units.len() != method_links.len()
                     || method_units
                         .iter()
-                        .any(|unit| source_count_by_unit[unit] != 1);
+                        .any(|unit| source_count_by_unit[*unit] != 1);
                 if method_is_ambiguous {
                     complete = false;
                     unnameable_members.extend(method_units.into_iter().cloned());
@@ -1360,7 +1690,7 @@ fn read_trait_method_table(
                 methods.push(TraitMethod {
                     name: unit.identifier().to_string(),
                     arity: None,
-                    unit: (*unit).clone(),
+                    unit: unit.clone(),
                 });
             }
             "macro_invocation" => {
@@ -1433,7 +1763,8 @@ impl RustHierarchyIndex {
 
         for file in files {
             let source_facts = rust.canonical_rust_hierarchy_source_facts(file, &|| true)?;
-            let source_index = RustHierarchyFileIndex::new(source_facts.as_ref(), &|| true)?;
+            let source_index =
+                RustHierarchyFileIndex::new(rust, file, source_facts.as_ref(), &|| true)?;
             builder.record_common_file_facts(rust, token, file, &source_index)?;
             for impl_fact in &source_index.facts.items.impls {
                 if !source_index
@@ -1488,7 +1819,8 @@ impl RustHierarchyIndex {
 
         for (position, file) in files.iter().enumerate() {
             let source_facts = rust.canonical_rust_hierarchy_source_facts(file, &|| true)?;
-            let source_index = RustHierarchyFileIndex::new(source_facts.as_ref(), &|| true)?;
+            let source_index =
+                RustHierarchyFileIndex::new(rust, file, source_facts.as_ref(), &|| true)?;
             builder.record_common_file_facts(rust, token, file, &source_index)?;
             if let Some(namings) = namings.get(file) {
                 builder.account_item_macros(
@@ -1683,10 +2015,11 @@ impl RustHierarchyBuilder {
             impl_fact.context,
             &|| true,
         )?;
-        let Some(trait_unit) = resolve_rust_hierarchy_source_ref(
+        let Some(trait_unit) = resolve_rust_hierarchy_source_ref_in_placement(
             rust,
             token,
             file,
+            source_index.unique_placement_anchor(),
             &source_index.contexts,
             source_index.facts,
             impl_fact.context,
@@ -1774,10 +2107,11 @@ impl RustHierarchyBuilder {
         }
 
         let named = match subject {
-            ImplSubject::Resolve(binder) => resolve_rust_hierarchy_source_ref(
+            ImplSubject::Resolve(binder) => resolve_rust_hierarchy_source_ref_in_placement(
                 rust,
                 token,
                 file,
+                source_index.unique_placement_anchor(),
                 &source_index.contexts,
                 source_index.facts,
                 impl_fact.context,
@@ -1790,13 +2124,17 @@ impl RustHierarchyBuilder {
                 },
             )?,
             ImplSubject::Row(declaration) => {
-                let mut units =
-                    units_at_declarations(rust, std::slice::from_ref(declaration), &|| true)?;
-                units.sort();
-                units.dedup();
-                match units.as_slice() {
-                    [unit] => Some(unit.clone()),
-                    _ => None,
+                match units_at_declarations(rust, std::slice::from_ref(declaration), &|| true) {
+                    Ok(mut units) => {
+                        units.sort();
+                        units.dedup();
+                        match units.as_slice() {
+                            [unit] => Some(unit.clone()),
+                            _ => None,
+                        }
+                    }
+                    Err(RustCargoRouteError::Unavailable) => None,
+                    Err(error) => return Err(error),
                 }
             }
         };
@@ -1885,7 +2223,6 @@ impl RustHierarchyBuilder {
                         self.mark_source_impl_child_members_unenumerable(source_index, child);
                         continue;
                     };
-                    let member = *member;
                     if !member.is_function() || source_index.source_count_by_unit[member] != 1 {
                         self.unenumerable_traits.insert(trait_unit.clone());
                         self.mark_source_impl_child_members_unenumerable(source_index, child);
@@ -1945,7 +2282,7 @@ impl RustHierarchyBuilder {
                     self.pending.push(PendingImplMember {
                         owning_trait: trait_unit.clone(),
                         implementer: implementer.clone(),
-                        member: (*member).clone(),
+                        member: member.clone(),
                         name: member.identifier().to_string(),
                         arity: None,
                     });
@@ -1984,13 +2321,8 @@ impl RustHierarchyBuilder {
             return;
         };
         if let Some(links) = source_index.declarations.get(&declaration) {
-            self.unenumerable_members.extend(
-                links
-                    .iter()
-                    .filter(|unit| unit.is_function())
-                    .copied()
-                    .cloned(),
-            );
+            self.unenumerable_members
+                .extend(links.iter().filter(|unit| unit.is_function()).cloned());
         }
     }
 
@@ -2189,10 +2521,11 @@ impl RustHierarchyBuilder {
                 impl_fact.context,
                 &|| true,
             )?;
-            match resolve_rust_hierarchy_source_ref(
+            match resolve_rust_hierarchy_source_ref_in_placement(
                 rust,
                 token,
                 file,
+                source_index.unique_placement_anchor(),
                 &source_index.contexts,
                 source_index.facts,
                 impl_fact.context,
@@ -2401,7 +2734,7 @@ pub fn canonical_rust_hierarchy_type(
     }
     let properties = rust.declaration_source_properties(unit.source(), &|| true)?;
     let properties = properties
-        .get(&unit)
+        .get(&unit.physical_declaration_key())
         .ok_or(RustCargoRouteError::Unavailable)?;
     if !properties
         .iter()
@@ -2451,10 +2784,11 @@ pub fn canonical_rust_hierarchy_type(
             .get(&target)
             .expect("published alias target has a type source fact");
         let binder = contexts.visible_import_binder(&facts, alias.context, &|| true)?;
-        let Some(candidate) = resolve_rust_hierarchy_source_ref(
+        let Some(candidate) = resolve_rust_hierarchy_source_ref_in_placement(
             rust,
             token,
             unit.source(),
+            Some(&unit),
             &contexts,
             &facts,
             alias.context,
@@ -2479,11 +2813,67 @@ pub fn canonical_rust_hierarchy_type(
     Ok(resolved)
 }
 
+fn dotted_fq_name(fq: &brokk_bifrost_core::analyzer::fq_name::FqName) -> String {
+    fq.resolved_segments()
+        .map(|(segment, _)| segment)
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn rust_module_specifier_scope<'a>(
+    specifier: &str,
+    lexical_package: &'a str,
+    anchor_crate: Option<[u8; 32]>,
+) -> PackageLookupScope<'a> {
+    match brokk_bifrost_core::analyzer::symbol_path::parse_symbol_path(
+        brokk_bifrost_core::analyzer::Language::Rust,
+        specifier,
+    )
+    .first()
+    .map(String::as_str)
+    {
+        Some("crate") => PackageLookupScope::OwnCrateRoot { anchor_crate },
+        Some("self" | "super") => PackageLookupScope::OwnCrateLexical {
+            lexical_package,
+            anchor_crate,
+        },
+        _ => PackageLookupScope::External,
+    }
+}
+
+fn is_relative_rust_module_specifier(specifier: &str) -> bool {
+    !matches!(
+        rust_module_specifier_scope(specifier, "", None),
+        PackageLookupScope::External
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_rust_hierarchy_source_ref<F>(
     rust: &dyn RustFactSource,
     token: QueryToken<'_>,
     file: &ProjectFile,
+    contexts: &RustSourceContextIndex,
+    facts: &RustHierarchySourceFacts,
+    context: SourceOccurrenceId,
+    binder: &ImportBinder,
+    ty: &RustTypeSourceFact,
+    predicate: F,
+) -> Result<Option<CodeUnit>, RustCargoRouteError>
+where
+    F: Fn(&CodeUnit) -> Result<bool, RustCargoRouteError>,
+{
+    resolve_rust_hierarchy_source_ref_in_placement(
+        rust, token, file, None, contexts, facts, context, binder, ty, predicate,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_rust_hierarchy_source_ref_in_placement<F>(
+    rust: &dyn RustFactSource,
+    token: QueryToken<'_>,
+    file: &ProjectFile,
+    anchor: Option<&CodeUnit>,
     contexts: &RustSourceContextIndex,
     facts: &RustHierarchySourceFacts,
     context: SourceOccurrenceId,
@@ -2516,12 +2906,32 @@ where
     let name = terminal.name.as_str();
     let module_path = contexts.module_path(facts, context, &|| true)?;
     let local_module = module_path.join(".");
-    let file_package =
-        crate::declarations::rust_package_name_with(rust.crate_naming_caches(), file);
+    let placed_anchor = anchor.filter(|unit| unit.rust_placement_crate().is_some());
+    // Mounted declarations resolve relative and crate-rooted paths in their
+    // selected Cargo module + enclosing inline module ancestry (#15122),
+    // never the physical file stem.
+    let file_package = placed_anchor
+        .and_then(CodeUnit::rust_placement_module)
+        .map(dotted_fq_name)
+        .unwrap_or_else(|| {
+            crate::declarations::rust_package_name_with(rust.crate_naming_caches(), file)
+        });
+    let crate_package = placed_anchor
+        .and_then(CodeUnit::rust_placement_crate_root)
+        .map(dotted_fq_name)
+        .unwrap_or_else(|| {
+            crate::imports::rust_crate_root_package_with(rust.crate_naming_caches(), file)
+        });
     let lexical_package = if local_module.is_empty() {
         file_package
     } else {
         join_rust_fqn(&file_package, &local_module)
+    };
+    let anchor_crate = placed_anchor.and_then(CodeUnit::rust_placement_crate);
+    let lexical_anchor = RustLexicalAnchor {
+        lexical_package: &lexical_package,
+        crate_package: &crate_package,
+        anchor_crate,
     };
     let mut candidates = Vec::new();
     if let Some((head, tail)) = prefix.split_first() {
@@ -2529,12 +2939,10 @@ where
             .then(|| binder.bindings.get(&head.name))
             .flatten()
             .filter(|binding| matches!(binding.kind, ImportKind::Namespace));
-        let crate_package =
-            crate::imports::rust_crate_root_package_with(rust.crate_naming_caches(), file);
-        let package = if let Some(binding) = namespace {
+        let (package, scope) = if let Some(binding) = namespace {
             // The binder owns a semantic module identity. Resolve that base
             // through the shared helper, then append the source-owned tail.
-            resolve_rust_module_path_with_crate(
+            let package = resolve_rust_module_path_with_crate(
                 &lexical_package,
                 &crate_package,
                 &binding.module_specifier,
@@ -2547,31 +2955,149 @@ where
                     package.push_str(&segment.name);
                 }
                 package
-            })
+            });
+            (
+                package,
+                rust_module_specifier_scope(
+                    &binding.module_specifier,
+                    &lexical_package,
+                    anchor_crate,
+                ),
+            )
         } else {
             let segments: Vec<_> = prefix.iter().map(|segment| segment.name.as_str()).collect();
-            resolve_rust_module_segments_with_crate(&lexical_package, &crate_package, &segments)
+            let scope = if *leading_absolute {
+                PackageLookupScope::External
+            } else {
+                match segments.first().copied() {
+                    Some("crate") => PackageLookupScope::OwnCrateRoot { anchor_crate },
+                    Some("self" | "super") => PackageLookupScope::OwnCrateLexical {
+                        lexical_package: &lexical_package,
+                        anchor_crate,
+                    },
+                    _ => PackageLookupScope::External,
+                }
+            };
+            (
+                resolve_rust_module_segments_with_crate(
+                    &lexical_package,
+                    &crate_package,
+                    &segments,
+                ),
+                scope,
+            )
         };
         if let Some(package) = package {
-            candidates.extend(units_in_package(rust, token, file, &package, name)?);
+            candidates.extend(units_in_package(
+                rust,
+                token,
+                file,
+                &package,
+                &crate_package,
+                scope,
+                name,
+            )?);
         }
     } else if !leading_absolute {
         let short_name = join_rust_fqn(&local_module, name);
         candidates.extend(
             rust.declarations_named(file, name)
                 .into_iter()
-                .filter(|unit| unit.short_name() == short_name),
+                .filter(|unit| {
+                    unit.short_name() == short_name
+                        && placed_anchor.is_none_or(|placed| unit.at_same_rust_placement(placed))
+                }),
         );
-        candidates.extend(imported_units(rust, token, file, binder, name)?);
-        if candidates.is_empty() {
-            candidates.extend(lexically_imported_units(
-                rust,
-                token,
-                file,
-                binder,
-                &lexical_package,
-                name,
-            )?);
+        if let Some(_placed) = placed_anchor {
+            if candidates.is_empty() {
+                // An `include!()` file shares its mounted module with sibling
+                // declarations in the mounting file.
+                candidates.extend(units_in_package(
+                    rust,
+                    token,
+                    file,
+                    &lexical_package,
+                    &crate_package,
+                    PackageLookupScope::OwnCrateLexical {
+                        lexical_package: &lexical_package,
+                        anchor_crate,
+                    },
+                    name,
+                )?);
+            }
+            // Local/mounted module declarations and explicit named imports
+            // both take precedence over glob imports in Rust, even across
+            // relative vs external bindings. Split relative
+            // (`self`/`super`/`crate`) and external imports so relative paths
+            // anchor at the mounted module/crate root while external paths
+            // resolve through Cargo dependency bindings (`imported_units`)
+            // before falling back to lexical crate-name lookup.
+            let mut has_local_match = false;
+            for candidate in &candidates {
+                if predicate(candidate)? {
+                    has_local_match = true;
+                    break;
+                }
+            }
+            let has_explicit_import = binder.bindings.iter().any(|(local_name, binding)| {
+                matches!(binding.kind, ImportKind::Named | ImportKind::Namespace)
+                    && local_name == name
+            });
+            let skip_globs = has_local_match || has_explicit_import;
+            let mut relative_binder = ImportBinder::empty();
+            let mut external_binder = ImportBinder::empty();
+            for (local_name, binding) in &binder.bindings {
+                if skip_globs && matches!(binding.kind, ImportKind::Glob) {
+                    continue;
+                }
+                if is_relative_rust_module_specifier(&binding.module_specifier) {
+                    relative_binder
+                        .bindings
+                        .insert(local_name.clone(), binding.clone());
+                } else {
+                    external_binder
+                        .bindings
+                        .insert(local_name.clone(), binding.clone());
+                }
+            }
+            if !relative_binder.bindings.is_empty() {
+                candidates.extend(lexically_imported_units(
+                    rust,
+                    token,
+                    file,
+                    &relative_binder,
+                    &lexical_anchor,
+                    name,
+                )?);
+            }
+            if !external_binder.bindings.is_empty() {
+                let external_candidates =
+                    imported_units(rust, token, file, &external_binder, name)?;
+                if !external_candidates.is_empty() {
+                    candidates.extend(external_candidates);
+                } else {
+                    candidates.extend(lexically_imported_units(
+                        rust,
+                        token,
+                        file,
+                        &external_binder,
+                        &lexical_anchor,
+                        name,
+                    )?);
+                }
+            }
+        } else {
+            candidates.extend(imported_units(rust, token, file, binder, name)?);
+            if candidates.is_empty() {
+                candidates.extend(lexically_imported_units(
+                    rust,
+                    token,
+                    file,
+                    binder,
+                    &lexical_anchor,
+                    name,
+                )?);
+            }
         }
     }
     candidates.sort();

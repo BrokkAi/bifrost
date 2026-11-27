@@ -24,8 +24,8 @@ use brokk_bifrost_ruby::graph::extractor::{
     ruby_receiver_type, ruby_seed_assignment, ruby_seed_parameter_shadows, ruby_type_owner,
 };
 use brokk_bifrost_ruby::graph::resolver::{
-    ReceiverMode as RubyReceiverMode, ReceiverType as RubyReceiverType, RubySemanticIndex,
-    ruby_field_target as ruby_field_target_from_code_unit,
+    ReceiverMode as RubyReceiverMode, ReceiverType as RubyReceiverType, RubyRequireClosure,
+    RubySemanticIndex, ruby_field_target as ruby_field_target_from_code_unit,
 };
 use brokk_bifrost_ruby::graph::syntax::{
     block_positional_parameters as ruby_block_positional_parameters,
@@ -210,11 +210,16 @@ impl<'a> RubyDefinitionProvider<'a> {
         file: &ProjectFile,
     ) -> Option<HashSet<ProjectFile>> {
         let files = self.session.query_limited_rows(|limit| {
-            let Some(files) = semantic.visible_files_from_bounded(file, limit) else {
-                return LimitedQueryRows::incomplete(Vec::new(), limit);
-            };
-            let inspected = files.len();
-            LimitedQueryRows::complete(files.into_iter().collect(), inspected)
+            let closure = semantic.visible_files_from_bounded(file, limit);
+            if closure.partial {
+                // This provider's answers are evidence for proofs: a closed
+                // method table, an exact external call, a type-flow seed. A
+                // closure that stopped at an unindexed require target omits
+                // files, so it is the provider's own incompleteness and ends
+                // the session as unavailable.
+                return LimitedQueryRows::incomplete(Vec::new(), closure.rows.inspected);
+            }
+            closure.rows
         });
         (!files.is_empty()).then(|| files.into_iter().collect())
     }
@@ -2289,7 +2294,14 @@ pub(crate) fn resolve_ruby(
         },
         ruby,
     );
-    let Some(visible_files) = semantic.visible_files_from(file) else {
+    // A partial closure still resolves what the indexed files declare. The
+    // unindexed require target it stopped at is on the request's read
+    // completion, so the answer is reported incomplete and names that file.
+    let Some(RubyRequireClosure {
+        files: visible_files,
+        ..
+    }) = semantic.visible_files_from(file)
+    else {
         return no_definition(
             "ruby_source_facts_unavailable",
             "Canonical Ruby load closure is unavailable",
@@ -4291,7 +4303,11 @@ impl<'s, 'a> RubyLookupContext<'s, 'a> {
         let Some(yields) = ruby_method_yield_sites(callee_method) else {
             return Vec::new();
         };
-        let Some(callee_visible) = self.semantic.visible_files_from(callee.source()) else {
+        let Some(RubyRequireClosure {
+            files: callee_visible,
+            ..
+        }) = self.semantic.visible_files_from(callee.source())
+        else {
             return Vec::new();
         };
         let yield_contexts = yields

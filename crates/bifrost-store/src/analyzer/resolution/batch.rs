@@ -55,6 +55,12 @@ pub(super) trait BatchOperationReadProvider {
         &mut self,
         definitions: &[SemanticId],
     ) -> StoreResult<Option<Vec<SelectedTypedRow<LoweredMemberOwnerProperty>>>>;
+    fn classify_rust_unseeded_reference(
+        &mut self,
+        _reference: SemanticId,
+    ) -> StoreResult<Option<super::model::RustUnseededReferenceClassification>> {
+        Ok(None)
+    }
 }
 
 pub(super) trait BatchSelectionAccess {
@@ -6123,6 +6129,7 @@ struct SeedState {
     go_spelling_namespace: Option<ResolutionNamespace>,
     go_package_qualifier: bool,
     universe_namespace: Option<ResolutionNamespace>,
+    rust_root_classification_candidate: bool,
     completed: Vec<CompletedPath>,
     terminals: Vec<IncompleteTerminalPath>,
     incomplete_scope_search: bool,
@@ -6226,6 +6233,7 @@ impl DemandForwardBatchFrame {
                     go_spelling_namespace: None,
                     go_package_qualifier: false,
                     universe_namespace: None,
+                    rust_root_classification_candidate: false,
                     completed: Vec::new(),
                     terminals: Vec::new(),
                     incomplete_scope_search: false,
@@ -10841,6 +10849,15 @@ impl<'a, S: BatchResolutionFragmentSource + ?Sized> BatchResolutionEngine<'a, S>
                     .site_metadata()
                     .is_some_and(FactReferenceSiteMetadata::go_package_qualifier),
                 universe_namespace: universe_seed_namespace(request.seed()),
+                rust_root_classification_candidate: request.seed().language()
+                    == crate::analyzer::Language::Rust
+                    && request.seed().site_metadata().is_none_or(|meta| {
+                        matches!(
+                            meta.site_kind(),
+                            brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind::ImportDeclaration
+                                | brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind::TypeReference
+                        )
+                    }),
                 completed: Vec::new(),
                 terminals: Vec::new(),
                 incomplete_scope_search: false,
@@ -11083,14 +11100,14 @@ impl<'a, S: BatchResolutionFragmentSource + ?Sized> BatchResolutionEngine<'a, S>
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finish_seeded_reference_batch(
+    fn finish_seeded_reference_batch<'r, 't>(
         &self,
         seeds: Vec<SeedState>,
         metrics: ResolutionBatchMetrics,
         cancellation: &CancellationToken,
         mut cancelled: bool,
         mut completion_work: usize,
-        read_provider: Option<&mut dyn BatchOperationReadProvider>,
+        mut read_provider: Option<&'r mut (dyn BatchOperationReadProvider + 't)>,
         allowed_targets: Option<&HashSet<SemanticId>>,
     ) -> StoreResult<ReferenceBatchAnswer> {
         cancelled |= cancellation.is_cancelled();
@@ -11105,6 +11122,7 @@ impl<'a, S: BatchResolutionFragmentSource + ?Sized> BatchResolutionEngine<'a, S>
                         seed.language,
                         seed.universe_namespace,
                         seed.completed.is_empty() && !seed.incomplete_scope_search,
+                        seed.rust_root_classification_candidate,
                     )
                 })
                 .collect::<Vec<_>>()
@@ -11115,11 +11133,18 @@ impl<'a, S: BatchResolutionFragmentSource + ?Sized> BatchResolutionEngine<'a, S>
             cancellation,
             cancelled,
             &mut completion_work,
-            read_provider,
+            read_provider.as_deref_mut(),
             allowed_targets,
         )?;
         if !cancelled {
-            for (reference, language, namespace, exhausted_source_search) in universe_candidates {
+            for (
+                reference,
+                language,
+                namespace,
+                exhausted_source_search,
+                rust_root_classification_candidate,
+            ) in universe_candidates
+            {
                 if cancellation.is_cancelled() {
                     cancelled = true;
                     break;
@@ -11164,18 +11189,85 @@ impl<'a, S: BatchResolutionFragmentSource + ?Sized> BatchResolutionEngine<'a, S>
                     }
                     None => None,
                 };
-                let Some(entry) = entry else {
+                if let Some(entry) = entry
+                    && let Some(target) = self.source().intern_shared_name_digest(
+                        super::universe::identity_digest(entry),
+                        cancellation,
+                    )?
+                {
+                    resolved.answer = ResolutionAnswer::new(
+                        vec![target],
+                        Vec::new(),
+                        ResolutionCompletion::Complete,
+                    );
                     continue;
-                };
-                let Some(target) = self.source().intern_shared_name_digest(
-                    super::universe::identity_digest(entry),
-                    cancellation,
-                )?
-                else {
-                    continue;
-                };
-                resolved.answer =
-                    ResolutionAnswer::new(vec![target], Vec::new(), ResolutionCompletion::Complete);
+                }
+                if rust_root_classification_candidate
+                    && resolved.answer.completion() == &ResolutionCompletion::Complete
+                    && let Some(provider) = read_provider.as_deref_mut()
+                    && let Some(classification) =
+                        provider.classify_rust_unseeded_reference(reference)?
+                {
+                    use super::model::{
+                        LexicalChoiceCoverage, ResolutionIncompleteReason,
+                        RustUnseededReferenceClassification,
+                    };
+                    match classification {
+                        RustUnseededReferenceClassification::ExternDependencyOrSysroot => {
+                            let reason = ResolutionIncompleteReason::OpenBoundary {
+                                semantic: reference,
+                                status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+                            };
+                            resolved.answer = ResolutionAnswer::new(
+                                Vec::new(),
+                                Vec::new(),
+                                ResolutionCompletion::incomplete([reason]),
+                            )
+                            .with_lexical_choice_coverage(LexicalChoiceCoverage::Unknown(
+                                Box::new([reason]),
+                            ));
+                        }
+                        RustUnseededReferenceClassification::ExternUnknown => {
+                            let reason = ResolutionIncompleteReason::OpenBoundary {
+                                semantic: reference,
+                                status:
+                                    crate::analyzer::structural::BoundaryStatus::ExternalUnknown,
+                            };
+                            resolved.answer = ResolutionAnswer::new(
+                                Vec::new(),
+                                Vec::new(),
+                                ResolutionCompletion::incomplete([reason]),
+                            )
+                            .with_lexical_choice_coverage(LexicalChoiceCoverage::Unknown(
+                                Box::new([reason]),
+                            ));
+                        }
+                        RustUnseededReferenceClassification::Unclassified => {
+                            let reason = ResolutionIncompleteReason::UnsupportedSemantic(reference);
+                            resolved.answer = ResolutionAnswer::new(
+                                Vec::new(),
+                                Vec::new(),
+                                ResolutionCompletion::incomplete([reason]),
+                            )
+                            .with_lexical_choice_coverage(LexicalChoiceCoverage::Unknown(
+                                Box::new([reason]),
+                            ));
+                        }
+                        RustUnseededReferenceClassification::WorkspaceCrate { .. }
+                        | RustUnseededReferenceClassification::MacroDeclaredModule
+                        | RustUnseededReferenceClassification::OtherTargetDependency
+                        | RustUnseededReferenceClassification::LocalItem => {}
+                        RustUnseededReferenceClassification::PackDeclaredExtern { root } => {
+                            // The pack layer answers this root. The answer stays
+                            // complete and carries the classification as typed
+                            // evidence, so no consumer reads it as an untyped
+                            // empty answer.
+                            resolved.answer = resolved.answer.clone().with_lexical_choice_coverage(
+                                LexicalChoiceCoverage::PackDeclared(Box::new([root])),
+                            );
+                        }
+                    }
+                }
             }
         }
         if cancellation.is_cancelled() || cancelled {
@@ -13067,13 +13159,13 @@ fn prepare_reference_seed_completions(
     (prepared, cancelled || cancellation.is_cancelled())
 }
 
-fn select_seed_answers(
+fn select_seed_answers<'r, 't>(
     seeds: Vec<SeedState>,
     metrics: ResolutionBatchMetrics,
     cancellation: &CancellationToken,
     force_cancelled: bool,
     completion_work: &mut usize,
-    mut read_provider: Option<&mut dyn BatchOperationReadProvider>,
+    mut read_provider: Option<&'r mut (dyn BatchOperationReadProvider + 't)>,
     allowed_targets: Option<&HashSet<SemanticId>>,
 ) -> StoreResult<ReferenceBatchAnswer> {
     let mut answers = Vec::with_capacity(seeds.len());

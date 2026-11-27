@@ -26,6 +26,7 @@
 12778-rust-valuejoin-panic
 12956-nonnominal-trait-impls
 13081-deferred-owner-receiver
+13601-external-import-boundary
 13333-enum-variant-visibility
 13540-expected-result-coercion
 12964-impl-anonymous-owners
@@ -34,4 +35,16 @@
 13315-enum-variant-scope
 13934-discriminant-block-visibility
 13259-census-macro-paths
+12450-certified-gap-origin
+13019-literal-producers
+13019-fn-type-labels
 12159-closure-signatures
+14063-extern-crate-native-scope
+14196-textual-macro-scope-filter
+14196-extern-prelude-direct-resolve
+# Keep same-scope glob import demands alongside ordinary `use` leaves until selected namespace precedence resolves them, so per-file Rust resolution bundles change for unchanged source.
+14873-import-binding-namespace
+13019-3b-match-call-arg
+13019-3c-bool-logical-ops
+# Connect Rust `field_expression` runtime-value initializers (such as `&self.field`) to their member value slots instead of emitting `UnsupportedExpression` (#15458).
+15458-rust-closure-fn-once-field-borrow

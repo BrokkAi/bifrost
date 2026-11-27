@@ -325,6 +325,8 @@ fn declaration_name_node_for_line_range<'tree>(
     content: &str,
     support: Option<&'static dyn LanguageKnowledge>,
 ) -> Option<Node<'tree>> {
+    #[cfg(test)]
+    count_line_recovery(|work| work.calls += 1);
     if !node_lines_meet_range(root, range) {
         return None;
     }
@@ -342,6 +344,8 @@ fn declaration_name_node_for_line_range<'tree>(
     // visited node was a malloc per node (#3097).
     let mut cursor = root.walk();
     while let Some(node) = stack.pop() {
+        #[cfg(test)]
+        count_line_recovery(|work| work.descended += 1);
         if let Some((name_node, structural)) =
             declaration_name_node_from_fields(node, identifier, content, support)
         {
@@ -357,6 +361,8 @@ fn declaration_name_node_for_line_range<'tree>(
         if cursor.goto_first_child() {
             loop {
                 let child = cursor.node();
+                #[cfg(test)]
+                count_line_recovery(|work| work.inspected += 1);
                 // Children are in source order, so once one starts past the
                 // range's last line no later sibling meets the range either.
                 if child.start_position().row > range.end_line {
@@ -372,6 +378,32 @@ fn declaration_name_node_for_line_range<'tree>(
         }
     }
     best.map(|(_, _, _, name_node)| name_node)
+}
+
+/// The line recovery's work on this thread: the requests that reached it, the
+/// nodes it descended into, and the child nodes it inspected while scanning for
+/// the requested lines.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LineRecoveryWork {
+    calls: usize,
+    descended: usize,
+    inspected: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LINE_RECOVERY_WORK: std::cell::Cell<LineRecoveryWork> =
+        const { std::cell::Cell::new(LineRecoveryWork { calls: 0, descended: 0, inspected: 0 }) };
+}
+
+#[cfg(test)]
+fn count_line_recovery(update: impl FnOnce(&mut LineRecoveryWork)) {
+    LINE_RECOVERY_WORK.with(|cell| {
+        let mut work = cell.get();
+        update(&mut work);
+        cell.set(work);
+    });
 }
 
 /// Whether `node` spans a line of `range`, under either line convention.
@@ -933,40 +965,78 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().canonicalize().expect("canonical root");
         let file = ProjectFile::new(&root, "amalgamated.cpp");
-        let mut source = String::new();
-        for index in 0..8_000 {
-            source.push_str(&format!(
-                "int filler_{index}(int value) {{ return value; }}\n"
-            ));
-        }
-        let context = DeclarationNameRangeContext::new(&file, source.clone());
-        let unit = CodeUnit::new(file, crate::analyzer::CodeUnitType::Class, "", "Document");
-        let requests: Vec<(&CodeUnit, Range)> = (0..100)
-            .map(|index| {
-                (
-                    &unit,
-                    Range {
-                        start_byte: source.len() + index,
-                        end_byte: source.len() + index + 4,
-                        start_line: index * 70 + 1,
-                        end_line: index * 70 + 1,
-                    },
-                )
-            })
-            .collect();
-
-        let started = std::time::Instant::now();
-        let answers = context.name_ranges_for_declarations(&requests);
-        let elapsed = started.elapsed();
-
-        assert!(
-            answers.iter().all(Option::is_none),
-            "no filler declaration names Document: {answers:?}"
+        let unit = CodeUnit::new(
+            file.clone(),
+            crate::analyzer::CodeUnitType::Class,
+            "",
+            "Document",
         );
+        // The same 100 requests against files of `functions` one-line filler
+        // functions. Every request names lines within the first 7,000, and its
+        // byte offsets lie past the end of the file, so only the line recovery
+        // can place it.
+        let recover = |functions: usize| {
+            let mut source = String::new();
+            for index in 0..functions {
+                source.push_str(&format!(
+                    "int filler_{index}(int value) {{ return value; }}\n"
+                ));
+            }
+            let context = DeclarationNameRangeContext::new(&file, source.clone());
+            let requests: Vec<(&CodeUnit, Range)> = (0..100)
+                .map(|index| {
+                    (
+                        &unit,
+                        Range {
+                            start_byte: source.len() + index,
+                            end_byte: source.len() + index + 4,
+                            start_line: index * 70 + 1,
+                            end_line: index * 70 + 1,
+                        },
+                    )
+                })
+                .collect();
+            LINE_RECOVERY_WORK.with(|work| work.set(LineRecoveryWork::default()));
+            let answers = context.name_ranges_for_declarations(&requests);
+            assert!(
+                answers.iter().all(Option::is_none),
+                "no filler declaration names Document: {answers:?}"
+            );
+            LINE_RECOVERY_WORK.with(std::cell::Cell::get)
+        };
+
+        // Counting work replaces a wall-clock ceiling, which measured the host
+        // (#14777).
+        let work = recover(8_000);
+        let longer = recover(32_000);
+        eprintln!("line recovery for 100 requests: {work:?}; four times the file: {longer:?}");
+        // Every request must reach the line recovery, or the counts say nothing
+        // about its cost.
+        assert_eq!(
+            work.calls, 100,
+            "every request must reach the line recovery: {work:?}"
+        );
+        // Each request's lines hold at most two one-line filler functions of
+        // about ten named nodes each, plus the root. A descent that ignores the
+        // lines visits every function before them, thousands per request.
         assert!(
-            elapsed < std::time::Duration::from_secs(5),
-            "line recovery over {} requests took {elapsed:?}; expected a walk bounded to each request's lines",
-            requests.len()
+            work.descended <= 100 * 32,
+            "expected a descent bounded to each request's lines: {work:?}"
+        );
+        // The scan reads the root's children up to the first past each
+        // request's last line, one per line here, plus the children of the
+        // nodes it descends into; reading any of them twice exceeds this.
+        let scanned_lines: usize = (0..100).map(|index| index * 70 + 1 + 2).sum();
+        assert!(
+            work.inspected <= scanned_lines + 100 * 64,
+            "the requested lines allow {scanned_lines} children at the root plus the descended \
+             nodes' children: {work:?}"
+        );
+        // Lines past the last request's must cost nothing: neither the descent
+        // nor the scan for the requested lines may read them.
+        assert_eq!(
+            longer, work,
+            "line recovery work grew with lines no request names"
         );
     }
 

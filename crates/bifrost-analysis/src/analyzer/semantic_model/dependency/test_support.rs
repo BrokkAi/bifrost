@@ -71,6 +71,7 @@ pub enum HookBehavior {
 fn recording_hook(
     catalog: &SemanticPackCatalog,
     request: &AcquisitionRequest<'_>,
+    _release_selection: &crate::analyzer::semantic_model::SemanticModelReleaseSelection,
 ) -> Result<(), String> {
     let description = match request {
         AcquisitionRequest::GeneratedProduction(key) => {

@@ -64,7 +64,7 @@ pub(super) fn seal(
     let mut params = Vec::with_capacity(columns.len() + 1);
     params.push(&key as &dyn ToSql);
     params.extend(columns.iter().map(|(_, value)| *value));
-    let sealed = tx.prepare_cached(&sql)?.execute(params.as_slice())?;
+    let sealed = super::sealed_families::prepare_cached(tx, &sql)?.execute(params.as_slice())?;
     assert_eq!(
         sealed, 1,
         "{table} head {key_column} = {key} was not building when it was sealed"

@@ -2192,4 +2192,243 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn multi_analyzer_get_definitions_for_languages_isolates_delegates_and_records_reads() {
+        use crate::analyzer::multi_analyzer::{AnalyzerDelegate, MultiAnalyzer};
+        use crate::analyzer::read_ledger::{LookupKind, LookupQuestion, ReadKey, ReadLedger};
+        use crate::analyzer::{AnalyzerQueryScope, IAnalyzer, WorkspaceAnalyzer};
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        let root = tempfile::tempdir().unwrap();
+        let py_unit = declaration(root.path(), "app.py", &["pkg", "target"]);
+        let js_unit = declaration(root.path(), "app.js", &["pkg", "target"]);
+
+        let multi = MultiAnalyzer::new(BTreeMap::from([
+            (
+                Language::Python,
+                AnalyzerDelegate::new(SelectorIndex::new(root.path(), vec![py_unit.clone()])),
+            ),
+            (
+                Language::JavaScript,
+                AnalyzerDelegate::new(SelectorIndex::new(root.path(), vec![js_unit.clone()])),
+            ),
+        ]));
+
+        // Querying Python only returns Python's declaration and never touches JS.
+        let py_only = multi.get_definitions_for_languages(&[Language::Python], "pkg.target");
+        assert_eq!(py_only, vec![py_unit.clone()]);
+
+        // Querying an absent language returns empty without touching present delegates.
+        let csharp_only = multi.get_definitions_for_languages(&[Language::CSharp], "pkg.target");
+        assert!(csharp_only.is_empty());
+
+        // With an attached read ledger, scoped lookups record per-language
+        // LookupQuestion::Name entries for both present and absent requested
+        // languages, and never record unrelated languages or language: None.
+        let ledger = Arc::new(ReadLedger::default());
+        let js_ts = {
+            let _scope = AnalyzerQueryScope::with_read_ledger(&multi, Arc::clone(&ledger));
+            multi.get_definitions_for_languages(
+                &[Language::JavaScript, Language::TypeScript],
+                "pkg.target",
+            )
+        };
+        assert_eq!(js_ts, vec![js_unit]);
+
+        let keys = ledger.keys();
+        let recorded_langs: BTreeSet<Option<Language>> = keys
+            .iter()
+            .filter_map(|key| match key {
+                ReadKey::Lookup {
+                    kind: LookupKind::Definitions,
+                    question: LookupQuestion::Name { language, name },
+                    ..
+                } if name.as_ref() == "pkg.target" => Some(*language),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            recorded_langs,
+            BTreeSet::from([Some(Language::JavaScript), Some(Language::TypeScript)])
+        );
+
+        // Absent-language LookupKind::Definitions reads must replay as the empty
+        // digest when the language remains absent from the workspace, while a
+        // present delegate without a fact index continues to fail closed.
+        let ts_key = keys
+            .iter()
+            .find(|key| {
+                matches!(
+                    key,
+                    ReadKey::Lookup {
+                        kind: LookupKind::Definitions,
+                        question: LookupQuestion::Name {
+                            language: Some(Language::TypeScript),
+                            name,
+                        },
+                        ..
+                    } if name.as_ref() == "pkg.target"
+                )
+            })
+            .expect("TypeScript absent read recorded");
+        let ReadKey::Lookup {
+            kind,
+            question,
+            digest,
+        } = ts_key
+        else {
+            unreachable!();
+        };
+        let workspace_without_ts = WorkspaceAnalyzer::Multi(Box::new(multi));
+        assert_eq!(
+            crate::analyzer::read_verification::replay_lookup(
+                &workspace_without_ts,
+                *kind,
+                question,
+                crate::analyzer::read_verification::LookupReplayLimits::default(),
+                &crate::analyzer::read_verification::NoSummaryAnswers,
+            ),
+            Some(*digest),
+            "absent language definition read must replay cleanly as empty"
+        );
+
+        // If a later workspace adds a TypeScript delegate whose fact index is
+        // unavailable, replay must fail closed rather than returning empty.
+        let ts_unit = declaration(root.path(), "app.ts", &["pkg", "target"]);
+        let workspace_with_ts_no_index =
+            WorkspaceAnalyzer::Multi(Box::new(MultiAnalyzer::new(BTreeMap::from([(
+                Language::TypeScript,
+                AnalyzerDelegate::new(SelectorIndex::new(root.path(), vec![ts_unit])),
+            )]))));
+        assert_eq!(
+            crate::analyzer::read_verification::replay_lookup(
+                &workspace_with_ts_no_index,
+                *kind,
+                question,
+                crate::analyzer::read_verification::LookupReplayLimits::default(),
+                &crate::analyzer::read_verification::NoSummaryAnswers,
+            ),
+            None,
+            "present delegate without a fact index must still fail closed"
+        );
+    }
+
+    #[test]
+    fn default_get_definitions_for_languages_preserves_extensionless_cpp_headers() {
+        use crate::analyzer::{IAnalyzer, ProjectFile};
+
+        struct SingleLanguageCppStub {
+            inner: SelectorIndex,
+        }
+
+        impl CodeUnitIndex for SingleLanguageCppStub {
+            fn enclosing_code_unit(&self, file: &ProjectFile, range: &Range) -> Option<CodeUnit> {
+                self.inner.enclosing_code_unit(file, range)
+            }
+            fn enclosing_code_unit_for_lines(
+                &self,
+                file: &ProjectFile,
+                start_line: usize,
+                end_line: usize,
+            ) -> Option<CodeUnit> {
+                self.inner
+                    .enclosing_code_unit_for_lines(file, start_line, end_line)
+            }
+            fn all_declarations(&self) -> Box<dyn Iterator<Item = CodeUnit> + '_> {
+                self.inner.all_declarations()
+            }
+            fn languages(&self) -> BTreeSet<Language> {
+                BTreeSet::from([Language::Cpp])
+            }
+            fn project(&self) -> &dyn Project {
+                self.inner.project()
+            }
+            fn get_definitions(&self, fq_name: &str) -> Vec<CodeUnit> {
+                self.inner.get_definitions(fq_name)
+            }
+            fn direct_children(&self, code_unit: &CodeUnit) -> Vec<CodeUnit> {
+                self.inner.direct_children(code_unit)
+            }
+            fn ranges(&self, code_unit: &CodeUnit) -> Vec<Range> {
+                self.inner.ranges(code_unit)
+            }
+            fn get_skeleton(&self, code_unit: &CodeUnit) -> Option<String> {
+                self.inner.get_skeleton(code_unit)
+            }
+            fn get_skeleton_header(&self, code_unit: &CodeUnit) -> Option<String> {
+                self.inner.get_skeleton_header(code_unit)
+            }
+            fn get_source(&self, code_unit: &CodeUnit, include_comments: bool) -> Option<String> {
+                self.inner.get_source(code_unit, include_comments)
+            }
+            fn get_sources(
+                &self,
+                code_unit: &CodeUnit,
+                include_comments: bool,
+            ) -> BTreeSet<String> {
+                self.inner.get_sources(code_unit, include_comments)
+            }
+            fn search_definitions(&self, pattern: &str, auto_quote: bool) -> BTreeSet<CodeUnit> {
+                self.inner.search_definitions(pattern, auto_quote)
+            }
+            fn indexed_source_files(&self) -> crate::analyzer::QueryBatch<ProjectFile> {
+                self.inner.indexed_source_files()
+            }
+        }
+
+        impl IAnalyzer for SingleLanguageCppStub {
+            fn update_with_listing(
+                &self,
+                _changed_files: &BTreeSet<ProjectFile>,
+                _listing: Option<
+                    &brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing,
+                >,
+            ) -> Self {
+                unreachable!()
+            }
+            fn update_all(&self) -> Self {
+                unreachable!()
+            }
+            fn is_access_expression(
+                &self,
+                _file: &ProjectFile,
+                _start: usize,
+                _end: usize,
+            ) -> bool {
+                false
+            }
+            fn find_nearest_declaration(
+                &self,
+                _file: &ProjectFile,
+                _start: usize,
+                _end: usize,
+                _ident: &str,
+            ) -> Option<DeclarationInfo> {
+                None
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        // Extensionless C++ header indexed through an `#include`: its
+        // ProjectFile::language() is `Language::None`, while the analyzer's
+        // own language is `Language::Cpp`.
+        let header_unit = declaration(root.path(), "include/spin_mutex", &["tbb", "spin"]);
+        assert_eq!(header_unit.source().language(), Language::None);
+        let stub = SingleLanguageCppStub {
+            inner: SelectorIndex::new(root.path(), vec![header_unit.clone()]),
+        };
+
+        assert_eq!(
+            stub.get_definitions_for_languages(&[Language::Cpp], "tbb.spin"),
+            vec![header_unit],
+            "standalone C++ analyzer must preserve declarations in extensionless include-claimed headers"
+        );
+        assert!(
+            stub.get_definitions_for_languages(&[Language::Java], "tbb.spin")
+                .is_empty(),
+            "standalone C++ analyzer must return empty for unrelated languages"
+        );
+    }
 }

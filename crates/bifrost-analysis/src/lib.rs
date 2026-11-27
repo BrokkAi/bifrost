@@ -17,6 +17,9 @@ extern crate self as brokk_bifrost_analysis;
 pub mod inline_project;
 
 pub mod analyzer;
+pub mod program_point_selection;
+pub mod revision_input;
+pub mod site_context;
 
 #[cfg(test)]
 #[doc(hidden)]
@@ -44,6 +47,7 @@ pub use brokk_bifrost_core::define_identifier;
 pub use brokk_bifrost_core::git_file;
 pub use brokk_bifrost_core::gitblob;
 pub use brokk_bifrost_core::hash;
+pub use brokk_bifrost_core::heap_release;
 pub use brokk_bifrost_core::panic_report;
 pub use brokk_bifrost_core::path_normalization;
 pub use brokk_bifrost_core::profiling;
@@ -177,10 +181,10 @@ pub mod native_resolution_test_support {
 
     pub use crate::analyzer::resolution::*;
 
-    pub use crate::analyzer::store::python_unit_summaries::PythonSummaryAuthority;
-    pub use crate::analyzer::store::python_unit_summaries::PythonSummaryObservation;
     pub use crate::analyzer::store::python_unit_summaries::PythonSummaryProfile;
-    pub use crate::analyzer::store::python_unit_summaries::PythonSummaryReceipt;
+    pub use brokk_bifrost_store_api::python_unit_summaries::PythonSummaryAuthority;
+    pub use brokk_bifrost_store_api::python_unit_summaries::PythonSummaryObservation;
+    pub use brokk_bifrost_store_api::python_unit_summaries::PythonSummaryReceipt;
 
     pub use crate::analyzer::usages::workspace_graph::SelectedWorkspaceUsageRankingBuildOutcome;
     pub use crate::analyzer::usages::workspace_graph::SelectedWorkspaceUsageRankingGraph;
@@ -237,7 +241,7 @@ pub mod native_resolution_test_support {
         publication: &crate::analyzer::store::python_unit_summaries::PythonEnvironmentPublication,
         project: &dyn crate::analyzer::Project,
         revision: i64,
-    ) -> crate::analyzer::store::Result<String> {
+    ) -> brokk_bifrost_store_api::error::Result<String> {
         with_python_native_operation(
             publication,
             project,
@@ -258,7 +262,7 @@ pub mod native_resolution_test_support {
         project: &dyn crate::analyzer::Project,
         revision: i64,
         session: &brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession,
-    ) -> crate::analyzer::store::Result<String> {
+    ) -> brokk_bifrost_store_api::error::Result<String> {
         with_python_native_operation_judged(
             publication,
             project,
@@ -287,7 +291,7 @@ pub mod native_resolution_test_support {
         publication: &crate::analyzer::store::python_unit_summaries::PythonEnvironmentPublication,
         project: &dyn crate::analyzer::Project,
         revision: i64,
-    ) -> crate::analyzer::store::Result<String> {
+    ) -> brokk_bifrost_store_api::error::Result<String> {
         with_python_native_operation(
             publication,
             project,
@@ -308,7 +312,7 @@ pub mod native_resolution_test_support {
         project: &dyn crate::analyzer::Project,
         revision: i64,
         targets: &[crate::CodeUnit],
-    ) -> crate::analyzer::store::Result<
+    ) -> brokk_bifrost_store_api::error::Result<
         crate::analyzer::store::resolution_operation::python_reverse::PythonNativeReverseResult,
     > {
         with_python_native_operation(
@@ -335,8 +339,8 @@ pub mod native_resolution_test_support {
             &crate::analyzer::store::resolution_operation::SelectedResolutionOperation<'_, '_>,
             i64,
             &crate::CancellationToken,
-        ) -> crate::analyzer::store::Result<T>,
-    ) -> crate::analyzer::store::Result<T> {
+        ) -> brokk_bifrost_store_api::error::Result<T>,
+    ) -> brokk_bifrost_store_api::error::Result<T> {
         with_python_native_operation_judged(
             publication,
             project,
@@ -365,35 +369,33 @@ pub mod native_resolution_test_support {
             i64,
             &crate::CancellationToken,
         ) -> (
-            crate::analyzer::store::Result<T>,
+            brokk_bifrost_store_api::error::Result<T>,
             crate::analyzer::reuse_verdict::ReuseVerdict,
         ),
-    ) -> crate::analyzer::store::Result<T> {
+    ) -> brokk_bifrost_store_api::error::Result<T> {
         let reads = crate::analyzer::tree_sitter_analyzer::ProjectReadRegistry::try_new(project)
             .ok_or_else(|| {
-                crate::analyzer::store::StoreError::new(
+                brokk_bifrost_store_api::error::StoreError::new(
                     "Python native helper Project cannot install a read recorder",
                 )
             })?;
         let mut verdict = crate::analyzer::reuse_verdict::ReuseVerdict::Content;
         let (result, _receipt) = reads.capture_judged(|| {
-            let result = (|| -> crate::analyzer::store::Result<T> {
+            let result = (|| -> brokk_bifrost_store_api::error::Result<T> {
             use crate::analyzer::store::resolution_operation::{
                 SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
             };
             use crate::analyzer::store::resolution_publication::{
                 ResolutionContentInput, ResolutionContentPublicationOutcome,
             };
-            use crate::analyzer::store::resolution_selection::{
-                SelectedResolutionContentMountRequest, SelectedResolutionLanguage,
-                SelectedResolutionOverlayMask,
-            };
+            use crate::analyzer::store::resolution_selection::{SelectedResolutionContentMountRequest, SelectedResolutionLanguage};
+use brokk_bifrost_store_api::selection::{SelectedResolutionOverlayMask};
             let summary = publication.selected_summary(revision)?.ok_or_else(|| {
-                crate::analyzer::store::StoreError::new("no selected Python environment summary")
+                brokk_bifrost_store_api::error::StoreError::new("no selected Python environment summary")
             })?;
             let mut snapshot = publication.snapshot.clone();
             snapshot.revision = revision;
-            let mut snapshots = crate::analyzer::store::WorkspaceSnapshots::default();
+            let mut snapshots = brokk_bifrost_store_api::snapshot::WorkspaceSnapshots::default();
             snapshots.insert("python".into(), snapshot.clone());
             let languages = [SelectedResolutionLanguage::new("python", Language::Python)];
             let cancellation = crate::CancellationToken::default();
@@ -414,12 +416,12 @@ pub mod native_resolution_test_support {
                 let file = project
                     .file_by_rel_path(std::path::Path::new(&rel_path))
                     .ok_or_else(|| {
-                        crate::analyzer::store::StoreError::new(format!(
+                        brokk_bifrost_store_api::error::StoreError::new(format!(
                             "native source is not in the selected Project: {rel_path}"
                         ))
                     })?;
                 let source = project.read_source(&file).map_err(|error| {
-                    crate::analyzer::store::StoreError::new(format!(
+                    brokk_bifrost_store_api::error::StoreError::new(format!(
                         "read selected native source {rel_path}: {error}"
                     ))
                 })?;
@@ -441,7 +443,7 @@ pub mod native_resolution_test_support {
                     &cancellation,
                 )?;
                 let ResolutionContentPublicationOutcome::Ready(content) = content else {
-                    return Err(crate::analyzer::store::StoreError::new(format!(
+                    return Err(brokk_bifrost_store_api::error::StoreError::new(format!(
                         "Python selected content: {content:?}"
                     )));
                 };
@@ -479,7 +481,7 @@ pub mod native_resolution_test_support {
                     verdict = action_verdict;
                     result
                 }
-                outcome => Err(crate::analyzer::store::StoreError::new(format!(
+                outcome => Err(brokk_bifrost_store_api::error::StoreError::new(format!(
                     "Python route selection: {outcome:?}"
                 ))),
             }
@@ -784,7 +786,9 @@ pub mod native_resolution_test_support {
             source,
             tree_sitter_go::LANGUAGE.into(),
             |file, source, tree| {
-                brokk_bifrost_go::declarations::parse_go_file(file, source, tree).resolution_facts
+                brokk_bifrost_go::declarations::try_parse_go_file(file, source, tree)
+                    .expect("Go differential fixture requires admitted package identity")
+                    .resolution_facts
             },
         )
     }

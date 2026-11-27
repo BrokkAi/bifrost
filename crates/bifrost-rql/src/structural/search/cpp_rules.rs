@@ -7,10 +7,9 @@
 
 use crate::analyzer::common::language_for_file;
 use crate::analyzer::usages::get_definition::parse_tree_for_language;
-use crate::analyzer::{ IAnalyzer, Language, ProjectFile, Range, resolve_analyzer};
+use crate::analyzer::{IAnalyzer, Language, ProjectFile, Range};
 use crate::hash::{HashMap, HashSet};
 use crate::query::CppRule;
-use brokk_bifrost_cpp::graph_support::CppSource;
 use brokk_bifrost_cpp::imports::{include_path_from_node, resolve_include_targets_with_index};
 use brokk_bifrost_cpp::structural::declarator_name_node;
 use tree_sitter::{Node, Tree};
@@ -419,7 +418,7 @@ fn missing_header_guard(
     if !is_header(file) || include_guard(root, source).is_some() {
         return Vec::new();
     }
-    let Some(cpp) = resolve_analyzer::<CppAnalyzer>(analyzer) else {
+    let Some(cpp) = analyzer.cpp_source() else {
         undecided.push(UndecidedSite::in_file(
             file,
             "no C/C++ analyzer resolves the header's includers",
@@ -626,5 +625,3 @@ fn inconsistent_sal(
         .map(|(node, _)| node_range(node))
         .collect()
 }
-
-use brokk_bifrost_cpp_analysis::analyzer::{CppAnalyzer};

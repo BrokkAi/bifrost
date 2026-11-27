@@ -485,33 +485,39 @@ fn hash_stored_rows(
     while let Some(row) = rows.next()? {
         encoded.clear();
         for index in 0..columns.len() {
-            match row.get_ref(index)? {
-                rusqlite::types::ValueRef::Null => encoded.push(0),
-                rusqlite::types::ValueRef::Integer(value) => {
-                    encoded.push(1);
-                    encoded.extend_from_slice(&value.to_le_bytes());
-                }
-                rusqlite::types::ValueRef::Real(value) => {
-                    encoded.push(2);
-                    encoded.extend_from_slice(&value.to_bits().to_le_bytes());
-                }
-                rusqlite::types::ValueRef::Text(value) => {
-                    encoded.push(3);
-                    encoded.extend_from_slice(&(value.len() as u64).to_le_bytes());
-                    encoded.extend_from_slice(value);
-                }
-                rusqlite::types::ValueRef::Blob(value) => {
-                    encoded.push(4);
-                    encoded.extend_from_slice(&(value.len() as u64).to_le_bytes());
-                    encoded.extend_from_slice(value);
-                }
-            }
+            append_fingerprint_cell(&mut encoded, row.get_ref(index)?);
         }
         digest.push(&encoded);
     }
     digest.push(b"end-table");
     Ok(())
 }
+
+fn append_fingerprint_cell(encoded: &mut Vec<u8>, cell: rusqlite::types::ValueRef<'_>) {
+    match cell {
+        rusqlite::types::ValueRef::Null => encoded.push(0),
+        rusqlite::types::ValueRef::Integer(value) => {
+            encoded.push(1);
+            encoded.extend_from_slice(&value.to_le_bytes());
+        }
+        rusqlite::types::ValueRef::Real(value) => {
+            encoded.push(2);
+            encoded.extend_from_slice(&value.to_bits().to_le_bytes());
+        }
+        rusqlite::types::ValueRef::Text(value) => {
+            encoded.push(3);
+            encoded.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            encoded.extend_from_slice(value);
+        }
+        rusqlite::types::ValueRef::Blob(value) => {
+            encoded.push(4);
+            encoded.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            encoded.extend_from_slice(value);
+        }
+    }
+}
+
+pub(super) use encode::flow_input_digest;
 
 /// The producer epoch of a lowerer's stored rows: the adapter, the IR
 /// schema, the configuration and the row encoding. The dependency
@@ -1334,6 +1340,9 @@ tables! {
         "procedure", "mapping", "locator", "kind", "ast_node",
     ] jsonb [] order "procedure, mapping";
     StatementEntries => "semantic_ir_statement_entries" [
+        "procedure", "ordinal", "source", "evidence", "point",
+    ] jsonb [] order "procedure, ordinal";
+    ProgramPointSources => "semantic_ir_program_point_sources" [
         "procedure", "ordinal", "source", "evidence", "point",
     ] jsonb [] order "procedure, ordinal";
     LoopSites => "semantic_ir_loop_sites" [

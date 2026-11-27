@@ -26,6 +26,10 @@ use crate::profiling;
 pub struct IndexWarmer {
     state: Mutex<IndexWarmerState>,
     idle: Condvar,
+    /// The index kinds this warmer may build: both, or only the structural
+    /// accelerators for a hosted resident server, whose query-index warm
+    /// publishes answer inputs and so runs before installation (#15007).
+    kinds: u8,
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub panic_before_next_warm: std::sync::atomic::AtomicBool,
@@ -150,9 +154,21 @@ fn spawn_index_warm(task: impl FnOnce() + Send + 'static) {
 
 impl IndexWarmer {
     pub fn new() -> Arc<Self> {
+        Self::with_kinds(QUERY | STRUCTURAL)
+    }
+
+    /// A warmer that never builds query indexes in the background, only the
+    /// structural accelerators, whose output follows from inputs already
+    /// published.
+    pub fn structural_only() -> Arc<Self> {
+        Self::with_kinds(STRUCTURAL)
+    }
+
+    fn with_kinds(kinds: u8) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(IndexWarmerState::default()),
             idle: Condvar::new(),
+            kinds,
             #[cfg(any(test, feature = "test-support"))]
             panic_before_next_warm: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -238,7 +254,12 @@ impl IndexWarmer {
                             carried
                                 .run(|| without_project_reads(|| current.warm_structural_indexes()))
                         },
-                        || carried.run(|| without_project_reads(|| current.warm_query_indexes())),
+                        || {
+                            if warmer.kinds & QUERY != 0 {
+                                carried
+                                    .run(|| without_project_reads(|| current.warm_query_indexes()));
+                            }
+                        },
                     );
                 }));
                 let mut state = warmer.state.lock().expect("index warmer lock poisoned");
@@ -279,8 +300,9 @@ impl IndexWarmer {
     }
 
     fn outstanding(&self, snapshot: &WorkspaceAnalyzer) -> u8 {
-        let kinds = (u8::from(!snapshot.query_indexes_warm()) * QUERY)
-            | (u8::from(!snapshot.structural_indexes_warm()) * STRUCTURAL);
+        let kinds = ((u8::from(!snapshot.query_indexes_warm()) * QUERY)
+            | (u8::from(!snapshot.structural_indexes_warm()) * STRUCTURAL))
+            & self.kinds;
         #[cfg(test)]
         let kinds = kinds
             | self

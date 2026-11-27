@@ -326,6 +326,34 @@ impl CSharpAnalyzer {
         Some(prepared)
     }
 
+    pub(crate) fn has_conditional_compilation(
+        &self,
+        token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+        file: &ProjectFile,
+        source: &str,
+    ) -> bool {
+        use brokk_bifrost_csharp::preprocessor::{PreprocessorScan, scan_preprocessor};
+
+        let prepared = self
+            .inner
+            .prepared_syntax_limited(token, file, source.len())
+            .ok()
+            .flatten();
+        if let Some((_, prepared)) = prepared
+            && (std::ptr::eq(prepared.source(), source) || prepared.source() == source)
+            && let Some(scan) = prepared
+                .preprocessor()
+                .and_then(|scan| scan.as_any().downcast_ref::<PreprocessorScan>())
+        {
+            // The owners can change decisions only after a conditional
+            // directive has been seen. Branch presence is independent of
+            // configured symbols, even though branch selection is not.
+            return !scan.branches.is_empty();
+        }
+        // Some callers supply source outside the indexed snapshot.
+        !scan_preprocessor(source).branches.is_empty()
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn identifier_candidate_query_executions_for_test(&self) -> usize {
@@ -1785,6 +1813,7 @@ impl CodeUnitIndex for CSharpAnalyzer {
     delegate_inner_methods! {
         fn owns_source_file(&self, file: &ProjectFile) -> bool;
         fn indexed_source_files(&self) -> brokk_bifrost_analysis::analyzer::QueryBatch<ProjectFile>;
+        fn known_refused_sources(&self) -> Vec<(Language, brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedFile)>;
     }
 
     delegate_inner_methods! {
@@ -1921,6 +1950,42 @@ impl CodeUnitIndex for CSharpAnalyzer {
 }
 
 impl IAnalyzer for CSharpAnalyzer {
+    fn catch_facts(
+        &self,
+        workspace: &dyn IAnalyzer,
+        file: &ProjectFile,
+        syntax: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+        catch: Range,
+        regions: &brokk_bifrost_core::analyzer::structural::conditional_regions::ConditionalRegions,
+    ) -> Option<CSharpCatchFacts> {
+        let scope =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_overlay(
+                self,
+                workspace.semantic_model_overlay_read().published(),
+            );
+        Some(csharp_catch_facts(
+            self,
+            scope.token(),
+            file,
+            syntax,
+            catch,
+            regions,
+        ))
+    }
+
+    fn resolve_attribute_type(
+        &self,
+        workspace: &dyn IAnalyzer,
+        token: brokk_bifrost_core::analyzer::query_token::QueryToken<'_>,
+        file: &ProjectFile,
+        source: &str,
+        attribute: tree_sitter::Node<'_>,
+    ) -> Option<CSharpAttributeTypeResolution> {
+        Some(resolve_csharp_attribute_type(
+            workspace, self, token, file, source, attribute,
+        ))
+    }
+
     fn certify_selected_source_file(
         &self,
         expected: &brokk_bifrost_analysis::analyzer::store::resolution_operation::SelectedSourceFileCertificate<'_>,
@@ -2492,7 +2557,35 @@ fn csharp_declares_instance_member(owner: tree_sitter::Node<'_>, name: &str, sou
     false
 }
 
+struct PreparedResultUse(brokk_bifrost_csharp::structural::CSharpCallResultUseIndex);
+
+impl brokk_bifrost_analysis::analyzer::usages::effects::PreparedCallResultUse
+    for PreparedResultUse
+{
+    fn at_span(
+        &self,
+        start_byte: usize,
+        end_byte: usize,
+    ) -> Result<
+        &brokk_bifrost_analysis::analyzer::CallResultUseSite,
+        brokk_bifrost_analysis::analyzer::CallResultUseOpenReason,
+    > {
+        self.0.at_span(start_byte, end_byte)
+    }
+}
+
 impl LanguageSupport for CSharpSupport {
+    fn prepare_call_result_use(
+        &self,
+        root: tree_sitter::Node<'_>,
+        source: &str,
+    ) -> Option<Box<dyn brokk_bifrost_analysis::analyzer::usages::effects::PreparedCallResultUse>>
+    {
+        Some(Box::new(PreparedResultUse(
+            brokk_bifrost_csharp::structural::CSharpCallResultUseIndex::new(root, source),
+        )))
+    }
+
     /// A C# listing omission matters at a source path, at a project file and at
     /// every MSBuild input, because those decide which sources the compilation
     /// holds. Both predicates are the guard's own, not a second list.

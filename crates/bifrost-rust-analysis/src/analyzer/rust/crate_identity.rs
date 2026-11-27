@@ -156,23 +156,54 @@ impl<'a> RustOverlayCrates<'a> {
         qualified_name: &str,
         namespace: RustReexportNamespace,
     ) -> Option<Arc<SemanticModelSymbol>> {
-        let root = qualified_name.split('.').next()?;
+        let mut segments = brokk_bifrost_core::analyzer::symbol_path::symbol_path_segments(
+            brokk_bifrost_core::analyzer::model::Language::Rust,
+            qualified_name,
+        );
+        let mut raw_identifier = false;
+        for segment in &mut segments {
+            let normalized =
+                brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(segment);
+            raw_identifier |= normalized != *segment;
+            *segment = normalized;
+        }
+        let root = segments.first().copied()?;
         if !self.publishes_crate_root(root) {
             return None;
         }
-        match self
-            .overlay?
-            .rust_reexport_lookup_recording(qualified_name, namespace)
+        // Canonical call evidence can use native separators while declaration
+        // facts use dots. Keep exact aliases first, then try the canonical
+        // structured path; neither conflicts nor missing route evidence may be
+        // bypassed by another spelling (#13869).
+        let canonical = segments.join(".");
+        // Escaping an identifier cannot name a different re-export route.
+        // Normalize before route evidence is consulted, not after a miss.
+        let reference = if raw_identifier {
+            canonical.as_str()
+        } else {
+            qualified_name
+        };
+        for spelling in
+            std::iter::once(reference).chain((canonical != reference).then_some(canonical.as_str()))
         {
-            RustReexportLookup::Bound { symbol } => return Some(symbol),
-            RustReexportLookup::MissingEvidence(_) => return None,
-            RustReexportLookup::Absent => {}
+            match self
+                .overlay?
+                .rust_reexport_lookup_recording(spelling, namespace)
+            {
+                RustReexportLookup::Bound { symbol } => return Some(symbol),
+                RustReexportLookup::MissingEvidence(_) => return None,
+                RustReexportLookup::Absent => {}
+            }
+            let matches = self
+                .overlay?
+                .symbols_named_in_family(spelling, "rust", namespace);
+            if !matches.records.is_empty() {
+                return matches.unique().filter(|symbol| {
+                    SemanticModelOverlay::symbol_is_visible_public(symbol, "rust")
+                });
+            }
         }
-        let symbol = self
-            .overlay?
-            .symbols_named_in_family(qualified_name, "rust", namespace)
-            .unique()?;
-        SemanticModelOverlay::symbol_is_visible_public(&symbol, "rust").then_some(symbol)
+        None
     }
 
     /// A path-call owner must be a type or module, never a value or macro.

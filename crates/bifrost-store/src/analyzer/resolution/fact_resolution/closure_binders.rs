@@ -20,7 +20,10 @@ use crate::analyzer::resolution::fact_source::{ClosureBinderContext, FormalFunct
 pub(super) enum ClosureBinderFill {
     /// The binder keeps its gap.
     Unfilled,
-    Filled(ResolutionSlotValue),
+    Filled {
+        values: Vec<ResolutionSlotValue>,
+        completion: ResolutionCompletion,
+    },
 }
 
 impl FactEvaluation<'_, '_> {
@@ -224,25 +227,107 @@ impl FactEvaluation<'_, '_> {
         let Some(written_state) = previous_states.get(&written_type.slot) else {
             return Ok(Some(Unfilled));
         };
+        let read = self.session.transfers_to_targets(&[written_type.slot])?;
+        let Some(rows) = self.accept_session_read(read) else {
+            return Ok(None);
+        };
+        let conditional_sources = rows
+            .iter()
+            .map(|row| row.get(self.session).row())
+            .filter(|transfer| {
+                transfer.kind() == ResolutionTypeTransferKind::ConditionalPayload
+                    && transfer.rule().target_slot() == written_type.slot
+            })
+            .map(|transfer| transfer.source_slot())
+            .collect::<Vec<_>>();
+        let head_slot = match conditional_sources.as_slice() {
+            [] => written_type.slot,
+            [source] => *source,
+            _ => return Ok(Some(Unfilled)),
+        };
+        let arg_owners = if head_slot == written_type.slot {
+            vec![head_slot]
+        } else {
+            vec![written_type.slot, head_slot]
+        };
         let read = self
             .session
-            .declared_type_arguments_for_owners(&[written_type.slot])?;
+            .declared_type_arguments_for_owners(&arg_owners)?;
         let Some(rows) = self.accept_session_read(read) else {
             return Ok(None);
         };
         if !rows.is_empty() {
             return Ok(Some(Unfilled));
         }
-        let Some(written_head) = self.selected_type_head_reference(written_type.slot)? else {
+        let read = self.session.type_arguments_for_applications(&[head_slot])?;
+        let Some(rows) = self.accept_session_read(read) else {
+            return Ok(None);
+        };
+        if !rows.is_empty() {
+            return Ok(Some(Unfilled));
+        }
+        let Some(written_head) = self.selected_type_head_reference(head_slot)? else {
             return Ok(None);
         };
         // A written type names a declaration through a reference. A primitive
-        // is seeded directly and names none.
+        // is seeded directly and names none. A non-generic external unindexed
+        // type carries only `ExternalDeclaredUnindexed` boundary evidence.
         let named = match written_head {
             Some(head) => {
                 let Some(head_answer) = self.closure_context_answer(head, answers) else {
                     return Ok(Some(Unfilled));
                 };
+                if head_answer.targets().is_empty()
+                    && let Some(head_boundaries) =
+                        external_declared_unindexed_boundaries(head_answer.completion())
+                {
+                    if external_declared_unindexed_boundaries(written_state.completion()).is_none()
+                    {
+                        return Ok(Some(Unfilled));
+                    }
+                    let mut allowed_identities = HashSet::default();
+                    for semantic in head_boundaries {
+                        let Some(identities) =
+                            self.session.rust_external_type_identities(semantic)?
+                        else {
+                            self.cancellation_observed = true;
+                            return Ok(None);
+                        };
+                        allowed_identities.extend(identities);
+                        if let Some((_, identity)) = self
+                            .session
+                            .context_identities
+                            .as_ref()
+                            .and_then(|identities| {
+                                identities.external_provider_type_identity(semantic)
+                            })
+                        {
+                            allowed_identities.insert(identity);
+                        }
+                    }
+                    let rule = call_result_instantiation_rule(
+                        context.binder,
+                        i64::from(written_type.indirection),
+                        i64::from(written_type.reference_indirection),
+                    );
+                    let mut values = Vec::with_capacity(written_state.possible_values().len());
+                    for value in written_state.possible_values() {
+                        if !allowed_identities.contains(&value.ty().identity()) {
+                            return Ok(Some(Unfilled));
+                        }
+                        match rule.apply(*value) {
+                            TypeTransferApplication::Value(transformed) => values.push(transformed),
+                            TypeTransferApplication::NoValue
+                            | TypeTransferApplication::IndirectionOutOfRange => {
+                                return Ok(Some(Unfilled));
+                            }
+                        }
+                    }
+                    return Ok(Some(ClosureBinderFill::Filled {
+                        values,
+                        completion: written_state.completion().clone(),
+                    }));
+                }
                 let ([named], ResolutionCompletion::Complete) =
                     (head_answer.targets(), head_answer.completion())
                 else {
@@ -332,7 +417,10 @@ impl FactEvaluation<'_, '_> {
             i64::from(written_type.reference_indirection),
         );
         Ok(Some(match rule.apply(value) {
-            TypeTransferApplication::Value(value) => ClosureBinderFill::Filled(value),
+            TypeTransferApplication::Value(value) => ClosureBinderFill::Filled {
+                values: vec![value],
+                completion: ResolutionCompletion::Complete,
+            },
             TypeTransferApplication::NoValue | TypeTransferApplication::IndirectionOutOfRange => {
                 Unfilled
             }
@@ -399,4 +487,25 @@ fn exact_singleton_value(state: &TypedFrontierState) -> Option<ResolutionSlotVal
         [value] => Some(*value),
         _ => None,
     }
+}
+
+/// The boundary identities when `completion` is non-empty `Incomplete` and
+/// every reason is an `ExternalDeclaredUnindexed` open boundary.
+fn external_declared_unindexed_boundaries(
+    completion: &ResolutionCompletion,
+) -> Option<Vec<SemanticId>> {
+    let ResolutionCompletion::Incomplete(reasons) = completion else {
+        return None;
+    };
+    let mut boundaries = Vec::new();
+    for reason in reasons.iter() {
+        match reason {
+            ResolutionIncompleteReason::OpenBoundary {
+                semantic,
+                status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
+            } => boundaries.push(*semantic),
+            _ => return None,
+        }
+    }
+    (!boundaries.is_empty()).then_some(boundaries)
 }

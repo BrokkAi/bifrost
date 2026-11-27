@@ -53,12 +53,8 @@ pub fn parsed_fixture_state<A: LanguageAdapter>(
     relative_path: &str,
     source: &str,
 ) -> Arc<FileState> {
-    let file = ProjectFile::new(
-        std::env::current_dir()
-            .expect("resolve producer fixture root")
-            .join("resolution-producer-fixture-does-not-touch-disk"),
-        relative_path,
-    );
+    let root = tempfile::tempdir().expect("resolve producer fixture root");
+    let file = ProjectFile::new(root.path(), relative_path);
     Arc::new(super::test_support::file_state_from_source(
         adapter, &file, source,
     ))

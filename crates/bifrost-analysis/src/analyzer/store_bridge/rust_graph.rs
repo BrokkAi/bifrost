@@ -13,7 +13,6 @@ use crate::analyzer::store::resolution_operation::graph_stage::{
     GraphStageResult,
 };
 use crate::analyzer::store::resolution_operation::*;
-use crate::analyzer::store::resolution_stage::SelectedResolutionStageOutcome;
 use crate::analyzer::store::*;
 use crate::hash::HashSet;
 use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
@@ -136,22 +135,9 @@ impl GraphStageAdapter for RustGraphStageAdapter<'_> {
             RustGraphStageUnit::OutsideCrates => Vec::new(),
         };
         let crate_files = files.iter().cloned().collect::<HashSet<_>>();
-        let context = match operation.rust_context_for_crate_files(
-            crate_keys.clone(),
-            &crate_files,
-            cancellation,
-        )? {
-            SelectedRustContextOutcome::Ready(context) => context,
-            SelectedRustContextOutcome::Cancelled => {
-                return Ok(SelectedResolutionOperationOutcome::Cancelled(
-                    cancelled_completion(),
-                ));
-            }
-        };
         let mut batches = Vec::new();
         let outcome = operation.stage_rust_reference_edge_batches_in_files(
             self.analyzer,
-            context,
             &crate_keys,
             &crate_files,
             maximum_batch_size,
@@ -187,7 +173,6 @@ pub trait RustGraphStageExt {
     fn stage_rust_reference_edge_batches_in_files(
         &self,
         analyzer: &dyn IAnalyzer,
-        context: SelectedResolutionContextSet,
         crate_keys: &[[u8; 32]],
         files: &HashSet<ProjectFile>,
         maximum_batch_size: usize,
@@ -235,7 +220,6 @@ impl RustGraphStageExt for SelectedResolutionOperation<'_, '_> {
     fn stage_rust_reference_edge_batches_in_files(
         &self,
         analyzer: &dyn IAnalyzer,
-        context: SelectedResolutionContextSet,
         crate_keys: &[[u8; 32]],
         files: &HashSet<ProjectFile>,
         maximum_batch_size: usize,
@@ -246,7 +230,7 @@ impl RustGraphStageExt for SelectedResolutionOperation<'_, '_> {
     ) -> Result<SelectedResolutionOperationOutcome<FactResolutionBatchSummary>> {
         let unit_files = files.iter().cloned().collect::<Vec<_>>();
         let mut rules = RustGraphUnitRules {
-            context: Some(context),
+            context: None,
             crate_keys,
             cancellation,
             frame,
@@ -307,40 +291,25 @@ impl GraphUnitRules for RustGraphUnitRules<'_> {
         files: &[ProjectFile],
         cancellation: &CancellationToken,
     ) -> Result<SelectedResolutionOperationOutcome<()>> {
-        // Macro answers and generated rows belong to this crate stage, not the
-        // workspace request. Admission witnesses remain request-owned.
-        operation.clear_selected_macro_walk_answers();
-        operation.clear_selected_macro_overlay()?;
-        if !operation.ensure_selected_rust_inputs(cancellation)? {
-            return Ok(SelectedResolutionOperationOutcome::Cancelled(
-                cancelled_completion(),
-            ));
-        }
-        let mut macro_files = files.iter().map(ProjectFile::rel_path).collect::<Vec<_>>();
-        let macro_item_hosts = operation.rust_macro_item_hosts(&macro_files)?;
-        for host in &macro_item_hosts {
-            if !macro_files.contains(&host.as_path()) {
-                macro_files.push(host.as_path());
+        match operation.prepare_rust_unit_macro_overlay_and_context(
+            self.crate_keys.to_vec(),
+            files,
+            cancellation,
+        )? {
+            SelectedResolutionOperationOutcome::Native(context) => {
+                self.context = Some(context);
+                Ok(SelectedResolutionOperationOutcome::Native(()))
+            }
+            SelectedResolutionOperationOutcome::Cancelled(reason) => {
+                Ok(SelectedResolutionOperationOutcome::Cancelled(reason))
+            }
+            SelectedResolutionOperationOutcome::Stale(reason) => {
+                Ok(SelectedResolutionOperationOutcome::Stale(reason))
+            }
+            SelectedResolutionOperationOutcome::Unavailable(reason) => {
+                Ok(SelectedResolutionOperationOutcome::Unavailable(reason))
             }
         }
-        Ok(
-            match operation
-                .prepare_selected_macro_frontiers_for_files(&macro_files, cancellation)?
-            {
-                SelectedResolutionStageOutcome::Ready => {
-                    SelectedResolutionOperationOutcome::Native(())
-                }
-                SelectedResolutionStageOutcome::Cancelled => {
-                    SelectedResolutionOperationOutcome::Cancelled(cancelled_completion())
-                }
-                SelectedResolutionStageOutcome::Stale(reason) => {
-                    SelectedResolutionOperationOutcome::Stale(reason)
-                }
-                SelectedResolutionStageOutcome::Unavailable(reason) => {
-                    SelectedResolutionOperationOutcome::Unavailable(reason)
-                }
-            },
-        )
     }
 
     fn prepare_file_context(

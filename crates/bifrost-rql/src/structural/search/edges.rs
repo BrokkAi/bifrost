@@ -177,21 +177,27 @@ impl SelectedEdgesOfTelemetry {
 /// reported, so one subject is derived once and one axis gap is reported once.
 #[derive(Default)]
 pub(super) struct EdgeTraversalCache {
+    pub(super) reporting: EdgeReportingState,
     inverse: CaptureScopedMemo<HashMap<CodeUnit, Arc<EdgeDerivationResult>>>,
     forward: CaptureScopedMemo<HashMap<ProjectFile, Arc<EdgeDerivationResult>>>,
     /// The selected inverse index of every language that registers one, built
     /// at most once per language per request.
     selected: CaptureScopedMemo<SelectedInverseEdgeCache>,
-    reported: HashSet<(String, CodeQueryDiagnosticCode)>,
-    reported_axes: HashSet<(Language, EdgeAxis)>,
-    #[cfg(any(test, feature = "test-support"))]
-    reported_selected_global: HashSet<(u64, SelectedGlobalIncompleteReason)>,
-    #[cfg(any(test, feature = "test-support"))]
-    reported_selected_local: HashSet<(CodeUnit, CodeQueryDiagnosticCode)>,
     #[cfg(any(test, feature = "test-support"))]
     selected_inverse: Option<Arc<SelectedReferenceInverseIndex>>,
     #[cfg(any(test, feature = "test-support"))]
     selected_java_telemetry: Option<SelectedEdgesOfTelemetry>,
+}
+
+#[derive(Default)]
+pub(super) struct EdgeReportingState {
+    reported: HashSet<(String, CodeQueryDiagnosticCode)>,
+    reported_axes: HashSet<(Language, EdgeAxis)>,
+    reported_inactive_cfg: HashSet<(String, bool, String, Option<u32>, String)>,
+    #[cfg(any(test, feature = "test-support"))]
+    reported_selected_global: HashSet<(u64, SelectedGlobalIncompleteReason)>,
+    #[cfg(any(test, feature = "test-support"))]
+    reported_selected_local: HashSet<(CodeUnit, CodeQueryDiagnosticCode)>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -358,6 +364,45 @@ impl EdgeTraversalCache {
         result: &EdgeDerivationResult,
         diagnostics: &mut Vec<CodeQueryDiagnostic>,
     ) {
+        for site in &result.advisory_inactive_cfg_sites {
+            if !self.reporting.reported_inactive_cfg.insert((
+                subject.to_string(),
+                false,
+                site.file.clone(),
+                site.line,
+                site.cfg_predicate.clone(),
+            )) {
+                continue;
+            }
+            diagnostics.push(super::QueryExecutionState::diagnostic(
+                analyzer,
+                CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                    origin_paths: super::DiagnosticOriginPaths::Global,
+                    ambiguity_sites: Vec::new(),
+                    has_non_utf8_refusal: false,
+                    refusal_sites: Default::default(),
+                    call_relation_facts: None,
+                    uses_omissions: Vec::new(),
+                    incompleteness: brokk_bifrost_rql::Incompleteness::Content,
+                    related: Vec::new(),
+                    source: None,
+                    code: CodeQueryDiagnosticCode::SemanticResultsOmitted,
+                    impact: CodeQueryDiagnosticImpact::Advisory,
+                    branch: Vec::new(),
+                    language: language.config_label(),
+                    message: format!(
+                        "candidate reference site to {subject} is inactive under the selected Rust cfg ({site})"
+                    ),
+                    exhausted_roots: Vec::new(),
+                    withheld_rows_path: None,
+                    step_index: None,
+                    step_op: None,
+                    no_rows_reason: None,
+                    cause_codes: Vec::new(),
+                }),
+                None,
+            ));
+        }
         let EdgeCompleteness::Incomplete { reasons } = &result.completeness else {
             return;
         };
@@ -385,10 +430,12 @@ impl EdgeTraversalCache {
                     // An unsupported axis is a property of the adapter, so it
                     // is reported once per language rather than once per
                     // subject.
-                    if !self.reported_axes.insert((language, *axis)) {
+                    if !self.reporting.reported_axes.insert((language, *axis)) {
                         continue;
                     }
                     diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: super::DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -409,6 +456,45 @@ impl EdgeTraversalCache {
                         withheld_rows_path: None,
  step_index: None, step_op: None, no_rows_reason: None, cause_codes: Vec::new(),
                     }));
+                }
+                EdgeIncompleteReason::InactiveCfgTarget(site) => {
+                    if !self.reporting.reported_inactive_cfg.insert((
+                        subject.to_string(),
+                        true,
+                        site.file.clone(),
+                        site.line,
+                        site.cfg_predicate.clone(),
+                    )) {
+                        continue;
+                    }
+                    diagnostics.push(super::QueryExecutionState::diagnostic(
+                        analyzer,
+                        CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                            origin_paths: super::DiagnosticOriginPaths::Global,
+                            ambiguity_sites: Vec::new(),
+                            has_non_utf8_refusal: false,
+                            refusal_sites: Default::default(),
+                            call_relation_facts: None,
+                            uses_omissions: Vec::new(),
+                            incompleteness: brokk_bifrost_rql::Incompleteness::Content,
+                            related: Vec::new(),
+                            source: None,
+                            code: CodeQueryDiagnosticCode::SemanticResultsOmitted,
+                            impact: CodeQueryDiagnosticImpact::Incomplete,
+                            branch: Vec::new(),
+                            language: language.config_label(),
+                            message: format!(
+                                "target {subject} is inactive under the selected Rust cfg ({site}); references under that configuration were not enumerated"
+                            ),
+                            exhausted_roots: Vec::new(),
+                            withheld_rows_path: None,
+                            step_index: None,
+                            step_op: None,
+                            no_rows_reason: None,
+                            cause_codes: Vec::new(),
+                        }),
+                        None,
+                    ));
                 }
                 EdgeIncompleteReason::NoStructuralAdapter
                 | EdgeIncompleteReason::UsageListingTruncated
@@ -445,10 +531,12 @@ impl EdgeTraversalCache {
                         _ => None,
                     };
                     let code = CodeQueryDiagnosticCode::EdgeDerivationIncomplete;
-                    if !self.reported.insert((subject.to_string(), code)) {
+                    if !self.reporting.reported.insert((subject.to_string(), code)) {
                         continue;
                     }
                     diagnostics.push(super::QueryExecutionState::diagnostic(analyzer, CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: super::DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -487,7 +575,11 @@ impl EdgeTraversalCache {
         let mut subject_local = Vec::new();
         for reason in reasons {
             if let Some(key) = selected_global_reason(reason) {
-                if self.reported_selected_global.insert((generation, key)) {
+                if self
+                    .reporting
+                    .reported_selected_global
+                    .insert((generation, key))
+                {
                     newly_reported_global.push(reason);
                 }
             } else {
@@ -496,6 +588,8 @@ impl EdgeTraversalCache {
         }
         if !newly_reported_global.is_empty() {
             diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: super::DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -524,10 +618,13 @@ impl EdgeTraversalCache {
         if !subject_local.is_empty() {
             let code = CodeQueryDiagnosticCode::EdgeDerivationIncomplete;
             if self
+                .reporting
                 .reported_selected_local
                 .insert((declaration.clone(), code))
             {
                 diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: super::DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -605,7 +702,8 @@ fn selected_global_reason(reason: &EdgeIncompleteReason) -> Option<SelectedGloba
         | EdgeIncompleteReason::ForwardMetadataIncomplete
         | EdgeIncompleteReason::InverseIndexAdmissionIncomplete
         | EdgeIncompleteReason::InverseIndexTargetUncovered
-        | EdgeIncompleteReason::SelectedInverseIndexUnavailable { .. } => None,
+        | EdgeIncompleteReason::SelectedInverseIndexUnavailable { .. }
+        | EdgeIncompleteReason::InactiveCfgTarget(_) => None,
     }
 }
 
@@ -662,6 +760,9 @@ fn incomplete_reason_label(reason: &EdgeIncompleteReason) -> String {
         }
         EdgeIncompleteReason::InverseIndexTargetUncovered => {
             "the declaration was outside the selected inverse index".to_string()
+        }
+        EdgeIncompleteReason::InactiveCfgTarget(site) => {
+            format!("the target is inactive under the selected Rust cfg ({site})")
         }
         EdgeIncompleteReason::SelectedInverseIndexUnavailable {
             reason_kind,

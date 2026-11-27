@@ -5,7 +5,7 @@ use super::python_format_issues::{
     FormatArguments, PythonFormatSyntaxCache, call_arguments, decoded_string_operand, exact_node,
     unwrap_parentheses,
 };
-use super::python_rule_facts::{make_row, row_range};
+use super::python_rule_facts::{SourceLines, make_row};
 use super::python_variables::PythonInitializerProof;
 use super::*;
 use crate::analyzer::structural::lexical_environment::EnvironmentFileResult;
@@ -451,7 +451,7 @@ fn emit_slots(
         .enumerate()
         .map(|(index, slot)| {
             let range = slot.node.start_byte()..slot.node.end_byte();
-            let display = row_range(seed.facts.source(), range.clone());
+            let display = SourceLines::of_facts(&seed.facts).row_range(range.clone());
             let complete = slot.reason.is_none();
             let mut value = make_row(
                 Incompleteness::Content,

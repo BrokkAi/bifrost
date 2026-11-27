@@ -1,8 +1,11 @@
 //! #13517: a discovery whose diagnostics all follow its recorded reads carries
 //! across requests, and the status a warm session reports equals a cold run's.
 
+#[path = "../../../test-support/ignore_home.rs"]
+mod ignore_home;
+
 use brokk_bifrost_analysis::analyzer::Language;
-use brokk_bifrost_mcp::searchtools_service::SearchToolsService;
+use brokk_bifrost_mcp::searchtools_service::{SearchToolsService, SearchToolsServiceErrorCode};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -17,14 +20,20 @@ fn serialized() -> MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-const MISMATCHED_CHANNEL_CODE: &str = "rust.toolchain.stdlib_channel_mismatch";
+const UNKNOWN_HOST_CODE: &str = "rust.toolchain.unknown_host";
 
 fn wait_for_activation(service: &SearchToolsService) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
-        let status = service
-            .call_tool_value("get_active_workspace", json!({}))
-            .unwrap();
+        let status = match service.call_tool_value("get_active_workspace", json!({})) {
+            Ok(status) => status,
+            Err(error) if error.code == SearchToolsServiceErrorCode::WorkspaceUnavailable => {
+                assert!(std::time::Instant::now() < deadline, "{error}");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            Err(error) => panic!("{error}"),
+        };
         if status["semantic_packs_ready"] == true {
             break;
         }
@@ -63,9 +72,9 @@ fn write(root: &Path, relative: &str, contents: &str) {
     std::fs::write(path, contents).unwrap();
 }
 
-/// A Rust crate pinned to a channel the standard-library pack does not select
-/// (a Cargo discovery diagnostic that follows the recorded toolchain file), and
-/// a Go module and a Python workspace that declares a CPython version no pack
+/// A Rust crate pinned to a toolchain with an unknown host triple (a Cargo
+/// discovery diagnostic that follows the recorded toolchain file), and a Go
+/// module and a Python workspace that declares a CPython version no pack
 /// serves. Neither carries (Go reads process output; the Python preparation
 /// fails with a missing pack), so every edit refreshes them while Cargo carries:
 /// a scoped refresh with a carried sibling.
@@ -78,7 +87,7 @@ fn fixture(root: &Path) {
     write(
         root,
         "rust-toolchain.toml",
-        "[toolchain]\nchannel = \"1.99.1\"\n",
+        "[toolchain]\nchannel = \"1.99.1-unknown-host-a\"\n",
     );
     write(
         root,
@@ -106,6 +115,7 @@ fn start(root: &Path, cache: &Path) -> SearchToolsService {
 #[test]
 fn discovery_with_a_recorded_diagnostic_carries_and_reports_the_cold_status() {
     let _serialized = serialized();
+    let _ignore_home = ignore_home::IsolatedIgnoreHome::new();
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap().join("workspace");
     std::fs::create_dir(&root).unwrap();
@@ -123,8 +133,8 @@ fn discovery_with_a_recorded_diagnostic_carries_and_reports_the_cold_status() {
             .discovery
             .diagnostics
             .iter()
-            .any(|diagnostic| diagnostic.code == MISMATCHED_CHANNEL_CODE),
-        "the fixture must report the channel diagnostic: {retained:?}"
+            .any(|diagnostic| diagnostic.code == UNKNOWN_HOST_CODE),
+        "the fixture must report the unknown-host diagnostic: {retained:?}"
     );
 
     write(
@@ -148,6 +158,7 @@ fn discovery_with_a_recorded_diagnostic_carries_and_reports_the_cold_status() {
 #[test]
 fn scoped_refresh_reports_the_cold_status_around_a_carried_ecosystem() {
     let _serialized = serialized();
+    let _ignore_home = ignore_home::IsolatedIgnoreHome::new();
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap().join("workspace");
     std::fs::create_dir(&root).unwrap();
@@ -182,6 +193,7 @@ fn scoped_refresh_reports_the_cold_status_around_a_carried_ecosystem() {
 #[test]
 fn editing_the_recorded_toolchain_file_rediscovers_cargo() {
     let _serialized = serialized();
+    let _ignore_home = ignore_home::IsolatedIgnoreHome::new();
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap().join("workspace");
     std::fs::create_dir(&root).unwrap();
@@ -193,7 +205,7 @@ fn editing_the_recorded_toolchain_file_rediscovers_cargo() {
     write(
         &root,
         "rust-toolchain.toml",
-        "[toolchain]\nchannel = \"1.99.2\"\n",
+        "[toolchain]\nchannel = \"1.99.1-unknown-host-b\"\n",
     );
     service
         .call_tool_value("update_paths", json!({"paths": ["rust-toolchain.toml"]}))
@@ -208,6 +220,7 @@ fn editing_the_recorded_toolchain_file_rediscovers_cargo() {
 #[test]
 fn go_discovery_with_unverifiable_reads_is_rediscovered() {
     let _serialized = serialized();
+    let _ignore_home = ignore_home::IsolatedIgnoreHome::new();
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap().join("workspace");
     std::fs::create_dir(&root).unwrap();

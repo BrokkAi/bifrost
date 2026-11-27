@@ -175,6 +175,9 @@ mod csharp_extraction_tests {
             .replace_path_symbol_unit(
                 &workspace,
                 &snapshots,
+                &store
+                    .capture_workspace_projection_incarnations(&snapshots)
+                    .unwrap(),
                 &langs,
                 &generations,
                 "A/Global.cs",
@@ -262,6 +265,9 @@ mod csharp_extraction_tests {
             .replace_path_symbol_unit(
                 &workspace,
                 &snapshots,
+                &store
+                    .capture_workspace_projection_incarnations(&snapshots)
+                    .unwrap(),
                 &langs,
                 &generations,
                 "A/Global.cs",
@@ -285,6 +291,9 @@ mod csharp_extraction_tests {
             .replace_configuration_input(
                 &workspace,
                 &snapshots,
+                &store
+                    .capture_workspace_projection_incarnations(&snapshots)
+                    .unwrap(),
                 &langs,
                 &generations,
                 WorkspaceConfigurationInput::new("A/A.csproj".into(), config2.into_bytes().into()),
@@ -357,6 +366,9 @@ mod csharp_extraction_tests {
             .replace_path_symbol_unit(
                 &workspace,
                 &snapshots,
+                &store
+                    .capture_workspace_projection_incarnations(&snapshots)
+                    .unwrap(),
                 &langs,
                 &generations,
                 "A/Global.cs",
@@ -825,6 +837,9 @@ mod csharp_extraction_tests {
             .replace_path_symbol_unit(
                 &workspace,
                 &snapshots,
+                &store
+                    .capture_workspace_projection_incarnations(&snapshots)
+                    .unwrap(),
                 &langs,
                 &generations,
                 "A/F002.cs",
@@ -973,6 +988,7 @@ mod csharp_extraction_tests {
             .unwrap();
         assert!(mount.file_version_id().is_none(), "transient source ran");
         let identities = SelectedContextIdentities::new();
+        let read = selection.derivation_read().unwrap();
         let certified = brokk_bifrost_analysis::analyzer::store::csharp_compilation::CertifiedCSharpHandle::unchecked_for_test(
             selection.connection(), &snapshots["csharp"],
         ).unwrap().expect("selected C# set");
@@ -993,6 +1009,7 @@ mod csharp_extraction_tests {
         );
         assert!(reader.placements("App/NotSelected.cs").unwrap().is_none());
         drop(reader);
+        drop(read);
         drop(selection);
         use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedSemanticLocator;
         use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
@@ -1023,6 +1040,7 @@ mod csharp_extraction_tests {
         else {
             panic!("selected overlay caller operation");
         };
+        let _operation_read = operation.ready.inventory.derivation_read().unwrap();
         let start = source.find("X field").unwrap();
         let locator =
             SelectedSemanticLocator::for_reference_range("csharp", path, start, start + 1);
@@ -1109,6 +1127,7 @@ mod csharp_extraction_tests {
             panic!("selected C# inventory");
         };
         let identities = SelectedContextIdentities::new();
+        let _read = selection.derivation_read().unwrap();
         let certified = brokk_bifrost_analysis::analyzer::store::csharp_compilation::CertifiedCSharpHandle::unchecked_for_test(
             selection.connection(), &snapshots["csharp"],
         ).unwrap().expect("selected C# set");

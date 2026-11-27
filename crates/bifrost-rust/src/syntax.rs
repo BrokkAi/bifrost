@@ -2,14 +2,14 @@ use tree_sitter::{Node, TreeCursor};
 
 /// Direct tuple-field types and their optional preceding visibility modifiers.
 /// Other named children, including grouped attributes, are not fields.
-pub(crate) struct RustPositionalFields<'tree> {
+pub struct RustPositionalFields<'tree> {
     cursor: TreeCursor<'tree>,
     pending_visibility: Option<Node<'tree>>,
     finished: bool,
 }
 
 /// Iterate only AST `type` fields in an ordered positional field list.
-pub(crate) fn rust_positional_fields(body: Node<'_>) -> RustPositionalFields<'_> {
+pub fn rust_positional_fields(body: Node<'_>) -> RustPositionalFields<'_> {
     assert_eq!(body.kind(), "ordered_field_declaration_list");
     let mut cursor = body.walk();
     let finished = !cursor.goto_first_child();
@@ -423,6 +423,62 @@ pub(crate) fn rust_token_is_identifier(kind: &str, spelling: &str) -> bool {
 pub fn item_has_path_attribute(node: Node<'_>, source: &str, expected: &str) -> bool {
     outer_attributes(node)
         .any(|attribute_item| attribute_item_has_path(attribute_item, source, expected))
+}
+
+/// Whether `attribute_item` is a `#[cfg(..)]` attribute (including qualified
+/// `core::cfg` / `std::cfg`) or a `#[cfg_attr(..)]` that expands to `cfg` or
+/// cannot be structurally parsed.
+pub fn attribute_item_is_cfg(attribute_item: Node<'_>, source: &str) -> bool {
+    if attribute_item.kind() != "attribute_item" {
+        return false;
+    }
+    let Some(effective) =
+        crate::resolution::rust_effective_attributes(std::iter::once(attribute_item), source)
+    else {
+        return true;
+    };
+    effective.iter().any(|attribute| {
+        let segments: Vec<&str> = attribute
+            .path
+            .iter()
+            .map(|segment| crate::declarations::rust_node_text(*segment, source).trim())
+            .collect();
+        matches!(
+            segments.as_slice(),
+            ["cfg"] | ["core", "cfg"] | ["std", "cfg"]
+        )
+    })
+}
+
+/// Whether `node` carries an attached `#[cfg(..)]` attribute.
+pub fn node_has_cfg_attribute(node: Node<'_>, source: &str) -> bool {
+    outer_attributes(node).any(|attribute_item| attribute_item_is_cfg(attribute_item, source))
+}
+
+/// Whether a Rust `parameters` or `closure_parameters` container carries any
+/// `#[cfg(..)]` attribute on a formal parameter.
+pub fn rust_parameter_list_has_cfg_attribute(parameters: Node<'_>, source: &str) -> bool {
+    let mut cursor = parameters.walk();
+    for child in parameters.named_children(&mut cursor) {
+        match child.kind() {
+            "attribute_item" => {
+                if attribute_item_is_cfg(child, source) {
+                    return true;
+                }
+            }
+            "attributes" => {
+                let mut attr_cursor = child.walk();
+                if child
+                    .named_children(&mut attr_cursor)
+                    .any(|item| attribute_item_is_cfg(item, source))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1098,4 +1154,24 @@ pub fn rust_item_has_type_or_const_parameters(item: Node<'_>) -> bool {
     parameters
         .named_children(&mut cursor)
         .any(|parameter| !parameter.is_extra() && parameter.kind() != "lifetime_parameter")
+}
+
+/// The pattern a parenthesized pattern wraps. tree-sitter-rust parses `(p)` as
+/// a `tuple_pattern` with one pattern child and no `,` token; `(p,)` keeps the
+/// comma and is a 1-tuple.
+pub fn rust_parenthesized_pattern_inner(node: Node<'_>) -> Option<Node<'_>> {
+    if node.kind() != "tuple_pattern" {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let mut inner = None;
+    for child in node.children(&mut cursor) {
+        if child.kind() == "," {
+            return None;
+        }
+        if child.is_named() && !child.is_extra() && inner.replace(child).is_some() {
+            return None;
+        }
+    }
+    inner
 }

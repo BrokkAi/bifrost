@@ -43,7 +43,12 @@ const DECLARATION_STATE_ID_DOMAIN: &[u8] = b"bifrost.code_query.declaration_stat
 /// once.
 #[derive(Default)]
 pub(super) struct MaterializationTraversalCache {
+    pub(super) reporting: MaterializationReportingState,
     files: CaptureScopedMemo<HashMap<ProjectFile, Arc<MaterializationFileResult>>>,
+}
+
+#[derive(Default)]
+pub(super) struct MaterializationReportingState {
     reported: HashSet<(ProjectFile, CodeQueryDiagnosticCode)>,
     reported_axes: HashSet<(Language, MaterializationAxis)>,
 }
@@ -95,10 +100,12 @@ impl MaterializationTraversalCache {
             if unsupported {
                 // An unsupported axis is a property of the adapter, so it is
                 // reported once per language rather than once per file.
-                if !self.reported_axes.insert((language, *axis)) {
+                if !self.reporting.reported_axes.insert((language, *axis)) {
                     continue;
                 }
                 diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: super::DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,
@@ -121,10 +128,12 @@ impl MaterializationTraversalCache {
                 }));
                 continue;
             }
-            if !self.reported.insert((file.clone(), code)) {
+            if !self.reporting.reported.insert((file.clone(), code)) {
                 continue;
             }
             diagnostics.push(CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+                origin_paths: super::DiagnosticOriginPaths::Global,
+                ambiguity_sites: Vec::new(),
                 has_non_utf8_refusal: false,
                 refusal_sites: Default::default(),
                 call_relation_facts: None,

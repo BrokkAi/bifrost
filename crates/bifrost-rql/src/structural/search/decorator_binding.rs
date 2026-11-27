@@ -20,14 +20,12 @@ use crate::analyzer::semantic::{
 };
 use crate::analyzer::usages::get_definition::parse_tree_for_language;
 use crate::analyzer::{
-    JavaAnnotationArtifact, JavaAnnotationTypeRoute, JavaAnnotationTypeStatus,
-    resolve_java_annotation_type,
+    JavaAnnotationArtifact, JavaAnnotationTypeResolution, JavaAnnotationTypeRoute,
+    JavaAnnotationTypeStatus,
 };
-use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, resolve_analyzer};
+use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
+use brokk_bifrost_analysis::analyzer::i_analyzer::AttributeTypeStatus as CSharpAttributeTypeStatus;
 use brokk_bifrost_core::analyzer::structural::resolution::BoundaryStatus;
-use brokk_bifrost_csharp_analysis::{
-    CSharpAnalyzer, CSharpAttributeTypeStatus, resolve_csharp_attribute_type,
-};
 
 pub(super) const BINDING_STATUS: &[&str] = &[
     "imported",
@@ -204,12 +202,14 @@ pub(super) fn expansions_for_seed(
                 reason,
                 terminal: true,
             };
-            pipeline_expansion(PipelineValue::DecoratedParameter(DecoratedParameterValue {
-                file: seed.file.clone(),
-                range: parameter_range,
-                row,
-                semantic,
-            }))
+            pipeline_expansion(PipelineValue::DecoratedParameter(Box::new(
+                DecoratedParameterValue {
+                    file: seed.file.clone(),
+                    range: parameter_range,
+                    row,
+                    semantic,
+                },
+            )))
         })
         .collect()
 }
@@ -295,6 +295,7 @@ pub(super) fn formal_annotation_match(
             heuristic: None,
         },
         python_import: None,
+        memory: Default::default(),
     };
     let mut undecided = Vec::new();
     for expansion in
@@ -356,13 +357,20 @@ fn java_annotation_binding(
     cancellation: Option<&CancellationToken>,
 ) -> DecoratorBinding {
     let local_cancellation = CancellationToken::new();
-    let resolved = resolve_java_annotation_type(
-        analyzer,
-        &seed.file,
-        seed.facts.source(),
-        range,
-        cancellation.unwrap_or(&local_cancellation),
-    );
+    let resolved = analyzer
+        .resolve_annotation_type(
+            analyzer,
+            &seed.file,
+            seed.facts.source(),
+            range,
+            cancellation.unwrap_or(&local_cancellation),
+        )
+        .unwrap_or_else(|| {
+            JavaAnnotationTypeResolution::gap(
+                JavaAnnotationTypeStatus::Unsupported,
+                "Java analyzer unavailable",
+            )
+        });
     let annotation_type = resolved.source_declaration.map(|unit| {
         let range = resolved
             .declaration_range
@@ -434,21 +442,19 @@ fn csharp_attribute_binding(
         annotation_status: Some(JavaAnnotationTypeStatus::Unsupported),
         ..DecoratorBinding::default()
     };
-    let Some(csharp) = resolve_analyzer::<CSharpAnalyzer>(analyzer) else {
-        return unsupported("the C# analyzer is unavailable");
-    };
     let Some(attribute) = attribute else {
         return unsupported("the decorator span does not select one C# attribute AST");
     };
     let scope = AnalyzerQueryScope::new(analyzer);
-    let resolved = resolve_csharp_attribute_type(
+    let Some(resolved) = analyzer.resolve_attribute_type(
         analyzer,
-        csharp,
         scope.token(),
         &seed.file,
         seed.facts.source(),
         attribute,
-    );
+    ) else {
+        return unsupported("the attribute type capability is unavailable");
+    };
     let annotation_type = resolved.source_declaration.as_ref().map(|unit| {
         let range = analyzer
             .ranges_of(unit)

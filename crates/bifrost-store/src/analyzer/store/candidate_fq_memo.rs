@@ -191,7 +191,15 @@ pub(super) struct CandidateFqBatch<'a> {
     /// past the caps a hydrated identity goes to its caller without being
     /// kept, and a later miss rereads it.
     staged: ExactReadMemo<CandidateKey, CandidateFqEntry>,
+    pub(super) rust_placement_reads:
+        std::collections::BTreeSet<crate::analyzer::semantic::read_ledger::ReadKey>,
+    pub(super) rust_placement_overlay:
+        Option<&'a super::rust_crates::declaration_placements::RustOverlayPlacementDelta>,
+    rust_topology_roots: Option<CachedTopologyRoots>,
 }
+
+type CachedTopologyRoots =
+    Option<std::sync::Arc<super::rust_crates::declaration_placements::SelectedTopologyRootIndex>>;
 
 /// A candidate row the memo could not serve, waiting for its FQ segments.
 struct Miss<T> {
@@ -272,7 +280,28 @@ impl<'a> CandidateFqBatch<'a> {
             store_nonce,
             generations,
             staged,
+            rust_placement_reads: Default::default(),
+            rust_placement_overlay: None,
+            rust_topology_roots: None,
         })
+    }
+
+    pub(super) fn with_rust_placement_overlay(
+        mut self,
+        overlay: Option<&'a super::rust_crates::declaration_placements::RustOverlayPlacementDelta>,
+    ) -> Self {
+        self.rust_placement_overlay = overlay;
+        self
+    }
+
+    pub(super) fn rust_topology_roots(&mut self, tx: &Connection) -> Result<CachedTopologyRoots> {
+        if let Some(cached) = &self.rust_topology_roots {
+            return Ok(cached.clone());
+        }
+        let loaded = super::rust_crates::declaration_placements::selected_topology_roots(tx)?
+            .map(std::sync::Arc::new);
+        self.rust_topology_roots = Some(loaded.clone());
+        Ok(loaded)
     }
 
     /// Hydrate candidate rows that this batch selected together with their

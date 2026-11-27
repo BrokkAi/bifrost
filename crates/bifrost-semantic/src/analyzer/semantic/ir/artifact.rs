@@ -45,6 +45,7 @@ use crate::analyzer::semantic::ids::SemanticLocator;
 use crate::analyzer::semantic::ids::SourceMappingId;
 
 use crate::analyzer::semantic::ids::StableDigest;
+use crate::analyzer::semantic::ids::StructuralNodeIdentity;
 
 use crate::analyzer::semantic::ids::SwitchFactId;
 
@@ -676,6 +677,8 @@ struct GuardedProcedureBody {
 #[derive(Debug, Clone)]
 enum GuardedProcedureAuthority {
     Macro(Box<[CandidateRecord]>),
+    /// Lexical absence obligations and their proofs belong to the acquiring entry.
+    LexicalOwnership,
     Executable,
 }
 
@@ -708,6 +711,7 @@ pub struct ProcedureSemantics {
     call_result_sites: CallResultSiteIndex,
     source_mappings: Box<[SourceMapping]>,
     statement_entries: Box<[StatementEntrySite]>,
+    program_point_sources: Box<[ProgramPointSourceSite]>,
     loop_sites: Box<[LoopSite]>,
     cleanup_chains: super::CleanupChains,
     drops: Box<[DropFact]>,
@@ -739,7 +743,20 @@ impl ProcedureSemantics {
         let alternate = self.guarded_alternate.as_deref()?;
         match &alternate.authority {
             GuardedProcedureAuthority::Macro(sites) => Some((&alternate.semantics, sites)),
-            GuardedProcedureAuthority::Executable => None,
+            GuardedProcedureAuthority::LexicalOwnership | GuardedProcedureAuthority::Executable => {
+                None
+            }
+        }
+    }
+
+    /// A non-macro ownership view. Admission and optional observations live in
+    /// the same acquiring entry as the selected handle, never in native rows.
+    #[doc(hidden)]
+    pub fn lexical_ownership_alternate(&self) -> Option<&ProcedureSemantics> {
+        let alternate = self.guarded_alternate.as_deref()?;
+        match alternate.authority {
+            GuardedProcedureAuthority::LexicalOwnership => Some(&alternate.semantics),
+            GuardedProcedureAuthority::Macro(_) | GuardedProcedureAuthority::Executable => None,
         }
     }
 
@@ -766,7 +783,9 @@ impl ProcedureSemantics {
         let alternate = self.guarded_alternate.as_deref()?;
         match alternate.authority {
             GuardedProcedureAuthority::Executable => Some(&alternate.semantics),
-            GuardedProcedureAuthority::Macro(_) => None,
+            GuardedProcedureAuthority::Macro(_) | GuardedProcedureAuthority::LexicalOwnership => {
+                None
+            }
         }
     }
 
@@ -846,6 +865,7 @@ impl ProcedureSemantics {
             call_result_sites,
             source_mappings: parts.source_mappings.into_boxed_slice(),
             statement_entries: parts.statement_entries.into_boxed_slice(),
+            program_point_sources: parts.program_point_sources.into_boxed_slice(),
             loop_sites: parts.loop_sites.into_boxed_slice(),
             cleanup_chains: parts.cleanup_chains,
             drops: parts.drops.into_boxed_slice(),
@@ -896,6 +916,7 @@ impl ProcedureSemantics {
         self.call_sites.hash(&mut digest);
         self.source_mappings.hash(&mut digest);
         self.statement_entries.hash(&mut digest);
+        self.program_point_sources.hash(&mut digest);
         self.loop_sites.hash(&mut digest);
         self.cleanup_chains.nodes().hash(&mut digest);
         self.cleanup_chains.anchors().hash(&mut digest);
@@ -1056,6 +1077,39 @@ impl ProcedureSemantics {
     /// cleanup routes for one source statement.
     pub fn statement_entries(&self) -> &[StatementEntrySite] {
         &self.statement_entries
+    }
+
+    /// All physical points explicitly attested for this content-scoped AST
+    /// site. Source anchors and nearby points do not establish an association.
+    pub fn structural_site_points(
+        &self,
+        identity: StructuralNodeIdentity,
+        charge: &mut dyn FnMut(&'static str) -> bool,
+    ) -> Option<Vec<ProgramPointId>> {
+        let mut points = Vec::new();
+        for point in self.points() {
+            if !charge("program-point selection") {
+                return None;
+            }
+            if self.source_mapping(point.source).is_some_and(|mapping| {
+                mapping.kind == SourceMappingKind::Exact && mapping.ast_identity == Some(identity)
+            }) {
+                points.push(point.id);
+            }
+        }
+        for site in &self.program_point_sources {
+            if !charge("program-point source association") {
+                return None;
+            }
+            if self.source_mapping(site.source).is_some_and(|mapping| {
+                mapping.kind == SourceMappingKind::Exact && mapping.ast_identity == Some(identity)
+            }) {
+                points.push(site.point);
+            }
+        }
+        points.sort_unstable();
+        points.dedup();
+        Some(points)
     }
 
     /// All producer-attested source loops with their iteration header and
@@ -1656,18 +1710,12 @@ impl ProcedureSemantics {
         self.callable_selection_dominance
             .0
             .get_or_init(|| {
-                use crate::analyzer::semantic::cfg_algorithms::{
-                    CfgAlgorithmBudget, CfgAlgorithmRequest, dominators,
-                };
-                // Fixed limits and a private uncancelled token make this outcome
-                // a pure function of this immutable procedure. Never share this
-                // result with callers whose CFG limits differ.
-                let mut budget = CfgAlgorithmBudget::default();
-                let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
-                dominators(
+                // The private unlimited solve stores only the immutable
+                // immediate parents. Caller-budgeted CFG queries keep their
+                // canonical visit order and work accounting.
+                crate::analyzer::semantic::cfg_algorithms::unbounded_dominators(
                     self,
                     self.entry_point(),
-                    &mut CfgAlgorithmRequest::new(&mut budget, &cancellation),
                 )
                 .ok()
                 .map(|dominance| dominance.into_compact())
@@ -2273,7 +2321,7 @@ fn index_call_phases(
     };
     for call in call_sites {
         push(call.callee, call.point);
-        if let Some(point) = call.normal_continuation.target() {
+        if let Some(point) = call.result_observation().map(|site| site.point()) {
             for result in call.normal_result_values() {
                 push(result, point);
                 result_sites
@@ -2450,6 +2498,7 @@ struct CallSourceExtent {
     start_byte: usize,
     end_byte: usize,
     max_end_byte: usize,
+    candidate_macro_alternate: bool,
 }
 
 #[derive(Debug, Default)]
@@ -2840,6 +2889,26 @@ impl SemanticArtifact {
         )
     }
 
+    /// Freeze a demand-only ownership body with no macro records. Its acquiring
+    /// entry must own the lexical absence proofs; this mints no executable rule.
+    #[doc(hidden)]
+    pub fn try_lexical_ownership_projection(
+        base: Arc<Self>,
+        alternate: ProcedureSemanticsParts,
+        native_target_census: SemanticWork,
+        budget: &mut SemanticBudget,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Result<Self, SemanticArtifactBuildError> {
+        Self::validate_ownership_target(&base, &alternate, cancellation)?;
+        Self::freeze_ownership_projection(
+            base,
+            alternate,
+            GuardedProcedureAuthority::LexicalOwnership,
+            native_target_census,
+            budget,
+        )
+    }
+
     fn validate_ownership_target<'a>(
         base: &'a Self,
         alternate: &ProcedureSemanticsParts,
@@ -2874,7 +2943,9 @@ impl SemanticArtifact {
             .expect("validated ownership target");
         let candidate_count = match &authority {
             GuardedProcedureAuthority::Macro(candidates) => candidates.len(),
-            GuardedProcedureAuthority::Executable => 0,
+            GuardedProcedureAuthority::LexicalOwnership | GuardedProcedureAuthority::Executable => {
+                0
+            }
         };
         let mut extra = super::validation::measure_procedure_work(&alternate);
         extra.procedures = 0;
@@ -3063,8 +3134,24 @@ impl SemanticArtifact {
     /// Every returned procedure is a candidate; the caller still checks each
     /// call site's own mapping.
     pub(crate) fn procedures_with_call_source_containing(&self, range: Range) -> Vec<ProcedureId> {
+        self.source_call_candidate_procedures(range, false)
+    }
+
+    /// Procedures in table order that can own a call covering this range in
+    /// either the base or, when requested, a candidate macro interpretation.
+    /// Persisted base IR can omit guarded bodies. Rust's opaque base calls
+    /// cover the entire invocation, including the operands that only a
+    /// guarded interpretation lowers.
+    #[doc(hidden)]
+    pub fn source_call_candidate_procedures(
+        &self,
+        range: Range,
+        include_candidate_macro_owners: bool,
+    ) -> Vec<ProcedureId> {
         if let Some(view) = &self.ownership_projection {
-            return view.base.procedures_with_call_source_containing(range);
+            return view
+                .base
+                .source_call_candidate_procedures(range, include_candidate_macro_owners);
         }
         let candidates = self
             .call_source_extents
@@ -3074,11 +3161,14 @@ impl SemanticArtifact {
             if extent.max_end_byte < range.end_byte {
                 break;
             }
-            if extent.end_byte >= range.end_byte {
+            if extent.end_byte >= range.end_byte
+                && (include_candidate_macro_owners || !extent.candidate_macro_alternate)
+            {
                 found.push(extent.procedure);
             }
         }
         found.sort_unstable();
+        found.dedup();
         found
     }
 
@@ -3137,7 +3227,14 @@ impl SemanticArtifact {
 /// sites regardless of what the procedure's own anchor covers.
 fn call_source_extent_index(procedures: &[ProcedureSemantics]) -> Box<[CallSourceExtent]> {
     let mut extents = Vec::new();
-    for procedure in procedures {
+    let bodies = procedures.iter().flat_map(|procedure| {
+        std::iter::once((procedure, false)).chain(
+            procedure
+                .candidate_macro_alternate()
+                .map(|(alternate, _)| (alternate, true)),
+        )
+    });
+    for (procedure, candidate_macro_alternate) in bodies {
         let mut hull: Option<(usize, usize)> = None;
         for call in procedure.call_sites() {
             let Some(mapping) = procedure.source_mapping(call.source) else {
@@ -3157,6 +3254,7 @@ fn call_source_extent_index(procedures: &[ProcedureSemantics]) -> Box<[CallSourc
                 start_byte,
                 end_byte,
                 max_end_byte: end_byte,
+                candidate_macro_alternate,
             });
         }
     }
@@ -3205,6 +3303,25 @@ fn compute_artifact_materialization_id<'a>(
                     1_u8.hash(&mut digest);
                     alternate.materialization_id().hash(&mut digest);
                     candidates.hash(&mut digest);
+                }
+            }
+        }
+    }
+    // This query-only proof kind contributes no bytes to any existing artifact's
+    // encoding. Its parts become identity only when such a body is present.
+    if procedures
+        .clone()
+        .any(|procedure| procedure.lexical_ownership_alternate().is_some())
+    {
+        b"lexical-ownership-materializations-v1".hash(&mut digest);
+        procedures.len().hash(&mut digest);
+        for procedure in procedures.clone() {
+            procedure.id().hash(&mut digest);
+            match procedure.lexical_ownership_alternate() {
+                None => 0_u8.hash(&mut digest),
+                Some(alternate) => {
+                    1_u8.hash(&mut digest);
+                    alternate.materialization_id().hash(&mut digest);
                 }
             }
         }
@@ -3410,7 +3527,9 @@ impl ProcedureHandle {
             ProcedureInterpretation::Base => base,
             ProcedureInterpretation::CandidateAlternate => base
                 .candidate_macro_alternate()
-                .map_or(base, |(alternate, _)| alternate),
+                .map(|(alternate, _)| alternate)
+                .or_else(|| base.lexical_ownership_alternate())
+                .unwrap_or(base),
             ProcedureInterpretation::ExecutableAlternate => base
                 .executable_alternate()
                 .expect("an executable interpretation is minted only for its present body"),

@@ -66,6 +66,16 @@ pub struct WorkspaceUsageGraphCacheKey {
     kind: WorkspaceUsageGraphKind,
     ecosystems: Box<[UsageEcosystem]>,
     workspace_content: WorkspaceContentIdentity,
+    /// The process's analyzer input epoch when the key was made. It splits
+    /// the in-memory cache after an in-place input change (#14817): a lookup
+    /// made after the change uses a new key and cannot hit an older graph. A
+    /// request that began before the change may still finish with the graph
+    /// its key named, as any in-flight operation does; the epoch is
+    /// process-wide, so failing that request would let one workspace's
+    /// publication cancel another's work. It is left out of
+    /// [`Self::artifact`]: the artifact id reaches persisted read keys, and a
+    /// process-local value there would make every reopen miss.
+    input_epoch: u64,
 }
 
 impl WorkspaceUsageGraphCacheKey {
@@ -99,6 +109,7 @@ impl WorkspaceUsageGraphCacheKey {
             kind,
             ecosystems: ecosystems.into_iter().collect(),
             workspace_content,
+            input_epoch: brokk_bifrost_core::analyzer::project::analyzer_input_epoch(),
         }
     }
 

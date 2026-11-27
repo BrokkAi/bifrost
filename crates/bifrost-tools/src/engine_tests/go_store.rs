@@ -70,6 +70,8 @@ mod tests {
 
         {
             let conn = store.conn.lock().unwrap();
+            let _fixture =
+                brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
             // Corrupt one canonical row deliberately; ordinary publication
             // cannot mutate sealed import facts.
             conn.execute_batch("DROP TRIGGER source_imports_no_update_after_seal")
@@ -195,6 +197,8 @@ mod tests {
 
         {
             let conn = store.conn.lock().unwrap();
+            let _fixture =
+                brokk_bifrost_analysis::analyzer::store::sealed_families::Fixture::new(&conn);
             // Deliberately damage publication witnesses, not their sealed
             // children. The Go family seal otherwise correctly rejects the
             // source-manifest cascade through occurrence-linked type rows.
@@ -231,6 +235,265 @@ mod tests {
             .unwrap();
         assert_eq!(repaired.get(&file).unwrap().imports, Vec::new());
     }
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14788: model attribution replay omitted the fresh vendor listing"
+    )]
+    fn go_vendor_attribution_records_fresh_locator_inputs() {
+        use brokk_bifrost_analysis::analyzer::{
+            AnalyzerQueryScope, ReadKey, ReadLedger,
+            languages::language_support,
+            semantic_model::{SemanticModelMatchedCoordinate, SemanticModelMatchedEvidence},
+            tree_sitter_analyzer::record_owned_identity_walk_inputs,
+        };
+        use brokk_bifrost_analysis::test_support::AnalyzerFixture;
+        use brokk_bifrost_core::gitblob::ParseVariant;
+
+        let original = "# example.com/dep v1.0.0\nexample.com/dep\n";
+        let updated = "# example.com/dep v1.2.0\nexample.com/dep\n";
+        let listing = "vendor/modules.txt";
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Go,
+            &[
+                (listing, original),
+                (
+                    "vendor/example.com/dep/dep.go",
+                    "package dep\nfunc Exported() {}\n",
+                ),
+            ],
+        );
+        let analyzer = fixture.analyzer.analyzer();
+        let file = ProjectFile::new(fixture.project_root(), "vendor/example.com/dep/dep.go");
+        let source = ProjectFile::new(fixture.project_root(), listing);
+        let outside = tempfile::tempdir().unwrap();
+        let escape = write_file(outside.path(), "modules.txt", updated);
+        let support = language_support(Language::Go).unwrap();
+        let evidence = SemanticModelMatchedEvidence {
+            language: "go".into(),
+            ecosystem: brokk_bifrost_go_analysis::analyzer::GO_MODULE_ECOSYSTEM.into(),
+            module: Some(SemanticModelMatchedCoordinate {
+                name: "example.com/dep".into(),
+                version: Some("v1.2.0".into()),
+            }),
+            package: None,
+            toolchain: None,
+            target: None,
+            configuration: None,
+            artifact_sha256: None,
+        };
+        let lookup = |ledger: &Arc<ReadLedger>| {
+            let _scope = AnalyzerQueryScope::with_read_ledger(analyzer, Arc::clone(ledger));
+            support.is_vendored_copy_of(&file, &evidence, &mut |input| {
+                record_owned_identity_walk_inputs(
+                    analyzer,
+                    Language::Go,
+                    file.root(),
+                    [input],
+                    |_, _| true,
+                );
+            })
+        };
+        assert!(!lookup(&Arc::new(ReadLedger::new())));
+        std::fs::remove_file(source.abs_path()).unwrap();
+        std::os::unix::fs::symlink(escape.abs_path(), source.abs_path()).unwrap();
+        let refused = Arc::new(ReadLedger::new());
+        assert!(!lookup(&refused));
+        assert!(refused.unattributed_reads() > 0);
+
+        std::fs::remove_file(source.abs_path()).unwrap();
+        source.write(updated).unwrap();
+        let fresh = Arc::new(ReadLedger::new());
+        assert!(lookup(&fresh));
+        let changed = ReadKey::file(
+            Language::Go,
+            listing,
+            oid_for(updated.as_bytes()),
+            ParseVariant::Empty,
+        );
+        let stale = ReadKey::file(
+            Language::Go,
+            listing,
+            oid_for(original.as_bytes()),
+            ParseVariant::Empty,
+        );
+        assert!(fresh.keys().contains(&changed));
+        assert!(!fresh.keys().contains(&stale));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14788: a warm cache selected Go products from the ambient module probe"
+    )]
+    fn old_go_generation_products_are_not_selected() {
+        use brokk_bifrost_analysis::analyzer::{
+            AnalyzerConfig,
+            store::{
+                WorkspaceAnchorRow, WorkspaceConfigurationInput, WorkspaceFileRow, WorkspaceId,
+                WorkspacePackageFileRow,
+                go_package_context::{GoContextPublicationOutcome, source_inventory_profile},
+                go_unit_summaries::GoUnitSummaries,
+            },
+            tree_sitter_analyzer::store_context_from_shared_store,
+        };
+        use brokk_bifrost_core::analyzer::{CodeUnitIndex, project::FilesystemProject};
+        use brokk_bifrost_core::{cancellation::CancellationToken, gitblob::BlobKey};
+        use brokk_bifrost_go_analysis::analyzer::GoAnalyzer;
+
+        let temp = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let path = "pkg/client.go";
+        let pkg = "example.com/old";
+        let file = write_file(temp.path(), path, "package shop\nfunc Send() {}\n");
+        write_file(temp.path(), "go.mod", "module example.com/outer\n");
+        let manifest = write_file(temp.path(), "pkg/go.mod", "module example.com/old\n");
+        let outside_manifest = write_file(outside.path(), "go.mod", "module example.com/old\n");
+        let db = cache.path().join("analysis.sqlite");
+        let workspace = WorkspaceId::for_root(temp.path());
+        let langs = vec!["go".to_owned()];
+        let (generation, key) = {
+            let state = parse_state(&GoAdapter, &file);
+            let key = BlobKey::unvaried(oid_for(state.source.as_bytes()), "go");
+            let store = AnalyzerStore::open_persistent(&db).unwrap();
+            let generation = store
+                .ensure_language_epoch_value("go", &epoch::go_epoch_before_contained_module_probe())
+                .unwrap();
+            store
+                .write_parsed_blob_at_generation(&file, &key, generation, &GoAdapter, &state)
+                .unwrap();
+            let snapshot = store
+                .sync_workspace_inputs_for_workspace(
+                    &workspace,
+                    "go",
+                    generation,
+                    &[WorkspaceFileRow {
+                        rel_path: path.into(),
+                        blob_oid: key.oid,
+                        decision: None,
+                    }],
+                    &[],
+                    &[pkg.to_owned()],
+                    &[WorkspacePackageFileRow {
+                        rel_path: path.into(),
+                        package_name: pkg.into(),
+                    }],
+                    &[],
+                    &[WorkspaceAnchorRow::new(
+                        path.into(),
+                        PackageAnchor::OwnModule { pop: 0 },
+                        pkg.into(),
+                    )],
+                    &[WorkspaceConfigurationInput::new(
+                        "pkg/go.mod".into(),
+                        Box::from(b"module example.com/old\n".as_slice()),
+                    )],
+                    &[],
+                    &[],
+                )
+                .unwrap();
+            let cancellation = CancellationToken::new();
+            let GoContextPublicationOutcome::Published(context) = store
+                .publish_go_source_context(snapshot.clone(), temp.path(), &cancellation)
+                .unwrap()
+            else {
+                panic!("the prior file version must supply a Go context");
+            };
+            store
+                .reconcile_unit_summaries(
+                    &snapshot,
+                    GoUnitSummaries {
+                        context_id: context.context_id,
+                        profile: source_inventory_profile(),
+                    },
+                    &cancellation,
+                )
+                .unwrap();
+            let snapshots = store
+                .workspace_snapshots_for_current_languages(&workspace, &langs)
+                .unwrap();
+            assert_eq!(snapshots.get("go"), Some(&snapshot));
+            assert_eq!(
+                store
+                    .declaration_file_keys_at_snapshots(&snapshots, "go", path)
+                    .unwrap()
+                    .as_slice(),
+                std::slice::from_ref(&key)
+            );
+            assert!(
+                !store
+                    .mounted_declaration_rows_for_files(
+                        &snapshots,
+                        &langs,
+                        &[("go".to_owned(), generation)].into_iter().collect(),
+                        &[(path.into(), key.clone())],
+                    )
+                    .unwrap()
+                    .is_empty()
+            );
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test-only SQL inspection for upgrade verification"
+            )]
+            let conn = store.read_conn_for_workspace(&snapshots).unwrap();
+            let selected_summaries: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM resolution_unit_summary_versions
+                 WHERE lang='go' AND workspace_id=?1 AND generation=?2 AND valid_until IS NULL",
+                    rusqlite::params![workspace.as_str(), generation.0],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(selected_summaries > 0);
+            (generation, key)
+        };
+        std::fs::remove_file(manifest.abs_path()).unwrap();
+        std::os::unix::fs::symlink(outside_manifest.abs_path(), manifest.abs_path()).unwrap();
+
+        let store = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
+        let project = Arc::new(FilesystemProject::new(temp.path().to_path_buf()).unwrap());
+        let context = store_context_from_shared_store(project.as_ref(), Arc::clone(&store), false);
+        let go = GoAnalyzer::new_with_config_store_context(
+            project,
+            AnalyzerConfig::default(),
+            context,
+            None,
+        )
+        .unwrap();
+        let current_generation = store.current_generation("go").unwrap();
+        assert_ne!(current_generation, generation);
+        assert!(!store.contains_parsed_blob(&key).unwrap());
+        let snapshots = store
+            .workspace_snapshots_for_current_languages(&workspace, &langs)
+            .unwrap();
+        assert_eq!(snapshots.get("go").unwrap().generation, current_generation);
+        assert!(
+            store
+                .declaration_file_keys_at_snapshots(&snapshots, "go", path)
+                .unwrap()
+                .is_empty()
+        );
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test-only SQL inspection for upgrade verification"
+        )]
+        let conn = store.read_conn_for_workspace(&snapshots).unwrap();
+        let retired_summaries: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM resolution_unit_summary_versions WHERE lang='go' AND generation=?1",
+            [generation.0], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(retired_summaries, 0);
+        drop(conn);
+        assert!(!go.is_analyzed(&file));
+        assert!(go.definitions("example.com/old.Send").next().is_none());
+        assert!(
+            go.definitions("example.com/outer/pkg.Send")
+                .next()
+                .is_none()
+        );
+    }
+
     /// #3455: Go now records callable modifier metadata, and it recorded none
     /// before. A blob persisted under the prior epoch deserializes as "nobody
     /// read the modifiers", which is indistinguishable from a callable whose

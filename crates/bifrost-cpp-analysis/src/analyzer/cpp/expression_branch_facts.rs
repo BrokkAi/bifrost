@@ -72,59 +72,10 @@ use crate::analyzer::cpp::semantic::cpp_local_declarators;
 
 use crate::analyzer::cpp::semantic::cpp_type_is_fundamental;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CAssignmentSyntaxVerdict {
-    Supported,
-    Excluded,
-    Unknown,
-}
-
-#[derive(Debug, Clone)]
-pub struct CAssignmentCandidate {
-    pub point: Option<ProgramPointId>,
-    pub target: Option<ValueId>,
-    pub rhs_value: Option<ValueId>,
-    pub range: Range,
-    pub rhs_range: Option<Range>,
-    pub next_assignment_start: Option<usize>,
-    pub verdict: CAssignmentSyntaxVerdict,
-    pub storage_kind: &'static str,
-    pub reason: &'static str,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct CAssignmentCandidates {
-    pub rows: Vec<CAssignmentCandidate>,
-    pub complete: bool,
-    pub reason: Option<&'static str>,
-}
-
-/// The reuse verdict of a candidate fact that stopped for `reason`: execution
-/// dependent when the reason names an execution cause, content otherwise.
-pub(crate) fn candidate_reason_reuse_verdict(
-    reason: Option<&'static str>,
-) -> brokk_bifrost_analysis::analyzer::reuse_verdict::ReuseVerdict {
-    use brokk_bifrost_analysis::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
-    match reason {
-        Some(reason)
-            if brokk_bifrost_analysis::analyzer::read_ledger::DerivationExecutionCause::from_reason(
-                reason,
-            )
-            .is_some() =>
-        {
-            ReuseVerdict::ExecutionDependent(ExecutionCause::Other)
-        }
-        _ => ReuseVerdict::Content,
-    }
-}
-
-impl brokk_bifrost_analysis::analyzer::reuse_verdict::CarriesReuseVerdict
-    for CAssignmentCandidates
-{
-    fn reuse_verdict(&self) -> brokk_bifrost_analysis::analyzer::reuse_verdict::ReuseVerdict {
-        candidate_reason_reuse_verdict(self.reason)
-    }
-}
+pub use brokk_bifrost_analysis::analyzer::assignment_facts::{
+    CAssignmentCandidate, CAssignmentCandidates, CAssignmentSyntaxVerdict,
+    candidate_reason_reuse_verdict,
+};
 
 const DEFAULT_MAX_SOURCE_BYTES: usize = 1_048_576;
 

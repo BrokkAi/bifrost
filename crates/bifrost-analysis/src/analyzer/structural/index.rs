@@ -1497,7 +1497,7 @@ fn build_index(
 
             estimated_working_bytes = estimated_working_bytes.saturating_add(
                 (facts.nodes().len() as u64)
-                    .saturating_mul(size_of::<NormalizedKind>() as u64)
+                    .saturating_mul(size_of::<(NormalizedKind, Option<NormalizedKind>)>() as u64)
                     .saturating_mul(2),
             );
             if working_budget_exceeded(estimated_working_bytes, max_retained_bytes) {
@@ -1516,14 +1516,16 @@ fn build_index(
                     file: file_id,
                     fact: fact_id as u32,
                 };
-                file_fact_kinds.push(node.kind);
-                push_posting(
-                    &mut kind_rows,
-                    node.kind,
-                    0,
-                    address,
-                    &mut estimated_working_bytes,
-                );
+                file_fact_kinds.push((node.kind, node.secondary_kind));
+                for kind in node.kinds() {
+                    push_posting(
+                        &mut kind_rows,
+                        kind,
+                        0,
+                        address,
+                        &mut estimated_working_bytes,
+                    );
+                }
                 if working_budget_exceeded(estimated_working_bytes, max_retained_bytes) {
                     return Err(unavailable_failure(
                         started,
@@ -1531,7 +1533,30 @@ fn build_index(
                         metrics,
                     ));
                 }
-                if let Some(name) = facts.node_name_text(fact_id as u32)
+                if node.has_multiple_names() {
+                    let mut seen: Vec<&str> = Vec::new();
+                    for name in facts.node_name_texts(fact_id as u32) {
+                        if seen.iter().any(|&prior| prior == name.as_ref()) {
+                            continue;
+                        }
+                        if !push_string_posting(
+                            &mut name_rows,
+                            &name,
+                            address,
+                            &mut estimated_working_bytes,
+                            max_retained_bytes,
+                        ) {
+                            return Err(unavailable_failure(
+                                started,
+                                "structural index construction-byte limit exceeded",
+                                metrics,
+                            ));
+                        }
+                        if let std::borrow::Cow::Borrowed(text) = name {
+                            seen.push(text);
+                        }
+                    }
+                } else if let Some(name) = facts.node_name_text(fact_id as u32)
                     && !push_string_posting(
                         &mut name_rows,
                         &name,
@@ -1662,8 +1687,10 @@ fn build_index(
             if address_index % FACT_CANCELLATION_BATCH == 0 && cancellation.is_cancelled() {
                 return Err(cancelled_failure(started, metrics));
             }
-            let kind = fact_kinds[address.file as usize][address.fact as usize];
-            *counts_by_kind.entry(kind).or_default() += 1;
+            let (primary, secondary) = fact_kinds[address.file as usize][address.fact as usize];
+            for kind in std::iter::once(primary).chain(secondary) {
+                *counts_by_kind.entry(kind).or_default() += 1;
+            }
         }
         let widest = counts_by_kind.values().copied().max().unwrap_or(0);
         if widest.saturating_mul(4) > all_name_rows.len().saturating_mul(3) {
@@ -1674,14 +1701,16 @@ fn build_index(
             if address_index % FACT_CANCELLATION_BATCH == 0 && cancellation.is_cancelled() {
                 return Err(cancelled_failure(started, metrics));
             }
-            let kind = fact_kinds[address.file as usize][address.fact as usize];
-            push_posting(
-                &mut rows_by_kind,
-                kind,
-                0,
-                address,
-                &mut estimated_working_bytes,
-            );
+            let (primary, secondary) = fact_kinds[address.file as usize][address.fact as usize];
+            for kind in std::iter::once(primary).chain(secondary) {
+                push_posting(
+                    &mut rows_by_kind,
+                    kind,
+                    0,
+                    address,
+                    &mut estimated_working_bytes,
+                );
+            }
             if address_index % FACT_CANCELLATION_BATCH == 0
                 && working_budget_exceeded(estimated_working_bytes, max_retained_bytes)
             {
@@ -2083,6 +2112,7 @@ mod tests {
             vec![0, 11],
             vec![NormalizedNode {
                 kind: NormalizedKind::Class,
+                secondary_kind: None,
                 boolean_value: None,
                 parenthesized: None,
                 assignment_shape: None,
@@ -2104,6 +2134,7 @@ mod tests {
                     start_byte: 6,
                     end_byte: 9,
                 }),
+                extra_names: Vec::new(),
                 subtree_end: 1,
                 call_site: None,
             }],
@@ -2187,6 +2218,7 @@ mod tests {
                     } else {
                         NormalizedKind::Function
                     },
+                    secondary_kind: None,
                     boolean_value: None,
                     parenthesized: None,
                     assignment_shape: None,
@@ -2208,6 +2240,7 @@ mod tests {
                         start_byte,
                         end_byte: start_byte + "Shared".len(),
                     }),
+                    extra_names: Vec::new(),
                     subtree_end: index as u32 + 1,
                     call_site: None,
                 }
@@ -2415,7 +2448,7 @@ mod tests {
                         .enumerate()
                         .filter(|(_, fact)| {
                             scope.is_none_or(|files| files.contains(file))
-                                && kinds.iter().any(|kind| fact.kind.satisfies(*kind))
+                                && kinds.iter().any(|kind| fact.satisfies_kind(*kind))
                         })
                         .map(|(i, _)| i as u32)
                         .collect::<Vec<_>>();
@@ -2423,6 +2456,127 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[hardwon("#15153: secondary-kind nodes index under both kinds without duplicating candidates")]
+    fn secondary_kind_nodes_select_under_either_kind_and_deduplicate_union() {
+        let temp = tempfile::tempdir().expect("temp dir").keep();
+        let root = temp.canonicalize().expect("canonical root");
+        let file = ProjectFile::new(root, "lib.rs");
+        let source = "LIMIT ".repeat(MIN_KIND_NAME_POSTING_ROWS);
+        let nodes = (0..MIN_KIND_NAME_POSTING_ROWS)
+            .map(|index| {
+                let start_byte = index * "LIMIT ".len();
+                let is_dual = index % 2 == 0;
+                NormalizedNode {
+                    kind: if is_dual {
+                        NormalizedKind::Assignment
+                    } else {
+                        NormalizedKind::Identifier
+                    },
+                    secondary_kind: is_dual.then_some(NormalizedKind::Declaration),
+                    boolean_value: None,
+                    parenthesized: None,
+                    assignment_shape: None,
+                    integer_literal_value: None,
+                    duplicate_key: None,
+                    is_async: None,
+                    unsafe_context: None,
+                    declaration_attributes: None,
+                    string_value: None,
+                    construct: None,
+                    range: Range {
+                        start_byte,
+                        end_byte: start_byte + "LIMIT".len(),
+                        start_line: 1,
+                        end_line: 1,
+                    },
+                    parent: None,
+                    name: Some(super::super::facts::Span {
+                        start_byte,
+                        end_byte: start_byte + "LIMIT".len(),
+                    }),
+                    extra_names: Vec::new(),
+                    subtree_end: index as u32 + 1,
+                    call_site: None,
+                }
+            })
+            .collect::<Vec<_>>();
+        let facts = FileFacts::new(
+            source,
+            vec![0],
+            nodes,
+            CompactRows::from_parts(vec![0; MIN_KIND_NAME_POSTING_ROWS + 1], Vec::new()),
+            CompactRows::from_parts(vec![0; MIN_KIND_NAME_POSTING_ROWS + 1], Vec::new()),
+            Vec::new(),
+        );
+        let provider = FakeProvider {
+            files: vec![file.clone()],
+            facts: HashMap::from_iter([(file.clone(), Arc::new(facts))]),
+            census: None,
+            gate: None,
+        };
+        let (index, _) = build_index_for_test(&provider, 1024 * 1024, content(1)).unwrap();
+        let expected_dual: Vec<u32> = (0..MIN_KIND_NAME_POSTING_ROWS as u32)
+            .filter(|i| i % 2 == 0)
+            .collect();
+
+        for kinds in [
+            vec![NormalizedKind::Declaration],
+            vec![NormalizedKind::Assignment],
+            vec![NormalizedKind::Declaration, NormalizedKind::Assignment],
+        ] {
+            let by_kind = index
+                .select(
+                    &StructuralAccessRequirements::new_for_test(vec![
+                        StructuralPostingTerm::Kinds(kinds.clone()),
+                    ]),
+                    Some(&provider.files),
+                    false,
+                    false,
+                    &CancellationToken::default(),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(by_kind.facts_for(&file), expected_dual, "kinds={kinds:?}");
+
+            let by_kind_name = index
+                .select(
+                    &StructuralAccessRequirements::new_for_test(vec![
+                        StructuralPostingTerm::Kinds(kinds.clone()),
+                        StructuralPostingTerm::ExactName(vec!["LIMIT".to_string()]),
+                    ]),
+                    Some(&provider.files),
+                    false,
+                    false,
+                    &CancellationToken::default(),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                by_kind_name.facts_for(&file),
+                expected_dual,
+                "kind+name kinds={kinds:?}"
+            );
+        }
+
+        let by_name = index
+            .select(
+                &StructuralAccessRequirements::new_for_test(vec![
+                    StructuralPostingTerm::ExactName(vec!["LIMIT".to_string()]),
+                ]),
+                Some(&provider.files),
+                false,
+                false,
+                &CancellationToken::default(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            by_name.facts_for(&file),
+            (0..MIN_KIND_NAME_POSTING_ROWS as u32).collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -2878,6 +3032,7 @@ mod tests {
             vec![0],
             vec![NormalizedNode {
                 kind: NormalizedKind::Class,
+                secondary_kind: None,
                 boolean_value: None,
                 parenthesized: None,
                 assignment_shape: None,
@@ -2899,6 +3054,7 @@ mod tests {
                     start_byte: 0,
                     end_byte: identifier.len(),
                 }),
+                extra_names: Vec::new(),
                 subtree_end: 1,
                 call_site: None,
             }],

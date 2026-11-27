@@ -42,6 +42,7 @@ const REPOSITORY_URL: &str = "https://github.com/BrokkAi/bifrost-packs";
 const API_ROOT: &str = "https://api.github.com/repos/BrokkAi/bifrost-packs";
 const RULES_PACK_ID: &str = "bifrost.public.rules";
 const SEMANTIC_PACK_ID: &str = "bifrost.public.packs";
+const PREMIUM_SEMANTIC_PACK_ID: &str = "bifrost.premium.packs";
 const INVENTORY_SCHEMA_VERSION: u32 = 2;
 const MANIFEST_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 const MAX_REDIRECTS: u32 = 5;
@@ -3489,10 +3490,16 @@ fn validate_release_binding(
     Ok(())
 }
 
+/// The tag a pack release must carry. A first-party repository that
+/// publishes a semantic pack beside a rules pack namespaces their tags:
+/// bifrost-packs tags `rules/v<version>` and `packs/v<version>`, and
+/// bifrost-premium-packs tags its semantic pack `packs/v<version>` beside
+/// the plain `v<version>` tags of its `bifrost.premium` rules (#15498). Every
+/// other pack id uses plain `v<version>` tags.
 fn release_tag(pack_id: &str, release_version: &str) -> String {
     match pack_id {
         RULES_PACK_ID => format!("rules/v{release_version}"),
-        SEMANTIC_PACK_ID => format!("packs/v{release_version}"),
+        SEMANTIC_PACK_ID | PREMIUM_SEMANTIC_PACK_ID => format!("packs/v{release_version}"),
         _ => format!("v{release_version}"),
     }
 }

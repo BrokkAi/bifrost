@@ -8,6 +8,7 @@ use crate::analyzer::semantic_model::{
     ActiveSemanticModelShard, Completeness, MemberFact, PayloadKind, ResolvedActiveSemanticModels,
     TypeFact, TypeRef, Visibility,
 };
+use crate::analyzer::store::model_catalog::CatalogRowReaderStoreExt;
 use crate::hash::HashMap;
 use brokk_bifrost_core::analyzer::structural::resolution::DeclaredVisibility;
 use rusqlite::params;
@@ -312,7 +313,7 @@ impl AnalyzerStore {
                 .expect("activation reader checked");
             let names: Vec<String> = (reader as &dyn CatalogRowReader).scalar_question(
                 "SELECT json_extract(record_json, '$.name') FROM active_catalog_declaration_types WHERE source_db=:source_db AND shard_key=:shard_key AND json_extract(record_json, '$.guard') IS NULL",
-                rusqlite::named_params! { ":source_db": source, ":shard_key": identity.shard_key },
+                brokk_bifrost_store_api::catalog_params! { ":source_db": source, ":shard_key": identity.shard_key },
                 |row| row.get(0),
             ).map_err(|error| StoreError::new(format!("JVM inventory owner names unavailable: {error}")))?;
             if !self.jvm_inventory_owners_missing(
@@ -357,19 +358,8 @@ impl AnalyzerStore {
     ) -> Result<bool> {
         let requested_owners = json_value(&names.collect::<Vec<_>>())?;
         let checked_provider = provider_id.to_owned();
-        self.conn.execute(move |conn| -> Result<bool> {
-            Ok(conn
-                .prepare_cached(
-                    "SELECT EXISTS(
-                SELECT 1 FROM json_each(?2) requested
-                LEFT JOIN jvm_external_owners inventory
-                  ON inventory.provider_id=?1 AND inventory.owner_fqn=requested.value
-                WHERE inventory.owner_fqn IS NULL
-            )",
-                )?
-                .query_row(params![checked_provider, requested_owners], |row| {
-                    row.get(0)
-                })?)
+        self.conn.execute(move |conn| {
+            jvm_inventory_owners_missing_conn(conn, &checked_provider, &requested_owners)
         })
     }
 
@@ -413,6 +403,29 @@ impl AnalyzerStore {
         self.conn.execute(move |conn| {
             let transaction = super::jvm_external_publication::JvmExternalPublicationTransaction::begin(conn, own_clock)?;
             transaction.prepare_cached("INSERT INTO jvm_external_provider_publications(provider_id,semantic_sha256,source_identity,projection_identity,publication_state) VALUES(?1,?2,'',?3,'uncertified') ON CONFLICT(provider_id) DO NOTHING")?.execute(params![provider_id, semantic_sha256, jvm_external_projection_identity()])?;
+            // A sealed provider's inventory is immutable. Decide under the
+            // writer lock, after the unlocked membership probe above: owners
+            // published since then make this a cache hit, not a refusal.
+            let sealed: bool = transaction
+                .prepare_cached("SELECT publication_state='sealed' FROM jvm_external_provider_publications WHERE provider_id=?1")?
+                .query_row(params![provider_id], |row| row.get(0))?;
+            if sealed {
+                let requested_owners = json_value(
+                    &projection.owners.iter().map(|owner| {
+                        let Value::Text(name) = &owner[1] else { unreachable!("projected owner name is text") };
+                        name.as_str()
+                    }).collect::<Vec<_>>(),
+                )?;
+                return Ok(if jvm_inventory_owners_missing_conn(&transaction, &provider_id, &requested_owners)? {
+                    JvmExternalInventoryWrite::Sealed
+                } else {
+                    JvmExternalInventoryWrite::AlreadyPresent
+                });
+            }
+            // The provider publication is `uncertified` here (inserted above
+            // or already present and not sealed), so these rows are children
+            // of an unsealed parent.
+            let owner = super::sealed_families::Scope::new(&transaction, super::sealed_families::Owner::JvmExternalInventory);
             let mut members_by_name = HashMap::<&str, Vec<&[Value]>>::default();
             for member in &projection.members {
                 let Value::Text(name) = &member[1] else { unreachable!("projected owner name is text") };
@@ -427,14 +440,8 @@ impl AnalyzerStore {
             let mut member_insert = transaction.prepare_cached("INSERT INTO jvm_external_owner_members(provider_id,owner_fqn,ordinal,member_name,member_kind,visibility,is_static,signature_present,callable_family_complete,non_overridable,parameters_jsonb,return_type_jsonb,is_abstract,type_parameters_jsonb) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,jsonb(?11),jsonb(?12),?13,jsonb(?14))")?;
             let mut supertype_insert = transaction.prepare_cached("INSERT INTO jvm_external_owner_supertypes(provider_id,owner_fqn,supertype_fqn,ordinal,type_arguments_jsonb) VALUES(?1,?2,?3,?4,jsonb(?5))")?;
             for owner in &projection.owners {
-                match owner_insert.execute(rusqlite::params_from_iter(owner)) {
-                    Ok(0) => continue,
-                    Ok(_) => {},
-                    Err(rusqlite::Error::SqliteFailure(error, _))
-                        if error.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER => {
-                            return Ok(JvmExternalInventoryWrite::Sealed);
-                        }
-                    Err(error) => return Err(error.into()),
+                if owner_insert.execute(rusqlite::params_from_iter(owner))? == 0 {
+                    continue;
                 }
                 let Value::Text(name) = &owner[1] else { unreachable!("projected owner name is text") };
                 for member in members_by_name.get(name.as_str()).into_iter().flatten() {
@@ -447,10 +454,29 @@ impl AnalyzerStore {
             drop(owner_insert);
             drop(member_insert);
             drop(supertype_insert);
+            owner.end();
             transaction.commit()?;
             Ok(JvmExternalInventoryWrite::Written)
         })
     }
+}
+
+/// Whether any requested owner lacks durable inventory rows for the provider.
+fn jvm_inventory_owners_missing_conn(
+    conn: &rusqlite::Connection,
+    provider_id: &str,
+    requested_owners: &str,
+) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(
+                SELECT 1 FROM json_each(?2) requested
+                LEFT JOIN jvm_external_owners inventory
+                  ON inventory.provider_id=?1 AND inventory.owner_fqn=requested.value
+                WHERE inventory.owner_fqn IS NULL
+            )",
+        )?
+        .query_row(params![provider_id, requested_owners], |row| row.get(0))?)
 }
 
 fn activation_inventory_records<T: serde::de::DeserializeOwned>(
@@ -471,7 +497,7 @@ fn activation_inventory_records<T: serde::de::DeserializeOwned>(
     (reader as &dyn CatalogRowReader)
         .raw_records(
             statement,
-            rusqlite::named_params! { ":source_db": source, ":shard_key": identity.shard_key },
+            brokk_bifrost_store_api::catalog_params! { ":source_db": source, ":shard_key": identity.shard_key },
             &active.shards,
         )
         .map(|records| records.into_iter().map(|record| record.record).collect())
@@ -583,7 +609,7 @@ mod reserved_provider_tests {
             }
         }
         let old_id = old_provider.clone();
-        store.conn.execute(move |conn| -> Result<()> {
+        store.conn.execute_fixture(move |conn| -> Result<()> {
             conn.execute("INSERT INTO jvm_external_provider_publications(provider_id,semantic_sha256,source_identity,projection_identity,publication_state) VALUES(?1,'artifact','old-binary',?2,'uncertified')", params![old_id, previous_identity])?;
             for row in old_projection.owners {
                 conn.execute("INSERT INTO jvm_external_owners VALUES(?1,?2,?3,?4,?5,?6,jsonb(?7))", rusqlite::params_from_iter(row))?;
@@ -726,7 +752,7 @@ mod reserved_provider_tests {
         }
         // An older writer omits nullable columns: missing projection remains unknown.
         let store = AnalyzerStore::open_ephemeral().unwrap();
-        store.conn.execute(|conn| -> Result<()> {
+        store.conn.execute_fixture(|conn| -> Result<()> {
             conn.execute("INSERT INTO jvm_external_provider_publications(provider_id,semantic_sha256,source_identity,projection_identity,publication_state) VALUES('old','old','',zeroblob(32),'uncertified')", [])?;
             conn.execute("INSERT INTO jvm_external_owners(provider_id,owner_fqn,callables_complete,values_complete,types_complete,supertypes_complete) VALUES('old','Old',0,0,0,0)", [])?;
             Ok(())
@@ -779,6 +805,51 @@ mod reserved_provider_tests {
             )
             .unwrap();
         assert_eq!(complete, 0);
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn sealed_provider_refuses_new_owners_without_child_triggers() {
+        // #15587 drops the child-table seal triggers; the writer itself must
+        // refuse a sealed provider instead of relying on their RAISE.
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let provider = jvm_external_provider_id("artifact");
+        store
+            .conn
+            .execute(move |conn| -> Result<()> {
+                conn.execute_batch(
+                    "DROP TRIGGER IF EXISTS jvm_external_owners_no_insert_after_seal;
+                     DROP TRIGGER IF EXISTS jvm_external_owner_members_no_insert_after_seal;
+                     DROP TRIGGER IF EXISTS jvm_external_owner_supertypes_no_insert_after_seal;",
+                )?;
+                conn.execute("INSERT INTO jvm_external_provider_publications(provider_id,semantic_sha256,source_identity,projection_identity,publication_state,projected_rows_sha256,owner_count,member_count,supertype_count) VALUES(?1,'artifact','source',?2,'sealed',zeroblob(32),0,0,0)", params![provider, jvm_external_projection_identity()])?;
+                Ok(())
+            })
+            .unwrap();
+        let types: Vec<TypeFact> = serde_json::from_value(serde_json::json!([
+            {"id":"owner","name":"example.Owner","type_kind":"class","visibility":"public","locator":{"kind":"artifact","path":"fixture.jar","symbol":"owner"}}
+        ])).unwrap();
+        let members: Vec<MemberFact> = serde_json::from_value(serde_json::json!([
+            {"id":"member","owner":"owner","name":"run","member_kind":"method","visibility":"public","locator":{"kind":"artifact","path":"fixture.jar","symbol":"run"}}
+        ])).unwrap();
+        assert_eq!(
+            store
+                .publish_jvm_external_inventory_facts("artifact".into(), &types, &members, true)
+                .unwrap(),
+            JvmExternalInventoryWrite::Sealed
+        );
+        let conn = store.read_conn().unwrap();
+        let rows: i64 = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM jvm_external_owners) + (SELECT count(*) FROM jvm_external_owner_members)",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 
     #[test]

@@ -71,6 +71,12 @@ use crate::hash::HashSet;
 
 pub use brokk_bifrost_semantic::analyzer::semantic::icfg::*;
 
+mod frozen_ownership;
+pub use frozen_ownership::{
+    FrozenClosureOwnershipTable, FrozenClosureSelection, FrozenOwnershipIcfgProvider,
+    FrozenSelectionStatus, Phase1ClosureOwnershipBuilder,
+};
+
 use std::collections::VecDeque;
 
 use std::fmt;
@@ -398,6 +404,40 @@ impl IcfgProviderBehaviorIdentity {
                     )
                 },
             ),
+        }
+    }
+
+    pub(crate) fn frozen_ownership(
+        workspace: &WorkspaceAnalyzer,
+        hierarchy_expansion: DispatchHierarchyExpansion,
+        snapshot: Option<&ActiveSemanticModelSnapshot>,
+        dispatch_hints: StableDigest,
+        python_saved_default_safety: Option<StableDigest>,
+        limits: OracleLimits,
+        table_fingerprint: StableDigest,
+    ) -> Self {
+        let base = Self::workspace_with_domains(
+            workspace,
+            hierarchy_expansion,
+            snapshot,
+            dispatch_hints,
+            python_saved_default_safety,
+            limits,
+            (
+                b"bifrost.icfg.frozen_ownership.v1",
+                b"bifrost.icfg.frozen_ownership.v1/read",
+            ),
+        );
+        let mut digest = LengthDelimitedDigest::new(b"bifrost.icfg.frozen_ownership.v1/table");
+        digest.push(base.digest.as_bytes());
+        digest.push(table_fingerprint.as_bytes());
+        let mut read = LengthDelimitedDigest::new(b"bifrost.icfg.frozen_ownership.v1/table-read");
+        read.push(base.read.as_bytes());
+        read.push(table_fingerprint.as_bytes());
+        Self {
+            digest: digest.finish(),
+            read: read.finish(),
+            models: base.models,
         }
     }
 }
@@ -1209,6 +1249,14 @@ impl<'a> WorkspaceIcfgProvider<'a> {
     }
 
     fn from_oracle(oracle: WorkspaceSemanticOracle<'a>) -> Self {
+        // Public construction entry: always register this workspace's analyzer
+        // in a query scope before computing behavior identity (which reads
+        // external_dispatch_behavior_identity and other selected inputs). A
+        // nested scope joins an enclosing outer request and binds each
+        // analyzer's selection once per request, preserving an existing pin
+        // while binding a missing one when constructed inside another
+        // analyzer's query.
+        let _scope = crate::analyzer::AnalyzerQueryScope::new(oracle.workspace().analyzer());
         let snapshot = oracle.active_semantic_model_snapshot();
         let behavior_identity = IcfgProviderBehaviorIdentity::workspace(
             oracle.workspace(),
@@ -1315,12 +1363,7 @@ impl<'a> WorkspaceIcfgProvider<'a> {
     /// A run with no ledger attached pays one relaxed load and allocates
     /// nothing.
     fn record_artifact_read(&self, procedure: &ProcedureHandle) {
-        let analyzer = self.workspace().analyzer();
-        if !crate::analyzer::read_attribution_records_reads(|| analyzer.read_ledger_attached()) {
-            return;
-        }
-        let key = procedure.artifact().key();
-        analyzer.record_read(ReadKey::semantic_artifact(key));
+        record_artifact_read_for_workspace(self.workspace(), procedure);
     }
 
     /// Record one dispatch answer this provider read.
@@ -1767,6 +1810,163 @@ fn observed_icfg_stop<T>(
     })
 }
 
+pub(crate) fn record_artifact_read_for_workspace(
+    workspace: &WorkspaceAnalyzer,
+    procedure: &ProcedureHandle,
+) {
+    let analyzer = workspace.analyzer();
+    if !crate::analyzer::read_attribution_records_reads(|| analyzer.read_ledger_attached()) {
+        return;
+    }
+    let key = procedure.artifact().key();
+    analyzer.record_read(ReadKey::semantic_artifact(key));
+}
+
+pub(crate) fn compute_exit_profile_read_only(
+    oracle: &WorkspaceSemanticOracle<'_>,
+    callee_entry: &ProgramPointHandle,
+    callee_exit: &ProgramPointHandle,
+    request: &mut SemanticRequest<'_>,
+) -> Result<SemanticOutcome<IcfgExitProfile>, SemanticProviderError> {
+    if let Some(outcome) = observed_icfg_stop(request, SemanticWork::default()) {
+        return Ok(outcome);
+    }
+    record_artifact_read_for_workspace(oracle.workspace(), callee_entry.procedure());
+    compute_exit_profile_uncached(oracle, callee_entry, callee_exit, request)
+}
+
+fn compute_exit_profile_uncached(
+    oracle: &WorkspaceSemanticOracle<'_>,
+    callee_entry: &ProgramPointHandle,
+    callee_exit: &ProgramPointHandle,
+    request: &mut SemanticRequest<'_>,
+) -> Result<SemanticOutcome<IcfgExitProfile>, SemanticProviderError> {
+    let refinements =
+        oracle.runtime_refinements_for_procedure(callee_entry.procedure(), request)?;
+    match &refinements {
+        SemanticOutcome::Cancelled { work, .. } => {
+            return Ok(SemanticOutcome::Cancelled {
+                partial: None,
+                work: *work,
+            });
+        }
+        SemanticOutcome::ExceededBudget { exceeded, work, .. } => {
+            return Ok(SemanticOutcome::ExceededBudget {
+                partial: None,
+                exceeded: *exceeded,
+                work: *work,
+            });
+        }
+        _ => {}
+    }
+    let mut discharged = refinements
+        .available_value()
+        .map(|reads| {
+            reads
+                .endpoints
+                .iter()
+                .flat_map(|endpoint| endpoint.discharged_gaps.iter().copied())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let mut non_rejoining = Vec::new();
+    let procedure = callee_entry.procedure();
+    let mut inert = None;
+    let mut whole_set = None;
+    let mut allocation_lifetimes = None;
+    let (proof, refusal) = request.judged_with_refusal(|request| {
+        for logical in procedure.semantics().logical_gaps() {
+            match logical.base.control_flow_discharge() {
+                SemanticGapDischarge::InertDropGlue => {
+                    if crate::analyzer::semantic::workspace_oracle::value_flow::logical_gap_is_discharged(
+                        oracle,
+                        logical,
+                        procedure,
+                        request,
+                        &mut inert,
+                    )? == crate::analyzer::semantic::workspace_oracle::value_flow::GapDischargeVerdict::Discharged
+                    {
+                        discharged.push(logical.key());
+                    }
+                }
+                SemanticGapDischarge::NonRejoiningExceptionalExitAfterInertDrops => {
+                    let proven = match whole_set {
+                        Some(proven) => proven,
+                        None => {
+                            let proven = oracle.procedure_drops_proven_inert(procedure, request)?;
+                            whole_set = Some(proven);
+                            proven
+                        }
+                    };
+                    if proven {
+                        non_rejoining.push(logical.base.id);
+                    }
+                }
+                // An allocation lifetime gap the workspace resolver retires
+                // (#11428) asks nothing of this exit profile either. Only a
+                // gap that can weaken the return transfer is asked about.
+                SemanticGapDischarge::None
+                    if logical.member.is_none()
+                        && logical.base.impacts.contains(SemanticGapImpact::ReturnTransfer) =>
+                {
+                    let verdict = crate::analyzer::semantic::workspace_oracle::dispatch::resolved_allocation_lifetime_discharges_gap(
+                        logical.base,
+                        procedure,
+                        oracle.workspace(),
+                        request,
+                        &mut allocation_lifetimes,
+                    )?;
+                    if verdict
+                        == crate::analyzer::semantic::workspace_oracle::value_flow::GapDischargeVerdict::Discharged
+                    {
+                        discharged.push(logical.key());
+                    }
+                }
+                _ => {}
+            }
+            if request.stop_observed() {
+                break;
+            }
+        }
+        Ok::<_, SemanticProviderError>(())
+    });
+    proof.value?;
+    if request.cancellation.is_cancelled() {
+        return Ok(SemanticOutcome::Cancelled {
+            partial: None,
+            work: refinements.work(),
+        });
+    }
+    if let Some(refusal) = refusal {
+        return Ok(SemanticOutcome::ExceededBudget {
+            partial: None,
+            exceeded: refusal.exceeded,
+            work: refinements.work(),
+        });
+    }
+    if let Some(outcome) = observed_icfg_stop(request, refinements.work()) {
+        return Ok(outcome);
+    }
+    let mut outcome = materialize_exit_profile_with_runtime_reads(
+        callee_entry,
+        callee_exit,
+        &discharged,
+        &non_rejoining,
+        request,
+    )?;
+    let work = match &mut outcome {
+        SemanticOutcome::Complete { work, .. }
+        | SemanticOutcome::Unproven { work, .. }
+        | SemanticOutcome::Unknown { work, .. }
+        | SemanticOutcome::Ambiguous { work, .. }
+        | SemanticOutcome::Unsupported { work, .. }
+        | SemanticOutcome::Cancelled { work, .. }
+        | SemanticOutcome::ExceededBudget { work, .. } => work,
+    };
+    *work = work.conservative_add(refinements.work());
+    Ok(outcome)
+}
+
 impl WorkspaceIcfgProvider<'_> {
     fn exit_profile_with_memo(
         &self,
@@ -1796,119 +1996,8 @@ impl WorkspaceIcfgProvider<'_> {
         }
         crate::analyzer::usages::common::QueryMemoOwner::ExitProfile.count_miss();
         let before = request.budget.replay_snapshot();
-        let refinements = self
-            .oracle
-            .runtime_refinements_for_procedure(callee_entry.procedure(), request)?;
-        match &refinements {
-            SemanticOutcome::Cancelled { work, .. } => {
-                return Ok(SemanticOutcome::Cancelled {
-                    partial: None,
-                    work: *work,
-                });
-            }
-            SemanticOutcome::ExceededBudget { exceeded, work, .. } => {
-                return Ok(SemanticOutcome::ExceededBudget {
-                    partial: None,
-                    exceeded: *exceeded,
-                    work: *work,
-                });
-            }
-            _ => {}
-        }
-        let mut discharged = refinements
-            .available_value()
-            .map(|reads| {
-                reads
-                    .endpoints
-                    .iter()
-                    .flat_map(|endpoint| endpoint.discharged_gaps.iter().copied())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let mut non_rejoining = Vec::new();
-        let procedure = callee_entry.procedure();
-        let mut inert = None;
-        let mut whole_set = None;
-        let mut allocation_lifetimes = None;
-        let (proof, refusal) = request.judged_with_refusal(|request| {
-        for logical in procedure.semantics().logical_gaps() {
-            match logical.base.control_flow_discharge() {
-                SemanticGapDischarge::InertDropGlue => {
-                    if crate::analyzer::semantic::workspace_oracle::value_flow::logical_gap_is_discharged(
-                        &self.oracle, logical, procedure, request, &mut inert,
-                    )? == crate::analyzer::semantic::workspace_oracle::value_flow::GapDischargeVerdict::Discharged {
-                        discharged.push(logical.key());
-                    }
-                }
-                SemanticGapDischarge::NonRejoiningExceptionalExitAfterInertDrops => {
-                    let proven = match whole_set {
-                        Some(proven) => proven,
-                        None => {
-                            let proven = self.oracle.procedure_drops_proven_inert(procedure, request)?;
-                            whole_set = Some(proven);
-                            proven
-                        }
-                    };
-                    if proven { non_rejoining.push(logical.base.id); }
-                }
-                // An allocation lifetime gap the workspace resolver retires
-                // (#11428) asks nothing of this exit profile either. Only a
-                // gap that can weaken the return transfer is asked about.
-                SemanticGapDischarge::None
-                    if logical.member.is_none()
-                        && logical.base.impacts.contains(SemanticGapImpact::ReturnTransfer) =>
-                {
-                    let verdict = crate::analyzer::semantic::workspace_oracle::dispatch::resolved_allocation_lifetime_discharges_gap(
-                        logical.base,
-                        procedure,
-                        self.workspace(),
-                        request,
-                        &mut allocation_lifetimes,
-                    )?;
-                    if verdict == crate::analyzer::semantic::workspace_oracle::value_flow::GapDischargeVerdict::Discharged {
-                        discharged.push(logical.key());
-                    }
-                }
-                _ => {}
-            }
-            if request.stop_observed() { break; }
-        }
-            Ok::<_, SemanticProviderError>(())
-        });
-        proof.value?;
-        if request.cancellation.is_cancelled() {
-            return Ok(SemanticOutcome::Cancelled {
-                partial: None,
-                work: refinements.work(),
-            });
-        }
-        if let Some(refusal) = refusal {
-            return Ok(SemanticOutcome::ExceededBudget {
-                partial: None,
-                exceeded: refusal.exceeded,
-                work: refinements.work(),
-            });
-        }
-        if let Some(outcome) = observed_icfg_stop(request, refinements.work()) {
-            return Ok(outcome);
-        }
-        let mut outcome = materialize_exit_profile_with_runtime_reads(
-            callee_entry,
-            callee_exit,
-            &discharged,
-            &non_rejoining,
-            request,
-        )?;
-        let work = match &mut outcome {
-            SemanticOutcome::Complete { work, .. }
-            | SemanticOutcome::Unproven { work, .. }
-            | SemanticOutcome::Unknown { work, .. }
-            | SemanticOutcome::Ambiguous { work, .. }
-            | SemanticOutcome::Unsupported { work, .. }
-            | SemanticOutcome::Cancelled { work, .. }
-            | SemanticOutcome::ExceededBudget { work, .. } => work,
-        };
-        *work = work.conservative_add(refinements.work());
+        let outcome =
+            compute_exit_profile_uncached(&self.oracle, callee_entry, callee_exit, request)?;
         if cacheable_request && let Some(cached) = outcome.completed_replay() {
             *publication = Some((
                 key,
@@ -2291,7 +2380,8 @@ impl WorkspaceIcfgProvider<'_> {
                     boundaries.push(CallBoundary {
                         origin: origin.clone(),
                         dispatch: DispatchBoundary {
-                            kind: boundary_kind,
+                            from_import_boundary: false,
+            kind: boundary_kind,
                             external_callee_identity: None,
                             exact_external_target: None,
                             unmaterialized_external_target: None,
@@ -2337,7 +2427,8 @@ impl WorkspaceIcfgProvider<'_> {
                     boundaries.push(CallBoundary {
                         origin: origin.clone(),
                         dispatch: DispatchBoundary {
-                            kind: boundary_kind,
+                            from_import_boundary: false,
+            kind: boundary_kind,
                             external_callee_identity: None,
                             exact_external_target: None,
                             unmaterialized_external_target: None,
@@ -2554,206 +2645,220 @@ impl WorkspaceIcfgProvider<'_> {
         limits: IcfgSnapshotLimits,
         request: &mut SemanticRequest<'_>,
     ) -> Result<SemanticOutcome<IcfgSnapshot>, SemanticProviderError> {
-        self.record_artifact_read(root);
-        limits
-            .validate()
-            .map_err(|error| SemanticProviderError::internal(error.to_string()))?;
-        if request.cancellation.is_cancelled() {
-            return Ok(SemanticOutcome::Cancelled {
-                partial: None,
-                work: SemanticWork::default(),
+        materialize_icfg_snapshot(
+            self,
+            self.workspace(),
+            *self.oracle.limits(),
+            root,
+            limits,
+            request,
+        )
+    }
+}
+
+pub(crate) fn materialize_icfg_snapshot<P>(
+    provider: &P,
+    workspace: &WorkspaceAnalyzer,
+    oracle_limits: OracleLimits,
+    root: &ProcedureHandle,
+    limits: IcfgSnapshotLimits,
+    request: &mut SemanticRequest<'_>,
+) -> Result<SemanticOutcome<IcfgSnapshot>, SemanticProviderError>
+where
+    P: IcfgProvider + ?Sized,
+{
+    record_artifact_read_for_workspace(workspace, root);
+    limits
+        .validate()
+        .map_err(|error| SemanticProviderError::internal(error.to_string()))?;
+    if request.cancellation.is_cancelled() {
+        return Ok(SemanticOutcome::Cancelled {
+            partial: None,
+            work: SemanticWork::default(),
+        });
+    }
+    let max_source_bytes = request.budget.limits().source_bytes;
+    let (_, root_source) = match exact_source_for_procedure(workspace, root, max_source_bytes)?
+        .on_budget(request.budget)?
+    {
+        Ok(source) => source,
+        Err(exceeded) => {
+            let work = SemanticWork::default();
+            return Ok(SemanticOutcome::ExceededBudget {
+                partial: Some(IcfgSnapshot::empty()),
+                exceeded,
+                work,
             });
         }
-        let max_source_bytes = request.budget.limits().source_bytes;
-        let (_, root_source) =
-            match exact_source_for_procedure(self.workspace(), root, max_source_bytes)?
-                .on_budget(request.budget)?
-            {
-                Ok(source) => source,
-                Err(exceeded) => {
-                    let work = SemanticWork::default();
-                    return Ok(SemanticOutcome::ExceededBudget {
-                        partial: Some(IcfgSnapshot::empty()),
-                        exceeded,
-                        work,
-                    });
-                }
-            };
-        let root_entry = root
-            .point_handle(root.semantics().entry_point())
-            .ok_or_else(|| SemanticProviderError::internal("root procedure has no entry point"))?;
-        let root_work = SemanticWork {
-            source_bytes: root_source.len(),
-            ..SemanticWork::default()
-        };
-        request.budget.charge_work(root_work);
-        let mut builder = SnapshotBuilder::new(limits);
-        let mut transfer_cache: HashMap<
-            (CallSiteHandle, OracleCallContext),
-            SemanticOutcome<CallTransferSet>,
-        > = HashMap::default();
-        let mut infeasible_edges: HashMap<
-            ProcedureHandle,
-            Vec<crate::analyzer::semantic::ControlEdgeId>,
-        > = HashMap::default();
-        builder.work = root_work;
-        builder.intern(
-            TraversalKey {
-                point: root_entry,
-                frames: Box::new([]),
-            },
-            request,
-            None,
-            None,
-        )?;
+    };
+    let root_entry = root
+        .point_handle(root.semantics().entry_point())
+        .ok_or_else(|| SemanticProviderError::internal("root procedure has no entry point"))?;
+    let root_work = SemanticWork {
+        source_bytes: root_source.len(),
+        ..SemanticWork::default()
+    };
+    request.budget.charge_work(root_work);
+    let mut builder = SnapshotBuilder::new(limits);
+    let mut transfer_cache: HashMap<
+        (CallSiteHandle, OracleCallContext),
+        SemanticOutcome<CallTransferSet>,
+    > = HashMap::default();
+    let mut infeasible_edges: HashMap<
+        ProcedureHandle,
+        Vec<crate::analyzer::semantic::ControlEdgeId>,
+    > = HashMap::default();
+    builder.work = root_work;
+    builder.intern(
+        TraversalKey {
+            point: root_entry,
+            frames: Box::new([]),
+        },
+        request,
+        None,
+        None,
+    )?;
 
-        while let Some(node) = builder.queue.pop_front() {
-            if request.cancellation.is_cancelled() {
-                builder.quality = SnapshotQuality::Cancelled;
-                break;
-            }
-            if !request.charge_execution_traversal(1) {
+    while let Some(node) = builder.queue.pop_front() {
+        if request.cancellation.is_cancelled() {
+            builder.quality = SnapshotQuality::Cancelled;
+            break;
+        }
+        if !request.charge_execution_traversal(1) {
+            builder.quality = merge_quality(builder.quality, SnapshotQuality::Truncated);
+            break;
+        }
+        let key = builder.traversal[node.index()].clone();
+        if expand_return(provider, &mut builder, node, &key, request)? {
+            continue;
+        }
+        let call = invoked_call_at(&key.point)?;
+        if !infeasible_edges.contains_key(key.point.procedure()) {
+            infeasible_edges.insert(
+                key.point.procedure().clone(),
+                provider.infeasible_control_edges(key.point.procedure(), request.cancellation),
+            );
+        }
+        let infeasible = &infeasible_edges[key.point.procedure()];
+
+        if let Some(call) = call {
+            let semantic_call = key
+                .point
+                .procedure()
+                .semantics()
+                .call_site(call)
+                .ok_or_else(|| SemanticProviderError::internal("invoke event has no call row"))?
+                .clone();
+            let origin = key
+                .point
+                .procedure()
+                .call_site_handle(call)
+                .ok_or_else(|| SemanticProviderError::internal("failed to scope invoke call"))?;
+
+            if key.frames.len() >= limits.max_call_depth as usize {
                 builder.quality = merge_quality(builder.quality, SnapshotQuality::Truncated);
-                break;
-            }
-            let key = builder.traversal[node.index()].clone();
-            if expand_return(self, &mut builder, node, &key, request)? {
-                continue;
-            }
-            let call = invoked_call_at(&key.point)?;
-            if !infeasible_edges.contains_key(key.point.procedure()) {
-                infeasible_edges.insert(
-                    key.point.procedure().clone(),
-                    self.infeasible_control_edges(key.point.procedure(), request.cancellation),
-                );
-            }
-            let infeasible = &infeasible_edges[key.point.procedure()];
-
-            if let Some(call) = call {
-                let semantic_call = key
-                    .point
-                    .procedure()
-                    .semantics()
-                    .call_site(call)
-                    .ok_or_else(|| SemanticProviderError::internal("invoke event has no call row"))?
-                    .clone();
-                let origin = key
-                    .point
-                    .procedure()
-                    .call_site_handle(call)
-                    .ok_or_else(|| {
-                        SemanticProviderError::internal("failed to scope invoke call")
-                    })?;
-
-                if key.frames.len() >= limits.max_call_depth as usize {
-                    builder.quality = merge_quality(builder.quality, SnapshotQuality::Truncated);
-                    builder.boundaries.push(IcfgBoundary {
-                        at: node,
-                        origin: Some(origin.clone()),
-                        kind: IcfgBoundaryKind::Limit(IcfgLimitKind::CallDepth),
-                    });
-                } else {
-                    let context = OracleCallContext::bounded(
-                        key.frames
-                            .iter()
-                            .map(|frame| frame.transfer.origin.clone())
-                            .collect(),
-                        *self.oracle.limits(),
-                    );
-                    let transfer_key = (origin.clone(), context.clone());
-                    let (outcome, newly_resolved) =
-                        if let Some(cached) = transfer_cache.get(&transfer_key) {
-                            (cached.clone(), false)
-                        } else {
-                            let outcome = self.call_transfers_in_context(
-                                key.point.procedure(),
-                                call,
-                                &context,
-                                request,
-                            )?;
-                            transfer_cache.insert(transfer_key, outcome.clone());
-                            (outcome, true)
-                        };
-                    builder.absorb_quality(&outcome);
-                    if newly_resolved {
-                        builder.work = builder.work.conservative_add(outcome.work());
-                    }
-                    if let Some(transfers) = outcome.available_value().cloned() {
-                        validate_call_transfer_set(
-                            key.point.procedure(),
-                            &semantic_call,
-                            &transfers,
-                        )?;
-                        builder.record_dispatch_boundaries(node, &transfers.boundaries);
-                        for boundary in &transfers.boundaries {
-                            link_boundary_continuations(
-                                &mut builder,
-                                node,
-                                &key,
-                                &semantic_call,
-                                boundary,
-                                request,
-                            )?;
-                        }
-                        for transfer in transfers.transfers.into_vec() {
-                            let callee_entry = transfer.callee_entry.clone();
-                            let proof = transfer.proof.clone();
-                            let completeness = transfer.completeness.clone();
-                            let mut frames = key.frames.to_vec();
-                            frames.push(CallFrame { transfer });
-                            let target_key = TraversalKey {
-                                point: callee_entry,
-                                frames: frames.into_boxed_slice(),
-                            };
-                            builder.link(
-                                node,
-                                target_key,
-                                IcfgEdgeKind::Call,
-                                Some(origin.clone()),
-                                proof,
-                                completeness,
-                                None,
-                                request,
-                            )?;
-                        }
-                    }
-                }
-
-                // Preserve any unusual non-scaffolding local edges, while the
-                // known normal/exceptional continuation rows are replaced by
-                // call and matched-return transfers.
-                for (edge_id, edge) in key
-                    .point
-                    .procedure()
-                    .semantics()
-                    .successor_edges(key.point.id())
-                {
-                    if is_call_scaffolding(edge, &semantic_call) || infeasible.contains(&edge_id) {
-                        continue;
-                    }
-                    add_local_edge(&mut builder, node, &key, edge, request)?;
-                }
+                builder.boundaries.push(IcfgBoundary {
+                    at: node,
+                    origin: Some(origin.clone()),
+                    kind: IcfgBoundaryKind::Limit(IcfgLimitKind::CallDepth),
+                });
             } else {
-                for (edge_id, edge) in key
-                    .point
-                    .procedure()
-                    .semantics()
-                    .successor_edges(key.point.id())
-                {
-                    if infeasible.contains(&edge_id) {
-                        continue;
-                    }
-                    add_local_edge(&mut builder, node, &key, edge, request)?;
+                let context = OracleCallContext::bounded(
+                    key.frames
+                        .iter()
+                        .map(|frame| frame.transfer.origin.clone())
+                        .collect(),
+                    oracle_limits,
+                );
+                let transfer_key = (origin.clone(), context.clone());
+                let (outcome, newly_resolved) =
+                    if let Some(cached) = transfer_cache.get(&transfer_key) {
+                        (cached.clone(), false)
+                    } else {
+                        let outcome = provider.call_transfers_in_context(
+                            key.point.procedure(),
+                            call,
+                            &context,
+                            request,
+                        )?;
+                        transfer_cache.insert(transfer_key, outcome.clone());
+                        (outcome, true)
+                    };
+                builder.absorb_quality(&outcome);
+                if newly_resolved {
+                    builder.work = builder.work.conservative_add(outcome.work());
                 }
+                if let Some(transfers) = outcome.available_value().cloned() {
+                    validate_call_transfer_set(key.point.procedure(), &semantic_call, &transfers)?;
+                    builder.record_dispatch_boundaries(node, &transfers.boundaries);
+                    for boundary in &transfers.boundaries {
+                        link_boundary_continuations(
+                            &mut builder,
+                            node,
+                            &key,
+                            &semantic_call,
+                            boundary,
+                            request,
+                        )?;
+                    }
+                    for transfer in transfers.transfers.into_vec() {
+                        let callee_entry = transfer.callee_entry.clone();
+                        let proof = transfer.proof.clone();
+                        let completeness = transfer.completeness.clone();
+                        let mut frames = key.frames.to_vec();
+                        frames.push(CallFrame { transfer });
+                        let target_key = TraversalKey {
+                            point: callee_entry,
+                            frames: frames.into_boxed_slice(),
+                        };
+                        builder.link(
+                            node,
+                            target_key,
+                            IcfgEdgeKind::Call,
+                            Some(origin.clone()),
+                            proof,
+                            completeness,
+                            None,
+                            request,
+                        )?;
+                    }
+                }
+            }
+
+            // Preserve any unusual non-scaffolding local edges, while the
+            // known normal/exceptional continuation rows are replaced by
+            // call and matched-return transfers.
+            for (edge_id, edge) in key
+                .point
+                .procedure()
+                .semantics()
+                .successor_edges(key.point.id())
+            {
+                if is_call_scaffolding(edge, &semantic_call) || infeasible.contains(&edge_id) {
+                    continue;
+                }
+                add_local_edge(&mut builder, node, &key, edge, request)?;
+            }
+        } else {
+            for (edge_id, edge) in key
+                .point
+                .procedure()
+                .semantics()
+                .successor_edges(key.point.id())
+            {
+                if infeasible.contains(&edge_id) {
+                    continue;
+                }
+                add_local_edge(&mut builder, node, &key, edge, request)?;
             }
         }
-
-        let quality = builder.quality;
-        let exceeded = builder.budget_exceeded;
-        let work = builder.work;
-        let snapshot = builder.freeze()?;
-        Ok(finish_snapshot_outcome(snapshot, quality, exceeded, work))
     }
+
+    let quality = builder.quality;
+    let exceeded = builder.budget_exceeded;
+    let work = builder.work;
+    let snapshot = builder.freeze()?;
+    Ok(finish_snapshot_outcome(snapshot, quality, exceeded, work))
 }
 
 #[doc(hidden)]

@@ -1,0 +1,41 @@
+baseline
+definition: status=Resolved definitions=["a.m.item"] incomplete=true
+usages: completion=Complete hits=["src/lib.rs:1:28-32 in c.run"]
+callers: coverage=Complete sites=1 truncated=false
+callees: coverage=Unknown sites=1 truncated=false
+private fn at A: derived={"a", "b", "c"} output_moved={"a"}
+private module at A: derived={"a", "b", "c"} output_moved={"a"}
+private struct with field at A: derived={"a", "b", "c"} output_moved={"a"}
+nested declaration at A: derived={"a", "b", "c"} output_moved={"a"}
+anonymous const at A: derived={"a", "b", "c"} output_moved={"a"}
+struct and empty impl at A: derived={"a", "b", "c"} output_moved={"a"}
+extern declaration at A: derived={"a", "b", "c"} output_moved={"a"}
+macro_rules at A: derived={"a", "b", "c"} output_moved={"a"}
+type alias at A: derived={"a", "b", "c"} output_moved={"a"}
+empty trait at A: derived={"a", "b", "c"} output_moved={"a"}
+use std::fmt at A: derived={"a", "b", "c"} output_moved={"a"}
+attribute at A: derived={"a", "b", "c"} output_moved={"a"}
+private fn at B: derived={"b", "c"} output_moved={"b"}
+private module at B: derived={"b", "c"} output_moved={"b"}
+private struct with field at B: derived={"b", "c"} output_moved={"b"}
+nested declaration at B: derived={"b", "c"} output_moved={"b"}
+anonymous const at B: derived={"b", "c"} output_moved={"b"}
+struct and empty impl at B: derived={"b", "c"} output_moved={"b"}
+extern declaration at B: derived={"b", "c"} output_moved={"b"}
+macro_rules at B: derived={"b", "c"} output_moved={"b"}
+type alias at B: derived={"b", "c"} output_moved={"b"}
+empty trait at B: derived={"b", "c"} output_moved={"b"}
+use std::fmt at B: derived={"b", "c"} output_moved={"b"}
+attribute at B: derived={"b", "c"} output_moved={"b"}
+private fn at C: derived={"c"} output_moved={"c"}
+private module at C: derived={"c"} output_moved={"c"}
+private struct with field at C: derived={"c"} output_moved={"c"}
+nested declaration at C: derived={"c"} output_moved={"c"}
+anonymous const at C: derived={"c"} output_moved={"c"}
+struct and empty impl at C: derived={"c"} output_moved={"c"}
+extern declaration at C: derived={"c"} output_moved={"c"}
+macro_rules at C: derived={"c"} output_moved={"c"}
+type alias at C: derived={"c"} output_moved={"c"}
+empty trait at C: derived={"c"} output_moved={"c"}
+use std::fmt at C: derived={"c"} output_moved={"c"}
+attribute at C: derived={"c"} output_moved={"c"}

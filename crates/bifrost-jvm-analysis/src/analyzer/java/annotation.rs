@@ -46,84 +46,10 @@ use brokk_bifrost_jvm::java::graph_support::{
 };
 use brokk_bifrost_jvm::java::imports::{non_static_import_path, static_import_path};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum JavaAnnotationTypeStatus {
-    Resolved,
-    Ambiguous,
-    Blocked,
-    Incomplete,
-    Unsupported,
-    Cancelled,
-}
-
-/// Which tier decided a resolved annotation's qualified name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum JavaAnnotationTypeRoute {
-    /// A workspace `annotation_type_declaration` with an exact indexed range.
-    SourceDeclaration,
-    /// A single-type import that no workspace type reads or owns a prefix of.
-    SingleTypeImport,
-    /// A qualified name whose head is not a type in scope.
-    QualifiedName,
-}
-
-impl JavaAnnotationTypeRoute {
-    pub const LABELS: &'static [&'static str] =
-        &["source_declaration", "single_type_import", "qualified_name"];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::SourceDeclaration => Self::LABELS[0],
-            Self::SingleTypeImport => Self::LABELS[1],
-            Self::QualifiedName => Self::LABELS[2],
-        }
-    }
-}
-
-/// The external declaration that publishes a route-resolved annotation type.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
-#[serde(tag = "source", rename_all = "snake_case")]
-pub enum JavaAnnotationArtifact {
-    SourceJar {
-        artifact_path: String,
-        source_path: String,
-    },
-    ClassFile {
-        artifact_path: String,
-        class_entry: String,
-    },
-    SemanticPack {
-        pack_id: String,
-        declaration_id: String,
-    },
-}
-
-#[derive(Debug, Clone)]
-pub struct JavaAnnotationTypeResolution {
-    pub status: JavaAnnotationTypeStatus,
-    pub reason: Option<String>,
-    pub route: Option<JavaAnnotationTypeRoute>,
-    pub fq_name: Option<String>,
-    pub source_declaration: Option<CodeUnit>,
-    pub declaration_range: Option<Range>,
-    pub artifact: Option<JavaAnnotationArtifact>,
-}
-
-impl JavaAnnotationTypeResolution {
-    fn gap(status: JavaAnnotationTypeStatus, reason: impl Into<String>) -> Self {
-        Self {
-            status,
-            reason: Some(reason.into()),
-            route: None,
-            fq_name: None,
-            source_declaration: None,
-            declaration_range: None,
-            artifact: None,
-        }
-    }
-}
+pub use brokk_bifrost_analysis::analyzer::i_analyzer::{
+    JavaAnnotationArtifact, JavaAnnotationTypeResolution, JavaAnnotationTypeRoute,
+    JavaAnnotationTypeStatus,
+};
 
 /// Resolve the type named by exactly one annotation AST range in this snapshot.
 /// This source stage deliberately does not authenticate external artifacts.
@@ -516,7 +442,7 @@ fn external_route_resolution(
     route_kind: JavaAnnotationTypeRoute,
 ) -> JavaAnnotationTypeResolution {
     use crate::analyzer::java::annotation::JavaAnnotationTypeStatus as Status;
-    let overlay = analyzer.semantic_model_overlay_read().published();
+    let overlay = crate::analyzer::jvm::external::ConsumedJvmModels::read(analyzer);
     if route_kind == JavaAnnotationTypeRoute::QualifiedName
         && let Some(head) =
             java.resolve_type_name_with_external(token, overlay.clone(), file, &components[0])

@@ -326,6 +326,7 @@ impl SourceLocationInputs {
         generated: &[SemanticModelSymbol],
         relations: &[SemanticModelRelation],
         changed: &brokk_bifrost_core::analyzer::changed_paths::ChangedPaths,
+        cross_file_anchors: &HashSet<String>,
     ) -> bool {
         // Keep the old spelling protection for workspace-bound anchors.
         // Only uncertain events scan that retained view; ordinary listed file
@@ -363,7 +364,7 @@ impl SourceLocationInputs {
         };
         for path in eager_paths {
             let bindings = &self.eager_by_path[path];
-            if bindings.generated {
+            if bindings.generated && cross_file_anchors.contains(path.as_str()) {
                 return false;
             }
             for binding in &bindings.locators {

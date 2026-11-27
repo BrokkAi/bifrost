@@ -1,4 +1,5 @@
 mod index;
+
 use crate::usage_walks::WalkCache;
 use brokk_bifrost_core::allocation_size::allocation_size;
 use brokk_bifrost_core::analyzer::common::{
@@ -11,6 +12,8 @@ use brokk_bifrost_core::analyzer::usages::model::{ImportBinder, ImportBinding, I
 use brokk_bifrost_core::hash::HashMap;
 use brokk_bifrost_core::retention_budget::{Accounted, RetainedBytes, RetentionBudget};
 pub use index::RustPlainScope;
+/// An owned syntax anchor; rebinding preserves equal-range grammar wrappers.
+pub use index::{RustPlainScopeProjection, SyntaxRange as RustSyntaxRange};
 use index::{RustScopeFeed, RustWalkScope, ScopeArena};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -270,7 +273,7 @@ static RUST_SCOPE_INDEX_BUILDS: AtomicUsize = AtomicUsize::new(0);
 pub struct RustLexicalCaches {
     trees: WalkCache<SourceKey, SourceCached<Option<Tree>>>,
     scope_indexes: WalkCache<SourceKey, SourceCached<RustLexicalScopeIndex>>,
-    use_statements: WalkCache<(SourceKey, usize), SourceCached<Vec<RustUseStatement>>>,
+    use_statements: WalkCache<(SourceKey, usize), SourceCached<RustUseInventory>>,
     /// Whole-file `use` scans this cache performed (a cache miss), for tests and
     /// telemetry that check several lookups share one scan.
     use_scans: AtomicUsize,
@@ -386,6 +389,10 @@ fn weigh_tree(_: &SourceKey, cached: &SourceCached<Option<Tree>>) -> u32 {
 }
 
 fn weigh_scope_index(_: &SourceKey, cached: &SourceCached<RustLexicalScopeIndex>) -> u32 {
+    to_weight(scope_index_retained_bytes(cached))
+}
+
+fn scope_index_retained_bytes(cached: &SourceCached<RustLexicalScopeIndex>) -> usize {
     let index = &cached.value;
     // The table is one allocation; each list value owns another.
     let table = brokk_bifrost_core::hash::allocated_table_slot_bytes::<(String, Vec<ItemVisibility>)>(
@@ -402,21 +409,16 @@ fn weigh_scope_index(_: &SourceKey, cached: &SourceCached<RustLexicalScopeIndex>
         .map(crate::cache::string_bytes)
         .sum::<usize>();
     // The Arc source buffer includes its two reference counters.
-    to_weight(
-        std::mem::size_of_val(cached)
-            + allocation_size(2 * std::mem::size_of::<usize>() + cached.source.len())
-                .saturating_add(table)
-                .saturating_add(lists)
-                .saturating_add(names)
-                .saturating_add(crate::cache::vec_buffer_bytes(&index.modules))
-                .saturating_add(index.arena.retained_bytes()),
-    )
+    std::mem::size_of_val(cached)
+        + allocation_size(2 * std::mem::size_of::<usize>() + cached.source.len())
+            .saturating_add(table)
+            .saturating_add(lists)
+            .saturating_add(names)
+            .saturating_add(crate::cache::vec_buffer_bytes(&index.modules))
+            .saturating_add(index.arena.retained_bytes())
 }
 
-fn weigh_use_statements(
-    _: &(SourceKey, usize),
-    cached: &SourceCached<Vec<RustUseStatement>>,
-) -> u32 {
+fn weigh_use_statements(_: &(SourceKey, usize), cached: &SourceCached<RustUseInventory>) -> u32 {
     let imports = cached
         .value
         .iter()
@@ -455,7 +457,7 @@ fn weigh_use_statements(
     to_weight(
         std::mem::size_of_val(cached)
             + allocation_size(2 * std::mem::size_of::<usize>() + cached.source.len())
-                .saturating_add(crate::cache::vec_buffer_bytes(&cached.value))
+                .saturating_add(crate::cache::vec_buffer_bytes(&cached.value.statements))
                 .saturating_add(imports),
     )
 }
@@ -808,6 +810,18 @@ struct RustUseStatement {
     scope_range: Option<(usize, usize)>,
 }
 
+struct RustUseInventory {
+    statements: Vec<RustUseStatement>,
+    has_namespace_globs: bool,
+}
+
+impl std::ops::Deref for RustUseInventory {
+    type Target = [RustUseStatement];
+    fn deref(&self) -> &Self::Target {
+        &self.statements
+    }
+}
+
 /// The file package plus the inline `mod` path enclosing `byte` — the
 /// lexical package a nested import's `self`/`super` specifiers resolve
 /// against (`super` from `mod tests` is the file's own module, not the
@@ -1031,6 +1045,13 @@ impl RustLexicalScopeIndex {
         Ok(index)
     }
 
+    /// A cached scope hazard, queried in O(log(scopes) + enclosing depth).
+    /// Only the current module's enclosing blocks and module body contribute.
+    pub fn root_binding_may_be_supplied_by_glob_or_macro_at(&self, byte: usize) -> bool {
+        self.arena
+            .root_binding_may_be_supplied_by_glob_or_macro_at(byte)
+    }
+
     pub fn item_bound_at(&self, name: &str, byte: usize) -> bool {
         self.item_visible_at(name, byte, |_| true)
     }
@@ -1136,7 +1157,7 @@ pub(crate) enum RustTypeHead<'tree> {
 
 /// Why a bounded scope cannot prove a type's standard-prelude authority.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RustTypeAuthorityUnknown {
+pub enum RustTypeAuthorityUnknown {
     OpaqueScope,
     OpenGlobInventory,
     GenericParameter,
@@ -1737,6 +1758,19 @@ fn rust_lexical_scope_is_module_boundary(scope: Node<'_>) -> bool {
 
 type RustInnerAttributeProof = (Result<(), RustTypeAuthorityUnknown>, usize);
 
+/// One selected glob/name absence supplied to guarded source interpretation.
+/// A declaration may contain several globs, so its byte anchor alone is not a key.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RustGlobTypeName {
+    pub declaration_start_byte: usize,
+    pub path: Vec<String>,
+    pub name: String,
+}
+
+/// Optional demand-time callback proving whether a glob import omits a type name.
+/// The first argument is the physical root node id of the glob's declaration tree.
+pub type RustGlobAbsenceOracle<'a> = &'a mut (dyn FnMut(usize, &RustGlobTypeName) -> bool + 'a);
+
 /// Memo of the site-independent parts of [`rust_type_head_at_bounded`] for
 /// one syntax tree: each scope-chain node's inner-attribute check, and which
 /// scopes leave a name unbound or make it unknown. A caller asking about many
@@ -1756,8 +1790,8 @@ pub(crate) struct RustTypeHeadMemo {
 }
 
 impl RustTypeHeadMemo {
-    /// Isolate the legacy head proofs while lowering one audited alternate.
-    /// Prelude authority uses a different memo and is not changed here.
+    /// Isolate source proof memos while lowering one audited alternate.
+    /// Selected glob proofs are supplied at the actual head lookup instead.
     pub(crate) fn with_no_items_macros<T>(
         &self,
         no_items: HashSet<usize>,
@@ -1827,6 +1861,23 @@ pub(crate) fn rust_type_head_at_bounded<'tree, F, E>(
 where
     F: FnMut(usize) -> Result<(), E>,
 {
+    rust_type_head_selection_at_bounded(root, source, site, name, memo, charge, None)
+        .map(|selection| selection.head)
+}
+
+/// Preserve the authority outcome from the same bounded head selection.
+pub(crate) fn rust_type_head_selection_at_bounded<'tree, F, E>(
+    root: Node<'tree>,
+    source: &str,
+    site: Node<'tree>,
+    name: &str,
+    memo: &RustTypeHeadMemo,
+    charge: &mut F,
+    mut glob_absence: Option<RustGlobAbsenceOracle<'_>>,
+) -> Result<RustTypeHeadSelection<'tree>, E>
+where
+    F: FnMut(usize) -> Result<(), E>,
+{
     rust_type_head_with_attributes_bounded(
         root,
         source,
@@ -1834,6 +1885,7 @@ where
         name,
         memo,
         charge,
+        &mut glob_absence,
         &mut |node, source, work| {
             let Ok(known) =
                 rust_scope_inner_attributes_known_bounded(node, source, &mut record_charges(work));
@@ -1842,7 +1894,6 @@ where
                 .ok_or(RustTypeAuthorityUnknown::OpaqueScope)
         },
     )
-    .map(|selection| selection.head)
 }
 
 /// The same bounded scope algorithm, with effective prelude configuration.
@@ -1865,6 +1916,7 @@ where
         name,
         memo,
         charge,
+        &mut None,
         &mut |node, source, work| {
             let Ok(known) =
                 rust_scope_prelude_attributes_bounded(node, source, &mut record_charges(work));
@@ -1912,6 +1964,7 @@ where
     Ok(Ok(()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rust_type_head_with_attributes_bounded<'tree, F, E>(
     root: Node<'tree>,
     source: &str,
@@ -1919,6 +1972,7 @@ fn rust_type_head_with_attributes_bounded<'tree, F, E>(
     name: &str,
     memo: &RustTypeHeadMemo,
     charge: &mut F,
+    glob_absence: &mut Option<RustGlobAbsenceOracle<'_>>,
     attributes: &mut impl FnMut(Node<'tree>, &str, &mut usize) -> Result<(), RustTypeAuthorityUnknown>,
 ) -> Result<RustTypeHeadSelection<'tree>, E>
 where
@@ -1954,7 +2008,20 @@ where
     }
     for scope in scopes {
         let key = (scope.id(), name.to_string());
-        let cached = memo.unselected_scopes.borrow().get(&key).copied();
+        // Only an open-glob refusal can change under a selected absence
+        // capability. Ordinary source-only callers retain their memo hits.
+        let cached = memo
+            .unselected_scopes
+            .borrow()
+            .get(&key)
+            .copied()
+            .filter(|(head, _)| {
+                glob_absence.is_none()
+                    || !matches!(
+                        head,
+                        UnselectedScope::Unknown(RustTypeAuthorityUnknown::OpenGlobInventory)
+                    )
+            });
         let head = match cached {
             Some((unselected, work)) => {
                 charge(work)?;
@@ -1965,12 +2032,21 @@ where
             }
             None => {
                 let mut work = 0;
+                let has_oracle = glob_absence.is_some();
+                let mut asked = false;
+                let mut ask = |declaration, key: &RustGlobTypeName| {
+                    asked = true;
+                    glob_absence.as_deref_mut().expect("selected glob proof")(declaration, key)
+                };
+                let mut proof = has_oracle
+                    .then_some(&mut ask as &mut dyn FnMut(usize, &RustGlobTypeName) -> bool);
                 let Ok(head) = rust_scope_type_head_bounded(
                     scope,
                     source,
                     name,
-                    &memo.no_items_macros.borrow(),
+                    memo,
                     &mut record_charges(&mut work),
+                    &mut proof,
                 );
                 let unselected = match head {
                     None => Some(UnselectedScope::Unbound),
@@ -1980,7 +2056,9 @@ where
                     }) => Some(UnselectedScope::Unknown(reason)),
                     Some(_) => None,
                 };
-                if let Some(unselected) = unselected {
+                // Keep selected answers out of the shared source-only memo;
+                // a later caller without this proof must still see its gap.
+                if !asked && let Some(unselected) = unselected {
                     memo.unselected_scopes
                         .borrow_mut()
                         .insert(key, (unselected, work));
@@ -2044,28 +2122,42 @@ fn rust_scope_type_head_bounded<'tree, F, E>(
     scope: Node<'tree>,
     source: &str,
     name: &str,
-    no_items: &HashSet<usize>,
+    memo: &RustTypeHeadMemo,
     charge: &mut F,
+    glob_absence: &mut Option<RustGlobAbsenceOracle<'_>>,
 ) -> Result<Option<RustTypeHeadSelection<'tree>>, E>
 where
     F: FnMut(usize) -> Result<(), E>,
 {
-    rust_scope_type_head_with_feed(scope, source, name, no_items, charge, &RustWalkScope)
+    rust_scope_type_head_with_feed(
+        scope,
+        source,
+        name,
+        memo,
+        charge,
+        glob_absence,
+        &RustWalkScope,
+    )
 }
 
 fn rust_scope_type_head_with_feed<'tree, F, E>(
     scope: Node<'tree>,
     source: &str,
     name: &str,
-    no_items: &HashSet<usize>,
+    memo: &RustTypeHeadMemo,
     charge: &mut F,
+    glob_absence: &mut Option<RustGlobAbsenceOracle<'_>>,
     feed: &impl RustScopeFeed<'tree>,
 ) -> Result<Option<RustTypeHeadSelection<'tree>>, E>
 where
     F: FnMut(usize) -> Result<(), E>,
 {
     use std::ops::ControlFlow;
+    let no_items = &*memo.no_items_macros.borrow();
     let mut candidates = Vec::new();
+    // A same-scope explicit binding determines that this is not an unbound
+    // primitive. Globs are optional needs until all such bindings are known.
+    let mut globs = Vec::new();
     let selection = feed.scope(
         scope,
         source,
@@ -2077,7 +2169,10 @@ where
                 RustLexicalSelectionEvent::Parameter(parameter) => {
                     if parameter.kind() == "type_parameter"
                         && parameter.child_by_field_name("name").is_some_and(|node| {
-                            crate::declarations::rust_node_text(node, source) == name
+                            crate::imports::rust_binding_name_matches(
+                                crate::declarations::rust_node_text(node, source),
+                                name,
+                            )
                         })
                     {
                         return Ok(ControlFlow::Break(type_head_unknown(
@@ -2088,7 +2183,10 @@ where
                 RustLexicalSelectionEvent::Item(item) => {
                     if is_type_namespace_item(item)
                         && item.child_by_field_name("name").is_some_and(|node| {
-                            crate::declarations::rust_node_text(node, source) == name
+                            crate::imports::rust_binding_name_matches(
+                                crate::declarations::rust_node_text(node, source),
+                                name,
+                            )
                         })
                     {
                         if item.has_error() || outer_attributes(item).next().is_some() {
@@ -2105,9 +2203,29 @@ where
                 }
                 RustLexicalSelectionEvent::Import(item, leaf) => match leaf.binding_name() {
                     RustImportBindingName::Glob => {
-                        return Ok(ControlFlow::Break(type_head_unknown(
-                            RustTypeAuthorityUnknown::OpenGlobInventory,
-                        )));
+                        if item.has_error() || outer_attributes(item).next().is_some() {
+                            return Ok(ControlFlow::Break(type_head_unknown(
+                                RustTypeAuthorityUnknown::OpaqueScope,
+                            )));
+                        }
+                        charge(leaf.path().len() + name.len())?;
+                        for segment in leaf.path() {
+                            charge(segment.len())?;
+                        }
+                        let key = RustGlobTypeName {
+                            declaration_start_byte: item.start_byte(),
+                            path: leaf.path().to_vec(),
+                            name: name.to_owned(),
+                        };
+                        if glob_absence.is_none() {
+                            return Ok(ControlFlow::Break(type_head_unknown(
+                                RustTypeAuthorityUnknown::OpenGlobInventory,
+                            )));
+                        }
+                        globs.push((
+                            brokk_bifrost_core::analyzer::tree_walk::root_node(item).id(),
+                            key,
+                        ));
                     }
                     RustImportBindingName::Named(binding)
                         if crate::imports::rust_binding_name_matches(&binding, name) =>
@@ -2133,7 +2251,17 @@ where
                     _ => {}
                 },
                 RustLexicalSelectionEvent::ScopeEnd => match candidates.len() {
-                    0 => {}
+                    0 => {
+                        for (root, key) in &globs {
+                            if !glob_absence.as_deref_mut().expect("selected glob proof")(
+                                *root, key,
+                            ) {
+                                return Ok(ControlFlow::Break(type_head_unknown(
+                                    RustTypeAuthorityUnknown::OpenGlobInventory,
+                                )));
+                            }
+                        }
+                    }
                     1 => {
                         return Ok(ControlFlow::Break(candidates.pop().expect("one candidate")));
                     }
@@ -2296,13 +2424,14 @@ pub enum RustPatternName {
 }
 
 /// The item selected by a value-position bare name in this source file.
-/// Imports remain unknown because this file does not know their target kind.
+/// An Import identifies a selected named import; its target kind remains unproved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RustValueName<'tree> {
     Constant,
     Callable(Node<'tree>),
     PreludeCallable,
     Static,
+    Import,
     Unknown,
 }
 
@@ -2360,6 +2489,42 @@ where
     ))
 }
 
+/// Whether the bare type name written at `ty` selects an in-scope generic
+/// `type_parameter` before any inner item, import, glob, or opaque macro can
+/// shadow it.
+pub fn rust_type_identifier_selects_generic_parameter_bounded<'tree, F, E>(
+    root: Node<'tree>,
+    source: &str,
+    ty: Node<'tree>,
+    charge: &mut F,
+) -> Result<bool, E>
+where
+    F: FnMut(usize) -> Result<(), E>,
+{
+    let name = crate::declarations::rust_node_text(ty, source);
+    let selection = rust_type_head_with_attributes_bounded(
+        root,
+        source,
+        ty,
+        name,
+        &RustTypeHeadMemo::default(),
+        charge,
+        &mut None,
+        &mut |node, source, work| {
+            let Ok(known) =
+                rust_scope_prelude_attributes_bounded(node, source, &mut record_charges(work));
+            match known {
+                Ok(()) | Err(RustTypeAuthorityUnknown::PreludeDisabled) => Ok(()),
+                Err(other) => Err(other),
+            }
+        },
+    )?;
+    Ok(matches!(
+        selection.authority,
+        RustTypeAuthority::Unknown(RustTypeAuthorityUnknown::GenericParameter)
+    ))
+}
+
 pub fn rust_value_name_bounded<'tree, F, E>(
     root: Node<'tree>,
     source: &str,
@@ -2369,7 +2534,7 @@ pub fn rust_value_name_bounded<'tree, F, E>(
 where
     F: FnMut(usize) -> Result<(), E>,
 {
-    rust_value_name_bounded_with_feed(root, source, site, charge, &RustWalkScope)
+    rust_value_name_bounded_with_feed(root, source, site, charge, &RustWalkScope, &mut |_| {})
 }
 
 fn rust_value_name_bounded_with_feed<'tree, F, E>(
@@ -2378,12 +2543,14 @@ fn rust_value_name_bounded_with_feed<'tree, F, E>(
     site: Node<'tree>,
     charge: &mut F,
     feed: &impl RustScopeFeed<'tree>,
+    on_import: &mut dyn FnMut(&[String]),
 ) -> Result<RustValueName<'tree>, E>
 where
     F: FnMut(usize) -> Result<(), E>,
 {
     use std::ops::ControlFlow;
     let text = crate::declarations::rust_node_text(site, source);
+    let normalized = brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(text);
     let selected = feed.visit(
         root,
         source,
@@ -2395,7 +2562,10 @@ where
                 RustLexicalSelectionEvent::Parameter(parameter)
                     if parameter.kind() == "const_parameter"
                         && parameter.child_by_field_name("name").is_some_and(|name| {
-                            crate::declarations::rust_node_text(name, source) == text
+                            crate::imports::rust_binding_name_matches(
+                                crate::declarations::rust_node_text(name, source),
+                                text,
+                            )
                         }) =>
                 {
                     Some(RustValueName::Unknown)
@@ -2409,7 +2579,10 @@ where
                 }
                 RustLexicalSelectionEvent::Item(item)
                     if item.child_by_field_name("name").is_some_and(|name| {
-                        crate::declarations::rust_node_text(name, source) == text
+                        crate::imports::rust_binding_name_matches(
+                            crate::declarations::rust_node_text(name, source),
+                            text,
+                        )
                     }) && !rust_is_associated_member(item) =>
                 {
                     if outer_attributes(item).next().is_some() {
@@ -2450,8 +2623,13 @@ where
                     }
                 }
                 RustLexicalSelectionEvent::Import(_, leaf)
-                    if matches!(leaf.binding_name(), RustImportBindingName::Named(binding) if binding == text)
-                        || matches!(leaf.binding_name(), RustImportBindingName::Glob) =>
+                    if matches!(leaf.binding_name(), RustImportBindingName::Named(binding) if crate::imports::rust_binding_name_matches(&binding, text)) =>
+                {
+                    on_import(leaf.path());
+                    Some(RustValueName::Import)
+                }
+                RustLexicalSelectionEvent::Import(_, leaf)
+                    if matches!(leaf.binding_name(), RustImportBindingName::Glob) =>
                 {
                     Some(RustValueName::Unknown)
                 }
@@ -2464,11 +2642,11 @@ where
         RustLexicalSelection::Selected(kind) => kind,
         RustLexicalSelection::Complete
             if crate::prelude::rust_prelude_candidate(
-                text,
+                normalized,
                 crate::prelude::RustPreludeNamespace::Value,
             ) =>
         {
-            if text == "None" {
+            if normalized == "None" {
                 RustValueName::Constant
             } else {
                 RustValueName::PreludeCallable
@@ -4596,7 +4774,7 @@ fn rust_use_statements_with(
     caches: &RustLexicalCaches,
     root: Node<'_>,
     source: &str,
-) -> Arc<Accounted<SourceCached<Vec<RustUseStatement>>>> {
+) -> Arc<Accounted<SourceCached<RustUseInventory>>> {
     debug_assert!(
         root.parent().is_none() && root.end_byte() <= source.len(),
         "rust_use_statements needs the whole-source parse root",
@@ -4674,11 +4852,24 @@ fn rust_use_statements_with(
                 .map(|child| (child, child_mod_range, child_scope_range)),
         );
     }
+    let has_namespace_globs = statements.iter().any(|statement| {
+        !statement.attributed
+            && statement.imports.iter().any(|import| {
+                import.is_wildcard
+                    && import
+                        .path
+                        .as_ref()
+                        .is_some_and(|path| path.kind == Some(StructuredImportPathKind::Namespace))
+            })
+    });
     caches.use_statements.keep(
         key,
         SourceCached {
             source: Arc::from(source),
-            value: statements,
+            value: RustUseInventory {
+                statements,
+                has_namespace_globs,
+            },
         },
     )
 }
@@ -4726,6 +4917,16 @@ pub fn visible_import_binders_with_scopes_in_tree_with(
         .into_iter()
         .map(|((start, _), binder)| (start, binder))
         .collect()
+}
+
+/// Constant-time namespace-glob presence in the existing source-owned inventory.
+/// Only an actual type-head need asks the selected proof about a specific leaf.
+pub fn has_glob_imports_in_tree_with(
+    caches: &RustLexicalCaches,
+    root: Node<'_>,
+    source: &str,
+) -> bool {
+    rust_use_statements_with(caches, root, source).has_namespace_globs
 }
 
 /// Whether a bare prelude name has no visible item or import binding.
@@ -4820,7 +5021,7 @@ pub fn macro_named_import_may_shadow(
 
 /// File-preparation-owned inventory, retained only for this lowering pass.
 /// Keeps import syntax available even when the analyzer retention budget is zero.
-pub(crate) struct RustMacroImportInventory(Arc<Accounted<SourceCached<Vec<RustUseStatement>>>>);
+pub(crate) struct RustMacroImportInventory(Arc<Accounted<SourceCached<RustUseInventory>>>);
 
 impl RustMacroImportInventory {
     pub(crate) fn new(root: Node<'_>, source: &str) -> Self {
@@ -5074,7 +5275,10 @@ pub fn check_allocated_lexical_regions() {
     check_region("rust.lexical.use_statements", || {
         let cached = SourceCached {
             source: Arc::from(source),
-            value: Vec::<RustUseStatement>::with_capacity(8),
+            value: RustUseInventory {
+                statements: Vec::with_capacity(8),
+                has_namespace_globs: false,
+            },
         };
         let bytes = weigh_use_statements(&(SourceKey::of(source), 0), &cached) as usize;
         Sample {

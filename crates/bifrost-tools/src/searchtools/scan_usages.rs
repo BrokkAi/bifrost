@@ -2972,6 +2972,11 @@ fn scan_usages_backend_on_pool(
             continue;
         }
         let truncated = query.candidate_files_truncated;
+        let advisory_notes: Vec<String> = query
+            .advisory_diagnostics
+            .into_iter()
+            .map(|diagnostic| diagnostic.reason)
+            .collect();
         let candidate_files_sample =
             query
                 .candidate_files_sample
@@ -3040,7 +3045,8 @@ fn scan_usages_backend_on_pool(
                     reference_only_absence_note(&overloads, &reference_only_sibling_extensions),
                     filtered.same_owner,
                     include_same_owner,
-                );
+                )
+                .with_advisory_notes(advisory_notes);
                 work_entries.push(ScanUsagesWorkEntry::Usage {
                     request,
                     state,
@@ -6714,6 +6720,7 @@ pub(crate) struct SymbolUsageRenderState {
     summary_files: Vec<SummaryFileCount>,
     top_enclosing: Vec<UsageEnclosingCount>,
     base_note: Option<String>,
+    advisory_notes: Vec<String>,
     reference_only_absence_note: Option<String>,
     rendering: UsageRendering,
     file_limit: Option<usize>,
@@ -6796,11 +6803,17 @@ impl SymbolUsageRenderState {
             summary_files,
             top_enclosing,
             base_note,
+            advisory_notes: Vec::new(),
             reference_only_absence_note,
             rendering,
             file_limit,
             top_enclosing_limit: SCAN_USAGES_TOP_ENCLOSING_LIMIT,
         }
+    }
+
+    pub(crate) fn with_advisory_notes(mut self, advisory_notes: Vec<String>) -> Self {
+        self.advisory_notes = advisory_notes;
+        self
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7691,6 +7704,7 @@ pub(crate) fn render_symbol_usages(state: &SymbolUsageRenderState) -> SymbolUsag
     if let Some(base) = state.base_note.clone() {
         notes.push(base);
     }
+    notes.extend(state.advisory_notes.iter().cloned());
     match state.rendering {
         UsageRendering::Full => {}
         UsageRendering::Lines => notes.push(format!(
@@ -8584,7 +8598,9 @@ pub(crate) fn build_scan_usages_path_filter(
             // Kept as a rule even though it selects nothing: dropping it would
             // widen the scope to the whole workspace, which is the opposite of
             // what the caller asked for.
-            WorkspacePathSelector::Unmatched => unmatched_paths.push(selector.clone()),
+            WorkspacePathSelector::Unmatched | WorkspacePathSelector::Refused => {
+                unmatched_paths.push(selector.clone())
+            }
             WorkspacePathSelector::Glob(_)
             | WorkspacePathSelector::Files(_)
             | WorkspacePathSelector::Directory(_) => {}

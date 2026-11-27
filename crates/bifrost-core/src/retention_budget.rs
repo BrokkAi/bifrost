@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::hash::Hash;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
 
 use crate::hash::HashMap;
 use moka::policy::EvictionPolicy;
@@ -147,6 +147,9 @@ struct Ready {
     value: Option<Arc<Mutex<Option<DeferredDrop>>>>,
     weight: u32,
     evictions: Arc<AtomicU64>,
+    /// The capped region's membership of this admission. The cache listener
+    /// removes it if the cap has not already selected it for eviction.
+    cap: Option<CapMembership>,
 }
 impl Clone for Ready {
     fn clone(&self) -> Self {
@@ -154,7 +157,219 @@ impl Clone for Ready {
             value: self.value.clone(),
             weight: self.weight,
             evictions: self.evictions.clone(),
+            cap: self.cap.clone(),
         }
+    }
+}
+#[derive(Clone)]
+struct CapMembership {
+    lru: Weak<Mutex<CapLru>>,
+    generation: u64,
+}
+const NO_SLOT: usize = usize::MAX;
+struct CapNode {
+    id: u64,
+    bytes: u64,
+    generation: u64,
+    prev: usize,
+    next: usize,
+}
+/// The caps of one region track exactly the IDs whose current admission is
+/// resident in the owner's cache, least recently used first, with O(1)
+/// admission, use and removal. A cap eviction removes membership before
+/// invalidating the entry. The listener covers all other removals. A revival
+/// re-admits the same ID with a fresh generation, so a late notification for
+/// an earlier admission removes nothing. Release this lock before calling
+/// the cache because the listener takes it.
+struct CapLru {
+    entry_cap: Option<usize>,
+    byte_cap: Option<u64>,
+    total_bytes: u64,
+    slots: HashMap<u64, usize>,
+    nodes: Vec<CapNode>,
+    free: Vec<usize>,
+    head: usize,
+    tail: usize,
+    next_generation: u64,
+}
+impl CapLru {
+    fn new(entry_cap: Option<usize>, byte_cap: Option<u64>) -> Self {
+        Self {
+            entry_cap,
+            byte_cap,
+            total_bytes: 0,
+            slots: HashMap::default(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: NO_SLOT,
+            tail: NO_SLOT,
+            next_generation: 0,
+        }
+    }
+    fn unlink(&mut self, slot: usize) {
+        let (prev, next) = (self.nodes[slot].prev, self.nodes[slot].next);
+        match prev {
+            NO_SLOT => self.head = next,
+            prev => self.nodes[prev].next = next,
+        }
+        match next {
+            NO_SLOT => self.tail = prev,
+            next => self.nodes[next].prev = prev,
+        }
+    }
+    fn link_back(&mut self, slot: usize) {
+        self.nodes[slot].prev = self.tail;
+        self.nodes[slot].next = NO_SLOT;
+        match self.tail {
+            NO_SLOT => self.head = slot,
+            tail => self.nodes[tail].next = slot,
+        }
+        self.tail = slot;
+    }
+    /// Make `id` the most recent member under a new generation.
+    fn admit(&mut self, id: u64, bytes: u64) -> u64 {
+        let generation = self.next_generation;
+        self.next_generation += 1;
+        if let Some(&slot) = self.slots.get(&id) {
+            // Revived before the listener reported its previous admission.
+            self.total_bytes = self.total_bytes - self.nodes[slot].bytes + bytes;
+            self.nodes[slot].bytes = bytes;
+            self.nodes[slot].generation = generation;
+            self.unlink(slot);
+            self.link_back(slot);
+            return generation;
+        }
+        let node = CapNode {
+            id,
+            bytes,
+            generation,
+            prev: NO_SLOT,
+            next: NO_SLOT,
+        };
+        let slot = match self.free.pop() {
+            Some(slot) => {
+                self.nodes[slot] = node;
+                slot
+            }
+            None => {
+                // Grow by doubling, but never past the most members the cap
+                // holds at once: a full region plus the incoming ID, plus a
+                // replaced member awaiting its invalidation.
+                if self.nodes.len() == self.nodes.capacity() {
+                    let mut target = (self.nodes.len() * 2).max(4);
+                    if let Some(cap) = self.entry_cap {
+                        target = target.min(cap.saturating_add(2)).max(self.nodes.len() + 1);
+                    }
+                    self.nodes.reserve_exact(target - self.nodes.len());
+                }
+                self.nodes.push(node);
+                self.nodes.len() - 1
+            }
+        };
+        self.slots.insert(id, slot);
+        self.total_bytes += bytes;
+        self.link_back(slot);
+        generation
+    }
+    /// Make the admission `generation` of `id` the most recent member;
+    /// false when that admission is not a member.
+    fn touch(&mut self, id: u64, generation: u64) -> bool {
+        let Some(&slot) = self.slots.get(&id) else {
+            return false;
+        };
+        if self.nodes[slot].generation != generation {
+            return false;
+        }
+        self.unlink(slot);
+        self.link_back(slot);
+        true
+    }
+    fn remove(&mut self, id: u64, generation: u64) {
+        if let Some(&slot) = self.slots.get(&id)
+            && self.nodes[slot].generation == generation
+        {
+            self.release(slot);
+        }
+    }
+    fn fits_bytes(&self, additional: u64, replacing: Option<u64>) -> bool {
+        self.byte_cap.is_none_or(|cap| {
+            let leaving = replacing
+                .and_then(|id| self.slots.get(&id))
+                .map_or(0, |&slot| self.nodes[slot].bytes);
+            cap.checked_sub(additional)
+                .is_some_and(|limit| self.total_bytes - leaving <= limit)
+        })
+    }
+    fn fits_entries(&self, replacing: Option<u64>) -> bool {
+        self.entry_cap.is_none_or(|cap| {
+            let leaving = replacing.is_some_and(|id| self.slots.contains_key(&id));
+            self.slots.len() - usize::from(leaving) <= cap
+        })
+    }
+    fn pop_oldest(&mut self, incoming: Option<u64>, replacing: Option<u64>) -> u64 {
+        let mut slot = self.head;
+        while slot != NO_SLOT {
+            let id = self.nodes[slot].id;
+            if Some(id) != incoming && Some(id) != replacing {
+                self.release(slot);
+                return id;
+            }
+            slot = self.nodes[slot].next;
+        }
+        unreachable!("a candidate that fits by itself leaves a cap eviction victim")
+    }
+    fn release(&mut self, slot: usize) {
+        self.total_bytes -= self.nodes[slot].bytes;
+        self.slots.remove(&self.nodes[slot].id);
+        self.unlink(slot);
+        self.free.push(slot);
+        // The structure is not charged; entry overhead covers residents. Once
+        // fewer than a quarter of the slots are members, rebuild it at its
+        // occupancy: each rebuild follows at least three times as many
+        // removals as it copies members, so it is amortized O(1).
+        if self.nodes.len() >= 64 && self.slots.len() * 4 < self.nodes.len() {
+            self.compact();
+        }
+    }
+    fn compact(&mut self) {
+        let mut nodes = Vec::with_capacity(self.slots.len());
+        let mut slot = self.head;
+        while slot != NO_SLOT {
+            let node = &self.nodes[slot];
+            let at = nodes.len();
+            nodes.push(CapNode {
+                id: node.id,
+                bytes: node.bytes,
+                generation: node.generation,
+                prev: at.checked_sub(1).unwrap_or(NO_SLOT),
+                next: if node.next == NO_SLOT {
+                    NO_SLOT
+                } else {
+                    at + 1
+                },
+            });
+            slot = node.next;
+        }
+        debug_assert_eq!(nodes.len(), self.slots.len());
+        self.slots = nodes
+            .iter()
+            .enumerate()
+            .map(|(slot, node)| (node.id, slot))
+            .collect();
+        self.head = if nodes.is_empty() { NO_SLOT } else { 0 };
+        self.tail = nodes.len().checked_sub(1).unwrap_or(NO_SLOT);
+        self.nodes = nodes;
+        self.free = Vec::new();
+    }
+    #[cfg(test)]
+    fn order(&self) -> Vec<u64> {
+        let mut order = Vec::with_capacity(self.slots.len());
+        let mut slot = self.head;
+        while slot != NO_SLOT {
+            order.push(self.nodes[slot].id);
+            slot = self.nodes[slot].next;
+        }
+        order
     }
 }
 trait RegionObserver: Send + Sync {
@@ -219,6 +434,9 @@ struct BudgetInner {
     // Charges hold this counter, not the budget: the budget's cache holds the
     // charged values, so a strong budget reference in a charge is a cycle.
     accounted: Arc<AtomicU64>,
+    accounted_peak: AtomicU64,
+    // Lifetime total: request-region snapshots can disappear after eviction.
+    evicted_entries: Arc<AtomicU64>,
     next_id: AtomicU64,
     admission: Mutex<()>,
     deferred: Arc<Mutex<Vec<DeferredDrop>>>,
@@ -374,6 +592,7 @@ impl RetentionBudget {
                     value: None,
                     weight: weight as u32,
                     evictions: evictions.clone(),
+                    cap: None,
                 },
             );
             probes.push(probe);
@@ -442,6 +661,8 @@ impl RetentionBudget {
     fn with_process_required(capacity: u64, process_required: Arc<ProcessRequiredMemory>) -> Self {
         static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
         let deferred = Arc::new(Mutex::new(Vec::new()));
+        let evicted_entries = Arc::new(AtomicU64::new(0));
+        let observed_evictions = evicted_entries.clone();
         Self(Arc::new(BudgetInner {
             process_required,
             owner_id: NEXT_OWNER_ID.fetch_add(1, Ordering::Relaxed),
@@ -449,6 +670,8 @@ impl RetentionBudget {
             regions: Mutex::new(HashMap::default()),
             capacity,
             accounted: Arc::new(AtomicU64::new(0)),
+            accounted_peak: AtomicU64::new(0),
+            evicted_entries,
             next_id: AtomicU64::new(1),
             admission: Mutex::new(()),
             deferred: deferred.clone(),
@@ -458,7 +681,14 @@ impl RetentionBudget {
                 .max_capacity(capacity.max(1))
                 .eviction_policy(EvictionPolicy::lru())
                 .weigher(|_, ready: &Ready| ready.weight)
-                .eviction_listener(move |_, ready: Ready, cause| {
+                .eviction_listener(move |id: Arc<u64>, ready: Ready, cause| {
+                    if let Some(cap) = &ready.cap
+                        && let Some(lru) = cap.lru.upgrade()
+                    {
+                        lru.lock()
+                            .expect("region cap poisoned")
+                            .remove(*id, cap.generation);
+                    }
                     if let Some(mut value) = ready
                         .value
                         .as_ref()
@@ -467,6 +697,7 @@ impl RetentionBudget {
                         value.evicted = cause.was_evicted();
                         if value.evicted {
                             ready.evictions.fetch_add(1, Ordering::Relaxed);
+                            observed_evictions.fetch_add(1, Ordering::Relaxed);
                         }
                         deferred
                             .lock()
@@ -481,11 +712,57 @@ impl RetentionBudget {
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
+    pub fn owner_id(&self) -> u64 {
+        self.0.owner_id
+    }
+
     pub fn capacity_bytes(&self) -> u64 {
         self.0.capacity
     }
+    /// The resident admission of `id`, as a use: it promotes the entry.
+    fn use_resident(&self, id: u64) -> Option<Ready> {
+        #[cfg(test)]
+        tests::count_lookup();
+        self.0.entries.get(&id)
+    }
+    /// Whether `id` is resident, without promoting it: moka does not treat
+    /// `contains_key` as a read.
+    fn is_resident(&self, id: u64) -> bool {
+        #[cfg(test)]
+        tests::count_lookup();
+        self.0.entries.contains_key(&id)
+    }
     pub fn accounted_bytes(&self) -> u64 {
         self.0.accounted.load(Ordering::Acquire)
+    }
+    /// Start a budget-wide high-water interval at the current accounted size.
+    /// Concurrent requests share the mark: callers must serialize interval
+    /// resets when they need a peak for one request rather than the owner.
+    pub fn reset_accounted_peak(&self) {
+        // Every accounting growth already holds admission through its peak
+        // update. Serialize only this interval boundary with that existing
+        // lock, so a stale baseline cannot overwrite a concurrent charge.
+        let _admission = self.0.admission.lock().expect("budget admission poisoned");
+        self.0
+            .accounted_peak
+            .store(self.accounted_bytes(), Ordering::Relaxed);
+    }
+    /// Greatest accounted size observed since the last budget-wide reset.
+    /// Every accounting growth updates this mark, including transient charges
+    /// that are gone before any later snapshot or request cleanup runs.
+    pub fn accounted_peak_bytes(&self) -> u64 {
+        self.0.accounted_peak.load(Ordering::Relaxed)
+    }
+    fn account(&self, admission: &Admission<'_>, bytes: u64) {
+        debug_assert!(self.ptr_eq(admission.budget));
+        debug_assert!(admission.lock.borrow().is_some());
+        let total = self.0.accounted.fetch_add(bytes, Ordering::AcqRel) + bytes;
+        self.0.accounted_peak.fetch_max(total, Ordering::Relaxed);
+    }
+    /// Actual resident evictions over this owner's lifetime, including regions
+    /// that have since dropped. Explicit invalidation is not an eviction.
+    pub fn eviction_count(&self) -> u64 {
+        self.0.evicted_entries.load(Ordering::Relaxed)
     }
     fn fits(&self, additional: u64) -> bool {
         self.accounted_bytes()
@@ -506,6 +783,32 @@ impl RetentionBudget {
         K: Eq + Hash + Clone + Send + Sync + RetainedBytes + 'static,
         V: Send + Sync + RetainedBytes + 'static,
     {
+        self.region_with_caps(name, entry_cap, None)
+    }
+
+    /// A region whose resident entries share a byte ceiling within the owner budget.
+    pub fn region_with_byte_cap<K, V>(
+        &self,
+        name: &'static str,
+        byte_cap: u64,
+    ) -> BudgetRegion<K, V>
+    where
+        K: Eq + Hash + Clone + Send + Sync + RetainedBytes + 'static,
+        V: Send + Sync + RetainedBytes + 'static,
+    {
+        self.region_with_caps(name, None, Some(byte_cap))
+    }
+
+    fn region_with_caps<K, V>(
+        &self,
+        name: &'static str,
+        entry_cap: Option<usize>,
+        byte_cap: Option<u64>,
+    ) -> BudgetRegion<K, V>
+    where
+        K: Eq + Hash + Clone + Send + Sync + RetainedBytes + 'static,
+        V: Send + Sync + RetainedBytes + 'static,
+    {
         let mut types = self.0.types.lock().expect("budget type registry poisoned");
         if let Some(previous) = types.insert(name, (TypeId::of::<K>(), TypeId::of::<V>())) {
             assert_eq!(
@@ -520,20 +823,13 @@ impl RetentionBudget {
                 name,
                 namespace: self.0.next_id.fetch_add(1, Ordering::Relaxed),
                 entry_cap,
-                cap_cache: entry_cap.map(|cap| {
-                    let entries = self.0.entries.clone();
-                    Cache::builder()
-                        .max_capacity(cap as u64)
-                        .eviction_policy(EvictionPolicy::lru())
-                        .eviction_listener(move |id: Arc<u64>, _: (), cause| {
-                            if cause.was_evicted() {
-                                entries.invalidate(id.as_ref());
-                            }
-                        })
-                        .build()
-                }),
+                byte_cap,
+                cap: (entry_cap.is_some() || byte_cap.is_some())
+                    .then(|| Arc::new(Mutex::new(CapLru::new(entry_cap, byte_cap)))),
                 live: Arc::new(Mutex::new(HashMap::default())),
                 tracked: Arc::new(Mutex::new(HashMap::default())),
+                accounted: Arc::new(AtomicU64::new(0)),
+                peak_accounted: AtomicU64::new(0),
                 evictions: Arc::new(AtomicU64::new(0)),
                 refused: AtomicU64::new(0),
                 revivals: AtomicU64::new(0),
@@ -634,7 +930,7 @@ impl RetentionBudget {
             .expect("shared backing index poisoned");
         // Each entry reserves 512 bytes, covering its weak/control allocation
         // and the hash table's spare buckets. Final removal shrinks the table.
-        self.0.accounted.fetch_add(charge, Ordering::AcqRel);
+        self.account(&guard, charge);
         if index.try_reserve(1).is_err() {
             self.0.accounted.fetch_sub(charge, Ordering::AcqRel);
             return None;
@@ -664,7 +960,7 @@ impl RetentionBudget {
     fn required_backing(&self, bytes: u64) -> SharedBackingLease {
         let guard = self.admission();
         self.reclaim_required(&guard, bytes);
-        self.0.accounted.fetch_add(bytes, Ordering::AcqRel);
+        self.account(&guard, bytes);
         SharedBackingLease(Arc::new(SharedBacking {
             accounted: self.0.accounted.clone(),
             bytes,
@@ -680,7 +976,7 @@ impl RetentionBudget {
         if !self.reclaim_for(_admission, bytes, Arc::new(AtomicU64::new(0))) {
             return None;
         }
-        self.0.accounted.fetch_add(bytes, Ordering::AcqRel);
+        self.account(_admission, bytes);
         Some(SharedBackingLease(Arc::new(SharedBacking {
             accounted: self.0.accounted.clone(),
             bytes,
@@ -768,23 +1064,24 @@ impl AllocationCharge {
     /// uncharged value is request-only: no region or other cross-request cache
     /// may keep it.
     pub fn acquire(budget: &RetentionBudget, bytes: usize) -> Self {
+        Self::from_lease(budget.shared_backing(bytes as u64))
+    }
+
+    fn from_lease(lease: Option<SharedBackingLease>) -> Self {
         Self {
-            lease: budget.shared_backing(bytes as u64),
+            lease,
             weighed: AtomicBool::new(false),
             drop_hooks: Mutex::new(Vec::new()),
         }
     }
+
     /// Charge `bytes` for state the owner cannot answer correctly without
     /// (an analyzer's active semantic models, say), which no cache may
     /// refuse. Evictable entries are reclaimed first; when the budget still
     /// lacks room it runs over capacity until this value drops, and other
     /// admissions are refused meanwhile.
     pub fn acquire_required(budget: &RetentionBudget, bytes: usize) -> Self {
-        Self {
-            lease: Some(budget.required_backing(bytes as u64)),
-            weighed: AtomicBool::new(false),
-            drop_hooks: Mutex::new(Vec::new()),
-        }
+        Self::from_lease(Some(budget.required_backing(bytes as u64)))
     }
     /// Charge a required allocation together with this charge's own backing.
     /// The control backing is a separate allocation and must not disappear from
@@ -824,11 +1121,7 @@ impl AllocationCharge {
 }
 impl Default for AllocationCharge {
     fn default() -> Self {
-        Self {
-            lease: None,
-            weighed: AtomicBool::new(false),
-            drop_hooks: Mutex::new(Vec::new()),
-        }
+        Self::from_lease(None)
     }
 }
 impl AllocationCharge {
@@ -885,6 +1178,58 @@ impl std::fmt::Debug for AllocationCharge {
         }
     }
 }
+/// Attach a charge when an already shared value first enters a retention budget.
+#[derive(Debug, Default)]
+pub struct LazyRetentionCharge(OnceLock<(u64, AllocationCharge)>);
+
+impl LazyRetentionCharge {
+    pub fn ensure_charged(
+        &self,
+        owner_id: u64,
+        acquire: impl FnOnce() -> AllocationCharge,
+    ) -> bool {
+        if self.0.get().is_some() {
+            return self.is_charged_for(owner_id);
+        }
+        let charge = acquire();
+        if !charge.is_charged() {
+            return false;
+        }
+        // If another caller installed a charge first, drop this one's lease.
+        drop(self.0.set((owner_id, charge)));
+        self.is_charged_for(owner_id)
+    }
+
+    pub fn allocation_charge(&self) -> &AllocationCharge {
+        static UNCHARGED: LazyLock<AllocationCharge> = LazyLock::new(AllocationCharge::default);
+        self.0.get().map_or(&UNCHARGED, |(_, charge)| charge)
+    }
+
+    pub fn is_charged_for(&self, owner_id: u64) -> bool {
+        self.0
+            .get()
+            .is_some_and(|(id, charge)| *id == owner_id && charge.is_charged())
+    }
+}
+
+impl Clone for LazyRetentionCharge {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for LazyRetentionCharge {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for LazyRetentionCharge {}
+
+impl Hash for LazyRetentionCharge {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+
 /// A value that owns the charge for its own allocation.
 pub trait SelfCharged {
     fn allocation_charge(&self) -> &AllocationCharge;
@@ -897,6 +1242,13 @@ pub struct Accounted<T> {
     charge: AllocationCharge,
 }
 impl<T: RetainedBytes> Accounted<T> {
+    /// Keep required work charged until the value drops, even over capacity.
+    /// Optional cache admission may refuse it, but in-flight work cannot go unaccounted.
+    pub fn charged_required(budget: &RetentionBudget, value: T) -> Self {
+        let charge = AllocationCharge::acquire_required(budget, value.retained_bytes());
+        Self { value, charge }
+    }
+
     /// Charge the value's estimated bytes to `budget`. The result is uncharged,
     /// and so request-only, when the budget cannot make room.
     pub fn charged(budget: &RetentionBudget, value: T) -> Self {
@@ -965,6 +1317,13 @@ impl<T: SelfCharged> SharedAllocation<T> {
             weighs_allocation,
         }
     }
+    /// For a cache that requires every entry to weigh its full allocation.
+    /// A concurrent insertion holding the weight claim already owns publication.
+    pub fn try_new_weighing(value: Arc<T>) -> Option<Self> {
+        let allocation = Self::new(value);
+        allocation.weighs_allocation.then_some(allocation)
+    }
+
     pub fn arc(&self) -> &Arc<T> {
         &self.value
     }
@@ -1068,6 +1427,15 @@ impl<V> Revivable<V> {
         }
     }
 }
+// Region bookkeeping is charged per remaining entry. Release unused buckets
+// geometrically so a formerly large region cannot keep peak capacity after
+// its charges are released, while a run of evictions performs amortized work.
+fn shrink_region_index<K: Eq + Hash, V>(index: &mut HashMap<K, V>) {
+    if index.len() <= index.capacity() / 4 {
+        index.shrink_to_fit();
+    }
+}
+
 /// Forgets one revivable registration when its shared allocation drops. It
 /// owns the registration's charge (key bytes plus the entry overhead): the
 /// registration outlives its entry's charge while the allocation is held,
@@ -1108,6 +1476,7 @@ where
             let mut live = live.lock().expect("region live map poisoned");
             if self.current_in(&live) {
                 live.remove(&self.key);
+                shrink_region_index(&mut live);
             }
         }
     }
@@ -1133,16 +1502,83 @@ struct RegionInner<K, V> {
     name: &'static str,
     namespace: u64,
     entry_cap: Option<usize>,
-    cap_cache: Option<Cache<u64, ()>>,
+    byte_cap: Option<u64>,
+    cap: Option<Arc<Mutex<CapLru>>>,
     // The live map and each entry's drop cleanup share one allocation of
     // the key, so the key's charge covers the only copy.
     live: Arc<Mutex<HashMap<Arc<K>, Live<V>>>>,
     tracked: Arc<Mutex<HashMap<u64, Weak<Charged<V>>>>>,
+    accounted: Arc<AtomicU64>,
+    peak_accounted: AtomicU64,
     evictions: Arc<AtomicU64>,
     refused: AtomicU64,
     revivals: AtomicU64,
     #[cfg(any(test, feature = "test-support"))]
     revival_tracker: Mutex<RevivalTracker<K>>,
+}
+impl<K, V> RegionInner<K, V> {
+    /// Make room for a candidate before reclaiming from the owner. Invalidate
+    /// each victim outside the cap lock because the listener also takes it.
+    fn evict_for_byte_cap(&self, charge: u64, replacing: Option<u64>) -> bool {
+        let lru = self.cap.as_ref().expect("byte-capped region has an LRU");
+        let mut evicted = false;
+        loop {
+            let oldest = {
+                let mut lru = lru.lock().expect("region cap poisoned");
+                if lru.fits_bytes(charge, replacing) {
+                    return evicted;
+                }
+                lru.pop_oldest(None, replacing)
+            };
+            self.budget.0.entries.invalidate(&oldest);
+            evicted = true;
+        }
+    }
+
+    /// Join the caps before publication. Keep the replaced member resident
+    /// until the live map points to the new admission.
+    fn admit_cap(&self, id: u64, charge: u64, replacing: Option<u64>) -> Option<CapMembership> {
+        let lru = self.cap.as_ref()?;
+        let generation = lru.lock().expect("region cap poisoned").admit(id, charge);
+        loop {
+            let oldest = {
+                let mut lru = lru.lock().expect("region cap poisoned");
+                if lru.fits_entries(replacing) && lru.fits_bytes(0, replacing) {
+                    break;
+                }
+                lru.pop_oldest(Some(id), replacing)
+            };
+            // The check is defensive. Every insert into the owner's cache
+            // happens under admission, and admission settles the cache
+            // (moka's `run_pending_tasks` waits for housekeeping running on
+            // any thread) before this decision, so no eviction can be
+            // pending and every member is resident. A member the cache
+            // dropped without reporting it yet would be skipped, not counted.
+            if self.budget.is_resident(oldest) {
+                self.budget.0.entries.invalidate(&oldest);
+            }
+        }
+        Some(CapMembership {
+            lru: Arc::downgrade(lru),
+            generation,
+        })
+    }
+    /// Record a use of the resident admission `ready` of `id` in the cap
+    /// LRU. Returns false when the region has a cap and that admission is not a
+    /// member, for example because an admission has already chosen to evict
+    /// it, or the ID has since been revived under a new admission.
+    fn touch_cap(&self, id: u64, ready: &Ready) -> bool {
+        self.cap.as_ref().is_none_or(|lru| {
+            let generation = ready
+                .cap
+                .as_ref()
+                .expect("a capped region's entry carries its membership")
+                .generation;
+            lru.lock()
+                .expect("region cap poisoned")
+                .touch(id, generation)
+        })
+    }
 }
 impl<K, V> Drop for RegionInner<K, V> {
     /// A dropped region can revive nothing: release the drop hooks, and their
@@ -1174,6 +1610,15 @@ impl<K, V> Clone for BudgetRegion<K, V> {
     }
 }
 impl<K, V> BudgetRegion<K, V> {
+    pub fn budget_owner_id(&self) -> u64 {
+        self.inner.budget.owner_id()
+    }
+
+    /// Maximum weight of this region's resident entries, when configured.
+    pub fn byte_cap(&self) -> Option<u64> {
+        self.inner.byte_cap
+    }
+
     /// A handle that does not keep the region, or the budget behind it, alive.
     ///
     /// Every region holds its budget, and the budget's cache holds the values
@@ -1207,10 +1652,13 @@ pub struct Charged<V> {
 }
 struct ChargeRelease {
     accounted: Arc<AtomicU64>,
+    region_accounted: Arc<AtomicU64>,
     charge: u64,
 }
 impl Drop for ChargeRelease {
     fn drop(&mut self) {
+        self.region_accounted
+            .fetch_sub(self.charge, Ordering::AcqRel);
         self.accounted.fetch_sub(self.charge, Ordering::AcqRel);
     }
 }
@@ -1371,24 +1819,47 @@ where
         self.inner.namespace
     }
     pub fn get(&self, key: &K) -> Option<Retained<V>> {
-        let (id, weak) = {
-            let live = self.inner.live.lock().expect("region live map poisoned");
-            let entry = live.get(key)?;
-            (entry.id, entry.value.clone())
-        };
-        let value = weak.upgrade()?;
-        if self.inner.budget.0.entries.get(&id).is_some() {
-            if let Some(cap) = &self.inner.cap_cache {
-                cap.get(&id);
+        // At most one retry, so a get under sustained replacement of its key
+        // still ends; the caller recovers from a miss as from any other.
+        let mut lost = None;
+        for _ in 0..2 {
+            let (id, weak) = {
+                let live = self.inner.live.lock().expect("region live map poisoned");
+                let entry = live.get(key)?;
+                (entry.id, entry.value.clone())
+            };
+            if lost == Some(id) {
+                return None;
             }
-            Some(Retained::from_arc(value))
-        } else {
-            None
+            let value = weak.upgrade()?;
+            let ready = self.inner.budget.use_resident(id)?;
+            // A hit also needs the entry to be a member of the cap after the
+            // residency read; the touch records the use. A read that loses a
+            // race with an admission's choice of victim, or with an
+            // invalidation (whose listener leaves the cap synchronously),
+            // changes no recency, and a read that wins is the most recent
+            // member before any later choice. If the key was republished
+            // under a new ID meanwhile, read that one instead.
+            if self.inner.touch_cap(id, &ready) {
+                return Some(Retained::from_arc(value));
+            }
+            lost = Some(id);
         }
+        None
     }
+    /// Keys currently registered in this region, for retention assertions.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn keys_for_test(&self) -> Vec<K> {
+        self.inner
+            .live
+            .lock()
+            .expect("region live map poisoned")
+            .keys()
+            .map(|key| (**key).clone())
+            .collect()
+    }
+
     pub fn revive(&self, key: &K) -> Option<Retained<V>> {
-        let budget = &self.inner.budget;
-        let guard = budget.admission();
         let (stored_key, id, weak, revivable) = {
             let live = self.inner.live.lock().expect("region live map poisoned");
             let (stored_key, entry) = live.get_key_value(key)?;
@@ -1399,8 +1870,10 @@ where
                 entry.revive.clone(),
             )
         };
-        // Capture the original registration before settlement can unlock and
-        // invoke a destructor that invalidates or replaces this key.
+        // A cold miss has no registration to admit. For a present key,
+        // recheck the captured registration after admission and settlement.
+        let budget = &self.inner.budget;
+        let guard = budget.admission();
         if !budget.reclaim_for(&guard, 0, self.inner.evictions.clone()) {
             return None;
         }
@@ -1416,12 +1889,19 @@ where
         }
         let (revived, was_resident) = match weak.upgrade() {
             Some(value) => {
-                let was_resident = budget.0.entries.get(&id).is_some();
-                if !was_resident {
-                    if let Some(cap) = &self.inner.cap_cache {
-                        cap.insert(id, ());
-                        cap.run_pending_tasks();
+                let resident = budget.use_resident(id);
+                let was_resident = resident.is_some();
+                if let Some(ready) = resident {
+                    // Admission excludes cap evictions, so resident means member.
+                    let member = self.inner.touch_cap(id, &ready);
+                    debug_assert!(member, "resident capped entry {id} is not a member");
+                } else {
+                    let cap_bytes = u64::from(value.weight);
+                    if self.byte_cap().is_some_and(|cap| cap_bytes > cap) {
+                        guard.defer(move || drop(value));
+                        return None;
                     }
+                    let cap = self.inner.admit_cap(id, cap_bytes, None);
                     budget.0.entries.insert(
                         id,
                         Ready {
@@ -1432,6 +1912,7 @@ where
                             })))),
                             weight: value.weight,
                             evictions: self.inner.evictions.clone(),
+                            cap,
                         },
                     );
                     budget.0.entries.run_pending_tasks();
@@ -1464,7 +1945,7 @@ where
             .get(key)
             .is_some_and(|entry| {
                 Weak::ptr_eq(&entry.value, &Arc::downgrade(&revived.0))
-                    && budget.0.entries.contains_key(&entry.id)
+                    && budget.is_resident(entry.id)
             });
         if !still_current {
             return None;
@@ -1496,6 +1977,37 @@ where
         }
         Some(revived)
     }
+    /// Fund a shared payload after making room in this region's byte cap.
+    pub fn acquire_shared_charge_for_key(&self, key: &K, payload_bytes: usize) -> AllocationCharge {
+        let entry_bytes = (K::retained_bytes(key) as u64)
+            .saturating_add(std::mem::size_of::<V>() as u64)
+            .saturating_add(ENTRY_OVERHEAD_BYTES as u64);
+        let cap_bytes = entry_bytes.saturating_add(payload_bytes as u64);
+        if self.byte_cap().is_some_and(|cap| cap_bytes > cap) {
+            return AllocationCharge::default();
+        }
+
+        let budget = &self.inner.budget;
+        let admission = budget.admission();
+        budget.reclaim_required(&admission, 0);
+        if self.byte_cap().is_some() {
+            loop {
+                let replacing = self
+                    .inner
+                    .live
+                    .lock()
+                    .expect("region live map poisoned")
+                    .get(key)
+                    .map(|entry| entry.id);
+                if !self.inner.evict_for_byte_cap(cap_bytes, replacing) {
+                    break;
+                }
+                admission.settle();
+            }
+        }
+        AllocationCharge::from_lease(budget.shared_backing_locked(&admission, payload_bytes as u64))
+    }
+
     pub fn insert(&self, key: K, value: V) -> BudgetedValue<V> {
         self.insert_with_backing(key, value, None)
     }
@@ -1585,6 +2097,11 @@ where
             Err((value, cause)) => Self::refused(value, cause),
         }
     }
+    pub(crate) fn try_insert(&self, key: K, value: V) -> Result<Retained<V>, (V, RefusalCause)> {
+        let guard = self.inner.budget.admission();
+        self.admit(&guard, Arc::new(key), value, None, None, None)
+            .map(|(retained, _key)| retained)
+    }
     /// Admit one entry under the admission lock the caller holds, returning
     /// it with its key allocation, or the value with the refusal cause.
     /// Evicted values and callbacks are deferred until admission is unlocked.
@@ -1623,44 +2140,68 @@ where
             self.inner.refused.fetch_add(1, Ordering::Relaxed);
             return Err((value, RefusalCause::WeightOverflow));
         };
-        let budget = &self.inner.budget;
-        if charge > budget.0.capacity || charge > u32::MAX as u64 {
+        let Some(cap_bytes) = (K::retained_bytes(&key) as u64)
+            .checked_add(value.eviction_bytes() as u64)
+            .and_then(|sum| sum.checked_add(ENTRY_OVERHEAD_BYTES as u64))
+        else {
             self.inner.refused.fetch_add(1, Ordering::Relaxed);
-            let cause = if charge > budget.0.capacity {
-                RefusalCause::Oversized
-            } else {
-                RefusalCause::WeightOverflow
-            };
-            return Err((value, cause));
+            return Err((value, RefusalCause::WeightOverflow));
+        };
+        let budget = &self.inner.budget;
+        if charge > budget.capacity_bytes() || self.byte_cap().is_some_and(|cap| cap_bytes > cap) {
+            self.inner.refused.fetch_add(1, Ordering::Relaxed);
+            return Err((value, RefusalCause::Oversized));
+        }
+        if charge > u32::MAX as u64 {
+            self.inner.refused.fetch_add(1, Ordering::Relaxed);
+            return Err((value, RefusalCause::WeightOverflow));
         }
         // Eviction order weighs what evicting the entry frees, which for a
         // self-charged shared allocation includes bytes charged outside it.
-        let weight = (K::retained_bytes(&key) as u64)
-            .saturating_add(value.eviction_bytes() as u64)
-            .saturating_add(ENTRY_OVERHEAD_BYTES as u64)
-            .min(u64::from(u32::MAX)) as u32;
+        let weight = cap_bytes.min(u64::from(u32::MAX)) as u32;
         budget.0.entries.run_pending_tasks();
         if self.inner.entry_cap == Some(0) {
             self.inner.refused.fetch_add(1, Ordering::Relaxed);
             return Err((value, RefusalCause::EntryCap));
         }
-        if !budget.reclaim_for(_admission, charge, self.inner.evictions.clone()) {
-            self.inner.refused.fetch_add(1, Ordering::Relaxed);
-            return Err((value, RefusalCause::NoCapacity));
-        }
-        if let Some(expected) = expected_entry {
-            let current = self
-                .inner
+        let current_id = || {
+            self.inner
                 .live
                 .lock()
                 .expect("region live map poisoned")
                 .get(&key)
-                .is_some_and(|entry| entry.id == expected);
-            if !current {
-                // Only a revival can reach this refusal. Its caller drops the
-                // stale rewrapped value outside admission and returns no hit.
-                return Err((value, RefusalCause::RequestOnly));
+                .map(|entry| entry.id)
+        };
+        let replacing = loop {
+            let replacing = self.inner.cap.as_ref().and_then(|_| current_id());
+            if self.byte_cap().is_some() && self.inner.evict_for_byte_cap(cap_bytes, replacing) {
+                _admission.settle();
+                continue;
             }
+            if !budget.reclaim_for(_admission, charge, self.inner.evictions.clone()) {
+                self.inner.refused.fetch_add(1, Ordering::Relaxed);
+                return Err((value, RefusalCause::NoCapacity));
+            }
+            // Reclaim can release admission. Recheck the live key and room in
+            // the cap before staging, while global capacity is still reserved.
+            let replacing = self.inner.cap.as_ref().and_then(|_| current_id());
+            if self.byte_cap().is_none()
+                || self
+                    .inner
+                    .cap
+                    .as_ref()
+                    .expect("byte-capped region has an LRU")
+                    .lock()
+                    .expect("region cap poisoned")
+                    .fits_bytes(cap_bytes, replacing)
+            {
+                break replacing;
+            }
+        };
+        if expected_entry.is_some_and(|expected| current_id() != Some(expected)) {
+            // Only a revival can reach this refusal. Its caller drops the
+            // stale rewrapped value outside admission and returns no hit.
+            return Err((value, RefusalCause::RequestOnly));
         }
         let id = budget.0.next_id.fetch_add(1, Ordering::Relaxed);
         let weak_live = Arc::downgrade(&self.inner.live);
@@ -1677,13 +2218,13 @@ where
                     .is_some_and(|entry| entry.id == id && !revivable)
                 {
                     live.remove(&drop_key);
+                    shrink_region_index(&mut live);
                 }
             }
             if let Some(tracked) = weak_tracked.upgrade() {
-                tracked
-                    .lock()
-                    .expect("region tracked map poisoned")
-                    .remove(&id);
+                let mut tracked = tracked.lock().expect("region tracked map poisoned");
+                tracked.remove(&id);
+                shrink_region_index(&mut tracked);
             }
         };
         let charged = Arc::new(Charged {
@@ -1696,9 +2237,11 @@ where
             _backing: backing,
             _release: ChargeRelease {
                 accounted: budget.0.accounted.clone(),
+                region_accounted: self.inner.accounted.clone(),
                 charge,
             },
         });
+        let cap = self.inner.admit_cap(id, cap_bytes, replacing);
         budget.0.entries.insert(
             id,
             Ready {
@@ -1709,21 +2252,15 @@ where
                 })))),
                 weight,
                 evictions: self.inner.evictions.clone(),
+                cap,
             },
         );
         charged.charge.store(charge, Ordering::Release);
-        budget.0.accounted.fetch_add(charge, Ordering::AcqRel);
-        if let Some(cap) = &self.inner.cap_cache {
-            for (old_id, _) in cap.iter() {
-                if budget.0.entries.get(old_id.as_ref()).is_none() {
-                    cap.invalidate(old_id.as_ref());
-                }
-            }
-            cap.run_pending_tasks();
-            cap.insert(id, ());
-            cap.run_pending_tasks();
-            budget.0.entries.run_pending_tasks();
-        }
+        budget.account(_admission, charge);
+        let region_bytes = self.inner.accounted.fetch_add(charge, Ordering::AcqRel) + charge;
+        self.inner
+            .peak_accounted
+            .fetch_max(region_bytes, Ordering::Relaxed);
         self.inner
             .tracked
             .lock()
@@ -1748,9 +2285,6 @@ where
             // The replaced entry can no longer be looked up, so it must not
             // stay resident and charged until eviction. Outside the live map
             // lock: dropping it runs its cleanup, which takes that lock.
-            if let Some(cap) = &self.inner.cap_cache {
-                cap.invalidate(&replaced.id);
-            }
             budget.0.entries.invalidate(&replaced.id);
             if let Some(revive) = replaced.revive {
                 _admission.defer(move || revive.prune());
@@ -1822,9 +2356,6 @@ where
         let entries =
             std::mem::take(&mut *self.inner.live.lock().expect("region live map poisoned"));
         for entry in entries.into_values() {
-            if let Some(cap) = &self.inner.cap_cache {
-                cap.invalidate(&entry.id);
-            }
             self.inner.budget.0.entries.invalidate(&entry.id);
             if let Some(revive) = entry.revive {
                 _guard.defer(move || revive.prune());
@@ -1833,16 +2364,13 @@ where
     }
     pub fn invalidate(&self, key: &K) {
         let _guard = self.inner.budget.admission();
-        let entry = self
-            .inner
-            .live
-            .lock()
-            .expect("region live map poisoned")
-            .remove(key);
+        let entry = {
+            let mut live = self.inner.live.lock().expect("region live map poisoned");
+            let entry = live.remove(key);
+            shrink_region_index(&mut live);
+            entry
+        };
         if let Some(entry) = entry {
-            if let Some(cap) = &self.inner.cap_cache {
-                cap.invalidate(&entry.id);
-            }
             self.inner.budget.0.entries.invalidate(&entry.id);
             if let Some(revive) = entry.revive {
                 _guard.defer(move || revive.prune());
@@ -1851,10 +2379,6 @@ where
     }
     pub fn run_pending_tasks(&self) {
         self.inner.budget.run_pending_tasks();
-        if let Some(cap) = &self.inner.cap_cache {
-            cap.run_pending_tasks();
-            self.inner.budget.run_pending_tasks();
-        }
     }
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
@@ -1869,6 +2393,17 @@ where
         (live, tracked)
     }
 
+    /// Current charged bytes, including allocations pinned after eviction.
+    /// Reading this does not settle pending eviction or walk the region.
+    pub fn accounted_bytes(&self) -> u64 {
+        self.inner.accounted.load(Ordering::Acquire)
+    }
+
+    /// Peak charged bytes since creating this region, including pinned values.
+    pub fn peak_accounted_bytes(&self) -> u64 {
+        self.inner.peak_accounted.load(Ordering::Relaxed)
+    }
+
     pub fn stats(&self) -> RegionStats {
         self.inner.snapshot().stats
     }
@@ -1881,10 +2416,6 @@ where
 {
     fn snapshot(&self) -> RetentionRegionSnapshot {
         self.budget.run_pending_tasks();
-        if let Some(cap) = &self.cap_cache {
-            cap.run_pending_tasks();
-            self.budget.run_pending_tasks();
-        }
         let values = self
             .tracked
             .lock()
@@ -1896,7 +2427,7 @@ where
         for (id, value) in values {
             let charge = value.charge.load(Ordering::Acquire);
             stats.accounted_bytes += charge;
-            if self.budget.0.entries.contains_key(&id) {
+            if self.budget.is_resident(id) {
                 stats.entries += 1;
             } else if value.external.load(Ordering::Acquire) != 0 {
                 stats.deferred_bytes += charge;
@@ -1916,6 +2447,46 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#11173: a concurrent charge could be overwritten by a stale peak reset"
+    )]
+    fn accounted_peak_reset_waits_for_in_progress_admission() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let budget = RetentionBudget::for_test_capacity(1_000);
+        drop(AllocationCharge::acquire_required(&budget, 400));
+        assert_eq!(budget.accounted_peak_bytes(), 400);
+        assert_eq!(budget.accounted_bytes(), 0);
+        // Hold the same lock as all four real accounting-growth paths. A
+        // reset must not read/store a baseline until admission finishes.
+        let admission = budget.0.admission.lock().unwrap();
+        let (started, observing) = mpsc::channel();
+        let (finished, reset) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let budget = &budget;
+            scope.spawn(move || {
+                started.send(()).unwrap();
+                budget.reset_accounted_peak();
+                finished.send(()).unwrap();
+            });
+            observing.recv().unwrap();
+            assert!(matches!(
+                reset.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            assert_eq!(budget.accounted_peak_bytes(), 400);
+            drop(admission);
+            reset.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(budget.accounted_peak_bytes(), 0);
+        });
+        drop(AllocationCharge::acquire_required(&budget, 800));
+        assert_eq!(budget.accounted_bytes(), 0);
+        assert_eq!(budget.accounted_peak_bytes(), 800);
+    }
+
     use crate::CancellationToken;
     use crate::budgeted_value_cache::{BudgetedValueAcquisition, BudgetedValueCache};
     use std::sync::Barrier;
@@ -2011,6 +2582,26 @@ mod tests {
             assert!(resident.get(&Key(1)).is_none());
             assert_eq!(budget.accounted_bytes(), 0);
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "207964c5d9b3: probing an unknown revival key settled the shared owner on every cold miss"
+    )]
+    fn absent_revival_does_not_settle_the_owner() {
+        let process = ProcessRequiredMemory::for_tests();
+        let budget = RetentionBudget::with_process_required_for_test(2_000, process.clone());
+        let region = budget.region::<Key, Value>("cold-revival", None);
+        drop(region.insert(Key(1), Value(100)));
+        let accounted = budget.accounted_bytes();
+        assert!(accounted > 0);
+        process.grow(2_000);
+
+        assert!(region.revive(&Key(2)).is_none());
+        assert_eq!(budget.accounted_bytes(), accounted);
+
+        assert!(region.revive(&Key(1)).is_none());
+        assert_eq!(budget.accounted_bytes(), 0);
     }
 
     #[test]
@@ -2279,6 +2870,18 @@ mod tests {
             .expect("revival must finish without resurrecting stale state");
     }
 
+    thread_local! {
+        /// Lookups of single entries in an owner's cache on this thread.
+        /// Thread-local, so timed parallel reads share no counter.
+        static LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    pub(super) fn count_lookup() {
+        LOOKUPS.with(|lookups| lookups.set(lookups.get() + 1));
+    }
+    fn lookups() -> u64 {
+        LOOKUPS.with(std::cell::Cell::get)
+    }
+
     #[derive(Clone, Eq, PartialEq, Hash)]
     struct Key(u64);
     impl RetainedBytes for Key {
@@ -2391,6 +2994,28 @@ mod tests {
         assert_eq!(cleared.stats().accounted_bytes, 0);
     }
 
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "ed045af1b6ca: an evicted region kept the capacity of its empty bookkeeping maps"
+    )]
+    fn evicting_region_entries_releases_its_index_buckets() {
+        let budget = RetentionBudget::for_test_capacity(512 * 1024);
+        let region = budget.region::<Key, Value>("evicted-indexes", None);
+        for id in 0..128 {
+            assert!(matches!(
+                region.insert(Key(id), Value(100)),
+                BudgetedValue::Retained(_)
+            ));
+        }
+        assert!(region.inner.live.lock().unwrap().capacity() >= 128);
+        assert!(region.inner.tracked.lock().unwrap().capacity() >= 128);
+
+        region.evict_all_for_test();
+        assert_eq!(region.stats().accounted_bytes, 0);
+        assert_eq!(region.inner.live.lock().unwrap().capacity(), 0);
+        assert_eq!(region.inner.tracked.lock().unwrap().capacity(), 0);
+    }
+
     #[brokk_bifrost_test_macros::hardwon(
         "#9737: a resident shared allocation counted as pinned, so admission refused instead of evicting it"
     )]
@@ -2415,6 +3040,95 @@ mod tests {
         );
         assert!(region.get(&Key(1)).is_none());
         assert!(budget.accounted_bytes() <= 1_600);
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15255: byte-cap eviction reclaimed a shared file payload while a cache reader still owned it"
+    )]
+    #[test]
+    fn evicted_lazy_shared_payload_stays_charged_until_its_last_reader_drops() {
+        struct Shared(LazyRetentionCharge);
+        impl SelfCharged for Shared {
+            fn allocation_charge(&self) -> &AllocationCharge {
+                self.0.allocation_charge()
+            }
+        }
+
+        const PAYLOAD: usize = 1_000;
+        const OWNER_CAP: u64 = 4_000;
+        let budget = RetentionBudget::for_test_capacity(OWNER_CAP);
+        let region =
+            budget.region_with_byte_cap::<Key, SharedAllocation<Shared>>("lazy-shared", 2_500);
+        let insert = |key| {
+            let value = Arc::new(Shared(LazyRetentionCharge::default()));
+            assert!(value.0.ensure_charged(region.budget_owner_id(), || {
+                region.acquire_shared_charge_for_key(&key, PAYLOAD)
+            }));
+            assert!(matches!(
+                region.insert(key, SharedAllocation::try_new_weighing(value).unwrap()),
+                BudgetedValue::Retained(_)
+            ));
+        };
+        insert(Key(1));
+        let first = Arc::clone(region.get(&Key(1)).unwrap().arc());
+        assert!(SharedAllocation::try_new_weighing(Arc::clone(&first)).is_none());
+        assert!(
+            !region
+                .acquire_shared_charge_for_key(&Key(2), 2_500)
+                .is_charged()
+        );
+        assert!(
+            region.get(&Key(1)).is_some(),
+            "oversized request evicted a resident"
+        );
+
+        insert(Key(2));
+        assert!(region.get(&Key(1)).is_none());
+        assert!(region.get(&Key(2)).is_some());
+        let before = budget.accounted_bytes();
+        assert_eq!(before, region.stats().accounted_bytes + 2 * PAYLOAD as u64);
+        let request = OWNER_CAP - PAYLOAD as u64 + 1;
+        assert!(budget.shared_backing(request).is_none());
+
+        drop(first);
+        assert_eq!(budget.accounted_bytes(), before - PAYLOAD as u64);
+        assert!(budget.shared_backing(request).is_some());
+    }
+
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15255: a refused, cloned, or racing lazy charge must not hide a live payload from its owner"
+    )]
+    #[test]
+    fn lazy_charge_retries_and_keeps_only_the_winning_lease() {
+        let budget = RetentionBudget::for_test_capacity(4_000);
+        let other = RetentionBudget::for_test_capacity(4_000);
+        let lazy = LazyRetentionCharge::default();
+        assert!(!lazy.ensure_charged(budget.owner_id(), AllocationCharge::default));
+
+        // Interleave successful acquisitions before the first caller can publish.
+        assert!(lazy.ensure_charged(budget.owner_id(), || {
+            let losing = AllocationCharge::acquire(&budget, 1_000);
+            assert!(losing.is_charged());
+            assert!(lazy.ensure_charged(budget.owner_id(), || {
+                AllocationCharge::acquire(&budget, 1_000)
+            }));
+            losing
+        }));
+        assert_eq!(budget.accounted_bytes(), 1_000);
+        assert!(!lazy.ensure_charged(other.owner_id(), || panic!(
+            "lease belongs to the first owner"
+        )));
+        let copy = lazy.clone();
+        assert_eq!(lazy, copy);
+        assert!(!copy.allocation_charge().is_charged());
+        assert!(
+            copy.ensure_charged(other.owner_id(), || AllocationCharge::acquire(
+                &other, 1_000
+            ))
+        );
+        drop(lazy);
+        assert_eq!(budget.accounted_bytes(), 0);
+        assert_eq!(other.accounted_bytes(), 1_000);
     }
 
     #[test]
@@ -2456,6 +3170,14 @@ mod tests {
         ));
         drop(required);
         assert_eq!(budget.accounted_bytes(), 0);
+        assert_eq!(budget.eviction_count(), 1);
+        drop(region);
+        assert!(budget.snapshot().regions.is_empty());
+        assert_eq!(
+            budget.eviction_count(),
+            1,
+            "dropped request regions must not erase owner pressure history"
+        );
     }
 
     #[test]
@@ -2692,12 +3414,17 @@ mod tests {
         left.evict_ready_for_test(&Key(1));
         budget.run_pending_tasks();
         assert!(left.get(&Key(1)).is_none());
-        assert!(left.stats().deferred_bytes > 0);
+        let held_charge = left.stats().deferred_bytes;
+        assert!(held_charge > 0);
+        assert_eq!(left.accounted_bytes(), held_charge);
+        assert_eq!(left.peak_accounted_bytes(), held_charge);
         let before = budget.accounted_bytes();
         drop(held);
         budget.run_pending_tasks();
         assert!(budget.accounted_bytes() < before);
         assert_eq!(left.stats().deferred_bytes, 0);
+        assert_eq!(left.accounted_bytes(), 0);
+        assert_eq!(left.peak_accounted_bytes(), held_charge);
         drop(other);
         right.invalidate(&Key(2));
         budget.run_pending_tasks();
@@ -2995,6 +3722,326 @@ mod tests {
         region.invalidate(&Key(1));
         budget.run_pending_tasks();
         assert_eq!(budget.accounted_bytes(), 0);
+    }
+
+    fn cap_order(region: &BudgetRegion<Key, Value>) -> Vec<u64> {
+        let ids = region
+            .inner
+            .live
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(key, entry)| (entry.id, key.0))
+            .collect::<HashMap<_, _>>();
+        region
+            .inner
+            .cap
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .order()
+            .into_iter()
+            .map(|id| ids[&id])
+            .collect()
+    }
+
+    #[test]
+    fn byte_cap_reclaims_its_own_lru_before_the_owner_reclaims() {
+        let charge = (ENTRY_OVERHEAD_BYTES + 8 + 64) as u64;
+        let budget = RetentionBudget::for_test_capacity(3 * charge);
+        let other = budget.region::<Key, Value>("other", None);
+        let capped = budget.region_with_byte_cap::<Key, Value>("capped", 2 * charge);
+        assert_eq!(capped.byte_cap(), Some(2 * charge));
+        drop(other.insert(Key(0), Value(64)));
+        drop(capped.insert(Key(1), Value(64)));
+        drop(capped.insert(Key(2), Value(64)));
+        assert!(capped.get(&Key(1)).is_some());
+
+        drop(capped.insert(Key(3), Value(64)));
+
+        assert_eq!(cap_order(&capped), [1, 3]);
+        assert!(capped.get(&Key(2)).is_none());
+        assert!(other.get(&Key(0)).is_some());
+        assert_eq!(budget.accounted_bytes(), 3 * charge);
+    }
+
+    #[test]
+    fn byte_cap_refuses_oversized_entries_without_local_eviction() {
+        let charge = (ENTRY_OVERHEAD_BYTES + 8 + 64) as u64;
+        let budget = RetentionBudget::for_test_capacity(4 * charge);
+        let capped = budget.region_with_byte_cap::<Key, Value>("capped", charge);
+        drop(capped.insert(Key(1), Value(64)));
+
+        assert!(matches!(
+            capped.insert(Key(2), Value(65)),
+            BudgetedValue::RequestOwned {
+                cause: RefusalCause::Oversized,
+                ..
+            }
+        ));
+
+        assert_eq!(cap_order(&capped), [1]);
+        assert_eq!(capped.stats().refused_admissions, 1);
+    }
+
+    #[test]
+    fn byte_cap_replacement_preserves_other_members() {
+        let charge = (ENTRY_OVERHEAD_BYTES + 8 + 64) as u64;
+        let budget = RetentionBudget::for_test_capacity(4 * charge);
+        let capped = budget.region_with_byte_cap::<Key, Value>("capped", 2 * charge);
+        drop(capped.insert(Key(1), Value(64)));
+        drop(capped.insert(Key(2), Value(64)));
+
+        drop(capped.insert(Key(1), Value(63)));
+
+        assert_eq!(cap_order(&capped), [2, 1]);
+        assert_eq!((*capped.get(&Key(1)).unwrap()).0, 63);
+        assert_eq!(budget.accounted_bytes(), 2 * charge - 1);
+    }
+
+    #[test]
+    fn owner_pressure_can_evict_byte_capped_members() {
+        let charge = (ENTRY_OVERHEAD_BYTES + 8 + 64) as u64;
+        let budget = RetentionBudget::for_test_capacity(2 * charge);
+        let capped = budget.region_with_byte_cap::<Key, Value>("capped", 2 * charge);
+        let other = budget.region::<Key, Value>("other", None);
+        let held = capped.insert(Key(1), Value(64));
+        drop(capped.insert(Key(2), Value(64)));
+        // Pin the evicted wrapper so revival can rejoin with its actual charge.
+        capped.evict_ready_for_test(&Key(1));
+        assert_eq!(cap_order(&capped), [2]);
+        assert!(capped.revive(&Key(1)).is_some());
+        assert_eq!(cap_order(&capped), [2, 1]);
+        drop(held);
+
+        drop(other.insert(Key(3), Value(64)));
+
+        assert_eq!(cap_order(&capped), [1]);
+        assert!(other.get(&Key(3)).is_some());
+        assert_eq!(budget.accounted_bytes(), 2 * charge);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14785: every capped admission looked up each retained ID in the owner cache, quadratic until the cap filled"
+    )]
+    fn entry_cap_admission_makes_constant_cache_lookups() {
+        let cap = 4096;
+        let budget = RetentionBudget::for_test_capacity(1 << 34);
+        let region = budget.region::<Key, Value>("capped", Some(cap));
+        let mut most = 0;
+        for key in 0..6083u64 {
+            let before = lookups();
+            drop(region.insert(Key(key), Value(64)));
+            let made = lookups() - before;
+            // One lookup per cap eviction, none while the cap has room,
+            // however many entries the region retains.
+            assert_eq!(made, u64::from(key >= cap as u64), "admission {key}");
+            most = most.max(made);
+        }
+        assert_eq!(most, 1);
+        let storage = region
+            .inner
+            .cap
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .nodes
+            .capacity();
+        assert!(
+            storage <= cap + 2,
+            "{storage} node slots for a cap of {cap}"
+        );
+        region.run_pending_tasks();
+        assert_eq!(region.stats().entries, cap);
+        assert_eq!(
+            cap_order(&region),
+            (6083 - cap as u64..6083).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn entry_cap_evicts_exactly_the_least_recent_member() {
+        let budget = RetentionBudget::for_test_capacity(1 << 20);
+        let region = budget.region::<Key, Value>("capped", Some(3));
+        let held = region.insert(Key(1), Value(64));
+        drop(region.insert(Key(2), Value(64)));
+        drop(region.insert(Key(3), Value(64)));
+        assert!(region.get(&Key(1)).is_some());
+        assert_eq!(cap_order(&region), [2, 3, 1]);
+        drop(region.insert(Key(4), Value(64)));
+        assert!(region.get(&Key(2)).is_none());
+        assert_eq!(cap_order(&region), [3, 1, 4]);
+        // Invalidation leaves the cap through the cache's listener alone.
+        region.invalidate(&Key(3));
+        assert_eq!(cap_order(&region), [1, 4]);
+        drop(region.insert(Key(5), Value(64)));
+        drop(region.insert(Key(6), Value(64)));
+        assert_eq!(cap_order(&region), [4, 5, 6]);
+        assert!(region.get(&Key(1)).is_none());
+        // A held value revives under its old ID as the newest member.
+        let id = region.inner.live.lock().unwrap()[&Key(1)].id;
+        let lru = region.inner.cap.as_ref().unwrap().clone();
+        assert!(region.revive(&Key(1)).is_some());
+        assert_eq!(cap_order(&region), [5, 6, 1]);
+        // Revived again before the cache reported the previous admission's
+        // removal: the late report names the old generation and keeps it.
+        let generation_of = |lru: &CapLru, id| lru.nodes[lru.slots[&id]].generation;
+        {
+            let mut lru = lru.lock().unwrap();
+            let previous = generation_of(&lru, id);
+            let current = lru.admit(id, 42);
+            let total = lru.total_bytes;
+            assert_eq!(generation_of(&lru, id), current);
+            // A read whose hit came from the earlier admission cannot touch
+            // the new one.
+            assert!(!lru.touch(id, previous));
+            lru.remove(id, previous);
+            assert_eq!(lru.total_bytes, total);
+        }
+        assert_eq!(cap_order(&region), [5, 6, 1]);
+        // Reinserting a resident key replaces it without evicting another.
+        drop(region.insert(Key(6), Value(64)));
+        assert_eq!(cap_order(&region), [5, 1, 6]);
+        region.run_pending_tasks();
+        assert_eq!(region.stats().entries, 3);
+        // A member the cache dropped before its notification arrived is
+        // skipped at the front, not counted against the resident members.
+        let unreported = u64::MAX;
+        let resident = [5, 1, 6].map(|key| region.inner.live.lock().unwrap()[&Key(key)].id);
+        {
+            let mut lru = lru.lock().unwrap();
+            lru.entry_cap = Some(4);
+            lru.admit(unreported, 64);
+            for id in resident {
+                let generation = lru.nodes[lru.slots[&id]].generation;
+                assert!(lru.touch(id, generation));
+            }
+        }
+        let before = lookups();
+        drop(region.insert(Key(7), Value(64)));
+        assert_eq!(lookups() - before, 1);
+        assert_eq!(cap_order(&region), [5, 1, 6, 7]);
+        region.run_pending_tasks();
+        assert_eq!(region.stats().entries, 4);
+        // A read racing an admission that has chosen its victim, but not yet
+        // invalidated it, misses instead of losing its recency.
+        let victim = region.inner.live.lock().unwrap()[&Key(5)].id;
+        assert_eq!(lru.lock().unwrap().pop_oldest(None, None), victim);
+        assert!(budget.is_resident(victim));
+        assert!(region.get(&Key(5)).is_none());
+        assert_eq!(cap_order(&region), [1, 6, 7]);
+        budget.0.entries.invalidate(&victim);
+        drop(held);
+        // The largest cap leaves room for the replaced member too.
+        let unbounded = budget.region::<Key, Value>("unbounded", Some(usize::MAX));
+        drop(unbounded.insert(Key(1), Value(64)));
+        drop(unbounded.insert(Key(1), Value(64)));
+        assert!(unbounded.get(&Key(1)).is_some());
+        assert_eq!(cap_order(&unbounded), [1]);
+    }
+
+    #[test]
+    fn entry_cap_storage_shrinks_with_its_members_and_keeps_order() {
+        let mut lru = CapLru::new(Some(1000), None);
+        let generations = (0..1000u64).map(|id| lru.admit(id, 1)).collect::<Vec<_>>();
+        assert!(lru.touch(10, generations[10]));
+        // Remove all but ten members, the touched one included among them.
+        for id in (0..1000u64).filter(|id| id % 100 != 10) {
+            lru.remove(id, generations[id as usize]);
+        }
+        assert!(
+            lru.nodes.len() < 64,
+            "storage {} for 10 members",
+            lru.nodes.len()
+        );
+        let mut expected = (0..1000u64)
+            .filter(|id| id % 100 == 10 && *id != 10)
+            .collect::<Vec<_>>();
+        expected.push(10);
+        assert_eq!(lru.order(), expected);
+        assert!(lru.touch(110, generations[110]));
+        lru.admit(5000, 1);
+        expected.retain(|id| *id != 110);
+        expected.extend([110, 5000]);
+        assert_eq!(lru.order(), expected);
+        assert_eq!(lru.pop_oldest(None, None), expected[0]);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14785: a capped admission promoted every member of its region in the owner's LRU"
+    )]
+    fn entry_cap_admission_does_not_promote_other_members() {
+        let budget = RetentionBudget::for_test_capacity(4 * 812);
+        let capped = budget.region::<Key, Value>("capped", Some(8));
+        let open = budget.region::<Key, Value>("open", None);
+        drop(capped.insert(Key(1), Value(100)));
+        budget.run_pending_tasks();
+        drop(open.insert(Key(2), Value(100)));
+        budget.run_pending_tasks();
+        drop(capped.insert(Key(3), Value(100)));
+        budget.run_pending_tasks();
+        drop(capped.insert(Key(4), Value(100)));
+        budget.run_pending_tasks();
+        // Owner order by use is 1, 2, 3, 4: the next admission evicts 1.
+        drop(open.insert(Key(5), Value(100)));
+        budget.run_pending_tasks();
+        assert!(capped.get(&Key(1)).is_none());
+        assert!(open.get(&Key(2)).is_some());
+        assert_eq!(cap_order(&capped), [3, 4]);
+    }
+
+    /// Admission cost against the entry cap, and capped reads in parallel.
+    /// Run with `--ignored --nocapture` under `--cargo-profile measure`.
+    #[test]
+    #[ignore]
+    fn entry_cap_admission_microbenchmark() {
+        for cap in [256usize, 1024, 4096, 32768] {
+            let inserts = cap as u64 * 3 / 2;
+            for entry_cap in [Some(cap), None] {
+                let budget = RetentionBudget::for_test_capacity(1 << 36);
+                let region = budget.region::<Key, Value>("bench", entry_cap);
+                let started = std::time::Instant::now();
+                for key in 0..inserts {
+                    drop(region.insert(Key(key), Value(64)));
+                }
+                let elapsed = started.elapsed();
+                eprintln!(
+                    "admit entry_cap={entry_cap:?} inserts={inserts} total={elapsed:?} per_admission={:?}",
+                    elapsed / inserts as u32
+                );
+            }
+        }
+        for entry_cap in [Some(4096usize), None] {
+            let budget = RetentionBudget::for_test_capacity(1 << 36);
+            let region = budget.region::<Key, Value>("bench", entry_cap);
+            for key in 0..4096u64 {
+                drop(region.insert(Key(key), Value(64)));
+            }
+            let threads = 8;
+            let reads = 200_000u64;
+            let started = std::time::Instant::now();
+            thread::scope(|scope| {
+                for thread in 0..threads {
+                    let region = &region;
+                    scope.spawn(move || {
+                        for read in 0..reads {
+                            let key = (read * 7919 + thread * 131) % 4096;
+                            assert!(region.get(&Key(key)).is_some());
+                        }
+                    });
+                }
+            });
+            let elapsed = started.elapsed();
+            eprintln!(
+                "parallel get entry_cap={entry_cap:?} threads={threads} reads={} total={elapsed:?} per_read={:?}",
+                threads * reads,
+                elapsed / (threads * reads) as u32
+            );
+        }
     }
 
     #[test]

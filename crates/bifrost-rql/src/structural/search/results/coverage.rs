@@ -370,7 +370,9 @@ pub const VALUE_FLOW_CAPABILITY: &str = "value_flow";
 /// `Complete` is the only status that establishes the endpoint set; every other
 /// status names a frontier, a limit, or a stop, and a stopped solve returns a
 /// subset of the meetings a finished one would have.
-fn flow_status_extent(status: CodeQueryFlowStatus) -> CodeQueryRowCoverageExtent {
+pub(in crate::structural::search) fn flow_status_extent(
+    status: CodeQueryFlowStatus,
+) -> CodeQueryRowCoverageExtent {
     let code = match status {
         CodeQueryFlowStatus::Complete => return CodeQueryRowCoverageExtent::Exhaustive,
         CodeQueryFlowStatus::Unsupported => {

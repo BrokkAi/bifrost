@@ -2619,7 +2619,7 @@ fn unbound_workspace_error() -> ErrorData {
     ErrorData::internal_error(UNBOUND_WORKSPACE_MESSAGE, None)
 }
 
-fn map_service_failure(error: crate::SearchToolsServiceError) -> ErrorData {
+pub(crate) fn map_service_failure(error: crate::SearchToolsServiceError) -> ErrorData {
     let incomplete = error.workspace_incomplete;
     let mut mapped = map_service_error(error.code, error.message);
     if let Some(incomplete) = incomplete {
@@ -2633,6 +2633,13 @@ fn map_service_error(code: SearchToolsServiceErrorCode, message: String) -> Erro
         SearchToolsServiceErrorCode::WorkspaceUnavailable => {
             ErrorData::internal_error(message, None)
         }
+        SearchToolsServiceErrorCode::SnapshotInstallRefused => {
+            ErrorData::internal_error(message, Some(json!({"kind": "snapshot_install_refused"})))
+        }
+        SearchToolsServiceErrorCode::CacheGcBusy => ErrorData::internal_error(
+            message,
+            Some(serde_json::json!({ "kind": "cache_gc_busy", "retryable": true })),
+        ),
         SearchToolsServiceErrorCode::InvalidParams => ErrorData::invalid_params(message, None),
         SearchToolsServiceErrorCode::StaleWorkspaceGeneration { requested, current } => {
             ErrorData::invalid_params(
@@ -3365,13 +3372,17 @@ impl ServerHandler for BifrostMcpHandler {
                     phase,
                     error.message.to_string(),
                 );
-                result
+                let meta_incomplete = result
                     .meta
                     .as_mut()
                     .unwrap()
                     .0
                     .get_mut("io.bifrost/incomplete")
-                    .unwrap()["retiring_workspaces"] = incomplete["retiring_workspaces"].clone();
+                    .unwrap();
+                meta_incomplete["retiring_workspaces"] = incomplete["retiring_workspaces"].clone();
+                if let Some(retryable) = incomplete.get("retryable") {
+                    meta_incomplete["retryable"] = retryable.clone();
+                }
                 Ok(result.into())
             }
             result => result,
@@ -3468,11 +3479,26 @@ fn install_protocol_diagnostics(level: Option<&OsStr>) -> Result<(), String> {
         .map_err(|error| format!("Failed to install MCP diagnostics: {error}"))
 }
 
+/// The `--hosted-resident` launch option: this process serves one resident
+/// workspace for the hosted service (#15007). Call it before constructing any
+/// service; `BIFROST_HOSTED_RESIDENT=1` is the environment equivalent.
+pub fn enable_hosted_resident() -> Result<(), String> {
+    brokk_bifrost_core::hosted_resident::configure(true).map(|_| ())
+}
+
+/// Validates and fixes the process-level policy and request execution memory
+/// limits from environment variables at launch (#15244).
+pub fn configure_execution_memory_limits() -> Result<(), String> {
+    brokk_bifrost_core::execution_memory_budget::configure_from_env().map(|_| ())
+}
+
 /// Reads the startup environment shared by both stdio entry points. Every value
 /// is checked here, before any request, so a bad one exits 1 at launch.
 fn stdio_file_watching_enabled() -> Result<bool, String> {
     install_protocol_diagnostics(std::env::var_os(MCP_LOG_LEVEL_ENV).as_deref())?;
     validate_mcp_analyzer_request_budget_env()?;
+    brokk_bifrost_core::hosted_resident::configure(false)?;
+    brokk_bifrost_core::execution_memory_budget::configure_from_env()?;
     file_watching_enabled(std::env::var_os(MCP_FILE_WATCHER_ENV).as_deref())
 }
 
@@ -3826,7 +3852,7 @@ mod named_workspace_tests {
             .into_iter()
             .map(|descriptor| descriptor["name"].as_str().unwrap().to_string())
             .collect::<Vec<_>>();
-        assert_eq!(names, vec!["refresh"]);
+        assert_eq!(names, vec!["refresh", "update_paths", "update_to_revision"]);
     }
 }
 
@@ -3935,8 +3961,10 @@ mod analyzer_admission_budget_tests {
     #[hardwon("#13391: readiness probes queued behind a serial tool's connection guard")]
     async fn readiness_probe_reports_busy_while_connection_guard_is_held() {
         let temp = tempfile::tempdir().unwrap();
-        let service =
-            Arc::new(SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap());
+        let service = {
+            let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+            Arc::new(SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap())
+        };
         let spec = crate::mcp_registry::resolve_server_spec("searchtools").unwrap();
         let handler = BifrostMcpHandler::new(
             service,
@@ -4101,6 +4129,63 @@ mod explanation_generation_tests {
         assert_eq!(wire["data"]["requested"], "0".repeat(64));
         assert_eq!(wire["data"]["current"], "1".repeat(64));
         assert_eq!(wire["data"]["retryable"], true);
+    }
+}
+
+#[cfg(test)]
+mod hosted_resident_tests {
+    use super::*;
+    use crate::analyzer::store::analyzer_db_path;
+    use crate::analyzer::{Language, TestProject};
+
+    /// The hosted resident server's stale-generation refusal (#15007) reaches
+    /// the wire as an internal error with a retryable workspace-incomplete
+    /// envelope, which the runner reads to refresh and retry.
+    #[test]
+    fn hosted_stale_generation_maps_to_a_retryable_workspace_incomplete_error() {
+        // The mode is fixed per process; nextest runs each test in its own.
+        brokk_bifrost_core::hosted_resident::configure(true).unwrap();
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("Model.java"), "class Model {}\n").unwrap();
+        git2::Repository::init(&root).unwrap();
+        let project: Arc<dyn crate::Project> = Arc::new(TestProject::with_languages(
+            root.clone(),
+            std::collections::BTreeSet::from([Language::Java]),
+        ));
+        let service = SearchToolsService::new_manual_persisted_for_project(
+            project,
+            crate::AnalyzerConfig::default(),
+        )
+        .unwrap();
+        service
+            .call_tool_value("get_symbol_locations", json!({"symbols": ["Model"]}))
+            .unwrap();
+        let connection = rusqlite::Connection::open(analyzer_db_path(&root)).unwrap();
+        assert_eq!(
+            connection
+                .execute(
+                    "UPDATE analysis_epochs SET generation = generation + 1 WHERE lang = 'java'",
+                    [],
+                )
+                .unwrap(),
+            1
+        );
+
+        let error = service
+            .call_tool_value("get_symbol_locations", json!({"symbols": ["Model"]}))
+            .unwrap_err();
+        let wire = serde_json::to_value(map_service_failure(error)).unwrap();
+        assert_eq!(wire["code"], -32603, "{wire:#}");
+        let incomplete = &wire["data"]["io.bifrost/workspace-incomplete"];
+        assert_eq!(
+            incomplete["reason"], "workspace_generation_stale",
+            "{wire:#}"
+        );
+        assert_eq!(incomplete["retryable"], true, "{wire:#}");
+        assert!(incomplete["phase"].is_string(), "{wire:#}");
+        assert_eq!(incomplete["retiring_workspaces"], json!([]), "{wire:#}");
     }
 }
 

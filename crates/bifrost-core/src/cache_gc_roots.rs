@@ -4,16 +4,41 @@ use std::collections::{BTreeMap, HashMap};
 
 use rusqlite::Connection;
 
-#[derive(Debug)]
-struct ForeignKey {
-    child: String,
-    id: i64,
-    parent: String,
-    action: String,
-    columns: Vec<(String, String)>,
+#[derive(Debug, Clone)]
+pub(super) struct ForeignKey {
+    pub(super) child: String,
+    pub(super) id: i64,
+    pub(super) parent: String,
+    pub(super) action: String,
+    pub(super) columns: Vec<(String, String)>,
 }
 
-fn quote(name: &str) -> String {
+/// `ON DELETE SET NULL` foreign keys whose referencing row only records a read
+/// of the parent and does not need it to stay. Deleting the parent nulls the
+/// column, so the reference is not a liveness root (#13570): a consumed
+/// summary's header can be reclaimed while the consumer keeps its recorded
+/// unit key and output digest, which are what the consumer's validity uses.
+const SET_NULL_NON_ROOTS: &[(&str, &str)] = &[(
+    "resolution_unit_summary_consumed_units",
+    "consumed_summary_id",
+)];
+
+/// `ON DELETE SET NULL` foreign keys that do root their parent. Empty today;
+/// every `SET NULL` key in the schema must be listed here or above, and
+/// `set_null_foreign_keys_are_classified` fails until a new one is.
+#[cfg(test)]
+const SET_NULL_ROOTS: &[(&str, &str)] = &[];
+
+fn is_set_null_non_root(key: &ForeignKey) -> bool {
+    key.action == "SET NULL"
+        && key.columns.iter().any(|(from, _)| {
+            SET_NULL_NON_ROOTS
+                .iter()
+                .any(|(table, column)| *table == key.child && *column == from)
+        })
+}
+
+pub(super) fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
@@ -22,12 +47,11 @@ fn quote(name: &str) -> String {
 struct RootPlan {
     collectable: &'static str,
     statements: Vec<(String, String)>,
-    prune: Option<String>,
     #[cfg(test)]
     certificates: BTreeMap<(String, i64), String>,
 }
 
-fn foreign_keys(conn: &Connection) -> rusqlite::Result<Vec<ForeignKey>> {
+pub(super) fn foreign_keys(conn: &Connection) -> rusqlite::Result<Vec<ForeignKey>> {
     let mut query = conn.prepare(
         "SELECT s.name, f.id, f.\"table\", f.on_delete, f.\"from\", f.\"to\"
          FROM sqlite_schema s JOIN pragma_foreign_key_list(s.name) f
@@ -69,12 +93,7 @@ fn foreign_keys(conn: &Connection) -> rusqlite::Result<Vec<ForeignKey>> {
     Ok(keys)
 }
 
-fn root_plan(
-    keys: &[ForeignKey],
-    root: &'static str,
-    root_key: &str,
-    prune: Option<&str>,
-) -> RootPlan {
+fn root_plan(keys: &[ForeignKey], root: &'static str, root_key: &str) -> RootPlan {
     let mut paths: HashMap<String, Vec<usize>> = HashMap::from([(root.into(), vec![])]);
     loop {
         let mut changed = false;
@@ -117,6 +136,11 @@ fn root_plan(
         if key.action == "CASCADE" {
             #[cfg(test)]
             certificates.insert((key.child.clone(), key.id), "cascade-owned".into());
+            continue;
+        }
+        if is_set_null_non_root(key) {
+            #[cfg(test)]
+            certificates.insert((key.child.clone(), key.id), "set-null-non-root".into());
             continue;
         }
         let parent_column = owner_column(&key.parent);
@@ -193,11 +217,9 @@ fn root_plan(
             quote(&table), branches.join(" UNION ALL "));
         (table, sql)
     }).collect();
-    let prune = prune.map(|sql| format!("{sql} AND NOT EXISTS (SELECT 1 FROM temp.gc_roots AS gc_root WHERE gc_root.kind='{root}' AND gc_root.row_id={}.{})", quote(root), quote(root_key)));
     RootPlan {
         collectable: root,
         statements,
-        prune,
         #[cfg(test)]
         certificates,
     }
@@ -206,19 +228,9 @@ fn root_plan(
 fn plans(conn: &Connection) -> rusqlite::Result<Vec<RootPlan>> {
     let keys = foreign_keys(conn)?;
     Ok(vec![
-        root_plan(
-            &keys,
-            "resolution_unit_summaries",
-            "summary_id",
-            Some(super::DELETE_UNBOUND_SUMMARIES_SQL),
-        ),
-        root_plan(
-            &keys,
-            "rust_crate_topologies",
-            "topology_id",
-            Some(super::DELETE_UNBOUND_TOPOLOGIES_SQL),
-        ),
-        root_plan(&keys, "blobs", "id", None),
+        root_plan(&keys, "resolution_unit_summaries", "summary_id"),
+        root_plan(&keys, "rust_crate_topologies", "topology_id"),
+        root_plan(&keys, "blobs", "id"),
     ])
 }
 
@@ -253,9 +265,9 @@ fn ancestor_joins(
 
 const CREATE_ROOTS: &str = "CREATE TEMP TABLE IF NOT EXISTS gc_roots(kind TEXT NOT NULL, row_id INTEGER NOT NULL, PRIMARY KEY(kind,row_id)) WITHOUT ROWID; DELETE FROM temp.gc_roots;";
 
-// Read live sources in deletion order: pruning a header first removes its
-// cascade children before they could incorrectly root a blob in the last phase.
-// Every phase shares the caller's immediate transaction and the one schema read.
+// Materialize roots without deleting headers. A projection can disappear after
+// bounded reclamation releases its lock; newly unbound headers and their blob
+// roots must wait for the next bounded reclaim, rather than cascade here.
 pub(super) fn materialize(conn: &Connection) -> rusqlite::Result<()> {
     let plans = plans(conn)?;
     conn.execute_batch(CREATE_ROOTS)?;
@@ -264,7 +276,20 @@ pub(super) fn materialize(conn: &Connection) -> rusqlite::Result<()> {
         for (_, sql) in plan.statements {
             conn.execute(&sql, [])?;
         }
-        if let Some(sql) = plan.prune {
+    }
+    Ok(())
+}
+
+/// Fill `temp.gc_roots` for the two header kinds only, and prune nothing. The
+/// reclaim phase asks which headers no version row and no root names, then
+/// retires them in bounded batches instead of by one cascading delete.
+pub(super) fn materialize_header_roots(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(CREATE_ROOTS)?;
+    for plan in plans(conn)?
+        .into_iter()
+        .filter(|plan| plan.collectable != "blobs")
+    {
+        for (_, sql) in plan.statements {
             conn.execute(&sql, [])?;
         }
     }
@@ -290,7 +315,7 @@ pub fn gc_root_phases_for_test(conn: &Connection) -> rusqlite::Result<Vec<GcRoot
         .map(|p| GcRootPhaseForTest {
             collectable: p.collectable.into(),
             sources: p.statements,
-            prune: p.prune,
+            prune: None,
         })
         .collect())
 }
@@ -341,6 +366,11 @@ mod tests {
                     .unwrap_or_else(|| panic!("uncovered {table} FK {id}"));
                 if action == "CASCADE" {
                     assert_eq!(certificate, "cascade-owned");
+                } else if certificate == "set-null-non-root" {
+                    assert!(
+                        SET_NULL_NON_ROOTS.iter().any(|(t, _)| *t == table),
+                        "unclassified {table} FK {id}"
+                    );
                 } else if !certificate.starts_with("same-owner:") {
                     assert!(
                         plan.statements
@@ -352,6 +382,58 @@ mod tests {
             }
         }
         materialize(&conn).unwrap();
+        let inventory_tables = [
+            "rust_summary_inventory_seals",
+            "rust_summary_inventory_decisions",
+            "rust_summary_inventory_blocker_links",
+            "rust_summary_inventory_name_coverage",
+        ];
+        let summary = plans
+            .iter()
+            .find(|plan| plan.collectable == "resolution_unit_summaries")
+            .unwrap();
+        for table in inventory_tables {
+            let summary_fk = conn
+                .query_row(
+                    "SELECT id FROM pragma_foreign_key_list(?1)
+                     WHERE \"table\"='resolution_unit_summaries'",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                summary
+                    .certificates
+                    .get(&(table.into(), summary_fk))
+                    .map(String::as_str),
+                Some("cascade-owned"),
+                "{table}"
+            );
+            assert!(
+                !plans
+                    .iter()
+                    .any(|plan| { plan.statements.iter().any(|(_, sql)| sql.contains(table)) }),
+                "{table} unexpectedly creates a GC root"
+            );
+        }
+        for target in [
+            "resolution_unit_summaries WHERE summary_id=1",
+            "blobs WHERE id=1",
+        ] {
+            let details = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN DELETE FROM {target}"))
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                details.iter().all(|step| inventory_tables
+                    .iter()
+                    .all(|table| !step.contains(&format!("SCAN {table}")))),
+                "{target}: unindexed inventory FK check: {details:?}"
+            );
+        }
         // The other explicit deletion targets in core GC have only owned
         // incoming edges today. Any new non-cascade reference must first gain
         // generated roots before their existing pruning can remain safe.
@@ -374,12 +456,40 @@ mod tests {
             "CREATE TABLE future_root(blob INTEGER REFERENCES blobs(id) ON DELETE SET NULL);",
         )
         .unwrap();
-        let expanded = root_plan(&foreign_keys(&conn).unwrap(), "blobs", "id", None);
+        let expanded = root_plan(&foreign_keys(&conn).unwrap(), "blobs", "id");
         assert!(
             expanded
                 .statements
                 .iter()
                 .any(|(_, sql)| sql.contains("\"future_root\" FK 0"))
+        );
+    }
+
+    #[test]
+    fn set_null_foreign_keys_are_classified() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::cache_db::configure_connection(&mut conn).unwrap();
+        crate::cache_db::migrate(&mut conn).unwrap();
+        let unclassified = foreign_keys(&conn)
+            .unwrap()
+            .into_iter()
+            .filter(|key| key.action == "SET NULL")
+            .flat_map(|key| {
+                let child = key.child.clone();
+                key.columns
+                    .into_iter()
+                    .map(move |(from, _)| (child.clone(), from))
+            })
+            .filter(|(table, column)| {
+                !SET_NULL_NON_ROOTS
+                    .iter()
+                    .chain(SET_NULL_ROOTS)
+                    .any(|(t, c)| t == table && c == column)
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            unclassified.is_empty(),
+            "classify each ON DELETE SET NULL key as a root or a non-root: {unclassified:?}"
         );
     }
 
@@ -405,7 +515,7 @@ mod tests {
              INSERT INTO live VALUES(3,30);",
         ).unwrap();
         conn.execute_batch(CREATE_ROOTS).unwrap();
-        for (_, sql) in root_plan(&foreign_keys(&conn).unwrap(), "blobs", "id", None).statements {
+        for (_, sql) in root_plan(&foreign_keys(&conn).unwrap(), "blobs", "id").statements {
             conn.execute(&sql, []).unwrap();
         }
         let roots = conn
@@ -439,6 +549,7 @@ mod tests {
                 consumed INTEGER REFERENCES resolution_unit_summaries(summary_id) ON DELETE SET NULL);
             CREATE TABLE rust_crate_topologies(topology_id INTEGER PRIMARY KEY);
             CREATE TABLE rust_crate_versions(topology_id INTEGER REFERENCES rust_crate_topologies(topology_id));
+            CREATE TABLE rust_package_route_unit_inputs(topology_id INTEGER REFERENCES rust_crate_topologies(topology_id));
             CREATE TABLE rust_resolution_unit_summary_versions(topology_id INTEGER REFERENCES rust_crate_topologies(topology_id));
             CREATE TABLE topology_fact(fact_id INTEGER PRIMARY KEY,
                 topology_id INTEGER REFERENCES rust_crate_topologies(topology_id) ON DELETE CASCADE,
@@ -451,6 +562,14 @@ mod tests {
             INSERT INTO rust_crate_topologies VALUES(1),(2),(3);
             INSERT INTO rust_crate_versions VALUES(1);
             INSERT INTO topology_fact VALUES(1,1,NULL,1),(2,2,NULL,2),(3,3,3,3),(4,1,2,NULL);").unwrap();
+        // Reclamation deletes unbound headers before root materialization.
+        // This synthetic schema stands in for that bounded phase; the final
+        // sweep itself must only read roots and never cascade headers.
+        conn.execute_batch(
+            "DELETE FROM resolution_unit_summaries WHERE summary_id = 3;
+                            DELETE FROM rust_crate_topologies WHERE topology_id = 3;",
+        )
+        .unwrap();
         materialize(&conn).unwrap();
         for table in ["resolution_unit_summaries", "rust_crate_topologies"] {
             assert_eq!(

@@ -321,12 +321,29 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
         } else {
             (None, None)
         };
+        let secondary_kind = self.spec.secondary_kind(node, normalized_kind);
+        if let Some(extra) = secondary_kind {
+            debug_assert!(
+                self.spec.emits_kind(extra),
+                "{} emits unlisted secondary structural kind {:?}",
+                self.spec.language().config_label(),
+                extra
+            );
+            assert!(
+                !normalized_kind.satisfies(extra) && !extra.satisfies(normalized_kind),
+                "{} secondary structural kind {:?} overlaps primary kind {:?}",
+                self.spec.language().config_label(),
+                extra,
+                normalized_kind
+            );
+        }
         self.node_ranges.push(Span {
             start_byte: range.start_byte,
             end_byte: range.end_byte,
         });
         self.nodes.push(NormalizedNode {
             kind: normalized_kind,
+            secondary_kind,
             occurrence,
             boolean_value,
             parenthesized,
@@ -343,6 +360,7 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
                 .map(str::to_owned),
             parent: enclosing_normalized_id,
             name: None,
+            extra_names: Vec::new(),
             subtree_end: fact_id + 1,
             call_site,
         });
@@ -404,6 +422,7 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
             });
             self.nodes.push(NormalizedNode {
                 kind: embedded.kind,
+                secondary_kind: None,
                 occurrence,
                 boolean_value: None,
                 parenthesized: None,
@@ -421,6 +440,7 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
                         .map_or(fact_id, |parent| embedded_base + parent as u32),
                 ),
                 name: None,
+                extra_names: Vec::new(),
                 subtree_end: embedded_id + 1,
                 call_site: None,
             });
@@ -496,7 +516,7 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
         if self.is_cancelled() {
             return Err(StructuralFactCollectorStop::Cancelled);
         }
-        let (name, roles, occurrence_roles, coverage, stop) = sink;
+        let (name, extra_names, roles, occurrence_roles, coverage, stop) = sink;
         match stop {
             Some(RoleSinkStop::Exceeded) => return Err(StructuralFactCollectorStop::Exceeded),
             Some(RoleSinkStop::Cancelled) => return Err(StructuralFactCollectorStop::Cancelled),
@@ -504,6 +524,7 @@ impl<'a, 'tree> StructuralFactCollector<'a, 'tree> {
         }
         let fact = &mut self.nodes[fact_id as usize];
         fact.name = name;
+        fact.extra_names = extra_names;
         self.role_count = self.role_count.saturating_add(roles.len());
         assert!(
             self.nodes.len().saturating_add(self.role_count) <= self.max_work_items,

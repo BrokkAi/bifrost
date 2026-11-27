@@ -391,7 +391,11 @@ pub(crate) fn file_watching_enabled(value: Option<&OsStr>) -> Result<bool, Strin
 pub(crate) fn serial_tool_request(tool_name: &str) -> bool {
     matches!(
         tool_name,
-        "activate_workspace" | "refresh" | "update_paths" | "get_active_workspace"
+        "activate_workspace"
+            | "refresh"
+            | "update_paths"
+            | "update_to_revision"
+            | "get_active_workspace"
     )
 }
 
@@ -1262,6 +1266,7 @@ mod shared_tests {
         for (tool_name, cold_workspace) in [
             ("refresh", false),
             ("update_paths", false),
+            ("update_to_revision", false),
             ("activate_workspace", false),
             ("get_active_workspace", false),
         ] {

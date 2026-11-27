@@ -5,13 +5,13 @@
 -- source member, its scope and its parent module; the unit's gap rows carry
 -- the external dependency boundaries; its context carries the cfg atoms.
 , unindexed_globs AS (
- SELECT DISTINCT targets.topology_id, source.module_path,
+ SELECT DISTINCT targets.summary_id, source.module_path,
         import.visibility,
         cr_restriction(import.visibility,source.module_path,source.parent_module_path)
           AS restricted_module_path,
         import.cfg_condition, context.cfg_atoms
  FROM targets
- CROSS JOIN selected_rust_unit_summaries AS unit ON unit.topology_id=targets.topology_id
+ CROSS JOIN selected_rust_unit_summaries AS unit ON unit.summary_id=targets.summary_id
  CROSS JOIN temp.rust_unit_summary_placements AS source
   ON source.summary_id=unit.summary_id AND source.module_path=targets.module_path
  CROSS JOIN main.resolution_unit_summary_members AS member
@@ -44,7 +44,7 @@
 SELECT 1
 FROM unindexed_globs
 WHERE cr_visibility(visibility)='public'
- OR (topology_id=?5 AND (
+ OR (summary_id=?5 AND (
   cr_visibility(visibility)='crate'
   OR (cr_visibility(visibility)='private'
       AND (?6=module_path OR substr(?6,1,length(module_path)+2)=module_path || '::'))
@@ -54,7 +54,7 @@ WHERE cr_visibility(visibility)='public'
 UNION
 SELECT 1
 FROM targets
-CROSS JOIN selected_rust_unit_summaries AS unit ON unit.topology_id=targets.topology_id
+CROSS JOIN selected_rust_unit_summaries AS unit ON unit.summary_id=targets.summary_id
 CROSS JOIN temp.rust_unit_summary_placements AS source
  ON source.summary_id=unit.summary_id AND source.module_path='crate'
 CROSS JOIN main.resolution_unit_summary_members AS member
@@ -78,7 +78,11 @@ CROSS JOIN main.rust_resolution_unit_summary_gaps AS dependency
  AND dependency.gap_kind='external_dependency'
  AND (dependency.subject=import.imported_name
   OR (dependency.subject=source.module_path || '::' || COALESCE(import.bound_name,'*')
-      AND json_extract(dependency.detail,'$.imported_name')=import.imported_name))
+      AND EXISTS(SELECT 1 FROM json_each(
+        CASE WHEN json_type(dependency.detail,'$.evidence')='array'
+             THEN json_extract(dependency.detail,'$.evidence')
+             ELSE json_array(json(dependency.detail)) END
+      ) AS evidence WHERE json_extract(evidence.value,'$.imported_name')=import.imported_name)))
 CROSS JOIN main.rust_resolution_unit_summary_contexts AS context ON context.summary_id=unit.summary_id
 WHERE ?3='macro' AND cr_cfg(import.cfg_condition,json(context.cfg_atoms))<>0
 UNION
@@ -87,6 +91,9 @@ UNION
 -- inventory is unknown, which is open.
 SELECT 1
 FROM targets
-CROSS JOIN selected_rust_unit_summaries AS unit ON unit.topology_id=targets.topology_id
+CROSS JOIN selected_rust_unit_summaries AS unit ON unit.summary_id=targets.summary_id
 CROSS JOIN temp.selected_rust_unplaced_gaps AS gap
- ON gap.summary_id=unit.summary_id AND gap.subject=targets.module_path;
+ ON gap.summary_id=unit.summary_id AND gap.subject=targets.module_path
+UNION
+SELECT 1
+FROM uncovered_root_imports;

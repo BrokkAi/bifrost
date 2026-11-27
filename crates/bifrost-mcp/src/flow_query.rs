@@ -24,12 +24,14 @@ use brokk_bifrost_analysis::analyzer::semantic::cfg_algorithms::{
     CfgAlgorithmBudget, CfgAlgorithmError, CfgAlgorithmRequest, shortest_path,
 };
 use brokk_bifrost_analysis::analyzer::semantic::{
-    CallSiteId, EvidenceCompleteness, IcfgProvider, ProcedureHandle, ProcedurePortHandle,
-    ProgramPointHandle, ProofStatus, SemanticArtifact, SemanticArtifactKey, SemanticBudget,
-    SemanticExecutionBudget, SemanticLocator, SemanticOutcome, SemanticRequest, SemanticValueKind,
-    ValueAtPoint, WorkspaceIcfgProvider,
+    CallArgumentExpansion, CallSiteId, EvidenceCompleteness, IcfgProvider, ObservationPhase,
+    ProcedureHandle, ProcedurePortHandle, ProgramPointHandle, ProofStatus, SemanticArtifact,
+    SemanticArtifactKey, SemanticBudget, SemanticEffect, SemanticExecutionBudget, SemanticLocator,
+    SemanticOutcome, SemanticRequest, SemanticValueKind, ValueAtPoint, ValueFlowKind, ValueId,
+    WorkspaceIcfgProvider,
 };
 use brokk_bifrost_core::analyzer::model::{ProjectFile, Range};
+use brokk_bifrost_core::analyzer::structural::kinds::NormalizedKind;
 use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_core::text_utils::{compute_line_starts, line_column_for_offset};
 use brokk_bifrost_flow::composition::UnitCompositionProvider;
@@ -438,6 +440,8 @@ pub enum Unsupported {
     CompositionExclusion { exclusion: String },
     /// The selected point has no observable value.
     NoObservableValue { point: String },
+    /// One syntax point denotes several distinct observable operands.
+    AmbiguousOperands { point: String, candidates: usize },
     /// The value-flow plan refused the endpoints; the engine's message.
     PlanRefused { error: String },
     /// The call path question needs one callable owner for the origin and an
@@ -498,6 +502,23 @@ pub struct StaticCallStep {
     pub static_target: String,
     /// The engine's `StaticCallProof`.
     pub proof: String,
+    /// The closure the call is written in, when it sits in a closure nested in
+    /// `caller`. The step is then a may-reach: the engine does not establish
+    /// that the closure is invoked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via_closure: Option<ClosureRange>,
+}
+
+/// Where a closure is, in the file of the step's call site. Coordinates only:
+/// a closure body can be large, and its text adds nothing to the step.
+#[derive(Debug, Clone, Serialize)]
+pub struct ClosureRange {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub start_line: usize,
+    pub start_column: usize,
+    pub end_line: usize,
+    pub end_column: usize,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -770,23 +791,22 @@ impl<'a> StepSites<'a> {
 // ---------------------------------------------------------------------------
 // Value flow
 
+struct BoundObservation {
+    observation_point: ProgramPointHandle,
+    phase: ValueFlowObservationPhase,
+    carrier: ValueFlowCarrier,
+}
+
 struct BoundEndpoints {
     /// One entry per observation: the candidate it belongs to.
     candidate_of: Vec<usize>,
-    carriers: Vec<(
-        ProgramPointHandle,
-        ValueFlowObservationPhase,
-        ValueFlowCarrier,
-    )>,
+    carriers: Vec<BoundObservation>,
 }
 
-fn phase_for(role: &SiteRole) -> ValueFlowObservationPhase {
-    match role {
-        // An argument or receiver as an endpoint holds its value before the
-        // call's effects. Every produced value, a call's result, a return or
-        // a binding, holds after the effects that produce it.
-        SiteRole::Argument { .. } | SiteRole::Receiver => ValueFlowObservationPhase::BeforeEffects,
-        _ => ValueFlowObservationPhase::AfterEffects,
+fn value_flow_phase(phase: ObservationPhase) -> ValueFlowObservationPhase {
+    match phase {
+        ObservationPhase::BeforeEffects => ValueFlowObservationPhase::BeforeEffects,
+        ObservationPhase::AfterEffects => ValueFlowObservationPhase::AfterEffects,
     }
 }
 
@@ -819,18 +839,215 @@ fn observe_endpoints(
         carriers: Vec::new(),
     };
     for (candidate, point) in points.iter().enumerate() {
-        let SiteLocation::Source {
-            path, byte_range, ..
-        } = &point.selected.site.site
-        else {
+        let execution = &point.selected.point;
+        let procedure = execution.procedure();
+        let semantics = procedure.semantics();
+        let role = &point.selected.site.role;
+        let call_operand = matches!(
+            role,
+            SiteRole::Call | SiteRole::Argument { .. } | SiteRole::Receiver
+        ) || (matches!(role, SiteRole::Value)
+            && point.selected.node_kind == NormalizedKind::Call);
+        let mut observation_point = execution.clone();
+        let mut phase = ValueFlowObservationPhase::AfterEffects;
+        let mut expected = Vec::<ValueId>::new();
+        if call_operand {
+            let calls = semantics
+                .call_sites()
+                .iter()
+                .filter(|call| call.point == execution.id())
+                .collect::<Vec<_>>();
+            let call = match calls.as_slice() {
+                [] => return Ok(Err(ObservationStop::NoValue(point.label.clone()))),
+                [call] => *call,
+                _ => {
+                    return Ok(Err(ObservationStop::Ambiguous(
+                        point.label.clone(),
+                        calls.len(),
+                    )));
+                }
+            };
+            let observation = match role {
+                SiteRole::Argument { index, .. } => {
+                    if call.arguments.iter().any(|argument| {
+                        !matches!(&argument.expansion, CallArgumentExpansion::Direct(_))
+                    }) {
+                        return Ok(Err(ObservationStop::Incomplete(
+                            point.label.clone(),
+                            NotAnalyzedCause::Unknown,
+                        )));
+                    }
+                    if let Some(argument) = call.arguments.get(*index) {
+                        expected.push(argument.value);
+                    }
+                    call.input_observation()
+                }
+                SiteRole::Receiver => {
+                    expected.extend(call.receiver);
+                    call.input_observation()
+                }
+                _ => {
+                    expected.extend(call.normal_result_values());
+                    let Some(observation) = call.result_observation() else {
+                        return Ok(Err(ObservationStop::NoValue(point.label.clone())));
+                    };
+                    observation
+                }
+            };
+            observation_point = procedure
+                .point_handle(observation.point())
+                .expect("a validated call observation owns its point");
+            phase = value_flow_phase(observation.phase());
+        } else if matches!(role, SiteRole::Binding) {
+            if matches!(
+                point.selected.node_kind,
+                NormalizedKind::Parameter | NormalizedKind::Identifier
+            ) {
+                expected.extend(
+                    semantics
+                        .values()
+                        .iter()
+                        .filter(|value| {
+                            value.kind.is_binding()
+                                && semantics
+                                    .source_mapping(value.source)
+                                    .is_some_and(|mapping| {
+                                        mapping.ast_identity == Some(point.selected.identity)
+                                    })
+                                && (point.selected.node_kind == NormalizedKind::Parameter
+                                    || semantics
+                                        .point(execution.id())
+                                        .expect("a selected point exists")
+                                        .events
+                                        .iter()
+                                        .any(|event| {
+                                            matches!(event.effect,
+                                            SemanticEffect::Assignment { target, .. }
+                                                | SemanticEffect::ValueFlow { target, .. }
+                                                if target == value.id)
+                                        }))
+                        })
+                        .map(|value| value.id),
+                );
+            } else {
+                expected.extend(
+                    semantics
+                        .point(execution.id())
+                        .expect("a selected execution point exists")
+                        .events
+                        .iter()
+                        .filter_map(|event| {
+                            let target = match event.effect {
+                                SemanticEffect::Assignment { target, .. }
+                                | SemanticEffect::ValueFlow { target, .. } => target,
+                                _ => return None,
+                            };
+                            semantics
+                                .value(target)
+                                .filter(|value| value.kind.is_binding())
+                                .map(|value| value.id)
+                        }),
+                );
+            }
+        } else if matches!(role, SiteRole::Return)
+            || point.selected.node_kind == NormalizedKind::Return
+        {
+            let events = &semantics
+                .point(execution.id())
+                .expect("a selected execution point exists")
+                .events;
+            for returned in events.iter().filter_map(|event| match event.effect {
+                SemanticEffect::ProcedureReturn { value } => value,
+                _ => None,
+            }) {
+                // A return can name a synthetic return slot. The oracle
+                // projects its Return transfer onto a procedure port rather
+                // than defining that slot as a value. Observe the exact
+                // transferred operand, or the direct operand when no slot
+                // transfer is present.
+                let operands = events
+                    .iter()
+                    .filter_map(|event| match event.effect {
+                        SemanticEffect::ValueFlow {
+                            kind: ValueFlowKind::Return | ValueFlowKind::IndexedReturn { .. },
+                            source,
+                            target,
+                        } if target == returned => Some(source),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                if operands.is_empty() {
+                    expected.push(returned);
+                } else {
+                    expected.extend(operands);
+                }
+            }
+        } else if point.selected.node_kind == NormalizedKind::FieldAccess {
+            expected.extend(
+                semantics
+                    .point(execution.id())
+                    .expect("a selected execution point exists")
+                    .events
+                    .iter()
+                    .filter_map(|event| match (&event.effect, role) {
+                        (
+                            SemanticEffect::MemoryStore { value, .. },
+                            SiteRole::FieldWrite { .. },
+                        ) => Some(*value),
+                        (
+                            SemanticEffect::MemoryLoad { result, .. },
+                            SiteRole::Value | SiteRole::FieldRead { .. },
+                        ) => Some(*result),
+                        _ => None,
+                    }),
+            );
+        } else {
+            expected.extend(
+                semantics
+                    .values()
+                    .iter()
+                    .filter(|value| {
+                        semantics
+                            .source_mapping(value.source)
+                            .is_some_and(|mapping| {
+                                mapping.ast_identity == Some(point.selected.identity)
+                            })
+                    })
+                    .map(|value| value.id),
+            );
+        }
+        expected.sort_unstable();
+        expected.dedup();
+        if expected.len() > 1 {
+            return Ok(Err(ObservationStop::Ambiguous(
+                point.label.clone(),
+                expected.len(),
+            )));
+        }
+        let Some(value_id) = expected.first().copied() else {
+            return Ok(Err(ObservationStop::NoValue(point.label.clone())));
+        };
+        let value = procedure
+            .value_handle(value_id)
+            .expect("a selected operand belongs to its procedure");
+        let row = semantics.value(value_id).expect("a selected value exists");
+        let span = semantics
+            .source_mapping(row.source)
+            .expect("a selected operand has source evidence")
+            .locator
+            .anchor()
+            .span();
+        let SiteLocation::Source { path, .. } = &point.selected.site.site else {
             unreachable!("a selected point is a source site");
         };
+        // The oracle retains source selection/authority quality. Its generic
+        // physical observation is not the role's call-port observation point.
         let outcome = oracle
             .value_observations_at_source(
                 path,
                 Range {
-                    start_byte: byte_range.start,
-                    end_byte: byte_range.end,
+                    start_byte: span.start_byte() as usize,
+                    end_byte: span.end_byte() as usize,
                     start_line: 0,
                     end_line: 0,
                 },
@@ -842,51 +1059,46 @@ fn observe_endpoints(
         if let Some(cause) = not_analyzed(&outcome) {
             return Ok(Err(ObservationStop::Incomplete(point.label.clone(), cause)));
         }
-        let SemanticOutcome::Complete { value, .. } = outcome else {
-            unreachable!("not_analyzed returned none only for a complete outcome");
+        let SemanticOutcome::Complete {
+            value: observations,
+            ..
+        } = outcome
+        else {
+            unreachable!("not_analyzed accepts only a complete outcome");
         };
-        let phase = phase_for(&point.selected.site.role);
-        let mut any = false;
-        for observation in value.iter() {
-            // Only the values the selected point itself observes.
-            if observation.point() != &point.selected.point {
-                continue;
+        if !observations
+            .iter()
+            .any(|observation| observation.value() == &value)
+        {
+            return Ok(Err(ObservationStop::Incomplete(
+                point.label.clone(),
+                NotAnalyzedCause::Unknown,
+            )));
+        }
+        let parameter = match &row.kind {
+            SemanticValueKind::Parameter { ordinal, .. } => Some(*ordinal),
+            _ => None,
+        };
+        let carrier = if let Some(ordinal) = parameter {
+            if !call_operand {
+                observation_point = procedure
+                    .point_handle(semantics.entry_point())
+                    .expect("a formal has an entry point");
+                phase = ValueFlowObservationPhase::BeforeEffects;
             }
-            any = true;
-            let value = observation.value();
-            let procedure = value.procedure().clone();
-            let parameter =
-                procedure
-                    .semantics()
-                    .value(value.id())
-                    .and_then(|row| match &row.kind {
-                        SemanticValueKind::Parameter { ordinal, .. } => Some(*ordinal),
-                        _ => None,
-                    });
-            let (at, phase, carrier) = match parameter {
-                // A formal parameter holds at its procedure's entry.
-                Some(ordinal) => (
-                    procedure
-                        .point_handle(procedure.semantics().entry_point())
-                        .expect("a procedure has an entry point handle"),
-                    ValueFlowObservationPhase::BeforeEffects,
-                    ValueFlowCarrier::Port(
-                        ProcedurePortHandle::parameter(procedure.clone(), ordinal)
-                            .expect("a parameter value has a procedure port"),
-                    ),
-                ),
-                None => (
-                    observation.point().clone(),
-                    phase,
-                    ValueFlowCarrier::for_value(value.clone()),
-                ),
-            };
-            bound.candidate_of.push(candidate);
-            bound.carriers.push((at, phase, carrier));
-        }
-        if !any {
-            return Ok(Err(ObservationStop::NoValue(point.label.clone())));
-        }
+            ValueFlowCarrier::Port(
+                ProcedurePortHandle::parameter(procedure.clone(), ordinal)
+                    .expect("a formal has a procedure port"),
+            )
+        } else {
+            ValueFlowCarrier::for_value(value)
+        };
+        bound.candidate_of.push(candidate);
+        bound.carriers.push(BoundObservation {
+            observation_point,
+            phase,
+            carrier,
+        });
     }
     Ok(Ok(bound))
 }
@@ -894,6 +1106,7 @@ fn observe_endpoints(
 enum ObservationStop {
     Incomplete(String, NotAnalyzedCause),
     NoValue(String),
+    Ambiguous(String, usize),
 }
 
 fn composition_reason(item: &Incompleteness) -> EngineReason {
@@ -1026,7 +1239,10 @@ fn value_flow(
     };
 
     let mut source_specs = Vec::new();
-    for (ordinal, (point, phase, carrier)) in sources.carriers.iter().enumerate() {
+    for (ordinal, observation) in sources.carriers.iter().enumerate() {
+        let point = &observation.observation_point;
+        let phase = &observation.phase;
+        let carrier = &observation.carrier;
         let key = ValueFlowEventKey::at_point(point, ordinal as u32, ValueFlowEventKind::Source)
             .expect("a selected point has a source mapping");
         source_specs.push(ValueFlowSourceSpec::new(
@@ -1039,7 +1255,10 @@ fn value_flow(
         ));
     }
     let mut sink_specs = Vec::new();
-    for (ordinal, (point, phase, carrier)) in sinks.carriers.iter().enumerate() {
+    for (ordinal, observation) in sinks.carriers.iter().enumerate() {
+        let point = &observation.observation_point;
+        let phase = &observation.phase;
+        let carrier = &observation.carrier;
         let key = ValueFlowEventKey::at_point(point, ordinal as u32, ValueFlowEventKind::Sink)
             .expect("a selected point has a source mapping");
         sink_specs.push(ValueFlowSinkSpec::new(
@@ -1409,6 +1628,10 @@ fn observation_stop(
         ObservationStop::NoValue(point) => Ok(FlowQueryResult::Unsupported {
             question,
             reason: Unsupported::NoObservableValue { point },
+        }),
+        ObservationStop::Ambiguous(point, candidates) => Ok(FlowQueryResult::Unsupported {
+            question,
+            reason: Unsupported::AmbiguousOperands { point, candidates },
         }),
         ObservationStop::Incomplete(point, cause) => {
             let cause = brokk_bifrost_tools::site_context::not_analyzed_view(&cause, admission)?;

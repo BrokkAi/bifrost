@@ -2376,7 +2376,7 @@ namespace fast = ns::detail;
             assert!(read.facts.includes.is_empty());
             store
                 .conn
-                .execute(|conn| {
+                .execute_fixture(|conn| {
                     assert!(
                         conn.execute(
                             "UPDATE source_cpp_manifests SET payload_bytes = payload_bytes",
@@ -2436,7 +2436,7 @@ namespace fast = ns::detail;
                 .unwrap();
             brokk_bifrost_analysis::analyzer::store::source_facts::assert_reader_rejects_tampering(
                 || {
-                    store.conn.execute(|conn| {
+                    store.conn.execute_fixture(|conn| {
                         assert!(
                             conn.execute(
                                 "UPDATE source_cpp_manifests SET payload_bytes = payload_bytes",
@@ -2474,7 +2474,7 @@ namespace fast = ns::detail;
                 .unwrap();
             brokk_bifrost_analysis::analyzer::store::source_facts::assert_reader_rejects_tampering(
                 || {
-                    store.conn.execute(|conn| {
+                    store.conn.execute_fixture(|conn| {
                 assert!(
                     conn.execute(
                         "UPDATE source_fact_manifests SET declaration_unit_count = declaration_unit_count",

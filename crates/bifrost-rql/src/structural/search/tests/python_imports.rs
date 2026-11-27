@@ -548,6 +548,77 @@ fn python_import_cycles_keep_budget_limited_absence_incomplete() {
 }
 
 #[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#14219: a refused import-graph refresh reported an attempt of one file, not its stale batch"
+)]
+fn refused_python_graph_refresh_reports_its_whole_file_batch() {
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("a.py", "import c\n")
+        .file("b.py", "import a\n")
+        .file("c.py", "import b\n")
+        .build();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let query = CodeQuery::from_json(&json!({
+        "where": ["a.py", "b.py", "c.py"],
+        "languages": ["python"],
+        "match": { "kind": "import" },
+        "steps": [{ "op": "python_import_cycles" }],
+        "limit": 100,
+        "result_detail": "full"
+    }))
+    .expect("Python import-cycle query");
+    // Publish the graph, then edit every file so all three are stale.
+    execute_workspace(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
+    );
+    let mut edited = std::collections::BTreeSet::new();
+    for (path, body) in [
+        ("a.py", "import c\nx = 1\n"),
+        ("b.py", "import a\nx = 1\n"),
+        ("c.py", "import b\nx = 1\n"),
+    ] {
+        let file = project.file(path);
+        file.write(body).expect("edit");
+        edited.insert(file);
+    }
+    let workspace = workspace.update(&edited);
+    // The seed file takes one file of the allowance; the refresh is left one
+    // file for three stale ones, so the stop names 1 + 3 attempted files.
+    let bounded = execute_workspace_with_limits(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::new(),
+        &query,
+        CodeQueryExecutionLimits {
+            max_scanned_files: 2,
+            ..CodeQueryExecutionLimits::default()
+        },
+    );
+    let charges = bounded
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic.code() == CodeQueryDiagnosticCode::ImportGraphBudgetExhausted
+        })
+        .flat_map(|diagnostic| semantic_diagnostic(diagnostic).exhausted_roots.clone())
+        .filter(|root| root.lane == "query/scanned_files")
+        .map(|root| root.charge.map(|charge| (charge.attempted, charge.limit)))
+        .collect::<Vec<_>>();
+    assert_eq!(charges, [Some((4, 2))], "{:?}", bounded.diagnostics);
+    // The refusal is a budget stop for every root, never an unavailable graph.
+    let provider = bounded
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| {
+            diagnostic.incompleteness()
+                == Incompleteness::Operational(DerivationExecutionCause::Provider)
+        })
+        .collect::<Vec<_>>();
+    assert!(provider.is_empty(), "{provider:?}");
+}
+
+#[test]
 fn python_unsafe_cyclic_import_proves_order_and_keeps_near_misses_open() {
     let project = InlineTestProject::with_language(Language::Python)
         .file("a.py", "import b\nvalue = b.late\n")

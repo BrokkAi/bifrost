@@ -33,6 +33,7 @@ pub mod queries;
 pub mod structural;
 pub mod syntax;
 pub mod test_detection;
+pub mod version;
 
 mod knowledge;
 pub use knowledge::RubyKnowledge;

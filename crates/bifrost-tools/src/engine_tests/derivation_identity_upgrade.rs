@@ -10,17 +10,28 @@ use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
 use brokk_bifrost_core::cache_db;
 use rusqlite::{Connection, types::Value};
 
-const ROOTS: [&str; 8] = [
+const ROOTS: &[&str] = &[
     "csharp_compilation_sets",
     "go_context_selections",
     "jvm_context_revisions",
     "resolution_unit_summaries",
     "rust_source_listing_certificates",
+    "rust_placement_root_route_publications",
     "jvm_external_provider_publications",
     "rust_crate_reconciliations",
     // #13400: package route versions carry derivation_identity and own the
     // unavailable-target and claim rows that cascade from them.
     "rust_package_route_versions",
+    "rust_workspace_claimed_paths",
+    // #14707: bindings and receipts are disposable children of durable
+    // workspace revisions. Their cascades do not make the revisions derived.
+    "rust_unit_manifest_bindings",
+    "rust_unit_manifest_binding_receipts",
+    // #13926: route inputs and receipts are rebuilt from durable selections.
+    // The input root owns the three witness tables.
+    "rust_package_route_active_attempts",
+    "rust_package_route_input_versions",
+    "rust_package_route_publications",
 ];
 
 #[derive(Debug)]
@@ -75,11 +86,12 @@ fn foreign_keys(conn: &Connection) -> Vec<ForeignKey> {
     keys.into_values().collect()
 }
 
-fn derived_closure(conn: &Connection, keys: &[ForeignKey]) -> BTreeSet<String> {
+fn derived_closure(conn: &Connection, keys: &[ForeignKey], roots: &[&str]) -> BTreeSet<String> {
     // A root created after the store's schema version has no rows to clear yet.
     let existing = tables(conn).into_iter().collect::<BTreeSet<_>>();
-    let mut closure = ROOTS
-        .into_iter()
+    let mut closure = roots
+        .iter()
+        .copied()
         .filter(|root| existing.contains(*root))
         .map(str::to_owned)
         .collect::<BTreeSet<_>>();
@@ -406,6 +418,9 @@ fn populated_405_rust_binary_operation_inventory_rejects_old_epoch() {
     clippy::disallowed_methods,
     reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
 )]
+#[brokk_bifrost_test_macros::hardwon(
+    "#15561: Go selection fixture parsing requires an existing contained root"
+)]
 fn non_rust_binary_operation_count_is_inapplicable() {
     use brokk_bifrost_core::{analyzer::model::Language, cancellation::CancellationToken};
     for (storage_language, language) in [("go", Language::Go), ("java", Language::Java)] {
@@ -465,7 +480,6 @@ fn populated_405_upgrade_clears_only_derived_closure_and_rebuilds_identities() {
         WorkspaceId, go_package_context,
         go_unit_summaries::GoUnitSummaries,
         jvm_external_publication::{JvmExternalProjection, JvmExternalPublication},
-        rust_unit_summaries::RustUnitSummaries,
     };
     use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_shared_store;
     use brokk_bifrost_analysis::native_resolution_test_support::{
@@ -526,7 +540,7 @@ fn populated_405_upgrade_clears_only_derived_closure_and_rebuilds_identities() {
             405
         );
         let keys = foreign_keys(&old);
-        let derived = derived_closure(&old, &keys);
+        let mut derived = derived_closure(&old, &keys, ROOTS);
         assert_eq!(derived.len(), 70, "{derived:?}");
         let empty = derived
             .iter()
@@ -534,6 +548,12 @@ fn populated_405_upgrade_clears_only_derived_closure_and_rebuilds_identities() {
             .collect::<Vec<_>>();
         assert!(empty.is_empty(), "unpopulated descendants: {empty:?}");
         assert_no_orphans(&old, &keys);
+        // Breaking migration 0540 withdraws every Rust topology and its
+        // derived descendants before rebuilding symbolic foreign references.
+        // The schema-405 fixture populates the original closure above and
+        // seeds a topology header; all of this topology family must be empty
+        // after upgrade, while non-Rust and source inputs remain unchanged.
+        derived.extend(derived_closure(&old, &keys, &["rust_crate_topologies"]));
         let before = input_snapshot(&old, &derived);
         for table in [
             "workspace_revisions",
@@ -561,7 +581,12 @@ fn populated_405_upgrade_clears_only_derived_closure_and_rebuilds_identities() {
             cache_db::migrate(&mut upgraded).unwrap();
         }
         let upgraded_keys = foreign_keys(&upgraded);
-        let upgraded_derived = derived_closure(&upgraded, &upgraded_keys);
+        let mut upgraded_derived = derived_closure(&upgraded, &upgraded_keys, ROOTS);
+        upgraded_derived.extend(derived_closure(
+            &upgraded,
+            &upgraded_keys,
+            &["rust_crate_topologies"],
+        ));
         let remaining = upgraded_derived
             .iter()
             .filter(|t| !query_rows(&upgraded, &format!("SELECT 1 FROM {t}")).is_empty())
@@ -613,6 +638,13 @@ fn populated_405_upgrade_clears_only_derived_closure_and_rebuilds_identities() {
                     // Migration 0460 (#12956) creates it empty.
                     (
                         "resolution_rust_structural_trait_impls".to_owned(),
+                        Vec::new(),
+                    ),
+                    // Migration 0533 (#13639) creates the program-point source
+                    // relations empty.
+                    ("semantic_ir_program_point_sources".to_owned(), Vec::new()),
+                    (
+                        "candidate_macro_semantic_ir_program_point_sources".to_owned(),
                         Vec::new(),
                     ),
                     // #11183 creates the lowerer-owned impl attachment table empty.
@@ -677,6 +709,41 @@ fn populated_405_upgrade_clears_only_derived_closure_and_rebuilds_identities() {
                             })
                             .collect(),
                     ),
+                    // Migration 0550 (#15006) seeds the never-reused revision
+                    // high-water mark from the retained revisions and creates
+                    // the candidate and snapshot tables empty.
+                    (
+                        "workspace_revision_high_water".to_owned(),
+                        ["csharp", "go", "java", "python", "rust"]
+                            .into_iter()
+                            .map(|lang| {
+                                vec![
+                                    Value::Text(workspace_id.as_str().to_owned()),
+                                    Value::Text(lang.to_owned()),
+                                    Value::Integer(0),
+                                    Value::Integer(1),
+                                ]
+                            })
+                            .collect(),
+                    ),
+                    ("pending_candidate_revisions".to_owned(), Vec::new()),
+                    (
+                        "pending_candidate_rust_feature_discoveries".to_owned(),
+                        Vec::new(),
+                    ),
+                    (
+                        "pending_candidate_rust_feature_projections".to_owned(),
+                        Vec::new(),
+                    ),
+                    (
+                        "pending_candidate_rust_feature_projection_packages".to_owned(),
+                        Vec::new(),
+                    ),
+                    // #11173 M6-0 PR #2 creates the Rust manifest-set mirror and
+                    // digest tables empty; upgraded stores seed the head digest
+                    // on first selection.
+                    ("rust_snapshot_manifest_set_digests".to_owned(), Vec::new()),
+                    ("rust_workspace_manifest_versions".to_owned(), Vec::new()),
                 ]),
             ),
             before,
@@ -718,8 +785,24 @@ fn populated_405_upgrade_clears_only_derived_closure_and_rebuilds_identities() {
         let cancellation = CancellationToken::new();
         store.reconcile_rust_crates(&snapshots["rust"]).unwrap();
         assert!(
+            !query_rows(
+                &store.read_conn().unwrap(),
+                "SELECT 1 FROM rust_crate_topologies"
+            )
+            .is_empty(),
+            "analysis rebuilds the Rust topology withdrawn by migration 0540"
+        );
+        assert!(
+            !query_rows(
+                &store.read_conn().unwrap(),
+                "SELECT 1 FROM rust_crate_versions WHERE valid_until IS NULL"
+            )
+            .is_empty(),
+            "analysis selects the rebuilt Rust topology"
+        );
+        assert!(
             store
-                .reconcile_unit_summaries(&snapshots["rust"], RustUnitSummaries, &cancellation)
+                .reconcile_rust_unit_summaries(&snapshots["rust"])
                 .unwrap()
                 .failed
                 .is_empty()
@@ -830,7 +913,7 @@ fn populated_405_upgrade_clears_only_derived_closure_and_rebuilds_identities() {
                 "resolution_unit_summaries",
                 "derivation_identity",
                 "lang='rust'",
-                identity!("rust-unit-summary-derivation"),
+                brokk_bifrost_analysis::analyzer::store::rust_unit_summaries::rust_unit_summary_derivation_identity(),
             ),
             (
                 "resolution_unit_summaries",

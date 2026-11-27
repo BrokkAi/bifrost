@@ -416,7 +416,7 @@ pub fn included_claimable_files(
 /// Completeness, not precision, is what this must have: the caller uses a hit
 /// to decide whether to run the real resolution, so a key that matches a file
 /// resolution would reject costs one derivation, while a missing key would
-/// leave a genuinely included file unindexed until the next full build. Three
+/// leave a genuinely included file unindexed until the next full build. Four
 /// deliberate widenings follow from that:
 ///
 /// - every quoted include contributes, resolved or not. `resolve_direct`
@@ -426,6 +426,9 @@ pub fn included_claimable_files(
 /// - the key is a path suffix, which is exactly what the includer-relative
 ///   rule, the project-relative rule and the `ends_with`/file-name fallback all
 ///   reduce to.
+/// - a directory-qualified include also contributes its bare file name, the
+///   one key `resolve_unique_basename_alias` reduces to: that rule accepts a
+///   file of that name in any directory.
 /// - `.h` includes contribute their `.hin` header-template spelling
 ///   (`header_template_include_spelling`), which is the form a claimable file
 ///   can actually have.
@@ -482,6 +485,17 @@ fn collect_include_demand_keys(
         return;
     }
     if let Some(key) = path_suffix_key(include_path) {
+        keys.insert(key);
+    }
+    // `resolve_unique_basename_alias` accepts a file with the include's name
+    // anywhere in the workspace once every suffix rule has failed, so for a
+    // directory-qualified spelling the file name alone is a key too: a
+    // `x/tables.inc` appearing or disappearing flips whether
+    // `"gen/tables.inc"` is unique (#14776).
+    if include_path.components().count() > 1
+        && let Some(file_name) = include_path.file_name()
+        && let Some(key) = path_suffix_key(Path::new(file_name))
+    {
         keys.insert(key);
     }
 }

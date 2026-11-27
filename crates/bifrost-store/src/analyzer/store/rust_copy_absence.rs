@@ -7,12 +7,25 @@ use brokk_bifrost_semantic::analyzer::semantic::read_ledger::LookupQuestion;
 use rusqlite::{params, types::ValueRef};
 
 use super::resolution::with_resolution_read_progress_handler;
+use super::resolution_selection::SelectedResolutionMountInventory;
+use super::rust_drop_inventory::rust_summary_current_digest;
 use super::{AnalyzerStore, Result, StoreError, WorkspaceSnapshots};
 use crate::analyzer::canonical_hash::CanonicalHasher;
 
 pub(crate) const RUST_COPY_ABSENCE_QUESTION_SQL: &str =
     "SELECT u.unit_key, e.module_path, identity.identity_digest,
-                    topology.topology_digest, summary.summary_digest
+                    /* The configuration digest is the owner's one context-publication
+                       read (the crate topology digest), NULL unless there is exactly
+                       one. An expression, not a join, so an owner missing its read
+                       still counts toward the ambiguity check below. */
+                    CASE WHEN (SELECT count(*) FROM resolution_unit_summary_reads AS r
+                               WHERE r.summary_id = m.summary_id
+                                 AND r.kind = 'context_publication') = 1
+                         THEN (SELECT r.digest FROM resolution_unit_summary_reads AS r
+                               WHERE r.summary_id = m.summary_id
+                                 AND r.kind = 'context_publication')
+                    END,
+                    summary.summary_digest
              FROM blobs AS blob INDEXED BY sqlite_autoindex_blobs_1
              CROSS JOIN source_declarations AS declaration ON declaration.blob_id = blob.id
              CROSS JOIN resolution_unit_summary_members AS m
@@ -30,7 +43,6 @@ pub(crate) const RUST_COPY_ABSENCE_QUESTION_SQL: &str =
               AND live.valid_from <= u.revision
               AND (live.valid_until IS NULL OR u.revision < live.valid_until)
              JOIN resolution_unit_summaries AS summary ON summary.summary_id = m.summary_id
-             JOIN rust_crate_topologies AS topology ON topology.topology_id = u.topology_id
              JOIN source_rust_declaration_properties AS property
                ON property.blob_id = declaration.blob_id
               AND property.declaration_id = declaration.declaration_id
@@ -92,6 +104,16 @@ pub enum RustCopyAbsence {
     Unknown(RustCopyAbsenceReason),
 }
 
+/// One evaluated Copy question and the census rows it visited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RustCopyAbsenceRead {
+    pub answer: RustCopyAbsence,
+    pub rows: usize,
+    /// Absence that only the missing Current verdict turned into Unknown.
+    /// Measures what the full-unit gate withholds.
+    pub negative_withheld_by_currentness: bool,
+}
+
 fn digest(bytes: Vec<u8>, column: &str) -> Result<StableDigest> {
     let array: [u8; 32] = bytes.try_into().map_err(|_| {
         StoreError::corrupt(format!(
@@ -127,11 +149,16 @@ impl AnalyzerStore {
         let unit = digest(row.get(0)?, "unit key")?;
         let module_path: String = row.get(1)?;
         let identity = digest(row.get(2)?, "identity")?;
-        let config = digest(row.get(3)?, "configuration")?;
+        let config: Option<Vec<u8>> = row.get(3)?;
         let producer = digest(row.get(4)?, "producer")?;
         if rows.next()?.is_some() {
             return Ok(None);
         }
+        // The sole owner must carry exactly one configuration digest.
+        let Some(config) = config else {
+            return Ok(None);
+        };
+        let config = digest(config, "configuration")?;
         Ok(Some(LookupQuestion::RustCopyAbsence {
             owning_unit: unit,
             target_unit: unit,
@@ -147,15 +174,18 @@ impl AnalyzerStore {
     /// calls this same method; a missing selected unit gives no comparison.
     /// Existing rows are scanned under SQL cancellation/deadline controls;
     /// each visit is observed work, not a refusing semantic work quota.
+    /// Absence additionally needs the owner's Current verdict from
+    /// `selection`, bound to the scanned summary digest.
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn rust_copy_absence_answer(
         &self,
         snapshots: &WorkspaceSnapshots,
+        selection: Option<&SelectedResolutionMountInventory<'_>>,
         question: &LookupQuestion,
         selected_stdlib_revision: Option<&str>,
         cancellation: &CancellationToken,
         mut charge_row: impl FnMut(),
-    ) -> Result<Option<(RustCopyAbsence, usize)>> {
+    ) -> Result<Option<RustCopyAbsenceRead>> {
         let LookupQuestion::RustCopyAbsence {
             owning_unit,
             target_unit,
@@ -171,8 +201,23 @@ impl AnalyzerStore {
         if owning_unit != target_unit || *census_version != 1 {
             return Ok(None);
         }
+        // As in the Drop reader, the verdict and the rows come from two
+        // connections reading the same integrity-filtered selected
+        // publication; the header accepts the verdict only when its digest
+        // equals the scanned summary digest. Cancellation stays an error.
+        let current = rust_summary_current_digest(selection, *owning_unit, cancellation)?;
+        let mut currentness_refused = true;
         let conn = self.read_conn_for_workspace(snapshots)?;
-        with_resolution_read_progress_handler(&conn, cancellation, |conn| {
+        let check_cancelled = || -> Result<()> {
+            if let Some(selection) = selection {
+                super::rust_drop_inventory::check_selected_verdict_read(selection, cancellation)
+            } else if cancellation.is_cancelled() {
+                Err(StoreError::cancelled("Rust Copy absence read cancelled"))
+            } else {
+                Ok(())
+            }
+        };
+        let scan = |conn: &rusqlite::Connection| -> Result<Option<RustCopyAbsenceRead>> {
             let mut statement = conn.prepare_cached(RUST_COPY_ABSENCE_SQL)?;
             let mut rows = statement.query(params![
                 owning_unit.as_bytes().as_slice(),
@@ -180,6 +225,12 @@ impl AnalyzerStore {
                 module_path.as_ref(),
                 target_identity_digest.as_bytes().as_slice(),
             ])?;
+            let mut item_free_macro = super::rust_drop_inventory::census_item_free_macro(
+                conn,
+                snapshots.get("rust"),
+                *owning_unit,
+                selected_stdlib_revision,
+            );
             let mut hasher = CanonicalHasher::new(b"bifrost-rust-copy-absence-answer:v1");
             hasher.field("owning_unit", owning_unit.as_bytes());
             hasher.field("target_unit", target_unit.as_bytes());
@@ -201,11 +252,10 @@ impl AnalyzerStore {
                 }
             };
             loop {
-                if cancellation.is_cancelled() {
-                    return Err(StoreError::cancelled("Rust Copy absence read cancelled"));
-                }
+                check_cancelled()?;
                 let Some(row) = rows.next()? else { break };
                 charge_row();
+                check_cancelled()?;
                 row_count += 1;
                 let row_kind: i64 = row.get(0)?;
                 hasher.value(&row_kind.to_be_bytes());
@@ -221,13 +271,18 @@ impl AnalyzerStore {
                 match row_kind {
                     0 => {
                         header += 1;
-                        let selected_config: Vec<u8> = row.get(3)?;
+                        // A missing or duplicate configuration read leaves this
+                        // NULL: the recorded question then has no comparison.
+                        let selected_config: Option<Vec<u8>> = row.get(3)?;
                         let selected_producer: Vec<u8> = row.get(2)?;
-                        if selected_config != config_digest.as_bytes()
+                        if selected_config.as_deref() != Some(config_digest.as_bytes().as_slice())
                             || selected_producer != producer_digest.as_bytes()
                         {
                             return Ok(None);
                         }
+                        currentness_refused = current.is_none_or(|digest| {
+                            digest.as_bytes().as_slice() != selected_producer.as_slice()
+                        });
                         if row.get::<_, i64>(9)? != 1 {
                             return Ok(None);
                         }
@@ -261,10 +316,7 @@ impl AnalyzerStore {
                     2 => {
                         let kind = row.get::<_, i64>(4)?;
                         // Only a macro boundary (kind 0) can be certified item-free.
-                        if kind != 0
-                            || !super::rust_drop_inventory::RustCensusMacroBoundary::from_row(row)?
-                                .is_item_free(selected_stdlib_revision)
-                        {
+                        if kind != 0 || !item_free_macro(row)? {
                             put(2, RustCopyAbsenceReason::Boundary(kind as u8));
                         }
                     }
@@ -328,22 +380,39 @@ impl AnalyzerStore {
                     _ => return Err(StoreError::corrupt("unknown Rust Copy absence row kind")),
                 }
             }
+            check_cancelled()?;
             if header != 1 {
                 return Ok(None);
             }
-            if cancellation.is_cancelled() {
-                return Err(StoreError::cancelled("Rust Copy absence read cancelled"));
-            }
-            Ok(Some((
-                match reason {
-                    Some((_, reason)) => RustCopyAbsence::Unknown(reason),
-                    None => RustCopyAbsence::Absent {
-                        digest: StableDigest::from_array(hasher.finish()),
-                    },
+            // PublicationIncomplete has the lowest rank, so the refused
+            // verdict only replaces an otherwise certified absence.
+            let content = reason.map(|(_, reason)| reason);
+            let answer = match content
+                .or(currentness_refused.then_some(RustCopyAbsenceReason::PublicationIncomplete))
+            {
+                Some(reason) => RustCopyAbsence::Unknown(reason),
+                None => RustCopyAbsence::Absent {
+                    digest: StableDigest::from_array(hasher.finish()),
                 },
-                row_count,
-            )))
-        })
+            };
+            Ok(Some(RustCopyAbsenceRead {
+                answer,
+                rows: row_count,
+                negative_withheld_by_currentness: currentness_refused && content.is_none(),
+            }))
+        };
+        let result = if let Some(selection_cancel) =
+            selection.map(SelectedResolutionMountInventory::selected_read_cancellation)
+        {
+            with_resolution_read_progress_handler(&conn, &selection_cancel, |conn| {
+                with_resolution_read_progress_handler(conn, cancellation, scan)
+            })
+        } else {
+            with_resolution_read_progress_handler(&conn, cancellation, scan)
+        };
+        let read = result?;
+        check_cancelled()?;
+        Ok(read)
     }
 }
 
@@ -365,6 +434,16 @@ mod tests {
         store
             .select_writer_workspace_snapshots(&conn, &Default::default())
             .unwrap();
+        for (name, sql) in [
+            ("question", super::RUST_COPY_ABSENCE_QUESTION_SQL),
+            ("answer", super::RUST_COPY_ABSENCE_SQL),
+        ] {
+            let tables = super::super::rust_drop_inventory::topology_tables_read(&conn, sql);
+            assert!(
+                tables.is_empty(),
+                "Copy {name} reads topology tables {tables:?}"
+            );
+        }
         let query = pinned_queries()
             .into_iter()
             .find(|query| query.name == "rust_copy_absence")
@@ -400,14 +479,12 @@ mod tests {
                     .any(|step| step.contains("gaps") && step.contains("summary_id=?")),
                 "{state:?}: the gap arm does not seek by summary: {plan:?}"
             );
-            // No arm reads the topology's impl, gap or source tables any more, and no
-            // summary table is read by a scan of every unit.
+            // No arm reads a topology table (plan text names tables by alias, so
+            // the authorizer below checks reads through views and aliases), and
+            // no summary table is read by a scan of every unit.
             for step in &plan {
                 assert!(
-                    !step.contains("rust_crate_inherent_impls")
-                        && !step.contains("rust_crate_unresolved_inherent_impls")
-                        && !step.contains("rust_crate_gaps")
-                        && !step.contains("rust_crate_container_sources")
+                    !step.contains("rust_crate_")
                         // The pairs CTE's own automatic index is not a table probe.
                         && !(step.contains("AUTOMATIC")
                             && (step.contains("inherent") || step.contains("gaps")))

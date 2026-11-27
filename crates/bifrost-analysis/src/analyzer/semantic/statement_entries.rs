@@ -1098,7 +1098,7 @@ impl std::ops::Deref for AccountedStatementAssessments {
 }
 impl brokk_bifrost_core::retention_budget::RetainedBytes for AccountedStatementAssessments {
     fn retained_bytes(&self) -> usize {
-        let mut heap = crate::analyzer::store::cache_budget::RetainedHeap::allocated();
+        let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::allocated();
         heap.add(std::mem::size_of_val(self));
         heap.vec(&self.0.rows);
         if let Some(reads) = &self.1 {

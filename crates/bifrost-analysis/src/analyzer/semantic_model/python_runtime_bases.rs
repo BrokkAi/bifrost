@@ -419,9 +419,10 @@ mod tests {
     use crate::analyzer::read_ledger::DerivationExecutionCause;
     use crate::analyzer::semantic_model::FamilyOpen;
     use crate::analyzer::semantic_model::catalog::CatalogError;
-    use crate::analyzer::store::model_catalog::{CatalogRowReader, OwnedCatalogRows};
+
     use crate::analyzer::workspace::EmptyAnalyzer;
     use crate::{CancellationToken, Language, TestProject};
+    use brokk_bifrost_store_api::model_catalog::{CatalogRowReader, OwnedCatalogRows};
     use brokk_bifrost_test_macros::hardwon;
     use std::sync::{Arc, Mutex};
 
@@ -446,10 +447,21 @@ mod tests {
     struct QuestionOwner(Mutex<Option<FamilyOpen>>);
 
     impl CatalogRowReader for QuestionOwner {
+        fn row_error(
+            &self,
+            operation: &'static str,
+            error: brokk_bifrost_store_api::model_catalog::CatalogRowError,
+        ) -> brokk_bifrost_semantic::analyzer::semantic_model::catalog::CatalogError {
+            brokk_bifrost_store::analyzer::store::model_catalog::catalog_row_error(operation, error)
+        }
+
         fn owned_rows(
             &self,
             _: &str,
-            _: &[(&str, &dyn rusqlite::ToSql)],
+            _: &[(
+                &str,
+                brokk_bifrost_store_api::model_catalog::CatalogParam<'_>,
+            )],
             _: &CancellationToken,
         ) -> Result<OwnedCatalogRows, CatalogError> {
             match *self.0.lock().unwrap() {

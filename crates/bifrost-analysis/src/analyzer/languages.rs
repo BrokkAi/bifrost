@@ -576,7 +576,7 @@ pub fn supertype_member_attribution(
 #[doc(hidden)]
 pub type AssignmentValueTypeSpelling = fn(
     &str,
-    crate::analyzer::resolution::ResolutionSlotValue,
+    brokk_bifrost_store_api::resolution::ResolutionSlotValue,
     &mut Vec<crate::analyzer::usages::get_type::TypeLookupDiagnostic>,
 ) -> Option<String>;
 
@@ -655,9 +655,12 @@ pub struct SelectedPatternSource {
 
 /// Why a selected tuple admission produced no decision. Only `Cancelled`
 /// means the run was interrupted; a limit names the bound that stopped this
-/// one candidate, and the others are still decided on their own.
+/// one candidate, and the others are still decided on their own. An unproven
+/// external root leaves the candidate undecided without claiming a limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectedBindingUnavailable {
+    /// A visible glob or unexpanded macro could bind the external root.
+    ExternalRootUnproven,
     Cancelled,
     /// A limit stopped the candidate before its constructor was known to be an
     /// external declaration, so it may be an ordinary local pattern.
@@ -671,6 +674,9 @@ impl SelectedBindingUnavailable {
     pub const fn reason(self) -> &'static str {
         match self {
             Self::Cancelled => "cancelled",
+            Self::ExternalRootUnproven => {
+                "external root may be bound by a visible glob or unexpanded macro"
+            }
             Self::LimitExceeded(limit) | Self::ExternalLimitExceeded(limit) => limit,
         }
     }
@@ -693,7 +699,7 @@ pub enum SelectedTupleBinding {
 /// Count the owned path slice and named selectors, excluding its slice handle.
 pub(crate) fn retained_pattern_path(
     path: &[crate::analyzer::semantic::PatternProjectionStep],
-    heap: &mut crate::analyzer::store::cache_budget::RetainedHeap,
+    heap: &mut brokk_bifrost_store_api::cache_budget::RetainedHeap,
 ) {
     heap.slice(path);
     for step in path {
@@ -706,7 +712,7 @@ pub(crate) fn retained_pattern_path(
 impl SelectedTupleBinding {
     pub(crate) fn retained_heap(
         &self,
-        heap: &mut crate::analyzer::store::cache_budget::RetainedHeap,
+        heap: &mut brokk_bifrost_store_api::cache_budget::RetainedHeap,
     ) {
         let binding = match self {
             Self::Admitted(binding) => binding,
@@ -731,7 +737,7 @@ impl SelectedTupleBinding {
 }
 
 impl SelectedTupleBindingReads {
-    fn retained_heap(&self, heap: &mut crate::analyzer::store::cache_budget::RetainedHeap) {
+    fn retained_heap(&self, heap: &mut brokk_bifrost_store_api::cache_budget::RetainedHeap) {
         for value in [
             &self.constructor,
             &self.formal_constructor,
@@ -870,7 +876,55 @@ pub struct IntrinsicExternalSignature {
     pub parameters: usize,
 }
 
+/// A language that records selected source membership must also replay it.
+/// Acquisition is quiet: it borrows matching pinned evidence or refuses reuse.
+pub trait SelectedSourceMembershipSupport: Send + Sync {
+    fn replay(&self, analyzer: &dyn IAnalyzer, rel_path: &str) -> Option<StableDigest>;
+}
+
+/// The single owner used both to mint membership facts and to verify them.
+pub(crate) fn selected_source_membership_support(
+    language: Language,
+) -> Option<&'static dyn SelectedSourceMembershipSupport> {
+    language_support(language)?.selected_source_membership_support()
+}
+
 pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send + Sync {
+    /// Prepare exact call spans from the caller's selected source tree.
+    fn prepare_call_result_use(
+        &self,
+        _root: tree_sitter::Node<'_>,
+        _source: &str,
+    ) -> Option<Box<dyn crate::analyzer::usages::effects::PreparedCallResultUse>> {
+        None
+    }
+
+    /// Canonicalize a returned field using the language's structured syntax.
+    fn canonical_returned_field_member(
+        &self,
+        _source: &str,
+        _procedure: &SemanticLocator,
+        _field: &SemanticLocator,
+    ) -> Option<SemanticLocator> {
+        None
+    }
+
+    /// Scalar types that exact syntax establishes for a procedure's bindings,
+    /// for languages whose declared-type vocabulary needs only the prepared
+    /// syntax tree. `None` means this language derives them another way.
+    fn declared_scalar_types(
+        &self,
+        _procedure: &crate::analyzer::semantic::ProcedureHandle,
+        _prepared: &brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxTree,
+    ) -> Option<
+        Vec<(
+            crate::analyzer::semantic::ValueId,
+            crate::analyzer::declared_scalar::DeclaredScalarType,
+        )>,
+    > {
+        None
+    }
+
     /// Partition model declarations before application or overload filtering.
     /// Most languages have one owner-declared overload family for each key.
     fn model_callable_family_group(
@@ -878,6 +932,15 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         _member: &crate::analyzer::semantic_model::MemberFact,
     ) -> crate::analyzer::semantic_model::SemanticModelCallableGroup {
         crate::analyzer::semantic_model::SemanticModelCallableGroup::Owner
+    }
+
+    /// Whether a member name in one owner denotes one runtime callable, so the
+    /// overloads several packs declare for it describe that one callable and
+    /// not distinct ones. Python is such a language: a typeshed `@overload` is
+    /// a typing view of the one function an attribute holds. Languages with
+    /// arity or type overloading keep distinct overloads distinct.
+    fn member_name_is_one_runtime_callable(&self) -> bool {
+        false
     }
 
     /// Nominate a declaration group for a qualified callable locator. This
@@ -942,6 +1005,7 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         &self,
         _workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
         _base: &crate::analyzer::semantic::ProcedureHandle,
+        _admitted: &crate::analyzer::semantic::service::SelectedProcedureHandle,
         _request: &mut crate::analyzer::semantic::SemanticRequest<'_>,
     ) -> Result<
         crate::analyzer::semantic::SemanticOutcome<
@@ -963,6 +1027,7 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         &self,
         _workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
         _base: &crate::analyzer::semantic::ProcedureHandle,
+        _admitted: &crate::analyzer::semantic::service::SelectedProcedureHandle,
         _built: &crate::analyzer::semantic::service::OwnershipProcedureBuild,
         _request: &mut crate::analyzer::semantic::SemanticRequest<'_>,
     ) -> Result<
@@ -981,6 +1046,7 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         &self,
         _workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
         _base: &crate::analyzer::semantic::ProcedureHandle,
+        _admitted: &crate::analyzer::semantic::service::SelectedProcedureHandle,
         _shared: &crate::analyzer::semantic::service::OwnershipFileBase,
         _request: &mut crate::analyzer::semantic::SemanticRequest<'_>,
     ) -> Result<
@@ -1623,7 +1689,10 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         config: crate::analyzer::AnalyzerConfig,
         store_context: crate::analyzer::AnalyzerStoreContext,
         progress: Option<crate::analyzer::BuildProgress>,
-    ) -> Result<crate::analyzer::multi_analyzer::AnalyzerDelegate, crate::analyzer::store::StoreError>;
+    ) -> Result<
+        crate::analyzer::multi_analyzer::AnalyzerDelegate,
+        brokk_bifrost_store_api::error::StoreError,
+    >;
 
     /// Whether a workspace path the listing omitted is one this language's own
     /// files could live at, so that a listing without it cannot prove the
@@ -1702,7 +1771,7 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         _analyzer: &'a dyn IAnalyzer,
         target_analyzer: &'a dyn IAnalyzer,
         file: &ProjectFile,
-    ) -> crate::analyzer::store::Result<
+    ) -> brokk_bifrost_store_api::error::Result<
         structural::reference_edges::SelectedReferenceFileProjection<'a>,
     > {
         structural::reference_edges::SelectedReferenceFileProjection::new(
@@ -1840,7 +1909,7 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         _workspace: &crate::analyzer::WorkspaceAnalyzer,
         sites: &[crate::analyzer::usages::CallSite],
         _cancellation: &crate::CancellationToken,
-    ) -> crate::analyzer::store::Result<Vec<bool>> {
+    ) -> brokk_bifrost_store_api::error::Result<Vec<bool>> {
         Ok(vec![true; sites.len()])
     }
 
@@ -1855,7 +1924,7 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
             std::sync::Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>,
         >,
     ) -> Option<
-        crate::analyzer::store::Result<
+        brokk_bifrost_store_api::error::Result<
             Vec<(
                 crate::analyzer::ProjectFile,
                 crate::analyzer::usages::call_relations::PrefetchedCallTargets,
@@ -1880,7 +1949,7 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
             std::sync::Arc<crate::analyzer::semantic_model::ActiveSemanticModelSnapshot>,
         >,
     ) -> Option<
-        crate::analyzer::store::Result<
+        brokk_bifrost_store_api::error::Result<
             crate::hash::HashMap<
                 crate::analyzer::ProjectFile,
                 crate::analyzer::usages::call_relations::PrefetchedCallFile,
@@ -1955,7 +2024,7 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         &self,
         _config: &mut crate::analyzer::AnalyzerConfig,
         _project_root: &std::path::Path,
-    ) -> Result<(), crate::analyzer::store::StoreError> {
+    ) -> Result<(), brokk_bifrost_store_api::error::StoreError> {
         Ok(())
     }
 
@@ -1964,8 +2033,10 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         &self,
         _workspace: &crate::analyzer::WorkspaceAnalyzer,
         _changed: Option<&std::collections::BTreeSet<crate::analyzer::ProjectFile>>,
-    ) -> Result<crate::analyzer::read_verification::UpdateEffects, crate::analyzer::store::StoreError>
-    {
+    ) -> Result<
+        crate::analyzer::read_verification::UpdateEffects,
+        brokk_bifrost_store_api::error::StoreError,
+    > {
         Ok(crate::analyzer::read_verification::UpdateEffects::Paths(
             Default::default(),
         ))
@@ -1980,7 +2051,7 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         _config: &crate::analyzer::AnalyzerConfig,
         _limits: &crate::analyzer::semantic_model::DependencyPackLimits,
         _cancellation: &crate::CancellationToken,
-    ) -> Result<(), crate::analyzer::store::StoreError> {
+    ) -> Result<(), brokk_bifrost_store_api::error::StoreError> {
         Ok(())
     }
 
@@ -2033,6 +2104,7 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         &self,
         _file: &ProjectFile,
         _evidence: &crate::analyzer::semantic_model::SemanticModelMatchedEvidence,
+        _record: &mut dyn FnMut(&brokk_bifrost_core::analyzer::project::IdentityWalkInput),
     ) -> bool {
         false
     }
@@ -2060,8 +2132,8 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         _activation: &mut crate::analyzer::semantic_model::SemanticModelActivationRequest,
         _context: &crate::analyzer::workspace::DependencyPackWorkspaceContext<'_>,
     ) -> Result<
-        Option<crate::analyzer::store::python_runtime::PythonRuntimeProviderPublication>,
-        crate::analyzer::store::StoreError,
+        Option<brokk_bifrost_store_api::python_runtime::PythonRuntimeProviderPublication>,
+        brokk_bifrost_store_api::error::StoreError,
     > {
         Ok(None)
     }
@@ -2762,12 +2834,18 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         &self,
         _analyzer: &dyn IAnalyzer,
         _family: crate::analyzer::semantic::read_ledger::WorkspaceFactFamily,
-        _snapshot: &crate::analyzer::store::WorkspaceSnapshotId,
+        _snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
         _base_profile: [u8; 32],
-    ) -> crate::analyzer::store::Result<()> {
-        Err(crate::analyzer::store::StoreError::new(
+    ) -> brokk_bifrost_store_api::error::Result<()> {
+        Err(brokk_bifrost_store_api::error::StoreError::new(
             "language has no selected build recorder",
         ))
+    }
+
+    /// Returning this capability admits both recording and quiet replay of
+    /// selected-source membership. Unsupported languages retain raw path reads.
+    fn selected_source_membership_support(&self) -> Option<&dyn SelectedSourceMembershipSupport> {
+        None
     }
 
     /// The head's answer to one `WorkspaceFact` question about a workspace
@@ -3167,7 +3245,7 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         &self,
         _analyzer: &dyn IAnalyzer,
         _candidates: &[CodeUnit],
-    ) -> crate::analyzer::store::Result<DeadCodeCoverage> {
+    ) -> brokk_bifrost_store_api::error::Result<DeadCodeCoverage> {
         Ok(DeadCodeCoverage::default())
     }
 
@@ -3199,7 +3277,7 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
     fn dead_code_outside_build_files(
         &self,
         _analyzer: &dyn IAnalyzer,
-    ) -> crate::analyzer::store::Result<HashSet<ProjectFile>> {
+    ) -> brokk_bifrost_store_api::error::Result<HashSet<ProjectFile>> {
         Ok(HashSet::default())
     }
 
@@ -3639,7 +3717,7 @@ pub trait LanguageEdgePass: Send + Sync {
     fn excluded_sources(
         &self,
         analyzer: &dyn IAnalyzer,
-    ) -> crate::analyzer::store::Result<Vec<(ProjectFile, String)>>;
+    ) -> brokk_bifrost_store_api::error::Result<Vec<(ProjectFile, String)>>;
 
     /// Whether an FQN-only edge can be a proven relation to a logical callable
     /// family even when no single physical overload is selected. Consumers
@@ -3724,7 +3802,7 @@ impl LanguageGraphBackend {
     pub fn excluded_sources(
         self,
         analyzer: &dyn IAnalyzer,
-    ) -> crate::analyzer::store::Result<Vec<(ProjectFile, String)>> {
+    ) -> brokk_bifrost_store_api::error::Result<Vec<(ProjectFile, String)>> {
         match self {
             Self::Legacy(pass) => pass.excluded_sources(analyzer),
             Self::Native(provider) => provider.excluded_sources(analyzer),
@@ -3761,7 +3839,7 @@ pub trait NativeWorkspaceGraphProvider: Send + Sync {
         analyzer: &dyn IAnalyzer,
         admitted_callers: &[ProjectFile],
         cancellation: &CancellationToken,
-    ) -> crate::analyzer::store::Result<
+    ) -> brokk_bifrost_store_api::error::Result<
         crate::analyzer::usages::workspace_graph::SelectedWorkspaceUsageGraphProjectionOutcome,
     > {
         self.project(analyzer, admitted_callers, cancellation)
@@ -3795,7 +3873,7 @@ pub trait NativeWorkspaceGraphProvider: Send + Sync {
     fn excluded_sources(
         &self,
         analyzer: &dyn IAnalyzer,
-    ) -> crate::analyzer::store::Result<Vec<(ProjectFile, String)>>;
+    ) -> brokk_bifrost_store_api::error::Result<Vec<(ProjectFile, String)>>;
 
     /// The `callers` whose references this provider could resolve to a
     /// declaration in one of `targets`, in `callers` order.
@@ -3809,7 +3887,7 @@ pub trait NativeWorkspaceGraphProvider: Send + Sync {
         callers: &[ProjectFile],
         _targets: &[ProjectFile],
         _cancellation: &CancellationToken,
-    ) -> crate::analyzer::store::Result<Vec<ProjectFile>> {
+    ) -> brokk_bifrost_store_api::error::Result<Vec<ProjectFile>> {
         Ok(callers.to_vec())
     }
 
@@ -3820,7 +3898,7 @@ pub trait NativeWorkspaceGraphProvider: Send + Sync {
         analyzer: &dyn IAnalyzer,
         admitted_callers: &[ProjectFile],
         cancellation: &CancellationToken,
-    ) -> crate::analyzer::store::Result<
+    ) -> brokk_bifrost_store_api::error::Result<
         crate::analyzer::usages::workspace_graph::SelectedWorkspaceUsageGraphProjectionOutcome,
     >;
 }
@@ -4563,6 +4641,22 @@ pub(crate) fn candidate_augmentation(ctx: &CandidateCtx<'_>) -> Option<Candidate
     (!augmentation.is_empty()).then_some(augmentation)
 }
 
+/// The language of the analyzer that analyzes `file`, for a file of an
+/// analyzed set: its extension's language, or for a file no extension claims
+/// the one language that adopts such files by include inference (#1837). A
+/// C++ include fragment such as `frag.inc` belongs to C++, whose structural
+/// provider scans it. CLAIMS SEAM: see [`claim_inferring_languages`].
+pub fn analyzed_file_language(file: &brokk_bifrost_core::analyzer::ProjectFile) -> Language {
+    let language = crate::analyzer::common::language_for_file(file);
+    if language != Language::None || !file.has_unclaimed_extension() {
+        return language;
+    }
+    claim_inferring_languages()
+        .first()
+        .copied()
+        .unwrap_or(Language::None)
+}
+
 /// The languages whose adapters adopt workspace files that no extension list
 /// claims, by resolving their own sources' imports (#1837).
 ///
@@ -4821,7 +4915,7 @@ pub fn workspace_topology(analyzer: &dyn IAnalyzer) -> WorkspaceTopology {
     }))
 }
 
-pub use crate::analyzer::resolution::registry_vocabulary::{
+pub use brokk_bifrost_store_api::registry_vocabulary::{
     ModeledExternalPackageIdentity, TypeComponentProjection, TypeComponentSelection,
 };
 
@@ -4854,7 +4948,7 @@ pub mod neutral_fixture {
             _progress: Option<crate::analyzer::BuildProgress>,
         ) -> Result<
             crate::analyzer::multi_analyzer::AnalyzerDelegate,
-            crate::analyzer::store::StoreError,
+            brokk_bifrost_store_api::error::StoreError,
         > {
             unimplemented!("neutral rules fixtures do not build analyzers")
         }

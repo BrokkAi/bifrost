@@ -13,7 +13,7 @@
 //! appears, fails; a count that falls fails too, so a removed site cannot
 //! leave stale allowance for a new one.
 use regex::Regex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use syn::visit::Visit;
 
@@ -223,6 +223,7 @@ fn string_literals(cursor: syn::buffer::Cursor<'_>, out: &mut Vec<String>) {
 
 #[derive(Default)]
 struct Literals {
+    dependency_ownership_inserts: Vec<String>,
     /// Per kind, and whether the site is compiled only with test-support.
     found: BTreeMap<(Kind, bool), usize>,
     sample: BTreeMap<(Kind, bool), String>,
@@ -244,6 +245,10 @@ struct Literals {
     functions: BTreeMap<String, FnFacts>,
     /// The directory of the file being visited, for `include_str!` paths.
     dir: PathBuf,
+    /// SQL identifier mentions and relation selectors, filtered after the
+    /// view dependency graph has been assembled across production files.
+    planner_readers: BTreeMap<(String, String), usize>,
+    planner_views: BTreeMap<String, BTreeSet<String>>,
 }
 
 #[derive(Default)]
@@ -276,6 +281,28 @@ fn is_connection_expr(expr: &syn::Expr, locals: &std::collections::BTreeSet<Stri
     }
 }
 
+const SQL_IDENTIFIER: &str = r#"(?:\w+|"(?:[^"]|"")*"|`(?:[^`]|``)*`|'(?:[^']|'')*'|\[[^\]]+\])"#;
+const SQL_COMMENT: &str = r"(?:--[^\r\n]*|/\*(?s:.*?)\*/)";
+
+fn sql_identifier_name(identifier: &str) -> String {
+    let unquoted = match identifier.as_bytes()[0] {
+        b'"' => identifier[1..identifier.len() - 1].replace("\"\"", "\""),
+        b'`' => identifier[1..identifier.len() - 1].replace("``", "`"),
+        b'\'' => identifier[1..identifier.len() - 1].replace("''", "'"),
+        b'[' => identifier[1..identifier.len() - 1].to_owned(),
+        _ => identifier.to_owned(),
+    };
+    unquoted.to_ascii_lowercase()
+}
+
+fn sql_identifier_tokens(sql: &str) -> impl Iterator<Item = &str> {
+    static TOKENS: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    TOKENS
+        .get_or_init(|| Regex::new(&format!("{SQL_COMMENT}|({SQL_IDENTIFIER}|;)")).unwrap())
+        .captures_iter(sql)
+        .filter_map(|token| token.get(1).map(|identifier| identifier.as_str()))
+}
+
 impl Literals {
     /// `Type::name` for a qualified path (`Self` resolved to the impl's type),
     /// the bare name otherwise.
@@ -299,8 +326,72 @@ impl Literals {
         self.functions.entry(name).or_default()
     }
 
-    fn note(&mut self, text: &str) {
+    fn note_typed_api(&mut self, name: &str) {
         let support = self.support_depth > 0;
+        *self.found.entry((Kind::Typed, support)).or_default() += 1;
+        if !support {
+            self.in_current_fn().statements += 1;
+        }
+        self.sample
+            .entry((Kind::Typed, support))
+            .or_insert_with(|| name.to_owned());
+    }
+
+    fn note_planner_reader(&mut self, relation: String) {
+        if self.support_depth == 0 {
+            let owner = self.current.last().map_or("<module>", String::as_str);
+            *self
+                .planner_readers
+                .entry((owner.to_owned(), relation))
+                .or_default() += 1;
+        }
+    }
+
+    fn note_planner_readers(&mut self, literal: &str) {
+        use std::sync::OnceLock;
+        if self.support_depth != 0 {
+            return;
+        }
+        // Any complete identifier is a possible relation read. This covers
+        // comma sources, nested sources and SQL fragments without relying on
+        // a partial FROM grammar. Columns, writes and prose can also match.
+        for name in sql_identifier_tokens(literal).filter(|name| *name != ";") {
+            self.note_planner_reader(sql_identifier_name(name));
+        }
+        static CREATE_VIEW: OnceLock<Regex> = OnceLock::new();
+        let create_view = CREATE_VIEW.get_or_init(|| {
+            let gap = format!(r"(?:\s|{SQL_COMMENT})");
+            Regex::new(&format!(
+                r"(?i)\bcreate{gap}+(?:temp(?:orary)?{gap}+)?view{gap}+(?:if{gap}+not{gap}+exists{gap}+)?(?:{SQL_IDENTIFIER}{gap}*\.{gap}*)?({SQL_IDENTIFIER})(?:{gap}*\([^;]*?\))?{gap}+as\b"
+            ))
+            .unwrap()
+        });
+        for view in create_view.captures_iter(literal) {
+            let body = &literal[view.get(0).unwrap().end()..];
+            self.planner_views
+                .entry(sql_identifier_name(&view[1]))
+                .or_default()
+                .extend(
+                    sql_identifier_tokens(body)
+                        .take_while(|token| *token != ";")
+                        .map(sql_identifier_name),
+                );
+        }
+    }
+
+    fn note(&mut self, text: &str) {
+        self.note_planner_readers(text);
+        let support = self.support_depth > 0;
+        static EVIDENCE_INSERT: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+        let insert = EVIDENCE_INSERT.get_or_init(|| {
+            Regex::new(
+                r#"(?is)^\s*(?:INSERT(?:\s+OR\s+\w+)?|REPLACE)\s+INTO\s+(?:main\s*\.\s*)?["`\[]?dependency_evidence_sets\b"#,
+            )
+            .unwrap()
+        });
+        if !support && insert.is_match(text) {
+            self.dependency_ownership_inserts.push(text.to_owned());
+        }
         for kind in statements(text) {
             if !support {
                 self.in_current_fn().statements += 1;
@@ -379,6 +470,12 @@ impl<'ast> Visit<'ast> for Literals {
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
         if let syn::Expr::Path(path) = &*call.func {
             let key = self.call_key(&path.path);
+            if matches!(
+                key.as_str(),
+                "Transaction::new" | "Transaction::new_unchecked"
+            ) {
+                self.note_typed_api(&key);
+            }
             if call
                 .args
                 .iter()
@@ -394,14 +491,7 @@ impl<'ast> Visit<'ast> for Literals {
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
         let method = call.method.to_string();
         if TYPED_APIS.contains(&method.as_str()) {
-            let support = self.support_depth > 0;
-            *self.found.entry((Kind::Typed, support)).or_default() += 1;
-            if !support {
-                self.in_current_fn().statements += 1;
-            }
-            self.sample
-                .entry((Kind::Typed, support))
-                .or_insert(method.clone());
+            self.note_typed_api(&method);
         }
         if call
             .args
@@ -485,6 +575,13 @@ impl<'ast> Visit<'ast> for Literals {
 
     fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
         let key = self.call_key(&path.path);
+        // The semantic IR codec obtains relation names from this enum and
+        // interpolates them into SQL. Count uses of the whole family as well
+        // as the individual variant. This is conservative: row accounting
+        // and candidate-table loops also use the family.
+        if matches!(key.as_str(), "Table::PartialFlows" | "Table::ALL") {
+            self.note_planner_reader("semantic_ir_partial_flows".to_owned());
+        }
         if !key.is_empty() {
             self.in_current_fn().calls.insert(key);
         }
@@ -552,6 +649,7 @@ type Counts = BTreeMap<(String, Kind), usize>;
 type Samples = BTreeMap<(String, Kind), String>;
 
 struct Census {
+    dependency_ownership_inserts: Vec<(String, String)>,
     counts: Counts,
     samples: Samples,
     /// (file, callee) for every call that receives an inventory connection.
@@ -559,6 +657,7 @@ struct Census {
     /// Per file, the names of functions that run a schema or transaction
     /// statement, directly or through a call to such a function of the same file.
     mutating_fns: BTreeMap<String, std::collections::BTreeSet<String>>,
+    planner_readers: BTreeMap<(String, String, String), usize>,
 }
 
 /// The files and directories a cfg(test) `mod name;` declaration removes.
@@ -641,11 +740,14 @@ fn census() -> Census {
         visited.push((file, literals));
     }
     let mut census = Census {
+        dependency_ownership_inserts: Vec::new(),
         counts: BTreeMap::new(),
         samples: BTreeMap::new(),
         handoffs: Vec::new(),
         mutating_fns: BTreeMap::new(),
+        planner_readers: BTreeMap::new(),
     };
+    let mut planner_views = BTreeMap::<String, BTreeSet<String>>::new();
     for (file, literals) in visited {
         if gated.iter().any(|gate| file.starts_with(gate)) {
             continue;
@@ -656,6 +758,15 @@ fn census() -> Census {
             .to_string_lossy()
             .replace('\\', "/");
         let file_support = supported.iter().any(|gate| file.starts_with(gate));
+        if !file_support {
+            census.dependency_ownership_inserts.extend(
+                literals
+                    .dependency_ownership_inserts
+                    .iter()
+                    .cloned()
+                    .map(|sql| (relative.clone(), sql)),
+            );
+        }
         // Test-support sites are counted under `<file> [test-support]`.
         let key = |support: bool| {
             if support || file_support {
@@ -673,10 +784,39 @@ fn census() -> Census {
         for callee in literals.handoffs {
             census.handoffs.push((relative.clone(), callee));
         }
+        if !file_support {
+            for (view, reads) in literals.planner_views {
+                planner_views.entry(view).or_default().extend(reads);
+            }
+            for ((owner, table), count) in literals.planner_readers {
+                census
+                    .planner_readers
+                    .insert((relative.clone(), owner, table), count);
+            }
+        }
         census
             .mutating_fns
             .insert(relative, mutating(&literals.functions));
     }
+    let mut retained: BTreeSet<_> =
+        brokk_bifrost_core::cache_gc::tables_retaining_targeted_statistics()
+            .iter()
+            .map(|table| (*table).to_owned())
+            .collect();
+    loop {
+        let before = retained.len();
+        for (view, reads) in &planner_views {
+            if !reads.is_disjoint(&retained) {
+                retained.insert(view.clone());
+            }
+        }
+        if retained.len() == before {
+            break;
+        }
+    }
+    census
+        .planner_readers
+        .retain(|(_, _, relation), _| retained.contains(relation));
     census
 }
 
@@ -716,6 +856,50 @@ fn schema_and_transaction_statements_match_the_reviewed_allowlist() {
         "classify each change against the inventory's SchemaMutation fence, \
          then update schema_mutation_allowlist.rs:\n{}",
         differences.join("\n")
+    );
+}
+
+/// A newly admitted SQL reader or table selector needs a populated-store
+/// plan check before it can rely on this exception.
+#[test]
+fn retained_planner_statistics_readers_match_the_reviewed_inventory() {
+    use std::fmt::Write;
+    let mut actual = String::new();
+    for ((file, owner, table), count) in census().planner_readers {
+        writeln!(actual, "{file}\t{owner}\t{table}\t{count}").unwrap();
+    }
+    let expected = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/analyzer/store/retained_planner_statistics_readers.tsv",
+    ))
+    .unwrap();
+    assert!(
+        actual == expected,
+        "check changed readers against populated plans, then update the inventory:\n{actual}"
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "45c47e945d81: quoted schema qualifiers hid reads and view dependencies from the census"
+)]
+fn planner_statistics_inventory_tracks_quoted_schema_names() {
+    let mut literals = Literals::default();
+    literals.note_planner_readers(
+        r#"CREATE /* header */ VIEW "main"."gap reader" AS
+           SELECT ';' FROM selected,
+           -- The alias isn't namespaced.
+           [main].`rust_crate_gaps`;
+           SELECT * FROM "main"."gap reader" JOIN ("main"."RUST_CRATE_GAPS");"#,
+    );
+    assert!(literals.planner_views["gap reader"].contains("rust_crate_gaps"));
+    assert_eq!(
+        literals.planner_readers[&("<module>".to_owned(), "gap reader".to_owned())],
+        2
+    );
+    assert_eq!(
+        literals.planner_readers[&("<module>".to_owned(), "rust_crate_gaps".to_owned())],
+        2
     );
 }
 
@@ -803,6 +987,27 @@ fn the_census_classifies_what_it_must_not_miss() {
 }
 
 #[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#14669: the audit missed associated SQLite transaction constructors"
+)]
+fn associated_transaction_constructors_are_mutating_handoff_targets() {
+    let source = syn::parse_file(
+        "fn begin(conn: &Connection) {
+             rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate);
+         }
+         fn pass(inventory: &Inventory) {
+             begin(inventory.connection());
+         }",
+    )
+    .unwrap();
+    let mut visitor = Literals::default();
+    visitor.visit_file(&source);
+    assert_eq!(visitor.found.get(&(Kind::Typed, false)), Some(&1));
+    assert!(mutating(&visitor.functions).contains("begin"));
+    assert!(visitor.handoffs.iter().any(|callee| callee == "begin"));
+}
+
+#[test]
 fn cfg_gates_follow_the_predicate_not_its_spelling() {
     let gate_of = |source: &str| {
         let item: syn::ItemFn = syn::parse_str(&format!("{source} fn f() {{}}")).unwrap();
@@ -833,4 +1038,32 @@ fn macro_string_literals_are_unescaped_by_the_parser() {
     let mut found = Vec::new();
     string_literals(buffer.begin(), &mut found);
     assert_eq!(found, vec!["SAVEPOINT \"x\"\n".to_string()]);
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#13570: hashing a Rust overlay namespace erased its implicit GC ownership"
+)]
+fn dependency_evidence_writers_declare_ownership_without_digest_classification() {
+    let sites = census().dependency_ownership_inserts;
+    assert!(
+        !sites.is_empty(),
+        "publisher census must see the production inserts"
+    );
+    let columns = Regex::new(r"(?is)^[^(]+\(([^)]+)\)").unwrap();
+    let ownership = Regex::new(r"(?i)\bownership_kind\b").unwrap();
+    let default = Regex::new(r"(?i)\bDEFAULT\b").unwrap();
+    for (file, sql) in sites {
+        let captures = columns
+            .captures(&sql)
+            .unwrap_or_else(|| panic!("{file}: insert needs explicit columns: {sql}"));
+        assert!(
+            ownership.is_match(&captures[1]),
+            "{file}: every namespace's publisher must declare ownership: {sql}"
+        );
+        assert!(
+            !default.is_match(&sql),
+            "{file}: never rely on conservative default: {sql}"
+        );
+    }
 }

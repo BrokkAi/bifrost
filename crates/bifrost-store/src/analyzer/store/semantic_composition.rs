@@ -180,8 +180,7 @@ pub struct ComposedGroup {
 /// Composition reads no analyzer configuration or other workspace rows after
 /// these inputs have been captured. This identity is shared by group and
 /// discovery entries; eviction can only cause the same questions to be reread.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SemanticOverlayBuildIdentity(pub [u8; 32]);
+pub use brokk_bifrost_store_api::semantic_composition::SemanticOverlayBuildIdentity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RequestSourceAnchorsKey {
@@ -195,23 +194,7 @@ impl RetainedBytes for RequestSourceAnchorsKey {
     }
 }
 
-/// The search-candidate stream of one build, and of the JVM reader binding it
-/// read through when a real request owner contributed rows.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SearchCandidateKey {
-    pub realm: Option<String>,
-    pub build: SemanticOverlayBuildIdentity,
-    pub jvm_binding: Option<super::model_catalog::ReaderBinding>,
-}
-
-impl RetainedBytes for SearchCandidateKey {
-    fn retained_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + self.realm.as_ref().map_or(0, |value| {
-                brokk_bifrost_core::allocation_size::allocation_size(value.capacity())
-            })
-    }
-}
+pub use brokk_bifrost_store_api::semantic_composition::SearchCandidateKey;
 
 /// Analyzer-owned dependency evidence for a composed search fill. The store
 /// retains the opaque receipt; analysis downcasts and replays it before use.
@@ -798,11 +781,6 @@ pub struct SearchCandidateStream {
     /// ranked/guarded qualification read, without composing its group.
     pub owner_qualifications: HashMap<(String, String), Option<String>>,
     pub orphans: Vec<((String, String), Vec<String>)>,
-}
-impl RetainedBytes for SemanticOverlayBuildIdentity {
-    fn retained_bytes(&self) -> usize {
-        std::mem::size_of_val(self)
-    }
 }
 impl RetainedBytes for SearchCandidateStream {
     fn retained_bytes(&self) -> usize {

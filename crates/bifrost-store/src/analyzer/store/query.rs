@@ -212,12 +212,22 @@ impl<'a, A: StoreLanguageAdapter> QueryResolver<'a, A> {
         &self,
         langs: &[String],
         rows: &[SearchCandidateNameRow],
+        mut package_names_for_file: impl FnMut(
+            &ProjectFile,
+            &SearchCandidateNameRow,
+        ) -> Result<Vec<String>>,
         mut keep: impl FnMut(&str, &str) -> bool,
         cancellation: Option<&CancellationToken>,
     ) -> Result<LimitedQueryRows<SearchCandidateKey>> {
         let mut paths: HashMap<(Oid, ParseVariant, usize), Vec<ProjectFile>> = HashMap::default();
-        let mut packages: HashMap<(Oid, ParseVariant, usize, &str), Vec<String>> =
-            HashMap::default();
+        type PackageNameKey<'a> = (
+            Oid,
+            ParseVariant,
+            usize,
+            &'a str,
+            Option<brokk_bifrost_core::analyzer::PackageAnchor>,
+        );
+        let mut packages: HashMap<PackageNameKey<'_>, Vec<String>> = HashMap::default();
         let mut out = Vec::new();
         let mut inspected = 0usize;
         for row in rows {
@@ -251,22 +261,23 @@ impl<'a, A: StoreLanguageAdapter> QueryResolver<'a, A> {
                 row.variant,
                 row.lang_index,
                 row.content_qualifier.as_str(),
+                row.rust_anchor,
             )) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
-                    files
-                        .iter()
-                        .map(|file| {
-                            self.adapter
-                                .hydrate_content_qualifier(&row.content_qualifier, file)
-                        })
-                        .collect::<Result<Vec<_>>>()?,
-                ),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let mut names = Vec::new();
+                    for file in files.iter() {
+                        names.extend(package_names_for_file(file, row)?);
+                    }
+                    entry.insert(names)
+                }
             };
-            if package_names
-                .iter()
-                .any(|package_name| keep(package_name, &row.short_name))
-            {
+            if package_names.iter().any(|package_name| {
+                keep(
+                    package_name,
+                    row.rust_tail.as_deref().unwrap_or(&row.short_name),
+                )
+            }) {
                 out.push(SearchCandidateKey {
                     lang_index: row.lang_index,
                     blob_oid: row.blob_oid,

@@ -36,6 +36,61 @@ struct LevelCandidate {
 }
 
 impl PolicyReportBuilder {
+    /// Fit the same omission envelope used by finding admission before
+    /// committing a resident report's reviews and subject projection.
+    pub(crate) fn fit_resident_finding_metadata(
+        &mut self,
+        candidates: &std::collections::HashMap<PolicyId, PolicyRun>,
+    ) -> Result<(), PolicyReportBuilderError> {
+        self.ensure_evaluation_ready()?;
+        let mut metadata = vec![0; self.runs.len()];
+        for (index, metadata_bytes) in metadata.iter_mut().enumerate() {
+            loop {
+                let run = &self.runs[index];
+                *metadata_bytes =
+                    admission_metadata_bytes(run, candidates[run.policy_id()].findings().iter());
+                let bytes = self
+                    .policy_retained_bytes(&self.runs, index)
+                    .saturating_add(*metadata_bytes);
+                if bytes <= self.budget.per_policy().max_retained_report_bytes() {
+                    break;
+                }
+                if !self.omit_resident_subject(index) {
+                    return Err(PolicyReportBuilderError::PolicySkeletonExceeded {
+                        retained_bytes: bytes,
+                        max_bytes: self.budget.per_policy().max_retained_report_bytes(),
+                    });
+                }
+            }
+        }
+
+        let mut trim_index = self.runs.len();
+        loop {
+            let reserved = metadata
+                .iter()
+                .copied()
+                .fold(self.outstanding_skeleton_allowance, usize::saturating_add);
+            match self.ensure_batch_fit(&self.rules, &self.runs, &self.diagnostics, reserved, true)
+            {
+                Ok(()) => return Ok(()),
+                Err(error @ PolicyReportBuilderError::BatchRetentionExceeded { .. }) => {
+                    while trim_index > 0 && !self.omit_resident_subject(trim_index - 1) {
+                        trim_index -= 1;
+                    }
+                    if trim_index == 0 {
+                        return Err(error);
+                    }
+                    let run = &self.runs[trim_index - 1];
+                    metadata[trim_index - 1] = admission_metadata_bytes(
+                        run,
+                        candidates[run.policy_id()].findings().iter(),
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// All policy shells must be registered before submitting the candidate set.
     /// Returns every omitted record so the coordinator can maintain its audits.
     pub fn retain_policy_findings(
@@ -114,19 +169,14 @@ impl PolicyReportBuilder {
         }
         // These are the same identities and metadata shapes the builder retains.
         // Unused envelope storage remains slack; it is never redistributed.
-        let mut metadata = Vec::with_capacity(candidates.len());
-        for (run, policy) in self.runs.iter().zip(&candidates) {
-            if policy.is_empty() {
-                metadata.push(0);
-                continue;
-            }
-            let mut envelope = run.clone();
-            envelope.reserve_admission_metadata(
-                &policy.iter().map(|c| &c.full).collect::<Vec<_>>(),
-                &OMISSION_DIMENSIONS,
-            );
-            metadata.push(envelope.retained_size().saturating_sub(run.retained_size()));
-        }
+        let metadata = self
+            .runs
+            .iter()
+            .zip(&candidates)
+            .map(|(run, policy)| {
+                admission_metadata_bytes(run, policy.iter().map(|candidate| &candidate.full))
+            })
+            .collect::<Vec<_>>();
         let base = report_storage_size(
             &self.evaluation,
             &self.rules,
@@ -365,6 +415,19 @@ impl PolicyReportBuilder {
             None
         }
     }
+}
+
+fn admission_metadata_bytes<'a>(
+    run: &PolicyRun,
+    findings: impl Iterator<Item = &'a PolicyFinding>,
+) -> usize {
+    let findings = findings.collect::<Vec<_>>();
+    if findings.is_empty() {
+        return 0;
+    }
+    let mut envelope = run.clone();
+    envelope.reserve_admission_metadata(&findings, &OMISSION_DIMENSIONS);
+    envelope.retained_size().saturating_sub(run.retained_size())
 }
 
 /// Allocate integer-byte max-min shares, then redistribute indivisible slack

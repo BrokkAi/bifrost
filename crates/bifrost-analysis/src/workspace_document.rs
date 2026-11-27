@@ -10,9 +10,67 @@ use cap_fs_ext::OpenOptionsExt;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt, OpenOptionsMaybeDirExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, DirEntry, File, OpenOptions};
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceFileFingerprint {
+    Bytes {
+        sha256: [u8; 32],
+        identity: brokk_bifrost_core::content_digest::FileIdentity,
+    },
+    Absent,
+    NotRegular,
+    Symlink,
+}
+
+fn fingerprint_opened_file(
+    file: File,
+    relative_path: &Path,
+    max_bytes: u64,
+) -> Result<WorkspaceFileFingerprint, WorkspaceDocumentError> {
+    let std_file = file.into_std();
+    let metadata = std_file
+        .metadata()
+        .map_err(|source| WorkspaceDocumentError::ReadFile {
+            path: relative_path.to_path_buf(),
+            source,
+        })?;
+    if !metadata.is_file() {
+        return Ok(WorkspaceFileFingerprint::NotRegular);
+    }
+    let identity =
+        brokk_bifrost_core::content_digest::open_file_identity(&std_file).map_err(|source| {
+            WorkspaceDocumentError::ReadFile {
+                path: relative_path.to_path_buf(),
+                source,
+            }
+        })?;
+    let mut hasher = Sha256::new();
+    let mut remaining = max_bytes.saturating_add(1);
+    let mut buffer = [0; 64 * 1024];
+    let mut reader = &std_file;
+    while remaining > 0 {
+        let to_read = buffer.len().min(remaining as usize);
+        let count = reader.read(&mut buffer[..to_read]).map_err(|source| {
+            WorkspaceDocumentError::ReadFile {
+                path: relative_path.to_path_buf(),
+                source,
+            }
+        })?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+        remaining -= count as u64;
+    }
+    Ok(WorkspaceFileFingerprint::Bytes {
+        sha256: hasher.finalize().into(),
+        identity,
+    })
+}
 
 /// One opened workspace directory capability.
 pub struct WorkspaceRoot {
@@ -21,6 +79,35 @@ pub struct WorkspaceRoot {
 }
 
 impl WorkspaceRoot {
+    pub fn fingerprint_workspace_file(
+        &self,
+        relative_path: &Path,
+        max_bytes: u64,
+    ) -> Result<WorkspaceFileFingerprint, WorkspaceDocumentError> {
+        let relative_path = validate_workspace_relative_path(relative_path)?;
+        if brokk_bifrost_core::cache_db::is_open_store_file(&self.display_path.join(&relative_path))
+        {
+            return Err(WorkspaceDocumentError::OpenFile {
+                path: relative_path,
+                source: io::Error::new(io::ErrorKind::PermissionDenied, "open store file"),
+            });
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).maybe_dir(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK);
+        let file = match self.directory.open_with(&relative_path, &options) {
+            Ok(file) => file,
+            Err(source) => {
+                let error = classify_capability_open_error(relative_path.clone(), source);
+                if error.is_not_found() {
+                    return Ok(WorkspaceFileFingerprint::Absent);
+                }
+                return Err(error);
+            }
+        };
+        fingerprint_opened_file(file, &relative_path, max_bytes)
+    }
     /// Open `path` as the sole ambient filesystem authority used by this root.
     pub fn open(path: &Path) -> Result<Self, WorkspaceDocumentError> {
         let directory = Dir::open_ambient_dir(path, ambient_authority()).map_err(|source| {
@@ -322,6 +409,39 @@ pub struct WorkspaceDirectoryEntry {
 }
 
 impl WorkspaceDirectoryEntry {
+    pub fn fingerprint_file_nofollow(
+        self,
+        max_bytes: u64,
+    ) -> Result<WorkspaceFileFingerprint, WorkspaceDocumentError> {
+        match self.kind {
+            WorkspaceDirectoryEntryKind::Symlink => return Ok(WorkspaceFileFingerprint::Symlink),
+            WorkspaceDirectoryEntryKind::Directory | WorkspaceDirectoryEntryKind::Other => {
+                return Ok(WorkspaceFileFingerprint::NotRegular);
+            }
+            WorkspaceDirectoryEntryKind::File => (),
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NONBLOCK);
+        let file = match self.entry.open_with(&options) {
+            Ok(file) => file,
+            Err(source) if source.kind() == io::ErrorKind::NotFound => {
+                return Ok(WorkspaceFileFingerprint::Absent);
+            }
+            #[cfg(unix)]
+            Err(source) if source.raw_os_error() == Some(libc::ELOOP) => {
+                return Ok(WorkspaceFileFingerprint::Symlink);
+            }
+            Err(source) => {
+                return Err(WorkspaceDocumentError::OpenFile {
+                    path: self.relative_path,
+                    source,
+                });
+            }
+        };
+        fingerprint_opened_file(file, &self.relative_path, max_bytes)
+    }
     pub fn relative_path(&self) -> &Path {
         &self.relative_path
     }
@@ -1298,5 +1418,67 @@ mod tests {
             directory_result,
             Err(WorkspaceDocumentError::OpenDirectory { .. })
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_workspace_paths_refuse_symlink_escapes() {
+        let workspace = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        fs::create_dir_all(workspace.path().join(".bifrost")).unwrap();
+        fs::write(outside.path().join("packs.json"), "{}").unwrap();
+        symlink(
+            outside.path().join("packs.json"),
+            workspace.path().join(".bifrost/packs.json"),
+        )
+        .unwrap();
+        let root = WorkspaceRoot::open(workspace.path()).unwrap();
+        assert!(matches!(
+            root.fingerprint_workspace_file(Path::new(".bifrost/packs.json"), 1024),
+            Err(WorkspaceDocumentError::PathEscapesWorkspace { .. })
+        ));
+        fs::remove_file(workspace.path().join(".bifrost/packs.json")).unwrap();
+        fs::remove_dir(workspace.path().join(".bifrost")).unwrap();
+        symlink(outside.path(), workspace.path().join(".bifrost")).unwrap();
+        assert!(matches!(
+            root.fingerprint_workspace_file(Path::new(".bifrost/packs.json"), 1024),
+            Err(WorkspaceDocumentError::PathEscapesWorkspace { .. }
+                | WorkspaceDocumentError::SymlinkNotAllowed { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fingerprint_fifo_and_directory_entry_symlink_are_not_followed() {
+        let workspace = TempDir::new().unwrap();
+        fs::create_dir_all(workspace.path().join(".bifrost/semantic-models")).unwrap();
+        let fifo = workspace.path().join("fifo");
+        create_fifo(&fifo);
+        fs::write(workspace.path().join("outside"), b"payload").unwrap();
+        symlink(
+            workspace.path().join("outside"),
+            workspace.path().join(".bifrost/semantic-models/link"),
+        )
+        .unwrap();
+        let root = WorkspaceRoot::open(workspace.path()).unwrap();
+        assert_eq!(
+            root.fingerprint_workspace_file(Path::new("fifo"), 1024)
+                .unwrap(),
+            WorkspaceFileFingerprint::NotRegular
+        );
+        let directory = root
+            .open_directory(Path::new(".bifrost/semantic-models"))
+            .unwrap();
+        let entry = directory
+            .entries_up_to(10)
+            .unwrap()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.relative_path() == Path::new(".bifrost/semantic-models/link"))
+            .unwrap();
+        assert_eq!(
+            entry.fingerprint_file_nofollow(1024).unwrap(),
+            WorkspaceFileFingerprint::Symlink
+        );
     }
 }

@@ -46,9 +46,7 @@
 //! [`ReadSetDigest`]. That equality is the property the whole plan rests on: it
 //! is what lets a unit published from the exported base match a unit the head
 //! would have computed.
-pub use brokk_bifrost_store::analyzer::read_ledger::{
-    ReadSetDigest, SelectionRead, read_set_digest,
-};
+pub use brokk_bifrost_store_api::read_ledger::{ReadSetDigest, SelectionRead, read_set_digest};
 
 use crate::hash::{HashMap, HashSet};
 use brokk_bifrost_core::analyzer::reuse_verdict::{ExecutionCause, ReuseVerdict};
@@ -160,7 +158,13 @@ pub use crate::analyzer::semantic::read_ledger::CallSiteLocator;
 pub fn declaration_set_digest<'a>(units: impl IntoIterator<Item = &'a CodeUnit>) -> StableDigest {
     let mut identities = units
         .into_iter()
-        .map(|unit| (rel_path_string(unit.source()), unit.fq_name()))
+        .map(|unit| {
+            (
+                rel_path_string(unit.source()),
+                unit.fq_name(),
+                (unit.physical_unit() != unit).then(|| unit.declaration_id()),
+            )
+        })
         .collect::<Vec<_>>();
     identities.sort();
     identities.dedup();
@@ -170,8 +174,11 @@ pub fn declaration_set_digest<'a>(units: impl IntoIterator<Item = &'a CodeUnit>)
             .expect("usize fits u64 on supported targets")
             .to_be_bytes(),
     );
-    for (path, fq_name) in identities {
+    for (path, fq_name, placed) in identities {
         hasher.field(&path, fq_name.as_bytes());
+        if let Some(placed) = placed {
+            hasher.field("placed_rust_declaration", placed.as_str().as_bytes());
+        }
     }
     StableDigest::from_array(hasher.finish())
 }
@@ -638,8 +645,8 @@ impl ReadLedger {
     /// Census existing read backing without publishing snapshots or cloning keys.
     /// The caller accounts for this ledger's inline value and Arc header.
     #[doc(hidden)]
-    pub fn retained_heap(&self, heap: &mut crate::analyzer::store::cache_budget::RetainedHeap) {
-        use crate::analyzer::store::cache_budget::retained_read_key;
+    pub fn retained_heap(&self, heap: &mut brokk_bifrost_store_api::cache_budget::RetainedHeap) {
+        use brokk_bifrost_store_api::cache_budget::retained_read_key;
 
         enum Owner<'a> {
             Local(&'a Arc<LocalReadKeys>),
@@ -1282,7 +1289,7 @@ mod tests {
         "#9925: selected-entry receipts retained uncounted shared read DAG allocations"
     )]
     fn retained_receipts_count_owners_without_publishing_or_flattening() {
-        use crate::analyzer::store::cache_budget::RetainedHeap;
+        use brokk_bifrost_store_api::cache_budget::RetainedHeap;
 
         fn bytes(ledgers: &[&Arc<ReadLedger>]) -> usize {
             let mut heap = RetainedHeap::default();

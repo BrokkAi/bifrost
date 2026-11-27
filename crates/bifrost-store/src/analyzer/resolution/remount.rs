@@ -356,7 +356,7 @@ pub(super) fn remount_path(
             segment_position: record.segment_position,
         });
     }
-    let remounted = PartialPath::new_with_poll(
+    let mut remounted = PartialPath::new_with_poll(
         start,
         end,
         precedence.into_boxed_slice(),
@@ -380,6 +380,7 @@ pub(super) fn remount_path(
                 .into_boxed_slice(),
         ))
     }));
+    remounted.rust_route_topology = path.rust_route_topology;
     Some(if path.owner_continued() {
         remounted.with_owner_continued()
     } else {
@@ -479,6 +480,7 @@ pub(super) fn remount_completion(
             | ResolutionIncompleteReason::TimeBudgetExceeded(_)
             | ResolutionIncompleteReason::UnmountedFile { .. }
             | ResolutionIncompleteReason::OverlayFrontierUnknown(_)
+            | ResolutionIncompleteReason::InactiveCfgTarget(_)
             | ResolutionIncompleteReason::Unclassified(_)) => {
                 translation.operation_local_reason(reason)
             }
@@ -493,6 +495,9 @@ pub(super) fn remount_completion(
                     semantic: translation.semantic(*semantic),
                     status: *status,
                 }
+            }
+            ResolutionIncompleteReason::StoredGap { .. } => {
+                unreachable!("a stored-gap origin is attached after remounting")
             }
             ResolutionIncompleteReason::UnsupportedSemantic(semantic) => {
                 ResolutionIncompleteReason::UnsupportedSemantic(translation.semantic(*semantic))

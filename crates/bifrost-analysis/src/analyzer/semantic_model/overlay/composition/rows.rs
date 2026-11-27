@@ -2,10 +2,12 @@
 
 use super::*;
 use crate::analyzer::store::active_models::resolve_records;
-use crate::analyzer::store::model_catalog::CatalogRowReader;
 use brokk_bifrost_semantic::analyzer::semantic_model::catalog::statements as questions;
 use brokk_bifrost_semantic::analyzer::semantic_model::runtime::FamilyOpen;
-use rusqlite::{ToSql, named_params};
+use brokk_bifrost_store::analyzer::store::model_catalog::CatalogRowReaderStoreExt;
+use brokk_bifrost_store_api::catalog_params as named_params;
+use brokk_bifrost_store_api::model_catalog::CatalogRowReader;
+use brokk_bifrost_store_api::model_catalog::{CatalogParam, CatalogRowError, CatalogValueType};
 use std::cell::{Cell, OnceCell};
 
 /// Admit only relations owned by an active row-backed pack.
@@ -241,7 +243,7 @@ impl<'a> RowCompositionReads<'a> {
                     .next()
                     .expect("one relevance row")
                     .get::<_, bool>("relevant")
-                    .map_err(|error| CatalogError::sqlite("read search fill relevance", error))?;
+                    .map_err(|error| reader.row_error("read search fill relevance", error))?;
                 cache.insert(shard.descriptor.semantic_sha256.clone(), bit);
                 bit
             };
@@ -641,11 +643,11 @@ impl<'a> RowCompositionReads<'a> {
     pub(in crate::analyzer::semantic_model::overlay) fn raw_rows_for_overlay<T>(
         &self,
         statement: &str,
-        params: &[(&str, &dyn ToSql)],
+        params: &[(&str, CatalogParam<'_>)],
         _shards: &[Arc<crate::analyzer::store::active_models::ActiveSemanticModelShard>],
         decode: impl Fn(
-            &crate::analyzer::store::model_catalog::OwnedCatalogRow<'_>,
-        ) -> rusqlite::Result<T>,
+            &brokk_bifrost_store_api::model_catalog::OwnedCatalogRow<'_>,
+        ) -> Result<T, CatalogRowError>,
     ) -> ReadResult<Vec<crate::analyzer::store::model_catalog::CatalogRawRecord<T>>> {
         self.raw_rows(statement, params, decode)
     }
@@ -660,10 +662,10 @@ impl<'a> RowCompositionReads<'a> {
     pub(in crate::analyzer::semantic_model::overlay) fn scalar_question<T>(
         &self,
         statement: &str,
-        params: &[(&str, &dyn ToSql)],
+        params: &[(&str, CatalogParam<'_>)],
         mut decode: impl FnMut(
-            &crate::analyzer::store::model_catalog::OwnedCatalogRow<'_>,
-        ) -> rusqlite::Result<T>,
+            &brokk_bifrost_store_api::model_catalog::OwnedCatalogRow<'_>,
+        ) -> Result<T, CatalogRowError>,
     ) -> ReadResult<Vec<T>> {
         let mut rows = if self.has_activation_shards() {
             (self.activation.as_ref() as &dyn CatalogRowReader).scalar_question(
@@ -688,11 +690,11 @@ impl<'a> RowCompositionReads<'a> {
     pub(in crate::analyzer::semantic_model::overlay) fn visit_owned_rows(
         &self,
         statement: &str,
-        params: &[(&str, &dyn ToSql)],
+        params: &[(&str, CatalogParam<'_>)],
         cancellation: Option<&crate::CancellationToken>,
         mut visit: impl FnMut(
-            &crate::analyzer::store::model_catalog::OwnedCatalogRow<'_>,
-        ) -> rusqlite::Result<bool>,
+            &brokk_bifrost_store_api::model_catalog::OwnedCatalogRow<'_>,
+        ) -> Result<bool, CatalogRowError>,
     ) -> ReadResult<()> {
         check_composition_cancellation(cancellation)?;
         let scoped_statement = self
@@ -701,7 +703,7 @@ impl<'a> RowCompositionReads<'a> {
             .map(|_| scoped_catalog_statement(statement));
         let mut scoped_params = params.to_vec();
         if let Some(scope) = &self.scope {
-            scoped_params.push((":composition_shards", &scope.shard_keys));
+            scoped_params.push((":composition_shards", CatalogParam::Text(&scope.shard_keys)));
         }
         let statement = scoped_statement.as_deref().unwrap_or(statement);
         let params = scoped_params.as_slice();
@@ -729,10 +731,10 @@ impl<'a> RowCompositionReads<'a> {
     fn raw_rows<T>(
         &self,
         statement: &str,
-        params: &[(&str, &dyn ToSql)],
+        params: &[(&str, CatalogParam<'_>)],
         decode: impl Fn(
-            &crate::analyzer::store::model_catalog::OwnedCatalogRow<'_>,
-        ) -> rusqlite::Result<T>,
+            &brokk_bifrost_store_api::model_catalog::OwnedCatalogRow<'_>,
+        ) -> Result<T, CatalogRowError>,
     ) -> ReadResult<Vec<crate::analyzer::store::model_catalog::CatalogRawRecord<T>>> {
         check_composition_cancellation(self.cancellation.as_ref())?;
         let scoped_statement = self
@@ -741,7 +743,7 @@ impl<'a> RowCompositionReads<'a> {
             .map(|_| scoped_catalog_statement(statement));
         let mut scoped_params = params.to_vec();
         if let Some(scope) = &self.scope {
-            scoped_params.push((":composition_shards", &scope.shard_keys));
+            scoped_params.push((":composition_shards", CatalogParam::Text(&scope.shard_keys)));
         }
         let statement = scoped_statement.as_deref().unwrap_or(statement);
         let params = scoped_params.as_slice();
@@ -793,14 +795,15 @@ impl<'a> RowCompositionReads<'a> {
     fn records<T: serde::de::DeserializeOwned>(
         &self,
         statement: &str,
-        params: &[(&str, &dyn ToSql)],
+        params: &[(&str, CatalogParam<'_>)],
     ) -> ReadResult<Vec<ActivatedSemanticModelRecord<T>>> {
         self.ordered_records(statement, params, |row| {
             let json: String = row.get("record_json")?;
             serde_json::from_str(&json).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
+                CatalogRowError::conversion(
                     row.column_index("record_json").expect("record JSON column"),
-                    rusqlite::types::Type::Text,
+                    "record_json",
+                    CatalogValueType::Text,
                     Box::new(error),
                 )
             })
@@ -810,10 +813,10 @@ impl<'a> RowCompositionReads<'a> {
     fn ordered_records<T>(
         &self,
         statement: &str,
-        params: &[(&str, &dyn ToSql)],
+        params: &[(&str, CatalogParam<'_>)],
         decode: impl Fn(
-            &crate::analyzer::store::model_catalog::OwnedCatalogRow<'_>,
-        ) -> rusqlite::Result<T>,
+            &brokk_bifrost_store_api::model_catalog::OwnedCatalogRow<'_>,
+        ) -> Result<T, CatalogRowError>,
     ) -> ReadResult<Vec<ActivatedSemanticModelRecord<T>>> {
         let mut rows = self
             .raw_rows(statement, params, |row| {
@@ -866,7 +869,7 @@ impl<'a> RowCompositionReads<'a> {
     pub(in crate::analyzer::semantic_model::overlay) fn types(
         &self,
         statement: &str,
-        params: &[(&str, &dyn ToSql)],
+        params: &[(&str, CatalogParam<'_>)],
     ) -> ReadResult<Vec<ActivatedSemanticModelRecord<TypeFact>>> {
         Ok(self
             .records::<TypeFact>(statement, params)?
@@ -878,7 +881,7 @@ impl<'a> RowCompositionReads<'a> {
     fn members(
         &self,
         statement: &str,
-        params: &[(&str, &dyn ToSql)],
+        params: &[(&str, CatalogParam<'_>)],
     ) -> ReadResult<Vec<ActivatedSemanticModelRecord<MemberFact>>> {
         Ok(self
             .records::<MemberFact>(statement, params)?
@@ -1431,10 +1434,11 @@ impl GroupInput for RowCompositionReads<'_> {
                     let kind: String = row.get("relation_kind")?;
                     let relation_kind = serde_json::from_value(serde_json::Value::String(kind))
                         .map_err(|error| {
-                            rusqlite::Error::FromSqlConversionFailure(
+                            CatalogRowError::conversion(
                                 row.column_index("relation_kind")
                                     .expect("relation kind column"),
-                                rusqlite::types::Type::Text,
+                                "relation_kind",
+                                CatalogValueType::Text,
                                 Box::new(error),
                             )
                         })?;

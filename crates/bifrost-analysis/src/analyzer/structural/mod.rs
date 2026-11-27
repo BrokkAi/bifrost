@@ -115,7 +115,10 @@ pub use occurrences::{
     ALL_OCCURRENCE_ROLES, NO_OCCURRENCE_ROLE_SUPPORT, Namespace, OccurrenceClass, OccurrenceRole,
     OccurrenceRoleSupport, OccurrenceSupport, default_occurrence_namespace,
 };
-pub use provider::{StructuralFactProvider, StructuralFactSnapshotCache, StructuralFactsCache};
+pub use provider::{
+    StructuralFactProvider, StructuralFactSnapshotCache, StructuralFactsCache,
+    StructuralSeedDomainProof,
+};
 pub use qualified_paths::{
     PathSegmentRow, QUALIFIED_PATH_PRODUCER_AXES, QualifiedPathCompleteness,
     QualifiedPathDerivationOptions, QualifiedPathIncompleteReason, QualifiedPathRow,

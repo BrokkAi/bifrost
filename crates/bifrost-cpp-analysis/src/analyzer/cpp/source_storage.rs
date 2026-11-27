@@ -832,6 +832,19 @@ fn build_comparable_parameter(
     let mut result = Vec::with_capacity(rows.len());
     for (node_id, row) in rows.into_iter().enumerate() {
         let node_id = i64::try_from(node_id).expect("C++ node id fits i64");
+        // Re-validate the column-presence CHECKs of source_cpp_comparable_nodes:
+        // (kind = 4) = (base IS NOT NULL), kind = 0 OR primitive IS NULL,
+        // kind IN (0, 1) OR (konst IS NULL AND volatil IS NULL), kind = 0 OR absolute IS NULL.
+        if (row.kind == 4) != row.base.is_some()
+            || (row.kind != 0 && (row.primitive.is_some() || row.absolute.is_some()))
+            || (!matches!(row.kind, 0 | 1) && (row.konst.is_some() || row.volatil.is_some()))
+        {
+            return Err(StoreError::corrupt(format!(
+                "C++ comparable node {node_id} of kind {} has columns its kind forbids: \
+                 base {:?}, primitive {:?}, konst {:?}, volatil {:?}, absolute {:?}",
+                row.kind, row.base, row.primitive, row.konst, row.volatil, row.absolute
+            )));
+        }
         let node = match row.kind {
             0 => {
                 if row.inner.is_some()
@@ -1074,5 +1087,95 @@ impl<A: LanguageAdapter> CanonicalCppSourceFacts for TreeSitterAnalyzer<A> {
         let facts = Arc::new(facts);
         cache.insert(cache_key, Arc::clone(&facts));
         Some(facts)
+    }
+}
+
+#[cfg(test)]
+mod persisted_comparable_node_tests {
+    use super::*;
+
+    /// One comparable parameter whose single node violates a column-presence
+    /// CHECK of `source_cpp_comparable_nodes`, written with the CHECKs ignored
+    /// and read back through the production row mapping and builder.
+    fn build_one_node(insert_values: &str) -> Result<CppComparableParameter> {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+            .unwrap();
+        conn.execute_batch(&format!(
+            "INSERT INTO source_cpp_comparable_nodes(blob_id, parameter_id, node_id, kind, inner_node_id, base_node_id, primitive, konst, volatil, absolute)
+             VALUES(1, 0, 0, {insert_values})"
+        ))
+        .unwrap();
+        conn.execute_batch("PRAGMA ignore_check_constraints=OFF")
+            .unwrap();
+        let mut nodes: HashMap<i64, Vec<ComparableNodeRow>> = HashMap::default();
+        let mut statement = conn
+            .prepare(
+                "SELECT parameter_id, node_id, kind, inner_node_id, base_node_id,
+                        primitive, konst, volatil, absolute
+                 FROM source_cpp_comparable_nodes WHERE blob_id = ?1 ORDER BY parameter_id, node_id",
+            )
+            .unwrap();
+        let mut rows = statement.query([1]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            nodes
+                .entry(row.get(0).unwrap())
+                .or_default()
+                .push(ComparableNodeRow {
+                    kind: row.get(2).unwrap(),
+                    inner: row.get(3).unwrap(),
+                    base: row.get(4).unwrap(),
+                    primitive: row.get(5).unwrap(),
+                    konst: row.get(6).unwrap(),
+                    volatil: row.get(7).unwrap(),
+                    absolute: row.get(8).unwrap(),
+                });
+        }
+        build_comparable_parameter(
+            0,
+            0,
+            &mut nodes,
+            &mut HashMap::default(),
+            &mut HashMap::default(),
+        )
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15587: C++ comparable node columns that the kind-specific CHECKs forbid were decoded instead of failing closed"
+    )]
+    fn kind_forbidden_node_columns_fail_closed() {
+        // A named node with every column its kind requires passes the column
+        // check, whatever else the builder says about an unnamed type.
+        if let Err(error) = build_one_node("0, NULL, NULL, 0, 0, 0, 0") {
+            assert!(
+                !error.to_string().contains("columns its kind forbids"),
+                "{error}"
+            );
+        }
+        for (label, values) in [
+            // A reference node (kind 2) carrying const/volatile.
+            ("reference with konst", "2, 0, NULL, NULL, 1, NULL, NULL"),
+            // A pointer node (kind 1) carrying a primitive flag.
+            ("pointer with primitive", "1, 0, NULL, 1, 0, 0, NULL"),
+            // A pointer node carrying an absolute flag.
+            ("pointer with absolute", "1, 0, NULL, NULL, 0, 0, 1"),
+            // A named node (kind 0) with a base node.
+            ("named with base", "0, NULL, 0, 0, 0, 0, 0"),
+            // A base node (kind 4) with no base node id.
+            (
+                "base kind without base id",
+                "4, NULL, NULL, NULL, NULL, NULL, NULL",
+            ),
+        ] {
+            let error = build_one_node(values).expect_err(label);
+            assert!(error.is_corrupt(), "{label}: {error:?}");
+            assert!(
+                error.to_string().contains("columns its kind forbids"),
+                "{label}: {error}"
+            );
+        }
     }
 }

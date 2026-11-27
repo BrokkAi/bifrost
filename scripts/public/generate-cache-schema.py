@@ -109,7 +109,7 @@ def schema_definitions(connection: sqlite3.Connection) -> list[tuple[str, str, s
             """
             SELECT type, name, sql
             FROM sqlite_master
-            WHERE name NOT LIKE 'sqlite_%' AND sql IS NOT NULL
+            WHERE substr(name, 1, 7) COLLATE NOCASE <> 'sqlite_' AND sql IS NOT NULL
             ORDER BY type, name
             """
         )
@@ -372,7 +372,13 @@ def render_fresh_schema(connection: sqlite3.Connection) -> str:
         "-- Historical migration files retain their original comments and order.",
     ]
     for kind in ("table", "index", "view"):
-        parts.extend(sql + ";" for object_type, _, sql in definitions if object_type == kind)
+        for object_type, name, sql in definitions:
+            if object_type != kind:
+                continue
+            if name in ("resolution_unit_summary_consumed_units", "resolution_unit_summary_dependencies"):
+                parts.append("-- consumed_interface_digest is the dependency language's consumption projection:\n"
+                             "-- every language publishes interface_digest (equal to output_digest for Go and Python).")
+            parts.append(sql + ";")
     parts.extend(seed_inserts(connection))
     parts.extend(sql + ";" for object_type, _, sql in definitions if object_type == "trigger")
     return "\n\n".join(parts) + "\n"

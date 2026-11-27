@@ -40,6 +40,8 @@ use brokk_bifrost_analysis::analyzer::usages::inverted_edges::parse_source_and_c
 
 use brokk_bifrost_core::analyzer::usages::model::FuzzyResult;
 
+use brokk_bifrost_core::analyzer::usages::model::UsageHit;
+
 use brokk_bifrost_core::analyzer::usages::outcome::GraphFailureReason;
 
 use brokk_bifrost_core::analyzer::usages::outcome::GraphUsageOutcome;
@@ -129,8 +131,12 @@ where
 {
     let language = tree_sitter_ruby::LANGUAGE.into();
     let result = build_edge_output_with_completeness(files, keep_file, |file| {
-        let visible_files =
-            RubySemanticIndex::build_for_lookup(graph, ruby).visible_files_from(file)?;
+        // The edge set also proves absence (dead code), so a file whose
+        // closure stopped at an unindexed require target is omitted like a
+        // file without load facts.
+        let visible_files = RubySemanticIndex::build_for_lookup(graph, ruby)
+            .visible_files_from(file)?
+            .whole()?;
         let source = analyzer.indexed_source(file)?;
         if !analyzer.indexed_source_matches(file, &source) {
             return None;
@@ -279,7 +285,7 @@ impl RubyQueryResolver<'_> {
                 continue;
             };
             let line_starts = compute_line_starts(&source);
-            let Some(visible_files) = semantic.visible_files_from(file) else {
+            let Some(closure) = semantic.visible_files_from(file) else {
                 return GraphUsageOutcome::terminal_failure(
                     target.fq_name(),
                     GraphFailureReason::UnavailableCanonicalFacts(
@@ -288,6 +294,7 @@ impl RubyQueryResolver<'_> {
                     STRATEGY,
                 );
             };
+            let mut file_hits = BTreeSet::new();
             graph.with_definitions(|support| {
                 let mut scan = RubyFileScan {
                     index: analyzer,
@@ -296,13 +303,20 @@ impl RubyQueryResolver<'_> {
                     file,
                     source: &source,
                     line_starts: &line_starts,
-                    visible_files,
+                    visible_files: closure.files,
                     spec: &spec,
-                    hits: &mut hits,
+                    hits: &mut file_hits,
                     unproven_hits: &mut unproven_hits,
                 };
                 scan.scan(tree.root_node());
             });
+            if closure.partial {
+                // A file behind the unindexed require target can rebind any
+                // name this file resolved, so its hits are candidates.
+                unproven_hits.extend(file_hits.into_iter().map(UsageHit::into_unproven));
+            } else {
+                hits.append(&mut file_hits);
+            }
         }
 
         // A proven hit inside the target itself is a recursive call (#1638):
